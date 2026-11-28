@@ -19,8 +19,10 @@ import tempfile
 
 FP_SCHEMA = "garnet-layout-fingerprint-v1"
 VARIANTS_SCHEMA = "garnet-accel-variants-v1"
-RELEASE_TARGET_SILICON = "navi44"
-RELEASE_TARGET_PCI_IDS = "1002:7590"
+RELEASE_TARGETS = {
+    "navi44": "1002:7590",
+    "navi48": "1002:7550",
+}
 RELEASE_FIRMWARE_LICENSE = "LICENSE.amdgpu"
 RELEASE_VULKAN_LIB = (
     "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
@@ -518,6 +520,18 @@ def _append_manifest_kext(
     )
 
 
+def _expected_release_pci_ids(silicon):
+    pci_ids = RELEASE_TARGETS.get(silicon)
+    if pci_ids is None:
+        supported = ", ".join(sorted(RELEASE_TARGETS))
+        raise IdentityError(
+            "Release TARGET_SILICON must be one of ({}), got {!r}".format(
+                supported, silicon
+            )
+        )
+    return pci_ids
+
+
 def command_manifest(args):
     garnet = read_identity_values(Path(args.garnet_identity).resolve())
     accel = read_identity_values(Path(args.accel_identity).resolve())
@@ -548,16 +562,11 @@ def command_manifest(args):
     if args.release_mode == "1":
         if args.pcibarcompat_identity is None:
             raise IdentityError("Release manifest requires --pcibarcompat-identity")
-        if args.target_silicon != RELEASE_TARGET_SILICON:
+        expected_pci_ids = _expected_release_pci_ids(args.target_silicon)
+        if args.target_pci_ids != expected_pci_ids:
             raise IdentityError(
-                "Release TARGET_SILICON must be {}, got {!r}".format(
-                    RELEASE_TARGET_SILICON, args.target_silicon
-                )
-            )
-        if args.target_pci_ids != RELEASE_TARGET_PCI_IDS:
-            raise IdentityError(
-                "Release TARGET_PCI_IDS must be {}, got {!r}".format(
-                    RELEASE_TARGET_PCI_IDS, args.target_pci_ids
+                "Release TARGET_PCI_IDS for {} must be {}, got {!r}".format(
+                    args.target_silicon, expected_pci_ids, args.target_pci_ids
                 )
             )
         if not args.default_layout_id or not re.fullmatch(
@@ -756,12 +765,14 @@ def command_verify_release_payload(args):
         )
 
     manifest_kv = read_identity_values(manifest_path, stop_before_section="# Payload files")
+    target_silicon = manifest_kv.get("TARGET_SILICON", "")
+    expected_pci_ids = _expected_release_pci_ids(target_silicon)
     for k, want in (
         ("FORMAT", DELIVERY_FORMAT),
         ("RELEASE_MODE", "1"),
-        ("TARGET_SILICON", RELEASE_TARGET_SILICON),
-        ("TARGET_PCI_IDS", RELEASE_TARGET_PCI_IDS),
-        ("CHIPS", RELEASE_TARGET_SILICON),
+        ("TARGET_SILICON", target_silicon),
+        ("TARGET_PCI_IDS", expected_pci_ids),
+        ("CHIPS", target_silicon),
         ("AMD_FIRMWARE_LICENSE", RELEASE_FIRMWARE_LICENSE),
         ("GARNET_BUNDLE_ID", GARNET_ID),
         ("ACCEL_BUNDLE_ID", ACCEL_ID),

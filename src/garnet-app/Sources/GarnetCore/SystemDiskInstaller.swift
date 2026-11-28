@@ -6,19 +6,22 @@ public struct InstallOptions: Sendable {
     public let verifyCodeSignatures: Bool
     public let allowNonRootSandbox: Bool
     public let selfContainedCLIURL: URL?
+    public let allowExperimentalNavi48: Bool
 
     public init(
         installVulkanICD: Bool = false,
         dryRun: Bool = false,
         verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
-        selfContainedCLIURL: URL? = nil
+        selfContainedCLIURL: URL? = nil,
+        allowExperimentalNavi48: Bool = false
     ) {
         self.installVulkanICD = installVulkanICD
         self.dryRun = dryRun
         self.verifyCodeSignatures = verifyCodeSignatures
         self.allowNonRootSandbox = allowNonRootSandbox
         self.selfContainedCLIURL = selfContainedCLIURL
+        self.allowExperimentalNavi48 = allowExperimentalNavi48
     }
 }
 
@@ -252,6 +255,11 @@ public enum SystemDiskInstaller {
             // Even in sandbox mode, block hardware/OS/layout mismatches; only allow ready status
             let reasons = preflight.checks.filter { !$0.passed }.map { "\($0.name): \($0.detail)" }.joined(separator: "; ")
             throw SystemInstallError.preflightFailed(reasons.isEmpty ? "Preflight did not return ready" : reasons)
+        }
+        if (preflight.requiresExperimentalNavi48Ack || verified.targetSilicon == "navi48") && !options.allowExperimentalNavi48 {
+            throw SystemInstallError.preflightFailed(
+                "Experimental Navi 48 (1002:7550) payload requires explicit confirmation (--experimental-navi48 or GUI risk toggle)"
+            )
         }
         guard let layoutMatch = preflight.layoutMatch,
               layoutMatch.matched,

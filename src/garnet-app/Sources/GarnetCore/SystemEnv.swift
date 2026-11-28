@@ -71,8 +71,16 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
         vendorID == 0x1002 && deviceID == 0x7590
     }
 
+    public var isNavi48RX9070: Bool {
+        vendorID == 0x1002 && deviceID == 0x7550
+    }
+
+    public var isNavi48R9700: Bool {
+        vendorID == 0x1002 && deviceID == 0x7551
+    }
+
     public var isNavi48: Bool {
-        vendorID == 0x1002 && (deviceID == 0x7550 || deviceID == 0x7551)
+        isNavi48RX9070 || isNavi48R9700
     }
 }
 

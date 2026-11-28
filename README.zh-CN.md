@@ -13,9 +13,10 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 | --- | --- | --- | --- | --- |
 | Navi 44 | Radeon RX 9060 XT **16GB** | `1002:7590` | `gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0` | 主要开发与实机已验证目标 |
 | Navi 44 | Radeon RX 9060 XT **8GB** | `1002:7590` | `gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0` | 代码已就绪，待物理机实机验证 |
-| Navi 48 | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | `1002:7550`、`1002:7551` | `gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1` | 保留来自 Cobalt64 的分芯片表、固件路径与 Mesa 条目，未在物理机验证 |
+| Navi 48 | Radeon RX 9070 XT / RX 9070 | `1002:7550` | `gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1` | 实验性单芯片构建包（`CHIPS=navi48`）代码已就绪，待物理机实机验证 |
+| Navi 48 | Radeon AI PRO R9700 (32GB) | `1002:7551` | `gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1` | 暂不在发行版安装器范围内（未覆盖 32GB BAR/显存验证） |
 
-驱动包名、启动参数与命令行工具统一使用 `Garnet`（`garnet-*`）命名，跨芯片共享的 GPU 族代码使用 `RDNA4`；仅在硬件规格、微码或 PCI ID 存在差异处区分 `Navi 44` 与 `Navi 48`。`GarnetAccel.kext` 通过布局指纹匹配 x86_64 macOS `26.x` 内核集合（以 `25G332` 为验证基线）；v0.1.2 发布版安装包仅面向物理机 Navi 44（`1002:7590`）。
+驱动包名、启动参数与命令行工具统一使用 `Garnet`（`garnet-*`）命名，跨芯片共享的 GPU 族代码使用 `RDNA4`；仅在硬件规格、微码或 PCI ID 存在差异处区分 `Navi 44` 与 `Navi 48`。`GarnetAccel.kext` 通过布局指纹匹配 x86_64 macOS `26.x` 内核集合（以 `25G332` 为验证基线）；发行 `.dmg` 安装包按核心拆分：`Garnet-<version>-Navi44-macOS26.dmg` 面向 `1002:7590`，实验包 `Garnet-<version>-Navi48-macOS26.dmg` 面向 `1002:7550`。
 
 ## v0.1.2 变更与 v0.2.0 路线图
 
@@ -65,15 +66,15 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 - `GarnetMetal.bundle`（`src/garnet-metal/`）基于 RADV 派生 `MTLIOAccelDevice`，动态加载 `libgarnetxlate.dylib` 将 Metal AIR 转为 SPIR-V，并在 `WindowServer` 以外为 OpenGL 进程提供 `GarnetGLDrawable` 表面桥接。
 - `Garnet.app` 与 `garnetctl`（`src/garnet-app/`）：SwiftUI 安装管理应用与命令行工具，包含预检、OpenCore 自动配置与校验、应用黑名单及脱敏诊断导出。
 
-## 安装指南（RX 9060 XT / Navi 44）
+## 安装指南（RX 9060 XT / Navi 44 与实验性 RX 9070 XT / Navi 48）
 
 > [!IMPORTANT]
-> v0.1.2 仅支持 **x86_64 macOS 26.x 物理机** 与 **AMD Radeon RX 9060 XT（`1002:7590`，Navi 44）**，虚拟机、Apple Silicon 和 Navi 48 会被预检直接拦截。安装器不会自动挂载或修改你的 EFI 分区。RX 9060 XT **16GB** 已完成实机验证；**8GB** 版本代码已就绪、尚待物理机实机验证（详见 [docs/rdna4/full-bar-aperture.md](docs/rdna4/full-bar-aperture.md)）。
+> 正式包 `Garnet-<version>-Navi44-macOS26.dmg` 面向 **x86_64 macOS 26.x 物理机** + **AMD Radeon RX 9060 XT（`1002:7590`，Navi 44）**。实验性单芯片包 `Garnet-<version>-Navi48-macOS26.dmg` 面向 **AMD Radeon RX 9070 XT / RX 9070（`1002:7550`，16GB，Navi 48）**（需在 `Garnet.app` 勾选风险确认或在 `garnetctl install` 传入 `--experimental-navi48`），当前**尚未完成物理机实机验证**（详见 [docs/rdna4/full-bar-aperture.md](docs/rdna4/full-bar-aperture.md)）。虚拟机、Apple Silicon、跨核心包错配与 `1002:7551`（AI PRO R9700）均会被预检直接拦截；安装器绝不自动挂载 EFI 分区。RX 9060 XT **16GB** 已完成实机验证；RX 9060 XT **8GB** 与 RX 9070 XT / RX 9070 **16GB** 代码均已就绪、待物理机验证。
 
 ### 第一步：BIOS 设置与启动应用
 
 1. 在主板 BIOS 中开启 `Above 4G Decoding` 和 `Re-Size BAR Support`，关闭 `CSM`。
-2. 从 Releases 下载 `Garnet-<version>-Navi44-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications`。
+2. 从 Releases 下载对应核心安装包（RX 9060 XT `1002:7590` 选 `Garnet-<version>-Navi44-macOS26.dmg`，实验性 RX 9070 XT / RX 9070 `1002:7550` 选 `Garnet-<version>-Navi48-macOS26.dmg`），把 `Garnet.app` 拖入 `/Applications`。
 3. 清除隔离属性（或右键选择 **打开**）后启动 `Garnet.app`：
 
    ```sh
@@ -88,7 +89,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 ### 第三步：安装并重启
 
-1. 在 **Garnet.app -> Install / Uninstall** 确认状态为 `READY` 后，点击 **Install / Upgrade Driver…**（或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install`；需要 Vulkan 时再勾选 Vulkan ICD 或加 `--with-vulkan`）。从 `v0.1.0` 升级会自动迁移 `app-denylist.txt` 到 `/Library/Application Support/Garnet/native` 并清理旧版运行时目录。
+1. 在 **Garnet.app -> Install / Uninstall** 确认状态为 `READY`（Navi 48 需先勾选实验性风险确认复选框）后，点击 **Install / Upgrade Driver…**（或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install`，Navi 48 需追加 `--experimental-navi48`；需要 Vulkan 时再勾选 Vulkan ICD 或加 `--with-vulkan`）。从 `v0.1.0` 升级会自动迁移 `app-denylist.txt` 到 `/Library/Application Support/Garnet/native` 并清理旧版运行时目录。
 2. 重启进入桌面。
 
 ### 日常管理与应急恢复
@@ -136,11 +137,14 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 运行 [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) 获取 [`deps/deps.lock`](deps/deps.lock) 指定的两个提交，再将检出路径分别设为 `GARNET_MESA_SRC` 和 `GARNET_M2V_SRC`。详见 [BUILDING.md](BUILDING.md)。
 
-获取 Navi 44 固件并编译 `Garnet.kext`（在 macOS 上编译，或在 Linux 上配合 `clang` 与支持 `-kext` 的 cctools `ld64` 交叉编译内核态目标）：
+获取 Navi 44（或实验性 Navi 48）固件并编译 `Garnet.kext`（在 macOS 上编译，或在 Linux 上配合 `clang` 与支持 `-kext` 的 cctools `ld64` 交叉编译内核态目标）：
 
 ```sh
 CHIPS=navi44 bash tools/fetch-firmware.sh /path/to/linux-firmware
 make -C src/garnet CHIPS=navi44 MKSDK=/path/to/MacKernelSDK all
+# 实验性 Navi 48：
+CHIPS=navi48 bash tools/fetch-firmware.sh /path/to/linux-firmware
+make -C src/garnet CHIPS=navi48 MKSDK=/path/to/MacKernelSDK all
 ```
 
 如需在 macOS 上生成完整的匹配签名载荷，按 [BUILDING.md](BUILDING.md) 和 [tools/rdna4/README.md](tools/rdna4/README.md) 准备好环境变量后运行 `tools/rdna4/build-all.sh OUT_DIR`。如需启用 `AMFIAnchor` 信任锚签名（免 `amfi=0x80`），先在仓库外通过 `bash tools/rdna4/make-signing-ca.sh ~/garnet-signing-ca` 生成本地代码签名 CA，并在运行 `tools/rdna4/build-all.sh` 时传入 `GARNET_SIGN_CA_DIR=~/garnet-signing-ca`（以及可选的 `GARNET_AMFIANCHOR_KEXT=/path/to/AMFIAnchor.kext`，需要 `rcodesign`）；未设置 `GARNET_SIGN_CA_DIR` 时保持默认 ad-hoc 签名（`amfi=0x80`）。

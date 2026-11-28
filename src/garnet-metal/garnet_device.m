@@ -41,6 +41,10 @@
 - (int)signalSharedEvent:(id)e value:(unsigned long long)v operation:(unsigned long long)op;
 @end
 
+#else
+static int rdna4_cd_is_rdna4_device(uint32_t device_id) {
+    return device_id == 0x7590 || device_id == 0x7550 || device_id == 0x7551;
+}
 #endif
 
 // SPDisplaysReporter merges only the PCI function's immediate children. Our accelerator
@@ -128,7 +132,7 @@ GARNET_INTERNAL void rdna4sp_register(id<MTLDevice> device, io_service_t acceler
     for (unsigned depth = 0; depth < 16; depth++) {
         if (IOObjectConformsTo(entry, "IOPCIDevice")) {
             found = rdna4sp_pci_word(rdna4sp_property(entry, CFSTR("vendor-id"))) == 0x1002 &&
-                rdna4sp_pci_word(rdna4sp_property(entry, CFSTR("device-id"))) == 0x7590 &&
+                rdna4_cd_is_rdna4_device(rdna4sp_pci_word(rdna4sp_property(entry, CFSTR("device-id")))) &&
                 IORegistryEntryGetPath(entry, kIOServicePlane, pciPath) == KERN_SUCCESS;
             break;
         }

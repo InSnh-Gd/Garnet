@@ -648,13 +648,33 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(kv["TARGET_SILICON"], "navi44")
         self.assertEqual(kv["TARGET_PCI_IDS"], "1002:7590")
 
-        bad_navi48 = self.run_cli(
+        ok_navi48 = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
             "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
             "--target-silicon", "navi48", "--target-pci-ids", "1002:7550",
             "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
         )
-        self.assertNotEqual(bad_navi48.returncode, 0)
+        self.assertEqual(ok_navi48.returncode, 0, ok_navi48.stderr)
+        kv48 = parse_kv(ok_navi48.stdout)
+        self.assertEqual(kv48["RELEASE_MODE"], "1")
+        self.assertEqual(kv48["TARGET_SILICON"], "navi48")
+        self.assertEqual(kv48["TARGET_PCI_IDS"], "1002:7550")
+
+        bad_mismatch = self.run_cli(
+            "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
+            "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
+            "--target-silicon", "navi48", "--target-pci-ids", "1002:7590",
+            "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
+        )
+        self.assertNotEqual(bad_mismatch.returncode, 0)
+
+        bad_multi = self.run_cli(
+            "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
+            "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
+            "--target-silicon", "navi48 navi44", "--target-pci-ids", "1002:7550",
+            "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
+        )
+        self.assertNotEqual(bad_multi.returncode, 0)
 
         bad_no_lic = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
@@ -696,11 +716,28 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
         (payload / "evil-link").unlink()
 
-        # Non-navi44 TARGET_SILICON must fail
+        # Mismatched TARGET_SILICON vs TARGET_PCI_IDS / CHIPS must fail
         m_text = (payload / "MANIFEST.txt").read_text()
         (payload / "MANIFEST.txt").write_text(m_text.replace("TARGET_SILICON=navi44", "TARGET_SILICON=navi48"))
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+        # Full single-chip navi48 payload must pass, whereas multi-chip CHIPS must fail
+        m_navi48 = (
+            m_text.replace("TARGET_SILICON=navi44", "TARGET_SILICON=navi48")
+            .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7550")
+            .replace("CHIPS=navi44", "CHIPS=navi48")
+        )
+        (payload / "MANIFEST.txt").write_text(m_navi48)
+        self._write_sha256sums(payload)
+        ok_48 = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok_48.returncode, 0, ok_48.stderr)
+        self.assertIn("release_payload.verified=true", ok_48.stdout)
+
+        (payload / "MANIFEST.txt").write_text(m_navi48.replace("CHIPS=navi48", "CHIPS=navi48 navi44"))
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
         (payload / "MANIFEST.txt").write_text(m_text)
         self._write_sha256sums(payload)
 

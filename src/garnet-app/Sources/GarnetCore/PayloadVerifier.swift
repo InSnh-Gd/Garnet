@@ -135,17 +135,22 @@ public enum PayloadVerifier {
             throw PayloadVerifyError.failed("Missing MANIFEST.txt in payload")
         }
         let manifest = try parseKVFile(at: manifestURL)
+        let supportedTargets = [
+            "navi44": "1002:7590",
+            "navi48": "1002:7550"
+        ]
         guard manifest["FORMAT"] == "garnet-delivery-v1",
               manifest["RELEASE_MODE"] == "1",
-              manifest["TARGET_SILICON"] == "navi44",
-              manifest["TARGET_PCI_IDS"] == "1002:7590",
-              manifest["CHIPS"] == "navi44",
+              let targetSilicon = manifest["TARGET_SILICON"],
+              let expectedPCIIDs = supportedTargets[targetSilicon],
+              manifest["TARGET_PCI_IDS"] == expectedPCIIDs,
+              manifest["CHIPS"] == targetSilicon,
               manifest["AMD_FIRMWARE_LICENSE"] == "LICENSE.amdgpu",
               manifest["GARNET_BUNDLE_ID"] == "org.garnet.driver",
               manifest["ACCEL_BUNDLE_ID"] == "org.garnet.accel",
               manifest["PCIBARCOMPAT_BUNDLE_ID"] == "org.garnet.pcibarcompat",
               let lid = manifest["DEFAULT_LAYOUT_ID"], lid.count == 64 else {
-            throw PayloadVerifyError.failed("MANIFEST.txt failed Navi 44 release contract validation")
+            throw PayloadVerifyError.failed("MANIFEST.txt failed release contract validation")
         }
 
         // 4. Verify required files & variants index.
@@ -252,8 +257,8 @@ public enum PayloadVerifier {
             fileCount: verifiedCount,
             defaultLayoutId: lid,
             defaultShortId: String(lid.prefix(16)),
-            targetSilicon: "navi44",
-            targetPCIIDs: "1002:7590",
+            targetSilicon: targetSilicon,
+            targetPCIIDs: expectedPCIIDs,
             releaseMode: "1",
             garnetVersion: manifest["GARNET_VERSION"] ?? "?",
             accelVersion: manifest["ACCEL_VERSION"] ?? "?",

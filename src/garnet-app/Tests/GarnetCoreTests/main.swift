@@ -1155,7 +1155,43 @@ struct GarnetCoreTestsRunner {
         try regenerateSHA256SUMS(at: n48Dir)
         threw = false
         do { _ = try PayloadVerifier.verify(payloadURL: n48Dir, runner: mock, verifyCodeSignatures: false) } catch { threw = true }
-        check("PayloadVerifier rejects CHIPS=navi48", threw)
+        check("PayloadVerifier rejects mismatched CHIPS=navi48", threw)
+
+        // Full single-chip Navi 48 payload passes PayloadVerifier and bidirectional Preflight checks
+        let n48FullDir = tempRoot.appendingPathComponent("pv-n48-full")
+        try FileManager.default.copyItem(at: fix.payloadDir, to: n48FullDir)
+        let n48Manifest = try String(contentsOf: n48FullDir.appendingPathComponent("MANIFEST.txt"), encoding: .utf8)
+            .replacingOccurrences(of: "TARGET_SILICON=navi44", with: "TARGET_SILICON=navi48")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550")
+            .replacingOccurrences(of: "CHIPS=navi44", with: "CHIPS=navi48")
+        try n48Manifest.write(to: n48FullDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: n48FullDir)
+        let pv48 = try PayloadVerifier.verify(payloadURL: n48FullDir, runner: mock, verifyCodeSignatures: false)
+        check("PayloadVerifier passes valid Navi 48 payload", pv48.targetSilicon == "navi48" && pv48.targetPCIIDs == "1002:7550")
+
+        // Navi 48 payload against Navi 44 (0x7590) GPU -> blocked
+        let n48On44 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        check("Preflight blocks Navi 48 payload on Navi 44 GPU", n48On44.overallStatus == .blocked && !n48On44.canInstall)
+
+        // Navi 48 payload against R9700 (0x7551) -> blocked
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <51750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon AI PRO R9700\""
+        let n48OnR9700 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        check("Preflight blocks Navi 48 payload on 1002:7551 (R9700)", n48OnR9700.overallStatus == .blocked && !n48OnR9700.canInstall)
+
+        // Navi 48 payload against RX 9070 XT (0x7550) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let n48Ready = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48GpuCheck = n48Ready.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on 1002:7550 with WARN and ack flag",
+              n48Ready.overallStatus == .ready && n48Ready.canInstall && n48Ready.requiresExperimentalNavi48Ack
+              && n48GpuCheck?.passed == true && n48GpuCheck?.level == "WARN")
+        mock.pciGPUsIoreg = """
+        +-o PEG0@1  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "class-code" = <00000300>
+            "model" = "AMD Radeon RX 9060 XT"
+        """
     }
 
     static func runOpenCoreValidatorTests(tempRoot: URL) throws {
@@ -1905,6 +1941,57 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-dmcub-fw=0")
               && killText.contains("garnet-fams2=0")
               && killText.contains("garnet-mall=0"))
+
+        // Experimental Navi 48 install opt-in gate (blocks without allowExperimentalNavi48, succeeds with it)
+        let n48InstRoot = tempRoot.appendingPathComponent("sysroot-n48-gate")
+        try fm.createDirectory(at: n48InstRoot, withIntermediateDirectories: true)
+        let n48InstFix = try buildSyntheticKCsAndPayload(root: n48InstRoot, iopciData: iopci)
+        let n48ManifestInst = try String(contentsOf: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), encoding: .utf8)
+            .replacingOccurrences(of: "TARGET_SILICON=navi44", with: "TARGET_SILICON=navi48")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550")
+            .replacingOccurrences(of: "CHIPS=navi44", with: "CHIPS=navi48")
+        try n48ManifestInst.write(to: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: n48InstFix.payloadDir)
+
+        let n48Mock = MockCommandRunner()
+        n48Mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let n48Env = HostEnvironment(sysRoot: n48InstRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: n48Mock, effectiveUID: 501)
+
+        var refusedN48Dry = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: n48InstFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+                env: n48Env
+            )
+        } catch SystemInstallError.preflightFailed {
+            refusedN48Dry = true
+        }
+        check("Navi 48 dry-run blocks without allowExperimentalNavi48", refusedN48Dry)
+
+        var refusedN48Exec = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: n48InstFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+                env: n48Env
+            )
+        } catch SystemInstallError.preflightFailed {
+            refusedN48Exec = true
+        }
+        check("Navi 48 install blocks without allowExperimentalNavi48", refusedN48Exec)
+
+        let okN48Dry = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: true),
+            env: n48Env
+        )
+        let okN48Exec = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: true),
+            env: n48Env
+        )
+        check("Navi 48 dry-run and sandbox install succeed with allowExperimentalNavi48", okN48Dry.dryRun && okN48Exec.executed)
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {

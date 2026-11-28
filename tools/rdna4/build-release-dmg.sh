@@ -34,6 +34,26 @@ MANIFEST="$PAYLOAD_DIR/MANIFEST.txt"
 VERSION=${3:-$(awk -F= '$1=="GARNET_VERSION"{print $2; exit}' "$MANIFEST")}
 [ -n "$VERSION" ] || { echo "Cannot determine GARNET_VERSION from $MANIFEST" >&2; exit 1; }
 
+TARGET_SILICON=$(awk -F= '$1=="TARGET_SILICON"{print $2; exit}' "$MANIFEST")
+case "$TARGET_SILICON" in
+    navi44)
+        SILICON_TAG="Navi44"
+        QUICKSTART_HEADER="Garnet RDNA 4 Driver v${VERSION} (Radeon RX 9060 XT / Navi 44, macOS 26.x x86_64)"
+        SUPPORTED_GPU_EN="Supported GPU in this release: AMD Radeon RX 9060 XT (Navi 44, PCI ID 1002:7590) on bare-metal x86_64 macOS 26.x."
+        SUPPORTED_GPU_ZH=$'- 仅支持 x86_64 macOS 26.x 物理机 + RX 9060 XT (Navi 44, 1002:7590)；主板 BIOS 开启 Above 4G Decoding 与 Re-Size BAR，关闭 CSM。\n  （注：RX 9060 XT 16GB 为实机已验证型号；RX 9060 XT 8GB 代码已就绪，待实机验证。）'
+        ;;
+    navi48)
+        SILICON_TAG="Navi48"
+        QUICKSTART_HEADER="Garnet RDNA 4 Driver v${VERSION} — Experimental Navi 48 (Radeon RX 9070 XT / RX 9070, 1002:7550, macOS 26.x x86_64)"
+        SUPPORTED_GPU_EN="Supported GPU (EXPERIMENTAL / UNTESTED ON PHYSICAL HARDWARE): AMD Radeon RX 9070 XT / RX 9070 (Navi 48, PCI ID 1002:7550, 16 GiB) on bare-metal x86_64 macOS 26.x. Requires explicit --experimental-navi48 (CLI) or risk acknowledgment toggle (GUI)."
+        SUPPORTED_GPU_ZH='- 【实验性支持 / 尚未完成实机验证】仅支持 x86_64 macOS 26.x 物理机 + RX 9070 XT / RX 9070 (Navi 48, 1002:7550, 16GB)；安装前必须在 GUI 勾选实验性风险确认或在 CLI 传入 --experimental-navi48；主板 BIOS 开启 Above 4G Decoding 与 Re-Size BAR，关闭 CSM。'
+        ;;
+    *)
+        echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2
+        exit 1
+        ;;
+esac
+
 echo "build-release-dmg: verifying release payload $PAYLOAD_DIR..."
 python3 -B "$REPO_ROOT/tools/rdna4/build_identity.py" verify-release-payload "$PAYLOAD_DIR"
 
@@ -69,11 +89,11 @@ cp "$PAYLOAD_DIR/LICENSE.amdgpu" "$DMG_ROOT/LICENSE.amdgpu"
 cp "$REPO_ROOT/third-party/THIRD-PARTY-LICENSES.txt" "$DMG_ROOT/THIRD-PARTY-LICENSES.txt"
 
 cat > "$DMG_ROOT/INSTALL-QUICKSTART.txt" <<EOF
-Garnet RDNA 4 Driver v${VERSION} (Radeon RX 9060 XT / Navi 44, macOS 26.x x86_64)
-================================================================================
+${QUICKSTART_HEADER}
+=========================================================================================
 
 1. Hardware & BIOS Prerequisites
-   - Supported GPU in this release: AMD Radeon RX 9060 XT (Navi 44, PCI ID 1002:7590) on bare-metal x86_64 macOS 26.x.
+   - ${SUPPORTED_GPU_EN}
    - Motherboard BIOS: Enable "Above 4G Decoding" and "Re-Size BAR Support", Disable CSM.
 
 2. Gatekeeper Launch (Ad-Hoc Signed App)
@@ -109,8 +129,7 @@ Garnet RDNA 4 Driver v${VERSION} (Radeon RX 9060 XT / Navi 44, macOS 26.x x86_64
 
 -----------------------------------------------------------------------------------------
 快速安装提示（简体中文）
-- 仅支持 x86_64 macOS 26.x 物理机 + RX 9060 XT (Navi 44, 1002:7590)；主板 BIOS 开启 Above 4G Decoding 与 Re-Size BAR，关闭 CSM。
-  （注：RX 9060 XT 16GB 为实机已验证型号；RX 9060 XT 8GB 代码已就绪，待实机验证。）
+${SUPPORTED_GPU_ZH}
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 严格区分路径：GarnetPCIBarCompat.kext（Full-BAR 默认启用）与信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext 仅放 EFI/OC/Kexts/；
   GarnetRecover.efi 放 EFI/OC/Tools/；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入系统盘 /Library/Extensions/ 并重建 AuxKC，严禁放入 OpenCore EFI。
@@ -121,13 +140,13 @@ EOF
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete
 xattr -cr "$DMG_ROOT" 2>/dev/null || true
 
-DMG_NAME="Garnet-${VERSION}-Navi44-macOS26.dmg"
+DMG_NAME="Garnet-${VERSION}-${SILICON_TAG}-macOS26.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 rm -f "$DMG_PATH" "$DMG_PATH.sha256"
 
 echo "build-release-dmg: creating compressed UDZO image $DMG_PATH..."
 hdiutil create \
-    -volname "Garnet-${VERSION}-Navi44" \
+    -volname "Garnet-${VERSION}-${SILICON_TAG}" \
     -srcfolder "$DMG_ROOT" \
     -ov -format UDZO \
     "$DMG_PATH"

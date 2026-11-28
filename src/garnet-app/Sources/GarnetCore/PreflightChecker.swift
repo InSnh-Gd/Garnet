@@ -21,6 +21,7 @@ public struct PreflightCheckItem: Codable, Equatable, Sendable {
 public struct PreflightReport: Codable, Equatable, Sendable {
     public let overallStatus: PreflightStatus
     public let canInstall: Bool
+    public let requiresExperimentalNavi48Ack: Bool
     public let macOSProductVersion: String
     public let macOSBuildVersion: String
     public let arch: String
@@ -69,27 +70,65 @@ public enum PreflightChecker {
             name: "Bare Metal",
             passed: vmOk,
             level: vmOk ? "PASS" : "ERROR",
-            detail: vmOk ? "Physical x86_64 host (no VMM hypervisor bit)" : "Virtual machine detected (VMM flag set); bare-metal RX 9060 XT required"
+            detail: vmOk ? "Physical x86_64 host (no VMM hypervisor bit)" : "Virtual machine detected (VMM flag set); bare-metal RDNA 4 GPU required"
         ))
+
+        let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
+        let targetSilicon = manifestKV["TARGET_SILICON"] ?? ""
+        let requiresExperimentalNavi48Ack = (targetSilicon == "navi48")
 
         let gpus = env.readPCIGPUs()
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
-        let hasNavi48 = gpus.contains(where: { $0.isNavi48 })
-        let gpuOk = hasNavi44 && !hasNavi48
-        if !gpuOk { hardFailed = true }
+        let hasNavi48RX9070 = gpus.contains(where: { $0.isNavi48RX9070 })
+        let hasNavi48R9700 = gpus.contains(where: { $0.isNavi48R9700 })
+        let detectedStr = gpus.isEmpty ? "none" : gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
+
+        let gpuOk: Bool
+        let gpuLevel: String
         let gpuDetail: String
-        if gpuOk {
-            let names = gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
-            gpuDetail = "Verified Navi 44 (1002:7590) present (\(names))"
-        } else if hasNavi48 {
-            gpuDetail = "Unsupported/unvalidated Navi 48 GPU detected (\(gpus.map { $0.pciIDString }.joined(separator: ", "))); this release supports Navi 44 (1002:7590) only"
-        } else {
-            gpuDetail = "No AMD Radeon RX 9060 XT (1002:7590) found (detected: \(gpus.isEmpty ? "none" : gpus.map { $0.pciIDString }.joined(separator: ", ")))"
+        switch targetSilicon {
+        case "navi44":
+            if hasNavi44 && !hasNavi48RX9070 && !hasNavi48R9700 {
+                gpuOk = true
+                gpuLevel = "PASS"
+                gpuDetail = "Verified Navi 44 (1002:7590) present (\(detectedStr))"
+            } else if hasNavi48RX9070 || hasNavi48R9700 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Payload target is Navi 44 (1002:7590), but host has Navi 48 GPU (\(detectedStr)); use the Navi 48 package for 1002:7550"
+            } else {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "No AMD Radeon RX 9060 XT (1002:7590) found (detected: \(detectedStr))"
+            }
+        case "navi48":
+            if hasNavi48R9700 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Unsupported Radeon AI PRO R9700 (1002:7551) detected (\(detectedStr)); Navi 48 experimental target supports 1002:7550 (RX 9070 XT / RX 9070) only"
+            } else if hasNavi48RX9070 && !hasNavi44 {
+                gpuOk = true
+                gpuLevel = "WARN"
+                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); 1002:7550 physical hardware validation is pending — explicit confirmation required before install"
+            } else if hasNavi44 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Payload target is Navi 48 (1002:7550), but host has Navi 44 (1002:7590) GPU (\(detectedStr)); use Garnet Navi 44 package instead"
+            } else {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "No AMD Radeon RX 9070 XT / RX 9070 (1002:7550) found (detected: \(detectedStr))"
+            }
+        default:
+            gpuOk = false
+            gpuLevel = "ERROR"
+            gpuDetail = "Unsupported or missing payload TARGET_SILICON '\(targetSilicon)'"
         }
+        if !gpuOk { hardFailed = true }
         checks.append(PreflightCheckItem(
             name: "GPU Hardware",
             passed: gpuOk,
-            level: gpuOk ? "PASS" : "ERROR",
+            level: gpuLevel,
             detail: gpuDetail
         ))
 
@@ -163,7 +202,6 @@ public enum PreflightChecker {
         ))
 
         // AMFI / Trust-Anchor readiness (advisory; resolved via OpenCore config + reboot)
-        let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
         let payloadHasTrustAnchor = manifestKV["TRUST_ANCHOR_ENABLED"] == "1"
         let amfi = env.readAMFIAnchorStatus(bootArgs: sip.bootArgs)
         let amfiReady = payloadHasTrustAnchor ? (amfi.garnetAnchorLoaded || amfi.amfiDisabledByBootArg) : amfi.amfiDisabledByBootArg
@@ -200,6 +238,7 @@ public enum PreflightChecker {
         return PreflightReport(
             overallStatus: overall,
             canInstall: overall == .ready,
+            requiresExperimentalNavi48Ack: requiresExperimentalNavi48Ack,
             macOSProductVersion: ver,
             macOSBuildVersion: build,
             arch: arch,

@@ -119,3 +119,24 @@ Before accepting live 8 GB operation on a physical RX 9060 XT 8 GB card:
    - Mesa RADV Darwin enforces `GB_ADDR_CONFIG == 0x08200545` (128-bit / 4-channel Navi 44). If an 8 GB SKU boots with a different `GB_ADDR_CONFIG`, record the readback from `Garnet` / RADV logs and diagnose with `RADV_DARWIN_ALLOW_ADDRCFG=1` before patching Mesa.
 5. **GarnetMetal Pre-Open vs. Full-Open Crosscheck**:
    - Confirm on first RADV open that `argument limits: full-open identity and all raw limits MATCH the pre-open snapshot` (aligning `nativeMemory->pool`, ~`7424 MiB`, with zero `CROSSCHECK_LIMIT_MISMATCH`) so `gpuArgumentTables` and Tier 2 argument samplers stay enabled.
+
+---
+
+## 6. RX 9070 XT / RX 9070 (`1002:7550`, Navi 48) Physical Verification & Diagnostic Checklist
+
+> **Current Status**: Experimental `CHIPS=navi48` packaging (`Garnet-<version>-Navi48-macOS26.dmg`) is **code-ready** (cross-built, unit-tested, and packaged offline) and **pending physical hardware verification** — no live `1002:7550` execution is claimed until this checklist completes on real hardware. (`1002:7551` Radeon AI PRO R9700 32GB remains out of scope for Release installer packaging.)
+
+Before accepting live operation on a physical RX 9070 XT (64 CU / 16GB) or RX 9070 (56 CU / 16GB):
+
+1. **ASIC / IP Discovery & `gc_info` (64 CU vs 56 CU) and `NBIO`**:
+   - Confirm kernel logs identify `Navi48` (`0x7550`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1`) cleanly and inspect `gc_info` harvested geometry (`cu_mask`, SE/SA count `4x2`, RB/TCC `16`/`32` or RX 9070 harvested variant). Confirm `NBIO` (`mmRCC_CONFIG_MEMSIZE`, HDP flush, doorbell aperture) matches live hardware without hanging.
+2. **Hardware `GB_ADDR_CONFIG` Register Triage (Mesa RADV)**:
+   - On `gfx1201`, Mesa RADV expects `0x08200545`-family geometry validation. Record the exact `GB_ADDR_CONFIG` value read from hardware in `Garnet` / RADV logs; if an SKU triggers a `GB_ADDR_CONFIG` mismatch abort, triage initial Vulkan/Metal bring-up with `RADV_DARWIN_ALLOW_ADDRCFG=1` before authoring any SKU-specific table fix.
+3. **`SMU 14.0.3` Driver Interface Version & Telemetry Verification**:
+   - Check `garnettest metrics` and `ioreg` (`SMU,DriverIfVersion`, `SMU,MetricsLayoutVerified`, `SMU,MetricsValuesPlausible`) and verify whether `SMU 14.0.3` firmware uses the validated metrics layout (`DriverIfVersion` expected match vs `UNVERIFIED` range checks).
+4. **16 GiB ReBAR BAR0 & `garnettest accel bartest 0`**:
+   - In Full-BAR (`--mode full`) boot with `GarnetPCIBarCompat.kext`, verify `PreservedBar0Bytes = 0x400000000` (`16 GiB`) and confirm `garnettest accel bartest 0` passes all targets across low/straddling/high VRAM spans (plus `--mode small` `bartest 1` fallback).
+5. **DCN 4.01 Display Output, DSC, & S3 Sleep/Wake**:
+   - Test DisplayPort and HDMI scanout, hotplug, high-refresh/DSC modes, 128x128 hardware cursor, and S3 sleep/wake DP DDC/AUX link recovery on physical monitors.
+6. **Emergency Isolation & Kill-Switch Bring-Up Flags**:
+   - If hardware bring-up hits rendering corruption or queue hangs, isolate DCC or async compute first via OpenCore boot-args `garnet-dcc=0` and/or `garnet-async-compute=0` (and keep `garnet=0`, `garnet-aux=0`, `garnet-rebar-compat=0`, `garnet-apps-all=0` available in OpenCore).

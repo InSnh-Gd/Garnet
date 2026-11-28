@@ -194,6 +194,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var denylistEntries: [DenylistEntry] = []
 
     @Published var installVulkanICD: Bool = false
+    @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false
     @Published var actionLog: String = ""
@@ -300,8 +301,14 @@ final class GarnetAppModel: ObservableObject {
             appendLog("ERROR: Embedded payload missing.")
             return
         }
+        let needsNavi48Ack = verifiedPayload?.targetSilicon == "navi48" || preflight?.requiresExperimentalNavi48Ack == true
+        if needsNavi48Ack && !allowExperimentalNavi48 {
+            appendLog("ERROR: Experimental Navi 48 (1002:7550) confirmation required before running install.")
+            return
+        }
         var args = ["install", "--payload", pURL.path]
         if installVulkanICD { args.append("--with-vulkan") }
+        if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
         runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Install Dry-Run" : "Install / Upgrade Driver")
     }

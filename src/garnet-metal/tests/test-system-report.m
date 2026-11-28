@@ -116,6 +116,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         CHECK("unverified PCI/owner/plugin/registry/process does not change reporting", [dictionary(@"IOService:/mock/display@0", @"com.apple.iokit.IONDRVSupport", YES)[@"sppci_kextinfo"] isEqual:@"sppci_kextnotloaded"]);
     }
     CHECK("registry references balanced and no GPU resources opened", retained == 0 && resources == 0);
+    if (!baseline) {
+        pthread_mutex_lock(&rdna4sp_mu); [rdna4sp_devices removeAllObjects]; pthread_mutex_unlock(&rdna4sp_mu);
+        pciDevice = 0x7550; owner = @"org.garnet.accel"; plugin = @"GarnetMetal";
+        deviceRegistry = 0x123456; process = "system_profiler";
+        rdna4sp_register(device, 42);
+        NSDictionary *navi48Result = dictionary(@"IOService:/mock/display@0", @"com.apple.iokit.IONDRVSupport", YES);
+        CHECK("Navi 48 RX 9070 XT PCI device id passes SPDisplaysReporter match", [navi48Result[@"sppci_kextinfo"] isEqual:@"org.garnet.accel"]);
+        CHECK("Navi 48 SPDisplaysReporter keeps registry references balanced", retained == 0 && resources == 0);
+        pciDevice = 0x7590;
+    }
     printf("SYSTEM_REPORT_%s failures=%u registry=mocked GPU=unused\n",failures ? "FAIL" : "PASS",failures);
     return failures ? 1 : 0;
 } }

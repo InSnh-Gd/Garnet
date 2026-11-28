@@ -83,7 +83,11 @@ case "$RDNA4_RELEASE" in
     *) fail "RDNA4_RELEASE must be 0 or 1: $RDNA4_RELEASE";;
 esac
 if [ "$RDNA4_RELEASE" = 1 ]; then
-    [ "$CHIPS" = navi44 ] || fail "RDNA4_RELEASE=1 strictly requires CHIPS=navi44 (got: $CHIPS)"
+    case "$CHIPS" in
+        navi44) RELEASE_TARGET_PCI_IDS=1002:7590 ;;
+        navi48) RELEASE_TARGET_PCI_IDS=1002:7550 ;;
+        *) fail "RDNA4_RELEASE=1 strictly requires single chip CHIPS=navi44 or CHIPS=navi48 (got: $CHIPS)" ;;
+    esac
     RDNA4_BUILD_PCIBARCOMPAT=${RDNA4_BUILD_PCIBARCOMPAT:-1}
     [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ] || fail "RDNA4_RELEASE=1 requires RDNA4_BUILD_PCIBARCOMPAT=1"
 else
@@ -498,8 +502,8 @@ if [ "$RDNA4_RELEASE" = 1 ]; then
         --accel-identity "$work/payload-accel-identity.txt" \
         --pcibarcompat-identity "$work/payload-pcibarcompat-identity.txt" \
         --release-mode 1 \
-        --target-silicon navi44 \
-        --target-pci-ids 1002:7590 \
+        --target-silicon "$CHIPS" \
+        --target-pci-ids "$RELEASE_TARGET_PCI_IDS" \
         --default-layout-id "$release_layout_id" \
         --amd-firmware-license LICENSE.amdgpu \
         --default-accel-variant-path "$accel_rel" \

@@ -289,7 +289,7 @@ struct GarnetCLI {
         let parsed = try parse(
             args,
             valueFlags: ["--payload", "--sysroot"],
-            boolFlags: ["--with-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox"]
+            boolFlags: ["--with-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
@@ -300,7 +300,8 @@ struct GarnetCLI {
             installVulkanICD: parsed.flags.contains("--with-vulkan"),
             dryRun: parsed.flags.contains("--dry-run"),
             verifyCodeSignatures: verifySig,
-            allowNonRootSandbox: allowSandbox
+            allowNonRootSandbox: allowSandbox,
+            allowExperimentalNavi48: parsed.flags.contains("--experimental-navi48")
         )
         let res = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
         if parsed.flags.contains("--json") {
@@ -557,7 +558,7 @@ struct GarnetCLI {
           validate-oc --config <config.plist> [--mode full|small] [--amfi anchor|legacy] [--json]
           configure-oc --config <EFI-or-config.plist> [--mode full|small] [--amfi anchor|legacy] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
-          install [--payload <dir>] [--with-vulkan] [--dry-run] [--json]
+          install [--payload <dir>] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
