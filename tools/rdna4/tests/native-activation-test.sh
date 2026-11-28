@@ -68,8 +68,12 @@ run_case() {
             /^garnettest accel appallow add iconservicesagent$/ { if (phase == 8) phase = 9; next }
             /^garnettest accel appallow add Terminal$/ { if (phase == 9) phase = 10; next }
             /^garnettest accel pipeadopt$/ { if (phase == 10) phase = 11; next }
-            /^killall -9 WindowServer$/ { if (phase == 11) phase = 12; next }
-            END { exit phase != 12 }
+            /^garnettest accel pipeagdc 1$/ { if (phase == 11) phase = 12; next }
+            /^garnettest accel pipereload$/ { if (phase == 12) phase = 13; next }
+            /^garnettest accel pipearm 1$/ { if (phase == 13) phase = 14; next }
+            /^garnettest accel pipereload 1$/ { if (phase == 14) phase = 15; next }
+            /^killall -9 WindowServer$/ { if (phase == 15) phase = 16; next }
+            END { exit phase != 16 }
         ' "$work/trace" || ok=0
     fi
     if [ "$ok" -eq 1 ]; then
@@ -191,6 +195,21 @@ else
     failures=$((failures + 1))
 fi
 rm -f "$work/app-denylist.txt"
+
+cases=$((cases + 1))
+: > "$RDNA4_ACTIVATION_TEST_TRACE"
+rm -f "$RDNA4_ACTIVATION_TEST_TRACE.service-ready"
+rc=0
+RDNA4_ACTIVATION_PIPE_DISARMED=1 bash "$work/activate-native.sh" > "$work/output" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] &&
+   grep -Fxq 'garnettest accel pipereload 1' "$work/trace" &&
+   ! grep -Eq '^killall ' "$work/trace"; then
+    printf 'ACTIVATION_CASE_PASS disarmed-pipe-aborts-before-windowserver-restart\n'
+else
+    printf 'ACTIVATION_CASE_FAIL disarmed-pipe-aborts-before-windowserver-restart rc=%s\n' "$rc"
+    cat "$work/trace" "$work/output"
+    failures=$((failures + 1))
+fi
 
 printf 'ACTIVATION_SUITE cases=%s failures=%s hardware_commands=stubbed\n' "$cases" "$failures"
 [ "$failures" -eq 0 ]

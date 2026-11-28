@@ -80,8 +80,17 @@ case "$name" in
             pipeadopt) printf 'status : 0 (OK)\n';;
             pipeagdc) printf 'agdc status : 0 (PUBLISHED)\n';;
             fbname) exit 11;;
-            pipearm) printf '0xccf now : 1\n';;
-            pipereload) printf 'Restart Window OPEN\n';;
+            pipearm) printf '  accel+0xccf now         : 1 (255 = not readable)\n';;
+            pipereload)
+                if [ "${3:-0}" = 1 ]; then
+                    if [ "${RDNA4_ACTIVATION_PIPE_DISARMED:-0}" = 1 ]; then
+                        printf '  operator restart window : closed\n  pipe / GPU              : not armed (the window tolerates nothing) / ok\n'
+                    else
+                        printf '  operator restart window : OPEN, waiting for the old WindowServer client'\''s close\n  pipe / GPU              : ARMED / ok\n'
+                    fi
+                else
+                    printf '  operator restart window : OPEN, waiting for the old WindowServer client'\''s close\n  pipe / GPU              : not armed (the window tolerates nothing) / ok\n'
+                fi;;
         esac;;
     native-bundle-check|native-translate|touch|chmod|pgrep|killall|sleep) ;;
     *) exit 64;;

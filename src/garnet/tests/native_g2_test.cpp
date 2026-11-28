@@ -31,7 +31,7 @@
 #include <fstream>
 #include <sstream>
 #include "garnet_multisession_pure.h"
-#include "native_disp_pure.h"
+#include "native_disp_flow.h"
 
 using namespace rdna4native::g2;
 
@@ -393,11 +393,113 @@ static void t9b_budget_pressure() {
 }
 
 // ---- T10 ---------------------------------------------------------------------------------------------------------------------------------------------------
+struct ReloadArmEnv {
+    bool latch = true;
+    bool armedFlag = false;
+    bool hungFlag = false;
+    uint32_t factMask = rdna4disp::kNeedFacts;
+    uint64_t nowNs = 1000000000ull;
+    uint32_t lastAutoCause = rdna4disp::kAdNone;
+    uint64_t pipeAddr = 0xffffff8000400000ull;
+    uint8_t standinBuf[256] {};
+    rdna4disp::MdCache cache {};
+    rdna4disp::CrashGuard guardSt {};
+    rdna4disp::ReloadWin reloadSt {};
+    rdna4disp::ModeChangeWin modeChangeSt {};
+    rdna4disp::Ival ivalSt {};
+
+    bool latch_on() const { return latch; }
+    bool armed() const { return armedFlag; }
+    bool hung() const { return hungFlag; }
+    bool m6_on() const { return false; }
+    bool m6flip_on() const { return false; }
+    void m6_reset() {}
+    uint32_t pipe_inst(uint64_t) const { return rdna4m6::kInstDp; }
+    uint32_t facts() const { return factMask; }
+    bool accel_layout_ok() const { return true; }
+    rdna4disp::PipeProbe probe_pipe() const {
+        rdna4disp::PipeProbe p {};
+        p.accelOk = p.dmReadable = p.havePipe = p.classOurs = p.traced = p.backAccel = p.backDm = p.backFb = p.fbOurs = true;
+        p.count = 1u;
+        return p;
+    }
+    bool arm_write(uint8_t v) { armedFlag = (v != 0u); return true; }
+    void disarm() { armedFlag = false; }
+    void clear_autodisarm() { lastAutoCause = rdna4disp::kAdNone; }
+    void note_autodisarm(uint32_t cause) { lastAutoCause = cause; }
+    void note_reload(uint32_t) {}
+    void note_mode_change_exempt() {}
+    void note_md(uint32_t, uint64_t, uint64_t) {}
+    void note_init_fb(uint64_t, uint64_t) {}
+    void md_unprepare(uint64_t) {}
+    bool known_pipe(uint64_t p) const { return p == pipeAddr; }
+    uint8_t *standin(uint64_t) { return standinBuf; }
+    bool wr8(uint64_t, uint8_t) { return true; }
+    uint64_t now_ns() const { return nowNs; }
+    rdna4disp::MdCache &mdc() { return cache; }
+    rdna4disp::CrashGuard &guard() { return guardSt; }
+    rdna4disp::ReloadWin &rw() { return reloadSt; }
+    rdna4disp::ModeChangeWin &mc() { return modeChangeSt; }
+    rdna4disp::Ival &ivl() { return ivalSt; }
+};
+
 static void t10_close_disarm() {
-    using rdna4disp::ws_close_disarms;
+    using namespace rdna4disp;
     expect(ws_close_disarms(true, true), "WindowServer's session closing with the latch ON disarms");
     expect(!ws_close_disarms(true, false), "any other session closing (an admin tool, or a future non-admin app) never disarms");
     expect(!ws_close_disarms(false, true) && !ws_close_disarms(false, false), "latch OFF: nothing");
+
+    // Counterfactual: arm_flow(1) BEFORE reload_open_flow lets a +3 ms pre-restart WindowServer probe close auto-disarm.
+    {
+        ReloadArmEnv e;
+        expect_u("T10: arm before reload succeeds", arm_flow(e, 1ull), rdna4disp::kOk);
+        e.nowNs += 3000000ull;
+        expect(ws_client_closed_flow(e, true) && !e.armed() && e.lastAutoCause == kAdWsClose,
+               "T10: without an open reload window, a +3 ms WindowServer probe close auto-disarms");
+        e.nowNs += 3000000ull;
+        reload_open_flow(e);
+        expect(!e.armed(), "T10: opening reload after auto-disarm leaves the pipe disarmed");
+    }
+
+    // Fix: reload_open_flow BEFORE arm_flow(1) tolerates a pre-restart WindowServer probe close
+    // both before and after arm_flow(1), plus the subsequent killall close and new slot-267 init.
+    for (int closeBeforeArm = 0; closeBeforeArm < 2; ++closeBeforeArm) {
+        ReloadArmEnv e;
+        uint64_t remNs = 0ull, ret = 0ull;
+        reload_open_flow(e);
+        expect_u("T10: reload window opens while disarmed", reload_state_flow(e, &remNs), 1u);
+        if (closeBeforeArm) {
+            e.nowNs += 2000000ull;
+            expect(!ws_client_closed_flow(e, true) && !e.armed() && reload_state_flow(e, &remNs) == 1u,
+                   "T10: probe close while disarmed keeps the reload window open");
+        }
+        e.nowNs += 1000000ull;
+        expect_u("T10: arm_flow(1) succeeds after reload_open_flow", arm_flow(e, 1ull), rdna4disp::kOk);
+        expect(e.armed() && reload_state_flow(e, &remNs) == 1u && remNs > 0ull,
+               "T10: arm_flow(1) preserves the open reload window");
+        if (!closeBeforeArm) {
+            e.nowNs += 3000000ull;
+            expect(!ws_client_closed_flow(e, true) && e.armed() && reload_state_flow(e, &remNs) == 2u,
+                   "T10: +3 ms pre-restart probe close after arm_flow(1) is tolerated without auto-disarm");
+        }
+        e.nowNs += 3000000ull;
+        expect(!ws_client_closed_flow(e, true) && e.armed() && e.reloadSt.tolerated >= 1u,
+               "T10: killall WindowServer close inside the window stays armed");
+        e.nowNs += 50000000ull;
+        expect(init_fb_flow(e, e.pipeAddr, 0xffffff8000730000ull, &ret) == 1 && e.armed() && e.guardSt.n == 0u,
+               "T10: new WindowServer slot 267 stays armed and is exempted from the K3 restart guard");
+    }
+
+    // HUNG still auto-disarms and closes the reload window immediately.
+    {
+        ReloadArmEnv e;
+        uint64_t remNs = 0ull;
+        reload_open_flow(e);
+        expect_u("T10: arm before HUNG check", arm_flow(e, 1ull), rdna4disp::kOk);
+        e.hungFlag = true;
+        expect(hung_latched_flow(e) && !e.armed() && e.lastAutoCause == kAdHung && reload_state_flow(e, &remNs) == 0u,
+               "T10: HUNG still auto-disarms and shuts an open reload window");
+    }
 }
 
 // ---- T11: source pins -------------------------------------------------------------------------------------------------------------------------------------------

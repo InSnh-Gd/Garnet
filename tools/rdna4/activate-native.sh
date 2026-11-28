@@ -147,8 +147,11 @@ else
 fi
 touch /private/tmp/garnet-headless-no
 chmod 644 /private/tmp/garnet-headless-no
+# Open the 15 s operator restart window before arming so a pre-restart WindowServer probe
+# close cannot race between pipearm 1 and pipereload and trip auto-disarm.
+step '[Rr]estart [Ww]indow.*OPEN' pipereload
 step '0xccf now +: 1' pipearm 1
-step '[Rr]estart [Ww]indow' pipereload
+step 'pipe / GPU +: ARMED / ok' pipereload 1
 if pgrep -x WindowServer >/dev/null; then
     killall -9 WindowServer
 fi
