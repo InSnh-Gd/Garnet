@@ -132,7 +132,8 @@ inline int cab_enter(dcn41_dmub_ring &ring, CabState &state, const CabFront &fro
 	    (front.cursorEnabled && (!front.cursorWidth || front.cursorWidth > rdna4cursor::kCursorMaxDim ||
 	                            !front.cursorHeight || front.cursorHeight > rdna4cursor::kCursorMaxDim)))
 		return DCN41_E_STATE;
-	const uint32_t cursorBytes = rdna4cursor::mall_cursor_bytes(front.cursorEnabled, front.cursorHeight);
+	const uint32_t cursorBytes = rdna4cursor::mall_cursor_bytes(
+		front.cursorEnabled, front.cursorWidth, front.cursorHeight);
 	const uint8_t ways = cab_ways(display_budget(front.chip, front.vramBiosChannels), front.surfaceBytes, cursorBytes);
 	if (ways == kDoesNotFit) return DCN41_E_STATE;
 	auto *dev = ring.dev;

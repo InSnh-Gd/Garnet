@@ -71,21 +71,41 @@ struct MockCursorHw {
 
 void test_mall_cursor_uses_padded_footprint() {
 	using namespace rdna4cursor;
+	check(cursor_pitch_for_width(32u) == 64u && cursor_pitch_for_width(64u) == 64u,
+	      "widths <= 64 select 64-px cursor pitch");
+	check(cursor_pitch_for_width(0u) == 128u && cursor_pitch_for_width(65u) == 128u &&
+	      cursor_pitch_for_width(128u) == 128u,
+	      "zero or >64 widths select 128-px cursor pitch");
+	check(((cursor_control_word(true, 64u) >> 16) & 3u) == 0u,
+	      "cursor_control_word encodes PITCH=0 (64 px) for width <= 64");
+	check(((cursor_control_word(true, 65u) >> 16) & 3u) == 1u &&
+	      ((cursor_control_word(true, 128u) >> 16) & 3u) == 1u,
+	      "cursor_control_word encodes PITCH=1 (128 px) for width > 64");
 	check(mall_cursor_bytes(false, 128u) == 0u, "hidden cursor allocates no CAB bytes");
-	check(mall_cursor_bytes(true, 32u) == 0u, "16 KiB cursor fits SRAM");
-	check(mall_cursor_bytes(true, 33u) == 131072u, "CAB reserves one block plus alignment slack for the padded cursor");
+	check(mall_cursor_bytes(true, 32u) == 0u, "16 KiB cursor fits SRAM (2-arg compat)");
+	check(mall_cursor_bytes(true, 33u) == 131072u, "CAB reserves one block plus alignment slack for 128-px pitch");
 	check(mall_cursor_bytes(true, 128u) == 131072u, "128x128 ARGB cursor uses two CAB blocks");
+	check(mall_cursor_bytes(true, 64u, 64u) == 0u, "64x64 HiDPI cursor fits 16 KiB SRAM at 64-px pitch");
+	check(mall_cursor_bytes(true, 64u, 65u) == 131072u, "64x65 cursor exceeds 16 KiB SRAM");
+	check(mall_cursor_bytes(true, 128u, 32u) == 0u, "128x32 cursor fits 16 KiB SRAM at 128-px pitch");
+	check(mall_cursor_bytes(true, 128u, 33u) == 131072u, "128x33 cursor exceeds 16 KiB SRAM");
+	check(mall_cursor_bytes(true, 128u, 64u) == 131072u, "128x64 cursor exceeds 16 KiB SRAM");
 	check(mall_cursor_subvp_eligible(false, 0u, 0u), "hidden cursor does not limit SubVP");
-	check(mall_cursor_subvp_eligible(true, 64u, 32u), "cursor that fits SRAM permits SubVP");
-	check(!mall_cursor_subvp_eligible(true, 64u, 33u), "SubVP rejects cursor whose padded pitch exceeds SRAM");
+	check(mall_cursor_subvp_eligible(true, 64u, 32u), "64x32 cursor permits SubVP");
+	check(mall_cursor_subvp_eligible(true, 64u, 64u), "64x64 HiDPI cursor fits SRAM and permits SubVP");
+	check(!mall_cursor_subvp_eligible(true, 64u, 65u), "64x65 cursor exceeds SRAM and fails SubVP");
+	check(mall_cursor_subvp_eligible(true, 128u, 32u), "128x32 cursor fits SRAM and permits SubVP");
+	check(!mall_cursor_subvp_eligible(true, 128u, 33u), "128x33 cursor exceeds SRAM and fails SubVP");
+	check(!mall_cursor_subvp_eligible(true, 128u, 64u), "128x64 cursor exceeds SRAM and fails SubVP");
 	check(!mall_cursor_subvp_eligible(true, 0u, 0u), "SubVP rejects unknown visible cursor geometry");
 	check(mall_cursor_select(0xffu, 0u, true, 64u, 128u, false) == 0xfbu, "no allocation clears only the cursor bit");
 	check(mall_cursor_select(0xffu, 131071u, true, 64u, 128u, false) == 0xfbu, "undersized allocation cannot cache the cursor");
 	check(mall_cursor_select(0xffu, 131072u, false, 64u, 128u, false) == 0xfbu, "hidden cursor does not request MALL");
-	check(mall_cursor_select(0xffu, 131072u, true, 64u, 32u, false) == 0xfbu, "cursor that fits SRAM never requests MALL");
+	check(mall_cursor_select(0xffu, 131072u, true, 64u, 64u, false) == 0xfbu, "64x64 SRAM-fitting cursor never requests MALL");
 	check(mall_cursor_select(0xffu, 131072u, true, 64u, 128u, true) == 0xfbu, "phantom never requests cursor MALL");
 	check(mall_cursor_select(0xffu, 131072u, true, 64u, 129u, false) == 0xfbu, "unknown cursor geometry does not request MALL");
 	check(mall_cursor_select(0xfbu, 131072u, true, 64u, 128u, false) == 0xffu, "confirmed allocation enables only the cursor bit");
+	check(mall_cursor_select(0xfbu, 131072u, true, 128u, 64u, false) == 0xffu, "128x64 CAB allocation enables cursor MALL bit");
 
 	MockCursorHw mock;
 	CursorPlaneConfig cursor { 0u, 0x0080017ea000ull, 64u, 128u,
@@ -158,10 +178,19 @@ void test_allowlist_and_program_all_pipes() {
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSettings)] == (3u << 8),
 		      "CHUNK_HDL_ADJUST=3");
 
-		// CURSOR_CONTROL: EN=1, REQ_MODE=1(bit2), MODE=2(bits9:8), PITCH=1(128px bits17:16), LINES=2(4 lines bits25:24)
-		const uint32_t wantCtrl = 1u | (1u << 2) | (2u << 8) | (1u << 16) | (2u << 24);
-		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl,
-		      "CURSOR_CONTROL fields match EN=1 REQ_MODE=1 ARGB PITCH=128 LINES=4");
+		// CURSOR_CONTROL: EN=1, REQ_MODE=1(bit2), MODE=2(bits9:8), PITCH=0(64px bits17:16), LINES=2(4 lines bits25:24)
+		const uint32_t wantCtrl64 = 1u | (1u << 2) | (2u << 8) | (0u << 16) | (2u << 24);
+		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl64,
+		      "CURSOR_CONTROL fields match EN=1 REQ_MODE=1 ARGB PITCH=64 LINES=4 for 64-wide cursor");
+
+		// Verify >64 wide selects PITCH=1 (128 px).
+		cfg.width = 96u;
+		check(rdna4cursor::program_cursor_plane(mock.hw(), cfg), "program_cursor_plane 96-wide succeeds");
+		const uint32_t wantCtrl128 = 1u | (1u << 2) | (2u << 8) | (1u << 16) | (2u << 24);
+		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl128,
+		      "CURSOR_CONTROL fields match PITCH=128 for >64-wide cursor");
+		cfg.width = 64u;
+		check(rdna4cursor::program_cursor_plane(mock.hw(), cfg), "restore 64-wide cursor");
 
 		// Address split
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorAddr)] == 0x017ea000u,
@@ -249,10 +278,18 @@ void test_move_visibility_only_controls() {
 	cfg.enabled = false;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "move with visibility change");
 	check(mock.writes.size() == 7u, "7 writes on visibility toggle");
-	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(false),
-	      "visibility off clears CURSOR_ENABLE");
+	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(false, 64u),
+	      "visibility off clears CURSOR_ENABLE while preserving 64-px pitch");
 	check(mock.regs[rdna4cursor::kSeg2DppCursorCmControl] == rdna4cursor::cursor_cm_control_word(false),
 	      "visibility off clears CUR0_EN");
+
+	// Re-show via move_cursor_plane must preserve 64-px pitch (never reset to 128 px).
+	mock.clearLog();
+	cfg.enabled = true;
+	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "re-show 64x64 cursor via move_cursor_plane");
+	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(true, 64u) &&
+	      ((mock.regs[rdna4cursor::kSeg2HubpCursorControl] >> 16) & 3u) == 0u,
+	      "re-show preserves PITCH=0 (64 px) in CURSOR_CONTROL");
 
 	// Fail on intermediate write: lock must still be released.
 	mock.clearLog();
@@ -280,6 +317,24 @@ void test_pack_64x128_hidpi_and_premult() {
 	const uint32_t wantG = (128u * 128u + 127u) / 255u;
 	check(corner == ((0x80u << 24) | (wantR << 16) | (wantG << 8)), "64x128 premultiply + 128 stride");
 	check(dst[127u * 128u + 64u] == 0u && dst[64] == 0u, "padding columns beyond width=64 zeroed");
+
+	// pack_cursor_surface packs <=64 wide at 64-px stride and >64 wide at 128-px stride.
+	std::vector<uint32_t> src64(64u * 64u, 0u);
+	src64[0] = 0xff112233u;
+	src64[63u * 64u + 63u] = 0x80ff8000u;
+	dst.assign(rdna4cursor::kCursorPixels, 0xdeadbeefu);
+	rdna4cursor::pack_cursor_surface(src64.data(), 64u, 64u, dst.data());
+	check(dst[0] == 0xff112233u &&
+	      dst[63u * 64u + 63u] == ((0x80u << 24) | (wantR << 16) | (wantG << 8)) &&
+	      dst[64u * 64u] == 0u,
+	      "pack_cursor_surface packs 64x64 at 64-px stride and zeroes tail");
+
+	std::vector<uint32_t> src96(96u * 40u, 0u);
+	src96[39u * 96u + 95u] = 0xffaabbccu;
+	dst.assign(rdna4cursor::kCursorPixels, 0xdeadbeefu);
+	rdna4cursor::pack_cursor_surface(src96.data(), 96u, 40u, dst.data());
+	check(dst[39u * 128u + 95u] == 0xffaabbccu && dst[39u * 128u + 96u] == 0u,
+	      "pack_cursor_surface packs >64-wide at 128-px stride");
 
 	// Oversized input (>128) clamps safely without stride corruption.
 	std::vector<uint32_t> big(200u * 150u, 0xffffffffu);
