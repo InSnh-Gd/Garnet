@@ -94,6 +94,7 @@ struct StreamResult {
 	} phantomVertical;
 	rdna4det::HubpTtuTiming phantomLumaTtu[kMaxStreams];
 	rdna4det::HubpTtuTiming lumaTtu[kMaxStreams];
+	PipeHubpRegs mainHubpRegs[kMaxStreams];
 	PipeHubpRegs phantomHubpRegs[kMaxStreams];
 	GlobalSync globalSync, phantomGlobalSync;
 };

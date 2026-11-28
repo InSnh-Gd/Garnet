@@ -23,6 +23,8 @@ namespace rdna4fams2rt {
 constexpr uint32_t kNoPipe = 0xffffffffu;
 constexpr uint32_t kOtgDisablePollIters   = 1500u;
 constexpr uint32_t kOtgClockPollIters     = 100u;
+constexpr uint32_t kOtgLockPollIters      = 10u;   // 100 us at 10 us/step (optc3_lock)
+constexpr uint32_t kOtgUpdatePendingIters = 2500u; // 25 ms at 10 us/step (>1 full 60 Hz frame)
 constexpr uint32_t kHubpDrainPollIters    = 20u;   // 200 us at 10 us/step
 constexpr uint32_t kDmubInbox0AckIters    = 3000u; // 30 ms at 10 us/step (DMUB_CMD_DEFAULT_MAX_WAIT_US)
 
@@ -57,10 +59,16 @@ constexpr uint32_t kDpgSolidBlankCtrl       = 0x00001041u; // EN=1, MODE=4 (soli
 constexpr uint32_t kOptcDataSrcBypassMask   = 0xfff00000u;
 constexpr uint32_t kOptcDataSrcDisabled     = 0xffff0000u;
 constexpr uint32_t kOptcInClkOnBit          = 0x00000004u;
-constexpr uint32_t kOtgDisablePointShift    = 8u;
-constexpr uint32_t kOtgDisablePointEndFrame = (2u << kOtgDisablePointShift); // OTG_DISABLE_POINT_CNTL=2
-constexpr uint32_t kOtgCtrlClearMask        = 0x00000301u; // MASTER_EN[0] | DISABLE_POINT_CNTL[9:8]
-constexpr uint32_t kOtgBusyMask             = (1u << 16);  // OTG_CLOCK_CONTROL.OTG_BUSY[16]
+constexpr uint32_t kOtgDisablePointShift      = 8u;
+constexpr uint32_t kOtgDisablePointEndFrame   = (2u << kOtgDisablePointShift); // OTG_DISABLE_POINT_CNTL=2
+constexpr uint32_t kOtgCtrlClearMask          = 0x00000301u; // MASTER_EN[0] | DISABLE_POINT_CNTL[9:8]
+constexpr uint32_t kOtgBusyMask               = (1u << 16);  // OTG_CLOCK_CONTROL.OTG_BUSY[16]
+constexpr uint32_t kSeg2Otg0GlobalCtrl2       = 0x1b90u;     // OTG0_OTG_GLOBAL_CONTROL2 (stride 0x80)
+constexpr uint32_t kOtgMasterLockSelShift     = 25u;         // OTG_MASTER_UPDATE_LOCK_SEL[27:25]
+constexpr uint32_t kOtgMasterLockSelMask      = 0x0e000000u;
+constexpr uint32_t kOtgUpdateLockStatusMask   = (1u << 8);   // OTG_MASTER_UPDATE_LOCK.UPDATE_LOCK_STATUS[8]
+constexpr uint32_t kOtgDcRegUpdatePendingMask = (1u << 4);   // OTG_PIPE_UPDATE_STATUS.OTG_DC_REG_UPDATE_PENDING[4]
+constexpr uint32_t kOtgPstateKeepoutMask      = 0x00007fffu; // OTG_PSTATE_REGISTER.OTG_PSTATE_KEEPOUT_START[14:0]
 
 // DMU seg3 (BASE_IDX 3, default 0x9000) MPC offsets inside dcn41_allow_ranges.h [0x9000..0x91ef], [0x92b2..0x935c].
 constexpr uint32_t kSeg3Mpcc0TopSel         = 0x0000u; // MPCC0_MPCC_TOP_SEL (stride 0x15)
@@ -589,6 +597,116 @@ inline void disarm_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe,
 	(void)clear_arb_mall_ss(hw);
 }
 
+// Program DML2.1 double-buffered HUBP requestor, DLG deadline, global TTU, and DEBUG_DB
+// (Linux hubp401_program_requestor + hubp401_program_deadline + hubp401_setup_interdependent).
+// Preserves unrelated HUBPRET_CONTROL bits (crossbar/pack/spare) via baseHubpRet.
+inline bool program_hubp_rq_dlg(const rdna4det::Hw &hw, uint32_t pipe, uint32_t baseHubpRet,
+                                const rdna4dml::PipeHubpRegs &r) {
+	if (!hw.wrSeg2 || pipe >= rdna4det::kNumPipes || !r.valid || baseHubpRet == UINT32_MAX) {
+		return false;
+	}
+	const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
+	const uint32_t reqSizeCfg =
+		(r.swathHeight & 0x7u) |
+		((r.pteRowHeightLinear & 0x7u) << 4) |
+		((r.chunkSize & 0x7u) << 8) |
+		((r.minChunkSize & 0x3u) << 11) |
+		((r.dpteGroupSize & 0x7u) << 20) |
+		((r.mpteGroupSize & 0x7u) << 24);
+	const uint32_t expMode =
+		(r.drqExpansionMode & 0x3u) |
+		((r.crqExpansionMode & 0x3u) << 2) |
+		((r.mrqExpansionMode & 0x3u) << 4) |
+		((r.prqExpansionMode & 0x3u) << 6);
+	const uint32_t hubpRet = (baseHubpRet & ~kHubpRetPlane1BaseMask) |
+		((r.plane1BaseAddress << 4) & kHubpRetPlane1BaseMask);
+	const uint32_t globalTtu =
+		(r.minTtuVblank & 0x00ffffffu) | ((r.qosLevelFlip & 0xfu) << 28);
+	const uint32_t blank0 =
+		(r.refcycHBlankEnd & 0x1fffu) | ((r.dlgVBlankEnd & 0x7fffu) << 16);
+	const uint32_t afterSc =
+		(r.refcycXAfterScaler & 0x1fffu) | ((r.dstYAfterScaler & 0x7u) << 16);
+	const uint32_t prefetch =
+		(r.vratioPrefetch & 0x3fffffu) | ((r.dstYPrefetch & 0xffu) << 24);
+	const uint32_t vblank0 =
+		(r.dstYPerVmVblank & 0x7fu) | ((r.dstYPerRowVblank & 0x3fu) << 8);
+	const uint32_t flip0 =
+		(r.dstYPerVmFlip & 0x7fu) | ((r.dstYPerRowFlip & 0x3fu) << 8);
+	const uint32_t perLinePre =
+		(r.refcycPerLineDeliveryPreL & 0x1fffu) | ((r.refcycPerLineDeliveryPreC & 0x1fffu) << 16);
+	const uint32_t perLine =
+		(r.refcycPerLineDeliveryL & 0x1fffu) | ((r.refcycPerLineDeliveryC & 0x1fffu) << 16);
+
+	return hw.wrSeg2(hw.cookie, kSeg2HubpRet0Control + hb, hubpRet) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0ExpMode + hb, expMode) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfg + hb, reqSizeCfg) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfgC + hb, 0u) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0DebugDb + hb, kHubpDebugDbMissionMode) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank0 + hb, blank0) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank1 + hb, r.minDstYNextStart & 0x3ffffu) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0DstDim + hb, r.refcycPerHTotal & 0x1fffffu) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0AfterSc + hb, afterSc) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0RefToPix + hb, r.refFreqToPixFreq & 0x1fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Prefetch + hb, prefetch) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0PrefetchC + hb, r.vratioPrefetchC & 0x3fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank0 + hb, vblank0) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Vblank1 + hb, r.refcycPerPteGroupVblankL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank3 + hb, r.refcycPerMetaChunkVblankL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip0 + hb, flip0) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip1 + hb, r.refcycPerPteGroupFlipL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip2 + hb, r.refcycPerMetaChunkFlipL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom0 + hb, r.dstYPerPteRowNomL & 0x1ffffu) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Nom1 + hb, r.refcycPerPteGroupNomL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom4 + hb, r.dstYPerMetaRowNomL & 0x1ffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom5 + hb, r.refcycPerMetaChunkNomL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0PerLineP + hb, perLinePre) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0PerLine + hb, perLine) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0DrqLimit + hb, r.dstYDeltaDrqLimit & 0x7fffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
+}
+
+// Atomically update active main-pipe DML2.1 RQ/DLG/TTU and OTG_PSTATE_KEEPOUT under
+// OTG_MASTER_UPDATE_LOCK (Linux optc3_lock -> hubp401_setup/interdependent -> optc1_unlock),
+// then wait for OTG_DC_REG_UPDATE_PENDING==0 so hardware latches before SubVP/FAMS2 arming.
+// Leaves OTG_VSTARTUP/VUPDATE/VREADY and VTG untouched on the live pipe.
+inline bool program_main_hubp_locked(const rdna4det::Hw &hw, uint32_t mainPipe,
+                                     const rdna4dml::PipeHubpRegs &r,
+                                     const rdna4det::HubpTtuTiming &ttu,
+                                     uint32_t pstateKeepoutStartLines) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || mainPipe >= rdna4det::kNumPipes || !r.valid) return false;
+	const uint32_t mh = mainPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t ob = mainPipe * rdna4modeset::kSeg2OtgStride;
+	const uint32_t mainRet = hw.rdSeg2(hw.cookie, kSeg2HubpRet0Control + mh);
+	const uint32_t global2 = hw.rdSeg2(hw.cookie, kSeg2Otg0GlobalCtrl2 + ob);
+	const bool writePstate = pstateKeepoutStartLines > 0u && pstateKeepoutStartLines <= kOtgPstateKeepoutMask;
+	const uint32_t pstateCur = writePstate ? hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob) : 0u;
+	if (mainRet == UINT32_MAX || global2 == UINT32_MAX || (writePstate && pstateCur == UINT32_MAX)) {
+		return false;
+	}
+
+	const uint32_t nextGlobal2 =
+		(global2 & ~kOtgMasterLockSelMask) | ((mainPipe << kOtgMasterLockSelShift) & kOtgMasterLockSelMask);
+	if (!hw.wrSeg2(hw.cookie, kSeg2Otg0GlobalCtrl2 + ob, nextGlobal2)) return false;
+	if (!hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0MasterLock + ob, 1u)) return false;
+
+	bool ok = poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0MasterLock + ob,
+	                         kOtgUpdateLockStatusMask, true, kOtgLockPollIters);
+	if (ok) {
+		ok = program_hubp_rq_dlg(hw, mainPipe, mainRet, r) &&
+		     rdna4det::program_hubp_ttu(hw, mainPipe, ttu);
+		if (ok && writePstate) {
+			const uint32_t nextPstate =
+				(pstateCur & ~kOtgPstateKeepoutMask) | (pstateKeepoutStartLines & kOtgPstateKeepoutMask);
+			ok = hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob, nextPstate);
+		}
+	}
+	const bool unlocked = hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0MasterLock + ob, 0u);
+	if (!ok || !unlocked) return false;
+
+	return poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0PipeUpd + ob,
+	                      kOtgDcRegUpdatePendingMask, false, kOtgUpdatePendingIters);
+}
+
 // Mirror live main HUBP surface/format/VMID state onto the blanked phantom HUBP and
 // program phantom RQ, DLG, global TTU, and HUBP_VREADY_AT_OR_AFTER_VSYNC directly from DML2.1.
 // Fails closed before touching phantom registers if the main surface is absent, TMZ, DCC, or tiled.
@@ -670,66 +788,8 @@ inline bool mirror_main_hubp_to_phantom(const rdna4det::Hw &hw, uint32_t mainPip
 		if (val == UINT32_MAX || !hw.wrSeg2(hw.cookie, off + ph, val)) return false;
 	}
 
-	// Program phantom requestor, DLG deadline, and global TTU directly from DML2.1
-	// (hubp401_program_requestor + hubp401_program_deadline + hubp401_setup_interdependent).
-	const uint32_t reqSizeCfg =
-		(r.swathHeight & 0x7u) |
-		((r.pteRowHeightLinear & 0x7u) << 4) |
-		((r.chunkSize & 0x7u) << 8) |
-		((r.minChunkSize & 0x3u) << 11) |
-		((r.dpteGroupSize & 0x7u) << 20) |
-		((r.mpteGroupSize & 0x7u) << 24);
-	const uint32_t expMode =
-		(r.drqExpansionMode & 0x3u) |
-		((r.crqExpansionMode & 0x3u) << 2) |
-		((r.mrqExpansionMode & 0x3u) << 4) |
-		((r.prqExpansionMode & 0x3u) << 6);
-	const uint32_t hubpRet = (mainRet & ~kHubpRetPlane1BaseMask) |
-		((r.plane1BaseAddress << 4) & kHubpRetPlane1BaseMask);
-	const uint32_t globalTtu =
-		(r.minTtuVblank & 0x00ffffffu) | ((r.qosLevelFlip & 0xfu) << 28);
-	const uint32_t phBlank0 =
-		(r.refcycHBlankEnd & 0x1fffu) | ((r.dlgVBlankEnd & 0x7fffu) << 16);
-	const uint32_t phAfterSc =
-		(r.refcycXAfterScaler & 0x1fffu) | ((r.dstYAfterScaler & 0x7u) << 16);
-	const uint32_t phPrefetch =
-		(r.vratioPrefetch & 0x3fffffu) | ((r.dstYPrefetch & 0xffu) << 24);
-	const uint32_t phVblank0 =
-		(r.dstYPerVmVblank & 0x7fu) | ((r.dstYPerRowVblank & 0x3fu) << 8);
-	const uint32_t phFlip0 =
-		(r.dstYPerVmFlip & 0x7fu) | ((r.dstYPerRowFlip & 0x3fu) << 8);
-	const uint32_t phPerLinePre =
-		(r.refcycPerLineDeliveryPreL & 0x1fffu) | ((r.refcycPerLineDeliveryPreC & 0x1fffu) << 16);
-	const uint32_t phPerLine =
-		(r.refcycPerLineDeliveryL & 0x1fffu) | ((r.refcycPerLineDeliveryC & 0x1fffu) << 16);
 	const uint32_t phVpDim = ((phantomVActive & 0xffffu) << 16) | vpWidth;
-
-	return hw.wrSeg2(hw.cookie, kSeg2HubpRet0Control + ph, hubpRet) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0ExpMode + ph, expMode) &&
-	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfg + ph, reqSizeCfg) &&
-	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfgC + ph, 0u) &&
-	       hw.wrSeg2(hw.cookie, kSeg2Hubp0DebugDb + ph, kHubpDebugDbMissionMode) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank0 + ph, phBlank0) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank1 + ph, r.minDstYNextStart & 0x3ffffu) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0DstDim + ph, r.refcycPerHTotal & 0x1fffffu) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0AfterSc + ph, phAfterSc) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0RefToPix + ph, r.refFreqToPixFreq & 0x1fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Prefetch + ph, phPrefetch) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0PrefetchC + ph, r.vratioPrefetchC & 0x3fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank0 + ph, phVblank0) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Vblank1 + ph, r.refcycPerPteGroupVblankL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank3 + ph, r.refcycPerMetaChunkVblankL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip0 + ph, phFlip0) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip1 + ph, r.refcycPerPteGroupFlipL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip2 + ph, r.refcycPerMetaChunkFlipL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom0 + ph, r.dstYPerPteRowNomL & 0x1ffffu) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Nom1 + ph, r.refcycPerPteGroupNomL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom4 + ph, r.dstYPerMetaRowNomL & 0x1ffffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom5 + ph, r.refcycPerMetaChunkNomL & 0x7fffffu) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0PerLineP + ph, phPerLinePre) &&
-	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0PerLine + ph, phPerLine) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0DrqLimit + ph, r.dstYDeltaDrqLimit & 0x7fffu) &&
-	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0GlobalTtu + ph, globalTtu) &&
+	return program_hubp_rq_dlg(hw, phantomPipe, mainRet, r) &&
 	       hw.wrSeg2(hw.cookie, kSeg2Hubp0PriVpDim + ph, phVpDim) &&
 	       hw.wrSeg2(hw.cookie, kSeg2Hubp0SecVpDim + ph, phVpDim) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0FlipCtrl + ph, 0u) &&
@@ -1286,7 +1346,8 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	    !rdna4det::program_hubbub_watermarks(ops.hw, wm, /*safeToLower=*/true) ||
 	    !rdna4det::program_hubbub_arbiter(ops.hw, plan.solved.pstateStallThreshold,
 	                                      plan.solved.allowSdpifRateLimitWhenCstateReq) ||
-	    !rdna4det::program_hubp_ttu(ops.hw, ctx.mainPipe, stream.lumaTtu[0])) {
+	    !program_main_hubp_locked(ops.hw, ctx.mainPipe, stream.mainHubpRegs[0], stream.lumaTtu[0],
+	                              stream.globalSync.pstateKeepoutStartLines)) {
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;
 	}

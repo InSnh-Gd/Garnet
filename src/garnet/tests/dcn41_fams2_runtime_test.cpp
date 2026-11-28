@@ -93,6 +93,11 @@ struct MockRuntime {
 	uint32_t dpgPendingDelayPolls = 0u;
 	uint32_t dpgPending[rdna4det::kNumPipes] {};
 	uint32_t dpgPollCount[rdna4det::kNumPipes] {};
+	uint32_t otgUpdatePendingDelayPolls = 0u;
+	uint32_t otgUpdatePending[rdna4det::kNumPipes] {};
+	uint32_t otgUpdatePollCount[rdna4det::kNumPipes] {};
+	bool stallOtgMasterLock = false;
+	bool stallOtgUpdatePending = false;
 	uint32_t inbox0AckDelayPolls = 0u;
 	uint32_t inbox0AckPending = 0u;
 	uint32_t inbox0AckPollCount = 0u;
@@ -182,7 +187,11 @@ struct MockRuntime {
 			otgBusyPollCount[p] = 0u;
 			dpgPending[p] = 0u;
 			dpgPollCount[p] = 0u;
+			otgUpdatePending[p] = 0u;
+			otgUpdatePollCount[p] = 0u;
 		}
+		stallOtgMasterLock = false;
+		stallOtgUpdatePending = false;
 		inbox0AckPending = 0u;
 		inbox0AckPollCount = 0u;
 		stallInbox0Lock = false;
@@ -205,6 +214,8 @@ struct MockRuntime {
 			if (p == mainPipe) {
 				regs[rdna4det::kSeg2Otg0Control + ob] = rdna4det::kOtgActiveMask;
 				regs[rdna4modeset::kSeg2Otg0HTimingCntl + ob] = 0x00000101u;
+				regs[rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + ob] = 0x00010400u;
+				regs[rdna4modeset::kSeg2Otg0PstateReg + ob] = 0x05100022u;
 				regs[DCN41_HUBP_DCHUBP_CNTL(p)] =
 				    (p << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
 				    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
@@ -305,6 +316,14 @@ struct MockRuntime {
 						self->regs[off] &= ~rdna4fams2rt::kDpgPendingMask;
 					}
 				}
+			} else if (off == rdna4modeset::kSeg2Otg0PipeUpd + p * rdna4modeset::kSeg2OtgStride) {
+				++self->otgUpdatePollCount[p];
+				if (!self->stallOtgUpdatePending && self->otgUpdatePending[p] > 0u) {
+					--self->otgUpdatePending[p];
+					if (self->otgUpdatePending[p] == 0u) {
+						self->regs[off] &= ~rdna4fams2rt::kOtgDcRegUpdatePendingMask;
+					}
+				}
 			}
 		}
 		if (off == rdna4fams2::kSeg2DmubScratch17) {
@@ -383,6 +402,23 @@ struct MockRuntime {
 				} else {
 					val |= (1u << 16);
 					self->regs[clkOff] |= rdna4fams2rt::kOtgBusyMask;
+				}
+			} else if (off == rdna4modeset::kSeg2Otg0MasterLock + ob) {
+				if ((val & 1u) != 0u) {
+					if (!self->stallOtgMasterLock) {
+						val |= rdna4fams2rt::kOtgUpdateLockStatusMask;
+					}
+				} else {
+					val &= ~rdna4fams2rt::kOtgUpdateLockStatusMask;
+					if (self->stallOtgUpdatePending || self->otgUpdatePendingDelayPolls > 0u) {
+						self->regs[rdna4modeset::kSeg2Otg0PipeUpd + ob] |=
+						    rdna4fams2rt::kOtgDcRegUpdatePendingMask;
+						self->otgUpdatePending[p] = self->otgUpdatePendingDelayPolls;
+					} else {
+						self->regs[rdna4modeset::kSeg2Otg0PipeUpd + ob] &=
+						    ~rdna4fams2rt::kOtgDcRegUpdatePendingMask;
+						self->otgUpdatePending[p] = 0u;
+					}
 				}
 			} else if (off == DCN41_HUBP_DCHUBP_CNTL(p)) {
 				if ((val & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u) {
@@ -609,9 +645,18 @@ void test_non_dsc_crb_and_allowlist() {
 		       hw.regs[rdna4det::kSeg2WmUrgB] == plan.solved.watermarks[1].urgent,
 		       "HUBBUB watermark sets A and B match solved cycles");
 		const uint32_t hb = mainPipe * rdna4det::kSeg2HubpStride;
-		expect(hw.regs[rdna4det::kSeg2HubpReq0Ttu0 + hb] != 0u &&
-		       hw.regs[rdna4det::kSeg2HubpReq0Ttu1 + hb] != 0u,
-		       "HUBP TTU registers are programmed on the active main pipe");
+		const uint32_t ob = mainPipe * rdna4modeset::kSeg2OtgStride;
+		const auto &mainRegs = plan.solved.streams[0].mainHubpRegs[0];
+		expect(mainRegs.valid &&
+		       hw.regs[rdna4det::kSeg2HubpReq0Ttu0 + hb] != 0u &&
+		       hw.regs[rdna4det::kSeg2HubpReq0Ttu1 + hb] != 0u &&
+		       hw.regs[rdna4fams2rt::kSeg2Hubp0DebugDb + hb] == rdna4fams2rt::kHubpDebugDbMissionMode &&
+		       hw.regs[rdna4modeset::kSeg2HubpReq0DstDim + hb] == (mainRegs.refcycPerHTotal & 0x1fffffu) &&
+		       hw.regs[rdna4modeset::kSeg2HubpReq0RefToPix + hb] == (mainRegs.refFreqToPixFreq & 0x1fffffu) &&
+		       (hw.regs[rdna4fams2rt::kSeg2HubpRet0Control + hb] & ~rdna4fams2rt::kHubpRetPlane1BaseMask) ==
+		           0x00e40000u &&
+		       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock + ob] & 1u) == 0u,
+		       "main HUBP RQ/DLG/TTU/DEBUG_DB are programmed under OTG_MASTER_UPDATE_LOCK while preserving HUBPRET crossbar bits");
 		expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(mainPipe)] & rdna4cursor::kMallUseForCursorBit) == 0u &&
 		       (hw.regs[DCN41_DCHUBBUB_ARB_MALL_CNTL] & DCN41_DCHUBBUB_ARB_MALL_CNTL__GLOBAL_USE_MALL_FOR_SS_MASK) == 0u,
 		       "USE_MALL_FOR_CURSOR and Static Screen CAB stay off when SubVP is inactive");
@@ -636,6 +681,7 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		MockRuntime hw(tc.mainPipe);
 		hw.otgBusyDelayPolls = 2u;
 		hw.dpgPendingDelayPolls = 2u;
+		hw.otgUpdatePendingDelayPolls = 2u;
 		rdna4fams2rt::SolvePlan plan {};
 		const auto req = make_req(tc.asic, tc.channels, tc.mode);
 		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan) && plan.valid,
@@ -688,7 +734,87 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			const uint32_t mh = tc.mainPipe * rdna4det::kSeg2HubpStride;
 			const uint32_t ph = phPipe * rdna4det::kSeg2HubpStride;
 			const auto &pv = plan.solved.streams[0].phantomVertical;
+			const auto &mainRegs = plan.solved.streams[0].mainHubpRegs[0];
 			const auto &phRegs = plan.solved.streams[0].phantomHubpRegs[0];
+			const uint32_t mainOb = tc.mainPipe * rdna4modeset::kSeg2OtgStride;
+			const uint32_t wantMainReqSize =
+				(mainRegs.swathHeight & 0x7u) |
+				((mainRegs.pteRowHeightLinear & 0x7u) << 4) |
+				((mainRegs.chunkSize & 0x7u) << 8) |
+				((mainRegs.minChunkSize & 0x3u) << 11) |
+				((mainRegs.dpteGroupSize & 0x7u) << 20) |
+				((mainRegs.mpteGroupSize & 0x7u) << 24);
+			const uint32_t wantMainExp =
+				(mainRegs.drqExpansionMode & 0x3u) |
+				((mainRegs.crqExpansionMode & 0x3u) << 2) |
+				((mainRegs.mrqExpansionMode & 0x3u) << 4) |
+				((mainRegs.prqExpansionMode & 0x3u) << 6);
+			expect(mainRegs.valid &&
+			       hw.regs[rdna4fams2rt::kSeg2Hubp0ReqSizeCfg + mh] == wantMainReqSize &&
+			       hw.regs[rdna4fams2rt::kSeg2Hubp0ReqSizeCfg + mh] ==
+			           hw.regs[rdna4fams2rt::kSeg2Hubp0ReqSizeCfg + ph] &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0ExpMode + mh] == wantMainExp &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0ExpMode + mh] ==
+			           hw.regs[rdna4fams2rt::kSeg2HubpReq0ExpMode + ph] &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0Blank0 + mh] ==
+			           ((mainRegs.refcycHBlankEnd & 0x1fffu) | ((mainRegs.dlgVBlankEnd & 0x7fffu) << 16)) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0Blank1 + mh] == (mainRegs.minDstYNextStart & 0x3ffffu) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0DstDim + mh] == (mainRegs.refcycPerHTotal & 0x1fffffu) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0RefToPix + mh] == (mainRegs.refFreqToPixFreq & 0x1fffffu) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0PerLineP + mh] ==
+			           ((mainRegs.refcycPerLineDeliveryPreL & 0x1fffu) |
+			            ((mainRegs.refcycPerLineDeliveryPreC & 0x1fffu) << 16)) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0PerLine + mh] ==
+			           ((mainRegs.refcycPerLineDeliveryL & 0x1fffu) |
+			            ((mainRegs.refcycPerLineDeliveryC & 0x1fffu) << 16)) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0Prefetch + mh] ==
+			           ((mainRegs.vratioPrefetch & 0x3fffffu) | ((mainRegs.dstYPrefetch & 0xffu) << 24)) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0GlobalTtu + mh] ==
+			           ((mainRegs.minTtuVblank & 0x00ffffffu) | ((mainRegs.qosLevelFlip & 0xfu) << 28)) &&
+			       hw.regs[rdna4fams2rt::kSeg2Hubp0DebugDb + mh] == rdna4fams2rt::kHubpDebugDbMissionMode &&
+			       (hw.regs[rdna4fams2rt::kSeg2HubpRet0Control + mh] & ~rdna4fams2rt::kHubpRetPlane1BaseMask) ==
+			           0x00e40000u &&
+			       hw.regs[rdna4modeset::kSeg2Otg0PstateReg + mainOb] ==
+			           (0x05100000u | (plan.solved.streams[0].globalSync.pstateKeepoutStartLines &
+			                           rdna4fams2rt::kOtgPstateKeepoutMask)) &&
+			       ((hw.regs[rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + mainOb] &
+			         rdna4fams2rt::kOtgMasterLockSelMask) >>
+			        rdna4fams2rt::kOtgMasterLockSelShift) == tc.mainPipe &&
+			       (hw.regs[rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + mainOb] &
+			        ~rdna4fams2rt::kOtgMasterLockSelMask) == 0x00010400u &&
+			       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock + mainOb] & 1u) == 0u &&
+			       hw.otgUpdatePending[tc.mainPipe] == 0u && hw.otgUpdatePollCount[tc.mainPipe] >= 2u,
+			       "main HUBP DML2.1 RQ/DLG/GLOBAL_TTU and OTG_PSTATE_KEEPOUT latch under OTG_MASTER_UPDATE_LOCK and match phantom chunk/expansion geometry");
+			size_t idxMainLockSel = SIZE_MAX, idxMainLockOn = SIZE_MAX, idxMainReqWr = SIZE_MAX;
+			size_t idxMainLockOff = SIZE_MAX, idxMainUpdPoll = SIZE_MAX, idxPhantomBlank = SIZE_MAX;
+			for (size_t i = 0u; i < hw.accessLog.size(); ++i) {
+				const auto &a = hw.accessLog[i];
+				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + mainOb &&
+				    idxMainLockSel == SIZE_MAX) {
+					idxMainLockSel = i;
+				}
+				if (a.isWrite && a.off == rdna4modeset::kSeg2Otg0MasterLock + mainOb) {
+					if ((a.val & 1u) != 0u && idxMainLockOn == SIZE_MAX) idxMainLockOn = i;
+					else if ((a.val & 1u) == 0u && idxMainLockOn != SIZE_MAX && idxMainLockOff == SIZE_MAX)
+						idxMainLockOff = i;
+				}
+				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Hubp0ReqSizeCfg + mh &&
+				    idxMainReqWr == SIZE_MAX) {
+					idxMainReqWr = i;
+				}
+				if (!a.isWrite && a.off == rdna4modeset::kSeg2Otg0PipeUpd + mainOb &&
+				    idxMainLockOff != SIZE_MAX && idxMainUpdPoll == SIZE_MAX) {
+					idxMainUpdPoll = i;
+				}
+				if (a.isWrite && a.off == DCN41_HUBP_DCHUBP_CNTL(phPipe) &&
+				    idxPhantomBlank == SIZE_MAX) {
+					idxPhantomBlank = i;
+				}
+			}
+			expect(idxMainLockSel < idxMainLockOn && idxMainLockOn < idxMainReqWr &&
+			       idxMainReqWr < idxMainLockOff && idxMainLockOff < idxMainUpdPoll &&
+			       idxMainUpdPoll < idxPhantomBlank && idxPhantomBlank != SIZE_MAX,
+			       "main HUBP DML2.1 update completes OTG lock -> writes -> unlock -> PIPE_UPDATE_STATUS==0 strictly before phantom pipe bringup");
 			const uint64_t pixHz = static_cast<uint64_t>(tc.mode.pixelKHz) * 1000ull;
 			const uint64_t refHz = static_cast<uint64_t>(plan.input.soc.references.dpRefKHz) * 1000ull;
 			const uint32_t wantDtoInt = static_cast<uint32_t>(pixHz / refHz);
@@ -1629,6 +1755,30 @@ void test_arbiter_inbox0_lock_and_flip_route_guards() {
 		expect(!dr.dmubDisabled && hw.dmubBatches == 0u && dr.pipesCleared && dr.dalsmcDisarmed &&
 		       !state.fams2Armed && !state.subvpArmed && !hw.flipRouteActive,
 		       "disarm with INBOX0 lock timeout fails closed on DMUB submit while still clearing pipes, flip route, and DALSMC");
+	}
+
+	// OTG_MASTER_UPDATE_LOCK status timeout unlocks OTG0 and fails closed without arming SubVP/FAMS2.
+	{
+		MockRuntime hw(0u);
+		hw.stallOtgMasterLock = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 85u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock] & 1u) == 0u &&
+		       hw.dmubBatches == 0u && !state.fams2Armed && !state.subvpArmed,
+		       "OTG_MASTER_UPDATE_LOCK status timeout unlocks OTG and fails closed without arming SubVP/FAMS2");
+	}
+
+	// OTG_DC_REG_UPDATE_PENDING stall after unlock fails closed without arming SubVP/FAMS2.
+	{
+		MockRuntime hw(0u);
+		hw.stallOtgUpdatePending = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 86u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock] & 1u) == 0u &&
+		       hw.dmubBatches == 0u && !state.fams2Armed && !state.subvpArmed,
+		       "OTG_DC_REG_UPDATE_PENDING stall fails closed before arming SubVP/FAMS2");
 	}
 }
 
