@@ -493,9 +493,12 @@ kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
     case BringupStage::SDMAInit: {
         kern_return_t r = ensure_gfxhub_gart(ctx);
         if (r != kIOReturnSuccess) return r;
-        // NBIO S2A doorbell range for SDMA0 (Linux sdma_v7_0_gfx_resume via nbio->sdma_doorbell_range):
-        // index = doorbell_index.sdma_engine[0] << 1 (64-bit doorbells), range size 20.
-        r = nbif_v6_3_1_sdma_doorbell_range(dev, 0, true, (int)(dev.doorbell.index.sdma_engine[0] << 1), 20);
+        // NBIO S2A entry 2 covers all SDMA instances (Linux sdma_v7_0_gfx_resume / nbif_v6_3_1.c):
+        // [sdma_engine[0] << 1, +sdma_doorbell_range * kSDMAInstanceCount) routes both SDMA0 and SDMA1.
+        r = nbif_v6_3_1_sdma_doorbell_range(
+            dev, 0, true,
+            static_cast<int>(sdma_nbif_doorbell_range_offset(dev.doorbell.index)),
+            static_cast<int>(sdma_nbif_doorbell_range_size(dev.doorbell.index)));
         if (r != kIOReturnSuccess) return r;
         r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
         if (r != kIOReturnSuccess) return r;

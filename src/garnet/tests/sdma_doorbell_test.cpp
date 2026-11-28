@@ -1,5 +1,6 @@
 #include "amdgpu_sdma.h"
 #include "amdgpu_gmc.h"
+#include "nbif_v6_3_1.h"
 
 #include <array>
 #include <cstdio>
@@ -138,6 +139,83 @@ int main() {
     registers[status] = 1;
     check(sdma_quiesce_for_teardown(dev, clean) == kIOReturnSuccess && !clean.enabled,
           "healthy idle engine with confirmed disabled queue can be torn down");
+
+    // NBIF 6.3.1 S2A entry 2 SDMA doorbell window covers every active SDMA instance
+    // (both SDMA0 and SDMA1 64-bit doorbells) with zero overlap against CP, IH, or MES.
+    {
+        const uint32_t entry2Reg = 0x100u + regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL;
+        registers[entry2Reg] = 0u;
+        const DoorbellIndex &idx = dev.doorbell.index;
+        const uint32_t wantOffset = sdma_nbif_doorbell_range_offset(idx);
+        const uint32_t wantSize = sdma_nbif_doorbell_range_size(idx);
+        const kern_return_t rangeKr = nbif_v6_3_1_sdma_doorbell_range(
+            dev, 0, true, static_cast<int>(wantOffset), static_cast<int>(wantSize));
+        const uint32_t raw = registers[entry2Reg];
+        const uint32_t enabled = REG_GET_FIELD(raw, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                               S2A_DOORBELL_PORT2_ENABLE);
+        const uint32_t awid = REG_GET_FIELD(raw, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                            S2A_DOORBELL_PORT2_AWID);
+        const uint32_t awaddr = REG_GET_FIELD(raw, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                              S2A_DOORBELL_PORT2_AWADDR_31_28_VALUE);
+        const uint32_t progOffset = REG_GET_FIELD(raw, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                                  S2A_DOORBELL_PORT2_RANGE_OFFSET);
+        const uint32_t progSize = REG_GET_FIELD(raw, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                                S2A_DOORBELL_PORT2_RANGE_SIZE);
+        const uint32_t winStart = progOffset;
+        const uint32_t winEnd = progOffset + progSize;
+        check(rangeKr == kIOReturnSuccess && enabled == 1u &&
+                  awid == NBIF_V6_3_1_SDMA0_AWID &&
+                  awaddr == NBIF_V6_3_1_SDMA0_AWADDR_31_28 &&
+                  progOffset == wantOffset && progSize == wantSize &&
+                  wantSize == idx.sdma_doorbell_range * kSDMAInstanceCount,
+              "NBIF S2A entry 2 programs untruncated SDMA0..SDMA1 doorbell window");
+
+        bool allInstancesCovered = true;
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+            const uint32_t dw = idx.sdma_engine[i] << 1;
+            if ((dw & 1u) != 0u || dw < winStart || (dw + 2u) > winEnd) {
+                allInstancesCovered = false;
+            }
+        }
+        check(allInstancesCovered,
+              "NBIF S2A entry 2 covers every active sdma_engine[i]<<1 64-bit doorbell");
+
+        bool extSlotsCovered = true;
+        for (uint32_t s = 0; s < kSDMAExtSlotCount; ++s) {
+            const uint32_t dw = kSDMAExtSlots[s].doorbell_dword;
+            if ((dw & 1u) != 0u || dw < winStart || (dw + 2u) > winEnd) {
+                extSlotsCovered = false;
+            }
+            for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+                if (dw == (idx.sdma_engine[i] << 1)) extSlotsCovered = false;
+            }
+        }
+        check(extSlotsCovered,
+              "all external SDMA queue doorbell slots fit inside S2A entry 2 without colliding with Queue0");
+
+        const uint32_t ihDw = idx.ih << 1;
+        bool noOverlap = (idx.gfx_userqueue_end << 1) < winStart &&
+                         (ihDw + 2u <= winStart || ihDw >= winEnd);
+        for (uint32_t k = 0; k < 5u; ++k) {
+            const uint32_t mesRaw = idx.mes_aggregated[k];
+            const uint32_t mesShifted = mesRaw << 1;
+            if ((mesRaw >= winStart && mesRaw < winEnd) ||
+                (mesShifted >= winStart && mesShifted < winEnd)) {
+                noOverlap = false;
+            }
+        }
+        check(noOverlap,
+              "NBIF S2A SDMA doorbell window does not overlap CP, IH, or MES doorbells");
+
+        const kern_return_t inst1Kr = nbif_v6_3_1_sdma_doorbell_range(dev, 1, true, 0, 0);
+        check(inst1Kr == kIOReturnSuccess && registers[entry2Reg] == raw,
+              "NBIF S2A sdma_doorbell_range ignores instance != 0 without mutating entry 2");
+        const kern_return_t disKr = nbif_v6_3_1_sdma_doorbell_range(dev, 0, false, 0, 0);
+        check(disKr == kIOReturnSuccess &&
+                  REG_GET_FIELD(registers[entry2Reg], GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                                S2A_DOORBELL_PORT2_RANGE_SIZE) == 0u,
+              "disabling NBIF SDMA doorbell range clears RANGE_SIZE to 0");
+    }
 
     std::printf("sdma_doorbell_test: %d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;

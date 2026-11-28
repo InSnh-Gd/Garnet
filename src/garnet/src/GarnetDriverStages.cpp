@@ -559,7 +559,7 @@ void GarnetDriver::runStages(uint32_t target) {
 	// generalised `sdmamap` may hand Apple. Each leg leaves its queue DISABLED
 	// and frees its scratch ring, so a test boot still ends inert. It answers the
 	// one thing no amount of reading settles: whether the single routed S2A
-	// window (RANGE_OFFSET 0x200, RANGE_SIZE 0x14) reaches SDMA1 as well as
+	// window (RANGE_OFFSET 0x200, RANGE_SIZE 0x28) reaches SDMA1 as well as
 	// SDMA0. Default OFF.
 	uint32_t qnt = 0;
 	ctx.sdmaQnTestWant =

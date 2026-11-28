@@ -82,6 +82,17 @@ constexpr uint32_t kSDMAInstanceCount     = 2;
 constexpr uint32_t kSDMARingDefaultBytes  = 16 * 1024;   // 4096 dwords
 constexpr uint32_t kSDMAWBPageBytes       = 16 * 1024;   // AS page granular
 
+// NBIF 6.3.1 S2A entry 2 routes a single contiguous doorbell window covering
+// every active SDMA engine: [sdma_engine[0] << 1, +sdma_doorbell_range * count).
+inline uint32_t sdma_nbif_doorbell_range_offset(const DoorbellIndex &index) {
+    return index.sdma_engine[0] << 1;
+}
+
+inline uint32_t sdma_nbif_doorbell_range_size(const DoorbellIndex &index,
+                                              uint32_t instanceCount = kSDMAInstanceCount) {
+    return index.sdma_doorbell_range * instanceCount;
+}
+
 // SDMA1 sits 0x600 dwords past SDMA0 in the GC[0] base. The hyp-dec
 // range uses the GC[1] base and a 0x20 stride per instance.
 //
@@ -154,11 +165,10 @@ constexpr uint32_t kSDMAWBExtFenceOffset = 0x180;
 constexpr uint32_t kQueue0ToQueue1Stride = 0x58;
 
 // 0.0.185 — the doorbell DWORD index the SDMA takeover gives Apple's ring on
-// SDMA0 QUEUE1. Inside the routed S2A window 0x200..0x213 (: ENTRY_2 =
-// 0x3029001d, RANGE_OFFSET=0x200 RANGE_SIZE=0x14), unassigned in our own map
-// (sdma_engine[0]<<1 = 0x200 is our QUEUE0, sdma_engine[1]<<1 = 0x214 is SDMA1
-// QUEUE0), so no NBIF change is needed. Whether ONE window routes TWO indices to
-// two queues on one engine is the open question the boot-time self-test settles.
+// SDMA0 QUEUE1. Inside the routed S2A entry 2 window [0x200, 0x228)
+// (RANGE_OFFSET=0x200, RANGE_SIZE=0x28 covering both SDMA0 and SDMA1),
+// unassigned in our own map (sdma_engine[0]<<1 = 0x200 is SDMA0 QUEUE0,
+// sdma_engine[1]<<1 = 0x214 is SDMA1 QUEUE0).
 constexpr uint32_t kSDMAQ1AppleDoorbellIndex = 0x202;
 
 // 0.0.196 — HOW MANY QUEUES EACH SDMA INSTANCE HAS.
@@ -183,18 +193,12 @@ constexpr uint32_t kSDMAQueuesPerInstance = 8;
 // 0.0.196 — the hardware queues `sdmamap` is allowed to hand out, in the order
 // it hands them out.
 //
-// Doorbell dword indices all sit inside the ONE routed S2A window this card has
-// for SDMA: ENTRY_2 = 0x3029001d, RANGE_OFFSET 0x200, RANGE_SIZE 0x14,
-// i.e. dwords [0x200 .. 0x213]. 0x200/0x201 are our own SDMA0 QUEUE0's 64-bit
-// doorbell; 0x214/0x215 are SDMA1 QUEUE0's and are OUTSIDE the window (which is
-// why SDMA1 QUEUE0 is MMIO-kicked today). Every index below is even, unassigned
-// in DoorbellIndex, and 8 bytes clear of its neighbour.
-//
-// SUSPECTED, and what `rdna4-sdma-qn-test=1` settles per triple: that one S2A
-// window routes to BOTH instances. Upstream's own comment says entry 2 covers
-// every SDMA engine (nbif_v6_3_1.c:153, doorbell_size = range * num_instances),
-// but this driver programs size 20 for one engine's worth, so the SDMA1 slots
-// below are the ones most likely to come back "MMIO only".
+// Doorbell dword indices all sit inside the single NBIF 6.3.1 S2A entry 2
+// window for SDMA: RANGE_OFFSET 0x200, RANGE_SIZE 0x28 (sdma_doorbell_range *
+// kSDMAInstanceCount), i.e. dwords [0x200 .. 0x227]. 0x200/0x201 are SDMA0
+// QUEUE0's 64-bit BAR2 doorbell and 0x214/0x215 are SDMA1 QUEUE0's 64-bit BAR2
+// doorbell. Every index below is even, unassigned in DoorbellIndex, and 8 bytes
+// clear of its neighbour.
 struct SDMAExtQueueSlot {
     uint8_t  instance;
     uint8_t  queue;           // 1..7; QUEUE0 is never offered
