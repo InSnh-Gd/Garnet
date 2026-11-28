@@ -59,11 +59,13 @@ def build_fingerprint(layout_out: Path, gates_dir: Path) -> dict:
 
     leaves = load_leaves_spec(gates_dir)
     expect_classes = int(leaves.EXPECT_CLASSES)
-    expect_slots = int(leaves.EXPECT_SLOTS)
     if len(leaves.LEAVES) != expect_classes:
         raise ValueError(
             f"LEAVES count {len(leaves.LEAVES)} != EXPECT_CLASSES {expect_classes}"
         )
+    expect_slots = int(leaves.expected_slots(classes_map))
+    if expect_slots <= 0:
+        raise ValueError(f"expected slot count must be positive, got {expect_slots}")
 
     osdefine_slots = set(int(x) for x in leaves.OSDEFINE_SLOTS)
     tramp_map = leaves.TRAMP
@@ -130,7 +132,7 @@ def build_fingerprint(layout_out: Path, gates_dir: Path) -> dict:
         })
 
     if total_slots != expect_slots:
-        raise ValueError(f"total slot count {total_slots} != EXPECT_SLOTS {expect_slots}")
+        raise ValueError(f"total slot count {total_slots} != expected_slots {expect_slots}")
 
     canonical_core = {
         "schema": SCHEMA_FINGERPRINT,

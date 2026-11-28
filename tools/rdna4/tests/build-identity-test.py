@@ -458,26 +458,29 @@ class BuildIdentityTests(unittest.TestCase):
                 lines.append(f"{digest}  ./{rel}\n")
         (payload / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
 
-    def _make_release_payload(self, root: pathlib.Path) -> pathlib.Path:
+    def _make_fingerprint_doc(self, last_class_slots: int = 320, expect_slots_override=None) -> dict:
         import json
-        payload = root / "release-payload"
-        payload.mkdir(parents=True, exist_ok=True)
         classes = [
             {
                 "leaf": f"Class{i}",
                 "parent": f"Parent{i}",
                 "instanceSize": 64 + i * 8,
-                "nslots": 200 if i < 12 else 320,
+                "nslots": 200 if i < 12 else last_class_slots,
                 "overrideSlots": [0, 1],
                 "inheritedBindings": [{"slot": 2, "symbol": f"__ZN6Parent{i}3fooEv"}],
             }
             for i in range(13)
         ]
+        expect_slots = (
+            12 * 200 + last_class_slots
+            if expect_slots_override is None
+            else expect_slots_override
+        )
         canonical_core = {
             "schema": "garnet-layout-fingerprint-v1",
             "arch": "x86_64",
             "expectClasses": 13,
-            "expectSlots": 2720,
+            "expectSlots": expect_slots,
             "classes": classes,
         }
         canonical = json.dumps(
@@ -485,15 +488,32 @@ class BuildIdentityTests(unittest.TestCase):
         ).encode("utf-8")
         lid = sha256_bytes(canonical)
         sid = lid[:16]
-        fp_doc = {
+        return {
             "schema": "garnet-layout-fingerprint-v1",
             "arch": "x86_64",
             "expectClasses": 13,
-            "expectSlots": 2720,
+            "expectSlots": expect_slots,
             "layoutId": lid,
             "shortId": sid,
             "classes": classes,
         }
+
+    def _make_release_payload(
+        self,
+        root: pathlib.Path,
+        last_class_slots: int = 320,
+        verified_build: str = "25G332",
+        expect_slots_override=None,
+    ) -> pathlib.Path:
+        import json
+        payload = root / "release-payload"
+        payload.mkdir(parents=True, exist_ok=True)
+        fp_doc = self._make_fingerprint_doc(
+            last_class_slots=last_class_slots,
+            expect_slots_override=expect_slots_override,
+        )
+        lid = fp_doc["layoutId"]
+        sid = fp_doc["shortId"]
         fp_json = json.dumps(fp_doc, indent=2, sort_keys=True) + "\n"
         (payload / "layout-fingerprint.json").write_text(fp_json, encoding="utf-8")
         vdir = payload / "variants" / sid
@@ -516,7 +536,7 @@ class BuildIdentityTests(unittest.TestCase):
                     "shortId": sid,
                     "accelBundleRelPath": f"variants/{sid}/GarnetAccel.kext",
                     "fingerprintRelPath": f"variants/{sid}/layout-fingerprint.json",
-                    "verifiedBuilds": ["25G332"],
+                    "verifiedBuilds": [verified_build],
                 }
             ],
         }
@@ -768,6 +788,174 @@ class BuildIdentityTests(unittest.TestCase):
         (payload / "MANIFEST.txt").write_text(m_anchor.replace(skid.hex(), "22" * 20))
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+    def test_non_2720_fingerprint_and_self_consistency(self):
+        # Non-2720 slot total (2744 slots) passes when expectSlots == sum(nslots)
+        payload = self._make_release_payload(
+            self.root / "non-2720", last_class_slots=344, verified_build="25G83"
+        )
+        ok = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("release_payload.verified=true", ok.stdout)
+
+        # Mismatched expectSlots vs sum(nslots) fails even with a matching layoutId hash
+        bad_sum = self._make_release_payload(
+            self.root / "bad-slot-sum",
+            last_class_slots=344,
+            expect_slots_override=2745,
+        )
+        res = self.run_cli("verify-release-payload", str(bad_sum))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("disagrees with sum(nslots)", res.stderr)
+
+        # Zero expectSlots fails
+        zero_slots = self._make_release_payload(
+            self.root / "zero-slots",
+            last_class_slots=344,
+            expect_slots_override=0,
+        )
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(zero_slots)).returncode, 0)
+
+    def test_merge_extra_variants_and_multi_variant_payload(self):
+        import json
+
+        payload = self._make_release_payload(
+            self.root / "multi", last_class_slots=320, verified_build="25G332"
+        )
+        primary_fp = json.loads((payload / "layout-fingerprint.json").read_text(encoding="utf-8"))
+        primary_lid = primary_fp["layoutId"]
+        primary_sid = primary_fp["shortId"]
+        primary_exe = payload / "variants" / primary_sid / "GarnetAccel.kext" / "Contents/MacOS/GarnetAccel"
+        primary_exe_bytes = primary_exe.read_bytes()
+
+        # Prepare extra variants directory with one distinct non-2720 variant + one matching primary layoutId
+        extra_dir = self.root / "extra-variants"
+        extra_fp = self._make_fingerprint_doc(last_class_slots=344)
+        extra_lid = extra_fp["layoutId"]
+        extra_sid = extra_fp["shortId"]
+        self.assertNotEqual(extra_lid, primary_lid)
+
+        v_new = extra_dir / "variants" / extra_sid
+        v_new.mkdir(parents=True)
+        (v_new / "layout-fingerprint.json").write_text(
+            json.dumps(extra_fp, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        make_kext(
+            v_new / "GarnetAccel.kext",
+            "org.garnet.accel",
+            "GarnetAccel",
+            "0.1.1",
+            binary_bytes=b"\xcf\xfa\xed\xfe\x07\x00\x00\x01extra-26x-variant\n",
+        )
+
+        v_same = extra_dir / "variants" / primary_sid
+        v_same.mkdir(parents=True)
+        (v_same / "layout-fingerprint.json").write_text(
+            json.dumps(primary_fp, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        make_kext(
+            v_same / "GarnetAccel.kext",
+            "org.garnet.accel",
+            "GarnetAccel",
+            "0.1.1",
+            binary_bytes=b"\xcf\xfa\xed\xfe\x07\x00\x00\x01should-not-overwrite-primary\n",
+        )
+        (extra_dir / "variants" / "index.json").write_text(
+            json.dumps(
+                {
+                    "schema": "garnet-accel-variants-v1",
+                    "defaultVariant": extra_lid,
+                    "variants": [
+                        {
+                            "layoutId": extra_lid,
+                            "shortId": extra_sid,
+                            "accelBundleRelPath": f"variants/{extra_sid}/GarnetAccel.kext",
+                            "fingerprintRelPath": f"variants/{extra_sid}/layout-fingerprint.json",
+                            "verifiedBuilds": ["25G83"],
+                        },
+                        {
+                            "layoutId": primary_lid,
+                            "shortId": primary_sid,
+                            "accelBundleRelPath": f"variants/{primary_sid}/GarnetAccel.kext",
+                            "fingerprintRelPath": f"variants/{primary_sid}/layout-fingerprint.json",
+                            "verifiedBuilds": ["25G340"],
+                        },
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        merge_res = self.run_cli(
+            "merge-variants", "--extra-dir", str(extra_dir), "--payload", str(payload)
+        )
+        self.assertEqual(merge_res.returncode, 0, merge_res.stderr)
+        self.assertIn("merged_variants.added=1", merge_res.stdout)
+        self.assertIn("merged_variants.merged_existing=1", merge_res.stdout)
+        self.assertIn("merged_variants.total=2", merge_res.stdout)
+
+        # Primary kext and defaultVariant remain untouched; verifiedBuilds merged cleanly
+        self.assertEqual(primary_exe.read_bytes(), primary_exe_bytes)
+        idx = json.loads((payload / "variants" / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx["defaultVariant"], primary_lid)
+        by_lid = {item["layoutId"]: item for item in idx["variants"]}
+        self.assertEqual(set(by_lid.keys()), {primary_lid, extra_lid})
+        self.assertEqual(by_lid[primary_lid]["verifiedBuilds"], ["25G332", "25G340"])
+        self.assertEqual(by_lid[extra_lid]["verifiedBuilds"], ["25G83"])
+
+        self._write_sha256sums(payload)
+        verify_res = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
+        self.assertIn("release_payload.verified=true", verify_res.stdout)
+        self.assertIn("release_payload.variant_count=2", verify_res.stdout)
+
+        # Negative merge cases: mismatched dir shortId, legacy kext token, symlink
+        bad_dir_payload = self._make_release_payload(self.root / "multi-neg")
+        bad_extra = self.root / "bad-extra-shortid"
+        bad_v = bad_extra / "variants" / ("0" * 16)
+        bad_v.mkdir(parents=True)
+        (bad_v / "layout-fingerprint.json").write_text(
+            json.dumps(extra_fp, indent=2) + "\n", encoding="utf-8"
+        )
+        make_kext(bad_v / "GarnetAccel.kext", "org.garnet.accel", "GarnetAccel", "0.1.1")
+        self.assertNotEqual(
+            self.run_cli(
+                "merge-variants", "--extra-dir", str(bad_extra), "--payload", str(bad_dir_payload)
+            ).returncode,
+            0,
+        )
+
+        bad_legacy = self.root / "bad-extra-legacy"
+        bad_lv = bad_legacy / "variants" / extra_sid
+        bad_lv.mkdir(parents=True)
+        (bad_lv / "layout-fingerprint.json").write_text(
+            json.dumps(extra_fp, indent=2) + "\n", encoding="utf-8"
+        )
+        make_kext(
+            bad_lv / "GarnetAccel.kext",
+            "org.garnet.accel",
+            "GarnetAccel",
+            "0.1.1",
+            binary_bytes=b"\xcf\xfa\xed\xfeRDNA4Accel\n",
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "merge-variants", "--extra-dir", str(bad_legacy), "--payload", str(bad_dir_payload)
+            ).returncode,
+            0,
+        )
+
+        bad_sym = self.root / "bad-extra-symlink"
+        (bad_sym / "variants").mkdir(parents=True)
+        (bad_sym / "variants" / extra_sid).symlink_to(v_new)
+        self.assertNotEqual(
+            self.run_cli(
+                "merge-variants", "--extra-dir", str(bad_sym), "--payload", str(bad_dir_payload)
+            ).returncode,
+            0,
+        )
 
 
 if __name__ == "__main__":

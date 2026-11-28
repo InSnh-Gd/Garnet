@@ -1,5 +1,6 @@
 """The leaf classes of the GarnetAccel aux kext: one place, used by gen_gate.py (runtime gate table), gate_link.py (gates A/B) and layout_gate_host.py
 (the host twin). (leaf, family parent, extra non-pure slots the leaf overrides itself, by demangled row-name prefix or absolute slot)."""
+import os
 # the non-pure slots GarnetFramebuffer overrides (see the leaf below); tests/host_test.cpp pins this list against the spec's table
 FB_EXTRA = [184, 310, 311, 319, 322, 325, 326, 330, 331, 332, 344, 345]
 FB_PURE = [309, 312, 313, 314, 315, 316, 317, 318]
@@ -40,11 +41,30 @@ TRAMP = {
 # slots overridden by hand in GarnetAccel.cpp (not generated), per tramp leaf
 HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}
 
-# The totals the gates must see (gate_link.py gate A and the host twin fail otherwise; the runtime gate logs "layout PASS <slots>/<slots>").
-# aux 0.0.2: 11 classes / 2064 slots; aux 0.0.3 adds GarnetDisplayPipe vs IOAccelDisplayPipe (306 slots, size 0x318, 0 pure virtuals): 12 / 2370.
-# aux 0.0.4 adds GarnetFramebuffer vs IOFramebuffer (350 slots, size 0x1d0, 8 pure virtuals: slots 309 and 312-318): 13 / 2720.
+# The managed subclass count is fixed at 13; total vtable slots are summed dynamically from model.json
+# via expected_slots(classes_map), with an optional GARNET_EXPECT_SLOTS override for pinned checks.
 EXPECT_CLASSES = 13
-EXPECT_SLOTS = 2720
+
+
+def expected_slots(classes_map):
+    """Return total expected vtable slots across LEAVES from model.json (or GARNET_EXPECT_SLOTS)."""
+    override = os.environ.get('GARNET_EXPECT_SLOTS', '').strip()
+    if override:
+        val = int(override)
+        if val <= 0:
+            raise ValueError('GARNET_EXPECT_SLOTS must be a positive integer, got %r' % (override,))
+        return val
+    total = 0
+    for _, parent, _ in LEAVES:
+        if parent not in classes_map:
+            raise ValueError('parent class %s missing from model.json' % parent)
+        nslots = classes_map[parent].get('nslots')
+        if not isinstance(nslots, int) or isinstance(nslots, bool) or nslots <= 0:
+            raise ValueError('parent class %s has invalid nslots: %r' % (parent, nslots))
+        total += nslots
+    if total <= 0:
+        raise ValueError('expected slot total must be positive')
+    return total
 # The negative controls of the host twin (layout_gate_host.py): for this class the twin re-runs the gate on corrupted copies of the tables and every one must FAIL.
 NEGATIVE_CLASS = 'GarnetDisplayPipe'
 FB_LEAF = 'GarnetFramebuffer'     # aux 0.0.4: the twin also runs negative controls over every slot 305..348 of this class

@@ -31,7 +31,8 @@ chmod 700 "$work/bin/PlistBuddy"
 export PATH="$work/bin:$PATH"
 export RDNA4_PLISTBUDDY="$work/bin/PlistBuddy"
 guid=7C436110-AB2A-4BBB-A880-FE41995C9F82
-unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS
+unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
+    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
 
 cat > "$work/check.py" <<'PY'
 import fnmatch
@@ -561,7 +562,8 @@ fresh() {
     export RDNA4_DEPLOY_ROOT=$(cd "$base/root" && pwd -P)
     export RDNA4_DEPLOY_TEST_TRACE="$base/trace"
     : > "$RDNA4_DEPLOY_TEST_TRACE"
-    unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS
+    unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
+    RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
 }
 before() { check snapshot > "$base/before"; }
 before_check() { RDNA4_TEST_SNAPSHOT_METADATA=1 check snapshot > "$base/before"; }
@@ -889,6 +891,29 @@ case_controlled_rejected() {
     grep -Fq 'Usage:' "$base/output"
     assert_check_unchanged
 }
+case_macos_version_gate() {
+    fresh macos-26x-accepted
+    before_check
+    export RDNA4_DEPLOY_TEST_PRODUCT=26.6.2 RDNA4_DEPLOY_TEST_BUILD=25G83
+    deploy install --check
+    unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    assert_check_unchanged
+    check check-plan
+
+    fresh macos-15x-rejected
+    before_check
+    export RDNA4_DEPLOY_TEST_PRODUCT=15.7.1 RDNA4_DEPLOY_TEST_BUILD=24G100
+    expect_failure 'Unsupported macOS version: 15.7.1' deploy install --check
+    unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    assert_check_unchanged
+
+    fresh macos-empty-build-rejected
+    before_check
+    export RDNA4_DEPLOY_TEST_PRODUCT=26.6.2 RDNA4_DEPLOY_TEST_BUILD=""
+    expect_failure 'Expected macOS 26.x with build version' deploy install --check
+    unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    assert_check_unchanged
+}
 
 base=
 failures=0
@@ -934,5 +959,6 @@ run_case r-payload-identity case_bad_payload_identity
 run_case s-aux-preservation case_aux_preservation
 run_case t-v010-migration-idempotent case_v010_migration_idempotent
 run_case u-controlled-rejected case_controlled_rejected
-printf 'DEPLOY_SUITE cases=24 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case v-macos-version-gate case_macos_version_gate
+printf 'DEPLOY_SUITE cases=25 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

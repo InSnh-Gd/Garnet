@@ -203,7 +203,8 @@ plant 78 $S "slot 277 has no kill switch" '	GARNET_AUX_ENTER((uint64_t)0);
 	uint64_t a[6] = { (uint64_t)(uintptr_t)txn' '	uint64_t a[6] = { (uint64_t)(uintptr_t)txn'
 plant 79 $S "slot 277 falls back to the wrong family slot" 'garnet_ztvfam_IOAccelDisplayPipe[2 + 277]' 'garnet_ztvfam_IOAccelDisplayPipe[2 + 276]'
 plant 80 gates/leaves.py "the display trampolines are generated against the generic vhook" "{267: 'base', 278: 'base', 279: 'base'}, 'garnet_disp_vhook')" "{267: 'base', 278: 'base', 279: 'base'})"
-plant 81 gates/leaves.py "the expected gate total is not raised for the pipe and the framebuffer" "EXPECT_SLOTS = 2720" "EXPECT_SLOTS = 2064"
+plant 81 gates/leaves.py "dynamic expected_slots() is replaced with a hardcoded slot constant" "def expected_slots(classes_map):" "EXPECT_SLOTS = 2064
+def _disabled_expected_slots(classes_map):"
 plant 82 gates/leaves.py "slot 277 is generated instead of hand written (its declaration is a placeholder)" "HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}" "HAND = {'GarnetEventMachine': [35]}"
 
 # ---- aux 0.0.4 (M5): GarnetFramebuffer ----

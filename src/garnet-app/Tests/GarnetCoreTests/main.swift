@@ -242,27 +242,42 @@ struct GarnetCoreTestsRunner {
         let shortId: String
     }
 
-    private static func buildSyntheticKCsAndPayload(root: URL, iopciData: Data) throws -> SyntheticKCFixture {
+    private static func buildSyntheticKCsAndPayload(
+        root: URL,
+        iopciData: Data,
+        bootBase: UInt64 = StreamingKCImage.bootKernelChainedBase,
+        includeExtraBootSegments: Bool = false,
+        lastClassSlots: Int = 320,
+        bootInheritedSlot: Bool = false
+    ) throws -> SyntheticKCFixture {
         let fm = FileManager.default
         let kcDir = root.appendingPathComponent("kcs")
         try fm.createDirectory(at: kcDir, withIntermediateDirectories: true)
 
         // Build BootKC as MH_FILESET containing com.apple.iokit.IOPCIFamily + ___cxa_pure_virtual sym
-        let bootBase = StreamingKCImage.bootKernelChainedBase
         let iopciFileOff: UInt64 = 0x4000
         let bootSymFileOff: UInt64 = UInt64(0x4000 + iopciData.count)
         let pureVirtualVA: UInt64 = bootBase + 0x2000
+        let bootHelperOff: UInt64 = 0x2100
+        let bootHelperVA: UInt64 = bootBase + bootHelperOff
+        let bootHelperSymName = "__ZN8OSObject10bootHelperEv"
 
         var bootStr = Data([0])
         let pureStrOff = UInt32(bootStr.count)
         bootStr.append(contentsOf: "___cxa_pure_virtual\0".utf8)
-        let bootSymSize = 16
+        let helperStrOff = UInt32(bootStr.count)
+        if bootInheritedSlot {
+            bootStr.append(contentsOf: "\(bootHelperSymName)\0".utf8)
+        }
+        let bootSymCount = bootInheritedSlot ? 2 : 1
+        let bootSymSize = bootSymCount * 16
         let bootStrFileOff = bootSymFileOff + UInt64(bootSymSize)
         let bootTotalSize = Int(bootStrFileOff) + bootStr.count
 
-        // Top header: 2 load cmds: LC_SEGMENT_64 (72) + LC_FILESET_ENTRY (32+32=64) + LC_SYMTAB (24) = 160
+        // Top header: segCount * LC_SEGMENT_64 (72) + LC_FILESET_ENTRY (32+32=64) + LC_SYMTAB (24)
+        let segCount = includeExtraBootSegments ? 3 : 1
         let fsCmdSize = 32 + 32
-        let bootCmdsSize = 72 + fsCmdSize + 24
+        let bootCmdsSize = segCount * 72 + fsCmdSize + 24
         var bootKCData = Data(count: bootTotalSize)
         func bootLE32(_ off: Int, _ v: UInt32) {
             var le = v.littleEndian; withUnsafeBytes(of: &le) { bootKCData.replaceSubrange(off..<(off+4), with: $0) }
@@ -275,13 +290,33 @@ struct GarnetCoreTestsRunner {
             bootKCData.replaceSubrange(off..<(off+16), with: b)
         }
         bootLE32(0, 0xFEEDFACF); bootLE32(4, 0x01000007); bootLE32(8, 3); bootLE32(12, 12)
-        bootLE32(16, 3); bootLE32(20, UInt32(bootCmdsSize))
-        // LC_SEGMENT_64 __TEXT mapping entire bootKC at bootBase
-        bootLE32(32, 0x19); bootLE32(36, 72); bootStr16(40, "__TEXT")
-        bootLE64(56, bootBase); bootLE64(64, UInt64(bootTotalSize))
-        bootLE64(72, 0); bootLE64(80, UInt64(bootTotalSize))
+        bootLE32(16, UInt32(segCount + 2)); bootLE32(20, UInt32(bootCmdsSize))
+        var cmdOff = 32
+        if includeExtraBootSegments {
+            // Unmapped zero-vmaddr placeholder segment + higher __TEXT + lowest non-zero __HIB
+            bootLE32(cmdOff, 0x19); bootLE32(cmdOff + 4, 72); bootStr16(cmdOff + 8, "__PAGEZERO")
+            bootLE64(cmdOff + 24, 0); bootLE64(cmdOff + 32, 0)
+            bootLE64(cmdOff + 40, 0); bootLE64(cmdOff + 48, 0)
+            cmdOff += 72
+
+            bootLE32(cmdOff, 0x19); bootLE32(cmdOff + 4, 72); bootStr16(cmdOff + 8, "__TEXT")
+            bootLE64(cmdOff + 24, bootBase + 0x100000); bootLE64(cmdOff + 32, 0x1000)
+            bootLE64(cmdOff + 40, 0); bootLE64(cmdOff + 48, 0)
+            cmdOff += 72
+
+            bootLE32(cmdOff, 0x19); bootLE32(cmdOff + 4, 72); bootStr16(cmdOff + 8, "__HIB")
+            bootLE64(cmdOff + 24, bootBase); bootLE64(cmdOff + 32, UInt64(bootTotalSize))
+            bootLE64(cmdOff + 40, 0); bootLE64(cmdOff + 48, UInt64(bootTotalSize))
+            cmdOff += 72
+        } else {
+            // LC_SEGMENT_64 __TEXT mapping entire bootKC at bootBase
+            bootLE32(cmdOff, 0x19); bootLE32(cmdOff + 4, 72); bootStr16(cmdOff + 8, "__TEXT")
+            bootLE64(cmdOff + 24, bootBase); bootLE64(cmdOff + 32, UInt64(bootTotalSize))
+            bootLE64(cmdOff + 40, 0); bootLE64(cmdOff + 48, UInt64(bootTotalSize))
+            cmdOff += 72
+        }
         // LC_FILESET_ENTRY for com.apple.iokit.IOPCIFamily
-        let bfsOff = 32 + 72
+        let bfsOff = cmdOff
         bootLE32(bfsOff, 0x80000035); bootLE32(bfsOff + 4, UInt32(fsCmdSize))
         bootLE64(bfsOff + 8, bootBase + iopciFileOff); bootLE64(bfsOff + 16, iopciFileOff)
         bootLE32(bfsOff + 24, 32)
@@ -289,7 +324,7 @@ struct GarnetCoreTestsRunner {
         // LC_SYMTAB
         let bsOff = bfsOff + fsCmdSize
         bootLE32(bsOff, 0x2); bootLE32(bsOff + 4, 24)
-        bootLE32(bsOff + 8, UInt32(bootSymFileOff)); bootLE32(bsOff + 12, 1)
+        bootLE32(bsOff + 8, UInt32(bootSymFileOff)); bootLE32(bsOff + 12, UInt32(bootSymCount))
         bootLE32(bsOff + 16, UInt32(bootStrFileOff)); bootLE32(bsOff + 20, UInt32(bootStr.count))
 
         // Patch iopciData's __TEXT.__text fileoff relative to bootKC before embedding
@@ -302,12 +337,18 @@ struct GarnetCoreTestsRunner {
         bootLE32(Int(bootSymFileOff), pureStrOff)
         bootKCData[Int(bootSymFileOff) + 4] = 0x0F
         bootLE64(Int(bootSymFileOff) + 8, pureVirtualVA)
+        if bootInheritedSlot {
+            let sym1 = Int(bootSymFileOff) + 16
+            bootLE32(sym1, helperStrOff)
+            bootKCData[sym1 + 4] = 0x0F
+            bootLE64(sym1 + 8, bootHelperVA)
+        }
         bootKCData.replaceSubrange(Int(bootStrFileOff)..<(Int(bootStrFileOff) + bootStr.count), with: bootStr)
 
         let bootKCURL = kcDir.appendingPathComponent("BootKernelExtensions.kc")
         try bootKCData.write(to: bootKCURL)
 
-        // Build SystemKC as MH_FILESET containing 13 classes with total 2720 slots (12*200 + 320 = 2720)
+        // Build SystemKC as MH_FILESET containing 13 classes with total 12*200 + lastClassSlots slots
         // SystemKC single segment __TEXT at vmBase = 0x100000
         let sysVMBase: UInt64 = 0x100000
         let dataStart = 0x4000
@@ -324,7 +365,7 @@ struct GarnetCoreTestsRunner {
         for i in 0..<13 {
             let parent = "GarnetBase\(i)"
             let leaf = "GarnetLeaf\(i)"
-            let nslots = (i < 12) ? 200 : 320
+            let nslots = (i < 12) ? 200 : lastClassSlots
             let instSize = 128 + i * 16
 
             // Class name cstring
@@ -348,11 +389,19 @@ struct GarnetCoreTestsRunner {
             let vtVA = currentVA()
             appendLE64(&bodyData, 0); appendLE64(&bodyData, 0)
             var overrides: [Int] = []
+            var inherited: [FPInheritedBinding] = [FPInheritedBinding(slot: 2, syms: [inheritedSymName])]
+            if bootInheritedSlot {
+                inherited.append(FPInheritedBinding(slot: 3, syms: [bootHelperSymName]))
+            }
             for slot in 0..<nslots {
                 if slot == 2 {
                     // Inherited slot pointing to systemKC sym via lvl=1 chained fixup
                     let fixup = (UInt64(1) << 30) | (inheritedSymVA & 0x3FFFFFFF)
                     appendLE64(&bodyData, fixup)
+                } else if bootInheritedSlot && slot == 3 {
+                    // Inherited slot pointing to BootKC sym via lvl=0 chained fixup
+                    let bootFixup = bootHelperOff & 0x3FFFFFFF
+                    appendLE64(&bodyData, bootFixup)
                 } else {
                     overrides.append(slot)
                     // Non-pure slot (any non-zero value that isn't pureVA)
@@ -371,7 +420,7 @@ struct GarnetCoreTestsRunner {
                 instanceSize: instSize,
                 nslots: nslots,
                 overrideSlots: overrides,
-                inheritedBindings: [FPInheritedBinding(slot: 2, syms: [inheritedSymName])]
+                inheritedBindings: inherited
             ))
         }
 
@@ -419,11 +468,12 @@ struct GarnetCoreTestsRunner {
         try sysKCData.write(to: sysKCURL)
 
         // Compute layout fingerprint and assemble full synthetic release payload
+        let totalSlots = 12 * 200 + lastClassSlots
         let tempFP = LayoutFingerprint(
             schema: "garnet-layout-fingerprint-v1",
             arch: "x86_64",
             expectClasses: 13,
-            expectSlots: 2720,
+            expectSlots: totalSlots,
             layoutId: "",
             shortId: "",
             classes: fpClasses
@@ -434,7 +484,7 @@ struct GarnetCoreTestsRunner {
             schema: "garnet-layout-fingerprint-v1",
             arch: "x86_64",
             expectClasses: 13,
-            expectSlots: 2720,
+            expectSlots: totalSlots,
             layoutId: lid,
             shortId: sid,
             classes: fpClasses
@@ -855,6 +905,73 @@ struct GarnetCoreTestsRunner {
         try fpText.write(to: fpURL, atomically: true, encoding: .utf8)
         let mismatch = try MachOKCVerifier.matchVariant(variantsDirPayload: tamperDir, bootKCPath: fix.bootKC.path, systemKCPath: fix.sysKC.path)
         check("MachOKC tampered fingerprint rejected", !mismatch.matched)
+
+        // Non-2720 slot count (2744 slots) + non-default BootKC segment base with zero-vmaddr placeholder
+        let altRoot = tempRoot.appendingPathComponent("alt-26x-layout")
+        let altBase: UInt64 = 0xFFFFFF8000300000
+        let altFix = try buildSyntheticKCsAndPayload(
+            root: altRoot,
+            iopciData: iopci,
+            bootBase: altBase,
+            includeExtraBootSegments: true,
+            lastClassSlots: 344,
+            bootInheritedSlot: true
+        )
+        let altBootImage = try StreamingKCImage(path: altFix.bootKC.path)
+        check("StreamingKCImage derives lowest non-zero segment vmaddr as BootKC base",
+              altBootImage.chainedFixupBase == altBase)
+        let decodedBoot = MachOKCVerifier.decodeChainedFixup(0x2100, bootKernelBase: altBase)
+        check("MachOKC decodeChainedFixup uses custom BootKC base",
+              decodedBoot.level == 0 && decodedBoot.va == altBase + 0x2100)
+        let altMatch = try MachOKCVerifier.matchVariant(
+            variantsDirPayload: altFix.payloadDir,
+            bootKCPath: altFix.bootKC.path,
+            systemKCPath: altFix.sysKC.path
+        )
+        check("MachOKC matches non-2720 variant with shifted BootKC base",
+              altMatch.matched && altMatch.matchedLayoutId == altFix.layoutId
+              && altMatch.observations.count == 13
+              && altMatch.summary.contains("(13 classes / 2744 slots)"),
+              detail: altMatch.summary)
+
+        // Matching shifted-BootKC SystemKC against default-base BootKC must fail (lvl=0 fixup resolves to wrong VA)
+        let wrongBaseMatch = try MachOKCVerifier.matchVariant(
+            variantsDirPayload: altFix.payloadDir,
+            bootKCPath: fix.bootKC.path,
+            systemKCPath: altFix.sysKC.path
+        )
+        check("MachOKC rejects mismatched BootKC base for lvl=0 fixup", !wrongBaseMatch.matched)
+
+        // Self-inconsistent expectSlots (sum(nslots) != expectSlots, even with valid layoutId hash) must be rejected
+        let badSumDir = tempRoot.appendingPathComponent("bad-slot-sum")
+        let altFPData = try Data(contentsOf: altFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let altFP = try JSONDecoder().decode(LayoutFingerprint.self, from: altFPData)
+        let badSumTemp = LayoutFingerprint(
+            schema: altFP.schema,
+            arch: altFP.arch,
+            expectClasses: altFP.expectClasses,
+            expectSlots: altFP.expectSlots + 1,
+            layoutId: "",
+            shortId: "",
+            classes: altFP.classes
+        )
+        let badSumLid = try MachOKCVerifier.canonicalLayoutID(for: badSumTemp)
+        let badSumFP = LayoutFingerprint(
+            schema: altFP.schema,
+            arch: altFP.arch,
+            expectClasses: altFP.expectClasses,
+            expectSlots: altFP.expectSlots + 1,
+            layoutId: badSumLid,
+            shortId: String(badSumLid.prefix(16)),
+            classes: altFP.classes
+        )
+        try makeCompleteReleasePayload(at: badSumDir, fingerprint: badSumFP)
+        let badSumMatch = try MachOKCVerifier.matchVariant(
+            variantsDirPayload: badSumDir,
+            bootKCPath: altFix.bootKC.path,
+            systemKCPath: altFix.sysKC.path
+        )
+        check("MachOKC rejects expectSlots != sum(nslots)", !badSumMatch.matched)
 
         // Preflight ready
         let mock = MockCommandRunner()

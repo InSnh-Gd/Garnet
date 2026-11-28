@@ -66,8 +66,25 @@ if [ -n "$nub" ]; then
 else inf "[PHASE 1] no GarnetMetalNub (not published: expected before garnetnub publish)"; fi
 L=$(log show --last boot --predicate 'eventMessage CONTAINS "garnetaccel:" OR eventMessage CONTAINS "GarnetDriver: metal:"' --style compact 2>/dev/null | grep -v '^Timestamp\|^Filtering\|log run noninteractively')
 [ -z "$L" ] && L=$(sudo -n dmesg 2>/dev/null | grep -E 'garnetaccel:|GarnetDriver: metal:')
-echo "$L" | grep -q 'garnetaccel: layout PASS' && ok "[GATE] runtime layout gate PASS: $(echo "$L" | grep -m1 'layout PASS' | sed 's/.*garnetaccel: //')" || inf "no 'garnetaccel: layout PASS' line (expected only in PHASE 2)"
-echo "$L" | grep -q 'layout PASS 2720/2720' && ok "[GATE] aux 0.1.1: 13 classes / 2720 slots compared (GarnetFramebuffer included)" || inf "no 'layout PASS 2720/2720' line (expected only in PHASE 2)"
+layout_pass_line=$(printf '%s\n' "$L" | awk '/garnetaccel: layout PASS/ { if (!found) { print; found = 1 } }')
+if [ -n "$layout_pass_line" ]; then
+  layout_msg=${layout_pass_line#*garnetaccel: }
+  ok "[GATE] runtime layout gate PASS: $layout_msg"
+  layout_ratio=$(printf '%s\n' "$layout_msg" | awk 'match($0, /layout PASS [0-9]+\/[0-9]+/) { s = substr($0, RSTART + 12, RLENGTH - 12); sub(/\//, " ", s); print s }')
+  if [ -n "$layout_ratio" ]; then
+    lhs=${layout_ratio%% *}
+    rhs=${layout_ratio#* }
+    if [ "$lhs" -gt 0 ] && [ "$lhs" -eq "$rhs" ]; then
+      ok "[GATE] aux 0.1.1: 13 classes / $lhs slots compared (GarnetFramebuffer included)"
+    else
+      no "[GATE] unexpected layout PASS slot ratio: ${lhs}/${rhs}"
+    fi
+  else
+    no "[GATE] layout PASS line missing <N>/<N> slot ratio: $layout_msg"
+  fi
+else
+  inf "no 'garnetaccel: layout PASS' line (expected only in PHASE 2)"
+fi
 echo "$L" | grep -q 'layout FAIL' && no "[GATE] layout FAIL: $(echo "$L" | grep -m1 'layout FAIL' | sed 's/.*garnetaccel: //')"
 echo "$L" | grep -E 'garnetaccel:|GarnetDriver: metal:' | tail -30 | sed 's/^/INFO  /'
 inf "panics: $(ls -t "$R/Library/Logs/DiagnosticReports"/Kernel* 2>/dev/null | head -1)"

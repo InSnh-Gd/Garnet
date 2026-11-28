@@ -4,7 +4,7 @@ LAYOUT = os.path.abspath(os.path.join(HERE, '../../../tools/ioaccel-layout'))
 LAYOUT_OUT = os.path.abspath(os.environ.get('GARNET_LAYOUT_OUT') or os.path.join(LAYOUT, 'layout-out'))
 sys.path.insert(0, LAYOUT)
 sys.path.insert(0, HERE)
-from leaves import LEAVES, OSDEFINE_SLOTS, TRAMP, HAND, EXPECT_CLASSES, EXPECT_SLOTS, NEGATIVE_CLASS, FB_LEAF, FB_EXTRA, FB_PURE
+from leaves import LEAVES, OSDEFINE_SLOTS, TRAMP, HAND, EXPECT_CLASSES, expected_slots, NEGATIVE_CLASS, FB_LEAF, FB_EXTRA, FB_PURE
 
 def model():
     return json.load(open(os.path.join(LAYOUT_OUT, 'model.json')))['classes']

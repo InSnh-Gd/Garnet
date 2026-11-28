@@ -96,7 +96,7 @@ plant 12 $A/gates/leaves.py "a trampoline leaf's hooked slot is renumbered (over
 P=$A/src/garnetaccel_pure.h
 plant 13 $P "FAIL-OPEN: the runtime gate accepts an IOAccelDisplayPipe whose inherited slot differs (the twin's mismatched-pipe controls run the SAME gate_compare)" none '} else if (ours[i] != fam[i]) {' '} else if (false) {'
 plant 14 $P "FAIL-OPEN: the runtime gate accepts a longer IOAccelDisplayPipe vtable (the twin's control: 307 slots)" none '    if (fam[nslots] != 0) { r.v = kGateFamilyLonger;' '    if (false) { r.v = kGateFamilyLonger;'
-plant 15 $A/gates/leaves.py "the display pipe leaf is left out of the gate's leaf list (13 classes / 2720 slots expected)" none "    ('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277]),            # aux 0.0.3: performTransaction, hand-written (its generated declaration is a placeholder)
+plant 15 $A/gates/leaves.py "the display pipe leaf is left out of the gate's leaf list (13 classes expected)" none "    ('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277]),            # aux 0.0.3: performTransaction, hand-written (its generated declaration is a placeholder)
 " ""
 plant 16 $A/gates/leaves.py "the expected totals still say 11 classes" none "EXPECT_CLASSES = 13" "EXPECT_CLASSES = 11"
 
@@ -128,7 +128,7 @@ plant 23 $L/gen_header.py "the generated header drops IOFramebuffer's size / slo
 # ---- aux 0.0.5 (G6): slot 239, newUserClient, in the gates ----
 plant 24 $S "SLOT 239 NOT OVERRIDDEN: the class has no newUserClient override but the expected list says it does (the vtable slot is the family's)" twin 'IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;' 'IOReturn garnetNotNewUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler);' 'IOReturn GarnetAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)' 'IOReturn GarnetAccelerator::garnetNotNewUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)' 'if (type == GARNET_METAL_UC_GARNETN) return newUserClient(owningTask, securityID, type, handler);' 'if (type == GARNET_METAL_UC_GARNETN) return IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, handler);'
 plant 25 $A/gates/leaves.py "slot 239 is overridden but the expected-override list forgets it (an unexpected override)" twin "[183, 184, 18, 322, 348, 329, 239, 238])" "[183, 184, 18, 322, 348, 329, 238])"
-plant 26 $A/gates/leaves.py "a class is added to the expected totals for the 239 change (the slot count must NOT change)" none "EXPECT_SLOTS = 2720" "EXPECT_SLOTS = 2721"
+plant 26 $A/gates/leaves.py "expected_slots disagrees with model.json slot sum by +1" none "    return total" "    return total + 1"
 plant 27 $S "slot 238 inherits IOService's error-masking fallback" twin 'IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;' 'IOReturn garnetNotNewUserClient5(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler);' 'IOReturn GarnetAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,' 'IOReturn GarnetAccelerator::garnetNotNewUserClient5(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,'
 plant 28 $A/gates/leaves.py "slot 238 is overridden but omitted from the gate" twin "[183, 184, 18, 322, 348, 329, 239, 238])" "[183, 184, 18, 322, 348, 329, 239])"
 

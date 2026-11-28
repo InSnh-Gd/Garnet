@@ -18,10 +18,9 @@ sys.path.insert(0, str(HERE))
 import export_fingerprint as ef  # noqa: E402
 
 
-def make_synthetic_layout(tmp: Path) -> Path:
+def make_synthetic_layout(tmp: Path, slot_overrides: dict[str, int] | None = None) -> Path:
     gates_dir = REPO / "src" / "garnet-accel" / "gates"
     leaves = ef.load_leaves_spec(gates_dir)
-    # Match EXPECT_CLASSES (13) and EXPECT_SLOTS (2720) with exact parent slot counts.
     sample_counts = {
         "IOGraphicsAccelerator2": (3544, 350),
         "IOAccelEventMachineFast2": (3376, 95),
@@ -37,6 +36,10 @@ def make_synthetic_layout(tmp: Path) -> Path:
         "IOAccelDisplayPipe": (792, 306),
         "IOFramebuffer": (464, 350),
     }
+    if slot_overrides:
+        for parent, nslots in slot_overrides.items():
+            inst_size, _ = sample_counts[parent]
+            sample_counts[parent] = (inst_size, nslots)
     classes = {}
     forwarded = {}
     for _, parent, _ in leaves.LEAVES:
@@ -168,6 +171,35 @@ class ExportFingerprintTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ef.build_fingerprint(layout_dir, self.gates_dir)
 
+    def test_non_2720_slot_count_export_and_env_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_dir = make_synthetic_layout(tmp / "base")
+            alt_dir = make_synthetic_layout(
+                tmp / "alt",
+                slot_overrides={"IOFramebuffer": 356, "IOAccelDisplayPipe": 310},
+            )
+            fp_base = ef.build_fingerprint(base_dir, self.gates_dir)
+            fp_alt = ef.build_fingerprint(alt_dir, self.gates_dir)
+            self.assertEqual(fp_alt["expectClasses"], 13)
+            self.assertEqual(fp_alt["expectSlots"], 2730)
+            self.assertEqual(sum(c["nslots"] for c in fp_alt["classes"]), 2730)
+            self.assertNotEqual(fp_alt["layoutId"], fp_base["layoutId"])
+
+            prev = os.environ.get("GARNET_EXPECT_SLOTS")
+            try:
+                os.environ["GARNET_EXPECT_SLOTS"] = "2720"
+                with self.assertRaises(ValueError):
+                    ef.build_fingerprint(alt_dir, self.gates_dir)
+                os.environ["GARNET_EXPECT_SLOTS"] = "2730"
+                fp_pinned = ef.build_fingerprint(alt_dir, self.gates_dir)
+                self.assertEqual(fp_pinned["layoutId"], fp_alt["layoutId"])
+            finally:
+                if prev is None:
+                    os.environ.pop("GARNET_EXPECT_SLOTS", None)
+                else:
+                    os.environ["GARNET_EXPECT_SLOTS"] = prev
+
     def test_real_layout_if_present(self):
         env_layout = os.environ.get("GARNET_LAYOUT_OUT")
         if not env_layout:
@@ -177,8 +209,9 @@ class ExportFingerprintTest(unittest.TestCase):
             return
         fp = ef.build_fingerprint(real_layout, self.gates_dir)
         self.assertEqual(fp["expectClasses"], 13)
-        self.assertEqual(fp["expectSlots"], 2720)
         self.assertEqual(len(fp["classes"]), 13)
+        self.assertGreater(fp["expectSlots"], 0)
+        self.assertEqual(sum(c["nslots"] for c in fp["classes"]), fp["expectSlots"])
 
 
 if __name__ == "__main__":

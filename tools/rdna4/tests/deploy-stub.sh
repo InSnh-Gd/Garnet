@@ -5,7 +5,13 @@ printf '%s %s\n' "$name" "$*" >> "$RDNA4_DEPLOY_TEST_TRACE"
 case "$name" in
     uname) printf 'Darwin\n';;
     id) [ "${1:-}" = -u ]; printf '0\n';;
-    sw_vers) printf '25G332\n';;
+    sw_vers)
+        case "${1:-}" in
+            -productVersion) printf '%s\n' "${RDNA4_DEPLOY_TEST_PRODUCT-26.7.2}";;
+            -buildVersion) printf '%s\n' "${RDNA4_DEPLOY_TEST_BUILD-25G332}";;
+            *) exit 64;;
+        esac
+        ;;
     sysctl)
         [ "${*: -1}" = machdep.cpu.features ]
         if [ "${RDNA4_DEPLOY_TEST_VMM:-0}" = 1 ]; then printf 'VMM\n'; else printf 'VMX\n'; fi

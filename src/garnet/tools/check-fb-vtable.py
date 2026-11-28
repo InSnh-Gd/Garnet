@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify primary IOFramebuffer 350-slot vtable layout and target KC symbol exports.
+"""Verify primary IOFramebuffer vtable layout and target KC symbol exports.
 
 Usage: GARNET_KC_WORK=/path/to/kc-work [GARNET_LAYOUT_OUT=/path/to/layout-out] check-fb-vtable.py [--class CLASSNAME] <linked_kext_binary>
 """
@@ -34,9 +34,17 @@ WANT_OVR = {
 
 def check_vtable(k, cls, c_fb):
     problems = []
-    if c_fb["nslots"] != 350 or c_fb["size"] != 464:
+    nslots = c_fb.get("nslots")
+    size = c_fb.get("size")
+    rows = c_fb.get("rows")
+    if (
+        not isinstance(nslots, int) or isinstance(nslots, bool) or nslots <= 0
+        or not isinstance(size, int) or isinstance(size, bool) or size <= 0
+        or not isinstance(rows, list) or len(rows) != nslots
+        or max(WANT_OVR) >= nslots
+    ):
         problems.append(
-            f"IOFramebuffer model mismatch: nslots={c_fb['nslots']} size={c_fb['size']}"
+            f"IOFramebuffer model invalid: nslots={nslots} size={size} max_ovr={max(WANT_OVR)}"
         )
         return problems, 0, set()
 

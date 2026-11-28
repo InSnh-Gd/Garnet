@@ -164,6 +164,11 @@ if [ "$RDNA4_RELEASE" = 1 ]; then
     require_file 'Optional Vulkan ICD template' "$vulkan_icd_src"
     require_file 'Optional radv-app wrapper' "$radv_app_src"
 fi
+if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
+    [ "$RDNA4_RELEASE" = 1 ] || fail 'RDNA4_EXTRA_VARIANTS_DIR requires RDNA4_RELEASE=1'
+    require_dir RDNA4_EXTRA_VARIANTS_DIR "$RDNA4_EXTRA_VARIANTS_DIR"
+    RDNA4_EXTRA_VARIANTS_DIR=$(cd "$RDNA4_EXTRA_VARIANTS_DIR" && pwd -P)
+fi
 printf '#include <vulkan/vulkan.h>\n' | clang -arch x86_64 "${vk_flags[@]}" -E -x c - >/dev/null \
     || fail 'RDNA4_VK_INC does not resolve Vulkan headers'
 [ ! -e "$out/payload" ] && [ ! -L "$out/payload" ] || fail 'OUT_DIR/payload already exists; choose a fresh OUT_DIR'
@@ -192,6 +197,9 @@ if [ -n "${RDNA4_MESA_SRC:-}" ]; then
 fi
 if [ -n "${RDNA4_M2V_SRC:-}" ]; then
     record_input RDNA4_M2V_SRC "$RDNA4_M2V_SRC" --exclude target
+fi
+if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
+    record_input RDNA4_EXTRA_VARIANTS_DIR "$RDNA4_EXTRA_VARIANTS_DIR"
 fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
 
@@ -229,12 +237,18 @@ cp -R "$work/garnet/Garnet.kext" "$payload/"
 release_layout_id=
 release_short_id=
 if [ "$RDNA4_RELEASE" = 1 ]; then
+    if [ -n "${RDNA4_VERIFIED_BUILD:-}" ]; then
+        verified_build=$RDNA4_VERIFIED_BUILD
+    else
+        verified_build=$(sw_vers -buildVersion)
+    fi
+    [ -n "$verified_build" ] || fail 'Cannot determine verified build version (set RDNA4_VERIFIED_BUILD or ensure sw_vers -buildVersion is non-empty)'
     release_layout_id=$(python3 "$fp_exporter" \
         --layout-out "$GARNET_LAYOUT_OUT" \
         --gates-dir "$repo/src/garnet-accel/gates" \
         --out "$work/layout-fingerprint.json" \
         --variants-index "$work/variants-index.json" \
-        --verified-build "${RDNA4_VERIFIED_BUILD:-25G332}" \
+        --verified-build "$verified_build" \
         --print-layout-id) || fail 'Failed to export GarnetAccel layout fingerprint'
     [ -n "$release_layout_id" ] || fail 'Empty layoutId from export_fingerprint.py'
     release_short_id=${release_layout_id:0:16}
@@ -250,6 +264,12 @@ if [ "$RDNA4_RELEASE" = 1 ]; then
     cp "$vulkan_icd_src" "$payload/optional/vulkan/radeon_icd.x86_64.json"
     cp "$radv_app_src" "$payload/optional/vulkan/radv-app.sh"
     chmod 755 "$payload/optional/vulkan/radv-app.sh"
+    if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
+        python3 "$helper" merge-variants \
+            --extra-dir "$RDNA4_EXTRA_VARIANTS_DIR" \
+            --payload "$payload" >&2 \
+            || fail 'Failed to merge RDNA4_EXTRA_VARIANTS_DIR'
+    fi
 else
     accel_rel=GarnetAccel.kext
     accel_kext="$payload/$accel_rel"
@@ -310,6 +330,16 @@ python3 "$helper" garnet "$payload/Garnet.kext" > "$work/payload-garnet-identity
     || fail 'payload Garnet.kext has the wrong identity'
 python3 "$helper" accel "$accel_kext" > "$work/payload-accel-identity.txt" \
     || fail 'payload GarnetAccel.kext has the wrong identity'
+if [ "$RDNA4_RELEASE" = 1 ]; then
+    for variant_kext in "$payload"/variants/*/GarnetAccel.kext; do
+        [ -d "$variant_kext" ] || continue
+        [ "$variant_kext" != "$accel_kext" ] || continue
+        check_identity "$variant_kext" org.garnet.accel GarnetAccel
+        ensure_signed "$variant_kext" || fail "Cannot sign payload variant kext: $variant_kext"
+        python3 "$helper" accel "$variant_kext" >/dev/null \
+            || fail "payload variant GarnetAccel.kext has the wrong identity: $variant_kext"
+    done
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     ensure_signed "$payload/optional/GarnetPCIBarCompat.kext" \
         || fail 'Cannot sign payload kext: GarnetPCIBarCompat'
@@ -400,11 +430,20 @@ check_legacy() {
         [ "$?" -eq 1 ] || fail "Cannot scan strings from $1"
     fi
 }
-for kext_check in "$payload/Garnet.kext" "$accel_kext"; do
-    executable=$(plist_value "$kext_check/Contents/Info.plist" CFBundleExecutable)
-    require_file 'Kext executable' "$kext_check/Contents/MacOS/$executable"
-    check_legacy "$kext_check/Contents/MacOS/$executable"
-done
+if [ "$RDNA4_RELEASE" = 1 ]; then
+    for kext_check in "$payload/Garnet.kext" "$payload"/variants/*/GarnetAccel.kext; do
+        [ -d "$kext_check" ] || continue
+        executable=$(plist_value "$kext_check/Contents/Info.plist" CFBundleExecutable)
+        require_file 'Kext executable' "$kext_check/Contents/MacOS/$executable"
+        check_legacy "$kext_check/Contents/MacOS/$executable"
+    done
+else
+    for kext_check in "$payload/Garnet.kext" "$accel_kext"; do
+        executable=$(plist_value "$kext_check/Contents/Info.plist" CFBundleExecutable)
+        require_file 'Kext executable' "$kext_check/Contents/MacOS/$executable"
+        check_legacy "$kext_check/Contents/MacOS/$executable"
+    done
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     executable=$(plist_value "$payload/optional/GarnetPCIBarCompat.kext/Contents/Info.plist" CFBundleExecutable)
     require_file 'Kext executable' "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
