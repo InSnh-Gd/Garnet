@@ -34,12 +34,14 @@
 #include "amd/garnet_app_credit_pure.h"        // 0.0.650 (GPU-apps G5 Stage 1): sessstat page 9 (boot-arg garnet-g5=1)
 #include "amd/garnet_multisession_pure.h"        // 0.0.627 (GPU-apps G2): sessstat (verb 103, boot-arg garnet-multisession=1)
 #include "amd/garnet_app_policy_pure.h"        // 0.0.640 (GPU-apps G4): appallow (verb 104, boot-args garnet-apps=1 + garnet-multisession=1)
+#include "amd/garnet_boot_watchdog_pure.h"
 #include "dcn/fbname.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <kern/thread.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -64,6 +66,50 @@ constexpr uint64_t kMaxBar0Map    = rdna4rebar::kMaxBar0Map;   // 0.0.663 (ReBAR
 // Drain write-combining buffers so BAR0 writes are visible to the GPU before
 // we ring its doorbell registers.
 inline void storeFence() { __asm__ __volatile__("sfence" ::: "memory"); }
+
+IOService *openNvram() {
+	auto *match = IOService::serviceMatching("IODTNVRAM");
+	if (!match) return nullptr;
+	auto *nvram = IOService::waitForMatchingService(match, 0);
+	match->release();
+	return nvram;
+}
+
+uint32_t readWatchdogCount(IOService *nvram) {
+	if (!nvram) return 0;
+	OSObject *property = nvram->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
+	if (!property) return 0;
+	uint32_t count = 0;
+	if (auto *data = OSDynamicCast(OSData, property)) {
+		count = garnet_watchdog_parse_count(
+			static_cast<const uint8_t *>(data->getBytesNoCopy()),
+			data->getLength()
+		);
+	} else if (auto *string = OSDynamicCast(OSString, property)) {
+		const char *bytes = string->getCStringNoCopy();
+		if (bytes) {
+			count = garnet_watchdog_parse_count(
+				reinterpret_cast<const uint8_t *>(bytes),
+				string->getLength()
+			);
+		}
+	}
+	property->release();
+	return count;
+}
+
+bool writeWatchdogCount(IOService *nvram, uint32_t count) {
+	if (!nvram) return false;
+	char text[3];
+	const size_t length = garnet_watchdog_format_count(count, text, sizeof(text));
+	if (length == 0) return false;
+	auto *data = OSData::withBytes(text, static_cast<UInt32>(length));
+	if (!data) return false;
+	const bool stored = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
+	data->release();
+	// XNU IODTNVRAM requires an OSString value for IONVRAM-SYNCNOW-PROPERTY.
+	return stored && nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+}
 
 } // namespace
 
@@ -1175,6 +1221,23 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 		       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev, asic->family);
 		return nullptr;
 	}
+	uint32_t watchdogArg = 1u;
+	PE_parse_boot_argn("garnet-watchdog", &watchdogArg, sizeof(watchdogArg));
+	if (watchdogArg != 0u) {
+		IOService *nvram = openNvram();
+		const uint32_t storedWatchdogCount = readWatchdogCount(nvram);
+		if (nvram) nvram->release();
+		const WatchdogDecisionResult watchdog = garnet_watchdog_decide(
+			true,
+			false,
+			storedWatchdogCount
+		);
+		if (watchdog.decision == kWatchdogPark) {
+			RDNA4LOG("watchdog: auto-parked after %u consecutive failed boots; skipping GPU bring-up",
+			         storedWatchdogCount);
+			return nullptr;
+		}
+	}
 	RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) — bring-up enabled",
 	       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
 	return this;
@@ -1207,6 +1270,34 @@ bool GarnetDriver::start(IOService *provider) {
 	// Derive host RAM top once from the EFI memory map before sysmem import checks run.
 	amdgpu::sysmem_ramtop_init();
 	if (!pciDevice) { RDNA4LOG("start: no PCI provider"); return false; }
+	uint32_t watchdogArg = 1u;
+	PE_parse_boot_argn("garnet-watchdog", &watchdogArg, sizeof(watchdogArg));
+	if (watchdogArg == 0u) {
+		setProperty("Garnet,Watchdog", "bypassed");
+	} else {
+		IOService *nvram = openNvram();
+		const uint32_t storedWatchdogCount = readWatchdogCount(nvram);
+		const WatchdogDecisionResult watchdog = garnet_watchdog_decide(
+			true,
+			false,
+			storedWatchdogCount
+		);
+		if (watchdog.decision == kWatchdogPark) {
+			RDNA4LOG("watchdog: auto-parked after %u consecutive failed boots; refusing GPU bring-up",
+			         storedWatchdogCount);
+			if (nvram) nvram->release();
+			return false;
+		}
+		if (writeWatchdogCount(nvram, watchdog.nextCount)) {
+			setProperty("Garnet,Watchdog", "armed");
+			setProperty("Garnet,WatchdogFailCount", watchdog.nextCount, 32);
+			RDNA4LOG("watchdog: armed for boot %u", watchdog.nextCount);
+		} else {
+			setProperty("Garnet,Watchdog", "unavailable");
+			RDNA4LOG("watchdog: IODTNVRAM unavailable or unwritable; boot counter not updated");
+		}
+		if (nvram) nvram->release();
+	}
 	if (!publishAtomBoard(*pciDevice)) RDNA4LOG("start: no validated VFCT display board inputs");
 	pciDevice->setMemoryEnable(true);
 	latchPciBars(pciDevice);   // 0.0.612 (review item A): every BAR's FULL base and size, once, for BoImportHost's device-page refusal

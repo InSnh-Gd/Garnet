@@ -35,6 +35,7 @@ TESTS += $(BUILD)/dcn41_atom_test
 TESTS += $(BUILD)/dcn41_hpd_test
 TESTS += $(BUILD)/webkit_mmap_hook_test
 TESTS += $(BUILD)/garnet_gfxoff_guard_test
+TESTS += $(BUILD)/garnet_boot_watchdog_test
 TESTS += $(BUILD)/sdma_doorbell_test
 TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
@@ -198,6 +199,9 @@ $(BUILD)/webkit_mmap_hook_test: webkit_mmap_hook_test.cpp $(SRC)/webkit_mmap_hoo
 
 $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_gfxoff_guard_test.cpp -o $@
+
+$(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
 
 $(BUILD)/sdma_doorbell_test: sdma_doorbell_test.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections $< $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
@@ -398,4 +402,6 @@ $(BUILD)/native_disp2_test: native_disp2_test.cpp ../../dcn41/dcn41_allow.c | $(
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@
 
-.PHONY: all gfx-golden smu-setup init-gart mes-resources gmc-resources large-pt system-memory prt-sparse
+.PHONY: all test gfx-golden smu-setup init-gart mes-resources gmc-resources large-pt system-memory prt-sparse
+
+test: all
