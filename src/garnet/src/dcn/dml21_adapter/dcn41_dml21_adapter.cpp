@@ -182,10 +182,35 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 				const auto *phantom = plane.phantom_plane.pipe_regs[pipe];
 				if (!phantom) return false;
 				output.phantomDetSegments[pipe] = phantom->det_size;
+				const auto &rq = phantom->rq_regs;
+				const auto &dlg = phantom->dlg_regs;
 				const auto &ttu = phantom->ttu_regs;
 				output.phantomLumaTtu[pipe] = {ttu.qos_level_low_wm, ttu.qos_level_high_wm,
 				                             ttu.refcyc_per_req_delivery_l, ttu.qos_level_fixed_l,
 				                             ttu.qos_ramp_disable_l != 0u, ttu.refcyc_per_req_delivery_pre_l};
+				output.phantomHubpRegs[pipe] = {
+					true,
+					rq.plane1_base_address,
+					rq.drq_expansion_mode, rq.prq_expansion_mode, rq.mrq_expansion_mode, rq.crq_expansion_mode,
+					rq.rq_regs_l.chunk_size, rq.rq_regs_l.min_chunk_size, rq.rq_regs_l.dpte_group_size,
+					rq.rq_regs_l.mpte_group_size, rq.rq_regs_l.swath_height, rq.rq_regs_l.pte_row_height_linear,
+					dlg.refcyc_h_blank_end, dlg.dlg_vblank_end,
+					dlg.min_dst_y_next_start,
+					dlg.refcyc_per_htotal,
+					dlg.refcyc_x_after_scaler, dlg.dst_y_after_scaler,
+					dlg.ref_freq_to_pix_freq,
+					dlg.dst_y_prefetch, dlg.vratio_prefetch, dlg.vratio_prefetch_c,
+					dlg.dst_y_per_vm_vblank, dlg.dst_y_per_row_vblank,
+					dlg.refcyc_per_pte_group_vblank_l, dlg.refcyc_per_meta_chunk_vblank_l,
+					dlg.dst_y_per_vm_flip, dlg.dst_y_per_row_flip,
+					dlg.refcyc_per_pte_group_flip_l, dlg.refcyc_per_meta_chunk_flip_l,
+					dlg.dst_y_per_pte_row_nom_l, dlg.refcyc_per_pte_group_nom_l,
+					dlg.dst_y_per_meta_row_nom_l, dlg.refcyc_per_meta_chunk_nom_l,
+					dlg.refcyc_per_line_delivery_pre_l, dlg.refcyc_per_line_delivery_pre_c,
+					dlg.refcyc_per_line_delivery_l, dlg.refcyc_per_line_delivery_c,
+					dlg.dst_y_delta_drq_limit,
+					ttu.min_ttu_vblank, ttu.qos_level_flip,
+				};
 			}
 		}
 		const auto &base = stream.fams2_base_params.stream_v1.base;

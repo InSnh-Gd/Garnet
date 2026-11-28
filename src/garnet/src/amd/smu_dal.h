@@ -33,6 +33,15 @@ kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t para
 kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dchubTimerAddress,
                                           rdna4dal::ClockSnapshot &snapshot);
 
+// DCN 4.01 SMU DALSMC FAMS2/SubVP/CAB handshake (dcn401_clk_mgr.c):
+//   Arm:    0x16 SetAlwaysWaitDmcubResp(1) -> 0x17 IndicateDrrStatus(1) ->
+//           [0x12 SetCabForUclkPstate((cabWays<<1)|1) if cabWays > 0] -> 0x1A SetUclkPstateAllow(1)
+//           (unwinds already-sent steps on mid-sequence failure).
+//   Disarm: 0x16(0) -> 0x17(0) -> [0x12(0) if hadCab].
+// Sleepable; caller must NOT hold rdna4_display_txn / displayGate and must not be at IRQ context.
+kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint8_t cabWays);
+kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab);
+
 // True while a DAL STEP runs (owner 1; the mode trial refuses to start then; 0.0.605). 0.0.607: a clock hold (owner 2) does NOT count - it belongs to the mode trial that holds it.
 bool dal_busy();
 

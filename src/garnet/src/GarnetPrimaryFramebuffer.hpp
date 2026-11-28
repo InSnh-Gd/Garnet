@@ -192,6 +192,7 @@ private:
 	bool fUclkForcePin { false };
 	bool fFams2Allowed { true };
 	bool fMallAllowed { false };
+	rdna4pwr::SubvpStage fSubvpStage { rdna4pwr::SubvpStage::kOff };
 	bool fDet0Expanded { false };
 	uint64_t fModeGeneration { 0u };
 	rdna4fams2rt::RuntimeState fFams2State {};

@@ -52,6 +52,26 @@ int main() {
 	expect(subvp_mall_allowed(true, 1u, false, 0u), "garnet-subvp=1 enables SubVP MALL when garnet-mall is absent");
 	expect(subvp_mall_allowed(true, 1u, true, 1u), "garnet-subvp=1 with garnet-mall=1 enables SubVP MALL");
 	expect(!subvp_mall_allowed(true, 1u, true, 0u), "garnet-mall=0 kill-switch overrides garnet-subvp=1");
+	expect(subvp_stage(false, 0u, false, 0u, false, 0u) == SubvpStage::kOff,
+	       "SubVP stage defaults to kOff without boot-args");
+	expect(subvp_stage(true, 1u, false, 0u, false, 0u) == SubvpStage::kOff,
+	       "garnet-subvp=1 alone without garnet-subvp-stage defaults to kOff (fail-closed)");
+	expect(subvp_stage(true, 1u, true, 0u, false, 0u) == SubvpStage::kOff,
+	       "garnet-subvp-stage=0 selects kOff");
+	expect(subvp_stage(true, 1u, true, 1u, false, 0u) == SubvpStage::kPhantomMmioOnly,
+	       "garnet-subvp=1 garnet-subvp-stage=1 selects kPhantomMmioOnly");
+	expect(subvp_stage(true, 1u, true, 2u, false, 0u) == SubvpStage::kFams2Config,
+	       "garnet-subvp=1 garnet-subvp-stage=2 selects kFams2Config");
+	expect(subvp_stage(true, 1u, true, 3u, false, 0u) == SubvpStage::kDalsmcCab,
+	       "garnet-subvp=1 garnet-subvp-stage=3 selects kDalsmcCab");
+	expect(subvp_stage(true, 1u, true, 4u, false, 0u) == SubvpStage::kFullUnpin,
+	       "garnet-subvp=1 garnet-subvp-stage=4 selects kFullUnpin");
+	expect(subvp_stage(true, 1u, true, 5u, false, 0u) == SubvpStage::kOff,
+	       "out-of-range garnet-subvp-stage=5 fails closed to kOff");
+	expect(subvp_stage(false, 0u, true, 4u, false, 0u) == SubvpStage::kOff,
+	       "garnet-subvp-stage=4 without garnet-subvp=1 stays kOff");
+	expect(subvp_stage(true, 1u, true, 4u, true, 0u) == SubvpStage::kOff,
+	       "garnet-mall=0 kill-switch overrides garnet-subvp-stage=4 to kOff");
 
 	expect(idle_dpm_enabled(false, 0u), "garnet-idle-dpm absent defaults ON");
 	expect(idle_dpm_enabled(true, 1u), "garnet-idle-dpm=1 enables idle governor");

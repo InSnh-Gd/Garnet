@@ -46,6 +46,10 @@ bool seg2_write_allowed(uint32_t seg2Off) {
 	return dcn41_abs_allowed(dcn41_allow_expected_segs[2] + seg2Off);
 }
 
+bool seg3_write_allowed(uint32_t seg3Off) {
+	return dcn41_abs_allowed(0x9000u + seg3Off);
+}
+
 struct MockRuntime {
 	struct AccessEntry {
 		uint32_t off;
@@ -54,19 +58,23 @@ struct MockRuntime {
 	};
 	std::map<uint32_t, uint32_t> regs;
 	std::map<uint32_t, uint32_t> seg1Regs;
+	std::map<uint32_t, uint32_t> seg3Regs;
 	std::vector<uint32_t> writeLog;
 	std::vector<uint32_t> seg1WriteLog;
+	std::vector<uint32_t> seg3WriteLog;
 	std::vector<AccessEntry> accessLog;
 	std::vector<std::string> events;
 	std::vector<dcn41_dmub_cmd> dmubCmds;
 	bool allowlistViolation = false;
 	bool touchedOdmMemPwrCtrl2 = false;
+	bool touchedSubVpRegs = false;
 	bool crbBudgetOverflow = false;
 	bool dalActive = true;
 	bool dalFaulted = false;
 	uint8_t dalFams2Ver = rdna4pwr::kFams21Version;
 	bool failDmubSubmit = false;
 	bool failUclkPin = false;
+	bool failDalsmcArm = false;
 	bool uclkPinned = false;
 	bool dmubFams2Noted = false;
 	bool flipRouteActive = false;
@@ -75,11 +83,21 @@ struct MockRuntime {
 	uint32_t flipRouteUpdates = 0u;
 	uint32_t pinCalls = 0u;
 	uint32_t dmubBatches = 0u;
+	uint32_t dalsmcArmCalls = 0u;
+	uint32_t dalsmcDisarmCalls = 0u;
+	uint8_t  lastDalsmcCabWays = 0u;
+	bool     lastDalsmcDisarmHadCab = false;
 	uint32_t otgBusyDelayPolls = 0u;
 	uint32_t otgBusyPending[rdna4det::kNumPipes] {};
 	uint32_t otgBusyPollCount[rdna4det::kNumPipes] {};
+	uint32_t dpgPendingDelayPolls = 0u;
+	uint32_t dpgPending[rdna4det::kNumPipes] {};
+	uint32_t dpgPollCount[rdna4det::kNumPipes] {};
 
 	static constexpr uint32_t kSeg2OdmMemPwrCtrl2 = 0x1e2fu; // abs 0x52ef: Navi 44 bus-freeze hazard
+	static constexpr uint32_t kHwDefaultSubVp0    = 0x03fffffcu;
+	static constexpr uint32_t kHwDefaultSubVp1    = 0x00000000u;
+	static constexpr uint32_t kHwDefaultSubVp2    = 0x00ffffffu;
 
 	explicit MockRuntime(uint32_t mainPipe = 0u) {
 		reset_single_pipe(mainPipe);
@@ -126,15 +144,19 @@ struct MockRuntime {
 	void reset_single_pipe(uint32_t mainPipe = 0u) {
 		regs.clear();
 		seg1Regs.clear();
+		seg3Regs.clear();
 		writeLog.clear();
 		seg1WriteLog.clear();
+		seg3WriteLog.clear();
 		accessLog.clear();
 		events.clear();
 		dmubCmds.clear();
 		allowlistViolation = false;
 		touchedOdmMemPwrCtrl2 = false;
+		touchedSubVpRegs = false;
 		crbBudgetOverflow = false;
 		failUclkPin = false;
+		failDalsmcArm = false;
 		uclkPinned = false;
 		dmubFams2Noted = false;
 		flipRouteActive = false;
@@ -143,16 +165,28 @@ struct MockRuntime {
 		flipRouteUpdates = 0u;
 		pinCalls = 0u;
 		dmubBatches = 0u;
+		dalsmcArmCalls = 0u;
+		dalsmcDisarmCalls = 0u;
+		lastDalsmcCabWays = 0u;
+		lastDalsmcDisarmHadCab = false;
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			otgBusyPending[p] = 0u;
 			otgBusyPollCount[p] = 0u;
+			dpgPending[p] = 0u;
+			dpgPollCount[p] = 0u;
 		}
 
 		regs[DCN41_CC_DC_PIPE_DIS] = 0u;
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			const uint32_t hb = p * rdna4det::kSeg2HubpStride;
 			const uint32_t ob = p * rdna4modeset::kSeg2OtgStride;
+			const uint32_t mb = p * rdna4fams2rt::kSeg3MpccStride;
 			regs[rdna4fams2rt::kSeg2Domain0PgStatus + p * rdna4fams2rt::kSeg2DomainPgStride] = 0x10000000u;
+			regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP0(p)] = kHwDefaultSubVp0;
+			regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(p)] = kHwDefaultSubVp1;
+			regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(p)] = kHwDefaultSubVp2;
+			seg3Regs[rdna4fams2rt::kSeg3Mpcc0Control + mb] = 0xff000000u;
+			seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + p * rdna4fams2rt::kSeg3MpcOutStride] = 0x0000000fu;
 			if (p == mainPipe) {
 				regs[rdna4det::kSeg2Otg0Control + ob] = rdna4det::kOtgActiveMask;
 				regs[rdna4modeset::kSeg2Otg0HTimingCntl + ob] = 0x00000101u;
@@ -160,9 +194,11 @@ struct MockRuntime {
 				    (p << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
 				    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
 				seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + p * 4u] = 0x0000d010u;
+				seg3Regs[rdna4fams2rt::kSeg3Mpcc0Control + mb] = 0xff000001u;
+				seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + p * rdna4fams2rt::kSeg3MpcOutStride] = p;
 			} else {
 				// Cold dark pipe reset values (HUBP_BLANK_EN=0, IN_BLANK=1, NO_OUTSTANDING_REQ=1,
-				// HUBP_CLOCK_ENABLE=0, OTG_DISABLE_POINT_CNTL=2, DOMAIN_PG_STATUS[1:0]=0).
+				// HUBP_CLOCK_ENABLE=0, OTG_DISABLE_POINT_CNTL=2, DOMAIN_PG_STATUS[31:30]=0).
 				regs[rdna4det::kSeg2Otg0Control + ob] = 0x00000200u;
 				regs[DCN41_HUBP_DCHUBP_CNTL(p)] = 0x000f000au | (p << 4u);
 				regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + hb] = 0x00500000u;
@@ -212,6 +248,23 @@ struct MockRuntime {
 		return true;
 	}
 
+	static uint32_t rd_seg3(void *cookie, uint32_t off) {
+		auto *self = static_cast<MockRuntime *>(cookie);
+		auto it = self->seg3Regs.find(off);
+		return (it != self->seg3Regs.end()) ? it->second : 0u;
+	}
+
+	static bool wr_seg3(void *cookie, uint32_t off, uint32_t val) {
+		auto *self = static_cast<MockRuntime *>(cookie);
+		if (!seg3_write_allowed(off)) {
+			self->allowlistViolation = true;
+			return false;
+		}
+		self->seg3WriteLog.push_back(off);
+		self->seg3Regs[off] = val;
+		return true;
+	}
+
 	static uint32_t rd_seg2(void *cookie, uint32_t off) {
 		auto *self = static_cast<MockRuntime *>(cookie);
 		if (off == kSeg2OdmMemPwrCtrl2) self->touchedOdmMemPwrCtrl2 = true;
@@ -227,6 +280,14 @@ struct MockRuntime {
 				           (self->regs[off] & (1u << 8)) != 0u) {
 					++self->otgBusyPollCount[p];
 				}
+			} else if (off == rdna4fams2rt::kSeg2Dpg0Status + p * rdna4fams2rt::kSeg2DpgStride) {
+				++self->dpgPollCount[p];
+				if (self->dpgPending[p] > 0u) {
+					--self->dpgPending[p];
+					if (self->dpgPending[p] == 0u) {
+						self->regs[off] &= ~rdna4fams2rt::kDpgPendingMask;
+					}
+				}
 			}
 		}
 		auto it = self->regs.find(off);
@@ -238,6 +299,13 @@ struct MockRuntime {
 	static bool wr_seg2(void *cookie, uint32_t off, uint32_t val) {
 		auto *self = static_cast<MockRuntime *>(cookie);
 		if (off == kSeg2OdmMemPwrCtrl2) self->touchedOdmMemPwrCtrl2 = true;
+		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			if (off == DCN41_HUBP_DCHUBP_MALL_SUB_VP0(p) ||
+			    off == DCN41_HUBP_DCHUBP_MALL_SUB_VP1(p) ||
+			    off == DCN41_HUBP_DCHUBP_MALL_SUB_VP2(p)) {
+				self->touchedSubVpRegs = true;
+			}
+		}
 		if (!seg2_write_allowed(off)) {
 			self->allowlistViolation = true;
 			return false;
@@ -261,12 +329,21 @@ struct MockRuntime {
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			const uint32_t ob = p * rdna4modeset::kSeg2OtgStride;
 			const uint32_t odmB = p * rdna4modeset::kSeg2OdmStride;
+			const uint32_t dpgB = p * rdna4fams2rt::kSeg2DpgStride;
 			if (off == rdna4modeset::kSeg2Otg0ClkCtrl + ob) {
 				if ((val & 1u) != 0u) val |= (1u << 8);
 				else val &= ~(1u << 8);
 			} else if (off == rdna4modeset::kSeg2OptcInClkCtrl + odmB) {
 				if ((val & 2u) != 0u) val |= rdna4fams2rt::kOptcInClkOnBit;
 				else val &= ~rdna4fams2rt::kOptcInClkOnBit;
+			} else if (off == rdna4fams2rt::kSeg2Dpg0Control + dpgB) {
+				if ((val & 1u) != 0u && self->dpgPendingDelayPolls > 0u) {
+					self->regs[rdna4fams2rt::kSeg2Dpg0Status + dpgB] |= rdna4fams2rt::kDpgPendingMask;
+					self->dpgPending[p] = self->dpgPendingDelayPolls;
+				} else {
+					self->regs[rdna4fams2rt::kSeg2Dpg0Status + dpgB] &= ~rdna4fams2rt::kDpgPendingMask;
+					self->dpgPending[p] = 0u;
+				}
 			} else if (off == rdna4modeset::kSeg2Otg0Control + ob) {
 				const uint32_t clkOff = rdna4modeset::kSeg2Otg0ClkCtrl + ob;
 				if ((val & 1u) == 0u) {
@@ -330,10 +407,24 @@ struct MockRuntime {
 		for (uint32_t i = 0u; i < count; ++i) self->dmubCmds.push_back(cmds[i]);
 		return true;
 	}
+	static bool ops_arm_dalsmc(void *c, uint8_t cabWays) {
+		auto *self = static_cast<MockRuntime *>(c);
+		++self->dalsmcArmCalls;
+		self->lastDalsmcCabWays = cabWays;
+		self->events.push_back("dalsmc_arm");
+		return !self->failDalsmcArm;
+	}
+	static bool ops_disarm_dalsmc(void *c, bool hadCab) {
+		auto *self = static_cast<MockRuntime *>(c);
+		++self->dalsmcDisarmCalls;
+		self->lastDalsmcDisarmHadCab = hadCab;
+		self->events.push_back("dalsmc_disarm");
+		return true;
+	}
 
 	rdna4fams2rt::RuntimeOps ops() {
 		rdna4fams2rt::RuntimeOps o {};
-		o.hw = { this, rd_seg2, wr_seg2, delay_us, rd_seg1, wr_seg1 };
+		o.hw = { this, rd_seg2, wr_seg2, delay_us, rd_seg1, wr_seg1, rd_seg3, wr_seg3 };
 		o.cookie = this;
 		o.dalActive = ops_dal_active;
 		o.dalFaulted = ops_dal_faulted;
@@ -342,6 +433,8 @@ struct MockRuntime {
 		o.pinUclkTop = ops_pin_uclk_top;
 		o.noteFams2Armed = ops_note_fams2_armed;
 		o.publishFlipRoute = ops_publish_flip_route;
+		o.armDalsmcSubvp = ops_arm_dalsmc;
+		o.disarmDalsmcSubvp = ops_disarm_dalsmc;
 		return o;
 	}
 };
@@ -492,6 +585,7 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 	for (const auto &tc : cases) {
 		MockRuntime hw(tc.mainPipe);
 		hw.otgBusyDelayPolls = 2u;
+		hw.dpgPendingDelayPolls = 2u;
 		rdna4fams2rt::SolvePlan plan {};
 		const auto req = make_req(tc.asic, tc.channels, tc.mode);
 		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan) && plan.valid,
@@ -505,15 +599,19 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		expect(arm.outcome == (expectSubvp ? rdna4fams2rt::ArmOutcome::kSubvpArmed
 		                                   : rdna4fams2rt::ArmOutcome::kFams2Armed),
 		       "short-VBLANK DSC profile arms FAMS2 (and SubVP when required by DML2.1)");
-		expect(!hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2 && !hw.crbBudgetOverflow,
-		       "FAMS2/SubVP arm stays inside allowlist with no ODM_MEM_PWR_CTRL2 access or CRB overflow");
+		expect(!hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2 && !hw.crbBudgetOverflow &&
+		       !hw.touchedSubVpRegs,
+		       "FAMS2/SubVP arm stays inside allowlist without touching ODM_MEM_PWR_CTRL2, CRB overflow, or DMUB-owned SUB_VP0..2");
 		expect(hw.dmubBatches == 1u && arm.fams2CmdCount > 0u &&
 		       hw.dmubCmds.size() == arm.fams2CmdCount &&
 		       rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), arm.fams2CmdCount),
 		       "FAMS2 v2.1 ring commands use only subtypes 4/5/6 (never IB_CONFIG=7)");
 		expect((hw.dmubCmds[0].payload[rdna4fams2::mapping::kFeatureOffset] &
-		        rdna4fams2::kFeatureEnableOffloadFlip) != 0u,
-		       "FAMS2 v2.1 CONFIG enables offload_flip bit 4");
+		        rdna4fams2::kFeatureEnableOffloadFlip) == 0u,
+		       "FAMS2 v2.1 CONFIG keeps offload_flip clear when Metal scanout is inactive");
+		expect(hw.dalsmcArmCalls == 1u && state.dalsmcArmed && state.uclkUnpinAllowed &&
+		       (!expectSubvp || (arm.cabWays > 0u && hw.lastDalsmcCabWays == arm.cabWays)),
+		       "arm_hardware completes DALSMC FAMS2/CAB handshake with valid CAB ways");
 		expect(hw.flipRouteActive && hw.flipRouteMainPipe == tc.mainPipe &&
 		       hw.flipRoutePhantomPipe == (expectSubvp ? tc.expectedPhantom : rdna4fams2rt::kNoPipe),
 		       "arm_hardware publishes active flip route for main and phantom pipes");
@@ -524,10 +622,12 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			const uint32_t phPipe = tc.expectedPhantom;
 			const uint32_t phOb = phPipe * rdna4modeset::kSeg2OtgStride;
 			const uint32_t phOdm = phPipe * rdna4modeset::kSeg2OdmStride;
+			const uint32_t phDpg = phPipe * rdna4fams2rt::kSeg2DpgStride;
+			const uint32_t phMpcc = phPipe * rdna4fams2rt::kSeg3MpccStride;
 			const uint32_t mh = tc.mainPipe * rdna4det::kSeg2HubpStride;
 			const uint32_t ph = phPipe * rdna4det::kSeg2HubpStride;
 			const auto &pv = plan.solved.streams[0].phantomVertical;
-			const uint32_t phVBlankEnd = (pv.total - pv.active) - pv.frontPorch;
+			const auto &phRegs = plan.solved.streams[0].phantomHubpRegs[0];
 			const uint64_t pixHz = static_cast<uint64_t>(tc.mode.pixelKHz) * 1000ull;
 			const uint64_t refHz = static_cast<uint64_t>(plan.input.soc.references.dpRefKHz) * 1000ull;
 			const uint32_t wantDtoInt = static_cast<uint32_t>(pixHz / refHz);
@@ -548,11 +648,12 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			        rdna4fams2rt::kOtgPixRateDpDtoBits) == rdna4fams2rt::kOtgPixRateDpDtoBits,
 			       "phantom virtual DP DTO, DCCG_GATE_DISABLE_CNTL3/5, and DTBCLK_P pixel clock registers are programmed");
 			// Verify exact upstream DCN 4.01 cold-phantom bringup sequence:
-			//   HUBP_BLANK_EN=1 -> NO_OUTSTANDING_REQ poll -> HUBP_CLK_CNTL -> surface mirror ->
-			//   HUBP_DCHUBP_MALL_CONFIG -> VTG_ENABLE=1 -> OTG_CONTROL pulse (0x201 -> 0) -> OTG_BUSY poll.
+			//   HUBP_BLANK_EN=1 -> NO_OUTSTANDING_REQ poll -> HUBP_CLK_CNTL -> surface/DML2.1 DLG ->
+			//   MALL_CONFIG -> DPG blank -> VTG_ENABLE=1 -> OTG_MASTER_EN=1 -> DPG_PENDING==0 ->
+			//   OTG_MASTER_EN=0 -> OTG_BUSY==0.
 			size_t idxBlankWr = SIZE_MAX, idxNoReqRd = SIZE_MAX, idxHubpClkWr = SIZE_MAX;
-			size_t idxSurfWr = SIZE_MAX, idxMallWr = SIZE_MAX, idxVtgWr = SIZE_MAX;
-			size_t idxOtgPulseOn = SIZE_MAX, idxOtgPulseOff = SIZE_MAX, idxOtgBusyPoll = SIZE_MAX;
+			size_t idxSurfWr = SIZE_MAX, idxMallWr = SIZE_MAX, idxDpgWr = SIZE_MAX, idxVtgWr = SIZE_MAX;
+			size_t idxOtgPulseOn = SIZE_MAX, idxDpgPoll = SIZE_MAX, idxOtgPulseOff = SIZE_MAX, idxOtgBusyPoll = SIZE_MAX;
 			for (size_t i = 0u; i < hw.accessLog.size(); ++i) {
 				const auto &a = hw.accessLog[i];
 				if (a.isWrite && a.off == DCN41_HUBP_DCHUBP_CNTL(phPipe) &&
@@ -578,6 +679,10 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 				    idxMallWr == SIZE_MAX) {
 					idxMallWr = i;
 				}
+				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Dpg0Control + phDpg &&
+				    a.val == rdna4fams2rt::kDpgSolidBlankCtrl && idxDpgWr == SIZE_MAX) {
+					idxDpgWr = i;
+				}
 				if (a.isWrite && a.off == rdna4modeset::kSeg2Vtg0Control + phPipe &&
 				    (a.val & (1u << 31)) != 0u && idxVtgWr == SIZE_MAX) {
 					idxVtgWr = i;
@@ -593,6 +698,10 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 						idxOtgPulseOff = i;
 					}
 				}
+				if (!a.isWrite && a.off == rdna4fams2rt::kSeg2Dpg0Status + phDpg &&
+				    idxOtgPulseOn != SIZE_MAX && idxDpgPoll == SIZE_MAX) {
+					idxDpgPoll = i;
+				}
 				if (!a.isWrite && a.off == rdna4modeset::kSeg2Otg0ClkCtrl + phOb &&
 				    idxOtgPulseOff != SIZE_MAX && idxOtgBusyPoll == SIZE_MAX) {
 					idxOtgBusyPoll = i;
@@ -600,25 +709,34 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			}
 			expect(idxBlankWr < idxNoReqRd && idxNoReqRd < idxHubpClkWr &&
 			       idxHubpClkWr < idxSurfWr && idxSurfWr < idxMallWr &&
-			       idxMallWr < idxVtgWr && idxVtgWr < idxOtgPulseOn &&
-			       idxOtgPulseOn < idxOtgPulseOff && idxOtgPulseOff < idxOtgBusyPoll &&
-			       idxOtgBusyPoll != SIZE_MAX && hw.otgBusyPending[phPipe] == 0u &&
+			       idxMallWr < idxDpgWr && idxDpgWr < idxVtgWr &&
+			       idxVtgWr < idxOtgPulseOn && idxOtgPulseOn < idxDpgPoll &&
+			       idxDpgPoll < idxOtgPulseOff && idxOtgPulseOff < idxOtgBusyPoll &&
+			       idxOtgBusyPoll != SIZE_MAX && hw.dpgPending[phPipe] == 0u &&
+			       hw.dpgPollCount[phPipe] >= 2u && hw.otgBusyPending[phPipe] == 0u &&
 			       hw.otgBusyPollCount[phPipe] >= 2u,
-			       "program_subvp_pipes enforces BLANK_EN/drain -> HUBP_CLK -> mirror -> MALL -> VTG -> OTG pulse -> OTG_BUSY=0 order");
+			       "program_subvp_pipes enforces BLANK_EN/drain -> HUBP_CLK -> DML2.1 DLG -> MALL -> DPG -> VTG -> OTG_ON -> DPG_PENDING=0 -> OTG_OFF -> OTG_BUSY=0 order");
 			expect((hw.regs[rdna4modeset::kSeg2OptcInClkCtrl + phOdm] &
 			        (3u | rdna4fams2rt::kOptcInClkOnBit)) == (3u | rdna4fams2rt::kOptcInClkOnBit) &&
 			       hw.regs[rdna4modeset::kSeg2OptcDataSrcSel + phOdm] ==
 			           (rdna4fams2rt::kOptcDataSrcBypassMask | (phPipe << 16)) &&
 			       hw.regs[rdna4modeset::kSeg2OptcMemCfg + phOdm] == 0u &&
-			       hw.regs[rdna4modeset::kSeg2Otg0HTimingCntl + phOb] ==
-			           hw.regs[rdna4modeset::kSeg2Otg0HTimingCntl + tc.mainPipe * rdna4modeset::kSeg2OtgStride] &&
+			       hw.regs[rdna4modeset::kSeg2Otg0HTimingCntl + phOb] == 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2OppPipe0Control + phPipe * rdna4fams2rt::kSeg2OppPipeStride] &
 			        rdna4fams2rt::kOppPipeClockEnableBit) != 0u &&
+			       hw.regs[rdna4fams2rt::kSeg2Dpg0Control + phDpg] == rdna4fams2rt::kDpgSolidBlankCtrl &&
+			       hw.regs[rdna4fams2rt::kSeg2Dpg0Dimensions + phDpg] ==
+			           (((tc.mode.hActive & 0x3fffu) << 16) | (pv.active & 0x3fffu)) &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0TopSel + phMpcc] == phPipe &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0BotSel + phMpcc] == rdna4fams2rt::kMpccSelDisconnected &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0OppId + phMpcc] == phPipe &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0Control + phMpcc] == 0xff000001u &&
+			       (hw.seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + phPipe * rdna4fams2rt::kSeg3MpcOutStride] & 0xfu) == phPipe &&
 			       (hw.regs[rdna4modeset::kSeg2Vtg0Control + phPipe] & (1u << 31)) != 0u &&
 			       hw.regs[rdna4modeset::kSeg2Otg0VTotal + phOb] == pv.total - 1u &&
 			       (hw.regs[rdna4modeset::kSeg2Otg0Control + phOb] &
 			        (rdna4det::kOtgActiveMask | rdna4fams2rt::kOtgCtrlClearMask)) == 0u,
-			       "phantom ODM/OPTC/OPP/VTG_EN=1 and OTG timing are programmed with MASTER_EN=0 and DISABLE_POINT=0");
+			       "phantom ODM/OPTC/OPP/DPG/MPCC/VTG_EN=1 and OTG timing (OTG_H_TIMING_CNTL=0) are programmed with MASTER_EN=0");
 			expect(hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == rdna4fams2rt::kDppClkDtoUnit &&
 			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) != 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2DppTop0Control + phPipe * rdna4fams2rt::kSeg2DppStride] &
@@ -637,9 +755,22 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       hw.regs[rdna4fams2rt::kSeg2Hubp0TilingConfig + ph] == hw.regs[rdna4fams2rt::kSeg2Hubp0TilingConfig + mh] &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0SurfCtrl + ph] == hw.regs[rdna4fams2rt::kSeg2HubpReq0SurfCtrl + mh] &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0FlipCtrl + ph] == 0u &&
+			       hw.regs[rdna4fams2rt::kSeg2Hubp0DebugDb + ph] == rdna4fams2rt::kHubpDebugDbMissionMode &&
+			       hw.regs[rdna4fams2rt::kSeg2Hubp0ReqSizeCfgC + ph] == 0u &&
 			       ((hw.regs[rdna4fams2rt::kSeg2Hubp0PriVpDim + ph] >> 16) & 0xffffu) == pv.active &&
-			       ((hw.regs[rdna4modeset::kSeg2HubpReq0Blank0 + ph] >> 16) & 0x7fffu) == phVBlankEnd,
-			       "phantom HUBP mirrors main surface/VMID/DLG/RQ state with phantom vertical viewport and blank end");
+			       hw.regs[rdna4modeset::kSeg2HubpReq0Blank0 + ph] ==
+			           ((phRegs.refcycHBlankEnd & 0x1fffu) | ((phRegs.dlgVBlankEnd & 0x7fffu) << 16)) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0Blank1 + ph] == (phRegs.minDstYNextStart & 0x3ffffu) &&
+			       hw.regs[rdna4modeset::kSeg2HubpReq0DstDim + ph] == (phRegs.refcycPerHTotal & 0x1fffffu) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0Prefetch + ph] ==
+			           ((phRegs.vratioPrefetch & 0x3fffffu) | ((phRegs.dstYPrefetch & 0xffu) << 24)) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0GlobalTtu + ph] ==
+			           ((phRegs.minTtuVblank & 0x00ffffffu) | ((phRegs.qosLevelFlip & 0xfu) << 28)) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpReq0DrqLimit + ph] == (phRegs.dstYDeltaDrqLimit & 0x7fffu) &&
+			       hw.regs[rdna4fams2rt::kSeg2HubpRet0Control + ph] ==
+			           ((hw.regs[rdna4fams2rt::kSeg2HubpRet0Control + mh] & ~rdna4fams2rt::kHubpRetPlane1BaseMask) |
+			            ((phRegs.plane1BaseAddress << 4) & rdna4fams2rt::kHubpRetPlane1BaseMask)),
+			       "phantom HUBP mirrors surface/VMID and programs DML2.1 phantom RQ/DLG/TTU-global and DEBUG_DB");
 			expect((hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] &
 			        DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u &&
 			       (hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] &
@@ -659,10 +790,13 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       (hw.regs[DCN41_DCHUBBUB_ARB_MALL_CNTL] &
 			        DCN41_DCHUBBUB_ARB_MALL_CNTL__GLOBAL_USE_MALL_FOR_SS_MASK) == 0u,
 			       "MALL_CONFIG sets USE_MALL_SEL=1 on phantom, 0 on main (CAB off), USE_MALL_FOR_CURSOR=0");
-			expect(hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP0(tc.mainPipe)] == 0u &&
-			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(phPipe)] == 0u &&
-			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(phPipe)] == 0u,
-			       "SUB_VP0..2 baselines are zeroed on main and phantom pipes");
+			expect(hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP0(tc.mainPipe)] == MockRuntime::kHwDefaultSubVp0 &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(tc.mainPipe)] == MockRuntime::kHwDefaultSubVp1 &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(tc.mainPipe)] == MockRuntime::kHwDefaultSubVp2 &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP0(phPipe)] == MockRuntime::kHwDefaultSubVp0 &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(phPipe)] == MockRuntime::kHwDefaultSubVp1 &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(phPipe)] == MockRuntime::kHwDefaultSubVp2,
+			       "DMUB-owned HUBP*_DCHUBP_MALL_SUB_VP0..2 remain untouched at hardware defaults");
 		}
 		expect(hw.dmubFams2Noted, "DMUB suspend guard records live FAMS2 state");
 
@@ -674,36 +808,48 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		expect(!rdna4pwr::uclk_unpin_safe_for_mode(false, false, true, 100u, 108u, staleProof),
 		       "stale mode generation invalidates Fams2ModeProof");
 
-		// Underflow circuit breaker: pin UCLK -> DMUB disable -> clear phantom/MALL -> latch sticky.
+		// Underflow circuit breaker: pin UCLK -> DMUB disable -> clear phantom/MALL -> DALSMC disarm -> latch sticky.
 		hw.events.clear();
 		hw.dmubCmds.clear();
 		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Underflow, /*smuAwake=*/true);
-		expect(dr.uclkPinAttempted && dr.uclkPinned && dr.dmubDisabled && (!expectSubvp || dr.pipesCleared),
-		       "underflow disarm reports exact DisarmResult status");
+		expect(dr.uclkPinAttempted && dr.uclkPinned && dr.dmubDisabled &&
+		       (!expectSubvp || dr.pipesCleared) && dr.dalsmcDisarmed &&
+		       hw.dalsmcDisarmCalls == 1u && hw.lastDalsmcDisarmHadCab == expectSubvp,
+		       "underflow disarm reports exact DisarmResult status including DALSMC disarm");
 		expect(hw.uclkPinned && hw.pinCalls == 1u && hw.dmubCmds.size() == 1u &&
-		       hw.events.size() >= 2u && hw.events[0] == "pin_uclk_top" && hw.events[1] == "dmub_submit" &&
-		       (!expectSubvp || (hw.events.size() >= 3u && hw.events[2] == "mall_write")),
-		       "underflow disarm runs pin_uclk_top -> DMUB disable -> MALL/SubVP clear in strict order");
+		       hw.events.size() >= 3u && hw.events[0] == "pin_uclk_top" && hw.events[1] == "dmub_submit" &&
+		       (!expectSubvp || hw.events[2] == "mall_write") &&
+		       hw.events.back() == "dalsmc_disarm",
+		       "underflow disarm runs pin_uclk_top -> DMUB disable -> MALL/SubVP clear -> dalsmc_disarm in strict order");
 		const dcn41_dmub_cmd expectedDisable = rdna4fams2::build_disable_config();
 		expect(rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), 1u) &&
 		       std::memcmp(&hw.dmubCmds[0], &expectedDisable, sizeof(expectedDisable)) == 0,
 		       "underflow disarm emits byte-exact FAMS2 disable (sub-type 4, enable=0)");
-		expect(!state.fams2Armed && !state.subvpArmed && state.underflowLatched && !hw.dmubFams2Noted &&
+		expect(!state.fams2Armed && !state.subvpArmed && !state.dalsmcArmed && !state.uclkUnpinAllowed &&
+		       state.underflowLatched && !hw.dmubFams2Noted &&
 		       !hw.flipRouteActive && hw.flipRouteMainPipe == rdna4fams2rt::kNoPipe &&
 		       hw.flipRoutePhantomPipe == rdna4fams2rt::kNoPipe,
-		       "underflow disarm clears armed flags, flip route, and latches underflowLatched");
+		       "underflow disarm clears armed/DALSMC flags, flip route, and latches underflowLatched");
 		if (expectSubvp) {
 			const uint32_t phPipe = tc.expectedPhantom;
 			const uint32_t mh = tc.mainPipe * rdna4det::kSeg2HubpStride;
 			const uint32_t ph = phPipe * rdna4det::kSeg2HubpStride;
 			const uint32_t phOb = phPipe * rdna4modeset::kSeg2OtgStride;
 			const uint32_t phOdm = phPipe * rdna4modeset::kSeg2OdmStride;
+			const uint32_t phDpg = phPipe * rdna4fams2rt::kSeg2DpgStride;
+			const uint32_t phMpcc = phPipe * rdna4fams2rt::kSeg3MpccStride;
 			expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.mainPipe)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
 			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(phPipe)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrLo + ph] == 0u &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrHi + ph] == 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + ph] & rdna4fams2rt::kHubpClkEnableBit) == 0u &&
 			       (hw.regs[rdna4modeset::kSeg2Vtg0Control + phPipe] & (1u << 31)) == 0u &&
+			       hw.regs[rdna4fams2rt::kSeg2Dpg0Control + phDpg] == 0u &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0TopSel + phMpcc] == rdna4fams2rt::kMpccSelDisconnected &&
+			       hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0OppId + phMpcc] == rdna4fams2rt::kMpccSelDisconnected &&
+			       (hw.seg3Regs[rdna4fams2rt::kSeg3Mpcc0Control + phMpcc] & rdna4fams2rt::kMpccModeMask) == 0u &&
+			       (hw.seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + phPipe * rdna4fams2rt::kSeg3MpcOutStride] & 0xfu) ==
+			           rdna4fams2rt::kMpccSelDisconnected &&
 			       hw.regs[rdna4modeset::kSeg2OptcDataSrcSel + phOdm] == rdna4fams2rt::kOptcDataSrcDisabled &&
 			       (hw.regs[rdna4fams2rt::kSeg2OppPipe0Control + phPipe * rdna4fams2rt::kSeg2OppPipeStride] &
 			        rdna4fams2rt::kOppPipeClockEnableBit) == 0u &&
@@ -722,8 +868,8 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) == 0u &&
 			       hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + mh] & rdna4fams2rt::kHubpForceOneRowBit) == 0u &&
-			       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2,
-			       "underflow disarm tears down phantom DTO/DTBCLK_P/ODM/OPP/VTG/DPP/HUBP/VMPG and MALL state cleanly");
+			       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2 && !hw.touchedSubVpRegs,
+			       "underflow disarm tears down phantom DTO/DTBCLK_P/ODM/OPP/DPG/MPCC/VTG/DPP/HUBP/VMPG and MALL state without touching SUB_VP0..2");
 		}
 
 		const auto rearm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(tc.mode, tc.mainPipe, 8u), plan);
@@ -883,16 +1029,24 @@ void test_occupied_pipes() {
 		       "lit secondary hardware OTG fails closed with no CRB/DET/SubVP writes");
 	}
 
-	// Power-gated DOMAIN1_PG_STATUS=0x80000000 (bits [31:30]=2) skips pipe 1 and selects powered idle pipe 2 (0x10000000).
+	// Power-gated DOMAIN1_PG_STATUS=0x80000000 (bits [31:30]=2) skips pipe 1 WITHOUT reading HUBP1
+	// and selects powered idle pipe 2 (0x10000000).
 	{
 		MockRuntime hw(0u);
 		hw.regs[rdna4fams2rt::kSeg2Domain0PgStatus + 1u * rdna4fams2rt::kSeg2DomainPgStride] = 0x80000000u;
 		hw.regs[rdna4fams2rt::kSeg2Domain0PgStatus + 2u * rdna4fams2rt::kSeg2DomainPgStride] = 0x10000000u;
 		rdna4fams2rt::RuntimeState state {};
 		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 13u), plan);
+		bool readGatedHubp1 = false;
+		for (const auto &a : hw.accessLog) {
+			if (!a.isWrite && (a.off == DCN41_HUBP_DCHUBP_CNTL(1u) ||
+			                   a.off == rdna4fams2rt::kSeg2Hubp0ClkCntl + 1u * rdna4det::kSeg2HubpStride)) {
+				readGatedHubp1 = true;
+			}
+		}
 		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && arm.phantomPipe == 2u &&
-		       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2,
-		       "power-gated DOMAIN1_PG_STATUS=0x80000000 skips pipe 1 and selects powered pipe 2 (0x10000000)");
+		       !readGatedHubp1 && !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2,
+		       "power-gated DOMAIN1_PG_STATUS=0x80000000 skips pipe 1 without reading HUBP1 and selects pipe 2");
 	}
 	// Non-zero low bits (0x00000002 with [31:30]=0) must NOT falsely treat powered pipe 1 as gated.
 	{
@@ -919,7 +1073,7 @@ void test_occupied_pipes() {
 		       "active secondary HUBP1 is skipped and selected phantom pipe clears TTU_DISABLE/UNBOUNDED_REQ");
 	}
 
-	// Missing seg1 callbacks refuse SubVP admission and degrade cleanly to A3-only.
+	// Missing seg1 or seg3 callbacks refuse SubVP admission and degrade cleanly to A3-only.
 	{
 		MockRuntime hw(0u);
 		auto ops = hw.ops();
@@ -930,6 +1084,17 @@ void test_occupied_pipes() {
 		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only && !state.subvpArmed &&
 		       arm.phantomPipe == rdna4fams2rt::kNoPipe && hw.dmubBatches == 0u,
 		       "missing seg1 callbacks refuse SubVP cleanly without DMUB submission");
+	}
+	{
+		MockRuntime hw(0u);
+		auto ops = hw.ops();
+		ops.hw.rdSeg3 = nullptr;
+		ops.hw.wrSeg3 = nullptr;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, ops, make_ctx(mode, 0u, 16u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only && !state.subvpArmed &&
+		       arm.phantomPipe == rdna4fams2rt::kNoPipe && hw.dmubBatches == 0u,
+		       "missing seg3 MPC callbacks refuse SubVP cleanly without DMUB submission");
 	}
 }
 
@@ -1196,8 +1361,114 @@ void test_surface_validation_scanout_and_pin_failure() {
 		hw.dmubCmds.clear();
 		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::ScanoutAcquire, true);
 		expect(dr.uclkPinAttempted && !dr.uclkPinned && dr.dmubDisabled && dr.pipesCleared &&
-		       !state.fams2Armed && !state.subvpArmed && !state.underflowLatched,
-		       "ScanoutAcquire disarm propagates failed UCLK pin status while still disarming DMUB and phantom pipes");
+		       dr.dalsmcDisarmed && !state.fams2Armed && !state.subvpArmed &&
+		       !state.dalsmcArmed && !state.underflowLatched,
+		       "ScanoutAcquire disarm propagates failed UCLK pin status while still disarming DMUB, phantom pipes, and DALSMC");
+	}
+}
+
+void test_staged_subvp_isolation_and_dalsmc_rollback() {
+	const auto mode = mode_uhd_high_refresh_dsc();
+	rdna4fams2rt::SolvePlan plan {};
+	expect(rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, mode), &rdna4dml::solve, plan) &&
+	       plan.valid && plan.solved.streams[0].phantom,
+	       "prepare SubVP plan for staged isolation checks");
+
+	// Stage 0 (kOff): A3 only, zero phantom MMIO, zero DMUB, zero DALSMC, UCLK stays pinned.
+	{
+		MockRuntime hw(0u);
+		auto ctx = make_ctx(mode, 0u, 70u);
+		ctx.subvpStage = rdna4pwr::SubvpStage::kOff;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+		const auto proof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 70u, false);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only && !state.subvpArmed &&
+		       !state.fams2Armed && !state.dalsmcArmed && hw.seg1WriteLog.empty() &&
+		       hw.seg3WriteLog.empty() && hw.dmubBatches == 0u && hw.dalsmcArmCalls == 0u &&
+		       !rdna4pwr::uclk_unpin_safe_for_mode(false, true, true, 100u, 108u, proof),
+		       "SubVP stage 0 (kOff) touches zero phantom/MPC/DMUB/DALSMC state and keeps UCLK pinned");
+	}
+
+	// Stage 1 (kPhantomMmioOnly): A3 + phantom MMIO only, zero DMUB, zero DALSMC, UCLK stays pinned.
+	{
+		MockRuntime hw(0u);
+		auto ctx = make_ctx(mode, 0u, 71u);
+		ctx.subvpStage = rdna4pwr::SubvpStage::kPhantomMmioOnly;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+		const auto proof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 71u, false);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpStage1Mmio && state.subvpArmed &&
+		       !state.fams2Armed && !state.dalsmcArmed && !state.uclkUnpinAllowed &&
+		       !hw.seg1WriteLog.empty() && !hw.seg3WriteLog.empty() &&
+		       hw.dmubBatches == 0u && hw.dalsmcArmCalls == 0u &&
+		       !rdna4pwr::uclk_unpin_safe_for_mode(false, true, true, 100u, 108u, proof),
+		       "SubVP stage 1 programs phantom MMIO + MPC only without DMUB/DALSMC and keeps UCLK pinned");
+		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Modeset, false);
+		expect(dr.pipesCleared && !dr.dmubDisabled && !dr.dalsmcDisarmed && !state.subvpArmed,
+		       "SubVP stage 1 disarm tears down phantom pipes without DMUB or DALSMC traffic");
+	}
+
+	// Stage 2 (kFams2Config): Stage 1 + DMUB FAMS2_CONFIG, zero DALSMC, UCLK stays pinned.
+	{
+		MockRuntime hw(0u);
+		auto ctx = make_ctx(mode, 0u, 72u);
+		ctx.subvpStage = rdna4pwr::SubvpStage::kFams2Config;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+		const auto proof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 72u, false);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpStage2Dmub && state.subvpArmed &&
+		       state.fams2Armed && !state.dalsmcArmed && !state.uclkUnpinAllowed &&
+		       hw.dmubBatches == 1u && hw.dalsmcArmCalls == 0u &&
+		       !rdna4pwr::uclk_unpin_safe_for_mode(false, true, true, 100u, 108u, proof),
+		       "SubVP stage 2 submits DMUB FAMS2_CONFIG without DALSMC and keeps UCLK pinned");
+	}
+
+	// Stage 3 (kDalsmcCab): Stage 2 + DALSMC handshake, UCLK STILL stays pinned.
+	{
+		MockRuntime hw(0u);
+		auto ctx = make_ctx(mode, 0u, 73u);
+		ctx.subvpStage = rdna4pwr::SubvpStage::kDalsmcCab;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+		const auto proof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 73u, false);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpStage3Dalsmc && state.subvpArmed &&
+		       state.fams2Armed && state.dalsmcArmed && !state.uclkUnpinAllowed &&
+		       hw.dmubBatches == 1u && hw.dalsmcArmCalls == 1u && arm.cabWays > 0u &&
+		       !rdna4pwr::uclk_unpin_safe_for_mode(false, true, true, 100u, 108u, proof),
+		       "SubVP stage 3 completes DALSMC CAB handshake while keeping UCLK pinned");
+	}
+
+	// Deferred kernel Phase 3 (armDalsmcSubvp == nullptr): fails closed until commit_dalsmc_arm runs.
+	{
+		MockRuntime hw(0u);
+		auto ops = hw.ops();
+		ops.armDalsmcSubvp = nullptr;
+		auto ctx = make_ctx(mode, 0u, 74u);
+		ctx.subvpStage = rdna4pwr::SubvpStage::kFullUnpin;
+		rdna4fams2rt::RuntimeState state {};
+		auto arm = rdna4fams2rt::arm_hardware(state, ops, ctx, plan);
+		const auto preProof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 74u, false);
+		expect(arm.dalsmcPending && arm.cabWays > 0u && !state.dalsmcArmed &&
+		       !state.uclkUnpinAllowed && !rdna4pwr::fams2_proof_valid(preProof),
+		       "deferred Phase 3 keeps Fams2ModeProof invalid until commit_dalsmc_arm completes");
+		rdna4fams2rt::commit_dalsmc_arm(state, arm, ctx.subvpStage, state.requiresSubvp);
+		const auto postProof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 74u, false);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && !arm.dalsmcPending &&
+		       state.dalsmcArmed && state.uclkUnpinAllowed && rdna4pwr::fams2_proof_valid(postProof),
+		       "commit_dalsmc_arm unlocks Stage 4 Fams2ModeProof");
+	}
+
+	// Failed DALSMC arm rolls back DMUB FAMS2 and phantom pipes completely.
+	{
+		MockRuntime hw(0u);
+		hw.failDalsmcArm = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 75u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       !state.fams2Armed && !state.subvpArmed && !state.dalsmcArmed && !state.uclkUnpinAllowed &&
+		       hw.dmubBatches == 2u && !hw.flipRouteActive && !hw.dmubFams2Noted &&
+		       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(1u)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u,
+		       "failed DALSMC arm disarms DMUB FAMS2 and tears down phantom pipes fail-closed");
 	}
 }
 
@@ -1212,6 +1483,7 @@ int main() {
 	test_cursor_mall_eligibility();
 	test_mall_budget_profiles_and_rollback();
 	test_surface_validation_scanout_and_pin_failure();
+	test_staged_subvp_isolation_and_dalsmc_rollback();
 	std::printf("dcn41_fams2_runtime_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

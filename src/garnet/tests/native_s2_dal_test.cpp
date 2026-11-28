@@ -78,6 +78,7 @@ struct World {
     bool snapshotMode;
     bool snapshotMoveDpRef;
     uint32_t snapshotUmcChannels, snapshotUclkCap;
+    bool fams2DalMode;
     bool kHzReplies;                // GetDcModeMaxDpmFreq replies in kHz (0xB replies are never kHz: Linux masks them to 16 bits)
     bool fineGrained[2];            // the level-count reply of that clock carries bit 31
     bool acquired;                  // ScanoutQuery says the plane is acquired
@@ -190,6 +191,13 @@ static void handle(uint32_t msg, uint32_t arg) {
         ret = (!W.hm15Never && W.hm15Count > W.hm15Polls) ? ((1u << 6) | (1u << 7)) : 0u;
         break;
     }
+    case kMsgSetCabForUclkPstate:
+    case kMsgSetAlwaysWaitDmcubResp:
+    case kMsgIndicateDrrStatus:
+    case kMsgSetUclkPstateAllow:
+        if (!W.fams2DalMode) { W.reg[kRegResp] = kRespUnknownCmd; return; }
+        ret = 0u;
+        break;
     default: W.reg[kRegResp] = kRespUnknownCmd; return;
     }
     W.reg[kRegArg] = ret; W.reg[kRegResp] = kRespOk;
@@ -1591,6 +1599,113 @@ static void b7_snapshot() {
     }
 }
 
+static void b10_fams2_subvp_dalsmc() {
+    // Pure CAB encoding & allowlist boundary preservation.
+    expect(valid_cab_ways(0u) && valid_cab_ways(1u) && valid_cab_ways(16u) && !valid_cab_ways(17u),
+           "valid_cab_ways accepts 0..16 and rejects >16");
+    expect_u("param_cab_for_uclk(0) == 0", param_cab_for_uclk(0u), 0u);
+    expect_u("param_cab_for_uclk(1) == 3", param_cab_for_uclk(1u), 3u);
+    expect_u("param_cab_for_uclk(3) == 7", param_cab_for_uclk(3u), 7u);
+    expect_u("param_cab_for_uclk(16) == 33", param_cab_for_uclk(16u), 33u);
+    expect_u("param_cab_for_uclk(17) fails closed to 0", param_cab_for_uclk(17u), 0u);
+    expect(allow_check(4u, kMsgSetCabForUclkPstate, 7u, 600u, 600u) == kRefMsg &&
+           allow_check(4u, kMsgSetAlwaysWaitDmcubResp, 1u, 600u, 600u) == kRefMsg &&
+           allow_check(4u, kMsgIndicateDrrStatus, 1u, 600u, 600u) == kRefMsg &&
+           allow_check(4u, kMsgSetUclkPstateAllow, 1u, 600u, 600u) == kRefMsg,
+           "S2-DISPCLK allow_check still refuses FAMS2/CAB message IDs");
+
+    SCEN("smu_dal_arm_fams2_subvp sends exact 0x16 -> 0x17 -> 0x12 -> 0x1A arm and 0x16 -> 0x17 -> 0x12 disarm") {
+        world_reset(0, false);
+        W.fams2DalMode = true;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 3u) == 0, "arm with 3 CAB ways succeeds");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantArm = {
+            { kMsgSetAlwaysWaitDmcubResp, 1u },
+            { kMsgIndicateDrrStatus, 1u },
+            { kMsgSetCabForUclkPstate, 7u },
+            { kMsgSetUclkPstateAllow, 1u },
+        };
+        expect(W.seen == wantArm, "arm sequence matches 0x16(1), 0x17(1), 0x12((3<<1)|1), 0x1A(1)");
+
+        W.seen.clear();
+        expect(amdgpu::smu_dal_disarm_fams2_subvp(gDev, true) == 0, "disarm with hadCab=true succeeds");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantDisarm = {
+            { kMsgSetAlwaysWaitDmcubResp, 0u },
+            { kMsgIndicateDrrStatus, 0u },
+            { kMsgSetCabForUclkPstate, 0u },
+        };
+        expect(W.seen == wantDisarm, "disarm sequence matches 0x16(0), 0x17(0), 0x12(0)");
+    }
+
+    SCEN("smu_dal_arm_fams2_subvp with 0 CAB ways skips 0x12 on arm and disarm") {
+        world_reset(0, false);
+        W.fams2DalMode = true;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 0u) == 0, "arm with 0 CAB ways succeeds");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantArm = {
+            { kMsgSetAlwaysWaitDmcubResp, 1u },
+            { kMsgIndicateDrrStatus, 1u },
+            { kMsgSetUclkPstateAllow, 1u },
+        };
+        expect(W.seen == wantArm, "0 CAB ways skips 0x12 during arm");
+
+        W.seen.clear();
+        expect(amdgpu::smu_dal_disarm_fams2_subvp(gDev, false) == 0, "disarm with hadCab=false succeeds");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantDisarm = {
+            { kMsgSetAlwaysWaitDmcubResp, 0u },
+            { kMsgIndicateDrrStatus, 0u },
+        };
+        expect(W.seen == wantDisarm, "hadCab=false skips 0x12 during disarm");
+    }
+
+    SCEN("mid-sequence DALSMC failure unwinds already-sent messages in reverse order") {
+        world_reset(0, false);
+        W.fams2DalMode = true;
+        W.rules.push_back({ kMsgSetUclkPstateAllow, 1u, false, kRespFailed });
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 4u) != 0, "0x1A failure fails closed");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantUnwindAll = {
+            { kMsgSetAlwaysWaitDmcubResp, 1u },
+            { kMsgIndicateDrrStatus, 1u },
+            { kMsgSetCabForUclkPstate, 9u },
+            { kMsgSetUclkPstateAllow, 1u },
+            { kMsgSetCabForUclkPstate, 0u },
+            { kMsgIndicateDrrStatus, 0u },
+            { kMsgSetAlwaysWaitDmcubResp, 0u },
+        };
+        expect(W.seen == wantUnwindAll, "0x1A rejection unwinds 0x12(0) -> 0x17(0) -> 0x16(0)");
+
+        world_reset(0, false);
+        W.fams2DalMode = true;
+        W.rules.push_back({ kMsgSetCabForUclkPstate, 1u, false, kRespRejectedPrereq });
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 2u) != 0, "0x12 failure fails closed");
+        const std::vector<std::pair<uint32_t, uint32_t>> wantUnwindPartial = {
+            { kMsgSetAlwaysWaitDmcubResp, 1u },
+            { kMsgIndicateDrrStatus, 1u },
+            { kMsgSetCabForUclkPstate, 5u },
+            { kMsgIndicateDrrStatus, 0u },
+            { kMsgSetAlwaysWaitDmcubResp, 0u },
+        };
+        expect(W.seen == wantUnwindPartial, "0x12 rejection unwinds only 0x17(0) -> 0x16(0)");
+    }
+
+    SCEN("fams2-subvp DALSMC guards reject invalid ways, IRQ, offline SMU, unmapped MMIO, RESP==0, and timeout") {
+        world_reset(0, false);
+        W.fams2DalMode = true;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 17u) != 0 && W.seen.empty(), "cabWays > 16 refused");
+        gAtInterrupt = true;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 2u) != 0 && W.seen.empty(), "IRQ context refused on arm");
+        expect(amdgpu::smu_dal_disarm_fams2_subvp(gDev, true) != 0 && W.seen.empty(), "IRQ context refused on disarm");
+        gAtInterrupt = false;
+        gDev.smuOnline = false;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 2u) != 0 && W.seen.empty(), "offline SMU refused");
+        gDev.smuOnline = true;
+        W.reg[kRegResp] = 0u;
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 2u) != 0 && W.seen.empty(), "RESP==0 refuses arm before sending");
+        W.reg[kRegResp] = kRespOk;
+        W.rules.push_back({ kMsgIndicateDrrStatus, 1u, true, 0u });
+        expect(amdgpu::smu_dal_arm_fams2_subvp(gDev, 2u) != 0 && W.seen.size() == 2u,
+               "mailbox timeout aborts without spinning in unwind");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "--clock-snapshot") == 0) {
         b7_snapshot();
@@ -1598,7 +1713,7 @@ int main(int argc, char **argv) {
         return gFail ? 1 : 0;
     }
     p1_did(); p2_allow(); p3_rules(); h1_state_machine(); h2_raise_release();
-    b1_sender(); b2_e1b(); b3_e2(); b3_failures(); b4_latch_busy(); b6_hold(); b5_lock(); b7_snapshot(); b8_uclk(); b9_display_wake_pmfw();
+    b1_sender(); b2_e1b(); b3_e2(); b3_failures(); b4_latch_busy(); b6_hold(); b5_lock(); b7_snapshot(); b8_uclk(); b9_display_wake_pmfw(); b10_fams2_subvp_dalsmc();
     std::printf("native_s2_dal_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

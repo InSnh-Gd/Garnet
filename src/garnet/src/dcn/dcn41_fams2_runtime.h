@@ -30,6 +30,7 @@ struct KernelArmParams {
 	bool          det0Allowed { true };
 	bool          fams2Allowed { true };
 	bool          mallAllowed { false };
+	rdna4pwr::SubvpStage subvpStage { rdna4pwr::SubvpStage::kOff };
 	KernelCursorSnapshot cursor {};
 };
 

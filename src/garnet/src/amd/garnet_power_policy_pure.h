@@ -17,7 +17,14 @@ namespace rdna4pwr {
 //   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default OFF; =1 opts into AllowGfxOff)
 //   garnet-idle-clamp=1 opt-in 200 MHz GFXCLK Low clamp at boot (default OFF: SMUPowerState::Auto)
 //   garnet-idle-dpm=0   disables activity-driven SMU GFXCLK idle governor (default ON)
-//   garnet-subvp=1      opts into SubVP cold-phantom MALL arming (default OFF)
+//   garnet-subvp=1      opts into SubVP cold-phantom MALL bringup (default OFF; requires garnet-subvp-stage=1..4)
+//   garnet-subvp-stage=<0..4>
+//                       staged SubVP isolation when garnet-subvp=1:
+//                         0 (default) = off (no phantom MMIO, no FAMS2_CONFIG, no DALSMC CAB, UCLK pinned)
+//                         1           = A3 + phantom pipe MMIO only (no FAMS2_CONFIG, no DALSMC, UCLK pinned)
+//                         2           = stage 1 + DMUB FAMS2_CONFIG submit (no DALSMC, UCLK pinned)
+//                         3           = stage 2 + DALSMC CAB/FAMS2 handshake (UCLK remains pinned)
+//                         4           = stage 3 + UCLK unpin allowed on valid Fams2ModeProof
 //   garnet-mall=0       kill-switch disabling SubVP MALL even if garnet-subvp=1 is set
 inline bool gfx_cg_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
@@ -46,6 +53,24 @@ inline bool subvp_opt_in(bool present, uint32_t value) {
 inline bool subvp_mall_allowed(bool subvpPresent, uint32_t subvpValue,
                                bool mallPresent, uint32_t mallValue) {
 	return subvp_opt_in(subvpPresent, subvpValue) && mall_enabled(mallPresent, mallValue);
+}
+
+enum class SubvpStage : uint8_t {
+	kOff             = 0u,
+	kPhantomMmioOnly = 1u,
+	kFams2Config     = 2u,
+	kDalsmcCab       = 3u,
+	kFullUnpin       = 4u,
+};
+
+inline SubvpStage subvp_stage(bool subvpPresent, uint32_t subvpValue,
+                              bool stagePresent, uint32_t stageValue,
+                              bool mallPresent, uint32_t mallValue) {
+	if (!subvp_mall_allowed(subvpPresent, subvpValue, mallPresent, mallValue)) return SubvpStage::kOff;
+	if (!stagePresent || stageValue == 0u || stageValue > static_cast<uint32_t>(SubvpStage::kFullUnpin)) {
+		return SubvpStage::kOff;
+	}
+	return static_cast<SubvpStage>(stageValue);
 }
 inline bool idle_dpm_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;

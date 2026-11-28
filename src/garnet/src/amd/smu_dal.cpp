@@ -237,6 +237,87 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dc
     return rc;
 }
 
+constexpr uint64_t kFams2DalTimeoutUs = 500000u;
+constexpr uint64_t kFams2DalUnwindTimeoutUs = 250000u;
+
+kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint8_t cabWays) {
+    if (!valid_cab_ways(cabWays)) return kIOReturnBadArgument;
+    if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
+    if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+
+    const uint64_t deadline = now_us() + kFams2DalTimeoutUs;
+    bool sentWait = false, sentDrr = false, sentCab = false;
+    uint32_t failMsg = 0u, failParam = 0u;
+    DalMsg reply {};
+
+    auto sendOne = [&](uint32_t msg, uint32_t param, uint64_t dl) -> kern_return_t {
+        failMsg = msg;
+        failParam = param;
+        reply = {};
+        return dal_transfer_locked(dev, msg, param, dl, reply);
+    };
+
+    kern_return_t rc = sendOne(kMsgSetAlwaysWaitDmcubResp, 1u, deadline);
+    if (rc == kIOReturnSuccess) {
+        sentWait = true;
+        rc = sendOne(kMsgIndicateDrrStatus, 1u, deadline);
+    }
+    if (rc == kIOReturnSuccess) {
+        sentDrr = true;
+        if (cabWays > 0u) {
+            rc = sendOne(kMsgSetCabForUclkPstate, param_cab_for_uclk(cabWays), deadline);
+            if (rc == kIOReturnSuccess) sentCab = true;
+        }
+    }
+    if (rc == kIOReturnSuccess) {
+        rc = sendOne(kMsgSetUclkPstateAllow, 1u, deadline);
+    }
+    if (rc == kIOReturnSuccess) {
+        DAL_LOG("fams2-subvp arm OK (cabWays=%u cabParam=0x%x)", static_cast<unsigned>(cabWays),
+                param_cab_for_uclk(cabWays));
+        return kIOReturnSuccess;
+    }
+
+    const uint32_t logMsg = failMsg, logParam = failParam;
+    const DalMsg logReply = reply;
+    if (rc != kIOReturnTimeout && rc != kIOReturnNoDevice) {
+        const uint64_t unwindDl = now_us() + kFams2DalUnwindTimeoutUs;
+        DalMsg tmp {};
+        if (sentCab) (void)dal_transfer_locked(dev, kMsgSetCabForUclkPstate, 0u, unwindDl, tmp);
+        if (sentDrr) (void)dal_transfer_locked(dev, kMsgIndicateDrrStatus, 0u, unwindDl, tmp);
+        if (sentWait) (void)dal_transfer_locked(dev, kMsgSetAlwaysWaitDmcubResp, 0u, unwindDl, tmp);
+    }
+    DAL_LOG("fams2-subvp arm FAILED msg=0x%02x param=0x%x pre=0x%x resp=0x%x (%s) rc=0x%x (unwound wait=%u drr=%u cab=%u)",
+            logMsg, logParam, logReply.preResp, logReply.resp, resp_name(logReply.resp),
+            static_cast<unsigned>(rc), sentWait ? 1u : 0u, sentDrr ? 1u : 0u, sentCab ? 1u : 0u);
+    return rc;
+}
+
+kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) {
+    if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
+    if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+
+    const uint64_t deadline = now_us() + kFams2DalTimeoutUs;
+    kern_return_t firstErr = kIOReturnSuccess;
+    auto sendOne = [&](uint32_t msg, uint32_t param) -> bool {
+        DalMsg m {};
+        const kern_return_t rc = dal_transfer_locked(dev, msg, param, deadline, m);
+        if (rc != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = rc;
+        return rc != kIOReturnTimeout && rc != kIOReturnNoDevice;
+    };
+    if (sendOne(kMsgSetAlwaysWaitDmcubResp, 0u) && sendOne(kMsgIndicateDrrStatus, 0u) && hadCab) {
+        (void)sendOne(kMsgSetCabForUclkPstate, 0u);
+    }
+    DAL_LOG("fams2-subvp disarm hadCab=%u rc=0x%x", hadCab ? 1u : 0u, static_cast<unsigned>(firstErr));
+    return firstErr;
+}
+
 // ---- one experiment run ----------------------------------------------------------------------------------------------------------------
 struct Run {
     DeviceContext *dev;

@@ -9,6 +9,7 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/native_disp.h"
 #include "amd/rdna4_log.h"
+#include "amd/smu_dal.h"
 #include "dcn.hpp"
 
 #include <IOKit/IOLib.h>
@@ -232,47 +233,83 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 
 	// Phase 2: Acquire a fresh local display lease, re-check sleep/shutdown and Metal scanout
 	// admission under that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
-	DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
-	                        /*allowRide=*/false);
-	const bool transitionsBlocked = garnet_primary_fb_transitions_blocked();
-	if (!lease.ok || transitionsBlocked) {
-		RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u)",
-		         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u);
-		IOFree(scratch, sizeof(HeapScratch));
-		res.outcome = ArmOutcome::kFailedClosed;
-		return res;
+	// Release DisplayLeaseGuard BEFORE Phase 3 DALSMC so SmuSeq never nests inside a display lease.
+	bool needSubvp = false;
+	{
+		DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
+		                        /*allowRide=*/false);
+		const bool transitionsBlocked = garnet_primary_fb_transitions_blocked();
+		if (!lease.ok || transitionsBlocked) {
+			RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u)",
+			         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u);
+			IOFree(scratch, sizeof(HeapScratch));
+			res.outcome = ArmOutcome::kFailedClosed;
+			return res;
+		}
+
+		KernelOpsCookie cookie { params.driver, false };
+		RuntimeOps ops {};
+		ops.hw = params.hw;
+		ops.cookie = &cookie;
+		ops.dalActive = ops_dal_active;
+		ops.dalFaulted = ops_dal_faulted;
+		ops.dalFams2Ver = ops_dal_fams2_ver;
+		ops.submitDmubBatch = ops_submit_dmub_batch;
+		ops.pinUclkTop = ops_pin_uclk_top;
+		ops.noteFams2Armed = ops_note_fams2_armed;
+		ops.publishFlipRoute = ops_publish_flip_route;
+
+		ArmContext ctx {};
+		ctx.ownerId = params.ownerId;
+		ctx.modeGeneration = params.modeGeneration;
+		ctx.mainPipe = params.output.otg;
+		ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
+		ctx.det0Allowed = params.det0Allowed;
+		ctx.disp2Active = disp2Active;
+		ctx.scanoutActive = rdna4dcn::scanActive();
+		ctx.fams2Allowed = params.fams2Allowed;
+		ctx.mallAllowed = params.mallAllowed;
+		ctx.subvpStage = params.subvpStage;
+		ctx.mode = scratch->req.mode;
+
+		res = arm_hardware(state, ops, ctx, scratch->plan);
+		needSubvp = state.requiresSubvp;
 	}
 
-	KernelOpsCookie cookie { params.driver, false };
-	RuntimeOps ops {};
-	ops.hw = params.hw;
-	ops.cookie = &cookie;
-	ops.dalActive = ops_dal_active;
-	ops.dalFaulted = ops_dal_faulted;
-	ops.dalFams2Ver = ops_dal_fams2_ver;
-	ops.submitDmubBatch = ops_submit_dmub_batch;
-	ops.pinUclkTop = ops_pin_uclk_top;
-	ops.noteFams2Armed = ops_note_fams2_armed;
-	ops.publishFlipRoute = ops_publish_flip_route;
+	// Phase 3: Run SMU DALSMC FAMS2/SubVP/CAB handshake outside DisplayLeaseGuard.
+	if (res.dalsmcPending) {
+		auto *dev = params.driver->deviceContext();
+		const auto *bringup = params.driver->bringupContext();
+		const bool smuReady = dev && dev->smuOnline && bringup && bringup->dev == dev &&
+		                      !bringup->smu.sleepPending && !bringup->smu.wakeUnverified &&
+		                      !dev->graphicsPowerQuarantined();
+		const kern_return_t dalRc = smuReady
+		                                ? amdgpu::smu_dal_arm_fams2_subvp(*dev, res.cabWays)
+		                                : kIOReturnNotReady;
+		if (dalRc == kIOReturnSuccess) {
+			commit_dalsmc_arm(state, res, params.subvpStage, needSubvp);
+		} else {
+			RDNA4LOG("fams2-rt: phase3 DALSMC arm failed (rc=0x%x cabWays=%u stage=%u); disarming",
+			         static_cast<unsigned>(dalRc), static_cast<unsigned>(res.cabWays),
+			         static_cast<unsigned>(params.subvpStage));
+			(void)kernel_disarm(state, params.driver, params.ownerId, params.hw,
+			                    DisarmReason::Modeset, /*pinUclk=*/false);
+			res.outcome = ArmOutcome::kFailedClosed;
+			res.phantomPipe = kNoPipe;
+			res.fams2CmdCount = 0u;
+			res.cabWays = 0u;
+			res.dalsmcPending = false;
+		}
+	}
 
-	ArmContext ctx {};
-	ctx.ownerId = params.ownerId;
-	ctx.modeGeneration = params.modeGeneration;
-	ctx.mainPipe = params.output.otg;
-	ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
-	ctx.det0Allowed = params.det0Allowed;
-	ctx.disp2Active = disp2Active;
-	ctx.scanoutActive = rdna4dcn::scanActive();
-	ctx.fams2Allowed = params.fams2Allowed;
-	ctx.mallAllowed = params.mallAllowed;
-	ctx.mode = scratch->req.mode;
-
-	res = arm_hardware(state, ops, ctx, scratch->plan);
-	RDNA4LOG("fams2-rt: mode=%ux%u@%ukHz dsc=%u outcome=%u det=%u compbuf=%u phantom=%d cmds=%u pstate=%u",
-	         ctx.mode.hActive, ctx.mode.vActive, ctx.mode.pixelKHz, ctx.mode.dscEnabled ? 1u : 0u,
+	RDNA4LOG("fams2-rt: mode=%ux%u@%ukHz dsc=%u stage=%u outcome=%u det=%u compbuf=%u phantom=%d cmds=%u cabWays=%u pstate=%u unpinOk=%u",
+	         scratch->req.mode.hActive, scratch->req.mode.vActive, scratch->req.mode.pixelKHz,
+	         scratch->req.mode.dscEnabled ? 1u : 0u, static_cast<unsigned>(params.subvpStage),
 	         static_cast<unsigned>(res.outcome), res.mainDetSegs, res.compbufSegs,
 	         res.phantomPipe == kNoPipe ? -1 : static_cast<int>(res.phantomPipe),
-	         res.fams2CmdCount, scratch->plan.solved.uclkPstateSupported ? 1u : 0u);
+	         res.fams2CmdCount, static_cast<unsigned>(res.cabWays),
+	         scratch->plan.solved.uclkPstateSupported ? 1u : 0u,
+	         state.uclkUnpinAllowed ? 1u : 0u);
 
 	IOFree(scratch, sizeof(HeapScratch));
 	return res;
@@ -281,7 +318,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 DisarmResult kernel_disarm(RuntimeState &state, GarnetDriver *driver, uint64_t ownerId,
                            const rdna4det::Hw &hw, DisarmReason reason, bool pinUclk) {
 	DisarmResult out {};
-	if (!state.fams2Armed && !state.subvpArmed && !state.mallTouched) {
+	if (!state.fams2Armed && !state.subvpArmed && !state.mallTouched && !state.dalsmcArmed) {
 		if (reason == DisarmReason::Underflow) state.underflowLatched = true;
 		return out;
 	}
@@ -293,31 +330,50 @@ DisarmResult kernel_disarm(RuntimeState &state, GarnetDriver *driver, uint64_t o
 		out.uclkPinned = ops_pin_uclk_top(&pinCookie);
 	}
 
+	const bool hadDalsmc = state.dalsmcArmed;
+	const bool hadCab = state.dalsmcCabWays > 0u;
+	bool leaseOk = false;
+
 	// Step 2 & 3: Hold (or ride) a display lease across CW4 FAMS2 disable and phantom/MALL clears.
-	const bool isStop = (reason == DisarmReason::DriverStop);
-	DisplayLeaseGuard lease(driver, ownerId, rdna4peer::kLeaseLocalDisplay,
-	                        /*allowRide=*/true, /*allowStopFallback=*/isStop);
+	{
+		const bool isStop = (reason == DisarmReason::DriverStop);
+		DisplayLeaseGuard lease(driver, ownerId, rdna4peer::kLeaseLocalDisplay,
+		                        /*allowRide=*/true, /*allowStopFallback=*/isStop);
+		leaseOk = lease.ok;
 
-	KernelOpsCookie cookie { driver, false };
-	RuntimeOps ops {};
-	ops.hw = lease.ok ? hw : rdna4det::Hw {};
-	ops.cookie = &cookie;
-	ops.dalActive = ops_dal_active;
-	ops.dalFaulted = ops_dal_faulted;
-	ops.dalFams2Ver = ops_dal_fams2_ver;
-	ops.submitDmubBatch = lease.ok ? ops_submit_dmub_batch : nullptr;
-	ops.pinUclkTop = nullptr;
-	ops.noteFams2Armed = ops_note_fams2_armed;
-	ops.publishFlipRoute = ops_publish_flip_route;
+		KernelOpsCookie cookie { driver, false };
+		RuntimeOps ops {};
+		ops.hw = lease.ok ? hw : rdna4det::Hw {};
+		ops.cookie = &cookie;
+		ops.dalActive = ops_dal_active;
+		ops.dalFaulted = ops_dal_faulted;
+		ops.dalFams2Ver = ops_dal_fams2_ver;
+		ops.submitDmubBatch = lease.ok ? ops_submit_dmub_batch : nullptr;
+		ops.pinUclkTop = nullptr;
+		ops.noteFams2Armed = ops_note_fams2_armed;
+		ops.publishFlipRoute = ops_publish_flip_route;
 
-	const DisarmResult inner = disarm(state, ops, reason, /*smuAwake=*/false);
-	out.dmubDisabled = inner.dmubDisabled;
-	out.pipesCleared = inner.pipesCleared;
-	RDNA4LOG("fams2-rt: disarmed (reason=%u lease=%u pin=%u/%u dmub=%u pipes=%u underflowLatched=%u)",
-	         static_cast<unsigned>(reason), lease.ok ? 1u : 0u,
+		const DisarmResult inner = disarm(state, ops, reason, /*smuAwake=*/false);
+		out.dmubDisabled = inner.dmubDisabled;
+		out.pipesCleared = inner.pipesCleared;
+	}
+
+	// Step 4: Reverse DALSMC FAMS2/CAB handshake outside DisplayLeaseGuard.
+	if (hadDalsmc && driver) {
+		auto *dev = driver->deviceContext();
+		const auto *bringup = driver->bringupContext();
+		if (dev && dev->smuOnline && bringup && bringup->dev == dev &&
+		    !bringup->smu.sleepPending && !bringup->smu.wakeUnverified &&
+		    !dev->graphicsPowerQuarantined()) {
+			out.dalsmcDisarmed = amdgpu::smu_dal_disarm_fams2_subvp(*dev, hadCab) == kIOReturnSuccess;
+		}
+	}
+
+	RDNA4LOG("fams2-rt: disarmed (reason=%u lease=%u pin=%u/%u dmub=%u pipes=%u dalsmc=%u underflowLatched=%u)",
+	         static_cast<unsigned>(reason), leaseOk ? 1u : 0u,
 	         out.uclkPinAttempted ? 1u : 0u, out.uclkPinned ? 1u : 0u,
 	         out.dmubDisabled ? 1u : 0u, out.pipesCleared ? 1u : 0u,
-	         state.underflowLatched ? 1u : 0u);
+	         out.dalsmcDisarmed ? 1u : 0u, state.underflowLatched ? 1u : 0u);
 	return out;
 }
 

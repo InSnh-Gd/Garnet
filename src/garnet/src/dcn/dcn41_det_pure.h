@@ -69,6 +69,8 @@ struct Hw {
 	void (*delayUs)(void *cookie, uint32_t us) { nullptr };
 	uint32_t (*rdSeg1)(void *cookie, uint32_t seg1Off) { nullptr };
 	bool (*wrSeg1)(void *cookie, uint32_t seg1Off, uint32_t val) { nullptr };
+	uint32_t (*rdSeg3)(void *cookie, uint32_t seg3Off) { nullptr };
+	bool (*wrSeg3)(void *cookie, uint32_t seg3Off, uint32_t val) { nullptr };
 };
 
 enum Status : uint32_t {

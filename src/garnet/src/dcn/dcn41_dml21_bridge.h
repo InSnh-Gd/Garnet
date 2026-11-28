@@ -60,6 +60,29 @@ struct GlobalSync {
 	uint32_t pstateKeepoutStartLines;
 };
 
+struct PipeHubpRegs {
+	bool valid;
+	uint32_t plane1BaseAddress;
+	uint32_t drqExpansionMode, prqExpansionMode, mrqExpansionMode, crqExpansionMode;
+	uint32_t chunkSize, minChunkSize, dpteGroupSize, mpteGroupSize, swathHeight, pteRowHeightLinear;
+	uint32_t refcycHBlankEnd, dlgVBlankEnd;
+	uint32_t minDstYNextStart;
+	uint32_t refcycPerHTotal;
+	uint32_t refcycXAfterScaler, dstYAfterScaler;
+	uint32_t refFreqToPixFreq;
+	uint32_t dstYPrefetch, vratioPrefetch, vratioPrefetchC;
+	uint32_t dstYPerVmVblank, dstYPerRowVblank;
+	uint32_t refcycPerPteGroupVblankL, refcycPerMetaChunkVblankL;
+	uint32_t dstYPerVmFlip, dstYPerRowFlip;
+	uint32_t refcycPerPteGroupFlipL, refcycPerMetaChunkFlipL;
+	uint32_t dstYPerPteRowNomL, refcycPerPteGroupNomL;
+	uint32_t dstYPerMetaRowNomL, refcycPerMetaChunkNomL;
+	uint32_t refcycPerLineDeliveryPreL, refcycPerLineDeliveryPreC;
+	uint32_t refcycPerLineDeliveryL, refcycPerLineDeliveryC;
+	uint32_t dstYDeltaDrqLimit;
+	uint32_t minTtuVblank, qosLevelFlip;
+};
+
 struct StreamResult {
 	uint32_t dppCount, odmCount, pstateMethod;
 	uint32_t detSegments[kMaxStreams], phantomDetSegments[kMaxStreams];
@@ -71,6 +94,7 @@ struct StreamResult {
 	} phantomVertical;
 	rdna4det::HubpTtuTiming phantomLumaTtu[kMaxStreams];
 	rdna4det::HubpTtuTiming lumaTtu[kMaxStreams];
+	PipeHubpRegs phantomHubpRegs[kMaxStreams];
 	GlobalSync globalSync, phantomGlobalSync;
 };
 

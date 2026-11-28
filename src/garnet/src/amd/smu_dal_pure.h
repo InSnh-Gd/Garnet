@@ -33,10 +33,19 @@ constexpr uint32_t kRegDentist = 0x124u;    // DENTIST_DISPCLK_CNTL
 
 // ---- DAL message ids (dalsmc.h) -----------------------------------------------------------------------------------------------------
 constexpr uint32_t kMsgGetSmuVersion = 0x2u, kMsgGetDriverIfVersion = 0x3u, kMsgGetMsgHeaderVersion = 0x4u;
-constexpr uint32_t kMsgSetHardMinByFreq = 0x9u, kMsgGetDpmFreqByIndex = 0xBu, kMsgGetDcModeMaxDpmFreq = 0xCu, kMsgReturnHardMinStatus = 0x15u;
+constexpr uint32_t kMsgSetHardMinByFreq = 0x9u, kMsgGetDpmFreqByIndex = 0xBu, kMsgGetDcModeMaxDpmFreq = 0xCu;
+constexpr uint32_t kMsgSetCabForUclkPstate = 0x12u, kMsgReturnHardMinStatus = 0x15u;
+constexpr uint32_t kMsgSetAlwaysWaitDmcubResp = 0x16u, kMsgIndicateDrrStatus = 0x17u, kMsgSetUclkPstateAllow = 0x1Au;
 constexpr uint32_t kClkDispclk = 6u, kClkDppclk = 7u;
+constexpr uint8_t  kMaxCabWays = 16u;
 // Reply codes.
 constexpr uint32_t kRespOk = 1u, kRespFailed = 0xFFu, kRespUnknownCmd = 0xFEu, kRespRejectedPrereq = 0xFDu, kRespRejectedBusy = 0xFCu;
+
+constexpr bool valid_cab_ways(uint8_t numWays) { return numWays <= kMaxCabWays; }
+// dcn401_clk_mgr_smu_msg.c: param = (num_ways << 1) | (num_ways > 0).
+constexpr uint32_t param_cab_for_uclk(uint8_t numWays) {
+    return (numWays > 0u && numWays <= kMaxCabWays) ? ((static_cast<uint32_t>(numWays) << 1) | 1u) : 0u;
+}
 
 // ---- limits ---------------------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kMaxLevel = 4u;
