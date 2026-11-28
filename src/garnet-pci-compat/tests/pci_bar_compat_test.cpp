@@ -733,6 +733,8 @@ void test_16g_and_32g_preservation_and_bar2_integrity() {
     rig.initR9060XT16G();
     rig.dev.setVendorDevice(kVendorAmd, kDevIdR9070);
     CHECK(handle_probe_base_address_register(ops, cnt, &rig.cfg, &rig.dev, 6u, 0u));
+    CHECK(cnt.preservedBar0Bytes == (16ULL << 30) && cnt.deviceId == kDevIdR9070);
+    CHECK(rig.pci.ranges[0].proposedSize() == (16ULL << 30));
     rig.pci.mask[0x14 >> 2] = 0xFFFFFFF8u; // 32 GiB
     CHECK(!handle_probe_base_address_register(ops, cnt, &rig.cfg, &rig.dev, 6u, 0u));
     CHECK(rig.pci.cmd == 0x0007u);
@@ -742,6 +744,17 @@ void test_16g_and_32g_preservation_and_bar2_integrity() {
     CHECK(cnt.preservedBar0Bytes == (32ULL << 30));
     rig.pci.mask[0x14 >> 2] = 0xFFFFFFF0u; // 64 GiB -> oversized
     CHECK(!handle_probe_base_address_register(ops, cnt, &rig.cfg, &rig.dev, 6u, 0u));
+}
+
+void test_navi48_non_power_of_two_aperture() {
+    TestRig rig;
+    rig.initR9060XT16G();
+    rig.dev.setVendorDevice(kVendorAmd, kDevIdR9070);
+    rig.pci.mask[0x14 >> 2] = 0xFFFFFFFDu;
+    ProbeCounters counters {};
+    CHECK(!handle_probe_base_address_register(sim_ops(), counters, &rig.cfg, &rig.dev, 6u, 0u));
+    CHECK(counters.preservedBar0Bytes == 0 && rig.pci.ranges[0].proposedSize() == 0);
+    CHECK(rig.pci.cmd == 0x0007u && rig.pci.cfg[0x14 >> 2] == 0x000000F8u);
 }
 
 void test_8g_preservation_and_bar2_integrity() {
@@ -937,6 +950,7 @@ int main() {
     test_policy_and_detour_encoding();
     test_non_target_and_device_allowlist();
     test_16g_and_32g_preservation_and_bar2_integrity();
+    test_navi48_non_power_of_two_aperture();
     test_8g_preservation_and_bar2_integrity();
     test_small_bar_passthrough_and_invalid_bar0();
     test_bridge_pfm64_sufficiency_and_bounds();

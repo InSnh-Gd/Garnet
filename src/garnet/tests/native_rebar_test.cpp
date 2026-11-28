@@ -130,6 +130,10 @@ static void p1_plan() {
         PlanIn q = p; q.vramBytes = kVram + 12345;                                            // an odd VRAM size is rounded DOWN
         const PlanOut oq = plan_bar0(q);
         expect((oq.vramLimit & (kLimitAlign - 1)) == 0 && oq.vramLimit <= q.vramBytes - kReserve - kLimitSlack, "P1: vramLimit rounds down to 64 KiB for an odd VRAM size");
+        p.vramBytes = 12 * GiB;
+        const PlanOut gre = plan_bar0(p);
+        expect(gre.ok && gre.mapLen == 16 * GiB && gre.vramLimit == 12 * GiB - kReserve - kLimitSlack,
+               "P1: a 16 GiB RX 9070 GRE aperture never exposes the tail beyond its 12 GiB VRAM");
     }
     expect_u("F3: the reason is named", plan_bar0(mk(16 * GiB, 0x400000000ull)).reason, kLenTooBig);
     expect_u("visible_size keeps the old rule with no vramLimit (bar0Size)", visible_size(0, 256 * MiB, kVram, 123), 256 * MiB);
