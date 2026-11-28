@@ -251,16 +251,12 @@ int op_snapshot(void *nub, GarnetDispSnap *out) {
 	return 0;
 }
 int op_power(void *nub, uint32_t state) {
+	if (!nub) return -1;
 	int slot = -1;
 	for (unsigned i = 0; i < kNubs; ++i) {
-		if (nub != nullptr && nub == (void *)gNub[i]) slot = static_cast<int>(i);
+		if (nub == (void *)__atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE)) slot = static_cast<int>(i);
 	}
-	const bool haveSnap = slot >= 0 && __atomic_load_n(&gHaveSnap[slot], __ATOMIC_ACQUIRE) != 0u;
-	if (slot < 0 || !haveSnap) return -1;
-	if (garnet_primary_fb_transitions_blocked()) {
-		FBLOG("secondary DPMS refused: system display transitions blocked (slot %d)", slot);
-		return 0;
-	}
+	if (slot < 0 || __atomic_load_n(&gHaveSnap[slot], __ATOMIC_ACQUIRE) == 0u) return -1;
 
 	const bool dpmsAllowed = dpms_latched_on();
 	const bool wantOn = (state >= 2u);
@@ -268,27 +264,43 @@ int op_power(void *nub, uint32_t state) {
 	if (!gPowerLock) return -1;
 
 	IOLockLock(gPowerLock);
-	const GarnetDispSnap snap = gSnap[slot];
+	// Re-verify system sleep/shutdown block and nub liveness under gPowerLock so
+	// drainSystemTransitions() / shutdown() strictly bracket all MMIO/DMUB work.
+	if (garnet_primary_fb_transitions_blocked()) {
+		FBLOG("secondary DPMS refused: system display transitions blocked (slot %d)", slot);
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+	if (nub != (void *)__atomic_load_n(&gNub[slot], __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gHaveSnap[slot], __ATOMIC_ACQUIRE) == 0u) {
+		IOLockUnlock(gPowerLock);
+		return -1;
+	}
+
+	const GarnetDispSnap &snap = gSnap[slot];
 	const uint32_t otg = snap.otg;
 	const bool snapOk = (garnetdisp_snap_valid(&snap) == GARNET_DSV_OK);
-	rdna4dcn::FbView view {};
-	if (otg >= 1u && otg <= 2u) rdna4dcn::fbView(&view, otg);
-	const bool scanXGpu = (otg >= 1u && otg <= 2u) && (rdna4dcn::scanXGpuHeld(otg) != 0u);
 	SecondaryDpmsSlot &st = gDpmsSlot[slot];
 
-	const rdna4dpms::SecondaryDpmsPlan plan = rdna4dpms::plan_secondary_dpms(
-	    dpmsAllowed, otg, snapOk, view.devOk, view.held, view.pinned, scanXGpu, wantOn, st.dpmsOff);
-	if (plan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
+	// Pure software fast-path (garnet-dpms=0, invalid/primary OTG, or already in target state)
+	// before contending on rdna4_display_txn.
+	const rdna4dpms::SecondaryDpmsPlan prePlan = rdna4dpms::plan_secondary_dpms(
+	    dpmsAllowed, otg, snapOk, /*devOk=*/true, /*held=*/true, /*pinned=*/true,
+	    /*scanXGpuHeld=*/false, wantOn, st.dpmsOff);
+	if (prePlan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
 		IOLockUnlock(gPowerLock);
 		return 0;
 	}
-	if (plan.action == rdna4dpms::SecondaryDpmsAction::Refuse) {
+	if (prePlan.action == rdna4dpms::SecondaryDpmsAction::Refuse) {
 		FBLOG("secondary DPMS %s refused (index %u OTG%u): %s",
-		      wantOn ? "ON" : "OFF", snap.index, otg, plan.reason);
+		      wantOn ? "ON" : "OFF", snap.index, otg, prePlan.reason);
 		IOLockUnlock(gPowerLock);
 		return 0;
 	}
 
+	// Acquire the display lease and retain GarnetDriver BEFORE reading any BAR5-backed
+	// plane/scanX state (scanXGpuHeld reads HUBP MMIO when scanX is active, and taking
+	// the lease first eliminates TOCTOU against scanXAcquire/stop).
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) {
 		FBLOG("secondary DPMS %s refused (index %u OTG%u): display lease busy",
@@ -309,6 +321,24 @@ int op_power(void *nub, uint32_t state) {
 		driver->release();
 		IOLockUnlock(gPowerLock);
 		return -1;
+	}
+
+	rdna4dcn::FbView view {};
+	if (otg >= 1u && otg <= 2u) rdna4dcn::fbView(&view, otg);
+	const bool scanXGpu = (otg >= 1u && otg <= 2u) && (rdna4dcn::scanXGpuHeld(otg) != 0u);
+	const rdna4dpms::SecondaryDpmsPlan plan = rdna4dpms::plan_secondary_dpms(
+	    dpmsAllowed, otg, snapOk, view.devOk, view.held, view.pinned, scanXGpu, wantOn, st.dpmsOff);
+	if (plan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
+		driver->release();
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+	if (plan.action == rdna4dpms::SecondaryDpmsAction::Refuse) {
+		FBLOG("secondary DPMS %s refused (index %u OTG%u): %s",
+		      wantOn ? "ON" : "OFF", snap.index, otg, plan.reason);
+		driver->release();
+		IOLockUnlock(gPowerLock);
+		return 0;
 	}
 
 	SecMmioCtx ctx {};
@@ -695,7 +725,7 @@ uint32_t GarnetDisplayNub::publishVerb(GarnetDriver *owner, uint64_t arg, uint64
 				gSnap[slot] = snap;
 				__atomic_store_n(&gHaveSnap[slot], 1u, __ATOMIC_RELEASE);
 				if (nub->attach(pci)) {
-					gNub[slot] = nub;                                                 // our reference (from alloc) is kept for the rest of the boot
+					__atomic_store_n(&gNub[slot], nub, __ATOMIC_RELEASE);                 // our reference (from alloc) is kept for the rest of the boot
 					__atomic_store_n(&gExists[slot], 1u, __ATOMIC_RELEASE);
 					st = rdna4fb::kOk;
 				} else __atomic_store_n(&gHaveSnap[slot], 0u, __ATOMIC_RELEASE);
@@ -775,14 +805,26 @@ IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {
 
 IOService *GarnetDisplayNub::published() { return gNub[0] ? gNub[0] : gNub[1]; }      // 0.0.658: the first published nub (the monitor B's, else the monitor A's); NOT retained
 
+void GarnetDisplayNub::drainSystemTransitions() {
+	if (!gPowerLock) return;
+	IOLockLock(gPowerLock);
+	IOLockUnlock(gPowerLock);
+}
+
 void GarnetDisplayNub::shutdown() {
-	if (!gLock) return;
+	GarnetDisplayNub *nubs[kNubs] {};
+	if (gLock) {
+		for (unsigned i = 0; i < kNubs; i++) {
+			IOLockLock(gLock);
+			nubs[i] = __atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE);
+			__atomic_store_n(&gNub[i], nullptr, __ATOMIC_RELEASE);
+			IOLockUnlock(gLock);
+		}
+	}
+	// Drain any in-flight op_power() outside gLock before terminating/releasing nubs.
+	drainSystemTransitions();
 	for (unsigned i = 0; i < kNubs; i++) {
-		IOLockLock(gLock);
-		GarnetDisplayNub *nub = gNub[i];
-		gNub[i] = nullptr;
-		IOLockUnlock(gLock);
-		if (nub) { nub->terminate(); nub->release(); FBLOG("display nub (index %u) terminated at kext stop", i + 1u); }
+		if (nubs[i]) { nubs[i]->terminate(); nubs[i]->release(); FBLOG("display nub (index %u) terminated at kext stop", i + 1u); }
 	}
 }
 
@@ -796,6 +838,10 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName, bo
 }
 
 void GarnetDisplayNub::free() {
-	for (unsigned i = 0; i < kNubs; i++) if (gNub[i] == this) gNub[i] = nullptr;      // gExists[i] stays 1: no re-publish of that index this boot, and the interlocks stay on
+	for (unsigned i = 0; i < kNubs; i++) {
+		if (__atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE) == this) {
+			__atomic_store_n(&gNub[i], nullptr, __ATOMIC_RELEASE);      // gExists[i] stays 1: no re-publish of that index this boot, and the interlocks stay on
+		}
+	}
 	super::free();
 }

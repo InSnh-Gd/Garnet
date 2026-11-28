@@ -27,6 +27,8 @@ public:
 	static uint32_t publishVerb(GarnetDriver *owner, uint64_t arg, uint64_t *out, unsigned count);
 	// GarnetDriver::stop: terminate the nub if it is published (no-op otherwise).
 	static void shutdown();
+	// Drain any in-flight secondary op_power() hardware DPMS transition before sleep/shutdown/stop.
+	static void drainSystemTransitions();
 	// The published nub (NOT retained: an identity), or NULL. 0.0.658: the first one (the monitor B's, else the monitor A's).
 	static IOService *published();
 	// 0.0.659 (M6 Stage 1a): the GarnetFramebuffer that started on the nub of display index `index` (1 = the monitor B, 2 = the monitor A), RETAINED (the caller releases), or NULL when the nub or its framebuffer does not exist.

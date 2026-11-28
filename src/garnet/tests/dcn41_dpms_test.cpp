@@ -419,15 +419,18 @@ int main() {
 		       "HDMI TMDS FIFO, DIG FE, BE route, and SYMCLK FE are disabled on DPMS off");
 		expect(mock.dmubLog.size() == 1u &&
 		       mock.dmubLog[0].dw[0] == kDmubHdrXmit &&
-		       mock.dmubLog[0].dw[1] == 0x04020002u &&
+		       mock.dmubLog[0].dw[1] == 0x04030002u &&
 		       mock.dmubLog[0].dw[3] == 0x000C0003u,
-		       "hdmiTmdsOff submits DMUB DIG1_TRANSMITTER_CONTROL disable (connObjId=0x0C, mode=2, lanes=4)");
+		       "hdmiTmdsOff submits DMUB DIG1_TRANSMITTER_CONTROL disable preserving mode=3, connObjId=0x0C, lanes=4");
 		expect((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0Control] & 1u) == 1u,
 		       "hdmiTmdsOff keeps OTG MASTER_EN intact");
 		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
 		       "hdmiTmdsOff touches zero denied registers and never reads ODM_MEM_PWR_CTRL2");
 
-		// Wake HDMI TMDS
+		// Pre-seed stale upper FIFO_READ_START_LEVEL bits [6:5] (0x60) to verify mask 0x37f clears them.
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] |= 0x60u;
+
+		// Wake HDMI TMDS (digMode=3 must stay mode=3 across PCLK/DIGENC/XMIT, never downgraded to DVI=2)
 		mock.dmubLog.clear();
 		const HdmiWakeResult wake = hdmiTmdsWake(hw, out, saved);
 		expect(wake.ok && wake.pixelClockSet && wake.encoderSetup && wake.phyEnabled &&
@@ -436,22 +439,22 @@ int main() {
 		expect(mock.dmubLog.size() == 3u &&
 		       mock.dmubLog[0].dw[0] == kDmubHdrPclk &&
 		       mock.dmubLog[0].dw[1] == 2970000u &&
-		       mock.dmubLog[0].dw[2] == 0x00022016u &&
+		       mock.dmubLog[0].dw[2] == 0x00032016u &&
 		       mock.dmubLog[0].dw[3] == 0x00000000u &&
 		       mock.dmubLog[1].dw[0] == kDmubHdrDigEnc &&
-		       mock.dmubLog[1].dw[1] == 0x04020F02u &&
+		       mock.dmubLog[1].dw[1] == 0x04030F02u &&
 		       mock.dmubLog[1].dw[2] == 29700u &&
 		       mock.dmubLog[2].dw[0] == kDmubHdrXmit &&
-		       mock.dmubLog[2].dw[1] == 0x04020102u &&
+		       mock.dmubLog[2].dw[1] == 0x04030102u &&
 		       mock.dmubLog[2].dw[2] == 29700u &&
 		       mock.dmubLog[2].dw[3] == 0x000C0003u,
-		       "hdmiTmdsWake emits SET_PIXEL_CLOCK -> DIGX_ENCODER_CONTROL -> DIG1_TRANSMITTER_CONTROL in order");
-		expect((mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 1u) == 1u &&
+		       "hdmiTmdsWake preserves HDMI mode=3 across SET_PIXEL_CLOCK -> DIGX_ENCODER_CONTROL -> DIG1_TRANSMITTER_CONTROL");
+		expect((mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 0x37fu) == ((7u << 2) | 1u) &&
 		       (mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FeEnCntl + db] & 1u) == 1u &&
 		       (mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FeClkCntl + db] & 0x17u) == 0x13u &&
 		       (mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0BeCntl + be] & (1u << (8u + out.dig))) != 0u &&
 		       mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0HdmiControl + db] == 0x01000001u,
-		       "hdmiTmdsWake restores DIG FE/BE/HDMI/FIFO state cleanly");
+		       "hdmiTmdsWake clears stale FIFO_READ_START_LEVEL[6:5] and restores DIG FE/BE/HDMI/FIFO cleanly");
 		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
 		       "hdmiTmdsWake touches zero denied registers and never reads ODM_MEM_PWR_CTRL2");
 
@@ -537,6 +540,15 @@ int main() {
 		const HdmiWakeResult secWake = hdmiTmdsWake(hw, secOut, secSaved);
 		expect(secOff.streamBlanked && secOff.phyDisabled && secWake.ok,
 		       "secondary OTG2 HDMI TMDS 1440p@60 completes full OFF + WAKE cycle");
+		expect(mock.dmubLog.size() == 4u &&
+		       mock.dmubLog[0].dw[1] == 0x04020003u &&
+		       mock.dmubLog[1].dw[0] == kDmubHdrPclk && mock.dmubLog[1].dw[1] == 0x0024D998u &&
+		       mock.dmubLog[1].dw[2] == 0x00022017u && mock.dmubLog[1].dw[3] == 0x00000002u &&
+		       mock.dmubLog[2].dw[0] == kDmubHdrDigEnc && mock.dmubLog[2].dw[1] == 0x04020F03u &&
+		       mock.dmubLog[2].dw[2] == 0x00005E56u &&
+		       mock.dmubLog[3].dw[0] == kDmubHdrXmit && mock.dmubLog[3].dw[1] == 0x04020103u &&
+		       mock.dmubLog[3].dw[2] == 0x00005E56u && mock.dmubLog[3].dw[3] == 0x000C0004u,
+		       "secondary DVI/TMDS (digMode=2) emits exact mode=2 DMUB packets matching disp2 templates");
 		// Verify ZERO writes hit primary OTG0/ODM0 (0x4f8a..0x5060) or primary DIG1/DP1 (0x564c..0x5770).
 		expect(!mock.wroteRange(kSeg2 + rdna4modeset::kSeg2OptcInGlobal,
 		                        kSeg2 + rdna4modeset::kSeg2OptcInGlobal + 0x0fu),

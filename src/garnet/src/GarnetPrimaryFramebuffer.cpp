@@ -3,6 +3,7 @@
 //
 #include "GarnetPrimaryFramebuffer.hpp"
 
+#include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
 #include "GarnetDriverInternal.hpp"
 #include "amd/amdgpu_asic.h"
@@ -164,9 +165,11 @@ bool garnet_primary_fb_transitions_blocked() {
 
 void garnet_primary_fb_drain_system_transitions() {
 	AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
-	if (!fb) return;
-	fb->drainSystemTransitions();
-	fb->release();
+	if (fb) {
+		fb->drainSystemTransitions();
+		fb->release();
+	}
+	GarnetDisplayNub::drainSystemTransitions();
 }
 
 void garnet_primary_fb_notify_vbl(uint32_t otg) {
@@ -897,14 +900,39 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 	    !fActiveOutput.found) {
 		return false;
 	}
+	const bool curOff = __atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE);
+	if (wantOn && !curOff) return true;
+	if (!wantOn && curOff) return true;
+
+	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
+	const bool ownDriver = (knownDriver == nullptr && driver != nullptr);
+	struct DriverGuard {
+		GarnetDriver *d;
+		bool owned;
+		~DriverGuard() { if (owned && d) d->release(); }
+	} driverGuard { driver, ownDriver };
+
 	const uint32_t pclkKhz = currentPixelClockKhz();
 	const uint32_t wakePclkKhz = (!fActiveOutput.isDp && fHdmiDpmsSaved.valid)
 	                                 ? fHdmiDpmsSaved.pixelClockKhz
 	                                 : pclkKhz;
-	const rdna4dpms::OutputKind kind = rdna4dpms::classify_output(fActiveOutput, 0u, wantOn ? wakePclkKhz : pclkKhz);
+	// Read live OTG_CONTROL BEFORE pausing HPD/VBL/cursor so even <= 600 MHz HPO
+	// HDMI 2.1 FRL outputs fail closed with strictly zero register writes.
+	uint32_t liveOtgCtrl = 0u;
+	if (!fActiveOutput.isDp && fActiveOutput.otg < 4u) {
+		MmioAccess probeMmio {};
+		if (!acquire_mmio(fPci, driver, &probeMmio)) return false;
+		liveOtgCtrl = mmio_rd_seg(&probeMmio, 2u,
+		                          rdna4modeset::kSeg2Otg0Control +
+		                              fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
+		release_mmio(probeMmio);
+		if (liveOtgCtrl == 0xffffffffu) return false;
+	}
+	const rdna4dpms::OutputKind kind =
+	    rdna4dpms::classify_output(fActiveOutput, liveOtgCtrl, wantOn ? wakePclkKhz : pclkKhz);
 	if (kind == rdna4dpms::OutputKind::HdmiFrl) {
-		RDNA4LOG("primaryfb: DPMS %s refused — HDMI FRL/HPO lacks proven caps (pclk=%ukHz, software blanking)",
-		         wantOn ? "ON" : "OFF", wantOn ? wakePclkKhz : pclkKhz);
+		RDNA4LOG("primaryfb: DPMS %s refused — HDMI FRL/HPO lacks proven caps (otgCtrl=0x%08x pclk=%ukHz, software blanking)",
+		         wantOn ? "ON" : "OFF", liveOtgCtrl, wantOn ? wakePclkKhz : pclkKhz);
 		return false;
 	}
 	if (!rdna4dpms::can_hw_dpms_kind(kind)) {
@@ -914,12 +942,6 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 	    ((!wantOn && pclkKhz == 0u) || (wantOn && !fHdmiDpmsSaved.valid))) {
 		return false;
 	}
-	const bool curOff = __atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE);
-	if (wantOn && !curOff) return true;
-	if (!wantOn && curOff) return true;
-
-	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
-	const bool ownDriver = (knownDriver == nullptr && driver != nullptr);
 
 	auto restoreCursorAfterDpms = [&]() {
 		if (!fCursorLock) return;
@@ -1041,13 +1063,11 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 			restoreCursorAfterDpms();
 			restoreVblAfterDpms();
 		}
-		if (ownDriver) driver->release();
 		return ok;
 	}
 
 	// DPMS ON: pin UCLK -> restore DP or HDMI TMDS link -> restore cursor & VBL.
 	if (!pinUclkForModesetLocked(driver, systemWake)) {
-		if (ownDriver) driver->release();
 		return false;
 	}
 	bool woke = false;
@@ -1128,6 +1148,10 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 			rdna4dcn::primaryHpdRecoverAck(fActiveOutput.hpd);
 		}
 		restoreCursorAfterDpms();
+		// Re-evaluate DET0 & UCLK unpin after runtime HDMI TMDS wake (systemWake calls it right after).
+		if (kind == rdna4dpms::OutputKind::HdmiTmds && !systemWake) {
+			optimizeDet0AndUclkLocked(driver);
+		}
 	} else {
 		// Keep fDpmsOff == true so subsequent wake/power retries can recover; still resume timer VBL below.
 		RDNA4LOG("primaryfb: DPMS ON failed (kind=%u modeId=%d; keeping DPMS off for retry)",
@@ -1135,7 +1159,6 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 	}
 	restoreVblAfterDpms();
 
-	if (ownDriver) driver->release();
 	return woke;
 }
 

@@ -67,6 +67,11 @@ inline bool is_tmds_dig_mode(uint32_t digMode) {
 	return digMode == kDigModeDviTmds || digMode == kDigModeHdmiTmds;
 }
 
+inline uint8_t tmds_encoder_mode(uint32_t digMode) {
+	return (digMode == kDigModeHdmiTmds) ? static_cast<uint8_t>(kDigModeHdmiTmds)
+	                                     : static_cast<uint8_t>(kDigModeDviTmds);
+}
+
 // Classify an active DCN 4.01 output into DP, HDMI TMDS, or HDMI 2.1 FRL.
 // Unproven HDMI 2.1 FRL (HPO OTG_OUT_MUX != 0, >600 MHz pixel clock, or FRL mode)
 // is explicitly separated so callers fail closed back to software blanking without
@@ -204,16 +209,17 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 	}
 
 	if (!is_tmds_dig_mode(out.digMode)) return false;
+	const uint8_t encMode = tmds_encoder_mode(out.digMode);
 	if (action == 2u) {
 		build_dmub_transmitter_control(cmd, phyId, kAtomXmitDisable,
-		                               static_cast<uint8_t>(kDigModeDviTmds), 4u,
+		                               encMode, 4u,
 		                               0u, hpdSel, 0u, kConnObjIdHdmiA, 0u);
 		return true;
 	}
 	if (action == 1u) {
 		if (pixelClockKhz == 0u || pixelClockKhz > kHdmiTmdsMaxPixelClockKhz) return false;
 		build_dmub_transmitter_control(cmd, phyId, kAtomXmitEnable,
-		                               static_cast<uint8_t>(kDigModeDviTmds), 4u,
+		                               encMode, 4u,
 		                               pixelClockKhz, hpdSel, 0u, kConnObjIdHdmiA, 0u);
 		return true;
 	}
@@ -552,11 +558,12 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	const uint8_t phyId = static_cast<uint8_t>(link);
 	const uint8_t pllId = pll_id_for_index(saved.pllIdx);
 	const uint8_t encObjId = encoder_obj_id_for_phy(phyId);
+	const uint8_t encMode = tmds_encoder_mode(saved.digMode);
 
 	// 1. DMUB SET_PIXEL_CLOCK
 	DmubCmd pclkCmd {};
 	build_dmub_set_pixel_clock(&pclkCmd, saved.pixelClockKhz, pllId, encObjId,
-	                           static_cast<uint8_t>(kDigModeDviTmds), 0u,
+	                           encMode, 0u,
 	                           static_cast<uint8_t>(out.otg), 0u);
 	if (!hw.dmubSubmit(hw.cookie, pclkCmd.dw)) return res;
 	res.pixelClockSet = true;
@@ -564,21 +571,23 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	// 2. DMUB DIGX_ENCODER_CONTROL (ATOM_ENCODER_CMD_STREAM_SETUP)
 	DmubCmd encCmd {};
 	build_dmub_encoder_control(&encCmd, static_cast<uint8_t>(out.dig), kAtomEncStreamSetup,
-	                           static_cast<uint8_t>(kDigModeDviTmds), 4u,
+	                           encMode, 4u,
 	                           saved.pixelClockKhz, 0u, 0u);
 	if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) return res;
 	res.encoderSetup = true;
 
-	// 3. DMUB DIG1_TRANSMITTER_CONTROL (ENABLE, connObjId=0x0C, mode=2, lanes=4)
+	// 3. DMUB DIG1_TRANSMITTER_CONTROL (ENABLE, connObjId=0x0C, mode=encMode, lanes=4)
+	rdna4aux::ActiveOutput wakeOut = out;
+	wakeOut.digMode = encMode;
 	DmubCmd xmitCmd {};
-	if (!build_phy_control_cmd(&xmitCmd, out, 1u, 0u, 4u, 0u, 0u, saved.pixelClockKhz) ||
+	if (!build_phy_control_cmd(&xmitCmd, wakeOut, 1u, 0u, 4u, 0u, 0u, saved.pixelClockKhz) ||
 	    !hw.dmubSubmit(hw.cookie, xmitCmd.dw)) {
 		return res;
 	}
 	res.phyEnabled = true;
 
 	// 4. Re-enable SYMCLK FE, DIG FE, HDMI control, BE-to-FE route, stream mapper, and FIFO.
-	const uint32_t feMode = is_tmds_dig_mode(saved.digMode) ? saved.digMode : kDigModeDviTmds;
+	const uint32_t feMode = encMode;
 	bool unblankOk = true;
 	unblankOk &= detail::update_reg(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + out.dig,
 	                                0x710u, ((link & 7u) << 8) | 0x10u);
@@ -596,7 +605,8 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	                                0x17u, (feMode & 7u) | 0x10u);
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + db, 1u, 1u);
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + out.dig, 7u, link & 7u);
-	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 0x31fu, 7u << 2);
+	// Clear ENABLE[0], RESET[1], READ_START_LEVEL[6:2] (0x7c), PIX_PER_CYCLE[9:8] (0x300).
+	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 0x37fu, 7u << 2);
 
 	// FIFO reset handshake (poll RESET_DONE bit 20 when SYMCLK_ON bit 11 is active).
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 2u, 2u);
