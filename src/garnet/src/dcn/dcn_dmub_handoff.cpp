@@ -19,6 +19,7 @@ struct DalDmubState {
 	IOLock *lock { nullptr };
 	volatile uint32_t active { 0 };
 	volatile uint32_t faulted { 0 };
+	volatile uint32_t suspended { 0 };
 	volatile uint32_t fams2Ver { 0 };
 	amdgpu::DeviceContext *dev { nullptr };
 	uint64_t arenaVramOff { 0 };
@@ -313,6 +314,13 @@ void handoffDalDmub(GarnetDriver *owner) {
 	}
 
 	IOLockLock(lock);
+	if (__atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) != 0u) {
+		IOLockUnlock(lock);
+		bringup->gmc.vram_alloc.free(arena);
+		RDNA4LOG("dmcub-fw: preflight aborted: system sleep/shutdown already in progress (zero writes)");
+		owner->setProperty("Garnet,DalDmub", "vbios:suspended");
+		return;
+	}
 	LiveHandoffOps ops { dev, bringup, vfctRom, vfctRomSize };
 	const rdna4dmub::HandoffResult res = rdna4dmub::execute_handoff(
 	    ops, present, optIn, dmubEntry->src, dmubEntry->size, 0u,
@@ -354,20 +362,30 @@ void handoffDalDmub(GarnetDriver *owner) {
 	         rdna4dmub::handoff_stage_name(res.stage));
 }
 
-void dmubHandoffShutdown() {
+void dmubHandoffSuspend() {
+	// One-way deactivation across S3 sleep / shutdown / restart: block new CW4 submits
+	// immediately and drain any in-flight CW4 submit under gDalDmub.lock before SMU sleep
+	// or sleep ACK. On S3 resume IFWI/VBIOS re-POST resets DMCUB back to REGION4; keeping
+	// active=0 prevents stale CW4 writes while leaving faulted unchanged so VBIOS wake works.
+	__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) return;
 	IOLockLock(lock);
-	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
-	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
 	zero_ring_locked();
 	gDalDmub.dev = nullptr;
 	IOLockUnlock(lock);
 }
 
+void dmubHandoffShutdown() {
+	dmubHandoffSuspend();
+}
+
 bool dcn_dal_dmub_active() {
 	return __atomic_load_n(&gDalDmub.active, __ATOMIC_ACQUIRE) != 0u &&
-	       __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) == 0u;
+	       __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) == 0u &&
+	       __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) == 0u;
 }
 
 bool dcn_dal_dmub_faulted() {
@@ -388,6 +406,9 @@ int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmds, uint32_t count,
 	if (!lock) return DCN41_E_STATE;
 
 	// Lock order: rdna4_display_txn before gDalDmub.lock (matching handoffDalDmub).
+	// rdna4_display_txn(kLeaseLocalDisplay) checks rdna4displaytxn::held_for(0) first,
+	// so callers that already hold a same-thread display lease (kLeaseLocalDisplay or
+	// kLeasePrimaryFb) ride their existing lease without re-acquiring.
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return DCN41_E_STATE;
 

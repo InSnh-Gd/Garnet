@@ -1765,6 +1765,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		tag = "woken";
 	} else {
 		if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+			rdna4dcn::dmubHandoffSuspend();
 			IOLockLock(self->sleepLock);
 			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 			(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
@@ -1773,6 +1774,9 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		}
 		ackIfNeeded();
 		return kIOReturnSuccess;
+	}
+	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
+		rdna4dcn::dmubHandoffSuspend();
 	}
 	IOLockLock(self->sleepLock);
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {

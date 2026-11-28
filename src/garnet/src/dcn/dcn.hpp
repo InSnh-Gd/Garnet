@@ -100,6 +100,7 @@ void attach(GarnetDriver *owner);
 // Opt-in (garnet-dmcub-fw=1) one-way fail-closed VBIOS -> DAL DMUB handoff and post-handoff CW4 ring seam.
 // Default off (boot-arg absent or != 1) performs zero hardware accesses and leaves VBIOS DMUB untouched.
 void handoffDalDmub(GarnetDriver *owner);
+void dmubHandoffSuspend();
 void dmubHandoffShutdown();
 bool dcn_dal_dmub_active();
 bool dcn_dal_dmub_faulted();

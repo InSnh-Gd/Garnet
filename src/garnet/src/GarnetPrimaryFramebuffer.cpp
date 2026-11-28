@@ -448,6 +448,9 @@ bool dal_raise_clocks(const MmioAccess &m, uint32_t dispClkKhz, uint32_t dppClkK
 
 // ---- DMUB inbox1 command submission for DP PHY transmitter control ----
 bool dmub_submit_one(const MmioAccess &m, const struct dcn41_dmub_cmd &cmd) {
+	if (rdna4dcn::dcn_dal_dmub_faulted()) return false;
+	if (rdna4dcn::dcn_dal_dmub_active())
+		return rdna4dcn::dcn_dal_dmub_submit_batch(&cmd, 1u, 500000u) == DCN41_OK;
 	if (!m.rmmio) return false;
 	// Exact DCN 4.1 DMCUB offsets from dcn41_regs.h (matches dcn41_dmub.c::dcn41_dmub_probe).
 	const uint32_t rCntl   = m.seg2Base + DCN41_DMCUB_CNTL;
