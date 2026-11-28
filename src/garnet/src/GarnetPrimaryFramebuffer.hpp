@@ -11,6 +11,7 @@
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_det_pure.h"
+#include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dp_edid_aux.h"
@@ -26,6 +27,7 @@ void garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool sleeping);
 void garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void garnet_primary_fb_block_system_transitions(bool shutdown);
 void garnet_primary_fb_resume_system_transitions();
+bool garnet_primary_fb_transitions_blocked();
 void garnet_primary_fb_drain_system_transitions();
 void garnet_primary_fb_notify_vbl(uint32_t otg);
 void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
@@ -166,6 +168,7 @@ private:
 	IOLock *fDpmsLock { nullptr };
 	bool fDpmsAllowed { true };
 	bool fDpmsOff { false };
+	rdna4dpms::HdmiSavedState fHdmiDpmsSaved {};
 	bool fDpmsSavedCursorVisible { false };
 	bool fDet0Allowed { true };
 	bool fUclkForcePin { false };

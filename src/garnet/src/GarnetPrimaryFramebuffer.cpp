@@ -158,6 +158,10 @@ void garnet_primary_fb_resume_system_transitions() {
 	if (!gSystemDisplayShutdown) __atomic_store_n(&gSystemDisplayTransitionsBlocked, false, __ATOMIC_RELEASE);
 }
 
+bool garnet_primary_fb_transitions_blocked() {
+	return system_display_transitions_blocked();
+}
+
 void garnet_primary_fb_drain_system_transitions() {
 	AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
 	if (!fb) return;
@@ -545,7 +549,16 @@ struct ModesetCtx {
 	rdna4aux::ActiveOutput out;
 	uint32_t maxDispClkKhz;
 	uint32_t maxDppClkKhz;
+	uint32_t pixelClockKhz;
 };
+
+bool modeset_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
+	const auto *c = static_cast<const ModesetCtx *>(cookie);
+	if (!c || !cmdDwords) return false;
+	struct dcn41_dmub_cmd cmd {};
+	memcpy(&cmd, cmdDwords, sizeof(cmd));
+	return dmub_submit_one(c->mmio, cmd);
+}
 
 uint32_t modeset_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
 	const auto *c = static_cast<const ModesetCtx *>(cookie);
@@ -575,39 +588,13 @@ bool modeset_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_
                          uint8_t swing, uint8_t preEmph) {
 	const auto *c = static_cast<const ModesetCtx *>(cookie);
 	if (!c) return false;
-	// Exact hardware-verified DCN 4.1 DMUB DIG1_TRANSMITTER_CONTROL ABI (matches dpphy.cpp / atomfirmware.h):
-	//   Disable  = 0 (connObjId = 0x13 DP, lanenum = 0, symclk = 0)
-	//   Enable   = 1 (digMode = 0 DP, lanenum = lanes, symclk = rate*27000/10, connObjId = 0)
-	//   SetDrive = 11 (mode_laneset = (swing&3)|((preEmph&3)<<3), lanenum = lanes, connObjId = 0x13)
-	const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(rateCode) / 10u; // e.g. 540000 or 810000
-	uint8_t atomAction = 1u;
-	uint8_t modeLaneSet = 0u;
-	uint8_t laneCount = lanes;
-	uint32_t pclkKhz = symClkKhz;
-	uint8_t connObjId = 0u;
-	if (action == 2u) {
-		atomAction = 0u; // ATOM_TRANSMITTER_ACTION_DISABLE
-		laneCount = 0u;
-		pclkKhz = 0u;
-		connObjId = 0x13u;
-	} else if (action == 3u) {
-		atomAction = 11u; // TRANSMITTER_CONTROL_SET_VOLTAGE_AND_PREEMPASIS
-		modeLaneSet = static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
-		connObjId = 0x13u;
+	rdna4dpms::DmubCmd pkt {};
+	if (!rdna4dpms::build_phy_control_cmd(&pkt, c->out, action, rateCode, lanes,
+	                                      swing, preEmph, c->pixelClockKhz)) {
+		return false;
 	}
-	const uint8_t phyId = static_cast<uint8_t>((c->out.link < 4u) ? c->out.link : c->out.dig);
 	struct dcn41_dmub_cmd cmd {};
-	dcn41_dmub_build_transmitter_control(
-	    &cmd,
-	    phyId,
-	    atomAction,
-	    modeLaneSet,
-	    laneCount,
-	    pclkKhz,
-	    static_cast<uint8_t>(c->out.hpd + 1u),         // 1-based HPD select
-	    0u,                                            // digfe_sel = 0 (matches Linux/dpphy.cpp)
-	    connObjId,
-	    0u, 0u);
+	memcpy(&cmd, pkt.dw, sizeof(cmd));
 	const bool ok = dmub_submit_one(c->mmio, cmd);
 	if (ok && action == 1u && c->out.hpd < rdna4hpd::kMaxHpdPins) {
 		// Reclaim HPD/HPD_RX routing if VBIOS DMCUB's DIG1_TRANSMITTER_CONTROL re-claimed it.
@@ -907,7 +894,24 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 __attribute__((noinline))
 bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *knownDriver, bool systemWake) {
 	if (!fDpmsAllowed || fStopping || system_display_transitions_blocked() || !fPci ||
-	    !fActiveOutput.found || !fActiveOutput.isDp || !fActiveOutput.auxValid) {
+	    !fActiveOutput.found) {
+		return false;
+	}
+	const uint32_t pclkKhz = currentPixelClockKhz();
+	const uint32_t wakePclkKhz = (!fActiveOutput.isDp && fHdmiDpmsSaved.valid)
+	                                 ? fHdmiDpmsSaved.pixelClockKhz
+	                                 : pclkKhz;
+	const rdna4dpms::OutputKind kind = rdna4dpms::classify_output(fActiveOutput, 0u, wantOn ? wakePclkKhz : pclkKhz);
+	if (kind == rdna4dpms::OutputKind::HdmiFrl) {
+		RDNA4LOG("primaryfb: DPMS %s refused — HDMI FRL/HPO lacks proven caps (pclk=%ukHz, software blanking)",
+		         wantOn ? "ON" : "OFF", wantOn ? wakePclkKhz : pclkKhz);
+		return false;
+	}
+	if (!rdna4dpms::can_hw_dpms_kind(kind)) {
+		return false;
+	}
+	if (kind == rdna4dpms::OutputKind::HdmiTmds &&
+	    ((!wantOn && pclkKhz == 0u) || (wantOn && !fHdmiDpmsSaved.valid))) {
 		return false;
 	}
 	const bool curOff = __atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE);
@@ -990,21 +994,37 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 			bzero(ctx, sizeof(*ctx));
 			if (acquire_mmio(fPci, driver, &ctx->mmio)) {
 				ctx->out = fActiveOutput;
+				ctx->pixelClockKhz = pclkKhz;
 				rdna4modeset::Hw hw {};
 				hw.cookie = ctx;
 				hw.rdSeg = modeset_rd_seg;
 				hw.wrSeg = modeset_wr_seg;
 				hw.phyControl = modeset_phy_control;
+				hw.dmubSubmit = modeset_dmub_submit;
 				hw.nowUs = aux_now_us;
 				hw.delayUs = aux_delay_us;
 				hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write,
 				                          aux_now_us, aux_delay_us };
-				const rdna4dpms::OffResult off = rdna4dpms::dpmsOff(hw, fActiveOutput);
-				ok = off.streamBlanked || off.phyDisabled;
-				RDNA4LOG("primaryfb: DPMS OFF (blank=%u d3=%u phyOff=%u, OTG%u DIG%u AUX%u)",
-				         off.streamBlanked ? 1u : 0u, off.sinkD3Written ? 1u : 0u,
-				         off.phyDisabled ? 1u : 0u,
-				         fActiveOutput.otg, fActiveOutput.dig, fActiveOutput.aux);
+				if (kind == rdna4dpms::OutputKind::Dp) {
+					const rdna4dpms::OffResult off = rdna4dpms::dpStreamOff(hw, fActiveOutput);
+					ok = off.streamBlanked || off.phyDisabled;
+					RDNA4LOG("primaryfb: DPMS OFF (blank=%u d3=%u phyOff=%u, OTG%u DIG%u AUX%u)",
+					         off.streamBlanked ? 1u : 0u, off.sinkD3Written ? 1u : 0u,
+					         off.phyDisabled ? 1u : 0u,
+					         fActiveOutput.otg, fActiveOutput.dig, fActiveOutput.aux);
+				} else {
+					const rdna4dpms::OffResult off =
+					    rdna4dpms::hdmiTmdsOff(hw, fActiveOutput, pclkKhz, &fHdmiDpmsSaved);
+					if (off.refusedFrl) {
+						RDNA4LOG("primaryfb: HDMI DPMS OFF refused — live HPO/FRL mux active (OTG%u DIG%u)",
+						         fActiveOutput.otg, fActiveOutput.dig);
+					} else {
+						ok = off.streamBlanked || off.phyDisabled;
+						RDNA4LOG("primaryfb: HDMI TMDS DPMS OFF (blank=%u phyOff=%u pclk=%ukHz OTG%u DIG%u HPD%u)",
+						         off.streamBlanked ? 1u : 0u, off.phyDisabled ? 1u : 0u,
+						         pclkKhz, fActiveOutput.otg, fActiveOutput.dig, fActiveOutput.hpd);
+					}
+				}
 				release_mmio(ctx->mmio);
 			}
 			IOFree(ctx, sizeof(ModesetCtx));
@@ -1025,38 +1045,78 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		return ok;
 	}
 
-	// DPMS ON: restore AUX pads -> DPCD D0 -> forced link/DSC retrain -> restore cursor & VBL.
+	// DPMS ON: pin UCLK -> restore DP or HDMI TMDS link -> restore cursor & VBL.
 	if (!pinUclkForModesetLocked(driver, systemWake)) {
 		if (ownDriver) driver->release();
 		return false;
 	}
-	auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
-	if (ctx) {
-		bzero(ctx, sizeof(*ctx));
-		if (acquire_mmio(fPci, driver, &ctx->mmio)) {
-			ctx->out = fActiveOutput;
-			rdna4modeset::Hw hw {};
-			hw.cookie = ctx;
-			hw.rdSeg = modeset_rd_seg;
-			hw.wrSeg = modeset_wr_seg;
-			hw.nowUs = aux_now_us;
-			hw.delayUs = aux_delay_us;
-			hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write,
-			                          aux_now_us, aux_delay_us };
-			const rdna4ddcpad::DdcPadHw padHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, ddcpad_sleep_ms };
-			const rdna4dpms::WakePrepResult prep = rdna4dpms::dpmsWakePrepare(hw, fActiveOutput, &padHw);
-			RDNA4LOG("primaryfb: DPMS ON wake prep (auxPad=%u d0=%u)",
-			         prep.auxPadRestored ? 1u : 0u, prep.sinkD0Written ? 1u : 0u);
-			release_mmio(ctx->mmio);
+	bool woke = false;
+	if (kind == rdna4dpms::OutputKind::Dp) {
+		auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
+		if (ctx) {
+			bzero(ctx, sizeof(*ctx));
+			if (acquire_mmio(fPci, driver, &ctx->mmio)) {
+				ctx->out = fActiveOutput;
+				rdna4modeset::Hw hw {};
+				hw.cookie = ctx;
+				hw.rdSeg = modeset_rd_seg;
+				hw.wrSeg = modeset_wr_seg;
+				hw.nowUs = aux_now_us;
+				hw.delayUs = aux_delay_us;
+				hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write,
+				                          aux_now_us, aux_delay_us };
+				const rdna4ddcpad::DdcPadHw padHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, ddcpad_sleep_ms };
+				const rdna4dpms::WakePrepResult prep = rdna4dpms::dpmsWakePrepare(hw, fActiveOutput, &padHw);
+				RDNA4LOG("primaryfb: DPMS ON wake prep (auxPad=%u d0=%u)",
+				         prep.auxPadRestored ? 1u : 0u, prep.sinkD0Written ? 1u : 0u);
+				release_mmio(ctx->mmio);
+			}
+			IOFree(ctx, sizeof(ModesetCtx));
 		}
-		IOFree(ctx, sizeof(ModesetCtx));
+
+		rdna4edidmodes::DetailedTiming curTiming {};
+		if (rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &curTiming)) {
+			woke = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver);
+		}
+		if (woke) {
+			RDNA4LOG("primaryfb: DPMS ON retrain OK (%ux%u@%u.%03uHz, rate=0x%02x, dsc=%u)",
+			         curTiming.width, curTiming.height,
+			         curTiming.refreshMilliHz() / 1000u, curTiming.refreshMilliHz() % 1000u,
+			         fActiveLinkRate, fActiveDscOn ? 1u : 0u);
+		}
+	} else {
+		auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
+		if (ctx) {
+			bzero(ctx, sizeof(*ctx));
+			if (acquire_mmio(fPci, driver, &ctx->mmio)) {
+				ctx->out = fActiveOutput;
+				ctx->pixelClockKhz = fHdmiDpmsSaved.pixelClockKhz;
+				rdna4modeset::Hw hw {};
+				hw.cookie = ctx;
+				hw.rdSeg = modeset_rd_seg;
+				hw.wrSeg = modeset_wr_seg;
+				hw.phyControl = modeset_phy_control;
+				hw.dmubSubmit = modeset_dmub_submit;
+				hw.nowUs = aux_now_us;
+				hw.delayUs = aux_delay_us;
+				const rdna4dpms::HdmiWakeResult wake =
+				    rdna4dpms::hdmiTmdsWake(hw, fActiveOutput, fHdmiDpmsSaved);
+				woke = wake.ok;
+				if (woke && fActiveOutput.hpd < rdna4hpd::kMaxHpdPins) {
+					const rdna4hpd::Seg2Hw seg2Hw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, nullptr };
+					(void)rdna4hpd::route_hpd_to_host(seg2Hw, fActiveOutput.hpd);
+				}
+				RDNA4LOG("primaryfb: HDMI TMDS DPMS ON (ok=%u pclk=%u enc=%u phy=%u stream=%u ufFree=%u pclkKhz=%u OTG%u DIG%u)",
+				         wake.ok ? 1u : 0u, wake.pixelClockSet ? 1u : 0u,
+				         wake.encoderSetup ? 1u : 0u, wake.phyEnabled ? 1u : 0u,
+				         wake.streamUnblanked ? 1u : 0u, wake.underflowFree ? 1u : 0u,
+				         fHdmiDpmsSaved.pixelClockKhz, fActiveOutput.otg, fActiveOutput.dig);
+				release_mmio(ctx->mmio);
+			}
+			IOFree(ctx, sizeof(ModesetCtx));
+		}
 	}
 
-	rdna4edidmodes::DetailedTiming curTiming {};
-	bool woke = false;
-	if (rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &curTiming)) {
-		woke = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver);
-	}
 	if (woke) {
 		__atomic_store_n(&fDpmsOff, false, __ATOMIC_RELEASE);
 		if (fHpdLock) {
@@ -1067,15 +1127,11 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		if (fActiveOutput.found && fActiveOutput.hpd < rdna4hpd::kMaxHpdPins) {
 			rdna4dcn::primaryHpdRecoverAck(fActiveOutput.hpd);
 		}
-		RDNA4LOG("primaryfb: DPMS ON retrain OK (%ux%u@%u.%03uHz, rate=0x%02x, dsc=%u)",
-		         curTiming.width, curTiming.height,
-		         curTiming.refreshMilliHz() / 1000u, curTiming.refreshMilliHz() % 1000u,
-		         fActiveLinkRate, fActiveDscOn ? 1u : 0u);
 		restoreCursorAfterDpms();
 	} else {
-		// Keep fDpmsOff == true so subsequent wake/power retries can retrain; still resume timer VBL below.
-		RDNA4LOG("primaryfb: DPMS ON retrain FAILED (modeId=%d; keeping DPMS off for retry)",
-		         static_cast<int>(fCurrentMode));
+		// Keep fDpmsOff == true so subsequent wake/power retries can recover; still resume timer VBL below.
+		RDNA4LOG("primaryfb: DPMS ON failed (kind=%u modeId=%d; keeping DPMS off for retry)",
+		         static_cast<unsigned>(kind), static_cast<int>(fCurrentMode));
 	}
 	restoreVblAfterDpms();
 

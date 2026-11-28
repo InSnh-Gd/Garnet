@@ -188,9 +188,10 @@ IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
 IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
 	GARNET_AUX_ENTER(kIOReturnNotReady);
 	if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);
-	powerState = (uint32_t)value;                                // RECORDED only: no hardware action in M5 (the monitor B keeps its last image)
-	if (dops && dops->power) (void)dops->power((void *)getProvider(), (uint32_t)value);
-	if (dops && dops->trace) dops->trace(GARNET_DTR_POWER, (uint64_t)value, 0u);
+	powerState = (uint32_t)value;
+	const uint32_t eff = fb_effective_power(powerState, connPower);
+	if (dops && dops->power) (void)dops->power((void *)getProvider(), eff);
+	if (dops && dops->trace) dops->trace(GARNET_DTR_POWER, (uint64_t)eff, (uint64_t)value);
 	return kIOReturnSuccess;
 }
 IOItemCount GarnetFramebuffer::getConnectionCount() {
@@ -208,7 +209,10 @@ IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSe
 IOReturn GarnetFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value) {
 	GARNET_AUX_ENTER(kIOReturnNotReady);
 	if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttributeForConnection(connectIndex, attribute, value);
-	connPower = (uint32_t)value;                                 // display-sleep path of IODisplay: RECORDED only
+	connPower = (uint32_t)value;
+	const uint32_t eff = fb_effective_power(powerState, connPower);
+	if (dops && dops->power) (void)dops->power((void *)getProvider(), eff);
+	if (dops && dops->trace) dops->trace(GARNET_DTR_POWER, (uint64_t)eff, (1ull << 32) | (uint64_t)value);
 	return kIOReturnSuccess;
 }
 

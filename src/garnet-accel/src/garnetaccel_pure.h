@@ -207,8 +207,11 @@ inline FbAttr fb_attr(uint32_t attribute) {
     if (attribute == kFbAttrCursor) { r.rc = kFbRcSuccess; r.hasValue = true; r.value = 0u; }
     return r;
 }
-// setAttribute(kIOPowerAttribute) / setAttributeForConnection(kConnectionPower): record the value and succeed; NO hardware action in M5. Others are super's.
+// setAttribute(kIOPowerAttribute) / setAttributeForConnection(kConnectionPower): combine both power demands fail-safely and forward through dops->power.
 constexpr bool fb_power_attr(uint32_t attribute) { return attribute == kFbAttrPower; }
+constexpr uint32_t fb_effective_power(uint32_t fbPowerState, uint32_t connPower) {
+    return (fbPowerState >= 2u && connPower != 0u) ? 2u : 0u;
+}
 
 // DDC: one connection (index 0); blocks are 1-based (1 = base EDID, 2 = the CTA extension) over the cached 256 bytes; only the EDID block type. Same answers as RDNA4FB's.
 constexpr uint32_t kFbDdcBlock = 128u;
