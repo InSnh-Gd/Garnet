@@ -26,6 +26,8 @@ class GarnetDriver;
 void garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool sleeping);
 void garnet_primary_fb_notify_wake(GarnetDriver *driver);
+void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
+void garnet_primary_fb_disarm_fams2_for_scanout();
 void garnet_primary_fb_block_system_transitions(bool shutdown);
 void garnet_primary_fb_resume_system_transitions();
 bool garnet_primary_fb_transitions_blocked();
@@ -95,6 +97,8 @@ public:
 	void onDriverReady(GarnetDriver *driver);
 	void onSystemSleep(bool sleeping);
 	void onSystemWake(GarnetDriver *driver);
+	void disarmFams2ForSleep(GarnetDriver *driver);
+	void disarmFams2ForScanout();
 	void drainSystemTransitions();
 	void onHardwareVbl(uint32_t otg);
 	void onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
@@ -108,13 +112,15 @@ private:
 	void rebuildModeTable(uint32_t w, uint32_t h, uint32_t rb);
 	bool applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &target,
 	                             bool forceRetrain = false,
-	                             GarnetDriver *knownDriver = nullptr);
+	                             GarnetDriver *knownDriver = nullptr,
+	                             bool deferPostModePolicy = false);
 	bool applyDpmsLocked(bool wantOn, GarnetDriver *knownDriver = nullptr, bool systemWake = false);
 	void updateUclkPolicyLocked(GarnetDriver *driver, const rdna4det::Hw &detHw,
 	                            uint32_t hActive, uint32_t hTotal,
 	                            uint32_t vActive, uint32_t vTotal,
 	                            uint64_t pixelClockHz, bool dscEnabled);
 	void optimizeDet0AndUclkLocked(GarnetDriver *driver);
+	void syncFams2AtomicsLocked();
 	rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const;
 	uint32_t currentDet0BytesLocked() const;
 	void resetFams2AfterWakeLocked();
@@ -188,6 +194,7 @@ private:
 	bool fDet0Expanded { false };
 	uint64_t fModeGeneration { 0u };
 	rdna4fams2rt::RuntimeState fFams2State {};
+	volatile uint32_t fFams2Live { 0u };
 	volatile uint32_t fSubvpActive { 0u };
 	enum class UclkFloor { Unmanaged, Pinned, MayBeLowered };
 	UclkFloor fUclkFloor { UclkFloor::Unmanaged };

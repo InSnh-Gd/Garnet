@@ -6,6 +6,7 @@
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/native_disp.h"
 #include "amd/rdna4_log.h"
 #include "dcn.hpp"
 
@@ -102,14 +103,23 @@ struct DisplayLeaseGuard {
 	GarnetDriver *driver { nullptr };
 	uint64_t      token { 0u };
 	bool          ok { false };
-	DisplayLeaseGuard(GarnetDriver *d, uint64_t ownerId) : driver(d) {
+	DisplayLeaseGuard(GarnetDriver *d, uint64_t ownerId, uint32_t kind, bool allowRide,
+	                  bool allowStopFallback = false) : driver(d) {
 		if (!driver) return;
-		if (driver->displayGateHeldFor(ownerId) || driver->displayGateHeldFor(0u)) {
+		if (allowRide && ((ownerId != 0u && driver->displayGateHeldFor(ownerId)) ||
+		                  driver->displayGateHeldFor(0u))) {
 			ok = true;
 			return;
 		}
+		if (kind == rdna4peer::kLeaseDisplayStop) {
+			ok = driver->displayGateBegin(rdna4peer::kLeaseDisplayStop, 0u, &token);
+			return;
+		}
 		if (ownerId != 0u) {
-			ok = driver->displayGateBegin(rdna4peer::kLeaseLocalDisplay, ownerId, &token);
+			ok = driver->displayGateBegin(kind, ownerId, &token);
+		}
+		if (!ok && allowStopFallback) {
+			ok = driver->displayGateBegin(rdna4peer::kLeaseDisplayStop, 0u, &token);
 		}
 	}
 	~DisplayLeaseGuard() {
@@ -125,8 +135,10 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;
 	}
+	// Phase 1 runs heap allocation and soft-float DML2.1 solve strictly outside IRQ and display leases.
 	if (!params.driver || !params.output.found || params.output.otg >= rdna4det::kNumPipes ||
-	    !params.hw.rdSeg2 || !params.hw.wrSeg2 || ml_at_interrupt_context()) {
+	    !params.hw.rdSeg2 || !params.hw.wrSeg2 || ml_at_interrupt_context() ||
+	    rdna4displaytxn::held_for(0u)) {
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
@@ -167,7 +179,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	bzero(scratch, sizeof(*scratch));
 
 	// Phase 1: Gather validated VFCT board + 7-domain PMFW clock snapshot + run soft-float
-	// DML2.1 solve strictly OUTSIDE rdna4_display_txn and SmuSeq.
+	// DML2.1 solve strictly outside rdna4_display_txn and SmuSeq.
 	scratch->req.asic = asic->id;
 	scratch->req.boardValid = params.driver->validatedAtomBoard(&scratch->req.board);
 	scratch->req.clocksValid = rdna4dcn::dcn_dal_clock_snapshot(&scratch->req.clocks);
@@ -189,8 +201,10 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		return res;
 	}
 
-	// Phase 2: Acquire (or ride) local display lease, program A3 + SubVP + FAMS2 v2.1 atomically.
-	DisplayLeaseGuard lease(params.driver, params.ownerId);
+	// Phase 2: Acquire a fresh local display lease, re-check Metal scanout ownership under
+	// that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
+	DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
+	                        /*allowRide=*/false);
 	if (!lease.ok) {
 		IOFree(scratch, sizeof(HeapScratch));
 		res.outcome = ArmOutcome::kFailedClosed;
@@ -215,6 +229,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
 	ctx.det0Allowed = params.det0Allowed;
 	ctx.disp2Active = disp2Active;
+	ctx.scanoutActive = rdna4dcn::scanActive();
 	ctx.fams2Allowed = params.fams2Allowed;
 	ctx.mallAllowed = params.mallAllowed;
 	ctx.mode = scratch->req.mode;
@@ -230,26 +245,46 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	return res;
 }
 
-void kernel_disarm(RuntimeState &state, GarnetDriver *driver, const rdna4det::Hw &hw,
-                   DisarmReason reason, bool pinUclk) {
+DisarmResult kernel_disarm(RuntimeState &state, GarnetDriver *driver, uint64_t ownerId,
+                           const rdna4det::Hw &hw, DisarmReason reason, bool pinUclk) {
+	DisarmResult out {};
 	if (!state.fams2Armed && !state.subvpArmed && !state.mallTouched) {
 		if (reason == DisarmReason::Underflow) state.underflowLatched = true;
-		return;
+		return out;
 	}
-	KernelOpsCookie cookie { driver, pinUclk };
+
+	// Step 1: Pin UCLK before acquiring any display lease so SmuSeq never nests inside rdna4_display_txn.
+	if (pinUclk) {
+		KernelOpsCookie pinCookie { driver, true };
+		out.uclkPinAttempted = true;
+		out.uclkPinned = ops_pin_uclk_top(&pinCookie);
+	}
+
+	// Step 2 & 3: Hold (or ride) a display lease across CW4 FAMS2 disable and phantom/MALL clears.
+	const bool isStop = (reason == DisarmReason::DriverStop);
+	DisplayLeaseGuard lease(driver, ownerId, rdna4peer::kLeaseLocalDisplay,
+	                        /*allowRide=*/true, /*allowStopFallback=*/isStop);
+
+	KernelOpsCookie cookie { driver, false };
 	RuntimeOps ops {};
-	ops.hw = hw;
+	ops.hw = lease.ok ? hw : rdna4det::Hw {};
 	ops.cookie = &cookie;
 	ops.dalActive = ops_dal_active;
 	ops.dalFaulted = ops_dal_faulted;
 	ops.dalFams2Ver = ops_dal_fams2_ver;
-	ops.submitDmubBatch = ops_submit_dmub_batch;
-	ops.pinUclkTop = ops_pin_uclk_top;
+	ops.submitDmubBatch = lease.ok ? ops_submit_dmub_batch : nullptr;
+	ops.pinUclkTop = nullptr;
 	ops.noteFams2Armed = ops_note_fams2_armed;
 
-	disarm(state, ops, reason, pinUclk);
-	RDNA4LOG("fams2-rt: disarmed (reason=%u underflowLatched=%u)",
-	         static_cast<unsigned>(reason), state.underflowLatched ? 1u : 0u);
+	const DisarmResult inner = disarm(state, ops, reason, /*smuAwake=*/false);
+	out.dmubDisabled = inner.dmubDisabled;
+	out.pipesCleared = inner.pipesCleared;
+	RDNA4LOG("fams2-rt: disarmed (reason=%u lease=%u pin=%u/%u dmub=%u pipes=%u underflowLatched=%u)",
+	         static_cast<unsigned>(reason), lease.ok ? 1u : 0u,
+	         out.uclkPinAttempted ? 1u : 0u, out.uclkPinned ? 1u : 0u,
+	         out.dmubDisabled ? 1u : 0u, out.pipesCleared ? 1u : 0u,
+	         state.underflowLatched ? 1u : 0u);
+	return out;
 }
 
 rdna4pwr::Fams2ModeProof kernel_build_proof(const RuntimeState &state, bool fams2Allowed,

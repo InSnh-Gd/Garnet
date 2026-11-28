@@ -1,4 +1,5 @@
 #include "dcn_internal.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
 
@@ -402,6 +403,9 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 
 uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 	using namespace rdna4scan;
+	// Disarm live FAMS2/SubVP before taking rdna4_display_txn so Metal swapchain flips
+	// never diverge from a phantom HUBP address and lock order stays fDpmsLock -> display_txn.
+	garnet_primary_fb_disarm_fams2_for_scanout();
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return kBusy;
 	if (!gDcn.armed) return kNotReady;

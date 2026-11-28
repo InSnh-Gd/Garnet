@@ -366,13 +366,13 @@ void handoffDalDmub(GarnetDriver *owner) {
 	         rdna4dmub::handoff_stage_name(res.stage));
 }
 
-void dmubHandoffSuspend() {
-	// One-way deactivation across S3 sleep / shutdown / restart:
-	//   1. If FAMS2 is armed, re-pin UCLK to top DPM BEFORE taking gDalDmub.lock (no lock nesting).
-	//   2. Under gDalDmub.lock, submit FAMS2 disable on live CW4 ring, then block new CW4 submits
-	//      and zero the ring before SMU sleep or sleep ACK.
-	// On S3 resume IFWI/VBIOS re-POST resets DMCUB back to REGION4; keeping active=0 prevents
-	// stale CW4 writes while leaving faulted unchanged so VBIOS wake works.
+namespace {
+
+void dmub_handoff_deactivate(uint32_t leaseKind) {
+	// One-way deactivation across S3 sleep, shutdown, or driver stop:
+	//   1. If FAMS2 is armed, pin UCLK outside rdna4_display_txn and gDalDmub.lock.
+	//   2. Acquire rdna4_display_txn(leaseKind) BEFORE gDalDmub.lock so dcn_wreg()
+	//      never drops DMCUB_INBOX1_WPTR, submit FAMS2 disable, then zero the ring.
 	dcn_dal_clear_clock_snapshot();
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) {
@@ -398,8 +398,12 @@ void dmubHandoffSuspend() {
 			(void)amdgpu::smu_pin_uclk_top(*pinDev);
 		}
 	}
+
+	// Lock order: rdna4_display_txn before gDalDmub.lock (matching handoffDalDmub/submit_batch).
+	rdna4_display_txn txn(leaseKind);
 	IOLockLock(lock);
-	if (__atomic_load_n(&gDalDmub.active, __ATOMIC_ACQUIRE) != 0u &&
+	if (txn.ok &&
+	    __atomic_load_n(&gDalDmub.active, __ATOMIC_ACQUIRE) != 0u &&
 	    __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) == 0u &&
 	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) == 0u &&
 	    __atomic_load_n(&gDalDmub.fams2Armed, __ATOMIC_ACQUIRE) != 0u &&
@@ -419,8 +423,14 @@ void dmubHandoffSuspend() {
 	IOLockUnlock(lock);
 }
 
+} // namespace
+
+void dmubHandoffSuspend() {
+	dmub_handoff_deactivate(rdna4peer::kLeaseLocalDisplay);
+}
+
 void dmubHandoffShutdown() {
-	dmubHandoffSuspend();
+	dmub_handoff_deactivate(rdna4peer::kLeaseDisplayStop);
 }
 
 void dcn_dal_dmub_note_fams2_armed(bool armed) {

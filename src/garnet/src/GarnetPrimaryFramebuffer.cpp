@@ -150,6 +150,20 @@ void garnet_primary_fb_notify_wake(GarnetDriver *driver) {
 	fb->release();
 }
 
+void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver) {
+	AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
+	if (!fb) return;
+	fb->disarmFams2ForSleep(driver);
+	fb->release();
+}
+
+void garnet_primary_fb_disarm_fams2_for_scanout() {
+	AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
+	if (!fb) return;
+	fb->disarmFams2ForScanout();
+	fb->release();
+}
+
 void garnet_primary_fb_block_system_transitions(bool shutdown) {
 	if (shutdown) gSystemDisplayShutdown = true;
 	__atomic_store_n(&gSystemDisplayTransitionsBlocked, true, __ATOMIC_RELEASE);
@@ -797,7 +811,8 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 __attribute__((noinline))
 bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &target,
                                                           bool forceRetrain,
-                                                          GarnetDriver *knownDriver) {
+                                                          GarnetDriver *knownDriver,
+                                                          bool deferPostModePolicy) {
 	if (!fPci || !fActiveOutput.found || !fActiveOutput.isDp || !fActiveOutput.auxValid || !fDpcdCaps.valid)
 		return false;
 	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
@@ -855,11 +870,13 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		fActiveLinkRate = fDpcdCaps.curLinkBwSet;
 		fActiveDscOn = ((fDpcdCaps.curDscEnable & 1u) != 0u) ||
 		               (r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
-		configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
-		updateUclkPolicyLocked(driver, detHw,
-		                       target.width, static_cast<uint32_t>(target.hTotal()),
-		                       target.height, static_cast<uint32_t>(target.vTotal()),
-		                       target.pixelClockHz, fActiveDscOn);
+		if (!deferPostModePolicy) {
+			configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
+			updateUclkPolicyLocked(driver, detHw,
+			                       target.width, static_cast<uint32_t>(target.hTotal()),
+			                       target.height, static_cast<uint32_t>(target.vTotal()),
+			                       target.pixelClockHz, fActiveDscOn);
+		}
 		const uint32_t db = fActiveOutput.dig * rdna4modeset::kSeg2DigStride;
 		const uint32_t link = (fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig;
 		const uint32_t be = link * rdna4modeset::kSeg2DigStride;
@@ -1376,6 +1393,14 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 	}
 }
 
+void AMDGarnetPrimaryFramebuffer::syncFams2AtomicsLocked() {
+	const uint32_t live = (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) ? 1u : 0u;
+	__atomic_store_n(&fFams2Live, live, __ATOMIC_RELEASE);
+	// Sequentially consistent publish paired with checkSubvpCursorEligibility() closes the
+	// cursor-eligibility TOCTOU window alongside the post-arm fCursorLock re-check.
+	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_SEQ_CST);
+}
+
 rdna4pwr::Fams2ModeProof AMDGarnetPrimaryFramebuffer::currentFams2ProofLocked() const {
 	return rdna4fams2rt::kernel_build_proof(fFams2State, fFams2Allowed, fModeGeneration, fUclkUnpinTripped);
 }
@@ -1391,7 +1416,7 @@ void AMDGarnetPrimaryFramebuffer::resetFams2AfterWakeLocked() {
 	const bool tripped = fFams2State.underflowLatched;
 	fFams2State = {};
 	fFams2State.underflowLatched = tripped;
-	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_RELEASE);
+	syncFams2AtomicsLocked();
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
@@ -1404,18 +1429,52 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 	}
 	GarnetDriver *d = driver ? driver : retain_driver();
 	const bool ownDriver = (driver == nullptr && d != nullptr);
+	const uint64_t ownerId = getRegistryEntryID();
+	rdna4fams2rt::DisarmResult dr {};
 	if (existingHw) {
-		rdna4fams2rt::kernel_disarm(fFams2State, d, *existingHw, reason, pinUclk);
+		dr = rdna4fams2rt::kernel_disarm(fFams2State, d, ownerId, *existingHw, reason, pinUclk);
 	} else {
 		MmioAccess mmio {};
 		const bool mapped = (fPci && d) && acquire_mmio(fPci, d, &mmio);
 		const rdna4det::Hw hw = mapped ? rdna4det::Hw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us }
 		                               : rdna4det::Hw {};
-		rdna4fams2rt::kernel_disarm(fFams2State, d, hw, reason, pinUclk);
+		dr = rdna4fams2rt::kernel_disarm(fFams2State, d, ownerId, hw, reason, pinUclk);
 		if (mapped) release_mmio(mmio);
 	}
-	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_RELEASE);
+	if (pinUclk) {
+		if (dr.uclkPinned) fUclkFloor = UclkFloor::Pinned;
+		else if (fUclkFloor == UclkFloor::MayBeLowered) fUclkUnpinTripped = true;
+	}
+	syncFams2AtomicsLocked();
 	if (ownDriver) d->release();
+}
+
+void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
+	if (__atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) == 0u) return;
+	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	IOLockLock(fDpmsLock);
+	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
+		++fUclkWatchGeneration;
+		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
+		                    (driver && pinUclkForModesetLocked(driver));
+		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::SleepOrShutdown, /*pinUclk=*/!pinned);
+	}
+	IOLockUnlock(fDpmsLock);
+}
+
+void AMDGarnetPrimaryFramebuffer::disarmFams2ForScanout() {
+	if (__atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) == 0u) return;
+	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	IOLockLock(fDpmsLock);
+	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
+		++fUclkWatchGeneration;
+		GarnetDriver *driver = retain_driver();
+		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
+		                    (driver && pinUclkForModesetLocked(driver));
+		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::ScanoutAcquire, /*pinUclk=*/!pinned);
+		if (driver) driver->release();
+	}
+	IOLockUnlock(fDpmsLock);
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForSystemTransitionLocked() {
@@ -1452,6 +1511,27 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	++fModeGeneration;
 	if (fModeGeneration == 0u) fModeGeneration = 1u;
 
+	uint32_t pitchPixels = 0u;
+	if (fActiveOutput.found && fActiveOutput.otg < rdna4det::kNumPipes && detHw.rdSeg2) {
+		const uint32_t rawPitch = detHw.rdSeg2(
+		    detHw.cookie,
+		    rdna4fams2rt::kSeg2HubpReq0SurfPitch + fActiveOutput.otg * rdna4det::kSeg2HubpStride);
+		if (rawPitch != 0u && rawPitch != UINT32_MAX) {
+			const uint32_t hwPitch = (rawPitch & 0x3fffu) + 1u;
+			if (hwPitch >= timing.width && (hwPitch % 32u) == 0u) pitchPixels = hwPitch;
+		}
+	}
+	if (pitchPixels == 0u) {
+		rdna4fbprimary::PixelSpec px {};
+		if (!overrideTiming &&
+		    rdna4fbprimary::pixelSpecForMode(fModeTable, fCurrentMode, fCurrentDepth, true, &px) &&
+		    px.bytesPerRow >= timing.width * 4u) {
+			pitchPixels = px.bytesPerRow / 4u;
+		} else if (timing.width > 0u) {
+			pitchPixels = ((timing.width * 4u + 255u) & ~255u) / 4u;
+		}
+	}
+
 	rdna4fams2rt::KernelArmParams params {};
 	params.driver = driver;
 	params.hw = detHw;
@@ -1460,7 +1540,7 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	params.output = fActiveOutput;
 	params.dpcd = fDpcdCaps;
 	params.timing = timing;
-	params.pitchPixels = fModeTable.consoleRowBytes / 4u;
+	params.pitchPixels = pitchPixels;
 	params.activeLinkRate = fActiveLinkRate;
 	params.dscEnabled = dscEnabled;
 	params.det0Allowed = fDet0Allowed;
@@ -1469,7 +1549,18 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	params.cursor = cursorSnap;
 
 	const rdna4fams2rt::ArmResult arm = rdna4fams2rt::kernel_configure_mode(fFams2State, params);
-	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_RELEASE);
+	syncFams2AtomicsLocked();
+	if (fFams2State.subvpArmed && fCursorLock) {
+		IOLockLock(fCursorLock);
+		const bool curVis = fCursorVisible && !fCursorDpmsSuspended && fCursorHwAvailable;
+		const uint32_t curW = fCursorW;
+		const uint32_t curH = fCursorH;
+		IOLockUnlock(fCursorLock);
+		if (!rdna4cursor::mall_cursor_subvp_eligible(curVis, curW, curH)) {
+			disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::CursorIneligible, /*pinUclk=*/false);
+			RDNA4LOG("primaryfb: SubVP disarmed after concurrent cursor update (%ux%u)", curW, curH);
+		}
+	}
 	if (arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only ||
 	    arm.outcome == rdna4fams2rt::ArmOutcome::kFams2Armed ||
 	    arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed) {
@@ -1494,7 +1585,7 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 void AMDGarnetPrimaryFramebuffer::checkSubvpCursorEligibility(GarnetDriver *driver,
                                                               bool visible,
                                                               uint32_t w, uint32_t h) {
-	if (__atomic_load_n(&fSubvpActive, __ATOMIC_ACQUIRE) == 0u) return;
+	if (__atomic_load_n(&fSubvpActive, __ATOMIC_SEQ_CST) == 0u) return;
 	if (rdna4cursor::mall_cursor_subvp_eligible(visible, w, h)) return;
 	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	IOLockLock(fDpmsLock);
@@ -1636,7 +1727,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	fDet0Expanded = false;
 	fModeGeneration = 0u;
 	fFams2State = {};
-	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&fFams2Live, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_SEQ_CST);
 	fUclkFloor = UclkFloor::Unmanaged;
 	fUclkUnpinTripped = false;
 	{
@@ -2377,6 +2469,12 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 		RetryDisplayTxn &operator=(const RetryDisplayTxn &) = delete;
 	};
 
+	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
+		++fUclkWatchGeneration;
+		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
+		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
+	}
+
 	bool recovered = false;
 	uint32_t fifoAfter = 0xffffffffu;
 	{
@@ -2396,7 +2494,9 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 				release_mmio(mDpcd);
 			}
 
-			recovered = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver);
+			// Defer DML2.1 solve + FAMS2/UCLK policy until RetryDisplayTxn releases.
+			recovered = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver,
+			                                    /*deferPostModePolicy=*/true);
 
 			// Verify DIG_FIFO_CTRL0 error bit is clear and PIXEL_PER_CYCLE matches mode; explicitly reset if needed.
 			MmioAccess mPost {};
@@ -2423,6 +2523,9 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 				release_mmio(mPost);
 			}
 		}
+	}
+	if (recovered) {
+		optimizeDet0AndUclkLocked(driver);
 	}
 
 	// Step 3: Re-program HW cursor, re-arm hardware VBL IRQ, and clear any latched HPD ACK outside txn.

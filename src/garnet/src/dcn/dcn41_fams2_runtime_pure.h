@@ -24,6 +24,40 @@ constexpr uint32_t kNoPipe = 0xffffffffu;
 constexpr uint32_t kOtgDisablePollIters = 1500u;
 constexpr uint32_t kOtgClockPollIters   = 100u;
 
+// HUBP/HUBPREQ/HUBPRET instance-0 DMU seg2 offsets (stride 0x00dc; all pipes 0..3 fall
+// inside dcn41_allow_ranges.h [0x392f..0x3de1]).
+constexpr uint32_t kSeg2Hubp0SurfConfig      = 0x05e5u; // HUBP0_DCSURF_SURFACE_CONFIG
+constexpr uint32_t kSeg2Hubp0AddrConfig      = 0x05e6u; // HUBP0_DCSURF_ADDR_CONFIG
+constexpr uint32_t kSeg2Hubp0TilingConfig    = 0x05e7u; // HUBP0_DCSURF_TILING_CONFIG
+constexpr uint32_t kSeg2Hubp0PriVpStart      = 0x05e9u; // HUBP0_DCSURF_PRI_VIEWPORT_START
+constexpr uint32_t kSeg2Hubp0PriVpDim        = 0x05ebu; // HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION
+constexpr uint32_t kSeg2Hubp0SecVpDim        = 0x05efu; // HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION
+constexpr uint32_t kSeg2Hubp0ReqSizeCfg      = 0x05f2u; // HUBP0_DCHUBP_REQ_SIZE_CONFIG
+constexpr uint32_t kSeg2Hubp0ClkCntl         = 0x05f5u; // HUBP0_HUBP_CLK_CNTL
+constexpr uint32_t kSeg2HubpReq0SurfPitch    = 0x0607u; // HUBPREQ0_DCSURF_SURFACE_PITCH
+constexpr uint32_t kSeg2HubpReq0Vmid         = 0x0609u; // HUBPREQ0_VMID_SETTINGS_0
+constexpr uint32_t kSeg2HubpReq0PriAddrLo    = 0x060au; // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS
+constexpr uint32_t kSeg2HubpReq0PriAddrHi    = 0x060bu; // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH
+constexpr uint32_t kSeg2HubpReq0SurfCtrl     = 0x0612u; // HUBPREQ0_DCSURF_SURFACE_CONTROL
+constexpr uint32_t kSeg2HubpReq0FlipCtrl     = 0x0613u; // HUBPREQ0_DCSURF_FLIP_CONTROL
+constexpr uint32_t kSeg2HubpReq0ExpMode      = 0x0620u; // HUBPREQ0_DCN_EXPANSION_MODE
+constexpr uint32_t kSeg2HubpReq0GlobalTtu    = 0x0622u; // HUBPREQ0_DCN_GLOBAL_TTU_CNTL
+constexpr uint32_t kSeg2HubpReq0Prefetch     = 0x063fu; // HUBPREQ0_PREFETCH_SETTINGS
+constexpr uint32_t kSeg2HubpReq0PrefetchC    = 0x0640u; // HUBPREQ0_PREFETCH_SETTINGS_C
+constexpr uint32_t kSeg2HubpReq0Vblank0      = 0x0641u; // HUBPREQ0_VBLANK_PARAMETERS_0
+constexpr uint32_t kSeg2HubpReq0Vblank3      = 0x0644u; // HUBPREQ0_VBLANK_PARAMETERS_3
+constexpr uint32_t kSeg2HubpReq0Nom0         = 0x0649u; // HUBPREQ0_NOM_PARAMETERS_0
+constexpr uint32_t kSeg2HubpReq0Nom4         = 0x064du; // HUBPREQ0_NOM_PARAMETERS_4
+constexpr uint32_t kSeg2HubpReq0Nom5         = 0x064eu; // HUBPREQ0_NOM_PARAMETERS_5
+constexpr uint32_t kSeg2HubpReq0DrqLimit     = 0x0655u; // HUBPREQ0_DST_Y_DELTA_DRQ_LIMIT
+constexpr uint32_t kSeg2HubpRet0Control      = 0x066du; // HUBPRET0_HUBPRET_CONTROL
+
+constexpr uint32_t kHubpClkEnableBit = 0x00000001u;
+constexpr uint32_t kSurfCtrlDisallowedMask =
+	DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_TMZ_MASK |
+	DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK |
+	DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__SECONDARY_SURFACE_DCC_EN_MASK;
+
 // HUBP*_DCHUBP_MALL_CONFIG fields owned by MALL/SubVP (dcn401_hubp.c / dcn32_hwseq.c).
 constexpr uint32_t kMallOwnedFieldsMask =
 	DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL_MASK |
@@ -303,12 +337,104 @@ inline void disarm_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe,
 		}
 		(void)zero_hubp_subvp_regs(hw, phantomPipe);
 		(void)write_hubp_mall_fields(hw, phantomPipe, 0u);
+		const uint32_t phHb = phantomPipe * rdna4det::kSeg2HubpStride;
+		(void)hw.wrSeg2(hw.cookie, kSeg2HubpReq0PriAddrLo + phHb, 0u);
+		(void)hw.wrSeg2(hw.cookie, kSeg2HubpReq0PriAddrHi + phHb, 0u);
+		const uint32_t phClk = hw.rdSeg2(hw.cookie, kSeg2Hubp0ClkCntl + phHb);
+		if (phClk != UINT32_MAX && (phClk & kHubpClkEnableBit) != 0u) {
+			(void)hw.wrSeg2(hw.cookie, kSeg2Hubp0ClkCntl + phHb, phClk & ~kHubpClkEnableBit);
+		}
 	}
 	if (mainPipe < rdna4det::kNumPipes) {
 		(void)zero_hubp_subvp_regs(hw, mainPipe);
 		(void)write_hubp_mall_fields(hw, mainPipe, 0u);
 	}
 	(void)clear_arb_mall_ss(hw);
+}
+
+// Mirror live main HUBP plane/surface/VMID/DLG/RQ state onto the blanked phantom HUBP,
+// adjusting vertical viewport and DLG VBLANK end for phantomVertical. Fails closed before
+// touching phantom registers if the main surface is absent, TMZ, DCC, or tiled.
+inline bool mirror_main_hubp_to_phantom(const rdna4det::Hw &hw, uint32_t mainPipe,
+                                        uint32_t phantomPipe, uint32_t minWidth,
+                                        uint32_t phantomVActive, uint32_t phantomVBlankEnd) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || mainPipe >= rdna4det::kNumPipes ||
+	    phantomPipe >= rdna4det::kNumPipes || mainPipe == phantomPipe ||
+	    phantomVActive == 0u || phantomVActive > 0xffffu || phantomVBlankEnd > 0x7fffu) {
+		return false;
+	}
+	const uint32_t mh = mainPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t ph = phantomPipe * rdna4det::kSeg2HubpStride;
+
+	const uint32_t addrLo   = hw.rdSeg2(hw.cookie, kSeg2HubpReq0PriAddrLo + mh);
+	const uint32_t addrHi   = hw.rdSeg2(hw.cookie, kSeg2HubpReq0PriAddrHi + mh);
+	const uint32_t surfCtrl = hw.rdSeg2(hw.cookie, kSeg2HubpReq0SurfCtrl + mh);
+	const uint32_t tiling   = hw.rdSeg2(hw.cookie, kSeg2Hubp0TilingConfig + mh);
+	const uint32_t pitch    = hw.rdSeg2(hw.cookie, kSeg2HubpReq0SurfPitch + mh);
+	const uint32_t vpDim    = hw.rdSeg2(hw.cookie, kSeg2Hubp0PriVpDim + mh);
+	const uint32_t vmid     = hw.rdSeg2(hw.cookie, kSeg2HubpReq0Vmid + mh);
+	const uint32_t blank0   = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank0 + mh);
+
+	if (addrLo == UINT32_MAX || addrHi == UINT32_MAX ||
+	    (addrLo == 0u && (addrHi & 0xffffu) == 0u)) {
+		return false;
+	}
+	if (surfCtrl == UINT32_MAX || (surfCtrl & kSurfCtrlDisallowedMask) != 0u) return false;
+	if (tiling == UINT32_MAX || (tiling & DCN41_HUBP_DCSURF_TILING_CONFIG__SW_MODE_MASK) != 0u) return false;
+	if (pitch == UINT32_MAX || ((pitch & 0x3fffu) + 1u) < minWidth) return false;
+	const uint32_t vpWidth = vpDim & 0xffffu;
+	const uint32_t vpHeight = (vpDim >> 16) & 0xffffu;
+	if (vpDim == UINT32_MAX || vpWidth == 0u || vpHeight == 0u) return false;
+	if (vmid == UINT32_MAX || blank0 == UINT32_MAX) return false;
+
+	const uint32_t phClkCur = hw.rdSeg2(hw.cookie, kSeg2Hubp0ClkCntl + ph);
+	if (phClkCur == UINT32_MAX ||
+	    !hw.wrSeg2(hw.cookie, kSeg2Hubp0ClkCntl + ph, phClkCur | kHubpClkEnableBit)) {
+		return false;
+	}
+
+	static constexpr uint32_t kVerbatimOffsets[] = {
+		kSeg2Hubp0SurfConfig,
+		kSeg2Hubp0AddrConfig,
+		kSeg2Hubp0TilingConfig,
+		kSeg2Hubp0PriVpStart,
+		kSeg2Hubp0ReqSizeCfg,
+		kSeg2HubpReq0SurfPitch,
+		kSeg2HubpReq0Vmid,
+		kSeg2HubpReq0SurfCtrl,
+		kSeg2HubpReq0ExpMode,
+		kSeg2HubpReq0GlobalTtu,
+		rdna4modeset::kSeg2HubpReq0Blank1,
+		rdna4modeset::kSeg2HubpReq0DstDim,
+		rdna4modeset::kSeg2HubpReq0AfterSc,
+		kSeg2HubpReq0Prefetch,
+		kSeg2HubpReq0PrefetchC,
+		kSeg2HubpReq0Vblank0,
+		rdna4modeset::kSeg2HubpReq0Vblank1,
+		kSeg2HubpReq0Vblank3,
+		kSeg2HubpReq0Nom0,
+		rdna4modeset::kSeg2HubpReq0Nom1,
+		kSeg2HubpReq0Nom4,
+		kSeg2HubpReq0Nom5,
+		rdna4modeset::kSeg2HubpReq0PerLineP,
+		rdna4modeset::kSeg2HubpReq0PerLine,
+		rdna4modeset::kSeg2HubpReq0RefToPix,
+		kSeg2HubpReq0DrqLimit,
+		kSeg2HubpRet0Control,
+	};
+	for (uint32_t off : kVerbatimOffsets) {
+		const uint32_t val = hw.rdSeg2(hw.cookie, off + mh);
+		if (val == UINT32_MAX || !hw.wrSeg2(hw.cookie, off + ph, val)) return false;
+	}
+
+	const uint32_t phVpDim = ((phantomVActive & 0xffffu) << 16) | vpWidth;
+	const uint32_t phBlank0 = ((phantomVBlankEnd & 0x7fffu) << 16) | (blank0 & 0x1fffu);
+	return hw.wrSeg2(hw.cookie, kSeg2Hubp0PriVpDim + ph, phVpDim) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0SecVpDim + ph, phVpDim) &&
+	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank0 + ph, phBlank0) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0FlipCtrl + ph, 0u) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0PriAddrHi + ph, addrHi) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0PriAddrLo + ph, addrLo);
 }
 
 // Program phantom OTG timing, phantom HUBP TTU/CNTL, DCHUBBUB_ARB_MALL_CNTL,
@@ -341,10 +467,16 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 	if (vBlankEnd == 0u || hBlankStart > mode.hTotal || vBlankStart > pv.total) return false;
 	const uint32_t pvSync = (mode.vSync >= 1u && mode.vSync <= vBlankEnd) ? mode.vSync : 1u;
 
-	// 1. Keep Static Screen CAB disabled (GLOBAL_USE_MALL_FOR_SS = 0).
+	// 1. Mirror validated live main HUBP plane/surface/VMID/DLG/RQ state onto phantom HUBP
+	//    before touching phantom OTG or MALL config so invalid surfaces fail closed cleanly.
+	if (!mirror_main_hubp_to_phantom(hw, mainPipe, phantomPipe, mode.hActive, pv.active, vBlankEnd)) {
+		return false;
+	}
+
+	// 2. Keep Static Screen CAB disabled (GLOBAL_USE_MALL_FOR_SS = 0).
 	if (!clear_arb_mall_ss(hw)) return false;
 
-	// 2. Verify phantom OTG is completely off, enable its OTG clock for register access,
+	// 3. Verify phantom OTG is completely off, enable its OTG clock for register access,
 	//    and program phantom vertical + main horizontal timing (leaving OTG_MASTER_EN = 0).
 	const uint32_t ob = phantomPipe * rdna4modeset::kSeg2OtgStride;
 	const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
@@ -509,6 +641,7 @@ struct ArmContext {
 	uint32_t softwareOccupiedPipeMask { 0u };
 	bool     det0Allowed { true };
 	bool     disp2Active { false };
+	bool     scanoutActive { false };
 	bool     fams2Allowed { true };
 	bool     mallAllowed { true };
 	PrimaryModeInput mode {};
@@ -529,6 +662,14 @@ enum class DisarmReason : uint8_t {
 	DriverStop,
 	Underflow,
 	CursorIneligible,
+	ScanoutAcquire,
+};
+
+struct DisarmResult {
+	bool uclkPinAttempted { false };
+	bool uclkPinned { false };
+	bool dmubDisabled { false };
+	bool pipesCleared { false };
 };
 
 struct RuntimeState {
@@ -575,23 +716,26 @@ struct ArmResult {
 //   1. Re-pin UCLK to top DPM (when SMU is awake).
 //   2. Submit FAMS2 disable (ring subtype 4) if DAL DMUB is still active (never when faulted/suspended).
 //   3. Disarm phantom OTG/HUBP and clear DCHUBBUB_ARB_MALL_CNTL, HUBP*_DCHUBP_MALL_CONFIG, SUB_VP0..2.
-//   4. Clear live armed state and latch sticky underflowLatched on OPTC0 underflow.
-inline void disarm(RuntimeState &state, const RuntimeOps &ops, DisarmReason reason, bool smuAwake) {
+//   4. Clear live armed state and latch sticky underflowLatched on OPTC underflow.
+inline DisarmResult disarm(RuntimeState &state, const RuntimeOps &ops, DisarmReason reason, bool smuAwake) {
+	DisarmResult out {};
 	if (smuAwake && ops.pinUclkTop) {
-		(void)ops.pinUclkTop(ops.cookie);
+		out.uclkPinAttempted = true;
+		out.uclkPinned = ops.pinUclkTop(ops.cookie);
 	}
 	const bool dmubUsable = ops.dalActive && ops.dalActive(ops.cookie) &&
 	                        (!ops.dalFaulted || !ops.dalFaulted(ops.cookie)) &&
 	                        ops.submitDmubBatch != nullptr;
 	if (state.fams2Armed && dmubUsable) {
 		const dcn41_dmub_cmd disableCmd = rdna4fams2::build_disable_config();
-		(void)ops.submitDmubBatch(ops.cookie, &disableCmd, 1u);
+		out.dmubDisabled = ops.submitDmubBatch(ops.cookie, &disableCmd, 1u);
 	}
 	if (ops.noteFams2Armed) {
 		ops.noteFams2Armed(ops.cookie, false);
 	}
 	if (state.subvpArmed || state.mallTouched) {
 		disarm_subvp_pipes(ops.hw, state.mainPipe, state.phantomPipe, state.subvpArmed);
+		out.pipesCleared = ops.hw.rdSeg2 != nullptr && ops.hw.wrSeg2 != nullptr;
 	}
 	state.fams2Armed = false;
 	state.subvpArmed = false;
@@ -604,6 +748,7 @@ inline void disarm(RuntimeState &state, const RuntimeOps &ops, DisarmReason reas
 	if (reason == DisarmReason::Underflow) {
 		state.underflowLatched = true;
 	}
+	return out;
 }
 
 inline bool verify_fams21_ring_commands(const dcn41_dmub_cmd *cmds, uint32_t count) {
@@ -662,7 +807,7 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	uint32_t phantomPipe = kNoPipe;
 	uint32_t enabledPipes = read_enabled_pipes_mask(ops.hw);
 	bool subvpAdmitted = false;
-	if (needSubvp) {
+	if (needSubvp && !ctx.scanoutActive) {
 		const uint64_t needMallBytes = static_cast<uint64_t>(stream.svpMallBytes) + plan.cursorMallBytes;
 		const bool mallFits = ctx.mallAllowed && plan.mallBudgetBytes > 0u &&
 		                      needMallBytes <= plan.mallBudgetBytes &&

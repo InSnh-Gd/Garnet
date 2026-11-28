@@ -39,12 +39,12 @@ struct KernelArmParams {
 ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &params);
 
 // Exact 4-step disarm/circuit-breaker sequence:
-//   1. Re-pin UCLK to top DPM when smuAwake && driver ready (optional when caller already pinned).
-//   2. Submit FAMS2 disable (ring subtype 4) when DAL DMUB is still active.
-//   3. Disarm phantom OTG/HUBP and clear MALL/SubVP registers.
+//   1. Re-pin UCLK to top DPM outside rdna4_display_txn when pinUclk is true.
+//   2. Acquire (or ride) a display lease and submit FAMS2 disable (ring subtype 4) when DAL DMUB is active.
+//   3. Disarm phantom OTG/HUBP and clear MALL/SubVP registers under that lease.
 //   4. Latch sticky underflow flag on DisarmReason::Underflow.
-void kernel_disarm(RuntimeState &state, GarnetDriver *driver, const rdna4det::Hw &hw,
-                   DisarmReason reason, bool pinUclk);
+DisarmResult kernel_disarm(RuntimeState &state, GarnetDriver *driver, uint64_t ownerId,
+                           const rdna4det::Hw &hw, DisarmReason reason, bool pinUclk);
 
 // Build generation-bound Fams2ModeProof from live DAL DMUB status and RuntimeState.
 rdna4pwr::Fams2ModeProof kernel_build_proof(const RuntimeState &state, bool fams2Allowed,

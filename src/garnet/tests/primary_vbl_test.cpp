@@ -382,6 +382,9 @@ static IOReturn acknowledgeSleepWakeNotification(void *argument) {
 }
 
 static void garnet_primary_fb_notify_sleep(GarnetDriver *, bool) {}
+static unsigned disarmForSleepCalls = 0;
+static bool disarmForSleepOrderOk = false;
+static void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *);
 namespace rdna4dcn {
 static unsigned dmubSuspendCalls = 0;
 static bool dmubSuspendedBeforeSmu = false;
@@ -392,6 +395,14 @@ static void dmubHandoffSuspend() {
 }
 
 #include "primary_vbl_actual.inc"
+
+static void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *) {
+	++disarmForSleepCalls;
+	disarmForSleepOrderOk = system_display_transitions_blocked() &&
+	                        rdna4dcn::dmubSuspendCalls == 0u &&
+	                        gBringup.smu.postWake &&
+	                        (!wakeTransition || wakeTransition->systemAck == 0u);
+}
 
 namespace {
 int checks = 0;
@@ -611,6 +622,8 @@ static void wakeSleepAcknowledgement() {
 			state.changed.notify_all();
 		};
 		const unsigned secDrainsBefore = secondaryDrainCalls;
+		disarmForSleepCalls = 0;
+		disarmForSleepOrderOk = false;
 		rdna4dcn::dmubSuspendCalls = 0;
 		rdna4dcn::dmubSuspendedBeforeSmu = false;
 		std::thread sleep([&] {
@@ -624,6 +637,8 @@ static void wakeSleepAcknowledgement() {
 		expect(driver.bringup.smu.wakePins == 1 && transition.readAux < transition.systemAck &&
 		       secondaryDrainCalls == secDrainsBefore + 1u,
 		       "sleep/shutdown ACK drains secondary DPMS and follows an already-admitted wake's AUX read");
+		expect(disarmForSleepCalls == 1 && disarmForSleepOrderOk,
+		       "sleep/shutdown blocks transitions and disarms primary FAMS2/SubVP before DMUB suspend and SMU event");
 		expect(rdna4dcn::dmubSuspendCalls == 1 && rdna4dcn::dmubSuspendedBeforeSmu,
 		       "DAL DMUB CW4 ring suspends and drains before SMU sleep/shutdown event and ACK");
 		fb.dpmsLock.beforeLock = nullptr;

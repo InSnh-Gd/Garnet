@@ -1639,6 +1639,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t *outInstalled,
 
 void GarnetDriver::stop(IOService *provider) {
 	garnet_webkit::uninstall();
+	garnet_primary_fb_disarm_fams2_for_sleep(this);
 	publishDisplayPeer(rdna4peer::kStateStopping);
 	rdna4fbname::restore_on_unload();
 	rdna4dcn::primaryVblShutdown();
@@ -1775,9 +1776,10 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		tag = "woken";
 	} else {
 		if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
+			garnet_primary_fb_disarm_fams2_for_sleep(self);
 			rdna4dcn::dmubHandoffSuspend();
 			IOLockLock(self->sleepLock);
-			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 			(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
 			IOLockUnlock(self->sleepLock);
 			garnet_primary_fb_drain_system_transitions();
@@ -1786,12 +1788,11 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		return kIOReturnSuccess;
 	}
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
+		garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
+		garnet_primary_fb_disarm_fams2_for_sleep(self);
 		rdna4dcn::dmubHandoffSuspend();
 	}
 	IOLockLock(self->sleepLock);
-	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
-		garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
-	}
 	const kern_return_t powerResult = amdgpu::gfx_off_power_event(self->dev, gBringup.smu, powerEvent);
 	const rdna4sleep::Actions act = self->sleepState.on_message(msg);
 	const bool recoverDisplay = act.recoverDisplayPads && amdgpu::smu_display_wake_pin_allowed(gBringup.smu);
