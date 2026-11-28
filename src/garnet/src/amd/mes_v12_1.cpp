@@ -206,10 +206,11 @@ mes_alloc_storage(DeviceContext &dev, GMCContext &gmc, MESInstance &inst,
     inst.ring_rptr_gpu_addr = inst.wb_bus + 0x00;
     inst.ring_wptr_gpu_addr = inst.wb_bus + 0x40;
     inst.ring_size_dwords   = kMES_RING_SIZE / 4;
-    // Doorbell index: Sched pipe uses mes_ring0 (0x00B), KIQ pipe uses mes_ring1 (0x00C).
-    inst.doorbell_index = (pipe == MESPipe::KIQ)
-                              ? dev.doorbell.index.mes_ring1
-                              : dev.doorbell.index.mes_ring0;
+    // Upstream mes_v12_0.c:1900-1902: DoorbellIndex stores 64-bit QWORD slots;
+    // shift left by 1 for even BAR2 DWORD indices (0x16 / 0x18 -> bytes 0x58 / 0x60).
+    inst.doorbell_index = ((pipe == MESPipe::KIQ)
+                               ? dev.doorbell.index.mes_ring1
+                               : dev.doorbell.index.mes_ring0) << 1;
 
     inst.inited = true;
     MES_LOG("storage[pipe %u]: EOP %#llx, MQD %#llx, ring %#llx, cmd %#llx",
@@ -870,8 +871,8 @@ mes_kick_doorbell(const DeviceContext &dev, const MESInstance &inst)
     // Update WPTR poll shadow (+0x40) before kicking doorbell so CPC sees current wptr.
     *reinterpret_cast<volatile uint64_t *>(wb_bytes + 0x40) = static_cast<uint64_t>(v);
     sysmem_wmb();
-    // Keep 32-bit doorbell write: mes_ring0 (0x00B) and mes_ring1 (0x00C) are 4 bytes apart.
-    WDOORBELL32(dev, offs, v);
+    // Upstream mes_v12_0.c:60: 64-bit doorbell write on 8-byte-aligned slot (0x58 / 0x60).
+    WDOORBELL64(dev, offs, static_cast<uint64_t>(v));
     MES_LOG("kick_doorbell: BAR2+%#llx <= %#x (sw_wptr %u dw)",
             (unsigned long long)offs, v, *sw_wptr);
     return kIOReturnSuccess;

@@ -1,4 +1,4 @@
-// Host ASan+UBSan regression test for rdna4gfxoff::GuardState, 100 ms delayed-idle
+// Host ASan+UBSan regression test for rdna4gfxoff::GuardState, 1000 ms delayed-idle
 // AllowGfxOff hysteresis, SDMA7 zero-MMIO doorbell policy, and production guard pinning.
 #include <cstdio>
 #include <cstdint>
@@ -27,7 +27,7 @@ static std::string slurp(const std::string &path) {
 
 static void test_boot_policy() {
     using namespace rdna4gfxoff;
-    check(kGfxOffIdleDelayMs == 100u, "idle hysteresis default is 100 ms");
+    check(kGfxOffIdleDelayMs == 1000u, "idle hysteresis default is 1000 ms");
     check(!gfxoff_hw_opt_in(false, 0u), "absent boot-arg keeps GFXOFF opt-in off");
     check(!gfxoff_hw_opt_in(true, 0u), "garnet-gfxoff=0 disables opt-in");
     check(gfxoff_hw_opt_in(true, 1u), "garnet-gfxoff=1 opts in");
@@ -61,19 +61,19 @@ static void test_hysteresis_and_coalescing() {
     check(g.request(true, true) == Action::None && g.disallow_count == 1u, "nested release 2->1");
     check(g.disallow_ops == 0u && g.allow_ops == 0u, "no SMU ops on nested transitions");
 
-    // 1 -> 0 schedules 100 ms delayed AllowGfxOff instead of synchronous SendAllow
+    // 1 -> 0 schedules 1000 ms delayed AllowGfxOff instead of synchronous SendAllow
     a = g.request(true, true);
     check(a == Action::ScheduleAllow && g.pending_allow && g.idle_timer_arms == 1u,
           "1->0 with hysteresis schedules deferred AllowGfxOff");
     check(g.hw_disallowed && g.allow_ops == 0u, "GC remains disallowed while timer pending");
 
-    // Rapid re-acquire before 100 ms cancels pending timer with zero SMU traffic
+    // Rapid re-acquire before 1000 ms cancels pending timer with zero SMU traffic
     a = g.request(false, true);
     check(a == Action::None && !g.pending_allow && g.disallow_count == 1u && g.idle_timer_cancels == 1u,
-          "re-acquire during 100 ms window cancels deferred allow with zero SMU traffic");
+          "re-acquire during 1000 ms window cancels deferred allow with zero SMU traffic");
     check(g.disallow_ops == 0u, "zero DisallowGfxOff sent during coalesced burst");
 
-    // Release again, then let 100 ms timer fire
+    // Release again, then let delayed timer fire
     a = g.request(true, true);
     check(a == Action::ScheduleAllow && g.pending_allow, "second 1->0 schedules timer");
     g.allow_deadline = 250u;
@@ -82,7 +82,7 @@ static void test_hysteresis_and_coalescing() {
     a = g.on_idle_timer(true, 250u);
     check(a == Action::SendAllow && !g.pending_allow, "idle timer triggers SendAllow");
     g.commit(a, true);
-    check(!g.hw_disallowed && g.allow_ops == 1u, "AllowGfxOff committed after 100 ms idle");
+    check(!g.hw_disallowed && g.allow_ops == 1u, "AllowGfxOff committed after idle delay");
 
     // Stale timer firing while re-acquired or faulted is ignored safely
     a = g.request(false, true);

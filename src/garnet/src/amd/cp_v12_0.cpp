@@ -2129,18 +2129,17 @@ cp_set_doorbell_range(const DeviceContext &dev, const CPContext &cp,
 {
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
 
-    // gfx_v12_0.c:2957-2960 — GFX ring window. Upstream encodes the
-    // doorbell index as `(idx * 2) << 2` (GFX12 8-byte doorbell
-    // stride × shift-into-DOORBELL_RANGE_LOWER field). Total
-    // multiplier: × 8 (byte offset). Same formula for the MEC.
+    // gfx_v12_0.c:3003-3006 — GFX ring window. Upstream encodes the
+    // 64-bit QWORD doorbell slot index as `(qword_idx * 2) << 2` (byte offset).
+    // cp.doorbell_index already stores the DWORD index (gfx_ring0 << 1).
     cp_wreg_logged(dev, "CP_RB_DOORBELL_RANGE_LOWER",
                    CP_REG(dev, CP_RB_DOORBELL_RANGE_LOWER),
-                   (cp.doorbell_index * 2u) << 2);
+                   (dev.doorbell.index.gfx_ring0 * 2u) << 2);
     cp_wreg_logged(dev, "CP_RB_DOORBELL_RANGE_UPPER",
                    CP_REG(dev, CP_RB_DOORBELL_RANGE_UPPER),
                    (dev.doorbell.index.gfx_userqueue_end * 2u) << 2);
 
-    // gfx_v12_0.c:2963-2966 — MEC window. Same encoding as GFX
+    // gfx_v12_0.c:3009-3012 — MEC window. Same encoding as GFX
     // (× 8 byte offset).  Audit-7 #4.
     cp_wreg_logged(dev, "CP_MEC_DOORBELL_RANGE_LOWER",
                    CP_REG(dev, CP_MEC_DOORBELL_RANGE_LOWER),
@@ -2149,9 +2148,9 @@ cp_set_doorbell_range(const DeviceContext &dev, const CPContext &cp,
                    CP_REG(dev, CP_MEC_DOORBELL_RANGE_UPPER),
                    (mec_last_doorbell  * 2u) << 2);
 
-    CP_LOG("doorbell ranges: GFX=[%#x..%#x] MEC=[%#x..%#x]",
-           cp.doorbell_index, dev.doorbell.index.gfx_userqueue_end,
-           mec_first_doorbell, mec_last_doorbell);
+    CP_LOG("doorbell ranges: GFX=[%#x..%#x](dw %#x) MEC=[%#x..%#x]",
+           dev.doorbell.index.gfx_ring0, dev.doorbell.index.gfx_userqueue_end,
+           cp.doorbell_index, mec_first_doorbell, mec_last_doorbell);
     return kIOReturnSuccess;
 }
 
@@ -2510,12 +2509,11 @@ cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp,
     kern_return_t r = cp_alloc_storage(dev, gmc, cp);
     if (r != kIOReturnSuccess) return r;
 
-    // Pin doorbell index for the GFX ring from the doorbell_index map.
-    // gfx_ring0 = 0 for RDNA4 (gfx1201). Real driver would allocate
-    // from a doorbell ID pool.
-    cp.doorbell_index = dev.doorbell.index.gfx_ring0;
-    CP_LOG("cp_init_full: doorbell_index=%u (bar2=%p size=%llu)",
-           cp.doorbell_index, dev.bar2,
+    // Upstream gfx_v12_0.c:1003: DoorbellIndex stores 64-bit QWORD slots; shift
+    // left by 1 for the even BAR2 DWORD index inside CP_RB_DOORBELL_RANGE.
+    cp.doorbell_index = dev.doorbell.index.gfx_ring0 << 1;
+    CP_LOG("cp_init_full: doorbell_index=%#x (qword %#x, bar2=%p size=%llu)",
+           cp.doorbell_index, dev.doorbell.index.gfx_ring0, dev.bar2,
            (unsigned long long)dev.bar2Size);
 
     // Skip MMIO programming if IP base isn't resolved (e.g. discovery
@@ -2690,9 +2688,9 @@ cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc, ComputeQueue &cq,
     cq.wptr_gpu_addr  = cq.wb_bus + kCPWBOffsetWptr;
     cq.fence_gpu_addr = cq.wb_bus + kCPWBOffsetFence;
 
-    // One of the compute doorbells. These sit inside CP_MEC_DOORBELL_RANGE,
-    // which cp_set_doorbell_range programmed as [kiq .. userqueue_end].
-    cq.doorbell_index = dev.doorbell.index.mec_ring[queue & 7];
+    // Upstream gfx_v12_0.c:1034: shift 64-bit QWORD slot index left by 1 for an
+    // even BAR2 DWORD index inside CP_MEC_DOORBELL_RANGE [kiq .. userqueue_end].
+    cq.doorbell_index = dev.doorbell.index.mec_ring[queue & 7] << 1;
     cq.wptr = 0;
     cq.fence_counter = 0;
     cq.inited = true;

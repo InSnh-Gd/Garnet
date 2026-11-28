@@ -84,6 +84,12 @@ namespace GCRegs {
     constexpr uint32_t CP_INT_CNTL_RING0        = 0x1E0A;
     constexpr uint32_t SDMA0_RLC_CGCG_CTRL      = 0x0055;
     constexpr uint32_t SDMA1_RLC_CGCG_CTRL      = 0x0655;
+    // GC busy / power-gating status and RLC<->SMU GFXOFF handshake (gc_12_0_0_offset.h)
+    constexpr uint32_t GRBM_STATUS2             = 0x0DA2;
+    constexpr uint32_t CP_CPF_STATUS            = 0x0E27;
+    constexpr uint32_t RLC_PG_CNTL              = 0x4C43;
+    constexpr uint32_t RLC_STATIC_PG_STATUS     = 0x4C6E;
+    constexpr uint32_t RLC_GPM_STAT             = 0x4E6C;
     // CP_ME_CNTL, CP_RB0_* etc. live here too — added as we port them.
 }
 
@@ -107,6 +113,11 @@ namespace GCRegBaseIdx {
     constexpr int CP_INT_CNTL_RING0        = 0;
     constexpr int SDMA0_RLC_CGCG_CTRL      = 0;
     constexpr int SDMA1_RLC_CGCG_CTRL      = 0;
+    constexpr int GRBM_STATUS2             = 0;
+    constexpr int CP_CPF_STATUS            = 0;
+    constexpr int RLC_PG_CNTL              = 1;
+    constexpr int RLC_STATIC_PG_STATUS     = 1;
+    constexpr int RLC_GPM_STAT             = 1;
 }
 
 // Address one GCRegs entry at the SOC15 BASE_IDX the header declares.
@@ -157,6 +168,7 @@ struct RLCContext {
     bool             csib_programmed   { false };  // RLC_CSIB_ADDR_* written?
     bool             srm_enabled       { false };  // RLC_SRM_CNTL.SRM_ENABLE set?
     bool             cg_enabled        { false };  // Stage 3C: GFX12 CGCG/CGLS/MGCG/FGCG active?
+    bool             smu_handshake_enabled { false }; // RLC_PG_CNTL[23] SMU_HANDSHAKE_DISABLE == 0?
     bool             microcode_loaded  { false };  // RLC sub-bins + RLC_G all OK from PSP?
 
     // CSB allocation in VRAM (via GMC's VRAM bump allocator).
@@ -219,5 +231,12 @@ kern_return_t rlc_init_full(const DeviceContext &dev,
 // Stage 3C: upstream gfx_v12_0_update_gfx_clock_gating() wrapped in RLC safe mode.
 kern_return_t rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
                                    bool enable, bool hasSdma1);
+
+// Upstream gfx_v12_0_rlc_smu_handshake_cntl() wrapped in RLC safe mode:
+// controls RLC_PG_CNTL[23] (SMU_HANDSHAKE_DISABLE) for GFXOFF safety.
+kern_return_t rlc_set_smu_handshake(const DeviceContext &dev, RLCContext &rlc, bool enable);
+
+// Read-only diagnostic snapshot of GC busy, CGCG/LS, and RLC PG status registers.
+void rlc_log_power_status(const DeviceContext &dev, const char *tag);
 
 } // namespace amdgpu

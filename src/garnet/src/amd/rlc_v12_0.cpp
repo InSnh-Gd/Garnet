@@ -562,6 +562,27 @@ rlc_init_full(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
     return kIOReturnSuccess;
 }
 
+static kern_return_t
+rlc_enter_safe_mode(const DeviceContext &dev, const char *caller)
+{
+    const uint32_t regSafe = RLC_GC_REG(dev, RLC_SAFE_MODE);
+    WREG32(dev, regSafe, rdna4pwr::kRlcSafeModeEnterVal);
+    for (uint32_t i = 0u; i < 100000u; ++i) {
+        if ((RREG32(dev, regSafe) & rdna4pwr::kRlcSafeModeCmdMask) == 0u) {
+            return kIOReturnSuccess;
+        }
+        IODelay(1u);
+    }
+    RLC_LOG("%s: RLC_SAFE_MODE enter timeout (reg=%#010x)", caller, RREG32(dev, regSafe));
+    return kIOReturnTimeout;
+}
+
+static void
+rlc_exit_safe_mode(const DeviceContext &dev)
+{
+    WREG32(dev, RLC_GC_REG(dev, RLC_SAFE_MODE), rdna4pwr::kRlcSafeModeExitVal);
+}
+
 kern_return_t
 rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
                      bool enable, bool hasSdma1)
@@ -571,7 +592,6 @@ rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
         return kIOReturnNotReady;
     }
 
-    const uint32_t regSafe   = RLC_GC_REG(dev, RLC_SAFE_MODE);
     const uint32_t regMgcg   = RLC_GC_REG(dev, RLC_CGTT_MGCG_OVERRIDE);
     const uint32_t regCgcg   = RLC_GC_REG(dev, RLC_CGCG_CGLS_CTRL);
     const uint32_t regCgcg3d = RLC_GC_REG(dev, RLC_CGCG_CGLS_CTRL_3D);
@@ -582,20 +602,8 @@ rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
     const uint32_t regSdma1  = RLC_GC_REG(dev, SDMA1_RLC_CGCG_CTRL);
 
     // 1. Enter RLC safe mode (upstream gfx_v12_0_set_safe_mode).
-    WREG32(dev, regSafe, rdna4pwr::kRlcSafeModeEnterVal);
-    bool safeAck = false;
-    for (uint32_t i = 0u; i < 100000u; ++i) {
-        if ((RREG32(dev, regSafe) & rdna4pwr::kRlcSafeModeCmdMask) == 0u) {
-            safeAck = true;
-            break;
-        }
-        IODelay(1u);
-    }
-    if (!safeAck) {
-        RLC_LOG("clock_gating(%s): RLC_SAFE_MODE enter timeout (reg=%#010x)",
-                enable ? "on" : "off", RREG32(dev, regSafe));
-        return kIOReturnTimeout;
-    }
+    kern_return_t safeKr = rlc_enter_safe_mode(dev, enable ? "clock_gating(on)" : "clock_gating(off)");
+    if (safeKr != kIOReturnSuccess) return safeKr;
 
     const uint32_t preMgcg   = RREG32(dev, regMgcg);
     const uint32_t preCgcg   = RREG32(dev, regCgcg);
@@ -638,7 +646,7 @@ rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
     if (nextCpR0 != preCpR0) WREG32(dev, regCpR0, nextCpR0);
 
     // 2. Exit RLC safe mode (upstream gfx_v12_0_unset_safe_mode).
-    WREG32(dev, regSafe, rdna4pwr::kRlcSafeModeExitVal);
+    rlc_exit_safe_mode(dev);
 
     rlc.cg_enabled = enable;
     RLC_LOG("clock_gating(%s): MGCG_OVERRIDE %#010x->%#010x CGCG_CTRL %#010x->%#010x CGCG_3D %#010x->%#010x (sdma1=%u)",
@@ -648,6 +656,45 @@ rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
             preCgcg3d, RREG32(dev, regCgcg3d),
             hasSdma1 ? 1u : 0u);
     return kIOReturnSuccess;
+}
+
+kern_return_t
+rlc_set_smu_handshake(const DeviceContext &dev, RLCContext &rlc, bool enable)
+{
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1) ||
+        !rlc.bootload_complete) {
+        return kIOReturnNotReady;
+    }
+
+    const uint32_t regPgCntl = RLC_GC_REG(dev, RLC_PG_CNTL);
+    kern_return_t safeKr = rlc_enter_safe_mode(dev, enable ? "smu_handshake(on)" : "smu_handshake(off)");
+    if (safeKr != kIOReturnSuccess) return safeKr;
+
+    const uint32_t pre = RREG32(dev, regPgCntl);
+    const uint32_t next = rdna4pwr::gfx12_rlc_pg_cntl_smu_handshake(pre, enable);
+    if (next != pre) WREG32(dev, regPgCntl, next);
+
+    rlc_exit_safe_mode(dev);
+
+    const uint32_t post = RREG32(dev, regPgCntl);
+    rlc.smu_handshake_enabled = ((post & rdna4pwr::kRlcPgSmuHandshakeDisableMask) == 0u);
+    RLC_LOG("smu_handshake(%s): RLC_PG_CNTL %#010x->%#010x",
+            enable ? "on" : "off", pre, post);
+    return (rlc.smu_handshake_enabled == enable) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+void
+rlc_log_power_status(const DeviceContext &dev, const char *tag)
+{
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
+    const uint32_t grbm     = RREG32(dev, RLC_GC_REG(dev, GRBM_STATUS));
+    const uint32_t grbm2    = RREG32(dev, RLC_GC_REG(dev, GRBM_STATUS2));
+    const uint32_t cpf      = RREG32(dev, RLC_GC_REG(dev, CP_CPF_STATUS));
+    const uint32_t pgCntl   = RREG32(dev, RLC_GC_REG(dev, RLC_PG_CNTL));
+    const uint32_t staticPg = RREG32(dev, RLC_GC_REG(dev, RLC_STATIC_PG_STATUS));
+    const uint32_t gpm      = RREG32(dev, RLC_GC_REG(dev, RLC_GPM_STAT));
+    RLC_LOG("power_status[%s]: GRBM=%#010x GRBM2=%#010x CPF=%#010x PG_CNTL=%#010x STATIC_PG=%#010x GPM=%#010x",
+            tag ? tag : "?", grbm, grbm2, cpf, pgCntl, staticPg, gpm);
 }
 
 } // namespace amdgpu

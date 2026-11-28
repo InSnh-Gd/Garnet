@@ -1,5 +1,5 @@
 // garnet_gfxoff_pure.h: refcounted GC MMIO GFXOFF guard state machine,
-// 100 ms delayed-idle AllowGfxOff hysteresis, and SDMA7 zero-MMIO doorbell policy.
+// 1000 ms delayed-idle AllowGfxOff hysteresis, and SDMA7 zero-MMIO doorbell policy.
 //
 // Boot-arg policy (`garnet-gfxoff`):
 //   absent          -> hardware AllowGfxOff stays OFF (opt-in until RX 9060 XT soak)
@@ -8,8 +8,9 @@
 //
 // Safety invariants:
 //   - Nested disallow calls increment refcount without spamming SMU mailbox (only 0 -> 1 sends DisallowGfxOff).
-//   - 1 -> 0 release debounces via ~100 ms idle timer (ScheduleAllow) so rapid VM flushes coalesce;
-//     a subsequent 0 -> 1 acquire before the timer fires cancels pending_allow with zero SMU traffic.
+//   - 1 -> 0 release debounces via ~1000 ms idle timer (ScheduleAllow) so interactive drags and rapid
+//     VM flushes coalesce without synchronous SMU mailbox churn; a subsequent 0 -> 1 acquire before
+//     the timer fires cancels pending_allow with zero SMU traffic.
 //   - Unmatched allow at refcount 0 returns Underflow, never wraps, never sends AllowGfxOff.
 //   - If DisallowGfxOff fails or SMU is offline while GFXOFF is active, latches faulted (fail-safe)
 //     so callers fail closed instead of touching powered-down GC MMIO, and never silently re-allow.
@@ -19,7 +20,7 @@
 
 namespace rdna4gfxoff {
 
-constexpr uint32_t kGfxOffIdleDelayMs = 100u; // matches Linux AMD_GFXOFF_DELAY_MS
+constexpr uint32_t kGfxOffIdleDelayMs = 1000u; // matches idle-dpm quiet window; avoids drag-time SMU churn
 
 inline bool gfxoff_kill_switch_active(bool present, uint32_t value) {
     return present && value == 0u;
@@ -42,7 +43,7 @@ enum class Action : uint8_t {
     SendAllow     = 2, // Synchronous or timer-fired allow: send PPSMC::AllowGfxOff and commit().
     Underflow     = 3, // allow() called with refcount == 0: refused, no SMU traffic.
     Faulted       = 4, // Disallow failed or SMU offline while GFXOFF active: fail closed.
-    ScheduleAllow = 5, // 1 -> 0 with hysteresis enabled: arm 100 ms delayed-idle timer.
+    ScheduleAllow = 5, // 1 -> 0 with hysteresis enabled: arm delayed-idle AllowGfxOff timer.
 };
 
 struct GuardState {
@@ -50,7 +51,7 @@ struct GuardState {
     bool     kill_switch        { false }; // true when garnet-gfxoff=0 explicitly specified
     bool     hw_disallowed      { true };  // false also covers an unknown result from AllowGfxOff
     bool     faulted            { false }; // sticky fail-safe latch on DisallowGfxOff / SMU-not-ready failure
-    bool     hysteresis_enabled { true };  // true: 1 -> 0 schedules 100 ms delayed AllowGfxOff
+    bool     hysteresis_enabled { true };  // true: 1 -> 0 schedules delayed AllowGfxOff
     bool     pending_allow      { false }; // true while delayed AllowGfxOff timer is armed
     uint64_t allow_deadline     { 0u };
     uint32_t disallow_count     { 0u };    // active nested disallow depth

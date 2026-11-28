@@ -703,16 +703,18 @@ constexpr uint32_t kPSPKMRingBufSize = 16384;
 //
 // We add MES entries (mes_ring0=7, compute=8) for RDNA4.
 // ============================================================
-// Doorbell index map. Values are the units each consumer expects, which is
-// NOT uniform in upstream amdgpu and must not be "tidied":
+// Doorbell index map. Values are 64-bit QWORD slot indices from upstream
+// AMDGPU_NAVI10_DOORBELL_ASSIGNMENT (except mes_aggregated[], which is already
+// 2-DWORD-spaced above every kernel ring):
 //
-//   * CP (KIQ / MEC / MES / GFX) and the CP_*_DOORBELL_RANGE registers use
-//     these numbers as DWORD indices directly (gfx_v12_0.c:2957-2966,
-//     ring->doorbell_index = adev->doorbell_index.gfx_ring0).
-//   * SDMA shifts left by one first: sdma_v7_0.c:1325 assigns
+//   * CP GFX / MEC / MES rings shift left by one (`qword << 1`) to obtain even
+//     BAR2 DWORD indices (gfx_v12_0.c:1003,1034; mes_v12_0.c:1900-1902), so
+//     WDOORBELL64 at `doorbell_index * 4` is 8-byte aligned and lands inside
+//     CP_{RB,MEC}_DOORBELL_RANGE_{LOWER,UPPER} (`(qword * 2) << 2`, gfx_v12_0.c:3003).
+//   * SDMA shifts left by one the same way: sdma_v7_0.c:1325 assigns
 //     ring->doorbell_index = adev->doorbell_index.sdma_engine[i] << 1,
 //     so sdma_engine[0] = 0x100 means DWORD 0x200 in the BAR2 aperture.
-//   * The IH does the same shift when it uses a doorbell at all (we poll).
+//   * The IH uses a 32-bit doorbell slot (we poll when interrupts are disabled).
 //
 // Layout is AMDGPU_NAVI10_DOORBELL_ASSIGNMENT (amdgpu_doorbell.h:186-237),
 // which is what the hardware's two doorbell windows are shaped for: one

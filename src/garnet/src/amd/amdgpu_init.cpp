@@ -831,6 +831,10 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
         INIT_LOG("teardown: GFXCLK -> low %s (%#x)",
                  pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
     }
+    if (ctx.rlc.bootload_complete && dev.ip.isResolved(IPBlock::GC) &&
+        !dev.graphicsPowerQuarantined()) {
+        (void)rlc_set_smu_handshake(dev, ctx.rlc, false);
+    }
     if (ctx.rlc.cg_enabled && dev.ip.isResolved(IPBlock::GC)) {
         (void)rlc_set_clock_gating(dev, ctx.rlc, false, ctx.sdma.instance_present[1]);
     }
@@ -962,7 +966,24 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             refusal = "refused:sdma-doorbell";
             goPresent = false;
         }
+        bool rlcHandshakeEnabled = false;
+        if (goRequested && refusal == nullptr) {
+            const kern_return_t hsr = rlc_set_smu_handshake(*ctx.dev, ctx.rlc, true);
+            if (hsr != kIOReturnSuccess) {
+                INIT_LOG("GFXOFF opt-in refused: RLC SMU handshake enable failed (%#x)", hsr);
+                refusal = "refused:rlc-handshake";
+                goPresent = false;
+                (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
+            } else {
+                rlcHandshakeEnabled = true;
+            }
+        } else if (ctx.rlc.bootload_complete) {
+            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
+        }
         kern_return_t gor = gfx_off_boot_init(*ctx.dev, ctx.smu, goPresent, goArg, &ctx.gfxOffAllowed);
+        if (rlcHandshakeEnabled && !ctx.gfxOffAllowed) {
+            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
+        }
         if (refusal != nullptr) {
             ctx.gfxOffStatus = refusal;
         } else if (goRequested) {
@@ -970,8 +991,16 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             INIT_LOG("Stage 3C: opt-in SMU GFXOFF %s (%#x)",
                      ctx.gfxOffAllowed ? "ARMED" : "FAILED", gor);
         }
-    } else if (goRequested && !ctx.gfxOffAllowed) {
-        ctx.gfxOffStatus = ctx.dev->graphicsPowerQuarantined() ? "refused:quarantined" : "refused:not-ready";
+    } else {
+        if (goRequested && !ctx.gfxOffAllowed) {
+            ctx.gfxOffStatus = ctx.dev->graphicsPowerQuarantined() ? "refused:quarantined" : "refused:not-ready";
+        }
+        if (ctx.rlc.bootload_complete && !ctx.gfxOffAllowed && !ctx.dev->graphicsPowerQuarantined()) {
+            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
+        }
+    }
+    if (ctx.rlc.bootload_complete && !ctx.dev->graphicsPowerQuarantined()) {
+        rlc_log_power_status(*ctx.dev, "post-stage3c");
     }
 
     // With GFX12 CGCG/CGLS active, the activity-driven idle governor

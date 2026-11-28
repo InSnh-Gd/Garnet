@@ -338,6 +338,38 @@ int main() {
 	       "SDMA*_RLC_CGCG_CTRL sets CGCG_INT_ENABLE bit 1");
 	expect(gfx12_sdma_rlc_cgcg_ctrl(0x00010002u, false) == 0x00010000u,
 	       "SDMA*_RLC_CGCG_CTRL disable clears bit 1");
+	expect(gfx12_rlc_pg_cntl_smu_handshake(0x00000000u, false) == 0x00800000u,
+	       "RLC_PG_CNTL disable sets SMU_HANDSHAKE_DISABLE bit 23");
+	expect(gfx12_rlc_pg_cntl_smu_handshake(0x00800000u, true) == 0x00000000u,
+	       "RLC_PG_CNTL enable clears SMU_HANDSHAKE_DISABLE bit 23");
+	expect(gfx12_rlc_pg_cntl_smu_handshake(0x12345678u, false) == 0x12B45678u,
+	       "RLC_PG_CNTL disable preserves all non-handshake bits");
+	expect(gfx12_rlc_pg_cntl_smu_handshake(0x12B45678u, true) == 0x12345678u,
+	       "RLC_PG_CNTL enable preserves all non-handshake bits");
+
+	// Upstream GFX12 64-bit doorbell alignment and CP range containment:
+	// GFX ring0 (qword 0x8b -> dword 0x116 -> byte 0x458) must sit inside CP_RB_DOORBELL_RANGE [0x458..0x7f8];
+	// MEC rings (0x03..0x0a) and MES pipes (0x0b, 0x0c) must be even 8-byte-aligned slots inside CP_MEC_DOORBELL_RANGE [0x000..0x450].
+	{
+		const uint32_t rbLo  = gfx12_cp_doorbell_range_reg(0x08Bu);
+		const uint32_t rbHi  = gfx12_cp_doorbell_range_reg(0x0FFu);
+		const uint32_t mecLo = gfx12_cp_doorbell_range_reg(0x000u);
+		const uint32_t mecHi = gfx12_cp_doorbell_range_reg(0x08Au);
+		const uint32_t gfxDw = gfx12_doorbell_dword_index(0x08Bu);
+		const uint32_t mec0Dw = gfx12_doorbell_dword_index(0x003u);
+		const uint32_t mes0Dw = gfx12_doorbell_dword_index(0x00Bu);
+		const uint32_t mes1Dw = gfx12_doorbell_dword_index(0x00Cu);
+		expect(rbLo == 0x0458u && rbHi == 0x07F8u && mecLo == 0x0000u && mecHi == 0x0450u,
+		       "CP_{RB,MEC}_DOORBELL_RANGE registers match upstream byte offsets");
+		expect((gfxDw & 1u) == 0u && gfxDw == 0x0116u &&
+		       (gfxDw << 2) >= rbLo && (gfxDw << 2) <= rbHi && (gfxDw << 2) > mecHi,
+		       "GFX ring0 doorbell is 8-byte aligned inside CP_RB_DOORBELL_RANGE and outside MEC range");
+		expect((mec0Dw & 1u) == 0u && mec0Dw == 0x0006u && (mec0Dw << 2) >= mecLo && (mec0Dw << 2) <= mecHi,
+		       "MEC ring0 doorbell is 8-byte aligned inside CP_MEC_DOORBELL_RANGE");
+		expect((mes0Dw & 1u) == 0u && (mes1Dw & 1u) == 0u && mes0Dw == 0x0016u && mes1Dw == 0x0018u &&
+		       (mes1Dw - mes0Dw) == 2u && (mes0Dw << 2) >= mecLo && (mes1Dw << 2) <= mecHi,
+		       "MES SCHED/KIQ doorbells are 8-byte aligned, 8 bytes apart, inside CP_MEC_DOORBELL_RANGE");
+	}
 
 	// Mode-aware UCLK unpin timing margin policy (prevents OPTC0 underflow on 4K@160Hz DSC).
 	const uint32_t det4k60 = det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 533250000ULL);
