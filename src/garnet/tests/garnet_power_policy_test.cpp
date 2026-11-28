@@ -44,6 +44,14 @@ int main() {
 	expect(mall_enabled(false, 0u), "garnet-mall absent allows SubVP MALL on verified DAL path");
 	expect(mall_enabled(true, 1u), "garnet-mall=1 allows SubVP MALL");
 	expect(!mall_enabled(true, 0u), "garnet-mall=0 disallows SubVP MALL");
+	expect(!subvp_opt_in(false, 0u), "garnet-subvp absent defaults OFF");
+	expect(!subvp_opt_in(true, 0u), "garnet-subvp=0 stays OFF");
+	expect(subvp_opt_in(true, 1u), "garnet-subvp=1 opts into SubVP");
+	expect(!subvp_mall_allowed(false, 0u, false, 0u), "SubVP MALL stays OFF by default without garnet-subvp=1");
+	expect(!subvp_mall_allowed(false, 0u, true, 1u), "garnet-mall=1 alone does not enable SubVP without garnet-subvp=1");
+	expect(subvp_mall_allowed(true, 1u, false, 0u), "garnet-subvp=1 enables SubVP MALL when garnet-mall is absent");
+	expect(subvp_mall_allowed(true, 1u, true, 1u), "garnet-subvp=1 with garnet-mall=1 enables SubVP MALL");
+	expect(!subvp_mall_allowed(true, 1u, true, 0u), "garnet-mall=0 kill-switch overrides garnet-subvp=1");
 
 	expect(idle_dpm_enabled(false, 0u), "garnet-idle-dpm absent defaults ON");
 	expect(idle_dpm_enabled(true, 1u), "garnet-idle-dpm=1 enables idle governor");

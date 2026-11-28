@@ -34,8 +34,10 @@ constexpr uint32_t kDppClkDtoUnit           = 0x00ff00ffu;
 constexpr uint32_t kOtgPixRateDpDtoBits     = 0x00001010u; // DP_DTO_ENABLE[4] | PIPE_DTO_SRC_SEL[12]
 
 // DMU seg2 (BASE_IDX 2, default 0x34c0) offsets inside dcn41_allow_ranges.h.
+constexpr uint32_t kSeg2DccgGateDisable3    = 0x005au; // DCCG_GATE_DISABLE_CNTL3 (abs 0x351a)
 constexpr uint32_t kSeg2Domain0PgStatus     = 0x0081u; // DOMAIN0_PG_STATUS (stride 2)
 constexpr uint32_t kSeg2DomainPgStride      = 0x0002u;
+constexpr uint32_t kDomainPgPwrStatusMask   = 0xc0000000u; // DOMAIN_PGFSM_PWR_STATUS[31:30]: 0=on, 2=off
 constexpr uint32_t kSeg2DppTop0Control      = 0x0cc5u; // DPP_TOP0_DPP_CONTROL (stride 0x16b)
 constexpr uint32_t kSeg2DppStride           = 0x016bu;
 constexpr uint32_t kDppClockEnableBit       = 0x00000010u;
@@ -45,7 +47,14 @@ constexpr uint32_t kOppPipeClockEnableBit   = 0x00000001u;
 constexpr uint32_t kOptcDataSrcBypassMask   = 0xfff00000u;
 constexpr uint32_t kOptcDataSrcDisabled     = 0xffff0000u;
 constexpr uint32_t kOptcInClkOnBit          = 0x00000004u;
+constexpr uint32_t kOtgDisablePointShift    = 8u;
+constexpr uint32_t kOtgDisablePointEndFrame = (2u << kOtgDisablePointShift); // OTG_DISABLE_POINT_CNTL=2
 constexpr uint32_t kOtgCtrlClearMask        = 0x00000301u; // MASTER_EN[0] | DISABLE_POINT_CNTL[9:8]
+constexpr uint32_t kOtgBusyMask             = (1u << 16);  // OTG_CLOCK_CONTROL.OTG_BUSY[16]
+
+constexpr uint32_t dccg_gate_disable3_mask(uint32_t pipe) {
+	return (0x3u << (8u + 2u * pipe)) | (0x3u << (20u + 2u * pipe));
+}
 
 // HUBP/HUBPREQ/HUBPRET instance-0 DMU seg2 offsets (stride 0x00dc; all pipes 0..3 fall
 // inside dcn41_allow_ranges.h [0x392f..0x3de1]).
@@ -301,7 +310,7 @@ inline bool select_phantom_pipe(const rdna4det::Hw &hw, uint32_t mainPipe,
 		const bool otgLit = (otg & rdna4det::kOtgActiveMask) != 0u;
 		const bool hubpActive = ((hubpClk & kHubpClkEnableBit) != 0u) &&
 		    ((hubp & (DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK | kHubpInBlankMask)) == 0u);
-		const bool domainGated = (pgStat & 0x3u) != 0u;
+		const bool domainGated = (pgStat & kDomainPgPwrStatusMask) != 0u;
 		if (otgLit || hubpActive || domainGated) busyMask |= (1u << p);
 	}
 
@@ -329,8 +338,8 @@ inline bool poll_seg2_bits(const rdna4det::Hw &hw, uint32_t reg, uint32_t mask,
 
 inline bool program_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantomPipe,
                                         uint32_t pixelKHz, uint32_t dpRefKHz) {
-	if (!hw.rdSeg1 || !hw.wrSeg1 || phantomPipe >= rdna4det::kNumPipes ||
-	    pixelKHz == 0u || dpRefKHz == 0u) {
+	if (!hw.rdSeg1 || !hw.wrSeg1 || !hw.rdSeg2 || !hw.wrSeg2 ||
+	    phantomPipe >= rdna4det::kNumPipes || pixelKHz == 0u || dpRefKHz == 0u) {
 		return false;
 	}
 	const uint64_t pixclkHz = static_cast<uint64_t>(pixelKHz) * 1000ull;
@@ -342,11 +351,12 @@ inline bool program_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantom
 		return false;
 	}
 
+	const uint32_t gate3 = hw.rdSeg2(hw.cookie, kSeg2DccgGateDisable3);
 	const uint32_t gate5 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable5);
 	const uint32_t dtbCntl = hw.rdSeg1(hw.cookie, kSeg1DtbclkPCntl);
 	const uint32_t rateDiv = hw.rdSeg1(hw.cookie, rdna4modeset::kSeg1OtgPixRateDiv);
 	const uint32_t rateCntl = hw.rdSeg1(hw.cookie, rdna4modeset::kSeg1Otg0PixRateCntl + phantomPipe * 4u);
-	if (gate5 == UINT32_MAX || dtbCntl == UINT32_MAX ||
+	if (gate3 == UINT32_MAX || gate5 == UINT32_MAX || dtbCntl == UINT32_MAX ||
 	    rateDiv == UINT32_MAX || rateCntl == UINT32_MAX) {
 		return false;
 	}
@@ -357,7 +367,8 @@ inline bool program_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantom
 	const uint32_t nextDiv = (rateDiv & ~(0xfu << divShift)) |
 	                         ((static_cast<uint32_t>(dtoInt) & 0xfu) << divShift);
 
-	return hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 | (1u << phantomPipe)) &&
+	return hw.wrSeg2(hw.cookie, kSeg2DccgGateDisable3, gate3 | dccg_gate_disable3_mask(phantomPipe)) &&
+	       hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 | (1u << phantomPipe)) &&
 	       hw.wrSeg1(hw.cookie, kSeg1DtbclkPCntl, nextDtb) &&
 	       hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Phase + phantomPipe * 4u,
 	                 static_cast<uint32_t>(dtoPhase)) &&
@@ -384,6 +395,13 @@ inline void disable_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantom
 	const uint32_t gate5 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable5);
 	if (gate5 != UINT32_MAX && (gate5 & gateBit) != 0u) {
 		(void)hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 & ~gateBit);
+	}
+	if (hw.rdSeg2 && hw.wrSeg2) {
+		const uint32_t gate3Mask = dccg_gate_disable3_mask(phantomPipe);
+		const uint32_t gate3 = hw.rdSeg2(hw.cookie, kSeg2DccgGateDisable3);
+		if (gate3 != UINT32_MAX && (gate3 & gate3Mask) != 0u) {
+			(void)hw.wrSeg2(hw.cookie, kSeg2DccgGateDisable3, gate3 & ~gate3Mask);
+		}
 	}
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Phase + phantomPipe * 4u, 0u);
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Modulo + phantomPipe * 4u, 0u);
@@ -466,6 +484,7 @@ inline void disarm_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe,
 		if (otgCur != UINT32_MAX && (otgCur & rdna4det::kOtgActiveMask) != 0u) {
 			(void)hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob, otgCur & ~1u);
 			(void)poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0Control + ob, (1u << 16), false, kOtgDisablePollIters);
+			(void)poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0ClkCtrl + ob, kOtgBusyMask, false, kOtgDisablePollIters);
 		}
 		const uint32_t vtgCur = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Vtg0Control + phantomPipe);
 		if (vtgCur != UINT32_MAX && (vtgCur & (1u << 31)) != 0u) {
@@ -546,6 +565,26 @@ inline bool mirror_main_hubp_to_phantom(const rdna4det::Hw &hw, uint32_t mainPip
 	if (vmid == UINT32_MAX || blank0 == UINT32_MAX) return false;
 
 	if (!enable_phantom_dpp_clock(hw, phantomPipe)) return false;
+
+	// Blank phantom HUBP, bind VTG_SEL, clear GSL, and wait for NO_OUTSTANDING_REQ
+	// BEFORE enabling HUBP_CLK_CNTL or writing any phantom surface/DLG/RQ registers.
+	const uint32_t phHubpReg = DCN41_HUBP_DCHUBP_CNTL(phantomPipe);
+	const uint32_t phHubpCur = hw.rdSeg2(hw.cookie, phHubpReg);
+	if (phHubpCur == UINT32_MAX) return false;
+	const uint32_t phHubpNext =
+		(phHubpCur & ~(DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK |
+		               kHubpTtuDisableMask | kHubpUnboundedReqMask)) |
+		DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK |
+		((phantomPipe << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
+		 DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK);
+	const uint32_t phFlip2Reg = kSeg2HubpReq0FlipCtrl2 + ph;
+	const uint32_t phFlip2 = hw.rdSeg2(hw.cookie, phFlip2Reg);
+	if (phFlip2 == UINT32_MAX ||
+	    !hw.wrSeg2(hw.cookie, phHubpReg, phHubpNext) ||
+	    !hw.wrSeg2(hw.cookie, phFlip2Reg, phFlip2 & ~kHubpFlipCtrl2GslBit) ||
+	    !poll_seg2_bits(hw, phHubpReg, kHubpNoOutstandingReqMask, true, kHubpDrainPollIters)) {
+		return false;
+	}
 
 	const uint32_t phClkCur = hw.rdSeg2(hw.cookie, kSeg2Hubp0ClkCntl + ph);
 	if (phClkCur == UINT32_MAX ||
@@ -634,23 +673,7 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 	const uint64_t refclkHz = static_cast<uint64_t>(dpRefKHz) * 1000ull;
 	if (pixclkHz / refclkHz > 0xfu || refclkHz > UINT32_MAX) return false;
 
-	// 1. Validate live main HUBP surface, enable phantom DPPCLK + HUBP clock, and mirror plane state.
-	if (!mirror_main_hubp_to_phantom(hw, mainPipe, phantomPipe, mode.hActive, pv.active, vBlankEnd)) {
-		return false;
-	}
-
-	const uint32_t phFlip2Reg = kSeg2HubpReq0FlipCtrl2 + phantomPipe * rdna4det::kSeg2HubpStride;
-	const uint32_t phFlip2 = hw.rdSeg2(hw.cookie, phFlip2Reg);
-	if (phFlip2 == UINT32_MAX ||
-	    !hw.wrSeg2(hw.cookie, phFlip2Reg, phFlip2 & ~kHubpFlipCtrl2GslBit)) {
-		return false;
-	}
-
-	// 2. Keep Static Screen CAB disabled (GLOBAL_USE_MALL_FOR_SS = 0).
-	if (!clear_arb_mall_ss(hw)) return false;
-
-	// 3. Verify phantom OTG is off, program virtual DP DTO / DTBCLK_P pixel clock (seg1),
-	//    enable ODM/OTG/OPP clocks and bypass routing, then program phantom timing and VTG_EN=1.
+	// Validate phantom OTG is off and main HTIMING is readable before mutating phantom registers.
 	const uint32_t ob = phantomPipe * rdna4modeset::kSeg2OtgStride;
 	const uint32_t odmB = phantomPipe * rdna4modeset::kSeg2OdmStride;
 	const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
@@ -661,6 +684,45 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 		return false;
 	}
 
+	// 1. Validate live main HUBP surface, enable phantom DPPCLK, blank+drain phantom HUBP
+	//    (HUBP_BLANK_EN=1, GSL=0, NO_OUTSTANDING_REQ=1), enable HUBP_CLK_CNTL, and mirror plane state.
+	if (!mirror_main_hubp_to_phantom(hw, mainPipe, phantomPipe, mode.hActive, pv.active, vBlankEnd)) {
+		return false;
+	}
+
+	// 2. Program phantom HUBP TTU, main pipe SubVP HUBP/cursor bits, zero SUB_VP0..2,
+	//    and program MALL_CONFIG (USE_MALL_SEL=1 | MALL_PREF_CMD_TYPE=1 on phantom)
+	//    BEFORE touching phantom pixel clock or phantom OTG/VTG.
+	if (!rdna4det::program_hubp_ttu(hw, phantomPipe, stream.phantomLumaTtu[0])) return false;
+
+	const uint32_t mainVmpgReg = kSeg2Hubp0VmpgConfig + mainPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t mainVmpg = hw.rdSeg2(hw.cookie, mainVmpgReg);
+	const uint32_t mainCurCtrlReg = rdna4cursor::hubp_reg(mainPipe, rdna4cursor::kSeg2HubpCursorControl);
+	const uint32_t mainCurCtrl = hw.rdSeg2(hw.cookie, mainCurCtrlReg);
+	if (mainVmpg == UINT32_MAX || mainCurCtrl == UINT32_MAX ||
+	    !hw.wrSeg2(hw.cookie, mainVmpgReg, mainVmpg | kHubpForceOneRowBit) ||
+	    !hw.wrSeg2(hw.cookie, mainCurCtrlReg, mainCurCtrl | kCursorReqModeBit)) {
+		return false;
+	}
+
+	if (!clear_arb_mall_ss(hw)) return false;
+	if (!zero_hubp_subvp_regs(hw, mainPipe) || !zero_hubp_subvp_regs(hw, phantomPipe)) return false;
+
+	const uint32_t mainMallFields = rdna4cursor::mall_cursor_select(
+		kMallPrefCmdTypeBit, cursorMallReservedBytes,
+		mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/false);
+	const uint32_t phantomMallFields = rdna4cursor::mall_cursor_select(
+		(1u << DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL__SHIFT) | kMallPrefCmdTypeBit,
+		0u, mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/true);
+	if (!write_hubp_mall_fields(hw, mainPipe, mainMallFields) ||
+	    !write_hubp_mall_fields(hw, phantomPipe, phantomMallFields)) {
+		return false;
+	}
+
+	// 3. Program virtual DP DTO / DTBCLK_P pixel clock (DCCG_GATE_DISABLE_CNTL3 + CNTL5),
+	//    enable ODM/OTG/OPP clocks and bypass routing, write phantom timing + VTG_EN=1,
+	//    run upstream optc401_enable_crtc -> optc401_phantom_crtc_post_enable latch pulse,
+	//    and verify HUBP remains blanked with no outstanding requests.
 	if (!program_phantom_pixel_clock(hw, phantomPipe, mode.pixelKHz, dpRefKHz)) return false;
 
 	const uint32_t odmClkReg = rdna4modeset::kSeg2OptcInClkCtrl + odmB;
@@ -706,6 +768,7 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 	// VTG_EN[31] stays 1 so DMUB toggling OTG_MASTER_EN ticks phantom HUBP immediately.
 	const uint32_t vtgCtrl = (1u << 31) | ((vBlankStart & 0x7fffu) << 16) | (fp2 & 0x7fffu);
 
+	const uint32_t otgBase = otgCtrl & ~kOtgCtrlClearMask;
 	const bool otgOk =
 		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HTotal + ob, mode.hTotal - 1u) &&
 		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HBlankSE + ob, (hBlankEnd << 16) | hBlankStart) &&
@@ -722,52 +785,17 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VReady + ob, vReady) &&
 		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob, pstateReg) &&
 		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Vtg0Control + phantomPipe, vtgCtrl) &&
-		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob, otgCtrl & ~kOtgCtrlClearMask);
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob,
+		          otgBase | kOtgDisablePointEndFrame | 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob, otgBase) &&
+		poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0Control + ob, (1u << 16), false, kOtgDisablePollIters) &&
+		poll_seg2_bits(hw, otgClkReg, kOtgBusyMask, false, kOtgDisablePollIters);
 	if (!otgOk) return false;
 
-	// 4. Configure phantom HUBP (clear TTU_DISABLE and UNBOUNDED_REQ, bind VTG_SEL, keep BLANK_EN=1,
-	//    wait for NO_OUTSTANDING_REQ), program phantom TTU, and set main pipe SubVP HUBP/cursor bits.
-	const uint32_t phHubpReg = DCN41_HUBP_DCHUBP_CNTL(phantomPipe);
-	const uint32_t phHubpCur = hw.rdSeg2(hw.cookie, phHubpReg);
-	if (phHubpCur == UINT32_MAX) return false;
-	const uint32_t phHubpNext =
-		(phHubpCur & ~(DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK |
-		               kHubpTtuDisableMask | kHubpUnboundedReqMask)) |
-		DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK |
-		((phantomPipe << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
-		 DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK);
-	if (!hw.wrSeg2(hw.cookie, phHubpReg, phHubpNext) ||
-	    !poll_seg2_bits(hw, phHubpReg, kHubpNoOutstandingReqMask, true, kHubpDrainPollIters)) {
-		return false;
-	}
-	if (!rdna4det::program_hubp_ttu(hw, phantomPipe, stream.phantomLumaTtu[0])) return false;
-
-	const uint32_t mainVmpgReg = kSeg2Hubp0VmpgConfig + mainPipe * rdna4det::kSeg2HubpStride;
-	const uint32_t mainVmpg = hw.rdSeg2(hw.cookie, mainVmpgReg);
-	const uint32_t mainCurCtrlReg = rdna4cursor::hubp_reg(mainPipe, rdna4cursor::kSeg2HubpCursorControl);
-	const uint32_t mainCurCtrl = hw.rdSeg2(hw.cookie, mainCurCtrlReg);
-	if (mainVmpg == UINT32_MAX || mainCurCtrl == UINT32_MAX ||
-	    !hw.wrSeg2(hw.cookie, mainVmpgReg, mainVmpg | kHubpForceOneRowBit) ||
-	    !hw.wrSeg2(hw.cookie, mainCurCtrlReg, mainCurCtrl | kCursorReqModeBit)) {
-		return false;
-	}
-
-	// 5. Zero SUB_VP0..2 baseline on both main and phantom pipes (DMUB FAMS2 programs dynamic start lines).
-	if (!zero_hubp_subvp_regs(hw, mainPipe) || !zero_hubp_subvp_regs(hw, phantomPipe)) return false;
-
-	// 6. Program HUBP*_DCHUBP_MALL_CONFIG (Linux dcn32_hwseq.c + dcn401_hubp.c):
-	//    - Main pipe: USE_MALL_SEL = 0 (CAB un-armed; DMUB drives SubVP window), MALL_PREF_CMD_TYPE = 1,
-	//      USE_MALL_FOR_CURSOR via rdna4cursor::mall_cursor_select().
-	//    - Phantom pipe: USE_MALL_SEL = 1 (SubVP prefetch to MALL), USE_MALL_FOR_CURSOR = 0,
-	//      MALL_PREF_CMD_TYPE = 1, MALL_PREF_MODE = 0.
-	const uint32_t mainMallFields = rdna4cursor::mall_cursor_select(
-		kMallPrefCmdTypeBit, cursorMallReservedBytes,
-		mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/false);
-	const uint32_t phantomMallFields = rdna4cursor::mall_cursor_select(
-		(1u << DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL__SHIFT) | kMallPrefCmdTypeBit,
-		0u, mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/true);
-	if (!write_hubp_mall_fields(hw, mainPipe, mainMallFields) ||
-	    !write_hubp_mall_fields(hw, phantomPipe, phantomMallFields)) {
+	const uint32_t phHubpAfter = hw.rdSeg2(hw.cookie, DCN41_HUBP_DCHUBP_CNTL(phantomPipe));
+	if (phHubpAfter == UINT32_MAX ||
+	    (phHubpAfter & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) == 0u ||
+	    (phHubpAfter & kHubpNoOutstandingReqMask) == 0u) {
 		return false;
 	}
 	if (outCursorMallUsed) *outCursorMallUsed = (mainMallFields & rdna4cursor::kMallUseForCursorBit) != 0u;
@@ -784,7 +812,7 @@ struct SolveRequest {
 	rdna4dml::PowerSource powerSource { rdna4dml::PowerSource::AC };
 	PrimaryModeInput mode {};
 	bool fams2Allowed { true };
-	bool mallAllowed { true };
+	bool mallAllowed { false };
 	bool dalActive { false };
 	bool dalFaulted { false };
 	uint8_t dalFams2Ver { 0u };
@@ -875,7 +903,7 @@ struct ArmContext {
 	bool     disp2Active { false };
 	bool     scanoutActive { false };
 	bool     fams2Allowed { true };
-	bool     mallAllowed { true };
+	bool     mallAllowed { false };
 	PrimaryModeInput mode {};
 };
 
@@ -895,6 +923,7 @@ enum class DisarmReason : uint8_t {
 	Underflow,
 	CursorIneligible,
 	ScanoutAcquire,
+	LeaseContention,
 };
 
 struct DisarmResult {

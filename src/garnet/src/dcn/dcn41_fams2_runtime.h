@@ -29,7 +29,7 @@ struct KernelArmParams {
 	bool          dscEnabled { false };
 	bool          det0Allowed { true };
 	bool          fams2Allowed { true };
-	bool          mallAllowed { true };
+	bool          mallAllowed { false };
 	KernelCursorSnapshot cursor {};
 };
 

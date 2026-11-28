@@ -1223,6 +1223,7 @@ amdgpu::DeviceContext *awakeUclkDevice(GarnetDriver *driver, const amdgpu::SmuSe
 }
 
 constexpr uint32_t kUclkWatchdogPeriodMs = 50u;
+constexpr uint8_t kUclkWatchLeaseMissLimit = 20u;
 constexpr uint8_t kUclkRecoveryLimit = 3u;
 }
 
@@ -1314,6 +1315,8 @@ bool AMDGarnetPrimaryFramebuffer::ensureUclkWatchdog() {
 void AMDGarnetPrimaryFramebuffer::scheduleUclkWatchdogLocked() {
 	fUclkWatchArmedGeneration = fUclkWatchGeneration;
 	fUclkWatchNeedsArm = true;
+	fUclkWatchLeaseMisses = 0u;
+	fUclkLeasePinPending = false;
 }
 
 void AMDGarnetPrimaryFramebuffer::syncUclkWatchdog() {
@@ -1354,7 +1357,9 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog(OSObject *owner, IOTimerEventSo
 			{
 				const UclkDisplayLease lease { driver, self->acquireUclkWatchLeaseLocked(driver) };
 				if (lease.token) {
+					self->fUclkWatchLeaseMisses = 0u;
 					bool needFams2Disarm = false;
+					auto disarmReason = rdna4fams2rt::DisarmReason::Underflow;
 					{
 						amdgpu::SmuSeq smu;
 						auto *dev = awakeUclkDevice(driver, smu);
@@ -1364,35 +1369,103 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog(OSObject *owner, IOTimerEventSo
 						    bringup->smu.sleepPending && !bringup->smu.wakeUnverified) active = true;
 						uint32_t optcReg = UINT32_MAX;
 						const uint32_t activeOtg = self->fActiveOutput.found ? self->fActiveOutput.otg : rdna4det::kNumPipes;
-						if (dev && !self->fUclkUnpinTripped) {
+						bool needPin = self->fUclkUnpinTripped || self->fUclkLeasePinPending;
+						bool optcProbed = false;
+						bool dalFaulted = false;
+						bool mmioUnmapped = false;
+						if (dev && !needPin) {
 							if (self->fFams2State.fams2Armed && rdna4dcn::dcn_dal_dmub_faulted()) {
 								self->fUclkUnpinTripped = true;
+								dalFaulted = true;
+								needPin = true;
 							} else {
 								MmioAccess mmio {};
 								const bool mapped = acquire_mmio(self->fPci, driver, &mmio);
-								const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
-								self->fUclkUnpinTripped = !mapped || rdna4det::probe_optc_underflow(hw, activeOtg, 0u, &optcReg);
-								release_mmio(mmio);
+								if (mapped) {
+									const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
+									const bool underflow = rdna4det::probe_optc_underflow(hw, activeOtg, 0u, &optcReg);
+									release_mmio(mmio);
+									optcProbed = true;
+									if (underflow) {
+										self->fUclkUnpinTripped = true;
+										needPin = true;
+									}
+								} else {
+									mmioUnmapped = true;
+									needPin = true;
+								}
 							}
 						}
-						if (dev && self->fUclkUnpinTripped) {
+						if (dev && needPin) {
 							++self->fUclkRecoveryAttempts;
-							if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) self->fUclkFloor = UclkFloor::Pinned;
+							if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) {
+								self->fUclkFloor = UclkFloor::Pinned;
+								self->fUclkLeasePinPending = false;
+							}
 							needFams2Disarm = (self->fUclkFloor == UclkFloor::Pinned ||
 							                   self->fUclkRecoveryAttempts >= kUclkRecoveryLimit);
-							RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC%u=0x%08x, attempt=%u, floor confirmed=%u)",
-							         activeOtg, optcReg, self->fUclkRecoveryAttempts,
-							         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+							if (self->fUclkUnpinTripped) {
+								disarmReason = rdna4fams2rt::DisarmReason::Underflow;
+								if (optcProbed) {
+									RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC%u=0x%08x, attempt=%u, floor confirmed=%u)",
+									         activeOtg, optcReg, self->fUclkRecoveryAttempts,
+									         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+								} else if (dalFaulted) {
+									RDNA4LOG("primaryfb: UCLK watchdog tripped (DAL DMUB fault, attempt=%u, floor confirmed=%u)",
+									         self->fUclkRecoveryAttempts,
+									         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+								} else {
+									RDNA4LOG("primaryfb: UCLK watchdog underflow retry (attempt=%u, floor confirmed=%u)",
+									         self->fUclkRecoveryAttempts,
+									         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+								}
+							} else {
+								disarmReason = rdna4fams2rt::DisarmReason::LeaseContention;
+								RDNA4LOG("primaryfb: UCLK watchdog %s (attempt=%u, floor confirmed=%u)",
+								         mmioUnmapped ? "MMIO unmapped" : "lease busy",
+								         self->fUclkRecoveryAttempts,
+								         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+							}
 						}
 					}
 					if (needFams2Disarm) {
-						self->disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Underflow,
-						                         /*pinUclk=*/false);
+						self->disarmFams2Locked(driver, nullptr, disarmReason, /*pinUclk=*/false);
 					}
 				} else if (driver) {
 					rdna4peer::Snapshot snapshot {};
 					active = driver->snapshotDisplayState(&snapshot) && snapshot.generation == self->fPeerGeneration;
-					if (active) self->fUclkUnpinTripped = true;
+					if (active) {
+						if (self->fUclkWatchLeaseMisses < kUclkWatchLeaseMissLimit) {
+							++self->fUclkWatchLeaseMisses;
+						}
+						if (self->fUclkWatchLeaseMisses >= kUclkWatchLeaseMissLimit) {
+							self->fUclkLeasePinPending = true;
+							bool needFams2Disarm = false;
+							{
+								amdgpu::SmuSeq smu;
+								auto *dev = awakeUclkDevice(driver, smu);
+								if (dev) {
+									++self->fUclkRecoveryAttempts;
+									if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) {
+										self->fUclkFloor = UclkFloor::Pinned;
+										self->fUclkLeasePinPending = false;
+									}
+									needFams2Disarm = (self->fUclkFloor == UclkFloor::Pinned ||
+									                   self->fUclkRecoveryAttempts >= kUclkRecoveryLimit);
+									RDNA4LOG("primaryfb: UCLK watchdog lease busy (misses=%u, attempt=%u, floor confirmed=%u)",
+									         self->fUclkWatchLeaseMisses, self->fUclkRecoveryAttempts,
+									         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+								}
+							}
+							if (needFams2Disarm) {
+								self->disarmFams2Locked(driver, nullptr,
+								                         self->fUclkUnpinTripped
+								                             ? rdna4fams2rt::DisarmReason::Underflow
+								                             : rdna4fams2rt::DisarmReason::LeaseContention,
+								                         /*pinUclk=*/false);
+							}
+						}
+					}
 				}
 			}
 			if (driver) driver->release();
@@ -1463,6 +1536,8 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 		if (!needFams2Disarm) {
 			++fUclkWatchGeneration;
 			fUclkWatchNeedsArm = false;
+			fUclkWatchLeaseMisses = 0u;
+			fUclkLeasePinPending = false;
 			if (safe) {
 				if (!__atomic_load_n(&fUclkTimerReady, __ATOMIC_ACQUIRE) ||
 				    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
@@ -1854,6 +1929,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	fUclkUnpinTripped = false;
 	fUclkWatchArmedGeneration = 0u;
 	fUclkWatchNeedsArm = false;
+	fUclkWatchLeaseMisses = 0u;
+	fUclkLeasePinPending = false;
 	{
 		uint32_t detArg = 1u;
 		const bool detPresent = PE_parse_boot_argn("garnet-det0", &detArg, sizeof(detArg));
@@ -1867,10 +1944,16 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		const bool fams2Present = PE_parse_boot_argn("garnet-fams2", &fams2Arg, sizeof(fams2Arg));
 		fFams2Allowed = rdna4pwr::fams2_enabled(fams2Present, fams2Arg);
 		if (!fFams2Allowed) RDNA4LOG("primaryfb: FAMS2 v2.1 disabled by garnet-fams2=0");
+		uint32_t subvpArg = 0u;
+		const bool subvpPresent = PE_parse_boot_argn("garnet-subvp", &subvpArg, sizeof(subvpArg));
 		uint32_t mallArg = 1u;
 		const bool mallPresent = PE_parse_boot_argn("garnet-mall", &mallArg, sizeof(mallArg));
-		fMallAllowed = rdna4pwr::mall_enabled(mallPresent, mallArg);
-		if (!fMallAllowed) RDNA4LOG("primaryfb: SubVP MALL disabled by garnet-mall=0");
+		fMallAllowed = rdna4pwr::subvp_mall_allowed(subvpPresent, subvpArg, mallPresent, mallArg);
+		if (fMallAllowed) {
+			RDNA4LOG("primaryfb: SubVP MALL enabled by garnet-subvp=1");
+		} else if (rdna4pwr::subvp_opt_in(subvpPresent, subvpArg)) {
+			RDNA4LOG("primaryfb: SubVP MALL disabled by garnet-mall=0");
+		}
 	}
 	fPmRegistered = false;
 	fPeerRegistered = false;

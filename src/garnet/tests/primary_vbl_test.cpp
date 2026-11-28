@@ -296,6 +296,8 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	uintptr_t fUclkWatchGeneration = 0;
 	uintptr_t fUclkWatchArmedGeneration = 0;
 	bool fUclkWatchNeedsArm = false;
+	uint8_t fUclkWatchLeaseMisses = 0;
+	bool fUclkLeasePinPending = false;
 	uint8_t fUclkRecoveryAttempts = 0;
 	AMDGarnetPrimaryFramebuffer() {
 		uclkWorkLoop.source = &uclkTimer;
@@ -516,26 +518,93 @@ void lateUclkUnderflow() {
 }
 
 void lostUclkObservation() {
-	GarnetDriver driver;
-	fakeDriver = &driver;
-	AMDGarnetPrimaryFramebuffer fb;
-	MmioAccess mmio{&fb.optc};
-	const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
-	IOLockLock(fb.fDpmsLock);
-	fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
-	IOLockUnlock(fb.fDpmsLock);
-	fb.syncUclkWatchdog();
-	const auto reads = fb.optc.reads;
-	driver.contended = true;
-	fb.fireUclkWatchdog();
-	expect(fb.fUclkUnpinTripped && fb.uclkTimer.scheduled && !driver.dev.pins && fb.optc.reads == reads,
-	       "lease contention trips observation without touching unowned OPTC or UCLK");
-	driver.contended = false;
-	driver.dev.failPin = true;
-	for (unsigned attempt = 0; attempt < 4; ++attempt) fb.fireUclkWatchdog();
-	expect(driver.dev.pins == 3 && !driver.dev.pinned && !fb.uclkTimer.scheduled && fb.optc.reads == reads,
-	       "unobserved mode tries recovery at most three times without relabelling the floor or clearing OPTC");
-	fakeDriver = nullptr;
+	// 1. Transient lease contention (<20 ticks = <1 s) defers without tripping underflow or pinning UCLK.
+	{
+		GarnetDriver driver;
+		fakeDriver = &driver;
+		AMDGarnetPrimaryFramebuffer fb;
+		fb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 5u, 5u, false};
+		MmioAccess mmio{&fb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
+		IOLockUnlock(fb.fDpmsLock);
+		fb.syncUclkWatchdog();
+		const auto reads = fb.optc.reads;
+		driver.contended = true;
+		for (unsigned tick = 0; tick < 19u; ++tick) {
+			fb.fireUclkWatchdog();
+		}
+		expect(!fb.fUclkUnpinTripped && !fb.fUclkLeasePinPending && fb.fUclkWatchLeaseMisses == 19u &&
+		       fb.uclkTimer.scheduled && !driver.dev.pins && !driver.dev.pinned &&
+		       fb.optc.reads == reads && fb.fams2DisarmCalls == 0u &&
+		       !fb.mockFams2Proof.underflowLatched && !fb.fFams2State.underflowLatched,
+		       "transient lease contention (<20 ticks) defers without touching OPTC/UCLK or latching underflow");
+		// Once lease clears, miss counter resets and clean OPTC probe keeps UCLK unpinned.
+		driver.contended = false;
+		fb.fireUclkWatchdog();
+		expect(!fb.fUclkUnpinTripped && fb.fUclkWatchLeaseMisses == 0u && fb.uclkTimer.scheduled &&
+		       !driver.dev.pins && !driver.dev.pinned && fb.optc.reads == reads + 1u &&
+		       fb.fams2DisarmCalls == 0u && !fb.mockFams2Proof.underflowLatched,
+		       "clearing transient lease contention resets misses and resumes clean OPTC monitoring");
+		fakeDriver = nullptr;
+	}
+
+	// 2. Sustained lease contention (>=20 ticks = 1 s) pins UCLK and disarms with non-sticky LeaseContention.
+	{
+		GarnetDriver driver;
+		fakeDriver = &driver;
+		AMDGarnetPrimaryFramebuffer fb;
+		fb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 5u, 5u, false};
+		MmioAccess mmio{&fb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
+		IOLockUnlock(fb.fDpmsLock);
+		fb.syncUclkWatchdog();
+		const auto reads = fb.optc.reads;
+		driver.contended = true;
+		for (unsigned tick = 0; tick < 20u; ++tick) {
+			fb.fireUclkWatchdog();
+		}
+		expect(driver.dev.pins == 1u && driver.dev.pinned && !fb.uclkTimer.scheduled &&
+		       fb.optc.reads == reads && !fb.fUclkUnpinTripped && !fb.fUclkLeasePinPending &&
+		       fb.fams2DisarmCalls == 1u &&
+		       fb.lastDisarmReason == rdna4fams2rt::DisarmReason::LeaseContention &&
+		       fb.lastDisarmSmuWasFree && fb.lastDisarmDriverPinned &&
+		       !fb.mockFams2Proof.underflowLatched && !fb.fFams2State.underflowLatched,
+		       "sustained lease contention (20 ticks) pins UCLK and disarms with LeaseContention without latching underflow");
+		fakeDriver = nullptr;
+	}
+
+	// 3. Sustained lease contention with failing UCLK pin retries at most 3 times without relabelling or latching underflow.
+	{
+		GarnetDriver driver;
+		fakeDriver = &driver;
+		AMDGarnetPrimaryFramebuffer fb;
+		MmioAccess mmio{&fb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
+		IOLockUnlock(fb.fDpmsLock);
+		fb.syncUclkWatchdog();
+		const auto reads = fb.optc.reads;
+		driver.contended = true;
+		driver.dev.failPin = true;
+		for (unsigned tick = 0; tick < 20u; ++tick) fb.fireUclkWatchdog();
+		expect(driver.dev.pins == 1u && !driver.dev.pinned && fb.fUclkLeasePinPending &&
+		       !fb.fUclkUnpinTripped && fb.uclkTimer.scheduled && fb.optc.reads == reads,
+		       "first failed pin on sustained contention schedules bounded retry without touching OPTC");
+		driver.contended = false;
+		for (unsigned attempt = 0; attempt < 4u; ++attempt) fb.fireUclkWatchdog();
+		expect(driver.dev.pins == 3u && !driver.dev.pinned && !fb.uclkTimer.scheduled &&
+		       fb.optc.reads == reads && !fb.fUclkUnpinTripped &&
+		       fb.fams2DisarmCalls == 1u &&
+		       fb.lastDisarmReason == rdna4fams2rt::DisarmReason::LeaseContention &&
+		       !fb.mockFams2Proof.underflowLatched && !fb.fFams2State.underflowLatched,
+		       "sustained-contention pin retry stops at 3 attempts without relabelling floor or latching underflow");
+		fakeDriver = nullptr;
+	}
 }
 
 void staleUclkWatchdog() {

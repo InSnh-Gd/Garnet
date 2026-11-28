@@ -129,9 +129,11 @@ inline uint32_t otg_reg(uint32_t pipe, uint32_t baseOff) {
 
 inline uint32_t cursor_control_word(bool enabled, uint32_t width = kCursorMaxDim) {
 	// bit 0: CURSOR_ENABLE, bit 2: CURSOR_REQ_MODE=1, bits 9:8: MODE=2 (ARGB premult),
-	// bits 17:16: PITCH=0 (64 px) or 1 (128 px), bits 25:24: LINES_PER_CHUNK=2 (4 lines/chunk).
-	const uint32_t pitchSel = (cursor_pitch_for_width(width) == 64u) ? 0u : 1u;
-	return (enabled ? 1u : 0u) | (1u << 2) | (2u << 8) | (pitchSel << 16) | (2u << 24);
+	// bits 17:16: PITCH=0 (64 px) or 1 (128 px), bits 25:24: LINES_PER_CHUNK=3 (8 lines, 64 px) or 2 (4 lines, 128 px).
+	const bool is64 = (cursor_pitch_for_width(width) == 64u);
+	const uint32_t pitchSel = is64 ? 0u : 1u;
+	const uint32_t linesPerChunk = is64 ? 3u : 2u;
+	return (enabled ? 1u : 0u) | (1u << 2) | (2u << 8) | (pitchSel << 16) | (linesPerChunk << 24);
 }
 
 inline uint32_t cursor_cm_control_word(bool enabled) {
