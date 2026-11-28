@@ -18,7 +18,7 @@ intermediate layers only.
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
 | Clean-room boundary | Zero Apple `AMDRadeonX6000` binary reuse or substitution; zero `Lilu`, `AMDRadeonRDNA4.kext`, or `AppleParavirtGPU`; no closed-source private `MetalFX` protocols |
-| Public family gate | Application and WindowServer `supportsFamily:(MTLGPUFamilyMetal3)` (`5001`) both return `YES` once backend probes pass on RX 9060 XT; `EX01..EX08` (`Apple1..10` incl. `Apple6`, `Mac1`, `MacCatalyst`, `Metal4`, TBDR/`simdgroup_matrix`) remain strictly `NO` |
+| Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `EX01..EX08` (`Apple1..10` incl. `Apple6`, `Metal4`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO` |
 
 ## Capability matrix
 
@@ -143,7 +143,7 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
 | --- | --- | --- | --- |
 | EX01 | `MTLGPUFamilyApple1..10` (`1001..1010`), explicitly including **`MTLGPUFamilyApple6` (`1006`)** | `supportsFamily:` returns `NO` | Discrete AMD RDNA 4 IMR GPU; GFX12 Sparse/PRT (`S01..S03`) does not advertise `Apple6` |
 | EX02 | `MTLGPUFamilyMetal4` (`5002`) and Metal 4 archives/APIs | `supportsFamily:(Metal4)` returns `NO`; `newArchiveWithURL:error:` declines cleanly | Outside Metal 3 parity scope (Metal 4 foundation is planned separately) |
-| EX03 | `MTLGPUFamilyMac1` (`2001`), `MTLGPUFamilyMacCatalyst1..2` (`4001..4002`), unknown family enums | `supportsFamily:` returns `NO` | Preserves `garnet_gate.h` family contract |
+| EX03 | Unknown or unsupported `MTLGPUFamily` enum values (outside `Mac1..2`, `Common1..3`, `MacCatalyst1..2`, and `Metal3`) | `supportsFamily:` returns `NO` | Preserves `garnet_gate.h` fail-closed family table; `MacCatalyst1..2` (`4001..4002`) map to `Mac2` per `MTLDevice.h` |
 | EX04 | Tile shaders (`MTLTileRenderPipelineDescriptor`, `dispatchThreadsPerTile:`, tile render pipeline binary archive entries) | Refused / `NSError` | Apple Silicon TBDR-only |
 | EX05 | Imageblocks and explicit imageblock layouts (`imageblock_data`, `imageblock_slice`, `threadgroup_imageblock`) | Unsupported / rejected | Apple Silicon TBDR-only |
 | EX06 | Memoryless render targets (`MTLStorageModeMemoryless`) and TBDR programmable blending (`[[color(n)]]` tile-memory fetch) | Unsupported / rejected (distinct from Mac2 `areRasterOrderGroupsSupported` via `VK_EXT_fragment_shader_interlock`) | Apple Silicon TBDR-only |

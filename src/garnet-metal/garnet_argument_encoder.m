@@ -98,8 +98,17 @@ static dispatch_data_t rdna4_reflection_error_data(void) {
     return reply;
 }
 
+// Matches Metal's `{?=II}` cache statistics return ABI.
+typedef struct { uint32_t a, b; } RDNA4CompilerCacheStats;
+_Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats ABI");
+
 @implementation RDNA4ReflectionCompiler
 - (NSUInteger)compilerFlags { return 0; }
+- (void)allowLibrariesFromOtherPlatforms {}
+- (void)unloadShaderCaches {}
+- (RDNA4CompilerCacheStats)libraryCacheStats { return (RDNA4CompilerCacheStats){ 0u, 0u }; }
+- (RDNA4CompilerCacheStats)pipelineCacheStats { return (RDNA4CompilerCacheStats){ 0u, 0u }; }
+- (NSArray *)getShaderCacheKeys { return nil; }
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync binaryArchives:(id)archives
              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
     (void)sync; (void)archives;
@@ -129,14 +138,53 @@ static dispatch_data_t rdna4_reflection_error_data(void) {
     completion(result ? 0 : 1, result ?: rdna4_reflection_error_data(),
                result ? nil : @"Failed to create AIR reflection data");
 }
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    [self reflectionWithFunction:function options:options sync:NO binaryArchives:nil completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options compilerTask:(id)task
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)task;
+    [self reflectionWithFunction:function options:options sync:NO binaryArchives:nil completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync compilerTask:(id)task
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)task;
+    [self reflectionWithFunction:function options:options sync:sync binaryArchives:nil completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync binaryArchives:(id)archives
+                  compilerTask:(id)task
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)task;
+    [self reflectionWithFunction:function options:options sync:sync binaryArchives:archives completionHandler:completion];
+}
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync pipelineLibrary:(id)library
              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
     [self reflectionWithFunction:function options:options sync:sync binaryArchives:library completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync pipelineLibrary:(id)library
+                  compilerTask:(id)task
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)library; (void)task;
+    [self reflectionWithFunction:function options:options sync:sync binaryArchives:nil completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync pipelineLibrary:(id)library
+                binaryArchives:(id)archives
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)library;
+    [self reflectionWithFunction:function options:options sync:sync binaryArchives:archives completionHandler:completion];
+}
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync pipelineLibrary:(id)library
+                binaryArchives:(id)archives compilerTask:(id)task
+             completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
+    (void)library; (void)task;
+    [self reflectionWithFunction:function options:options sync:sync binaryArchives:archives completionHandler:completion];
 }
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion {
     [self reflectionWithFunction:function options:options sync:sync binaryArchives:nil completionHandler:completion];
 }
+RDNA4_DNR(RDNA4ReflectionCompiler)
 @end
 
 @class RDNA4ArgumentLayout;

@@ -13,14 +13,40 @@
 
 extern char **environ;
 
+typedef struct { uint32_t a, b; } RDNA4TestCompilerCacheStats;
+
 @interface NSObject (RDNA4StitchingReflectionTest)
+- (void)allowLibrariesFromOtherPlatforms;
+- (void)unloadShaderCaches;
+- (RDNA4TestCompilerCacheStats)libraryCacheStats;
+- (RDNA4TestCompilerCacheStats)pipelineCacheStats;
+- (void *)getShaderCacheKeys;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options compilerTask:(id)task
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
+                  compilerTask:(id)task
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
                  binaryArchives:(id)archives
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
+                 binaryArchives:(id)archives compilerTask:(id)task
               completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
               completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
                  pipelineLibrary:(id)library
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
+                 pipelineLibrary:(id)library compilerTask:(id)task
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
+                 pipelineLibrary:(id)library binaryArchives:(id)archives
+              completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
+- (void)reflectionWithFunction:(id)function options:(NSUInteger)options sync:(BOOL)sync
+                 pipelineLibrary:(id)library binaryArchives:(id)archives compilerTask:(id)task
               completionHandler:(void (^)(NSUInteger, dispatch_data_t, NSString *))completion;
 @end
 
@@ -71,6 +97,31 @@ static NSData *reflectionReply(id compiler, id function, NSUInteger options,
     NSData *result = [NSData dataWithBytes:bytes length:length];
     if (code) checkContainer(result);
     return result;
+}
+
+static void checkReflectionOverload(NSData *expected, NSString *label,
+                                    void (^invoke)(void (^completion)(NSUInteger, dispatch_data_t, NSString *))) {
+    __block NSUInteger code = NSUIntegerMax;
+    __block dispatch_data_t reply = nil;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    invoke(^(NSUInteger result, dispatch_data_t data, NSString *error) {
+        code = result; reply = data; failure = error;
+        dispatch_semaphore_signal(completed);
+    });
+    if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
+        fail([NSString stringWithFormat:@"%@ callback deadline", label]);
+    if (code || failure || !reply)
+        fail([NSString stringWithFormat:@"%@ failed status=%lu error=%@", label, (unsigned long)code, failure]);
+    const void *bytes = NULL;
+    size_t length = 0;
+    dispatch_data_t mapped = dispatch_data_create_map(reply, &bytes, &length);
+    if (!mapped || (length && !bytes))
+        fail([NSString stringWithFormat:@"%@ reply mapping failed", label]);
+    NSData *result = [NSData dataWithBytes:bytes length:length];
+    (void)mapped;
+    if (![result isEqualToData:expected])
+        fail([NSString stringWithFormat:@"%@ reply differed from canonical reflection", label]);
 }
 
 static void checkContainer(NSData *data) {
@@ -256,6 +307,74 @@ int main(int argc, const char *argv[]) {
             [compiler reflectionWithFunction:malformed options:0x20000000u sync:YES pipelineLibrary:nil completionHandler:nil];
             [compiler reflectionWithFunction:nil options:0 sync:YES completionHandler:nil];
             puts("STITCHING_REFLECTION_NULL_SAFETY_PASS");
+
+            id deviceObj = device;
+            id devCompiler = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("compiler"));
+            if (!devCompiler || ![devCompiler isKindOfClass:NSClassFromString(@"RDNA4ReflectionCompiler")])
+                fail(@"GarnetDevice -compiler did not return RDNA4ReflectionCompiler");
+            [deviceObj allowLibrariesFromOtherPlatforms];
+            [compiler allowLibrariesFromOtherPlatforms];
+            [deviceObj unloadShaderCaches];
+            [compiler unloadShaderCaches];
+            RDNA4TestCompilerCacheStats devLibStats = [deviceObj libraryCacheStats];
+            RDNA4TestCompilerCacheStats devPipeStats = [deviceObj pipelineCacheStats];
+            RDNA4TestCompilerCacheStats compLibStats = [compiler libraryCacheStats];
+            RDNA4TestCompilerCacheStats compPipeStats = [compiler pipelineCacheStats];
+            if (devLibStats.a || devLibStats.b || devPipeStats.a || devPipeStats.b ||
+                compLibStats.a || compLibStats.b || compPipeStats.a || compPipeStats.b)
+                fail(@"compiler cache stats should return {0, 0}");
+            if ([deviceObj getShaderCacheKeys] != NULL || [compiler getShaderCacheKeys] != NULL)
+                fail(@"getShaderCacheKeys should return nil/NULL");
+            puts("STITCHING_COMPILER_FORWARDING_PASS");
+
+            id dummyTask = [NSObject new];
+            id dummyLib = [NSObject new];
+            NSArray *dummyArchives = @[];
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:compilerTask:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u compilerTask:dummyTask completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:sync:compilerTask:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u sync:YES compilerTask:dummyTask completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:sync:binaryArchives:compilerTask:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u sync:YES binaryArchives:dummyArchives compilerTask:dummyTask completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:sync:pipelineLibrary:compilerTask:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u sync:YES pipelineLibrary:dummyLib compilerTask:dummyTask completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:sync:pipelineLibrary:binaryArchives:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u sync:YES pipelineLibrary:dummyLib binaryArchives:dummyArchives completionHandler:cb];
+                });
+            checkReflectionOverload(stitching, @"reflectionWithFunction:options:sync:pipelineLibrary:binaryArchives:compilerTask:completionHandler:",
+                ^(void (^cb)(NSUInteger, dispatch_data_t, NSString *)) {
+                    [devCompiler reflectionWithFunction:function options:0x20000000u sync:YES pipelineLibrary:dummyLib binaryArchives:dummyArchives compilerTask:dummyTask completionHandler:cb];
+                });
+            [devCompiler reflectionWithFunction:visible options:0 completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 compilerTask:dummyTask completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 sync:YES compilerTask:dummyTask completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 sync:YES binaryArchives:dummyArchives compilerTask:dummyTask completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 sync:YES pipelineLibrary:dummyLib compilerTask:dummyTask completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 sync:YES pipelineLibrary:dummyLib binaryArchives:dummyArchives completionHandler:nil];
+            [devCompiler reflectionWithFunction:visible options:0 sync:YES pipelineLibrary:dummyLib binaryArchives:dummyArchives compilerTask:dummyTask completionHandler:nil];
+            puts("STITCHING_REFLECTION_OVERLOADS_PASS");
+
+            BOOL threw = NO;
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(compiler, sel_registerName("rdna4UnrecognizedCompilerSelectorTest"));
+            } @catch (NSException *ex) {
+                threw = [ex.name isEqualToString:NSInvalidArgumentException];
+            }
+            if (!threw) fail(@"unrecognized selector on RDNA4ReflectionCompiler did not raise NSInvalidArgumentException");
+            puts("STITCHING_COMPILER_DNR_PASS");
         }
 
         id returnType = ((id (*)(id, SEL))objc_msgSend)(function, sel_registerName("returnType"));

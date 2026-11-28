@@ -90,16 +90,18 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
           callBoolInt(dev, @selector(supportsFamily:), 3002 /* Common2 */) &&
           callBoolInt(dev, @selector(supportsFamily:), 3003 /* Common3 */),
           @"query supportsFamily:Common1..3 == YES");
+    check(callBoolInt(dev, @selector(supportsFamily:), 4001 /* MacCatalyst1 */) &&
+          callBoolInt(dev, @selector(supportsFamily:), 4002 /* MacCatalyst2 */),
+          @"query supportsFamily:MacCatalyst1..2 == YES");
     check(callBoolInt(dev, @selector(supportsFamily:), 5001 /* Metal3 */),
           @"query supportsFamily:Metal3 == YES");
     BOOL badFam = NO;
     for (NSInteger af = 1001; af <= 1010; af++) badFam |= callBoolInt(dev, @selector(supportsFamily:), af);
     check(!badFam &&
-          !callBoolInt(dev, @selector(supportsFamily:), 4001 /* MacCatalyst1 */) &&
-          !callBoolInt(dev, @selector(supportsFamily:), 4002 /* MacCatalyst2 */) &&
+          !callBoolInt(dev, @selector(supportsFamily:), 4003) &&
           !callBoolInt(dev, @selector(supportsFamily:), 5002 /* Metal4 */) &&
           !callBoolInt(dev, @selector(supportsFamily:), 0),
-          @"query out-of-scope families (Apple1..10 incl. Apple6, MacCatalyst, Metal4) == NO");
+          @"query out-of-scope families (Apple1..10 incl. Apple6, Metal4, unknown) == NO");
 
     check(callBool1(dev, @selector(supportsFeatureSet:), 10000) &&
           callBool1(dev, @selector(supportsFeatureSet:), 10001) &&
