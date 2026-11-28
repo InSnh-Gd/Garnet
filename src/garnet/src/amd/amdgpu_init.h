@@ -136,6 +136,7 @@ struct BringupContext {
     bool idleDpmEnabled { true };    // garnet-idle-dpm=0 disables activity-driven SMU GFXCLK idle governor (default ON)
     bool gfxOffAllowed { false };    // Stage 3C: opt-in permits the guarded idle transition
     bool gfxOffSleepObserved { false };
+    const char *gfxOffStatus { "off" };
     bool wantKcq { false };
     // rdna4-hsa-abi=1: dispatch the LLVM-compiled kernel (shaders/store_magic_hsa.s)
     // with the standard HSA kernarg convention instead of the hand-written shader.

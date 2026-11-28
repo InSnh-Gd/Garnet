@@ -135,6 +135,7 @@ struct ScanState {
 	uint64_t consoleMc   { 0 };
 	uint64_t consoleBytes { 0 };
 	uint32_t width { 0 }, height { 0 }, pitchPx { 0 };
+	uint32_t otg         { 0 };
 	uint32_t gen         { 0 };         // bumped at every Acquire; a pin recorded under an older one is stale
 	rdna4scan::Table tbl   {};
 	rdna4scan::FcExt fc    {};

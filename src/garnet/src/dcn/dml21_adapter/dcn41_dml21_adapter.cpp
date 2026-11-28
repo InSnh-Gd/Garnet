@@ -151,6 +151,9 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 	if (!global.num_watermark_sets || global.num_watermark_sets > kMaxWatermarks) return false;
 	result.watermarkCount = global.num_watermark_sets;
 	result.compbufSegments = global.arb_regs.compbuf_size;
+	result.compbufReservedSpace64B = programming.informative.crb.compbuf_reserved_space_64b
+		? programming.informative.crb.compbuf_reserved_space_64b
+		: (global.arb_regs.compbuf_reserved_space_kbytes * 16u);
 	result.pstateStallThreshold = global.arb_regs.pstate_stall_threshold;
 	result.allowSdpifRateLimitWhenCstateReq = global.arb_regs.allow_sdpif_rate_limit_when_cstate_req != 0u;
 	result.uclkPstateSupported = programming.uclk_pstate_supported;

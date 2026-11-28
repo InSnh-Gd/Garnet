@@ -1218,6 +1218,8 @@ bool GarnetDriver::start(IOService *provider) {
 		RDNA4LOG("sleep: priority sleep/wake interest %s", sleepNotifier ? "registered" : "failed");
 	}
 	gBringup.gfxOffSleepObserved = sleepNotifier != nullptr;
+	setProperty("Garnet,GfxOff", "off");
+	setProperty("Garnet,SubVP", "off");
 	if (!haveDiscovery) {
 		RDNA4LOG("start: IP discovery unavailable — MMIO works, but no register map");
 	} else {

@@ -653,6 +653,7 @@ void GarnetDriver::runStages(uint32_t target) {
 	setProperty("Garnet,StageReached", static_cast<uint64_t>(ctx.reached), 32);
 	setProperty("Garnet,StageReachedName", amdgpu::stage_name(ctx.reached));
 	setProperty("Garnet,StageResult", static_cast<uint64_t>(r), 32);
+	setProperty("Garnet,GfxOff", ctx.gfxOffStatus ? ctx.gfxOffStatus : "off");
 	if (r != kIOReturnSuccess) setProperty("Garnet,StageFailed", amdgpu::stage_name(ctx.failedAt));
 	if (ctx.smuOnline) {
 		setProperty("SMU,FirmwareVersion", static_cast<uint64_t>(ctx.smuVersion), 32);

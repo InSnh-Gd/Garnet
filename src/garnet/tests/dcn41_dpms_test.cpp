@@ -590,6 +590,23 @@ int main() {
 		       "secondary DP OTG1 DPMS stays strictly within DCN41 allowlist");
 	}
 
+	// Non-OTG0 primary: when primary display is on OTG1, secondary DPMS on OTG0 is admitted
+	// and secondary DPMS on OTG1 is refused.
+	{
+		const SecondaryDpmsPlan allowOtg0 = plan_secondary_dpms(
+		    /*dpmsAllowed=*/true, /*otg=*/0u, /*snapValid=*/true, /*devOk=*/true,
+		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
+		expect(allowOtg0.action == SecondaryDpmsAction::Off,
+		       "secondary DPMS admits OTG0 when primary display is on OTG1");
+		const SecondaryDpmsPlan refuseOtg1 = plan_secondary_dpms(
+		    /*dpmsAllowed=*/true, /*otg=*/1u, /*snapValid=*/true, /*devOk=*/true,
+		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
+		expect(refuseOtg1.action == SecondaryDpmsAction::Refuse,
+		       "secondary DPMS refuses active primary OTG1");
+	}
+
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

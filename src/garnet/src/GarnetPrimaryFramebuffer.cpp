@@ -46,6 +46,7 @@ namespace {
 
 IOLock *gPrimaryFbLock = nullptr;
 AMDGarnetPrimaryFramebuffer *gPrimaryFbInstance = nullptr;
+volatile uint32_t gPrimaryActiveOtg = 4u;
 bool gSystemDisplayTransitionsBlocked = false;
 bool gSystemDisplayShutdown = false;
 
@@ -175,6 +176,10 @@ void garnet_primary_fb_resume_system_transitions() {
 
 bool garnet_primary_fb_transitions_blocked() {
 	return system_display_transitions_blocked();
+}
+
+uint32_t garnet_primary_fb_active_otg() {
+	return __atomic_load_n(&gPrimaryActiveOtg, __ATOMIC_ACQUIRE);
 }
 
 void garnet_primary_fb_drain_system_transitions() {
@@ -753,6 +758,7 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 	const rdna4ddcpad::DdcPadHw padHw { &m, cursor_rd_seg2, cursor_wr_seg2, ddcpad_sleep_ms };
 	const rdna4aux::ActiveOutput out = rdna4aux::detectActiveOutput(io);
 	fActiveOutput = out;
+	__atomic_store_n(&gPrimaryActiveOtg, out.found ? out.otg : 4u, __ATOMIC_RELEASE);
 	bool gotEdid = false;
 	auto *tmpEdid = static_cast<uint8_t *>(IOMalloc(rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks));
 	if (tmpEdid) {
@@ -1592,6 +1598,14 @@ void AMDGarnetPrimaryFramebuffer::syncFams2AtomicsLocked() {
 	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_SEQ_CST);
 }
 
+void AMDGarnetPrimaryFramebuffer::publishSubvpStatusLocked(GarnetDriver *driver, const char *status) {
+	if (!status) status = "off";
+	GarnetDriver *d = driver ? driver : retain_driver();
+	if (!d) return;
+	d->setProperty("Garnet,SubVP", status);
+	if (!driver) d->release();
+}
+
 rdna4pwr::Fams2ModeProof AMDGarnetPrimaryFramebuffer::currentFams2ProofLocked() const {
 	return rdna4fams2rt::kernel_build_proof(fFams2State, fFams2Allowed, fModeGeneration, fUclkUnpinTripped);
 }
@@ -1608,6 +1622,9 @@ void AMDGarnetPrimaryFramebuffer::resetFams2AfterWakeLocked() {
 	fFams2State = {};
 	fFams2State.underflowLatched = tripped;
 	syncFams2AtomicsLocked();
+	publishSubvpStatusLocked(nullptr, fSubvpStage == rdna4pwr::SubvpStage::kOff
+	                                      ? "off"
+	                                      : (tripped ? "fallback:underflow" : "fallback:wake"));
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
@@ -1641,6 +1658,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 		else if (fUclkFloor == UclkFloor::MayBeLowered) fUclkUnpinTripped = true;
 	}
 	syncFams2AtomicsLocked();
+	publishSubvpStatusLocked(d, rdna4fams2rt::subvp_disarm_status_string(fSubvpStage, reason));
 	if (ownDriver) d->release();
 }
 
@@ -1759,6 +1777,9 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 
 	const rdna4fams2rt::ArmResult arm = rdna4fams2rt::kernel_configure_mode(fFams2State, params);
 	syncFams2AtomicsLocked();
+	publishSubvpStatusLocked(driver, rdna4fams2rt::subvp_status_string(
+	                                     fSubvpStage, arm.outcome,
+	                                     fFams2State.underflowLatched || fUclkUnpinTripped));
 	if (fFams2State.subvpArmed && fCursorLock) {
 		IOLockLock(fCursorLock);
 		const bool curVis = fCursorVisible && !fCursorDpmsSuspended && fCursorHwAvailable;
@@ -2202,7 +2223,10 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 	IOLock *lk = primary_fb_lock();
 	if (lk) {
 		IOLockLock(lk);
-		if (gPrimaryFbInstance == this) gPrimaryFbInstance = nullptr;
+		if (gPrimaryFbInstance == this) {
+			gPrimaryFbInstance = nullptr;
+			__atomic_store_n(&gPrimaryActiveOtg, 4u, __ATOMIC_RELEASE);
+		}
 		IOLockUnlock(lk);
 	}
 

@@ -100,15 +100,16 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 
 static volatile uint32_t gScanFams2FaultPending = 0u;
 
-// Mirror HUBP0 address-only flips to DMCUB FAMS2 v2.1 under caller's held rdna4_display_txn
-// (never under gScan.lock). Fast-paths immediately when FAMS2 is inactive.
-static bool scan_fams2_passthrough_flip(uint64_t mc) {
+// Mirror active primary HUBP address-only flips to DMCUB FAMS2 v2.1 under caller's held
+// rdna4_display_txn (never under gScan.lock). Fast-paths immediately when FAMS2 is inactive.
+static bool scan_fams2_passthrough_flip(uint32_t activeOtg, uint64_t mc) {
 	const uint32_t route = dcn_fams2_flip_route();
 	if ((route & 0x80000000u) == 0u) return true;
 	const uint8_t otg = static_cast<uint8_t>((route >> 8) & 0xffu);
 	const uint32_t pipeMask = route & 0xffu;
-	if (otg != 0u || pipeMask != 1u) {
-		RDNA4LOG("rdna4scan: FAMS2 flip route mismatch (route=%#x); disarming FAMS2", route);
+	if (otg != activeOtg || activeOtg >= 4u || pipeMask != (1u << activeOtg)) {
+		RDNA4LOG("rdna4scan: FAMS2 flip route mismatch (route=%#x, activeOtg=%u); disarming FAMS2",
+		         route, activeOtg);
 		return false;
 	}
 	dcn41_dmub_cmd cmd {};
@@ -179,10 +180,11 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 			act = kActPoll;
 			continue;
 		}
+		const uint32_t restoreOtg = gScan.otg;
 		IOLockUnlock(l);
 		if (sendDmubFlip) {
 			sendDmubFlip = false;
-			if (!scan_fams2_passthrough_flip(consoleMc)) fams2FlipFailed = true;
+			if (!scan_fams2_passthrough_flip(restoreOtg, consoleMc)) fams2FlipFailed = true;
 		}
 		IOSleep(1);                       // a VUPDATE latches within one frame; polled, never waited for by interrupt
 		IOLockLock(l);
@@ -250,7 +252,7 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		const bool vupdateStalled = haveLastVupdates && (gScan.vupdates == lastVupdates);
 		lastVupdates = gScan.vupdates;
 		haveLastVupdates = true;
-		recoverVupdateAckUnderTxn(0u, vupdateStalled);
+		recoverVupdateAckUnderTxn(gScan.otg, vupdateStalled);
 		(void)scan_poll_locked(false);
 		// The live plane must still be the one acquired (covers --hold, where no Present would notice): every 50 ms.
 		ScanGeom g {};
@@ -462,7 +464,9 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		if (gScan.acquired || gScan.restoring) { rc = kBusy; break; }
 		if (__atomic_load_n(&gMt.busy, __ATOMIC_SEQ_CST) != 0u && !rdna4mt::hold_allows_acquire(gMt, sess)) { RDNA4LOG("rdna4scan: Acquire refused: a mode trial is running"); rc = kBusy; break; }   // 0.0.605; 0.0.609: except while a row-120 hold is UP and this session may take it (atomic words only, never the trial engine lock)
 		if (gDcn.flipHeld || gDcn.srcEnabled) { RDNA4LOG("rdna4scan: Acquire refused: dcnflip's pattern or a DCN interrupt source is already in use"); rc = kBusy; break; }
-		if (lit_otg() != 0) { RDNA4LOG("rdna4scan: Acquire refused: OTG0 is not the lit OTG"); rc = kNotReady; break; }
+		const int lit = lit_otg();
+		if (lit != 0) { RDNA4LOG("rdna4scan: Acquire refused: OTG0 is not the lit OTG (lit=%d)", lit); rc = kNotReady; break; }
+		gScan.otg = static_cast<uint32_t>(lit);
 		ScanGeom g {};
 		scan_read_geom(&g);
 		const uint32_t gw = geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc);
@@ -630,14 +634,15 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 		out[0] = id; out[1] = target; out[2] = gScan.vupdates;
 	} while (false);
 	bool needFams2FaultDisarm = false;
+	const uint32_t presentOtg = gScan.otg;
 	if (rc == kOk && flipMc != 0ull) {
 		IOLockUnlock(l);
-		needFams2FaultDisarm = !scan_fams2_passthrough_flip(flipMc);
+		needFams2FaultDisarm = !scan_fams2_passthrough_flip(presentOtg, flipMc);
 		IOLockLock(l);
 	}
 	// Heal any transient ihEntry() collision that raced with this held display lease
 	// (including across DMUB FAMS2_FLIP wait) immediately before releasing the lease.
-	recoverVupdateAckUnderTxn(0u, false);
+	recoverVupdateAckUnderTxn(presentOtg, false);
 	IOLockUnlock(l);
 	txn.release();
 	if (needFams2FaultDisarm) garnet_primary_fb_disarm_fams2_for_fault();

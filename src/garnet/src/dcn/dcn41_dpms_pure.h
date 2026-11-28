@@ -659,14 +659,15 @@ struct SecondaryDpmsPlan {
 };
 
 // Pure fail-closed admission check for GarnetDisplayNub::op_power().
-// Never admits primary OTG0, disables hardware action under garnet-dpms=0, requires an
+// Never admits the active primary OTG, disables hardware action under garnet-dpms=0, requires an
 // active HELD/pinned secondary plane, and refuses blanking while scanX holds GPU flips.
 inline SecondaryDpmsPlan plan_secondary_dpms(bool dpmsAllowed, uint32_t otg, bool snapValid,
                                              bool devOk, bool held, bool pinned,
-                                             bool scanXGpuHeld, bool wantOn, bool currentlyOff) {
+                                             bool scanXGpuHeld, bool wantOn, bool currentlyOff,
+                                             uint32_t primaryOtg = 0u) {
 	if (!dpmsAllowed) return { SecondaryDpmsAction::Refuse, "garnet-dpms=0" };
 	if (!snapValid) return { SecondaryDpmsAction::Refuse, "no-snapshot" };
-	if (otg == 0u || otg >= 4u) return { SecondaryDpmsAction::Refuse, "invalid-or-primary-otg" };
+	if (otg >= 4u || otg == primaryOtg) return { SecondaryDpmsAction::Refuse, "invalid-or-primary-otg" };
 	if (!devOk || !held || !pinned) return { SecondaryDpmsAction::Refuse, "plane-not-held" };
 	if (wantOn && !currentlyOff) return { SecondaryDpmsAction::NoOp, "already-on" };
 	if (!wantOn && currentlyOff) return { SecondaryDpmsAction::NoOp, "already-off" };

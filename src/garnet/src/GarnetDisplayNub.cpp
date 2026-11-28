@@ -286,6 +286,7 @@ int op_power(void *nub, uint32_t state) {
 
 	const GarnetDispSnap &snap = gSnap[slot];
 	const uint32_t otg = snap.otg;
+	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
 	const bool snapOk = (garnetdisp_snap_valid(&snap) == GARNET_DSV_OK);
 	SecondaryDpmsSlot &st = gDpmsSlot[slot];
 
@@ -293,7 +294,7 @@ int op_power(void *nub, uint32_t state) {
 	// before contending on rdna4_display_txn.
 	const rdna4dpms::SecondaryDpmsPlan prePlan = rdna4dpms::plan_secondary_dpms(
 	    dpmsAllowed, otg, snapOk, /*devOk=*/true, /*held=*/true, /*pinned=*/true,
-	    /*scanXGpuHeld=*/false, wantOn, st.dpmsOff);
+	    /*scanXGpuHeld=*/false, wantOn, st.dpmsOff, primaryOtg);
 	if (prePlan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
 		IOLockUnlock(gPowerLock);
 		return 0;
@@ -334,7 +335,7 @@ int op_power(void *nub, uint32_t state) {
 	if (otg >= 1u && otg <= 2u) rdna4dcn::fbView(&view, otg);
 	const bool scanXGpu = (otg >= 1u && otg <= 2u) && (rdna4dcn::scanXGpuHeld(otg) != 0u);
 	const rdna4dpms::SecondaryDpmsPlan plan = rdna4dpms::plan_secondary_dpms(
-	    dpmsAllowed, otg, snapOk, view.devOk, view.held, view.pinned, scanXGpu, wantOn, st.dpmsOff);
+	    dpmsAllowed, otg, snapOk, view.devOk, view.held, view.pinned, scanXGpu, wantOn, st.dpmsOff, primaryOtg);
 	if (plan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
 		driver->release();
 		IOLockUnlock(gPowerLock);
@@ -371,7 +372,7 @@ int op_power(void *nub, uint32_t state) {
 	int rc = 0;
 	if (plan.action == rdna4dpms::SecondaryDpmsAction::Off) {
 		const rdna4aux::ActiveOutput out = rdna4aux::detectOutputForOtg(hw.auxIo, otg);
-		if (!out.found || out.otg != otg || out.otg == 0u) {
+		if (!out.found || out.otg != otg || out.otg == primaryOtg) {
 			FBLOG("secondary DPMS OFF refused (index %u OTG%u): active output not detected", snap.index, otg);
 		} else {
 			ctx.out = out;
@@ -410,7 +411,7 @@ int op_power(void *nub, uint32_t state) {
 			}
 		}
 	} else {
-		if (!st.out.found || st.out.otg != otg || st.out.otg == 0u) {
+		if (!st.out.found || st.out.otg != otg || st.out.otg == primaryOtg) {
 			rc = -1;
 		} else {
 			ctx.out = st.out;

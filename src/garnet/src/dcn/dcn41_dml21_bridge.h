@@ -101,6 +101,7 @@ struct StreamResult {
 
 struct Result {
 	uint32_t compbufSegments, watermarkCount;
+	uint32_t compbufReservedSpace64B;
 	uint32_t pstateStallThreshold;
 	bool allowSdpifRateLimitWhenCstateReq;
 	Watermarks watermarks[kMaxWatermarks];

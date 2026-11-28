@@ -19,6 +19,7 @@ mkdir -p "$OUT"
     cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2)
 LIB="$OUT/target/x86_64-apple-darwin/release/libgarnetxlate.dylib"
 [ "$(lipo -archs "$LIB")" = x86_64 ] || dep_fail "$LIB is not thin x86_64"
+install_name_tool -id @rpath/libgarnetxlate.dylib "$LIB"
 dep_write_rev "$LIB" metal2vulkan
 bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$LIB"
 echo "$LIB"

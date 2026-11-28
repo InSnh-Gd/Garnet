@@ -76,8 +76,10 @@
 #include "amdgpu_log.h"
 
 #ifdef KERNEL
+#include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+IOService *garnet_driver_service_retained(void);
 #endif
 #include <kern/clock.h>
 #include <kern/thread.h>          // current_thread(): the owner of the shared mailbox lock (0.0.604)
@@ -1121,10 +1123,21 @@ gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
     return kIOReturnSuccess;
 }
 
+static void gfx_off_publish_faulted()
+{
+#ifdef KERNEL
+    if (IOService *svc = garnet_driver_service_retained()) {
+        svc->setProperty("Garnet,GfxOff", "faulted");
+        svc->release();
+    }
+#endif
+}
+
 kern_return_t
 gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent event)
 {
     kern_return_t result = kIOReturnSuccess;
+    bool newlyFaulted = false;
 #ifdef KERNEL
     bool syncTimer = false;
 #endif
@@ -1181,11 +1194,14 @@ gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent event)
             syncTimer = true;
 #endif
             if (act != rdna4gfxoff::Action::None) {
+                const bool wasFaulted = smu.gfxoff.faulted;
                 result = smu_set_gfx_off(dev, false);
                 smu.gfxoff.finish_disable(result == kIOReturnSuccess);
+                newlyFaulted = !wasFaulted && smu.gfxoff.faulted;
             }
         }
     }
+    if (newlyFaulted) gfx_off_publish_faulted();
 #ifdef KERNEL
     if (syncTimer) gfx_off_sync_timer(smu);
 #endif
@@ -1239,6 +1255,7 @@ kern_return_t
 gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow)
 {
     kern_return_t result = kIOReturnSuccess;
+    bool newlyFaulted = false;
 #ifdef KERNEL
     bool syncTimer = false;
 #endif
@@ -1279,8 +1296,10 @@ gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow)
             break;
         }
         case rdna4gfxoff::Action::SendDisallow: {
+            const bool wasFaulted = smu.gfxoff.faulted;
             result = smu_set_gfx_off(dev, false);
             smu.gfxoff.commit(act, result == kIOReturnSuccess);
+            newlyFaulted = !wasFaulted && smu.gfxoff.faulted;
             if (result != kIOReturnSuccess) {
                 SMU_LOG("gfx_off_ctrl: DisallowGfxOff FAILED (kr=0x%x) — latching fail-safe",
                         (unsigned)result);
@@ -1300,6 +1319,7 @@ gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow)
             return kIOReturnInternalError;
         }
     }
+    if (newlyFaulted) gfx_off_publish_faulted();
 #ifdef KERNEL
     if (syncTimer) gfx_off_sync_timer(smu);
 #endif

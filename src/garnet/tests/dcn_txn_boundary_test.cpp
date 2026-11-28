@@ -183,6 +183,7 @@ struct ScanGlobals {
 	bool wantRestore;
 	const char *wantWhy;
 	uint32_t width, height, pitchPx;
+	uint32_t otg { 0u };
 	uint64_t lastActivityNs;
 	uint64_t wdRestores;
 	uint64_t vupdates;

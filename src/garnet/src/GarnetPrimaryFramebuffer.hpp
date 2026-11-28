@@ -31,6 +31,7 @@ void garnet_primary_fb_block_system_transitions(bool shutdown);
 void garnet_primary_fb_resume_system_transitions();
 bool garnet_primary_fb_transitions_blocked();
 void garnet_primary_fb_drain_system_transitions();
+uint32_t garnet_primary_fb_active_otg();
 void garnet_primary_fb_notify_vbl(uint32_t otg);
 void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 IOMemoryDescriptor *rdna4_scanout_descriptor(bool viaFramebuffer);
@@ -118,6 +119,7 @@ private:
 	                            uint64_t pixelClockHz, bool dscEnabled);
 	void optimizeDet0AndUclkLocked(GarnetDriver *driver);
 	void syncFams2AtomicsLocked();
+	void publishSubvpStatusLocked(GarnetDriver *driver, const char *status);
 	rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const;
 	uint32_t currentDet0BytesLocked() const;
 	void resetFams2AfterWakeLocked();

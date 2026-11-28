@@ -112,6 +112,9 @@ constexpr uint32_t kSeg2HubpReq0FlipCtrl     = 0x0613u; // HUBPREQ0_DCSURF_FLIP_
 constexpr uint32_t kSeg2HubpReq0FlipCtrl2    = 0x0614u; // HUBPREQ0_DCSURF_FLIP_CONTROL2
 constexpr uint32_t kSeg2HubpReq0ExpMode      = 0x0620u; // HUBPREQ0_DCN_EXPANSION_MODE
 constexpr uint32_t kSeg2HubpReq0GlobalTtu    = 0x0622u; // HUBPREQ0_DCN_GLOBAL_TTU_CNTL
+constexpr uint32_t kSeg2HubpReq0VmSysAperLow  = 0x062cu; // HUBPREQ0_DCN_VM_SYSTEM_APERTURE_LOW_ADDR (abs 0x3aec)
+constexpr uint32_t kSeg2HubpReq0VmSysAperHigh = 0x062du; // HUBPREQ0_DCN_VM_SYSTEM_APERTURE_HIGH_ADDR (abs 0x3aed)
+constexpr uint32_t kSeg2HubpReq0VmL1TlbCntl   = 0x063au; // HUBPREQ0_DCN_VM_MX_L1_TLB_CNTL (abs 0x3afa)
 constexpr uint32_t kSeg2HubpReq0Prefetch     = 0x063fu; // HUBPREQ0_PREFETCH_SETTINGS
 constexpr uint32_t kSeg2HubpReq0PrefetchC    = 0x0640u; // HUBPREQ0_PREFETCH_SETTINGS_C
 constexpr uint32_t kSeg2HubpReq0Vblank0      = 0x0641u; // HUBPREQ0_VBLANK_PARAMETERS_0
@@ -852,6 +855,18 @@ inline bool mirror_main_hubp_to_phantom(const rdna4det::Hw &hw, uint32_t mainPip
 		const uint32_t val = hw.rdSeg2(hw.cookie, off + mh);
 		if (val == UINT32_MAX || !hw.wrSeg2(hw.cookie, off + ph, val)) return false;
 	}
+	// Conditionally mirror per-HUBP VM aperture / L1 TLB registers only when the live
+	// main pipe programmed a non-zero value (zero writes when VBIOS leaves them zero).
+	static constexpr uint32_t kConditionalVmOffsets[] = {
+		kSeg2HubpReq0VmSysAperLow,
+		kSeg2HubpReq0VmSysAperHigh,
+		kSeg2HubpReq0VmL1TlbCntl,
+	};
+	for (uint32_t off : kConditionalVmOffsets) {
+		const uint32_t val = hw.rdSeg2(hw.cookie, off + mh);
+		if (val == UINT32_MAX) return false;
+		if (val != 0u && !hw.wrSeg2(hw.cookie, off + ph, val)) return false;
+	}
 
 	const uint32_t phVpDim = ((phantomVActive & 0xffffu) << 16) | vpWidth;
 	return program_hubp_rq_dlg(hw, phantomPipe, mainRet, r) &&
@@ -1406,7 +1421,10 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		return res;
 	}
 	rdna4det::HubbubWatermarks wm {};
-	if (!rdna4det::program_compbuf_reserved_space(ops.hw) ||
+	const uint32_t compbufRsv64B =
+		plan.solved.compbufReservedSpace64B ? plan.solved.compbufReservedSpace64B
+		                                    : rdna4det::kCompbufRsvSpaceDcn401;
+	if (!rdna4det::program_compbuf_reserved_space(ops.hw, compbufRsv64B) ||
 	    !convert_watermarks(plan.solved, wm) ||
 	    !rdna4det::program_hubbub_watermarks(ops.hw, wm, /*safeToLower=*/true) ||
 	    !rdna4det::program_hubbub_arbiter(ops.hw, plan.solved.pstateStallThreshold,
@@ -1546,6 +1564,40 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		res.outcome = ArmOutcome::kSubvpStage2Dmub;
 	}
 	return res;
+}
+
+inline const char *subvp_status_string(rdna4pwr::SubvpStage stage,
+                                       ArmOutcome outcome,
+                                       bool underflowLatched = false) {
+	if (stage == rdna4pwr::SubvpStage::kOff) return "off";
+	if (underflowLatched) return "fallback:underflow";
+	switch (outcome) {
+	case ArmOutcome::kSubvpArmed:        return "active";
+	case ArmOutcome::kSubvpStage1Mmio:   return "staged:1";
+	case ArmOutcome::kSubvpStage2Dmub:   return "staged:2";
+	case ArmOutcome::kSubvpStage3Dalsmc: return "staged:3";
+	case ArmOutcome::kFams2Armed:
+	case ArmOutcome::kA3Only:            return "not-needed";
+	case ArmOutcome::kLegacyFallback:    return "fallback:legacy";
+	case ArmOutcome::kFailedClosed:      return "fallback:failed-closed";
+	}
+	return "fallback:unknown";
+}
+
+inline const char *subvp_disarm_status_string(rdna4pwr::SubvpStage stage,
+                                              DisarmReason reason) {
+	if (stage == rdna4pwr::SubvpStage::kOff) return "off";
+	switch (reason) {
+	case DisarmReason::Underflow:        return "fallback:underflow";
+	case DisarmReason::CursorIneligible: return "fallback:cursor";
+	case DisarmReason::DpmsOff:          return "fallback:dpms-off";
+	case DisarmReason::SleepOrShutdown:  return "fallback:sleep";
+	case DisarmReason::DriverStop:       return "off";
+	case DisarmReason::Modeset:          return "fallback:modeset";
+	case DisarmReason::ScanoutAcquire:   return "fallback:scanout";
+	case DisarmReason::LeaseContention:  return "fallback:lease";
+	}
+	return "fallback:disarmed";
 }
 
 } // namespace rdna4fams2rt

@@ -944,24 +944,34 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         INIT_LOG("Stage 3C: GFX12 clock gating disabled by boot-arg garnet-gfx-cg=0");
     }
 
+    uint32_t goArg = 0u;
+    bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
+    const bool goRequested = rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg);
+    ctx.gfxOffStatus = "off";
     if (plan.allowGfxOff && ctx.reached >= BringupStage::SDMAInit &&
         !ctx.gfxOffAllowed && !ctx.dev->graphicsPowerQuarantined()) {
-        uint32_t goArg = 0u;
-        bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
-        if (rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg) && !ctx.gfxOffSleepObserved) {
+        const char *refusal = nullptr;
+        if (goRequested && !ctx.gfxOffSleepObserved) {
             INIT_LOG("GFXOFF opt-in refused: power notifications unavailable");
+            refusal = "refused:no-sleep-notifier";
             goPresent = false;
         }
-        if (rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg) &&
+        if (goRequested && refusal == nullptr &&
             (!ctx.doorbellPathReady || !sdma_doorbells_proven(*ctx.dev, ctx.sdma))) {
             INIT_LOG("GFXOFF opt-in refused: SDMA BAR2 fence round trip not proven");
+            refusal = "refused:sdma-doorbell";
             goPresent = false;
         }
         kern_return_t gor = gfx_off_boot_init(*ctx.dev, ctx.smu, goPresent, goArg, &ctx.gfxOffAllowed);
-        if (rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg)) {
+        if (refusal != nullptr) {
+            ctx.gfxOffStatus = refusal;
+        } else if (goRequested) {
+            ctx.gfxOffStatus = ctx.gfxOffAllowed ? "armed" : "refused:init-failed";
             INIT_LOG("Stage 3C: opt-in SMU GFXOFF %s (%#x)",
                      ctx.gfxOffAllowed ? "ARMED" : "FAILED", gor);
         }
+    } else if (goRequested && !ctx.gfxOffAllowed) {
+        ctx.gfxOffStatus = ctx.dev->graphicsPowerQuarantined() ? "refused:quarantined" : "refused:not-ready";
     }
 
     // With GFX12 CGCG/CGLS active, the activity-driven idle governor

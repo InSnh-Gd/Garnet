@@ -1886,6 +1886,65 @@ void test_arbiter_inbox0_lock_and_flip_route_guards() {
 	}
 }
 
+void test_vm_mirror_compbuf_rsv_and_subvp_status() {
+	// (1) Conditional VM register mirroring: zero on main -> zero writes to phantom;
+	//     non-zero on main -> exact mirror to phantom.
+	const auto mode = mode_uhd_high_refresh_dsc();
+	rdna4fams2rt::SolvePlan plan {};
+	expect(rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, mode), &rdna4dml::solve, plan) &&
+	       plan.valid && plan.solved.compbufReservedSpace64B > 0u,
+	       "DML2.1 plan exports non-zero compbufReservedSpace64B");
+
+	auto wroteSeg2 = [](const MockRuntime &hw, uint32_t off) {
+		for (uint32_t w : hw.writeLog) {
+			if (w == off) return true;
+		}
+		return false;
+	};
+
+	{
+		MockRuntime hw(0u);
+		rdna4fams2rt::RuntimeState state {};
+		plan.solved.compbufReservedSpace64B = 320u;
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 91u), plan);
+		const uint32_t ph = arm.phantomPipe * rdna4det::kSeg2HubpStride;
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed &&
+		       (hw.regs[rdna4det::kSeg2CompbufRsvSpace] & rdna4det::kCompbufRsvSpaceMask) == 320u &&
+		       !wroteSeg2(hw, rdna4fams2rt::kSeg2HubpReq0VmSysAperLow + ph) &&
+		       !wroteSeg2(hw, rdna4fams2rt::kSeg2HubpReq0VmSysAperHigh + ph) &&
+		       !wroteSeg2(hw, rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl + ph) &&
+		       !hw.allowlistViolation,
+		       "DML2.1 compbufReservedSpace64B programs hardware and skips zero main VM regs");
+	}
+	{
+		MockRuntime hw(0u);
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperLow]  = 0x00800000u;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperHigh] = 0x0083ffffu;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl]   = 0x00000015u;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 92u), plan);
+		const uint32_t ph = arm.phantomPipe * rdna4det::kSeg2HubpStride;
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperLow + ph]  == 0x00800000u &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperHigh + ph] == 0x0083ffffu &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl + ph]   == 0x00000015u &&
+		       !hw.allowlistViolation,
+		       "non-zero main HUBP VM aperture/L1 TLB regs mirror cleanly onto phantom HUBP");
+	}
+
+	// (2) IORegistry Garnet,SubVP status contract strings.
+	expect(std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kOff, rdna4fams2rt::ArmOutcome::kA3Only), "off") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kFullUnpin, rdna4fams2rt::ArmOutcome::kSubvpArmed), "active") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kPhantomMmioOnly, rdna4fams2rt::ArmOutcome::kSubvpStage1Mmio), "staged:1") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kFams2Config, rdna4fams2rt::ArmOutcome::kSubvpStage2Dmub), "staged:2") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kDalsmcCab, rdna4fams2rt::ArmOutcome::kSubvpStage3Dalsmc), "staged:3") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kFullUnpin, rdna4fams2rt::ArmOutcome::kA3Only), "not-needed") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_status_string(rdna4pwr::SubvpStage::kFullUnpin, rdna4fams2rt::ArmOutcome::kSubvpArmed, true), "fallback:underflow") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_disarm_status_string(rdna4pwr::SubvpStage::kFullUnpin, rdna4fams2rt::DisarmReason::CursorIneligible), "fallback:cursor") == 0 &&
+	       std::strcmp(rdna4fams2rt::subvp_disarm_status_string(rdna4pwr::SubvpStage::kOff, rdna4fams2rt::DisarmReason::Underflow), "off") == 0,
+	       "subvp_status_string matches Garnet.app IORegistry contract");
+}
+
 } // namespace
 
 int main() {
@@ -1899,6 +1958,7 @@ int main() {
 	test_surface_validation_scanout_and_pin_failure();
 	test_staged_subvp_isolation_and_dalsmc_rollback();
 	test_arbiter_inbox0_lock_and_flip_route_guards();
+	test_vm_mirror_compbuf_rsv_and_subvp_status();
 	std::printf("dcn41_fams2_runtime_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }
