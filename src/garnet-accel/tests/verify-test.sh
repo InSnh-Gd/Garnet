@@ -89,17 +89,17 @@ grep -Fq 'PASS  target macOS 26.x (26.7.2 / 25G332)' "$work/output"
 grep -Fq 'PASS  verification complete' "$work/output"
 ! grep -Fq 'FAIL  ' "$work/output"
 
-export STUB_LOADED='as.vit9696.Lilu com.hackintosh.AMDRadeonRDNA4 com.hackintosh.RDNA4FB'
+export STUB_LOADED='as.vit9696.Lilu com.rdna4.bringup com.hackintosh.RDNA4FB'
 export STUB_AUX='org.garnet.accel /Library/Extensions/GarnetAccel.kext
 com.hackintosh.RDNA4FB /Library/Extensions/RDNA4FB.kext
-com.hackintosh.AMDRadeonRDNA4 /Library/Extensions/AMDRadeonRDNA4.kext'
+com.rdna4.bringup /Library/Extensions/RDNA4Bringup.kext'
 run_verify 1
 grep -Fq 'FAIL  required boot component is not loaded: org.garnet.driver' "$work/output"
 grep -Fq 'FAIL  conflicting legacy kext is loaded: as.vit9696.Lilu' "$work/output"
-grep -Fq 'FAIL  conflicting legacy kext is loaded: com.hackintosh.AMDRadeonRDNA4' "$work/output"
+grep -Fq 'FAIL  conflicting legacy kext is loaded: com.rdna4.bringup' "$work/output"
 grep -Fq 'FAIL  conflicting legacy kext is loaded: com.hackintosh.RDNA4FB' "$work/output"
 grep -Fq 'FAIL  legacy RDNA4FB is in the aux KC' "$work/output"
-grep -Fq 'FAIL  AMDRadeonRDNA4 display plugin is in the aux KC' "$work/output"
+grep -Fq 'FAIL  conflicting legacy RDNA4/Lilu kext is in the aux KC' "$work/output"
 
 unset STUB_LOADED STUB_AUX
 export STUB_INSPECT_FAIL=1 STUB_SHOWLOADED_FAIL=1

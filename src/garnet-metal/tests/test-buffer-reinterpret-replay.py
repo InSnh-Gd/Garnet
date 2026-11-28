@@ -4,6 +4,7 @@ import argparse
 import ctypes as C
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -17,10 +18,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("translator", "vulkan", "replay", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--m2v-dir", type=Path, default=os.getenv("GARNET_M2V_SRC") or None)
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=False)
-    fixture = Path(__file__).resolve().parents[3] / "third-party/metal2vulkan-rdna4/garnetxlate/tests/fixtures/descriptor_reinterpret.ll"
+    for suffix in ("M2V_SRC", "M2V_DIR", "XLATE_LIB"):
+        if "RDNA4_" + suffix in os.environ:
+            parser.error(f"RDNA4_{suffix} is retired; use GARNET_M2V_SRC and an explicit translator path")
+    if args.m2v_dir is None:
+        parser.error("set GARNET_M2V_SRC or pass --m2v-dir")
+    fixture = args.m2v_dir / "garnetxlate/tests/fixtures/descriptor_reinterpret.ll"
     source = fixture.read_text()
+    args.output.mkdir(parents=True, exist_ok=False)
     start = source.index("define void @reinterpret_helper(")
     end = source.index("\n}", start) + 2
     helper = source[start:end].encode()

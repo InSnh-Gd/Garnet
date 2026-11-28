@@ -1190,7 +1190,7 @@ struct GarnetCoreTestsRunner {
         // 10+ invalid config cases
         try verifyCase("bad-garnet-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Garnet.kext", true)]), mode: .full, expectValid: false)
         try verifyCase("bad-accel-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("GarnetAccel.kext", true)]), mode: .full, expectValid: false)
-        try verifyCase("bad-legacy-kext", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("AMDRadeonRDNA4.kext", true)]), mode: .full, expectValid: false)
+        try verifyCase("bad-legacy-kext", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("RDNA4FB.kext", true)]), mode: .full, expectValid: false)
         try verifyCase("bad-missing-pcibar-16g", makeOCPlist(exts: [("Lilu.kext", true)]), mode: .full, expectValid: false)
         try verifyCase("bad-pcibar-enabled-small", makeOCPlist(
             exts: [("GarnetPCIBarCompat.kext", true)],
@@ -1490,9 +1490,6 @@ struct GarnetCoreTestsRunner {
         // Create a foreign kext & garnettest binary in sysRoot
         let foreignPath = "/Library/Extensions/VirtualSMC.kext"
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Extensions/VirtualSMC.kext"), withIntermediateDirectories: true)
-        let legacyMtlBundleURL = sysRoot.appendingPathComponent("Library/GPUBundles/AMDRadeonRDNA4MTLDriver.bundle")
-        try fm.createDirectory(at: legacyMtlBundleURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-        try Data("legacy-0.1.0".utf8).write(to: legacyMtlBundleURL.appendingPathComponent("Contents/Info.plist"))
         mock.foreignAuxKexts = [("as.vit9696.VirtualSMC", foreignPath)]
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/KernelCollections"), withIntermediateDirectories: true)
         try Data("preexisting-aux".utf8).write(to: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc"))
@@ -1552,7 +1549,6 @@ struct GarnetCoreTestsRunner {
                   && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
                   && $0.args[4].hasSuffix("/Library/GPUBundles/GarnetMetal.bundle")
               }))
-        check("Legacy 0.1.0 AMDRadeonRDNA4MTLDriver.bundle retired", !fm.fileExists(atPath: legacyMtlBundleURL.path))
 
         // Denylist persistence + upgrade test
         let mockApp = tempRoot.appendingPathComponent("MockHeavyApp.app")

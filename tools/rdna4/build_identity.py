@@ -45,7 +45,6 @@ AMFIANCHOR_EXECUTABLE = "AMFIAnchor"
 RECOVER_EFI_REL = "optional/GarnetRecover.efi"
 DELIVERY_FORMAT = "garnet-delivery-v1"
 LEGACY_IDENTITY_TOKENS = (
-    b"AMDRadeonRDNA4",
     b"as.vit9696.Lilu",
     b"RDNA4FB",
     b"RDNA4Bringup",
@@ -273,34 +272,6 @@ def generated_source_excludes(source):
         elif path.is_file() and (path.name.endswith(".log") or path.name == ".DS_Store"):
             excludes.add(path.name)
     return excludes
-
-
-def series_patches(patches_dir):
-    series = patches_dir / "series"
-    try:
-        lines = series.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
-        raise IdentityError("cannot read patch series {}: {}".format(series, error)) from error
-    patches = []
-    for number, raw in enumerate(lines, 1):
-        name = raw.strip()
-        if not name or name.startswith("#"):
-            continue
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
-            raise IdentityError(
-                "{}:{}: patch must be a plain filename: {!r}".format(
-                    series, number, name
-                )
-            )
-        patch = patches_dir / name
-        if not patch.is_file():
-            raise IdentityError("{}:{}: missing patch {}".format(series, number, patch))
-        if name in patches:
-            raise IdentityError("{}:{}: duplicate patch {}".format(series, number, name))
-        patches.append(name)
-    if not patches:
-        raise IdentityError("{}: patch series is empty".format(series))
-    return series, patches
 
 
 def stage_tree(source, excludes, env=None):
@@ -1122,7 +1093,7 @@ def command_local_source(args):
         ignored_inputs.discard(output_relative)
 
     entries = []
-    patch_entries = []
+    deps_lock_sha256 = None
     for relative in sorted(tracked | untracked | ignored_inputs):
         entry_type, mode, digest = local_source_entry(repo, relative)
         path_text = os.fsdecode(relative)
@@ -1130,15 +1101,12 @@ def command_local_source(args):
             entry_type, mode, digest, json.dumps(path_text, ensure_ascii=True)
         )
         entries.append(line)
-        if (
-            path_text.startswith("mesa-patches/")
-            or path_text.startswith("patches/")
-            or "/patches/" in path_text
-        ):
-            patch_entries.append(line)
+        if path_text == "deps/deps.lock" and entry_type == "F":
+            deps_lock_sha256 = digest
 
+    if deps_lock_sha256 is None:
+        raise IdentityError("missing regular dependency lockfile: deps/deps.lock")
     canonical = "".join(entries)
-    patch_canonical = "".join(patch_entries)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         "# RDNA4 local source snapshot v1\n"
@@ -1155,10 +1123,7 @@ def command_local_source(args):
         "local_source.tracked_count": str(len(tracked)),
         "local_source.untracked_count": str(len(untracked)),
         "local_source.ignored_input_count": str(len(ignored_inputs)),
-        "local_source.patch_count": str(len(patch_entries)),
-        "local_source.patch_digest": sha256_bytes(
-            patch_canonical.encode("utf-8")
-        ),
+        "local_source.deps_lock_sha256": deps_lock_sha256,
         "local_source.sidecar": output.name,
     }
     for key, value in values.items():

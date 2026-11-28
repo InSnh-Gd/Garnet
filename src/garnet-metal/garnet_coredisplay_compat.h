@@ -1,7 +1,4 @@
-// Version-independent CoreDisplay verification for the bound AMD primary framebuffer.
-// Naming the class AMDGarnetPrimaryFramebuffer makes CoreDisplay's native vendor
-// classifier recognize the framebuffer without dyld shared cache offset patching
-// (technique credited to RX4Darwin/AMDRadeonRDNA4.kext commit b4751220, BSD 3-Clause).
+// Verify the bound primary framebuffer. CoreDisplay uses the AMD class prefix to identify its vendor.
 #ifndef RDNA4_COREDISPLAY_COMPAT_H
 #define RDNA4_COREDISPLAY_COMPAT_H
 

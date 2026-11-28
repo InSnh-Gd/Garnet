@@ -17,18 +17,26 @@ below matches the scripts directly.
   com.navi44.desktop-test com.rdna4.translate com.rdna4.native com.rdna4.native-translate`);
   `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
   managed IDs `com.rdna4.accelprobe com.rdna4.bringup com.hackintosh.RDNA4FB
-  com.hackintosh.AMDRadeonRDNA4 com.navi48.accelprobe org.garnet.driver`) and `rebuild_aux`.
+  com.navi48.accelprobe org.garnet.driver`) and `rebuild_aux`.
   `AUX_OURS` names managed components to exclude when preserving foreign Aux KC extensions. The
   current delivery installs both `Garnet.kext` and `GarnetAccel.kext` into
-  `/Library/Extensions` and adds both to the Aux KC (no `Lilu.kext` or `AMDRadeonRDNA4.kext`
-  dependency). `Garnet.kext` inherits `IOFramebuffer` (`IOGraphicsFamily`), which exists only in
+  `/Library/Extensions` and adds both to the Aux KC without a `Lilu.kext` dependency.
+  `Garnet.kext` inherits `IOFramebuffer` (`IOGraphicsFamily`), which exists only in
   `SystemKernelExtensions.kc` on macOS 26.x and cannot be prelinked into OpenCore's `BootKC`.
-  Retired pre-Garnet `RDNA4*`/`Navi48*`/`AMDRadeonRDNA4`
+  Retired pre-Garnet `RDNA4*`/`Navi48*`
   artefacts are backup-and-remove only after bundle identity verification. Never run directly.
-- `build-radv.sh MESA_SRC OUT_DIR`: builds x86_64 `libvulkan_radeon.dylib` from Mesa
-  `f5cb8ee` plus `mesa-patches/*.patch` (fails if a patch does not apply or legacy strings leak).
-- `build-xlate.sh M2V_SRC OUT_DIR`: builds x86_64 `libgarnetxlate.dylib` from the
-  `metal2vulkan` fork at `43c46ac` plus `third-party/metal2vulkan-rdna4/patches/*`.
+- `fetch-deps.sh OUT_DIR`: fetches the commits in [`deps/deps.lock`](../../deps/deps.lock)
+  into `OUT_DIR/mesa` and `OUT_DIR/metal2vulkan`, outside the Garnet checkout. Existing
+  checkouts must match the pins and be clean. `GARNET_MESA_FETCH_URL` and
+  `GARNET_M2V_FETCH_URL` can point to local mirrors.
+- `build-radv.sh [MESA_SRC] OUT_DIR` and `build-xlate.sh [M2V_SRC] OUT_DIR` build the
+  x86_64 dylibs directly from `GARNET_MESA_SRC` and `GARNET_M2V_SRC` (or the given paths).
+  Each writes a `.garnet-rev` sidecar. `GARNET_ALLOW_UNPINNED_DEPS=1` permits a different
+  revision or dirty checkout for local testing and records the actual revision and dirty bit.
+- `radv-guard.sh` and `xlate-guard.sh` check the dylib exports and sidecars.
+  `GARNET_ALLOW_STALE_RADV=1` and `GARNET_ALLOW_STALE_XLATE=1` skip only freshness checks.
+  A library built from an unpinned or dirty checkout still needs the corresponding stale opt-in.
+  `check-dep-abi.py` compares the native ABI and translator declarations with both forks.
 - `build_identity.py`: verifies standalone Garnet/GarnetAccel bundle identities (including
   rejecting any `Lilu` dependency or legacy token), deterministic local tracked-plus-untracked
   source snapshots, and the `garnet-delivery-v1` manifest contract. `build-all.sh` invokes it;
@@ -36,20 +44,21 @@ below matches the scripts directly.
 - `build-all.sh OUT_DIR`: builds one matched, signed standalone Garnet payload (`$PWD/payload`,
   outside the repo). Needs `MKSDK`, `GARNET_LAYOUT_OUT`, `GARNET_KC_WORK` dirs; `CHIPS`
   (default `navi44`, only `navi44`/`navi48`; `RDNA4_RELEASE=1` enforces `navi44` and implies
-  `RDNA4_BUILD_PCIBARCOMPAT=1`); `RDNA4_RADV_LIB` or `RDNA4_MESA_SRC`;
-  `RDNA4_XLATE_LIB` or `RDNA4_M2V_SRC`; `RDNA4_VK_INC` (default `-I$RDNA4_MESA_SRC/include`);
+  `RDNA4_BUILD_PCIBARCOMPAT=1`); `GARNET_RADV_LIB` or `GARNET_MESA_SRC`;
+  `GARNET_XLATE_LIB` or `GARNET_M2V_SRC`; `RDNA4_VK_INC` (default `-I$GARNET_MESA_SRC/include`);
   `RDNA4_RELEASE` (`0` default dev layout, `1` Navi 44 release payload layout requiring
   `src/garnet/firmware/LICENSE.amdgpu` or `RDNA4_AMD_FIRMWARE_LICENSE`); optional
   `RDNA4_RECOVER_EFI` (prebuilt x86_64 `GarnetRecover.efi`), `GARNET_SIGN_CA_DIR`, and
   `GARNET_AMFIANCHOR_KEXT` (dual-track `AMFIAnchor` code-signing CA path).
   `GARNET_KC_WORK` is the directory holding `kc/` and `kexts/` carved from the target OS, used by the
   accel trampoline generator. Verifies bundle ids, rejects `Lilu` dependencies and legacy tokens
-  (`Navi48Bringup|Navi48Metal|RDNA4Bringup|RDNA4Accel|RDNA4Metal|AMDRadeonRDNA4|com.navi48|n48m`),
+  (`Navi48Bringup|Navi48Metal|RDNA4Bringup|RDNA4Accel|RDNA4Metal|com.navi48|n48m`),
   and writes `MANIFEST.txt` plus `SHA256SUMS` starting with the `garnet-delivery-v1` installer
   contract plus machine-readable input/output identity keys (`SOURCE_IDENTITY_SHA256`,
   `INPUT_IDENTITIES_SHA256`, `REPOSITORY_DIFF_SHA256` / `REPOSITORY_STATUS_SHA256`,
   `OUTPUT_Garnet_*`, `OUTPUT_GarnetAccel_*`, `OUTPUT_METAL_*`, `OUTPUT_TOOL_*`) and local-source
-  snapshots (`LOCAL-SOURCE-MANIFEST.txt`). A non-empty source `spvcache` with paired `.spv`/`.meta.json`
+  snapshots (`LOCAL-SOURCE-MANIFEST.txt`). The manifest records the lockfile digest and dylib
+  revisions. A non-empty source `spvcache` with paired `.spv`/`.meta.json`
   files is mandatory, and the extracted bundle must contain the same counts. Never installs or
   loads anything.
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
@@ -64,14 +73,14 @@ below matches the scripts directly.
   extensions are preserved. The installer copies `/Library/GPUBundles/GarnetMetal.bundle` and
   `garnettest`/tools,
   refuses to overwrite mismatched same-name bundles, backs up and retires legacy
-  `RDNA4*`/`AMDRadeonRDNA4`/`Navi48*` components after verifying their identities, sets
+  `RDNA4*`/`Navi48*` components after verifying their identities, sets
   `boot-args` and `csr-active-config` (`AwgAAA==` = 0x803), and keeps both in `NVRAM.Delete`.
   The default `native` profile installs `com.garnet.native` and `com.garnet.native-translate`;
   `--vm-load-only` is preflight-only in a VM (refuses bare metal).
 - `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: removes the install
   (everything into `/Library/Application Support/Garnet/backups/uninstall.*`; removes any
   `/Library/Extensions/Garnet*.kext` and residual ESP `Garnet.kext`). `--legacy-only` removes
-  only retired artefacts (`Navi48*`/`RDNA4*`/`AMDRadeonRDNA4`) and migrates legacy boot-args to
+  only retired artefacts (`Navi48*`/`RDNA4*`) and migrates legacy boot-args to
   `garnet-*`, preserving standalone Garnet.
 - `make-signing-ca.sh CA_DIR`: generates an out-of-repo local code-signing CA for optional
   `AMFIAnchor` signing (`GARNET_SIGN_CA_DIR`).

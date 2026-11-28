@@ -197,7 +197,7 @@ static int rdna4x_capture_request(NSString *directory, NSString *sha, NSString *
 // ---------------------------------------------------------------------------------------------------------------
 
 
-// Exact C ABI match for third-party/metal2vulkan-rdna4/garnetxlate/garnetxlate.h Stage 2 & Stage 3 exports.
+// Exact C ABI match for the metal2vulkan fork's garnetxlate/garnetxlate.h Stage 2 & Stage 3 exports.
 
 extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 extern bool _dyld_get_shared_cache_uuid(uuid_t uuid);   // libdyld (dyld_priv.h): the UUID of the running dyld shared cache; it pins every library in it

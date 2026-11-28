@@ -4,7 +4,7 @@
 # --check validates and prints the plan without writing anywhere under the target.
 # Garnet.kext is standalone (no Lilu dependency) and goes to /Library/Extensions
 # (Aux KC) because AMDGarnetPrimaryFramebuffer inherits IOFramebuffer (SysKC).
-# Retired RDNA4*/AMDRadeonRDNA4/Navi48* components are backup-and-remove only when
+# Retired RDNA4*/Navi48* components are backup-and-remove only when
 # their exact managed identities match. User-installed Lilu, WhateverGreen and
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
@@ -114,8 +114,6 @@ managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_
     'existing Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
     'existing Library GarnetMetal'
-managed_bundle "$oc/Kexts/AMDRadeonRDNA4.kext" com.hackintosh.AMDRadeonRDNA4 AMDRadeonRDNA4 \
-    'legacy ESP AMDRadeonRDNA4'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -146,7 +144,6 @@ cp "$config" "$next"
 # Remove/disable retired RDNA4/Navi48 entries and Aux-KC Garnet/GarnetAccel
 # entries from OpenCore Kernel.Add. User Lilu, WhateverGreen and other external
 # entries stay untouched.
-kernel_delete_bundle "$next" AMDRadeonRDNA4.kext || fail 'Cannot remove AMDRadeonRDNA4.kext'
 kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
 kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
 kernel_delete_bundle "$next" Navi48Accel.kext || fail 'Cannot remove Navi48Accel.kext'
@@ -199,7 +196,7 @@ if [ "$check" -eq 1 ]; then
     [ -z "$aux_residual" ] || printf '%s' "$aux_residual" | while IFS= read -r line; do
         [ -z "$line" ] || printf 'AUX_REMOVE=%s\n' "$line"
     done
-    for p in "$oc/Kexts/AMDRadeonRDNA4.kext" "$oc/Kexts/RDNA4Bringup.kext" \
+    for p in "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
         "$oc/Kexts/$GARNET_BUNDLE"; do
         [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
@@ -264,7 +261,6 @@ install_item() {  # source target
 }
 
 record_path "$oc/Kexts/$GARNET_BUNDLE"
-record_path "$oc/Kexts/AMDRadeonRDNA4.kext"
 record_path "$oc/Kexts/RDNA4Bringup.kext"
 record_path "$oc/Kexts/RDNA4FB.kext"
 record_path "$oc/Kexts/Navi48Bringup.kext"
@@ -365,7 +361,7 @@ chmod 755 "${support%/*}" "$support" "$GARNET_LOGS_DIR" "$GARNET_TRANSLATE_LOGS_
     "$support/activate-native.sh" "$support/native-bundle-check" "$support/publish-metal" \
     "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate"
 
-rm -rf "$oc/Kexts/AMDRadeonRDNA4.kext" "$oc/Kexts/RDNA4Bringup.kext" \
+rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
     "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
     "$oc/Kexts/$GARNET_BUNDLE"
 install_item "$work/com.garnet.native.plist" "$R/Library/LaunchDaemons/com.garnet.native.plist"

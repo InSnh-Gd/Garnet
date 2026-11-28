@@ -51,15 +51,11 @@ BAR5_DWORDS = 0x40000      # 1 MiB BAR5 (amd/amdgpu_regs.h bounds every read and
 EXCLUDE_FAMILY_PREFIXES = ("AZ",)
 
 # Absolute dwords that are never writable through this guard, whatever the allow table says.
-# Every one is an indirect-access window: writing it selects a target anywhere in SMN or VRAM and the
-# NEXT write goes there, which would defeat an address-range allowlist completely.
+# Indirect windows bypass the address allowlist, and the ODM power-control register can freeze the bus.
 HARD_DENY = [
     (0x00000000, 0x000000ff, "the low BAR5 page: MM_INDEX/MM_DATA/MM_INDEX_HI (0x0/0x1/0x6) and NBIO's "
                              "BIF_BX1_PCIE_INDEX2/DATA2 (0xe/0xf), RSMU_INDEX/DATA (0x14/0x15) and "
                              "BIF_BX0_PCIE_INDEX/DATA (0x20/0x21) - indirect windows into all of SMN"),
-    # RX4Darwin/AMDRadeonRDNA4.kext PR #17 (docs/emu-linux.md, BSD 3-Clause,
-    # Copyright (c) 2026 Sunneva N. Mariu): reading ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f)
-    # causes a bus-loss freeze on Navi 44 (RX 9060 XT).
     (0x000052ef, 0x000052ef, "ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f): Navi 44 (RX 9060 XT) hardware "
                              "freeze / device lost from bus hazard"),
 ]
@@ -139,6 +135,8 @@ def build_ranges():
         uniq = set(fams)
         # fams is in ascending address order, so first..last names the range by where it starts and ends.
         name = fams[0] if len(uniq) == 1 else f"{fams[0]}..{fams[-1]}"
+        if b == 2:
+            name = {(0x1e2b, 0x1e2e): "GSL..OPTC", (0x1e30, 0x1e32): "OPTC"}.get((lo, hi), name)
         out.append({"base": b, "off_lo": lo, "off_hi": hi,
                     "abs_lo": SEGS[b] + lo, "abs_hi": SEGS[b] + hi,
                     "name": name, "nfam": len(uniq), "nreg": len(fams)})
@@ -249,8 +247,8 @@ def render(ranges, coverage):
     A(f"#define DCN41_ALLOW_TOTAL_DWORDS {total}u")
     A(f"#define DCN41_ALLOW_BAR5_DWORDS {BAR5_DWORDS}u")
     A("")
-    A("/* Checked FIRST, before the allow table: indirect-access windows. A write here selects a target")
-    A(" * anywhere in SMN or VRAM and the next write goes there, which would defeat an address allowlist. */")
+    A("/* Checked before the allow table. Indirect windows bypass address checks.")
+    A(" * Accessing ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f, abs 0x000052ef) freezes the bus on Navi 44. */")
     A(f"#define DCN41_HARD_DENY_COUNT {len(HARD_DENY)}u")
     A("static const struct dcn41_deny_range dcn41_hard_deny[DCN41_HARD_DENY_COUNT] = {")
     for lo, hi, why in HARD_DENY:

@@ -36,9 +36,7 @@ void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHig
 IOMemoryDescriptor *rdna4_scanout_descriptor(bool viaFramebuffer);
 
 // Primary IOFramebuffer matched directly against the AMD RDNA4 PCI device (score 200000).
-// Named with the "AMD" class prefix so macOS CoreDisplay::GetGPUVendorForFramebufferService
-// classifies it natively as AMD without process-local dyld offset patching
-// (insight credited to RX4Darwin/AMDRadeonRDNA4.kext commit b4751220, BSD 3-Clause).
+// CoreDisplay::GetGPUVendorForFramebufferService uses the AMD class prefix to identify the vendor.
 // Declares ONLY overrides of existing IOService / IOFramebuffer virtual methods so the
 // vtable layout remains strictly identical to macOS IOFramebuffer (350 slots).
 class AMDGarnetPrimaryFramebuffer : public IOFramebuffer {

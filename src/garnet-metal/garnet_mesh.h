@@ -250,7 +250,7 @@ static inline rdna4mesh_exec_mode_t rdna4mesh_select_mode(const rdna4dc_metal3_c
     if (!rdna4mesh_hw_mesh_baseline_ok(m3)) return RDNA4MESH_MODE_UNSUPPORTED;
     if (!has_object) return RDNA4MESH_MODE_DIRECT_MESH_ONLY;
     if (rdna4mesh_hw_native_task_ok(m3)) return RDNA4MESH_MODE_NATIVE_TASK_MESH;
-    // Live RX 9060 XT GFX ring 0 with mesa-patches/0029 exposes meshShader=1, taskShader=0:
+    // Live RX 9060 XT GFX ring 0 exposes meshShader=1, taskShader=0:
     // emulate Object stage on GFX compute + indirect MeshEXT draw.
     return RDNA4MESH_MODE_EMULATED_OBJECT_MESH;
 }

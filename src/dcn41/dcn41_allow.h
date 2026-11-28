@@ -104,12 +104,10 @@ int dcn41_allow_classify(uint32_t abs_dword, uint32_t mmio_dwords,
 bool dcn41_allow_write(struct dcn41_allow_state *st, uint32_t abs_dword, uint32_t value,
                        const char *tag);
 
-/* True if reading this absolute BAR5 dword is a known hardware-freeze hazard (e.g., ODM_MEM_PWR_CTRL2
- * at abs 0x000052ef / DMU seg2 + 0x1e2f on Navi 44; RX4Darwin/AMDRadeonRDNA4.kext PR #17, BSD-3-Clause). */
+/* True for Navi 44's BAR5 read hazard, ODM_MEM_PWR_CTRL2 (abs 0x000052ef, DMU seg2 + 0x1e2f). */
 bool dcn41_is_read_hazard(uint32_t abs_dword);
 
-/* Reads are never gated (a read cannot change the card) but are counted so a run can say how much
- * of its traffic was read-only. */
+/* Count reads after callers exclude read hazards. */
 void dcn41_allow_note_read(struct dcn41_allow_state *st);
 
 const char *dcn41_allow_reason_name(int reason);

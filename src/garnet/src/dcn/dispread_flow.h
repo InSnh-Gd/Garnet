@@ -24,9 +24,7 @@
 
 namespace rdna4dr {
 
-// RX4Darwin/AMDRadeonRDNA4.kext PR #17 (docs/emu-linux.md, BSD 3-Clause,
-// Copyright (c) 2026 Sunneva N. Mariu): ODM_MEM_PWR_CTRL2 (seg2 + 0x1e2f)
-// freezes Navi 44 (RX 9060 XT) on read; census_page must refuse it.
+// Skip ODM_MEM_PWR_CTRL2 (abs 0x000052ef) in the census because reads freeze the bus on Navi 44.
 constexpr uint32_t kSeg2OdmMemPwrCtrl2 = 0x1e2fu;
 constexpr bool is_read_hazard(uint32_t baseIdx, uint32_t off) {
     return baseIdx == 2u && off == kSeg2OdmMemPwrCtrl2;

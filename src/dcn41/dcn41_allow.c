@@ -145,9 +145,7 @@ int dcn41_allow_classify(uint32_t abs_dword, uint32_t mmio_dwords,
     return DCN41_ALLOW_RANGE;
 }
 
-/* Adapted from RX4Darwin/AMDRadeonRDNA4.kext PR #17 (docs/emu-linux.md, BSD 3-Clause,
- * Copyright (c) 2026 Sunneva N. Mariu): reading ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f,
- * abs 0x000052ef) triggers an immediate Navi 44 (RX 9060 XT) bus-loss freeze. */
+/* Accessing ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f, abs 0x000052ef) freezes the bus on Navi 44. */
 bool dcn41_is_read_hazard(uint32_t abs_dword)
 {
     return abs_dword == 0x000052efu;
