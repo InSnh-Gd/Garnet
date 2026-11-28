@@ -1,6 +1,5 @@
-// garnet_power_policy_pure.h — Pure GFX12 clock-gating bit transforms and
-// Stage 3C power/DET0/UCLK/GFXOFF boot-arg policy latches.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
+// garnet_power_policy_pure.h: GFX12 clock-gating bit transforms and
+// power, DET0, UCLK, and GFXOFF boot-arg policy latches.
 // Register offsets and masks verified against upstream Linux torvalds/linux:
 //   drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_offset.h
 //   drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_sh_mask.h

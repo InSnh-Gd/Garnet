@@ -1,7 +1,6 @@
-// dcn41_modeset.h — Pure DCN 4.1 hardware mode-switch planner, VESA DSC 1.2a
+// dcn41_modeset.h: DCN 4.1 hardware mode-switch planner, VESA DSC 1.2a
 // integer PPS calculator, DP 1.4 link retraining engine (HBR2/HBR3 + FEC), and
 // live OTG/DTO/MSA/HUBP/DSC switcher with automatic register rollback.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
 #pragma once
 
 #include <stddef.h>

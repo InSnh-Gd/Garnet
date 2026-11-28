@@ -1,6 +1,5 @@
-// dcn41_hpd_pure.h — Pure DCN 4.0.1 DisplayPort HPD & link-loss recovery state machine,
+// dcn41_hpd_pure.h: DCN 4.0.1 DisplayPort HPD and link-loss recovery state machine,
 // DIG_FIFO_CTRL0 error-clear helper, and AUX-route restoration sequence.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
 #pragma once
 
 #include <stdint.h>

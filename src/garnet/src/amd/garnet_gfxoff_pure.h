@@ -1,6 +1,5 @@
-// garnet_gfxoff_pure.h — Pure refcounted GC MMIO GFXOFF guard state machine,
+// garnet_gfxoff_pure.h: refcounted GC MMIO GFXOFF guard state machine,
 // 100 ms delayed-idle AllowGfxOff hysteresis, and SDMA7 zero-MMIO doorbell policy.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
 //
 // Boot-arg policy (`garnet-gfxoff`):
 //   absent          -> hardware AllowGfxOff stays OFF (opt-in until RX 9060 XT soak)

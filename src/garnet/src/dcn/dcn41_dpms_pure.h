@@ -1,6 +1,5 @@
-// dcn41_dpms_pure.h — Pure DCN 4.1 DisplayPort, HDMI TMDS, fail-closed HDMI FRL,
+// dcn41_dpms_pure.h: DCN 4.1 DisplayPort, HDMI TMDS, fail-closed HDMI FRL,
 // and secondary multi-OTG hardware DPMS sleep/wake helpers.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
 #pragma once
 
 #include <stdint.h>

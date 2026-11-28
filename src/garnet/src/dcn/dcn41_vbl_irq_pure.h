@@ -1,6 +1,5 @@
-// dcn41_vbl_irq_pure.h — Pure DCN 4.1 hardware VBLANK IRQ policy, rate-based
+// dcn41_vbl_irq_pure.h: DCN 4.1 hardware VBLANK IRQ policy, rate-based
 // storm guard, and watchdog timer fallback calculations.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
 #pragma once
 
 #include <stdint.h>

@@ -1,6 +1,5 @@
-// dcn41_det_pure.h — Pure DCN 4.1 21-segment CRB/DET controller (1344 KiB),
-// watermark/TTU programming helpers, and OPTC0 underflow verification helper.
-// Header-only, C++17, zero kernel/IOKit headers, zero floating point.
+// dcn41_det_pure.h: DCN 4.1 21-segment CRB/DET controller (1344 KiB),
+// watermark/TTU programming helpers, and OPTC underflow verification helper.
 #pragma once
 
 #include <stdint.h>
