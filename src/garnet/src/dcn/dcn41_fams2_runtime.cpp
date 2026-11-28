@@ -3,6 +3,7 @@
 #include "dcn41_fams2_runtime.h"
 
 #include "GarnetDriver.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
@@ -201,11 +202,11 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		return res;
 	}
 
-	// Phase 2: Acquire a fresh local display lease, re-check Metal scanout ownership under
-	// that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
+	// Phase 2: Acquire a fresh local display lease, re-check sleep/shutdown and Metal scanout
+	// admission under that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
 	DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
 	                        /*allowRide=*/false);
-	if (!lease.ok) {
+	if (!lease.ok || garnet_primary_fb_transitions_blocked()) {
 		IOFree(scratch, sizeof(HeapScratch));
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;

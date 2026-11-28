@@ -763,6 +763,20 @@ void fams2DscUnlockAndUnderflowCircuitBreaker() {
 		       trialFb.lastDisarmReason == rdna4fams2rt::DisarmReason::Underflow &&
 		       trialFb.lastDisarmSmuWasFree && trialFb.lastDisarmDriverPinned,
 		       "250ms trial underflow on active OTG pins UCLK before disarming FAMS2 outside SmuSeq");
+		// Blocked system transitions prevent UCLK unpinning even with valid FAMS2 proof.
+		AMDGarnetPrimaryFramebuffer blockedFb;
+		blockedFb.fActiveOutput.otg = tc.otg;
+		blockedFb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 10u, 10u, false};
+		MmioAccess blockedMmio{&blockedFb.optc};
+		const rdna4det::Hw blockedHw{&blockedMmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		garnet_primary_fb_block_system_transitions(false);
+		const unsigned unpinsBeforeBlocked = driver.dev.unpins;
+		IOLockLock(blockedFb.fDpmsLock);
+		blockedFb.updateUclkPolicyLocked(&driver, blockedHw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(blockedFb.fDpmsLock);
+		garnet_primary_fb_resume_system_transitions();
+		expect(driver.dev.unpins == unpinsBeforeBlocked && !blockedFb.optc.reads,
+		       "blocked system transitions prevent UCLK policy unpinning");
 		fakeDriver = nullptr;
 	}
 }

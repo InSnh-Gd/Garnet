@@ -50,7 +50,7 @@ bool gSystemDisplayTransitionsBlocked = false;
 bool gSystemDisplayShutdown = false;
 
 bool system_display_transitions_blocked() {
-	return __atomic_load_n(&gSystemDisplayTransitionsBlocked, __ATOMIC_ACQUIRE);
+	return __atomic_load_n(&gSystemDisplayTransitionsBlocked, __ATOMIC_SEQ_CST);
 }
 
 IOLock *primary_fb_lock() {
@@ -166,11 +166,11 @@ void garnet_primary_fb_disarm_fams2_for_scanout() {
 
 void garnet_primary_fb_block_system_transitions(bool shutdown) {
 	if (shutdown) gSystemDisplayShutdown = true;
-	__atomic_store_n(&gSystemDisplayTransitionsBlocked, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&gSystemDisplayTransitionsBlocked, true, __ATOMIC_SEQ_CST);
 }
 
 void garnet_primary_fb_resume_system_transitions() {
-	if (!gSystemDisplayShutdown) __atomic_store_n(&gSystemDisplayTransitionsBlocked, false, __ATOMIC_RELEASE);
+	if (!gSystemDisplayShutdown) __atomic_store_n(&gSystemDisplayTransitionsBlocked, false, __ATOMIC_SEQ_CST);
 }
 
 bool garnet_primary_fb_transitions_blocked() {
@@ -1332,7 +1332,7 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
                                                          uint64_t pixelClockHz, bool dscEnabled) {
 	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	const UclkDisplayLease lease { driver, acquireUclkWatchLeaseLocked(driver) };
-	if (!lease.token) return;
+	if (!lease.token || system_display_transitions_blocked()) return;
 	bool needFams2Disarm = false;
 	{
 		amdgpu::SmuSeq smu;
@@ -1395,9 +1395,9 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 
 void AMDGarnetPrimaryFramebuffer::syncFams2AtomicsLocked() {
 	const uint32_t live = (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) ? 1u : 0u;
-	__atomic_store_n(&fFams2Live, live, __ATOMIC_RELEASE);
-	// Sequentially consistent publish paired with checkSubvpCursorEligibility() closes the
-	// cursor-eligibility TOCTOU window alongside the post-arm fCursorLock re-check.
+	// Sequentially consistent publish pairs with sleep/scanout/cursor fast-path loads
+	// to form a strict Dekker barrier without extra lock contention on idle boots.
+	__atomic_store_n(&fFams2Live, live, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_SEQ_CST);
 }
 
@@ -1450,7 +1450,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
-	if (__atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) == 0u) return;
+	if (__atomic_load_n(&fFams2Live, __ATOMIC_SEQ_CST) == 0u) return;
 	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	IOLockLock(fDpmsLock);
 	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
@@ -1463,7 +1463,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForScanout() {
-	if (__atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) == 0u) return;
+	if (__atomic_load_n(&fFams2Live, __ATOMIC_SEQ_CST) == 0u) return;
 	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	IOLockLock(fDpmsLock);
 	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
@@ -1547,6 +1547,14 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	params.fams2Allowed = fFams2Allowed;
 	params.mallAllowed = fMallAllowed;
 	params.cursor = cursorSnap;
+
+	// Dekker publish: announce in-progress arm before checking sleep/scanout admission so
+	// disarmFams2ForSleep() / disarmFams2ForScanout() cannot skip fDpmsLock while we arm.
+	__atomic_store_n(&fFams2Live, 1u, __ATOMIC_SEQ_CST);
+	if (system_display_transitions_blocked()) {
+		syncFams2AtomicsLocked();
+		return;
+	}
 
 	const rdna4fams2rt::ArmResult arm = rdna4fams2rt::kernel_configure_mode(fFams2State, params);
 	syncFams2AtomicsLocked();
@@ -1727,7 +1735,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	fDet0Expanded = false;
 	fModeGeneration = 0u;
 	fFams2State = {};
-	__atomic_store_n(&fFams2Live, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&fFams2Live, 0u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_SEQ_CST);
 	fUclkFloor = UclkFloor::Unmanaged;
 	fUclkUnpinTripped = false;

@@ -239,7 +239,11 @@ static void scan_watchdog(void *arg, wait_result_t) {
 }
 
 uint32_t scanGeneration() { return gScan.gen; }
-bool scanActive() { return __atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u; }
+static volatile uint32_t gScanAcquiring = 0u;
+bool scanActive() {
+	return __atomic_load_n(&gScan.active, __ATOMIC_SEQ_CST) != 0u ||
+	       __atomic_load_n(&gScanAcquiring, __ATOMIC_SEQ_CST) != 0u;
+}
 
 // 0.0.618 (V1): the vblank timing sample (see dcn.hpp). Reads only: OTG_CONTROL / H,V_TOTAL / OTG_STATUS_POSITION / OTG_V_BLANK_START_END / DP_DTO0, through gLr (its write callback writes nothing).
 // The raster constants are cached for 250 ms (a mode change shows within that, and an incoherent position - outside the cached raster - refuses the sample on its own). The cache words are
@@ -403,8 +407,14 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 
 uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 	using namespace rdna4scan;
-	// Disarm live FAMS2/SubVP before taking rdna4_display_txn so Metal swapchain flips
-	// never diverge from a phantom HUBP address and lock order stays fDpmsLock -> display_txn.
+	// Dekker guard: announce acquisition before checking/disarming FAMS2/SubVP so a concurrent
+	// kernel_configure_mode() cannot arm SubVP before gScan.active is published.
+	struct ScanAcquiringGuard {
+		ScanAcquiringGuard() { __atomic_fetch_add(&gScanAcquiring, 1u, __ATOMIC_SEQ_CST); }
+		~ScanAcquiringGuard() { __atomic_fetch_sub(&gScanAcquiring, 1u, __ATOMIC_SEQ_CST); }
+		ScanAcquiringGuard(const ScanAcquiringGuard &) = delete;
+		ScanAcquiringGuard &operator=(const ScanAcquiringGuard &) = delete;
+	} acquiringGuard;
 	garnet_primary_fb_disarm_fams2_for_scanout();
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return kBusy;
@@ -477,7 +487,7 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		gScan.gen++;
 		gScan.acquires++;
 		gScan.acquired = true;
-		__atomic_store_n(&gScan.active, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gScan.active, 1u, __ATOMIC_SEQ_CST);
 		thread_t th = nullptr;
 		__atomic_fetch_add(&gScan.watchdogAlive, 1u, __ATOMIC_ACQ_REL);
 		const kern_return_t kr = kernel_thread_start(&scan_watchdog, (void *)(uintptr_t)gScan.gen, &th);
