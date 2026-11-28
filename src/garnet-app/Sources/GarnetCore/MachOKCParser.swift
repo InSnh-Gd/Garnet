@@ -97,6 +97,10 @@ public final class StreamingKCImage {
     public let segments: [MachOSegment64]
     public let filesets: [MachOFilesetEntry]
 
+    public var chainedFixupBase: UInt64 {
+        segments.filter { $0.vmaddr != 0 }.map(\.vmaddr).min() ?? StreamingKCImage.bootKernelChainedBase
+    }
+
     private var sortedAddrs: [UInt64] = []
     private var addrToSyms: [UInt64: [String]] = [:]
     private var symToAddr: [String: UInt64] = [:]
@@ -316,14 +320,18 @@ public enum MachOKCVerifier {
         "\(name.utf8.count)\(name)"
     }
 
-    public static func decodeChainedFixup(_ raw: UInt64, defaultLevel: Int = 0) -> (level: Int, va: UInt64) {
+    public static func decodeChainedFixup(
+        _ raw: UInt64,
+        defaultLevel: Int = 0,
+        bootKernelBase: UInt64 = StreamingKCImage.bootKernelChainedBase
+    ) -> (level: Int, va: UInt64) {
         if raw >= (1 as UInt64) << 63 {
             return (0, raw)
         }
         let lvl = Int((raw >> 30) & 3)
         let off = raw & 0x3FFFFFFF
         if lvl == 0 {
-            return (0, StreamingKCImage.bootKernelChainedBase + off)
+            return (0, bootKernelBase + off)
         }
         return (lvl, off)
     }
@@ -404,6 +412,7 @@ public enum MachOKCVerifier {
 
         let bootKC = try StreamingKCImage(path: bootKCPath)
         try bootKC.ensureSymtabsLoaded()
+        let bootChainedBase = bootKC.chainedFixupBase
         let systemKC = try StreamingKCImage(path: systemKCPath)
         try systemKC.ensureSymtabsLoaded()
 
@@ -417,7 +426,10 @@ public enum MachOKCVerifier {
                   fp.schema == "garnet-layout-fingerprint-v1",
                   fp.layoutId == entry.layoutId,
                   fp.expectClasses == 13,
-                  fp.expectSlots == 2720 else {
+                  fp.classes.count == 13,
+                  fp.expectSlots > 0,
+                  fp.classes.allSatisfy({ $0.nslots > 0 }),
+                  fp.classes.reduce(0, { $0 + $1.nslots }) == fp.expectSlots else {
                 failureReasons.append("Variant \(entry.shortId): invalid fingerprint JSON")
                 continue
             }
@@ -464,7 +476,7 @@ public enum MachOKCVerifier {
                             continue
                         }
                         let rawSlot = rawTable.leUInt64(binding.slot * 8)
-                        let (lvl, targetVA) = decodeChainedFixup(rawSlot)
+                        let (lvl, targetVA) = decodeChainedFixup(rawSlot, bootKernelBase: bootChainedBase)
                         if lvl == 0 && pureVA != nil && targetVA == pureVA {
                             variantOk = false
                             badSlots.append("slot \(binding.slot) unexpectedly pure virtual")
@@ -504,7 +516,7 @@ public enum MachOKCVerifier {
                     matchedLayoutId: entry.layoutId,
                     matchedShortId: entry.shortId,
                     matchedVariantRelPath: entry.accelBundleRelPath,
-                    summary: "KC layout matched variant \(entry.shortId) (13 classes / 2720 slots)",
+                    summary: "KC layout matched variant \(entry.shortId) (\(fp.expectClasses) classes / \(fp.expectSlots) slots)",
                     observations: observations
                 )
             } else {

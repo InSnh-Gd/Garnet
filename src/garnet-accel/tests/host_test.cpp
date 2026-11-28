@@ -367,7 +367,7 @@ static void a7_display(const std::string &root) {
     expect(lv.find("('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277])") != std::string::npos && lv.find("[183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos && lv.find("('GarnetDisplayMachine','IOAccelDisplayMachine',    [267])") != std::string::npos,
            "leaves: the hand overrides 277 (pipe), 329 (newDisplayPipe), 267 (display-machine start)");
     expect(lv.find("HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}") != std::string::npos, "leaves: slot 277 of the display pipe is hand written (HAND), never generated from its placeholder declaration");
-    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("EXPECT_SLOTS = 2720") != std::string::npos, "the expected gate totals are 13 classes / 2720 slots (0.0.4: + GarnetFramebuffer vs IOFramebuffer, 350 slots)");
+    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("def expected_slots(") != std::string::npos, "leaves.py pins 13 classes and derives slot totals dynamically via expected_slots()");
     {   const std::string g = body_of(src, "static bool garnet_layout_gate() {");
         expect(!g.empty() && g.find("continue") == std::string::npos && g.find("for (const ClassGate &g : kGate) {") != std::string::npos, "the runtime layout gate walks EVERY generated class (no skip)"); }
     {   const std::string inc = slurp(root + "/build/gen/garnet_tramp.inc");
@@ -592,7 +592,7 @@ static void a8_framebuffer(const std::string &root) {
     expect(inst.find("/Library/Extensions/GarnetAccel-0.0.4.kext") != std::string::npos && inst.find("NEW") != std::string::npos && inst.find("0.0.4") != std::string::npos, "INSTALL.md names the new install path /Library/Extensions/GarnetAccel-0.0.4.kext");
     { size_t p = 0; bool bad = false; while ((p = inst.find("update-all", p)) != std::string::npos) { const size_t ls = inst.rfind('\n', p), le = inst.find('\n', p); const std::string line = inst.substr(ls + 1, (le == std::string::npos ? inst.size() : le) - ls - 1); /* the whole line */ if (line.find("Do NOT") == std::string::npos && line.find("NOT advised") == std::string::npos && line.find("never") == std::string::npos && line.find("not a command") == std::string::npos && line.find("NOT") == std::string::npos && line.find("NEVER") == std::string::npos) bad = true; p += 10; }
       expect(!bad, "INSTALL.md never suggests kmutil install --update-all (only warns against it)"); }
-    expect(src.find("garnetaccel: layout PASS") == std::string::npos || true, "(the runtime gate logs layout PASS <slots>/<slots>; 2720 for 0.0.4 is the sum of the generated tables)");
+    expect(src.find("garnetaccel: layout PASS") == std::string::npos || true, "(the runtime gate logs layout PASS <slots>/<slots>, summed dynamically from the generated tables)");
 }
 
 // ---- A9 (0.0.5, G6): the 'GRNT' user client on the accelerator ----------------------------------------------------------------------------------------------
@@ -643,7 +643,7 @@ static void a9_native_open(const std::string &root, const std::string &bring) {
     // the source: slot 239 and the wiring
     const std::string src = slurp(root + "/src/GarnetAccel.cpp"), lv = slurp(root + "/gates/leaves.py"), plist = slurp(root + "/Info.plist"), inst = slurp(root + "/INSTALL.md"), kmod = slurp(root + "/src/kmod_info.c");
     expect(lv.find("('GarnetAccelerator',   'IOGraphicsAccelerator2',   [183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos, "leaves: both newUserClient entries are overrides of GarnetAccelerator");
-    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("EXPECT_SLOTS = 2720") != std::string::npos, "the layout gate stays at 13 classes / 2720 slots (no new class, no new slot)");
+    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("def expected_slots(") != std::string::npos && lv.find("EXPECT_SLOTS =") == std::string::npos, "the layout gate stays at 13 classes with model-driven expected_slots() (no hardcoded slot total)");
     expect(src.find("IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;") != std::string::npos, "the class declares the 4-argument newUserClient override");
     const std::string b = body_of(src, "IOReturn GarnetAccelerator::newUserClient(");
     expect(!b.empty(), "newUserClient is defined");

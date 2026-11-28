@@ -87,8 +87,9 @@ def main():
     k = kextimg.Kext(kext)
     C = model(); fwd = forwarded()
     pa, n = gate_a(k, C, fwd)
-    if len(LEAVES) != EXPECT_CLASSES or n != EXPECT_SLOTS:
-        pa.append('totals: %d classes / %d slots, leaves.py expects %d / %d' % (len(LEAVES), n, EXPECT_CLASSES, EXPECT_SLOTS))
+    want_slots = expected_slots(C)
+    if len(LEAVES) != EXPECT_CLASSES or n != want_slots:
+        pa.append('totals: %d classes / %d slots, leaves.py expects %d / %d' % (len(LEAVES), n, EXPECT_CLASSES, want_slots))
     und, missing = gate_b(k)
     print('  B %d undefined symbols, %d not exported by family/kernel/IOGraphicsFamily' % (len(und), len(missing)))
     pb = ['import not exported: %s' % m for m in missing]

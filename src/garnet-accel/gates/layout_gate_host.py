@@ -77,7 +77,8 @@ def main():
     if p.returncode:
         return p.returncode
     last = p.stdout.rstrip().splitlines()[-1] if p.stdout.strip() else ''
-    want = 'ALL MATCH: %d classes, %d slots compared' % (EXPECT_CLASSES, EXPECT_SLOTS)
+    want_slots = expected_slots(C)
+    want = 'ALL MATCH: %d classes, %d slots compared' % (EXPECT_CLASSES, want_slots)
     if last != want:
         print('TOTALS MISMATCH: the twin said %r, leaves.py expects %r' % (last, want)); return 1
     # Negative controls (aux 0.0.3): the gate must REFUSE a family IOAccelDisplayPipe that differs from the one we were built against. Each corrupted copy is run
@@ -90,7 +91,7 @@ def main():
     assert 282 in inh, 'slot 282 (copyCapabilities) must be inherited: the capabilities come from the accelerator property'
     f1 = list(fam); f1[282] ^= 0x10; cases.append(('the family moved copyCapabilities (slot 282)', ours, f1))
     f2 = list(fam); f2[inh[len(inh) // 2]] ^= 0x10; cases.append(('an inherited slot (%d) differs' % inh[len(inh) // 2], ours, f2))
-    f3 = list(fam); f3[n] = 0x1234; cases.append(('the family vtable is longer (307 slots)', ours, f3))
+    f3 = list(fam); f3[n] = 0x1234; cases.append(('the family vtable is longer (%d slots)' % (n + 1), ours, f3))
     o4 = list(ours); o4[277] = TEXT_HI + 0x10; cases.append(('our slot 277 points outside our text', o4, fam))
     f5 = list(fam); f5[n - 1] = 0; cases.append(('the family vtable is shorter (a NULL at slot %d)' % (n - 1), ours, f5))
     escaped = 0
@@ -116,7 +117,7 @@ def main():
             o3 = list(ours); o3[i] = fam[i]; fcases.append(('override slot %d IS the family slot' % i, o3, fam))
         else:
             f2 = list(fam); f2[i] ^= 0x10; fcases.append(('inherited slot %d differs from the family' % i, ours, f2))
-    f4 = list(fam); f4[n] = 0x1234; fcases.append(('the family vtable is longer (351 slots)', ours, f4))
+    f4 = list(fam); f4[n] = 0x1234; fcases.append(('the family vtable is longer (%d slots)' % (n + 1), ours, f4))
     f5 = list(fam); f5[n - 1] = 0; fcases.append(('the family vtable is shorter (a NULL at slot %d)' % (n - 1), ours, f5))
     escaped = 0
     for what, o, f in fcases:

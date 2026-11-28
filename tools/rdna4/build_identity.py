@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -670,7 +671,14 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
         raise IdentityError("unexpected fingerprint schema in {}: {!r}".format(fp_path, fp.get("schema")))
     if fp.get("arch") != "x86_64":
         raise IdentityError("unexpected fingerprint arch: {!r}".format(fp.get("arch")))
-    if fp.get("expectClasses") != 13 or fp.get("expectSlots") != 2720:
+    expect_classes = fp.get("expectClasses")
+    expect_slots = fp.get("expectSlots")
+    if (
+        expect_classes != 13
+        or not isinstance(expect_slots, int)
+        or isinstance(expect_slots, bool)
+        or expect_slots <= 0
+    ):
         raise IdentityError("unexpected fingerprint expectations in {}".format(fp_path))
     lid = fp.get("layoutId")
     if not isinstance(lid, str) or not re.fullmatch(r"[0-9a-f]{64}", lid):
@@ -684,11 +692,29 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
     classes = fp.get("classes")
     if not isinstance(classes, list) or len(classes) != 13:
         raise IdentityError("fingerprint classes must hold 13 entries in {}".format(fp_path))
+    slot_sum = 0
+    for cls in classes:
+        if not isinstance(cls, dict):
+            raise IdentityError("fingerprint class entry must be an object in {}".format(fp_path))
+        nslots = cls.get("nslots")
+        if not isinstance(nslots, int) or isinstance(nslots, bool) or nslots <= 0:
+            raise IdentityError(
+                "fingerprint class {} has invalid nslots in {}".format(
+                    cls.get("parent", "?"), fp_path
+                )
+            )
+        slot_sum += nslots
+    if slot_sum != expect_slots:
+        raise IdentityError(
+            "fingerprint expectSlots {} disagrees with sum(nslots) {} in {}".format(
+                expect_slots, slot_sum, fp_path
+            )
+        )
     canonical_core = {
         "schema": FP_SCHEMA,
         "arch": "x86_64",
         "expectClasses": 13,
-        "expectSlots": 2720,
+        "expectSlots": expect_slots,
         "classes": classes,
     }
     canonical = json.dumps(
@@ -834,10 +860,17 @@ def command_verify_release_payload(args):
     if not isinstance(variants, list) or not variants:
         raise IdentityError("variants/index.json variants list is empty")
     seen_default = False
+    seen_lids = set()
+    seen_sids = set()
     for entry in variants:
         lid = entry.get("layoutId", "")
-        if not re.fullmatch(r"[0-9a-f]{64}", lid) or entry.get("shortId") != lid[:16]:
+        sid = entry.get("shortId", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", lid) or sid != lid[:16]:
             raise IdentityError("invalid variant entry: {!r}".format(entry))
+        if lid in seen_lids or sid in seen_sids:
+            raise IdentityError("duplicate variant entry in variants/index.json: {}".format(lid))
+        seen_lids.add(lid)
+        seen_sids.add(sid)
         if lid == default_lid:
             seen_default = True
         accel_p = _safe_rel_path(payload, entry.get("accelBundleRelPath", ""))
@@ -880,8 +913,139 @@ def command_verify_release_payload(args):
 
     print("release_payload.verified=true")
     print("release_payload.file_count={}".format(len(recorded)))
+    print("release_payload.variant_count={}".format(len(variants)))
     print("release_payload.default_layout_id={}".format(default_lid))
     print("release_payload.trust_anchor_enabled={}".format(trust_enabled))
+
+
+def command_merge_variants(args):
+    extra_dir = Path(args.extra_dir).resolve()
+    payload = Path(args.payload).resolve()
+    extra_variants_root = extra_dir / "variants"
+    if extra_variants_root.is_symlink() or not extra_variants_root.is_dir():
+        raise IdentityError(
+            "extra variants directory missing variants/ subdirectory: {}".format(extra_dir)
+        )
+    for root_dir, dirnames, filenames in os.walk(extra_variants_root, followlinks=False):
+        for name in dirnames + filenames:
+            p = Path(root_dir) / name
+            if p.is_symlink():
+                raise IdentityError("extra variants directory must not contain symlinks: {}".format(p))
+
+    payload_variants_root = payload / "variants"
+    payload_index_path = payload_variants_root / "index.json"
+    try:
+        idx = json.loads(payload_index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise IdentityError("cannot read {}: {}".format(payload_index_path, error)) from error
+    if idx.get("schema") != VARIANTS_SCHEMA:
+        raise IdentityError("unexpected payload variants/index.json schema: {!r}".format(idx.get("schema")))
+    default_lid = idx.get("defaultVariant", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", default_lid):
+        raise IdentityError("invalid defaultVariant in {}".format(payload_index_path))
+
+    variants_by_lid = {}
+    short_to_lid = {}
+    for item in idx.get("variants", []):
+        lid = item.get("layoutId", "")
+        sid = item.get("shortId", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", lid) or sid != lid[:16]:
+            raise IdentityError("invalid payload variant entry: {!r}".format(item))
+        variants_by_lid[lid] = dict(item)
+        short_to_lid[sid] = lid
+    if default_lid not in variants_by_lid:
+        raise IdentityError("payload defaultVariant {} missing from variants list".format(default_lid))
+
+    extra_builds_by_lid = {}
+    extra_index_path = extra_variants_root / "index.json"
+    if extra_index_path.exists():
+        if not extra_index_path.is_file():
+            raise IdentityError("extra variants/index.json is not a regular file")
+        try:
+            extra_idx = json.loads(extra_index_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise IdentityError("invalid {}: {}".format(extra_index_path, error)) from error
+        if extra_idx.get("schema") != VARIANTS_SCHEMA:
+            raise IdentityError("unexpected extra variants/index.json schema: {!r}".format(extra_idx.get("schema")))
+        for item in extra_idx.get("variants", []):
+            lid = item.get("layoutId")
+            builds = item.get("verifiedBuilds", [])
+            if isinstance(lid, str) and isinstance(builds, list):
+                extra_builds_by_lid[lid] = [b for b in builds if isinstance(b, str) and b]
+
+    variant_dirs = []
+    for child in sorted(extra_variants_root.iterdir()):
+        if child.name == "index.json" and child.is_file():
+            continue
+        if not child.is_dir() or not re.fullmatch(r"[0-9a-f]{16}", child.name):
+            raise IdentityError("unexpected entry in extra variants/: {}".format(child.name))
+        variant_dirs.append(child)
+    if not variant_dirs:
+        raise IdentityError("no variant directories found under {}".format(extra_variants_root))
+
+    added = 0
+    merged_existing = 0
+    for vdir in variant_dirs:
+        children = {p.name for p in vdir.iterdir()}
+        expected_children = {ACCEL_KEXT, "layout-fingerprint.json"}
+        if children != expected_children:
+            raise IdentityError(
+                "extra variant {} must contain exactly {}, got {}".format(
+                    vdir.name, sorted(expected_children), sorted(children)
+                )
+            )
+        fp_path = vdir / "layout-fingerprint.json"
+        kext_path = vdir / ACCEL_KEXT
+        if not fp_path.is_file() or not kext_path.is_dir():
+            raise IdentityError("invalid extra variant bundle layout under {}".format(vdir))
+        fp = _verify_fingerprint_doc(fp_path)
+        lid = fp["layoutId"]
+        sid = fp["shortId"]
+        if sid != vdir.name:
+            raise IdentityError(
+                "extra variant directory {} does not match fingerprint shortId {}".format(vdir.name, sid)
+            )
+        verify_standalone_kext(kext_path, ACCEL_KEXT, ACCEL_ID, ACCEL_EXECUTABLE, "accel")
+        extra_builds = extra_builds_by_lid.get(lid, [])
+
+        if lid in variants_by_lid:
+            existing_builds = set(variants_by_lid[lid].get("verifiedBuilds", []))
+            existing_builds.update(extra_builds)
+            variants_by_lid[lid]["verifiedBuilds"] = sorted(existing_builds)
+            merged_existing += 1
+            continue
+
+        if sid in short_to_lid:
+            raise IdentityError(
+                "extra variant shortId collision for {} ({} vs {})".format(sid, lid, short_to_lid[sid])
+            )
+        dest_dir = payload_variants_root / sid
+        if dest_dir.exists():
+            raise IdentityError("destination variant directory already exists: {}".format(dest_dir))
+        dest_dir.mkdir(parents=True, exist_ok=False)
+        shutil.copytree(kext_path, dest_dir / ACCEL_KEXT, symlinks=False)
+        shutil.copy2(fp_path, dest_dir / "layout-fingerprint.json")
+        variants_by_lid[lid] = {
+            "layoutId": lid,
+            "shortId": sid,
+            "accelBundleRelPath": "variants/{}/{}".format(sid, ACCEL_KEXT),
+            "fingerprintRelPath": "variants/{}/layout-fingerprint.json".format(sid),
+            "verifiedBuilds": sorted(set(extra_builds)),
+        }
+        short_to_lid[sid] = lid
+        added += 1
+
+    updated = {
+        "schema": VARIANTS_SCHEMA,
+        "defaultVariant": default_lid,
+        "variants": [variants_by_lid[k] for k in sorted(variants_by_lid.keys())],
+    }
+    tmp_index = payload_index_path.with_name(".index.json.tmp.{}".format(os.getpid()))
+    tmp_index.write_text(json.dumps(updated, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    os.replace(tmp_index, payload_index_path)
+    print("merged_variants.added={}".format(added))
+    print("merged_variants.merged_existing={}".format(merged_existing))
+    print("merged_variants.total={}".format(len(updated["variants"])))
 
 
 def local_source_entry(repo, relative):
@@ -1047,6 +1211,11 @@ def build_parser():
     verify_rel = subparsers.add_parser("verify-release-payload")
     verify_rel.add_argument("payload")
     verify_rel.set_defaults(func=command_verify_release_payload)
+
+    merge_var = subparsers.add_parser("merge-variants")
+    merge_var.add_argument("--extra-dir", required=True)
+    merge_var.add_argument("--payload", required=True)
+    merge_var.set_defaults(func=command_merge_variants)
 
     local_source = subparsers.add_parser("local-source")
     local_source.add_argument("--repo", required=True)

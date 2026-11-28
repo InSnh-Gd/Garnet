@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install one matched Garnet payload on the test PC's macOS 26.7.2 (25G332).
+# Install one matched Garnet payload on x86_64 macOS 26.x.
 #   sudo bash install-native.sh [--check] [--vm-load-only] ESP_MOUNT
 # --check validates and prints the plan without writing anywhere under the target.
 # Garnet.kext is standalone (no Lilu dependency) and goes to /Library/Extensions
@@ -27,7 +27,12 @@ work=$(cd "$(dirname "$0")" && pwd)
 . "$work/deploy-common.sh"
 [ "$(uname -s)" = Darwin ] || fail 'Run in installed macOS'
 [ "$(id -u)" -eq 0 ] || fail 'Run with sudo'
-[ "$(sw_vers -buildVersion)" = 25G332 ] || fail 'Expected macOS build 25G332'
+product_ver=$(sw_vers -productVersion)
+build_ver=$(sw_vers -buildVersion)
+case "$product_ver" in
+    26.[0-9]*) [ -n "$build_ver" ] || fail "Expected macOS 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
+    *) fail "Unsupported macOS version: ${product_ver:-unknown} (macOS 26.x required)" ;;
+esac
 vmm=0
 case " $(sysctl -n machdep.cpu.features 2>/dev/null || :) " in *' VMM '*) vmm=1;; esac
 [ "$check" -eq 1 ] || [ "$vmm" -eq 0 ] || fail 'Actual installation in a VM is disabled; use --check'

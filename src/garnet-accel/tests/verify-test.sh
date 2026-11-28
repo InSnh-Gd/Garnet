@@ -53,7 +53,7 @@ printf 'boot-args\tgarnet=1 garnet-metal=1\n'
 SH
 cat > "$work/bin/log" <<'SH'
 #!/usr/bin/env bash
-printf 'garnetaccel: layout PASS 2720/2720\n'
+printf '%s\n' "${STUB_LOG-garnetaccel: layout PASS 2720/2720}"
 SH
 cat > "$work/bin/sudo" <<'SH'
 #!/usr/bin/env bash
@@ -82,7 +82,7 @@ run_verify() {
     printf '%s\n' "$output" > "$work/output"
 }
 
-unset STUB_PRODUCT STUB_BUILD STUB_LOADED STUB_AUX STUB_VERSION
+unset STUB_PRODUCT STUB_BUILD STUB_LOADED STUB_AUX STUB_VERSION STUB_LOG
 unset STUB_INSPECT_FAIL STUB_SHOWLOADED_FAIL
 run_verify 0
 grep -Fq 'PASS  target macOS 26.x (26.7.2 / 25G332)' "$work/output"
@@ -122,4 +122,22 @@ export STUB_PRODUCT=26.6.2 STUB_BUILD=""
 run_verify 1
 grep -Fq 'FAIL  unsupported macOS (expected 26.x with build version, got 26.6.2 / unknown)' "$work/output"
 
-printf 'VERIFY_SCRIPT_TEST cases=6 failures=0 hardware_commands=stubbed\n'
+export STUB_PRODUCT=26.6.2 STUB_BUILD=25G83 STUB_LOG='garnetaccel: layout PASS 2744/2744'
+run_verify 0
+grep -Fq 'PASS  [GATE] aux 0.1.1: 13 classes / 2744 slots compared (GarnetFramebuffer included)' "$work/output"
+! grep -Fq 'FAIL  ' "$work/output"
+
+export STUB_LOG='garnetaccel: layout PASS 2700/2744'
+run_verify 1
+grep -Fq 'FAIL  [GATE] unexpected layout PASS slot ratio: 2700/2744' "$work/output"
+
+export STUB_LOG='garnetaccel: layout PASS 0/0'
+run_verify 1
+grep -Fq 'FAIL  [GATE] unexpected layout PASS slot ratio: 0/0' "$work/output"
+
+export STUB_LOG=""
+run_verify 0
+grep -Fq "INFO  no 'garnetaccel: layout PASS' line (expected only in PHASE 2)" "$work/output"
+! grep -Fq 'FAIL  ' "$work/output"
+
+printf 'VERIFY_SCRIPT_TEST cases=10 failures=0 hardware_commands=stubbed\n'

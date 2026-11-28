@@ -38,7 +38,7 @@
 #include <string.h>
 
 static_assert(sizeof(IOFramebuffer) == 464,
-              "IOFramebuffer size must match 25G332 model.json (464)");
+              "IOFramebuffer size must match macOS 26.x SDK layout (464)");
 
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
