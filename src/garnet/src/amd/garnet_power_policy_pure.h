@@ -199,6 +199,33 @@ struct IdleDpmGovernor {
 	}
 };
 
+struct LadderPowerPlan {
+	bool enableCg;
+	bool cgIncludeSdma1;
+	bool forceLowClamp;
+	bool startIdleDpm;
+	bool allowGfxOff;
+};
+
+// Post-ladder power-exit policy: once SMU is online, a failed bring-up stage
+// always clamps GFXCLK to Low (avoiding an ungated GC stuck in Auto) and never
+// arms the idle-DPM governor or GFXOFF.
+inline LadderPowerPlan ladder_exit_power_plan(bool ladderOk,
+                                              bool smuOnline,
+                                              bool rlcReady,
+                                              bool sdma1Ready,
+                                              bool cgAllowed,
+                                              bool idleClamp,
+                                              bool idleDpmEnabled) {
+	if (!smuOnline) return {false, false, false, false, false};
+	const bool enableCg = rlcReady && cgAllowed;
+	const bool cgIncludeSdma1 = enableCg && sdma1Ready;
+	if (!ladderOk) {
+		return {enableCg, cgIncludeSdma1, true, false, false};
+	}
+	return {enableCg, cgIncludeSdma1, idleClamp, idleDpmEnabled && !idleClamp, true};
+}
+
 // Minimum DET0 buffer time and VBLANK duration required to safely absorb GDDR6 UCLK
 // P-state switch blackouts (~150-250 us) without DMUB FAMS2 / DML2 watermark programming.
 // Live RX 9060 XT verification:

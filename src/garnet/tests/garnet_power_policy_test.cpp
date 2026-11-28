@@ -183,6 +183,110 @@ int main() {
 		       "hysteresis boost/drop counters match");
 	}
 
+	// Post-ladder power-exit fail-safe policy.
+	{
+		// Pre-Stage-9 (!smuOnline): never touch SMU or GC power controls.
+		const LadderPowerPlan preSmuFail = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/false, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/true, /*idleDpmEnabled=*/true);
+		expect(!preSmuFail.enableCg && !preSmuFail.cgIncludeSdma1 &&
+		       !preSmuFail.forceLowClamp && !preSmuFail.startIdleDpm && !preSmuFail.allowGfxOff,
+		       "pre-Stage-9 (!smuOnline) failure disables all post-ladder power actions");
+
+		const LadderPowerPlan preSmuOk = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/false, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(!preSmuOk.enableCg && !preSmuOk.cgIncludeSdma1 &&
+		       !preSmuOk.forceLowClamp && !preSmuOk.startIdleDpm && !preSmuOk.allowGfxOff,
+		       "pre-Stage-9 (!smuOnline) partial ladder disables all post-ladder power actions");
+
+		// Stage 10/11 failure (smuOnline && !rlcReady): force Low clamp even with kill-switches.
+		const LadderPowerPlan stage10Default = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/true, /*rlcReady=*/false, /*sdma1Ready=*/false,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(!stage10Default.enableCg && !stage10Default.cgIncludeSdma1 &&
+		       stage10Default.forceLowClamp && !stage10Default.startIdleDpm && !stage10Default.allowGfxOff,
+		       "Stage 10/11 failure (!rlcReady) forces Low clamp without CG, idle-DPM, or GFXOFF");
+
+		const LadderPowerPlan stage10KillSwitches = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/true, /*rlcReady=*/false, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/false, /*idleClamp=*/false, /*idleDpmEnabled=*/false);
+		expect(!stage10KillSwitches.enableCg && !stage10KillSwitches.cgIncludeSdma1 &&
+		       stage10KillSwitches.forceLowClamp && !stage10KillSwitches.startIdleDpm &&
+		       !stage10KillSwitches.allowGfxOff,
+		       "Stage 10/11 failure forces Low clamp even when cgAllowed=false and idleDpmEnabled=false");
+
+		// Stage 15 failure (rlcReady && !sdma1Ready): enable CG excluding SDMA1 and force Low clamp.
+		const LadderPowerPlan stage15Fail = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/false,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(stage15Fail.enableCg && !stage15Fail.cgIncludeSdma1 &&
+		       stage15Fail.forceLowClamp && !stage15Fail.startIdleDpm && !stage15Fail.allowGfxOff,
+		       "Stage 15 failure enables CG without SDMA1, forces Low clamp, and blocks idle-DPM/GFXOFF");
+
+		const LadderPowerPlan stage15FailNoCg = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/false,
+		    /*cgAllowed=*/false, /*idleClamp=*/false, /*idleDpmEnabled=*/false);
+		expect(!stage15FailNoCg.enableCg && !stage15FailNoCg.cgIncludeSdma1 &&
+		       stage15FailNoCg.forceLowClamp && !stage15FailNoCg.startIdleDpm && !stage15FailNoCg.allowGfxOff,
+		       "Stage 15 failure with garnet-gfx-cg=0/idle-dpm=0 still forces Low clamp");
+
+		// Stage 16/17 failure with confirmed SDMA1: CG includes SDMA1 and still forces Low clamp.
+		const LadderPowerPlan stage16Fail = ladder_exit_power_plan(
+		    /*ladderOk=*/false, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(stage16Fail.enableCg && stage16Fail.cgIncludeSdma1 &&
+		       stage16Fail.forceLowClamp && !stage16Fail.startIdleDpm && !stage16Fail.allowGfxOff,
+		       "post-SDMA failure includes SDMA1 in CG, forces Low clamp, and blocks idle-DPM/GFXOFF");
+
+		// Healthy partial Stage 14: CG without SDMA1 + idle-DPM active, no forced Low clamp.
+		const LadderPowerPlan healthyStage14 = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/false,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(healthyStage14.enableCg && !healthyStage14.cgIncludeSdma1 &&
+		       !healthyStage14.forceLowClamp && healthyStage14.startIdleDpm && healthyStage14.allowGfxOff,
+		       "healthy partial Stage 14 enables CG without SDMA1 and starts idle-DPM");
+
+		// Healthy Stage 17 matrix across idleClamp / idleDpmEnabled / cgAllowed.
+		const LadderPowerPlan healthyDefault = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(healthyDefault.enableCg && healthyDefault.cgIncludeSdma1 &&
+		       !healthyDefault.forceLowClamp && healthyDefault.startIdleDpm && healthyDefault.allowGfxOff,
+		       "healthy Stage 17 default enables full CG, idle-DPM, and GFXOFF eligibility");
+
+		const LadderPowerPlan healthyIdleClamp = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/true, /*idleDpmEnabled=*/true);
+		expect(healthyIdleClamp.enableCg && healthyIdleClamp.cgIncludeSdma1 &&
+		       healthyIdleClamp.forceLowClamp && !healthyIdleClamp.startIdleDpm &&
+		       healthyIdleClamp.allowGfxOff,
+		       "healthy Stage 17 with idleClamp=true forces Low clamp and bypasses idle-DPM");
+
+		const LadderPowerPlan healthyNoIdleDpm = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/false, /*idleDpmEnabled=*/false);
+		expect(healthyNoIdleDpm.enableCg && healthyNoIdleDpm.cgIncludeSdma1 &&
+		       !healthyNoIdleDpm.forceLowClamp && !healthyNoIdleDpm.startIdleDpm &&
+		       healthyNoIdleDpm.allowGfxOff,
+		       "healthy Stage 17 with idleDpmEnabled=false keeps Auto without idle-DPM");
+
+		const LadderPowerPlan healthyClampNoIdleDpm = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/true, /*idleClamp=*/true, /*idleDpmEnabled=*/false);
+		expect(healthyClampNoIdleDpm.enableCg && healthyClampNoIdleDpm.cgIncludeSdma1 &&
+		       healthyClampNoIdleDpm.forceLowClamp && !healthyClampNoIdleDpm.startIdleDpm &&
+		       healthyClampNoIdleDpm.allowGfxOff,
+		       "healthy Stage 17 with idleClamp=true and idleDpmEnabled=false forces Low clamp");
+
+		const LadderPowerPlan healthyNoCg = ladder_exit_power_plan(
+		    /*ladderOk=*/true, /*smuOnline=*/true, /*rlcReady=*/true, /*sdma1Ready=*/true,
+		    /*cgAllowed=*/false, /*idleClamp=*/false, /*idleDpmEnabled=*/true);
+		expect(!healthyNoCg.enableCg && !healthyNoCg.cgIncludeSdma1 &&
+		       !healthyNoCg.forceLowClamp && healthyNoCg.startIdleDpm && healthyNoCg.allowGfxOff,
+		       "healthy Stage 17 with garnet-gfx-cg=0 disables CG and SDMA1 CG");
+	}
+
 	// Exact live RX 9060 XT defaults -> upstream GFX12 gated values
 	expect(gfx12_cgtt_mgcg_override(0x000007FFu, true) == 0x00000040u,
 	       "RLC_CGTT_MGCG_OVERRIDE 0x7FF -> 0x40 (all upstream GFX12 overrides cleared, MGLS untouched)");

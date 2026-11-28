@@ -845,10 +845,11 @@ smu_set_power_state(const DeviceContext &dev, uint32_t state)
         SMU_LOG("set_power_state: bad state=%u", state);
         return kIOReturnBadArgument;
     }
-    // Reference gating: min is sent when it is non-zero, or for the two
-    // states that deliberately clamp the lower bound back to zero.
+    // Send min when non-zero, or for states that deliberately clear any prior
+    // soft-min floor back to zero.
     sendMin = (min_mhz != 0) ||
               (state == SMUPowerState::Auto) ||
+              (state == SMUPowerState::Low) ||
               (state == SMUPowerState::Nominal);
 
     const uint32_t clk_id = PPCLK::GFXCLK;  // 0
