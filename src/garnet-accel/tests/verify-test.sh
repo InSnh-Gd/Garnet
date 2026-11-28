@@ -65,7 +65,7 @@ exit 0
 SH
 cat > "$work/bin/PlistBuddy" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' "${STUB_VERSION:-0.1.1}"
+printf '%s\n' "${STUB_VERSION:-0.1.2}"
 SH
 chmod 700 "$work"/bin/*
 export PATH="$work/bin:$PATH"
@@ -124,7 +124,7 @@ grep -Fq 'FAIL  unsupported macOS (expected 26.x with build version, got 26.6.2 
 
 export STUB_PRODUCT=26.6.2 STUB_BUILD=25G83 STUB_LOG='garnetaccel: layout PASS 2744/2744'
 run_verify 0
-grep -Fq 'PASS  [GATE] aux 0.1.1: 13 classes / 2744 slots compared (GarnetFramebuffer included)' "$work/output"
+grep -Fq 'PASS  [GATE] aux 0.1.2: 13 classes / 2744 slots compared (GarnetFramebuffer included)' "$work/output"
 ! grep -Fq 'FAIL  ' "$work/output"
 
 export STUB_LOG='garnetaccel: layout PASS 2700/2744'

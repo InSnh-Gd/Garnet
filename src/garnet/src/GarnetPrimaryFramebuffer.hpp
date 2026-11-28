@@ -189,7 +189,7 @@ private:
 	bool fDet0Allowed { true };
 	bool fUclkForcePin { false };
 	bool fFams2Allowed { true };
-	bool fMallAllowed { true };
+	bool fMallAllowed { false };
 	bool fDet0Expanded { false };
 	uint64_t fModeGeneration { 0u };
 	rdna4fams2rt::RuntimeState fFams2State {};
@@ -205,6 +205,8 @@ private:
 	uintptr_t fUclkWatchGeneration { 0u };
 	uintptr_t fUclkWatchArmedGeneration { 0u };
 	bool fUclkWatchNeedsArm { false };
+	uint8_t fUclkWatchLeaseMisses { 0u };
+	bool fUclkLeasePinPending { false };
 	uint8_t fUclkRecoveryAttempts { 0u };
 	bool fPmRegistered { false };
 	bool fPeerRegistered { false };

@@ -15,26 +15,18 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 | Navi 44 | Radeon RX 9060 XT **8GB** | `1002:7590` | `gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0` | 代码已就绪，待物理机实机验证 |
 | Navi 48 | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | `1002:7550`、`1002:7551` | `gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1` | 保留来自 Cobalt64 的分芯片表、固件路径与 Mesa 条目，未在物理机验证 |
 
-驱动包名、启动参数与命令行工具统一使用 `Garnet`（`garnet-*`）命名，跨芯片共享的 GPU 族代码使用 `RDNA4`；仅在硬件规格、微码或 PCI ID 存在差异处区分 `Navi 44` 与 `Navi 48`。`GarnetAccel.kext` 通过布局指纹匹配 x86_64 macOS `26.x` 内核集合（以 `25G332` 为验证基线）；v0.1.1 发布版安装包仅面向物理机 Navi 44（`1002:7590`）。
+驱动包名、启动参数与命令行工具统一使用 `Garnet`（`garnet-*`）命名，跨芯片共享的 GPU 族代码使用 `RDNA4`；仅在硬件规格、微码或 PCI ID 存在差异处区分 `Navi 44` 与 `Navi 48`。`GarnetAccel.kext` 通过布局指纹匹配 x86_64 macOS `26.x` 内核集合（以 `25G332` 为验证基线）；v0.1.2 发布版安装包仅面向物理机 Navi 44（`1002:7590`）。
 
-## v0.1.1 变更与 v0.2.0 路线图
+## v0.1.2 变更与 v0.2.0 路线图
 
-### v0.1.1 变更亮点
+### v0.1.2 变更亮点
 
-- **中断、休眠与 4K@160Hz 桌面**：默认开启 MSI EOP 中断（`garnet-interrupts=1`）、DCN 4.01 OTG `VSTARTUP` 主帧 VBLANK 与 `VUPDATE_NO_LOCK` 自愈、强制 DP/DSC 重训练的硬件 DPMS 休眠唤醒、跨 macOS 26.x 动态 AGDC 解析、4K@160Hz WindowServer 提交流水线，以及 GPL 快速链接与冷预热。
-- **8 GB Navi 44、异步计算与显存管理**：补齐 RX 9060 XT 8 GB 显存几何与无 Full-BAR 时的自动 Small-BAR 回退、专用 MEC 异步计算队列（`ctx.kcq`）、带事务回滚的 2 MiB `PDB0` 大页，以及默认开启的 GFX12 `PTE.DCC`（`garnet-dcc=0` 关闭开关），配合 GPU `CP_DMA` 清零与 GL2 失效保护。
-- **原生 Vulkan 光追**（RX 9060 XT 实测通过）：`4,788.0 MRays/s`（10 万面）、`1,710.6 MRays/s`（100 万面）；在开启默认 GFX12 DCC 的 4K@160Hz 桌面上，Sascha `raytracingbasic` 跑出 `398.881 FPS`、`rayquery` 跑出 `374.329 FPS`；支持 `VK_KHR_ray_tracing_position_fetch`。
-- **Metal 3 光追与 Bindless**：实现 `intersection_query`、`@air.intersect`、IFT ABI v2、无状态嵌套 VFT、无编码器 Bindless、`primitiveDataBuffer`、`MTLHeap` 加速结构与异步计算队列 AS 构建。实机通过 `1280x720` 交互路径追踪器（默认开启 DCC 下平均 `103.93 FPS`、峰值 `136.8 FPS`，约 `630.4 MRays/s`）、未修改的 Apple 官方 Sample 1 与 Sample 2，以及 4 路并发 RT/Metal/Vulkan + 2 GiB 显存 / 4x4K DCC 压测（`145,148` 条提交序列零故障、零卡死）。
-- **离线 Blender Cycles 编译**：`63/63` 个 Blender 4.2.23 Cycles（`CYCLES_METALRT=1`）内核通过 SPIR-V 校验，RADV 补丁 `0032` 将 ACO spill 内存压低约 7 到 14 倍以避免 OOM。完整场景渲染计划在 v0.2.0 完成。
-- **日志、打包与升级清理**：发布版 `os_log` 日志分级、修复 `rdna4_sb_*` 沙盒预检、扩展 `Garnet.app` 诊断导出，并在升级时自动清理 `0.1.0` 旧残留。完整记录见 [CHANGES.md](CHANGES.md)。
-
-### 当前 `main` 进展（面向 v0.2.0）
-
-- **沙盒浏览器与桌面 Metal 修复**：`'GRNT'` ABI `1.14` 加入 WebKit 安全选择器别名（`30`/`31`/`39`，配套 `mesa-patches/0033`）、单向沙盒锁存，以及两级进程内着色器缓存回退（`TemporaryItems` 与 `64 MiB` 进程内内存缓存）。同时修复 MSAA `raster_sample_count` 翻译、冷缓存下 `WindowServer` 回退崩溃、IORegistry `"model"` 属性格式（解除 Geekbench 7 启动阻塞）、`MTLHeap` 平铺对齐、非 heap `IOSurface` 并发队列共享，并加入增量脏区间参数缓冲扫描。
-- **DisplayPort 热插拔、功耗与 MES 启动**：加入 DCN 4.01 DisplayPort 热插拔（HPD）链路恢复（`regHPD_INTERRUPT_DEST` 加 1 Hz 看门狗）、SMU DPM / `GFXOFF` 待机功耗控制，以及启动阶段 MES 初始化修复。
-- **OpenCore 菜单一键恢复与 `AMFIAnchor` 签名**：新增独立 `GarnetRecover.efi`（`[1]` 单次安全启动、`[2]` 经 `com.garnet.recovery` 安全启动并卸载，全程不写 ESP 磁盘）、`restore-oc` 基线恢复、可选 `GARNET_SIGN_CA_DIR` 代码签名 CA 与无代码 Schema-1 `GarnetAnchorInjector.kext`，并接入 `Garnet.app` 与 `garnetctl`。
-- **Metal 3.1 光追（默认关闭）与增量管线缓存**：应用 `garnet-pipecache` 上限升至 `256 MiB`（`WindowServer` 保持 `32 MiB`）并在慢编译后防抖原子刷盘；RT/Mesh 运行时拆分为 5 个编译单元；加入默认关闭、需手动开启的曲线几何（`GARNET_RT_CURVES=1`、`0088`）、图元与实例动态模糊（`GARNET_RT_MOTION=1`、`0089`）及 `0090` 求解器与运行时优化（RX 9060 XT 稳态实测：线性曲线加速 `4.92x` 达 `1,014.8 MRays/s`，三次曲线加速 `1.43x`，单槽 IFT 更新加速 `2.11x`）。`supportsPrimitiveMotionBlur` 在完成发布认证前保持 `NO`。
-- **测试目录与构建变量**：将 `GarnetMetal` 与 RADV 宿主测试移入 `src/garnet-metal/tests/` 和 `mesa-patches/tests/`，用 `Makefile` 目标替代零散测试脚本，构建环境变量统一切换为 `GARNET_KC_WORK` 与 `GARNET_LAYOUT_OUT`。
+- **Mac Catalyst Metal 兼容**：在 `RDNA4ReflectionCompiler` 上补全 Metal.framework 转发的编译器选择器（`allowLibrariesFromOtherPlatforms`、`unloadShaderCaches`、缓存统计与键查询以及缺失的 `reflectionWithFunction:` 重载）并保留 `RDNA4_DNR` 诊断，同时公开 `MTLGPUFamilyMacCatalyst1` 与 `MTLGPUFamilyMacCatalyst2`（`4001`/`4002`），使 Mac Catalyst 应用在 `MTLAddDevice` 注册阶段不再因未识别选择器崩溃。
+- **macOS `26.x` 布局泛化与多变体打包**：`install-native.sh` 与 `verify.sh` 接受任意带非空构建号的 macOS `26.x` 版本；`GarnetAccel`、`GarnetCore` 与 `build_identity.py` 改用模型与指纹驱动的虚表槽位校验以替代写死的 `2720`；BootKC chained-fixup 基址改由最低非零段 `vmaddr` 推导；新增 fail-closed 的 `RDNA4_EXTRA_VARIANTS_DIR` 多变体合并（`merge-variants`），安装默认直接启用完整原生桌面。
+- **显示与功耗加固**：用公开 KPI `IOTimerEventSource` 替换私有 `thread_call` 定时器，扩展 NBIF S2A BAR2 门铃窗口以同时覆盖 `SDMA0` 与 `SDMA1`，在初始化中止或卸载时将 `GFXCLK` 钳制至低频作为热安全保护，加入带 100 ms 迟滞的 `GFXOFF` 与 `seq_cst` 休眠/扫描输出解除防护，新增 HDMI TMDS/FRL 与副屏多 OTG 硬件 DPMS、DCN 4.01 DisplayPort 热插拔恢复，以及默认关闭的 DAL DMUB 接管与 BAR0 CW4 环、纯 C 软浮点 DML2.1 求解器和 21 段 CRB/DET 规划基础。
+- **沙盒浏览器与桌面 Metal 修复**：`'GRNT'` ABI `1.14` 加入 WebKit 安全选择器别名（`30`/`31`/`39`，配套 `mesa-patches/0033`）、单向沙盒锁存及两级进程内着色器缓存回退（`TemporaryItems` 与 `64 MiB` 进程内内存缓存）；修复 MSAA `raster_sample_count` 翻译、冷缓存下 `WindowServer` 回退崩溃、IORegistry `"model"` 属性格式（解除 Geekbench 7 启动阻塞）、`MTLHeap` 平铺对齐与非 heap `IOSurface` 并发队列共享；加入增量脏区间参数缓冲扫描，并将 `GarnetMetal` 拆分为 32 个并行编译单元。
+- **OpenCore 菜单恢复与 `AMFIAnchor` 签名**：新增独立 `GarnetRecover.efi`（`[1]` 单次安全启动、`[2]` 经 `com.garnet.recovery` 安全启动并卸载，不写 ESP 磁盘）、`restore-oc` 基线恢复、可选 `GARNET_SIGN_CA_DIR` 代码签名 CA 与无代码 Schema-1 `GarnetAnchorInjector.kext`，并接入 `Garnet.app` 与 `garnetctl`。
+- **Metal 3.1 光追（默认关闭）与增量管线缓存**：应用 `garnet-pipecache` 上限升至 `256 MiB`（`WindowServer` 保持 `32 MiB`）并在慢编译后防抖原子刷盘；加入默认关闭的曲线几何（`GARNET_RT_CURVES=1`、`0088`）、图元与实例动态模糊（`GARNET_RT_MOTION=1`、`0089`）及 `0090` 求解器与运行时优化（RX 9060 XT 稳态实测：线性曲线加速 `4.92x` 达 `1,014.8 MRays/s`，三次曲线加速 `1.43x`，单槽 IFT 更新加速 `2.11x`；`supportsPrimitiveMotionBlur` 在完成发布认证前保持 `NO`）。`v0.1.1` 及更早版本记录见 [CHANGES.md](CHANGES.md)。
 
 ### v0.2.0 剩余计划
 
@@ -76,7 +68,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 ## 安装指南（RX 9060 XT / Navi 44）
 
 > [!IMPORTANT]
-> v0.1.1 仅支持 **x86_64 macOS 26.x 物理机** 与 **AMD Radeon RX 9060 XT（`1002:7590`，Navi 44）**，虚拟机、Apple Silicon 和 Navi 48 会被预检直接拦截。安装器不会自动挂载或修改你的 EFI 分区。RX 9060 XT **16GB** 已完成实机验证；**8GB** 版本代码已就绪、尚待物理机实机验证（详见 [docs/rdna4/full-bar-aperture.md](docs/rdna4/full-bar-aperture.md)）。
+> v0.1.2 仅支持 **x86_64 macOS 26.x 物理机** 与 **AMD Radeon RX 9060 XT（`1002:7590`，Navi 44）**，虚拟机、Apple Silicon 和 Navi 48 会被预检直接拦截。安装器不会自动挂载或修改你的 EFI 分区。RX 9060 XT **16GB** 已完成实机验证；**8GB** 版本代码已就绪、尚待物理机实机验证（详见 [docs/rdna4/full-bar-aperture.md](docs/rdna4/full-bar-aperture.md)）。
 
 ### 第一步：BIOS 设置与启动应用
 

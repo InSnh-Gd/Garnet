@@ -78,8 +78,9 @@ inline uint32_t hubp_reg(uint32_t pipe, uint32_t baseOff) { return baseOff + pip
 inline uint32_t dpp_reg(uint32_t pipe, uint32_t baseOff) { return baseOff + pipe * kSeg2DppStride; }
 inline uint32_t otg_reg(uint32_t pipe, uint32_t baseOff) { return baseOff + pipe * kSeg2OtgStride; }
 inline uint32_t cursor_control_word(bool enabled, uint32_t width = kCursorMaxDim) {
+    const bool is64 = cursor_pitch_for_width(width) == 64u;
     return (enabled ? 1u : 0u) | (1u << 2) | (2u << 8) |
-           ((cursor_pitch_for_width(width) == 64u ? 0u : 1u) << 16) | (2u << 24);
+           ((is64 ? 0u : 1u) << 16) | ((is64 ? 3u : 2u) << 24);
 }
 inline uint32_t cursor_cm_control_word(bool enabled) { return 0xa4u | (enabled ? 1u : 0u); }
 inline uint32_t premultiply_argb(uint32_t argb) {

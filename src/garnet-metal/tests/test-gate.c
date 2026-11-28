@@ -210,7 +210,7 @@ int main(int argc, char **argv) {
     CHECK("G15: the setter's export name", !strcmp(RDNA4G_MESA_SETTER, "radv_darwin_set_service_class"));
     // ---- G11 (0.0.641): the bundle build ----
     { char *pl = slurp(dir, "Info.plist");
-      CHECK("G11: Info.plist: bundle version 0.1.1, build 44", pl && strstr(pl, "<key>CFBundleShortVersionString</key>\n\t<string>0.1.1</string>") && strstr(pl, "<key>CFBundleVersion</key>\n\t<string>44</string>"));
+      CHECK("G11: Info.plist: bundle version 0.1.2, build 45", pl && strstr(pl, "<key>CFBundleShortVersionString</key>\n\t<string>0.1.2</string>") && strstr(pl, "<key>CFBundleVersion</key>\n\t<string>45</string>"));
       free(pl); }
     { char *gm = slurp(dir, "GarnetDevice.m");
       const int assembled = gm && strstr(gm, "@implementation RDNA4RenderPipelineState") != NULL;

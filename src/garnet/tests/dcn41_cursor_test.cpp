@@ -178,10 +178,10 @@ void test_allowlist_and_program_all_pipes() {
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorSettings)] == (3u << 8),
 		      "CHUNK_HDL_ADJUST=3");
 
-		// CURSOR_CONTROL: EN=1, REQ_MODE=1(bit2), MODE=2(bits9:8), PITCH=0(64px bits17:16), LINES=2(4 lines bits25:24)
-		const uint32_t wantCtrl64 = 1u | (1u << 2) | (2u << 8) | (0u << 16) | (2u << 24);
+		// CURSOR_CONTROL: EN=1, REQ_MODE=1(bit2), MODE=2(bits9:8), PITCH=0(64px bits17:16), LINES=3(8 lines bits25:24)
+		const uint32_t wantCtrl64 = 1u | (1u << 2) | (2u << 8) | (0u << 16) | (3u << 24);
 		check(mock.regs[rdna4cursor::hubp_reg(pipe, rdna4cursor::kSeg2HubpCursorControl)] == wantCtrl64,
-		      "CURSOR_CONTROL fields match EN=1 REQ_MODE=1 ARGB PITCH=64 LINES=4 for 64-wide cursor");
+		      "CURSOR_CONTROL fields match EN=1 REQ_MODE=1 ARGB PITCH=64 LINES=8 for 64-wide cursor");
 
 		// Verify >64 wide selects PITCH=1 (128 px).
 		cfg.width = 96u;

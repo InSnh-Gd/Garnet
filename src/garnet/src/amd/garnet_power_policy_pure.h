@@ -17,6 +17,8 @@ namespace rdna4pwr {
 //   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default OFF; =1 opts into AllowGfxOff)
 //   garnet-idle-clamp=1 opt-in 200 MHz GFXCLK Low clamp at boot (default OFF: SMUPowerState::Auto)
 //   garnet-idle-dpm=0   disables activity-driven SMU GFXCLK idle governor (default ON)
+//   garnet-subvp=1      opts into SubVP cold-phantom MALL arming (default OFF)
+//   garnet-mall=0       kill-switch disabling SubVP MALL even if garnet-subvp=1 is set
 inline bool gfx_cg_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
@@ -37,6 +39,13 @@ inline bool fams2_enabled(bool present, uint32_t value) {
 }
 inline bool mall_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
+}
+inline bool subvp_opt_in(bool present, uint32_t value) {
+	return present && value == 1u;
+}
+inline bool subvp_mall_allowed(bool subvpPresent, uint32_t subvpValue,
+                               bool mallPresent, uint32_t mallValue) {
+	return subvp_opt_in(subvpPresent, subvpValue) && mall_enabled(mallPresent, mallValue);
 }
 inline bool idle_dpm_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
