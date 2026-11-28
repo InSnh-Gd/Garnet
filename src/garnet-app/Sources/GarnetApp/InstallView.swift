@@ -21,7 +21,7 @@ struct InstallView: View {
                             .foregroundColor(.red)
                     }
                     if let p = model.verifiedPayload {
-                        let targetLabel = p.targetSilicon == "navi48" ? "Navi 48 Experimental" : (p.targetSilicon == "navi44" ? "Navi 44" : p.targetSilicon)
+                        let targetLabel = ["navi48": "Navi 48 (experimental)", "navi44": "Navi 44", "rdna4": "RDNA 4"][p.targetSilicon] ?? p.targetSilicon
                         Text("Payload: Garnet \(p.garnetVersion) | GarnetAccel \(p.accelVersion) | GarnetPCIBarCompat \(p.pcibarCompatVersion) | Target: \(targetLabel) (\(p.targetPCIIDs))")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -99,21 +99,9 @@ struct InstallView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    let isNavi48Payload = model.preflight?.requiresExperimentalNavi48Ack == true || model.verifiedPayload?.targetSilicon == "navi48"
-                    let needsNavi48Ack = isNavi48Payload && !model.allowExperimentalNavi48
-                    if isNavi48Payload {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label("Experimental Navi 48 (1002:7550) Support", systemImage: "exclamationmark.triangle.fill")
-                                .fontWeight(.semibold)
-                                .foregroundColor(.orange)
-                            Text("RX 9070 XT / RX 9070 support is experimental and has not completed physical hardware testing.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Toggle("I understand Navi 48 support is experimental and untested on physical hardware", isOn: $model.allowExperimentalNavi48)
-                        }
-                        .padding(8)
-                        .background(Color.orange.opacity(0.1))
-                        .cornerRadius(6)
+                    let needsNavi48Ack = model.requiresExperimentalNavi48Ack && !model.allowExperimentalNavi48
+                    if model.requiresExperimentalNavi48Ack {
+                        Toggle("Enable experimental Navi 48 support", isOn: $model.allowExperimentalNavi48)
                     }
 
                     HStack(spacing: 12) {
@@ -185,9 +173,7 @@ struct InstallView: View {
     private var headerBanner: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.verifiedPayload?.targetSilicon == "navi48"
-                    ? "Garnet RX 9070 XT / RX 9070 (Navi 48 Experimental) Installer"
-                    : "Garnet RX 9060 XT (Navi 44) Installer")
+                Text("Garnet Driver Installer")
                     .font(.title2).bold()
                 Text("Bare-metal x86_64 macOS 26.x — System disk only (ESP untouched)")
                     .font(.subheadline).foregroundColor(.secondary)

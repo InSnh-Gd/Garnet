@@ -599,6 +599,7 @@ struct GarnetCLI {
           configure-oc --config <EFI-or-config.plist> [--mode full|small] [--amfi anchor|legacy] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           install [--payload <dir>] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
+            Use --experimental-navi48 to install on PCI 1002:7550.
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
           watchdog status [--json]

@@ -296,12 +296,16 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    var requiresExperimentalNavi48Ack: Bool {
+        preflight?.requiresExperimentalNavi48Ack ?? (verifiedPayload?.targetSilicon == "navi48")
+    }
+
     func runInstall(dryRun: Bool) {
         guard let pURL = payloadURL else {
             appendLog("ERROR: Embedded payload missing.")
             return
         }
-        let needsNavi48Ack = verifiedPayload?.targetSilicon == "navi48" || preflight?.requiresExperimentalNavi48Ack == true
+        let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
             appendLog("ERROR: Experimental Navi 48 (1002:7550) confirmation required before running install.")
             return
