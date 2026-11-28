@@ -116,7 +116,13 @@ struct OpenCoreAssistantView: View {
                 }
 
                 Section("Power Saving Features (Optional)") {
-                    Toggle(isOn: $model.powerOptions.idleGpuSleep) {
+                    Toggle(isOn: Binding(
+                        get: { model.powerOptions.idleGpuSleep },
+                        set: { newValue in
+                            model.powerOptions.idleGpuSleep = newValue
+                            model.markPowerOptionsEdited()
+                        }
+                    )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Idle GPU Sleep (GFXOFF)")
                             Text("Lowers idle GPU temperature and power. Safe to try; uncheck if you notice wake issues.")
@@ -129,6 +135,7 @@ struct OpenCoreAssistantView: View {
                         set: { newValue in
                             model.powerOptions.displayPowerFirmware = newValue
                             if !newValue { model.powerOptions.highRefreshMemorySaving = false }
+                            model.markPowerOptionsEdited()
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -143,6 +150,7 @@ struct OpenCoreAssistantView: View {
                         set: { newValue in
                             model.powerOptions.highRefreshMemorySaving = newValue
                             if newValue { model.powerOptions.displayPowerFirmware = true }
+                            model.markPowerOptionsEdited()
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {

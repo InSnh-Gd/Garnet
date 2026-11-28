@@ -209,6 +209,8 @@ final class GarnetAppModel: ObservableObject {
     @Published var ocRestoreResult: OpenCoreRestoreResult?
     @Published var ocError: String?
     @Published var powerOptions: OpenCoreValidator.PowerFeatureOptions = .init()
+    private var powerOptionsInitializedFromConfig: Bool = false
+    private var powerOptionsEditedByUser: Bool = false
 
     private let env = HostEnvironment()
 
@@ -286,6 +288,10 @@ final class GarnetAppModel: ObservableObject {
             if let v = snap.vInfo {
                 self.selectedAMFIMode = v.trustAnchorEnabled ? .anchor : .legacy
             }
+            if !self.powerOptionsEditedByUser && !self.powerOptionsInitializedFromConfig,
+               let bootArgs = snap.st.bootArgs {
+                self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
+            }
         }
     }
 
@@ -326,12 +332,20 @@ final class GarnetAppModel: ObservableObject {
         runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: "Clear Denylist")
     }
 
+    func markPowerOptionsEdited() {
+        powerOptionsEditedByUser = true
+    }
+
     func validateOpenCoreConfig(at url: URL) {
         ocError = nil
         ocConfigureResult = nil
         ocRestoreResult = nil
         do {
-            ocReport = try OpenCoreValidator.validate(configURL: url, mode: selectedOCMode, amfiMode: selectedAMFIMode)
+            let configURL = try OpenCoreValidator.resolveConfigURL(from: url)
+            powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
+            powerOptionsInitializedFromConfig = true
+            powerOptionsEditedByUser = false
+            ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode)
         } catch {
             ocReport = nil
             ocError = "Failed to inspect plist read-only: \(error)"
@@ -343,13 +357,23 @@ final class GarnetAppModel: ObservableObject {
         ocConfigureResult = nil
         ocRestoreResult = nil
         do {
+            let configURL = try OpenCoreValidator.resolveConfigURL(from: url)
+            // If the user has not inspected a config.plist or edited toggles yet,
+            // preserve existing power boot-args in the target config.plist instead of wiping them.
+            if !powerOptionsEditedByUser && !powerOptionsInitializedFromConfig {
+                powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? powerOptions
+            }
+            let effectivePower = powerOptions.resolved()
             let result = try OpenCoreValidator.configure(
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
                 payloadURL: payloadURL,
-                powerOptions: powerOptions.resolved()
+                powerOptions: effectivePower
             )
+            powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
+            powerOptionsInitializedFromConfig = true
+            powerOptionsEditedByUser = false
             ocConfigureResult = result
             ocReport = result.report
         } catch {
@@ -363,7 +387,13 @@ final class GarnetAppModel: ObservableObject {
         ocRestoreResult = nil
         ocReport = nil
         do {
-            ocRestoreResult = try OpenCoreValidator.restore(targetURL: url, backupURL: nil, stripOnly: stripOnly)
+            let res = try OpenCoreValidator.restore(targetURL: url, backupURL: nil, stripOnly: stripOnly)
+            ocRestoreResult = res
+            if let opts = try? OpenCoreValidator.readPowerOptions(configURL: URL(fileURLWithPath: res.configPath)) {
+                powerOptions = opts
+                powerOptionsInitializedFromConfig = true
+                powerOptionsEditedByUser = false
+            }
         } catch {
             ocError = "Failed to restore OpenCore: \(error)"
         }

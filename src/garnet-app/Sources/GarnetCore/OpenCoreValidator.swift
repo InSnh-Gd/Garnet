@@ -137,6 +137,19 @@ public enum OpenCoreValidator {
         }
     }
 
+    /// Read power feature state from an existing config.plist (or EFI/OC directory) at the given URL.
+    public static func readPowerOptions(configURL: URL) throws -> PowerFeatureOptions {
+        let resolvedURL = try resolveConfigURL(from: configURL)
+        let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard let root = plistAny as? [String: Any] else {
+            return PowerFeatureOptions()
+        }
+        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
+        return PowerFeatureOptions.from(bootArgs: bootArgs)
+    }
+
     /// Boot-arg prefixes managed by power feature toggles.
     static let powerManagedPrefixes = [
         "garnet-gfxoff=", "garnet-dmcub-fw=", "garnet-subvp=", "garnet-subvp-stage=",

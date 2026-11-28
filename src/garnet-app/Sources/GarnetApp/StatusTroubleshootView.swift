@@ -298,13 +298,18 @@ struct StatusTroubleshootView: View {
     private func powerHint(for feature: String, badge: String) -> String {
         switch feature {
         case "gfxoff":
-            return badge == "Active"
-                ? "GPU enters low-power idle sleep. Disable in OpenCore Assistant if you notice wake issues."
-                : "Enable in the OpenCore Assistant tab to lower idle GPU temperature."
+            switch badge {
+            case "Active": return "GPU enters low-power idle sleep. Disable in OpenCore Assistant if you notice wake issues."
+            case "Refused": return "Driver kept idle sleep off for safety on this system."
+            case "Faulted": return "Disabled after an unexpected wake issue. Uncheck in OpenCore Assistant."
+            default: return "Enable in the OpenCore Assistant tab to lower idle GPU temperature."
+            }
         case "dmub":
-            return badge == "Active"
-                ? "Display power firmware active. Required for memory power saving."
-                : "Enable in the OpenCore Assistant tab for smarter display power management."
+            switch badge {
+            case "Active": return "Display power firmware active. Required for memory power saving."
+            case "Fallback": return "Fell back to default VBIOS display firmware. Uncheck in OpenCore Assistant if unneeded."
+            default: return "Enable in the OpenCore Assistant tab for smarter display power management."
+            }
         case "subvp":
             switch badge {
             case "Active": return "Memory power saving active for high-refresh displays."

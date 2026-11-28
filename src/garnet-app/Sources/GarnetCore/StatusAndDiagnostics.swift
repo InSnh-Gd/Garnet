@@ -18,6 +18,13 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     public let dalDmubFams2Ver: String? // e.g. "FAMS2 2.1", nil
     public let subVP: String?          // "active", "staged:<1..3>", "off", "not-needed", "fallback:<reason>", nil
 
+    public init(gfxOff: String? = nil, dalDmub: String? = nil, dalDmubFams2Ver: String? = nil, subVP: String? = nil) {
+        self.gfxOff = gfxOff
+        self.dalDmub = dalDmub
+        self.dalDmubFams2Ver = dalDmubFams2Ver
+        self.subVP = subVP
+    }
+
     /// Human-readable badge label for GfxOff status.
     public var gfxOffBadge: String {
         switch gfxOff {
@@ -33,9 +40,9 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     public var dalDmubBadge: String {
         switch dalDmub {
         case "active": return "Active"
+        case "off", "", nil: return "Off"
         case let s? where s.hasPrefix("vbios:"): return "Off"
-        case nil: return "Off"
-        default: return "Off"
+        default: return "Fallback"
         }
     }
 
@@ -199,7 +206,8 @@ public enum DiagnosticsManager {
             }
         }
 
-        let fams2Str: String? = pwrDalDmubFams2Raw.map { v in
+        let fams2Str: String? = pwrDalDmubFams2Raw.flatMap { v in
+            guard v > 0 else { return nil }
             let major = (v >> 5) & 0xFF
             let minor = v & 0x1F
             return "FAMS2 \(major).\(minor)"
