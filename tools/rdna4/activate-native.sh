@@ -30,7 +30,7 @@ for bundle_id in org.garnet.driver; do
     ' || { printf 'Required boot component is not loaded: %s\n' "$bundle_id" >&2; exit 1; }
 done
 if printf '%s\n' "$loaded" | awk '
-    { for (i = 1; i <= NF; i++) if ($i ~ /^(com\.hackintosh\.RDNA4FB|com\.hackintosh\.AMDRadeonRDNA4|com\.rdna4\.bringup|com\.rdna4\.accelprobe|com\.navi48\.bringup)$/) found = 1 }
+    { for (i = 1; i <= NF; i++) if ($i ~ /^(com\.hackintosh\.RDNA4FB|com\.rdna4\.bringup|com\.rdna4\.accelprobe|com\.navi48\.bringup)$/) found = 1 }
     END { exit !found }
 '; then
     printf 'Conflicting legacy RDNA4/Navi48 kext is loaded\n' >&2

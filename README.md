@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Garnet is an open-source macOS GPU and display driver stack for AMD RDNA 4 graphics cards on x86_64 OpenCore systems. It builds on [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) as a standalone four-layer stack without `Lilu.kext` or external display plugins, and adapts selected display, cursor, WSI, VM, sleep, and OpenGL surface work from [RX4Darwin/AMDRadeonRDNA4.kext](https://github.com/RX4Darwin/AMDRadeonRDNA4.kext).
+Garnet is an open-source macOS GPU and display driver stack for AMD RDNA 4 graphics cards on x86_64 OpenCore systems. It builds on [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) as a standalone four-layer stack without `Lilu.kext` or external display plugins.
 
 > [!WARNING]
 > `Garnet.kext` writes GPU registers directly across PCIe BARs, PSP, SMU, RLC, SDMA, CP, MES, and the DCN display engine. An incompatible build, GPU, or macOS version can freeze, reboot, or corrupt display output. Run it only on a dedicated, recoverable test machine at your own risk; see [LICENSE](LICENSE).
@@ -166,10 +166,9 @@ This repository is licensed under the [MIT License](LICENSE), except for [third-
 Garnet builds on these projects:
 
 - [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) (MIT): Core RDNA 4 bring-up kext, `'GRNT'` native user client, Mesa RADV Darwin backend foundation, `GarnetMetal` bundle design, and `GarnetAccel` layout tooling.
-- [RX4Darwin/AMDRadeonRDNA4.kext](https://github.com/RX4Darwin/AMDRadeonRDNA4.kext) (BSD 3-Clause, Copyright (c) 2026 Sunneva N. Mariu, `next` @ `dded456d`): Adapted non-Lilu components, including the Navi 44 `ODM_MEM_PWR_CTRL2` hazard exclusion, CoreDisplay `AMD*` framebuffer prefix recognition, DCN 4.01 128x128 hardware cursor programming, RADV `VK_EXT_metal_surface` WSI fallback and `radv-app.sh`, VMID exact TLB ack / quarantine / sparse page-table rollback, S3 sleep/wake and DP DDC-to-AUX pad recovery, and the `GarnetGLDrawable` surface bridge (`supportsUnalignedVertexFetch`, `commitAndHold`, `setLineWidth:`).
 - [RDNA4FB](https://github.com/somestupidgirl/RDNA4FB) (BSD 3-Clause, Copyright (c) 2026 Sunneva N. Mariu): On-die IP discovery (`src/garnet/src/ipdiscovery.*`), BAR5 mapping, and indirect VRAM survey logic.
 - [mac-amdgpu](https://github.com/lemonade-sdk/mac-amdgpu) (MIT, Copyright (c) 2026 Geramy Loveless): RDNA 4 IP-block initialization sequence references.
 - [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor) (BSD 3-Clause, Copyright (c) 2026 b00t0x): Optional OpenCore trust-anchor kernel extension interface (`SchemaVersion = 1` codeless injector contract) used to keep macOS AMFI enabled without `amfi=0x80`.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (LGPL-3.0-or-later, derivative patches noted in [third-party/metal2vulkan-rdna4/NOTICE](third-party/metal2vulkan-rdna4/NOTICE)).
 
-Full third-party license texts and commit-level attributions are in [third-party/THIRD-PARTY-LICENSES.txt](third-party/THIRD-PARTY-LICENSES.txt). This project is an independent open-source effort and is not affiliated with or endorsed by AMD, Apple, Cobalt64, or RX4Darwin.
+Full third-party license texts and attributions are in [third-party/THIRD-PARTY-LICENSES.txt](third-party/THIRD-PARTY-LICENSES.txt). AMD, Apple, and Cobalt64 do not sponsor or endorse Garnet.

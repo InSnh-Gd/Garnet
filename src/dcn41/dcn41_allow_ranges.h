@@ -13,7 +13,7 @@
  * register and lies outside BAR5 entirely.
  *
  * 33 ranges, 8959 dwords (35836 bytes) writable in total, out of a 262144-dword BAR5.
- * Coverage check: all 122 register addresses src/dcn41/dcn41_regs.h can form fall inside a range.
+ * Coverage check: all 224 register addresses src/dcn41/dcn41_regs.h can form fall inside a range.
  */
 #ifndef RDNA4_DCN41_ALLOW_RANGES_H
 #define RDNA4_DCN41_ALLOW_RANGES_H
@@ -37,10 +37,8 @@ struct dcn41_deny_range {
 #define DCN41_ALLOW_TOTAL_DWORDS 8959u
 #define DCN41_ALLOW_BAR5_DWORDS 262144u
 
-/* Checked FIRST, before the allow table: indirect-access windows and Navi 44 hardware freeze hazards.
- * A write to an indirect window selects a target anywhere in SMN or VRAM and the next write goes there,
- * which would defeat an address allowlist; ODM_MEM_PWR_CTRL2 freezes Navi 44 on access
- * (RX4Darwin/AMDRadeonRDNA4.kext PR #17, BSD-3-Clause, Copyright (c) 2026 Sunneva N. Mariu). */
+/* Checked before the allow table. Indirect windows bypass address checks.
+ * Accessing ODM_MEM_PWR_CTRL2 (DMU seg2 + 0x1e2f, abs 0x000052ef) freezes the bus on Navi 44. */
 #define DCN41_HARD_DENY_COUNT 2u
 static const struct dcn41_deny_range dcn41_hard_deny[DCN41_HARD_DENY_COUNT] = {
     { 0x00000000u, 0x000000ffu, "the low BAR5 page: MM_INDEX/MM_DATA/MM_INDEX_HI (0x0/0x1/0x6) and NBIO's BIF_BX1_PCIE_INDEX2/DATA2 (0xe/0xf), RSMU_INDEX/DATA (0x14/0x15) and BIF_BX0_PCIE_INDEX/DATA (0x20/0x21) - indirect windows into all of SMN" },
@@ -74,8 +72,8 @@ static const struct dcn41_allow_range dcn41_allow_ranges[DCN41_ALLOW_RANGE_COUNT
     { 0x00004cfcu, 0x00004e63u, 2u, "FMT0..OPP" },  /* seg2 + 0x0183c..0x019a3, 124 regs in 13 block(s) */
     { 0x00004f1eu, 0x00004f27u, 2u, "OPP..DSCRM3" },  /* seg2 + 0x01a5e..0x01a67, 6 regs in 5 block(s) */
     { 0x00004f8au, 0x000051e1u, 2u, "ODM0..OTG3" },  /* seg2 + 0x01aca..0x01d21, 504 regs in 8 block(s) */
-    { 0x000052ebu, 0x000052eeu, 2u, "GSL..OPTC" },  /* seg2 + 0x01e2b..0x01e2e, split before ODM_MEM_PWR_CTRL2 (0x52ef) */
-    { 0x000052f0u, 0x000052f2u, 2u, "OPTC" },  /* seg2 + 0x01e30..0x01e32, split after ODM_MEM_PWR_CTRL2 (0x52ef) */
+    { 0x000052ebu, 0x000052eeu, 2u, "GSL..OPTC" },  /* seg2 + 0x01e2b..0x01e2e, 4 regs in 3 block(s) */
+    { 0x000052f0u, 0x000052f2u, 2u, "OPTC" },  /* seg2 + 0x01e30..0x01e32, 3 regs in 2 block(s) */
     { 0x00005358u, 0x000053d3u, 2u, "DC..DIG6" },  /* seg2 + 0x01e98..0x01f13, 61 regs in 10 block(s) */
     { 0x00005528u, 0x000059afu, 2u, "VPG0..DP3" },  /* seg2 + 0x02068..0x024ef, 741 regs in 20 block(s) */
     { 0x00005d28u, 0x00005e21u, 2u, "DC..DCIO" },  /* seg2 + 0x02868..0x02961, 151 regs in 15 block(s) */

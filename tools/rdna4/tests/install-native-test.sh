@@ -60,8 +60,6 @@ accel_id = "org.garnet.accel"
 metal = "GarnetMetal.bundle"
 metal_id = "org.garnet.metal"
 
-old_display = "AMDRadeonRDNA4.kext"
-old_display_id = "com.hackintosh.AMDRadeonRDNA4"
 old_fb = "RDNA4FB.kext"
 old_fb_id = "com.hackintosh.RDNA4FB"
 old_bringup = "RDNA4Bringup.kext"
@@ -97,7 +95,6 @@ legacy_paths = [
     "Library/Extensions/RDNA4Accel.kext",
     "Library/Extensions/RDNA4Bringup.kext",
     "Library/Extensions/RDNA4FB.kext",
-    "Library/Extensions/AMDRadeonRDNA4.kext",
     "Library/GPUBundles/RDNA4Metal.bundle",
     "usr/local/navi48",
     "usr/local/rdna4",
@@ -271,7 +268,6 @@ def fixture():
     lilu_bin = kext(lilu, lilu_id, "Lilu", "1.7.2")
     kext(esp / "Kexts/WhateverGreen.kext", "as.vit9696.WhateverGreen",
          "WhateverGreen", "1.6.9")
-    kext(esp / "Kexts" / old_display, old_display_id, "AMDRadeonRDNA4")
     kext(esp / "Kexts" / old_fb, old_fb_id, "RDNA4FB")
     kext(esp / "Kexts" / old_bringup, old_bringup_id, "RDNA4Bringup")
     kext(esp / "Kexts/Navi48Bringup.kext", "com.navi48.bringup", "Navi48Bringup")
@@ -281,7 +277,6 @@ def fixture():
         entry("Lilu.kext"),
         entry(garnet, False),
         entry(old_bringup),
-        entry(old_display),
         entry(old_fb),
         entry(accel),
         entry(old_accel),
@@ -298,7 +293,6 @@ def fixture():
     })
 
     kext(root / "Library/Extensions" / old_fb, old_fb_id, "RDNA4FB")
-    kext(root / "Library/Extensions" / old_display, old_display_id, "AMDRadeonRDNA4")
     kext(root / "Library/Extensions" / old_bringup, old_bringup_id, "RDNA4Bringup")
     kext(root / "Library/Extensions" / old_accel, old_accel_id, "RDNA4Accel")
     kext(root / "Library/Extensions/Navi48Bringup.kext", "com.navi48.bringup", "Navi48Bringup")
@@ -313,7 +307,6 @@ def fixture():
         for identifier, path in (
             ("com.navi48.accelprobe", root / "Library/Extensions/Navi48Accel.kext"),
             (old_fb_id, root / "Library/Extensions" / old_fb),
-            (old_display_id, root / "Library/Extensions" / old_display),
             (old_bringup_id, root / "Library/Extensions" / old_bringup),
             (old_accel_id, root / "Library/Extensions" / old_accel),
             (garnet_id, aux_residual),
@@ -395,10 +388,8 @@ elif mode == "check-plan":
     assert "CHANGES_TARGET=no" in text
     assert "AUX_KEEP=Garnet.kext GarnetAccel.kext" in text
     assert "AUX_REMOVE=" + garnet_id in text
-    assert "AUX_REMOVE=" + old_display_id in text
     assert "AUX_REMOVE=" + old_fb_id in text
     assert "AUX_REMOVE=" + old_bringup_id in text
-    assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_display) in text
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_fb) in text
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_bringup) in text
 elif mode == "installed":
@@ -415,7 +406,6 @@ elif mode == "installed":
         assert sha(esp / "Kexts/Lilu.kext/Contents/MacOS/Lilu") == \
             (base_arg / "lilu-before.sha").read_text().strip()
     assert not by_name(entries, garnet)
-    assert not by_name(entries, old_display)
     assert not by_name(entries, old_fb)
     bringup = by_name(entries, old_bringup)
     assert len(bringup) == 1 and bringup[0]["Enabled"] is False
@@ -442,7 +432,7 @@ elif mode == "installed":
     assert (root / "private/tmp/garnet-xlate").stat().st_mode & 0o1777 == 0o1777
     assert (root / "private/var/tmp/garnet-spv").stat().st_mode & 0o777 == 0o755
     assert (root / "Library/Application Support/RDNA4/hardware-test/backups/20261125T000000Z/sentinel.txt").read_text() == "preserve-hardware-test-backup\n"
-    for gone in (esp / "Kexts" / garnet, esp / "Kexts" / old_display, esp / "Kexts" / old_fb,
+    for gone in (esp / "Kexts" / garnet, esp / "Kexts" / old_fb,
                  esp / "Kexts" / old_bringup, esp / "Kexts/Navi48Bringup.kext"):
         assert not gone.exists(), ("should be removed", gone)
     assert (support / "profile").read_text() == "native\n"
@@ -454,7 +444,7 @@ elif mode == "installed":
     backup, = backups_root.glob("install.*")
     assert (backup / "config-before.plist").read_bytes() == (base_arg / "config-before.plist").read_bytes()
     assert (backup / "AuxiliaryKernelExtensions.kc").read_bytes() == (base_arg / "aux-before.kc").read_bytes()
-    assert any(path.name.endswith("-" + old_display) for path in backup.rglob("*"))
+    assert any(path.name.endswith("-" + old_fb) for path in backup.rglob("*"))
     trace = (base_arg / "trace").read_text()
     assert "launchctl bootout system/com.garnet.native" not in trace
     assert "launchctl bootout system/com.garnet.native-translate" not in trace
@@ -469,7 +459,6 @@ elif mode == "uninstalled":
     config = load(config_path)
     entries = config["Kernel"]["Add"]
     assert not by_name(entries, garnet)
-    assert not by_name(entries, old_display)
     assert not by_name(entries, old_fb)
     assert by_name(entries, "Lilu.kext")
     assert by_name(entries, "WhateverGreen.kext")
@@ -494,7 +483,6 @@ elif mode == "legacy-only":
     config = load(config_path)
     entries = config["Kernel"]["Add"]
     assert not by_name(entries, garnet)
-    assert not by_name(entries, old_display)
     assert not by_name(entries, old_fb)
     assert config["NVRAM"]["Add"][guid]["boot-args"] == "-v garnet=1 garnet-stage=17 garnet-metal=1"
     for rel in legacy_paths + caches:
@@ -508,7 +496,6 @@ elif mode == "foreign-current":
         "residual-garnet": (root / "Library/Extensions/Garnet.kext", "Garnet"),
         "accel": (root / "Library/Extensions/GarnetAccel.kext", "GarnetAccel"),
         "metal": (root / "Library/GPUBundles/GarnetMetal.bundle", "GarnetMetal"),
-        "esp-old-display": (esp / "Kexts/AMDRadeonRDNA4.kext", "AMDRadeonRDNA4"),
         "esp-old-bringup": (esp / "Kexts/RDNA4Bringup.kext", "RDNA4Bringup"),
         "esp-old-fb": (esp / "Kexts/RDNA4FB.kext", "RDNA4FB"),
         "esp-navi48-bringup": (esp / "Kexts/Navi48Bringup.kext", "Navi48Bringup"),
@@ -714,7 +701,7 @@ PY
 case_bad_current_component() {
     local component expected
     for component in garnet residual-garnet accel metal \
-        esp-old-display esp-old-bringup esp-old-fb esp-navi48-bringup; do
+        esp-old-bringup esp-old-fb esp-navi48-bringup; do
         fresh "bad-current-$component"
         check foreign-current "$component"
         before
@@ -723,7 +710,6 @@ case_bad_current_component() {
             residual-garnet) expected='existing Library Garnet CFBundleIdentifier is com.example.foreign, expected org.garnet.driver';;
             accel) expected='existing Library GarnetAccel CFBundleIdentifier is com.example.foreign, expected org.garnet.accel';;
             metal) expected='existing Library GarnetMetal CFBundleIdentifier is com.example.foreign, expected org.garnet.metal';;
-            esp-old-display) expected='legacy ESP AMDRadeonRDNA4 CFBundleIdentifier is com.example.foreign, expected com.hackintosh.AMDRadeonRDNA4';;
             esp-old-bringup) expected='legacy ESP RDNA4Bringup CFBundleIdentifier is com.example.foreign, expected com.rdna4.bringup';;
             esp-old-fb) expected='legacy ESP RDNA4FB CFBundleIdentifier is com.example.foreign, expected com.hackintosh.RDNA4FB';;
             esp-navi48-bringup) expected='legacy ESP Navi48Bringup CFBundleIdentifier is com.example.foreign, expected com.navi48.bringup';;

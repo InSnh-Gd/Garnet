@@ -56,8 +56,6 @@ managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_
     'Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
     'Library GarnetMetal'
-managed_bundle "$oc/Kexts/AMDRadeonRDNA4.kext" com.hackintosh.AMDRadeonRDNA4 AMDRadeonRDNA4 \
-    'legacy ESP AMDRadeonRDNA4'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -68,7 +66,7 @@ verify_legacy_bundles
 
 current_paths() {
     if [ "$legacy_only" -eq 1 ]; then
-        printf '%s\n' "$oc/Kexts/AMDRadeonRDNA4.kext" "$oc/Kexts/RDNA4Bringup.kext" \
+        printf '%s\n' "$oc/Kexts/RDNA4Bringup.kext" \
             "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
         return 0
     fi
@@ -81,14 +79,13 @@ current_paths() {
         "$R/Library/LaunchDaemons/com.garnet.native.plist" \
         "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \
         "$oc/Kexts/$GARNET_BUNDLE" \
-        "$oc/Kexts/AMDRadeonRDNA4.kext" "$oc/Kexts/RDNA4Bringup.kext" \
+        "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
 }
 
 next="$stage/config-next.plist"
 cp "$config" "$next"
 if [ "$legacy_only" -eq 1 ]; then
-    kernel_delete_bundle "$next" AMDRadeonRDNA4.kext || fail 'Cannot remove AMDRadeonRDNA4.kext'
     kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
     kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
     kernel_disable_bundle "$next" RDNA4Bringup.kext || fail 'Cannot disable RDNA4Bringup.kext'
@@ -97,7 +94,6 @@ if [ "$legacy_only" -eq 1 ]; then
     kernel_disable_bundle "$next" Navi48Accel.kext || fail 'Cannot disable Navi48Accel.kext'
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE"
-    kernel_delete_bundle "$next" AMDRadeonRDNA4.kext || fail 'Cannot remove AMDRadeonRDNA4.kext'
     kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
     kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
     kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE"
@@ -160,7 +156,7 @@ remove_item() {  # path
 if [ -f "$aux" ]; then
     [ ! -L "$aux" ] || fail 'Aux KC must not be a symbolic link'
     saved_aux_ours=$AUX_OURS
-    [ "$legacy_only" -eq 0 ] || AUX_OURS='com.rdna4.accelprobe com.hackintosh.RDNA4FB com.hackintosh.AMDRadeonRDNA4 com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup'
+    [ "$legacy_only" -eq 0 ] || AUX_OURS='com.rdna4.accelprobe com.hackintosh.RDNA4FB com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup'
     rc=0
     rebuild_aux "$stage" "$stage/aux.kc" || rc=$?
     AUX_OURS=$saved_aux_ours

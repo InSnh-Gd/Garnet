@@ -153,7 +153,7 @@ for SCENARIO in recent-boot old-boot boot-failure no-service native-probe missin
         [ -s "$saved/ioreg-$class.txt" ]
     done
     ! grep -Fq '<RDNA4FB>' "$CALLS"
-    ! grep -Fq '<AMDRadeonRDNA4>' "$CALLS"
+    ! grep -Fq '<RDNA4Bringup>' "$CALLS"
     if [ "$SCENARIO" = no-service ]; then
         ! grep -q '^sample ' "$CALLS"
     else

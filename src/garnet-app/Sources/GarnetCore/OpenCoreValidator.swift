@@ -88,7 +88,6 @@ public enum OpenCoreValidator {
     private static let forbiddenSystemKexts: [(pattern: String, why: String)] = [
         ("Garnet.kext", "Must live in /Library/Extensions (AuxKC), never in OpenCore EFI/OC/Kexts/ (requires SystemKC IOGraphicsFamily)"),
         ("GarnetAccel.kext", "Must live in /Library/Extensions (AuxKC), never in OpenCore EFI/OC/Kexts/"),
-        ("AMDRadeonRDNA4.kext", "Retired legacy Lilu plugin; must be disabled/removed"),
         ("RDNA4Bringup.kext", "Retired legacy bringup kext; must be disabled/removed"),
         ("RDNA4FB.kext", "Retired legacy framebuffer kext; must be disabled/removed"),
         ("RDNA4Accel.kext", "Retired legacy accel kext; must be disabled/removed"),

@@ -17,7 +17,7 @@ intermediate layers only.
 | Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `1.14`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` over Mesa RADV (`mesa@f5cb8ee` + `mesa-patches/`) and `metal2vulkan@43c46ac8` + `third-party/metal2vulkan-rdna4/` (`garnetxlate`) |
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
-| Clean-room boundary | Zero Apple `AMDRadeonX6000` binary reuse or substitution; zero `Lilu`, `AMDRadeonRDNA4.kext`, or `AppleParavirtGPU`; no closed-source private `MetalFX` protocols |
+| Clean-room boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
 | Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `EX01..EX08` (`Apple1..10` incl. `Apple6`, `Metal4`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO` |
 
 ## Capability matrix

@@ -21,7 +21,7 @@ Apply (or use tools/rdna4/build-radv.sh):
         patch -p1 < "$file" || break
     done
 
-Order matters: 0001 .. 0033. The kext ABI header that patches 0002-0004,
+Order matters: 0001 .. 0033, skipping 0026. The kext ABI header that patches 0002-0004,
 0028, 0030, 0031, and 0033 mirror is src/garnet/src/GarnetNativeABI.h in this repository;
 Mesa's copy and the kext's copy must stay ABI-compatible (currently 1.14; older
 ABI <= 1.13 kernels remain compatible with automatic fallback to legacy selectors 3/21/27).
@@ -58,9 +58,7 @@ ABI <= 1.13 kernels remain compatible with automatic fallback to legacy selector
 
 0025: disable GFX12 color compression on Darwin. Garnet accepts the allocation flag without setting the GPU page table compression bit. Keep image format queries, image creation, and allocation on the uncompressed path. The gfx1200 pipeline probe checks the reported color attachment compression mode.
 
-0026: enable VK_EXT_metal_surface on RADV for Darwin builds (src/amd/vulkan/radv_instance.c) and route WSI Metal swapchains lacking bind_drawable_to_vkimage through the CPU present blit path with explicit fence waits before wsi_metal_layer_blit_and_present (src/vulkan/wsi/wsi_common_metal.c). Absorbed and adapted from RX4Darwin/AMDRadeonRDNA4.kext (commit 6811730c, BSD 3-Clause).
-
-0027: define RADV_USE_WSI_PLATFORM in src/amd/vulkan/radv_wsi.h when VK_USE_PLATFORM_METAL_EXT is enabled, so RADV exposes VK_KHR_surface, VK_KHR_swapchain, and related WSI extensions alongside VK_EXT_metal_surface, and skip the private SDMA blit queue in src/amd/vulkan/radv_wsi.c when ip[AMD_IP_SDMA].num_queues == 0 so WSI CPU-blit swapchains execute on the graphics queue.
+0027: define RADV_USE_WSI_PLATFORM when VK_USE_PLATFORM_METAL_EXT is enabled, exposing VK_KHR_surface, VK_KHR_swapchain, and related WSI extensions. Skip the private SDMA blit queue when no SDMA queues are available. The clean-room VK_EXT_metal_surface implementation is maintained separately from this queue.
 
 0028: sync include/darwin/rdna4_native_abi.h with GarnetNativeABI.h ABI 1.13 (RDNA4N_CAP_VM_PRT = 1u << 4, RDNA4N_VA_OP_CLEAR/REPLACE, RDNA4N_VM_PAGE_PRT), enable CLEAR/REPLACE/PRT VA operations in the Darwin winsys and mock when QueryInfo.flags advertises RDNA4N_CAP_VM_PRT (continuing to reject them with -EOPNOTSUPP on older ABI <= 1.12 kernels and HOST_BO), replace 0021's unconditional false in radv_sparse_enabled() with a runtime RDNA4N_CAP_VM_PRT capability check that preserves Mesa's sparse disable flags, and reject composite child-backed BOs as sparse backing targets.
 

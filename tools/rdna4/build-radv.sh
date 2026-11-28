@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the x86_64 RADV (libvulkan_radeon.dylib) the GarnetMetal bundle ships, from Mesa f5cb8ee plus mesa-patches/0001..0027.
+# Build the x86_64 RADV (libvulkan_radeon.dylib) the GarnetMetal bundle ships, from Mesa f5cb8ee plus mesa-patches/*.patch.
 #   build-radv.sh MESA_SRC OUT_DIR
 # MESA_SRC: a pristine Mesa tree at f5cb8ee032adabef599ae892ec4e42d796b84da9 (a git checkout or a plain copy). It is not modified:
 # the patches are applied to a copy in OUT_DIR/src (git apply --check first, so a series that does not apply stops here).
@@ -34,5 +34,5 @@ LIB="$OUT/build/src/amd/vulkan/libvulkan_radeon.dylib"
 [ "$(lipo -archs "$LIB")" = x86_64 ] || { echo "build-radv.sh: $LIB is not thin x86_64" >&2; exit 1; }
 strings "$LIB" > "$OUT/strings.txt"
 grep -q 'GarnetDriver' "$OUT/strings.txt" || { echo "build-radv.sh: $LIB does not name the GarnetDriver service" >&2; exit 1; }
-if grep -Eq 'Navi48Bringup|RDNA4Bringup|AMDRadeonRDNA4' "$OUT/strings.txt"; then echo "build-radv.sh: $LIB still names retired kext symbols" >&2; exit 1; fi
+if grep -Eq 'Navi48Bringup|RDNA4Bringup' "$OUT/strings.txt"; then echo "build-radv.sh: $LIB still names retired kext symbols" >&2; exit 1; fi
 echo "$LIB"

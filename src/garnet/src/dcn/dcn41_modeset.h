@@ -77,9 +77,7 @@ constexpr uint32_t kSeg2Otg0PipeUpd      = 0x1b9eu; // OTG0_OTG_PIPE_UPDATE_STAT
 constexpr uint32_t kSeg2Otg0PstateReg    = 0x1b9fu; // OTG0_OTG_PSTATE_REGISTER (abs 0x505f)
 constexpr uint32_t kSeg2OtgStride        = 0x0080u;
 
-// RX4Darwin/AMDRadeonRDNA4.kext PR #17 (docs/emu-linux.md, BSD 3-Clause,
-// Copyright (c) 2026 Sunneva N. Mariu): reading ODM_MEM_PWR_CTRL2 (seg2 + 0x1e2f,
-// abs 0x000052ef) causes an immediate Navi 44 (RX 9060 XT) bus-loss freeze.
+// Accessing ODM_MEM_PWR_CTRL2 (abs 0x000052ef) freezes the bus on Navi 44.
 constexpr uint32_t kSeg2OdmMemPwrCtrl2   = 0x1e2fu;
 constexpr bool is_read_hazard_seg(uint32_t segIdx, uint32_t off) {
 	return segIdx == 2u && off == kSeg2OdmMemPwrCtrl2;

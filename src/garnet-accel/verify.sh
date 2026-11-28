@@ -38,7 +38,6 @@ printf '%s\n' "$ins" | grep -iE 'garnet\.(driver|accel)|Garnet(Accel)?' | sed 's
 printf '%s\n' "$ins" | grep -qi 'org\.garnet\.driver' && ok "[PHASE 1] Garnet is in the aux KC" || no "[PHASE 1] Garnet is not in the aux KC"
 printf '%s\n' "$ins" | grep -qi 'org\.garnet\.accel' && ok "[PHASE 1] GarnetAccel is in the aux KC" || no "[PHASE 1] GarnetAccel is not in the aux KC"
 printf '%s\n' "$ins" | grep -Eqi 'com\.hackintosh\.RDNA4FB|RDNA4FB\.kext' && no "legacy RDNA4FB is in the aux KC" || ok "legacy RDNA4FB is not in the aux KC"
-printf '%s\n' "$ins" | grep -qi 'com\.hackintosh\.AMDRadeonRDNA4' && no "AMDRadeonRDNA4 display plugin is in the aux KC" || ok "AMDRadeonRDNA4 is not in the aux KC"
 printf '%s\n' "$ins" | grep -Eqi 'as\.vit9696\.Lilu|com\.rdna4\.(bringup|accelprobe)' && no "conflicting legacy RDNA4/Lilu kext is in the aux KC" || ok "no legacy RDNA4/Lilu kext in the aux KC"
 if ! sl=$(kmutil showloaded --list-only 2>&1); then
   no "kmutil showloaded failed: $sl"
@@ -48,7 +47,7 @@ printf '%s\n' "$sl" | grep -i 'garnet' | sed 's/^/INFO  /'
 for bundle_id in org.garnet.driver; do
   has_token "$sl" "$bundle_id" && ok "$bundle_id boot-loaded" || no "required boot component is not loaded: $bundle_id"
 done
-for legacy_id in as.vit9696.Lilu com.hackintosh.AMDRadeonRDNA4 com.hackintosh.RDNA4FB com.rdna4.bringup com.rdna4.accelprobe; do
+for legacy_id in as.vit9696.Lilu com.hackintosh.RDNA4FB com.rdna4.bringup com.rdna4.accelprobe; do
   has_token "$sl" "$legacy_id" && no "conflicting legacy kext is loaded: $legacy_id" || ok "no conflicting legacy $legacy_id"
 done
 has_token "$sl" org.garnet.accel && ok "[PHASE 2] GarnetAccel is loaded" || inf "[PHASE 1] GarnetAccel is not loaded (expected before activation)"

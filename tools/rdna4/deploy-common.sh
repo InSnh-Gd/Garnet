@@ -22,7 +22,7 @@ aux="$R/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 #   which lives in SystemKernelExtensions.kc (not BootKernelExtensions.kc).
 # - GarnetAccel.kext (org.garnet.accel) lives in /Library/Extensions (Aux KC)
 # - GarnetMetal.bundle (org.garnet.metal) lives in /Library/GPUBundles
-# Retired pre-Garnet components (AMDRadeonRDNA4, RDNA4Bringup, RDNA4Accel, RDNA4FB,
+# Retired pre-Garnet components (RDNA4Bringup, RDNA4Accel, RDNA4FB,
 # RDNA4Metal, Navi48*) are backup-and-remove only; never rewrite another vendor's kext
 # (including WhateverGreen or a user-installed Lilu).
 GARNET_BUNDLE=Garnet.kext
@@ -100,7 +100,6 @@ legacy_moves() {
         "$R/Library/Extensions/RDNA4Accel.kext" \
         "$R/Library/Extensions/RDNA4Bringup.kext" \
         "$R/Library/Extensions/RDNA4FB.kext" \
-        "$R/Library/Extensions/AMDRadeonRDNA4.kext" \
         "$R/Library/GPUBundles/RDNA4Metal.bundle" \
         "$R/usr/local/navi48" \
         "$R/usr/local/rdna4" \
@@ -289,9 +288,6 @@ verify_legacy_bundles() {
     path="$R/Library/Extensions/RDNA4FB.kext"
     [ ! -e "$path" ] && [ ! -L "$path" ] || \
         verify_bundle_identity "$path" com.hackintosh.RDNA4FB RDNA4FB 'legacy RDNA4FB'
-    path="$R/Library/Extensions/AMDRadeonRDNA4.kext"
-    [ ! -e "$path" ] && [ ! -L "$path" ] || \
-        verify_bundle_identity "$path" com.hackintosh.AMDRadeonRDNA4 AMDRadeonRDNA4 'legacy AMDRadeonRDNA4'
     path="$R/Library/GPUBundles/RDNA4Metal.bundle"
     [ ! -e "$path" ] && [ ! -L "$path" ] || \
         verify_bundle_identity "$path" com.rdna4.metal RDNA4Metal 'legacy RDNA4Metal'
@@ -355,7 +351,7 @@ validate_kernel_config() {  # $1 next config, $2 garnet bundle basename
     list=$(kernel_add_list "$config") || fail 'Cannot read the prepared OpenCore Kernel.Add list'
     while IFS=$'\t' read -r i b e; do
         case "$b" in
-            AMDRadeonRDNA4.kext|RDNA4Bringup.kext|RDNA4FB.kext|Navi48FB.kext|Navi48Bringup.kext|RDNA4Accel.kext|Navi48Accel.kext)
+            RDNA4Bringup.kext|RDNA4FB.kext|Navi48FB.kext|Navi48Bringup.kext|RDNA4Accel.kext|Navi48Accel.kext)
                 [ "$e" != true ] || fail "Retired kext remains enabled in Kernel.Add: $b";;
             "$garnet")
                 [ "$e" != true ] || fail "$garnet must stay in the Aux KC, not Kernel.Add";;
@@ -382,7 +378,7 @@ aux_list() {  # $1 kc, $2 scratch plist
 }
 # Rebuild the Aux KC: keep every foreign extension, drop ours and retired ones, add $3.. (kext paths).
 # $1 stage dir, $2 output kc. Returns 2 when nothing would remain (caller removes the Aux KC).
-AUX_OURS="$ACCEL_BUNDLE_ID $GARNET_BUNDLE_ID com.rdna4.accelprobe com.hackintosh.RDNA4FB com.hackintosh.AMDRadeonRDNA4 com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup"
+AUX_OURS="$ACCEL_BUNDLE_ID $GARNET_BUNDLE_ID com.rdna4.accelprobe com.hackintosh.RDNA4FB com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup"
 rebuild_aux() {
     local stage=$1 out=$2 id path keep o list expected rc=0; shift 2
     local paths=()
@@ -460,7 +456,7 @@ validate_aux() {  # $1 aux KC, $2 scratch dir; require Garnet + GarnetAccel and 
                 [ "$path" = "$R/Library/Extensions/$ACCEL_BUNDLE" ] \
                     || fail "Aux KC contains $ACCEL_BUNDLE from an unexpected path: $path"
                 accel=1;;
-            com.hackintosh.AMDRadeonRDNA4|com.hackintosh.RDNA4FB|com.rdna4.accelprobe|com.rdna4.bringup|com.navi48.accelprobe|com.navi48.bringup)
+            com.hackintosh.RDNA4FB|com.rdna4.accelprobe|com.rdna4.bringup|com.navi48.accelprobe|com.navi48.bringup)
                 fail "Aux KC still carries retired extension: $id";;
         esac
     done < "$stage/aux-check.tsv"

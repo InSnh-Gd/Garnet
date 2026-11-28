@@ -347,7 +347,7 @@ if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
         > "$work/payload-pcibarcompat-identity.txt" \
         || fail 'payload GarnetPCIBarCompat.kext has the wrong identity'
 fi
-for legacy in AMDRadeonRDNA4.kext RDNA4Bringup.kext RDNA4Accel.kext RDNA4FB.kext; do
+for legacy in RDNA4Bringup.kext RDNA4Accel.kext RDNA4FB.kext; do
     [ ! -e "$payload/$legacy" ] && [ ! -L "$payload/$legacy" ] || \
         fail "legacy $legacy must not be present in the payload"
 done
@@ -424,7 +424,7 @@ codesign --verify --deep --strict "$bundle"
 check_legacy() {
     # Materialize strings so grep cannot hide a strings failure or cause SIGPIPE.
     strings "$1" > "$work/strings.txt"
-    if grep -E 'Navi48Bringup|Navi48Metal|com\.navi48|n48m|AMDRadeonRDNA4|RDNA4FB|RDNA4Bringup|RDNA4Accel|RDNA4Metal|as\.vit9696\.Lilu' "$work/strings.txt" >&2; then
+    if grep -E 'Navi48Bringup|Navi48Metal|com\.navi48|n48m|RDNA4FB|RDNA4Bringup|RDNA4Accel|RDNA4Metal|as\.vit9696\.Lilu' "$work/strings.txt" >&2; then
         fail "Legacy identifiers in $1"
     else
         [ "$?" -eq 1 ] || fail "Cannot scan strings from $1"

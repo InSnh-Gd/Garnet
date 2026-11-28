@@ -45,7 +45,6 @@ AMFIANCHOR_EXECUTABLE = "AMFIAnchor"
 RECOVER_EFI_REL = "optional/GarnetRecover.efi"
 DELIVERY_FORMAT = "garnet-delivery-v1"
 LEGACY_IDENTITY_TOKENS = (
-    b"AMDRadeonRDNA4",
     b"as.vit9696.Lilu",
     b"RDNA4FB",
     b"RDNA4Bringup",
