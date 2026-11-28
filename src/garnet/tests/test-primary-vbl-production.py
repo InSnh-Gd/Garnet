@@ -15,6 +15,8 @@ methods = (
     "updateUclkPolicyLocked",
     "onUclkWatchdog",
     "scheduleUclkWatchdogLocked",
+    "syncUclkWatchdog",
+    "teardownUclkWatchdog",
     "onSystemWake",
     "drainSystemTransitions",
 )

@@ -49,38 +49,65 @@ void IOLockUnlock(IOLock *lock) { lock->held = false; lock->mutex.unlock(); }
 static inline void rdna4_test_log(const char *, ...) {}
 #define RDNA4LOG(...) rdna4_test_log(__VA_ARGS__)
 
-struct IOTimerEventSource {
+struct IOTimerEventSource;
+struct IOWorkLoop : OSObject {
+	std::recursive_mutex gate;
+	IOTimerEventSource *source = nullptr;
+	unsigned removedCount = 0;
+	void removeEventSource(IOTimerEventSource *s);
+};
+
+struct IOTimerEventSource : OSObject {
+	IOWorkLoop *workLoop = nullptr;
+	IOLock *forbiddenOuterLock = nullptr;
+	void (*action)(OSObject *, IOTimerEventSource *) = nullptr;
+	OSObject *owner = nullptr;
 	bool enabled = false;
 	bool scheduled = false;
 	unsigned period = 0;
-	void enable() { enabled = true; }
-	void disable() { enabled = false; }
-	void cancelTimeout() { scheduled = false; }
+	unsigned periodMs = 0;
+	bool setTimeoutSawForbiddenLock = false;
+	void enable() {
+		if (workLoop) workLoop->gate.lock();
+		enabled = true;
+		if (workLoop) workLoop->gate.unlock();
+	}
+	void disable() {
+		if (workLoop) workLoop->gate.lock();
+		enabled = false;
+		if (workLoop) workLoop->gate.unlock();
+	}
+	void cancelTimeout() {
+		if (workLoop) workLoop->gate.lock();
+		scheduled = false;
+		if (workLoop) workLoop->gate.unlock();
+	}
 	void setTimeoutUS(unsigned timeout) { period = timeout; scheduled = true; }
-	void retain() {}
+	IOReturn setTimeoutMS(unsigned timeoutMs) {
+		if (forbiddenOuterLock && forbiddenOuterLock->held) {
+			setTimeoutSawForbiddenLock = true;
+		}
+		if (workLoop) workLoop->gate.lock();
+		if (enabled) {
+			periodMs = timeoutMs;
+			scheduled = true;
+		}
+		if (workLoop) workLoop->gate.unlock();
+		return kIOReturnSuccess;
+	}
 };
 
+void IOWorkLoop::removeEventSource(IOTimerEventSource *s) {
+	gate.lock();
+	if (source == s) {
+		source = nullptr;
+		if (s) s->workLoop = nullptr;
+		++removedCount;
+	}
+	gate.unlock();
+}
+
 using IOFBInterruptProc = void (*)(OSObject *, void *);
-using thread_call_param_t = void *;
-struct FakeCall {
-	void (*callback)(void *, void *);
-	void *owner;
-	void *arg = nullptr;
-	bool pending = false;
-};
-using thread_call_t = FakeCall *;
-constexpr unsigned THREAD_CALL_PRIORITY_KERNEL = 0;
-static FakeCall fakeCall{};
-static thread_call_t thread_call_allocate_with_priority(void (*callback)(void *, void *), void *owner, unsigned) {
-	fakeCall = {callback, owner};
-	return &fakeCall;
-}
-static void thread_call_enter1_delayed(thread_call_t call, void *arg, uint64_t) {
-	call->arg = arg;
-	call->pending = true;
-}
-static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *absolute) { *absolute = ns; }
-static void clock_absolutetime_interval_to_deadline(uint64_t interval, uint64_t *deadline) { *deadline = interval; }
 namespace rdna4peer {
 constexpr unsigned kLeaseLocalDisplay = 5;
 struct PrimaryView { uint64_t generation, fbEntryID; };
@@ -255,9 +282,25 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	uint64_t fPeerGeneration = 7;
 	enum class UclkFloor { Unmanaged, Pinned, MayBeLowered };
 	UclkFloor fUclkFloor = UclkFloor::Pinned;
-	thread_call_t fUclkWatchdog = nullptr;
+	IOLock uclkTimerLock;
+	IOLock *fUclkTimerLock = &uclkTimerLock;
+	IOWorkLoop uclkWorkLoop;
+	IOTimerEventSource uclkTimer;
+	IOWorkLoop *fUclkWorkLoop = &uclkWorkLoop;
+	IOTimerEventSource *fUclkTimer = &uclkTimer;
+	volatile uint32_t fUclkTimerReady = 1u;
 	uintptr_t fUclkWatchGeneration = 0;
+	uintptr_t fUclkWatchArmedGeneration = 0;
+	bool fUclkWatchNeedsArm = false;
 	uint8_t fUclkRecoveryAttempts = 0;
+	AMDGarnetPrimaryFramebuffer() {
+		uclkWorkLoop.source = &uclkTimer;
+		uclkTimer.workLoop = &uclkWorkLoop;
+		uclkTimer.forbiddenOuterLock = &dpmsLock;
+		uclkTimer.owner = this;
+		uclkTimer.action = &AMDGarnetPrimaryFramebuffer::onUclkWatchdog;
+		uclkTimer.enabled = true;
+	}
 	rdna4pwr::Fams2ModeProof mockFams2Proof {};
 	uint32_t mockDet0Bytes = rdna4pwr::kDet0ExpandedBytes;
 	unsigned fams2DisarmCalls = 0u;
@@ -309,7 +352,16 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 		updateUclkPolicyLocked(driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
 	}
 	void scheduleUclkWatchdogLocked();
-	static void onUclkWatchdog(thread_call_param_t, thread_call_param_t);
+	void syncUclkWatchdog();
+	void teardownUclkWatchdog();
+	static void onUclkWatchdog(OSObject *, IOTimerEventSource *);
+	void fireUclkWatchdog() {
+		std::unique_lock<std::recursive_mutex> gate(uclkWorkLoop.gate);
+		if (uclkTimer.enabled && uclkTimer.scheduled) {
+			uclkTimer.scheduled = false;
+			onUclkWatchdog(this, &uclkTimer);
+		}
+	}
 	bool ensureVblTimer() { return timerAvailable; }
 	unsigned vblPeriodUs() const { return 16667; }
 	uint64_t vblNowNs() const { return fakeNowNs; }
@@ -431,13 +483,6 @@ void callback(OSObject *target, void *reference) {
 	if (state->unregisterInside) state->framebuffer->unregisterInterrupt(state->interrupt);
 }
 
-void fireUclkWatchdog() {
-	if (fakeCall.pending) {
-		fakeCall.pending = false;
-		fakeCall.callback(fakeCall.owner, fakeCall.arg);
-	}
-}
-
 void lateUclkUnderflow() {
 	GarnetDriver driver;
 	fakeDriver = &driver;
@@ -447,16 +492,20 @@ void lateUclkUnderflow() {
 	IOLockLock(fb.fDpmsLock);
 	fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
 	IOLockUnlock(fb.fDpmsLock);
-	expect(!driver.dev.pinned && fb.optc.elapsedUs == 250000u, "clean 250ms trial allows legacy UCLK unpin");
+	fb.syncUclkWatchdog();
+	expect(!driver.dev.pinned && fb.optc.elapsedUs == 250000u && fb.uclkTimer.scheduled &&
+	       !fb.uclkTimer.setTimeoutSawForbiddenLock,
+	       "clean 250ms trial allows legacy UCLK unpin and arms watchdog outside fDpmsLock");
 	fb.optc.elapsedUs = 251000u;
 	fb.optc.value = rdna4det::kOptcUnderflowMask;
 	driver.dev.failPin = true;
-	fireUclkWatchdog();
-	expect(!driver.dev.pinned && fb.fUclkUnpinTripped && fakeCall.pending,
+	fb.fireUclkWatchdog();
+	expect(!driver.dev.pinned && fb.fUclkUnpinTripped && fb.uclkTimer.scheduled &&
+	       !fb.uclkTimer.setTimeoutSawForbiddenLock,
 	       "failed first recovery leaves the floor unknown and schedules a bounded retry");
 	driver.dev.failPin = false;
-	fireUclkWatchdog();
-	expect(driver.dev.pinned && fb.fUclkUnpinTripped,
+	fb.fireUclkWatchdog();
+	expect(driver.dev.pinned && fb.fUclkUnpinTripped && !fb.uclkTimer.scheduled,
 	       "same-owner OPTC0 underflow after 250ms restores and latches the UCLK floor");
 	fakeDriver = nullptr;
 }
@@ -470,15 +519,16 @@ void lostUclkObservation() {
 	IOLockLock(fb.fDpmsLock);
 	fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
 	IOLockUnlock(fb.fDpmsLock);
+	fb.syncUclkWatchdog();
 	const auto reads = fb.optc.reads;
 	driver.contended = true;
-	fireUclkWatchdog();
-	expect(fb.fUclkUnpinTripped && fakeCall.pending && !driver.dev.pins && fb.optc.reads == reads,
+	fb.fireUclkWatchdog();
+	expect(fb.fUclkUnpinTripped && fb.uclkTimer.scheduled && !driver.dev.pins && fb.optc.reads == reads,
 	       "lease contention trips observation without touching unowned OPTC or UCLK");
 	driver.contended = false;
 	driver.dev.failPin = true;
-	for (unsigned attempt = 0; attempt < 4; ++attempt) fireUclkWatchdog();
-	expect(driver.dev.pins == 3 && !driver.dev.pinned && !fakeCall.pending && fb.optc.reads == reads,
+	for (unsigned attempt = 0; attempt < 4; ++attempt) fb.fireUclkWatchdog();
+	expect(driver.dev.pins == 3 && !driver.dev.pinned && !fb.uclkTimer.scheduled && fb.optc.reads == reads,
 	       "unobserved mode tries recovery at most three times without relabelling the floor or clearing OPTC");
 	fakeDriver = nullptr;
 }
@@ -492,16 +542,108 @@ void staleUclkWatchdog() {
 	IOLockLock(fb.fDpmsLock);
 	fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
 	IOLockUnlock(fb.fDpmsLock);
+	fb.syncUclkWatchdog();
 	const auto reads = fb.optc.reads;
 	driver.bringup.smu.sleepPending = true;
-	fireUclkWatchdog();
-	expect(!driver.dev.pins && fb.optc.reads == reads && fakeCall.pending,
+	fb.fireUclkWatchdog();
+	expect(!driver.dev.pins && fb.optc.reads == reads && fb.uclkTimer.scheduled,
 	       "sleep-pending callback defers without dropping monitoring if sleep is cancelled");
 	driver.bringup.smu.sleepPending = false;
 	++fb.fUclkWatchGeneration;
-	fireUclkWatchdog();
-	expect(!driver.dev.pins && fb.optc.reads == reads && !fakeCall.pending,
+	fb.fireUclkWatchdog();
+	expect(!driver.dev.pins && fb.optc.reads == reads && !fb.uclkTimer.scheduled,
 	       "prior modeset callback stops without sampling the next generation");
+	fakeDriver = nullptr;
+}
+
+void uclkWatchdogTeardownAndFailClosed() {
+	GarnetDriver driver;
+	fakeDriver = &driver;
+
+	// Missing watchdog timer must fail closed and refuse to unpin UCLK.
+	{
+		AMDGarnetPrimaryFramebuffer noTimerFb;
+		noTimerFb.fUclkTimerReady = 0u;
+		noTimerFb.fUclkTimer = nullptr;
+		noTimerFb.fUclkWorkLoop = nullptr;
+		MmioAccess mmio{&noTimerFb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(noTimerFb.fDpmsLock);
+		noTimerFb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
+		IOLockUnlock(noTimerFb.fDpmsLock);
+		noTimerFb.syncUclkWatchdog();
+		expect(driver.dev.pinned && driver.dev.unpins == 0u,
+		       "missing UCLK watchdog refuses to unpin UCLK");
+	}
+
+	// Concurrent in-flight watchdog callback + teardownUclkWatchdog drains cleanly without deadlock.
+	{
+		AMDGarnetPrimaryFramebuffer fb;
+		MmioAccess mmio{&fb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
+		IOLockUnlock(fb.fDpmsLock);
+		fb.syncUclkWatchdog();
+		expect(fb.uclkTimer.scheduled && fb.uclkTimer.periodMs == 50u,
+		       "UCLK watchdog arms at 50 ms cadence");
+
+		std::mutex m;
+		std::condition_variable cv;
+		bool inCallback = false;
+		bool releaseCallback = false;
+		static std::mutex *sM = nullptr;
+		static std::condition_variable *sCv = nullptr;
+		static bool *sIn = nullptr;
+		static bool *sRel = nullptr;
+		sM = &m; sCv = &cv; sIn = &inCallback; sRel = &releaseCallback;
+		fb.optc.reads = 0;
+		fb.optc.beforeFirstRead = [] {
+			std::unique_lock<std::mutex> lk(*sM);
+			*sIn = true;
+			sCv->notify_all();
+			if (!sCv->wait_for(lk, std::chrono::seconds(5), [] { return *sRel; })) std::abort();
+		};
+
+		std::thread cbThread([&] { fb.fireUclkWatchdog(); });
+		{
+			std::unique_lock<std::mutex> lk(m);
+			if (!cv.wait_for(lk, std::chrono::seconds(5), [&] { return inCallback; })) std::abort();
+		}
+
+		std::atomic<bool> teardownDone{false};
+		std::thread stopThread([&] {
+			__atomic_store_n(&fb.fStopping, true, __ATOMIC_RELEASE);
+			IOLockLock(fb.fDpmsLock);
+			++fb.fUclkWatchGeneration;
+			fb.fUclkWatchNeedsArm = false;
+			IOLockUnlock(fb.fDpmsLock);
+			fb.teardownUclkWatchdog();
+			teardownDone.store(true, std::memory_order_release);
+		});
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		expect(!teardownDone.load(std::memory_order_acquire),
+		       "teardownUclkWatchdog waits for in-flight watchdog callback to finish");
+		{
+			std::lock_guard<std::mutex> lk(m);
+			releaseCallback = true;
+			cv.notify_all();
+		}
+		cbThread.join();
+		stopThread.join();
+		fb.optc.beforeFirstRead = nullptr;
+		expect(teardownDone.load(std::memory_order_acquire) &&
+		       !fb.fUclkTimer && !fb.fUclkWorkLoop && !fb.fUclkTimerReady &&
+		       !fb.uclkTimer.enabled && !fb.uclkTimer.scheduled &&
+		       fb.uclkWorkLoop.removedCount == 1u &&
+		       !fb.uclkTimer.setTimeoutSawForbiddenLock,
+		       "teardownUclkWatchdog disables, cancels, removes timer and prevents post-stop rearm");
+		// Post-teardown syncUclkWatchdog and teardownUclkWatchdog are safe idempotent no-ops.
+		fb.syncUclkWatchdog();
+		fb.teardownUclkWatchdog();
+		expect(!fb.uclkTimer.scheduled, "post-teardown syncUclkWatchdog cannot rearm timer");
+	}
 	fakeDriver = nullptr;
 }
 
@@ -725,14 +867,16 @@ void fams2DscUnlockAndUnderflowCircuitBreaker() {
 		IOLockLock(fb.fDpmsLock);
 		fb.updateUclkPolicyLocked(&driver, hw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
 		IOLockUnlock(fb.fDpmsLock);
-		expect(!driver.dev.pinned && driver.dev.unpins == 1u && fakeCall.pending &&
+		fb.syncUclkWatchdog();
+		expect(!driver.dev.pinned && driver.dev.unpins == 1u && fb.uclkTimer.scheduled &&
+		       !fb.uclkTimer.setTimeoutSawForbiddenLock &&
 		       fb.fams2DisarmCalls == 0u && fb.optc.lastOffset == expectedOptcOff,
 		       "valid FAMS2 proof unlocks UCLK on short-VBLANK DSC mode and probes active OTG OPTC");
 
 		// Late active-OTG underflow re-pins UCLK first, releases SmuSeq, then disarms FAMS2 and latches sticky.
 		fb.optc.lastOffset = 0u;
 		fb.optc.value = rdna4det::kOptcUnderflowMask;
-		fireUclkWatchdog();
+		fb.fireUclkWatchdog();
 		expect(driver.dev.pinned && fb.fUclkUnpinTripped && fb.fams2DisarmCalls == 1u &&
 		       fb.optc.lastOffset == expectedOptcOff &&
 		       fb.lastDisarmReason == rdna4fams2rt::DisarmReason::Underflow &&
@@ -788,6 +932,7 @@ int main() {
 	fams2DscUnlockAndUnderflowCircuitBreaker();
 	lostUclkObservation();
 	staleUclkWatchdog();
+	uclkWatchdogTeardownAndFailClosed();
 	sleepingUclkPolicy();
 	displayOnlyWake();
 	AMDGarnetPrimaryFramebuffer framebuffer;

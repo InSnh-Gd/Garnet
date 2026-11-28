@@ -81,10 +81,6 @@
 #endif
 #include <kern/clock.h>
 #include <kern/thread.h>          // current_thread(): the owner of the shared mailbox lock (0.0.604)
-#ifdef KERNEL
-#include <kern/clock.h>
-#include <kern/thread_call.h>
-#endif
 #include <libkern/OSAtomic.h>
 
 namespace amdgpu {
@@ -988,11 +984,33 @@ SMUContext *gfx_off_active_context()
 }
 
 #ifdef KERNEL
-static void gfx_off_idle_timer_cb(thread_call_param_t p0, thread_call_param_t)
+// Lock order (strictly acyclic):
+//   gGfxOffTimerLock -> gGfxOffWorkLoop gate -> SmuSeq
+// Never acquire gGfxOffTimerLock inside gfx_off_idle_timer_cb, and never hold
+// SmuSeq across IOTimerEventSource::setTimeoutMS()/cancelTimeout().
+static IOLock             *gGfxOffTimerLock { nullptr };
+static IOWorkLoop         *gGfxOffWorkLoop  { nullptr };
+static IOTimerEventSource *gGfxOffTimer     { nullptr };
+static SMUContext         *gGfxOffTimerSmu  { nullptr };
+
+static IOLock *gfx_off_timer_lock()
 {
-    auto *smu = static_cast<SMUContext *>(p0);
+    IOLock *l = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (l != nullptr) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (fresh != nullptr &&
+        !OSCompareAndSwapPtr(nullptr, fresh, (void *volatile *)&gGfxOffTimerLock)) {
+        IOLockFree(fresh);
+    }
+    return __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+}
+
+static void gfx_off_idle_timer_cb(OSObject *, IOTimerEventSource *)
+{
     SmuSeq seq;
     if (!seq.held) return;
+    SMUContext *smu = gGfxOffTimerSmu;
+    if (smu == nullptr) return;
     const DeviceContext *dev = smu->gfxoffDev;
     const bool smuReady = (dev != nullptr && dev->smuOnline);
     uint64_t now = 0;
@@ -1004,15 +1022,29 @@ static void gfx_off_idle_timer_cb(thread_call_param_t p0, thread_call_param_t)
     }
 }
 
-static void gfx_off_schedule_idle_timer(SMUContext &smu)
+static void gfx_off_sync_timer(SMUContext &smu)
 {
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(
-        static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ULL,
-        &interval);
-    clock_absolutetime_interval_to_deadline(interval, &smu.gfxoff.allow_deadline);
-    (void)thread_call_enter_delayed(
-        static_cast<thread_call_t>(smu.gfxoffTimer), smu.gfxoff.allow_deadline);
+    IOLock *l = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (l == nullptr) return;
+    IOLockLock(l);
+    if (gGfxOffTimer != nullptr) {
+        bool wantArm = false;
+        {
+            SmuSeq seq;
+            if (seq.held && gGfxOffTimerSmu == &smu) {
+                wantArm = smu.gfxoff.hw_enabled && !smu.gfxoff.faulted &&
+                          smu.gfxoff.pending_allow && smu.gfxoff.disallow_count == 0u &&
+                          !smu.sleepPending && !smu.wakeUnverified &&
+                          smu.gfxoffDev != nullptr && smu.gfxoffDev->smuOnline;
+            }
+        }
+        if (wantArm) {
+            (void)gGfxOffTimer->setTimeoutMS(rdna4gfxoff::kGfxOffIdleDelayMs);
+        } else {
+            gGfxOffTimer->cancelTimeout();
+        }
+    }
+    IOLockUnlock(l);
 }
 #endif
 
@@ -1022,30 +1054,68 @@ gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                   bool *outAllowed)
 {
     if (outAllowed) *outAllowed = false;
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-    if (smu.inited) return smu.gfxoff.faulted ? kIOReturnNotReady : kIOReturnSuccess;
-    smu.gfxoff.configure(bootArgPresent, bootArgValue, /*hysteresis=*/true);
-    smu.gfxoffDev = &dev;
-    smu.inited = true;
-    gfx_off_register_context(&smu);
-    if (smu.gfxoff.kill_switch) {
-        SMU_LOG("gfxoff: disabled by boot-arg garnet-gfxoff=0");
-        return kIOReturnSuccess;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+        if (smu.inited) return smu.gfxoff.faulted ? kIOReturnNotReady : kIOReturnSuccess;
+        smu.gfxoff.configure(bootArgPresent, bootArgValue, /*hysteresis=*/true);
+        smu.gfxoffDev = &dev;
+        smu.inited = true;
+        gfx_off_register_context(&smu);
+        if (smu.gfxoff.kill_switch) {
+            SMU_LOG("gfxoff: disabled by boot-arg garnet-gfxoff=0");
+            return kIOReturnSuccess;
+        }
+        if (!rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue)) {
+            return kIOReturnSuccess;
+        }
+        if (smu.sleepPending || smu.wakeUnverified) return kIOReturnNotReady;
+        if (!dev.smuOnline) return kIOReturnNotReady;
     }
-    if (!rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue)) {
-        return kIOReturnSuccess;
-    }
-    if (smu.sleepPending || smu.wakeUnverified) return kIOReturnNotReady;
-    if (!dev.smuOnline) return kIOReturnNotReady;
 #ifdef KERNEL
-    smu.gfxoffTimer = thread_call_allocate_with_options(
-        gfx_off_idle_timer_cb, &smu,
-        THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!smu.gfxoffTimer) return kIOReturnNoResources;
+    IOLock *tl = gfx_off_timer_lock();
+    if (tl == nullptr) return kIOReturnNoResources;
+    IOWorkLoop *wl = IOWorkLoop::workLoop();
+    if (wl == nullptr) return kIOReturnNoResources;
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(wl, &gfx_off_idle_timer_cb);
+    if (timer == nullptr || wl->addEventSource(timer) != kIOReturnSuccess) {
+        if (timer != nullptr) timer->release();
+        wl->release();
+        return kIOReturnNoResources;
+    }
+    timer->enable();
+
+    bool armed = false;
+    IOLockLock(tl);
+    {
+        SmuSeq seq;
+        if (seq.held && smu.gfxoffDev == &dev && !smu.sleepPending &&
+            !smu.wakeUnverified && dev.smuOnline && gGfxOffTimer == nullptr &&
+            gGfxOffWorkLoop == nullptr && smu.gfxoff.arm_while_awake()) {
+            smu.powerEpochManaged = true;
+            gGfxOffTimerSmu = &smu;
+            gGfxOffWorkLoop = wl;
+            gGfxOffTimer = timer;
+            armed = true;
+        }
+    }
+    IOLockUnlock(tl);
+    if (!armed) {
+        timer->disable();
+        timer->cancelTimeout();
+        wl->removeEventSource(timer);
+        timer->release();
+        wl->release();
+        return kIOReturnBusy;
+    }
+#else
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+        if (!smu.gfxoff.arm_while_awake()) return kIOReturnBusy;
+        smu.powerEpochManaged = true;
+    }
 #endif
-    if (!smu.gfxoff.arm_while_awake()) return kIOReturnBusy;
-    smu.powerEpochManaged = true;
     if (outAllowed) *outAllowed = true;
     return kIOReturnSuccess;
 }
@@ -1053,68 +1123,77 @@ gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
 kern_return_t
 gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent event)
 {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-    if ((smu.inited && smu.gfxoffDev != &dev) || (smu.displayWakeDev && smu.displayWakeDev != &dev))
-        return kIOReturnNotReady;
-    DisplayWakePhase next = DisplayWakePhase::Idle;
-    switch (event) {
-    case GfxOffPowerEvent::WillSleep:
-        smu.displayWakeDev = &dev;
-        next = DisplayWakePhase::Sleeping;
-        break;
-    case GfxOffPowerEvent::WillPowerOn:
-        if (smu.displayWakePhase == DisplayWakePhase::Sleeping || smu.displayWakePhase == DisplayWakePhase::Waking)
-            next = DisplayWakePhase::Waking;
-        break;
-    case GfxOffPowerEvent::HasPoweredOn:
-        if (smu.displayWakePhase == DisplayWakePhase::Waking || smu.displayWakePhase == DisplayWakePhase::PoweredOn)
-            next = DisplayWakePhase::PoweredOn;
-        break;
-    case GfxOffPowerEvent::Shutdown:
-    case GfxOffPowerEvent::WillNotSleep:
-        break;
-    }
-    __atomic_store(&smu.displayWakePhase, &next, __ATOMIC_RELEASE);
-    if (event == GfxOffPowerEvent::WillNotSleep) {
-        if (smu.sleepPending && !smu.wakeUnverified && smu.gfxoff.hw_disallowed) {
-            smu.sleepPending = false;
-            __atomic_store_n(&dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+    kern_return_t result = kIOReturnSuccess;
+#ifdef KERNEL
+    bool syncTimer = false;
+#endif
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+        if ((smu.inited && smu.gfxoffDev != &dev) || (smu.displayWakeDev && smu.displayWakeDev != &dev))
+            return kIOReturnNotReady;
+        DisplayWakePhase next = DisplayWakePhase::Idle;
+        switch (event) {
+        case GfxOffPowerEvent::WillSleep:
+            smu.displayWakeDev = &dev;
+            next = DisplayWakePhase::Sleeping;
+            break;
+        case GfxOffPowerEvent::WillPowerOn:
+            if (smu.displayWakePhase == DisplayWakePhase::Sleeping || smu.displayWakePhase == DisplayWakePhase::Waking)
+                next = DisplayWakePhase::Waking;
+            break;
+        case GfxOffPowerEvent::HasPoweredOn:
+            if (smu.displayWakePhase == DisplayWakePhase::Waking || smu.displayWakePhase == DisplayWakePhase::PoweredOn)
+                next = DisplayWakePhase::PoweredOn;
+            break;
+        case GfxOffPowerEvent::Shutdown:
+        case GfxOffPowerEvent::WillNotSleep:
+            break;
         }
-        return (smu.sleepPending || smu.wakeUnverified) ? kIOReturnNotReady : kIOReturnSuccess;
-    }
-    if (event != GfxOffPowerEvent::WillSleep && event != GfxOffPowerEvent::Shutdown) {
-        if (!smu.sleepPending && !smu.powerEpochManaged) return kIOReturnSuccess;
-        smu.wakeUnverified = true;
-        if (smu.powerEpochManaged) {
+        __atomic_store(&smu.displayWakePhase, &next, __ATOMIC_RELEASE);
+        if (event == GfxOffPowerEvent::WillNotSleep) {
+            if (smu.sleepPending && !smu.wakeUnverified && smu.gfxoff.hw_disallowed) {
+                smu.sleepPending = false;
+                __atomic_store_n(&dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+            }
+            return (smu.sleepPending || smu.wakeUnverified) ? kIOReturnNotReady : kIOReturnSuccess;
+        }
+        if (event != GfxOffPowerEvent::WillSleep && event != GfxOffPowerEvent::Shutdown) {
+            if (!smu.sleepPending && !smu.powerEpochManaged) return kIOReturnSuccess;
+            smu.wakeUnverified = true;
+            if (smu.powerEpochManaged) {
+                __atomic_store_n(&dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
+                (void)smu.gfxoff.disable_hw();
+#ifdef KERNEL
+                syncTimer = true;
+#endif
+            }
+            result = kIOReturnNotReady;
+        } else if (smu.wakeUnverified || smu.sleepPending) {
+            return kIOReturnNotReady;
+        } else {
+            smu.sleepPending = true;
+            if (!smu.powerEpochManaged) return kIOReturnSuccess;
             __atomic_store_n(&dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
-            (void)smu.gfxoff.disable_hw();
+            const auto act = smu.gfxoff.disable_hw();
 #ifdef KERNEL
-            if (smu.gfxoffTimer) (void)thread_call_cancel(static_cast<thread_call_t>(smu.gfxoffTimer));
+            syncTimer = true;
 #endif
+            if (act != rdna4gfxoff::Action::None) {
+                result = smu_set_gfx_off(dev, false);
+                smu.gfxoff.finish_disable(result == kIOReturnSuccess);
+            }
         }
-        return kIOReturnNotReady;
     }
-    if (smu.wakeUnverified || smu.sleepPending) return kIOReturnNotReady;
-    smu.sleepPending = true;
-    if (!smu.powerEpochManaged) return kIOReturnSuccess;
-    __atomic_store_n(&dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
-    const auto act = smu.gfxoff.disable_hw();
 #ifdef KERNEL
-    if (smu.gfxoffTimer) (void)thread_call_cancel(static_cast<thread_call_t>(smu.gfxoffTimer));
+    if (syncTimer) gfx_off_sync_timer(smu);
 #endif
-    if (act == rdna4gfxoff::Action::None) return kIOReturnSuccess;
-    const kern_return_t result = smu_set_gfx_off(dev, false);
-    smu.gfxoff.finish_disable(result == kIOReturnSuccess);
     return result;
 }
 
 kern_return_t
 gfx_off_teardown(const DeviceContext &dev, SMUContext &smu)
 {
-#ifdef KERNEL
-    void *timer = nullptr;
-#endif
     kern_return_t result = kIOReturnSuccess;
     {
         SmuSeq seq;
@@ -1130,17 +1209,27 @@ gfx_off_teardown(const DeviceContext &dev, SMUContext &smu)
         }
         if (result == kIOReturnSuccess && smu.gfxoff.disallow_count != 0u) result = kIOReturnBusy;
 #ifdef KERNEL
-        timer = smu.gfxoffTimer;
+        if (gGfxOffTimerSmu == &smu) gGfxOffTimerSmu = nullptr;
 #endif
-        smu.gfxoffTimer = nullptr;
         smu.gfxoffDev = nullptr;
         if (result == kIOReturnSuccess) gfx_off_register_context(nullptr);
     }
 #ifdef KERNEL
-    if (timer) {
-        thread_call_cancel_wait(static_cast<thread_call_t>(timer));
-        thread_call_free(static_cast<thread_call_t>(timer));
+    IOTimerEventSource *timer = nullptr;
+    IOWorkLoop         *wl    = nullptr;
+    IOLock *tl = __atomic_load_n(&gGfxOffTimerLock, __ATOMIC_ACQUIRE);
+    if (tl != nullptr) IOLockLock(tl);
+    timer = gGfxOffTimer;    gGfxOffTimer    = nullptr;
+    wl    = gGfxOffWorkLoop; gGfxOffWorkLoop = nullptr;
+    if (tl != nullptr) IOLockUnlock(tl);
+
+    if (timer != nullptr) {
+        timer->disable();
+        timer->cancelTimeout();
+        if (wl != nullptr) wl->removeEventSource(timer);
+        timer->release();
     }
+    if (wl != nullptr) wl->release();
 #endif
     return result;
 }
@@ -1148,54 +1237,72 @@ gfx_off_teardown(const DeviceContext &dev, SMUContext &smu)
 kern_return_t
 gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow)
 {
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-    if (!allow && (smu.gfxoffDev != &dev || dev.graphicsPowerQuarantined()))
-        return kIOReturnNotReady;
+    kern_return_t result = kIOReturnSuccess;
 #ifdef KERNEL
-    const bool pending = smu.gfxoff.pending_allow;
+    bool syncTimer = false;
 #endif
-    const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
-    switch (act) {
-    case rdna4gfxoff::Action::None:
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+        if (!allow && (smu.gfxoffDev != &dev || dev.graphicsPowerQuarantined()))
+            return kIOReturnNotReady;
 #ifdef KERNEL
-        if (pending && !smu.gfxoff.pending_allow)
-            (void)thread_call_cancel(static_cast<thread_call_t>(smu.gfxoffTimer));
+        const bool pending = smu.gfxoff.pending_allow;
 #endif
-        return kIOReturnSuccess;
-    case rdna4gfxoff::Action::Underflow:
-        SMU_LOG("gfx_off_ctrl: underflow on allow() (count=0, total_underflows=%u)",
-                smu.gfxoff.underflow_count);
-        return kIOReturnUnderrun;
-    case rdna4gfxoff::Action::Faulted:
-        SMU_LOG("gfx_off_ctrl: refusing GC access in faulted/offline GFXOFF state (smuOnline=%u)",
-                dev.smuOnline ? 1u : 0u);
-        return kIOReturnNotReady;
-    case rdna4gfxoff::Action::ScheduleAllow:
+        const rdna4gfxoff::Action act = smu.gfxoff.request(allow, dev.smuOnline);
+        switch (act) {
+        case rdna4gfxoff::Action::None:
 #ifdef KERNEL
-        gfx_off_schedule_idle_timer(smu);
+            if (pending && !smu.gfxoff.pending_allow) syncTimer = true;
 #endif
-        return kIOReturnSuccess;
-    case rdna4gfxoff::Action::SendDisallow: {
-        const kern_return_t r = smu_set_gfx_off(dev, false);
-        smu.gfxoff.commit(act, r == kIOReturnSuccess);
-        if (r != kIOReturnSuccess) {
-            SMU_LOG("gfx_off_ctrl: DisallowGfxOff FAILED (kr=0x%x) — latching fail-safe",
-                    (unsigned)r);
+            result = kIOReturnSuccess;
+            break;
+        case rdna4gfxoff::Action::Underflow:
+            SMU_LOG("gfx_off_ctrl: underflow on allow() (count=0, total_underflows=%u)",
+                    smu.gfxoff.underflow_count);
+            return kIOReturnUnderrun;
+        case rdna4gfxoff::Action::Faulted:
+            SMU_LOG("gfx_off_ctrl: refusing GC access in faulted/offline GFXOFF state (smuOnline=%u)",
+                    dev.smuOnline ? 1u : 0u);
+            return kIOReturnNotReady;
+        case rdna4gfxoff::Action::ScheduleAllow: {
+#ifdef KERNEL
+            uint64_t interval = 0;
+            nanoseconds_to_absolutetime(
+                static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ULL,
+                &interval);
+            clock_absolutetime_interval_to_deadline(interval, &smu.gfxoff.allow_deadline);
+            syncTimer = true;
+#endif
+            result = kIOReturnSuccess;
+            break;
         }
-        return r;
-    }
-    case rdna4gfxoff::Action::SendAllow: {
-        const kern_return_t r = smu_set_gfx_off(dev, true);
-        smu.gfxoff.commit(act, r == kIOReturnSuccess);
-        if (r != kIOReturnSuccess) {
-            SMU_LOG("gfx_off_ctrl: AllowGfxOff unconfirmed (kr=0x%x); Disallow required before GC access",
-                    (unsigned)r);
+        case rdna4gfxoff::Action::SendDisallow: {
+            result = smu_set_gfx_off(dev, false);
+            smu.gfxoff.commit(act, result == kIOReturnSuccess);
+            if (result != kIOReturnSuccess) {
+                SMU_LOG("gfx_off_ctrl: DisallowGfxOff FAILED (kr=0x%x) — latching fail-safe",
+                        (unsigned)result);
+            }
+            break;
         }
-        return r;
+        case rdna4gfxoff::Action::SendAllow: {
+            result = smu_set_gfx_off(dev, true);
+            smu.gfxoff.commit(act, result == kIOReturnSuccess);
+            if (result != kIOReturnSuccess) {
+                SMU_LOG("gfx_off_ctrl: AllowGfxOff unconfirmed (kr=0x%x); Disallow required before GC access",
+                        (unsigned)result);
+            }
+            break;
+        }
+        default:
+            return kIOReturnInternalError;
+        }
     }
-    }
-    return kIOReturnInternalError;
+#ifdef KERNEL
+    if (syncTimer) gfx_off_sync_timer(smu);
+#endif
+    return result;
 }
 
 //=====================================================================

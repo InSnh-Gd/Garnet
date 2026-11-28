@@ -6,7 +6,6 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <kern/thread.h>
-#include <kern/thread_call.h>
 
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_ddc_pad_pure.h"
@@ -133,9 +132,11 @@ private:
 	void checkSubvpCursorEligibility(GarnetDriver *driver, bool visible, uint32_t w, uint32_t h);
 	uint64_t acquireUclkWatchLeaseLocked(GarnetDriver *driver);
 	bool pinUclkForModesetLocked(GarnetDriver *driver, bool systemWake = false);
+	bool ensureUclkWatchdog();
 	void scheduleUclkWatchdogLocked();
+	void syncUclkWatchdog();
 	void teardownUclkWatchdog();
-	static void onUclkWatchdog(thread_call_param_t owner, thread_call_param_t generation);
+	static void onUclkWatchdog(OSObject *owner, IOTimerEventSource *sender);
 	bool captureConsoleAndBar0(IOPCIDevice *pci);
 	bool ensureVblTimer();
 	void teardownVblTimer();
@@ -199,8 +200,13 @@ private:
 	enum class UclkFloor { Unmanaged, Pinned, MayBeLowered };
 	UclkFloor fUclkFloor { UclkFloor::Unmanaged };
 	bool fUclkUnpinTripped { false };
-	thread_call_t fUclkWatchdog { nullptr };
+	IOLock *fUclkTimerLock { nullptr };
+	IOWorkLoop *fUclkWorkLoop { nullptr };
+	IOTimerEventSource *fUclkTimer { nullptr };
+	volatile uint32_t fUclkTimerReady { 0u };
 	uintptr_t fUclkWatchGeneration { 0u };
+	uintptr_t fUclkWatchArmedGeneration { 0u };
+	bool fUclkWatchNeedsArm { false };
 	uint8_t fUclkRecoveryAttempts { 0u };
 	bool fPmRegistered { false };
 	bool fPeerRegistered { false };

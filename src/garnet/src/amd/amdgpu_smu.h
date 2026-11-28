@@ -295,7 +295,6 @@ struct SMUContext {
     rdna4gfxoff::GuardState   gfxoff {};
     rdna4pwr::IdleDpmGovernor idleDpm {};
     const DeviceContext      *gfxoffDev   { nullptr };
-    void                     *gfxoffTimer { nullptr }; // thread_call_t in kernel
     bool                      inited      { false };
     bool                      powerEpochManaged { false };
     bool                      sleepPending { false };

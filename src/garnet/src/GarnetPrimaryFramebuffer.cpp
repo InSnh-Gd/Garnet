@@ -855,6 +855,7 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 	hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write, aux_now_us, aux_delay_us };
 
 	++fUclkWatchGeneration;
+	fUclkWatchNeedsArm = false;
 	const rdna4det::Hw detHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
 	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
@@ -1037,6 +1038,7 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 
 		if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
 			++fUclkWatchGeneration;
+			fUclkWatchNeedsArm = false;
 			const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
 			                    (driver && pinUclkForModesetLocked(driver));
 			disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::DpmsOff, /*pinUclk=*/!pinned);
@@ -1211,6 +1213,7 @@ amdgpu::DeviceContext *awakeUclkDevice(GarnetDriver *driver, const amdgpu::SmuSe
 	       !amdgpu::smu_display_wake_pin_allowed(bringup->smu) ? dev : nullptr;
 }
 
+constexpr uint32_t kUclkWatchdogPeriodMs = 50u;
 constexpr uint8_t kUclkRecoveryLimit = 3u;
 }
 
@@ -1247,81 +1250,168 @@ bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver, 
 	return true;
 }
 
-void AMDGarnetPrimaryFramebuffer::scheduleUclkWatchdogLocked() {
-	uint64_t interval = 0, deadline = 0;
-	nanoseconds_to_absolutetime(50000000u, &interval);
-	clock_absolutetime_interval_to_deadline(interval, &deadline);
-	(void)thread_call_enter1_delayed(fUclkWatchdog, reinterpret_cast<void *>(fUclkWatchGeneration), deadline);
+// Lock order (strictly acyclic):
+//   fUclkTimerLock -> fUclkWorkLoop gate -> fDpmsLock -> displayGate -> SmuSeq
+// Never call IOTimerEventSource::setTimeoutMS()/cancelTimeout() while holding fDpmsLock.
+bool AMDGarnetPrimaryFramebuffer::ensureUclkWatchdog() {
+	if (!fUclkTimerLock) return false;
+	IOLockLock(fUclkTimerLock);
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(fUclkTimerLock);
+		return false;
+	}
+	if (fUclkTimer && fUclkWorkLoop) {
+		IOLockUnlock(fUclkTimerLock);
+		return true;
+	}
+	IOLockUnlock(fUclkTimerLock);
+
+	IOWorkLoop *wl = IOWorkLoop::workLoop();
+	if (!wl) return false;
+	IOTimerEventSource *timer =
+	    IOTimerEventSource::timerEventSource(this, &AMDGarnetPrimaryFramebuffer::onUclkWatchdog);
+	if (!timer) {
+		wl->release();
+		return false;
+	}
+	if (wl->addEventSource(timer) != kIOReturnSuccess) {
+		timer->release();
+		wl->release();
+		return false;
+	}
+	timer->enable();
+
+	bool published = false;
+	IOLockLock(fUclkTimerLock);
+	if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && !fUclkTimer && !fUclkWorkLoop) {
+		fUclkWorkLoop = wl;
+		fUclkTimer = timer;
+		__atomic_store_n(&fUclkTimerReady, 1u, __ATOMIC_RELEASE);
+		published = true;
+	}
+	IOLockUnlock(fUclkTimerLock);
+	if (!published) {
+		timer->disable();
+		timer->cancelTimeout();
+		wl->removeEventSource(timer);
+		timer->release();
+		wl->release();
+		return __atomic_load_n(&fUclkTimerReady, __ATOMIC_ACQUIRE) != 0u &&
+		       !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
+	}
+	return true;
 }
 
-void AMDGarnetPrimaryFramebuffer::onUclkWatchdog(thread_call_param_t owner, thread_call_param_t generation) {
-	auto *self = static_cast<AMDGarnetPrimaryFramebuffer *>(owner);
+void AMDGarnetPrimaryFramebuffer::scheduleUclkWatchdogLocked() {
+	fUclkWatchArmedGeneration = fUclkWatchGeneration;
+	fUclkWatchNeedsArm = true;
+}
+
+void AMDGarnetPrimaryFramebuffer::syncUclkWatchdog() {
+	if (!fDpmsLock || !fUclkTimerLock) return;
+	bool wantArm = false;
+	IOLockLock(fDpmsLock);
+	wantArm = !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
+	          fUclkWatchNeedsArm &&
+	          fUclkWatchArmedGeneration == fUclkWatchGeneration &&
+	          fUclkFloor == UclkFloor::MayBeLowered &&
+	          fUclkRecoveryAttempts < kUclkRecoveryLimit &&
+	          !__atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE);
+	if (wantArm) fUclkWatchNeedsArm = false;
+	IOLockUnlock(fDpmsLock);
+	if (!wantArm) return;
+
+	IOLockLock(fUclkTimerLock);
+	if (fUclkTimer && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		(void)fUclkTimer->setTimeoutMS(kUclkWatchdogPeriodMs);
+	}
+	IOLockUnlock(fUclkTimerLock);
+}
+
+void AMDGarnetPrimaryFramebuffer::onUclkWatchdog(OSObject *owner, IOTimerEventSource *sender) {
+	auto *self = OSDynamicCast(AMDGarnetPrimaryFramebuffer, owner);
+	if (!self || !sender || !self->fDpmsLock) return;
+	bool rearm = false;
 	IOLockLock(self->fDpmsLock);
 	if (!__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) &&
-	    reinterpret_cast<uintptr_t>(generation) == self->fUclkWatchGeneration &&
+	    self->fUclkWatchArmedGeneration == self->fUclkWatchGeneration &&
 	    self->fUclkFloor == UclkFloor::MayBeLowered && self->fUclkRecoveryAttempts < kUclkRecoveryLimit &&
 	    !__atomic_load_n(&self->fDpmsOff, __ATOMIC_ACQUIRE)) {
 		if (system_display_transitions_blocked()) {
-			self->scheduleUclkWatchdogLocked();
-			IOLockUnlock(self->fDpmsLock);
-			return;
-		}
-		GarnetDriver *driver = retain_driver();
-		bool active = false;
-		{
-			const UclkDisplayLease lease { driver, self->acquireUclkWatchLeaseLocked(driver) };
-			if (lease.token) {
-				bool needFams2Disarm = false;
-				{
-					amdgpu::SmuSeq smu;
-					auto *dev = awakeUclkDevice(driver, smu);
-					active = dev != nullptr;
-					const auto *bringup = driver->bringupContext();
-					if (smu.held && bringup && bringup->dev == driver->deviceContext() &&
-					    bringup->smu.sleepPending && !bringup->smu.wakeUnverified) active = true;
-					uint32_t optcReg = UINT32_MAX;
-					const uint32_t activeOtg = self->fActiveOutput.found ? self->fActiveOutput.otg : rdna4det::kNumPipes;
-					if (dev && !self->fUclkUnpinTripped) {
-						MmioAccess mmio {};
-						const bool mapped = acquire_mmio(self->fPci, driver, &mmio);
-						const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
-						self->fUclkUnpinTripped = !mapped || rdna4det::probe_optc_underflow(hw, activeOtg, 0u, &optcReg);
-						release_mmio(mmio);
+			rearm = true;
+		} else {
+			GarnetDriver *driver = retain_driver();
+			bool active = false;
+			{
+				const UclkDisplayLease lease { driver, self->acquireUclkWatchLeaseLocked(driver) };
+				if (lease.token) {
+					bool needFams2Disarm = false;
+					{
+						amdgpu::SmuSeq smu;
+						auto *dev = awakeUclkDevice(driver, smu);
+						active = dev != nullptr;
+						const auto *bringup = driver->bringupContext();
+						if (smu.held && bringup && bringup->dev == driver->deviceContext() &&
+						    bringup->smu.sleepPending && !bringup->smu.wakeUnverified) active = true;
+						uint32_t optcReg = UINT32_MAX;
+						const uint32_t activeOtg = self->fActiveOutput.found ? self->fActiveOutput.otg : rdna4det::kNumPipes;
+						if (dev && !self->fUclkUnpinTripped) {
+							MmioAccess mmio {};
+							const bool mapped = acquire_mmio(self->fPci, driver, &mmio);
+							const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
+							self->fUclkUnpinTripped = !mapped || rdna4det::probe_optc_underflow(hw, activeOtg, 0u, &optcReg);
+							release_mmio(mmio);
+						}
+						if (dev && self->fUclkUnpinTripped) {
+							++self->fUclkRecoveryAttempts;
+							if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) self->fUclkFloor = UclkFloor::Pinned;
+							needFams2Disarm = (self->fUclkFloor == UclkFloor::Pinned ||
+							                   self->fUclkRecoveryAttempts >= kUclkRecoveryLimit);
+							RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC%u=0x%08x, attempt=%u, floor confirmed=%u)",
+							         activeOtg, optcReg, self->fUclkRecoveryAttempts,
+							         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+						}
 					}
-					if (dev && self->fUclkUnpinTripped) {
-						++self->fUclkRecoveryAttempts;
-						if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) self->fUclkFloor = UclkFloor::Pinned;
-						needFams2Disarm = (self->fUclkFloor == UclkFloor::Pinned ||
-						                   self->fUclkRecoveryAttempts >= kUclkRecoveryLimit);
-						RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC%u=0x%08x, attempt=%u, floor confirmed=%u)",
-						         activeOtg, optcReg, self->fUclkRecoveryAttempts,
-						         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+					if (needFams2Disarm) {
+						self->disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Underflow,
+						                         /*pinUclk=*/false);
 					}
+				} else if (driver) {
+					rdna4peer::Snapshot snapshot {};
+					active = driver->snapshotDisplayState(&snapshot) && snapshot.generation == self->fPeerGeneration;
+					if (active) self->fUclkUnpinTripped = true;
 				}
-				if (needFams2Disarm) {
-					self->disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Underflow,
-					                         /*pinUclk=*/false);
-				}
-			} else if (driver) {
-				rdna4peer::Snapshot snapshot {};
-				active = driver->snapshotDisplayState(&snapshot) && snapshot.generation == self->fPeerGeneration;
-				if (active) self->fUclkUnpinTripped = true;
 			}
+			if (driver) driver->release();
+			if (active && self->fUclkFloor == UclkFloor::MayBeLowered && self->fUclkRecoveryAttempts < kUclkRecoveryLimit)
+				rearm = true;
 		}
-		if (driver) driver->release();
-		if (active && self->fUclkFloor == UclkFloor::MayBeLowered && self->fUclkRecoveryAttempts < kUclkRecoveryLimit)
-			self->scheduleUclkWatchdogLocked();
 	}
+	if (rearm) self->fUclkWatchNeedsArm = false;
 	IOLockUnlock(self->fDpmsLock);
+	if (rearm && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
+		(void)sender->setTimeoutMS(kUclkWatchdogPeriodMs);
+	}
 }
 
 void AMDGarnetPrimaryFramebuffer::teardownUclkWatchdog() {
-	if (!fUclkWatchdog) return;
-	do {
-		thread_call_cancel_wait(fUclkWatchdog);
-	} while (thread_call_isactive(fUclkWatchdog));
-	thread_call_free(fUclkWatchdog);
-	fUclkWatchdog = nullptr;
+	IOTimerEventSource *timer = nullptr;
+	IOWorkLoop *wl = nullptr;
+	if (fUclkTimerLock) IOLockLock(fUclkTimerLock);
+	__atomic_store_n(&fUclkTimerReady, 0u, __ATOMIC_RELEASE);
+	timer = fUclkTimer;
+	wl = fUclkWorkLoop;
+	fUclkTimer = nullptr;
+	fUclkWorkLoop = nullptr;
+	if (fUclkTimerLock) IOLockUnlock(fUclkTimerLock);
+
+	if (timer) {
+		timer->disable();
+		timer->cancelTimeout();
+		if (wl) wl->removeEventSource(timer);
+		timer->release();
+	}
+	if (wl) wl->release();
 }
 
 __attribute__((noinline))
@@ -1359,10 +1449,10 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 		}
 		if (!needFams2Disarm) {
 			++fUclkWatchGeneration;
+			fUclkWatchNeedsArm = false;
 			if (safe) {
-				if (!fUclkWatchdog)
-					fUclkWatchdog = thread_call_allocate_with_priority(onUclkWatchdog, this, THREAD_CALL_PRIORITY_KERNEL);
-				if (!fUclkWatchdog || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+				if (!__atomic_load_n(&fUclkTimerReady, __ATOMIC_ACQUIRE) ||
+				    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 				fUclkRecoveryAttempts = 0u;
 				uint32_t optcReg = UINT32_MAX;
 				if (rdna4det::clear_optc_underflow_before_unpin(detHw, activeOtg)) {
@@ -1455,6 +1545,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
 	IOLockLock(fDpmsLock);
 	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
 		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
 		                    (driver && pinUclkForModesetLocked(driver));
 		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::SleepOrShutdown, /*pinUclk=*/!pinned);
@@ -1468,6 +1559,7 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2ForScanout() {
 	IOLockLock(fDpmsLock);
 	if (!fStopping && (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
 		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
 		GarnetDriver *driver = retain_driver();
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
 		                    (driver && pinUclkForModesetLocked(driver));
@@ -1599,6 +1691,7 @@ void AMDGarnetPrimaryFramebuffer::checkSubvpCursorEligibility(GarnetDriver *driv
 	IOLockLock(fDpmsLock);
 	if (!fStopping && fFams2State.subvpArmed) {
 		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
 		                    (driver && pinUclkForModesetLocked(driver));
 		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::CursorIneligible,
@@ -1675,6 +1768,10 @@ void AMDGarnetPrimaryFramebuffer::free() {
 		IOLockFree(fCursorLock);
 		fCursorLock = nullptr;
 	}
+	if (fUclkTimerLock) {
+		IOLockFree(fUclkTimerLock);
+		fUclkTimerLock = nullptr;
+	}
 	if (fDpmsLock) {
 		IOLockFree(fDpmsLock);
 		fDpmsLock = nullptr;
@@ -1739,6 +1836,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_SEQ_CST);
 	fUclkFloor = UclkFloor::Unmanaged;
 	fUclkUnpinTripped = false;
+	fUclkWatchArmedGeneration = 0u;
+	fUclkWatchNeedsArm = false;
 	{
 		uint32_t detArg = 1u;
 		const bool detPresent = PE_parse_boot_argn("garnet-det0", &detArg, sizeof(detArg));
@@ -1814,6 +1913,10 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		fDpmsLock = IOLockAlloc();
 		if (!fDpmsLock) return false;
 	}
+	if (!fUclkTimerLock) {
+		fUclkTimerLock = IOLockAlloc();
+		if (!fUclkTimerLock) return false;
+	}
 	if (!fHpdLock) {
 		fHpdLock = IOLockAlloc();
 		if (!fHpdLock) return false;
@@ -1825,6 +1928,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	}
 
 	if (!super::start(provider)) return false;
+
+	if (!fUclkForcePin) (void)ensureUclkWatchdog();
 
 	IOLock *lk = primary_fb_lock();
 	if (lk) {
@@ -1879,6 +1984,7 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
 	}
 	if (fDpmsLock) IOLockUnlock(fDpmsLock);
 	if (fStopping) return;
+	syncUclkWatchdog();
 	scheduleHpdWatchdogIfNeeded();
 }
 
@@ -1935,8 +2041,9 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 	// Drain any in-flight DPMS / modeset / onDriverReady sequence and disarm FAMS2/SubVP before teardown.
 	if (fDpmsLock) {
 		IOLockLock(fDpmsLock);
+		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
 		if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
-			++fUclkWatchGeneration;
 			disarmFams2Locked(nullptr, nullptr, rdna4fams2rt::DisarmReason::DriverStop,
 			                  /*pinUclk=*/fUclkFloor == UclkFloor::MayBeLowered);
 		}
@@ -2479,6 +2586,7 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 
 	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
 		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
 		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
 	}
@@ -2721,6 +2829,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer(OSObject *owner, IOTimerEventSource
 		ok = self->runHpdRecoveryLocked(act.reason, &senseStillHigh);
 	}
 	if (self->fDpmsLock) IOLockUnlock(self->fDpmsLock);
+	self->syncUclkWatchdog();
 
 	if (ok) rdna4disp_on_mode_change();
 
@@ -2929,6 +3038,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		}
 	}
 	if (fDpmsLock) IOLockUnlock(fDpmsLock);
+	syncUclkWatchdog();
 	rdna4disp_on_mode_change();
 	return kIOReturnSuccess;
 }
@@ -2957,6 +3067,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 		const bool wantOn = rdna4dpms::should_be_on(fPowerState, fConnPower);
 		(void)applyDpmsLocked(wantOn);
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		syncUclkWatchdog();
 		scheduleHpdWatchdogIfNeeded();
 
 		if (goingOn) handleEvent(kIOFBNotifyDidPowerOn, nullptr);
@@ -3017,6 +3128,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
 		const bool wantOn = rdna4dpms::should_be_on(fPowerState, fConnPower);
 		(void)applyDpmsLocked(wantOn);
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		syncUclkWatchdog();
 		scheduleHpdWatchdogIfNeeded();
 		return kIOReturnSuccess;
 	}
@@ -3456,6 +3568,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
 	fDet0Expanded = false;
 	resetFams2AfterWakeLocked();
 	++fUclkWatchGeneration;
+	fUclkWatchNeedsArm = false;
 	if (fUclkFloor == UclkFloor::Pinned) fUclkFloor = UclkFloor::MayBeLowered;
 	if (__atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE) &&
 	    rdna4dpms::should_be_on(fPowerState, fConnPower)) {
@@ -3498,6 +3611,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
 	optimizeDet0AndUclkLocked(driver);
 	syncHardwareHpd(true, driver);
 	if (fDpmsLock) IOLockUnlock(fDpmsLock);
+	syncUclkWatchdog();
 
 	if (wakeNeedsLinkRecover && fHpdLock && !fStopping) {
 		IOLockLock(fHpdLock);
