@@ -1733,12 +1733,12 @@ void test_staged_subvp_isolation_and_dalsmc_rollback() {
 		const auto preProof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 74u, false);
 		expect(arm.dalsmcPending && arm.cabWays > 0u && !state.dalsmcArmed &&
 		       !state.uclkUnpinAllowed && !rdna4pwr::fams2_proof_valid(preProof),
-		       "deferred Phase 3 keeps Fams2ModeProof invalid until commit_dalsmc_arm completes");
+		       "deferred DALSMC arm keeps Fams2ModeProof invalid until commit_dalsmc_arm completes");
 		rdna4fams2rt::commit_dalsmc_arm(state, arm, ctx.subvpStage, state.requiresSubvp);
 		const auto postProof = state.build_proof(true, true, false, rdna4pwr::kFams21Version, 74u, false);
 		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && !arm.dalsmcPending &&
 		       state.dalsmcArmed && state.uclkUnpinAllowed && rdna4pwr::fams2_proof_valid(postProof),
-		       "commit_dalsmc_arm unlocks Stage 4 Fams2ModeProof");
+		       "commit_dalsmc_arm unlocks SubVP Fams2ModeProof");
 	}
 
 	// Failed DALSMC arm rolls back DMUB FAMS2 and phantom pipes completely.
