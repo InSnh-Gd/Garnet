@@ -23,6 +23,51 @@ struct StatusTroubleshootView: View {
             .padding(.vertical, 14)
             Divider()
 
+            if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        "Garnet is paused to protect this Mac from a boot loop",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.headline)
+                    .foregroundColor(.orange)
+
+                    Text("Garnet paused GPU acceleration after \(st.bootWatchdog.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
+                        .font(.callout)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.resetBootWatchdog()
+                        } label: {
+                            Label("Reset Watchdog & Re-enable", systemImage: "arrow.clockwise.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.isBusy)
+
+                        Button("Export Diagnostics") {
+                            model.exportDiagnosticsOneClick()
+                        }
+                        .disabled(model.isExportingDiag)
+
+                        if model.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+
+                    Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(14)
+                .background(Color.orange.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                )
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+            }
+
             Form {
                 Section("Driver & Display Status") {
                     if let st = model.runtimeStatus {
@@ -66,6 +111,13 @@ struct StatusTroubleshootView: View {
                                 Text("AMFIAnchor Status:").bold()
                                 Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? "Present" : "Not loaded"))
                                     .font(.system(.caption, design: .monospaced))
+                            }
+                            GridRow {
+                                Text("Boot Watchdog:").bold()
+                                Text(watchdogLabel(st.bootWatchdog))
+                                    .foregroundColor(watchdogColor(st.bootWatchdog))
+                                Text("Failed Boot Count:").bold()
+                                Text("\(st.bootWatchdog.failCount)")
                             }
                         }
                         .font(.caption)
@@ -262,6 +314,25 @@ struct StatusTroubleshootView: View {
         let ver = st.smuDriverIfVersion ?? "unknown"
         let rangeNote = st.smuMetricsPlausible == false ? " Range check FAILED." : ""
         return "SMU PMFW interface \(ver) is outside the verified telemetry layout (0x2e–0x33).\(rangeNote) Reported clocks and sensors may be inaccurate."
+    }
+
+    private func watchdogLabel(_ status: BootWatchdogStatus) -> String {
+        switch status.state {
+        case .healthy: return "Healthy"
+        case .armed: return "Armed\(status.failCount > 0 ? " (\(status.failCount))" : "")"
+        case .parked: return "Parked — GPU acceleration paused"
+        case .bypassed: return "Bypassed by garnet-watchdog=0"
+        case .unavailable: return "Unavailable (NVRAM read/write failed)"
+        }
+    }
+
+    private func watchdogColor(_ status: BootWatchdogStatus) -> Color {
+        switch status.state {
+        case .healthy: return .green
+        case .armed: return .secondary
+        case .parked: return .orange
+        case .bypassed, .unavailable: return .secondary
+        }
     }
 
     private func pickAppToDenylist() {

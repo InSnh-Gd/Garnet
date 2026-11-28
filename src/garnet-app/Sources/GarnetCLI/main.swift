@@ -3,6 +3,11 @@ import Foundation
 import GarnetCore
 #endif
 
+private struct WatchdogResetJSON: Encodable {
+    let ok: Bool
+    let message: String
+}
+
 @main
 struct GarnetCLI {
     static func main() {
@@ -37,6 +42,8 @@ struct GarnetCLI {
                 return try cmdUninstall(rest)
             case "status":
                 return try cmdStatus(rest)
+            case "watchdog":
+                return try cmdWatchdog(rest)
             case "denylist":
                 return try cmdDenylist(rest)
             case "export-pcibarcompat":
@@ -369,6 +376,7 @@ struct GarnetCLI {
                 amfiSummary = "Not configured"
             }
             print("AMFI Trust Mode: \(amfiSummary)")
+            print("Watchdog: \(rep.bootWatchdog.summary)")
             if let notice = rep.recoveryCompleteNotice {
                 print("Recovery Notice: \(notice.replacingOccurrences(of: "\n", with: " | "))")
             }
@@ -386,6 +394,38 @@ struct GarnetCLI {
             }
         }
         return 0
+    }
+
+    private static func cmdWatchdog(_ args: [String]) throws -> Int32 {
+        guard let sub = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "watchdog requires subcommand: status | reset"])
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: [], boolFlags: ["--json"])
+        let env = buildEnv(sysRoot: nil)
+
+        switch sub {
+        case "status":
+            let report = DiagnosticsManager.collectStatus(env: env)
+            if parsed.flags.contains("--json") {
+                try emitJSON(report.bootWatchdog)
+            } else {
+                print("Watchdog: \(report.bootWatchdog.summary)")
+            }
+            return 0
+        case "reset":
+            guard env.effectiveUID == 0 else {
+                throw NSError(domain: "garnetctl", code: 1, userInfo: [NSLocalizedDescriptionKey: "watchdog reset requires root; use sudo or Garnet.app"])
+            }
+            let result = DiagnosticsManager.resetBootWatchdog(env: env)
+            if parsed.flags.contains("--json") {
+                try emitJSON(WatchdogResetJSON(ok: result.ok, message: result.message))
+            } else {
+                print(result.message)
+            }
+            return result.ok ? 0 : 1
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unknown watchdog subcommand '\(sub)'"])
+        }
     }
 
     private static func cmdDenylist(_ args: [String]) throws -> Int32 {
@@ -561,6 +601,8 @@ struct GarnetCLI {
           install [--payload <dir>] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
+          watchdog status [--json]
+          watchdog reset
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]

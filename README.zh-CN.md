@@ -26,7 +26,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 - **macOS `26.x` 布局泛化与多变体打包**：`install-native.sh` 与 `verify.sh` 接受任意带非空构建号的 macOS `26.x` 版本；`GarnetAccel`、`GarnetCore` 与 `build_identity.py` 改用模型与指纹驱动的虚表槽位校验以替代写死的 `2720`；BootKC chained-fixup 基址改由最低非零段 `vmaddr` 推导；新增 fail-closed 的 `RDNA4_EXTRA_VARIANTS_DIR` 多变体合并（`merge-variants`），安装默认直接启用完整原生桌面。
 - **显示与功耗加固**：用公开 KPI `IOTimerEventSource` 替换私有 `thread_call` 定时器，扩展 NBIF S2A BAR2 门铃窗口以同时覆盖 `SDMA0` 与 `SDMA1`，在初始化中止或卸载时将 `GFXCLK` 钳制至低频作为热安全保护，加入带 100 ms 迟滞的 `GFXOFF` 与 `seq_cst` 休眠/扫描输出解除防护，新增 HDMI TMDS/FRL 与副屏多 OTG 硬件 DPMS、DCN 4.01 DisplayPort 热插拔恢复，以及默认关闭的 DAL DMUB 接管与 BAR0 CW4 环、纯 C 软浮点 DML2.1 求解器和 21 段 CRB/DET 规划基础。
 - **沙盒浏览器与桌面 Metal 修复**：`'GRNT'` ABI `1.14` 加入 WebKit 安全选择器别名（`30`/`31`/`39`）、单向沙盒锁存及两级进程内着色器缓存回退（`TemporaryItems` 与 `64 MiB` 进程内内存缓存）；修复 MSAA `raster_sample_count` 翻译、冷缓存下 `WindowServer` 回退崩溃、IORegistry `"model"` 属性格式（解除 Geekbench 7 启动阻塞）、`MTLHeap` 平铺对齐与非 heap `IOSurface` 并发队列共享；加入增量脏区间参数缓冲扫描，并将 `GarnetMetal` 拆分为 32 个并行编译单元。
-- **OpenCore 菜单恢复与 `AMFIAnchor` 签名**：新增独立 `GarnetRecover.efi`（`[1]` 单次安全启动、`[2]` 经 `com.garnet.recovery` 安全启动并卸载，不写 ESP 磁盘）、`restore-oc` 基线恢复、可选 `GARNET_SIGN_CA_DIR` 代码签名 CA 与无代码 Schema-1 `GarnetAnchorInjector.kext`，并接入 `Garnet.app` 与 `garnetctl`。
+- **OpenCore 菜单恢复与 `AMFIAnchor` 签名**：新增独立 `GarnetRecover.efi`（`[1]` 仅改 NVRAM 的单次安全启动、`[2]` 安全启动并卸载，并在启动 ESP 上校验后恢复基线且先保存回滚快照）、连续两次启动失败自动停用加速与一键重置、可选 `GARNET_SIGN_CA_DIR` 代码签名 CA 与无代码 Schema-1 `GarnetAnchorInjector.kext`，并接入 `Garnet.app` 与 `garnetctl`。
 - **Metal 3.1 光追（默认关闭）与增量管线缓存**：应用 `garnet-pipecache` 上限升至 `256 MiB`（`WindowServer` 保持 `32 MiB`）并在慢编译后防抖原子刷盘；加入默认关闭的曲线几何（`GARNET_RT_CURVES=1`、`0088`）、图元与实例动态模糊（`GARNET_RT_MOTION=1`、`0089`）及 `0090` 求解器与运行时优化（RX 9060 XT 稳态实测：线性曲线加速 `4.92x` 达 `1,014.8 MRays/s`，三次曲线加速 `1.43x`，单槽 IFT 更新加速 `2.11x`；`supportsPrimitiveMotionBlur` 在完成发布认证前保持 `NO`）。`v0.1.1` 及更早版本记录见 [CHANGES.md](CHANGES.md)。
 
 ### v0.2.0 剩余计划
@@ -58,7 +58,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 ```
 
 - `GarnetPCIBarCompat.kext`（`src/garnet-pci-compat/`）：面向 Full-BAR（8GB 卡 8 GiB / 16GB 卡 16 GiB）模式的可选早期 OpenCore 驱动。在跨 `26.x` 对 `com.apple.iokit.IOPCIFamily` 完成 `exact-uuid`（`25G332`）或结构校验后开启大内存 BAR。
-- `GarnetRecover.efi`（`src/garnet-recover-efi/`）：独立 OpenCore 启动菜单恢复工具（`EFI/OC/Tools/GarnetRecover.efi`），不写 ESP 磁盘，仅通过 UEFI NVRAM 与系统内自包含守护进程 `com.garnet.recovery` 通信（支持 `[1]` 单次安全启动与 `[2]` 安全启动并自动卸载）。
+- `GarnetRecover.efi`（`src/garnet-recover-efi/`）：独立 OpenCore 启动菜单恢复工具（`EFI/OC/Tools/GarnetRecover.efi`）。`[1]` 仅修改 NVRAM，不写任何 ESP 文件；`[2]` 只在自身启动的 ESP 上恢复已校验的 `config.plist.garnet-pre-garnet`，恢复前先把当前文件保存为 `config.plist.garnet-before-recover`，随后交给自包含的 `com.garnet.recovery` 卸载系统盘文件；若无有效基线则完全不改 ESP。
 - 可选 `AMFIAnchor` 信任锚路径（`GarnetAnchorInjector.kext`）：构建时提供 `GARNET_SIGN_CA_DIR` 会使用专用代码签名 CA 签发用户态 Mach-O 并生成无代码 Schema-1 注入 kext（`org.garnet.code-signing`），配合上游 BSD-3-Clause 的 `b00t0x/AMFIAnchor`（加载顺序 `Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext`）即可去掉 `amfi=0x80` 保持 AMFI 开启；`Garnet.kext` 与 `GarnetAccel.kext` 仍保持零 `Lilu.kext` 依赖。
 - `Garnet.kext`（`src/garnet/`）：负责 PCIe BAR 映射、片上 IP 发现、固件加载、VMID 与稀疏页表管理、SMU DPM / `GFXOFF`、S3 休眠唤醒、DP DDC/AUX 与 HPD 热插拔恢复、`AMDGarnetPrimaryFramebuffer` 模式设置与 128x128 硬件光标，以及 `'GRNT'` ABI `1.14` 用户客户端（`IOAccelGarnetNativeClient`）。
 - `GarnetAccel.kext`（`src/garnet-accel/`）：在 Auxiliary Kernel Collection 中对接 `IOAcceleratorFamily2`，通过版本化布局指纹匹配虚表偏移与实例大小（`tools/ioaccel-layout/`）。
@@ -96,12 +96,13 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 - **应用 Metal 黑名单**：将 `.app` 拖入 **Garnet.app -> Status & Denylist**，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。
 - **导出脱敏诊断**：在 **Status & Denylist** 导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。
-- **OpenCore 启动菜单一键恢复（`GarnetRecover.efi`）**：在 OpenCore 引导菜单选择 **Garnet: Safe Boot & Recovery**（全程不写 ESP 磁盘）：
-  - `[1] Safe Boot Once`：仅向 UEFI NVRAM 追加 `garnet=0 garnet-aux=0 garnet-rebar-compat=0`，保留已安装驱动以便临时进入安全桌面排查；
-  - `[2] Safe Boot & Uninstall Garnet`：在安全启动参数基础上写入 NVRAM 卸载标记，随后选入 macOS 后由系统盘自包含的 `com.garnet.recovery` 先清除标记、执行 `garnetctl uninstall`、写入 `/Library/Logs/Garnet/recovery-complete.txt`，并停留在安全桌面（不自动重启）。
+- **自动启动看门狗**：连续两次启动未完成时，第三次启动会自动停用 Garnet 的 PCI/MMIO/GPU 初始化，让 macOS 进入安全回退显示桌面。桌面守护进程只有在 `Garnet.kext`、`GarnetAccel.kext` 与 `WindowServer` 稳定健康 15 秒后才清除计数。若已自动停用，**Status & Denylist** 会显示警告与 **Reset Watchdog & Re-enable** 按钮，也可执行 `sudo garnetctl watchdog reset`，完成后重启一次。开发调试可用 `garnet-watchdog=0` 完全绕过看门狗。
+- **OpenCore 启动菜单一键恢复（`GarnetRecover.efi`）**：在 OpenCore 引导菜单选择 **Garnet: Safe Boot & Recovery**：
+  - `[1] Safe Boot Once`：向 UEFI NVRAM 写入 `garnet=0 garnet-aux=0 garnet-rebar-compat=0`，清除待处理恢复标记，保留看门狗计数，且不写任何 ESP 文件；
+  - `[2] Safe Boot & Uninstall Garnet`：写入安全启动参数并清除看门狗，在自身启动的 ESP 上先把当前配置保存为 `config.plist.garnet-before-recover`，再恢复并逐字节校验 `config.plist.garnet-pre-garnet`。随后选入 macOS 后由 `com.garnet.recovery` 清除标记、执行 `garnetctl uninstall`、写入 `/Library/Logs/Garnet/recovery-complete.txt`，并停留在安全桌面（不自动重启）。无有效基线时 ESP 保持原样，日志标记 `esp_modified=no`。
 - **一键恢复 OpenCore 配置（`restore-oc`）**：正常卸载或自动恢复卸载后，手动挂载 EFI 分区，在 **Garnet.app -> OpenCore Assistant** 点击 **Restore OpenCore…**，或执行 `/Applications/Garnet.app/Contents/Resources/garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`（无基线备份时可加 `--strip-only`）。该操作会恢复 `config.plist.garnet-pre-garnet`、删除已校验的 Garnet EFI 文件，且绝不删除 `Lilu.kext` 或 `AMFIAnchor.kext`。
 - **手动完整卸载**：在 **Garnet.app -> Install / Uninstall** 点击 **Uninstall Garnet…**（或执行 `sudo garnetctl uninstall`），再挂载 EFI 执行 `restore-oc` 后重启。
-- **应急启动参数**（可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-apps-all=0` 关闭普通桌面应用 Metal 加速。
+- **应急启动参数**（可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-watchdog=0` 绕过启动失败自动停用，`garnet-apps-all=0` 关闭普通桌面应用 Metal 加速。
 
 ## 目录结构
 

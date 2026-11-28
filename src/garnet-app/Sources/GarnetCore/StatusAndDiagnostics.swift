@@ -59,6 +59,102 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     }
 }
 
+public enum BootWatchdogState: String, Codable, Equatable, Sendable {
+    case healthy
+    case armed
+    case parked
+    case bypassed
+    case unavailable
+}
+
+public struct BootWatchdogStatus: Codable, Equatable, Sendable {
+    public let state: BootWatchdogState
+    public let failCount: Int
+    public let rawValue: String?
+
+    public init(
+        state: BootWatchdogState = .healthy,
+        failCount: Int = 0,
+        rawValue: String? = nil
+    ) {
+        self.state = state
+        self.failCount = failCount
+        self.rawValue = rawValue
+    }
+
+    public var summary: String {
+        switch state {
+        case .healthy:
+            return "healthy"
+        case .armed:
+            return failCount > 0 ? "armed (\(failCount))" : "armed"
+        case .parked:
+            return "parked (\(failCount) failed boots)"
+        case .bypassed:
+            return "bypassed"
+        case .unavailable:
+            return "unavailable"
+        }
+    }
+
+    public static func parseFailCount(_ raw: String?) -> Int {
+        guard let raw else { return 0 }
+        let cleaned = raw
+            .replacingOccurrences(of: "%00", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Array(cleaned.utf8)
+        guard (1...2).contains(bytes.count),
+              bytes.allSatisfy({ $0 >= 48 && $0 <= 57 }) else {
+            return 0
+        }
+        let value = bytes.reduce(0) { $0 * 10 + Int($1 - 48) }
+        return value <= 99 ? value : 0
+    }
+
+    public static func parse(
+        nvramValue: String?,
+        ioregWatchdog: String?,
+        ioregFailCount: Int?,
+        driverLoaded: Bool,
+        bypassed: Bool
+    ) -> BootWatchdogStatus {
+        let cleanedRaw = nvramValue?
+            .replacingOccurrences(of: "%00", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (cleanedRaw?.isEmpty == false) ? cleanedRaw : nil
+        let nvramCount = raw.map(parseFailCount) ?? 0
+        let ioregCount = min(max(ioregFailCount ?? 0, 0), 99)
+        let marker = ioregWatchdog?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if bypassed || marker == "bypassed" {
+            return BootWatchdogStatus(
+                state: .bypassed,
+                failCount: raw == nil ? ioregCount : nvramCount,
+                rawValue: raw
+            )
+        }
+        if nvramCount >= 2 {
+            return BootWatchdogStatus(
+                state: driverLoaded ? .armed : .parked,
+                failCount: nvramCount,
+                rawValue: raw
+            )
+        }
+        if marker == "unavailable" {
+            return BootWatchdogStatus(state: .unavailable, failCount: nvramCount, rawValue: raw)
+        }
+        if marker == "parked" {
+            return BootWatchdogStatus(state: .parked, failCount: max(nvramCount, 2), rawValue: raw)
+        }
+        if nvramCount == 1 {
+            return BootWatchdogStatus(state: .armed, failCount: 1, rawValue: raw)
+        }
+        return BootWatchdogStatus(state: .healthy, failCount: 0, rawValue: raw)
+    }
+}
+
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let accelLoaded: Bool
@@ -84,9 +180,13 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let amfiDisabledByBootArg: Bool
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
+    public let bootWatchdog: BootWatchdogStatus
 }
 
 public enum DiagnosticsManager {
+    public static let bootWatchdogNVRAMKey =
+        "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+
     public static func collectStatus(env: HostEnvironment) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
@@ -106,6 +206,8 @@ public enum DiagnosticsManager {
         var pwrDalDmub: String?
         var pwrDalDmubFams2Raw: Int?
         var pwrSubVP: String?
+        var pwrWatchdog: String?
+        var pwrWatchdogFailCount: Int?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -131,6 +233,10 @@ public enum DiagnosticsManager {
                 pwrDalDmubFams2Raw = v
             } else if line.contains("\"Garnet,SubVP\""), let s = stringValue(from: line) {
                 pwrSubVP = s
+            } else if line.contains("\"Garnet,WatchdogFailCount\""), let v = intValue(from: line) {
+                pwrWatchdogFailCount = v
+            } else if line.contains("\"Garnet,Watchdog\""), let s = stringValue(from: line) {
+                pwrWatchdog = s
             }
         }
 
@@ -220,6 +326,22 @@ public enum DiagnosticsManager {
             subVP: pwrSubVP
         )
 
+        let watchdogOutput = env.runner.run(
+            "/usr/sbin/nvram",
+            [bootWatchdogNVRAMKey]
+        ).stdout
+        let watchdogValue = nvramValue(from: watchdogOutput, key: bootWatchdogNVRAMKey)
+        let watchdogBypassed = Set(
+            (sip.bootArgs ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        ).contains("garnet-watchdog=0")
+        let watchdogStatus = BootWatchdogStatus.parse(
+            nvramValue: watchdogValue,
+            ioregWatchdog: pwrWatchdog,
+            ioregFailCount: pwrWatchdogFailCount,
+            driverLoaded: drvLoaded,
+            bypassed: watchdogBypassed
+        )
+
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
             accelLoaded: accLoaded,
@@ -244,8 +366,49 @@ public enum DiagnosticsManager {
             garnetAnchorLoaded: amfiStatus.garnetAnchorLoaded,
             amfiDisabledByBootArg: amfiStatus.amfiDisabledByBootArg,
             recoveryCompleteNotice: recoveryNotice,
-            powerFeatures: powerStatus
+            powerFeatures: powerStatus,
+            bootWatchdog: watchdogStatus
         )
+    }
+
+    public static func nvramValue(from output: String, key: String) -> String? {
+        let firstLine = output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        guard var line = firstLine else { return nil }
+
+        if let tab = line.firstIndex(of: "\t") {
+            line = String(line[line.index(after: tab)...])
+        } else if line.hasPrefix(key) {
+            line = String(line.dropFirst(key.count))
+        }
+        line = line
+            .replacingOccurrences(of: "%00", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : line
+    }
+
+    public static func resetBootWatchdog(env: HostEnvironment) -> (ok: Bool, message: String) {
+        let deletion = env.runner.run("/usr/sbin/nvram", ["-d", bootWatchdogNVRAMKey])
+        if deletion.exitCode != 0 {
+            let detail = deletion.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = detail.isEmpty
+                ? deletion.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                : detail
+            return (
+                false,
+                "Failed to clear the boot watchdog\(reason.isEmpty ? "" : ": \(reason)")"
+            )
+        }
+
+        let verification = env.runner.run("/usr/sbin/nvram", [bootWatchdogNVRAMKey])
+        if verification.exitCode == 0,
+           let remaining = nvramValue(from: verification.stdout, key: bootWatchdogNVRAMKey),
+           !remaining.isEmpty {
+            return (false, "Boot watchdog is still present after reset (raw value: \(remaining))")
+        }
+        return (true, "Boot watchdog cleared. Reboot once to re-enable GPU acceleration.")
     }
 
     public static func parseSmuMetricsOutput(_ stdout: String) -> SmuMetricsParseResult {

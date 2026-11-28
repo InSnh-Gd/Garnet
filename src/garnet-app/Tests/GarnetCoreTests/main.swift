@@ -682,6 +682,8 @@ struct GarnetCoreTestsRunner {
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
         var failGarnetTest = false
+        var nvramWatchdogValue: String?
+        var nvramDeleteNoop = false
         var calls: [(exe: String, args: [String])] = []
 
         func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
@@ -695,6 +697,22 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/bin/sw_vers" {
                 if arguments == ["-productVersion"] { return CommandResult(exitCode: 0, stdout: productVersion, stderr: "") }
                 if arguments == ["-buildVersion"] { return CommandResult(exitCode: 0, stdout: buildVersion, stderr: "") }
+            }
+            if executable == "/usr/sbin/nvram" {
+                if arguments.first == "-d" {
+                    if !nvramDeleteNoop {
+                        nvramWatchdogValue = nil
+                    }
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if let value = nvramWatchdogValue {
+                    return CommandResult(
+                        exitCode: 0,
+                        stdout: "\(DiagnosticsManager.bootWatchdogNVRAMKey)\t\(value)\n",
+                        stderr: ""
+                    )
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "")
             }
             if executable == "/usr/bin/uname" {
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
@@ -1941,7 +1959,10 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-gfxoff=0")
               && killText.contains("garnet-dmcub-fw=0")
               && killText.contains("garnet-fams2=0")
-              && killText.contains("garnet-mall=0"))
+              && killText.contains("garnet-mall=0")
+              && killText.contains("garnet-watchdog=0")
+              && killText.contains("garnetctl watchdog reset")
+              && killText.contains("config.plist.garnet-pre-garnet"))
 
         // Experimental Navi 48 install opt-in gate (blocks without allowExperimentalNavi48, succeeds with it)
         let n48InstRoot = tempRoot.appendingPathComponent("sysroot-n48-gate")
@@ -2172,6 +2193,117 @@ struct GarnetCoreTestsRunner {
         check("Real 25G332 BootKC IOPCIFamily exact-uuid matches", barCompat.compatible && barCompat.mode == .exactUUID && barCompat.entryHdrOffsetHex == "0x3712e", detail: "\(barCompat.status) \(barCompat.iopciFamilyUUID ?? "nil")")
     }
 
+    static func runWatchdogTests(tempRoot: URL) {
+        let healthyAbsent = BootWatchdogStatus.parse(
+            nvramValue: nil,
+            ioregWatchdog: nil,
+            ioregFailCount: nil,
+            driverLoaded: true,
+            bypassed: false
+        )
+        check("BootWatchdogStatus absent NVRAM is healthy", healthyAbsent.state == .healthy && healthyAbsent.failCount == 0)
+
+        let healthyZero = BootWatchdogStatus.parse(
+            nvramValue: "0",
+            ioregWatchdog: "healthy",
+            ioregFailCount: 0,
+            driverLoaded: true,
+            bypassed: false
+        )
+        check("BootWatchdogStatus zero count is healthy", healthyZero.state == .healthy)
+
+        let armed = BootWatchdogStatus.parse(
+            nvramValue: "1",
+            ioregWatchdog: "armed",
+            ioregFailCount: 1,
+            driverLoaded: true,
+            bypassed: false
+        )
+        check("BootWatchdogStatus one failed boot with driver loaded is armed",
+              armed.state == .armed && armed.failCount == 1)
+
+        let parked = BootWatchdogStatus.parse(
+            nvramValue: "2",
+            ioregWatchdog: nil,
+            ioregFailCount: nil,
+            driverLoaded: false,
+            bypassed: false
+        )
+        check("BootWatchdogStatus two failed boots with driver unloaded is parked",
+              parked.state == .parked && parked.failCount == 2)
+
+        let bypassed = BootWatchdogStatus.parse(
+            nvramValue: "2",
+            ioregWatchdog: nil,
+            ioregFailCount: nil,
+            driverLoaded: false,
+            bypassed: true
+        )
+        check("BootWatchdogStatus garnet-watchdog=0 is bypassed", bypassed.state == .bypassed)
+
+        let corrupt = BootWatchdogStatus.parse(
+            nvramValue: "2x",
+            ioregWatchdog: nil,
+            ioregFailCount: nil,
+            driverLoaded: false,
+            bypassed: false
+        )
+        check("BootWatchdogStatus corrupt NVRAM fails open as healthy", corrupt.state == .healthy)
+
+        let unavailable = BootWatchdogStatus.parse(
+            nvramValue: nil,
+            ioregWatchdog: "unavailable",
+            ioregFailCount: nil,
+            driverLoaded: true,
+            bypassed: false
+        )
+        check("BootWatchdogStatus reports unavailable IODTNVRAM", unavailable.state == .unavailable)
+        check("BootWatchdogStatus parser rejects overflow and garbage",
+              BootWatchdogStatus.parseFailCount("100") == 0
+              && BootWatchdogStatus.parseFailCount("-1") == 0
+              && BootWatchdogStatus.parseFailCount(" 7%00 ") == 7)
+
+        let nvramOutput = "\(DiagnosticsManager.bootWatchdogNVRAMKey)\t3%00\n"
+        check("DiagnosticsManager extracts watchdog value from nvram output",
+              DiagnosticsManager.nvramValue(from: nvramOutput, key: DiagnosticsManager.bootWatchdogNVRAMKey) == "3")
+
+        let mock = MockCommandRunner()
+        mock.nvramWatchdogValue = "2"
+        mock.kmutilLoaded = "com.apple.kpi.bsd"
+        let env = HostEnvironment(sysRoot: tempRoot, runner: mock, effectiveUID: 501)
+        check("collectStatus reports a parked watchdog from live NVRAM",
+              DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .parked)
+
+        mock.nvramWatchdogValue = "1"
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.accel"
+        mock.garnetDriverIoreg = "\"Garnet,Watchdog\" = \"armed\"\n\"Garnet,WatchdogFailCount\" = 1"
+        check("collectStatus reports an armed watchdog when the driver is loaded",
+              DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .armed)
+
+        mock.nvramWatchdogValue = nil
+        check("collectStatus treats stale armed ioreg as healthy after NVRAM clear",
+              DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .healthy)
+
+        mock.nvramWatchdogValue = "2"
+        mock.kmutilLoaded = "com.apple.kpi.bsd"
+        mock.optionsIoreg = "\"boot-args\" = \"garnet=1 garnet-watchdog=0\""
+        check("collectStatus honors garnet-watchdog=0 as bypassed",
+              DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .bypassed)
+
+        mock.optionsIoreg = "\"boot-args\" = \"garnet=1\""
+        mock.nvramWatchdogValue = "2"
+        mock.nvramDeleteNoop = false
+        let resetOK = DiagnosticsManager.resetBootWatchdog(env: env)
+        check("resetBootWatchdog deletes NVRAM and verifies clearance",
+              resetOK.ok && mock.nvramWatchdogValue == nil)
+
+        mock.nvramWatchdogValue = "2"
+        mock.nvramDeleteNoop = true
+        let resetFail = DiagnosticsManager.resetBootWatchdog(env: env)
+        check("resetBootWatchdog fails when read-back is not clear",
+              !resetFail.ok && mock.nvramWatchdogValue == "2")
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -2185,6 +2317,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
+            runWatchdogTests(tempRoot: tempRoot)
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

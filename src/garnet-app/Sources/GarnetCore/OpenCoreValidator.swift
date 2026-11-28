@@ -831,7 +831,7 @@ public enum OpenCoreValidator {
         let entry: [String: Any] = [
             "Arguments": "",
             "Auxiliary": false,
-            "Comment": "Garnet Safe Boot & Recovery Tool (zero ESP writes)",
+            "Comment": "Garnet Safe Boot & Recovery Tool (booted-ESP baseline restore)",
             "Enabled": true,
             "Flavour": "Auto",
             "FullNvramAccess": true,
@@ -1179,12 +1179,19 @@ public enum OpenCoreValidator {
     public static func emergencyKillSwitchesText() -> String {
         """
         Emergency OpenCore Recovery & boot-arg Kill-Switches:
-          - OpenCore Picker -> `Garnet: Safe Boot & Recovery` (`GarnetRecover.efi`, zero ESP disk writes):
-              [1] Safe Boot Once (`garnet=0 garnet-aux=0 garnet-rebar-compat=0`, keeps driver installed)
-              [2] Safe Boot & Uninstall Garnet (uninstalls system-disk files on next macOS boot, stays on safe desktop; restore config.plist via `restore-oc`)
+          - OpenCore Picker -> `Garnet: Safe Boot & Recovery` (`GarnetRecover.efi`):
+              [1] Safe Boot Once (`garnet=0 garnet-aux=0 garnet-rebar-compat=0`, keeps driver installed, zero ESP writes)
+              [2] Safe Boot & Uninstall Garnet: on the exact booted ESP, restore the validated
+                  `config.plist.garnet-pre-garnet` baseline after saving the current file as
+                  `config.plist.garnet-before-recover`; then uninstall system-disk files on the next
+                  macOS boot. No valid baseline -> zero ESP writes and use `garnetctl restore-oc --strip-only`.
+          - Automatic boot watchdog: two consecutive incomplete boots auto-park Garnet on the third boot
+            (safe EFI/VESA desktop, zero GPU bring-up). Reset with `sudo garnetctl watchdog reset` or the
+            parked banner in Garnet.app; reboot once afterward. `garnet-watchdog=0` bypasses the watchdog.
           - `garnet=0`              Disables Garnet.kext primary driver & GPU init completely (boots on VESA/fallback display).
           - `garnet-aux=0`          Disables GarnetAccel.kext / GarnetFramebuffer while keeping bringup diagnostics accessible.
           - `garnet-rebar-compat=0` Disables GarnetPCIBarCompat.kext Full-BAR hook without removing it from EFI/OC/Kexts/.
+          - `garnet-watchdog=0`     Bypasses boot-failure counting and auto-park (developer/CI escape hatch).
           - `garnet-apps-all=0`     Disables global desktop app Metal access while preserving core compositor & allowlisted tools.
           - `garnet-irq-wait=0`     Reverts kernel fence waits to legacy polling without disabling MSI interrupts.
           - `garnet-vbl-irq=0`      Reverts primary framebuffer VBLANK delivery to software timer without disabling MSI.

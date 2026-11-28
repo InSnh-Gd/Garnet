@@ -62,6 +62,14 @@ struct OpenCoreAssistantView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
+                    Text("Emergency recovery: two consecutive incomplete boots automatically park Garnet on the third boot and skip GPU bring-up so macOS can reach a safe desktop. Reset from the Status & Denylist tab or run `sudo garnetctl watchdog reset`, then reboot once. `garnet-watchdog=0` bypasses the watchdog for development.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("In the OpenCore Picker, `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` restores a validated `config.plist.garnet-pre-garnet` on the exact booted ESP after saving `config.plist.garnet-before-recover`. If no valid baseline exists, the ESP is left untouched and you can finish with `garnetctl restore-oc --strip-only` from the safe desktop.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
                     if let res = model.ocConfigureResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Updated: \(res.configPath) [\(res.mode.displayName), \(res.amfiMode.displayName)]")

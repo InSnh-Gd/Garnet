@@ -339,6 +339,10 @@ final class GarnetAppModel: ObservableObject {
         runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: "Clear Denylist")
     }
 
+    func resetBootWatchdog() {
+        runCLI(args: ["watchdog", "reset"], requiresAdmin: true, title: "Reset Boot Watchdog")
+    }
+
     func markPowerOptionsEdited() {
         powerOptionsEditedByUser = true
     }
