@@ -355,10 +355,6 @@ constexpr uint32_t kCpIntIdleBitsMask =
 // SDMA0_RLC_CGCG_CTRL (0x0055) & SDMA1_RLC_CGCG_CTRL (0x0655): bit 1 = CGCG_INT_ENABLE
 constexpr uint32_t kSdmaRlcCgcgIntEnMask = 0x00000002u;
 
-// RLC_PG_CNTL (GC BASE_IDX 1, offset 0x4c43): bit 23 = SMU_HANDSHAKE_DISABLE.
-// 0 = RLC handshakes with SMU for GFXOFF; 1 = RLC suppresses SMU handshake (GFXOFF disabled).
-constexpr uint32_t kRlcPgSmuHandshakeDisableMask = 0x00800000u;
-
 inline uint32_t gfx12_cgtt_mgcg_override(uint32_t cur, bool enable) {
 	return enable ? (cur & ~kCgttEnableClearMask) : (cur | kCgttDisableSetMask);
 }
@@ -378,10 +374,6 @@ inline uint32_t gfx12_cp_int_cntl_idle(uint32_t cur, bool enable) {
 
 inline uint32_t gfx12_sdma_rlc_cgcg_ctrl(uint32_t cur, bool enable) {
 	return enable ? (cur | kSdmaRlcCgcgIntEnMask) : (cur & ~kSdmaRlcCgcgIntEnMask);
-}
-
-inline uint32_t gfx12_rlc_pg_cntl_smu_handshake(uint32_t cur, bool enable) {
-	return enable ? (cur & ~kRlcPgSmuHandshakeDisableMask) : (cur | kRlcPgSmuHandshakeDisableMask);
 }
 
 // Upstream GFX12 64-bit doorbell addressing (gfx_v12_0.c, mes_v12_0.c, sdma_v7_0.c):

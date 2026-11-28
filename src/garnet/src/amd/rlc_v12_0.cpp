@@ -658,31 +658,6 @@ rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
     return kIOReturnSuccess;
 }
 
-kern_return_t
-rlc_set_smu_handshake(const DeviceContext &dev, RLCContext &rlc, bool enable)
-{
-    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1) ||
-        !rlc.bootload_complete) {
-        return kIOReturnNotReady;
-    }
-
-    const uint32_t regPgCntl = RLC_GC_REG(dev, RLC_PG_CNTL);
-    kern_return_t safeKr = rlc_enter_safe_mode(dev, enable ? "smu_handshake(on)" : "smu_handshake(off)");
-    if (safeKr != kIOReturnSuccess) return safeKr;
-
-    const uint32_t pre = RREG32(dev, regPgCntl);
-    const uint32_t next = rdna4pwr::gfx12_rlc_pg_cntl_smu_handshake(pre, enable);
-    if (next != pre) WREG32(dev, regPgCntl, next);
-
-    rlc_exit_safe_mode(dev);
-
-    const uint32_t post = RREG32(dev, regPgCntl);
-    rlc.smu_handshake_enabled = ((post & rdna4pwr::kRlcPgSmuHandshakeDisableMask) == 0u);
-    RLC_LOG("smu_handshake(%s): RLC_PG_CNTL %#010x->%#010x",
-            enable ? "on" : "off", pre, post);
-    return (rlc.smu_handshake_enabled == enable) ? kIOReturnSuccess : kIOReturnIOError;
-}
-
 void
 rlc_log_power_status(const DeviceContext &dev, const char *tag)
 {

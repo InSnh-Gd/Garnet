@@ -338,14 +338,6 @@ int main() {
 	       "SDMA*_RLC_CGCG_CTRL sets CGCG_INT_ENABLE bit 1");
 	expect(gfx12_sdma_rlc_cgcg_ctrl(0x00010002u, false) == 0x00010000u,
 	       "SDMA*_RLC_CGCG_CTRL disable clears bit 1");
-	expect(gfx12_rlc_pg_cntl_smu_handshake(0x00000000u, false) == 0x00800000u,
-	       "RLC_PG_CNTL disable sets SMU_HANDSHAKE_DISABLE bit 23");
-	expect(gfx12_rlc_pg_cntl_smu_handshake(0x00800000u, true) == 0x00000000u,
-	       "RLC_PG_CNTL enable clears SMU_HANDSHAKE_DISABLE bit 23");
-	expect(gfx12_rlc_pg_cntl_smu_handshake(0x12345678u, false) == 0x12B45678u,
-	       "RLC_PG_CNTL disable preserves all non-handshake bits");
-	expect(gfx12_rlc_pg_cntl_smu_handshake(0x12B45678u, true) == 0x12345678u,
-	       "RLC_PG_CNTL enable preserves all non-handshake bits");
 
 	// Upstream GFX12 64-bit doorbell alignment and CP range containment:
 	// GFX ring0 (qword 0x8b -> dword 0x116 -> byte 0x458) must sit inside CP_RB_DOORBELL_RANGE [0x458..0x7f8];

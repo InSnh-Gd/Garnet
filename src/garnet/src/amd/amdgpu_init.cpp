@@ -831,10 +831,6 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
         INIT_LOG("teardown: GFXCLK -> low %s (%#x)",
                  pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
     }
-    if (ctx.rlc.bootload_complete && dev.ip.isResolved(IPBlock::GC) &&
-        !dev.graphicsPowerQuarantined()) {
-        (void)rlc_set_smu_handshake(dev, ctx.rlc, false);
-    }
     if (ctx.rlc.cg_enabled && dev.ip.isResolved(IPBlock::GC)) {
         (void)rlc_set_clock_gating(dev, ctx.rlc, false, ctx.sdma.instance_present[1]);
     }
@@ -936,6 +932,20 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         ladderOk, ctx.smuOnline, rlcReady, sdma1Ready, cgAllowed,
         ctx.idleClamp, ctx.idleDpmEnabled);
 
+    // Stage 3C pre-gate: EnableAllSmuFeatures leaves FEATURE_GFXOFF_BIT active in PMFW,
+    // so once CGCG/CGLS clears idle activity, hardware can enter GFXOFF autonomously unless
+    // DisallowGfxOff is explicitly sent. Keep RLC_PG_CNTL at its PSP-autoload default (0)
+    // and synchronize PMFW with GuardState::hw_disallowed=true before enabling CGCG/CGLS.
+    bool gfxOffBootDisallowed = false;
+    if (ctx.smuOnline && ctx.rlc.bootload_complete && !ctx.gfxOffAllowed &&
+        !ctx.dev->graphicsPowerQuarantined()) {
+        SmuSeq seq;
+        const kern_return_t dgr = seq.held ? smu_set_gfx_off(*ctx.dev, false) : kIOReturnNoResources;
+        gfxOffBootDisallowed = (dgr == kIOReturnSuccess);
+        INIT_LOG("Stage 3C: boot DisallowGfxOff %s (%#x)",
+                 gfxOffBootDisallowed ? "OK" : "FAILED", dgr);
+    }
+
     // Stage 3C: enable upstream-verified GFX12 CGCG/CGLS/3D/MGCG/FGCG whenever RLC is
     // ready (including partial or failed post-RLC ladders), unless garnet-gfx-cg=0.
     if (plan.enableCg) {
@@ -966,24 +976,12 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             refusal = "refused:sdma-doorbell";
             goPresent = false;
         }
-        bool rlcHandshakeEnabled = false;
-        if (goRequested && refusal == nullptr) {
-            const kern_return_t hsr = rlc_set_smu_handshake(*ctx.dev, ctx.rlc, true);
-            if (hsr != kIOReturnSuccess) {
-                INIT_LOG("GFXOFF opt-in refused: RLC SMU handshake enable failed (%#x)", hsr);
-                refusal = "refused:rlc-handshake";
-                goPresent = false;
-                (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
-            } else {
-                rlcHandshakeEnabled = true;
-            }
-        } else if (ctx.rlc.bootload_complete) {
-            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
+        if (goRequested && refusal == nullptr && !gfxOffBootDisallowed) {
+            INIT_LOG("GFXOFF opt-in refused: boot DisallowGfxOff failed");
+            refusal = "refused:disallow-failed";
+            goPresent = false;
         }
         kern_return_t gor = gfx_off_boot_init(*ctx.dev, ctx.smu, goPresent, goArg, &ctx.gfxOffAllowed);
-        if (rlcHandshakeEnabled && !ctx.gfxOffAllowed) {
-            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
-        }
         if (refusal != nullptr) {
             ctx.gfxOffStatus = refusal;
         } else if (goRequested) {
@@ -991,13 +989,8 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             INIT_LOG("Stage 3C: opt-in SMU GFXOFF %s (%#x)",
                      ctx.gfxOffAllowed ? "ARMED" : "FAILED", gor);
         }
-    } else {
-        if (goRequested && !ctx.gfxOffAllowed) {
-            ctx.gfxOffStatus = ctx.dev->graphicsPowerQuarantined() ? "refused:quarantined" : "refused:not-ready";
-        }
-        if (ctx.rlc.bootload_complete && !ctx.gfxOffAllowed && !ctx.dev->graphicsPowerQuarantined()) {
-            (void)rlc_set_smu_handshake(*ctx.dev, ctx.rlc, false);
-        }
+    } else if (goRequested && !ctx.gfxOffAllowed) {
+        ctx.gfxOffStatus = ctx.dev->graphicsPowerQuarantined() ? "refused:quarantined" : "refused:not-ready";
     }
     if (ctx.rlc.bootload_complete && !ctx.dev->graphicsPowerQuarantined()) {
         rlc_log_power_status(*ctx.dev, "post-stage3c");

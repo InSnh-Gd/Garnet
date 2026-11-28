@@ -168,7 +168,6 @@ struct RLCContext {
     bool             csib_programmed   { false };  // RLC_CSIB_ADDR_* written?
     bool             srm_enabled       { false };  // RLC_SRM_CNTL.SRM_ENABLE set?
     bool             cg_enabled        { false };  // Stage 3C: GFX12 CGCG/CGLS/MGCG/FGCG active?
-    bool             smu_handshake_enabled { false }; // RLC_PG_CNTL[23] SMU_HANDSHAKE_DISABLE == 0?
     bool             microcode_loaded  { false };  // RLC sub-bins + RLC_G all OK from PSP?
 
     // CSB allocation in VRAM (via GMC's VRAM bump allocator).
@@ -231,10 +230,6 @@ kern_return_t rlc_init_full(const DeviceContext &dev,
 // Stage 3C: upstream gfx_v12_0_update_gfx_clock_gating() wrapped in RLC safe mode.
 kern_return_t rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
                                    bool enable, bool hasSdma1);
-
-// Upstream gfx_v12_0_rlc_smu_handshake_cntl() wrapped in RLC safe mode:
-// controls RLC_PG_CNTL[23] (SMU_HANDSHAKE_DISABLE) for GFXOFF safety.
-kern_return_t rlc_set_smu_handshake(const DeviceContext &dev, RLCContext &rlc, bool enable);
 
 // Read-only diagnostic snapshot of GC busy, CGCG/LS, and RLC PG status registers.
 void rlc_log_power_status(const DeviceContext &dev, const char *tag);
