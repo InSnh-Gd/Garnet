@@ -342,6 +342,32 @@ int main() {
 		       "unreadable TIMEOUT_DETECTION_CTRL2 fails closed with zero writes");
 	}
 
+	// 9. COMPBUF_RESERVED_SPACE (256 x 64B) and force_wm_propagate_to_pipes.
+	{
+		MockDet m;
+		m.initLiveRx9060Xt();
+		m.regs[kSeg2 + kSeg2CompbufRsvSpace] = 0xabcd0000u;
+		expect(program_compbuf_reserved_space(m.makeHw()) &&
+		       m.regs[kSeg2 + kSeg2CompbufRsvSpace] == 0xabcd0100u && m.deniedWrites == 0u,
+		       "program_compbuf_reserved_space writes 256 while preserving upper bits");
+		m.writeOrder.clear();
+		expect(!program_compbuf_reserved_space(m.makeHw(), 0u) &&
+		       !program_compbuf_reserved_space(m.makeHw(), kCompbufRsvSpaceMask + 1u) &&
+		       m.writeOrder.empty(),
+		       "out-of-range COMPBUF_RESERVED_SPACE fails closed with zero writes");
+
+		m.regs[kSeg2 + kSeg2WmUrgA] = 0x00000321u;
+		m.writeOrder.clear();
+		expect(force_wm_propagate_to_pipes(m.makeHw()) &&
+		       m.writeOrder.size() == 1u && m.writeOrder[0] == kSeg2WmUrgA &&
+		       m.regs[kSeg2 + kSeg2WmUrgA] == 0x00000321u && m.deniedWrites == 0u,
+		       "force_wm_propagate_to_pipes re-writes DATA_URGENCY_WATERMARK_A unchanged");
+		m.writeOrder.clear();
+		m.invalidRead = kSeg2WmUrgA;
+		expect(!force_wm_propagate_to_pipes(m.makeHw()) && m.writeOrder.empty(),
+		       "unreadable DATA_URGENCY_WATERMARK_A fails closed");
+	}
+
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

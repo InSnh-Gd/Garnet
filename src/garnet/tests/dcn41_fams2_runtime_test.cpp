@@ -96,8 +96,11 @@ struct MockRuntime {
 	uint32_t otgUpdatePendingDelayPolls = 0u;
 	uint32_t otgUpdatePending[rdna4det::kNumPipes] {};
 	uint32_t otgUpdatePollCount[rdna4det::kNumPipes] {};
+	uint32_t otgVActivePending[rdna4det::kNumPipes] {};
+	uint32_t otgVActivePollCount[rdna4det::kNumPipes] {};
 	bool stallOtgMasterLock = false;
 	bool stallOtgUpdatePending = false;
+	bool stallOtgVActive = false;
 	uint32_t inbox0AckDelayPolls = 0u;
 	uint32_t inbox0AckPending = 0u;
 	uint32_t inbox0AckPollCount = 0u;
@@ -189,9 +192,12 @@ struct MockRuntime {
 			dpgPollCount[p] = 0u;
 			otgUpdatePending[p] = 0u;
 			otgUpdatePollCount[p] = 0u;
+			otgVActivePending[p] = 0u;
+			otgVActivePollCount[p] = 0u;
 		}
 		stallOtgMasterLock = false;
 		stallOtgUpdatePending = false;
+		stallOtgVActive = false;
 		inbox0AckPending = 0u;
 		inbox0AckPollCount = 0u;
 		stallInbox0Lock = false;
@@ -213,9 +219,14 @@ struct MockRuntime {
 			seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + p * rdna4fams2rt::kSeg3MpcOutStride] = 0x0000000fu;
 			if (p == mainPipe) {
 				regs[rdna4det::kSeg2Otg0Control + ob] = rdna4det::kOtgActiveMask;
+				regs[rdna4modeset::kSeg2Otg0Status + ob] = rdna4fams2rt::kOtgStatusVActiveMask;
 				regs[rdna4modeset::kSeg2Otg0HTimingCntl + ob] = 0x00000101u;
+				regs[rdna4modeset::kSeg2Otg0VStartup + ob] = 35u;
+				regs[rdna4modeset::kSeg2Otg0VUpdate + ob] = 0x014003e8u;
+				regs[rdna4modeset::kSeg2Otg0VReady + ob] = 0x0000012cu;
 				regs[rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + ob] = 0x00010400u;
 				regs[rdna4modeset::kSeg2Otg0PstateReg + ob] = 0x05100022u;
+				regs[rdna4modeset::kSeg2Vtg0Control + p] = (1u << 31) | (2197u << 16);
 				regs[DCN41_HUBP_DCHUBP_CNTL(p)] =
 				    (p << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
 				    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
@@ -322,6 +333,16 @@ struct MockRuntime {
 					--self->otgUpdatePending[p];
 					if (self->otgUpdatePending[p] == 0u) {
 						self->regs[off] &= ~rdna4fams2rt::kOtgDcRegUpdatePendingMask;
+					}
+				}
+			} else if (off == rdna4modeset::kSeg2Otg0Status + p * rdna4modeset::kSeg2OtgStride) {
+				++self->otgVActivePollCount[p];
+				if (self->stallOtgVActive) {
+					self->regs[off] &= ~rdna4fams2rt::kOtgStatusVActiveMask;
+				} else if (self->otgVActivePending[p] > 0u) {
+					--self->otgVActivePending[p];
+					if (self->otgVActivePending[p] == 0u) {
+						self->regs[off] |= rdna4fams2rt::kOtgStatusVActiveMask;
 					}
 				}
 			}
@@ -641,13 +662,25 @@ void test_non_dsc_crb_and_allowlist() {
 		       state.mainDetSegs == 20u && state.compbufSegs == 1u &&
 		       (hw.regs[rdna4det::kSeg2Det0Ctrl + mainPipe] & rdna4det::kDetSizeMask) == 20u,
 		       "CRB allocation targets the active main pipe DET register");
+		expect(hw.regs[rdna4det::kSeg2CompbufRsvSpace] == rdna4det::kCompbufRsvSpaceDcn401,
+		       "COMPBUF_RESERVED_SPACE is initialized to 256 (64B units)");
 		expect(hw.regs[rdna4det::kSeg2WmUrgA] == plan.solved.watermarks[0].urgent &&
 		       hw.regs[rdna4det::kSeg2WmUrgB] == plan.solved.watermarks[1].urgent,
 		       "HUBBUB watermark sets A and B match solved cycles");
 		const uint32_t hb = mainPipe * rdna4det::kSeg2HubpStride;
 		const uint32_t ob = mainPipe * rdna4modeset::kSeg2OtgStride;
 		const auto &mainRegs = plan.solved.streams[0].mainHubpRegs[0];
+		const auto &gs = plan.solved.streams[0].globalSync;
+		const uint32_t vBlankStart = mode.vTotal - mode.vFront;
+		const uint32_t vBlankEnd = vBlankStart - mode.vActive;
+		const uint32_t wantFp2 = (gs.vstartupLines > vBlankEnd + 1u) ? (gs.vstartupLines - (vBlankEnd + 1u)) : 0u;
 		expect(mainRegs.valid &&
+		       hw.regs[rdna4modeset::kSeg2Otg0VStartup + ob] == gs.vstartupLines &&
+		       hw.regs[rdna4modeset::kSeg2Otg0VUpdate + ob] ==
+		           (gs.vupdateOffsetPixels | (gs.vupdateWidthPixels << 16)) &&
+		       hw.regs[rdna4modeset::kSeg2Otg0VReady + ob] == gs.vreadyOffsetPixels &&
+		       hw.regs[rdna4modeset::kSeg2Vtg0Control + mainPipe] ==
+		           ((1u << 31) | (vBlankStart << 16) | wantFp2) &&
 		       hw.regs[rdna4det::kSeg2HubpReq0Ttu0 + hb] != 0u &&
 		       hw.regs[rdna4det::kSeg2HubpReq0Ttu1 + hb] != 0u &&
 		       hw.regs[rdna4fams2rt::kSeg2Hubp0DebugDb + hb] == rdna4fams2rt::kHubpDebugDbMissionMode &&
@@ -682,6 +715,8 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		hw.otgBusyDelayPolls = 2u;
 		hw.dpgPendingDelayPolls = 2u;
 		hw.otgUpdatePendingDelayPolls = 2u;
+		hw.otgVActivePending[tc.mainPipe] = 2u;
+		hw.regs[rdna4modeset::kSeg2Otg0Status + tc.mainPipe * rdna4modeset::kSeg2OtgStride] = 0u;
 		rdna4fams2rt::SolvePlan plan {};
 		const auto req = make_req(tc.asic, tc.channels, tc.mode);
 		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan) && plan.valid,
@@ -785,8 +820,30 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock + mainOb] & 1u) == 0u &&
 			       hw.otgUpdatePending[tc.mainPipe] == 0u && hw.otgUpdatePollCount[tc.mainPipe] >= 2u,
 			       "main HUBP DML2.1 RQ/DLG/GLOBAL_TTU and OTG_PSTATE_KEEPOUT latch under OTG_MASTER_UPDATE_LOCK and match phantom chunk/expansion geometry");
-			size_t idxMainLockSel = SIZE_MAX, idxMainLockOn = SIZE_MAX, idxMainReqWr = SIZE_MAX;
+			const auto &gs = plan.solved.streams[0].globalSync;
+			const uint32_t mainVBlankStart = tc.mode.vTotal - tc.mode.vFront;
+			const uint32_t mainVBlankEnd = mainVBlankStart - tc.mode.vActive;
+			const uint32_t wantMainFp2 =
+				(gs.vstartupLines > mainVBlankEnd + 1u) ? (gs.vstartupLines - (mainVBlankEnd + 1u)) : 0u;
+			const bool wantMainVready = rdna4fams2rt::compute_vready_at_or_after_vsync(
+				gs.vstartupLines, gs.vupdateOffsetPixels, gs.vupdateWidthPixels,
+				gs.vreadyOffsetPixels, tc.mode.hTotal, mainVBlankEnd);
+			expect(hw.regs[rdna4det::kSeg2CompbufRsvSpace] == rdna4det::kCompbufRsvSpaceDcn401 &&
+			       hw.regs[rdna4modeset::kSeg2Otg0VStartup + mainOb] == gs.vstartupLines &&
+			       hw.regs[rdna4modeset::kSeg2Otg0VUpdate + mainOb] ==
+			           (gs.vupdateOffsetPixels | (gs.vupdateWidthPixels << 16)) &&
+			       hw.regs[rdna4modeset::kSeg2Otg0VReady + mainOb] == gs.vreadyOffsetPixels &&
+			       hw.regs[rdna4modeset::kSeg2Vtg0Control + tc.mainPipe] ==
+			           ((1u << 31) | (mainVBlankStart << 16) | wantMainFp2) &&
+			       ((hw.regs[DCN41_HUBP_DCHUBP_CNTL(tc.mainPipe)] & rdna4fams2rt::kHubpVreadyAtOrAfterBit) != 0u) ==
+			           wantMainVready &&
+			       hw.otgVActivePending[tc.mainPipe] == 0u && hw.otgVActivePollCount[tc.mainPipe] >= 2u,
+			       "main OTG global sync, VTG (after VACTIVE poll), HUBP VREADY_AT_OR_AFTER_VSYNC, and COMPBUF_RESERVED_SPACE=256 are programmed from DML2.1");
+			size_t idxMainLockSel = SIZE_MAX, idxMainLockOn = SIZE_MAX, idxMainVStartWr = SIZE_MAX;
+			size_t idxMainVActiveRd = SIZE_MAX, idxMainVtgWr = SIZE_MAX, idxMainHubpCntlWr = SIZE_MAX;
+			size_t idxMainReqWr = SIZE_MAX;
 			size_t idxMainLockOff = SIZE_MAX, idxMainUpdPoll = SIZE_MAX, idxPhantomBlank = SIZE_MAX;
+			size_t idxPhClkOn = SIZE_MAX, idxForceWmProp = SIZE_MAX, idxInbox0Lock = SIZE_MAX;
 			for (size_t i = 0u; i < hw.accessLog.size(); ++i) {
 				const auto &a = hw.accessLog[i];
 				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + mainOb &&
@@ -797,6 +854,22 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 					if ((a.val & 1u) != 0u && idxMainLockOn == SIZE_MAX) idxMainLockOn = i;
 					else if ((a.val & 1u) == 0u && idxMainLockOn != SIZE_MAX && idxMainLockOff == SIZE_MAX)
 						idxMainLockOff = i;
+				}
+				if (a.isWrite && a.off == rdna4modeset::kSeg2Otg0VStartup + mainOb &&
+				    idxMainVStartWr == SIZE_MAX) {
+					idxMainVStartWr = i;
+				}
+				if (!a.isWrite && a.off == rdna4modeset::kSeg2Otg0Status + mainOb &&
+				    idxMainVStartWr != SIZE_MAX && idxMainVActiveRd == SIZE_MAX) {
+					idxMainVActiveRd = i;
+				}
+				if (a.isWrite && a.off == rdna4modeset::kSeg2Vtg0Control + tc.mainPipe &&
+				    idxMainVtgWr == SIZE_MAX) {
+					idxMainVtgWr = i;
+				}
+				if (a.isWrite && a.off == DCN41_HUBP_DCHUBP_CNTL(tc.mainPipe) &&
+				    idxMainHubpCntlWr == SIZE_MAX) {
+					idxMainHubpCntlWr = i;
 				}
 				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Hubp0ReqSizeCfg + mh &&
 				    idxMainReqWr == SIZE_MAX) {
@@ -810,11 +883,26 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 				    idxPhantomBlank == SIZE_MAX) {
 					idxPhantomBlank = i;
 				}
+				if (a.isWrite && a.off == rdna4fams2rt::kSeg2Hubp0ClkCntl + ph &&
+				    (a.val & rdna4fams2rt::kHubpClkEnableBit) != 0u && idxPhClkOn == SIZE_MAX) {
+					idxPhClkOn = i;
+				}
+				if (a.isWrite && a.off == rdna4det::kSeg2WmUrgA && idxPhClkOn != SIZE_MAX &&
+				    idxForceWmProp == SIZE_MAX) {
+					idxForceWmProp = i;
+				}
+				if (a.isWrite && a.off == rdna4fams2::kSeg2DmubInbox0Wptr && idxInbox0Lock == SIZE_MAX) {
+					idxInbox0Lock = i;
+				}
 			}
-			expect(idxMainLockSel < idxMainLockOn && idxMainLockOn < idxMainReqWr &&
+			expect(idxMainLockSel < idxMainLockOn && idxMainLockOn < idxMainVStartWr &&
+			       idxMainVStartWr < idxMainVActiveRd && idxMainVActiveRd < idxMainVtgWr &&
+			       idxMainVtgWr < idxMainHubpCntlWr && idxMainHubpCntlWr < idxMainReqWr &&
 			       idxMainReqWr < idxMainLockOff && idxMainLockOff < idxMainUpdPoll &&
-			       idxMainUpdPoll < idxPhantomBlank && idxPhantomBlank != SIZE_MAX,
-			       "main HUBP DML2.1 update completes OTG lock -> writes -> unlock -> PIPE_UPDATE_STATUS==0 strictly before phantom pipe bringup");
+			       idxMainUpdPoll < idxPhantomBlank && idxPhantomBlank < idxPhClkOn &&
+			       idxPhClkOn < idxForceWmProp && idxForceWmProp < idxInbox0Lock &&
+			       idxInbox0Lock != SIZE_MAX,
+			       "main global-sync/VTG/HUBP update latches before phantom bringup, and force_wm_propagate runs after phantom HUBP clock-on before FAMS2_CONFIG");
 			const uint64_t pixHz = static_cast<uint64_t>(tc.mode.pixelKHz) * 1000ull;
 			const uint64_t refHz = static_cast<uint64_t>(plan.input.soc.references.dpRefKHz) * 1000ull;
 			const uint32_t wantDtoInt = static_cast<uint32_t>(pixHz / refHz);
@@ -924,7 +1012,8 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       (hw.regs[rdna4modeset::kSeg2Otg0Control + phOb] &
 			        (rdna4det::kOtgActiveMask | rdna4fams2rt::kOtgCtrlClearMask)) == 0u,
 			       "phantom ODM/OPTC/OPP/DPG/MPCC/VTG_EN=1 and OTG timing (OTG_H_TIMING_CNTL=0) are programmed with MASTER_EN=0");
-			expect(hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == rdna4fams2rt::kDppClkDtoUnit &&
+			expect((hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable6] & (1u << phPipe)) != 0u &&
+			       hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == rdna4fams2rt::kDppClkDtoUnit &&
 			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) != 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2DppTop0Control + phPipe * rdna4fams2rt::kSeg2DppStride] &
 			        rdna4fams2rt::kDppClockEnableBit) != 0u &&
@@ -1060,6 +1149,7 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			        rdna4fams2rt::kDppClockEnableBit) == 0u &&
 			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) == 0u &&
 			       hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == 0u &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable6] & (1u << phPipe)) != 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + mh] & rdna4fams2rt::kHubpForceOneRowBit) == 0u &&
 			       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2 && !hw.touchedSubVpRegs,
 			       "underflow disarm tears down phantom DTO/DTBCLK_P/ODM/OPP/DPG/MPCC/VTG/DPP/HUBP/VMPG and MALL state without touching SUB_VP0..2");
@@ -1779,6 +1869,20 @@ void test_arbiter_inbox0_lock_and_flip_route_guards() {
 		       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock] & 1u) == 0u &&
 		       hw.dmubBatches == 0u && !state.fams2Armed && !state.subvpArmed,
 		       "OTG_DC_REG_UPDATE_PENDING stall fails closed before arming SubVP/FAMS2");
+	}
+
+	// OTG_STATUS.VACTIVE stall before VTG write unlocks OTG and fails closed without mutating VTG0.
+	{
+		MockRuntime hw(0u);
+		hw.stallOtgVActive = true;
+		const uint32_t vtgBefore = hw.regs[rdna4modeset::kSeg2Vtg0Control];
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 87u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       (hw.regs[rdna4modeset::kSeg2Otg0MasterLock] & 1u) == 0u &&
+		       hw.regs[rdna4modeset::kSeg2Vtg0Control] == vtgBefore &&
+		       hw.dmubBatches == 0u && !state.fams2Armed && !state.subvpArmed,
+		       "OTG VACTIVE timeout unlocks OTG, leaves VTG unchanged, and fails closed");
 	}
 }
 

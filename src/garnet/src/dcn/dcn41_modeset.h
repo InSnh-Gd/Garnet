@@ -65,6 +65,7 @@ constexpr uint32_t kSeg2Otg0VBlankSE     = 0x1b38u; // OTG0_OTG_V_BLANK_START_EN
 constexpr uint32_t kSeg2Otg0VSyncA       = 0x1b39u; // OTG0_OTG_V_SYNC_A
 constexpr uint32_t kSeg2Otg0VSyncACntl   = 0x1b3au; // OTG0_OTG_V_SYNC_A_CNTL
 constexpr uint32_t kSeg2Otg0Control      = 0x1b43u; // OTG0_OTG_CONTROL (MASTER_EN[0], DIS_PT[9:8], CUR_EN[16])
+constexpr uint32_t kSeg2Otg0Status       = 0x1b49u; // OTG0_OTG_STATUS (abs 0x5009; V_BLANK[0], V_ACTIVE_DISP[1])
 constexpr uint32_t kSeg2Otg0StatusPos    = 0x1b4au; // OTG0_OTG_STATUS_POSITION (abs 0x500a)
 constexpr uint32_t kSeg2Otg0StatusFrame  = 0x1b4du; // OTG0_OTG_STATUS_FRAME_COUNT (abs 0x500d)
 constexpr uint32_t kSeg2Otg0DbCtrl       = 0x1b5cu; // OTG0_OTG_DOUBLE_BUFFER_CONTROL (abs 0x501c)

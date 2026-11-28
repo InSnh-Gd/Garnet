@@ -47,6 +47,8 @@ constexpr uint32_t kDetCurShift         = 8u;          // bits [12:8]
 constexpr uint32_t kDetCurMask          = 0x00001F00u;
 constexpr uint32_t kCompbufIntEnable    = 0x00010000u;
 constexpr uint32_t kCompbufCfgErrMask   = 0x80000000u; // DCHUBBUB_COMPBUF_CTRL.CONFIG_ERROR [31]
+constexpr uint32_t kCompbufRsvSpaceMask = 0x00000FFFu; // COMPBUF_RESERVED_SPACE_64B [11:0]
+constexpr uint32_t kCompbufRsvSpaceDcn401 = 256u;      // dcn401_init_crb: 8192B pixel chunk / 32
 constexpr uint32_t kTimeoutPstateStallMask = 0x07FFFFFFu; // DCHUBBUB_TIMEOUT_PSTATE_STALL_THRESHOLD [26:0]
 constexpr uint32_t kCtrlStatusRobOverflowClearBit = 0x00000008u; // W1C bit 3; never set during RMW
 constexpr uint32_t kCtrlStatusHwDebugShift = 4u;                 // DCHUBBUB_HW_DEBUG [29:4]
@@ -369,6 +371,29 @@ inline bool program_hubbub_arbiter(const Hw &hw, uint32_t pstateStallThreshold,
 	    (afterStatus & kCtrlStatusHwDebugSdpifRateLimitBit) !=
 	        (nextStatus & kCtrlStatusHwDebugSdpifRateLimitBit)) return false;
 	return true;
+}
+
+// Linux dcn401_init_crb: reserve 256 x 64B (pixel_chunk_size / 32) in COMPBUF_RESERVED_SPACE[11:0].
+inline bool program_compbuf_reserved_space(const Hw &hw,
+                                           uint32_t reserved64B = kCompbufRsvSpaceDcn401) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || reserved64B == 0u || reserved64B > kCompbufRsvSpaceMask) {
+		return false;
+	}
+	const uint32_t old = hw.rdSeg2(hw.cookie, kSeg2CompbufRsvSpace);
+	if (old == UINT32_MAX) return false;
+	const uint32_t next = (old & ~kCompbufRsvSpaceMask) | reserved64B;
+	return hw.wrSeg2(hw.cookie, kSeg2CompbufRsvSpace, next) &&
+	       hw.rdSeg2(hw.cookie, kSeg2CompbufRsvSpace) == next;
+}
+
+// Linux hubbub32_force_wm_propagate_to_pipes: re-write DATA_URGENCY_WATERMARK_A after enabling a
+// newly clocked HUBP pipe so DCHUBBUB propagates watermarks to that pipe.
+inline bool force_wm_propagate_to_pipes(const Hw &hw) {
+	if (!hw.rdSeg2 || !hw.wrSeg2) return false;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, kSeg2WmUrgA);
+	if (cur == UINT32_MAX) return false;
+	return hw.wrSeg2(hw.cookie, kSeg2WmUrgA, cur) &&
+	       hw.rdSeg2(hw.cookie, kSeg2WmUrgA) == cur;
 }
 
 struct HubpTtuTiming {

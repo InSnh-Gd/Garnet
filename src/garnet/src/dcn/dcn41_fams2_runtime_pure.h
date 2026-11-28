@@ -33,6 +33,7 @@ constexpr uint32_t kSeg1DtbclkPCntl         = 0x0068u; // DTBCLK_P_CNTL
 constexpr uint32_t kSeg1DccgGateDisable5    = 0x0069u; // DCCG_GATE_DISABLE_CNTL5
 constexpr uint32_t kSeg1DppClk0DtoParam     = 0x0099u; // DPPCLK0_DTO_PARAM (stride 1)
 constexpr uint32_t kSeg1DppClkCtrl          = 0x00a8u; // DPPCLK_CTRL
+constexpr uint32_t kSeg1DccgGateDisable6    = 0x00a9u; // DCCG_GATE_DISABLE_CNTL6 (abs 0x0169)
 constexpr uint32_t kDppClkDtoUnit           = 0x00ff00ffu;
 constexpr uint32_t kOtgPixRateDpDtoBits     = 0x00001010u; // DP_DTO_ENABLE[4] | PIPE_DTO_SRC_SEL[12]
 
@@ -68,6 +69,9 @@ constexpr uint32_t kOtgMasterLockSelShift     = 25u;         // OTG_MASTER_UPDAT
 constexpr uint32_t kOtgMasterLockSelMask      = 0x0e000000u;
 constexpr uint32_t kOtgUpdateLockStatusMask   = (1u << 8);   // OTG_MASTER_UPDATE_LOCK.UPDATE_LOCK_STATUS[8]
 constexpr uint32_t kOtgDcRegUpdatePendingMask = (1u << 4);   // OTG_PIPE_UPDATE_STATUS.OTG_DC_REG_UPDATE_PENDING[4]
+constexpr uint32_t kOtgStatusVActiveMask      = (1u << 1);   // OTG_STATUS.OTG_V_ACTIVE_DISP[1]
+constexpr uint32_t kOtgVStartupMask           = 0x000003ffu; // OTG_VSTARTUP_PARAM.VSTARTUP_START[9:0]
+constexpr uint32_t kOtgVUpdateWidthMask       = 0x000003ffu; // OTG_VUPDATE_PARAM.VUPDATE_WIDTH[25:16]
 constexpr uint32_t kOtgPstateKeepoutMask      = 0x00007fffu; // OTG_PSTATE_REGISTER.OTG_PSTATE_KEEPOUT_START[14:0]
 
 // DMU seg3 (BASE_IDX 3, default 0x9000) MPC offsets inside dcn41_allow_ranges.h [0x9000..0x91ef], [0x92b2..0x935c].
@@ -125,6 +129,9 @@ constexpr uint32_t kHubpClkEnableBit         = 0x00000001u;
 constexpr uint32_t kHubpNoOutstandingReqMask = (1u << 1);
 constexpr uint32_t kHubpInBlankMask          = (1u << 3);
 constexpr uint32_t kHubpVreadyAtOrAfterBit   = (1u << 8); // HUBP_VREADY_AT_OR_AFTER_VSYNC
+constexpr uint32_t kHubpSoftResetBit         = (1u << 2);
+constexpr uint32_t kHubpTimeoutClearBit      = (1u << 26);
+constexpr uint32_t kHubpUnderflowClearBit    = (1u << 31);
 constexpr uint32_t kHubpUnboundedReqMask     = (1u << 10);
 constexpr uint32_t kHubpTtuDisableMask       = (1u << 12);
 constexpr uint32_t kHubpDebugDbMissionMode   = (1u << 8); // HUBPREQ_DEBUG_DB mission mode
@@ -486,10 +493,17 @@ inline bool enable_phantom_dpp_clock(const rdna4det::Hw &hw, uint32_t phantomPip
 	if (!hw.rdSeg1 || !hw.wrSeg1 || !hw.rdSeg2 || !hw.wrSeg2 || phantomPipe >= rdna4det::kNumPipes) {
 		return false;
 	}
+	const uint32_t gate6 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable6);
 	const uint32_t dppCtrl = hw.rdSeg1(hw.cookie, kSeg1DppClkCtrl);
 	const uint32_t dppTopReg = kSeg2DppTop0Control + phantomPipe * kSeg2DppStride;
 	const uint32_t dppTop = hw.rdSeg2(hw.cookie, dppTopReg);
-	if (dppCtrl == UINT32_MAX || dppTop == UINT32_MAX) return false;
+	if (gate6 == UINT32_MAX || dppCtrl == UINT32_MAX || dppTop == UINT32_MAX) return false;
+	// Ensure DPPCLK<p>_ROOT_GATE_DISABLE=1 (dccg35_set_dppclk_rcg); leave UEFI-set bits intact on disarm.
+	const uint32_t rootGateBit = 1u << phantomPipe;
+	if ((gate6 & rootGateBit) == 0u) {
+		if (!hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable6, gate6 | rootGateBit)) return false;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
 	return hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + phantomPipe, kDppClkDtoUnit) &&
 	       hw.wrSeg1(hw.cookie, kSeg1DppClkCtrl, dppCtrl | (1u << (3u * phantomPipe))) &&
 	       hw.wrSeg2(hw.cookie, dppTopReg, dppTop | kDppClockEnableBit);
@@ -665,24 +679,63 @@ inline bool program_hubp_rq_dlg(const rdna4det::Hw &hw, uint32_t pipe, uint32_t 
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
 }
 
-// Atomically update active main-pipe DML2.1 RQ/DLG/TTU and OTG_PSTATE_KEEPOUT under
-// OTG_MASTER_UPDATE_LOCK (Linux optc3_lock -> hubp401_setup/interdependent -> optc1_unlock),
+inline bool compute_vready_at_or_after_vsync(uint32_t vStartup, uint32_t vUpdOff,
+                                             uint32_t vUpdW, uint32_t vReady,
+                                             uint32_t hTotal, uint32_t vBlankEnd) {
+	if (hTotal == 0u) return false;
+	const uint32_t linesDelta = (vReady + vUpdW + vUpdOff) / hTotal;
+	return (vStartup <= linesDelta) || ((vStartup - linesDelta) <= vBlankEnd);
+}
+
+// Atomically update active main-pipe DML2.1 global sync (OTG VSTARTUP/VUPDATE/VREADY/PSTATE,
+// VTG FP2/VCOUNT_INIT during VACTIVE, HUBP_VREADY_AT_OR_AFTER_VSYNC) and RQ/DLG/TTU under
+// OTG_MASTER_UPDATE_LOCK (Linux optc3_lock -> dcn401_program_tg -> hubp401_setup -> optc1_unlock),
 // then wait for OTG_DC_REG_UPDATE_PENDING==0 so hardware latches before SubVP/FAMS2 arming.
-// Leaves OTG_VSTARTUP/VUPDATE/VREADY and VTG untouched on the live pipe.
 inline bool program_main_hubp_locked(const rdna4det::Hw &hw, uint32_t mainPipe,
+                                     const PrimaryModeInput &mode,
+                                     const rdna4dml::GlobalSync &gs,
                                      const rdna4dml::PipeHubpRegs &r,
-                                     const rdna4det::HubpTtuTiming &ttu,
-                                     uint32_t pstateKeepoutStartLines) {
+                                     const rdna4det::HubpTtuTiming &ttu) {
 	if (!hw.rdSeg2 || !hw.wrSeg2 || mainPipe >= rdna4det::kNumPipes || !r.valid) return false;
-	const uint32_t mh = mainPipe * rdna4det::kSeg2HubpStride;
-	const uint32_t ob = mainPipe * rdna4modeset::kSeg2OtgStride;
-	const uint32_t mainRet = hw.rdSeg2(hw.cookie, kSeg2HubpRet0Control + mh);
-	const uint32_t global2 = hw.rdSeg2(hw.cookie, kSeg2Otg0GlobalCtrl2 + ob);
-	const bool writePstate = pstateKeepoutStartLines > 0u && pstateKeepoutStartLines <= kOtgPstateKeepoutMask;
-	const uint32_t pstateCur = writePstate ? hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob) : 0u;
-	if (mainRet == UINT32_MAX || global2 == UINT32_MAX || (writePstate && pstateCur == UINT32_MAX)) {
+	if (mode.hTotal == 0u || mode.vActive == 0u || mode.vActive >= mode.vTotal ||
+	    mode.vFront >= (mode.vTotal - mode.vActive)) {
 		return false;
 	}
+	const uint32_t vBlankStart = mode.vTotal - mode.vFront;
+	const uint32_t vBlankEnd = vBlankStart - mode.vActive;
+	if (vBlankStart > 0x7fffu || vBlankEnd == 0u) return false;
+	if (gs.vstartupLines == 0u || gs.vstartupLines > kOtgVStartupMask ||
+	    gs.vupdateOffsetPixels > 0xffffu || gs.vupdateWidthPixels == 0u ||
+	    gs.vupdateWidthPixels > kOtgVUpdateWidthMask || gs.vreadyOffsetPixels > 0xffffu ||
+	    gs.pstateKeepoutStartLines > kOtgPstateKeepoutMask) {
+		return false;
+	}
+	const uint32_t fp2 = (gs.vstartupLines > vBlankEnd + 1u) ? (gs.vstartupLines - (vBlankEnd + 1u)) : 0u;
+	if (fp2 > 0x7fffu) return false;
+	const uint32_t vUpdate = gs.vupdateOffsetPixels | (gs.vupdateWidthPixels << 16);
+	const bool vreadyAtOrAfterVsync = compute_vready_at_or_after_vsync(
+		gs.vstartupLines, gs.vupdateOffsetPixels, gs.vupdateWidthPixels,
+		gs.vreadyOffsetPixels, mode.hTotal, vBlankEnd);
+
+	const uint32_t mh = mainPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t ob = mainPipe * rdna4modeset::kSeg2OtgStride;
+	const uint32_t mainHubpReg = DCN41_HUBP_DCHUBP_CNTL(mainPipe);
+	const uint32_t vtgReg = rdna4modeset::kSeg2Vtg0Control + mainPipe;
+	const uint32_t mainRet = hw.rdSeg2(hw.cookie, kSeg2HubpRet0Control + mh);
+	const uint32_t mainHubpCntl = hw.rdSeg2(hw.cookie, mainHubpReg);
+	const uint32_t vtgCur = hw.rdSeg2(hw.cookie, vtgReg);
+	const uint32_t global2 = hw.rdSeg2(hw.cookie, kSeg2Otg0GlobalCtrl2 + ob);
+	const bool writePstate = gs.pstateKeepoutStartLines > 0u;
+	const uint32_t pstateCur = writePstate ? hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob) : 0u;
+	if (mainRet == UINT32_MAX || mainHubpCntl == UINT32_MAX || vtgCur == UINT32_MAX ||
+	    global2 == UINT32_MAX || (writePstate && pstateCur == UINT32_MAX)) {
+		return false;
+	}
+	const uint32_t nextVtg = (vtgCur & (1u << 31)) | ((vBlankStart & 0x7fffu) << 16) | (fp2 & 0x7fffu);
+	const uint32_t hubpPreserveMask =
+		~(kHubpVreadyAtOrAfterBit | kHubpSoftResetBit | kHubpTimeoutClearBit | kHubpUnderflowClearBit);
+	const uint32_t nextHubpCntl =
+		(mainHubpCntl & hubpPreserveMask) | (vreadyAtOrAfterVsync ? kHubpVreadyAtOrAfterBit : 0u);
 
 	const uint32_t nextGlobal2 =
 		(global2 & ~kOtgMasterLockSelMask) | ((mainPipe << kOtgMasterLockSelShift) & kOtgMasterLockSelMask);
@@ -692,12 +745,24 @@ inline bool program_main_hubp_locked(const rdna4det::Hw &hw, uint32_t mainPipe,
 	bool ok = poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0MasterLock + ob,
 	                         kOtgUpdateLockStatusMask, true, kOtgLockPollIters);
 	if (ok) {
-		ok = program_hubp_rq_dlg(hw, mainPipe, mainRet, r) &&
-		     rdna4det::program_hubp_ttu(hw, mainPipe, ttu);
+		ok = hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VStartup + ob, gs.vstartupLines) &&
+		     hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VUpdate + ob, vUpdate) &&
+		     hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VReady + ob, gs.vreadyOffsetPixels);
 		if (ok && writePstate) {
 			const uint32_t nextPstate =
-				(pstateCur & ~kOtgPstateKeepoutMask) | (pstateKeepoutStartLines & kOtgPstateKeepoutMask);
+				(pstateCur & ~kOtgPstateKeepoutMask) | (gs.pstateKeepoutStartLines & kOtgPstateKeepoutMask);
 			ok = hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob, nextPstate);
+		}
+		if (ok && nextVtg != vtgCur) {
+			// VTG_CONTROL is not double-buffered: wait for VACTIVE before updating FP2/VCOUNT_INIT.
+			ok = poll_seg2_bits(hw, rdna4modeset::kSeg2Otg0Status + ob,
+			                    kOtgStatusVActiveMask, true, kOtgUpdatePendingIters) &&
+			     hw.wrSeg2(hw.cookie, vtgReg, nextVtg);
+		}
+		if (ok) {
+			ok = hw.wrSeg2(hw.cookie, mainHubpReg, nextHubpCntl) &&
+			     program_hubp_rq_dlg(hw, mainPipe, mainRet, r) &&
+			     rdna4det::program_hubp_ttu(hw, mainPipe, ttu);
 		}
 	}
 	const bool unlocked = hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0MasterLock + ob, 0u);
@@ -856,9 +921,8 @@ inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint3
 	                               ? (gs.pstateKeepoutStartLines & 0x7fffu)
 	                               : ((vStartup > 2u) ? (vStartup - 2u) : 1u);
 	const uint32_t fp2 = (vStartup > vBlankEnd + 1u) ? (vStartup - (vBlankEnd + 1u)) : 0u;
-	const uint32_t pixelWidth = vReady + vUpdW + vUpdOff;
-	const uint32_t linesDelta = pixelWidth / mode.hTotal;
-	const bool vreadyAtOrAfterVsync = (vStartup <= linesDelta) || ((vStartup - linesDelta) <= vBlankEnd);
+	const bool vreadyAtOrAfterVsync = compute_vready_at_or_after_vsync(
+		vStartup, vUpdOff, vUpdW, vReady, mode.hTotal, vBlankEnd);
 
 	// 1. Validate live main HUBP surface, enable phantom DPPCLK, blank+drain phantom HUBP,
 	//    enable HUBP_CLK_CNTL, copy main surface state, and program DML2.1 RQ/DLG/TTU-global.
@@ -1342,12 +1406,13 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		return res;
 	}
 	rdna4det::HubbubWatermarks wm {};
-	if (!convert_watermarks(plan.solved, wm) ||
+	if (!rdna4det::program_compbuf_reserved_space(ops.hw) ||
+	    !convert_watermarks(plan.solved, wm) ||
 	    !rdna4det::program_hubbub_watermarks(ops.hw, wm, /*safeToLower=*/true) ||
 	    !rdna4det::program_hubbub_arbiter(ops.hw, plan.solved.pstateStallThreshold,
 	                                      plan.solved.allowSdpifRateLimitWhenCstateReq) ||
-	    !program_main_hubp_locked(ops.hw, ctx.mainPipe, stream.mainHubpRegs[0], stream.lumaTtu[0],
-	                              stream.globalSync.pstateKeepoutStartLines)) {
+	    !program_main_hubp_locked(ops.hw, ctx.mainPipe, ctx.mode, stream.globalSync,
+	                              stream.mainHubpRegs[0], stream.lumaTtu[0])) {
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;
 	}
@@ -1374,7 +1439,8 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		state.phantomPipe = phantomPipe;
 		if (!program_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, ctx.mode, plan.solved,
 		                         plan.input.soc.references.dpRefKHz, plan.cursorMallBytes,
-		                         &cursorMallUsed)) {
+		                         &cursorMallUsed) ||
+		    !rdna4det::force_wm_propagate_to_pipes(ops.hw)) {
 			disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
 			state.mallTouched = false;
 			state.phantomPipe = kNoPipe;
