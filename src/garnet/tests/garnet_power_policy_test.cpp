@@ -41,6 +41,9 @@ int main() {
 	expect(idle_clamp_enabled(true, 2u), "garnet-idle-clamp nonzero opts into Low clamp");
 	expect(fams2_enabled(false, 0u), "garnet-fams2 absent allows a verified DAL path");
 	expect(!fams2_enabled(true, 0u), "garnet-fams2=0 disallows FAMS2");
+	expect(mall_enabled(false, 0u), "garnet-mall absent allows SubVP MALL on verified DAL path");
+	expect(mall_enabled(true, 1u), "garnet-mall=1 allows SubVP MALL");
+	expect(!mall_enabled(true, 0u), "garnet-mall=0 disallows SubVP MALL");
 
 	expect(idle_dpm_enabled(false, 0u), "garnet-idle-dpm absent defaults ON");
 	expect(idle_dpm_enabled(true, 1u), "garnet-idle-dpm=1 enables idle governor");

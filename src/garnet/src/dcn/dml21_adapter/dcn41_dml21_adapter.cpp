@@ -129,8 +129,13 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 	memcpy(result.fams2Global, &programming.fams2_global_config, sizeof(result.fams2Global));
 	for (uint32_t index = 0; index < result.watermarkCount; ++index) {
 		const auto &registers = global.wm_regs[index];
-		result.watermarks[index] = {registers.urgent, registers.sr_enter, registers.sr_exit,
-		                            registers.uclk_pstate, registers.fclk_pstate};
+		result.watermarks[index] = {
+			registers.urgent, registers.sr_enter, registers.sr_exit,
+			registers.uclk_pstate, registers.fclk_pstate,
+			registers.temp_read_or_ppt, registers.usr,
+			registers.refcyc_per_trip_to_mem, registers.refcyc_per_meta_trip_to_mem,
+			registers.frac_urg_bw_nom, registers.frac_urg_bw_flip, registers.frac_urg_bw_mall,
+		};
 	}
 	for (uint32_t index = 0; index < count; ++index) {
 		const auto &plane = programming.plane_programming[index];
@@ -143,6 +148,13 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 		output.surfaceMallBytes = plane.surface_size_mall_bytes;
 		output.svpMallBytes = plane.svp_size_mall_bytes;
 		output.phantom = plane.phantom_plane.valid;
+		output.globalSync = {
+			stream.global_sync.dcn4x.vstartup_lines,
+			stream.global_sync.dcn4x.vupdate_offset_pixels,
+			stream.global_sync.dcn4x.vupdate_vupdate_width_pixels,
+			stream.global_sync.dcn4x.vready_offset_pixels,
+			stream.global_sync.dcn4x.pstate_keepout_start_lines,
+		};
 		if (output.phantom != stream.phantom_stream.enabled) return false;
 		if (output.phantom) {
 			const auto &timing = stream.phantom_stream.descriptor.timing;
@@ -151,10 +163,21 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 			output.phantomVertical = {static_cast<uint32_t>(timing.v_active),
 			                          static_cast<uint32_t>(timing.v_total),
 			                          static_cast<uint32_t>(timing.v_front_porch)};
+			output.phantomGlobalSync = {
+				stream.phantom_stream.global_sync.dcn4x.vstartup_lines,
+				stream.phantom_stream.global_sync.dcn4x.vupdate_offset_pixels,
+				stream.phantom_stream.global_sync.dcn4x.vupdate_vupdate_width_pixels,
+				stream.phantom_stream.global_sync.dcn4x.vready_offset_pixels,
+				stream.phantom_stream.global_sync.dcn4x.pstate_keepout_start_lines,
+			};
 		}
 		for (uint32_t pipe = 0; pipe < output.dppCount; ++pipe) {
 			if (!plane.pipe_regs[pipe]) return false;
 			output.detSegments[pipe] = plane.pipe_regs[pipe]->det_size;
+			const auto &mainTtu = plane.pipe_regs[pipe]->ttu_regs;
+			output.lumaTtu[pipe] = {mainTtu.qos_level_low_wm, mainTtu.qos_level_high_wm,
+			                        mainTtu.refcyc_per_req_delivery_l, mainTtu.qos_level_fixed_l,
+			                        mainTtu.qos_ramp_disable_l != 0u, mainTtu.refcyc_per_req_delivery_pre_l};
 			if (output.phantom) {
 				const auto *phantom = plane.phantom_plane.pipe_regs[pipe];
 				if (!phantom) return false;

@@ -12,6 +12,7 @@
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
+#include "dcn/dcn41_fams2_runtime.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dp_edid_aux.h"
@@ -114,6 +115,16 @@ private:
 	                            uint32_t vActive, uint32_t vTotal,
 	                            uint64_t pixelClockHz, bool dscEnabled);
 	void optimizeDet0AndUclkLocked(GarnetDriver *driver);
+	rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const;
+	uint32_t currentDet0BytesLocked() const;
+	void resetFams2AfterWakeLocked();
+	void disarmFams2Locked(GarnetDriver *driver, const rdna4det::Hw *existingHw,
+	                       rdna4fams2rt::DisarmReason reason, bool pinUclk);
+	void disarmFams2ForSystemTransitionLocked();
+	void configureDmlFams2AndDetLocked(GarnetDriver *driver, const rdna4det::Hw &detHw,
+	                                   const rdna4edidmodes::DetailedTiming *overrideTiming,
+	                                   bool dscEnabled);
+	void checkSubvpCursorEligibility(GarnetDriver *driver, bool visible, uint32_t w, uint32_t h);
 	uint64_t acquireUclkWatchLeaseLocked(GarnetDriver *driver);
 	bool pinUclkForModesetLocked(GarnetDriver *driver, bool systemWake = false);
 	void scheduleUclkWatchdogLocked();
@@ -172,7 +183,12 @@ private:
 	bool fDpmsSavedCursorVisible { false };
 	bool fDet0Allowed { true };
 	bool fUclkForcePin { false };
+	bool fFams2Allowed { true };
+	bool fMallAllowed { true };
 	bool fDet0Expanded { false };
+	uint64_t fModeGeneration { 0u };
+	rdna4fams2rt::RuntimeState fFams2State {};
+	volatile uint32_t fSubvpActive { 0u };
 	enum class UclkFloor { Unmanaged, Pinned, MayBeLowered };
 	UclkFloor fUclkFloor { UclkFloor::Unmanaged };
 	bool fUclkUnpinTripped { false };

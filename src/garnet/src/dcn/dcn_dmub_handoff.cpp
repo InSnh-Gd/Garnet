@@ -8,7 +8,9 @@
 //  scanout raster undisturbed, pins the allocated VRAM arena, and logs DMCUB diagnostic registers.
 //
 #include "dcn_internal.hpp"
+#include "amd/amdgpu_smu.h"
 #include "dcn41_dmub_boot_pure.h"
+#include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
 
 namespace rdna4dcn {
@@ -21,6 +23,7 @@ struct DalDmubState {
 	volatile uint32_t faulted { 0 };
 	volatile uint32_t suspended { 0 };
 	volatile uint32_t fams2Ver { 0 };
+	volatile uint32_t fams2Armed { 0 };
 	amdgpu::DeviceContext *dev { nullptr };
 	uint64_t arenaVramOff { 0 };
 	uint32_t arenaBytes { 0 };
@@ -95,6 +98,7 @@ void log_dmcub_fault_regs(const char *reason) {
 void latch_fault_locked(const char *reason) {
 	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gDalDmub.fams2Armed, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.faulted, 1u, __ATOMIC_RELEASE);
 	zero_ring_locked();
 	log_dmcub_fault_regs(reason);
@@ -363,16 +367,53 @@ void handoffDalDmub(GarnetDriver *owner) {
 }
 
 void dmubHandoffSuspend() {
-	// One-way deactivation across S3 sleep / shutdown / restart: block new CW4 submits
-	// immediately and drain any in-flight CW4 submit under gDalDmub.lock before SMU sleep
-	// or sleep ACK. On S3 resume IFWI/VBIOS re-POST resets DMCUB back to REGION4; keeping
-	// active=0 prevents stale CW4 writes while leaving faulted unchanged so VBIOS wake works.
+	// One-way deactivation across S3 sleep / shutdown / restart:
+	//   1. If FAMS2 is armed, re-pin UCLK to top DPM BEFORE taking gDalDmub.lock (no lock nesting).
+	//   2. Under gDalDmub.lock, submit FAMS2 disable on live CW4 ring, then block new CW4 submits
+	//      and zero the ring before SMU sleep or sleep ACK.
+	// On S3 resume IFWI/VBIOS re-POST resets DMCUB back to REGION4; keeping active=0 prevents
+	// stale CW4 writes while leaving faulted unchanged so VBIOS wake works.
+	dcn_dal_clear_clock_snapshot();
+	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
+	if (!lock) {
+		__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDalDmub.fams2Armed, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	amdgpu::DeviceContext *pinDev = nullptr;
+	IOLockLock(lock);
+	if (__atomic_load_n(&gDalDmub.active, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&gDalDmub.fams2Armed, __ATOMIC_ACQUIRE) != 0u &&
+	    gDalDmub.dev && gDalDmub.dev->smuOnline) {
+		pinDev = gDalDmub.dev;
+	}
+	IOLockUnlock(lock);
+	if (pinDev) {
+		amdgpu::SmuSeq smu;
+		if (smu.held && pinDev->smuOnline && !pinDev->graphicsPowerQuarantined()) {
+			(void)amdgpu::smu_pin_uclk_top(*pinDev);
+		}
+	}
+	IOLockLock(lock);
+	if (__atomic_load_n(&gDalDmub.active, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&gDalDmub.fams2Armed, __ATOMIC_ACQUIRE) != 0u &&
+	    gDalDmub.dev && gDalDmub.dev->bar0 && gDalDmub.dev->rmmio) {
+		const struct dcn41_dmub_cmd disable = rdna4fams2::build_disable_config();
+		gDcn.tag = "dmubdis";
+		if (dcn41_dmub_ring_submit_batch(&gDalDmub.ring, &disable, 1u) == DCN41_OK) {
+			(void)dcn41_dmub_ring_wait_idle(&gDalDmub.ring, 50000u);
+		}
+	}
 	__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
-	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
-	if (!lock) return;
-	IOLockLock(lock);
+	__atomic_store_n(&gDalDmub.fams2Armed, 0u, __ATOMIC_RELEASE);
 	zero_ring_locked();
 	gDalDmub.dev = nullptr;
 	IOLockUnlock(lock);
@@ -380,6 +421,10 @@ void dmubHandoffSuspend() {
 
 void dmubHandoffShutdown() {
 	dmubHandoffSuspend();
+}
+
+void dcn_dal_dmub_note_fams2_armed(bool armed) {
+	__atomic_store_n(&gDalDmub.fams2Armed, armed ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
 bool dcn_dal_dmub_active() {

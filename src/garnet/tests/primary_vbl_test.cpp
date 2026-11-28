@@ -1,6 +1,7 @@
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
+#include "dcn/dcn41_fams2_runtime_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/rdna4_sleep_pure.h"
@@ -102,7 +103,12 @@ struct BringupContext {
 	bool gfxOffSleepObserved = true;
 	uint32_t smuVersion = 0x660001;
 };
-struct SmuSeq { bool held = true; };
+static bool gSmuSeqHeld = false;
+struct SmuSeq {
+	bool held = true;
+	SmuSeq() { gSmuSeqHeld = true; }
+	~SmuSeq() { gSmuSeqHeld = false; }
+};
 enum class GfxOffPowerEvent { WillSleep, WillNotSleep, WillPowerOn, HasPoweredOn, Shutdown };
 static IOReturn gfx_off_power_event(DeviceContext &, SMUContext &smu, GfxOffPowerEvent event) {
 	if (event == GfxOffPowerEvent::WillSleep || event == GfxOffPowerEvent::Shutdown) {
@@ -172,8 +178,9 @@ struct GarnetDisplayNub {
 	static void drainSystemTransitions() { ++secondaryDrainCalls; }
 };
 struct FakeOptc {
-	uint32_t value = 0, elapsedUs = 0;
+	uint32_t value = 0, elapsedUs = 0, lastOffset = 0;
 	unsigned reads = 0, maps = 0;
+	bool underflowDuringDwell = false;
 	void (*beforeFirstRead)() = nullptr;
 };
 struct MmioAccess { FakeOptc *optc; };
@@ -183,18 +190,25 @@ static bool acquire_mmio(FakeOptc *optc, GarnetDriver *, MmioAccess *mmio) {
 	return true;
 }
 static void release_mmio(MmioAccess &) {}
-static uint32_t cursor_rd_seg2(void *cookie, uint32_t) {
+static uint32_t cursor_rd_seg2(void *cookie, uint32_t off) {
 	auto &optc = *static_cast<MmioAccess *>(cookie)->optc;
+	optc.lastOffset = off;
 	if (!optc.reads && optc.beforeFirstRead) optc.beforeFirstRead();
 	++optc.reads;
 	return optc.value;
 }
-static bool cursor_wr_seg2(void *cookie, uint32_t, uint32_t value) {
-	static_cast<MmioAccess *>(cookie)->optc->value = value;
+static bool cursor_wr_seg2(void *cookie, uint32_t off, uint32_t value) {
+	auto &optc = *static_cast<MmioAccess *>(cookie)->optc;
+	optc.lastOffset = off;
+	optc.value = value;
 	return true;
 }
 static uint32_t mmio_rd_seg(MmioAccess *, uint32_t, uint32_t) { return 0u; }
-static void aux_delay_us(void *cookie, uint32_t us) { static_cast<MmioAccess *>(cookie)->optc->elapsedUs += us; }
+static void aux_delay_us(void *cookie, uint32_t us) {
+	auto &optc = *static_cast<MmioAccess *>(cookie)->optc;
+	optc.elapsedUs += us;
+	if (optc.underflowDuringDwell) optc.value |= rdna4det::kOptcUnderflowMask;
+}
 static void ddcpad_sleep_ms(void *, uint32_t) {}
 struct AMDGarnetPrimaryFramebuffer : OSObject {
 	IOLock lock;
@@ -244,6 +258,38 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	thread_call_t fUclkWatchdog = nullptr;
 	uintptr_t fUclkWatchGeneration = 0;
 	uint8_t fUclkRecoveryAttempts = 0;
+	rdna4pwr::Fams2ModeProof mockFams2Proof {};
+	uint32_t mockDet0Bytes = rdna4pwr::kDet0ExpandedBytes;
+	unsigned fams2DisarmCalls = 0u;
+	unsigned fams2WakeResetCalls = 0u;
+	unsigned fams2SystemTransitionDisarms = 0u;
+	rdna4fams2rt::DisarmReason lastDisarmReason = rdna4fams2rt::DisarmReason::Modeset;
+	bool lastDisarmSmuWasFree = false;
+	bool lastDisarmDriverPinned = false;
+	rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const {
+		auto p = mockFams2Proof;
+		if (fUclkUnpinTripped) p.underflowLatched = true;
+		return p;
+	}
+	uint32_t currentDet0BytesLocked() const { return mockDet0Bytes; }
+	void resetFams2AfterWakeLocked() {
+		++fams2WakeResetCalls;
+		mockFams2Proof.configCompleted = false;
+		mockFams2Proof.mallProgrammed = false;
+	}
+	void disarmFams2Locked(GarnetDriver *driver, const rdna4det::Hw *,
+	                       rdna4fams2rt::DisarmReason reason, bool) {
+		++fams2DisarmCalls;
+		lastDisarmReason = reason;
+		lastDisarmSmuWasFree = !amdgpu::gSmuSeqHeld;
+		lastDisarmDriverPinned = driver && driver->dev.pinned;
+		mockFams2Proof.configCompleted = false;
+		mockFams2Proof.mallProgrammed = false;
+		if (reason == rdna4fams2rt::DisarmReason::Underflow) mockFams2Proof.underflowLatched = true;
+	}
+	void disarmFams2ForSystemTransitionLocked() {
+		++fams2SystemTransitionDisarms;
+	}
 	uint64_t getRegistryEntryID() const { return 22; }
 	void updateUclkPolicyLocked(GarnetDriver *, const rdna4det::Hw &, uint32_t, uint32_t, uint32_t, uint32_t,
 	                            uint64_t, bool);
@@ -630,10 +676,87 @@ static void staleSystemWakeDispatch() {
 	garnet_primary_fb_resume_system_transitions();
 }
 
+void fams2DscUnlockAndUnderflowCircuitBreaker() {
+	struct ShortVblankDscCase {
+		uint32_t otg;
+		uint32_t hActive, hTotal, vActive, vTotal;
+		uint64_t pixelClockHz;
+	};
+	const ShortVblankDscCase cases[] = {
+		{ 0u, 2560u, 2720u, 1440u, 1525u, 995500000ULL },
+		{ 1u, 3440u, 3600u, 1440u, 1495u, 941850000ULL },
+		{ 2u, 3840u, 4000u, 2160u, 2222u, 1279872000ULL },
+	};
+
+	for (const auto &tc : cases) {
+		GarnetDriver driver;
+		fakeDriver = &driver;
+		AMDGarnetPrimaryFramebuffer fb;
+		fb.fActiveOutput.otg = tc.otg;
+		MmioAccess mmio{&fb.optc};
+		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		const uint32_t expectedOptcOff = rdna4det::kSeg2Optc0Global + tc.otg * rdna4det::kSeg2OdmStride;
+
+		// Without valid Fams2ModeProof, short-VBLANK DSC modes keep UCLK pinned.
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(fb.fDpmsLock);
+		expect(driver.dev.pinned && driver.dev.unpins == 0u,
+		       "short-VBLANK DSC mode stays pinned without valid FAMS2 proof");
+
+		// With valid generation-bound Fams2ModeProof, short-VBLANK DSC unlocks UCLK and arms active OTG watchdog.
+		fb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 5u, 5u, false};
+		fb.mockDet0Bytes = 10u * 65536u;
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(fb.fDpmsLock);
+		expect(!driver.dev.pinned && driver.dev.unpins == 1u && fakeCall.pending &&
+		       fb.fams2DisarmCalls == 0u && fb.optc.lastOffset == expectedOptcOff,
+		       "valid FAMS2 proof unlocks UCLK on short-VBLANK DSC mode and probes active OTG OPTC");
+
+		// Late active-OTG underflow re-pins UCLK first, releases SmuSeq, then disarms FAMS2 and latches sticky.
+		fb.optc.lastOffset = 0u;
+		fb.optc.value = rdna4det::kOptcUnderflowMask;
+		fireUclkWatchdog();
+		expect(driver.dev.pinned && fb.fUclkUnpinTripped && fb.fams2DisarmCalls == 1u &&
+		       fb.optc.lastOffset == expectedOptcOff &&
+		       fb.lastDisarmReason == rdna4fams2rt::DisarmReason::Underflow &&
+		       fb.lastDisarmSmuWasFree && fb.lastDisarmDriverPinned,
+		       "late active-OTG underflow pins UCLK before releasing SmuSeq and disarming FAMS2");
+
+		// Subsequent policy call stays pinned once underflow is latched.
+		fb.optc.value = 0u;
+		fb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 6u, 6u, false};
+		IOLockLock(fb.fDpmsLock);
+		fb.updateUclkPolicyLocked(&driver, hw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(fb.fDpmsLock);
+		expect(driver.dev.pinned && driver.dev.unpins == 1u,
+		       "latched active-OTG underflow blocks re-unpinning UCLK");
+
+		// Immediate 250ms trial underflow also pins UCLK, drops SmuSeq, and disarms FAMS2.
+		AMDGarnetPrimaryFramebuffer trialFb;
+		trialFb.fActiveOutput.otg = tc.otg;
+		trialFb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 9u, 9u, false};
+		trialFb.optc.underflowDuringDwell = true;
+		MmioAccess trialMmio{&trialFb.optc};
+		const rdna4det::Hw trialHw{&trialMmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(trialFb.fDpmsLock);
+		trialFb.updateUclkPolicyLocked(&driver, trialHw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(trialFb.fDpmsLock);
+		expect(driver.dev.pinned && trialFb.fUclkUnpinTripped && trialFb.fams2DisarmCalls == 1u &&
+		       trialFb.optc.lastOffset == expectedOptcOff &&
+		       trialFb.lastDisarmReason == rdna4fams2rt::DisarmReason::Underflow &&
+		       trialFb.lastDisarmSmuWasFree && trialFb.lastDisarmDriverPinned,
+		       "250ms trial underflow on active OTG pins UCLK before disarming FAMS2 outside SmuSeq");
+		fakeDriver = nullptr;
+	}
+}
+
 int main() {
 	wakeSleepAcknowledgement();
 	staleSystemWakeDispatch();
 	lateUclkUnderflow();
+	fams2DscUnlockAndUnderflowCircuitBreaker();
 	lostUclkObservation();
 	staleUclkWatchdog();
 	sleepingUclkPolicy();

@@ -18,6 +18,7 @@ struct rdna4n_scan_query;    // build 0.0.603: GarnetNativeABI.h
 struct rdna4n_scan_status;
 struct rdna4n_mode_result;   // build 0.0.605: GarnetNativeABI.h
 struct dcn41_dmub_cmd;
+namespace rdna4dal { struct ClockSnapshot; }
 namespace rdna4dp { struct Snapshot; struct Timing; struct Bandwidth; struct AuxReader; }
 
 namespace rdna4dcn {
@@ -105,6 +106,9 @@ void dmubHandoffShutdown();
 bool dcn_dal_dmub_active();
 bool dcn_dal_dmub_faulted();
 uint8_t dcn_dal_dmub_fams2_ver();
+void dcn_dal_dmub_note_fams2_armed(bool armed);
+bool dcn_dal_clock_snapshot(rdna4dal::ClockSnapshot *out);
+bool dcn_dal_refresh_clock_snapshot(GarnetDriver *owner, rdna4dal::ClockSnapshot *out);
 int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmds, uint32_t count,
                               uint32_t timeout_us, struct dcn41_dmub_cmd *reply_out = nullptr);
 

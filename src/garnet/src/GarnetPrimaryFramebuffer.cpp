@@ -840,6 +840,11 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 	hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write, aux_now_us, aux_delay_us };
 
 	++fUclkWatchGeneration;
+	const rdna4det::Hw detHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
+	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
+		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
+		disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
+	}
 
 	const rdna4modeset::ApplyResult r = rdna4modeset::applyMode(
 	    hw, fActiveOutput, fDpcdCaps, target, fMaxDispClkKhz, fMaxDppClkKhz,
@@ -850,7 +855,7 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		fActiveLinkRate = fDpcdCaps.curLinkBwSet;
 		fActiveDscOn = ((fDpcdCaps.curDscEnable & 1u) != 0u) ||
 		               (r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
-		const rdna4det::Hw detHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
+		configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
 		updateUclkPolicyLocked(driver, detHw,
 		                       target.width, static_cast<uint32_t>(target.hTotal()),
 		                       target.height, static_cast<uint32_t>(target.vTotal()),
@@ -1011,6 +1016,13 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 				fCursorNeedsProgram = true;
 			}
 			IOLockUnlock(fCursorLock);
+		}
+
+		if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
+			++fUclkWatchGeneration;
+			const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
+			                    (driver && pinUclkForModesetLocked(driver));
+			disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::DpmsOff, /*pinUclk=*/!pinned);
 		}
 
 		bool ok = false;
@@ -1242,25 +1254,36 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog(thread_call_param_t owner, thre
 		{
 			const UclkDisplayLease lease { driver, self->acquireUclkWatchLeaseLocked(driver) };
 			if (lease.token) {
-				amdgpu::SmuSeq smu;
-				auto *dev = awakeUclkDevice(driver, smu);
-				active = dev != nullptr;
-				const auto *bringup = driver->bringupContext();
-				if (smu.held && bringup && bringup->dev == driver->deviceContext() &&
-				    bringup->smu.sleepPending && !bringup->smu.wakeUnverified) active = true;
-				uint32_t optcReg = UINT32_MAX;
-				if (dev && !self->fUclkUnpinTripped) {
-					MmioAccess mmio {};
-					const bool mapped = acquire_mmio(self->fPci, driver, &mmio);
-					const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
-					self->fUclkUnpinTripped = !mapped || rdna4det::probe_optc0_underflow(hw, 0u, &optcReg);
-					release_mmio(mmio);
+				bool needFams2Disarm = false;
+				{
+					amdgpu::SmuSeq smu;
+					auto *dev = awakeUclkDevice(driver, smu);
+					active = dev != nullptr;
+					const auto *bringup = driver->bringupContext();
+					if (smu.held && bringup && bringup->dev == driver->deviceContext() &&
+					    bringup->smu.sleepPending && !bringup->smu.wakeUnverified) active = true;
+					uint32_t optcReg = UINT32_MAX;
+					const uint32_t activeOtg = self->fActiveOutput.found ? self->fActiveOutput.otg : rdna4det::kNumPipes;
+					if (dev && !self->fUclkUnpinTripped) {
+						MmioAccess mmio {};
+						const bool mapped = acquire_mmio(self->fPci, driver, &mmio);
+						const rdna4det::Hw hw { &mmio, cursor_rd_seg2, nullptr, nullptr };
+						self->fUclkUnpinTripped = !mapped || rdna4det::probe_optc_underflow(hw, activeOtg, 0u, &optcReg);
+						release_mmio(mmio);
+					}
+					if (dev && self->fUclkUnpinTripped) {
+						++self->fUclkRecoveryAttempts;
+						if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) self->fUclkFloor = UclkFloor::Pinned;
+						needFams2Disarm = (self->fUclkFloor == UclkFloor::Pinned ||
+						                   self->fUclkRecoveryAttempts >= kUclkRecoveryLimit);
+						RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC%u=0x%08x, attempt=%u, floor confirmed=%u)",
+						         activeOtg, optcReg, self->fUclkRecoveryAttempts,
+						         self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+					}
 				}
-				if (dev && self->fUclkUnpinTripped) {
-					++self->fUclkRecoveryAttempts;
-					if (amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess) self->fUclkFloor = UclkFloor::Pinned;
-					RDNA4LOG("primaryfb: UCLK watchdog tripped (OPTC0=0x%08x, attempt=%u, floor confirmed=%u)",
-					         optcReg, self->fUclkRecoveryAttempts, self->fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+				if (needFams2Disarm) {
+					self->disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Underflow,
+					                         /*pinUclk=*/false);
 				}
 			} else if (driver) {
 				rdna4peer::Snapshot snapshot {};
@@ -1293,58 +1316,168 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	const UclkDisplayLease lease { driver, acquireUclkWatchLeaseLocked(driver) };
 	if (!lease.token) return;
-	amdgpu::SmuSeq smu;
-	auto *smuDev = awakeUclkDevice(driver, smu);
-	if (!smuDev) return;
+	bool needFams2Disarm = false;
+	{
+		amdgpu::SmuSeq smu;
+		auto *smuDev = awakeUclkDevice(driver, smu);
+		if (!smuDev) return;
 
-	const uint32_t detBufUs =
-	    rdna4pwr::det0_buffer_us(rdna4pwr::kDet0ExpandedBytes, hActive, hTotal, pixelClockHz);
-	const uint32_t vbUs = rdna4pwr::vblank_us(vActive, vTotal, hTotal, pixelClockHz);
-	const bool safe = !fUclkUnpinTripped && fActiveOutput.found && fActiveOutput.otg == 0u &&
-	    rdna4pwr::uclk_unpin_safe_for_mode(fUclkForcePin, fDet0Expanded, dscEnabled, detBufUs, vbUs);
-	if (fUclkFloor != UclkFloor::Pinned) {
-		if (amdgpu::smu_pin_uclk_top(*smuDev) != kIOReturnSuccess) {
-			fUclkUnpinTripped = true;
-			RDNA4LOG("primaryfb: UCLK floor not confirmed; dynamic UCLK disabled");
-			return;
-		}
-		fUclkFloor = UclkFloor::Pinned;
-	}
-	++fUclkWatchGeneration;
-	if (safe) {
-		if (!fUclkWatchdog)
-			fUclkWatchdog = thread_call_allocate_with_priority(onUclkWatchdog, this, THREAD_CALL_PRIORITY_KERNEL);
-		if (!fUclkWatchdog || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
-		fUclkRecoveryAttempts = 0u;
-		uint32_t optcReg = UINT32_MAX;
-		if (rdna4det::clear_optc0_underflow_before_unpin(detHw)) {
-			fUclkFloor = UclkFloor::MayBeLowered;
-			const auto unpin = amdgpu::smu_set_uclk_hard_min(*smuDev, 0u);
-			const bool underflow = rdna4det::probe_optc0_underflow(detHw, unpin == kIOReturnSuccess ? 250000u : 0u, &optcReg);
-			if (unpin == kIOReturnSuccess && !underflow) {
-				scheduleUclkWatchdogLocked();
-				RDNA4LOG("primaryfb: UCLK unpinned cleanly with 576 KiB DET0 (%ux%u, detBuf=%u us, vblank=%u us, 0 OPTC0 underflows over 250 ms)",
-				         hActive, vActive, detBufUs, vbUs);
-				return;
+		const uint32_t detBytes = currentDet0BytesLocked();
+		const uint32_t detBufUs =
+		    rdna4pwr::det0_buffer_us(detBytes, hActive, hTotal, pixelClockHz);
+		const uint32_t vbUs = rdna4pwr::vblank_us(vActive, vTotal, hTotal, pixelClockHz);
+		const rdna4pwr::Fams2ModeProof fams2Proof = currentFams2ProofLocked();
+		const uint32_t activeOtg = fActiveOutput.found ? fActiveOutput.otg : rdna4det::kNumPipes;
+		const bool safe = !fUclkUnpinTripped && activeOtg < rdna4det::kNumPipes &&
+		    rdna4pwr::uclk_unpin_safe_for_mode(fUclkForcePin, fDet0Expanded, dscEnabled,
+		                                       detBufUs, vbUs, fams2Proof);
+		if (fUclkFloor != UclkFloor::Pinned) {
+			if (amdgpu::smu_pin_uclk_top(*smuDev) != kIOReturnSuccess) {
+				fUclkUnpinTripped = true;
+				needFams2Disarm = true;
+				RDNA4LOG("primaryfb: UCLK floor not confirmed; dynamic UCLK disabled");
+			} else {
+				fUclkFloor = UclkFloor::Pinned;
 			}
-			++fUclkRecoveryAttempts;
-			if (amdgpu::smu_pin_uclk_top(*smuDev) == kIOReturnSuccess) fUclkFloor = UclkFloor::Pinned;
 		}
-		fUclkUnpinTripped = true;
-		if (fUclkFloor == UclkFloor::MayBeLowered) scheduleUclkWatchdogLocked();
-		RDNA4LOG("primaryfb: UCLK guard tripped (OPTC0=0x%08x, floor confirmed=%u); dynamic UCLK disabled",
-		         optcReg, fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+		if (!needFams2Disarm) {
+			++fUclkWatchGeneration;
+			if (safe) {
+				if (!fUclkWatchdog)
+					fUclkWatchdog = thread_call_allocate_with_priority(onUclkWatchdog, this, THREAD_CALL_PRIORITY_KERNEL);
+				if (!fUclkWatchdog || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+				fUclkRecoveryAttempts = 0u;
+				uint32_t optcReg = UINT32_MAX;
+				if (rdna4det::clear_optc_underflow_before_unpin(detHw, activeOtg)) {
+					fUclkFloor = UclkFloor::MayBeLowered;
+					const auto unpin = amdgpu::smu_set_uclk_hard_min(*smuDev, 0u);
+					const bool underflow = rdna4det::probe_optc_underflow(
+					    detHw, activeOtg, unpin == kIOReturnSuccess ? 250000u : 0u, &optcReg);
+					if (unpin == kIOReturnSuccess && !underflow) {
+						scheduleUclkWatchdogLocked();
+						RDNA4LOG("primaryfb: UCLK unpinned cleanly with %u KiB DET%u (%ux%u, dsc=%u, fams2=%u, detBuf=%u us, vblank=%u us, 0 OPTC%u underflows over 250 ms)",
+						         detBytes / 1024u, activeOtg, hActive, vActive, dscEnabled ? 1u : 0u,
+						         rdna4pwr::fams2_proof_valid(fams2Proof) ? 1u : 0u, detBufUs, vbUs, activeOtg);
+						return;
+					}
+					++fUclkRecoveryAttempts;
+					if (amdgpu::smu_pin_uclk_top(*smuDev) == kIOReturnSuccess) fUclkFloor = UclkFloor::Pinned;
+				}
+				fUclkUnpinTripped = true;
+				if (fUclkFloor == UclkFloor::MayBeLowered) scheduleUclkWatchdogLocked();
+				else needFams2Disarm = true;
+				RDNA4LOG("primaryfb: UCLK guard tripped (OPTC%u=0x%08x, floor confirmed=%u); dynamic UCLK disabled",
+				         activeOtg, optcReg, fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+			}
+		}
+	}
+	if (needFams2Disarm) {
+		disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::Underflow, /*pinUclk=*/false);
+	}
+}
+
+rdna4pwr::Fams2ModeProof AMDGarnetPrimaryFramebuffer::currentFams2ProofLocked() const {
+	return rdna4fams2rt::kernel_build_proof(fFams2State, fFams2Allowed, fModeGeneration, fUclkUnpinTripped);
+}
+
+uint32_t AMDGarnetPrimaryFramebuffer::currentDet0BytesLocked() const {
+	if (fFams2State.a3Applied && fFams2State.mainDetSegs > 0u) {
+		return fFams2State.mainDetSegs * 65536u;
+	}
+	return (fActiveOutput.found && fActiveOutput.otg == 0u) ? rdna4pwr::kDet0ExpandedBytes : 0u;
+}
+
+void AMDGarnetPrimaryFramebuffer::resetFams2AfterWakeLocked() {
+	const bool tripped = fFams2State.underflowLatched;
+	fFams2State = {};
+	fFams2State.underflowLatched = tripped;
+	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_RELEASE);
+}
+
+void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
+                                                    const rdna4det::Hw *existingHw,
+                                                    rdna4fams2rt::DisarmReason reason,
+                                                    bool pinUclk) {
+	if (!fFams2State.fams2Armed && !fFams2State.subvpArmed && !fFams2State.mallTouched) {
+		if (reason == rdna4fams2rt::DisarmReason::Underflow) fFams2State.underflowLatched = true;
+		return;
+	}
+	GarnetDriver *d = driver ? driver : retain_driver();
+	const bool ownDriver = (driver == nullptr && d != nullptr);
+	if (existingHw) {
+		rdna4fams2rt::kernel_disarm(fFams2State, d, *existingHw, reason, pinUclk);
+	} else {
+		MmioAccess mmio {};
+		const bool mapped = (fPci && d) && acquire_mmio(fPci, d, &mmio);
+		const rdna4det::Hw hw = mapped ? rdna4det::Hw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us }
+		                               : rdna4det::Hw {};
+		rdna4fams2rt::kernel_disarm(fFams2State, d, hw, reason, pinUclk);
+		if (mapped) release_mmio(mmio);
+	}
+	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_RELEASE);
+	if (ownDriver) d->release();
+}
+
+void AMDGarnetPrimaryFramebuffer::disarmFams2ForSystemTransitionLocked() {
+	if (system_display_transitions_blocked() &&
+	    (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched)) {
+		disarmFams2Locked(nullptr, nullptr, rdna4fams2rt::DisarmReason::SleepOrShutdown, /*pinUclk=*/false);
 	}
 }
 
 __attribute__((noinline))
-void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver) {
-	if (!driver || !fPci || fStopping || system_display_transitions_blocked()) return;
-	MmioAccess mmio {};
-	if (!acquire_mmio(fPci, driver, &mmio)) return;
-	const rdna4det::Hw detHw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
+void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *driver,
+                                                                const rdna4det::Hw &detHw,
+                                                                const rdna4edidmodes::DetailedTiming *overrideTiming,
+                                                                bool dscEnabled) {
+	if (!driver || !fPci || fStopping) return;
+	if (fUclkFloor == UclkFloor::MayBeLowered && !pinUclkForModesetLocked(driver)) return;
+	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
+		disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
+	}
+	rdna4edidmodes::DetailedTiming timing {};
+	if (overrideTiming) {
+		timing = *overrideTiming;
+	} else if (!rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &timing)) {
+		timing = {};
+	}
+	rdna4fams2rt::KernelCursorSnapshot cursorSnap {};
+	if (fCursorLock) {
+		IOLockLock(fCursorLock);
+		cursorSnap.visible = fCursorVisible && !fCursorDpmsSuspended && fCursorHwAvailable;
+		cursorSnap.width = fCursorW;
+		cursorSnap.height = fCursorH;
+		IOLockUnlock(fCursorLock);
+	}
+	++fModeGeneration;
+	if (fModeGeneration == 0u) fModeGeneration = 1u;
 
-	if (fDet0Allowed && !fDet0Expanded && !rdna4dcn::disp2LatchedOn()) {
+	rdna4fams2rt::KernelArmParams params {};
+	params.driver = driver;
+	params.hw = detHw;
+	params.ownerId = getRegistryEntryID();
+	params.modeGeneration = fModeGeneration;
+	params.output = fActiveOutput;
+	params.dpcd = fDpcdCaps;
+	params.timing = timing;
+	params.pitchPixels = fModeTable.consoleRowBytes / 4u;
+	params.activeLinkRate = fActiveLinkRate;
+	params.dscEnabled = dscEnabled;
+	params.det0Allowed = fDet0Allowed;
+	params.fams2Allowed = fFams2Allowed;
+	params.mallAllowed = fMallAllowed;
+	params.cursor = cursorSnap;
+
+	const rdna4fams2rt::ArmResult arm = rdna4fams2rt::kernel_configure_mode(fFams2State, params);
+	__atomic_store_n(&fSubvpActive, fFams2State.subvpArmed ? 1u : 0u, __ATOMIC_RELEASE);
+	if (arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only ||
+	    arm.outcome == rdna4fams2rt::ArmOutcome::kFams2Armed ||
+	    arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed) {
+		fDet0Expanded = (fFams2State.mainDetSegs >= rdna4det::kTargetDet0Segs);
+		return;
+	}
+	if (arm.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+	    fDet0Allowed && !fDet0Expanded && !rdna4dcn::disp2LatchedOn()) {
 		const rdna4det::ExpandResult er = rdna4det::expand_single_pipe_det0(detHw);
 		if (er.status == rdna4det::kOk || er.status == rdna4det::kAlreadyExpanded) {
 			fDet0Expanded = true;
@@ -1356,10 +1489,37 @@ void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver
 			         static_cast<unsigned>(er.status), er.det0Before, er.compbufCur);
 		}
 	}
+}
+
+void AMDGarnetPrimaryFramebuffer::checkSubvpCursorEligibility(GarnetDriver *driver,
+                                                              bool visible,
+                                                              uint32_t w, uint32_t h) {
+	if (__atomic_load_n(&fSubvpActive, __ATOMIC_ACQUIRE) == 0u) return;
+	if (rdna4cursor::mall_cursor_subvp_eligible(visible, w, h)) return;
+	if (!fDpmsLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	IOLockLock(fDpmsLock);
+	if (!fStopping && fFams2State.subvpArmed) {
+		++fUclkWatchGeneration;
+		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) ||
+		                    (driver && pinUclkForModesetLocked(driver));
+		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::CursorIneligible,
+		                  /*pinUclk=*/!pinned);
+		RDNA4LOG("primaryfb: SubVP disarmed — cursor %ux%u ineligible for MALL/SubVP", w, h);
+	}
+	IOLockUnlock(fDpmsLock);
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver) {
+	if (!driver || !fPci || fStopping || system_display_transitions_blocked()) return;
+	MmioAccess mmio {};
+	if (!acquire_mmio(fPci, driver, &mmio)) return;
+	const rdna4det::Hw detHw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
 
 	rdna4fbprimary::TimingSpec ts {};
 	const bool haveTs = rdna4fbprimary::timingSpecForMode(fModeTable, fCurrentMode, &ts);
 	const bool dscEnabled = fActiveDscOn || ((fDpcdCaps.curDscEnable & 1u) != 0u);
+	configureDmlFams2AndDetLocked(driver, detHw, nullptr, dscEnabled);
 	updateUclkPolicyLocked(driver, detHw,
 	                       haveTs ? ts.hActive : 0u,
 	                       haveTs ? (ts.hActive + ts.hBlank) : 0u,
@@ -1474,6 +1634,9 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		}
 	}
 	fDet0Expanded = false;
+	fModeGeneration = 0u;
+	fFams2State = {};
+	__atomic_store_n(&fSubvpActive, 0u, __ATOMIC_RELEASE);
 	fUclkFloor = UclkFloor::Unmanaged;
 	fUclkUnpinTripped = false;
 	{
@@ -1485,6 +1648,14 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		const bool pinPresent = PE_parse_boot_argn("garnet-uclk-pin", &pinArg, sizeof(pinArg));
 		fUclkForcePin = rdna4pwr::uclk_force_pin(pinPresent, pinArg);
 		if (fUclkForcePin) RDNA4LOG("primaryfb: UCLK pinning forced by garnet-uclk-pin=1");
+		uint32_t fams2Arg = 1u;
+		const bool fams2Present = PE_parse_boot_argn("garnet-fams2", &fams2Arg, sizeof(fams2Arg));
+		fFams2Allowed = rdna4pwr::fams2_enabled(fams2Present, fams2Arg);
+		if (!fFams2Allowed) RDNA4LOG("primaryfb: FAMS2 v2.1 disabled by garnet-fams2=0");
+		uint32_t mallArg = 1u;
+		const bool mallPresent = PE_parse_boot_argn("garnet-mall", &mallArg, sizeof(mallArg));
+		fMallAllowed = rdna4pwr::mall_enabled(mallPresent, mallArg);
+		if (!fMallAllowed) RDNA4LOG("primaryfb: SubVP MALL disabled by garnet-mall=0");
 	}
 	fPmRegistered = false;
 	fPeerRegistered = false;
@@ -1661,9 +1832,14 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 	if (fVblLock) IOLockUnlock(fVblLock);
 	syncHardwareVbl(false);
 	vblDispatchDrain();
-	// Drain any in-flight DPMS / modeset / onDriverReady sequence before tearing down timer or fPci.
+	// Drain any in-flight DPMS / modeset / onDriverReady sequence and disarm FAMS2/SubVP before teardown.
 	if (fDpmsLock) {
 		IOLockLock(fDpmsLock);
+		if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
+			++fUclkWatchGeneration;
+			disarmFams2Locked(nullptr, nullptr, rdna4fams2rt::DisarmReason::DriverStop,
+			                  /*pinUclk=*/fUclkFloor == UclkFloor::MayBeLowered);
+		}
 		IOLockUnlock(fDpmsLock);
 	}
 	teardownUclkWatchdog();
@@ -3073,7 +3249,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
 		}
 	}
 
+	const bool curVis = fCursorVisible && !fCursorDpmsSuspended;
+	const uint32_t curW = fCursorW;
+	const uint32_t curH = fCursorH;
 	IOLockUnlock(fCursorLock);
+	checkSubvpCursorEligibility(driver, curVis, curW, curH);
 	if (driver) driver->release();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
@@ -3131,7 +3311,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
 		release_mmio(mmio);
 	}
 
+	const bool curVis = fCursorVisible && !fCursorDpmsSuspended;
+	const uint32_t curW = fCursorW;
+	const uint32_t curH = fCursorH;
 	IOLockUnlock(fCursorLock);
+	checkSubvpCursorEligibility(driver, curVis, curW, curH);
 	if (driver) driver->release();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
@@ -3139,6 +3323,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
 void AMDGarnetPrimaryFramebuffer::drainSystemTransitions() {
 	if (!fDpmsLock) return;
 	IOLockLock(fDpmsLock);
+	disarmFams2ForSystemTransitionLocked();
 	IOLockUnlock(fDpmsLock);
 }
 
@@ -3158,6 +3343,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
 	bool wakeNeedsLinkRecover = false;
 	// S3 resume may reset DCHUBBUB_DET0_CTRL back to UEFI's 192 KiB default; re-verify DET0 & UCLK.
 	fDet0Expanded = false;
+	resetFams2AfterWakeLocked();
 	++fUclkWatchGeneration;
 	if (fUclkFloor == UclkFloor::Pinned) fUclkFloor = UclkFloor::MayBeLowered;
 	if (__atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE) &&

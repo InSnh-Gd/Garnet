@@ -36,6 +36,9 @@ inline bool idle_clamp_enabled(bool present, uint32_t value) {
 inline bool fams2_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
+inline bool mall_enabled(bool present, uint32_t value) {
+	return !present || value != 0u;
+}
 inline bool idle_dpm_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
@@ -228,13 +231,18 @@ inline uint32_t vblank_us(uint32_t vActive, uint32_t vTotal, uint32_t hTotal,
 	return us > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
 }
 
+inline bool fams2_proof_valid(const Fams2ModeProof &proof) {
+	return !proof.underflowLatched && proof.allowed && proof.dalActive &&
+	       proof.dmlPstateSupported && proof.configCompleted && proof.mallProgrammed &&
+	       proof.fwVersion == kFams21Version && proof.configGeneration != 0u &&
+	       proof.configGeneration == proof.liveModeGeneration;
+}
+
 inline bool uclk_unpin_safe_for_mode(bool uclkForcePin, bool det0Expanded, bool dscEnabled,
                                      uint32_t detBufUs, uint32_t vblankUs,
                                      const Fams2ModeProof &proof = {}) {
 	if (uclkForcePin || proof.underflowLatched) return false;
-	if (proof.allowed && proof.dalActive && proof.dmlPstateSupported && proof.configCompleted &&
-	    proof.mallProgrammed && proof.fwVersion == kFams21Version && proof.configGeneration != 0u &&
-	    proof.configGeneration == proof.liveModeGeneration) return true;
+	if (fams2_proof_valid(proof)) return true;
 	return det0Expanded && !dscEnabled && detBufUs >= kUclkUnpinMinDetBufUs &&
 	       vblankUs >= kUclkUnpinMinVblankUs;
 }

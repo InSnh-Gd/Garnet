@@ -1,0 +1,53 @@
+// Kernel runtime adapter for DCN 4.01 DML2.1 solve, CRB/DET/WM/TTU programming,
+// FAMS2 v2.1 ring control, SubVP phantom-pipe setup, and cursor MALL checks.
+#pragma once
+
+#include "dcn41_fams2_runtime_pure.h"
+#include "dp_edid_aux.h"
+#include "edid_modes_pure.h"
+
+class GarnetDriver;
+
+namespace rdna4fams2rt {
+
+struct KernelCursorSnapshot {
+	bool     visible { false };
+	uint32_t width { 0u };
+	uint32_t height { 0u };
+};
+
+struct KernelArmParams {
+	GarnetDriver *driver { nullptr };
+	rdna4det::Hw  hw {};
+	uint64_t      ownerId { 0u };
+	uint64_t      modeGeneration { 0u };
+	rdna4aux::ActiveOutput output {};
+	rdna4aux::DpcdCaps     dpcd {};
+	rdna4edidmodes::DetailedTiming timing {};
+	uint32_t      pitchPixels { 0u };
+	uint8_t       activeLinkRate { 0u };
+	bool          dscEnabled { false };
+	bool          det0Allowed { true };
+	bool          fams2Allowed { true };
+	bool          mallAllowed { true };
+	KernelCursorSnapshot cursor {};
+};
+
+// Heap-allocated soft-float DML2.1 solve (strictly outside rdna4_display_txn / SMU lock / IRQ)
+// followed by A3 + FAMS2 v2.1 + SubVP + Cursor MALL hardware programming under the caller's
+// fDpmsLock (taking kLeaseLocalDisplay internally while keeping UCLK pinned at top DPM).
+ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &params);
+
+// Exact 4-step disarm/circuit-breaker sequence:
+//   1. Re-pin UCLK to top DPM when smuAwake && driver ready (optional when caller already pinned).
+//   2. Submit FAMS2 disable (ring subtype 4) when DAL DMUB is still active.
+//   3. Disarm phantom OTG/HUBP and clear MALL/SubVP registers.
+//   4. Latch sticky underflow flag on DisarmReason::Underflow.
+void kernel_disarm(RuntimeState &state, GarnetDriver *driver, const rdna4det::Hw &hw,
+                   DisarmReason reason, bool pinUclk);
+
+// Build generation-bound Fams2ModeProof from live DAL DMUB status and RuntimeState.
+rdna4pwr::Fams2ModeProof kernel_build_proof(const RuntimeState &state, bool fams2Allowed,
+                                            uint64_t liveModeGeneration, bool externalUnderflowLatched);
+
+} // namespace rdna4fams2rt

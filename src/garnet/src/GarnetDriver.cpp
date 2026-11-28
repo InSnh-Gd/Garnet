@@ -72,6 +72,8 @@ bool GarnetDriver::publishAtomBoard(IOPCIDevice &pci) {
 	constexpr size_t kMaxVfctRomCopyBytes = 1u << 20;
 	removeProperty(key);
 	if (vfctRom) { IOFree(vfctRom, vfctRomSize); vfctRom = nullptr; vfctRomSize = 0; }
+	atomBoard = {};
+	atomBoardValid = false;
 	const uint32_t ids = pci.configRead32(kIOPCIConfigVendorID);
 	const uint32_t subsystem = pci.configRead32(kIOPCIConfigSubSystemVendorID);
 	const rdna4atom::PciIdentity identity {
@@ -107,6 +109,8 @@ bool GarnetDriver::publishAtomBoard(IOPCIDevice &pci) {
 	}
 	if (property) property->release();
 	if (!decoded) return false;
+	atomBoard = board;
+	atomBoardValid = true;
 
 	auto *values = OSDictionary::withCapacity(7);
 	if (!values) return false;
@@ -129,6 +133,12 @@ bool GarnetDriver::validatedVfctRom(const uint8_t **bytes, uint32_t *size) const
 	if (!vfctRom || !vfctRomSize) return false;
 	if (bytes) *bytes = vfctRom;
 	if (size) *size = vfctRomSize;
+	return true;
+}
+
+bool GarnetDriver::validatedAtomBoard(rdna4atom::Board *out) const {
+	if (!atomBoardValid) return false;
+	if (out) *out = atomBoard;
 	return true;
 }
 

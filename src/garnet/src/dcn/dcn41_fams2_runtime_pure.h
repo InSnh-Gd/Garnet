@@ -1,0 +1,778 @@
+// DCN 4.01 CRB/DET, watermark/TTU, FAMS2 v2.1 ring, SubVP phantom-pipe,
+// and cursor MALL runtime state machine.
+#pragma once
+
+#include "amd/amdgpu_asic.h"
+#include "amd/garnet_power_policy_pure.h"
+#include "amd/smu_dal_pure.h"
+#include "dcn41_atom_pure.h"
+#include "dcn41_cursor_pure.h"
+#include "dcn41_det_pure.h"
+#include "dcn41_dml21_bridge.h"
+#include "dcn41_dml21_soc.h"
+#include "dcn41_fams2_dml_pure.h"
+#include "dcn41_fams2_pure.h"
+#include "dcn41_mall_pure.h"
+#include "dcn41_modeset.h"
+#include "../../../dcn41/dcn41_regs.h"
+
+#include <stdint.h>
+
+namespace rdna4fams2rt {
+
+constexpr uint32_t kNoPipe = 0xffffffffu;
+constexpr uint32_t kOtgDisablePollIters = 1500u;
+constexpr uint32_t kOtgClockPollIters   = 100u;
+
+// HUBP*_DCHUBP_MALL_CONFIG fields owned by MALL/SubVP (dcn401_hubp.c / dcn32_hwseq.c).
+constexpr uint32_t kMallOwnedFieldsMask =
+	DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL_MASK |
+	DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_FOR_CURSOR_MASK |
+	DCN41_HUBP_DCHUBP_MALL_CONFIG__MALL_PREF_CMD_TYPE_MASK |
+	DCN41_HUBP_DCHUBP_MALL_CONFIG__MALL_PREF_MODE_MASK;
+
+constexpr uint32_t kMallPrefCmdTypeBit =
+	(1u << DCN41_HUBP_DCHUBP_MALL_CONFIG__MALL_PREF_CMD_TYPE__SHIFT);
+
+struct PrimaryModeInput {
+	uint32_t hActive { 0u };
+	uint32_t hTotal { 0u };
+	uint32_t hFront { 0u };
+	uint32_t hSync { 0u };
+	uint32_t vActive { 0u };
+	uint32_t vTotal { 0u };
+	uint32_t vFront { 0u };
+	uint32_t vSync { 0u };
+	uint32_t pixelKHz { 0u };
+	uint32_t pitchPixels { 0u };
+	bool     hPositive { true };
+	bool     vPositive { true };
+	bool     isDp { false };
+	uint8_t  dpLinkRateCode { 0u };
+	uint8_t  lanes { 0u };
+	bool     dscEnabled { false };
+	uint8_t  dscSlices { 0u };
+	uint16_t dscBppX16 { 0u };
+	uint8_t  bpc { 8u };
+	bool     cursorEnabled { false };
+	uint32_t cursorWidth { 0u };
+	uint32_t cursorHeight { 0u };
+};
+
+inline bool map_dp_link_rate(uint8_t rateCode, rdna4dml::Link &out) {
+	switch (rateCode) {
+	case 0x0au: out = rdna4dml::Link::DpHbr; return true;
+	case 0x14u: out = rdna4dml::Link::DpHbr2; return true;
+	case 0x1eu: out = rdna4dml::Link::DpHbr3; return true;
+	case 0x01u: out = rdna4dml::Link::DpUhbr10; return true;
+	case 0x04u: out = rdna4dml::Link::DpUhbr13_5; return true;
+	case 0x02u: out = rdna4dml::Link::DpUhbr20; return true;
+	default: return false;
+	}
+}
+
+inline bool build_primary_stream(const PrimaryModeInput &mode, rdna4dml::Stream &out) {
+	out = {};
+	if (!mode.hActive || mode.hActive >= mode.hTotal || !mode.hFront || !mode.hSync ||
+	    !mode.vActive || mode.vActive >= mode.vTotal || !mode.vFront || !mode.vSync ||
+	    !mode.pixelKHz || mode.pitchPixels < mode.hActive || (mode.pitchPixels % 32u) != 0u) {
+		return false;
+	}
+	if (mode.hFront >= mode.hTotal - mode.hActive || mode.hSync > mode.hTotal - mode.hActive - mode.hFront ||
+	    mode.vFront >= mode.vTotal - mode.vActive || mode.vSync > mode.vTotal - mode.vActive - mode.vFront) {
+		return false;
+	}
+	if (mode.cursorEnabled && (mode.cursorWidth == 0u || mode.cursorWidth > 256u ||
+	                           mode.cursorHeight == 0u || mode.cursorHeight > 256u)) {
+		return false;
+	}
+	const uint8_t bpc = mode.bpc ? mode.bpc : 8u;
+	if (bpc != 8u && bpc != 10u && bpc != 12u) return false;
+
+	out.hActive = mode.hActive;
+	out.hTotal = mode.hTotal;
+	out.hFront = mode.hFront;
+	out.hSync = mode.hSync;
+	out.vActive = mode.vActive;
+	out.vTotal = mode.vTotal;
+	out.vFront = mode.vFront;
+	out.vSync = mode.vSync;
+	out.pixelKHz = mode.pixelKHz;
+	out.pitchPixels = mode.pitchPixels;
+	out.bpc = bpc;
+	out.cursorWidth = mode.cursorEnabled ? static_cast<uint16_t>(mode.cursorWidth) : 0u;
+
+	if (!mode.isDp) {
+		if (mode.dscEnabled) return false;
+		out.link = rdna4dml::Link::HdmiTmds;
+		out.lanes = 0u;
+		out.dscSlices = 0u;
+		out.dscBppX16 = 0u;
+		return true;
+	}
+
+	if (!map_dp_link_rate(mode.dpLinkRateCode, out.link)) return false;
+	if (mode.lanes != 1u && mode.lanes != 2u && mode.lanes != 4u) return false;
+	out.lanes = mode.lanes;
+	if (mode.dscEnabled) {
+		if ((mode.dscSlices != 1u && mode.dscSlices != 2u && mode.dscSlices != 4u && mode.dscSlices != 8u) ||
+		    mode.dscBppX16 < 128u || mode.dscBppX16 > 256u) {
+			return false;
+		}
+		out.dscSlices = mode.dscSlices;
+		out.dscBppX16 = mode.dscBppX16;
+	} else {
+		out.dscSlices = 0u;
+		out.dscBppX16 = 0u;
+	}
+	return true;
+}
+
+inline rdna4det::WatermarkSet to_watermark_set(const rdna4dml::Watermarks &w) {
+	rdna4det::WatermarkSet s {};
+	s.urgent = w.urgent;
+	s.fracUrgBwNom = (w.fracUrgBwNom > 0x3ffu) ? 0x3ffu : w.fracUrgBwNom;
+	s.fracUrgBwFlip = (w.fracUrgBwFlip > 0x3ffu) ? 0x3ffu : w.fracUrgBwFlip;
+	s.fracUrgBwMall = (w.fracUrgBwMall > 0x3ffu) ? 0x3ffu : w.fracUrgBwMall;
+	s.refcycPerTripToMem = w.refcycPerTripToMem;
+	s.refcycPerMetaTrip = w.refcycPerMetaTrip;
+	s.usrRetrain = w.usrRetrain;
+	s.srEnter = w.srEnter;
+	s.srExit = w.srExit;
+	s.uclkPstate = w.uclkPstate;
+	s.uclkPstate1 = w.tempReadOrPpt ? w.tempReadOrPpt : w.uclkPstate;
+	s.fclkPstate = w.fclkPstate;
+	s.fclkPstate1 = w.fclkPstate;
+	return s;
+}
+
+inline bool convert_watermarks(const rdna4dml::Result &solved, rdna4det::HubbubWatermarks &out) {
+	if (solved.watermarkCount == 0u || solved.watermarkCount > rdna4dml::kMaxWatermarks) return false;
+	out.setA = to_watermark_set(solved.watermarks[0]);
+	out.setB = to_watermark_set(solved.watermarkCount >= 2u ? solved.watermarks[1] : solved.watermarks[0]);
+	return true;
+}
+
+// Compute compacted FAMS2 slot route for one physical pipe instance.
+inline bool route_for_single_pipe(uint32_t enabledPipes, uint32_t inst, rdna4fams2::PlaneRoute &out) {
+	out = {};
+	if (inst >= rdna4fams2::kPipeCount || (enabledPipes & (1u << inst)) == 0u ||
+	    (enabledPipes & ~rdna4fams2::kPipeMask) != 0u) {
+		return false;
+	}
+	uint32_t slot = 0u;
+	for (uint32_t p = 0u; p < rdna4fams2::kPipeCount; ++p) {
+		if ((enabledPipes & (1u << p)) == 0u) continue;
+		if (p == inst) {
+			const uint8_t slotBit = static_cast<uint8_t>(1u << slot);
+			out.otg = static_cast<uint8_t>(inst);
+			out.planeCount = 1u;
+			out.pipeSlots = slotBit;
+			out.odmHeads = slotBit;
+			out.hubps = static_cast<uint8_t>(1u << inst);
+			return true;
+		}
+		++slot;
+	}
+	return false;
+}
+
+inline uint32_t read_enabled_pipes_mask(const rdna4det::Hw &hw) {
+	if (!hw.rdSeg2) return 0u;
+	const uint32_t pipeDis = hw.rdSeg2(hw.cookie, DCN41_CC_DC_PIPE_DIS);
+	if (pipeDis == UINT32_MAX) return 0u;
+	return (~pipeDis) & rdna4fams2::kPipeMask;
+}
+
+// Verify mainPipe is the sole lit primary OTG or check secondary OTG occupancy.
+inline bool single_active_otg(const rdna4det::Hw &hw, uint32_t mainPipe) {
+	if (!hw.rdSeg2 || mainPipe >= rdna4det::kNumPipes) return false;
+	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		const uint32_t otg = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Otg0Control + p * rdna4det::kSeg2OtgStride);
+		if (otg == UINT32_MAX) return false;
+		const bool active = (otg & rdna4det::kOtgActiveMask) != 0u;
+		if (active != (p == mainPipe)) return false;
+	}
+	return true;
+}
+
+// Select an idle, non-conflicting phantom pipe (preferring OTG1..3/HUBP1..3) that is unfused,
+// not software-occupied (disp2/scanX/secondary), OTG-off, and HUBP-blanked.
+inline bool select_phantom_pipe(const rdna4det::Hw &hw, uint32_t mainPipe,
+                                uint32_t softwareOccupiedMask,
+                                uint32_t *outPhantomPipe, uint32_t *outEnabledPipes) {
+	if (!hw.rdSeg2 || mainPipe >= rdna4det::kNumPipes || !outPhantomPipe || !outEnabledPipes) return false;
+	*outPhantomPipe = kNoPipe;
+	*outEnabledPipes = 0u;
+
+	const uint32_t enabledPipes = read_enabled_pipes_mask(hw);
+	if ((enabledPipes & (1u << mainPipe)) == 0u) return false;
+
+	const uint32_t mainOtg = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Otg0Control + mainPipe * rdna4det::kSeg2OtgStride);
+	const uint32_t mainHubp = hw.rdSeg2(hw.cookie, DCN41_HUBP_DCHUBP_CNTL(mainPipe));
+	if (mainOtg == UINT32_MAX || mainHubp == UINT32_MAX) return false;
+	if ((mainOtg & rdna4det::kOtgActiveMask) == 0u) return false;
+	if ((mainHubp & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u) return false;
+	const uint32_t mainVtgSel = (mainHubp & DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK) >>
+	                            DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT;
+	if (mainVtgSel != mainPipe) return false;
+
+	uint32_t busyMask = softwareOccupiedMask | (1u << mainPipe);
+	static constexpr uint32_t kOrder[rdna4det::kNumPipes] = { 1u, 2u, 3u, 0u };
+	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		if ((enabledPipes & (1u << p)) == 0u) {
+			busyMask |= (1u << p);
+			continue;
+		}
+		if (p == mainPipe) continue;
+		const uint32_t otg = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Otg0Control + p * rdna4det::kSeg2OtgStride);
+		const uint32_t hubp = hw.rdSeg2(hw.cookie, DCN41_HUBP_DCHUBP_CNTL(p));
+		if (otg == UINT32_MAX || hubp == UINT32_MAX) return false;
+		const bool otgLit = (otg & rdna4det::kOtgActiveMask) != 0u;
+		const bool hubpActive = (hubp & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) == 0u;
+		if (otgLit || hubpActive) busyMask |= (1u << p);
+	}
+
+	for (uint32_t idx = 0u; idx < rdna4det::kNumPipes; ++idx) {
+		const uint32_t cand = kOrder[idx];
+		if ((busyMask & (1u << cand)) == 0u) {
+			*outPhantomPipe = cand;
+			*outEnabledPipes = enabledPipes;
+			return true;
+		}
+	}
+	return false;
+}
+
+inline bool clear_arb_mall_ss(const rdna4det::Hw &hw) {
+	if (!hw.rdSeg2 || !hw.wrSeg2) return false;
+	const uint32_t raw = hw.rdSeg2(hw.cookie, DCN41_DCHUBBUB_ARB_MALL_CNTL);
+	if (raw == UINT32_MAX) return false;
+	constexpr uint32_t kSsBit = DCN41_DCHUBBUB_ARB_MALL_CNTL__GLOBAL_USE_MALL_FOR_SS_MASK;
+	if ((raw & kSsBit) == 0u) return true;
+	if (!hw.wrSeg2(hw.cookie, DCN41_DCHUBBUB_ARB_MALL_CNTL, raw & ~kSsBit)) return false;
+	const uint32_t rb = hw.rdSeg2(hw.cookie, DCN41_DCHUBBUB_ARB_MALL_CNTL);
+	return rb != UINT32_MAX && (rb & kSsBit) == 0u;
+}
+
+inline bool write_hubp_mall_fields(const rdna4det::Hw &hw, uint32_t pipe, uint32_t ownedFields) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pipe >= rdna4det::kNumPipes) return false;
+	const uint32_t reg = DCN41_HUBP_DCHUBP_MALL_CONFIG(pipe);
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == UINT32_MAX) return false;
+	const uint32_t next = (cur & ~kMallOwnedFieldsMask) | (ownedFields & kMallOwnedFieldsMask);
+	if (!hw.wrSeg2(hw.cookie, reg, next)) return false;
+	const uint32_t rb = hw.rdSeg2(hw.cookie, reg);
+	return rb != UINT32_MAX && (rb & kMallOwnedFieldsMask) == (ownedFields & kMallOwnedFieldsMask);
+}
+
+inline bool zero_hubp_subvp_regs(const rdna4det::Hw &hw, uint32_t pipe) {
+	if (!hw.wrSeg2 || pipe >= rdna4det::kNumPipes) return false;
+	return hw.wrSeg2(hw.cookie, DCN41_HUBP_DCHUBP_MALL_SUB_VP0(pipe), 0u) &&
+	       hw.wrSeg2(hw.cookie, DCN41_HUBP_DCHUBP_MALL_SUB_VP1(pipe), 0u) &&
+	       hw.wrSeg2(hw.cookie, DCN41_HUBP_DCHUBP_MALL_SUB_VP2(pipe), 0u);
+}
+
+// Disarm phantom OTG/HUBP and clear MALL/SubVP registers (best-effort across all targets).
+inline void disarm_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe,
+                               uint32_t phantomPipe, bool hadSubvp) {
+	if (!hw.rdSeg2 || !hw.wrSeg2) return;
+	if (hadSubvp && phantomPipe < rdna4det::kNumPipes) {
+		const uint32_t hubpReg = DCN41_HUBP_DCHUBP_CNTL(phantomPipe);
+		const uint32_t hubpCur = hw.rdSeg2(hw.cookie, hubpReg);
+		if (hubpCur != UINT32_MAX) {
+			(void)hw.wrSeg2(hw.cookie, hubpReg, hubpCur | DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK);
+		}
+		const uint32_t ob = phantomPipe * rdna4modeset::kSeg2OtgStride;
+		const uint32_t otgCur = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
+		if (otgCur != UINT32_MAX && (otgCur & rdna4det::kOtgActiveMask) != 0u) {
+			(void)hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob, otgCur & ~1u);
+			for (uint32_t i = 0u; i < kOtgDisablePollIters; ++i) {
+				const uint32_t r = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
+				if (r == UINT32_MAX || (r & (1u << 16)) == 0u) break;
+				if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+			}
+		}
+		const uint32_t vtgCur = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Vtg0Control + phantomPipe);
+		if (vtgCur != UINT32_MAX && (vtgCur & (1u << 31)) != 0u) {
+			(void)hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Vtg0Control + phantomPipe, vtgCur & ~(1u << 31));
+		}
+		const uint32_t clkCur = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0ClkCtrl + ob);
+		if (clkCur != UINT32_MAX && (clkCur & 3u) != 0u) {
+			(void)hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0ClkCtrl + ob, clkCur & ~3u);
+		}
+		(void)zero_hubp_subvp_regs(hw, phantomPipe);
+		(void)write_hubp_mall_fields(hw, phantomPipe, 0u);
+	}
+	if (mainPipe < rdna4det::kNumPipes) {
+		(void)zero_hubp_subvp_regs(hw, mainPipe);
+		(void)write_hubp_mall_fields(hw, mainPipe, 0u);
+	}
+	(void)clear_arb_mall_ss(hw);
+}
+
+// Program phantom OTG timing, phantom HUBP TTU/CNTL, DCHUBBUB_ARB_MALL_CNTL,
+// main + phantom HUBP*_DCHUBP_MALL_CONFIG (incl. USE_MALL_FOR_CURSOR), and SUB_VP0..2.
+// Leaves phantom OTG_MASTER_EN=0 and HUBP_BLANK_EN=1 so DMUB FAMS2 triggers prefetch on demand.
+inline bool program_subvp_pipes(const rdna4det::Hw &hw, uint32_t mainPipe, uint32_t phantomPipe,
+                                const PrimaryModeInput &mode, const rdna4dml::Result &solved,
+                                uint32_t cursorMallReservedBytes, bool *outCursorMallUsed = nullptr) {
+	if (outCursorMallUsed) *outCursorMallUsed = false;
+	if (!hw.rdSeg2 || !hw.wrSeg2 || mainPipe >= rdna4det::kNumPipes ||
+	    phantomPipe >= rdna4det::kNumPipes || mainPipe == phantomPipe) {
+		return false;
+	}
+	const auto &stream = solved.streams[0];
+	if (!stream.phantom) return false;
+
+	const auto &pv = stream.phantomVertical;
+	if (!pv.active || pv.active >= pv.total || pv.total > 0x7fffu ||
+	    pv.frontPorch >= pv.total - pv.active || mode.hActive == 0u ||
+	    mode.hActive >= mode.hTotal || mode.hTotal > 0x7fffu) {
+		return false;
+	}
+	const uint32_t hBlank = mode.hTotal - mode.hActive;
+	if (mode.hFront >= hBlank || mode.hSync == 0u || mode.hSync > hBlank - mode.hFront) return false;
+	const uint32_t hBlankEnd = hBlank - mode.hFront;
+	const uint32_t hBlankStart = hBlankEnd + mode.hActive;
+	const uint32_t vBlank = pv.total - pv.active;
+	const uint32_t vBlankEnd = vBlank - pv.frontPorch;
+	const uint32_t vBlankStart = vBlankEnd + pv.active;
+	if (vBlankEnd == 0u || hBlankStart > mode.hTotal || vBlankStart > pv.total) return false;
+	const uint32_t pvSync = (mode.vSync >= 1u && mode.vSync <= vBlankEnd) ? mode.vSync : 1u;
+
+	// 1. Keep Static Screen CAB disabled (GLOBAL_USE_MALL_FOR_SS = 0).
+	if (!clear_arb_mall_ss(hw)) return false;
+
+	// 2. Verify phantom OTG is completely off, enable its OTG clock for register access,
+	//    and program phantom vertical + main horizontal timing (leaving OTG_MASTER_EN = 0).
+	const uint32_t ob = phantomPipe * rdna4modeset::kSeg2OtgStride;
+	const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
+	if (otgCtrl == UINT32_MAX || (otgCtrl & rdna4det::kOtgActiveMask) != 0u) return false;
+
+	const uint32_t clkBefore = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0ClkCtrl + ob);
+	if (clkBefore == UINT32_MAX) return false;
+	if (!hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0ClkCtrl + ob, clkBefore | 3u)) return false;
+	for (uint32_t i = 0u; i < kOtgClockPollIters; ++i) {
+		const uint32_t r = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Otg0ClkCtrl + ob);
+		if (r == UINT32_MAX) return false;
+		if ((r & (1u << 8)) != 0u) break;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+
+	const auto &gs = stream.phantomGlobalSync;
+	uint32_t vStartup = gs.vstartupLines;
+	if (vStartup == 0u || vStartup > 0x3fffu) {
+		vStartup = (vBlankEnd > 2u) ? (vBlankEnd - 1u) : 1u;
+	}
+	const uint32_t vUpdate = (gs.vupdateOffsetPixels || gs.vupdateWidthPixels)
+	                             ? ((gs.vupdateOffsetPixels & 0xffffu) | ((gs.vupdateWidthPixels & 0xffffu) << 16))
+	                             : 0x014003e8u;
+	const uint32_t vReady = gs.vreadyOffsetPixels ? (gs.vreadyOffsetPixels & 0xffffu) : 0x0000012cu;
+	const uint32_t pstateReg = gs.pstateKeepoutStartLines
+	                               ? (gs.pstateKeepoutStartLines & 0x7fffu)
+	                               : ((vStartup > 2u) ? (vStartup - 2u) : 1u);
+	const uint32_t fp2 = (vStartup > vBlankEnd + 1u) ? (vStartup - (vBlankEnd + 1u)) : 1u;
+	const uint32_t vtgCtrl = ((vBlankStart & 0x7fffu) << 16) | (fp2 & 0x7fffu); // VTG_EN[31] = 0
+
+	const bool otgOk =
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HTotal + ob, mode.hTotal - 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HBlankSE + ob, (hBlankEnd << 16) | hBlankStart) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HSyncA + ob, mode.hSync << 16) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0HSyncACntl + ob, mode.hPositive ? 0u : 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VTotal + ob, pv.total - 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VTotalMin + ob, pv.total - 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VTotalMax + ob, pv.total - 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VBlankSE + ob, (vBlankEnd << 16) | vBlankStart) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VSyncA + ob, pvSync << 16) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VSyncACntl + ob, mode.vPositive ? 0u : 1u) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VStartup + ob, vStartup) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VUpdate + ob, vUpdate) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0VReady + ob, vReady) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Otg0PstateReg + ob, pstateReg) &&
+		hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2Vtg0Control + phantomPipe, vtgCtrl);
+	if (!otgOk) return false;
+
+	// 3. Bind phantom HUBP VTG_SEL -> phantomPipe while keeping HUBP_BLANK_EN = 1, and program phantom TTU.
+	const uint32_t phHubpReg = DCN41_HUBP_DCHUBP_CNTL(phantomPipe);
+	const uint32_t phHubpCur = hw.rdSeg2(hw.cookie, phHubpReg);
+	if (phHubpCur == UINT32_MAX) return false;
+	const uint32_t phHubpNext =
+		(phHubpCur & ~DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK) |
+		DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK |
+		((phantomPipe << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
+		 DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK);
+	if (!hw.wrSeg2(hw.cookie, phHubpReg, phHubpNext)) return false;
+	if (!rdna4det::program_hubp_ttu(hw, phantomPipe, stream.phantomLumaTtu[0])) return false;
+
+	// 4. Zero SUB_VP0..2 baseline on both main and phantom pipes (DMUB FAMS2 programs dynamic start lines).
+	if (!zero_hubp_subvp_regs(hw, mainPipe) || !zero_hubp_subvp_regs(hw, phantomPipe)) return false;
+
+	// 5. Program HUBP*_DCHUBP_MALL_CONFIG (Linux dcn32_hwseq.c + dcn401_hubp.c):
+	//    - Main pipe: USE_MALL_SEL = 0 (CAB un-armed; DMUB drives SubVP window), MALL_PREF_CMD_TYPE = 1,
+	//      USE_MALL_FOR_CURSOR via rdna4cursor::mall_cursor_select().
+	//    - Phantom pipe: USE_MALL_SEL = 1 (SubVP prefetch to MALL), USE_MALL_FOR_CURSOR = 0,
+	//      MALL_PREF_CMD_TYPE = 1, MALL_PREF_MODE = 0.
+	const uint32_t mainMallFields = rdna4cursor::mall_cursor_select(
+		kMallPrefCmdTypeBit, cursorMallReservedBytes,
+		mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/false);
+	const uint32_t phantomMallFields = rdna4cursor::mall_cursor_select(
+		(1u << DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL__SHIFT) | kMallPrefCmdTypeBit,
+		0u, mode.cursorEnabled, mode.cursorWidth, mode.cursorHeight, /*phantom=*/true);
+	if (!write_hubp_mall_fields(hw, mainPipe, mainMallFields) ||
+	    !write_hubp_mall_fields(hw, phantomPipe, phantomMallFields)) {
+		return false;
+	}
+	if (outCursorMallUsed) *outCursorMallUsed = (mainMallFields & rdna4cursor::kMallUseForCursorBit) != 0u;
+	return true;
+}
+
+// Phase 1 input & solved plan (runs OUTSIDE display transaction lease and SMU lock).
+struct SolveRequest {
+	amdgpu::AsicId asic { amdgpu::AsicId::Unknown };
+	bool boardValid { false };
+	rdna4atom::Board board {};
+	bool clocksValid { false };
+	rdna4dal::ClockSnapshot clocks {};
+	rdna4dml::PowerSource powerSource { rdna4dml::PowerSource::AC };
+	PrimaryModeInput mode {};
+	bool fams2Allowed { true };
+	bool mallAllowed { true };
+	bool dalActive { false };
+	bool dalFaulted { false };
+	uint8_t dalFams2Ver { 0u };
+};
+
+struct SolvePlan {
+	bool valid { false };
+	uint64_t mallBudgetBytes { 0u };
+	uint32_t cursorMallBytes { 0u };
+	bool cursorSubvpEligible { false };
+	rdna4dml::Input input {};
+	rdna4dml::Result solved {};
+};
+
+inline bool prepare_and_solve(const SolveRequest &req,
+                              bool (*solveFn)(const rdna4dml::Input &, rdna4dml::Result &),
+                              SolvePlan &out) {
+	out = {};
+	if (!req.boardValid || !req.clocksValid || !solveFn) return false;
+	if (!rdna4dml::prepareSoc(req.asic, req.board, req.clocks, req.powerSource, out.input.soc)) {
+		out = {};
+		return false;
+	}
+	if (!build_primary_stream(req.mode, out.input.streams[0])) {
+		out = {};
+		return false;
+	}
+	const uint32_t channels = req.clocks.umcChannels ? req.clocks.umcChannels : req.board.channels;
+	out.mallBudgetBytes = rdna4mall::display_budget(req.asic, channels);
+	out.cursorMallBytes = rdna4cursor::mall_cursor_bytes(req.mode.cursorEnabled, req.mode.cursorHeight);
+	out.cursorSubvpEligible = rdna4cursor::mall_cursor_subvp_eligible(
+		req.mode.cursorEnabled, req.mode.cursorWidth, req.mode.cursorHeight);
+
+	const bool dalFams221 = req.fams2Allowed && req.dalActive && !req.dalFaulted &&
+	                        req.dalFams2Ver == rdna4pwr::kFams21Version;
+	out.input.count = 1u;
+	out.input.enableFams2 = dalFams221;
+	out.input.enableSubVp = dalFams221 && req.mallAllowed && out.mallBudgetBytes > 0u &&
+	                        out.cursorSubvpEligible;
+
+	if (!solveFn(out.input, out.solved)) {
+		out = {};
+		return false;
+	}
+	// Single-pipe live hardware only matches single-DPP/single-ODM DML solutions.
+	if (out.solved.streams[0].dppCount != 1u || out.solved.streams[0].odmCount != 1u) {
+		out = {};
+		return false;
+	}
+	out.valid = true;
+	return true;
+}
+
+struct RuntimeOps {
+	rdna4det::Hw hw {};
+	void *cookie { nullptr };
+	bool (*dalActive)(void *cookie) { nullptr };
+	bool (*dalFaulted)(void *cookie) { nullptr };
+	uint8_t (*dalFams2Ver)(void *cookie) { nullptr };
+	bool (*submitDmubBatch)(void *cookie, const dcn41_dmub_cmd *cmds, uint32_t count) { nullptr };
+	bool (*pinUclkTop)(void *cookie) { nullptr };
+	void (*noteFams2Armed)(void *cookie, bool armed) { nullptr };
+};
+
+struct ArmContext {
+	uint64_t ownerId { 0u };
+	uint64_t modeGeneration { 0u };
+	uint32_t mainPipe { 0u };
+	uint32_t softwareOccupiedPipeMask { 0u };
+	bool     det0Allowed { true };
+	bool     disp2Active { false };
+	bool     fams2Allowed { true };
+	bool     mallAllowed { true };
+	PrimaryModeInput mode {};
+};
+
+enum class ArmOutcome : uint32_t {
+	kLegacyFallback = 0u,
+	kA3Only,
+	kFams2Armed,
+	kSubvpArmed,
+	kFailedClosed,
+};
+
+enum class DisarmReason : uint8_t {
+	Modeset = 0u,
+	DpmsOff,
+	SleepOrShutdown,
+	DriverStop,
+	Underflow,
+	CursorIneligible,
+};
+
+struct RuntimeState {
+	bool     a3Applied { false };
+	bool     fams2Armed { false };
+	bool     subvpArmed { false };
+	bool     requiresSubvp { false };
+	bool     mallTouched { false };
+	bool     cursorMallActive { false };
+	bool     dmlPstateSupported { false };
+	bool     underflowLatched { false };
+	uint32_t mainPipe { 0u };
+	uint32_t phantomPipe { kNoPipe };
+	uint32_t mainDetSegs { 0u };
+	uint32_t compbufSegs { 0u };
+	uint64_t configGeneration { 0u };
+
+	rdna4pwr::Fams2ModeProof build_proof(bool fams2Allowed, bool dalActive, bool dalFaulted,
+	                                     uint8_t dalFams2Ver, uint64_t liveModeGeneration,
+	                                     bool externalUnderflowLatched) const {
+		rdna4pwr::Fams2ModeProof p {};
+		p.allowed = fams2Allowed;
+		p.dalActive = dalActive && !dalFaulted;
+		p.dmlPstateSupported = dmlPstateSupported;
+		p.configCompleted = fams2Armed;
+		p.mallProgrammed = fams2Armed && (!requiresSubvp || subvpArmed);
+		p.fwVersion = (dalActive && !dalFaulted) ? dalFams2Ver : 0u;
+		p.configGeneration = configGeneration;
+		p.liveModeGeneration = liveModeGeneration;
+		p.underflowLatched = underflowLatched || externalUnderflowLatched;
+		return p;
+	}
+};
+
+struct ArmResult {
+	ArmOutcome outcome { ArmOutcome::kLegacyFallback };
+	uint32_t mainDetSegs { 0u };
+	uint32_t compbufSegs { 0u };
+	uint32_t phantomPipe { kNoPipe };
+	uint32_t fams2CmdCount { 0u };
+};
+
+// Disarm sequence (exact order):
+//   1. Re-pin UCLK to top DPM (when SMU is awake).
+//   2. Submit FAMS2 disable (ring subtype 4) if DAL DMUB is still active (never when faulted/suspended).
+//   3. Disarm phantom OTG/HUBP and clear DCHUBBUB_ARB_MALL_CNTL, HUBP*_DCHUBP_MALL_CONFIG, SUB_VP0..2.
+//   4. Clear live armed state and latch sticky underflowLatched on OPTC0 underflow.
+inline void disarm(RuntimeState &state, const RuntimeOps &ops, DisarmReason reason, bool smuAwake) {
+	if (smuAwake && ops.pinUclkTop) {
+		(void)ops.pinUclkTop(ops.cookie);
+	}
+	const bool dmubUsable = ops.dalActive && ops.dalActive(ops.cookie) &&
+	                        (!ops.dalFaulted || !ops.dalFaulted(ops.cookie)) &&
+	                        ops.submitDmubBatch != nullptr;
+	if (state.fams2Armed && dmubUsable) {
+		const dcn41_dmub_cmd disableCmd = rdna4fams2::build_disable_config();
+		(void)ops.submitDmubBatch(ops.cookie, &disableCmd, 1u);
+	}
+	if (ops.noteFams2Armed) {
+		ops.noteFams2Armed(ops.cookie, false);
+	}
+	if (state.subvpArmed || state.mallTouched) {
+		disarm_subvp_pipes(ops.hw, state.mainPipe, state.phantomPipe, state.subvpArmed);
+	}
+	state.fams2Armed = false;
+	state.subvpArmed = false;
+	state.requiresSubvp = false;
+	state.mallTouched = false;
+	state.cursorMallActive = false;
+	state.dmlPstateSupported = false;
+	state.phantomPipe = kNoPipe;
+	state.configGeneration = 0u;
+	if (reason == DisarmReason::Underflow) {
+		state.underflowLatched = true;
+	}
+}
+
+inline bool verify_fams21_ring_commands(const dcn41_dmub_cmd *cmds, uint32_t count) {
+	if (!cmds || count == 0u) return false;
+	for (uint32_t i = 0u; i < count; ++i) {
+		const uint32_t type = cmds[i].header & 0xffu;
+		const uint32_t subtype = (cmds[i].header >> DCN41_DMUB_HDR_SUB_TYPE_SHIFT) & 0xffu;
+		if (type != rdna4fams2::kCommandType || !rdna4fams2::supports_subtype(subtype) ||
+		    subtype == rdna4fams2::kIbConfigSubtype) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Phase 2 hardware arm sequence (runs under fDpmsLock + display transaction lease with UCLK pinned):
+//   1. Program A3 21-seg CRB/DET + HUBBUB watermarks + Main HUBP TTU (preserving disp2 untouched).
+//   2. If SubVP selected and admitted: program phantom OTG/HUBP + MALL registers + cursor MALL check.
+//   3. Lower DML2.1 -> FAMS2 v2.1 ring CONFIG (subtypes 4/5/6 only, zero IB_CONFIG=7) and submit atomically.
+//   4. Record live generation-bound proof state.
+inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
+                              const ArmContext &ctx, const SolvePlan &plan) {
+	ArmResult res {};
+	if (state.underflowLatched) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+	if (!plan.valid || ctx.mainPipe >= rdna4det::kNumPipes || !ops.hw.rdSeg2 || !ops.hw.wrSeg2) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+	// Strictly preserve disp2 DET0=0x303, DET1/2=3 invariant whenever garnet-disp2 is active.
+	if (ctx.disp2Active || !ctx.det0Allowed) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+	if (!single_active_otg(ops.hw, ctx.mainPipe)) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+
+	const auto &stream = plan.solved.streams[0];
+	if (stream.dppCount != 1u || stream.odmCount != 1u) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+
+	const bool dalOk = ops.dalActive && ops.dalActive(ops.cookie) &&
+	                   (!ops.dalFaulted || !ops.dalFaulted(ops.cookie)) &&
+	                   ops.dalFams2Ver && ops.dalFams2Ver(ops.cookie) == rdna4pwr::kFams21Version;
+	const bool wantFams2 = ctx.fams2Allowed && dalOk && plan.solved.uclkPstateSupported &&
+	                       plan.solved.fams2Required && ops.submitDmubBatch != nullptr &&
+	                       ctx.ownerId != 0u && ctx.modeGeneration != 0u;
+	const bool needSubvp = wantFams2 && stream.phantom;
+
+	uint32_t phantomPipe = kNoPipe;
+	uint32_t enabledPipes = read_enabled_pipes_mask(ops.hw);
+	bool subvpAdmitted = false;
+	if (needSubvp) {
+		const uint64_t needMallBytes = static_cast<uint64_t>(stream.svpMallBytes) + plan.cursorMallBytes;
+		const bool mallFits = ctx.mallAllowed && plan.mallBudgetBytes > 0u &&
+		                      needMallBytes <= plan.mallBudgetBytes &&
+		                      rdna4cursor::mall_cursor_subvp_eligible(
+		                          ctx.mode.cursorEnabled, ctx.mode.cursorWidth, ctx.mode.cursorHeight);
+		if (mallFits && select_phantom_pipe(ops.hw, ctx.mainPipe, ctx.softwareOccupiedPipeMask,
+		                                    &phantomPipe, &enabledPipes)) {
+			subvpAdmitted = true;
+		}
+	}
+
+	// Step 1: Program A3 21-segment CRB/DET + HUBBUB watermarks (sets A/B) + main HUBP TTU.
+	uint32_t detSegs[rdna4det::kNumPipes] {};
+	detSegs[ctx.mainPipe] = stream.detSegments[0];
+	uint32_t activePipeMask = 1u << ctx.mainPipe;
+	if (subvpAdmitted && stream.phantomDetSegments[0] > 0u) {
+		detSegs[phantomPipe] = stream.phantomDetSegments[0];
+		activePipeMask |= (1u << phantomPipe);
+	}
+	const rdna4det::CrbPlan crbPlan = rdna4det::plan_crb_distribution(
+		activePipeMask, plan.solved.compbufSegments, detSegs, /*disp2Active=*/false);
+	if (crbPlan.status != rdna4det::kOk) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+	if (rdna4det::program_multi_pipe_det(ops.hw, crbPlan) != rdna4det::kOk) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+	rdna4det::HubbubWatermarks wm {};
+	if (!convert_watermarks(plan.solved, wm) ||
+	    !rdna4det::program_hubbub_watermarks(ops.hw, wm, /*safeToLower=*/true) ||
+	    !rdna4det::program_hubp_ttu(ops.hw, ctx.mainPipe, stream.lumaTtu[0])) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+
+	state.a3Applied = true;
+	state.mainPipe = ctx.mainPipe;
+	state.mainDetSegs = crbPlan.detSegs[ctx.mainPipe];
+	state.compbufSegs = crbPlan.compbufSegs;
+	res.mainDetSegs = state.mainDetSegs;
+	res.compbufSegs = state.compbufSegs;
+
+	if (!wantFams2 || (needSubvp && !subvpAdmitted)) {
+		// Ensure USE_MALL_FOR_CURSOR stays 0 when MALL/SubVP is inactive.
+		(void)write_hubp_mall_fields(ops.hw, ctx.mainPipe, 0u);
+		(void)clear_arb_mall_ss(ops.hw);
+		res.outcome = ArmOutcome::kA3Only;
+		return res;
+	}
+
+	// Step 2: Program SubVP phantom OTG/HUBP + MALL registers when SubVP is selected.
+	bool cursorMallUsed = false;
+	if (needSubvp) {
+		state.mallTouched = true;
+		state.phantomPipe = phantomPipe;
+		if (!program_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, ctx.mode, plan.solved,
+		                         plan.cursorMallBytes, &cursorMallUsed)) {
+			disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
+			state.mallTouched = false;
+			state.phantomPipe = kNoPipe;
+			res.outcome = ArmOutcome::kFailedClosed;
+			return res;
+		}
+	}
+
+	// Step 3: Lower DML2.1 -> FAMS2 v2.1 CONFIG (ring subtypes 4/5/6 only, zero IB_CONFIG=7) & submit.
+	const rdna4fams2::TopologyStamp stamp { ctx.ownerId, ctx.modeGeneration };
+	rdna4fams2::Topology topo {};
+	topo.stamp = stamp;
+	topo.streamCount = 1u;
+	topo.enabledPipes = static_cast<uint8_t>(enabledPipes);
+	if (!route_for_single_pipe(enabledPipes, ctx.mainPipe, topo.streams[0].main) ||
+	    (needSubvp && !route_for_single_pipe(enabledPipes, phantomPipe, topo.streams[0].phantom))) {
+		if (needSubvp) disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
+		state.mallTouched = false;
+		state.phantomPipe = kNoPipe;
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+
+	rdna4fams2::Config famsCfg {};
+	rdna4fams2::ConfigCommands cmds {};
+	const unsigned cmdCount = rdna4fams2::lower_config(plan.solved, stamp, topo, stamp, famsCfg)
+	                              ? rdna4fams2::build_config(famsCfg, cmds)
+	                              : 0u;
+	if (cmdCount == 0u || !verify_fams21_ring_commands(cmds, cmdCount) ||
+	    !ops.submitDmubBatch(ops.cookie, cmds, cmdCount)) {
+		if (needSubvp) disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
+		state.mallTouched = false;
+		state.phantomPipe = kNoPipe;
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+
+	// Step 4: Record armed state and notify DMUB suspend guard.
+	state.fams2Armed = true;
+	state.requiresSubvp = needSubvp;
+	state.subvpArmed = needSubvp;
+	state.cursorMallActive = cursorMallUsed;
+	state.dmlPstateSupported = true;
+	state.phantomPipe = needSubvp ? phantomPipe : kNoPipe;
+	state.configGeneration = ctx.modeGeneration;
+	if (ops.noteFams2Armed) ops.noteFams2Armed(ops.cookie, true);
+
+	res.outcome = needSubvp ? ArmOutcome::kSubvpArmed : ArmOutcome::kFams2Armed;
+	res.phantomPipe = state.phantomPipe;
+	res.fams2CmdCount = cmdCount;
+	return res;
+}
+
+} // namespace rdna4fams2rt

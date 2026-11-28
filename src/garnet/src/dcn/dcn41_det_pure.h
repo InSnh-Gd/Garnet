@@ -36,6 +36,7 @@ constexpr uint32_t kSeg2HubpReq0Ttu1     = 0x0624u; // HUBPREQ0_DCN_SURF0_TTU_CN
 constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBPREQ instance stride
 
 constexpr uint32_t kSeg2Optc0Global     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a)
+constexpr uint32_t kSeg2OdmStride       = 0x0010u; // ODM/OPTC instance stride
 constexpr uint32_t kSeg2Otg0Control     = 0x1b43u; // OTG0_OTG_CONTROL (abs 0x5003, stride 0x80)
 constexpr uint32_t kSeg2OtgStride       = 0x0080u;
 constexpr uint32_t kNumPipes            = 4u;
@@ -365,21 +366,23 @@ inline bool program_hubp_ttu(const Hw &hw, uint32_t pipe, const HubpTtuTiming &t
 	return true;
 }
 
-inline bool clear_optc0_underflow_before_unpin(const Hw &hw) {
-	if (!hw.rdSeg2 || !hw.wrSeg2) return false;
-	const uint32_t initial = hw.rdSeg2(hw.cookie, kSeg2Optc0Global);
+inline bool clear_optc_underflow_before_unpin(const Hw &hw, uint32_t pipe) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pipe >= kNumPipes) return false;
+	const uint32_t reg = kSeg2Optc0Global + pipe * kSeg2OdmStride;
+	const uint32_t initial = hw.rdSeg2(hw.cookie, reg);
 	if (initial == UINT32_MAX || (initial & kOptcSoftResetBit)) return false;
 	const uint32_t base = initial & ~kOptcWriteClearMask;
-	if (!hw.wrSeg2(hw.cookie, kSeg2Optc0Global, base | kOptcUnderflowClear) ||
-	    !hw.wrSeg2(hw.cookie, kSeg2Optc0Global, base)) return false;
-	const uint32_t armed = hw.rdSeg2(hw.cookie, kSeg2Optc0Global);
+	if (!hw.wrSeg2(hw.cookie, reg, base | kOptcUnderflowClear) ||
+	    !hw.wrSeg2(hw.cookie, reg, base)) return false;
+	const uint32_t armed = hw.rdSeg2(hw.cookie, reg);
 	return (armed & (kOptcUnderflowMask | kOptcUnderflowClear | kOptcSoftResetBit)) == 0u;
 }
 
-inline bool probe_optc0_underflow(const Hw &hw, uint32_t dwellUs, uint32_t *outReg = nullptr) {
-	if (!hw.rdSeg2 || (dwellUs && !hw.delayUs)) return true;
+inline bool probe_optc_underflow(const Hw &hw, uint32_t pipe, uint32_t dwellUs, uint32_t *outReg = nullptr) {
+	if (!hw.rdSeg2 || pipe >= kNumPipes || (dwellUs && !hw.delayUs)) return true;
+	const uint32_t reg = kSeg2Optc0Global + pipe * kSeg2OdmStride;
 	for (;;) {
-		const uint32_t observed = hw.rdSeg2(hw.cookie, kSeg2Optc0Global);
+		const uint32_t observed = hw.rdSeg2(hw.cookie, reg);
 		if (outReg) *outReg = observed;
 		if (observed & (kOptcUnderflowMask | kOptcUnderflowClear | kOptcSoftResetBit)) return true;
 		if (!dwellUs) return false;
@@ -387,6 +390,14 @@ inline bool probe_optc0_underflow(const Hw &hw, uint32_t dwellUs, uint32_t *outR
 		hw.delayUs(hw.cookie, stepUs);
 		dwellUs -= stepUs;
 	}
+}
+
+inline bool clear_optc0_underflow_before_unpin(const Hw &hw) {
+	return clear_optc_underflow_before_unpin(hw, 0u);
+}
+
+inline bool probe_optc0_underflow(const Hw &hw, uint32_t dwellUs, uint32_t *outReg = nullptr) {
+	return probe_optc_underflow(hw, 0u, dwellUs, outReg);
 }
 
 }  // namespace rdna4det

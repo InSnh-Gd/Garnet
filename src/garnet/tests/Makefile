@@ -39,6 +39,7 @@ TESTS += $(BUILD)/sdma_doorbell_test
 TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
 TESTS += $(BUILD)/dcn41_dml21_soc_test
+TESTS += $(BUILD)/dcn41_fams2_runtime_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -135,6 +136,9 @@ endif
 $(BUILD)/dcn41_dml21_soc_test: dcn41_dml21_soc_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_dml21_soc.cpp $(SRC)/dcn/dcn41_dml21_soc.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/amd/smu_dal_pure.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/dcn/dcn41_mall_pure.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
+$(BUILD)/dcn41_fams2_runtime_test: dcn41_fams2_runtime_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_dml21_soc.cpp $(SRC)/dcn/dcn41_dml21_soc.h $(SRC)/dcn/dcn41_fams2_dml_pure.h $(SRC)/dcn/dcn41_fams2_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_cursor_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/amdgpu_asic.cpp ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_regs.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
+
 $(BUILD)/dcn41_fams2_mall_test: dcn41_fams2_mall_test.cpp $(SRC)/dcn/dcn41_cursor_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h $(addprefix ../../dcn41/,dcn41_dmub.h dcn41_dmub.c dcn41_regs.h dcn41_io.h dcn41_core.c dcn41_hubp.c dcn41_allow.c dcn41_allow.h) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_fams2_mall_test.cpp $(SRC)/amd/amdgpu_asic.cpp -x c++ ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_hubp.c ../../dcn41/dcn41_allow.c -o $@
 
@@ -206,8 +210,8 @@ $(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC
 $(BUILD)/primary_vbl_actual.inc: test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp | $(BUILD)
 	python3 test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp $@
 
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp $(BUILD)/primary_vbl_actual.inc | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -I$(BUILD) primary_vbl_test.cpp -o $@
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp $(BUILD)/primary_vbl_actual.inc $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread -I$(BUILD) primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc
 $(DCN_IRQ_INC): $(SRC)/dcn/dcn.cpp | $(BUILD)

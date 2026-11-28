@@ -51,6 +51,13 @@ struct Input {
 // DCHUB register encodings, not time in nanoseconds.
 struct Watermarks {
 	uint32_t urgent, srEnter, srExit, uclkPstate, fclkPstate;
+	uint32_t tempReadOrPpt, usrRetrain, refcycPerTripToMem, refcycPerMetaTrip;
+	uint32_t fracUrgBwNom, fracUrgBwFlip, fracUrgBwMall;
+};
+
+struct GlobalSync {
+	uint32_t vstartupLines, vupdateOffsetPixels, vupdateWidthPixels, vreadyOffsetPixels;
+	uint32_t pstateKeepoutStartLines;
 };
 
 struct StreamResult {
@@ -63,6 +70,8 @@ struct StreamResult {
 		uint32_t active, total, frontPorch;
 	} phantomVertical;
 	rdna4det::HubpTtuTiming phantomLumaTtu[kMaxStreams];
+	rdna4det::HubpTtuTiming lumaTtu[kMaxStreams];
+	GlobalSync globalSync, phantomGlobalSync;
 };
 
 struct Result {

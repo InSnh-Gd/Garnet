@@ -32,6 +32,7 @@
 #include "amd/rdna4_sleep_pure.h"
 #include "amd/rebar_pure.h"   // 0.0.663: Resizable BAR planning (pure)
 #include "amd/rebar_bartest_pure.h"   // high-VRAM direct CPU BAR <-> GPU bidirectional test (pure)
+#include "dcn/dcn41_atom_pure.h"
 #include "dcn/display_state_pure.h"   // in-kext display state & primary hand-off (pure)
 #include "amd/amdgpu_init.h"
 struct RDNA4Counters;
@@ -103,6 +104,7 @@ public:
 	bool     displayPeerActive() const;        // READY snapshot and gate at one generation
 	bool     displayWakePciReady() const;
 	bool     validatedVfctRom(const uint8_t **bytes, uint32_t *size) const;
+	bool     validatedAtomBoard(rdna4atom::Board *out) const;
 
 private:
 	// --- register harness (BAR5) ---
@@ -223,6 +225,8 @@ private:
 	uint8_t           *onDieDisc  { nullptr };
 	uint8_t           *vfctRom    { nullptr };
 	uint32_t           vfctRomSize { 0 };
+	rdna4atom::Board   atomBoard  {};
+	bool               atomBoardValid { false };
 	uint32_t           vramMB     { 0 };
 	IpDiscovery        ipDiscovery;
 	amdgpu::DeviceContext dev;          // compat layer for src/amd/* modules

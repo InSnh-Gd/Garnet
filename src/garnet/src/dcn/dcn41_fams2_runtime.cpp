@@ -1,0 +1,262 @@
+// Kernel runtime glue for DCN 4.01 DML2.1 solve, CRB/DET/WM/TTU, FAMS2 v2.1,
+// SubVP phantom-pipe MALL, and cursor MALL.
+#include "dcn41_fams2_runtime.h"
+
+#include "GarnetDriver.hpp"
+#include "amd/amdgpu_asic.h"
+#include "amd/amdgpu_init.h"
+#include "amd/amdgpu_smu.h"
+#include "amd/rdna4_log.h"
+#include "dcn.hpp"
+
+#include <IOKit/IOLib.h>
+#include <machine/machine_routines.h>
+#include <string.h>
+
+namespace rdna4fams2rt {
+namespace {
+
+constexpr uint32_t kFams2SubmitTimeoutUs = 500000u;
+
+struct KernelOpsCookie {
+	GarnetDriver *driver { nullptr };
+	bool          allowUclkPin { false };
+};
+
+bool ops_dal_active(void *) { return rdna4dcn::dcn_dal_dmub_active(); }
+bool ops_dal_faulted(void *) { return rdna4dcn::dcn_dal_dmub_faulted(); }
+uint8_t ops_dal_fams2_ver(void *) { return rdna4dcn::dcn_dal_dmub_fams2_ver(); }
+
+void ops_note_fams2_armed(void *, bool armed) {
+	rdna4dcn::dcn_dal_dmub_note_fams2_armed(armed);
+}
+
+bool ops_submit_dmub_batch(void *, const dcn41_dmub_cmd *cmds, uint32_t count) {
+	if (!cmds || count == 0u || !rdna4dcn::dcn_dal_dmub_active()) return false;
+	return rdna4dcn::dcn_dal_dmub_submit_batch(cmds, count, kFams2SubmitTimeoutUs) == DCN41_OK;
+}
+
+bool ops_pin_uclk_top(void *cookie) {
+	const auto *c = static_cast<const KernelOpsCookie *>(cookie);
+	if (!c || !c->allowUclkPin || !c->driver) return false;
+	amdgpu::SmuSeq smu;
+	if (!smu.held) return false;
+	auto *dev = c->driver->deviceContext();
+	const auto *bringup = c->driver->bringupContext();
+	if (!dev || !dev->smuOnline || !bringup || bringup->dev != dev ||
+	    !bringup->gfxOffSleepObserved || bringup->smu.sleepPending ||
+	    bringup->smu.wakeUnverified || dev->graphicsPowerQuarantined()) {
+		return false;
+	}
+	return amdgpu::smu_pin_uclk_top(*dev) == kIOReturnSuccess;
+}
+
+uint32_t software_occupied_pipe_mask() {
+	uint32_t mask = 0u;
+	if (rdna4dcn::disp2HeldInst(1u) || rdna4dcn::scanXGpuHeld(1u) != 0u) mask |= (1u << 1u);
+	if (rdna4dcn::disp2HeldInst(2u) || rdna4dcn::scanXGpuHeld(2u) != 0u) mask |= (1u << 2u);
+	return mask;
+}
+
+bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
+	out = {};
+	if (!p.output.found || p.timing.width == 0u || p.timing.height == 0u ||
+	    p.timing.hBlank == 0u || p.timing.vBlank == 0u || p.timing.pixelClockHz < 1000ull) {
+		return false;
+	}
+	out.hActive = p.timing.width;
+	out.hTotal = static_cast<uint32_t>(p.timing.hTotal());
+	out.hFront = p.timing.hSyncOffset;
+	out.hSync = p.timing.hSyncWidth;
+	out.vActive = p.timing.height;
+	out.vTotal = static_cast<uint32_t>(p.timing.vTotal());
+	out.vFront = p.timing.vSyncOffset;
+	out.vSync = p.timing.vSyncWidth;
+	out.pixelKHz = static_cast<uint32_t>((p.timing.pixelClockHz + 500ull) / 1000ull);
+	out.pitchPixels = p.pitchPixels ? p.pitchPixels : p.timing.width;
+	out.hPositive = p.timing.hPositive;
+	out.vPositive = p.timing.vPositive;
+	out.isDp = p.output.isDp;
+	out.bpc = 8u;
+	out.cursorEnabled = p.cursor.visible && p.cursor.width > 0u && p.cursor.height > 0u;
+	out.cursorWidth = p.cursor.width;
+	out.cursorHeight = p.cursor.height;
+
+	if (!p.output.isDp) {
+		out.lanes = 0u;
+		out.dscEnabled = false;
+		return true;
+	}
+
+	out.dpLinkRateCode = p.activeLinkRate ? p.activeLinkRate : p.dpcd.curLinkBwSet;
+	out.lanes = p.dpcd.curLaneCountSet ? p.dpcd.curLaneCountSet : 4u;
+	out.dscEnabled = p.dscEnabled;
+	if (p.dscEnabled) {
+		out.dscSlices = static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(p.timing.width, p.dpcd));
+		out.dscBppX16 = 12u * 16u;
+	}
+	return true;
+}
+
+struct DisplayLeaseGuard {
+	GarnetDriver *driver { nullptr };
+	uint64_t      token { 0u };
+	bool          ok { false };
+	DisplayLeaseGuard(GarnetDriver *d, uint64_t ownerId) : driver(d) {
+		if (!driver) return;
+		if (driver->displayGateHeldFor(ownerId) || driver->displayGateHeldFor(0u)) {
+			ok = true;
+			return;
+		}
+		if (ownerId != 0u) {
+			ok = driver->displayGateBegin(rdna4peer::kLeaseLocalDisplay, ownerId, &token);
+		}
+	}
+	~DisplayLeaseGuard() {
+		if (driver && token != 0u) driver->displayGateEnd(token);
+	}
+};
+
+} // namespace
+
+ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &params) {
+	ArmResult res {};
+	if (state.underflowLatched) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+	if (!params.driver || !params.output.found || params.output.otg >= rdna4det::kNumPipes ||
+	    !params.hw.rdSeg2 || !params.hw.wrSeg2 || ml_at_interrupt_context()) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+	// Preserve default-off VBIOS safety: only invoke DML2.1 / A3 / FAMS2 / SubVP when DAL DMUB
+	// is active (garnet-dmcub-fw=1 path); otherwise fall back to legacy 9-seg DET0 untouched.
+	const bool dalActive = rdna4dcn::dcn_dal_dmub_active();
+	const bool dalFaulted = rdna4dcn::dcn_dal_dmub_faulted();
+	if (dalFaulted) {
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+	if (!dalActive) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+	const bool disp2Active = rdna4dcn::disp2LatchedOn();
+	if (disp2Active || !params.det0Allowed) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+
+	const auto *asic = amdgpu::asic_current();
+	if (!asic || asic->id == amdgpu::AsicId::Unknown) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+
+	// Heap-allocate request + plan to stay far below the 16 KiB XNU kernel stack ceiling.
+	struct HeapScratch {
+		SolveRequest req;
+		SolvePlan    plan;
+	};
+	auto *scratch = static_cast<HeapScratch *>(IOMalloc(sizeof(HeapScratch)));
+	if (!scratch) {
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+	bzero(scratch, sizeof(*scratch));
+
+	// Phase 1: Gather validated VFCT board + 7-domain PMFW clock snapshot + run soft-float
+	// DML2.1 solve strictly OUTSIDE rdna4_display_txn and SmuSeq.
+	scratch->req.asic = asic->id;
+	scratch->req.boardValid = params.driver->validatedAtomBoard(&scratch->req.board);
+	scratch->req.clocksValid = rdna4dcn::dcn_dal_clock_snapshot(&scratch->req.clocks);
+	if (!scratch->req.clocksValid && dalActive) {
+		scratch->req.clocksValid = rdna4dcn::dcn_dal_refresh_clock_snapshot(params.driver, &scratch->req.clocks);
+	}
+	scratch->req.powerSource = rdna4dml::PowerSource::AC;
+	scratch->req.fams2Allowed = params.fams2Allowed;
+	scratch->req.mallAllowed = params.mallAllowed;
+	scratch->req.dalActive = dalActive;
+	scratch->req.dalFaulted = dalFaulted;
+	scratch->req.dalFams2Ver = rdna4dcn::dcn_dal_dmub_fams2_ver();
+
+	if (!scratch->req.boardValid || !scratch->req.clocksValid ||
+	    !fill_primary_mode(params, scratch->req.mode) ||
+	    !prepare_and_solve(scratch->req, &rdna4dml::solve, scratch->plan)) {
+		IOFree(scratch, sizeof(HeapScratch));
+		res.outcome = ArmOutcome::kLegacyFallback;
+		return res;
+	}
+
+	// Phase 2: Acquire (or ride) local display lease, program A3 + SubVP + FAMS2 v2.1 atomically.
+	DisplayLeaseGuard lease(params.driver, params.ownerId);
+	if (!lease.ok) {
+		IOFree(scratch, sizeof(HeapScratch));
+		res.outcome = ArmOutcome::kFailedClosed;
+		return res;
+	}
+
+	KernelOpsCookie cookie { params.driver, false };
+	RuntimeOps ops {};
+	ops.hw = params.hw;
+	ops.cookie = &cookie;
+	ops.dalActive = ops_dal_active;
+	ops.dalFaulted = ops_dal_faulted;
+	ops.dalFams2Ver = ops_dal_fams2_ver;
+	ops.submitDmubBatch = ops_submit_dmub_batch;
+	ops.pinUclkTop = ops_pin_uclk_top;
+	ops.noteFams2Armed = ops_note_fams2_armed;
+
+	ArmContext ctx {};
+	ctx.ownerId = params.ownerId;
+	ctx.modeGeneration = params.modeGeneration;
+	ctx.mainPipe = params.output.otg;
+	ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
+	ctx.det0Allowed = params.det0Allowed;
+	ctx.disp2Active = disp2Active;
+	ctx.fams2Allowed = params.fams2Allowed;
+	ctx.mallAllowed = params.mallAllowed;
+	ctx.mode = scratch->req.mode;
+
+	res = arm_hardware(state, ops, ctx, scratch->plan);
+	RDNA4LOG("fams2-rt: mode=%ux%u@%ukHz dsc=%u outcome=%u det=%u compbuf=%u phantom=%d cmds=%u pstate=%u",
+	         ctx.mode.hActive, ctx.mode.vActive, ctx.mode.pixelKHz, ctx.mode.dscEnabled ? 1u : 0u,
+	         static_cast<unsigned>(res.outcome), res.mainDetSegs, res.compbufSegs,
+	         res.phantomPipe == kNoPipe ? -1 : static_cast<int>(res.phantomPipe),
+	         res.fams2CmdCount, scratch->plan.solved.uclkPstateSupported ? 1u : 0u);
+
+	IOFree(scratch, sizeof(HeapScratch));
+	return res;
+}
+
+void kernel_disarm(RuntimeState &state, GarnetDriver *driver, const rdna4det::Hw &hw,
+                   DisarmReason reason, bool pinUclk) {
+	if (!state.fams2Armed && !state.subvpArmed && !state.mallTouched) {
+		if (reason == DisarmReason::Underflow) state.underflowLatched = true;
+		return;
+	}
+	KernelOpsCookie cookie { driver, pinUclk };
+	RuntimeOps ops {};
+	ops.hw = hw;
+	ops.cookie = &cookie;
+	ops.dalActive = ops_dal_active;
+	ops.dalFaulted = ops_dal_faulted;
+	ops.dalFams2Ver = ops_dal_fams2_ver;
+	ops.submitDmubBatch = ops_submit_dmub_batch;
+	ops.pinUclkTop = ops_pin_uclk_top;
+	ops.noteFams2Armed = ops_note_fams2_armed;
+
+	disarm(state, ops, reason, pinUclk);
+	RDNA4LOG("fams2-rt: disarmed (reason=%u underflowLatched=%u)",
+	         static_cast<unsigned>(reason), state.underflowLatched ? 1u : 0u);
+}
+
+rdna4pwr::Fams2ModeProof kernel_build_proof(const RuntimeState &state, bool fams2Allowed,
+                                            uint64_t liveModeGeneration, bool externalUnderflowLatched) {
+	return state.build_proof(fams2Allowed, rdna4dcn::dcn_dal_dmub_active(),
+	                         rdna4dcn::dcn_dal_dmub_faulted(), rdna4dcn::dcn_dal_dmub_fams2_ver(),
+	                         liveModeGeneration, externalUnderflowLatched);
+}
+
+} // namespace rdna4fams2rt

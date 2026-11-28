@@ -194,6 +194,7 @@ bool mt_emergency_restore(const char *why);
 
 void wait_for_dcn_threads_quiescent();
 void publishDalClockSnapshot(GarnetDriver *owner);
+void dcn_dal_clear_clock_snapshot();
 uint32_t dcn_ddc_edid_read(uint32_t ddcLine, uint8_t out[256]);
 void dcn_log_dp_preflight(uint32_t otg, const rdna4dp::Timing &target, const char *why);
 

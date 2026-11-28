@@ -347,6 +347,53 @@ static bool addDalSnapshotRow(OSDictionary &root, const rdna4dal::SnapshotClock 
 	return ok;
 }
 
+namespace {
+
+IOLock *gDalClockLock = nullptr;
+rdna4dal::ClockSnapshot gDalClockCache {};
+volatile uint32_t gDalClockValid = 0u;
+
+IOLock *dal_clock_lock() {
+	IOLock *lock = __atomic_load_n(&gDalClockLock, __ATOMIC_ACQUIRE);
+	if (!lock) {
+		IOLock *fresh = IOLockAlloc();
+		if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&gDalClockLock)))
+			IOLockFree(fresh);
+		lock = __atomic_load_n(&gDalClockLock, __ATOMIC_ACQUIRE);
+	}
+	return lock;
+}
+
+}  // namespace
+
+void dcn_dal_clear_clock_snapshot() {
+	__atomic_store_n(&gDalClockValid, 0u, __ATOMIC_RELEASE);
+	IOLock *lock = __atomic_load_n(&gDalClockLock, __ATOMIC_ACQUIRE);
+	if (!lock) return;
+	IOLockLock(lock);
+	gDalClockCache = {};
+	__atomic_store_n(&gDalClockValid, 0u, __ATOMIC_RELEASE);
+	IOLockUnlock(lock);
+}
+
+bool dcn_dal_clock_snapshot(rdna4dal::ClockSnapshot *out) {
+	if (__atomic_load_n(&gDalClockValid, __ATOMIC_ACQUIRE) == 0u) return false;
+	IOLock *lock = __atomic_load_n(&gDalClockLock, __ATOMIC_ACQUIRE);
+	if (!lock) return false;
+	IOLockLock(lock);
+	const bool valid = __atomic_load_n(&gDalClockValid, __ATOMIC_ACQUIRE) != 0u;
+	if (valid && out) *out = gDalClockCache;
+	IOLockUnlock(lock);
+	return valid;
+}
+
+bool dcn_dal_refresh_clock_snapshot(GarnetDriver *owner, rdna4dal::ClockSnapshot *out) {
+	if (dcn_dal_clock_snapshot(out)) return true;
+	if (!owner || gLr.state != RDNA4LR_READY || rdna4displaytxn::held_for(0u)) return false;
+	publishDalClockSnapshot(owner);
+	return dcn_dal_clock_snapshot(out);
+}
+
 void publishDalClockSnapshot(GarnetDriver *owner) {
 	const auto *dev = owner->deviceContext();
 	if (!dev || !dev->smuOnline) {
@@ -358,6 +405,12 @@ void publishDalClockSnapshot(GarnetDriver *owner) {
 	auto *snapshot = static_cast<rdna4dal::ClockSnapshot *>(IOMalloc(sizeof(rdna4dal::ClockSnapshot)));
 	if (!snapshot) return;
 	if (amdgpu::smu_dal_query_clock_snapshot(*dev, timer, *snapshot) == kIOReturnSuccess) {
+		if (IOLock *lock = dal_clock_lock()) {
+			IOLockLock(lock);
+			gDalClockCache = *snapshot;
+			__atomic_store_n(&gDalClockValid, 1u, __ATOMIC_RELEASE);
+			IOLockUnlock(lock);
+		}
 		OSDictionary *root = OSDictionary::withCapacity(11);
 		bool ok = root && addDalSnapshotNumber(*root, "UmcChannels", snapshot->umcChannels) &&
 		    addDalSnapshotNumber(*root, "Clk0PllReq", snapshot->references.pllRequest) &&
