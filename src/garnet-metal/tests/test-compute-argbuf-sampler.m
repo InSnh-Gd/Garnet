@@ -42,8 +42,9 @@ static void prepareBackend(BOOL live) {
     if (vendor) CFRelease(vendor);
     if (chip) CFRelease(chip);
     IOObjectRelease(service);
-    if (vendorID != 0x1002 || deviceID != 0x7590) fail(@"live mode requires PCI 1002:7590");
-    puts("ARGBUF_SAMPLER_LIVE_DEVICE pci=1002:7590");
+    if (vendorID != 0x1002 || (deviceID != 0x7590 && deviceID != 0x7550))
+        fail(@"live mode requires PCI 1002:7590 or 1002:7550");
+    printf("ARGBUF_SAMPLER_LIVE_DEVICE pci=%04x:%04x\n", vendorID, deviceID);
 }
 
 static id<MTLComputePipelineState> makePipeline(id<MTLDevice> device, id<MTLLibrary> library,
@@ -62,7 +63,7 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
         if (argc == 2 && !strcmp(argv[1], "--help")) {
-            puts("Usage: test-compute-argbuf-sampler --reference\n       test-compute-argbuf-sampler BUNDLE [--vm|--live]\nDefault: VM/mock. Live mode requires physical PCI 1002:7590 and rejects mock.");
+            puts("Usage: test-compute-argbuf-sampler --reference\n       test-compute-argbuf-sampler BUNDLE [--vm|--live]\nDefault: VM/mock. Live mode requires PCI 1002:7590 or 1002:7550 on a physical host.");
             return 0;
         }
         BOOL reference = argc == 2 && !strcmp(argv[1], "--reference");
