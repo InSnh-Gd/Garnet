@@ -95,8 +95,8 @@ $(BUILD)/dcn41_atom_test: dcn41_atom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h | $(B
 $(BUILD)/asic_rdna4_test: asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/fw/fw_table.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp -o $@
 
-$(BUILD)/fw_loader_test: fw_loader_test.cpp $(SRC)/amd/fw_loader.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp $(wildcard $(SRC)/amd/*.h ../hosttest/shim/IOKit/*.h) $(SRC)/fw/fw_table.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) fw_loader_test.cpp $(SRC)/amd/fw_loader.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp -o $@
+$(BUILD)/fw_loader_test: fw_loader_test.cpp $(SRC)/amd/fw_loader.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp $(SRC)/psp.cpp $(SRC)/psp.hpp $(wildcard $(SRC)/amd/*.h ../hosttest/shim/IOKit/*.h) $(SRC)/fw/fw_table.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/dcn41_fams2_test: dcn41_fams2_test.cpp $(SRC)/dcn/dcn41_fams2_pure.h ../../dcn41/dcn41_dmub.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_fams2_test.cpp -o $@

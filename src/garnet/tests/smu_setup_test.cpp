@@ -1,5 +1,6 @@
 #include "amdgpu_smu.h"
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 constexpr kern_return_t kIOReturnNoResources = static_cast<kern_return_t>(0xe00002beu);
@@ -203,6 +204,24 @@ int main() {
     amdgpu::SmuMetrics badAct = active;
     badAct.AverageGfxActivity = 101u;
     expect(!amdgpu::smu_metrics_plausible(badAct), "activity > 100% fails plausibility");
+
+    uint8_t navi48Metrics[260] = {};
+    navi48Metrics[8] = 0xe2;
+    navi48Metrics[9] = 0x04;
+    navi48Metrics[46] = 0x8c;
+    navi48Metrics[47] = 0x0a;
+    navi48Metrics[124] = 96;
+    navi48Metrics[140] = 64;
+    navi48Metrics[142] = 87;
+    amdgpu::SmuMetrics decoded {};
+    std::memcpy(&decoded, navi48Metrics, sizeof(decoded));
+    expect(amdgpu::smu_driver_if_verified(0x33) && amdgpu::smu_metrics_plausible(decoded) &&
+           amdgpu::smu_effective_gfxclk_mhz(decoded) == 2700 &&
+           decoded.AvgTemperature[amdgpu::SMUTemp::HOTSPOT] == 87,
+           "SMU 14.0.3 IF 0x33 decodes the active clock and temperature fields");
+    navi48Metrics[142] = 126;
+    std::memcpy(&decoded, navi48Metrics, sizeof(decoded));
+    expect(!amdgpu::smu_metrics_plausible(decoded), "SMU 14.0.3 rejects an out-of-range hotspot");
 
     std::printf("smu setup: %u failed; simulated PMFW, no hardware access\n", failures);
     return failures ? 1 : 0;

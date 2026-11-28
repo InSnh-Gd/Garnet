@@ -2,6 +2,7 @@
 #include "amdgpu_ucode_extract.h"
 #include "amdgpu_ucode_psp.h"
 #include "../src/fw/fw_table.h"
+#include "psp.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -384,6 +385,45 @@ void optional_dmub() {
         h.header.ucode_array_offset_bytes = h.header.size_bytes - h.inst_const_bytes;
     });
 }
+void navi48_sos_container() {
+    struct PspRegs : rdna4::HwAccess {
+        uint32_t regReadIp(uint16_t, uint8_t, uint8_t, uint32_t reg) override {
+            if (reg == 0x0554 || reg == 0x0475 || reg == 0x04c7) return 0x8000;
+            if (reg == 0x0555) return 0x82ff;
+            return 0x80000000u;
+        }
+        bool regWriteIp(uint16_t, uint8_t, uint8_t, uint32_t, uint32_t) override { return false; }
+        bool vramWrite(uint64_t, const void *, size_t) override { return false; }
+        bool vramMemset(uint64_t, uint8_t, size_t) override { return false; }
+    } regs;
+    rdna4::PspLoader psp(regs);
+    constexpr unsigned entries = 11, payloadOffset = 256;
+    uint8_t image[payloadOffset + entries * 4] {};
+    const auto put32 = [&](unsigned offset, uint32_t value) { std::memcpy(image + offset, &value, sizeof(value)); };
+    put32(0, sizeof(image));
+    put32(4, payloadOffset);
+    put32(8, 2);
+    put32(12, 14);
+    put32(16, 0x003a0e14);
+    put32(20, entries * 4);
+    put32(24, payloadOffset);
+    put32(32, entries);
+    for (unsigned index = 0; index < entries; ++index) {
+        const unsigned offset = 36 + index * 16;
+        put32(offset, index + 1);
+        put32(offset + 4, index == 0 ? 0x003a0e14 : index + 1);
+        put32(offset + 8, index * 4);
+        put32(offset + 12, 4);
+    }
+    CHECK(psp.parseContainer(image, sizeof(image)));
+    const rdna4::SubBin components[] = {psp.sos, psp.sys, psp.kdb, psp.toc, psp.spl, psp.rl,
+                                      psp.soc, psp.intf, psp.dbg, psp.ras, psp.ipkey};
+    for (unsigned index = 0; index < entries; ++index)
+        CHECK(components[index].size == 4 && components[index].data == image + payloadOffset + index * 4);
+    CHECK(!psp.spdm.present() && psp.sosVersion() == 0x003a0e14);
+    CHECK(psp.setFwPriOffset(2u << 20) && psp.preflight() && psp.fwPriMC() == 0x8000200000ull);
+    CHECK(!psp.parseContainer(image, sizeof(image) - 1));
+}
 } // namespace
 
 namespace amdgpu {
@@ -417,6 +457,7 @@ int main(int argc, char **argv) {
         {"optional_rlc", optional_rlc}, {"reuse", reuse},
         {"stage_failure_retry", stage_failure_retry},
         {"optional_dmub", optional_dmub},
+        {"navi48_sos_container", navi48_sos_container},
     };
     unsigned ran = 0;
     for (const Test &test : tests) {
