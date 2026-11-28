@@ -147,6 +147,13 @@ void sec_sleep_ms(void *, uint32_t ms) { IOSleep(ms); }
 bool sec_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
 	const auto *c = static_cast<const SecMmioCtx *>(cookie);
 	if (!c || !c->rmmio || !cmdDwords) return false;
+	if (rdna4dcn::dcn_dal_dmub_faulted()) return false;
+	if (rdna4dcn::dcn_dal_dmub_active()) {
+		struct dcn41_dmub_cmd cmd {};
+		static_assert(sizeof(cmd) == 16u * sizeof(uint32_t), "DMUB command must be 16 dwords");
+		memcpy(&cmd, cmdDwords, sizeof(cmd));
+		return rdna4dcn::dcn_dal_dmub_submit_batch(&cmd, 1u, 500000u) == DCN41_OK;
+	}
 	const uint32_t rCntl   = c->seg2Base + DCN41_DMCUB_CNTL;
 	const uint32_t rCntl2  = c->seg2Base + DCN41_DMCUB_CNTL2;
 	const uint32_t rScr0   = c->seg2Base + DCN41_DMCUB_SCRATCH0;
