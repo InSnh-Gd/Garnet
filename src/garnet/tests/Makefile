@@ -1,4 +1,5 @@
 # Host regressions for RDNA4 discovery and firmware preparation; no GPU access.
+CC  := clang
 CXX := clang++
 BUILD ?= ../build-host-rdna4
 SRC := ../src
@@ -38,10 +39,20 @@ TESTS += $(BUILD)/sdma_doorbell_test
 TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
 TESTS += $(BUILD)/dcn41_dml21_soc_test
+HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
 DML21_OBJS := $(patsubst $(DML21_DIR)/src/%.c,$(BUILD)/dml21/%.o,$(DML21_C_SRCS))
-DML21_FP_FLAGS := -ffp-contract=off $(if $(filter x86_64 amd64,$(shell uname -m)),-msse -msse2 -mno-avx)
+DML21_FP_FLAGS := -ffp-contract=off $(if $(filter x86_64 amd64,$(HOST_ARCH)),-msse -msse2 -mno-avx)
+SOFTFLOAT_DIR := $(SRC)/dcn/softfloat
+include $(SOFTFLOAT_DIR)/sources.mk
+ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+TESTS += $(BUILD)/dcn41_dml21_softfloat_test
+DML21_SF_FLAGS := -msoft-float -mno-sse -mno-mmx -mno-80387 -mno-avx -mno-red-zone \
+  -fno-jump-tables -ffp-contract=off -fvisibility=hidden
+DML21_SF_OBJS := $(patsubst $(DML21_DIR)/src/%.c,$(BUILD)/dml21-sf/%.o,$(DML21_C_SRCS))
+SOFTFLOAT_HOST_OBJS := $(patsubst $(SOFTFLOAT_DIR)/%.c,$(BUILD)/softfloat/%.o,$(SOFTFLOAT_C_SRCS))
+endif
 PRT_SPARSE_TEST := $(BUILD)/native_prt_sparse_test
 EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors $(BUILD)/scanout_copy_test \
   $(BUILD)/sdma_gcr_test $(BUILD)/sdma_dcc_test $(BUILD)/native_buffer_test \
@@ -99,7 +110,27 @@ $(BUILD)/dcn41_dml21_test: dcn41_dml21_test.cpp dml21-oracle/fixture.h dml21-ora
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 $(BUILD)/dcn41_dml21_test: $(SRC)/dcn/dcn41_det_pure.h ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_regs.h
 
--include $(DML21_OBJS:.o=.d) $(BUILD)/dml21-adapter.d
+ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+$(BUILD)/dml21-sf/%.o: $(DML21_DIR)/src/%.c $(DML21_DIR)/sources.mk Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 $(filter-out -std=c++17 -Wextra -Werror,$(CXXFLAGS)) $(DML21_CPPFLAGS) $(DML21_SF_FLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/dml21-adapter-sf.o: $(SRC)/dcn/dml21_adapter/dcn41_dml21_adapter.cpp $(DML21_DIR)/sources.mk Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(DML21_CPPFLAGS) $(DML21_SF_FLAGS) -Wno-missing-field-initializers -MMD -MP -c $< -o $@
+
+$(BUILD)/softfloat/%.o: $(SOFTFLOAT_DIR)/%.c $(SOFTFLOAT_DIR)/sources.mk Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 $(filter-out -std=c++17 -Wextra -Werror,$(CXXFLAGS)) $(SOFTFLOAT_CPPFLAGS) $(DML21_SF_FLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/dml21-bridge-kern.o: $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dml21_adapter/dcn41_dml21_adapter.h $(wildcard dalshim/*/*.h) Makefile | $(BUILD)
+	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -DKERNEL -pthread -MMD -MP -c $< -o $@
+
+$(BUILD)/dcn41_dml21_softfloat_test: dcn41_dml21_test.cpp dml21-oracle/fixture.h dml21-oracle/expected.h dml21-oracle/expected.inc $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_fams2_dml_pure.h $(SRC)/dcn/dcn41_fams2_pure.h $(DML21_DIR)/port/dmub_cmd.h ../../dcn41/dcn41_dmub.h $(SRC)/dcn/dml21_adapter/dcn41_dml21_adapter.h $(BUILD)/dml21-bridge-kern.o $(BUILD)/dml21-adapter-sf.o $(DML21_SF_OBJS) $(SOFTFLOAT_HOST_OBJS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DGARNET_DML21_KERNEL_BRIDGE_TEST -pthread $(filter %.cpp %.o,$^) -o $@
+$(BUILD)/dcn41_dml21_softfloat_test: $(SRC)/dcn/dcn41_det_pure.h ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_regs.h
+endif
+
+-include $(DML21_OBJS:.o=.d) $(BUILD)/dml21-adapter.d $(DML21_SF_OBJS:.o=.d) $(SOFTFLOAT_HOST_OBJS:.o=.d) $(if $(DML21_SF_OBJS),$(BUILD)/dml21-adapter-sf.d $(BUILD)/dml21-bridge-kern.d)
 
 $(BUILD)/dcn41_dml21_soc_test: dcn41_dml21_soc_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_dml21_soc.cpp $(SRC)/dcn/dcn41_dml21_soc.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/amd/smu_dal_pure.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/dcn/dcn41_mall_pure.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@

@@ -2,10 +2,6 @@
 #include "dcn41_mall_pure.h"
 #include "dml21_adapter/dcn41_dml21_adapter.h"
 
-#if defined(KERNEL)
-#error "DML2.1 SoC preparation uses the host reference model"
-#endif
-
 namespace rdna4dml {
 namespace {
 

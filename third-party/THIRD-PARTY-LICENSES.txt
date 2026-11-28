@@ -221,3 +221,45 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ==========================================================================
+
+==========================================================================
+LLVM compiler-rt builtins (Apache-2.0 WITH LLVM-exception)
+https://github.com/llvm/llvm-project
+Reference upstream revision: tag `llvmorg-21.1.8` @ 2078da43e25a4623cab2d0d60decddf709aaea28
+(`compiler-rt/lib/builtins` tree `d40d30131dbdeadb912784e774bda23adf4d63d8`)
+
+src/garnet/src/dcn/softfloat/ vendors the minimal pure-C single- and
+double-precision IEEE-754 soft-float builtins from compiler-rt/lib/builtins
+with minimal Mach-O/KERNEL header and wrapper adjustments (noted in
+src/garnet/src/dcn/softfloat/README.md and in each modified source file).
+==========================================================================
+Apache License, Version 2.0, January 2004 (http://www.apache.org/licenses/)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+---- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+==========================================================================

@@ -13,9 +13,6 @@
 #endif
 
 #if defined(KERNEL)
-#ifndef GARNET_DML21_COMPILE_ONLY
-#error "DML2.1 has no supported kernel FPU owner; these objects cannot run in the kext"
-#endif
 #ifndef INT_MIN
 #define INT_MIN (-__INT_MAX__ - 1)
 #endif

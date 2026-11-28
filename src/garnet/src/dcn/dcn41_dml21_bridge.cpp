@@ -2,11 +2,15 @@
 #include "dml21_adapter/dcn41_dml21_adapter.h"
 
 #if defined(KERNEL)
-#error "DML2.1 solve is host-only until XNU FPU ownership is verified"
-#endif
-
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/OSAtomic.h>
+#include <machine/machine_routines.h>
+#include <string.h>
+#else
 #include <cstdlib>
 #include <memory>
+#endif
 
 namespace rdna4dml {
 namespace {
@@ -66,20 +70,64 @@ bool validSoc(const Soc &soc) {
 	       validClockTable(soc.dppclk) && validClockTable(soc.dtbclk);
 }
 
+#if defined(KERNEL)
+// Dedicated non-IRQ lock serializing kernel soft-float DML2.1 solves so only
+// one ~1.84 MiB heap workspace/instance pair is allocated at a time.
+IOLock *gSolveLock = nullptr;
+
+IOLock *lockSolver() {
+	IOLock *lock = __atomic_load_n(&gSolveLock, __ATOMIC_ACQUIRE);
+	if (!lock) {
+		IOLock *fresh = IOLockAlloc();
+		if (!fresh) return nullptr;
+		if (!OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&gSolveLock)))
+			IOLockFree(fresh);
+		lock = __atomic_load_n(&gSolveLock, __ATOMIC_ACQUIRE);
+	}
+	if (!lock) return nullptr;
+	IOLockLock(lock);
+	return lock;
+}
+#endif
+
 } // namespace
 
 bool solve(const Input &input, Result &result) {
 	result = {};
+#if defined(KERNEL)
+	if (ml_at_interrupt_context()) return false;
+#endif
 	if (!input.count || input.count > kMaxStreams || !validSoc(input.soc) ||
 	    (input.enableSubVp && (!input.enableFams2 || !input.soc.mallMiB))) return false;
 	for (uint32_t index = 0; index < input.count; ++index)
 		if (!validStream(input.streams[index])) return false;
+#if defined(KERNEL)
+	IOLock *const lock = lockSolver();
+	if (!lock) return false;
+	const size_t workspaceBytes = dml21WorkspaceBytes();
+	const size_t instanceBytes = dml21InstanceBytes();
+	void *const workspace = workspaceBytes ? IOMalloc(workspaceBytes) : nullptr;
+	void *const instance = instanceBytes ? IOMalloc(instanceBytes) : nullptr;
+	bool ok = false;
+	if (workspace && instance) {
+		memset(workspace, 0, workspaceBytes);
+		memset(instance, 0, instanceBytes);
+		ok = solveWithDml21(input, result, workspace, instance);
+	}
+	if (instance) IOFree(instance, instanceBytes);
+	if (workspace) IOFree(workspace, workspaceBytes);
+	IOLockUnlock(lock);
+	if (ok) return true;
+	result = {};
+	return false;
+#else
 	using Allocation = std::unique_ptr<void, decltype(&std::free)>;
 	const Allocation workspace(std::calloc(1, dml21WorkspaceBytes()), &std::free);
 	const Allocation instance(std::calloc(1, dml21InstanceBytes()), &std::free);
 	if (workspace && instance && solveWithDml21(input, result, workspace.get(), instance.get())) return true;
 	result = {};
 	return false;
+#endif
 }
 
 } // namespace rdna4dml

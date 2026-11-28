@@ -315,7 +315,40 @@ static void mapFams21() {
 	puts("DML2.1 FAMS2.1 matched Linux CONFIG fields for permuted, split and fused SubVP routes");
 }
 
+#if defined(GARNET_DML21_KERNEL_BRIDGE_TEST)
+int gDalShimLockCount = 0;
+int gDalShimLockAllocFail = 0;
+static int gFakeIrqContext = 0;
+
+extern "C" {
+int ml_at_interrupt_context() { return gFakeIrqContext; }
+bool OSCompareAndSwapPtr(void *oldVal, void *newVal, void *volatile *addr) {
+	return __atomic_compare_exchange_n(addr, &oldVal, newVal, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+}
+
+static void kernelBridgeGuards() {
+	const auto valid = makeInput(fixture_socs[0], fixture_modes[0]);
+	gFakeIrqContext = 1;
+	gDalShimLockCount = 0;
+	rejects(valid);
+	assert(gDalShimLockCount == 0);
+	gFakeIrqContext = 0;
+	gDalShimLockAllocFail = 1;
+	rejects(valid);
+	assert(gDalShimLockCount == 0);
+	gDalShimLockAllocFail = 0;
+	Result result{};
+	assert(solve(valid, result));
+	assert(gDalShimLockCount == 1);
+	puts("DML2.1 kernel bridge enforced interrupt-context and lock guards");
+}
+#endif
+
 int main() {
+#if defined(GARNET_DML21_KERNEL_BRIDGE_TEST)
+	kernelBridgeGuards();
+#endif
 	invalidInput();
 	size_t index = 0;
 	for (const auto &soc : fixture_socs) {
