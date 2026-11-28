@@ -88,9 +88,19 @@ below matches the scripts directly.
   (`org.garnet.code-signing`) from the signing CA certificate.
 - `sign-with-anchor.sh`: signs userspace Mach-O binaries with the local CA via `rcodesign`.
 - `recover-uninstall.sh` / `com.garnet.recovery.plist`: self-contained boot recovery LaunchDaemon
-  triggered by `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` via UEFI NVRAM; clears the
-  flag first, uninstalls Garnet, writes `/Library/Logs/Garnet/recovery-complete.txt`, and leaves
-  the system on the safe desktop without rebooting.
+  triggered by `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` via UEFI NVRAM. It clears all
+  recovery keys first, consumes `GarnetRecoverEspStatus` to report `esp_modified=yes|no`, uninstalls
+  Garnet, writes `/Library/Logs/Garnet/recovery-complete.txt`, and leaves the system on the safe
+  desktop without rebooting. On ordinary boots it disarms `GarnetBootWatchdog` only after
+  `org.garnet.driver`, `org.garnet.accel`, and `WindowServer` remain healthy through a 15-second
+  dwell; parked boots and hung desktops keep the counter.
+- `Garnet.kext` arms `GarnetBootWatchdog` before any GPU hardware touch. Two incomplete boots
+  auto-park the third boot without claiming the PCI device. `garnetctl watchdog reset` (or the
+  Garnet.app parked banner) clears the counter and requires no ESP access; `garnet-watchdog=0`
+  bypasses counting. `GarnetRecover.efi` `[2]` restores a validated
+  `config.plist.garnet-pre-garnet` on its own booted ESP after saving
+  `config.plist.garnet-before-recover`; a missing or invalid baseline leaves the ESP untouched
+  and falls back to `garnetctl restore-oc --strip-only`.
 - `activate-native.sh`: runs at boot from `/Library/Application Support/Garnet/native/`.
   Requires `org.garnet.driver` to be boot-loaded, rejects legacy conflicting kexts, and late-loads
   `org.garnet.accel`. It checks `garnet-native/metal/metal-disp/metal-ws/apps/multisession` flags,
@@ -132,6 +142,7 @@ enforces completeness):
 `bash tools/rdna4/tests/recover-uninstall-test.sh` use local Git, plist, CA, and
 object fixtures to verify standalone `Garnet`/`GarnetAccel` identity rules, `Lilu`-dependency
 and legacy-token rejection, `GarnetAnchorInjector.kext` generation, recovery uninstall behavior,
+ESP status reporting, watchdog disarm/preserve behavior,
 the `garnet-delivery-v1` manifest contract, and local-source detection of dirty/untracked inputs
 while ignoring build outputs. The tests do not build or load a kext.
 

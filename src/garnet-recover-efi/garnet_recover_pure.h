@@ -20,6 +20,16 @@ extern "C" {
 
 #define GARNET_DISABLE_BOOT_ARGS "garnet=0 garnet-aux=0 garnet-rebar-compat=0"
 #define GARNET_RECOVER_ACTION_UNINSTALL "uninstall"
+#define GARNET_WATCHDOG_VAR_NAME "GarnetBootWatchdog"
+#define GARNET_ESP_STATUS_VAR_NAME "GarnetRecoverEspStatus"
+
+#define GARNET_ESP_STATUS_RESTORED "restored"
+#define GARNET_ESP_STATUS_SKIPPED_NO_BACKUP "skipped-no-backup"
+#define GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP "skipped-invalid-backup"
+#define GARNET_ESP_STATUS_ERROR "error"
+
+#define GARNET_PLIST_MIN_BYTES 64u
+#define GARNET_PLIST_MAX_BYTES (4u * 1024u * 1024u)
 
 /* Apple Boot GUID: 7C436110-AB2A-4BBB-A880-FE41995C9F82 */
 #define GARNET_APPLE_BOOT_GUID_INIT \
@@ -162,6 +172,47 @@ static inline garnet_recover_choice_t garnet_recover_decode_key(uint16_t scan_co
         return GARNET_MENU_SAFE_BOOT_UNINSTALL;
     }
     return GARNET_MENU_IGNORE;
+}
+
+static inline size_t garnet_recover_find_bytes(
+    const uint8_t *buf,
+    size_t len,
+    const uint8_t *needle,
+    size_t needle_len
+) {
+    if (needle_len == 0u || len < needle_len) {
+        return len;
+    }
+    for (size_t i = 0; i <= len - needle_len; ++i) {
+        size_t j = 0u;
+        while (j < needle_len && buf[i + j] == needle[j]) {
+            j++;
+        }
+        if (j == needle_len) {
+            return i;
+        }
+    }
+    return len;
+}
+
+static inline bool garnet_recover_validate_plist_bytes(const uint8_t *buf, size_t len) {
+    static const uint8_t kOpen[] = { '<', 'p', 'l', 'i', 's', 't' };
+    static const uint8_t kClose[] = { '<', '/', 'p', 'l', 'i', 's', 't', '>' };
+
+    if (buf == NULL || len < GARNET_PLIST_MIN_BYTES || len > GARNET_PLIST_MAX_BYTES) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        if (buf[i] == 0u) {
+            return false;
+        }
+    }
+    const size_t open = garnet_recover_find_bytes(buf, len, kOpen, sizeof(kOpen));
+    if (open >= len) {
+        return false;
+    }
+    const size_t close = garnet_recover_find_bytes(buf, len, kClose, sizeof(kClose));
+    return close < len && close > open;
 }
 
 #ifdef __cplusplus

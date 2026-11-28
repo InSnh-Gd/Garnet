@@ -98,6 +98,55 @@ static void test_key_decoding(void) {
     expect_true(garnet_recover_decode_key(0x0001u, 0u) == GARNET_MENU_IGNORE, "arrow scan code ignored");
 }
 
+static void fill_plist(uint8_t *buf, size_t len, const char *prefix, const char *suffix) {
+    memset(buf, 'x', len);
+    const size_t prefix_len = strlen(prefix);
+    const size_t suffix_len = strlen(suffix);
+    memcpy(buf, prefix, prefix_len);
+    memcpy(buf + len - suffix_len, suffix, suffix_len);
+}
+
+static void test_plist_validation(void) {
+    expect_true(strcmp(GARNET_WATCHDOG_VAR_NAME, "GarnetBootWatchdog") == 0, "watchdog variable name");
+    expect_true(strcmp(GARNET_ESP_STATUS_VAR_NAME, "GarnetRecoverEspStatus") == 0, "ESP status variable name");
+    expect_true(strcmp(GARNET_ESP_STATUS_RESTORED, "restored") == 0, "restored status");
+    expect_true(strcmp(GARNET_ESP_STATUS_SKIPPED_NO_BACKUP, "skipped-no-backup") == 0, "skipped-no-backup status");
+    expect_true(strcmp(GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP, "skipped-invalid-backup") == 0, "skipped-invalid-backup status");
+    expect_true(strcmp(GARNET_ESP_STATUS_ERROR, "error") == 0, "error status");
+    expect_true(GARNET_PLIST_MIN_BYTES == 64u, "minimum plist size");
+    expect_true(GARNET_PLIST_MAX_BYTES == 4u * 1024u * 1024u, "maximum plist size");
+
+    uint8_t buf[256];
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><plist version=\"1.0\">", "</plist>");
+    expect_true(garnet_recover_validate_plist_bytes(buf, 128u), "valid plist envelope");
+    fill_plist(buf, GARNET_PLIST_MIN_BYTES, "<plist version=\"1.0\">", "</plist>");
+    expect_true(garnet_recover_validate_plist_bytes(buf, GARNET_PLIST_MIN_BYTES), "valid at minimum size");
+    expect_true(!garnet_recover_validate_plist_bytes(NULL, 128u), "NULL buffer rejected");
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 63u), "63 bytes rejected");
+    expect_true(!garnet_recover_validate_plist_bytes(buf, GARNET_PLIST_MAX_BYTES + 1u), "over 4 MiB rejected");
+
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><plist version=\"1.0\">", "</plist>");
+    buf[64] = 0u;
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "embedded NUL rejected");
+
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><dict>", "</dict>");
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "missing <plist rejected");
+
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><plist version=\"1.0\">", "</array>");
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "missing </plist> rejected");
+
+    fill_plist(buf, 128u, "</plist><plist version=\"1.0\">", "</plist>");
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "close before open rejected");
+
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><plist version=\"1.0\">", "</plist>");
+    memcpy(buf, "<plist", 6u);
+    expect_true(garnet_recover_validate_plist_bytes(buf, 128u), "compact envelope accepted");
+
+    fill_plist(buf, 128u, "<?xml version=\"1.0\"?><plist version=\"1.0\">", "</plist>");
+    buf[127] = 0u;
+    expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "NUL at last byte rejected");
+}
+
 int main(void) {
     test_empty_and_null_boot_args();
     test_strip_and_preserve_tokens();
@@ -105,6 +154,7 @@ int main(void) {
     test_buffer_overflow_refused();
     test_exact_max_boundary();
     test_key_decoding();
+    test_plist_validation();
 
     if (g_failures != 0) {
         fprintf(stderr, "recover_pure_test: %d failure(s)\n", g_failures);

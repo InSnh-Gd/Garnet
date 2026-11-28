@@ -1,12 +1,14 @@
 /*
  * GarnetRecover.c — Standalone OpenCore Misc -> Tools UEFI safe-boot & recovery tool.
  *
- * MIT License. Zero ESP/disk filesystem writes; communicates solely via UEFI NVRAM:
- *   [1] Safe Boot Once: strips Garnet kill-switches, appends
- *       "garnet=0 garnet-aux=0 garnet-rebar-compat=0", clears GarnetRecoverAction.
- *   [2] Safe Boot & Uninstall Garnet: same safe boot-args + sets
- *       6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction = "uninstall".
- *   [Esc]/[Q] Cancel: modifies zero NVRAM variables and returns to OpenCore Picker.
+ * MIT License. NVRAM is always written through UEFI Runtime Services.
+ *   [1] Safe Boot Once: sets safe boot-args, clears the pending uninstall and
+ *       ESP status, preserves GarnetBootWatchdog, and writes zero ESP files.
+ *   [2] Safe Boot & Uninstall Garnet: sets safe boot-args, arms the uninstall,
+ *       clears GarnetBootWatchdog, then restores the validated
+ *       config.plist.garnet-pre-garnet baseline on the exact ESP it booted from.
+ *       The current config is first saved as config.plist.garnet-before-recover.
+ *   [Esc]/[Q] Cancel: modifies zero NVRAM variables and zero ESP files.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -21,10 +23,17 @@ typedef uint16_t CHAR16;
 typedef uint8_t  BOOLEAN;
 typedef void    *EFI_HANDLE;
 typedef void    *EFI_EVENT;
+typedef uint32_t EFI_MEMORY_TYPE;
+
+typedef struct EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
+typedef struct EFI_FILE_IO_TOKEN EFI_FILE_IO_TOKEN;
+typedef struct EFI_SYSTEM_TABLE EFI_SYSTEM_TABLE;
 
 #define EFI_ERROR_BIT        (1ULL << 63)
 #define EFI_SUCCESS          0ULL
+#define EFI_INVALID_PARAMETER (EFI_ERROR_BIT | 2ULL)
 #define EFI_BUFFER_TOO_SMALL (EFI_ERROR_BIT | 5ULL)
+#define EFI_DEVICE_ERROR     (EFI_ERROR_BIT | 7ULL)
 #define EFI_NOT_FOUND        (EFI_ERROR_BIT | 14ULL)
 
 #define EFI_VARIABLE_NON_VOLATILE       0x00000001u
@@ -33,6 +42,12 @@ typedef void    *EFI_EVENT;
 
 #define EFI_ATTR_NV_BS_RT (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
 #define EFI_ATTR_BS_RT    (EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+
+#define EFI_LOADER_DATA 2u
+
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
 
 typedef struct {
     uint32_t Data1;
@@ -53,6 +68,31 @@ typedef struct {
     uint16_t ScanCode;
     CHAR16   UnicodeChar;
 } EFI_INPUT_KEY;
+
+typedef struct {
+    uint16_t Year;
+    uint8_t  Month;
+    uint8_t  Day;
+    uint8_t  Hour;
+    uint8_t  Minute;
+    uint8_t  Second;
+    uint8_t  Pad1;
+    uint32_t Nanosecond;
+    int16_t  TimeZone;
+    uint8_t  Daylight;
+    uint8_t  Pad2;
+} EFI_TIME;
+
+typedef struct {
+    uint64_t Size;
+    uint64_t FileSize;
+    uint64_t PhysicalSize;
+    EFI_TIME CreateTime;
+    EFI_TIME LastAccessTime;
+    EFI_TIME ModificationTime;
+    uint64_t Attribute;
+    CHAR16   FileName[1];
+} EFI_FILE_INFO;
 
 typedef struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
 struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL {
@@ -104,14 +144,72 @@ typedef struct {
     void *AllocatePages;
     void *FreePages;
     void *GetMemoryMap;
-    void *AllocatePool;
-    void *FreePool;
+    EFI_STATUS (EFIAPI *AllocatePool)(EFI_MEMORY_TYPE PoolType, UINTN Size, void **Buffer);
+    void (EFIAPI *FreePool)(void *Buffer);
     void *CreateEvent;
     void *SetTimer;
     EFI_STATUS (EFIAPI *WaitForEvent)(UINTN NumberOfEvents, EFI_EVENT *Event, UINTN *Index);
+    void *SignalEvent;
+    void *CloseEvent;
+    void *CheckEvent;
+    void *InstallProtocolInterface;
+    void *ReinstallProtocolInterface;
+    void *UninstallProtocolInterface;
+    EFI_STATUS (EFIAPI *HandleProtocol)(EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface);
 } EFI_BOOT_SERVICES;
 
 typedef struct {
+    uint32_t Revision;
+    EFI_HANDLE       ParentHandle;
+    EFI_SYSTEM_TABLE *SystemTable;
+    EFI_HANDLE       DeviceHandle;
+    void            *FilePath;
+    void            *Reserved;
+    uint32_t         LoadOptionsSize;
+    void            *LoadOptions;
+} EFI_LOADED_IMAGE_PROTOCOL;
+
+struct EFI_FILE_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (EFIAPI *Open)(
+        EFI_FILE_PROTOCOL *This,
+        EFI_FILE_PROTOCOL **NewHandle,
+        const CHAR16 *FileName,
+        uint64_t OpenMode,
+        uint64_t Attributes
+    );
+    EFI_STATUS (EFIAPI *Close)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *Delete)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *Read)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *Write)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *GetPosition)(EFI_FILE_PROTOCOL *This, uint64_t *Position);
+    EFI_STATUS (EFIAPI *SetPosition)(EFI_FILE_PROTOCOL *This, uint64_t Position);
+    EFI_STATUS (EFIAPI *GetInfo)(EFI_FILE_PROTOCOL *This, EFI_GUID *InformationType, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *SetInfo)(EFI_FILE_PROTOCOL *This, EFI_GUID *InformationType, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *Flush)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *OpenEx)(
+        EFI_FILE_PROTOCOL *This,
+        EFI_FILE_PROTOCOL **NewHandle,
+        const CHAR16 *FileName,
+        uint64_t OpenMode,
+        uint64_t Attributes,
+        EFI_FILE_IO_TOKEN *Token
+    );
+    EFI_STATUS (EFIAPI *ReadEx)(EFI_FILE_PROTOCOL *This, EFI_FILE_IO_TOKEN *Token);
+    EFI_STATUS (EFIAPI *WriteEx)(EFI_FILE_PROTOCOL *This, EFI_FILE_IO_TOKEN *Token);
+    EFI_STATUS (EFIAPI *FlushEx)(EFI_FILE_PROTOCOL *This, EFI_FILE_IO_TOKEN *Token);
+};
+
+typedef struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (EFIAPI *OpenVolume)(
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
+        EFI_FILE_PROTOCOL **Root
+    );
+};
+
+struct EFI_SYSTEM_TABLE {
     EFI_TABLE_HEADER                 Hdr;
     CHAR16                          *FirmwareVendor;
     uint32_t                         FirmwareRevision;
@@ -123,7 +221,75 @@ typedef struct {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
     EFI_RUNTIME_SERVICES            *RuntimeServices;
     EFI_BOOT_SERVICES               *BootServices;
-} EFI_SYSTEM_TABLE;
+};
+
+_Static_assert(sizeof(EFI_TIME) == 16u, "EFI_TIME must be 16 bytes");
+_Static_assert(offsetof(EFI_FILE_INFO, CreateTime) == 24u, "EFI_FILE_INFO CreateTime offset");
+_Static_assert(offsetof(EFI_FILE_INFO, ModificationTime) == 56u, "EFI_FILE_INFO ModificationTime offset");
+_Static_assert(offsetof(EFI_FILE_INFO, Attribute) == 72u, "EFI_FILE_INFO Attribute offset");
+_Static_assert(offsetof(EFI_FILE_INFO, FileName) == 80u, "EFI_FILE_INFO FileName offset");
+_Static_assert(offsetof(EFI_LOADED_IMAGE_PROTOCOL, DeviceHandle) == 24u, "LoadedImage DeviceHandle offset");
+
+#define ASSERT_BOOT_SERVICES_SLOT(field, slot) \
+    _Static_assert( \
+        offsetof(EFI_BOOT_SERVICES, field) == sizeof(EFI_TABLE_HEADER) + (slot) * sizeof(void *), \
+        "EFI_BOOT_SERVICES " #field " slot mismatch" \
+    )
+ASSERT_BOOT_SERVICES_SLOT(RaiseTPL, 0);
+ASSERT_BOOT_SERVICES_SLOT(RestoreTPL, 1);
+ASSERT_BOOT_SERVICES_SLOT(AllocatePages, 2);
+ASSERT_BOOT_SERVICES_SLOT(FreePages, 3);
+ASSERT_BOOT_SERVICES_SLOT(GetMemoryMap, 4);
+ASSERT_BOOT_SERVICES_SLOT(AllocatePool, 5);
+ASSERT_BOOT_SERVICES_SLOT(FreePool, 6);
+ASSERT_BOOT_SERVICES_SLOT(CreateEvent, 7);
+ASSERT_BOOT_SERVICES_SLOT(SetTimer, 8);
+ASSERT_BOOT_SERVICES_SLOT(WaitForEvent, 9);
+ASSERT_BOOT_SERVICES_SLOT(SignalEvent, 10);
+ASSERT_BOOT_SERVICES_SLOT(CloseEvent, 11);
+ASSERT_BOOT_SERVICES_SLOT(CheckEvent, 12);
+ASSERT_BOOT_SERVICES_SLOT(InstallProtocolInterface, 13);
+ASSERT_BOOT_SERVICES_SLOT(ReinstallProtocolInterface, 14);
+ASSERT_BOOT_SERVICES_SLOT(UninstallProtocolInterface, 15);
+ASSERT_BOOT_SERVICES_SLOT(HandleProtocol, 16);
+#undef ASSERT_BOOT_SERVICES_SLOT
+
+_Static_assert(
+    offsetof(EFI_RUNTIME_SERVICES, GetVariable) == sizeof(EFI_TABLE_HEADER) + 6u * sizeof(void *),
+    "EFI_RUNTIME_SERVICES GetVariable slot mismatch"
+);
+_Static_assert(
+    offsetof(EFI_RUNTIME_SERVICES, SetVariable) == sizeof(EFI_TABLE_HEADER) + 8u * sizeof(void *),
+    "EFI_RUNTIME_SERVICES SetVariable slot mismatch"
+);
+_Static_assert(offsetof(EFI_SYSTEM_TABLE, RuntimeServices) == 88u, "EFI_SYSTEM_TABLE RuntimeServices offset");
+_Static_assert(offsetof(EFI_SYSTEM_TABLE, BootServices) == 96u, "EFI_SYSTEM_TABLE BootServices offset");
+_Static_assert(offsetof(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL, OpenVolume) == 8u, "SimpleFileSystem OpenVolume offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Open) == 8u, "FileProtocol Open offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Close) == 16u, "FileProtocol Close offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Delete) == 24u, "FileProtocol Delete offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Read) == 32u, "FileProtocol Read offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Write) == 40u, "FileProtocol Write offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, GetInfo) == 64u, "FileProtocol GetInfo offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, Flush) == 80u, "FileProtocol Flush offset");
+
+static EFI_GUID kLoadedImageProtocolGuid = {
+    0x5B1B31A1u, 0x9562u, 0x11D2u, { 0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu }
+};
+static EFI_GUID kSimpleFileSystemProtocolGuid = {
+    0x964E5B22u, 0x6459u, 0x11D2u, { 0x8Eu, 0x39u, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu }
+};
+static EFI_GUID kFileInfoGuid = {
+    0x09576E92u, 0x6D3Fu, 0x11D2u, { 0x8Eu, 0x39u, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu }
+};
+
+static const CHAR16 kBootArgsName[] = u"boot-args";
+static const CHAR16 kActionName[] = u"GarnetRecoverAction";
+static const CHAR16 kWatchdogName[] = u"GarnetBootWatchdog";
+static const CHAR16 kEspStatusName[] = u"GarnetRecoverEspStatus";
+static const CHAR16 kPreGarnetPath[] = u"\\EFI\\OC\\config.plist.garnet-pre-garnet";
+static const CHAR16 kConfigPath[] = u"\\EFI\\OC\\config.plist";
+static const CHAR16 kSnapshotPath[] = u"\\EFI\\OC\\config.plist.garnet-before-recover";
 
 static void print_str(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     if (st && st->ConOut && st->ConOut->OutputString) {
@@ -162,15 +328,31 @@ static EFI_STATUS set_nvram_var(
     return rc;
 }
 
-static void clear_nvram_var(EFI_RUNTIME_SERVICES *rt, const CHAR16 *name, EFI_GUID *guid) {
+static EFI_STATUS clear_nvram_var(EFI_RUNTIME_SERVICES *rt, const CHAR16 *name, EFI_GUID *guid) {
     EFI_STATUS rc = rt->SetVariable(name, guid, 0u, 0u, NULL);
-    if (rc != EFI_SUCCESS && rc != EFI_NOT_FOUND) {
-        (void)rt->SetVariable(name, guid, EFI_ATTR_NV_BS_RT, 0u, NULL);
+    if (rc == EFI_SUCCESS || rc == EFI_NOT_FOUND) {
+        return EFI_SUCCESS;
     }
+    rc = rt->SetVariable(name, guid, EFI_ATTR_BS_RT, 0u, NULL);
+    return (rc == EFI_SUCCESS || rc == EFI_NOT_FOUND) ? EFI_SUCCESS : rc;
+}
+
+static EFI_STATUS set_esp_status(EFI_SYSTEM_TABLE *st, const char *status) {
+    EFI_GUID garnet_guid = GARNET_VENDOR_GUID_INIT;
+    size_t len = 0u;
+    while (status[len] != '\0') {
+        len++;
+    }
+    return set_nvram_var(
+        st->RuntimeServices,
+        kEspStatusName,
+        &garnet_guid,
+        status,
+        (UINTN)len
+    );
 }
 
 static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st) {
-    static const CHAR16 kBootArgsName[] = u"boot-args";
     EFI_GUID apple_guid = GARNET_APPLE_BOOT_GUID_INIT;
     char existing[GARNET_BOOT_ARGS_BUF_SIZE];
     char updated[GARNET_BOOT_ARGS_BUF_SIZE];
@@ -193,12 +375,12 @@ static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st) {
     }
 
     size_t updated_len = 0u;
-    if (!garnet_recover_build_safe_boot_args(existing, (size_t)existing_size, updated, sizeof(updated), &updated_len)) {
+    if (!garnet_recover_build_safe_boot_args(
+            existing, (size_t)existing_size, updated, sizeof(updated), &updated_len)) {
         print_str(st, u"ERROR: Updated boot-args would exceed 1023-byte limit; NVRAM unchanged.\r\n");
         return EFI_BUFFER_TOO_SMALL;
     }
 
-    /* Write exact ASCII bytes without trailing NUL so macOS nvram -p stays clean. */
     rc = set_nvram_var(st->RuntimeServices, kBootArgsName, &apple_guid, updated, (UINTN)updated_len);
     if (rc != EFI_SUCCESS) {
         print_str(st, u"ERROR: Failed to write NVRAM boot-args.\r\n");
@@ -206,13 +388,370 @@ static EFI_STATUS apply_safe_boot_args(EFI_SYSTEM_TABLE *st) {
     return rc;
 }
 
+static EFI_STATUS open_booted_esp(
+    EFI_SYSTEM_TABLE *st,
+    EFI_HANDLE image_handle,
+    EFI_FILE_PROTOCOL **root
+) {
+    *root = NULL;
+    if (!st->BootServices || !st->BootServices->HandleProtocol) {
+        return EFI_NOT_FOUND;
+    }
+
+    EFI_LOADED_IMAGE_PROTOCOL *loaded_image = NULL;
+    EFI_STATUS rc = st->BootServices->HandleProtocol(
+        image_handle,
+        &kLoadedImageProtocolGuid,
+        (void **)&loaded_image
+    );
+    if (rc != EFI_SUCCESS || loaded_image == NULL || loaded_image->DeviceHandle == NULL) {
+        return rc != EFI_SUCCESS ? rc : EFI_NOT_FOUND;
+    }
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    rc = st->BootServices->HandleProtocol(
+        loaded_image->DeviceHandle,
+        &kSimpleFileSystemProtocolGuid,
+        (void **)&fs
+    );
+    if (rc != EFI_SUCCESS || fs == NULL || fs->OpenVolume == NULL) {
+        return rc != EFI_SUCCESS ? rc : EFI_NOT_FOUND;
+    }
+    return fs->OpenVolume(fs, root);
+}
+
+static EFI_STATUS read_exact(EFI_FILE_PROTOCOL *file, void *buffer, size_t len) {
+    uint8_t *bytes = (uint8_t *)buffer;
+    UINTN total = 0u;
+    while (total < (UINTN)len) {
+        UINTN chunk = (UINTN)len - total;
+        EFI_STATUS rc = file->Read(file, &chunk, bytes + total);
+        if (rc != EFI_SUCCESS) {
+            return rc;
+        }
+        if (chunk == 0u || chunk > (UINTN)len - total) {
+            return EFI_DEVICE_ERROR;
+        }
+        total += chunk;
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS write_exact(EFI_FILE_PROTOCOL *file, const void *buffer, size_t len) {
+    const uint8_t *bytes = (const uint8_t *)buffer;
+    UINTN total = 0u;
+    while (total < (UINTN)len) {
+        UINTN chunk = (UINTN)len - total;
+        EFI_STATUS rc = file->Write(file, &chunk, (void *)(bytes + total));
+        if (rc != EFI_SUCCESS) {
+            return rc;
+        }
+        if (chunk == 0u || chunk > (UINTN)len - total) {
+            return EFI_DEVICE_ERROR;
+        }
+        total += chunk;
+    }
+    return EFI_SUCCESS;
+}
+
+static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    for (size_t i = 0u; i < len; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ascii_equal(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    for (;;) {
+        if (*a != *b) {
+            return false;
+        }
+        if (*a == '\0') {
+            return true;
+        }
+        a++;
+        b++;
+    }
+}
+
+static EFI_STATUS read_file(
+    EFI_BOOT_SERVICES *bs,
+    EFI_FILE_PROTOCOL *root,
+    const CHAR16 *path,
+    uint8_t **out,
+    size_t *out_len,
+    size_t max_len
+) {
+    *out = NULL;
+    *out_len = 0u;
+    if (!bs || !bs->AllocatePool || !bs->FreePool || !root || !root->Open) {
+        return EFI_INVALID_PARAMETER;
+    }
+
+    EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS rc = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0u);
+    if (rc != EFI_SUCCESS) {
+        return rc;
+    }
+    if (!file->GetInfo || !file->Read || !file->Close) {
+        (void)file->Close(file);
+        return EFI_DEVICE_ERROR;
+    }
+
+    UINTN info_cap = 512u;
+    void *info_buf = NULL;
+    UINTN info_size = 0u;
+    for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
+        rc = bs->AllocatePool(EFI_LOADER_DATA, info_cap, &info_buf);
+        if (rc != EFI_SUCCESS) {
+            break;
+        }
+        info_size = info_cap;
+        rc = file->GetInfo(file, &kFileInfoGuid, &info_size, info_buf);
+        if (rc == EFI_BUFFER_TOO_SMALL && info_size > info_cap && info_size <= 65536u) {
+            bs->FreePool(info_buf);
+            info_buf = NULL;
+            info_cap = info_size;
+            continue;
+        }
+        break;
+    }
+    if (rc != EFI_SUCCESS ||
+        info_size < offsetof(EFI_FILE_INFO, FileName) + sizeof(CHAR16)) {
+        if (info_buf) {
+            bs->FreePool(info_buf);
+        }
+        (void)file->Close(file);
+        return rc != EFI_SUCCESS ? rc : EFI_DEVICE_ERROR;
+    }
+
+    const EFI_FILE_INFO *info = (const EFI_FILE_INFO *)info_buf;
+    const uint64_t file_size = info->FileSize;
+    bs->FreePool(info_buf);
+
+    if (file_size > max_len) {
+        (void)file->Close(file);
+        return EFI_BUFFER_TOO_SMALL;
+    }
+    if (file_size == 0u) {
+        return file->Close(file);
+    }
+
+    uint8_t *data = NULL;
+    rc = bs->AllocatePool(EFI_LOADER_DATA, (UINTN)file_size, (void **)&data);
+    if (rc == EFI_SUCCESS) {
+        rc = read_exact(file, data, (size_t)file_size);
+    }
+    const EFI_STATUS close_rc = file->Close(file);
+    if (rc == EFI_SUCCESS && close_rc != EFI_SUCCESS) {
+        rc = close_rc;
+    }
+    if (rc != EFI_SUCCESS) {
+        if (data) {
+            bs->FreePool(data);
+        }
+        return rc;
+    }
+
+    *out = data;
+    *out_len = (size_t)file_size;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS delete_file_if_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    if (!root || !root->Open) {
+        return EFI_INVALID_PARAMETER;
+    }
+    EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS rc = root->Open(
+        root,
+        &file,
+        path,
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+        0u
+    );
+    if (rc == EFI_NOT_FOUND) {
+        return EFI_SUCCESS;
+    }
+    if (rc != EFI_SUCCESS || !file->Delete) {
+        if (rc == EFI_SUCCESS && file->Close) {
+            (void)file->Close(file);
+        }
+        return rc != EFI_SUCCESS ? rc : EFI_DEVICE_ERROR;
+    }
+    // UEFI EFI_FILE_PROTOCOL.Delete() always closes the handle, even on error.
+    return file->Delete(file);
+}
+
+static EFI_STATUS create_and_write_file(
+    EFI_FILE_PROTOCOL *root,
+    const CHAR16 *path,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!root || !root->Open) {
+        return EFI_INVALID_PARAMETER;
+    }
+    EFI_FILE_PROTOCOL *file = NULL;
+    EFI_STATUS rc = root->Open(
+        root,
+        &file,
+        path,
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+        0u
+    );
+    if (rc != EFI_SUCCESS) {
+        return rc;
+    }
+    if (!file->Write || !file->Flush || !file->Close) {
+        (void)file->Close(file);
+        return EFI_DEVICE_ERROR;
+    }
+
+    rc = write_exact(file, data, len);
+    if (rc == EFI_SUCCESS) {
+        rc = file->Flush(file);
+    }
+    const EFI_STATUS close_rc = file->Close(file);
+    if (rc == EFI_SUCCESS && close_rc != EFI_SUCCESS) {
+        rc = close_rc;
+    }
+    return rc;
+}
+
+static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle) {
+    print_str(st, u"Restoring validated OpenCore baseline on the booted ESP...\r\n");
+
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_STATUS rc = open_booted_esp(st, image_handle, &root);
+    if (rc != EFI_SUCCESS || root == NULL) {
+        print_str(st, u"ERROR: Could not open the ESP this recovery tool was booted from.\r\n");
+        print_str(st, u"       No ESP files were changed.\r\n");
+        return GARNET_ESP_STATUS_ERROR;
+    }
+
+    uint8_t *pre_garnet = NULL;
+    size_t pre_garnet_len = 0u;
+    uint8_t *current = NULL;
+    size_t current_len = 0u;
+    uint8_t *verify = NULL;
+    size_t verify_len = 0u;
+    const char *result = GARNET_ESP_STATUS_ERROR;
+
+    rc = read_file(
+        st->BootServices,
+        root,
+        kPreGarnetPath,
+        &pre_garnet,
+        &pre_garnet_len,
+        GARNET_PLIST_MAX_BYTES
+    );
+    if (rc == EFI_NOT_FOUND) {
+        print_str(st, u"No config.plist.garnet-pre-garnet baseline exists on this ESP.\r\n");
+        print_str(st, u"ESP remains untouched; system-disk uninstall can still proceed safely.\r\n");
+        result = GARNET_ESP_STATUS_SKIPPED_NO_BACKUP;
+        goto done;
+    }
+    if (rc == EFI_BUFFER_TOO_SMALL) {
+        print_str(st, u"Baseline backup exceeds the 4 MiB safety limit; ESP remains untouched.\r\n");
+        result = GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP;
+        goto done;
+    }
+    if (rc != EFI_SUCCESS) {
+        print_str(st, u"ERROR: Failed to read config.plist.garnet-pre-garnet; ESP remains untouched.\r\n");
+        goto done;
+    }
+    if (!garnet_recover_validate_plist_bytes(pre_garnet, pre_garnet_len)) {
+        print_str(st, u"Baseline backup is not a valid plist envelope; ESP remains untouched.\r\n");
+        result = GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP;
+        goto done;
+    }
+
+    rc = read_file(
+        st->BootServices,
+        root,
+        kConfigPath,
+        &current,
+        &current_len,
+        GARNET_PLIST_MAX_BYTES
+    );
+    if (rc != EFI_SUCCESS || current_len == 0u) {
+        print_str(st, u"ERROR: Failed to read the current config.plist; ESP remains untouched.\r\n");
+        goto done;
+    }
+
+    rc = delete_file_if_exists(root, kSnapshotPath);
+    if (rc == EFI_SUCCESS) {
+        rc = create_and_write_file(root, kSnapshotPath, current, current_len);
+    }
+    if (rc != EFI_SUCCESS) {
+        print_str(st, u"ERROR: Failed to save config.plist.garnet-before-recover.\r\n");
+        print_str(st, u"       config.plist was not replaced.\r\n");
+        goto done;
+    }
+    print_str(st, u"Saved current config.plist as config.plist.garnet-before-recover.\r\n");
+
+    if (current) {
+        st->BootServices->FreePool(current);
+        current = NULL;
+        current_len = 0u;
+    }
+
+    rc = delete_file_if_exists(root, kConfigPath);
+    if (rc == EFI_SUCCESS) {
+        rc = create_and_write_file(root, kConfigPath, pre_garnet, pre_garnet_len);
+    }
+    if (rc != EFI_SUCCESS) {
+        print_str(st, u"ERROR: Failed to recreate config.plist from the validated baseline.\r\n");
+        print_str(st, u"       config.plist.garnet-before-recover preserves the previous file.\r\n");
+        goto done;
+    }
+
+    rc = read_file(
+        st->BootServices,
+        root,
+        kConfigPath,
+        &verify,
+        &verify_len,
+        pre_garnet_len
+    );
+    if (rc != EFI_SUCCESS || verify_len != pre_garnet_len ||
+        !bytes_equal(verify, pre_garnet, pre_garnet_len)) {
+        print_str(st, u"ERROR: Restored config.plist did not match the baseline byte-for-byte.\r\n");
+        print_str(st, u"       Use config.plist.garnet-pre-garnet or config.plist.garnet-before-recover to recover manually.\r\n");
+        goto done;
+    }
+
+    result = GARNET_ESP_STATUS_RESTORED;
+    print_str(st, u"OK: config.plist restored from the validated baseline and verified byte-for-byte.\r\n");
+
+done:
+    if (verify) {
+        st->BootServices->FreePool(verify);
+    }
+    if (current) {
+        st->BootServices->FreePool(current);
+    }
+    if (pre_garnet) {
+        st->BootServices->FreePool(pre_garnet);
+    }
+    if (root && root->Close) {
+        (void)root->Close(root);
+    }
+    return result;
+}
+
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
-    static const CHAR16 kActionName[] = u"GarnetRecoverAction";
     static const char kUninstall[] = GARNET_RECOVER_ACTION_UNINSTALL;
     EFI_GUID garnet_guid = GARNET_VENDOR_GUID_INIT;
-    (void)ImageHandle;
 
-    if (!SystemTable || !SystemTable->RuntimeServices || !SystemTable->ConIn || !SystemTable->ConOut) {
+    if (!SystemTable || !SystemTable->RuntimeServices || !SystemTable->BootServices ||
+        !SystemTable->ConIn || !SystemTable->ConOut) {
         return EFI_NOT_FOUND;
     }
 
@@ -221,13 +760,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     print_str(SystemTable, u"============================================================\r\n");
-    print_str(SystemTable, u" Garnet Safe Boot & Recovery Tool (Zero ESP Disk Writes)\r\n");
+    print_str(SystemTable, u" Garnet Safe Boot & Recovery Tool\r\n");
     print_str(SystemTable, u"============================================================\r\n\r\n");
     print_str(SystemTable, u"  [1] Safe Boot Once\r\n");
-    print_str(SystemTable, u"      Disable Garnet kexts for this boot only; keep driver installed.\r\n\r\n");
+    print_str(SystemTable, u"      Disable Garnet for this boot, preserve the watchdog counter,\r\n");
+    print_str(SystemTable, u"      clear pending recovery flags, and make zero ESP disk writes.\r\n\r\n");
     print_str(SystemTable, u"  [2] Safe Boot & Uninstall Garnet\r\n");
-    print_str(SystemTable, u"      Disable Garnet kexts and uninstall system-disk files on next macOS boot.\r\n");
-    print_str(SystemTable, u"      (Stays on safe desktop; restore config.plist via Garnet.app / restore-oc.)\r\n\r\n");
+    print_str(SystemTable, u"      Disable Garnet and uninstall system-disk files on the next boot.\r\n");
+    print_str(SystemTable, u"      If a validated config.plist.garnet-pre-garnet exists on this\r\n");
+    print_str(SystemTable, u"      booted ESP, save the current config as\r\n");
+    print_str(SystemTable, u"      config.plist.garnet-before-recover, then restore and verify it.\r\n");
+    print_str(SystemTable, u"      If no valid backup exists, the ESP remains untouched.\r\n\r\n");
     print_str(SystemTable, u"  [Esc] / [Q] Cancel and return to OpenCore Picker\r\n\r\n");
     print_str(SystemTable, u"Select [1], [2], or [Esc]: ");
 
@@ -255,11 +798,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     if (choice == GARNET_MENU_SAFE_BOOT_ONCE) {
-        clear_nvram_var(SystemTable->RuntimeServices, kActionName, &garnet_guid);
+        const EFI_STATUS action_rc = clear_nvram_var(
+            SystemTable->RuntimeServices, kActionName, &garnet_guid
+        );
+        const EFI_STATUS status_rc = clear_nvram_var(
+            SystemTable->RuntimeServices, kEspStatusName, &garnet_guid
+        );
+        if (action_rc != EFI_SUCCESS || status_rc != EFI_SUCCESS) {
+            print_str(SystemTable, u"WARNING: Could not clear all pending recovery flags in NVRAM.\r\n");
+        }
         print_str(SystemTable, u"OK: Safe boot-args set (garnet=0 garnet-aux=0 garnet-rebar-compat=0).\r\n");
-        print_str(SystemTable, u"    Pending uninstall flag cleared. Your ESP/config.plist was NOT modified.\r\n\r\n");
-        print_str(SystemTable, u"IMPORTANT: Boot macOS directly from OpenCore Picker now (do NOT reboot first).\r\n");
+        print_str(SystemTable, u"    Pending recovery flags cleared; GarnetBootWatchdog preserved.\r\n");
+        print_str(SystemTable, u"    Zero ESP disk writes were made.\r\n\r\n");
     } else {
+        const EFI_STATUS status_clear_rc = clear_nvram_var(
+            SystemTable->RuntimeServices, kEspStatusName, &garnet_guid
+        );
         rc = set_nvram_var(
             SystemTable->RuntimeServices,
             kActionName,
@@ -274,13 +828,48 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             (void)wait_key(SystemTable, &key);
             return rc;
         }
+
+        const EFI_STATUS watchdog_rc = clear_nvram_var(
+            SystemTable->RuntimeServices, kWatchdogName, &garnet_guid
+        );
+        if (watchdog_rc != EFI_SUCCESS) {
+            print_str(SystemTable, u"WARNING: Could not clear GarnetBootWatchdog; the recovery daemon will retry.\r\n");
+        }
+        if (status_clear_rc != EFI_SUCCESS) {
+            print_str(SystemTable, u"WARNING: Could not clear the previous GarnetRecoverEspStatus value.\r\n");
+        }
+
         print_str(SystemTable, u"OK: Safe boot-args set and GarnetRecoverAction=uninstall armed.\r\n");
-        print_str(SystemTable, u"    Your ESP/config.plist was NOT modified.\r\n\r\n");
-        print_str(SystemTable, u"IMPORTANT: Boot macOS directly from OpenCore Picker now (do NOT reboot first).\r\n");
-        print_str(SystemTable, u"           macOS will uninstall Garnet system-disk files and stay on safe desktop.\r\n");
+        print_str(SystemTable, u"    GarnetBootWatchdog cleared.\r\n\r\n");
+
+        const char *esp_status = restore_booted_esp(SystemTable, ImageHandle);
+        const EFI_STATUS status_rc = set_esp_status(SystemTable, esp_status);
+        if (status_rc != EFI_SUCCESS) {
+            print_str(SystemTable, u"ERROR: Could not record GarnetRecoverEspStatus in NVRAM.\r\n");
+            rc = status_rc;
+        }
+
+        if (ascii_equal(esp_status, GARNET_ESP_STATUS_RESTORED)) {
+            print_str(SystemTable, u"\r\nNext: boot macOS directly from the OpenCore Picker now.\r\n");
+            print_str(SystemTable, u"      macOS will uninstall Garnet system-disk files and stay on the safe desktop.\r\n");
+            print_str(SystemTable, u"      Reboot once afterward so OpenCore reloads the restored config.plist.\r\n");
+        } else {
+            print_str(SystemTable, u"\r\nNext: boot macOS directly from the OpenCore Picker now.\r\n");
+            print_str(SystemTable, u"      macOS will uninstall Garnet system-disk files and stay on the safe desktop.\r\n");
+            if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_NO_BACKUP)) {
+                print_str(SystemTable, u"      No pre-Garnet baseline was found; after booting run:\r\n");
+                print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");
+            } else if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP)) {
+                print_str(SystemTable, u"      The baseline was invalid; after booting run:\r\n");
+                print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");
+            } else {
+                print_str(SystemTable, u"      ESP restore failed; config.plist.garnet-before-recover was preserved if available.\r\n");
+                print_str(SystemTable, u"      After booting run garnetctl restore-oc on the mounted ESP.\r\n");
+            }
+        }
     }
 
     print_str(SystemTable, u"\r\nPress any key to return to OpenCore Picker...");
     (void)wait_key(SystemTable, &key);
-    return EFI_SUCCESS;
+    return rc;
 }

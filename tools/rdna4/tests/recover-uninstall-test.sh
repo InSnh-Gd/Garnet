@@ -9,20 +9,24 @@ mkdir -p "$BASE_TMP"
 WORK=$(mktemp -d "$BASE_TMP/garnet-recover-sh-test.XXXXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
+ACTION_KEY='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction'
+WATCHDOG_KEY='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+STATUS_KEY='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'
+
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
-# Mock nvram backed by a state file
 cat > "$WORK/mock-nvram" <<'EOF'
 #!/usr/bin/env bash
 state="$MOCK_NVRAM_STATE"
 log="$MOCK_NVRAM_LOG"
 printf 'nvram %s\n' "$*" >> "$log"
 if [ "${1:-}" = "-d" ]; then
-    rm -f "$state"
+    rm -f "$state/${2:-}"
     exit 0
 fi
-[ -f "$state" ] || exit 1
-printf '%s\t%s\n' "$1" "$(cat "$state")"
+file="$state/${1:-}"
+[ -f "$file" ] || exit 1
+printf '%s\t%s\n' "$1" "$(cat "$file")"
 EOF
 chmod 755 "$WORK/mock-nvram"
 
@@ -32,82 +36,244 @@ cat "$MOCK_KMUTIL_OUT"
 EOF
 chmod 755 "$WORK/mock-kmutil"
 
+cat > "$WORK/mock-pgrep" <<'EOF'
+#!/usr/bin/env bash
+[ "${MOCK_WINDOWSERVER:-1}" = "1" ]
+EOF
+chmod 755 "$WORK/mock-pgrep"
+
+cat > "$WORK/mock-ioreg" <<'EOF'
+#!/usr/bin/env bash
+cat "$MOCK_IOREG_OUT"
+EOF
+chmod 755 "$WORK/mock-ioreg"
+
 cat > "$WORK/mock-garnetctl" <<'EOF'
 #!/usr/bin/env bash
 printf 'garnetctl %s (GARNET_RECOVERY_DAEMON=%s)\n' "$*" "${GARNET_RECOVERY_DAEMON:-unset}" >> "$MOCK_CTL_LOG"
-# Verify NVRAM flag was ALREADY cleared before garnetctl runs!
-if [ -f "$MOCK_NVRAM_STATE" ]; then
-    printf 'ERROR: NVRAM flag still set when garnetctl ran!\n' >&2
+if [ -f "$MOCK_NVRAM_STATE/6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction" ]; then
+    printf 'ERROR: recovery action was not cleared before garnetctl ran!\n' >&2
     exit 99
 fi
 exit "${MOCK_CTL_EXIT:-0}"
 EOF
 chmod 755 "$WORK/mock-garnetctl"
 
-# Case 1: Normal boot (no NVRAM variable) -> exits 0, creates no logs, never calls garnetctl
+seed() {
+    local dir=$1
+    shift
+    mkdir -p "$dir"
+    while [ "$#" -ge 2 ]; do
+        printf '%s' "$2" > "$dir/$1"
+        shift 2
+    done
+}
+
+assert_absent() {
+    [ ! -f "$1" ] || fail "expected NVRAM key to be cleared: $1"
+}
+
+# Case 1: Normal boot, no action and no watchdog -> exits 0 with no logs or garnetctl.
+STATE1="$WORK/state1"
 LOGS1="$WORK/logs1"
 : > "$WORK/nvram1.log"
 : > "$WORK/ctl1.log"
 : > "$WORK/km1.out"
-MOCK_NVRAM_STATE="$WORK/nv1.state" MOCK_NVRAM_LOG="$WORK/nvram1.log" \
-MOCK_KMUTIL_OUT="$WORK/km1.out" MOCK_CTL_LOG="$WORK/ctl1.log" \
+: > "$WORK/ioreg1.out"
+seed "$STATE1"
+MOCK_NVRAM_STATE="$STATE1" MOCK_NVRAM_LOG="$WORK/nvram1.log" \
+MOCK_KMUTIL_OUT="$WORK/km1.out" MOCK_IOREG_OUT="$WORK/ioreg1.out" \
+MOCK_CTL_LOG="$WORK/ctl1.log" \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS1" \
     bash "$SCRIPT"
 [ ! -e "$LOGS1" ] || fail "Case 1 created logs on normal boot"
 [ ! -s "$WORK/ctl1.log" ] || fail "Case 1 unexpectedly ran garnetctl"
 
-# Case 2: Safe boot with GarnetRecoverAction=uninstall -> clears NVRAM first, runs garnetctl with GARNET_RECOVERY_DAEMON=1, writes recovery-complete.txt
+# Case 2: Uninstall with ESP status restored -> clears all flags, esp_modified=yes.
+STATE2="$WORK/state2"
 LOGS2="$WORK/logs2"
-printf 'uninstall%%00\n' > "$WORK/nv2.state"
+seed "$STATE2" "$ACTION_KEY" 'uninstall%00' "$WATCHDOG_KEY" '2' "$STATUS_KEY" 'restored'
 : > "$WORK/nvram2.log"
 : > "$WORK/ctl2.log"
 printf 'com.apple.kpi.bsd\n' > "$WORK/km2.out"
-MOCK_NVRAM_STATE="$WORK/nv2.state" MOCK_NVRAM_LOG="$WORK/nvram2.log" \
-MOCK_KMUTIL_OUT="$WORK/km2.out" MOCK_CTL_LOG="$WORK/ctl2.log" \
+: > "$WORK/ioreg2.out"
+MOCK_NVRAM_STATE="$STATE2" MOCK_NVRAM_LOG="$WORK/nvram2.log" \
+MOCK_KMUTIL_OUT="$WORK/km2.out" MOCK_IOREG_OUT="$WORK/ioreg2.out" MOCK_CTL_LOG="$WORK/ctl2.log" \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS2" GARNET_SYSROOT="$WORK/sysroot2" \
     bash "$SCRIPT"
-[ ! -f "$WORK/nv2.state" ] || fail "Case 2 did not clear NVRAM flag"
+assert_absent "$STATE2/$ACTION_KEY"
+assert_absent "$STATE2/$WATCHDOG_KEY"
+assert_absent "$STATE2/$STATUS_KEY"
 grep -Fq 'GARNET_RECOVERY_DAEMON=1' "$WORK/ctl2.log" || fail "Case 2 missing GARNET_RECOVERY_DAEMON=1"
 grep -Fq -- '--sysroot' "$WORK/ctl2.log" || fail "Case 2 did not pass sysroot"
 grep -Fqx 'status=UNINSTALLED' "$LOGS2/recovery-complete.txt" || fail "Case 2 missing status=UNINSTALLED"
+grep -Fqx 'esp_modified=yes' "$LOGS2/recovery-complete.txt" || fail "Case 2 missing esp_modified=yes"
 grep -Fqx 'auto_reboot=no' "$LOGS2/recovery-complete.txt" || fail "Case 2 missing auto_reboot=no"
-grep -Fqx 'esp_modified=no' "$LOGS2/recovery-complete.txt" || fail "Case 2 missing esp_modified=no"
+grep -Eq '^next_step=.*Reboot' "$LOGS2/recovery-complete.txt" || fail "Case 2 missing ready-to-reboot next_step"
 
-# Case 3: Garnet driver is actively loaded -> clears NVRAM flag, refuses uninstall, exits non-zero
+# Case 3: Missing baseline -> esp_modified=no and restore-oc --strip-only guidance.
+STATE3="$WORK/state3"
 LOGS3="$WORK/logs3"
-printf 'uninstall\n' > "$WORK/nv3.state"
+seed "$STATE3" "$ACTION_KEY" 'uninstall' "$WATCHDOG_KEY" '1' "$STATUS_KEY" 'skipped-no-backup'
 : > "$WORK/nvram3.log"
 : > "$WORK/ctl3.log"
-printf 'org.garnet.driver\n' > "$WORK/km3.out"
-rc=0
-MOCK_NVRAM_STATE="$WORK/nv3.state" MOCK_NVRAM_LOG="$WORK/nvram3.log" \
-MOCK_KMUTIL_OUT="$WORK/km3.out" MOCK_CTL_LOG="$WORK/ctl3.log" \
+printf 'com.apple.kpi.bsd\n' > "$WORK/km3.out"
+: > "$WORK/ioreg3.out"
+MOCK_NVRAM_STATE="$STATE3" MOCK_NVRAM_LOG="$WORK/nvram3.log" \
+MOCK_KMUTIL_OUT="$WORK/km3.out" MOCK_IOREG_OUT="$WORK/ioreg3.out" MOCK_CTL_LOG="$WORK/ctl3.log" \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS3" \
-    bash "$SCRIPT" || rc=$?
-[ "$rc" -ne 0 ] || fail "Case 3 should fail when org.garnet.driver is loaded"
-[ ! -f "$WORK/nv3.state" ] || fail "Case 3 must still clear NVRAM flag to avoid loop"
-[ ! -s "$WORK/ctl3.log" ] || fail "Case 3 must NOT invoke garnetctl when driver is loaded"
-[ ! -e "$LOGS3/recovery-complete.txt" ] || fail "Case 3 must NOT write recovery-complete.txt"
-grep -Fq 'REFUSED: Garnet kexts are actively loaded' "$LOGS3/recovery.log" || fail "Case 3 missing refusal log"
+    bash "$SCRIPT"
+assert_absent "$STATE3/$ACTION_KEY"
+assert_absent "$STATE3/$WATCHDOG_KEY"
+assert_absent "$STATE3/$STATUS_KEY"
+grep -Fqx 'esp_modified=no' "$LOGS3/recovery-complete.txt" || fail "Case 3 missing esp_modified=no"
+grep -Fq 'garnetctl restore-oc --strip-only' "$LOGS3/recovery-complete.txt" || fail "Case 3 missing restore-oc --strip-only guidance"
 
-# Case 4: Fallback to Garnet.app garnetctl when self-contained copy is missing
+# Case 4: Loaded Garnet kext -> clear NVRAM first, refuse uninstall, write no completion file.
+STATE4="$WORK/state4"
 LOGS4="$WORK/logs4"
-printf 'uninstall\n' > "$WORK/nv4.state"
+seed "$STATE4" "$ACTION_KEY" 'uninstall' "$WATCHDOG_KEY" '2' "$STATUS_KEY" 'restored'
 : > "$WORK/nvram4.log"
 : > "$WORK/ctl4.log"
-: > "$WORK/km4.out"
-MOCK_NVRAM_STATE="$WORK/nv4.state" MOCK_NVRAM_LOG="$WORK/nvram4.log" \
-MOCK_KMUTIL_OUT="$WORK/km4.out" MOCK_CTL_LOG="$WORK/ctl4.log" \
+printf 'org.garnet.driver\n' > "$WORK/km4.out"
+: > "$WORK/ioreg4.out"
+rc=0
+MOCK_NVRAM_STATE="$STATE4" MOCK_NVRAM_LOG="$WORK/nvram4.log" \
+MOCK_KMUTIL_OUT="$WORK/km4.out" MOCK_IOREG_OUT="$WORK/ioreg4.out" MOCK_CTL_LOG="$WORK/ctl4.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS4" \
+    bash "$SCRIPT" || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 4 should fail when org.garnet.driver is loaded"
+assert_absent "$STATE4/$ACTION_KEY"
+assert_absent "$STATE4/$WATCHDOG_KEY"
+assert_absent "$STATE4/$STATUS_KEY"
+[ ! -s "$WORK/ctl4.log" ] || fail "Case 4 must NOT invoke garnetctl when driver is loaded"
+[ ! -e "$LOGS4/recovery-complete.txt" ] || fail "Case 4 must NOT write recovery-complete.txt"
+grep -Fq 'REFUSED: Garnet kexts are actively loaded' "$LOGS4/recovery.log" || fail "Case 4 missing refusal log"
+
+# Case 5: Fallback to Garnet.app garnetctl when the self-contained copy is missing.
+STATE5="$WORK/state5"
+LOGS5="$WORK/logs5"
+seed "$STATE5" "$ACTION_KEY" 'uninstall'
+: > "$WORK/nvram5.log"
+: > "$WORK/ctl5.log"
+: > "$WORK/km5.out"
+: > "$WORK/ioreg5.out"
+MOCK_NVRAM_STATE="$STATE5" MOCK_NVRAM_LOG="$WORK/nvram5.log" \
+MOCK_KMUTIL_OUT="$WORK/km5.out" MOCK_IOREG_OUT="$WORK/ioreg5.out" MOCK_CTL_LOG="$WORK/ctl5.log" \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/nonexistent-self" GARNET_APP_CTL_BIN="$WORK/mock-garnetctl" \
-GARNET_LOGS_DIR="$LOGS4" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS5" \
     bash "$SCRIPT"
-grep -Fq 'garnetctl uninstall' "$WORK/ctl4.log" || fail "Case 4 failed app fallback"
+grep -Fq 'garnetctl uninstall' "$WORK/ctl5.log" || fail "Case 5 failed app fallback"
 
-printf 'PASS recover-uninstall-test (4/4 cases)\n'
+# Case 6: Healthy accelerated desktop -> watchdog disarmed after the dwell.
+STATE6="$WORK/state6"
+LOGS6="$WORK/logs6"
+seed "$STATE6" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram6.log"
+: > "$WORK/ctl6.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km6.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg6.out"
+MOCK_NVRAM_STATE="$STATE6" MOCK_NVRAM_LOG="$WORK/nvram6.log" \
+MOCK_KMUTIL_OUT="$WORK/km6.out" MOCK_IOREG_OUT="$WORK/ioreg6.out" MOCK_CTL_LOG="$WORK/ctl6.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS6" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE6/$WATCHDOG_KEY"
+grep -Fq 'Disarmed' "$LOGS6/recovery.log" || fail "Case 6 missing disarm log"
+[ ! -e "$LOGS6/recovery-complete.txt" ] || fail "Case 6 must not write recovery-complete.txt"
+[ ! -s "$WORK/ctl6.log" ] || fail "Case 6 must not run garnetctl"
+
+# Case 7: Parked boot (driver not loaded) -> preserve the watchdog counter.
+STATE7="$WORK/state7"
+LOGS7="$WORK/logs7"
+seed "$STATE7" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram7.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km7.out"
+: > "$WORK/ioreg7.out"
+MOCK_NVRAM_STATE="$STATE7" MOCK_NVRAM_LOG="$WORK/nvram7.log" \
+MOCK_KMUTIL_OUT="$WORK/km7.out" MOCK_IOREG_OUT="$WORK/ioreg7.out" MOCK_CTL_LOG="$WORK/ctl7.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS7" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE7/$WATCHDOG_KEY")" = '2' ] || fail "Case 7 parked boot lost the watchdog counter"
+[ ! -e "$LOGS7" ] || fail "Case 7 parked boot should exit before creating logs"
+
+# Case 8: Missing WindowServer -> preserve the watchdog counter.
+STATE8="$WORK/state8"
+LOGS8="$WORK/logs8"
+seed "$STATE8" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram8.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km8.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg8.out"
+MOCK_NVRAM_STATE="$STATE8" MOCK_NVRAM_LOG="$WORK/nvram8.log" \
+MOCK_KMUTIL_OUT="$WORK/km8.out" MOCK_IOREG_OUT="$WORK/ioreg8.out" MOCK_CTL_LOG="$WORK/ctl8.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS8" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE8/$WATCHDOG_KEY")" = '1' ] || fail "Case 8 missing WindowServer lost the watchdog counter"
+grep -Fq 'Watchdog preserved' "$LOGS8/recovery.log" || fail "Case 8 missing preservation log"
+
+# Case 9: Hung driver -> preserve the watchdog counter.
+STATE9="$WORK/state9"
+LOGS9="$WORK/logs9"
+seed "$STATE9" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram9.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km9.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Hung" = Yes\n' > "$WORK/ioreg9.out"
+MOCK_NVRAM_STATE="$STATE9" MOCK_NVRAM_LOG="$WORK/nvram9.log" \
+MOCK_KMUTIL_OUT="$WORK/km9.out" MOCK_IOREG_OUT="$WORK/ioreg9.out" MOCK_CTL_LOG="$WORK/ctl9.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS9" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE9/$WATCHDOG_KEY")" = '1' ] || fail "Case 9 hung driver lost the watchdog counter"
+grep -Fq 'Watchdog preserved' "$LOGS9/recovery.log" || fail "Case 9 missing preservation log"
+
+# Case 10: Bypassed watchdog (garnet-watchdog=0) -> preserve the watchdog counter.
+STATE10="$WORK/state10"
+LOGS10="$WORK/logs10"
+seed "$STATE10" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram10.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km10.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "bypassed"\n' > "$WORK/ioreg10.out"
+MOCK_NVRAM_STATE="$STATE10" MOCK_NVRAM_LOG="$WORK/nvram10.log" \
+MOCK_KMUTIL_OUT="$WORK/km10.out" MOCK_IOREG_OUT="$WORK/ioreg10.out" MOCK_CTL_LOG="$WORK/ctl10.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS10" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE10/$WATCHDOG_KEY")" = '2' ] || fail "Case 10 bypassed boot lost the watchdog counter"
+
+printf 'PASS recover-uninstall-test (10/10 cases)\n'
