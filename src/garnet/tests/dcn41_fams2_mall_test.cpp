@@ -88,7 +88,7 @@ void check_transaction() {
 	SimCab sim;
 	CabState state {};
 	CabFront front { AsicId::Navi44, 8u, 0u, 0u, 11u, kFront, 3840u * 2160u * 4u,
-	                 64u, 64u, true, true, true, false, false, false };
+	                 128u, 64u, true, true, true, false, false, false };
 	front.sealed = false;
 	expect(cab_enter(sim.ring, state, front, 11u) == DCN41_E_STATE && sim.writes.empty(), "unsealed data cannot arm CAB");
 	front.sealed = true;

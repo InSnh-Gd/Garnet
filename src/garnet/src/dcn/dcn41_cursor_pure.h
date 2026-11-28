@@ -48,22 +48,32 @@ constexpr uint32_t kMallUseForCursorBit       = (1u << 2);
 constexpr uint32_t kCursorSettingsDefault     = (3u << 8); // CHUNK_HDL_ADJUST = 3
 constexpr uint32_t kFp16One                   = 0x3c00u;
 
-constexpr uint32_t mall_cursor_bytes(bool enabled, uint32_t height) {
+constexpr uint32_t cursor_pitch_for_width(uint32_t width) {
+	return (width > 0u && width <= 64u) ? 64u : 128u;
+}
+
+constexpr uint32_t mall_cursor_bytes(bool enabled, uint32_t width, uint32_t height) {
 	if (!enabled) return 0u;
-	const uint32_t bytes = kCursorPitch * 4u *
+	const uint32_t pitch = cursor_pitch_for_width(width);
+	const uint32_t bytes = pitch * 4u *
 		((height == 0u || height > kCursorMaxDim) ? kCursorMaxDim : height);
 	return bytes <= kCursorSramBytes ? 0u :
 		((bytes + kMallBlockBytes - 1u) / kMallBlockBytes + 1u) * kMallBlockBytes;
 }
 
+constexpr uint32_t mall_cursor_bytes(bool enabled, uint32_t height) {
+	return mall_cursor_bytes(enabled, kCursorMaxDim, height);
+}
+
 constexpr bool mall_cursor_subvp_eligible(bool enabled, uint32_t width, uint32_t height) {
-	return !enabled || (width != 0u && width <= kCursorMaxDim && height != 0u &&
-		height <= kCursorSramBytes / (kCursorPitch * 4u));
+	if (!enabled) return true;
+	if (width == 0u || width > kCursorMaxDim || height == 0u || height > kCursorMaxDim) return false;
+	return cursor_pitch_for_width(width) * 4u * height <= kCursorSramBytes;
 }
 
 constexpr uint32_t mall_cursor_select(uint32_t current, uint32_t reservedBytes, bool enabled,
                                      uint32_t width, uint32_t height, bool phantom) {
-	const uint32_t bytes = mall_cursor_bytes(enabled, height);
+	const uint32_t bytes = mall_cursor_bytes(enabled, width, height);
 	return (current & ~kMallUseForCursorBit) |
 		(!phantom && width != 0u && width <= kCursorMaxDim && height != 0u &&
 		 height <= kCursorMaxDim && bytes != 0u && bytes <= reservedBytes ? kMallUseForCursorBit : 0u);
@@ -117,10 +127,11 @@ inline uint32_t otg_reg(uint32_t pipe, uint32_t baseOff) {
 	return baseOff + pipe * kSeg2OtgStride;
 }
 
-inline uint32_t cursor_control_word(bool enabled) {
+inline uint32_t cursor_control_word(bool enabled, uint32_t width = kCursorMaxDim) {
 	// bit 0: CURSOR_ENABLE, bit 2: CURSOR_REQ_MODE=1, bits 9:8: MODE=2 (ARGB premult),
-	// bits 17:16: PITCH=1 (128 px), bits 25:24: LINES_PER_CHUNK=2 (4 lines/chunk).
-	return (enabled ? 1u : 0u) | (1u << 2) | (2u << 8) | (1u << 16) | (2u << 24);
+	// bits 17:16: PITCH=0 (64 px) or 1 (128 px), bits 25:24: LINES_PER_CHUNK=2 (4 lines/chunk).
+	const uint32_t pitchSel = (cursor_pitch_for_width(width) == 64u) ? 0u : 1u;
+	return (enabled ? 1u : 0u) | (1u << 2) | (2u << 8) | (pitchSel << 16) | (2u << 24);
 }
 
 inline uint32_t cursor_cm_control_word(bool enabled) {
@@ -138,7 +149,8 @@ inline uint32_t premultiply_argb(uint32_t argb) {
 	return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-inline void pack_cursor_128x128(const uint32_t *src, uint32_t srcW, uint32_t srcH, uint32_t *dst) {
+inline void pack_cursor_with_pitch(const uint32_t *src, uint32_t srcW, uint32_t srcH,
+                                   uint32_t pitch, uint32_t *dst) {
 	if (!dst) return;
 	for (uint32_t i = 0u; i < kCursorPixels; ++i) dst[i] = 0u;
 	if (!src || srcW == 0u || srcH == 0u) return;
@@ -146,11 +158,19 @@ inline void pack_cursor_128x128(const uint32_t *src, uint32_t srcW, uint32_t src
 	const uint32_t copyH = (srcH < kCursorMaxDim) ? srcH : kCursorMaxDim;
 	for (uint32_t y = 0u; y < copyH; ++y) {
 		const uint32_t *srcRow = src + static_cast<size_t>(y) * srcW;
-		uint32_t *dstRow = dst + static_cast<size_t>(y) * kCursorPitch;
+		uint32_t *dstRow = dst + static_cast<size_t>(y) * pitch;
 		for (uint32_t x = 0u; x < copyW; ++x) {
 			dstRow[x] = premultiply_argb(srcRow[x]);
 		}
 	}
+}
+
+inline void pack_cursor_surface(const uint32_t *src, uint32_t srcW, uint32_t srcH, uint32_t *dst) {
+	pack_cursor_with_pitch(src, srcW, srcH, cursor_pitch_for_width(srcW), dst);
+}
+
+inline void pack_cursor_128x128(const uint32_t *src, uint32_t srcW, uint32_t srcH, uint32_t *dst) {
+	pack_cursor_with_pitch(src, srcW, srcH, kCursorPitch, dst);
 }
 
 inline bool plan_cursor_slot(uint64_t bar0Phys, uint64_t bar0Size,
@@ -234,16 +254,19 @@ inline bool clear_cursor_mall(const CursorHw &hw, uint32_t pipe) {
 	       ((current & kMallUseForCursorBit) == 0u || hw.wrSeg2(hw.cookie, reg, current & ~kMallUseForCursorBit));
 }
 
-inline bool cursor_write_visibility(const CursorHw &hw, uint32_t pipe, bool enabled) {
-	const bool hubpOk = hw.wrSeg2(hw.cookie, hubp_reg(pipe, kSeg2HubpCursorControl), cursor_control_word(enabled));
+inline bool cursor_write_visibility(const CursorHw &hw, uint32_t pipe, bool enabled,
+                                    uint32_t width = kCursorMaxDim) {
+	const bool hubpOk = hw.wrSeg2(hw.cookie, hubp_reg(pipe, kSeg2HubpCursorControl),
+	                              cursor_control_word(enabled, width));
 	const bool cmOk = hw.wrSeg2(hw.cookie, dpp_reg(pipe, kSeg2DppCursorCmControl), cursor_cm_control_word(enabled));
 	return hubpOk && cmOk;
 }
 
-inline bool cursor_set_visibility(const CursorHw &hw, uint32_t pipe, bool enabled) {
+inline bool cursor_set_visibility(const CursorHw &hw, uint32_t pipe, bool enabled,
+                                  uint32_t width = kCursorMaxDim) {
 	const bool mallCleared = clear_cursor_mall(hw, pipe);
 	if (enabled && !mallCleared) return false;
-	return cursor_write_visibility(hw, pipe, enabled) && mallCleared;
+	return cursor_write_visibility(hw, pipe, enabled, width) && mallCleared;
 }
 
 inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
@@ -272,14 +295,15 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
 	ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorHotSpot), pos.hotReg);
 	ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorDstOffset), pos.dstOffset);
 	if (cfg.enabled)
-		ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorControl), cursor_control_word(true));
+		ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorControl),
+		                     cursor_control_word(true, cfg.width));
 	ok = ok && hw.wrSeg2(hw.cookie, dpp_reg(cfg.pipe, kSeg2DppCursorCmScaleGY), kFp16One);
 	ok = ok && hw.wrSeg2(hw.cookie, dpp_reg(cfg.pipe, kSeg2DppCursorCmScaleRB), kFp16One);
 	ok = ok && hw.wrSeg2(hw.cookie, dpp_reg(cfg.pipe, kSeg2DppCursorCmMatrix), 0u);
 	if (cfg.enabled)
 		ok = ok && hw.wrSeg2(hw.cookie, dpp_reg(cfg.pipe, kSeg2DppCursorCmControl), cursor_cm_control_word(true));
 	else
-		ok = cursor_write_visibility(hw, cfg.pipe, false) && ok;
+		ok = cursor_write_visibility(hw, cfg.pipe, false, cfg.width) && ok;
 	ok = hw.wrSeg2(hw.cookie, lockReg, 0u) && ok;
 	return ok;
 }
@@ -302,7 +326,7 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
 	ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorHotSpot), pos.hotReg);
 	ok = ok && hw.wrSeg2(hw.cookie, hubp_reg(cfg.pipe, kSeg2HubpCursorDstOffset), pos.dstOffset);
 	if (visibilityChanged) {
-		if (!cfg.enabled || ok) ok = cursor_set_visibility(hw, cfg.pipe, cfg.enabled) && ok;
+		if (!cfg.enabled || ok) ok = cursor_set_visibility(hw, cfg.pipe, cfg.enabled, cfg.width) && ok;
 	}
 	ok = hw.wrSeg2(hw.cookie, lockReg, 0u) && ok;
 	return ok;

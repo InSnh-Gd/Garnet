@@ -557,10 +557,10 @@ uint32_t mmio_rd_seg(const MmioAccess *m, uint32_t segIdx, uint32_t off) {
 bool mmio_wr_seg(const MmioAccess *m, uint32_t segIdx, uint32_t off, uint32_t val) {
 	if (!m || !m->rmmio) return false;
 	const uint32_t base = (segIdx == 1u) ? m->seg1Base : m->seg2Base;
-	const uint32_t absDw = base + off;
-	if (absDw >= m->rmmioDwords || !dcn41_abs_allowed(absDw)) return false;
+	const uint64_t dw = static_cast<uint64_t>(base) + off;
+	if (dw >= m->rmmioDwords || dw > UINT32_MAX || !dcn41_abs_allowed(static_cast<uint32_t>(dw))) return false;
 	// Never read back FIFO data ports (e.g. VPG_GENERIC_PACKET_DATA) after writing.
-	m->rmmio[absDw] = val;
+	m->rmmio[dw] = val;
 	return true;
 }
 
@@ -596,6 +596,14 @@ uint32_t cursor_rd_seg2(void *cookie, uint32_t seg2Off) {
 
 bool cursor_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
 	return mmio_wr_seg(static_cast<const MmioAccess *>(cookie), 2u, seg2Off, val);
+}
+
+uint32_t det_mmio_read_seg1(void *cookie, uint32_t seg1Off) {
+	return mmio_rd_seg(static_cast<const MmioAccess *>(cookie), 1u, seg1Off);
+}
+
+bool det_mmio_write_seg1(void *cookie, uint32_t seg1Off, uint32_t val) {
+	return mmio_wr_seg(static_cast<const MmioAccess *>(cookie), 1u, seg1Off, val);
 }
 
 bool modeset_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
@@ -856,7 +864,8 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 
 	++fUclkWatchGeneration;
 	fUclkWatchNeedsArm = false;
-	const rdna4det::Hw detHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
+	const rdna4det::Hw detHw { &ctx->mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us,
+	                           det_mmio_read_seg1, det_mmio_write_seg1 };
 	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
 		const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(driver);
 		disarmFams2Locked(driver, &detHw, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
@@ -1530,8 +1539,10 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 	} else {
 		MmioAccess mmio {};
 		const bool mapped = (fPci && d) && acquire_mmio(fPci, d, &mmio);
-		const rdna4det::Hw hw = mapped ? rdna4det::Hw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us }
-		                               : rdna4det::Hw {};
+		const rdna4det::Hw hw = mapped
+			? rdna4det::Hw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us,
+			                 det_mmio_read_seg1, det_mmio_write_seg1 }
+			: rdna4det::Hw {};
 		dr = rdna4fams2rt::kernel_disarm(fFams2State, d, ownerId, hw, reason, pinUclk);
 		if (mapped) release_mmio(mmio);
 	}
@@ -1710,7 +1721,8 @@ void AMDGarnetPrimaryFramebuffer::optimizeDet0AndUclkLocked(GarnetDriver *driver
 	if (!driver || !fPci || fStopping || system_display_transitions_blocked()) return;
 	MmioAccess mmio {};
 	if (!acquire_mmio(fPci, driver, &mmio)) return;
-	const rdna4det::Hw detHw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us };
+	const rdna4det::Hw detHw { &mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us,
+	                           det_mmio_read_seg1, det_mmio_write_seg1 };
 
 	rdna4fbprimary::TimingSpec ts {};
 	const bool haveTs = rdna4fbprimary::timingSpecForMode(fModeTable, fCurrentMode, &ts);
@@ -3442,7 +3454,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
 		return kIOReturnUnsupported;
 	}
 
-	rdna4cursor::pack_cursor_128x128(fCursorStaging, info.cursorWidth, info.cursorHeight,
+	rdna4cursor::pack_cursor_surface(fCursorStaging, info.cursorWidth, info.cursorHeight,
 	                                 fCursorVram);
 	__sync_synchronize();
 

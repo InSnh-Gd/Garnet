@@ -25,10 +25,12 @@ void expect(bool cond, const char *msg) {
 	}
 }
 
-bool seg2_write_allowed(uint32_t seg2Off) {
-	const uint32_t abs = dcn41_allow_expected_segs[2] + seg2Off;
+bool dcn41_abs_allowed(uint32_t abs) {
 	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i) {
 		if (abs >= dcn41_hard_deny[i].abs_lo && abs <= dcn41_hard_deny[i].abs_hi) return false;
+	}
+	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i) {
+		if (abs >= dcn41_deny_blocks[i].abs_lo && abs <= dcn41_deny_blocks[i].abs_hi) return false;
 	}
 	for (uint32_t i = 0u; i < DCN41_ALLOW_RANGE_COUNT; ++i) {
 		if (abs >= dcn41_allow_ranges[i].abs_lo && abs <= dcn41_allow_ranges[i].abs_hi) return true;
@@ -36,9 +38,19 @@ bool seg2_write_allowed(uint32_t seg2Off) {
 	return false;
 }
 
+bool seg1_write_allowed(uint32_t seg1Off) {
+	return dcn41_abs_allowed(dcn41_allow_expected_segs[1] + seg1Off);
+}
+
+bool seg2_write_allowed(uint32_t seg2Off) {
+	return dcn41_abs_allowed(dcn41_allow_expected_segs[2] + seg2Off);
+}
+
 struct MockRuntime {
 	std::map<uint32_t, uint32_t> regs;
+	std::map<uint32_t, uint32_t> seg1Regs;
 	std::vector<uint32_t> writeLog;
+	std::vector<uint32_t> seg1WriteLog;
 	std::vector<std::string> events;
 	std::vector<dcn41_dmub_cmd> dmubCmds;
 	bool allowlistViolation = false;
@@ -104,7 +116,9 @@ struct MockRuntime {
 
 	void reset_single_pipe(uint32_t mainPipe = 0u) {
 		regs.clear();
+		seg1Regs.clear();
 		writeLog.clear();
+		seg1WriteLog.clear();
 		events.clear();
 		dmubCmds.clear();
 		allowlistViolation = false;
@@ -122,14 +136,24 @@ struct MockRuntime {
 
 		regs[DCN41_CC_DC_PIPE_DIS] = 0u;
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+			const uint32_t hb = p * rdna4det::kSeg2HubpStride;
+			const uint32_t ob = p * rdna4modeset::kSeg2OtgStride;
+			regs[rdna4fams2rt::kSeg2Domain0PgStatus + p * rdna4fams2rt::kSeg2DomainPgStride] = 0x10000000u;
 			if (p == mainPipe) {
-				regs[rdna4det::kSeg2Otg0Control + p * rdna4det::kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+				regs[rdna4det::kSeg2Otg0Control + ob] = rdna4det::kOtgActiveMask;
+				regs[rdna4modeset::kSeg2Otg0HTimingCntl + ob] = 0x00000101u;
 				regs[DCN41_HUBP_DCHUBP_CNTL(p)] =
 				    (p << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
 				    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
+				seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + p * 4u] = 0x0000d010u;
 			} else {
-				regs[rdna4det::kSeg2Otg0Control + p * rdna4det::kSeg2OtgStride] = 0u;
-				regs[DCN41_HUBP_DCHUBP_CNTL(p)] = DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK;
+				// Cold dark pipe reset values (HUBP_BLANK_EN=0, IN_BLANK=1, NO_OUTSTANDING_REQ=1,
+				// HUBP_CLOCK_ENABLE=0, OTG_DISABLE_POINT_CNTL=2, DOMAIN_PG_STATUS[1:0]=0).
+				regs[rdna4det::kSeg2Otg0Control + ob] = 0x00000200u;
+				regs[DCN41_HUBP_DCHUBP_CNTL(p)] = 0x000f000au | (p << 4u);
+				regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + hb] = 0x00500000u;
+				regs[rdna4fams2rt::kSeg2HubpReq0FlipCtrl2 + hb] = rdna4fams2rt::kHubpFlipCtrl2GslBit;
+				seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + p * 4u] = 0x0000c000u;
 			}
 		}
 		seed_main_hubp_surface(mainPipe);
@@ -155,6 +179,23 @@ struct MockRuntime {
 			sum += (req > cur) ? req : cur;
 		}
 		return sum;
+	}
+
+	static uint32_t rd_seg1(void *cookie, uint32_t off) {
+		auto *self = static_cast<MockRuntime *>(cookie);
+		auto it = self->seg1Regs.find(off);
+		return (it != self->seg1Regs.end()) ? it->second : 0u;
+	}
+
+	static bool wr_seg1(void *cookie, uint32_t off, uint32_t val) {
+		auto *self = static_cast<MockRuntime *>(cookie);
+		if (!seg1_write_allowed(off)) {
+			self->allowlistViolation = true;
+			return false;
+		}
+		self->seg1WriteLog.push_back(off);
+		self->seg1Regs[off] = val;
+		return true;
 	}
 
 	static uint32_t rd_seg2(void *cookie, uint32_t off) {
@@ -188,12 +229,20 @@ struct MockRuntime {
 
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			const uint32_t ob = p * rdna4modeset::kSeg2OtgStride;
+			const uint32_t odmB = p * rdna4modeset::kSeg2OdmStride;
 			if (off == rdna4modeset::kSeg2Otg0ClkCtrl + ob) {
 				if ((val & 1u) != 0u) val |= (1u << 8);
 				else val &= ~(1u << 8);
+			} else if (off == rdna4modeset::kSeg2OptcInClkCtrl + odmB) {
+				if ((val & 2u) != 0u) val |= rdna4fams2rt::kOptcInClkOnBit;
+				else val &= ~rdna4fams2rt::kOptcInClkOnBit;
 			} else if (off == rdna4modeset::kSeg2Otg0Control + ob) {
 				if ((val & 1u) == 0u) val &= ~(1u << 16);
 				else val |= (1u << 16);
+			} else if (off == DCN41_HUBP_DCHUBP_CNTL(p)) {
+				if ((val & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u) {
+					val |= rdna4fams2rt::kHubpNoOutstandingReqMask | rdna4fams2rt::kHubpInBlankMask;
+				}
 			}
 		}
 
@@ -242,7 +291,7 @@ struct MockRuntime {
 
 	rdna4fams2rt::RuntimeOps ops() {
 		rdna4fams2rt::RuntimeOps o {};
-		o.hw = { this, rd_seg2, wr_seg2, delay_us };
+		o.hw = { this, rd_seg2, wr_seg2, delay_us, rd_seg1, wr_seg1 };
 		o.cookie = this;
 		o.dalActive = ops_dal_active;
 		o.dalFaulted = ops_dal_faulted;
@@ -429,14 +478,52 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		if (expectSubvp) {
 			expect(arm.phantomPipe == tc.expectedPhantom,
 			       "SubVP selects the first non-conflicting idle phantom pipe");
-			const uint32_t phOb = tc.expectedPhantom * rdna4modeset::kSeg2OtgStride;
+			const uint32_t phPipe = tc.expectedPhantom;
+			const uint32_t phOb = phPipe * rdna4modeset::kSeg2OtgStride;
+			const uint32_t phOdm = phPipe * rdna4modeset::kSeg2OdmStride;
 			const uint32_t mh = tc.mainPipe * rdna4det::kSeg2HubpStride;
-			const uint32_t ph = tc.expectedPhantom * rdna4det::kSeg2HubpStride;
+			const uint32_t ph = phPipe * rdna4det::kSeg2HubpStride;
 			const auto &pv = plan.solved.streams[0].phantomVertical;
 			const uint32_t phVBlankEnd = (pv.total - pv.active) - pv.frontPorch;
-			expect(hw.regs[rdna4modeset::kSeg2Otg0VTotal + phOb] == pv.total - 1u &&
-			       (hw.regs[rdna4modeset::kSeg2Otg0Control + phOb] & rdna4det::kOtgActiveMask) == 0u,
-			       "phantom OTG timing is programmed with OTG_MASTER_EN left off");
+			const uint64_t pixHz = static_cast<uint64_t>(tc.mode.pixelKHz) * 1000ull;
+			const uint64_t refHz = static_cast<uint64_t>(plan.input.soc.references.dpRefKHz) * 1000ull;
+			const uint32_t wantDtoInt = static_cast<uint32_t>(pixHz / refHz);
+			const uint32_t wantDtoPhase = static_cast<uint32_t>(pixHz - wantDtoInt * refHz);
+			const uint32_t wantDtoMod = static_cast<uint32_t>(refHz);
+			const uint32_t dtbShift = 3u * phPipe;
+			const uint32_t divShift = 1u + 5u * phPipe;
+
+			expect((hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable5] & (1u << phPipe)) != 0u &&
+			       ((hw.seg1Regs[rdna4fams2rt::kSeg1DtbclkPCntl] >> dtbShift) & 0x7u) == 0x4u &&
+			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Phase + phPipe * 4u] == wantDtoPhase &&
+			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Modulo + phPipe * 4u] == wantDtoMod &&
+			       ((hw.seg1Regs[rdna4modeset::kSeg1OtgPixRateDiv] >> divShift) & 0xfu) == wantDtoInt &&
+			       (hw.seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + phPipe * 4u] &
+			        rdna4fams2rt::kOtgPixRateDpDtoBits) == rdna4fams2rt::kOtgPixRateDpDtoBits,
+			       "phantom virtual DP DTO and DTBCLK_P seg1 pixel clock registers are programmed");
+			expect((hw.regs[rdna4modeset::kSeg2OptcInClkCtrl + phOdm] &
+			        (3u | rdna4fams2rt::kOptcInClkOnBit)) == (3u | rdna4fams2rt::kOptcInClkOnBit) &&
+			       hw.regs[rdna4modeset::kSeg2OptcDataSrcSel + phOdm] ==
+			           (rdna4fams2rt::kOptcDataSrcBypassMask | (phPipe << 16)) &&
+			       hw.regs[rdna4modeset::kSeg2OptcMemCfg + phOdm] == 0u &&
+			       hw.regs[rdna4modeset::kSeg2Otg0HTimingCntl + phOb] ==
+			           hw.regs[rdna4modeset::kSeg2Otg0HTimingCntl + tc.mainPipe * rdna4modeset::kSeg2OtgStride] &&
+			       (hw.regs[rdna4fams2rt::kSeg2OppPipe0Control + phPipe * rdna4fams2rt::kSeg2OppPipeStride] &
+			        rdna4fams2rt::kOppPipeClockEnableBit) != 0u &&
+			       (hw.regs[rdna4modeset::kSeg2Vtg0Control + phPipe] & (1u << 31)) != 0u &&
+			       hw.regs[rdna4modeset::kSeg2Otg0VTotal + phOb] == pv.total - 1u &&
+			       (hw.regs[rdna4modeset::kSeg2Otg0Control + phOb] &
+			        (rdna4det::kOtgActiveMask | rdna4fams2rt::kOtgCtrlClearMask)) == 0u,
+			       "phantom ODM/OPTC/OPP/VTG_EN=1 and OTG timing are programmed with MASTER_EN=0 and DISABLE_POINT=0");
+			expect(hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == rdna4fams2rt::kDppClkDtoUnit &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) != 0u &&
+			       (hw.regs[rdna4fams2rt::kSeg2DppTop0Control + phPipe * rdna4fams2rt::kSeg2DppStride] &
+			        rdna4fams2rt::kDppClockEnableBit) != 0u &&
+			       (hw.regs[rdna4fams2rt::kSeg2HubpReq0FlipCtrl2 + ph] & rdna4fams2rt::kHubpFlipCtrl2GslBit) == 0u &&
+			       (hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + mh] & rdna4fams2rt::kHubpForceOneRowBit) != 0u &&
+			       (hw.regs[rdna4cursor::hubp_reg(tc.mainPipe, rdna4cursor::kSeg2HubpCursorControl)] &
+			        rdna4fams2rt::kCursorReqModeBit) != 0u,
+			       "phantom DPPCLK/FLIP_CONTROL2 and main VMPG/CURSOR_REQ_MODE SubVP flags are programmed");
 			expect((hw.regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + ph] & rdna4fams2rt::kHubpClkEnableBit) != 0u &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrLo + ph] == hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrLo + mh] &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrHi + ph] == hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrHi + mh] &&
@@ -449,16 +536,19 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       ((hw.regs[rdna4fams2rt::kSeg2Hubp0PriVpDim + ph] >> 16) & 0xffffu) == pv.active &&
 			       ((hw.regs[rdna4modeset::kSeg2HubpReq0Blank0 + ph] >> 16) & 0x7fffu) == phVBlankEnd,
 			       "phantom HUBP mirrors main surface/VMID/DLG/RQ state with phantom vertical viewport and blank end");
-			expect((hw.regs[DCN41_HUBP_DCHUBP_CNTL(tc.expectedPhantom)] &
+			expect((hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] &
 			        DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u &&
-			       ((hw.regs[DCN41_HUBP_DCHUBP_CNTL(tc.expectedPhantom)] &
+			       (hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] &
+			        (rdna4fams2rt::kHubpTtuDisableMask | rdna4fams2rt::kHubpUnboundedReqMask)) == 0u &&
+			       (hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] & rdna4fams2rt::kHubpNoOutstandingReqMask) != 0u &&
+			       ((hw.regs[DCN41_HUBP_DCHUBP_CNTL(phPipe)] &
 			         DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK) >>
-			        DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) == tc.expectedPhantom,
-			       "phantom HUBP binds to its phantom VTG while remaining blanked");
-			expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.expectedPhantom)] &
+			        DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) == phPipe,
+			       "phantom HUBP binds to its phantom VTG while blanked with TTU/UNBOUNDED cleared");
+			expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(phPipe)] &
 			        DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL_MASK) ==
 			           (1u << DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL__SHIFT) &&
-			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.expectedPhantom)] &
+			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(phPipe)] &
 			        rdna4cursor::kMallUseForCursorBit) == 0u &&
 			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.mainPipe)] &
 			        DCN41_HUBP_DCHUBP_MALL_CONFIG__USE_MALL_SEL_MASK) == 0u &&
@@ -466,8 +556,8 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			        DCN41_DCHUBBUB_ARB_MALL_CNTL__GLOBAL_USE_MALL_FOR_SS_MASK) == 0u,
 			       "MALL_CONFIG sets USE_MALL_SEL=1 on phantom, 0 on main (CAB off), USE_MALL_FOR_CURSOR=0");
 			expect(hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP0(tc.mainPipe)] == 0u &&
-			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(tc.expectedPhantom)] == 0u &&
-			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(tc.expectedPhantom)] == 0u,
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP1(phPipe)] == 0u &&
+			       hw.regs[DCN41_HUBP_DCHUBP_MALL_SUB_VP2(phPipe)] == 0u,
 			       "SUB_VP0..2 baselines are zeroed on main and phantom pipes");
 		}
 		expect(hw.dmubFams2Noted, "DMUB suspend guard records live FAMS2 state");
@@ -499,13 +589,35 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		       hw.flipRoutePhantomPipe == rdna4fams2rt::kNoPipe,
 		       "underflow disarm clears armed flags, flip route, and latches underflowLatched");
 		if (expectSubvp) {
-			const uint32_t ph = tc.expectedPhantom * rdna4det::kSeg2HubpStride;
+			const uint32_t phPipe = tc.expectedPhantom;
+			const uint32_t mh = tc.mainPipe * rdna4det::kSeg2HubpStride;
+			const uint32_t ph = phPipe * rdna4det::kSeg2HubpStride;
+			const uint32_t phOb = phPipe * rdna4modeset::kSeg2OtgStride;
+			const uint32_t phOdm = phPipe * rdna4modeset::kSeg2OdmStride;
 			expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.mainPipe)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
-			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.expectedPhantom)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
+			       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(phPipe)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrLo + ph] == 0u &&
 			       hw.regs[rdna4fams2rt::kSeg2HubpReq0PriAddrHi + ph] == 0u &&
-			       (hw.regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + ph] & rdna4fams2rt::kHubpClkEnableBit) == 0u,
-			       "underflow disarm clears MALL_CONFIG, phantom primary address, and phantom HUBP clock");
+			       (hw.regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + ph] & rdna4fams2rt::kHubpClkEnableBit) == 0u &&
+			       (hw.regs[rdna4modeset::kSeg2Vtg0Control + phPipe] & (1u << 31)) == 0u &&
+			       hw.regs[rdna4modeset::kSeg2OptcDataSrcSel + phOdm] == rdna4fams2rt::kOptcDataSrcDisabled &&
+			       (hw.regs[rdna4fams2rt::kSeg2OppPipe0Control + phPipe * rdna4fams2rt::kSeg2OppPipeStride] &
+			        rdna4fams2rt::kOppPipeClockEnableBit) == 0u &&
+			       (hw.regs[rdna4modeset::kSeg2Otg0ClkCtrl + phOb] & 3u) == 0u &&
+			       (hw.regs[rdna4modeset::kSeg2OptcInClkCtrl + phOdm] & 3u) == 0u &&
+			       (hw.seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + phPipe * 4u] &
+			        rdna4fams2rt::kOtgPixRateDpDtoBits) == 0u &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DtbclkPCntl] & (1u << (3u * phPipe + 2u))) == 0u &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable5] & (1u << phPipe)) == 0u &&
+			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Phase + phPipe * 4u] == 0u &&
+			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Modulo + phPipe * 4u] == 0u &&
+			       (hw.regs[rdna4fams2rt::kSeg2DppTop0Control + phPipe * rdna4fams2rt::kSeg2DppStride] &
+			        rdna4fams2rt::kDppClockEnableBit) == 0u &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DppClkCtrl] & (1u << (3u * phPipe))) == 0u &&
+			       hw.seg1Regs[rdna4fams2rt::kSeg1DppClk0DtoParam + phPipe] == 0u &&
+			       (hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + mh] & rdna4fams2rt::kHubpForceOneRowBit) == 0u &&
+			       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2,
+			       "underflow disarm tears down phantom DTO/DTBCLK_P/ODM/OPP/VTG/DPP/HUBP/VMPG and MALL state cleanly");
 		}
 
 		const auto rearm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(tc.mode, tc.mainPipe, 8u), plan);
@@ -627,6 +739,45 @@ void test_occupied_pipes() {
 		       hw.writeLog.empty() && hw.dmubBatches == 0u,
 		       "lit secondary hardware OTG fails closed with no CRB/DET/SubVP writes");
 	}
+
+	// Power-gated DOMAIN1_PG_STATUS=0x2 skips pipe 1 and selects powered idle pipe 2.
+	{
+		MockRuntime hw(0u);
+		hw.regs[rdna4fams2rt::kSeg2Domain0PgStatus + 1u * rdna4fams2rt::kSeg2DomainPgStride] = 0x2u;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 13u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && arm.phantomPipe == 2u &&
+		       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2,
+		       "power-gated DOMAIN1_PG_STATUS=0x2 skips pipe 1 and selects idle pipe 2");
+	}
+
+	// Active unblanked secondary HUBP1 (clock enabled, BLANK_EN=0, IN_BLANK=0) skips pipe 1.
+	{
+		MockRuntime hw(0u);
+		hw.regs[rdna4fams2rt::kSeg2Hubp0ClkCntl + 1u * rdna4det::kSeg2HubpStride] = rdna4fams2rt::kHubpClkEnableBit;
+		hw.regs[DCN41_HUBP_DCHUBP_CNTL(1u)] = 0x000f0012u;
+		hw.regs[DCN41_HUBP_DCHUBP_CNTL(2u)] |=
+		    rdna4fams2rt::kHubpTtuDisableMask | rdna4fams2rt::kHubpUnboundedReqMask;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 14u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && arm.phantomPipe == 2u &&
+		       (hw.regs[DCN41_HUBP_DCHUBP_CNTL(2u)] &
+		        (rdna4fams2rt::kHubpTtuDisableMask | rdna4fams2rt::kHubpUnboundedReqMask)) == 0u,
+		       "active secondary HUBP1 is skipped and selected phantom pipe clears TTU_DISABLE/UNBOUNDED_REQ");
+	}
+
+	// Missing seg1 callbacks refuse SubVP admission and degrade cleanly to A3-only.
+	{
+		MockRuntime hw(0u);
+		auto ops = hw.ops();
+		ops.hw.rdSeg1 = nullptr;
+		ops.hw.wrSeg1 = nullptr;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, ops, make_ctx(mode, 0u, 15u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only && !state.subvpArmed &&
+		       arm.phantomPipe == rdna4fams2rt::kNoPipe && hw.dmubBatches == 0u,
+		       "missing seg1 callbacks refuse SubVP cleanly without DMUB submission");
+	}
 }
 
 void test_sleep_dpms_and_faulted_dmub_disarm() {
@@ -683,7 +834,7 @@ void test_cursor_mall_eligibility() {
 		       "32x32 cursor arms SubVP with USE_MALL_FOR_CURSOR=0");
 	}
 
-	// 64x64 cursor overflows 16 KiB cursor SRAM: SubVP refused cleanly.
+	// 64x64 HiDPI cursor fits 16 KiB cursor SRAM at 64-px pitch: SubVP admitted with USE_MALL_FOR_CURSOR=0.
 	{
 		MockRuntime hw(0u);
 		auto mode = mode_uhd_high_refresh_dsc();
@@ -692,14 +843,35 @@ void test_cursor_mall_eligibility() {
 		mode.cursorHeight = 64u;
 		rdna4fams2rt::SolvePlan plan {};
 		expect(rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, mode), &rdna4dml::solve, plan),
-		       "64x64 cursor solves without SubVP");
-		expect(plan.cursorMallBytes == 131072u && !plan.cursorSubvpEligible && !plan.input.enableSubVp,
-		       "64x64 cursor fails mall_cursor_subvp_eligible and disables SubVP");
+		       "64x64 HiDPI cursor solves with SubVP enabled");
+		expect(plan.cursorMallBytes == 0u && plan.cursorSubvpEligible && plan.input.enableSubVp,
+		       "64x64 cursor fits 16 KiB SRAM and enables SubVP");
 		rdna4fams2rt::RuntimeState state {};
 		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 31u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && state.subvpArmed &&
+		       !state.cursorMallActive &&
+		       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(0u)] & rdna4cursor::kMallUseForCursorBit) == 0u,
+		       "64x64 HiDPI cursor arms SubVP with USE_MALL_FOR_CURSOR=0");
+	}
+
+	// 128x64 and 128x128 cursors overflow 16 KiB cursor SRAM: SubVP refused cleanly.
+	const uint32_t overflowHeights[] = { 64u, 128u };
+	for (uint32_t h : overflowHeights) {
+		MockRuntime hw(0u);
+		auto mode = mode_uhd_high_refresh_dsc();
+		mode.cursorEnabled = true;
+		mode.cursorWidth = 128u;
+		mode.cursorHeight = h;
+		rdna4fams2rt::SolvePlan plan {};
+		expect(rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, mode), &rdna4dml::solve, plan),
+		       "oversized 128-wide cursor solves without SubVP");
+		expect(plan.cursorMallBytes == 131072u && !plan.cursorSubvpEligible && !plan.input.enableSubVp,
+		       "oversized 128-wide cursor fails mall_cursor_subvp_eligible and disables SubVP");
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 32u + h), plan);
 		expect(!state.subvpArmed && arm.phantomPipe == rdna4fams2rt::kNoPipe &&
 		       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(0u)] & rdna4cursor::kMallUseForCursorBit) == 0u,
-		       "64x64 cursor refuses SubVP and keeps USE_MALL_FOR_CURSOR=0");
+		       "oversized 128-wide cursor refuses SubVP and keeps USE_MALL_FOR_CURSOR=0");
 	}
 }
 
