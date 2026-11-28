@@ -233,7 +233,7 @@ static kern_return_t rdna4gl_surface_control(uint64_t connect, uint32_t cmd, uin
     return KERN_SUCCESS;
 }
 
-static kern_return_t rdna4gl_set_shape(uint64_t connect, const void *region, uint32_t options, uint32_t index) {
+static kern_return_t rdna4gl_surface_set_shape(uint64_t connect, const void *region, uint32_t options, uint32_t index) {
     if (!rdna4gl_is_connect(connect)) {
         rdna4gl_shape_fn original = atomic_load_explicit(&rdna4gl_original_shape, memory_order_acquire);
         return original ? original(connect, region, options, index) : kIOReturnBadArgument;
@@ -345,7 +345,7 @@ static void rdna4_gl_surfaces_install(void) {
         "IOAccelSetSurfaceFramebufferShape", "IOAccelSetSurfaceScale", "IOAccelWaitForSurface",
         "IOAccelCreateSurface" };
     void *const replacements[] = { (void *)rdna4gl_destroy_surface, (void *)rdna4gl_surface_control,
-        (void *)rdna4gl_set_shape, (void *)rdna4gl_set_scale, (void *)rdna4gl_wait_surface,
+        (void *)rdna4gl_surface_set_shape, (void *)rdna4gl_set_scale, (void *)rdna4gl_wait_surface,
         (void *)rdna4gl_create_surface };
     void *originals[6];
     for (unsigned i = 0; i < 6u; ++i) originals[i] = dlsym(RTLD_DEFAULT, names[i]);
