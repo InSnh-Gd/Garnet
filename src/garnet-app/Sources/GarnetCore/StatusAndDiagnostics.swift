@@ -12,6 +12,46 @@ public struct SmuMetricsParseResult: Equatable, Sendable {
     public let valuesPlausible: Bool?
 }
 
+public struct PowerFeatureStatus: Codable, Equatable, Sendable {
+    public let gfxOff: String?         // "armed", "off", "refused:<reason>", "faulted", nil
+    public let dalDmub: String?        // "active", "vbios:<reason>", nil
+    public let dalDmubFams2Ver: String? // e.g. "FAMS2 2.1", nil
+    public let subVP: String?          // "active", "staged:<1..3>", "off", "not-needed", "fallback:<reason>", nil
+
+    /// Human-readable badge label for GfxOff status.
+    public var gfxOffBadge: String {
+        switch gfxOff {
+        case "armed": return "Active"
+        case "off", nil: return "Off"
+        case let s? where s.hasPrefix("refused:"): return "Refused"
+        case "faulted": return "Faulted"
+        default: return "Off"
+        }
+    }
+
+    /// Human-readable badge label for DAL DMUB status.
+    public var dalDmubBadge: String {
+        switch dalDmub {
+        case "active": return "Active"
+        case let s? where s.hasPrefix("vbios:"): return "Off"
+        case nil: return "Off"
+        default: return "Off"
+        }
+    }
+
+    /// Human-readable badge label for SubVP status.
+    public var subVPBadge: String {
+        switch subVP {
+        case "active": return "Active"
+        case let s? where s.hasPrefix("staged:"): return "Active"
+        case "off", nil: return "Off"
+        case "not-needed": return "Not needed"
+        case let s? where s.hasPrefix("fallback:"): return "Fallback"
+        default: return "Off"
+        }
+    }
+}
+
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let accelLoaded: Bool
@@ -36,6 +76,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let garnetAnchorLoaded: Bool
     public let amfiDisabledByBootArg: Bool
     public let recoveryCompleteNotice: String?
+    public let powerFeatures: PowerFeatureStatus
 }
 
 public enum DiagnosticsManager {
@@ -54,6 +95,10 @@ public enum DiagnosticsManager {
         var smuIfVer: String?
         var smuLayoutVerified: Bool?
         var smuValuesPlausible: Bool?
+        var pwrGfxOff: String?
+        var pwrDalDmub: String?
+        var pwrDalDmubFams2Raw: Int?
+        var pwrSubVP: String?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -71,6 +116,14 @@ public enum DiagnosticsManager {
                 smuLayoutVerified = b
             } else if line.contains("\"SMU,MetricsValuesPlausible\""), let b = boolValue(from: line) {
                 smuValuesPlausible = b
+            } else if line.contains("\"Garnet,GfxOff\""), let s = stringValue(from: line) {
+                pwrGfxOff = s
+            } else if line.contains("\"Garnet,DalDmub\""), !line.contains("DalDmubFams2Ver"), let s = stringValue(from: line) {
+                pwrDalDmub = s
+            } else if line.contains("\"Garnet,DalDmubFams2Ver\""), let v = intValue(from: line) {
+                pwrDalDmubFams2Raw = v
+            } else if line.contains("\"Garnet,SubVP\""), let s = stringValue(from: line) {
+                pwrSubVP = s
             }
         }
 
@@ -146,6 +199,19 @@ public enum DiagnosticsManager {
             }
         }
 
+        let fams2Str: String? = pwrDalDmubFams2Raw.map { v in
+            let major = (v >> 5) & 0xFF
+            let minor = v & 0x1F
+            return "FAMS2 \(major).\(minor)"
+        }
+
+        let powerStatus = PowerFeatureStatus(
+            gfxOff: pwrGfxOff,
+            dalDmub: pwrDalDmub,
+            dalDmubFams2Ver: fams2Str,
+            subVP: pwrSubVP
+        )
+
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
             accelLoaded: accLoaded,
@@ -169,7 +235,8 @@ public enum DiagnosticsManager {
             amfiAnchorReady: amfiStatus.anchorReady,
             garnetAnchorLoaded: amfiStatus.garnetAnchorLoaded,
             amfiDisabledByBootArg: amfiStatus.amfiDisabledByBootArg,
-            recoveryCompleteNotice: recoveryNotice
+            recoveryCompleteNotice: recoveryNotice,
+            powerFeatures: powerStatus
         )
     }
 

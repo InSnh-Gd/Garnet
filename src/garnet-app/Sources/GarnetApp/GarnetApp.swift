@@ -208,6 +208,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var ocConfigureResult: OpenCoreConfigureResult?
     @Published var ocRestoreResult: OpenCoreRestoreResult?
     @Published var ocError: String?
+    @Published var powerOptions: OpenCoreValidator.PowerFeatureOptions = .init()
 
     private let env = HostEnvironment()
 
@@ -346,7 +347,8 @@ final class GarnetAppModel: ObservableObject {
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
-                payloadURL: payloadURL
+                payloadURL: payloadURL,
+                powerOptions: powerOptions.resolved()
             )
             ocConfigureResult = result
             ocReport = result.report

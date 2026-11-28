@@ -674,7 +674,7 @@ struct GarnetCoreTestsRunner {
             "model" = "AMD Radeon RX 9060 XT"
             "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
         """
-        var garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes"
+        var garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes\n\"Garnet,GfxOff\" = \"armed\"\n\"Garnet,DalDmub\" = \"active\"\n\"Garnet,DalDmubFams2Ver\" = 65\n\"Garnet,SubVP\" = \"active\""
         var garnetTestMetricsStdout = "clocks  gfx 3200 MHz  soc 1200 MHz  mem 1250 MHz  fclk 1800 MHz\n"
         var pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,IOPCIFamilyUUID\" = \"227771C6-ADC2-30C7-8408-263F723CF81C\""
         var amfiAnchorIoreg = ""
@@ -1907,6 +1907,86 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-mall=0"))
     }
 
+    static func runPowerFeatureTests(tempRoot: URL) throws {
+        // 1. PowerFeatureOptions default is all OFF
+        let defaults = OpenCoreValidator.PowerFeatureOptions()
+        check("PowerFeatureOptions defaults all false",
+              !defaults.idleGpuSleep && !defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving)
+        check("PowerFeatureOptions defaults produce no boot-arg tokens",
+              defaults.bootArgTokens.isEmpty)
+
+        // 2. Read power features from existing boot-args
+        let parsed = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-gfxoff=1 garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4")
+        check("PowerFeatureOptions.from reads gfxoff", parsed.idleGpuSleep)
+        check("PowerFeatureOptions.from reads dmcub-fw", parsed.displayPowerFirmware)
+        check("PowerFeatureOptions.from reads subvp", parsed.highRefreshMemorySaving)
+
+        // 3. Absent power tokens parse as OFF
+        let parsedOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
+        check("PowerFeatureOptions.from absent tokens are false",
+              !parsedOff.idleGpuSleep && !parsedOff.displayPowerFirmware && !parsedOff.highRefreshMemorySaving)
+
+        // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware
+        var opts = OpenCoreValidator.PowerFeatureOptions(highRefreshMemorySaving: true)
+        let resolved = opts.resolved()
+        check("PowerFeatureOptions resolved: subvp enables dmcub-fw", resolved.displayPowerFirmware && resolved.highRefreshMemorySaving)
+        let tokens = resolved.bootArgTokens
+        check("PowerFeatureOptions resolved tokens contain dmcub-fw+subvp+subvp-stage",
+              tokens.contains("garnet-dmcub-fw=1") && tokens.contains("garnet-subvp=1") && tokens.contains("garnet-subvp-stage=4"))
+
+        // 5. Disabling displayPowerFirmware also disables highRefreshMemorySaving
+        opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
+        let r2 = opts.resolved()
+        check("PowerFeatureOptions resolved: subvp forces dmcub-fw on", r2.displayPowerFirmware)
+        let r3 = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: false).resolved()
+        check("PowerFeatureOptions resolved: no subvp keeps dmcub-fw off", !r3.displayPowerFirmware && !r3.highRefreshMemorySaving)
+
+        // 6. Toggle on/off round-trips through boot-args
+        let allOn = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: true, highRefreshMemorySaving: true)
+        let allOnTokens = allOn.resolved().bootArgTokens
+        let roundTrip = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: allOnTokens.joined(separator: " "))
+        check("PowerFeatureOptions round-trips through boot-args",
+              roundTrip.idleGpuSleep && roundTrip.displayPowerFirmware && roundTrip.highRefreshMemorySaving)
+
+        // 7. Only gfxoff toggle
+        let gfxOnly = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true)
+        check("PowerFeatureOptions gfxoff-only token", gfxOnly.bootArgTokens == ["garnet-gfxoff=1"])
+
+        // 8. Validate with power tokens should PASS (not flagged as errors)
+        let withPowerPlist = makeOCPlist(
+            bootArgs: "-v garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1 garnet-gfxoff=1 garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4"
+        )
+        let ocDir = tempRoot.appendingPathComponent("oc-power")
+        try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
+        let pwrURL = ocDir.appendingPathComponent("config-power.plist")
+        try writePlist(withPowerPlist, to: pwrURL)
+        let pwrReport = try OpenCoreValidator.validate(configURL: pwrURL, mode: .full)
+        check("OC validate passes with valid power boot-args", pwrReport.valid)
+
+        // 9. StatusAndDiagnostics PowerFeatureStatus parsing and badge labels
+        let pfs1 = PowerFeatureStatus(gfxOff: "armed", dalDmub: "active", dalDmubFams2Ver: nil, subVP: "active")
+        check("PowerFeatureStatus badges active", pfs1.gfxOffBadge == "Active" && pfs1.dalDmubBadge == "Active" && pfs1.subVPBadge == "Active")
+
+        let pfs2 = PowerFeatureStatus(gfxOff: nil, dalDmub: nil, dalDmubFams2Ver: nil, subVP: nil)
+        check("PowerFeatureStatus badges off for nil", pfs2.gfxOffBadge == "Off" && pfs2.dalDmubBadge == "Off" && pfs2.subVPBadge == "Off")
+
+        let pfs3 = PowerFeatureStatus(gfxOff: "refused:thermal", dalDmub: "vbios:unsupported", dalDmubFams2Ver: "FAMS2 2.1", subVP: "not-needed")
+        check("PowerFeatureStatus badges special states",
+              pfs3.gfxOffBadge == "Refused" && pfs3.dalDmubBadge == "Off" && pfs3.subVPBadge == "Not needed")
+
+        let pfs4 = PowerFeatureStatus(gfxOff: "faulted", dalDmub: nil, dalDmubFams2Ver: nil, subVP: "fallback:timeout")
+        check("PowerFeatureStatus badges faulted/fallback", pfs4.gfxOffBadge == "Faulted" && pfs4.subVPBadge == "Fallback")
+
+        let pfs5 = PowerFeatureStatus(gfxOff: "off", dalDmub: nil, dalDmubFams2Ver: nil, subVP: "staged:3")
+        check("PowerFeatureStatus staged subvp is Active", pfs5.subVPBadge == "Active")
+
+        // 10. FAMS2 version decoding: 0x41 -> major=2, minor=1 -> "FAMS2 2.1"
+        let fams2v: Int = 0x41
+        let major = (fams2v >> 5) & 0xFF
+        let minor = fams2v & 0x1F
+        check("FAMS2 version decode 0x41", major == 2 && minor == 1)
+    }
+
     static func runOptionalReal25G332Checks() throws {
         let envMap = ProcessInfo.processInfo.environment
         guard let kcDir = envMap["GARNET_REAL_KC_DIR"], !kcDir.isEmpty,
@@ -1937,6 +2017,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreValidatorTests(tempRoot: tempRoot)
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
+            try runPowerFeatureTests(tempRoot: tempRoot)
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

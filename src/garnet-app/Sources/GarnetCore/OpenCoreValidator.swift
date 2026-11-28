@@ -85,6 +85,63 @@ public enum OpenCoreValidator {
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
 
+    // MARK: - Power Feature Options
+
+    /// Opt-in power saving toggles. All default OFF.
+    public struct PowerFeatureOptions: Codable, Equatable, Sendable {
+        public var idleGpuSleep: Bool
+        public var displayPowerFirmware: Bool
+        public var highRefreshMemorySaving: Bool
+
+        public init(idleGpuSleep: Bool = false, displayPowerFirmware: Bool = false, highRefreshMemorySaving: Bool = false) {
+            self.idleGpuSleep = idleGpuSleep
+            self.displayPowerFirmware = displayPowerFirmware
+            self.highRefreshMemorySaving = highRefreshMemorySaving
+        }
+
+        /// Read current state from an existing boot-args string.
+        public static func from(bootArgs: String) -> PowerFeatureOptions {
+            let tokens = Set(bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+            return PowerFeatureOptions(
+                idleGpuSleep: tokens.contains("garnet-gfxoff=1"),
+                displayPowerFirmware: tokens.contains("garnet-dmcub-fw=1"),
+                highRefreshMemorySaving: tokens.contains("garnet-subvp=1")
+            )
+        }
+
+        /// Return a copy with dependency constraints enforced:
+        /// highRefreshMemorySaving requires displayPowerFirmware;
+        /// disabling displayPowerFirmware also disables highRefreshMemorySaving.
+        public func resolved() -> PowerFeatureOptions {
+            var opts = self
+            if opts.highRefreshMemorySaving {
+                opts.displayPowerFirmware = true
+            }
+            if !opts.displayPowerFirmware {
+                opts.highRefreshMemorySaving = false
+            }
+            return opts
+        }
+
+        /// Boot-arg tokens this option set adds (after resolution).
+        public var bootArgTokens: [String] {
+            let r = resolved()
+            var tokens: [String] = []
+            if r.idleGpuSleep { tokens.append("garnet-gfxoff=1") }
+            if r.displayPowerFirmware { tokens.append("garnet-dmcub-fw=1") }
+            if r.highRefreshMemorySaving {
+                tokens.append("garnet-subvp=1")
+                tokens.append("garnet-subvp-stage=4")
+            }
+            return tokens
+        }
+    }
+
+    /// Boot-arg prefixes managed by power feature toggles.
+    static let powerManagedPrefixes = [
+        "garnet-gfxoff=", "garnet-dmcub-fw=", "garnet-subvp=", "garnet-subvp-stage=",
+    ]
+
     private static let forbiddenSystemKexts: [(pattern: String, why: String)] = [
         ("Garnet.kext", "Must live in /Library/Extensions (AuxKC), never in OpenCore EFI/OC/Kexts/ (requires SystemKC IOGraphicsFamily)"),
         ("GarnetAccel.kext", "Must live in /Library/Extensions (AuxKC), never in OpenCore EFI/OC/Kexts/"),
@@ -487,7 +544,8 @@ public enum OpenCoreValidator {
         targetURL: URL,
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode? = nil,
-        payloadURL: URL?
+        payloadURL: URL?,
+        powerOptions: PowerFeatureOptions = PowerFeatureOptions()
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
@@ -592,7 +650,7 @@ public enum OpenCoreValidator {
 
         applyKernelSettings(to: &root, mode: mode, amfiMode: resolvedAmfiMode)
         applyQuirks(to: &root, mode: mode)
-        applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode)
+        applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode, powerOptions: powerOptions)
 
         let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
         try newData.write(to: configURL, options: .atomic)
@@ -956,7 +1014,7 @@ public enum OpenCoreValidator {
                 "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
                 "garnet-apps=", "garnet-apps-all=", "garnet-full-bar=", "garnet-aux=",
                 "garnet-rebar-compat=", "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
-            ]
+            ] + powerManagedPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
                 !stripPrefixes.contains(where: { tok.hasPrefix($0) })
             }
@@ -986,7 +1044,8 @@ public enum OpenCoreValidator {
     private static func applySecurityAndNVRAM(
         to root: inout [String: Any],
         mode: OpenCoreMode,
-        amfiMode: OpenCoreAMFIMode
+        amfiMode: OpenCoreAMFIMode,
+        powerOptions: PowerFeatureOptions = PowerFeatureOptions()
     ) {
         var misc = (root["Misc"] as? [String: Any]) ?? [:]
         var security = (misc["Security"] as? [String: Any]) ?? [:]
@@ -1000,7 +1059,7 @@ public enum OpenCoreValidator {
 
         bootDict["csr-active-config"] = Data([0x03, 0x08, 0x00, 0x00])
         let existingArgs = (bootDict["boot-args"] as? String) ?? ""
-        bootDict["boot-args"] = updatedBootArgs(from: existingArgs, mode: mode, amfiMode: amfiMode)
+        bootDict["boot-args"] = updatedBootArgs(from: existingArgs, mode: mode, amfiMode: amfiMode, powerOptions: powerOptions)
         nvramAdd[nvramBootGUID] = bootDict
         nvram["Add"] = nvramAdd
 
@@ -1017,14 +1076,15 @@ public enum OpenCoreValidator {
     private static func updatedBootArgs(
         from existing: String,
         mode: OpenCoreMode,
-        amfiMode: OpenCoreAMFIMode
+        amfiMode: OpenCoreAMFIMode,
+        powerOptions: PowerFeatureOptions = PowerFeatureOptions()
     ) -> String {
         let managedPrefixes = [
             "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
             "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
             "garnet-apps=", "garnet-apps-all=", "garnet-full-bar=", "garnet-aux=",
             "garnet-rebar-compat=", "amfi=", "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
-        ]
+        ] + powerManagedPrefixes
         var kept: [String] = []
         for raw in existing.split(whereSeparator: { $0.isWhitespace }) {
             let tok = String(raw)
@@ -1047,6 +1107,7 @@ public enum OpenCoreValidator {
                 kept.append("npci=0x2000")
             }
         }
+        kept.append(contentsOf: powerOptions.resolved().bootArgTokens)
         return kept.joined(separator: " ")
     }
 

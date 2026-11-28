@@ -115,6 +115,48 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
+                Section("Power Saving Features (Optional)") {
+                    Toggle(isOn: $model.powerOptions.idleGpuSleep) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Idle GPU Sleep (GFXOFF)")
+                            Text("Lowers idle GPU temperature and power. Safe to try; uncheck if you notice wake issues.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.powerOptions.displayPowerFirmware },
+                        set: { newValue in
+                            model.powerOptions.displayPowerFirmware = newValue
+                            if !newValue { model.powerOptions.highRefreshMemorySaving = false }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Display Power Firmware (DAL DMUB)")
+                            Text("Enables AMD's display power firmware for smarter display power management. Required for high-refresh memory power saving.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.powerOptions.highRefreshMemorySaving },
+                        set: { newValue in
+                            model.powerOptions.highRefreshMemorySaving = newValue
+                            if newValue { model.powerOptions.displayPowerFirmware = true }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("High-Refresh Memory Power Saving (SubVP — Experimental)")
+                            Text("Lowers memory idle power on 4K high-refresh monitors. Requires Display Power Firmware (automatically enabled when checked). Turn off if you notice brief horizontal screen flicker.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Text("All power features are off by default. Toggle them here, then click Configure OpenCore to apply. Reboot to take effect. If anything behaves unexpectedly, uncheck to remove, or use GarnetRecover.efi from the OpenCore Picker.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 Section("Read-Only config.plist Inspector") {
                     FileDropRow(
                         systemImage: "doc.badge.gearshape",

@@ -94,6 +94,39 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
+                if let st = model.runtimeStatus {
+                    Section("Power Saving Features") {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                            GridRow {
+                                Text("Idle GPU Sleep (GFXOFF):").bold()
+                                Text(st.powerFeatures.gfxOffBadge)
+                                    .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
+                                Text(powerHint(for: "gfxoff", badge: st.powerFeatures.gfxOffBadge))
+                                    .foregroundColor(.secondary)
+                            }
+                            GridRow {
+                                Text("Display Power Firmware (DMUB):").bold()
+                                Text(st.powerFeatures.dalDmubBadge)
+                                    .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
+                                Text(powerHint(for: "dmub", badge: st.powerFeatures.dalDmubBadge))
+                                    .foregroundColor(.secondary)
+                            }
+                            GridRow {
+                                Text("Memory Power Saving (SubVP):").bold()
+                                Text(st.powerFeatures.subVPBadge)
+                                    .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
+                                Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .font(.caption)
+                        if let fams2 = st.powerFeatures.dalDmubFams2Ver {
+                            Text("Firmware version: \(fams2)")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 Section("Metal Application Denylist") {
                     Text("Desktop Metal apps use Garnet GPU acceleration by default (garnet-apps-all=1) with 3-strike timeout fallback. Add misbehaving apps below; WindowServer and GARNET_ALLOW=1 root tools are always immune. Stored in \(GarnetPaths.denylistPath).")
                         .font(.caption)
@@ -248,6 +281,39 @@ struct StatusTroubleshootView: View {
         panel.allowedContentTypes = [UTType.gzip]
         if panel.runModal() == .OK, let outURL = panel.url {
             model.exportDiagnostics(to: outURL, revealInFinder: true)
+        }
+    }
+
+    private func powerBadgeColor(_ badge: String) -> Color {
+        switch badge {
+        case "Active": return .green
+        case "Off": return .secondary
+        case "Not needed": return .secondary
+        case "Refused", "Faulted": return .orange
+        case "Fallback": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func powerHint(for feature: String, badge: String) -> String {
+        switch feature {
+        case "gfxoff":
+            return badge == "Active"
+                ? "GPU enters low-power idle sleep. Disable in OpenCore Assistant if you notice wake issues."
+                : "Enable in the OpenCore Assistant tab to lower idle GPU temperature."
+        case "dmub":
+            return badge == "Active"
+                ? "Display power firmware active. Required for memory power saving."
+                : "Enable in the OpenCore Assistant tab for smarter display power management."
+        case "subvp":
+            switch badge {
+            case "Active": return "Memory power saving active for high-refresh displays."
+            case "Not needed": return "Not needed for your current display configuration."
+            case "Fallback": return "Fell back to default mode. Check the OpenCore Assistant tab."
+            default: return "Enable in the OpenCore Assistant tab (requires Display Power Firmware)."
+            }
+        default:
+            return ""
         }
     }
 }
