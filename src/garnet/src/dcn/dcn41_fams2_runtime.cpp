@@ -33,6 +33,10 @@ void ops_note_fams2_armed(void *, bool armed) {
 	rdna4dcn::dcn_dal_dmub_note_fams2_armed(armed);
 }
 
+void ops_publish_flip_route(void *, bool active, uint32_t mainPipe, uint32_t phantomPipe) {
+	rdna4dcn::dcn_fams2_set_flip_route(active, mainPipe, phantomPipe);
+}
+
 bool ops_submit_dmub_batch(void *, const dcn41_dmub_cmd *cmds, uint32_t count) {
 	if (!cmds || count == 0u || !rdna4dcn::dcn_dal_dmub_active()) return false;
 	return rdna4dcn::dcn_dal_dmub_submit_batch(cmds, count, kFams2SubmitTimeoutUs) == DCN41_OK;
@@ -194,9 +198,33 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	scratch->req.dalFaulted = dalFaulted;
 	scratch->req.dalFams2Ver = rdna4dcn::dcn_dal_dmub_fams2_ver();
 
-	if (!scratch->req.boardValid || !scratch->req.clocksValid ||
-	    !fill_primary_mode(params, scratch->req.mode) ||
-	    !prepare_and_solve(scratch->req, &rdna4dml::solve, scratch->plan)) {
+	Phase1Fail p1Fail = Phase1Fail::kNone;
+	if (!scratch->req.boardValid) {
+		p1Fail = Phase1Fail::kNoBoard;
+	} else if (!scratch->req.clocksValid) {
+		p1Fail = Phase1Fail::kNoClocks;
+	} else if (!fill_primary_mode(params, scratch->req.mode)) {
+		p1Fail = Phase1Fail::kBadMode;
+	} else if (!prepare_and_solve(scratch->req, &rdna4dml::solve, scratch->plan, &p1Fail)) {
+		if (p1Fail == Phase1Fail::kNone) p1Fail = Phase1Fail::kSolveFailed;
+	}
+	if (p1Fail != Phase1Fail::kNone) {
+		const uint8_t logRate = scratch->req.mode.dpLinkRateCode
+		                            ? scratch->req.mode.dpLinkRateCode
+		                            : (params.activeLinkRate ? params.activeLinkRate : params.dpcd.curLinkBwSet);
+		const uint8_t logLanes = scratch->req.mode.lanes ? scratch->req.mode.lanes : params.dpcd.curLaneCountSet;
+		const uint32_t logPitch = scratch->req.mode.pitchPixels ? scratch->req.mode.pitchPixels : params.pitchPixels;
+		RDNA4LOG("fams2-rt: phase1 fallback (fail=%u board=%u clocks=%u dsc=%u %ux%u@%ukHz rate=0x%02x lanes=%u pitch=%u fams2Ver=0x%02x)",
+		         static_cast<unsigned>(p1Fail),
+		         scratch->req.boardValid ? 1u : 0u,
+		         scratch->req.clocksValid ? 1u : 0u,
+		         params.dscEnabled ? 1u : 0u,
+		         params.timing.width, params.timing.height,
+		         static_cast<unsigned>((params.timing.pixelClockHz + 500ull) / 1000ull),
+		         static_cast<unsigned>(logRate),
+		         static_cast<unsigned>(logLanes),
+		         logPitch,
+		         static_cast<unsigned>(scratch->req.dalFams2Ver));
 		IOFree(scratch, sizeof(HeapScratch));
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
@@ -206,7 +234,10 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	// admission under that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
 	DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
 	                        /*allowRide=*/false);
-	if (!lease.ok || garnet_primary_fb_transitions_blocked()) {
+	const bool transitionsBlocked = garnet_primary_fb_transitions_blocked();
+	if (!lease.ok || transitionsBlocked) {
+		RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u)",
+		         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u);
 		IOFree(scratch, sizeof(HeapScratch));
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;
@@ -222,6 +253,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	ops.submitDmubBatch = ops_submit_dmub_batch;
 	ops.pinUclkTop = ops_pin_uclk_top;
 	ops.noteFams2Armed = ops_note_fams2_armed;
+	ops.publishFlipRoute = ops_publish_flip_route;
 
 	ArmContext ctx {};
 	ctx.ownerId = params.ownerId;
@@ -276,6 +308,7 @@ DisarmResult kernel_disarm(RuntimeState &state, GarnetDriver *driver, uint64_t o
 	ops.submitDmubBatch = lease.ok ? ops_submit_dmub_batch : nullptr;
 	ops.pinUclkTop = nullptr;
 	ops.noteFams2Armed = ops_note_fams2_armed;
+	ops.publishFlipRoute = ops_publish_flip_route;
 
 	const DisarmResult inner = disarm(state, ops, reason, /*smuAwake=*/false);
 	out.dmubDisabled = inner.dmubDisabled;

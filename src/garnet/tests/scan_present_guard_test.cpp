@@ -38,17 +38,50 @@ static struct {
 } gDcn;
 struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; };
 namespace rdna4peer { constexpr uint32_t kLeaseLocalDisplay = 1u; }
-struct rdna4_display_txn { bool ok = true; explicit rdna4_display_txn(uint32_t) {} };
+static bool gTxnHeld = false;
+static uint32_t gTxnReleases = 0u;
+struct rdna4_display_txn {
+    bool ok = true;
+    bool released = false;
+    explicit rdna4_display_txn(uint32_t) { gTxnHeld = true; }
+    void release() {
+        if (ok && !released) {
+            released = true;
+            gTxnHeld = false;
+            ++gTxnReleases;
+        }
+    }
+    ~rdna4_display_txn() { release(); }
+};
 static int dcn41_irq_set(Device *, struct dcn41_irq, bool) { locked(); return DCN41_OK; }
 // The full production ScanState declaration, not a test copy of its fields.
 #include "scan_present_state.inc"
+static volatile uint32_t gScanFams2FaultPending = 0u;
 static struct Hardware {
     uint64_t plane = 0x100000, early = 0x100000, programmed = 0;
     bool pending = true;
     bool linear = true;
+    bool latchOnProgram = false;
+    bool failFams2Flip = false;
     int primaryRc = DCN41_OK, earlyRc = DCN41_OK, flipRc = DCN41_OK;
     uint32_t flipControl = 0x100, frame = 20, writes = 0;
+    uint32_t fams2FlipCalls = 0, fams2FaultDisarmCalls = 0;
+    uint64_t fams2FlipMc = 0;
+    bool fams2FlipSawLock = false, fams2FlipSawTxn = false;
+    bool fams2FaultSawLock = false, fams2FaultSawTxn = false;
 } hw;
+static bool scan_fams2_passthrough_flip(uint64_t mc) {
+    ++hw.fams2FlipCalls;
+    hw.fams2FlipMc = mc;
+    hw.fams2FlipSawLock = lock.held;
+    hw.fams2FlipSawTxn = gTxnHeld;
+    return !hw.failFams2Flip;
+}
+static void garnet_primary_fb_disarm_fams2_for_fault() {
+    ++hw.fams2FaultDisarmCalls;
+    hw.fams2FaultSawLock = lock.held;
+    hw.fams2FaultSawTxn = gTxnHeld;
+}
 static void scan_read_geom(ScanGeom *g) { locked(); calls += 'G'; *g = {64, 64, 64, kFmtArgb8888, 0, false}; }
 static int dcn41_hubp_require_linear(Device *, uint32_t inst) {
     locked(); expect(inst == 0, "restore checks live layout on HUBP0");
@@ -81,7 +114,9 @@ static uint32_t dcn_rreg(decltype(gDcn) *, uint32_t reg) {
 }
 static int dcn41_hubp_program_flip(Device *, uint32_t inst, uint64_t mc, uint32_t vmid, bool tmz, bool immediate) {
     locked(); expect(inst == 0 && vmid == 0 && !tmz && !immediate, "flip arguments remain HUBP0 VMID0 non-immediate");
-    calls += 'W'; ++hw.writes; hw.programmed = mc; return hw.flipRc;
+    calls += 'W'; ++hw.writes; hw.programmed = mc;
+    if (hw.flipRc == DCN41_OK && hw.latchOnProgram) { hw.plane = hw.early = mc; hw.pending = false; }
+    return hw.flipRc;
 }
 // The production functions are included unchanged, including their logging.
 #include "scan_present_actual.inc"
@@ -97,6 +132,7 @@ static void setup(const char *name) {
         expect(slot_register(gScan.tbl, 0x200000 + i * 0x10000, 0x10000, &slot) == kOk && slot == i, "register distinct slot");
     }
     hw = Hardware{}; gDcn.tag = nullptr; gDcn.armed = true; calls.clear();
+    gScanFams2FaultPending = 0u; gTxnHeld = false; gTxnReleases = 0u;
 }
 static bool same_table(const Table &a, const Table &b) {
     if (a.consoleMc != b.consoleMc || a.consoleBytes != b.consoleBytes || a.pendActive != b.pendActive ||
@@ -184,6 +220,38 @@ static void restore_cases() {
     hw.linear = true;
     expect(scan_restore("linear readback", false, 0u, out) == 0u && !gScan.restoreFailed && out[0] == 1u,
            "unmodified linear restore remains verifiable");
+
+    setup("FAMS2 passthrough flip ordering in scanPresent");
+    uint64_t presOut[3] = {};
+    expect(scanPresent(0, 0, presOut) == kOk, "scanPresent succeeds with FAMS2 passthrough flip");
+    expect(hw.fams2FlipCalls == 1u && hw.fams2FlipMc == gScan.tbl.s[0].mc &&
+           !hw.fams2FlipSawLock && hw.fams2FlipSawTxn && hw.fams2FaultDisarmCalls == 0u,
+           "FAMS2 passthrough flip runs after scan lock unlock under held txn with exact MC");
+
+    setup("FAMS2 passthrough flip fault disarms after txn release");
+    hw.failFams2Flip = true;
+    expect(scanPresent(0, 0, presOut) == kOk, "HUBP0 flip still returns kOk on DMUB passthrough fault");
+    expect(hw.fams2FlipCalls == 1u && hw.fams2FaultDisarmCalls == 1u &&
+           !hw.fams2FaultSawLock && !hw.fams2FaultSawTxn && gTxnReleases == 1u,
+           "FAMS2 fault disarm runs strictly after txn.release() and without scan lock");
+
+    setup("scan_restore fails verification if FAMS2_FLIP fails");
+    gScan.consoleMc = 0x100000;
+    gScan.consoleBytes = 0x4000;
+    gScan.haveConsole = true;
+    hw.plane = hw.early = 0x200000;
+    hw.pending = false;
+    hw.linear = true;
+    hw.latchOnProgram = true;
+    hw.failFams2Flip = true;
+    gTxnHeld = true;
+    expect(scan_restore("fams2 restore fault", false, 0u, out) == 0u, "restore reports verdict");
+    expect(hw.fams2FlipCalls == 1u && hw.fams2FlipMc == gScan.consoleMc &&
+           !hw.fams2FlipSawLock && hw.fams2FlipSawTxn,
+           "scan_restore sends FAMS2_FLIP for consoleMc outside scan lock under caller txn");
+    expect(gScan.restoreFailed && out[0] == 0u && gScanFams2FaultPending == 1u,
+           "FAMS2_FLIP failure marks scan_restore unverified and sets gScanFams2FaultPending");
+    gTxnHeld = false;
 }
 
 static void status_cases() {

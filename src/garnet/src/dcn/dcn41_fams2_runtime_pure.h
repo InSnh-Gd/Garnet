@@ -584,18 +584,35 @@ struct SolvePlan {
 	rdna4dml::Result solved {};
 };
 
+enum class Phase1Fail : uint8_t {
+	kNone = 0u,
+	kNoBoard,
+	kNoClocks,
+	kBadMode,
+	kBadSoc,
+	kBadStream,
+	kSolveFailed,
+	kMultiPipe,
+};
+
 inline bool prepare_and_solve(const SolveRequest &req,
                               bool (*solveFn)(const rdna4dml::Input &, rdna4dml::Result &),
-                              SolvePlan &out) {
-	out = {};
-	if (!req.boardValid || !req.clocksValid || !solveFn) return false;
-	if (!rdna4dml::prepareSoc(req.asic, req.board, req.clocks, req.powerSource, out.input.soc)) {
+                              SolvePlan &out, Phase1Fail *outFail = nullptr) {
+	const auto fail = [&](Phase1Fail why) {
 		out = {};
+		if (outFail) *outFail = why;
 		return false;
+	};
+	out = {};
+	if (outFail) *outFail = Phase1Fail::kNone;
+	if (!req.boardValid) return fail(Phase1Fail::kNoBoard);
+	if (!req.clocksValid) return fail(Phase1Fail::kNoClocks);
+	if (!solveFn) return fail(Phase1Fail::kSolveFailed);
+	if (!rdna4dml::prepareSoc(req.asic, req.board, req.clocks, req.powerSource, out.input.soc)) {
+		return fail(Phase1Fail::kBadSoc);
 	}
 	if (!build_primary_stream(req.mode, out.input.streams[0])) {
-		out = {};
-		return false;
+		return fail(Phase1Fail::kBadStream);
 	}
 	const uint32_t channels = req.clocks.umcChannels ? req.clocks.umcChannels : req.board.channels;
 	out.mallBudgetBytes = rdna4mall::display_budget(req.asic, channels);
@@ -611,13 +628,11 @@ inline bool prepare_and_solve(const SolveRequest &req,
 	                        out.cursorSubvpEligible;
 
 	if (!solveFn(out.input, out.solved)) {
-		out = {};
-		return false;
+		return fail(Phase1Fail::kSolveFailed);
 	}
 	// Single-pipe live hardware only matches single-DPP/single-ODM DML solutions.
 	if (out.solved.streams[0].dppCount != 1u || out.solved.streams[0].odmCount != 1u) {
-		out = {};
-		return false;
+		return fail(Phase1Fail::kMultiPipe);
 	}
 	out.valid = true;
 	return true;
@@ -632,6 +647,7 @@ struct RuntimeOps {
 	bool (*submitDmubBatch)(void *cookie, const dcn41_dmub_cmd *cmds, uint32_t count) { nullptr };
 	bool (*pinUclkTop)(void *cookie) { nullptr };
 	void (*noteFams2Armed)(void *cookie, bool armed) { nullptr };
+	void (*publishFlipRoute)(void *cookie, bool active, uint32_t mainPipe, uint32_t phantomPipe) { nullptr };
 };
 
 struct ArmContext {
@@ -737,6 +753,9 @@ inline DisarmResult disarm(RuntimeState &state, const RuntimeOps &ops, DisarmRea
 		disarm_subvp_pipes(ops.hw, state.mainPipe, state.phantomPipe, state.subvpArmed);
 		out.pipesCleared = ops.hw.rdSeg2 != nullptr && ops.hw.wrSeg2 != nullptr;
 	}
+	if (ops.publishFlipRoute) {
+		ops.publishFlipRoute(ops.cookie, false, kNoPipe, kNoPipe);
+	}
 	state.fams2Armed = false;
 	state.subvpArmed = false;
 	state.requiresSubvp = false;
@@ -807,7 +826,7 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	uint32_t phantomPipe = kNoPipe;
 	uint32_t enabledPipes = read_enabled_pipes_mask(ops.hw);
 	bool subvpAdmitted = false;
-	if (needSubvp && !ctx.scanoutActive) {
+	if (needSubvp) {
 		const uint64_t needMallBytes = static_cast<uint64_t>(stream.svpMallBytes) + plan.cursorMallBytes;
 		const bool mallFits = ctx.mallAllowed && plan.mallBudgetBytes > 0u &&
 		                      needMallBytes <= plan.mallBudgetBytes &&
@@ -892,9 +911,11 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 
 	rdna4fams2::Config famsCfg {};
 	rdna4fams2::ConfigCommands cmds {};
-	const unsigned cmdCount = rdna4fams2::lower_config(plan.solved, stamp, topo, stamp, famsCfg)
-	                              ? rdna4fams2::build_config(famsCfg, cmds)
-	                              : 0u;
+	unsigned cmdCount = 0u;
+	if (rdna4fams2::lower_config(plan.solved, stamp, topo, stamp, famsCfg)) {
+		famsCfg.global[rdna4fams2::mapping::kFeatureOffset] |= rdna4fams2::kFeatureEnableOffloadFlip;
+		cmdCount = rdna4fams2::build_config(famsCfg, cmds);
+	}
 	if (cmdCount == 0u || !verify_fams21_ring_commands(cmds, cmdCount) ||
 	    !ops.submitDmubBatch(ops.cookie, cmds, cmdCount)) {
 		if (needSubvp) disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
@@ -904,7 +925,7 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		return res;
 	}
 
-	// Step 4: Record armed state and notify DMUB suspend guard.
+	// Step 4: Record armed state, publish atomic flip route, and notify DMUB suspend guard.
 	state.fams2Armed = true;
 	state.requiresSubvp = needSubvp;
 	state.subvpArmed = needSubvp;
@@ -912,6 +933,7 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	state.dmlPstateSupported = true;
 	state.phantomPipe = needSubvp ? phantomPipe : kNoPipe;
 	state.configGeneration = ctx.modeGeneration;
+	if (ops.publishFlipRoute) ops.publishFlipRoute(ops.cookie, true, ctx.mainPipe, state.phantomPipe);
 	if (ops.noteFams2Armed) ops.noteFams2Armed(ops.cookie, true);
 
 	res.outcome = needSubvp ? ArmOutcome::kSubvpArmed : ArmOutcome::kFams2Armed;

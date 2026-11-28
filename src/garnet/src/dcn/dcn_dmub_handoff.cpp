@@ -35,6 +35,7 @@ struct DalDmubState {
 };
 
 DalDmubState gDalDmub {};
+volatile uint32_t gFams2FlipRoute { 0u };
 
 IOLock *dal_dmub_lock() {
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
@@ -96,6 +97,7 @@ void log_dmcub_fault_regs(const char *reason) {
 }
 
 void latch_fault_locked(const char *reason) {
+	__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Armed, 0u, __ATOMIC_RELEASE);
@@ -376,6 +378,7 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 	dcn_dal_clear_clock_snapshot();
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) {
+		__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
@@ -414,6 +417,7 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 			(void)dcn41_dmub_ring_wait_idle(&gDalDmub.ring, 50000u);
 		}
 	}
+	__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
@@ -435,6 +439,19 @@ void dmubHandoffShutdown() {
 
 void dcn_dal_dmub_note_fams2_armed(bool armed) {
 	__atomic_store_n(&gDalDmub.fams2Armed, armed ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void dcn_fams2_set_flip_route(bool active, uint32_t mainPipe, uint32_t phantomPipe) {
+	uint32_t word = 0u;
+	if (active && mainPipe < rdna4fams2::kPipeCount) {
+		const uint32_t ph = (phantomPipe < rdna4fams2::kPipeCount) ? phantomPipe : 0xffu;
+		word = 0x80000000u | ((ph & 0xffu) << 16) | ((mainPipe & 0xffu) << 8) | (1u << mainPipe);
+	}
+	__atomic_store_n(&gFams2FlipRoute, word, __ATOMIC_RELEASE);
+}
+
+uint32_t dcn_fams2_flip_route() {
+	return __atomic_load_n(&gFams2FlipRoute, __ATOMIC_ACQUIRE);
 }
 
 bool dcn_dal_dmub_active() {

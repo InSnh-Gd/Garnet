@@ -108,6 +108,10 @@ void IOWorkLoop::removeEventSource(IOTimerEventSource *s) {
 }
 
 using IOFBInterruptProc = void (*)(OSObject *, void *);
+namespace rdna4dcn {
+static bool gMockDalDmubFaulted = false;
+static bool dcn_dal_dmub_faulted() { return gMockDalDmubFaulted; }
+}
 namespace rdna4peer {
 constexpr unsigned kLeaseLocalDisplay = 5;
 struct PrimaryView { uint64_t generation, fbEntryID; };
@@ -301,6 +305,7 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 		uclkTimer.action = &AMDGarnetPrimaryFramebuffer::onUclkWatchdog;
 		uclkTimer.enabled = true;
 	}
+	rdna4fams2rt::RuntimeState fFams2State {};
 	rdna4pwr::Fams2ModeProof mockFams2Proof {};
 	uint32_t mockDet0Bytes = rdna4pwr::kDet0ExpandedBytes;
 	unsigned fams2DisarmCalls = 0u;
@@ -921,6 +926,25 @@ void fams2DscUnlockAndUnderflowCircuitBreaker() {
 		garnet_primary_fb_resume_system_transitions();
 		expect(driver.dev.unpins == unpinsBeforeBlocked && !blockedFb.optc.reads,
 		       "blocked system transitions prevent UCLK policy unpinning");
+
+		// Faulted DAL DMUB while FAMS2 is armed trips UCLK watchdog without waiting for OPTC underflow.
+		AMDGarnetPrimaryFramebuffer faultFb;
+		faultFb.fActiveOutput.otg = tc.otg;
+		faultFb.fFams2State.fams2Armed = true;
+		faultFb.mockFams2Proof = {true, true, true, true, true, rdna4pwr::kFams21Version, 11u, 11u, false};
+		MmioAccess faultMmio{&faultFb.optc};
+		const rdna4det::Hw faultHw{&faultMmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
+		IOLockLock(faultFb.fDpmsLock);
+		faultFb.updateUclkPolicyLocked(&driver, faultHw, tc.hActive, tc.hTotal, tc.vActive, tc.vTotal, tc.pixelClockHz, true);
+		IOLockUnlock(faultFb.fDpmsLock);
+		faultFb.syncUclkWatchdog();
+		rdna4dcn::gMockDalDmubFaulted = true;
+		faultFb.fireUclkWatchdog();
+		rdna4dcn::gMockDalDmubFaulted = false;
+		expect(driver.dev.pinned && faultFb.fUclkUnpinTripped && faultFb.fams2DisarmCalls == 1u &&
+		       faultFb.lastDisarmReason == rdna4fams2rt::DisarmReason::Underflow &&
+		       faultFb.lastDisarmSmuWasFree && faultFb.lastDisarmDriverPinned,
+		       "DAL DMUB fault while FAMS2 is armed trips UCLK watchdog, pins UCLK, and disarms FAMS2");
 		fakeDriver = nullptr;
 	}
 }

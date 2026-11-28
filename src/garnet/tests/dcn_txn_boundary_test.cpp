@@ -58,12 +58,14 @@ struct rdna4_display_txn {
 		ok = gTxnAllowed;
 		if (ok) gLeaseHeld = true;
 	}
-	~rdna4_display_txn() {
+	void release() {
 		if (ok) {
 			gTxnEnds++;
 			gLeaseHeld = false;
+			ok = false;
 		}
 	}
+	~rdna4_display_txn() { release(); }
 	rdna4_display_txn(const rdna4_display_txn &) = delete;
 	rdna4_display_txn &operator=(const rdna4_display_txn &) = delete;
 };
@@ -84,8 +86,10 @@ struct UnpinPlan {
 	uint8_t dropMask;
 	bool fullRelease;
 };
-static UnpinPlan unpin_plan(const Table &, uint8_t, bool, uint64_t, bool) {
-	return UnpinPlan { 0u, false };
+static bool gLastUnpinAlwaysFull = false;
+static UnpinPlan unpin_plan(const Table &, uint8_t, bool alwaysFull, uint64_t, bool) {
+	gLastUnpinAlwaysFull = alwaysFull;
+	return UnpinPlan { 0u, alwaysFull };
 }
 static bool slot_unregister(Table &, uint32_t, uint64_t, bool) { return true; }
 static constexpr uint32_t kGeomOk = 0u;
@@ -203,9 +207,19 @@ static void scan_read_geom(ScanGeom *g) {
 	gScanGeomCalls++;
 	*g = ScanGeom { gScan.width, gScan.height, gScan.pitchPx, 0u, 0u, false };
 }
+static uint32_t gScanFams2FaultDisarms;
+static bool gPhantomBusy;
+static bool gRestoreSetsFams2Fault;
+static volatile uint32_t gScanFams2FaultPending;
+static bool scan_subvp_phantom_busy_with(uint32_t) { return gPhantomBusy; }
+static void garnet_primary_fb_disarm_fams2_for_fault() {
+	expect(!rdna4displaytxn::held(), "FAMS2 fault disarm runs strictly after txn.release()");
+	gScanFams2FaultDisarms++;
+}
 static int dcn41_hubp_is_flip_pending(dcn41_state *, uint32_t, bool *, uint64_t *) { return 0; }
 static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *) {
 	gRestoreCalls++;
+	if (gRestoreSetsFams2Fault) __atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
 	return 0u;
 }
 static void mt_shutdown() { gMtShutdownCalls++; }
@@ -227,6 +241,11 @@ static void reset_world() {
 	gScanActive = false;
 	gMtWatchdogBodies = 0;
 	gLockCalls = 0;
+	rdna4scan::gLastUnpinAlwaysFull = false;
+	rdna4dcn::gScanFams2FaultDisarms = 0u;
+	rdna4dcn::gPhantomBusy = false;
+	rdna4dcn::gRestoreSetsFams2Fault = false;
+	rdna4dcn::gScanFams2FaultPending = 0u;
 	gSleepHook = nullptr;
 	gSleepHookPersistent = false;
 	rdna4dcn::gScan = rdna4dcn::ScanGlobals {};
@@ -264,6 +283,17 @@ static void bo_gone_checks() {
 	       "an admitted HDMI BO teardown reaches the scanx flow");
 	expect(gXBoGoneCalls == 1u && gTxnBegins == 1u && gTxnEnds == 1u,
 	       "the admitted HDMI BO teardown owns exactly one transaction");
+
+	reset_world();
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 7u;
+	rdna4dcn::gPhantomBusy = true;
+	rdna4dcn::gRestoreSetsFams2Fault = true;
+	expect(rdna4dcn::scanBoGone(1u, 7u, false, out) == 1u,
+	       "busy SubVP phantom promotes non-full scanBoGone to full console restore");
+	expect(rdna4scan::gLastUnpinAlwaysFull && gRestoreCalls == 1u &&
+	       gTxnBegins == 1u && gTxnEnds == 1u && rdna4dcn::gScanFams2FaultDisarms == 1u,
+	       "scanBoGone disarms FAMS2 fault strictly after txn.release()");
 }
 
 static void shutdown_checks() {
@@ -424,9 +454,10 @@ static void scan_watchdog_checks() {
 	rdna4dcn::gScan.gen = 8u;
 	rdna4dcn::gScan.wantRestore = true;
 	rdna4dcn::gScan.watchdogAlive = 1u;
+	rdna4dcn::gRestoreSetsFams2Fault = true;
 	rdna4dcn::scan_watchdog((void *)8u, 0);
-	expect(gTxnBegins == 1u && gTxnEnds == 1u,
-	       "an admitted scan watchdog round owns one transaction");
+	expect(gTxnBegins == 1u && gTxnEnds == 1u && rdna4dcn::gScanFams2FaultDisarms == 1u,
+	       "an admitted scan watchdog round owns one transaction and disarms FAMS2 fault after txn.release()");
 	expect(gScanPollCalls == 1u && gScanGeomCalls == 1u && gRestoreCalls == 1u,
 	       "the scan watchdog holds that transaction across poll, geometry read and restore");
 	expect(gAckRecovCalls == 1u && gAckRecovHwChecks == 0u,

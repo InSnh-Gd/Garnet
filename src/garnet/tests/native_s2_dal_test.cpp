@@ -1526,6 +1526,69 @@ static void b7_snapshot() {
                !data.references.pllRequest && !data.umcChannels && !data.dispclk.count,
                "a changed reference at the end discards the snapshot");
     }
+    SCEN("desktop PMFW soft-skips optional 0x0c DC cap and 0x1c UMC rejections") {
+        for (uint32_t rejResp : {kRespFailed, kRespUnknownCmd, kRespRejectedPrereq}) {
+            world_reset(0, false);
+            prepareRefs();
+            gSnapshotOptIn = 1;
+            W.snapshotMode = true;
+            W.rules.push_back({kMsgGetDcModeMaxDpmFreq, 0u, false, rejResp});
+            auto *data = new ClockSnapshot {};
+            expect(amdgpu::smu_dal_query_clock_snapshot(gDev, timer, *data) == 0,
+                   "desktop PMFW optional 0x0c rejection succeeds");
+            expect(data->dcfclk.count == 2u && data->socclk.count == 3u && data->dtbclk.count == 3u &&
+                   data->dispclk.count == 3u && data->dppclk.count == 3u && data->uclk.count == 3u &&
+                   data->fclk.count == 3u && data->umcChannels == 8u,
+                   "all 7 AC DPM tables and UMC channels remain intact when 0x0c is rejected");
+            expect(data->dcfclk.rawDcMax == 0u && data->dcfclk.dcMaxKHz == 0u &&
+                   data->uclk.rawDcMax == 0u && data->uclk.dcMaxKHz == 0u &&
+                   data->fclk.rawDcMax == 0u && data->fclk.dcMaxKHz == 0u,
+                   "rejected 0x0c leaves rawDcMax and dcMaxKHz at 0");
+            bool loggedSoftSkip = false;
+            for (const auto &line : gLog)
+                if (line.find("soft-skipped optional DC cap") != std::string::npos) loggedSoftSkip = true;
+            expect(loggedSoftSkip, "soft-skipped optional query logs once");
+            delete data;
+        }
+        // Optional 0x1c rejection falls back to umcChannels == 0 (VFCT fallback), while kRespOk + 0 still fails.
+        {
+            world_reset(0, false);
+            prepareRefs();
+            gSnapshotOptIn = 1;
+            W.snapshotMode = true;
+            W.rules.push_back({0x1cu, 0u, false, kRespFailed});
+            auto *data = new ClockSnapshot {};
+            expect(amdgpu::smu_dal_query_clock_snapshot(gDev, timer, *data) == 0 &&
+                   data->umcChannels == 0u && data->uclk.count == 3u && data->dcfclk.count == 2u,
+                   "0x1c kRespFailed succeeds with umcChannels == 0 for VFCT fallback");
+            delete data;
+        }
+    }
+    SCEN("optional 0x0c and 0x1c still fail closed on timeout or busy") {
+        for (uint32_t msg : {kMsgGetDcModeMaxDpmFreq, 0x1cu}) {
+            world_reset(0, false);
+            prepareRefs();
+            gSnapshotOptIn = 1;
+            W.snapshotMode = true;
+            W.rules.push_back({msg, 1u, true, 0u});
+            auto *data = new ClockSnapshot {};
+            expect(amdgpu::smu_dal_query_clock_snapshot(gDev, timer, *data) != 0 &&
+                   data->dcfclk.count == 0u && data->umcChannels == 0u,
+                   "optional query timeout fails closed and clears snapshot");
+            delete data;
+
+            world_reset(0, false);
+            prepareRefs();
+            gSnapshotOptIn = 1;
+            W.snapshotMode = true;
+            W.rules.push_back({msg, 1u, false, kRespRejectedBusy});
+            data = new ClockSnapshot {};
+            expect(amdgpu::smu_dal_query_clock_snapshot(gDev, timer, *data) != 0 &&
+                   data->dcfclk.count == 0u && data->umcChannels == 0u,
+                   "optional query kRespRejectedBusy fails closed and clears snapshot");
+            delete data;
+        }
+    }
 }
 
 int main(int argc, char **argv) {

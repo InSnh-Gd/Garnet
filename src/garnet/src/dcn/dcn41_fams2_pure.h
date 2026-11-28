@@ -13,6 +13,7 @@ constexpr uint32_t kIbConfigSubtype = 7u;
 constexpr uint32_t kPipeCount = 4u;
 constexpr uint32_t kPipeMask = (1u << kPipeCount) - 1u;
 constexpr uint32_t kConfigPayloadBytes = 60u;
+constexpr uint8_t kFeatureEnableOffloadFlip = 0x10u;
 
 constexpr bool supports_subtype(uint32_t subtype) {
 	return subtype == kConfigSubtype || subtype == kDrrSubtype || subtype == kFlipSubtype;

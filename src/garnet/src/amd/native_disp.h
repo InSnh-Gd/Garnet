@@ -29,7 +29,8 @@ struct rdna4_display_txn {
 		if (rdna4displaytxn::held_for(expectedFbEntryID)) ok = true;
 		else ok = rdna4displaytxn::begin(kind, expectedFbEntryID, &token);
 	}
-	~rdna4_display_txn() { if (token) rdna4displaytxn::end(token); }
+	void release() { if (token) { rdna4displaytxn::end(token); token = 0; } }
+	~rdna4_display_txn() { release(); }
 	rdna4_display_txn(const rdna4_display_txn &) = delete;
 	rdna4_display_txn &operator=(const rdna4_display_txn &) = delete;
 };

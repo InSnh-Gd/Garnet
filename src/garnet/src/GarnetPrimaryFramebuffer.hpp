@@ -26,7 +26,7 @@ void garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool sleeping);
 void garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
-void garnet_primary_fb_disarm_fams2_for_scanout();
+void garnet_primary_fb_disarm_fams2_for_fault();
 void garnet_primary_fb_block_system_transitions(bool shutdown);
 void garnet_primary_fb_resume_system_transitions();
 bool garnet_primary_fb_transitions_blocked();
@@ -97,7 +97,7 @@ public:
 	void onSystemSleep(bool sleeping);
 	void onSystemWake(GarnetDriver *driver);
 	void disarmFams2ForSleep(GarnetDriver *driver);
-	void disarmFams2ForScanout();
+	void disarmFams2ForFault();
 	void drainSystemTransitions();
 	void onHardwareVbl(uint32_t otg);
 	void onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);

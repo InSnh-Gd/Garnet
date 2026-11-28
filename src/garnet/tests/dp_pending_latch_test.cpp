@@ -30,10 +30,15 @@ struct Device {};
 static struct { Device d; const char *tag = nullptr; bool armed = true; } gDcn;
 struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; };
 namespace rdna4peer { constexpr uint32_t kLeaseLocalDisplay = 1u; }
-struct rdna4_display_txn { bool ok = true; explicit rdna4_display_txn(uint32_t) {} };
+struct rdna4_display_txn { bool ok = true; explicit rdna4_display_txn(uint32_t) {} void release() {} };
 // The full production ScanState declaration, not a test copy of its fields.
 #include "scan_present_state.inc"
 static bool latchDuringLiveRead = false;
+static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
+    locked(); expect(otg == 0 && !checkHwStatus, "Present checks software ACK recovery on OTG0");
+}
+static bool scan_fams2_passthrough_flip(uint64_t) { expect(!lock.held, "FAMS2 flip runs outside scan lock"); return true; }
+static void garnet_primary_fb_disarm_fams2_for_fault() {}
 static struct Hardware {
     uint64_t plane = 0x100000, early = 0x100000, programmed = 0;
     bool pending = true;

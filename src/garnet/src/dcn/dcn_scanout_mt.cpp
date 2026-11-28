@@ -1,4 +1,6 @@
 #include "dcn_internal.hpp"
+#include "dcn41_fams2_pure.h"
+#include "dcn41_regs.h"
 #include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
@@ -96,6 +98,32 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 	return true;
 }
 
+static volatile uint32_t gScanFams2FaultPending = 0u;
+
+// Mirror HUBP0 address-only flips to DMCUB FAMS2 v2.1 under caller's held rdna4_display_txn
+// (never under gScan.lock). Fast-paths immediately when FAMS2 is inactive.
+static bool scan_fams2_passthrough_flip(uint64_t mc) {
+	const uint32_t route = dcn_fams2_flip_route();
+	if ((route & 0x80000000u) == 0u) return true;
+	const uint8_t otg = static_cast<uint8_t>((route >> 8) & 0xffu);
+	const uint32_t pipeMask = route & 0xffu;
+	if (otg != 0u || pipeMask != 1u) {
+		RDNA4LOG("rdna4scan: FAMS2 flip route mismatch (route=%#x); disarming FAMS2", route);
+		return false;
+	}
+	dcn41_dmub_cmd cmd {};
+	if (!rdna4fams2::build_graphics_flip(cmd, otg, pipeMask, mc, 0ull, false)) {
+		RDNA4LOG("rdna4scan: FAMS2 flip build failed (mc=%#llx)", (unsigned long long)mc);
+		return false;
+	}
+	const int rc = dcn_dal_dmub_submit_batch(&cmd, 1u, 5000u, nullptr);
+	if (rc != DCN41_OK) {
+		RDNA4LOG("rdna4scan: FAMS2 passthrough flip failed (mc=%#llx rc=%d)", (unsigned long long)mc, rc);
+		return false;
+	}
+	return true;
+}
+
 // Restore the console plane. Idempotent. `force`: also act when nothing is acquired but HUBP0 is not on the console recorded earlier
 // (the `dcnflip 0` escape after a restore that failed). `expectGen` nonzero: only if that acquisition is still the current one.
 // out[0] = verified (1/0), out[1] = HUBP0's programmed address after. Returns 0.
@@ -134,6 +162,8 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	const uint64_t t0 = now_ns();
 	uint64_t pres = gScan.tbl.presents, lat = gScan.tbl.latched, rep = gScan.tbl.replaced, rpt = gScan.tbl.repeats;
 	bool verified = false;
+	bool fams2FlipFailed = false;
+	bool sendDmubFlip = false;
 	// The machine (rdna4scan::restore_next) decides every step; this loop only performs them. The lock is held for register I/O only and is
 	// dropped around every sleep, so the interrupt handler can never wait on a sleeper.
 	RestoreSm sm;
@@ -145,10 +175,15 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 			gDcn.tag = "scanback";
 			const int pr = dcn41_hubp_program_flip(&gDcn.d, 0u, consoleMc, 0u, false, false);
 			if (pr != DCN41_OK) RDNA4LOG("rdna4scan: RESTORE attempt %u: programming the console %#llx returned %d", sm.attempts, (unsigned long long)consoleMc, pr);
+			else sendDmubFlip = true;
 			act = kActPoll;
 			continue;
 		}
 		IOLockUnlock(l);
+		if (sendDmubFlip) {
+			sendDmubFlip = false;
+			if (!scan_fams2_passthrough_flip(consoleMc)) fams2FlipFailed = true;
+		}
 		IOSleep(1);                       // a VUPDATE latches within one frame; polled, never waited for by interrupt
 		IOLockLock(l);
 		bool pend = true; uint64_t early = 0, cur = 0;
@@ -159,7 +194,8 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	// (3) verification read and the state teardown, under the lock
 	bool pend = true; uint64_t early = 0, cur = 0;
 	const bool rd = dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &pend, &early) == DCN41_OK && dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &cur) == DCN41_OK;
-	verified = rd && restore_verified(cur, early, pend, consoleMc) &&
+	if (fams2FlipFailed) __atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
+	verified = !fams2FlipFailed && rd && restore_verified(cur, early, pend, consoleMc) &&
 	           dcn41_hubp_require_linear(&gDcn.d, 0u) == DCN41_OK;
 	if (gDcn.srcEnabled && gDcn.srcKind == (uint8_t)DCN41_IRQ_VUPDATE_NO_LOCK && gDcn.srcInst == 0u) {
 		if (!(__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) && gDcn.primaryVblOtg == 0u)) {
@@ -229,6 +265,10 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		if (why) {
 			RDNA4LOG("rdna4scan: WATCHDOG restoring the console: %s", why);
 			(void)scan_restore(why, false, myGen, nullptr);
+			txn.release();
+			if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+				garnet_primary_fb_disarm_fams2_for_fault();
+			}
 			break;
 		}
 	}
@@ -239,10 +279,8 @@ static void scan_watchdog(void *arg, wait_result_t) {
 }
 
 uint32_t scanGeneration() { return gScan.gen; }
-static volatile uint32_t gScanAcquiring = 0u;
 bool scanActive() {
-	return __atomic_load_n(&gScan.active, __ATOMIC_SEQ_CST) != 0u ||
-	       __atomic_load_n(&gScanAcquiring, __ATOMIC_SEQ_CST) != 0u;
+	return __atomic_load_n(&gScan.active, __ATOMIC_SEQ_CST) != 0u;
 }
 
 // 0.0.618 (V1): the vblank timing sample (see dcn.hpp). Reads only: OTG_CONTROL / H,V_TOTAL / OTG_STATUS_POSITION / OTG_V_BLANK_START_END / DP_DTO0, through gLr (its write callback writes nothing).
@@ -339,6 +377,10 @@ void scanEscape(const char *why) {
 		return;
 	}
 	(void)scan_restore(why, true, 0u, nullptr);
+	txn.release();
+	if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		garnet_primary_fb_disarm_fams2_for_fault();
+	}
 }
 
 void scanLogState() {
@@ -407,15 +449,6 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 
 uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 	using namespace rdna4scan;
-	// Dekker guard: announce acquisition before checking/disarming FAMS2/SubVP so a concurrent
-	// kernel_configure_mode() cannot arm SubVP before gScan.active is published.
-	struct ScanAcquiringGuard {
-		ScanAcquiringGuard() { __atomic_fetch_add(&gScanAcquiring, 1u, __ATOMIC_SEQ_CST); }
-		~ScanAcquiringGuard() { __atomic_fetch_sub(&gScanAcquiring, 1u, __ATOMIC_SEQ_CST); }
-		ScanAcquiringGuard(const ScanAcquiringGuard &) = delete;
-		ScanAcquiringGuard &operator=(const ScanAcquiringGuard &) = delete;
-	} acquiringGuard;
-	garnet_primary_fb_disarm_fams2_for_scanout();
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return kBusy;
 	if (!gDcn.armed) return kNotReady;
@@ -554,6 +587,7 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 	if (l == nullptr) return kNotReady;
 	IOLockLock(l);
 	uint32_t rc = kOk;
+	uint64_t flipMc = 0ull;
 	do {
 		if (!gScan.acquired) { rc = kNotReady; break; }
 		if (gScan.restoring || gScan.wantRestore) { gScan.refused++; rc = kNotReady; break; }
@@ -591,12 +625,17 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 		gDcn.tag = "scanflip";
 		const int fr = dcn41_hubp_program_flip(&gDcn.d, 0u, mc, 0u, false, false);
 		if (fr != DCN41_OK) { gScan.tbl = saved; gScan.refused++; RDNA4LOG("rdna4scan: Present of slot %llu refused by the flip layer (%d)", (unsigned long long)slotIn, fr); rc = kNotReady; break; }
+		flipMc = mc;
 		gScan.presentSeq = id;
 		out[0] = id; out[1] = target; out[2] = gScan.vupdates;
 	} while (false);
 	// Heal any transient ihEntry() collision that raced with this held display lease immediately.
 	recoverVupdateAckUnderTxn(0u, false);
 	IOLockUnlock(l);
+	bool needFams2FaultDisarm = false;
+	if (rc == kOk && flipMc != 0ull) needFams2FaultDisarm = !scan_fams2_passthrough_flip(flipMc);
+	txn.release();
+	if (needFams2FaultDisarm) garnet_primary_fb_disarm_fams2_for_fault();
 	return rc;
 }
 
@@ -639,7 +678,40 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 uint32_t scanRelease(const char *why, uint64_t out[2]) {
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) { if (out) { out[0] = 0; out[1] = 0; } return rdna4scan::kBusy; }
-	return scan_restore(why, false, 0u, out);
+	const uint32_t rc = scan_restore(why, false, 0u, out);
+	txn.release();
+	if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		garnet_primary_fb_disarm_fams2_for_fault();
+	}
+	return rc;
+}
+
+// Return true if an active SubVP phantom pipe may currently be prefetching any slot in pinMask
+// into MALL (or if phantom status/address is unreadable), forcing full console restore first.
+static bool scan_subvp_phantom_busy_with(uint32_t pinMask) {
+	const uint32_t route = dcn_fams2_flip_route();
+	if ((route & 0x80000000u) == 0u) return false;
+	const uint32_t ph = (route >> 16) & 0xffu;
+	if (ph >= DCN41_NUM_PIPES) return false;
+	if (!gDcn.armed) return true;
+	const uint32_t otgOff = DCN41_OTG_OTG_CONTROL(ph);
+	const uint32_t hubpOff = DCN41_HUBP_DCHUBP_CNTL(ph);
+	if (otgOff == DCN41_BAD_OFFSET || hubpOff == DCN41_BAD_OFFSET) return true;
+	const uint32_t otgCtl = dcn_rreg(&gDcn, gDcn.seg[2] + otgOff);
+	const uint32_t hubpCtl = dcn_rreg(&gDcn, gDcn.seg[2] + hubpOff);
+	if (otgCtl == UINT32_MAX || hubpCtl == UINT32_MAX) return true;
+	constexpr uint32_t kOtgActiveMask =
+		DCN41_OTG_OTG_CONTROL__OTG_MASTER_EN_MASK | (1u << 16);
+	const bool otgLit = (otgCtl & kOtgActiveMask) != 0u;
+	const bool hubpBlanked = (hubpCtl & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u;
+	if (!otgLit && hubpBlanked) return false;
+	uint64_t phAddr = 0ull;
+	if (dcn41_hubp_read_primary_addr(&gDcn.d, ph, &phAddr) != DCN41_OK) return true;
+	for (uint32_t i = 0u; i < rdna4scan::kMaxSlots; ++i) {
+		if (((pinMask >> i) & 1u) == 0u) continue;
+		if (gScan.tbl.s[i].used && gScan.tbl.s[i].mc == phAddr) return true;
+	}
+	return false;
 }
 
 // A BO hosting scanout slots is going away (BoFree, the HUNG leak, the close of the session). rdna4scan::unpin_plan decides: alwaysFull (leak / close)
@@ -664,7 +736,9 @@ uint32_t scanBoGone(uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t
 	if (gScan.acquired && gScan.gen == pinGen) {
 		uint64_t early = 0; bool pend = false;
 		const bool ok = !gScan.restoring && dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &pend, &early) == DCN41_OK;
-		const UnpinPlan plan = unpin_plan(gScan.tbl, (uint8_t)pinMask, alwaysFull || gScan.restoring, early, ok);
+		const bool forceFull = alwaysFull || gScan.restoring ||
+		                       (!alwaysFull && pinMask != 0u && scan_subvp_phantom_busy_with(pinMask));
+		const UnpinPlan plan = unpin_plan(gScan.tbl, (uint8_t)pinMask, forceFull, early, ok);
 		full = plan.fullRelease;
 		if (!full) {
 			for (uint32_t i = 0; i < kMaxSlots; i++) {
@@ -678,6 +752,10 @@ uint32_t scanBoGone(uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t
 	if (!full) return rc;
 	uint64_t r[2] = { 1, 0 };
 	(void)scan_restore("a BO with a scanout slot is being released", false, pinGen, r);
+	txn.release();
+	if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		garnet_primary_fb_disarm_fams2_for_fault();
+	}
 	if (out) { out[0] = r[0]; out[1] = r[1]; }
 	return r[0] != 0ull ? 1u : 2u;
 }

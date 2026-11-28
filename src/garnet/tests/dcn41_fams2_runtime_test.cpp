@@ -51,6 +51,10 @@ struct MockRuntime {
 	bool failUclkPin = false;
 	bool uclkPinned = false;
 	bool dmubFams2Noted = false;
+	bool flipRouteActive = false;
+	uint32_t flipRouteMainPipe = rdna4fams2rt::kNoPipe;
+	uint32_t flipRoutePhantomPipe = rdna4fams2rt::kNoPipe;
+	uint32_t flipRouteUpdates = 0u;
 	uint32_t pinCalls = 0u;
 	uint32_t dmubBatches = 0u;
 
@@ -109,6 +113,10 @@ struct MockRuntime {
 		failUclkPin = false;
 		uclkPinned = false;
 		dmubFams2Noted = false;
+		flipRouteActive = false;
+		flipRouteMainPipe = rdna4fams2rt::kNoPipe;
+		flipRoutePhantomPipe = rdna4fams2rt::kNoPipe;
+		flipRouteUpdates = 0u;
 		pinCalls = 0u;
 		dmubBatches = 0u;
 
@@ -208,6 +216,13 @@ struct MockRuntime {
 	static void ops_note_fams2_armed(void *c, bool armed) {
 		static_cast<MockRuntime *>(c)->dmubFams2Noted = armed;
 	}
+	static void ops_publish_flip_route(void *c, bool active, uint32_t mainPipe, uint32_t phantomPipe) {
+		auto *self = static_cast<MockRuntime *>(c);
+		self->flipRouteActive = active;
+		self->flipRouteMainPipe = mainPipe;
+		self->flipRoutePhantomPipe = phantomPipe;
+		++self->flipRouteUpdates;
+	}
 	static bool ops_pin_uclk_top(void *c) {
 		auto *self = static_cast<MockRuntime *>(c);
 		++self->pinCalls;
@@ -235,6 +250,7 @@ struct MockRuntime {
 		o.submitDmubBatch = ops_submit_dmub;
 		o.pinUclkTop = ops_pin_uclk_top;
 		o.noteFams2Armed = ops_note_fams2_armed;
+		o.publishFlipRoute = ops_publish_flip_route;
 		return o;
 	}
 };
@@ -403,6 +419,12 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		       hw.dmubCmds.size() == arm.fams2CmdCount &&
 		       rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), arm.fams2CmdCount),
 		       "FAMS2 v2.1 ring commands use only subtypes 4/5/6 (never IB_CONFIG=7)");
+		expect((hw.dmubCmds[0].payload[rdna4fams2::mapping::kFeatureOffset] &
+		        rdna4fams2::kFeatureEnableOffloadFlip) != 0u,
+		       "FAMS2 v2.1 CONFIG enables offload_flip bit 4");
+		expect(hw.flipRouteActive && hw.flipRouteMainPipe == tc.mainPipe &&
+		       hw.flipRoutePhantomPipe == (expectSubvp ? tc.expectedPhantom : rdna4fams2rt::kNoPipe),
+		       "arm_hardware publishes active flip route for main and phantom pipes");
 
 		if (expectSubvp) {
 			expect(arm.phantomPipe == tc.expectedPhantom,
@@ -472,8 +494,10 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		expect(rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), 1u) &&
 		       std::memcmp(&hw.dmubCmds[0], &expectedDisable, sizeof(expectedDisable)) == 0,
 		       "underflow disarm emits byte-exact FAMS2 disable (sub-type 4, enable=0)");
-		expect(!state.fams2Armed && !state.subvpArmed && state.underflowLatched && !hw.dmubFams2Noted,
-		       "underflow disarm clears armed flags and latches underflowLatched");
+		expect(!state.fams2Armed && !state.subvpArmed && state.underflowLatched && !hw.dmubFams2Noted &&
+		       !hw.flipRouteActive && hw.flipRouteMainPipe == rdna4fams2rt::kNoPipe &&
+		       hw.flipRoutePhantomPipe == rdna4fams2rt::kNoPipe,
+		       "underflow disarm clears armed flags, flip route, and latches underflowLatched");
 		if (expectSubvp) {
 			const uint32_t ph = tc.expectedPhantom * rdna4det::kSeg2HubpStride;
 			expect((hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(tc.mainPipe)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
@@ -797,16 +821,44 @@ void test_surface_validation_scanout_and_pin_failure() {
 		       "invalid main HUBP surface fails closed without arming SubVP or DMUB");
 	}
 
-	// Active Metal scanout (rdna4dcn::scanActive()) refuses SubVP arming cleanly.
+	// Active Metal scanout with a valid linear HUBP0 admits SubVP with offload_flip and flip route.
 	{
 		MockRuntime hw(0u);
 		auto ctx = make_ctx(mode, 0u, 60u);
 		ctx.scanoutActive = true;
 		rdna4fams2rt::RuntimeState state {};
 		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
-		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kA3Only &&
-		       !state.subvpArmed && !state.fams2Armed && hw.dmubBatches == 0u,
-		       "active Metal scanout refuses SubVP so swapchain flips cannot diverge from phantom HUBP");
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed &&
+		       state.subvpArmed && state.fams2Armed && hw.dmubBatches == 1u &&
+		       (hw.dmubCmds[0].payload[12] & rdna4fams2::kFeatureEnableOffloadFlip) != 0u &&
+		       hw.flipRouteActive && hw.flipRouteMainPipe == 0u && hw.flipRoutePhantomPipe == 1u,
+		       "active Metal scanout with valid linear HUBP0 admits SubVP and publishes offload flip route");
+	}
+
+	// Phase 1 failure diagnostics classify missing board/clocks, bad SoC/stream, and multi-pipe solves.
+	{
+		rdna4fams2rt::SolvePlan badPlan {};
+		rdna4fams2rt::Phase1Fail fail = rdna4fams2rt::Phase1Fail::kNone;
+		auto badReq = make_req(amdgpu::AsicId::Navi44, 8u, mode);
+		badReq.boardValid = false;
+		expect(!rdna4fams2rt::prepare_and_solve(badReq, &rdna4dml::solve, badPlan, &fail) &&
+		       fail == rdna4fams2rt::Phase1Fail::kNoBoard,
+		       "Phase1Fail reports kNoBoard when VFCT board is absent");
+		badReq.boardValid = true;
+		badReq.clocksValid = false;
+		expect(!rdna4fams2rt::prepare_and_solve(badReq, &rdna4dml::solve, badPlan, &fail) &&
+		       fail == rdna4fams2rt::Phase1Fail::kNoClocks,
+		       "Phase1Fail reports kNoClocks when PMFW snapshot is absent");
+		badReq.clocksValid = true;
+		badReq.asic = amdgpu::AsicId::Unknown;
+		expect(!rdna4fams2rt::prepare_and_solve(badReq, &rdna4dml::solve, badPlan, &fail) &&
+		       fail == rdna4fams2rt::Phase1Fail::kBadSoc,
+		       "Phase1Fail reports kBadSoc on unknown ASIC");
+		const auto twoOdmMode = mode_short_vblank_dsc(3840u, 4000u, 2160u, 2222u, 1422080u, 3840u, 8u, 128u);
+		expect(!rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, twoOdmMode),
+		                                        &rdna4dml::solve, badPlan, &fail) &&
+		       fail == rdna4fams2rt::Phase1Fail::kMultiPipe,
+		       "Phase1Fail reports kMultiPipe on 2-ODM solve");
 	}
 
 	// DisarmReason::ScanoutAcquire disarms live SubVP and propagates failed UCLK pin status honestly.

@@ -159,6 +159,12 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dc
 
     uint32_t lastMsg = 0, lastParam = 0;
     DalMsg lastReply {};
+    uint32_t dcSoftMask = 0u;
+    bool umcFallback = false;
+    const auto optionalRejected = [](const DalMsg &m) {
+        return m.refuse == kAllow &&
+               (m.resp == kRespFailed || m.resp == kRespUnknownCmd || m.resp == kRespRejectedPrereq);
+    };
     const auto acquire = [&]() -> kern_return_t {
         SmuSeq seq;
         if (!seq.held) return kIOReturnNoResources;
@@ -195,13 +201,24 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dc
             }
             if (clock.id == kClkDppclk) continue;
             rc = query(kMsgGetDcModeMaxDpmFreq, param, row.rawDcMax);
-            if (rc != kIOReturnSuccess) return rc;
-            if (row.rawDcMax > row.kHz[row.count - 1u] / 1000u) return kIOReturnBadArgument;
-            row.dcMaxKHz = row.rawDcMax * 1000u;
+            if (rc != kIOReturnSuccess) {
+                if (!optionalRejected(lastReply)) return rc;
+                row.rawDcMax = 0u;
+                row.dcMaxKHz = 0u;
+                dcSoftMask |= (1u << clock.id);
+            } else {
+                if (row.rawDcMax > row.kHz[row.count - 1u] / 1000u) return kIOReturnBadArgument;
+                row.dcMaxKHz = row.rawDcMax * 1000u;
+            }
         }
         const auto rc = query(kMsgGetNumUmcChannels, 0u, snapshot.umcChannels);
-        if (rc != kIOReturnSuccess) return rc;
-        if (!snapshot.umcChannels || snapshot.umcChannels > 32u) return kIOReturnBadArgument;
+        if (rc != kIOReturnSuccess) {
+            if (!optionalRejected(lastReply)) return rc;
+            snapshot.umcChannels = 0u;
+            umcFallback = true;
+        } else if (!snapshot.umcChannels || snapshot.umcChannels > 32u) {
+            return kIOReturnBadArgument;
+        }
         const auto after = readReferences();
         if (after.pllRequest != references.pllRequest || after.dpRefDfs != references.dpRefDfs ||
             after.dchubTimer != references.dchubTimer) return kIOReturnBusy;
@@ -213,6 +230,9 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dc
         memset(&snapshot, 0, sizeof(snapshot));
         DAL_LOG("clock snapshot refused: msg=0x%02x param=%#x pre=%#x resp=%#x arg=%#x rc=%#x",
                 lastMsg, lastParam, lastReply.preResp, lastReply.resp, lastReply.arg, static_cast<unsigned>(rc));
+    } else if (dcSoftMask != 0u || umcFallback) {
+        DAL_LOG("clock snapshot: soft-skipped optional DC cap mask=0x%x umcFallback=%u",
+                dcSoftMask, umcFallback ? 1u : 0u);
     }
     return rc;
 }

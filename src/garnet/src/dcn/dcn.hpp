@@ -107,6 +107,8 @@ bool dcn_dal_dmub_active();
 bool dcn_dal_dmub_faulted();
 uint8_t dcn_dal_dmub_fams2_ver();
 void dcn_dal_dmub_note_fams2_armed(bool armed);
+void dcn_fams2_set_flip_route(bool active, uint32_t mainPipe, uint32_t phantomPipe);
+uint32_t dcn_fams2_flip_route();
 bool dcn_dal_clock_snapshot(rdna4dal::ClockSnapshot *out);
 bool dcn_dal_refresh_clock_snapshot(GarnetDriver *owner, rdna4dal::ClockSnapshot *out);
 int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmds, uint32_t count,
