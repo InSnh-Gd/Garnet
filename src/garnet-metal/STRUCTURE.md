@@ -9,6 +9,11 @@ compiled in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
 `garnet_arguments_internal.h`, `garnet_icb_internal.h`, `garnet_io_internal.h`,
 `garnet_sparse_internal.h`, `garnet_rt_internal.h`, and `garnet_mesh_internal.h`.
 
+`build.sh` packages RADV and the `garnetxlate` translator from the forks pinned in
+[`deps/deps.lock`](../../deps/deps.lock). The translator is loaded dynamically;
+its LGPL source and replay fixtures stay in the metal2vulkan fork. Set
+`GARNET_MESA_SRC` and `GARNET_M2V_SRC` to use those checkouts.
+
 `GarnetDevice.m` is a thin single-TU compatibility bridge (`#ifndef
 GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the 32
 `garnet_*.m` units in dependency order so existing mock fixtures that `#include

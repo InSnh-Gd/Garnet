@@ -100,7 +100,7 @@
 //   RDNA4MeshRenderPipelineState (subclass of RDNA4RenderPipelineState conforming to MTLRenderPipelineState)
 //   RDNA4RenderEncoder (RDNA4Mesh) (object/mesh bindings + direct/threads/indirect mesh draws)
 //   Supports:
-//     1. Direct hardware Mesh-only (`VK_SHADER_STAGE_MESH_BIT_EXT`, GFX ring 0 with mesa-patches/0029)
+//     1. Direct hardware Mesh-only (`VK_SHADER_STAGE_MESH_BIT_EXT`, GFX ring 0)
 //     2. Native hardware Object+Mesh (`VK_SHADER_STAGE_TASK_BIT_EXT + VK_SHADER_STAGE_MESH_BIT_EXT`)
 //     3. GFX-ring compute-emulated Object (`GLCompute` with GARNETX_CAP_MESH_EMULATED_PAYLOAD) +
 //        `COMPUTE -> DRAW_INDIRECT | MESH_SHADER` barrier + `vkCmdDrawMeshTasksIndirectEXT` (0078 ABI)

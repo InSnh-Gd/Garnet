@@ -81,7 +81,7 @@ until reboot.
   `native_g2_test`, `native_g4_test`, `native_hostimport_test`, and
   `native_sysmem_budget_test` under ASan/UBSan).
 - **Mesa RADV budget/runtime tests**:
-  `bash mesa-patches/tests/test-gfx1200-runtime.sh "$PATCHED_MESA"` (covers
+  `bash tests/radv/test-gfx1200-runtime.sh "$GARNET_MESA_SRC"` (covers
   memory queries, shared headroom distribution, and live pool/budget checks).
 - **Metal device-caps & identity fixtures**: `make -C src/garnet-metal/tests host`
   (`test-host-runtime.c`) and macOS `run-metal-test.sh --iokit test-device-identity "$OUT"`

@@ -24,7 +24,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 - **Mac Catalyst Metal compatibility**: completed `RDNA4ReflectionCompiler` selector forwarding (`allowLibrariesFromOtherPlatforms`, `unloadShaderCaches`, cache stats and keys, and missing `reflectionWithFunction:` overloads) with fail-closed `RDNA4_DNR` diagnostics, and advertised `MTLGPUFamilyMacCatalyst1` and `MTLGPUFamilyMacCatalyst2` (`4001`/`4002`) so Mac Catalyst apps finish `MTLAddDevice` registration without unrecognized-selector crashes.
 - **macOS `26.x` layout generalization and multi-variant packaging**: updated `install-native.sh` and `verify.sh` to accept any macOS `26.x` build, replaced hardcoded `2720` slot totals with model- and fingerprint-driven checks across `GarnetAccel`, `GarnetCore`, and `build_identity.py`, derived the BootKC chained-fixup base from the lowest non-zero segment `vmaddr`, added fail-closed `RDNA4_EXTRA_VARIANTS_DIR` multi-variant merging (`merge-variants`), and defaulted installation to full native desktop mode.
 - **Display and power hardening**: replaced private `thread_call` timers with public-KPI `IOTimerEventSource`, routed both `SDMA0` and `SDMA1` through the NBIF S2A BAR2 doorbell window, clamped `GFXCLK` to Low on bring-up abort and teardown, added `GFXOFF` idle hysteresis (100 ms) and `seq_cst` sleep/scanout disarm guards, added HDMI TMDS/FRL and secondary multi-OTG hardware DPMS, added DCN 4.01 DisplayPort HPD recovery, and added the opt-in DAL DMUB handoff / BAR0 CW4 ring, soft-float DML2.1 solver, and 21-segment CRB/DET planner foundation.
-- **Sandboxed browsers and desktop Metal fixes**: `'GRNT'` ABI `1.14` WebKit-safe user-client selector aliases (`30`/`31`/`39`, paired with `mesa-patches/0033`), one-way sandbox latching, two-tier `TemporaryItems` + `64 MiB` process-local shader cache fallback, MSAA `raster_sample_count` translation, cold-cache `WindowServer` fallback fixes, IORegistry `"model"` reporting (unblocking Geekbench 7), `MTLHeap` tiled alignment, concurrent non-heap `IOSurface` sharing, incremental dirty-range argument-buffer scanning, and `GarnetMetal` split into 32 parallel compilation units.
+- **Sandboxed browsers and desktop Metal fixes**: `'GRNT'` ABI `1.14` WebKit-safe user-client selector aliases (`30`/`31`/`39`), one-way sandbox latching, two-tier `TemporaryItems` + `64 MiB` process-local shader cache fallback, MSAA `raster_sample_count` translation, cold-cache `WindowServer` fallback fixes, IORegistry `"model"` reporting (unblocking Geekbench 7), `MTLHeap` tiled alignment, concurrent non-heap `IOSurface` sharing, incremental dirty-range argument-buffer scanning, and `GarnetMetal` split into 32 parallel compilation units.
 - **OpenCore Picker recovery and `AMFIAnchor` signing**: standalone `GarnetRecover.efi` (`[1]` Safe Boot Once, `[2]` Safe Boot & Uninstall via `com.garnet.recovery`, zero ESP writes), `restore-oc` baseline rollback, optional `GARNET_SIGN_CA_DIR` CA signing with codeless Schema-1 `GarnetAnchorInjector.kext`, and matching `Garnet.app` / `garnetctl` controls.
 - **Metal 3.1 ray tracing (opt-in) and incremental pipeline cache**: raised application `garnet-pipecache` to `256 MiB` (`WindowServer` stays at `32 MiB`) with debounced atomic saves after slow compiles, and added opt-in curve geometry (`GARNET_RT_CURVES=1`, `0088`), primitive/instance motion blur (`GARNET_RT_MOTION=1`, `0089`), and `0090` solver/runtime optimizations (RX 9060 XT steady-state: linear curves `4.92x` faster at `1,014.8 MRays/s`, cubic curves `1.43x`, single-slot IFT updates `2.11x`; both flags stay off by default and `supportsPrimitiveMotionBlur` stays `NO` until release certification). See [CHANGES.md](CHANGES.md) for `v0.1.1` and earlier history.
 
@@ -61,8 +61,8 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 - Optional `AMFIAnchor` trust-anchor path (`GarnetAnchorInjector.kext`): Payloads built with `GARNET_SIGN_CA_DIR` sign userspace Mach-Os with a dedicated code-signing CA and ship a codeless Schema-1 `GarnetAnchorInjector.kext` (`org.garnet.code-signing`) for upstream BSD-3-Clause `b00t0x/AMFIAnchor` (`Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext`), letting macOS keep AMFI enabled without `amfi=0x80` while `Garnet.kext` and `GarnetAccel.kext` retain zero `Lilu.kext` dependency.
 - `Garnet.kext` (`src/garnet/`): Initializes PCIe BARs and IP discovery, loads GPU firmware, manages VMIDs, sparse page tables, and SMU DPM / `GFXOFF`, handles S3 sleep/wake, DP DDC/AUX, and HPD recovery, drives DCN 4.01 modesetting and 128x128 hardware cursors via `AMDGarnetPrimaryFramebuffer`, and exposes the `'GRNT'` ABI `1.14` user client (`IOAccelGarnetNativeClient`).
 - `GarnetAccel.kext` (`src/garnet-accel/`): Integrates with `IOAcceleratorFamily2` in the Auxiliary Kernel Collection using versioned layout fingerprints (`tools/ioaccel-layout/`).
-- Mesa RADV Darwin (`mesa-patches/`): Patch series on Mesa `f5cb8ee032adabef599ae892ec4e42d796b84da9` building `libvulkan_radeon.dylib` with ACO over `'GRNT'`, `VK_EXT_metal_surface`, and `tools/rdna4/radv-app.sh`.
-- `GarnetMetal.bundle` (`src/garnet-metal/`) and `libgarnetxlate.dylib` (`third-party/metal2vulkan-rdna4/`): Subclasses `MTLIOAccelDevice` over RADV, translates Metal AIR shaders to SPIR-V via `metal2vulkan` patches and `garnetxlate`, and provides `GarnetGLDrawable` for OpenGL-on-Metal processes outside `WindowServer`.
+- Mesa RADV Darwin builds `libvulkan_radeon.dylib` with ACO over `'GRNT'` and supports `VK_EXT_metal_surface` with `tools/rdna4/radv-app.sh`.
+- `GarnetMetal.bundle` (`src/garnet-metal/`) subclasses `MTLIOAccelDevice` over RADV, loads `libgarnetxlate.dylib` to translate Metal AIR to SPIR-V, and provides `GarnetGLDrawable` for OpenGL-on-Metal outside `WindowServer`.
 - `Garnet.app` and `garnetctl` (`src/garnet-app/`): SwiftUI installer, CLI, preflight checker, OpenCore configurator/validator, denylist manager, and diagnostics exporter.
 
 ## Installation (RX 9060 XT / Navi 44)
@@ -113,8 +113,8 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 | `src/garnet-metal` | `GarnetMetal.bundle`, pure-C modules, `spvcache` metadata, and tests |
 | `src/garnet-app` | Swift `Garnet.app`, `garnetctl` CLI, KC/OpenCore validator and configurator, and `GarnetCoreTests` |
 | `src/dcn41` | DCN 4.01 register headers and generated write allowlist |
-| `mesa-patches` | Mesa RADV Darwin patch series and host tests |
-| `third-party/metal2vulkan-rdna4` | `metal2vulkan` patch series and `garnetxlate` Rust crate (LGPL-3.0-or-later) |
+| `deps/deps.lock` | Pinned source revisions for Mesa RADV Darwin and metal2vulkan |
+| `tests/radv` | Mesa RADV Darwin host and integration tests |
 | `tools/rdna4` | Payload builder (`build-all.sh`), `.dmg` packager (`build-release-dmg.sh`), installers, and `radv-app.sh` |
 | `tools/native` | Userspace translation helpers and diagnostic probes |
 | `tools/dcn41` | DCN 4.01 allowlist/register codegen and mutation tests |
@@ -130,9 +130,11 @@ External binary dependencies and upstream source trees must be supplied locally 
 | --- | --- | --- |
 | `MacKernelSDK` | Acidanthera `MacKernelSDK` `05094e5e88cec7caedbfb35e8449ed0db94bf95b` | Kernel SDK passed as `MKSDK` when building `Garnet.kext` and `GarnetAccel.kext` |
 | `linux-firmware` | Upstream kernel firmware repository | Source for Navi 44 / Navi 48 microcode copied into `src/garnet/firmware/` |
-| `Mesa` | Commit `f5cb8ee032adabef599ae892ec4e42d796b84da9` | Base for `mesa-patches/` and `tools/rdna4/build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
-| `metal2vulkan` | Commit `43c46ac8a24adf1a6e872b8a52c706ec9614fad0` | Base for `third-party/metal2vulkan-rdna4/` and `tools/rdna4/build-xlate.sh` (requires Rust >= 1.87) |
+| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin`, locked commit | `build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
+| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4`, locked commit | `build-xlate.sh` (requires Rust >= 1.87) |
 | Target macOS KC dump | `BootKernelExtensions.kc` / `SystemKernelExtensions.kc` (macOS 26.x) | Input for `tools/ioaccel-layout/` to generate `GarnetAccel` layout headers (`GARNET_KC_WORK` / `GARNET_LAYOUT_OUT`) |
+
+Run [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) to fetch both revisions from [`deps/deps.lock`](deps/deps.lock), then set `GARNET_MESA_SRC` and `GARNET_M2V_SRC` to the checkout paths. See [BUILDING.md](BUILDING.md).
 
 Fetch Navi 44 firmware and build `Garnet.kext` on macOS (or cross-compile from Linux with `clang` and a cctools `ld64` supporting `-kext`):
 
@@ -153,7 +155,7 @@ To build a full matched payload on macOS, follow [BUILDING.md](BUILDING.md) and 
 
 ## Credits and licenses
 
-This repository is licensed under the [MIT License](LICENSE), except for [third-party/metal2vulkan-rdna4](third-party/metal2vulkan-rdna4/NOTICE), which is a derivative work of `metal2vulkan` licensed under the GNU Lesser General Public License v3.0 or later ([COPYING](third-party/metal2vulkan-rdna4/COPYING)). Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. The git source tree does not redistribute AMD binary firmware blobs; release payloads (`RDNA4_RELEASE=1`) and `.dmg` installers bundle Navi 44 firmware under `LICENSE.amdgpu`.
+Garnet code is licensed under the [MIT License](LICENSE). The dynamically loaded translator is built from the external LGPL-3.0-or-later fork; there is no LGPL source in this tree. Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. The git source tree does not redistribute AMD binary firmware blobs; release payloads (`RDNA4_RELEASE=1`) and `.dmg` installers bundle Navi 44 firmware under `LICENSE.amdgpu`.
 
 Garnet builds on these projects:
 
@@ -161,6 +163,6 @@ Garnet builds on these projects:
 - [RDNA4FB](https://github.com/somestupidgirl/RDNA4FB) (BSD 3-Clause, Copyright (c) 2026 Sunneva N. Mariu): On-die IP discovery (`src/garnet/src/ipdiscovery.*`), BAR5 mapping, and indirect VRAM survey logic.
 - [mac-amdgpu](https://github.com/lemonade-sdk/mac-amdgpu) (MIT, Copyright (c) 2026 Geramy Loveless): RDNA 4 IP-block initialization sequence references.
 - [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor) (BSD 3-Clause, Copyright (c) 2026 b00t0x): Optional OpenCore trust-anchor kernel extension interface (`SchemaVersion = 1` codeless injector contract) used to keep macOS AMFI enabled without `amfi=0x80`.
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (LGPL-3.0-or-later, derivative patches noted in [third-party/metal2vulkan-rdna4/NOTICE](third-party/metal2vulkan-rdna4/NOTICE)).
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (LGPL-3.0-or-later), the upstream projects for the pinned forks.
 
 Full third-party license texts and attributions are in [third-party/THIRD-PARTY-LICENSES.txt](third-party/THIRD-PARTY-LICENSES.txt). AMD, Apple, and Cobalt64 do not sponsor or endorse Garnet.

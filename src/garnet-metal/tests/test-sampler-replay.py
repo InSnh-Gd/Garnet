@@ -4,6 +4,7 @@ import argparse
 import ctypes as C
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,9 +21,16 @@ def main():
     parser.add_argument("vulkan", type=Path)
     parser.add_argument("replay", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[3] /
-                        "third-party/metal2vulkan-rdna4/garnetxlate/tests/fixtures/abi8/sampler-mixed.ll")
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--m2v-dir", type=Path, default=os.getenv("GARNET_M2V_SRC") or None)
     args = parser.parse_args()
+    for suffix in ("M2V_SRC", "M2V_DIR", "XLATE_LIB"):
+        if "RDNA4_" + suffix in os.environ:
+            parser.error(f"RDNA4_{suffix} is retired; use GARNET_M2V_SRC and an explicit translator path")
+    if args.source is None:
+        if args.m2v_dir is None:
+            parser.error("set GARNET_M2V_SRC or pass --m2v-dir (or an explicit --source)")
+        args.source = args.m2v_dir / "garnetxlate/tests/fixtures/abi8/sampler-mixed.ll"
     args.output.mkdir(parents=True, exist_ok=True)
     library = C.CDLL(str(args.translator.resolve()))
     pointer = C.POINTER(C.c_ubyte)

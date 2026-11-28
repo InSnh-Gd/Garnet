@@ -7,6 +7,8 @@ export PYTHONDONTWRITEBYTECODE=1
 fail() { printf 'build-all.sh: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 1 ] && [ -n "$1" ] || fail 'Usage: build-all.sh OUT_DIR'
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+. "$repo/tools/rdna4/dep-common.sh"
+dep_reject_retired
 helper="$repo/tools/rdna4/build_identity.py"
 normalize_input_label() {
     printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
@@ -53,20 +55,8 @@ if [ "$1" = --label-self-check ]; then
     exit 0
 fi
 [ "$(uname -s)" = Darwin ] || fail 'macOS is required'
-resolve_output() {
-    local path=$1 suffix=
-    case "$path" in /*) ;; *) path="$PWD/$path";; esac
-    while [ ! -d "$path" ]; do
-        [ ! -e "$path" ] && [ ! -L "$path" ] || fail "Not a directory: $path"
-        suffix="/$(basename "$path")$suffix"
-        path=$(dirname "$path")
-    done
-    path=$(cd "$path" && pwd -P)
-    case "$suffix/" in */../*|*/./*) fail 'OUT_DIR must not contain unresolved . or .. components';; esac
-    printf '%s%s\n' "${path%/}" "$suffix"
-}
-out=$(resolve_output "$1")
-case "$out/" in "$repo/"*) fail 'OUT_DIR must be outside the repository';; esac
+dep_load_lock "$repo/deps/deps.lock"
+out=$(dep_output "$1" "$repo")
 
 require_dir() { [ -n "$2" ] && [ -d "$2" ] || fail "$1 must name an existing directory: $2"; }
 require_file() { [ -n "$2" ] && [ -f "$2" ] || fail "$1 must name an existing file: $2"; }
@@ -103,26 +93,28 @@ case "$RDNA4_BUILD_PCIBARCOMPAT" in
     0|1) ;;
     *) fail "RDNA4_BUILD_PCIBARCOMPAT must be 0 or 1: $RDNA4_BUILD_PCIBARCOMPAT";;
 esac
-if [ -n "${RDNA4_RADV_LIB:-}" ]; then
-    require_file RDNA4_RADV_LIB "$RDNA4_RADV_LIB"
-    RDNA4_RADV_LIB=$(absolute_file "$RDNA4_RADV_LIB")
+if [ -n "${GARNET_RADV_LIB:-}" ]; then
+    require_file GARNET_RADV_LIB "$GARNET_RADV_LIB"
+    GARNET_RADV_LIB=$(absolute_file "$GARNET_RADV_LIB")
 else
-    require_dir 'RDNA4_MESA_SRC (or set RDNA4_RADV_LIB)' "${RDNA4_MESA_SRC:-}"
+    require_dir 'GARNET_MESA_SRC (or set GARNET_RADV_LIB)' "${GARNET_MESA_SRC:-}"
 fi
-if [ -n "${RDNA4_MESA_SRC:-}" ]; then
-    require_dir RDNA4_MESA_SRC "$RDNA4_MESA_SRC"
-    RDNA4_MESA_SRC=$(cd "$RDNA4_MESA_SRC" && pwd -P)
+if [ -n "${GARNET_MESA_SRC:-}" ]; then
+    GARNET_MESA_SRC=$(cd "$GARNET_MESA_SRC" && pwd -P)
+    if [ -n "${GARNET_RADV_LIB:-}" ]; then
+        dep_checkout "$GARNET_MESA_SRC" "$MESA_COMMIT"
+    fi
 fi
-if [ -n "${RDNA4_XLATE_LIB:-}" ]; then
-    require_file RDNA4_XLATE_LIB "$RDNA4_XLATE_LIB"
-    RDNA4_XLATE_LIB=$(absolute_file "$RDNA4_XLATE_LIB")
+if [ -n "${GARNET_XLATE_LIB:-}" ]; then
+    require_file GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+    GARNET_XLATE_LIB=$(absolute_file "$GARNET_XLATE_LIB")
 else
-    require_dir 'RDNA4_M2V_SRC (or set RDNA4_XLATE_LIB)' "${RDNA4_M2V_SRC:-}"
-    RDNA4_M2V_SRC=$(cd "$RDNA4_M2V_SRC" && pwd -P)
+    require_dir 'GARNET_M2V_SRC (or set GARNET_XLATE_LIB)' "${GARNET_M2V_SRC:-}"
+    GARNET_M2V_SRC=$(cd "$GARNET_M2V_SRC" && pwd -P)
 fi
 if [ -z "${RDNA4_VK_INC:-}" ]; then
-    [ -n "${RDNA4_MESA_SRC:-}" ] || fail 'Set RDNA4_VK_INC to Vulkan include flags, or set RDNA4_MESA_SRC for its include directory'
-    RDNA4_VK_INC="-I$RDNA4_MESA_SRC/include"
+    [ -n "${GARNET_MESA_SRC:-}" ] || fail 'Set RDNA4_VK_INC to Vulkan include flags, or set GARNET_MESA_SRC for its include directory'
+    RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
 fi
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
@@ -192,36 +184,38 @@ metal_meta_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json' |
 record_input MKSDK "$MKSDK"
 record_input GARNET_LAYOUT_OUT "$GARNET_LAYOUT_OUT"
 record_input GARNET_KC_WORK "$GARNET_KC_WORK"
-if [ -n "${RDNA4_MESA_SRC:-}" ]; then
-    record_input RDNA4_MESA_SRC "$RDNA4_MESA_SRC"
+if [ -n "${GARNET_MESA_SRC:-}" ]; then
+    record_input GARNET_MESA_SRC "$GARNET_MESA_SRC"
 fi
-if [ -n "${RDNA4_M2V_SRC:-}" ]; then
-    record_input RDNA4_M2V_SRC "$RDNA4_M2V_SRC" --exclude target
+if [ -z "${GARNET_XLATE_LIB:-}" ]; then
+    record_input GARNET_M2V_SRC "$GARNET_M2V_SRC" --exclude target
 fi
 if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
     record_input RDNA4_EXTRA_VARIANTS_DIR "$RDNA4_EXTRA_VARIANTS_DIR"
 fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
 
-if [ -z "${RDNA4_RADV_LIB:-}" ]; then
-    bash "$repo/tools/rdna4/build-radv.sh" "$RDNA4_MESA_SRC" "$work/radv" > "$work/radv.stdout"
-    cat "$work/radv.stdout" >&2
-    RDNA4_RADV_LIB=$(tail -n 1 "$work/radv.stdout")
-    require_file 'RADV build output' "$RDNA4_RADV_LIB"
-    RDNA4_RADV_LIB=$(absolute_file "$RDNA4_RADV_LIB")
+if [ -z "${GARNET_RADV_LIB:-}" ]; then
+    GARNET_RADV_LIB=$(bash "$repo/tools/rdna4/build-radv.sh" "$GARNET_MESA_SRC" "$work/radv")
+else
+    bash "$repo/tools/rdna4/radv-guard.sh" verify "$repo" "$GARNET_RADV_LIB"
 fi
-if [ -z "${RDNA4_XLATE_LIB:-}" ]; then
-    bash "$repo/tools/rdna4/build-xlate.sh" "$RDNA4_M2V_SRC" "$work/xlate" > "$work/xlate.stdout"
-    cat "$work/xlate.stdout" >&2
-    RDNA4_XLATE_LIB=$(tail -n 1 "$work/xlate.stdout")
-    require_file 'XLATE build output' "$RDNA4_XLATE_LIB"
-    RDNA4_XLATE_LIB=$(absolute_file "$RDNA4_XLATE_LIB")
+if [ -z "${GARNET_XLATE_LIB:-}" ]; then
+    GARNET_XLATE_LIB=$(bash "$repo/tools/rdna4/build-xlate.sh" "$GARNET_M2V_SRC" "$work/xlate")
+else
+    bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
 fi
-bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$RDNA4_XLATE_LIB" \
-    || fail 'RDNA4_XLATE_LIB failed symbol/freshness verification'
-record_input RDNA4_RADV_LIB "$RDNA4_RADV_LIB"
-record_input RDNA4_XLATE_LIB "$RDNA4_XLATE_LIB"
-export RDNA4_RADV_LIB RDNA4_XLATE_LIB RDNA4_VK_INC GARNET_KC_WORK
+mesa_rev=unknown; mesa_dirty=unknown
+m2v_rev=unknown; m2v_dirty=unknown
+if dep_read_rev "$GARNET_RADV_LIB.garnet-rev" mesa; then
+    mesa_rev=$REV_COMMIT; mesa_dirty=$REV_DIRTY
+fi
+if dep_read_rev "$GARNET_XLATE_LIB.garnet-rev" metal2vulkan; then
+    m2v_rev=$REV_COMMIT; m2v_dirty=$REV_DIRTY
+fi
+record_input GARNET_RADV_LIB "$GARNET_RADV_LIB"
+record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+export GARNET_RADV_LIB GARNET_XLATE_LIB RDNA4_VK_INC GARNET_KC_WORK
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
     "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
@@ -407,14 +401,14 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     fi
 else
     mkdir -p "$work/signed-ref"
-    cp "$RDNA4_RADV_LIB" "$work/signed-ref/libvulkan_radeon.dylib"
+    cp "$GARNET_RADV_LIB" "$work/signed-ref/libvulkan_radeon.dylib"
     codesign --force --sign - "$work/signed-ref/libvulkan_radeon.dylib"
     cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
-        || fail 'Bundled RADV differs from ad-hoc signed RDNA4_RADV_LIB'
-    cp "$RDNA4_XLATE_LIB" "$work/signed-ref/libgarnetxlate.dylib"
+        || fail 'Bundled RADV differs from ad-hoc signed GARNET_RADV_LIB'
+    cp "$GARNET_XLATE_LIB" "$work/signed-ref/libgarnetxlate.dylib"
     codesign --force --sign - "$work/signed-ref/libgarnetxlate.dylib"
     cmp -s "$work/signed-ref/libgarnetxlate.dylib" "$bundle/Contents/Resources/libgarnetxlate.dylib" \
-        || fail 'Bundled XLATE differs from ad-hoc signed RDNA4_XLATE_LIB'
+        || fail 'Bundled XLATE differs from ad-hoc signed GARNET_XLATE_LIB'
 fi
 if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
@@ -450,7 +444,7 @@ if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     check_legacy "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
 fi
 check_legacy "$bundle/Contents/MacOS/GarnetMetal"
-check_legacy "$RDNA4_RADV_LIB"
+check_legacy "$GARNET_RADV_LIB"
 for name in "${tools[@]}"; do
     check_legacy "$payload/$name"
     label=${name//-/_}
@@ -560,7 +554,9 @@ fi
     else
         printf 'USERSPACE_SIGNING=ad-hoc-amfi-0x80\n'
     fi
-    printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$RDNA4_RADV_LIB" "$RDNA4_XLATE_LIB"
+    printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$GARNET_RADV_LIB" "$GARNET_XLATE_LIB"
+    printf 'DEPS_LOCK=deps/deps.lock\nMESA_COMMIT=%s\nMESA_DIRTY=%s\nM2V_COMMIT=%s\nM2V_DIRTY=%s\n' \
+        "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty"
     for kext_ver_entry in "Garnet:$payload/Garnet.kext" "GarnetAccel:$accel_kext"; do
         name=${kext_ver_entry%%:*}
         kext_ver_path=${kext_ver_entry#*:}

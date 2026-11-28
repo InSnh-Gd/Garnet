@@ -104,7 +104,7 @@ addressing (`M02`/`M03`).
 | ID | Requirement | Implementation / coverage | Oracle criteria |
 | --- | --- | --- | --- |
 | I01 | CPU ICB render commands, descriptor constraints, ranges, reset and reuse | `garnet_icb.m`, `test-icb` | Equivalent direct draw/indexed/patch commands, empty/reset slots, range boundaries |
-| I02 | MSL 2.1 GPU encoding/copying ICB commands (spec 5.16) | `metal2vulkan-rdna4` (`0068`), `garnetx_lower_icb_stage`, `test-icb-spv`, `test-icb-gpu` | GPU producer changes rendered output/parameters with `cpu_readback=0` and preserved slot order |
+| I02 | MSL 2.1 GPU encoding/copying ICB commands (spec 5.16) | metal2vulkan, `garnetx_lower_icb_stage`, `test-icb-spv`, `test-icb-gpu` | GPU producer changes rendered output/parameters with `cpu_readback=0` and preserved slot order |
 | I03 | Pipeline/buffer inheritance, explicit state, barriers, command resource lifetime | `test-icb-lifecycle` (`-O0`/`-O2`), `test-icb-transactions.sh` | Dependent draw order, distinct states, early release, event and heap interactions |
 | I04 | Partial-submit failure, error status, and retirement | Segment quarantine and `rdna4RetainEncoded:` | Later failure never replays accepted commands and retains backing until safe retirement |
 

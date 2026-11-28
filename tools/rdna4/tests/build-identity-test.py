@@ -394,9 +394,10 @@ class BuildIdentityTests(unittest.TestCase):
         (repo / ".gitignore").write_text("temp/\nsrc/garnet/firmware/\n*.o\n")
         (repo / "src/garnet/src").mkdir(parents=True)
         (repo / "src/garnet/src/Garnet.cpp").write_text("// tracked\n")
-        (repo / "mesa-patches").mkdir()
-        (repo / "mesa-patches/0001-test.patch").write_text("diff --git a/x b/x\n")
-        subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "src/garnet/src/Garnet.cpp", "mesa-patches/0001-test.patch"], check=True)
+        (repo / "deps").mkdir()
+        lockfile = repo / "deps/deps.lock"
+        lockfile.write_bytes((REPO / "deps/deps.lock").read_bytes())
+        subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "src/garnet/src/Garnet.cpp", "deps/deps.lock"], check=True)
 
         (repo / "src/garnet/src/Untracked.cpp").write_text("// untracked source\n")
         (repo / "src/garnet/firmware").mkdir(parents=True)
@@ -412,7 +413,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(res1.returncode, 0, res1.stderr)
         kv1 = parse_kv(res1.stdout)
         self.assertEqual(kv1["local_source.scope"], "git-tracked+untracked-nonignored+declared-ignored-inputs")
-        self.assertEqual(kv1["local_source.patch_count"], "1")
+        self.assertEqual(kv1["local_source.deps_lock_sha256"], hashlib.sha256(lockfile.read_bytes()).hexdigest())
         manifest_text = sidecar.read_text()
         self.assertIn("src/garnet/firmware/gc.bin", manifest_text)
         self.assertIn("src/garnet-metal/spvcache/0.spv", manifest_text)

@@ -42,7 +42,7 @@ sources and stubs only the BAR and VRAM allocator boundaries under ASan/UBSan.
 
 ## Private composite allocations
 
-Mesa patch `0017-radv-darwin-composite-private-backing.patch` backs native
+The RADV Darwin winsys backs native
 Private allocations larger than `0xfffffffc` bytes with physical children under
 a single contiguous GPU VA reservation. Children do not allocate duplicate VA
 ranges or mappings. Each chunk starts at up to 256 MiB; physical `ENOMEM` can
@@ -60,12 +60,6 @@ destroys child handles in reverse order, and releases the single VA
 reservation. Unmap or free failures enter native quarantine and retain budget
 accounting until safe teardown.
 
-Host test:
-
-```sh
-python3 mesa-patches/tests/test-composite-bo.py "$PATCHED_MESA" "$TMPDIR/composite-test"
-```
-
 ## Shared and Managed host backing
 
 Shared and Managed buffers larger than 64 MiB reserve one aligned anonymous CPU
@@ -75,7 +69,7 @@ same pages (`didModifyRange:` requires no copy), bypassing the 64 MiB single-BO
 GTT limit. Creation fails if the backend exposes no coherent host-import memory
 type.
 
-Mesa patch `0018` imports that CPU range in chunks of at most 64 MiB under one
+RADV imports that CPU range in chunks of at most 64 MiB under one
 GPU VA reservation and expands submission references across all child handles.
 The backend borrows the caller's pointer and never unmaps it; allocation,
 export, or `MAP` failures unwind completed children in reverse order with no
@@ -95,7 +89,7 @@ bind their heap's backing without adding a second device charge (see
 
 ## Logical lengths and binding windows
 
-Mesa patch `0019` raises the native RADV logical buffer/allocation ceiling to
+Native RADV raises the logical buffer/allocation ceiling to
 8 GiB (bounded by VRAM capacity) without changing UBO/SSBO descriptor range
 limits. `GarnetMetal` exposes the `maintenance4` logical limit only when 64-bit
 shader addressing is active, bounded by the allocation limit and largest local
@@ -115,7 +109,7 @@ table, while incomplete or malformed layouts fail pipeline creation.
 
 ## 64-bit shader addressing
 
-Translator patch `0004` (`third-party/metal2vulkan-rdna4/patches/`) materializes
+The metal2vulkan translator materializes
 physical byte addresses in 64 bits across runtime GEPs, pointer/integer round
 trips, selected and loop-carried pointers, and local pointer arrays. Checked
 pointers carry base, remaining length, and access mask through these operations,
@@ -126,7 +120,7 @@ bounds provenance fails translation cleanly.
 
 ## Transfers and Private initialization
 
-Mesa patch `0020` splits Darwin copy/fill requests before entering 32-bit
+RADV splits Darwin copy/fill requests before entering 32-bit
 compute kernels: aligned chunks are at most `0xfffffff0` bytes, and byte-copy
 chunks are at most `0xffffffc0` bytes so workgroup-width rounding cannot
 overflow. Addresses, remaining lengths, and cursor advances remain 64-bit, with
@@ -141,9 +135,8 @@ in-flight backing.
 ## Verification
 
 - **Kernel page tables & allocator**: `make -C src/garnet/tests all`
-- **Mesa composite BO & transfer splitting**:
-  `python3 mesa-patches/tests/test-composite-bo.py "$PATCHED_MESA" "$OUT"` and
-  `python3 mesa-patches/tests/test-large-buffer-transfer.py "$PATCHED_MESA" "$OUT"`
+- **RADV host runtime and memory budgets**:
+  `bash tests/radv/test-gfx1200-runtime.sh "$GARNET_MESA_SRC"`
 - **Metal address-table, Private init & lifetime fixtures** (macOS):
   `run-metal-test.sh test-buffer-address-table "$OUT"`,
   `run-metal-test.sh test-private-buffer-init "$OUT"`,

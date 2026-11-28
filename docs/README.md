@@ -31,5 +31,5 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [STRUCTURE.md](../src/garnet-metal/STRUCTURE.md) | Module layout of `src/garnet-metal/` |
 | [TESTING.md](../src/garnet-metal/tests/TESTING.md) | Host regression suites, offline gates, and live verification modes for `GarnetMetal` |
 | [argument-summary/README.md](../src/garnet-metal/argument-summary/README.md) | Compute-assisted argument-buffer pointer summary shader and bridge API |
-| [mesa-patches/README.txt](../mesa-patches/README.txt) | 33-patch Mesa RADV Darwin backend stack (ABI 1.14) and host test instructions |
-| [third-party/metal2vulkan-rdna4/README.txt](../third-party/metal2vulkan-rdna4/README.txt) | 90-patch `metal2vulkan` stack and `garnetxlate` C-ABI translator notes |
+| [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin and metal2vulkan forks; see [BUILDING.md](../BUILDING.md) for setup |
+| [tests/radv/](../tests/radv/) | RADV host ABI, runtime, and selector tests against the pinned Mesa checkout |

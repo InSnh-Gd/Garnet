@@ -5,33 +5,35 @@
 #   RDNA4_9D=0  build.sh  -> without the 9d feature overrides
 set -euo pipefail
 D="$(cd "$(dirname "$0")" && pwd)"
+repo=$(cd "$D/../.." && pwd -P)
+. "$repo/tools/rdna4/dep-common.sh"
+dep_reject_retired
 # Work dir is OUTSIDE the repo: the repo lives in a file-provider folder that stamps com.apple.FinderInfo on
 # *.bundle directories, which codesign --verify rejects ("detritus not allowed").  The shippable artefact is
 # build/GarnetMetal.bundle.tar (bsdtar --no-xattrs); extract it on the PC.
 B="$D/build"; W="$(mktemp -d "${TMPDIR:-/tmp}/garnetmetal.XXXXXX")"; APP="$W/GarnetMetal.bundle"
 LAZY="${RDNA4_LAZY:-1}"; F9D="${RDNA4_9D:-1}"; RELEASE="${RDNA4_RELEASE:-0}"
-RADV="${RDNA4_RADV_LIB:-}"   # x86_64 RADV dylib shipped in Resources
-[ -n "$RADV" ] || { echo "build.sh: set RDNA4_RADV_LIB=/path/to/libvulkan_radeon.dylib" >&2; exit 1; }
-[ -f "$RADV" ] || { echo "build.sh: RADV dylib not found: $RADV" >&2; exit 1; }
-# VM backends can have the same filename and ICD entry point; never package them for the PC.
-nm -arch x86_64 -gU "$RADV" > "$W/radv-exports.txt"
-for symbol in radv_darwin_set_service_class radv_darwin_get_argument_limits_v1 \
-              radv_darwin_buffer_copy radv_darwin_buffer_fill radv_darwin_buffer_wait; do
-  awk -v want="_$symbol" '$NF == want { found=1 } END { exit !found }' "$W/radv-exports.txt" || \
-    { echo "build.sh: not a production RADV: missing $symbol in $RADV" >&2; exit 1; }
-done
-# libgarnetxlate.dylib (x86_64): LGPL in-process Metal AIR -> SPIR-V translator.
-# Pass a prebuilt library via RDNA4_XLATE_LIB, or set RDNA4_M2V_DIR to build garnetxlate via Cargo.
-XL="${RDNA4_XLATE_LIB:-}"
-if [ -z "$XL" ]; then
-  M2V="${RDNA4_M2V_DIR:-}"
-  [ -n "$M2V" ] && [ -f "$M2V/garnetxlate/Cargo.toml" ] || { echo "build.sh: set RDNA4_XLATE_LIB or RDNA4_M2V_DIR (containing garnetxlate/Cargo.toml)" >&2; exit 1; }
-  ( cd "$M2V" && PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2 ) || { echo "build.sh: cargo build of garnetxlate failed" >&2; exit 1; }
-  XL="$M2V/target/x86_64-apple-darwin/release/libgarnetxlate.dylib"
+RADV="${GARNET_RADV_LIB:-}"
+if [ -z "$RADV" ]; then
+  RADV=$(bash "$repo/tools/rdna4/build-radv.sh" "${GARNET_MESA_SRC:?set GARNET_RADV_LIB or GARNET_MESA_SRC}" "$W/radv")
+else
+  bash "$repo/tools/rdna4/radv-guard.sh" verify "$repo" "$RADV"
 fi
-[ -f "$XL" ] || { echo "build.sh: libgarnetxlate.dylib not found: $XL" >&2; exit 1; }
-[ "$(lipo -archs "$XL" 2>/dev/null)" = "x86_64" ] || { echo "build.sh: $XL is not a thin x86_64 library" >&2; exit 1; }
-bash "$D/../../tools/rdna4/xlate-guard.sh" verify "$D/../.." "$XL" || exit 1
+XL="${GARNET_XLATE_LIB:-}"
+if [ -z "$XL" ]; then
+  XL=$(PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH" bash "$repo/tools/rdna4/build-xlate.sh" \
+    "${GARNET_M2V_SRC:?set GARNET_XLATE_LIB or GARNET_M2V_SRC}" "$W/xlate")
+else
+  bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$XL"
+  [ "$(lipo -archs "$XL")" = x86_64 ] || dep_fail "$XL is not thin x86_64"
+fi
+if [ -n "${GARNET_MESA_SRC:-}" ] && [ -z "${RDNA4_VK_INC:-}" ]; then
+  if [ -n "${GARNET_RADV_LIB:-}" ]; then
+    bash -eu -c '. "$1/tools/rdna4/dep-common.sh"; dep_load_lock "$1/deps/deps.lock"; dep_checkout "$2" "$MESA_COMMIT"' \
+      _ "$repo" "$GARNET_MESA_SRC"
+  fi
+  RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
+fi
 VKINC="${RDNA4_VK_INC:--I/opt/homebrew/include}"
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$B/sanity"
 cp "$D/Info.plist" "$APP/Contents/Info.plist"

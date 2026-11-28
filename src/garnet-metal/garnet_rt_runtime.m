@@ -98,7 +98,7 @@ _Static_assert((int)RDNA4RTR_AS_KIND_INSTANCE == (int)RDNA4RT_KIND_TLAS,
                "AS kind INSTANCE mismatch with RDNA4RT_KIND_TLAS");
 
 
-// Exact C ABI match for third-party/metal2vulkan-rdna4/garnetxlate/garnetxlate.h Stage 3 export.
+// Exact C ABI match for the metal2vulkan fork's garnetxlate/garnetxlate.h Stage 3 export.
 
 __attribute__((unused)) static BOOL rdna4_rt_runtime_translator_stage3_ready(void) {
     if (!rdna4x_active()) return NO;

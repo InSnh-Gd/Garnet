@@ -4,6 +4,7 @@ import argparse
 import ctypes as C
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -16,11 +17,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("translator", "vulkan", "replay", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--m2v-dir", type=Path, default=os.getenv("GARNET_M2V_SRC") or None)
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=False)
-    fixtures = Path(__file__).resolve().parents[3] / "third-party/metal2vulkan-rdna4/garnetxlate/tests/fixtures"
+    for suffix in ("M2V_SRC", "M2V_DIR", "XLATE_LIB"):
+        if "RDNA4_" + suffix in os.environ:
+            parser.error(f"RDNA4_{suffix} is retired; use GARNET_M2V_SRC and an explicit translator path")
+    if args.m2v_dir is None:
+        parser.error("set GARNET_M2V_SRC or pass --m2v-dir")
+    fixtures = args.m2v_dir / "garnetxlate/tests/fixtures"
     entry = (fixtures / "constant_helper_kernel.ll").read_bytes()
     helper = (fixtures / "constant_helper_body.ll").read_bytes()
+    args.output.mkdir(parents=True, exist_ok=False)
     library = C.CDLL(str(args.translator.resolve()))
     pointer, size = C.POINTER(C.c_ubyte), C.c_size_t
     outputs = [C.POINTER(pointer), C.POINTER(size), C.POINTER(pointer), C.POINTER(size), C.c_char_p, size]
