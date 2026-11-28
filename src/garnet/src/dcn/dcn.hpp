@@ -17,6 +17,7 @@ struct rdna4_sf_dcn;   // build 0.0.542: dcn/scanout_full.h
 struct rdna4n_scan_query;    // build 0.0.603: GarnetNativeABI.h
 struct rdna4n_scan_status;
 struct rdna4n_mode_result;   // build 0.0.605: GarnetNativeABI.h
+struct dcn41_dmub_cmd;
 namespace rdna4dp { struct Snapshot; struct Timing; struct Bandwidth; struct AuxReader; }
 
 namespace rdna4dcn {
@@ -95,6 +96,17 @@ uint32_t liveRaster(uint32_t *hAct, uint32_t *vAct, uint32_t *hTot, uint32_t *vT
 // liveRaster no longer depends on bind() (DCN verbs 74-77). Called from GarnetDriver::start, before any hook can call
 // liveRaster. Idempotent.
 void attach(GarnetDriver *owner);
+
+// Opt-in (garnet-dmcub-fw=1) one-way fail-closed VBIOS -> DAL DMUB handoff and post-handoff CW4 ring seam.
+// Default off (boot-arg absent or != 1) performs zero hardware accesses and leaves VBIOS DMUB untouched.
+void handoffDalDmub(GarnetDriver *owner);
+void dmubHandoffSuspend();
+void dmubHandoffShutdown();
+bool dcn_dal_dmub_active();
+bool dcn_dal_dmub_faulted();
+uint8_t dcn_dal_dmub_fams2_ver();
+int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmds, uint32_t count,
+                              uint32_t timeout_us, struct dcn41_dmub_cmd *reply_out = nullptr);
 
 // build 0.0.518: flip mode's HUBP0 access, all through the BOUND device (bind() must have
 // succeeded; every function answers DCN41_E_UNINIT otherwise). fmHubpGeom reads HUBP0's viewport, pitch, format and SW_MODE

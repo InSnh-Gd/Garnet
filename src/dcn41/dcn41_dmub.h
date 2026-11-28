@@ -77,6 +77,15 @@ extern "C" {
 #define DCN41_DMUB_BOOT_HW_POWER_INIT_DONE 0x080u
 #define DCN41_DMUB_BOOT_ONO_REGIONS_ENABLED 0x100u
 
+/* union dmub_fw_boot_options (DMCUB_SCRATCH14) */
+#define DCN41_DMUB_BOOT_OPT_PEMU_ENV (1u << 0)
+#define DCN41_DMUB_BOOT_OPT_FPGA_ENV (1u << 1)
+#define DCN41_DMUB_BOOT_OPT_OPTIMIZED_INIT (1u << 2)
+#define DCN41_DMUB_BOOT_OPT_SKIP_PHY_ACCESS (1u << 3)
+#define DCN41_DMUB_BOOT_OPT_DISABLE_CLK_GATE (1u << 4)
+#define DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ (1u << 5)
+#define DCN41_DMUB_BOOT_OPT_Z10_DISABLE (1u << 6)
+
 /* firmware address-space constants of the two mailbox mappings (dmub_srv.c DMUB_CW4_BASE; dmub_dcn20.c setup_mailbox
  * writes 0x80000000 to DMCUB_INBOX1_BASE_ADDRESS when the inbox is uncached and mapped through REGION4) */
 #define DCN41_DMUB_CW4_BASE 0x64000000u
@@ -256,10 +265,16 @@ struct dcn41_dmub_handoff_windows {
     uint32_t outbox0_base, outbox0_size;
 };
 
+/* Read-only preflight: CC_DC_PIPE_DIS.DC_DMCUB_ENABLE (dmub_dcn401_is_supported). */
+int dcn41_dmub_is_supported(struct dcn41_dev *dev, bool *supported);
 /* Caller must exclusively own GPINT throughout. E_STATE means no register was written. */
 int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t timeout_us);
+/* Read-only check that DMCUB_ENABLE == 0 and DMCUB_SOFT_RESET == 1 (e.g. after PSP LOAD_IP_FW). */
+int dcn41_dmub_verify_reset(struct dcn41_dev *dev);
 /* PSP mode: CW0/CW1 and the security reset are not programmed by this helper. */
 int dcn41_dmub_program_windows(struct dcn41_dev *dev, const struct dcn41_dmub_handoff_windows *w);
+/* Write DMCUB_SCRATCH14 (union dmub_fw_boot_options) while DMCUB is disabled and held in reset. */
+int dcn41_dmub_write_boot_options(struct dcn41_dev *dev, uint32_t boot_options);
 int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_version, uint32_t timeout_us);
 
 #ifdef __cplusplus

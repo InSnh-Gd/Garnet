@@ -65,9 +65,13 @@ constexpr uint64_t kMaxBar0Map    = rdna4rebar::kMaxBar0Map;   // 0.0.663 (ReBAR
 // we ring its doorbell registers.
 inline void storeFence() { __asm__ __volatile__("sfence" ::: "memory"); }
 
-bool publishAtomBoard(GarnetDriver &driver, IOPCIDevice &pci) {
+} // namespace
+
+bool GarnetDriver::publishAtomBoard(IOPCIDevice &pci) {
 	constexpr const char *key = "Garnet,DisplayBoardVfct";
-	driver.removeProperty(key);
+	constexpr size_t kMaxVfctRomCopyBytes = 1u << 20;
+	removeProperty(key);
+	if (vfctRom) { IOFree(vfctRom, vfctRomSize); vfctRom = nullptr; vfctRomSize = 0; }
 	const uint32_t ids = pci.configRead32(kIOPCIConfigVendorID);
 	const uint32_t subsystem = pci.configRead32(kIOPCIConfigSubSystemVendorID);
 	const rdna4atom::PciIdentity identity {
@@ -88,8 +92,19 @@ bool publishAtomBoard(GarnetDriver &driver, IOPCIDevice &pci) {
 	auto *tables = OSDynamicCast(OSDictionary, property);
 	auto *vfct = tables ? OSDynamicCast(OSData, tables->getObject("VFCT")) : nullptr;
 	rdna4atom::Board board {};
-	const bool decoded = vfct && rdna4atom::parse_vfct(
-	    static_cast<const uint8_t *>(vfct->getBytesNoCopy()), vfct->getLength(), identity, board);
+	const uint8_t *romPtr = nullptr;
+	size_t romSize = 0;
+	const bool decoded = vfct && rdna4atom::extract_vfct_rom(
+	    static_cast<const uint8_t *>(vfct->getBytesNoCopy()), vfct->getLength(), identity,
+	    board, romPtr, romSize);
+	if (decoded && romPtr && romSize > 0 && romSize <= kMaxVfctRomCopyBytes) {
+		auto *copy = static_cast<uint8_t *>(IOMalloc(romSize));
+		if (copy) {
+			memcpy(copy, romPtr, romSize);
+			vfctRom = copy;
+			vfctRomSize = static_cast<uint32_t>(romSize);
+		}
+	}
 	if (property) property->release();
 	if (!decoded) return false;
 
@@ -105,12 +120,17 @@ bool publishAtomBoard(GarnetDriver &driver, IOPCIDevice &pci) {
 	const bool published = put("UmcChannels", board.channels) && put("UmcChannelWidthBytes", board.channelWidthBytes) &&
 	    put("CrystalKhz", board.crystalKhz) && put("DramClockChange100Ns", board.dramClockChange100Ns) &&
 	    put("StutterExit100Ns", board.stutterExit100Ns) && put("StutterEnterExit100Ns", board.stutterEnterExit100Ns) &&
-	    put("BiosMallBudgetBytes", rdna4mall::display_budget(asic->id, board.channels)) && driver.setProperty(key, values);
+	    put("BiosMallBudgetBytes", rdna4mall::display_budget(asic->id, board.channels)) && setProperty(key, values);
 	values->release();
 	return published;
 }
 
-} // namespace
+bool GarnetDriver::validatedVfctRom(const uint8_t **bytes, uint32_t *size) const {
+	if (!vfctRom || !vfctRomSize) return false;
+	if (bytes) *bytes = vfctRom;
+	if (size) *size = vfctRomSize;
+	return true;
+}
 
 // ---------------------------------------------------------------------------
 // BAR5 register harness
@@ -1170,7 +1190,7 @@ bool GarnetDriver::start(IOService *provider) {
 	// Derive host RAM top once from the EFI memory map before sysmem import checks run.
 	amdgpu::sysmem_ramtop_init();
 	if (!pciDevice) { RDNA4LOG("start: no PCI provider"); return false; }
-	if (!publishAtomBoard(*this, *pciDevice)) RDNA4LOG("start: no validated VFCT display board inputs");
+	if (!publishAtomBoard(*pciDevice)) RDNA4LOG("start: no validated VFCT display board inputs");
 	pciDevice->setMemoryEnable(true);
 	latchPciBars(pciDevice);   // 0.0.612 (review item A): every BAR's FULL base and size, once, for BoImportHost's device-page refusal
 	publishDisplayPeer(rdna4peer::kStateStarting);
@@ -1209,6 +1229,7 @@ bool GarnetDriver::start(IOService *provider) {
 	gBringupSelf = this;
 	IOLockUnlock(gBringupLifecycleLock);
 	publishDisplayPeer(rdna4peer::kStateReady);
+	rdna4dcn::handoffDalDmub(this);
 	garnet_webkit::install(this);
 	registerService();
 	garnet_primary_fb_notify_driver_ready(this);
@@ -1612,6 +1633,7 @@ void GarnetDriver::stop(IOService *provider) {
 	rdna4fbname::restore_on_unload();
 	rdna4dcn::primaryVblShutdown();
 	rdna4dcn::scanShutdown();
+	rdna4dcn::dmubHandoffShutdown();
 	GarnetDisplayNub::shutdown();
 	GarnetMetalNub::shutdown();
 	const bool drained = waitForDisplayLeasesAndReleasePrimary();
@@ -1658,6 +1680,7 @@ void GarnetDriver::free() {
 	// service never frees it. The kext unload contract retires those threads.
 	if (sleepLock) { IOLockFree(sleepLock); sleepLock = nullptr; }
 	if (displayPrimaryService) { displayPrimaryService->release(); displayPrimaryService = nullptr; }
+	if (vfctRom) { IOFree(vfctRom, vfctRomSize); vfctRom = nullptr; vfctRomSize = 0; }
 	if (onDieDisc) { IOFree(onDieDisc, rdna4::kDiscTmrSize); onDieDisc = nullptr; }
 	super::free();
 }
@@ -1742,6 +1765,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		tag = "woken";
 	} else {
 		if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+			rdna4dcn::dmubHandoffSuspend();
 			IOLockLock(self->sleepLock);
 			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 			(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
@@ -1750,6 +1774,9 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		}
 		ackIfNeeded();
 		return kIOReturnSuccess;
+	}
+	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
+		rdna4dcn::dmubHandoffSuspend();
 	}
 	IOLockLock(self->sleepLock);
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {

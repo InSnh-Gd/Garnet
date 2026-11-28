@@ -80,6 +80,13 @@ static void fixtures() {
     const auto rom = rom_fixture();
     const auto vfct = vfct_fixture(rom);
     Board board {};
+    const uint8_t *romPtr = nullptr;
+    size_t romSize = 0;
+    expect(rdna4atom::extract_vfct_rom(vfct.data(), vfct.size(), kBoard, board, romPtr, romSize),
+           "extract matching VFCT ROM slice with omitted subsystem and matching ATOM subsystem");
+    expect(romPtr == vfct.data() + 0x4c + 28 && romSize == rom.size() &&
+           std::equal(rom.begin(), rom.end(), romPtr),
+           "extracted VFCT ROM pointer and byte length match validated image");
     expect(rdna4atom::parse_vfct(vfct.data(), vfct.size(), kBoard, board), "decode matching VFCT with omitted subsystem and matching ATOM subsystem");
     expect(board.channels == 6 && board.channelWidthBytes == 4 && board.crystalKhz == 40000 &&
            board.dramClockChange100Ns == 120 && board.stutterExit100Ns == 34 &&
@@ -87,8 +94,9 @@ static void fixtures() {
 
     auto wrongPci = kBoard;
     wrongPci.bus = 2;
-    expect(!rdna4atom::parse_vfct(vfct.data(), vfct.size(), wrongPci, board) && board.channels == 0,
-           "do not reuse board data after a rejected exact BDF match");
+    expect(!rdna4atom::extract_vfct_rom(vfct.data(), vfct.size(), wrongPci, board, romPtr, romSize) &&
+           board.channels == 0 && romPtr == nullptr && romSize == 0,
+           "do not reuse board or ROM slice after a rejected exact BDF match");
     wrongPci = kBoard;
     wrongPci.subDevice = 0xabce;
     expect(!rdna4atom::parse_vfct(vfct.data(), vfct.size(), wrongPci, board), "reject mismatched ATOM subsystem");

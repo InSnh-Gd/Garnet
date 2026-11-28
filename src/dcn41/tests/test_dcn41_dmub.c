@@ -381,6 +381,83 @@ static void test_meta(void)
     CHECK(dcn41_dmub_fw_meta_from_blob(blob, 63, 0, &m) == DCN41_E_ARG, "too small");
 }
 
+static void test_handoff_helpers(void)
+{
+    struct dcn41_dev d;
+    struct dcn41_dmub_handoff_windows w;
+    bool supported = false;
+    int i, writes = 0;
+
+    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
+    memset(mem, 0, sizeof(mem));
+
+    /* CC_DC_PIPE_DIS.DC_DMCUB_ENABLE preflight */
+    mem[R(DCN41_CC_DC_PIPE_DIS)] = DCN41_CC_DC_PIPE_DIS__DC_DMCUB_ENABLE_MASK;
+    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_OK && supported, "dmub supported when DC_DMCUB_ENABLE=1");
+    mem[R(DCN41_CC_DC_PIPE_DIS)] = 0u;
+    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_OK && !supported, "dmub unsupported when DC_DMCUB_ENABLE=0");
+    mem[R(DCN41_CC_DC_PIPE_DIS)] = UINT32_MAX;
+    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_E_HW && !supported, "dead CC_DC_PIPE_DIS returns E_HW");
+    CHECK(dcn41_dmub_is_supported(&d, NULL) == DCN41_E_ARG, "null supported pointer rejected");
+
+    /* dcn41_dmub_verify_reset */
+    mem[R(DCN41_DMCUB_CNTL)] = 0u;
+    mem[R(DCN41_DMCUB_CNTL2)] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
+    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_OK, "verify_reset accepts ENABLE=0 SOFT_RESET=1");
+    mem[R(DCN41_DMCUB_CNTL)] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_STATE, "verify_reset rejects ENABLE=1");
+    mem[R(DCN41_DMCUB_CNTL)] = 0u;
+    mem[R(DCN41_DMCUB_CNTL2)] = 0u;
+    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_STATE, "verify_reset rejects SOFT_RESET=0");
+    mem[R(DCN41_DMCUB_CNTL)] = UINT32_MAX;
+    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_HW, "verify_reset rejects dead MMIO");
+
+    /* dcn41_dmub_write_boot_options refuses outside reset, writes SCRATCH14 in reset */
+    mem[R(DCN41_DMCUB_CNTL)] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    mem[R(DCN41_DMCUB_CNTL2)] = 0u;
+    mem[R(DCN41_DMCUB_SCRATCH14)] = 0u;
+    nops = 0;
+    CHECK(dcn41_dmub_write_boot_options(&d, DCN41_DMUB_BOOT_OPT_Z10_DISABLE |
+                                            DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ) == DCN41_E_STATE,
+          "write_boot_options refuses while running");
+    for (i = 0; i < nops; ++i) writes += ops[i].kind == 'W';
+    CHECK(writes == 0 && mem[R(DCN41_DMCUB_SCRATCH14)] == 0u, "refused write_boot_options makes zero writes");
+
+    mem[R(DCN41_DMCUB_CNTL)] = 0u;
+    mem[R(DCN41_DMCUB_CNTL2)] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
+    CHECK(dcn41_dmub_write_boot_options(&d, DCN41_DMUB_BOOT_OPT_Z10_DISABLE |
+                                            DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ) == DCN41_OK &&
+          mem[R(DCN41_DMCUB_SCRATCH14)] == 0x60u,
+          "write_boot_options writes SCRATCH14=0x60 in reset");
+
+    /* dcn41_dmub_program_windows clears stale REGION4_TOP and inbox/outbox pointers */
+    memset(&w, 0, sizeof(w));
+    w.cw3 = (struct dcn41_dmub_window){ 0x8020000000ull, DCN41_DMUB_CW3_BASE, DCN41_DMUB_CW3_BASE + 0x10000u };
+    w.cw4 = (struct dcn41_dmub_window){ 0x8020010000ull, DCN41_DMUB_CW4_BASE, DCN41_DMUB_CW4_BASE + 2u * DCN41_DMUB_RB_SIZE };
+    w.cw5 = (struct dcn41_dmub_window){ 0x8020014000ull, DCN41_DMUB_CW5_BASE, DCN41_DMUB_CW5_BASE + 0x10000u };
+    w.cw6 = (struct dcn41_dmub_window){ 0x8020024000ull, DCN41_DMUB_CW6_BASE, DCN41_DMUB_CW6_BASE + 0x10000u };
+    w.region6 = (struct dcn41_dmub_window){ 0x8020034000ull, DCN41_DMUB_CW6_BASE, DCN41_DMUB_CW6_BASE + 0x1000u };
+    w.inbox1_base = DCN41_DMUB_CW4_BASE;
+    w.inbox1_size = DCN41_DMUB_RB_SIZE;
+    w.outbox1_base = DCN41_DMUB_CW4_BASE + DCN41_DMUB_RB_SIZE;
+    w.outbox1_size = DCN41_DMUB_RB_SIZE;
+    w.outbox0_base = DCN41_DMUB_OUTBOX0_TRACE_BASE;
+    w.outbox0_size = 0x10000u - DCN41_DMUB_TRACE_ENTRY_OFFSET;
+    mem[R(DCN41_DMCUB_REGION4_TOP_ADDRESS)] = 0x8000ffffu;
+    mem[R(DCN41_DMCUB_INBOX1_RPTR)] = 0x640u;
+    mem[R(DCN41_DMCUB_INBOX1_WPTR)] = 0x640u;
+    mem[R(DCN41_DMCUB_OUTBOX1_RPTR)] = 0x80u;
+    mem[R(DCN41_DMCUB_OUTBOX1_WPTR)] = 0x80u;
+    mem[R(DCN41_DMCUB_OUTBOX0_RPTR)] = 0x40u;
+    mem[R(DCN41_DMCUB_OUTBOX0_WPTR)] = 0x40u;
+    CHECK(dcn41_dmub_program_windows(&d, &w) == DCN41_OK &&
+          mem[R(DCN41_DMCUB_REGION4_TOP_ADDRESS)] == 0u &&
+          mem[R(DCN41_DMCUB_INBOX1_RPTR)] == 0u && mem[R(DCN41_DMCUB_INBOX1_WPTR)] == 0u &&
+          mem[R(DCN41_DMCUB_OUTBOX1_RPTR)] == 0u && mem[R(DCN41_DMCUB_OUTBOX1_WPTR)] == 0u &&
+          mem[R(DCN41_DMCUB_OUTBOX0_RPTR)] == 0u && mem[R(DCN41_DMCUB_OUTBOX0_WPTR)] == 0u,
+          "program_windows clears REGION4_TOP and inbox/outbox pointers");
+}
+
 int main(void)
 {
     test_probe();
@@ -390,6 +467,7 @@ int main(void)
     test_ring();
     test_ring_batch();
     test_meta();
+    test_handoff_helpers();
     printf("test_dcn41_dmub: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
