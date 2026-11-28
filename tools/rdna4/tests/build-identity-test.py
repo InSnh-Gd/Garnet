@@ -660,6 +660,15 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(kv48["TARGET_SILICON"], "navi48")
         self.assertEqual(kv48["TARGET_PCI_IDS"], "1002:7550")
 
+        unified = self.run_cli(
+            "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
+            "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
+            "--target-silicon", "rdna4", "--target-pci-ids", "1002:7590,1002:7550",
+            "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
+        )
+        self.assertEqual(unified.returncode, 0, unified.stderr)
+        self.assertEqual(parse_kv(unified.stdout)["TARGET_PCI_IDS"], "1002:7590,1002:7550")
+
         bad_mismatch = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
             "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
@@ -737,6 +746,20 @@ class BuildIdentityTests(unittest.TestCase):
         (payload / "MANIFEST.txt").write_text(m_navi48.replace("CHIPS=navi48", "CHIPS=navi48 navi44"))
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+        m_rdna4 = (m_text.replace("TARGET_SILICON=navi44", "TARGET_SILICON=rdna4")
+                   .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7590,1002:7550")
+                   .replace("CHIPS=navi44", "CHIPS=navi48 navi44"))
+        for manifest, expected in (
+            (m_rdna4, True),
+            (m_rdna4.replace("1002:7550", "1002:7551"), False),
+            (m_rdna4.replace("CHIPS=navi48 navi44", "CHIPS=navi44"), False),
+        ):
+            with self.subTest(manifest=manifest.splitlines()[2:5]):
+                (payload / "MANIFEST.txt").write_text(manifest)
+                self._write_sha256sums(payload)
+                result = self.run_cli("verify-release-payload", str(payload))
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
 
         (payload / "MANIFEST.txt").write_text(m_text)
         self._write_sha256sums(payload)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a self-contained, ad-hoc signed macOS .dmg installer for Garnet (Navi 44).
+# Build a self-contained, ad-hoc signed macOS .dmg installer for Garnet.
 # Usage:
 #   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version]
 set -euo pipefail
@@ -38,15 +38,21 @@ TARGET_SILICON=$(awk -F= '$1=="TARGET_SILICON"{print $2; exit}' "$MANIFEST")
 case "$TARGET_SILICON" in
     navi44)
         SILICON_TAG="Navi44"
-        QUICKSTART_HEADER="Garnet RDNA 4 Driver v${VERSION} (Radeon RX 9060 XT / Navi 44, macOS 26.x x86_64)"
-        SUPPORTED_GPU_EN="Supported GPU in this release: AMD Radeon RX 9060 XT (Navi 44, PCI ID 1002:7590) on bare-metal x86_64 macOS 26.x."
-        SUPPORTED_GPU_ZH=$'- 仅支持 x86_64 macOS 26.x 物理机 + RX 9060 XT (Navi 44, 1002:7590)；主板 BIOS 开启 Above 4G Decoding 与 Re-Size BAR，关闭 CSM。\n  （注：RX 9060 XT 16GB 为实机已验证型号；RX 9060 XT 8GB 代码已就绪，待实机验证。）'
+        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 44"
+        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. Physical testing is complete for the 16 GB model and pending for the 8 GB model."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。16 GB 版已通过实机验证，8 GB 版待验证。'
         ;;
     navi48)
         SILICON_TAG="Navi48"
-        QUICKSTART_HEADER="Garnet RDNA 4 Driver v${VERSION} — Experimental Navi 48 (Radeon RX 9070 XT / RX 9070, 1002:7550, macOS 26.x x86_64)"
-        SUPPORTED_GPU_EN="Supported GPU (EXPERIMENTAL / UNTESTED ON PHYSICAL HARDWARE): AMD Radeon RX 9070 XT / RX 9070 (Navi 48, PCI ID 1002:7550, 16 GiB) on bare-metal x86_64 macOS 26.x. Requires explicit --experimental-navi48 (CLI) or risk acknowledgment toggle (GUI)."
-        SUPPORTED_GPU_ZH='- 【实验性支持 / 尚未完成实机验证】仅支持 x86_64 macOS 26.x 物理机 + RX 9070 XT / RX 9070 (Navi 48, 1002:7550, 16GB)；安装前必须在 GUI 勾选实验性风险确认或在 CLI 传入 --experimental-navi48；主板 BIOS 开启 Above 4G Decoding 与 Re-Size BAR，关闭 CSM。'
+        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48 (experimental)"
+        SUPPORTED_GPU_EN="RX 9070 XT, RX 9070 and RX 9070 GRE (1002:7550) on bare-metal x86_64 macOS 26.x. Hardware testing is pending. Enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9070 XT、RX 9070 或 RX 9070 GRE（1002:7550）。实机验证尚未完成。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        ;;
+    rdna4)
+        SILICON_TAG="RDNA4"
+        QUICKSTART_HEADER="Garnet ${VERSION} for RDNA 4"
+        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. RX 9070 XT, RX 9070 and RX 9070 GRE (1002:7550) are experimental pending hardware testing. On those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。RX 9070 XT、RX 9070 和 RX 9070 GRE（1002:7550）尚未完成实机验证。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     *)
         echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2
@@ -130,6 +136,7 @@ ${QUICKSTART_HEADER}
 -----------------------------------------------------------------------------------------
 快速安装提示（简体中文）
 ${SUPPORTED_GPU_ZH}
+- 在主板 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，关闭 CSM。
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 严格区分路径：GarnetPCIBarCompat.kext（Full-BAR 默认启用）与信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext 仅放 EFI/OC/Kexts/；
   GarnetRecover.efi 放 EFI/OC/Tools/；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入系统盘 /Library/Extensions/ 并重建 AuxKC，严禁放入 OpenCore EFI。

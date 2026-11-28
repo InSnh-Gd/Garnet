@@ -22,6 +22,7 @@ VARIANTS_SCHEMA = "garnet-accel-variants-v1"
 RELEASE_TARGETS = {
     "navi44": "1002:7590",
     "navi48": "1002:7550",
+    "rdna4": "1002:7590,1002:7550",
 }
 RELEASE_FIRMWARE_LICENSE = "LICENSE.amdgpu"
 RELEASE_VULKAN_LIB = (
@@ -772,7 +773,7 @@ def command_verify_release_payload(args):
         ("RELEASE_MODE", "1"),
         ("TARGET_SILICON", target_silicon),
         ("TARGET_PCI_IDS", expected_pci_ids),
-        ("CHIPS", target_silicon),
+        ("CHIPS", "navi48 navi44" if target_silicon == "rdna4" else target_silicon),
         ("AMD_FIRMWARE_LICENSE", RELEASE_FIRMWARE_LICENSE),
         ("GARNET_BUNDLE_ID", GARNET_ID),
         ("ACCEL_BUNDLE_ID", ACCEL_ID),
