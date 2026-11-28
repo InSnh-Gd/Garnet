@@ -137,14 +137,15 @@ public enum PayloadVerifier {
         let manifest = try parseKVFile(at: manifestURL)
         let supportedTargets = [
             "navi44": "1002:7590",
-            "navi48": "1002:7550"
+            "navi48": "1002:7550",
+            "rdna4": "1002:7590,1002:7550"
         ]
         guard manifest["FORMAT"] == "garnet-delivery-v1",
               manifest["RELEASE_MODE"] == "1",
               let targetSilicon = manifest["TARGET_SILICON"],
               let expectedPCIIDs = supportedTargets[targetSilicon],
               manifest["TARGET_PCI_IDS"] == expectedPCIIDs,
-              manifest["CHIPS"] == targetSilicon,
+              manifest["CHIPS"] == (targetSilicon == "rdna4" ? "navi48 navi44" : targetSilicon),
               manifest["AMD_FIRMWARE_LICENSE"] == "LICENSE.amdgpu",
               manifest["GARNET_BUNDLE_ID"] == "org.garnet.driver",
               manifest["ACCEL_BUNDLE_ID"] == "org.garnet.accel",

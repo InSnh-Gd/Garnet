@@ -250,15 +250,15 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.payloadInvalid("\(error)")
         }
 
-        let preflight = PreflightChecker.run(env: env, payloadURL: payloadURL)
+        let preflight = PreflightChecker.run(env: env, payloadURL: payloadURL, targetSilicon: verified.targetSilicon)
         if !preflight.canInstall {
             // Even in sandbox mode, block hardware/OS/layout mismatches; only allow ready status
             let reasons = preflight.checks.filter { !$0.passed }.map { "\($0.name): \($0.detail)" }.joined(separator: "; ")
             throw SystemInstallError.preflightFailed(reasons.isEmpty ? "Preflight did not return ready" : reasons)
         }
-        if (preflight.requiresExperimentalNavi48Ack || verified.targetSilicon == "navi48") && !options.allowExperimentalNavi48 {
+        if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
             throw SystemInstallError.preflightFailed(
-                "Experimental Navi 48 (1002:7550) payload requires explicit confirmation (--experimental-navi48 or GUI risk toggle)"
+                "For PCI 1002:7550, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
             )
         }
         guard let layoutMatch = preflight.layoutMatch,

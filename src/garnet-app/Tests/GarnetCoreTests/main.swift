@@ -2014,6 +2014,51 @@ struct GarnetCoreTestsRunner {
             env: n48Env
         )
         check("Navi 48 dry-run and sandbox install succeed with allowExperimentalNavi48", okN48Dry.dryRun && okN48Exec.executed)
+
+        let unifiedManifest = n48ManifestInst
+            .replacingOccurrences(of: "TARGET_SILICON=navi48", with: "TARGET_SILICON=rdna4")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550", with: "TARGET_PCI_IDS=1002:7590,1002:7550")
+            .replacingOccurrences(of: "CHIPS=navi48", with: "CHIPS=navi48 navi44")
+        try unifiedManifest.write(to: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: n48InstFix.payloadDir)
+        let unifiedPayload = try PayloadVerifier.verify(payloadURL: n48InstFix.payloadDir, runner: n48Mock, verifyCodeSignatures: false)
+        check("PayloadVerifier accepts unified RDNA 4 targets", unifiedPayload.targetSilicon == "rdna4" && unifiedPayload.targetPCIIDs == "1002:7590,1002:7550")
+
+        func gpu(_ device: String) -> String {
+            "+-o GPU <class IOPCIDevice>\n\"vendor-id\" = <02100000>\n\"device-id\" = <\(device)>\n\"class-code\" = <00000300>"
+        }
+        for (devices, level, needsAck) in [
+            (["90750000"], "PASS", false),
+            (["50750000"], "WARN", true),
+            (["51750000"], "ERROR", false),
+            (["90750000", "50750000"], "ERROR", false),
+            (["90750000", "51750000"], "ERROR", false),
+            (["90750000", "80740000"], "ERROR", false),
+        ] {
+            n48Mock.pciGPUsIoreg = devices.map(gpu).joined(separator: "\n")
+            let report = PreflightChecker.run(env: n48Env, payloadURL: n48InstFix.payloadDir)
+            check("Unified GPU preflight \(devices) reports \(level)",
+                  report.checks.first(where: { $0.name == "GPU Hardware" })?.level == level
+                  && report.canInstall == (level != "ERROR") && report.requiresExperimentalNavi48Ack == needsAck)
+        }
+
+        for (device, ack, allowed) in [("90750000", false, true), ("50750000", false, false),
+                                       ("50750000", true, true), ("51750000", true, false)] {
+            n48Mock.pciGPUsIoreg = gpu(device)
+            for dryRun in [true, false] {
+                do {
+                    let result = try SystemDiskInstaller.install(
+                        payloadURL: n48InstFix.payloadDir,
+                        options: InstallOptions(installVulkanICD: false, dryRun: dryRun, verifyCodeSignatures: false,
+                                                allowNonRootSandbox: true, allowExperimentalNavi48: ack),
+                        env: n48Env
+                    )
+                    check("Unified install \(device) ack=\(ack) dryRun=\(dryRun)", allowed && result.executed == !dryRun)
+                } catch SystemInstallError.preflightFailed {
+                    check("Unified install \(device) ack=\(ack) dryRun=\(dryRun) blocked", !allowed)
+                }
+            }
+        }
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {

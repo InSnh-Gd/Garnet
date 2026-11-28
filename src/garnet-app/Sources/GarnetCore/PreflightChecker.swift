@@ -39,6 +39,12 @@ public struct PreflightReport: Codable, Equatable, Sendable {
 
 public enum PreflightChecker {
     public static func run(env: HostEnvironment, payloadURL: URL) -> PreflightReport {
+        let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
+        return run(env: env, payloadURL: payloadURL, targetSilicon: manifestKV["TARGET_SILICON"] ?? "", manifestKV: manifestKV)
+    }
+
+    static func run(env: HostEnvironment, payloadURL: URL, targetSilicon: String, manifestKV: [String: String]? = nil) -> PreflightReport {
+        let manifestKV = manifestKV ?? ((try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:])
         var checks: [PreflightCheckItem] = []
         var hardFailed = false
 
@@ -73,10 +79,6 @@ public enum PreflightChecker {
             detail: vmOk ? "Physical x86_64 host (no VMM hypervisor bit)" : "Virtual machine detected (VMM flag set); bare-metal RDNA 4 GPU required"
         ))
 
-        let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
-        let targetSilicon = manifestKV["TARGET_SILICON"] ?? ""
-        let requiresExperimentalNavi48Ack = (targetSilicon == "navi48")
-
         let gpus = env.readPCIGPUs()
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
         let hasNavi48RX9070 = gpus.contains(where: { $0.isNavi48RX9070 })
@@ -86,7 +88,31 @@ public enum PreflightChecker {
         let gpuOk: Bool
         let gpuLevel: String
         let gpuDetail: String
+        var requiresExperimentalNavi48Ack = targetSilicon == "navi48"
         switch targetSilicon {
+        case "rdna4":
+            if hasNavi48R9700 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Radeon AI PRO R9700 (1002:7551) is unsupported (\(detectedStr))"
+            } else if (hasNavi44 && hasNavi48RX9070) || gpus.contains(where: { !$0.isNavi44 && !$0.isNavi48RX9070 }) {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Unsupported GPU configuration (\(detectedStr))"
+            } else if hasNavi48RX9070 {
+                gpuOk = true
+                gpuLevel = "WARN"
+                gpuDetail = "Experimental Navi 48 (\(detectedStr)). Physical testing is pending."
+                requiresExperimentalNavi48Ack = true
+            } else if hasNavi44 {
+                gpuOk = true
+                gpuLevel = "PASS"
+                gpuDetail = "Navi 44 (\(detectedStr))"
+            } else {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "No supported GPU found. Requires PCI 1002:7590 or 1002:7550."
+            }
         case "navi44":
             if hasNavi44 && !hasNavi48RX9070 && !hasNavi48R9700 {
                 gpuOk = true
