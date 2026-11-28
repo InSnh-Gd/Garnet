@@ -314,6 +314,34 @@ int main() {
 		       "unreadable TTU registers cannot be updated");
 	}
 
+	// 8. DCHUBBUB arbiter programming (TIMEOUT_DETECTION_CTRL2 + CTRL_STATUS.HW_DEBUG[5]).
+	{
+		MockDet m;
+		m.initLiveRx9060Xt();
+		m.regs[kSeg2 + kSeg2TimeoutDetect2] = 0x0fffffffu; // DETECTION_EN=1, stale 2.684 s threshold
+		m.regs[kSeg2 + kSeg2CtrlStatus] = 0x8000000au;     // CSTATE_SWATH_CHK=1, ROB_OVERFLOW_CLEAR=1, ROB_UNDERFLOW=1
+		expect(program_hubbub_arbiter(m.makeHw(), 0x004c4b40u, true),
+		       "program_hubbub_arbiter updates P-state stall threshold and HW_DEBUG[5]");
+		expect(m.regs[kSeg2 + kSeg2TimeoutDetect2] == 0x084c4b40u,
+		       "TIMEOUT_DETECTION_CTRL2 updates [26:0] to 100 ms while preserving upper DETECTION_EN bit");
+		expect(m.regs[kSeg2 + kSeg2CtrlStatus] == 0x80000202u,
+		       "CTRL_STATUS sets HW_DEBUG[5] (bit 9), preserves status/high bits, and clears W1C bit 3");
+		expect(program_hubbub_arbiter(m.makeHw(), 0x004c4b40u, false),
+		       "program_hubbub_arbiter clears HW_DEBUG[5] when SDPIF rate limit is disabled");
+		expect(m.regs[kSeg2 + kSeg2CtrlStatus] == 0x80000002u,
+		       "CTRL_STATUS clears HW_DEBUG[5] (bit 9) cleanly");
+		expect(m.deniedWrites == 0u, "arbiter register writes pass DCN41 allowlist");
+
+		m.writeOrder.clear();
+		expect(!program_hubbub_arbiter(m.makeHw(), 0u, false) &&
+		       !program_hubbub_arbiter(m.makeHw(), kTimeoutPstateStallMask + 1u, false) &&
+		       m.writeOrder.empty(),
+		       "zero or out-of-range P-state stall thresholds fail closed with zero writes");
+		m.invalidRead = kSeg2TimeoutDetect2;
+		expect(!program_hubbub_arbiter(m.makeHw(), 0x004c4b40u, true) && m.writeOrder.empty(),
+		       "unreadable TIMEOUT_DETECTION_CTRL2 fails closed with zero writes");
+	}
+
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

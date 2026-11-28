@@ -629,11 +629,16 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 		gScan.presentSeq = id;
 		out[0] = id; out[1] = target; out[2] = gScan.vupdates;
 	} while (false);
-	// Heal any transient ihEntry() collision that raced with this held display lease immediately.
+	bool needFams2FaultDisarm = false;
+	if (rc == kOk && flipMc != 0ull) {
+		IOLockUnlock(l);
+		needFams2FaultDisarm = !scan_fams2_passthrough_flip(flipMc);
+		IOLockLock(l);
+	}
+	// Heal any transient ihEntry() collision that raced with this held display lease
+	// (including across DMUB FAMS2_FLIP wait) immediately before releasing the lease.
 	recoverVupdateAckUnderTxn(0u, false);
 	IOLockUnlock(l);
-	bool needFams2FaultDisarm = false;
-	if (rc == kOk && flipMc != 0ull) needFams2FaultDisarm = !scan_fams2_passthrough_flip(flipMc);
 	txn.release();
 	if (needFams2FaultDisarm) garnet_primary_fb_disarm_fams2_for_fault();
 	return rc;

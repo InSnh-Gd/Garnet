@@ -15,6 +15,42 @@ constexpr uint32_t kPipeMask = (1u << kPipeCount) - 1u;
 constexpr uint32_t kConfigPayloadBytes = 60u;
 constexpr uint8_t kFeatureEnableOffloadFlip = 0x10u;
 
+// DMU seg2 offsets for DMUB INBOX0 HW lock (inside dcn41_allow_ranges.h [0x35e6..0x3771]).
+constexpr uint32_t kSeg2DmubInbox0Wptr = 0x01d2u; // DMCUB_INBOX0_WPTR (abs 0x3692)
+constexpr uint32_t kSeg2DmubScratch17  = 0x01f4u; // DMCUB_SCRATCH17   (abs 0x36b4)
+
+// Linux dmub_cmd.h union dmub_inbox0_cmd_lock_hw bitfield layout written to DMCUB_INBOX0_WPTR:
+//   [7:0] command_code, [9:8] hw_lock_client, [12:10] otg_inst, [15:13] opp_inst,
+//   [18:16] dig_inst, [19] lock_pipe, [20] lock_cursor, [21] lock_dig,
+//   [22] triple_buffer_lock, [23] lock, [24] should_release, [31:25] reserved.
+constexpr uint32_t kInbox0CmdHwLock        = 1u;
+constexpr uint32_t kHwLockClientDriver     = 0u;
+constexpr uint32_t kInbox0ClientShift      = 8u;
+constexpr uint32_t kInbox0OtgInstShift     = 10u;
+constexpr uint32_t kInbox0OppInstShift     = 13u;
+constexpr uint32_t kInbox0DigInstShift     = 16u;
+constexpr uint32_t kInbox0LockPipeBit      = 1u << 19;
+constexpr uint32_t kInbox0LockCursorBit    = 1u << 20;
+constexpr uint32_t kInbox0LockDigBit       = 1u << 21;
+constexpr uint32_t kInbox0TripleBufLockBit = 1u << 22;
+constexpr uint32_t kInbox0LockBit          = 1u << 23;
+constexpr uint32_t kInbox0ShouldReleaseBit = 1u << 24;
+
+constexpr uint32_t encode_inbox0_hw_lock(bool lock, uint8_t client = kHwLockClientDriver,
+                                         uint8_t otgInst = 0u, uint8_t oppInst = 0u,
+                                         uint8_t digInst = 0u, uint32_t lockFlags = 0u) {
+	return (kInbox0CmdHwLock & 0xffu) |
+	       ((static_cast<uint32_t>(client) & 0x3u) << kInbox0ClientShift) |
+	       ((static_cast<uint32_t>(otgInst) & 0x7u) << kInbox0OtgInstShift) |
+	       ((static_cast<uint32_t>(oppInst) & 0x7u) << kInbox0OppInstShift) |
+	       ((static_cast<uint32_t>(digInst) & 0x7u) << kInbox0DigInstShift) |
+	       (lockFlags & (kInbox0LockPipeBit | kInbox0LockCursorBit | kInbox0LockDigBit | kInbox0TripleBufLockBit)) |
+	       (lock ? kInbox0LockBit : kInbox0ShouldReleaseBit);
+}
+
+static_assert(encode_inbox0_hw_lock(true) == 0x00800001u, "INBOX0 HW lock acquire wire word mismatch");
+static_assert(encode_inbox0_hw_lock(false) == 0x01000001u, "INBOX0 HW lock release wire word mismatch");
+
 constexpr bool supports_subtype(uint32_t subtype) {
 	return subtype == kConfigSubtype || subtype == kDrrSubtype || subtype == kFlipSubtype;
 }

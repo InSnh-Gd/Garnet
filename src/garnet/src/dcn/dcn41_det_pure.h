@@ -28,6 +28,8 @@ constexpr uint32_t kSeg2WmFracMallA     = 0x0510u; // DCHUBBUB_ARB_FRAC_URG_BW_M
 constexpr uint32_t kSeg2WmUrgB          = 0x0511u; // DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_B (matches set B order)
 constexpr uint32_t kSeg2WmChangeCntl    = 0x0524u; // DCHUBBUB_ARB_WATERMARK_CHANGE_CNTL (abs 0x39e4)
 constexpr uint32_t kSeg2ArbMallCntl     = 0x0525u; // DCHUBBUB_ARB_MALL_CNTL (abs 0x39e5)
+constexpr uint32_t kSeg2CtrlStatus      = 0x053au; // DCHUBBUB_CTRL_STATUS (abs 0x39fa)
+constexpr uint32_t kSeg2TimeoutDetect2  = 0x0541u; // DCHUBBUB_TIMEOUT_DETECTION_CTRL2 (abs 0x3a01)
 
 constexpr uint32_t kSeg2HubpReq0TtuQosWm = 0x0621u; // HUBPREQ0_DCN_TTU_QOS_WM
 constexpr uint32_t kSeg2HubpReq0Ttu0     = 0x0623u; // HUBPREQ0_DCN_SURF0_TTU_CNTL0
@@ -45,6 +47,10 @@ constexpr uint32_t kDetCurShift         = 8u;          // bits [12:8]
 constexpr uint32_t kDetCurMask          = 0x00001F00u;
 constexpr uint32_t kCompbufIntEnable    = 0x00010000u;
 constexpr uint32_t kCompbufCfgErrMask   = 0x80000000u; // DCHUBBUB_COMPBUF_CTRL.CONFIG_ERROR [31]
+constexpr uint32_t kTimeoutPstateStallMask = 0x07FFFFFFu; // DCHUBBUB_TIMEOUT_PSTATE_STALL_THRESHOLD [26:0]
+constexpr uint32_t kCtrlStatusRobOverflowClearBit = 0x00000008u; // W1C bit 3; never set during RMW
+constexpr uint32_t kCtrlStatusHwDebugShift = 4u;                 // DCHUBBUB_HW_DEBUG [29:4]
+constexpr uint32_t kCtrlStatusHwDebugSdpifRateLimitBit = 1u << (kCtrlStatusHwDebugShift + 5u); // bit 5 of HW_DEBUG (reg bit 9)
 
 constexpr uint32_t kOtgActiveMask       = 0x00010001u; // MASTER_EN[0] | CURRENT_MASTER_EN[16]
 
@@ -332,6 +338,36 @@ inline bool program_hubbub_watermarks(const Hw &hw, const HubbubWatermarks &wm, 
 			if (!hw.wrSeg2(hw.cookie, reg, value) || hw.rdSeg2(hw.cookie, reg) != value) return false;
 		}
 	}
+	return true;
+}
+
+// Linux dcn401_program_arbiter: update DCHUBBUB_TIMEOUT_PSTATE_STALL_THRESHOLD [26:0]
+// (preserving upper DETECTION_EN/TIMER_RESET bits) and DCHUBBUB_CTRL_STATUS.DCHUBBUB_HW_DEBUG[5].
+inline bool program_hubbub_arbiter(const Hw &hw, uint32_t pstateStallThreshold,
+                                   bool allowSdpifRateLimitWhenCstateReq) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pstateStallThreshold == 0u ||
+	    pstateStallThreshold > kTimeoutPstateStallMask) return false;
+	const uint32_t oldCtrl2 = hw.rdSeg2(hw.cookie, kSeg2TimeoutDetect2);
+	const uint32_t oldStatus = hw.rdSeg2(hw.cookie, kSeg2CtrlStatus);
+	if (oldCtrl2 == UINT32_MAX || oldStatus == UINT32_MAX) return false;
+
+	const uint32_t nextCtrl2 = (oldCtrl2 & ~kTimeoutPstateStallMask) | pstateStallThreshold;
+	uint32_t nextStatus = oldStatus & ~kCtrlStatusRobOverflowClearBit;
+	if (allowSdpifRateLimitWhenCstateReq) {
+		nextStatus |= kCtrlStatusHwDebugSdpifRateLimitBit;
+	} else {
+		nextStatus &= ~kCtrlStatusHwDebugSdpifRateLimitBit;
+	}
+
+	if (!hw.wrSeg2(hw.cookie, kSeg2TimeoutDetect2, nextCtrl2)) return false;
+	const uint32_t afterCtrl2 = hw.rdSeg2(hw.cookie, kSeg2TimeoutDetect2);
+	if (afterCtrl2 == UINT32_MAX || afterCtrl2 != nextCtrl2) return false;
+
+	if (!hw.wrSeg2(hw.cookie, kSeg2CtrlStatus, nextStatus)) return false;
+	const uint32_t afterStatus = hw.rdSeg2(hw.cookie, kSeg2CtrlStatus);
+	if (afterStatus == UINT32_MAX ||
+	    (afterStatus & kCtrlStatusHwDebugSdpifRateLimitBit) !=
+	        (nextStatus & kCtrlStatusHwDebugSdpifRateLimitBit)) return false;
 	return true;
 }
 

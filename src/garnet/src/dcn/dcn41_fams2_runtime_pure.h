@@ -21,9 +21,10 @@
 namespace rdna4fams2rt {
 
 constexpr uint32_t kNoPipe = 0xffffffffu;
-constexpr uint32_t kOtgDisablePollIters = 1500u;
-constexpr uint32_t kOtgClockPollIters   = 100u;
-constexpr uint32_t kHubpDrainPollIters  = 20u; // 200 us at 10 us/step
+constexpr uint32_t kOtgDisablePollIters   = 1500u;
+constexpr uint32_t kOtgClockPollIters     = 100u;
+constexpr uint32_t kHubpDrainPollIters    = 20u;   // 200 us at 10 us/step
+constexpr uint32_t kDmubInbox0AckIters    = 3000u; // 30 ms at 10 us/step (DMUB_CMD_DEFAULT_MAX_WAIT_US)
 
 // DMU seg1 (BASE_IDX 1, default 0x00c0) offsets inside dcn41_allow_ranges.h [0x0100..0x017e].
 constexpr uint32_t kSeg1DtbclkPCntl         = 0x0068u; // DTBCLK_P_CNTL
@@ -1110,9 +1111,34 @@ inline void commit_dalsmc_arm(RuntimeState &state, ArmResult &res,
 	}
 }
 
+// Linux dcn401_dmub_hw_control_lock / dmub_hw_lock_mgr_inbox0_cmd:
+// clear SCRATCH17, write DMUB_INBOX0_CMD__HW_LOCK to INBOX0_WPTR, poll SCRATCH17 != 0.
+inline bool dmub_inbox0_hw_lock(const rdna4det::Hw &hw, bool lock) {
+	if (!hw.rdSeg2 || !hw.wrSeg2) return false;
+	if (!hw.wrSeg2(hw.cookie, rdna4fams2::kSeg2DmubScratch17, 0u)) return false;
+	if (!hw.wrSeg2(hw.cookie, rdna4fams2::kSeg2DmubInbox0Wptr, rdna4fams2::encode_inbox0_hw_lock(lock))) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < kDmubInbox0AckIters; ++i) {
+		const uint32_t ack = hw.rdSeg2(hw.cookie, rdna4fams2::kSeg2DmubScratch17);
+		if (ack == UINT32_MAX) return false;
+		if (ack != 0u) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	return false;
+}
+
+inline bool submit_fams2_config_locked(const RuntimeOps &ops, const dcn41_dmub_cmd *cmds, uint32_t count) {
+	if (!ops.submitDmubBatch || !cmds || count == 0u) return false;
+	if (!dmub_inbox0_hw_lock(ops.hw, true)) return false;
+	const bool sent = ops.submitDmubBatch(ops.cookie, cmds, count);
+	const bool unlocked = dmub_inbox0_hw_lock(ops.hw, false);
+	return sent && unlocked;
+}
+
 // Disarm sequence (exact order):
 //   1. Re-pin UCLK to top DPM (when SMU is awake).
-//   2. Submit FAMS2 disable (ring subtype 4) if DAL DMUB is still active (never when faulted/suspended).
+//   2. Submit FAMS2 disable (ring subtype 4) bracketed by INBOX0 HW lock if DAL DMUB is still active.
 //   3. Disarm phantom OTG/HUBP/MPC/DPG and clear DCHUBBUB_ARB_MALL_CNTL and HUBP*_DCHUBP_MALL_CONFIG.
 //   4. Reverse SMU DALSMC handshake (when callback supplied; kernel runs it after releasing display lease).
 //   5. Clear live armed state and latch sticky underflowLatched on OPTC underflow.
@@ -1124,10 +1150,11 @@ inline DisarmResult disarm(RuntimeState &state, const RuntimeOps &ops, DisarmRea
 	}
 	const bool dmubUsable = ops.dalActive && ops.dalActive(ops.cookie) &&
 	                        (!ops.dalFaulted || !ops.dalFaulted(ops.cookie)) &&
-	                        ops.submitDmubBatch != nullptr;
+	                        ops.submitDmubBatch != nullptr &&
+	                        ops.hw.rdSeg2 != nullptr && ops.hw.wrSeg2 != nullptr;
 	if (state.fams2Armed && dmubUsable) {
 		const dcn41_dmub_cmd disableCmd = rdna4fams2::build_disable_config();
-		out.dmubDisabled = ops.submitDmubBatch(ops.cookie, &disableCmd, 1u);
+		out.dmubDisabled = submit_fams2_config_locked(ops, &disableCmd, 1u);
 	}
 	if (ops.noteFams2Armed) {
 		ops.noteFams2Armed(ops.cookie, false);
@@ -1257,6 +1284,8 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	rdna4det::HubbubWatermarks wm {};
 	if (!convert_watermarks(plan.solved, wm) ||
 	    !rdna4det::program_hubbub_watermarks(ops.hw, wm, /*safeToLower=*/true) ||
+	    !rdna4det::program_hubbub_arbiter(ops.hw, plan.solved.pstateStallThreshold,
+	                                      plan.solved.allowSdpifRateLimitWhenCstateReq) ||
 	    !rdna4det::program_hubp_ttu(ops.hw, ctx.mainPipe, stream.lumaTtu[0])) {
 		res.outcome = ArmOutcome::kFailedClosed;
 		return res;
@@ -1328,13 +1357,13 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	rdna4fams2::ConfigCommands cmds {};
 	unsigned cmdCount = 0u;
 	if (rdna4fams2::lower_config(plan.solved, stamp, topo, stamp, famsCfg)) {
-		if (ctx.scanoutActive) {
-			famsCfg.global[rdna4fams2::mapping::kFeatureOffset] |= rdna4fams2::kFeatureEnableOffloadFlip;
-		}
+		// DCN401 always enables FAMS2 offload flip so DMUB mirrors future flips to phantom pipes
+		// regardless of whether WindowServer has already acquired scanout at modeset time.
+		famsCfg.global[rdna4fams2::mapping::kFeatureOffset] |= rdna4fams2::kFeatureEnableOffloadFlip;
 		cmdCount = rdna4fams2::build_config(famsCfg, cmds);
 	}
 	if (cmdCount == 0u || !verify_fams21_ring_commands(cmds, cmdCount) ||
-	    !ops.submitDmubBatch(ops.cookie, cmds, cmdCount)) {
+	    !submit_fams2_config_locked(ops, cmds, cmdCount)) {
 		if (needSubvp) disarm_subvp_pipes(ops.hw, ctx.mainPipe, phantomPipe, true);
 		state.mallTouched = false;
 		state.phantomPipe = kNoPipe;
@@ -1342,7 +1371,10 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 		return res;
 	}
 
-	// Step 4: Record armed state, publish atomic flip route, and notify DMUB suspend guard.
+	// Step 4: Record armed state, publish atomic flip route only when offload_flip is armed,
+	// and notify DMUB suspend guard.
+	const bool offloadFlipEnabled =
+		(cmds[0].payload[rdna4fams2::mapping::kFeatureOffset] & rdna4fams2::kFeatureEnableOffloadFlip) != 0u;
 	state.fams2Armed = true;
 	state.requiresSubvp = needSubvp;
 	state.subvpArmed = needSubvp;
@@ -1353,7 +1385,11 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	state.uclkUnpinAllowed = false;
 	state.phantomPipe = needSubvp ? phantomPipe : kNoPipe;
 	state.configGeneration = ctx.modeGeneration;
-	if (ops.publishFlipRoute) ops.publishFlipRoute(ops.cookie, true, ctx.mainPipe, state.phantomPipe);
+	if (ops.publishFlipRoute) {
+		ops.publishFlipRoute(ops.cookie, offloadFlipEnabled,
+		                     offloadFlipEnabled ? ctx.mainPipe : kNoPipe,
+		                     offloadFlipEnabled ? state.phantomPipe : kNoPipe);
+	}
 	if (ops.noteFams2Armed) ops.noteFams2Armed(ops.cookie, true);
 
 	res.phantomPipe = state.phantomPipe;

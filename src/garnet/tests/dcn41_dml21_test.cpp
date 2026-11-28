@@ -183,6 +183,7 @@ static void compare(const Input &input, const fixture_expected &want) {
 	Result result{};
 	equal("mode supported", solve(input, result), want.supported);
 	equal("COMPBUF", result.compbufSegments, want.compbuf_segments);
+	equal("P-state stall threshold", result.pstateStallThreshold, 5000000u);
 	equal("watermark count", result.watermarkCount, want.watermark_count);
 	equal("UCLK P-state support", result.uclkPstateSupported, want.uclk_pstate_supported);
 	equal("FCLK P-state support", result.fclkPstateSupported, want.fclk_pstate_supported);

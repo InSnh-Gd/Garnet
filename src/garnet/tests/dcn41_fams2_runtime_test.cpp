@@ -93,6 +93,14 @@ struct MockRuntime {
 	uint32_t dpgPendingDelayPolls = 0u;
 	uint32_t dpgPending[rdna4det::kNumPipes] {};
 	uint32_t dpgPollCount[rdna4det::kNumPipes] {};
+	uint32_t inbox0AckDelayPolls = 0u;
+	uint32_t inbox0AckPending = 0u;
+	uint32_t inbox0AckPollCount = 0u;
+	bool stallInbox0Lock = false;
+	bool stallInbox0Unlock = false;
+	uint32_t inbox0LockCalls = 0u;
+	uint32_t inbox0UnlockCalls = 0u;
+	std::vector<uint32_t> inbox0Writes;
 
 	static constexpr uint32_t kSeg2OdmMemPwrCtrl2 = 0x1e2fu; // abs 0x52ef: Navi 44 bus-freeze hazard
 	static constexpr uint32_t kHwDefaultSubVp0    = 0x03fffffcu;
@@ -175,6 +183,13 @@ struct MockRuntime {
 			dpgPending[p] = 0u;
 			dpgPollCount[p] = 0u;
 		}
+		inbox0AckPending = 0u;
+		inbox0AckPollCount = 0u;
+		stallInbox0Lock = false;
+		stallInbox0Unlock = false;
+		inbox0LockCalls = 0u;
+		inbox0UnlockCalls = 0u;
+		inbox0Writes.clear();
 
 		regs[DCN41_CC_DC_PIPE_DIS] = 0u;
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
@@ -213,6 +228,8 @@ struct MockRuntime {
 		regs[rdna4det::kSeg2Det0Ctrl + 1u] = 3u | (3u << rdna4det::kDetCurShift);
 		regs[rdna4det::kSeg2Det0Ctrl + 2u] = 3u | (3u << rdna4det::kDetCurShift);
 		regs[rdna4det::kSeg2Det0Ctrl + 3u] = 0u;
+		regs[rdna4det::kSeg2TimeoutDetect2] = 0x0fffffffu; // DETECTION_EN=1, 2.684 s power-on default
+		regs[rdna4det::kSeg2CtrlStatus] = 0x80000000u;
 		regs[DCN41_DCHUBBUB_ARB_MALL_CNTL] = 0u;
 	}
 
@@ -290,6 +307,15 @@ struct MockRuntime {
 				}
 			}
 		}
+		if (off == rdna4fams2::kSeg2DmubScratch17) {
+			++self->inbox0AckPollCount;
+			if (self->inbox0AckPending > 0u) {
+				--self->inbox0AckPending;
+				if (self->inbox0AckPending == 0u) {
+					self->regs[off] = 1u;
+				}
+			}
+		}
 		auto it = self->regs.find(off);
 		const uint32_t val = (it != self->regs.end()) ? it->second : 0u;
 		self->accessLog.push_back(AccessEntry { off, val, false });
@@ -362,6 +388,30 @@ struct MockRuntime {
 				if ((val & DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK) != 0u) {
 					val |= rdna4fams2rt::kHubpNoOutstandingReqMask | rdna4fams2rt::kHubpInBlankMask;
 				}
+			}
+		}
+
+		if (off == rdna4fams2::kSeg2DmubInbox0Wptr) {
+			self->inbox0Writes.push_back(val);
+			const bool isLock = (val == rdna4fams2::encode_inbox0_hw_lock(true));
+			const bool isUnlock = (val == rdna4fams2::encode_inbox0_hw_lock(false));
+			if (isLock) {
+				++self->inbox0LockCalls;
+				self->events.push_back("inbox0_lock");
+			} else if (isUnlock) {
+				++self->inbox0UnlockCalls;
+				self->events.push_back("inbox0_unlock");
+			}
+			const bool stall = (isLock && self->stallInbox0Lock) || (isUnlock && self->stallInbox0Unlock);
+			if (stall) {
+				self->inbox0AckPending = 0u;
+				self->regs[rdna4fams2::kSeg2DmubScratch17] = 0u;
+			} else if (self->inbox0AckDelayPolls > 0u) {
+				self->inbox0AckPending = self->inbox0AckDelayPolls;
+				self->regs[rdna4fams2::kSeg2DmubScratch17] = 0u;
+			} else {
+				self->inbox0AckPending = 0u;
+				self->regs[rdna4fams2::kSeg2DmubScratch17] = 1u;
 			}
 		}
 
@@ -607,8 +657,19 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		       rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), arm.fams2CmdCount),
 		       "FAMS2 v2.1 ring commands use only subtypes 4/5/6 (never IB_CONFIG=7)");
 		expect((hw.dmubCmds[0].payload[rdna4fams2::mapping::kFeatureOffset] &
-		        rdna4fams2::kFeatureEnableOffloadFlip) == 0u,
-		       "FAMS2 v2.1 CONFIG keeps offload_flip clear when Metal scanout is inactive");
+		        rdna4fams2::kFeatureEnableOffloadFlip) != 0u,
+		       "FAMS2 v2.1 CONFIG unconditionally enables offload_flip even before scanout acquires");
+		expect(hw.regs[rdna4det::kSeg2TimeoutDetect2] ==
+		           (0x08000000u | plan.solved.pstateStallThreshold) &&
+		       plan.solved.pstateStallThreshold == 5000000u &&
+		       ((hw.regs[rdna4det::kSeg2CtrlStatus] & rdna4det::kCtrlStatusHwDebugSdpifRateLimitBit) != 0u) ==
+		           plan.solved.allowSdpifRateLimitWhenCstateReq,
+		       "arm_hardware programs TIMEOUT_DETECTION_CTRL2 (100 ms, preserving DETECTION_EN) and CTRL_STATUS.HW_DEBUG[5]");
+		expect(hw.inbox0LockCalls == 1u && hw.inbox0UnlockCalls == 1u &&
+		       hw.inbox0Writes.size() == 2u &&
+		       hw.inbox0Writes[0] == rdna4fams2::encode_inbox0_hw_lock(true) &&
+		       hw.inbox0Writes[1] == rdna4fams2::encode_inbox0_hw_lock(false),
+		       "arm_hardware brackets FAMS2_CONFIG with INBOX0 HW lock acquire and release");
 		expect(hw.dalsmcArmCalls == 1u && state.dalsmcArmed && state.uclkUnpinAllowed &&
 		       (!expectSubvp || (arm.cabWays > 0u && hw.lastDalsmcCabWays == arm.cabWays)),
 		       "arm_hardware completes DALSMC FAMS2/CAB handshake with valid CAB ways");
@@ -808,19 +869,25 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 		expect(!rdna4pwr::uclk_unpin_safe_for_mode(false, false, true, 100u, 108u, staleProof),
 		       "stale mode generation invalidates Fams2ModeProof");
 
-		// Underflow circuit breaker: pin UCLK -> DMUB disable -> clear phantom/MALL -> DALSMC disarm -> latch sticky.
+		// Underflow circuit breaker: pin UCLK -> INBOX0 lock -> DMUB disable -> INBOX0 unlock -> clear phantom/MALL -> DALSMC disarm -> latch sticky.
 		hw.events.clear();
 		hw.dmubCmds.clear();
+		hw.inbox0Writes.clear();
 		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Underflow, /*smuAwake=*/true);
 		expect(dr.uclkPinAttempted && dr.uclkPinned && dr.dmubDisabled &&
 		       (!expectSubvp || dr.pipesCleared) && dr.dalsmcDisarmed &&
 		       hw.dalsmcDisarmCalls == 1u && hw.lastDalsmcDisarmHadCab == expectSubvp,
 		       "underflow disarm reports exact DisarmResult status including DALSMC disarm");
 		expect(hw.uclkPinned && hw.pinCalls == 1u && hw.dmubCmds.size() == 1u &&
-		       hw.events.size() >= 3u && hw.events[0] == "pin_uclk_top" && hw.events[1] == "dmub_submit" &&
-		       (!expectSubvp || hw.events[2] == "mall_write") &&
-		       hw.events.back() == "dalsmc_disarm",
-		       "underflow disarm runs pin_uclk_top -> DMUB disable -> MALL/SubVP clear -> dalsmc_disarm in strict order");
+		       hw.events.size() >= 5u && hw.events[0] == "pin_uclk_top" &&
+		       hw.events[1] == "inbox0_lock" && hw.events[2] == "dmub_submit" &&
+		       hw.events[3] == "inbox0_unlock" &&
+		       (!expectSubvp || hw.events[4] == "mall_write") &&
+		       hw.events.back() == "dalsmc_disarm" &&
+		       hw.inbox0Writes.size() == 2u &&
+		       hw.inbox0Writes[0] == rdna4fams2::encode_inbox0_hw_lock(true) &&
+		       hw.inbox0Writes[1] == rdna4fams2::encode_inbox0_hw_lock(false),
+		       "underflow disarm runs pin_uclk_top -> inbox0_lock -> DMUB disable -> inbox0_unlock -> MALL/SubVP clear -> dalsmc_disarm in strict order");
 		const dcn41_dmub_cmd expectedDisable = rdna4fams2::build_disable_config();
 		expect(rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), 1u) &&
 		       std::memcmp(&hw.dmubCmds[0], &expectedDisable, sizeof(expectedDisable)) == 0,
@@ -1472,6 +1539,99 @@ void test_staged_subvp_isolation_and_dalsmc_rollback() {
 	}
 }
 
+void test_arbiter_inbox0_lock_and_flip_route_guards() {
+	const auto mode = mode_uhd_high_refresh_dsc();
+	rdna4fams2rt::SolvePlan plan {};
+	expect(rdna4fams2rt::prepare_and_solve(make_req(amdgpu::AsicId::Navi44, 8u, mode), &rdna4dml::solve, plan) &&
+	       plan.valid && plan.solved.streams[0].phantom,
+	       "prepare SubVP plan for INBOX0 lock and arbiter guard checks");
+
+	// Multi-poll SCRATCH17 ACK ordering: SCRATCH17=0 -> INBOX0_WPTR -> SCRATCH17!=0 around FAMS2_CONFIG.
+	{
+		MockRuntime hw(0u);
+		hw.inbox0AckDelayPolls = 2u;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 80u), plan);
+		size_t idxLockClr = SIZE_MAX, idxLockWr = SIZE_MAX, idxLockAck = SIZE_MAX;
+		size_t idxUnlockClr = SIZE_MAX, idxUnlockWr = SIZE_MAX, idxUnlockAck = SIZE_MAX;
+		for (size_t i = 0u; i < hw.accessLog.size(); ++i) {
+			const auto &a = hw.accessLog[i];
+			if (a.isWrite && a.off == rdna4fams2::kSeg2DmubScratch17 && a.val == 0u) {
+				if (idxLockClr == SIZE_MAX) idxLockClr = i;
+				else if (idxLockAck != SIZE_MAX && idxUnlockClr == SIZE_MAX) idxUnlockClr = i;
+			}
+			if (a.isWrite && a.off == rdna4fams2::kSeg2DmubInbox0Wptr) {
+				if (a.val == rdna4fams2::encode_inbox0_hw_lock(true) && idxLockWr == SIZE_MAX) idxLockWr = i;
+				if (a.val == rdna4fams2::encode_inbox0_hw_lock(false) && idxUnlockWr == SIZE_MAX) idxUnlockWr = i;
+			}
+			if (!a.isWrite && a.off == rdna4fams2::kSeg2DmubScratch17 && a.val != 0u) {
+				if (idxLockWr != SIZE_MAX && idxLockAck == SIZE_MAX) idxLockAck = i;
+				else if (idxUnlockWr != SIZE_MAX && idxUnlockAck == SIZE_MAX) idxUnlockAck = i;
+			}
+		}
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && !hw.allowlistViolation &&
+		       idxLockClr < idxLockWr && idxLockWr < idxLockAck &&
+		       idxLockAck < idxUnlockClr && idxUnlockClr < idxUnlockWr &&
+		       idxUnlockWr < idxUnlockAck && idxUnlockAck != SIZE_MAX &&
+		       hw.inbox0AckPollCount >= 4u,
+		       "INBOX0 HW lock clears SCRATCH17, writes WPTR, and polls SCRATCH17!=0 on both acquire and release");
+	}
+
+	// INBOX0 lock timeout fails closed before DMUB submit, rolls back phantom/MALL, and publishes no flip route.
+	{
+		MockRuntime hw(0u);
+		hw.stallInbox0Lock = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 81u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       hw.inbox0LockCalls == 1u && hw.inbox0UnlockCalls == 0u &&
+		       hw.dmubBatches == 0u && !state.fams2Armed && !state.subvpArmed &&
+		       !hw.flipRouteActive &&
+		       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(1u)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u,
+		       "INBOX0 HW lock timeout aborts before FAMS2_CONFIG submit, rolls back phantom/MALL, and publishes no flip route");
+	}
+
+	// INBOX0 unlock timeout fails closed, rolls back phantom/MALL, and publishes no flip route.
+	{
+		MockRuntime hw(0u);
+		hw.stallInbox0Unlock = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 82u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       hw.inbox0LockCalls == 1u && hw.inbox0UnlockCalls == 1u &&
+		       hw.dmubBatches == 1u && !state.fams2Armed && !state.subvpArmed &&
+		       !hw.flipRouteActive &&
+		       (hw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(1u)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u,
+		       "INBOX0 HW unlock timeout fails closed, rolls back phantom/MALL, and leaves flip route inactive");
+	}
+
+	// Failed DMUB submit still releases INBOX0 HW lock and keeps flip route inactive.
+	{
+		MockRuntime hw(0u);
+		hw.failDmubSubmit = true;
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 83u), plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       hw.inbox0LockCalls == 1u && hw.inbox0UnlockCalls == 1u &&
+		       !hw.flipRouteActive && !state.fams2Armed,
+		       "failed DMUB FAMS2_CONFIG submit still releases INBOX0 HW lock and publishes no flip route");
+	}
+
+	// Disarm with INBOX0 lock timeout reports dmubDisabled=false without submitting, while still tearing down pipes/DALSMC.
+	{
+		MockRuntime hw(0u);
+		rdna4fams2rt::RuntimeState state {};
+		expect(rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 84u), plan).outcome ==
+		       rdna4fams2rt::ArmOutcome::kSubvpArmed, "arm SubVP before disarm lock timeout check");
+		hw.stallInbox0Lock = true;
+		hw.dmubBatches = 0u;
+		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Modeset, false);
+		expect(!dr.dmubDisabled && hw.dmubBatches == 0u && dr.pipesCleared && dr.dalsmcDisarmed &&
+		       !state.fams2Armed && !state.subvpArmed && !hw.flipRouteActive,
+		       "disarm with INBOX0 lock timeout fails closed on DMUB submit while still clearing pipes, flip route, and DALSMC");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1484,6 +1644,7 @@ int main() {
 	test_mall_budget_profiles_and_rollback();
 	test_surface_validation_scanout_and_pin_failure();
 	test_staged_subvp_isolation_and_dalsmc_rollback();
+	test_arbiter_inbox0_lock_and_flip_route_guards();
 	std::printf("dcn41_fams2_runtime_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

@@ -374,7 +374,23 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 	// One-way deactivation across S3 sleep, shutdown, or driver stop:
 	//   1. If FAMS2 is armed, pin UCLK outside rdna4_display_txn and gDalDmub.lock.
 	//   2. Acquire rdna4_display_txn(leaseKind) BEFORE gDalDmub.lock so dcn_wreg()
-	//      never drops DMCUB_INBOX1_WPTR, submit FAMS2 disable, then zero the ring.
+	//      never drops DMCUB_INBOX0/INBOX1 writes, bracket FAMS2 disable with INBOX0 HW lock,
+	//      then zero the ring.
+	auto dmubInbox0HwLock = [](bool lock) -> bool {
+		if (!gDcn.armed) return false;
+		const uint32_t scratch17 = gDcn.seg[2] + rdna4fams2::kSeg2DmubScratch17;
+		const uint32_t inbox0Wptr = gDcn.seg[2] + rdna4fams2::kSeg2DmubInbox0Wptr;
+		gDcn.tag = lock ? "dmublck" : "dmubulck";
+		dcn_wreg(&gDcn, scratch17, 0u);
+		dcn_wreg(&gDcn, inbox0Wptr, rdna4fams2::encode_inbox0_hw_lock(lock));
+		for (uint32_t i = 0u; i < 3000u; ++i) {
+			const uint32_t ack = dcn_rreg(&gDcn, scratch17);
+			if (ack == UINT32_MAX) return false;
+			if (ack != 0u) return true;
+			dcn_udelay(&gDcn, 10u);
+		}
+		return false;
+	};
 	dcn_dal_clear_clock_snapshot();
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) {
@@ -411,10 +427,13 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) == 0u &&
 	    __atomic_load_n(&gDalDmub.fams2Armed, __ATOMIC_ACQUIRE) != 0u &&
 	    gDalDmub.dev && gDalDmub.dev->bar0 && gDalDmub.dev->rmmio) {
-		const struct dcn41_dmub_cmd disable = rdna4fams2::build_disable_config();
-		gDcn.tag = "dmubdis";
-		if (dcn41_dmub_ring_submit_batch(&gDalDmub.ring, &disable, 1u) == DCN41_OK) {
-			(void)dcn41_dmub_ring_wait_idle(&gDalDmub.ring, 50000u);
+		if (dmubInbox0HwLock(true)) {
+			const struct dcn41_dmub_cmd disable = rdna4fams2::build_disable_config();
+			gDcn.tag = "dmubdis";
+			if (dcn41_dmub_ring_submit_batch(&gDalDmub.ring, &disable, 1u) == DCN41_OK) {
+				(void)dcn41_dmub_ring_wait_idle(&gDalDmub.ring, 50000u);
+			}
+			(void)dmubInbox0HwLock(false);
 		}
 	}
 	__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);

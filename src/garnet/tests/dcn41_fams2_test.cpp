@@ -84,6 +84,17 @@ int main() {
 	expect(supports_subtype(4u) && supports_subtype(5u) && supports_subtype(6u), "2.1 supports CONFIG, DRR_UPDATE and FLIP");
 	expect(kIbConfigSubtype == 7u && !supports_subtype(7u), "IB_CONFIG is a major-3 command, not a v2.1 command");
 
+	expect(encode_inbox0_hw_lock(true) == 0x00800001u,
+	       "INBOX0 HW lock acquire matches Linux dmub_inbox0_cmd_lock_hw (cmd=1, client=0, lock=1)");
+	expect(encode_inbox0_hw_lock(false) == 0x01000001u,
+	       "INBOX0 HW lock release matches Linux dmub_inbox0_cmd_lock_hw (cmd=1, client=0, should_release=1)");
+	const uint32_t richLock = encode_inbox0_hw_lock(
+	    true, 1u, 3u, 2u, 5u, kInbox0LockPipeBit | kInbox0LockCursorBit | kInbox0LockDigBit | kInbox0TripleBufLockBit);
+	const uint32_t expectedRichLock = 1u | (1u << 8) | (3u << 10) | (2u << 13) | (5u << 16) |
+	                                  (1u << 19) | (1u << 20) | (1u << 21) | (1u << 22) | (1u << 23);
+	expect(richLock == expectedRichLock,
+	       "INBOX0 HW lock preserves exact bit shifts for client, otg/opp/dig instances, and lock flags");
+
 	std::printf("dcn41_fams2_test: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }

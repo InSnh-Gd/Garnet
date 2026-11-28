@@ -66,15 +66,18 @@ static struct Hardware {
     int primaryRc = DCN41_OK, earlyRc = DCN41_OK, flipRc = DCN41_OK;
     uint32_t flipControl = 0x100, frame = 20, writes = 0;
     uint32_t fams2FlipCalls = 0, fams2FaultDisarmCalls = 0;
+    uint32_t recoverCalls = 0;
     uint64_t fams2FlipMc = 0;
     bool fams2FlipSawLock = false, fams2FlipSawTxn = false;
     bool fams2FaultSawLock = false, fams2FaultSawTxn = false;
+    bool recoverSawAfterFams2Flip = false, recoverSawTxn = false;
 } hw;
 static bool scan_fams2_passthrough_flip(uint64_t mc) {
     ++hw.fams2FlipCalls;
     hw.fams2FlipMc = mc;
     hw.fams2FlipSawLock = lock.held;
     hw.fams2FlipSawTxn = gTxnHeld;
+    calls += 'M';
     return !hw.failFams2Flip;
 }
 static void garnet_primary_fb_disarm_fams2_for_fault() {
@@ -92,6 +95,10 @@ static bool rdna4m6flip_latched_on() { return true; }
 static bool scanXClash(uint64_t, uint64_t) { locked(); calls += 'X'; return false; }
 static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
     locked(); expect(otg == 0 && !checkHwStatus, "Present checks software ACK recovery on OTG0");
+    ++hw.recoverCalls;
+    hw.recoverSawAfterFams2Flip = (hw.fams2FlipCalls > 0u);
+    hw.recoverSawTxn = gTxnHeld;
+    calls += 'A';
 }
 static int dcn41_hubp_read_primary_addr(Device *, uint32_t inst, uint64_t *out) {
     locked(); expect(inst == 0, "PRIMARY reads HUBP0"); calls += 'R';
@@ -225,8 +232,10 @@ static void restore_cases() {
     uint64_t presOut[3] = {};
     expect(scanPresent(0, 0, presOut) == kOk, "scanPresent succeeds with FAMS2 passthrough flip");
     expect(hw.fams2FlipCalls == 1u && hw.fams2FlipMc == gScan.tbl.s[0].mc &&
-           !hw.fams2FlipSawLock && hw.fams2FlipSawTxn && hw.fams2FaultDisarmCalls == 0u,
-           "FAMS2 passthrough flip runs after scan lock unlock under held txn with exact MC");
+           !hw.fams2FlipSawLock && hw.fams2FlipSawTxn && hw.fams2FaultDisarmCalls == 0u &&
+           hw.recoverCalls == 1u && hw.recoverSawAfterFams2Flip && hw.recoverSawTxn &&
+           calls.find("MLAU") != std::string::npos,
+           "FAMS2 passthrough flip runs outside scan lock under held txn and VUPDATE ACK heals right after before release");
 
     setup("FAMS2 passthrough flip fault disarms after txn release");
     hw.failFams2Flip = true;
