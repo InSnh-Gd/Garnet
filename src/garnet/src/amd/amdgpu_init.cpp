@@ -823,8 +823,14 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
              (unsigned)ctx.reached, stage_name(ctx.reached));
 
     // (0) Power teardown: idle governor and GFXOFF already unwound above;
-    //     unwind GFX12 clock gating before halting engines.
+    //     clamp GFXCLK to Low before disabling GFX12 clock gating so unload
+    //     cannot leave an ungated GC in SMUPowerState::Auto.
     ctx.gfxOffAllowed = false;
+    if (ctx.smuOnline && !dev.graphicsPowerQuarantined()) {
+        const kern_return_t pr = smu_set_power_state(dev, SMUPowerState::Low);
+        INIT_LOG("teardown: GFXCLK -> low %s (%#x)",
+                 pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
+    }
     if (ctx.rlc.cg_enabled && dev.ip.isResolved(IPBlock::GC)) {
         (void)rlc_set_clock_gating(dev, ctx.rlc, false, ctx.sdma.instance_present[1]);
     }
@@ -896,6 +902,7 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
 kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
     if (!ctx.dev) return kIOReturnNotReady;
     if ((uint32_t)target > (uint32_t)BringupStage::Max) target = BringupStage::Max;
+    kern_return_t ladderResult = kIOReturnSuccess;
     for (uint32_t s = (uint32_t)ctx.reached + 1; s <= (uint32_t)target; s++) {
         kern_return_t r = run_stage(ctx, (BringupStage)s);
         ctx.lastResult = r;
@@ -903,27 +910,42 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             ctx.failedAt = (BringupStage)s;
             if (s >= (uint32_t)BringupStage::RLCInit && s != (uint32_t)BringupStage::MESInit) dump_failure_state(ctx, stage_name((BringupStage)s));
             INIT_LOG("stage %u (%s) FAILED: %#x — ladder stopped; reached %s", s, stage_name((BringupStage)s), r, stage_name(ctx.reached));
-            return r;
+            ladderResult = r;
+            break;
         }
         ctx.reached = (BringupStage)s;
         INIT_LOG("stage %u (%s) done", s, stage_name((BringupStage)s));
     }
-    INIT_LOG("reached stage %u (%s)", (unsigned)ctx.reached, stage_name(ctx.reached));
+    const bool ladderOk = (ladderResult == kIOReturnSuccess);
+    if (ladderOk) {
+        INIT_LOG("reached stage %u (%s)", (unsigned)ctx.reached, stage_name(ctx.reached));
+    }
 
-    // Stage 3C: enable upstream-verified GFX12 CGCG/CGLS/3D/MGCG/FGCG after all GC/SDMA IP
-    // blocks are initialized (matching Linux amdgpu_device_ip_late_init), unless garnet-gfx-cg=0.
-    if (ctx.dev && ctx.reached >= BringupStage::SDMAInit && ctx.rlc.srm_enabled && !ctx.rlc.cg_enabled) {
-        uint32_t cgArg = 1u;
-        const bool cgPresent = PE_parse_boot_argn("garnet-gfx-cg", &cgArg, sizeof(cgArg));
-        if (rdna4pwr::gfx_cg_enabled(cgPresent, cgArg)) {
-            kern_return_t cgr = rlc_set_clock_gating(*ctx.dev, ctx.rlc, true, ctx.sdma.instance_present[1]);
+    uint32_t cgArg = 1u;
+    const bool cgPresent = PE_parse_boot_argn("garnet-gfx-cg", &cgArg, sizeof(cgArg));
+    const bool cgAllowed = rdna4pwr::gfx_cg_enabled(cgPresent, cgArg);
+    const bool rlcReady = ctx.rlc.bootload_complete && ctx.rlc.srm_enabled && !ctx.rlc.cg_enabled;
+    const bool sdma1Ready = ctx.reached >= BringupStage::SDMAInit &&
+                            ctx.sdma.instance_present[1] &&
+                            !ctx.sdma.instance[1].dma_unconfirmed;
+    const rdna4pwr::LadderPowerPlan plan = rdna4pwr::ladder_exit_power_plan(
+        ladderOk, ctx.smuOnline, rlcReady, sdma1Ready, cgAllowed,
+        ctx.idleClamp, ctx.idleDpmEnabled);
+
+    // Stage 3C: enable upstream-verified GFX12 CGCG/CGLS/3D/MGCG/FGCG whenever RLC is
+    // ready (including partial or failed post-RLC ladders), unless garnet-gfx-cg=0.
+    if (plan.enableCg) {
+        if (!ctx.dev->graphicsPowerQuarantined()) {
+            kern_return_t cgr = rlc_set_clock_gating(*ctx.dev, ctx.rlc, true, plan.cgIncludeSdma1);
             INIT_LOG("Stage 3C: GFX12 clock gating %s (%#x)",
                      cgr == kIOReturnSuccess ? "ENABLED" : "FAILED", cgr);
-        } else {
-            INIT_LOG("Stage 3C: GFX12 clock gating disabled by boot-arg garnet-gfx-cg=0");
         }
+    } else if (ctx.smuOnline && rlcReady && !cgAllowed) {
+        INIT_LOG("Stage 3C: GFX12 clock gating disabled by boot-arg garnet-gfx-cg=0");
     }
-    if (ctx.dev && ctx.smuOnline && ctx.reached >= BringupStage::SDMAInit && !ctx.gfxOffAllowed) {
+
+    if (plan.allowGfxOff && ctx.reached >= BringupStage::SDMAInit &&
+        !ctx.gfxOffAllowed && !ctx.dev->graphicsPowerQuarantined()) {
         uint32_t goArg = 0u;
         bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
         if (rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg) && !ctx.gfxOffSleepObserved) {
@@ -945,22 +967,41 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
     // With GFX12 CGCG/CGLS active, the activity-driven idle governor
     // (`garnet-idle-dpm`, default ON; kill-switch `garnet-idle-dpm=0`) keeps SMUPowerState::Auto
     // during GPU work and drops to SMUPowerState::Low (200 MHz) after 1000 ms idle.
-    // Opt-in `garnet-idle-clamp=1` (or runtime `garnettest power <N>`) bypasses the governor.
-    if (ctx.idleClamp && ctx.smuOnline && ctx.dev) {
-        kern_return_t pr = smu_set_power_state(*ctx.dev, SMUPowerState::Low);
-        INIT_LOG("idle clamp: GFXCLK -> low %s (%#x) (garnet-idle-clamp=1 active; "
-                 "`garnettest power 0` to restore Auto).",
-                 pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
-        smu_idle_dpm_start(*ctx.dev, ctx.smu, ctx.idleDpmEnabled, /*idleClamp=*/true,
-                           &idle_dpm_hw_busy, nullptr);
-    } else if (ctx.smuOnline && ctx.dev) {
-        smu_idle_dpm_start(*ctx.dev, ctx.smu, ctx.idleDpmEnabled, /*idleClamp=*/false,
-                           &idle_dpm_hw_busy, nullptr);
-        if (!ctx.idleDpmEnabled) {
-            INIT_LOG("GFXCLK auto (garnet-idle-dpm=0 disabled idle governor); pass garnet-idle-clamp=1 to clamp to 200 MHz.");
+    // Opt-in `garnet-idle-clamp=1` or any failed post-SMU stage clamps GFXCLK to Low.
+    if (plan.forceLowClamp) {
+        smu_idle_dpm_stop();
+        if (!ctx.dev->graphicsPowerQuarantined()) {
+            kern_return_t pr = smu_set_power_state(*ctx.dev, SMUPowerState::Low);
+            if (!ladderOk) {
+                INIT_LOG("fail-safe: ladder stopped at stage %u (%s) — GFXCLK clamped to Low%s (%#x)",
+                         (unsigned)ctx.failedAt, stage_name(ctx.failedAt),
+                         pr == kIOReturnSuccess ? "" : " FAILED", pr);
+            } else {
+                INIT_LOG("idle clamp: GFXCLK -> low %s (%#x) (garnet-idle-clamp=1 active; "
+                         "`garnettest power 0` to restore Auto).",
+                         pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
+            }
+        } else if (!ladderOk) {
+            INIT_LOG("fail-safe: ladder stopped at stage %u (%s) — GFXCLK Low clamp skipped (power quarantined)",
+                     (unsigned)ctx.failedAt, stage_name(ctx.failedAt));
         }
+        if (ladderOk) {
+            smu_idle_dpm_start(*ctx.dev, ctx.smu, ctx.idleDpmEnabled, /*idleClamp=*/true,
+                               &idle_dpm_hw_busy, nullptr);
+        }
+    } else if (plan.startIdleDpm) {
+        if (!ctx.dev->graphicsPowerQuarantined()) {
+            smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
+                               &idle_dpm_hw_busy, nullptr);
+        } else {
+            smu_idle_dpm_stop();
+        }
+    } else if (ctx.smuOnline) {
+        smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
+                           &idle_dpm_hw_busy, nullptr);
+        INIT_LOG("GFXCLK auto (garnet-idle-dpm=0 disabled idle governor); pass garnet-idle-clamp=1 to clamp to 200 MHz.");
     }
-    return kIOReturnSuccess;
+    return ladderResult;
 }
 
 } // namespace amdgpu
