@@ -1,10 +1,7 @@
 #!/bin/bash
 # Install one matched Garnet payload on the test PC's macOS 26.7.2 (25G332).
-#   sudo bash install-native.sh [--check] [--controlled|--vm-load-only] ESP_MOUNT
+#   sudo bash install-native.sh [--check] [--vm-load-only] ESP_MOUNT
 # --check validates and prints the plan without writing anywhere under the target.
-# --controlled installs Garnet.kext (Aux KC), GarnetAccel.kext (Aux KC) and
-#   GarnetMetal.bundle (/Library/GPUBundles) with no boot activation jobs; run
-#   the root/in-process checks manually from the payload.
 # Garnet.kext is standalone (no Lilu dependency) and goes to /Library/Extensions
 # (Aux KC) because AMDGarnetPrimaryFramebuffer inherits IOFramebuffer (SysKC).
 # Retired RDNA4*/AMDRadeonRDNA4/Navi48* components are backup-and-remove only when
@@ -12,16 +9,14 @@
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
 umask 077
-usage() { printf 'Usage: sudo bash install-native.sh [--check] [--controlled|--vm-load-only] ESP_MOUNT\n'; }
+usage() { printf 'Usage: sudo bash install-native.sh [--check] [--vm-load-only] ESP_MOUNT\n'; }
 check=0
 profile=native
-controlled=0
 vm_load_only=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
         --check) check=1; shift;;
-        --controlled) controlled=1; profile=controlled; shift;;
         --vm-load-only) vm_load_only=1; profile=vm-load-only; shift;;
         --*) usage >&2; exit 2;;
         *) break;;
@@ -30,7 +25,6 @@ done
 [ "$#" -eq 1 ] || { usage >&2; exit 2; }
 work=$(cd "$(dirname "$0")" && pwd)
 . "$work/deploy-common.sh"
-[ "$controlled" -eq 0 ] || [ "$vm_load_only" -eq 0 ] || fail '--controlled and --vm-load-only are mutually exclusive'
 [ "$(uname -s)" = Darwin ] || fail 'Run in installed macOS'
 [ "$(id -u)" -eq 0 ] || fail 'Run with sudo'
 [ "$(sw_vers -buildVersion)" = 25G332 ] || fail 'Expected macOS build 25G332'
@@ -187,7 +181,7 @@ codesign --verify --deep --strict "$extracted/$METAL_BUNDLE" \
     || fail "$METAL_BUNDLE load-only check failed"
 
 if [ "$check" -eq 1 ]; then
-    printf 'PREFLIGHT PASS profile=%s controlled=%s ESP=%s\n' "$profile" "$controlled" "$esp"
+    printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
     printf 'MANIFEST=%s\n' "$manifest"
     printf 'GARNET_BUNDLE_ID=%s VERSION=%s EXE_SHA256=%s\n' \
         "$MF_GARNET_BUNDLE_ID" "$MF_GARNET_VERSION" "$MF_GARNET_EXECUTABLE_SHA256"
@@ -206,15 +200,7 @@ if [ "$check" -eq 1 ]; then
         [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
     done
     while IFS= read -r p; do [ -n "$p" ] && printf 'LEGACY_REMOVE=%s\n' "$p"; done < <(legacy_present)
-    if [ "$controlled" -eq 1 ]; then
-        for d in com.garnet.native com.garnet.native-translate; do
-            p="$R/Library/LaunchDaemons/$d.plist"
-            [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
-        done
-        printf 'AUTOMATIC_ACTIVATION=disabled controlled=yes\n'
-    else
-        printf 'AUTOMATIC_ACTIVATION=boot-job controlled=no\n'
-    fi
+    printf 'AUTOMATIC_ACTIVATION=boot-job\n'
     printf 'CHANGES_TARGET=no\n'
     trap - EXIT
     rm -rf "$stage"
@@ -377,22 +363,11 @@ chmod 755 "${support%/*}" "$support" "$GARNET_LOGS_DIR" "$GARNET_TRANSLATE_LOGS_
 rm -rf "$oc/Kexts/AMDRadeonRDNA4.kext" "$oc/Kexts/RDNA4Bringup.kext" \
     "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
     "$oc/Kexts/$GARNET_BUNDLE"
-if [ "$controlled" -eq 1 ]; then
-    for d in com.garnet.native com.garnet.native-translate; do
-        p="$R/Library/LaunchDaemons/$d.plist"
-        if [ -e "$p" ]; then
-            launchctl bootout "system/$d" >/dev/null 2>&1 || :
-            rm -f "$p"
-            note "controlled: removed automatic activation job $d"
-        fi
-    done
-else
-    install_item "$work/com.garnet.native.plist" "$R/Library/LaunchDaemons/com.garnet.native.plist"
-    install_item "$work/com.garnet.native-translate.plist" \
-        "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
-    chmod 644 "$R/Library/LaunchDaemons/com.garnet.native.plist" \
-        "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
-fi
+install_item "$work/com.garnet.native.plist" "$R/Library/LaunchDaemons/com.garnet.native.plist"
+install_item "$work/com.garnet.native-translate.plist" \
+    "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
+chmod 644 "$R/Library/LaunchDaemons/com.garnet.native.plist" \
+    "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 
 # The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.
 # Retired extensions are excluded; foreign extensions are carried forward.
@@ -424,10 +399,5 @@ sync
 committed=1
 trap - EXIT
 rm -rf "$stage"
-if [ "$controlled" -eq 1 ]; then
-    printf 'INSTALLED profile=controlled BACKUP=%s\nBOOT_ARGS=%s\nAUTOMATIC_ACTIVATION=disabled\n' "$backup" "$args"
-    printf 'Run the controlled root/in-process payload checks manually; this installer loaded nothing.\n'
-else
-    printf 'INSTALLED profile=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$backup" "$args"
-    printf 'Reboot to apply the EFI, Auxiliary KC and boot activation job.\n'
-fi
+printf 'INSTALLED profile=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$backup" "$args"
+printf 'Reboot to apply the EFI, Auxiliary KC and boot activation job.\n'

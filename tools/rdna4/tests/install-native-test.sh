@@ -73,6 +73,8 @@ installed_paths = [
     "Library/Extensions/Garnet.kext",
     "Library/Extensions/GarnetAccel.kext",
     "Library/GPUBundles/GarnetMetal.bundle",
+    "Library/LaunchDaemons/com.garnet.native.plist",
+    "Library/LaunchDaemons/com.garnet.native-translate.plist",
     "Library/Application Support/Garnet/native/activate-native.sh",
     "Library/Application Support/Garnet/native/native-bundle-check",
     "Library/Application Support/Garnet/native/publish-metal",
@@ -378,15 +380,17 @@ elif mode == "rollback":
         sys.exit(1)
 elif mode == "check-plan":
     text = (base_arg / "output").read_text()
+    assert "PREFLIGHT PASS profile=native " in text
     boot = next(line[10:] for line in text.splitlines() if line.startswith("BOOT_ARGS="))
     tokens = boot.split()
-    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1", "garnet-metal=1"):
+    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1",
+                  "garnet-metal=1", "garnet-metal-disp=1", "garnet-metal-ws=1",
+                  "garnet-multisession=1", "garnet-apps=1", "amfi=0x80"):
         assert token in tokens, (token, boot)
-    for forbidden in ("garnet-metal-disp=1", "garnet-metal-ws=1", "garnet-apps=1",
-                      "garnet-multisession=1", "amfi=0x80", "navi48", "rdna4"):
+    for forbidden in ("garnet-apps-all", "navi48", "rdna4"):
         assert not any(token.startswith(forbidden) for token in tokens), (forbidden, boot)
     assert "KERNEL_REMOVE=Garnet.kext" in text
-    assert "AUTOMATIC_ACTIVATION=disabled" in text
+    assert "AUTOMATIC_ACTIVATION=boot-job" in text
     assert "CHANGES_TARGET=no" in text
     assert "AUX_KEEP=Garnet.kext GarnetAccel.kext" in text
     assert "AUX_REMOVE=" + garnet_id in text
@@ -419,14 +423,17 @@ elif mode == "installed":
     old_accel_entries = by_name(entries, old_accel)
     assert len(old_accel_entries) == 1 and old_accel_entries[0]["Enabled"] is False
     tokens = config["NVRAM"]["Add"][guid]["boot-args"].split()
-    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1", "garnet-metal=1"):
+    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1",
+                  "garnet-metal=1", "garnet-metal-disp=1", "garnet-metal-ws=1",
+                  "garnet-multisession=1", "garnet-apps=1", "amfi=0x80"):
         assert token in tokens, (token, tokens)
-    assert "garnet-metal-disp=1" not in tokens and "garnet-metal-ws=1" not in tokens
-    assert "garnet-apps=1" not in tokens and "garnet-multisession=1" not in tokens
+    assert "garnet-apps-all=1" not in tokens
     assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x03\x08\x00\x00"
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for rel in installed_paths:
         assert (root / rel).exists(), ("missing installed path", rel)
+    assert (root / "Library/LaunchDaemons/com.garnet.native.plist").stat().st_mode & 0o777 == 0o644
+    assert (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").stat().st_mode & 0o777 == 0o644
     assert support.stat().st_mode & 0o777 == 0o755
     assert support.parent.stat().st_mode & 0o777 == 0o755, "nobody cannot traverse the support parent"
     assert (root / "Library/Logs/Garnet").stat().st_mode & 0o777 == 0o755
@@ -435,11 +442,9 @@ elif mode == "installed":
     assert (root / "private/var/tmp/garnet-spv").stat().st_mode & 0o777 == 0o755
     assert (root / "Library/Application Support/RDNA4/hardware-test/backups/20261125T000000Z/sentinel.txt").read_text() == "preserve-hardware-test-backup\n"
     for gone in (esp / "Kexts" / garnet, esp / "Kexts" / old_display, esp / "Kexts" / old_fb,
-                 esp / "Kexts" / old_bringup, esp / "Kexts/Navi48Bringup.kext",
-                 root / "Library/LaunchDaemons/com.garnet.native.plist",
-                 root / "Library/LaunchDaemons/com.garnet.native-translate.plist"):
+                 esp / "Kexts" / old_bringup, esp / "Kexts/Navi48Bringup.kext"):
         assert not gone.exists(), ("should be removed", gone)
-    assert (support / "profile").read_text() == "controlled\n"
+    assert (support / "profile").read_text() == "native\n"
     for rel in legacy_paths + caches:
         assert not (root / rel).exists(), ("legacy remains", rel)
     ids = aux_ids()
@@ -450,8 +455,8 @@ elif mode == "installed":
     assert (backup / "AuxiliaryKernelExtensions.kc").read_bytes() == (base_arg / "aux-before.kc").read_bytes()
     assert any(path.name.endswith("-" + old_display) for path in backup.rglob("*"))
     trace = (base_arg / "trace").read_text()
-    assert "launchctl bootout system/com.garnet.native" in trace
-    assert "launchctl bootout system/com.garnet.native-translate" in trace
+    assert "launchctl bootout system/com.garnet.native" not in trace
+    assert "launchctl bootout system/com.garnet.native-translate" not in trace
 elif mode == "uninstall-plan":
     text = (base_arg / "output").read_text()
     for rel in installed_paths:
@@ -581,13 +586,13 @@ expect_failure() {  # needle, command...
 case_check() {
     fresh check
     before_check
-    deploy install --check --controlled
+    deploy install --check
     assert_check_unchanged
     check check-plan
 }
 case_install() {
     fresh install
-    deploy install --controlled
+    deploy install
     ! grep -Fq 'Installation failed' "$base/output"
     [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ]
     check installed with-lilu
@@ -596,21 +601,21 @@ case_no_lilu_required() {
     fresh no-lilu-required
     check drop-lilu-from-esp
     before_check
-    deploy install --check --controlled
+    deploy install --check
     assert_check_unchanged
-    deploy install --controlled
+    deploy install
     check installed without-lilu
 }
 case_install_uncommitted_exit() {
     fresh install-uncommitted-exit
     check uncommitted-exit install
     before
-    expect_failure 'Installation failed (exit 1)' deploy install --controlled
+    expect_failure 'Installation failed (exit 1)' deploy install
     check rollback 'Library/Application Support/Garnet/backups'
 }
 case_uninstall_uncommitted_exit() {
     fresh uninstall-uncommitted-exit
-    deploy install --controlled
+    deploy install
     check uncommitted-exit uninstall
     before
     expect_failure 'Uninstall failed (exit 1)' deploy uninstall
@@ -620,7 +625,7 @@ case_missing_garnet() {
     fresh missing-garnet
     rm -rf "$base/payload/Garnet.kext"
     before_check
-    expect_failure 'Missing payload: Garnet.kext' deploy install --check --controlled
+    expect_failure 'Missing payload: Garnet.kext' deploy install --check
     assert_check_unchanged
 }
 case_lilu_dependency_rejected() {
@@ -628,7 +633,7 @@ case_lilu_dependency_rejected() {
     check add-lilu-dep Garnet.kext
     before
     expect_failure 'Payload Garnet.kext must not declare a Lilu dependency' \
-        deploy install --controlled
+        deploy install
     check snapshot > "$base/after"
     cmp "$base/before" "$base/after"
 
@@ -636,7 +641,7 @@ case_lilu_dependency_rejected() {
     check add-lilu-dep GarnetAccel.kext
     before
     expect_failure 'Payload GarnetAccel.kext must not declare a Lilu dependency' \
-        deploy install --controlled
+        deploy install
     check snapshot > "$base/after"
     cmp "$base/before" "$base/after"
 }
@@ -644,7 +649,7 @@ case_tampered_payload() {
     fresh tampered
     printf 'tampered\n' >> "$base/payload/native-translate"
     before
-    expect_failure 'Payload checksum verification failed' deploy install --controlled
+    expect_failure 'Payload checksum verification failed' deploy install
     check snapshot > "$base/after"
     cmp "$base/before" "$base/after"
 }
@@ -652,7 +657,7 @@ case_install_rollback() {
     fresh install-rollback
     before
     export RDNA4_DEPLOY_STUB_FAIL=sync
-    expect_failure 'Installation failed (exit 9)' deploy install --controlled
+    expect_failure 'Installation failed (exit 9)' deploy install
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups'
     grep -Fq 'ESP, config, boot-args, Aux KC and userspace restored' "$base/output"
@@ -662,7 +667,7 @@ case_aux_inspect_rollback() {
     before
     export RDNA4_DEPLOY_STUB_FAIL=kmutil-inspect-second
     expect_failure 'Aux KC inspect failed; no existing extension was discarded' \
-        deploy install --controlled
+        deploy install
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups'
     grep -Fq 'ESP, config, boot-args, Aux KC and userspace restored' "$base/output"
@@ -674,17 +679,17 @@ case_loaded_job_rollback() {
     export RDNA4_DEPLOY_TEST_LOADED_JOBS='com.garnet.native com.rdna4.native com.navi44.native'
     before
     export RDNA4_DEPLOY_STUB_FAIL=sync
-    expect_failure 'Installation failed (exit 9)' deploy install --controlled
+    expect_failure 'Installation failed (exit 9)' deploy install
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_LOADED_JOBS
     check rollback 'Library/Application Support/Garnet/backups'
-    grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
+    ! grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
     grep -Fq 'launchctl bootout system/com.rdna4.native' "$base/trace"
     grep -Fq 'launchctl bootout system/com.navi44.native' "$base/trace"
     grep '^launchctl bootstrap ' "$base/trace" > "$base/bootstrap"
-    [ "$(wc -l < "$base/bootstrap" | tr -d ' ')" = 3 ]
-    grep -Fq 'com.garnet.native.plist' "$base/bootstrap"
+    [ "$(wc -l < "$base/bootstrap" | tr -d ' ')" = 2 ]
     grep -Fq 'com.rdna4.native.plist' "$base/bootstrap"
     grep -Fq 'com.navi44.native.plist' "$base/bootstrap"
+    ! grep -F 'com.garnet.native.plist' "$base/bootstrap"
     ! grep -F 'com.garnet.native-translate.plist' "$base/bootstrap"
 }
 case_bad_legacy_identity() {
@@ -701,7 +706,7 @@ with open(path, "wb") as stream:
 PY
     before_check
     expect_failure 'legacy Navi48Accel CFBundleIdentifier is com.example.not-ours' \
-        deploy install --check --controlled
+        deploy install --check
     assert_check_unchanged
 }
 case_bad_current_component() {
@@ -721,13 +726,13 @@ case_bad_current_component() {
             esp-old-fb) expected='legacy ESP RDNA4FB CFBundleIdentifier is com.example.foreign, expected com.hackintosh.RDNA4FB';;
             esp-navi48-bringup) expected='legacy ESP Navi48Bringup CFBundleIdentifier is com.example.foreign, expected com.navi48.bringup';;
         esac
-        expect_failure "$expected" deploy install --controlled
+        expect_failure "$expected" deploy install
         check snapshot > "$base/after"
         cmp "$base/before" "$base/after"
     done
 
     fresh bad-current-uninstall-metal
-    deploy install --controlled
+    deploy install
     check foreign-current metal
     before
     expect_failure \
@@ -741,14 +746,14 @@ case_manifest_inputs() {
     check omit-manifest-checksum
     before_check
     expect_failure 'Payload checksum manifest does not cover every payload file' \
-        deploy install --check --controlled
+        deploy install --check
     assert_check_unchanged
 
     fresh bad-manifest-standalone
     check manifest-not-standalone
     before_check
     expect_failure 'Manifest does not record standalone Garnet kexts' \
-        deploy install --check --controlled
+        deploy install --check
     assert_check_unchanged
 }
 case_bad_payload_identity() {
@@ -757,7 +762,7 @@ case_bad_payload_identity() {
     before_check
     expect_failure \
         'payload Garnet.kext CFBundleIdentifier is com.example.foreign, expected org.garnet.driver' \
-        deploy install --check --controlled
+        deploy install --check
     assert_check_unchanged
 }
 case_aux_preservation() {
@@ -765,13 +770,13 @@ case_aux_preservation() {
     before
     export RDNA4_DEPLOY_STUB_FAIL=kmutil-create-drop-foreign
     expect_failure 'Aux KC rebuild did not preserve the requested extension set' \
-        deploy install --controlled
+        deploy install
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups'
     [ -f "$base/root/Library/Extensions/Foreign.kext/Contents/Info.plist" ]
 
     fresh aux-drop-foreign-uninstall
-    deploy install --controlled
+    deploy install
     : > "$base/trace"
     export RDNA4_DEPLOY_TEST_LOADED_JOBS=com.garnet.native
     before
@@ -785,7 +790,7 @@ case_aux_preservation() {
 }
 case_uninstall_check() {
     fresh uninstall-check
-    deploy install --controlled
+    deploy install
     check installed with-lilu
     before_check
     deploy uninstall --check
@@ -794,13 +799,13 @@ case_uninstall_check() {
 }
 case_uninstall() {
     fresh uninstall
-    deploy install --controlled
+    deploy install
     deploy uninstall
     check uninstalled
 }
 case_uninstall_rollback() {
     fresh uninstall-rollback
-    deploy install --controlled
+    deploy install
     before
     export RDNA4_DEPLOY_STUB_FAIL=sync
     expect_failure 'Uninstall failed (exit 9)' deploy uninstall
@@ -823,14 +828,14 @@ case_vm_refusal() {
     fresh vm-refusal
     before_check
     export RDNA4_DEPLOY_TEST_VMM=1
-    expect_failure 'Actual installation in a VM is disabled' deploy install --controlled
+    expect_failure 'Actual installation in a VM is disabled' deploy install
     unset RDNA4_DEPLOY_TEST_VMM
     assert_check_unchanged
     cmp "$base/config-before.plist" "$base/root/ESP/EFI/OC/config.plist"
 }
 case_legacy_only() {
     fresh legacy-only
-    deploy install --controlled
+    deploy install
     python3 - "$base/root/ESP/EFI/OC/config.plist" "$guid" <<'PY'
 import plistlib
 import sys
@@ -851,7 +856,7 @@ case_v010_migration_idempotent() {
     rm -rf "$base/root/Library/Application Support/Garnet"
     printf '# custom v0.1.0\nbundle:com.example.LegacyBlocked\nproc:LegacyTool\n' \
         > "$base/root/Library/Application Support/RDNA4/native/app-denylist.txt"
-    deploy install --controlled
+    deploy install
     [ -f "$base/root/Library/Application Support/Garnet/native/app-denylist.txt" ]
     grep -Fxq 'bundle:com.example.LegacyBlocked' "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
     grep -Fxq 'proc:LegacyTool' "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
@@ -864,10 +869,25 @@ case_v010_migration_idempotent() {
     printf 'proc:EditedAfterMigration\n' >> "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
     mkdir -p "$base/root/Library/Application Support/RDNA4/native"
     printf 'proc:ShouldNotOverwrite\n' > "$base/root/Library/Application Support/RDNA4/native/app-denylist.txt"
-    deploy install --controlled
+    deploy install
     grep -Fxq 'proc:EditedAfterMigration' "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
     ! grep -Fxq 'proc:ShouldNotOverwrite' "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
     [ ! -e "$base/root/Library/Application Support/RDNA4/native" ]
+}
+case_controlled_rejected() {
+    fresh controlled-rejected
+    before_check
+    local rc=0
+    deploy install --controlled || rc=$?
+    [ "$rc" -eq 2 ]
+    grep -Fq 'Usage:' "$base/output"
+    assert_check_unchanged
+
+    rc=0
+    deploy install --check --controlled || rc=$?
+    [ "$rc" -eq 2 ]
+    grep -Fq 'Usage:' "$base/output"
+    assert_check_unchanged
 }
 
 base=
@@ -891,7 +911,7 @@ run_case() {
     fi
 }
 run_case a-install-check case_check
-run_case b-controlled-install-order-deps-cleanup case_install
+run_case b-native-install-order-deps-cleanup case_install
 run_case b2-install-uncommitted-exit case_install_uncommitted_exit
 run_case c-no-lilu-required case_no_lilu_required
 run_case d-missing-garnet case_missing_garnet
@@ -913,5 +933,6 @@ run_case q-manifest-inputs case_manifest_inputs
 run_case r-payload-identity case_bad_payload_identity
 run_case s-aux-preservation case_aux_preservation
 run_case t-v010-migration-idempotent case_v010_migration_idempotent
-printf 'DEPLOY_SUITE cases=23 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case u-controlled-rejected case_controlled_rejected
+printf 'DEPLOY_SUITE cases=24 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

@@ -44,12 +44,6 @@ launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 RDNA4_ARGS_BASE='garnet=1 garnet-interrupts=1'
 RDNA4_ARGS_NATIVE='garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 amfi=0x80'
 RDNA4_ARGS_VM='garnet-stage=0'
-# Controlled runs use the matched GPU stack but deliberately do not install
-# boot launch jobs or opt into the desktop activation ladder. garnet-metal=1 is
-# required for the root/in-process Metal-nub publish selector; it does not
-# publish at boot. Display-pipe, WindowServer, app and multisession latches stay
-# off, and root admission is unchanged.
-RDNA4_ARGS_CONTROLLED='garnet-stage=17 garnet-native=1 garnet-metal=1'
 
 # Drop every token this project owns, in current or retired spellings, plus the ones the installer adds (amfi, -radvesa).
 strip_args() {  # $1 boot-args -> stdout
@@ -64,7 +58,6 @@ profile_args() {  # $1 old boot-args, $2 profile -> stdout
     case "$2" in
         native) printf '%s\n' "${base:+$base }$RDNA4_ARGS_BASE $RDNA4_ARGS_NATIVE";;
         vm-load-only) printf '%s\n' "${base:+$base }$RDNA4_ARGS_BASE $RDNA4_ARGS_VM";;
-        controlled) printf '%s\n' "${base:+$base }$RDNA4_ARGS_BASE $RDNA4_ARGS_CONTROLLED";;
         *) return 1;;
     esac
 }

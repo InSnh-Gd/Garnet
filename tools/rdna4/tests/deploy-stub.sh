@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >> "$RDNA4_DEPLOY_TEST_TRACE"

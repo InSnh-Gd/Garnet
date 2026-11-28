@@ -12,7 +12,7 @@ below matches the scripts directly.
   `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (`garnet=1 garnet-interrupts=1`),
   `RDNA4_ARGS_NATIVE` (`garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1
   garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 amfi=0x80`), `RDNA4_ARGS_VM`
-  (`garnet-stage=0`), `RDNA4_ARGS_CONTROLLED`; `strip_args` / `profile_args` / `migrate_args` /
+  (`garnet-stage=0`); `strip_args` / `profile_args` / `migrate_args` /
   `legacy_args`; `LEGACY_DAEMONS` (`com.navi44.native com.navi44.translate com.navi48.translate
   com.navi44.desktop-test com.rdna4.translate com.rdna4.native com.rdna4.native-translate`);
   `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
@@ -55,7 +55,7 @@ below matches the scripts directly.
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
   (`native-translate`, `native-bundle-check`, `publish-metal`, `mtlprobe-direct`,
   `garnettest`) without writing into the repo.
-- `install-native.sh [--check] [--controlled|--vm-load-only] ESP_MOUNT`: installs a standalone
+- `install-native.sh [--check] [--vm-load-only] ESP_MOUNT`: installs a standalone
   `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
   `LEGACY_BOOT_ARGS_DROPPED` and `LEGACY_REMOVE` lines and changes nothing.
   Both `Garnet.kext` (`org.garnet.driver`) and `GarnetAccel.kext` (`org.garnet.accel`) install into
@@ -67,8 +67,7 @@ below matches the scripts directly.
   `RDNA4*`/`AMDRadeonRDNA4`/`Navi48*` components after verifying their identities, sets
   `boot-args` and `csr-active-config` (`AwgAAA==` = 0x803), and keeps both in `NVRAM.Delete`.
   The default `native` profile installs `com.garnet.native` and `com.garnet.native-translate`;
-  `--controlled` omits/removes those boot jobs and uses `RDNA4_ARGS_CONTROLLED`; `--vm-load-only`
-  is preflight-only in a VM (refuses bare metal).
+  `--vm-load-only` is preflight-only in a VM (refuses bare metal).
 - `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: removes the install
   (everything into `/Library/Application Support/Garnet/backups/uninstall.*`; removes any
   `/Library/Extensions/Garnet*.kext` and residual ESP `Garnet.kext`). `--legacy-only` removes
