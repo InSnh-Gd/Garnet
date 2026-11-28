@@ -77,8 +77,11 @@ inline bool parse_rom(const uint8_t *image, size_t length, const PciIdentity &pc
     return true;
 }
 
-inline bool parse_vfct(const uint8_t *bytes, size_t length, const PciIdentity &pci, Board &out) {
+inline bool extract_vfct_rom(const uint8_t *bytes, size_t length, const PciIdentity &pci,
+                             Board &out, const uint8_t *&romOut, size_t &romSizeOut) {
     out = {};
+    romOut = nullptr;
+    romSizeOut = 0;
     constexpr size_t kTableHeader = 0x4c;
     constexpr size_t kImageHeader = 28;
     constexpr size_t kMaxVfctBytes = 4u << 20;
@@ -108,7 +111,16 @@ inline bool parse_vfct(const uint8_t *bytes, size_t length, const PciIdentity &p
         }
         offset += size;
     }
-    return matched && parse_rom(matched, matchedSize, pci, out);
+    if (!matched || !parse_rom(matched, matchedSize, pci, out)) return false;
+    romOut = matched;
+    romSizeOut = static_cast<size_t>(matched[2]) * 512u;
+    return true;
+}
+
+inline bool parse_vfct(const uint8_t *bytes, size_t length, const PciIdentity &pci, Board &out) {
+    const uint8_t *rom = nullptr;
+    size_t romSize = 0;
+    return extract_vfct_rom(bytes, length, pci, out, rom, romSize);
 }
 
 } // namespace rdna4atom

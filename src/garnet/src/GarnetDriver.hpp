@@ -102,6 +102,7 @@ public:
 	bool     displayGateHeldFor(uint64_t expectedFbEntryID) const;
 	bool     displayPeerActive() const;        // READY snapshot and gate at one generation
 	bool     displayWakePciReady() const;
+	bool     validatedVfctRom(const uint8_t **bytes, uint32_t *size) const;
 
 private:
 	// --- register harness (BAR5) ---
@@ -135,6 +136,7 @@ private:
 	bool waitForDisplayLeasesAndReleasePrimary();
 
 	// --- stages ---
+	bool publishAtomBoard(IOPCIDevice &pci);
 	bool probeMemSize();
 	bool loadOnDieDiscovery();
 	bool selectAsic(bool haveDiscovery);   // Pick a supported chip and its die geometry, or refuse startup.
@@ -219,6 +221,8 @@ private:
 	IOService         *displayPrimaryService { nullptr };
 	uint32_t           displayPeerRefusals { 0 };
 	uint8_t           *onDieDisc  { nullptr };
+	uint8_t           *vfctRom    { nullptr };
+	uint32_t           vfctRomSize { 0 };
 	uint32_t           vramMB     { 0 };
 	IpDiscovery        ipDiscovery;
 	amdgpu::DeviceContext dev;          // compat layer for src/amd/* modules

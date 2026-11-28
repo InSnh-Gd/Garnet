@@ -520,6 +520,54 @@ static int rd_reg(struct dcn41_dev *dev, uint32_t off, uint32_t base_idx, uint32
     return dcn41_read(dev, addr, v);
 }
 
+int dcn41_dmub_is_supported(struct dcn41_dev *dev, bool *supported)
+{
+    uint32_t pipe_dis = 0;
+    int rc;
+
+    if (!dcn41_ready(dev))
+        return DCN41_E_UNINIT;
+    if (!supported)
+        return DCN41_E_ARG;
+    *supported = false;
+    rc = rd_reg(dev, DCN41_CC_DC_PIPE_DIS, DCN41_CC_DC_PIPE_DIS_BASE_IDX, &pipe_dis);
+    if (rc)
+        return rc;
+    if (pipe_dis == UINT32_MAX)
+        return DCN41_E_HW;
+    *supported = DCN41_FG(DCN41_CC_DC_PIPE_DIS, DC_DMCUB_ENABLE, pipe_dis) != 0u;
+    return DCN41_OK;
+}
+
+int dcn41_dmub_verify_reset(struct dcn41_dev *dev)
+{
+    uint32_t cntl = 0, cntl2 = 0;
+    int rc;
+
+    if (!dcn41_ready(dev))
+        return DCN41_E_UNINIT;
+    rc = rd_reg(dev, DCN41_DMCUB_CNTL, DCN41_DMCUB_CNTL_BASE_IDX, &cntl);
+    if (rc)
+        return rc;
+    rc = rd_reg(dev, DCN41_DMCUB_CNTL2, DCN41_DMCUB_CNTL2_BASE_IDX, &cntl2);
+    if (rc)
+        return rc;
+    if (cntl == UINT32_MAX || cntl2 == UINT32_MAX)
+        return DCN41_E_HW;
+    if (DCN41_FG(DCN41_DMCUB_CNTL, DMCUB_ENABLE, cntl) != 0u ||
+        DCN41_FG(DCN41_DMCUB_CNTL2, DMCUB_SOFT_RESET, cntl2) == 0u)
+        return DCN41_E_STATE;
+    return DCN41_OK;
+}
+
+int dcn41_dmub_write_boot_options(struct dcn41_dev *dev, uint32_t boot_options)
+{
+    int rc = dcn41_dmub_verify_reset(dev);
+    if (rc)
+        return rc;
+    return wr_reg(dev, DCN41_DMCUB_SCRATCH14, DCN41_DMCUB_SCRATCH14_BASE_IDX, boot_options);
+}
+
 int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t timeout_us)
 {
     uint32_t cntl, cntl2, scratch, gpint, initial_gpint, elapsed;
@@ -598,6 +646,7 @@ int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t timeout_us)
     CLEAR_HANDOFF_REG(DMCUB_REGION3_CW5_TOP_ADDRESS);
     CLEAR_HANDOFF_REG(DMCUB_REGION3_CW6_TOP_ADDRESS);
     CLEAR_HANDOFF_REG(DMCUB_REGION3_CW7_TOP_ADDRESS);
+    CLEAR_HANDOFF_REG(DMCUB_REGION4_TOP_ADDRESS);
     CLEAR_HANDOFF_REG(DMCUB_INBOX1_RPTR);
     CLEAR_HANDOFF_REG(DMCUB_INBOX1_WPTR);
     CLEAR_HANDOFF_REG(DMCUB_OUTBOX1_RPTR);
@@ -711,18 +760,33 @@ int dcn41_dmub_program_windows(struct dcn41_dev *dev, const struct dcn41_dmub_ha
                 r6_top | DCN41_DMCUB_REGION6_TOP_ADDRESS__DMCUB_REGION6_ENABLE_MASK);
     if (rc) return rc;
 
+    rc = wr_reg(dev, DCN41_DMCUB_REGION4_TOP_ADDRESS, DCN41_DMCUB_REGION4_TOP_ADDRESS_BASE_IDX, 0u);
+    if (rc) return rc;
+
     rc = wr_reg(dev, DCN41_DMCUB_OUTBOX0_BASE_ADDRESS, DCN41_DMCUB_OUTBOX0_BASE_ADDRESS_BASE_IDX, w->outbox0_base);
     if (rc) return rc;
     rc = wr_reg(dev, DCN41_DMCUB_OUTBOX0_SIZE, DCN41_DMCUB_OUTBOX0_SIZE_BASE_IDX, w->outbox0_size);
+    if (rc) return rc;
+    rc = wr_reg(dev, DCN41_DMCUB_OUTBOX0_RPTR, DCN41_DMCUB_OUTBOX0_RPTR_BASE_IDX, 0u);
+    if (rc) return rc;
+    rc = wr_reg(dev, DCN41_DMCUB_OUTBOX0_WPTR, DCN41_DMCUB_OUTBOX0_WPTR_BASE_IDX, 0u);
     if (rc) return rc;
 
     rc = wr_reg(dev, DCN41_DMCUB_INBOX1_BASE_ADDRESS, DCN41_DMCUB_INBOX1_BASE_ADDRESS_BASE_IDX, w->inbox1_base);
     if (rc) return rc;
     rc = wr_reg(dev, DCN41_DMCUB_INBOX1_SIZE, DCN41_DMCUB_INBOX1_SIZE_BASE_IDX, w->inbox1_size);
     if (rc) return rc;
+    rc = wr_reg(dev, DCN41_DMCUB_INBOX1_RPTR, DCN41_DMCUB_INBOX1_RPTR_BASE_IDX, 0u);
+    if (rc) return rc;
+    rc = wr_reg(dev, DCN41_DMCUB_INBOX1_WPTR, DCN41_DMCUB_INBOX1_WPTR_BASE_IDX, 0u);
+    if (rc) return rc;
     rc = wr_reg(dev, DCN41_DMCUB_OUTBOX1_BASE_ADDRESS, DCN41_DMCUB_OUTBOX1_BASE_ADDRESS_BASE_IDX, w->outbox1_base);
     if (rc) return rc;
-    return wr_reg(dev, DCN41_DMCUB_OUTBOX1_SIZE, DCN41_DMCUB_OUTBOX1_SIZE_BASE_IDX, w->outbox1_size);
+    rc = wr_reg(dev, DCN41_DMCUB_OUTBOX1_SIZE, DCN41_DMCUB_OUTBOX1_SIZE_BASE_IDX, w->outbox1_size);
+    if (rc) return rc;
+    rc = wr_reg(dev, DCN41_DMCUB_OUTBOX1_RPTR, DCN41_DMCUB_OUTBOX1_RPTR_BASE_IDX, 0u);
+    if (rc) return rc;
+    return wr_reg(dev, DCN41_DMCUB_OUTBOX1_WPTR, DCN41_DMCUB_OUTBOX1_WPTR_BASE_IDX, 0u);
 }
 
 int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_version, uint32_t timeout_us)
