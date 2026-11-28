@@ -149,6 +149,9 @@ int main() {
 	       display_budget(AsicId::Navi48, 8u) == 32u * mib &&
 	       display_budget(AsicId::Navi44, 16u) == 32u * mib,
 	       "display CAB reflects actual memory channels up to each chip's physical capacity");
+	expect(display_budget(AsicId::Navi48, 12u) == 32u * mib &&
+	       display_budget(AsicId::Navi48, 6u) == 16u * mib,
+	       "Navi 48 rounds a non-power-of-two ATOM channel count down for display CAB");
 	expect(display_budget(AsicId::Navi44, 0u) == 0u && display_budget(AsicId::Navi44, 1u) == 0u &&
 	       display_budget(AsicId::Unknown, 16u) == 0u, "unsupported topology cannot allocate CAB");
 

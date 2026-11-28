@@ -1650,6 +1650,39 @@ void test_surface_validation_scanout_and_pin_failure() {
 	}
 }
 
+void test_navi48_uhd_stage4() {
+	struct Profile { uint32_t channels, mallMiB; };
+	const Profile profiles[] = {{16u, 64u}, {12u, 32u}};
+	for (const auto &profile : profiles) {
+		for (const uint32_t refresh : {160u, 240u}) {
+			const auto mode = mode_short_vblank_dsc(3840u, 4000u, 2160u, 2222u,
+			                                        4000u * 2222u * refresh / 1000u, 3840u, 4u, 128u);
+			rdna4fams2rt::SolvePlan plan {};
+			const auto req = make_req(amdgpu::AsicId::Navi48, profile.channels, mode);
+			rdna4fams2rt::Phase1Fail phase;
+			const bool solved = rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan, &phase);
+			MockRuntime hw(1u);
+			auto ctx = make_ctx(mode, 1u);
+			ctx.subvpStage = rdna4pwr::SubvpStage::kFullUnpin;
+			rdna4fams2rt::RuntimeState state {};
+			const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+			if (refresh == 160u) {
+				expect(solved && plan.valid && plan.input.soc.mallMiB == profile.mallMiB &&
+				       plan.solved.uclkPstateSupported && plan.solved.streams[0].phantom,
+				       "Navi 48 4K160 DSC solves with a SubVP phantom");
+				expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed && state.uclkUnpinAllowed &&
+				       hw.dmubBatches == 1u && hw.dalsmcArmCalls == 1u && arm.cabWays > 0u &&
+				       !hw.allowlistViolation, "Navi 48 4K160 DSC Stage 4 arms SubVP and permits UCLK unpin");
+			} else {
+				expect(!solved && !plan.valid && phase == rdna4fams2rt::Phase1Fail::kMultiPipe &&
+				       arm.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback && !state.uclkUnpinAllowed &&
+				       hw.dmubBatches == 0u && hw.dalsmcArmCalls == 0u,
+				       "Navi 48 4K240 DSC solves for multiple pipes and Stage 4 keeps UCLK pinned");
+			}
+		}
+	}
+}
+
 void test_staged_subvp_isolation_and_dalsmc_rollback() {
 	const auto mode = mode_uhd_high_refresh_dsc();
 	rdna4fams2rt::SolvePlan plan {};
@@ -1957,6 +1990,7 @@ int main() {
 	test_mall_budget_profiles_and_rollback();
 	test_surface_validation_scanout_and_pin_failure();
 	test_staged_subvp_isolation_and_dalsmc_rollback();
+	test_navi48_uhd_stage4();
 	test_arbiter_inbox0_lock_and_flip_route_guards();
 	test_vm_mirror_compbuf_rsv_and_subvp_status();
 	std::printf("dcn41_fams2_runtime_test: %d checks, %d failed\n", gChecks, gFails);
