@@ -133,9 +133,9 @@ Before accepting live operation on a physical RX 9070 XT (64 CU / 16GB) or RX 90
 2. **Hardware `GB_ADDR_CONFIG` Register Triage (Mesa RADV)**:
    - On `gfx1201`, Mesa RADV expects `0x08200545`-family geometry validation. Record the exact `GB_ADDR_CONFIG` value read from hardware in `Garnet` / RADV logs; if an SKU triggers a `GB_ADDR_CONFIG` mismatch abort, triage initial Vulkan/Metal bring-up with `RADV_DARWIN_ALLOW_ADDRCFG=1` before authoring any SKU-specific table fix.
 3. **`SMU 14.0.3` Driver Interface Version & Telemetry Verification**:
-   - Check `garnettest metrics` and `ioreg` (`SMU,DriverIfVersion`, `SMU,MetricsLayoutVerified`, `SMU,MetricsValuesPlausible`) and verify whether `SMU 14.0.3` firmware uses the validated metrics layout (`DriverIfVersion` expected match vs `UNVERIFIED` range checks).
+   - Check `garnettest metrics` (also captured automatically by GUI "Export Diagnostics" / `garnetctl export-diagnostics`) and `ioreg` (`SMU,DriverIfVersion`, `SMU,MetricsLayoutVerified`, `SMU,MetricsValuesPlausible`) and verify whether `SMU 14.0.3` firmware uses the validated metrics layout (`DriverIfVersion` expected match vs `UNVERIFIED` range checks).
 4. **16 GiB ReBAR BAR0 & `garnettest accel bartest 0`**:
-   - In Full-BAR (`--mode full`) boot with `GarnetPCIBarCompat.kext`, verify `PreservedBar0Bytes = 0x400000000` (`16 GiB`) and confirm `garnettest accel bartest 0` passes all targets across low/straddling/high VRAM spans (plus `--mode small` `bartest 1` fallback).
+   - In Full-BAR (`--mode full`) boot with `GarnetPCIBarCompat.kext`, verify `PreservedBar0Bytes = 0x400000000` (`16 GiB`) and confirm `garnettest accel bartest 0` passes all targets across low/straddling/high VRAM spans (plus `--mode small` `bartest 1` fallback, or automatic Small-BAR fallback when firmware has not enlarged BAR0).
 5. **DCN 4.01 Display Output, DSC, & S3 Sleep/Wake**:
    - Test DisplayPort and HDMI scanout, hotplug, high-refresh/DSC modes, 128x128 hardware cursor, and S3 sleep/wake DP DDC/AUX link recovery on physical monitors.
 6. **Emergency Isolation & Kill-Switch Bring-Up Flags**:

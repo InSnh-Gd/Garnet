@@ -168,14 +168,42 @@ void guards() {
     }
 }
 
-void other_gc_version() {
-    auto dev = fixture(0);
+void navi48_gc1201_goldens() {
+    // Linux gfx_v12_0.c:3673-3692 applies the identical golden_settings_gc_12_0 (+ _rev0)
+    // table to both GC 12.0.0 (Navi 44) and GC 12.0.1 (Navi 48).
+    auto dev = fixture(0xf0123456);
     dev.ip.setVersion(amdgpu::IPBlock::GC, {12, 0, 1});
+    dev.gc = {true, true, 1, 0, 4, 2, 4, 8, 32};
     amdgpu::GFXConfig cfg {};
     expect(amdgpu::gfx_constants_init(dev, cfg) == kIOReturnSuccess && cfg.inited,
-           "existing GC12.0.1 constants path is preserved");
-    expect(golden_writes().empty(), "Navi44 golden port does not apply a blanket Navi48 table");
-    std::printf("GOLDEN GC12.0.1 writes=%zu\n", golden_writes().size());
+           "GFXInit succeeds for GC12.0.1 silicon revision zero");
+    const auto writes = golden_writes();
+    expect(writes.size() == 4 && writes[0].reg == 0x23d2 && writes[0].value == 0xa5a58050 &&
+           writes[1].reg == 0x23d2 && writes[1].value == 0xa5a5805f &&
+           writes[2].reg == 0x2425 && writes[2].value == 0x5f123456 &&
+           writes[3].reg == 0x7e19 && writes[3].value == 0xcafeffaf,
+           "GC12.0.1 rev0 receives the same four Linux golden writes");
+
+    auto devRev1 = fixture(0x01012345);
+    devRev1.ip.setVersion(amdgpu::IPBlock::GC, {12, 0, 1});
+    devRev1.gc = {true, true, 1, 0, 4, 2, 4, 8, 32};
+    amdgpu::GFXConfig cfgRev1 {};
+    expect(amdgpu::gfx_constants_init(devRev1, cfgRev1) == kIOReturnSuccess && cfgRev1.inited,
+           "GFXInit succeeds for GC12.0.1 later silicon revisions");
+    const auto rev1Writes = golden_writes();
+    expect(rev1Writes.size() == 1 && rev1Writes[0].reg == 0x23d2 && rev1Writes[0].value == 0xa5a58050,
+           "GC12.0.1 later revisions receive only the common DB_MEM_CONFIG write");
+    std::printf("GOLDEN GC12.0.1 rev0=%zu rev1=%zu\n", writes.size(), rev1Writes.size());
+}
+
+void other_gc_version() {
+    auto dev = fixture(0);
+    dev.ip.setVersion(amdgpu::IPBlock::GC, {12, 1, 0});
+    amdgpu::GFXConfig cfg {};
+    expect(amdgpu::gfx_constants_init(dev, cfg) == kIOReturnSuccess && cfg.inited,
+           "non-RDNA4 GC constants path is preserved");
+    expect(golden_writes().empty(), "RDNA4 golden table does not apply to unknown GC versions");
+    std::printf("GOLDEN GC12.1.0 writes=%zu\n", golden_writes().size());
 }
 }
 
@@ -232,6 +260,7 @@ int main() {
     later_revisions();
     smn_revision();
     guards();
+    navi48_gc1201_goldens();
     other_gc_version();
     chip_fallback_geometry();
     no_chip_no_geometry();

@@ -645,7 +645,9 @@ gfx_init_compute_vmid(const DeviceContext &dev)
 static kern_return_t
 gfx_init_golden_registers(const DeviceContext &dev)
 {
-    if (!dev.ip.isVersion(IPBlock::GC, 12, 0, 0)) return kIOReturnSuccess;
+    if (!dev.ip.isVersion(IPBlock::GC, 12, 0, 0) &&
+        !dev.ip.isVersion(IPBlock::GC, 12, 0, 1))
+        return kIOReturnSuccess;
     // Linux v6.17 nbif_v6_3_1_get_rev_id: silicon revision, not PCI or GC IP revision.
     if (!dev.ip.isVersion(IPBlock::NBIO, 6, 3, 1)) return kIOReturnUnsupported;
     if (!dev.rmmio || !dev.ip.isResolved(IPBlock::NBIO, 2) ||
@@ -659,7 +661,7 @@ gfx_init_golden_registers(const DeviceContext &dev)
     if (strap == 0xFFFFFFFFu) return kIOReturnNoDevice;
     const uint32_t revision = (strap & 0x0F000000u) >> 24;
 
-    // gfx_v12_0.c v6.17: golden_settings_gc_12_0, then _rev0 in this order.
+    // gfx_v12_0.c v6.17: golden_settings_gc_12_0, then _rev0 in this order (GC 12.0.0 & 12.0.1).
     struct Golden { const char *name; int baseIdx; uint32_t offset, mask, value; };
     static const Golden settings[] = {
         {"DB_MEM_CONFIG", GFXRegBaseIdx::DB_MEM_CONFIG, GFXRegs::DB_MEM_CONFIG, 0x00008000u, 0x00008000u},
@@ -673,7 +675,9 @@ gfx_init_golden_registers(const DeviceContext &dev)
         const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, s.baseIdx, s.offset);
         if ((uint64_t)reg * 4ull + 4ull > dev.rmmioSize) return kIOReturnNotReady;
     }
-    GFX_LOG("golden: GC12.0.0 NBIF strap@%#x=%#010x silicon revision=%u", strapReg, strap, revision);
+    const IPVersion gc = dev.ip.getVersion(IPBlock::GC);
+    GFX_LOG("golden: GC%u.%u.%u NBIF strap@%#x=%#010x silicon revision=%u",
+            gc.major, gc.minor, gc.rev, strapReg, strap, revision);
     for (unsigned i = 0; i < count; ++i) {
         const Golden &s = settings[i];
         const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, s.baseIdx, s.offset);

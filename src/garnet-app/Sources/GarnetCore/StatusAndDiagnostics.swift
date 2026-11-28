@@ -550,6 +550,7 @@ public enum DiagnosticsManager {
                 ("garnettest-info.txt", ["info"]),
                 ("garnettest-log.txt", ["log"]),
                 ("garnettest-counters.txt", ["counters"]),
+                ("garnettest-metrics.txt", ["metrics"]),
                 ("garnettest-pipestat.txt", ["accel", "pipestat"]),
                 ("garnettest-vramstat.txt", ["accel", "vramstat"])
             ]

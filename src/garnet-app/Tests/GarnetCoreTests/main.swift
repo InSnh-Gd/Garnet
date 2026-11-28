@@ -1748,6 +1748,7 @@ struct GarnetCoreTestsRunner {
         check("Root diagnostics bundle captures garnettest outputs",
               fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-info.txt").path)
               && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-log.txt").path)
+              && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-metrics.txt").path)
               && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-pipestat.txt").path))
 
         let defaultDiagName = DiagnosticsManager.defaultDiagnosticsArchiveURL(in: tempRoot).lastPathComponent

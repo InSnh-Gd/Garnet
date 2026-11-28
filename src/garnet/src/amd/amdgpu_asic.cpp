@@ -77,6 +77,37 @@ const char *asic_pci_name(const AsicInfo *a, uint16_t device) {
     return a->family;
 }
 
+const char *asic_pci_name_rev(const AsicInfo *a, uint16_t device, uint8_t pciRev) {
+    if (!a) return "unknown";
+    if (device == 0x7550u) {
+        switch (pciRev) {
+        case 0xC0u: return "RX 9070 XT";
+        case 0xC2u: return "RX 9070 GRE";
+        case 0xC3u: return "RX 9070";
+        default: break;
+        }
+    } else if (device == 0x7551u) {
+        switch (pciRev) {
+        case 0xC0u: return "AI PRO R9700";
+        case 0xC1u: return "AI PRO R9700S";
+        case 0xC8u: return "AI PRO R9600D";
+        default: break;
+        }
+    } else if (device == 0x7590u) {
+        switch (pciRev) {
+        case 0xC0u: return "RX 9060 XT";
+        case 0xC1u: return "RX 9060 XT LP";
+        case 0xC7u: return "RX 9060";
+        default: break;
+        }
+    }
+    return asic_pci_name(a, device);
+}
+
+bool asic_is_kicker(uint16_t device, uint8_t pciRev) {
+    return device == 0x7551u && pciRev == 0xC8u;
+}
+
 void asic_select(const AsicInfo *a) { g_current = a; }
 
 const AsicInfo *asic_current() { return g_current; }

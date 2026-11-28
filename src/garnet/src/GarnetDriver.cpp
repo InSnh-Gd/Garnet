@@ -1158,18 +1158,25 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 	if (!pci) return nullptr;
 	uint32_t vendorDevice = pci->configRead32(kIOPCIConfigVendorID);
 	uint16_t device = static_cast<uint16_t>(vendorDevice >> 16);
+	uint8_t pciRev = pci->configRead8(kIOPCIConfigRevisionID);
 	// RDNA4: every chip of amdgpu_asic.h (Navi 48 7550/7551, Navi 44 7590), and only when its
 	// firmware is embedded (a CHIPS=navi48 build has empty Navi 44 stubs and must not claim a 9060 XT).
 	const amdgpu::AsicInfo *asic = amdgpu::asic_from_pci(static_cast<uint16_t>(vendorDevice & 0xffff), device);
 	if (!asic) {
 		RDNA4LOG("probe: 0x%08x not Navi 48 / Navi 44, ignoring", vendorDevice); return nullptr;
 	}
-	if (!amdgpu::fw_chip_complete(asic)) {
-		RDNA4LOG("probe: %s %s (0x%04x) but this build has no %s firmware (make CHIPS=...); ignoring",
-		       asic->family, amdgpu::asic_pci_name(asic, device), device, asic->family);
+	if (amdgpu::asic_is_kicker(device, pciRev)) {
+		RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) requires *_kicker.bin firmware (not embedded); ignoring",
+		       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
 		return nullptr;
 	}
-	RDNA4LOG("probe: %s %s (0x%04x) — bring-up enabled", asic->family, amdgpu::asic_pci_name(asic, device), device);
+	if (!amdgpu::fw_chip_complete(asic)) {
+		RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) but this build has no %s firmware (make CHIPS=...); ignoring",
+		       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev, asic->family);
+		return nullptr;
+	}
+	RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) — bring-up enabled",
+	       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
 	return this;
 }
 

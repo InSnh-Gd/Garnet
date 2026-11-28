@@ -99,6 +99,17 @@ int main() {
     expect(n44->pspFwReservMinSos == 0x3b0e0d && n48->pspFwReservMinSos == 0x3a0e14, "FB_FW_RESERV_ADDR SOS thresholds (amdgpu_psp.c)");
     expect(std::strcmp(asic_pci_name(n44, 0x7590), "RX 9060 XT") == 0, "7590 is called RX 9060 XT");
     expect(std::strcmp(asic_pci_name(nullptr, 0x7590), "unknown") == 0, "null chip has no PCI name");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7550, 0xC0), "RX 9070 XT") == 0, "7550 rev C0 -> RX 9070 XT");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7550, 0xC2), "RX 9070 GRE") == 0, "7550 rev C2 -> RX 9070 GRE");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7550, 0xC3), "RX 9070") == 0, "7550 rev C3 -> RX 9070");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7550, 0xFF), "RX 9070/XT") == 0, "7550 unknown rev falls back to RX 9070/XT");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7551, 0xC0), "AI PRO R9700") == 0, "7551 rev C0 -> AI PRO R9700");
+    expect(std::strcmp(asic_pci_name_rev(n48, 0x7551, 0xC8), "AI PRO R9600D") == 0, "7551 rev C8 -> AI PRO R9600D");
+    expect(std::strcmp(asic_pci_name_rev(n44, 0x7590, 0xC0), "RX 9060 XT") == 0, "7590 rev C0 -> RX 9060 XT");
+    expect(std::strcmp(asic_pci_name_rev(n44, 0x7590, 0xC7), "RX 9060") == 0, "7590 rev C7 -> RX 9060");
+    expect(asic_is_kicker(0x7551, 0xC8), "7551 rev C8 is flagged as kicker silicon");
+    expect(!asic_is_kicker(0x7550, 0xC0) && !asic_is_kicker(0x7551, 0xC0) && !asic_is_kicker(0x7590, 0xC0),
+           "non-kicker Navi 48 / Navi 44 revisions are not flagged as kicker");
     expect(n44->fallbackGeometry.max_shader_engines == 2 && n48->fallbackGeometry.max_shader_engines == 4, "fallback SE count 2 / 4");
     expect(n44->fallbackGeometry.valid && n48->fallbackGeometry.valid, "both fallback geometries valid");
 

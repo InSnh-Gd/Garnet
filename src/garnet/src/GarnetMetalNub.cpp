@@ -242,9 +242,11 @@ IOReturn GarnetMetalNub::selectorPublish(GarnetDriver *owner, uint64_t flags, ui
 	IOReturn rc = kIOReturnNoMemory;
 	if (nub && props && nub->init(props)) {
 		IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, owner->getProvider());
+		const uint16_t devId = pci ? pci->configRead16(kIOPCIConfigDeviceID) : 0u;
+		const uint8_t pciRev = pci ? pci->configRead8(kIOPCIConfigRevisionID) : 0xFFu;
 		char modelName[64];
 		snprintf(modelName, sizeof(modelName), "AMD Radeon %s",
-		         amdgpu::asic_pci_name(amdgpu::asic_current(), pci ? pci->configRead16(kIOPCIConfigDeviceID) : 0));
+		         amdgpu::asic_pci_name_rev(amdgpu::asic_current(), devId, pciRev));
 		OSData *model = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1));
 		const rdna4disp::OpsShape shape = rdna4disp::ops_shape(rdna4disp_latched_on());   // 0.0.613: OFF reports what 0.0.612 did (ABI 1, 120 bytes)
 		OSNumber *abi = OSNumber::withNumber((uint64_t)shape.abi, 32);

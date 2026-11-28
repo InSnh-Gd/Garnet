@@ -76,6 +76,7 @@ bool GarnetDriver::loadOnDieDiscovery() {
 bool GarnetDriver::selectAsic(bool haveDiscovery) {
 	const uint32_t vendorDevice = pciDevice->configRead32(kIOPCIConfigVendorID);
 	const uint16_t device = static_cast<uint16_t>(vendorDevice >> 16);
+	const uint8_t pciRev = pciDevice->configRead8(kIOPCIConfigRevisionID);
 	const amdgpu::AsicInfo *byPci = amdgpu::asic_from_pci(static_cast<uint16_t>(vendorDevice), device), *byGc = nullptr;
 	IpDiscovery::IpEntry gc;
 	if (haveDiscovery && ipDiscovery.findIp(IpDiscovery::HwGc, 0, gc)) {
@@ -92,17 +93,19 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 		RDNA4LOG("asic: PCI id 0x%04x says %s but discovery GC says %s; following discovery", device, byPci->family, byGc->family);
 	if (byPci) {
 		char model[64];
-		snprintf(model, sizeof(model), "AMD Radeon %s", amdgpu::asic_pci_name(byPci, device));
+		snprintf(model, sizeof(model), "AMD Radeon %s", amdgpu::asic_pci_name_rev(byPci, device, pciRev));
 		// Publish as NUL-terminated OSData (macOS PCI GPU convention; Geekbench calls CFDataGetBytePtr).
 		if (OSData *modelData = OSData::withBytes(model, static_cast<unsigned int>(strlen(model) + 1))) {
 			pciDevice->setProperty("model", modelData);
 			modelData->release();
 		}
 	}
-	RDNA4LOG("asic: %s (%s, 0x%04x), GC %u.%u.%u, MP0 %u.%u.%u, firmware %s", a->family, amdgpu::asic_pci_name(a, device),
-	       device, a->gcMajor, a->gcMinor, a->gcRev, a->mp0Major, a->mp0Minor, a->mp0Rev,
+	RDNA4LOG("asic: %s (%s, 0x%04x rev 0x%02x), GC %u.%u.%u, MP0 %u.%u.%u, firmware %s",
+	       a->family, amdgpu::asic_pci_name_rev(a, device, pciRev),
+	       device, pciRev, a->gcMajor, a->gcMinor, a->gcRev, a->mp0Major, a->mp0Minor, a->mp0Rev,
 	       amdgpu::fw_chip_complete(a) ? "embedded" : "NOT embedded");
 	setProperty("ASIC,Family", a->family);
+	setProperty("PCI,RevisionID", static_cast<uint64_t>(pciRev), 8);
 	setProperty("ASIC,FirmwareEmbedded", amdgpu::fw_chip_complete(a));
 
 	amdgpu::GcGeometry g;

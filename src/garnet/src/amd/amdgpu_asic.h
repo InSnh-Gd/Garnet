@@ -65,6 +65,11 @@ const AsicInfo *asic_from_pci(uint16_t vendor, uint16_t device);
 const AsicInfo *asic_from_gc(uint8_t major, uint8_t minor, uint8_t rev);
 const AsicInfo *asic_by_id(AsicId id);
 const char     *asic_pci_name(const AsicInfo *a, uint16_t device);   // "RX 9060 XT", or the family name
+// Revision-aware marketing name (libdrm amdgpu.ids: 7550 C0=RX 9070 XT, C2=RX 9070 GRE, C3=RX 9070;
+// 7551 C0=AI PRO R9700, C1=AI PRO R9700S, C8=AI PRO R9600D; 7590 C0=RX 9060 XT, C1=RX 9060 XT LP, C7=RX 9060).
+const char     *asic_pci_name_rev(const AsicInfo *a, uint16_t device, uint8_t pciRev);
+// Linux amdgpu_ucode.c kicker check: Navi 48 0x7551 rev 0xC8 (R9600D) requires *_kicker.bin firmware.
+bool            asic_is_kicker(uint16_t device, uint8_t pciRev);
 
 // The chip this boot runs on. Selected once in GarnetDriver::probe/start (single-threaded),
 // read by fw_get() and the IP modules. Explicit: nullptr until selected (or cleared with
