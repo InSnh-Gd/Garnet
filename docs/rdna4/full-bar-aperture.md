@@ -1,6 +1,6 @@
 # RDNA4 Full PCIe BAR0 Aperture & VRAM Ownership
 
-This document specifies the pre-PCI-configuration BAR0 compatibility layer (`GarnetPCIBarCompat.kext`), the single-owner VRAM and aperture boundaries across the Garnet kexts, and the physical verification checklist for RX 9060 XT 8 GB cards.
+This document describes BAR0 preservation in `GarnetPCIBarCompat.kext`, VRAM ownership, and physical verification for RX 9060 XT 8 GB and RX 9070 series cards.
 
 ---
 
@@ -95,7 +95,7 @@ The detour executes under `mp_rendezvous_no_intrs` with interrupts disabled, per
 8 / 16 GiB (End) ──┴─────────────────────────────────────────────────────────┘
 ```
 
-- **BAR0 aperture (`8 GiB` on 8 GB / `16 GiB` on 16 GB)**: Full PCIe MMIO decode range exposed by `probeBaseAddressRegister` on RX 9060 XT (`0x7590`) / RX 9070 (`0x7550`), or up to `32 GiB` on `0x7551`.
+- **BAR0 aperture**: `GarnetPCIBarCompat` preserves the firmware-sized, power-of-two PCIe range. RX 9070 GRE has 12 GiB of VRAM. With a 16 GiB BAR0, Garnet excludes the unbacked tail from allocation and CPU access.
 - **Validated physical VRAM (~`8112 MiB` on RX 9060 XT 8 GB, ~`16304 MiB` on RX 9060 XT 16 GB)**: Firmware-reported/backed VRAM ceiling within BAR0. Addresses above validated VRAM form an unbacked high tail excluded from host and GPU allocation.
 - **`vramLimit` & protected regions**: `Garnet.kext` reserves early boot console/framebuffer spans, firmware/PSP/SMU/GART regions, and the high-tail reserves (`kVramHiTotalReserve = 768 MiB`: `512 MiB` high tail + `256 MiB` Apple arena carveout), exposing only the verified allocatable span up to `vramLimit`.
 
@@ -122,21 +122,18 @@ Before accepting live 8 GB operation on a physical RX 9060 XT 8 GB card:
 
 ---
 
-## 6. RX 9070 XT / RX 9070 (`1002:7550`, Navi 48) Physical Verification & Diagnostic Checklist
+## 6. RX 9070 series (`1002:7550`) physical verification
 
-> **Current Status**: Experimental `CHIPS=navi48` packaging (`Garnet-<version>-Navi48-macOS26.dmg`) is **code-ready** (cross-built, unit-tested, and packaged offline) and **pending physical hardware verification** — no live `1002:7550` execution is claimed until this checklist completes on real hardware. (`1002:7551` Radeon AI PRO R9700 32GB remains out of scope for Release installer packaging.)
+`Garnet-<version>-RDNA4-macOS26.dmg` includes Navi 48 firmware. Physical acceptance is pending. Turn on **Enable experimental Navi 48 support** in `Garnet.app` or pass `--experimental-navi48` to `garnetctl install`. The installer blocks `1002:7551` (AI PRO R9700).
 
-Before accepting live operation on a physical RX 9070 XT (64 CU / 16GB) or RX 9070 (56 CU / 16GB):
+Run the checklist on RX 9070 XT (`0xC0`, 64 CU, 16 GB), RX 9070 (`0xC3`, 56 CU, 16 GB), and RX 9070 GRE (`0xC2`, 48 CU, 12 GB) as cards become available.
 
-1. **ASIC / IP Discovery & `gc_info` (64 CU vs 56 CU) and `NBIO`**:
-   - Confirm kernel logs identify `Navi48` (`0x7550`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1`) cleanly and inspect `gc_info` harvested geometry (`cu_mask`, SE/SA count `4x2`, RB/TCC `16`/`32` or RX 9070 harvested variant). Confirm `NBIO` (`mmRCC_CONFIG_MEMSIZE`, HDP flush, doorbell aperture) matches live hardware without hanging.
-2. **Hardware `GB_ADDR_CONFIG` Register Triage (Mesa RADV)**:
-   - On `gfx1201`, Mesa RADV expects `0x08200545`-family geometry validation. Record the exact `GB_ADDR_CONFIG` value read from hardware in `Garnet` / RADV logs; if an SKU triggers a `GB_ADDR_CONFIG` mismatch abort, triage initial Vulkan/Metal bring-up with `RADV_DARWIN_ALLOW_ADDRCFG=1` before authoring any SKU-specific table fix.
-3. **`SMU 14.0.3` Driver Interface Version & Telemetry Verification**:
-   - Check `garnettest metrics` (also captured automatically by GUI "Export Diagnostics" / `garnetctl export-diagnostics`) and `ioreg` (`SMU,DriverIfVersion`, `SMU,MetricsLayoutVerified`, `SMU,MetricsValuesPlausible`) and verify whether `SMU 14.0.3` firmware uses the validated metrics layout (`DriverIfVersion` expected match vs `UNVERIFIED` range checks).
-4. **16 GiB ReBAR BAR0 & `garnettest accel bartest 0`**:
-   - In Full-BAR (`--mode full`) boot with `GarnetPCIBarCompat.kext`, verify `PreservedBar0Bytes = 0x400000000` (`16 GiB`) and confirm `garnettest accel bartest 0` passes all targets across low/straddling/high VRAM spans (plus `--mode small` `bartest 1` fallback, or automatic Small-BAR fallback when firmware has not enlarged BAR0).
-5. **DCN 4.01 Display Output, DSC, & S3 Sleep/Wake**:
-   - Test DisplayPort and HDMI scanout, hotplug, high-refresh/DSC modes, 128x128 hardware cursor, and S3 sleep/wake DP DDC/AUX link recovery on physical monitors.
-6. **Emergency Isolation & Kill-Switch Bring-Up Flags**:
-   - If hardware bring-up hits rendering corruption or queue hangs, isolate DCC or async compute first via OpenCore boot-args `garnet-dcc=0` and/or `garnet-async-compute=0` (and keep `garnet=0`, `garnet-aux=0`, `garnet-rebar-compat=0`, `garnet-apps-all=0` available in OpenCore).
+1. Boot `GarnetDriver` and `GarnetAccel`. Confirm GC 12.0.1, PSP and SMU 14.0.3, SDMA 7.0.1, and `native-s1b POSITIVE PASS` with no GCVM or IH faults. Compare the harvested CU count and VRAM size with the board's SKU.
+2. In Full-BAR mode, check `PreservedBar0Bytes` against the firmware aperture and run `garnettest accel bartest 0`. For a 16 GiB BAR0 on RX 9070 GRE, confirm the transfer tests stay inside its 12 GiB of VRAM. Verify Small-BAR recovery with `garnettest accel bartest 1`.
+3. Verify the model name in System Information and `vulkaninfo`. Run the Metal probes and argument-buffer fixtures. Drag a window for 30 seconds and check for GPU faults. Record live `GB_ADDR_CONFIG` if RADV reports a mismatch, particularly on the GRE.
+4. In `garnettest metrics` and `ioreg`, confirm `SMU,DriverIfVersion` is `0x33`, the metrics layout passes validation, and temperatures, clocks, power, and fan readings are plausible. Check the thermal clamp under load.
+5. Check DisplayPort and HDMI, high-refresh DSC, hardware cursor, HPD input switching, and DPMS sleep and wake.
+6. With `garnet-gfxoff=1`, verify `VDD_GFX` drops at idle. After wake, check `CP_RB_WPTR_POLL_CNTL`, MES queue progress, and KGQ hang recovery.
+7. With `garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4`, check the display MALL budget and verify UCLK switching without display underflows or SMU timeouts. The host fixtures use 16 and 12 ATOM channels for 256-bit and 192-bit boards. The display path budgets 64 MiB and 32 MiB respectively because it rounds the channel count down to a power of two.
+
+For rendering corruption or queue hangs, test with `garnet-dcc=0` or `garnet-async-compute=0` to isolate the failure. Use the [Small-BAR recovery steps](#independent-disable--recovery) if the large aperture prevents a clean boot.

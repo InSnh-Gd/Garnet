@@ -13,10 +13,10 @@ Garnet is an open-source macOS GPU and display driver stack for AMD RDNA 4 graph
 | --- | --- | --- | --- | --- |
 | Navi 44 | Radeon RX 9060 XT **16GB** | `1002:7590` | `gfx1200`, `GC 12.0.0`, `MP0 14.0.2`, `SDMA 7.0.0` | Primary physically verified target |
 | Navi 44 | Radeon RX 9060 XT **8GB** | `1002:7590` | `gfx1200`, `GC 12.0.0`, `MP0 14.0.2`, `SDMA 7.0.0` | Code-ready, pending physical hardware verification |
-| Navi 48 | Radeon RX 9070 XT / RX 9070 | `1002:7550` | `gfx1201`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1` | Experimental per-silicon package (`CHIPS=navi48`) code-ready, pending physical hardware verification |
+| Navi 48 | Radeon RX 9070 XT / RX 9070 (16 GB), RX 9070 GRE (12 GB) | `1002:7550` | `gfx1201`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1` | Experimental. Physical testing is pending. |
 | Navi 48 | Radeon AI PRO R9700 (32GB) | `1002:7551` | `gfx1201`, `GC 12.0.1`, `MP0 14.0.3`, `SDMA 7.0.1` | Out of scope for Release installer (32GB BAR/memory validation not covered) |
 
-Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, while shared GPU-family internals use `RDNA4`. `Navi 44` and `Navi 48` appear only where chip hardware, firmware blobs, or PCI IDs differ. `GarnetAccel.kext` matches x86_64 macOS `26.x` kernel collections by layout fingerprint (`25G332` verified baseline), and release `.dmg` packages are split per silicon (`Garnet-<version>-Navi44-macOS26.dmg` for `1002:7590`, and experimental `Garnet-<version>-Navi48-macOS26.dmg` for `1002:7550`).
+Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, while shared GPU-family internals use `RDNA4`. `GarnetAccel.kext` matches x86_64 macOS 26.x kernel collections by layout fingerprint (`25G332` verified baseline). `Garnet-<version>-RDNA4-macOS26.dmg` packages both firmware sets. `Garnet.kext` selects the matching firmware at startup.
 
 ## Release v0.1.2 and v0.2.0 roadmap
 
@@ -35,7 +35,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 - **MetalFX upscaling and frame interpolation**: `MTLFXSpatialScaler` and `MTLFXTemporalScaler` over AMD FidelityFX FSR 3.1 compute passes (with native fallback spatial scaling).
 - **Ray tracing and Blender Cycles**: benchmark-gated `VK_KHR_ray_tracing_pipeline` + SBT routing, default-on curve and motion blur certification, and end-to-end Blender 4.2 LTS Cycles (`CYCLES_METALRT=1`) scene rendering.
 - **Metal 4 core APIs**: `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, unified argument tables, and compiler/archive plumbing over RADV.
-- **Browser packaging and additional hardware**: optional APFS root-snapshot bundle deployment for Safari/Chromium, Chromium `garnet=0` panic investigation, and physical testing on RX 9060 XT 8 GB and Navi 48 (`RX 9070` / `RX 9070 XT`).
+- **Browser packaging and additional hardware**: optional APFS root-snapshot bundle deployment for Safari/Chromium, Chromium `garnet=0` panic investigation, and physical testing on RX 9060 XT 8 GB and the RX 9070 series.
 
 ## Architecture
 
@@ -66,15 +66,15 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 - `GarnetMetal.bundle` (`src/garnet-metal/`) subclasses `MTLIOAccelDevice` over RADV, loads `libgarnetxlate.dylib` to translate Metal AIR to SPIR-V, and provides `GarnetGLDrawable` for OpenGL-on-Metal outside `WindowServer`.
 - `Garnet.app` and `garnetctl` (`src/garnet-app/`): SwiftUI installer, CLI, preflight checker, OpenCore configurator/validator, denylist manager, and diagnostics exporter.
 
-## Installation (RX 9060 XT / Navi 44 & Experimental RX 9070 XT / Navi 48)
+## Installation (RDNA 4)
 
 > [!IMPORTANT]
-> Current releases support **bare-metal x86_64 macOS 26.x** with an **AMD Radeon RX 9060 XT (`1002:7590`, Navi 44)** via `Garnet-<version>-Navi44-macOS26.dmg`. An **experimental** per-silicon package `Garnet-<version>-Navi48-macOS26.dmg` targets **AMD Radeon RX 9070 XT / RX 9070 (`1002:7550`, 16GB, Navi 48)** (`--experimental-navi48` in `garnetctl` or explicit risk acknowledgment toggle in `Garnet.app`) and is **pending physical hardware verification** (see [docs/rdna4/full-bar-aperture.md](docs/rdna4/full-bar-aperture.md)). Virtual machines, Apple Silicon hosts, cross-silicon payload/GPU mismatches, and `1002:7551` (AI PRO R9700) are blocked by preflight. Garnet never mounts your EFI partition automatically. RX 9060 XT **16GB** is physically verified; RX 9060 XT **8GB** and RX 9070 XT / RX 9070 **16GB** are code-ready and pending physical hardware verification.
+> The installer requires bare-metal x86_64 macOS 26.x. The GPU check passes automatically for RX 9060 XT (`1002:7590`). The 16 GB card has passed physical testing and the 8 GB card still needs it. RX 9070 XT, RX 9070 and RX 9070 GRE (`1002:7550`) require experimental opt-in pending [physical testing](docs/rdna4/full-bar-aperture.md). Preflight blocks virtual machines, Apple Silicon, mixed GPU configurations and unsupported GPUs, including `1002:7551` (AI PRO R9700). Mount the EFI partition yourself before configuring OpenCore.
 
 ### Step 1: BIOS and app launch
 
 1. In motherboard BIOS, enable `Above 4G Decoding` and `Re-Size BAR Support`, and disable `CSM`.
-2. Download the matching silicon package (`Garnet-<version>-Navi44-macOS26.dmg` for RX 9060 XT `1002:7590`, or experimental `Garnet-<version>-Navi48-macOS26.dmg` for RX 9070 XT / RX 9070 `1002:7550`) from Releases and copy `Garnet.app` to `/Applications`.
+2. Download `Garnet-<version>-RDNA4-macOS26.dmg` from Releases and copy `Garnet.app` to `/Applications`.
 3. Clear quarantine (or right-click **Open**) and launch `Garnet.app`:
 
    ```sh
@@ -89,7 +89,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 
 ### Step 3: Install and reboot
 
-1. In **Garnet.app -> Install / Uninstall**, wait for `READY` (for Navi 48, also check the experimental risk acknowledgment toggle) and click **Install / Upgrade Driver…** (or run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install`, adding `--experimental-navi48` for Navi 48; enable the Vulkan ICD option or pass `--with-vulkan` if you want RADV Vulkan). Upgrading from `v0.1.0` migrates `app-denylist.txt` to `/Library/Application Support/Garnet/native` and removes legacy runtime directories.
+1. In **Garnet.app -> Install / Uninstall**, wait for `READY` and click **Install / Upgrade Driver…**. On `1002:7550`, turn on **Enable experimental Navi 48 support** first. For CLI installs, run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install` and add `--experimental-navi48` on `1002:7550`. Enable the Vulkan ICD option or pass `--with-vulkan` to install RADV Vulkan. Upgrading from `v0.1.0` migrates `app-denylist.txt` to `/Library/Application Support/Garnet/native` and removes legacy runtime directories.
 2. Reboot.
 
 ### App denylist, uninstall, and recovery
@@ -150,6 +150,8 @@ make -C src/garnet CHIPS=navi48 MKSDK=/path/to/MacKernelSDK all
 
 To build a full matched payload on macOS, follow [BUILDING.md](BUILDING.md) and [tools/rdna4/README.md](tools/rdna4/README.md), then run `tools/rdna4/build-all.sh OUT_DIR`. To build with `AMFIAnchor` trust-anchor signing (eliminating `amfi=0x80`), generate an out-of-repo local CA with `bash tools/rdna4/make-signing-ca.sh ~/garnet-signing-ca` and pass `GARNET_SIGN_CA_DIR=~/garnet-signing-ca` (plus optional `GARNET_AMFIANCHOR_KEXT=/path/to/AMFIAnchor.kext`) to `tools/rdna4/build-all.sh` (requires `rcodesign`); leaving `GARNET_SIGN_CA_DIR` unset preserves default ad-hoc signing (`amfi=0x80`).
 
+For a unified release, fetch firmware with `CHIPS="navi48 navi44"`, then run `RDNA4_RELEASE=1 CHIPS="navi48 navi44" tools/rdna4/build-all.sh OUT_DIR`. Pass the release payload directory to `tools/rdna4/build-release-dmg.sh` to create the DMG. Single-chip builds still accept `CHIPS=navi44` or `CHIPS=navi48`.
+
 ## Documentation
 
 - [BUILDING.md](BUILDING.md): Kext prerequisites, Linux cross-build, firmware handling, and `build-all.sh`
@@ -160,7 +162,7 @@ To build a full matched payload on macOS, follow [BUILDING.md](BUILDING.md) and 
 
 ## Credits and licenses
 
-Garnet code is licensed under the [MIT License](LICENSE). The dynamically loaded translator is built from the external LGPL-3.0-or-later fork; there is no LGPL source in this tree. Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. The git source tree does not redistribute AMD binary firmware blobs; release payloads (`RDNA4_RELEASE=1`) and `.dmg` installers bundle Navi 44 firmware under `LICENSE.amdgpu`.
+Garnet code is licensed under the [MIT License](LICENSE). The dynamically loaded translator is built from the external LGPL-3.0-or-later fork; there is no LGPL source in this tree. Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. Release payloads (`RDNA4_RELEASE=1`) and DMG installers bundle the selected AMD firmware under `LICENSE.amdgpu`. The source tree contains no AMD binary firmware.
 
 Garnet builds on these projects:
 
