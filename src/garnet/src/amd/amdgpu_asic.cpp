@@ -108,6 +108,33 @@ bool asic_is_kicker(uint16_t device, uint8_t pciRev) {
     return device == 0x7551u && pciRev == 0xC8u;
 }
 
+ActiveCuGeometry asic_active_cus(uint16_t device, uint8_t pciRev, uint32_t activeCount,
+                                 const uint32_t (&bitmap)[4][2]) {
+    ActiveCuGeometry result {activeCount, {}};
+    if (activeCount != 0) {
+        for (unsigned se = 0; se < 4; ++se)
+            result.se_masks[se] = bitmap[se][0] | (static_cast<uint64_t>(bitmap[se][1]) << 32);
+        return result;
+    }
+
+    const AsicInfo *chip = asic_from_pci(0x1002, device);
+    if (!chip) return result;
+    const auto &geometry = chip->fallbackGeometry;
+    result.count = geometry.max_shader_engines * geometry.max_sh_per_se * geometry.max_cu_per_sh;
+    if (device == 0x7550) {
+        if (pciRev == 0xC3) result.count = 56;
+        if (pciRev == 0xC2) result.count = 48;
+    }
+    const uint32_t wgpsPerSe = result.count / geometry.max_shader_engines / 2;
+    for (unsigned sa = 0; sa < geometry.max_sh_per_se; ++sa) {
+        const uint32_t wgps = (wgpsPerSe + geometry.max_sh_per_se - 1 - sa) / geometry.max_sh_per_se;
+        const uint64_t mask = (1ull << (2 * wgps)) - 1;
+        for (unsigned se = 0; se < geometry.max_shader_engines; ++se)
+            result.se_masks[se] |= mask << (32 * sa);
+    }
+    return result;
+}
+
 void asic_select(const AsicInfo *a) { g_current = a; }
 
 const AsicInfo *asic_current() { return g_current; }

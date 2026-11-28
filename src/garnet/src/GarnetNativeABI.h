@@ -40,7 +40,7 @@
 /* ---- selectors of the native client (own numbering; type 0 is the legacy GarnetUserClient) ---------------- */
 enum {
     RDNA4N_SEL_HELLO     = 0,   /* in: [0] client ABI (=1) [1] flags (0)          out: [0] kernel ABI [1] kext build [2] max IBs [3] vmid */
-    RDNA4N_SEL_QUERYINFO = 1,   /* struct out: rdna4n_info (192 B) */
+    RDNA4N_SEL_QUERYINFO = 1,   /* struct out: rdna4n_info (192 B), optional chip-info scalars */
     RDNA4N_SEL_READREGS  = 2,   /* in: [0] ABSOLUTE dword offset (RREG32) [1] count 1..16 [2] instance (0xFFFFFFFF)   struct out: uint32_t[count] */
     RDNA4N_SEL_BOCREATE  = 3,   /* struct in: rdna4n_gem_create_in (32 B)   out: [0] handle [1] size [2] placed domain [3] placement bits */
     RDNA4N_SEL_BOFREE    = 4,   /* in: [0] handle */
@@ -232,6 +232,12 @@ struct rdna4n_info {                 /* 192 B */
 #define RDNA4N_INFO_READY         (1u << 8)   /* ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1 (not HUNG) */
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)  /* ABI 1.14: primary display pipe armed (isHeadless == NO) */
 #define RDNA4N_INFO_KILL_SWITCH   (1u << 10)  /* ABI 1.14: kernel kill switch active (synced with /private/tmp/garnet-off) */
+#define RDNA4N_CAP_CHIP_INFO      (1u << 11)
+/* With RDNA4N_CAP_CHIP_INFO, QueryInfo accepts eight scalar outputs alongside rdna4n_info:
+ * PCI device ID, PCI revision, active CU count, physical VRAM bytes, and four SE masks.
+ * Each SE word holds SA0 in bits 0..31 and SA1 in bits 32..63. Masks are estimated if harvest data is unavailable.
+ */
+#define RDNA4N_CHIP_INFO_WORDS    8u
 /* ABI 1.10 (kext 0.0.640): rdna4n_info.reserved[] words (an older kext leaves them 0, which reads as "no budget reported").
  *   reserved[0],[1] = native write counter (diagnostic)   reserved[2] = ABI minor (1.1)
  *   reserved[3] = RDNA4N_BUDGET_* flags

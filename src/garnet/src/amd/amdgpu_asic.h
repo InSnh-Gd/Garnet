@@ -71,6 +71,13 @@ const char     *asic_pci_name_rev(const AsicInfo *a, uint16_t device, uint8_t pc
 // Linux amdgpu_ucode.c kicker check: Navi 48 0x7551 rev 0xC8 (R9600D) requires *_kicker.bin firmware.
 bool            asic_is_kicker(uint16_t device, uint8_t pciRev);
 
+struct ActiveCuGeometry {
+    uint32_t count;
+    uint64_t se_masks[4];
+};
+ActiveCuGeometry asic_active_cus(uint16_t device, uint8_t pciRev, uint32_t activeCount,
+                                 const uint32_t (&bitmap)[4][2]);
+
 // The chip this boot runs on. Selected once in GarnetDriver::probe/start (single-threaded),
 // read by fw_get() and the IP modules. Explicit: nullptr until selected (or cleared with
 // asic_select(nullptr)); unknown PCI/GC ids never fall back to a default chip.

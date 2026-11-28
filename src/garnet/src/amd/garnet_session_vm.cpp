@@ -507,7 +507,7 @@ IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t flags, uint64
     return rc;
 }
 
-IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
+IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (!sess_hello(ref)) return kIOReturnNotReady;
     Session *s = sess_peek(ref);
     if (s == nullptr) return kIOReturnNotReady;
@@ -516,7 +516,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
     const IPVersion v = c.dev->ip.getVersion(IPBlock::GC);
     const uint64_t em = emitted_now();
     o->abi_version = RDNA4N_ABI_VERSION; o->kext_build = kN1cKextBuild;
-    o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
+    o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO | (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
                (hung_now() ? RDNA4N_INFO_HUNG : 0u) | (native_s1b_state().positivePass ? RDNA4N_INFO_S1B_POSITIVE : 0u) |
                (native_s1b_state().gate == kGateOn ? RDNA4N_INFO_NATIVE_BOOT : 0u) |
                ((garnetmetal_ready() && !hung_now()) ? RDNA4N_INFO_READY : 0u) |
@@ -552,6 +552,14 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {
     o->va_low_first = kVaFirst; o->va_low_last = 0x00007FFFFFFFFFFFull;
     o->va_high_first = 0xFFFF800000000000ull; o->va_high_last = 0xFFFFFFFFFFFFFFFFull;
     o->max_bos = RDNA4N_MAX_BOS; o->fence_slots = RDNA4N_FENCE_SLOTS;
+    if (chipInfo) {
+        const auto cus = asic_active_cus(c.dev->pciDeviceId, c.dev->pciRevId, c.gfx.num_active_cus, c.gfx.active_cu_bitmap);
+        chipInfo[0] = c.dev->pciDeviceId;
+        chipInfo[1] = c.dev->pciRevId;
+        chipInfo[2] = cus.count;
+        chipInfo[3] = c.dev->vramSizeBytes;
+        memcpy(chipInfo + 4, cus.se_masks, sizeof(cus.se_masks));
+    }
     return kIOReturnSuccess;
 }
 

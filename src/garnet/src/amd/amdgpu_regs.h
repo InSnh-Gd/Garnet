@@ -57,6 +57,8 @@ struct DeviceContext {
     //     fallback (amdgpu_asic.h). Filled by GarnetDriver::selectAsic; gfx_gpu_early_init
     //     uses it when valid. ---
     GcGeometry gc {};
+    uint16_t pciDeviceId { 0 };
+    uint8_t pciRevId { 0 };
 
     // --- state flags kept for API compatibility with the reference ---
     bool psoCAlive { false };   // (sic) SOS alive

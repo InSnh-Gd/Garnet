@@ -113,6 +113,22 @@ int main() {
     expect(n44->fallbackGeometry.max_shader_engines == 2 && n48->fallbackGeometry.max_shader_engines == 4, "fallback SE count 2 / 4");
     expect(n44->fallbackGeometry.valid && n48->fallbackGeometry.valid, "both fallback geometries valid");
 
+    const uint32_t harvested[4][2] = {{0x3f, 0xff}, {0xff, 0xfc}, {0xf3, 0xff}, {0xff, 0xcf}};
+    const auto live = asic_active_cus(0x7550, 0xC0, 56, harvested);
+    expect(live.count == 56 && live.se_masks[0] == 0x000000ff0000003full &&
+           live.se_masks[1] == 0x000000fc000000ffull && live.se_masks[3] == 0x000000cf000000ffull,
+           "live harvest overrides the SKU count and preserves SA bit positions");
+    const uint32_t unread[4][2] = {};
+    const auto xt = asic_active_cus(0x7550, 0xC0, 0, unread);
+    const auto rx9070 = asic_active_cus(0x7550, 0xC3, 0, unread);
+    const auto gre = asic_active_cus(0x7550, 0xC2, 0, unread);
+    const auto navi44 = asic_active_cus(0x7590, 0xC0, 0, unread);
+    expect(xt.count == 64 && xt.se_masks[3] == 0x000000ff000000ffull &&
+           rx9070.count == 56 && rx9070.se_masks[3] == 0x0000003f000000ffull &&
+           gre.count == 48 && gre.se_masks[3] == 0x0000003f0000003full &&
+           navi44.count == 32 && navi44.se_masks[1] == 0x000000ff000000ffull && navi44.se_masks[2] == 0,
+           "unavailable harvest uses SKU counts and estimates whole WGPs per SA");
+
     // ---- firmware selection: Navi 48 ----
     asic_select(n48);
     expect(asic_current() == n48 && asic_is_selected(), "select Navi 48");

@@ -177,8 +177,9 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t selector, IOExternal
 		if (!shape(2, 4, 0, 0)) return kIOReturnBadArgument;
 		return amdgpu::n1c_hello(r, si[0], si[1], so);
 	case RDNA4N_SEL_QUERYINFO:
-		if (!shape(0, 0, 0, sizeof(rdna4n_info))) return kIOReturnBadArgument;
-		return amdgpu::n1c_query_info(r, static_cast<rdna4n_info *>(args->structureOutput));
+		if (!shape(0, 0, 0, sizeof(rdna4n_info)) &&
+		    !(so && shape(0, RDNA4N_CHIP_INFO_WORDS, 0, sizeof(rdna4n_info)))) return kIOReturnBadArgument;
+		return amdgpu::n1c_query_info(r, static_cast<rdna4n_info *>(args->structureOutput), soc ? so : nullptr);
 	case RDNA4N_SEL_READREGS: {
 		if (sic != 3 || soc != 0 || sis != 0) return kIOReturnBadArgument;
 		if (si[1] < 1 || si[1] > 16 || sos != (uint32_t)si[1] * 4u || args->structureOutput == nullptr) return kIOReturnBadArgument;

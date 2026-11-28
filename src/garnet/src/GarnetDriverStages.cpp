@@ -118,6 +118,8 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 		       g.max_shader_engines, g.max_sh_per_se, g.max_cu_per_sh, g.max_backends_per_se);
 	}
 	dev.gc = g;
+	dev.pciDeviceId = device;
+	dev.pciRevId = pciRev;
 	setProperty("ASIC,GeometryFromDiscovery", g.fromDiscovery);
 	setProperty("ASIC,ShaderEngines", static_cast<uint64_t>(g.max_shader_engines), 32);
 	setProperty("ASIC,CUs", static_cast<uint64_t>(g.max_shader_engines * g.max_sh_per_se * g.max_cu_per_sh), 32);

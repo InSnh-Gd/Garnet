@@ -402,7 +402,7 @@ static void t8_pins(const std::string &root) {
     expect(eng.find("bool      app;") != std::string::npos, "T8: the session record carries the role");
     expect(g2p.find("sess_wipe_keep_lock") != std::string::npos && fn_body(eng, "IOReturn n1c_open(").find("rdna4native::g2::sess_wipe_keep_lock(s);") != std::string::npos, "T8: every open wipes the record (the APP mark of a previous client cannot survive)");
     // QueryInfo
-    const std::string qi = fn_body(eng, "IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o) {");
+    const std::string qi = fn_body(eng, "IOReturn n1c_query_info(");
     expect(in_order(qi, { "IOLockLock(gCliLock);", "othersHeld = gVramOthers; ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);", "IOLockUnlock(gCliLock);",
                           "rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), s->ws, __atomic_load_n(&s->app, __ATOMIC_ACQUIRE), othersHeld, poolTotal, poolFree, ptHeld), o->reserved);",
                           "o->va_low_first" }), "T8: QueryInfo reports the session's budget from one snapshot under gCliLock (before the VA range)");
