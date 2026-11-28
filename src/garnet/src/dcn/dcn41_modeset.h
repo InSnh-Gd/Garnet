@@ -19,8 +19,9 @@ constexpr uint32_t kSeg1DscClk0DtoParam  = 0x006cu; // DSCCLK0_DTO_PARAM (stride
 constexpr uint32_t kSeg1OtgPixRateDiv    = 0x006fu; // OTG_PIXEL_RATE_DIV (DPDTO0_INT bits [4:1])
 constexpr uint32_t kSeg1Otg0PixRateCntl  = 0x0080u; // OTG0_PIXEL_RATE_CNTL (stride 4)
 constexpr uint32_t kSeg1DpDto0Phase      = 0x0081u; // DP_DTO0_PHASE (stride 4)
-constexpr uint32_t kSeg1DpDto0Modulo     = 0x0082u; // DP_DTO0_MODULO (stride 4)
-constexpr uint32_t kSeg1SymClkAClkEn     = 0x00a0u; // SYMCLKA_CLOCK_ENABLE (stride 1)
+constexpr uint32_t kSeg1DpDto0Modulo         = 0x0082u; // DP_DTO0_MODULO (stride 4)
+constexpr uint32_t kSeg1Otg0PhyPllPixRateCntl = 0x0083u; // OTG0_PHYPLL_PIXEL_RATE_CNTL (stride 4)
+constexpr uint32_t kSeg1SymClkAClkEn         = 0x00a0u; // SYMCLKA_CLOCK_ENABLE (stride 1)
 constexpr uint32_t kSeg1DscClkDtoCtrl    = 0x00a7u; // DSCCLK_DTO_CTRL
 
 // Segment 2 (BASE_IDX 2, default 0x34c0)
@@ -95,7 +96,9 @@ constexpr uint32_t kSeg2Vpg0MemPwr       = 0x206du; // VPG0_VPG_MEM_PWR (LIGHT_S
 constexpr uint32_t kSeg2Dig0FeCntl       = 0x2093u; // DIG0_DIG_FE_CNTL (stride 0x124)
 constexpr uint32_t kSeg2Dig0FeClkCntl    = 0x2094u; // DIG0_DIG_FE_CLK_CNTL
 constexpr uint32_t kSeg2Dig0FeEnCntl     = 0x2095u; // DIG0_DIG_FE_EN_CNTL
+constexpr uint32_t kSeg2Dig0ClockPattern = 0x2098u; // DIG0_DIG_CLOCK_PATTERN
 constexpr uint32_t kSeg2Dig0FifoCtrl0    = 0x209bu; // DIG0_DIG_FIFO_CTRL0
+constexpr uint32_t kSeg2Dig0HdmiControl  = 0x209eu; // DIG0_HDMI_CONTROL
 constexpr uint32_t kSeg2Dig0AfmtCntl     = 0x20bau; // DIG0_AFMT_CNTL (AFMT_AUDIO_CLOCK_EN bit 0)
 constexpr uint32_t kSeg2Dig0BeClkCntl    = 0x20bbu; // DIG0_DIG_BE_CLK_CNTL
 constexpr uint32_t kSeg2Dig0BeCntl       = 0x20bcu; // DIG0_DIG_BE_CNTL
@@ -479,6 +482,8 @@ struct Hw {
 	uint64_t (*nowUs)(void *cookie);
 	void (*delayUs)(void *cookie, uint32_t us);
 	rdna4aux::Io auxIo;
+	// Optional raw 64-byte (16-dword) DMUB inbox1 command submission (used by HDMI TMDS DPMS).
+	bool (*dmubSubmit)(void *cookie, const uint32_t cmdDwords[16]);
 };
 
 struct TimingRegs {

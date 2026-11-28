@@ -167,6 +167,10 @@ static GarnetDriver *retain_driver() {
 	if (fakeDriver) fakeDriver->retain();
 	return fakeDriver;
 }
+static unsigned secondaryDrainCalls = 0u;
+struct GarnetDisplayNub {
+	static void drainSystemTransitions() { ++secondaryDrainCalls; }
+};
 struct FakeOptc {
 	uint32_t value = 0, elapsedUs = 0;
 	unsigned reads = 0, maps = 0;
@@ -552,6 +556,7 @@ static void wakeSleepAcknowledgement() {
 			state.reachedDrain = gBringup.smu.sleepPending && !gBringup.smu.postWake;
 			state.changed.notify_all();
 		};
+		const unsigned secDrainsBefore = secondaryDrainCalls;
 		std::thread sleep([&] {
 			GarnetDriver::sleepWakeCallback(&driver, nullptr,
 			    shutdown ? kIOMessageSystemWillPowerOff : kIOMessageSystemWillSleep, nullptr, &transition, 0);
@@ -560,8 +565,9 @@ static void wakeSleepAcknowledgement() {
 		wake.join();
 		std::printf("%s: reached AUX=%u; AUX read=%u; system ACK=%u\n",
 		            shutdown ? "Shutdown" : "WillSleep", transition.reachedAux, transition.readAux, transition.systemAck);
-		expect(driver.bringup.smu.wakePins == 1 && transition.readAux < transition.systemAck,
-		       "sleep/shutdown ACK follows an already-admitted wake's AUX read");
+		expect(driver.bringup.smu.wakePins == 1 && transition.readAux < transition.systemAck &&
+		       secondaryDrainCalls == secDrainsBefore + 1u,
+		       "sleep/shutdown ACK drains secondary DPMS and follows an already-admitted wake's AUX read");
 		fb.dpmsLock.beforeLock = nullptr;
 		const auto maps = fb.optc.maps;
 		fb.fUclkFloor = AMDGarnetPrimaryFramebuffer::UclkFloor::Unmanaged;

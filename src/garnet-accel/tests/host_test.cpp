@@ -550,7 +550,8 @@ static void a8_framebuffer(const std::string &root) {
       for (const char *t : { "kIOPMPreventSystemSleep", "registerPowerDriver(this, powerStates, 3)", "temporaryPowerClampOn()", "changePowerStateTo(1)", "{ 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }" }) expect(b.find(t) != std::string::npos, (std::string("initForPM (RDNA4FB verbatim): ") + t).c_str()); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::setAttribute(");
       expect(b.find("powerState = (uint32_t)value;") != std::string::npos && b.find("return kIOReturnSuccess;") != std::string::npos && b.find("if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);") != std::string::npos && b.find("if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);") < b.find("powerState = (uint32_t)value;"), "setAttribute(power): only 'powr' is recorded (then success); everything else is super's");
-      expect(b.find("WREG") == std::string::npos && b.find("config") == std::string::npos, "setAttribute(power): no hardware action"); }
+      expect(b.find("fb_effective_power(powerState, connPower)") != std::string::npos && b.find("dops->power((void *)getProvider(), eff)") != std::string::npos, "setAttribute(power): forwards effective power through dops->power");
+      expect(b.find("WREG") == std::string::npos && b.find("config") == std::string::npos, "setAttribute(power): no direct hardware MMIO in aux kext"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::getAttribute("); expect(b.find("fb_attr((uint32_t)attribute)") != std::string::npos && b.find("IOFramebuffer::getAttribute(attribute, value)") != std::string::npos, "getAttribute: 'crsr' from the pure answer, the rest super's"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::getDDCBlock("); expect(b.find("fb_ddc_block(&snap,") != std::string::npos && b.find("blockType == kIODDCBlockTypeEDID") != std::string::npos, "getDDCBlock: the cached EDID, EDID type only"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::setDisplayMode("); expect(b.find("fb_mode_ok((uint32_t)displayMode, (uint32_t)depth)") != std::string::npos && b.find("kIOReturnUnsupported") != std::string::npos, "setDisplayMode: only (1, 0), else Unsupported"); }
@@ -570,7 +571,15 @@ static void a8_framebuffer(const std::string &root) {
       expect(b.find("fb_pixel_info(&snap,") != std::string::npos && b.find("pixelInfo->pixelType = kIORGBDirectPixels;") != std::string::npos && b.find("componentMasks[i] = p.masks[i]") != std::string::npos, "getPixelInformation: from the snapshot, RGB direct, the masks"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::getAttributeForConnection(");
       expect(b.find("fb_connection_attr(&snap, (uint32_t)attribute)") != std::string::npos && b.find("IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value)") != std::string::npos && b.find("kFbRcUnsupported") != std::string::npos, "getAttributeForConnection: the pure answers, super for the rest"); }
-    { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::setAttributeForConnection("); expect(b.find("connPower = (uint32_t)value;") != std::string::npos && b.find("fb_power_attr((uint32_t)attribute)") != std::string::npos, "setAttributeForConnection(power): recorded only"); }
+    { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::setAttributeForConnection(");
+      expect(b.find("connPower = (uint32_t)value;") != std::string::npos && b.find("fb_power_attr((uint32_t)attribute)") != std::string::npos, "setAttributeForConnection(power): records connPower");
+      expect(b.find("fb_effective_power(powerState, connPower)") != std::string::npos && b.find("dops->power((void *)getProvider(), eff)") != std::string::npos, "setAttributeForConnection(power): forwards effective power through dops->power");
+      expect(b.find("WREG") == std::string::npos && b.find("config") == std::string::npos, "setAttributeForConnection(power): no direct hardware MMIO in aux kext"); }
+    expect_u("fb_effective_power(2, 1) -> ON (2)", fb_effective_power(2u, 1u), 2u);
+    expect_u("fb_effective_power(2, 0) -> OFF (0)", fb_effective_power(2u, 0u), 0u);
+    expect_u("fb_effective_power(1, 1) -> OFF (0)", fb_effective_power(1u, 1u), 0u);
+    expect_u("fb_effective_power(0, 1) -> OFF (0)", fb_effective_power(0u, 1u), 0u);
+    expect_u("fb_effective_power(0, 0) -> OFF (0)", fb_effective_power(0u, 0u), 0u);
     { const std::string b = body_of(src, "bool GarnetFramebuffer::hasDDCConnect("); expect(b.find("fb_has_ddc(&snap, (int32_t)connectIndex)") != std::string::npos, "hasDDCConnect: from the snapshot"); }
     // the personality
     expect(plist.find("<key>GarnetFramebuffer</key>") != std::string::npos, "a GarnetFramebuffer personality");

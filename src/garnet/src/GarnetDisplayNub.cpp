@@ -11,17 +11,23 @@
 //
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
+#include "GarnetDriverInternal.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "GarnetDisplayOps.h"
 #include "garnet_version.h"
 #include "amd/native_display_identity.h"   // the canonical retained primary on this GPU
 #include "amd/native_edid_map_pure.h"      // proven connector -> local DDC line / head table
 #include "amd/native_fb_pure.h"
-#include "amd/native_disp.h"          // rdna4disp_pipe_adopted
+#include "amd/native_disp.h"          // rdna4disp_pipe_adopted, rdna4_display_txn
 #include "amd/native_s1c.h"           // n1c_ws_is_open
 #include "amd/amdgpu_log.h"
-#include "dcn/dcn.hpp"         // fbView / fbLive / fbEdid
+#include "dcn/dcn.hpp"         // fbView / fbLive / fbEdid / scanXGpuHeld
+#include "dcn/dcn41_dpms_pure.h"
 #include "dcn/disp2.h"         // RDNA4D2_GATES, RDNA4D2_GT_*
 #include "dcn/dispread.h"      // RDNA4DR_ statuses
+#include "dcn41_allow_ranges.h"
+#include "dcn41_dmub.h"
+#include "dcn41_regs.h"
 
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
@@ -40,17 +46,186 @@ OSDefineMetaClassAndStructors(GarnetDisplayNub, IOService)
 namespace {
 constexpr unsigned   kNubs = 2;        // 0.0.658: slot 0 = display index 1 (the monitor B), slot 1 = display index 2 (the monitor A): slot = index - 1
 IOLock              *gLock;            // created on first use; held across a whole fbpublish (serialises two callers, of either instance)
+IOLock              *gPowerLock;       // serialises op_power hardware DPMS transitions independently of fbpublish
 GarnetDisplayNub    *gNub[kNubs];      // our reference while the nub lives
 volatile uint32_t    gExists[kNubs];   // 1 from the moment the nub is attached; NEVER cleared (no re-publish of that index this boot, even if the object is freed)
 volatile uint32_t    gHaveSnap[kNubs]; // 1 once gSnap[slot] holds the published snapshot (set BEFORE the nub is registered, never cleared)
 GarnetDispSnap          gSnap[kNubs];     // the IMMUTABLE snapshots: each written once, under gLock, before its registerService
 uint8_t              gPropScratch[128]; // the accepted registry EDID source's block 0: scratch of the verb, used only under gLock
 volatile UInt32      gFb2Latch = 0;    // 0 unread, 1 off, 2 on (boot-arg garnet-fb2)
+volatile UInt32      gDpmsLatch = 0;   // 0 unread, 1 off, 2 on (boot-arg garnet-dpms)
+
+struct SecondaryDpmsSlot {
+	bool dpmsOff { false };
+	rdna4dpms::OutputKind kind { rdna4dpms::OutputKind::Unknown };
+	rdna4aux::ActiveOutput out {};
+	rdna4dpms::HdmiSavedState hdmiSaved {};
+	rdna4dpms::DpSavedState dpSaved {};
+};
+SecondaryDpmsSlot    gDpmsSlot[kNubs];
 
 void ensure_lock() {
 	if (gLock) return;
 	IOLock *l = IOLockAlloc();
 	if (l && !OSCompareAndSwapPtr(nullptr, l, &gLock)) IOLockFree(l);
+}
+
+void ensure_power_lock() {
+	if (gPowerLock) return;
+	IOLock *l = IOLockAlloc();
+	if (l && !OSCompareAndSwapPtr(nullptr, l, &gPowerLock)) IOLockFree(l);
+}
+
+// boot-arg garnet-dpms (default ON unless explicitly set to 0), read and latched ONCE.
+bool dpms_latched_on() {
+	UInt32 l = gDpmsLatch;
+	if (l == 0u) {
+		uint32_t v = 1u;
+		const bool present = PE_parse_boot_argn("garnet-dpms", &v, sizeof(v));
+		const bool on = rdna4dpms::boot_arg_enabled(present, v);
+		OSCompareAndSwap(0u, on ? 2u : 1u, &gDpmsLatch);
+		l = gDpmsLatch;
+		if (l != 2u) FBLOG("secondary DPMS disabled by boot-arg garnet-dpms=0");
+	}
+	return l == 2u;
+}
+
+bool sec_abs_allowed(uint32_t absDw) {
+	for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i)
+		if (absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi) return false;
+	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i)
+		if (absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi) return false;
+	for (uint32_t i = 0u; i < DCN41_ALLOW_RANGE_COUNT; ++i)
+		if (absDw >= dcn41_allow_ranges[i].abs_lo && absDw <= dcn41_allow_ranges[i].abs_hi) return true;
+	return false;
+}
+
+struct SecMmioCtx {
+	volatile uint32_t *rmmio { nullptr };
+	size_t rmmioDwords { 0u };
+	uint32_t seg1Base { 0x00c0u };
+	uint32_t seg2Base { rdna4aux::kDefaultDmuSeg2Base };
+	rdna4aux::ActiveOutput out {};
+	uint32_t pixelClockKhz { 0u };
+};
+
+uint32_t sec_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
+	const auto *c = static_cast<const SecMmioCtx *>(cookie);
+	if (!c || !c->rmmio || rdna4modeset::is_read_hazard_seg(segIdx, off)) return 0xffffffffu;
+	const uint32_t base = (segIdx == 1u) ? c->seg1Base : c->seg2Base;
+	const uint64_t dw = static_cast<uint64_t>(base) + off;
+	return (dw < c->rmmioDwords) ? c->rmmio[dw] : 0xffffffffu;
+}
+
+bool sec_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
+	const auto *c = static_cast<const SecMmioCtx *>(cookie);
+	if (!c || !c->rmmio || rdna4modeset::is_read_hazard_seg(segIdx, off)) return false;
+	const uint32_t base = (segIdx == 1u) ? c->seg1Base : c->seg2Base;
+	const uint32_t absDw = base + off;
+	if (absDw >= c->rmmioDwords || !sec_abs_allowed(absDw)) return false;
+	c->rmmio[absDw] = val;
+	return true;
+}
+
+uint32_t sec_rd_seg2(void *cookie, uint32_t seg2Off) { return sec_rd_seg(cookie, 2u, seg2Off); }
+bool sec_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) { return sec_wr_seg(cookie, 2u, seg2Off, val); }
+
+uint64_t sec_now_us(void *) {
+	uint64_t t = 0u, ns = 0u;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns / 1000ULL;
+}
+
+void sec_delay_us(void *, uint32_t us) {
+	if (us >= 2000u) IOSleep(us / 1000u);
+	else IODelay(us);
+}
+
+void sec_sleep_ms(void *, uint32_t ms) { IOSleep(ms); }
+
+bool sec_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
+	const auto *c = static_cast<const SecMmioCtx *>(cookie);
+	if (!c || !c->rmmio || !cmdDwords) return false;
+	const uint32_t rCntl   = c->seg2Base + DCN41_DMCUB_CNTL;
+	const uint32_t rCntl2  = c->seg2Base + DCN41_DMCUB_CNTL2;
+	const uint32_t rScr0   = c->seg2Base + DCN41_DMCUB_SCRATCH0;
+	const uint32_t rIbBase = c->seg2Base + DCN41_DMCUB_INBOX1_BASE_ADDRESS;
+	const uint32_t rIbSize = c->seg2Base + DCN41_DMCUB_INBOX1_SIZE;
+	const uint32_t rIbWptr = c->seg2Base + DCN41_DMCUB_INBOX1_WPTR;
+	const uint32_t rIbRptr = c->seg2Base + DCN41_DMCUB_INBOX1_RPTR;
+	const uint32_t rCw4Off = c->seg2Base + DCN41_DMCUB_REGION3_CW4_OFFSET;
+	const uint32_t rCw4Hi  = c->seg2Base + DCN41_DMCUB_REGION3_CW4_OFFSET_HIGH;
+	const uint32_t rCw4Bas = c->seg2Base + DCN41_DMCUB_REGION3_CW4_BASE_ADDRESS;
+	const uint32_t rCw4Top = c->seg2Base + DCN41_DMCUB_REGION3_CW4_TOP_ADDRESS;
+	const uint32_t rR4Off  = c->seg2Base + DCN41_DMCUB_REGION4_OFFSET;
+	const uint32_t rR4Hi   = c->seg2Base + DCN41_DMCUB_REGION4_OFFSET_HIGH;
+	const uint32_t rR4Top  = c->seg2Base + DCN41_DMCUB_REGION4_TOP_ADDRESS;
+	const uint32_t rFbBase = c->seg2Base + DCN41_DCN_VM_FB_LOCATION_BASE;
+	if (rFbBase >= c->rmmioDwords) return false;
+
+	const uint32_t cntl   = c->rmmio[rCntl];
+	const uint32_t cntl2  = c->rmmio[rCntl2];
+	const uint32_t scr0   = c->rmmio[rScr0];
+	const uint32_t ibBase = c->rmmio[rIbBase];
+	const uint32_t ibSize = c->rmmio[rIbSize];
+	const uint32_t wptr   = c->rmmio[rIbWptr];
+	const uint32_t rptr   = c->rmmio[rIbRptr];
+
+	if ((cntl & DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK) == 0u) return false;
+	if ((cntl2 & DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK) != 0u) return false;
+	if ((scr0 & DCN41_DMUB_BOOT_MAILBOX_RDY) == 0u) return false;
+	if (ibSize < DCN41_DMUB_CMD_SIZE || (ibSize % DCN41_DMUB_CMD_SIZE) != 0u || ibSize > 0x10000u) return false;
+	if (rptr != wptr || wptr >= ibSize || (wptr % DCN41_DMUB_CMD_SIZE) != 0u) return false;
+
+	uint64_t ringMc = 0ULL;
+	const uint32_t cw4Top = c->rmmio[rCw4Top];
+	const uint32_t cw4Base = c->rmmio[rCw4Bas] & DCN41_DMCUB_REGION3_CW4_BASE_ADDRESS__DMCUB_REGION3_CW4_BASE_ADDRESS_MASK;
+	const uint32_t cw4TopAddr = cw4Top & DCN41_DMCUB_REGION3_CW4_TOP_ADDRESS__DMCUB_REGION3_CW4_TOP_ADDRESS_MASK;
+	const uint32_t inboxM = ibBase & DCN41_DMCUB_REGION3_CW4_BASE_ADDRESS__DMCUB_REGION3_CW4_BASE_ADDRESS_MASK;
+	const uint32_t r4Top = c->rmmio[rR4Top];
+	const uint32_t r4TopAddr = r4Top & DCN41_DMCUB_REGION4_TOP_ADDRESS__DMCUB_REGION4_TOP_ADDRESS_MASK;
+
+	if ((cw4Top & DCN41_DMCUB_REGION3_CW4_TOP_ADDRESS__DMCUB_REGION3_CW4_ENABLE_MASK) != 0u &&
+	    ibBase != DCN41_DMUB_REGION4_INBOX1_BASE && inboxM >= cw4Base &&
+	    static_cast<uint64_t>(inboxM) + ibSize - 1ULL <= cw4TopAddr) {
+		const uint64_t cw4Mc = (static_cast<uint64_t>(c->rmmio[rCw4Hi] & 0xffffu) << 32) | c->rmmio[rCw4Off];
+		ringMc = cw4Mc + (inboxM - cw4Base);
+	} else if (ibBase == DCN41_DMUB_REGION4_INBOX1_BASE &&
+	           (r4Top & DCN41_DMCUB_REGION4_TOP_ADDRESS__DMCUB_REGION4_ENABLE_MASK) != 0u &&
+	           (ibSize - 1u) <= r4TopAddr) {
+		ringMc = (static_cast<uint64_t>(c->rmmio[rR4Hi] & 0xffffu) << 32) | c->rmmio[rR4Off];
+	} else {
+		return false;
+	}
+
+	const uint64_t fbMc = static_cast<uint64_t>(c->rmmio[rFbBase] & DCN41_DCN_VM_FB_LOCATION_BASE__FB_BASE_MASK) << 24;
+	if (ringMc < fbMc) return false;
+	const uint64_t slotVramOff = (ringMc - fbMc) + wptr;
+	if (!rdna4_vram_write_mm(slotVramOff, cmdDwords, 16u)) return false;
+
+	const uint32_t nextWptr = (wptr + DCN41_DMUB_CMD_SIZE) % ibSize;
+	if (!sec_abs_allowed(rIbWptr)) return false;
+	c->rmmio[rIbWptr] = nextWptr;
+	(void)c->rmmio[rIbWptr];
+
+	for (uint32_t i = 0u; i < 50000u; ++i) {
+		if (c->rmmio[rIbRptr] == nextWptr) return true;
+		IODelay(10u);
+	}
+	return false;
+}
+
+bool sec_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
+                     uint8_t swing, uint8_t preEmph) {
+	const auto *c = static_cast<const SecMmioCtx *>(cookie);
+	if (!c) return false;
+	rdna4dpms::DmubCmd pkt {};
+	if (!rdna4dpms::build_phy_control_cmd(&pkt, c->out, action, rateCode, lanes,
+	                                      swing, preEmph, c->pixelClockKhz)) {
+		return false;
+	}
+	return sec_dmub_submit(cookie, pkt.dw);
 }
 
 // boot-arg garnet-fb2 == 1, read and latched ONCE (first writer wins; never re-read)
@@ -76,9 +251,195 @@ int op_snapshot(void *nub, GarnetDispSnap *out) {
 	return 0;
 }
 int op_power(void *nub, uint32_t state) {
-	(void)nub;
-	FBLOG("framebuffer power state %u recorded (M5: no hardware action; the monitor B keeps its last image)", state);
-	return 0;
+	if (!nub) return -1;
+	int slot = -1;
+	for (unsigned i = 0; i < kNubs; ++i) {
+		if (nub == (void *)__atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE)) slot = static_cast<int>(i);
+	}
+	if (slot < 0 || __atomic_load_n(&gHaveSnap[slot], __ATOMIC_ACQUIRE) == 0u) return -1;
+
+	const bool dpmsAllowed = dpms_latched_on();
+	const bool wantOn = (state >= 2u);
+	ensure_power_lock();
+	if (!gPowerLock) return -1;
+
+	IOLockLock(gPowerLock);
+	// Re-verify system sleep/shutdown block and nub liveness under gPowerLock so
+	// drainSystemTransitions() / shutdown() strictly bracket all MMIO/DMUB work.
+	if (garnet_primary_fb_transitions_blocked()) {
+		FBLOG("secondary DPMS refused: system display transitions blocked (slot %d)", slot);
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+	if (nub != (void *)__atomic_load_n(&gNub[slot], __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gHaveSnap[slot], __ATOMIC_ACQUIRE) == 0u) {
+		IOLockUnlock(gPowerLock);
+		return -1;
+	}
+
+	const GarnetDispSnap &snap = gSnap[slot];
+	const uint32_t otg = snap.otg;
+	const bool snapOk = (garnetdisp_snap_valid(&snap) == GARNET_DSV_OK);
+	SecondaryDpmsSlot &st = gDpmsSlot[slot];
+
+	// Pure software fast-path (garnet-dpms=0, invalid/primary OTG, or already in target state)
+	// before contending on rdna4_display_txn.
+	const rdna4dpms::SecondaryDpmsPlan prePlan = rdna4dpms::plan_secondary_dpms(
+	    dpmsAllowed, otg, snapOk, /*devOk=*/true, /*held=*/true, /*pinned=*/true,
+	    /*scanXGpuHeld=*/false, wantOn, st.dpmsOff);
+	if (prePlan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+	if (prePlan.action == rdna4dpms::SecondaryDpmsAction::Refuse) {
+		FBLOG("secondary DPMS %s refused (index %u OTG%u): %s",
+		      wantOn ? "ON" : "OFF", snap.index, otg, prePlan.reason);
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+
+	// Acquire the display lease and retain GarnetDriver BEFORE reading any BAR5-backed
+	// plane/scanX state (scanXGpuHeld reads HUBP MMIO when scanX is active, and taking
+	// the lease first eliminates TOCTOU against scanXAcquire/stop).
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) {
+		FBLOG("secondary DPMS %s refused (index %u OTG%u): display lease busy",
+		      wantOn ? "ON" : "OFF", snap.index, otg);
+		IOLockUnlock(gPowerLock);
+		return -1;
+	}
+
+	IOService *svc = garnet_driver_service_retained();
+	GarnetDriver *driver = OSDynamicCast(GarnetDriver, svc);
+	if (!driver) {
+		if (svc) svc->release();
+		IOLockUnlock(gPowerLock);
+		return -1;
+	}
+	const amdgpu::DeviceContext *dc = driver->deviceContext();
+	if (!dc || !dc->rmmio || dc->rmmioSize < 0x40000u) {
+		driver->release();
+		IOLockUnlock(gPowerLock);
+		return -1;
+	}
+
+	rdna4dcn::FbView view {};
+	if (otg >= 1u && otg <= 2u) rdna4dcn::fbView(&view, otg);
+	const bool scanXGpu = (otg >= 1u && otg <= 2u) && (rdna4dcn::scanXGpuHeld(otg) != 0u);
+	const rdna4dpms::SecondaryDpmsPlan plan = rdna4dpms::plan_secondary_dpms(
+	    dpmsAllowed, otg, snapOk, view.devOk, view.held, view.pinned, scanXGpu, wantOn, st.dpmsOff);
+	if (plan.action == rdna4dpms::SecondaryDpmsAction::NoOp) {
+		driver->release();
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+	if (plan.action == rdna4dpms::SecondaryDpmsAction::Refuse) {
+		FBLOG("secondary DPMS %s refused (index %u OTG%u): %s",
+		      wantOn ? "ON" : "OFF", snap.index, otg, plan.reason);
+		driver->release();
+		IOLockUnlock(gPowerLock);
+		return 0;
+	}
+
+	SecMmioCtx ctx {};
+	ctx.rmmio = dc->rmmio;
+	ctx.rmmioDwords = dc->rmmioSize / 4u;
+	IpDiscovery::IpEntry dmu {};
+	if (driver->ipDisc().isValid() && driver->ipDisc().findIp(IpDiscovery::HwDmu, 0, dmu) && dmu.numBases >= 3u) {
+		ctx.seg1Base = dmu.bases[1];
+		ctx.seg2Base = dmu.bases[2];
+	}
+	ctx.pixelClockKhz = static_cast<uint32_t>(snap.pixHz / 1000ULL);
+
+	rdna4modeset::Hw hw {};
+	hw.cookie = &ctx;
+	hw.rdSeg = sec_rd_seg;
+	hw.wrSeg = sec_wr_seg;
+	hw.phyControl = sec_phy_control;
+	hw.dmubSubmit = sec_dmub_submit;
+	hw.nowUs = sec_now_us;
+	hw.delayUs = sec_delay_us;
+	hw.auxIo = rdna4aux::Io { &ctx, sec_rd_seg2, sec_wr_seg2, sec_now_us, sec_delay_us };
+
+	int rc = 0;
+	if (plan.action == rdna4dpms::SecondaryDpmsAction::Off) {
+		const rdna4aux::ActiveOutput out = rdna4aux::detectOutputForOtg(hw.auxIo, otg);
+		if (!out.found || out.otg != otg || out.otg == 0u) {
+			FBLOG("secondary DPMS OFF refused (index %u OTG%u): active output not detected", snap.index, otg);
+		} else {
+			ctx.out = out;
+			const uint32_t otgCtrl = sec_rd_seg(&ctx, 2u, rdna4modeset::kSeg2Otg0Control + otg * rdna4modeset::kSeg2OtgStride);
+			const rdna4dpms::OutputKind kind = rdna4dpms::classify_output(out, otgCtrl, ctx.pixelClockKhz);
+			if (kind == rdna4dpms::OutputKind::HdmiTmds && ctx.pixelClockKhz > 0u) {
+				const rdna4dpms::OffResult off =
+				    rdna4dpms::hdmiTmdsOff(hw, out, ctx.pixelClockKhz, &st.hdmiSaved);
+				if (off.refusedFrl) {
+					FBLOG("secondary DPMS OFF refused (index %u OTG%u): HDMI FRL/HPO unproven", snap.index, otg);
+				} else if (off.streamBlanked || off.phyDisabled) {
+					st.dpmsOff = true;
+					st.kind = kind;
+					st.out = out;
+					FBLOG("secondary HDMI TMDS DPMS OFF (index %u OTG%u DIG%u blank=%u phyOff=%u pclk=%ukHz)",
+					      snap.index, otg, out.dig, off.streamBlanked ? 1u : 0u,
+					      off.phyDisabled ? 1u : 0u, ctx.pixelClockKhz);
+				} else {
+					rc = -1;
+				}
+			} else if (kind == rdna4dpms::OutputKind::Dp) {
+				const rdna4dpms::OffResult off = rdna4dpms::dpStreamOff(hw, out, &st.dpSaved);
+				if (off.streamBlanked || off.phyDisabled) {
+					st.dpmsOff = true;
+					st.kind = kind;
+					st.out = out;
+					FBLOG("secondary DP DPMS OFF (index %u OTG%u DIG%u AUX%u blank=%u d3=%u phyOff=%u)",
+					      snap.index, otg, out.dig, out.aux, off.streamBlanked ? 1u : 0u,
+					      off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+				} else {
+					rc = -1;
+				}
+			} else {
+				FBLOG("secondary DPMS OFF refused (index %u OTG%u): unsupported output kind %u",
+				      snap.index, otg, static_cast<unsigned>(kind));
+			}
+		}
+	} else {
+		if (!st.out.found || st.out.otg != otg || st.out.otg == 0u) {
+			rc = -1;
+		} else {
+			ctx.out = st.out;
+			if (st.kind == rdna4dpms::OutputKind::HdmiTmds) {
+				ctx.pixelClockKhz = st.hdmiSaved.pixelClockKhz;
+				const rdna4dpms::HdmiWakeResult wake = rdna4dpms::hdmiTmdsWake(hw, st.out, st.hdmiSaved);
+				if (wake.ok) {
+					st.dpmsOff = false;
+				} else {
+					rc = -1;
+				}
+				FBLOG("secondary HDMI TMDS DPMS ON (index %u OTG%u DIG%u ok=%u pclk=%u enc=%u phy=%u stream=%u ufFree=%u)",
+				      snap.index, otg, st.out.dig, wake.ok ? 1u : 0u, wake.pixelClockSet ? 1u : 0u,
+				      wake.encoderSetup ? 1u : 0u, wake.phyEnabled ? 1u : 0u,
+				      wake.streamUnblanked ? 1u : 0u, wake.underflowFree ? 1u : 0u);
+			} else if (st.kind == rdna4dpms::OutputKind::Dp) {
+				const rdna4ddcpad::DdcPadHw padHw { &ctx, sec_rd_seg2, sec_wr_seg2, sec_sleep_ms };
+				const rdna4dpms::DpWakeResult wake = rdna4dpms::dpStreamWake(hw, st.out, &padHw, st.dpSaved);
+				if (wake.ok) {
+					st.dpmsOff = false;
+				} else {
+					rc = -1;
+				}
+				FBLOG("secondary DP DPMS ON (index %u OTG%u DIG%u ok=%u d0=%u link=%u stream=%u ufFree=%u)",
+				      snap.index, otg, st.out.dig, wake.ok ? 1u : 0u, wake.sinkD0Written ? 1u : 0u,
+				      wake.linkTrained ? 1u : 0u, wake.streamUnblanked ? 1u : 0u,
+				      wake.underflowFree ? 1u : 0u);
+			} else {
+				rc = -1;
+			}
+		}
+	}
+
+	driver->release();
+	IOLockUnlock(gPowerLock);
+	return rc;
 }
 void op_trace(uint32_t ev, uint64_t a, uint64_t b) {
 	FBLOG("framebuffer trace: event %u a %#llx b %#llx", ev, (unsigned long long)a, (unsigned long long)b);
@@ -364,7 +725,7 @@ uint32_t GarnetDisplayNub::publishVerb(GarnetDriver *owner, uint64_t arg, uint64
 				gSnap[slot] = snap;
 				__atomic_store_n(&gHaveSnap[slot], 1u, __ATOMIC_RELEASE);
 				if (nub->attach(pci)) {
-					gNub[slot] = nub;                                                 // our reference (from alloc) is kept for the rest of the boot
+					__atomic_store_n(&gNub[slot], nub, __ATOMIC_RELEASE);                 // our reference (from alloc) is kept for the rest of the boot
 					__atomic_store_n(&gExists[slot], 1u, __ATOMIC_RELEASE);
 					st = rdna4fb::kOk;
 				} else __atomic_store_n(&gHaveSnap[slot], 0u, __ATOMIC_RELEASE);
@@ -444,14 +805,26 @@ IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {
 
 IOService *GarnetDisplayNub::published() { return gNub[0] ? gNub[0] : gNub[1]; }      // 0.0.658: the first published nub (the monitor B's, else the monitor A's); NOT retained
 
+void GarnetDisplayNub::drainSystemTransitions() {
+	if (!gPowerLock) return;
+	IOLockLock(gPowerLock);
+	IOLockUnlock(gPowerLock);
+}
+
 void GarnetDisplayNub::shutdown() {
-	if (!gLock) return;
+	GarnetDisplayNub *nubs[kNubs] {};
+	if (gLock) {
+		for (unsigned i = 0; i < kNubs; i++) {
+			IOLockLock(gLock);
+			nubs[i] = __atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE);
+			__atomic_store_n(&gNub[i], nullptr, __ATOMIC_RELEASE);
+			IOLockUnlock(gLock);
+		}
+	}
+	// Drain any in-flight op_power() outside gLock before terminating/releasing nubs.
+	drainSystemTransitions();
 	for (unsigned i = 0; i < kNubs; i++) {
-		IOLockLock(gLock);
-		GarnetDisplayNub *nub = gNub[i];
-		gNub[i] = nullptr;
-		IOLockUnlock(gLock);
-		if (nub) { nub->terminate(); nub->release(); FBLOG("display nub (index %u) terminated at kext stop", i + 1u); }
+		if (nubs[i]) { nubs[i]->terminate(); nubs[i]->release(); FBLOG("display nub (index %u) terminated at kext stop", i + 1u); }
 	}
 }
 
@@ -465,6 +838,10 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName, bo
 }
 
 void GarnetDisplayNub::free() {
-	for (unsigned i = 0; i < kNubs; i++) if (gNub[i] == this) gNub[i] = nullptr;      // gExists[i] stays 1: no re-publish of that index this boot, and the interlocks stay on
+	for (unsigned i = 0; i < kNubs; i++) {
+		if (__atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE) == this) {
+			__atomic_store_n(&gNub[i], nullptr, __ATOMIC_RELEASE);      // gExists[i] stays 1: no re-publish of that index this boot, and the interlocks stay on
+		}
+	}
 	super::free();
 }

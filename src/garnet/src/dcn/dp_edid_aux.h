@@ -140,19 +140,13 @@ inline uint32_t auxReg(uint32_t inst, uint32_t reg) {
 	return kAuxBase0 + inst * kAuxStride + reg;
 }
 
-inline ActiveOutput detectActiveOutput(const Io &io) {
+// Detect the active display output bound to a specific lit OTG (0..3) from live DCN4.1 registers.
+inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 	ActiveOutput out {};
-	if (!io.read) return out;
+	if (!io.read || targetOtg >= 4u) return out;
 
-	uint32_t litOtg = 0xffffffffu;
-	for (uint32_t i = 0u; i < 4u; ++i) {
-		const uint32_t v = io.read(io.cookie, kOtgControl0 + i * kOtgStride);
-		if (v != 0xffffffffu && (v & 1u) != 0u) {
-			litOtg = i;
-			break;
-		}
-	}
-	if (litOtg == 0xffffffffu) return out;
+	const uint32_t otgCtrl = io.read(io.cookie, kOtgControl0 + targetOtg * kOtgStride);
+	if (otgCtrl == 0xffffffffu || (otgCtrl & 1u) == 0u) return out;
 
 	uint32_t activeDig = 0xffffffffu;
 	uint32_t activeLink = 0xffffffffu;
@@ -162,7 +156,7 @@ inline ActiveOutput detectActiveOutput(const Io &io) {
 		const uint32_t feEn = io.read(io.cookie, kDigFeEnCntl0 + j * kDigStride);
 		const uint32_t feCntl = io.read(io.cookie, kDigFeCntl0 + j * kDigStride);
 		if (feEn == 0xffffffffu || feCntl == 0xffffffffu) continue;
-		if ((feEn & 1u) == 0u || (feCntl & 7u) != litOtg) continue;
+		if ((feEn & 1u) == 0u || (feCntl & 7u) != targetOtg) continue;
 		const uint32_t map = io.read(io.cookie, kDigStreamMapper0 + j);
 		uint32_t candLinks[2] = { j, j };
 		uint32_t candCount = 1u;
@@ -189,7 +183,7 @@ inline ActiveOutput detectActiveOutput(const Io &io) {
 	if (activeDig == 0xffffffffu) return out;
 
 	out.found = true;
-	out.otg = litOtg;
+	out.otg = targetOtg;
 	out.dig = activeDig;
 	out.link = activeLink;
 	out.digMode = (beClk != 0xffffffffu && (beClk & 0x10u) != 0u) ? (beClk & 7u) : (beCntl & 7u);
@@ -225,6 +219,17 @@ inline ActiveOutput detectActiveOutput(const Io &io) {
 		}
 	}
 	return out;
+}
+
+inline ActiveOutput detectActiveOutput(const Io &io) {
+	if (!io.read) return ActiveOutput {};
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const uint32_t v = io.read(io.cookie, kOtgControl0 + i * kOtgStride);
+		if (v != 0xffffffffu && (v & 1u) != 0u) {
+			return detectOutputForOtg(io, i);
+		}
+	}
+	return ActiveOutput {};
 }
 
 struct Session {
