@@ -511,7 +511,8 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    if (event.device != _device) [NSException raise:NSInvalidArgumentException format:@"Metal 4 event belongs to a different device"];
+    // MTLSharedEvent.device is nil on macOS; reject nil events or explicit foreign devices.
+    if (!event || (event.device && event.device != _device)) [NSException raise:NSInvalidArgumentException format:@"Metal 4 event belongs to a different device"];
     dispatch_async(_work, ^{
         dispatch_async(self->_retirement, ^{
             if (atomic_load(&self->_fault) == VK_SUCCESS) rdna4_event_set_value(event, value);
@@ -520,7 +521,7 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    if (event.device != _device || !rdna4_event_is_shared(event))
+    if (!event || (event.device && event.device != _device) || !rdna4_event_is_shared(event))
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 wait requires a shared event on the same device"];
     dispatch_async(_work, ^{
         if (atomic_load(&self->_fault) == VK_SUCCESS && ![(id<MTLSharedEvent>)event waitUntilSignaledValue:value timeoutMS:60000])

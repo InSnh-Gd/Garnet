@@ -298,6 +298,23 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 }
 @end
 
+// Minimal _MTLCommandQueue subclass implementing -device so _MTLCommandBuffer
+// init succeeds without allocating Vulkan command pools for Metal 4 recordings.
+@interface RDNA4MTL4SuperQueue : _MTLCommandQueue {
+    id<MTLDevice> _mtl4Dev;
+}
+- (instancetype)initWithMetal4Device:(id<MTLDevice>)device;
+@end
+
+@implementation RDNA4MTL4SuperQueue
+- (instancetype)initWithMetal4Device:(id<MTLDevice>)device {
+    if (!(self = [super initWithDevice:device descriptor:[MTLCommandQueueDescriptor new]])) return nil;
+    _mtl4Dev = device;
+    return self;
+}
+- (id<MTLDevice>)device { return _mtl4Dev; }
+@end
+
 @implementation RDNA4CommandBuffer
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)t {
     RDNA4Texture *backing = [t rootResource];
@@ -620,7 +637,9 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     return self;
 }
 - (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command {
-    if (!(self = [super initWithQueue:nil retainedReferences:YES])) return nil;
+    // _MTLCommandBuffer asserts a non-nil queue implementing -device; avoid Vulkan pool overhead.
+    id superQueue = [[RDNA4MTL4SuperQueue alloc] initWithMetal4Device:device];
+    if (!superQueue || !(self = [super initWithQueue:superQueue retainedReferences:YES])) return nil;
     pthread_mutex_init(&_smu, NULL);
     _cbid = atomic_fetch_add(&rdna4cb_ids, 1) + 1;
     _dslot = -1;

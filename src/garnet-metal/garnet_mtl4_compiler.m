@@ -167,7 +167,7 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.computeFunctionDescriptor, _device, error);
     if (!function) return nil;
     MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
-    legacy.label = descriptor.label;
+    if (descriptor.label) legacy.label = descriptor.label;
     legacy.computeFunction = function;
     legacy.threadGroupSizeIsMultipleOfThreadExecutionWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
     legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
@@ -197,7 +197,7 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
             legacy.fragmentFunction = rdna4_mtl4_function(render.fragmentFunctionDescriptor, _device, error);
             if (!legacy.fragmentFunction) return nil;
         }
-        legacy.label = render.label;
+        if (render.label) legacy.label = render.label;
         legacy.vertexDescriptor = render.vertexDescriptor;
         legacy.rasterSampleCount = render.rasterSampleCount;
         legacy.alphaToCoverageEnabled = render.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
@@ -226,7 +226,7 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
             legacy.fragmentFunction = rdna4_mtl4_function(mesh.fragmentFunctionDescriptor, _device, error);
             if (!legacy.fragmentFunction) return nil;
         }
-        legacy.label = mesh.label;
+        if (mesh.label) legacy.label = mesh.label;
         legacy.maxTotalThreadsPerObjectThreadgroup = mesh.maxTotalThreadsPerObjectThreadgroup;
         legacy.maxTotalThreadsPerMeshThreadgroup = mesh.maxTotalThreadsPerMeshThreadgroup;
         legacy.requiredThreadsPerObjectThreadgroup = mesh.requiredThreadsPerObjectThreadgroup;
