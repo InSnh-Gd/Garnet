@@ -43,7 +43,7 @@ if [ "$1" = --label-self-check ]; then
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
     done
     for label in OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
-        OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_SPVCACHE \
+        OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
         OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST; do
         record_input "$label" "$work/fixture"
@@ -224,6 +224,9 @@ if dep_read_rev "$GARNET_XLATE_LIB.garnet-rev" metal2vulkan; then
 fi
 record_input GARNET_RADV_LIB "$GARNET_RADV_LIB"
 record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+if [ -n "${GARNET_VT_LIB:-}" ]; then
+    record_input GARNET_VT_LIB "$GARNET_VT_LIB"
+fi
 export GARNET_RADV_LIB GARNET_XLATE_LIB RDNA4_VK_INC GARNET_KC_WORK
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
@@ -366,6 +369,16 @@ bundle_spv_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type 
 bundle_meta_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
 [ "$bundle_spv_count" -eq "$metal_spv_count" ] && [ "$bundle_meta_count" -eq "$metal_meta_count" ] || \
     fail 'Bundled Metal shader cache does not match its source asset set'
+video_bridge="$bundle/Contents/MacOS/libgarnetvt.dylib"
+if [ -n "${GARNET_VT_LIB:-}" ]; then
+    require_file 'Bundled VideoToolbox bridge' "$video_bridge"
+    [ ! -L "$video_bridge" ] || fail 'Bundled VideoToolbox bridge is a symlink'
+    install -m 755 "$GARNET_VT_LIB" "$work/libgarnetvt.dylib"
+    codesign --force --sign - "$work/libgarnetvt.dylib"
+    cmp -s "$work/libgarnetvt.dylib" "$video_bridge" || fail 'Bundled VideoToolbox bridge differs from GARNET_VT_LIB'
+elif [ -e "$video_bridge" ] || [ -L "$video_bridge" ]; then
+    fail 'Bundled VideoToolbox bridge requires GARNET_VT_LIB'
+fi
 record_input OUTPUT_GARNET_EXECUTABLE "$payload/Garnet.kext/Contents/MacOS/$(plist_value "$payload/Garnet.kext/Contents/Info.plist" CFBundleExecutable)"
 record_input OUTPUT_GARNET_INFO_PLIST "$payload/Garnet.kext/Contents/Info.plist"
 record_input OUTPUT_GARNETACCEL_EXECUTABLE "$accel_kext/Contents/MacOS/$(plist_value "$accel_kext/Contents/Info.plist" CFBundleExecutable)"
@@ -423,6 +436,9 @@ if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
 fi
 codesign --verify --deep --strict "$bundle"
+if [ -n "${GARNET_VT_LIB:-}" ]; then
+    record_input OUTPUT_METAL_VT "$video_bridge"
+fi
 
 check_legacy() {
     # Materialize strings so grep cannot hide a strings failure or cause SIGPIPE.

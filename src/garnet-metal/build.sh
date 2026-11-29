@@ -35,10 +35,19 @@ if [ -n "${GARNET_MESA_SRC:-}" ] && [ -z "${RDNA4_VK_INC:-}" ]; then
   RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
 fi
 VKINC="${RDNA4_VK_INC:--I/opt/homebrew/include}"
+VT="${GARNET_VT_LIB:-}"
+if [ -n "$VT" ]; then
+  [ -f "$VT" ] && [ ! -L "$VT" ] && [ "$(lipo -archs "$VT")" = x86_64 ] || dep_fail 'GARNET_VT_LIB must name a thin x86_64 library'
+  otool -hv "$VT" | awk '$5 == "DYLIB" { found = 1 } END { exit !found }' || dep_fail 'GARNET_VT_LIB must be a Mach-O dylib'
+  nm -gUj "$VT" | awk '$0 == "_garnet_vt_attach_metal_v2" { found = 1 } END { exit !found }' || dep_fail 'GARNET_VT_LIB has an incompatible bridge ABI'
+fi
 rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$B/sanity"
 cp "$D/Info.plist" "$APP/Contents/Info.plist"
 cp "$RADV" "$APP/Contents/Resources/libvulkan_radeon.dylib"
 cp "$XL" "$APP/Contents/Resources/libgarnetxlate.dylib"
+if [ -n "$VT" ]; then
+  install -m 755 "$VT" "$APP/Contents/MacOS/libgarnetvt.dylib"
+fi
 mkdir -p "$APP/Contents/Resources/spvcache"
 cache_files=("$D"/spvcache/*.spv(N) "$D"/spvcache/*.meta.json(N))
 for f in "${cache_files[@]}"; do cat "$f" > "$APP/Contents/Resources/spvcache/${f:t}"; done
@@ -139,6 +148,9 @@ compile_modular x86_64 "$W/obj-x86_64" "$APP/Contents/MacOS/GarnetMetal" "-mmaco
 xattr -cr "$APP"
 codesign --force --sign - "$APP/Contents/Resources/libvulkan_radeon.dylib"
 codesign --force --sign - "$APP/Contents/Resources/libgarnetxlate.dylib"
+if [ -n "$VT" ]; then
+  codesign --force --sign - "$APP/Contents/MacOS/libgarnetvt.dylib"
+fi
 codesign --force --sign - "$APP"
 # arm64 build of the same source: compile/link sanity only (there is no Rosetta here to load x86_64); never install it.
 compile_modular arm64 "$W/obj-arm64" "$B/sanity/GarnetMetal-arm64.NOT-SHIPPED" ""

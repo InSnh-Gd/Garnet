@@ -19,39 +19,63 @@ done
 
 sign_one() {
     local item=$1
-    local parent base tmp
+    local parent base tmp signed
     parent=$(dirname "$item")
     base=$(basename "$item")
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/garnet-sign.XXXXXXXX")
     trap 'rm -rf "$tmp"' RETURN
+    signed="$tmp/$base"
     "$RCODESIGN" sign -C /dev/null --timestamp-url none \
         --pem-file "$ca_dir/leaf.key.pem" \
         --pem-file "$ca_dir/leaf.cert.pem" \
         --pem-file "$ca_dir/intermediate.cert.pem" \
         --pem-file "$ca_dir/root.cert.pem" \
-        "$item" "$tmp/$base"
-    if [ -d "$tmp/$base" ]; then
+        "$item" "$signed"
+    if [ -d "$item" ]; then
+        [ -s "$signed/Contents/_CodeSignature/CodeResources" ] || fail "Missing bundle seal: $item"
         if command -v codesign >/dev/null 2>&1; then
-            codesign --verify --deep --strict "$tmp/$base" >/dev/null || fail "codesign verify failed: $item"
+            codesign --verify --deep --strict "$signed" >/dev/null || fail "codesign verify failed: $item"
         fi
-        for bin in "$tmp/$base"/Contents/MacOS/*; do
-            [ -f "$bin" ] || continue
+        local bin dylib sealed_dylib executable_found=0
+        for bin in "$signed"/Contents/MacOS/*; do
+            [ -f "$bin" ] && [ "$bin" != "$signed/Contents/MacOS/libgarnetvt.dylib" ] || continue
             "$RCODESIGN" verify "$bin" >/dev/null || fail "rcodesign verify failed: $bin"
+            [[ "$bin" == *.dylib ]] || executable_found=1
         done
+        [ "$executable_found" = 1 ] || fail "Missing signed bundle executable: $item"
+        while IFS= read -r -d '' dylib; do
+            sealed_dylib="$signed/${dylib#"$item/"}"
+            [ -f "$sealed_dylib" ] && [ ! -L "$sealed_dylib" ] || fail "Missing signed dylib: $dylib"
+            "$RCODESIGN" verify "$sealed_dylib" >/dev/null || fail "rcodesign verify failed: $dylib"
+        done < <(bundle_dylibs "$item")
     else
-        "$RCODESIGN" verify "$tmp/$base" >/dev/null || fail "rcodesign verify failed: $item"
+        "$RCODESIGN" verify "$signed" >/dev/null || fail "rcodesign verify failed: $item"
     fi
     rm -rf "$item"
-    mv "$tmp/$base" "$parent/$base"
+    mv "$signed" "$parent/$base"
+}
+
+bundle_dylibs() {
+    local bundle=$1
+    local video_bridge="$bundle/Contents/MacOS/libgarnetvt.dylib"
+    if [ -f "$video_bridge" ]; then
+        printf '%s\0' "$video_bridge"
+    fi
+    if [ -d "$bundle/Contents/Resources" ]; then
+        find "$bundle/Contents/Resources" -maxdepth 2 -type f -name '*.dylib' -print0
+    fi
 }
 
 if [ -d "$target" ]; then
-    # Sign inner dylibs first so outer bundle CodeResources seals stay valid.
-    if [ -d "$target/Contents/Resources" ]; then
-        while IFS= read -r -d '' dylib; do
-            sign_one "$dylib"
-        done < <(find "$target/Contents/Resources" -maxdepth 2 -type f -name '*.dylib' -print0)
+    [ ! -L "$target/Contents" ] && [ ! -L "$target/Contents/MacOS" ] && [ ! -L "$target/Contents/Resources" ] \
+        || fail 'Bundle signing directories must not be symlinks'
+    video_bridge="$target/Contents/MacOS/libgarnetvt.dylib"
+    if [ -e "$video_bridge" ] || [ -L "$video_bridge" ]; then
+        [ -f "$video_bridge" ] && [ ! -L "$video_bridge" ] || fail 'VideoToolbox bridge must be a regular file'
     fi
+    while IFS= read -r -d '' dylib; do
+        sign_one "$dylib"
+    done < <(bundle_dylibs "$target")
     sign_one "$target"
 else
     sign_one "$target"

@@ -65,7 +65,7 @@ def parse_kv(text: str) -> dict:
 
 class BuildIdentityTests(unittest.TestCase):
     def setUp(self):
-        scratch_root = REPO / "temp" / "scratch"
+        scratch_root = pathlib.Path(os.environ["TMPDIR"]) if "TMPDIR" in os.environ else REPO / "temp" / "scratch"
         scratch_root.mkdir(parents=True, exist_ok=True)
         self._tmpdir = tempfile.TemporaryDirectory(
             prefix="build-identity-test.",
@@ -449,6 +449,66 @@ class BuildIdentityTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("build-all label self-check passed", res.stdout)
+
+    def test_anchor_signs_video_library_before_sealing_bundle(self):
+        bundle = self.root / "Candidate.bundle"
+        bridge = bundle / "Contents/MacOS/libgarnetvt.dylib"
+        bridge.parent.mkdir(parents=True)
+        bridge.write_bytes(b"candidate")
+        (bridge.parent / "GarnetMetal").write_bytes(b"candidate main")
+        radv = bundle / "Contents/Resources/lib/libvulkan_radeon.dylib"
+        radv.parent.mkdir(parents=True)
+        radv.write_bytes(b"candidate RADV")
+        for name in ("leaf.key.pem", "leaf.cert.pem", "intermediate.cert.pem", "root.cert.pem"):
+            (self.root / name).touch()
+        signer = self.root / "signer"
+        signer.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            'if [[ $1 == sign ]]; then\n'
+            '    source=${@: -2:1}\n'
+            '    if [[ -d $source ]]; then\n'
+            '        [[ $(cat "$source/Contents/MacOS/libgarnetvt.dylib") == signed ]]\n'
+            '        [[ $(cat "$source/Contents/Resources/lib/libvulkan_radeon.dylib") == signed ]]\n'
+            '        cp -R "$source" "${@: -1}"\n'
+            '        mkdir -p "${@: -1}/Contents/_CodeSignature"\n'
+            '        printf seal > "${@: -1}/Contents/_CodeSignature/CodeResources"\n'
+            '        printf signed > "${@: -1}/Contents/MacOS/GarnetMetal"\n'
+            '        if [[ -n ${CORRUPT_NESTED_DYLIB:-} ]]; then\n'
+            '            printf broken > "${@: -1}/Contents/$CORRUPT_NESTED_DYLIB"\n'
+            '        fi\n'
+            '    else\n'
+            '        printf signed > "${@: -1}"\n'
+            '    fi\n'
+            'else\n'
+            '    [[ $1 == verify && -f $2 && $(cat "$2") == signed ]]\n'
+            'fi\n'
+        )
+        signer.chmod(0o755)
+        command = ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(bundle)]
+        env = {**os.environ, "RCODESIGN": str(signer), "TMPDIR": str(self.root)}
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(bridge.read_bytes(), b"signed")
+        self.assertEqual(radv.read_bytes(), b"signed")
+        self.assertEqual((bridge.parent / "GarnetMetal").read_bytes(), b"signed")
+
+        for dylib in (bridge, radv):
+            with self.subTest(dylib=dylib.name):
+                corrupt_env = {**env, "CORRUPT_NESTED_DYLIB": str(dylib.relative_to(bundle / "Contents"))}
+                result = subprocess.run(command, env=corrupt_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(dylib.read_bytes(), b"signed")
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_bridge = outside / bridge.name
+        outside_bridge.write_bytes(b"candidate")
+        shutil.rmtree(bridge.parent)
+        bridge.parent.symlink_to(outside, target_is_directory=True)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outside_bridge.read_bytes(), b"candidate")
 
     def _write_sha256sums(self, payload: pathlib.Path):
         lines = []
