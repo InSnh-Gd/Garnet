@@ -49,6 +49,34 @@ int main(int argc, char **argv) {
     CHECK("G1: WindowServer is class WS even with RDNA4M_ALLOW", rdna4g_class(1, 0) == RDNA4G_CLASS_WS && rdna4g_class(1, 1) == RDNA4G_CLASS_WS);
     CHECK("G1: a root tool with RDNA4M_ALLOW=1 is ROOT", rdna4g_class(0, 1) == RDNA4G_CLASS_ROOT);
     CHECK("G1: anything else is OTHER", rdna4g_class(0, 0) == RDNA4G_CLASS_OTHER);
+    CHECK("Vulkan 1.4: desktop and stock Metal do not opt in",
+          rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0 &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == 0 &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0);
+    CHECK("Vulkan 1.4: FSR selection, provider fallback and Apple frame generation opt in",
+          rdna4g_vulkan14_requests(0, "fsr3", NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "fsr4", NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "apple", "fsr3", NULL) == RDNA4G_VK14_FSR3);
+    CHECK("Vulkan 1.4: Metal 4 opts in independently and invalid values stay off",
+          rdna4g_vulkan14_requests(0, NULL, NULL, "1") == RDNA4G_VK14_METAL4 &&
+          rdna4g_vulkan14_requests(0, "fsr3", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "fsr30", "fsr3", "10") == 0);
+    CHECK("Vulkan 1.4: version checks reject an older, unknown, or non-Vulkan API",
+          !rdna4g_vulkan14_version(0, 1, 3) && !rdna4g_vulkan14_version(0, 0, 0) &&
+          !rdna4g_vulkan14_version(1, 1, 4) && rdna4g_vulkan14_version(0, 1, 4) &&
+          rdna4g_vulkan14_version(0, 1, 5) && rdna4g_vulkan14_version(0, 2, 0));
+    CHECK("Vulkan 1.4: FSR picks a supported full wave for the 64-thread search pass",
+          rdna4g_fsr3_search_wave(16, 32, 2, 1, 1, 1) == 32 &&
+          rdna4g_fsr3_search_wave(32, 64, 2, 1, 1, 1) == 32 &&
+          rdna4g_fsr3_search_wave(32, 64, 1, 1, 1, 1) == 64 &&
+          rdna4g_fsr3_search_wave(64, 64, 1, 1, 1, 1) == 64);
+    CHECK("Vulkan 1.4: numeric wave support alone cannot enable FSR search",
+          !rdna4g_fsr3_search_wave(8, 16, 8, 1, 1, 1) &&
+          !rdna4g_fsr3_search_wave(32, 32, 1, 1, 1, 1) &&
+          !rdna4g_fsr3_search_wave(64, 32, 1, 1, 1, 1) &&
+          !rdna4g_fsr3_search_wave(32, 64, 2, 0, 1, 1) &&
+          !rdna4g_fsr3_search_wave(32, 64, 2, 1, 0, 1) &&
+          !rdna4g_fsr3_search_wave(32, 64, 2, 1, 1, 0));
     // ---- G2 ----
     CHECK("G2: stat ok -> PRESENT", rdna4g_kill_state(0, 0) == RDNA4G_KILL_PRESENT && rdna4g_kill_state(0, EPERM) == RDNA4G_KILL_PRESENT);
     CHECK("G2: ENOENT / ENOTDIR -> ABSENT", rdna4g_kill_state(-1, ENOENT) == RDNA4G_KILL_ABSENT && rdna4g_kill_state(-1, ENOTDIR) == RDNA4G_KILL_ABSENT);

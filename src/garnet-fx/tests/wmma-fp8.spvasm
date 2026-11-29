@@ -1,0 +1,68 @@
+OpCapability Shader
+OpCapability VulkanMemoryModel
+OpCapability StorageBuffer8BitAccess
+OpCapability Float8CooperativeMatrixEXT
+OpExtension "SPV_KHR_cooperative_matrix"
+OpExtension "SPV_EXT_float8"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main" %input_a %input_b %output %workgroup
+OpExecutionModeId %main LocalSizeId %group_size %one %one
+OpDecorate %group_size SpecId 0
+OpDecorate %array_fp8 ArrayStride 1
+OpDecorate %array_float ArrayStride 4
+OpMemberDecorate %input_block 0 Offset 0
+OpMemberDecorate %output_block 0 Offset 0
+OpDecorate %input_block Block
+OpDecorate %output_block Block
+OpDecorate %input_a DescriptorSet 0
+OpDecorate %input_a Binding 0
+OpDecorate %input_b DescriptorSet 0
+OpDecorate %input_b Binding 1
+OpDecorate %output DescriptorSet 0
+OpDecorate %output Binding 2
+OpDecorate %workgroup BuiltIn WorkgroupId
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%uint3 = OpTypeVector %uint 3
+%fp8 = OpTypeFloat 8 Float8E4M3EXT
+%float = OpTypeFloat 32
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%subgroup = OpConstant %uint 3
+%tile = OpConstant %uint 16
+%elements = OpConstant %uint 256
+%group_size = OpSpecConstant %uint 32
+%zero_float = OpConstant %float 0
+%array_fp8 = OpTypeArray %fp8 %elements
+%array_float = OpTypeRuntimeArray %float
+%input_block = OpTypeStruct %array_fp8
+%output_block = OpTypeStruct %array_float
+%input_ptr = OpTypePointer StorageBuffer %input_block
+%output_ptr = OpTypePointer StorageBuffer %output_block
+%fp8_ptr = OpTypePointer StorageBuffer %fp8
+%float_ptr = OpTypePointer StorageBuffer %float
+%workgroup_ptr = OpTypePointer Input %uint3
+%input_a = OpVariable %input_ptr StorageBuffer
+%input_b = OpVariable %input_ptr StorageBuffer
+%output = OpVariable %output_ptr StorageBuffer
+%workgroup = OpVariable %workgroup_ptr Input
+%matrix_a = OpTypeCooperativeMatrixKHR %fp8 %subgroup %tile %tile %zero
+%matrix_b = OpTypeCooperativeMatrixKHR %fp8 %subgroup %tile %tile %one
+%matrix_c = OpTypeCooperativeMatrixKHR %float %subgroup %tile %tile %two
+%clear = OpConstantComposite %matrix_c %zero_float
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%addr_a = OpAccessChain %fp8_ptr %input_a %zero %zero
+%addr_b = OpAccessChain %fp8_ptr %input_b %zero %zero
+%group = OpLoad %uint3 %workgroup
+%group_x = OpCompositeExtract %uint %group 0
+%base = OpIMul %uint %group_x %elements
+%addr_out = OpAccessChain %float_ptr %output %zero %base
+%value_a = OpCooperativeMatrixLoadKHR %matrix_a %addr_a %zero %tile
+%value_b = OpCooperativeMatrixLoadKHR %matrix_b %addr_b %zero %tile
+%product = OpCooperativeMatrixMulAddKHR %matrix_c %value_a %value_b %clear
+OpCooperativeMatrixStoreKHR %addr_out %product %zero %tile
+OpReturn
+OpFunctionEnd

@@ -1,0 +1,114 @@
+#ifndef GARNET_TENSOR_PURE_H
+#define GARNET_TENSOR_PURE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+enum { RDNA4_TENSOR_MAX_RANK = 16 };
+
+typedef struct {
+    uint64_t byte_strides[RDNA4_TENSOR_MAX_RANK];
+    uint64_t bytes;
+    unsigned alignment;
+} rdna4_tensor_layout;
+
+typedef struct {
+    uint64_t address;
+    uint64_t extents[RDNA4_TENSOR_MAX_RANK];
+    uint64_t byte_strides[RDNA4_TENSOR_MAX_RANK];
+    uint32_t rank, element_bytes;
+} rdna4_tensor_gpu_descriptor;
+
+_Static_assert(sizeof(rdna4_tensor_gpu_descriptor) == 272, "tensor descriptor size");
+_Static_assert(offsetof(rdna4_tensor_gpu_descriptor, byte_strides) == 136, "tensor descriptor strides");
+
+static inline bool rdna4_tensor_ranges_overlap(uint64_t left, uint64_t left_size, uint64_t right, uint64_t right_size) {
+    return left_size && right_size && (left <= right ? right - left < left_size : left - right < right_size);
+}
+
+static inline bool rdna4_tensor_gpu_plan(size_t rank, const int64_t *extents,
+    const rdna4_tensor_layout *layout, uint64_t address, rdna4_tensor_gpu_descriptor *out) {
+    if (rank > RDNA4_TENSOR_MAX_RANK || !address || address % layout->alignment ||
+        layout->bytes - 1 > UINT64_MAX - address) return false;
+    rdna4_tensor_gpu_descriptor descriptor = {.address = address, .rank = (uint32_t)rank,
+        .element_bytes = layout->alignment};
+    for (size_t dimension = 0; dimension < rank; ++dimension) {
+        descriptor.extents[dimension] = (uint64_t)extents[dimension];
+        descriptor.byte_strides[dimension] = layout->byte_strides[dimension];
+    }
+    *out = descriptor;
+    return true;
+}
+
+static inline bool rdna4_tensor_plan(size_t rank, const int64_t *extents, const int64_t *strides,
+                                     unsigned element_bytes, rdna4_tensor_layout *out) {
+    if (rank > RDNA4_TENSOR_MAX_RANK || (element_bytes != 1 && element_bytes != 2 && element_bytes != 4) ||
+        (rank && strides && strides[0] != 1)) return false;
+    rdna4_tensor_layout layout = {.bytes = element_bytes, .alignment = element_bytes};
+    uint64_t next_stride = element_bytes;
+    for (size_t dimension = 0; dimension < rank; ++dimension) {
+        if (extents[dimension] <= 0) return false;
+        uint64_t stride = next_stride;
+        if (strides) {
+            if (strides[dimension] <= 0 || (uint64_t)strides[dimension] > UINT64_MAX / element_bytes) return false;
+            stride = (uint64_t)strides[dimension] * element_bytes;
+            if (stride < next_stride) return false;
+        }
+        const uint64_t steps = (uint64_t)extents[dimension] - 1;
+        if (steps > (UINT64_MAX - layout.bytes) / stride) return false;
+        layout.bytes += steps * stride;
+        layout.byte_strides[dimension] = stride;
+        if (dimension + 1 < rank) {
+            if ((uint64_t)extents[dimension] > UINT64_MAX / stride) return false;
+            next_stride = (uint64_t)extents[dimension] * stride;
+        }
+    }
+    *out = layout;
+    return true;
+}
+
+static inline bool rdna4_tensor_copy_slice(size_t rank, const int64_t *shape,
+    const rdna4_tensor_layout *layout, const int64_t *origin, const int64_t *extent,
+    const int64_t *host_strides, void *storage, void *host, bool upload) {
+    const size_t element_bytes = layout->alignment;
+    size_t storage_offset = 0, host_size = element_bytes, host_step = element_bytes;
+    size_t byte_strides[RDNA4_TENSOR_MAX_RANK];
+    for (size_t dimension = 0; dimension < rank; ++dimension) {
+        if (origin[dimension] < 0 || origin[dimension] >= shape[dimension] || extent[dimension] <= 0 ||
+            extent[dimension] > shape[dimension] - origin[dimension] || host_strides[dimension] <= 0 ||
+            (uint64_t)host_strides[dimension] > SIZE_MAX / element_bytes) return false;
+        size_t step = (size_t)host_strides[dimension] * element_bytes;
+        if (step < host_step || (uint64_t)extent[dimension] > SIZE_MAX / step ||
+            (uint64_t)(extent[dimension] - 1) > (SIZE_MAX - host_size) / step) return false;
+        host_size += (size_t)(extent[dimension] - 1) * step;
+        host_step = (size_t)extent[dimension] * step;
+        byte_strides[dimension] = step;
+        storage_offset += (size_t)origin[dimension] * layout->byte_strides[dimension];
+    }
+
+    const bool contiguous = rank && byte_strides[0] == element_bytes;
+    const size_t first = contiguous ? 1 : 0;
+    const size_t bytes = contiguous ? (size_t)extent[0] * element_bytes : element_bytes;
+    uint8_t *tensor_bytes = (uint8_t *)storage + storage_offset;
+    uint8_t *host_bytes = (uint8_t *)host;
+    int64_t index[RDNA4_TENSOR_MAX_RANK] = {0};
+    for (;;) {
+        memmove(upload ? tensor_bytes : host_bytes, upload ? host_bytes : tensor_bytes, bytes);
+        size_t dimension = first;
+        for (; dimension < rank; ++dimension) {
+            if (++index[dimension] < extent[dimension]) {
+                tensor_bytes += layout->byte_strides[dimension];
+                host_bytes += byte_strides[dimension];
+                break;
+            }
+            index[dimension] = 0;
+            tensor_bytes -= (extent[dimension] - 1) * layout->byte_strides[dimension];
+            host_bytes -= (extent[dimension] - 1) * byte_strides[dimension];
+        }
+        if (dimension == rank) return true;
+    }
+}
+
+#endif

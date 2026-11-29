@@ -69,7 +69,6 @@ static NSError *rdna4_counter_err(MTLCounterSampleBufferError code, NSString *ms
                            userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"counter sample buffer error" }];
 }
 
-// Always resolve Vulkan 1.0 core vkCmdWriteTimestamp (synchronization2 is not enabled on RDNA4R.dev).
 static PFN_vkCmdWriteTimestamp rdna4_vk_cmd_write_timestamp(void) {
     if (!RDNA4R.ok || !RDNA4R.dev) return NULL;
     static PFN_vkCmdWriteTimestamp fn;

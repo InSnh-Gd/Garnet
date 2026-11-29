@@ -7,6 +7,227 @@
 #endif
 #include "garnet_rt_internal.h"
 
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+@interface RDNA4RTBufferRange : RDNA4Buffer
+- (instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(VkDeviceSize)offset length:(NSUInteger)length;
+@end
+
+@implementation RDNA4RTBufferRange {
+    RDNA4Buffer *_backing;
+    VkDeviceSize _start;
+    NSUInteger _length;
+}
+- (instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(VkDeviceSize)offset length:(NSUInteger)length {
+    if ((self = [super init])) {
+        _backing = backing;
+        _start = offset;
+        _length = length;
+    }
+    return self;
+}
+- (id)device { return _backing.device; }
+- (NSUInteger)length { return _length; }
+- (uint64_t)gpuAddress { return [_backing gpuAddress] + _start; }
+- (VkBuffer)vkBuffer { return [_backing vkBuffer]; }
+- (VkDeviceSize)rdna4VkOffset { return [_backing rdna4VkOffset] + _start; }
+- (void *)contents {
+    uint8_t *mapping = [_backing contents];
+    return mapping ? mapping + _start : NULL;
+}
+- (BOOL)isAliasable { return [_backing isAliasable]; }
+- (BOOL)rdna4HostReadOnly { return [_backing rdna4HostReadOnly]; }
+@end
+
+API_AVAILABLE(macos(26.0))
+GARNET_INTERNAL BOOL rdna4_mtl4_as_buffer(id device, MTL4BufferRange range, id<MTLBuffer> *out) {
+    *out = nil;
+    if (!range.bufferAddress && !range.length) return YES;
+    VkDeviceSize start;
+    RDNA4Buffer *buffer = rdna4_mtl4_lookup_buffer(device, range.bufferAddress, range.length, &start);
+    if (!buffer) return NO;
+    if (start || range.length != [buffer length])
+        buffer = [[RDNA4RTBufferRange alloc] initWithBacking:buffer offset:start length:range.length];
+    *out = (id<MTLBuffer>)buffer;
+    return buffer != nil;
+}
+
+#define RDNA4_MTL4_AS_RANGE(source, destination, field) \
+    do { \
+        id<MTLBuffer> buffer; \
+        if (!rdna4_mtl4_as_buffer(device, (source).field, &buffer)) return nil; \
+        (destination).field = buffer; \
+    } while (0)
+
+API_AVAILABLE(macos(26.0))
+static NSArray<MTLMotionKeyframeData *> *rdna4_mtl4_motion_keys(id device, MTL4BufferRange table,
+    NSUInteger count, BOOL requireBuffers) {
+    if (count < 2 || count > UINT32_MAX || count > RDNA4R.lim.maxStorageBufferRange / sizeof(MTL4BufferRange)) return nil;
+    id<MTLBuffer> buffer;
+    if (!rdna4_mtl4_as_buffer(device, table, &buffer)) return nil;
+    const uint8_t *bytes = requireBuffers ? buffer.contents : NULL;
+    if (requireBuffers && (!bytes || buffer.length < count * sizeof(MTL4BufferRange))) return nil;
+    NSMutableArray<MTLMotionKeyframeData *> *frames = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger index = 0; index < count; ++index) {
+        MTLMotionKeyframeData *frame = [MTLMotionKeyframeData new];
+        if (bytes) {
+            MTL4BufferRange range;
+            memcpy(&range, bytes + index * sizeof(range), sizeof(range));
+            id<MTLBuffer> backing;
+            if (!rdna4_mtl4_as_buffer(device, range, &backing) || !backing) return nil;
+            frame.buffer = backing;
+        }
+        [frames addObject:frame];
+    }
+    return frames;
+}
+
+API_AVAILABLE(macos(26.0))
+static MTLAccelerationStructureDescriptor *rdna4_mtl4_instance_descriptor(
+    id<MTLDevice> device, MTL4AccelerationStructureDescriptor *input, BOOL requireBuffers) {
+    MTLIndirectInstanceAccelerationStructureDescriptor *output = [MTLIndirectInstanceAccelerationStructureDescriptor new];
+    output.usage = input.usage;
+    output.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    if ([input isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class]) {
+        MTL4InstanceAccelerationStructureDescriptor *source = (MTL4InstanceAccelerationStructureDescriptor *)input;
+        if (source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor || source.instanceCount > UINT32_MAX) return nil;
+        if (source.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion) {
+            if (!rdna4_rt_motion_enabled() || source.motionTransformCount > UINT32_MAX || source.instanceDescriptorStride > UINT32_MAX)
+                return nil;
+            NSUInteger stride;
+            switch (source.motionTransformType) {
+            case MTLTransformTypePackedFloat4x3: stride = RDNA4RT_TRANSFORM_SIZE; break;
+            case MTLTransformTypeComponent: stride = RDNA4RT_MTL_COMPONENT_TRANSFORM_SIZE; break;
+            default: return nil;
+            }
+            if (source.motionTransformStride && source.motionTransformStride != stride) return nil;
+            MTLInstanceAccelerationStructureDescriptor *motion = [MTLInstanceAccelerationStructureDescriptor new];
+            motion.usage = source.usage;
+            motion.instanceDescriptorType = source.instanceDescriptorType;
+            motion.instanceDescriptorStride = source.instanceDescriptorStride;
+            motion.instanceCount = source.instanceCount;
+            motion.motionTransformCount = source.motionTransformCount;
+            motion.motionTransformType = source.motionTransformType;
+            RDNA4_MTL4_AS_RANGE(source, motion, instanceDescriptorBuffer);
+            RDNA4_MTL4_AS_RANGE(source, motion, motionTransformBuffer);
+            return motion;
+        }
+        if (source.instanceDescriptorType != output.instanceDescriptorType) return nil;
+        RDNA4_MTL4_AS_RANGE(source, output, instanceDescriptorBuffer);
+        output.instanceDescriptorStride = source.instanceDescriptorStride;
+        output.maxInstanceCount = source.instanceCount;
+        if (requireBuffers && source.instanceCount) {
+            const uint32_t count = (uint32_t)source.instanceCount;
+            output.instanceCountBuffer = [device newBufferWithBytes:&count length:sizeof(count) options:MTLResourceStorageModeShared];
+            if (!output.instanceCountBuffer) return nil;
+        }
+    } else {
+        MTL4IndirectInstanceAccelerationStructureDescriptor *source = (MTL4IndirectInstanceAccelerationStructureDescriptor *)input;
+        if (source.instanceDescriptorType != output.instanceDescriptorType ||
+            source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor) return nil;
+        RDNA4_MTL4_AS_RANGE(source, output, instanceDescriptorBuffer);
+        RDNA4_MTL4_AS_RANGE(source, output, instanceCountBuffer);
+        output.instanceDescriptorStride = source.instanceDescriptorStride;
+        output.maxInstanceCount = source.maxInstanceCount;
+    }
+    return output;
+}
+
+API_AVAILABLE(macos(26.0))
+static MTLAccelerationStructureDescriptor *rdna4_mtl4_as_descriptor(id device, MTL4AccelerationStructureDescriptor *input,
+                                                                  BOOL requireBuffers) {
+    if (!(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4)) return nil;
+    if ([input isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class] ||
+        [input isKindOfClass:MTL4IndirectInstanceAccelerationStructureDescriptor.class])
+        return rdna4_mtl4_instance_descriptor(device, input, requireBuffers);
+    if (![input isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class]) return nil;
+    MTL4PrimitiveAccelerationStructureDescriptor *primitive = (MTL4PrimitiveAccelerationStructureDescriptor *)input;
+    if (primitive.motionKeyframeCount > 1 && !rdna4_rt_motion_enabled()) return nil;
+    MTLPrimitiveAccelerationStructureDescriptor *output = [MTLPrimitiveAccelerationStructureDescriptor new];
+    output.usage = primitive.usage;
+    output.motionKeyframeCount = primitive.motionKeyframeCount;
+    output.motionStartBorderMode = primitive.motionStartBorderMode;
+    output.motionEndBorderMode = primitive.motionEndBorderMode;
+    output.motionStartTime = primitive.motionStartTime;
+    output.motionEndTime = primitive.motionEndTime;
+    NSMutableArray<MTLAccelerationStructureGeometryDescriptor *> *geometries = [NSMutableArray array];
+    for (MTL4AccelerationStructureGeometryDescriptor *geometry in primitive.geometryDescriptors) {
+        MTLAccelerationStructureGeometryDescriptor *converted;
+        if ([geometry isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) {
+            MTL4AccelerationStructureTriangleGeometryDescriptor *source = (MTL4AccelerationStructureTriangleGeometryDescriptor *)geometry;
+            MTLAccelerationStructureTriangleGeometryDescriptor *target = [MTLAccelerationStructureTriangleGeometryDescriptor new];
+            RDNA4_MTL4_AS_RANGE(source, target, vertexBuffer);
+            RDNA4_MTL4_AS_RANGE(source, target, indexBuffer);
+            RDNA4_MTL4_AS_RANGE(source, target, transformationMatrixBuffer);
+            target.vertexFormat = source.vertexFormat;
+            target.vertexStride = source.vertexStride;
+            target.indexType = source.indexType;
+            target.triangleCount = source.triangleCount;
+            target.transformationMatrixLayout = source.transformationMatrixLayout;
+            converted = target;
+        } else if ([geometry isKindOfClass:MTL4AccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+            MTL4AccelerationStructureBoundingBoxGeometryDescriptor *source = (MTL4AccelerationStructureBoundingBoxGeometryDescriptor *)geometry;
+            MTLAccelerationStructureBoundingBoxGeometryDescriptor *target = [MTLAccelerationStructureBoundingBoxGeometryDescriptor new];
+            RDNA4_MTL4_AS_RANGE(source, target, boundingBoxBuffer);
+            target.boundingBoxStride = source.boundingBoxStride;
+            target.boundingBoxCount = source.boundingBoxCount;
+            converted = target;
+        } else if ([geometry isKindOfClass:MTL4AccelerationStructureMotionTriangleGeometryDescriptor.class]) {
+            MTL4AccelerationStructureMotionTriangleGeometryDescriptor *source = (MTL4AccelerationStructureMotionTriangleGeometryDescriptor *)geometry;
+            MTLAccelerationStructureMotionTriangleGeometryDescriptor *target = [MTLAccelerationStructureMotionTriangleGeometryDescriptor new];
+            target.vertexBuffers = rdna4_mtl4_motion_keys(device, source.vertexBuffers, primitive.motionKeyframeCount, requireBuffers);
+            if (!target.vertexBuffers.count) return nil;
+            RDNA4_MTL4_AS_RANGE(source, target, indexBuffer);
+            RDNA4_MTL4_AS_RANGE(source, target, transformationMatrixBuffer);
+            target.vertexFormat = source.vertexFormat;
+            target.vertexStride = source.vertexStride;
+            target.indexType = source.indexType;
+            target.triangleCount = source.triangleCount;
+            target.transformationMatrixLayout = source.transformationMatrixLayout;
+            converted = target;
+        } else if ([geometry isKindOfClass:MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor.class]) {
+            MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *source = (MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *)geometry;
+            MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor *target = [MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor new];
+            target.boundingBoxBuffers = rdna4_mtl4_motion_keys(device, source.boundingBoxBuffers, primitive.motionKeyframeCount, requireBuffers);
+            if (!target.boundingBoxBuffers.count) return nil;
+            target.boundingBoxStride = source.boundingBoxStride;
+            target.boundingBoxCount = source.boundingBoxCount;
+            converted = target;
+        } else if ([geometry isKindOfClass:MTL4AccelerationStructureCurveGeometryDescriptor.class]) {
+            MTL4AccelerationStructureCurveGeometryDescriptor *source = (MTL4AccelerationStructureCurveGeometryDescriptor *)geometry;
+            MTLAccelerationStructureCurveGeometryDescriptor *target = [MTLAccelerationStructureCurveGeometryDescriptor new];
+            RDNA4_MTL4_AS_RANGE(source, target, controlPointBuffer);
+            RDNA4_MTL4_AS_RANGE(source, target, radiusBuffer);
+            RDNA4_MTL4_AS_RANGE(source, target, indexBuffer);
+            target.controlPointCount = source.controlPointCount;
+            target.controlPointStride = source.controlPointStride;
+            target.controlPointFormat = source.controlPointFormat;
+            target.radiusFormat = source.radiusFormat;
+            target.radiusStride = source.radiusStride;
+            target.indexType = source.indexType;
+            target.segmentCount = source.segmentCount;
+            target.segmentControlPointCount = source.segmentControlPointCount;
+            target.curveType = source.curveType;
+            target.curveBasis = source.curveBasis;
+            target.curveEndCaps = source.curveEndCaps;
+            converted = target;
+        } else {
+            return nil;
+        }
+        RDNA4_MTL4_AS_RANGE(geometry, converted, primitiveDataBuffer);
+        converted.primitiveDataStride = geometry.primitiveDataStride;
+        converted.primitiveDataElementSize = geometry.primitiveDataElementSize;
+        converted.label = geometry.label;
+        converted.opaque = geometry.opaque;
+        converted.allowDuplicateIntersectionFunctionInvocation = geometry.allowDuplicateIntersectionFunctionInvocation;
+        converted.intersectionFunctionTableOffset = geometry.intersectionFunctionTableOffset;
+        [geometries addObject:converted];
+    }
+#undef RDNA4_MTL4_AS_RANGE
+    output.geometryDescriptors = geometries;
+    return output;
+}
+#endif
+
 static VkDeviceAddress rdna4_rt_store_motion_keys(RDNA4RTStagingBuffer *bounds, uint64_t used,
         const uint64_t *addresses, uint32_t count, NSMutableArray *retained, NSError **err) {
     if (!bounds) return 0;
@@ -334,6 +555,17 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         if (err) *err = rdna4_err(145, @"VK_KHR_acceleration_structure unavailable");
         return NO;
     }
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+    if (@available(macOS 26.0, *)) {
+        if ([desc isKindOfClass:MTL4AccelerationStructureDescriptor.class]) {
+            desc = rdna4_mtl4_as_descriptor(dev, (MTL4AccelerationStructureDescriptor *)desc, requireBuffers);
+            if (!desc) {
+                if (err) *err = rdna4_err(145, @"Unsupported Metal 4 acceleration structure descriptor or buffer range");
+                return NO;
+            }
+        }
+    }
+#endif
     const rdna4dc_metal3_caps m3 = rdna4_metal3_caps();
     const uint32_t scratchAlign = rdna4rt_scratch_align(&m3);
     if (!scratchAlign) {
@@ -1402,6 +1634,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                                        descType == RDNA4RT_INST_DESC_INDIRECT_MOTION);
             NSUInteger blasCount = (descType == RDNA4RT_INST_DESC_INDIRECT ||
                                     descType == RDNA4RT_INST_DESC_INDIRECT_MOTION) ? 0u : blasList.count;
+            BOOL triangleTraceSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
             uint64_t *blasAddrs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasAddrs)) : NULL;
             uint32_t *blasIftOffsets = blasCount ? (uint32_t *)calloc(blasCount, sizeof(*blasIftOffsets)) : NULL;
             uint64_t *blasLocalAabbs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasLocalAabbs)) : NULL;
@@ -1428,6 +1661,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                 }
                 blasAddrs[bi] = bhandle->_deviceAddress;
                 blasIftOffsets[bi] = bmeta.geom_ift_base;
+                triangleTraceSafe &= bmeta.triangle_trace_safe != 0;
                 blasLocalAabbs[bi] = bhandle->_localAabbBuf ? (uint64_t)bhandle->_localAabbBuf->_addr : 0u;
                 [retainedObjects addObject:blas];
                 [retainedObjects addObject:bhandle];
@@ -1568,6 +1802,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                     if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"TLAS instance conversion failed: %s", rdna4rt_err_str(ce)]);
                     return NO;
                 }
+                plan->triangleTraceSafe = triangleTraceSafe && rdna4rt_single_hit_record(stg->_map, tplan.instance_count);
             }
             vkInstAddr = stg->_addr;
             plan->tlasInstStgBuf = stg->_buf;

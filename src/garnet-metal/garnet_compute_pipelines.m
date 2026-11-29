@@ -61,6 +61,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 }
 
 
+#include "garnet_rt_triangle_pipeline.h"
+#include "garnet_rt_triangle_spv.h"
+
 @implementation RDNA4ComputePipelineState
 - (instancetype)initPlaceholderWithDevice:(id)dev function:(id)fn {
     self = [super init]; if (!self) return nil;
@@ -172,7 +175,6 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return self;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
-    (void)fn;
     self = [super init]; if (!self) return nil;
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
     if (!spv) { if (err) *err = rdna4_err(41, @"compute function SPIR-V is nil"); return nil; }
@@ -185,6 +187,22 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     NSDictionary *preMeta = meta;
     spv = rdna4_gpu_argument_spv(spv, &meta, deadline, err);
     if (!spv) return nil;
+    id matrix = meta[@"tensor_matrix"];
+    if (matrix) {
+        enum rdna4dc_matrix_type input = 0, output = RDNA4DC_MATRIX_F32;
+        if ([matrix isEqual:@"f16"]) input = RDNA4DC_MATRIX_F16;
+        else if ([matrix isEqual:@"bf16"]) input = RDNA4DC_MATRIX_BF16;
+        else if ([matrix isEqual:@"i8"]) { input = RDNA4DC_MATRIX_I8; output = RDNA4DC_MATRIX_I32; }
+        else if ([matrix isEqual:@"u8"]) { input = RDNA4DC_MATRIX_U8; output = RDNA4DC_MATRIX_U32; }
+        const BOOL storage = output == RDNA4DC_MATRIX_F32 ? RDNA4R.storageBuffer16BitAccess : RDNA4R.storageBuffer8BitAccess;
+        if (!RDNA4R.tensorMatrixWave32 || !storage ||
+            !rdna4dc_tensor_matrix_supported(rdna4_device_caps().metal3.matrix, input, output) ||
+            ![meta[@"kernel_dispatch"] isEqual:@"Workgroups"] || ![meta[@"local_size"] isEqual:@[@32, @1, @1]]) {
+            if (err) *err = rdna4_err(62, @"Metal tensor matrix configuration is unavailable on this device");
+            return nil;
+        }
+        _tensorMatrix = YES;
+    }
     _vftOwnerToken = rdna4_vft_next_owner_token();
     NSDictionary *vftMeta = (meta && meta[@"visible_function_tables"]) ? meta : preMeta;
     if (!rdna4x_parse_vft_from_meta(vftMeta, &_vft, err)) return nil;
@@ -209,8 +227,16 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
     rdna4s_free(&m);
     _pcSize = r->pc_size;
-    const BOOL allowPush = (meta[@"argument_resource_tables"] == nil);
-    BOOL ok = rdna4_stage_dsl_ex(r, 0, VK_SHADER_STAGE_COMPUTE_BIT, meta, &_dsl, &_pb, &_npb, _owned, allowPush, &_pushDesc, &e);
+    NSData *trace = nil;
+    if (RDNA4R.tracePipeline && _rt.as.count == 1 && _rt.as.descriptor_count == 1 &&
+        _rt.as.entries[0].count == 1 &&
+        !meta[@"argument_resource_tables"] && !_lumaWorkgroup && _mode == 1 &&
+        _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t) &&
+        rdna4_triangle_trace_eligible(fn, preMeta))
+        trace = rdna4_triangle_trace_spv(spv);
+    const BOOL allowPush = !trace && !meta[@"argument_resource_tables"];
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | (trace ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);
+    BOOL ok = rdna4_stage_dsl_ex(r, 0, stages, meta, &_dsl, &_pb, &_npb, _owned, allowPush, &_pushDesc, &e);
     if (ok) {
         _argumentTables.comparisonSamplers = [meta[@"argument_resource_tables"][@"comparison_sampler"] boolValue];
         _argumentTables.samplerCoordinates = [meta[@"normalized_sampler_coordinates"] boolValue];
@@ -239,11 +265,61 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         .pushConstantRangeCount = _pcSize ? 1 : 0, .pPushConstantRanges = &pcr };
     VkResult vr = vkCreatePipelineLayout(RDNA4R.dev, &plc, NULL, &_pl);
     if (vr != VK_SUCCESS) { if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(compute) = %d", vr]); return nil; }
-    VkPipeline p = [self pipelineForLocal:_local];
-    if (!p) { if (err) *err = rdna4_err(65, @"vkCreateComputePipelines failed"); return nil; }
+    if (trace) [self rdna4BuildTriangleTrace:trace];
+    if (!_tracePipeline && ![self pipelineForLocal:_local]) {
+        if (err) *err = rdna4_err(65, @"vkCreateComputePipelines failed");
+        return nil;
+    }
     RDNA4LOG("RDNA4ComputePipelineState %p '%s': local %u,%u,%u, %s, %u bindings, push constants %u B", (__bridge void *)self, fname.UTF8String, _local[0], _local[1], _local[2],
            _mode ? "ThreadsDynamic" : "Workgroups", _npb, _pcSize);
     return self;
+}
+- (void)rdna4BuildTriangleTrace:(NSData *)trace {
+    if (_argumentTables.active) return;
+    const VkPushConstantRange range = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, _pcSize};
+    const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
+    if (vkCreatePipelineLayout(RDNA4R.dev, &layout, NULL, &_traceLayout) != VK_SUCCESS) return;
+    VkShaderModule raygen = rdna4_spv_module(trace.bytes, trace.length, "triangle ray generation", NULL);
+    VkShaderModule miss = rdna4_spv_module(rdna4_triangle_miss_spv, sizeof(rdna4_triangle_miss_spv), "triangle miss", NULL);
+    VkShaderModule hit = rdna4_spv_module(rdna4_triangle_hit_spv, sizeof(rdna4_triangle_hit_spv), "triangle closest hit", NULL);
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint64_t compileStart = rdna4_now();
+    if (raygen && miss && hit)
+        result = rdna4rtr_triangle_pipeline(RDNA4R.createTracePipeline, RDNA4R.dev, RDNA4R.pc, _traceLayout, raygen, miss, hit, _ep, &pipeline);
+    uint64_t compileNs = rdna4_now() - compileStart;
+    if (raygen) vkDestroyShaderModule(RDNA4R.dev, raygen, NULL);
+    if (miss) vkDestroyShaderModule(RDNA4R.dev, miss, NULL);
+    if (hit) vkDestroyShaderModule(RDNA4R.dev, hit, NULL);
+    if (result == VK_SUCCESS) {
+        const VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties = RDNA4R.traceProperties;
+        const rdna4rtr_sbt_limits limits = {properties.shaderGroupHandleSize, properties.shaderGroupHandleAlignment,
+            properties.shaderGroupBaseAlignment, properties.maxShaderGroupStride};
+        const VkDeviceSize capacity = 3 * ((uint64_t)limits.base_alignment + limits.handle_bytes + limits.handle_alignment);
+        _traceSBT = [[RDNA4Buffer alloc] initWithDevice:_dev length:capacity options:MTLResourceStorageModeShared error:NULL];
+        result = _traceSBT ? rdna4rtr_triangle_sbt(RDNA4R.traceGroupHandles, RDNA4R.dev, pipeline, &limits,
+            [_traceSBT gpuAddress], capacity, [_traceSBT contents], _traceRegions) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (result == VK_SUCCESS) {
+        _tracePipeline = pipeline;
+        rdna4_pc_maybe_save_after_compile(compileNs, "triangle-trace-compile");
+    } else {
+        if (pipeline) vkDestroyPipeline(RDNA4R.dev, pipeline, NULL);
+        _traceSBT = nil;
+        RDNA4LOG("triangle tracing unavailable (%d); using ray query", result);
+    }
+}
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent {
+    return _tracePipeline && rdna4rtr_trace_extent(&RDNA4R.traceProperties, &RDNA4R.traceLimits, grid, local, exact, extent);
+}
+- (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local {
+    const uint32_t dispatch[12] = {extent[0], extent[1], extent[2], 0, 0, 0, 0, 0, 0,
+        (extent[0] - 1) / local[0] + 1, (extent[1] - 1) / local[1] + 1, (extent[2] - 1) / local[2] + 1};
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _tracePipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(command, _traceLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, _pcOff, sizeof(dispatch), dispatch);
+    RDNA4R.cmdTraceRays(command, &_traceRegions[0], &_traceRegions[1], &_traceRegions[2], &_traceRegions[3], extent[0], extent[1], extent[2]);
 }
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l {
     return [self pipelineForLocal:l indirect:NO];
@@ -280,8 +356,13 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         VkSpecializationMapEntry me[] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { RDNA4_LUMA_WORKGROUP_SPEC, 12, 4 } };
         uint32_t data[] = { l[0], l[1], l[2], (uint32_t)(bytes / RDNA4_LUMA_ELEMENT_BYTES) };
         VkSpecializationInfo si = { bytes ? 4u : 3u, me, bytes ? sizeof data : 3 * sizeof(*data), data };
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo matrixWave = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
         VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = _pl,
-            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = _mode ? &si : NULL } };
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = _tensorMatrix ? &matrixWave : NULL,
+                .flags = _tensorMatrix ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = _mode ? &si : NULL } };
         VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
         pc = rdna4_ba_vkcache();
@@ -462,6 +543,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (void)dealloc {
     [self rdna4DestroyICBGPUState];
     if (RDNA4R.ok) {
+        if (_tracePipeline) vkDestroyPipeline(RDNA4R.dev, _tracePipeline, NULL);
+        if (_traceLayout) vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL);
         for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
         if (_dsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl, NULL);
@@ -508,6 +591,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return rdna4_device_caps().invocations; }
 - (NSUInteger)threadExecutionWidth {
+    if (_tensorMatrix) return 32;
     rdna4dc_caps caps = rdna4_device_caps();
     return rdna4dc_thread_execution_width(&caps);
 }

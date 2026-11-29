@@ -185,6 +185,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_uses_shape_registry(NSDictionar
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_stages_compatible(NSDictionary *a,
                                                     NSDictionary *b);
 GARNET_INTERNAL_EXTERN NSData *rdna4_gpu_argument_spv(NSData *spv, NSDictionary **metadata, uint64_t deadline, NSError **error);
+GARNET_INTERNAL_EXTERN NSData *rdna4_triangle_trace_spv(NSData *spv);
+GARNET_INTERNAL_EXTERN BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata);
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_metadata(
     const RDNA4sRefl *reflection, int stageSet, NSDictionary *metadata,
     NSError **error);

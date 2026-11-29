@@ -1,0 +1,528 @@
+#ifdef GARNET_METAL_MODULAR_BUILD
+#include "garnet_metal_internal.h"
+#endif
+
+#if __has_include(<Metal/MTL4Compiler.h>)
+#import <Metal/MTL4Compiler.h>
+#import <Metal/MTL4BinaryFunction.h>
+#import <Metal/MTL4BinaryFunctionDescriptor.h>
+#import <Metal/MTL4ComputePipeline.h>
+#import <Metal/MTL4LibraryFunctionDescriptor.h>
+#import <Metal/MTL4MeshRenderPipeline.h>
+#import <Metal/MTL4SpecializedFunctionDescriptor.h>
+#import <Metal/MTLTensor.h>
+
+#include "garnet_tensor_pure.h"
+#include "garnet_pipelines_internal.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error);
+
+typedef id _Nullable (^RDNA4MTL4Build)(NSError **);
+typedef void (^RDNA4MTL4Compiled)(id _Nullable, NSError * _Nullable);
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4BinaryFunction : NSObject <MTL4BinaryFunction>
+@property (readonly, nullable) NSString *name;
+- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline;
+@end
+
+@implementation RDNA4MTL4BinaryFunction {
+    id<MTLComputePipelineState> _pipeline;
+}
+- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline {
+    if (!(self = [super init])) return nil;
+    _name = [name copy];
+    _pipeline = pipeline;
+    return self;
+}
+- (MTLFunctionType)functionType { return MTLFunctionTypeKernel; }
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4CompilerTask : NSObject <MTL4CompilerTask>
+@property (readonly) id<MTL4Compiler> compiler;
+- (instancetype)initWithCompiler:(id<MTL4Compiler>)compiler work:(dispatch_queue_t)work
+                            build:(RDNA4MTL4Build)build completion:(RDNA4MTL4Compiled)completion;
+@end
+
+@implementation RDNA4MTL4CompilerTask {
+    _Atomic NSInteger _status;
+    dispatch_group_t _group;
+}
+- (instancetype)initWithCompiler:(id<MTL4Compiler>)compiler work:(dispatch_queue_t)work
+                            build:(RDNA4MTL4Build)build completion:(RDNA4MTL4Compiled)completion {
+    if (!(self = [super init])) return nil;
+    _compiler = compiler;
+    _group = dispatch_group_create();
+    atomic_store(&_status, MTL4CompilerTaskStatusScheduled);
+    dispatch_group_enter(_group);
+    dispatch_async(work, ^{
+        atomic_store(&self->_status, MTL4CompilerTaskStatusCompiling);
+        NSError *error = nil;
+        id result = build(&error);
+        atomic_store(&self->_status, MTL4CompilerTaskStatusFinished);
+        dispatch_group_leave(self->_group);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ completion(result, error); });
+    });
+    return self;
+}
+- (MTL4CompilerTaskStatus)status { return atomic_load(&_status); }
+- (void)waitUntilCompleted { dispatch_group_wait(_group, DISPATCH_TIME_FOREVER); }
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4Compiler : NSObject <MTL4Compiler>
+@property (readonly) id<MTLDevice> device;
+@property (readonly, nullable) NSString *label;
+@property (readonly, nullable) id<MTL4PipelineDataSetSerializer> pipelineDataSetSerializer;
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label;
+@end
+
+static id _Nullable rdna4_mtl4_compile_error(NSError **error, NSString *message) {
+    if (error) *error = rdna4_err(1, message);
+    return nil;
+}
+
+API_AVAILABLE(macos(26.0))
+static id<MTLFunction> _Nullable rdna4_mtl4_function(MTL4FunctionDescriptor *descriptor, id<MTLDevice> device, NSError **error) {
+    MTL4SpecializedFunctionDescriptor *specialized = [descriptor isKindOfClass:MTL4SpecializedFunctionDescriptor.class] ?
+        (MTL4SpecializedFunctionDescriptor *)descriptor : nil;
+    MTL4FunctionDescriptor *base = specialized ? specialized.functionDescriptor : descriptor;
+    if (![base isKindOfClass:MTL4LibraryFunctionDescriptor.class])
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compiler requires a library function descriptor");
+    MTL4LibraryFunctionDescriptor *library = (MTL4LibraryFunctionDescriptor *)base;
+    if (library.library.device != device || !library.name.length)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 function requires a named entry from a library on this device");
+    if (specialized) {
+        MTLFunctionDescriptor *function = [MTLFunctionDescriptor functionDescriptor];
+        function.name = library.name;
+        function.specializedName = specialized.specializedName;
+        function.constantValues = specialized.constantValues;
+        return [library.library newFunctionWithDescriptor:function error:error];
+    }
+    id<MTLFunction> function = [library.library newFunctionWithName:library.name];
+    return function ?: rdna4_mtl4_compile_error(error, @"Metal 4 library function was not found");
+}
+
+API_AVAILABLE(macos(26.0))
+static BOOL rdna4_mtl4_has_static_links(MTL4StaticLinkingDescriptor * _Nullable descriptor) {
+    return descriptor.functionDescriptors.count || descriptor.privateFunctionDescriptors.count || descriptor.groups.count;
+}
+
+API_AVAILABLE(macos(26.0))
+static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *source,
+                                       MTLRenderPipelineColorAttachmentDescriptorArray *destination) {
+    for (NSUInteger index = 0; index < 8; ++index) {
+        MTL4RenderPipelineColorAttachmentDescriptor *input = source[index];
+        MTLRenderPipelineColorAttachmentDescriptor *output = destination[index];
+        output.pixelFormat = input.pixelFormat;
+        output.blendingEnabled = input.blendingState == MTL4BlendStateEnabled;
+        output.sourceRGBBlendFactor = input.sourceRGBBlendFactor;
+        output.destinationRGBBlendFactor = input.destinationRGBBlendFactor;
+        output.rgbBlendOperation = input.rgbBlendOperation;
+        output.sourceAlphaBlendFactor = input.sourceAlphaBlendFactor;
+        output.destinationAlphaBlendFactor = input.destinationAlphaBlendFactor;
+        output.alphaBlendOperation = input.alphaBlendOperation;
+        output.writeMask = input.writeMask;
+    }
+}
+
+@implementation RDNA4MTL4Compiler {
+    dispatch_queue_t _work;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label {
+    if (!(self = [super init])) return nil;
+    _device = device;
+    _label = [label copy];
+    _work = dispatch_queue_create("garnet.metal4.compiler", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+
+- (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
+    NSString *source = descriptor.source;
+    if (!source.length) return rdna4_mtl4_compile_error(error, @"Metal 4 library requires source");
+    id<MTLLibrary> library = [_device newLibraryWithSource:source options:descriptor.options error:error];
+    if (descriptor.name) library.label = descriptor.name;
+    return library;
+}
+- (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+    return [_device newDynamicLibrary:library error:error];
+}
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    return [_device newDynamicLibraryWithURL:url error:error];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    return [self newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil compilerTaskOptions:options error:error];
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+    dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (link || options.lookupArchives.count || descriptor.options || descriptor.supportBinaryLinking ||
+        rdna4_mtl4_has_static_links(descriptor.staticLinkingDescriptor))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking, archive lookup and pipeline options are unavailable");
+    id<MTLFunction> function = rdna4_mtl4_function(descriptor.computeFunctionDescriptor, _device, error);
+    if (!function) return nil;
+    MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
+    legacy.label = descriptor.label;
+    legacy.computeFunction = function;
+    legacy.threadGroupSizeIsMultipleOfThreadExecutionWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
+    legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
+    legacy.requiredThreadsPerThreadgroup = descriptor.requiredThreadsPerThreadgroup;
+    legacy.supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+    return [_device newComputePipelineStateWithDescriptor:legacy options:0 reflection:NULL error:error];
+}
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    return [self newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil compilerTaskOptions:options error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (link || options.lookupArchives.count || descriptor.options)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking, archive lookup and pipeline options are unavailable");
+    if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
+        MTL4RenderPipelineDescriptor *render = (MTL4RenderPipelineDescriptor *)descriptor;
+        if (render.supportVertexBinaryLinking || render.supportFragmentBinaryLinking || render.colorAttachmentMappingState ||
+            rdna4_mtl4_has_static_links(render.vertexStaticLinkingDescriptor) || rdna4_mtl4_has_static_links(render.fragmentStaticLinkingDescriptor))
+            return rdna4_mtl4_compile_error(error, @"Metal 4 render linking and attachment remapping are unavailable");
+        MTLRenderPipelineDescriptor *legacy = [MTLRenderPipelineDescriptor new];
+        legacy.vertexFunction = rdna4_mtl4_function(render.vertexFunctionDescriptor, _device, error);
+        if (!legacy.vertexFunction) return nil;
+        if (render.fragmentFunctionDescriptor) {
+            legacy.fragmentFunction = rdna4_mtl4_function(render.fragmentFunctionDescriptor, _device, error);
+            if (!legacy.fragmentFunction) return nil;
+        }
+        legacy.label = render.label;
+        legacy.vertexDescriptor = render.vertexDescriptor;
+        legacy.rasterSampleCount = render.rasterSampleCount;
+        legacy.alphaToCoverageEnabled = render.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
+        legacy.alphaToOneEnabled = render.alphaToOneState == MTL4AlphaToOneStateEnabled;
+        legacy.rasterizationEnabled = render.rasterizationEnabled;
+        legacy.maxVertexAmplificationCount = render.maxVertexAmplificationCount;
+        legacy.inputPrimitiveTopology = render.inputPrimitiveTopology;
+        legacy.supportIndirectCommandBuffers = render.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+        rdna4_mtl4_color_attachments(render.colorAttachments, legacy.colorAttachments);
+        return [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+    }
+    if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
+        MTL4MeshRenderPipelineDescriptor *mesh = (MTL4MeshRenderPipelineDescriptor *)descriptor;
+        if (mesh.supportObjectBinaryLinking || mesh.supportMeshBinaryLinking || mesh.supportFragmentBinaryLinking || mesh.colorAttachmentMappingState ||
+            rdna4_mtl4_has_static_links(mesh.objectStaticLinkingDescriptor) || rdna4_mtl4_has_static_links(mesh.meshStaticLinkingDescriptor) ||
+            rdna4_mtl4_has_static_links(mesh.fragmentStaticLinkingDescriptor))
+            return rdna4_mtl4_compile_error(error, @"Metal 4 mesh linking and attachment remapping are unavailable");
+        MTLMeshRenderPipelineDescriptor *legacy = [MTLMeshRenderPipelineDescriptor new];
+        legacy.meshFunction = rdna4_mtl4_function(mesh.meshFunctionDescriptor, _device, error);
+        if (!legacy.meshFunction) return nil;
+        if (mesh.objectFunctionDescriptor) {
+            legacy.objectFunction = rdna4_mtl4_function(mesh.objectFunctionDescriptor, _device, error);
+            if (!legacy.objectFunction) return nil;
+        }
+        if (mesh.fragmentFunctionDescriptor) {
+            legacy.fragmentFunction = rdna4_mtl4_function(mesh.fragmentFunctionDescriptor, _device, error);
+            if (!legacy.fragmentFunction) return nil;
+        }
+        legacy.label = mesh.label;
+        legacy.maxTotalThreadsPerObjectThreadgroup = mesh.maxTotalThreadsPerObjectThreadgroup;
+        legacy.maxTotalThreadsPerMeshThreadgroup = mesh.maxTotalThreadsPerMeshThreadgroup;
+        legacy.requiredThreadsPerObjectThreadgroup = mesh.requiredThreadsPerObjectThreadgroup;
+        legacy.requiredThreadsPerMeshThreadgroup = mesh.requiredThreadsPerMeshThreadgroup;
+        legacy.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = mesh.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+        legacy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = mesh.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+        legacy.payloadMemoryLength = mesh.payloadMemoryLength;
+        legacy.maxTotalThreadgroupsPerMeshGrid = mesh.maxTotalThreadgroupsPerMeshGrid;
+        legacy.rasterSampleCount = mesh.rasterSampleCount;
+        legacy.alphaToCoverageEnabled = mesh.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
+        legacy.alphaToOneEnabled = mesh.alphaToOneState == MTL4AlphaToOneStateEnabled;
+        legacy.rasterizationEnabled = mesh.rasterizationEnabled;
+        legacy.maxVertexAmplificationCount = mesh.maxVertexAmplificationCount;
+        legacy.supportIndirectCommandBuffers = mesh.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+        rdna4_mtl4_color_attachments(mesh.colorAttachments, legacy.colorAttachments);
+        return [_device newRenderPipelineStateWithMeshDescriptor:legacy options:0 reflection:NULL error:error];
+    }
+    return rdna4_mtl4_compile_error(error, @"Metal 4 tile pipelines are unavailable");
+}
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    pipeline:(id<MTLRenderPipelineState>)pipeline error:(NSError **)error {
+    (void)descriptor; (void)pipeline;
+    return rdna4_mtl4_compile_error(error, @"Metal 4 pipeline specialization is unavailable");
+}
+- (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (!descriptor.name.length || options.lookupArchives.count || descriptor.options != MTL4BinaryFunctionOptionNone)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and standalone kernel options");
+    id<MTLFunction> function = rdna4_mtl4_function(descriptor.functionDescriptor, _device, error);
+    if (!function) return nil;
+    if (function.functionType != MTLFunctionTypeKernel)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation supports standalone kernels only");
+    id<MTLComputePipelineState> pipeline = [_device newComputePipelineStateWithFunction:function error:error];
+    if (![pipeline isKindOfClass:RDNA4ComputePipelineState.class] || [(RDNA4ComputePipelineState *)pipeline noop])
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary kernel could not be compiled");
+    return [[RDNA4MTL4BinaryFunction alloc] initWithName:descriptor.name pipeline:pipeline];
+}
+- (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+    error:(NSError **)error {
+    (void)descriptor;
+    return rdna4_mtl4_compile_error(error, @"Metal 4 machine learning pipelines are unavailable");
+}
+
+#define RDNA4_MTL4_BUILD(expression) \
+    return [[RDNA4MTL4CompilerTask alloc] initWithCompiler:self work:_work build:^id(NSError **error) { \
+        return (expression); \
+    } completion:(RDNA4MTL4Compiled)completion]
+
+- (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor completionHandler:(MTLNewLibraryCompletionHandler)completion {
+    MTL4LibraryDescriptor *snapshot = [descriptor copy];
+    RDNA4_MTL4_BUILD([self newLibraryWithDescriptor:snapshot error:error]);
+}
+- (id<MTL4CompilerTask>)newDynamicLibrary:(id<MTLLibrary>)library completionHandler:(MTLNewDynamicLibraryCompletionHandler)completion {
+    RDNA4_MTL4_BUILD([self newDynamicLibrary:library error:error]);
+}
+- (id<MTL4CompilerTask>)newDynamicLibraryWithURL:(NSURL *)url completionHandler:(MTLNewDynamicLibraryCompletionHandler)completion {
+    RDNA4_MTL4_BUILD([self newDynamicLibraryWithURL:url error:error]);
+}
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options completionHandler:(MTLNewComputePipelineStateCompletionHandler)completion {
+    return [self newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil compilerTaskOptions:options completionHandler:completion];
+}
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+    dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options completionHandler:(MTLNewComputePipelineStateCompletionHandler)completion {
+    MTL4ComputePipelineDescriptor *snapshot = [descriptor copy];
+    options = [options copy]; link = [link copy];
+    RDNA4_MTL4_BUILD([self newComputePipelineStateWithDescriptor:snapshot dynamicLinkingDescriptor:link compilerTaskOptions:options error:error]);
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completion {
+    return [self newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil compilerTaskOptions:options completionHandler:completion];
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completion {
+    MTL4PipelineDescriptor *snapshot = [descriptor copy];
+    options = [options copy]; link = [link copy];
+    RDNA4_MTL4_BUILD([self newRenderPipelineStateWithDescriptor:snapshot dynamicLinkingDescriptor:link compilerTaskOptions:options error:error]);
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+    pipeline:(id<MTLRenderPipelineState>)pipeline completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completion {
+    RDNA4_MTL4_BUILD([self newRenderPipelineStateBySpecializationWithDescriptor:descriptor pipeline:pipeline error:error]);
+}
+- (id<MTL4CompilerTask>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
+    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options completionHandler:(MTL4NewBinaryFunctionCompletionHandler)completion {
+    RDNA4_MTL4_BUILD([self newBinaryFunctionWithDescriptor:descriptor compilerTaskOptions:options error:error]);
+}
+- (id<MTL4CompilerTask>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+    completionHandler:(MTL4NewMachineLearningPipelineStateCompletionHandler)completion {
+    RDNA4_MTL4_BUILD([self newMachineLearningPipelineStateWithDescriptor:descriptor error:error]);
+}
+#undef RDNA4_MTL4_BUILD
+@end
+
+@implementation GarnetDevice (GarnetMetal4Compiler)
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    if (descriptor.pipelineDataSetSerializer) return rdna4_mtl4_compile_error(error, @"Metal 4 pipeline serialization is unavailable");
+    return [[RDNA4MTL4Compiler alloc] initWithDevice:(id<MTLDevice>)self label:descriptor.label];
+}
+@end
+
+API_AVAILABLE(macos(26.0))
+static BOOL rdna4_mtl4_tensor_layout(MTLTensorDescriptor *descriptor, rdna4_tensor_layout *layout) {
+    _Static_assert(MTL_TENSOR_MAX_RANK == RDNA4_TENSOR_MAX_RANK, "tensor rank ABI");
+    MTLTensorExtents *shape = descriptor.dimensions, *strides = descriptor.strides;
+    const NSUInteger rank = shape.rank;
+    if (!shape || rank > RDNA4_TENSOR_MAX_RANK || (strides && strides.rank != rank) ||
+        (descriptor.usage & ~(MTLTensorUsageCompute | MTLTensorUsageRender))) return NO;
+    unsigned elementBytes;
+    switch (descriptor.dataType) {
+    case MTLTensorDataTypeInt8: case MTLTensorDataTypeUInt8: elementBytes = 1; break;
+    case MTLTensorDataTypeFloat16: case MTLTensorDataTypeBFloat16:
+    case MTLTensorDataTypeInt16: case MTLTensorDataTypeUInt16: elementBytes = 2; break;
+    case MTLTensorDataTypeFloat32:
+    case MTLTensorDataTypeInt32: case MTLTensorDataTypeUInt32: elementBytes = 4; break;
+    default: return NO;
+    }
+    int64_t extents[RDNA4_TENSOR_MAX_RANK], elementStrides[RDNA4_TENSOR_MAX_RANK];
+    for (NSUInteger dimension = 0; dimension < rank; ++dimension) {
+        extents[dimension] = [shape extentAtDimensionIndex:dimension];
+        if (strides) elementStrides[dimension] = [strides extentAtDimensionIndex:dimension];
+    }
+    return rdna4_tensor_plan(rank, extents, strides ? elementStrides : NULL, elementBytes, layout);
+}
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4Tensor : NSObject <MTLTensor>
+@property (nullable, copy, atomic) NSString *label;
+- (nullable instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
+                    descriptor:(MTLTensorDescriptor *)descriptor layout:(rdna4_tensor_layout)layout;
+@end
+
+static char rdna4_tensor_backing_key;
+static char rdna4_tensor_matrix_key;
+
+typedef struct { uint64_t address, size; NSUInteger type; } RDNA4TensorMatrixRange;
+
+GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor) {
+    RDNA4Buffer *backing = descriptor ? objc_getAssociatedObject(descriptor, &rdna4_tensor_backing_key) : nil;
+    return [backing rdna4ResourceAliasable] ? nil : backing;
+}
+
+GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor,
+    NSUInteger type, uint64_t *address, uint64_t *size) {
+    RDNA4Buffer *backing = rdna4_mtl4_tensor_backing(descriptor);
+    if (!backing) return nil;
+    NSData *data = objc_getAssociatedObject(descriptor, &rdna4_tensor_matrix_key);
+    const RDNA4TensorMatrixRange *range = data.bytes;
+    if (!range || range->type != type) return nil;
+    *address = range->address;
+    *size = range->size;
+    return backing;
+}
+
+GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint64_t resource) {
+    VkDeviceSize offset;
+    RDNA4Buffer *metadata = rdna4_mtl4_lookup_buffer(device, resource, sizeof(rdna4_tensor_gpu_descriptor), &offset);
+    if (!metadata || offset) return nil;
+    return rdna4_mtl4_tensor_backing(metadata) ? metadata : nil;
+}
+
+@implementation RDNA4Tensor {
+    RDNA4Buffer *_backing;
+    RDNA4Buffer *_gpuDescriptor;
+    MTLTensorDescriptor *_descriptor;
+    rdna4_tensor_layout _layout;
+    NSUInteger _offset;
+    BOOL _view;
+}
+- (nullable instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
+                    descriptor:(MTLTensorDescriptor *)descriptor layout:(rdna4_tensor_layout)layout {
+    if ((self = [super init])) {
+        _backing = backing;
+        _descriptor = [descriptor copy];
+        _layout = layout;
+        _offset = offset;
+        _view = view;
+        const NSUInteger rank = _descriptor.dimensions.rank;
+        int64_t extents[RDNA4_TENSOR_MAX_RANK];
+        for (NSUInteger dimension = 0; dimension < rank; ++dimension)
+            extents[dimension] = [_descriptor.dimensions extentAtDimensionIndex:dimension];
+        const uint64_t base = [backing gpuAddress];
+        rdna4_tensor_gpu_descriptor gpu;
+        if (!base || offset > UINT64_MAX - base || [backing rdna4HostReadOnly] ||
+            !rdna4_tensor_gpu_plan(rank, extents, &layout, base + offset, &gpu)) return nil;
+        _gpuDescriptor = (RDNA4Buffer *)[(id<MTLDevice>)backing.device newBufferWithBytes:&gpu
+            length:sizeof(gpu) options:MTLResourceStorageModeShared];
+        if (![_gpuDescriptor gpuAddress]) return nil;
+        objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_backing_key, backing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (rank == 2) {
+            const RDNA4TensorMatrixRange range = {.address = gpu.address, .size = layout.bytes, .type = _descriptor.dataType};
+            objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_matrix_key,
+                [NSData dataWithBytes:&range length:sizeof(range)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (view && !_descriptor.strides) {
+            NSInteger strides[RDNA4_TENSOR_MAX_RANK];
+            for (NSUInteger dimension = 0; dimension < rank; ++dimension)
+                strides[dimension] = layout.byte_strides[dimension] / layout.alignment;
+            _descriptor.strides = [[MTLTensorExtents alloc] initWithRank:rank values:rank ? strides : NULL];
+        }
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return [_backing device]; }
+- (MTLCPUCacheMode)cpuCacheMode { return [_backing cpuCacheMode]; }
+- (MTLStorageMode)storageMode { return [_backing storageMode]; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return [_backing hazardTrackingMode]; }
+- (MTLResourceOptions)resourceOptions { return [_backing resourceOptions]; }
+- (nullable id<MTLHeap>)heap { return [_backing heap]; }
+- (NSUInteger)heapOffset { return self.heap ? [_backing heapOffset] + _offset : 0; }
+- (NSUInteger)allocatedSize { return _view ? 0 : [_backing allocatedSize]; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return [_backing setPurgeableState:state]; }
+- (BOOL)isAliasable { return [_backing isAliasable]; }
+- (void)makeAliasable {
+    [NSException raise:NSInvalidArgumentException format:@"Tensor backing cannot be made aliasable through a tensor"];
+}
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)owner { return [_backing setOwnerWithIdentity:owner]; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){._impl = [_gpuDescriptor gpuAddress]}; }
+- (nullable id<MTLBuffer>)buffer { return _view ? (id<MTLBuffer>)_backing : nil; }
+- (NSUInteger)bufferOffset { return _offset; }
+- (MTLTensorExtents *)dimensions { return _descriptor.dimensions; }
+- (nullable MTLTensorExtents *)strides { return _descriptor.strides; }
+- (MTLTensorDataType)dataType { return _descriptor.dataType; }
+- (MTLTensorUsage)usage { return _descriptor.usage; }
+
+- (void)rdna4CopySlice:(MTLTensorExtents *)origin extent:(MTLTensorExtents *)extent
+                 host:(void *)host strides:(MTLTensorExtents *)strides upload:(BOOL)upload {
+    const NSUInteger rank = _descriptor.dimensions.rank;
+    uint8_t *mapped = [_backing contents];
+    if (!mapped || [_backing isAliasable] || (upload && [_backing rdna4HostReadOnly]))
+        [NSException raise:NSInvalidArgumentException format:@"Tensor backing is not accessible to the CPU"];
+    if (!host || !origin || !extent || !strides || origin.rank != rank || extent.rank != rank || strides.rank != rank)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid tensor slice arguments"];
+    int64_t shape[RDNA4_TENSOR_MAX_RANK], offsets[RDNA4_TENSOR_MAX_RANK];
+    int64_t sizes[RDNA4_TENSOR_MAX_RANK], steps[RDNA4_TENSOR_MAX_RANK];
+    for (NSUInteger dimension = 0; dimension < rank; ++dimension) {
+        shape[dimension] = [_descriptor.dimensions extentAtDimensionIndex:dimension];
+        offsets[dimension] = [origin extentAtDimensionIndex:dimension];
+        sizes[dimension] = [extent extentAtDimensionIndex:dimension];
+        steps[dimension] = [strides extentAtDimensionIndex:dimension];
+    }
+    if (!rdna4_tensor_copy_slice(rank, shape, &_layout, offsets, sizes, steps, mapped + _offset, host, upload))
+        [NSException raise:NSInvalidArgumentException format:@"Tensor slice is out of bounds or has invalid strides"];
+    if (upload) [_backing didModifyRange:NSMakeRange(_offset, _layout.bytes)];
+}
+- (void)replaceSliceOrigin:(MTLTensorExtents *)origin sliceDimensions:(MTLTensorExtents *)extent
+                 withBytes:(const void *)bytes strides:(MTLTensorExtents *)strides {
+    [self rdna4CopySlice:origin extent:extent host:(void *)bytes strides:strides upload:YES];
+}
+- (void)getBytes:(void *)bytes strides:(MTLTensorExtents *)strides
+ fromSliceOrigin:(MTLTensorExtents *)origin sliceDimensions:(MTLTensorExtents *)extent {
+    [self rdna4CopySlice:origin extent:extent host:bytes strides:strides upload:NO];
+}
+@end
+
+API_AVAILABLE(macos(26.0))
+static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSString *message) {
+    if (error) *error = [NSError errorWithDomain:MTLTensorDomain code:code userInfo:@{NSLocalizedDescriptionKey:message}];
+    return nil;
+}
+
+@implementation GarnetDevice (GarnetMetal4Tensor)
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    rdna4_tensor_layout layout;
+    if (descriptor.strides || !rdna4_mtl4_tensor_layout(descriptor, &layout) || !rdna4_mtl4_commands_available(NULL))
+        return (MTLSizeAndAlign){0};
+    return [(id<MTLDevice>)self heapBufferSizeAndAlignWithLength:layout.bytes options:descriptor.resourceOptions];
+}
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    rdna4_tensor_layout layout;
+    if (descriptor.strides || !rdna4_mtl4_tensor_layout(descriptor, &layout))
+        return rdna4_tensor_error(error, MTLTensorErrorInvalidDescriptor, @"Invalid standalone tensor descriptor");
+    RDNA4Buffer *buffer = [(id)self newBufferWithLength:layout.bytes options:descriptor.resourceOptions];
+    if (!buffer) return rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate tensor backing");
+    RDNA4Tensor *tensor = [[RDNA4Tensor alloc] initWithBacking:buffer offset:0 view:NO descriptor:descriptor layout:layout];
+    return tensor ?: rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate GPU tensor descriptor");
+}
+@end
+
+@implementation RDNA4Buffer (GarnetMetal4Tensor)
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor offset:(NSUInteger)offset
+                                          error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    rdna4_tensor_layout layout;
+    const NSUInteger length = [self length];
+    if (!rdna4_mtl4_tensor_layout(descriptor, &layout) || offset > length || layout.bytes > length - offset ||
+        offset % layout.alignment || [self isAliasable])
+        return rdna4_tensor_error(error, MTLTensorErrorInvalidDescriptor, @"Tensor view exceeds its backing buffer or is misaligned");
+    RDNA4Tensor *tensor = [[RDNA4Tensor alloc] initWithBacking:self offset:offset view:YES descriptor:descriptor layout:layout];
+    return tensor ?: rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate GPU tensor view descriptor");
+}
+@end
+
+NS_ASSUME_NONNULL_END
+#endif

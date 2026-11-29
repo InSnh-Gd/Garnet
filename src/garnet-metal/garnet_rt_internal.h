@@ -405,6 +405,12 @@ GARNET_INTERNAL_EXTERN MTLSizeAndAlign rdna4_rt_device_heap_as_size_align_with_s
 GARNET_INTERNAL_EXTERN MTLSizeAndAlign rdna4_rt_device_heap_as_size_align_with_descriptor(
     id dev, MTLAccelerationStructureDescriptor *descriptor);
 
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+#import <Metal/MTL4AccelerationStructure.h>
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_as_buffer(id device, MTL4BufferRange range, id<MTLBuffer> *out)
+    API_AVAILABLE(macos(26.0));
+#endif
+
 /* Lazily resolved VK_KHR_acceleration_structure + core query-copy entry points. */
 typedef struct {
     BOOL ready;
@@ -496,6 +502,7 @@ typedef struct {
     BOOL hasCurves;
     BOOL hasMotionGeoms;
     BOOL hasMotionTlas;
+    BOOL triangleTraceSafe;
     rdna4rt_inst_convert_pc_t instPC;
     rdna4rt_xform_transpose_pc_t *xformPCs;
     uint32_t xformDispatchCount;

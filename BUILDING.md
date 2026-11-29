@@ -99,7 +99,7 @@ export GARNET_MESA_SRC="$HOME/garnet-deps/mesa"
 export GARNET_M2V_SRC="$HOME/garnet-deps/metal2vulkan"
 ```
 
-The Mesa [Darwin fork](https://github.com/InSnh-Gd/mesa) (`garnet-radv-darwin`, MIT) builds RADV. The [metal2vulkan fork](https://github.com/InSnh-Gd/metal2vulkan) (`garnet-rdna4`, LGPL-3.0-or-later) builds the dynamically loaded translator. Garnet does not vendor the translator source.
+The Mesa [Darwin fork](https://github.com/InSnh-Gd/mesa) (`garnet-radv-darwin`, MIT) builds RADV. The [metal2vulkan fork](https://github.com/InSnh-Gd/metal2vulkan) (LGPL-3.0-or-later) builds the dynamically loaded translator. The dependency lock specifies both fork revisions.
 
 `build-all.sh` records the lockfile digest and dylib revisions in `MANIFEST.txt` (`garnet-delivery-v1`). `LOCAL-SOURCE-MANIFEST.txt` covers tracked and untracked files and declared ignored inputs (`src/garnet/firmware/` and `src/garnet-metal/spvcache/`). The script verifies each kext before and after signing and never installs or loads anything.
 

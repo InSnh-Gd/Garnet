@@ -1,7 +1,8 @@
 # Native Metal implementation
 
-`GarnetMetal.bundle` is built from 32 independent Objective-C compilation units
-compiled in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
+`GarnetMetal.bundle` builds 32 core Objective-C units and three Metal 4 units.
+Built-in MetalFX adds two more Objective-C units and the FSR 3 backend. The
+Objective-C units compile in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
 -Wall -Wextra -Werror` (see `build.sh`). Shared internal declarations live in
 `garnet_metal_internal.h`, with subsystem-private declarations in
 `garnet_resources_internal.h`, `garnet_shaders_internal.h`,
@@ -15,8 +16,8 @@ its LGPL source and replay fixtures stay in the metal2vulkan fork. Set
 `GARNET_MESA_SRC` and `GARNET_M2V_SRC` to use those checkouts.
 
 `GarnetDevice.m` is a thin single-TU compatibility bridge (`#ifndef
-GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the 32
-`garnet_*.m` units in dependency order so existing mock fixtures that `#include
+GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the
+core and Metal 4 units in dependency order so mock fixtures that `#include
 "GarnetDevice.m"` continue to compile without exporting a new runtime ABI.
 
 | Responsibility | Compilation unit |
@@ -53,6 +54,10 @@ GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the 32
 | Ray tracing acceleration structure command encoder and device/heap AS factories | `garnet_rt_encoder.m` |
 | Mesh and object shader pipelines, encoder bindings, and emulated/native draw paths | `garnet_mesh.m` |
 | `GarnetDevice` facade, System Profiler registration, GL-on-Metal drawable bridge | `garnet_device.m` |
+| Metal 4 allocator, command buffers, queues, argument tables, counter heaps, and commit feedback | `garnet_mtl4_cmd.m` |
+| Metal 4 compute, blit, acceleration structure, and render command adapters | `garnet_mtl4_enc.m` |
+| Metal 4 library and pipeline compiler, tensor storage and buffer views | `garnet_mtl4_compiler.m` |
+| Opt-in MetalFX routing, HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
 
 Single-TU headers with process-local compatibility state remain included only by
 the compilation unit that owns them (`garnet_ca_sw_compat.h`,
@@ -74,6 +79,9 @@ Tests, fixtures, and runners live under `src/garnet-metal/tests/`:
 - `make -C src/garnet-metal/tests all` builds and runs the offline C11 host
   suites (ASan + UBSan), assembled-device source-pin tests, and Python/shell
   checks without a GPU.
+- `make -C src/garnet-metal/tests vulkan` runs the RT shader binding table
+  and Metal 4 allocator replays on a Vulkan device. The `rt-air-raygen` and
+  `rt-air-triangle` targets take the fork's `rt_raygen` test output as `AIR_RAYGEN`.
 - `run-metal-test.sh` builds and runs standalone macOS `.m` mock/VM fixtures.
 - `run-compatibility.py` drives the Tier 2 compatibility manifest
   (`tier2-cases.json`).

@@ -335,6 +335,12 @@ static void test_tlas_and_instance_conversion(void) {
     CHECK((vk_out[0].custom_index_and_mask & 0x00FFFFFFu) == 0u, "default customIndex == 0");
     CHECK((vk_out[0].custom_index_and_mask >> 24) == 0xA5u, "default mask low 8 bits == 0xA5");
     CHECK((vk_out[0].sbt_offset_and_flags & 0x00FFFFFFu) == 0x12345u, "default sbtOffset");
+    CHECK(!rdna4rt_single_hit_record(vk_out, 2), "nonzero instance offset cannot address a single hit record");
+    const rdna4rt_vk_instance_t single_record[] = {
+        {.sbt_offset_and_flags = UINT32_C(0x04000000), .accel_struct_reference = 1},
+        {.sbt_offset_and_flags = UINT32_C(0x00000003), .accel_struct_reference = 0},
+    };
+    CHECK(rdna4rt_single_hit_record(single_record, 2), "instance flags and inactive instances do not address other hit records");
     CHECK((vk_out[0].sbt_offset_and_flags >> 24) == (RDNA4RT_VK_INST_DISABLE_CULLING | RDNA4RT_VK_INST_FORCE_OPAQUE),
           "default vk flags");
     CHECK(vk_out[0].accel_struct_reference == blas_addrs[1], "default blas_ref[1]");

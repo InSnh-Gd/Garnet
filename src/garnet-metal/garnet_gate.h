@@ -359,6 +359,29 @@ static inline void rdna4g_sync_result(rdna4g_sync *s, int found) {
     else if (s->strikes < RDNA4G_SYNC_STRIKES) s->strikes++;
 }
 
+enum { RDNA4G_VK14_FSR3 = 1u << 0, RDNA4G_VK14_METAL4 = 1u << 1 };
+static inline unsigned rdna4g_vulkan14_requests(int isWs, const char *metalfx,
+                                               const char *framegen, const char *metal4) {
+    if (isWs) return 0;
+    unsigned paths = metal4 && !strcmp(metal4, "1") ? RDNA4G_VK14_METAL4 : 0;
+    if ((metalfx && (!strcmp(metalfx, "fsr3") || !strcmp(metalfx, "fsr4"))) ||
+        ((!metalfx || !strcmp(metalfx, "apple")) && framegen && !strcmp(framegen, "fsr3")))
+        paths |= RDNA4G_VK14_FSR3;
+    return paths;
+}
+
+static inline int rdna4g_vulkan14_version(unsigned variant, unsigned major, unsigned minor) {
+    return variant == 0 && (major > 1 || (major == 1 && minor >= 4));
+}
+
+static inline unsigned rdna4g_fsr3_search_wave(unsigned minSize, unsigned maxSize, unsigned maxGroups,
+                                               int computeStage, int sizeControl, int fullSubgroups) {
+    if (!minSize || !computeStage || !sizeControl || !fullSubgroups) return 0;
+    if (minSize <= 32 && maxSize >= 32 && maxGroups >= 2) return 32;
+    if (minSize <= 64 && maxSize >= 64 && maxGroups >= 1) return 64;
+    return 0;
+}
+
 // ---- the GPU family claim ----
 // Advertise Mac1..2, Common1..3, MacCatalyst1..2 (deprecated aliases of Mac2 in
 // MTLDevice.h), and Metal3 for both applications and WindowServer. Apple Silicon

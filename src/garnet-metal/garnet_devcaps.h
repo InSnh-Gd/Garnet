@@ -13,11 +13,89 @@
 #define RDNA4DC_MESH_MAX_VERTICES UINT32_C(256)
 #define RDNA4DC_MESH_MAX_PRIMITIVES UINT32_C(512)
 #define RDNA4DC_IO_MAX_COMMANDS UINT32_C(8192)
+#define RDNA4DC_MATRIX_MAX_ROWS 64u
 
 typedef struct {
     uint64_t size;
     int device_local;
 } rdna4dc_heap;
+
+enum rdna4dc_matrix_type {
+    RDNA4DC_MATRIX_F16 = 1u << 0,
+    RDNA4DC_MATRIX_F32 = 1u << 1,
+    RDNA4DC_MATRIX_BF16 = 1u << 2,
+    RDNA4DC_MATRIX_E4M3 = 1u << 3,
+    RDNA4DC_MATRIX_E5M2 = 1u << 4,
+    RDNA4DC_MATRIX_FP8 = RDNA4DC_MATRIX_E4M3 | RDNA4DC_MATRIX_E5M2,
+    RDNA4DC_MATRIX_I8 = 1u << 5,
+    RDNA4DC_MATRIX_U8 = 1u << 6,
+    RDNA4DC_MATRIX_I32 = 1u << 7,
+    RDNA4DC_MATRIX_U32 = 1u << 8,
+};
+
+typedef struct {
+    uint32_t m_size, n_size, k_size;
+    int subgroup;
+    enum rdna4dc_matrix_type a_type, b_type, c_type, result_type;
+    int saturating;
+} rdna4dc_matrix_row;
+
+typedef struct {
+    size_t count;
+    uint32_t types;
+    rdna4dc_matrix_row rows[RDNA4DC_MATRIX_MAX_ROWS];
+} rdna4dc_matrix_caps;
+
+typedef struct {
+    int extension, feature, compute_stage, memory_model;
+    int float16, int8;
+    int float8_extension, float8_type, float8_matrix;
+    int bfloat16_extension, bfloat16_type, bfloat16_matrix;
+    int query_complete;
+    const rdna4dc_matrix_row *rows;
+    size_t count;
+} rdna4dc_matrix_probe;
+
+static inline int rdna4dc_matrix_queryable(const rdna4dc_matrix_probe *probe) {
+    return probe->extension && probe->feature && probe->compute_stage && probe->memory_model;
+}
+
+static inline rdna4dc_matrix_caps rdna4dc_matrix_from_probe(const rdna4dc_matrix_probe *probe) {
+    rdna4dc_matrix_caps caps = {0};
+    if (!rdna4dc_matrix_queryable(probe) || !probe->query_complete || probe->count > RDNA4DC_MATRIX_MAX_ROWS)
+        return caps;
+
+    uint32_t types = RDNA4DC_MATRIX_F32 | RDNA4DC_MATRIX_I32 | RDNA4DC_MATRIX_U32;
+    if (probe->float16) types |= RDNA4DC_MATRIX_F16;
+    if (probe->int8) types |= RDNA4DC_MATRIX_I8 | RDNA4DC_MATRIX_U8;
+    if (probe->float8_extension && probe->float8_type && probe->float8_matrix)
+        types |= RDNA4DC_MATRIX_FP8;
+    if (probe->bfloat16_extension && probe->bfloat16_type && probe->bfloat16_matrix)
+        types |= RDNA4DC_MATRIX_BF16;
+
+    for (size_t index = 0; index < probe->count; index++) {
+        const rdna4dc_matrix_row *row = &probe->rows[index];
+        if (!row->subgroup || row->m_size != 16 || row->n_size != 16 || row->k_size != 16 ||
+            !row->a_type || !row->b_type || !row->c_type || !row->result_type)
+            continue;
+        const uint32_t row_types = row->a_type | row->b_type | row->c_type | row->result_type;
+        if (row_types & ~types) continue;
+        caps.types |= row_types;
+        caps.rows[caps.count++] = *row;
+    }
+    return caps;
+}
+
+static inline int rdna4dc_tensor_matrix_supported(const rdna4dc_matrix_caps *caps,
+    enum rdna4dc_matrix_type input, enum rdna4dc_matrix_type output) {
+    if (!caps) return 0;
+    for (size_t index = 0; index < caps->count; ++index) {
+        const rdna4dc_matrix_row *row = &caps->rows[index];
+        if (!row->saturating && row->a_type == input && row->b_type == input &&
+            row->c_type == output && row->result_type == output) return 1;
+    }
+    return 0;
+}
 
 typedef struct {
     int api_1_2;
@@ -50,6 +128,7 @@ typedef struct {
     int sparse_residency_2_samples, sparse_residency_4_samples;
     int sparse_residency_8_samples, sparse_residency_16_samples;
     int sparse_residency_aliased;
+    const rdna4dc_matrix_caps *matrix;
 } rdna4dc_metal3_probe;
 
 typedef struct {
@@ -74,6 +153,7 @@ typedef struct {
     int sparse_residency_2_samples, sparse_residency_4_samples;
     int sparse_residency_8_samples, sparse_residency_16_samples;
     int sparse_residency_aliased;
+    const rdna4dc_matrix_caps *matrix;
 } rdna4dc_metal3_caps;
 
 typedef struct {
@@ -185,6 +265,7 @@ static inline rdna4dc_metal3_caps rdna4dc_metal3_from_probe(const rdna4dc_metal3
         m.sparse_residency_16_samples = p->sparse_residency_16_samples ? 1 : 0;
         m.sparse_residency_aliased = p->sparse_residency_aliased ? 1 : 0;
     }
+    if (p->matrix && p->matrix->count) m.matrix = p->matrix;
     return m;
 }
 

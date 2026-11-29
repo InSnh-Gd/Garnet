@@ -126,6 +126,11 @@
     rdna4rtr_reflection_t _rt;
     BOOL _hasAddressRegistry;
     BOOL _pushDesc;
+    VkPipeline _tracePipeline;
+    BOOL _tensorMatrix;
+    VkPipelineLayout _traceLayout;
+    RDNA4Buffer *_traceSBT;
+    VkStridedDeviceAddressRegionKHR _traceRegions[4];
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -151,6 +156,8 @@
 - (const RDNA4ArgumentTables *)argumentTables;
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;
 - (BOOL)rdna4HasAddressRegistry;
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
+- (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local;
 - (const uint32_t *)nominalLocal; - (int)mode; - (uint32_t)pcOffset; - (uint32_t)pcSize;
 - (id)reflection;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;

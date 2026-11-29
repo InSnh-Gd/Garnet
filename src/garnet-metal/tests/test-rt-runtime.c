@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "garnet_rt_runtime.h"
+#include "garnet_rt_sbt.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1397,6 +1398,30 @@ static void test_wave3_motion_runtime_table_and_ift(void) {
     rdna4rtr_ift_destroy(&t);
 }
 
+static void test_sbt_size_and_absolute_alignment(void) {
+    const rdna4rtr_sbt_limits limits = {32, 16, 64, 256};
+    const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {
+        {1, 4}, {2, 0}, {3, 17}, {0, 0},
+    };
+    rdna4rtr_sbt_layout layout;
+    CHECK(rdna4rtr_sbt_plan(&limits, sections, 0x10008, 376, &layout), "align SBT within unaligned allocation");
+    CHECK(layout.regions[RDNA4RTR_SBT_RAYGEN].offset == 56 && layout.regions[RDNA4RTR_SBT_RAYGEN].stride == 48 &&
+          layout.regions[RDNA4RTR_SBT_RAYGEN].size == 48, "one raygen record with handle and payload");
+    CHECK(layout.regions[RDNA4RTR_SBT_MISS].offset == 120 && layout.regions[RDNA4RTR_SBT_MISS].size == 64,
+          "miss begins at the next aligned device address");
+    CHECK(layout.regions[RDNA4RTR_SBT_HIT].offset == 184 && layout.regions[RDNA4RTR_SBT_HIT].stride == 64 &&
+          layout.regions[RDNA4RTR_SBT_HIT].size == 192, "aligned hit records include their payload");
+    CHECK(layout.regions[RDNA4RTR_SBT_CALLABLE].size == 0 && layout.regions[RDNA4RTR_SBT_CALLABLE].offset == 0 &&
+          layout.bytes == 376, "absent callable region consumes no bytes");
+    CHECK(!rdna4rtr_sbt_plan(&limits, sections, 0x10008, 375, &layout), "reject SBT beyond the backing allocation");
+    CHECK(!rdna4rtr_sbt_plan(&limits, sections, UINT64_MAX - 7, UINT64_MAX, &layout), "reject GPU address overflow");
+
+    const rdna4rtr_sbt_section wide[RDNA4RTR_SBT_SECTION_COUNT] = {{1, 0}, {1, 225}};
+    CHECK(!rdna4rtr_sbt_plan(&limits, wide, 0x10000, 4096, &layout), "reject stride above device limit");
+    const rdna4rtr_sbt_section two_raygen[RDNA4RTR_SBT_SECTION_COUNT] = {{2, 0}};
+    CHECK(!rdna4rtr_sbt_plan(&limits, two_raygen, 0x10000, 4096, &layout), "raygen is exactly one record");
+}
+
 int main(void) {
     test_capabilities_and_footnote10();
     test_as_reflection_json();
@@ -1407,6 +1432,7 @@ int main(void) {
     test_wave4_prim_data_table_and_abi();
     test_wave2_curve_caps_and_ift();
     test_wave3_motion_runtime_table_and_ift();
+    test_sbt_size_and_absolute_alignment();
     test_source_pins();
     printf("test-rt-runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

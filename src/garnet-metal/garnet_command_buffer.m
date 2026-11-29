@@ -11,6 +11,8 @@
 #include "garnet_vram_surf.h"
 #include "garnet_fencewait.h"
 #include "garnet_commands_internal.h"
+#include "../garnet-fx/garnet_fx_image_plan.h"
+#include "garnet_tensor_pure.h"
 
 @class RDNA4CommandBuffer;
 
@@ -129,7 +131,7 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     return YES;
 }
-static void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
+GARNET_INTERNAL void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -282,6 +284,19 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     });
     return flags;
 }
+
+@interface GarnetFXRetirement : NSObject {
+@public
+    id owner;
+    garnet_fx_submission_t submission;
+}
+@end
+
+@implementation GarnetFXRetirement
+- (void)dealloc {
+    if (submission.release) submission.release(submission.context);
+}
+@end
 
 @implementation RDNA4CommandBuffer
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)t {
@@ -604,6 +619,58 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     RDNA4LOGR("RDNA4CommandBuffer %p: vk %p begun", (__bridge void *)self, (void *)_vk);
     return self;
 }
+- (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command {
+    if (!(self = [super initWithQueue:nil retainedReferences:YES])) return nil;
+    pthread_mutex_init(&_smu, NULL);
+    _cbid = atomic_fetch_add(&rdna4cb_ids, 1) + 1;
+    _dslot = -1;
+    _mtl4Device = device;
+    _vk = command;
+    _native.blocked = true;
+    _curSegment = [RDNA4CommandSegment new];
+    _curSegment->vk = command;
+    _segments = [NSMutableArray arrayWithObject:_curSegment];
+    _refs = [NSMutableArray array];
+    _residencySnapshots = [NSMutableArray array];
+    _residencyHeapResources = [NSMutableSet set];
+    _segmentSerial = 1;
+    _pser = rdna4_fence_open();
+    return _pser ? self : nil;
+}
+- (BOOL)rdna4FinishMetal4Recording {
+    _ended = YES;
+    if (_encErr) return NO;
+    for (RDNA4Texture *texture in _curSegment->touches) {
+        if ([texture rdna4IOSLinearNeedsInit]) {
+            [self rdna4Fail:@"Metal 4 recording cannot initialize a linear IOSurface"];
+            return NO;
+        }
+    }
+    [self rdna4FlushEventWrites:_vk];
+    if (_encErr) return NO;
+    rdna4_full_barrier(_vk);
+    NSError *error = nil;
+    if (!rdna4_argument_summary_owners_encode(_curSegment->argumentIntents, _vk,
+            &_curSegment->argumentSummaryAttempts, &error)) {
+        [self rdna4Fail:error.localizedDescription ?: @"Metal 4 argument summary encoding failed"];
+        return NO;
+    }
+    rdna4_host_visibility_barrier(_vk);
+    _curSegment->ended = YES;
+    return YES;
+}
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
+    _submitAttempted = YES;
+    _curSegment->submitted = YES;
+    _curSegment->argumentSubmissionEpoch = epoch;
+    for (id intent in _curSegment->argumentIntents) rdna4_argument_sampler_submit(intent, epoch);
+}
+- (void)rdna4RetireMetal4Recording {
+    _curSegment->vk = _vk = VK_NULL_HANDLE;
+    _curSegment->done = YES;
+    [self rdna4SignalSegment:_curSegment];
+    [self rdna4PoolDone];
+}
 - (void)dealloc {
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];
@@ -689,6 +756,10 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 }
 RDNA4_DNR(RDNA4CommandBuffer)
 - (BOOL)rdna4OpenSegment:(NSError **)err {
+    if (_mtl4Device) {
+        if (err) *err = rdna4_err(55, @"Metal 4 recording cannot allocate a second command segment");
+        return NO;
+    }
     VkCommandBuffer vk = VK_NULL_HANDLE;
     if (_nq) {
         vk = [_nq rdna4TakeCmdBuf:err];
@@ -828,6 +899,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 - (void)rdna4ArgumentCheckpoint {
     if (_encErr || ![self rdna4HasArgumentWrites]) return;
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 recording cannot split an argument checkpoint"];
+        return;
+    }
     NSError *error = nil;
     // A segment boundary allows retirement before a later event-blocked writer.
     // Recording never submits or waits for a producer here.
@@ -838,6 +913,11 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error {
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 recording cannot run ordered host actions"];
+        if (error) *error = _encErr;
+        return NO;
+    }
     if (_ended || _prepared || !_curSegment || _curSegment->ended) {
         NSError *failure = rdna4_err(66, @"ordered host action encoded after command-buffer encoding ended");
         if (error) *error = failure;
@@ -989,6 +1069,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
         _hasEvents = YES;
         _native.blocked = true;
         rdna4_full_barrier(_vk);
+        return;
+    }
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 fence wait requires an update in this recording or a retired producer"];
         return;
     }
     BOOL empty = !_curSegment->hasWork && !_curSegment->waits.count && !_curSegment->signals.count &&
@@ -1202,6 +1286,91 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (void)setProtectionOptions:(NSUInteger)o { _prot = o; RDNA4_ONCE("cb setProtectionOptions: recorded only (no protected content)"); }
 - (VkCommandBuffer)vk { _native.blocked = true; if (_curSegment) _curSegment->hasWork = YES; return _vk; }
 - (VkCommandBuffer)rdna4BlitVK { if (_curSegment) _curSegment->hasWork = YES; return _vk; }
+- (id)rdna4TrackFXEncoder:(id)encoder {
+    if (!rdna4_is_ws()) _fxEncoder = encoder;
+    return encoder;
+}
+- (VkResult)rdna4EncodeFX:(const GarnetFXImageBinding *)bindings count:(NSUInteger)count
+                   fence:(id<MTLFence>)fence history:(RDNA4Fence *)history owner:(id)owner record:(GarnetFXRecord)record {
+    enum { maxImages = 16 };
+    if (!bindings || !count || count > maxImages || !record || !owner || rdna4_is_ws() ||
+        _ended || _encErr || !_curSegment || _curSegment->ended || !_vk)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    id device = [self device];
+    if (fence && (![fence isKindOfClass:RDNA4Fence.class] || [fence device] != device))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    RDNA4Texture *textures[maxImages] = {nil};
+    garnet_fx_image_t images[maxImages] = {0};
+    VkImageLayout previous[maxImages] = {0}, after[maxImages] = {0};
+    for (NSUInteger index = 0; index < count; ++index) {
+        id<MTLTexture> texture = bindings[index].texture;
+        VkFormat format = bindings[index].storageFormat;
+        BOOL writable = format != VK_FORMAT_UNDEFINED;
+        if (!texture && !writable) continue;
+        if (![texture isKindOfClass:RDNA4Texture.class] || [texture device] != device)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        textures[index] = (RDNA4Texture *)texture;
+        if (![textures[index] rdna4FXImage:&images[index] writable:writable] ||
+            (writable && images[index].format != format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        for (NSUInteger prior = 0; prior < index; ++prior) {
+            if (!textures[prior] || (!writable && bindings[prior].storageFormat == VK_FORMAT_UNDEFINED)) continue;
+            IOSurfaceRef surface = [textures[index] rdna4IOSRef];
+            if (images[index].image == images[prior].image ||
+                [textures[index] rdna4ResourceAliases:textures[prior]] ||
+                (surface && surface == [textures[prior] rdna4IOSRef]))
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    GarnetFXRetirement *retirement = [GarnetFXRetirement new];
+    if (!retirement) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    retirement->owner = owner;
+
+    id<MTLCommandEncoder> encoder = _fxEncoder;
+    _fxEncoder = nil;
+    [encoder endEncoding];
+    [self rdna4EnsureGfxSegment];
+    if (fence) [self rdna4WaitForFence:fence];
+    if (history) [self rdna4WaitForFence:history];
+    if (_encErr) return VK_ERROR_INITIALIZATION_FAILED;
+
+    for (NSUInteger index = 0; index < count; ++index)
+        if (textures[index]) previous[index] = [textures[index] layout];
+    VkResult result = VK_SUCCESS;
+    for (NSUInteger index = 0; index < count; ++index) {
+        RDNA4Texture *texture = textures[index];
+        if (!texture) continue;
+        BOOL writable = bindings[index].storageFormat != VK_FORMAT_UNDEFINED;
+        [self rdna4RetainEncoded:texture];
+        rdna4_ios_usek(self, texture, !writable, writable, RDNA4DF_W_COMPUTE);
+        if (_encErr) { result = VK_ERROR_INITIALIZATION_FAILED; break; }
+        images[index].layout = [texture layout];
+        result = garnet_fx_image_plan(&images[index], [texture rdna4IOSLinear], bindings[index].storageFormat, &after[index]);
+        if (result != VK_SUCCESS) break;
+    }
+    if (result == VK_SUCCESS) {
+        VkCommandBuffer command = [self vk];
+        rdna4_full_barrier(command);
+        for (NSUInteger index = 0; index < count; ++index)
+            if (textures[index]) rdna4_tex_to(command, textures[index], images[index].layout);
+        [self rdna4RetainEncoded:retirement];
+        result = record(command, images, &retirement->submission);
+        if (result == VK_SUCCESS) {
+            for (NSUInteger index = 0; index < count; ++index)
+                if (textures[index]) rdna4_tex_to(command, textures[index], after[index]);
+            rdna4_full_barrier(command);
+            if (fence) [self rdna4UpdateFence:fence];
+            if (history) [self rdna4UpdateFence:history];
+            if (_encErr) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        for (NSUInteger index = 0; index < count; ++index)
+            [textures[index] setLayout:previous[index]];
+        [self rdna4Fail:[NSString stringWithFormat:@"MetalFX recording failed (%d)", result]];
+    }
+    return result;
+}
 - (void)rdna4NativeRecord:(RDNA4NativeOp)op { rdna4_native_record(&_native, op); }
 - (BOOL)rdna4NativeEligible {
     if (_curSegment && _curSegment->isComputeQueue) return NO;
@@ -1212,7 +1381,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (int)rdna4NativeExecute:(bool *)fallback {
     return rdna4_native_execute(&_native, rdna4_native_bridge, RDNA4R.dev, fallback);
 }
-- (id)device { return [_nq device]; }
+- (id)device { return _mtl4Device ?: [_nq device]; }
 - (VkFence)fence { return _fence; }
 - (void)setFence:(VkFence)f { _fence = f; }
 - (void)rdna4Retain:(id)o { if (o) [_refs addObject:o]; }
@@ -2485,7 +2654,7 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
     NSUInteger need = ((n ? n : 1) + 255) & ~(NSUInteger)255;
     if (!_ring || _ringUsed > [_ring length] || need > [_ring length] - _ringUsed) {
         NSError *e = nil; NSUInteger sz = need > 262144 ? need : 262144;
-        RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[_nq device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
+        RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
         if (!nb) { [self rdna4Fail:[NSString stringWithFormat:@"upload ring: %@", e.localizedDescription]]; return NO; }
         _ring = nb; _ringUsed = 0; [self rdna4RetainArgument:nb];
     }
@@ -2599,6 +2768,8 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
         ash = (VkAccelerationStructureKHR *)buf;
     }
     uint32_t nbi = 0, nii = 0, ntv = 0, nash = 0; id dev = [self device];
+    uint64_t matrixAddress[3], matrixSize[3];
+    uint32_t matrixCount = 0, matrixOutput = UINT32_MAX;
     for (uint32_t i = 0; i < n; i++) {
         const RDNA4PB *p = &pb[i];
         w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = p->binding, .descriptorCount = p->count, .descriptorType = p->type };
@@ -2709,6 +2880,18 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                     NSMutableSet *resources = [_bufferAddressResources mutableCopy] ?: [NSMutableSet set];
                     for (uint32_t j = 0; j < 31; ++j)
                         if (st->buf[j].b) [resources addObject:st->buf[j].b];
+                    for (uint32_t tensors = p->tensorDescriptorSlots; tensors; tensors &= tensors - 1) {
+                        const RDNA4BufSlot slot = st->buf[__builtin_ctz(tensors)];
+                        RDNA4Buffer *backing = nil;
+#if __has_include(<Metal/MTL4Compiler.h>)
+                        if (_mtl4Device && !slot.off) backing = rdna4_mtl4_tensor_backing(slot.b);
+#endif
+                        if (!backing) {
+                            [self rdna4Fail:@"Metal 4 tensor binding requires a live tensor resource ID"];
+                            return NO;
+                        }
+                        [resources addObject:backing];
+                    }
                     for (id snap in _residencySnapshots) {
                         if ([snap respondsToSelector:@selector(rdna4AddBuffersToSet:device:)])
                             [(id<RDNA4ResidencySnapshotInternal>)snap rdna4AddBuffersToSet:resources device:dev];
@@ -2766,6 +2949,21 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                 uint32_t ix = (p->argumentRoot ? p->embeddedBuffer : p->binding) + k;
                 RDNA4BufSlot s = ix < 31 ? st->buf[ix] : (RDNA4BufSlot){ 0 };
                 RDNA4Buffer *b = s.b; NSUInteger off = s.off;
+                if (p->tensorMatrixType) {
+                    RDNA4Buffer *backing = nil;
+#if __has_include(<Metal/MTL4Compiler.h>)
+                    if (_mtl4Device && !off && [b device] == dev && matrixCount < 3)
+                        backing = rdna4_mtl4_tensor_matrix_range(b, p->tensorMatrixType,
+                            &matrixAddress[matrixCount], &matrixSize[matrixCount]);
+#endif
+                    if (!backing || (p->tensorMatrixWritable && [backing rdna4HostReadOnly])) {
+                        [self rdna4Fail:@"Metal tensor matrix binding requires a live tensor with the requested access"];
+                        return NO;
+                    }
+                    if (p->tensorMatrixWritable) matrixOutput = matrixCount;
+                    ++matrixCount;
+                    [self rdna4RetainEncoded:backing];
+                }
                 VkBuffer vkBuf; VkDeviceSize bVkOff; NSUInteger bLen; id bDev;
                 if (b && fromRender) {
                     vkBuf = s.vkBuf; bVkOff = s.vkOff; bLen = s.len; bDev = s.dev;
@@ -2883,6 +3081,15 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                 return NO;
             break; }
         default: [self rdna4Fail:[NSString stringWithFormat:@"%s binding %u: descriptor type %d not supported (texel buffer)", nm, p->binding, p->type]]; return NO;
+        }
+    }
+    if (matrixOutput != UINT32_MAX) {
+        for (uint32_t index = 0; index < matrixCount; ++index) {
+            if (index != matrixOutput && rdna4_tensor_ranges_overlap(matrixAddress[index], matrixSize[index],
+                    matrixAddress[matrixOutput], matrixSize[matrixOutput])) {
+                [self rdna4Fail:@"Metal tensor matrix output overlaps an input"];
+                return NO;
+            }
         }
     }
     if (pushCmd != VK_NULL_HANDLE) {

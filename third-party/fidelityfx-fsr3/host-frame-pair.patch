@@ -1,0 +1,165 @@
+--- include/FidelityFX/host/ffx_frameinterpolation.h
++++ include/FidelityFX/host/ffx_frameinterpolation.h
+@@ -253,5 +253,6 @@
+     FfxResource                         currentBackBuffer;                  ///< The current presentation color, if currentBackBuffer_HUDLess is not used, this will be used as interpolation source data.
+     FfxResource                         currentBackBuffer_HUDLess;          ///< The current presentation color without HUD content, when use it will be used as interpolation source data.
++    FfxResource                         previousInterpolationSource;
+     FfxResource                         output;                             ///< The output resource where to store the interpolated result.
+ 
+     FfxRect2D                           interpolationRect;                  ///< The area of the backbuffer that should be used for interpolation in case only a part of the screen is used e.g. due to movie bars
+--- src/components/frameinterpolation/ffx_frameinterpolation.cpp
++++ src/components/frameinterpolation/ffx_frameinterpolation.cpp
+@@ -921,6 +921,7 @@
+ {
+     FfxFrameInterpolationContext_Private*         contextPrivate = (FfxFrameInterpolationContext_Private*)(context);
+     const FfxFrameInterpolationRenderDescription* renderDesc     = &contextPrivate->renderDescription;
++    const bool explicitPrevious = params->previousInterpolationSource.resource != nullptr;
+ 
+     if (contextPrivate->refreshPipelineStates) {
+ 
+@@ -1020,6 +1021,17 @@
+         contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PRESENT_BACKBUFFER] = contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE];
+     }
+ 
++    if (explicitPrevious) {
++        FfxErrorCode result = contextPrivate->contextDescription.backendInterface.fpRegisterResource(
++            &contextPrivate->contextDescription.backendInterface,
++            &params->previousInterpolationSource, contextPrivate->effectContextId,
++            &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE]);
++        if (result != FFX_OK) return result;
++    } else {
++        contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE] =
++            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE];
++    }
++
+     if (!ffxFrameInterpolationResourceIsNull(params->dilatedDepth))
+     {
+         contextPrivate->contextDescription.backendInterface.fpRegisterResource(
+@@ -1196,7 +1208,7 @@
+         }
+ 
+         // store current buffer
+-        {
++        if (!explicitPrevious) {
+             FfxGpuJobDescription copyJobs[] = { {FFX_GPU_JOB_COPY} };
+             FfxResourceInternal  copySources[_countof(copyJobs)] = { contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE] };
+             FfxResourceInternal destSources[_countof(copyJobs)] = { contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE] };
+@@ -1231,6 +1243,7 @@
+         for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
+ 
+             const FfxInternalResourceStates* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
++            if (explicitPrevious && currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE) continue;
+             FfxResourceStates initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+             if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_READ_ONLY) initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
+             if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_RENDERTARGET) initialState = FFX_RESOURCE_STATE_RENDER_TARGET;
+--- include/FidelityFX/host/ffx_opticalflow.h
++++ include/FidelityFX/host/ffx_opticalflow.h
+@@ -108,6 +108,7 @@
+     bool             reset;             ///< A boolean value which when set to true, indicates the camera has moved discontinuously.
+     int              backbufferTransferFunction;
+     FfxFloatCoords2D minMaxLuminance;
++    FfxResource      previousColor;
+ } FfxOpticalflowDispatchDescription;
+ 
+ typedef struct FfxOpticalflowSharedResourceDescriptions {
+--- src/components/opticalflow/ffx_opticalflow.cpp
++++ src/components/opticalflow/ffx_opticalflow.cpp
+@@ -553,9 +553,13 @@
+     context->constants.minMaxLuminance[1] = params->minMaxLuminance.y;
+ 
+     const bool resetAccumulation = params->reset || context->firstExecution;
++    const bool explicitPrevious = !params->reset && params->previousColor.resource;
+     context->firstExecution = false;
+ 
+-    if (resetAccumulation) {
++    if (explicitPrevious) {
++        context->constants.frameIndex = 6;
++    }
++    else if (resetAccumulation) {
+         context->constants.frameIndex = 0;
+     }
+     else {
+@@ -672,7 +676,7 @@
+         context->uavBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW] = context->resources[opticalFlowResourceIndex];
+         context->srvBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_PREVIOUS] = context->resources[opticalFlowPreviousResourceIndex];
+ 
+-        {
++        const auto schedulePrepareLuma = [&] {
+             int32_t threadGroupSizeX = 16;
+             int32_t threadGroupSizeY = 16;
+             uint32_t threadPixelsX = 2;
+@@ -680,35 +684,48 @@
+             int32_t dispatchX = ((context->contextDescription.resolution.width + (threadPixelsX - 1)) / threadPixelsX + (threadGroupSizeX - 1)) / threadGroupSizeX;
+             int32_t dispatchY = ((context->contextDescription.resolution.height + (threadPixelsY - 1)) / threadPixelsY + (threadGroupSizeY - 1)) / threadGroupSizeY;
+             scheduleDispatch(context, &context->pipelinePrepareLuma, L"OF PrepareLuma", dispatchX, dispatchY);
++        };
++        const auto schedulePyramid = [&] {
++            scheduleDispatch(context, &context->pipelineGenerateOpticalFlowInputPyramid,
++                             L"OF GenerateOpticalFlowInputPyramid", threadGroupSizeOpticalFlowInputPyramid[0],
++                             threadGroupSizeOpticalFlowInputPyramid[1]);
++        };
++        const auto scheduleHistogram = [&] {
++            const uint32_t strataWidth = (context->contextDescription.resolution.width / 4) / HistogramsPerDim;
++            scheduleDispatch(context, &context->pipelineGenerateSCDHistogram, L"OF GenerateSCDHistogram",
++                             (strataWidth + 31) / 32, 16, HistogramsPerDim * HistogramsPerDim);
++            scheduleDispatch(context, &context->pipelineComputeSCDDivergence, L"OF ComputeSCDDivergence",
++                             HistogramsPerDim * HistogramsPerDim, HistogramShifts);
++        };
++
++        if (explicitPrevious) {
++            FfxResourceInternal previous;
++            FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface,
++                &params->previousColor, context->effectContextId, &previous));
++            const auto current = context->srvBindings[FFX_OF_BINDING_IDENTIFIER_INPUT_COLOR];
++            context->srvBindings[FFX_OF_BINDING_IDENTIFIER_INPUT_COLOR] = previous;
++            context->srvBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_INPUT] = context->resources[opticalFlowPreviousInputResourceIndex];
++            for (unsigned level = 0; level < OpticalFlowMaxPyramidLevels; ++level)
++                context->uavBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_INPUT + level] = context->resources[opticalFlowPreviousInputResourceIndex + level];
++            schedulePrepareLuma();
++            schedulePyramid();
++            scheduleHistogram();
++
++            FfxGpuJobDescription clearJob = { FFX_GPU_JOB_CLEAR_FLOAT };
++            for (auto resource : {FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_SCD_TEMP, FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_SCD_OUTPUT}) {
++                clearJob.clearJobDescriptor.target = context->uavBindings[resource];
++                FFX_VALIDATE(context->contextDescription.backendInterface.fpScheduleGpuJob(&context->contextDescription.backendInterface, &clearJob));
++            }
++            context->srvBindings[FFX_OF_BINDING_IDENTIFIER_INPUT_COLOR] = current;
++            context->srvBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_INPUT] = context->resources[opticalFlowInputResourceIndex];
++            for (unsigned level = 0; level < OpticalFlowMaxPyramidLevels; ++level)
++                context->uavBindings[FFX_OF_BINDING_IDENTIFIER_OPTICAL_FLOW_INPUT + level] = context->resources[opticalFlowInputResourceIndex + level];
+         }
+ 
+         {
+-            {
+-                scheduleDispatch(context,
+-                                 &context->pipelineGenerateOpticalFlowInputPyramid,
+-                                 L"OF GenerateOpticalFlowInputPyramid",
+-                                 threadGroupSizeOpticalFlowInputPyramid[0],
+-                                 threadGroupSizeOpticalFlowInputPyramid[1]
+-                );
+-            }
+-
+-            {
+-                {
+-                    const uint32_t threadGroupSizeX = 32;
+-                    const uint32_t threadGroupSizeY = 8;
+-                    const uint32_t strataWidth = (context->contextDescription.resolution.width / 4) / HistogramsPerDim;
+-                    const uint32_t strataHeight = context->contextDescription.resolution.height / HistogramsPerDim;
+-                    const uint32_t dispatchX = (strataWidth + threadGroupSizeX - 1) / threadGroupSizeX;
+-                    const uint32_t dispatchY = 16;
+-                    const uint32_t dispatchZ = HistogramsPerDim * HistogramsPerDim;
+-                    scheduleDispatch(context, &context->pipelineGenerateSCDHistogram, L"OF GenerateSCDHistogram", dispatchX, dispatchY, dispatchZ);
+-                }
+-                {
+-                    const uint32_t dispatchX = HistogramsPerDim * HistogramsPerDim;
+-                    const uint32_t dispatchY = HistogramShifts;
+-                    scheduleDispatch(context, &context->pipelineComputeSCDDivergence, L"OF ComputeSCDDivergence", dispatchX, dispatchY);
+-                }
+-            }
++            schedulePrepareLuma();
++            schedulePyramid();
++            scheduleHistogram();
+ 
+             FfxDimensions2D opticalFlowTextureSizes[OpticalFlowMaxPyramidLevels];
+             const int pyramidMaxIterations = advancedAlgorithmIterations;

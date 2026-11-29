@@ -10,6 +10,7 @@
 #include "garnet_texture_transfer.h"
 #include "garnet_buffer_ranges.h"
 #include "garnet_resources_internal.h"
+#include "garnet_sparse_internal.h"
 
 @implementation RDNA4Buffer (Textures)
 // Linear textures over this buffer (public -newTextureWithDescriptor:offset:bytesPerRow:, SPI -newLinearTexture..., -newTiledTexture...): see RDNA4Texture initWithDevice:descriptor:buffer:
@@ -541,6 +542,25 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     if (!_viewSwz && _levels <= 1 && !_aspects) return _view;
     if (rdna4td_is_layered2d(_tdk)) return [self rdna4AttViewLevel:0 layer:0 layerCount:[self rdna4Layers]];
     return [self rdna4AttViewLevel:0];
+}
+- (BOOL)rdna4FXImage:(garnet_fx_image_t *)image writable:(BOOL)writable {
+    RDNA4Texture *root = [self rdna4ImageRoot];
+    VkImage vkImage = [root vkImage];
+    if (!vkImage || !_view || [self textureType] != MTLTextureType2D || [root rdna4Samples] != 1 ||
+        [root isKindOfClass:RDNA4SparseTexture.class] || [root rdna4ResourceAliasable] ||
+        [root storageMode] == MTLStorageModeMemoryless || !_w || !_h || _w > UINT32_MAX || _h > UINT32_MAX)
+        return NO;
+    if (writable && (!(root->_usage & MTLTextureUsageShaderWrite) || _levels > 1 || _viewSwz ||
+                     [self rdna4IsDS] || [self rdna4HostReadOnly]))
+        return NO;
+    if ([self rdna4IsDS]) {
+        VkFormatProperties properties;
+        vkGetPhysicalDeviceFormatProperties(RDNA4R.pd, _fmt->vk, &properties);
+        if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return NO;
+    }
+    *image = (garnet_fx_image_t){.image = vkImage, .view = _view, .format = _fmt->vk,
+        .layout = [root layout], .extent = {(uint32_t)_w, (uint32_t)_h}};
+    return YES;
 }
 - (void)rdna4AdoptHeap:(RDNA4Heap *)h offset:(NSUInteger)o size:(NSUInteger)sz bid:(uint64_t)bid {
     _hpHeap = h; _hpOff = o; _hpSize = sz; _hpId = bid;

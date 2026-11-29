@@ -21,6 +21,7 @@ NOARG_TESTS := \
   test-binary-archive \
   test-compute-icb \
   test-counters-amp \
+  test-devcaps \
   test-dispflip \
   test-dynlib-vft \
   test-gather-caps \
@@ -31,6 +32,8 @@ NOARG_TESTS := \
   test-impcache \
   test-io-residency \
   test-mesh-runtime \
+  test-mtl4-pure \
+  test-mtl4-tensor \
   test-null-remap \
   test-null-shape \
   test-rt-accel \
@@ -81,9 +84,39 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%: %.c | $(BUILD)
-	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+RT_SBT_SHADERS := $(addprefix $(BUILD)/rt-sbt-smoke.,rgen.spv rcall.spv rmiss.spv rint.spv rahit.spv rchit.spv)
+RT_TRIANGLE_SHADERS := $(addprefix $(BUILD)/rt-sbt-smoke.triangle.,rmiss.spv rchit.spv)
+
+vulkan: rt-sbt metal4-pool
+
+rt-sbt: $(BUILD)/test-rt-sbt-vulkan $(RT_SBT_SHADERS)
+	"$<" $(foreach shader,$(RT_SBT_SHADERS),"$(shader)")
+
+rt-air-raygen: $(BUILD)/test-rt-sbt-vulkan $(wordlist 2,6,$(RT_SBT_SHADERS))
+	"$<" "$(AIR_RAYGEN)" $(foreach shader,$(wordlist 2,6,$(RT_SBT_SHADERS)),"$(shader)") --air
+
+rt-air-triangle: $(BUILD)/test-rt-sbt-vulkan $(RT_TRIANGLE_SHADERS)
+	"$<" "$(AIR_RAYGEN)" $(foreach shader,$(RT_TRIANGLE_SHADERS),"$(shader)") --triangle
+
+metal4-pool: $(BUILD)/test-metal4-pool-vulkan
+	"$<"
+
+metal4-tensor: $(BUILD)/test-mtl4-tensor
+	"$<"
+
+$(BUILD)/test-metal4-pool-vulkan $(BUILD)/test-rt-sbt-vulkan: LDFLAGS += -lvulkan
+$(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
+$(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h ../garnet_rt_triangle_spv.h
+$(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
+
+$(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
+	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"
+	spirv-val --target-env vulkan1.2 "$@"
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all host assembled py clean
+.DELETE_ON_ERROR:
+.PHONY: all host assembled py clean vulkan rt-sbt rt-air-raygen rt-air-triangle metal4-pool metal4-tensor
