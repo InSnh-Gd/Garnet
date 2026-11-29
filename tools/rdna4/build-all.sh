@@ -366,17 +366,6 @@ bundle_spv_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type 
 bundle_meta_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
 [ "$bundle_spv_count" -eq "$metal_spv_count" ] && [ "$bundle_meta_count" -eq "$metal_meta_count" ] || \
     fail 'Bundled Metal shader cache does not match its source asset set'
-record_input OUTPUT_METAL_BUNDLE "$payload/GarnetMetal.bundle.tar"
-record_input OUTPUT_METAL_EXECUTABLE "$bundle/Contents/MacOS/GarnetMetal"
-record_input OUTPUT_METAL_INFO "$bundle/Contents/Info.plist"
-record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
-record_input OUTPUT_METAL_XLATE "$bundle/Contents/Resources/libgarnetxlate.dylib"
-record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
-mkdir -p "$work/unsigned"
-cp "$bundle/Contents/MacOS/GarnetMetal" "$work/unsigned/GarnetMetal"
-codesign --remove-signature "$work/unsigned/GarnetMetal" \
-    || fail 'Cannot remove the Metal executable signature for identity comparison'
-record_input OUTPUT_METAL_UNSIGNED_EXECUTABLE "$work/unsigned/GarnetMetal"
 record_input OUTPUT_GARNET_EXECUTABLE "$payload/Garnet.kext/Contents/MacOS/$(plist_value "$payload/Garnet.kext/Contents/Info.plist" CFBundleExecutable)"
 record_input OUTPUT_GARNET_INFO_PLIST "$payload/Garnet.kext/Contents/Info.plist"
 record_input OUTPUT_GARNETACCEL_EXECUTABLE "$accel_kext/Contents/MacOS/$(plist_value "$accel_kext/Contents/Info.plist" CFBundleExecutable)"
@@ -419,6 +408,17 @@ else
     cmp -s "$work/signed-ref/libgarnetxlate.dylib" "$bundle/Contents/Resources/libgarnetxlate.dylib" \
         || fail 'Bundled XLATE differs from ad-hoc signed GARNET_XLATE_LIB'
 fi
+record_input OUTPUT_METAL_BUNDLE "$payload/GarnetMetal.bundle.tar"
+record_input OUTPUT_METAL_EXECUTABLE "$bundle/Contents/MacOS/GarnetMetal"
+record_input OUTPUT_METAL_INFO "$bundle/Contents/Info.plist"
+record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
+record_input OUTPUT_METAL_XLATE "$bundle/Contents/Resources/libgarnetxlate.dylib"
+record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
+mkdir -p "$work/unsigned"
+cp "$bundle/Contents/MacOS/GarnetMetal" "$work/unsigned/GarnetMetal"
+codesign --remove-signature "$work/unsigned/GarnetMetal" \
+    || fail 'Cannot remove the Metal executable signature for identity comparison'
+record_input OUTPUT_METAL_UNSIGNED_EXECUTABLE "$work/unsigned/GarnetMetal"
 if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
 fi

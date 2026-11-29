@@ -30,7 +30,17 @@ sign_one() {
         --pem-file "$ca_dir/intermediate.cert.pem" \
         --pem-file "$ca_dir/root.cert.pem" \
         "$item" "$tmp/$base"
-    "$RCODESIGN" verify "$tmp/$base" >/dev/null || fail "rcodesign verify failed: $item"
+    if [ -d "$tmp/$base" ]; then
+        if command -v codesign >/dev/null 2>&1; then
+            codesign --verify --deep --strict "$tmp/$base" >/dev/null || fail "codesign verify failed: $item"
+        fi
+        for bin in "$tmp/$base"/Contents/MacOS/*; do
+            [ -f "$bin" ] || continue
+            "$RCODESIGN" verify "$bin" >/dev/null || fail "rcodesign verify failed: $bin"
+        done
+    else
+        "$RCODESIGN" verify "$tmp/$base" >/dev/null || fail "rcodesign verify failed: $item"
+    fi
     rm -rf "$item"
     mv "$tmp/$base" "$parent/$base"
 }
