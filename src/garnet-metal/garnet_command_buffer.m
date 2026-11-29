@@ -308,7 +308,9 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 
 @implementation RDNA4MTL4SuperQueue
 - (instancetype)initWithMetal4Device:(id<MTLDevice>)device {
-    if (!(self = [super initWithDevice:device descriptor:[MTLCommandQueueDescriptor new]])) return nil;
+    id desc = nil;
+    if (@available(macOS 15.0, *)) desc = [MTLCommandQueueDescriptor new];
+    if (!(self = [super initWithDevice:device descriptor:desc])) return nil;
     _mtl4Dev = device;
     return self;
 }
