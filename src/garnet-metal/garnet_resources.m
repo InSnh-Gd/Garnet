@@ -6,6 +6,23 @@
 #include "garnet_metal_internal.h"
 #endif
 
+#include "garnet_mtl4_pure.h"
+
+static garnet_bda_map_t rdna4_mtl4_addresses;
+static NSMapTable<NSNumber *, RDNA4Buffer *> *rdna4_mtl4_buffers;
+static pthread_mutex_t rdna4_mtl4_address_lock = PTHREAD_MUTEX_INITIALIZER;
+
+GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress address,
+    VkDeviceSize length, VkDeviceSize *offset) {
+    pthread_mutex_lock(&rdna4_mtl4_address_lock);
+    VkBuffer handle;
+    RDNA4Buffer *buffer = nil;
+    if (rdna4mtl4_bda_lookup(&rdna4_mtl4_addresses, address, length, &handle, offset))
+        buffer = [rdna4_mtl4_buffers objectForKey:@(address - *offset)];
+    pthread_mutex_unlock(&rdna4_mtl4_address_lock);
+    return buffer && buffer.device == device && ![buffer rdna4ResourceAliasable] && [buffer vkBuffer] == handle ? buffer : nil;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // P1 "memory pooling" (garnet_pool.h decides, this block does the Vulkan calls). ON only when /private/tmp/rdna4m-pool exists, latched ONCE when the device is
 // created; OFF = every call site below runs the code that was there before (the `else` branches are the old lines, unchanged).
@@ -1650,6 +1667,7 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 }
 - (void)dealloc {
     const BOOL heapBacked = _hpHeap && _hpBlk;
+    [self rdna4UnregisterAddress];
     RDNA4_HEAP_DEALLOC;
     if (RDNA4R.ok && !heapBacked) {
         if (_vkbuf) vkDestroyBuffer(RDNA4R.dev, _vkbuf, NULL);
@@ -1673,7 +1691,10 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 - (RDNA4Heap *)rdna4ResourceHeap { return _hpHeap; }
 - (NSUInteger)rdna4ResourceHeapOffset { return (_hpHeap && [_hpHeap type] == MTLHeapTypePlacement) ? _hpOff : 0; }
 - (BOOL)rdna4ResourceAliasable { return _hpAl; }
-- (void)rdna4ResourceMakeAliasable { RDNA4_HEAP_RETIRE; }
+- (void)rdna4ResourceMakeAliasable {
+    RDNA4_HEAP_RETIRE;
+    [self rdna4UnregisterAddress];
+}
 - (BOOL)rdna4ResourceAliases:(id)other {
     return _hpHeap && _hpBlk && [_hpHeap rdna4Block:_hpBlk offset:_hpBindOff size:_hpPhysSize aliases:other];
 }
@@ -1694,13 +1715,42 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
     _hpDedicated = _hpAl = NO; _hpOff = _hpSize = 0; _noacct = NO;
 }
 - (void)rdna4DestroyRetiredBacking {
+    [self rdna4UnregisterAddress];
     if (_hpBacking) [_hpBacking destroyHandles];
     else if (RDNA4R.ok && _vkbuf) vkDestroyBuffer(RDNA4R.dev, _vkbuf, NULL);
     _vkbuf = VK_NULL_HANDLE; _ptr = NULL; _gpuAddress = 0;
 }
 - (void *)contents { return _ptr; }
 - (NSUInteger)length { return _len; }
-- (uint64_t)gpuAddress { return _gpuAddress; }
+- (void)rdna4UnregisterAddress {
+    if (!(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4)) return;
+    pthread_mutex_lock(&rdna4_mtl4_address_lock);
+    if (_mtl4AddressRegistered) {
+        rdna4mtl4_bda_remove(&rdna4_mtl4_addresses, _gpuAddress, _vkbuf);
+        [rdna4_mtl4_buffers removeObjectForKey:@(_gpuAddress)];
+        _mtl4AddressRegistered = NO;
+    }
+    pthread_mutex_unlock(&rdna4_mtl4_address_lock);
+}
+- (uint64_t)gpuAddress {
+    if (!_gpuAddress || !(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4)) return _gpuAddress;
+    pthread_mutex_lock(&rdna4_mtl4_address_lock);
+    if (!_mtl4AddressRegistered && !_hpAl) {
+        garnet_bda_map_t *map = &rdna4_mtl4_addresses;
+        if (map->count == map->capacity && map->capacity <= SIZE_MAX / sizeof(*map->entries) / 2) {
+            size_t capacity = map->capacity ? map->capacity * 2 : 64;
+            rdna4mtl4_bda_entry *entries = realloc(map->entries, capacity * sizeof(*entries));
+            if (entries) { map->entries = entries; map->capacity = capacity; }
+        }
+        if (rdna4mtl4_bda_insert(map, _gpuAddress, _len, _vkbuf)) {
+            if (!rdna4_mtl4_buffers) rdna4_mtl4_buffers = [NSMapTable strongToWeakObjectsMapTable];
+            [rdna4_mtl4_buffers setObject:self forKey:@(_gpuAddress)];
+            _mtl4AddressRegistered = YES;
+        }
+    }
+    pthread_mutex_unlock(&rdna4_mtl4_address_lock);
+    return _gpuAddress;
+}
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }

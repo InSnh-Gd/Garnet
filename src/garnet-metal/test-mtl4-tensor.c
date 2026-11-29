@@ -35,6 +35,11 @@ int main(void) {
     const int64_t padded[] = {1, 16, 192};
     assert(rdna4_tensor_plan(3, shape, padded, 2, &layout));
     assert(layout.byte_strides[1] == 32 && layout.byte_strides[2] == 384 && layout.bytes == 4942);
+    rdna4_tensor_gpu_descriptor gpu;
+    assert(rdna4_tensor_gpu_plan(3, shape, &layout, UINT64_C(0x100000002), &gpu));
+    assert(gpu.address == UINT64_C(0x100000002) && gpu.rank == 3 && gpu.element_bytes == 2);
+    assert(gpu.extents[2] == 13 && gpu.byte_strides[2] == 384 && gpu.extents[3] == 0);
+    assert(!rdna4_tensor_gpu_plan(3, shape, &layout, UINT64_MAX - 3, &gpu));
     const int64_t overlap[] = {1, 6, 192};
     assert(!rdna4_tensor_plan(3, shape, overlap, 2, &layout));
     const int64_t invalid[] = {7, -1, 13};

@@ -809,6 +809,7 @@ typedef struct {
     BOOL _noacct;   // heap resource: the heap's size is in rdna4_alloc_total, not this buffer's memory
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
+    BOOL _mtl4AddressRegistered;
 }
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts heap:(RDNA4Heap *)heap error:(NSError **)err;
@@ -3713,6 +3714,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4nc_stage_writes(const RDNA4StageState *state, N
 GARNET_INTERNAL_EXTERN void rdna4_argument_stage_resources(NSMutableSet *resources, NSMutableSet *writable,
         const RDNA4PB *bindings, uint32_t count, const RDNA4StageState *state, NSArray *arguments);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_argument_resource_token_bindless(id object, id device, BOOL texture, BOOL markBindless);
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress address,
+    VkDeviceSize length, VkDeviceSize *offset);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_dummy_buffer(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture_write(id dev);

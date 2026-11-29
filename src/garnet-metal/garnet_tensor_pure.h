@@ -14,6 +14,30 @@ typedef struct {
     unsigned alignment;
 } rdna4_tensor_layout;
 
+typedef struct {
+    uint64_t address;
+    uint64_t extents[RDNA4_TENSOR_MAX_RANK];
+    uint64_t byte_strides[RDNA4_TENSOR_MAX_RANK];
+    uint32_t rank, element_bytes;
+} rdna4_tensor_gpu_descriptor;
+
+_Static_assert(sizeof(rdna4_tensor_gpu_descriptor) == 272, "tensor descriptor size");
+_Static_assert(offsetof(rdna4_tensor_gpu_descriptor, byte_strides) == 136, "tensor descriptor strides");
+
+static inline bool rdna4_tensor_gpu_plan(size_t rank, const int64_t *extents,
+    const rdna4_tensor_layout *layout, uint64_t address, rdna4_tensor_gpu_descriptor *out) {
+    if (rank > RDNA4_TENSOR_MAX_RANK || !address || address % layout->alignment ||
+        layout->bytes - 1 > UINT64_MAX - address) return false;
+    rdna4_tensor_gpu_descriptor descriptor = {.address = address, .rank = (uint32_t)rank,
+        .element_bytes = layout->alignment};
+    for (size_t dimension = 0; dimension < rank; ++dimension) {
+        descriptor.extents[dimension] = (uint64_t)extents[dimension];
+        descriptor.byte_strides[dimension] = layout->byte_strides[dimension];
+    }
+    *out = descriptor;
+    return true;
+}
+
 static inline bool rdna4_tensor_plan(size_t rank, const int64_t *extents, const int64_t *strides,
                                      unsigned element_bytes, rdna4_tensor_layout *out) {
     if (rank > RDNA4_TENSOR_MAX_RANK || (element_bytes != 1 && element_bytes != 2 && element_bytes != 4) ||

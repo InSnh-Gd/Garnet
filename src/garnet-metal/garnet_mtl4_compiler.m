@@ -329,18 +329,29 @@ static BOOL rdna4_mtl4_tensor_layout(MTLTensorDescriptor *descriptor, rdna4_tens
 API_AVAILABLE(macos(26.0))
 @interface RDNA4Tensor : NSObject <MTLTensor>
 @property (nullable, copy, atomic) NSString *label;
-- (instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
+- (nullable instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
                     descriptor:(MTLTensorDescriptor *)descriptor layout:(rdna4_tensor_layout)layout;
 @end
 
+static char rdna4_tensor_backing_key;
+
+GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint64_t resource) {
+    VkDeviceSize offset;
+    RDNA4Buffer *metadata = rdna4_mtl4_lookup_buffer(device, resource, sizeof(rdna4_tensor_gpu_descriptor), &offset);
+    if (!metadata || offset) return nil;
+    RDNA4Buffer *backing = objc_getAssociatedObject(metadata, &rdna4_tensor_backing_key);
+    return backing && ![backing rdna4ResourceAliasable] ? metadata : nil;
+}
+
 @implementation RDNA4Tensor {
     RDNA4Buffer *_backing;
+    RDNA4Buffer *_gpuDescriptor;
     MTLTensorDescriptor *_descriptor;
     rdna4_tensor_layout _layout;
     NSUInteger _offset;
     BOOL _view;
 }
-- (instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
+- (nullable instancetype)initWithBacking:(RDNA4Buffer *)backing offset:(NSUInteger)offset view:(BOOL)view
                     descriptor:(MTLTensorDescriptor *)descriptor layout:(rdna4_tensor_layout)layout {
     if ((self = [super init])) {
         _backing = backing;
@@ -348,8 +359,19 @@ API_AVAILABLE(macos(26.0))
         _layout = layout;
         _offset = offset;
         _view = view;
+        const NSUInteger rank = _descriptor.dimensions.rank;
+        int64_t extents[RDNA4_TENSOR_MAX_RANK];
+        for (NSUInteger dimension = 0; dimension < rank; ++dimension)
+            extents[dimension] = [_descriptor.dimensions extentAtDimensionIndex:dimension];
+        const uint64_t base = [backing gpuAddress];
+        rdna4_tensor_gpu_descriptor gpu;
+        if (!base || offset > UINT64_MAX - base || [backing rdna4HostReadOnly] ||
+            !rdna4_tensor_gpu_plan(rank, extents, &layout, base + offset, &gpu)) return nil;
+        _gpuDescriptor = (RDNA4Buffer *)[(id<MTLDevice>)backing.device newBufferWithBytes:&gpu
+            length:sizeof(gpu) options:MTLResourceStorageModeShared];
+        if (![_gpuDescriptor gpuAddress]) return nil;
+        objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_backing_key, backing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (view && !_descriptor.strides) {
-            const NSUInteger rank = _descriptor.dimensions.rank;
             NSInteger strides[RDNA4_TENSOR_MAX_RANK];
             for (NSUInteger dimension = 0; dimension < rank; ++dimension)
                 strides[dimension] = layout.byte_strides[dimension] / layout.alignment;
@@ -372,7 +394,7 @@ API_AVAILABLE(macos(26.0))
     [NSException raise:NSInvalidArgumentException format:@"Tensor backing cannot be made aliasable through a tensor"];
 }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)owner { return [_backing setOwnerWithIdentity:owner]; }
-- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){._impl = [_gpuDescriptor gpuAddress]}; }
 - (nullable id<MTLBuffer>)buffer { return _view ? (id<MTLBuffer>)_backing : nil; }
 - (NSUInteger)bufferOffset { return _offset; }
 - (MTLTensorExtents *)dimensions { return _descriptor.dimensions; }
@@ -430,7 +452,8 @@ static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSS
         return rdna4_tensor_error(error, MTLTensorErrorInvalidDescriptor, @"Invalid standalone tensor descriptor");
     RDNA4Buffer *buffer = [(id)self newBufferWithLength:layout.bytes options:descriptor.resourceOptions];
     if (!buffer) return rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate tensor backing");
-    return [[RDNA4Tensor alloc] initWithBacking:buffer offset:0 view:NO descriptor:descriptor layout:layout];
+    RDNA4Tensor *tensor = [[RDNA4Tensor alloc] initWithBacking:buffer offset:0 view:NO descriptor:descriptor layout:layout];
+    return tensor ?: rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate GPU tensor descriptor");
 }
 @end
 
@@ -443,7 +466,8 @@ static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSS
     if (!rdna4_mtl4_tensor_layout(descriptor, &layout) || offset > length || layout.bytes > length - offset ||
         offset % layout.alignment || [self isAliasable])
         return rdna4_tensor_error(error, MTLTensorErrorInvalidDescriptor, @"Tensor view exceeds its backing buffer or is misaligned");
-    return [[RDNA4Tensor alloc] initWithBacking:self offset:offset view:YES descriptor:descriptor layout:layout];
+    RDNA4Tensor *tensor = [[RDNA4Tensor alloc] initWithBacking:self offset:offset view:YES descriptor:descriptor layout:layout];
+    return tensor ?: rdna4_tensor_error(error, MTLTensorErrorInternalError, @"Cannot allocate GPU tensor view descriptor");
 }
 @end
 
