@@ -24,6 +24,10 @@ typedef struct {
 _Static_assert(sizeof(rdna4_tensor_gpu_descriptor) == 272, "tensor descriptor size");
 _Static_assert(offsetof(rdna4_tensor_gpu_descriptor, byte_strides) == 136, "tensor descriptor strides");
 
+static inline bool rdna4_tensor_ranges_overlap(uint64_t left, uint64_t left_size, uint64_t right, uint64_t right_size) {
+    return left_size && right_size && (left <= right ? right - left < left_size : left - right < right_size);
+}
+
 static inline bool rdna4_tensor_gpu_plan(size_t rank, const int64_t *extents,
     const rdna4_tensor_layout *layout, uint64_t address, rdna4_tensor_gpu_descriptor *out) {
     if (rank > RDNA4_TENSOR_MAX_RANK || !address || address % layout->alignment ||

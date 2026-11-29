@@ -584,6 +584,8 @@ typedef struct {
     BOOL addressTable;
     uint32_t addressTableVersion;
     uint32_t tensorDescriptorSlots;
+    NSUInteger tensorMatrixType;
+    BOOL tensorMatrixWritable;
     BOOL embedded;
     uint32_t embeddedBuffer;
     uint32_t embeddedOffset;
@@ -686,6 +688,7 @@ typedef struct {
     BOOL meshShader, objectShader, multiDrawIndirect;
     BOOL deferredHostOps, accelStruct, rayQuery, rtPositionFetch;
     BOOL tracePipeline;
+    BOOL tensorMatrixWave32, storageBuffer8BitAccess, storageBuffer16BitAccess;
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR traceProperties;
     VkPhysicalDeviceLimits traceLimits;
     PFN_vkCreateRayTracingPipelinesKHR createTracePipeline;
@@ -1419,6 +1422,7 @@ typedef struct {
     BOOL _hasAddressRegistry;
     BOOL _pushDesc;
     VkPipeline _tracePipeline;
+    BOOL _tensorMatrix;
     VkPipelineLayout _traceLayout;
     RDNA4Buffer *_traceSBT;
     VkStridedDeviceAddressRegionKHR _traceRegions[4];
@@ -3736,6 +3740,8 @@ GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDevice
     VkDeviceSize length, VkDeviceSize *offset);
 #if __has_include(<Metal/MTL4Compiler.h>)
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor);
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor,
+    NSUInteger type, uint64_t *address, uint64_t *size);
 #endif
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_dummy_buffer(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture(id dev);

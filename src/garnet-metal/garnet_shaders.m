@@ -2611,6 +2611,8 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
         }
     }
     uint32_t tensorDescriptorSlots = 0;
+    unsigned matrixWrites = 0;
+    const BOOL tensorMatrix = meta[@"tensor_matrix"] != nil;
     for (NSDictionary *bd in bindingMetadata) {
         if (![bd[@"type_name"] isEqual:@"garnet_tensor_descriptor_v1"]) continue;
         uint64_t slot = 0;
@@ -2623,6 +2625,31 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             return NO;
         }
         tensorDescriptorSlots |= UINT32_C(1) << slot;
+        if (tensorMatrix) {
+            RDNA4PB *binding = NULL;
+            for (uint32_t index = 0; index < nb; ++index)
+                if (pb[index].binding == slot && pb[index].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && pb[index].count == 1)
+                    binding = &pb[index];
+            const BOOL writable = [bd[@"access"] isEqual:@"ReadWrite"];
+            if (!binding || (!writable && ![bd[@"access"] isEqual:@"ReadOnly"])) {
+                free(bnd); free(pb);
+                if (err) *err = rdna4_err(49, @"Invalid Metal tensor matrix descriptor");
+                return NO;
+            }
+#if __has_include(<Metal/MTL4Compiler.h>)
+            if ([meta[@"tensor_matrix"] isEqual:@"f16"]) binding->tensorMatrixType = writable ? MTLDataTypeFloat : MTLDataTypeHalf;
+            else if ([meta[@"tensor_matrix"] isEqual:@"bf16"]) binding->tensorMatrixType = writable ? MTLDataTypeFloat : MTLDataTypeBFloat;
+            else if ([meta[@"tensor_matrix"] isEqual:@"i8"]) binding->tensorMatrixType = writable ? MTLDataTypeInt : MTLDataTypeChar;
+            else if ([meta[@"tensor_matrix"] isEqual:@"u8"]) binding->tensorMatrixType = writable ? MTLDataTypeUInt : MTLDataTypeUChar;
+#endif
+            if (!binding->tensorMatrixType) {
+                free(bnd); free(pb);
+                if (err) *err = rdna4_err(49, @"Unsupported Metal tensor matrix data type");
+                return NO;
+            }
+            binding->tensorMatrixWritable = writable;
+            matrixWrites += writable;
+        }
     }
     BOOL foundTensorRegistry = NO;
     for (NSDictionary *bd in bindingMetadata) {
@@ -2671,7 +2698,8 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             return NO;
         }
     }
-    if (tensorDescriptorSlots && !foundTensorRegistry) {
+    if ((tensorMatrix && (__builtin_popcount(tensorDescriptorSlots) != 3 || matrixWrites != 1 || nb != 3)) ||
+        (!tensorMatrix && tensorDescriptorSlots && !foundTensorRegistry)) {
         free(bnd); free(pb);
         if (err) *err = rdna4_err(49, @"Metal 4 tensor bindings require a buffer-address registry");
         return NO;

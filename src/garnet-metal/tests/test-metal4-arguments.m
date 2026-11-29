@@ -93,6 +93,13 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [view getBytes:readback strides:strides fromSliceOrigin:origin sliceDimensions:extent];
     assert(!memcmp(input, readback, sizeof(input)));
     assert(![backing newTensorWithDescriptor:tensor offset:60 error:&error] && error.code == MTLTensorErrorInvalidDescriptor);
+    MTLHeapDescriptor *heapDescriptor = [MTLHeapDescriptor new];
+    heapDescriptor.storageMode = MTLStorageModePrivate;
+    heapDescriptor.size = [device heapBufferSizeAndAlignWithLength:64 options:MTLResourceStorageModePrivate].size;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:heapDescriptor];
+    id<MTLBuffer> heapBacking = [heap newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+    id<MTLTensor> heapView = [heapBacking newTensorWithDescriptor:tensor offset:16 error:&error];
+    assert(heap && heapView.heap == heap && heapView.heapOffset == heapBacking.heapOffset + 16 && heapView.gpuResourceID._impl);
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
     assert(compiler && compiler.device == device);
     MTL4LibraryDescriptor *libraryDesc = [MTL4LibraryDescriptor new];
@@ -189,6 +196,106 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     puts("Metal 4 public command buffers retired in one commit and reused their allocator");
 }
 
+static void test_tensor_matrix(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    MTL4LibraryDescriptor *source = [MTL4LibraryDescriptor new];
+    source.options = [MTLCompileOptions new];
+    source.options.languageVersion = MTLLanguageVersion4_0;
+    source.source = @"#include <metal_tensor>\n"
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "using namespace metal; using namespace mpp;\n"
+        "kernel void tensor_gemm(tensor<device half, dextents<int, 2>> a [[buffer(0)]],\n"
+        "                        tensor<device half, dextents<int, 2>> b [[buffer(1)]],\n"
+        "                        tensor<device float, dextents<int, 2>> c [[buffer(2)]],\n"
+        "                        uint2 group [[threadgroup_position_in_grid]]) {\n"
+        "    constexpr auto desc = tensor_ops::matmul2d_descriptor(16, 16, 0);\n"
+        "    tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;\n"
+        "    auto left = a.slice(0, group.y * 16);\n"
+        "    auto right = b.slice(group.x * 16, 0);\n"
+        "    auto result = c.slice(group.x * 16, group.y * 16);\n"
+        "    op.run(left, right, result);\n"
+        "}\n";
+    id<MTLLibrary> library = [compiler newLibraryWithDescriptor:source error:&error];
+    if (!library) fprintf(stderr, "Metal 4 GEMM library: %s\n", error.localizedDescription.UTF8String);
+    assert(library);
+    MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
+    function.library = library;
+    function.name = @"tensor_gemm";
+    MTL4ComputePipelineDescriptor *compute = [MTL4ComputePipelineDescriptor new];
+    compute.computeFunctionDescriptor = function;
+    id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:&error];
+    if (!pipeline) fprintf(stderr, "Metal 4 GEMM pipeline: %s\n", error.localizedDescription.UTF8String);
+    assert(pipeline && pipeline.threadExecutionWidth == 32);
+
+    MTL4ArgumentTableDescriptor *bindings = [MTL4ArgumentTableDescriptor new];
+    bindings.maxBufferBindCount = 3;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:bindings error:&error];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandBuffer> command = [device newCommandBuffer];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    assert(table && allocator && queue && command && event);
+
+    const NSInteger configs[][3] = {{16, 16, 16}, {19, 23, 17}};
+    enum { stride = 32 };
+    const uint16_t halves[] = {0xbc00, 0x0000, 0x3c00, 0x4000};
+    for (NSUInteger test = 0; test < sizeof(configs) / sizeof(configs[0]); ++test) {
+        NSInteger rows = configs[test][0], columns = configs[test][1], inner = configs[test][2];
+        const NSInteger shapes[][2] = {{inner, rows}, {columns, inner}, {columns, rows}};
+        const NSInteger steps[] = {1, stride};
+        id<MTLBuffer> backing[3];
+        id<MTLTensor> tensors[3];
+        for (NSUInteger index = 0; index < 3; ++index) {
+            MTLTensorDescriptor *descriptor = [MTLTensorDescriptor new];
+            descriptor.usage = MTLTensorUsageCompute;
+            descriptor.dataType = index == 2 ? MTLTensorDataTypeFloat32 : MTLTensorDataTypeFloat16;
+            descriptor.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shapes[index]];
+            descriptor.strides = [[MTLTensorExtents alloc] initWithRank:2 values:steps];
+            backing[index] = [device newBufferWithLength:(index == 2 ? sizeof(float) : sizeof(uint16_t)) * stride * stride
+                options:MTLResourceStorageModeShared];
+            tensors[index] = [backing[index] newTensorWithDescriptor:descriptor offset:0 error:&error];
+            assert(tensors[index]);
+            [table setResource:tensors[index].gpuResourceID atBufferIndex:index];
+        }
+        uint16_t *left = backing[0].contents, *right = backing[1].contents;
+        float *output = backing[2].contents;
+        for (NSInteger row = 0; row < rows; ++row)
+            for (NSInteger kIndex = 0; kIndex < inner; ++kIndex) left[row * stride + kIndex] = halves[(row + 3 * kIndex) % 4];
+        for (NSInteger kIndex = 0; kIndex < inner; ++kIndex)
+            for (NSInteger column = 0; column < columns; ++column) right[kIndex * stride + column] = halves[(3 * kIndex + column) % 4];
+        for (NSInteger index = 0; index < stride * stride; ++index) output[index] = -987;
+
+        [command beginCommandBufferWithAllocator:allocator];
+        id<MTL4ComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        assert(encoder);
+        [encoder setComputePipelineState:pipeline];
+        [encoder setArgumentTable:table];
+        [encoder dispatchThreadgroups:MTLSizeMake((columns + 15) / 16, (rows + 15) / 16, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [encoder endEncoding];
+        [command endCommandBuffer];
+        id<MTL4CommandBuffer> commands[] = {command};
+        [queue commit:commands count:1];
+        [queue signalEvent:event value:test + 1];
+        assert([event waitUntilSignaledValue:test + 1 timeoutMS:5000]);
+        [allocator reset];
+        for (NSInteger row = 0; row < stride; ++row) {
+            for (NSInteger column = 0; column < stride; ++column) {
+                if (row >= rows || column >= columns) {
+                    assert(output[row * stride + column] == -987);
+                    continue;
+                }
+                double expected = 0;
+                for (NSInteger kIndex = 0; kIndex < inner; ++kIndex)
+                    expected += (double)((row + 3 * kIndex) % 4 - 1) * ((3 * kIndex + column) % 4 - 1);
+                assert(output[row * stride + column] == expected);
+            }
+        }
+        printf("Metal 4 GEMM matched all %ld outputs and preserved padding\n", (long)(rows * columns));
+    }
+}
+
 static void test_arguments(void) API_AVAILABLE(macos(26.0)) {
     _Static_assert((uint64_t)MTLStageVertex == RDNA4MTL4_STAGE_VERTEX &&
                    (uint64_t)MTLStageFragment == RDNA4MTL4_STAGE_FRAGMENT &&
@@ -242,11 +349,12 @@ int main(int argc, const char **argv) {
     if (@available(macOS 26.0, *)) {
         @autoreleasepool {
             test_arguments();
-            if (argc == 2 && !strcmp(argv[1], "--commands")) {
+            if (argc == 2 && (!strcmp(argv[1], "--commands") || !strcmp(argv[1], "--matrix"))) {
                 setenv("GARNET_METAL4", "1", 1);
                 id<MTLDevice> device = (id<MTLDevice>)[GarnetDevice new];
                 assert(device && ![device supportsFamily:MTLGPUFamilyMetal4]);
-                test_commands(device);
+                if (!strcmp(argv[1], "--matrix")) test_tensor_matrix(device);
+                else test_commands(device);
             } else if (argc != 1) return 2;
         }
     }

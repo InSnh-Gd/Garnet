@@ -1600,6 +1600,22 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     NSDictionary *preMeta = meta;
     spv = rdna4_gpu_argument_spv(spv, &meta, deadline, err);
     if (!spv) return nil;
+    id matrix = meta[@"tensor_matrix"];
+    if (matrix) {
+        enum rdna4dc_matrix_type input = 0, output = RDNA4DC_MATRIX_F32;
+        if ([matrix isEqual:@"f16"]) input = RDNA4DC_MATRIX_F16;
+        else if ([matrix isEqual:@"bf16"]) input = RDNA4DC_MATRIX_BF16;
+        else if ([matrix isEqual:@"i8"]) { input = RDNA4DC_MATRIX_I8; output = RDNA4DC_MATRIX_I32; }
+        else if ([matrix isEqual:@"u8"]) { input = RDNA4DC_MATRIX_U8; output = RDNA4DC_MATRIX_U32; }
+        const BOOL storage = output == RDNA4DC_MATRIX_F32 ? RDNA4R.storageBuffer16BitAccess : RDNA4R.storageBuffer8BitAccess;
+        if (!RDNA4R.tensorMatrixWave32 || !storage ||
+            !rdna4dc_tensor_matrix_supported(rdna4_device_caps().metal3.matrix, input, output) ||
+            ![meta[@"kernel_dispatch"] isEqual:@"Workgroups"] || ![meta[@"local_size"] isEqual:@[@32, @1, @1]]) {
+            if (err) *err = rdna4_err(62, @"Metal tensor matrix configuration is unavailable on this device");
+            return nil;
+        }
+        _tensorMatrix = YES;
+    }
     _vftOwnerToken = rdna4_vft_next_owner_token();
     NSDictionary *vftMeta = (meta && meta[@"visible_function_tables"]) ? meta : preMeta;
     if (!rdna4x_parse_vft_from_meta(vftMeta, &_vft, err)) return nil;
@@ -1753,8 +1769,13 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         VkSpecializationMapEntry me[] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { RDNA4_LUMA_WORKGROUP_SPEC, 12, 4 } };
         uint32_t data[] = { l[0], l[1], l[2], (uint32_t)(bytes / RDNA4_LUMA_ELEMENT_BYTES) };
         VkSpecializationInfo si = { bytes ? 4u : 3u, me, bytes ? sizeof data : 3 * sizeof(*data), data };
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo matrixWave = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
         VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = _pl,
-            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = _mode ? &si : NULL } };
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = _tensorMatrix ? &matrixWave : NULL,
+                .flags = _tensorMatrix ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = _mode ? &si : NULL } };
         VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
         pc = rdna4_ba_vkcache();
@@ -1983,6 +2004,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return rdna4_device_caps().invocations; }
 - (NSUInteger)threadExecutionWidth {
+    if (_tensorMatrix) return 32;
     rdna4dc_caps caps = rdna4_device_caps();
     return rdna4dc_thread_execution_width(&caps);
 }

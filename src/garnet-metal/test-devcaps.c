@@ -31,6 +31,10 @@ static void test_cooperative_matrix(void) {
         .query_complete = 1, .rows = rows, .count = sizeof rows / sizeof rows[0],
     };
     rdna4dc_matrix_caps caps = rdna4dc_matrix_from_probe(&probe);
+    CHECK("tensor matmul requires the exact non-saturating input and accumulation tuple",
+        rdna4dc_tensor_matrix_supported(&caps, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32) &&
+        !rdna4dc_tensor_matrix_supported(&caps, RDNA4DC_MATRIX_BF16, RDNA4DC_MATRIX_F32) &&
+        !rdna4dc_tensor_matrix_supported(&caps, RDNA4DC_MATRIX_U8, RDNA4DC_MATRIX_I32));
     CHECK("16x16x16 compute subgroup matrix caps preserve ordered component types and saturation",
         caps.count == 4 && caps.rows[0].result_type == RDNA4DC_MATRIX_F32 &&
         caps.rows[1].result_type == RDNA4DC_MATRIX_BF16 &&

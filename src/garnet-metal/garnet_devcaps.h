@@ -86,6 +86,17 @@ static inline rdna4dc_matrix_caps rdna4dc_matrix_from_probe(const rdna4dc_matrix
     return caps;
 }
 
+static inline int rdna4dc_tensor_matrix_supported(const rdna4dc_matrix_caps *caps,
+    enum rdna4dc_matrix_type input, enum rdna4dc_matrix_type output) {
+    if (!caps) return 0;
+    for (size_t index = 0; index < caps->count; ++index) {
+        const rdna4dc_matrix_row *row = &caps->rows[index];
+        if (!row->saturating && row->a_type == input && row->b_type == input &&
+            row->c_type == output && row->result_type == output) return 1;
+    }
+    return 0;
+}
+
 typedef struct {
     int api_1_2;
     int shader_int64;

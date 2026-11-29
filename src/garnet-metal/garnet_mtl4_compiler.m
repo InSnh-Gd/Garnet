@@ -362,10 +362,25 @@ API_AVAILABLE(macos(26.0))
 @end
 
 static char rdna4_tensor_backing_key;
+static char rdna4_tensor_matrix_key;
+
+typedef struct { uint64_t address, size; NSUInteger type; } RDNA4TensorMatrixRange;
 
 GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor) {
     RDNA4Buffer *backing = descriptor ? objc_getAssociatedObject(descriptor, &rdna4_tensor_backing_key) : nil;
     return [backing rdna4ResourceAliasable] ? nil : backing;
+}
+
+GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor,
+    NSUInteger type, uint64_t *address, uint64_t *size) {
+    RDNA4Buffer *backing = rdna4_mtl4_tensor_backing(descriptor);
+    if (!backing) return nil;
+    NSData *data = objc_getAssociatedObject(descriptor, &rdna4_tensor_matrix_key);
+    const RDNA4TensorMatrixRange *range = data.bytes;
+    if (!range || range->type != type) return nil;
+    *address = range->address;
+    *size = range->size;
+    return backing;
 }
 
 GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint64_t resource) {
@@ -403,6 +418,11 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
             length:sizeof(gpu) options:MTLResourceStorageModeShared];
         if (![_gpuDescriptor gpuAddress]) return nil;
         objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_backing_key, backing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (rank == 2) {
+            const RDNA4TensorMatrixRange range = {.address = gpu.address, .size = layout.bytes, .type = _descriptor.dataType};
+            objc_setAssociatedObject(_gpuDescriptor, &rdna4_tensor_matrix_key,
+                [NSData dataWithBytes:&range length:sizeof(range)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         if (view && !_descriptor.strides) {
             NSInteger strides[RDNA4_TENSOR_MAX_RANK];
             for (NSUInteger dimension = 0; dimension < rank; ++dimension)

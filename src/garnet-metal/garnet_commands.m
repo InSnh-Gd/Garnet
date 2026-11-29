@@ -7,6 +7,7 @@
 #endif
 #include "../garnet-fx/garnet_fx_image_plan.h"
 #include "garnet_luma_workgroup.h"
+#include "garnet_tensor_pure.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // Common helpers for the 10b-10d classes.
@@ -3634,6 +3635,8 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
         ash = (VkAccelerationStructureKHR *)buf;
     }
     uint32_t nbi = 0, nii = 0, ntv = 0, nash = 0; id dev = [self device];
+    uint64_t matrixAddress[3], matrixSize[3];
+    uint32_t matrixCount = 0, matrixOutput = UINT32_MAX;
     for (uint32_t i = 0; i < n; i++) {
         const RDNA4PB *p = &pb[i];
         w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = p->binding, .descriptorCount = p->count, .descriptorType = p->type };
@@ -3813,6 +3816,21 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                 uint32_t ix = (p->argumentRoot ? p->embeddedBuffer : p->binding) + k;
                 RDNA4BufSlot s = ix < 31 ? st->buf[ix] : (RDNA4BufSlot){ 0 };
                 RDNA4Buffer *b = s.b; NSUInteger off = s.off;
+                if (p->tensorMatrixType) {
+                    RDNA4Buffer *backing = nil;
+#if __has_include(<Metal/MTL4Compiler.h>)
+                    if (_mtl4Device && !off && [b device] == dev && matrixCount < 3)
+                        backing = rdna4_mtl4_tensor_matrix_range(b, p->tensorMatrixType,
+                            &matrixAddress[matrixCount], &matrixSize[matrixCount]);
+#endif
+                    if (!backing || (p->tensorMatrixWritable && [backing rdna4HostReadOnly])) {
+                        [self rdna4Fail:@"Metal tensor matrix binding requires a live tensor with the requested access"];
+                        return NO;
+                    }
+                    if (p->tensorMatrixWritable) matrixOutput = matrixCount;
+                    ++matrixCount;
+                    [self rdna4RetainEncoded:backing];
+                }
                 VkBuffer vkBuf; VkDeviceSize bVkOff; NSUInteger bLen; id bDev;
                 if (b && fromRender) {
                     vkBuf = s.vkBuf; bVkOff = s.vkOff; bLen = s.len; bDev = s.dev;
@@ -3930,6 +3948,15 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                 return NO;
             break; }
         default: [self rdna4Fail:[NSString stringWithFormat:@"%s binding %u: descriptor type %d not supported (texel buffer)", nm, p->binding, p->type]]; return NO;
+        }
+    }
+    if (matrixOutput != UINT32_MAX) {
+        for (uint32_t index = 0; index < matrixCount; ++index) {
+            if (index != matrixOutput && rdna4_tensor_ranges_overlap(matrixAddress[index], matrixSize[index],
+                    matrixAddress[matrixOutput], matrixSize[matrixOutput])) {
+                [self rdna4Fail:@"Metal tensor matrix output overlaps an input"];
+                return NO;
+            }
         }
     }
     if (pushCmd != VK_NULL_HANDLE) {

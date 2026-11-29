@@ -1763,7 +1763,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             VkPhysicalDeviceVulkan12Properties indexing = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
             if (pp.apiVersion >= VK_API_VERSION_1_2) sg.pNext = &indexing;
             if (pp.apiVersion >= VK_API_VERSION_1_3) indexing.pNext = &m4;
-            if (eligible14 & RDNA4G_VK14_FSR3) m4.pNext = &waveRange;
+            if (eligible14) m4.pNext = &waveRange;
             VkPhysicalDeviceMaintenance3Properties m3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &sg };
             VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
             vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2);
@@ -2305,9 +2305,13 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             dq,
             { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = hasDedicatedComputeQF ? cqfi : qfi, .queueCount = 1, .pQueuePriorities = &prio }
         };
-        if (fsr3Compute) {
+        const BOOL tensorWave32 = (eligible14 & RDNA4G_VK14_METAL4) && enabled12.bufferDeviceAddress &&
+            ef.shaderInt64 && matrixCaps.count && fsrSearchWave == 32;
+        if (fsr3Compute || tensorWave32) {
             enabled13.subgroupSizeControl = VK_TRUE;
             enabled13.computeFullSubgroups = VK_TRUE;
+        }
+        if (fsr3Compute) {
             derivativesFeat.computeDerivativeGroupQuads = VK_FALSE;
             derivativesFeat.pNext = enabled13.pNext;
             enabled13.pNext = &derivativesFeat;
@@ -2426,6 +2430,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         r = vkCreateCommandPool(RDNA4R.dev, &opc, NULL, &RDNA4R.opool);   // one-shot uploads (replaceRegion, getBytes)
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(8, [NSString stringWithFormat:@"vkCreateCommandPool(one-shot) = %d", r]); goto fail; }
         RDNA4R.vulkan14Paths = (fsr3Compute ? RDNA4G_VK14_FSR3 : 0) | (metal4Commands ? RDNA4G_VK14_METAL4 : 0);
+        RDNA4R.tensorMatrixWave32 = tensorWave32 && enabled13.subgroupSizeControl && metal4Commands;
+        RDNA4R.storageBuffer8BitAccess = enabled12.storageBuffer8BitAccess;
+        RDNA4R.storageBuffer16BitAccess = enabled11.storageBuffer16BitAccess;
         RDNA4R.fsrSearchWave = fsr3Compute ? fsrSearchWave : 0;
         if (fsr3Compute) RDNA4LOG("radv: FSR 3.1 optical flow search subgroup size %u", fsrSearchWave);
         if (requested14)

@@ -40,6 +40,10 @@ int main(void) {
     assert(gpu.address == UINT64_C(0x100000002) && gpu.rank == 3 && gpu.element_bytes == 2);
     assert(gpu.extents[2] == 13 && gpu.byte_strides[2] == 384 && gpu.extents[3] == 0);
     assert(!rdna4_tensor_gpu_plan(3, shape, &layout, UINT64_MAX - 3, &gpu));
+    assert(rdna4_tensor_ranges_overlap(100, 20, 119, 4));
+    assert(rdna4_tensor_ranges_overlap(UINT64_MAX, 1, UINT64_MAX - 3, 4));
+    assert(!rdna4_tensor_ranges_overlap(100, 20, 120, 4));
+    assert(!rdna4_tensor_ranges_overlap(120, 4, 100, 20));
     const int64_t overlap[] = {1, 6, 192};
     assert(!rdna4_tensor_plan(3, shape, overlap, 2, &layout));
     const int64_t invalid[] = {7, -1, 13};
