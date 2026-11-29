@@ -213,6 +213,14 @@ typedef struct {
     uint64_t accel_struct_reference; /* 64-bit BLAS VkDeviceAddress (0 = inactive) */
 } rdna4rt_vk_instance_t;
 
+static inline int rdna4rt_single_hit_record(const rdna4rt_vk_instance_t *instances, uint32_t count) {
+    for (uint32_t index = 0; index < count; ++index) {
+        if (instances[index].accel_struct_reference &&
+            (instances[index].sbt_offset_and_flags & UINT32_C(0x00ffffff))) return 0;
+    }
+    return 1;
+}
+
 typedef struct {
     rdna4rt_packed_float4x3_t transform;
     uint32_t options;
@@ -1321,6 +1329,7 @@ typedef struct {
     uint64_t topology_hash;
     uint32_t compacted_queried;
     uint32_t geom_ift_base;
+    uint32_t triangle_trace_safe;
 } rdna4rt_accel_meta_t;
 
 static inline void rdna4rt_meta_init(
@@ -1386,6 +1395,7 @@ static inline rdna4rt_err_t rdna4rt_state_apply_build(
     dst->topology_hash = topology_hash;
     dst->compacted_queried = 0u;
     dst->geom_ift_base = 0u;
+    dst->triangle_trace_safe = 0u;
     return RDNA4RT_OK;
 }
 
@@ -1466,6 +1476,7 @@ static inline rdna4rt_err_t rdna4rt_state_apply_compact(
     dst->topology_hash = src->topology_hash;
     dst->compacted_queried = 0u;
     dst->geom_ift_base = src->geom_ift_base;
+    dst->triangle_trace_safe = src->triangle_trace_safe;
     return RDNA4RT_OK;
 }
 

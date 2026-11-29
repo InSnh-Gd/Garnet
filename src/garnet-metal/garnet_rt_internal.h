@@ -102,6 +102,7 @@ typedef struct {
     BOOL hasCurves;
     BOOL hasMotionGeoms;
     BOOL hasMotionTlas;
+    BOOL triangleTraceSafe;
     rdna4rt_inst_convert_pc_t instPC;
     rdna4rt_xform_transpose_pc_t *xformPCs;
     uint32_t xformDispatchCount;

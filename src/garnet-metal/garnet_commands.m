@@ -6756,16 +6756,21 @@ RDNA4_ENCODER_SHARED
     uint32_t traceExtent[3];
     if (!indirect && !threadgroupBytes && s && ![_cb rdna4CurrentSegmentIsCompute] &&
         [_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
-        rdna4_full_barrier(cmd);
-        [_pso rdna4Trace:cmd descriptor:s extent:traceExtent local:nom];
-        rdna4_full_barrier(cmd);
-        if (canCache) {
-            _boundSet = VK_NULL_HANDLE;
-            _compStateDirty = YES;
+        const rdna4rtr_as_reflection_t *reflection = [_pso rdna4RtAsRefl];
+        const rdna4rtr_as_binding_t *entry = &reflection->entries[0];
+        GarnetAccelerationStructure *scene = _st.rt.as[entry->metal_index];
+        if ([scene rdna4MetaSnapshot].triangle_trace_safe) {
+            rdna4_full_barrier(cmd);
+            [_pso rdna4Trace:cmd descriptor:s extent:traceExtent local:nom];
+            rdna4_full_barrier(cmd);
+            if (canCache) {
+                _boundSet = VK_NULL_HANDLE;
+                _compStateDirty = YES;
+            }
+            _pendingSerialBarrier = NO;
+            [_cb rdna4ArgumentCheckpoint];
+            return;
         }
-        _pendingSerialBarrier = NO;
-        [_cb rdna4ArgumentCheckpoint];
-        return;
     }
     [_cb rdna4BindArguments:[_pso argumentTables] point:VK_PIPELINE_BIND_POINT_COMPUTE layout:layout];
     if (indirect || [_pso mode] == 0) {   // Whole workgroups, with CPU or GPU dispatch counts.

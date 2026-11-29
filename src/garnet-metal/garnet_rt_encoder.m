@@ -249,6 +249,12 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     (void)rdna4rt_state_apply_build_ex(&dstMeta, plan.kind, plan.metalSizes.acceleration_structure_size,
                                        plan.usage, plan.geomCount, plan.topologyHash, plan.geomIftBase);
+    if (RDNA4R.tracePipeline && plan.kind == RDNA4RT_KIND_BLAS && !plan.hasMotionGeoms) {
+        plan.triangleTraceSafe = YES;
+        for (uint32_t index = 0; index < plan.geomCount; ++index)
+            plan.triangleTraceSafe &= plan.vkGeoms[index].geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    }
+    dstMeta.triangle_trace_safe = plan.triangleTraceSafe;
     [dstAS rdna4SetMeta:dstMeta];
     rdna4_rt_plan_free(&plan);
 }
@@ -492,6 +498,8 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     (void)rdna4rt_state_apply_refit_ex(
         &srcMeta, &dstMeta, plan.kind, reqAsSize,
         plan.geomCount, checkTopo, (uint64_t)options, plan.geomIftBase);
+    if (!rdna4rt_refit_is_prim_data_only((uint64_t)options) && plan.kind == RDNA4RT_KIND_TLAS)
+        dstMeta.triangle_trace_safe = plan.triangleTraceSafe;
     [dstAS rdna4SetMeta:dstMeta];
     rdna4_rt_plan_free(&plan);
 }

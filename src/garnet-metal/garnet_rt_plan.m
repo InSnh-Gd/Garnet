@@ -1564,6 +1564,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                                        descType == RDNA4RT_INST_DESC_INDIRECT_MOTION);
             NSUInteger blasCount = (descType == RDNA4RT_INST_DESC_INDIRECT ||
                                     descType == RDNA4RT_INST_DESC_INDIRECT_MOTION) ? 0u : blasList.count;
+            BOOL triangleTraceSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
             uint64_t *blasAddrs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasAddrs)) : NULL;
             uint32_t *blasIftOffsets = blasCount ? (uint32_t *)calloc(blasCount, sizeof(*blasIftOffsets)) : NULL;
             uint64_t *blasLocalAabbs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasLocalAabbs)) : NULL;
@@ -1590,6 +1591,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                 }
                 blasAddrs[bi] = bhandle->_deviceAddress;
                 blasIftOffsets[bi] = bmeta.geom_ift_base;
+                triangleTraceSafe &= bmeta.triangle_trace_safe != 0;
                 blasLocalAabbs[bi] = bhandle->_localAabbBuf ? (uint64_t)bhandle->_localAabbBuf->_addr : 0u;
                 [retainedObjects addObject:blas];
                 [retainedObjects addObject:bhandle];
@@ -1730,6 +1732,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                     if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"TLAS instance conversion failed: %s", rdna4rt_err_str(ce)]);
                     return NO;
                 }
+                plan->triangleTraceSafe = triangleTraceSafe && rdna4rt_single_hit_record(stg->_map, tplan.instance_count);
             }
             vkInstAddr = stg->_addr;
             plan->tlasInstStgBuf = stg->_buf;
