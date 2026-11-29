@@ -11,6 +11,7 @@ Options:
   --iokit             Link IOKit and IOSurface
   --metalfx           Link MetalFX
   --quartz            Link QuartzCore and CoreGraphics
+  --appkit            Link AppKit
   --build-only        Compile without executing
   -h, --help          Show this help
 
@@ -31,6 +32,7 @@ while [ "$#" -gt 0 ]; do
         --iokit) extra_flags+=(-framework IOKit -framework IOSurface); shift ;;
         --metalfx) extra_flags+=(-framework MetalFX); shift ;;
         --quartz) extra_flags+=(-framework QuartzCore -framework CoreGraphics); shift ;;
+        --appkit) extra_flags+=(-framework AppKit); shift ;;
         --build-only) build_only=1; shift ;;
         --) shift; break ;;
         -*) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
