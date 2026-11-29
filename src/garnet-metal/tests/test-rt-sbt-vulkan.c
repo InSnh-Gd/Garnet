@@ -95,7 +95,8 @@ static VkShaderModule read_module(VkDevice device, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const int air = argc == 8 && strcmp(argv[7], "--air") == 0;
+    const int triangle = argc == 5 && strcmp(argv[4], "--triangle") == 0;
+    const int air = triangle || (argc == 8 && strcmp(argv[7], "--air") == 0);
     CHECK(argc == 7 || air);
 
     VkInstance instance;
@@ -123,7 +124,8 @@ int main(int argc, char **argv) {
     CHECK(family < count);
     free(families);
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipeline_feature = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, .rayTracingPipeline = VK_TRUE};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, .rayTracingPipeline = VK_TRUE,
+        .rayTraversalPrimitiveCulling = triangle};
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_feature = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR,
         .shaderFloatControls2 = VK_TRUE};
@@ -171,9 +173,12 @@ int main(int argc, char **argv) {
         VK_SHADER_STAGE_MISS_BIT_KHR, VK_SHADER_STAGE_INTERSECTION_BIT_KHR, VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
         VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
     VkPipelineShaderStageCreateInfo stages[6];
-    for (uint32_t index = 0; index < 6; ++index)
+    const uint32_t stage_count = triangle ? 3 : 6;
+    for (uint32_t index = 0; index < stage_count; ++index) {
+        const uint32_t role = triangle && index ? (index == 1 ? 2 : 5) : index;
         stages[index] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = stage_flags[index], .module = read_module(device, argv[index + 1]), .pName = "main"};
+            .stage = stage_flags[role], .module = read_module(device, argv[index + 1]), .pName = "main"};
+    }
     VkRayTracingShaderGroupCreateInfoKHR groups[4];
     for (uint32_t index = 0; index < 3; ++index) {
         groups[index] = (VkRayTracingShaderGroupCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
@@ -183,12 +188,18 @@ int main(int argc, char **argv) {
     groups[3] = (VkRayTracingShaderGroupCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR, .generalShader = VK_SHADER_UNUSED_KHR,
         .intersectionShader = 3, .anyHitShader = 4, .closestHitShader = 5};
+    if (triangle) {
+        groups[2] = groups[3];
+        groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+        groups[2].intersectionShader = groups[2].anyHitShader = VK_SHADER_UNUSED_KHR;
+        groups[2].closestHitShader = 2;
+    }
     VkPipeline pipeline;
     VK_CHECK(vkCreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
         &(VkRayTracingPipelineCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
-            .stageCount = 6, .pStages = stages, .groupCount = 4, .pGroups = groups,
+            .stageCount = stage_count, .pStages = stages, .groupCount = triangle ? 3 : 4, .pGroups = groups,
             .maxPipelineRayRecursionDepth = 1, .layout = layout}, NULL, &pipeline));
-    for (uint32_t index = 0; index < 6; ++index) vkDestroyShaderModule(device, stages[index].module, NULL);
+    for (uint32_t index = 0; index < stage_count; ++index) vkDestroyShaderModule(device, stages[index].module, NULL);
 
     enum { invocations = 64, output_bytes = invocations * sizeof(uint32_t) };
     const uint32_t seed = 4099;
@@ -197,7 +208,7 @@ int main(int argc, char **argv) {
     const rdna4rtr_sbt_limits limits = {rt.shaderGroupHandleSize, rt.shaderGroupHandleAlignment,
         rt.shaderGroupBaseAlignment, rt.maxShaderGroupStride};
     const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {
-        [RDNA4RTR_SBT_RAYGEN] = {1, sizeof(seed)}, [RDNA4RTR_SBT_CALLABLE] = {2, sizeof callable_data[0]},
+        [RDNA4RTR_SBT_RAYGEN] = {1, sizeof(seed)}, [RDNA4RTR_SBT_CALLABLE] = {triangle ? 0 : 2, sizeof callable_data[0]},
         [RDNA4RTR_SBT_MISS] = {1, sizeof(miss_data)}, [RDNA4RTR_SBT_HIT] = {1, sizeof(hit_data)}};
     const VkDeviceSize alignment = properties.properties.limits.minStorageBufferOffsetAlignment;
     const VkDeviceSize sbt_capacity = 4 * (VkDeviceSize)limits.base_alignment + 5 * (VkDeviceSize)limits.max_stride;
@@ -228,7 +239,7 @@ int main(int argc, char **argv) {
     const rdna4rtr_sbt_region *record = &sbt.regions[RDNA4RTR_SBT_RAYGEN];
     const rdna4rtr_sbt_region *calls = &sbt.regions[RDNA4RTR_SBT_CALLABLE];
     const VkStridedDeviceAddressRegionKHR raygen = {address + 1 + record->offset, record->stride, record->size};
-    const VkStridedDeviceAddressRegionKHR callable = {address + 1 + calls->offset, calls->stride, calls->size};
+    const VkStridedDeviceAddressRegionKHR callable = {triangle ? 0 : address + 1 + calls->offset, calls->stride, calls->size};
     const rdna4rtr_sbt_region *misses = &sbt.regions[RDNA4RTR_SBT_MISS], *hits = &sbt.regions[RDNA4RTR_SBT_HIT];
     const VkStridedDeviceAddressRegionKHR miss = {address + 1 + misses->offset, misses->stride, misses->size};
     const VkStridedDeviceAddressRegionKHR hit = {address + 1 + hits->offset, hits->stride, hits->size};
@@ -239,11 +250,11 @@ int main(int argc, char **argv) {
     memcpy(shader_record + limits.handle_bytes, &seed, sizeof(seed));
     uint8_t *miss_record = (uint8_t *)mapped + 1 + misses->offset;
     uint8_t *hit_record = (uint8_t *)mapped + 1 + hits->offset;
-    VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, 2, 1, limits.handle_bytes, miss_record));
-    VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, 3, 1, limits.handle_bytes, hit_record));
+    VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, triangle ? 1 : 2, 1, limits.handle_bytes, miss_record));
+    VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, triangle ? 2 : 3, 1, limits.handle_bytes, hit_record));
     memcpy(miss_record + limits.handle_bytes, &miss_data, sizeof(miss_data));
     memcpy(hit_record + limits.handle_bytes, &hit_data, sizeof(hit_data));
-    for (uint32_t index = 0; index < 2; ++index) {
+    for (uint32_t index = 0; index < sections[RDNA4RTR_SBT_CALLABLE].count; ++index) {
         uint8_t *call_record = (uint8_t *)mapped + 1 + calls->offset + index * calls->stride;
         VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, 1, 1, limits.handle_bytes, call_record));
         memcpy(call_record + limits.handle_bytes, callable_data[index], sizeof callable_data[index]);
@@ -327,14 +338,14 @@ int main(int argc, char **argv) {
         if (air) {
             float distance;
             memcpy(&distance, &output[index], sizeof(distance));
-            CHECK(distance == 2.0f);
+            CHECK(distance == (triangle && (index & 1) ? 100.0f : 2.0f));
         } else {
             const uint32_t *data = callable_data[index & 1];
             const uint32_t outcome = ((index & 3) == 1 || (index & 3) == 2) ? miss_data : hit_data + 21;
             CHECK(output[index] == seed + data[0] * index * index + data[1] + outcome);
         }
     }
-    printf("%s matched %u/%u output words\n", air ? "AIR ray generation with triangle ray queries" :
+    printf("%s matched %u/%u output words\n", triangle ? "AIR triangle trace hits and misses" : air ? "AIR ray generation with triangle ray queries" :
         "Two callable records, procedural hit group and miss", invocations, invocations);
     vkDestroyCommandPool(device, commands, NULL);
     vkDestroyDescriptorPool(device, pool, NULL);

@@ -10,6 +10,9 @@ rt-sbt: $(BUILD)/test-rt-sbt-vulkan $(RT_SBT_SHADERS)
 rt-air-raygen: $(BUILD)/test-rt-sbt-vulkan $(wordlist 2,6,$(RT_SBT_SHADERS))
 	"$(BUILD)/test-rt-sbt-vulkan" "$(AIR_RAYGEN)" $(foreach shader,$(wordlist 2,6,$(RT_SBT_SHADERS)),"$(shader)") --air
 
+rt-air-triangle: $(BUILD)/test-rt-sbt-vulkan $(BUILD)/rt-sbt-smoke.triangle.rmiss.spv $(BUILD)/rt-sbt-smoke.triangle.rchit.spv
+	"$(BUILD)/test-rt-sbt-vulkan" "$(AIR_RAYGEN)" "$(BUILD)/rt-sbt-smoke.triangle.rmiss.spv" "$(BUILD)/rt-sbt-smoke.triangle.rchit.spv" --triangle
+
 metal4-pool: $(BUILD)/test-metal4-pool-vulkan
 	"$(BUILD)/test-metal4-pool-vulkan"
 
@@ -33,4 +36,4 @@ $(BUILD):
 	mkdir -p "$@"
 
 .DELETE_ON_ERROR:
-.PHONY: rt-sbt rt-air-raygen metal4-pool metal4-tensor
+.PHONY: rt-sbt rt-air-raygen rt-air-triangle metal4-pool metal4-tensor
