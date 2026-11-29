@@ -7,8 +7,12 @@
 #import <Metal/MTL4CommandAllocator.h>
 #import <Metal/MTL4CommandBuffer.h>
 #import <Metal/MTL4CommandQueue.h>
+#import <Metal/MTL4CommitFeedback.h>
+#import <Metal/MTL4Counters.h>
 
 #include "garnet_mtl4_pool.h"
+#include "garnet_mtl4_counter.h"
+#include "garnet_mtl4_enc.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -89,14 +93,71 @@ API_AVAILABLE(macos(26.0))
 @end
 
 API_AVAILABLE(macos(26.0))
-@interface RDNA4MTL4CommandBuffer : NSObject <MTL4CommandBuffer>
+@interface RDNA4MTL4CounterHeap : NSObject <MTL4CounterHeap>
+@property (copy, atomic, nullable) NSString *label;
+@property (readonly) NSUInteger count;
+@property (readonly) RDNA4Buffer *buffer;
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device count:(NSUInteger)count;
+- (void)rdna4ValidateRange:(NSRange)range;
+- (void)rdna4Write:(VkCommandBuffer)command index:(NSUInteger)index;
+@end
+
+@implementation RDNA4MTL4CounterHeap {
+    VkQueryPool _pool;
+    PFN_vkCmdWriteTimestamp2 _timestamp;
+    PFN_vkCmdCopyQueryPoolResults _copy;
+}
+
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device count:(NSUInteger)count {
+    if (!(self = [super init])) return nil;
+    _timestamp = (PFN_vkCmdWriteTimestamp2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteTimestamp2");
+    _copy = (PFN_vkCmdCopyQueryPoolResults)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdCopyQueryPoolResults");
+    if (!RDNA4R.timestampValidBits || !_timestamp || !_copy || !vkCreateQueryPool || !vkDestroyQueryPool ||
+        !vkCmdResetQueryPool) return nil;
+    _buffer = (RDNA4Buffer *)[device newBufferWithLength:count * sizeof(MTL4TimestampHeapEntry)
+        options:MTLResourceStorageModeShared];
+    if (![_buffer contents]) return nil;
+    const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = (uint32_t)count};
+    if (vkCreateQueryPool(RDNA4R.dev, &info, NULL, &_pool) != VK_SUCCESS) return nil;
+    _count = count;
+    return self;
+}
+
+- (void)dealloc { if (_pool) vkDestroyQueryPool(RDNA4R.dev, _pool, NULL); }
+- (MTL4CounterHeapType)type { return MTL4CounterHeapTypeTimestamp; }
+- (void)rdna4ValidateRange:(NSRange)range {
+    if (range.location > _count || range.length > _count - range.location)
+        [NSException raise:NSRangeException format:@"Metal 4 counter heap range exceeds %lu entries", (unsigned long)_count];
+}
+- (nullable NSData *)resolveCounterRange:(NSRange)range {
+    [self rdna4ValidateRange:range];
+    const MTL4TimestampHeapEntry *samples = [_buffer contents];
+    return [NSData dataWithBytes:samples + range.location length:range.length * sizeof(*samples)];
+}
+- (void)invalidateCounterRange:(NSRange)range {
+    [self rdna4ValidateRange:range];
+    MTL4TimestampHeapEntry *samples = [_buffer contents];
+    memset(samples + range.location, 0, range.length * sizeof(*samples));
+}
+- (void)rdna4Write:(VkCommandBuffer)command index:(NSUInteger)index {
+    [self rdna4ValidateRange:NSMakeRange(index, 1)];
+    rdna4_full_barrier(command);
+    rdna4mtl4_record_timestamp(command, _pool, (uint32_t)index, [_buffer vkBuffer],
+        [_buffer rdna4VkOffset] + index * sizeof(MTL4TimestampHeapEntry), _timestamp, _copy);
+}
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4CommandBuffer : NSObject <RDNA4MTL4EncoderOwner>
 @property (readonly, nonnull) id<MTLDevice> device;
 @property (copy, atomic, nullable) NSString *label;
 - (nonnull instancetype)initWithDevice:(nonnull id<MTLDevice>)device;
 - (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator;
 - (nullable VkCommandBuffer)rdna4Prepare:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
-- (void)rdna4Retire;
+- (void)rdna4PublishSubmission:(uint64_t)epoch;
+- (void)rdna4Retire:(BOOL)submitted;
 @end
 
 @implementation RDNA4MTL4CommandBuffer {
@@ -105,6 +166,9 @@ API_AVAILABLE(macos(26.0))
     VkCommandBuffer _command;
     NSMutableArray<RDNA4ResidencySet *> *_residency;
     NSMutableArray<NSString *> *_debugGroups;
+    NSMutableArray *_resources;
+    RDNA4CommandBuffer *_encoderRecording;
+    id<MTL4CommandEncoder> _encoder;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
@@ -138,6 +202,9 @@ API_AVAILABLE(macos(26.0))
         _allocator = owner;
         [_residency removeAllObjects];
         [_debugGroups removeAllObjects];
+        _resources = [NSMutableArray array];
+        _encoderRecording = nil;
+        _encoder = nil;
     }
 }
 
@@ -145,6 +212,14 @@ API_AVAILABLE(macos(26.0))
     @synchronized (self) {
         if (_recording.state != RDNA4MTL4_RECORDING)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 command buffer is not recording"];
+        if (_encoder)
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 encoder must end before its command buffer"];
+        if (_encoderRecording && ![_encoderRecording rdna4FinishMetal4Recording]) {
+            NSError *error = [_encoderRecording rdna4Error];
+            [_allocator rdna4Discard:&_recording];
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 recording failed: %@", error.localizedDescription];
+        }
+        if (!_encoderRecording) rdna4_host_visibility_barrier(_command);
         VkResult result = [_allocator rdna4End:&_recording buffer:_command];
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Cannot end Metal 4 command buffer (%d)", result];
@@ -161,11 +236,16 @@ API_AVAILABLE(macos(26.0))
 
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
 
-- (void)rdna4Retire {
+- (void)rdna4PublishSubmission:(uint64_t)epoch { [_encoderRecording rdna4PublishMetal4Submission:epoch]; }
+
+- (void)rdna4Retire:(BOOL)submitted {
     @synchronized (self) {
+        if (submitted) [_encoderRecording rdna4RetireMetal4Recording];
         [_allocator rdna4Retire:&_recording];
         _allocator = nil;
         [_residency removeAllObjects];
+        _resources = nil;
+        _encoderRecording = nil;
     }
 }
 
@@ -187,20 +267,95 @@ API_AVAILABLE(macos(26.0))
 
 - (void)popDebugGroup { [_debugGroups removeLastObject]; }
 
-- (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor { (void)descriptor; return nil; }
+- (BOOL)rdna4BeginEncoder {
+    if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
+        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+    if (!_encoderRecording) _encoderRecording = [[RDNA4CommandBuffer alloc] initWithMetal4Device:_device command:_command];
+    return _encoderRecording != nil;
+}
+- (void)rdna4EncoderEnded:(id<MTL4CommandEncoder>)encoder {
+    if (_encoder == encoder) _encoder = nil;
+}
+- (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor {
+    return [self renderCommandEncoderWithDescriptor:descriptor options:0];
+}
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
-                                                           options:(MTL4RenderEncoderOptions)options { (void)descriptor; (void)options; return nil; }
-- (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder { return nil; }
+                                                           options:(MTL4RenderEncoderOptions)options {
+    if (options || ![self rdna4BeginEncoder]) return nil;
+    id<MTL4RenderCommandEncoder> encoder = rdna4_mtl4_render_encoder(self, _encoderRecording, descriptor);
+    _encoder = encoder;
+    return encoder;
+}
+- (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
+    if (![self rdna4BeginEncoder]) return nil;
+    id<MTL4ComputeCommandEncoder> encoder = rdna4_mtl4_compute_encoder(self, _encoderRecording);
+    _encoder = encoder;
+    return encoder;
+}
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { return nil; }
+- (RDNA4MTL4CounterHeap *)rdna4CounterHeap:(id<MTL4CounterHeap>)counterHeap {
+    if (_recording.state != RDNA4MTL4_RECORDING || ![counterHeap isKindOfClass:RDNA4MTL4CounterHeap.class] ||
+        [(RDNA4MTL4CounterHeap *)counterHeap buffer].device != _device)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 counters require an active recording and a heap on the same device"];
+    return (RDNA4MTL4CounterHeap *)counterHeap;
+}
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
-    (void)counterHeap; (void)index;
-    [NSException raise:NSInvalidArgumentException format:@"Metal 4 counter heaps are unavailable"];
+    RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
+    [heap rdna4Write:_command index:index];
+    [_resources addObject:heap];
 }
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap withRange:(NSRange)range intoBuffer:(MTL4BufferRange)bufferRange
                  waitFence:(nullable id<MTLFence>)fenceToWait updateFence:(nullable id<MTLFence>)fenceToUpdate {
-    (void)counterHeap; (void)range; (void)bufferRange; (void)fenceToWait; (void)fenceToUpdate;
-    [NSException raise:NSInvalidArgumentException format:@"Metal 4 counter heaps are unavailable"];
+    RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
+    [heap rdna4ValidateRange:range];
+    if (!range.length) return;
+    if (fenceToWait || fenceToUpdate)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 counter resolve fences are unavailable"];
+    const VkDeviceSize bytes = range.length * sizeof(MTL4TimestampHeapEntry);
+    VkDeviceSize offset;
+    RDNA4Buffer *destination = rdna4_mtl4_lookup_buffer(_device, bufferRange.bufferAddress, bufferRange.length, &offset);
+    if (!destination || [destination rdna4HostReadOnly] || bytes > bufferRange.length ||
+        (([destination rdna4VkOffset] + offset) % sizeof(MTL4TimestampHeapEntry)))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 counter resolve buffer range"];
+    RDNA4Buffer *source = heap.buffer;
+    const VkBufferCopy region = {.srcOffset = [source rdna4VkOffset] + range.location * sizeof(MTL4TimestampHeapEntry),
+        .dstOffset = [destination rdna4VkOffset] + offset, .size = bytes};
+    rdna4_full_barrier(_command);
+    vkCmdCopyBuffer(_command, [source vkBuffer], [destination vkBuffer], 1, &region);
+    [_resources addObject:heap];
+    [_resources addObject:destination];
 }
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4CommitFeedback : NSObject <MTL4CommitFeedback>
+@property (readonly, nonatomic, nullable) NSError *error;
+- (instancetype)initWithResult:(VkResult)result;
+@end
+
+@implementation RDNA4MTL4CommitFeedback
+- (instancetype)initWithResult:(VkResult)result {
+    if ((self = [super init]) && result != VK_SUCCESS) {
+        MTLCommandBufferError code = MTLCommandBufferErrorInternal;
+        if (result == VK_TIMEOUT) code = MTLCommandBufferErrorTimeout;
+        if (result == VK_ERROR_DEVICE_LOST) code = MTLCommandBufferErrorDeviceRemoved;
+        _error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code
+            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Metal 4 queue failed (%d)", result]}];
+    }
+    return self;
+}
+- (CFTimeInterval)GPUStartTime { return 0; }
+- (CFTimeInterval)GPUEndTime { return 0; }
+@end
+
+API_AVAILABLE(macos(26.0))
+@protocol RDNA4MTL4FeedbackDispatch <NSObject>
+- (void)executeBlocksWithCommitFeedback:(id<MTL4CommitFeedback>)feedback;
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface MTL4CommitOptions (GarnetMetal4Feedback)
+- (nullable id<RDNA4MTL4FeedbackDispatch>)commitFeedbackDispatch;
 @end
 
 API_AVAILABLE(macos(26.0))
@@ -227,6 +382,21 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count {
+    [self rdna4Commit:buffers count:count feedbackDispatch:nil];
+}
+
+- (void)commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count
+       options:(MTL4CommitOptions *)options {
+    if (options && ![options respondsToSelector:@selector(commitFeedbackDispatch)])
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 commit feedback is unavailable on this runtime"];
+    id<RDNA4MTL4FeedbackDispatch> feedbackDispatch = [options commitFeedbackDispatch];
+    if (feedbackDispatch && ![feedbackDispatch respondsToSelector:@selector(executeBlocksWithCommitFeedback:)])
+        [NSException raise:NSInvalidArgumentException format:@"Incompatible Metal 4 commit feedback dispatcher"];
+    [self rdna4Commit:buffers count:count feedbackDispatch:feedbackDispatch];
+}
+
+- (void)rdna4Commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count
+   feedbackDispatch:(nullable id<RDNA4MTL4FeedbackDispatch>)feedbackDispatch {
     if (!count) return;
     if (!buffers || count > UINT32_MAX || count > SIZE_MAX / sizeof(VkCommandBuffer))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 command buffer array"];
@@ -250,6 +420,7 @@ API_AVAILABLE(macos(26.0))
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
             BOOL submitted = NO;
+            uint64_t submissionEpoch = 0;
             if (result == VK_SUCCESS) result = rdna4_fence_take(&fence);
             if (result == VK_SUCCESS) {
                 rdna4_qlock();
@@ -257,9 +428,12 @@ API_AVAILABLE(macos(26.0))
                 if (result == VK_SUCCESS) {
                     result = rdna4mtl4_submit(RDNA4R.q, (uint32_t)count, storage.bytes, fence);
                     submitted = result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+                    if (result == VK_SUCCESS) submissionEpoch = rdna4_argument_next_submission_epoch();
                 }
                 pthread_mutex_unlock(&RDNA4R.qlock);
             }
+            if (result == VK_SUCCESS)
+                for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4PublishSubmission:submissionEpoch];
             if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
@@ -269,19 +443,21 @@ API_AVAILABLE(macos(26.0))
                     RDNA4LOG_ERR("Metal 4 queue failed (%d)", retired);
                     if (submitted) {
                         rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence]], retired);
-                        return;
                     }
                 }
-                if (fence) rdna4_fence_give(fence);
-                for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4Retire];
+                if (retired == VK_SUCCESS || !submitted) {
+                    if (fence) rdna4_fence_give(fence);
+                    for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4Retire:submitted];
+                }
+                if (feedbackDispatch) {
+                    RDNA4MTL4CommitFeedback *feedback = [[RDNA4MTL4CommitFeedback alloc] initWithResult:retired];
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                        [feedbackDispatch executeBlocksWithCommitFeedback:feedback];
+                    });
+                }
             });
         });
     }
-}
-
-- (void)commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count options:(MTL4CommitOptions *)options {
-    if (options) [NSException raise:NSInvalidArgumentException format:@"Metal 4 commit feedback is unavailable"];
-    [self commit:buffers count:count];
 }
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
@@ -340,16 +516,6 @@ API_AVAILABLE(macos(26.0))
     operations:(const MTL4CopySparseBufferMappingOperation[_Nonnull])operations count:(NSUInteger)count {
     (void)source; (void)destination; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];
 }
-@end
-
-API_AVAILABLE(macos(26.0))
-@interface RDNA4MTL4ArgumentTable : NSObject <MTL4ArgumentTable>
-@property (readonly, nonnull) id<MTLDevice> device;
-@property (readonly, nonatomic, nullable) NSString *label;
-- (nullable instancetype)initWithDevice:(nonnull id<MTLDevice>)device
-                             descriptor:(nullable MTL4ArgumentTableDescriptor *)descriptor
-                                  error:(NSError * _Nullable * _Nullable)error;
-- (rdna4mtl4_arguments)rdna4Snapshot;
 @end
 
 @implementation RDNA4MTL4ArgumentTable {
@@ -418,6 +584,23 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 }
 
 @implementation GarnetDevice (GarnetMetal4)
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
+    return type == MTL4CounterHeapTypeTimestamp ? sizeof(MTL4TimestampHeapEntry) : 0;
+}
+
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+    error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    const NSUInteger count = descriptor.count;
+    if (descriptor.type != MTL4CounterHeapTypeTimestamp || !count || count > UINT32_MAX) {
+        if (error) *error = rdna4_err(1, @"Invalid Metal 4 counter heap descriptor");
+        return nil;
+    }
+    RDNA4MTL4CounterHeap *heap = [[RDNA4MTL4CounterHeap alloc] initWithDevice:(id<MTLDevice>)self count:count];
+    if (!heap && error) *error = rdna4_err(1, @"Cannot allocate Metal 4 timestamp heap");
+    return heap;
+}
+
 - (nullable id<MTL4CommandAllocator>)newCommandAllocator API_AVAILABLE(macos(26.0)) {
     if (!rdna4_mtl4_commands_available(NULL)) return nil;
     return [[RDNA4MTL4CommandAllocator alloc] initWithDevice:(id<MTLDevice>)self descriptor:nil];

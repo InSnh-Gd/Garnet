@@ -1552,6 +1552,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 
 @interface RDNA4CommandBuffer : _MTLCommandBuffer {
     VkCommandBuffer _vk; VkFence _fence; BOOL _ended; RDNA4CommandQueue *_nq;
+    id<MTLDevice> _mtl4Device;
     NSMutableArray *_refs; RDNA4Buffer *_ring; NSUInteger _ringUsed; VkDescriptorPool _pool; NSError *_encErr, *_prepareErr;
     VkDescriptorSet _argumentSets[3]; uint32_t _argumentTokenCounts[5];
     RDNA4Buffer *_argumentTable; NSUInteger _argumentTableOffset, _argumentTableBytes;
@@ -1655,6 +1656,10 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (void)rdna4DispNote:(RDNA4Texture *)t bits:(uint32_t)bits pso:(RDNA4RenderPipelineState *)p;   // native #12 P1: a write of kind `bits` to t (ignored unless t is a display surface)
 - (void)rdna4NoteShaderFallback;
 - (VkCommandBuffer)vk;
+- (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command;
+- (BOOL)rdna4FinishMetal4Recording;
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch;
+- (void)rdna4RetireMetal4Recording;
 - (BOOL)rdna4Finish:(NSError **)err;      // vkEndCommandBuffer
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;
 - (void)rdna4ClearHostActions;
@@ -3754,6 +3759,7 @@ GARNET_INTERNAL_EXTERN id<MTLCounterSampleBuffer> rdna4_device_new_counter_sampl
     id dev, MTLCounterSampleBufferDescriptor *descriptor, NSError **error);
 GARNET_INTERNAL_EXTERN void rdna4_device_sample_timestamps(MTLTimestamp *cpuTimestamp, MTLTimestamp *gpuTimestamp);
 GARNET_INTERNAL_EXTERN void rdna4_full_barrier(VkCommandBuffer cb);
+GARNET_INTERNAL_EXTERN void rdna4_host_visibility_barrier(VkCommandBuffer cb);
 GARNET_INTERNAL_EXTERN VkPrimitiveTopology rdna4_topo(MTLPrimitiveType t);
 GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp(const VkAttachmentDescription *ads, uint32_t na, uint32_t nd, BOOL fetch);
 GARNET_INTERNAL_EXTERN VkShaderStageFlags rdna4_argument_stage_flags(uint32_t stages,

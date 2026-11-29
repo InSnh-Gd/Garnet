@@ -996,7 +996,7 @@ static BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t, BOOL fo
 static BOOL rdna4_ios_writeback(VkCommandBuffer cmd, RDNA4Texture *t) {
     return rdna4_ios_writeback_ex(cmd, t, NO);
 }
-static void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
+GARNET_INTERNAL void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -1485,6 +1485,57 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     RDNA4LOGR("RDNA4CommandBuffer %p: vk %p begun", (__bridge void *)self, (void *)_vk);
     return self;
 }
+- (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command {
+    if (!(self = [super initWithQueue:nil retainedReferences:YES])) return nil;
+    pthread_mutex_init(&_smu, NULL);
+    _dslot = -1;
+    _mtl4Device = device;
+    _vk = command;
+    _native.blocked = true;
+    _curSegment = [RDNA4CommandSegment new];
+    _curSegment->vk = command;
+    _segments = [NSMutableArray arrayWithObject:_curSegment];
+    _refs = [NSMutableArray array];
+    _residencySnapshots = [NSMutableArray array];
+    _residencyHeapResources = [NSMutableSet set];
+    _segmentSerial = 1;
+    _pser = rdna4_fence_open();
+    return _pser ? self : nil;
+}
+- (BOOL)rdna4FinishMetal4Recording {
+    _ended = YES;
+    if (_encErr) return NO;
+    for (RDNA4Texture *texture in _curSegment->touches) {
+        if ([texture rdna4IOSLinearNeedsInit]) {
+            [self rdna4Fail:@"Metal 4 recording cannot initialize a linear IOSurface"];
+            return NO;
+        }
+    }
+    [self rdna4FlushEventWrites:_vk];
+    if (_encErr) return NO;
+    rdna4_full_barrier(_vk);
+    NSError *error = nil;
+    if (!rdna4_argument_summary_owners_encode(_curSegment->argumentIntents, _vk,
+            &_curSegment->argumentSummaryAttempts, &error)) {
+        [self rdna4Fail:error.localizedDescription ?: @"Metal 4 argument summary encoding failed"];
+        return NO;
+    }
+    rdna4_host_visibility_barrier(_vk);
+    _curSegment->ended = YES;
+    return YES;
+}
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
+    _submitAttempted = YES;
+    _curSegment->submitted = YES;
+    _curSegment->argumentSubmissionEpoch = epoch;
+    for (id intent in _curSegment->argumentIntents) rdna4_argument_sampler_submit(intent, epoch);
+}
+- (void)rdna4RetireMetal4Recording {
+    _curSegment->vk = _vk = VK_NULL_HANDLE;
+    _curSegment->done = YES;
+    [self rdna4SignalSegment:_curSegment];
+    [self rdna4PoolDone];
+}
 - (void)dealloc {
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];
@@ -1570,6 +1621,10 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 }
 RDNA4_DNR(RDNA4CommandBuffer)
 - (BOOL)rdna4OpenSegment:(NSError **)err {
+    if (_mtl4Device) {
+        if (err) *err = rdna4_err(55, @"Metal 4 recording cannot allocate a second command segment");
+        return NO;
+    }
     VkCommandBuffer vk = VK_NULL_HANDLE;
     if (_nq) {
         vk = [_nq rdna4TakeCmdBuf:err];
@@ -1709,6 +1764,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 - (void)rdna4ArgumentCheckpoint {
     if (_encErr || ![self rdna4HasArgumentWrites]) return;
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 recording cannot split an argument checkpoint"];
+        return;
+    }
     NSError *error = nil;
     // A segment boundary allows retirement before a later event-blocked writer.
     // Recording never submits or waits for a producer here.
@@ -1719,6 +1778,11 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error {
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 recording cannot run ordered host actions"];
+        if (error) *error = _encErr;
+        return NO;
+    }
     if (_ended || _prepared || !_curSegment || _curSegment->ended) {
         NSError *failure = rdna4_err(66, @"ordered host action encoded after command-buffer encoding ended");
         if (error) *error = failure;
@@ -2178,7 +2242,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (int)rdna4NativeExecute:(bool *)fallback {
     return rdna4_native_execute(&_native, rdna4_native_bridge, RDNA4R.dev, fallback);
 }
-- (id)device { return [_nq device]; }
+- (id)device { return _mtl4Device ?: [_nq device]; }
 - (VkFence)fence { return _fence; }
 - (void)setFence:(VkFence)f { _fence = f; }
 - (void)rdna4Retain:(id)o { if (o) [_refs addObject:o]; }

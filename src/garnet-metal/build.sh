@@ -59,6 +59,7 @@ GARNET_UNITS=(
   garnet_mesh
   garnet_device
   garnet_mtl4_cmd
+  garnet_mtl4_enc
   garnet_mtl4_compiler
 )
 FSR_SDK="${GARNET_FFX_SDK:-}"

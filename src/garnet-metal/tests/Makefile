@@ -22,7 +22,7 @@ metal4-tensor: $(BUILD)/test-mtl4-tensor
 $(BUILD)/test-mtl4-tensor: ../test-mtl4-tensor.c ../garnet_tensor_pure.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" -o "$@"
 
-$(BUILD)/test-metal4-pool-vulkan: test-metal4-pool-vulkan.c ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h | $(BUILD)
+$(BUILD)/test-metal4-pool-vulkan: test-metal4-pool-vulkan.c ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" $(LDFLAGS) -lvulkan -o "$@"
 
 $(BUILD)/test-rt-sbt-vulkan: test-rt-sbt-vulkan.c ../garnet_rt_sbt.h | $(BUILD)

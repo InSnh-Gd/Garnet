@@ -1,4 +1,5 @@
 #import <Metal/Metal.h>
+#import <Metal/MTL4AccelerationStructure.h>
 #include <assert.h>
 
 #include "../GarnetDevice.m"
@@ -14,6 +15,15 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTLSharedEvent> event = [device newSharedEvent];
     id<MTL4CommandBuffer> commands[] = {[device newCommandBuffer], [device newCommandBuffer]};
     assert(queue && event && commands[0] && commands[1]);
+    MTL4CounterHeapDescriptor *counterDescriptor = [MTL4CounterHeapDescriptor new];
+    counterDescriptor.type = MTL4CounterHeapTypeTimestamp;
+    counterDescriptor.count = 3;
+    const NSUInteger counterBytes = 3 * sizeof(MTL4TimestampHeapEntry);
+    assert([device sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(MTL4TimestampHeapEntry));
+    id<MTL4CounterHeap> counters = [device newCounterHeapWithDescriptor:counterDescriptor error:&error];
+    id<MTLBuffer> counterOutput = [device newBufferWithLength:counterBytes + 8 options:MTLResourceStorageModeShared];
+    const MTL4BufferRange counterRange = {counterOutput.gpuAddress + 8, counterBytes};
+    assert(counters.count == 3 && counters.type == MTL4CounterHeapTypeTimestamp && counterOutput);
     for (uint64_t frame = 1; frame <= 3; ++frame) {
         for (NSUInteger index = 0; index < 2; ++index) {
             [commands[index] beginCommandBufferWithAllocator:allocator];
@@ -21,11 +31,29 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
             @try { [allocator reset]; }
             @catch (NSException *exception) { rejected = [exception.name isEqualToString:NSInternalInconsistencyException]; }
             assert(rejected);
+            [commands[index] writeTimestampIntoHeap:counters atIndex:index];
+            if (index) [commands[index] resolveCounterHeap:counters withRange:NSMakeRange(0, 3)
+                intoBuffer:counterRange waitFence:nil updateFence:nil];
             [commands[index] endCommandBuffer];
         }
-        [queue commit:commands count:2];
+        MTL4CommitOptions *options = [MTL4CommitOptions new];
+        dispatch_semaphore_t feedbackReady = dispatch_semaphore_create(0);
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            assert(feedback && !feedback.error);
+            assert(feedback.GPUStartTime <= feedback.GPUEndTime);
+            dispatch_semaphore_signal(feedbackReady);
+        }];
+        [queue commit:commands count:2 options:options];
         [queue signalEvent:event value:frame];
         assert([event waitUntilSignaledValue:frame timeoutMS:5000]);
+        assert(dispatch_semaphore_wait(feedbackReady, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        NSData *samples = [counters resolveCounterRange:NSMakeRange(0, 3)];
+        assert(samples.length == counterBytes && !memcmp(samples.bytes, (const uint8_t *)counterOutput.contents + 8, counterBytes));
+        const MTL4TimestampHeapEntry *timestamps = samples.bytes;
+        assert(timestamps[0].timestamp && timestamps[1].timestamp >= timestamps[0].timestamp && !timestamps[2].timestamp);
+        [counters invalidateCounterRange:NSMakeRange(0, 2)];
+        const uint64_t zeros[3] = {0};
+        assert(!memcmp([counters resolveCounterRange:NSMakeRange(0, 3)].bytes, zeros, counterBytes));
         assert(allocator.allocatedSize > 0);
         [allocator reset];
     }
@@ -46,6 +74,11 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     tensor.strides = [[MTLTensorExtents alloc] initWithRank:2 values:viewStrides];
     id<MTLTensor> view = [backing newTensorWithDescriptor:tensor offset:16 error:&error];
     assert(view && view.buffer == backing && view.bufferOffset == 16);
+    assert(owned.gpuResourceID._impl && view.gpuResourceID._impl && owned.gpuResourceID._impl != view.gpuResourceID._impl);
+    RDNA4Buffer *gpuTensor = rdna4_mtl4_lookup_tensor(device, view.gpuResourceID._impl);
+    const rdna4_tensor_gpu_descriptor *gpuDescriptor = [gpuTensor contents];
+    assert(gpuDescriptor && gpuDescriptor->address == backing.gpuAddress + 16 && gpuDescriptor->extents[1] == 2 &&
+        gpuDescriptor->byte_strides[1] == 10);
     const NSInteger sliceOrigin[] = {1, 0}, sliceShape[] = {2, 2}, sliceStrides[] = {1, 2};
     MTLTensorExtents *origin = [[MTLTensorExtents alloc] initWithRank:2 values:sliceOrigin];
     MTLTensorExtents *extent = [[MTLTensorExtents alloc] initWithRank:2 values:sliceShape];
@@ -69,6 +102,56 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     function.name = @"fill";
     MTL4ComputePipelineDescriptor *compute = [MTL4ComputePipelineDescriptor new];
     compute.computeFunctionDescriptor = function;
+    id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:&error];
+    assert(pipeline);
+    MTL4ArgumentTableDescriptor *bindings = [MTL4ArgumentTableDescriptor new];
+    bindings.maxBufferBindCount = 1;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:bindings error:&error];
+    id<MTLBuffer> written = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> copied = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    [commands[0] beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> encoder = [commands[0] computeCommandEncoder];
+    assert(encoder && encoder.commandBuffer == commands[0]);
+    [encoder setComputePipelineState:pipeline];
+    [encoder setArgumentTable:table];
+    [table setAddress:written.gpuAddress + 4 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder copyFromBuffer:written sourceOffset:4 toBuffer:copied destinationOffset:0 size:4];
+    [encoder endEncoding];
+    [commands[0] endCommandBuffer];
+    [queue commit:commands count:1];
+    [queue signalEvent:event value:4];
+    assert([event waitUntilSignaledValue:4 timeoutMS:5000]);
+    assert(((const uint32_t *)copied.contents)[0] == 17);
+    if (device.supportsRaytracing) {
+        MTL4AccelerationStructureTriangleGeometryDescriptor *triangle = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+        triangle.vertexFormat = MTLAttributeFormatFloat3;
+        triangle.vertexStride = 12;
+        triangle.triangleCount = 1;
+        MTL4PrimitiveAccelerationStructureDescriptor *primitive = [MTL4PrimitiveAccelerationStructureDescriptor new];
+        primitive.geometryDescriptors = @[triangle];
+        primitive.usage = MTLAccelerationStructureUsageRefit;
+        MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:primitive];
+        assert(sizes.accelerationStructureSize && sizes.buildScratchBufferSize);
+        const float vertices[15] = {0, 0, 0, 0, -1, -1, 0, 1, -1, 0, 0, 1};
+        id<MTLBuffer> vertexBuffer = [device newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> scratch = [device newBufferWithLength:MAX(sizes.buildScratchBufferSize, sizes.refitScratchBufferSize)
+            options:MTLResourceStorageModePrivate];
+        id<MTLAccelerationStructure> acceleration = [device newAccelerationStructureWithDescriptor:primitive];
+        assert(vertexBuffer && scratch && acceleration);
+        triangle.vertexBuffer = (MTL4BufferRange){vertexBuffer.gpuAddress + 12, 36};
+        [commands[0] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[0] computeCommandEncoder];
+        [encoder buildAccelerationStructure:acceleration descriptor:primitive scratchBuffer:(MTL4BufferRange){scratch.gpuAddress, scratch.length}];
+        [encoder refitAccelerationStructure:acceleration descriptor:primitive destination:nil
+            scratchBuffer:(MTL4BufferRange){scratch.gpuAddress, scratch.length}];
+        [encoder endEncoding];
+        [commands[0] endCommandBuffer];
+        [queue commit:commands count:1];
+        [queue signalEvent:event value:5];
+        assert([event waitUntilSignaledValue:5 timeoutMS:5000]);
+    }
     dispatch_semaphore_t compiled = dispatch_semaphore_create(0);
     id<MTL4CompilerTask> task = [compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil
         completionHandler:^(id<MTLComputePipelineState> state, NSError *failure) {

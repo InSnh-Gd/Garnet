@@ -19,5 +19,6 @@
 #include "garnet_mesh.m"
 #include "garnet_device.m"
 #include "garnet_mtl4_cmd.m"
+#include "garnet_mtl4_enc.m"
 #include "garnet_mtl4_compiler.m"
 #endif

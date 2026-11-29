@@ -5,6 +5,12 @@
 
 #include "garnet_rt_spv_abi.h"
 
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+#import <Metal/MTL4AccelerationStructure.h>
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_as_buffer(id device, MTL4BufferRange range, id<MTLBuffer> *out)
+    API_AVAILABLE(macos(26.0));
+#endif
+
 /* Lazily resolved VK_KHR_acceleration_structure + core query-copy entry points. */
 typedef struct {
     BOOL ready;
