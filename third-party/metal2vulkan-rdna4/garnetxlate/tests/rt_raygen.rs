@@ -50,3 +50,22 @@ fn raygen_refuses_threadgroup_position_and_explicit_queries() {
     let query = INTERSECTOR.replace("air.intersect.", "air.reset_intersection_query.");
     assert!(garnetxlate::translate_raygen_prototype(&query).is_err());
 }
+
+#[test]
+fn triangle_pipeline_lowers_the_intersector_to_native_trace() {
+    let air = INTERSECTOR.replace("  %hit =", "  %parity = and i32 %index, 1\n  %even = icmp eq i32 %parity, 0\n  %mask = select i1 %even, i32 255, i32 0\n  %hit =")
+        .replace("%as, i32 255,", "%as, i32 %mask,");
+    let shader = garnetxlate::translate_triangle_trace(&air).expect("eligible triangle intersector");
+    let asm = metal2vulkan::disassemble(&shader).expect("valid trace module structure");
+    assert!(asm.contains("OpTraceRayKHR"), "{asm}");
+    assert!(!asm.contains("OpRayQuery"), "{asm}");
+    let path = std::env::temp_dir().join(format!("garnet-triangle-trace-{}.spv", std::process::id()));
+    std::fs::write(&path, &shader).unwrap();
+    let validation = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&path).output();
+    std::fs::remove_file(path).unwrap();
+    let validation = validation.expect("spirv-val");
+    assert!(validation.status.success(), "{}", String::from_utf8_lossy(&validation.stderr));
+    if let Some(output) = std::env::var_os("GARNET_RT_TRACE_FIXTURE") {
+        std::fs::write(output, shader).unwrap();
+    }
+}

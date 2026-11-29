@@ -71,6 +71,16 @@ pub fn translate_raygen_prototype(air: &str) -> Result<Vec<u8>, String> {
     metal2vulkan::retarget_raygen_prototype(&spv)
 }
 
+pub fn translate_triangle_trace(air: &str) -> Result<Vec<u8>, String> {
+    if air.contains("air.intersection_function_table") || air.contains("air.intersection_function_buffer")
+        || air.contains("primitive_data") || air.contains("curve_data") || air.contains("motion")
+    {
+        return Err("Triangle tracing requires an intersector without procedural or linked intersection functions".into());
+    }
+    let raygen = translate_raygen_prototype(air)?;
+    metal2vulkan::lower_triangle_trace(&raygen)
+}
+
 mod device_caps;
 pub use device_caps::lower_gpu_arguments;
 pub(crate) use device_caps::lower_gpu_arguments_with_table_version_and_replay;
