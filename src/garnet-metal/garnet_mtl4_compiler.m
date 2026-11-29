@@ -335,12 +335,16 @@ API_AVAILABLE(macos(26.0))
 
 static char rdna4_tensor_backing_key;
 
+GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor) {
+    RDNA4Buffer *backing = descriptor ? objc_getAssociatedObject(descriptor, &rdna4_tensor_backing_key) : nil;
+    return [backing rdna4ResourceAliasable] ? nil : backing;
+}
+
 GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint64_t resource) {
     VkDeviceSize offset;
     RDNA4Buffer *metadata = rdna4_mtl4_lookup_buffer(device, resource, sizeof(rdna4_tensor_gpu_descriptor), &offset);
     if (!metadata || offset) return nil;
-    RDNA4Buffer *backing = objc_getAssociatedObject(metadata, &rdna4_tensor_backing_key);
-    return backing && ![backing rdna4ResourceAliasable] ? metadata : nil;
+    return rdna4_mtl4_tensor_backing(metadata) ? metadata : nil;
 }
 
 @implementation RDNA4Tensor {

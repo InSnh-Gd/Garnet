@@ -583,6 +583,7 @@ typedef struct {
     VkSampler stat;
     BOOL addressTable;
     uint32_t addressTableVersion;
+    uint32_t tensorDescriptorSlots;
     BOOL embedded;
     uint32_t embeddedBuffer;
     uint32_t embeddedOffset;
@@ -3721,6 +3722,9 @@ GARNET_INTERNAL_EXTERN void rdna4_argument_stage_resources(NSMutableSet *resourc
 GARNET_INTERNAL_EXTERN uint64_t rdna4_argument_resource_token_bindless(id object, id device, BOOL texture, BOOL markBindless);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress address,
     VkDeviceSize length, VkDeviceSize *offset);
+#if __has_include(<Metal/MTL4Compiler.h>)
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor);
+#endif
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_dummy_buffer(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture(id dev);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_dummy_texture_write(id dev);

@@ -3739,6 +3739,18 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                     NSMutableSet *resources = [_bufferAddressResources mutableCopy] ?: [NSMutableSet set];
                     for (uint32_t j = 0; j < 31; ++j)
                         if (st->buf[j].b) [resources addObject:st->buf[j].b];
+                    for (uint32_t tensors = p->tensorDescriptorSlots; tensors; tensors &= tensors - 1) {
+                        const RDNA4BufSlot slot = st->buf[__builtin_ctz(tensors)];
+                        RDNA4Buffer *backing = nil;
+#if __has_include(<Metal/MTL4Compiler.h>)
+                        if (_mtl4Device && !slot.off) backing = rdna4_mtl4_tensor_backing(slot.b);
+#endif
+                        if (!backing) {
+                            [self rdna4Fail:@"Metal 4 tensor binding requires a live tensor resource ID"];
+                            return NO;
+                        }
+                        [resources addObject:backing];
+                    }
                     for (id snap in _residencySnapshots) {
                         if ([snap respondsToSelector:@selector(rdna4AddBuffersToSet:device:)])
                             [(id<RDNA4ResidencySnapshotInternal>)snap rdna4AddBuffersToSet:resources device:dev];

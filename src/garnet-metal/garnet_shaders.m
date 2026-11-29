@@ -2578,6 +2578,21 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             return NO;
         }
     }
+    uint32_t tensorDescriptorSlots = 0;
+    for (NSDictionary *bd in bindingMetadata) {
+        if (![bd[@"type_name"] isEqual:@"garnet_tensor_descriptor_v1"]) continue;
+        uint64_t slot = 0;
+        if (!(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4) || stage != VK_SHADER_STAGE_COMPUTE_BIT ||
+            ![bd[@"kind"] isEqual:@"Buffer"] || ![bd[@"declared_size"] isEqual:@272] ||
+            !rdna4_number_u64((__bridge CFTypeRef)bd[@"metal_index"], &slot) || slot >= 31 ||
+            tensorDescriptorSlots & (UINT32_C(1) << slot)) {
+            free(bnd); free(pb);
+            if (err) *err = rdna4_err(49, @"Invalid Metal 4 tensor binding metadata");
+            return NO;
+        }
+        tensorDescriptorSlots |= UINT32_C(1) << slot;
+    }
+    BOOL foundTensorRegistry = NO;
     for (NSDictionary *bd in bindingMetadata) {
         if (![bd[@"kind"] isEqual:@"BufferAddressTable"]) continue;
         NSDictionary *descriptor = [bd[@"descriptor"] isKindOfClass:[NSDictionary class]] ? bd[@"descriptor"] : nil;
@@ -2611,6 +2626,10 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
                         return NO;
                     }
                     pb[i].addressTableVersion = version ? (uint32_t)versionNumber : 1;
+                    if (registryLayout && tensorDescriptorSlots) {
+                        pb[i].tensorDescriptorSlots = tensorDescriptorSlots;
+                        foundTensorRegistry = YES;
+                    }
                     found = YES;
                 }
         }
@@ -2619,6 +2638,11 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             if (err) *err = rdna4_err(49, @"buffer-address table metadata or Vulkan device-address support is invalid");
             return NO;
         }
+    }
+    if (tensorDescriptorSlots && !foundTensorRegistry) {
+        free(bnd); free(pb);
+        if (err) *err = rdna4_err(49, @"Metal 4 tensor bindings require a buffer-address registry");
+        return NO;
     }
     for (NSDictionary *bd in bindingMetadata) {
         if (![bd[@"kind"] isEqual:@"RTPrimDataTable"]) continue;
