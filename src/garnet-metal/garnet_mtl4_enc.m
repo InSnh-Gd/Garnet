@@ -70,12 +70,12 @@ API_AVAILABLE(macos(26.0))
     [self barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:visibility];
 }
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
-    (void)fence; (void)stages;
-    [NSException raise:NSInvalidArgumentException format:@"Metal 4 encoder fences are unavailable"];
+    [self barrierAfterEncoderStages:stages beforeEncoderStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    [_recording rdna4UpdateFence:fence];
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
-    (void)fence; (void)stages;
-    [NSException raise:NSInvalidArgumentException format:@"Metal 4 encoder fences are unavailable"];
+    [self barrierAfterEncoderStages:MTLStageAll beforeEncoderStages:stages visibilityOptions:MTL4VisibilityOptionDevice];
+    [_recording rdna4WaitForFence:fence];
 }
 @end
 

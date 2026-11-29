@@ -120,6 +120,8 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:bindings error:&error];
     id<MTLBuffer> written = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
     id<MTLBuffer> copied = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    id<MTLFence> fence = [device newFence];
+    assert(fence);
     [commands[0] beginCommandBufferWithAllocator:allocator];
     id<MTL4ComputeCommandEncoder> encoder = [commands[0] computeCommandEncoder];
     assert(encoder && encoder.commandBuffer == commands[0]);
@@ -128,13 +130,22 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [table setAddress:written.gpuAddress + 4 atIndex:0];
     [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder updateFence:fence afterEncoderStages:MTLStageDispatch];
+    [encoder endEncoding];
+    encoder = [commands[0] computeCommandEncoder];
+    [encoder waitForFence:fence beforeEncoderStages:MTLStageBlit];
     [encoder copyFromBuffer:written sourceOffset:4 toBuffer:copied destinationOffset:0 size:4];
     [encoder endEncoding];
+    [commands[0] writeTimestampIntoHeap:counters atIndex:2];
+    [commands[0] resolveCounterHeap:counters withRange:NSMakeRange(2, 1)
+        intoBuffer:(MTL4BufferRange){counterRange.bufferAddress + 2 * sizeof(MTL4TimestampHeapEntry), sizeof(MTL4TimestampHeapEntry)}
+        waitFence:fence updateFence:fence];
     [commands[0] endCommandBuffer];
     [queue commit:commands count:1];
     [queue signalEvent:event value:4];
     assert([event waitUntilSignaledValue:4 timeoutMS:5000]);
     assert(((const uint32_t *)copied.contents)[0] == 17);
+    assert(((const MTL4TimestampHeapEntry *)((const uint8_t *)counterOutput.contents + 8))[2].timestamp);
     if (device.supportsRaytracing) {
         MTL4AccelerationStructureTriangleGeometryDescriptor *triangle = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
         triangle.vertexFormat = MTLAttributeFormatFloat3;

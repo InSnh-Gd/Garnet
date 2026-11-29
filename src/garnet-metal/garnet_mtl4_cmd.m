@@ -253,7 +253,9 @@ API_AVAILABLE(macos(26.0))
     if (_recording.state != RDNA4MTL4_RECORDING || ![residencySet isKindOfClass:RDNA4ResidencySet.class] || residencySet.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 residency set requires an active recording on the same device"];
     if (!_residency) _residency = [NSMutableArray array];
-    [_residency addObject:(RDNA4ResidencySet *)residencySet];
+    RDNA4ResidencySet *set = (RDNA4ResidencySet *)residencySet;
+    [_residency addObject:set];
+    [_encoderRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
@@ -271,6 +273,8 @@ API_AVAILABLE(macos(26.0))
     if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
         [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
     if (!_encoderRecording) _encoderRecording = [[RDNA4CommandBuffer alloc] initWithMetal4Device:_device command:_command];
+    for (RDNA4ResidencySet *set in _residency)
+        [_encoderRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
     return _encoderRecording != nil;
 }
 - (void)rdna4EncoderEnded:(id<MTL4CommandEncoder>)encoder {
@@ -309,8 +313,8 @@ API_AVAILABLE(macos(26.0))
     RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
     [heap rdna4ValidateRange:range];
     if (!range.length) return;
-    if (fenceToWait || fenceToUpdate)
-        [NSException raise:NSInvalidArgumentException format:@"Metal 4 counter resolve fences are unavailable"];
+    if ((fenceToWait || fenceToUpdate) && ![self rdna4BeginEncoder])
+        [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize the Metal 4 recording"];
     const VkDeviceSize bytes = range.length * sizeof(MTL4TimestampHeapEntry);
     VkDeviceSize offset;
     RDNA4Buffer *destination = rdna4_mtl4_lookup_buffer(_device, bufferRange.bufferAddress, bufferRange.length, &offset);
@@ -320,8 +324,10 @@ API_AVAILABLE(macos(26.0))
     RDNA4Buffer *source = heap.buffer;
     const VkBufferCopy region = {.srcOffset = [source rdna4VkOffset] + range.location * sizeof(MTL4TimestampHeapEntry),
         .dstOffset = [destination rdna4VkOffset] + offset, .size = bytes};
-    rdna4_full_barrier(_command);
+    if (fenceToWait) [_encoderRecording rdna4WaitForFence:fenceToWait];
+    else rdna4_full_barrier(_command);
     vkCmdCopyBuffer(_command, [source vkBuffer], [destination vkBuffer], 1, &region);
+    if (fenceToUpdate) [_encoderRecording rdna4UpdateFence:fenceToUpdate];
     [_resources addObject:heap];
     [_resources addObject:destination];
 }

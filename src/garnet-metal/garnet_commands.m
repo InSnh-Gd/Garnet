@@ -1488,6 +1488,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 - (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command {
     if (!(self = [super initWithQueue:nil retainedReferences:YES])) return nil;
     pthread_mutex_init(&_smu, NULL);
+    _cbid = atomic_fetch_add(&rdna4cb_ids, 1) + 1;
     _dslot = -1;
     _mtl4Device = device;
     _vk = command;
@@ -1934,6 +1935,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
         _hasEvents = YES;
         _native.blocked = true;
         rdna4_full_barrier(_vk);
+        return;
+    }
+    if (_mtl4Device) {
+        [self rdna4Fail:@"Metal 4 fence wait requires an update in this recording or a retired producer"];
         return;
     }
     BOOL empty = !_curSegment->hasWork && !_curSegment->waits.count && !_curSegment->signals.count &&
