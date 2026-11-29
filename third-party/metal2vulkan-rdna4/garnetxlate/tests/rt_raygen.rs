@@ -56,16 +56,30 @@ fn triangle_pipeline_lowers_the_intersector_to_native_trace() {
     let air = INTERSECTOR.replace("  %hit =", "  %parity = and i32 %index, 1\n  %even = icmp eq i32 %parity, 0\n  %mask = select i1 %even, i32 255, i32 0\n  %hit =")
         .replace("%as, i32 255,", "%as, i32 %mask,");
     let shader = garnetxlate::translate_triangle_trace(&air).expect("eligible triangle intersector");
+    let (compute, metadata) = garnetxlate::translate_text(&air, [32, 1, 1]).unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    assert_eq!(metadata["triangle_trace_eligible"], true);
+    let mut output = std::ptr::null_mut();
+    let mut output_len = 0;
+    let runtime_shader = unsafe {
+        assert_eq!(garnetxlate::garnetx_lower_triangle_trace(compute.as_ptr(), compute.len(), &mut output, &mut output_len), 0);
+        let binary = std::slice::from_raw_parts(output, output_len).to_vec();
+        garnetxlate::garnetx_free(output, output_len);
+        binary
+    };
     let asm = metal2vulkan::disassemble(&shader).expect("valid trace module structure");
     assert!(asm.contains("OpTraceRayKHR"), "{asm}");
     assert!(!asm.contains("OpRayQuery"), "{asm}");
     let path = std::env::temp_dir().join(format!("garnet-triangle-trace-{}.spv", std::process::id()));
     std::fs::write(&path, &shader).unwrap();
     let validation = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&path).output();
-    std::fs::remove_file(path).unwrap();
     let validation = validation.expect("spirv-val");
     assert!(validation.status.success(), "{}", String::from_utf8_lossy(&validation.stderr));
+    std::fs::write(&path, &runtime_shader).unwrap();
+    let validation = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(validation.status.success(), "{}", String::from_utf8_lossy(&validation.stderr));
     if let Some(output) = std::env::var_os("GARNET_RT_TRACE_FIXTURE") {
-        std::fs::write(output, shader).unwrap();
+        std::fs::write(output, runtime_shader).unwrap();
     }
 }

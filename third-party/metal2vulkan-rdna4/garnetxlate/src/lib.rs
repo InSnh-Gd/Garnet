@@ -72,13 +72,47 @@ pub fn translate_raygen_prototype(air: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn translate_triangle_trace(air: &str) -> Result<Vec<u8>, String> {
-    if air.contains("air.intersection_function_table") || air.contains("air.intersection_function_buffer")
-        || air.contains("primitive_data") || air.contains("curve_data") || air.contains("motion")
-    {
+    if !triangle_trace_eligible(air) {
         return Err("Triangle tracing requires an intersector without procedural or linked intersection functions".into());
     }
     let raygen = translate_raygen_prototype(air)?;
     metal2vulkan::lower_triangle_trace(&raygen)
+}
+
+fn triangle_trace_eligible(air: &str) -> bool {
+    air.contains("@air.intersect.instancing.triangle_data(")
+        && !["_intersection_query.", "air.intersection_function", "primitive_data", "curve_data",
+            "motion", "addrspace(3)", "air.simd", "air.quad", "air.barrier"]
+            .into_iter().any(|operation| air.contains(operation))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn garnetx_lower_triangle_trace(
+    spv: *const u8, spv_len: usize, output: *mut *mut u8, output_len: *mut usize,
+) -> c_int {
+    if output.is_null() || output_len.is_null() {
+        return RC_BAD_ARGS;
+    }
+    *output = std::ptr::null_mut();
+    *output_len = 0;
+    if spv.is_null() || !(20..=MAX_SPV_BYTES).contains(&spv_len) || spv_len % 4 != 0 {
+        return RC_BAD_ARGS;
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let input = std::slice::from_raw_parts(spv, spv_len);
+        metal2vulkan::retarget_raygen_prototype(input)
+            .and_then(|raygen| metal2vulkan::lower_triangle_trace(&raygen))
+    }));
+    match outcome {
+        Ok(Ok(bytes)) => {
+            let mut bytes = bytes.into_boxed_slice();
+            *output_len = bytes.len();
+            *output = bytes.as_mut_ptr();
+            std::mem::forget(bytes);
+            0
+        }
+        _ => 1,
+    }
 }
 
 mod device_caps;
