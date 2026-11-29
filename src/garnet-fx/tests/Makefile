@@ -18,10 +18,14 @@ MATRIX_SHADERS := $(addprefix $(BUILD)/wmma-,$(addsuffix .spv,$(MATRICES)))
 F16_FILTER := -e 's/8BitAccess/16BitAccess/' -e 's/Float8CooperativeMatrixEXT/CooperativeMatrixKHR/' \
 	-e '/SPV_EXT_float8/d' -e 's/OpTypeFloat 8 Float8E4M3EXT/OpTypeFloat 16/' -e 's/ArrayStride 1$$/ArrayStride 2/'
 
-test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders
+test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test-fsr3-shaders $(BUILD)/test-frame-pacing
 	"$(BUILD)/test-provider" "$(abspath $(BUILD))"
 	"$(BUILD)/test-image-plan"
 	"$(BUILD)/test-fsr3-shaders"
+	"$(BUILD)/test-frame-pacing"
+
+$(BUILD)/test-frame-pacing: test-frame-pacing.c ../garnet_fx_pacing.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" -o "$@"
 
 shaders: $(MATRIX_SHADERS)
 	@set -e; for shader in $^; do spirv-val --target-env vulkan1.3 "$$shader"; done
@@ -111,7 +115,7 @@ hlsl-effects: $(BUILD)/test-fsr3-effects
 	    shasum -a 256 "$$module"; \
 	  done
 
-$(BUILD)/test-fsr3-effects: test-fsr3-effects.cpp $(FSR3_EFFECT_SOURCES) $(wildcard ../garnet_fsr3*.h) $(FSR3_RUNTIME)
+$(BUILD)/test-fsr3-effects: test-fsr3-effects.cpp $(FSR3_EFFECT_SOURCES) $(wildcard ../garnet_fsr3*.h) ../garnet_fx_pacing.h $(FSR3_RUNTIME)
 	@test -f "$(FFX_HOST_DIR)/libgarnet-fsr3-host.a" || { printf '%s\n' 'Set FFX_HOST_DIR to the output of build-host.sh' >&2; exit 1; }
 	$(CXX) $(CPPFLAGS) $(filter-out -std=c11,$(CFLAGS)) -std=c++17 -Wno-unknown-pragmas -I.. \
 	  -include "$(FFX_PIN)/host-compat.h" -isystem "$(FFX_HOST_DIR)/include" -isystem "$(FFX_HOST_DIR)/src/shared" \

@@ -1,4 +1,5 @@
 #include "garnet_fsr3_effect.h"
+#include "garnet_fx_pacing.h"
 
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
 #include <vulkan/vulkan.h>
@@ -359,6 +360,8 @@ int main(int argc, char **argv) {
     double first_error = 0, late_error = 0, late_bilinear = 0;
     const uint32_t frames = moving ? 16 : frame_count;
     const int jitter_phases = ffxFsr3UpscalerGetJitterPhaseCount(input.width, output.width);
+    const uint64_t period = UINT64_C(1000000000) / 120;
+    uint64_t last_real_present = 0;
     for (uint32_t frame = 0; frame < frames; ++frame) {
         CHECK(vkResetDescriptorPool(vk.device, record.descriptors, 0));
         record.offset = upload_start;
@@ -426,6 +429,17 @@ int main(int argc, char **argv) {
         const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &command, 0, nullptr};
         CHECK(vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE));
         CHECK(vkQueueWaitIdle(vk.queue));
+        if (framegen) {
+            const bool late = frame == 4;
+            const uint64_t ready = last_real_present ? last_real_present + period + late : period;
+            garnet_fx_presents presents{};
+            REQUIRE(garnet_fx_schedule(last_real_present, ready, period, !reset, &presents));
+            REQUIRE(presents.interpolated == (reset || late ? 0 : last_real_present + period));
+            REQUIRE(presents.real == (reset ? period : last_real_present + 2 * period));
+            last_real_present = presents.real;
+            std::printf("Presentation targets frame=%u midpoint=%llu real=%llu ns\n", frame,
+                static_cast<unsigned long long>(presents.interpolated), static_cast<unsigned long long>(presents.real));
+        }
 
         const auto *pixels = reinterpret_cast<const _Float16 *>(record.mapped);
         unsigned matched = 0, samples = 0;
