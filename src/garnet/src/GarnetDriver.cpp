@@ -107,8 +107,11 @@ bool writeWatchdogCount(IOService *nvram, uint32_t count) {
 	if (!data) return false;
 	const bool stored = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
 	data->release();
-	// XNU IODTNVRAM requires an OSString value for IONVRAM-SYNCNOW-PROPERTY.
-	return stored && nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+	if (!stored) return false;
+	// Best-effort immediate flush; OpenCore/early-boot IODTNVRAM can return false
+	// from IONVRAM-SYNCNOW-PROPERTY even after the variable is written.
+	(void)nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+	return true;
 }
 
 } // namespace

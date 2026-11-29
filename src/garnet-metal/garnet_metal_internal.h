@@ -705,6 +705,7 @@ typedef struct {
 @interface RDNA4HeapBacking : NSObject
 - (instancetype)initWithBuffer:(VkBuffer)buffer image:(VkImage)image view:(VkImageView)view;
 - (void)addView:(VkImageView)view;
+- (VkImage)image;
 - (void)destroyHandles;
 @end
 

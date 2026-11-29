@@ -174,6 +174,7 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLRenderPassDescriptor *)d {
     self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
+    #define RFAIL() do { _ended = YES; [super endEncoding]; return nil; } while (0)
     _cb = cb; _wind = MTLWindingClockwise; _tessFactorScale = 1.0f;
     _fillMode = MTLTriangleFillModeFill; _depthClipMode = MTLDepthClipModeClip;
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
@@ -183,11 +184,11 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
     _resourceBindings = [_cb rdna4AcquireResourceBindings:&_rbBorrowed];
     _resourceSegmentSerial = [_cb rdna4SegmentSerial];
     _sc = [_cb rdna4AcquireRenderScratch:&_scOwned];
-    if (!_sc) return nil;
+    if (!_sc) RFAIL();
     NSUInteger reqLayers = [d respondsToSelector:@selector(renderTargetArrayLength)] ? d.renderTargetArrayLength : 0;
     if (reqLayers && (!RDNA4R.ok || reqLayers > RDNA4R.lim.maxFramebufferLayers)) {
         RDNA4LOG_WARN("render pass: renderTargetArrayLength %lu exceeds RADV maxFramebufferLayers %u; refused", (unsigned long)reqLayers, RDNA4R.lim.maxFramebufferLayers);
-        return nil;
+        RFAIL();
     }
     _layers = reqLayers ? (uint32_t)reqLayers : 1u;
     // Keep attachment indices and render-pass compatibility intact: an unsafe pass records nothing.
@@ -215,13 +216,13 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
         RDNA4Texture *t = (RDNA4Texture *)ca.texture;
         if (!t) continue;
-        if (![t isKindOfClass:[RDNA4Texture class]]) { RDNA4LOG_WARN("render pass: attachment %lu is not an RDNA4Texture", (unsigned long)i); return nil; }
+        if (![t isKindOfClass:[RDNA4Texture class]]) { RDNA4LOG_WARN("render pass: attachment %lu is not an RDNA4Texture", (unsigned long)i); RFAIL(); }
         NSUInteger tsm = [t rdna4Samples];   // bundle 10: every attachment of a pass has the same sample count
-        if (_encSamples && tsm != _encSamples) { RDNA4LOG_WARN("render pass: attachment %lu has %lu samples, the others %u; refused", (unsigned long)i, (unsigned long)tsm, _encSamples); return nil; }
+        if (_encSamples && tsm != _encSamples) { RDNA4LOG_WARN("render pass: attachment %lu has %lu samples, the others %u; refused", (unsigned long)i, (unsigned long)tsm, _encSamples); RFAIL(); }
         _encSamples = (unsigned)tsm;
         // m11h9: a mip level of a 2D texture can be the attachment (the compositor renders into the base level of mipmapped textures and generates the rest)
         NSUInteger lvl = ca.level;
-        if (lvl >= [t mipmapLevelCount] || ca.slice >= [t rdna4Layers] || _layers > [t rdna4Layers] - ca.slice || ca.depthPlane != 0) { RDNA4LOG_WARN("render pass: attachment %lu level %lu slice %lu+%u depthPlane %lu outside the texture (%lu level(s), %u slice(s)); refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.slice, _layers, (unsigned long)ca.depthPlane, (unsigned long)[t mipmapLevelCount], [t rdna4Layers]); return nil; }
+        if (lvl >= [t mipmapLevelCount] || ca.slice >= [t rdna4Layers] || _layers > [t rdna4Layers] - ca.slice || ca.depthPlane != 0) { RDNA4LOG_WARN("render pass: attachment %lu level %lu slice %lu+%u depthPlane %lu outside the texture (%lu level(s), %u slice(s)); refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.slice, _layers, (unsigned long)ca.depthPlane, (unsigned long)[t mipmapLevelCount], [t rdna4Layers]); RFAIL(); }
         const NSUInteger attachmentWidth = MAX((NSUInteger)1, t.width >> lvl);
         const NSUInteger attachmentHeight = MAX((NSUInteger)1, t.height >> lvl);
         if (na == 0) { _w = (uint32_t)attachmentWidth; _h = (uint32_t)attachmentHeight; }
@@ -274,29 +275,29 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
             [self rdna4OwnResource:ca.resolveTexture
                               kind:RDNA4_RESOURCE_RESOLVE
                           fragment:NO index:na];
-        { rdna4sa_t sat; if (!rdna4sa_map((unsigned long)ca.storeAction, ca.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: attachment %lu: %s; refused", (unsigned long)i, sat.why); return nil; }
-          if (sat.resolve && ![self rdna4CheckResolve:na]) return nil; }
+        { rdna4sa_t sat; if (!rdna4sa_map((unsigned long)ca.storeAction, ca.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: attachment %lu: %s; refused", (unsigned long)i, sat.why); RFAIL(); }
+          if (sat.resolve && ![self rdna4CheckResolve:na]) RFAIL(); }
         na++;
     }
     if (d.depthAttachment.texture || d.stencilAttachment.texture) {   // bundle 10: the depth / stencil attachment (one Vulkan attachment: one texture, depth and/or stencil aspect)
         id dtI = d.depthAttachment.texture, stI = d.stencilAttachment.texture;
         MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
-        if (dtI && stI && dtI != stI) { RDNA4LOG_WARN("render pass: separate depth and stencil textures are not supported (use one Depth32Float_Stencil8 texture); refused"); return nil; }
+        if (dtI && stI && dtI != stI) { RDNA4LOG_WARN("render pass: separate depth and stencil textures are not supported (use one Depth32Float_Stencil8 texture); refused"); RFAIL(); }
         id ti = dtI ? dtI : stI;
-        if (![ti isKindOfClass:[RDNA4Texture class]]) { RDNA4LOG_WARN("render pass: the depth/stencil attachment is not an RDNA4Texture"); return nil; }
+        if (![ti isKindOfClass:[RDNA4Texture class]]) { RDNA4LOG_WARN("render pass: the depth/stencil attachment is not an RDNA4Texture"); RFAIL(); }
         RDNA4Texture *dt = ti; unsigned asp = [dt rdna4Aspects];
-        if (![dt rdna4IsDS]) { RDNA4LOG_WARN("render pass: the depth/stencil attachment texture has a colour pixel format; refused"); return nil; }
-        if ((dtI && !(asp & RDNA4DP_ASP_DEPTH)) || (stI && !(asp & RDNA4DP_ASP_STENCIL))) { RDNA4LOG_WARN("render pass: the %s attachment texture (pixel format %lu) has no %s aspect; refused", dtI ? "depth" : "stencil", (unsigned long)dt.pixelFormat, dtI ? "depth" : "stencil"); return nil; }
-        if ([dt rdna4IsView] && ([dt pixelFormat] == MTLPixelFormatX32_Stencil8 || asp != rdna4dp_view_aspect(asp))) { RDNA4LOG_WARN("render pass: a view of a combined depth/stencil texture cannot be an attachment; refused"); return nil; }
-        if (dtI && stI && (da.level != sa.level || da.slice != sa.slice)) { RDNA4LOG_WARN("render pass: the depth and stencil attachments name different levels / slices; refused"); return nil; }
+        if (![dt rdna4IsDS]) { RDNA4LOG_WARN("render pass: the depth/stencil attachment texture has a colour pixel format; refused"); RFAIL(); }
+        if ((dtI && !(asp & RDNA4DP_ASP_DEPTH)) || (stI && !(asp & RDNA4DP_ASP_STENCIL))) { RDNA4LOG_WARN("render pass: the %s attachment texture (pixel format %lu) has no %s aspect; refused", dtI ? "depth" : "stencil", (unsigned long)dt.pixelFormat, dtI ? "depth" : "stencil"); RFAIL(); }
+        if ([dt rdna4IsView] && ([dt pixelFormat] == MTLPixelFormatX32_Stencil8 || asp != rdna4dp_view_aspect(asp))) { RDNA4LOG_WARN("render pass: a view of a combined depth/stencil texture cannot be an attachment; refused"); RFAIL(); }
+        if (dtI && stI && (da.level != sa.level || da.slice != sa.slice)) { RDNA4LOG_WARN("render pass: the depth and stencil attachments name different levels / slices; refused"); RFAIL(); }
         NSUInteger lvl = dtI ? da.level : sa.level, slc = dtI ? da.slice : sa.slice, dpl = dtI ? da.depthPlane : sa.depthPlane;
-        if (lvl >= [dt mipmapLevelCount] || slc >= [dt rdna4Layers] || _layers > [dt rdna4Layers] - slc || dpl != 0) { RDNA4LOG_WARN("render pass: the depth/stencil attachment level %lu slice %lu+%u depthPlane %lu is outside the texture; refused", (unsigned long)lvl, (unsigned long)slc, _layers, (unsigned long)dpl); return nil; }
+        if (lvl >= [dt mipmapLevelCount] || slc >= [dt rdna4Layers] || _layers > [dt rdna4Layers] - slc || dpl != 0) { RDNA4LOG_WARN("render pass: the depth/stencil attachment level %lu slice %lu+%u depthPlane %lu is outside the texture; refused", (unsigned long)lvl, (unsigned long)slc, _layers, (unsigned long)dpl); RFAIL(); }
         NSUInteger tsm = [dt rdna4Samples];
-        if (_encSamples && tsm != _encSamples) { RDNA4LOG_WARN("render pass: the depth/stencil attachment has %lu samples, the colour attachments %u; refused", (unsigned long)tsm, _encSamples); return nil; }
+        if (_encSamples && tsm != _encSamples) { RDNA4LOG_WARN("render pass: the depth/stencil attachment has %lu samples, the colour attachments %u; refused", (unsigned long)tsm, _encSamples); RFAIL(); }
         _encSamples = (unsigned)tsm;
         uint32_t dw = (uint32_t)MAX((NSUInteger)1, dt.width >> lvl), dh = (uint32_t)MAX((NSUInteger)1, dt.height >> lvl);
         if (na == 0) { _w = dw; _h = dh; }
-        else if (dw < _w || dh < _h) { RDNA4LOG_WARN("render pass: the depth/stencil attachment (%ux%u) is smaller than the colour attachments (%ux%u); refused", dw, dh, _w, _h); return nil; }
+        else if (dw < _w || dh < _h) { RDNA4LOG_WARN("render pass: the depth/stencil attachment (%ux%u) is smaller than the colour attachments (%ux%u); refused", dw, dh, _w, _h); RFAIL(); }
         rdna4rp_ds_t ops; rdna4rp_ds(asp, dtI != nil, (unsigned)da.loadAction, stI != nil, (unsigned)sa.loadAction, [dt layout] == VK_IMAGE_LAYOUT_UNDEFINED, &ops);
         BOOL wholeImg = [dt rdna4Levels] > 1 || [dt rdna4ImageLayers] > 1;
         if (wholeImg) rdna4_tex_to([_cb vk], dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -320,10 +321,10 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
             if (sa.resolveTexture) [self rdna4OwnResource:sa.resolveTexture kind:RDNA4_RESOURCE_RESOLVE fragment:NO index:9];
         }
         { rdna4sa_t sat;
-          if (dtI && !rdna4sa_map((unsigned long)da.storeAction, da.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: depth attachment: %s; refused", sat.why); return nil; }
-          if (dtI && sat.resolve && ![self rdna4CheckDSResolve:YES]) return nil;
-          if (stI && !rdna4sa_map((unsigned long)sa.storeAction, sa.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: stencil attachment: %s; refused", sat.why); return nil; }
-          if (stI && sat.resolve && ![self rdna4CheckDSResolve:NO]) return nil; }
+          if (dtI && !rdna4sa_map((unsigned long)da.storeAction, da.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: depth attachment: %s; refused", sat.why); RFAIL(); }
+          if (dtI && sat.resolve && ![self rdna4CheckDSResolve:YES]) RFAIL();
+          if (stI && !rdna4sa_map((unsigned long)sa.storeAction, sa.resolveTexture != nil, tsm > 1, &sat)) { RDNA4LOG_WARN("render pass: stencil attachment: %s; refused", sat.why); RFAIL(); }
+          if (stI && sat.resolve && ![self rdna4CheckDSResolve:NO]) RFAIL(); }
         [self rdna4OwnResource:dt kind:RDNA4_RESOURCE_ATTACHMENT
                       fragment:NO index:na];
         [dt setLayout:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL];
@@ -331,14 +332,14 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
                 (unsigned long)lvl, (unsigned long)slc, (unsigned long)tsm, ops.depthLoad, ops.depthStore, ops.stencilLoad, ops.stencilStore);
     }
     if (!_encSamples) _encSamples = 1;
-    if (!na && !_nd) { RDNA4LOG_WARN("render pass: no colour or depth/stencil attachments"); return nil; }
+    if (!na && !_nd) { RDNA4LOG_WARN("render pass: no colour or depth/stencil attachments"); RFAIL(); }
     if ([d respondsToSelector:@selector(getSamplePositions:count:)]) {
         NSUInteger spc = [d getSamplePositions:NULL count:0];
         if (spc > 0) {
             if (!RDNA4R.sampleLocationsExt || spc != _encSamples || spc > 8 || !(RDNA4R.sampleLocationCounts & _encSamples)) {
                 RDNA4LOG_WARN("render pass: programmable sample positions count %lu for %u samples unsupported (ext %d counts 0x%x); refused",
                               (unsigned long)spc, _encSamples, RDNA4R.sampleLocationsExt, RDNA4R.sampleLocationCounts);
-                return nil;
+                RFAIL();
             }
             [d getSamplePositions:_samplePos count:spc];
             _samplePosCount = (uint32_t)spc;
@@ -358,15 +359,13 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
                 !rdna4_counter_pass_index_valid(csb, att.endOfFragmentSampleIndex)) {
                 RDNA4LOG_WARN("render pass: sampleBufferAttachments[%lu] invalid (%s); refused",
                               (unsigned long)k, cwhy ? cwhy.UTF8String : "sample index out of range");
-                _ended = YES;
-                [super endEncoding];
-                return nil;
+                RFAIL();
             }
         }
     }
     _na = na;
     for (uint32_t i = 0; i < na + _nd; i++) _sc->curLay[i] = _sc->ads[i].initialLayout;
-    _rp1 = rdna4_mk_rp_c(_sc->ads, na, _nd, NO, &_rp1c); if (!_rp1) return nil;
+    _rp1 = rdna4_mk_rp_c(_sc->ads, na, _nd, NO, &_rp1c); if (!_rp1) RFAIL();
     VkFramebuffer cachedFB = (_rp1c && na == 1 && !_nd && _layers == 1)
         ? [_tex[0] rdna4CachedFramebufferForRP:_rp1 view:views[0] width:_w height:_h] : VK_NULL_HANDLE;
     if (cachedFB) {
@@ -375,10 +374,11 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
     } else {
         VkFramebufferCreateInfo fbc = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = _rp1, .attachmentCount = na + _nd, .pAttachments = views, .width = _w, .height = _h, .layers = _layers };
         VkResult r = vkCreateFramebuffer(RDNA4R.dev, &fbc, NULL, &_fb);
-        if (r != VK_SUCCESS) { RDNA4LOG_ERR("render pass: vkCreateFramebuffer = %d", r); if (!_rp1c) vkDestroyRenderPass(RDNA4R.dev, _rp1, NULL); return nil; }
+        if (r != VK_SUCCESS) { RDNA4LOG_ERR("render pass: vkCreateFramebuffer = %d", r); if (!_rp1c) vkDestroyRenderPass(RDNA4R.dev, _rp1, NULL); RFAIL(); }
         _baseHandles = [[RDNA4RenderHandles alloc]
             initWithRenderPass:_rp1c ? VK_NULL_HANDLE : _rp1 framebuffer:_fb];
     }
+    #undef RFAIL
     // Metal's default viewport = the attachment, y down; translated shaders do not flip clip Y (F6): the viewport is emitted with a negative height.
     _vp = (MTLViewport){ 0, 0, _w, _h, 0, 1 }; _sr = (MTLScissorRect){ 0, 0, _w, _h };
     _nvp = 1; _nsr = 1;

@@ -1245,6 +1245,28 @@ static void testDedicatedRequirements(GarnetDevice *device) {
     require(memoryFrees == 1 && liveImages == 0 && liveMemories == 0,
             "required dedicated image leaked its backing");
     resetCounters();
+
+    // Heap texture with prefersDedicated=YES, requiresDedicated=NO (RADV GFX12 tiled images):
+    // must sub-allocate into a normal slab so -makeAliasable does not destroy its live VkImage.
+    heap = makeHeap(device, kHeapSize, MTLStorageModePrivate);
+    forcedRequirements = (VkMemoryRequirements){2 * kMiB, 64 * 1024, 1};
+    forceRequirements = YES;
+    requirementsPreferDedicated = YES;
+    texture = (RDNA4Texture *)[heap newTextureWithDescriptor:descriptor];
+    require(texture != nil && dedicatedAllocations == 0 && [texture vkImage] != VK_NULL_HANDLE,
+            "preferred-dedicated heap texture should sub-allocate into a normal slab");
+    [texture makeAliasable];
+    require([texture vkImage] != VK_NULL_HANDLE,
+            "makeAliasable destroyed live heap texture VkImage");
+    RDNA4Texture *aliasView = (RDNA4Texture *)[texture newTextureViewWithPixelFormat:[(id)texture pixelFormat]];
+    require(aliasView != nil,
+            "newTextureViewWithPixelFormat failed after makeAliasable on heap texture");
+    aliasView = nil;
+    texture = nil;
+    heap = nil;
+    require(memoryFrees == 1 && liveImages == 0 && liveViews == 0 && liveMemories == 0,
+            "preferred-dedicated heap texture leaked its backing");
+    resetCounters();
     puts("HEAP_EXECUTION_CASE_PASS dedicated=required+preferred "
          "pNext=buffer+image validated");
 }

@@ -1275,18 +1275,22 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
         [_views addObject:@((uintptr_t)view)];
     }
 }
+- (VkImage)image {
+    return __atomic_load_n(&_image, __ATOMIC_ACQUIRE);
+}
 - (void)destroyHandles {
     @synchronized (self) {
         if (_destroyed) return;
         _destroyed = YES;
+        VkImage img = __atomic_exchange_n(&_image, VK_NULL_HANDLE, __ATOMIC_ACQ_REL);
+        VkBuffer buf = _buffer;
+        _buffer = VK_NULL_HANDLE;
         if (RDNA4R.ok) {
             for (NSNumber *v in _views) vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)v.unsignedLongLongValue, NULL);
-            if (_image) vkDestroyImage(RDNA4R.dev, _image, NULL);
-            if (_buffer) vkDestroyBuffer(RDNA4R.dev, _buffer, NULL);
+            if (img) vkDestroyImage(RDNA4R.dev, img, NULL);
+            if (buf) vkDestroyBuffer(RDNA4R.dev, buf, NULL);
         }
         _views = nil;
-        _buffer = VK_NULL_HANDLE;
-        _image = VK_NULL_HANDLE;
     }
 }
 - (void)dealloc {

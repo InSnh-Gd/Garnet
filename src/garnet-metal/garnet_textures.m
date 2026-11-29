@@ -62,6 +62,8 @@ static void rdna4_layout_barrier_masks(VkImageLayout layout, BOOL isSrc,
 
 GARNET_INTERNAL void rdna4_image_transition(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout oldLayout, VkImageLayout newLayout) {
     if (oldLayout == newLayout) return;
+    VkImage img = [t vkImage];
+    if (!img) return;
     VkPipelineStageFlags srcStage = 0, dstStage = 0;
     VkAccessFlags srcAccess = 0, dstAccess = 0;
     rdna4_layout_barrier_masks(oldLayout, YES, &srcStage, &srcAccess);
@@ -69,7 +71,7 @@ GARNET_INTERNAL void rdna4_image_transition(VkCommandBuffer cmd, RDNA4Texture *t
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = srcAccess, .dstAccessMask = dstAccess,
         .oldLayout = oldLayout, .newLayout = newLayout, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = [t vkImage], .subresourceRange = { rdna4dp_barrier_aspect([t rdna4Aspects]), 0, [t rdna4Levels], 0, [t rdna4ImageLayers] } };   // bundle 10: a depth/stencil image's barrier names its own aspects
+        .image = img, .subresourceRange = { rdna4dp_barrier_aspect([t rdna4Aspects]), 0, [t rdna4Levels], 0, [t rdna4ImageLayers] } };   // bundle 10: a depth/stencil image's barrier names its own aspects
     vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, NULL, 0, NULL, 1, &ib);
     [t setLayout:newLayout];
 }
@@ -410,7 +412,9 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
         [self rdna4AbortHeapConstruction];
         return nil;
     }
-    BOOL dedicated = prefersDedicated || requiresDedicated;
+    // Heap textures sub-allocate inside shared slabs unless dedicated memory is strictly required;
+    // RADV sets prefersDedicatedAllocation on tiled images, which would otherwise break aliasing.
+    BOOL dedicated = heap ? requiresDedicated : (prefersDedicated || requiresDedicated);
     int mt = -1;
     if (heap) {
         VkDeviceMemory hmem = VK_NULL_HANDLE; uint64_t bindOff = 0, rangeSize = 0; uint8_t *map = NULL;
@@ -1225,7 +1229,7 @@ RDNA4_DNR(RDNA4Texture)
     }
     [self getBytes:dst bytesPerRow:bpr bytesPerImage:bpi fromRegion:r mipmapLevel:lvl slice:0];
 }
-- (VkImage)vkImage { return _root ? [_root vkImage] : _img; }
+- (VkImage)vkImage { return _root ? [_root vkImage] : (_hpBacking ? [_hpBacking image] : _img); }
 - (VkImageView)vkView { return _view; }
 - (uint32_t)rdna4Layers { return rdna4td_nlayers((unsigned)_layers); }
 - (uint32_t)rdna4ImageLayers { return _root ? [_root rdna4ImageLayers] : rdna4td_nlayers((unsigned)_layers); }
@@ -1382,7 +1386,9 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID(_dev ? (rdna4_argument_resource_token_bindless(sel
     VkComponentMapping vcm = rdna4_view_map(f, _swz);   // composes the client swizzle with the format's own (A8: (0,0,0,R))
     // Attachments and storage images require identity mapping, including views.
     _levels = levels.length; _depth = 1; _aspects = viewAspects; _viewSwz = !rdna4_is_identity_map(&vcm);
-    VkImageViewCreateInfo vc = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = [root vkImage], .viewType = (VkImageViewType)view.viewType, .format = f->vk,
+    VkImage rootImg = [root vkImage];
+    if (!rootImg) VFAIL(98, @"parent texture image backing has been retired");
+    VkImageViewCreateInfo vc = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = rootImg, .viewType = (VkImageViewType)view.viewType, .format = f->vk,
         .components = vcm, .subresourceRange = { viewAspects ? rdna4dp_view_aspect(viewAspects) : VK_IMAGE_ASPECT_COLOR_BIT,
             _baseLevel, (uint32_t)_levels, _baseSlice, rdna4td_nlayers(view.layersIvar) } };
     VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &_view);
