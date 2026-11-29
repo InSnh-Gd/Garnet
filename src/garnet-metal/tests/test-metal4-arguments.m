@@ -409,7 +409,7 @@ int main(int argc, const char **argv) {
             if (argc == 2 && (!strcmp(argv[1], "--commands") || !strcmp(argv[1], "--matrix"))) {
                 setenv("GARNET_METAL4", "1", 1);
                 id<MTLDevice> device = (id<MTLDevice>)[GarnetDevice new];
-                assert(device && ![device supportsFamily:MTLGPUFamilyMetal4]);
+                assert(device && [device supportsFamily:MTLGPUFamilyMetal4] && ![device supportsFamily:MTLGPUFamilyApple1]);
                 if (!strcmp(argv[1], "--matrix")) test_tensor_matrix(device);
                 else test_commands(device);
             } else if (argc != 1) return 2;

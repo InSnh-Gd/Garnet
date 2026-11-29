@@ -214,7 +214,13 @@ int main(int argc, char **argv) {
           rdna4g_supports_family(RDNA4G_FAMILY_MACCATALYST2, 0) && rdna4g_supports_family(RDNA4G_FAMILY_MACCATALYST2, 1));
     { int any = 0; static const long no[] = { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 4000, 4003, 5002, 6001, 0, -1, 99999 };
       for (unsigned i = 0; i < sizeof no / sizeof no[0]; i++) any |= rdna4g_supports_family(no[i], 0) | rdna4g_supports_family(no[i], 1);
-      CHECK("G14: Apple1..10 (incl. Apple6), Metal4 and unknown values are all NO", !any); }
+      CHECK("G14: Apple1..10 (incl. Apple6), default-off Metal4 and unknown values are all NO", !any); }
+    CHECK("G14: opt-in Metal4 (5002) is YES only for non-WindowServer when enabled; Apple1..10 remain NO",
+          RDNA4G_FAMILY_METAL4 == 5002 &&
+          rdna4g_supports_family_ex(RDNA4G_FAMILY_METAL4, 0, 1) == 1 &&
+          rdna4g_supports_family_ex(RDNA4G_FAMILY_METAL4, 0, 0) == 0 &&
+          rdna4g_supports_family_ex(RDNA4G_FAMILY_METAL4, 1, 1) == 0 &&
+          rdna4g_supports_family_ex(1001, 0, 1) == 0 && rdna4g_supports_family_ex(1010, 0, 1) == 0);
     CHECK("G14: argument buffer tier constants", RDNA4G_ARGBUF_TIER1 == 0 && RDNA4G_ARGBUF_TIER2 == 1);
     { static const unsigned long yes_fs[] = {
           RDNA4G_FS_MACOS_GPUFAMILY1_V1, RDNA4G_FS_MACOS_GPUFAMILY1_V2,

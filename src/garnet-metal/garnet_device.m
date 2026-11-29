@@ -1384,9 +1384,12 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
 - (int)llvmVersion { return 0x7d17; }
 
 #if RDNA4_9D
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error);
 - (BOOL)supportsFamily:(NSInteger)family {
-    // Mac1..2, Common1..3, MacCatalyst1..2, and Metal3 -> YES; Apple1..10 (incl. Apple6), Metal4, unknown -> NO.
-    return rdna4g_supports_family((long)family, rdna4_is_ws() ? 1 : 0) ? YES : NO;
+    // Mac1..2, Common1..3, MacCatalyst1..2, and Metal3 -> YES; Metal4 -> YES only under GARNET_METAL4=1 for non-WindowServer with live Vulkan 1.4; Apple1..10 stay NO.
+    const int ws = rdna4_is_ws() ? 1 : 0;
+    const int metal4 = (family == RDNA4G_FAMILY_METAL4 && !ws && rdna4_mtl4_commands_available(NULL)) ? 1 : 0;
+    return rdna4g_supports_family_ex((long)family, ws, metal4) ? YES : NO;
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet { return rdna4g_supports_feature_set((unsigned long)featureSet) ? YES : NO; }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet { return [self supportsFeatureSet:featureSet]; }

@@ -395,6 +395,7 @@ static inline unsigned rdna4g_fsr3_search_wave(unsigned minSize, unsigned maxSiz
 #define RDNA4G_FAMILY_MACCATALYST1 4001
 #define RDNA4G_FAMILY_MACCATALYST2 4002
 #define RDNA4G_FAMILY_METAL3       5001
+#define RDNA4G_FAMILY_METAL4       5002
 #define RDNA4G_ARGBUF_TIER1        0
 #define RDNA4G_ARGBUF_TIER2        1
 static inline int rdna4g_supports_family(long family, int isWs) {
@@ -404,8 +405,12 @@ static inline int rdna4g_supports_family(long family, int isWs) {
     case RDNA4G_FAMILY_COMMON1: case RDNA4G_FAMILY_COMMON2: case RDNA4G_FAMILY_COMMON3:
     case RDNA4G_FAMILY_MACCATALYST1: case RDNA4G_FAMILY_MACCATALYST2:
     case RDNA4G_FAMILY_METAL3: return 1;
-    default: return 0;    // Apple1..10 (incl. Apple6), Metal4, unknown
+    default: return 0;    // Apple1..10 (incl. Apple6), default-off Metal4, unknown
     }
+}
+static inline int rdna4g_supports_family_ex(long family, int isWs, int metal4Enabled) {
+    if (family == RDNA4G_FAMILY_METAL4) return (!isWs && metal4Enabled) ? 1 : 0;
+    return rdna4g_supports_family(family, isWs);
 }
 
 #define RDNA4G_FS_MACOS_GPUFAMILY1_V1 10000ul
