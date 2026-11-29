@@ -96,7 +96,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 - **应用 Metal 黑名单**：将 `.app` 拖入 **Garnet.app -> Status & Denylist**，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。
 - **导出脱敏诊断**：在 **Status & Denylist** 导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。
-- **自动启动看门狗**：连续两次启动未完成时，第三次启动会自动停用 Garnet 的 PCI/MMIO/GPU 初始化，让 macOS 进入安全回退显示桌面。桌面守护进程只有在 `Garnet.kext`、`GarnetAccel.kext` 与 `WindowServer` 稳定健康 15 秒后才清除计数。若已自动停用，**Status & Denylist** 会显示警告与 **Reset Watchdog & Re-enable** 按钮，也可执行 `sudo garnetctl watchdog reset`，完成后重启一次。开发调试可用 `garnet-watchdog=0` 完全绕过看门狗。
+- **自动启动看门狗**：连续两次启动未完成时，第三次启动会自动停用 Garnet 的 PCI/MMIO/GPU 初始化，让 macOS 进入安全回退显示桌面。桌面守护进程只有在 `Garnet.kext`、`GarnetAccel.kext` 与 `WindowServer` 稳定健康 15 秒后才清除计数。跨重启计数持久保存依赖支持持久写入的硬件 UEFI NVRAM（若主板使用纯内存易失 NVRAM 如 `OpenVariableRuntimeDxe.efi`，请使用 OpenCore 启动菜单中的 `GarnetRecover.efi`）。若已自动停用，**Status & Denylist** 会显示警告与 **Reset Watchdog & Re-enable** 按钮，也可执行 `sudo garnetctl watchdog reset`，完成后重启一次。开发调试可用 `garnet-watchdog=0` 完全绕过看门狗。
 - **OpenCore 启动菜单一键恢复（`GarnetRecover.efi`）**：在 OpenCore 引导菜单选择 **Garnet: Safe Boot & Recovery**：
   - `[1] Safe Boot Once`：向 UEFI NVRAM 写入 `garnet=0 garnet-aux=0 garnet-rebar-compat=0`，清除待处理恢复标记，保留看门狗计数，且不写任何 ESP 文件；
   - `[2] Safe Boot & Uninstall Garnet`：写入安全启动参数并清除看门狗，在自身启动的 ESP 上先把当前配置保存为 `config.plist.garnet-before-recover`，再恢复并逐字节校验 `config.plist.garnet-pre-garnet`。随后选入 macOS 后由 `com.garnet.recovery` 清除标记、执行 `garnetctl uninstall`、写入 `/Library/Logs/Garnet/recovery-complete.txt`，并停留在安全桌面（不自动重启）。无有效基线时 ESP 保持原样，日志标记 `esp_modified=no`。

@@ -1267,6 +1267,43 @@ static void testDedicatedRequirements(GarnetDevice *device) {
     require(memoryFrees == 1 && liveImages == 0 && liveViews == 0 && liveMemories == 0,
             "preferred-dedicated heap texture leaked its backing");
     resetCounters();
+
+    // Multi-wave MPS/Espresso aliasing on a tight 3.28 MiB heap: small Wave 1 textures
+    // stay alive after -makeAliasable while a larger 2 MiB Wave 2 texture arrives.
+    // Eviction must NOT destroy Wave 1's live VkImage; Wave 1 view creation must succeed,
+    // and backing must reclaim cleanly once both waves release.
+    RDNA4Heap *mpsHeap = makeHeap(device, 3440640ULL, MTLStorageModePrivate);
+    @autoreleasepool {
+        NSMutableArray<RDNA4Texture *> *wave1 = [NSMutableArray array];
+        const VkDeviceSize wave1Sizes[5] = { 196608, 245760, 262144, 393216, 442368 };
+        for (int i = 0; i < 5; i++) {
+            forcedRequirements = (VkMemoryRequirements){wave1Sizes[i], 4096, 1};
+            forceRequirements = YES;
+            RDNA4Texture *t = (RDNA4Texture *)[mpsHeap newTextureWithDescriptor:descriptor];
+            require(t != nil, "MPS tight-heap wave1 texture failed");
+            [t makeAliasable];
+            [wave1 addObject:t];
+        }
+        forcedRequirements = (VkMemoryRequirements){2064384ULL, 65536, 1};
+        forceRequirements = YES;
+        RDNA4Texture *wave2Big = (RDNA4Texture *)[mpsHeap newTextureWithDescriptor:descriptor];
+        require(wave2Big != nil && [wave2Big vkImage] != VK_NULL_HANDLE,
+                "MPS tight-heap wave2 2 MiB texture failed while wave1 remained alive");
+        for (RDNA4Texture *t in wave1) {
+            require([t vkImage] != VK_NULL_HANDLE,
+                    "eviction destroyed a live wave1 heap texture VkImage");
+            RDNA4Texture *v = (RDNA4Texture *)[t newTextureViewWithPixelFormat:[(id)t pixelFormat]];
+            require(v != nil, "newTextureViewWithPixelFormat failed on live aliased wave1 texture");
+            v = nil;
+        }
+        wave2Big = nil;
+        [wave1 removeAllObjects];
+    }
+    checkCleanBacking(mpsHeap);
+    mpsHeap = nil;
+    require(liveImages == 0 && liveViews == 0 && liveMemories == 0 && memoryAllocates == memoryFrees,
+            "MPS tight-heap multi-wave aliasing leaked backing");
+    resetCounters();
     puts("HEAP_EXECUTION_CASE_PASS dedicated=required+preferred "
          "pNext=buffer+image validated");
 }

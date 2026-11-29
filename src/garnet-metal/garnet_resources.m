@@ -1245,6 +1245,7 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
     NSMutableArray<NSNumber *> *_views;
     BOOL _destroyed;
     BOOL _handleOpen;
+    BOOL _detached;
 }
 - (instancetype)initWithBuffer:(VkBuffer)buffer image:(VkImage)image view:(VkImageView)view {
     self = [super init];
@@ -1264,6 +1265,12 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
         _handleOpen = NO;
         return was;
     }
+}
+- (void)rdna4MarkDetached {
+    @synchronized (self) { _detached = YES; }
+}
+- (BOOL)rdna4Detached {
+    @synchronized (self) { return _detached; }
 }
 - (void)addView:(VkImageView)view {
     if (!view) return;

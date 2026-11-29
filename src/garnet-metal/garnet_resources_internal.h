@@ -34,6 +34,8 @@ GARNET_INTERNAL_EXTERN RDNA4VramSurfState RDNA4VS;
 @interface RDNA4HeapBacking (RDNA4HeapHandleState)
 - (void)rdna4MarkHandleOpen;
 - (BOOL)rdna4ConsumeHandleOpen;
+- (void)rdna4MarkDetached;
+- (BOOL)rdna4Detached;
 @end
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL zero, VkBuffer b, VkImage i, RDNA4Mem *m);

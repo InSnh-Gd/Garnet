@@ -157,20 +157,47 @@ static uint64_t rdna4_heap_completed_serial(void) {
     }
     rdna4hb_reclaim block;
     while (rdna4hb_take_reclaimable(&_hb, &block)) [self rdna4FreeBlockLocked:block];
+    if (_hb.size > (uint64_t)_size)
+        _hb.size = _hb.backing > (uint64_t)_size ? _hb.backing : (uint64_t)_size;
 }
-- (void)rdna4EvictRetiredBlocksLocked {
+- (BOOL)rdna4EvictRetiredBlocksLocked {
     [self rdna4CollectLocked];
+    BOOL evicted = NO;
+    uint64_t skippedStack[64];
+    uint64_t *skipped = skippedStack;
+    size_t nskip = 0, cskip = 64;
     for (;;) {
         uint64_t lease = 0, block = 0; void *owner = NULL;
         if (!rdna4hb_evict_candidate(&_hb, &lease, &block, &owner)) break;
+        id peek = (__bridge id)owner;
+        if ([peek isKindOfClass:[RDNA4HeapBacking class]] && ![(RDNA4HeapBacking *)peek rdna4Detached]) {
+            if (nskip == cskip) {
+                size_t nextCap = cskip * 2;
+                uint64_t *grown = (uint64_t *)(skipped == skippedStack ? malloc(nextCap * sizeof(uint64_t)) : realloc(skipped, nextCap * sizeof(uint64_t)));
+                if (grown) {
+                    if (skipped == skippedStack) memcpy(grown, skippedStack, nskip * sizeof(uint64_t));
+                    skipped = grown;
+                    cskip = nextCap;
+                }
+            }
+            if (nskip < cskip) skipped[nskip++] = lease;
+            continue;
+        }
         id backing = (__bridge_transfer id)owner;
         if ([backing respondsToSelector:@selector(destroyHandles)]) [backing destroyHandles];
         if (![backing isKindOfClass:[RDNA4HeapBacking class]] ||
             [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
             rdna4hb_handle_close(&_hb, block);
         rdna4hb_finalized_retired(&_hb, lease);
+        evicted = YES;
     }
+    for (size_t i = 0; i < nskip; i++) {
+        rdna4hb_lease *l = rdna4hb_find_lease(&_hb, skipped[i]);
+        if (l) l->finalizing = 0;
+    }
+    if (skipped != skippedStack) free(skipped);
     [self rdna4CollectLocked];
+    return evicted;
 }
 - (BOOL)rdna4AcquireBackingForBuffer:(VkBuffer)buffer image:(VkImage)image requirements:(VkMemoryRequirements)mr
                            dedicated:(BOOL)dedicated hostImport:(BOOL)hostImport
@@ -219,7 +246,22 @@ static uint64_t rdna4_heap_completed_serial(void) {
                 *rangeSize = res.range_size;
                 return YES;
             }
-            if (action == RDNA4HB_R_RETRY) { [self rdna4EvictRetiredBlocksLocked]; continue; }
+            if (action == RDNA4HB_R_RETRY) {
+                if (![self rdna4EvictRetiredBlocksLocked]) {
+                    // Retired blocks still belong to live ObjC resources (e.g. MPS/Espresso
+                    // calling -makeAliasable before executing the graph): grow physical backing
+                    // within a bounded soft cap instead of destroying live VkImage handles.
+                    uint64_t needBlk = rdna4hb_alup(mr.size, granularity);
+                    uint64_t softCap = (uint64_t)_size <= UINT64_MAX / 4u ? (uint64_t)_size * 4u : (uint64_t)_size;
+                    rdna4dc_caps caps = rdna4_device_caps();
+                    if (caps.allocation_budget && softCap > caps.allocation_budget) softCap = caps.allocation_budget;
+                    if (needBlk != UINT64_MAX && _hb.backing <= softCap && needBlk <= softCap - _hb.backing) {
+                        uint64_t grown = _hb.backing + needBlk;
+                        if (grown > _hb.size) _hb.size = grown;
+                    }
+                }
+                continue;
+            }
             if (action != RDNA4HB_R_NEED_BLOCK) {
                 if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu)",
                                                (unsigned long long)mr.size, (unsigned long long)_hb.backing, (unsigned long long)_hb.size]);
@@ -525,6 +567,7 @@ static uint64_t rdna4_heap_completed_serial(void) {
     }
 }
 - (void)rdna4DetachBacking:(RDNA4HeapBacking *)backing block:(uint64_t)block lease:(uint64_t)lease {
+    [backing rdna4MarkDetached];
     @synchronized (self) {
         rdna4hb_lease *found = rdna4hb_find_lease(&_hb, lease);
         BOOL deferred = found && found->dedicated && found->owner == (__bridge void *)backing;
