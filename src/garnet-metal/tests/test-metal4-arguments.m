@@ -180,6 +180,36 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         [queue commit:commands count:1];
         [queue signalEvent:event value:5];
         assert([event waitUntilSignaledValue:5 timeoutMS:5000]);
+        const char *motionMode = getenv("GARNET_RT_MOTION");
+        if (motionMode && !strcmp(motionMode, "1")) {
+            MTL4AccelerationStructureMotionTriangleGeometryDescriptor *moving = [MTL4AccelerationStructureMotionTriangleGeometryDescriptor new];
+            moving.vertexFormat = triangle.vertexFormat;
+            moving.vertexStride = triangle.vertexStride;
+            moving.triangleCount = triangle.triangleCount;
+            const MTL4BufferRange keyframes[] = {triangle.vertexBuffer, triangle.vertexBuffer};
+            id<MTLBuffer> keyframeBuffer = [device newBufferWithBytes:keyframes length:sizeof(keyframes) options:MTLResourceStorageModeShared];
+            assert(keyframeBuffer);
+            primitive.geometryDescriptors = @[moving];
+            primitive.motionKeyframeCount = 2;
+            primitive.motionEndTime = 1;
+            sizes = [device accelerationStructureSizesWithDescriptor:primitive];
+            assert(sizes.accelerationStructureSize && sizes.buildScratchBufferSize && sizes.refitScratchBufferSize);
+            moving.vertexBuffers = (MTL4BufferRange){keyframeBuffer.gpuAddress, keyframeBuffer.length};
+            acceleration = [device newAccelerationStructureWithDescriptor:primitive];
+            scratch = [device newBufferWithLength:MAX(sizes.buildScratchBufferSize, sizes.refitScratchBufferSize)
+                options:MTLResourceStorageModePrivate];
+            assert(acceleration && scratch);
+            [commands[0] beginCommandBufferWithAllocator:allocator];
+            encoder = [commands[0] computeCommandEncoder];
+            const MTL4BufferRange motionScratch = {scratch.gpuAddress, scratch.length};
+            [encoder buildAccelerationStructure:acceleration descriptor:primitive scratchBuffer:motionScratch];
+            [encoder refitAccelerationStructure:acceleration descriptor:primitive destination:nil scratchBuffer:motionScratch];
+            [encoder endEncoding];
+            [commands[0] endCommandBuffer];
+            [queue commit:commands count:1];
+            [queue signalEvent:event value:6];
+            assert([event waitUntilSignaledValue:6 timeoutMS:5000]);
+        }
     }
     dispatch_semaphore_t compiled = dispatch_semaphore_create(0);
     id<MTL4CompilerTask> task = [compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil
