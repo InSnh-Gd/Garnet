@@ -516,6 +516,25 @@ GARNET_INTERNAL NSData *rdna4_triangle_trace_spv(NSData *spv) {
     return result;
 }
 
+GARNET_INTERNAL BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata) {
+    if (rdna4_lk_for(function)) return NO;
+    id cached = metadata[@"triangle_trace_eligible"];
+    if (cached) return [cached isEqual:@YES];
+    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
+    typedef int (*CheckTriangleTrace)(const uint8_t *, size_t);
+    CheckTriangleTrace check = library ? (CheckTriangleTrace)dlsym(library->h, "garnetx_triangle_trace_eligible") : NULL;
+    if (!check) return NO;
+    SEL bitcode = NSSelectorFromString(@"bitcodeData");
+    NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
+    char *text = NULL;
+    size_t length = 0;
+    if (rdna4x_module_to_llvm_text(bytes.bytes, bytes.length, RDNA4DL_PAYLOAD_AIR_BITCODE,
+                                 &text, &length, NULL, 0) != RDNA4X_OK) return NO;
+    const BOOL eligible = check((const uint8_t *)text, length) == 1;
+    free(text);
+    return eligible;
+}
+
 static BOOL rdna4x_ensure_stage2_xlib(const rdna4x_xlib **xlibOut,
                                       rdna4x_list_exported_symbols_fn *listOut,
                                       rdna4x_translate_linked_libraries_fn *translateOut,

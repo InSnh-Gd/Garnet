@@ -1588,7 +1588,6 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return self;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
-    (void)fn;
     self = [super init]; if (!self) return nil;
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
     if (!spv) { if (err) *err = rdna4_err(41, @"compute function SPIR-V is nil"); return nil; }
@@ -1626,9 +1625,11 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     rdna4s_free(&m);
     _pcSize = r->pc_size;
     NSData *trace = nil;
-    if (RDNA4R.tracePipeline && _rt.as.count && [preMeta[@"triangle_trace_eligible"] isEqual:@YES] &&
+    if (RDNA4R.tracePipeline && _rt.as.count == 1 && _rt.as.descriptor_count == 1 &&
+        _rt.as.entries[0].count == 1 &&
         !meta[@"argument_resource_tables"] && !_lumaWorkgroup && _mode == 1 &&
-        _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t))
+        _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t) &&
+        rdna4_triangle_trace_eligible(fn, preMeta))
         trace = rdna4_triangle_trace_spv(spv);
     const BOOL allowPush = !trace && !meta[@"argument_resource_tables"];
     const VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | (trace ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);

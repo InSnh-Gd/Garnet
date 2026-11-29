@@ -87,6 +87,19 @@ fn triangle_trace_eligible(air: &str) -> bool {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn garnetx_triangle_trace_eligible(air: *const u8, len: usize) -> c_int {
+    if air.is_null() || !(1..=MAX_LL_BYTES).contains(&len) {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(air, len)) else { return 0 };
+        let (sanitized, _) = metal2vulkan::tools::sanitize_ll_text_with_datalayout(text);
+        (matches!(detect_stage_text(&sanitized), Ok(metal2vulkan::passes::Stage::Kernel))
+            && triangle_trace_eligible(&sanitized)) as c_int
+    })).unwrap_or(0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn garnetx_lower_triangle_trace(
     spv: *const u8, spv_len: usize, output: *mut *mut u8, output_len: *mut usize,
 ) -> c_int {

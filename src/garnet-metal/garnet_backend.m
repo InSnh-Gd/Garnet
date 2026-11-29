@@ -2207,12 +2207,6 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .rayTracingPipeline = enabledRayQuery.rayQuery && hasTracePipeline &&
                 traceFeatures.rayTracingPipeline && traceFeatures.rayTraversalPrimitiveCulling,
         };
-        if (enabledTrace.rayTracingPipeline) {
-            enabledTrace.rayTraversalPrimitiveCulling = VK_TRUE;
-            enabledTrace.pNext = enabled13.pNext;
-            enabled13.pNext = &enabledTrace;
-            devExts[devExtCount++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
-        }
         VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR enabledRtPosFetch = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
             .rayTracingPositionFetch = enabledRayQuery.rayQuery && hasRtPosFetch && rtPosFetchFeat.rayTracingPositionFetch };
@@ -2278,6 +2272,12 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const uint32_t baseExtensionCount = devExtCount;
         void *baseFeatureChain = enabled13.pNext;
         const VkBool32 baseMemoryModel = enabled12.vulkanMemoryModel;
+        if (enabledTrace.rayTracingPipeline) {
+            enabledTrace.rayTraversalPrimitiveCulling = VK_TRUE;
+            enabledTrace.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledTrace;
+            devExts[devExtCount++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+        }
         if (matrixCaps.count) {
             enabled12.vulkanMemoryModel = VK_TRUE;
             matrixFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
@@ -2317,7 +2317,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                                    .queueCreateInfoCount = wantAsyncCompute ? 2u : 1u, .pQueueCreateInfos = dqs, .pEnabledFeatures = &ef,
                                    .enabledExtensionCount = devExtCount, .ppEnabledExtensionNames = devExts };
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
-        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count) &&
+        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count || enabledTrace.rayTracingPipeline) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2326,6 +2326,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.subgroupSizeControl = VK_FALSE;
             enabled13.computeFullSubgroups = VK_FALSE;
             enabled13.synchronization2 = VK_FALSE;
+            enabledTrace.rayTracingPipeline = VK_FALSE;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);

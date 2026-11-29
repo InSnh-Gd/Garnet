@@ -59,6 +59,11 @@ fn triangle_pipeline_lowers_the_intersector_to_native_trace() {
     let (compute, metadata) = garnetxlate::translate_text(&air, [32, 1, 1]).unwrap();
     let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
     assert_eq!(metadata["triangle_trace_eligible"], true);
+    unsafe {
+        assert_eq!(garnetxlate::garnetx_triangle_trace_eligible(air.as_ptr(), air.len()), 1);
+        let disallowed = air.replace("@air.intersect.", "@air.reset_intersection_query.");
+        assert_eq!(garnetxlate::garnetx_triangle_trace_eligible(disallowed.as_ptr(), disallowed.len()), 0);
+    }
     let mut output = std::ptr::null_mut();
     let mut output_len = 0;
     let runtime_shader = unsafe {

@@ -312,9 +312,9 @@ pub(crate) fn translate_text_with_rt_options(
             uniform_control_proof_bytes(&uniform_control_proof, &spv);
     }
     let mut meta = trim_meta_with_buffer_address_mode(&reflection_json, patched, buffer_address_mode);
-    if stage == Stage::Kernel && deps.is_none() && crate::triangle_trace_eligible(&san_ll) {
+    if stage == Stage::Kernel && reflection_json.get("acceleration_structures").is_some() {
         let mut value: Value = serde_json::from_slice(&meta).map_err(|error| error.to_string())?;
-        value["triangle_trace_eligible"] = Value::Bool(true);
+        value["triangle_trace_eligible"] = Value::Bool(deps.is_none() && crate::triangle_trace_eligible(&san_ll));
         meta = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
     }
     Ok((spv, meta))
