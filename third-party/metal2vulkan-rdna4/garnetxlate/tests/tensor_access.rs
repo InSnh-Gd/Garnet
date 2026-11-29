@@ -47,3 +47,38 @@ fn tensor_reads_reject_ordinary_buffer_descriptors_and_escaping_pointers() {
     let escape = STRIDED.replace("  %value =", "  %derived = ptrtoint ptr addrspace(1) %element to i64\n  %value =");
     assert!(garnetxlate::translate_text(&escape, [16, 1, 1]).is_err());
 }
+
+#[test]
+fn captured_matmul_air_validates_as_cooperative_matrix() {
+    let Some(fixtures) = std::env::var_os("GARNET_AIR_FIXTURES") else { return };
+    let fixtures = std::path::PathBuf::from(fixtures);
+    let names = ["matmul2d__mm_fp16.ll", "matmul2d__mm_bf16.ll", "matmul2d__mm_int8.ll", "coop_tensor__ct_fp16.ll"];
+    for name in names {
+        let source = std::fs::read_to_string(fixtures.join(name)).unwrap();
+        let (shader, metadata) = garnetxlate::translate_text(&source, [32, 1, 1]).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let metadata: Value = serde_json::from_slice(&metadata).unwrap();
+        assert!(metadata["tensor_matrix"].is_string());
+        let shader_text = metal2vulkan::disassemble(&shader).unwrap();
+        for instruction in ["OpCooperativeMatrixLoadKHR", "OpCooperativeMatrixMulAddKHR", "OpCooperativeMatrixStoreKHR"] {
+            assert!(shader_text.contains(instruction), "{name}: missing {instruction}");
+        }
+        let path = std::env::temp_dir().join(format!("garnet-{name}-{}.spv", std::process::id()));
+        std::fs::write(&path, shader).unwrap();
+        let validation = Command::new("spirv-val").args(["--target-env", "vulkan1.4"]).arg(&path).output().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(validation.status.success(), "{name}: {}", String::from_utf8_lossy(&validation.stderr));
+        let unsupported = source.replace("i32 16, i32 16, i32 16", "i32 8, i32 16, i32 16");
+        assert!(garnetxlate::translate_text(&unsupported, [32, 1, 1]).is_err(), "{name}: unsupported tile silently lowered");
+        if name == "matmul2d__mm_fp16.ll" {
+            for inner in [0, 17] {
+                let variant = source.replace("i32 16, i32 16, i32 16", &format!("i32 16, i32 16, i32 {inner}"));
+                let (shader, _) = garnetxlate::translate_text(&variant, [32, 1, 1]).expect("partial K tile");
+                assert!(metal2vulkan::disassemble(&shader).unwrap().contains("OpLoopMerge"));
+                std::fs::write(&path, shader).unwrap();
+                let validation = Command::new("spirv-val").args(["--target-env", "vulkan1.4"]).arg(&path).output().unwrap();
+                std::fs::remove_file(&path).unwrap();
+                assert!(validation.status.success(), "K={inner}: {}", String::from_utf8_lossy(&validation.stderr));
+            }
+        }
+    }
+}

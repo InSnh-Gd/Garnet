@@ -238,6 +238,12 @@ pub(crate) fn translate_text_with_rt_options(
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (mut san_entry, datalayout) = sanitize_ll_text_with_datalayout(ll_text);
     if san_entry.contains("!\"air.tensor\"") {
+        if san_entry.contains("@__tensorops_impl_matmul2d_") {
+            if deps.is_some_and(|dependencies| !dependencies.is_empty()) {
+                return Err("Metal tensor matmul2d does not support linked libraries".into());
+            }
+            return crate::tensor_matrix::translate(ll_text);
+        }
         san_entry = metal2vulkan::tensor_access::lower_tensor_accesses(&san_entry)?;
     }
     let stage = detect_stage_text(&san_entry)?;

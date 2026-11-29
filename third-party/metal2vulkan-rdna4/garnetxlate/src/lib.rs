@@ -52,6 +52,7 @@ pub use query_lod::{
 };
 
 mod air_spirv;
+mod tensor_matrix;
 pub use air_spirv::{
     detect_stage_text, linkage_for, patch_storage_formats, translate_bytes,
     translate_bytes_linked, translate_text, translate_text_gpu_arguments,
