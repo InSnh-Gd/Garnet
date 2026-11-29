@@ -1,0 +1,258 @@
+#ifndef GARNET_MTL4_PURE_H
+#define GARNET_MTL4_PURE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan_core.h>
+
+typedef struct {
+    uint64_t generation;
+    uint32_t busy;
+} rdna4mtl4_allocator;
+
+typedef enum {
+    RDNA4MTL4_IDLE,
+    RDNA4MTL4_RECORDING,
+    RDNA4MTL4_EXECUTABLE,
+    RDNA4MTL4_PENDING,
+} rdna4mtl4_command_state;
+
+typedef struct {
+    rdna4mtl4_allocator *allocator;
+    uint64_t generation;
+    rdna4mtl4_command_state state;
+} rdna4mtl4_command;
+
+static inline bool rdna4mtl4_allocator_reset(rdna4mtl4_allocator *allocator) {
+    if (allocator->busy || allocator->generation == UINT64_MAX) return false;
+    ++allocator->generation;
+    return true;
+}
+
+static inline bool rdna4mtl4_command_begin(rdna4mtl4_command *command, rdna4mtl4_allocator *allocator) {
+    if (allocator->busy == UINT32_MAX || (command->state != RDNA4MTL4_IDLE &&
+        (command->state != RDNA4MTL4_EXECUTABLE || command->generation == command->allocator->generation)))
+        return false;
+    ++allocator->busy;
+    *command = (rdna4mtl4_command){allocator, allocator->generation, RDNA4MTL4_RECORDING};
+    return true;
+}
+
+static inline bool rdna4mtl4_command_end(rdna4mtl4_command *command) {
+    if (command->state != RDNA4MTL4_RECORDING) return false;
+    --command->allocator->busy;
+    command->state = RDNA4MTL4_EXECUTABLE;
+    return true;
+}
+
+static inline bool rdna4mtl4_command_submit(rdna4mtl4_command *command) {
+    if (command->state != RDNA4MTL4_EXECUTABLE || command->generation != command->allocator->generation ||
+        command->allocator->busy == UINT32_MAX)
+        return false;
+    ++command->allocator->busy;
+    command->state = RDNA4MTL4_PENDING;
+    return true;
+}
+
+static inline bool rdna4mtl4_command_discard(rdna4mtl4_command *command) {
+    if (command->state == RDNA4MTL4_PENDING) return false;
+    if (command->state == RDNA4MTL4_RECORDING) --command->allocator->busy;
+    *command = (rdna4mtl4_command){0};
+    return true;
+}
+
+static inline bool rdna4mtl4_command_retire(rdna4mtl4_command *command) {
+    if (command->state != RDNA4MTL4_PENDING) return false;
+    --command->allocator->busy;
+    *command = (rdna4mtl4_command){0};
+    return true;
+}
+
+typedef struct {
+    VkDeviceAddress address;
+    VkDeviceSize length;
+    VkBuffer buffer;
+} rdna4mtl4_bda_entry;
+
+typedef struct {
+    rdna4mtl4_bda_entry *entries;
+    size_t count, capacity;
+} garnet_bda_map_t;
+
+static inline size_t rdna4mtl4_bda_lower_bound(const garnet_bda_map_t *map, VkDeviceAddress address) {
+    size_t first = 0, end = map->count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        if (map->entries[middle].address < address) first = middle + 1;
+        else end = middle;
+    }
+    return first;
+}
+
+static inline bool rdna4mtl4_bda_insert(garnet_bda_map_t *map, VkDeviceAddress address,
+                                        VkDeviceSize length, VkBuffer buffer) {
+    if (!address || !length || !buffer || length - 1 > UINT64_MAX - address || map->count == map->capacity)
+        return false;
+    size_t slot = rdna4mtl4_bda_lower_bound(map, address);
+    rdna4mtl4_bda_entry *entries = map->entries;
+    if ((slot < map->count && length > entries[slot].address - address) ||
+        (slot && entries[slot - 1].length > address - entries[slot - 1].address))
+        return false;
+    memmove(entries + slot + 1, entries + slot, (map->count - slot) * sizeof(*entries));
+    entries[slot] = (rdna4mtl4_bda_entry){address, length, buffer};
+    ++map->count;
+    return true;
+}
+
+static inline bool rdna4mtl4_bda_remove(garnet_bda_map_t *map, VkDeviceAddress address, VkBuffer buffer) {
+    size_t slot = rdna4mtl4_bda_lower_bound(map, address);
+    rdna4mtl4_bda_entry *entries = map->entries;
+    if (slot == map->count || entries[slot].address != address || entries[slot].buffer != buffer) return false;
+    --map->count;
+    memmove(entries + slot, entries + slot + 1, (map->count - slot) * sizeof(*entries));
+    return true;
+}
+
+static inline bool rdna4mtl4_bda_lookup(const garnet_bda_map_t *map, VkDeviceAddress address,
+                                       VkDeviceSize length, VkBuffer *buffer, VkDeviceSize *offset) {
+    if (!length) return false;
+    size_t slot = rdna4mtl4_bda_lower_bound(map, address);
+    if (slot == map->count || map->entries[slot].address != address) {
+        if (!slot) return false;
+        --slot;
+    }
+    const rdna4mtl4_bda_entry *entry = &map->entries[slot];
+    VkDeviceSize relative = address - entry->address;
+    if (relative >= entry->length || length > entry->length - relative) return false;
+    *buffer = entry->buffer;
+    *offset = relative;
+    return true;
+}
+
+enum {
+    RDNA4MTL4_STAGE_VERTEX = 1u << 0,
+    RDNA4MTL4_STAGE_FRAGMENT = 1u << 1,
+    RDNA4MTL4_STAGE_OBJECT = 1u << 3,
+    RDNA4MTL4_STAGE_MESH = 1u << 4,
+    RDNA4MTL4_STAGE_DISPATCH = 1u << 27,
+    RDNA4MTL4_STAGE_BLIT = 1u << 28,
+    RDNA4MTL4_STAGE_ACCELERATION_STRUCTURE = 1u << 29,
+    RDNA4MTL4_VISIBILITY_DEVICE = 1u << 0,
+    RDNA4MTL4_VISIBILITY_RESOURCE_ALIAS = 1u << 1,
+};
+
+static inline VkPipelineStageFlags2 rdna4mtl4_stage_mask(uint64_t stages, VkPipelineStageFlags2 enabled_optional) {
+    if (stages == INT64_MAX) return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    static const struct {
+        uint32_t metal;
+        VkPipelineStageFlags2 vulkan, requires;
+    } mapping[] = {
+        {RDNA4MTL4_STAGE_VERTEX, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0},
+        {RDNA4MTL4_STAGE_FRAGMENT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0},
+        {RDNA4MTL4_STAGE_OBJECT, VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT},
+        {RDNA4MTL4_STAGE_MESH, VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT},
+        {RDNA4MTL4_STAGE_DISPATCH, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0},
+        {RDNA4MTL4_STAGE_BLIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0},
+        {RDNA4MTL4_STAGE_ACCELERATION_STRUCTURE, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR},
+    };
+    VkPipelineStageFlags2 mask = 0;
+    for (size_t index = 0; index < sizeof(mapping) / sizeof(mapping[0]); ++index) {
+        if ((stages & mapping[index].metal) && (enabled_optional & mapping[index].requires) == mapping[index].requires) {
+            mask |= mapping[index].vulkan;
+            stages &= ~(uint64_t)mapping[index].metal;
+        }
+    }
+    return stages ? 0 : mask;
+}
+
+static inline bool rdna4mtl4_barrier(uint64_t after, uint64_t before, uint64_t visibility,
+                                    VkPipelineStageFlags2 enabled_optional, VkMemoryBarrier2 *out) {
+    const uint64_t valid_visibility = RDNA4MTL4_VISIBILITY_DEVICE | RDNA4MTL4_VISIBILITY_RESOURCE_ALIAS;
+    if (visibility & ~valid_visibility) return false;
+    const VkPipelineStageFlags2 source = rdna4mtl4_stage_mask(after, enabled_optional);
+    const VkPipelineStageFlags2 destination = rdna4mtl4_stage_mask(before, enabled_optional);
+    if (!source || !destination) return false;
+    *out = (VkMemoryBarrier2){
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = source, .dstStageMask = destination,
+        .srcAccessMask = visibility ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0,
+        .dstAccessMask = visibility ? VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT : 0,
+    };
+    return true;
+}
+
+enum {
+    RDNA4MTL4_MAX_BUFFERS = 31,
+    RDNA4MTL4_MAX_TEXTURES = 128,
+    RDNA4MTL4_MAX_SAMPLERS = 16,
+};
+
+typedef enum {
+    RDNA4MTL4_UNSET,
+    RDNA4MTL4_NIL,
+    RDNA4MTL4_ADDRESS,
+    RDNA4MTL4_ADDRESS_STRIDED,
+    RDNA4MTL4_BUFFER_RESOURCE,
+    RDNA4MTL4_TEXTURE,
+    RDNA4MTL4_SAMPLER,
+} rdna4mtl4_binding_kind;
+
+typedef struct {
+    rdna4mtl4_binding_kind kind;
+    uint64_t value, stride;
+} rdna4mtl4_binding;
+
+typedef struct {
+    uint32_t buffers, textures, samplers;
+    bool initialize_nil, attribute_strides;
+    rdna4mtl4_binding slots[RDNA4MTL4_MAX_BUFFERS + RDNA4MTL4_MAX_TEXTURES + RDNA4MTL4_MAX_SAMPLERS];
+} rdna4mtl4_arguments;
+
+static inline bool rdna4mtl4_arguments_init(rdna4mtl4_arguments *table, uint64_t buffers, uint64_t textures,
+                                           uint64_t samplers, bool initialize_nil, bool attribute_strides) {
+    if (buffers > RDNA4MTL4_MAX_BUFFERS || textures > RDNA4MTL4_MAX_TEXTURES || samplers > RDNA4MTL4_MAX_SAMPLERS)
+        return false;
+    *table = (rdna4mtl4_arguments){.buffers = (uint32_t)buffers, .textures = (uint32_t)textures,
+        .samplers = (uint32_t)samplers, .initialize_nil = initialize_nil, .attribute_strides = attribute_strides};
+    return true;
+}
+
+static inline int rdna4mtl4_argument_slot(const rdna4mtl4_arguments *table, rdna4mtl4_binding_kind kind, uint64_t index) {
+    switch (kind) {
+    case RDNA4MTL4_ADDRESS:
+    case RDNA4MTL4_ADDRESS_STRIDED:
+    case RDNA4MTL4_BUFFER_RESOURCE:
+        return index < table->buffers ? (int)index : -1;
+    case RDNA4MTL4_TEXTURE:
+        return index < table->textures ? (int)(table->buffers + index) : -1;
+    case RDNA4MTL4_SAMPLER:
+        return index < table->samplers ? (int)(table->buffers + table->textures + index) : -1;
+    default:
+        return -1;
+    }
+}
+
+static inline bool rdna4mtl4_argument_write(rdna4mtl4_arguments *table, uint64_t index, rdna4mtl4_binding binding) {
+    const int slot = rdna4mtl4_argument_slot(table, binding.kind, index);
+    if (slot < 0 || (binding.kind == RDNA4MTL4_ADDRESS_STRIDED && !table->attribute_strides)) return false;
+    if (binding.kind != RDNA4MTL4_ADDRESS_STRIDED) binding.stride = 0;
+    table->slots[slot] = binding.value ? binding : (rdna4mtl4_binding){.kind = RDNA4MTL4_NIL};
+    return true;
+}
+
+static inline bool rdna4mtl4_argument_read(const rdna4mtl4_arguments *table, rdna4mtl4_binding_kind kind, uint64_t index,
+                                          rdna4mtl4_binding *binding) {
+    const int slot = rdna4mtl4_argument_slot(table, kind, index);
+    if (slot < 0) return false;
+    *binding = table->slots[slot];
+    if (table->initialize_nil && binding->kind == RDNA4MTL4_UNSET) binding->kind = RDNA4MTL4_NIL;
+    return true;
+}
+
+#endif

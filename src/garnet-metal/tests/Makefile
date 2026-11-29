@@ -10,6 +10,18 @@ rt-sbt: $(BUILD)/test-rt-sbt-vulkan $(RT_SBT_SHADERS)
 rt-air-raygen: $(BUILD)/test-rt-sbt-vulkan $(wordlist 2,6,$(RT_SBT_SHADERS))
 	"$(BUILD)/test-rt-sbt-vulkan" "$(AIR_RAYGEN)" $(foreach shader,$(wordlist 2,6,$(RT_SBT_SHADERS)),"$(shader)") --air
 
+metal4-pool: $(BUILD)/test-metal4-pool-vulkan
+	"$(BUILD)/test-metal4-pool-vulkan"
+
+metal4-tensor: $(BUILD)/test-mtl4-tensor
+	"$(BUILD)/test-mtl4-tensor"
+
+$(BUILD)/test-mtl4-tensor: ../test-mtl4-tensor.c ../garnet_tensor_pure.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" -o "$@"
+
+$(BUILD)/test-metal4-pool-vulkan: test-metal4-pool-vulkan.c ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" $(LDFLAGS) -lvulkan -o "$@"
+
 $(BUILD)/test-rt-sbt-vulkan: test-rt-sbt-vulkan.c ../garnet_rt_sbt.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" $(LDFLAGS) -lvulkan -o "$@"
 
@@ -21,4 +33,4 @@ $(BUILD):
 	mkdir -p "$@"
 
 .DELETE_ON_ERROR:
-.PHONY: rt-sbt rt-air-raygen
+.PHONY: rt-sbt rt-air-raygen metal4-pool metal4-tensor

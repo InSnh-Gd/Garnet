@@ -1,0 +1,91 @@
+#include <assert.h>
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+
+#include "../garnet_mtl4_pool.h"
+
+int main(void) {
+    VkInstance instance;
+    assert(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .apiVersion = VK_API_VERSION_1_4}}, NULL, &instance) == VK_SUCCESS);
+    uint32_t count = 1;
+    VkPhysicalDevice physical;
+    assert(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && count == 1);
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    assert(properties.apiVersion >= VK_API_VERSION_1_4);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
+    VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
+    assert(families);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families);
+    uint32_t family = 0;
+    while (family < count && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+    assert(family < count);
+    free(families);
+    VkDevice device;
+    assert(vkCreateDevice(physical, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &(const float){1.0f}}}, NULL, &device) == VK_SUCCESS);
+    VkQueue queue;
+    vkGetDeviceQueue(device, family, 0, &queue);
+    rdna4mtl4_pool pool = {0};
+    assert(rdna4mtl4_pool_open(&pool, device, family) == VK_SUCCESS);
+
+    VkBuffer buffer;
+    const VkDeviceSize bytes = 128;
+    assert(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buffer) == VK_SUCCESS);
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device, buffer, &requirements);
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
+    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    while (type < memory_properties.memoryTypeCount && (!(requirements.memoryTypeBits & (1u << type)) ||
+           (memory_properties.memoryTypes[type].propertyFlags & flags) != flags)) ++type;
+    assert(type < memory_properties.memoryTypeCount);
+    VkDeviceMemory memory;
+    assert(vkAllocateMemory(device, &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = requirements.size, .memoryTypeIndex = type}, NULL, &memory) == VK_SUCCESS);
+    assert(vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS);
+    void *mapped;
+    assert(vkMapMemory(device, memory, 0, bytes, 0, &mapped) == VK_SUCCESS);
+
+    VkFence fence;
+    assert(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence) == VK_SUCCESS);
+    VkCommandBuffer original[2] = {0};
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        VkCommandBuffer commands[2];
+        rdna4mtl4_command recorded[2] = {0};
+        const uint32_t expected = UINT32_C(0x986acef0) + frame;
+        for (uint32_t index = 0; index < 2; ++index) {
+            assert(rdna4mtl4_pool_begin(&pool, device, &recorded[index], &commands[index]) == VK_SUCCESS);
+            if (!frame) original[index] = commands[index];
+            else assert(original[index] == commands[index]);
+            assert(rdna4mtl4_pool_reset(&pool, device) == VK_NOT_READY);
+            if (index) vkCmdPipelineBarrier(commands[index], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 1, &(VkMemoryBarrier){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT}, 0, NULL, 0, NULL);
+            vkCmdFillBuffer(commands[index], buffer, 0, bytes, index ? expected : 0);
+            assert(rdna4mtl4_pool_end(&pool, &recorded[index], commands[index]) == VK_SUCCESS);
+            assert(rdna4mtl4_command_submit(&recorded[index]));
+        }
+        assert(rdna4mtl4_submit(queue, 2, commands, fence) == VK_SUCCESS);
+        assert(rdna4mtl4_pool_reset(&pool, device) == VK_NOT_READY);
+        assert(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000) == VK_SUCCESS);
+        for (size_t index = 0; index < bytes / sizeof(uint32_t); ++index)
+            assert(((const uint32_t *)mapped)[index] == expected);
+        for (uint32_t index = 0; index < 2; ++index) assert(rdna4mtl4_command_retire(&recorded[index]));
+        assert(rdna4mtl4_pool_reset(&pool, device) == VK_SUCCESS);
+        assert(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+    }
+    vkDestroyFence(device, fence, NULL);
+    vkUnmapMemory(device, memory);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, memory, NULL);
+    rdna4mtl4_pool_close(&pool, device);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    puts("Metal 4 allocator reuse and two-command tail-fence submission matched 96/96 words");
+}
