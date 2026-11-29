@@ -83,6 +83,8 @@ VkResult garnet_fsr3_upscaler_encode(garnet_fsr3_upscaler *effect, const garnet_
     dispatch.cameraFovAngleVertical = frame.vertical_fov;
     dispatch.viewSpaceToMetersFactor = 1.0f;
     dispatch.preExposure = pre_exposure;
+    dispatch.enableSharpening = true;
+    dispatch.sharpness = 0.25f;
     dispatch.reset = frame.reset;
     garnet_fsr3_begin_encode(effect->backend, encode);
     return garnet_fsr3_finish_encode(effect->backend, ffxFsr3UpscalerContextDispatch(&effect->sdk, &dispatch));

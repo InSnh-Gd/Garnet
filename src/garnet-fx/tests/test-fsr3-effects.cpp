@@ -239,7 +239,10 @@ int main(int argc, char **argv) {
     const bool composited = std::strcmp(argv[2], "framegen-composited") == 0;
     const bool framegen = composited || std::strcmp(argv[2], "framegen") == 0;
     const bool require_quality = std::strcmp(argv[2], "upscale-moving-quality") == 0;
-    const bool moving = require_quality || std::strcmp(argv[2], "upscale-moving") == 0;
+    const bool inverted_jitter = std::strcmp(argv[2], "upscale-inverted-jitter") == 0;
+    const bool inverted_motion = std::strcmp(argv[2], "upscale-inverted-motion") == 0;
+    const bool negative = inverted_jitter || inverted_motion;
+    const bool moving = require_quality || negative || std::strcmp(argv[2], "upscale-moving") == 0;
     REQUIRE(framegen || moving || std::strcmp(argv[2], "upscale") == 0);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Vulkan vk(framegen);
@@ -372,8 +375,9 @@ int main(int argc, char **argv) {
             color.clear(command, {{expected, expected, expected, 1}});
         }
         if (!frame) depth.clear(command, {{0.5f, 0, 0, 1}});
-        motion.clear(command, {{moving ? -1.0f / input.width : framegen && frame ? -2.0f / input.width : 0.0f,
-                               moving ? -0.5f / input.height : 0.0f, 0, 1}});
+        const float motion_sign = inverted_motion ? 1.0f : -1.0f;
+        motion.clear(command, {{moving ? motion_sign / input.width : framegen && frame ? -2.0f / input.width : 0.0f,
+                               moving ? motion_sign * 0.5f / input.height : 0.0f, 0, 1}});
         result.transition(command, VK_IMAGE_LAYOUT_GENERAL);
 
         garnet_fsr3_frame frame_info{};
@@ -388,7 +392,7 @@ int main(int argc, char **argv) {
         frame_info.far_plane = 100.0f;
         frame_info.vertical_fov = 1.0f;
         frame_info.reset = reset;
-        frame_info.jitter = jitter;
+        frame_info.jitter = inverted_jitter ? garnet_fsr3_coords{-jitter.x, -jitter.y} : jitter;
         if (framegen) {
             frame_info.ui = compose ? overlay.image : garnet_fx_image_t{};
             frame_info.ui_already_composited = compose && composited;
@@ -471,8 +475,9 @@ int main(int argc, char **argv) {
             REQUIRE(matched == samples);
         }
     }
-    if (moving) REQUIRE(late_error / 4 < first_error);
+    if (moving && !negative) REQUIRE(late_error / 4 < first_error);
     if (require_quality) REQUIRE(late_error < late_bilinear);
+    if (negative) REQUIRE(late_error > late_bilinear);
     REQUIRE(shaders.executed.size() >= (framegen ? 16u : 7u));
     for (const auto &path : shaders.executed) std::printf("Executed %s\n", path.c_str());
     vkDestroyCommandPool(vk.device, pool, nullptr);
