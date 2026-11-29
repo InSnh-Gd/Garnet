@@ -18,7 +18,8 @@ extern "C" {
 #define GARNET_BOOT_ARGS_MAX 1023u
 #define GARNET_BOOT_ARGS_BUF_SIZE (GARNET_BOOT_ARGS_MAX + 1u)
 
-#define GARNET_DISABLE_BOOT_ARGS "garnet=0 garnet-aux=0 garnet-rebar-compat=0"
+// Keep GarnetPCIBarCompat.kext active so Full-BAR (16 GiB BAR0) hosts do not hang at PCI configuration.
+#define GARNET_DISABLE_BOOT_ARGS "garnet=0 garnet-aux=0"
 #define GARNET_RECOVER_ACTION_UNINSTALL "uninstall"
 #define GARNET_WATCHDOG_VAR_NAME "GarnetBootWatchdog"
 #define GARNET_ESP_STATUS_VAR_NAME "GarnetRecoverEspStatus"
@@ -70,8 +71,7 @@ static inline bool garnet_recover_has_prefix(const char *s, size_t len, const ch
  */
 static inline bool garnet_recover_is_strip_token(const char *tok, size_t len) {
     return garnet_recover_has_prefix(tok, len, "garnet=", 7u) ||
-           garnet_recover_has_prefix(tok, len, "garnet-aux=", 11u) ||
-           garnet_recover_has_prefix(tok, len, "garnet-rebar-compat=", 20u);
+           garnet_recover_has_prefix(tok, len, "garnet-aux=", 11u);
 }
 
 static inline bool garnet_recover_append_bytes(char *out, size_t out_cap, size_t *pos, const char *src, size_t len) {

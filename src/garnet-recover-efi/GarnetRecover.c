@@ -631,6 +631,7 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
     EFI_STATUS rc = open_booted_esp(st, image_handle, &root);
     if (rc != EFI_SUCCESS || root == NULL) {
         print_str(st, u"ERROR: Could not open the ESP this recovery tool was booted from.\r\n");
+        print_str(st, u"       Ensure Misc -> Tools -> RealPath is true for GarnetRecover.efi.\r\n");
         print_str(st, u"       No ESP files were changed.\r\n");
         return GARNET_ESP_STATUS_ERROR;
     }
@@ -807,7 +808,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         if (action_rc != EFI_SUCCESS || status_rc != EFI_SUCCESS) {
             print_str(SystemTable, u"WARNING: Could not clear all pending recovery flags in NVRAM.\r\n");
         }
-        print_str(SystemTable, u"OK: Safe boot-args set (garnet=0 garnet-aux=0 garnet-rebar-compat=0).\r\n");
+        print_str(SystemTable, u"OK: Safe boot-args set (garnet=0 garnet-aux=0).\r\n");
         print_str(SystemTable, u"    Pending recovery flags cleared; GarnetBootWatchdog preserved.\r\n");
         print_str(SystemTable, u"    Zero ESP disk writes were made.\r\n\r\n");
     } else {

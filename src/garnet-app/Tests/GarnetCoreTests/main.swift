@@ -1448,19 +1448,27 @@ struct GarnetCoreTestsRunner {
 
         // Reconfigure then test --strip-only
         _ = try OpenCoreValidator.configure(targetURL: efi16, mode: .full, payloadURL: payloadDir)
+        let reconfRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let reconfTools = ((reconfRoot["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
+        let recoverEntry = reconfTools.first(where: { (($0["Path"] as? String) ?? "").contains("GarnetRecover.efi") })
+        check("OC configure sets RealPath=true on GarnetRecover.efi so [2] can open the booted ESP",
+              (recoverEntry?["RealPath"] as? Bool) == true && (recoverEntry?["FullNvramAccess"] as? Bool) == true)
         let stripRes = try OpenCoreValidator.restore(targetURL: efi16, backupURL: nil, stripOnly: true)
         let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let strippedAdd = ((strippedRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
         let strippedTools = ((strippedRoot["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
         let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
-        check("OC restore --strip-only removes Garnet kexts/tool/boot-args while keeping user flags",
+        let strippedResizeApple = ((strippedRoot["Booter"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeAppleGpuBars"] as? Int
+        let strippedResizeUefi = ((strippedRoot["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeGpuBars"] as? Int
+        check("OC restore --strip-only removes Garnet kexts/tool/boot-args while keeping user flags and clamping BAR to 256M",
               stripRes.stripOnly
               && !strippedAdd.contains(where: {
                   let b = (($0["BundlePath"] as? String) ?? "")
                   return b == "GarnetPCIBarCompat.kext" || b == "GarnetAnchorInjector.kext"
               })
               && !strippedTools.contains(where: { (($0["Path"] as? String) ?? "").contains("GarnetRecover.efi") })
-              && strippedArgs.contains("alcid=11") && !strippedArgs.contains("garnet=1"))
+              && strippedArgs.contains("alcid=11") && !strippedArgs.contains("garnet=1")
+              && strippedResizeApple == 0 && strippedResizeUefi == 0)
 
         var refusedRestoreSym = false
         do { _ = try OpenCoreValidator.restore(targetURL: symLink) } catch { refusedRestoreSym = true }

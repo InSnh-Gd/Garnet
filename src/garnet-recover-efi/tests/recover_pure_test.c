@@ -40,8 +40,8 @@ static void test_strip_and_preserve_tokens(void) {
     expect_true(garnet_recover_build_safe_boot_args(raw, strlen(raw), out, sizeof(out), &out_len), "standard input succeeds");
     expect_str(
         out,
-        "-v keepsyms=1 garnet-stage=17 garnet-full-bar=1 amfi=0x80 agdpmod=pikera garnet=0 garnet-aux=0 garnet-rebar-compat=0",
-        "strips only garnet=, garnet-aux=, garnet-rebar-compat= and preserves unrelated args"
+        "-v keepsyms=1 garnet-stage=17 garnet-rebar-compat=1 garnet-full-bar=1 amfi=0x80 agdpmod=pikera garnet=0 garnet-aux=0",
+        "strips only garnet= and garnet-aux=, keeping garnet-rebar-compat= intact for Full-BAR safe boot"
     );
     expect_true(out_len == strlen(out), "out_len matches strlen");
 }
@@ -52,7 +52,7 @@ static void test_embedded_nul_and_duplicates(void) {
     const char raw[] = "garnet=1 -v garnet=0 garnet-aux=2\0GARBAGE_AFTER_NUL";
 
     expect_true(garnet_recover_build_safe_boot_args(raw, sizeof(raw), out, sizeof(out), &out_len), "embedded NUL succeeds");
-    expect_str(out, "-v garnet=0 garnet-aux=0 garnet-rebar-compat=0", "stops at NUL and deduplicates stripped tokens");
+    expect_str(out, "-v garnet=0 garnet-aux=0", "stops at NUL and deduplicates stripped tokens");
 }
 
 static void test_buffer_overflow_refused(void) {

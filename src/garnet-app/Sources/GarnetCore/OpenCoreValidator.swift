@@ -837,7 +837,8 @@ public enum OpenCoreValidator {
             "FullNvramAccess": true,
             "Name": recoverToolDisplayName,
             "Path": recoverToolFilename,
-            "RealPath": false,
+            // RealPath exposes LoadedImage->DeviceHandle so GarnetRecover.efi [2] can open the booted ESP.
+            "RealPath": true,
             "TextMode": true
         ]
         var updated = false
@@ -1036,6 +1037,23 @@ public enum OpenCoreValidator {
             nvram["Add"] = nvramAdd
             root["NVRAM"] = nvram
         }
+
+        // Removing GarnetPCIBarCompat.kext while ResizeAppleGpuBars=-1 hangs macOS on Re-Size BAR hosts;
+        // clamp back to 256 MiB (0) so the stripped config stays bootable with BIOS Re-Size BAR enabled.
+        if var booter = root["Booter"] as? [String: Any],
+           var booterQuirks = booter["Quirks"] as? [String: Any],
+           (booterQuirks["ResizeAppleGpuBars"] as? Int) == -1 {
+            booterQuirks["ResizeAppleGpuBars"] = 0
+            booter["Quirks"] = booterQuirks
+            root["Booter"] = booter
+        }
+        if var uefi = root["UEFI"] as? [String: Any],
+           var uefiQuirks = uefi["Quirks"] as? [String: Any],
+           (uefiQuirks["ResizeGpuBars"] as? Int) == -1 {
+            uefiQuirks["ResizeGpuBars"] = 0
+            uefi["Quirks"] = uefiQuirks
+            root["UEFI"] = uefi
+        }
     }
 
     private static func applyQuirks(to root: inout [String: Any], mode: OpenCoreMode) {
@@ -1146,7 +1164,7 @@ public enum OpenCoreValidator {
                (Place AFTER Lilu/WEG/VirtualSMC; set MaxKernel="" MinKernel="25.0.0").
             \(anchorNote)
             2. NEVER put Garnet.kext or GarnetAccel.kext inside `EFI/OC/Kexts/`.
-            3. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `TextMode = true`).
+            3. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `RealPath = true`, `TextMode = true`).
             4. `Booter -> Quirks -> ResizeAppleGpuBars` = -1
                `UEFI -> Quirks -> ResizeGpuBars` = -1
                `Kernel -> Quirks -> IncreasePciBarSize` = False
@@ -1162,7 +1180,7 @@ public enum OpenCoreValidator {
             # 256 MiB Small-BAR OpenCore Checklist [\(amfiMode.displayName)]
             1. Remove or Disable `GarnetPCIBarCompat.kext` in `Kernel -> Add`.
             \(anchorNote)
-            2. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `TextMode = true`).
+            2. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `RealPath = true`, `TextMode = true`).
             3. `Booter -> Quirks -> ResizeAppleGpuBars` = 0
                `UEFI -> Quirks -> ResizeGpuBars` = 0
                `Kernel -> Quirks -> IncreasePciBarSize` = False
@@ -1180,7 +1198,7 @@ public enum OpenCoreValidator {
         """
         Emergency OpenCore Recovery & boot-arg Kill-Switches:
           - OpenCore Picker -> `Garnet: Safe Boot & Recovery` (`GarnetRecover.efi`):
-              [1] Safe Boot Once (`garnet=0 garnet-aux=0 garnet-rebar-compat=0`, keeps driver installed, zero ESP writes)
+              [1] Safe Boot Once (`garnet=0 garnet-aux=0`, keeps driver & Full-BAR compat active, zero ESP writes)
               [2] Safe Boot & Uninstall Garnet: on the exact booted ESP, restore the validated
                   `config.plist.garnet-pre-garnet` baseline after saving the current file as
                   `config.plist.garnet-before-recover`; then uninstall system-disk files on the next
