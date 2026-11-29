@@ -694,6 +694,7 @@ typedef struct {
     PFN_vkCreateRayTracingPipelinesKHR createTracePipeline;
     PFN_vkGetRayTracingShaderGroupHandlesKHR traceGroupHandles;
     PFN_vkCmdTraceRaysKHR cmdTraceRays;
+    PFN_vkGetCalibratedTimestampsKHR calibratedTimestamps;
     BOOL timestampQuery, timestampComputeAndGraphics;
     float timestampPeriod;
     uint32_t timestampValidBits;

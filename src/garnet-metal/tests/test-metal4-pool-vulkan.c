@@ -6,6 +6,12 @@
 #include "../garnet_mtl4_counter.h"
 
 int main(void) {
+    double times[2];
+    const uint64_t samples[] = {UINT32_MAX - 9, 5};
+    assert(rdna4mtl4_feedback_times(samples, 15, 32, 2.0, 1000, times));
+    assert(times[0] == 950 && times[1] == 980);
+    assert(!rdna4mtl4_feedback_times((const uint64_t[]){5, UINT32_MAX - 9}, 15, 32, 2.0, 1000, times));
+    assert(!rdna4mtl4_feedback_times(samples, 15, 32, 2.0, 25, times));
     VkInstance instance;
     assert(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -80,11 +86,19 @@ int main(void) {
             assert(rdna4mtl4_pool_end(&pool, &recorded[index], commands[index]) == VK_SUCCESS);
             assert(rdna4mtl4_command_submit(&recorded[index]));
         }
-        assert(rdna4mtl4_submit(queue, 2, commands, fence) == VK_SUCCESS);
+        rdna4mtl4_timing timing;
+        assert(rdna4mtl4_timing_open(device, family, vkCmdWriteTimestamp2, &timing));
+        const VkCommandBuffer timed[] = {timing.commands[0], commands[0], commands[1], timing.commands[1]};
+        assert(rdna4mtl4_submit(queue, 4, timed, fence) == VK_SUCCESS);
         assert(rdna4mtl4_pool_reset(&pool, device) == VK_NOT_READY);
         assert(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000) == VK_SUCCESS);
         const uint64_t *timestamps = mapped;
         assert(timestamps[0] && timestamps[1] >= timestamps[0]);
+        uint64_t batch[2];
+        assert(vkGetQueryPoolResults(device, timing.queries, 0, 2, sizeof(batch), batch, sizeof(*batch),
+            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
+        assert(batch[0] && batch[0] <= timestamps[0] && batch[1] >= timestamps[1]);
+        rdna4mtl4_timing_close(device, timing);
         for (size_t index = 4; index < bytes / sizeof(uint32_t); ++index)
             assert(((const uint32_t *)mapped)[index] == expected);
         for (uint32_t index = 0; index < 2; ++index) assert(rdna4mtl4_command_retire(&recorded[index]));
@@ -99,5 +113,5 @@ int main(void) {
     rdna4mtl4_pool_close(&pool, device);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
-    puts("Metal 4 allocator reuse and tail-fence submission matched 84/84 words and 6 timestamps");
+    puts("Metal 4 allocator reuse and tail-fence submission matched 84/84 words and 6 timestamps within 3 GPU intervals");
 }

@@ -336,12 +336,16 @@ API_AVAILABLE(macos(26.0))
 API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4CommitFeedback : NSObject <MTL4CommitFeedback>
 @property (readonly, nonatomic, nullable) NSError *error;
-- (instancetype)initWithResult:(VkResult)result;
+@property (readonly, nonatomic) CFTimeInterval GPUStartTime, GPUEndTime;
+- (instancetype)initWithResult:(VkResult)result start:(CFTimeInterval)start end:(CFTimeInterval)end;
 @end
 
 @implementation RDNA4MTL4CommitFeedback
-- (instancetype)initWithResult:(VkResult)result {
-    if ((self = [super init]) && result != VK_SUCCESS) {
+- (instancetype)initWithResult:(VkResult)result start:(CFTimeInterval)start end:(CFTimeInterval)end {
+    if (!(self = [super init])) return nil;
+    _GPUStartTime = start;
+    _GPUEndTime = end;
+    if (result != VK_SUCCESS) {
         MTLCommandBufferError code = MTLCommandBufferErrorInternal;
         if (result == VK_TIMEOUT) code = MTLCommandBufferErrorTimeout;
         if (result == VK_ERROR_DEVICE_LOST) code = MTLCommandBufferErrorDeviceRemoved;
@@ -350,9 +354,25 @@ API_AVAILABLE(macos(26.0))
     }
     return self;
 }
-- (CFTimeInterval)GPUStartTime { return 0; }
-- (CFTimeInterval)GPUEndTime { return 0; }
 @end
+
+static void rdna4_mtl4_resolve_timing(rdna4mtl4_timing timing, uint64_t earliest, double *times) {
+    uint64_t ticks[2];
+    if (vkGetQueryPoolResults(RDNA4R.dev, timing.queries, 0, 2, sizeof(ticks), ticks, sizeof(*ticks),
+            VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    const VkCalibratedTimestampInfoKHR domain = {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+        .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR};
+    uint64_t calibration, deviation;
+    const uint64_t before = rdna4_now();
+    const VkResult result = RDNA4R.calibratedTimestamps(RDNA4R.dev, 1, &domain, &calibration, &deviation);
+    const uint64_t after = rdna4_now();
+    double nanoseconds[2];
+    if (result != VK_SUCCESS || after - before > 2000000 || deviation > 2000000 ||
+        !rdna4mtl4_feedback_times(ticks, calibration, RDNA4R.timestampValidBits, RDNA4R.timestampPeriod,
+            before + (after - before) * 0.5, nanoseconds) || nanoseconds[0] + 2000000 < earliest) return;
+    times[0] = nanoseconds[0] / NSEC_PER_SEC;
+    times[1] = nanoseconds[1] / NSEC_PER_SEC;
+}
 
 API_AVAILABLE(macos(26.0))
 @protocol RDNA4MTL4FeedbackDispatch <NSObject>
@@ -427,12 +447,31 @@ API_AVAILABLE(macos(26.0))
             VkResult result = (VkResult)atomic_load(&self->_fault);
             BOOL submitted = NO;
             uint64_t submissionEpoch = 0;
+            uint64_t earliest = 0;
+            rdna4mtl4_timing timing = {0};
+            NSData *submission = storage;
+            uint32_t submissionCount = (uint32_t)count;
             if (result == VK_SUCCESS) result = rdna4_fence_take(&fence);
+            if (result == VK_SUCCESS && feedbackDispatch && RDNA4R.calibratedTimestamps && RDNA4R.timestampValidBits &&
+                count <= UINT32_MAX - 2u && count <= SIZE_MAX / sizeof(VkCommandBuffer) - 2u) {
+                PFN_vkCmdWriteTimestamp2 writeTimestamp = (PFN_vkCmdWriteTimestamp2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteTimestamp2");
+                if (writeTimestamp && vkGetQueryPoolResults &&
+                    rdna4mtl4_timing_open(RDNA4R.dev, RDNA4R.qfi, writeTimestamp, &timing)) {
+                    NSMutableData *timedSubmission = [NSMutableData dataWithLength:(count + 2) * sizeof(VkCommandBuffer)];
+                    VkCommandBuffer *timedCommands = timedSubmission.mutableBytes;
+                    timedCommands[0] = timing.commands[0];
+                    memcpy(timedCommands + 1, storage.bytes, storage.length);
+                    timedCommands[count + 1] = timing.commands[1];
+                    submission = timedSubmission;
+                    submissionCount += 2;
+                }
+            }
             if (result == VK_SUCCESS) {
                 rdna4_qlock();
                 result = (VkResult)atomic_load(&rdna4_submit_fault);
                 if (result == VK_SUCCESS) {
-                    result = rdna4mtl4_submit(RDNA4R.q, (uint32_t)count, storage.bytes, fence);
+                    if (timing.queries) earliest = rdna4_now();
+                    result = rdna4mtl4_submit(RDNA4R.q, submissionCount, submission.bytes, fence);
                     submitted = result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
                     if (result == VK_SUCCESS) submissionEpoch = rdna4_argument_next_submission_epoch();
                 }
@@ -443,20 +482,24 @@ API_AVAILABLE(macos(26.0))
             if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
+                double times[2] = {0};
                 if (retired == VK_SUCCESS) retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, UINT64_C(60000000000));
+                if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, times);
                 if (retired != VK_SUCCESS) {
                     atomic_store(&self->_fault, retired);
                     RDNA4LOG_ERR("Metal 4 queue failed (%d)", retired);
                     if (submitted) {
-                        rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence]], retired);
+                        rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence],
+                            [NSValue valueWithPointer:timing.pool], [NSValue valueWithPointer:timing.queries]], retired);
                     }
                 }
                 if (retired == VK_SUCCESS || !submitted) {
+                    rdna4mtl4_timing_close(RDNA4R.dev, timing);
                     if (fence) rdna4_fence_give(fence);
                     for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4Retire:submitted];
                 }
                 if (feedbackDispatch) {
-                    RDNA4MTL4CommitFeedback *feedback = [[RDNA4MTL4CommitFeedback alloc] initWithResult:retired];
+                    RDNA4MTL4CommitFeedback *feedback = [[RDNA4MTL4CommitFeedback alloc] initWithResult:retired start:times[0] end:times[1]];
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                         [feedbackDispatch executeBlocksWithCommitFeedback:feedback];
                     });

@@ -1982,7 +1982,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const BOOL requestTrace = rdna4rtr_triangle_requested(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO;
         BOOL hasMatrix = NO, hasFloat8 = NO, hasBfloat16 = NO;
-        BOOL hasComputeDerivatives = NO;
+        BOOL hasComputeDerivatives = NO, hasCalibratedTimestamps = NO;
         VkPhysicalDevicePushDescriptorPropertiesKHR pushDescProps = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         {
@@ -1999,6 +1999,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             for (uint32_t i = 0; i < ne; i++) {
                 if (!strcmp(ex[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) RDNA4R.hostExt = YES;
                 hasDrmMod |= !strcmp(ex[i].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+                hasCalibratedTimestamps |= !strcmp(ex[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
                 hasMemoryBudget |= !strcmp(ex[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
                 hasSampleLoc |= !strcmp(ex[i].extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
                 hasInterlock |= !strcmp(ex[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
@@ -2272,6 +2273,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const uint32_t baseExtensionCount = devExtCount;
         void *baseFeatureChain = enabled13.pNext;
         const VkBool32 baseMemoryModel = enabled12.vulkanMemoryModel;
+        BOOL enableCalibratedTimestamps = (eligible14 & RDNA4G_VK14_METAL4) && hasCalibratedTimestamps;
+        if (enableCalibratedTimestamps) devExts[devExtCount++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         if (enabledTrace.rayTracingPipeline) {
             enabledTrace.rayTraversalPrimitiveCulling = VK_TRUE;
             enabledTrace.pNext = enabled13.pNext;
@@ -2321,7 +2324,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                                    .queueCreateInfoCount = wantAsyncCompute ? 2u : 1u, .pQueueCreateInfos = dqs, .pEnabledFeatures = &ef,
                                    .enabledExtensionCount = devExtCount, .ppEnabledExtensionNames = devExts };
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
-        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count || enabledTrace.rayTracingPipeline) &&
+        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count || enabledTrace.rayTracingPipeline || enableCalibratedTimestamps) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2331,11 +2334,14 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.computeFullSubgroups = VK_FALSE;
             enabled13.synchronization2 = VK_FALSE;
             enabledTrace.rayTracingPipeline = VK_FALSE;
+            enableCalibratedTimestamps = NO;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
         }
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(7, [NSString stringWithFormat:@"vkCreateDevice = %d", r]); goto fail; }
+        if (enableCalibratedTimestamps && vkGetDeviceProcAddr)
+            RDNA4R.calibratedTimestamps = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetCalibratedTimestampsKHR");
         if (enabled13.synchronization2 && vkGetDeviceProcAddr)
             RDNA4R.cmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdPipelineBarrier2");
         if (hasPushDesc && vkGetDeviceProcAddr) {
