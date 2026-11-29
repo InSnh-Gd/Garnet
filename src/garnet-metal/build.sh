@@ -58,6 +58,8 @@ GARNET_UNITS=(
   garnet_rt_encoder
   garnet_mesh
   garnet_device
+  garnet_mtl4_cmd
+  garnet_mtl4_compiler
 )
 FSR_SDK="${GARNET_FFX_SDK:-}"
 FSR_SHADERS="${GARNET_FSR3_SHADERS:-}"

@@ -1,5 +1,5 @@
 // GarnetDevice.m - Single-TU compatibility bridge for host/mock tests.
-// Production builds compile the 15 garnet_*.m units independently via build.sh
+// Production builds compile the garnet_*.m units independently via build.sh
 // with -DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden (see STRUCTURE.md).
 #ifndef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
@@ -18,4 +18,6 @@
 #include "garnet_rt_encoder.m"
 #include "garnet_mesh.m"
 #include "garnet_device.m"
+#include "garnet_mtl4_cmd.m"
+#include "garnet_mtl4_compiler.m"
 #endif

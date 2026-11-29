@@ -28,6 +28,8 @@ GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the
 | Ray tracing acceleration structure command encoder and device/heap AS factories | `garnet_rt_encoder.m` |
 | Mesh and object shader pipelines, encoder bindings, and emulated/native draw paths | `garnet_mesh.m` |
 | `GarnetDevice` facade, System Profiler registration, GL-on-Metal drawable bridge | `garnet_device.m` |
+| Metal 4 command allocator, command buffers, queues, and argument tables | `garnet_mtl4_cmd.m` |
+| Metal 4 library and pipeline compiler, tensor storage and buffer views | `garnet_mtl4_compiler.m` |
 | Opt-in MetalFX routing, HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
 
 Single-TU headers with process-local compatibility state remain included only by
