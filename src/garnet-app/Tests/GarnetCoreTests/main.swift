@@ -2029,11 +2029,13 @@ struct GarnetCoreTestsRunner {
         }
         for (devices, level, needsAck) in [
             (["90750000"], "PASS", false),
+            (["90750000", "4e160000"], "PASS", false),
             (["50750000"], "WARN", true),
+            (["50750000", "4e160000"], "WARN", true),
             (["51750000"], "ERROR", false),
             (["90750000", "50750000"], "ERROR", false),
             (["90750000", "51750000"], "ERROR", false),
-            (["90750000", "80740000"], "ERROR", false),
+            (["80740000"], "ERROR", false),
         ] {
             n48Mock.pciGPUsIoreg = devices.map(gpu).joined(separator: "\n")
             let report = PreflightChecker.run(env: n48Env, payloadURL: n48InstFix.payloadDir)

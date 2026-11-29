@@ -95,10 +95,10 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Radeon AI PRO R9700 (1002:7551) is unsupported (\(detectedStr))"
-            } else if (hasNavi44 && hasNavi48RX9070) || gpus.contains(where: { !$0.isNavi44 && !$0.isNavi48RX9070 }) {
+            } else if hasNavi44 && hasNavi48RX9070 {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Unsupported GPU configuration (\(detectedStr))"
+                gpuDetail = "Mixed Navi 44 and Navi 48 GPUs are unsupported (\(detectedStr))"
             } else if hasNavi48RX9070 {
                 gpuOk = true
                 gpuLevel = "WARN"
