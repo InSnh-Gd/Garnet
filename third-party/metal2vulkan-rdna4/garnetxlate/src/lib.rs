@@ -60,6 +60,17 @@ pub use air_spirv::{
 };
 pub(crate) use air_spirv::translate_text_with_rt_options;
 
+pub fn translate_raygen_prototype(air: &str) -> Result<Vec<u8>, String> {
+    if detect_stage_text(air)? != metal2vulkan::passes::Stage::Kernel
+        || !air.contains("@air.intersect.")
+        || air.contains("_intersection_query.")
+    {
+        return Err("Ray generation requires an intersector kernel without explicit queries".into());
+    }
+    let (spv, _) = translate_text(air, [1, 1, 1])?;
+    metal2vulkan::retarget_raygen_prototype(&spv)
+}
+
 mod device_caps;
 pub use device_caps::lower_gpu_arguments;
 pub(crate) use device_caps::lower_gpu_arguments_with_table_version_and_replay;

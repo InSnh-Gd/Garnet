@@ -7,7 +7,7 @@ Build (macOS, Rust >= 1.87; automated by tools/rdna4/build-xlate.sh):
     cp -R /path/to/Garnet/third-party/metal2vulkan-rdna4/garnetxlate .
     cargo build --release -p garnetxlate     # target/release/libgarnetxlate.dylib
 See NOTICE for the licence (LGPL-3.0-or-later; separate from the MIT code in this repository).
-Note: tools/rdna4/build-xlate.sh overlays garnetxlate/ after applying patches/ (0001..0082).
+tools/rdna4/build-xlate.sh overlays garnetxlate/ after applying patches/ (0001..0091).
 
 Verification and Tier 2 Scope
 =============================
@@ -34,6 +34,12 @@ acceleration structures.
 sidecar slots, and motion traversal snapshots the immutable instance header.
 Identical key indices need only one keyframe read. Nearby rotations skip the
 trigonometric path; queries without transform results use a smaller return type.
+
+0091-ray-generation-prototype.patch lets the test translator retarget an AIR
+intersector kernel to a Vulkan ray generation entry point. The shader still
+traverses with ray queries. The production Metal route does not use it.
+Run the rt_raygen Rust test with GARNET_RT_RAYGEN_FIXTURE set to an output SPIR-V
+path, then pass that path as AIR_RAYGEN to the rt-air-raygen Metal test target.
 The build-shader ABI, proxy counts and Vulkan synchronization are unchanged.
 
 0082-metal3-renderbox-visible-ref-trailing-ptr-params.patch relaxes the direct
