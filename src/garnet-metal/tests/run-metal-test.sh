@@ -10,6 +10,8 @@ Options:
   --vk-inc DIR        Add a Vulkan header include path
   --link-archive LIB  Link a static library (repeatable)
   --iokit             Link IOKit and IOSurface
+  --core-video        Link CoreVideo
+  --video-toolbox     Link VideoToolbox and CoreMedia
   --metalfx           Link MetalFX
   --quartz            Link QuartzCore and CoreGraphics
   --appkit            Link AppKit
@@ -32,6 +34,8 @@ while [ "$#" -gt 0 ]; do
         --link-archive) archives+=("${2:?--link-archive requires a library}"); shift 2 ;;
         --iokit) extra_flags+=(-framework IOKit -framework IOSurface); shift ;;
         --metalfx) extra_flags+=(-framework MetalFX); shift ;;
+        --core-video) extra_flags+=(-framework CoreVideo); shift ;;
+        --video-toolbox) extra_flags+=(-framework VideoToolbox -framework CoreMedia); shift ;;
         --quartz) extra_flags+=(-framework QuartzCore -framework CoreGraphics); shift ;;
         --appkit) extra_flags+=(-framework AppKit); shift ;;
         --build-only) build_only=1; shift ;;

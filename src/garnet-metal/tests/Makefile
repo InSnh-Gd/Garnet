@@ -115,8 +115,26 @@ $(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
 	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"
 	spirv-val --target-env vulkan1.2 "$@"
 
+video-device: $(BUILD)/test-video-device
+	$(BUILD)/test-video-device
+
+$(BUILD)/test-video-device: test-video-device.c $(SRC)/garnet_gate.h $(SRC)/garnet_video_plan.h $(SRC)/garnet_video_device.h \
+    ../../garnet-vt/garnet_vt_surface_layout.h ../../garnet-vt/garnet_vt_import.c ../../garnet-vt/garnet_vt_import.h \
+    ../../garnet-vt/garnet_vt_device.c ../../garnet-vt/garnet_vt_device.h ../../garnet-vt/garnet_vt_session.c \
+    ../../garnet-vt/garnet_vt_session.h ../../garnet-vt/garnet_vt_nal.c ../../garnet-vt/garnet_vt_nal.h \
+    ../../garnet-vt/garnet_vt_h264.c ../../garnet-vt/garnet_vt_h264.h ../../garnet-vt/garnet_vt_rbsp.h \
+    ../../garnet-vt/garnet_vt_h265.c ../../garnet-vt/garnet_vt_h265.h \
+    ../../garnet-vt/garnet_vt_h264_encode.c ../../garnet-vt/garnet_vt_h264_encode.h \
+    ../../garnet-vt/garnet_vt_h265_encode.c ../../garnet-vt/garnet_vt_h265_encode.h \
+    ../../garnet-vt/garnet_vt_av1_encode.c ../../garnet-vt/garnet_vt_av1_encode.h \
+    ../../garnet-vt/garnet_vt_vp9.c ../../garnet-vt/garnet_vt_vp9.h \
+    ../../garnet-vt/garnet_vt_images.c ../../garnet-vt/garnet_vt_images.h \
+    ../../garnet-vt/garnet_vt_av1.c ../../garnet-vt/garnet_vt_av1.h ../../garnet-vt/garnet_vt_av1_bits.h \
+    ../../garnet-vt/garnet_vt_av1_decode.c ../../garnet-vt/garnet_vt_av1_decode.h | $(BUILD)
+	$(CC) $(CFLAGS) $(if $(VIDEO_VK_INCLUDE),-I$(VIDEO_VK_INCLUDE)) $(filter %.c,$^) $(LDFLAGS) -o $@
+
 clean:
 	rm -rf $(BUILD)
 
 .DELETE_ON_ERROR:
-.PHONY: all host assembled py clean vulkan rt-sbt rt-air-raygen rt-air-triangle metal4-pool metal4-tensor
+.PHONY: all host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle metal4-pool metal4-tensor

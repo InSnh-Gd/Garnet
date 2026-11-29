@@ -45,6 +45,14 @@ static int test_sb_probe_fn(void *ctx) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
+    CHECK("video sharing requires opt-in and GRNT video support",
+          rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 14, RDNA4N_CAP_VCN_UNIFIED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, 0));
+    CHECK("video sharing excludes WindowServer and honors an explicit disable",
+          !rdna4g_video_sharing(RDNA4G_CLASS_WS, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", "1", 15, RDNA4N_CAP_VCN_UNIFIED));
     // ---- G1 ----
     CHECK("G1: WindowServer is class WS even with RDNA4M_ALLOW", rdna4g_class(1, 0) == RDNA4G_CLASS_WS && rdna4g_class(1, 1) == RDNA4G_CLASS_WS);
     CHECK("G1: a root tool with RDNA4M_ALLOW=1 is ROOT", rdna4g_class(0, 1) == RDNA4G_CLASS_ROOT);
@@ -133,7 +141,7 @@ int main(int argc, char **argv) {
     CHECK("G7: the HUNG bit", RDNA4G_INFO_HUNG == RDNA4N_INFO_HUNG);
     CHECK("G7: the budget flags word is info.reserved[3] and the APP bit is the ABI's", RDNA4G_INFO_BUDGET_OFF == offsetof(struct rdna4n_info, reserved) + 4u * RDNA4N_INFO_R_BUDGET_FLAGS && RDNA4G_BUDGET_APP == RDNA4N_BUDGET_APP);
     CHECK("G7: ExclusiveAccess is the IOReturn value", RDNA4G_KR_EXCLUSIVE == 0xe00002c5u);
-    CHECK("G7: ABI minor is 14", RDNA4N_ABI_MINOR == 14u);
+    CHECK("G7: kernel ABI supports authoritative gates", RDNA4N_ABI_MINOR >= RDNA4G_ABI_MINOR_KERNEL_GATES);
     CHECK("G7: ABI 1.14 info flags and minor offset match GarnetNativeABI.h",
           RDNA4G_INFO_READY == RDNA4N_INFO_READY &&
           RDNA4G_INFO_DISPLAY_ACTIVE == RDNA4N_INFO_DISPLAY_ACTIVE &&
