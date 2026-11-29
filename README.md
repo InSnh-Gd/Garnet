@@ -31,7 +31,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 
 ### Planned for v0.2.0
 
-- **VCN 5.0.0 hardware video decode and encode**: kernel VCN 5.0 bring-up with dynamic power gating and per-session MMHUB VMIDs, Mesa RADV Vulkan Video (`H.264`, `HEVC`, `AV1`, `VP9` decode; `H.264`, `HEVC`, `AV1` encode plus EFC RGB conversion), and a clean-room MIT VideoToolbox bridge (`libgarnetvt.dylib` with zero-copy `IOSurface` import and probe-gated `MediaExtension` decode, without Seatbelt `.sb` edits).
+- **VCN 5.0.0 hardware video** is in development. Planned Vulkan Video decode covers 8-bit H.264, 8/10-bit HEVC, 8/10/12-bit AV1, and 8/10-bit VP9. Planned encode covers H.264, HEVC, and AV1 with EFC RGB conversion. HEVC encode is limited to I/P frames (`B=0`). VideoToolbox codec registration and GPU-backed `IOSurface` playback are still pending. Safari may prefer its built-in H.264 and HEVC decoders, and Safari support for AV1 and VP9 through `MediaExtension` depends on macOS registration and playback tests.
 - **MetalFX upscaling and frame interpolation**: `MTLFXSpatialScaler` and `MTLFXTemporalScaler` over AMD FidelityFX FSR 3.1 compute passes (with native fallback spatial scaling).
 - **Ray tracing and Blender Cycles**: benchmark-gated `VK_KHR_ray_tracing_pipeline` + SBT routing, default-on curve and motion blur certification, and end-to-end Blender 4.2 LTS Cycles (`CYCLES_METALRT=1`) scene rendering.
 - **Metal 4 core APIs**: `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, unified argument tables, and compiler/archive plumbing over RADV.

@@ -31,7 +31,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 ### v0.2.0 剩余计划
 
-- **VCN 5.0.0 硬件视频编解码**：内核初始化 VCN 5.0（含动态功耗控制与 MMHUB 每会话 VMID），开启 Mesa RADV 原生 Vulkan Video（`H.264`、`HEVC`、`AV1`、`VP9` 解码，以及 `H.264`、`HEVC`、`AV1` 编码与 EFC RGB 转换），并提供 MIT 许可的 VideoToolbox 桥接（`libgarnetvt.dylib`，零拷贝 `IOSurface` 导入与按探测结果启用的 `MediaExtension` 解码，不修改 Seatbelt `.sb` 文件）。
+- **VCN 5.0.0 硬件视频**仍在开发中。Vulkan Video 计划支持 8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1 和 8/10 位 VP9 解码，以及 H.264、HEVC、AV1 编码和 EFC RGB 转换。HEVC 编码仅支持 I/P 帧（`B=0`）。VideoToolbox 编解码器注册和基于 `IOSurface` 的 GPU 播放仍待完成。Safari 可能优先使用内置的 H.264 和 HEVC 解码器，经 `MediaExtension` 支持 AV1 和 VP9 则取决于 macOS 上的注册与播放测试。
 - **MetalFX 超分辨率与插帧**：基于 AMD FidelityFX FSR 3.1 计算着色器实现 `MTLFXSpatialScaler` 与 `MTLFXTemporalScaler`（空间缩放保留原生回退路径）。
 - **光追与 Blender Cycles 渲染**：按实测收益决定是否启用的 `VK_KHR_ray_tracing_pipeline` + SBT 路由、曲线与动态模糊默认启用认证，以及未修改 Blender 4.2 LTS Cycles（`CYCLES_METALRT=1`）完整场景渲染。
 - **Metal 4 核心 API**：在 RADV 后端之上实现 `MTL4CommandQueue`、`MTL4CommandBuffer`、`MTL4CommandAllocator`、统一参数表与编译/归档管线。

@@ -359,6 +359,20 @@ public enum OpenCoreValidator {
         let argTokens = bootArgsStr.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         let argSet = Set(argTokens)
 
+        if argSet.contains("garnet-vcn=0") {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.boot-args[garnet-vcn]",
+                message: "garnet-vcn=0 disables hardware video."
+            ))
+        } else if argSet.contains("garnet-vcn-dpg=0") {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.boot-args[garnet-vcn-dpg]",
+                message: "garnet-vcn-dpg=0 uses static power gating for hardware video."
+            ))
+        }
+
         let expectedRequiredArgs = baseRequiredBootArgs + (amfiMode == .legacy ? ["amfi=0x80"] : [])
         let missingArgs = expectedRequiredArgs.filter { !argSet.contains($0) }
         if missingArgs.isEmpty {
@@ -1221,6 +1235,8 @@ public enum OpenCoreValidator {
           - `garnet-hpd-recover=0`  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
           - `garnet-idle-dpm=0`     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
           - `garnet-gfxoff=0`       Disables SMU GFXOFF power-gating and keeps the graphics core awake.
+          - `garnet-vcn=0`         Skips VCN initialization while keeping the graphics driver enabled.
+          - `garnet-vcn-dpg=0`     Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
           - `garnet-dmcub-fw=0`     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
           - `garnet-fams2=0`        Keeps firmware-assisted display memory-clock switching off.
           - `garnet-mall=0`         Keeps SubVP and static-screen display caching off.

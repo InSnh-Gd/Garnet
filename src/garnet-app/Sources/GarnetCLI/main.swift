@@ -44,6 +44,8 @@ struct GarnetCLI {
                 return try cmdStatus(rest)
             case "watchdog":
                 return try cmdWatchdog(rest)
+            case "vt-run":
+                try VideoToolboxLaunch.prepare(rest, environment: ProcessInfo.processInfo.environment).execute()
             case "denylist":
                 return try cmdDenylist(rest)
             case "export-pcibarcompat":
@@ -604,6 +606,7 @@ struct GarnetCLI {
           status [--json]
           watchdog status [--json]
           watchdog reset
+          vt-run -- <command> [args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]

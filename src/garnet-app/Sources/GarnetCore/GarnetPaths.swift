@@ -10,6 +10,7 @@ public enum GarnetPaths {
     public static let auxKCPath = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
     public static let extensionsDir = "/Library/Extensions"
     public static let gpuBundlesDir = "/Library/GPUBundles"
+    public static let videoToolboxBridgePath = gpuBundlesDir + "/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib"
     public static let launchDaemonsDir = "/Library/LaunchDaemons"
 
     public static let supportRoot = "/Library/Application Support/Garnet"

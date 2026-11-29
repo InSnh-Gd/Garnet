@@ -1216,7 +1216,8 @@ struct GarnetCoreTestsRunner {
         let ocDir = tempRoot.appendingPathComponent("oc")
         try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
 
-        func verifyCase(_ name: String, _ plist: [String: Any], mode: OpenCoreMode, amfiMode: OpenCoreAMFIMode = .legacy, expectValid: Bool, expectWarn: Bool? = nil) throws {
+        @discardableResult
+        func verifyCase(_ name: String, _ plist: [String: Any], mode: OpenCoreMode, amfiMode: OpenCoreAMFIMode = .legacy, expectValid: Bool, expectWarn: Bool? = nil) throws -> OpenCoreReport {
             let u = ocDir.appendingPathComponent("\(name).plist")
             try writePlist(plist, to: u)
             let preSHA = try PayloadVerifier.sha256Hex(fileURL: u)
@@ -1227,6 +1228,7 @@ struct GarnetCoreTestsRunner {
             if let ew = expectWarn {
                 check("OC warn state (\(name))", (rep.warnCount > 0) == ew)
             }
+            return rep
         }
 
         check("OpenCoreMode rejects legacy '16g'", OpenCoreMode(rawValue: "16g") == nil)
@@ -1235,6 +1237,11 @@ struct GarnetCoreTestsRunner {
         check("BARRecommendation accepts 'full-bar'", BARRecommendation(rawValue: "full-bar") == .fullBar)
 
         try verifyCase("valid-full", makeOCPlist(), mode: .full, expectValid: true, expectWarn: false)
+        let videoBootArgs = "garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1"
+        let vcnOff = try verifyCase("vcn-off", makeOCPlist(bootArgs: videoBootArgs + " garnet-vcn=0 garnet-vcn-dpg=0"), mode: .full, expectValid: true, expectWarn: true)
+        check("OC reports the VCN master switch without reporting static gating", vcnOff.findings.filter { $0.keyPath.contains("[garnet-vcn") }.map(\.keyPath) == ["NVRAM.boot-args[garnet-vcn]"])
+        let dpgOff = try verifyCase("vcn-static", makeOCPlist(bootArgs: videoBootArgs + " garnet-vcn-dpg=0"), mode: .full, expectValid: true, expectWarn: true)
+        check("OC reports static gating with VCN enabled", dpgOff.findings.contains { $0.keyPath == "NVRAM.boot-args[garnet-vcn-dpg]" && $0.severity == .warn })
         try verifyCase("valid-small", makeOCPlist(
             exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
             resizeApple: 0, resizeUefi: 0,
@@ -1968,6 +1975,8 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-dmcub-fw=0")
               && killText.contains("garnet-fams2=0")
               && killText.contains("garnet-mall=0")
+              && killText.contains("garnet-vcn=0")
+              && killText.contains("garnet-vcn-dpg=0")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
               && killText.contains("config.plist.garnet-pre-garnet"))
@@ -2434,6 +2443,7 @@ struct GarnetCoreTestsRunner {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
         do {
+            try runVideoToolboxLaunchChildIfRequested()
             try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: tempRoot) }
 
@@ -2444,6 +2454,7 @@ struct GarnetCoreTestsRunner {
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
+            try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1
