@@ -503,6 +503,19 @@ GARNET_INTERNAL const rdna4x_xlib *rdna4x_ensure_xlib(NSError **err) {
     return out;
 }
 
+GARNET_INTERNAL NSData *rdna4_triangle_trace_spv(NSData *spv) {
+    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
+    if (!library) return nil;
+    typedef int (*LowerTriangleTrace)(const uint8_t *, size_t, uint8_t **, size_t *);
+    LowerTriangleTrace lower = (LowerTriangleTrace)dlsym(library->h, "garnetx_lower_triangle_trace");
+    uint8_t *binary = NULL;
+    size_t length = 0;
+    if (!lower || lower(spv.bytes, spv.length, &binary, &length)) return nil;
+    NSData *result = [NSData dataWithBytes:binary length:length];
+    library->freep(binary, length);
+    return result;
+}
+
 static BOOL rdna4x_ensure_stage2_xlib(const rdna4x_xlib **xlibOut,
                                       rdna4x_list_exported_symbols_fn *listOut,
                                       rdna4x_translate_linked_libraries_fn *translateOut,

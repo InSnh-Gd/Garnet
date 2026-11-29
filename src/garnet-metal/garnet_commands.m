@@ -6753,6 +6753,20 @@ RDNA4_ENCODER_SHARED
             else { _boundLayout = VK_NULL_HANDLE; _boundSet = VK_NULL_HANDLE; _boundPushValid = NO; }
         }
     }
+    uint32_t traceExtent[3];
+    if (!indirect && !threadgroupBytes && s && ![_cb rdna4CurrentSegmentIsCompute] &&
+        [_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
+        rdna4_full_barrier(cmd);
+        [_pso rdna4Trace:cmd descriptor:s extent:traceExtent local:nom];
+        rdna4_full_barrier(cmd);
+        if (canCache) {
+            _boundSet = VK_NULL_HANDLE;
+            _compStateDirty = YES;
+        }
+        _pendingSerialBarrier = NO;
+        [_cb rdna4ArgumentCheckpoint];
+        return;
+    }
     [_cb rdna4BindArguments:[_pso argumentTables] point:VK_PIPELINE_BIND_POINT_COMPUTE layout:layout];
     if (indirect || [_pso mode] == 0) {   // Whole workgroups, with CPU or GPU dispatch counts.
         if (exact && (g[0] % nom[0] || g[1] % nom[1] || g[2] % nom[2])) { [_cb rdna4Fail:@"dispatchThreads with a partial boundary threadgroup needs a ThreadsDynamic translation (this module is Workgroups)"]; return; }

@@ -685,6 +685,12 @@ typedef struct {
     BOOL barycentric, atomicFloat, atomicFloat2, atomicInt64;
     BOOL meshShader, objectShader, multiDrawIndirect;
     BOOL deferredHostOps, accelStruct, rayQuery, rtPositionFetch;
+    BOOL tracePipeline;
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR traceProperties;
+    VkPhysicalDeviceLimits traceLimits;
+    PFN_vkCreateRayTracingPipelinesKHR createTracePipeline;
+    PFN_vkGetRayTracingShaderGroupHandlesKHR traceGroupHandles;
+    PFN_vkCmdTraceRaysKHR cmdTraceRays;
     BOOL timestampQuery, timestampComputeAndGraphics;
     float timestampPeriod;
     uint32_t timestampValidBits;
@@ -1412,6 +1418,10 @@ typedef struct {
     rdna4rtr_reflection_t _rt;
     BOOL _hasAddressRegistry;
     BOOL _pushDesc;
+    VkPipeline _tracePipeline;
+    VkPipelineLayout _traceLayout;
+    RDNA4Buffer *_traceSBT;
+    VkStridedDeviceAddressRegionKHR _traceRegions[4];
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -1437,6 +1447,8 @@ typedef struct {
 - (const RDNA4ArgumentTables *)argumentTables;
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;
 - (BOOL)rdna4HasAddressRegistry;
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
+- (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local;
 - (const uint32_t *)nominalLocal; - (int)mode; - (uint32_t)pcOffset; - (uint32_t)pcSize;
 - (id)reflection;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
@@ -3779,6 +3791,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_uses_shape_registry(NSDictionar
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_stages_compatible(NSDictionary *a,
                                                     NSDictionary *b);
 GARNET_INTERNAL_EXTERN NSData *rdna4_gpu_argument_spv(NSData *spv, NSDictionary **metadata, uint64_t deadline, NSError **error);
+GARNET_INTERNAL_EXTERN NSData *rdna4_triangle_trace_spv(NSData *spv);
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_metadata(
     const RDNA4sRefl *reflection, int stageSet, NSDictionary *metadata,
     NSError **error);

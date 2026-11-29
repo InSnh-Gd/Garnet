@@ -1156,6 +1156,7 @@ static PFN_vkCreateInstance rdna4_vkCreateInstance;
 GARNET_INTERNAL PFN_vkGetInstanceProcAddr rdna4_gipa;
 GARNET_INTERNAL PFN_vkGetMemoryHostPointerPropertiesEXT rdna4_vkGetMHPP;   // 11h.6: VK_EXT_external_memory_host
 GARNET_INTERNAL PFN_vkGetBufferDeviceAddress rdna4_vkGetBufferAddress;
+#include "garnet_rt_triangle_pipeline.h"
 GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT;
 GARNET_INTERNAL PFN_vkQueueWaitIdle rdna4_vkQueueWaitIdle;
 GARNET_INTERNAL RDNA4NativeBridge rdna4_native_bridge;
@@ -1949,6 +1950,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
         VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR traceFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR };
         VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR rtPosFetchFeat = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR };
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrixFeat = {
@@ -1975,6 +1978,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         BOOL hasDrmMod = NO, hasMemoryBudget = NO, hasSampleLoc = NO, hasInterlock = NO;
         BOOL hasBarycentric = NO, hasAtomicFloat = NO, hasAtomicFloat2 = NO, hasAtomicInt64 = NO;
         BOOL hasMeshShader = NO, hasDeferredHostOps = NO, hasAccelStruct = NO, hasRayQuery = NO, hasRtPosFetch = NO, hasPushDesc = NO;
+        BOOL hasTracePipeline = NO;
+        const BOOL requestTrace = rdna4rtr_triangle_requested(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO;
         BOOL hasMatrix = NO, hasFloat8 = NO, hasBfloat16 = NO;
         BOOL hasComputeDerivatives = NO;
@@ -2006,6 +2011,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 hasDeferredHostOps |= !strcmp(ex[i].extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
                 hasAccelStruct |= !strcmp(ex[i].extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
                 hasRayQuery |= !strcmp(ex[i].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+                hasTracePipeline |= requestTrace && !strcmp(ex[i].extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
                 hasRtPosFetch |= !strcmp(ex[i].extensionName, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
                 if (probeMatrixExtensions) {
                     hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -2036,6 +2042,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             if (hasMeshShader) { meshFeat.pNext = f2Next; f2Next = &meshFeat; }
             if (hasAccelStruct) { accelFeat.pNext = f2Next; f2Next = &accelFeat; }
             if (hasRayQuery) { rayQueryFeat.pNext = f2Next; f2Next = &rayQueryFeat; }
+            if (hasTracePipeline) { traceFeatures.pNext = f2Next; f2Next = &traceFeatures; }
             if (hasRtPosFetch) { rtPosFetchFeat.pNext = f2Next; f2Next = &rtPosFetchFeat; }
             if (hasMatrix) { matrixFeat.pNext = f2Next; f2Next = &matrixFeat; }
             if (hasMatrix && hasFloat8) { float8Feat.pNext = f2Next; f2Next = &float8Feat; }
@@ -2195,6 +2202,17 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.pNext = &enabledRayQuery;
             devExts[devExtCount++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
         }
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR enabledTrace = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+            .rayTracingPipeline = enabledRayQuery.rayQuery && hasTracePipeline &&
+                traceFeatures.rayTracingPipeline && traceFeatures.rayTraversalPrimitiveCulling,
+        };
+        if (enabledTrace.rayTracingPipeline) {
+            enabledTrace.rayTraversalPrimitiveCulling = VK_TRUE;
+            enabledTrace.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledTrace;
+            devExts[devExtCount++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+        }
         VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR enabledRtPosFetch = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
             .rayTracingPositionFetch = enabledRayQuery.rayQuery && hasRtPosFetch && rtPosFetchFeat.rayTracingPositionFetch };
@@ -2348,6 +2366,18 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         if (enabled12.bufferDeviceAddress && vkGetDeviceProcAddr) {
             rdna4_vkGetBufferAddress = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetBufferDeviceAddress");
             RDNA4R.bufferAddress = rdna4_vkGetBufferAddress != NULL;
+        }
+        if (enabledTrace.rayTracingPipeline && RDNA4R.bufferAddress && vkGetPhysicalDeviceProperties2) {
+            RDNA4R.traceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+            VkPhysicalDeviceProperties2 properties = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &RDNA4R.traceProperties};
+            vkGetPhysicalDeviceProperties2(RDNA4R.pd, &properties);
+            RDNA4R.traceLimits = properties.properties.limits;
+            RDNA4R.createTracePipeline = (PFN_vkCreateRayTracingPipelinesKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkCreateRayTracingPipelinesKHR");
+            RDNA4R.traceGroupHandles = (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetRayTracingShaderGroupHandlesKHR");
+            RDNA4R.cmdTraceRays = (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdTraceRaysKHR");
+            RDNA4R.tracePipeline = RDNA4R.createTracePipeline && RDNA4R.traceGroupHandles && RDNA4R.cmdTraceRays &&
+                RDNA4R.traceProperties.maxRayRecursionDepth && RDNA4R.traceProperties.maxRayDispatchInvocationCount;
         }
         if (hasSampleLoc && vkGetDeviceProcAddr) {
             rdna4_vkCmdSetSampleLocationsEXT = (PFN_vkCmdSetSampleLocationsEXT)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdSetSampleLocationsEXT");
