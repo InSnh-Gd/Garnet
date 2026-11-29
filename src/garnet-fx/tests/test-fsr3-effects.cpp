@@ -28,6 +28,7 @@ constexpr VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0
 
 struct Vulkan {
     VkInstance instance{};
+    VkDebugUtilsMessengerEXT messenger{};
     VkPhysicalDevice physical{};
     VkDevice device{};
     VkQueue queue{};
@@ -41,8 +42,19 @@ struct Vulkan {
         CHECK(vkEnumerateInstanceVersion(&instance_version));
         REQUIRE(VK_API_VERSION_VARIANT(instance_version) == 0 && instance_version >= VK_API_VERSION_1_4);
         const VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "Garnet FSR", 0, nullptr, 0, VK_API_VERSION_1_4};
-        const VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &application, 0, nullptr, 0, nullptr};
+        const char *debug_utils = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        const VkDebugUtilsMessengerCreateInfoEXT debug{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, nullptr, 0,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+            [](VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+               const VkDebugUtilsMessengerCallbackDataEXT *message, void *) -> VkBool32 {
+                std::fprintf(stderr, "%s\n", message->pMessage);
+                std::_Exit(1);
+            }, nullptr};
+        const VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, &debug, 0, &application, 0, nullptr, 1, &debug_utils};
         CHECK(vkCreateInstance(&instance_info, nullptr, &instance));
+        const auto create_messenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+        CHECK(create_messenger(instance, &debug, nullptr, &messenger));
         uint32_t count = 1;
         CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical));
         REQUIRE(count == 1);
@@ -98,6 +110,9 @@ struct Vulkan {
 
     ~Vulkan() {
         vkDestroyDevice(device, nullptr);
+        const auto destroy_messenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+        destroy_messenger(instance, messenger, nullptr);
         vkDestroyInstance(instance, nullptr);
     }
 
@@ -128,8 +143,8 @@ struct Image {
         info.extent = {size.width, size.height, 1};
         info.mipLevels = info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
-        info.usage = writable ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                              : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (writable ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                                                          : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         CHECK(vkCreateImage(device, &info, nullptr, &image.image));
         VkMemoryRequirements requirements;
         vkGetImageMemoryRequirements(device, image.image, &requirements);
