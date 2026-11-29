@@ -270,7 +270,9 @@ _Static_assert(offsetof(EFI_FILE_PROTOCOL, Close) == 16u, "FileProtocol Close of
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, Delete) == 24u, "FileProtocol Delete offset");
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, Read) == 32u, "FileProtocol Read offset");
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, Write) == 40u, "FileProtocol Write offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, SetPosition) == 56u, "FileProtocol SetPosition offset");
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, GetInfo) == 64u, "FileProtocol GetInfo offset");
+_Static_assert(offsetof(EFI_FILE_PROTOCOL, SetInfo) == 72u, "FileProtocol SetInfo offset");
 _Static_assert(offsetof(EFI_FILE_PROTOCOL, Flush) == 80u, "FileProtocol Flush offset");
 
 static EFI_GUID kLoadedImageProtocolGuid = {
@@ -585,10 +587,61 @@ static EFI_STATUS delete_file_if_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *p
         return rc != EFI_SUCCESS ? rc : EFI_DEVICE_ERROR;
     }
     // UEFI EFI_FILE_PROTOCOL.Delete() always closes the handle, even on error.
-    return file->Delete(file);
+    // Some FAT drivers return EFI_WARN_DELETE_FAILURE (2) if an entry is still referenced;
+    // create_and_write_file() truncates via SetInfo(FileSize=0) so rewrite stays exact.
+    rc = file->Delete(file);
+    return (rc == 2ULL) ? EFI_SUCCESS : rc;
+}
+
+static EFI_STATUS truncate_file_to_zero(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *file) {
+    if (!bs || !bs->AllocatePool || !bs->FreePool || !file || !file->GetInfo || !file->SetInfo) {
+        return EFI_INVALID_PARAMETER;
+    }
+
+    UINTN info_cap = 512u;
+    void *info_buf = NULL;
+    UINTN info_size = 0u;
+    EFI_STATUS rc = EFI_DEVICE_ERROR;
+    for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
+        rc = bs->AllocatePool(EFI_LOADER_DATA, info_cap, &info_buf);
+        if (rc != EFI_SUCCESS) {
+            break;
+        }
+        info_size = info_cap;
+        rc = file->GetInfo(file, &kFileInfoGuid, &info_size, info_buf);
+        if (rc == EFI_BUFFER_TOO_SMALL && info_size > info_cap && info_size <= 65536u) {
+            bs->FreePool(info_buf);
+            info_buf = NULL;
+            info_cap = info_size;
+            continue;
+        }
+        break;
+    }
+    if (rc != EFI_SUCCESS ||
+        info_size < offsetof(EFI_FILE_INFO, FileName) + sizeof(CHAR16)) {
+        if (info_buf) {
+            bs->FreePool(info_buf);
+        }
+        return rc != EFI_SUCCESS ? rc : EFI_DEVICE_ERROR;
+    }
+
+    EFI_FILE_INFO *info = (EFI_FILE_INFO *)info_buf;
+    if (info->FileSize != 0u) {
+        // UEFI FAT drivers can reopen an existing file after Delete() without shrinking it;
+        // explicitly truncate FileSize via SetInfo so shorter baselines never keep trailing bytes.
+        info->FileSize = 0u;
+        info->Attribute &= ~1ULL; // Clear EFI_FILE_READ_ONLY if set.
+        rc = file->SetInfo(file, &kFileInfoGuid, info_size, info_buf);
+    }
+    bs->FreePool(info_buf);
+    if (rc == EFI_SUCCESS && file->SetPosition) {
+        rc = file->SetPosition(file, 0u);
+    }
+    return rc;
 }
 
 static EFI_STATUS create_and_write_file(
+    EFI_BOOT_SERVICES *bs,
     EFI_FILE_PROTOCOL *root,
     const CHAR16 *path,
     const uint8_t *data,
@@ -613,13 +666,19 @@ static EFI_STATUS create_and_write_file(
         return EFI_DEVICE_ERROR;
     }
 
-    rc = write_exact(file, data, len);
+    rc = truncate_file_to_zero(bs, file);
+    if (rc == EFI_SUCCESS) {
+        rc = write_exact(file, data, len);
+    }
     if (rc == EFI_SUCCESS) {
         rc = file->Flush(file);
     }
     const EFI_STATUS close_rc = file->Close(file);
     if (rc == EFI_SUCCESS && close_rc != EFI_SUCCESS) {
         rc = close_rc;
+    }
+    if (rc == EFI_SUCCESS && root->Flush) {
+        (void)root->Flush(root);
     }
     return rc;
 }
@@ -688,7 +747,7 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
 
     rc = delete_file_if_exists(root, kSnapshotPath);
     if (rc == EFI_SUCCESS) {
-        rc = create_and_write_file(root, kSnapshotPath, current, current_len);
+        rc = create_and_write_file(st->BootServices, root, kSnapshotPath, current, current_len);
     }
     if (rc != EFI_SUCCESS) {
         print_str(st, u"ERROR: Failed to save config.plist.garnet-before-recover.\r\n");
@@ -705,7 +764,7 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
 
     rc = delete_file_if_exists(root, kConfigPath);
     if (rc == EFI_SUCCESS) {
-        rc = create_and_write_file(root, kConfigPath, pre_garnet, pre_garnet_len);
+        rc = create_and_write_file(st->BootServices, root, kConfigPath, pre_garnet, pre_garnet_len);
     }
     if (rc != EFI_SUCCESS) {
         print_str(st, u"ERROR: Failed to recreate config.plist from the validated baseline.\r\n");
