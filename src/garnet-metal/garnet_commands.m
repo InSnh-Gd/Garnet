@@ -5,6 +5,7 @@
 #ifdef GARNET_METAL_MODULAR_BUILD
 #include "garnet_metal_internal.h"
 #endif
+#include "../garnet-fx/garnet_fx_image_plan.h"
 #include "garnet_luma_workgroup.h"
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1150,6 +1151,19 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     return flags;
 }
 
+@interface GarnetFXRetirement : NSObject {
+@public
+    id owner;
+    garnet_fx_submission_t submission;
+}
+@end
+
+@implementation GarnetFXRetirement
+- (void)dealloc {
+    if (submission.release) submission.release(submission.context);
+}
+@end
+
 @implementation RDNA4CommandBuffer
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)t {
     RDNA4Texture *backing = [t rootResource];
@@ -2069,6 +2083,91 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (void)setProtectionOptions:(NSUInteger)o { _prot = o; RDNA4_ONCE("cb setProtectionOptions: recorded only (no protected content)"); }
 - (VkCommandBuffer)vk { _native.blocked = true; if (_curSegment) _curSegment->hasWork = YES; return _vk; }
 - (VkCommandBuffer)rdna4BlitVK { if (_curSegment) _curSegment->hasWork = YES; return _vk; }
+- (id)rdna4TrackFXEncoder:(id)encoder {
+    if (!rdna4_is_ws()) _fxEncoder = encoder;
+    return encoder;
+}
+- (VkResult)rdna4EncodeFX:(const GarnetFXImageBinding *)bindings count:(NSUInteger)count
+                   fence:(id<MTLFence>)fence history:(RDNA4Fence *)history owner:(id)owner record:(GarnetFXRecord)record {
+    enum { maxImages = 16 };
+    if (!bindings || !count || count > maxImages || !record || !owner || rdna4_is_ws() ||
+        _ended || _encErr || !_curSegment || _curSegment->ended || !_vk)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    id device = [self device];
+    if (fence && (![fence isKindOfClass:RDNA4Fence.class] || [fence device] != device))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    RDNA4Texture *textures[maxImages] = {nil};
+    garnet_fx_image_t images[maxImages] = {0};
+    VkImageLayout previous[maxImages] = {0}, after[maxImages] = {0};
+    for (NSUInteger index = 0; index < count; ++index) {
+        id<MTLTexture> texture = bindings[index].texture;
+        VkFormat format = bindings[index].storageFormat;
+        BOOL writable = format != VK_FORMAT_UNDEFINED;
+        if (!texture && !writable) continue;
+        if (![texture isKindOfClass:RDNA4Texture.class] || [texture device] != device)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        textures[index] = (RDNA4Texture *)texture;
+        if (![textures[index] rdna4FXImage:&images[index] writable:writable] ||
+            (writable && images[index].format != format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        for (NSUInteger prior = 0; prior < index; ++prior) {
+            if (!textures[prior] || (!writable && bindings[prior].storageFormat == VK_FORMAT_UNDEFINED)) continue;
+            IOSurfaceRef surface = [textures[index] rdna4IOSRef];
+            if (images[index].image == images[prior].image ||
+                [textures[index] rdna4ResourceAliases:textures[prior]] ||
+                (surface && surface == [textures[prior] rdna4IOSRef]))
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    GarnetFXRetirement *retirement = [GarnetFXRetirement new];
+    if (!retirement) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    retirement->owner = owner;
+
+    id<MTLCommandEncoder> encoder = _fxEncoder;
+    _fxEncoder = nil;
+    [encoder endEncoding];
+    [self rdna4EnsureGfxSegment];
+    if (fence) [self rdna4WaitForFence:fence];
+    if (history) [self rdna4WaitForFence:history];
+    if (_encErr) return VK_ERROR_INITIALIZATION_FAILED;
+
+    for (NSUInteger index = 0; index < count; ++index)
+        if (textures[index]) previous[index] = [textures[index] layout];
+    VkResult result = VK_SUCCESS;
+    for (NSUInteger index = 0; index < count; ++index) {
+        RDNA4Texture *texture = textures[index];
+        if (!texture) continue;
+        BOOL writable = bindings[index].storageFormat != VK_FORMAT_UNDEFINED;
+        [self rdna4RetainEncoded:texture];
+        rdna4_ios_usek(self, texture, !writable, writable, RDNA4DF_W_COMPUTE);
+        if (_encErr) { result = VK_ERROR_INITIALIZATION_FAILED; break; }
+        images[index].layout = [texture layout];
+        result = garnet_fx_image_plan(&images[index], [texture rdna4IOSLinear], bindings[index].storageFormat, &after[index]);
+        if (result != VK_SUCCESS) break;
+    }
+    if (result == VK_SUCCESS) {
+        VkCommandBuffer command = [self vk];
+        rdna4_full_barrier(command);
+        for (NSUInteger index = 0; index < count; ++index)
+            if (textures[index]) rdna4_tex_to(command, textures[index], images[index].layout);
+        [self rdna4RetainEncoded:retirement];
+        result = record(command, images, &retirement->submission);
+        if (result == VK_SUCCESS) {
+            for (NSUInteger index = 0; index < count; ++index)
+                if (textures[index]) rdna4_tex_to(command, textures[index], after[index]);
+            rdna4_full_barrier(command);
+            if (fence) [self rdna4UpdateFence:fence];
+            if (history) [self rdna4UpdateFence:history];
+            if (_encErr) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        for (NSUInteger index = 0; index < count; ++index)
+            [textures[index] setLayout:previous[index]];
+        [self rdna4Fail:[NSString stringWithFormat:@"MetalFX recording failed (%d)", result]];
+    }
+    return result;
+}
 - (void)rdna4NativeRecord:(RDNA4NativeOp)op { rdna4_native_record(&_native, op); }
 - (BOOL)rdna4NativeEligible {
     if (_curSegment && _curSegment->isComputeQueue) return NO;
@@ -3859,7 +3958,6 @@ static NSError *rdna4_counter_err(MTLCounterSampleBufferError code, NSString *ms
                            userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"counter sample buffer error" }];
 }
 
-// Always resolve Vulkan 1.0 core vkCmdWriteTimestamp (synchronization2 is not enabled on RDNA4R.dev).
 static PFN_vkCmdWriteTimestamp rdna4_vk_cmd_write_timestamp(void) {
     if (!RDNA4R.ok || !RDNA4R.dev) return NULL;
     static PFN_vkCmdWriteTimestamp fn;

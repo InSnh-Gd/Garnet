@@ -13,7 +13,63 @@ static unsigned checks, failures;
     else { printf("FAIL: %s (line %d)\n", message, __LINE__); failures++; } \
 } while (0)
 
+static void test_cooperative_matrix(void) {
+    const rdna4dc_matrix_row rows[] = {
+        {16, 16, 16, 1, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32, RDNA4DC_MATRIX_F32, 0},
+        {16, 16, 16, 1, RDNA4DC_MATRIX_BF16, RDNA4DC_MATRIX_BF16, RDNA4DC_MATRIX_BF16, RDNA4DC_MATRIX_BF16, 0},
+        {16, 16, 16, 1, RDNA4DC_MATRIX_E5M2, RDNA4DC_MATRIX_E4M3, RDNA4DC_MATRIX_F32, RDNA4DC_MATRIX_F32, 0},
+        {16, 16, 16, 1, RDNA4DC_MATRIX_U8, RDNA4DC_MATRIX_I8, RDNA4DC_MATRIX_I32, RDNA4DC_MATRIX_I32, 1},
+        {16, 16, 8, 1, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32, RDNA4DC_MATRIX_F32, 0},
+        {16, 16, 16, 0, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32, RDNA4DC_MATRIX_F32, 0},
+        {16, 16, 16, 1, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32, 0, 0},
+    };
+    rdna4dc_matrix_probe probe = {
+        .extension = 1, .feature = 1, .compute_stage = 1, .memory_model = 1,
+        .float16 = 1, .int8 = 1,
+        .float8_extension = 1, .float8_type = 1, .float8_matrix = 1,
+        .bfloat16_extension = 1, .bfloat16_type = 1, .bfloat16_matrix = 1,
+        .query_complete = 1, .rows = rows, .count = sizeof rows / sizeof rows[0],
+    };
+    rdna4dc_matrix_caps caps = rdna4dc_matrix_from_probe(&probe);
+    CHECK("16x16x16 compute subgroup matrix caps preserve ordered component types and saturation",
+        caps.count == 4 && caps.rows[0].result_type == RDNA4DC_MATRIX_F32 &&
+        caps.rows[1].result_type == RDNA4DC_MATRIX_BF16 &&
+        caps.rows[2].a_type == RDNA4DC_MATRIX_E5M2 && caps.rows[2].b_type == RDNA4DC_MATRIX_E4M3 &&
+        caps.rows[3].a_type == RDNA4DC_MATRIX_U8 && caps.rows[3].b_type == RDNA4DC_MATRIX_I8 &&
+        caps.rows[3].saturating);
+    const rdna4dc_matrix_probe unusable[] = {
+        { .feature = 1, .compute_stage = 1, .memory_model = 1, .float16 = 1,
+          .query_complete = 1, .rows = rows, .count = 1 },
+        { .extension = 1, .compute_stage = 1, .memory_model = 1, .float16 = 1,
+          .query_complete = 1, .rows = rows, .count = 1 },
+        { .extension = 1, .feature = 1, .memory_model = 1, .float16 = 1,
+          .query_complete = 1, .rows = rows, .count = 1 },
+        { .extension = 1, .feature = 1, .compute_stage = 1, .float16 = 1,
+          .query_complete = 1, .rows = rows, .count = 1 },
+        { .extension = 1, .feature = 1, .compute_stage = 1, .memory_model = 1, .float16 = 1,
+          .rows = rows, .count = 1 },
+        { .extension = 1, .feature = 1, .compute_stage = 1, .memory_model = 1, .float16 = 1,
+          .query_complete = 1, .rows = rows, .count = RDNA4DC_MATRIX_MAX_ROWS + 1 },
+    };
+    int failed_closed = 1;
+    for (size_t index = 0; index < sizeof unusable / sizeof unusable[0]; index++)
+        failed_closed &= rdna4dc_matrix_from_probe(&unusable[index]).count == 0;
+    CHECK("matrix caps need a complete bounded query, extension, feature, compute stage and memory model", failed_closed);
+
+    probe.float8_matrix = 0;
+    probe.bfloat16_type = 0;
+    caps = rdna4dc_matrix_from_probe(&probe);
+    CHECK("unavailable low-precision features remove those rows without dropping FP16 or INT8",
+        caps.count == 2 && !(caps.types & (RDNA4DC_MATRIX_FP8 | RDNA4DC_MATRIX_BF16)) &&
+        caps.rows[0].a_type == RDNA4DC_MATRIX_F16 && caps.rows[1].a_type == RDNA4DC_MATRIX_U8);
+    const rdna4dc_metal3_probe device_probe = { .matrix = &caps };
+    const rdna4dc_metal3_caps device_caps = rdna4dc_metal3_from_probe(&device_probe);
+    CHECK("only a probed device snapshot carries private matrix caps",
+        !rdna4dc_fallback().metal3.matrix && device_caps.matrix && device_caps.matrix->count == 2);
+}
+
 int main(void) {
+    test_cooperative_matrix();
     rdna4dc_caps fallback = rdna4dc_fallback();
     CHECK("pre-open identity does not invent a 9070 or 9060", !strstr(fallback.name, "9070") && !strstr(fallback.name, "9060"));
     CHECK("pre-open buffer limit is Vulkan's 128 MiB storage minimum", fallback.buffer_length == 128 * MIB);

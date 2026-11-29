@@ -49,9 +49,11 @@ GARNET_INTERNAL BOOL rdna4_t1_log_enabled(void) {
     }
     return v != 0 || rdna4_verbose_log() || os_log_debug_enabled(rdna4_oslog());
 }
+#if RDNA4_RELEASE
 GARNET_INTERNAL BOOL rdna4_debug_log_active(void) {
-    return !RDNA4_RELEASE || rdna4_verbose_log() || rdna4_t1_emit_default || os_log_debug_enabled(rdna4_oslog());
+    return rdna4_verbose_log() || rdna4_t1_emit_default || os_log_debug_enabled(rdna4_oslog());
 }
+#endif
 typedef int (*rdna4_sb_check_fn)(pid_t, const char *, int, ...);
 static int rdna4_sb_probe_pid(void *ctx) {
     rdna4_sb_check_fn fn = (rdna4_sb_check_fn)ctx;
@@ -1327,6 +1329,7 @@ static NSMutableArray *rdna4_unresolved_commands;
 GARNET_INTERNAL rdna4dc_caps RDNA4Caps;
 GARNET_INTERNAL _Atomic int rdna4_caps_ready;
 static rdna4x_backend_capabilities RDNA4QueryCaps;
+static rdna4dc_matrix_caps RDNA4MatrixCaps;
 GARNET_INTERNAL rdna4x_backend_capabilities rdna4_query_caps(void) {
     if (atomic_load_explicit(&rdna4_caps_ready, memory_order_acquire)) return RDNA4QueryCaps;
     return rdna4x_query_caps(0, 0, 0, 0, 0);
@@ -1572,6 +1575,59 @@ static int rdna4_csv_has_token(const char *csv, const char *tok) {
     return 0;
 }
 
+static enum rdna4dc_matrix_type rdna4_matrix_type(VkComponentTypeKHR type) {
+    switch (type) {
+    case VK_COMPONENT_TYPE_FLOAT16_KHR: return RDNA4DC_MATRIX_F16;
+    case VK_COMPONENT_TYPE_FLOAT32_KHR: return RDNA4DC_MATRIX_F32;
+    case VK_COMPONENT_TYPE_BFLOAT16_KHR: return RDNA4DC_MATRIX_BF16;
+    case VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT: return RDNA4DC_MATRIX_E4M3;
+    case VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT: return RDNA4DC_MATRIX_E5M2;
+    case VK_COMPONENT_TYPE_SINT8_KHR: return RDNA4DC_MATRIX_I8;
+    case VK_COMPONENT_TYPE_UINT8_KHR: return RDNA4DC_MATRIX_U8;
+    case VK_COMPONENT_TYPE_SINT32_KHR: return RDNA4DC_MATRIX_I32;
+    case VK_COMPONENT_TYPE_UINT32_KHR: return RDNA4DC_MATRIX_U32;
+    default: return 0;
+    }
+}
+
+static rdna4dc_matrix_caps rdna4_probe_matrix(rdna4dc_matrix_probe probe) {
+    if (!rdna4dc_matrix_queryable(&probe)) return (rdna4dc_matrix_caps){0};
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR getProperties =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+        rdna4_gipa(RDNA4R.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    uint32_t count = 0;
+    if (!getProperties || getProperties(RDNA4R.pd, &count, NULL) != VK_SUCCESS ||
+        !count || count > RDNA4DC_MATRIX_MAX_ROWS)
+        return (rdna4dc_matrix_caps){0};
+
+    const uint32_t capacity = count;
+    VkCooperativeMatrixPropertiesKHR properties[RDNA4DC_MATRIX_MAX_ROWS] = {0};
+    for (uint32_t index = 0; index < capacity; index++)
+        properties[index].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    if (getProperties(RDNA4R.pd, &count, properties) != VK_SUCCESS || count > capacity)
+        return (rdna4dc_matrix_caps){0};
+
+    rdna4dc_matrix_row rows[RDNA4DC_MATRIX_MAX_ROWS];
+    for (uint32_t index = 0; index < count; index++) {
+        const VkCooperativeMatrixPropertiesKHR *property = &properties[index];
+        rows[index] = (rdna4dc_matrix_row){
+            property->MSize, property->NSize, property->KSize, property->scope == VK_SCOPE_SUBGROUP_KHR,
+            rdna4_matrix_type(property->AType), rdna4_matrix_type(property->BType),
+            rdna4_matrix_type(property->CType), rdna4_matrix_type(property->ResultType),
+            property->saturatingAccumulation != VK_FALSE,
+        };
+    }
+    probe.query_complete = 1;
+    probe.rows = rows;
+    probe.count = count;
+    return rdna4dc_matrix_from_probe(&probe);
+}
+
+static BOOL rdna4_vk_api_at_least_14(uint32_t version) {
+    return rdna4g_vulkan14_version(VK_API_VERSION_VARIANT(version), VK_API_VERSION_MAJOR(version),
+                                  VK_API_VERSION_MINOR(version));
+}
+
 // One open attempt (#12 R4: the retry policy is in rdna4_radv_open). Returns YES when the RADV device + queue are up; on failure *err
 // is set. Called with the class lock held.
 static BOOL rdna4_radv_open_once(NSError **err) {
@@ -1613,7 +1669,16 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         }
         rdna4_vkCreateInstance = (PFN_vkCreateInstance)rdna4_gipa(NULL, "vkCreateInstance");
         if (!rdna4_vkCreateInstance) { RDNA4R.err = rdna4_err(3, @"no vkCreateInstance"); goto fail; }
+        const unsigned requested14 = rdna4g_vulkan14_requests(rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"),
+                                                             getenv("GARNET_METALFX_FRAMEGEN"), getenv("GARNET_METAL4"));
         VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "garnetmetal", .apiVersion = VK_API_VERSION_1_3 };
+        uint32_t instanceVersion = 0;
+        if (requested14) {
+            PFN_vkEnumerateInstanceVersion enumerateVersion = (PFN_vkEnumerateInstanceVersion)
+                rdna4_gipa(NULL, "vkEnumerateInstanceVersion");
+            if (enumerateVersion && enumerateVersion(&instanceVersion) == VK_SUCCESS && rdna4_vk_api_at_least_14(instanceVersion))
+                ai.apiVersion = VK_API_VERSION_1_4;
+        }
         VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
         {   // Phase A4: auto-adapt nosam and Phase B VRAM cache budget to Small-BAR (256 MiB) vs Full-BAR (>= 4 GiB).
             // Probe GarnetDriver's IORegistry properties via port 0 (kIOMasterPortDefault / kIOMainPortDefault); fail-closed to Small-BAR.
@@ -1653,6 +1718,11 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                      (unsigned long long)(RDNA4R.barPolicy.vram_surf_cap_bytes >> 20));
         }
         VkResult r = rdna4_vkCreateInstance(&ici, NULL, &RDNA4R.inst);
+        if (ai.apiVersion == VK_API_VERSION_1_4 && r == VK_ERROR_INCOMPATIBLE_DRIVER) {
+            RDNA4LOG_WARN("radv: instance rejected Vulkan 1.4; keeping the Vulkan 1.3 path");
+            ai.apiVersion = VK_API_VERSION_1_3;
+            r = rdna4_vkCreateInstance(&ici, NULL, &RDNA4R.inst);
+        }
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(4, [NSString stringWithFormat:@"vkCreateInstance = %d", r]); goto fail; }
 #define X(n) n = (PFN_##n)rdna4_gipa(RDNA4R.inst, #n); if (!n) RDNA4LOG("radv: %s not exposed", #n);
         RDNA4_VK_FUNCS(X)
@@ -1679,8 +1749,11 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             goto fail;
         }
         VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(RDNA4R.pd, &pp);
+        const unsigned eligible14 = (ai.apiVersion == VK_API_VERSION_1_4 && rdna4_vk_api_at_least_14(pp.apiVersion)) ? requested14 : 0;
         RDNA4LOG("radv: physical device %s", pp.deviceName);
         uint64_t maxAllocation = 0, maxBuffer = 0; uint32_t subgroupSize = 0;
+        VkPhysicalDeviceSubgroupSizeControlProperties waveRange = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
         rdna4x_backend_capabilities queryCaps = rdna4x_query_caps(0, 0, 0, 0, 0);
         if (@available(macOS 11.0, *)) queryCaps.flags |= RDNA4X_CAP_QUERY_LANGUAGE;
         if (vkGetPhysicalDeviceProperties2 && pp.apiVersion >= VK_API_VERSION_1_1) {
@@ -1689,6 +1762,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             VkPhysicalDeviceVulkan12Properties indexing = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
             if (pp.apiVersion >= VK_API_VERSION_1_2) sg.pNext = &indexing;
             if (pp.apiVersion >= VK_API_VERSION_1_3) indexing.pNext = &m4;
+            if (eligible14 & RDNA4G_VK14_FSR3) m4.pNext = &waveRange;
             VkPhysicalDeviceMaintenance3Properties m3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &sg };
             VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
             vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2);
@@ -1706,6 +1780,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         vkGetPhysicalDeviceQueueFamilyProperties(RDNA4R.pd, &nq, qf);
         uint32_t qfi = 0; for (; qfi < nq; qfi++) if (qf[qfi].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
         if (qfi == nq) { RDNA4R.err = rdna4_err(6, @"no graphics queue family"); goto fail; }
+        const BOOL graphicsCompute = (qf[qfi].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
         uint32_t cqfi = nq;
         for (uint32_t i = 0; i < nq; i++) {
             if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { cqfi = i; break; }
@@ -1729,7 +1804,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDeviceFeatures2 supported = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &supported11 };
         vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &supported);
         VkPhysicalDeviceVulkan13Features enabled13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            .shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation };
+            .shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation,
+            .synchronization2 = (eligible14 & RDNA4G_VK14_METAL4) && graphicsCompute &&
+                supported12.timelineSemaphore && supported12.bufferDeviceAddress && supported13.synchronization2 };
         VkPhysicalDeviceVulkan12Features enabled12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &enabled13,
             .samplerMirrorClampToEdge = supported12.samplerMirrorClampToEdge,
             .shaderBufferInt64Atomics = pf.shaderInt64 && supported12.shaderBufferInt64Atomics,
@@ -1874,6 +1951,16 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
         VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR rtPosFetchFeat = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR };
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrixFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+        VkPhysicalDeviceShaderFloat8FeaturesEXT float8Feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+        VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat16Feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR };
+        VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivativesFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR };
+        VkPhysicalDeviceCooperativeMatrixPropertiesKHR matrixProps = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR };
         VkPhysicalDeviceMeshShaderPropertiesEXT meshProps = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT };
         VkPhysicalDeviceAccelerationStructurePropertiesKHR accelProps = {
@@ -1889,11 +1976,16 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         BOOL hasBarycentric = NO, hasAtomicFloat = NO, hasAtomicFloat2 = NO, hasAtomicInt64 = NO;
         BOOL hasMeshShader = NO, hasDeferredHostOps = NO, hasAccelStruct = NO, hasRayQuery = NO, hasRtPosFetch = NO, hasPushDesc = NO;
         BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO;
+        BOOL hasMatrix = NO, hasFloat8 = NO, hasBfloat16 = NO;
+        BOOL hasComputeDerivatives = NO;
         VkPhysicalDevicePushDescriptorPropertiesKHR pushDescProps = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         {
-            uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(RDNA4R.pd, NULL, &ne, NULL);
-            VkExtensionProperties *ex = calloc(ne ? ne : 1, sizeof *ex); vkEnumerateDeviceExtensionProperties(RDNA4R.pd, NULL, &ne, ex);
+            uint32_t ne = 0;
+            VkResult extCountResult = vkEnumerateDeviceExtensionProperties(RDNA4R.pd, NULL, &ne, NULL);
+            VkExtensionProperties *ex = calloc(ne ? ne : 1, sizeof *ex);
+            VkResult extListResult = vkEnumerateDeviceExtensionProperties(RDNA4R.pd, NULL, &ne, ex);
+            const BOOL probeMatrixExtensions = eligible14 && extCountResult == VK_SUCCESS && extListResult == VK_SUCCESS;
             NSMutableString *all = [NSMutableString string];
             for (uint32_t i = 0; i < ne; i++) [all appendFormat:@"%s ", ex[i].extensionName];
             RDNA4LOG("radv: %u device extensions (listed in chunks):", ne);
@@ -1915,6 +2007,13 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 hasAccelStruct |= !strcmp(ex[i].extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
                 hasRayQuery |= !strcmp(ex[i].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
                 hasRtPosFetch |= !strcmp(ex[i].extensionName, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+                if (probeMatrixExtensions) {
+                    hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+                    hasFloat8 |= !strcmp(ex[i].extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+                    hasBfloat16 |= !strcmp(ex[i].extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+                }
+                if (extCountResult == VK_SUCCESS && extListResult == VK_SUCCESS && (eligible14 & RDNA4G_VK14_FSR3))
+                    hasComputeDerivatives |= !strcmp(ex[i].extensionName, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
                 hasPushDesc |= !strcmp(ex[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
                 hasPipeLib |= !strcmp(ex[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
                 hasGpl |= !strcmp(ex[i].extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
@@ -1938,8 +2037,12 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             if (hasAccelStruct) { accelFeat.pNext = f2Next; f2Next = &accelFeat; }
             if (hasRayQuery) { rayQueryFeat.pNext = f2Next; f2Next = &rayQueryFeat; }
             if (hasRtPosFetch) { rtPosFetchFeat.pNext = f2Next; f2Next = &rtPosFetchFeat; }
+            if (hasMatrix) { matrixFeat.pNext = f2Next; f2Next = &matrixFeat; }
+            if (hasMatrix && hasFloat8) { float8Feat.pNext = f2Next; f2Next = &float8Feat; }
+            if (hasMatrix && hasBfloat16) { bfloat16Feat.pNext = f2Next; f2Next = &bfloat16Feat; }
             if (hasGpl) { gplFeat.pNext = f2Next; f2Next = &gplFeat; }
             if (hasEds3) { eds3Feat.pNext = f2Next; f2Next = &eds3Feat; }
+            if (hasComputeDerivatives) { derivativesFeat.pNext = f2Next; f2Next = &derivativesFeat; }
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
             RDNA4LOG("radv: framebuffer-fetch support: rasterization_order_attachment_access ext %d (color feature %d, depth %d, stencil %d); dynamic_rendering_local_read ext %d (feature %d); attachment_feedback_loop_layout ext %d; dynamic_rendering ext %d; classic render-pass input attachments: core 1.0",
@@ -1965,6 +2068,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 if (hasAccelStruct) { accelProps.pNext = p2bNext; p2bNext = &accelProps; }
                 if (hasPushDesc) { pushDescProps.pNext = p2bNext; p2bNext = &pushDescProps; }
                 if (hasGpl) { gplProps.pNext = p2bNext; p2bNext = &gplProps; }
+                if (matrixFeat.cooperativeMatrix) { matrixProps.pNext = p2bNext; p2bNext = &matrixProps; }
                 VkPhysicalDeviceProperties2 p2b = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = p2bNext };
                 vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2b);
                 meshProps.pNext = NULL;
@@ -1986,6 +2090,15 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             }
         }
         const char *devExts[32]; uint32_t devExtCount = 0;
+        const VkSubgroupFeatureFlags fsrSubgroupOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+        unsigned fsrSearchWave = rdna4g_fsr3_search_wave(waveRange.minSubgroupSize, waveRange.maxSubgroupSize,
+            waveRange.maxComputeWorkgroupSubgroups, (waveRange.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0,
+            supported13.subgroupSizeControl, supported13.computeFullSubgroups);
+        BOOL fsr3Compute = derivativesFeat.computeDerivativeGroupLinear && graphicsCompute &&
+            ef.shaderStorageImageExtendedFormats && (subgroupSize == 32 || subgroupSize == 64) &&
+            fsrSearchWave &&
+            (queryCaps.subgroup_supported_operations & fsrSubgroupOps) == fsrSubgroupOps;
         if (RDNA4R.hostExt) devExts[devExtCount++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
         if (hasSampleLoc) devExts[devExtCount++] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME;
         RDNA4R.orderedColorAccess = orderedColorExt && orderedColor.rasterizationOrderColorAttachmentAccess;
@@ -2132,7 +2245,40 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.pNext = &enabledEds3;
             devExts[devExtCount++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
         }
-        RDNA4LOG("radv: VK_EXT_image_drm_format_modifier %s (VK_KHR_image_format_list is core at API 1.2; device API is 1.3)", RDNA4R.drmModExt ? "enabled" : "unavailable");
+        rdna4dc_matrix_caps matrixCaps = rdna4_probe_matrix((rdna4dc_matrix_probe){
+            .extension = hasMatrix,
+            .feature = matrixFeat.cooperativeMatrix,
+            .compute_stage = (matrixProps.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (qf[qfi].queueFlags & VK_QUEUE_COMPUTE_BIT),
+            .memory_model = supported12.vulkanMemoryModel,
+            .float16 = enabled12.shaderFloat16, .int8 = enabled12.shaderInt8,
+            .float8_extension = hasFloat8, .float8_type = float8Feat.shaderFloat8,
+            .float8_matrix = float8Feat.shaderFloat8CooperativeMatrix,
+            .bfloat16_extension = hasBfloat16, .bfloat16_type = bfloat16Feat.shaderBFloat16Type,
+            .bfloat16_matrix = bfloat16Feat.shaderBFloat16CooperativeMatrix,
+        });
+        const uint32_t baseExtensionCount = devExtCount;
+        void *baseFeatureChain = enabled13.pNext;
+        const VkBool32 baseMemoryModel = enabled12.vulkanMemoryModel;
+        if (matrixCaps.count) {
+            enabled12.vulkanMemoryModel = VK_TRUE;
+            matrixFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+            matrixFeat.pNext = enabled13.pNext;
+            enabled13.pNext = &matrixFeat;
+            devExts[devExtCount++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+            if (matrixCaps.types & RDNA4DC_MATRIX_FP8) {
+                float8Feat.pNext = enabled13.pNext;
+                enabled13.pNext = &float8Feat;
+                devExts[devExtCount++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
+            }
+            if (matrixCaps.types & RDNA4DC_MATRIX_BF16) {
+                bfloat16Feat.shaderBFloat16DotProduct = VK_FALSE;
+                bfloat16Feat.pNext = enabled13.pNext;
+                enabled13.pNext = &bfloat16Feat;
+                devExts[devExtCount++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+            }
+        }
+        RDNA4LOG("radv: VK_EXT_image_drm_format_modifier %s (VK_KHR_image_format_list is core at API 1.2)", RDNA4R.drmModExt ? "enabled" : "unavailable");
         const int killAsyncCompute = rdna4_sb_access_exists(GARNET_NO_ASYNC_COMPUTE_FILE) ? 1 : 0;
         const int wantAsyncCompute = garnet_async_compute_device_enable(
             hasDedicatedComputeQF, enabled12.timelineSemaphore != VK_FALSE ? 1 : 0,
@@ -2141,11 +2287,34 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             dq,
             { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = hasDedicatedComputeQF ? cqfi : qfi, .queueCount = 1, .pQueuePriorities = &prio }
         };
+        if (fsr3Compute) {
+            enabled13.subgroupSizeControl = VK_TRUE;
+            enabled13.computeFullSubgroups = VK_TRUE;
+            derivativesFeat.computeDerivativeGroupQuads = VK_FALSE;
+            derivativesFeat.pNext = enabled13.pNext;
+            enabled13.pNext = &derivativesFeat;
+            devExts[devExtCount++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+        }
         VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &enabled11,
                                    .queueCreateInfoCount = wantAsyncCompute ? 2u : 1u, .pQueueCreateInfos = dqs, .pEnabledFeatures = &ef,
                                    .enabledExtensionCount = devExtCount, .ppEnabledExtensionNames = devExts };
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
+        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count) &&
+            (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
+            RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
+            dci.enabledExtensionCount = baseExtensionCount;
+            enabled13.pNext = baseFeatureChain;
+            enabled12.vulkanMemoryModel = baseMemoryModel;
+            enabled13.subgroupSizeControl = VK_FALSE;
+            enabled13.computeFullSubgroups = VK_FALSE;
+            enabled13.synchronization2 = VK_FALSE;
+            fsr3Compute = NO;
+            matrixCaps = (rdna4dc_matrix_caps){0};
+            r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
+        }
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(7, [NSString stringWithFormat:@"vkCreateDevice = %d", r]); goto fail; }
+        if (enabled13.synchronization2 && vkGetDeviceProcAddr)
+            RDNA4R.cmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdPipelineBarrier2");
         if (hasPushDesc && vkGetDeviceProcAddr) {
             RDNA4R.cmdPushDescSet = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdPushDescriptorSetKHR");
             RDNA4R.pushDescExt = (RDNA4R.cmdPushDescSet != NULL && RDNA4R.maxPushDesc >= 8u);
@@ -2193,6 +2362,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         RDNA4R.asyncComputeOn = NO;
         RDNA4R.waitSemaphores = vkGetDeviceProcAddr
             ? (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(RDNA4R.dev, "vkWaitSemaphores") : NULL;
+        const BOOL metal4Commands = RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress && RDNA4R.waitSemaphores &&
+            vkCreateSemaphore && vkDestroySemaphore && vkResetCommandPool;
         if (!RDNA4R.waitSemaphores && vkGetDeviceProcAddr)
             RDNA4R.waitSemaphores = (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(RDNA4R.dev, "vkWaitSemaphoresKHR");
         if (wantAsyncCompute && vkCreateSemaphore && vkDestroySemaphore) {
@@ -2223,6 +2394,15 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkCommandPoolCreateInfo opc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qfi, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
         r = vkCreateCommandPool(RDNA4R.dev, &opc, NULL, &RDNA4R.opool);   // one-shot uploads (replaceRegion, getBytes)
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(8, [NSString stringWithFormat:@"vkCreateCommandPool(one-shot) = %d", r]); goto fail; }
+        RDNA4R.vulkan14Paths = (fsr3Compute ? RDNA4G_VK14_FSR3 : 0) | (metal4Commands ? RDNA4G_VK14_METAL4 : 0);
+        RDNA4R.fsrSearchWave = fsr3Compute ? fsrSearchWave : 0;
+        if (fsr3Compute) RDNA4LOG("radv: FSR 3.1 optical flow search subgroup size %u", fsrSearchWave);
+        if (requested14)
+            RDNA4LOG("radv: instance API %u.%u.%u, application API %u.%u, device API %u.%u.%u, Vulkan 1.4 mask requested=%u prerequisites=%u",
+                VK_API_VERSION_MAJOR(instanceVersion), VK_API_VERSION_MINOR(instanceVersion), VK_API_VERSION_PATCH(instanceVersion),
+                VK_API_VERSION_MAJOR(ai.apiVersion), VK_API_VERSION_MINOR(ai.apiVersion),
+                VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion), VK_API_VERSION_PATCH(pp.apiVersion),
+                requested14, RDNA4R.vulkan14Paths);
         rdna4_pc_open(&pp);
         rdna4_pool_latch();   // P1: reads /private/tmp/rdna4m-pool ONCE
         rdna4_imp_latch();    // P4: reads the kill file /private/tmp/rdna4m-noimpcache ONCE (build 16: the cache is ON by default)
@@ -2237,6 +2417,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         }
         BOOL hasWriteTimestamp = (rdna4_gipa(RDNA4R.inst, "vkCmdWriteTimestamp2") != NULL ||
                                   rdna4_gipa(RDNA4R.inst, "vkCmdWriteTimestamp") != NULL);
+        RDNA4MatrixCaps = matrixCaps;
+        if (matrixCaps.count)
+            RDNA4LOG("radv: %zu enabled 16x16x16 cooperative matrix configurations", matrixCaps.count);
         rdna4dc_metal3_probe m3probe = {
             .api_1_2 = pp.apiVersion >= VK_API_VERSION_1_2,
             .shader_int64 = ef.shaderInt64 != VK_FALSE,
@@ -2296,7 +2479,8 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .sparse_residency_4_samples = ef.sparseResidency4Samples != VK_FALSE,
             .sparse_residency_8_samples = ef.sparseResidency8Samples != VK_FALSE,
             .sparse_residency_16_samples = ef.sparseResidency16Samples != VK_FALSE,
-            .sparse_residency_aliased = ef.sparseResidencyAliased != VK_FALSE
+            .sparse_residency_aliased = ef.sparseResidencyAliased != VK_FALSE,
+            .matrix = &RDNA4MatrixCaps,
         };
         rdna4dc_properties caps = { .name = pp.deviceName, .storage_buffer_range = pp.limits.maxStorageBufferRange,
             .allocation_size = maxAllocation, .heaps = heaps, .heap_count = heapCount,

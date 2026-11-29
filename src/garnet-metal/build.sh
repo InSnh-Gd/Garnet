@@ -59,16 +59,48 @@ GARNET_UNITS=(
   garnet_mesh
   garnet_device
 )
+FSR_SDK="${GARNET_FFX_SDK:-}"
+FSR_SHADERS="${GARNET_FSR3_SHADERS:-}"
+FSR_FLAGS=()
+if [[ -n "$FSR_SDK" || -n "$FSR_SHADERS" ]]; then
+  [[ -n "$FSR_SDK" && -n "$FSR_SHADERS" ]] || {
+    echo 'build.sh: set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1' >&2; exit 1;
+  }
+  FSR_SDK="$(cd "$FSR_SDK" && pwd -P)"
+  FSR_PIN="$D/../../third-party/fidelityfx-fsr3"
+  bash "$D/../garnet-fx/tests/check-hlsl-formats.sh" "$FSR_SHADERS"
+  bash "$FSR_PIN/stage-shaders.sh" "$FSR_SHADERS" "$APP/Contents/Resources/fsr3" "$W/garnet_fsr3_manifest.inc"
+  FSR_FLAGS=(-DGARNET_BUILTIN_FSR3=1 -I"$W")
+  GARNET_UNITS+=(garnet_fsr3_metal garnet_metalfx)
+fi
 compile_modular() {
   local arch="$1" objdir="$2" out="$3" minver_flag="$4"
   mkdir -p "$objdir"
-  local pids=() objs=()
+  local pids=() objs=() extra=()
+  if [[ -n "$FSR_SDK" ]]; then
+    local host="$objdir/fsr3-host"
+    local report="$objdir/fsr3-dispatch"
+    CXX=clang++ bash "$FSR_PIN/build-host.sh" "$FSR_SDK" "$host" -arch "$arch" ${=minver_flag} -fvisibility=hidden
+    make -C "$D/../garnet-fx/tests" BUILD="$report" FFX_SDK="$FSR_SDK" \
+         CPPFLAGS="$VKINC" CFLAGS="-std=c11 -O2 -fvisibility=hidden -arch $arch $minver_flag" hlsl-runtime
+    for effect in backend upscaler framegen; do
+      local obj="$objdir/garnet_fsr3_$effect.o"
+      clang++ $VKINC -arch "$arch" ${=minver_flag} -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
+          -Wno-unknown-pragmas -include "$FSR_PIN/host-compat.h" -isystem "$host/include" -isystem "$host/src/shared" \
+          -c "$D/../garnet-fx/garnet_fsr3_$effect.cpp" -o "$obj"
+      objs+=("$obj")
+    done
+    extra=("$report/libgarnet-fsr3-dispatch.a" "$host/libgarnet-fsr3-host.a" -lc++)
+    clang $VKINC -arch "$arch" ${=minver_flag} -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
+          -c "$D/../garnet-fx/garnet_fx_loader.c" -o "$objdir/garnet_fx_loader.o"
+    objs+=("$objdir/garnet_fx_loader.o")
+  fi
   for u in "${GARNET_UNITS[@]}"; do
     local obj="$objdir/$u.o"
     objs+=("$obj")
     clang $VKINC -arch "$arch" ${=minver_flag} -fobjc-arc -O2 -Wall -Wextra -Werror \
           -fvisibility=hidden -DGARNET_METAL_MODULAR_BUILD=1 -DRDNA4_LAZY=$LAZY -DRDNA4_9D=$F9D -DRDNA4_RELEASE=$RELEASE \
-          -I"$D" -c "$D/$u.m" -o "$obj" &
+          "${FSR_FLAGS[@]}" -I"$D" -c "$D/$u.m" -o "$obj" &
     pids+=($!)
   done
   local fail=0
@@ -78,7 +110,7 @@ compile_modular() {
   [ "$fail" -eq 0 ] || { echo "build.sh: modular compile failed for arch=$arch" >&2; exit 1; }
   clang -arch "$arch" ${=minver_flag} -fobjc-arc -bundle \
         -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
-        -o "$out" "${objs[@]}"
+        -o "$out" "${objs[@]}" "${extra[@]}"
 }
 compile_modular x86_64 "$W/obj-x86_64" "$APP/Contents/MacOS/GarnetMetal" "-mmacosx-version-min=12.0"
 xattr -cr "$APP"

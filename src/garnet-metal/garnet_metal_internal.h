@@ -35,6 +35,7 @@
 #include <mach/mach_vm.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "../garnet-fx/garnet_fx_provider.h"
 
 #ifdef GARNET_METAL_MODULAR_BUILD
 #define GARNET_INTERNAL        __attribute__((visibility("hidden")))
@@ -284,7 +285,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
     X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
     X(vkCreateBufferView) X(vkDestroyBufferView) \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) \
-    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkResetCommandBuffer) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkResetCommandBuffer) X(vkResetCommandPool) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) \
     X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
@@ -657,6 +658,9 @@ typedef enum {
 typedef struct {
     BOOL tried; BOOL ok; NSError *err;
     void *lib; VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qfi;
+    unsigned vulkan14Paths;
+    unsigned fsrSearchWave;
+    PFN_vkCmdPipelineBarrier2 cmdPipelineBarrier2;
     VkPhysicalDeviceMemoryProperties mp; pthread_mutex_t qlock; VkPhysicalDeviceLimits lim; VkCommandPool opool; VkPipelineCache pc;   // pc: T2 persisted pipeline cache (VK_NULL_HANDLE = none)
     BOOL occPrecise, occOK;   // build 18 (P2): occlusionQueryPrecise enabled on the device; every query entry point resolved
     BOOL dbClamp;   // bundle 10: depthBiasClamp enabled on the device (a non-zero clamp in setDepthBias is passed on only then)
@@ -1047,6 +1051,7 @@ typedef struct {
 - (VkImageView)rdna4AttViewLevel:(uint32_t)lv layer:(uint32_t)ly;   // bundle 9: cube / 2D array render targets and attachments are per-layer 2D views
 - (VkImageView)rdna4AttViewLevel:(uint32_t)lv layer:(uint32_t)ly layerCount:(uint32_t)lc;
 - (VkImageView)rdna4StorageView;
+- (BOOL)rdna4FXImage:(garnet_fx_image_t *)image writable:(BOOL)writable;
 - (VkFormat)vkFormat;
 - (uint32_t)bytesPerPixel;
 - (VkImageLayout)layout;
@@ -1537,6 +1542,13 @@ typedef struct {
 - (NSArray *)rdna4ResidencySetSnapshots;
 @end
 
+typedef struct {
+    __unsafe_unretained id<MTLTexture> texture;
+    VkFormat storageFormat;
+} GarnetFXImageBinding;
+
+typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, garnet_fx_submission_t *);
+
 @interface RDNA4CommandBuffer : _MTLCommandBuffer {
     VkCommandBuffer _vk; VkFence _fence; BOOL _ended; RDNA4CommandQueue *_nq;
     NSMutableArray *_refs; RDNA4Buffer *_ring; NSUInteger _ringUsed; VkDescriptorPool _pool; NSError *_encErr, *_prepareErr;
@@ -1573,12 +1585,16 @@ typedef struct {
     RDNA4RenderScratch *_renderScratch;
     RDNA4ResourceBindings *_reusableBindings;
     BOOL _renderScratchInUse, _reusableBindingsInUse;
+    __weak id<MTLCommandEncoder> _fxEncoder;
 @public
     BOOL _launchedAsBarrier, _fifoDoneFailed;
     void (^_fifoDoneBlock)(void);
     BOOL _syncCommit;
 }
 - (VkCommandBuffer)rdna4BlitVK;
+- (id)rdna4TrackFXEncoder:(id)encoder;
+- (VkResult)rdna4EncodeFX:(const GarnetFXImageBinding *)bindings count:(NSUInteger)count
+                   fence:(id<MTLFence>)fence history:(RDNA4Fence *)history owner:(id)owner record:(GarnetFXRecord)record;
 - (void)rdna4NativeRecord:(RDNA4NativeOp)op;
 - (BOOL)rdna4NativeEligible;
 - (int)rdna4NativeExecute:(bool *)fallback;
@@ -3435,6 +3451,9 @@ GARNET_INTERNAL_EXTERN RDNA4CBLogState RDNA4CB;
 GARNET_INTERNAL_EXTERN RDNA4XlateState RDNA4XL;
 GARNET_INTERNAL_EXTERN _Atomic int rdna4_app_admitted;
 GARNET_INTERNAL_EXTERN PFN_vkGetInstanceProcAddr rdna4_gipa;
+#ifdef GARNET_BUILTIN_FSR3
+GARNET_INTERNAL_EXTERN void garnet_metalfx_install(void);
+#endif
 GARNET_INTERNAL_EXTERN PFN_vkGetMemoryHostPointerPropertiesEXT rdna4_vkGetMHPP;
 GARNET_INTERNAL_EXTERN PFN_vkGetBufferDeviceAddress rdna4_vkGetBufferAddress;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT;
@@ -3461,7 +3480,9 @@ GARNET_INTERNAL_EXTERN void rdna4_log_lvl(int level, const char *fmt, ...) __att
 GARNET_INTERNAL_EXTERN void rdna4_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 GARNET_INTERNAL_EXTERN BOOL rdna4_verbose_log(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_t1_log_enabled(void);
+#if RDNA4_RELEASE
 GARNET_INTERNAL_EXTERN BOOL rdna4_debug_log_active(void);
+#endif
 GARNET_INTERNAL_EXTERN BOOL rdna4_sb_can_stat(const char *path);
 GARNET_INTERNAL_EXTERN BOOL rdna4_sb_can_read(const char *path);
 GARNET_INTERNAL_EXTERN BOOL rdna4_sb_can_write(const char *path);

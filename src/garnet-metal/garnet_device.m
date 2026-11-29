@@ -439,50 +439,50 @@ RDNA4_DNR(GarnetGLDrawable)
     [self rdna4EnsureGfxSegment];
     (void)[self vk];
     RDNA4LOGR("cb renderCommandEncoderWithDescriptor:");
-    return [[RDNA4RenderEncoder alloc] initWithCommandBuffer:self descriptor:d];
+    return [self rdna4TrackFXEncoder:[[RDNA4RenderEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
 - (id)blitCommandEncoder {
     [self rdna4EnsureGfxSegment];
     RDNA4LOGR("cb blitCommandEncoder");
-    return [[RDNA4BlitEncoder alloc] initWithCommandBuffer:self blit:0];
+    return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self blit:0]];
 }
 - (id)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
     [self rdna4EnsureGfxSegment];
     RDNA4LOGR("cb blitCommandEncoderWithDescriptor:");
-    return [[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:d];
+    return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
 - (id)computeCommandEncoder {
     if (![self rdna4TrySwitchToComputeQueue]) (void)[self vk];
     RDNA4LOGR("cb computeCommandEncoder");
-    return [[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self compute:0];
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self compute:0]];
 }
 - (id)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
     if (![self rdna4TrySwitchToComputeQueue]) (void)[self vk];
     RDNA4LOGR("cb computeCommandEncoderWithDescriptor:");
-    return [[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self descriptor:d];
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
 - (id)computeCommandEncoderWithDispatchType:(NSUInteger)t {
     if (![self rdna4TrySwitchToComputeQueue]) (void)[self vk];
     RDNA4LOGR("cb computeCommandEncoderWithDispatchType:%lu", (unsigned long)t);
-    return [[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self dispatchType:t];
+    return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self dispatchType:t]];
 }
 - (id)resourceStateCommandEncoder {
     [self rdna4EnsureGfxSegment];
-    return rdna4_cb_new_resource_state_encoder(self, nil);
+    return [self rdna4TrackFXEncoder:rdna4_cb_new_resource_state_encoder(self, nil)];
 }
 - (id)resourceStateCommandEncoderWithDescriptor:(id)d {
     [self rdna4EnsureGfxSegment];
-    return rdna4_cb_new_resource_state_encoder(self, d);
+    return [self rdna4TrackFXEncoder:rdna4_cb_new_resource_state_encoder(self, d)];
 }
 - (id)accelerationStructureCommandEncoder {
     if (![self rdna4TrySwitchToComputeQueue]) (void)[self vk];
     RDNA4LOGR("cb accelerationStructureCommandEncoder");
-    return [[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil];
+    return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil]];
 }
 - (id)accelerationStructureCommandEncoderWithDescriptor:(id)d {
     if (![self rdna4TrySwitchToComputeQueue]) (void)[self vk];
     RDNA4LOGR("cb accelerationStructureCommandEncoderWithDescriptor:");
-    return [[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:d];
+    return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
 @end
 
@@ -495,6 +495,12 @@ GARNET_INTERNAL NSData *rdna4_function_reflection_data(id function) {
 }
 
 @implementation GarnetDevice
+
+#ifdef GARNET_BUILTIN_FSR3
++ (void)initialize {
+    if (self == GarnetDevice.class) garnet_metalfx_install();
+}
+#endif
 
 - (id)compiler {
     id native = [super compiler];

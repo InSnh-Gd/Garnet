@@ -1,13 +1,13 @@
 # Native Metal implementation
 
-`GarnetMetal.bundle` is built from 15 independent Objective-C compilation units
+`GarnetMetal.bundle` is built from independent Objective-C compilation units
 compiled in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
 -Wall -Wextra -Werror` (see `build.sh`). Shared internal declarations live in
 `garnet_metal_internal.h` (with private RT build-plan/helper declarations in
 `garnet_rt_internal.h`).
 
 `GarnetDevice.m` is a thin single-TU compatibility bridge (`#ifndef
-GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the 15
+GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the
 `garnet_*.m` units in dependency order so existing mock fixtures that `#include
 "GarnetDevice.m"` continue to compile without exporting a new runtime ABI.
 
@@ -28,6 +28,7 @@ GARNET_METAL_MODULAR_BUILD`) that includes `garnet_metal_internal.h` and the 15
 | Ray tracing acceleration structure command encoder and device/heap AS factories | `garnet_rt_encoder.m` |
 | Mesh and object shader pipelines, encoder bindings, and emulated/native draw paths | `garnet_mesh.m` |
 | `GarnetDevice` facade, System Profiler registration, GL-on-Metal drawable bridge | `garnet_device.m` |
+| Opt-in MetalFX routing, HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
 
 Single-TU headers with process-local compatibility state remain included only by
 the compilation unit that owns them (`garnet_ca_sw_compat.h`,
