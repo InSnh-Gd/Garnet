@@ -3515,7 +3515,7 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
     NSUInteger need = ((n ? n : 1) + 255) & ~(NSUInteger)255;
     if (!_ring || _ringUsed > [_ring length] || need > [_ring length] - _ringUsed) {
         NSError *e = nil; NSUInteger sz = need > 262144 ? need : 262144;
-        RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[_nq device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
+        RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
         if (!nb) { [self rdna4Fail:[NSString stringWithFormat:@"upload ring: %@", e.localizedDescription]]; return NO; }
         _ring = nb; _ringUsed = 0; [self rdna4RetainArgument:nb];
     }
