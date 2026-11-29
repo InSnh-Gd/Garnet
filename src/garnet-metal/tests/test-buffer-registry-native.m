@@ -128,7 +128,7 @@ int main(void) {
             [resources addObject:makeBuffer(device, UINT64_C(0x3000000000) + i * 256, 64, i & 1)];
         prepare(command, resources);
         require([command activeCount] == 259, "actual buffer count was truncated or heap children lost");
-        RDNA4StageState state = {0}; state.buf[7] = (RDNA4BufSlot){direct, 256};
+        RDNA4StageState state = {0}; state.buf[7] = (RDNA4BufSlot){.b = direct, .off = 256};
         const char *stages[] = {"vertex", "fragment", "compute"};
         for (unsigned i = 0; i < 3; ++i) {
             require(fill(command, &state, stages[i]), "stage registry production failed");
@@ -162,6 +162,29 @@ int main(void) {
         RDNA4StageState empty = {0};
         require(fill(command, &empty, "compute") && header(command->captured).row_count == 0,
             "empty registry retains old command history");
+
+        RegistryCommandBuffer *resident = [RegistryCommandBuffer alloc];
+        resident->testDevice = device; [resident configure];
+        RegistryBuffer *retiredChild = makeBuffer(device, UINT64_C(0x2300000000), 256, NO);
+        RegistryBuffer *retiredAllocation = makeBuffer(device, UINT64_C(0x2400000000), 256, NO);
+        RegistryHeap *residentHeap = [RegistryHeap alloc];
+        residentHeap->members = @[retiredChild];
+        [resident rdna4AttachResidencySnapshot:[[RDNA4ResidencySnapshot alloc]
+            initWithAllocations:@[residentHeap, retiredAllocation, direct] allocatedSize:0 generation:1]];
+        prepare(resident, [NSSet set]);
+        require(fill(resident, &empty, "compute") && header(resident->captured).row_count == 3,
+            "resident allocations missing before heap retirement");
+        RDNA4CommandSegment *beforeRetirement = [resident nextSegment];
+        retiredChild->aliasable = YES;
+        retiredAllocation->aliasable = YES;
+        prepare(resident, [NSSet set]);
+        require(fill(resident, &empty, "compute") && header(resident->captured).row_count == 1 &&
+            contains(resident->captured, direct->base, direct->extent, RDNA4_BUFFER_READ),
+            "retired residency entries rejected a dispatch using live resources");
+        require([beforeRetirement->argumentRefs containsObject:retiredChild] &&
+            [beforeRetirement->argumentRefs containsObject:retiredAllocation],
+            "heap retirement released resources retained by the previous segment");
+
         prepare(command, [NSSet setWithObject:overlap]);
         RDNA4R.lim.maxStorageBufferRange = 823;
         unsigned before = updates;

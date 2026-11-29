@@ -921,6 +921,7 @@ typedef struct {
     // Views retain their immediate parent and address its shared image through absolute mip and slice offsets.
     RDNA4Texture *_root; uint32_t _baseLevel, _baseSlice, _parentSlice; MTLTextureSwizzleChannels _swz;
     unsigned _imageFlags;
+    VkImageCreateInfo _imgCreate; VkImageViewType _imgViewType; BOOL _imgCreateValid;   // re-creates a heap backing retired by makeAliasable
     unsigned _aspects, _samples;   // bundle 10: _aspects = every VkImageAspect of a depth/stencil format (0 = colour: colour, view, IOSurface- and buffer-backed textures); _samples = the sample count (0 = 1)
     unsigned _tdk;   // bundle 9: RDNA4TD_K_* (0 = 2D, so IOSurface-, buffer-backed and view textures stay 2D); _layers is also set for cube (6) and 2DArray (arrayLength)
     BOOL _is1D, _arr1D; NSUInteger _layers;   // m11h3: MTLTextureType1D / 1DArray (VkImageType 1D, arrayLayers = _layers); 2D textures keep _is1D NO, _layers 0
@@ -959,6 +960,7 @@ typedef struct {
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d buffer:(RDNA4Buffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr error:(NSError **)err;
 - (instancetype)initTextureBufferWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d buffer:(RDNA4Buffer *)b offset:(NSUInteger)off error:(NSError **)err;
 - (BOOL)rdna4IsTexel;
+- (BOOL)rdna4RebuildRetiredBacking:(NSError **)err;
 - (VkBufferView)rdna4TexelView;
 - (RDNA4Buffer *)rdna4TexelBuffer;
 - (BOOL)rdna4TexelWritable;

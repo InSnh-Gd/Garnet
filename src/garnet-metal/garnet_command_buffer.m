@@ -1531,9 +1531,15 @@ RDNA4_DNR(RDNA4CommandBuffer)
     if (!_residencySnapshots.count && !_residencyHeapResources.count) return [NSSet set];
     NSMutableSet *out = [NSMutableSet set];
     for (id<RDNA4ResidencySnapshotInternal> snap in _residencySnapshots) {
-        for (id obj in [snap rdna4Allocations]) [out addObject:obj];
+        for (id allocation in [snap rdna4Allocations]) {
+            if ([allocation isKindOfClass:[RDNA4Buffer class]] && [allocation isAliasable]) continue;
+            [out addObject:allocation];
+        }
     }
-    for (id obj in _residencyHeapResources) [out addObject:obj];
+    for (id resource in _residencyHeapResources) {
+        if ([resource isKindOfClass:[RDNA4Buffer class]] && [resource isAliasable]) continue;
+        [out addObject:resource];
+    }
     return out;
 }
 - (void)rdna4Fail:(NSString *)why {

@@ -405,6 +405,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     _is1D = is1D; _arr1D = plan.arr1D; _layers = ti.layersIvar; _tdk = ti.kind; _is3D = is3D; _levels = levels; _depth = depth; _samples = plan.samples; _aspects = plan.aspects;
     VkImageCreateInfo ic = plan.create;
     _imageFlags = ic.flags;
+    _imgCreate = ic; _imgCreateValid = YES; _imgViewType = (VkImageViewType)ti.viewType;
     VkResult r = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
     if (r != VK_SUCCESS) { if (err) *err = rdna4_err(32, [NSString stringWithFormat:@"vkCreateImage = %d", r]); return nil; }
     VkMemoryRequirements mr; BOOL prefersDedicated = NO, requiresDedicated = NO;
@@ -676,6 +677,77 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     }
     [_lvViews removeAllObjects];
     _view = VK_NULL_HANDLE; if (!_root) _img = VK_NULL_HANDLE;
+}
+// Metal keeps a texture valid after makeAliasable; only its contents become undefined. Views of
+// such a texture must still be creatable, so give it a fresh image instead of refusing the view.
+- (BOOL)rdna4RebuildRetiredBacking:(NSError **)err {
+    if (_root || _texel || _is3D || _ios || _iosLinear || _vramSurfCached || !_imgCreateValid ||
+        !RDNA4R.ok || !_fmt)
+        return NO;
+    if ([self vkImage]) return YES;
+    VkImageCreateInfo ic = _imgCreate;
+    ic.pNext = NULL;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    RDNA4Mem pm = {0};
+    BOOL pooled = NO;
+    VkResult r = vkCreateImage(RDNA4R.dev, &ic, NULL, &img);
+    if (r != VK_SUCCESS) {
+        if (err) *err = rdna4_err(98, [NSString stringWithFormat:@"vkCreateImage(rebuild) = %d", r]);
+        return NO;
+    }
+    VkMemoryRequirements mr = {0};
+    vkGetImageMemoryRequirements(RDNA4R.dev, img, &mr);
+    int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) {
+        if (err) *err = rdna4_err(98, @"no device-local memory type for the rebuilt image");
+        vkDestroyImage(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    if (RDNA4P.on) {
+        r = rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, img, &pm);
+        if (r == VK_SUCCESS) {
+            pooled = YES;
+            r = vkBindImageMemory(RDNA4R.dev, img, pm.mem, pm.off);
+        }
+    } else {
+        VkMemoryAllocateInfo ma = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt };
+        r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &mem);
+        if (r == VK_SUCCESS) r = vkBindImageMemory(RDNA4R.dev, img, mem, 0);
+    }
+    if (r != VK_SUCCESS) {
+        if (err) *err = rdna4_err(98, [NSString stringWithFormat:@"rebuilding the image memory = %d", r]);
+        if (pooled) rdna4_mem_free(&pm);
+        if (mem) vkFreeMemory(RDNA4R.dev, mem, NULL);
+        vkDestroyImage(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    VkComponentMapping cm = rdna4_view_map(_fmt, _swz);
+    _viewSwz = !rdna4_is_identity_map(&cm);
+    VkImageViewCreateInfo vc = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
+        .viewType = _imgViewType, .format = _fmt->vk, .components = cm,
+        .subresourceRange = { _aspects ? rdna4dp_view_aspect(_aspects) : VK_IMAGE_ASPECT_COLOR_BIT,
+            0, (uint32_t)_levels, 0, rdna4td_nlayers((unsigned)_layers) } };
+    VkImageView view = VK_NULL_HANDLE;
+    r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &view);
+    if (r != VK_SUCCESS) {
+        if (err) *err = rdna4_err(98, [NSString stringWithFormat:@"vkCreateImageView(rebuild) = %d", r]);
+        if (pooled) rdna4_mem_free(&pm);
+        if (mem) vkFreeMemory(RDNA4R.dev, mem, NULL);
+        vkDestroyImage(RDNA4R.dev, img, NULL);
+        return NO;
+    }
+    _img = img; _view = view; _mem = mem; _pm = pm; _pooled = pooled;
+    _size = (NSUInteger)mr.size; _acct = mr.size; atomic_fetch_add(&rdna4_alloc_total, _acct);
+    _layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    [_hpBacking rdna4MarkDetached];
+    _hpBacking = nil;
+    _hpBlk = _hpLease = _hpBindOff = _hpPhysSize = _hpId = 0;
+    _hpOff = _hpSize = 0; _hpDedicated = NO;
+    RDNA4LOGR("RDNA4Texture %p: rebuilt the retired heap image backing (%lux%lu, %llu bytes)",
+        (__bridge void *)self, (unsigned long)_w, (unsigned long)_h, (unsigned long long)mr.size);
+    return YES;
 }
 - (void)dealloc {
     [self rdna4DestroyFBCache];
@@ -1407,7 +1479,12 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID(_dev ? (rdna4_argument_resource_token_bindless(sel
     // Attachments and storage images require identity mapping, including views.
     _levels = levels.length; _depth = 1; _aspects = viewAspects; _viewSwz = !rdna4_is_identity_map(&vcm);
     VkImage rootImg = [root vkImage];
-    if (!rootImg) VFAIL(98, @"parent texture image backing has been retired");
+    if (!rootImg) {
+        NSError *rebuildError = nil;
+        if ([root rdna4RebuildRetiredBacking:&rebuildError]) rootImg = [root vkImage];
+        if (!rootImg) VFAIL(98, @"parent texture image backing has been retired: %@",
+            rebuildError.localizedDescription ?: @"could not be rebuilt");
+    }
     VkImageViewCreateInfo vc = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = rootImg, .viewType = (VkImageViewType)view.viewType, .format = f->vk,
         .components = vcm, .subresourceRange = { viewAspects ? rdna4dp_view_aspect(viewAspects) : VK_IMAGE_ASPECT_COLOR_BIT,
             _baseLevel, (uint32_t)_levels, _baseSlice, rdna4td_nlayers(view.layersIvar) } };
