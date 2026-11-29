@@ -1,0 +1,409 @@
+#include "garnet_vt_device.h"
+#include "garnet_vt_images.h"
+#include "garnet_vt_iosurface.h"
+#include "garnet_vt_sample.h"
+#include "spi/VTVideoDecoderSPI.h"
+
+#include <CoreVideo/CoreVideo.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct decoder {
+    struct garnet_vt_device owner;
+    struct garnet_vt_session video;
+    struct garnet_vt_profile profile;
+    struct garnet_vt_h264_parameters h264;
+    struct garnet_vt_h264_dpb references;
+    struct garnet_vt_h265_parameters h265;
+    struct garnet_vt_h265_dpb hevc;
+    struct garnet_vt_av1_parameters av1Parameters;
+    struct garnet_vt_av1_dpb av1;
+    struct garnet_vt_vp9_dpb vp9;
+    struct garnet_vt_dpb_image dpb;
+    struct garnet_vt_import_device imports;
+    struct garnet_vt_surface_image picture;
+    struct garnet_vt_bitstream bitstream;
+    struct garnet_vt_commands commands;
+    FourCharCode codec;
+    VTVideoDecoderSession output;
+    CMVideoFormatDescriptionRef format;
+    CFDictionaryRef aperture;
+    CVPixelBufferPoolRef pixels;
+    CVPixelBufferRef quarantinedPixel;
+    pthread_mutex_t frameLock;
+    bool initializedFrameLock, importLock, poisoned;
+    bool initializedDpb;
+    uint32_t offsets[4096];
+};
+
+static struct decoder **decoder_storage(VTVideoDecoderRef object) {
+    return CMBaseObjectGetDerivedStorage((CMBaseObjectRef)object);
+}
+
+static void close_decoder(struct decoder *state) {
+    if (!state) return;
+    const struct garnet_video_device *device = &state->owner.handles;
+    if (state->picture.frame.timeline && garnet_vt_destroy_surface_image(device, &state->imports, &state->picture, 0) != VK_SUCCESS)
+        return;
+    if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
+    garnet_vt_destroy_commands(device, &state->commands);
+    garnet_vt_destroy_dpb(device, &state->dpb);
+    garnet_vt_destroy_bitstream(device, &state->bitstream);
+    garnet_vt_destroy_session(device, &state->video);
+    if (state->importLock) {
+        garnet_vt_import_purge(&state->imports);
+        pthread_mutex_destroy(&state->imports.lock);
+    }
+    garnet_vt_close_device(&state->owner);
+    if (state->pixels) CVPixelBufferPoolRelease(state->pixels);
+    if (state->format) CFRelease(state->format);
+    if (state->aperture) CFRelease(state->aperture);
+    if (state->initializedFrameLock) pthread_mutex_destroy(&state->frameLock);
+    free(state);
+}
+
+static CVReturn make_pixel_pool(VkExtent2D extent, OSType pixelFormat, CVPixelBufferPoolRef *pool) {
+    const int32_t width = (int32_t)extent.width, height = (int32_t)extent.height;
+    const int32_t pixel = (int32_t)pixelFormat, align = 256;
+    const void *keys[] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+        kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferIOSurfacePropertiesKey };
+    const void *values[] = { CFNumberCreate(NULL, kCFNumberSInt32Type, &width), CFNumberCreate(NULL, kCFNumberSInt32Type, &height),
+        CFNumberCreate(NULL, kCFNumberSInt32Type, &pixel), CFNumberCreate(NULL, kCFNumberSInt32Type, &align),
+        CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) };
+    const CFIndex count = sizeof(values) / sizeof(values[0]);
+    bool available = true;
+    for (CFIndex index = 0; index < count; ++index) available &= values[index] != NULL;
+    CFDictionaryRef attributes = available ? CFDictionaryCreate(NULL, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
+                                                                 &kCFTypeDictionaryValueCallBacks) : NULL;
+    const CVReturn status = attributes ? CVPixelBufferPoolCreate(NULL, NULL, attributes, pool) : kCVReturnAllocationFailed;
+    if (attributes) CFRelease(attributes);
+    for (CFIndex index = 0; index < count; ++index) if (values[index]) CFRelease(values[index]);
+    return status;
+}
+
+static CFDictionaryRef make_clean_aperture(VkExtent2D extent, int32_t left, int32_t right, int32_t top, int32_t bottom) {
+    const int32_t values[] = { (int32_t)extent.width - 2 * (left + right), (int32_t)extent.height - 2 * (top + bottom),
+        left - right, top - bottom };
+    const void *keys[] = { kCVImageBufferCleanApertureWidthKey, kCVImageBufferCleanApertureHeightKey,
+        kCVImageBufferCleanApertureHorizontalOffsetKey, kCVImageBufferCleanApertureVerticalOffsetKey };
+    CFMutableDictionaryRef aperture = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!aperture) return NULL;
+    for (size_t index = 0; index < sizeof(values) / sizeof(values[0]); ++index) {
+        CFNumberRef value = CFNumberCreate(NULL, kCFNumberSInt32Type, &values[index]);
+        if (!value) {
+            CFRelease(aperture);
+            return NULL;
+        }
+        CFDictionarySetValue(aperture, keys[index], value);
+        CFRelease(value);
+    }
+    return aperture;
+}
+
+static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession output, CMVideoFormatDescriptionRef format) {
+    struct decoder **storage = decoder_storage(object);
+    if (*storage || !output || !format) return kVTParameterErr;
+    if (!garnet_vt_video_allowed()) return kVTVideoDecoderNotAvailableNowErr;
+    struct decoder *state = calloc(1, sizeof(*state));
+    if (!state) return kVTAllocationFailedErr;
+    VkResult result = garnet_vt_acquire_device(&state->owner, NULL, NULL, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true);
+    OSStatus status = kVTVideoDecoderNotAvailableNowErr;
+    if (result != VK_SUCCESS) goto failed;
+    const struct garnet_video_device *device = &state->owner.handles;
+    status = kVTVideoDecoderUnsupportedDataFormatErr;
+    state->codec = CMFormatDescriptionGetMediaSubType(format);
+    VkExtent2D extent;
+    VkFormat pixel = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    uint32_t layers;
+    bool fullRange;
+    const StdVideoH264SequenceParameterSet *sps = &state->h264.sps;
+    if (state->codec == kCMVideoCodecType_H264) {
+        result = garnet_vt_create_h264_decode_session(device, format, &state->h264, &state->video);
+        if (result != VK_SUCCESS) goto failed;
+        extent = (VkExtent2D){ (sps->pic_width_in_mbs_minus1 + 1) * 16, (sps->pic_height_in_map_units_minus1 + 1) * 16 };
+        const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(format);
+        const uint32_t visibleWidth = extent.width - 2 * (sps->frame_crop_left_offset + sps->frame_crop_right_offset);
+        const uint32_t visibleHeight = extent.height - 2 * (sps->frame_crop_top_offset + sps->frame_crop_bottom_offset);
+        if (!sps->max_num_ref_frames || dimensions.width < (int32_t)visibleWidth || dimensions.width > (int32_t)extent.width ||
+            dimensions.height < (int32_t)visibleHeight || dimensions.height > (int32_t)extent.height) goto failed;
+        result = garnet_vt_init_profile(&state->profile, 'avc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                       VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8, sps->profile_idc, false);
+        if (result != VK_SUCCESS) goto failed;
+        if (visibleWidth != extent.width || visibleHeight != extent.height) {
+            state->aperture = make_clean_aperture(extent, sps->frame_crop_left_offset, sps->frame_crop_right_offset,
+                                                  sps->frame_crop_top_offset, sps->frame_crop_bottom_offset);
+            if (!state->aperture) {
+                status = kVTAllocationFailedErr;
+                goto failed;
+            }
+        }
+        layers = sps->max_num_ref_frames + 1u;
+        fullRange = state->h264.vui.flags.video_full_range_flag;
+    } else if (state->codec == kCMVideoCodecType_HEVC) {
+        result = garnet_vt_create_h265_decode_session(device, format, &state->h265, &state->video);
+        if (result != VK_SUCCESS) goto failed;
+        const StdVideoH265SequenceParameterSet *hevc = &state->h265.sps;
+        extent = (VkExtent2D){hevc->pic_width_in_luma_samples, hevc->pic_height_in_luma_samples};
+        const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(format);
+        const uint32_t visibleWidth = extent.width - 2 * (hevc->conf_win_left_offset + hevc->conf_win_right_offset);
+        const uint32_t visibleHeight = extent.height - 2 * (hevc->conf_win_top_offset + hevc->conf_win_bottom_offset);
+        if (dimensions.width < (int32_t)visibleWidth || dimensions.width > (int32_t)extent.width ||
+            dimensions.height < (int32_t)visibleHeight || dimensions.height > (int32_t)extent.height) goto failed;
+        result = garnet_vt_init_profile(&state->profile, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+                                       state->video.bitDepth, STD_VIDEO_H264_PROFILE_IDC_INVALID, false);
+        if (result != VK_SUCCESS) goto failed;
+        if (visibleWidth != extent.width || visibleHeight != extent.height) {
+            state->aperture = make_clean_aperture(extent, hevc->conf_win_left_offset, hevc->conf_win_right_offset,
+                                                  hevc->conf_win_top_offset, hevc->conf_win_bottom_offset);
+            if (!state->aperture) {
+                status = kVTAllocationFailedErr;
+                goto failed;
+            }
+        }
+        if (state->video.bitDepth == 10) pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        layers = 1u + state->h265.spsBuffering.max_dec_pic_buffering_minus1[hevc->sps_max_sub_layers_minus1];
+        if (layers < 2) layers = 2;
+        fullRange = state->video.fullRange;
+    } else if (state->codec == kCMVideoCodecType_AV1) {
+        result = garnet_vt_create_av1_decode_session(device, format, &state->av1Parameters, &state->video);
+        if (result != VK_SUCCESS) goto failed;
+        const StdVideoAV1SequenceHeader *sequence = &state->av1Parameters.sequence;
+        extent = (VkExtent2D){sequence->max_frame_width_minus_1 + 1u, sequence->max_frame_height_minus_1 + 1u};
+        const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(format);
+        if (state->av1Parameters.decoderModel || sequence->flags.frame_id_numbers_present_flag ||
+            (sequence->flags.timing_info_present_flag && !state->av1Parameters.timing.flags.equal_picture_interval) ||
+            dimensions.width != (int32_t)extent.width || dimensions.height != (int32_t)extent.height) goto failed;
+        result = garnet_vt_init_profile(&state->profile, 'av01', VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+                                       state->video.bitDepth, STD_VIDEO_H264_PROFILE_IDC_INVALID, false);
+        if (result != VK_SUCCESS) goto failed;
+        state->profile.codec.decodeAV1.filmGrainSupport = sequence->flags.film_grain_params_present;
+        if (state->video.bitDepth == 10) pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        layers = STD_VIDEO_AV1_NUM_REF_FRAMES + 1;
+        fullRange = state->video.fullRange;
+    } else if (state->codec == kCMVideoCodecType_VP9) {
+        result = garnet_vt_vp9_format(format, &state->profile, &extent, &fullRange);
+        if (result != VK_SUCCESS) goto failed;
+        if (state->profile.info.lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR)
+            pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        layers = STD_VIDEO_VP9_NUM_REF_FRAMES + 1;
+        const VkVideoSessionCreateInfoKHR session = { .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
+            .queueFamilyIndex = device->videoFamily, .pVideoProfile = &state->profile.info, .maxCodedExtent = extent,
+            .pictureFormat = pixel, .referencePictureFormat = pixel, .maxDpbSlots = layers,
+            .maxActiveReferencePictures = VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR };
+        result = garnet_vt_create_session(device, &session, NULL, &state->video);
+        if (result != VK_SUCCESS) goto failed;
+        state->video.bitDepth = pixel == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? 8 : 10;
+        state->video.fullRange = fullRange;
+    } else {
+        goto failed;
+    }
+
+    PFN_vkGetPhysicalDeviceProperties2 query = (PFN_vkGetPhysicalDeviceProperties2)
+        device->getInstanceProcAddr(device->instance, "vkGetPhysicalDeviceProperties2");
+    if (!query) goto failed;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
+    VkPhysicalDeviceProperties2 properties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host };
+    query(device->physicalDevice, &properties);
+    if (!garnet_vt_import_size(1, host.minImportedHostPointerAlignment)) goto failed;
+    state->imports.device = device->device;
+    state->imports.proc = device->getDeviceProcAddr;
+    state->imports.alignment = host.minImportedHostPointerAlignment;
+    state->imports.retain = garnet_vt_retain_iosurface;
+    state->imports.release = garnet_vt_release_iosurface;
+    status = kVTAllocationFailedErr;
+    if (pthread_mutex_init(&state->frameLock, NULL)) goto failed;
+    state->initializedFrameLock = true;
+    if (pthread_mutex_init(&state->imports.lock, NULL)) goto failed;
+    state->importLock = true;
+    result = garnet_vt_create_commands(device, &state->commands);
+    if (result == VK_SUCCESS)
+        result = garnet_vt_create_dpb(device, &state->profile.info, extent, pixel, layers, false, &state->dpb);
+    const OSType pixelFormat = pixel == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ?
+        (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) :
+        (fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    if (result != VK_SUCCESS || make_pixel_pool(extent, pixelFormat, &state->pixels) != kCVReturnSuccess) goto failed;
+    state->format = (CMVideoFormatDescriptionRef)CFRetain(format);
+    state->output = output;
+    *storage = state;
+    return noErr;
+
+failed:
+    close_decoder(state);
+    return status;
+}
+
+static VkResult begin_frame(struct decoder *state, size_t bytes) {
+    const struct garnet_video_device *device = &state->owner.handles;
+    if (!bytes || bytes > (32u << 20)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (bytes * 2 > state->bitstream.bytes) {
+        garnet_vt_destroy_bitstream(device, &state->bitstream);
+        const VkResult result = garnet_vt_create_bitstream(device, &state->video, &state->profile.info, bytes * 2, &state->bitstream);
+        if (result != VK_SUCCESS) return result;
+    }
+    return garnet_vt_begin_commands(device, &state->commands);
+}
+
+static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame, CMSampleBufferRef sample,
+                             VTDecodeFrameFlags flags, VTDecodeInfoFlags *info) {
+    struct decoder *state = *decoder_storage(object);
+    CMFormatDescriptionRef format = sample ? CMSampleBufferGetFormatDescription(sample) : NULL;
+    if (!state || !frame || !format || !CMFormatDescriptionEqual(state->format, format))
+        return kVTVideoDecoderBadDataErr;
+    if (!garnet_vt_video_allowed()) return kVTVideoDecoderNotAvailableNowErr;
+    pthread_mutex_lock(&state->frameLock);
+    if (state->poisoned) {
+        pthread_mutex_unlock(&state->frameLock);
+        return kVTVideoDecoderNotAvailableNowErr;
+    }
+    const struct garnet_video_device *device = &state->owner.handles;
+    CVPixelBufferRef buffer = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, state->pixels, &buffer) != kCVReturnSuccess) {
+        pthread_mutex_unlock(&state->frameLock);
+        return kVTAllocationFailedErr;
+    }
+    struct garnet_vt_surface surface;
+    VkResult result = garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface) ?
+        begin_frame(state, CMSampleBufferGetSampleSize(sample, 0)) : VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (result == VK_SUCCESS && !state->initializedDpb)
+        result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
+    if (result == VK_SUCCESS)
+        result = garnet_vt_import_surface_image(device, &state->imports, &surface, &state->profile.info,
+                                               state->commands.video, state->commands.transfer, true, &state->picture);
+    struct garnet_vt_h264_dpb pending;
+    struct garnet_vt_h265_dpb pendingHevc;
+    struct garnet_vt_av1_dpb pendingAv1;
+    struct garnet_vt_vp9_frame pendingVp9;
+    if (result == VK_SUCCESS) {
+        if (state->codec == kCMVideoCodecType_H264)
+            result = garnet_vt_record_h264_sample(device, &state->video, &state->h264, state->commands.video, &state->bitstream,
+                                                 sample, state->offsets, sizeof(state->offsets) / sizeof(state->offsets[0]),
+                                                 &state->picture.resource, state->dpb.pictures, &state->references, &pending);
+        else if (state->codec == kCMVideoCodecType_HEVC)
+            result = garnet_vt_record_h265_sample(device, &state->video, &state->h265, state->commands.video, &state->bitstream,
+                                                sample, state->offsets, sizeof(state->offsets) / sizeof(state->offsets[0]),
+                                                &state->picture.resource, state->dpb.pictures, &state->hevc, &pendingHevc);
+        else if (state->codec == kCMVideoCodecType_AV1)
+            result = garnet_vt_record_av1_sample(device, &state->video, &state->av1Parameters, state->commands.video, &state->bitstream,
+                                               sample, &state->picture.resource, state->dpb.pictures, &state->av1, &pendingAv1);
+        else
+            result = garnet_vt_record_vp9_sample(device, &state->video, state->commands.video, &state->bitstream, sample,
+                                                &state->picture.resource, state->dpb.pictures, &state->vp9, &pendingVp9);
+    }
+    if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
+    if (result == VK_SUCCESS) {
+        result = garnet_vt_submit_frame(device, &state->picture.frame, state->commands.video, state->commands.timeline,
+                                        state->commands.nextSignal);
+        state->commands.nextSignal += 2;
+        if (result != VK_SUCCESS) state->poisoned = true;
+    }
+    const VkResult retired = garnet_vt_destroy_surface_image(device, &state->imports, &state->picture, 2000000000ull);
+    if (retired != VK_SUCCESS) {
+        state->poisoned = true;
+        state->quarantinedPixel = buffer;
+    }
+    OSStatus status = kVTVideoDecoderMalfunctionErr;
+    if (result == VK_SUCCESS && retired == VK_SUCCESS) {
+        state->initializedDpb = true;
+        if (state->codec == kCMVideoCodecType_H264) state->references = pending;
+        else if (state->codec == kCMVideoCodecType_HEVC) state->hevc = pendingHevc;
+        else if (state->codec == kCMVideoCodecType_AV1) state->av1 = pendingAv1;
+        else garnet_vt_commit_vp9(&state->vp9, &pendingVp9);
+        if (state->aperture) CVBufferSetAttachment(buffer, kCVImageBufferCleanApertureKey, state->aperture, kCVAttachmentMode_ShouldPropagate);
+        const CFStringRef attachments[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+            kCVImageBufferYCbCrMatrixKey, kCVImageBufferPixelAspectRatioKey };
+        for (size_t index = 0; index < sizeof(attachments) / sizeof(attachments[0]); ++index) {
+            CFTypeRef value = CMFormatDescriptionGetExtension(format, attachments[index]);
+            if (value) CVBufferSetAttachment(buffer, attachments[index], value, kCVAttachmentMode_ShouldPropagate);
+            else CVBufferRemoveAttachment(buffer, attachments[index]);
+        }
+        status = noErr;
+    } else if (!state->poisoned && (result == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR || result == VK_INCOMPLETE)) {
+        status = kVTVideoDecoderBadDataErr;
+    }
+    const VTVideoDecoderSession output = state->output;
+    pthread_mutex_unlock(&state->frameLock);
+    if (!status) {
+        const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+        if (info) *info = drop ? kVTDecodeInfo_FrameDropped : 0;
+        status = VTDecoderSessionEmitDecodedFrame(output, frame, noErr, drop ? kVTDecodeInfo_FrameDropped : 0, drop ? NULL : buffer);
+    }
+    if (retired == VK_SUCCESS) CVPixelBufferRelease(buffer);
+    return status;
+}
+
+static void finalize_decoder(CMBaseObjectRef object) {
+    struct decoder **storage = CMBaseObjectGetDerivedStorage(object);
+    close_decoder(*storage);
+    *storage = NULL;
+}
+
+_Alignas(8) static const struct {
+#if !COREMEDIA_CMBASECLASS_VERSION_IS_POINTER_ALIGNED
+    uint32_t padding;
+#endif
+    CMBaseClass value;
+} baseClass = { .value = { .version = 1, .derivedStorageSize = sizeof(struct decoder *), .finalize = finalize_decoder } };
+_Alignas(8) static const struct {
+#if !COREMEDIA_CMBASECLASS_VERSION_IS_POINTER_ALIGNED
+    uint32_t padding;
+#endif
+    VTVideoDecoderClass value;
+} decoderClass = { .value = { .version = 1, .startSession = start_decoder, .decodeFrame = decode_frame } };
+static const VTVideoDecoderVTable decoderTable = { .base.baseClass = &baseClass.value, .videoDecoderClass = &decoderClass.value };
+
+static OSStatus create_decoder(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *object) {
+    if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != kCMVideoCodecType_VP9 && codec != kCMVideoCodecType_AV1)
+        return kVTVideoDecoderUnsupportedDataFormatErr;
+    if (!garnet_vt_video_allowed()) return kVTVideoDecoderNotAvailableNowErr;
+    CMBaseObjectRef instance = NULL;
+    const OSStatus status = CMDerivedObjectCreate(allocator, &decoderTable.base, VTVideoDecoderGetClassID(), &instance);
+    if (!status) {
+        *object = (VTVideoDecoderRef)instance;
+        *decoder_storage(*object) = NULL;
+    }
+    return status;
+}
+
+__attribute__((visibility("default")))
+OSStatus garnet_vt_register_decoders_v1(void) {
+    if (!garnet_vt_video_allowed()) return kVTVideoDecoderNotAvailableNowErr;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool registered[4];
+    OSStatus status = noErr;
+    pthread_mutex_lock(&lock);
+    if (!registered[0] || !registered[1] || !registered[2] || !registered[3]) {
+        struct garnet_vt_device device;
+        if (garnet_vt_acquire_device(&device, NULL, NULL, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS) {
+            garnet_vt_close_device(&device);
+            const FourCharCode codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9, kCMVideoCodecType_AV1 };
+            for (size_t index = 0; index < sizeof(codecs) / sizeof(codecs[0]); ++index) {
+                if (registered[index]) continue;
+                const OSStatus result = VTRegisterVideoDecoder(codecs[index], create_decoder);
+                registered[index] = result == noErr;
+                if (!status) status = result;
+            }
+        } else {
+            status = kVTVideoDecoderNotAvailableNowErr;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return status;
+}
+
+__attribute__((constructor)) static void register_inserted_bridge(void) {
+    const char *list = getenv("DYLD_INSERT_LIBRARIES");
+    Dl_info ownImage;
+    if (!list || !dladdr((const void *)&garnet_vt_register_decoders_v1, &ownImage) || !ownImage.dli_fname) return;
+    const size_t bytes = strlen(ownImage.dli_fname);
+    for (const char *entry = list; entry; ) {
+        const char *next = strchr(entry, ':');
+        const size_t length = next ? (size_t)(next - entry) : strlen(entry);
+        if (length == bytes && !memcmp(entry, ownImage.dli_fname, bytes)) {
+            garnet_vt_register_decoders_v1();
+            garnet_vt_register_encoders_v1();
+            return;
+        }
+        entry = next ? next + 1 : NULL;
+    }
+}

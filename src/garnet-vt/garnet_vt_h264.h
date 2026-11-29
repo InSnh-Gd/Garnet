@@ -1,0 +1,50 @@
+#pragma once
+
+#include <stddef.h>
+#include "garnet_vt_session.h"
+
+struct garnet_vt_h264_parameters {
+    VkVideoDecodeH264SessionParametersCreateInfoKHR info;
+    VkVideoDecodeH264SessionParametersAddInfoKHR add;
+    StdVideoH264SequenceParameterSet sps;
+    StdVideoH264PictureParameterSet pps;
+    StdVideoH264SequenceParameterSetVui vui;
+    int32_t refOffsets[UINT8_MAX];
+};
+
+struct garnet_vt_h264_order {
+    uint32_t frameNumOffset, picOrderLsb;
+    uint16_t frameNum;
+    int32_t picOrderMsb;
+    bool initialized;
+};
+
+struct garnet_vt_h264_picture {
+    VkVideoDecodeH264PictureInfoKHR picture;
+    VkVideoDecodeH264DpbSlotInfoKHR dpb;
+    StdVideoDecodeH264PictureInfo std;
+    StdVideoDecodeH264ReferenceInfo reference;
+    struct garnet_vt_h264_order order;
+    bool noPriorOutput;
+};
+
+struct garnet_vt_h264_dpb {
+    struct garnet_vt_h264_order order;
+    StdVideoDecodeH264ReferenceInfo references[17];
+    uint32_t active;
+    uint16_t lastReference;
+};
+
+VkResult garnet_vt_h264_parameters_init(struct garnet_vt_h264_parameters *parameters,
+                                      const uint8_t *sps, size_t spsBytes, const uint8_t *pps, size_t ppsBytes);
+VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
+                                       const struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session);
+VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *parameters, const uint8_t *bitstream,
+                                    size_t bytes, const uint32_t *offsets, uint32_t slices,
+                                    const struct garnet_vt_h264_order *previous, struct garnet_vt_h264_picture *picture);
+VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                              const struct garnet_vt_h264_parameters *parameters, VkCommandBuffer commands,
+                              const struct garnet_vt_bitstream *bitstream, size_t bytes, const uint32_t *offsets,
+                              uint32_t slices, const VkVideoPictureResourceInfoKHR *destination,
+                              const VkVideoPictureResourceInfoKHR *slots, const struct garnet_vt_h264_dpb *state,
+                              struct garnet_vt_h264_dpb *pending);

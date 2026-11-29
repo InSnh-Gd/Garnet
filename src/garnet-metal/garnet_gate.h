@@ -155,6 +155,8 @@ static inline int rdna4g_denylist_eval_with_fallback(int cls, const char *primar
 
 // ---- the kill file ----
 #define RDNA4G_KILL_ABSENT     0
+#define RDNA4_KILL_FILE        "/private/tmp/garnet-off"
+#define RDNA4_LEGACY_KILL_FILE "/private/tmp/rdna4m-off"
 #define RDNA4G_KILL_PRESENT    1
 #define RDNA4G_KILL_UNREADABLE 2
 static inline int rdna4g_kill_state(int statRc, int err) {
@@ -211,6 +213,7 @@ static inline const char *rdna4g_mesa_service_for_class(int cls) { return cls ==
 #define RDNA4G_INFO_SIZE        192u
 #define RDNA4G_INFO_FLAGS_OFF   8u            // rdna4n_info.flags
 #define RDNA4G_INFO_HUNG        1u
+#define RDNA4G_INFO_VIDEO      (1u << 7)
 #define RDNA4G_INFO_READY          (1u << 8)  // ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1
 #define RDNA4G_INFO_DISPLAY_ACTIVE (1u << 9)  // ABI 1.14: primary display pipe armed (isHeadless == NO)
 #define RDNA4G_INFO_KILL_SWITCH    (1u << 10) // ABI 1.14: kernel kill switch latched
@@ -229,6 +232,14 @@ static inline const char *rdna4g_mesa_service_for_class(int cls) { return cls ==
 #define RDNA4G_PROBE_NOTAPP   6
 #define RDNA4G_PROBE_NOTREADY 7
 #define RDNA4G_PROBE_KILLED   8
+static inline int rdna4g_video_opt_in(int cls, const char *optIn, const char *disabled) {
+    return cls == RDNA4G_CLASS_OTHER && optIn && strcmp(optIn, "1") == 0 &&
+           (!disabled || strcmp(disabled, "1") != 0);
+}
+static inline int rdna4g_video_sharing(int cls, const char *optIn, const char *disabled,
+                                      uint32_t abiMinor, uint32_t infoFlags) {
+    return rdna4g_video_opt_in(cls, optIn, disabled) && abiMinor >= 15 && (infoFlags & RDNA4G_INFO_VIDEO) != 0;
+}
 static inline int rdna4g_probe_retry(uint32_t openRc, int tries) { return openRc == RDNA4G_KR_EXCLUSIVE && tries < RDNA4G_PROBE_RETRIES; }
 // budgetFlags: rdna4n_info.reserved[3]. A root process is admitted by the kernel too, as root - without RDNA4M_ALLOW=1 that must stay declined, so the verdict
 // needs the kernel to say APP.

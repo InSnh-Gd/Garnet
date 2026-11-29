@@ -180,8 +180,6 @@ enum {
         RDNA4LOG("UNRECOGNIZED selector %s on " #cls, sel_getName(sel)); \
         [super doesNotRecognizeSelector:sel]; }
 #endif
-#define RDNA4_KILL_FILE          "/private/tmp/garnet-off"
-#define RDNA4_LEGACY_KILL_FILE   "/private/tmp/rdna4m-off"
 #define RDNA4_STARTS_FILE        "/private/tmp/garnet-starts"
 #define RDNA4_OK_FILE            "/private/tmp/garnet-ok"
 #define RDNA4_HEADLESS_NO        "/private/tmp/garnet-headless-no"

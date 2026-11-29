@@ -1,0 +1,28 @@
+#pragma once
+
+#include "garnet_vt_session.h"
+
+struct garnet_vt_h265_encoder {
+    VkVideoEncodeH265SessionParametersCreateInfoKHR info;
+    VkVideoEncodeH265SessionParametersAddInfoKHR add;
+    StdVideoH265VideoParameterSet vps;
+    StdVideoH265SequenceParameterSet sps;
+    StdVideoH265PictureParameterSet pps;
+    StdVideoH265ProfileTierLevel profile;
+    StdVideoH265DecPicBufMgr manager;
+};
+
+struct garnet_vt_h265_encode_state {
+    StdVideoEncodeH265ReferenceInfo reference;
+    uint8_t slot;
+    bool valid;
+};
+
+VkResult garnet_vt_h265_encode_parameters(struct garnet_vt_h265_encoder *encoder, VkExtent2D extent,
+                                          uint32_t depth, StdVideoH265LevelIdc level);
+VkResult garnet_vt_record_h265_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                     VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
+                                     const VkVideoPictureResourceInfoKHR *source, const VkVideoPictureResourceInfoKHR slots[2],
+                                     const struct garnet_vt_h265_encode_state *state, bool keyframe, int32_t qp,
+                                     const struct garnet_vt_rate_control *rate, VkQueryPool feedback,
+                                     struct garnet_vt_h265_encode_state *pending);

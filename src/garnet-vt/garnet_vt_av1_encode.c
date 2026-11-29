@@ -1,0 +1,75 @@
+#include "garnet_vt_av1_encode.h"
+
+VkResult garnet_vt_av1_encode_parameters(struct garnet_vt_av1_encoder *encoder, VkExtent2D extent,
+                                         uint32_t depth, StdVideoAV1Level level) {
+    *encoder = (struct garnet_vt_av1_encoder){0};
+    if (extent.width < 64 || extent.height < 64 || extent.width > 4096 || extent.height > 4096 ||
+        ((extent.width | extent.height) & 1u)) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    if ((depth != 8 && depth != 10) || (unsigned)level > STD_VIDEO_AV1_LEVEL_7_3)
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    encoder->color = (StdVideoAV1ColorConfig){ .BitDepth = depth, .subsampling_x = 1, .subsampling_y = 1 };
+    encoder->sequence = (StdVideoAV1SequenceHeader){ .flags.enable_order_hint = 1,
+        .seq_profile = STD_VIDEO_AV1_PROFILE_MAIN, .order_hint_bits_minus_1 = 7,
+        .frame_width_bits_minus_1 = 31u - __builtin_clz(extent.width - 1),
+        .frame_height_bits_minus_1 = 31u - __builtin_clz(extent.height - 1),
+        .max_frame_width_minus_1 = extent.width - 1, .max_frame_height_minus_1 = extent.height - 1,
+        .pColorConfig = &encoder->color };
+    encoder->operatingPoint.seq_level_idx = level;
+    encoder->info = (VkVideoEncodeAV1SessionParametersCreateInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        .pStdSequenceHeader = &encoder->sequence, .stdOperatingPointCount = 1, .pStdOperatingPoints = &encoder->operatingPoint };
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_record_av1_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                    VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
+                                    const VkVideoPictureResourceInfoKHR *source, const VkVideoPictureResourceInfoKHR slots[2],
+                                    const struct garnet_vt_av1_encode_state *state, bool keyframe, bool padded, uint32_t qindex,
+                                    const struct garnet_vt_rate_control *rate, VkQueryPool feedback,
+                                    struct garnet_vt_av1_encode_state *pending) {
+    if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    if (!source->imageViewBinding || !slots[0].imageViewBinding || !slots[1].imageViewBinding || state->slot > 1 ||
+        qindex > 255 || state == pending || !source->codedExtent.width || !source->codedExtent.height ||
+        source->codedExtent.width > 4096 || source->codedExtent.height > 4096) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const bool key = keyframe || !state->valid || state->reference.OrderHint == 255;
+    const uint8_t slot = state->valid ? state->slot ^ 1u : 0;
+    const uint8_t order = key ? 0 : state->reference.OrderHint + 1;
+    const StdVideoAV1FrameType type = key ? STD_VIDEO_AV1_FRAME_TYPE_KEY : STD_VIDEO_AV1_FRAME_TYPE_INTER;
+    const StdVideoEncodeAV1ReferenceInfo reconstructed = { .frame_type = type, .OrderHint = order };
+    const StdVideoEncodeAV1PictureInfo standard = { .flags = { .show_frame = 1, .error_resilient_mode = key,
+        .render_and_frame_size_different = padded, .is_filter_switchable = 1 },
+        .frame_type = type, .order_hint = order, .primary_ref_frame = key ? STD_VIDEO_AV1_PRIMARY_REF_NONE : 0,
+        .refresh_frame_flags = key ? 255 : 1, .render_width_minus_1 = source->codedExtent.width - 1,
+        .render_height_minus_1 = source->codedExtent.height - 1, .interpolation_filter = STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE,
+        .TxMode = STD_VIDEO_AV1_TX_MODE_SELECT };
+    const bool constantQ = !rate || rate->info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+    VkVideoEncodeAV1PictureInfoKHR codec = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR,
+        .predictionMode = key ? VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_INTRA_ONLY_KHR : VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_SINGLE_REFERENCE_KHR,
+        .rateControlGroup = key ? VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_INTRA_KHR : VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_PREDICTIVE_KHR,
+        .constantQIndex = constantQ ? qindex : 0, .pStdPictureInfo = &standard };
+    for (size_t index = 0; index < VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR; ++index) codec.referenceNameSlotIndices[index] = -1;
+    if (!key) codec.referenceNameSlotIndices[0] = state->slot;
+    const VkVideoEncodeAV1DpbSlotInfoKHR prior = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+        .pStdReferenceInfo = &state->reference };
+    const VkVideoEncodeAV1DpbSlotInfoKHR current = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+        .pStdReferenceInfo = &reconstructed };
+    const VkVideoReferenceSlotInfoKHR setup = { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+        .pNext = &current, .slotIndex = slot, .pPictureResource = &slots[slot] };
+    const VkVideoReferenceSlotInfoKHR references[] = {
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .pNext = &prior, .slotIndex = state->slot,
+          .pPictureResource = &slots[state->slot] },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .slotIndex = -1, .pPictureResource = &slots[slot] } };
+    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
+    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
+    const VkVideoBeginCodingInfoKHR begin = { .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+        .pNext = state->valid ? configuration : NULL, .referenceSlotCount = key ? 1 : 2, .pReferenceSlots = &references[key] };
+    const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
+        .pNext = configuration, .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR };
+    const VkVideoEncodeInfoKHR picture = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, .pNext = &codec,
+        .dstBuffer = output->buffer, .dstBufferRange = output->bytes, .srcPictureResource = *source,
+        .pSetupReferenceSlot = &setup, .referenceSlotCount = key ? 0 : 1, .pReferenceSlots = key ? NULL : references };
+    const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, state->valid ? NULL : &control, &picture, feedback);
+    if (result == VK_SUCCESS) *pending = (struct garnet_vt_av1_encode_state){ .reference = reconstructed, .slot = slot, .valid = true };
+    return result;
+}

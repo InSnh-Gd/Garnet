@@ -1,0 +1,622 @@
+#include "garnet_vt_session.h"
+
+#include <stdlib.h>
+
+#define DeviceProc(name) ((PFN_##name)device->getDeviceProcAddr(device->device, #name))
+
+static bool is_encode(VkVideoCodecOperationFlagsKHR operation) {
+    return (operation & (VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR | VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR |
+                         VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)) != 0;
+}
+
+static VkResult make_commands(const struct garnet_video_device *device, uint32_t family, VkCommandPool *pool, VkCommandBuffer *commands) {
+    const VkCommandPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family };
+    VkResult result = DeviceProc(vkCreateCommandPool)(device->device, &info, NULL, pool);
+    if (result == VK_SUCCESS) {
+        const VkCommandBufferAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = *pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+        result = DeviceProc(vkAllocateCommandBuffers)(device->device, &allocation, commands);
+    }
+    return result;
+}
+
+void garnet_vt_destroy_commands(const struct garnet_video_device *device, struct garnet_vt_commands *commands) {
+    if (commands->timeline) DeviceProc(vkDestroySemaphore)(device->device, commands->timeline, NULL);
+    if (commands->transferPool) DeviceProc(vkDestroyCommandPool)(device->device, commands->transferPool, NULL);
+    if (commands->videoPool) DeviceProc(vkDestroyCommandPool)(device->device, commands->videoPool, NULL);
+    *commands = (struct garnet_vt_commands){0};
+}
+
+VkResult garnet_vt_create_commands(const struct garnet_video_device *device, struct garnet_vt_commands *commands) {
+    *commands = (struct garnet_vt_commands){0};
+    if (!DeviceProc(vkCreateCommandPool) || !DeviceProc(vkDestroyCommandPool) || !DeviceProc(vkAllocateCommandBuffers) ||
+        !DeviceProc(vkResetCommandPool) || !DeviceProc(vkBeginCommandBuffer) || !DeviceProc(vkEndCommandBuffer) ||
+        !DeviceProc(vkCreateSemaphore) || !DeviceProc(vkDestroySemaphore)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkResult result = make_commands(device, device->videoFamily, &commands->videoPool, &commands->video);
+    if (result == VK_SUCCESS && device->graphicsQueue)
+        result = make_commands(device, device->graphicsFamily, &commands->transferPool, &commands->transfer);
+    const VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+    const VkSemaphoreCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
+    if (result == VK_SUCCESS) result = DeviceProc(vkCreateSemaphore)(device->device, &info, NULL, &commands->timeline);
+    if (result == VK_SUCCESS) commands->nextSignal = 1;
+    else garnet_vt_destroy_commands(device, commands);
+    return result;
+}
+
+VkResult garnet_vt_begin_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
+    VkResult result = DeviceProc(vkResetCommandPool)(device->device, commands->videoPool, 0);
+    if (result == VK_SUCCESS && commands->transferPool)
+        result = DeviceProc(vkResetCommandPool)(device->device, commands->transferPool, 0);
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    if (result == VK_SUCCESS) result = DeviceProc(vkBeginCommandBuffer)(commands->video, &begin);
+    if (result == VK_SUCCESS && commands->transfer) result = DeviceProc(vkBeginCommandBuffer)(commands->transfer, &begin);
+    return result;
+}
+
+VkResult garnet_vt_end_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
+    VkResult result = commands->transfer ? DeviceProc(vkEndCommandBuffer)(commands->transfer) : VK_SUCCESS;
+    if (result == VK_SUCCESS) result = DeviceProc(vkEndCommandBuffer)(commands->video);
+    return result;
+}
+
+VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t fourcc, VkQueueFlagBits direction,
+                               VkVideoChromaSubsamplingFlagsKHR chroma, uint32_t bitDepth,
+                               StdVideoH264ProfileIdc avcProfile, bool protectedContent) {
+    *profile = (struct garnet_vt_profile){0};
+    if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR && direction != VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    if (protectedContent || chroma != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR || (bitDepth != 8 && bitDepth != 10))
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+
+    const bool encode = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+    VkVideoCodecOperationFlagBitsKHR operation;
+    switch (fourcc) {
+    case 'avc1':
+        if (bitDepth != 8 || (avcProfile != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
+                              avcProfile != STD_VIDEO_H264_PROFILE_IDC_MAIN && avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH))
+            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        if (encode) {
+            operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+            profile->codec.encodeH264 = (VkVideoEncodeH264ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, .stdProfileIdc = avcProfile };
+        } else {
+            operation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+            profile->codec.decodeH264 = (VkVideoDecodeH264ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR, .stdProfileIdc = avcProfile,
+                .pictureLayout = VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR };
+        }
+        break;
+    case 'hvc1': {
+        const StdVideoH265ProfileIdc hevcProfile = bitDepth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10;
+        if (encode) {
+            operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+            profile->codec.encodeH265 = (VkVideoEncodeH265ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, .stdProfileIdc = hevcProfile };
+        } else {
+            operation = VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+            profile->codec.decodeH265 = (VkVideoDecodeH265ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR, .stdProfileIdc = hevcProfile };
+        }
+        break;
+    }
+    case 'av01':
+        if (encode) {
+            operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+            profile->codec.encodeAV1 = (VkVideoEncodeAV1ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+        } else {
+            operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+            profile->codec.decodeAV1 = (VkVideoDecodeAV1ProfileInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+        }
+        break;
+    case 'vp09':
+        if (encode) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+        operation = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+        profile->codec.decodeVP9 = (VkVideoDecodeVP9ProfileInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
+            .stdProfile = bitDepth == 8 ? STD_VIDEO_VP9_PROFILE_0 : STD_VIDEO_VP9_PROFILE_2 };
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+
+    const VkVideoComponentBitDepthFlagsKHR depth = bitDepth == 8 ? VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR :
+                                                                 VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+    profile->info = (VkVideoProfileInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, .pNext = &profile->codec,
+        .videoCodecOperation = operation, .chromaSubsampling = chroma, .lumaBitDepth = depth, .chromaBitDepth = depth };
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
+                                    const VkVideoEncodeCapabilitiesKHR *capabilities) {
+    *control = (struct garnet_vt_rate_control){0};
+    const uint64_t average = request->averageBitrate;
+    const uint64_t peak = request->maximumBitrate ? request->maximumBitrate : average;
+    const uint32_t fpsNumerator = request->frameRate.numerator, fpsDenominator = request->frameRate.denominator;
+    if (peak && (!average || !fpsNumerator || !fpsDenominator || average > peak || peak > capabilities->maxBitrate ||
+                 !capabilities->maxRateControlLayers)) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkVideoEncodeRateControlModeFlagBitsKHR mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+    if (peak) mode = peak == average ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR :
+                                      VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+    if (!(capabilities->rateControlModes & mode)) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    uint64_t bufferMs = 0;
+    if (peak) {
+        bufferMs = request->peakWindowMs ? request->peakWindowMs : 1000;
+        if (request->lowLatency || request->realTime) {
+            const uint64_t frameMs = (1000ull * fpsDenominator + fpsNumerator - 1) / fpsNumerator;
+            if (!request->peakWindowMs || frameMs < bufferMs) bufferMs = frameMs;
+        }
+        if (bufferMs > UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+        control->layer = (VkVideoEncodeRateControlLayerInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
+            .averageBitrate = average, .maxBitrate = peak, .frameRateNumerator = fpsNumerator,
+            .frameRateDenominator = fpsDenominator };
+    }
+    control->info = (VkVideoEncodeRateControlInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = mode, .layerCount = peak != 0, .pLayers = peak ? &control->layer : NULL,
+        .virtualBufferSizeInMs = (uint32_t)bufferMs, .initialVirtualBufferSizeInMs = (uint32_t)bufferMs };
+    return VK_SUCCESS;
+}
+
+void garnet_vt_destroy_session(const struct garnet_video_device *device, struct garnet_vt_session *session) {
+    if (!session->handle) return;
+    if (session->parameters) DeviceProc(vkDestroyVideoSessionParametersKHR)(device->device, session->parameters, NULL);
+    DeviceProc(vkDestroyVideoSessionKHR)(device->device, session->handle, NULL);
+    PFN_vkFreeMemory freeMemory = DeviceProc(vkFreeMemory);
+    for (uint32_t index = 0; index < session->bindingCount; ++index)
+        freeMemory(device->device, session->bindings[index].memory, NULL);
+    free(session->bindings);
+    *session = (struct garnet_vt_session){0};
+}
+
+static VkResult check_video_format(const struct garnet_video_device *device, const VkVideoProfileInfoKHR *profile,
+                                  VkImageUsageFlagBits usage, VkFormat format) {
+    if (format == VK_FORMAT_UNDEFINED) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR query = (PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR)
+        device->getInstanceProcAddr(device->instance, "vkGetPhysicalDeviceVideoFormatPropertiesKHR");
+    if (!query) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkVideoProfileListInfoKHR profiles = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
+        .profileCount = 1, .pProfiles = profile };
+    const VkPhysicalDeviceVideoFormatInfoKHR info = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR,
+        .pNext = &profiles, .imageUsage = usage };
+    uint32_t count = 0;
+    VkResult result = query(device->physicalDevice, &info, &count, NULL);
+    if (result != VK_SUCCESS) return result;
+    if (!count) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkVideoFormatPropertiesKHR *formats = calloc(count, sizeof(*formats));
+    if (!formats) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t index = 0; index < count; ++index)
+        formats[index].sType = VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR;
+    result = query(device->physicalDevice, &info, &count, formats);
+    if (result == VK_SUCCESS) {
+        result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+        for (uint32_t index = 0; index < count; ++index) {
+            if (formats[index].format != format) continue;
+            result = VK_SUCCESS;
+            break;
+        }
+    }
+    free(formats);
+    return result;
+}
+
+VkResult garnet_vt_create_session(const struct garnet_video_device *device, const VkVideoSessionCreateInfoKHR *info,
+                                 const void *codecParameters, struct garnet_vt_session *session) {
+    *session = (struct garnet_vt_session){0};
+    if (!device->device || !device->getDeviceProcAddr || !device->getInstanceProcAddr || !info ||
+        !info->pVideoProfile || info->queueFamilyIndex != device->videoFamily)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (info->flags & VK_VIDEO_SESSION_CREATE_PROTECTED_CONTENT_BIT_KHR) return VK_ERROR_FEATURE_NOT_PRESENT;
+    PFN_vkCreateVideoSessionKHR create = DeviceProc(vkCreateVideoSessionKHR);
+    PFN_vkGetVideoSessionMemoryRequirementsKHR requirements = DeviceProc(vkGetVideoSessionMemoryRequirementsKHR);
+    PFN_vkBindVideoSessionMemoryKHR bind = DeviceProc(vkBindVideoSessionMemoryKHR);
+    PFN_vkAllocateMemory allocate = DeviceProc(vkAllocateMemory);
+    if (!create || !requirements || !bind || !allocate || !DeviceProc(vkFreeMemory) || !DeviceProc(vkDestroyVideoSessionKHR))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkVideoSessionCreateInfoKHR sessionInfo = *info;
+    VkVideoProfileInfoKHR rgbProfile;
+    VkVideoEncodeProfileRgbConversionInfoVALVE rgbProfileInfo = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_PROFILE_RGB_CONVERSION_INFO_VALVE, .performEncodeRgbConversion = VK_TRUE,
+    };
+    VkVideoCapabilitiesKHR videoCapabilities = { .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR };
+    VkVideoDecodeCapabilitiesKHR decodeCapabilities = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR };
+    VkVideoEncodeCapabilitiesKHR encodeCapabilities = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR };
+    VkVideoEncodeRgbConversionCapabilitiesVALVE rgbCapabilities = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RGB_CONVERSION_CAPABILITIES_VALVE,
+    };
+    VkVideoEncodeH264CapabilitiesKHR h264 = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
+    VkVideoEncodeH265CapabilitiesKHR h265 = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
+    VkVideoEncodeAV1CapabilitiesKHR av1 = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR };
+    VkVideoDecodeH264CapabilitiesKHR decodeH264 = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR };
+    VkVideoDecodeH265CapabilitiesKHR decodeH265 = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR };
+    VkVideoDecodeAV1CapabilitiesKHR decodeAv1 = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR };
+    VkVideoDecodeVP9CapabilitiesKHR decodeVp9 = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR };
+    VkStructureType parametersType = VK_STRUCTURE_TYPE_MAX_ENUM;
+    switch (info->pVideoProfile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        decodeCapabilities.pNext = &decodeH264;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        decodeCapabilities.pNext = &decodeH265;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        decodeCapabilities.pNext = &decodeAv1;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR: decodeCapabilities.pNext = &decodeVp9; break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        encodeCapabilities.pNext = &h264;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        encodeCapabilities.pNext = &h265;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        encodeCapabilities.pNext = &av1;
+        parametersType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR;
+        break;
+    default: return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+    PFN_vkCreateVideoSessionParametersKHR createParameters = NULL;
+    if (codecParameters) {
+        if (parametersType == VK_STRUCTURE_TYPE_MAX_ENUM || ((const VkBaseInStructure *)codecParameters)->sType != parametersType)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        createParameters = DeviceProc(vkCreateVideoSessionParametersKHR);
+        if (!createParameters || !DeviceProc(vkDestroyVideoSessionParametersKHR)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    videoCapabilities.pNext = encodeCapabilities.pNext ? (void *)&encodeCapabilities : (void *)&decodeCapabilities;
+    const VkVideoEncodeProfileRgbConversionInfoVALVE *rgbProfileRequested = NULL;
+    for (const VkBaseInStructure *next = info->pVideoProfile->pNext; next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_PROFILE_RGB_CONVERSION_INFO_VALVE) {
+            rgbProfileRequested = (const void *)next;
+            break;
+        }
+    }
+    const VkVideoEncodeSessionRgbConversionCreateInfoVALVE *conversion = NULL;
+    for (const VkBaseInStructure *next = info->pNext; next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE_INFO_VALVE) {
+            conversion = (const void *)next;
+            break;
+        }
+    }
+    if (rgbProfileRequested || conversion) {
+        if (!device->encodeRgb || !encodeCapabilities.pNext)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (rgbProfileRequested && (bool)rgbProfileRequested->performEncodeRgbConversion != (conversion != NULL))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (conversion) {
+        switch (info->pictureFormat) {
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            break;
+        default:
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (!rgbProfileRequested) {
+            rgbProfile = *info->pVideoProfile;
+            rgbProfileInfo.pNext = rgbProfile.pNext;
+            rgbProfile.pNext = &rgbProfileInfo;
+            sessionInfo.pVideoProfile = &rgbProfile;
+        }
+        videoCapabilities.pNext = &rgbCapabilities;
+        rgbCapabilities.pNext = &encodeCapabilities;
+    }
+
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)
+        device->getInstanceProcAddr(device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    if (!query) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkResult supported = query(device->physicalDevice, sessionInfo.pVideoProfile, &videoCapabilities);
+    if (supported != VK_SUCCESS) return supported;
+    if (!videoCapabilities.minBitstreamBufferOffsetAlignment || !videoCapabilities.minBitstreamBufferSizeAlignment)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkExtent2D extent = info->maxCodedExtent;
+    if (extent.width < videoCapabilities.minCodedExtent.width || extent.height < videoCapabilities.minCodedExtent.height ||
+        extent.width > videoCapabilities.maxCodedExtent.width || extent.height > videoCapabilities.maxCodedExtent.height)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    if ((info->maxDpbSlots == 0) != (info->maxActiveReferencePictures == 0) ||
+        info->maxDpbSlots > videoCapabilities.maxDpbSlots || info->maxActiveReferencePictures > info->maxDpbSlots ||
+        info->maxActiveReferencePictures > videoCapabilities.maxActiveReferencePictures) return VK_ERROR_FEATURE_NOT_PRESENT;
+    sessionInfo.pStdHeaderVersion = &videoCapabilities.stdHeaderVersion;
+    if (conversion) {
+        const uint32_t requested[] = {conversion->rgbModel, conversion->rgbRange, conversion->xChromaOffset,
+                                      conversion->yChromaOffset};
+        const uint32_t offered[] = {rgbCapabilities.rgbModels, rgbCapabilities.rgbRanges,
+                                    rgbCapabilities.xChromaOffsets, rgbCapabilities.yChromaOffsets};
+        for (size_t field = 0; field < sizeof(requested) / sizeof(requested[0]); ++field) {
+            const uint32_t bits = requested[field];
+            if (!(bits & offered[field]) || (bits & (bits - 1))) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    const bool encode = encodeCapabilities.pNext != NULL;
+    VkResult result = check_video_format(device, sessionInfo.pVideoProfile,
+        encode ? VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR : VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR, info->pictureFormat);
+    if (result != VK_SUCCESS) return result;
+    if (info->maxDpbSlots) {
+        result = check_video_format(device, sessionInfo.pVideoProfile,
+            encode ? VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR : VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR,
+            info->referencePictureFormat);
+        if (result != VK_SUCCESS) return result;
+    }
+
+    VkVideoSessionKHR handle = VK_NULL_HANDLE;
+    const VkDevice logical = device->device;
+    result = create(logical, &sessionInfo, NULL, &handle);
+    if (result != VK_SUCCESS) return result;
+    session->handle = handle;
+    session->operation = info->pVideoProfile->videoCodecOperation;
+    session->bitstreamOffsetAlignment = videoCapabilities.minBitstreamBufferOffsetAlignment;
+    session->bitstreamSizeAlignment = videoCapabilities.minBitstreamBufferSizeAlignment;
+
+    VkVideoSessionMemoryRequirementsKHR *memory = NULL;
+    uint32_t count = 0;
+    result = requirements(logical, handle, &count, NULL);
+    if (result != VK_SUCCESS) goto done;
+    if (!count) goto parameters;
+    memory = calloc(count, sizeof(*memory));
+    session->bindings = calloc(count, sizeof(*session->bindings));
+    if (!memory || !session->bindings) {
+        result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        goto done;
+    }
+    for (uint32_t index = 0; index < count; ++index)
+        memory[index].sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR;
+    result = requirements(logical, handle, &count, memory);
+    if (result != VK_SUCCESS) goto done;
+    for (uint32_t index = 0; index < count; ++index) {
+        const VkMemoryRequirements *need = &memory[index].memoryRequirements;
+        if (!need->memoryTypeBits || !need->size) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto done;
+        }
+        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = need->size, .memoryTypeIndex = (uint32_t)__builtin_ctz(need->memoryTypeBits) };
+        VkBindVideoSessionMemoryInfoKHR *binding = &session->bindings[index];
+        *binding = (VkBindVideoSessionMemoryInfoKHR){ .sType = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
+            .memoryBindIndex = memory[index].memoryBindIndex, .memorySize = need->size };
+        result = allocate(logical, &allocation, NULL, &binding->memory);
+        if (result != VK_SUCCESS) goto done;
+        ++session->bindingCount;
+    }
+    if (count) {
+        result = bind(logical, handle, count, session->bindings);
+        if (result != VK_SUCCESS) goto done;
+    }
+
+parameters:
+    if (createParameters) {
+        const VkVideoSessionParametersCreateInfoKHR parametersInfo = {
+            .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, .pNext = codecParameters,
+            .videoSession = handle,
+        };
+        result = createParameters(logical, &parametersInfo, NULL, &session->parameters);
+    }
+
+done:
+    free(memory);
+    if (result != VK_SUCCESS) garnet_vt_destroy_session(device, session);
+    return result;
+}
+
+static bool has_codec_picture(const VkBaseInStructure *chain, VkVideoCodecOperationFlagBitsKHR operation) {
+    for (const VkBaseInStructure *node = chain; node; node = node->pNext) {
+        switch (node->sType) {
+        case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR: {
+            const VkVideoDecodeH264PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR && info->pStdPictureInfo &&
+                   info->sliceCount && info->pSliceOffsets;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PICTURE_INFO_KHR: {
+            const VkVideoDecodeH265PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR && info->pStdPictureInfo &&
+                   info->sliceSegmentCount && info->pSliceSegmentOffsets;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR: {
+            const VkVideoDecodeAV1PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR && info->pStdPictureInfo &&
+                   info->tileCount && info->pTileOffsets && info->pTileSizes;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PICTURE_INFO_KHR: {
+            const VkVideoDecodeVP9PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR && info->pStdPictureInfo;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR: {
+            const VkVideoEncodeH264PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR && info->pStdPictureInfo &&
+                   info->naluSliceEntryCount && info->pNaluSliceEntries;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR: {
+            const VkVideoEncodeH265PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR && info->pStdPictureInfo &&
+                   info->naluSliceSegmentEntryCount && info->pNaluSliceSegmentEntries;
+        }
+        case VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR: {
+            const VkVideoEncodeAV1PictureInfoKHR *info = (const void *)node;
+            return operation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR && info->pStdPictureInfo;
+        }
+        default: break;
+        }
+    }
+    return false;
+}
+
+void garnet_vt_destroy_bitstream(const struct garnet_video_device *device, struct garnet_vt_bitstream *bitstream) {
+    if (bitstream->mapping) DeviceProc(vkUnmapMemory)(device->device, bitstream->memory);
+    if (bitstream->buffer) DeviceProc(vkDestroyBuffer)(device->device, bitstream->buffer, NULL);
+    if (bitstream->memory) DeviceProc(vkFreeMemory)(device->device, bitstream->memory, NULL);
+    *bitstream = (struct garnet_vt_bitstream){0};
+}
+
+VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                    const VkVideoProfileInfoKHR *profile, size_t bytes, struct garnet_vt_bitstream *bitstream) {
+    *bitstream = (struct garnet_vt_bitstream){0};
+    const VkDeviceSize alignment = session->bitstreamSizeAlignment;
+    if (!session->handle || !profile || profile->videoCodecOperation != session->operation || !bytes ||
+        bytes > UINT32_MAX || !alignment || alignment > UINT32_MAX) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const VkDeviceSize size = (((VkDeviceSize)bytes + alignment - 1) / alignment) * alignment;
+    if (size > UINT32_MAX) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    PFN_vkCreateBuffer create = DeviceProc(vkCreateBuffer);
+    PFN_vkGetBufferMemoryRequirements2 requirements = DeviceProc(vkGetBufferMemoryRequirements2);
+    PFN_vkAllocateMemory allocate = DeviceProc(vkAllocateMemory);
+    PFN_vkBindBufferMemory bind = DeviceProc(vkBindBufferMemory);
+    PFN_vkMapMemory map = DeviceProc(vkMapMemory);
+    PFN_vkGetPhysicalDeviceMemoryProperties getTypes = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        device->getInstanceProcAddr(device->instance, "vkGetPhysicalDeviceMemoryProperties");
+    if (!create || !requirements || !allocate || !bind || !map || !getTypes || !DeviceProc(vkDestroyBuffer) ||
+        !DeviceProc(vkUnmapMemory) || !DeviceProc(vkFreeMemory)) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    const VkVideoProfileListInfoKHR profiles = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
+        .profileCount = 1, .pProfiles = profile };
+    const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &profiles, .size = size,
+        .usage = is_encode(session->operation) ? VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR : VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR };
+    VkResult result = create(device->device, &info, NULL, &bitstream->buffer);
+    if (result != VK_SUCCESS) return result;
+    const VkBufferMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .buffer = bitstream->buffer };
+    VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
+    requirements(device->device, &query, &req);
+    VkPhysicalDeviceMemoryProperties types;
+    getTypes(device->physicalDevice, &types);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    while (type < types.memoryTypeCount && (!(req.memoryRequirements.memoryTypeBits & (1u << type)) ||
+           (types.memoryTypes[type].propertyFlags & host) != host)) ++type;
+    if (type == types.memoryTypeCount || req.memoryRequirements.size < size) {
+        result = VK_ERROR_FEATURE_NOT_PRESENT;
+    } else {
+        const VkMemoryDedicatedAllocateInfo target = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .buffer = bitstream->buffer };
+        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = dedicated.requiresDedicatedAllocation ? &target : NULL,
+            .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = type };
+        result = allocate(device->device, &allocation, NULL, &bitstream->memory);
+        if (result == VK_SUCCESS) result = bind(device->device, bitstream->buffer, bitstream->memory, 0);
+        if (result == VK_SUCCESS) result = map(device->device, bitstream->memory, 0, size, 0, &bitstream->mapping);
+    }
+    if (result == VK_SUCCESS) bitstream->bytes = size;
+    else garnet_vt_destroy_bitstream(device, bitstream);
+    return result;
+}
+
+VkResult garnet_vt_create_encode_feedback(const struct garnet_video_device *device,
+                                          const VkVideoProfileInfoKHR *profile, VkQueryPool *pool) {
+    *pool = VK_NULL_HANDLE;
+    if (!is_encode(profile->videoCodecOperation)) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    PFN_vkCreateQueryPool create = DeviceProc(vkCreateQueryPool);
+    PFN_vkResetQueryPool reset = DeviceProc(vkResetQueryPool);
+    if (!create || !reset) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkQueryPoolVideoEncodeFeedbackCreateInfoKHR feedback = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR, .pNext = profile,
+        .encodeFeedbackFlags = VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR |
+                               VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR,
+    };
+    const VkQueryPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .pNext = &feedback,
+        .queryType = VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR, .queryCount = 1 };
+    const VkResult result = create(device->device, &info, NULL, pool);
+    if (result == VK_SUCCESS) reset(device->device, *pool, 0, 1);
+    return result;
+}
+
+VkResult garnet_vt_read_encode_feedback(const struct garnet_video_device *device, VkQueryPool pool,
+                                        const VkVideoEncodeInfoKHR *encode, const struct garnet_vt_bitstream *bitstream,
+                                        const uint8_t **payload, size_t *bytes) {
+    *payload = NULL;
+    *bytes = 0;
+    if (!pool || !bitstream->mapping || encode->dstBuffer != bitstream->buffer || bitstream->bytes > SIZE_MAX ||
+        encode->dstBufferOffset > bitstream->bytes || encode->dstBufferRange > bitstream->bytes - encode->dstBufferOffset)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    PFN_vkGetQueryPoolResults read = DeviceProc(vkGetQueryPoolResults);
+    if (!read) return VK_ERROR_FEATURE_NOT_PRESENT;
+    uint32_t values[3] = {0};
+    const VkResult result = read(device->device, pool, 0, 1, sizeof(values), values, sizeof(values), VK_QUERY_RESULT_WITH_STATUS_BIT_KHR);
+    if (result != VK_SUCCESS) return result;
+    if (values[2] == VK_QUERY_RESULT_STATUS_NOT_READY_KHR) return VK_NOT_READY;
+    if (values[2] != VK_QUERY_RESULT_STATUS_COMPLETE_KHR) return VK_ERROR_UNKNOWN;
+    const VkDeviceSize offset = values[0], length = values[1];
+    if (!length || offset > encode->dstBufferRange || length > encode->dstBufferRange - offset)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    *payload = (const uint8_t *)bitstream->mapping + encode->dstBufferOffset + offset;
+    *bytes = (size_t)length;
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_record_picture(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                 VkCommandBuffer commands, const VkVideoBeginCodingInfoKHR *begin,
+                                 const VkVideoCodingControlInfoKHR *control, const void *picture, VkQueryPool feedback) {
+    if (!session->handle || !commands || !begin || !picture) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!session->parameters && session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    const bool encode = is_encode(session->operation);
+    const VkBaseInStructure *frame = picture;
+    const VkStructureType pictureType = encode ? VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR : VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR;
+    if (frame->sType != pictureType) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    if (!has_codec_picture(frame->pNext, session->operation)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (encode != (feedback != VK_NULL_HANDLE)) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkBuffer bitstream;
+    VkDeviceSize offset, range;
+    if (encode) {
+        const VkVideoEncodeInfoKHR *info = picture;
+        bitstream = info->dstBuffer;
+        offset = info->dstBufferOffset;
+        range = info->dstBufferRange;
+    } else {
+        const VkVideoDecodeInfoKHR *info = picture;
+        bitstream = info->srcBuffer;
+        offset = info->srcBufferOffset;
+        range = info->srcBufferRange;
+    }
+    if (!bitstream || !range || range == VK_WHOLE_SIZE || range > UINT64_MAX - offset ||
+        offset % session->bitstreamOffsetAlignment || range % session->bitstreamSizeAlignment)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    PFN_vkCmdBeginVideoCodingKHR start = DeviceProc(vkCmdBeginVideoCodingKHR);
+    PFN_vkCmdEndVideoCodingKHR end = DeviceProc(vkCmdEndVideoCodingKHR);
+    PFN_vkCmdControlVideoCodingKHR configure = control ? DeviceProc(vkCmdControlVideoCodingKHR) : NULL;
+    PFN_vkCmdEncodeVideoKHR encodeFrame = encode ? DeviceProc(vkCmdEncodeVideoKHR) : NULL;
+    PFN_vkCmdDecodeVideoKHR decodeFrame = encode ? NULL : DeviceProc(vkCmdDecodeVideoKHR);
+    PFN_vkCmdBeginQuery beginQuery = encode ? DeviceProc(vkCmdBeginQuery) : NULL;
+    PFN_vkCmdEndQuery endQuery = encode ? DeviceProc(vkCmdEndQuery) : NULL;
+    PFN_vkCmdPipelineBarrier2 barrier = encode ? DeviceProc(vkCmdPipelineBarrier2) : NULL;
+    if (!start || !end || (control && !configure) || (encode ? (!encodeFrame || !beginQuery || !endQuery || !barrier) : !decodeFrame))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkVideoBeginCodingInfoKHR coding = *begin;
+    coding.videoSession = session->handle;
+    coding.videoSessionParameters = session->parameters;
+    const VkVideoEndCodingInfoKHR finish = { .sType = VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
+    start(commands, &coding);
+    if (configure) configure(commands, control);
+    if (encode) {
+        beginQuery(commands, feedback, 0, 0);
+        encodeFrame(commands, picture);
+        endQuery(commands, feedback, 0);
+    } else {
+        decodeFrame(commands, picture);
+    }
+    end(commands, &finish);
+    if (encode) {
+        const VkBufferMemoryBarrier2 hostRead = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, .srcAccessMask = VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = bitstream, .offset = offset, .size = range };
+        const VkDependencyInfo dependency = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &hostRead };
+        barrier(commands, &dependency);
+    }
+    return VK_SUCCESS;
+}
