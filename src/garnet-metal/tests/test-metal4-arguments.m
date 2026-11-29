@@ -209,6 +209,33 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
             [queue commit:commands count:1];
             [queue signalEvent:event value:6];
             assert([event waitUntilSignaledValue:6 timeoutMS:5000]);
+            const MTLIndirectAccelerationStructureMotionInstanceDescriptor instance = {
+                .mask = 0xff, .accelerationStructureID = acceleration.gpuResourceID,
+                .motionTransformsCount = 2, .motionEndTime = 1,
+            };
+            const float transforms[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                                        1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0};
+            id<MTLBuffer> instances = [device newBufferWithBytes:&instance length:sizeof(instance) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> matrices = [device newBufferWithBytes:transforms length:sizeof(transforms) options:MTLResourceStorageModeShared];
+            assert(instances && matrices);
+            MTL4InstanceAccelerationStructureDescriptor *top = [MTL4InstanceAccelerationStructureDescriptor new];
+            top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion;
+            top.instanceCount = 1;
+            top.motionTransformCount = 2;
+            top.instanceDescriptorBuffer = (MTL4BufferRange){instances.gpuAddress, instances.length};
+            top.motionTransformBuffer = (MTL4BufferRange){matrices.gpuAddress, matrices.length};
+            sizes = [device accelerationStructureSizesWithDescriptor:top];
+            id<MTLAccelerationStructure> topLevel = [device newAccelerationStructureWithDescriptor:top];
+            scratch = [device newBufferWithLength:sizes.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+            assert(topLevel && scratch);
+            [commands[0] beginCommandBufferWithAllocator:allocator];
+            encoder = [commands[0] computeCommandEncoder];
+            [encoder buildAccelerationStructure:topLevel descriptor:top scratchBuffer:(MTL4BufferRange){scratch.gpuAddress, scratch.length}];
+            [encoder endEncoding];
+            [commands[0] endCommandBuffer];
+            [queue commit:commands count:1];
+            [queue signalEvent:event value:7];
+            assert([event waitUntilSignaledValue:7 timeoutMS:5000]);
         }
     }
     dispatch_semaphore_t compiled = dispatch_semaphore_create(0);

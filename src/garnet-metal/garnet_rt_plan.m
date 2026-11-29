@@ -82,15 +82,36 @@ static NSArray<MTLMotionKeyframeData *> *rdna4_mtl4_motion_keys(id device, MTL4B
 }
 
 API_AVAILABLE(macos(26.0))
-static MTLIndirectInstanceAccelerationStructureDescriptor *rdna4_mtl4_instance_descriptor(
+static MTLAccelerationStructureDescriptor *rdna4_mtl4_instance_descriptor(
     id<MTLDevice> device, MTL4AccelerationStructureDescriptor *input, BOOL requireBuffers) {
     MTLIndirectInstanceAccelerationStructureDescriptor *output = [MTLIndirectInstanceAccelerationStructureDescriptor new];
     output.usage = input.usage;
     output.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
     if ([input isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class]) {
         MTL4InstanceAccelerationStructureDescriptor *source = (MTL4InstanceAccelerationStructureDescriptor *)input;
-        if (source.instanceDescriptorType != output.instanceDescriptorType ||
-            source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor || source.instanceCount > UINT32_MAX) return nil;
+        if (source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor || source.instanceCount > UINT32_MAX) return nil;
+        if (source.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion) {
+            if (!rdna4_rt_motion_enabled() || source.motionTransformCount > UINT32_MAX || source.instanceDescriptorStride > UINT32_MAX)
+                return nil;
+            NSUInteger stride;
+            switch (source.motionTransformType) {
+            case MTLTransformTypePackedFloat4x3: stride = RDNA4RT_TRANSFORM_SIZE; break;
+            case MTLTransformTypeComponent: stride = RDNA4RT_MTL_COMPONENT_TRANSFORM_SIZE; break;
+            default: return nil;
+            }
+            if (source.motionTransformStride && source.motionTransformStride != stride) return nil;
+            MTLInstanceAccelerationStructureDescriptor *motion = [MTLInstanceAccelerationStructureDescriptor new];
+            motion.usage = source.usage;
+            motion.instanceDescriptorType = source.instanceDescriptorType;
+            motion.instanceDescriptorStride = source.instanceDescriptorStride;
+            motion.instanceCount = source.instanceCount;
+            motion.motionTransformCount = source.motionTransformCount;
+            motion.motionTransformType = source.motionTransformType;
+            RDNA4_MTL4_AS_RANGE(source, motion, instanceDescriptorBuffer);
+            RDNA4_MTL4_AS_RANGE(source, motion, motionTransformBuffer);
+            return motion;
+        }
+        if (source.instanceDescriptorType != output.instanceDescriptorType) return nil;
         RDNA4_MTL4_AS_RANGE(source, output, instanceDescriptorBuffer);
         output.instanceDescriptorStride = source.instanceDescriptorStride;
         output.maxInstanceCount = source.instanceCount;
