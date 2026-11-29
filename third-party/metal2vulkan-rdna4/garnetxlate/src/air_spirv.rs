@@ -236,7 +236,10 @@ pub(crate) fn translate_text_with_rt_options(
     native_int64: bool,
     raster_sample_count: Option<u32>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let (san_entry, datalayout) = sanitize_ll_text_with_datalayout(ll_text);
+    let (mut san_entry, datalayout) = sanitize_ll_text_with_datalayout(ll_text);
+    if san_entry.contains("!\"air.tensor\"") {
+        san_entry = metal2vulkan::tensor_access::lower_tensor_accesses(&san_entry)?;
+    }
     let stage = detect_stage_text(&san_entry)?;
     let san_ll = match deps {
         None => san_entry,
