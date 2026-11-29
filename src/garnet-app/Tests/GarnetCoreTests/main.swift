@@ -2321,6 +2321,12 @@ struct GarnetCoreTestsRunner {
         check("collectStatus reports a parked watchdog from live NVRAM",
               DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .parked)
 
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.accel"
+        mock.garnetDriverIoreg = ""
+        check("collectStatus reports parked when AuxKC loaded kexts but GarnetDriver did not attach",
+              DiagnosticsManager.collectStatus(env: env).bootWatchdog.state == .parked
+              && DiagnosticsManager.collectStatus(env: env).bootWatchdog.failCount == 2)
+
         mock.nvramWatchdogValue = "1"
         mock.kmutilLoaded = "org.garnet.driver\norg.garnet.accel"
         mock.garnetDriverIoreg = "\"Garnet,Watchdog\" = \"armed\"\n\"Garnet,WatchdogFailCount\" = 1"

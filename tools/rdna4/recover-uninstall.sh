@@ -58,10 +58,18 @@ clear_key() {
     return 1
 }
 
-driver_loaded() {
-    local loaded
+driver_attached() {
+    # AuxKC loads kext binaries to run probe() even on garnet=0 or watchdog-parked boots;
+    # only an attached GarnetDriver or GarnetAccelerator IORegistry instance means live GPU state.
+    local loaded ioreg_out
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
-    printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)'
+    printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.(driver|accel)([[:space:]]|$)' || return 1
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 1 2>/dev/null || true)
+    if [ -n "$ioreg_out" ]; then
+        return 0
+    fi
+    ioreg_out=$("$IOREG_BIN" -rc GarnetAccelerator -d 1 2>/dev/null || true)
+    [ -n "$ioreg_out" ]
 }
 
 healthy_accelerated_desktop() {
@@ -91,10 +99,8 @@ run_uninstall_phase() {
     clear_key "$STATUS_KEY" || true
     log_line "Recovery ESP status: ${esp_status:-<none>}"
 
-    local loaded
-    loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
-    if printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.(driver|accel)([[:space:]]|$)'; then
-        log_line "REFUSED: Garnet kexts are actively loaded; cannot uninstall live kexts."
+    if driver_attached; then
+        log_line "REFUSED: Garnet kexts are actively attached; cannot uninstall live kexts."
         log_line "Action: In OpenCore Picker choose GarnetRecover -> [2], then boot macOS directly without rebooting first."
         exit 1
     fi
@@ -156,7 +162,7 @@ run_watchdog_phase() {
     fi
 
     # A parked or manually safe-booted system must stay parked until the user resets it.
-    driver_loaded || exit 0
+    driver_attached || exit 0
 
     prepare_logs || exit 1
     log_line "Boot watchdog armed at $watchdog; waiting for a stable accelerated desktop"

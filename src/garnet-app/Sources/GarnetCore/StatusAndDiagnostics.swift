@@ -334,11 +334,14 @@ public enum DiagnosticsManager {
         let watchdogBypassed = Set(
             (sip.bootArgs ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
         ).contains("garnet-watchdog=0")
+        // AuxKC loads kext binaries to run probe() even when probe() parks and returns nullptr;
+        // require a live GarnetDriver IORegistry instance to treat the driver as active.
+        let drvAttached = drvLoaded && !drvIoreg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let watchdogStatus = BootWatchdogStatus.parse(
             nvramValue: watchdogValue,
             ioregWatchdog: pwrWatchdog,
             ioregFailCount: pwrWatchdogFailCount,
-            driverLoaded: drvLoaded,
+            driverLoaded: drvAttached,
             bypassed: watchdogBypassed
         )
 

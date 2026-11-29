@@ -138,14 +138,14 @@ assert_absent "$STATE3/$STATUS_KEY"
 grep -Fqx 'esp_modified=no' "$LOGS3/recovery-complete.txt" || fail "Case 3 missing esp_modified=no"
 grep -Fq 'garnetctl restore-oc --strip-only' "$LOGS3/recovery-complete.txt" || fail "Case 3 missing restore-oc --strip-only guidance"
 
-# Case 4: Loaded Garnet kext -> clear NVRAM first, refuse uninstall, write no completion file.
+# Case 4: Attached Garnet driver -> clear NVRAM first, refuse uninstall, write no completion file.
 STATE4="$WORK/state4"
 LOGS4="$WORK/logs4"
 seed "$STATE4" "$ACTION_KEY" 'uninstall' "$WATCHDOG_KEY" '2' "$STATUS_KEY" 'restored'
 : > "$WORK/nvram4.log"
 : > "$WORK/ctl4.log"
 printf 'org.garnet.driver\n' > "$WORK/km4.out"
-: > "$WORK/ioreg4.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n' > "$WORK/ioreg4.out"
 rc=0
 MOCK_NVRAM_STATE="$STATE4" MOCK_NVRAM_LOG="$WORK/nvram4.log" \
 MOCK_KMUTIL_OUT="$WORK/km4.out" MOCK_IOREG_OUT="$WORK/ioreg4.out" MOCK_CTL_LOG="$WORK/ctl4.log" \
@@ -154,13 +154,31 @@ GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
 GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
 GARNET_LOGS_DIR="$LOGS4" \
     bash "$SCRIPT" || rc=$?
-[ "$rc" -ne 0 ] || fail "Case 4 should fail when org.garnet.driver is loaded"
+[ "$rc" -ne 0 ] || fail "Case 4 should fail when GarnetDriver is attached"
 assert_absent "$STATE4/$ACTION_KEY"
 assert_absent "$STATE4/$WATCHDOG_KEY"
 assert_absent "$STATE4/$STATUS_KEY"
-[ ! -s "$WORK/ctl4.log" ] || fail "Case 4 must NOT invoke garnetctl when driver is loaded"
+[ ! -s "$WORK/ctl4.log" ] || fail "Case 4 must NOT invoke garnetctl when driver is attached"
 [ ! -e "$LOGS4/recovery-complete.txt" ] || fail "Case 4 must NOT write recovery-complete.txt"
-grep -Fq 'REFUSED: Garnet kexts are actively loaded' "$LOGS4/recovery.log" || fail "Case 4 missing refusal log"
+grep -Fq 'REFUSED: Garnet kexts are actively attached' "$LOGS4/recovery.log" || fail "Case 4 missing refusal log"
+
+# Case 4b: AuxKC loaded kexts on garnet=0 safe boot, but IORegistry has no attached instance -> uninstall succeeds.
+STATE4B="$WORK/state4b"
+LOGS4B="$WORK/logs4b"
+seed "$STATE4B" "$ACTION_KEY" 'uninstall' "$WATCHDOG_KEY" '2' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram4b.log"
+: > "$WORK/ctl4b.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km4b.out"
+: > "$WORK/ioreg4b.out"
+MOCK_NVRAM_STATE="$STATE4B" MOCK_NVRAM_LOG="$WORK/nvram4b.log" \
+MOCK_KMUTIL_OUT="$WORK/km4b.out" MOCK_IOREG_OUT="$WORK/ioreg4b.out" MOCK_CTL_LOG="$WORK/ctl4b.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS4B" \
+    bash "$SCRIPT"
+grep -Fq 'garnetctl uninstall' "$WORK/ctl4b.log" || fail "Case 4b should uninstall when AuxKC kexts are unattached"
+grep -Fqx 'esp_modified=yes' "$LOGS4B/recovery-complete.txt" || fail "Case 4b missing esp_modified=yes"
 
 # Case 5: Fallback to Garnet.app garnetctl when the self-contained copy is missing.
 STATE5="$WORK/state5"
@@ -219,6 +237,25 @@ GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
     bash "$SCRIPT"
 [ "$(cat "$STATE7/$WATCHDOG_KEY")" = '2' ] || fail "Case 7 parked boot lost the watchdog counter"
 [ ! -e "$LOGS7" ] || fail "Case 7 parked boot should exit before creating logs"
+
+# Case 7b: Parked boot where AuxKC loaded kexts to run probe() but IORegistry has no GarnetDriver -> preserve counter immediately.
+STATE7B="$WORK/state7b"
+LOGS7B="$WORK/logs7b"
+seed "$STATE7B" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram7b.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km7b.out"
+: > "$WORK/ioreg7b.out"
+MOCK_NVRAM_STATE="$STATE7B" MOCK_NVRAM_LOG="$WORK/nvram7b.log" \
+MOCK_KMUTIL_OUT="$WORK/km7b.out" MOCK_IOREG_OUT="$WORK/ioreg7b.out" MOCK_CTL_LOG="$WORK/ctl7b.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS7B" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE7B/$WATCHDOG_KEY")" = '2' ] || fail "Case 7b AuxKC parked boot lost the watchdog counter"
+[ ! -e "$LOGS7B" ] || fail "Case 7b AuxKC parked boot should exit before creating logs"
 
 # Case 8: Missing WindowServer -> preserve the watchdog counter.
 STATE8="$WORK/state8"
