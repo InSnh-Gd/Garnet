@@ -163,6 +163,7 @@ struct PSPContext {
     uint64_t  ringBusAddr;       // MC address written to C2PMSG_69/70
     uint64_t  ringSize;          // bytes advertised to PSP via C2PMSG_71
     bool      ringCreated;
+    bool      ringUnconfirmed;
 
     // ---- command buffer + fence buffer, VRAM-backed ---------------------
     uint64_t  cmdVRAMOffset;
@@ -314,7 +315,11 @@ namespace PSPGfxFwType {
     // SDMA_UCODE_TH0 instead — see below.
     constexpr uint32_t SDMA0     = 9;
     constexpr uint32_t SDMA1     = 10;
+    constexpr uint32_t VCN      = 13;
+    constexpr uint32_t VCN0_RAM = 49;
+    constexpr uint32_t VCN1_RAM = 50;
     constexpr uint32_t DMUB      = 51;   // DCN4 DMUB/DMCUB (dcn_4_0_1_dmcub.bin)
+    constexpr uint32_t VCN1     = 58;
     // RDNA4 (sdma_v7_1) packs both engines into one RS64 firmware that
     // PSP loads ONCE with TH0=71. Per upstream amdgpu_sdma_init_microcode.
     constexpr uint32_t SDMA_UCODE_TH0 = 71;

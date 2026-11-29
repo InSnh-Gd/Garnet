@@ -93,6 +93,7 @@ struct Bo {
 using rdna4native::g2::kMaxSessions;
 constexpr uint32_t kArenaBlocks = (uint32_t)(kPtCap / 16384ull);   // 2048 blocks of 16 KiB (the pool's minimum allocation): one session's page-table cap
 constexpr uint32_t kArenaBlockBytes = 16384u;
+constexpr uint32_t kVideoIbPages = 13;
 constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;   // page-table reserve scaled to the hardware VMID budget
 static_assert(kArenaReserve <= 0xFFFFu, "page-table block indices fit the uint16_t lists");
 struct Session {
@@ -108,6 +109,7 @@ struct Session {
     uint32_t  ptPages;         // table pages handed out (the root included)
     uint64_t  rootPa;
     uint64_t  bufferIbPa;      // protected page in the session's kernel PT arena; recycled only after retirement
+    uint64_t  videoIbPa[kVideoIbPages];
     bool      bufferSubmitting; // session lock held; ring_put_locked records this operation before publishing its sequence
     uint64_t  gttUsed;
     uint64_t  vramBytes;       // vis + hi bytes held
@@ -115,6 +117,9 @@ struct Session {
     uint32_t  nBos;
     uint64_t  emitted;         // seqno of THIS session's last Submit (0.0.627: the global count is gEmitted). Written under gRingLock; atomics
     uint64_t  emittedKcq;      // raw monotonic seqno of THIS session's last KCQ compute Submit. Written under gKcqRingLock; atomics
+    uint64_t  emittedVcn;
+    uint64_t  failedVcn;
+    uint32_t  videoInstanceMask;
     // 0.0.627 (G2): identity. lock / slot / vmid never change once the slot exists; id / open / ws are written under gCliLock at open and close.
     IOLock   *lock;            // THIS session's lock: its tables and counters (the old client lock's job for one session). Allocated with the slot, never freed
     uint32_t  slot, vmid, id;  // id: unique per open (1, 2, 3 ...), the client's N1cRef carries it; 0 = never opened; vmid is pinned (8) or dynamically pooled (9..15, 0 = unbound)

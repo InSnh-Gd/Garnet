@@ -43,8 +43,8 @@ static std::string fn_body(const std::string &src, const std::string &sig) {    
 
 // ---- R1 ------------------------------------------------------------------------------------------------------------------------------------------------
 // The expected sets are written out here, NOT derived from the functions under test.
-static bool in_app_set(uint32_t s) { return s == 0 || s == 1 || (s >= 3 && s <= 8) || s == 21 || s == 27 || s == 28 || s == 30 || s == 31 || s == 39; }
-static bool in_ws_set(uint32_t s) { return s <= 14 || s == 21 || (s >= 22 && s <= 28) || s == 30 || s == 31 || s == 39; }
+static bool in_app_set(uint32_t sel) { return sel <= 1 || (sel >= 3 && sel <= 8) || sel == 21 || (sel >= 27 && sel <= 31) || sel == 39; }
+static bool in_ws_set(uint32_t sel) { return sel <= 14 || (sel >= 21 && sel <= 31) || sel == 39; }
 static void r1_matrix() {
     expect_u("route Bringup is 0", kRouteBringup, 0); expect_u("route Accelerator is 1", kRouteAccelerator, 1);
     expect(route_valid(0) && route_valid(1) && !route_valid(2) && !route_valid(0xFFFFFFFFu), "only the two routes are valid");
@@ -66,8 +66,8 @@ static void r1_matrix() {
             expect(selector_permitted(kRouteBringup, admin != 0, app != 0, sel) == (selector_allowed(admin != 0, sel) && (!app || selector_allowed_for_app(sel))), "BRINGUP route = the two old predicates and nothing else");
         }
     }
-    expect_u("the accelerator route admits 14 selectors x 4 flag combinations over 0..69 (incl. ABI 1.14 aliases 30/31/39, excluding VCN5 reserved 29)", accelAllowed, 14 * 4);
-    expect(!selector_permitted(kRouteAccelerator, true, false, 29), "accelerator route, selector 29 (reserved for VCN 5.0): refused in ABI 1.14");
+    expect_u("the accelerator route admits 15 selectors for each role combination", accelAllowed, 15 * 4);
+    expect(selector_permitted(kRouteAccelerator, false, true, 29), "an APP can query video on the accelerator route");
     expect(selector_permitted(kRouteAccelerator, false, true, 30) && selector_permitted(kRouteAccelerator, false, true, 31) && selector_permitted(kRouteAccelerator, false, true, 39), "accelerator route, APP, WebKit-silent aliases 30/31/39: allowed");
     // the named cases of the brief
     expect(selector_permitted(kRouteAccelerator, true, false, 4), "accelerator route, administrator, BoCreate: allowed");
@@ -149,7 +149,7 @@ static void r4_pins(const std::string &root) {
     expect(st.find("provider != nullptr") != std::string::npos && st.find("return false;") != std::string::npos && st.find("super::start(provider)") != std::string::npos && st.find("return false;") < st.find("super::start(provider)"), "start refuses before the base class starts");
     // externalMethod: the route check precedes the role checks and returns NotPrivileged
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
-    { const size_t pR = ext.find("rdna4native::policy::route_selector_ok(route, selector)"), pA = ext.find("rdna4native::policy::selector_allowed(adminClient, selector)"), pP = ext.find("selector_allowed_for_app(selector)"), pSw = ext.find("switch (selector) {");
+    { const size_t pR = ext.find("rdna4native::policy::route_selector_ok(route, selector)"), pA = ext.find("rdna4native::policy::selector_allowed(adminClient, selector)"), pP = ext.find("selector_allowed_for_app(selector, videoHelper)"), pSw = ext.find("switch (selector) {");
       expect(pR != std::string::npos && pA != std::string::npos && pP != std::string::npos && pSw != std::string::npos && pR < pA && pA < pP && pP < pSw, "externalMethod: route check, then the role rule, then the APP rule, then the switch");
       if (pR != std::string::npos && pA != std::string::npos) { const std::string blk = ext.substr(pR, pA - pR); expect(blk.find("return kIOReturnNotPrivileged;") != std::string::npos && blk.find("NCLOG(") != std::string::npos, "the route check logs (rate limited) and returns kIOReturnNotPrivileged"); } }
     expect_u("route_selector_ok is the only route test", count_of(ext, "route_selector_ok("), 1u);

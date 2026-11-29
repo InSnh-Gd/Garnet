@@ -424,6 +424,52 @@ void navi48_sos_container() {
     CHECK(psp.setFwPriOffset(2u << 20) && psp.preflight() && psp.fwPriMC() == 0x8000200000ull);
     CHECK(!psp.parseContainer(image, sizeof(image) - 1));
 }
+
+void vcn_firmware_header() {
+    Fixture fixture;
+    auto header = Fixture::common<common_firmware_header>(1);
+    header.ip_version_major = 5;
+    header.ucode_version = 0x0910d021;
+    fixture.store(FwId::VCN, header);
+    const auto &blob = fixture.blobs[Fixture::index(FwId::VCN)];
+    VcnFirmware firmware {};
+    CHECK(vcn_firmware_parse(blob.data, blob.size, firmware));
+    CHECK(firmware.version == header.ucode_version &&
+          firmware.payload == blob.data + sizeof(header) && firmware.size == header.ucode_size_bytes);
+
+    header.ucode_size_bytes++;
+    std::memcpy(fixture.bytes[Fixture::index(FwId::VCN)], &header, sizeof(header));
+    CHECK(!vcn_firmware_parse(blob.data, blob.size, firmware) && !firmware.payload);
+    header.ucode_size_bytes--;
+    header.ucode_array_offset_bytes = sizeof(header) - 4;
+    std::memcpy(fixture.bytes[Fixture::index(FwId::VCN)], &header, sizeof(header));
+    CHECK(!vcn_firmware_parse(blob.data, blob.size, firmware));
+}
+
+void optional_vcn_payloads() {
+    Fixture fixture;
+    active = &fixture;
+    fixture.dev.vcnDiscovery.activeMask = 2;
+    auto loader = fw_loader_make(fixture.state);
+    uint64_t bus = 0;
+    uint32_t size = 0;
+    CHECK(fw_loader_prepare(fixture.dev, fixture.psp, fixture.state) == kIOReturnSuccess);
+    CHECK(loader.get_payload(58, bus, size) == kIOReturnUnsupported);
+
+    auto header = Fixture::common<common_firmware_header>(1);
+    header.ip_version_major = 5;
+    header.ucode_version = 0x0910d021;
+    fixture.store(FwId::VCN, header);
+    CHECK(fw_loader_prepare(fixture.dev, fixture.psp, fixture.state) == kIOReturnSuccess);
+    CHECK(fixture.state.vcnVersion == 0x0910d021 && fixture.stageCalls == 0);
+    CHECK(loader.get_payload(13, bus, size) == kIOReturnUnsupported);
+    CHECK(loader.get_payload(58, bus, size) == kIOReturnSuccess && size == 8);
+    CHECK(bus == stageBase && fixture.stagedBytes == fixture.bytes[Fixture::index(FwId::VCN)] + sizeof(header));
+
+    fixture.edit<common_firmware_header>(FwId::VCN, [](auto &bad) { bad.ucode_size_bytes = 12; });
+    CHECK(fw_loader_prepare(fixture.dev, fixture.psp, fixture.state) == kIOReturnSuccess);
+    CHECK(fixture.state.vcnVersion == 0 && loader.get_payload(58, bus, size) == kIOReturnUnsupported);
+}
 } // namespace
 
 namespace amdgpu {
@@ -458,6 +504,8 @@ int main(int argc, char **argv) {
         {"stage_failure_retry", stage_failure_retry},
         {"optional_dmub", optional_dmub},
         {"navi48_sos_container", navi48_sos_container},
+        {"vcn_firmware_header", vcn_firmware_header},
+        {"optional_vcn_payloads", optional_vcn_payloads},
     };
     unsigned ran = 0;
     for (const Test &test : tests) {

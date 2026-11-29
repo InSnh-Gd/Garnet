@@ -1,6 +1,5 @@
 #include "amdgpu_discovery.h"
 #include "amdgpu_log.h"
-#include "../ipdiscovery.hpp"
 
 namespace amdgpu {
 
@@ -33,8 +32,9 @@ const char *ip_block_name(IPBlock b) {
     }
 }
 
-bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table) {
+bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table, IpDiscovery::VcnInfo &video) {
     table = IPBaseTable();
+    disc.readVcn5(video);
     bool ok = true;
     for (const Map &m : kMap) {
         IpDiscovery::IpEntry e;

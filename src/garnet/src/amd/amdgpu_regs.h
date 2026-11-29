@@ -17,6 +17,7 @@
 #include <IOKit/IOReturn.h>
 #include "amdgpu_ip.h"
 #include "amdgpu_asic.h"
+#include "../ipdiscovery.hpp"
 
 // Cast-clean version of the reference macro (identical arithmetic; avoids
 // -Wsign-conversion noise from int-typed mask/shift constants).
@@ -52,6 +53,7 @@ struct DeviceContext {
 
     // --- IP register bases from on-die discovery ---
     IPBaseTable ip;
+    IpDiscovery::VcnInfo vcnDiscovery {};
 
     // --- die geometry (RDNA4): from the discovery gc_info table, else the chip's
     //     fallback (amdgpu_asic.h). Filled by GarnetDriver::selectAsic; gfx_gpu_early_init

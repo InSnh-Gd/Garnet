@@ -67,12 +67,18 @@ constexpr uint32_t canonical_app_selector(uint32_t sel) {
          : sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP ? (uint32_t)RDNA4N_SEL_BUFFER_COPY
          : sel;
 }
-// An APP client reaches the application set only: Hello, QueryInfo, BoCreate, BoFree, GemVa, Ctx, Submit, WaitSeq (0, 1, 3..8), BoImportHost (21), BufferCopy/Fill (27..28),
-// and ABI 1.14 WebKit-silent aliases 30 (BOCREATE), 31 (BO_IMPORT_HOST), 39 (BUFFER_COPY). Selector 29 stays reserved for VCN 5.0 (refused in ABI 1.14).
-constexpr bool selector_allowed_for_app(uint32_t sel) {
+inline bool video_helper_name(const char *name) {
+    return __builtin_strcmp(name, "VTDecoderXPCSer") == 0 ||
+           __builtin_strcmp(name, "VTDecoderXPCServ") == 0 ||
+           __builtin_strcmp(name, "VTEncoderXPCSer") == 0 ||
+           __builtin_strcmp(name, "VTEncoderXPCServ") == 0 ||
+           __builtin_strcmp(name, "GarnetVideoDec") == 0;
+}
+constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) {
     return sel == (uint32_t)RDNA4N_SEL_HELLO || sel == (uint32_t)RDNA4N_SEL_QUERYINFO ||
            (sel >= (uint32_t)RDNA4N_SEL_BOCREATE && sel <= (uint32_t)RDNA4N_SEL_WAITSEQ) || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST ||
-           sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL ||
+           (!videoHelper && (sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL)) ||
+           sel == (uint32_t)RDNA4N_SEL_QUERY_VIDEO ||
            sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP ||
            sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP;
 }
@@ -82,10 +88,11 @@ constexpr bool selector_allowed_for_app(uint32_t sel) {
 // must not import the owner's memory, or map its own under the owner's name). `cur` = current_task(), `owner` = the task stored at open; both null-checked.
 constexpr bool import_caller_ok(const void *cur, const void *owner) { return owner != nullptr && cur == owner; }
 // E: a client admitted by the uid-88 rule (NOT an administrator) may call only the selectors WindowServer's bundle needs: 0..8 (Hello, QueryInfo, ReadRegs, BoCreate, BoFree, GemVa,
-// Ctx, Submit, WaitSeq), 9..14 (the scanout set), 21 (BoImportHost), 22..28, and ABI 1.14 APP aliases 30/31/39. Everything else (15..20, reserved 29, unknown) is NotPrivileged.
+// Ctx, Submit, WaitSeq), 9..14 (the scanout set), 21 (BoImportHost), 22..29, and APP aliases 30/31/39.
 constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= (uint32_t)RDNA4N_SEL_SCAN_RELEASE || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST ||
            sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL ||
+           sel == (uint32_t)RDNA4N_SEL_QUERY_VIDEO ||
            sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP ||
            sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP ||
            (sel >= (uint32_t)RDNA4N_SEL_SCANX_ACQUIRE && sel <= (uint32_t)RDNA4N_SEL_SCANX_RELEASE);   // 0.0.661 (ABI 1.11): instance 2's scanout - WindowServer's bundle presents the monitor B with them (APPs and the accelerator route still never reach them)

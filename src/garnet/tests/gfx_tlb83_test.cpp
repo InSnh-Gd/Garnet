@@ -402,7 +402,7 @@ static void u5_pins(const char *gmcP, const char *regsP, const char *brP, const 
                  pin_count(inside, "IOSimpleLock") == 0u, 1u);
         expect_u("U5 LEAF LOCK: gTlb83Lock is locked only through the helper's `lk` (never by name) anywhere",
                  pin_count(gmc, "IOLockLock(gTlb83Lock") + pin_count(br, "IOLockLock(amdgpu::gTlb83Lock") +
-                 pin_count(gmc, "IOLockLock(") + pin_count(gmc, "IOLockUnlock(") + pin_count(gmc, "IOLockTryLock("), 3u);
+                 pin_count(gmc, "IOLockLock(lk)") + pin_count(gmc, "IOLockUnlock(lk)") + pin_count(gmc, "IOLockTryLock(lk)"), 3u);
         expect_u("U5 the lock is allocated once, in start(), and the helper is the only other reader in gmc_v12_0.cpp",
                  pin_count(br, "if (!amdgpu::gTlb83Lock) amdgpu::gTlb83Lock = IOLockAlloc();") == 1u && pin_count(br, "gTlb83Lock = ") == 1u &&
                  pin_count(gmc, "IOLock *gTlb83Lock { nullptr };") == 1u && pin_count(gmc, "= gTlb83Lock;") == 1u &&

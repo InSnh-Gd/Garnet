@@ -41,6 +41,7 @@ def check_mesa(header):
                        re.findall(r"^#define[ \t]+(\w+)[ \t]+([^\n]+)", text, re.M)}
         macros = {name: value for name, value in definitions.items()
                   if re.fullmatch(r"RDNA4N_(?:ABI_(?:VERSION|MINOR)|CAP_\w+|"
+                                  r"HW_IP_VCN_UNIFIED|SEQ_RING_VCN|VIDEO_\w+|"
                                   r"INFO_(?:READY|DISPLAY_ACTIVE|KILL_SWITCH))", name)}
         selectors = dict(re.findall(r"^\s*(RDNA4N_SEL_\w+)\s*=\s*([^,}\n]+)", text, re.M))
         selectors.pop("RDNA4N_SEL_COUNT_1_12", None)

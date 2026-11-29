@@ -583,6 +583,7 @@ psp_ring_cmd_submit(DeviceContext &dev, PSPContext &psp,
                     const void *cmd, uint32_t cmdSize,
                     uint32_t *outRespStatus)
 {
+    if (psp.ringUnconfirmed) return kIOReturnTimeout;
     if (!psp.ringCreated) {
         return kIOReturnNotReady;
     }
@@ -670,6 +671,7 @@ psp_ring_cmd_submit(DeviceContext &dev, PSPContext &psp,
         elapsed += 1000;
     }
     if (observed != fence_index) {
+        psp.ringUnconfirmed = true;
         PSP_LOG("ring_cmd_submit: fence timeout (cmd_id=%#x, expected %u, "
                 "got %u, wptr now %u, resp.status=%#x, C2PMSG_64=%#010x, C2PMSG_81=%#010x)",
                 cmd_id, fence_index, observed, RREG32(dev, regWptr),

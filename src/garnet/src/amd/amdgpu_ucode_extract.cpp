@@ -50,6 +50,21 @@
 
 namespace amdgpu {
 
+bool vcn_firmware_parse(const uint8_t *bytes, size_t size, VcnFirmware &out) {
+    out = {};
+    common_firmware_header header;
+    if (!bytes || size < sizeof(header)) return false;
+    memcpy(&header, bytes, sizeof(header));
+    if (header.size_bytes != size || header.header_size_bytes < sizeof(header) ||
+        header.header_version_major != 1 || header.header_version_minor != 0 ||
+        header.ip_version_major != 5 || header.ip_version_minor != 0 ||
+        header.ucode_version == 0 || header.ucode_array_offset_bytes < header.header_size_bytes ||
+        header.ucode_array_offset_bytes > size || header.ucode_size_bytes == 0 ||
+        header.ucode_size_bytes > size - header.ucode_array_offset_bytes) return false;
+    out = {bytes + header.ucode_array_offset_bytes, header.ucode_size_bytes, header.ucode_version};
+    return true;
+}
+
 namespace {
 
 // Lightweight bounds check: confirm `[off, off+sz)` lies entirely

@@ -1656,6 +1656,7 @@ gmc_hdp_flush(DeviceContext &dev)
 // ============================================================
 volatile uint32_t gTlb83On { RDNA4_TLB83_OFF };   // switch 83; OFF at boot
 IOLock *gTlb83Lock { nullptr };
+IOLock *gMmhubInvalidateLock { nullptr };
 rdna4_tlb83_stats gTlb83S {};
 
 static uint64_t tlb83_now_us(void *)
@@ -1700,12 +1701,33 @@ static __attribute__((noinline)) bool tlb83_request_and_wait(DeviceContext &dev,
     return res.ok != 0u;
 }
 
+static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t semaphoreReg, uint32_t requestReg,
+                                 uint32_t request, uint32_t ackReg, uint32_t vmidBit)
+{
+    IOLock *const lock = gMmhubInvalidateLock;
+    if (!lock) return kIOReturnNoResources;
+    IOLockLock(lock);
+    uint32_t value = 0;
+    const bool acquired = poll_reg(dev, semaphoreReg, 1, 1, 100000, &value) && value != UINT32_MAX;
+    bool acked = false;
+    if (acquired) {
+        WREG32(dev, requestReg, request);
+        acked = poll_reg(dev, ackReg, vmidBit, vmidBit, 100000, &value) && value != UINT32_MAX;
+        WREG32(dev, semaphoreReg, 0);
+    }
+    IOLockUnlock(lock);
+    if (!acked) GMC_LOG("MMHUB TLB flush timed out waiting for %s (request=%#x, value=%#x)",
+                       acquired ? "ACK" : "semaphore", request, value);
+    return acked ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
 kern_return_t
 gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
                   const HubContext &hub, uint32_t vmid, uint32_t flush_type)
 {
     const uint64_t call_start_us = tlb83_now_us(nullptr);
     (void)gmc;
+    if (vmid >= 16) return kIOReturnBadArgument;
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
     ScopedGfxOffGuard gfxOffGuard(dev, (hub.ip == IPBlock::GC) ? gfx_off_active_context() : nullptr);
     if (!gfxOffGuard.ok()) return gfxOffGuard.status();
@@ -1727,7 +1749,7 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
 
     // Upstream gmc_v12_0_flush_vm_hub uses engine 17 for GART flushes
     // (gmc_v12_0.c:221: "Use register 17 for GART").
-    constexpr unsigned kFlushEng = 17;
+    constexpr unsigned kFlushEng = kGartInvalidateEngine;
 
     const uint32_t req_reg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx,
                                               hub.vm_invalidate_eng0_req)
@@ -1735,6 +1757,12 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
     const uint32_t ack_reg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx,
                                               hub.vm_invalidate_eng0_ack)
                            + kFlushEng * hub.eng_distance;
+    if (hub.ip == IPBlock::MMHUB) {
+        const uint32_t sem_reg = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx,
+                                                  hub.vm_invalidate_eng0_sem)
+                               + kFlushEng * hub.eng_distance;
+        return flush_mmhub(dev, sem_reg, req_reg, req, ack_reg, 1u << vmid);
+    }
 
     // Poll the ack bit for this vmid. Upstream loops until usec_timeout
     // (default 100 ms).

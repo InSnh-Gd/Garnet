@@ -41,6 +41,24 @@ int main() {
     dev.bar0 = reinterpret_cast<volatile uint8_t *>(ring.data());
     dev.bar0Size = sizeof(ring);
 
+    {
+        constexpr uint32_t entry4 = 0x100 + 0x01cf;
+        constexpr uint32_t entry5 = 0x100 + 0x01d0;
+        dev.ip.version[static_cast<int>(IPBlock::NBIO)] = {6, 3, 1};
+        auto expected = registers;
+        expected[entry4] = (registers[entry4] & ~0xf1ffffbfu) | 0x40118809u;
+        check(nbif_v6_3_1_vcn_doorbell_range(dev, 0, true) == kIOReturnSuccess && registers == expected,
+              "VCN0 uses only entry 4 and covers 32-bit doorbells 0x310 through 0x317");
+        expected[entry5] = (registers[entry5] & ~0xf1ffffbfu) | 0x70118c0fu;
+        check(nbif_v6_3_1_vcn_doorbell_range(dev, 1, true) == kIOReturnSuccess && registers == expected,
+              "VCN1 uses a separate entry and window");
+        expected[entry4] &= ~0x01fe0000u;
+        check(nbif_v6_3_1_vcn_doorbell_range(dev, 0, false) == kIOReturnSuccess && registers == expected &&
+              nbif_v6_3_1_vcn_doorbell_range(dev, 2, true) != kIOReturnSuccess && registers == expected,
+              "disabling VCN0 preserves other routes and an invalid instance writes nothing");
+        registers = untouched;
+    }
+
     SDMAInstance instance{};
     instance.inited = true;
     instance.enabled = true;

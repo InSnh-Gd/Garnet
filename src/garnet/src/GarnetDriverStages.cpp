@@ -66,6 +66,13 @@ bool GarnetDriver::loadOnDieDiscovery() {
 	RDNA4LOG("discovery: on-die binary valid, %u IPs", ipDiscovery.ipCount());
 	setProperty("Discovery,Source", "on-die TMR");
 	setProperty("Discovery,IPCount", static_cast<uint64_t>(ipDiscovery.ipCount()), 16);
+	uint32_t exportDiscovery = 0;
+	if (PE_parse_boot_argn("garnet-vcn-discovery", &exportDiscovery, sizeof(exportDiscovery)) && exportDiscovery == 1) {
+		if (auto *binary = OSData::withBytes(ipDiscovery.binary(), static_cast<unsigned>(ipDiscovery.binaryLength()))) {
+			setProperty("Discovery,Binary", binary);
+			binary->release();
+		}
+	}
 	return true;
 }
 
@@ -258,7 +265,7 @@ bool GarnetDriver::buildDeviceContext() {
 	uint32_t fbBase = regReadIp(IpDiscovery::HwMmhub, 0, 0, 0x0554);
 	if (fbBase == 0xFFFFFFFF) { RDNA4LOG("dev: cannot read FB_LOCATION_BASE"); return false; }
 	dev.vramMcBase = static_cast<uint64_t>(fbBase & 0x00FFFFFF) << 24;
-	if (!amdgpu::fill_ip_base_table(ipDiscovery, dev.ip)) { RDNA4LOG("dev: IP base table incomplete"); return false; }
+	if (!amdgpu::fill_ip_base_table(ipDiscovery, dev.ip, dev.vcnDiscovery)) { RDNA4LOG("dev: IP base table incomplete"); return false; }
 	RDNA4LOG("dev: context ready — MC base 0x%llx, region vram+[0x%llx, 0x%llx), GC base 0x%x MP0 base 0x%x MMHUB base 0x%x",
 	       dev.vramMcBase, dev.vramBase, dev.vramLimit, dev.ip.get(amdgpu::IPBlock::GC),
 	       dev.ip.get(amdgpu::IPBlock::MP0), dev.ip.get(amdgpu::IPBlock::MMHUB));
@@ -653,6 +660,22 @@ void GarnetDriver::runStages(uint32_t target) {
 	}
 
 	kern_return_t r = amdgpu::bringup_to(ctx, (amdgpu::BringupStage)target);
+	uint32_t video = 0;
+	uint32_t dpg = 1;
+	PE_parse_boot_argn("garnet-vcn", &video, sizeof(video));
+	PE_parse_boot_argn("garnet-vcn-dpg", &dpg, sizeof(dpg));
+	if (r == kIOReturnSuccess && ctx.reached >= amdgpu::BringupStage::GFXInit &&
+	    ctx.fw.vcnVersion && video == 1 && sleepLock) {
+		IOLockLock(sleepLock);
+		if (sleepState.phase == rdna4sleep::Phase::Awake) {
+			const auto probe = amdgpu::vcn5::boot_probe(ctx, dpg != 0);
+			if (probe != kIOReturnSuccess) {
+				const auto cleanup = amdgpu::vcn5::teardown(ctx);
+				RDNA4LOG("vcn: boot probe failed %#x, teardown returned %#x", probe, cleanup);
+			}
+		}
+		IOLockUnlock(sleepLock);
+	}
 	if (pciDevice && ctx.reached >= amdgpu::BringupStage::PSPFwLoad)
 		pciDevice->setProperty("Garnet,ProvisionedThisBoot", true);
 	setProperty("Garnet,StageReached", static_cast<uint64_t>(ctx.reached), 32);

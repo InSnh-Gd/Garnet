@@ -37,6 +37,8 @@ TESTS += $(BUILD)/webkit_mmap_hook_test
 TESTS += $(BUILD)/garnet_gfxoff_guard_test
 TESTS += $(BUILD)/garnet_boot_watchdog_test
 TESTS += $(BUILD)/sdma_doorbell_test
+TESTS += $(BUILD)/vcn_dpg_test
+TESTS += $(BUILD)/vcn_ring_test
 TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
 TESTS += $(BUILD)/dcn41_dml21_soc_test
@@ -86,8 +88,14 @@ all: $(TESTS) $(PRT_SPARSE_TEST) $(EXTENDED_NOARG_TESTS) $(EXTENDED_ROOT_TESTS) 
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/ipdiscovery_test: ipdiscovery_test.cpp $(SRC)/ipdiscovery.cpp $(SRC)/ipdiscovery.hpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) ipdiscovery_test.cpp $(SRC)/ipdiscovery.cpp -o $@
+$(BUILD)/ipdiscovery_test: ipdiscovery_test.cpp $(SRC)/ipdiscovery.cpp $(SRC)/ipdiscovery.hpp $(SRC)/amd/amdgpu_discovery.cpp $(SRC)/amd/amdgpu_discovery.h $(SRC)/amd/amdgpu_ip.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+$(BUILD)/vcn_dpg_test: vcn_dpg_test.cpp $(SRC)/amd/vcn_v5_0_0.cpp $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+$(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/dcn41_atom_test: dcn41_atom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_atom_test.cpp -o $@
@@ -299,7 +307,7 @@ PTMEM_INC := $(BUILD)/native_ptmem_actual.inc
 $(PTMEM_INC): test-native-ptmem-production.py $(SRC)/amd/garnet_submit_internal.hpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/garnet_submit_internal.hpp"
 
-$(BUILD)/native_ptmem_production_test: native_ptmem_production_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_multisession_pure.h | $(BUILD)
+$(BUILD)/native_ptmem_production_test: native_ptmem_production_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/native_hostimport_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) $< -o $@
 
 $(BUILD)/native_large_pt_test: native_large_pt_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
@@ -351,7 +359,7 @@ $(BUILD)/native_g1_test: native_g1_test.cpp | $(BUILD)
 $(BUILD)/native_g2_test: native_g2_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_g4_test: native_g4_test.cpp | $(BUILD)
+$(BUILD)/native_g4_test: native_g4_test.cpp $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_g5_test: native_g5_test.cpp | $(BUILD)
@@ -369,7 +377,7 @@ $(BUILD)/native_sdmaorder_test: native_sdmaorder_test.cpp | $(BUILD)
 $(BUILD)/native_metal_test: native_metal_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_s1c_test: native_s1c_test.cpp | $(BUILD)
+$(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_hostimport_test: native_hostimport_test.cpp | $(BUILD)

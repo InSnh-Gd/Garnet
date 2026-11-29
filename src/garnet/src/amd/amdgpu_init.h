@@ -27,6 +27,7 @@
 #include "amdgpu_sysmem.h"
 #include "amdgpu_doorbell.h"
 #include "fw_loader.h"
+#include "garnet_vcn_device.h"
 
 namespace amdgpu {
 
@@ -111,6 +112,7 @@ struct BringupContext {
     ComputeTestResult computeResult {};
     bool           computePassed { false };
     FwLoaderState  fw;
+    vcn5::Device   vcn {};
     BringupStage   reached { BringupStage::None };
     BringupStage   failedAt { BringupStage::None };
     kern_return_t  lastResult { kIOReturnSuccess };

@@ -892,7 +892,7 @@ static void suite_pins(const std::string &root) {
     EXPECT(has(disp, "void m6_flush_deferred() { if (rdna4m6flip_latched_on()) (void)rdna4m6::pub_rate_flush(gD.m6Rate, now_ns(), [this]() { m6_publish_now(); }); }") && disp.find("m6_flush_deferred();\n        const uint32_t r = rdna4m6::learn_surface") != std::string::npos, "M1: EVERY submit of ANY pipe (m6_learn, before the learn) flushes a deferred publish once its gap has passed: no Status call is needed");
     EXPECT(has(disp, "if (!rdna4m6flip_latched_on() || rdna4m6::log_admit(gD.m6LogNs, now_ns())) {"), "S-2: the per-learn log line is rate-limited behind the latch");
     // ABI / policy / client
-    EXPECT(RDNA4N_ABI_MINOR == 14u && RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_REGISTER == 23 && RDNA4N_SEL_SCANX_PRESENT == 24 && RDNA4N_SEL_SCANX_STATUS == 25 && RDNA4N_SEL_SCANX_RELEASE == 26 && RDNA4N_SEL_COUNT_1_11 == 27 && RDNA4N_SEL_COUNT_1_12 == 27, "X11: ABI 1.14, the same selectors 22..26 (no new scanout selector)");
+    EXPECT(RDNA4N_SEL_SCANX_ACQUIRE == 22 && RDNA4N_SEL_SCANX_REGISTER == 23 && RDNA4N_SEL_SCANX_PRESENT == 24 && RDNA4N_SEL_SCANX_STATUS == 25 && RDNA4N_SEL_SCANX_RELEASE == 26 && RDNA4N_SEL_COUNT_1_11 == 27 && RDNA4N_SEL_COUNT_1_12 == 27, "X11: scanout selectors remain 22..26");
     EXPECT(RDNA4N_SCANQ_M6FLIP == (1u << 6) && RDNA4N_SCANQ_M6FLIP1 == (1u << 7) && RDNA4N_SCANX_INSTANCE == 2u && RDNA4N_SCANX_SLOT_TAG == 0x20u && RDNA4N_SCANX_INSTANCE_MONA == 1u && RDNA4N_SCANX_SLOT_TAG_MONA == 0x10u, "X11: the flag bits, the instances, the tags");
     EXPECT(RDNA4N_SCANX_INSTANCE == kDescMonB.inst && RDNA4N_SCANX_SLOT_TAG == kDescMonB.slotTag && RDNA4N_SCANX_INSTANCE_MONA == kDescMonA.inst && RDNA4N_SCANX_SLOT_TAG_MONA == kDescMonA.slotTag, "X11: the ABI's instances and tags are the descriptors'");
     EXPECT(sizeof(rdna4n_scan_status) == 256 && sizeof(rdna4n_scan_reg) == 32, "X11: the structs are unchanged");
@@ -902,7 +902,7 @@ static void suite_pins(const std::string &root) {
         EXPECT(!selector_allowed_for_app(sel), "X11: an APP client never reaches them");
         EXPECT(!route_selector_ok(kRouteAccelerator, sel) && route_selector_ok(kRouteBringup, sel), "X11: the accelerator route never reaches them");
     }
-    EXPECT(!selector_allowed(false, 15) && !selector_allowed(false, 29) && selector_allowed(false, 21), "X11: the rest of the uid-88 set is unchanged (15 and 29 refused, 21 allowed)");
+    EXPECT(!selector_allowed(false, 15) && selector_allowed(false, 21), "X11: uid 88 cannot call DAL but can still import host memory");
     EXPECT(has(cli, "case RDNA4N_SEL_SCANX_ACQUIRE: {\n\t\tif (!(soc == 4u || soc == 5u) || !shape(2, soc, 0, 0))") && has(cli, "case RDNA4N_SEL_SCANX_REGISTER:\n\t\tif (!shape(1, 2, sizeof(rdna4n_scan_reg), 0))") && has(cli, "case RDNA4N_SEL_SCANX_PRESENT:\n\t\tif (!shape(3, 3, 0, 0))")
            && has(cli, "case RDNA4N_SEL_SCANX_STATUS:\n\t\tif (!shape(1, 4, 0, sizeof(rdna4n_scan_status)))") && has(cli, "case RDNA4N_SEL_SCANX_RELEASE:\n\t\tif (!shape(1, 2, 0, 0))"), "X11: the client's shape checks of the five selectors (Acquire: four or five output words)");
     EXPECT(has(cli, "uint64_t o5[5] = { 0, 0, 0, 0, 0 };") && has(cli, "for (uint32_t i = 0; i < soc; i++) so[i] = o5[i];"), "X11: Acquire copies exactly as many output words as the caller's buffer holds (a four-word call never gets a fifth)");

@@ -32,6 +32,7 @@ public:
 	enum HwId : uint16_t {
 		HwMp1    = 1,
 		HwGc     = 11,
+		HwVcn    = 12,
 		HwMmhub  = 34,
 		HwOsssys = 40,
 		HwHdp    = 41,
@@ -52,6 +53,20 @@ public:
 		uint32_t bases[MaxBases];   // dword register segment base addresses
 	};
 
+	struct VcnInstance {
+		IpEntry ip;
+		uint32_t codecDisableMask;
+		uint8_t directionDisableMask;
+	};
+
+	struct VcnInfo {
+		static constexpr unsigned MaxInstances = 4;
+		VcnInstance instances[MaxInstances];
+		uint8_t activeMask;
+		uint8_t harvestMask;
+		uint8_t numInstances;
+	};
+
 	// Scans `buffer` for the discovery binary signature (0x28211407),
 	// validates the binary checksum and the IPDS table, and locates die 0.
 	bool init(const uint8_t *buffer, size_t bufferSize);
@@ -69,6 +84,7 @@ public:
 
 	// Find a specific IP block instance.
 	bool findIp(uint16_t hwId, uint8_t instance, IpEntry &out) const;
+	bool readVcn5(VcnInfo &out) const;
 
 	// Convenience: absolute MMIO *byte* offset of a register, given its
 	// segment index and dword offset within the segment (the BASE_IDX /
@@ -89,6 +105,7 @@ private:
 	bool valid { false };
 
 	bool validateBinary(size_t offset);
+	bool readTable(uint16_t index, uint16_t length, size_t &start) const;
 
 	bool readU8 (size_t off, uint8_t  &v) const;
 	bool readU16(size_t off, uint16_t &v) const;

@@ -74,9 +74,12 @@ constexpr bool async_compute_boot_enabled(bool present, uint32_t val) { return !
 constexpr bool async_compute_active(bool kcqMapped, bool kcqTestPassed, bool bootArgOn) { return kcqMapped && kcqTestPassed && bootArgOn; }
 // Compute-ring seqno tag (bit 62). RDNA4N_SEQ_LAST (all-ones) always targets the GFX ring.
 constexpr bool seq_is_compute(uint64_t seq) { return seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull; }
-constexpr uint64_t seq_raw(uint64_t seq) { return seq & ~RDNA4N_SEQ_RING_COMPUTE; }
+constexpr bool seq_is_vcn(uint64_t seq) { return seq != RDNA4N_SEQ_LAST && (seq & RDNA4N_SEQ_RING_VCN) != 0ull; }
+constexpr bool seq_tags_valid(uint64_t seq) { return seq == RDNA4N_SEQ_LAST || (!(seq >> 63) && !(seq_is_compute(seq) && seq_is_vcn(seq))); }
+constexpr uint64_t seq_raw(uint64_t seq) { return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN); }
 constexpr uint64_t seq_with_ring(uint64_t raw, bool isCompute) { return isCompute ? (raw | RDNA4N_SEQ_RING_COMPUTE) : raw; }
-constexpr uint32_t seq_ring_index(uint64_t seq) { return seq_is_compute(seq) ? 1u : 0u; }
+constexpr uint64_t seq_with_vcn(uint64_t raw) { return raw | RDNA4N_SEQ_RING_VCN; }
+constexpr uint32_t seq_ring_index(uint64_t seq) { return seq_is_vcn(seq) ? 2u : seq_is_compute(seq) ? 1u : 0u; }
 // Opportunistic 2 MiB VRAM alignment ONLY when `size` is an exact multiple of 2 MiB (zero rounding waste in VRAMBumpAllocator).
 constexpr uint64_t bo_alloc_align(uint64_t size, uint64_t reqAlign, bool hugeOn) {
     return (hugeOn && size >= kHuge2mBytes && (size & kHuge2mMask) == 0ull && reqAlign < kHuge2mBytes) ? kHuge2mBytes : reqAlign;
@@ -631,7 +634,7 @@ inline uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | ((uint64_t)r
 struct CsView { uint32_t ctx, nIbs, flags, fenceHandle, fenceOffset; uint32_t badIb; uint32_t ipType; };
 // Validates the header and every IB record: `size` must be exactly 32 + 32*num_ibs (checked against num_ibs read from the bytes, so a
 // short buffer can never be over-read). Returns kOk / kBadArg / kUnsupported; nothing here touches the ring.
-inline uint32_t cs_parse(const uint8_t *p, uint32_t size, CsView *v, bool allowCompute = false) {
+inline uint32_t cs_parse(const uint8_t *p, uint32_t size, CsView *v, bool allowCompute = false, bool allowVcn = false) {
     v->badIb = 0xFFFFFFFFu;
     v->ipType = RDNA4N_HW_IP_GFX;
     if (p == nullptr || size < kCsHdr) return kBadArg;
@@ -648,12 +651,14 @@ inline uint32_t cs_parse(const uint8_t *p, uint32_t size, CsView *v, bool allowC
         const uint32_t pad = rd32(r + 0), fl = rd32(r + 4), bytes = rd32(r + 16), ipType = rd32(r + 20), ipInst = rd32(r + 24), ring = rd32(r + 28);
         const uint64_t va = rd64(r + 8);
         v->badIb = i;
-        const bool ipOk = (ipType == RDNA4N_HW_IP_GFX) || (allowCompute && ipType == RDNA4N_HW_IP_COMPUTE);
+        const bool ipOk = (ipType == RDNA4N_HW_IP_GFX) || (allowCompute && ipType == RDNA4N_HW_IP_COMPUTE) ||
+                          (allowVcn && ipType == RDNA4N_HW_IP_VCN_UNIFIED);
         if (pad != 0u || !ipOk || ipInst != 0u || ring != 0u) return kBadArg;
         if (i == 0u) v->ipType = ipType;
         else if (ipType != v->ipType) return kBadArg;
         if ((fl & ~kIbKnownFlags) != 0u) return kBadArg;
         if ((fl & kIbUnsupportedFlags) != 0u) return kUnsupported;
+        if (ipType == RDNA4N_HW_IP_VCN_UNIFIED && fl != 0u) return kUnsupported;
         if (bytes == 0u || (bytes & 3u) != 0u || bytes > kIbMaxDw * 4u) return kBadArg;
         if (!va_canonical(va) || (va & 3ull) != 0ull) return kBadArg;
     }

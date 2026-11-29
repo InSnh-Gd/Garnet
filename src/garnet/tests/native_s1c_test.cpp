@@ -692,7 +692,7 @@ static void u12_pins(const std::string &root) {
     expect(eng.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fn_body(eng, "IOReturn n1c_bo_free(").find("bo_release(s, h, m);") != std::string::npos, "BoFree under HUNG leaks and succeeds");
     // client: exact shapes, nothing inline-refusable slips through
     expect(cli.find("args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr") != std::string::npos, "out-of-line structs are refused");
-    expect_u("the client dispatches 32 selectors including bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 32);
+    expect_u("the client dispatches 33 selectors including QueryVideo, bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 33);
     expect(cli.find("return kIOReturnBadArgument;   // an unknown selector") != std::string::npos && cli.find("super::externalMethod") == std::string::npos, "an unknown selector never falls through to IOUserClient");
     expect(cli.find("kIOClientPrivilegeAdministrator") != std::string::npos, "root only");
     expect(cli.find("if (opened) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\")") != std::string::npos && cli.find("amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\")") != std::string::npos, "close runs from clientClose and stop, with this client's session");
@@ -952,6 +952,10 @@ static void u16_async_compute() {
     expect(seq_is_compute(c0) && seq_raw(c0) == 0ull && seq_ring_index(c0) == 1u, "compute seq 0 tagged properly");
     expect(seq_is_compute(c7) && seq_raw(c7) == 7ull && seq_ring_index(c7) == 1u, "compute seq 7 tagged properly");
     expect(seq_with_ring(7ull, false) == 7ull && seq_ring_index(7ull) == 0u, "GFX seq 7 untagged");
+    const uint64_t videoSeq = seq_with_vcn(0x100000007ull);
+    expect(seq_is_vcn(videoSeq) && !seq_is_compute(videoSeq) && seq_ring_index(videoSeq) == 2u &&
+           seq_raw(videoSeq) == 0x100000007ull && !seq_is_vcn(RDNA4N_SEQ_LAST) &&
+           !seq_tags_valid(videoSeq | RDNA4N_SEQ_RING_COMPUTE), "VCN seq uses only its own ring tag");
 
     // 3. cs_parse with allowCompute=false vs allowCompute=true (including mixed-IP rejection).
     CsView v {};
@@ -972,8 +976,10 @@ static void u16_async_compute() {
     }
     {
         auto b = mk_cs(1);
-        set32(b, 32 + 20, 2u);
-        expect_u("unknown ipType 2 rejected even with allowCompute=true", cs_parse(b.data(), (uint32_t)b.size(), &v, true), kBadArg);
+        set32(b, 32 + 20, RDNA4N_HW_IP_VCN_UNIFIED);
+        expect_u("VCN is rejected without the video submit capability", cs_parse(b.data(), (uint32_t)b.size(), &v, true), kBadArg);
+        expect_u("VCN is accepted independently of Compute", cs_parse(b.data(), (uint32_t)b.size(), &v, false, true), kOk);
+        expect_u("VCN is routed to the unified ring", v.ipType, RDNA4N_HW_IP_VCN_UNIFIED);
     }
 
     // 4. MEC compute packet builder (no CONTEXT_CONTROL, INDIRECT_BUFFER_VALID set, raw seq in kernel slot, tagged seq in user fence).

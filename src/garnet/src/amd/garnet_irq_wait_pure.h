@@ -74,6 +74,10 @@ constexpr bool should_wake_on_iv(uint8_t srcId) {
     return srcId == 181u || srcId == 0u || (srcId >= 183u && srcId <= 185u);
 }
 
+constexpr bool should_wake_on_vcn_iv(uint8_t clientId, uint8_t srcId) {
+    return srcId == 119u && (clientId == 0x10u || clientId == 0x0eu);
+}
+
 // Epoch check under the leaf wait lock prevents lost wakeups between condition check and sleep.
 constexpr bool should_sleep_for_epoch(uint64_t epochBeforeCheck, uint64_t epochUnderLock) {
     return epochBeforeCheck == epochUnderLock;

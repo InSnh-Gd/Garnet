@@ -56,6 +56,7 @@ void n1c_set_kill_switch(bool on);
 // until Hello succeeded. Locking is described in the contract: all but QueryInfo / ReadRegs / WaitSeq take the client lock.
 IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t flags, uint64_t out[4]);
 IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *out, uint64_t *chipInfo);
+IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out);
 IOReturn n1c_read_regs(const N1cRef &ref, uint64_t dwordOff, uint64_t count, uint64_t instance, uint32_t *out);
 IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64_t out[4]);
 IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle);
@@ -75,6 +76,10 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
 // (CP EOP src_id 181, VM fault 0, CP errors 183..185). Leaf-locked and safe when no waiters exist.
 void n1c_irq_notify();
 bool n1c_irq_wait_enabled();
+bool n1c_irq_wait_enabled(const BringupContext *ctx);
+uint64_t n1c_irq_epoch();
+void n1c_irq_relax(bool irqOn, uint64_t elapsedNs, uint64_t remainingNs, uint64_t epochBeforeCheck);
+void n1c_video_strike(uint64_t appKey);
 void n1c_irq_wait_stats(uint64_t *sleeps, uint64_t *wakes);
 // ---- ABI 1.1 (kext 0.0.603, native S2a): the scanout selectors 9..14. Same shape rules as the selectors above (the client checked counts and
 // sizes exactly); all need Hello. Lock order: gCliLock, then the scanout (DCN) lock inside rdna4dcn::scan*. ABI 1.1 scanout contract.

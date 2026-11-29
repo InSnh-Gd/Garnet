@@ -52,6 +52,7 @@ navi44 psp_14_0_2_ta     21b8898e56524240c19a1f834fcea3dde7d98c33044658a1641f0cb
 navi44 sdma_7_0_0        beaafb53993a106edd392392d5896245ae2a957c6d0f495d0002eec72ad8ad38
 navi44 smu_14_0_2        1b2054e3f710d1ab8dbdf6ff35914ad376b51caa6337831260c955add874b2ee
 shared dcn_4_0_1_dmcub   74b567655ac89bfe03389b660e973dc3c067aebd464c6389a071662cfbe6237f
+shared vcn_5_0_0        9a0ab35bf157c835cbbc4a207ba819ea0111e2a65fe7f8c20910ffff3122f903
 "
 
 while read -r chip name want; do

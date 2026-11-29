@@ -134,6 +134,14 @@ struct BringupContext {
 	bool gfxOffSleepObserved = true;
 	uint32_t smuVersion = 0x660001;
 };
+namespace vcn5 {
+static bool quiescedBeforeSmu;
+static IOReturn quiesce(BringupContext &ctx) {
+	quiescedBeforeSmu = ctx.smu.postWake;
+	return kIOReturnSuccess;
+}
+static void resume(BringupContext &) {}
+}
 static bool gSmuSeqHeld = false;
 struct SmuSeq {
 	bool held = true;
@@ -842,6 +850,7 @@ static void wakeSleepAcknowledgement() {
 		disarmForSleepOrderOk = false;
 		rdna4dcn::dmubSuspendCalls = 0;
 		rdna4dcn::dmubSuspendedBeforeSmu = false;
+		amdgpu::vcn5::quiescedBeforeSmu = false;
 		std::thread sleep([&] {
 			GarnetDriver::sleepWakeCallback(&driver, nullptr,
 			    shutdown ? kIOMessageSystemWillPowerOff : kIOMessageSystemWillSleep, nullptr, &transition, 0);
@@ -857,6 +866,7 @@ static void wakeSleepAcknowledgement() {
 		       "sleep/shutdown blocks transitions and disarms primary FAMS2/SubVP before DMUB suspend and SMU event");
 		expect(rdna4dcn::dmubSuspendCalls == 1 && rdna4dcn::dmubSuspendedBeforeSmu,
 		       "DAL DMUB CW4 ring suspends and drains before SMU sleep/shutdown event and ACK");
+		expect(amdgpu::vcn5::quiescedBeforeSmu, "VCN quiesces before the SMU sleep/shutdown event");
 		fb.dpmsLock.beforeLock = nullptr;
 		const auto maps = fb.optc.maps;
 		fb.fUclkFloor = AMDGarnetPrimaryFramebuffer::UclkFloor::Unmanaged;

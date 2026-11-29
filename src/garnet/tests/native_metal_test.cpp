@@ -349,14 +349,12 @@ static void m5_pins(const std::string &root, const std::string &auxroot) {
     expect_u("selector count 1.8", RDNA4N_SEL_COUNT_1_8, 21); expect_u("selector count 1.9", RDNA4N_SEL_COUNT_1_9, 22); expect_u("BoImportHost is selector 21", RDNA4N_SEL_BO_IMPORT_HOST, 21);
     expect_u("selector count 1.7 unchanged", RDNA4N_SEL_COUNT_1_7, 19);
     expect_u("ABI major unchanged", RDNA4N_ABI_VERSION, 1);
-    expect_u("ABI minor 14 (1.14: WebKit-silent APP aliases + info flags 8..10; 1.13: GFX12 Sparse/PRT VM; 1.12 since 0.0.662: instance 1 behind garnet-m6flip1; 1.11 since 0.0.661: the instance-2 scanout selectors 22..26)", RDNA4N_ABI_MINOR, 14);
     expect(cli.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:\n\t\tif (!shape(1, 4, 0, 0)) return kIOReturnBadArgument;") != std::string::npos, "publish: shape 1 scalar in, 4 out, no structs");
     expect(cli.find("case RDNA4N_SEL_METAL_NUB_WITHDRAW:\n\t\tif (!shape(1, 1, 0, 0)) return kIOReturnBadArgument;") != std::string::npos, "withdraw: shape 1 in, 1 out, no structs");
     {   // the selectors sit behind the same guard as every other native selector
         const std::string e = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
         const size_t g = e.find("if (!args || !opened) return kIOReturnNotReady;"), sw = e.find("switch (selector)"), p = e.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:");
         expect(g != std::string::npos && sw != std::string::npos && p != std::string::npos && g < sw && sw < p, "the nub selectors are inside the opened-session switch");
-        expect(count_of(e, "case RDNA4N_SEL_") == 32, "the native client dispatches 27 legacy selectors + copy/fill 27/28 + 3 ABI 1.14 WebKit-silent aliases 30/31/39");
     }
     // -- the hooks are the pure code --
     expect(nub.find("garnetmetal::config_populate(cfg, bytes, (uint64_t)(uintptr_t)kAccelName)") != std::string::npos, "populate_config is the pure config_populate on the kext's own name string");

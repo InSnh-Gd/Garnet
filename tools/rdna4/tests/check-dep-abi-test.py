@@ -43,7 +43,8 @@ def main():
         run(mesa, m2v)
 
         cases = (
-            (r"(#define\s+RDNA4N_ABI_MINOR\s+)14u", r"\g<1>13u", "RDNA4N_ABI_MINOR"),
+            (r"(#define\s+RDNA4N_ABI_MINOR\s+)[1-9]\d*u", r"\g<1>0u", "RDNA4N_ABI_MINOR"),
+            (r"(#define\s+RDNA4N_SEQ_RING_VCN\s+)\([^\n]+?\)", r"\g<1>(1ull << 60)", "RDNA4N_SEQ_RING_VCN"),
             (r"(#define\s+RDNA4N_CAP_VM_PRT\s+)\([^\n]+?\)", r"\g<1>(1u << 3)", "RDNA4N_CAP_VM_PRT"),
             (r"(RDNA4N_SEL_BOCREATE_APP\s*=\s*)30", r"\g<1>40", "RDNA4N_SEL_BOCREATE_APP"),
             (r"(#define\s+RDNA4N_SCAN_MAX_SLOTS\s+)3u", r"\g<1>1u", "RDNA4N_SCAN_MAX_SLOTS"),
@@ -76,7 +77,7 @@ def main():
                                                  if match[1] == "detect_stage" else '"garnetx_detect_stage"'),
                                   shaders.read_text()))
         run(mesa, m2v, "RDNA4XL binding", fixture / CHECKER.relative_to(REPO))
-    print("check-dep-abi-test: 8 checks passed")
+    print("check-dep-abi-test: 9 checks passed")
 
 
 if __name__ == "__main__":

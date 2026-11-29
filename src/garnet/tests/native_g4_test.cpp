@@ -110,15 +110,20 @@ static void t3_selectors() {
     using namespace policy;
     uint32_t nAllowed = 0;
     for (uint32_t sel = 0; sel < 64; sel++) {
-        const bool want = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 27 || sel == 28 || sel == 30 || sel == 31 || sel == 39;
-        expect(selector_allowed_for_app(sel) == want, "T3: an APP reaches exactly 0, 1, 3..8, 21, 27..28 and ABI 1.14 WebKit-silent aliases 30, 31, 39 (29 reserved for VCN5)");
+        const bool helper = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 29 || sel == 30 || sel == 31 || sel == 39;
+        const bool want = helper || sel == 27 || sel == 28;
+        expect(selector_allowed_for_app(sel) == want, "T3: an APP retains copy/fill and can query video metadata");
+        expect(selector_allowed_for_app(sel, true) == helper, "T3: a video helper may call only its unprivileged selector set");
         if (selector_allowed_for_app(sel)) { nAllowed++; expect(selector_allowed_for_windowserver(sel) && selector_allowed(true, sel), "T3: the APP set is inside WindowServer's set"); }
     }
-    expect_u("T3: fourteen selectors including bounded buffer operations and ABI 1.14 WebKit-silent aliases", nAllowed, 14);
+    expect_u("T3: fifteen APP selectors including QueryVideo", nAllowed, 15);
     expect_u("T3: canonical alias 30 -> 3", canonical_app_selector(RDNA4N_SEL_BOCREATE_APP), RDNA4N_SEL_BOCREATE);
     expect_u("T3: canonical alias 31 -> 21", canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP), RDNA4N_SEL_BO_IMPORT_HOST);
     expect_u("T3: canonical alias 39 -> 27", canonical_app_selector(RDNA4N_SEL_BUFFER_COPY_APP), RDNA4N_SEL_BUFFER_COPY);
-    expect(!selector_allowed_for_app(29u), "T3: selector 29 reserved for VCN 5.0 (refused in ABI 1.14)");
+    expect(video_helper_name("VTDecoderXPCSer") && video_helper_name("VTEncoderXPCSer") &&
+           video_helper_name("VTDecoderXPCServ") && video_helper_name("VTEncoderXPCServ") && video_helper_name("GarnetVideoDec") &&
+           !video_helper_name("VTDecoderXPCSe") && !video_helper_name("VTDecoderXPCSer2") && !video_helper_name("WindowServer"),
+           "T3: only exact video helper process names match");
     expect(!selector_allowed_for_app(RDNA4N_SEL_READREGS), "T3: never ReadRegs");
     for (uint32_t sel = RDNA4N_SEL_SCAN_QUERY; sel <= RDNA4N_SEL_SCAN_RELEASE; sel++) expect(!selector_allowed_for_app(sel), "T3: never the scanout set 9..14");
     for (uint32_t sel = 15; sel <= 20; sel++) expect(!selector_allowed_for_app(sel), "T3: never DAL / mode trial / hold / release / nub publish / withdraw");
@@ -260,7 +265,9 @@ static void t5_budget() {
     }
     expect(RDNA4N_INFO_R_BUDGET_FLAGS == 3u && RDNA4N_INFO_R_BUDGET_CAP_LO == 4u && RDNA4N_INFO_R_BUDGET_CAP_HI == 5u && RDNA4N_INFO_R_BUDGET_AVAIL_LO == 6u && RDNA4N_INFO_R_BUDGET_AVAIL_HI == 7u, "T5: the ABI indices");
     expect(sizeof(((rdna4n_info *)nullptr)->reserved) / sizeof(uint32_t) == 8, "T5: reserved[] has eight words (the struct size is unchanged)");
-    expect_u("T5: ABI minor 14", RDNA4N_ABI_MINOR, 14);
+    expect_u("T5: ABI minor 15", RDNA4N_ABI_MINOR, 15);
+    static_assert(RDNA4N_SEL_QUERY_VIDEO == 29 && sizeof(rdna4n_video_info) == 64);
+    static_assert(sizeof(rdna4n_info) == 192 && offsetof(rdna4n_info, reserved) == 160);
 }
 
 // ---- T6 -------------------------------------------------------------------------------------------------------------------------------------------------
@@ -347,7 +354,6 @@ static void t8_pins(const std::string &root) {
     // version and ABI
     expect(garnet_test_ver::plist_matches_version(root, plist), "T8: Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(root, engh), "T8: native client matches single version source");
-    expect(abi.find("#define RDNA4N_ABI_MINOR     14u ") != std::string::npos, "T8: ABI minor 14");
     expect(abi.find("#define RDNA4N_BUDGET_VALID (1u << 0)") != std::string::npos && abi.find("#define RDNA4N_BUDGET_APP   (1u << 1)") != std::string::npos, "T8: the budget flags are in the ABI header");
     // the latch: one reader, latched once, needs multi
     expect_u("T8: boot-arg garnet-apps is read in exactly one place in the whole kext", count_of(eng, "PE_parse_boot_argn(\"garnet-apps\""), 1);
@@ -378,7 +384,7 @@ static void t8_pins(const std::string &root) {
            "T8: an APP session is marked right after the open, before the client is returned; a refused mark closes it again");
     // the selector gate
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
-    expect(in_order(ext, { "if (!args || !opened) return kIOReturnNotReady;", "if (!rdna4native::policy::selector_allowed(adminClient, selector)) {", "if (appSession && !rdna4native::policy::selector_allowed_for_app(selector)) {",
+    expect(in_order(ext, { "if (!args || !opened) return kIOReturnNotReady;", "if (!rdna4native::policy::selector_allowed(adminClient, selector)) {", "if (appSession && !rdna4native::policy::selector_allowed_for_app(selector, videoHelper)) {",
                            "return kIOReturnNotPrivileged;", "switch (selector) {" }),
            "T8: the APP gate sits after the opened check and the WindowServer gate and BEFORE the switch (reachable for every selector)");
     { const size_t a = ext.find("if (appSession && "), b = ext.find("switch (selector) {");

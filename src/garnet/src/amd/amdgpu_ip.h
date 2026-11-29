@@ -351,6 +351,8 @@ namespace PPSMC {
     constexpr uint32_t GetDpmFreqByIndex          = 0x1F;
     constexpr uint32_t AllowGfxOff                = 0x28;
     constexpr uint32_t DisallowGfxOff             = 0x29;
+    constexpr uint32_t PowerUpVcn                 = 0x2A;
+    constexpr uint32_t PowerDownVcn               = 0x2B;
     // v0.1.29 — AC/DC source notify. Upstream smu_smc_hw_setup sends
     // this after RunDcBtc. Param: 0=DC, 1=AC. Opcode per upstream
     // smu_v14_0_2_ppsmc.h (#define PPSMC_MSG_NotifyPowerSource 0x35).

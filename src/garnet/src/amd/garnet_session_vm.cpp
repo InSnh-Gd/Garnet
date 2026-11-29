@@ -1,6 +1,7 @@
 // garnet_session_vm.cpp — Native VM page tables, VMID pool, session open/close,
 // scanout pins/selectors, and display mode/DAL selectors (split from native_s1c.cpp).
 #include "garnet_submit_internal.hpp"
+#include "garnet_vcn_ring.h"
 
 namespace amdgpu {
 
@@ -17,6 +18,36 @@ bool gVmidPoolInited;
 bool gVmid8Dead;
 bool gVmidCtxReady[rdna4vmid::kSlots];
 thread_t gG1OpenThread;
+
+kern_return_t vcn5::mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs) {
+    if (!vmid_ok(vmid)) return kIOReturnBadArgument;
+    const auto &dev = *ctx.dev;
+    const auto &hub = ctx.gmc.mmhub;
+    if (!hub.gart_enabled || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
+    const uint64_t base = dev.ip.getBase(hub.ip, hub.base_idx);
+    const uint64_t regLimit = dev.rmmioSize / 4;
+    auto checkReg = [base, regLimit](uint32_t reg, uint64_t delta, uint32_t &address) {
+        const uint64_t offset = base + reg + delta;
+        if (!reg || offset >= regLimit || offset > UINT32_MAX / 4) return false;
+        address = static_cast<uint32_t>(offset);
+        return true;
+    };
+    const uint64_t addrDelta = uint64_t{vmid} * hub.ctx_addr_distance;
+    const uint64_t boundDelta = addrDelta - hub.ctx_addr_distance;
+    const uint64_t engineDelta = uint64_t{kGartInvalidateEngine} * hub.eng_distance;
+    const bool valid = hub.ctx_distance && hub.ctx_addr_distance && hub.eng_distance &&
+        checkReg(hub.ctx1_cntl, uint64_t{vmid - 1} * hub.ctx_distance, regs.contextControl) &&
+        checkReg(hub.ctx0_pt_base_lo, addrDelta, regs.baseLo) &&
+        checkReg(hub.ctx0_pt_base_hi, addrDelta, regs.baseHi) &&
+        checkReg(hub.ctx1_pt_start_lo, boundDelta, regs.startLo) &&
+        checkReg(hub.ctx1_pt_start_hi, boundDelta, regs.startHi) &&
+        checkReg(hub.ctx1_pt_end_lo, boundDelta, regs.endLo) &&
+        checkReg(hub.ctx1_pt_end_hi, boundDelta, regs.endHi) &&
+        checkReg(hub.vm_invalidate_eng0_sem, engineDelta, regs.invalidateSemaphore) &&
+        checkReg(hub.vm_invalidate_eng0_req, engineDelta, regs.invalidateRequest) &&
+        checkReg(hub.vm_invalidate_eng0_ack, engineDelta, regs.invalidateAck);
+    return valid ? kIOReturnSuccess : kIOReturnUnsupported;
+}
 
 // Return a session's page-table blocks to the reserve (never to vram_alloc). Caller holds gCliLock.
 void pt_release_blocks(Session *s) {
@@ -380,6 +411,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
     IOLockUnlock(gCliLock);
     bool leak = hung_now();
     if (!leak && !own_wait(s)) leak = true;            // a timeout here latched the hang (switch ON: or left this slot's work unproven)
+    if (vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s)) != kIOReturnSuccess) leak = true;
     const bool ownIdle = !leak;
     uint32_t nBos = 0, nHost = 0; uint64_t vramB = 0, gttB = 0, hostB = 0;
     bool hadVisDcc = false;
@@ -507,6 +539,31 @@ IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t flags, uint64
     return rc;
 }
 
+IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
+    Session *session = sess_lock(ref, true);
+    if (!session) return kIOReturnNotReady;
+    const auto &ctx = *gCtx;
+    const uint32_t status = __atomic_load_n(&ctx.vcn.probeStatus, __ATOMIC_ACQUIRE);
+    const uint32_t mask = status & 0x3u;
+    if (mask) {
+        *out = {};
+        out->vcn_fw_version = ctx.fw.vcnVersion;
+        out->vcn_flags = status & vcn5::kProbeDpg ? RDNA4N_VIDEO_DPG : 0;
+        for (uint32_t index = 0; index < 2; ++index) {
+            if (!(mask & (1u << index))) continue;
+            const auto &instance = ctx.dev->vcnDiscovery.instances[index];
+            out->vcn_ip_version = (uint32_t{instance.ip.major} << 16) |
+                                  (uint32_t{instance.ip.minor} << 8) | instance.ip.revision;
+            out->vcn_codec_disable_mask |= instance.codecDisableMask;
+            if (!(instance.directionDisableMask & 0x40)) out->vcn_flags |= RDNA4N_VIDEO_DECODE;
+            if (!(instance.directionDisableMask & 0x80)) out->vcn_flags |= RDNA4N_VIDEO_ENCODE;
+            ++out->vcn_num_instances;
+        }
+    }
+    sess_unlock(session);
+    return mask ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
 IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (!sess_hello(ref)) return kIOReturnNotReady;
     Session *s = sess_peek(ref);
@@ -516,7 +573,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     const IPVersion v = c.dev->ip.getVersion(IPBlock::GC);
     const uint64_t em = emitted_now();
     o->abi_version = RDNA4N_ABI_VERSION; o->kext_build = kN1cKextBuild;
-    o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO | (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
+    o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO |
+               (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
+               (vcn5::submit_mask(c) ? RDNA4N_CAP_VCN_UNIFIED : 0u) |
                (hung_now() ? RDNA4N_INFO_HUNG : 0u) | (native_s1b_state().positivePass ? RDNA4N_INFO_S1B_POSITIVE : 0u) |
                (native_s1b_state().gate == kGateOn ? RDNA4N_INFO_NATIVE_BOOT : 0u) |
                ((garnetmetal_ready() && !hung_now()) ? RDNA4N_INFO_READY : 0u) |

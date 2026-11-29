@@ -5,11 +5,11 @@
 //
 #pragma once
 #include "amdgpu_ip.h"
-class IpDiscovery;
+#include "../ipdiscovery.hpp"
 
 namespace amdgpu {
 // Returns true when every block the bring-up needs (GC, MP0, MP1, MMHUB,
 // OSSSYS, HDP, SDMA0, NBIO) resolved. SDMA1 and GMC are optional.
-bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table);
+bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table, IpDiscovery::VcnInfo &video);
 const char *ip_block_name(IPBlock b);
 }

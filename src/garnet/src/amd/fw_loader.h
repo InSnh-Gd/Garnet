@@ -28,6 +28,7 @@ struct FwLoaderState {
     bool imuPresent { false }, rlcPresent { false }, cpPresent { false },
          sdmaPresent { false }, mesPresent { false }, smuPresent { false },
          dmubPresent { false };
+    uint32_t vcnVersion { 0 };
 };
 
 // Decode every embedded blob into payload entries (no hardware access).

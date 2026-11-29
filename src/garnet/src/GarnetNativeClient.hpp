@@ -51,6 +51,7 @@ private:
 	bool           adminClient { false };   // 0.0.612: admitted as an administrator (root). false = admitted by the uid-88 rule: it reaches only the selectors of rdna4native::policy::selector_allowed
 	bool           wsSession { false };     // 0.0.627 (G2): admitted by the uid-88 (WindowServer) rule (policy reason kReasonWindowServer): THIS client's session is WindowServer's
 	bool           appSession { false };    // 0.0.640 (G4): admitted by the allow-list rule (policy reason kReasonApp): an ordinary user application, limited to rdna4native::policy::selector_allowed_for_app
+	bool           videoHelper { false };
 	uint64_t       appKey { 0 };            // 0.0.641: the opener's executable-name key (GarnetAppKey.h) when admitted as an APP; the strike count's key
 	uint32_t       sessSlot { 0 };          // 0.0.627 (G2): this client's session (amdgpu::N1cRef): slot 0..7 = VMID 8..15 ...
 	uint32_t       sessId { 0 };            // ... and the id of its open (0 = none). Every engine call carries both; a stale pair is refused.

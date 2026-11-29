@@ -257,6 +257,63 @@ void test_dual_domain_gfx_and_compute_eviction() {
 	check(pool.grab(2u, 0x2000u, 1u, g) == rdna4vmid::Result::Ok && g.vmid == 15u && g.stolen, "steal succeeds after Compute retires");
 }
 
+void test_mmhub_pool_is_independent() {
+	using namespace rdna4vmid;
+	FenceMock fence {};
+	Pool gfx;
+	Pool video;
+	gfx.init(&FenceMock::reached, &fence, 0x1ff);
+	video.init(&FenceMock::reached, &fence, kMmhubReserved);
+	Grant grant {};
+	check(gfx.grab(42, 0x1000, 1, grant) == Result::Ok && grant.vmid == 9,
+	      "GFX starts its own pool at VMID 9");
+
+	bool allContexts = true;
+	for (uint32_t slot = 0; slot < 8; ++slot) {
+		const uintptr_t owner = 42 + slot;
+		allContexts &= video.grab(owner, 0x1000 + slot * 0x1000, 1, grant) == Result::Ok && grant.vmid == 8 + slot;
+		video.noteSubmit(grant.vmid, kDomainVcn0 + (slot & 1), 10 + slot);
+	}
+	check(allContexts, "MMHUB uses exactly CONTEXT8..15, including for a GFX session with its own VMID");
+	fence.completed[kDomainGfx] = 30;
+	fence.completed[kDomainCompute] = 30;
+	fence.completed[kDomainVcn1] = 10;
+	check(video.grab(77, 0x20000, 1, grant) == Result::Busy && grant.waitDomain == kDomainVcn0 && grant.waitSeq == 10,
+	      "GFX, compute and the other VCN instance cannot retire a pending MMHUB slot");
+	fence.completed[kDomainVcn0] = 10;
+	check(video.grab(77, 0x20000, 1, grant) == Result::Ok && grant.stolen && grant.vmid == 8 &&
+	      grant.prevOwner == 42 && gfx.ownerOf(9) == 42,
+	      "only the retired MMHUB slot is evicted and the owner's GFX binding stays live");
+}
+
+void test_mmhub_recycle_preserves_owner_when_unbind_fails() {
+	using namespace rdna4vmid;
+	struct Unbind {
+		uint32_t programmedVmid = 8;
+		bool flushConfirmed = false;
+		static bool run(void *context, uint32_t vmid) {
+			auto &state = *static_cast<Unbind *>(context);
+			if (state.programmedVmid != vmid || !state.flushConfirmed) return false;
+			state.programmedVmid = 0;
+			return true;
+		}
+	} unbind;
+	Pool video;
+	video.init(nullptr, &unbind, 0xfeff, &Unbind::run);
+	Grant grant {};
+	if (video.grab(10, 0x1000, 1, grant) != Result::Ok) {
+		check(false, "initial MMHUB binding");
+		return;
+	}
+	check(video.grab(11, 0x2000, 1, grant) == Result::Busy &&
+	      !grant.vmid && video.vmidOf(10) == 8 && !video.vmidOf(11),
+	      "unconfirmed MMHUB unbind keeps the old lease visible for teardown");
+	unbind.flushConfirmed = true;
+	check(video.grab(11, 0x2000, 1, grant) == Result::Ok &&
+	      grant.stolen && grant.prevOwner == 10 && !unbind.programmedVmid,
+	      "reassignment requires the old root to be detached even if no new job is emitted");
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +321,8 @@ int main() {
 	test_sparse_pt_rollback_and_range();
 	test_in_flight_prevents_steal();
 	test_dual_domain_gfx_and_compute_eviction();
+	test_mmhub_pool_is_independent();
+	test_mmhub_recycle_preserves_owner_when_unbind_fails();
 	std::printf("vmid_pool_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

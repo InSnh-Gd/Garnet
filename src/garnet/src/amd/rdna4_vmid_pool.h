@@ -9,10 +9,14 @@ constexpr uint32_t kFirst = 1u;
 constexpr uint32_t kLast = 15u;
 constexpr uint32_t kSlots = 16u;
 constexpr uint32_t kMaxDomains = 4u;
+constexpr uint32_t kDomainVcn0 = 0u;
+constexpr uint32_t kDomainVcn1 = 1u;
 constexpr uint32_t kDomainGfx = 2u;
 constexpr uint32_t kDomainCompute = 3u;
+constexpr uint32_t kMmhubReserved = 0xffu;
 
 using FenceReached = bool (*)(void *, uint32_t, uint64_t);
+using DetachRoot = bool (*)(void *, uint32_t);
 enum class Result { Ok, Busy, Exhausted };
 
 struct Grant {
@@ -38,6 +42,7 @@ class Pool {
         bool fencePending[kMaxDomains] {};
     } slots_[kSlots] {};
     FenceReached reached_ = nullptr;
+    DetachRoot detachRoot_ = nullptr;
     void *context_ = nullptr;
     uint32_t reservedMask_ = 1u;
     uint64_t age_ = 0;
@@ -63,6 +68,7 @@ class Pool {
         return true;
     }
     Result grantNew(uintptr_t owner, uint64_t pd, uint64_t tlbSeq, bool pinGrant, Grant &out) {
+        if (detachRoot_ && vmidOf(owner)) return Result::Exhausted;
         if (starved_) {
             if (!reached_ || !reached_(context_, starveDomain_, starveSeq_)) {
                 out.waitDomain = starveDomain_;
@@ -123,6 +129,10 @@ class Pool {
 
         Slot &slot = slots_[candidate];
         const uintptr_t oldOwner = slot.owner;
+        if (oldOwner && detachRoot_ && !detachRoot_(context_, candidate)) {
+            ++stats_.busy;
+            return Result::Busy;
+        }
         slot.owner = owner;
         slot.pd = pd;
         slot.boundSeq = 0;
@@ -155,9 +165,10 @@ class Pool {
     }
 
 public:
-    void init(FenceReached cb, void *context, uint32_t reservedMask = 0u) {
+    void init(FenceReached cb, void *context, uint32_t reservedMask = 0u, DetachRoot detachRoot = nullptr) {
         for (uint32_t i = 0; i < kSlots; ++i) slots_[i] = Slot {};
         reached_ = cb;
+        detachRoot_ = detachRoot;
         context_ = context;
         reservedMask_ = reservedMask | 1u;
         age_ = 0;

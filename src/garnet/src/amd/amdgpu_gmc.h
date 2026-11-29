@@ -188,6 +188,8 @@ struct HubContext {
     int       base_idx { 0 };
 };
 
+constexpr uint32_t kGartInvalidateEngine = 17;
+
 // GMC controller state. Populated by gmc_init().
 struct GMCContext {
     bool      inited { false };
@@ -379,6 +381,7 @@ kern_return_t gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
 // wait while ON (allocated in GarnetDriver::start, never freed). gTlb83S: the counters (item 2) and the `acked` line cap (item 3).
 extern volatile uint32_t gTlb83On;
 extern IOLock *gTlb83Lock;
+extern IOLock *gMmhubInvalidateLock;
 extern rdna4_tlb83_stats gTlb83S;
 
 // set_fault_enable_default — port of mmhub_v4_1_0_set_fault_enable_default

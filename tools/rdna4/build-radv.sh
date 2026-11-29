@@ -16,8 +16,9 @@ OUT=$(dep_output "${OUT:?output directory required}" "$repo")
 OUT=$(dep_output "$OUT" "$SRC")
 mkdir -p "$OUT"
 rm -rf "$OUT/build"
+LDFLAGS="${LDFLAGS:+$LDFLAGS }-framework CoreGraphics" \
 meson setup "$OUT/build" "$SRC" -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers=amd -Dplatforms=macos \
-    -Dllvm=disabled -Damd-use-llvm=false -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
+    -Dvideo-codecs=all -Dllvm=disabled -Damd-use-llvm=false -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
     -Dgles2=disabled -Dspirv-tools=disabled -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false \
     -Dbuild-aco-tests=false >&2
 ninja -C "$OUT/build" src/amd/vulkan/libvulkan_radeon.dylib >&2

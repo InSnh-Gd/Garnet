@@ -25,6 +25,7 @@
 #include <sstream>
 #include "amd/garnet_submit_pure.h"
 #include "amd/garnet_multisession_pure.h"
+#include "amd/native_hostimport_pure.h"
 #include "GarnetNativeABI.h"
 
 using namespace rdna4native;
@@ -391,6 +392,39 @@ static void l4_huge_2m_rollback() {
     expect(entry_is_prt(prtLeaf), "PRT leaf active after retry");
 }
 
+static void mmhub_session_leaves() {
+    amdgpu::test_reset(256ull << 20, 256ull << 20);
+    amdgpu::Session session;
+    amdgpu::PtMem memory{ &session };
+    session.rootPa = memory.alloc_page();
+    constexpr uint64_t ibVa = 0x2000, importedVa = 0x200000, vramVa = 0x400000, prtVa = 0x600000;
+    constexpr uint64_t importedPages[] = {0x900000000ull, 0x900003000ull};
+    constexpr uint64_t privatePages[] = {0x910000000ull, 0x910004000ull, 0x910009000ull, 0x91000f000ull};
+    expect_u("MMHUB private IB map", pt_map_pages(session.rootPa, ibVa, 4, privatePages,
+                                                 kPteFlagsRwx & ~kPteWrite, memory), kOk);
+    for (size_t page = 0; page < 4; ++page) {
+        uint64_t leaf = 0;
+        expect_u("MMHUB private IB resolves across the arena", pt_walk(session.rootPa, ibVa + page * kPage, memory, &leaf),
+                 privatePages[page]);
+        expect_u("MMHUB private IB leaf is marked and read-only", leaf & ((1ull << 63) | kPteRead | kPteWrite),
+                 (1ull << 63) | kPteRead);
+    }
+    expect_u("MMHUB scattered host map", pt_map_pages_tx(session.rootPa, importedVa, 2, importedPages,
+        leaf_flags(RDNA4N_VM_PAGE_READABLE, false, true), memory), kOk);
+    expect_u("MMHUB huge VRAM map", pt_map_tx(session.rootPa, vramVa, kHuge2mPages, 0x920000000ull,
+        leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, false, false), memory, true), kOk);
+    expect_u("MMHUB sparse leaf map", pt_fill_tx(session.rootPa, prtVa, 1, kPtePrtLeaf, memory), kOk);
+    for (const uint64_t address : {importedVa, importedVa + kPage, vramVa, prtVa}) {
+        uint64_t leaf = 0;
+        (void)pt_walk(session.rootPa, address, memory, &leaf);
+        expect_u("MMHUB leaf marks bit 63", leaf >> 63, 1);
+    }
+    expect_u("MMHUB partial clear splits huge leaf", pt_unmap_tx(session.rootPa, vramVa, 1, memory), kOk);
+    uint64_t splitLeaf = 0;
+    (void)pt_walk(session.rootPa, vramVa + kPage, memory, &splitLeaf);
+    expect_u("MMHUB split leaf marks bit 63", splitLeaf >> 63, 1);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <repo> <generated-include>\n", argv[0]);
@@ -398,6 +432,7 @@ int main(int argc, char **argv) {
     }
     std::string root = argc > 1 ? argv[1] : ".";
     l0_generated(root, argv[2]); l1_partial_retry(); l2_global_reserve(); l3_sibling(); l4_huge_2m_rollback();
+    mmhub_session_leaves();
     std::printf("native_ptmem_production_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

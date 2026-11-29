@@ -804,6 +804,11 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
     if (ctx.dev == nullptr || ctx.tornDown) return kIOReturnSuccess;
     DeviceContext &dev = *ctx.dev;
     smu_idle_dpm_stop();
+    const kern_return_t videoResult = vcn5::teardown(ctx);
+    if (videoResult != kIOReturnSuccess) {
+        INIT_LOG("teardown refused (%#x): VCN DMA not quiescent", videoResult);
+        return videoResult;
+    }
     const kern_return_t gfxOffResult = gfx_off_teardown(dev, ctx.smu);
     if (gfxOffResult != kIOReturnSuccess) {
         INIT_LOG("teardown refused (%#x): cannot safely stop GC; retaining engine and DMA storage",

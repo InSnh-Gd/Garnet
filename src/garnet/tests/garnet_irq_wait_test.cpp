@@ -96,6 +96,9 @@ static void test_iv_wake_and_epoch() {
     check(should_wake_on_iv(183u) && should_wake_on_iv(184u) && should_wake_on_iv(185u), "CP errors wake waiters");
     check(!should_wake_on_iv(1u) && !should_wake_on_iv(180u) && !should_wake_on_iv(182u) && !should_wake_on_iv(255u),
           "unrelated IVs do not wake waiters");
+    check(should_wake_on_vcn_iv(0x10, 119) && should_wake_on_vcn_iv(0x0e, 119) &&
+          !should_wake_on_vcn_iv(0x0a, 119) && !should_wake_on_vcn_iv(0x10, 120),
+          "only unified VCN fence traps wake video waiters");
 
     check(should_sleep_for_epoch(10ull, 10ull), "same epoch allows sleep");
     check(!should_sleep_for_epoch(10ull, 11ull), "advanced epoch skips sleep (no lost wakeup)");

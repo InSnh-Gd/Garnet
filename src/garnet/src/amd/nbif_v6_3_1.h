@@ -44,7 +44,7 @@
 //   6. sdma_doorbell_range is exported but NOT called by doorbell_path_init —
 //      it belongs to the SDMA stage, exactly as in Linux (sdma_v7_0.c).
 //   7. Not ported (out of scope for the doorbell path): ih_doorbell_range,
-//      vcn/vpe_doorbell_range, ih_control, mc_access_enable, get_rev_id,
+//      vpe_doorbell_range, ih_control, mc_access_enable, get_rev_id,
 //      get_rom_offset, program_aspm/ltr, the RAS irq plumbing.
 //
 #pragma once
@@ -81,7 +81,7 @@
 
 // GDC "slave-to-AXI" doorbell routing entries. nbif_6_3_1_offset.h:1839-1846.
 // Entry 0 and 3 are GC (gc_doorbell_init); entry 2 is SDMA
-// (sdma_doorbell_range); entry 1 is IH, 4/5 are VCN/VPE (not ported).
+// (sdma_doorbell_range); entry 1 is IH, 4/5 are VCN routes.
 #define regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL                     0x01cb
 #define regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_BASE_IDX            2
 #define regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL                     0x01cd
@@ -298,6 +298,9 @@ kern_return_t nbif_v6_3_1_sdma_doorbell_range(DeviceContext &dev, int instance,
                                               bool use_doorbell,
                                               int doorbell_index,
                                               int doorbell_size);
+
+constexpr uint32_t nbif_vcn_doorbell(uint32_t instance) { return 0x312u + 8u * instance; }
+kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance, bool enable);
 
 // --- 5 ---------------------------------------------------------------------
 // nbif_v6_3_1_remap_hdp_registers (nbif_v6_3_1.c:135) + set_reg_remap.

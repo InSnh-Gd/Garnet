@@ -5,6 +5,8 @@
 //  kernel GFX ring dwords outside the live range (NOPs) and, after an ACKED MES unmap, the whole ring (NOPs), the CP write-back rptr / wptr words and the MQD memory
 //  (cp_gfx_mqd_init); they send MES RESET / REMOVE_QUEUE / ADD_QUEUE frames for GFX pipe 0 queue 0 (the doorbell writes are mes_submit_pkt's and ring_emit's own); and they clear the HUNG latch after a verified probe. REGISTER WRITES (0.0.626 correction of the 0.0.623 text "No MMIO register write", which was wrong): none of their own, but the paths they call write registers, all in the graphics block, the VM/TLB block or HDP: the doorbells (MES and ring), GRBM_GFX_CNTL twice (cp_map_gfx_kgq_mes -> cp_dump_gfx_hqd), the VMID-8 TLB-invalidate registers (setup_bo -> flush_vmid), the CONTEXT8 registers (program_root at open and close) and the HDP flush (amdgpu_hdp_flush). Nothing in DCN, PSP or SMU.
 #include "garnet_submit_internal.hpp"
+#include "garnet_vcn_ring.h"
+#include "native_hostimport_pure.h"
 #include "GarnetMetalNub.hpp"        // 0.0.612: hungLatched() writes Garnet,Ready = 0
 
 namespace amdgpu {
@@ -98,18 +100,19 @@ static bool irq_wait_boot_on() {
     return rdna4native::irqwait::latch_is_on(l);
 }
 
-bool n1c_irq_wait_enabled() {
-    if (gCtx == nullptr) return false;
-    return rdna4native::irqwait::active(gCtx->wantInterrupts, gCtx->ih.enabled,
-                                        gCtx->ih.enable_cpu_intr, irq_wait_boot_on());
+bool n1c_irq_wait_enabled(const BringupContext *ctx) {
+    return ctx && rdna4native::irqwait::active(ctx->wantInterrupts, ctx->ih.enabled,
+                                               ctx->ih.enable_cpu_intr, irq_wait_boot_on());
 }
+
+bool n1c_irq_wait_enabled() { return n1c_irq_wait_enabled(gCtx); }
 
 void n1c_irq_wait_stats(uint64_t *sleeps, uint64_t *wakes) {
     if (sleeps) *sleeps = __atomic_load_n(&gIrqWaitSleeps, __ATOMIC_RELAXED);
     if (wakes) *wakes = __atomic_load_n(&gIrqWaitWakes, __ATOMIC_RELAXED);
 }
 
-static inline uint64_t irq_epoch_now() {
+uint64_t n1c_irq_epoch() {
     return __atomic_load_n(&gIrqEpoch, __ATOMIC_ACQUIRE);
 }
 
@@ -132,8 +135,7 @@ static void irq_arm_ring_eop(uint32_t *ring, uint64_t startWc, uint32_t n, uint3
     ring[ring_idx(startWc + (uint64_t)(n - 6u), mask)] = rdna4native::irqwait::dw2_with_eop_int(dw[n - 6u]);
 }
 
-static void n1c_wait_relax(uint64_t elapsedNs, uint64_t remainingNs, uint64_t epochBeforeCheck) {
-    const bool irqOn = n1c_irq_wait_enabled();
+void n1c_irq_relax(bool irqOn, uint64_t elapsedNs, uint64_t remainingNs, uint64_t epochBeforeCheck) {
     const rdna4native::irqwait::WaitStep step = rdna4native::irqwait::next_step(irqOn, elapsedNs, remainingNs);
     if (step.action == rdna4native::irqwait::kActDelay1us) {
         IODelay(1);
@@ -153,11 +155,14 @@ static void n1c_wait_relax(uint64_t elapsedNs, uint64_t remainingNs, uint64_t ep
     clock_get_uptime(&nowAbs);
     const AbsoluteTime deadline = static_cast<AbsoluteTime>(nowAbs + deltaAbs);
     IOLockLock(wl);
-    if (rdna4native::irqwait::should_sleep_for_epoch(epochBeforeCheck, irq_epoch_now())) {
+    if (rdna4native::irqwait::should_sleep_for_epoch(epochBeforeCheck, n1c_irq_epoch())) {
         __atomic_fetch_add(&gIrqWaitSleeps, 1ull, __ATOMIC_RELAXED);
         (void)IOLockSleepDeadline(wl, &gIrqEvent, deadline, THREAD_UNINT);
     }
     IOLockUnlock(wl);
+}
+static void n1c_wait_relax(uint64_t elapsedNs, uint64_t remainingNs, uint64_t epochBeforeCheck) {
+    n1c_irq_relax(n1c_irq_wait_enabled(), elapsedNs, remainingNs, epochBeforeCheck);
 }
 uint32_t gSessSeqCounter = 0;
 volatile UInt32 gSessWs;
@@ -177,6 +182,12 @@ uint64_t gMappedLeakBytes;
 uint32_t gMappedLeakBos;
 uint64_t gVisOthers;
 static rdna4native::g4::StrikeTab gStrikes;
+void n1c_video_strike(uint64_t appKey) {
+    if (appKey) {
+        const uint32_t strikes = rdna4native::g4::strike_add(gStrikes, appKey);
+        N1C_LOG("VCN timeout: strike %u for application key %#llx", strikes, (unsigned long long)appKey);
+    }
+}
 volatile UInt32 gWsId;
 uint64_t gWsLastNs;
 static uint64_t gG5Since[rdna4native::g2::kMaxSessions];
@@ -349,9 +360,15 @@ bool own_wait(Session *s, bool *noBlame) {
     const uint64_t start = now_ns();
     bool stalled = false;
     if (noBlame != nullptr) *noBlame = false;
+    if (s->emittedVcn) {
+        uint64_t video[3] {};
+        const auto result = vcn5::wait_user(*gCtx, s->emittedVcn, s->failedVcn, kWaitCapNs, video);
+        const bool abortedButDrained = result == kIOReturnAborted && seq_raw(video[1]) >= s->emittedVcn;
+        if (!abortedButDrained && (result != kIOReturnSuccess || video[0])) return false;
+    }
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         if (rdna4native::g2::own_idle(retired_now(emitted_now()), own) &&
             (ownKcq == 0ull || rdna4native::g2::own_idle(kcq_retired_now(kcq_emitted_now()), ownKcq))) return true;
         if (hung_now()) return false;
@@ -384,7 +401,7 @@ static uint32_t ring_put_locked(const uint32_t *dw, uint32_t n, uint64_t seq, ui
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     const uint64_t t0 = now_ns();
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         sysmem_rmb();
         const uint32_t r = *cp.rptr_cpu & mask;
         if (ring_has_space(ring_free64(r, gWc, mask), n)) break;
@@ -510,7 +527,7 @@ static uint32_t submit_pooled(Session *s, const uint64_t *va, const uint32_t *by
     bool stallDone = false;
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         if (hung_now()) return hang_rc(true, false);
         if (sess_poisoned(s)) return rdna4native::g2::poison_rc(true);
         rdna4vmid::Grant grant {};
@@ -616,7 +633,7 @@ static uint32_t kcq_put_locked(const uint32_t *dw, uint32_t n, uint64_t rawSeq, 
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     const uint64_t t0 = now_ns();
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         sysmem_rmb();
         const uint32_t r = *cq.rptr_cpu & mask;
         const uint64_t emCheck = kcq_emitted_now();
@@ -723,7 +740,7 @@ static bool g2_recover(const rdna4native::g2::Guilty &g, Session *gs) {
         put = ring_put_locked(dw, 8u, probe, kOwnerKernel, 0u, nullptr) == kOk;
         const uint64_t t1 = now_ns();
         while (put && !ret) {
-            const uint64_t ep = irq_epoch_now();
+            const uint64_t ep = n1c_irq_epoch();
             ret = retired_now(emitted_now()) >= probe;
             verifyNs = now_ns() - t1;
             if (!ret && verifyNs >= kVerifyNs) break;
@@ -842,10 +859,129 @@ bool n1c_rings_busy() {
     return false;
 }
 
+static const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t bytes, uint32_t flags) {
+    if (!va_canonical(va) || !bytes) return nullptr;
+    const uint64_t start = va_strip(va);
+    for (const auto &map : session.maps) {
+        if (!map.size || !id_live(session.boUsed, RDNA4N_MAX_BOS - 1, map.handle) ||
+            (map.flags & flags) != flags || start < map.start) continue;
+        const uint64_t offset = start - map.start;
+        if (offset <= map.size && bytes <= map.size - offset) return &map;
+    }
+    return nullptr;
+}
+
+static bool video_write_mapped(void *context, uint64_t address, uint32_t bytes) {
+    const auto &session = *static_cast<const Session *>(context);
+    const auto *map = video_mapping(session, address, bytes, RDNA4N_VM_PAGE_WRITEABLE);
+    return map && !session.bo[map->handle].hro && !session.bo[map->handle].dcc;
+}
+
+static bool video_read(const Session &session, uint64_t va, uint32_t bytes, uint32_t *copy, uint32_t flags) {
+    const auto *map = video_mapping(session, va, bytes, flags);
+    if (!map) return false;
+    const auto &bo = session.bo[map->handle];
+    const uint64_t offset = map->off + (va_strip(va) - map->start);
+    if (offset > bo.size || bytes > bo.size - offset) return false;
+    auto &dev = *gCtx->dev;
+    if (bo.kind == kBoVis) {
+        const uint64_t vram = bo.mc - gCtx->gmc.vram_start + offset;
+        if (!bar0_range_ok(dev, vram, bytes)) return false;
+        for (uint32_t word = 0; word < bytes / 4; ++word) copy[word] = RBAR0_32(dev, vram + word * 4);
+        return true;
+    }
+    if (bo.kind == kBoGtt || bo.kind == kBoHost) {
+        auto *descriptor = bo.kind == kBoGtt ? bo.gmd : bo.hmd;
+        return descriptor && descriptor->readBytes(offset, copy, bytes) == bytes;
+    }
+    return false;
+}
+
+static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ibCount, uint64_t *sequence) {
+    if (session.emittedVcn) {
+        uint64_t status[3];
+        const auto waited = vcn5::wait_user(*gCtx, session.emittedVcn, session.failedVcn, kWaitCapNs, status);
+        if (waited != kIOReturnSuccess) return waited;
+        if (status[0]) return kIOReturnBusy;
+    }
+    vcn5::IbRange ranges[RDNA4N_MAX_IBS];
+    for (uint32_t index = 0; index < ibCount; ++index)
+        cs_ib(input, index, &ranges[index].address, &ranges[index].bytes);
+    constexpr uint64_t ibVa = 0x2000;
+    constexpr size_t arenaBytes = kVideoIbPages * kPage;
+    static_assert(ibVa + arenaBytes <= kVaFirst);
+    auto *copy = static_cast<uint32_t *>(IOMallocZero(arenaBytes));
+    if (!copy) return kIOReturnNoMemory;
+    const vcn5::IbMappings mappings {
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, kIbNeedFlags);
+        },
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, RDNA4N_VM_PAGE_READABLE);
+        },
+        video_write_mapped,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
+            return map && !owner.bo[map->handle].hro && !owner.bo[map->handle].dcc;
+        },
+        &session,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE);
+            return map && !owner.bo[map->handle].dcc;
+        },
+    };
+    vcn5::BatchUsage usage {};
+    const auto words = vcn5::stage_video_ibs(ranges, ibCount, copy, arenaBytes / sizeof(*copy), ibVa,
+                                            vcn5::kValidatedUserEngines, mappings, usage);
+    auto result = kIOReturnBadArgument;
+    if (words) {
+        if (!session.videoIbPa[0]) {
+            if (!own_wait(&session)) {
+                IOFree(copy, arenaBytes);
+                return kIOReturnTimeout;
+            }
+            IOLockLock(gCliLock);
+            PtMem memory {&session};
+            const auto snap = memory.snapshot();
+            uint32_t mapped = kNoMemory;
+            for (auto &pa : session.videoIbPa) {
+                pa = memory.alloc_page();
+                if (!pa) break;
+            }
+            if (session.videoIbPa[kVideoIbPages - 1])
+                mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
+                                      kPteFlagsRwx & ~kPteWrite, memory);
+            if (mapped != kOk) {
+                memory.rollback(snap, session.rootPa, ibVa, kVideoIbPages);
+                for (auto &pa : session.videoIbPa) pa = 0;
+            }
+            IOLockUnlock(gCliLock);
+            result = static_cast<IOReturn>(mapped);
+        }
+        if (session.videoIbPa[0]) {
+            for (uint32_t page = 0; page < kVideoIbPages; ++page)
+                bar0_memcpy_to_vram(*gCtx->dev, session.videoIbPa[page] - gCtx->gmc.vram_base_offset,
+                                    copy + page * (kPage / sizeof(*copy)), kPage);
+            const vcn5::UserIb ib {ibVa, static_cast<uint32_t>(words)};
+            uint64_t seq = 0;
+            result = vcn5::submit_user(*gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa,
+                                       ib, usage, session.videoInstanceMask, seq, session.failedVcn);
+            if (result == kIOReturnSuccess) {
+                __atomic_store_n(&session.emittedVcn, seq, __ATOMIC_RELEASE);
+                *sequence = seq_with_vcn(seq);
+            }
+        }
+    }
+    IOFree(copy, arenaBytes);
+    return result;
+}
+
 IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_t *seqOut) {
     if (!sess_hello(ref)) return kIOReturnNotReady;
     CsView v;
-    const uint32_t prc = cs_parse(in, size, &v, async_compute_on());
+    const uint32_t prc = cs_parse(in, size, &v, async_compute_on(), vcn5::submit_mask(*gCtx) != 0);
     if (prc != kOk) return (IOReturn)prc;
     smu_idle_dpm_note_activity(true, v.ipType == RDNA4N_HW_IP_COMPUTE);
     Session *s = sess_lock(ref, true);
@@ -856,6 +992,12 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
         if (gate != kOk) { rc = (IOReturn)gate; break; }
         if (!id_live(s->ctxUsed, RDNA4N_MAX_CTX, v.ctx)) { rc = kIOReturnNotFound; break; }
         const bool hasFence = (v.flags & RDNA4N_CS_HAS_FENCE) != 0u;
+        if (v.ipType == RDNA4N_HW_IP_VCN_UNIFIED) {
+            if (s->ws) { rc = kIOReturnNotPrivileged; break; }
+            if (hasFence) { rc = kIOReturnUnsupported; break; }
+            rc = submit_video(*s, in, v.nIbs, seqOut);
+            break;
+        }
         if (hasFence) {
             if (!id_live(s->boUsed, RDNA4N_MAX_BOS - 1, v.fenceHandle)) { rc = kIOReturnNotFound; break; }
             if (!cs_fence_in_bo(v.fenceOffset, s->bo[v.fenceHandle].size)) { rc = kIOReturnBadArgument; break; }
@@ -1024,7 +1166,7 @@ static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, ui
     uint64_t re = 0;
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         em = kcq_emitted_now();
         re = kcq_retired_now(em);
         if (sess_poisoned(s)) return kIOReturnAborted;
@@ -1052,6 +1194,12 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     Session *s = sess_peek(ref);
     if (s == nullptr) return kIOReturnNotReady;
     if (sess_poisoned(s)) return kIOReturnAborted;   // 0.0.627 (G2): a poisoned session's fences are failed
+    if (!seq_tags_valid(target)) return kIOReturnBadArgument;
+    if (seq_is_vcn(target)) {
+        const uint64_t raw = seq_raw(target);
+        if (raw > __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE)) return kIOReturnBadArgument;
+        return vcn5::wait_user(*gCtx, raw, s->failedVcn, wait_timeout_ns(timeoutNs), out);
+    }
     if (seq_is_compute(target)) return n1c_wait_kcq(s, target, timeoutNs, out);
     uint64_t res = 0;
     uint64_t em = emitted_now();
@@ -1062,7 +1210,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     uint64_t re = 0;
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
-        const uint64_t ep = irq_epoch_now();
+        const uint64_t ep = n1c_irq_epoch();
         em = emitted_now();
         re = retired_now(em);
         if (sess_poisoned(s)) return kIOReturnAborted;

@@ -22,6 +22,14 @@ struct UcodePayload {
     uint32_t size_bytes;    // payload size
 };
 
+struct VcnFirmware {
+    const uint8_t *payload;
+    uint32_t size;
+    uint32_t version;
+};
+
+bool vcn_firmware_parse(const uint8_t *bytes, size_t size, VcnFirmware &out);
+
 // Decode a single firmware .bin into one-or-more LOAD_IP_FW payloads.
 //
 // `hostFwType` is the public-API host fw_type passed via LoadFirmware

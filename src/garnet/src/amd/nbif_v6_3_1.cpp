@@ -115,7 +115,6 @@ void nbif_log_s2a(const char *what, uint32_t v) {
              REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_AWADDR_31_28_VALUE));
 }
 
-// The three GDC entries this file touches, per register table.
 NbifReg nbif_s2a_entry0(const DeviceContext &dev) {
     if (nbif_use_4_10(dev))
         return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10",
@@ -430,6 +429,25 @@ kern_return_t nbif_v6_3_1_sdma_doorbell_range(DeviceContext &dev, int instance,
         nbif_commit(dev, e2, a2, before, doorbell_range, 0xFFFFFFFFu);
     nbif_log_s2a("ENTRY_2 after ", nbif_rd(dev, a2));
     return kr;
+}
+
+kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance, bool enable) {
+    if (instance > 1) return kIOReturnBadArgument;
+    const auto version = dev.ip.getVersion(IPBlock::NBIO);
+    if (version.major != 6 || version.minor != 3 || version.rev != 1) return kIOReturnUnsupported;
+    const NbifReg entry{instance == 0 ? "S2A_DOORBELL_ENTRY_4" : "S2A_DOORBELL_ENTRY_5", 2, 0x01cfu + instance};
+    NbifAddr address;
+    uint32_t before;
+    if (!nbif_begin(dev, entry, address, before)) return kIOReturnNoDevice;
+    if (before == UINT32_MAX) return kIOReturnIOError;
+
+    constexpr uint32_t sizeMask = 0x01fe0000u;
+    constexpr uint32_t routeMask = 0xf1ffffbfu;
+    const uint32_t aw = instance == 0 ? 4u : 7u;
+    const uint32_t window = nbif_vcn_doorbell(instance) - 2;
+    const uint32_t fields = (aw << 28) | (8u << 17) | (window << 7) | (aw << 1) | 1u;
+    return enable ? nbif_commit(dev, entry, address, before, (before & ~routeMask) | fields, routeMask)
+                  : nbif_commit(dev, entry, address, before, before & ~sizeMask, sizeMask);
 }
 
 // ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ enum class FwId : uint32_t {
     SMU,
     SDMA,
     DCN_DMUB,
+    VCN,
     Count
 };
 
@@ -59,8 +60,8 @@ const FwBlob *fw_get(FwId id);
 // Also nullptr when no chip is selected.
 const FwBlob *fw_find_by_name(const char *name);
 
-// True when every blob `asic` needs (all ids but GC_MES / GC_MES1 / GC_TOC)
-// is embedded with a non-zero size. False for a chip the kext was built
+// True when the graphics bring-up blobs for `asic` are embedded with non-zero
+// sizes. False for a chip the kext was built
 // without (its blobs are the Makefile's zero-length stubs), for nullptr,
 // and for unknown chip ids.
 bool fw_chip_complete(const AsicInfo *asic);

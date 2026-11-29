@@ -74,6 +74,20 @@ kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderSta
             UCODE_LOG("loader: dcn_dmub type %3u  %7u bytes @+%u", e.fw_type, e.size, out[0].offset_bytes);
         }
     }
+    constexpr uint32_t vcnTypes[] = {PSPGfxFwType::VCN, PSPGfxFwType::VCN1};
+    const uint32_t activeVcn = dev.vcnDiscovery.activeMask;
+    if (activeVcn && !(activeVcn & ~0x3u)) {
+        const FwBlob *blob = fw_get(FwId::VCN);
+        VcnFirmware firmware {};
+        if (blob && vcn_firmware_parse(blob->data, blob->size, firmware)) {
+            st.vcnVersion = firmware.version;
+            for (uint32_t instance = 0; instance < sizeof(vcnTypes) / sizeof(vcnTypes[0]); ++instance) {
+                if (!(activeVcn & (1u << instance))) continue;
+                st.entries[st.count++] = {vcnTypes[instance], firmware.payload, firmware.size,
+                                          0, false, blob->name};
+            }
+        }
+    }
     st.dev = &dev; st.psp = &psp;
     st.smuPresent = st.imuPresent = st.rlcPresent = st.cpPresent = st.mesPresent = st.sdmaPresent = true;
     psp.fwBufBumpOffset = 0;    // a successful re-run re-stages everything from the start of fw_buf

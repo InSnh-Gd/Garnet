@@ -1,9 +1,17 @@
 #include "ipdiscovery.hpp"
+#include "amdgpu_discovery.h"
 #include <cstdio>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 static unsigned runs = 0, failures = 0;
+
+namespace amdgpu {
+void rdna4_logf(const char *, ...) {}
+}
+
 static void expect(bool ok, const char *message) {
     ++runs;
     if (!ok) ++failures;
@@ -52,7 +60,56 @@ static std::vector<uint8_t> binary(bool wide = false, uint16_t version = 1) {
     return b;
 }
 
-int main() {
+static std::vector<uint8_t> videoBinary() {
+    auto bytes = binary(true, 2);
+    put16(bytes, 12, 4);
+    put16(bytes, 0x14, 0x168);
+    put16(bytes, 0x86, 0x168);
+    put16(bytes, 0x102, 10);
+    for (unsigned instance = 0; instance < 2; ++instance) {
+        const size_t record = 0x124 + instance * 48;
+        put16(bytes, record, IpDiscovery::HwVcn);
+        bytes[record + 2] = instance;
+        bytes[record + 3] = 5;
+        bytes[record + 4] = 5;
+        bytes[record + 6] = instance == 0 ? 0x80 : 0;
+        put32(bytes, record + 8, 0xc0010000 + instance * 0x1000);
+        put32(bytes, record + 16, 0xc0011000 + instance * 0x1000);
+        put32(bytes, record + 24, 0xc0012000 + instance * 0x1000);
+        put32(bytes, record + 32, 0xc0013000 + instance * 0x1000);
+        put32(bytes, record + 40, 0xc0020000 + instance * 0x1000);
+    }
+    size_t record = 0x184;
+    for (uint16_t hwId : {IpDiscovery::HwMp1, IpDiscovery::HwMmhub, IpDiscovery::HwOsssys,
+                          IpDiscovery::HwHdp, IpDiscovery::HwSdma0, IpDiscovery::HwNbif}) {
+        put16(bytes, record, hwId);
+        bytes[record + 3] = 1;
+        put32(bytes, record + 8, 0x3000 + hwId);
+        record += 16;
+    }
+    put16(bytes, 0x20, 0x200);
+    put16(bytes, 0x24, 136);
+    put32(bytes, 0x200, 0x56524148);
+    put16(bytes, 0x208, IpDiscovery::HwVcn);
+    bytes[0x20a] = 1;
+    put16(bytes, 0x22, sum(bytes, 0x200, 136));
+    put16(bytes, 0x28, 0x288);
+    put16(bytes, 0x2c, 96);
+    put32(bytes, 0x288, 0x004e4356);
+    put16(bytes, 0x28c, 1);
+    put32(bytes, 0x290, 96);
+    put32(bytes, 0x294, 2);
+    put32(bytes, 0x298, 1);
+    put32(bytes, 0x29c, 2);
+    put32(bytes, 0x2ac, 5);
+    put16(bytes, 0x2a, sum(bytes, 0x288, 96));
+    put16(bytes, 10, 0x300);
+    seal(bytes);
+    return bytes;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2) return 2;
     IpDiscovery d;
     IpDiscovery::IpEntry ip {};
     uint32_t address = 0;
@@ -106,6 +163,53 @@ int main() {
            "embedded ROM binary uses its own declared extent");
     expect(!d.init(nullptr, 0) && !d.isValid() && !d.binary() && d.binaryLength() == 0,
            "failed reinitialization clears previous parser state");
+    auto video = videoBinary();
+    IpDiscovery::VcnInfo info {};
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) &&
+           info.activeMask == 1 && info.harvestMask == 2 && info.numInstances == 1 &&
+           info.instances[0].ip.revision == 0 && info.instances[0].directionDisableMask == 0x80 &&
+           info.instances[0].ip.bases[0] == 0x10000 && info.instances[0].ip.bases[1] == 0x11000 &&
+           info.instances[0].ip.bases[2] == 0x12000 && info.instances[0].ip.bases[3] == 0x13000 &&
+           info.instances[0].ip.bases[4] == 0x20000 &&
+           info.instances[0].codecDisableMask == 5 && info.instances[1].codecDisableMask == 2,
+           "VCN bases, harvest, direction bits and reordered per-instance codec fuses decoded");
+    amdgpu::IPBaseTable bases;
+    expect(amdgpu::fill_ip_base_table(d, bases, info) && info.activeMask == 1 &&
+           bases.get(amdgpu::IPBlock::MMHUB) == 0x3022,
+           "bring-up receives VCN topology along with required graphics bases");
+    video[0x2ac] ^= 1;
+    seal(video);
+    expect(d.init(video.data(), video.size()) && amdgpu::fill_ip_base_table(d, bases, info) && info.activeMask == 0,
+           "bad VCN_INFO checksum clears bring-up topology without rejecting graphics discovery");
+    video = videoBinary();
+    put32(video, 0x2a8, 1);
+    put16(video, 0x2a, sum(video, 0x288, 96));
+    seal(video);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "duplicate codec fuse entries fail closed");
+    video = videoBinary();
+    put16(video, 0x28, 0x300);
+    seal(video);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "VCN_INFO cannot extend into readable bytes past the discovery binary");
+    if (argc == 2) {
+        std::ifstream file(argv[1], std::ios::binary);
+        const std::vector<uint8_t> captured((std::istreambuf_iterator<char>(file)), {});
+        const bool parsed = d.init(captured.data(), captured.size()) && amdgpu::fill_ip_base_table(d, bases, info) &&
+                            info.numInstances > 0;
+        expect(parsed, "captured binary supplies graphics and active VCN 5.0.0 topology");
+        if (parsed) {
+            std::printf("Active instances: %u, harvest mask: %#x\n", info.numInstances, info.harvestMask);
+            for (unsigned index = 0; index < IpDiscovery::VcnInfo::MaxInstances; ++index) {
+                const auto &instance = info.instances[index];
+                if (!instance.ip.numBases) continue;
+                std::printf("VCN %u: dword bases", index);
+                for (unsigned segment = 0; segment < 5; ++segment) std::printf(" %#x", instance.ip.bases[segment]);
+                std::printf(", direction disable: %#x, codec disable: %#x\n",
+                            instance.directionDisableMask, instance.codecDisableMask);
+            }
+        }
+    }
     std::printf("%u/%u checks passed\n", runs - failures, runs);
     return failures ? 1 : 0;
 }

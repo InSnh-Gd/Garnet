@@ -1090,6 +1090,10 @@ void GarnetDriver::handleInterrupt(int count) {
 			// it the way amdgpu_dm_irq_handler does — ack before anything else — counts it by kind and
 			// instance, and keeps its own small log budget, so these never land in irqOther.
 			if (rdna4dcn::ihEntry(e[i].client_id, e[i].src_id, e[i].src_data[0])) continue;
+			if (rdna4native::irqwait::should_wake_on_vcn_iv(e[i].client_id, e[i].src_id)) {
+				passWake = true;
+				continue;
+			}
 			if (rdna4native::irqwait::should_wake_on_iv(e[i].src_id)) passWake = true;
 			switch (e[i].src_id) {
 			case 0:   irqFaults++;  break;   // UTCL2 / VM fault
@@ -1252,6 +1256,7 @@ bool GarnetDriver::start(IOService *provider) {
 	if (!gVramMmLock) gVramMmLock = IOLockAlloc();   // never freed: a verb may hold it at stop
 	rdna4_scanout_sdma_init_locks();
 	if (!amdgpu::gTlb83Lock) amdgpu::gTlb83Lock = IOLockAlloc();   // build 0.0.528 (switch 83's leaf lock): never freed, same reason
+	if (!amdgpu::gMmhubInvalidateLock) amdgpu::gMmhubInvalidateLock = IOLockAlloc();
 	if (!gBringupLifecycleLock) gBringupLifecycleLock = IOLockAlloc();
 	if (!displayPeerLock) displayPeerLock = IOLockAlloc();
 	if (!gBringupLifecycleLock || !displayPeerLock) {
@@ -1751,12 +1756,14 @@ void GarnetDriver::stop(IOService *provider) {
 	GarnetDisplayNub::shutdown();
 	GarnetMetalNub::shutdown();
 	const bool drained = waitForDisplayLeasesAndReleasePrimary();
-	if (drained) amdgpu::smu_idle_dpm_stop();
-	const kern_return_t result = drained ? amdgpu::bringup_teardown(gBringup) : kIOReturnBusy;
 	if (sleepNotifier) {
 		sleepNotifier->remove();
 		sleepNotifier = nullptr;
 	}
+	if (sleepLock) IOLockLock(sleepLock);
+	if (drained) amdgpu::smu_idle_dpm_stop();
+	const kern_return_t result = drained ? amdgpu::bringup_teardown(gBringup) : kIOReturnBusy;
+	if (sleepLock) IOLockUnlock(sleepLock);
 	if (drained) {
 		disarmInterrupts();
 		if (result == kIOReturnSuccess) {
@@ -1883,6 +1890,8 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 			garnet_primary_fb_disarm_fams2_for_sleep(self);
 			rdna4dcn::dmubHandoffSuspend();
 			IOLockLock(self->sleepLock);
+			const auto videoResult = amdgpu::vcn5::quiesce(gBringup);
+			if (videoResult != kIOReturnSuccess) RDNA4LOG("shutdown: VCN did not quiesce (%#x)", videoResult);
 			(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
 			IOLockUnlock(self->sleepLock);
 			garnet_primary_fb_drain_system_transitions();
@@ -1896,8 +1905,13 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		rdna4dcn::dmubHandoffSuspend();
 	}
 	IOLockLock(self->sleepLock);
+	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
+		const auto videoResult = amdgpu::vcn5::quiesce(gBringup);
+		if (videoResult != kIOReturnSuccess) RDNA4LOG("sleep: VCN did not quiesce (%#x)", videoResult);
+	}
 	const kern_return_t powerResult = amdgpu::gfx_off_power_event(self->dev, gBringup.smu, powerEvent);
 	const rdna4sleep::Actions act = self->sleepState.on_message(msg);
+	if (act.resumeEngines && powerResult == kIOReturnSuccess) amdgpu::vcn5::resume(gBringup);
 	const bool recoverDisplay = act.recoverDisplayPads && amdgpu::smu_display_wake_pin_allowed(gBringup.smu);
 	if (recoverDisplay || (powerEvent == amdgpu::GfxOffPowerEvent::WillNotSleep && powerResult == kIOReturnSuccess)) {
 		garnet_primary_fb_resume_system_transitions();

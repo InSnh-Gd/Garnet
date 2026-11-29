@@ -189,6 +189,93 @@ bool IpDiscovery::findIp(uint16_t hwId, uint8_t instance, IpEntry &out) const {
 	return false;
 }
 
+bool IpDiscovery::readTable(uint16_t index, uint16_t length, size_t &start) const {
+	uint16_t version, count = 4;
+	if (!readU16(binBase + 4, version)) return false;
+	const size_t directory = binBase + (version == 2 ? 16 : 12);
+	if ((version == 2 && !readU16(binBase + 12, count)) || index >= count)
+		return false;
+	const size_t end = directory + size_t(count) * 8;
+	if (end > binBase + binLength) return false;
+	const size_t entry = directory + size_t(index) * 8;
+	uint16_t offset, expected, declared, ipdOffset, ipdSize;
+	if (!readU16(entry, offset) || !readU16(entry + 2, expected) ||
+	    !readU16(entry + 4, declared) || declared != length ||
+	    offset < end - binBase || offset > binLength || length > binLength - offset ||
+	    !readU16(directory, ipdOffset) || !readU16(directory + 4, ipdSize) ||
+	    (offset < ipdOffset + ipdSize && ipdOffset < offset + length)) return false;
+	start = binBase + offset;
+	uint16_t sum = 0;
+	for (size_t byte = start; byte < start + length; ++byte)
+		sum = static_cast<uint16_t>(sum + data[byte]);
+	return sum == expected;
+}
+
+bool IpDiscovery::readVcn5(VcnInfo &out) const {
+	out = {};
+	if (!valid) return false;
+	VcnInfo video {};
+	uint8_t present = 0;
+	IpEntry ip {};
+	for (uint16_t index = 0; index < numIps; ++index) {
+		if (!ipAt(index, ip)) return false;
+		if (ip.hwId != HwVcn) continue;
+		if (ip.instance >= VcnInfo::MaxInstances || ip.numBases < 5 ||
+		    ip.major != 5 || ip.minor != 0 || (ip.revision & 0x3f) != 0)
+			return false;
+		const uint8_t bit = 1u << ip.instance;
+		if (present & bit) return false;
+		present |= bit;
+		auto &instance = video.instances[ip.instance];
+		instance.ip = ip;
+		instance.ip.revision &= 0x3f;
+		instance.directionDisableMask = ip.revision & 0xc0;
+	}
+	if (!present) return false;
+
+	constexpr uint16_t harvestSize = 8 + 32 * 4;
+	constexpr uint16_t infoSize = 16 + VcnInfo::MaxInstances * 16 + 16;
+	size_t harvest, info;
+	if (!readTable(2, harvestSize, harvest) || !readTable(3, infoSize, info) ||
+	    (harvest < info + infoSize && info < harvest + harvestSize)) return false;
+	uint32_t signature, sizeBytes, count;
+	uint16_t major, minor;
+	if (!readU32(harvest, signature) || signature != 0x56524148 ||
+	    !readU32(info, signature) || signature != 0x004e4356 ||
+	    !readU16(info + 4, major) || major != 1 || !readU16(info + 6, minor) || minor != 0 ||
+	    !readU32(info + 8, sizeBytes) || sizeBytes != infoSize ||
+	    !readU32(info + 12, count) || count > VcnInfo::MaxInstances) return false;
+
+	for (size_t entry = harvest + 8; entry < harvest + harvestSize; entry += 4) {
+		uint16_t id;
+		if (!readU16(entry, id)) return false;
+		if (!id) break;
+		if (id != HwVcn) continue;
+		const uint8_t instance = data[entry + 2];
+		if (instance >= VcnInfo::MaxInstances) return false;
+		const uint8_t bit = 1u << instance;
+		if (!(present & bit) || (video.harvestMask & bit)) return false;
+		video.harvestMask |= bit;
+	}
+	uint8_t fused = 0;
+	for (uint32_t index = 0; index < count; ++index) {
+		const size_t entry = info + 16 + index * 16;
+		uint32_t instance, mask;
+		if (!readU32(entry, instance) || instance >= VcnInfo::MaxInstances ||
+		    !readU32(entry + 4, mask)) return false;
+		const uint8_t bit = 1u << instance;
+		if (!(present & bit) || (fused & bit)) return false;
+		fused |= bit;
+		video.instances[instance].codecDisableMask = mask;
+	}
+	if (fused != present) return false;
+	video.activeMask = present & ~video.harvestMask;
+	for (unsigned instance = 0; instance < VcnInfo::MaxInstances; ++instance)
+		if (video.activeMask & (1u << instance)) ++video.numInstances;
+	out = video;
+	return true;
+}
+
 bool IpDiscovery::regByteOffset(uint16_t hwId, uint8_t instance, uint8_t segment,
                                 uint32_t regDwordOffset, uint32_t &byteOffset) const {
 	IpEntry ip;
