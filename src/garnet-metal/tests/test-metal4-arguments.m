@@ -1,5 +1,7 @@
 #import <Metal/Metal.h>
 #import <Metal/MTL4AccelerationStructure.h>
+#import <Metal/MTL4BinaryFunction.h>
+#import <Metal/MTL4BinaryFunctionDescriptor.h>
 #include <assert.h>
 
 #include "../GarnetDevice.m"
@@ -100,6 +102,15 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
     function.library = library;
     function.name = @"fill";
+    MTL4BinaryFunctionDescriptor *binaryDescriptor = [MTL4BinaryFunctionDescriptor new];
+    binaryDescriptor.name = @"fill.binary";
+    binaryDescriptor.functionDescriptor = function;
+    id<MTL4BinaryFunction> binary = [compiler newBinaryFunctionWithDescriptor:binaryDescriptor compilerTaskOptions:nil error:&error];
+    assert([binary.name isEqualToString:@"fill.binary"] && binary.functionType == MTLFunctionTypeKernel);
+    binaryDescriptor.options = MTL4BinaryFunctionOptionPipelineIndependent;
+    error = nil;
+    assert(![compiler newBinaryFunctionWithDescriptor:binaryDescriptor compilerTaskOptions:nil error:&error] && error);
+    error = nil;
     MTL4ComputePipelineDescriptor *compute = [MTL4ComputePipelineDescriptor new];
     compute.computeFunctionDescriptor = function;
     id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:&error];

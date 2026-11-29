@@ -4,6 +4,8 @@
 
 #if __has_include(<Metal/MTL4Compiler.h>)
 #import <Metal/MTL4Compiler.h>
+#import <Metal/MTL4BinaryFunction.h>
+#import <Metal/MTL4BinaryFunctionDescriptor.h>
 #import <Metal/MTL4ComputePipeline.h>
 #import <Metal/MTL4LibraryFunctionDescriptor.h>
 #import <Metal/MTL4MeshRenderPipeline.h>
@@ -18,6 +20,24 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * 
 
 typedef id _Nullable (^RDNA4MTL4Build)(NSError **);
 typedef void (^RDNA4MTL4Compiled)(id _Nullable, NSError * _Nullable);
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4BinaryFunction : NSObject <MTL4BinaryFunction>
+@property (readonly, nullable) NSString *name;
+- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline;
+@end
+
+@implementation RDNA4MTL4BinaryFunction {
+    id<MTLComputePipelineState> _pipeline;
+}
+- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline {
+    if (!(self = [super init])) return nil;
+    _name = [name copy];
+    _pipeline = pipeline;
+    return self;
+}
+- (MTLFunctionType)functionType { return MTLFunctionTypeKernel; }
+@end
 
 API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4CompilerTask : NSObject <MTL4CompilerTask>
@@ -233,8 +253,16 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
 }
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    (void)descriptor; (void)options;
-    return rdna4_mtl4_compile_error(error, @"Metal 4 binary functions are unavailable");
+    if (!descriptor.name.length || options.lookupArchives.count || descriptor.options != MTL4BinaryFunctionOptionNone)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and standalone kernel options");
+    id<MTLFunction> function = rdna4_mtl4_function(descriptor.functionDescriptor, _device, error);
+    if (!function) return nil;
+    if (function.functionType != MTLFunctionTypeKernel)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation supports standalone kernels only");
+    id<MTLComputePipelineState> pipeline = [_device newComputePipelineStateWithFunction:function error:error];
+    if (![pipeline isKindOfClass:RDNA4ComputePipelineState.class] || [(RDNA4ComputePipelineState *)pipeline noop])
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary kernel could not be compiled");
+    return [[RDNA4MTL4BinaryFunction alloc] initWithName:descriptor.name pipeline:pipeline];
 }
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
     error:(NSError **)error {
