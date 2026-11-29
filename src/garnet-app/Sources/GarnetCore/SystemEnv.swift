@@ -395,4 +395,100 @@ public struct HostEnvironment: Sendable {
         guard hex.count == 8, let be = UInt32(hex, radix: 16) else { return nil }
         return be.byteSwapped
     }
+
+    public func discoverEFIPartitions() -> [EFIPartitionInfo] {
+        let res = runner.run("/usr/sbin/diskutil", ["list", "-plist"])
+        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
+            return []
+        }
+        return EFIPartitionInfo.parse(diskutilListPlist: data)
+    }
+}
+
+public struct EFIPartitionInfo: Identifiable, Equatable, Sendable {
+    public var id: String { deviceIdentifier }
+    public let deviceIdentifier: String
+    public let volumeName: String
+    public let sizeBytes: Int64
+    public let mountPoint: String?
+    public let openCoreConfigPath: String?
+
+    public var isMounted: Bool { mountPoint != nil }
+
+    public var displayLabel: String {
+        let mb = max(1, Int((sizeBytes + 500_000) / 1_000_000))
+        let state = mountPoint.map { "Mounted: \($0)" } ?? "Not mounted"
+        return "\(deviceIdentifier) — \(volumeName) (\(mb) MB) [\(state)]"
+    }
+
+    public init(
+        deviceIdentifier: String,
+        volumeName: String,
+        sizeBytes: Int64,
+        mountPoint: String?,
+        openCoreConfigPath: String?
+    ) {
+        self.deviceIdentifier = deviceIdentifier
+        self.volumeName = volumeName
+        self.sizeBytes = sizeBytes
+        self.mountPoint = mountPoint
+        self.openCoreConfigPath = openCoreConfigPath
+    }
+
+    /// Strict trust-boundary check: only plain BSD partition nodes (`disk<N>s<M>`).
+    public static func isValidBSDPartition(_ identifier: String) -> Bool {
+        guard identifier.hasPrefix("disk"), identifier.count <= 16 else { return false }
+        let rest = identifier.dropFirst(4)
+        guard let sIdx = rest.firstIndex(of: "s") else { return false }
+        let diskPart = rest[..<sIdx]
+        let slicePart = rest[rest.index(after: sIdx)...]
+        guard !diskPart.isEmpty, !slicePart.isEmpty else { return false }
+        return diskPart.allSatisfy { $0.isASCII && $0.isNumber }
+            && slicePart.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    public static func parse(
+        diskutilListPlist data: Data,
+        fileManager: FileManager = .default
+    ) -> [EFIPartitionInfo] {
+        guard let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let disks = root["AllDisksAndPartitions"] as? [[String: Any]] else {
+            return []
+        }
+        var result: [EFIPartitionInfo] = []
+        for disk in disks {
+            let partitions = (disk["Partitions"] as? [[String: Any]]) ?? []
+            for part in partitions {
+                let content = (part["Content"] as? String) ?? ""
+                guard content == "EFI" || content.caseInsensitiveCompare("C12A7328-F81F-11D2-BA4B-00A0C93EC93B") == .orderedSame else {
+                    continue
+                }
+                guard let devID = part["DeviceIdentifier"] as? String,
+                      isValidBSDPartition(devID) else {
+                    continue
+                }
+                let rawName = (part["VolumeName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let volName = (rawName?.isEmpty == false) ? rawName! : "EFI"
+                let sizeBytes = (part["Size"] as? Int64) ?? Int64((part["Size"] as? Int) ?? 0)
+                let rawMount = (part["MountPoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let mountPoint = (rawMount?.isEmpty == false) ? rawMount : nil
+                var ocConfig: String? = nil
+                if let mp = mountPoint {
+                    let candidate = URL(fileURLWithPath: mp)
+                        .appendingPathComponent("EFI/OC/config.plist").path
+                    if fileManager.fileExists(atPath: candidate) {
+                        ocConfig = candidate
+                    }
+                }
+                result.append(EFIPartitionInfo(
+                    deviceIdentifier: devID,
+                    volumeName: volName,
+                    sizeBytes: sizeBytes,
+                    mountPoint: mountPoint,
+                    openCoreConfigPath: ocConfig
+                ))
+            }
+        }
+        return result
+    }
 }

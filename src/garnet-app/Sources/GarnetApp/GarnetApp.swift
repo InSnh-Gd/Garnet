@@ -205,13 +205,19 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var selectedOCMode: OpenCoreMode = .full
     @Published var selectedAMFIMode: OpenCoreAMFIMode = .legacy
+    @Published var efiPartitions: [EFIPartitionInfo] = []
+    @Published var selectedEFIDeviceID: String = ""
+    @Published var isMountingEFI: Bool = false
+    @Published var efiStatusMessage: String = ""
+    @Published var efiStatusFailed: Bool = false
+    @Published var activeOpenCoreConfigURL: URL?
     @Published var ocReport: OpenCoreReport?
     @Published var ocConfigureResult: OpenCoreConfigureResult?
     @Published var ocRestoreResult: OpenCoreRestoreResult?
     @Published var ocError: String?
     @Published var powerOptions: OpenCoreValidator.PowerFeatureOptions = .init()
     private var powerOptionsInitializedFromConfig: Bool = false
-    private var powerOptionsEditedByUser: Bool = false
+    @Published var powerOptionsEditedByUser: Bool = false
 
     private let env = HostEnvironment()
 
@@ -293,6 +299,113 @@ final class GarnetAppModel: ObservableObject {
                let bootArgs = snap.st.bootArgs {
                 self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
             }
+            self.refreshEFIPartitions()
+        }
+    }
+
+    var selectedEFIPartition: EFIPartitionInfo? {
+        efiPartitions.first(where: { $0.deviceIdentifier == selectedEFIDeviceID }) ?? efiPartitions.first
+    }
+
+    func refreshEFIPartitions(selectDeviceID: String? = nil) {
+        let currentEnv = env
+        Task { [weak self] in
+            let parts = await Task.detached {
+                currentEnv.discoverEFIPartitions()
+            }.value
+            guard let self else { return }
+            self.efiPartitions = parts
+            if let wanted = selectDeviceID, parts.contains(where: { $0.deviceIdentifier == wanted }) {
+                self.selectedEFIDeviceID = wanted
+            } else if !parts.contains(where: { $0.deviceIdentifier == self.selectedEFIDeviceID }) {
+                let preferred = parts.first(where: { $0.openCoreConfigPath != nil }) ?? parts.first
+                self.selectedEFIDeviceID = preferred?.deviceIdentifier ?? ""
+            }
+            if let active = self.activeOpenCoreConfigURL,
+               !FileManager.default.fileExists(atPath: active.path) {
+                self.activeOpenCoreConfigURL = nil
+            }
+            if self.activeOpenCoreConfigURL == nil,
+               let detected = self.selectedEFIPartition?.openCoreConfigPath
+                   ?? parts.first(where: { $0.openCoreConfigPath != nil })?.openCoreConfigPath {
+                let cfgURL = URL(fileURLWithPath: detected)
+                self.activeOpenCoreConfigURL = cfgURL
+                if !self.powerOptionsEditedByUser {
+                    if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
+                        self.powerOptions = opts
+                        self.powerOptionsInitializedFromConfig = true
+                    }
+                }
+            }
+        }
+    }
+
+    func mountSelectedEFI() {
+        guard let part = selectedEFIPartition else { return }
+        runDiskutilEFIAction("mount", deviceID: part.deviceIdentifier)
+    }
+
+    func unmountSelectedEFI() {
+        guard let part = selectedEFIPartition else { return }
+        runDiskutilEFIAction("unmount", deviceID: part.deviceIdentifier)
+    }
+
+    private func runDiskutilEFIAction(_ verb: String, deviceID: String) {
+        guard !isMountingEFI else { return }
+        guard EFIPartitionInfo.isValidBSDPartition(deviceID) else {
+            efiStatusFailed = true
+            efiStatusMessage = "Invalid EFI partition identifier: \(deviceID)"
+            return
+        }
+        isMountingEFI = true
+        efiStatusFailed = false
+        efiStatusMessage = (verb == "mount") ? "Mounting \(deviceID)..." : "Unmounting \(deviceID)..."
+        let currentEnv = env
+
+        Task { [weak self] in
+            let outcome: (res: CommandResult, parts: [EFIPartitionInfo]) = await Task.detached {
+                let runner = ProcessCommandRunner()
+                let cmdLine = ["/usr/sbin/diskutil", verb, deviceID].map(Self.shellQuote).joined(separator: " ")
+                let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
+                let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
+                let parts = currentEnv.discoverEFIPartitions()
+                return (res, parts)
+            }.value
+
+            guard let self else { return }
+            self.isMountingEFI = false
+            self.efiPartitions = outcome.parts
+            self.selectedEFIDeviceID = deviceID
+            if outcome.res.exitCode != 0 {
+                self.efiStatusFailed = true
+                let detail = outcome.res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.efiStatusMessage = detail.isEmpty ? "diskutil \(verb) \(deviceID) failed (exit \(outcome.res.exitCode))" : detail
+                self.appendLog("EFI \(verb) \(deviceID) failed: \(self.efiStatusMessage)")
+                return
+            }
+            self.efiStatusFailed = false
+            if verb == "mount", let mounted = outcome.parts.first(where: { $0.deviceIdentifier == deviceID }) {
+                if let ocPath = mounted.openCoreConfigPath {
+                    let cfgURL = URL(fileURLWithPath: ocPath)
+                    self.activeOpenCoreConfigURL = cfgURL
+                    if !self.powerOptionsEditedByUser {
+                        if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
+                            self.powerOptions = opts
+                            self.powerOptionsInitializedFromConfig = true
+                        }
+                    }
+                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") — detected \(ocPath)"
+                } else {
+                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") (no EFI/OC/config.plist found)"
+                }
+            } else {
+                if let active = self.activeOpenCoreConfigURL,
+                   !FileManager.default.fileExists(atPath: active.path) {
+                    self.activeOpenCoreConfigURL = nil
+                }
+                self.efiStatusMessage = "Unmounted \(deviceID)"
+            }
+            self.appendLog(self.efiStatusMessage)
         }
     }
 
@@ -357,6 +470,7 @@ final class GarnetAppModel: ObservableObject {
         ocRestoreResult = nil
         do {
             let configURL = try OpenCoreValidator.resolveConfigURL(from: url)
+            activeOpenCoreConfigURL = configURL
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
@@ -373,6 +487,7 @@ final class GarnetAppModel: ObservableObject {
         ocRestoreResult = nil
         do {
             let configURL = try OpenCoreValidator.resolveConfigURL(from: url)
+            activeOpenCoreConfigURL = configURL
             // If the user has not inspected a config.plist or edited toggles yet,
             // preserve existing power boot-args in the target config.plist instead of wiping them.
             if !powerOptionsEditedByUser && !powerOptionsInitializedFromConfig {

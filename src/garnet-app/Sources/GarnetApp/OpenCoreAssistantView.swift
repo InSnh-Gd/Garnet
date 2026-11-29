@@ -26,23 +26,112 @@ struct OpenCoreAssistantView: View {
             Divider()
 
             Form {
-                Section("OpenCore Configuration") {
-                    HStack {
-                        Picker("BAR Mode", selection: $model.selectedOCMode) {
-                            Text(OpenCoreMode.full.displayName).tag(OpenCoreMode.full)
-                            Text(OpenCoreMode.modeSmall.displayName).tag(OpenCoreMode.modeSmall)
+                Section("EFI Partition (ESP)") {
+                    if model.efiPartitions.isEmpty {
+                        HStack {
+                            Text("No EFI partitions detected.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button {
+                                model.refreshEFIPartitions()
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
                         }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 360)
+                    } else {
+                        Picker("Target EFI", selection: $model.selectedEFIDeviceID) {
+                            ForEach(model.efiPartitions) { part in
+                                Text(part.displayLabel).tag(part.deviceIdentifier)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            if let part = model.selectedEFIPartition {
+                                if part.isMounted {
+                                    Button {
+                                        model.unmountSelectedEFI()
+                                    } label: {
+                                        Label("Unmount EFI", systemImage: "eject")
+                                    }
+                                    .disabled(model.isMountingEFI)
+
+                                    if let mp = part.mountPoint {
+                                        Button {
+                                            NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+                                        } label: {
+                                            Label("Open in Finder", systemImage: "folder")
+                                        }
+                                    }
+                                } else {
+                                    Button {
+                                        model.mountSelectedEFI()
+                                    } label: {
+                                        Label("Mount EFI", systemImage: "externaldrive.badge.plus")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(model.isMountingEFI)
+                                }
+                            }
+
+                            Button {
+                                model.refreshEFIPartitions()
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(model.isMountingEFI)
+
+                            Spacer()
+                        }
+                    }
+
+                    if let activeURL = model.activeOpenCoreConfigURL {
+                        Text("Active config.plist: \(activeURL.path)")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                    if !model.efiStatusMessage.isEmpty {
+                        Text(model.efiStatusMessage)
+                            .font(.caption)
+                            .foregroundColor(model.efiStatusFailed ? .red : .secondary)
+                    }
+                }
+
+                Section("OpenCore Configuration") {
+                    Picker("BAR Mode", selection: $model.selectedOCMode) {
+                        Text(OpenCoreMode.full.displayName).tag(OpenCoreMode.full)
+                        Text(OpenCoreMode.modeSmall.displayName).tag(OpenCoreMode.modeSmall)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("AMFI Mode", selection: $model.selectedAMFIMode) {
+                        Text(OpenCoreAMFIMode.anchor.displayName).tag(OpenCoreAMFIMode.anchor)
+                        Text(OpenCoreAMFIMode.legacy.displayName).tag(OpenCoreAMFIMode.legacy)
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            applyConfigurationToActiveOrPick()
+                        } label: {
+                            Label(
+                                model.activeOpenCoreConfigURL != nil ? "Apply to Mounted config.plist" : "Configure OpenCore…",
+                                systemImage: "slider.horizontal.3"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
+
+                        if model.activeOpenCoreConfigURL != nil {
+                            Button {
+                                pickAndConfigureOpenCore()
+                            } label: {
+                                Label("Choose Other…", systemImage: "doc")
+                            }
+                            .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
+                        }
 
                         Spacer()
-
-                        Button {
-                            pickAndConfigureOpenCore()
-                        } label: {
-                            Label("Configure OpenCore…", systemImage: "slider.horizontal.3")
-                        }
-                        .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
 
                         Button(role: .destructive) {
                             pickAndRestoreOpenCore()
@@ -50,13 +139,6 @@ struct OpenCoreAssistantView: View {
                             Label("Restore OpenCore…", systemImage: "arrow.uturn.backward.circle")
                         }
                     }
-
-                    Picker("AMFI Mode", selection: $model.selectedAMFIMode) {
-                        Text(OpenCoreAMFIMode.anchor.displayName).tag(OpenCoreAMFIMode.anchor)
-                        Text(OpenCoreAMFIMode.legacy.displayName).tag(OpenCoreAMFIMode.legacy)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 420)
 
                     Text("Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries.")
                         .font(.caption)
@@ -168,7 +250,31 @@ struct OpenCoreAssistantView: View {
                         }
                     }
 
-                    Text("All power features are off by default. Toggle them here, then click Configure OpenCore to apply. Reboot to take effect. If anything behaves unexpectedly, uncheck to remove, or use GarnetRecover.efi from the OpenCore Picker.")
+                    HStack(spacing: 10) {
+                        Button {
+                            applyConfigurationToActiveOrPick()
+                        } label: {
+                            Label(
+                                model.activeOpenCoreConfigURL != nil ? "Apply Power Settings to config.plist" : "Apply Power Settings…",
+                                systemImage: "checkmark.circle.fill"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
+
+                        if model.powerOptionsEditedByUser {
+                            Text("Unsaved changes — click Apply, then reboot.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        } else if let res = model.ocConfigureResult {
+                            Text("Saved to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+                        Spacer()
+                    }
+
+                    Text("All power features are off by default. Mount your EFI above (or pick config.plist), toggle the options here, click Apply Power Settings, and reboot. If anything behaves unexpectedly, uncheck and re-apply, or use GarnetRecover.efi from the OpenCore Picker.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -263,6 +369,15 @@ struct OpenCoreAssistantView: View {
                     Text(f.message).font(.caption2).foregroundColor(.secondary)
                 }
             }
+        }
+    }
+
+    private func applyConfigurationToActiveOrPick() {
+        if let active = model.activeOpenCoreConfigURL,
+           FileManager.default.fileExists(atPath: active.path) {
+            model.configureOpenCore(at: active)
+        } else {
+            pickAndConfigureOpenCore()
         }
     }
 

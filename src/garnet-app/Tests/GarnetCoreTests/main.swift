@@ -2363,6 +2363,71 @@ struct GarnetCoreTestsRunner {
         let resetFail = DiagnosticsManager.resetBootWatchdog(env: env)
         check("resetBootWatchdog fails when read-back is not clear",
               !resetFail.ok && mock.nvramWatchdogValue == "2")
+
+        // EFI partition discovery & strict BSD identifier validation
+        check("EFIPartitionInfo accepts valid BSD partition identifiers",
+              EFIPartitionInfo.isValidBSDPartition("disk0s1")
+              && EFIPartitionInfo.isValidBSDPartition("disk12s1"))
+        check("EFIPartitionInfo rejects shell injection and malformed identifiers",
+              !EFIPartitionInfo.isValidBSDPartition("disk0s1; rm -rf /")
+              && !EFIPartitionInfo.isValidBSDPartition("../disk0s1")
+              && !EFIPartitionInfo.isValidBSDPartition("disk0")
+              && !EFIPartitionInfo.isValidBSDPartition(""))
+
+        let mountedESP = tempRoot.appendingPathComponent("esp-mounted")
+        try? FileManager.default.createDirectory(
+            at: mountedESP.appendingPathComponent("EFI/OC"),
+            withIntermediateDirectories: true
+        )
+        try? Data("<plist></plist>".utf8).write(
+            to: mountedESP.appendingPathComponent("EFI/OC/config.plist")
+        )
+        let diskutilPlistObj: [String: Any] = [
+            "AllDisksAndPartitions": [
+                [
+                    "DeviceIdentifier": "disk0",
+                    "Partitions": [
+                        [
+                            "Content": "EFI",
+                            "DeviceIdentifier": "disk0s1",
+                            "VolumeName": "EFI",
+                            "Size": Int64(209_715_200),
+                            "MountPoint": mountedESP.path
+                        ],
+                        [
+                            "Content": "Apple_APFS",
+                            "DeviceIdentifier": "disk0s2",
+                            "Size": Int64(500_000_000_000)
+                        ]
+                    ]
+                ],
+                [
+                    "DeviceIdentifier": "disk1",
+                    "Partitions": [
+                        [
+                            "Content": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                            "DeviceIdentifier": "disk1s1",
+                            "Size": Int64(314_572_800)
+                        ],
+                        [
+                            "Content": "EFI",
+                            "DeviceIdentifier": "disk2s1;id",
+                            "Size": Int64(209_715_200)
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let diskutilData = (try? PropertyListSerialization.data(fromPropertyList: diskutilPlistObj, format: .xml, options: 0)) ?? Data()
+        let parsedEFIs = EFIPartitionInfo.parse(diskutilListPlist: diskutilData)
+        check("EFIPartitionInfo parses mounted + unmounted ESPs, detects config.plist, and drops invalid/non-EFI entries",
+              parsedEFIs.count == 2
+              && parsedEFIs[0].deviceIdentifier == "disk0s1"
+              && parsedEFIs[0].isMounted
+              && parsedEFIs[0].openCoreConfigPath == mountedESP.appendingPathComponent("EFI/OC/config.plist").path
+              && parsedEFIs[1].deviceIdentifier == "disk1s1"
+              && !parsedEFIs[1].isMounted
+              && parsedEFIs[1].openCoreConfigPath == nil)
     }
 
     static func main() {
