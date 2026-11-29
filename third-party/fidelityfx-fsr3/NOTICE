@@ -1,0 +1,15 @@
+AMD FidelityFX SDK v1.1.4 (FSR 3.1.4)
+Copyright (C) 2024 Advanced Micro Devices, Inc.
+
+Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+Commit: c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
+Archive: https://codeload.github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tar.gz/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
+Archive SHA-256: eff7e8e371b2d461b980f8c75583133f771e940ed7aa00779dbbaf6dd2f88746
+
+LICENSE.txt is the unmodified upstream MIT license. SOURCE-SHA256SUMS and
+HLSL-SOURCE-SHA256SUMS pin the inputs for the GLSL and HLSL builds, respectively.
+HOST-SOURCE-SHA256SUMS pins the CPU effect sources. REFLECT-SHA256SUMS pins
+SPIRV-Reflect from the same SDK revision. The build stages SPIRV-Reflect's
+own license alongside its verified sources.
+The whole SDK archive is not shipped here and includes unrelated components
+under other licenses.
