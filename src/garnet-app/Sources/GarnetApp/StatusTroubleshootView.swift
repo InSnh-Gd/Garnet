@@ -164,7 +164,7 @@ struct StatusTroubleshootView: View {
                                     .foregroundColor(.secondary)
                             }
                             GridRow {
-                                Text("Memory Power Saving (SubVP):").bold()
+                                Text("Memory Power Saving (SubVP — Deprecated):").bold()
                                 Text(st.powerFeatures.subVPBadge)
                                     .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
                                 Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
@@ -383,10 +383,10 @@ struct StatusTroubleshootView: View {
             }
         case "subvp":
             switch badge {
-            case "Active": return "Memory power saving active for high-refresh displays."
-            case "Not needed": return "Not needed for your current display configuration."
-            case "Fallback": return "Fell back to default mode. Check the OpenCore Assistant tab."
-            default: return "Enable in the OpenCore Assistant tab (requires Display Power Firmware)."
+            case "Active": return "Temporarily unsupported (may cause occasional single-frame white-bar flicker on 4K high-refresh UCLK switches). Uncheck in OpenCore Assistant for daily use."
+            case "Not needed": return "Not needed for your current display configuration (SubVP is deprecated)."
+            case "Fallback": return "Fell back to default mode. Uncheck in the OpenCore Assistant tab."
+            default: return "Temporarily unsupported / deprecated; kept opt-in for manual testing in OpenCore Assistant."
             }
         default:
             return ""

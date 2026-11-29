@@ -244,8 +244,17 @@ struct OpenCoreAssistantView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("High-Refresh Memory Power Saving (SubVP — Experimental)")
-                            Text("Lowers memory idle power on 4K high-refresh monitors. Requires Display Power Firmware (automatically enabled when checked). Turn off if you notice brief horizontal screen flicker.")
+                            HStack(spacing: 6) {
+                                Text("High-Refresh Memory Power Saving (SubVP)")
+                                Text("Temporarily Unsupported")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.18))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
+                            Text("Deprecated and temporarily unsupported due to occasional single-frame horizontal white-bar flicker during 4K high-refresh UCLK switches. Still opt-in for testing (requires Display Power Firmware); leave off for daily use.")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }
