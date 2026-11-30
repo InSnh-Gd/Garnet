@@ -15,6 +15,7 @@ Options:
   --metalfx           Link MetalFX
   --quartz            Link QuartzCore and CoreGraphics
   --appkit            Link AppKit
+  --opengl            Link OpenGL
   --build-only        Compile without executing
   -h, --help          Show this help
 
@@ -38,6 +39,7 @@ while [ "$#" -gt 0 ]; do
         --video-toolbox) extra_flags+=(-framework VideoToolbox -framework CoreMedia); shift ;;
         --quartz) extra_flags+=(-framework QuartzCore -framework CoreGraphics); shift ;;
         --appkit) extra_flags+=(-framework AppKit); shift ;;
+        --opengl) extra_flags+=(-framework OpenGL); shift ;;
         --build-only) build_only=1; shift ;;
         --) shift; break ;;
         -*) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
