@@ -41,7 +41,8 @@ NOARG_TESTS := \
   test-rt-motion \
   test-rt-runtime \
   test-sparse-metal \
-  test-swizzle-placement
+  test-swizzle-placement \
+  test-workgroup-spec
 
 SRCDIR_TESTS := \
   test-fencewait \

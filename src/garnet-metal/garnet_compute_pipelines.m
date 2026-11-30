@@ -105,6 +105,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 }
 - (BOOL)noop { return _noop; }
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
+- (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err {
     // #12 R1: the cache lookup comes first, so a miss (placeholder case) needs no Vulkan device.
     NSString *fname = nil; NSDictionary *meta = nil; NSError *e = nil;
@@ -220,17 +221,54 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (rdna4s_parse(spv.bytes, spv.length / 4, &m, why, sizeof why) || !m.has_ep || m.ep_model != 5 || rdna4s_reflect(&m, 2, r)) {
         if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"kernel SPIR-V reflection: %s", why[0] ? why : r->why[0] ? r->why : "no/wrong entry point"]); rdna4s_free(&m); free(r); return nil; }
     strlcpy(_ep, m.ep_name, sizeof _ep);
-    uint32_t *lumaWords = NULL;
-    if (_mode && rdna4_luma_workgroup(fname.UTF8String, &m, spv.bytes, spv.length / 4, &lumaWords)) {
-        spv = [NSData dataWithBytesNoCopy:lumaWords length:spv.length + 8 * sizeof(*lumaWords)];
-        _lumaWorkgroup = YES;
+    {
+        const BOOL isLumaKernel =
+            fname && ([fname isEqual:@"compute_average_luma"] || [fname isEqual:@"compute_sum_luma"]);
+        uint32_t tgMetal[RDNA4_WG_MAX_SLOTS];
+        uint32_t tgParam[RDNA4_WG_MAX_SLOTS];
+        uint32_t tgCount = 0;
+        NSArray *metaBindings = [meta[@"bindings"] isKindOfClass:[NSArray class]] ? meta[@"bindings"] : nil;
+        for (id item in metaBindings) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            if (![item[@"kind"] isEqual:@"ThreadgroupBuffer"]) continue;
+            if (tgCount >= RDNA4_WG_MAX_SLOTS) { tgCount = 0; break; }
+            NSNumber *mi = [item[@"metal_index"] isKindOfClass:[NSNumber class]] ? item[@"metal_index"] : nil;
+            if (!mi) { tgCount = 0; break; }
+            NSNumber *pi = [item[@"param_index"] isKindOfClass:[NSNumber class]] ? item[@"param_index"] : nil;
+            tgMetal[tgCount] = mi.unsignedIntValue;
+            tgParam[tgCount] = pi ? pi.unsignedIntValue : (0x80000000u + tgCount);
+            tgCount++;
+        }
+        /* Match stage_input/mod.rs emission order (ascending entry parameter index). */
+        for (uint32_t a = 1; a < tgCount; ++a) {
+            uint32_t km = tgMetal[a], kp = tgParam[a];
+            uint32_t b = a;
+            while (b > 0 && tgParam[b - 1] > kp) {
+                tgMetal[b] = tgMetal[b - 1];
+                tgParam[b] = tgParam[b - 1];
+                b--;
+            }
+            tgMetal[b] = km;
+            tgParam[b] = kp;
+        }
+        if (tgCount == 0 && isLumaKernel) {
+            tgMetal[0] = 0;
+            tgCount = 1;
+        }
+        uint32_t *wgWords = NULL;
+        size_t wgWordCount = 0;
+        if (tgCount && rdna4_wg_specialize(&m, spv.bytes, spv.length / 4, tgMetal, tgCount,
+                                           &wgWords, &wgWordCount, &_wgSpec)) {
+            spv = [NSData dataWithBytesNoCopy:wgWords length:wgWordCount * sizeof(*wgWords)];
+            _lumaWorkgroup = isLumaKernel && _mode != 0;
+        }
     }
     rdna4s_free(&m);
     _pcSize = r->pc_size;
     NSData *trace = nil;
     if (RDNA4R.tracePipeline && _rt.as.count == 1 && _rt.as.descriptor_count == 1 &&
         _rt.as.entries[0].count == 1 &&
-        !meta[@"argument_resource_tables"] && !_lumaWorkgroup && _mode == 1 &&
+        !meta[@"argument_resource_tables"] && !_wgSpec.count && _mode == 1 &&
         _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t) &&
         rdna4_triangle_trace_eligible(fn, preMeta))
         trace = rdna4_triangle_trace_spv(spv);
@@ -328,15 +366,53 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return [self pipelineForLocal:l indirect:indirect threadgroupBytes:0];
 }
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes {
+    if (!bytes) return [self pipelineForLocal:l indirect:indirect threadgroupElems:NULL elemCount:0];
+    uint64_t lengths[1] = { (uint64_t)bytes };
+    uint32_t elems[RDNA4_WG_MAX_SLOTS];
+    uint32_t active = 0, uncovered = 0;
+    const char *why = NULL;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4_wg_plan_dispatch(&_wgSpec, lengths, 1u, caps.shared_memory, _lumaWorkgroup ? 1 : 0, l,
+                                elems, &active, &uncovered, &why) || !active)
+        return VK_NULL_HANDLE;
+    return [self pipelineForLocal:l indirect:indirect threadgroupElems:elems elemCount:_wgSpec.count];
+}
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount {
     rdna4dc_caps caps = rdna4_device_caps();
     if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
         RDNA4LOG("compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]); return VK_NULL_HANDLE;
     }
     uint64_t key = _mode ? ((uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40)) : 0;
     if (_mode && indirect) key |= UINT64_C(1) << 63;
-    if (bytes && (!_lumaWorkgroup || !rdna4_luma_workgroup_bytes_ok(bytes, caps.shared_memory) ||
-        !rdna4_luma_workgroup_fits(bytes, l))) return VK_NULL_HANDLE;
-    id<NSCopying> k = bytes ? (id<NSCopying>)@[ @(key), @(bytes) ] : @(key);
+    BOOL anyDyn = NO;
+    uint32_t cleanElems[RDNA4_WG_MAX_SLOTS] = {0};
+    if (elems && elemCount) {
+        if (elemCount > _wgSpec.count || elemCount > RDNA4_WG_MAX_SLOTS) return VK_NULL_HANDLE;
+        uint64_t totalBytes = 0;
+        for (uint32_t s = 0; s < elemCount; ++s) {
+            if (!elems[s]) continue;
+            uint64_t slotBytes = (uint64_t)elems[s] * (uint64_t)_wgSpec.slots[s].elem_bytes;
+            if (slotBytes > caps.shared_memory || totalBytes > caps.shared_memory - slotBytes)
+                return VK_NULL_HANDLE;
+            if (_lumaWorkgroup && (!rdna4_luma_workgroup_bytes_ok(slotBytes, caps.shared_memory) ||
+                                   !rdna4_luma_workgroup_fits(slotBytes, l)))
+                return VK_NULL_HANDLE;
+            totalBytes += slotBytes;
+            cleanElems[s] = elems[s];
+            anyDyn = YES;
+        }
+    }
+    id<NSCopying> k = @(key);
+    if (anyDyn) {
+        if (_wgSpec.count == 1u) {
+            k = (id<NSCopying>)@[ @(key), @(cleanElems[0]) ];
+        } else {
+            NSMutableArray *ka = [NSMutableArray arrayWithCapacity:_wgSpec.count + 1u];
+            [ka addObject:@(key)];
+            for (uint32_t s = 0; s < _wgSpec.count; ++s) [ka addObject:@(cleanElems[s])];
+            k = [ka copy];
+        }
+    }
     uint64_t compileNs = 0; BOOL compiledOk = NO;
     [_lock lock];
     NSValue *v = _variants[k];
@@ -353,16 +429,30 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             free(words);
             if (!module) { [_lock unlock]; return VK_NULL_HANDLE; }
         }
-        VkSpecializationMapEntry me[] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { RDNA4_LUMA_WORKGROUP_SPEC, 12, 4 } };
-        uint32_t data[] = { l[0], l[1], l[2], (uint32_t)(bytes / RDNA4_LUMA_ELEMENT_BYTES) };
-        VkSpecializationInfo si = { bytes ? 4u : 3u, me, bytes ? sizeof data : 3 * sizeof(*data), data };
+        VkSpecializationMapEntry me[3 + RDNA4_WG_MAX_SLOTS];
+        uint32_t data[3 + RDNA4_WG_MAX_SLOTS];
+        uint32_t nme = 0;
+        if (_mode) {
+            for (uint32_t d = 0; d < 3u; ++d) {
+                me[nme] = (VkSpecializationMapEntry){ d, nme * 4u, 4u };
+                data[nme++] = l[d];
+            }
+        }
+        if (anyDyn) {
+            for (uint32_t s = 0; s < _wgSpec.count; ++s) {
+                if (!cleanElems[s]) continue;
+                me[nme] = (VkSpecializationMapEntry){ _wgSpec.slots[s].spec_id, nme * 4u, 4u };
+                data[nme++] = cleanElems[s];
+            }
+        }
+        VkSpecializationInfo si = { nme, me, nme * sizeof(*data), data };
         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo matrixWave = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
         VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = _pl,
             .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .pNext = _tensorMatrix ? &matrixWave : NULL,
                 .flags = _tensorMatrix ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
-                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = _mode ? &si : NULL } };
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = nme ? &si : NULL } };
         VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
         pc = rdna4_ba_vkcache();

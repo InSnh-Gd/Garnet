@@ -11,6 +11,7 @@
 #include "garnet_tessellation.h"
 #include "garnet_icb_abi.h"
 #include "garnet_intfmt.h"
+#include "garnet_workgroup_spec.h"
 
 @interface RDNA4RenderPipelineState : _MTLRenderPipelineState {
     id _dev; NSString *_lbl; VkShaderModule _vs, _tcs, _tes, _fs; VkPipelineLayout _pl; VkRenderPass _rp; VkDescriptorSetLayout _dsl[2], _tessDsl;
@@ -106,6 +107,7 @@
     MTLComputePipelineReflection *_reflection;
     NSData *_spv;
     BOOL _lumaWorkgroup;
+    RDNA4WorkgroupSpec _wgSpec;
     RDNA4ArgumentTables _argumentTables;
     rdna4_argument_scan_reflection_plan _scan;
     VkDescriptorSetLayout _emptySet;
@@ -142,6 +144,7 @@
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
+- (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
 - (VkPipeline)icbPipelineForLocal:(const uint32_t *)l;
 - (uint64_t)rdna4ICBToken;
@@ -152,6 +155,7 @@
 - (uint32_t)icbNpb;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount;
 - (BOOL)rdna4LumaWorkgroup;
+- (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec;
 - (VkPipelineLayout)layout; - (VkDescriptorSetLayout)dsl; - (const RDNA4PB *)pb; - (uint32_t)npb; - (BOOL)pushDesc;
 - (const RDNA4ArgumentTables *)argumentTables;
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;

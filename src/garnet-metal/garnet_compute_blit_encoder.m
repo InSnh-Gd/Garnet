@@ -91,6 +91,7 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     _boundPipe = VK_NULL_HANDLE;
     _boundLayout = VK_NULL_HANDLE;
     _boundSet = VK_NULL_HANDLE;
+    _boundTgCount = 0;
     _boundPushValid = NO;
     _boundPCValid = NO;
 }
@@ -337,12 +338,6 @@ RDNA4_ENCODER_SHARED
         }
     }
     if ([_pso noop]) { RDNA4LOGR("COMPUTE FALLBACK: dispatch %lux%lux%lu (tpt %lux%lux%lu) skipped, placeholder pipeline encodes nothing", (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth, (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth); return; }
-    const NSUInteger threadgroupBytes = [_pso rdna4LumaWorkgroup] ? _threadgroupBytes : 0;
-    if (_threadgroupBytes && !threadgroupBytes) RDNA4LOGR("compute dispatch uses fixed threadgroup storage (requested %lu bytes at index 0)", (unsigned long)_threadgroupBytes);
-    if (threadgroupBytes && !rdna4_luma_workgroup_bytes_ok(threadgroupBytes, rdna4_device_caps().shared_memory)) {
-        [_cb rdna4Fail:@"luma threadgroup memory length is not a whole number of float4 elements or exceeds the device limit"];
-        return;
-    }
     uint32_t nom[3] = { [_pso nominalLocal][0], [_pso nominalLocal][1], [_pso nominalLocal][2] };
     if ([_pso mode] == 1) {
         // #12 R2: a ThreadsDynamic module declares its local size through spec ids 0..2 (checked: every kernel in spvcache), so the
@@ -357,10 +352,26 @@ RDNA4_ENCODER_SHARED
     } else if (tpt.width != nom[0] || tpt.height != nom[1] || tpt.depth != nom[2]) {
         [_cb rdna4Fail:[NSString stringWithFormat:@"threadsPerThreadgroup %lux%lux%lu != the SPIR-V local size %ux%ux%u the kernel was translated with (metal2vulkan --local; this module is Workgroups, local size is not specialisable)",
                       (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth, nom[0], nom[1], nom[2]]]; return; }
-    if (threadgroupBytes && !rdna4_luma_workgroup_fits(threadgroupBytes, nom)) {
-        [_cb rdna4Fail:@"luma threadgroup memory requires one float4 per invocation"];
+    const RDNA4WorkgroupSpec *wgSpec = [_pso rdna4WorkgroupSpec];
+    uint64_t tgLengths64[RDNA4_ICB_MAX_TG_MEM_INDICES];
+    for (uint32_t ti = 0; ti < RDNA4_ICB_MAX_TG_MEM_INDICES; ++ti) tgLengths64[ti] = (uint64_t)_tgMemLengths[ti];
+    uint32_t wgElems[RDNA4_WG_MAX_SLOTS] = {0};
+    uint32_t wgActive = 0, wgUncovered = 0;
+    const char *wgWhy = NULL;
+    if (!rdna4_wg_plan_dispatch(wgSpec, tgLengths64, RDNA4_ICB_MAX_TG_MEM_INDICES,
+                                rdna4_device_caps().shared_memory,
+                                [_pso rdna4LumaWorkgroup] ? 1 : 0, nom,
+                                wgElems, &wgActive, &wgUncovered, &wgWhy)) {
+        [_cb rdna4Fail:wgWhy ? [NSString stringWithUTF8String:wgWhy] : @"invalid threadgroup memory length"];
         return;
     }
+    while (wgUncovered) {
+        uint32_t ui = (uint32_t)__builtin_ctz(wgUncovered);
+        wgUncovered &= wgUncovered - 1u;
+        RDNA4LOGR("compute dispatch uses fixed threadgroup storage (requested %lu bytes at index %u)",
+                  (unsigned long)_tgMemLengths[ui], ui);
+    }
+    const uint32_t wgElemCount = wgActive ? wgSpec->count : 0u;
     uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
     if (!indirect && (!g[0] || !g[1] || !g[2])) return;
     id dev = [_cb device];
@@ -506,7 +517,7 @@ RDNA4_ENCODER_SHARED
         }
     }
     uint32_t traceExtent[3];
-    if (!indirect && !threadgroupBytes && s && ![_cb rdna4CurrentSegmentIsCompute] &&
+    if (!indirect && !wgElemCount && s && ![_cb rdna4CurrentSegmentIsCompute] &&
         [_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
         const rdna4rtr_as_reflection_t *reflection = [_pso rdna4RtAsRefl];
         const rdna4rtr_as_binding_t *entry = &reflection->entries[0];
@@ -525,20 +536,24 @@ RDNA4_ENCODER_SHARED
         }
     }
     [_cb rdna4BindArguments:[_pso argumentTables] point:VK_PIPELINE_BIND_POINT_COMPUTE layout:layout];
+    const BOOL wgMatch = (_boundTgCount == wgElemCount) &&
+        (!wgElemCount || memcmp(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0])) == 0);
     if (indirect || [_pso mode] == 0) {   // Whole workgroups, with CPU or GPU dispatch counts.
         if (exact && (g[0] % nom[0] || g[1] % nom[1] || g[2] % nom[2])) { [_cb rdna4Fail:@"dispatchThreads with a partial boundary threadgroup needs a ThreadsDynamic translation (this module is Workgroups)"]; return; }
         const BOOL isInd = indirect != nil;
         VkPipeline pipeline = VK_NULL_HANDLE;
         if (_boundPipe && _boundLocal[0] == nom[0] && _boundLocal[1] == nom[1] && _boundLocal[2] == nom[2] &&
-            _boundIndirect == isInd && _boundTgBytes == threadgroupBytes) {
+            _boundIndirect == isInd && wgMatch) {
             pipeline = _boundPipe;
         } else {
-            pipeline = [_pso pipelineForLocal:nom indirect:isInd threadgroupBytes:threadgroupBytes];
+            pipeline = [_pso pipelineForLocal:nom indirect:isInd threadgroupElems:wgElemCount ? wgElems : NULL elemCount:wgElemCount];
             if (!pipeline) { [_cb rdna4Fail:@"cannot build a compute pipeline variant"]; return; }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             _boundPipe = pipeline;
             _boundLocal[0] = nom[0]; _boundLocal[1] = nom[1]; _boundLocal[2] = nom[2];
-            _boundIndirect = isInd; _boundTgBytes = threadgroupBytes;
+            _boundIndirect = isInd;
+            _boundTgCount = wgElemCount;
+            if (wgElemCount) memcpy(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0]));
             _boundPCValid = NO;
         }
         if (s && needBindSet) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s, 0, NULL);
@@ -560,16 +575,20 @@ RDNA4_ENCODER_SHARED
             [self rdna4ICBComputeBarrier];
         for (int i = 0; i < nr; i++) {
             VkPipeline p = VK_NULL_HANDLE;
+            const BOOL regionWgMatch = (_boundTgCount == wgElemCount) &&
+                (!wgElemCount || memcmp(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0])) == 0);
             if (_boundPipe && _boundLocal[0] == reg[i].local[0] && _boundLocal[1] == reg[i].local[1] && _boundLocal[2] == reg[i].local[2] &&
-                !_boundIndirect && _boundTgBytes == threadgroupBytes) {
+                !_boundIndirect && regionWgMatch) {
                 p = _boundPipe;
             } else {
-                p = [_pso pipelineForLocal:reg[i].local indirect:NO threadgroupBytes:threadgroupBytes];
+                p = [_pso pipelineForLocal:reg[i].local indirect:NO threadgroupElems:wgElemCount ? wgElems : NULL elemCount:wgElemCount];
                 if (!p) { [_cb rdna4Fail:@"cannot build a compute pipeline variant"]; return; }
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
                 _boundPipe = p;
                 _boundLocal[0] = reg[i].local[0]; _boundLocal[1] = reg[i].local[1]; _boundLocal[2] = reg[i].local[2];
-                _boundIndirect = NO; _boundTgBytes = threadgroupBytes;
+                _boundIndirect = NO;
+                _boundTgCount = wgElemCount;
+                if (wgElemCount) memcpy(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0]));
                 _boundPCValid = NO;
             }
             uint32_t words[12] = { threads[0], threads[1], threads[2], reg[i].tbase[0], reg[i].tbase[1], reg[i].tbase[2], reg[i].gbase[0], reg[i].gbase[1], reg[i].gbase[2], tgpg[0], tgpg[1], tgpg[2] };
