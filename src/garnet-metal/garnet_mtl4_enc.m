@@ -346,6 +346,30 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
                   indexBuffer:(MTLGPUAddress)address indexBufferLength:(NSUInteger)length {
     [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:address indexBufferLength:length instanceCount:1];
 }
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType
+                  indexBuffer:(MTLGPUAddress)address indexBufferLength:(NSUInteger)length
+               indirectBuffer:(MTLGPUAddress)indirectAddress {
+    [self rdna4Bind];
+    VkDeviceSize indexOffset = 0, indirectOffset = 0;
+    RDNA4Buffer *indexBuffer = rdna4_mtl4_lookup_buffer(_recording.device, address, length, &indexOffset);
+    const NSUInteger element = indexType == MTLIndexTypeUInt16 ? 2 : 4;
+    if (!indexBuffer || !length || length % element || ([indexBuffer rdna4VkOffset] + indexOffset) % element)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 indirect index range"];
+    id<MTLBuffer> indirectBuffer = rdna4_mtl4_indirect_buffer(_recording.device, indirectAddress,
+        sizeof(MTLDrawIndexedPrimitivesIndirectArguments), &indirectOffset);
+    [(id<MTLRenderCommandEncoder>)_legacy drawIndexedPrimitives:type indexType:indexType
+        indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:indexOffset
+        indirectBuffer:indirectBuffer indirectBufferOffset:indirectOffset];
+}
+- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity afterStage:(MTLRenderStages)stage
+                             intoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)index {
+    [self rdna4CheckEncoding];
+    if ((granularity != MTL4TimestampGranularityRelaxed && granularity != MTL4TimestampGranularityPrecise) ||
+        !stage || (stage & ~(MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh)))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 render timestamp arguments"];
+    [(RDNA4RenderEncoder *)_legacy rdna4EndPass];
+    [self.commandBuffer writeTimestampIntoHeap:heap atIndex:index];
+}
 @end
 #pragma clang diagnostic pop
 

@@ -159,6 +159,9 @@ API_AVAILABLE(macos(26.0))
 - (void)rdna4Unsubmit;
 - (void)rdna4PublishSubmission:(uint64_t)epoch;
 - (void)rdna4Retire:(BOOL)submitted;
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates;
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits;
+- (void)rdna4FailFences:(VkResult)fault;
 @end
 
 @implementation RDNA4MTL4CommandBuffer {
@@ -238,6 +241,18 @@ API_AVAILABLE(macos(26.0))
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
 
 - (void)rdna4PublishSubmission:(uint64_t)epoch { [_encoderRecording rdna4PublishMetal4Submission:epoch]; }
+
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates {
+    @synchronized (self) { return _encoderRecording ? [_encoderRecording rdna4Metal4FenceUpdates] : @[]; }
+}
+
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits {
+    @synchronized (self) { return _encoderRecording ? [_encoderRecording rdna4Metal4FenceWaits] : @[]; }
+}
+
+- (void)rdna4FailFences:(VkResult)fault {
+    @synchronized (self) { [_encoderRecording rdna4FailMetal4FenceUpdates:fault]; }
+}
 
 - (void)rdna4Retire:(BOOL)submitted {
     @synchronized (self) {
@@ -357,22 +372,32 @@ API_AVAILABLE(macos(26.0))
 }
 @end
 
-static void rdna4_mtl4_resolve_timing(rdna4mtl4_timing timing, uint64_t earliest, double *times) {
+static void rdna4_mtl4_resolve_timing(rdna4mtl4_timing timing, uint64_t earliest, uint64_t retiredHost, double *times) {
     uint64_t ticks[2];
     if (vkGetQueryPoolResults(RDNA4R.dev, timing.queries, 0, 2, sizeof(ticks), ticks, sizeof(*ticks),
             VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
-    const VkCalibratedTimestampInfoKHR domain = {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
-        .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR};
-    uint64_t calibration, deviation;
-    const uint64_t before = rdna4_now();
-    const VkResult result = RDNA4R.calibratedTimestamps(RDNA4R.dev, 1, &domain, &calibration, &deviation);
-    const uint64_t after = rdna4_now();
     double nanoseconds[2];
-    if (result != VK_SUCCESS || after - before > 2000000 || deviation > 2000000 ||
-        !rdna4mtl4_feedback_times(ticks, calibration, RDNA4R.timestampValidBits, RDNA4R.timestampPeriod,
-            before + (after - before) * 0.5, nanoseconds) || nanoseconds[0] + 2000000 < earliest) return;
-    times[0] = nanoseconds[0] / NSEC_PER_SEC;
-    times[1] = nanoseconds[1] / NSEC_PER_SEC;
+    BOOL resolved = NO;
+    if (RDNA4R.calibratedTimestamps) {
+        const VkCalibratedTimestampInfoKHR domain = {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR,
+            .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR};
+        uint64_t calibration = 0, deviation = 0;
+        const uint64_t before = rdna4_now();
+        const VkResult result = RDNA4R.calibratedTimestamps(RDNA4R.dev, 1, &domain, &calibration, &deviation);
+        const uint64_t after = rdna4_now();
+        if (result == VK_SUCCESS && calibration && after - before <= 2000000 && deviation <= 2000000 &&
+            rdna4mtl4_feedback_times(ticks, calibration, RDNA4R.timestampValidBits, RDNA4R.timestampPeriod,
+                before + (after - before) * 0.5, nanoseconds) &&
+            nanoseconds[0] + 2000000 >= earliest && nanoseconds[1] <= retiredHost + 2000000)
+            resolved = YES;
+    }
+    if (!resolved) {
+        resolved = rdna4mtl4_feedback_window_times(ticks, RDNA4R.timestampValidBits,
+            RDNA4R.timestampPeriod, earliest, retiredHost, nanoseconds);
+    }
+    if (!resolved) return;
+    times[0] = nanoseconds[0] / (double)NSEC_PER_SEC;
+    times[1] = nanoseconds[1] / (double)NSEC_PER_SEC;
 }
 
 API_AVAILABLE(macos(26.0))
@@ -390,7 +415,53 @@ API_AVAILABLE(macos(26.0))
 @property (readonly, nonnull) id<MTLDevice> device;
 @property (readonly, nullable) NSString *label;
 - (instancetype)initWithDevice:(nonnull id<MTLDevice>)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor;
+- (NSArray *)rdna4ResidencySnapshots;
 @end
+
+static pthread_mutex_t rdna4_mtl4_queues_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSHashTable * _Nullable rdna4_mtl4_queues;
+
+GARNET_INTERNAL NSArray *rdna4_mtl4_queue_residency_snapshots(id device) {
+    if (!device) return @[];
+    if (@available(macOS 26.0, *)) {
+        NSMutableArray<RDNA4MTL4CommandQueue *> *queues = [NSMutableArray array];
+        pthread_mutex_lock(&rdna4_mtl4_queues_lock);
+        for (RDNA4MTL4CommandQueue *queue in rdna4_mtl4_queues) {
+            if (queue.device == device) [queues addObject:queue];
+        }
+        pthread_mutex_unlock(&rdna4_mtl4_queues_lock);
+        if (!queues.count) return @[];
+        NSMutableArray *snapshots = [NSMutableArray array];
+        for (RDNA4MTL4CommandQueue *queue in queues)
+            [snapshots addObjectsFromArray:[queue rdna4ResidencySnapshots]];
+        return snapshots;
+    }
+    return @[];
+}
+
+static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> *waits, _Atomic int *queueFault) {
+    if (!waits.count) return VK_SUCCESS;
+    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    useconds_t delayUs = 100;
+    for (;;) {
+        VkResult fault = (VkResult)atomic_load(queueFault);
+        if (fault != VK_SUCCESS) return fault;
+        BOOL pending = NO;
+        for (RDNA4FenceCheckpoint *checkpoint in waits) {
+            int state = atomic_load_explicit(&checkpoint->state, memory_order_acquire);
+            if (state == RDNA4FenceCheckpointReady) continue;
+            if (state == RDNA4FenceCheckpointFailed) {
+                int reason = atomic_load_explicit(&checkpoint->fault, memory_order_relaxed);
+                return reason ? (VkResult)reason : VK_ERROR_UNKNOWN;
+            }
+            pending = YES;
+        }
+        if (!pending) return VK_SUCCESS;
+        if (rdna4_now() >= deadline) return VK_TIMEOUT;
+        usleep(delayUs);
+        if (delayUs < 1000) delayUs *= 2;
+    }
+}
 
 @implementation RDNA4MTL4CommandQueue {
     dispatch_queue_t _work, _retirement;
@@ -405,7 +476,29 @@ API_AVAILABLE(macos(26.0))
     _work = dispatch_queue_create("garnet.metal4.queue", DISPATCH_QUEUE_SERIAL);
     _retirement = dispatch_queue_create("garnet.metal4.retirement", DISPATCH_QUEUE_SERIAL);
     _residency = [NSMutableSet set];
+    pthread_mutex_lock(&rdna4_mtl4_queues_lock);
+    if (!rdna4_mtl4_queues) rdna4_mtl4_queues = [NSHashTable weakObjectsHashTable];
+    [rdna4_mtl4_queues addObject:self];
+    pthread_mutex_unlock(&rdna4_mtl4_queues_lock);
     return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_lock(&rdna4_mtl4_queues_lock);
+    [rdna4_mtl4_queues removeObject:self];
+    pthread_mutex_unlock(&rdna4_mtl4_queues_lock);
+}
+
+- (NSArray *)rdna4ResidencySnapshots {
+    @synchronized (self) {
+        if (!_residency.count) return @[];
+        NSMutableArray *snapshots = [NSMutableArray arrayWithCapacity:_residency.count];
+        for (RDNA4ResidencySet *set in _residency) {
+            id snap = [set rdna4CommittedSnapshot];
+            if (snap) [snapshots addObject:snap];
+        }
+        return snapshots;
+    }
 }
 
 - (void)commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count {
@@ -431,6 +524,7 @@ API_AVAILABLE(macos(26.0))
     NSMutableArray *retained = [NSMutableArray array];
     NSMutableData *storage = [NSMutableData dataWithLength:count * sizeof(VkCommandBuffer)];
     VkCommandBuffer *commands = storage.mutableBytes;
+    NSMutableArray<RDNA4FenceCheckpoint *> *externalWaits = [NSMutableArray array];
     @synchronized (self) {
         for (NSUInteger index = 0; index < count; ++index) {
             id<MTL4CommandBuffer> buffer = buffers[index];
@@ -442,6 +536,50 @@ API_AVAILABLE(macos(26.0))
             }
             [batch addObject:(RDNA4MTL4CommandBuffer *)buffer];
         }
+        size_t totalWaits = 0, totalUpdates = 0;
+        NSMutableArray<NSArray<RDNA4FenceCheckpoint *> *> *waitLists = [NSMutableArray arrayWithCapacity:count];
+        NSMutableArray<NSArray<RDNA4FenceCheckpoint *> *> *updateLists = [NSMutableArray arrayWithCapacity:count];
+        for (RDNA4MTL4CommandBuffer *buffer in batch) {
+            NSArray<RDNA4FenceCheckpoint *> *w = [buffer rdna4FenceWaits];
+            NSArray<RDNA4FenceCheckpoint *> *u = [buffer rdna4FenceUpdates];
+            [waitLists addObject:w];
+            [updateLists addObject:u];
+            totalWaits += w.count;
+            totalUpdates += u.count;
+        }
+        if (totalWaits) {
+            NSMutableData *itemData = [NSMutableData dataWithLength:count * sizeof(rdna4mtl4_fence_batch_item)];
+            NSMutableData *waitData = [NSMutableData dataWithLength:totalWaits * sizeof(uint64_t)];
+            NSMutableData *updateData = [NSMutableData dataWithLength:(totalUpdates ?: 1) * sizeof(uint64_t)];
+            NSMutableData *extData = [NSMutableData dataWithLength:totalWaits * sizeof(uint64_t)];
+            rdna4mtl4_fence_batch_item *items = itemData.mutableBytes;
+            uint64_t *waitTokens = waitData.mutableBytes;
+            uint64_t *updateTokens = updateData.mutableBytes;
+            uint64_t *extTokens = extData.mutableBytes;
+            NSMutableDictionary<NSNumber *, RDNA4FenceCheckpoint *> *waitMap = [NSMutableDictionary dictionaryWithCapacity:totalWaits];
+            size_t waitCursor = 0, updateCursor = 0;
+            for (NSUInteger index = 0; index < count; ++index) {
+                NSArray<RDNA4FenceCheckpoint *> *w = waitLists[index];
+                NSArray<RDNA4FenceCheckpoint *> *u = updateLists[index];
+                items[index] = (rdna4mtl4_fence_batch_item){waitCursor, w.count, updateCursor, u.count};
+                for (RDNA4FenceCheckpoint *cp in w) {
+                    uint64_t token = (uint64_t)(uintptr_t)(__bridge void *)cp;
+                    waitTokens[waitCursor++] = token;
+                    waitMap[@(token)] = cp;
+                }
+                for (RDNA4FenceCheckpoint *cp in u)
+                    updateTokens[updateCursor++] = (uint64_t)(uintptr_t)(__bridge void *)cp;
+            }
+            size_t extCount = 0;
+            if (!rdna4mtl4_fence_batch_plan(items, count, waitTokens, updateTokens, extTokens, totalWaits, &extCount)) {
+                for (RDNA4MTL4CommandBuffer *prepared in batch) [prepared rdna4Unsubmit];
+                [NSException raise:NSInvalidArgumentException format:@"Metal 4 commit has a reverse-order or cyclic fence dependency"];
+            }
+            for (size_t index = 0; index < extCount; ++index) {
+                RDNA4FenceCheckpoint *cp = waitMap[@(extTokens[index])];
+                if (cp) [externalWaits addObject:cp];
+            }
+        }
         for (RDNA4ResidencySet *set in _residency) [retained addObject:[set rdna4CommittedSnapshot]];
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
@@ -452,8 +590,10 @@ API_AVAILABLE(macos(26.0))
             rdna4mtl4_timing timing = {0};
             NSData *submission = storage;
             uint32_t submissionCount = (uint32_t)count;
+            if (result == VK_SUCCESS && externalWaits.count)
+                result = rdna4_mtl4_wait_external_fences(externalWaits, &self->_fault);
             if (result == VK_SUCCESS) result = rdna4_fence_take(&fence);
-            if (result == VK_SUCCESS && feedbackDispatch && RDNA4R.calibratedTimestamps && RDNA4R.timestampValidBits &&
+            if (result == VK_SUCCESS && feedbackDispatch && RDNA4R.timestampValidBits &&
                 count <= UINT32_MAX - 2u && count <= SIZE_MAX / sizeof(VkCommandBuffer) - 2u) {
                 PFN_vkCmdWriteTimestamp2 writeTimestamp = (PFN_vkCmdWriteTimestamp2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteTimestamp2");
                 if (writeTimestamp && vkGetQueryPoolResults &&
@@ -484,11 +624,16 @@ API_AVAILABLE(macos(26.0))
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
                 double times[2] = {0};
-                if (retired == VK_SUCCESS) retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, UINT64_C(60000000000));
-                if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, times);
+                uint64_t retiredHost = 0;
+                if (retired == VK_SUCCESS) {
+                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, UINT64_C(60000000000));
+                    if (retired == VK_SUCCESS) retiredHost = rdna4_now();
+                }
+                if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);
                 if (retired != VK_SUCCESS) {
                     atomic_store(&self->_fault, retired);
                     RDNA4LOG_ERR("Metal 4 queue failed (%d)", retired);
+                    for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4FailFences:retired];
                     if (submitted) {
                         rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence],
                             [NSValue valueWithPointer:timing.pool], [NSValue valueWithPointer:timing.queries]], retired);

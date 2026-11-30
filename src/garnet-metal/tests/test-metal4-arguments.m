@@ -40,15 +40,21 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         }
         MTL4CommitOptions *options = [MTL4CommitOptions new];
         dispatch_semaphore_t feedbackReady = dispatch_semaphore_create(0);
+        const CFTimeInterval beforeCommit = (CFTimeInterval)rdna4_now() / (CFTimeInterval)NSEC_PER_SEC;
+        __block CFTimeInterval gpuStart = 0, gpuEnd = 0;
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
             assert(feedback && !feedback.error);
-            assert(feedback.GPUStartTime <= feedback.GPUEndTime);
+            gpuStart = feedback.GPUStartTime;
+            gpuEnd = feedback.GPUEndTime;
+            assert(gpuStart > 0.0 && gpuStart <= gpuEnd);
             dispatch_semaphore_signal(feedbackReady);
         }];
         [queue commit:commands count:2 options:options];
         [queue signalEvent:event value:frame];
         assert([event waitUntilSignaledValue:frame timeoutMS:5000]);
         assert(dispatch_semaphore_wait(feedbackReady, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        const CFTimeInterval afterCommit = (CFTimeInterval)rdna4_now() / (CFTimeInterval)NSEC_PER_SEC;
+        assert(gpuStart + 0.05 >= beforeCommit && gpuEnd <= afterCommit + 0.05);
         NSData *samples = [counters resolveCounterRange:NSMakeRange(0, 3)];
         assert(samples.length == counterBytes && !memcmp(samples.bytes, (const uint8_t *)counterOutput.contents + 8, counterBytes));
         const MTL4TimestampHeapEntry *timestamps = samples.bytes;
@@ -74,6 +80,8 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     const NSInteger viewShape[] = {3, 2}, viewStrides[] = {1, 5};
     tensor.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:viewShape];
     tensor.strides = [[MTLTensorExtents alloc] initWithRank:2 values:viewStrides];
+    MTLSizeAndAlign stridedSize = [device tensorSizeAndAlignWithDescriptor:tensor];
+    assert(stridedSize.size >= 16 && stridedSize.align >= 2);
     id<MTLTensor> view = [backing newTensorWithDescriptor:tensor offset:16 error:&error];
     assert(view && view.buffer == backing && view.bufferOffset == 16);
     assert(owned.gpuResourceID._impl && view.gpuResourceID._impl && owned.gpuResourceID._impl != view.gpuResourceID._impl);
@@ -100,6 +108,16 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTLBuffer> heapBacking = [heap newBufferWithLength:64 options:MTLResourceStorageModePrivate];
     id<MTLTensor> heapView = [heapBacking newTensorWithDescriptor:tensor offset:16 error:&error];
     assert(heap && heapView.heap == heap && heapView.heapOffset == heapBacking.heapOffset + 16 && heapView.gpuResourceID._impl);
+    MTLHeapDescriptor *placementDesc = [MTLHeapDescriptor new];
+    placementDesc.type = MTLHeapTypePlacement;
+    placementDesc.storageMode = MTLStorageModePrivate;
+    MTLSizeAndAlign placedSize = [device heapBufferSizeAndAlignWithLength:64 options:MTLResourceStorageModePrivate];
+    placementDesc.size = placedSize.size * 2;
+    id<MTLHeap> placementHeap = [device newHeapWithDescriptor:placementDesc];
+    id<MTLBuffer> placedBuffer = [placementHeap newBufferWithLength:64 options:MTLResourceStorageModePrivate offset:placedSize.align];
+    id<MTLTensor> placedTensor = [placedBuffer newTensorWithDescriptor:tensor offset:16 error:&error];
+    assert(placementHeap && placedTensor && placedTensor.heap == placementHeap &&
+        placedTensor.heapOffset == placedBuffer.heapOffset + 16 && placedTensor.gpuResourceID._impl);
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
     assert(compiler && compiler.device == device);
     MTL4LibraryDescriptor *libraryDesc = [MTL4LibraryDescriptor new];
@@ -153,6 +171,189 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     assert([event waitUntilSignaledValue:4 timeoutMS:5000]);
     assert(((const uint32_t *)copied.contents)[0] == 17);
     assert(((const MTL4TimestampHeapEntry *)((const uint8_t *)counterOutput.contents + 8))[2].timestamp);
+
+    // Pending cross-buffer fences: same-batch ordered, reverse-order rejected, and separate-commit cross-queue.
+    {
+        id<MTLFence> crossFence = [device newFence];
+        id<MTLBuffer> stageA = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> stageB = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        memset(stageA.contents, 0, 8);
+        memset(stageB.contents, 0, 8);
+        [allocator reset];
+        [commands[0] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[0] computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setArgumentTable:table];
+        [table setAddress:stageA.gpuAddress atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder updateFence:crossFence afterEncoderStages:MTLStageDispatch];
+        [encoder endEncoding];
+        [commands[0] endCommandBuffer];
+
+        [commands[1] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[1] computeCommandEncoder];
+        [encoder waitForFence:crossFence beforeEncoderStages:MTLStageBlit];
+        [encoder copyFromBuffer:stageA sourceOffset:0 toBuffer:stageB destinationOffset:0 size:4];
+        [encoder endEncoding];
+        [commands[1] endCommandBuffer];
+
+        BOOL cycleRejected = NO;
+        id<MTL4CommandBuffer> reversed[] = {commands[1], commands[0]};
+        @try { [queue commit:reversed count:2]; }
+        @catch (NSException *exception) { cycleRejected = [exception.name isEqualToString:NSInvalidArgumentException]; }
+        assert(cycleRejected);
+
+        [queue commit:commands count:2];
+        [queue signalEvent:event value:50];
+        assert([event waitUntilSignaledValue:50 timeoutMS:5000]);
+        assert(((const uint32_t *)stageB.contents)[0] == 17);
+
+        // Separate-commit cross-queue pending fence wait.
+        id<MTL4CommandQueue> secondQueue = [device newMTL4CommandQueue];
+        id<MTLFence> crossQueueFence = [device newFence];
+        memset(stageA.contents, 0, 8);
+        memset(stageB.contents, 0, 8);
+        [allocator reset];
+        [commands[0] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[0] computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setArgumentTable:table];
+        [table setAddress:stageA.gpuAddress atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder updateFence:crossQueueFence afterEncoderStages:MTLStageDispatch];
+        [encoder endEncoding];
+        [commands[0] endCommandBuffer];
+
+        [commands[1] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[1] computeCommandEncoder];
+        [encoder waitForFence:crossQueueFence beforeEncoderStages:MTLStageBlit];
+        [encoder copyFromBuffer:stageA sourceOffset:0 toBuffer:stageB destinationOffset:0 size:4];
+        [encoder endEncoding];
+        [commands[1] endCommandBuffer];
+
+        id<MTL4CommandBuffer> firstCommit[] = {commands[0]};
+        id<MTL4CommandBuffer> secondCommit[] = {commands[1]};
+        [queue commit:firstCommit count:1];
+        [secondQueue commit:secondCommit count:1];
+        [secondQueue signalEvent:event value:51];
+        assert([event waitUntilSignaledValue:51 timeoutMS:5000]);
+        assert(((const uint32_t *)stageB.contents)[0] == 17);
+        [allocator reset];
+    }
+
+    // Queue-wide residency feeding the BDA address registry without per-command-buffer useResidencySet:.
+    {
+        MTL4LibraryDescriptor *bdaLibDesc = [MTL4LibraryDescriptor new];
+        bdaLibDesc.source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct Ptr { const device uint *src; };\n"
+            "kernel void read_indirect(constant Ptr &p [[buffer(0)]], device uint *out [[buffer(1)]]) { *out = p.src[0] + 1; }\n";
+        id<MTLLibrary> bdaLib = [compiler newLibraryWithDescriptor:bdaLibDesc error:&error];
+        assert(bdaLib);
+        MTL4LibraryFunctionDescriptor *bdaFn = [MTL4LibraryFunctionDescriptor new];
+        bdaFn.library = bdaLib;
+        bdaFn.name = @"read_indirect";
+        MTL4ComputePipelineDescriptor *bdaPipeDesc = [MTL4ComputePipelineDescriptor new];
+        bdaPipeDesc.computeFunctionDescriptor = bdaFn;
+        id<MTLComputePipelineState> bdaPipe = [compiler newComputePipelineStateWithDescriptor:bdaPipeDesc compilerTaskOptions:nil error:&error];
+        assert(bdaPipe);
+
+        uint32_t seed = 98;
+        id<MTLBuffer> indirectSrc = [device newBufferWithBytes:&seed length:sizeof(seed) options:MTLResourceStorageModeShared];
+        uint64_t srcAddress = indirectSrc.gpuAddress;
+        id<MTLBuffer> ptrBuf = [device newBufferWithBytes:&srcAddress length:sizeof(srcAddress) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dstBuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        memset(dstBuf.contents, 0, sizeof(uint32_t));
+
+        MTLResidencySetDescriptor *rsDesc = [MTLResidencySetDescriptor new];
+        rsDesc.initialCapacity = 1;
+        id<MTLResidencySet> queueResidency = [device newResidencySetWithDescriptor:rsDesc error:&error];
+        assert(queueResidency);
+        [queueResidency addAllocation:indirectSrc];
+        [queueResidency commit];
+        [queue addResidencySet:queueResidency];
+
+        MTL4ArgumentTableDescriptor *bdaTableDesc = [MTL4ArgumentTableDescriptor new];
+        bdaTableDesc.maxBufferBindCount = 2;
+        id<MTL4ArgumentTable> bdaTable = [device newArgumentTableWithDescriptor:bdaTableDesc error:&error];
+        [bdaTable setAddress:ptrBuf.gpuAddress atIndex:0];
+        [bdaTable setAddress:dstBuf.gpuAddress atIndex:1];
+
+        [commands[0] beginCommandBufferWithAllocator:allocator];
+        encoder = [commands[0] computeCommandEncoder];
+        [encoder setComputePipelineState:bdaPipe];
+        [encoder setArgumentTable:bdaTable];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder endEncoding];
+        [commands[0] endCommandBuffer];
+        [queue commit:commands count:1];
+        [queue signalEvent:event value:52];
+        assert([event waitUntilSignaledValue:52 timeoutMS:5000]);
+        assert(((const uint32_t *)dstBuf.contents)[0] == 99);
+        [queue removeResidencySet:queueResidency];
+        [allocator reset];
+    }
+
+    // Metal 4 render encoder indirect-indexed draw and render-stage timestamp.
+    {
+        MTL4LibraryDescriptor *rLibDesc = [MTL4LibraryDescriptor new];
+        rLibDesc.source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 vs_tri(uint vid [[vertex_id]]) {\n"
+            "  const float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};\n"
+            "  return float4(p[vid], 0, 1);\n"
+            "}\n"
+            "fragment float4 fs_tri() { return float4(0.25, 0.5, 0.75, 1.0); }\n";
+        id<MTLLibrary> rLib = [compiler newLibraryWithDescriptor:rLibDesc error:&error];
+        assert(rLib);
+        MTL4LibraryFunctionDescriptor *vsFn = [MTL4LibraryFunctionDescriptor new];
+        vsFn.library = rLib; vsFn.name = @"vs_tri";
+        MTL4LibraryFunctionDescriptor *fsFn = [MTL4LibraryFunctionDescriptor new];
+        fsFn.library = rLib; fsFn.name = @"fs_tri";
+        MTL4RenderPipelineDescriptor *rpDesc = [MTL4RenderPipelineDescriptor new];
+        rpDesc.vertexFunctionDescriptor = vsFn;
+        rpDesc.fragmentFunctionDescriptor = fsFn;
+        rpDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> rpState = [compiler newRenderPipelineStateWithDescriptor:rpDesc compilerTaskOptions:nil error:&error];
+        assert(rpState);
+
+        MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:4 height:4 mipmapped:NO];
+        rtDesc.storageMode = MTLStorageModeShared;
+        rtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> colorTarget = [device newTextureWithDescriptor:rtDesc];
+        const uint16_t indices[3] = {0, 1, 2};
+        const MTLDrawIndexedPrimitivesIndirectArguments indirectArgs = {.indexCount = 3, .instanceCount = 1};
+        id<MTLBuffer> indexBuf = [device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> indirectBuf = [device newBufferWithBytes:&indirectArgs length:sizeof(indirectArgs) options:MTLResourceStorageModeShared];
+        assert(colorTarget && indexBuf && indirectBuf);
+
+        [counters invalidateCounterRange:NSMakeRange(0, 3)];
+        MTL4RenderPassDescriptor *passDesc = [MTL4RenderPassDescriptor new];
+        passDesc.colorAttachments[0].texture = colorTarget;
+        passDesc.colorAttachments[0].loadAction = MTLLoadActionClear;
+        passDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
+        passDesc.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+
+        [commands[0] beginCommandBufferWithAllocator:allocator];
+        id<MTL4RenderCommandEncoder> render = [commands[0] renderCommandEncoderWithDescriptor:passDesc];
+        assert(render);
+        [render setRenderPipelineState:rpState];
+        [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                          indexBuffer:indexBuf.gpuAddress indexBufferLength:sizeof(indices)
+                       indirectBuffer:indirectBuf.gpuAddress];
+        [render writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLRenderStageFragment
+                                     intoHeap:counters atIndex:0];
+        [render endEncoding];
+        [commands[0] endCommandBuffer];
+        [queue commit:commands count:1];
+        [queue signalEvent:event value:53];
+        assert([event waitUntilSignaledValue:53 timeoutMS:5000]);
+        uint8_t pixel[4] = {0};
+        [colorTarget getBytes:pixel bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+        assert(pixel[0] >= 60 && pixel[0] <= 68 && pixel[1] >= 124 && pixel[1] <= 132 && pixel[2] >= 188 && pixel[2] <= 196);
+        const MTL4TimestampHeapEntry *renderTs = [counters resolveCounterRange:NSMakeRange(0, 1)].bytes;
+        assert(renderTs && renderTs[0].timestamp > 0);
+        [allocator reset];
+    }
     if (device.supportsRaytracing) {
         MTL4AccelerationStructureTriangleGeometryDescriptor *triangle = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
         triangle.vertexFormat = MTLAttributeFormatFloat3;
@@ -294,8 +495,8 @@ static void test_tensor_matrix(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) 
     id<MTLSharedEvent> event = [device newSharedEvent];
     assert(table && allocator && queue && command && event);
 
-    const NSInteger configs[][3] = {{16, 16, 16}, {19, 23, 17}};
-    enum { stride = 32 };
+    const NSInteger configs[][3] = {{16, 16, 16}, {19, 23, 17}, {32, 48, 32}};
+    enum { stride = 64 };
     const uint16_t halves[] = {0xbc00, 0x0000, 0x3c00, 0x4000};
     for (NSUInteger test = 0; test < sizeof(configs) / sizeof(configs[0]); ++test) {
         NSInteger rows = configs[test][0], columns = configs[test][1], inner = configs[test][2];
@@ -349,7 +550,188 @@ static void test_tensor_matrix(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) 
                 assert(output[row * stride + column] == expected);
             }
         }
-        printf("Metal 4 GEMM matched all %ld outputs and preserved padding\n", (long)(rows * columns));
+        printf("Metal 4 FP16 GEMM (%ldx%ldx%ld) matched all %ld outputs and preserved padding\n",
+            (long)rows, (long)columns, (long)inner, (long)(rows * columns));
+    }
+
+    // BF16, signed INT8, and unsigned INT8 16x16x16 and prime 19x23x17 GEMM checks.
+    struct {
+        const char *label;
+        NSString *mslIn;
+        NSString *mslOut;
+        MTLTensorDataType inType;
+        MTLTensorDataType outType;
+        NSUInteger inBytes;
+        BOOL isBfloat;
+        BOOL isUnsigned;
+    } extraTypes[] = {
+        {"BF16", @"bfloat", @"float", MTLTensorDataTypeBFloat16, MTLTensorDataTypeFloat32, 2, YES, NO},
+        {"INT8", @"int8_t", @"int32_t", MTLTensorDataTypeInt8, MTLTensorDataTypeInt32, 1, NO, NO},
+        {"UINT8", @"uint8_t", @"uint32_t", MTLTensorDataTypeUInt8, MTLTensorDataTypeUInt32, 1, NO, YES},
+    };
+    const uint16_t bfloats[] = {0xbf80, 0x0000, 0x3f80, 0x4000};
+    uint64_t nextEvent = 100;
+    for (NSUInteger t = 0; t < sizeof(extraTypes) / sizeof(extraTypes[0]); ++t) {
+        MTL4LibraryDescriptor *tSrc = [MTL4LibraryDescriptor new];
+        tSrc.options = [MTLCompileOptions new];
+        tSrc.options.languageVersion = MTLLanguageVersion4_0;
+        tSrc.source = [NSString stringWithFormat:
+            @"#include <metal_tensor>\n"
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            "using namespace metal; using namespace mpp;\n"
+            "kernel void tensor_gemm_t(tensor<device %@, dextents<int, 2>> a [[buffer(0)]],\n"
+            "                          tensor<device %@, dextents<int, 2>> b [[buffer(1)]],\n"
+            "                          tensor<device %@, dextents<int, 2>> c [[buffer(2)]],\n"
+            "                          uint2 group [[threadgroup_position_in_grid]]) {\n"
+            "    constexpr auto desc = tensor_ops::matmul2d_descriptor(16, 16, 0);\n"
+            "    tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;\n"
+            "    op.run(a.slice(0, group.y * 16), b.slice(group.x * 16, 0), c.slice(group.x * 16, group.y * 16));\n"
+            "}\n", extraTypes[t].mslIn, extraTypes[t].mslIn, extraTypes[t].mslOut];
+        id<MTLLibrary> tLib = [compiler newLibraryWithDescriptor:tSrc error:&error];
+        if (!tLib) fprintf(stderr, "Metal 4 %s library: %s\n", extraTypes[t].label, error.localizedDescription.UTF8String);
+        assert(tLib);
+        MTL4LibraryFunctionDescriptor *tFn = [MTL4LibraryFunctionDescriptor new];
+        tFn.library = tLib; tFn.name = @"tensor_gemm_t";
+        MTL4ComputePipelineDescriptor *tPipeDesc = [MTL4ComputePipelineDescriptor new];
+        tPipeDesc.computeFunctionDescriptor = tFn;
+        id<MTLComputePipelineState> tPipe = [compiler newComputePipelineStateWithDescriptor:tPipeDesc compilerTaskOptions:nil error:&error];
+        if (!tPipe) fprintf(stderr, "Metal 4 %s pipeline: %s\n", extraTypes[t].label, error.localizedDescription.UTF8String);
+        assert(tPipe && tPipe.threadExecutionWidth == 32);
+
+        for (NSUInteger cfg = 0; cfg < 2; ++cfg) {
+            NSInteger rows = configs[cfg][0], columns = configs[cfg][1], inner = configs[cfg][2];
+            const NSInteger shapes[][2] = {{inner, rows}, {columns, inner}, {columns, rows}};
+            const NSInteger steps[] = {1, stride};
+            id<MTLBuffer> backing[3];
+            id<MTLTensor> tensors[3];
+            for (NSUInteger index = 0; index < 3; ++index) {
+                MTLTensorDescriptor *descriptor = [MTLTensorDescriptor new];
+                descriptor.usage = MTLTensorUsageCompute;
+                descriptor.dataType = index == 2 ? extraTypes[t].outType : extraTypes[t].inType;
+                descriptor.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shapes[index]];
+                descriptor.strides = [[MTLTensorExtents alloc] initWithRank:2 values:steps];
+                backing[index] = [device newBufferWithLength:(index == 2 ? 4 : extraTypes[t].inBytes) * stride * stride
+                    options:MTLResourceStorageModeShared];
+                tensors[index] = [backing[index] newTensorWithDescriptor:descriptor offset:0 error:&error];
+                assert(tensors[index]);
+                [table setResource:tensors[index].gpuResourceID atBufferIndex:index];
+            }
+            for (NSInteger row = 0; row < rows; ++row) {
+                for (NSInteger kIndex = 0; kIndex < inner; ++kIndex) {
+                    NSInteger v = (row + 3 * kIndex) % 4;
+                    if (extraTypes[t].isBfloat) ((uint16_t *)backing[0].contents)[row * stride + kIndex] = bfloats[v];
+                    else if (extraTypes[t].isUnsigned) ((uint8_t *)backing[0].contents)[row * stride + kIndex] = (uint8_t)v;
+                    else ((int8_t *)backing[0].contents)[row * stride + kIndex] = (int8_t)(v - 1);
+                }
+            }
+            for (NSInteger kIndex = 0; kIndex < inner; ++kIndex) {
+                for (NSInteger col = 0; col < columns; ++col) {
+                    NSInteger v = (3 * kIndex + col) % 4;
+                    if (extraTypes[t].isBfloat) ((uint16_t *)backing[1].contents)[kIndex * stride + col] = bfloats[v];
+                    else if (extraTypes[t].isUnsigned) ((uint8_t *)backing[1].contents)[kIndex * stride + col] = (uint8_t)v;
+                    else ((int8_t *)backing[1].contents)[kIndex * stride + col] = (int8_t)(v - 1);
+                }
+            }
+            for (NSInteger idx = 0; idx < stride * stride; ++idx) {
+                if (extraTypes[t].isBfloat) ((float *)backing[2].contents)[idx] = -987.0f;
+                else if (extraTypes[t].isUnsigned) ((uint32_t *)backing[2].contents)[idx] = 0xdeadbeefu;
+                else ((int32_t *)backing[2].contents)[idx] = -987;
+            }
+            [command beginCommandBufferWithAllocator:allocator];
+            id<MTL4ComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            [encoder setComputePipelineState:tPipe];
+            [encoder setArgumentTable:table];
+            [encoder dispatchThreadgroups:MTLSizeMake((columns + 15) / 16, (rows + 15) / 16, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [encoder endEncoding];
+            [command endCommandBuffer];
+            id<MTL4CommandBuffer> cmds[] = {command};
+            [queue commit:cmds count:1];
+            [queue signalEvent:event value:++nextEvent];
+            assert([event waitUntilSignaledValue:nextEvent timeoutMS:5000]);
+            [allocator reset];
+            for (NSInteger row = 0; row < stride; ++row) {
+                for (NSInteger col = 0; col < stride; ++col) {
+                    if (row >= rows || col >= columns) {
+                        if (extraTypes[t].isBfloat) assert(((float *)backing[2].contents)[row * stride + col] == -987.0f);
+                        else if (extraTypes[t].isUnsigned) assert(((uint32_t *)backing[2].contents)[row * stride + col] == 0xdeadbeefu);
+                        else assert(((int32_t *)backing[2].contents)[row * stride + col] == -987);
+                        continue;
+                    }
+                    int64_t expected = 0;
+                    for (NSInteger kIndex = 0; kIndex < inner; ++kIndex) {
+                        int64_t a = (row + 3 * kIndex) % 4;
+                        int64_t b = (3 * kIndex + col) % 4;
+                        if (!extraTypes[t].isUnsigned) { a -= 1; b -= 1; }
+                        expected += a * b;
+                    }
+                    if (extraTypes[t].isBfloat) assert(((float *)backing[2].contents)[row * stride + col] == (float)expected);
+                    else if (extraTypes[t].isUnsigned) assert(((uint32_t *)backing[2].contents)[row * stride + col] == (uint32_t)expected);
+                    else assert(((int32_t *)backing[2].contents)[row * stride + col] == (int32_t)expected);
+                }
+            }
+            printf("Metal 4 %s GEMM (%ldx%ldx%ld) matched all %ld outputs and preserved padding\n",
+                extraTypes[t].label, (long)rows, (long)columns, (long)inner, (long)(rows * columns));
+        }
+    }
+
+    // 3D strided tensor<device float, dextents<int, 3>> compute readback.
+    {
+        MTL4LibraryDescriptor *t3dSrc = [MTL4LibraryDescriptor new];
+        t3dSrc.options = [MTLCompileOptions new];
+        t3dSrc.options.languageVersion = MTLLanguageVersion4_0;
+        t3dSrc.source = @"#include <metal_tensor>\nusing namespace metal;\n"
+            "kernel void read_3d(tensor<device float, dextents<int, 3>> src [[buffer(0)]],\n"
+            "                    device float *out [[buffer(1)]],\n"
+            "                    uint3 gid [[thread_position_in_grid]]) {\n"
+            "    if (gid.x < 4 && gid.y < 3 && gid.z < 2)\n"
+            "        out[(gid.z * 3 + gid.y) * 4 + gid.x] = src[gid.x, gid.y, gid.z];\n"
+            "}\n";
+        id<MTLLibrary> t3dLib = [compiler newLibraryWithDescriptor:t3dSrc error:&error];
+        assert(t3dLib);
+        MTL4LibraryFunctionDescriptor *t3dFn = [MTL4LibraryFunctionDescriptor new];
+        t3dFn.library = t3dLib; t3dFn.name = @"read_3d";
+        MTL4ComputePipelineDescriptor *t3dPipeDesc = [MTL4ComputePipelineDescriptor new];
+        t3dPipeDesc.computeFunctionDescriptor = t3dFn;
+        id<MTLComputePipelineState> t3dPipe = [compiler newComputePipelineStateWithDescriptor:t3dPipeDesc compilerTaskOptions:nil error:&error];
+        assert(t3dPipe);
+
+        const NSInteger shape3d[] = {4, 3, 2}, strides3d[] = {1, 8, 32};
+        MTLTensorDescriptor *desc3d = [MTLTensorDescriptor new];
+        desc3d.usage = MTLTensorUsageCompute;
+        desc3d.dataType = MTLTensorDataTypeFloat32;
+        desc3d.dimensions = [[MTLTensorExtents alloc] initWithRank:3 values:shape3d];
+        desc3d.strides = [[MTLTensorExtents alloc] initWithRank:3 values:strides3d];
+        id<MTLBuffer> buf3d = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out3d = [device newBufferWithLength:24 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLTensor> tensor3d = [buf3d newTensorWithDescriptor:desc3d offset:0 error:&error];
+        assert(tensor3d && out3d);
+        float *raw3d = buf3d.contents;
+        for (NSInteger i = 0; i < 64; ++i) raw3d[i] = -1.0f;
+        for (NSInteger z = 0; z < 2; ++z)
+            for (NSInteger y = 0; y < 3; ++y)
+                for (NSInteger x = 0; x < 4; ++x)
+                    raw3d[z * 32 + y * 8 + x] = (float)(z * 100 + y * 10 + x);
+        [table setResource:tensor3d.gpuResourceID atBufferIndex:0];
+        [table setAddress:out3d.gpuAddress atIndex:1];
+        [command beginCommandBufferWithAllocator:allocator];
+        id<MTL4ComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:t3dPipe];
+        [encoder setArgumentTable:table];
+        [encoder dispatchThreads:MTLSizeMake(4, 3, 2) threadsPerThreadgroup:MTLSizeMake(4, 3, 2)];
+        [encoder endEncoding];
+        [command endCommandBuffer];
+        id<MTL4CommandBuffer> cmds[] = {command};
+        [queue commit:cmds count:1];
+        [queue signalEvent:event value:++nextEvent];
+        assert([event waitUntilSignaledValue:nextEvent timeoutMS:5000]);
+        [allocator reset];
+        const float *got3d = out3d.contents;
+        for (NSInteger z = 0; z < 2; ++z)
+            for (NSInteger y = 0; y < 3; ++y)
+                for (NSInteger x = 0; x < 4; ++x)
+                    assert(got3d[(z * 3 + y) * 4 + x] == (float)(z * 100 + y * 10 + x));
+        puts("Metal 4 3D strided tensor read matched all 24 outputs");
     }
 }
 

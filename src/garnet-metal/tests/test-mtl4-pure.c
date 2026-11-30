@@ -136,6 +136,55 @@ static void test_argument_table_distinguishes_unset_from_explicit_nil(void) {
     assert(!rdna4mtl4_argument_read(&table, RDNA4MTL4_SAMPLER, 0, &binding));
 }
 
+static void test_fence_batch_dependency_plan(void) {
+    uint64_t ext[4] = {0};
+    size_t ext_count = 99;
+    {
+        // Same-batch producer -> consumer chain needs no external wait.
+        const rdna4mtl4_fence_batch_item items[] = {
+            {.wait_offset = 0, .wait_count = 0, .update_offset = 0, .update_count = 1},
+            {.wait_offset = 0, .wait_count = 1, .update_offset = 1, .update_count = 1},
+            {.wait_offset = 1, .wait_count = 2, .update_offset = 2, .update_count = 0},
+        };
+        const uint64_t waits[] = {10, 10, 20};
+        const uint64_t updates[] = {10, 20};
+        assert(rdna4mtl4_fence_batch_plan(items, 3, waits, updates, ext, 4, &ext_count));
+        assert(ext_count == 0);
+    }
+    {
+        // External waits deduplicate while earlier same-batch updates drop out.
+        const rdna4mtl4_fence_batch_item items[] = {
+            {.wait_offset = 0, .wait_count = 1, .update_offset = 0, .update_count = 1},
+            {.wait_offset = 1, .wait_count = 3, .update_offset = 1, .update_count = 0},
+        };
+        const uint64_t waits[] = {99, 10, 99, 100};
+        const uint64_t updates[] = {10};
+        assert(rdna4mtl4_fence_batch_plan(items, 2, waits, updates, ext, 4, &ext_count));
+        assert(ext_count == 2 && ext[0] == 99 && ext[1] == 100);
+        // Tight output capacity fails closed.
+        assert(!rdna4mtl4_fence_batch_plan(items, 2, waits, updates, ext, 1, &ext_count));
+    }
+    {
+        // Reverse-order same-batch consumer before producer fails closed.
+        const rdna4mtl4_fence_batch_item items[] = {
+            {.wait_offset = 0, .wait_count = 1, .update_offset = 0, .update_count = 0},
+            {.wait_offset = 1, .wait_count = 0, .update_offset = 0, .update_count = 1},
+        };
+        const uint64_t waits[] = {10};
+        const uint64_t updates[] = {10};
+        assert(!rdna4mtl4_fence_batch_plan(items, 2, waits, updates, ext, 4, &ext_count));
+    }
+    {
+        // Self-cycle and zero tokens fail closed.
+        const rdna4mtl4_fence_batch_item self_cycle[] = {
+            {.wait_offset = 0, .wait_count = 1, .update_offset = 0, .update_count = 1},
+        };
+        const uint64_t tok[] = {7}, zero[] = {0};
+        assert(!rdna4mtl4_fence_batch_plan(self_cycle, 1, tok, tok, ext, 4, &ext_count));
+        assert(!rdna4mtl4_fence_batch_plan(self_cycle, 1, zero, tok, ext, 4, &ext_count));
+    }
+}
+
 int main(void) {
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
@@ -144,6 +193,7 @@ int main(void) {
     test_execution_barrier_and_unavailable_stages();
     test_argument_table_keeps_binding_banks_and_bounds();
     test_argument_table_distinguishes_unset_from_explicit_nil();
-    puts("Metal 4 allocator, address lookup, stage barriers, and argument tables passed");
+    test_fence_batch_dependency_plan();
+    puts("Metal 4 allocator, address lookup, stage barriers, argument tables, and batch fences passed");
     return 0;
 }

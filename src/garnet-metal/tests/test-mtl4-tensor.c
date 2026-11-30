@@ -22,6 +22,48 @@ static void test_strided_slice(void) {
     assert(!rdna4_tensor_copy_slice(3, shape, &tensor, outside, extent, host_strides, storage, output, false));
 }
 
+static void test_3d_and_wider_matrix_descriptors(void) {
+    // 3D strided float32 tensor upload/readback and GPU descriptor.
+    const int64_t shape3d[] = {5, 3, 2}, strides3d[] = {1, 8, 32};
+    rdna4_tensor_layout layout3d;
+    assert(rdna4_tensor_plan(3, shape3d, strides3d, 4, &layout3d));
+    assert(layout3d.byte_strides[0] == 4 && layout3d.byte_strides[1] == 32 && layout3d.byte_strides[2] == 128);
+    assert(layout3d.bytes == (1u * 32u + 2u * 8u + 4u + 1u) * 4u);
+    rdna4_tensor_gpu_descriptor gpu3d;
+    assert(rdna4_tensor_gpu_plan(3, shape3d, &layout3d, UINT64_C(0x200000004), &gpu3d));
+    assert(gpu3d.rank == 3 && gpu3d.element_bytes == 4 && gpu3d.extents[0] == 5 &&
+           gpu3d.extents[1] == 3 && gpu3d.extents[2] == 2 && gpu3d.byte_strides[2] == 128);
+    assert(!rdna4_tensor_gpu_plan(3, shape3d, &layout3d, UINT64_C(0x200000002), &gpu3d));
+
+    uint32_t backing3d[64] = {0}, src3d[12], dst3d[12] = {0};
+    for (uint32_t i = 0; i < 12; ++i) src3d[i] = 100u + i;
+    const int64_t orig3d[] = {1, 1, 0}, ext3d[] = {3, 2, 2}, host3d[] = {1, 3, 6};
+    assert(rdna4_tensor_copy_slice(3, shape3d, &layout3d, orig3d, ext3d, host3d, backing3d, src3d, true));
+    assert(backing3d[0] == 0 && backing3d[9] == 100 && backing3d[11] == 102 && backing3d[17] == 103 && backing3d[41] == 106);
+    assert(rdna4_tensor_copy_slice(3, shape3d, &layout3d, orig3d, ext3d, host3d, backing3d, dst3d, false));
+    assert(!memcmp(src3d, dst3d, sizeof(src3d)));
+
+    // Wider 2D matrix shapes (32x48 and prime 33x37) across 1B/2B/4B element widths.
+    const int64_t shapes[][2] = {{48, 32}, {37, 33}};
+    const int64_t padded2d[] = {1, 64};
+    const unsigned widths[] = {1, 2, 4};
+    for (size_t s = 0; s < 2; ++s) {
+        for (size_t w = 0; w < 3; ++w) {
+            rdna4_tensor_layout mat;
+            rdna4_tensor_gpu_descriptor mat_gpu;
+            assert(rdna4_tensor_plan(2, shapes[s], padded2d, widths[w], &mat));
+            const uint64_t expect_bytes = ((uint64_t)(shapes[s][1] - 1) * 64u + (uint64_t)shapes[s][0]) * widths[w];
+            assert(mat.bytes == expect_bytes && mat.byte_strides[1] == 64u * widths[w]);
+            assert(rdna4_tensor_gpu_plan(2, shapes[s], &mat, UINT64_C(0x300000000), &mat_gpu));
+            assert(mat_gpu.rank == 2 && mat_gpu.element_bytes == widths[w] && mat_gpu.extents[0] == (uint64_t)shapes[s][0]);
+            assert(!rdna4_tensor_ranges_overlap(UINT64_C(0x300000000), mat.bytes,
+                                                UINT64_C(0x300000000) + mat.bytes, mat.bytes));
+            assert(rdna4_tensor_ranges_overlap(UINT64_C(0x300000000), mat.bytes,
+                                               UINT64_C(0x300000000) + mat.bytes - 1, mat.bytes));
+        }
+    }
+}
+
 int main(void) {
     rdna4_tensor_layout layout;
     assert(rdna4_tensor_plan(0, NULL, NULL, 4, &layout));
@@ -52,5 +94,6 @@ int main(void) {
     assert(!rdna4_tensor_plan(2, overflow, NULL, 2, &layout));
     assert(!rdna4_tensor_plan(17, shape, NULL, 1, &layout));
     test_strided_slice();
-    puts("Tensor layout and strided slice copies passed");
+    test_3d_and_wider_matrix_descriptors();
+    puts("Tensor layout, 3D descriptors, wider matrices, and strided slice copies passed");
 }

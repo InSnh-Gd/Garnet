@@ -663,6 +663,9 @@ static BOOL rdna4_residency_alloc_valid(id obj, id dev, uint64_t *sizeOut) {
                     ![res isAliasable])
                     [buffers addObject:res];
             }
+        } else if ([obj respondsToSelector:@selector(rdna4AddTensorBuffersToSet:device:)]) {
+            ((void (*)(id, SEL, NSMutableSet *, id))objc_msgSend)(
+                obj, @selector(rdna4AddTensorBuffersToSet:device:), buffers, device);
         }
     }
 }

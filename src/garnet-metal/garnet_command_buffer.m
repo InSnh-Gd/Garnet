@@ -692,6 +692,15 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     [self rdna4SignalSegment:_curSegment];
     [self rdna4PoolDone];
 }
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4Metal4FenceUpdates {
+    return _curSegment ? [_curSegment->fenceUpdates copy] : @[];
+}
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4Metal4FenceWaits {
+    return _curSegment ? [_curSegment->fenceWaits copy] : @[];
+}
+- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault {
+    [self rdna4FailPendingFenceUpdates:fault];
+}
 - (void)dealloc {
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];
@@ -1093,7 +1102,16 @@ RDNA4_DNR(RDNA4CommandBuffer)
         return;
     }
     if (_mtl4Device) {
-        [self rdna4Fail:@"Metal 4 fence wait requires an update in this recording or a retired producer"];
+        if (state == RDNA4FenceCheckpointFailed) {
+            [self rdna4Fail:@"Metal 4 fence producer failed"];
+            return;
+        }
+        [_curSegment->fenceWaits addObject:checkpoint];
+        [self rdna4Retain:f];
+        _curSegment->hasWork = YES;
+        _hasEvents = YES;
+        _native.blocked = true;
+        rdna4_full_barrier(_vk);
         return;
     }
     BOOL empty = !_curSegment->hasWork && !_curSegment->waits.count && !_curSegment->signals.count &&
@@ -1504,9 +1522,16 @@ RDNA4_DNR(RDNA4CommandBuffer)
     }
 }
 - (void)rdna4AttachQueueResidencySnapshots {
-    if (!_nq) return;
-    for (id snap in [_nq rdna4ResidencySetSnapshots])
-        [self rdna4AttachResidencySnapshot:snap];
+    if (_nq) {
+        for (id snap in [_nq rdna4ResidencySetSnapshots])
+            [self rdna4AttachResidencySnapshot:snap];
+    }
+#if __has_include(<Metal/MTL4ArgumentTable.h>)
+    if (_mtl4Device) {
+        for (id snap in rdna4_mtl4_queue_residency_snapshots(_mtl4Device))
+            [self rdna4AttachResidencySnapshot:snap];
+    }
+#endif
 }
 - (void)useResidencySet:(id)residencySet {
     if (_encErr || !residencySet) return;

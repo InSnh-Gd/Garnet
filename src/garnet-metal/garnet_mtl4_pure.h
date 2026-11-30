@@ -255,4 +255,47 @@ static inline bool rdna4mtl4_argument_read(const rdna4mtl4_arguments *table, rdn
     return true;
 }
 
+typedef struct {
+    size_t wait_offset, wait_count;
+    size_t update_offset, update_count;
+} rdna4mtl4_fence_batch_item;
+
+static inline bool rdna4mtl4_fence_batch_plan(
+    const rdna4mtl4_fence_batch_item *items, size_t item_count,
+    const uint64_t *waits, const uint64_t *updates,
+    uint64_t *external_out, size_t external_capacity, size_t *external_count) {
+    size_t total_external = 0;
+    for (size_t i = 0; i < item_count; ++i) {
+        for (size_t w = 0; w < items[i].wait_count; ++w) {
+            const uint64_t token = waits[items[i].wait_offset + w];
+            if (!token) return false;
+            bool satisfied_earlier = false;
+            for (size_t j = 0; j < i && !satisfied_earlier; ++j) {
+                for (size_t u = 0; u < items[j].update_count; ++u) {
+                    if (updates[items[j].update_offset + u] == token) {
+                        satisfied_earlier = true;
+                        break;
+                    }
+                }
+            }
+            if (satisfied_earlier) continue;
+            for (size_t j = i; j < item_count; ++j) {
+                for (size_t u = 0; u < items[j].update_count; ++u) {
+                    if (updates[items[j].update_offset + u] == token) return false;
+                }
+            }
+            bool duplicate = false;
+            for (size_t k = 0; k < total_external; ++k) {
+                if (external_out[k] == token) { duplicate = true; break; }
+            }
+            if (!duplicate) {
+                if (total_external == external_capacity) return false;
+                external_out[total_external++] = token;
+            }
+        }
+    }
+    *external_count = total_external;
+    return true;
+}
+
 #endif

@@ -1,9 +1,17 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdio.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #include "../garnet_mtl4_pool.h"
 #include "../garnet_mtl4_counter.h"
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
 
 int main(void) {
     double times[2];
@@ -12,6 +20,13 @@ int main(void) {
     assert(times[0] == 950 && times[1] == 980);
     assert(!rdna4mtl4_feedback_times((const uint64_t[]){5, UINT32_MAX - 9}, 15, 32, 2.0, 1000, times));
     assert(!rdna4mtl4_feedback_times(samples, 15, 32, 2.0, 25, times));
+    // Window-anchored host clock fallback: wraparound, small-skew clamp, and inverted/corrupt rejection.
+    assert(rdna4mtl4_feedback_window_times(samples, 32, 2.0, 1000, 1100, times));
+    assert(times[0] == 1070 && times[1] == 1100);
+    assert(rdna4mtl4_feedback_window_times(samples, 32, 10.0, 1000, 1100, times));
+    assert(times[0] == 1000 && times[1] == 1100);
+    assert(!rdna4mtl4_feedback_window_times((const uint64_t[]){5, UINT32_MAX - 9}, 32, 2.0, 1000, 1100, times));
+    assert(!rdna4mtl4_feedback_window_times(samples, 32, 2.0, 1100, 1000, times));
     VkInstance instance;
     assert(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -29,7 +44,8 @@ int main(void) {
     uint32_t family = 0;
     while (family < count && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
     assert(family < count);
-    assert(families[family].timestampValidBits);
+    const uint32_t timestamp_bits = families[family].timestampValidBits;
+    assert(timestamp_bits);
     free(families);
     VkDevice device;
     assert(vkCreateDevice(physical, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -89,15 +105,21 @@ int main(void) {
         rdna4mtl4_timing timing;
         assert(rdna4mtl4_timing_open(device, family, vkCmdWriteTimestamp2, &timing));
         const VkCommandBuffer timed[] = {timing.commands[0], commands[0], commands[1], timing.commands[1]};
+        const uint64_t submit_ns = monotonic_ns();
         assert(rdna4mtl4_submit(queue, 4, timed, fence) == VK_SUCCESS);
         assert(rdna4mtl4_pool_reset(&pool, device) == VK_NOT_READY);
         assert(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000) == VK_SUCCESS);
+        const uint64_t retired_ns = monotonic_ns();
         const uint64_t *timestamps = mapped;
         assert(timestamps[0] && timestamps[1] >= timestamps[0]);
         uint64_t batch[2];
         assert(vkGetQueryPoolResults(device, timing.queries, 0, 2, sizeof(batch), batch, sizeof(*batch),
             VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
         assert(batch[0] && batch[0] <= timestamps[0] && batch[1] >= timestamps[1]);
+        double host_times[2] = {0};
+        assert(rdna4mtl4_feedback_window_times(batch, timestamp_bits, properties.limits.timestampPeriod,
+            submit_ns, retired_ns, host_times));
+        assert(host_times[0] >= (double)submit_ns && host_times[0] <= host_times[1] && host_times[1] == (double)retired_ns);
         rdna4mtl4_timing_close(device, timing);
         for (size_t index = 4; index < bytes / sizeof(uint32_t); ++index)
             assert(((const uint32_t *)mapped)[index] == expected);

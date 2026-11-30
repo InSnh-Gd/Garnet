@@ -14,6 +14,19 @@ static inline bool rdna4mtl4_feedback_times(const uint64_t ticks[2], uint64_t ca
     return true;
 }
 
+static inline bool rdna4mtl4_feedback_window_times(const uint64_t ticks[2], uint32_t bits,
+    double period, uint64_t submit_ns, uint64_t retired_ns, double out[2]) {
+    if (!bits || bits > 64 || !(period > 0.0) || retired_ns < submit_ns) return false;
+    const uint64_t mask = UINT64_MAX >> (64 - bits);
+    const double gpu_ns = (double)((ticks[1] - ticks[0]) & mask) * period;
+    const double window_ns = (double)(retired_ns - submit_ns);
+    if (!(gpu_ns >= 0.0) || gpu_ns > window_ns + 2000000.0) return false;
+    const double duration = gpu_ns <= window_ns ? gpu_ns : window_ns;
+    out[1] = (double)retired_ns;
+    out[0] = (double)retired_ns - duration;
+    return true;
+}
+
 typedef struct {
     VkCommandPool pool;
     VkQueryPool queries;

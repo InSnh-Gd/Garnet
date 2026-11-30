@@ -1287,6 +1287,9 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (BOOL)rdna4FinishMetal4Recording;
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch;
 - (void)rdna4RetireMetal4Recording;
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4Metal4FenceUpdates;
+- (NSArray<RDNA4FenceCheckpoint *> *)rdna4Metal4FenceWaits;
+- (void)rdna4FailMetal4FenceUpdates:(VkResult)fault;
 - (BOOL)rdna4Finish:(NSError **)err;      // vkEndCommandBuffer
 - (BOOL)rdna4EncodeOrderedHostAction:(BOOL (^)(NSError **))action error:(NSError **)error;
 - (void)rdna4ClearHostActions;
@@ -1972,6 +1975,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_sync_wait(const char *what, NSArray<NSString *
 GARNET_INTERNAL_EXTERN uint64_t rdna4_argument_resource_token_bindless(id object, id device, BOOL texture, BOOL markBindless);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress address,
     VkDeviceSize length, VkDeviceSize *offset);
+#if __has_include(<Metal/MTL4ArgumentTable.h>)
+GARNET_INTERNAL_EXTERN NSArray *rdna4_mtl4_queue_residency_snapshots(id device);
+#endif
 #if __has_include(<Metal/MTL4Compiler.h>)
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_backing(RDNA4Buffer *descriptor);
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *descriptor,

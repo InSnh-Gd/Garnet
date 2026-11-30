@@ -483,6 +483,11 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
  fromSliceOrigin:(MTLTensorExtents *)origin sliceDimensions:(MTLTensorExtents *)extent {
     [self rdna4CopySlice:origin extent:extent host:bytes strides:strides upload:NO];
 }
+- (void)rdna4AddTensorBuffersToSet:(NSMutableSet *)buffers device:(id)device {
+    if (!buffers || [_backing device] != device) return;
+    if (![_backing isAliasable]) [buffers addObject:_backing];
+    if (_gpuDescriptor && ![_gpuDescriptor isAliasable]) [buffers addObject:_gpuDescriptor];
+}
 @end
 
 API_AVAILABLE(macos(26.0))
@@ -494,7 +499,7 @@ static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSS
 @implementation GarnetDevice (GarnetMetal4Tensor)
 - (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
     rdna4_tensor_layout layout;
-    if (descriptor.strides || !rdna4_mtl4_tensor_layout(descriptor, &layout) || !rdna4_mtl4_commands_available(NULL))
+    if (!rdna4_mtl4_tensor_layout(descriptor, &layout) || !rdna4_mtl4_commands_available(NULL))
         return (MTLSizeAndAlign){0};
     return [(id<MTLDevice>)self heapBufferSizeAndAlignWithLength:layout.bytes options:descriptor.resourceOptions];
 }
