@@ -165,11 +165,8 @@ VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream
                                      bitstream, capacity, sliceOffsets, maxSlices, bytesWritten, sliceCount);
 }
 
-VkResult garnet_vt_record_av1_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
-                                    const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,
-                                    const struct garnet_vt_bitstream *bitstream, CMSampleBufferRef sample,
-                                    const VkVideoPictureResourceInfoKHR *destination, const VkVideoPictureResourceInfoKHR *slots,
-                                    const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending) {
+VkResult garnet_vt_copy_av1_sample(CMSampleBufferRef sample, const struct garnet_vt_bitstream *bitstream, size_t *bytesOut) {
+    *bytesOut = 0;
     CMFormatDescriptionRef format;
     CMBlockBufferRef data;
     size_t bytes;
@@ -177,6 +174,18 @@ VkResult garnet_vt_record_av1_sample(const struct garnet_video_device *device, c
     if (result != VK_SUCCESS) return result;
     if (CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_AV1 || !bitstream->mapping || bytes > bitstream->bytes ||
         !read_sample_block(data, 0, bitstream->mapping, bytes)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    *bytesOut = bytes;
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_record_av1_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                    const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,
+                                    const struct garnet_vt_bitstream *bitstream, CMSampleBufferRef sample,
+                                    const VkVideoPictureResourceInfoKHR *destination, const VkVideoPictureResourceInfoKHR *slots,
+                                    const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending) {
+    size_t bytes = 0;
+    const VkResult result = garnet_vt_copy_av1_sample(sample, bitstream, &bytes);
+    if (result != VK_SUCCESS) return result;
     return garnet_vt_record_av1_decode(device, session, parameters, commands, bitstream, bytes, destination, slots, state, pending);
 }
 

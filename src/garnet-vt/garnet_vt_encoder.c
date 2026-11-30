@@ -30,6 +30,7 @@ struct encoder {
     struct garnet_vt_h265_encode_state hevcReference;
     struct garnet_vt_av1_encode_state av1Reference;
     struct garnet_vt_dpb_image dpb;
+    struct garnet_vt_output_pool inputPool;
     struct garnet_vt_import_device imports;
     struct garnet_vt_surface_image picture;
     struct garnet_vt_bitstream bitstream;
@@ -66,6 +67,7 @@ static void destroy_encode_resources(struct encoder *state) {
         state->feedback = VK_NULL_HANDLE;
     }
     garnet_vt_destroy_commands(device, &state->commands);
+    garnet_vt_destroy_output_pool(device, &state->inputPool);
     garnet_vt_destroy_dpb(device, &state->dpb);
     garnet_vt_destroy_bitstream(device, &state->bitstream);
     garnet_vt_destroy_session(device, &state->video);
@@ -76,7 +78,7 @@ static void destroy_encode_resources(struct encoder *state) {
 static void finalize_encoder(CMBaseObjectRef object) {
     struct encoder *state = *encoder_storage(object);
     *encoder_storage(object) = NULL;
-    if (!state || garnet_vt_destroy_surface_image(&state->owner.handles, &state->imports, &state->picture, 0) != VK_SUCCESS)
+    if (!state || garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS)
         return;
     destroy_encode_resources(state);
     garnet_vt_import_purge(&state->imports);
@@ -92,7 +94,7 @@ static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CM
     struct encoder *state = *encoder_storage(object);
     if (!state || state->output || !output || dimensions.width <= 0 || dimensions.height <= 0 ||
         dimensions.width > 4096 || dimensions.height > 4096 || ((dimensions.width | dimensions.height) & 1)) return kVTParameterErr;
-    if (!garnet_vt_video_allowed()) return kVTVideoEncoderNotAvailableNowErr;
+    if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
     const int32_t alignment = 256;
     CFNumberRef pitch = CFNumberCreate(NULL, kCFNumberSInt32Type, &alignment);
     CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -278,9 +280,10 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     if (result == VK_SUCCESS && !state->av1Reference.valid && !state->hevcReference.valid && !state->reference.valid)
         result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
     if (result == VK_SUCCESS)
-        result = garnet_vt_import_surface_image(device, &state->imports, &surface,
-                                               (VkExtent2D){surface.layout.width, surface.layout.height}, &state->profile.info,
-                                               state->commands.video, state->commands.transfer, false, &state->picture);
+        result = garnet_vt_prepare_pooled_surface(device, &state->imports, &state->inputPool, &surface,
+                                                  (VkExtent2D){surface.layout.width, surface.layout.height},
+                                                  &state->profile.info, state->commands.video, state->commands.transfer,
+                                                  false, &state->picture);
     struct garnet_vt_h264_encode_state pending;
     struct garnet_vt_h265_encode_state hevcPending;
     struct garnet_vt_av1_encode_state av1Pending;
@@ -309,7 +312,7 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         state->commands.nextSignal += 2;
         submitted = true;
     }
-    const VkResult retired = garnet_vt_destroy_surface_image(device, &state->imports, &state->picture, 2000000000ull);
+    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull);
     if (retired != VK_SUCCESS) state->quarantinedPixel = CVPixelBufferRetain(image);
     CMSampleBufferRef sample = NULL;
     if (result == VK_SUCCESS && retired == VK_SUCCESS) {
@@ -415,7 +418,7 @@ static bool supports_encoder(const struct garnet_video_device *device, FourCharC
 
 static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *object) {
     if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != kCMVideoCodecType_AV1) return kVTParameterErr;
-    if (!garnet_vt_video_allowed()) return kVTVideoEncoderNotAvailableNowErr;
+    if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
     struct encoder *state = calloc(1, sizeof(*state));
     if (!state) return kVTAllocationFailedErr;
     state->codec = codec;
@@ -434,11 +437,16 @@ static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMB
     if (query) query(device->physicalDevice, &properties);
     if (supports_encoder(device, codec) && garnet_vt_import_size(1, host.minImportedHostPointerAlignment) &&
         device->getDeviceProcAddr(device->device, "vkDestroyQueryPool")) {
+        state->imports.instance = device->instance;
+        state->imports.physicalDevice = device->physicalDevice;
         state->imports.device = device->device;
+        state->imports.instanceProc = device->getInstanceProcAddr;
         state->imports.proc = device->getDeviceProcAddr;
         state->imports.alignment = host.minImportedHostPointerAlignment;
         state->imports.retain = garnet_vt_retain_iosurface;
         state->imports.release = garnet_vt_release_iosurface;
+        state->imports.lockSurface = garnet_vt_lock_iosurface;
+        state->imports.unlockSurface = garnet_vt_unlock_iosurface;
         status = CMDerivedObjectCreate(allocator, &encoderTable.base, encoder_class_id(), object);
         if (!status) {
             *encoder_storage(*object) = state;
@@ -459,7 +467,8 @@ release_state:
 
 __attribute__((visibility("default")))
 OSStatus garnet_vt_register_encoders_v1(void) {
-    if (!garnet_vt_video_allowed()) return kVTVideoEncoderNotAvailableNowErr;
+    if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
+    if (!garnet_vt_videotoolbox_loaded()) return noErr;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static bool registered[3];
     pthread_mutex_lock(&lock);
@@ -474,16 +483,14 @@ OSStatus garnet_vt_register_encoders_v1(void) {
             set_pixel_attributes = (OSStatus (*)(encoder_session, CFDictionaryRef))dlsym(RTLD_DEFAULT, "VTEncoderSessionSetPixelBufferAttributes");
         const CFStringRef *hardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_IsHardwareAccelerated");
         status = kVTVideoEncoderNotAvailableNowErr;
-        struct garnet_vt_device device;
-        if (registerEncoder && encoder_class_id && emit_encoded && set_pixel_attributes && hardware && *hardware &&
-            garnet_vt_acquire_device(&device, NULL, NULL, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true) == VK_SUCCESS) {
+        if (registerEncoder && encoder_class_id && emit_encoded && set_pixel_attributes && hardware && *hardware) {
             const int score = 0;
             const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"), CFSTR("VTRating"), *hardware };
             CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &score);
             const FourCharCode codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_AV1 };
             const CFStringRef names[] = { CFSTR("Garnet H.264"), CFSTR("Garnet HEVC"), CFSTR("Garnet AV1") };
             for (size_t index = 0; index < sizeof(codecs) / sizeof(codecs[0]); ++index) {
-                if (registered[index] || !supports_encoder(&device.handles, codecs[index])) continue;
+                if (registered[index]) continue;
                 const void *values[] = { encoder_identifier(codecs[index]), names[index], rating, kCFBooleanTrue };
                 CFDictionaryRef info = rating ? CFDictionaryCreate(NULL, keys, values, sizeof(keys) / sizeof(keys[0]), &kCFTypeDictionaryKeyCallBacks,
                     &kCFTypeDictionaryValueCallBacks) : NULL;
@@ -493,7 +500,6 @@ OSStatus garnet_vt_register_encoders_v1(void) {
                 if (status) status = result;
             }
             if (rating) CFRelease(rating);
-            garnet_vt_close_device(&device);
         }
     }
     pthread_mutex_unlock(&lock);

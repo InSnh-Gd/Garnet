@@ -48,3 +48,16 @@ void garnet_vt_retain_iosurface(const void *surface) {
 void garnet_vt_release_iosurface(const void *surface) {
     CFRelease(surface);
 }
+
+void *garnet_vt_lock_iosurface(const void *surface, bool readOnly) {
+    IOSurfaceRef io = (IOSurfaceRef)surface;
+    const uint32_t options = readOnly ? kIOSurfaceLockReadOnly : 0;
+    if (IOSurfaceLock(io, options, NULL) != 0) return NULL;
+    void *base = IOSurfaceGetBaseAddress(io);
+    if (!base) IOSurfaceUnlock(io, options, NULL);
+    return base;
+}
+
+void garnet_vt_unlock_iosurface(const void *surface, bool readOnly) {
+    IOSurfaceUnlock((IOSurfaceRef)surface, readOnly ? kIOSurfaceLockReadOnly : 0, NULL);
+}

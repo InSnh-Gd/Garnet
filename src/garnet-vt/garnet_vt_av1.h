@@ -10,6 +10,11 @@ struct garnet_vt_av1_parameters {
     uint8_t sequencePayload[256];
     uint16_t sequenceBytes;
     bool decoderModel;
+    uint8_t bufferRemovalTimeLengthMinus1;
+    uint8_t framePresentationTimeLengthMinus1;
+    uint8_t operatingPointsCntMinus1;
+    uint32_t opDecoderModelMask;
+    uint16_t operatingPointIdc[32];
 };
 
 VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const uint8_t *configuration, size_t bytes);

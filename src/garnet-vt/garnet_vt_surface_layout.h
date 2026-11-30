@@ -104,19 +104,58 @@ static inline uint64_t garnet_vt_import_size(uint64_t bytes, uint64_t alignment)
     return (bytes + alignment - 1) & ~(alignment - 1);
 }
 
-static inline bool garnet_vt_direct_layout(const struct garnet_vt_layout *layout, const VkSubresourceLayout gpu[2],
-                                          uint64_t alignment) {
+static inline bool garnet_vt_whole_surface_copies(const struct garnet_vt_layout *layout, uint64_t alignment,
+                                                  uint64_t *importBytes, VkBufferImageCopy copies[2],
+                                                  uint32_t *copyCount) {
     struct garnet_vt_plane planes[2];
     const uint32_t count = garnet_vt_planes(layout, planes);
-    const uint64_t bytes = garnet_vt_import_size(layout->bytes, alignment);
-    if (!count || !bytes || bytes < layout->bytes || bytes > RDNA4N_IMPORT_MAX_BO) return false;
-    uint64_t previousEnd = 0;
+    const uint64_t aligned = garnet_vt_import_size(layout->bytes, alignment);
+    if (!count || !aligned || aligned > RDNA4N_IMPORT_MAX_BO) return false;
     for (uint32_t index = 0; index < count; ++index) {
-        if (((layout->pitch[index] | layout->offset[index]) & 255u) || layout->offset[index] != gpu[index].offset ||
-            layout->pitch[index] != gpu[index].rowPitch || gpu[index].offset < previousEnd || gpu[index].size < planes[index].span ||
-            gpu[index].size > bytes - gpu[index].offset) return false;
-        previousEnd = gpu[index].offset + gpu[index].size;
+        const struct garnet_vt_plane *plane = &planes[index];
+        const uint32_t pitch = layout->pitch[index];
+        const uint64_t offset = layout->offset[index];
+        if ((offset & 3u) || (pitch % plane->element)) return false;
+        copies[index] = (VkBufferImageCopy){
+            .bufferOffset = offset,
+            .bufferRowLength = pitch / plane->element,
+            .imageSubresource = { .aspectMask = plane->aspect, .layerCount = 1 },
+            .imageExtent = { plane->width, plane->height, 1 },
+        };
     }
+    *importBytes = aligned;
+    *copyCount = count;
+    return true;
+}
+
+static inline bool garnet_vt_staging_copies(const struct garnet_vt_layout *layout, uint64_t *stagingBytes,
+                                            uint64_t offsets[2], uint32_t pitches[2],
+                                            VkBufferImageCopy copies[2], uint32_t *copyCount) {
+    struct garnet_vt_plane planes[2];
+    const uint32_t count = garnet_vt_planes(layout, planes);
+    if (!count) return false;
+    uint64_t cursor = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+        const struct garnet_vt_plane *plane = &planes[index];
+        if (plane->rowBytes > UINT32_MAX - 255u) return false;
+        const uint32_t pitch = (uint32_t)((plane->rowBytes + 255ull) & ~255ull);
+        const uint64_t planeBytes = (uint64_t)pitch * plane->height;
+        if (cursor > UINT64_MAX - planeBytes) return false;
+        offsets[index] = cursor;
+        pitches[index] = pitch;
+        copies[index] = (VkBufferImageCopy){
+            .bufferOffset = cursor,
+            .bufferRowLength = pitch / plane->element,
+            .imageSubresource = { .aspectMask = plane->aspect, .layerCount = 1 },
+            .imageExtent = { plane->width, plane->height, 1 },
+        };
+        cursor += planeBytes;
+        if (cursor > UINT64_MAX - 255ull) return false;
+        cursor = (cursor + 255ull) & ~255ull;
+    }
+    if (cursor > UINT64_MAX - 4095ull) return false;
+    *stagingBytes = (cursor + 4095ull) & ~4095ull;
+    *copyCount = count;
     return true;
 }
 

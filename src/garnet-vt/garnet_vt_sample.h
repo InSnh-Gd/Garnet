@@ -41,6 +41,8 @@ VkResult garnet_vt_record_h265_sample(const struct garnet_video_device *device, 
                                      uint32_t *offsets, uint32_t maxSlices, const VkVideoPictureResourceInfoKHR *destination,
                                      const VkVideoPictureResourceInfoKHR *slots, const struct garnet_vt_h265_dpb *state,
                                      struct garnet_vt_h265_dpb *pending);
+VkResult garnet_vt_copy_av1_sample(CMSampleBufferRef sample, const struct garnet_vt_bitstream *bitstream,
+                                   size_t *bytesOut);
 VkResult garnet_vt_record_av1_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                     const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,
                                     const struct garnet_vt_bitstream *bitstream, CMSampleBufferRef sample,

@@ -115,7 +115,7 @@ static void test_h264_inter_pictures(void) {
     assert(reference.std.PicOrderCnt[0] == 20);
     uint8_t adaptive[sizeof(predicted)];
     memcpy(adaptive, predicted, sizeof(adaptive));
-    adaptive[7] |= 0x40;
+    adaptive[7] = (uint8_t)((adaptive[7] & ~0x78u) | 0x58u); /* adaptive=1, MMCO op=2 (011b) */
     assert(garnet_vt_h264_picture_init(&parameters, adaptive, sizeof(adaptive), offsets, 1, &idr, &reference) ==
            VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
 }
@@ -249,52 +249,59 @@ static int has_extension(const struct garnet_video_plan *plan, const char *name)
     return 0;
 }
 
-static VkSubresourceLayout imageLayout;
+static struct garnet_vt_import_device *activeImportDevice;
 static uintptr_t importedBase;
 static size_t allocationCount, bindCount, freeCount;
 static int retainedOwners;
-static VkResult bindResult;
-static size_t copiedRegions, destroyedBuffers;
+static VkResult bindResult = VK_SUCCESS;
+static VkResult hostAllocResult = VK_SUCCESS;
+static size_t copiedRegions, createdBuffers, destroyedBuffers, createdImages;
 static unsigned transferBinds, failTransferBind;
 static VkBufferUsageFlags transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 static uint64_t completedTransfer;
 static VkResult transferSubmitResult;
 static unsigned submittedSteps, rejectStep;
-static bool submitDownload, submitDirect;
+static bool submitDownload, submitVideoOnly, submitTransferOnly;
+static VkDeviceSize lastBufferSize;
+static uint8_t stagingBacking[65536];
+static bool stagingNonCoherent;
+static unsigned stagingFlushes, stagingInvalidates, surfaceLocks, surfaceUnlocks;
+static uint8_t *mockSurfacePtr;
+static unsigned nextHandleId = 100;
 
-static VKAPI_ATTR void VKAPI_CALL get_layout(VkDevice device, VkImage image, const VkImageSubresource *region,
-                                            VkSubresourceLayout *out) {
-    (void)device;
-    (void)image;
-    assert(region->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
-    *out = imageLayout;
+static void assert_import_lock_not_held(void) {
+    if (!activeImportDevice) return;
+    assert(pthread_mutex_trylock(&activeImportDevice->lock) == 0);
+    pthread_mutex_unlock(&activeImportDevice->lock);
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_requirements(VkDevice device, const VkImageMemoryRequirementsInfo2 *query,
-                                                  VkMemoryRequirements2 *out) {
+                                                   VkMemoryRequirements2 *out) {
     (void)device;
     assert(query->image);
     out->memoryRequirements = (VkMemoryRequirements){ .size = 4096, .alignment = 4096, .memoryTypeBits = 6 };
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL get_host_properties(VkDevice device, VkExternalMemoryHandleTypeFlagBits type,
-                                                         const void *base, VkMemoryHostPointerPropertiesEXT *out) {
+                                                          const void *base, VkMemoryHostPointerPropertiesEXT *out) {
     (void)device;
-    assert(type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && (uintptr_t)base == 0x8000);
+    assert_import_lock_not_held();
+    assert(type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && base != NULL);
     out->memoryTypeBits = 5;
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL allocate_host(VkDevice device, const VkMemoryAllocateInfo *info,
-                                                   const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
+                                                    const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
     (void)device;
     (void)allocator;
+    assert_import_lock_not_held();
     const VkImportMemoryHostPointerInfoEXT *import = info->pNext;
-    assert(info->allocationSize == 4096 && info->memoryTypeIndex == 2 &&
-           import->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    assert(import->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT && info->memoryTypeIndex == 2);
+    if (hostAllocResult != VK_SUCCESS) return hostAllocResult;
     importedBase = (uintptr_t)import->pHostPointer;
     ++allocationCount;
-    *out = (VkDeviceMemory)(uintptr_t)1;
+    *out = (VkDeviceMemory)(uintptr_t)(++nextHandleId);
     return VK_SUCCESS;
 }
 
@@ -308,108 +315,102 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image(VkDevice device, VkImage image,
 static VKAPI_ATTR VkResult VKAPI_CALL new_video_image(VkDevice device, const VkImageCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkImage *image) {
     (void)device;
-    if (info->tiling == VK_IMAGE_TILING_OPTIMAL) {
-        const VkVideoProfileListInfoKHR *profiles = info->pNext;
-        if (profiles->pProfiles->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
+    assert(!allocator && info->tiling == VK_IMAGE_TILING_OPTIMAL);
+    const VkVideoProfileListInfoKHR *profiles = info->pNext;
+    assert(profiles && profiles->sType == VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR && profiles->profileCount == 1);
+    if (info->arrayLayers == 3) {
+        if (profiles->pProfiles->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
             assert(info->usage == VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR);
-            assert(info->arrayLayers == 3 && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE);
-        } else if (info->arrayLayers == 3) {
+        else
             assert(info->usage == VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR);
-            assert(info->arrayLayers == 3 && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE);
-        } else {
-            assert(info->usage == (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
-                   info->sharingMode == VK_SHARING_MODE_CONCURRENT && info->queueFamilyIndexCount == 2 &&
-                   info->pQueueFamilyIndices[0] == 1 && info->pQueueFamilyIndices[1] == 2);
-        }
-        assert(profiles->profileCount == 1);
-        *image = (VkImage)(uintptr_t)4;
-        return VK_SUCCESS;
+        assert(info->sharingMode == VK_SHARING_MODE_EXCLUSIVE);
+    } else {
+        const bool isDecode = (info->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) != 0;
+        const VkImageUsageFlags expected = isDecode
+            ? (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+            : (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        assert(info->usage == expected && info->sharingMode == VK_SHARING_MODE_CONCURRENT &&
+               info->queueFamilyIndexCount == 2 && info->pQueueFamilyIndices[0] == 1 && info->pQueueFamilyIndices[1] == 2);
     }
-    const VkExternalMemoryImageCreateInfo *external = info->pNext;
-    const VkVideoProfileListInfoKHR *profiles = external->pNext;
-    assert(!allocator && info->tiling == VK_IMAGE_TILING_LINEAR && info->imageType == VK_IMAGE_TYPE_2D &&
-           info->extent.width == 64 && info->extent.height == 15 && info->extent.depth == 1 &&
-           info->usage == VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
-           external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && profiles->profileCount == 1 &&
-           profiles->pProfiles->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR);
-    *image = (VkImage)(uintptr_t)4;
+    ++createdImages;
+    *image = (VkImage)(uintptr_t)(++nextHandleId);
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL new_video_view(VkDevice device, const VkImageViewCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkImageView *view) {
     (void)device;
-    assert(!allocator && info->image == (VkImage)(uintptr_t)4 && info->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
-    if (info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+    assert(!allocator && info->image && info->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+    if (info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
         assert(info->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && info->subresourceRange.layerCount == 3);
-    } else {
-        assert(info->format == VK_FORMAT_B8G8R8A8_UNORM && info->subresourceRange.layerCount == 1);
-    }
-    *view = (VkImageView)(uintptr_t)2;
+    else
+        assert(info->subresourceRange.layerCount == 1);
+    *view = (VkImageView)(uintptr_t)(++nextHandleId);
     return VK_SUCCESS;
 }
 
 static unsigned destroyedPictures, destroyedViews;
-static unsigned pictureBarriers;
+static unsigned pictureBarriers, bufferBarriers;
 
 static VKAPI_ATTR void VKAPI_CALL transition_picture(VkCommandBuffer commands, const VkDependencyInfo *info) {
+    assert(commands);
+    if (info->bufferMemoryBarrierCount) {
+        assert(info->bufferMemoryBarrierCount == 1 && !info->imageMemoryBarrierCount);
+        const VkBufferMemoryBarrier2 *b = info->pBufferMemoryBarriers;
+        assert(b->srcStageMask == VK_PIPELINE_STAGE_2_TRANSFER_BIT &&
+               b->dstStageMask == VK_PIPELINE_STAGE_2_HOST_BIT &&
+               b->dstAccessMask == VK_ACCESS_2_HOST_READ_BIT);
+        ++bufferBarriers;
+        return;
+    }
     assert(info->imageMemoryBarrierCount == 1);
     const VkImageMemoryBarrier2 *barrier = info->pImageMemoryBarriers;
-    assert(barrier->image == (VkImage)(uintptr_t)4 && barrier->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+    assert(barrier->image && barrier->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
            barrier->srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED && barrier->dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED);
-    if (pictureBarriers == 3 || pictureBarriers == 4) {
-        assert(barrier->subresourceRange.layerCount == 3 && barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
-        if (pictureBarriers == 3) {
-            assert(barrier->newLayout == VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR &&
-                   barrier->dstStageMask == VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR &&
-                   barrier->dstAccessMask == (VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR));
-        } else {
-            assert(barrier->newLayout == VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR &&
-                   barrier->dstStageMask == VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR &&
-                   barrier->dstAccessMask == (VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR));
-        }
-    } else if (commands == (VkCommandBuffer)(uintptr_t)7) {
-        assert(pictureBarriers == 1 && barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-               barrier->newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && barrier->dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    } else {
-        assert(commands == (VkCommandBuffer)(uintptr_t)8 && barrier->newLayout == VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR &&
-               barrier->dstAccessMask == VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR &&
-               barrier->oldLayout == (pictureBarriers == 0 ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-    }
     ++pictureBarriers;
 }
 
 static VKAPI_ATTR void VKAPI_CALL destroy_video_view(VkDevice device, VkImageView view, const VkAllocationCallbacks *allocator) {
     (void)device;
-    assert(!allocator && view == (VkImageView)(uintptr_t)2);
+    assert(!allocator && view);
     ++destroyedViews;
 }
 
 static VKAPI_ATTR void VKAPI_CALL destroy_video_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator) {
     (void)device;
-    assert(!allocator && image == (VkImage)(uintptr_t)4);
+    assert(!allocator && image);
     ++destroyedPictures;
 }
 
 static VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator) {
     (void)device;
     (void)allocator;
+    assert_import_lock_not_held();
     assert(memory);
     ++freeCount;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL allocate_picture(VkDevice device, const VkMemoryAllocateInfo *info,
         const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
-    if (info->pNext) return allocate_host(device, info, allocator, out);
-    assert(!allocator && info->allocationSize == 4096 && info->memoryTypeIndex == 1);
-    *out = (VkDeviceMemory)(uintptr_t)3;
+    if (info->pNext) {
+        const VkBaseInStructure *next = info->pNext;
+        if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)
+            return allocate_host(device, info, allocator, out);
+    }
+    assert(!allocator && info->allocationSize >= 4096);
+    *out = (VkDeviceMemory)(uintptr_t)(++nextHandleId);
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR void VKAPI_CALL picture_memory_types(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties *types) {
     assert(physical);
-    *types = (VkPhysicalDeviceMemoryProperties){ .memoryTypeCount = 3,
-        .memoryTypes = {{0, 0}, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0}, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0}} };
+    *types = (VkPhysicalDeviceMemoryProperties){ .memoryTypeCount = 4, .memoryTypes = {
+        {0, 0},
+        {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
+        {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0},
+        {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+         (stagingNonCoherent ? 0 : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), 0},
+    } };
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL picture_instance_proc(VkInstance instance, const char *name) {
@@ -421,22 +422,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_transfer_buffer(VkDevice device, co
                                                              const VkAllocationCallbacks *allocator, VkBuffer *out) {
     (void)device;
     (void)allocator;
-    assert(info->size == 4096 && info->usage == transferUsage);
-    *out = (VkBuffer)(uintptr_t)9;
+    assert_import_lock_not_held();
+    assert(info->size >= 4096);
+    if (info->pNext) assert(info->usage == transferUsage);
+    else assert(info->usage == (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+    lastBufferSize = info->size;
+    ++createdBuffers;
+    *out = (VkBuffer)(uintptr_t)(++nextHandleId);
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR void VKAPI_CALL transfer_requirements(VkDevice device, const VkBufferMemoryRequirementsInfo2 *query,
-                                                       VkMemoryRequirements2 *out) {
+                                                        VkMemoryRequirements2 *out) {
     (void)device;
-    assert(query->buffer == (VkBuffer)(uintptr_t)9);
-    out->memoryRequirements = (VkMemoryRequirements){ .size = 4096, .alignment = 4096, .memoryTypeBits = 4 };
+    assert(query->buffer);
+    out->memoryRequirements = (VkMemoryRequirements){ .size = lastBufferSize, .alignment = 4096, .memoryTypeBits = 0xCu };
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL bind_transfer_buffer(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
                                                            VkDeviceSize offset) {
     (void)device;
-    assert(buffer == (VkBuffer)(uintptr_t)9 && memory && !offset);
+    assert_import_lock_not_held();
+    assert(buffer && memory && !offset);
     if (++transferBinds == failTransferBind) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return VK_SUCCESS;
 }
@@ -445,24 +452,48 @@ static VKAPI_ATTR void VKAPI_CALL destroy_transfer_buffer(VkDevice device, VkBuf
                                                           const VkAllocationCallbacks *allocator) {
     (void)device;
     (void)allocator;
-    assert(buffer == (VkBuffer)(uintptr_t)9);
+    assert_import_lock_not_held();
+    assert(buffer);
     ++destroyedBuffers;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL map_staging_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+                                                         VkDeviceSize size, VkMemoryMapFlags flags, void **out) {
+    (void)device;
+    (void)flags;
+    assert(memory && !offset && size == VK_WHOLE_SIZE);
+    *out = stagingBacking;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL unmap_staging_memory(VkDevice device, VkDeviceMemory memory) {
+    (void)device;
+    assert(memory);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL flush_staging_memory(VkDevice device, uint32_t count, const VkMappedMemoryRange *ranges) {
+    (void)device;
+    assert(count == 1 && ranges[0].memory && ranges[0].size == VK_WHOLE_SIZE);
+    ++stagingFlushes;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL invalidate_staging_memory(VkDevice device, uint32_t count, const VkMappedMemoryRange *ranges) {
+    (void)device;
+    assert(count == 1 && ranges[0].memory && ranges[0].size == VK_WHOLE_SIZE);
+    ++stagingInvalidates;
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR void VKAPI_CALL copy_to_surface(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
-                                                 VkBuffer buffer, uint32_t count, const VkBufferImageCopy *regions) {
-    assert(cmd && image && layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && buffer == (VkBuffer)(uintptr_t)9);
-    assert(count == 1 && regions->bufferRowLength == 65 && regions->imageExtent.width == 64 &&
-           regions->imageExtent.height == 15 && regions->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+                                                  VkBuffer buffer, uint32_t count, const VkBufferImageCopy *regions) {
+    assert(cmd && image && layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && buffer && count >= 1 && count <= 2 && regions);
     copiedRegions += count;
 }
 
 static VKAPI_ATTR void VKAPI_CALL copy_from_surface(VkCommandBuffer cmd, VkBuffer buffer, VkImage image,
-                                                   VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions) {
-    assert(cmd && image && layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && buffer == (VkBuffer)(uintptr_t)9);
-    assert(count == 1 && regions->imageExtent.width == 64 && regions->imageExtent.height == 15 &&
-           regions->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
-    if (image == (VkImage)(uintptr_t)4) assert(pictureBarriers == 2);
+                                                    VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions) {
+    assert(cmd && image && layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && buffer && count >= 1 && count <= 2 && regions);
     copiedRegions += count;
 }
 
@@ -474,7 +505,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_transfers(VkDevice device, const VkSe
 
 static VKAPI_ATTR VkResult VKAPI_CALL submit_frame_step(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence) {
     const unsigned step = submittedSteps++;
-    const bool transfer = !submitDirect && (submitDownload == (step == 1));
+    const bool transfer = submitTransferOnly ? true : submitVideoOnly ? false : (submitDownload == (step == 1));
     assert(queue == (VkQueue)(uintptr_t)(transfer ? 8 : 9) && count == 1 && !fence && info->commandBufferCount == 1 &&
            *info->pCommandBuffers == (VkCommandBuffer)(uintptr_t)(transfer ? 7 : 8));
     assert(info->signalSemaphoreCount == 1 && *info->pSignalSemaphores == (VkSemaphore)(uintptr_t)3);
@@ -490,7 +521,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL submit_frame_step(VkQueue queue, uint32_t 
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_proc(VkDevice device, const char *name) {
     (void)device;
-    if (!strcmp(name, "vkGetImageSubresourceLayout")) return (PFN_vkVoidFunction)&get_layout;
     if (!strcmp(name, "vkGetImageMemoryRequirements2")) return (PFN_vkVoidFunction)&get_requirements;
     if (!strcmp(name, "vkGetMemoryHostPointerPropertiesEXT")) return (PFN_vkVoidFunction)&get_host_properties;
     if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)&allocate_picture;
@@ -500,6 +530,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_proc(VkDevice device, const 
     if (!strcmp(name, "vkGetBufferMemoryRequirements2")) return (PFN_vkVoidFunction)&transfer_requirements;
     if (!strcmp(name, "vkBindBufferMemory")) return (PFN_vkVoidFunction)&bind_transfer_buffer;
     if (!strcmp(name, "vkDestroyBuffer")) return (PFN_vkVoidFunction)&destroy_transfer_buffer;
+    if (!strcmp(name, "vkMapMemory")) return (PFN_vkVoidFunction)&map_staging_memory;
+    if (!strcmp(name, "vkUnmapMemory")) return (PFN_vkVoidFunction)&unmap_staging_memory;
+    if (!strcmp(name, "vkFlushMappedMemoryRanges")) return (PFN_vkVoidFunction)&flush_staging_memory;
+    if (!strcmp(name, "vkInvalidateMappedMemoryRanges")) return (PFN_vkVoidFunction)&invalidate_staging_memory;
     if (!strcmp(name, "vkCmdCopyImageToBuffer")) return (PFN_vkVoidFunction)&copy_to_surface;
     if (!strcmp(name, "vkCmdCopyBufferToImage")) return (PFN_vkVoidFunction)&copy_from_surface;
     if (!strcmp(name, "vkWaitSemaphores")) return (PFN_vkVoidFunction)&wait_transfers;
@@ -513,156 +547,269 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_proc(VkDevice device, const 
 
 static void retain_owner(const void *owner) {
     assert(owner);
+    assert_import_lock_not_held();
     ++retainedOwners;
 }
 
 static void release_owner(const void *owner) {
     assert(owner && retainedOwners > 0);
+    assert_import_lock_not_held();
     --retainedOwners;
 }
 
-static void test_linear_import(void) {
-    struct garnet_vt_import_device device = { .proc = &get_proc, .alignment = 4096, .lock = PTHREAD_MUTEX_INITIALIZER,
-        .retain = &retain_owner, .release = &release_owner };
-    const struct garnet_vt_surface surface = { .id = 5, .base = 0x8000, .owner = &device,
-        .layout = { .format = VK_FORMAT_B8G8R8A8_UNORM, .width = 64, .height = 16, .pitch = {256}, .bytes = 4096 } };
-    const VkImage image = (VkImage)(uintptr_t)1;
-    VkDeviceMemory memory;
-    imageLayout = (VkSubresourceLayout){ .rowPitch = 512, .size = 4096 };
-    assert(garnet_vt_import_linear(&device, &surface, image, &memory) == VK_ERROR_FORMAT_NOT_SUPPORTED &&
-           !memory && !allocationCount);
+static void *lock_mock_surface(const void *owner, bool readOnly) {
+    (void)readOnly;
+    assert(owner && mockSurfacePtr);
+    ++surfaceLocks;
+    return mockSurfacePtr;
+}
 
-    imageLayout.rowPitch = 256;
-    bindResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    assert(garnet_vt_import_linear(&device, &surface, image, &memory) == bindResult && !memory &&
-           allocationCount == 1 && bindCount == 1 && !freeCount);
-
-    bindResult = VK_SUCCESS;
-    assert(garnet_vt_import_linear(&device, &surface, image, &memory) == VK_SUCCESS && memory &&
-           importedBase == 0x8000 && allocationCount == 1 && bindCount == 2);
-    assert(!garnet_vt_import_purge(&device) && !freeCount && retainedOwners == 1);
-    garnet_vt_release_memory(&device, memory);
-    assert(garnet_vt_import_purge(&device) && freeCount == 1 && !retainedOwners);
+static void unlock_mock_surface(const void *owner, bool readOnly) {
+    (void)readOnly;
+    assert(owner);
+    ++surfaceUnlocks;
 }
 
 static void test_surface_image(void) {
-    struct garnet_vt_import_device device = { .proc = &get_proc, .alignment = 4096, .lock = PTHREAD_MUTEX_INITIALIZER,
-        .retain = &retain_owner, .release = &release_owner };
-    const struct garnet_video_device video = { .getDeviceProcAddr = &get_proc, .getInstanceProcAddr = &picture_instance_proc,
+    struct garnet_vt_import_device device = {
         .instance = (VkInstance)(uintptr_t)1, .physicalDevice = (VkPhysicalDevice)(uintptr_t)2,
-        .videoFamily = 1, .graphicsFamily = 2, .graphicsQueue = (VkQueue)(uintptr_t)8 };
-    struct garnet_vt_surface surface = { .id = 10, .base = 0x8000, .owner = &device,
-        .layout = { .format = VK_FORMAT_B8G8R8A8_UNORM, .width = 64, .height = 15, .pitch = {256}, .bytes = 4096 } };
-    const VkVideoProfileInfoKHR profile = { .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR };
+        .instanceProc = &picture_instance_proc, .proc = &get_proc, .alignment = 4096,
+        .lock = PTHREAD_MUTEX_INITIALIZER, .retain = &retain_owner, .release = &release_owner,
+        .lockSurface = &lock_mock_surface, .unlockSurface = &unlock_mock_surface,
+    };
+    activeImportDevice = &device;
+    const struct garnet_video_device video = {
+        .getDeviceProcAddr = &get_proc, .getInstanceProcAddr = &picture_instance_proc,
+        .instance = (VkInstance)(uintptr_t)1, .physicalDevice = (VkPhysicalDevice)(uintptr_t)2,
+        .videoFamily = 1, .graphicsFamily = 2, .graphicsQueue = (VkQueue)(uintptr_t)8,
+    };
+    const VkVideoProfileInfoKHR decodeProfile = { .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR };
+    const VkVideoProfileInfoKHR encodeProfile = { .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR };
     const VkCommandBuffer videoCommands = (VkCommandBuffer)(uintptr_t)8;
-    imageLayout = (VkSubresourceLayout){ .rowPitch = 256, .size = 4096 };
-    struct garnet_vt_surface_image picture;
-    assert(garnet_vt_import_surface_image(&video, &device, &surface, &profile, videoCommands, VK_NULL_HANDLE, false, &picture) == VK_SUCCESS);
-    assert(picture.resource.imageViewBinding == (VkImageView)(uintptr_t)2 && picture.frame.directMemory &&
-           !picture.frame.transfers.count && pictureBarriers == 1 && !garnet_vt_import_purge(&device));
-    assert(garnet_vt_destroy_surface_image(&video, &device, &picture, 0) == VK_SUCCESS && destroyedPictures == 1 && destroyedViews == 1);
+    const VkCommandBuffer transferCommands = (VkCommandBuffer)(uintptr_t)7;
+
+    struct garnet_vt_surface nv12 = {
+        .id = 10, .base = 0x8000, .owner = &device,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 64, .height = 16,
+                    .offset = {0, 1024}, .pitch = {64, 64}, .bytes = 4096 },
+    };
+    struct garnet_vt_output_pool pool = {0};
+    struct garnet_vt_surface_image picture = {0};
+    transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    createdImages = 0;
+    createdBuffers = 0;
+    allocationCount = 0;
+    destroyedPictures = 0;
+    destroyedViews = 0;
+    pictureBarriers = 0;
+
+    /* 4 decode frames reuse the 2 persistent OPTIMAL pool images and 1 cached whole-surface VkBuffer. */
+    VkImage seenImages[4] = {0};
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        assert(garnet_vt_prepare_pooled_surface(&video, &device, &pool, &nv12, (VkExtent2D){64, 16},
+                                                &decodeProfile, videoCommands, transferCommands, true, &picture) == VK_SUCCESS);
+        assert(picture.resource.imageViewBinding && picture.optimal && picture.frame.transfers.count == 2 &&
+               !picture.frame.transfers.usesStaging);
+        seenImages[frame] = picture.optimal->image;
+        assert(garnet_vt_retire_surface_image(&device, &picture, 0) == VK_SUCCESS);
+    }
+    assert(createdImages == 2 && destroyedPictures == 0 && destroyedViews == 0);
+    assert(seenImages[0] != seenImages[1] && seenImages[2] == seenImages[0] && seenImages[3] == seenImages[1]);
+    assert(createdBuffers == 1 && allocationCount == 1 && device.misses == 1 && device.hits == 3);
+
+    /* Coded extent change recreates the pool cleanly without leaking old slots. */
+    assert(garnet_vt_prepare_pooled_surface(&video, &device, &pool, &nv12, (VkExtent2D){128, 16},
+                                            &decodeProfile, videoCommands, transferCommands, true, &picture) == VK_SUCCESS);
+    assert(destroyedPictures == 2 && destroyedViews == 2 && createdImages == 3);
+    assert(garnet_vt_retire_surface_image(&device, &picture, 0) == VK_SUCCESS);
+
+    /* Direct mirror download transitions VIDEO_DECODE_DST_KHR once, skips redundant barrier when already TRANSFER_SRC_OPTIMAL. */
+    struct garnet_vt_optimal_image mirror = {0};
+    assert(garnet_vt_create_optimal_image(&video, &decodeProfile, (VkExtent2D){64, 16},
+                                          VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, true, &mirror) == VK_SUCCESS);
+    const unsigned barriersBefore = pictureBarriers;
+    assert(garnet_vt_prepare_optimal_download(&video, &device, &mirror, &nv12, transferCommands,
+                                              VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, &picture) == VK_SUCCESS);
+    assert(pictureBarriers == barriersBefore + 1 && picture.optimal == &mirror);
+    assert(garnet_vt_retire_surface_image(&device, &picture, 0) == VK_SUCCESS);
+    assert(garnet_vt_prepare_optimal_download(&video, &device, &mirror, &nv12, transferCommands,
+                                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &picture) == VK_SUCCESS);
+    assert(pictureBarriers == barriersBefore + 1); /* already TRANSFER_SRC_OPTIMAL: no extra barrier */
+    assert(garnet_vt_retire_surface_image(&device, &picture, 0) == VK_SUCCESS);
+    garnet_vt_destroy_optimal_image(&video, &mirror);
+
+    garnet_vt_destroy_output_pool(&video, &pool);
+    assert(destroyedPictures == 4 && destroyedViews == 4);
     assert(garnet_vt_import_purge(&device) && !retainedOwners);
 
-    surface.layout.pitch[0] = 260;
-    const size_t previousCopies = copiedRegions;
-    assert(garnet_vt_import_surface_image(&video, &device, &surface, &profile, videoCommands,
-                                          (VkCommandBuffer)(uintptr_t)7, false, &picture) == VK_SUCCESS);
-    assert(picture.resource.imageViewBinding && !picture.frame.directMemory && picture.backing &&
-           picture.frame.transfers.count == 1 && copiedRegions == previousCopies + 1 && pictureBarriers == 3);
-    assert(garnet_vt_destroy_surface_image(&video, &device, &picture, 0) == VK_SUCCESS && destroyedPictures == 3 && destroyedViews == 2);
-    assert(garnet_vt_import_purge(&device) && !retainedOwners);
-
+    /* Native DPB creation stays EXCLUSIVE and untouched by transfer usage. */
     struct garnet_vt_dpb_image dpb;
-    const VkVideoProfileInfoKHR decode = { .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR };
-    assert(garnet_vt_create_dpb(&video, &decode, (VkExtent2D){64, 16}, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+    assert(garnet_vt_create_dpb(&video, &decodeProfile, (VkExtent2D){64, 16}, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
                                 3, false, &dpb) == VK_SUCCESS);
     assert(dpb.pictures[2].imageViewBinding == dpb.view && dpb.pictures[2].baseArrayLayer == 2 && dpb.pictures[2].codedExtent.width == 64);
-    assert(garnet_vt_record_dpb(&video, &dpb, videoCommands) == VK_SUCCESS && pictureBarriers == 4);
+    assert(garnet_vt_record_dpb(&video, &dpb, videoCommands) == VK_SUCCESS);
     garnet_vt_destroy_dpb(&video, &dpb);
-    assert(destroyedPictures == 4 && destroyedViews == 3);
-
-    assert(garnet_vt_create_dpb(&video, &profile, (VkExtent2D){64, 16}, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+    assert(garnet_vt_create_dpb(&video, &encodeProfile, (VkExtent2D){64, 16}, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
                                 3, true, &dpb) == VK_SUCCESS);
-    assert(garnet_vt_record_dpb(&video, &dpb, videoCommands) == VK_SUCCESS && pictureBarriers == 5);
+    assert(garnet_vt_record_dpb(&video, &dpb, videoCommands) == VK_SUCCESS);
     garnet_vt_destroy_dpb(&video, &dpb);
-    assert(destroyedPictures == 5 && destroyedViews == 4);
+    activeImportDevice = NULL;
 }
 
 static void test_gpu_transfer(void) {
-    struct garnet_vt_import_device device = { .proc = &get_proc, .alignment = 4096, .lock = PTHREAD_MUTEX_INITIALIZER,
-        .retain = &retain_owner, .release = &release_owner };
-    const struct garnet_vt_surface surface = { .id = 6, .base = 0x8000, .owner = &device,
-        .layout = { .format = VK_FORMAT_B8G8R8A8_UNORM, .width = 64, .height = 15, .pitch = {260}, .bytes = 4096 } };
-    struct garnet_vt_transfer_batch batch = {0};
+    struct garnet_vt_import_device device = {
+        .instance = (VkInstance)(uintptr_t)1, .physicalDevice = (VkPhysicalDevice)(uintptr_t)2,
+        .instanceProc = &picture_instance_proc, .proc = &get_proc, .alignment = 4096,
+        .lock = PTHREAD_MUTEX_INITIALIZER, .retain = &retain_owner, .release = &release_owner,
+        .lockSurface = &lock_mock_surface, .unlockSurface = &unlock_mock_surface,
+    };
+    activeImportDevice = &device;
+    const struct garnet_vt_surface surface = {
+        .id = 6, .base = 0x8000, .owner = &device,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 64, .height = 16,
+                    .offset = {0, 1024}, .pitch = {64, 64}, .bytes = 4096 },
+    };
     const VkSemaphore timeline = (VkSemaphore)(uintptr_t)3;
     const VkCommandBuffer commands = (VkCommandBuffer)(uintptr_t)7;
     const VkImage image = (VkImage)(uintptr_t)2;
     const VkCommandBuffer videoCommands = (VkCommandBuffer)(uintptr_t)8;
-    const struct garnet_video_device video = { .graphicsQueue = (VkQueue)(uintptr_t)8, .videoQueue = (VkQueue)(uintptr_t)9,
-        .submit = &submit_frame_step };
+    const struct garnet_video_device video = {
+        .graphicsQueue = (VkQueue)(uintptr_t)8, .videoQueue = (VkQueue)(uintptr_t)9,
+        .submit = &submit_frame_step,
+    };
+
+    /* Whole-surface decode transfer caches 1 VkBuffer for both planes and retries until semaphore completes. */
+    transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    copiedRegions = 0;
+    destroyedBuffers = 0;
+    freeCount = 0;
     struct garnet_vt_frame prepared;
-    assert(garnet_vt_prepare_frame(&device, &surface, VK_NULL_HANDLE, image, commands, true, &prepared) == VK_SUCCESS);
-    assert(copiedRegions == 1 && retainedOwners == 1);
+    assert(garnet_vt_prepare_frame(&device, &surface, image, commands, true, &prepared) == VK_SUCCESS);
+    assert(copiedRegions == 2 && prepared.transfers.count == 2 && !prepared.transfers.usesStaging && retainedOwners == 1);
     submitDownload = true;
+    submitVideoOnly = false;
+    submitTransferOnly = false;
+    submittedSteps = 0;
     rejectStep = 1;
     transferSubmitResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     assert(garnet_vt_submit_frame(&video, &prepared, videoCommands, timeline, 6) == transferSubmitResult);
-    assert(submittedSteps == 2 && prepared.value == 6);
+    assert(submittedSteps == 2 && prepared.value == 6 && !prepared.transferSubmitted);
     completedTransfer = 5;
     assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_TIMEOUT && !destroyedBuffers);
     assert(!garnet_vt_import_purge(&device));
     completedTransfer = 6;
-    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS && destroyedBuffers == 1);
-    assert(garnet_vt_import_purge(&device) && !retainedOwners);
-
-    transferUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    const struct garnet_vt_surface planar = { .id = 7, .base = 0x8000, .owner = &device,
-        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 64, .height = 16,
-                    .offset = {0, 1024}, .pitch = {64, 64}, .bytes = 4096 } };
-    failTransferBind = transferBinds + 2;
-    assert(garnet_vt_record_transfer(&device, &planar, commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false,
-                                    &batch) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    assert(!batch.count && copiedRegions == 1 && destroyedBuffers == 3);
-    assert(garnet_vt_import_purge(&device) && !retainedOwners);
-
-    assert(garnet_vt_prepare_frame(&device, &surface, VK_NULL_HANDLE, image, commands, false, &prepared) == VK_SUCCESS);
-    assert(copiedRegions == 2 && retainedOwners == 1);
     assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
-    assert(!prepared.transfers.count && destroyedBuffers == 4);
-    assert(garnet_vt_import_purge(&device) && !retainedOwners);
+    assert(!destroyedBuffers && !freeCount); /* cached entry stays live until evicted or purged */
+    assert(garnet_vt_import_purge(&device) && destroyedBuffers == 1 && freeCount == 1 && !retainedOwners);
 
-    imageLayout = (VkSubresourceLayout){ .rowPitch = 256, .size = 4096 };
-    const VkImage linear = (VkImage)(uintptr_t)7;
-    assert(garnet_vt_prepare_frame(&device, &surface, linear, image, commands, false, &prepared) == VK_SUCCESS);
-    assert(prepared.image == image && !prepared.directMemory && prepared.transfers.count == 1);
-    assert(copiedRegions == 3);
-    submitDownload = false;
-    rejectStep = 2;
+    /* Deferred eviction: fill all 24 slots, unref, then import 25th; victim must stay alive until retire_frame(). */
+    const size_t freedBefore = freeCount, destroyedBefore = destroyedBuffers;
+    struct garnet_vt_frame hold[GARNET_VT_IMPORT_SLOTS];
+    for (uint32_t i = 0; i < GARNET_VT_IMPORT_SLOTS; ++i) {
+        struct garnet_vt_surface s = surface;
+        s.id = 100 + i;
+        s.base = 0x10000 + (uintptr_t)i * 4096u;
+        assert(garnet_vt_prepare_frame(&device, &s, image, commands, true, &hold[i]) == VK_SUCCESS);
+        assert(garnet_vt_retire_frame(&device, &hold[i], 0) == VK_SUCCESS);
+    }
+    assert(freeCount == freedBefore && destroyedBuffers == destroyedBefore && device.evictions == 0);
+    struct garnet_vt_surface s25 = surface;
+    s25.id = 200;
+    s25.base = 0x90000;
+    assert(garnet_vt_prepare_frame(&device, &s25, image, commands, true, &prepared) == VK_SUCCESS);
+    assert(device.evictions == 1 && prepared.transfers.evictedCount == 1);
+    assert(freeCount == freedBefore && destroyedBuffers == destroyedBefore); /* NOT destroyed during prepare/lock */
+    submitDownload = true;
+    rejectStep = 9;
     submittedSteps = 0;
     assert(garnet_vt_submit_frame(&video, &prepared, videoCommands, timeline, 6) == VK_SUCCESS);
-    assert(submittedSteps == 2 && prepared.value == 7 && garnet_vt_retire_frame(&device, &prepared, 0) == VK_TIMEOUT);
+    completedTransfer = 6;
+    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_TIMEOUT);
+    assert(freeCount == freedBefore && destroyedBuffers == destroyedBefore); /* STILL not destroyed while in flight */
     completedTransfer = 7;
-    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS && !prepared.transfers.count);
+    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
+    assert(freeCount == freedBefore + 1 && destroyedBuffers == destroyedBefore + 1); /* destroyed outside lock at retire */
     assert(garnet_vt_import_purge(&device) && !retainedOwners);
 
-    struct garnet_vt_surface aligned = surface;
-    aligned.layout.pitch[0] = 256;
-    assert(garnet_vt_prepare_frame(&device, &aligned, linear, image, commands, false, &prepared) == VK_SUCCESS);
-    assert(prepared.image == linear && prepared.directMemory && !prepared.transfers.count && copiedRegions == 3);
+    /* GTT staging fallback when BoImportHost fails (decode download with non-coherent invalidate + row-strided memcpy). */
+    uint8_t targetSurface[8192];
+    memset(targetSurface, 0xaa, sizeof(targetSurface));
+    memset(stagingBacking, 0, sizeof(stagingBacking));
+    mockSurfacePtr = targetSurface;
+    stagingNonCoherent = true;
+    stagingInvalidates = 0;
+    surfaceLocks = 0;
+    surfaceUnlocks = 0;
+    hostAllocResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    struct garnet_vt_surface strided = {
+        .id = 300, .base = 0x8000, .owner = &device,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 16, .height = 4,
+                    .offset = {0, 128}, .pitch = {32, 32}, .bytes = 4096 },
+    };
+    const uint64_t fallbacksBefore = device.stagingFallbacks;
+    assert(garnet_vt_prepare_frame(&device, &strided, image, commands, true, &prepared) == VK_SUCCESS);
+    assert(prepared.transfers.usesStaging && device.stagingFallbacks == fallbacksBefore + 1 && retainedOwners == 1);
+    /* Simulate GPU writing distinct Y and UV rows into staging buffer (256-byte staging pitch). */
+    for (uint32_t row = 0; row < 4; ++row)
+        memset(stagingBacking + (size_t)row * 256u, (int)(0x10 + row), 16);
+    for (uint32_t row = 0; row < 2; ++row)
+        memset(stagingBacking + prepared.transfers.stagingOffsets[1] + (size_t)row * 256u, (int)(0x80 + row), 16);
+    /* Transfer-only submit (mirrors AV1 show_existing_frame: videoCommands == VK_NULL_HANDLE). */
+    submitTransferOnly = true;
     submittedSteps = 0;
-    submitDirect = true;
-    assert(garnet_vt_submit_frame(&video, &prepared, videoCommands, timeline, 6) == VK_SUCCESS && submittedSteps == 1);
+    rejectStep = 9;
+    assert(garnet_vt_submit_frame(&video, &prepared, VK_NULL_HANDLE, timeline, 6) == VK_SUCCESS);
+    assert(submittedSteps == 1 && prepared.transferSubmitted);
+    completedTransfer = 6;
     assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
-    assert(!garnet_vt_import_purge(&device));
-    garnet_vt_release_memory(&device, prepared.directMemory);
+    assert(stagingInvalidates == 1 && surfaceLocks == 1 && surfaceUnlocks == 1 && !retainedOwners);
+    for (uint32_t row = 0; row < 4; ++row) {
+        for (uint32_t col = 0; col < 16; ++col) assert(targetSurface[row * 32u + col] == (uint8_t)(0x10 + row));
+        assert(targetSurface[row * 32u + 16] == 0xaa); /* stride padding untouched */
+    }
+    for (uint32_t row = 0; row < 2; ++row) {
+        for (uint32_t col = 0; col < 16; ++col) assert(targetSurface[128u + row * 32u + col] == (uint8_t)(0x80 + row));
+    }
+
+    /* Cancelled staging decode (never submitted) must release owner WITHOUT overwriting targetSurface. */
+    memset(targetSurface, 0x55, sizeof(targetSurface));
+    assert(garnet_vt_prepare_frame(&device, &strided, image, commands, true, &prepared) == VK_SUCCESS);
+    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
+    assert(targetSurface[0] == 0x55 && !retainedOwners);
+
+    /* Encode staging upload (toSurface == false) flushes non-coherent staging and copies surface -> staging. */
+    transferUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    stagingFlushes = 0;
+    memset(targetSurface, 0x3c, sizeof(targetSurface));
+    memset(stagingBacking, 0, sizeof(stagingBacking));
+    assert(garnet_vt_prepare_frame(&device, &strided, image, commands, false, &prepared) == VK_SUCCESS);
+    assert(prepared.transfers.usesStaging && stagingFlushes == 1 && stagingBacking[0] == 0x3c &&
+           stagingBacking[prepared.transfers.stagingOffsets[1]] == 0x3c);
+    assert(garnet_vt_retire_frame(&device, &prepared, 0) == VK_SUCCESS);
+
+    /* Video-only submit (mirrors AV1 hidden-only TU: transfers.count == 0, videoCommands != VK_NULL_HANDLE). */
+    struct garnet_vt_frame hiddenOnly = { .toSurface = true };
+    submitTransferOnly = false;
+    submitVideoOnly = true;
+    submittedSteps = 0;
+    assert(garnet_vt_submit_frame(&video, &hiddenOnly, videoCommands, timeline, 6) == VK_SUCCESS);
+    assert(submittedSteps == 1 && !hiddenOnly.transferSubmitted && hiddenOnly.value == 6);
+    completedTransfer = 6;
+    assert(garnet_vt_retire_frame(&device, &hiddenOnly, 0) == VK_SUCCESS);
+
+    hostAllocResult = VK_SUCCESS;
+    stagingNonCoherent = false;
+    submitVideoOnly = false;
     assert(garnet_vt_import_purge(&device) && !retainedOwners);
+    activeImportDevice = NULL;
 }
 
 static void test_import_cache(void) {
     struct garnet_vt_import_device device = { .lock = PTHREAD_MUTEX_INITIALIZER, .alignment = 4096 };
-    const uint64_t frameSize = 24883200;
+    const uint64_t frameSize = 24883200; /* 4K P010 ~23.7 MiB */
     const uint64_t imported = garnet_vt_import_size(frameSize, device.alignment);
-    const uint32_t maxFrames = (128u << 20) / imported;
+    const uint32_t maxFrames = (uint32_t)(GARNET_VT_IMPORT_BUDGET / imported);
+    assert(maxFrames >= 10 && GARNET_VT_IMPORT_SLOTS == 24u);
     const struct garnet_vt_import_key surface = { .id = 17, .base = 0x100000, .bytes = imported };
     struct garnet_vt_import_entry evicted = {0};
     for (uint32_t index = 0; index < maxFrames; ++index) {
@@ -681,6 +828,7 @@ static void test_import_cache(void) {
     assert(!garnet_vt_cache_acquire(&device, surface, 2));
     garnet_vt_cache_unref(&device, (VkDeviceMemory)(uintptr_t)1);
     assert(garnet_vt_cache_reserve(&device, imported, &evicted) && evicted.memory == (VkDeviceMemory)(uintptr_t)2);
+    assert(!garnet_vt_cache_reserve(&device, GARNET_VT_IMPORT_BUDGET + 4096u, &evicted) && !evicted.memory);
 }
 
 static void test_surface_layout(void) {
@@ -697,41 +845,48 @@ static void test_surface_layout(void) {
         .width = 3840, .height = 2160, .offset = {0, 16588800},
         .pitch = {7680, 7680}, .bytes = 24883200,
     };
-    const VkSubresourceLayout gpu[] = {
-        { .offset = 0, .rowPitch = 7680, .size = 16588800 },
-        { .offset = 16588800, .rowPitch = 7680, .size = 8294400 },
-    };
+    uint64_t importBytes = 0;
+    VkBufferImageCopy copies[2] = {0};
+    uint32_t copyCount = 0;
+    assert(garnet_vt_whole_surface_copies(&layout, 4096, &importBytes, copies, &copyCount) &&
+           copyCount == 2 && importBytes == garnet_vt_import_size(layout.bytes, 4096) &&
+           copies[0].bufferOffset == 0 && copies[0].imageSubresource.aspectMask == VK_IMAGE_ASPECT_PLANE_0_BIT &&
+           copies[1].bufferOffset == 16588800 && copies[1].imageSubresource.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT);
+
     struct garnet_vt_transfer transfer;
-    assert(garnet_vt_direct_layout(&layout, gpu, 4096));
-    VkSubresourceLayout overlappingGpu[] = {gpu[0], gpu[1]};
-    overlappingGpu[0].size += 256;
-    assert(!garnet_vt_direct_layout(&layout, overlappingGpu, 4096));
     assert(garnet_vt_transfer_rows(&layout, 4096, 1, 0, &transfer) &&
            transfer.copy.imageSubresource.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT);
     struct garnet_vt_layout shifted = layout;
     shifted.offset[1] += 4;
     shifted.bytes += 4096;
-    VkSubresourceLayout shiftedGpu[] = {gpu[0], gpu[1]};
-    shiftedGpu[1].offset += 4;
-    assert(!garnet_vt_direct_layout(&shifted, shiftedGpu, 4096));
-    assert(garnet_vt_transfer_rows(&shifted, 4096, 1, 0, &transfer) && transfer.copy.bufferOffset == 4);
+    assert(garnet_vt_whole_surface_copies(&shifted, 4096, &importBytes, copies, &copyCount) &&
+           copies[1].bufferOffset == 16588804);
     shifted = layout;
     --shifted.bytes;
     shifted.width -= 2;
-    assert(!garnet_vt_direct_layout(&shifted, gpu, 4096));
+    assert(garnet_vt_whole_surface_copies(&shifted, 4096, &importBytes, copies, &copyCount) &&
+           importBytes == garnet_vt_import_size(shifted.bytes, 4096));
+    assert(garnet_vt_transfer_rows(&shifted, 4096, 1, 0, &transfer));
+    shifted = layout;
+    --shifted.bytes;
+    assert(!garnet_vt_whole_surface_copies(&shifted, 4096, &importBytes, copies, &copyCount));
     assert(!garnet_vt_transfer_rows(&shifted, 4096, 1, 0, &transfer));
-    layout.pitch[1] = 7684;
-    layout.bytes += 8192;
-    assert(!garnet_vt_direct_layout(&layout, gpu, 4096));
-    assert(garnet_vt_transfer_rows(&layout, 4096, 1, 0, &transfer));
-    assert(transfer.copy.bufferRowLength == 1921 && transfer.copy.imageExtent.width == 1920 &&
-           transfer.copy.imageExtent.height == 1080 && transfer.copy.imageSubresource.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT);
+    shifted = layout;
+    shifted.offset[1] += 2;
+    shifted.bytes += 4096;
+    assert(!garnet_vt_whole_surface_copies(&shifted, 4096, &importBytes, copies, &copyCount));
 
+    /* 8K P010 exceeds RDNA4N_IMPORT_MAX_BO (64 MiB): whole-surface rejects, staging succeeds! */
     layout.width = 7680;
     layout.height = 4320;
     layout.pitch[0] = layout.pitch[1] = 16384;
     layout.offset[1] = (uint64_t)layout.pitch[0] * layout.height;
     layout.bytes = layout.offset[1] + (uint64_t)layout.pitch[1] * (layout.height / 2);
+    assert(!garnet_vt_whole_surface_copies(&layout, 4096, &importBytes, copies, &copyCount));
+    uint64_t stagingBytes = 0, stagingOffsets[2] = {0};
+    uint32_t stagingPitches[2] = {0};
+    assert(garnet_vt_staging_copies(&layout, &stagingBytes, stagingOffsets, stagingPitches, copies, &copyCount) &&
+           copyCount == 2 && stagingBytes > RDNA4N_IMPORT_MAX_BO && stagingOffsets[0] == 0 && stagingOffsets[1] > 0);
     assert(garnet_vt_transfer_rows(&layout, 4096, 0, 0, &transfer));
     const uint32_t firstRows = transfer.copy.imageExtent.height;
     assert(firstRows == 4096 && transfer.importSize == (64ull << 20));
@@ -1792,6 +1947,645 @@ static void test_av1_decode(void) {
     parametersAlive = false;
 }
 
+struct av1_writer {
+    uint8_t data[512];
+    size_t bits;
+};
+
+static void av1_w_bits(struct av1_writer *w, uint32_t value, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        const size_t pos = w->bits++;
+        if ((pos & 7u) == 0) w->data[pos >> 3] = 0;
+        if ((value >> (count - 1u - i)) & 1u)
+            w->data[pos >> 3] |= (uint8_t)(1u << (7u - (pos & 7u)));
+    }
+}
+
+static void av1_w_trailing(struct av1_writer *w) {
+    av1_w_bits(w, 1, 1);
+    while (w->bits & 7u) av1_w_bits(w, 0, 1);
+}
+
+static void av1_w_align(struct av1_writer *w) {
+    while (w->bits & 7u) av1_w_bits(w, 0, 1);
+}
+
+static void av1_w_ns(struct av1_writer *w, uint32_t v, uint32_t n) {
+    unsigned bits = 0;
+    for (uint32_t t = n; t; t >>= 1) ++bits;
+    const uint32_t m = (1u << bits) - n;
+    if (v < m) {
+        av1_w_bits(w, v, bits - 1u);
+    } else {
+        const uint32_t extra = v - m;
+        av1_w_bits(w, m + (extra >> 1), bits - 1u);
+        av1_w_bits(w, extra & 1u, 1);
+    }
+}
+
+static void av1_w_subexp(struct av1_writer *w, uint32_t v, uint32_t numSyms) {
+    uint32_t i = 0, mk = 0;
+    for (;;) {
+        const unsigned b2 = i ? 3u + i - 1u : 3u;
+        const uint32_t a = 1u << b2;
+        if (numSyms <= mk + 3u * a) {
+            av1_w_ns(w, v - mk, numSyms - mk);
+            return;
+        }
+        if (v < mk + a) {
+            av1_w_bits(w, 0, 1);
+            av1_w_bits(w, v - mk, b2);
+            return;
+        }
+        av1_w_bits(w, 1, 1);
+        mk += a;
+        ++i;
+    }
+}
+
+static void av1_w_signed_subexp_ref(struct av1_writer *w, int32_t v, int32_t low, int32_t high, int32_t r) {
+    const uint32_t n = (uint32_t)(high - low);
+    const uint32_t ref = (uint32_t)(r - low);
+    const uint32_t val = (uint32_t)(v - low);
+    uint32_t u = 0;
+    if ((ref << 1) <= n) {
+        if (val <= (ref << 1)) {
+            u = val >= ref ? (val - ref) * 2u : (ref - val) * 2u - 1u;
+        } else {
+            u = val;
+        }
+    } else {
+        const uint32_t invRef = n - 1u - ref;
+        const uint32_t invVal = n - 1u - val;
+        if (invVal <= (invRef << 1)) {
+            u = invVal >= invRef ? (invVal - invRef) * 2u : (invRef - invVal) * 2u - 1u;
+        } else {
+            u = invVal;
+        }
+    }
+    av1_w_subexp(w, u, n);
+}
+
+static size_t av1_append_obu(uint8_t *dst, size_t offset, unsigned type, const uint8_t *payload, size_t payloadBytes) {
+    dst[offset++] = (uint8_t)((type << 3) | 0x02u);
+    size_t n = payloadBytes;
+    do {
+        uint8_t b = (uint8_t)(n & 0x7fu);
+        n >>= 7;
+        if (n) b |= 0x80u;
+        dst[offset++] = b;
+    } while (n);
+    if (payloadBytes) memcpy(dst + offset, payload, payloadBytes);
+    return offset + payloadBytes;
+}
+
+/* Build a minimal 64x64 8-bit 4:2:0 AV1 sequence header with configurable decoder model, frame IDs, and film grain. */
+static size_t av1_build_seq_config(uint8_t *out, bool decoderModel, bool frameIds, bool filmGrain) {
+    struct av1_writer w = {0};
+    av1_w_bits(&w, 0, 3); /* seq_profile = 0 */
+    av1_w_bits(&w, 0, 1); /* still_picture */
+    av1_w_bits(&w, 0, 1); /* reduced_still_picture_header */
+    av1_w_bits(&w, decoderModel ? 1u : 0u, 1); /* timing_info_present_flag */
+    if (decoderModel) {
+        av1_w_bits(&w, 1001, 32); /* num_units_in_display_tick */
+        av1_w_bits(&w, 30000, 32); /* time_scale */
+        av1_w_bits(&w, 0, 1); /* equal_picture_interval = 0 */
+        av1_w_bits(&w, 1, 1); /* decoder_model_info_present_flag */
+        av1_w_bits(&w, 4, 5); /* buffer_delay_length_minus_1 */
+        av1_w_bits(&w, 1, 32); /* num_units_in_decoding_tick */
+        av1_w_bits(&w, 3, 5); /* buffer_removal_time_length_minus_1 = 3 (4 bits) */
+        av1_w_bits(&w, 5, 5); /* frame_presentation_time_length_minus_1 = 5 (6 bits) */
+    }
+    av1_w_bits(&w, 0, 1); /* initial_display_delay_present_flag */
+    av1_w_bits(&w, 0, 5); /* operating_points_cnt_minus_1 = 0 */
+    av1_w_bits(&w, 0, 12); /* operating_point_idc[0] */
+    av1_w_bits(&w, 0, 5); /* seq_level_idx[0] = 0 */
+    if (decoderModel) {
+        av1_w_bits(&w, 1, 1); /* decoder_model_present_for_this_op[0] */
+        av1_w_bits(&w, 0, 5); /* decoder_buffer_delay (5 bits) */
+        av1_w_bits(&w, 0, 5); /* encoder_buffer_delay (5 bits) */
+        av1_w_bits(&w, 0, 1); /* low_delay_mode_flag */
+    }
+    av1_w_bits(&w, 6, 4); /* frame_width_bits_minus_1 = 6 (7 bits -> max 128) */
+    av1_w_bits(&w, 6, 4); /* frame_height_bits_minus_1 = 6 */
+    av1_w_bits(&w, 63, 7); /* max_frame_width_minus_1 = 63 (64px) */
+    av1_w_bits(&w, 63, 7); /* max_frame_height_minus_1 = 63 (64px) */
+    av1_w_bits(&w, frameIds ? 1u : 0u, 1); /* frame_id_numbers_present_flag */
+    if (frameIds) {
+        av1_w_bits(&w, 2, 4); /* delta_frame_id_length_minus_2 = 2 (4 bits) */
+        av1_w_bits(&w, 1, 3); /* additional_frame_id_length_minus_1 = 1 (idLen = 6) */
+    }
+    av1_w_bits(&w, 0, 1); /* use_128x128_superblock */
+    av1_w_bits(&w, 0, 1); /* enable_filter_intra */
+    av1_w_bits(&w, 0, 1); /* enable_intra_edge_filter */
+    av1_w_bits(&w, 0, 1); /* enable_interintra_compound */
+    av1_w_bits(&w, 0, 1); /* enable_masked_compound */
+    av1_w_bits(&w, 0, 1); /* enable_warped_motion */
+    av1_w_bits(&w, 0, 1); /* enable_dual_filter */
+    av1_w_bits(&w, 1, 1); /* enable_order_hint */
+    av1_w_bits(&w, 0, 1); /* enable_jnt_comp */
+    av1_w_bits(&w, 0, 1); /* enable_ref_frame_mvs */
+    av1_w_bits(&w, 1, 1); /* seq_choose_screen_content_tools */
+    av1_w_bits(&w, 1, 1); /* seq_choose_integer_mv */
+    av1_w_bits(&w, 7, 3); /* order_hint_bits_minus_1 = 7 (8 bits) */
+    av1_w_bits(&w, 0, 1); /* enable_superres */
+    av1_w_bits(&w, 0, 1); /* enable_cdef */
+    av1_w_bits(&w, 0, 1); /* enable_restoration */
+    av1_w_bits(&w, 0, 1); /* high_bitdepth = 0 (8-bit) */
+    av1_w_bits(&w, 0, 1); /* mono_chrome */
+    av1_w_bits(&w, 0, 1); /* color_description_present_flag */
+    av1_w_bits(&w, 0, 1); /* color_range */
+    av1_w_bits(&w, 0, 2); /* chroma_sample_position */
+    av1_w_bits(&w, 0, 1); /* separate_uv_delta_q */
+    av1_w_bits(&w, filmGrain ? 1u : 0u, 1); /* film_grain_params_present */
+    av1_w_trailing(&w);
+    out[0] = 0x81; out[1] = 0x00; out[2] = 0x0c; out[3] = 0x00;
+    return av1_append_obu(out, 4, 1, w.data, w.bits / 8);
+}
+
+struct av1_test_frame_spec {
+    bool showExisting;
+    uint8_t showExistingIdx;
+    uint8_t frameType; /* 0=KEY, 1=INTER */
+    bool showFrame;
+    bool showableFrame;
+    uint8_t orderHint;
+    uint8_t primaryRef; /* 0..7 */
+    uint8_t refreshFlags;
+    bool shortSignaling;
+    uint8_t lastIdx, goldIdx;
+    uint8_t refIdx[7];
+    bool decoderModel;
+    bool frameIds;
+    uint8_t frameId;
+    uint8_t deltaFrameIdMinus1[7];
+    bool allowHighPrecMv;
+    /* Global motion override for LAST_FRAME (ref=1). */
+    bool gmEnabled;
+    uint8_t gmType; /* 1=TRANSLATION, 2=ROTZOOM, 3=AFFINE */
+    int32_t gmParams[6];
+    int32_t prevGmParams[6];
+    /* Film grain */
+    bool seqFilmGrain;
+    bool applyGrain;
+    uint16_t grainSeed;
+};
+
+static size_t av1_append_test_frame_obu(uint8_t *dst, size_t offset, const struct av1_test_frame_spec *s) {
+    struct av1_writer w = {0};
+    av1_w_bits(&w, s->showExisting ? 1u : 0u, 1);
+    if (s->showExisting) {
+        av1_w_bits(&w, s->showExistingIdx, 3);
+        if (s->decoderModel) av1_w_bits(&w, 12, 6); /* frame_presentation_time */
+        if (s->frameIds) av1_w_bits(&w, s->frameId, 6); /* display_frame_id */
+        av1_w_trailing(&w);
+        return av1_append_obu(dst, offset, 3, w.data, w.bits / 8);
+    }
+    av1_w_bits(&w, s->frameType, 2);
+    av1_w_bits(&w, s->showFrame ? 1u : 0u, 1);
+    if (s->showFrame && s->decoderModel) av1_w_bits(&w, 19, 6); /* frame_presentation_time */
+    if (!s->showFrame) av1_w_bits(&w, s->showableFrame ? 1u : 0u, 1);
+
+    const bool keyShow = s->frameType == 0 && s->showFrame;
+    const bool intra = s->frameType == 0 || s->frameType == 2;
+    if (!keyShow) av1_w_bits(&w, 0, 1); /* error_resilient_mode = 0 */
+    av1_w_bits(&w, 0, 1); /* disable_cdf_update */
+    av1_w_bits(&w, 0, 1); /* allow_screen_content_tools */
+    if (s->frameIds) av1_w_bits(&w, s->frameId, 6); /* current_frame_id */
+    av1_w_bits(&w, 0, 1); /* frame_size_override_flag = 0 */
+    av1_w_bits(&w, s->orderHint, 8); /* order_hint */
+    if (!intra) av1_w_bits(&w, s->primaryRef, 3); /* primary_ref_frame */
+    if (s->decoderModel) {
+        av1_w_bits(&w, 1, 1); /* buffer_removal_time_present_flag */
+        av1_w_bits(&w, 7, 4); /* buffer_removal_time[0] */
+    }
+    if (!keyShow) av1_w_bits(&w, s->refreshFlags, 8);
+    if (!intra) {
+        av1_w_bits(&w, s->shortSignaling ? 1u : 0u, 1);
+        if (s->shortSignaling) {
+            av1_w_bits(&w, s->lastIdx, 3);
+            av1_w_bits(&w, s->goldIdx, 3);
+        }
+        for (unsigned i = 0; i < 7; ++i) {
+            if (!s->shortSignaling) av1_w_bits(&w, s->refIdx[i], 3);
+            if (s->frameIds) av1_w_bits(&w, s->deltaFrameIdMinus1[i], 4);
+        }
+    }
+    av1_w_bits(&w, 0, 1); /* render_and_frame_size_different */
+    if (!intra) {
+        av1_w_bits(&w, s->allowHighPrecMv ? 1u : 0u, 1); /* allow_high_precision_mv */
+        av1_w_bits(&w, 1, 1); /* is_filter_switchable */
+        av1_w_bits(&w, 0, 1); /* is_motion_mode_switchable */
+    }
+    av1_w_bits(&w, 0, 1); /* disable_frame_end_update_cdf */
+    /* tile_info: uniform_tile_spacing_flag=1, 64x64 is 1x1 SB so no increment bits */
+    av1_w_bits(&w, 1, 1);
+    /* quantization_params */
+    av1_w_bits(&w, 64, 8); /* base_q_idx */
+    av1_w_bits(&w, 0, 1); /* DeltaQYDc */
+    av1_w_bits(&w, 0, 1); /* DeltaQUDc */
+    av1_w_bits(&w, 0, 1); /* DeltaQUAc */
+    av1_w_bits(&w, 0, 1); /* using_qmatrix */
+    /* segmentation_params */
+    av1_w_bits(&w, 0, 1); /* segmentation_enabled */
+    /* delta_q_params */
+    av1_w_bits(&w, 0, 1); /* delta_q_present */
+    /* loop_filter_params */
+    av1_w_bits(&w, 0, 6); /* level[0] = 0 */
+    av1_w_bits(&w, 0, 6); /* level[1] = 0 */
+    av1_w_bits(&w, 0, 3); /* sharpness */
+    av1_w_bits(&w, 0, 1); /* loop_filter_delta_enabled */
+    /* tx_mode */
+    av1_w_bits(&w, 0, 1); /* tx_mode_select */
+    if (!intra) av1_w_bits(&w, 0, 1); /* reference_select */
+    av1_w_bits(&w, 0, 1); /* reduced_tx_set */
+    /* global_motion_params */
+    if (!intra) {
+        for (unsigned ref = 1; ref <= 7; ++ref) {
+            if (ref == 1 && s->gmEnabled) {
+                av1_w_bits(&w, 1, 1); /* is_global */
+                if (s->gmType == 1) {
+                    av1_w_bits(&w, 0, 1); /* is_rot_zoom */
+                    av1_w_bits(&w, 1, 1); /* is_translation */
+                    const int absBits = 9 - !s->allowHighPrecMv;
+                    const int precBits = 3 - !s->allowHighPrecMv;
+                    const int shift = 16 - precBits;
+                    const int low = -(1 << absBits);
+                    const int high = (1 << absBits) + 1;
+                    for (unsigned idx = 0; idx < 2; ++idx) {
+                        const int32_t prev = s->prevGmParams[idx] >> shift;
+                        const int32_t target = s->gmParams[idx] >> shift;
+                        av1_w_signed_subexp_ref(&w, target, low, high, prev);
+                    }
+                } else {
+                    const bool affine = s->gmType == 3;
+                    av1_w_bits(&w, affine ? 0u : 1u, 1); /* is_rot_zoom */
+                    if (affine) av1_w_bits(&w, 0, 1); /* is_translation = 0 */
+                    /* alpha/beta (params 2..3, and 4..5 if affine): absBits=12, precBits=15 -> precDiff=1 */
+                    const int mLow = -(1 << 12), mHigh = (1 << 12) + 1;
+                    const int32_t p2 = (s->prevGmParams[2] - (1 << 16)) >> 1;
+                    const int32_t t2 = (s->gmParams[2] - (1 << 16)) >> 1;
+                    av1_w_signed_subexp_ref(&w, t2, mLow, mHigh, p2);
+                    av1_w_signed_subexp_ref(&w, s->gmParams[3] >> 1, mLow, mHigh, s->prevGmParams[3] >> 1);
+                    if (affine) {
+                        av1_w_signed_subexp_ref(&w, s->gmParams[4] >> 1, mLow, mHigh, s->prevGmParams[4] >> 1);
+                        const int32_t p5 = (s->prevGmParams[5] - (1 << 16)) >> 1;
+                        const int32_t t5 = (s->gmParams[5] - (1 << 16)) >> 1;
+                        av1_w_signed_subexp_ref(&w, t5, mLow, mHigh, p5);
+                    }
+                    /* translation params 0..1: absBits=12, precBits=6 -> precDiff=10 */
+                    const int tLow = -(1 << 12), tHigh = (1 << 12) + 1;
+                    av1_w_signed_subexp_ref(&w, s->gmParams[0] >> 10, tLow, tHigh, s->prevGmParams[0] >> 10);
+                    av1_w_signed_subexp_ref(&w, s->gmParams[1] >> 10, tLow, tHigh, s->prevGmParams[1] >> 10);
+                }
+            } else {
+                av1_w_bits(&w, 0, 1); /* is_global = 0 (IDENTITY) */
+            }
+        }
+    }
+    /* film_grain_params (AV1 spec 5.9.30: only when show_frame || showable_frame) */
+    if (s->seqFilmGrain && (s->showFrame || s->showableFrame)) {
+        av1_w_bits(&w, s->applyGrain ? 1u : 0u, 1);
+        if (s->applyGrain) {
+            av1_w_bits(&w, s->grainSeed, 16);
+            if (!intra) av1_w_bits(&w, 1, 1); /* update_grain = 1 */
+            av1_w_bits(&w, 0, 4); /* num_y_points = 0 */
+            av1_w_bits(&w, 0, 1); /* chroma_scaling_from_luma = 0 */
+            av1_w_bits(&w, 0, 2); /* grain_scaling_minus_8 */
+            av1_w_bits(&w, 0, 2); /* ar_coeff_lag = 0 */
+            av1_w_bits(&w, 0, 2); /* ar_coeff_shift_minus_6 */
+            av1_w_bits(&w, 0, 2); /* grain_scale_shift */
+            av1_w_bits(&w, 1, 1); /* overlap_flag */
+            av1_w_bits(&w, 0, 1); /* clip_to_restricted_range */
+        }
+    }
+    /* Byte align frame header then append 4-byte dummy tile data for OBU_FRAME (type=6). */
+    av1_w_align(&w);
+    av1_w_bits(&w, 0xaa55aa55u, 32);
+    return av1_append_obu(dst, offset, 6, w.data, w.bits / 8);
+}
+
+struct av1_tu_capture {
+    unsigned beginCount;
+    unsigned resetCount;
+    unsigned decodeCount;
+    unsigned endCount;
+    unsigned dpbBarriers;
+    unsigned imageBarriers;
+    VkImageView dstViews[4];
+    int32_t setupSlots[4];
+    int32_t refSlots[4][7];
+    uint32_t orderHints[4];
+    uint32_t frameIds[4];
+    uint32_t expectedFrameIds[4][7];
+    StdVideoAV1GlobalMotion gm[4];
+    bool hasGrain[4];
+    uint16_t grainSeed[4];
+};
+static struct av1_tu_capture av1Cap;
+
+static VKAPI_ATTR void VKAPI_CALL av1_tu_begin(VkCommandBuffer cmd, const VkVideoBeginCodingInfoKHR *info) {
+    assert(cmd && info && info->sType == VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR);
+    ++av1Cap.beginCount;
+}
+static VKAPI_ATTR void VKAPI_CALL av1_tu_control(VkCommandBuffer cmd, const VkVideoCodingControlInfoKHR *info) {
+    assert(cmd && info && (info->flags & VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR));
+    ++av1Cap.resetCount;
+}
+static VKAPI_ATTR void VKAPI_CALL av1_tu_decode(VkCommandBuffer cmd, const VkVideoDecodeInfoKHR *info) {
+    assert(cmd && info && av1Cap.decodeCount < 4);
+    const unsigned idx = av1Cap.decodeCount++;
+    const VkVideoDecodeAV1PictureInfoKHR *pic = info->pNext;
+    assert(pic && pic->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR);
+    const StdVideoDecodeAV1PictureInfo *std = pic->pStdPictureInfo;
+    av1Cap.dstViews[idx] = info->dstPictureResource.imageViewBinding;
+    av1Cap.setupSlots[idx] = info->pSetupReferenceSlot->slotIndex;
+    memcpy(av1Cap.refSlots[idx], pic->referenceNameSlotIndices, sizeof(av1Cap.refSlots[idx]));
+    av1Cap.orderHints[idx] = std->OrderHint;
+    av1Cap.frameIds[idx] = std->current_frame_id;
+    memcpy(av1Cap.expectedFrameIds[idx], std->expectedFrameId, sizeof(av1Cap.expectedFrameIds[idx]));
+    assert(std->pGlobalMotion);
+    av1Cap.gm[idx] = *std->pGlobalMotion;
+    av1Cap.hasGrain[idx] = std->pFilmGrain != NULL;
+    av1Cap.grainSeed[idx] = std->pFilmGrain ? std->pFilmGrain->grain_seed : 0;
+}
+static VKAPI_ATTR void VKAPI_CALL av1_tu_end(VkCommandBuffer cmd, const VkVideoEndCodingInfoKHR *info) {
+    assert(cmd && info && info->sType == VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR);
+    ++av1Cap.endCount;
+}
+static VKAPI_ATTR void VKAPI_CALL av1_tu_barrier(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    assert(cmd && info);
+    if (info->memoryBarrierCount) {
+        assert(info->pMemoryBarriers[0].srcStageMask == VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR &&
+               info->pMemoryBarriers[0].dstStageMask == VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        ++av1Cap.dpbBarriers;
+    }
+    if (info->imageMemoryBarrierCount) ++av1Cap.imageBarriers;
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL av1_tu_proc(VkDevice device, const char *name) {
+    assert(device);
+    if (!strcmp(name, "vkCmdBeginVideoCodingKHR")) return (PFN_vkVoidFunction)&av1_tu_begin;
+    if (!strcmp(name, "vkCmdControlVideoCodingKHR")) return (PFN_vkVoidFunction)&av1_tu_control;
+    if (!strcmp(name, "vkCmdDecodeVideoKHR")) return (PFN_vkVoidFunction)&av1_tu_decode;
+    if (!strcmp(name, "vkCmdEndVideoCodingKHR")) return (PFN_vkVoidFunction)&av1_tu_end;
+    if (!strcmp(name, "vkCmdPipelineBarrier2")) return (PFN_vkVoidFunction)&av1_tu_barrier;
+    return NULL;
+}
+
+static void test_av1_tu_and_mirrors(void) {
+    const struct garnet_video_device device = {
+        .device = (VkDevice)(uintptr_t)2,
+        .getDeviceProcAddr = &av1_tu_proc,
+    };
+    const struct garnet_vt_session session = {
+        .handle = (VkVideoSessionKHR)(uintptr_t)4,
+        .parameters = (VkVideoSessionParametersKHR)(uintptr_t)5,
+        .operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+        .bitstreamSizeAlignment = 256,
+        .bitstreamOffsetAlignment = 128,
+    };
+    const VkExtent2D extent = {64, 64};
+    VkVideoPictureResourceInfoKHR dpbSlots[9];
+    for (unsigned i = 0; i < 9; ++i) {
+        dpbSlots[i] = (VkVideoPictureResourceInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+            .codedExtent = extent,
+            .baseArrayLayer = i,
+            .imageViewBinding = (VkImageView)(uintptr_t)(100 + i),
+        };
+    }
+    struct garnet_vt_optimal_image mirrors[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        mirrors[i] = (struct garnet_vt_optimal_image){
+            .image = (VkImage)(uintptr_t)(200 + i),
+            .view = (VkImageView)(uintptr_t)(300 + i),
+            .resource = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+                .codedExtent = extent,
+                .imageViewBinding = (VkImageView)(uintptr_t)(300 + i),
+            },
+            .layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+    }
+    const struct garnet_vt_optimal_image scratch = {
+        .image = (VkImage)(uintptr_t)299,
+        .view = (VkImageView)(uintptr_t)399,
+        .resource = {
+            .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+            .codedExtent = extent,
+            .imageViewBinding = (VkImageView)(uintptr_t)399,
+        },
+        .layout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    uint8_t staging[2048];
+    const struct garnet_vt_bitstream bitstream = { .mapping = staging, .bytes = sizeof(staging), .buffer = (VkBuffer)(uintptr_t)7 };
+    const VkCommandBuffer commands = (VkCommandBuffer)(uintptr_t)6;
+
+    /* 1. Sequence header with decoder_model_info=1, equal_picture_interval=0, frame_id_numbers=1, film_grain=1. */
+    uint8_t cfg[128];
+    const size_t cfgLen = av1_build_seq_config(cfg, true, true, true);
+    struct garnet_vt_av1_parameters params;
+    assert(garnet_vt_av1_config(&params, cfg, cfgLen) == VK_SUCCESS);
+    assert(params.decoderModel && !params.timing.flags.equal_picture_interval &&
+           params.sequence.flags.frame_id_numbers_present_flag &&
+           params.sequence.flags.film_grain_params_present &&
+           params.bufferRemovalTimeLengthMinus1 == 3 &&
+           params.framePresentationTimeLengthMinus1 == 5);
+
+    /* 2. Keyframe (OH=0, id=1, refresh=0xFF, grain=0) -> allocates mirror 0. */
+    struct garnet_vt_av1_dpb dpb = {0}, next = {0};
+    struct garnet_vt_av1_tu_result summary = {0}, tuRes = {0};
+    struct av1_test_frame_spec fKey = {
+        .frameType = 0, .showFrame = true, .orderHint = 0, .refreshFlags = 0xff,
+        .decoderModel = true, .frameIds = true, .frameId = 1,
+        .seqFilmGrain = true, .applyGrain = false,
+    };
+    size_t len = av1_append_test_frame_obu(staging, 0, &fKey);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.frameCount == 1 && summary.decodeCount == 1 && summary.mirrorAllocMask == 1u &&
+           !summary.needsScratchOutput && summary.hasOutput && summary.outputIsMirror &&
+           summary.outputMirrorIndex == 0 && summary.outputWasWritten);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 1 && av1Cap.resetCount == 1 && av1Cap.frameIds[0] == 1 &&
+           av1Cap.dstViews[0] == mirrors[0].view && !av1Cap.hasGrain[0]);
+    dpb = next;
+
+    /* 3. Hidden-only TU with showable_frame=1 & apply_grain=1 (OH=8, id=2, refresh slot 1, ROTZOOM global motion). */
+    struct av1_test_frame_spec fHiddenGrain = {
+        .frameType = 1, .showFrame = false, .showableFrame = true, .orderHint = 8,
+        .primaryRef = 7, .refreshFlags = 0x02, .refIdx = {0, 0, 0, 0, 0, 0, 0},
+        .decoderModel = true, .frameIds = true, .frameId = 2, .deltaFrameIdMinus1 = {0, 0, 0, 0, 0, 0, 0},
+        .allowHighPrecMv = true,
+        .gmEnabled = true, .gmType = 2, /* ROTZOOM */
+        .gmParams = { 4 << 10, -3 << 10, (1 << 16) + (5 << 4), 2 << 4, -2 << 4, (1 << 16) + (5 << 4) },
+        .prevGmParams = { 0, 0, 1 << 16, 0, 0, 1 << 16 },
+        .seqFilmGrain = true, .applyGrain = true, .grainSeed = 0x4321,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fHiddenGrain);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.frameCount == 1 && summary.decodeCount == 1 && !summary.hasOutput &&
+           summary.mirrorAllocMask == (1u << 1) && !summary.needsScratchOutput);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 1 && !av1Cap.resetCount && !tuRes.hasOutput &&
+           av1Cap.dstViews[0] == mirrors[1].view && av1Cap.hasGrain[0] && av1Cap.grainSeed[0] == 0x4321 &&
+           av1Cap.expectedFrameIds[0][0] == 1 &&
+           av1Cap.gm[0].GmType[1] == 2 /* ROTZOOM */ &&
+           av1Cap.gm[0].gm_params[1][0] == (4 << 10) && av1Cap.gm[0].gm_params[1][1] == (-3 << 10) &&
+           av1Cap.gm[0].gm_params[1][2] == ((1 << 16) + (5 << 4)) && av1Cap.gm[0].gm_params[1][3] == (2 << 4) &&
+           av1Cap.gm[0].gm_params[1][4] == (-2 << 4) && av1Cap.gm[0].gm_params[1][5] == ((1 << 16) + (5 << 4)));
+    dpb = next;
+
+    /* 4. Multi-Frame OBU TU:
+     *    Frame A: hidden non-showable (OH=4, id=3, refresh slot 2, apply_grain skipped by spec 5.9.30, AFFINE GM
+     *             delta-predicted from slot 1 via primary_ref_frame=0!)
+     *    Frame B: shown inter (OH=2, id=4, refresh slot 3, frame_refs_short_signaling=1, TRANSLATION GM low-prec)
+     *    Ref slots before Frame B: slot 0 OH=0, slot 1 OH=8, slot 2 OH=4, slots 3..7 OH=0 (all map to dpb slot 0).
+     *    With cur OH=2, lastIdx=0 (OH=0), goldIdx=3 (OH=0):
+     *      backward (>=2): slot 1 (OH=8) latest -> ALTREF; slot 2 (OH=4) earliest -> BWDREF;
+     *      forward (<2): remaining slots 4..7 have OH=0 -> LAST2, LAST3, ALTREF2. */
+    struct av1_test_frame_spec fHiddenAffine = {
+        .frameType = 1, .showFrame = false, .showableFrame = false, .orderHint = 4,
+        .primaryRef = 0, .refreshFlags = 0x04, .refIdx = {1, 0, 0, 0, 0, 0, 0},
+        .decoderModel = true, .frameIds = true, .frameId = 3, .deltaFrameIdMinus1 = {0, 1, 1, 1, 1, 1, 1},
+        .allowHighPrecMv = false,
+        .gmEnabled = true, .gmType = 3, /* AFFINE delta-predicted from slot 1's ROTZOOM */
+        .gmParams = { 6 << 10, -2 << 10, (1 << 16) + (7 << 4), 3 << 4, -1 << 4, (1 << 16) + (4 << 4) },
+        .prevGmParams = { 4 << 10, -3 << 10, (1 << 16) + (5 << 4), 2 << 4, -2 << 4, (1 << 16) + (5 << 4) },
+        .seqFilmGrain = true, .applyGrain = true, .grainSeed = 0x9999, /* must NOT be written since !show && !showable */
+    };
+    struct av1_test_frame_spec fShownShort = {
+        .frameType = 1, .showFrame = true, .showableFrame = true, .orderHint = 2,
+        .primaryRef = 7, .refreshFlags = 0x08, .shortSignaling = true, .lastIdx = 0, .goldIdx = 3,
+        .decoderModel = true, .frameIds = true, .frameId = 4, .deltaFrameIdMinus1 = {2, 2, 2, 2, 0, 2, 1},
+        .allowHighPrecMv = false, /* low-prec translation (shift=14) */
+        .gmEnabled = true, .gmType = 1, /* TRANSLATION */
+        .gmParams = { -5 << 14, 7 << 14, 1 << 16, 0, 0, 1 << 16 },
+        .prevGmParams = { 0, 0, 1 << 16, 0, 0, 1 << 16 },
+        .seqFilmGrain = true, .applyGrain = false,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fHiddenAffine);
+    len = av1_append_test_frame_obu(staging, len, &fShownShort);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.frameCount == 2 && summary.decodeCount == 2 && summary.hasOutput &&
+           summary.outputIsMirror && summary.outputMirrorIndex == 3 && summary.outputWasWritten &&
+           summary.mirrorAllocMask == ((1u << 2) | (1u << 3)));
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 2 && av1Cap.beginCount == 2 && av1Cap.endCount == 2 &&
+           av1Cap.dpbBarriers == 1 && av1Cap.imageBarriers == 2 &&
+           av1Cap.dstViews[0] == mirrors[2].view && av1Cap.dstViews[1] == mirrors[3].view &&
+           !av1Cap.hasGrain[0] && !av1Cap.hasGrain[1]);
+    /* Verify AFFINE global motion delta-prediction on frame 0. */
+    assert(av1Cap.gm[0].GmType[1] == 3 /* AFFINE */ &&
+           av1Cap.gm[0].gm_params[1][0] == (6 << 10) && av1Cap.gm[0].gm_params[1][1] == (-2 << 10) &&
+           av1Cap.gm[0].gm_params[1][2] == ((1 << 16) + (7 << 4)) && av1Cap.gm[0].gm_params[1][3] == (3 << 4) &&
+           av1Cap.gm[0].gm_params[1][4] == (-1 << 4) && av1Cap.gm[0].gm_params[1][5] == ((1 << 16) + (4 << 4)));
+    /* Verify AV1 7.8 set_frame_refs() derived slots + TRANSLATION GM on frame 1:
+     * LAST(0)=dpb0, LAST2(1)=dpb0, LAST3(2)=dpb0, GOLDEN(3)=dpb0, BWDREF(4)=dpb2(slot 2 OH=4), ALTREF2(5)=dpb0, ALTREF(6)=dpb1(slot 1 OH=8). */
+    assert(av1Cap.refSlots[1][0] == 0 && av1Cap.refSlots[1][3] == 0 &&
+           av1Cap.refSlots[1][4] == 2 && av1Cap.refSlots[1][6] == 1 &&
+           av1Cap.gm[1].GmType[1] == 1 /* TRANSLATION */ &&
+           av1Cap.gm[1].gm_params[1][0] == (-5 << 14) && av1Cap.gm[1].gm_params[1][1] == (7 << 14));
+    dpb = next;
+
+    /* 5. show_existing_frame == 1 for apply_grain==1 hidden frame (slot 1 -> mirror 1): 0 VCN decodes! */
+    struct av1_test_frame_spec fShowGrain1 = {
+        .showExisting = true, .showExistingIdx = 1, .decoderModel = true, .frameIds = true, .frameId = 2,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fShowGrain1);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.frameCount == 1 && summary.decodeCount == 0 && summary.hasOutput &&
+           summary.outputIsMirror && summary.outputMirrorIndex == 1 && !summary.outputWasWritten);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, VK_NULL_HANDLE, &bitstream, len, extent,
+                                   NULL, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 0 && av1Cap.beginCount == 0 && av1Cap.endCount == 0 &&
+           tuRes.decodeCount == 0 && tuRes.hasOutput && tuRes.outputIsMirror &&
+           tuRes.outputMirrorIndex == 1 && !tuRes.outputWasWritten);
+    dpb = next;
+
+    /* 6. show_existing_frame == 1 for apply_grain==0 keyframe (slot 0 -> mirror 0):
+     *    0 VCN decodes AND refreshes all 8 logical ref slots + mirrors (AV1 spec 5.9.2 KEY_FRAME rule)! */
+    struct av1_test_frame_spec fShowGrain0Key = {
+        .showExisting = true, .showExistingIdx = 0, .decoderModel = true, .frameIds = true, .frameId = 1,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fShowGrain0Key);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, VK_NULL_HANDLE, &bitstream, len, extent,
+                                   NULL, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 0 && tuRes.hasOutput && tuRes.outputIsMirror &&
+           tuRes.outputMirrorIndex == 0 && !tuRes.outputWasWritten);
+    for (unsigned i = 0; i < 8; ++i) assert(next.map[i] == 0 && next.mirrorMap[i] == 0);
+    dpb = next;
+
+    /* 7. Non-reference shown frame (refresh_frame_flags=0): uses scratchOutput, preserves all mirrors. */
+    struct av1_test_frame_spec fNoRef = {
+        .frameType = 1, .showFrame = true, .orderHint = 10, .primaryRef = 7, .refreshFlags = 0x00,
+        .refIdx = {0, 0, 0, 0, 0, 0, 0},
+        .decoderModel = true, .frameIds = true, .frameId = 5, .deltaFrameIdMinus1 = {3, 3, 3, 3, 3, 3, 3},
+        .seqFilmGrain = true, .applyGrain = false,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fNoRef);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.needsScratchOutput && !summary.mirrorAllocMask && summary.hasOutput &&
+           !summary.outputIsMirror && summary.outputMirrorIndex == -1);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 1 && av1Cap.dstViews[0] == scratch.view &&
+           !memcmp(next.mirrorMap, dpb.mirrorMap, sizeof(dpb.mirrorMap)));
+    dpb = next;
+
+    /* 8. 8-slot pigeonhole mirror allocation: fill slots 1..7 with distinct frames, then overwrite slot 0 -> reuses mirror 0! */
+    const size_t simpleCfgLen = av1_build_seq_config(cfg, false, false, false);
+    assert(garnet_vt_av1_config(&params, cfg, simpleCfgLen) == VK_SUCCESS);
+    dpb = (struct garnet_vt_av1_dpb){0};
+    struct av1_test_frame_spec fSimple = { .frameType = 0, .showFrame = true, .orderHint = 250, .refreshFlags = 0xff };
+    len = av1_append_test_frame_obu(staging, 0, &fSimple);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    dpb = next;
+    for (unsigned slot = 1; slot < 8; ++slot) {
+        struct av1_test_frame_spec fFill = {
+            .frameType = 1, .showFrame = false, .showableFrame = true, .orderHint = (uint8_t)(250u + slot),
+            .primaryRef = 7, .refreshFlags = (uint8_t)(1u << slot), .refIdx = {0, 0, 0, 0, 0, 0, 0},
+        };
+        len = av1_append_test_frame_obu(staging, 0, &fFill);
+        av1Cap = (struct av1_tu_capture){0};
+        assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                       &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+        assert(next.mirrorMap[slot] == slot);
+        dpb = next;
+    }
+    /* All 8 mirrors 0..7 are now live on logical slots 0..7 (OH 250..255, 0, 1);
+     * refreshing slot 0 with short_signaling across OH wrap-around (cur OH=254, last=3 (OH=253), gold=0 (OH=250))
+     * must resolve backward refs (OH=1->slot7 ALTREF, OH=254->slot4 BWDREF, OH=255->slot5 ALTREF2) and reuse mirror 0! */
+    struct av1_test_frame_spec fWrap = {
+        .frameType = 1, .showFrame = true, .orderHint = 254, .primaryRef = 7, .refreshFlags = 0x01,
+        .shortSignaling = true, .lastIdx = 3, .goldIdx = 0,
+    };
+    len = av1_append_test_frame_obu(staging, 0, &fWrap);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+    assert(tuRes.outputIsMirror && tuRes.outputMirrorIndex == 0 && next.mirrorMap[0] == 0 &&
+           av1Cap.dstViews[0] == mirrors[0].view &&
+           av1Cap.refSlots[0][0] == dpb.map[3] && /* LAST = slot 3 (OH=253) */
+           av1Cap.refSlots[0][1] == dpb.map[2] && /* LAST2 = slot 2 (OH=252) */
+           av1Cap.refSlots[0][2] == dpb.map[1] && /* LAST3 = slot 1 (OH=251) */
+           av1Cap.refSlots[0][3] == dpb.map[0] && /* GOLDEN = slot 0 (OH=250) */
+           av1Cap.refSlots[0][4] == dpb.map[4] && /* BWDREF = slot 4 (OH=254) */
+           av1Cap.refSlots[0][5] == dpb.map[5] && /* ALTREF2 = slot 5 (OH=255) */
+           av1Cap.refSlots[0][6] == dpb.map[7]);  /* ALTREF = slot 7 (OH=1, wrapped!) */
+    for (unsigned slot = 1; slot < 8; ++slot) assert(next.mirrorMap[slot] == slot);
+}
+
 static void test_rate_control(void) {
     const VkVideoEncodeCapabilitiesKHR capabilities = {
         .rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR |
@@ -1966,7 +2760,6 @@ int main(void) {
     garnet_video_plan_init(&plan, NULL, &query_features, extensions, extensionCount, families, 1);
     assert(!plan.extensionCount && plan.family[0] == UINT32_MAX && plan.family[1] == UINT32_MAX);
     test_surface_layout();
-    test_linear_import();
     test_import_cache();
     test_video_session();
     test_codec_profiles();
@@ -1974,6 +2767,7 @@ int main(void) {
     test_hevc_parameters();
     test_hevc_decode();
     test_av1_decode();
+    test_av1_tu_and_mirrors();
     test_rate_control();
     test_bitstream_buffer();
     test_gpu_transfer();

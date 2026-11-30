@@ -44,21 +44,36 @@ VkResult garnet_vt_create_commands(const struct garnet_video_device *device, str
     return result;
 }
 
-VkResult garnet_vt_begin_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
-    VkResult result = DeviceProc(vkResetCommandPool)(device->device, commands->videoPool, 0);
-    if (result == VK_SUCCESS && commands->transferPool)
-        result = DeviceProc(vkResetCommandPool)(device->device, commands->transferPool, 0);
+VkResult garnet_vt_begin_selected_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands,
+                                           bool video, bool transfer) {
+    VkResult result = VK_SUCCESS;
     const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    if (result == VK_SUCCESS) result = DeviceProc(vkBeginCommandBuffer)(commands->video, &begin);
-    if (result == VK_SUCCESS && commands->transfer) result = DeviceProc(vkBeginCommandBuffer)(commands->transfer, &begin);
+    if (video) {
+        result = DeviceProc(vkResetCommandPool)(device->device, commands->videoPool, 0);
+        if (result == VK_SUCCESS) result = DeviceProc(vkBeginCommandBuffer)(commands->video, &begin);
+    }
+    if (result == VK_SUCCESS && transfer && commands->transferPool && commands->transfer) {
+        result = DeviceProc(vkResetCommandPool)(device->device, commands->transferPool, 0);
+        if (result == VK_SUCCESS) result = DeviceProc(vkBeginCommandBuffer)(commands->transfer, &begin);
+    }
     return result;
 }
 
-VkResult garnet_vt_end_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
-    VkResult result = commands->transfer ? DeviceProc(vkEndCommandBuffer)(commands->transfer) : VK_SUCCESS;
-    if (result == VK_SUCCESS) result = DeviceProc(vkEndCommandBuffer)(commands->video);
+VkResult garnet_vt_end_selected_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands,
+                                         bool video, bool transfer) {
+    VkResult result = VK_SUCCESS;
+    if (transfer && commands->transfer) result = DeviceProc(vkEndCommandBuffer)(commands->transfer);
+    if (result == VK_SUCCESS && video) result = DeviceProc(vkEndCommandBuffer)(commands->video);
     return result;
+}
+
+VkResult garnet_vt_begin_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
+    return garnet_vt_begin_selected_commands(device, commands, true, true);
+}
+
+VkResult garnet_vt_end_commands(const struct garnet_video_device *device, const struct garnet_vt_commands *commands) {
+    return garnet_vt_end_selected_commands(device, commands, true, true);
 }
 
 VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t fourcc, VkQueueFlagBits direction,

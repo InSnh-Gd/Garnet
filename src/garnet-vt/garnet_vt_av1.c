@@ -40,22 +40,32 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
                 parameters->decoderModel = true;
                 delayBits = av1_read(&reader, 5) + 1;
                 av1_read(&reader, 32);
-                av1_read(&reader, 10);
+                parameters->bufferRemovalTimeLengthMinus1 = (uint8_t)av1_read(&reader, 5);
+                parameters->framePresentationTimeLengthMinus1 = (uint8_t)av1_read(&reader, 5);
             }
         }
         seq->flags.initial_display_delay_present_flag = av1_read(&reader, 1);
-        if (av1_read(&reader, 5) || av1_read(&reader, 12)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        const unsigned opCount = av1_read(&reader, 5) + 1u;
+        parameters->operatingPointsCntMinus1 = (uint8_t)(opCount - 1u);
+        for (unsigned op = 0; op < opCount; ++op) {
+            parameters->operatingPointIdc[op] = (uint16_t)av1_read(&reader, 12);
+            const unsigned level = av1_read(&reader, 5);
+            const unsigned tier = level > 7 ? av1_read(&reader, 1) : 0;
+            if (op == 0 && ((level > 23 && level != 31) || level != (config[1] & 31u) || tier != config[2] >> 7))
+                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (delayBits && av1_read(&reader, 1)) {
+                parameters->opDecoderModelMask |= 1u << op;
+                av1_read(&reader, delayBits);
+                av1_read(&reader, delayBits);
+                av1_read(&reader, 1);
+            }
+            if (seq->flags.initial_display_delay_present_flag && av1_read(&reader, 1)) av1_read(&reader, 4);
+        }
+    } else {
+        const unsigned level = av1_read(&reader, 5);
+        if ((level > 23 && level != 31) || level != (config[1] & 31u) || (config[2] >> 7))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
-    const unsigned level = av1_read(&reader, 5);
-    const unsigned tier = !reduced && level > 7 ? av1_read(&reader, 1) : 0;
-    if ((level > 23 && level != 31) || level != (config[1] & 31u) || tier != config[2] >> 7)
-        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    if (delayBits && av1_read(&reader, 1)) {
-        av1_read(&reader, delayBits);
-        av1_read(&reader, delayBits);
-        av1_read(&reader, 1);
-    }
-    if (seq->flags.initial_display_delay_present_flag && av1_read(&reader, 1)) av1_read(&reader, 4);
     seq->frame_width_bits_minus_1 = av1_read(&reader, 4);
     seq->frame_height_bits_minus_1 = av1_read(&reader, 4);
     seq->max_frame_width_minus_1 = av1_read(&reader, seq->frame_width_bits_minus_1 + 1);
@@ -126,8 +136,12 @@ VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const
     bool haveSequence = false;
     while (cursor < bytes) {
         const unsigned header = configuration[cursor++];
-        if ((header & 0x87u) != 2u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        if ((header & 0x81u) || !(header & 0x02u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         const unsigned type = (header >> 3) & 15u;
+        if (header & 0x04u) {
+            if (cursor == bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            ++cursor;
+        }
         uint64_t payload = 0;
         for (unsigned shift = 0;; shift += 7) {
             if (cursor == bytes || shift == 56) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;

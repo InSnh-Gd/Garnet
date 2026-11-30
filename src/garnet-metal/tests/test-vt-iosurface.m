@@ -4,7 +4,7 @@
 
 #include "../../garnet-vt/garnet_vt_iosurface.c"
 
-static bool test_surface(OSType fourcc, VkFormat format, uint32_t pitch, bool direct) {
+static bool test_surface(OSType fourcc, VkFormat format, uint32_t pitch) {
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
         (__bridge NSString *)kIOSurfaceWidth: @64,
         (__bridge NSString *)kIOSurfaceHeight: @16,
@@ -20,15 +20,13 @@ static bool test_surface(OSType fourcc, VkFormat format, uint32_t pitch, bool di
         CFRelease(surface);
         return !valid && !described.base;
     }
-    const VkSubresourceLayout layout[2] = {{ .rowPitch = pitch, .size = (uint64_t)pitch * 16 }};
+    uint64_t importBytes = 0;
+    VkBufferImageCopy copies[2] = {0};
+    uint32_t copyCount = 0;
     valid = valid && described.layout.format == format && described.layout.pitch[0] == pitch &&
             described.id == IOSurfaceGetID(surface) &&
-            garnet_vt_direct_layout(&described.layout, layout, 4096) == direct;
-    if (valid && !direct) {
-        struct garnet_vt_transfer transfer;
-        valid = garnet_vt_transfer_rows(&described.layout, 4096, 0, 0, &transfer) &&
-                transfer.copy.bufferRowLength == pitch / 4 && transfer.copy.imageExtent.height == 16;
-    }
+            garnet_vt_whole_surface_copies(&described.layout, 4096, &importBytes, copies, &copyCount) &&
+            copyCount == 1 && copies[0].bufferRowLength == pitch / 4 && copies[0].imageExtent.height == 16;
     CFRelease(surface);
     return valid;
 }
@@ -54,9 +52,9 @@ static bool test_pixel_buffer(OSType fourcc, VkFormat format, uint32_t sampleByt
 
 int main(void) {
     @autoreleasepool {
-        if (!test_surface(kCVPixelFormatType_32BGRA, VK_FORMAT_B8G8R8A8_UNORM, 256, true) ||
-            !test_surface(kCVPixelFormatType_ARGB2101010LEPacked, VK_FORMAT_A2R10G10B10_UNORM_PACK32, 320, false) ||
-            !test_surface(kCVPixelFormatType_422YpCbCr10, VK_FORMAT_UNDEFINED, 256, false) ||
+        if (!test_surface(kCVPixelFormatType_32BGRA, VK_FORMAT_B8G8R8A8_UNORM, 256) ||
+            !test_surface(kCVPixelFormatType_ARGB2101010LEPacked, VK_FORMAT_A2R10G10B10_UNORM_PACK32, 320) ||
+            !test_surface(kCVPixelFormatType_422YpCbCr10, VK_FORMAT_UNDEFINED, 256) ||
             !test_pixel_buffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1) ||
             !test_pixel_buffer(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,

@@ -1,41 +1,56 @@
 #include "garnet_vt_import.h"
 
+#include <string.h>
+
 #define VulkanProc(context, name) ((PFN_##name)(context)->proc((context)->device, #name))
 
-VkDeviceMemory garnet_vt_cache_acquire(struct garnet_vt_import_device *device, struct garnet_vt_import_key key, uint32_t types) {
-    for (size_t index = 0; index < sizeof device->entries / sizeof device->entries[0]; ++index) {
+static struct garnet_vt_import_entry *cache_find(struct garnet_vt_import_device *device,
+                                                 struct garnet_vt_import_key key,
+                                                 VkBufferUsageFlags usage, uint32_t types) {
+    for (size_t index = 0; index < GARNET_VT_IMPORT_SLOTS; ++index) {
         struct garnet_vt_import_entry *entry = &device->entries[index];
-        if (entry->memory && entry->key.id == key.id && entry->key.base == key.base && entry->key.bytes == key.bytes &&
+        if (entry->memory && entry->key.id == key.id && entry->key.base == key.base &&
+            entry->key.bytes == key.bytes && (!usage || (entry->usage & usage) == usage) &&
             (types & (1u << entry->type))) {
             ++entry->refs;
             entry->age = ++device->age;
-            return entry->memory;
+            return entry;
         }
     }
-    return VK_NULL_HANDLE;
+    return NULL;
+}
+
+VkDeviceMemory garnet_vt_cache_acquire(struct garnet_vt_import_device *device, struct garnet_vt_import_key key, uint32_t types) {
+    struct garnet_vt_import_entry *entry = cache_find(device, key, 0, types);
+    return entry ? entry->memory : VK_NULL_HANDLE;
 }
 
 struct garnet_vt_import_entry *garnet_vt_cache_reserve(struct garnet_vt_import_device *device, uint64_t bytes,
-                                                    struct garnet_vt_import_entry *evicted) {
-    const uint64_t budget = 128ull << 20;
+                                                       struct garnet_vt_import_entry *evicted) {
+    const uint64_t budget = GARNET_VT_IMPORT_BUDGET;
     uint64_t live = 0;
     struct garnet_vt_import_entry *empty = NULL, *victim = NULL;
     *evicted = (struct garnet_vt_import_entry){0};
-    for (size_t index = 0; index < sizeof device->entries / sizeof device->entries[0]; ++index) {
+    if (!bytes || bytes > budget) return NULL;
+    for (size_t index = 0; index < GARNET_VT_IMPORT_SLOTS; ++index) {
         struct garnet_vt_import_entry *entry = &device->entries[index];
-        if (!entry->memory) { empty = entry; continue; }
+        if (!entry->memory) {
+            if (!empty) empty = entry;
+            continue;
+        }
         live += entry->key.bytes;
         if (!entry->refs && (!victim || entry->age < victim->age)) victim = entry;
     }
-    if (empty && bytes <= budget - live) return empty;
+    if (empty && live <= budget && bytes <= budget - live) return empty;
     if (!victim) return NULL;
     *evicted = *victim;
     *victim = (struct garnet_vt_import_entry){0};
-    return bytes <= budget - (live - evicted->key.bytes) ? victim : NULL;
+    const uint64_t after = live >= evicted->key.bytes ? live - evicted->key.bytes : 0;
+    return after <= budget && bytes <= budget - after ? victim : NULL;
 }
 
 void garnet_vt_cache_unref(struct garnet_vt_import_device *device, VkDeviceMemory memory) {
-    for (size_t index = 0; index < sizeof device->entries / sizeof device->entries[0]; ++index) {
+    for (size_t index = 0; index < GARNET_VT_IMPORT_SLOTS; ++index) {
         struct garnet_vt_import_entry *entry = &device->entries[index];
         if (entry->memory == memory && entry->refs) {
             --entry->refs;
@@ -45,21 +60,66 @@ void garnet_vt_cache_unref(struct garnet_vt_import_device *device, VkDeviceMemor
     }
 }
 
-static void evict(struct garnet_vt_import_device *device, const struct garnet_vt_import_entry *entry) {
-    VulkanProc(device, vkFreeMemory)(device->device, entry->memory, NULL);
-    device->release(entry->owner);
+static void destroy_entry(struct garnet_vt_import_device *device, const struct garnet_vt_import_entry *entry) {
+    if (entry->buffer) {
+        PFN_vkDestroyBuffer destroyBuffer = VulkanProc(device, vkDestroyBuffer);
+        if (destroyBuffer) destroyBuffer(device->device, entry->buffer, NULL);
+    }
+    if (entry->memory) {
+        PFN_vkFreeMemory freeMemory = VulkanProc(device, vkFreeMemory);
+        if (freeMemory) freeMemory(device->device, entry->memory, NULL);
+    }
+    if (entry->owner && device->release) device->release(entry->owner);
+}
+
+static void destroy_evicted_list(struct garnet_vt_import_device *device,
+                                 struct garnet_vt_import_entry *entries, uint32_t *count) {
+    const uint32_t n = *count;
+    *count = 0;
+    for (uint32_t index = 0; index < n; ++index) {
+        destroy_entry(device, &entries[index]);
+        entries[index] = (struct garnet_vt_import_entry){0};
+    }
+}
+
+static void destroy_staging(struct garnet_vt_import_device *device, struct garnet_vt_staging *staging) {
+    if (staging->mapping && staging->memory) {
+        PFN_vkUnmapMemory unmap = VulkanProc(device, vkUnmapMemory);
+        if (unmap) unmap(device->device, staging->memory);
+    }
+    if (staging->buffer) {
+        PFN_vkDestroyBuffer destroyBuffer = VulkanProc(device, vkDestroyBuffer);
+        if (destroyBuffer) destroyBuffer(device->device, staging->buffer, NULL);
+    }
+    if (staging->memory) {
+        PFN_vkFreeMemory freeMemory = VulkanProc(device, vkFreeMemory);
+        if (freeMemory) freeMemory(device->device, staging->memory, NULL);
+    }
+    *staging = (struct garnet_vt_staging){0};
 }
 
 bool garnet_vt_import_purge(struct garnet_vt_import_device *device) {
+    struct garnet_vt_import_entry doomed[GARNET_VT_IMPORT_SLOTS];
+    uint32_t doomedCount = 0;
+    struct garnet_vt_staging staging = {0};
     pthread_mutex_lock(&device->lock);
     bool allIdle = true;
-    for (size_t index = 0; index < sizeof device->entries / sizeof device->entries[0]; ++index) {
+    for (size_t index = 0; index < GARNET_VT_IMPORT_SLOTS; ++index) {
         struct garnet_vt_import_entry *entry = &device->entries[index];
-        if (entry->refs) { allIdle = false; continue; }
-        if (entry->memory) evict(device, entry);
+        if (entry->refs) {
+            allIdle = false;
+            continue;
+        }
+        if (entry->memory || entry->buffer) doomed[doomedCount++] = *entry;
         *entry = (struct garnet_vt_import_entry){0};
     }
+    if (allIdle && (device->staging.buffer || device->staging.memory)) {
+        staging = device->staging;
+        device->staging = (struct garnet_vt_staging){0};
+    }
     pthread_mutex_unlock(&device->lock);
+    destroy_evicted_list(device, doomed, &doomedCount);
+    if (staging.buffer || staging.memory) destroy_staging(device, &staging);
     return allIdle;
 }
 
@@ -68,116 +128,338 @@ static bool valid_host_range(const struct garnet_vt_import_device *device, uintp
            garnet_vt_import_size(bytes, device->alignment) == bytes && bytes && base <= UINTPTR_MAX - bytes;
 }
 
-static VkResult import_memory(struct garnet_vt_import_device *device, struct garnet_vt_import_key key, const void *owner,
-                              uint32_t allowedTypes, VkDeviceMemory *memory) {
+/* Host imports cache both VkBuffer and VkDeviceMemory as one whole-surface entry.
+ * Vulkan allocations and evictions stay outside device->lock; victims ride along on
+ * batch->evicted and are destroyed outside the lock at retirement. */
+static VkResult import_whole_surface(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
+                                     uint64_t alignedBytes, VkBufferUsageFlags usage,
+                                     struct garnet_vt_transfer_batch *batch) {
+    if (!surface->owner || !surface->id || !device->retain || !device->release ||
+        !valid_host_range(device, surface->base, alignedBytes))
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+    PFN_vkCreateBuffer createBuffer = VulkanProc(device, vkCreateBuffer);
+    PFN_vkGetBufferMemoryRequirements2 getRequirements = VulkanProc(device, vkGetBufferMemoryRequirements2);
+    PFN_vkBindBufferMemory bindBuffer = VulkanProc(device, vkBindBufferMemory);
+    PFN_vkDestroyBuffer destroyBuffer = VulkanProc(device, vkDestroyBuffer);
     PFN_vkGetMemoryHostPointerPropertiesEXT getProperties = VulkanProc(device, vkGetMemoryHostPointerPropertiesEXT);
     PFN_vkAllocateMemory allocate = VulkanProc(device, vkAllocateMemory);
-    if (!getProperties || !allocate || !VulkanProc(device, vkFreeMemory)) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    if (!owner || !key.id || !device->retain || !device->release) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    PFN_vkFreeMemory freeMemory = VulkanProc(device, vkFreeMemory);
+    if (!createBuffer || !getRequirements || !bindBuffer || !destroyBuffer ||
+        !getProperties || !allocate || !freeMemory)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+
+    const struct garnet_vt_import_key key = { .id = surface->id, .base = surface->base, .bytes = alignedBytes };
 
     pthread_mutex_lock(&device->lock);
-    *memory = garnet_vt_cache_acquire(device, key, allowedTypes);
-    if (*memory) { pthread_mutex_unlock(&device->lock); return VK_SUCCESS; }
-
-    struct garnet_vt_import_entry *slot = NULL, evicted;
-    do {
-        slot = garnet_vt_cache_reserve(device, key.bytes, &evicted);
-        if (evicted.memory) evict(device, &evicted);
-    } while (!slot && evicted.memory);
-    if (!slot) { pthread_mutex_unlock(&device->lock); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
-
-    const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkMemoryHostPointerPropertiesEXT properties = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
-    VkResult result = getProperties(device->device, handle, (const void *)key.base, &properties);
-    const uint32_t types = allowedTypes & properties.memoryTypeBits;
-    if (result == VK_SUCCESS && !types) result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    if (result == VK_SUCCESS) {
-        const VkImportMemoryHostPointerInfoEXT import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-            .handleType = handle, .pHostPointer = (void *)key.base };
-        const VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
-            .allocationSize = key.bytes, .memoryTypeIndex = (uint32_t)__builtin_ctz(types) };
-        result = allocate(device->device, &info, NULL, memory);
-        if (result == VK_SUCCESS) {
-            device->retain(owner);
-            *slot = (struct garnet_vt_import_entry){ .key = key, .memory = *memory, .owner = owner,
-                .type = info.memoryTypeIndex, .refs = 1, .age = ++device->age };
-        }
+    struct garnet_vt_import_entry *cached = cache_find(device, key, usage, UINT32_MAX);
+    if (cached) {
+        ++device->hits;
+        batch->buffer = cached->buffer;
+        batch->memory = cached->memory;
+        pthread_mutex_unlock(&device->lock);
+        return VK_SUCCESS;
     }
+    ++device->misses;
     pthread_mutex_unlock(&device->lock);
-    return result;
-}
 
-VkResult garnet_vt_import_linear(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
-                                VkImage image, VkDeviceMemory *memory) {
-    *memory = VK_NULL_HANDLE;
-    const uint64_t bytes = garnet_vt_import_size(surface->layout.bytes, device->alignment);
-    struct garnet_vt_plane planes[2];
-    const uint32_t count = garnet_vt_planes(&surface->layout, planes);
-    if (!count || bytes > RDNA4N_IMPORT_MAX_BO || !valid_host_range(device, surface->base, bytes))
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    PFN_vkGetImageSubresourceLayout getLayout = VulkanProc(device, vkGetImageSubresourceLayout);
-    PFN_vkGetImageMemoryRequirements2 getRequirements = VulkanProc(device, vkGetImageMemoryRequirements2);
-    PFN_vkBindImageMemory bind = VulkanProc(device, vkBindImageMemory);
-    if (!getLayout || !getRequirements || !bind) return VK_ERROR_INITIALIZATION_FAILED;
-    VkSubresourceLayout layouts[2] = {0};
-    for (uint32_t index = 0; index < count; ++index) {
-        const VkImageSubresource subresource = { .aspectMask = planes[index].aspect };
-        getLayout(device->device, image, &subresource, &layouts[index]);
-    }
-    if (!garnet_vt_direct_layout(&surface->layout, layouts, device->alignment)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-    const VkImageMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image };
-    VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
-    getRequirements(device->device, &query, &req);
-    if (dedicated.requiresDedicatedAllocation || req.memoryRequirements.size > bytes)
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-    VkDeviceMemory imported = VK_NULL_HANDLE;
-    const struct garnet_vt_import_key key = { .id = surface->id, .base = surface->base, .bytes = bytes };
-    VkResult result = import_memory(device, key, surface->owner, req.memoryRequirements.memoryTypeBits, &imported);
-    if (result != VK_SUCCESS) return result;
-    result = bind(device->device, image, imported, 0);
-    if (result != VK_SUCCESS) garnet_vt_release_memory(device, imported);
-    else *memory = imported;
-    return result;
-}
-
-static VkResult import_transfer(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
-                                const struct garnet_vt_transfer *plan, bool toSurface,
-                                struct garnet_vt_buffer_transfer *transfer) {
-    PFN_vkCreateBuffer create = VulkanProc(device, vkCreateBuffer);
-    PFN_vkGetBufferMemoryRequirements2 getRequirements = VulkanProc(device, vkGetBufferMemoryRequirements2);
-    PFN_vkBindBufferMemory bind = VulkanProc(device, vkBindBufferMemory);
-    PFN_vkDestroyBuffer destroy = VulkanProc(device, vkDestroyBuffer);
-    if (!create || !getRequirements || !bind || !destroy) return VK_ERROR_INITIALIZATION_FAILED;
-
-    const VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
-    const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
-        .size = plan->importSize, .usage = toSurface ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
+    const VkExternalMemoryBufferCreateInfo external = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    const VkBufferCreateInfo bufferInfo = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &external,
+        .size = alignedBytes,
+        .usage = usage,
+    };
     VkBuffer buffer = VK_NULL_HANDLE;
-    VkResult result = create(device->device, &info, NULL, &buffer);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = createBuffer(device->device, &bufferInfo, NULL, &buffer);
     if (result != VK_SUCCESS) return result;
-    const VkBufferMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = buffer };
+
+    const VkBufferMemoryRequirementsInfo2 query = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .buffer = buffer,
+    };
     VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
     VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
     getRequirements(device->device, &query, &req);
-    VkDeviceMemory imported = VK_NULL_HANDLE;
-    if (dedicated.requiresDedicatedAllocation || req.memoryRequirements.size > plan->importSize) {
+
+    uint32_t memoryType = 0;
+    if (dedicated.requiresDedicatedAllocation || req.memoryRequirements.size > alignedBytes) {
         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     } else {
-        const struct garnet_vt_import_key key = { .id = surface->id, .base = surface->base + plan->importOffset,
-            .bytes = plan->importSize };
-        result = import_memory(device, key, surface->owner, req.memoryRequirements.memoryTypeBits, &imported);
-        if (result == VK_SUCCESS) result = bind(device->device, buffer, imported, 0);
+        const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkMemoryHostPointerPropertiesEXT properties = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+        result = getProperties(device->device, handle, (const void *)key.base, &properties);
+        const uint32_t types = req.memoryRequirements.memoryTypeBits & properties.memoryTypeBits;
+        if (result == VK_SUCCESS && !types) result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (result == VK_SUCCESS) {
+            memoryType = (uint32_t)__builtin_ctz(types);
+            const VkImportMemoryHostPointerInfoEXT importInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                .handleType = handle,
+                .pHostPointer = (void *)key.base,
+            };
+            const VkMemoryAllocateInfo allocInfo = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &importInfo,
+                .allocationSize = alignedBytes,
+                .memoryTypeIndex = memoryType,
+            };
+            result = allocate(device->device, &allocInfo, NULL, &memory);
+            if (result == VK_SUCCESS) result = bindBuffer(device->device, buffer, memory, 0);
+        }
     }
     if (result != VK_SUCCESS) {
-        destroy(device->device, buffer, NULL);
-        if (imported) garnet_vt_release_memory(device, imported);
+        destroyBuffer(device->device, buffer, NULL);
+        if (memory) freeMemory(device->device, memory, NULL);
         return result;
     }
-    *transfer = (struct garnet_vt_buffer_transfer){ .buffer = buffer, .memory = imported, .copy = plan->copy };
+
+    device->retain(surface->owner);
+
+    struct garnet_vt_import_entry duplicate = {0};
+    struct garnet_vt_import_entry overflow[GARNET_VT_IMPORT_SLOTS];
+    uint32_t overflowCount = 0;
+
+    pthread_mutex_lock(&device->lock);
+    cached = cache_find(device, key, usage, UINT32_MAX);
+    if (cached) {
+        batch->buffer = cached->buffer;
+        batch->memory = cached->memory;
+        duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
+        pthread_mutex_unlock(&device->lock);
+        destroy_entry(device, &duplicate);
+        return VK_SUCCESS;
+    }
+
+    struct garnet_vt_import_entry *slot = NULL, victim;
+    do {
+        slot = garnet_vt_cache_reserve(device, alignedBytes, &victim);
+        if (victim.memory || victim.buffer) {
+            ++device->evictions;
+            if (batch->evictedCount < GARNET_VT_IMPORT_SLOTS)
+                batch->evicted[batch->evictedCount++] = victim;
+            else if (overflowCount < GARNET_VT_IMPORT_SLOTS)
+                overflow[overflowCount++] = victim;
+        }
+    } while (!slot && (victim.memory || victim.buffer));
+
+    if (!slot) {
+        pthread_mutex_unlock(&device->lock);
+        duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
+        destroy_entry(device, &duplicate);
+        destroy_evicted_list(device, batch->evicted, &batch->evictedCount);
+        destroy_evicted_list(device, overflow, &overflowCount);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    *slot = (struct garnet_vt_import_entry){
+        .key = key,
+        .buffer = buffer,
+        .memory = memory,
+        .usage = usage,
+        .owner = surface->owner,
+        .type = memoryType,
+        .refs = 1,
+        .age = ++device->age,
+    };
+    batch->buffer = buffer;
+    batch->memory = memory;
+    pthread_mutex_unlock(&device->lock);
+    destroy_evicted_list(device, overflow, &overflowCount);
+    return VK_SUCCESS;
+}
+
+static int find_staging_memory_type(const VkPhysicalDeviceMemoryProperties *types, uint32_t mask, bool *coherentOut) {
+    static const VkMemoryPropertyFlags preferences[] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    };
+    for (size_t pass = 0; pass < sizeof(preferences) / sizeof(preferences[0]); ++pass) {
+        const VkMemoryPropertyFlags want = preferences[pass];
+        for (uint32_t index = 0; index < types->memoryTypeCount; ++index) {
+            if ((mask & (1u << index)) && (types->memoryTypes[index].propertyFlags & want) == want) {
+                *coherentOut = (types->memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                return (int)index;
+            }
+        }
+    }
+    return -1;
+}
+
+static VkResult ensure_staging(struct garnet_vt_import_device *device, VkDeviceSize needBytes) {
+    if (device->staging.buffer && device->staging.mapping && device->staging.bytes >= needBytes)
+        return VK_SUCCESS;
+    if (!device->instance || !device->physicalDevice || !device->instanceProc)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    PFN_vkCreateBuffer createBuffer = VulkanProc(device, vkCreateBuffer);
+    PFN_vkGetBufferMemoryRequirements2 getRequirements = VulkanProc(device, vkGetBufferMemoryRequirements2);
+    PFN_vkAllocateMemory allocate = VulkanProc(device, vkAllocateMemory);
+    PFN_vkBindBufferMemory bindBuffer = VulkanProc(device, vkBindBufferMemory);
+    PFN_vkMapMemory mapMemory = VulkanProc(device, vkMapMemory);
+    PFN_vkGetPhysicalDeviceMemoryProperties getTypes = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        device->instanceProc(device->instance, "vkGetPhysicalDeviceMemoryProperties");
+    if (!createBuffer || !getRequirements || !allocate || !bindBuffer || !mapMemory || !getTypes ||
+        !VulkanProc(device, vkDestroyBuffer) || !VulkanProc(device, vkFreeMemory) || !VulkanProc(device, vkUnmapMemory))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    struct garnet_vt_staging next = {0};
+    const VkBufferCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = needBytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VkResult result = createBuffer(device->device, &info, NULL, &next.buffer);
+    if (result != VK_SUCCESS) return result;
+
+    const VkBufferMemoryRequirementsInfo2 query = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .buffer = next.buffer,
+    };
+    VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
+    getRequirements(device->device, &query, &req);
+
+    VkPhysicalDeviceMemoryProperties types = {0};
+    getTypes(device->physicalDevice, &types);
+    const int memType = find_staging_memory_type(&types, req.memoryRequirements.memoryTypeBits, &next.coherent);
+    if (memType < 0 || req.memoryRequirements.size < needBytes) {
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } else {
+        const VkMemoryDedicatedAllocateInfo dedicatedAlloc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .buffer = next.buffer,
+        };
+        const VkMemoryAllocateInfo allocInfo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = dedicated.requiresDedicatedAllocation ? &dedicatedAlloc : NULL,
+            .allocationSize = req.memoryRequirements.size,
+            .memoryTypeIndex = (uint32_t)memType,
+        };
+        result = allocate(device->device, &allocInfo, NULL, &next.memory);
+        if (result == VK_SUCCESS) result = bindBuffer(device->device, next.buffer, next.memory, 0);
+        if (result == VK_SUCCESS) result = mapMemory(device->device, next.memory, 0, VK_WHOLE_SIZE, 0, &next.mapping);
+    }
+    if (result != VK_SUCCESS) {
+        destroy_staging(device, &next);
+        return result;
+    }
+    next.bytes = needBytes;
+
+    struct garnet_vt_staging old = device->staging;
+    device->staging = next;
+    if (old.buffer || old.memory) destroy_staging(device, &old);
+    return VK_SUCCESS;
+}
+
+static void copy_planes_cpu(const struct garnet_vt_layout *layout, uint8_t *surfaceBase,
+                            uint8_t *stagingBase, const uint64_t stagingOffsets[2],
+                            const uint32_t stagingPitches[2], bool toSurface) {
+    struct garnet_vt_plane planes[2];
+    const uint32_t count = garnet_vt_planes(layout, planes);
+    for (uint32_t index = 0; index < count; ++index) {
+        uint8_t *surf = surfaceBase + layout->offset[index];
+        uint8_t *stage = stagingBase + stagingOffsets[index];
+        const size_t rowBytes = (size_t)planes[index].rowBytes;
+        const size_t surfPitch = layout->pitch[index];
+        const size_t stagePitch = stagingPitches[index];
+        if (surfPitch == stagePitch && surfPitch == rowBytes) {
+            const size_t total = rowBytes * planes[index].height;
+            if (toSurface) memcpy(surf, stage, total);
+            else memcpy(stage, surf, total);
+            continue;
+        }
+        for (uint32_t row = 0; row < planes[index].height; ++row) {
+            if (toSurface) memcpy(surf + (size_t)row * surfPitch, stage + (size_t)row * stagePitch, rowBytes);
+            else memcpy(stage + (size_t)row * stagePitch, surf + (size_t)row * surfPitch, rowBytes);
+        }
+    }
+}
+
+static VkResult record_staging_transfer(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
+                                        VkCommandBuffer commands, VkImage image, VkImageLayout layout, bool toSurface,
+                                        struct garnet_vt_transfer_batch *batch) {
+    if (!surface->owner || !device->lockSurface || !device->unlockSurface ||
+        (toSurface && (!device->retain || !device->release)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    uint64_t stagingBytes = 0;
+    uint64_t offsets[2] = {0};
+    uint32_t pitches[2] = {0};
+    VkBufferImageCopy copies[2] = {0};
+    uint32_t copyCount = 0;
+    if (!garnet_vt_staging_copies(&surface->layout, &stagingBytes, offsets, pitches, copies, &copyCount))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    const VkResult ensured = ensure_staging(device, stagingBytes);
+    if (ensured != VK_SUCCESS) return ensured;
+
+    if (!toSurface) {
+        void *base = device->lockSurface(surface->owner, true);
+        if (!base) return VK_ERROR_MEMORY_MAP_FAILED;
+        copy_planes_cpu(&surface->layout, (uint8_t *)base, (uint8_t *)device->staging.mapping, offsets, pitches, false);
+        device->unlockSurface(surface->owner, true);
+        if (!device->staging.coherent) {
+            PFN_vkFlushMappedMemoryRanges flush = VulkanProc(device, vkFlushMappedMemoryRanges);
+            if (!flush) return VK_ERROR_FEATURE_NOT_PRESENT;
+            const VkMappedMemoryRange range = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .memory = device->staging.memory,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            };
+            const VkResult flushed = flush(device->device, 1, &range);
+            if (flushed != VK_SUCCESS) return flushed;
+        }
+        PFN_vkCmdCopyBufferToImage upload = VulkanProc(device, vkCmdCopyBufferToImage);
+        upload(commands, device->staging.buffer, image, layout, copyCount, copies);
+    } else {
+        device->retain(surface->owner);
+        PFN_vkCmdCopyImageToBuffer download = VulkanProc(device, vkCmdCopyImageToBuffer);
+        download(commands, image, layout, device->staging.buffer, copyCount, copies);
+        PFN_vkCmdPipelineBarrier2 barrier = VulkanProc(device, vkCmdPipelineBarrier2);
+        if (barrier) {
+            const VkBufferMemoryBarrier2 hostRead = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = device->staging.buffer,
+                .offset = 0,
+                .size = stagingBytes,
+            };
+            const VkDependencyInfo dependency = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .bufferMemoryBarrierCount = 1,
+                .pBufferMemoryBarriers = &hostRead,
+            };
+            barrier(commands, &dependency);
+        }
+        batch->stagingRetained = true;
+        batch->stagingSurface = *surface;
+        batch->stagingOffsets[0] = offsets[0];
+        batch->stagingOffsets[1] = offsets[1];
+        batch->stagingPitches[0] = pitches[0];
+        batch->stagingPitches[1] = pitches[1];
+    }
+
+    batch->buffer = device->staging.buffer;
+    batch->memory = VK_NULL_HANDLE;
+    batch->copies[0] = copies[0];
+    batch->copies[1] = copies[1];
+    batch->count = copyCount;
+    batch->commands = commands;
+    batch->usesStaging = true;
+    ++device->stagingFallbacks;
     return VK_SUCCESS;
 }
 
@@ -187,19 +469,51 @@ void garnet_vt_release_memory(struct garnet_vt_import_device *device, VkDeviceMe
     pthread_mutex_unlock(&device->lock);
 }
 
-static void release_transfers(struct garnet_vt_import_device *device, struct garnet_vt_transfer_batch *batch) {
-    PFN_vkDestroyBuffer destroy = VulkanProc(device, vkDestroyBuffer);
-    while (batch->count) {
-        struct garnet_vt_buffer_transfer *transfer = &batch->transfers[--batch->count];
-        destroy(device->device, transfer->buffer, NULL);
-        garnet_vt_release_memory(device, transfer->memory);
+static VkResult finish_transfers(struct garnet_vt_import_device *device, struct garnet_vt_transfer_batch *batch,
+                                 bool toSurface, bool completed) {
+    VkResult copyStatus = VK_SUCCESS;
+    if (batch->usesStaging) {
+        if (batch->stagingRetained) {
+            if (completed && toSurface) {
+                if (!device->staging.coherent) {
+                    PFN_vkInvalidateMappedMemoryRanges invalidate = VulkanProc(device, vkInvalidateMappedMemoryRanges);
+                    if (invalidate) {
+                        const VkMappedMemoryRange range = {
+                            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                            .memory = device->staging.memory,
+                            .offset = 0,
+                            .size = VK_WHOLE_SIZE,
+                        };
+                        copyStatus = invalidate(device->device, 1, &range);
+                    }
+                }
+                if (copyStatus == VK_SUCCESS) {
+                    void *base = device->lockSurface ? device->lockSurface(batch->stagingSurface.owner, false) : NULL;
+                    if (!base) {
+                        copyStatus = VK_ERROR_MEMORY_MAP_FAILED;
+                    } else {
+                        copy_planes_cpu(&batch->stagingSurface.layout, (uint8_t *)base,
+                                        (uint8_t *)device->staging.mapping, batch->stagingOffsets,
+                                        batch->stagingPitches, true);
+                        device->unlockSurface(batch->stagingSurface.owner, false);
+                    }
+                }
+            }
+            if (device->release) device->release(batch->stagingSurface.owner);
+            batch->stagingRetained = false;
+        }
+    } else if (batch->memory) {
+        garnet_vt_release_memory(device, batch->memory);
     }
-    batch->commands = VK_NULL_HANDLE;
+
+    destroy_evicted_list(device, batch->evicted, &batch->evictedCount);
+    *batch = (struct garnet_vt_transfer_batch){0};
+    return copyStatus;
 }
 
 VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
-                                  VkCommandBuffer commands, VkImage image, VkImageLayout layout, bool toSurface,
-                                  struct garnet_vt_transfer_batch *batch) {
+                                   VkCommandBuffer commands, VkImage image, VkImageLayout layout, bool toSurface,
+                                   struct garnet_vt_transfer_batch *batch) {
     if (batch->count || !commands || !image) return VK_ERROR_INITIALIZATION_FAILED;
     const VkImageLayout transferLayout = toSurface ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if (layout != transferLayout && layout != VK_IMAGE_LAYOUT_GENERAL) return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -207,60 +521,71 @@ VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const
     PFN_vkCmdCopyBufferToImage upload = toSurface ? NULL : VulkanProc(device, vkCmdCopyBufferToImage);
     if (!download && !upload) return VK_ERROR_INITIALIZATION_FAILED;
 
-    const uint64_t bytes = garnet_vt_import_size(surface->layout.bytes, device->alignment);
     struct garnet_vt_plane planes[2];
-    const uint32_t count = garnet_vt_planes(&surface->layout, planes);
-    if (!count || !valid_host_range(device, surface->base, bytes)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    for (uint32_t plane = 0; plane < count; ++plane) {
-        for (uint32_t row = 0; row < planes[plane].height;) {
-            struct garnet_vt_transfer plan;
-            VkResult result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-            if (batch->count == sizeof(batch->transfers) / sizeof(batch->transfers[0])) {
-                result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            } else if (garnet_vt_transfer_rows(&surface->layout, device->alignment, plane, row, &plan)) {
-                result = import_transfer(device, surface, &plan, toSurface, &batch->transfers[batch->count]);
-            }
-            if (result != VK_SUCCESS) {
-                release_transfers(device, batch);
-                return result;
-            }
-            ++batch->count;
-            row += plan.copy.imageExtent.height;
+    if (!garnet_vt_planes(&surface->layout, planes)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    uint64_t importBytes = 0;
+    VkBufferImageCopy copies[2] = {0};
+    uint32_t copyCount = 0;
+    const VkBufferUsageFlags usage = toSurface ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkResult importResult = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    if (garnet_vt_whole_surface_copies(&surface->layout, device->alignment, &importBytes, copies, &copyCount)) {
+        importResult = import_whole_surface(device, surface, importBytes, usage, batch);
+        if (importResult == VK_SUCCESS) {
+            if (download) download(commands, image, layout, batch->buffer, copyCount, copies);
+            else upload(commands, batch->buffer, image, layout, copyCount, copies);
+            batch->copies[0] = copies[0];
+            batch->copies[1] = copies[1];
+            batch->count = copyCount;
+            batch->commands = commands;
+            return VK_SUCCESS;
         }
     }
 
-    for (uint32_t index = 0; index < batch->count; ++index) {
-        const struct garnet_vt_buffer_transfer *transfer = &batch->transfers[index];
-        if (download) download(commands, image, layout, transfer->buffer, 1, &transfer->copy);
-        else upload(commands, transfer->buffer, image, layout, 1, &transfer->copy);
-    }
-    batch->commands = commands;
-    return VK_SUCCESS;
+    const VkResult staged = record_staging_transfer(device, surface, commands, image, layout, toSurface, batch);
+    if (staged == VK_SUCCESS) return VK_SUCCESS;
+    return importResult != VK_SUCCESS ? importResult : staged;
 }
 
 VkResult garnet_vt_submit_frame(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
                                 VkCommandBuffer videoCommands, VkSemaphore timeline, uint64_t firstSignal) {
-    const bool transfer = frame->transfers.count != 0;
-    if (!frame->image || frame->timeline || !device->submit || !device->videoQueue || !videoCommands || !timeline ||
-        !firstSignal || (transfer && (!device->graphicsQueue || !frame->transfers.commands || firstSignal == UINT64_MAX)))
+    const bool hasVideo = videoCommands != VK_NULL_HANDLE;
+    const bool hasTransfer = frame->transfers.count != 0;
+    if ((!hasVideo && !hasTransfer) || frame->timeline || !device->submit || !timeline || !firstSignal ||
+        (hasVideo && !device->videoQueue) ||
+        (hasTransfer && (!device->graphicsQueue || !frame->transfers.commands)) ||
+        (hasVideo && hasTransfer && firstSignal == UINT64_MAX))
         return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t steps = transfer ? 2 : 1;
+    const uint32_t steps = (hasVideo ? 1u : 0u) + (hasTransfer ? 1u : 0u);
     for (uint32_t step = 0; step < steps; ++step) {
-        const bool copy = transfer && (frame->toSurface ? step == 1 : step == 0);
+        const bool copy = steps == 1 ? hasTransfer : (frame->toSurface ? step == 1 : step == 0);
         const VkQueue queue = copy ? device->graphicsQueue : device->videoQueue;
         const VkCommandBuffer commands = copy ? frame->transfers.commands : videoCommands;
         const VkPipelineStageFlags waitStage = copy ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         const uint64_t signalValue = firstSignal + step;
-        const VkTimelineSemaphoreSubmitInfo signal = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            .waitSemaphoreValueCount = step, .pWaitSemaphoreValues = &firstSignal,
-            .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &signalValue };
-        const VkSubmitInfo request = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &signal,
-            .waitSemaphoreCount = step, .pWaitSemaphores = &timeline, .pWaitDstStageMask = &waitStage,
-            .commandBufferCount = 1, .pCommandBuffers = &commands, .signalSemaphoreCount = 1, .pSignalSemaphores = &timeline };
+        const VkTimelineSemaphoreSubmitInfo signal = {
+            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .waitSemaphoreValueCount = step,
+            .pWaitSemaphoreValues = &firstSignal,
+            .signalSemaphoreValueCount = 1,
+            .pSignalSemaphoreValues = &signalValue,
+        };
+        const VkSubmitInfo request = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &signal,
+            .waitSemaphoreCount = step,
+            .pWaitSemaphores = &timeline,
+            .pWaitDstStageMask = &waitStage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &commands,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &timeline,
+        };
         const VkResult result = device->submit(queue, 1, &request, VK_NULL_HANDLE);
         if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
             frame->timeline = timeline;
             frame->value = signalValue;
+            if (copy && result == VK_SUCCESS) frame->transferSubmitted = true;
         }
         if (result != VK_SUCCESS) return result;
     }
@@ -271,33 +596,31 @@ VkResult garnet_vt_retire_frame(struct garnet_vt_import_device *device, struct g
     if (frame->timeline) {
         PFN_vkWaitSemaphores wait = VulkanProc(device, vkWaitSemaphores);
         if (!wait) return VK_ERROR_INITIALIZATION_FAILED;
-        const VkSemaphoreWaitInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1, .pSemaphores = &frame->timeline, .pValues = &frame->value };
+        const VkSemaphoreWaitInfo info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1,
+            .pSemaphores = &frame->timeline,
+            .pValues = &frame->value,
+        };
         const VkResult result = wait(device->device, &info, timeout);
         if (result != VK_SUCCESS) return result;
         frame->timeline = VK_NULL_HANDLE;
         frame->value = 0;
     }
-    if (frame->transfers.count) release_transfers(device, &frame->transfers);
+    const bool completed = frame->transferSubmitted;
+    frame->transferSubmitted = false;
+    if (frame->transfers.count || frame->transfers.evictedCount || frame->transfers.stagingRetained || frame->transfers.memory)
+        return finish_transfers(device, &frame->transfers, frame->toSurface, completed);
     return VK_SUCCESS;
 }
 
 VkResult garnet_vt_prepare_frame(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,
-                                 VkImage linear, VkImage packed, VkCommandBuffer commands, bool toSurface,
+                                 VkImage image, VkCommandBuffer commands, bool toSurface,
                                  struct garnet_vt_frame *frame) {
     *frame = (struct garnet_vt_frame){ .toSurface = toSurface };
-    if (linear) {
-        const VkResult direct = garnet_vt_import_linear(device, surface, linear, &frame->directMemory);
-        if (direct == VK_SUCCESS) {
-            frame->image = linear;
-            return VK_SUCCESS;
-        }
-        if (!packed || (direct != VK_ERROR_FORMAT_NOT_SUPPORTED && direct != VK_ERROR_INVALID_EXTERNAL_HANDLE))
-            return direct;
-    }
-    if (!packed) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!image) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const VkImageLayout layout = toSurface ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    const VkResult transferred = garnet_vt_record_transfer(device, surface, commands, packed, layout, toSurface, &frame->transfers);
-    if (transferred == VK_SUCCESS) frame->image = packed;
+    const VkResult transferred = garnet_vt_record_transfer(device, surface, commands, image, layout, toSurface, &frame->transfers);
+    if (transferred == VK_SUCCESS) frame->image = image;
     return transferred;
 }
