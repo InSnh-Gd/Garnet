@@ -19,6 +19,18 @@ enum {
     RDNA4RTR_PROFILE_ANY_MASK = RDNA4RTR_PROFILE_TRIANGLE_MASK | RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT,
 };
 
+enum {
+    RDNA4RTR_RAYGEN_ALLOW_PROCEDURAL = 1u << 0,
+    RDNA4RTR_RAYGEN_PER_GEOM_SBT = 1u << 1,
+    RDNA4RTR_RAYGEN_ALLOW_ANY_HIT = 1u << 2,
+};
+
+enum {
+    RDNA4RTR_STAGE_INTERSECTION = 0u,
+    RDNA4RTR_STAGE_ANY_HIT = 1u,
+    RDNA4RTR_STAGE_CALLABLE = 2u,
+};
+
 /* Parse GARNET_RT_PIPELINE=0|1|auto. WindowServer is always forced OFF; "auto" stays on
  * VK_KHR_ray_query until hardware A/B benchmarks prove a win on the target GPU. */
 static inline rdna4rtr_pipeline_mode_t rdna4rtr_parse_pipeline_mode(bool window_server, const char *mode) {
@@ -95,6 +107,29 @@ static inline bool rdna4rtr_sbt_plan(const rdna4rtr_sbt_limits *limits,
     }
     *out = layout;
     return true;
+}
+
+static inline uint64_t rdna4rtr_sbt_capacity(const rdna4rtr_sbt_limits *limits,
+                                             uint32_t hit_slots, uint32_t callables) {
+    if (!limits || !limits->handle_bytes || !limits->handle_alignment || !limits->base_alignment ||
+        (limits->handle_alignment & (limits->handle_alignment - 1u)) ||
+        (limits->base_alignment & (limits->base_alignment - 1u)) ||
+        limits->base_alignment < limits->handle_alignment)
+        return 0u;
+    const uint64_t stride = ((uint64_t)limits->handle_bytes + limits->handle_alignment - 1u) &
+                            ~((uint64_t)limits->handle_alignment - 1u);
+    if (stride > limits->max_stride) return 0u;
+    const uint32_t counts[RDNA4RTR_SBT_SECTION_COUNT] = {1u, 1u, hit_slots, callables};
+    uint64_t total = 0u;
+    for (uint32_t s = 0u; s < RDNA4RTR_SBT_SECTION_COUNT; ++s) {
+        if (!counts[s]) continue;
+        if (total > UINT64_MAX - limits->base_alignment) return 0u;
+        total += limits->base_alignment;
+        const uint64_t sec_bytes = stride * (uint64_t)counts[s];
+        if (sec_bytes / stride != counts[s] || total > UINT64_MAX - sec_bytes) return 0u;
+        total += sec_bytes;
+    }
+    return total;
 }
 
 #endif

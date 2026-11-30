@@ -221,6 +221,26 @@ static inline int rdna4rt_single_hit_record(const rdna4rt_vk_instance_t *instanc
     return 1;
 }
 
+/* Compute the highest SBT hit-record slot index reachable by active TLAS instances
+ * when OpTraceRayKHR uses sbtRecordOffset=0 and sbtRecordStride=1. */
+static inline int rdna4rt_sbt_max_slot(const rdna4rt_vk_instance_t *instances, uint32_t count,
+                                       uint32_t max_blas_geoms, uint32_t *max_slot_out) {
+    if (!max_slot_out) return 0;
+    *max_slot_out = 0u;
+    if (count && !instances) return 0;
+    const uint64_t geom_extra = max_blas_geoms > 0u ? (uint64_t)(max_blas_geoms - 1u) : 0u;
+    uint32_t hi = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!instances[i].accel_struct_reference) continue;
+        const uint64_t sbt_off = (uint64_t)(instances[i].sbt_offset_and_flags & UINT32_C(0x00ffffff));
+        if (sbt_off > UINT32_MAX - geom_extra) return 0;
+        const uint32_t slot = (uint32_t)(sbt_off + geom_extra);
+        if (slot > hi) hi = slot;
+    }
+    *max_slot_out = hi;
+    return 1;
+}
+
 typedef struct {
     rdna4rt_packed_float4x3_t transform;
     uint32_t options;
@@ -1330,6 +1350,9 @@ typedef struct {
     uint32_t compacted_queried;
     uint32_t geom_ift_base;
     uint32_t triangle_trace_safe;
+    uint32_t rt_sbt_safe;
+    uint32_t rt_sbt_has_aabb;
+    uint32_t rt_sbt_max_slot;
 } rdna4rt_accel_meta_t;
 
 static inline void rdna4rt_meta_init(
@@ -1396,6 +1419,9 @@ static inline rdna4rt_err_t rdna4rt_state_apply_build(
     dst->compacted_queried = 0u;
     dst->geom_ift_base = 0u;
     dst->triangle_trace_safe = 0u;
+    dst->rt_sbt_safe = 0u;
+    dst->rt_sbt_has_aabb = 0u;
+    dst->rt_sbt_max_slot = 0u;
     return RDNA4RT_OK;
 }
 
@@ -1477,6 +1503,9 @@ static inline rdna4rt_err_t rdna4rt_state_apply_compact(
     dst->compacted_queried = 0u;
     dst->geom_ift_base = src->geom_ift_base;
     dst->triangle_trace_safe = src->triangle_trace_safe;
+    dst->rt_sbt_safe = src->rt_sbt_safe;
+    dst->rt_sbt_has_aabb = src->rt_sbt_has_aabb;
+    dst->rt_sbt_max_slot = src->rt_sbt_max_slot;
     return RDNA4RT_OK;
 }
 

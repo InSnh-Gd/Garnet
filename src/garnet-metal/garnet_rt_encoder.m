@@ -249,12 +249,25 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     (void)rdna4rt_state_apply_build_ex(&dstMeta, plan.kind, plan.metalSizes.acceleration_structure_size,
                                        plan.usage, plan.geomCount, plan.topologyHash, plan.geomIftBase);
-    if (RDNA4R.tracePipeline && plan.kind == RDNA4RT_KIND_BLAS && !plan.hasMotionGeoms) {
-        plan.triangleTraceSafe = YES;
-        for (uint32_t index = 0; index < plan.geomCount; ++index)
-            plan.triangleTraceSafe &= plan.vkGeoms[index].geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    if (RDNA4R.tracePipeline && plan.kind == RDNA4RT_KIND_BLAS &&
+        !plan.hasMotionGeoms && !plan.hasCurves && !plan.geomIftNonConsecutive && plan.geomCount > 0u) {
+        BOOL allTri = YES;
+        BOOL allStatic = YES;
+        BOOL anyAabb = NO;
+        for (uint32_t index = 0; index < plan.geomCount; ++index) {
+            const VkGeometryTypeKHR gtype = plan.vkGeoms[index].geometryType;
+            if (gtype == VK_GEOMETRY_TYPE_TRIANGLES_KHR) continue;
+            if (gtype == VK_GEOMETRY_TYPE_AABBS_KHR) { allTri = NO; anyAabb = YES; continue; }
+            allTri = NO; allStatic = NO;
+        }
+        plan.triangleTraceSafe = allTri;
+        plan.rtSbtSafe = allStatic;
+        plan.rtSbtHasAabb = allStatic && anyAabb;
     }
     dstMeta.triangle_trace_safe = plan.triangleTraceSafe;
+    dstMeta.rt_sbt_safe = plan.rtSbtSafe;
+    dstMeta.rt_sbt_has_aabb = plan.rtSbtHasAabb;
+    dstMeta.rt_sbt_max_slot = plan.rtSbtMaxSlot;
     [dstAS rdna4SetMeta:dstMeta];
     rdna4_rt_plan_free(&plan);
 }
@@ -498,8 +511,12 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     (void)rdna4rt_state_apply_refit_ex(
         &srcMeta, &dstMeta, plan.kind, reqAsSize,
         plan.geomCount, checkTopo, (uint64_t)options, plan.geomIftBase);
-    if (!rdna4rt_refit_is_prim_data_only((uint64_t)options) && plan.kind == RDNA4RT_KIND_TLAS)
+    if (!rdna4rt_refit_is_prim_data_only((uint64_t)options) && plan.kind == RDNA4RT_KIND_TLAS) {
         dstMeta.triangle_trace_safe = plan.triangleTraceSafe;
+        dstMeta.rt_sbt_safe = plan.rtSbtSafe;
+        dstMeta.rt_sbt_has_aabb = plan.rtSbtHasAabb;
+        dstMeta.rt_sbt_max_slot = plan.rtSbtMaxSlot;
+    }
     [dstAS rdna4SetMeta:dstMeta];
     rdna4_rt_plan_free(&plan);
 }

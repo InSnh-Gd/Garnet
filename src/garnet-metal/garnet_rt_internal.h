@@ -73,6 +73,9 @@
 - (rdna4rtr_ift_slot_mode_t)rdna4SlotModeAtIndex:(NSUInteger)index;
 - (RDNA4Buffer *)rdna4AttachedBufferAtIndex:(NSUInteger)index offset:(NSUInteger *)offsetOut;
 - (id)rdna4NestedVFTAtBufferIndex:(NSUInteger)index;
+- (BOOL)rdna4HasAttachedResources;
+- (BOOL)rdna4CopySbtSlotGroups:(uint32_t *)groupsOut maxSlots:(uint32_t)maxSlots
+                   maxHitGroup:(uint32_t)maxHitGroup allowEmpty:(BOOL)allowEmpty;
 - (void)rdna4RetainIntoCommandBuffer:(id)cb;
 @end
 
@@ -278,6 +281,8 @@
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range;
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex;
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)functionTables withBufferRange:(NSRange)bufferRange;
+- (BOOL)rdna4HasAttachedResources;
+- (BOOL)rdna4CopySbtSlotGroups:(uint32_t *)groupsOut maxSlots:(uint32_t)maxSlots maxHitGroup:(uint32_t)maxHitGroup;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)label;
@@ -502,7 +507,11 @@ typedef struct {
     BOOL hasCurves;
     BOOL hasMotionGeoms;
     BOOL hasMotionTlas;
+    BOOL geomIftNonConsecutive;
     BOOL triangleTraceSafe;
+    BOOL rtSbtSafe;
+    BOOL rtSbtHasAabb;
+    uint32_t rtSbtMaxSlot;
     rdna4rt_inst_convert_pc_t instPC;
     rdna4rt_xform_transpose_pc_t *xformPCs;
     uint32_t xformDispatchCount;

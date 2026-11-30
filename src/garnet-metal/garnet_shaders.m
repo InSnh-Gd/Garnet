@@ -529,44 +529,112 @@ GARNET_INTERNAL NSData *rdna4_rt_raygen_spv(NSData *spv, uint32_t flags) {
     return result;
 }
 
-GARNET_INTERNAL NSData *rdna4_triangle_trace_spv(NSData *spv) {
+__attribute__((unused)) GARNET_INTERNAL NSData *rdna4_triangle_trace_spv(NSData *spv) {
     return rdna4_rt_raygen_spv(spv, 0u);
 }
 
-GARNET_INTERNAL NSData *rdna4_rt_stage_spv(id function, uint32_t stageKind) {
+typedef struct {
+    const rdna4x_xlib *library;
+    int (*lower)(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
+    const uint8_t *bitcode;
+    size_t bitcodeLen;
+    const char *symbol;
+    uint32_t stageKind;
+    uint8_t *outBytes;
+    size_t outLen;
+} rdna4_rt_stage_work_t;
+
+static void *rdna4_rt_stage_worker(void *opaque) {
+    rdna4_rt_stage_work_t *w = (rdna4_rt_stage_work_t *)opaque;
+    char *text = NULL;
+    size_t length = 0;
+    if (rdna4x_module_to_llvm_text(w->bitcode, w->bitcodeLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
+                                   &text, &length, NULL, 0) != RDNA4X_OK)
+        return NULL;
+    uint8_t *binary = NULL;
+    size_t outLen = 0;
+    char errBuf[256] = {0};
+    int rc = w->lower((const uint8_t *)text, length, (const uint8_t *)w->symbol, strlen(w->symbol),
+                      w->stageKind, &binary, &outLen, errBuf, sizeof(errBuf));
+    free(text);
+    if (rc == 0 && binary && outLen >= 20u && !(outLen & 3u)) {
+        w->outBytes = binary;
+        w->outLen = outLen;
+    } else if (binary) {
+        w->library->freep(binary, outLen);
+    }
+    return NULL;
+}
+
+GARNET_INTERNAL BOOL rdna4_rt_stage_symbols_available(void) {
     const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
-    if (!library || !function) return nil;
+    if (!library || !library->h) return NO;
+    return dlsym(library->h, "garnetx_lower_rt_raygen") != NULL &&
+           dlsym(library->h, "garnetx_lower_rt_stage") != NULL;
+}
+
+GARNET_INTERNAL NSData *rdna4_rt_stage_spv_bytes(NSData *bitcode, NSString *name, uint32_t stageKind) {
+    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
+    if (!library || !bitcode.length || !name.length) return nil;
     typedef int (*LowerRtStage)(const uint8_t *, size_t, const uint8_t *, size_t,
                                 uint32_t, uint8_t **, size_t *, char *, size_t);
     LowerRtStage lower = (LowerRtStage)dlsym(library->h, "garnetx_lower_rt_stage");
     if (!lower) return nil;
-    NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil;
-    if (!name.length) return nil;
-    SEL bitcode = NSSelectorFromString(@"bitcodeData");
-    NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-    if (!bytes.length) return nil;
-    char *text = NULL;
-    size_t length = 0;
-    if (rdna4x_module_to_llvm_text(bytes.bytes, bytes.length, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                   &text, &length, NULL, 0) != RDNA4X_OK) return nil;
-    const char *sym = name.UTF8String;
-    uint8_t *binary = NULL;
-    size_t outLen = 0;
-    char errBuf[256] = {0};
-    int rc = lower((const uint8_t *)text, length, (const uint8_t *)sym, strlen(sym),
-                   stageKind, &binary, &outLen, errBuf, sizeof(errBuf));
-    free(text);
-    if (rc != 0 || !binary || !outLen) return nil;
-    NSData *result = [NSData dataWithBytes:binary length:outLen];
-    library->freep(binary, outLen);
+    rdna4_rt_stage_work_t work = {
+        .library = library,
+        .lower = lower,
+        .bitcode = (const uint8_t *)bitcode.bytes,
+        .bitcodeLen = bitcode.length,
+        .symbol = name.UTF8String,
+        .stageKind = stageKind,
+    };
+    if (rdna4x_run_on_worker_stack(rdna4_rt_stage_worker, &work) != 0 || !work.outBytes || !work.outLen)
+        return nil;
+    NSData *result = [NSData dataWithBytes:work.outBytes length:work.outLen];
+    library->freep(work.outBytes, work.outLen);
     return result;
 }
 
+__attribute__((unused)) GARNET_INTERNAL NSData *rdna4_rt_stage_spv(id function, uint32_t stageKind) {
+    if (!function) return nil;
+    NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil;
+    SEL bitcode = NSSelectorFromString(@"bitcodeData");
+    NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
+    return rdna4_rt_stage_spv_bytes(bytes, name, stageKind);
+}
+
+typedef struct {
+    uint32_t (*profileFn)(const uint8_t *, size_t);
+    int (*triFn)(const uint8_t *, size_t);
+    const uint8_t *bitcode;
+    size_t bitcodeLen;
+    uint32_t profile;
+} rdna4_rt_profile_work_t;
+
+static void *rdna4_rt_profile_worker(void *opaque) {
+    rdna4_rt_profile_work_t *w = (rdna4_rt_profile_work_t *)opaque;
+    char *text = NULL;
+    size_t length = 0;
+    if (rdna4x_module_to_llvm_text(w->bitcode, w->bitcodeLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
+                                   &text, &length, NULL, 0) != RDNA4X_OK)
+        return NULL;
+    if (w->profileFn) w->profile = w->profileFn((const uint8_t *)text, length);
+    else if (w->triFn) w->profile = w->triFn((const uint8_t *)text, length) == 1 ? 1u : 0u;
+    free(text);
+    return NULL;
+}
+
 GARNET_INTERNAL uint32_t rdna4_rt_pipeline_profile(id function, NSDictionary *metadata) {
-    if (rdna4_lk_for(function)) return 0u;
-    id cachedProfile = metadata[@"rt_pipeline_profile"];
-    if ([cachedProfile isKindOfClass:[NSNumber class]]) {
-        return [cachedProfile unsignedIntValue];
+    RDNA4LinkCtx *lk = rdna4_lk_for(function);
+    if (lk) {
+        if (lk->dynlibs.count || lk->deps.count > lk->visibleFns.count ||
+            (!lk->intersectionFns.count && !lk->visibleFns.count))
+            return 0u;
+    } else {
+        id cachedProfile = metadata[@"rt_pipeline_profile"];
+        if ([cachedProfile isKindOfClass:[NSNumber class]]) {
+            return [cachedProfile unsignedIntValue];
+        }
     }
     const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
     typedef uint32_t (*ProfileFn)(const uint8_t *, size_t);
@@ -574,16 +642,18 @@ GARNET_INTERNAL uint32_t rdna4_rt_pipeline_profile(id function, NSDictionary *me
     if (profileFn) {
         SEL bitcode = NSSelectorFromString(@"bitcodeData");
         NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-        char *text = NULL;
-        size_t length = 0;
-        if (bytes.length &&
-            rdna4x_module_to_llvm_text(bytes.bytes, bytes.length, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                       &text, &length, NULL, 0) == RDNA4X_OK) {
-            const uint32_t prof = profileFn((const uint8_t *)text, length);
-            free(text);
-            return prof;
+        if (bytes.length) {
+            rdna4_rt_profile_work_t work = {
+                .profileFn = profileFn,
+                .bitcode = (const uint8_t *)bytes.bytes,
+                .bitcodeLen = bytes.length,
+            };
+            if (rdna4x_run_on_worker_stack(rdna4_rt_profile_worker, &work) == 0)
+                return work.profile;
         }
+        return 0u;
     }
+    if (lk) return 0u;
     id cached = metadata[@"triangle_trace_eligible"];
     if (cached) return [cached isEqual:@YES] ? 1u : 0u;
     typedef int (*CheckTriangleTrace)(const uint8_t *, size_t);
@@ -591,16 +661,17 @@ GARNET_INTERNAL uint32_t rdna4_rt_pipeline_profile(id function, NSDictionary *me
     if (!check) return 0u;
     SEL bitcode = NSSelectorFromString(@"bitcodeData");
     NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-    char *text = NULL;
-    size_t length = 0;
-    if (rdna4x_module_to_llvm_text(bytes.bytes, bytes.length, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                   &text, &length, NULL, 0) != RDNA4X_OK) return 0u;
-    const uint32_t eligible = check((const uint8_t *)text, length) == 1 ? 1u : 0u;
-    free(text);
-    return eligible;
+    if (!bytes.length) return 0u;
+    rdna4_rt_profile_work_t work = {
+        .triFn = check,
+        .bitcode = (const uint8_t *)bytes.bytes,
+        .bitcodeLen = bytes.length,
+    };
+    if (rdna4x_run_on_worker_stack(rdna4_rt_profile_worker, &work) != 0) return 0u;
+    return work.profile;
 }
 
-GARNET_INTERNAL BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata) {
+__attribute__((unused)) GARNET_INTERNAL BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata) {
     return (rdna4_rt_pipeline_profile(function, metadata) & (1u | 2u)) != 0u;
 }
 

@@ -539,6 +539,47 @@ RDNA4_DNR(RDNA4IntersectionFunctionTable)
     return v;
 }
 
+- (BOOL)rdna4HasAttachedResources {
+    BOOL attached = NO;
+    [_lock lock];
+    for (uint32_t i = 0; i < RDNA4RTR_MAX_ATTACH_BUFFERS && !attached; i++)
+        if (_attachedBuffers[i]) attached = YES;
+    for (uint32_t i = 0; i < RDNA4RTR_MAX_NESTED_VFTS && !attached; i++)
+        if (_nestedVFTs[i]) attached = YES;
+    [_lock unlock];
+    return attached;
+}
+
+- (BOOL)rdna4CopySbtSlotGroups:(uint32_t *)groupsOut maxSlots:(uint32_t)maxSlots
+                   maxHitGroup:(uint32_t)maxHitGroup allowEmpty:(BOOL)allowEmpty {
+    if (!groupsOut) return NO;
+    BOOL ok = YES;
+    [_lock lock];
+    if (_table.slot_count == 0u || _table.slot_count > maxSlots) {
+        ok = NO;
+    } else {
+        for (uint32_t i = 0; i < _table.slot_count; i++) {
+            const rdna4rtr_ift_slot_mode_t mode = rdna4rtr_ift_get_mode(&_table, i);
+            if (mode == RDNA4RTR_IFT_SLOT_OPAQUE_TRIANGLE ||
+                (allowEmpty && mode == RDNA4RTR_IFT_SLOT_EMPTY)) {
+                groupsOut[i] = 0u;
+            } else if (mode == RDNA4RTR_IFT_SLOT_FUNCTION) {
+                const uint32_t hid = rdna4rtr_ift_get_handle(&_table, i);
+                if (hid == RDNA4RTR_IFT_HANDLE_NULL || hid > maxHitGroup) {
+                    ok = NO;
+                    break;
+                }
+                groupsOut[i] = hid;
+            } else {
+                ok = NO;
+                break;
+            }
+        }
+    }
+    [_lock unlock];
+    return ok;
+}
+
 - (void)rdna4RetainIntoCommandBuffer:(id)cb {
     if (!cb) return;
     rdna4_rt_cb_retain(cb, self);

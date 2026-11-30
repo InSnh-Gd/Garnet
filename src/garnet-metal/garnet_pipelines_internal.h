@@ -8,6 +8,7 @@
 #endif
 
 #include "garnet_shaders_internal.h"
+#include "garnet_rt_accel.h"
 #include "garnet_tessellation.h"
 #include "garnet_icb_abi.h"
 #include "garnet_intfmt.h"
@@ -134,6 +135,14 @@
     VkPipelineLayout _traceLayout;
     RDNA4Buffer *_traceSBT;
     VkStridedDeviceAddressRegionKHR _traceRegions[4];
+    uint32_t _traceProfile;
+    BOOL _traceUsesIFT;
+    BOOL _traceAllowsProcedural;
+    BOOL _traceAllowsAnyHit;
+    uint32_t _traceHitGroupCount;
+    uint32_t _traceCallableCount;
+    NSData *_traceGroupHandles;
+    NSMutableDictionary<NSData *, NSArray *> *_traceSBTCache;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -162,11 +171,14 @@
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;
 - (BOOL)rdna4HasAddressRegistry;
 - (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
+- (BOOL)rdna4TraceUsesIFT;
 - (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local;
+- (BOOL)rdna4TraceWithIFT:(id)ift sceneMeta:(const rdna4rt_accel_meta_t *)sceneMeta command:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local commandBuffer:(id)cb;
 - (const uint32_t *)nominalLocal; - (int)mode; - (uint32_t)pcOffset; - (uint32_t)pcSize;
 - (id)reflection;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsRefl;
+- (const rdna4rtr_ift_reflection_t *)rdna4RtIftRefl;
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function;
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor;

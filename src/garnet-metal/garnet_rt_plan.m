@@ -1585,6 +1585,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
             return NO;
         }
         plan->geomIftBase = geomIftAcc.base;
+        plan->geomIftNonConsecutive = geomIftAcc.non_consecutive ? YES : NO;
         if (requireBuffers && geomIftAcc.non_consecutive) {
             RDNA4LOGR("rt-accel: multi-geometry BLAS (%u geoms) uses non-consecutive intersectionFunctionTableOffset values (base=%u); Vulkan ray queries index IFT as instanceSBT + geomIdx",
                       plan->geomCount, geomIftAcc.base);
@@ -1654,6 +1655,9 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
             NSUInteger blasCount = (descType == RDNA4RT_INST_DESC_INDIRECT ||
                                     descType == RDNA4RT_INST_DESC_INDIRECT_MOTION) ? 0u : blasList.count;
             BOOL triangleTraceSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
+            BOOL rtSbtSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
+            BOOL rtSbtHasAabb = NO;
+            uint32_t maxBlasGeoms = 1u;
             uint64_t *blasAddrs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasAddrs)) : NULL;
             uint32_t *blasIftOffsets = blasCount ? (uint32_t *)calloc(blasCount, sizeof(*blasIftOffsets)) : NULL;
             uint64_t *blasLocalAabbs = blasCount ? (uint64_t *)calloc(blasCount, sizeof(*blasLocalAabbs)) : NULL;
@@ -1681,6 +1685,9 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                 blasAddrs[bi] = bhandle->_deviceAddress;
                 blasIftOffsets[bi] = bmeta.geom_ift_base;
                 triangleTraceSafe &= bmeta.triangle_trace_safe != 0;
+                rtSbtSafe &= bmeta.rt_sbt_safe != 0;
+                rtSbtHasAabb |= bmeta.rt_sbt_has_aabb != 0;
+                if (bmeta.geometry_count > maxBlasGeoms) maxBlasGeoms = bmeta.geometry_count;
                 blasLocalAabbs[bi] = bhandle->_localAabbBuf ? (uint64_t)bhandle->_localAabbBuf->_addr : 0u;
                 [retainedObjects addObject:blas];
                 [retainedObjects addObject:bhandle];
@@ -1822,6 +1829,10 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                     return NO;
                 }
                 plan->triangleTraceSafe = triangleTraceSafe && rdna4rt_single_hit_record(stg->_map, tplan.instance_count);
+                uint32_t maxSbtSlot = 0u;
+                plan->rtSbtSafe = rtSbtSafe && rdna4rt_sbt_max_slot(stg->_map, tplan.instance_count, maxBlasGeoms, &maxSbtSlot);
+                plan->rtSbtHasAabb = plan->rtSbtSafe && rtSbtHasAabb;
+                plan->rtSbtMaxSlot = plan->rtSbtSafe ? maxSbtSlot : 0u;
             }
             vkInstAddr = stg->_addr;
             plan->tlasInstStgBuf = stg->_buf;
@@ -1990,6 +2001,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                     .packed_flags = 1u | ((xformType == RDNA4RT_XFORM_COMPONENT ? 1u : 0u) << 1u)
                 };
                 if (motionBuf) [retainedObjects addObject:motionBuf];
+                if (motionCountBuf) [retainedObjects addObject:motionCountBuf];
             } else {
                 /* Always translate on GPU with zero CPU readback (count/descriptors may be written earlier in the same CB). */
                 plan->hasInstDispatch = YES;

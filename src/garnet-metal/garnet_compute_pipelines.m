@@ -266,12 +266,88 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     rdna4s_free(&m);
     _pcSize = r->pc_size;
     NSData *trace = nil;
+    uint32_t traceProfile = 0u;
+    BOOL traceUsesIFT = NO, traceHasProc = NO, traceHasAnyHit = NO;
+    NSMutableDictionary<NSNumber *, NSData *> *iftStageSpvs = nil;
+    NSMutableDictionary<NSNumber *, NSNumber *> *iftStageKinds = nil;
+    NSMutableArray<NSData *> *callableSpvs = nil;
+    const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
+        rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE", NULL));
     if (RDNA4R.tracePipeline && _rt.as.count == 1 && _rt.as.descriptor_count == 1 &&
         _rt.as.entries[0].count == 1 &&
         !meta[@"argument_resource_tables"] && !_wgSpec.count && _mode == 1 &&
-        _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t) &&
-        rdna4_triangle_trace_eligible(fn, preMeta))
-        trace = rdna4_triangle_trace_spv(spv);
+        _pcOff <= _pcSize && _pcSize - _pcOff >= 12 * sizeof(uint32_t)) {
+        traceProfile = rdna4_rt_pipeline_profile(fn, preMeta);
+        if (rdna4rtr_pipeline_profile_enabled(rtMode, traceProfile)) {
+            if ((traceProfile & RDNA4RTR_PROFILE_TRIANGLE_MASK) && !_rt.ift.present && !_vft.present) {
+                trace = rdna4_rt_raygen_spv(spv, 0u);
+            } else if ((traceProfile & RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT) &&
+                       _rt.ift.present && _rt.ift.table_count == 1 &&
+                       _rt.ift.tables[0].has_descriptor && _rt.ift.tables[0].count == 1 &&
+                       _rt.ift.tables[0].metal_index < RDNA4RTR_MAX_BUFFER_SLOTS &&
+                       _rt.ift.max_handle_id >= 1u && _rt.ift.max_handle_id <= 64u &&
+                       rdna4_rt_stage_symbols_available()) {
+                RDNA4LinkCtx *lk = rdna4_lk_for(fn);
+                if (lk && lk->intersectionFns.count > 0 && !lk->dynlibs.count) {
+                    NSMutableDictionary<NSString *, NSData *> *iftByName =
+                        [NSMutableDictionary dictionaryWithCapacity:lk->intersectionFns.count];
+                    for (NSDictionary *entry in lk->intersectionFns) {
+                        NSString *nm = entry[@"name"];
+                        NSData *bc = entry[@"bc"];
+                        if (nm.length && bc.length) iftByName[nm] = bc;
+                    }
+                    iftStageSpvs = [NSMutableDictionary dictionaryWithCapacity:_rt.ift.handle_count];
+                    iftStageKinds = [NSMutableDictionary dictionaryWithCapacity:_rt.ift.handle_count];
+                    BOOL stagesOk = (_rt.ift.handle_count > 0);
+                    for (uint32_t i = 0; i < _rt.ift.handle_count && stagesOk; i++) {
+                        const rdna4rtr_ift_handle_entry_t *he = &_rt.ift.handles[i];
+                        if (!he->symbol || he->handle_id == 0u || he->handle_id > _rt.ift.max_handle_id) {
+                            stagesOk = NO;
+                            break;
+                        }
+                        uint32_t stageKind = 0u;
+                        if (he->kind == RDNA4RTR_IFT_KIND_BOUNDING_BOX) {
+                            stageKind = RDNA4RTR_STAGE_INTERSECTION;
+                            traceHasProc = YES;
+                        } else if (he->kind == RDNA4RTR_IFT_KIND_TRIANGLE_ANY_HIT) {
+                            stageKind = RDNA4RTR_STAGE_ANY_HIT;
+                            traceHasAnyHit = YES;
+                        } else {
+                            stagesOk = NO;
+                            break;
+                        }
+                        NSString *sym = [NSString stringWithUTF8String:he->symbol];
+                        NSData *bc = sym ? iftByName[sym] : nil;
+                        NSData *stageSpv = bc ? rdna4_rt_stage_spv_bytes(bc, sym, stageKind) : nil;
+                        if (!stageSpv.length) {
+                            stagesOk = NO;
+                            break;
+                        }
+                        iftStageSpvs[@(he->handle_id)] = stageSpv;
+                        iftStageKinds[@(he->handle_id)] = @(stageKind);
+                    }
+                    if (stagesOk && _vft.present && lk->visibleFns.count > 0) {
+                        callableSpvs = [NSMutableArray arrayWithCapacity:lk->visibleFns.count];
+                        for (NSDictionary *entry in lk->visibleFns) {
+                            NSString *nm = entry[@"name"];
+                            NSData *bc = entry[@"bc"];
+                            NSData *callSpv = (nm.length && bc.length)
+                                ? rdna4_rt_stage_spv_bytes(bc, nm, RDNA4RTR_STAGE_CALLABLE) : nil;
+                            if (!callSpv.length) { stagesOk = NO; break; }
+                            [callableSpvs addObject:callSpv];
+                        }
+                    }
+                    if (stagesOk) {
+                        uint32_t rflags = RDNA4RTR_RAYGEN_PER_GEOM_SBT;
+                        if (traceHasProc) rflags |= RDNA4RTR_RAYGEN_ALLOW_PROCEDURAL;
+                        if (traceHasAnyHit) rflags |= RDNA4RTR_RAYGEN_ALLOW_ANY_HIT;
+                        trace = rdna4_rt_raygen_spv(spv, rflags);
+                        if (trace) traceUsesIFT = YES;
+                    }
+                }
+            }
+        }
+    }
     const BOOL allowPush = !trace && !meta[@"argument_resource_tables"];
     const VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | (trace ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0);
     BOOL ok = rdna4_stage_dsl_ex(r, 0, stages, meta, &_dsl, &_pb, &_npb, _owned, allowPush, &_pushDesc, &e);
@@ -303,16 +379,25 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         .pushConstantRangeCount = _pcSize ? 1 : 0, .pPushConstantRanges = &pcr };
     VkResult vr = vkCreatePipelineLayout(RDNA4R.dev, &plc, NULL, &_pl);
     if (vr != VK_SUCCESS) { if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(compute) = %d", vr]); return nil; }
-    if (trace) [self rdna4BuildTriangleTrace:trace];
+    if (trace) {
+        if (traceUsesIFT) {
+            [self rdna4BuildMultiIftTrace:trace profile:traceProfile allowsProcedural:traceHasProc
+                             allowsAnyHit:traceHasAnyHit stageSpvs:iftStageSpvs stageKinds:iftStageKinds
+                              maxHandleId:_rt.ift.max_handle_id callableSpvs:callableSpvs];
+        } else {
+            [self rdna4BuildTriangleTrace:trace profile:traceProfile];
+        }
+    }
     if (!_tracePipeline && ![self pipelineForLocal:_local]) {
         if (err) *err = rdna4_err(65, @"vkCreateComputePipelines failed");
         return nil;
     }
-    RDNA4LOG("RDNA4ComputePipelineState %p '%s': local %u,%u,%u, %s, %u bindings, push constants %u B", (__bridge void *)self, fname.UTF8String, _local[0], _local[1], _local[2],
-           _mode ? "ThreadsDynamic" : "Workgroups", _npb, _pcSize);
+    RDNA4LOG("RDNA4ComputePipelineState %p '%s': local %u,%u,%u, %s, %u bindings, push constants %u B%s", (__bridge void *)self, fname.UTF8String, _local[0], _local[1], _local[2],
+           _mode ? "ThreadsDynamic" : "Workgroups", _npb, _pcSize,
+           _tracePipeline ? (_traceUsesIFT ? " [rt-pipeline:multi-ift]" : " [rt-pipeline:triangle]") : "");
     return self;
 }
-- (void)rdna4BuildTriangleTrace:(NSData *)trace {
+- (void)rdna4BuildTriangleTrace:(NSData *)trace profile:(uint32_t)profile {
     if (_argumentTables.active) return;
     const VkPushConstantRange range = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, _pcSize};
     const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -334,13 +419,15 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         const VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties = RDNA4R.traceProperties;
         const rdna4rtr_sbt_limits limits = {properties.shaderGroupHandleSize, properties.shaderGroupHandleAlignment,
             properties.shaderGroupBaseAlignment, properties.maxShaderGroupStride};
-        const VkDeviceSize capacity = 3 * ((uint64_t)limits.base_alignment + limits.handle_bytes + limits.handle_alignment);
-        _traceSBT = [[RDNA4Buffer alloc] initWithDevice:_dev length:capacity options:MTLResourceStorageModeShared error:NULL];
+        const VkDeviceSize capacity = rdna4rtr_sbt_capacity(&limits, 1u, 0u);
+        _traceSBT = capacity ? [[RDNA4Buffer alloc] initWithDevice:_dev length:capacity options:MTLResourceStorageModeShared error:NULL] : nil;
         result = _traceSBT ? rdna4rtr_triangle_sbt(RDNA4R.traceGroupHandles, RDNA4R.dev, pipeline, &limits,
             [_traceSBT gpuAddress], capacity, [_traceSBT contents], _traceRegions) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     if (result == VK_SUCCESS) {
         _tracePipeline = pipeline;
+        _traceProfile = profile;
+        _traceHitGroupCount = 1u;
         rdna4_pc_maybe_save_after_compile(compileNs, "triangle-trace-compile");
     } else {
         if (pipeline) vkDestroyPipeline(RDNA4R.dev, pipeline, NULL);
@@ -348,9 +435,135 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         RDNA4LOG("triangle tracing unavailable (%d); using ray query", result);
     }
 }
+- (void)rdna4BuildMultiIftTrace:(NSData *)trace profile:(uint32_t)profile
+               allowsProcedural:(BOOL)allowsProc allowsAnyHit:(BOOL)allowsAnyHit
+                      stageSpvs:(NSDictionary<NSNumber *, NSData *> *)stageSpvs
+                     stageKinds:(NSDictionary<NSNumber *, NSNumber *> *)stageKinds
+                    maxHandleId:(uint32_t)maxHandleId
+                   callableSpvs:(NSArray<NSData *> *)callableSpvs {
+    if (_argumentTables.active || maxHandleId == 0u || maxHandleId > 64u) return;
+    const VkPushConstantRange range = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, _pcSize};
+    const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
+    if (vkCreatePipelineLayout(RDNA4R.dev, &layout, NULL, &_traceLayout) != VK_SUCCESS) return;
+
+    const uint32_t hitGroupCount = 1u + maxHandleId;
+    const uint32_t callableCount = (uint32_t)callableSpvs.count;
+    VkShaderModule raygen = rdna4_spv_module(trace.bytes, trace.length, "rt multi-ift raygen", NULL);
+    VkShaderModule miss = rdna4_spv_module(rdna4_triangle_miss_spv, sizeof(rdna4_triangle_miss_spv), "rt miss", NULL);
+    VkShaderModule triHit = rdna4_spv_module(rdna4_triangle_hit_spv, sizeof(rdna4_triangle_hit_spv), "rt triangle chit", NULL);
+    VkShaderModule procHit = allowsProc
+        ? rdna4_spv_module(rdna4_procedural_hit_spv, sizeof(rdna4_procedural_hit_spv), "rt procedural chit", NULL)
+        : VK_NULL_HANDLE;
+    VkShaderModule *stageMods = (VkShaderModule *)calloc(hitGroupCount, sizeof(*stageMods));
+    VkShaderModule *callMods = callableCount ? (VkShaderModule *)calloc(callableCount, sizeof(*callMods)) : NULL;
+    rdna4rtr_rt_hit_group_desc *hitGroups = (rdna4rtr_rt_hit_group_desc *)calloc(hitGroupCount, sizeof(*hitGroups));
+
+    BOOL modsOk = raygen && miss && triHit && (!allowsProc || procHit) && stageMods && hitGroups && (!callableCount || callMods);
+    if (modsOk) {
+        hitGroups[0] = (rdna4rtr_rt_hit_group_desc){
+            .procedural = false, .closest_hit = triHit, .closest_hit_entry = "main",
+        };
+        for (uint32_t hid = 1u; hid <= maxHandleId && modsOk; ++hid) {
+            NSData *sSpv = stageSpvs[@(hid)];
+            NSNumber *sKind = stageKinds[@(hid)];
+            if (!sSpv || !sKind) {
+                hitGroups[hid] = (rdna4rtr_rt_hit_group_desc){
+                    .procedural = false, .closest_hit = triHit, .closest_hit_entry = "main",
+                };
+                continue;
+            }
+            const uint32_t kind = [sKind unsignedIntValue];
+            stageMods[hid] = rdna4_spv_module(sSpv.bytes, sSpv.length,
+                kind == RDNA4RTR_STAGE_INTERSECTION ? "rt intersection" : "rt any-hit", NULL);
+            if (!stageMods[hid]) { modsOk = NO; break; }
+            if (kind == RDNA4RTR_STAGE_INTERSECTION) {
+                hitGroups[hid] = (rdna4rtr_rt_hit_group_desc){
+                    .procedural = true, .closest_hit = procHit, .closest_hit_entry = "main",
+                    .intersection = stageMods[hid], .intersection_entry = "main",
+                };
+            } else {
+                hitGroups[hid] = (rdna4rtr_rt_hit_group_desc){
+                    .procedural = false, .closest_hit = triHit, .closest_hit_entry = "main",
+                    .any_hit = stageMods[hid], .any_hit_entry = "main",
+                };
+            }
+        }
+        for (uint32_t c = 0u; c < callableCount && modsOk; ++c) {
+            NSData *cSpv = callableSpvs[c];
+            callMods[c] = rdna4_spv_module(cSpv.bytes, cSpv.length, "rt callable", NULL);
+            if (!callMods[c]) { modsOk = NO; break; }
+        }
+    }
+
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint64_t compileStart = rdna4_now();
+    if (modsOk) {
+        const rdna4rtr_rt_pipeline_desc desc = {
+            .raygen = raygen,
+            .raygen_entry = _ep,
+            .miss = miss,
+            .miss_entry = "main",
+            .hit_groups = hitGroups,
+            .hit_group_count = hitGroupCount,
+            .callables = callMods,
+            .callable_count = callableCount,
+            .max_recursion_depth = 1u,
+        };
+        result = rdna4rtr_rt_pipeline_create(RDNA4R.createTracePipeline, RDNA4R.dev, RDNA4R.pc,
+                                             _traceLayout, &desc, &pipeline);
+    }
+    uint64_t compileNs = rdna4_now() - compileStart;
+
+    if (raygen) vkDestroyShaderModule(RDNA4R.dev, raygen, NULL);
+    if (miss) vkDestroyShaderModule(RDNA4R.dev, miss, NULL);
+    if (triHit) vkDestroyShaderModule(RDNA4R.dev, triHit, NULL);
+    if (procHit) vkDestroyShaderModule(RDNA4R.dev, procHit, NULL);
+    if (stageMods) {
+        for (uint32_t hid = 1u; hid <= maxHandleId; ++hid)
+            if (stageMods[hid]) vkDestroyShaderModule(RDNA4R.dev, stageMods[hid], NULL);
+        free(stageMods);
+    }
+    if (callMods) {
+        for (uint32_t c = 0u; c < callableCount; ++c)
+            if (callMods[c]) vkDestroyShaderModule(RDNA4R.dev, callMods[c], NULL);
+        free(callMods);
+    }
+    free(hitGroups);
+
+    if (result == VK_SUCCESS) {
+        const uint32_t totalGroups = 2u + hitGroupCount + callableCount;
+        const size_t handleBytes = RDNA4R.traceProperties.shaderGroupHandleSize;
+        NSMutableData *handles = (handleBytes && totalGroups <= SIZE_MAX / handleBytes)
+            ? [NSMutableData dataWithLength:handleBytes * totalGroups] : nil;
+        if (!handles) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            result = RDNA4R.traceGroupHandles(RDNA4R.dev, pipeline, 0u, totalGroups,
+                                              handles.length, handles.mutableBytes);
+        }
+        if (result == VK_SUCCESS) {
+            _tracePipeline = pipeline;
+            _traceProfile = profile;
+            _traceUsesIFT = YES;
+            _traceAllowsProcedural = allowsProc;
+            _traceAllowsAnyHit = allowsAnyHit;
+            _traceHitGroupCount = hitGroupCount;
+            _traceCallableCount = callableCount;
+            _traceGroupHandles = handles;
+            _traceSBTCache = [NSMutableDictionary dictionary];
+            rdna4_pc_maybe_save_after_compile(compileNs, "rt-multi-ift-compile");
+            return;
+        }
+    }
+    if (pipeline) vkDestroyPipeline(RDNA4R.dev, pipeline, NULL);
+    RDNA4LOG("multi-IFT RT pipeline unavailable (%d); using ray query", result);
+}
 - (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent {
     return _tracePipeline && rdna4rtr_trace_extent(&RDNA4R.traceProperties, &RDNA4R.traceLimits, grid, local, exact, extent);
 }
+- (BOOL)rdna4TraceUsesIFT { return _traceUsesIFT; }
 - (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local {
     const uint32_t dispatch[12] = {extent[0], extent[1], extent[2], 0, 0, 0, 0, 0, 0,
         (extent[0] - 1) / local[0] + 1, (extent[1] - 1) / local[1] + 1, (extent[2] - 1) / local[2] + 1};
@@ -358,6 +571,66 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(command, _traceLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, _pcOff, sizeof(dispatch), dispatch);
     RDNA4R.cmdTraceRays(command, &_traceRegions[0], &_traceRegions[1], &_traceRegions[2], &_traceRegions[3], extent[0], extent[1], extent[2]);
+}
+- (BOOL)rdna4TraceWithIFT:(id)ift sceneMeta:(const rdna4rt_accel_meta_t *)sceneMeta
+                  command:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set
+                   extent:(const uint32_t *)extent local:(const uint32_t *)local commandBuffer:(id)cb {
+    if (!_tracePipeline || !_traceUsesIFT || !_traceGroupHandles || !sceneMeta ||
+        !sceneMeta->rt_sbt_safe || (sceneMeta->rt_sbt_has_aabb && !_traceAllowsProcedural) ||
+        ![ift isKindOfClass:[RDNA4IntersectionFunctionTable class]])
+        return NO;
+    RDNA4IntersectionFunctionTable *tbl = (RDNA4IntersectionFunctionTable *)ift;
+    if ([tbl rdna4OwnerToken] != _iftOwnerToken || [tbl rdna4HasAttachedResources]) return NO;
+    const NSUInteger rawSlots = [tbl rdna4FunctionCount];
+    if (rawSlots == 0u || rawSlots > 256u || sceneMeta->rt_sbt_max_slot >= rawSlots) return NO;
+    const uint32_t slotCount = (uint32_t)rawSlots;
+    uint32_t slotGroups[256];
+    if (![tbl rdna4CopySbtSlotGroups:slotGroups maxSlots:slotCount maxHitGroup:_traceHitGroupCount - 1u
+                          allowEmpty:!sceneMeta->rt_sbt_has_aabb])
+        return NO;
+
+    NSData *key = [NSData dataWithBytes:slotGroups length:(size_t)slotCount * sizeof(uint32_t)];
+    RDNA4Buffer *sbtBuf = nil;
+    VkStridedDeviceAddressRegionKHR regions[4] = {{0}};
+    [_lock lock];
+    NSArray *cached = _traceSBTCache[key];
+    if (cached.count == 2) {
+        sbtBuf = cached[0];
+        NSData *rData = cached[1];
+        if (rData.length == sizeof(regions)) memcpy(regions, rData.bytes, sizeof(regions));
+        else sbtBuf = nil;
+    }
+    if (!sbtBuf) {
+        const VkPhysicalDeviceRayTracingPipelinePropertiesKHR props = RDNA4R.traceProperties;
+        const rdna4rtr_sbt_limits limits = {props.shaderGroupHandleSize, props.shaderGroupHandleAlignment,
+            props.shaderGroupBaseAlignment, props.maxShaderGroupStride};
+        const uint64_t cap = rdna4rtr_sbt_capacity(&limits, slotCount, _traceCallableCount);
+        RDNA4Buffer *buf = cap ? [[RDNA4Buffer alloc] initWithDevice:_dev length:(NSUInteger)cap
+                                                             options:MTLResourceStorageModeShared error:NULL] : nil;
+        if (buf && [buf contents] && [buf gpuAddress]) {
+            const uint32_t totalGroups = 2u + _traceHitGroupCount + _traceCallableCount;
+            if (rdna4rtr_rt_sbt_build_from_handles(&limits, _traceGroupHandles.bytes, totalGroups,
+                    _traceHitGroupCount, _traceCallableCount, slotGroups, slotCount,
+                    [buf gpuAddress], cap, [buf contents], regions) == VK_SUCCESS) {
+                sbtBuf = buf;
+                if (_traceSBTCache.count >= 16) [_traceSBTCache removeAllObjects];
+                _traceSBTCache[key] = @[sbtBuf, [NSData dataWithBytes:regions length:sizeof(regions)]];
+            }
+        }
+    }
+    [_lock unlock];
+    if (!sbtBuf) return NO;
+    if (cb && [cb respondsToSelector:@selector(rdna4RetainEncoded:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(cb, @selector(rdna4RetainEncoded:), sbtBuf);
+    rdna4_full_barrier(command);
+    const uint32_t dispatch[12] = {extent[0], extent[1], extent[2], 0, 0, 0, 0, 0, 0,
+        (extent[0] - 1) / local[0] + 1, (extent[1] - 1) / local[1] + 1, (extent[2] - 1) / local[2] + 1};
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _tracePipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(command, _traceLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, _pcOff, sizeof(dispatch), dispatch);
+    RDNA4R.cmdTraceRays(command, &regions[0], &regions[1], &regions[2], &regions[3], extent[0], extent[1], extent[2]);
+    rdna4_full_barrier(command);
+    return YES;
 }
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l {
     return [self pipelineForLocal:l indirect:NO];
@@ -689,6 +962,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { (void)d; return 0; }
 - (BOOL)supportIndirectCommandBuffers { return _icb; }
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsRefl { return &_rt.as; }
+- (const rdna4rtr_ift_reflection_t *)rdna4RtIftRefl { return &_rt.ift; }
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
     RDNA4ComputePipelineState *real = [self rdna4Real];
     if (real) return [real functionHandleWithFunction:function];

@@ -1432,6 +1432,15 @@ static void test_sbt_size_and_absolute_alignment(void) {
     CHECK(layout.regions[RDNA4RTR_SBT_HIT].size == 64 && layout.regions[RDNA4RTR_SBT_CALLABLE].size == 64 &&
           (layout.regions[RDNA4RTR_SBT_CALLABLE].offset & 63u) == 0u,
           "multi-group hit and callable regions respect base alignment and strides");
+    const uint64_t cap = rdna4rtr_sbt_capacity(&limits, 4u, 2u);
+    CHECK(cap > 0u && rdna4rtr_sbt_plan(&limits, (const rdna4rtr_sbt_section[RDNA4RTR_SBT_SECTION_COUNT]){
+              [RDNA4RTR_SBT_RAYGEN] = {1, 0}, [RDNA4RTR_SBT_MISS] = {1, 0},
+              [RDNA4RTR_SBT_HIT] = {4, 0}, [RDNA4RTR_SBT_CALLABLE] = {2, 0}},
+              0x20008, cap, &layout),
+          "rdna4rtr_sbt_capacity covers worst-case unaligned address for multi-slot hit + callable SBT");
+    const rdna4rtr_sbt_limits bad_limits = {32, 30, 64, 256};
+    CHECK(rdna4rtr_sbt_capacity(&bad_limits, 2u, 0u) == 0u,
+          "rdna4rtr_sbt_capacity rejects non-power-of-two handle alignment");
 
     /* GARNET_RT_PIPELINE=0|1|auto mode parsing and profile gating. */
     CHECK(rdna4rtr_parse_pipeline_mode(true, "1") == RDNA4RTR_PIPELINE_OFF &&

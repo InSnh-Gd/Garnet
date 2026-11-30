@@ -1163,6 +1163,34 @@ static void test_wave5_geom_ift_offset_and_spv(void) {
           rdna4rt_spv_inst_convert[1] == 0x00010600u &&
           rdna4rt_spv_xform_transpose[0] == 0x07230203u,
           "embedded SPIR-V 1.6 headers valid");
+
+    /* 6. Multi-IFT SBT max-slot calculation and metadata preservation across copy/compact. */
+    rdna4rt_vk_instance_t sbt_insts[3] = {
+        {.sbt_offset_and_flags = 0u, .accel_struct_reference = 0x1000u},
+        {.sbt_offset_and_flags = 5u, .accel_struct_reference = 0x2000u},
+        {.sbt_offset_and_flags = 99u, .accel_struct_reference = 0u}, /* inactive instance ignored */
+    };
+    uint32_t max_slot = 0u;
+    CHECK(rdna4rt_sbt_max_slot(sbt_insts, 3u, 3u, &max_slot) && max_slot == 7u,
+          "rdna4rt_sbt_max_slot computes inst.sbt(5) + max_blas_geoms(3) - 1 == 7 ignoring inactive");
+    CHECK(!rdna4rt_sbt_max_slot(sbt_insts, 3u, UINT32_MAX, &max_slot),
+          "rdna4rt_sbt_max_slot rejects slot overflow");
+
+    rdna4rt_accel_meta_t src_meta, copy_meta, cmp_meta;
+    rdna4rt_meta_init(&src_meta, 4096u, RDNA4RT_KIND_TLAS);
+    CHECK(rdna4rt_state_apply_build_ex(&src_meta, RDNA4RT_KIND_TLAS, 2048u, RDNA4RT_USAGE_NONE, 1u, 0xABCDu, 0u) == RDNA4RT_OK,
+          "build TLAS meta for SBT preservation");
+    src_meta.rt_sbt_safe = 1u;
+    src_meta.rt_sbt_has_aabb = 1u;
+    src_meta.rt_sbt_max_slot = 7u;
+    rdna4rt_meta_init(&copy_meta, 4096u, RDNA4RT_KIND_UNKNOWN);
+    rdna4rt_meta_init(&cmp_meta, 4096u, RDNA4RT_KIND_UNKNOWN);
+    CHECK(rdna4rt_state_apply_copy(&src_meta, &copy_meta, 0) == RDNA4RT_OK &&
+          copy_meta.rt_sbt_safe == 1u && copy_meta.rt_sbt_has_aabb == 1u && copy_meta.rt_sbt_max_slot == 7u,
+          "copy preserves rt_sbt_safe, rt_sbt_has_aabb, and rt_sbt_max_slot");
+    CHECK(rdna4rt_state_apply_compact(&src_meta, &cmp_meta, 0, 1024u) == RDNA4RT_OK &&
+          cmp_meta.rt_sbt_safe == 1u && cmp_meta.rt_sbt_has_aabb == 1u && cmp_meta.rt_sbt_max_slot == 7u,
+          "compact preserves rt_sbt_safe, rt_sbt_has_aabb, and rt_sbt_max_slot");
 }
 
 int main(void) {

@@ -522,10 +522,22 @@ RDNA4_ENCODER_SHARED
         const rdna4rtr_as_reflection_t *reflection = [_pso rdna4RtAsRefl];
         const rdna4rtr_as_binding_t *entry = &reflection->entries[0];
         GarnetAccelerationStructure *scene = _st.rt.as[entry->metal_index];
-        if ([scene rdna4MetaSnapshot].triangle_trace_safe) {
+        const rdna4rt_accel_meta_t sceneMeta = [scene rdna4MetaSnapshot];
+        BOOL traced = NO;
+        if ([_pso rdna4TraceUsesIFT]) {
+            const rdna4rtr_ift_reflection_t *iftRefl = [_pso rdna4RtIftRefl];
+            id iftObj = (iftRefl && iftRefl->table_count == 1 &&
+                         iftRefl->tables[0].metal_index < RDNA4RTR_MAX_BUFFER_SLOTS)
+                ? _st.rt.ift[iftRefl->tables[0].metal_index] : nil;
+            traced = [_pso rdna4TraceWithIFT:iftObj sceneMeta:&sceneMeta command:cmd descriptor:s
+                                      extent:traceExtent local:nom commandBuffer:_cb];
+        } else if (sceneMeta.triangle_trace_safe) {
             rdna4_full_barrier(cmd);
             [_pso rdna4Trace:cmd descriptor:s extent:traceExtent local:nom];
             rdna4_full_barrier(cmd);
+            traced = YES;
+        }
+        if (traced) {
             if (canCache) {
                 _boundSet = VK_NULL_HANDLE;
                 _compStateDirty = YES;

@@ -131,6 +131,28 @@ int main(int argc, char **argv) {
     CHECK(extent[0] == 16 && extent[1] == 12 && extent[2] == 1);
     CHECK(!rdna4rtr_trace_extent(&rt, &properties.properties.limits, (uint32_t[]){UINT32_MAX, 3, 1},
         (uint32_t[]){8, 4, 1}, false, extent));
+    {
+        /* Verify multi-slot IFT handle remapping (including repeated slots + callable) and bounds rejection. */
+        const rdna4rtr_sbt_limits mlim = {32u, 32u, 64u, 256u};
+        uint8_t fake_handles[6u * 32u];
+        for (uint32_t g = 0u; g < 6u; ++g) memset(fake_handles + g * 32u, (int)(0xA0u + g), 32u);
+        const uint32_t slots[4] = {0u, 1u, 2u, 1u};
+        const uint64_t cap = rdna4rtr_sbt_capacity(&mlim, 4u, 1u);
+        uint8_t *sbt_mem = calloc(1u, (size_t)cap);
+        VkStridedDeviceAddressRegionKHR regs[RDNA4RTR_SBT_SECTION_COUNT] = {{0}};
+        CHECK(sbt_mem && rdna4rtr_rt_sbt_build_from_handles(&mlim, fake_handles, 6u, 3u, 1u,
+                  slots, 4u, 0x40008ull, cap, sbt_mem, regs) == VK_SUCCESS);
+        CHECK(regs[RDNA4RTR_SBT_HIT].size == 4u * 32u && regs[RDNA4RTR_SBT_CALLABLE].size == 32u);
+        const uint64_t hit_off = regs[RDNA4RTR_SBT_HIT].deviceAddress - 0x40008ull;
+        const uint64_t call_off = regs[RDNA4RTR_SBT_CALLABLE].deviceAddress - 0x40008ull;
+        CHECK(sbt_mem[hit_off + 0u * 32u] == 0xA2u && sbt_mem[hit_off + 1u * 32u] == 0xA3u &&
+              sbt_mem[hit_off + 2u * 32u] == 0xA4u && sbt_mem[hit_off + 3u * 32u] == 0xA3u &&
+              sbt_mem[call_off] == 0xA5u);
+        const uint32_t bad_slots[2] = {0u, 3u};
+        CHECK(rdna4rtr_rt_sbt_build_from_handles(&mlim, fake_handles, 6u, 3u, 1u,
+                  bad_slots, 2u, 0x40008ull, cap, sbt_mem, regs) != VK_SUCCESS);
+        free(sbt_mem);
+    }
     printf("Vulkan RT SBT: %s\n", properties.properties.deviceName);
 
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);

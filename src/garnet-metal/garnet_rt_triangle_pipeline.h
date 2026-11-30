@@ -220,6 +220,76 @@ static inline VkResult rdna4rtr_rt_sbt_build(PFN_vkGetRayTracingShaderGroupHandl
     return VK_SUCCESS;
 }
 
+/* Populate a multi-slot SBT from pre-fetched pipeline shader group handles, mapping each
+ * Metal IFT slot s in [0, slot_count) to pipeline hit group slot_hit_groups[s] in [0, hit_group_count). */
+static inline VkResult rdna4rtr_rt_sbt_build_from_handles(
+    const rdna4rtr_sbt_limits *limits,
+    const uint8_t *group_handles, uint32_t total_groups,
+    uint32_t hit_group_count, uint32_t callable_count,
+    const uint32_t *slot_hit_groups, uint32_t slot_count,
+    VkDeviceAddress address, VkDeviceSize capacity, uint8_t *data,
+    VkStridedDeviceAddressRegionKHR regions[RDNA4RTR_SBT_SECTION_COUNT]) {
+    if (!limits || !group_handles || !data || !regions ||
+        !limits->handle_bytes ||
+        total_groups != 2u + hit_group_count + callable_count ||
+        (slot_count && (!slot_hit_groups || !hit_group_count))) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (uint32_t s = 0u; s < slot_count; ++s) {
+        if (slot_hit_groups[s] >= hit_group_count) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {
+        [RDNA4RTR_SBT_RAYGEN] = {1u, 0u},
+        [RDNA4RTR_SBT_MISS] = {1u, 0u},
+        [RDNA4RTR_SBT_HIT] = {slot_count, 0u},
+        [RDNA4RTR_SBT_CALLABLE] = {callable_count, 0u},
+    };
+    rdna4rtr_sbt_layout layout;
+    if (!rdna4rtr_sbt_plan(limits, sections, address, capacity, &layout)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const size_t hbytes = (size_t)limits->handle_bytes;
+    memcpy(data + layout.regions[RDNA4RTR_SBT_RAYGEN].offset, group_handles, hbytes);
+    regions[RDNA4RTR_SBT_RAYGEN] = (VkStridedDeviceAddressRegionKHR){
+        address + layout.regions[RDNA4RTR_SBT_RAYGEN].offset,
+        layout.regions[RDNA4RTR_SBT_RAYGEN].stride,
+        layout.regions[RDNA4RTR_SBT_RAYGEN].size,
+    };
+    memcpy(data + layout.regions[RDNA4RTR_SBT_MISS].offset, group_handles + hbytes, hbytes);
+    regions[RDNA4RTR_SBT_MISS] = (VkStridedDeviceAddressRegionKHR){
+        address + layout.regions[RDNA4RTR_SBT_MISS].offset,
+        layout.regions[RDNA4RTR_SBT_MISS].stride,
+        layout.regions[RDNA4RTR_SBT_MISS].size,
+    };
+    if (slot_count) {
+        const rdna4rtr_sbt_region *reg = &layout.regions[RDNA4RTR_SBT_HIT];
+        for (uint32_t s = 0u; s < slot_count; ++s) {
+            const uint32_t grp = 2u + slot_hit_groups[s];
+            memcpy(data + reg->offset + (uint64_t)s * reg->stride,
+                   group_handles + (size_t)grp * hbytes, hbytes);
+        }
+        regions[RDNA4RTR_SBT_HIT] = (VkStridedDeviceAddressRegionKHR){
+            address + reg->offset, reg->stride, reg->size,
+        };
+    } else {
+        regions[RDNA4RTR_SBT_HIT] = (VkStridedDeviceAddressRegionKHR){0, 0, 0};
+    }
+    if (callable_count) {
+        const rdna4rtr_sbt_region *reg = &layout.regions[RDNA4RTR_SBT_CALLABLE];
+        for (uint32_t c = 0u; c < callable_count; ++c) {
+            const uint32_t grp = 2u + hit_group_count + c;
+            memcpy(data + reg->offset + (uint64_t)c * reg->stride,
+                   group_handles + (size_t)grp * hbytes, hbytes);
+        }
+        regions[RDNA4RTR_SBT_CALLABLE] = (VkStridedDeviceAddressRegionKHR){
+            address + reg->offset, reg->stride, reg->size,
+        };
+    } else {
+        regions[RDNA4RTR_SBT_CALLABLE] = (VkStridedDeviceAddressRegionKHR){0, 0, 0};
+    }
+    return VK_SUCCESS;
+}
+
 static inline VkResult rdna4rtr_triangle_pipeline(PFN_vkCreateRayTracingPipelinesKHR create,
     VkDevice device, VkPipelineCache cache, VkPipelineLayout layout, VkShaderModule raygen,
     VkShaderModule miss, VkShaderModule closest_hit, const char *entry, VkPipeline *pipeline) {
