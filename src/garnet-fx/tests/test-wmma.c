@@ -86,12 +86,20 @@ static void write_input(const matrix_case_t *matrix, void *mapped, uint32_t inde
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) fail("usage: test-wmma <Vulkan loader or RADV ICD library> <build directory> <e4m3|e5m2|bf16|f16|host-f16>");
+    if (argc != 4 && argc != 5)
+        fail("usage: test-wmma <Vulkan loader or RADV ICD library> <build directory> <e4m3|e5m2|bf16|f16|host-f16> [groups]");
     const matrix_case_t *matrix = NULL;
     for (size_t index = 0; index < sizeof(cases) / sizeof(*cases); ++index)
         if (!strcmp(argv[3], cases[index].name)) matrix = &cases[index];
     REQUIRE(matrix != NULL);
-    const uint32_t groups = 4096, tile = matrix->tile, elements = tile * tile;
+    uint32_t groups = 4096;
+    if (argc == 5) {
+        char *end = NULL;
+        unsigned long parsed = strtoul(argv[4], &end, 10);
+        REQUIRE(end && *end == '\0' && parsed >= 1 && parsed <= 1048576ul);
+        groups = (uint32_t)parsed;
+    }
+    const uint32_t tile = matrix->tile, elements = tile * tile;
     const bool fp8 = matrix->bytes == 1, bf16 = matrix->type == VK_COMPONENT_TYPE_BFLOAT16_KHR;
     void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) fail(dlerror());
@@ -214,7 +222,8 @@ int main(int argc, char **argv) {
 
     VkPhysicalDeviceMemoryProperties memory_properties;
     vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
-    const size_t sizes[] = {elements * matrix->bytes, elements * matrix->bytes, groups * elements * sizeof(float)};
+    const size_t total_elements = (size_t)groups * (size_t)elements;
+    const size_t sizes[] = {(size_t)elements * matrix->bytes, (size_t)elements * matrix->bytes, total_elements * sizeof(float)};
     host_buffer_t buffers[3];
     VkDescriptorSetLayoutBinding bindings[3];
     VkDescriptorBufferInfo buffer_infos[3];
@@ -243,7 +252,7 @@ int main(int argc, char **argv) {
             expected[row * tile + column] = total;
         }
     float *output = buffers[2].mapped;
-    for (uint32_t index = 0; index < groups * elements; ++index) output[index] = NAN;
+    for (size_t index = 0; index < total_elements; ++index) output[index] = NAN;
 
     VkDescriptorSetLayout set_layout;
     VK_TRY(vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
@@ -339,17 +348,18 @@ int main(int argc, char **argv) {
     const double nanoseconds = ((ticks[1] - ticks[0]) & mask) * (double)props.properties.limits.timestampPeriod;
     REQUIRE(nanoseconds > 0);
     int status = EXIT_SUCCESS;
-    for (uint32_t index = 0; index < groups * elements; ++index) {
+    for (size_t index = 0; index < total_elements; ++index) {
         if (output[index] != (float)expected[index % elements]) {
-            fprintf(stderr, "tile %u element %u: got %g expected %d\n", index / elements, index % elements,
+            fprintf(stderr, "tile %zu element %zu: got %g expected %d\n", index / elements, index % elements,
                     (double)output[index], expected[index % elements]);
             status = EXIT_FAILURE;
             break;
         }
     }
     if (status == EXIT_SUCCESS)
-        printf("PASS tiles=%u subgroup=%u elements=%u max_abs_error=0 dispatch_ms=%.6f dispatch_tflops=%.6f\n",
-               groups, subgroup, groups * elements, nanoseconds / 1e6, (2.0 * groups * tile * elements) / (nanoseconds * 1000.0));
+        printf("PASS tiles=%u subgroup=%u elements=%zu max_abs_error=0 dispatch_ms=%.6f dispatch_tflops=%.6f\n",
+               groups, subgroup, total_elements, nanoseconds / 1e6,
+               (2.0 * (double)groups * (double)tile * (double)elements) / (nanoseconds * 1000.0));
 
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, commands, NULL);
