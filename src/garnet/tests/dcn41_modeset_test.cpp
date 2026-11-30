@@ -45,7 +45,12 @@ struct MockDcn {
 	uint8_t lastPhyLanes = 0u;
 	uint32_t lastDispClkKhz = 0u;
 	uint32_t lastDppClkKhz = 0u;
+	uint32_t raiseClocksCalls = 0u;
+	uint32_t totalWrites = 0u;
 	uint32_t deniedWrites = 0u;
+	uint8_t vpgPps[128] {};
+	uint32_t vpgAccessIdx = 0u;
+	bool vpgPpsValid = false;
 
 	// Fault injection knobs
 	bool failClocks = false;
@@ -252,6 +257,7 @@ struct MockDcn {
 			++deniedWrites;
 			return false;
 		}
+		++totalWrites;
 		const uint32_t ab = kSeg2 + rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
 		if (absDw == ab + rdna4aux::kAuxRegSwData) {
 			if (val & 1u) {
@@ -281,6 +287,26 @@ struct MockDcn {
 
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
 		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+		if (absDw == kSeg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db) {
+			vpgAccessIdx = val;
+			regs[absDw] = val;
+			return true;
+		}
+		if (absDw == kSeg2 + rdna4modeset::kSeg2Vpg0PacketData + db) {
+			const uint32_t pkt = vpgAccessIdx / 9u;
+			const uint32_t w = vpgAccessIdx % 9u;
+			if (pkt >= 11u && pkt <= 14u && w >= 1u && w <= 8u) {
+				const size_t base = static_cast<size_t>(pkt - 11u) * 32u + static_cast<size_t>(w - 1u) * 4u;
+				vpgPps[base + 0u] = static_cast<uint8_t>(val & 0xffu);
+				vpgPps[base + 1u] = static_cast<uint8_t>((val >> 8) & 0xffu);
+				vpgPps[base + 2u] = static_cast<uint8_t>((val >> 16) & 0xffu);
+				vpgPps[base + 3u] = static_cast<uint8_t>((val >> 24) & 0xffu);
+				vpgPpsValid = true;
+			}
+			++vpgAccessIdx;
+			regs[absDw] = val;
+			return true;
+		}
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + ob) {
 			regs[absDw] = (val & 1u) ? 0x00000101u : 0x00000000u; // mirror UPDATE_LOCK_STATUS
 			return true;
@@ -310,6 +336,7 @@ struct MockDcn {
 		};
 		hw.raiseClocks = [](void *c, uint32_t disp, uint32_t dpp) -> bool {
 			auto *m = static_cast<MockDcn *>(c);
+			++m->raiseClocksCalls;
 			if (m->failClocks) return false;
 			m->lastDispClkKhz = disp;
 			m->lastDppClkKhz = dpp;
@@ -362,10 +389,17 @@ rdna4aux::DpcdCaps makeMiMonitorDpcd(uint8_t curRate = 0x14u) {
 	d.curLinkBwSet = curRate;
 	d.curLaneCountSet = 4u;
 	d.dscSupported = true;
-	d.dscRev = 0x12u;
+	d.dscRev = 0x21u; // DSC 1.2 (major=1 [3:0], minor=2 [7:4])
+	d.dscRcBufBlkSize = 0x01u; // 4 KiB blocks
+	d.dscRcBufSize = 0x01u; // 2 blocks = 8 KiB per slice
 	d.dscSliceCap1 = 0x0au; // 2 and 4 slices
-	d.dscLineBufDepth = 0x05u; // 8 + 5 = 13 bits
+	d.dscLineBufDepth = 0x04u; // DPCD 0x0065: 4 -> 13 bits
+	d.dscBlockPred = 0x01u; // block prediction supported
+	d.dscColorFormatCap = 0x01u; // RGB
+	d.dscColorDepthCap = 0x0eu; // 8, 10, 12 bpc
+	d.dscPeakThroughput0 = 0x02u; // 400 MP/s per slice (1600 MHz @ 4 slices)
 	d.dscMaxSliceWidth = 0x08u; // 8 * 320 = 2560 px
+	d.dscMinBppInc = 0x00u; // 1/16 bpp
 	return d;
 }
 
@@ -660,6 +694,343 @@ void testFailureRollbacksRestoreExactState() {
 	}
 }
 
+void testDscCapabilityGating() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+	const auto t4k144 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 144u, 352000u, 1420000000ULL);
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const auto t1440p240 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 240u);
+	const auto tUw240 = rdna4edidmodes::makeCvtRb2Timing(3440u, 1440u, 240u);
+
+	const auto base = makeMiMonitorDpcd(0x14u);
+	const uint64_t hbr3OnlyMaxHz = rdna4modeset::maxSupportedPixelClockHz(base, kDispMax, kDppMax, true, false);
+	const uint64_t fullDscMaxHz = rdna4modeset::maxSupportedPixelClockHz(base, kDispMax, kDppMax, true, true);
+	assert(fullDscMaxHz == 1600000000ULL); // 400 MP/s * 4 slices < link & clock ceiling
+	assert(fullDscMaxHz > hbr3OnlyMaxHz);
+
+	// 1. RGB color format gate (DPCD 0x0069 bit 0)
+	{
+		auto d = base;
+		d.dscColorFormatCap = 0x00u; // none
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscColorFormatCap = 0x10u; // YCbCr 4:2:0 native only, no RGB
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::planMode(tUw240, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscColorFormatCap = 0x1fu; // RGB + YCbCr
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+	}
+
+	// 2. Color depth gate (DPCD 0x006A: bit1=8bpc, bit2=10bpc, bit3=12bpc) parameterized by bpc
+	{
+		auto d = base;
+		d.dscColorDepthCap = 0x02u; // 8 bpc only
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 192u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 12u, 192u));
+
+		d.dscColorDepthCap = 0x06u; // 8 + 10 bpc (no 12 bpc)
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 192u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 12u, 192u));
+
+		d.dscColorDepthCap = 0x04u; // 10 bpc only (missing 8 bpc -> 8 bpc planMode/maxClk must reject DSC)
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 192u));
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscColorDepthCap = 0x00u; // none
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 192u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 12u, 192u));
+
+		d.dscColorDepthCap = 0x0eu; // 8 + 10 + 12 bpc
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 192u));
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 12u, 192u));
+	}
+
+	// 3. Slice capability (0x0064/0x006D) and max slice width (0x006C) — no blind fallback
+	{
+		auto d = base;
+		d.dscSliceCap1 = 0x02u; // 2 slices only
+		d.dscMaxSliceWidth = 0x04u; // 4 * 320 = 1280 px (< 3840 / 2 = 1920)
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 0u);
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+
+		d.dscSliceCap1 = 0x0au; // 2 and 4 slices
+		d.dscMaxSliceWidth = 0x02u; // 640 px (< 3840 / 4 = 960)
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 0u);
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+
+		d.dscMaxSliceWidth = 0x03u; // 960 px == 3840 / 4 -> exact fit
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 4u);
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
+
+		d.dscMaxSliceWidth = 0x00u; // unspecified -> DP 1.4 2560 px baseline
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 4u);
+
+		d.dscSliceCap1 = 0x20u; // 8 slices only (exceeds single-DSCC 4-slice limit)
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 0u);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscSliceCap1 = 0x00u;
+		d.dscSliceCap2 = 0x01u; // 16 slices only
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d) == 0u);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		// 1-slice sink fits 2560x1440@165Hz (~680 MHz <= 1000 MP/s), rejects 2560x1440@240Hz (> 1000 MP/s)
+		// and rejects 3840-wide (3840 > 2560 max slice width)
+		const auto t1440p165 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 165u);
+		d.dscSliceCap1 = 0x01u;
+		d.dscSliceCap2 = 0x00u;
+		d.dscMaxSliceWidth = 0x08u; // 2560 px
+		d.dscPeakThroughput0 = 0x0eu; // 1000 MP/s
+		assert(rdna4modeset::chooseDscSlicesH(2560u, d, t1440p165.pixelClockHz) == 1u);
+		assert(rdna4modeset::chooseDscSlicesH(2560u, d, t1440p240.pixelClockHz) == 0u);
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d, t4k144.pixelClockHz) == 0u);
+	}
+
+	// 4. Peak throughput Mode 0 (0x006B[3:0]) per-slice gating
+	{
+		auto d = base;
+		d.dscPeakThroughput0 = 0x00u; // Mode 0 unsupported
+		assert(rdna4modeset::chooseDscSlicesH(3840u, d, t4k144.pixelClockHz) == 0u);
+		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscPeakThroughput0 = 0x01u; // 340 MP/s per slice -> 1360 MHz @ 4 slices
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == 1360000000ULL);
+		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
+		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+
+		d.dscPeakThroughput0 = 0x0fu; // 170 MP/s per slice -> 680 MHz @ 4 slices (< HBR3 uncompressed)
+		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		// 2-slice-only sink: 400 MP/s * 2 = 800 MHz rejects 4K@144, 800 MP/s * 2 = 1600 MHz accepts 2 slices
+		d.dscSliceCap1 = 0x02u;
+		d.dscPeakThroughput0 = 0x02u; // 400 MP/s
+		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+		d.dscPeakThroughput0 = 0x0au; // 800 MP/s
+		const auto p2 = rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax);
+		assert(p2.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p2.dscSlicesH == 2u);
+	}
+
+	// 5. RC buffer capacity (0x0062/0x0063)
+	{
+		auto d = base;
+		d.dscRcBufBlkSize = 0x00u; // 1 KiB
+		d.dscRcBufSize = 0x00u;    // 1 block = 1 KiB (8192 bits) -> too small
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d.dscRcBufSize = 0x01u; // 2 blocks = 2 KiB (16384 bits): 4K 4-slice (15036 b) fits, 2-slice (19836 b) does not
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		d.dscSliceCap1 = 0x02u; // 2-slice only
+		d.dscPeakThroughput0 = 0x0au; // 800 MP/s
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+
+		d.dscRcBufBlkSize = 0x02u; // 16 KiB
+		d.dscRcBufSize = 0x00u;    // 1 block = 16 KiB -> fits 2-slice easily
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+	}
+
+	// 6. Min BPP increment (0x006F[2:0]) and DSC rev (0x0061)
+	{
+		auto d = base;
+		d.dscMinBppInc = 0x04u; // 1/1 bpp (step 16): 12.0 bpp passes, 10.5 bpp fails
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 12u * 16u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 10u * 16u + 8u));
+
+		d.dscMinBppInc = 0x78u | 0x03u; // upper DP 2.0 bits set + 1/2 bpp (step 8)
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 10u * 16u + 8u));
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 10u, 10u * 16u + 4u));
+
+		d.dscMinBppInc = 0x05u; // reserved
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
+
+		d = base;
+		d.dscRev = 0x00u;
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		d.dscRev = 0x12u; // major=2 != 1 -> rejected
+		assert(!rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u));
+		d.dscRev = 0x11u; // DSC 1.1 -> accepted with versionMinor=1
+		rdna4modeset::DscValidatedConfig cfg {};
+		assert(rdna4modeset::validateDscSinkCaps(t4k160, d, 8u, 192u, &cfg));
+		assert(cfg.dscVersionMinor == 1u);
+	}
+}
+
+void testDscRejectBeforeTeardownAndBlockPredHw() {
+	const auto out = makeOut();
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const uint32_t db = out.dig * rdna4modeset::kSeg2DigStride;
+
+	// Case 1: Unsupported DSC sinks MUST fail closed in applyMode() with ZERO register writes / teardown
+	auto verifyZeroTeardown = [&](const rdna4aux::DpcdCaps &badDpcd) {
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const uint32_t origStream = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db];
+		const uint32_t origHTot = mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal];
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, badDpcd, t4k160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kUnsupported);
+		assert(!r.rolledBack);
+		assert(mock.totalWrites == 0u);
+		assert(mock.phyDisableCalls == 0u && mock.phyEnableCalls == 0u);
+		assert(mock.raiseClocksCalls == 0u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db] == origStream);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal] == origHTot);
+		assert(mock.dpcd[0x0160u] == 0x00u);
+	};
+	{
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscColorFormatCap = 0x10u; // no RGB
+		verifyZeroTeardown(d);
+	}
+	{
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscColorDepthCap = 0x04u; // 10 bpc only, no 8 bpc
+		verifyZeroTeardown(d);
+	}
+	{
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscPeakThroughput0 = 0x01u; // 340 MP/s * 4 = 1360 MHz < 1408 MHz
+		verifyZeroTeardown(d);
+	}
+	{
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscMaxSliceWidth = 0x02u; // 640 px < 960 px
+		verifyZeroTeardown(d);
+	}
+
+	// Case 2: blockPred=0 vs blockPred=1 propagates to both HW DSCC_PPS_CONFIG1 bit 13 and VPG PPS byte 4 bit 5
+	for (uint8_t bp = 0u; bp <= 1u; ++bp) {
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscBlockPred = bp;
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kOk && r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
+		const uint32_t ppsCfg1 = mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + 1u];
+		assert((ppsCfg1 & (1u << 12)) != 0u); // CONVERT_RGB = 1
+		assert(((ppsCfg1 >> 13) & 1u) == bp); // BLOCK_PRED_ENABLE matches DPCD 0x0066[0]
+		assert(mock.vpgPpsValid);
+		assert(mock.vpgPps[4] == (bp ? 0x30u : 0x10u));
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// Case 3: DSC 1.1 sink (0x0061 = 0x11) emits version_minor=1 and clears ALTERNATE_ICH_ENCODING_EN (bit 8)
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscRev = 0x11u;
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kOk);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Cfg0] & (1u << 8)) == 0u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0] & 0xffu) == 0x11u);
+		assert(mock.vpgPpsValid && mock.vpgPps[0] == 0x11u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
+void testLineBufDepthDecodeAndOverflowFix() {
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const auto out0 = makeOut();
+
+	// 1. End-to-end DPCD 0x0065 decoding through applyMode(): 0x00->9, 0x08->8, 0x04->13, 0x07->16 clamped to 13
+	struct LbCase { uint8_t raw65; uint32_t expectEncoded; };
+	static constexpr LbCase kCases[] = {
+		{ 0x00u, 9u },  // code 0 is 9 bits (must NOT default to 13!)
+		{ 0x08u, 8u },  // code 8 is 8 bits (must NOT produce 16 or 13!)
+		{ 0x04u, 13u }, // code 4 is 13 bits
+		{ 0x07u, 13u }, // code 7 is 16 bits, clamped to DCN 4.01 encoder max 13 bits
+	};
+	for (const auto &c : kCases) {
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscLineBufDepth = c.raw65;
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out0, d, t4k160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kOk);
+		const uint32_t pps0 = mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0];
+		assert(((pps0 >> 24) & 0x0fu) == c.expectEncoded);
+		assert(((pps0 >> 28) & 0x0fu) == 8u);
+		assert(mock.vpgPpsValid && mock.vpgPps[3] == static_cast<uint8_t>((8u << 4) | c.expectEncoded));
+		assert(mock.deniedWrites == 0u);
+	}
+	// Reserved DPCD 0x0065 code (0x09..0x0f) must fail closed before teardown
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dscLineBufDepth = 0x09u;
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out0, d, t4k160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kUnsupported && !r.rolledBack && mock.totalWrites == 0u);
+	}
+
+	// 2. Direct lineBufDepth=13 vs lineBufDepth=16 encoding across 8/10/12 bpc in both PPS byte 3
+	//    and HW DSCC_PPS_CONFIG0 (tested on OTG0/DIG1 and non-zero OTG2/DIG2 for pipe generality).
+	const uint32_t testOtgs[2] = { 0u, 2u };
+	const uint32_t testBpcs[3] = { 8u, 10u, 12u };
+	for (uint32_t otgIdx : testOtgs) {
+		MockDcn mock;
+		mock.otg = otgIdx;
+		mock.dig = (otgIdx == 0u) ? 1u : 2u;
+		mock.aux = mock.dig;
+		mock.hpd = mock.dig;
+		mock.initLiveMiMonitor4k60();
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.isDp = true;
+		out.otg = mock.otg;
+		out.dig = mock.dig;
+		out.link = mock.dig;
+		out.aux = mock.aux;
+		out.hpd = mock.hpd;
+		out.auxValid = true;
+		const uint32_t ppsBase = kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + mock.otg * rdna4modeset::kSeg2DscStride;
+
+		for (uint32_t bpc : testBpcs) {
+			rdna4modeset::DscParams dp {};
+			assert(rdna4modeset::computeDscParams(3840u, 2160u, 4u, 108u, 13u, &dp, false, 2u));
+			dp.bpc = bpc;
+
+			// lineBufDepth = 13 -> encoded nibble 0x0d, bpc intact
+			dp.lineBufDepth = 13u;
+			uint8_t pps13[128] {};
+			rdna4modeset::packDscPps128(dp, pps13);
+			assert(pps13[3] == static_cast<uint8_t>((bpc << 4) | 0x0du));
+			assert(rdna4modeset::configureDscHardware(mock.makeHw(), out, true, &dp));
+			const uint32_t hw13 = mock.regs[ppsBase + 0u];
+			assert(((hw13 >> 24) & 0x0fu) == 13u);
+			assert(((hw13 >> 28) & 0x0fu) == bpc);
+			assert(hw13 == (0x00000012u | (13u << 24) | (bpc << 28)));
+			assert(mock.vpgPps[3] == pps13[3]);
+
+			// lineBufDepth = 16 -> encoded nibble 0x00, ZERO overflow into bit 28 (bpc preserved!)
+			dp.lineBufDepth = 16u;
+			uint8_t pps16[128] {};
+			rdna4modeset::packDscPps128(dp, pps16);
+			assert(pps16[3] == static_cast<uint8_t>((bpc << 4) | 0x00u));
+			assert(rdna4modeset::configureDscHardware(mock.makeHw(), out, true, &dp));
+			const uint32_t hw16 = mock.regs[ppsBase + 0u];
+			assert(((hw16 >> 24) & 0x0fu) == 0u);
+			assert(((hw16 >> 28) & 0x0fu) == bpc);
+			assert(hw16 == (0x00000012u | (bpc << 28)));
+			assert(mock.vpgPps[3] == pps16[3]);
+			assert(mock.deniedWrites == 0u);
+		}
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -668,6 +1039,9 @@ int main() {
 	testTimingRegsMatchesHardware4k60Golden();
 	testEndToEndSwitchesAndAllowlist();
 	testFailureRollbacksRestoreExactState();
+	testDscCapabilityGating();
+	testDscRejectBeforeTeardownAndBlockPredHw();
+	testLineBufDepthDecodeAndOverflowFix();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

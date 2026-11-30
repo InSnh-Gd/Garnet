@@ -283,7 +283,12 @@ int main() {
 
 	// Populate DPCD: rev 1.4, HBR3 max 4 lanes, HBR2 currently active, DSC 1.2a supported, UHBR10+13.5.
 	hw.dpcd00[0] = 0x14u; hw.dpcd00[1] = 0x1eu; hw.dpcd00[2] = 0x84u; hw.dpcd00[6] = 0x03u; hw.dpcd00[14] = 0x80u;
-	hw.dpcd60[0] = 0x01u; hw.dpcd60[1] = 0x12u; hw.dpcd60[4] = 0x0fu;
+	hw.dpcd60[0] = 0x01u; hw.dpcd60[1] = 0x21u; // DSC 1.2 (major=1 [3:0], minor=2 [7:4])
+	hw.dpcd60[2] = 0x01u; hw.dpcd60[3] = 0x01u; // 4 KiB * 2 blocks = 8 KiB RC buffer
+	hw.dpcd60[4] = 0x0fu; hw.dpcd60[5] = 0x04u; // 1/2/4 slices, 13-bit line buffer
+	hw.dpcd60[6] = 0x01u; hw.dpcd60[9] = 0x01u; // block pred, RGB
+	hw.dpcd60[10] = 0x0eu; hw.dpcd60[11] = 0x02u; // 8/10/12 bpc, 400 MP/s Mode 0
+	hw.dpcd60[12] = 0x08u; hw.dpcd60[13] = 0x01u; hw.dpcd60[15] = 0x00u; // 2560 px max slice, 16-slice cap2, 1/16 bpp
 	hw.dpcd100[0] = 0x14u; hw.dpcd100[1] = 0x84u;
 	hw.dpcd202[0] = 0x77u; hw.dpcd202[1] = 0x77u; hw.dpcd202[2] = 0x01u;
 	hw.dpcd2200[1] = 0x1eu; hw.dpcd2200[2] = 0x84u;
@@ -370,10 +375,58 @@ int main() {
 	expect_u("DPCD caps read succeeds", rcDpcd, rdna4aux::kOk);
 	expect(dpcd.valid && dpcd.dpcdRev == 0x14u && dpcd.maxLinkRate == 0x1eu && dpcd.maxLaneCount == 4u, "DPCD rev 1.4 HBR3 4-lane");
 	expect(dpcd.curLinkBwSet == 0x14u && dpcd.curLaneCountSet == 4u, "active link HBR2 4-lane");
-	expect(dpcd.dscSupported && dpcd.dscRev == 0x12u, "DSC 1.2a decoded");
+	expect(dpcd.dscSupported && dpcd.dscRev == 0x21u, "DSC 1.2a rev decoded");
+	expect_u("DSC major rev", rdna4aux::dscMajorRev(dpcd.dscRev), 1u);
+	expect_u("DSC minor rev", rdna4aux::dscMinorRev(dpcd.dscRev), 2u);
+	expect_u("DSC RC buf bytes", rdna4aux::dscRcBufBytes(dpcd.dscRcBufBlkSize, dpcd.dscRcBufSize), 8192u);
+	expect_u("DSC linebuf depth from 0x0065", rdna4aux::dscLineBufDepthBits(dpcd.dscLineBufDepth), 13u);
+	expect(dpcd.dscBlockPred == 0x01u && rdna4aux::dscSupportsRgb(dpcd.dscColorFormatCap), "DSC block pred + RGB decoded");
+	expect(rdna4aux::dscSupportsBpc(dpcd.dscColorDepthCap, 8u) &&
+	       rdna4aux::dscSupportsBpc(dpcd.dscColorDepthCap, 10u) &&
+	       rdna4aux::dscSupportsBpc(dpcd.dscColorDepthCap, 12u), "DSC 8/10/12 bpc decoded");
+	expect_u("DSC Mode 0 peak throughput", rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0), 400u);
+	expect_u("DSC max slice width", rdna4aux::dscMaxSliceWidthPx(dpcd.dscMaxSliceWidth), 2560u);
+	expect_u("DSC bpp increment x16", rdna4aux::dscBppIncrementX16(dpcd.dscMinBppInc), 1u);
 	expect(dpcd.uhbrValid && dpcd.uhbrRates == 0x05u, "UHBR10+13.5 decoded");
 	expect_u("HBR2 4-lane payload kbps", rdna4aux::payloadKbps8b10b(0x14u, 4u), 17280000ULL);
 	expect_u("HBR3 4-lane payload kbps", rdna4aux::payloadKbps8b10b(0x1eu, 4u), 25920000ULL);
+
+	// 6b. Exhaustive DPCD 0x0062..0x006F decoder boundary checks (DP 1.4 / DSC 1.2a).
+	static constexpr uint32_t kExpectedLb[16] = {
+		9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 8u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+	};
+	for (uint8_t code = 0u; code < 16u; ++code) {
+		expect_u("dscLineBufDepthBits exact DP 1.4 map", rdna4aux::dscLineBufDepthBits(code), kExpectedLb[code]);
+		expect_u("dscLineBufDepthBits ignores upper nibble", rdna4aux::dscLineBufDepthBits(static_cast<uint8_t>(0xf0u | code)), kExpectedLb[code]);
+	}
+	static constexpr uint32_t kExpectedPeak[16] = {
+		0u, 340u, 400u, 450u, 500u, 550u, 600u, 650u, 700u, 750u, 800u, 850u, 900u, 950u, 1000u, 170u
+	};
+	for (uint8_t code = 0u; code < 16u; ++code) {
+		expect_u("dscPeakThroughputMode0Mps exact DP 1.4a map", rdna4aux::dscPeakThroughputMode0Mps(code), kExpectedPeak[code]);
+		expect_u("dscPeakThroughputMode0Mps masks upper nibble", rdna4aux::dscPeakThroughputMode0Mps(static_cast<uint8_t>(0xa0u | code)), kExpectedPeak[code]);
+	}
+	expect_u("dscRcBufBytes 1KiB x 1", rdna4aux::dscRcBufBytes(0u, 0u), 1024u);
+	expect_u("dscRcBufBytes 1KiB x 2", rdna4aux::dscRcBufBytes(0u, 1u), 2048u);
+	expect_u("dscRcBufBytes 16KiB x 1", rdna4aux::dscRcBufBytes(2u, 0u), 16384u);
+	expect_u("dscRcBufBytes 64KiB x 2", rdna4aux::dscRcBufBytes(3u, 1u), 131072u);
+	expect_u("dscMaxSliceWidthPx 0 -> 2560 baseline", rdna4aux::dscMaxSliceWidthPx(0u), 2560u);
+	expect_u("dscMaxSliceWidthPx 3 -> 960", rdna4aux::dscMaxSliceWidthPx(3u), 960u);
+	expect_u("dscBppIncrementX16 0..4 with upper DP2.0 bits masked", rdna4aux::dscBppIncrementX16(0x78u | 0u), 1u);
+	expect_u("dscBppIncrementX16 1/2 bpp with upper bits masked", rdna4aux::dscBppIncrementX16(0x78u | 3u), 8u);
+	expect_u("dscBppIncrementX16 1/1 bpp", rdna4aux::dscBppIncrementX16(4u), 16u);
+	expect_u("dscBppIncrementX16 reserved 5..7 -> 0", rdna4aux::dscBppIncrementX16(5u), 0u);
+	expect(rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 1u) &&
+	       rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 2u) &&
+	       rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 4u) &&
+	       !rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 8u) &&
+	       rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 16u) &&
+	       rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 24u) &&
+	       !rdna4aux::dscSinkSupportsSlices(0x0bu, 0x05u, 3u), "dscSinkSupportsSlices bit map");
+	expect(!rdna4aux::dscSupportsRgb(0x00u) && !rdna4aux::dscSupportsRgb(0x10u) && rdna4aux::dscSupportsRgb(0x11u), "dscSupportsRgb");
+	expect(rdna4aux::dscSupportsBpc(0x02u, 8u) && !rdna4aux::dscSupportsBpc(0x02u, 10u) &&
+	       !rdna4aux::dscSupportsBpc(0x02u, 12u) && rdna4aux::dscSupportsBpc(0x04u, 10u) &&
+	       rdna4aux::dscSupportsBpc(0x08u, 12u) && !rdna4aux::dscSupportsBpc(0x0eu, 6u), "dscSupportsBpc");
 
 	// 7. CVT-RBv2 generator sanity check (3840x2160@120Hz fits HBR3 uncompressed; 4K@160Hz compacts into 352 kHz / 1420 MHz).
 	const rdna4edidmodes::DetailedTiming cvt120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u);

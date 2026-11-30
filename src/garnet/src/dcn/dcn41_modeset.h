@@ -162,9 +162,12 @@ struct ModePlan {
 	uint8_t targetLanes;      // 1, 2, or 4
 	bool useDsc;
 	bool useFec;
-	uint32_t dscSlicesH;      // 2 or 4 horizontal slices when useDsc
+	bool dscBlockPred;        // DPCD 0x0066 bit 0
+	uint32_t dscVersionMinor; // 1 = DSC 1.1, 2 = DSC 1.2
+	uint32_t dscSlicesH;      // 1, 2, or 4 horizontal slices when useDsc
 	uint32_t dscSliceHeight;  // e.g. 108 for 2160p
 	uint32_t dscBppX16;       // 12 * 16 = 192 (12.0 bpp)
+	uint32_t dscLineBufDepth; // min(sink, kDcn41MaxLineBufDepth)
 	uint32_t needDispClkKhz;
 	uint32_t needDppClkKhz;
 };
@@ -179,6 +182,8 @@ struct DscParams {
 	uint32_t bpc;
 	uint32_t bppX16;
 	uint32_t lineBufDepth;
+	uint32_t dscVersionMinor;   // 1 = DSC 1.1, 2 = DSC 1.2 (0 defaults to 2)
+	bool blockPredEnable;       // DPCD 0x0066 bit 0
 	uint32_t sliceChunkSize;
 	uint32_t initialXmitDelay;
 	uint32_t initialDecDelay;
@@ -206,20 +211,57 @@ struct DscParams {
 	int8_t rangeBpgOffset[15];
 };
 
-// Choose horizontal slice count supported by sink DPCD 0x0064/0x006c for a given width.
-inline uint32_t chooseDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dpcd) {
-	// DPCD 0x0064: bit 1 = 2 slices, bit 3 = 4 slices. DPCD 0x006c: max slice width * 320 px.
-	const uint32_t maxSliceW = dpcd.dscMaxSliceWidth ? static_cast<uint32_t>(dpcd.dscMaxSliceWidth) * 320u : 2560u;
-	if ((width % 4u) == 0u && (dpcd.dscSliceCap1 & 0x08u) != 0u && (width / 4u) <= maxSliceW) {
-		return 4u;
+// Single-DSCC DCN 4.01 hardware ceilings (dcn401_dsc).
+constexpr uint32_t kDcn41MaxLineBufDepth = 13u;
+constexpr uint32_t kDcn41MaxSliceWidth   = 5120u;
+
+// VESA DSC 1.2a PPS byte 3[3:0] and DSCC_PPS_CONFIG0[27:24]: 16-bit line buffer encodes as 0.
+inline uint32_t encodeDscLineBufDepth(uint32_t bits) {
+	return (bits == 16u) ? 0u : (bits & 0x0fu);
+}
+
+struct DscSinkStatic {
+	uint32_t dscVersionMinor;       // 1 = DSC 1.1, 2 = DSC 1.2
+	uint32_t lineBufDepth;          // min(sink, kDcn41MaxLineBufDepth)
+	uint32_t peakThroughputMps;     // per-slice Mode 0 throughput (MP/s)
+	uint32_t maxSlicesSingleEngine; // highest sink-supported count in {4, 2, 1}
+	uint64_t rcBufBits;             // sink per-slice RC buffer capacity in bits
+	bool blockPredEnable;           // DPCD 0x0066 bit 0
+};
+
+struct DscValidatedConfig {
+	uint32_t dscVersionMinor; // 1 = DSC 1.1, 2 = DSC 1.2
+	uint32_t slicesH;         // 1, 2, or 4
+	uint32_t sliceHeight;
+	uint32_t bpc;
+	uint32_t bppX16;
+	uint32_t lineBufDepth;    // min(sink, kDcn41MaxLineBufDepth)
+	bool blockPredEnable;
+};
+
+// Choose horizontal slice count supported by sink DPCD 0x0064/0x006C (and 0x006B when pixelClockHz > 0)
+// within single-DSCC DCN 4.01 limits (1, 2, or 4 slices; max slice width 5120 px). Returns 0 if unsupported.
+inline uint32_t chooseDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dpcd,
+                                 uint64_t pixelClockHz = 0ULL) {
+	if (!width) return 0u;
+	const uint32_t sinkMaxSliceW = rdna4aux::dscMaxSliceWidthPx(dpcd.dscMaxSliceWidth);
+	const uint32_t maxSliceW = (sinkMaxSliceW < kDcn41MaxSliceWidth) ? sinkMaxSliceW : kDcn41MaxSliceWidth;
+	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0);
+	if (pixelClockHz > 0ULL && peakMps == 0u) return 0u;
+
+	static constexpr uint32_t kCandidates[] = { 4u, 2u, 1u };
+	for (uint32_t slices : kCandidates) {
+		if ((width % slices) != 0u) continue;
+		if (!rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, slices)) continue;
+		const uint32_t sliceW = width / slices;
+		if (sliceW == 0u || sliceW > maxSliceW) continue;
+		if (pixelClockHz > 0ULL &&
+		    pixelClockHz > static_cast<uint64_t>(peakMps) * 1000000ULL * slices) {
+			continue;
+		}
+		return slices;
 	}
-	if ((width % 2u) == 0u && (dpcd.dscSliceCap1 & 0x02u) != 0u && (width / 2u) <= maxSliceW) {
-		return 2u;
-	}
-	// Fallback: if sink advertises DSC but left slice cap bits minimal, 4 slices on 4K (960px) is VESA standard.
-	if ((width % 4u) == 0u && width >= 2560u) return 4u;
-	if ((width % 2u) == 0u) return 2u;
-	return 1u;
+	return 0u;
 }
 
 inline uint32_t chooseDscSliceHeight(uint32_t height) {
@@ -228,6 +270,113 @@ inline uint32_t chooseDscSliceHeight(uint32_t height) {
 		if (h <= height && (height % h) == 0u) return h;
 	}
 	return 8u;
+}
+
+inline bool computeDscParams(uint32_t picW, uint32_t picH,
+                             uint32_t numSlicesH, uint32_t sliceH,
+                             uint32_t sinkLineBufDepthBits,
+                             DscParams *out,
+                             bool blockPredEnable = true,
+                             uint32_t dscVersionMinor = 2u);
+
+// Validate static sink RGB DSC capabilities (DPCD 0x0060..0x006F) for a target bpc and bppX16.
+// Zero-field policy per VESA DP 1.4:
+//   - 0x0062/0x0063: 0 is valid ((reg+1) * block bytes); 1 KiB (8192 bits) fails the >8192-bit RC gate.
+//   - 0x0065: 0 decodes to 9 bits (0..7 -> 9..16, 8 -> 8, 9..15 invalid).
+//   - 0x0066: 0 disables block prediction rather than rejecting DSC.
+//   - 0x006C: 0 means unspecified -> DP 1.4 baseline 2560 px; non-zero enforces reg * 320 px.
+//   - 0x006F: 0 decodes to 1/16 bpp increment (0..4 valid, 5..7 invalid).
+//   - 0x0060/0x0061/0x0064/0x0069/0x006A/0x006B: 0 means unsupported -> rejected fail-closed.
+inline bool validateDscSinkStatic(const rdna4aux::DpcdCaps &dpcd,
+                                  uint32_t bpc, uint32_t bppX16,
+                                  DscSinkStatic *out = nullptr) {
+	if (!dpcd.valid || !dpcd.dscSupported) return false;
+	const uint8_t revMajor = rdna4aux::dscMajorRev(dpcd.dscRev);
+	const uint8_t revMinor = rdna4aux::dscMinorRev(dpcd.dscRev);
+	if (revMajor != 1u || revMinor < 1u) return false;
+	if (!rdna4aux::dscSupportsRgb(dpcd.dscColorFormatCap)) return false;
+	if (!rdna4aux::dscSupportsBpc(dpcd.dscColorDepthCap, bpc)) return false;
+
+	const uint32_t sinkLbBits = rdna4aux::dscLineBufDepthBits(dpcd.dscLineBufDepth);
+	if (sinkLbBits < 8u) return false;
+
+	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0);
+	if (peakMps == 0u) return false;
+
+	const uint32_t bppStepX16 = rdna4aux::dscBppIncrementX16(dpcd.dscMinBppInc);
+	if (bppStepX16 == 0u || bppX16 < 8u * 16u || bppX16 >= bpc * 3u * 16u ||
+	    (bppX16 % bppStepX16) != 0u) {
+		return false;
+	}
+
+	const uint64_t rcBufBits = static_cast<uint64_t>(
+	    rdna4aux::dscRcBufBytes(dpcd.dscRcBufBlkSize, dpcd.dscRcBufSize)) * 8ULL;
+	if (rcBufBits <= 8192ULL) return false;
+
+	uint32_t maxSlices = 0u;
+	if (rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 4u)) maxSlices = 4u;
+	else if (rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 2u)) maxSlices = 2u;
+	else if (rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 1u)) maxSlices = 1u;
+	if (maxSlices == 0u) return false;
+
+	if (out) {
+		out->dscVersionMinor = (revMinor == 1u) ? 1u : 2u;
+		out->lineBufDepth = (sinkLbBits > kDcn41MaxLineBufDepth) ? kDcn41MaxLineBufDepth : sinkLbBits;
+		out->peakThroughputMps = peakMps;
+		out->maxSlicesSingleEngine = maxSlices;
+		out->rcBufBits = rcBufBits;
+		out->blockPredEnable = (dpcd.dscBlockPred & 0x01u) != 0u;
+	}
+	return true;
+}
+
+// Validate sink DPCD 0x0060..0x006F capabilities against a concrete timing, bpc (8/10/12), and bppX16.
+inline bool validateDscSinkCaps(const rdna4edidmodes::DetailedTiming &t,
+                                const rdna4aux::DpcdCaps &dpcd,
+                                uint32_t bpc, uint32_t bppX16,
+                                DscValidatedConfig *out = nullptr) {
+	if (!t.width || !t.height || !t.pixelClockHz) return false;
+	DscSinkStatic stat {};
+	if (!validateDscSinkStatic(dpcd, bpc, bppX16, &stat)) return false;
+
+	const uint32_t slicesH = chooseDscSlicesH(t.width, dpcd, t.pixelClockHz);
+	if (slicesH == 0u) return false;
+	const uint32_t sliceH = chooseDscSliceHeight(t.height);
+	if (sliceH == 0u || (t.height % sliceH) != 0u) return false;
+
+	uint64_t requiredRcBits = 0ULL;
+	if (bpc == 8u && bppX16 == 12u * 16u) {
+		DscParams check {};
+		if (!computeDscParams(t.width, t.height, slicesH, sliceH, stat.lineBufDepth,
+		                      &check, stat.blockPredEnable, stat.dscVersionMinor)) {
+			return false;
+		}
+		requiredRcBits = check.rcBufferModelSize;
+	} else {
+		const uint32_t sliceW = t.width / slicesH;
+		const uint32_t groupsPerLine = (sliceW + 2u) / 3u;
+		if (bppX16 == 12u * 16u) {
+			// VESA DSC 1.2a Table E-4 12.0 bpp uses identical HRD buffer terms across 8/10/12 bpc.
+			const uint32_t rbsMin = (8192u - 2048u) + ((341u * bppX16 + 15u) / 16u) +
+			                        groupsPerLine * 15u;
+			const uint32_t hrdDelay = (rbsMin * 16u + bppX16 - 1u) / bppX16;
+			requiredRcBits = (hrdDelay * bppX16) / 16u;
+		} else {
+			requiredRcBits = 8192ULL + static_cast<uint64_t>(groupsPerLine) * 12ULL;
+		}
+	}
+	if (requiredRcBits > stat.rcBufBits) return false;
+
+	if (out) {
+		out->dscVersionMinor = stat.dscVersionMinor;
+		out->slicesH = slicesH;
+		out->sliceHeight = sliceH;
+		out->bpc = bpc;
+		out->bppX16 = bppX16;
+		out->lineBufDepth = stat.lineBufDepth;
+		out->blockPredEnable = stat.blockPredEnable;
+	}
+	return true;
 }
 
 // Plan the exact hardware link, clock, and compression tier for a target timing.
@@ -275,9 +424,10 @@ inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
 		}
 	}
 
-	// Tier 3: 4-lane HBR3 + FEC (97% net = 25.14 Gbps) + DSC 1.2a @ 12.0 bpp (up to ~2050 MHz pixel clock!).
-	if (allowRetrain && allowDsc && dpcd.valid && dpcd.dscSupported &&
-	    maxRate >= 0x1eu && maxLanes >= 4u) {
+	// Tier 3: 4-lane HBR3 + FEC (97% net = 25.14 Gbps) + DSC 1.2a @ 12.0 bpp, gated by DPCD 0x0060..0x006F.
+	DscValidatedConfig dscCfg {};
+	if (allowRetrain && allowDsc && maxRate >= 0x1eu && maxLanes >= 4u &&
+	    validateDscSinkCaps(t, dpcd, 8u, 12u * 16u, &dscCfg)) {
 		const uint64_t hbr3FecCapKbps = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 97ULL) / 100ULL;
 		const uint64_t dsc12Kbps = (t.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
 		if (dsc12Kbps * 102ULL <= hbr3FecCapKbps * 100ULL) {
@@ -286,9 +436,12 @@ inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
 			p.targetLanes = 4u;
 			p.useDsc = true;
 			p.useFec = (dpcd.fecCap & 1u) != 0u;
-			p.dscSlicesH = chooseDscSlicesH(t.width, dpcd);
-			p.dscSliceHeight = chooseDscSliceHeight(t.height);
-			p.dscBppX16 = 12u * 16u;
+			p.dscBlockPred = dscCfg.blockPredEnable;
+			p.dscVersionMinor = dscCfg.dscVersionMinor;
+			p.dscSlicesH = dscCfg.slicesH;
+			p.dscSliceHeight = dscCfg.sliceHeight;
+			p.dscBppX16 = dscCfg.bppX16;
+			p.dscLineBufDepth = dscCfg.lineBufDepth;
 			return p;
 		}
 	}
@@ -322,9 +475,13 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 	if (allowRetrain && maxRate >= 0x1eu && maxLanes >= 4u) {
 		const uint64_t hbr3Hz = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 1000ULL * 1000ULL) / (24ULL * 1003ULL);
 		if (hbr3Hz > linkCapHz) linkCapHz = hbr3Hz;
-		if (allowDsc && dpcd.valid && dpcd.dscSupported) {
+		DscSinkStatic dscStat {};
+		if (allowDsc && validateDscSinkStatic(dpcd, 8u, 12u * 16u, &dscStat)) {
 			const uint64_t hbr3FecKbps = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 97ULL) / 100ULL;
-			const uint64_t dscHz = (hbr3FecKbps * 1000ULL * 100ULL) / (12ULL * 102ULL);
+			uint64_t dscHz = (hbr3FecKbps * 1000ULL * 100ULL) / (12ULL * 102ULL);
+			const uint64_t sinkPeakHz = static_cast<uint64_t>(dscStat.peakThroughputMps) * 1000000ULL *
+			                            static_cast<uint64_t>(dscStat.maxSlicesSingleEngine);
+			if (sinkPeakHz < dscHz) dscHz = sinkPeakHz;
 			if (dscHz > linkCapHz) linkCapHz = dscHz;
 		}
 	}
@@ -335,9 +492,13 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 inline bool computeDscParams(uint32_t picW, uint32_t picH,
                              uint32_t numSlicesH, uint32_t sliceH,
                              uint32_t sinkLineBufDepthBits,
-                             DscParams *out) {
+                             DscParams *out,
+                             bool blockPredEnable,
+                             uint32_t dscVersionMinor) {
 	if (!out || !picW || !picH || !numSlicesH || !sliceH) return false;
 	if ((picW % numSlicesH) != 0u || (picH % sliceH) != 0u) return false;
+	if (sinkLineBufDepthBits < 8u || sinkLineBufDepthBits > 16u) return false;
+	if (dscVersionMinor != 1u && dscVersionMinor != 2u) return false;
 	*out = DscParams {};
 
 	out->picWidth = picW;
@@ -348,7 +509,9 @@ inline bool computeDscParams(uint32_t picW, uint32_t picH,
 	out->sliceHeight = sliceH;
 	out->bpc = 8u;
 	out->bppX16 = 12u * 16u; // 12.0 bpp
-	out->lineBufDepth = (sinkLineBufDepthBits >= 9u && sinkLineBufDepthBits <= 13u) ? sinkLineBufDepthBits : 13u;
+	out->lineBufDepth = (sinkLineBufDepthBits > kDcn41MaxLineBufDepth) ? kDcn41MaxLineBufDepth : sinkLineBufDepthBits;
+	out->dscVersionMinor = dscVersionMinor;
+	out->blockPredEnable = blockPredEnable;
 
 	// VESA DSC 1.2a Table E-4 recommended parameters for 8 bpc RGB @ 12.0 bpp.
 	out->initialXmitDelay = 341u;
@@ -387,6 +550,7 @@ inline bool computeDscParams(uint32_t picW, uint32_t picH,
 	const uint32_t muxWordSize = 48u; // bpc <= 10
 	uint32_t numExtraMuxBits = 3u * (muxWordSize + (4u * out->bpc + 4u) - 2u);
 	const uint64_t sliceBits = 8ULL * out->sliceChunkSize * out->sliceHeight;
+	if (numExtraMuxBits > sliceBits) numExtraMuxBits = static_cast<uint32_t>(sliceBits);
 	while (numExtraMuxBits > 0u && ((sliceBits - numExtraMuxBits) % muxWordSize) != 0u) {
 		--numExtraMuxBits;
 	}
@@ -433,9 +597,11 @@ inline void packDscPps128(const DscParams &d, uint8_t pps[128]) {
 		pps[off]     = static_cast<uint8_t>((v >> 8) & 0xffu);
 		pps[off + 1] = static_cast<uint8_t>(v & 0xffu);
 	};
-	pps[0] = (1u << 4) | 2u;                                        // DSC v1.2
-	pps[3] = static_cast<uint8_t>((d.bpc << 4) | (d.lineBufDepth & 0x0fu));
-	pps[4] = static_cast<uint8_t>(((d.bppX16 >> 8) & 0x03u) | (1u << 4) | (1u << 5)); // convert_rgb=1, block_pred=1
+	const uint32_t verMinor = d.dscVersionMinor ? (d.dscVersionMinor & 0x0fu) : 2u;
+	pps[0] = static_cast<uint8_t>((1u << 4) | verMinor);
+	pps[3] = static_cast<uint8_t>(((d.bpc & 0x0fu) << 4) | encodeDscLineBufDepth(d.lineBufDepth));
+	pps[4] = static_cast<uint8_t>(((d.bppX16 >> 8) & 0x03u) | (1u << 4) |
+	                              (d.blockPredEnable ? (1u << 5) : 0u)); // convert_rgb=1
 	pps[5] = static_cast<uint8_t>(d.bppX16 & 0xffu);
 	put16(6u, d.picHeight);
 	put16(8u, d.picWidth);
@@ -880,16 +1046,24 @@ inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top | 1u)) return false;
 
 	// 3. Program DSCCIF0 + DSCC0 CONFIG0/1 + PPS_CONFIG0..22 (dsc401_set_config).
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + dscBase, (d->bpc << 16))) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + dscBase, ((d->bpc & 0x0fu) << 16))) return false;
+	const uint32_t verMinor = d->dscVersionMinor ? (d->dscVersionMinor & 0x0fu) : 2u;
 	const uint32_t ichReset = (d->numSlicesH > 1u) ? 0x0fu : 0u;
-	// DSC v1.2 requires ALTERNATE_ICH_ENCODING_EN = 1 (bit 8) per Linux dcn20_dsc.c / dcn401_dsc.c!
-	const uint32_t cfg0 = ichReset | (((d->numSlicesH - 1u) & 3u) << 4) | (1u << 8) | ((d->numSlicesV - 1u) << 16);
+	// DSC v1.2 sets ALTERNATE_ICH_ENCODING_EN = 1 (bit 8); DSC v1.1 keeps it 0.
+	const uint32_t altIch = (verMinor >= 2u) ? (1u << 8) : 0u;
+	const uint32_t slicesHCode = d->numSlicesH ? ((d->numSlicesH - 1u) & 3u) : 0u;
+	const uint32_t slicesVCode = d->numSlicesV ? (d->numSlicesV - 1u) : 0u;
+	const uint32_t cfg0 = ichReset | (slicesHCode << 4) | altIch | (slicesVCode << 16);
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dscc0Cfg0 + dscBase, cfg0)) return false;
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dscc0Cfg1 + dscBase, d->rcBufferModelSize & 0x3ffffu)) return false;
 
 	const uint32_t ppsBase = kSeg2Dscc0Pps0 + dscBase;
-	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 0u, 2u | (1u << 4) | (d->lineBufDepth << 24) | (d->bpc << 28));
-	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 1u, (d->bppX16 & 0x3ffu) | (1u << 12) | (1u << 13) | (d->sliceChunkSize << 16));
+	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 0u,
+	               verMinor | (1u << 4) | (encodeDscLineBufDepth(d->lineBufDepth) << 24) |
+	               ((d->bpc & 0x0fu) << 28));
+	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 1u,
+	               (d->bppX16 & 0x3ffu) | (1u << 12) | (d->blockPredEnable ? (1u << 13) : 0u) |
+	               (d->sliceChunkSize << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 2u, (d->picWidth & 0xffffu) | (d->picHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 3u, (d->sliceWidth & 0xffffu) | (d->sliceHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 4u, (d->initialXmitDelay & 0x3ffu) | (d->initialDecDelay << 16));
@@ -1105,8 +1279,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	DscParams dscParams {};
 	if (plan.useDsc) {
-		const uint32_t lbDepth = dpcd.dscLineBufDepth ? static_cast<uint32_t>((dpcd.dscLineBufDepth & 0x0fu) + 8u) : 13u;
-		if (!computeDscParams(target.width, target.height, plan.dscSlicesH, plan.dscSliceHeight, lbDepth, &dscParams)) {
+		if (!computeDscParams(target.width, target.height, plan.dscSlicesH, plan.dscSliceHeight,
+		                      plan.dscLineBufDepth, &dscParams,
+		                      plan.dscBlockPred, plan.dscVersionMinor)) {
 			res.status = kUnsupported;
 			return res;
 		}

@@ -697,9 +697,11 @@ void log_edid_and_dpcd(const rdna4aux::ActiveOutput &out,
 		         dpcd.tps3Supported ? 1u : 0u, dpcd.tps4Supported ? 1u : 0u, dpcd.fecCap,
 		         dpcd.curLinkBwSet, dpcd.curLaneCountSet, dpcd.curDscEnable,
 		         dpcd.laneStatus[0], dpcd.laneStatus[1], dpcd.laneStatus[2]);
-		RDNA4LOG("primaryfb: DPCD DSC=%u rev=0x%02x slice1=0x%02x slice2=0x%02x lineDepth=0x%02x maxW=0x%02x | extMaxRate=0x%02x extMaxLanes=%u UHBR valid=%u rates=0x%02x",
-		         dpcd.dscSupported ? 1u : 0u, dpcd.dscRev, dpcd.dscSliceCap1, dpcd.dscSliceCap2,
-		         dpcd.dscLineBufDepth, dpcd.dscMaxSliceWidth, dpcd.extMaxLinkRate, dpcd.extMaxLaneCount,
+		RDNA4LOG("primaryfb: DPCD DSC=%u rev=0x%02x rcBlk=0x%02x rcSz=0x%02x slice1=0x%02x slice2=0x%02x lineDepth=0x%02x blkPred=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x maxW=0x%02x bppInc=0x%02x | extMaxRate=0x%02x extMaxLanes=%u UHBR valid=%u rates=0x%02x",
+		         dpcd.dscSupported ? 1u : 0u, dpcd.dscRev, dpcd.dscRcBufBlkSize, dpcd.dscRcBufSize,
+		         dpcd.dscSliceCap1, dpcd.dscSliceCap2, dpcd.dscLineBufDepth, dpcd.dscBlockPred,
+		         dpcd.dscColorFormatCap, dpcd.dscColorDepthCap, dpcd.dscPeakThroughput0,
+		         dpcd.dscMaxSliceWidth, dpcd.dscMinBppInc, dpcd.extMaxLinkRate, dpcd.extMaxLaneCount,
 		         dpcd.uhbrValid ? 1u : 0u, dpcd.uhbrRates);
 	}
 }
@@ -851,6 +853,19 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 	}
 	if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
 		RDNA4LOG("primaryfb: setDisplayMode refused: SMU DAL clock caps unavailable");
+		if (ownDriver) driver->release();
+		return false;
+	}
+	const rdna4modeset::ModePlan prePlan = rdna4modeset::planMode(
+	    target, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true);
+	if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
+		RDNA4LOG("primaryfb: setDisplayMode refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz (dsc=%u rev=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x slice1=0x%02x maxW=0x%02x)",
+		         target.width, target.height,
+		         target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
+		         static_cast<unsigned long long>(target.pixelClockHz),
+		         fDpcdCaps.dscSupported ? 1u : 0u, fDpcdCaps.dscRev, fDpcdCaps.dscColorFormatCap,
+		         fDpcdCaps.dscColorDepthCap, fDpcdCaps.dscPeakThroughput0,
+		         fDpcdCaps.dscSliceCap1, fDpcdCaps.dscMaxSliceWidth);
 		if (ownDriver) driver->release();
 		return false;
 	}

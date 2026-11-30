@@ -136,6 +136,76 @@ inline uint64_t requiredRgbKbps(uint64_t pixelClockHz, uint32_t bpc) {
 	return (pixelClockHz * static_cast<uint64_t>(bpc) * 3ULL + 999ULL) / 1000ULL;
 }
 
+// DPCD 0x0061 (DP_DSC_REV): bits [3:0] major, bits [7:4] minor (0x11 = DSC 1.1, 0x21 = DSC 1.2).
+inline uint8_t dscMajorRev(uint8_t dscRev) { return dscRev & 0x0fu; }
+inline uint8_t dscMinorRev(uint8_t dscRev) { return static_cast<uint8_t>((dscRev >> 4) & 0x0fu); }
+
+// DPCD 0x0062[1:0] (1/4/16/64 KiB) and 0x0063 (blocks - 1): sink per-slice RC buffer size in bytes.
+inline uint32_t dscRcBufBytes(uint8_t rcBufBlkSize, uint8_t rcBufSize) {
+	const uint32_t blkBytes = 1024u << (2u * (rcBufBlkSize & 0x03u));
+	return (static_cast<uint32_t>(rcBufSize) + 1u) * blkBytes;
+}
+
+// DPCD 0x0064 (SLICE_CAP_1) and 0x006D (SLICE_CAP_2): horizontal slice counts supported by sink.
+inline bool dscSinkSupportsSlices(uint8_t sliceCap1, uint8_t sliceCap2, uint32_t slices) {
+	switch (slices) {
+		case 1u:  return (sliceCap1 & 0x01u) != 0u;
+		case 2u:  return (sliceCap1 & 0x02u) != 0u;
+		case 4u:  return (sliceCap1 & 0x08u) != 0u;
+		case 6u:  return (sliceCap1 & 0x10u) != 0u;
+		case 8u:  return (sliceCap1 & 0x20u) != 0u;
+		case 10u: return (sliceCap1 & 0x40u) != 0u;
+		case 12u: return (sliceCap1 & 0x80u) != 0u;
+		case 16u: return (sliceCap2 & 0x01u) != 0u;
+		case 20u: return (sliceCap2 & 0x02u) != 0u;
+		case 24u: return (sliceCap2 & 0x04u) != 0u;
+		default:  return false;
+	}
+}
+
+// DPCD 0x0065[3:0] (DP_DSC_LINE_BUF_BIT_DEPTH): 0..7 -> 9..16 bits, 8 -> 8 bits, 9..15 -> invalid (0).
+inline uint32_t dscLineBufDepthBits(uint8_t raw) {
+	const uint8_t code = raw & 0x0fu;
+	if (code <= 7u) return 9u + static_cast<uint32_t>(code);
+	if (code == 8u) return 8u;
+	return 0u;
+}
+
+// DPCD 0x0069 (DP_DSC_DEC_COLOR_FORMAT_CAP): bit 0 = RGB.
+inline bool dscSupportsRgb(uint8_t colorFormatCap) {
+	return (colorFormatCap & 0x01u) != 0u;
+}
+
+// DPCD 0x006A (DP_DSC_DEC_COLOR_DEPTH_CAP): bit 1 = 8 bpc, bit 2 = 10 bpc, bit 3 = 12 bpc.
+inline bool dscSupportsBpc(uint8_t colorDepthCap, uint32_t bpc) {
+	switch (bpc) {
+		case 8u:  return (colorDepthCap & 0x02u) != 0u;
+		case 10u: return (colorDepthCap & 0x04u) != 0u;
+		case 12u: return (colorDepthCap & 0x08u) != 0u;
+		default:  return false;
+	}
+}
+
+// DPCD 0x006B[3:0] (DP_DSC_PEAK_THROUGHPUT Mode 0 for RGB/4:4:4): per-slice throughput in MP/s (0 = unsupported).
+inline uint32_t dscPeakThroughputMode0Mps(uint8_t peakThroughput0) {
+	static constexpr uint16_t kMode0Mps[16] = {
+		0u, 340u, 400u, 450u, 500u, 550u, 600u, 650u,
+		700u, 750u, 800u, 850u, 900u, 950u, 1000u, 170u
+	};
+	return kMode0Mps[peakThroughput0 & 0x0fu];
+}
+
+// DPCD 0x006C (DP_DSC_MAX_SLICE_WIDTH): units of 320 px; 0 = unspecified (DP 1.4 minimum baseline 2560 px).
+inline uint32_t dscMaxSliceWidthPx(uint8_t maxSliceWidth) {
+	return maxSliceWidth ? static_cast<uint32_t>(maxSliceWidth) * 320u : 2560u;
+}
+
+// DPCD 0x006F[2:0] (DP_DSC_BITS_PER_PIXEL_INC): step in 1/16 bpp units (1, 2, 4, 8, 16); 5..7 -> invalid (0).
+inline uint32_t dscBppIncrementX16(uint8_t minBppInc) {
+	const uint8_t code = minBppInc & 0x07u;
+	return (code <= 4u) ? (1u << code) : 0u;
+}
+
 inline uint32_t auxReg(uint32_t inst, uint32_t reg) {
 	return kAuxBase0 + inst * kAuxStride + reg;
 }
