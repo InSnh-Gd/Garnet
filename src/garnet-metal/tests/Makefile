@@ -44,6 +44,7 @@ NOARG_TESTS := \
   test-sparse-metal \
   test-swizzle-placement \
   test-vertex-divisor \
+  test-vulkan-mc-audit \
   test-workgroup-spec \
   test-xlate-v4
 
