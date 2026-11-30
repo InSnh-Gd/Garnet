@@ -1420,6 +1420,38 @@ static void test_sbt_size_and_absolute_alignment(void) {
     CHECK(!rdna4rtr_sbt_plan(&limits, wide, 0x10000, 4096, &layout), "reject stride above device limit");
     const rdna4rtr_sbt_section two_raygen[RDNA4RTR_SBT_SECTION_COUNT] = {{2, 0}};
     CHECK(!rdna4rtr_sbt_plan(&limits, two_raygen, 0x10000, 4096, &layout), "raygen is exactly one record");
+
+    /* Multi-group SBT with 2 hit groups (triangle + procedural) and 2 callables. */
+    const rdna4rtr_sbt_section multi[RDNA4RTR_SBT_SECTION_COUNT] = {
+        [RDNA4RTR_SBT_RAYGEN] = {1, 0},
+        [RDNA4RTR_SBT_MISS] = {1, 0},
+        [RDNA4RTR_SBT_HIT] = {2, 0},
+        [RDNA4RTR_SBT_CALLABLE] = {2, 0},
+    };
+    CHECK(rdna4rtr_sbt_plan(&limits, multi, 0x20000, 512, &layout), "plan multi-group SBT with hit+callable groups");
+    CHECK(layout.regions[RDNA4RTR_SBT_HIT].size == 64 && layout.regions[RDNA4RTR_SBT_CALLABLE].size == 64 &&
+          (layout.regions[RDNA4RTR_SBT_CALLABLE].offset & 63u) == 0u,
+          "multi-group hit and callable regions respect base alignment and strides");
+
+    /* GARNET_RT_PIPELINE=0|1|auto mode parsing and profile gating. */
+    CHECK(rdna4rtr_parse_pipeline_mode(true, "1") == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(true, "auto") == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(false, NULL) == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(false, "") == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(false, "0") == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(false, "2") == RDNA4RTR_PIPELINE_OFF &&
+          rdna4rtr_parse_pipeline_mode(false, "1") == RDNA4RTR_PIPELINE_FORCE &&
+          rdna4rtr_parse_pipeline_mode(false, "auto") == RDNA4RTR_PIPELINE_AUTO,
+          "GARNET_RT_PIPELINE=0|1|auto parsing forces WindowServer OFF");
+    CHECK(!rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_OFF, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
+          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
+          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_TRIANGLE_MULTI) &&
+          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT) &&
+          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, 0u) &&
+          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
+          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_TRIANGLE_MULTI) &&
+          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT),
+          "RT pipeline profile gate enables FORCE on valid profiles and keeps AUTO conservative");
 }
 
 int main(void) {

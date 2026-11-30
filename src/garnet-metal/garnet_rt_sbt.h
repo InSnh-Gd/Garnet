@@ -3,6 +3,39 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+
+typedef enum {
+    RDNA4RTR_PIPELINE_OFF = 0,
+    RDNA4RTR_PIPELINE_FORCE = 1,
+    RDNA4RTR_PIPELINE_AUTO = 2,
+} rdna4rtr_pipeline_mode_t;
+
+enum {
+    RDNA4RTR_PROFILE_TRIANGLE_SINGLE = 1u << 0,
+    RDNA4RTR_PROFILE_TRIANGLE_MULTI = 1u << 1,
+    RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT = 1u << 2,
+    RDNA4RTR_PROFILE_TRIANGLE_MASK = RDNA4RTR_PROFILE_TRIANGLE_SINGLE | RDNA4RTR_PROFILE_TRIANGLE_MULTI,
+    RDNA4RTR_PROFILE_ANY_MASK = RDNA4RTR_PROFILE_TRIANGLE_MASK | RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT,
+};
+
+/* Parse GARNET_RT_PIPELINE=0|1|auto. WindowServer is always forced OFF; "auto" stays on
+ * VK_KHR_ray_query until hardware A/B benchmarks prove a win on the target GPU. */
+static inline rdna4rtr_pipeline_mode_t rdna4rtr_parse_pipeline_mode(bool window_server, const char *mode) {
+    if (window_server || !mode || !mode[0]) return RDNA4RTR_PIPELINE_OFF;
+    if (strcmp(mode, "1") == 0) return RDNA4RTR_PIPELINE_FORCE;
+    if (strcmp(mode, "auto") == 0) return RDNA4RTR_PIPELINE_AUTO;
+    return RDNA4RTR_PIPELINE_OFF;
+}
+
+static inline bool rdna4rtr_pipeline_profile_enabled(rdna4rtr_pipeline_mode_t mode, uint32_t profile_bits) {
+    if ((profile_bits & RDNA4RTR_PROFILE_ANY_MASK) == 0u) return false;
+    return mode == RDNA4RTR_PIPELINE_FORCE;
+}
+
+static inline bool rdna4rtr_triangle_requested(bool window_server, const char *mode) {
+    return rdna4rtr_parse_pipeline_mode(window_server, mode) == RDNA4RTR_PIPELINE_FORCE;
+}
 
 enum {
     RDNA4RTR_SBT_RAYGEN,

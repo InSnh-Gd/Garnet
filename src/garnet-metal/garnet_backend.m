@@ -1996,7 +1996,11 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         BOOL hasBarycentric = NO, hasAtomicFloat = NO, hasAtomicFloat2 = NO, hasAtomicInt64 = NO;
         BOOL hasMeshShader = NO, hasDeferredHostOps = NO, hasAccelStruct = NO, hasRayQuery = NO, hasRtPosFetch = NO, hasPushDesc = NO;
         BOOL hasTracePipeline = NO;
-        const BOOL requestTrace = rdna4rtr_triangle_requested(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
+        const rdna4rtr_pipeline_mode_t traceMode =
+            rdna4rtr_parse_pipeline_mode(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
+        const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
+        if (traceMode == RDNA4RTR_PIPELINE_AUTO)
+            RDNA4LOG("GARNET_RT_PIPELINE=auto: keeping VK_KHR_ray_query pending GPU A/B promotion");
         BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO;
         BOOL hasMatrix = NO, hasFloat8 = NO, hasBfloat16 = NO;
         BOOL hasComputeDerivatives = NO, hasCalibratedTimestamps = NO;

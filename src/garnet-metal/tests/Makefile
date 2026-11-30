@@ -102,6 +102,18 @@ rt-air-raygen: $(BUILD)/test-rt-sbt-vulkan $(wordlist 2,6,$(RT_SBT_SHADERS))
 rt-air-triangle: $(BUILD)/test-rt-sbt-vulkan $(RT_TRIANGLE_SHADERS)
 	"$<" "$(AIR_RAYGEN)" $(foreach shader,$(RT_TRIANGLE_SHADERS),"$(shader)") --triangle
 
+rt-air-multi: $(BUILD)/test-rt-sbt-vulkan
+	"$<" "$(AIR_RAYGEN)" --multi
+
+rt-air-anyhit: $(BUILD)/test-rt-sbt-vulkan
+	"$<" "$(AIR_RAYGEN)" "$(AIR_ANYHIT)" --air-anyhit
+
+rt-air-procedural: $(BUILD)/test-rt-sbt-vulkan
+	"$<" "$(AIR_RAYGEN)" "$(AIR_INTERSECTION)" --air-procedural
+
+rt-air-callable: $(BUILD)/test-rt-sbt-vulkan $(BUILD)/rt-sbt-smoke.callable.rgen.spv
+	"$<" "$(BUILD)/rt-sbt-smoke.callable.rgen.spv" "$(AIR_CALLABLE)" --air-callable
+
 metal4-pool: $(BUILD)/test-metal4-pool-vulkan
 	"$<"
 
@@ -139,4 +151,4 @@ clean:
 	rm -rf $(BUILD)
 
 .DELETE_ON_ERROR:
-.PHONY: all host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle metal4-pool metal4-tensor
+.PHONY: all host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle rt-air-multi rt-air-anyhit rt-air-procedural rt-air-callable metal4-pool metal4-tensor

@@ -2,12 +2,9 @@
 #define GARNET_RT_TRIANGLE_PIPELINE_H
 
 #include <vulkan/vulkan.h>
+#include <stdlib.h>
 #include <string.h>
 #include "garnet_rt_sbt.h"
-
-static inline bool rdna4rtr_triangle_requested(bool window_server, const char *mode) {
-    return !window_server && mode && strcmp(mode, "1") == 0;
-}
 
 static inline bool rdna4rtr_trace_extent(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *properties,
     const VkPhysicalDeviceLimits *limits, const uint32_t grid[3], const uint32_t local[3],
@@ -23,48 +20,236 @@ static inline bool rdna4rtr_trace_extent(const VkPhysicalDeviceRayTracingPipelin
     return true;
 }
 
+typedef struct {
+    bool procedural;
+    VkShaderModule closest_hit;
+    const char *closest_hit_entry;
+    VkShaderModule any_hit;
+    const char *any_hit_entry;
+    VkShaderModule intersection;
+    const char *intersection_entry;
+} rdna4rtr_rt_hit_group_desc;
+
+typedef struct {
+    VkShaderModule raygen;
+    const char *raygen_entry;
+    VkShaderModule miss;
+    const char *miss_entry;
+    const rdna4rtr_rt_hit_group_desc *hit_groups;
+    uint32_t hit_group_count;
+    const VkShaderModule *callables;
+    const char *const *callable_entries;
+    uint32_t callable_count;
+    uint32_t max_recursion_depth;
+} rdna4rtr_rt_pipeline_desc;
+
+/* General multi-group VK_KHR_ray_tracing_pipeline builder:
+ *   Group 0: RayGen
+ *   Group 1: Miss
+ *   Groups 2 .. 2+hit_group_count-1: Triangle or Procedural hit groups
+ *   Groups 2+hit_group_count .. 2+hit_group_count+callable_count-1: Callables
+ */
+static inline VkResult rdna4rtr_rt_pipeline_create(PFN_vkCreateRayTracingPipelinesKHR create,
+    VkDevice device, VkPipelineCache cache, VkPipelineLayout layout,
+    const rdna4rtr_rt_pipeline_desc *desc, VkPipeline *pipeline) {
+    if (!create || !desc || !pipeline || !desc->raygen || !desc->miss ||
+        (desc->hit_group_count && !desc->hit_groups) ||
+        (desc->callable_count && !desc->callables)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t max_stages = 2u + desc->hit_group_count * 3u + desc->callable_count;
+    const uint32_t group_count = 2u + desc->hit_group_count + desc->callable_count;
+    VkPipelineShaderStageCreateInfo *stages =
+        (VkPipelineShaderStageCreateInfo *)calloc(max_stages, sizeof(*stages));
+    VkRayTracingShaderGroupCreateInfoKHR *groups =
+        (VkRayTracingShaderGroupCreateInfoKHR *)calloc(group_count, sizeof(*groups));
+    if (!stages || !groups) {
+        free(stages);
+        free(groups);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    uint32_t stage_count = 0;
+    stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+        .module = desc->raygen,
+        .pName = desc->raygen_entry ? desc->raygen_entry : "main",
+    };
+    stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_MISS_BIT_KHR,
+        .module = desc->miss,
+        .pName = desc->miss_entry ? desc->miss_entry : "main",
+    };
+    groups[0] = (VkRayTracingShaderGroupCreateInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+        .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+        .generalShader = 0,
+        .closestHitShader = VK_SHADER_UNUSED_KHR,
+        .anyHitShader = VK_SHADER_UNUSED_KHR,
+        .intersectionShader = VK_SHADER_UNUSED_KHR,
+    };
+    groups[1] = (VkRayTracingShaderGroupCreateInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+        .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+        .generalShader = 1,
+        .closestHitShader = VK_SHADER_UNUSED_KHR,
+        .anyHitShader = VK_SHADER_UNUSED_KHR,
+        .intersectionShader = VK_SHADER_UNUSED_KHR,
+    };
+
+    for (uint32_t i = 0; i < desc->hit_group_count; ++i) {
+        const rdna4rtr_rt_hit_group_desc *hg = &desc->hit_groups[i];
+        uint32_t chit_idx = VK_SHADER_UNUSED_KHR;
+        uint32_t ahit_idx = VK_SHADER_UNUSED_KHR;
+        uint32_t isect_idx = VK_SHADER_UNUSED_KHR;
+        if (hg->closest_hit) {
+            chit_idx = stage_count;
+            stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+                .module = hg->closest_hit,
+                .pName = hg->closest_hit_entry ? hg->closest_hit_entry : "main",
+            };
+        }
+        if (hg->any_hit) {
+            ahit_idx = stage_count;
+            stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+                .module = hg->any_hit,
+                .pName = hg->any_hit_entry ? hg->any_hit_entry : "main",
+            };
+        }
+        if (hg->procedural) {
+            if (!hg->intersection) {
+                free(stages);
+                free(groups);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            isect_idx = stage_count;
+            stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
+                .module = hg->intersection,
+                .pName = hg->intersection_entry ? hg->intersection_entry : "main",
+            };
+        }
+        groups[2u + i] = (VkRayTracingShaderGroupCreateInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = hg->procedural ? VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR
+                                   : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+            .generalShader = VK_SHADER_UNUSED_KHR,
+            .closestHitShader = chit_idx,
+            .anyHitShader = ahit_idx,
+            .intersectionShader = isect_idx,
+        };
+    }
+
+    for (uint32_t i = 0; i < desc->callable_count; ++i) {
+        if (!desc->callables[i]) {
+            free(stages);
+            free(groups);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t c_idx = stage_count;
+        stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+            .module = desc->callables[i],
+            .pName = (desc->callable_entries && desc->callable_entries[i]) ? desc->callable_entries[i] : "main",
+        };
+        groups[2u + desc->hit_group_count + i] = (VkRayTracingShaderGroupCreateInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = c_idx,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+        };
+    }
+
+    const VkRayTracingPipelineCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+        .stageCount = stage_count,
+        .pStages = stages,
+        .groupCount = group_count,
+        .pGroups = groups,
+        .maxPipelineRayRecursionDepth = desc->max_recursion_depth ? desc->max_recursion_depth : 1u,
+        .layout = layout,
+    };
+    VkResult result = create(device, VK_NULL_HANDLE, cache, 1, &info, NULL, pipeline);
+    free(stages);
+    free(groups);
+    return result;
+}
+
+static inline VkResult rdna4rtr_rt_sbt_build(PFN_vkGetRayTracingShaderGroupHandlesKHR get_handles,
+    VkDevice device, VkPipeline pipeline, const rdna4rtr_sbt_limits *limits,
+    uint32_t hit_group_count, uint32_t callable_count,
+    VkDeviceAddress address, VkDeviceSize capacity, uint8_t *data,
+    VkStridedDeviceAddressRegionKHR regions[RDNA4RTR_SBT_SECTION_COUNT]) {
+    if (!get_handles || !limits || !data || !regions) return VK_ERROR_INITIALIZATION_FAILED;
+    const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {
+        [RDNA4RTR_SBT_RAYGEN] = {1u, 0u},
+        [RDNA4RTR_SBT_MISS] = {1u, 0u},
+        [RDNA4RTR_SBT_HIT] = {hit_group_count, 0u},
+        [RDNA4RTR_SBT_CALLABLE] = {callable_count, 0u},
+    };
+    rdna4rtr_sbt_layout layout;
+    if (!rdna4rtr_sbt_plan(limits, sections, address, capacity, &layout)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t base_group[RDNA4RTR_SBT_SECTION_COUNT] = {
+        0u, 1u, 2u, 2u + hit_group_count,
+    };
+    for (uint32_t sec = 0; sec < RDNA4RTR_SBT_SECTION_COUNT; ++sec) {
+        const rdna4rtr_sbt_region *reg = &layout.regions[sec];
+        if (!sections[sec].count) {
+            regions[sec] = (VkStridedDeviceAddressRegionKHR){0, 0, 0};
+            continue;
+        }
+        for (uint32_t i = 0; i < sections[sec].count; ++i) {
+            VkResult r = get_handles(device, pipeline, base_group[sec] + i, 1u,
+                limits->handle_bytes, data + reg->offset + (uint64_t)i * reg->stride);
+            if (r != VK_SUCCESS) return r;
+        }
+        regions[sec] = (VkStridedDeviceAddressRegionKHR){address + reg->offset, reg->stride, reg->size};
+    }
+    return VK_SUCCESS;
+}
+
 static inline VkResult rdna4rtr_triangle_pipeline(PFN_vkCreateRayTracingPipelinesKHR create,
     VkDevice device, VkPipelineCache cache, VkPipelineLayout layout, VkShaderModule raygen,
     VkShaderModule miss, VkShaderModule closest_hit, const char *entry, VkPipeline *pipeline) {
-    const VkPipelineShaderStageCreateInfo stages[] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = raygen, .pName = entry},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_MISS_BIT_KHR, .module = miss, .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, .module = closest_hit, .pName = "main"},
+    const rdna4rtr_rt_hit_group_desc hit = {
+        .procedural = false,
+        .closest_hit = closest_hit,
+        .closest_hit_entry = "main",
     };
-    VkRayTracingShaderGroupCreateInfoKHR groups[3];
-    for (uint32_t index = 0; index < 3; ++index) {
-        groups[index] = (VkRayTracingShaderGroupCreateInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
-            .type = index == 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR :
-                                VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
-            .generalShader = index == 2 ? VK_SHADER_UNUSED_KHR : index,
-            .closestHitShader = index == 2 ? index : VK_SHADER_UNUSED_KHR,
-            .anyHitShader = VK_SHADER_UNUSED_KHR, .intersectionShader = VK_SHADER_UNUSED_KHR,
-        };
-    }
-    const VkRayTracingPipelineCreateInfoKHR info = {
-        .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
-        .stageCount = 3, .pStages = stages, .groupCount = 3, .pGroups = groups,
-        .maxPipelineRayRecursionDepth = 1, .layout = layout,
+    const rdna4rtr_rt_pipeline_desc desc = {
+        .raygen = raygen,
+        .raygen_entry = entry,
+        .miss = miss,
+        .miss_entry = "main",
+        .hit_groups = &hit,
+        .hit_group_count = 1u,
+        .max_recursion_depth = 1u,
     };
-    return create(device, VK_NULL_HANDLE, cache, 1, &info, NULL, pipeline);
+    return rdna4rtr_rt_pipeline_create(create, device, cache, layout, &desc, pipeline);
 }
 
 static inline VkResult rdna4rtr_triangle_sbt(PFN_vkGetRayTracingShaderGroupHandlesKHR get_handles,
     VkDevice device, VkPipeline pipeline, const rdna4rtr_sbt_limits *limits,
     VkDeviceAddress address, VkDeviceSize capacity, uint8_t *data, VkStridedDeviceAddressRegionKHR regions[3]) {
-    const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {{1, 0}, {1, 0}, {1, 0}, {0, 0}};
-    rdna4rtr_sbt_layout layout;
-    if (!rdna4rtr_sbt_plan(limits, sections, address, capacity, &layout)) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t index = 0; index < 3; ++index) {
-        const rdna4rtr_sbt_region *record = &layout.regions[index];
-        VkResult result = get_handles(device, pipeline, index, 1, limits->handle_bytes, data + record->offset);
-        if (result != VK_SUCCESS) return result;
-        regions[index] = (VkStridedDeviceAddressRegionKHR){address + record->offset, record->stride, record->size};
-    }
+    VkStridedDeviceAddressRegionKHR all[RDNA4RTR_SBT_SECTION_COUNT];
+    VkResult result = rdna4rtr_rt_sbt_build(get_handles, device, pipeline, limits,
+        1u, 0u, address, capacity, data, all);
+    if (result != VK_SUCCESS) return result;
+    regions[0] = all[RDNA4RTR_SBT_RAYGEN];
+    regions[1] = all[RDNA4RTR_SBT_MISS];
+    regions[2] = all[RDNA4RTR_SBT_HIT];
     return VK_SUCCESS;
 }
 
