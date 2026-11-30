@@ -26,10 +26,13 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [metal2-baseline.md](rdna4/metal2-baseline.md) | Metal 2 runtime baseline, capability contracts, and null-descriptor fallback |
 | [metal2-matrix.md](rdna4/metal2-matrix.md) | Metal 2 (`Mac2` / MSL 2.0 to 2.1) feature, limit, pixel-format, and large-memory matrix |
 | [metal3-matrix.md](rdna4/metal3-matrix.md) | Metal 3 (`AMD 6000-series` parity) feature, limit, sparse/PRT, mesh, and ray tracing matrix |
+| [metal4-matrix.md](rdna4/metal4-matrix.md) | Metal 4 (`MTLGPUFamilyMetal4`, MSL 4.0) opt-in capability and acceptance matrix |
 | [display-mall-and-power-research.md](rdna4/display-mall-and-power-research.md) | Primary-source research on GFXOFF, HDMI/multi-display DPMS, CRB/DET, `dcn_4_0_1_dmcub`, DML2.1, FAMS2, and Display MALL |
 | [dml21-offline-prerequisites.md](rdna4/dml21-offline-prerequisites.md) | DCN 4.01 DML2.1 host solver comparison and x86_64 kernel FPU boundary |
 | [STRUCTURE.md](../src/garnet-metal/STRUCTURE.md) | Module layout of `src/garnet-metal/` |
 | [TESTING.md](../src/garnet-metal/tests/TESTING.md) | Host regression suites, offline gates, and live verification modes for `GarnetMetal` |
 | [argument-summary/README.md](../src/garnet-metal/argument-summary/README.md) | Compute-assisted argument-buffer pointer summary shader and bridge API |
+| [src/garnet-fx/README.md](../src/garnet-fx/README.md) | Native MetalFX provider ABI, FSR 3.1/FSR 4 routing, and WMMA tests |
+| [third-party/fidelityfx-fsr3/README.md](../third-party/fidelityfx-fsr3/README.md) | Pinned FidelityFX FSR 3.1 shader and host-library build instructions |
 | [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin and metal2vulkan forks; see [BUILDING.md](../BUILDING.md) for setup |
 | [tests/radv/](../tests/radv/) | RADV host ABI, runtime, and selector tests against the pinned Mesa checkout |

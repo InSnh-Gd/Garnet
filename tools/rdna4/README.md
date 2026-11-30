@@ -43,11 +43,16 @@ below matches the scripts directly.
   it uses only Python's standard library and local Git.
 - `build-all.sh OUT_DIR`: builds one matched, signed standalone Garnet payload (`$PWD/payload`,
   outside the repo). Needs `MKSDK`, `GARNET_LAYOUT_OUT`, `GARNET_KC_WORK` dirs; `CHIPS`
-  (default `navi44`, only `navi44`/`navi48`; `RDNA4_RELEASE=1` enforces `navi44` and implies
+  (default `navi44`, accepts `navi44`, `navi48`, or unified `'navi48 navi44'`; `RDNA4_RELEASE=1`
+  maps those to `TARGET_SILICON` `navi44`, `navi48`, or `rdna4` and implies
   `RDNA4_BUILD_PCIBARCOMPAT=1`); `GARNET_RADV_LIB` or `GARNET_MESA_SRC`;
   `GARNET_XLATE_LIB` or `GARNET_M2V_SRC`; `RDNA4_VK_INC` (default `-I$GARNET_MESA_SRC/include`);
-  `RDNA4_RELEASE` (`0` default dev layout, `1` Navi 44 release payload layout requiring
+  `RDNA4_RELEASE` (`0` default dev layout, `1` release payload layout requiring
   `src/garnet/firmware/LICENSE.amdgpu` or `RDNA4_AMD_FIRMWARE_LICENSE`); optional
+  `GARNET_VT_LIB` (prebuilt thin x86_64 `libgarnetvt.dylib`; when unset under `RDNA4_RELEASE=1` or
+  `GARNET_BUILD_VT=1`, auto-built from `src/garnet-vt/` if Vulkan headers are available unless
+  `GARNET_BUILD_VT=0`), `GARNET_FFX_SDK` + `GARNET_FSR3_SHADERS` (built-in FSR 3.1 shaders and
+  host bridge, recorded as `BUILD_METAL_FSR3=builtin-hlsl` in `MANIFEST.txt`),
   `RDNA4_RECOVER_EFI` (prebuilt x86_64 `GarnetRecover.efi`), `GARNET_SIGN_CA_DIR`, and
   `GARNET_AMFIANCHOR_KEXT` (dual-track `AMFIAnchor` code-signing CA path).
   `GARNET_KC_WORK` is the directory holding `kc/` and `kexts/` carved from the target OS, used by the
@@ -106,6 +111,10 @@ below matches the scripts directly.
   `org.garnet.accel`. It checks `garnet-native/metal/metal-disp/metal-ws/apps/multisession` flags,
   the translator, `GarnetMetal.bundle`, compute/quad/sysdraw probes and `garnettest` steps
   (`native` and `vm-load-only` profiles only).
+- `collect-app-diagnostics.sh [OUT_DIR]`: macOS-only collector that gathers the last 60 minutes of
+  unified logs for desktop apps (`Discord`, `Spotlight`, `Weather`, `coreaudiod`, `ReportCrash`,
+  `GarnetMetal`, and kernel `Garnet:` entries), recent crash reports, and installed payload metadata
+  into a `.tar.gz` archive on the Desktop (or `OUT_DIR`).
 
 ## Payload layout (`build-all.sh` output)
 
@@ -117,7 +126,8 @@ below matches the scripts directly.
 optional `optional/GarnetRecover.efi` and `optional/GarnetAnchorInjector.kext`,
 `LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, `SHA256SUMS`.
 
-The Metal bundle carries `libvulkan_radeon.dylib` and `libgarnetxlate.dylib`; the default dev build
+The Metal bundle carries `libvulkan_radeon.dylib`, `libgarnetxlate.dylib`, and (when supplied via
+`GARNET_VT_LIB` or built automatically) `Contents/MacOS/libgarnetvt.dylib`; the default dev build
 (`RDNA4_RELEASE=0`) does not supply a Vulkan loader, `vulkaninfo`, or an ICD JSON manifest.
 
 ### Release payload layout (`RDNA4_RELEASE=1 build-all.sh OUT_DIR`)
@@ -126,14 +136,19 @@ Adds release provenance and layout selection assets while placing `GarnetAccel.k
 variant path (`SHA256SUMS` covers 100% of payload files and `build_identity.py verify-release-payload`
 enforces completeness):
 
-- `Garnet.kext` (`CHIPS=navi44` only, embedded Navi 44 firmware) + `LICENSE.amdgpu`
+- `Garnet.kext` (embedded firmware for `CHIPS=navi44`, `CHIPS=navi48`, or unified
+  `CHIPS="navi48 navi44"`) + `LICENSE.amdgpu`
+- `GarnetMetal.bundle.tar` (bundles `Contents/MacOS/libgarnetvt.dylib` automatically when Vulkan
+  headers are available unless `GARNET_BUILD_VT=0` is set, and optional built-in FSR 3.1 when
+  `GARNET_FFX_SDK` and `GARNET_FSR3_SHADERS` are set)
 - `variants/index.json` (`garnet-accel-variants-v1`), top-level `layout-fingerprint.json`, and
   `variants/<shortId>/{GarnetAccel.kext,layout-fingerprint.json}`
 - `optional/GarnetPCIBarCompat.kext` (users install into OpenCore `EFI/OC/Kexts/` for Full-BAR (8/16 GiB))
 - `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF)
 - `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`)
-- `MANIFEST.txt` includes `RELEASE_MODE=1`, `TARGET_SILICON=navi44`, `TARGET_PCI_IDS=1002:7590`,
-  `DEFAULT_LAYOUT_ID=<sha256>`, and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
+- `MANIFEST.txt` includes `RELEASE_MODE=1`, `TARGET_SILICON` (`navi44`, `navi48`, or `rdna4`),
+  `TARGET_PCI_IDS` (`1002:7590`, `1002:7550`, or `1002:7590,1002:7550`), `DEFAULT_LAYOUT_ID=<sha256>`,
+  and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
 
 ## Build identity and recovery tests
 

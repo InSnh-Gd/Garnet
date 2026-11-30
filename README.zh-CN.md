@@ -113,6 +113,8 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 | `src/garnet-pci-compat` | OpenCore 早期 Full-BAR 扩展 `GarnetPCIBarCompat.kext` 与 `IOPCIFamily` 校验测试 |
 | `src/garnet-recover-efi` | 独立 x86_64 UEFI OpenCore 引导恢复工具 `GarnetRecover.efi` 与纯 C 宿主测试 |
 | `src/garnet-metal` | `GarnetMetal.bundle`、纯 C 不变量模块、`spvcache` 元数据与兼容测试 |
+| `src/garnet-vt` | 基于 Vulkan Video 与 VCN 5.0.0 的用户态 VideoToolbox 桥接库（`libgarnetvt.dylib`） |
+| `src/garnet-fx` | 原生 MetalFX 提供方 ABI、FidelityFX FSR 3.1 宿主桥接与 WMMA 测试 |
 | `src/garnet-app` | Swift `Garnet.app`、`garnetctl` CLI、KC/OpenCore 校验与配置器及 `GarnetCoreTests` |
 | `src/dcn41` | DCN 4.01 寄存器定义与生成的写入白名单 |
 | `deps/deps.lock` | Mesa RADV Darwin 与 metal2vulkan 的固定提交 |
@@ -132,8 +134,8 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 | --- | --- | --- |
 | `MacKernelSDK` | Acidanthera `MacKernelSDK` `05094e5e88cec7caedbfb35e8449ed0db94bf95b` | 编译 `Garnet.kext` 与 `GarnetAccel.kext` 时通过 `MKSDK` 指定 |
 | `linux-firmware` | 上游 Linux 内核固件仓库 | 提供 Navi 44 / Navi 48 微码，复制至 `src/garnet/firmware/` |
-| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin` 分支上的固定提交 | `build-radv.sh`（需 `glslangValidator` >= 12.2、`meson`、`ninja`） |
-| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4` 分支上的固定提交 | `build-xlate.sh`（需 Rust >= 1.87） |
+| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5` 分支上的固定提交 | `build-radv.sh`（需 `glslangValidator` >= 12.2、`meson`、`ninja`） |
+| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4-rt-metal4` 分支上的固定提交 | `build-xlate.sh`（需 Rust >= 1.87） |
 | 目标 macOS KC 转储 | `BootKernelExtensions.kc` / `SystemKernelExtensions.kc`（macOS 26.x） | 供 `tools/ioaccel-layout/` 生成 `GarnetAccel` 布局头文件（`GARNET_KC_WORK` / `GARNET_LAYOUT_OUT`） |
 
 运行 [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) 获取 [`deps/deps.lock`](deps/deps.lock) 指定的两个提交，再将检出路径分别设为 `GARNET_MESA_SRC` 和 `GARNET_M2V_SRC`。详见 [BUILDING.md](BUILDING.md)。
@@ -150,7 +152,7 @@ make -C src/garnet CHIPS=navi48 MKSDK=/path/to/MacKernelSDK all
 
 如需在 macOS 上生成完整的匹配签名载荷，按 [BUILDING.md](BUILDING.md) 和 [tools/rdna4/README.md](tools/rdna4/README.md) 准备好环境变量后运行 `tools/rdna4/build-all.sh OUT_DIR`。如需启用 `AMFIAnchor` 信任锚签名（免 `amfi=0x80`），先在仓库外通过 `bash tools/rdna4/make-signing-ca.sh ~/garnet-signing-ca` 生成本地代码签名 CA，并在运行 `tools/rdna4/build-all.sh` 时传入 `GARNET_SIGN_CA_DIR=~/garnet-signing-ca`（以及可选的 `GARNET_AMFIANCHOR_KEXT=/path/to/AMFIAnchor.kext`，需要 `rcodesign`）；未设置 `GARNET_SIGN_CA_DIR` 时保持默认 ad-hoc 签名（`amfi=0x80`）。
 
-构建统一安装包时，先用 `CHIPS="navi48 navi44"` 获取固件，再运行 `RDNA4_RELEASE=1 CHIPS="navi48 navi44" tools/rdna4/build-all.sh OUT_DIR`。将生成的载荷目录传给 `tools/rdna4/build-release-dmg.sh` 即可生成 DMG。单芯片构建仍可使用 `CHIPS=navi44` 或 `CHIPS=navi48`。
+构建统一安装包时，先用 `CHIPS="navi48 navi44"` 获取固件，再运行 `RDNA4_RELEASE=1 CHIPS="navi48 navi44" tools/rdna4/build-all.sh OUT_DIR`。发行构建（`RDNA4_RELEASE=1`）在具备 Vulkan 头文件时会自动从 `src/garnet-vt` 编译并打包 `libgarnetvt.dylib`，也可通过 `GARNET_VT_LIB` 传入预编译库或设 `GARNET_BUILD_VT=0` 跳过。将生成的载荷目录传给 `tools/rdna4/build-release-dmg.sh` 即可生成 DMG。单芯片构建仍可使用 `CHIPS=navi44` 或 `CHIPS=navi48`。
 
 ## 文档索引
 

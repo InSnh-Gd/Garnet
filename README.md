@@ -113,6 +113,8 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 | `src/garnet-pci-compat` | Early OpenCore Full-BAR kext (`GarnetPCIBarCompat.kext`) and `IOPCIFamily` tests |
 | `src/garnet-recover-efi` | Freestanding x86_64 UEFI OpenCore Picker recovery tool (`GarnetRecover.efi`) and pure-C host tests |
 | `src/garnet-metal` | `GarnetMetal.bundle`, pure-C modules, `spvcache` metadata, and tests |
+| `src/garnet-vt` | Userspace VideoToolbox bridge (`libgarnetvt.dylib`) over Vulkan Video and VCN 5.0.0 |
+| `src/garnet-fx` | Native MetalFX provider ABI, FidelityFX FSR 3.1 host bridge, and WMMA tests |
 | `src/garnet-app` | Swift `Garnet.app`, `garnetctl` CLI, KC/OpenCore validator and configurator, and `GarnetCoreTests` |
 | `src/dcn41` | DCN 4.01 register headers and generated write allowlist |
 | `deps/deps.lock` | Pinned source revisions for Mesa RADV Darwin and metal2vulkan |
@@ -132,8 +134,8 @@ External binary dependencies and upstream source trees must be supplied locally 
 | --- | --- | --- |
 | `MacKernelSDK` | Acidanthera `MacKernelSDK` `05094e5e88cec7caedbfb35e8449ed0db94bf95b` | Kernel SDK passed as `MKSDK` when building `Garnet.kext` and `GarnetAccel.kext` |
 | `linux-firmware` | Upstream kernel firmware repository | Source for Navi 44 / Navi 48 microcode copied into `src/garnet/firmware/` |
-| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin`, locked commit | `build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
-| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4`, locked commit | `build-xlate.sh` (requires Rust >= 1.87) |
+| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5`, locked commit | `build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
+| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4-rt-metal4`, locked commit | `build-xlate.sh` (requires Rust >= 1.87) |
 | Target macOS KC dump | `BootKernelExtensions.kc` / `SystemKernelExtensions.kc` (macOS 26.x) | Input for `tools/ioaccel-layout/` to generate `GarnetAccel` layout headers (`GARNET_KC_WORK` / `GARNET_LAYOUT_OUT`) |
 
 Run [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) to fetch both revisions from [`deps/deps.lock`](deps/deps.lock), then set `GARNET_MESA_SRC` and `GARNET_M2V_SRC` to the checkout paths. See [BUILDING.md](BUILDING.md).
@@ -150,7 +152,7 @@ make -C src/garnet CHIPS=navi48 MKSDK=/path/to/MacKernelSDK all
 
 To build a full matched payload on macOS, follow [BUILDING.md](BUILDING.md) and [tools/rdna4/README.md](tools/rdna4/README.md), then run `tools/rdna4/build-all.sh OUT_DIR`. To build with `AMFIAnchor` trust-anchor signing (eliminating `amfi=0x80`), generate an out-of-repo local CA with `bash tools/rdna4/make-signing-ca.sh ~/garnet-signing-ca` and pass `GARNET_SIGN_CA_DIR=~/garnet-signing-ca` (plus optional `GARNET_AMFIANCHOR_KEXT=/path/to/AMFIAnchor.kext`) to `tools/rdna4/build-all.sh` (requires `rcodesign`); leaving `GARNET_SIGN_CA_DIR` unset preserves default ad-hoc signing (`amfi=0x80`).
 
-For a unified release, fetch firmware with `CHIPS="navi48 navi44"`, then run `RDNA4_RELEASE=1 CHIPS="navi48 navi44" tools/rdna4/build-all.sh OUT_DIR`. Pass the release payload directory to `tools/rdna4/build-release-dmg.sh` to create the DMG. Single-chip builds still accept `CHIPS=navi44` or `CHIPS=navi48`.
+For a unified release, fetch firmware with `CHIPS="navi48 navi44"`, then run `RDNA4_RELEASE=1 CHIPS="navi48 navi44" tools/rdna4/build-all.sh OUT_DIR`. Release builds (`RDNA4_RELEASE=1`) build and bundle `libgarnetvt.dylib` from `src/garnet-vt` when Vulkan headers are available, unless `GARNET_VT_LIB` supplies a prebuilt dylib or `GARNET_BUILD_VT=0` disables it. Pass the release payload directory to `tools/rdna4/build-release-dmg.sh` to create the DMG. Single-chip builds still accept `CHIPS=navi44` or `CHIPS=navi48`.
 
 ## Documentation
 
