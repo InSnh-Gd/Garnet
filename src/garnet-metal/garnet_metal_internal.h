@@ -790,6 +790,7 @@ typedef struct {
 - (void)rdna4AbortHeapConstruction;
 - (void)rdna4DestroyRetiredBacking;
 - (BOOL)rdna4ZeroLargePrivate:(NSUInteger)len unresolved:(BOOL *)unresolved error:(NSError **)err;
+- (BOOL)isAliasable;
 @end
 
 static inline void rdna4_stage_set_buf(RDNA4StageState *s, NSUInteger i, RDNA4Buffer *b, NSUInteger off) {
