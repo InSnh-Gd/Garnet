@@ -73,10 +73,16 @@ static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSam
             if (spv.length >= 20 && !(spv.length & 3)) break;
             spv = nil;
         }
-        if (!spv && rdna4x_memcache_active()) {
-            NSData *mspv = nil; NSDictionary *mmeta = nil;
-            if (rdna4x_memcache_lookup(cs, &mspv, meta ? &mmeta : NULL, NULL) && mspv.length >= 20 && !(mspv.length & 3)) {
-                spv = mspv; memMeta = mmeta; fromMem = YES; path = @RDNA4X_MEMCACHE_DIR;
+        if (!spv) {
+            const BOOL v4Mem = rdna4x_v4_active() ? rdna4x_v4_memcache_active() : NO;
+            if (v4Mem || (!rdna4x_v4_active() && rdna4x_memcache_active())) {
+                NSData *mspv = nil; NSDictionary *mmeta = nil;
+                const BOOL hit = v4Mem
+                    ? rdna4x_v4_memcache_lookup(cs, &mspv, meta ? &mmeta : NULL, NULL)
+                    : rdna4x_memcache_lookup(cs, &mspv, meta ? &mmeta : NULL, NULL);
+                if (hit && mspv.length >= 20 && !(mspv.length & 3)) {
+                    spv = mspv; memMeta = mmeta; fromMem = YES; path = @RDNA4X_MEMCACHE_DIR;
+                }
             }
         }
         if (spv) { sha = cs; break; }

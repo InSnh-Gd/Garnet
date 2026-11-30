@@ -75,6 +75,7 @@
 #include "garnet_xlate.h"
 #include "garnet_gate.h"
 #include "garnet_crc.h"
+#include "garnet_xlate_v4.h"
 #include "garnet_cblog.h"
 #include "garnet_t1.h"
 #include "garnet_impcache.h"
@@ -671,6 +672,11 @@ typedef struct {
     PFN_vkCmdSetStencilOp cmdSetStencilOp;
     PFN_vkCmdSetPolygonModeEXT cmdSetPolygonMode;
     PFN_vkCmdSetDepthClampEnableEXT cmdSetDepthClampEnable;
+    // Opt-in ABI v4 DeviceDescription capability snapshot (populated from live RADV device).
+    BOOL zeroInitWorkgroupMemory, maintenance4, pipelineRobustness, robustImageAccess2, robustBufferAccessUAB;
+    BOOL scalarBlockLayout, shaderFloat16, shaderInt16, shaderInt8, multiLevelRayTracing;
+    BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
+    uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
 } RDNA4BackendState;
 typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; } RDNA4T1State;
 typedef struct { BOOL on; BOOL auditSubmit; pthread_mutex_t mu; rdna4p_pool p; BOOL reqOK; uint64_t lastTrim, lastSig; unsigned unchanged;
@@ -715,6 +721,12 @@ typedef struct {
     rdna4x_translate_stage3_fn translateStage3;
     int stage2ReaderTried; rdna4x_reader stage2Reader; char stage2ReaderErr[256];
     int sandboxedLatched;
+    // Opt-in ABI v4 pure-Rust translator state (isolated from v3 engine and cache).
+    int v4XlibTried; rdna4x_v4_xlib v4Xlib; char v4XlibErr[256];
+    int v4DirState; int v4DirTries; uint64_t v4DirNextNs;
+    char v4Dir[RDNA4X_PATH_MAX]; NSString *v4DirNS;
+    uint8_t v4ProfileFp[32]; int v4ProfileFpReady;
+    int v4MemcacheInit; rdna4x_memcache_t v4Memcache;
 } RDNA4XlateState;
 
 // ---- Shared ObjC @interface declarations ----
@@ -1811,6 +1823,7 @@ GARNET_INTERNAL_EXTERN const char *rdna4_admit(uint32_t port);
 GARNET_INTERNAL_EXTERN BOOL rdna4_headless(void);
 GARNET_INTERNAL_EXTERN void rdna4_argument_limit_prepare(const rdna4dc_native_memory *nativeMemory);
 GARNET_INTERNAL_EXTERN rdna4x_backend_capabilities rdna4_query_caps(void);
+GARNET_INTERNAL_EXTERN rdna4x_v4_device_profile_t rdna4_v4_device_profile(void);
 GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4_gather_caps rdna4_device_gather_caps(void);
 GARNET_INTERNAL_EXTERN NSError *rdna4_err(NSInteger code, NSString *msg);
@@ -1917,6 +1930,11 @@ GARNET_INTERNAL_EXTERN int rdna4_dump_write(const char *path, NSData *data);
 GARNET_INTERNAL_EXTERN void rdna4_dump_function(id fn, const char *role, NSMutableArray *paths, NSMutableArray *notes);
 GARNET_INTERNAL_EXTERN NSError *rdna4_dump_pipeline(MTLRenderPipelineDescriptor *d, BOOL vertexMissing, BOOL fragmentMissing);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_active(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_active(void);
+GARNET_INTERNAL_EXTERN const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err);
+GARNET_INTERNAL_EXTERN NSString *rdna4x_v4_user_dir(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_memcache_active(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal);
 GARNET_INTERNAL_EXTERN NSString *rdna4x_user_dir(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_memcache_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal);

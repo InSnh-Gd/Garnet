@@ -54,4 +54,27 @@ stamp metal2vulkan "$pin" 0
 RDNA4_ALLOW_STALE_XLATE=1 reject 'use GARNET_ALLOW_STALE_XLATE'
 build -DOMIT_STAGE3
 GARNET_ALLOW_STALE_XLATE=1 reject 'garnetx_translate_stage3'
-printf 'xlate-guard-test: 7 checks passed\n'
+
+cat > "$work/exports_v4.c" <<'C'
+void garnetx_abi_version(void) {}
+void garnetx_free(void) {}
+void garnetx_v4_profile_fingerprint(void) {}
+void garnetx_v4_inspect_air(void) {}
+void garnetx_v4_translate_stage(void) {}
+void garnetx_v4_translate_render(void) {}
+void garnetx_v4_specialize_spirv(void) {}
+void garnetx_v4_texture_word(void) {}
+#ifndef OMIT_SAMPLER_WORD
+void garnetx_v4_sampler_word(void) {}
+#endif
+C
+"${CC:-clang}" "${shared[@]}" "$work/exports_v4.c" -o "$lib"
+stamp metal2vulkan "$pin" 0
+GARNET_XLATE_V4=1 bash "$guard" verify "$repo" "$lib"
+bash "$guard" verify --abi 4 "$repo" "$lib"
+"${CC:-clang}" "${shared[@]}" -DOMIT_SAMPLER_WORD "$work/exports_v4.c" -o "$lib"
+if GARNET_XLATE_V4=1 bash "$guard" verify "$repo" "$lib" > "$work/output" 2>&1; then
+    printf 'expected failure: missing garnetx_v4_sampler_word\n' >&2; exit 1
+fi
+grep -F 'garnetx_v4_sampler_word' "$work/output" >/dev/null || { cat "$work/output" >&2; exit 1; }
+printf 'xlate-guard-test: 10 checks passed\n'

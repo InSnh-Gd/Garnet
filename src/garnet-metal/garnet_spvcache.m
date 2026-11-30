@@ -22,6 +22,10 @@ static NSString *rdna4_side_dir(void) {
     return d;
 }
 GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
+    if (rdna4x_v4_active()) {
+        NSString *v4 = rdna4x_v4_user_dir();
+        return v4 ? @[ v4 ] : @[];
+    }
     static NSArray *bundleOnly, *a[4]; static dispatch_once_t o; static NSString *userFor;
     dispatch_once(&o, ^{
         const char *h = garnet_getenv("GARNET_TEST_HIDE_BUNDLE_SPV", "RDNA4M_TEST_HIDE_BUNDLE_SPV");

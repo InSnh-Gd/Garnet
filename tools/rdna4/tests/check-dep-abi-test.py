@@ -77,7 +77,69 @@ def main():
                                                  if match[1] == "detect_stage" else '"garnetx_detect_stage"'),
                                   shaders.read_text()))
         run(mesa, m2v, "RDNA4XL binding", fixture / CHECKER.relative_to(REPO))
-    print("check-dep-abi-test: 9 checks passed")
+
+        # ABI v4 checkout layout (crates/garnetxlate/garnetxlate.h, no src/passes/icb_stage.rs)
+        m2v_v4 = Path(work) / "m2v-v4"
+        v4_hdr = m2v_v4 / "crates/garnetxlate/garnetxlate.h"
+        v4_hdr.parent.mkdir(parents=True)
+        v4_header_text = """
+#define GARNETX_ABI_VERSION 4u
+typedef struct GarnetxV4LinkedModule {
+    const uint8_t *symbol;
+    size_t symbol_len;
+    const uint8_t *air;
+    size_t air_len;
+} GarnetxV4LinkedModule;
+typedef struct GarnetxV4DeviceProfile {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t api_version;
+    uint32_t max_push_constants_size;
+    uint32_t subgroup_size;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
+    uint32_t max_compute_shared_memory_size;
+    uint32_t max_compute_workgroup_invocations;
+    uint32_t max_compute_workgroup_size_x;
+    uint32_t max_compute_workgroup_size_y;
+    uint32_t max_compute_workgroup_size_z;
+    uint32_t min_storage_buffer_offset_alignment;
+    uint32_t max_storage_buffer_range;
+    uint64_t feature_flags;
+    uint64_t reserved;
+} GarnetxV4DeviceProfile;
+typedef struct GarnetxV4CompileOptions {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t raster_samples;
+    uint32_t timeout_ms;
+    uint32_t color_format_count;
+    uint32_t color_formats[8];
+    uint32_t depth_format;
+    uint32_t stencil_format;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} GarnetxV4CompileOptions;
+uint32_t garnetx_abi_version(void);
+void garnetx_free(uint8_t *ptr, size_t len);
+int garnetx_v4_profile_fingerprint(const GarnetxV4DeviceProfile *profile, uint8_t *out_sha256, char *err, size_t err_len);
+int garnetx_v4_inspect_air(const uint8_t *air, size_t air_len, uint8_t **out_json, size_t *out_json_len, char *err, size_t err_len);
+int garnetx_v4_translate_stage(const uint8_t *air, size_t air_len, const uint8_t *entry_name, size_t entry_name_len, const GarnetxV4LinkedModule *linked, size_t nlinked, const GarnetxV4DeviceProfile *profile, const GarnetxV4CompileOptions *opts, uint8_t **out_spv, size_t *out_spv_len, uint8_t **out_meta, size_t *out_meta_len, char *err, size_t err_len);
+int garnetx_v4_translate_render(const uint8_t *vert_air, size_t vert_air_len, const uint8_t *vert_name, size_t vert_name_len, const uint8_t *frag_air, size_t frag_air_len, const uint8_t *frag_name, size_t frag_name_len, const GarnetxV4DeviceProfile *profile, const GarnetxV4CompileOptions *opts, uint8_t **out_vert_spv, size_t *out_vert_spv_len, uint8_t **out_frag_spv, size_t *out_frag_spv_len, uint8_t **out_meta, size_t *out_meta_len, char *err, size_t err_len);
+int garnetx_v4_specialize_spirv(const uint8_t *spv, size_t spv_len, const uint32_t *spec_ids, const uint32_t *spec_vals, size_t count, uint8_t **out_spv, size_t *out_spv_len, char *err, size_t err_len);
+int garnetx_v4_texture_word(uint32_t pixel_format, uint32_t swz_r, uint32_t swz_g, uint32_t swz_b, uint32_t swz_a, uint32_t *out_word);
+int garnetx_v4_sampler_word(uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter, uint32_t s_addr, uint32_t t_addr, uint32_t r_addr, uint32_t border_color, uint32_t normalized_coords, float lod_min_clamp, float lod_max_clamp, uint32_t max_anisotropy, uint32_t compare_func, uint32_t reduction_mode, uint32_t *out_word);
+"""
+        v4_hdr.write_text(v4_header_text)
+        run(mesa, m2v_v4)
+        v4_hdr.write_text(v4_header_text.replace("int garnetx_v4_specialize_spirv(", "void garnetx_v4_specialize_spirv("))
+        run(mesa, m2v_v4, "garnetx_v4_specialize_spirv")
+        v4_hdr.write_text(v4_header_text.replace("uint64_t feature_flags;", "uint32_t feature_flags;"))
+        run(mesa, m2v_v4, "rdna4x_v4_device_profile_t")
+        v4_hdr.write_text(v4_header_text.replace("#define GARNETX_ABI_VERSION 4u", "#define GARNETX_ABI_VERSION 5u"))
+        run(mesa, m2v_v4, "GARNETX_ABI_VERSION")
+    print("check-dep-abi-test: 13 checks passed")
 
 
 if __name__ == "__main__":

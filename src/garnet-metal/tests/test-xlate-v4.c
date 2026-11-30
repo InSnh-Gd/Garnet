@@ -1,0 +1,261 @@
+// Host unit and FFI contract test for opt-in ABI v4 translator support (garnet_xlate_v4.h).
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "garnet_xlate_v4.h"
+
+static void rm_tree(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) {
+        (void)unlink(path);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[RDNA4X_PATH_MAX + 300];
+        if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) < (int)sizeof child) {
+            struct stat st;
+            if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) rm_tree(child);
+            else (void)unlink(child);
+        }
+    }
+    closedir(d);
+    (void)rmdir(path);
+}
+
+static void test_opt_in_gate(void) {
+    assert(rdna4x_v4_enabled(0, NULL) == 0);
+    assert(rdna4x_v4_enabled(0, "") == 0);
+    assert(rdna4x_v4_enabled(0, "0") == 0);
+    assert(rdna4x_v4_enabled(0, "true") == 0);
+    assert(rdna4x_v4_enabled(1, "1") == 0); /* WindowServer always disabled */
+    assert(rdna4x_v4_enabled(0, "1") == 1);
+}
+
+static void test_cache_key_and_isolation(void) {
+    uint8_t uuidA[16] = { 1, 2, 3, 4 };
+    uint8_t uuidB[16] = { 5, 6, 7, 8 };
+    uint8_t fpA[32] = { 0x11 };
+    uint8_t fpB[32] = { 0x22 };
+    char k1[17], k2[17], k3[17], k4[17];
+
+    rdna4x_v4_cache_key(k1, uuidA, fpA, "24A100");
+    rdna4x_v4_cache_key(k2, uuidA, fpA, "24A100");
+    rdna4x_v4_cache_key(k3, uuidA, fpB, "24A100");
+    rdna4x_v4_cache_key(k4, uuidB, fpA, "24A100");
+    assert(rdna4x_key_ok(k1));
+    assert(strcmp(k1, k2) == 0);
+    assert(strcmp(k1, k3) != 0);
+    assert(strcmp(k1, k4) != 0);
+
+    char tmpl[] = "/tmp/garnet-xlate-v4-test.XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+
+    /* Create a v3 cache directory + artifact and prove v4 setup never touches it. */
+    char v3Dir[RDNA4X_PATH_MAX], v3File[RDNA4X_PATH_MAX + 32];
+    const char *v3Key = "0123456789abcdef";
+    assert(rdna4x_select_disk_cache(root, NULL, v3Key, v3Dir, sizeof v3Dir) == 1);
+    assert(snprintf(v3File, sizeof v3File, "%s/keep.spv", v3Dir) < (int)sizeof v3File);
+    assert(rdna4x_v4_write_atomic(v3File, "SPV3", 4u) == 0);
+
+    char v4Dir[RDNA4X_PATH_MAX];
+    assert(rdna4x_v4_select_disk_cache(root, NULL, k1, v4Dir, sizeof v4Dir) == 1);
+    assert(strstr(v4Dir, RDNA4X_V4_CACHE_SUB) != NULL);
+    assert(strcmp(v4Dir, v3Dir) != 0);
+
+    struct stat st;
+    assert(lstat(v3File, &st) == 0 && st.st_size == 4);
+
+    /* Tier-1 TemporaryItems fallback when primary cache dir is not writable. */
+    char roDir[RDNA4X_PATH_MAX], tmpDir[RDNA4X_PATH_MAX];
+    assert(snprintf(roDir, sizeof roDir, "%s/ro", root) < (int)sizeof roDir);
+    assert(snprintf(tmpDir, sizeof tmpDir, "%s/tmp", root) < (int)sizeof tmpDir);
+    assert(mkdir(roDir, 0500) == 0);
+    assert(mkdir(tmpDir, 0700) == 0);
+    char fbDir[RDNA4X_PATH_MAX];
+    assert(rdna4x_v4_select_disk_cache(roDir, tmpDir, k1, fbDir, sizeof fbDir) == 2);
+    assert(strstr(fbDir, "TemporaryItems/" RDNA4X_V4_CACHE_SUB) != NULL);
+
+    (void)chmod(roDir, 0700);
+    rm_tree(root);
+}
+
+static void test_resource_and_arena_math(void) {
+    assert(rdna4x_v4_encode_resource_id(0u, 0xDEADBEEFu) == 0ull);
+    assert(rdna4x_v4_encode_resource_id(42u, 0x12345678u) == UINT64_C(0x123456780000002A));
+
+    uint64_t base = 0;
+    assert(rdna4x_v4_slot_guest_base(RDNA4X_V4_SLOT_GUEST_BIAS - 1ull, &base) == 0);
+    assert(rdna4x_v4_slot_guest_base(UINT64_C(0x100000000), &base) == 1);
+    assert(base == UINT64_C(0x80000000));
+
+    uint64_t arenaBytes = 0;
+    assert(rdna4x_v4_private_arena_bytes(0u, 1024ull, &arenaBytes) == 1 && arenaBytes == 0ull);
+    assert(rdna4x_v4_private_arena_bytes(20484u, 64ull, &arenaBytes) == 1);
+    assert((arenaBytes & 15ull) == 0ull && arenaBytes == 20484ull * 64ull);
+    assert(rdna4x_v4_private_arena_bytes(UINT32_MAX, UINT64_MAX, &arenaBytes) == 0);
+}
+
+static void test_dynamic_spec_mapping(void) {
+    const rdna4x_v4_spec_entry_t entries[] = {
+        { 10u, RDNA4X_V4_SPEC_LOCAL_SIZE_X, 0u },
+        { 11u, RDNA4X_V4_SPEC_LOCAL_SIZE_Y, 0u },
+        { 12u, RDNA4X_V4_SPEC_LOCAL_SIZE_Z, 0u },
+        { 13u, RDNA4X_V4_SPEC_FLAT_LOCAL_SIZE, 0u },
+        { 14u, RDNA4X_V4_SPEC_DEEP_THREADGROUP, 0u },
+        { 15u, RDNA4X_V4_SPEC_WORKGROUP_SIZE_X, 0u },
+        { 16u, RDNA4X_V4_SPEC_WORKGROUP_SIZE_Y, 0u },
+        { 17u, RDNA4X_V4_SPEC_WORKGROUP_SIZE_Z, 0u },
+        { 18u, RDNA4X_V4_SPEC_MULTI_REGION, 0u },
+        { 19u, RDNA4X_V4_SPEC_TG_LENGTH, 0u },
+        { 20u, RDNA4X_V4_SPEC_TG_LENGTH, 1u },
+    };
+    const uint32_t tgLens[2] = { 4096u, 1024u };
+    uint32_t ids[16], vals[16];
+    size_t count = 0;
+
+    /* 8x8x1 = 64 threads -> shallow (DeepThreadgroup == 0, WorkgroupSize == 8,8,1). */
+    rdna4x_v4_dispatch_spec_t shallow = { { 8u, 8u, 1u }, 0u, 0, tgLens, 2u };
+    assert(rdna4x_v4_build_spec_values(entries, 11u, &shallow, ids, vals, 16u, &count) == 0);
+    assert(count == 11u);
+    assert(ids[0] == 10u && vals[0] == 8u);
+    assert(vals[3] == 64u);
+    assert(vals[4] == 0u);
+    assert(vals[5] == 8u && vals[6] == 8u && vals[7] == 1u);
+    assert(vals[8] == 0u && vals[9] == 4096u && vals[10] == 1024u);
+
+    /* 16x16x1 = 256 threads > 64 -> deep (DeepThreadgroup == 1, WorkgroupSize == 256,1,1). */
+    rdna4x_v4_dispatch_spec_t deep = { { 16u, 16u, 1u }, 0u, 1, tgLens, 2u };
+    assert(rdna4x_v4_build_spec_values(entries, 11u, &deep, ids, vals, 16u, &count) == 0);
+    assert(vals[3] == 256u);
+    assert(vals[4] == 1u);
+    assert(vals[5] == 256u && vals[6] == 1u && vals[7] == 1u);
+    assert(vals[8] == 1u);
+
+    /* Missing TgLength slot fails closed. */
+    rdna4x_v4_dispatch_spec_t shortTg = { { 8u, 1u, 1u }, 0u, 0, tgLens, 1u };
+    assert(rdna4x_v4_build_spec_values(entries, 11u, &shortTg, ids, vals, 16u, &count) != 0);
+}
+
+static void test_optional_live_cdylib_roundtrip(void) {
+    const char *libPath = getenv("GARNET_XLATE_V4_LIB");
+    if (!libPath || !libPath[0]) return;
+
+    rdna4x_v4_xlib xl;
+    char err[256] = "";
+    assert(rdna4x_v4_xlib_load(&xl, libPath, err, sizeof err) == 0);
+    assert(xl.abi_version() == RDNA4X_V4_ABI_VERSION);
+
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.struct_size = (uint32_t)sizeof prof;
+    prof.version = RDNA4X_V4_ABI_VERSION;
+    prof.api_version = (1u << 22) | (3u << 12);
+    prof.max_push_constants_size = 256u;
+    prof.subgroup_size = 32u;
+    prof.min_subgroup_size = 32u;
+    prof.max_subgroup_size = 64u;
+    prof.max_compute_shared_memory_size = 65536u;
+    prof.max_compute_workgroup_invocations = 1024u;
+    prof.max_compute_workgroup_size_x = 1024u;
+    prof.max_compute_workgroup_size_y = 1024u;
+    prof.max_compute_workgroup_size_z = 1024u;
+    prof.min_storage_buffer_offset_alignment = 16u;
+    prof.max_storage_buffer_range = 0xFFFFFFFFu;
+    prof.feature_flags = RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS |
+                         RDNA4X_V4_FEAT_SHADER_INT64 |
+                         RDNA4X_V4_FEAT_SHADER_FLOAT16 |
+                         RDNA4X_V4_FEAT_NULL_DESCRIPTOR |
+                         RDNA4X_V4_FEAT_SCALAR_BLOCK_LAYOUT |
+                         RDNA4X_V4_FEAT_ZERO_INIT_WORKGROUP_MEM |
+                         RDNA4X_V4_FEAT_RAY_QUERY |
+                         RDNA4X_V4_FEAT_ACCEL_STRUCT;
+
+    uint8_t fp1[32] = { 0 }, fp2[32] = { 0 };
+    assert(xl.profile_fingerprint(&prof, fp1, err, sizeof err) == 0);
+    prof.feature_flags |= RDNA4X_V4_FEAT_MULTI_LEVEL_RT;
+    assert(xl.profile_fingerprint(&prof, fp2, err, sizeof err) == 0);
+    assert(memcmp(fp1, fp2, 32u) != 0);
+
+    uint32_t texWord = 0u, smpWord = 0u;
+    /* MTLPixelFormatRGBA8Unorm == 70, identity swizzle (2,3,4,5). */
+    assert(xl.texture_word(70u, 2u, 3u, 4u, 5u, &texWord) == 0);
+    assert(xl.sampler_word(1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0.0f, 16.0f, 1u, 0u, 0u, &smpWord) == 0);
+
+    const char *airPath = getenv("GARNET_XLATE_V4_TEST_AIR");
+    if (airPath && airPath[0]) {
+        FILE *fp = fopen(airPath, "rb");
+        assert(fp != NULL);
+        assert(fseek(fp, 0, SEEK_END) == 0);
+        long flen = ftell(fp);
+        assert(flen > 4);
+        rewind(fp);
+        uint8_t *air = (uint8_t *)malloc((size_t)flen);
+        assert(air != NULL);
+        assert(fread(air, 1u, (size_t)flen, fp) == (size_t)flen);
+        fclose(fp);
+
+        uint8_t *inspectJson = NULL;
+        size_t inspectLen = 0;
+        assert(xl.inspect_air(air, (size_t)flen, &inspectJson, &inspectLen, err, sizeof err) == 0);
+        assert(inspectJson != NULL && inspectLen > 2u);
+        xl.freep(inspectJson, inspectLen);
+
+        char tmpl[] = "/tmp/garnet-xlate-v4-live.XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+        const char *sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        rdna4x_v4_compile_options_t opts;
+        memset(&opts, 0, sizeof opts);
+        opts.struct_size = (uint32_t)sizeof opts;
+        opts.version = RDNA4X_V4_ABI_VERSION;
+        opts.flags = RDNA4X_V4_OPT_STANDALONE_STAGE;
+
+        assert(rdna4x_v4_translate_stage_to_cache(&xl, dir, NULL, sha, air, (size_t)flen, NULL, NULL, 0u, &prof, &opts, err, sizeof err) == 0);
+        char spvPath[RDNA4X_PATH_MAX], metaPath[RDNA4X_PATH_MAX];
+        assert(snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) < (int)sizeof spvPath);
+        assert(snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) < (int)sizeof metaPath);
+        FILE *sf = fopen(spvPath, "rb");
+        assert(sf != NULL);
+        uint32_t magic = 0u;
+        assert(fread(&magic, sizeof magic, 1u, sf) == 1u && magic == 0x07230203u);
+        fclose(sf);
+        struct stat mst;
+        assert(lstat(metaPath, &mst) == 0 && mst.st_size > 20);
+
+        /* Also exercise Tier-2 memory cache path end-to-end. */
+        rdna4x_memcache_t mc;
+        rdna4x_memcache_init(&mc, RDNA4X_MEMCACHE_CAP);
+        assert(rdna4x_v4_translate_stage_to_cache(&xl, RDNA4X_MEMCACHE_DIR, &mc, sha, air, (size_t)flen, NULL, NULL, 0u, &prof, &opts, err, sizeof err) == 0);
+        uint8_t *mSpv = NULL, *mMeta = NULL;
+        size_t mSpvLen = 0, mMetaLen = 0;
+        assert(rdna4x_memcache_get(&mc, sha, &mSpv, &mSpvLen, &mMeta, &mMetaLen, NULL, 0u) > 0);
+        assert(mSpvLen >= 20u && (mSpvLen & 3u) == 0u && mMetaLen > 20u);
+        free(mSpv);
+        free(mMeta);
+        rdna4x_memcache_destroy(&mc);
+        rm_tree(dir);
+        free(air);
+    }
+
+    /* Keep the Rust cdylib mapped until process exit so static OnceLock tables stay valid roots. */
+    (void)xl;
+    printf("test-xlate-v4: live ABI v4 cdylib round-trip OK (tex=0x%08x smp=0x%08x)\n", texWord, smpWord);
+}
+
+int main(void) {
+    test_opt_in_gate();
+    test_cache_key_and_isolation();
+    test_resource_and_arena_math();
+    test_dynamic_spec_mapping();
+    test_optional_live_cdylib_roundtrip();
+    printf("test-xlate-v4: all checks passed\n");
+    return 0;
+}

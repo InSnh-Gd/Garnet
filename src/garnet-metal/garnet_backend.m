@@ -1352,6 +1352,56 @@ GARNET_INTERNAL rdna4x_backend_capabilities rdna4_query_caps(void) {
     if (atomic_load_explicit(&rdna4_caps_ready, memory_order_acquire)) return RDNA4QueryCaps;
     return rdna4x_query_caps(0, 0, 0, 0, 0);
 }
+GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
+    rdna4x_v4_device_profile_t p;
+    memset(&p, 0, sizeof p);
+    p.struct_size = (uint32_t)sizeof p;
+    p.version = RDNA4X_V4_ABI_VERSION;
+    if (!RDNA4R.ok) return p;
+    p.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
+    p.max_push_constants_size = RDNA4R.lim.maxPushConstantsSize;
+    p.subgroup_size = RDNA4R.subgroupSize;
+    p.min_subgroup_size = RDNA4R.minSubgroupSize;
+    p.max_subgroup_size = RDNA4R.maxSubgroupSize;
+    p.max_compute_shared_memory_size = RDNA4R.lim.maxComputeSharedMemorySize;
+    p.max_compute_workgroup_invocations = RDNA4R.lim.maxComputeWorkGroupInvocations;
+    p.max_compute_workgroup_size_x = RDNA4R.lim.maxComputeWorkGroupSize[0];
+    p.max_compute_workgroup_size_y = RDNA4R.lim.maxComputeWorkGroupSize[1];
+    p.max_compute_workgroup_size_z = RDNA4R.lim.maxComputeWorkGroupSize[2];
+    p.min_storage_buffer_offset_alignment = (uint32_t)RDNA4R.lim.minStorageBufferOffsetAlignment;
+    p.max_storage_buffer_range = RDNA4R.lim.maxStorageBufferRange;
+    uint64_t f = 0;
+    if (RDNA4R.bufferAddress) f |= RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS;
+    if (RDNA4R.shaderInt64) f |= RDNA4X_V4_FEAT_SHADER_INT64;
+    if (RDNA4R.shaderFloat16) f |= RDNA4X_V4_FEAT_SHADER_FLOAT16;
+    if (RDNA4R.shaderInt16) f |= RDNA4X_V4_FEAT_SHADER_INT16;
+    if (RDNA4R.shaderInt8) f |= RDNA4X_V4_FEAT_SHADER_INT8;
+    if (RDNA4R.nullDescriptors) f |= RDNA4X_V4_FEAT_NULL_DESCRIPTOR;
+    if (RDNA4R.scalarBlockLayout) f |= RDNA4X_V4_FEAT_SCALAR_BLOCK_LAYOUT;
+    if (RDNA4R.minSubgroupSize && RDNA4R.maxSubgroupSize) f |= RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL | RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    if (RDNA4R.zeroInitWorkgroupMemory) f |= RDNA4X_V4_FEAT_ZERO_INIT_WORKGROUP_MEM;
+    if (RDNA4R.pipelineRobustness) f |= RDNA4X_V4_FEAT_PIPELINE_ROBUSTNESS;
+    if (RDNA4R.robustTexelBuffers) f |= RDNA4X_V4_FEAT_ROBUST_BUFFER_ACCESS2;
+    if (RDNA4R.robustBufferAccessUAB) f |= RDNA4X_V4_FEAT_ROBUST_BUFFER_UAB;
+    if (RDNA4R.robustImageAccess2) f |= RDNA4X_V4_FEAT_ROBUST_IMAGE_ACCESS2;
+    if (RDNA4R.rayQuery) f |= RDNA4X_V4_FEAT_RAY_QUERY;
+    if (RDNA4R.accelStruct) f |= RDNA4X_V4_FEAT_ACCEL_STRUCT;
+    if (RDNA4R.multiLevelRayTracing) f |= RDNA4X_V4_FEAT_MULTI_LEVEL_RT;
+    if (RDNA4R.meshShader) f |= RDNA4X_V4_FEAT_MESH_SHADER;
+    if (RDNA4R.tessellation) f |= RDNA4X_V4_FEAT_TESSELLATION;
+    if (RDNA4R.storageImageReadWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_READ_WO;
+    if (RDNA4R.storageImageWriteWithoutFormat) f |= RDNA4X_V4_FEAT_STORAGE_IMAGE_WRITE_WO;
+    if (RDNA4R.fragmentStoresAndAtomics) f |= RDNA4X_V4_FEAT_FRAGMENT_STORES_ATOMICS;
+    if (RDNA4R.vertexStoresAndAtomics) f |= RDNA4X_V4_FEAT_VERTEX_STORES_ATOMICS;
+    if (RDNA4R.descriptorIndexing) f |= RDNA4X_V4_FEAT_DESCRIPTOR_INDEXING;
+    if (RDNA4R.maintenance4) f |= RDNA4X_V4_FEAT_MAINTENANCE4;
+    if (RDNA4R.cmdPipelineBarrier2) f |= RDNA4X_V4_FEAT_SYNCHRONIZATION2;
+    if (RDNA4R.storageBuffer16BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_16BIT;
+    if (RDNA4R.storageBuffer8BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_8BIT;
+    if (RDNA4R.atomicInt64) f |= RDNA4X_V4_FEAT_INT64_ATOMICS;
+    p.feature_flags = f;
+    return p;
+}
 GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     if (atomic_load_explicit(&rdna4_caps_ready, memory_order_acquire)) return RDNA4Caps;
     return rdna4dc_fallback();
@@ -1767,6 +1817,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             goto fail;
         }
         VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(RDNA4R.pd, &pp);
+        const BOOL wantV4 = rdna4x_v4_active();
         const unsigned eligible14 = (ai.apiVersion == VK_API_VERSION_1_4 && rdna4_vk_api_at_least_14(pp.apiVersion)) ? requested14 : 0;
         RDNA4LOG("radv: physical device %s", pp.deviceName);
         uint64_t maxAllocation = 0, maxBuffer = 0; uint32_t subgroupSize = 0;
@@ -1780,7 +1831,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             VkPhysicalDeviceVulkan12Properties indexing = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
             if (pp.apiVersion >= VK_API_VERSION_1_2) sg.pNext = &indexing;
             if (pp.apiVersion >= VK_API_VERSION_1_3) indexing.pNext = &m4;
-            if (eligible14) m4.pNext = &waveRange;
+            if (eligible14 || (wantV4 && pp.apiVersion >= VK_API_VERSION_1_3)) m4.pNext = &waveRange;
             VkPhysicalDeviceMaintenance3Properties m3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &sg };
             VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
             vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2);
@@ -1823,10 +1874,13 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &supported);
         VkPhysicalDeviceVulkan13Features enabled13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation,
+            .shaderZeroInitializeWorkgroupMemory = wantV4 && supported13.shaderZeroInitializeWorkgroupMemory,
+            .maintenance4 = wantV4 && supported13.maintenance4,
             .synchronization2 = (eligible14 & RDNA4G_VK14_METAL4) && graphicsCompute &&
                 supported12.timelineSemaphore && supported12.bufferDeviceAddress && supported13.synchronization2 };
         VkPhysicalDeviceVulkan12Features enabled12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &enabled13,
             .samplerMirrorClampToEdge = supported12.samplerMirrorClampToEdge,
+            .scalarBlockLayout = wantV4 && supported12.scalarBlockLayout,
             .shaderBufferInt64Atomics = pf.shaderInt64 && supported12.shaderBufferInt64Atomics,
             .shaderSharedInt64Atomics = pf.shaderInt64 && supported12.shaderSharedInt64Atomics,
             .shaderFloat16 = supported12.shaderFloat16, .shaderInt8 = supported12.shaderInt8,
@@ -1999,7 +2053,12 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         BOOL hasDrmMod = NO, hasMemoryBudget = NO, hasSampleLoc = NO, hasInterlock = NO;
         BOOL hasBarycentric = NO, hasAtomicFloat = NO, hasAtomicFloat2 = NO, hasAtomicInt64 = NO;
         BOOL hasMeshShader = NO, hasDeferredHostOps = NO, hasAccelStruct = NO, hasRayQuery = NO, hasRtPosFetch = NO, hasPushDesc = NO;
-        BOOL hasTracePipeline = NO;
+        BOOL hasTracePipeline = NO, hasMultiLevelRt = NO;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        BOOL hasPipeRobust = NO;
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT pipeRobustFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT };
+#endif
         const rdna4rtr_pipeline_mode_t traceMode =
             rdna4rtr_parse_pipeline_mode(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
@@ -2042,6 +2101,10 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 hasRayQuery |= !strcmp(ex[i].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
                 hasTracePipeline |= requestTrace && !strcmp(ex[i].extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
                 hasRtPosFetch |= !strcmp(ex[i].extensionName, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+                hasMultiLevelRt |= !strcmp(ex[i].extensionName, "VK_AMDX_multi_level_acceleration_structure");
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+                hasPipeRobust |= wantV4 && !strcmp(ex[i].extensionName, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+#endif
                 if (probeMatrixExtensions) {
                     hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
                     hasFloat8 |= !strcmp(ex[i].extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
@@ -2085,6 +2148,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             if (hasEds3) { eds3Feat.pNext = f2Next; f2Next = &eds3Feat; }
             if (hasVertexDivisor) { vdivFeat.pNext = f2Next; f2Next = &vdivFeat; }
             if (hasComputeDerivatives) { derivativesFeat.pNext = f2Next; f2Next = &derivativesFeat; }
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+            if (hasPipeRobust) { pipeRobustFeat.pNext = f2Next; f2Next = &pipeRobustFeat; }
+#endif
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
             RDNA4LOG("radv: framebuffer-fetch support: rasterization_order_attachment_access ext %d (color feature %d, depth %d, stencil %d); dynamic_rendering_local_read ext %d (feature %d); attachment_feedback_loop_layout ext %d; dynamic_rendering ext %d; classic render-pass input attachments: core 1.0",
@@ -2156,6 +2222,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDeviceRobustness2FeaturesEXT enabledNull = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
             .robustBufferAccess2 = pf.robustBufferAccess && supportedNull.robustBufferAccess2,
+            .robustImageAccess2 = wantV4 && supportedNull.robustImageAccess2,
             .nullDescriptor = supportedNull.nullDescriptor };
         RDNA4R.nullDescriptors = enabledNull.nullDescriptor;
         RDNA4R.robustTexelBuffers = enabledNull.robustBufferAccess2;
@@ -2324,6 +2391,18 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const uint32_t baseExtensionCount = devExtCount;
         void *baseFeatureChain = enabled13.pNext;
         const VkBool32 baseMemoryModel = enabled12.vulkanMemoryModel;
+        BOOL enablePipeRobust = NO;
+#ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
+        VkPhysicalDevicePipelineRobustnessFeaturesEXT enabledPipeRobust = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
+            .pipelineRobustness = wantV4 && hasPipeRobust && pipeRobustFeat.pipelineRobustness };
+        if (enabledPipeRobust.pipelineRobustness) {
+            enablePipeRobust = YES;
+            enabledPipeRobust.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledPipeRobust;
+            devExts[devExtCount++] = VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME;
+        }
+#endif
         BOOL enableCalibratedTimestamps = (eligible14 & RDNA4G_VK14_METAL4) && hasCalibratedTimestamps;
         if (enableCalibratedTimestamps) devExts[devExtCount++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         if (enabledTrace.rayTracingPipeline) {
@@ -2385,7 +2464,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                                    .queueCreateInfoCount = queueCount, .pQueueCreateInfos = dqs, .pEnabledFeatures = &ef,
                                    .enabledExtensionCount = devExtCount, .ppEnabledExtensionNames = devExts };
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
-        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count || enabledTrace.rayTracingPipeline || enableCalibratedTimestamps) &&
+        if ((fsr3Compute || enabled13.synchronization2 || matrixCaps.count || enabledTrace.rayTracingPipeline || enableCalibratedTimestamps || enablePipeRobust) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2396,6 +2475,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.synchronization2 = VK_FALSE;
             enabledTrace.rayTracingPipeline = VK_FALSE;
             enableCalibratedTimestamps = NO;
+            enablePipeRobust = NO;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
@@ -2506,6 +2586,24 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         RDNA4R.tensorMatrixWave32 = tensorWave32 && enabled13.subgroupSizeControl && metal4Commands;
         RDNA4R.storageBuffer8BitAccess = enabled12.storageBuffer8BitAccess;
         RDNA4R.storageBuffer16BitAccess = enabled11.storageBuffer16BitAccess;
+        RDNA4R.vkApiVersion = pp.apiVersion;
+        RDNA4R.subgroupSize = subgroupSize;
+        RDNA4R.minSubgroupSize = waveRange.minSubgroupSize;
+        RDNA4R.maxSubgroupSize = waveRange.maxSubgroupSize;
+        RDNA4R.zeroInitWorkgroupMemory = enabled13.shaderZeroInitializeWorkgroupMemory != VK_FALSE;
+        RDNA4R.maintenance4 = enabled13.maintenance4 != VK_FALSE;
+        RDNA4R.pipelineRobustness = enablePipeRobust;
+        RDNA4R.robustImageAccess2 = enabledNull.robustImageAccess2 != VK_FALSE;
+        RDNA4R.robustBufferAccessUAB = supported12.descriptorBindingStorageBufferUpdateAfterBind != VK_FALSE;
+        RDNA4R.scalarBlockLayout = enabled12.scalarBlockLayout != VK_FALSE;
+        RDNA4R.shaderFloat16 = enabled12.shaderFloat16 != VK_FALSE;
+        RDNA4R.shaderInt16 = ef.shaderInt16 != VK_FALSE;
+        RDNA4R.shaderInt8 = enabled12.shaderInt8 != VK_FALSE;
+        RDNA4R.multiLevelRayTracing = hasMultiLevelRt;
+        RDNA4R.storageImageReadWithoutFormat = ef.shaderStorageImageReadWithoutFormat != VK_FALSE;
+        RDNA4R.storageImageWriteWithoutFormat = ef.shaderStorageImageWriteWithoutFormat != VK_FALSE;
+        RDNA4R.fragmentStoresAndAtomics = ef.fragmentStoresAndAtomics != VK_FALSE;
+        RDNA4R.vertexStoresAndAtomics = ef.vertexPipelineStoresAndAtomics != VK_FALSE;
         RDNA4R.fsrSearchWave = fsr3Compute ? fsrSearchWave : 0;
         if (fsr3Compute) RDNA4LOG("radv: FSR 3.1 optical flow search subgroup size %u", fsrSearchWave);
         if (requested14)
