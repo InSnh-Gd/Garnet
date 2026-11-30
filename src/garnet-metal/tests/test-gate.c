@@ -45,14 +45,42 @@ static int test_sb_probe_fn(void *ctx) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
-    CHECK("video sharing requires opt-in and GRNT video support",
+    CHECK("video sharing requires opt-in or kernel VT_ENABLED and GRNT video support",
+          RDNA4G_INFO_VT_ENABLED == (1u << 12) &&
+          RDNA4G_INFO_VT_DENIED == (1u << 13) &&
           rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
+          rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, NULL, 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
           !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
           !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 14, RDNA4N_CAP_VCN_UNIFIED) &&
-          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, 0));
-    CHECK("video sharing excludes WindowServer and honors an explicit disable",
-          !rdna4g_video_sharing(RDNA4G_CLASS_WS, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED) &&
-          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", "1", 15, RDNA4N_CAP_VCN_UNIFIED));
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, NULL, 14, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, 0) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, NULL, 15, RDNA4G_INFO_VT_ENABLED));
+    CHECK("video sharing excludes WindowServer/root and honors kill switch, denylist, and GARNET_NO_VT",
+          !rdna4g_video_sharing(RDNA4G_CLASS_WS, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_ROOT, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", "1", 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, NULL, "1", 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED | RDNA4G_INFO_KILL_SWITCH) &&
+          !rdna4g_video_sharing(RDNA4G_CLASS_OTHER, "1", NULL, 15, RDNA4N_CAP_VCN_UNIFIED | RDNA4G_INFO_VT_ENABLED | RDNA4G_INFO_VT_DENIED));
+    CHECK("VT gate defers sandbox EPERM/EACCES to kernel flags while enforcing readable files",
+          rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, NULL, NULL, RDNA4G_KILL_UNREADABLE, EPERM, RDNA4G_DENY_NONE, EPERM,
+                                1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED) &&
+          rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_UNREADABLE, EACCES, RDNA4G_DENY_NONE, EACCES,
+                                1, 15, RDNA4G_INFO_VIDEO) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, NULL, NULL, RDNA4G_KILL_UNREADABLE, EPERM, RDNA4G_DENY_NONE, EPERM,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED | RDNA4G_INFO_KILL_SWITCH) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, NULL, NULL, RDNA4G_KILL_UNREADABLE, EPERM, RDNA4G_DENY_NONE, EPERM,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED | RDNA4G_INFO_VT_DENIED) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_PRESENT, 0, RDNA4G_DENY_NONE, 0,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_ABSENT, ENOENT, RDNA4G_DENY_PROC, 0,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_UNREADABLE, EIO, RDNA4G_DENY_NONE, 0,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_ABSENT, ENOENT, RDNA4G_DENY_NONE, ELOOP,
+                                 1, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED) &&
+          !rdna4g_vt_gate_allows(RDNA4G_CLASS_OTHER, "1", NULL, RDNA4G_KILL_ABSENT, ENOENT, RDNA4G_DENY_NONE, 0,
+                                 0, 15, RDNA4G_INFO_VIDEO | RDNA4G_INFO_VT_ENABLED));
     // ---- G1 ----
     CHECK("G1: WindowServer is class WS even with RDNA4M_ALLOW", rdna4g_class(1, 0) == RDNA4G_CLASS_WS && rdna4g_class(1, 1) == RDNA4G_CLASS_WS);
     CHECK("G1: a root tool with RDNA4M_ALLOW=1 is ROOT", rdna4g_class(0, 1) == RDNA4G_CLASS_ROOT);
@@ -563,6 +591,15 @@ int main(int argc, char **argv) {
               strstr(bk, "rdna4g_ready_declines_for_class(") != NULL &&
               strstr(bk, "rdna4g_probe_verdict_v2(") != NULL &&
               strstr(bk, "rdna4g_headless_from_probe(") != NULL);
+        char *devSrc = slurp(dir, "garnet_device.m");
+        CHECK("G19: garnet_device.m triggers video bridge attach lazily after admission without opening RADV",
+              devSrc && strstr(devSrc, "if (self && !rdna4_is_ws()) rdna4_maybe_attach_video_bridge();") != NULL);
+        CHECK("G19: garnet_backend.m exports async compute queue for video transfers with computeQlock",
+              bk && strstr(bk, "rdna4_compute_qlock();") != NULL &&
+              strstr(bk, "useCompute ? RDNA4R.computeQ : RDNA4R.q") != NULL &&
+              strstr(bk, "useCompute ? RDNA4R.computeQfi : RDNA4R.qfi") != NULL &&
+              strstr(bk, "rdna4_maybe_attach_video_bridge(void)") != NULL);
+        free(devSrc);
         free(bk);
     }
     printf("test-gate: %d checks, %d failed\n", runs, fails);

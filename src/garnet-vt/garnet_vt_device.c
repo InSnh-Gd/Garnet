@@ -8,8 +8,11 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -62,61 +65,185 @@ static bool same_denylist(const struct stat *left, const struct stat *right) {
            left->st_mtimespec.tv_sec == right->st_mtimespec.tv_sec && left->st_mtimespec.tv_nsec == right->st_mtimespec.tv_nsec;
 }
 
-static bool denylist_allows(int cls, const char *identifier, const char *process) {
-    if (rdna4g_denylist_builtin_match(identifier, process)) return false;
+static void check_denylist(int cls, const char *identifier, const char *process, int *denyHitOut, int *denyErrOut) {
+    *denyHitOut = RDNA4G_DENY_NONE;
+    *denyErrOut = 0;
+    if (rdna4g_denylist_builtin_match(identifier, process)) {
+        *denyHitOut = RDNA4G_DENY_BUILTIN;
+        return;
+    }
     const int descriptor = open(RDNA4G_DENYLIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (descriptor < 0) {
         const int error = errno;
         if (error == EPERM || error == EACCES) {
             struct stat current;
             pthread_mutex_lock(&denylist_lock);
-            const bool allowed = denylist_snapshot.allowed && !strcmp(denylist_snapshot.identifier, identifier) &&
-                                 !strcmp(denylist_snapshot.process, process) && !lstat(RDNA4G_DENYLIST_PATH, &current) &&
-                                 same_denylist(&denylist_snapshot.file, &current);
+            const bool matchedSnapshot = !strcmp(denylist_snapshot.identifier, identifier) &&
+                                         !strcmp(denylist_snapshot.process, process) &&
+                                         !lstat(RDNA4G_DENYLIST_PATH, &current) &&
+                                         same_denylist(&denylist_snapshot.file, &current);
+            const bool snapshotAllowed = denylist_snapshot.allowed;
             pthread_mutex_unlock(&denylist_lock);
-            return allowed;
+            if (matchedSnapshot) {
+                if (!snapshotAllowed) *denyHitOut = RDNA4G_DENY_PROC;
+                return;
+            }
+            *denyErrOut = error;
+            return;
         }
-        if (error != ENOENT && error != ENOTDIR) return false;
+        if (error != ENOENT && error != ENOTDIR) {
+            *denyErrOut = error;
+            return;
+        }
         int legacyError = 0;
-        return rdna4g_denylist_eval(cls, RDNA4G_LEGACY_DENYLIST_PATH, identifier, process, &legacyError) == RDNA4G_DENY_NONE &&
-               (!legacyError || legacyError == ENOENT || legacyError == ENOTDIR);
+        *denyHitOut = rdna4g_denylist_eval(cls, RDNA4G_LEGACY_DENYLIST_PATH, identifier, process, &legacyError);
+        *denyErrOut = legacyError;
+        return;
     }
     FILE *stream = fdopen(descriptor, "r");
     if (!stream) {
         close(descriptor);
-        return false;
+        *denyErrOut = EBADF;
+        return;
     }
     struct stat before, after, current;
-    const bool allowed = !fstat(descriptor, &before) && S_ISREG(before.st_mode) && before.st_uid == 0 &&
-                         !(before.st_mode & (S_IWGRP | S_IWOTH)) &&
-                         rdna4g_denylist_check_stream(stream, identifier, process) == RDNA4G_DENY_NONE &&
-                         !ferror(stream) && !fstat(descriptor, &after) && same_denylist(&before, &after) &&
-                         !lstat(RDNA4G_DENYLIST_PATH, &current) && same_denylist(&after, &current);
+    const bool validFile = !fstat(descriptor, &before) && S_ISREG(before.st_mode) && before.st_uid == 0 &&
+                           !(before.st_mode & (S_IWGRP | S_IWOTH));
+    const int hit = validFile ? rdna4g_denylist_check_stream(stream, identifier, process) : RDNA4G_DENY_NONE;
+    const bool intact = validFile && !ferror(stream) && !fstat(descriptor, &after) &&
+                        same_denylist(&before, &after) && !lstat(RDNA4G_DENYLIST_PATH, &current) &&
+                        same_denylist(&after, &current);
     fclose(stream);
+    if (!intact) {
+        *denyErrOut = EBADF;
+        return;
+    }
+    const bool allowed = hit == RDNA4G_DENY_NONE;
     pthread_mutex_lock(&denylist_lock);
-    denylist_snapshot.allowed = allowed &&
-        strlcpy(denylist_snapshot.identifier, identifier, sizeof(denylist_snapshot.identifier)) < sizeof(denylist_snapshot.identifier) &&
-        strlcpy(denylist_snapshot.process, process, sizeof(denylist_snapshot.process)) < sizeof(denylist_snapshot.process);
-    if (denylist_snapshot.allowed) denylist_snapshot.file = after;
+    if (strlcpy(denylist_snapshot.identifier, identifier, sizeof(denylist_snapshot.identifier)) < sizeof(denylist_snapshot.identifier) &&
+        strlcpy(denylist_snapshot.process, process, sizeof(denylist_snapshot.process)) < sizeof(denylist_snapshot.process)) {
+        denylist_snapshot.file = after;
+        denylist_snapshot.allowed = allowed;
+    }
     pthread_mutex_unlock(&denylist_lock);
-    return allowed;
+    *denyHitOut = hit;
 }
 
-bool garnet_vt_video_allowed(void) {
+static pthread_mutex_t kernel_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    bool valid;
+    uint32_t abiMinor;
+    uint32_t infoFlags;
+} kernel_probe_cache;
+
+static bool probe_kernel_video_info(uint32_t *abiMinorOut, uint32_t *infoFlagsOut) {
+    *abiMinorOut = 0;
+    *infoFlagsOut = 0;
+    io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(RDNA4G_SVC_ACCEL));
+    if (!svc) return false;
+    io_connect_t conn = 0;
+    kern_return_t kr = KERN_FAILURE;
+    for (int tries = 0;; ++tries) {
+        kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
+        if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
+        usleep(10000);
+    }
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) return false;
+
+    uint64_t in[2] = { 1ull, RDNA4G_HELLO_F_MINOR }, out[4] = { 0 };
+    uint32_t outCnt = 4;
+    const kern_return_t hk = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO, in, 2, out, &outCnt);
+    uint32_t abiMinor = 0, infoFlags = 0, budgetFlags = 0;
+    kern_return_t ik = KERN_FAILURE;
+    if (hk == KERN_SUCCESS) {
+        abiMinor = (uint32_t)(out[0] >> 16);
+        uint8_t info[RDNA4G_INFO_SIZE];
+        size_t isz = sizeof(info);
+        memset(info, 0, sizeof(info));
+        ik = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &isz);
+        if (ik == KERN_SUCCESS && isz == sizeof(info)) {
+            memcpy(&infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(infoFlags));
+            memcpy(&budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(budgetFlags));
+            uint32_t infoMinor = 0;
+            memcpy(&infoMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(infoMinor));
+            if (infoMinor > abiMinor) abiMinor = infoMinor;
+        } else if (ik == KERN_SUCCESS) {
+            ik = KERN_FAILURE;
+        }
+    }
+    IOServiceClose(conn);
+    if (hk != KERN_SUCCESS || ik != KERN_SUCCESS) return false;
+    if ((infoFlags & RDNA4G_INFO_HUNG) != 0u || (budgetFlags & RDNA4G_BUDGET_APP) == 0u) return false;
+    *abiMinorOut = abiMinor;
+    *infoFlagsOut = infoFlags;
+    return true;
+}
+
+static bool video_allowed_internal(bool forceRefresh) {
     const char *process = getprogname();
     const int cls = rdna4g_class(process && !strcmp(process, "WindowServer"), 0);
-    if (!process || rdna4g_declined_by_class(cls, geteuid()) ||
-        !rdna4g_video_opt_in(cls, getenv("GARNET_VT"), getenv("GARNET_NO_VT"))) return false;
+    const char *optIn = getenv("GARNET_VT");
+    const char *disabled = getenv("GARNET_NO_VT");
+    if (!process || rdna4g_declined_by_class(cls, geteuid()) || (disabled && !strcmp(disabled, "1")))
+        return false;
+
     struct stat status;
     const int primary = stat(RDNA4_KILL_FILE, &status), primaryError = errno;
-    if (rdna4g_kill_state(primary, primaryError) != RDNA4G_KILL_ABSENT) return false;
-    const int legacy = stat(RDNA4_LEGACY_KILL_FILE, &status), legacyError = errno;
-    if (rdna4g_kill_state(legacy, legacyError) != RDNA4G_KILL_ABSENT) return false;
+    int legacy = -1, legacyError = ENOENT;
+    if (rdna4g_kill_state(primary, primaryError) == RDNA4G_KILL_ABSENT) {
+        legacy = stat(RDNA4_LEGACY_KILL_FILE, &status);
+        legacyError = errno;
+    }
+    const int killState = rdna4g_kill_state_pair(primary, primaryError, legacy, legacyError, NULL);
+    const int killErr = rdna4g_kill_state(primary, primaryError) == RDNA4G_KILL_ABSENT ? legacyError : primaryError;
+    if (killState == RDNA4G_KILL_PRESENT) return false;
+
     char identifier[512] = {0};
     CFBundleRef main = CFBundleGetMainBundle();
     CFStringRef bundleID = main ? CFBundleGetIdentifier(main) : NULL;
-    if (bundleID && !CFStringGetCString(bundleID, identifier, sizeof(identifier), kCFStringEncodingUTF8)) return false;
-    return denylist_allows(cls, identifier, process);
+    if (bundleID && !CFStringGetCString(bundleID, identifier, sizeof(identifier), kCFStringEncodingUTF8))
+        return false;
+    int denyHit = RDNA4G_DENY_NONE, denyErr = 0;
+    check_denylist(cls, identifier, process, &denyHit, &denyErr);
+    if (denyHit != RDNA4G_DENY_NONE) return false;
+
+    bool haveProbe = false;
+    uint32_t abiMinor = 0, infoFlags = 0;
+    pthread_mutex_lock(&kernel_probe_lock);
+    if (!forceRefresh && kernel_probe_cache.valid) {
+        haveProbe = true;
+        abiMinor = kernel_probe_cache.abiMinor;
+        infoFlags = kernel_probe_cache.infoFlags;
+    }
+    pthread_mutex_unlock(&kernel_probe_lock);
+    if (!haveProbe) {
+        haveProbe = probe_kernel_video_info(&abiMinor, &infoFlags);
+        pthread_mutex_lock(&kernel_probe_lock);
+        kernel_probe_cache.valid = haveProbe;
+        kernel_probe_cache.abiMinor = abiMinor;
+        kernel_probe_cache.infoFlags = infoFlags;
+        pthread_mutex_unlock(&kernel_probe_lock);
+    }
+    return rdna4g_vt_gate_allows(cls, optIn, disabled, killState, killErr, denyHit, denyErr,
+                                 haveProbe ? 1 : 0, abiMinor, infoFlags) != 0;
+}
+
+bool garnet_vt_video_allowed(void) {
+    return video_allowed_internal(false);
+}
+
+bool garnet_vt_video_allowed_refresh(void) {
+    return video_allowed_internal(true);
+}
+
+bool garnet_vt_videotoolbox_loaded(void) {
+    const uint32_t count = _dyld_image_count();
+    for (uint32_t index = 0; index < count; ++index) {
+        const char *name = _dyld_get_image_name(index);
+        if (name && strstr(name, "/VideoToolbox.framework/")) return true;
+    }
+    return false;
 }
 
 static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *device) {

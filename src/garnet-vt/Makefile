@@ -14,7 +14,7 @@ $(BUILD)/libgarnetvt.dylib: $(SOURCES) $(HEADERS) Makefile
 	mkdir -p "$(BUILD)"
 	$(CC) -target $(TARGET) $(CPPFLAGS) -I../garnet-metal -I"$(VK_INCLUDE)" $(CFLAGS) \
 	  -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib $(LDFLAGS) \
-	  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox \
+	  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox \
 	  -install_name @rpath/libgarnetvt.dylib $(SOURCES) -o "$@"
 
 .PHONY: all

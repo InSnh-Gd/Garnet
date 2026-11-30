@@ -2668,6 +2668,8 @@ static BOOL rdna4_radv_open_device(NSError **err) {
     }
 }
 
+static pthread_once_t rdna4_video_bridge_once = PTHREAD_ONCE_INIT;
+
 static void rdna4_attach_video_bridge(void) {
     NSString *binary = [NSBundle bundleForClass:[GarnetDevice class]].executablePath;
     NSString *path = [[binary stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libgarnetvt.dylib"];
@@ -2684,11 +2686,15 @@ static void rdna4_attach_video_bridge(void) {
     }
 }
 
+GARNET_INTERNAL void rdna4_maybe_attach_video_bridge(void) {
+    if (!rdna4_video_allowed()) return;
+    pthread_once(&rdna4_video_bridge_once, rdna4_attach_video_bridge);
+}
+
 GARNET_INTERNAL BOOL rdna4_radv_open(NSError **err) {
     if (!rdna4_radv_open_device(err)) return NO;
-    static pthread_once_t videoBridgeOnce = PTHREAD_ONCE_INIT;
-    if ((rdna4_video_queues[0] || rdna4_video_queues[1]) && rdna4_video_allowed())
-        pthread_once(&videoBridgeOnce, rdna4_attach_video_bridge);
+    if (rdna4_video_queues[0] || rdna4_video_queues[1])
+        rdna4_maybe_attach_video_bridge();
     return YES;
 }
 
@@ -2700,6 +2706,12 @@ GARNET_INTERNAL int rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags want) {
 
 static VKAPI_ATTR VkResult VKAPI_CALL rdna4_video_submit(VkQueue queue, uint32_t count,
                                                        const VkSubmitInfo *submits, VkFence fence) {
+    if (queue && RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE && queue == RDNA4R.computeQ) {
+        rdna4_compute_qlock();
+        const VkResult result = vkQueueSubmit(queue, count, submits, fence);
+        pthread_mutex_unlock(&RDNA4R.computeQlock);
+        return result;
+    }
     if (queue && queue == RDNA4R.q) {
         rdna4_qlock();
         const VkResult result = vkQueueSubmit(queue, count, submits, fence);
@@ -2721,10 +2733,11 @@ int garnet_metal_video_device_v2(VkQueueFlagBits direction, struct garnet_video_
     const size_t index = direction == VK_QUEUE_VIDEO_DECODE_BIT_KHR ? 0 : 1;
     if (direction != garnet_video_directions[index] || !rdna4_radv_open_device(NULL) || !rdna4_video_queues[index] ||
         !vkGetDeviceProcAddr || !vkQueueSubmit || !rdna4_vkGetMHPP) return 0;
+    const BOOL useCompute = RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE;
     *out = (struct garnet_video_device){
         .instance = RDNA4R.inst, .physicalDevice = RDNA4R.pd, .device = RDNA4R.dev,
-        .graphicsQueue = RDNA4R.q, .videoQueue = rdna4_video_queues[index],
-        .graphicsFamily = RDNA4R.qfi, .videoFamily = rdna4_video_families[index],
+        .graphicsQueue = useCompute ? RDNA4R.computeQ : RDNA4R.q, .videoQueue = rdna4_video_queues[index],
+        .graphicsFamily = useCompute ? RDNA4R.computeQfi : RDNA4R.qfi, .videoFamily = rdna4_video_families[index],
         .getInstanceProcAddr = rdna4_gipa, .getDeviceProcAddr = vkGetDeviceProcAddr, .submit = &rdna4_video_submit,
         .encodeRgb = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR && rdna4_video_encode_rgb,
     };

@@ -217,6 +217,8 @@ static inline const char *rdna4g_mesa_service_for_class(int cls) { return cls ==
 #define RDNA4G_INFO_READY          (1u << 8)  // ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1
 #define RDNA4G_INFO_DISPLAY_ACTIVE (1u << 9)  // ABI 1.14: primary display pipe armed (isHeadless == NO)
 #define RDNA4G_INFO_KILL_SWITCH    (1u << 10) // ABI 1.14: kernel kill switch latched
+#define RDNA4G_INFO_VT_ENABLED     (1u << 12) // kernel runtime VT enable switch
+#define RDNA4G_INFO_VT_DENIED      (1u << 13) // kernel evaluated caller against user VT denylist or WindowServer
 #define RDNA4G_INFO_MINOR_OFF   168u          // rdna4n_info.reserved[2]: ABI minor
 #define RDNA4G_ABI_MINOR_KERNEL_GATES 14u
 #define RDNA4G_INFO_BUDGET_OFF  172u          // rdna4n_info.reserved[3] (ABI 1.10): the budget flags word
@@ -237,8 +239,28 @@ static inline int rdna4g_video_opt_in(int cls, const char *optIn, const char *di
            (!disabled || strcmp(disabled, "1") != 0);
 }
 static inline int rdna4g_video_sharing(int cls, const char *optIn, const char *disabled,
-                                      uint32_t abiMinor, uint32_t infoFlags) {
-    return rdna4g_video_opt_in(cls, optIn, disabled) && abiMinor >= 15 && (infoFlags & RDNA4G_INFO_VIDEO) != 0;
+                                       uint32_t abiMinor, uint32_t infoFlags) {
+    return cls == RDNA4G_CLASS_OTHER &&
+           (!disabled || strcmp(disabled, "1") != 0) &&
+           abiMinor >= 15 &&
+           (infoFlags & RDNA4G_INFO_VIDEO) != 0 &&
+           (infoFlags & RDNA4G_INFO_KILL_SWITCH) == 0 &&
+           (infoFlags & RDNA4G_INFO_VT_DENIED) == 0 &&
+           ((optIn && strcmp(optIn, "1") == 0) || (infoFlags & RDNA4G_INFO_VT_ENABLED) != 0);
+}
+// Sandbox-safe VT gate: readable kill-file and denylist checks remain enforced, while EPERM/EACCES
+// from Seatbelt defers cleanly to the kernel Hello+QueryInfo flags (RDNA4G_INFO_*).
+static inline int rdna4g_vt_gate_allows(int cls, const char *optIn, const char *disabled,
+                                        int killState, int killErr, int denyHit, int denyErr,
+                                        int haveProbe, uint32_t abiMinor, uint32_t infoFlags) {
+    if (cls != RDNA4G_CLASS_OTHER) return 0;
+    if (disabled && strcmp(disabled, "1") == 0) return 0;
+    if (killState == RDNA4G_KILL_PRESENT) return 0;
+    if (killState == RDNA4G_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return 0;
+    if (denyHit != RDNA4G_DENY_NONE) return 0;
+    if (denyErr != 0 && denyErr != ENOENT && denyErr != ENOTDIR && denyErr != EPERM && denyErr != EACCES) return 0;
+    if (!haveProbe) return 0;
+    return rdna4g_video_sharing(cls, optIn, disabled, abiMinor, infoFlags);
 }
 static inline int rdna4g_probe_retry(uint32_t openRc, int tries) { return openRc == RDNA4G_KR_EXCLUSIVE && tries < RDNA4G_PROBE_RETRIES; }
 // budgetFlags: rdna4n_info.reserved[3]. A root process is admitted by the kernel too, as root - without RDNA4M_ALLOW=1 that must stay declined, so the verdict

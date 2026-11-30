@@ -1289,6 +1289,8 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
     [super doesNotRecognizeSelector:sel];
 }
 
+GARNET_INTERNAL_EXTERN void rdna4_maybe_attach_video_bridge(void);
+
 - (instancetype)initWithAcceleratorPort:(uint32_t)port {
     if (!RDNA4_RELEASE || rdna4_verbose_log()) {
         os_log(rdna4_oslog(), "GarnetMetal: initWithAcceleratorPort 0x%x", port);
@@ -1321,6 +1323,7 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
     if (self) rdna4_census_log();   // build 18: once per process that got a device
     if (self) rdna4sp_register((id<MTLDevice>)self, port);
     if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
+    if (self && !rdna4_is_ws()) rdna4_maybe_attach_video_bridge();
     if (self && rdna4_is_ws() && !rdna4_acc_port) rdna4_acc_port = port;   // bundle 11: WindowServer reads the kernel's surface table through the parent (the nub) of this accelerator
     return self;
 }
