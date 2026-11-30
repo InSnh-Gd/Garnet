@@ -325,6 +325,7 @@ static void rdna4s_bind_locked(void) {
            !!(q.flags & RDNA4N_SCANQ_GEOM_OK), (unsigned long long)q.console_mc);
     if (!(q.flags & RDNA4N_SCANQ_GEOM_OK) || !q.plane_w || !q.plane_h || q.pitch_px < q.plane_w) { rdna4s_off_locked(RDNA4DF_R_GEOM, "the live plane is not linear ARGB8888 with a plausible pitch (GEOM_OK clear)"); return; }
     RDNA4S.pw = q.plane_w; RDNA4S.ph = q.plane_h; RDNA4S.pitch = q.pitch_px * 4;
+    RDNA4S.sm.refresh_mhz = q.refresh_mhz;
     RDNA4S.slotBytes = ((uint64_t)RDNA4S.pitch * RDNA4S.ph + 65535) & ~(uint64_t)65535;
     {   // bundle 13/15 (M6 Stage 1b/2): is HDMI instance 1 (the monitor A) / 2 (the monitor B) enabled? ALL of: the kernel latches (both Stage-1b ones; the monitor A also garnet-m6flip1), both Mesa exports, THAT instance's kill file absent. The plane geometry is the
         // descriptor's (cross-checked by the Acquire), NOT the DP's scan query. Anything missing = that instance OFF, the DP and the other display are unaffected.
@@ -1008,8 +1009,10 @@ static BOOL rdna4_capture_readback(VkBuffer slotBuffer, size_t row, size_t pitch
 static void rdna4_capture_present(int inst, int slot, uint32_t sid, uint64_t seq, int rc, uint64_t presentId);
 static void rdna4s_retry_run(int inst, uint64_t expected);
 static void rdna4s_retry_schedule(int inst) {
-    const uint64_t expected = inst ? RDNA4XI(inst).sm.retry_seq : RDNA4S.sm.retry_seq;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), RDNA4S.pq, ^{ rdna4s_retry_run(inst, expected); });
+    const rdna4df_t *const sm = inst ? &RDNA4XI(inst).sm : &RDNA4S.sm;
+    const uint64_t expected = sm->retry_seq;
+    const int64_t delayNs = (int64_t)rdna4df_retry_delay_ns(sm->refresh_mhz);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), RDNA4S.pq, ^{ rdna4s_retry_run(inst, expected); });
 }
 static void rdna4s_retry_run(int inst, uint64_t expected) {
     pthread_mutex_lock(&RDNA4S.mu);
@@ -1088,6 +1091,7 @@ static void rdna4s_complete_run(int inst, int slot, VkResult r, uint64_t seq, ui
         uint64_t stale0 = sm->stale, sup0 = sm->superseded, inv0 = sm->chain_invalid;
         rdna4h_ctx hc = { .sm = sm, .slot = slot, .slept = 0 }; uint64_t hw = 0;
         int hmode = atomic_load_explicit(&RDNA4H.mode, memory_order_relaxed);
+        sm->hold_uncapped = (hmode == RDNA4DF_HOLD_MODE_ALL) ? 1u : 0u;
         int hon = rdna4df_hold_adapt_effective(&RDNA4S.holdAdapt, hmode, cls);
         int hok = rdna4df_complete_held(sm, slot, r == VK_SUCCESS ? 0 : 1, seq, sid, hon, atomic_load_explicit(&RDNA4H.ms, memory_order_relaxed), tcommit, rdna4_now(), rdna4h_wait, &hc, &hw);
         if (cls == RDNA4DF_C_FINAL && r == VK_SUCCESS)
@@ -1185,6 +1189,7 @@ static void rdna4s_late_run(RDNA4LateFrame *frame) {
     if (rdna4late_pending[frame->inst] != frame) return;
     pthread_mutex_lock(&RDNA4S.mu);
     rdna4df_t *sm = frame->inst ? &RDNA4XI(frame->inst).sm : &RDNA4S.sm;
+    const uint32_t refreshMhz = sm->refresh_mhz;
     const BOOL current = rdna4df_late_current(sm, frame->seq) &&
         !rdna4dc_commit_newer(RDNA4S.commits, frame->sid, frame->commit);
     pthread_mutex_unlock(&RDNA4S.mu);
@@ -1195,7 +1200,7 @@ static void rdna4s_late_run(RDNA4LateFrame *frame) {
     int slot = rdna4s_plan(NULL, frame->inst, 1, &plan);
     if (slot < 0) {
         if (++frame->tries < RDNA4DF_RETRY_MAX_ATTEMPTS) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), rdna4s_present_queue(), ^{ rdna4s_late_run(frame); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)rdna4df_retry_delay_ns(refreshMhz)), rdna4s_present_queue(), ^{ rdna4s_late_run(frame); });
         } else {
             rdna4cbl_skip(frame->sid, frame->seq, -1, "late-no-slot", 0);
             rdna4late_pending[frame->inst] = nil;

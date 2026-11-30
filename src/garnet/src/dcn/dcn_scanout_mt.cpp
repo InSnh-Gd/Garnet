@@ -252,7 +252,6 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		const bool vupdateStalled = haveLastVupdates && (gScan.vupdates == lastVupdates);
 		lastVupdates = gScan.vupdates;
 		haveLastVupdates = true;
-		recoverVupdateAckUnderTxn(gScan.otg, vupdateStalled);
 		(void)scan_poll_locked(false);
 		// The live plane must still be the one acquired (covers --hold, where no Present would notice): every 50 ms.
 		ScanGeom g {};
@@ -263,6 +262,8 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		else if (geomBad) why = "live plane geometry changed";
 		else if (rdna4scan::idle_expired(now_ns(), gScan.lastActivityNs)) why = "idle watchdog: 5 s without a scanout call";
 		if (why) gScan.wdRestores++;
+		// Heal both stalled VUPDATE and any ihEntry() lease collision during poll/geom reads before releasing txn.
+		recoverVupdateAckUnderTxn(gScan.otg, vupdateStalled);
 		IOLockUnlock(l);
 		if (why) {
 			RDNA4LOG("rdna4scan: WATCHDOG restoring the console: %s", why);

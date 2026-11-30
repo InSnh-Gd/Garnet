@@ -199,8 +199,10 @@ static bool scanActive() { return gScanActive; }
 static uint64_t now_ns() { return 1000u; }
 static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
 	expect(rdna4displaytxn::held(), "recoverVupdateAckUnderTxn only runs under a held display transaction");
-	expect(otg == 0u, "scan watchdog recovers VUPDATE ACK on OTG 0");
+	expect(otg == gScan.otg, "scan watchdog recovers VUPDATE ACK on the active OTG");
 	gAckRecovCalls++;
+	expect(gScanPollCalls == gAckRecovCalls && gScanGeomCalls == gAckRecovCalls,
+	       "scan watchdog heals VUPDATE ACK after poll and geometry MMIO reads before releasing lease");
 	if (checkHwStatus) gAckRecovHwChecks++;
 }
 static void scan_poll_locked(bool) { gScanPollCalls++; }
@@ -482,6 +484,22 @@ static void scan_watchdog_checks() {
 	rdna4dcn::scan_watchdog((void *)9u, 0);
 	expect(gAckRecovCalls == 2u && gAckRecovHwChecks == 1u,
 	       "stalled vupdates across watchdog ticks triggers leased hardware-status ACK recovery");
+
+	// Non-zero active OTG receives post-MMIO VUPDATE ACK recovery on its own pipe index.
+	reset_world();
+	gScanActive = true;
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 10u;
+	rdna4dcn::gScan.otg = 2u;
+	rdna4dcn::gScan.watchdogAlive = 1u;
+	gSleepHookPersistent = true;
+	gSleepHook = [] {
+		if (gSleepCalls >= 2u) rdna4dcn::gScan.acquired = false;
+	};
+	rdna4dcn::scan_watchdog((void *)10u, 0);
+	expect(gAckRecovCalls == 1u && gScanPollCalls == 1u && gScanGeomCalls == 1u,
+	       "non-zero OTG watchdog round runs post-MMIO VUPDATE ACK recovery once");
 }
 
 int main() {

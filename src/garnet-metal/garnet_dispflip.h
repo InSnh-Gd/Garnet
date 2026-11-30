@@ -59,6 +59,8 @@ typedef struct {
     uint64_t nonscan_skip[RDNA4DF_MAX_SURF]; uint32_t nonscan_sid[RDNA4DF_MAX_SURF]; uint64_t nonscan_total;   // "nonscanout_skipped" by sid (table of 8; overflow counted in the total only)
     uint32_t flag_log[10]; int nflag_log;            // the first 10 flag-set events (sid)
     int presentall;                                  // kill switch of the final-pass rule (/private/tmp/garnet-presentall): present every display write as before
+    uint32_t refresh_mhz;                            // live display refresh in mHz (0 = unknown; populated from scan_query)
+    uint8_t hold_uncapped;                           // 1 = explicit ALL hold override honours raw hms without refresh-period cap
 } rdna4df_t;
 
 static inline void rdna4df_init(rdna4df_t *s, int killed) {
@@ -287,14 +289,35 @@ static inline int rdna4df_hold_parse(const char *buf, int n) {
     if (nd == 0 || i != n || v < 1 || v > RDNA4DF_HOLD_MAX_MS) return RDNA4DF_HOLD_DEFAULT_MS;
     return v;
 }
-// How long to wait now (ns): 0 when off or the deadline commit+H has passed; never more than H (a commit time in the future cannot lengthen it).
-static inline uint64_t rdna4df_hold_ns(int on, int hms, uint64_t tcommit, uint64_t now) {
-    if (!on || !tcommit) return 0;
+// Retry / deferred-copy delay for a display refresh rate (mHz): one refresh period, clamped to [2 ms, 16 ms] (16 ms when unknown).
+static inline uint64_t rdna4df_retry_delay_ns(uint32_t refresh_mhz) {
+    if (refresh_mhz == 0u) return 16000000ull;
+    uint64_t period = 1000000000000ull / (uint64_t)refresh_mhz;
+    if (period < 2000000ull) period = 2000000ull;
+    if (period > 16000000ull) period = 16000000ull;
+    return period;
+}
+// Effective present-hold ceiling (ns): raw hms when uncapped or refresh unknown; otherwise capped at half a refresh period (floor 1 ms) so high-refresh displays keep flip headroom.
+static inline uint64_t rdna4df_hold_cap_ns(int hms, uint32_t refresh_mhz, int uncapped) {
     if (hms < 1) hms = RDNA4DF_HOLD_DEFAULT_MS;
     if (hms > RDNA4DF_HOLD_MAX_MS) hms = RDNA4DF_HOLD_MAX_MS;
-    uint64_t h = (uint64_t)hms * 1000000ull, dl = tcommit + h;
+    uint64_t h = (uint64_t)hms * 1000000ull;
+    if (!uncapped && refresh_mhz > 0u) {
+        uint64_t half = (1000000000000ull / (uint64_t)refresh_mhz) / 2ull;
+        if (half < 1000000ull) half = 1000000ull;
+        if (h > half) h = half;
+    }
+    return h;
+}
+// How long to wait now (ns): 0 when off or the deadline commit+cap has passed; never more than cap (a commit time in the future cannot lengthen it).
+static inline uint64_t rdna4df_hold_ns_ex(int on, int hms, uint32_t refresh_mhz, int uncapped, uint64_t tcommit, uint64_t now) {
+    if (!on || !tcommit) return 0;
+    uint64_t h = rdna4df_hold_cap_ns(hms, refresh_mhz, uncapped), dl = tcommit + h;
     if (now >= dl) return 0;
     uint64_t w = dl - now; return w > h ? h : w;
+}
+static inline uint64_t rdna4df_hold_ns(int on, int hms, uint64_t tcommit, uint64_t now) {
+    return rdna4df_hold_ns_ex(on, hms, 0u, 1, tcommit, now);
 }
 // The present decision with the hold. wait(ctx, ns) must return only after ns have passed (the bundle drops its mutex around the sleep). Held only when the frame could
 // still present: GPU success, ACTIVE, display surface known, newer than the last presented, and not ALREADY superseded. *waited = ns asked of wait (0 = not held).
@@ -303,7 +326,7 @@ static inline int rdna4df_complete_held(rdna4df_t *s, int slot, int vkres, uint6
                                       void (*wait)(void *, uint64_t), void *ctx, uint64_t *waited) {
     uint64_t w = 0; if (waited) *waited = 0;
     if (on && sid && vkres == 0 && slot >= 0 && slot < RDNA4DF_MAX_SLOTS && s->inflight[slot] && s->state == RDNA4DF_ACTIVE && seq > s->last_seq) {
-        if (!rdna4df_is_superseded(s, slot)) w = rdna4df_hold_ns(on, hms, tcommit, now);
+        if (!rdna4df_is_superseded(s, slot)) w = rdna4df_hold_ns_ex(on, hms, s->refresh_mhz, s->hold_uncapped, tcommit, now);
     }
     if (w && wait) { wait(ctx, w); if (waited) *waited = w; }
     return rdna4df_complete_surf(s, slot, vkres, seq, sid);

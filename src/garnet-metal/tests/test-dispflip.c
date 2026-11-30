@@ -794,6 +794,45 @@ int main(void) {
         CHECK("A2+A3: early FINAL commit note lets trailing COMP re-arm even before FINAL completes", ad.armed == 1 && ad.rearms == 2 && ad.pair_gap_ns == 70000ULL, "armed=%d rearms=%llu", ad.armed, (unsigned long long)ad.rearms);
     }
 
+    // ---- Refresh-aware retry delay and present-hold ceiling across generic display refresh rates ----
+    {
+        static const struct { uint32_t mhz; uint64_t retry_ns, cap3_ns; } rates[] = {
+            {       0u, 16000000ULL, 3000000ULL },   // unknown refresh -> legacy defaults
+            {   30000u, 16000000ULL, 3000000ULL },   // 30 Hz -> retry clamped at 16 ms
+            {   60000u, 16000000ULL, 3000000ULL },   // 60 Hz -> 16 ms retry, 3 ms hold
+            {  120000u,  8333333ULL, 3000000ULL },   // 120 Hz -> 1 frame retry, 3 ms hold
+            {  160000u,  6250000ULL, 3000000ULL },   // 160 Hz -> 1 frame retry, 3 ms hold
+            {  240000u,  4166666ULL, 2083333ULL },   // 240 Hz -> 1 frame retry, half-frame hold cap
+            {  300000u,  3333333ULL, 1666666ULL },   // 300 Hz -> 1 frame retry, half-frame hold cap
+            {  480000u,  2083333ULL, 1041666ULL },   // 480 Hz -> 1 frame retry, half-frame hold cap
+            { 1000000u,  2000000ULL, 1000000ULL },   // 1000 Hz -> floored at 2 ms retry / 1 ms hold
+        };
+        for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+            const uint64_t rns = rdna4df_retry_delay_ns(rates[i].mhz);
+            const uint64_t cns = rdna4df_hold_cap_ns(RDNA4DF_HOLD_DEFAULT_MS, rates[i].mhz, 0);
+            const uint64_t uns = rdna4df_hold_cap_ns(5, rates[i].mhz, 1);
+            CHECK("refresh-aware retry delay scales to 1 period clamped [2 ms, 16 ms]", rns == rates[i].retry_ns,
+                  "mhz=%u got=%llu want=%llu", rates[i].mhz, (unsigned long long)rns, (unsigned long long)rates[i].retry_ns);
+            CHECK("automatic FINAL hold cap stays <= half period (floor 1 ms) and leaves <=160 Hz unchanged", cns == rates[i].cap3_ns,
+                  "mhz=%u got=%llu want=%llu", rates[i].mhz, (unsigned long long)cns, (unsigned long long)rates[i].cap3_ns);
+            CHECK("explicit uncapped ALL hold honours raw hms regardless of refresh", uns == 5000000ULL,
+                  "mhz=%u got=%llu", rates[i].mhz, (unsigned long long)uns);
+        }
+        // End-to-end rdna4df_complete_held: high-refresh FINAL caps wait, explicit ALL override stays uncapped
+        rdna4df_t hi = active(); hi.refresh_mhz = 300000u; hi.hold_uncapped = 0u;
+        int sl = rdna4df_pick(&hi, all); rdna4df_submit(&hi, sl, 9, 1);
+        hsim_t hs = { .s = &hi, .clock = 1000000ULL }; uint64_t wcap = 0;
+        int pres = rdna4df_complete_held(&hi, sl, 0, 1, 9, 1, 3, 1000000ULL, 1000000ULL, hsim_wait, &hs, &wcap);
+        CHECK("rdna4df_complete_held applies refresh cap in automatic FINAL mode", pres == 1 && wcap == 1666666ULL,
+              "pres=%d wcap=%llu", pres, (unsigned long long)wcap);
+        hi.hold_uncapped = 1u;
+        int sl2 = rdna4df_pick(&hi, all); rdna4df_submit(&hi, sl2, 9, 2);
+        hsim_t hs2 = { .s = &hi, .clock = 5000000ULL }; uint64_t wraw = 0;
+        int pres2 = rdna4df_complete_held(&hi, sl2, 0, 2, 9, 1, 3, 5000000ULL, 5000000ULL, hsim_wait, &hs2, &wraw);
+        CHECK("rdna4df_complete_held honours raw hms when hold_uncapped (ALL override) is set", pres2 == 1 && wraw == 3000000ULL,
+              "pres=%d wraw=%llu", pres2, (unsigned long long)wraw);
+    }
+
     printf(fails ? "FAIL test-dispflip (%d)\n" : "PASS test-dispflip\n", fails);
     return fails ? 1 : 0;
 }

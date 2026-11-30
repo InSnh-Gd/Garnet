@@ -2366,8 +2366,8 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                 rdna4df_unsupersede(dsm, _dslot);
                 rdna4df_release_slot(dsm, _dslot);
                 dsm->superseded++;
-                if (_dcls == RDNA4DF_C_FINAL)
-                    rdna4df_hold_adapt_note_final(&RDNA4S.holdAdapt, _dsid, _tcommit, 1);
+                // Trailing RENDER_COMP commits already arm holdAdapt in rdna4DisplayCommit;
+                // FINAL->FINAL elision must not re-arm hold or rewind last_final_tcommit.
                 _dslot = -1; _dcid = 0; _dbid = 0;
             }
             pthread_mutex_unlock(&RDNA4S.mu);
