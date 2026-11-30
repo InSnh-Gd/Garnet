@@ -43,6 +43,7 @@ NOARG_TESTS := \
   test-rt-runtime \
   test-sparse-metal \
   test-swizzle-placement \
+  test-vertex-divisor \
   test-workgroup-spec
 
 SRCDIR_TESTS := \
@@ -68,12 +69,13 @@ host: $(addprefix $(BUILD)/,$(NOARG_TESTS) $(SRCDIR_TESTS))
 	for t in $(NOARG_TESTS); do (cd "$$root" && "$(abspath $(BUILD))/$$t"); done; \
 	for t in $(SRCDIR_TESTS); do (cd "$$src" && "$(abspath $(BUILD))/$$t" "$$src"); done
 
-assembled: $(addprefix $(BUILD)/,$(ASSEMBLED_TESTS))
+assembled: $(addprefix $(BUILD)/,$(ASSEMBLED_TESTS) test-gl-surface)
 	@set -e; asm="$(abspath $(BUILD))/assembled"; src="$(abspath $(SRC))"; \
 	mkdir -p "$$asm"; \
 	PYTHONDONTWRITEBYTECODE=1 python3 "$$src/assemble-device.py" "$$src/GarnetDevice.m" --include-dir "$$src" --output "$$asm/GarnetDevice.m"; \
 	cp "$$src/garnet_intfmt.h" "$$src/Info.plist" "$$asm/"; \
-	for t in $(ASSEMBLED_TESTS); do "$(abspath $(BUILD))/$$t" "$$asm"; done
+	for t in $(ASSEMBLED_TESTS); do "$(abspath $(BUILD))/$$t" "$$asm"; done; \
+	"$(abspath $(BUILD))/test-gl-surface" "$$asm/GarnetDevice.m" "$$src"
 
 py:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test-validation-runner.py

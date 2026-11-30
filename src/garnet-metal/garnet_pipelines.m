@@ -14,12 +14,17 @@
 #include "garnet_counters.h"
 #include "garnet_fragment_output.h"
 #include "garnet_fallback_spv.h"
+#include "garnet_vertex_divisor.h"
 #include "garnet_pipelines_internal.h"
 
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4RenderPipelineState (10d/11e): SPIR-V from Resources/spvcache/<sha256(bitcodeData)>.spv -> VkPipeline variants.
 // ---------------------------------------------------------------------------------------------------------------
+_Static_assert((uint32_t)MTLVertexStepFunctionConstant == GARNET_VSTEP_CONSTANT &&
+               (uint32_t)MTLVertexStepFunctionPerVertex == GARNET_VSTEP_PER_VERTEX &&
+               (uint32_t)MTLVertexStepFunctionPerInstance == GARNET_VSTEP_PER_INSTANCE,
+               "garnet_vertex_divisor.h step functions must match Metal");
 _Static_assert((uint32_t)VK_PRIMITIVE_TOPOLOGY_POINT_LIST == GARNET_VK_TOPO_POINT_LIST &&
                (uint32_t)VK_PRIMITIVE_TOPOLOGY_LINE_LIST == GARNET_VK_TOPO_LINE_LIST &&
                (uint32_t)VK_PRIMITIVE_TOPOLOGY_LINE_STRIP == GARNET_VK_TOPO_LINE_STRIP &&
@@ -671,15 +676,26 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
                 if (err) *err = rdna4_err(57, [NSString stringWithFormat:@"vertex attribute %u: format %lu / bufferIndex %lu / offset %lu not supported", loc, (unsigned long)a.format, (unsigned long)bi, (unsigned long)a.offset]);
                 free(rv); free(rf); return nil; }
             MTLVertexBufferLayoutDescriptor *l = vd.layouts[bi]; VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX; uint32_t stride = (uint32_t)l.stride;
-            if (l.stride == (NSUInteger)-1 || l.stride > 2048 || (l.stepFunction != MTLVertexStepFunctionConstant && l.stepFunction != MTLVertexStepFunctionPerVertex && l.stepFunction != MTLVertexStepFunctionPerInstance) ||
-                (l.stepFunction == MTLVertexStepFunctionPerInstance && l.stepRate != 1)) {
-                if (err) { *err = rdna4_err(58, [NSString stringWithFormat:@"vertex buffer layout %lu: stride %lu step function %lu rate %lu not supported (dynamic stride / step rate > 1 / patch)", (unsigned long)bi,
+            const garnet_vdiv_caps_t vdivCaps = {
+                .supported = RDNA4R.vertexDivisorExt ? 1u : 0u,
+                .zero_divisor = RDNA4R.vertexZeroDivisor ? 1u : 0u,
+                .max_divisor = RDNA4R.maxVertexDivisor,
+            };
+            uint32_t div = 1u;
+            int needDivExt = 0;
+            if (l.stride == (NSUInteger)-1 || l.stride > 2048 ||
+                !garnet_vdiv_validate((uint32_t)l.stepFunction, (uint64_t)l.stepRate, &vdivCaps, &div, &needDivExt)) {
+                if (err) { *err = rdna4_err(58, [NSString stringWithFormat:@"vertex buffer layout %lu: stride %lu step function %lu rate %lu not supported (dynamic stride / unsupported step rate / patch)", (unsigned long)bi,
                                              (unsigned long)l.stride, (unsigned long)l.stepFunction, (unsigned long)l.stepRate]); }
                 free(rv); free(rf); return nil; }
             if (l.stepFunction == MTLVertexStepFunctionConstant) stride = 0;
             else if (l.stepFunction == MTLVertexStepFunctionPerInstance) rate = VK_VERTEX_INPUT_RATE_INSTANCE;
             uint32_t k = 0; for (; k < _nvib; k++) if (_vib[k].binding == (uint32_t)bi) break;
-            if (k == _nvib) { _vib[_nvib++] = (VkVertexInputBindingDescription){ (uint32_t)bi, stride, rate }; _need[_nneed++] = (uint32_t)bi; }
+            if (k == _nvib) {
+                _vib[_nvib++] = (VkVertexInputBindingDescription){ (uint32_t)bi, stride, rate };
+                _need[_nneed++] = (uint32_t)bi;
+                if (needDivExt) _vibDiv[_nvibDiv++] = (VkVertexInputBindingDivisorDescriptionEXT){ (uint32_t)bi, div };
+            }
             _via[_nvia++] = (VkVertexInputAttributeDescription){ loc, (uint32_t)bi, vf, (uint32_t)a.offset };
             if (_icb && _nIcbVAttrs < 32) {
                 rdna4_tess_vfmt_t tf = rdna4_tess_vfmt_from_vk((uint32_t)vf);
@@ -687,15 +703,16 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
                     if (err) *err = rdna4_err(57, [NSString stringWithFormat:@"ICB vertex attribute %u format %lu has no BDA decoder", loc, (unsigned long)a.format]);
                     free(rv); free(rf); return nil;
                 }
+                const BOOL zeroInst = (l.stepFunction == MTLVertexStepFunctionPerInstance && div == 0u);
                 _icbVAttrs[_nIcbVAttrs++] = (garnetx_icb_vattr_t){
                     .location = loc,
                     .buffer_index = (uint32_t)bi,
                     .offset = (uint32_t)a.offset,
-                    .stride = stride,
+                    .stride = zeroInst ? 0u : stride,
                     .vfmt = (uint8_t)tf,
-                    .step_func = (l.stepFunction == MTLVertexStepFunctionConstant) ? 0u : (l.stepFunction == MTLVertexStepFunctionPerInstance) ? 2u : 1u,
+                    .step_func = (l.stepFunction == MTLVertexStepFunctionConstant || zeroInst) ? 0u : (l.stepFunction == MTLVertexStepFunctionPerInstance) ? 2u : 1u,
                     .pad = { 0, 0 },
-                    .step_rate = (uint32_t)(l.stepRate ? l.stepRate : 1),
+                    .step_rate = (l.stepFunction == MTLVertexStepFunctionPerInstance && div > 0u) ? div : 1u,
                 };
             }
         } else {
@@ -1007,8 +1024,12 @@ GARNET_INTERNAL BOOL rdna4_icb_build_stage_dsl(const RDNA4PB *origPb, uint32_t o
         VkPipelineShaderStageCreateInfo vsSt = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = _vs, .pName = _vep };
+        VkPipelineVertexInputDivisorStateCreateInfoEXT viDiv = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+            .vertexBindingDivisorCount = _nvibDiv, .pVertexBindingDivisors = _vibDiv };
         VkPipelineVertexInputStateCreateInfo vi = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .pNext = _nvibDiv ? &viDiv : NULL,
             .vertexBindingDescriptionCount = _nvib, .pVertexBindingDescriptions = _vib,
             .vertexAttributeDescriptionCount = _nvia, .pVertexAttributeDescriptions = _via };
         VkPrimitiveTopology topoBase = (VkPrimitiveTopology)garnet_gpl_topo_class((uint32_t)topo);
@@ -1108,7 +1129,11 @@ GARNET_INTERNAL BOOL rdna4_icb_build_stage_dsl(const RDNA4PB *origPb, uint32_t o
         st[stCount++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vsMod, .pName = _vep };
         if (fsMod) st[stCount++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fsMod, .pName = _fep };
     }
+    VkPipelineVertexInputDivisorStateCreateInfoEXT viDiv = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+        .vertexBindingDivisorCount = _nvibDiv, .pVertexBindingDivisors = _vibDiv };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .pNext = (!icb && _nvibDiv) ? &viDiv : NULL,
         .vertexBindingDescriptionCount = icb ? 0 : _nvib, .pVertexBindingDescriptions = icb ? NULL : _vib,
         .vertexAttributeDescriptionCount = icb ? 0 : _nvia, .pVertexAttributeDescriptions = icb ? NULL : _via };
     BOOL strip = !icb && (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);   // Metal restarts indexed strips at the max index value

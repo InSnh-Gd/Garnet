@@ -658,6 +658,8 @@ typedef struct {
     PFN_vkWaitSemaphores waitSemaphores;
     // GPL fast-link + Vulkan 1.3 / EDS3 dynamic states (zero Mesa changes).
     BOOL gplExt, eds3PolyMode, eds3DepthClamp;
+    BOOL vertexDivisorExt, vertexZeroDivisor;
+    uint32_t maxVertexDivisor;
     PFN_vkCmdSetCullMode cmdSetCullMode;
     PFN_vkCmdSetFrontFace cmdSetFrontFace;
     PFN_vkCmdSetPrimitiveTopology cmdSetPrimitiveTopology;

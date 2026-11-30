@@ -1991,6 +1991,10 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplProps = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT };
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdivFeat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT };
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT vdivProps = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
         const char *orderedColorExt = NULL;
         BOOL hasDrmMod = NO, hasMemoryBudget = NO, hasSampleLoc = NO, hasInterlock = NO;
         BOOL hasBarycentric = NO, hasAtomicFloat = NO, hasAtomicFloat2 = NO, hasAtomicInt64 = NO;
@@ -2001,7 +2005,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
         if (traceMode == RDNA4RTR_PIPELINE_AUTO)
             RDNA4LOG("GARNET_RT_PIPELINE=auto: keeping VK_KHR_ray_query pending GPU A/B promotion");
-        BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO;
+        BOOL hasPipeLib = NO, hasGpl = NO, hasEds3 = NO, hasVertexDivisor = NO;
         BOOL hasMatrix = NO, hasFloat8 = NO, hasBfloat16 = NO;
         BOOL hasComputeDerivatives = NO, hasCalibratedTimestamps = NO;
         const BOOL wantVideo = pp.apiVersion >= VK_API_VERSION_1_3 && supported13.synchronization2 &&
@@ -2049,6 +2053,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 hasPipeLib |= !strcmp(ex[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
                 hasGpl |= !strcmp(ex[i].extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
                 hasEds3 |= !strcmp(ex[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+                hasVertexDivisor |= !strcmp(ex[i].extensionName, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
                 hasRO |= !strcmp(ex[i].extensionName, "VK_EXT_rasterization_order_attachment_access") || !strcmp(ex[i].extensionName, "VK_ARM_rasterization_order_attachment_access");
                 if (!strcmp(ex[i].extensionName, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME)) orderedColorExt = VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
                 else if (!orderedColorExt && !strcmp(ex[i].extensionName, VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME)) orderedColorExt = VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
@@ -2078,6 +2083,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             if (hasMatrix && hasBfloat16) { bfloat16Feat.pNext = f2Next; f2Next = &bfloat16Feat; }
             if (hasGpl) { gplFeat.pNext = f2Next; f2Next = &gplFeat; }
             if (hasEds3) { eds3Feat.pNext = f2Next; f2Next = &eds3Feat; }
+            if (hasVertexDivisor) { vdivFeat.pNext = f2Next; f2Next = &vdivFeat; }
             if (hasComputeDerivatives) { derivativesFeat.pNext = f2Next; f2Next = &derivativesFeat; }
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
@@ -2095,6 +2101,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             rtPosFetchFeat.pNext = NULL;
             gplFeat.pNext = NULL;
             eds3Feat.pNext = NULL;
+            vdivFeat.pNext = NULL;
             if (vkGetPhysicalDeviceProperties2 && pp.apiVersion >= VK_API_VERSION_1_2) {
                 VkPhysicalDeviceSampleLocationsPropertiesEXT slp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
                 VkPhysicalDeviceDepthStencilResolveProperties dsr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES };
@@ -2104,6 +2111,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 if (hasAccelStruct) { accelProps.pNext = p2bNext; p2bNext = &accelProps; }
                 if (hasPushDesc) { pushDescProps.pNext = p2bNext; p2bNext = &pushDescProps; }
                 if (hasGpl) { gplProps.pNext = p2bNext; p2bNext = &gplProps; }
+                if (hasVertexDivisor) { vdivProps.pNext = p2bNext; p2bNext = &vdivProps; }
                 if (matrixFeat.cooperativeMatrix) { matrixProps.pNext = p2bNext; p2bNext = &matrixProps; }
                 VkPhysicalDeviceProperties2 p2b = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = p2bNext };
                 vkGetPhysicalDeviceProperties2(RDNA4R.pd, &p2b);
@@ -2111,6 +2119,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 accelProps.pNext = NULL;
                 pushDescProps.pNext = NULL;
                 gplProps.pNext = NULL;
+                vdivProps.pNext = NULL;
                 if (hasPushDesc) RDNA4R.maxPushDesc = pushDescProps.maxPushDescriptors;
                 RDNA4R.depthResolveModes = dsr.supportedDepthResolveModes;
                 RDNA4R.stencilResolveModes = dsr.supportedStencilResolveModes;
@@ -2286,6 +2295,20 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabled13.pNext = &enabledEds3;
             devExts[devExtCount++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
         }
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT enabledVDiv = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
+            .vertexAttributeInstanceRateDivisor = (hasVertexDivisor && vdivFeat.vertexAttributeInstanceRateDivisor &&
+                vdivProps.maxVertexAttribDivisor >= 1u) ? VK_TRUE : VK_FALSE,
+            .vertexAttributeInstanceRateZeroDivisor = (hasVertexDivisor && vdivFeat.vertexAttributeInstanceRateDivisor &&
+                vdivFeat.vertexAttributeInstanceRateZeroDivisor && vdivProps.maxVertexAttribDivisor >= 1u) ? VK_TRUE : VK_FALSE };
+        if (enabledVDiv.vertexAttributeInstanceRateDivisor) {
+            enabledVDiv.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledVDiv;
+            devExts[devExtCount++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        }
+        RDNA4R.vertexDivisorExt = enabledVDiv.vertexAttributeInstanceRateDivisor != VK_FALSE;
+        RDNA4R.vertexZeroDivisor = enabledVDiv.vertexAttributeInstanceRateZeroDivisor != VK_FALSE;
+        RDNA4R.maxVertexDivisor = RDNA4R.vertexDivisorExt ? vdivProps.maxVertexAttribDivisor : 1u;
         rdna4dc_matrix_caps matrixCaps = rdna4_probe_matrix((rdna4dc_matrix_probe){
             .extension = hasMatrix,
             .feature = matrixFeat.cooperativeMatrix,
