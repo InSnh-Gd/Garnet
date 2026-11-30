@@ -8,6 +8,9 @@
 #ifndef Garnet_webkit_mmap_hook_hpp
 #define Garnet_webkit_mmap_hook_hpp
 
+#include <stddef.h>
+#include <stdint.h>
+
 class IOService;
 
 namespace garnet_webkit {
@@ -20,6 +23,17 @@ void install(IOService *owner);
 // Restore original _mac_file_check_mmap bytes and drain active hook calls.
 // Safe to call unconditionally in stop().
 void uninstall();
+
+// Runtime switch for VTDecoderXPCService exact-binary executable mmap exemption (default OFF).
+void set_vt_xpc_mmap(bool enabled);
+bool vt_xpc_mmap_enabled();
+
+// Telemetry counters for status queries.
+uint64_t allow_count();
+uint64_t vt_xpc_allow_count();
+
+// Copy current process name using resolved proc_best_name() when available, falling back to proc_name().
+void current_proc_name(char *buf, size_t cap);
 
 } // namespace garnet_webkit
 

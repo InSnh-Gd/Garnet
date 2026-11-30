@@ -11,8 +11,9 @@
 //       a 14-byte absolute detour + executable trampoline.
 //    4. Enforces strict fail-closed Seatbelt exemption policy: only when
 //       Seatbelt already denied a VM_PROT_EXECUTE mmap from com.apple.WebKit*
-//       targeting a regular non-MNT_NOEXEC file under
-//       /Library/GPUBundles/GarnetMetal.bundle/.
+//       (or VTDecoderXPCService when runtime switch S_vt_xpc_mmap is ON)
+//       targeting an exact root-owned, non-group/world-writable installed
+//       binary under /Library/GPUBundles/GarnetMetal.bundle/ on an exec mount.
 //
 #pragma once
 
@@ -36,6 +37,7 @@ constexpr uint32_t kMaxStrtabBytes     = 16u * 1024u * 1024u;
 constexpr int      kVmProtExecute      = 0x04;
 
 constexpr char kWebKitProcPrefix[]     = "com.apple.WebKit";
+constexpr char kVtXpcProcName[]        = "VTDecoderXPCService";
 constexpr char kGarnetBundlePrefix[]   = "/Library/GPUBundles/GarnetMetal.bundle/";
 
 enum class HookStatus : uint32_t {
@@ -449,44 +451,61 @@ inline bool has_prefix(const char *s, const char *prefix) {
     return true;
 }
 
+inline bool cstr_equals(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a != '\0' && *b != '\0') {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 inline bool is_webkit_proc_name(const char *procName) {
     return has_prefix(procName, kWebKitProcPrefix);
 }
 
-inline bool is_garnet_bundle_path(const char *path) {
-    if (!has_prefix(path, kGarnetBundlePrefix)) return false;
-    const size_t prefLen = sizeof(kGarnetBundlePrefix) - 1u;
-    const char *rel = path + prefLen;
-    if (rel[0] == '\0') return false; // must target a file inside the bundle
+inline bool is_vt_xpc_proc_name(const char *procName) {
+    return cstr_equals(procName, kVtXpcProcName);
+}
 
-    // Reject control characters and any ".." path traversal component.
-    size_t segStart = 0u;
-    for (size_t i = 0u; ; ++i) {
-        const unsigned char ch = static_cast<unsigned char>(rel[i]);
-        if (ch == '\0' || ch == '/') {
-            const size_t segLen = i - segStart;
-            if (segLen == 2u && rel[segStart] == '.' && rel[segStart + 1u] == '.') {
-                return false;
-            }
-            if (ch == '\0') break;
-            segStart = i + 1u;
-        } else if (ch < 0x20u || ch == 0x7Fu) {
-            return false;
-        }
+inline bool is_allowed_mmap_proc(const char *procName, bool vtXpcEnabled) {
+    if (is_webkit_proc_name(procName)) return true;
+    return vtXpcEnabled && is_vt_xpc_proc_name(procName);
+}
+
+inline bool is_safe_root_file_attrs(bool attrsValid, uint32_t fileUid, uint32_t fileMode) {
+    return attrsValid && fileUid == 0u && (fileMode & 0022u) == 0u;
+}
+
+inline bool is_garnet_bundle_path(const char *path) {
+    if (!path) return false;
+    static constexpr const char *kAllowedPaths[] = {
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal",
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",
+    };
+    for (const char *allowed : kAllowedPaths) {
+        if (cstr_equals(path, allowed)) return true;
     }
-    return true;
+    return false;
 }
 
 // Fail-closed runtime policy for _mac_file_check_mmap.
 inline bool should_allow_webkit_mmap(int origRet, bool hasMaxProt, int prot,
                                      const char *procName, bool isRegularFile,
-                                     bool mountNoExec, const char *path) {
+                                     bool mountNoExec, const char *path,
+                                     bool attrsValid, uint32_t fileUid, uint32_t fileMode,
+                                     bool vtXpcEnabled = false) {
     if (origRet == 0) return false;                       // fast path: already allowed
     if (!hasMaxProt) return false;
     if ((prot & kVmProtExecute) == 0) return false;       // only executable mapping denials
-    if (!is_webkit_proc_name(procName)) return false;     // com.apple.WebKit* only
+    if (!is_allowed_mmap_proc(procName, vtXpcEnabled)) return false;
     if (!isRegularFile || mountNoExec) return false;      // regular file on exec-capable mount
-    if (!is_garnet_bundle_path(path)) return false;       // GarnetMetal.bundle subtree only
+    if (!is_garnet_bundle_path(path)) return false;       // exact installed Garnet bundle binaries only
+    if (!is_safe_root_file_attrs(attrsValid, fileUid, fileMode)) return false; // root-owned, non-g/w writable
     return true;
 }
 

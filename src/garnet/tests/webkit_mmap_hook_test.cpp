@@ -265,47 +265,84 @@ static void test_prologue_decoder_and_encoding() {
 }
 
 static void test_runtime_policy() {
-    const char *goodPath = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
-    const char *goodDylib = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
+    const char *goodMetal = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
+    const char *goodVt    = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
+    const char *goodRadv  = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
+    const char *goodXlate = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";
+    const char *goodFx    = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib";
 
-    // Positive cases
-    check("WebKit.GPU + GarnetMetal + EPERM + PROT_EXEC => ALLOW",
-          should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodPath));
-    check("WebKit.WebContent + libvulkan_radeon + EPERM + PROT_EXEC => ALLOW",
-          should_allow_webkit_mmap(1, true, 0x4, "com.apple.WebKit.WebContent", true, false, goodDylib));
+    // Positive cases: exact installed binaries, root-owned (uid 0), non-group/world-writable (0755)
+    check("WebKit.GPU + GarnetMetal + root/0755 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0755u, false));
+    check("WebKit.GPU + libgarnetvt.dylib + root/0755 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodVt, true, 0u, 0755u, false));
+    check("WebKit.WebContent + libvulkan_radeon + root/0755 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x4, "com.apple.WebKit.WebContent", true, false, goodRadv, true, 0u, 0755u, false));
+    check("WebKit.GPU + libgarnetxlate.dylib + root/0555 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodXlate, true, 0u, 0555u, false));
+    check("WebKit.GPU + libgarnetfx.dylib + root/0755 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodFx, true, 0u, 0755u, false));
+
+    // VTDecoderXPCService gated by runtime S_vt_xpc_mmap switch (default OFF)
+    check("VTDecoderXPCService refused when S_vt_xpc_mmap == OFF",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, goodVt, true, 0u, 0755u, false));
+    check("VTDecoderXPCService allowed when S_vt_xpc_mmap == ON",
+          should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false, goodVt, true, 0u, 0755u, true));
+    check("VTDecoderXPCService exact match only (prefix spoof refused)",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCServiceEvil", true, false, goodVt, true, 0u, 0755u, true));
+    check("VTDecoderXPCService still rejects non-allowlisted bundle file when ON",
+          !should_allow_webkit_mmap(1, true, 0x5, "VTDecoderXPCService", true, false,
+                                    "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/other.dylib",
+                                    true, 0u, 0755u, true));
 
     // Fast path: origRet == 0 must NEVER trigger override
     check("origRet == 0 fast path returns false",
-          !should_allow_webkit_mmap(0, true, 0x5, "com.apple.WebKit.GPU", true, false, goodPath));
+          !should_allow_webkit_mmap(0, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0755u, true));
+
+    // Ownership and mode hardening (root-owned, non-g/w writable)
+    check("missing vnode attrs refused (fail-closed)",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, false, 0u, 0755u, false));
+    check("non-root owner (uid=501) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 501u, 0755u, false));
+    check("group-writable mode (0775) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0775u, false));
+    check("world-writable mode (0757) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0757u, false));
+    check("group+world-writable mode (0777) refused",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0777u, false));
 
     // Negative security boundaries
     check("missing maxprot pointer refused",
-          !should_allow_webkit_mmap(1, false, 0x5, "com.apple.WebKit.GPU", true, false, goodPath));
+          !should_allow_webkit_mmap(1, false, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0755u, false));
     check("non-exec prot refused",
-          !should_allow_webkit_mmap(1, true, 0x1, "com.apple.WebKit.GPU", true, false, goodPath));
+          !should_allow_webkit_mmap(1, true, 0x1, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0755u, false));
     check("non-WebKit process refused",
-          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.Safari", true, false, goodPath));
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.Safari", true, false, goodMetal, true, 0u, 0755u, true));
     check("null process name refused",
-          !should_allow_webkit_mmap(1, true, 0x5, nullptr, true, false, goodPath));
+          !should_allow_webkit_mmap(1, true, 0x5, nullptr, true, false, goodMetal, true, 0u, 0755u, true));
     check("non-regular file refused",
-          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", false, false, goodPath));
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", false, false, goodMetal, true, 0u, 0755u, false));
     check("MNT_NOEXEC mount refused",
-          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, true, goodPath));
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, true, goodMetal, true, 0u, 0755u, false));
+    check("arbitrary file inside GarnetMetal.bundle refused (exact allowlist)",
+          !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
+                                    "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/Evil.dylib",
+                                    true, 0u, 0755u, false));
     check("other GPUBundle refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
-                                    "/Library/GPUBundles/Evil.bundle/Contents/MacOS/Evil"));
+                                    "/Library/GPUBundles/Evil.bundle/Contents/MacOS/Evil", true, 0u, 0755u, false));
     check("bundle root dir itself refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
-                                    "/Library/GPUBundles/GarnetMetal.bundle/"));
+                                    "/Library/GPUBundles/GarnetMetal.bundle/", true, 0u, 0755u, false));
     check("path traversal /../ refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
-                                    "/Library/GPUBundles/GarnetMetal.bundle/../Evil.dylib"));
+                                    "/Library/GPUBundles/GarnetMetal.bundle/../Evil.dylib", true, 0u, 0755u, false));
     check("path traversal trailing /.. refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
-                                    "/Library/GPUBundles/GarnetMetal.bundle/Contents/.."));
+                                    "/Library/GPUBundles/GarnetMetal.bundle/Contents/..", true, 0u, 0755u, false));
     check("control char in path refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
-                                    "/Library/GPUBundles/GarnetMetal.bundle/a\nb"));
+                                    "/Library/GPUBundles/GarnetMetal.bundle/a\nb", true, 0u, 0755u, false));
 }
 
 int main() {

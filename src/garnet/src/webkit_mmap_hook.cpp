@@ -63,7 +63,9 @@ MpRendezvousFn                 gMpRendezvous   = nullptr;
 volatile uint32_t              gInstalled      = 0u;
 volatile uint32_t              gUninstalling   = 0u;
 volatile uint32_t              gActiveCalls    = 0u;
+volatile uint32_t              gVtXpcMmapOn    = 0u;
 volatile uint64_t              gAllowCount     = 0ULL;
+volatile uint64_t              gVtXpcAllowCnt  = 0ULL;
 volatile uint64_t              gPassDenyCount  = 0ULL;
 
 inline uint64_t read_cr0() {
@@ -252,8 +254,10 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
     // Cheap early filters before touching vnodes or paths.
     if (fg != nullptr && maxprot != nullptr && (prot & garnet_webkit::kVmProtExecute) != 0) {
         proc_t p = current_proc();
-        const char *pname = (p && gProcBestName) ? gProcBestName(p) : nullptr;
-        if (garnet_webkit::is_webkit_proc_name(pname)) {
+        const ProcBestNameFn procBestFn = __atomic_load_n(&gProcBestName, __ATOMIC_ACQUIRE);
+        const char *pname = (p && procBestFn) ? procBestFn(p) : nullptr;
+        const bool vtXpcOn = __atomic_load_n(&gVtXpcMmapOn, __ATOMIC_ACQUIRE) != 0u;
+        if (garnet_webkit::is_allowed_mmap_proc(pname, vtXpcOn)) {
             vnode_t vp = gFgGetVnode ? gFgGetVnode(fg) : nullptr;
             if (vp != nullptr && vnode_isreg(vp) != 0) {
                 mount_t mp = vnode_mount(vp);
@@ -263,12 +267,35 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
                     int pathLen = static_cast<int>(sizeof(pathBuf));
                     if (vn_getpath(vp, pathBuf, &pathLen) == 0) {
                         pathBuf[sizeof(pathBuf) - 1u] = '\0';
-                        if (garnet_webkit::should_allow_webkit_mmap(
-                                r, true, prot, pname, true, false, pathBuf)) {
-                            *maxprot |= garnet_webkit::kVmProtExecute;
-                            __atomic_add_fetch(&gAllowCount, 1ULL, __ATOMIC_RELAXED);
-                            __atomic_sub_fetch(&gActiveCalls, 1u, __ATOMIC_ACQ_REL);
-                            return 0;
+                        if (garnet_webkit::is_garnet_bundle_path(pathBuf)) {
+                            bool attrsValid = false;
+                            uint32_t fileUid = 0xFFFFFFFFu;
+                            uint32_t fileMode = 0777u;
+                            vfs_context_t vctx = vfs_context_current();
+                            if (vctx != nullptr) {
+                                struct vnode_attr va {};
+                                VATTR_INIT(&va);
+                                VATTR_WANTED(&va, va_uid);
+                                VATTR_WANTED(&va, va_mode);
+                                if (vnode_getattr(vp, &va, vctx) == 0 &&
+                                    VATTR_IS_SUPPORTED(&va, va_uid) &&
+                                    VATTR_IS_SUPPORTED(&va, va_mode)) {
+                                    attrsValid = true;
+                                    fileUid = static_cast<uint32_t>(va.va_uid);
+                                    fileMode = static_cast<uint32_t>(va.va_mode);
+                                }
+                            }
+                            if (garnet_webkit::should_allow_webkit_mmap(
+                                    r, true, prot, pname, true, false, pathBuf,
+                                    attrsValid, fileUid, fileMode, vtXpcOn)) {
+                                *maxprot |= garnet_webkit::kVmProtExecute;
+                                __atomic_add_fetch(&gAllowCount, 1ULL, __ATOMIC_RELAXED);
+                                if (garnet_webkit::is_vt_xpc_proc_name(pname)) {
+                                    __atomic_add_fetch(&gVtXpcAllowCnt, 1ULL, __ATOMIC_RELAXED);
+                                }
+                                __atomic_sub_fetch(&gActiveCalls, 1u, __ATOMIC_ACQ_REL);
+                                return 0;
+                            }
                         }
                     }
                 }
@@ -355,7 +382,9 @@ void install(IOService *owner) {
     }
 
     gFgGetVnode   = reinterpret_cast<FgGetVnodeFn>(gTargets.fgGetVnode);
-    gProcBestName = reinterpret_cast<ProcBestNameFn>(gTargets.procBestName);
+    __atomic_store_n(&gProcBestName,
+                     reinterpret_cast<ProcBestNameFn>(gTargets.procBestName),
+                     __ATOMIC_RELEASE);
     gMpRendezvous = gTargets.mpRendezvousNoIntrs
                         ? reinterpret_cast<MpRendezvousFn>(gTargets.mpRendezvousNoIntrs)
                         : nullptr;
@@ -397,9 +426,47 @@ void uninstall() {
     __atomic_store_n(&gInstalled, 0u, __ATOMIC_RELEASE);
     gStatus = HookStatus::kUninstalled;
     amdgpu::rdna4_logf("Garnet: webkit-mmap: restored _mac_file_check_mmap "
-                       "(allowed=%llu, passed_deny=%llu)\n",
+                       "(allowed=%llu, vtxpc_allowed=%llu, passed_deny=%llu)\n",
                        static_cast<unsigned long long>(__atomic_load_n(&gAllowCount, __ATOMIC_RELAXED)),
+                       static_cast<unsigned long long>(__atomic_load_n(&gVtXpcAllowCnt, __ATOMIC_RELAXED)),
                        static_cast<unsigned long long>(__atomic_load_n(&gPassDenyCount, __ATOMIC_RELAXED)));
+}
+
+void set_vt_xpc_mmap(bool enabled) {
+    __atomic_store_n(&gVtXpcMmapOn, enabled ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool vt_xpc_mmap_enabled() {
+    return __atomic_load_n(&gVtXpcMmapOn, __ATOMIC_ACQUIRE) != 0u;
+}
+
+uint64_t allow_count() {
+    return __atomic_load_n(&gAllowCount, __ATOMIC_RELAXED);
+}
+
+uint64_t vt_xpc_allow_count() {
+    return __atomic_load_n(&gVtXpcAllowCnt, __ATOMIC_RELAXED);
+}
+
+void current_proc_name(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    const ProcBestNameFn fn = __atomic_load_n(&gProcBestName, __ATOMIC_ACQUIRE);
+    if (fn) {
+        proc_t p = current_proc();
+        const char *best = p ? fn(p) : nullptr;
+        if (best && best[0] != '\0') {
+            size_t i = 0u;
+            while (i + 1u < cap && best[i] != '\0') {
+                buf[i] = best[i];
+                ++i;
+            }
+            buf[i] = '\0';
+            return;
+        }
+    }
+    proc_name(proc_selfpid(), buf, static_cast<int>(cap));
+    buf[cap - 1u] = '\0';
 }
 
 } // namespace garnet_webkit

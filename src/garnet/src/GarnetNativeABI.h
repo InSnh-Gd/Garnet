@@ -234,6 +234,8 @@ struct rdna4n_info {                 /* 192 B */
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)  /* ABI 1.14: primary display pipe armed (isHeadless == NO) */
 #define RDNA4N_INFO_KILL_SWITCH   (1u << 10)  /* ABI 1.14: kernel kill switch active (synced with /private/tmp/garnet-off) */
 #define RDNA4N_CAP_CHIP_INFO      (1u << 11)
+#define RDNA4N_INFO_VT_ENABLED    (1u << 12)  /* kernel runtime VideoToolbox enable switch (default 0 at boot) */
+#define RDNA4N_INFO_VT_DENIED     (1u << 13)  /* caller denied by kernel VT denylist or WindowServer exclusion */
 /* With RDNA4N_CAP_CHIP_INFO, QueryInfo accepts eight scalar outputs alongside rdna4n_info:
  * PCI device ID, PCI revision, active CU count, physical VRAM bytes, and four SE masks.
  * Each SE word holds SA0 in bits 0..31 and SA1 in bits 32..63. Masks are estimated if harvest data is unavailable.
@@ -633,5 +635,6 @@ RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_mode_ext, hold_state) == 1
 RDNA4N_STATIC_ASSERT(__builtin_offsetof(struct rdna4n_mode_ext, hold_pre) == 240, "mode_ext.hold_pre at 240");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_BOCREATE_APP == 30 && RDNA4N_SEL_BO_IMPORT_HOST_APP == 31 && RDNA4N_SEL_BUFFER_COPY_APP == 39, "ABI 1.14 APP aliases");
 RDNA4N_STATIC_ASSERT(RDNA4N_INFO_READY == (1u << 8) && RDNA4N_INFO_DISPLAY_ACTIVE == (1u << 9) && RDNA4N_INFO_KILL_SWITCH == (1u << 10), "ABI 1.14 kernel-authoritative info flags");
+RDNA4N_STATIC_ASSERT(RDNA4N_INFO_VT_ENABLED == (1u << 12) && RDNA4N_INFO_VT_DENIED == (1u << 13), "runtime VT gate info flags");
 
 #endif /* GARNET_NATIVE_ABI_H */

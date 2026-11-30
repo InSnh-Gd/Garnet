@@ -129,5 +129,9 @@ constexpr uint64_t kKillSwitchOff = 0ull, kKillSwitchOn = 1ull, kKillSwitchQuery
 constexpr bool killswitch_is_action(uint32_t a) { return a == kActKillSwitch; }
 constexpr bool killswitch_arg_ok(uint64_t arg) { return arg <= kKillSwitchQuery; }
 
+// Root-only accel verb 116 (`vcnctl`): runtime VCN5 switches, diagnostics, APP selector counters, and VT denylist.
+constexpr uint32_t kActVcnControl = 116u;
+constexpr bool vcn_control_is_action(uint32_t a) { return a == kActVcnControl; }
+
 } // namespace policy
 } // namespace rdna4native
