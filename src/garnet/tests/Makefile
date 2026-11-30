@@ -45,6 +45,8 @@ TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
 TESTS += $(BUILD)/dcn41_dml21_soc_test
 TESTS += $(BUILD)/dcn41_fams2_runtime_test
+TESTS += $(BUILD)/vbios_rom_test
+TESTS += $(BUILD)/atom_exec_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -101,6 +103,12 @@ $(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/
 
 $(BUILD)/dcn41_atom_test: dcn41_atom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_atom_test.cpp -o $@
+
+$(BUILD)/vbios_rom_test: vbios_rom_test.cpp $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+$(BUILD)/atom_exec_test: atom_exec_test.cpp $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/asic_rdna4_test: asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/fw/fw_table.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp -o $@
