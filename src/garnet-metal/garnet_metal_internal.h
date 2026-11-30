@@ -422,6 +422,7 @@ typedef struct {
     RDNA4BufSlot buf[31]; __unsafe_unretained RDNA4Texture *tex[128]; __unsafe_unretained RDNA4SamplerBinding *smp[16]; __unsafe_unretained RDNA4Texture *att[8];   // att: the colour attachments (input attachments, 11e-2)
     uint32_t roBufMask;   // bit i set iff buf[i].b is a host-read-only no-copy buffer
     uint32_t bufMask;     // bit i set iff buf[i].b != nil
+    uint32_t aliasableAtBindMask;
     uint64_t texMaskLo, texMaskHi; // bit i set iff tex[i] != nil
     uint16_t smpMask;     // bit i set iff smp[i] != nil
     uint8_t attMask;      // bit i set iff att[i] != nil
@@ -793,6 +794,8 @@ typedef struct {
 static inline void rdna4_stage_set_buf(RDNA4StageState *s, NSUInteger i, RDNA4Buffer *b, NSUInteger off) {
     s->buf[i].b = b;
     s->buf[i].off = off;
+    if ([b isAliasable]) s->aliasableAtBindMask |= 1u << i;
+    else s->aliasableAtBindMask &= ~(1u << i);
     if (b) {
         s->buf[i].vkBuf = [b vkBuffer];
         s->buf[i].vkOff = [b rdna4VkOffset];
@@ -838,6 +841,7 @@ static inline void rdna4_stage_reset(RDNA4StageState *s) {
     }
     s->bufMask = 0u;
     s->roBufMask = 0u;
+    s->aliasableAtBindMask = 0u;
     uint64_t tlo = s->texMaskLo;
     while (tlo) {
         unsigned i = (unsigned)__builtin_ctzll(tlo);

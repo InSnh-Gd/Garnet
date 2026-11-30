@@ -185,6 +185,26 @@ int main(void) {
             [beforeRetirement->argumentRefs containsObject:retiredAllocation],
             "heap retirement released resources retained by the previous segment");
 
+        enum { aliasedAtBind, retiredAfterBind, declaredOnly };
+        for (unsigned scenario = aliasedAtBind; scenario <= declaredOnly; ++scenario) {
+            RegistryCommandBuffer *rejected = [RegistryCommandBuffer alloc];
+            rejected->testDevice = device; [rejected configure];
+            RegistryBuffer *retired = makeBuffer(device, UINT64_C(0x2500000000), 256, NO);
+            RDNA4StageState bound = {0};
+            retired->aliasable = scenario == aliasedAtBind;
+            if (scenario != declaredOnly) rdna4_stage_set_buf(&bound, 7, retired, 0);
+            retired->aliasable = YES;
+            prepare(rejected, scenario == declaredOnly ? [NSSet setWithObject:retired] : [NSSet set]);
+            require(bound.aliasableAtBindMask == (scenario == aliasedAtBind ? 1u << 7 : 0),
+                "bind-time aliasability did not distinguish new binds from later retirement");
+            unsigned beforeRejection = updates;
+            require(!fill(rejected, &bound, "compute") && [rejected rdna4Error] &&
+                updates == beforeRejection && rejected->captured == nil,
+                "aliasable bound or explicitly declared buffer entered the registry");
+            rdna4_stage_set_buf(&bound, 7, direct, 0);
+            require(bound.aliasableAtBindMask == 0, "rebinding retained a retired slot's bit");
+        }
+
         prepare(command, [NSSet setWithObject:overlap]);
         RDNA4R.lim.maxStorageBufferRange = 823;
         unsigned before = updates;

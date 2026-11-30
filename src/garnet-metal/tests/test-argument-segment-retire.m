@@ -1195,6 +1195,59 @@ static void testComputeBindingsFollowSegments(void) {
     }
 }
 
+static void testComputeBindingsFollowSlotRebinding(void) {
+    @autoreleasepool {
+        NSError *error = nil;
+        id device = [NSObject new];
+        RDNA4CommandSegment *first = [RDNA4CommandSegment new];
+        first->vk = (VkCommandBuffer)(uintptr_t)0x66;
+        first->hasWork = YES;
+        RDNA4CommandSegment *second = [RDNA4CommandSegment new];
+        second->vk = (VkCommandBuffer)(uintptr_t)0x67;
+        second->hasWork = YES;
+        NSMutableArray<RDNA4CommandSegment *> *segments =
+            [NSMutableArray arrayWithObjects:first, second, nil];
+        RDNA4SegmentRetireCommandBuffer *commandBuffer =
+            newCommandBuffer(segments, first);
+        [commandBuffer rdna4TestSetCurrentSegment:first serial:4];
+
+        RDNA4EncoderRefsComputeEncoder *compute =
+            [RDNA4EncoderRefsComputeEncoder alloc];
+        [compute rdna4TestConfigureWithCommandBuffer:commandBuffer];
+        RDNA4Buffer *firstBuffer =
+            newBuffer(device, 64, MTLResourceStorageModePrivate, &error);
+        RDNA4Buffer *secondBuffer =
+            newBuffer(device, 64, MTLResourceStorageModePrivate, &error);
+        require(firstBuffer != nil && secondBuffer != nil,
+            "slot-rebinding fixture buffers");
+        __weak id weakFirst = firstBuffer;
+        __weak id weakSecond = secondBuffer;
+
+        [compute rdna4TestSetBuffer:firstBuffer index:3];
+        [compute rdna4TestSnapshot];
+        [commandBuffer rdna4TestSetCurrentSegment:second serial:5];
+        [compute rdna4TestSetBuffer:secondBuffer index:3];
+        [compute rdna4TestSnapshot];
+        firstBuffer = nil;
+        secondBuffer = nil;
+        require(weakFirst != nil && weakSecond != nil,
+            "rebinding a slot released a buffer a segment still uses");
+
+        signalSegment(commandBuffer, first);
+        require(weakFirst == nil && weakSecond != nil,
+            "the first fence released the rebound buffer or kept its old binding");
+        signalSegment(commandBuffer, second);
+        require(weakSecond != nil,
+            "the completed segment dropped the encoder's live binding");
+        compute = nil;
+        require(weakSecond == nil,
+            "encoder dealloc leaked the rebound buffer");
+
+        disposeCommandBuffer(&commandBuffer);
+        device = nil;
+    }
+}
+
 static void testDeclarationsFollowSegments(void) {
     @autoreleasepool {
         NSError *error = nil;
@@ -1500,6 +1553,7 @@ int main(int argc, const char *argv[]) {
         testEncoderBindingsFollowSegments();
         testAttachmentBindingsFollowSegments();
         testComputeBindingsFollowSegments();
+        testComputeBindingsFollowSlotRebinding();
         testDeclarationsFollowSegments();
         testRenderHandlesFollowSegments();
         testRenderHandlesBoundedAcrossEncoders();

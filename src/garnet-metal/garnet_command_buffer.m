@@ -2940,9 +2940,38 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                     uint64_t row = 0;
                     for (RDNA4Buffer *buffer in resources) {
                         if (!valid) break;
-                        valid = [buffer device] == dev && ![buffer isAliasable] &&
+                        id bufferDevice = [buffer device];
+                        const BOOL aliasable = [buffer isAliasable];
+                        valid = bufferDevice == dev && !aliasable &&
                             rdna4_buffer_registry_set(storage, tableBytes, row++,
                                 [buffer gpuAddress], buffer.length, [buffer rdna4HostReadOnly]);
+                        if (!valid) {
+                            static _Atomic uint64_t registryRejectLogs;
+                            if (atomic_fetch_add_explicit(&registryRejectLogs, 1, memory_order_relaxed) < 8) {
+                                uint32_t slots = 0, descriptorSlots = 0;
+                                for (uint32_t index = 0; index < 31; ++index)
+                                    if (st->buf[index].b == buffer) slots |= 1u << index;
+                                for (uint32_t index = 0; index < n; ++index) {
+                                    const RDNA4PB *descriptor = &pb[index];
+                                    if (descriptor->addressTable || descriptor->argumentTable ||
+                                        descriptor->samplerCoordinateFlags || descriptor->rtPrimDataTable ||
+                                        (descriptor->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                                         descriptor->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) continue;
+                                    uint32_t first = descriptor->argumentRoot ? descriptor->embeddedBuffer : descriptor->binding;
+                                    for (uint32_t element = 0; first < 31 && element < descriptor->count && element < 31 - first; ++element)
+                                        descriptorSlots |= 1u << (first + element);
+                                }
+                                RDNA4LOG_ERR("buffer-address registry rejects %p: cb %llu segment %llu stage %s "
+                                             "gpu 0x%llx length %lu sameDevice %d aliasable %d "
+                                             "slots 0x%x aliasableAtBind 0x%x descriptorSlots 0x%x snapshot %d",
+                                             (__bridge void *)buffer, (unsigned long long)_cbid,
+                                             (unsigned long long)_segmentSerial, nm,
+                                             (unsigned long long)[buffer gpuAddress],
+                                             (unsigned long)buffer.length, bufferDevice == dev, (int)aliasable,
+                                             slots, slots & st->aliasableAtBindMask, slots & descriptorSlots,
+                                             [_bufferAddressResources member:buffer] != nil);
+                            }
+                        }
                         [self rdna4RetainArgument:buffer];
                     }
                     if (!valid) {
