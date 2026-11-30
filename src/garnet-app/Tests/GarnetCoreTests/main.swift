@@ -759,6 +759,7 @@ struct GarnetCoreTestsRunner {
                 if arguments == ["log"] { return CommandResult(exitCode: 0, stdout: "ring ok\n", stderr: "") }
                 if arguments == ["counters"] { return CommandResult(exitCode: 0, stdout: "submits=42\n", stderr: "") }
                 if arguments == ["accel", "pipestat"] { return CommandResult(exitCode: 0, stdout: "agdc=PUBLISHED\n", stderr: "") }
+                if arguments == ["accel", "vcnctl", "status"] { return CommandResult(exitCode: 0, stdout: "vcnctl status: prefix=0 workload=1 vt=1\n", stderr: "") }
                 return CommandResult(exitCode: 0, stdout: "ok\n", stderr: "")
             }
             if executable == "/usr/bin/kmutil" {
@@ -1460,11 +1461,27 @@ struct GarnetCoreTestsRunner {
         let recoverEntry = reconfTools.first(where: { (($0["Path"] as? String) ?? "").contains("GarnetRecover.efi") })
         check("OC configure sets RealPath=true on GarnetRecover.efi so [2] can open the booted ESP",
               (recoverEntry?["RealPath"] as? Bool) == true && (recoverEntry?["FullNvramAccess"] as? Bool) == true)
+        let extraGarnetTokens = [
+            "garnet-vcn=0", "garnet-vcn-dpg=0", "garnet-watchdog=0",
+            "garnet-webkitgpu=0", "garnet-hpd-recover=0", "garnet-idle-dpm=0", "garnet-uclk-pin=1"
+        ]
+        var seededRoot = reconfRoot
+        if var nv = seededRoot["NVRAM"] as? [String: Any],
+           var nvAdd = nv["Add"] as? [String: Any],
+           var boot = nvAdd[OpenCoreValidator.nvramBootGUID] as? [String: Any],
+           let curArgs = boot["boot-args"] as? String {
+            boot["boot-args"] = curArgs + " " + extraGarnetTokens.joined(separator: " ")
+            nvAdd[OpenCoreValidator.nvramBootGUID] = boot
+            nv["Add"] = nvAdd
+            seededRoot["NVRAM"] = nv
+            try writePlist(seededRoot, to: cfgURL)
+        }
         let stripRes = try OpenCoreValidator.restore(targetURL: efi16, backupURL: nil, stripOnly: true)
         let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let strippedAdd = ((strippedRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
         let strippedTools = ((strippedRoot["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
         let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
+        let strippedTokens = Set(strippedArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let strippedResizeApple = ((strippedRoot["Booter"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeAppleGpuBars"] as? Int
         let strippedResizeUefi = ((strippedRoot["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeGpuBars"] as? Int
         check("OC restore --strip-only removes Garnet kexts/tool/boot-args while keeping user flags and clamping BAR to 256M",
@@ -1474,7 +1491,8 @@ struct GarnetCoreTestsRunner {
                   return b == "GarnetPCIBarCompat.kext" || b == "GarnetAnchorInjector.kext"
               })
               && !strippedTools.contains(where: { (($0["Path"] as? String) ?? "").contains("GarnetRecover.efi") })
-              && strippedArgs.contains("alcid=11") && !strippedArgs.contains("garnet=1")
+              && strippedTokens.contains("alcid=11") && !strippedTokens.contains("garnet=1")
+              && extraGarnetTokens.allSatisfy { !strippedTokens.contains($0) }
               && strippedResizeApple == 0 && strippedResizeUefi == 0)
 
         var refusedRestoreSym = false
@@ -1694,7 +1712,7 @@ struct GarnetCoreTestsRunner {
         let st = DiagnosticsManager.collectStatus(env: env)
         check("Status parses driver/BAR/compat/denylist/SMU verified + AMFIAnchor + recovery notice",
               st.driverLoaded && st.accelLoaded && st.pciBarCompatLoaded && st.bar0CurrentMB == 16384
-              && st.iopciCompatMatchMode == "exact-uuid" && st.vulkanInstalled && st.denylistCount >= 2
+              && st.iopciCompatMatchMode == "exact-uuid" && st.vulkanInstalled && !st.videoToolboxBridgeInstalled && st.denylistCount >= 2
               && st.smuDriverIfVersion == "0x33" && st.smuTelemetryState == .verified
               && st.amfiAnchorLoaded && st.amfiAnchorInstallStatus == 1 && st.amfiAnchorReady && st.garnetAnchorLoaded
               && (st.recoveryCompleteNotice?.contains("Recovery uninstall succeeded") == true))
@@ -1743,6 +1761,9 @@ struct GarnetCoreTestsRunner {
         let diagSecretTarget = tempRoot.appendingPathComponent("diag-secret.txt")
         try Data("DO_NOT_LEAK_SYMLINK\n".utf8).write(to: diagSecretTarget)
         try fm.createSymbolicLink(at: sysRoot.appendingPathComponent("Library/Logs/RDNA4Translate/translate.stderr"), withDestinationURL: diagSecretTarget)
+        let vtBridgeSysURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib")
+        try Data("dummy-vt-dylib".utf8).write(to: vtBridgeSysURL)
+        check("Status detects installed VideoToolbox bridge regular file", DiagnosticsManager.collectStatus(env: env).videoToolboxBridgeInstalled)
 
         let diagOut = tempRoot.appendingPathComponent("diag.tar.gz")
         _ = try DiagnosticsManager.exportSanitizedDiagnostics(
@@ -1764,11 +1785,13 @@ struct GarnetCoreTestsRunner {
         ]
         let allDiagFilesPresent = expectedDiagFiles.allSatisfy { fm.fileExists(atPath: diagExtract.appendingPathComponent($0).path) }
         let noSymlinkLog = !fm.fileExists(atPath: diagExtract.appendingPathComponent("legacy-translate.stderr").path)
+        let activationText = (try? String(contentsOf: diagExtract.appendingPathComponent("activation-state.txt"), encoding: .utf8)) ?? ""
         let actionLogText = (try? String(contentsOf: diagExtract.appendingPathComponent("app-action-log.txt"), encoding: .utf8)) ?? ""
         let displaysText = (try? String(contentsOf: diagExtract.appendingPathComponent("displays.txt"), encoding: .utf8)) ?? ""
         let psText = (try? String(contentsOf: diagExtract.appendingPathComponent("processes.txt"), encoding: .utf8)) ?? ""
         check("Diagnostics bundle captures expanded logs and skips symlinked logs",
               untarDiag.exitCode == 0 && allDiagFilesPresent && noSymlinkLog
+              && activationText.contains("\(GarnetPaths.videoToolboxBridgePath): file")
               && !actionLogText.contains("/Users/\(NSUserName())/")
               && !displaysText.contains("11111111-2222-3333-4444-555555555555")
               && psText.contains("WindowServer") && !psText.contains("unrelated"))
@@ -1782,7 +1805,8 @@ struct GarnetCoreTestsRunner {
               fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-info.txt").path)
               && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-log.txt").path)
               && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-metrics.txt").path)
-              && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-pipestat.txt").path))
+              && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-pipestat.txt").path)
+              && fm.fileExists(atPath: rootDiagExtract.appendingPathComponent("garnettest-vcnctl-status.txt").path))
 
         let defaultDiagName = DiagnosticsManager.defaultDiagnosticsArchiveURL(in: tempRoot).lastPathComponent
         check("Default diagnostics filename matches garnet-diagnostics-*.tar.gz",

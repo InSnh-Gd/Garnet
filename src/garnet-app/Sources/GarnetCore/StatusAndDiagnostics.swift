@@ -164,6 +164,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let installedManifestPath: String?
     public let installedVersion: String?
     public let vulkanInstalled: Bool
+    public let videoToolboxBridgeInstalled: Bool
     public let sipReadyForAuxKC: Bool
     public let bootArgs: String?
     public let iopciCompatMatchMode: String?
@@ -269,6 +270,11 @@ public enum DiagnosticsManager {
         let vulkanURL = env.url(forSystemPath: GarnetPaths.vulkanICDPath)
         let vulkanInstalled = FileManager.default.fileExists(atPath: vulkanURL.path)
 
+        let vtBridgeURL = env.url(forSystemPath: GarnetPaths.videoToolboxBridgePath)
+        var vtStat = stat()
+        let videoToolboxBridgeInstalled =
+            lstat(vtBridgeURL.path, &vtStat) == 0 && (vtStat.st_mode & S_IFMT) == S_IFREG
+
         let sip = env.readSIPStatus()
         var vramSummary: String?
         let primaryTest = env.url(forSystemPath: GarnetPaths.garnetTestPath)
@@ -354,6 +360,7 @@ public enum DiagnosticsManager {
             installedManifestPath: manifestPath,
             installedVersion: instVer,
             vulkanInstalled: vulkanInstalled,
+            videoToolboxBridgeInstalled: videoToolboxBridgeInstalled,
             sipReadyForAuxKC: sip.readyForAuxKC,
             bootArgs: sip.bootArgs,
             iopciCompatMatchMode: matchMode,
@@ -639,6 +646,7 @@ public enum DiagnosticsManager {
             "\(GarnetPaths.extensionsDir)/Garnet.kext",
             "\(GarnetPaths.extensionsDir)/GarnetAccel.kext",
             "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle",
+            GarnetPaths.videoToolboxBridgePath,
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native.plist",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.nativeSupportDir,
@@ -718,7 +726,8 @@ public enum DiagnosticsManager {
                 ("garnettest-counters.txt", ["counters"]),
                 ("garnettest-metrics.txt", ["metrics"]),
                 ("garnettest-pipestat.txt", ["accel", "pipestat"]),
-                ("garnettest-vramstat.txt", ["accel", "vramstat"])
+                ("garnettest-vramstat.txt", ["accel", "vramstat"]),
+                ("garnettest-vcnctl-status.txt", ["accel", "vcnctl", "status"])
             ]
             for (fname, gtArgs) in gtCmds {
                 let res = env.runner.run(garnettest.path, gtArgs)

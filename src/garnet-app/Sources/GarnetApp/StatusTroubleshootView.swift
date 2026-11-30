@@ -97,6 +97,14 @@ struct StatusTroubleshootView: View {
                                 Text(st.vulkanInstalled ? "Installed (Optional)" : "Disabled (Default)")
                             }
                             GridRow {
+                                Text("VideoToolbox Bridge:").bold()
+                                Text(st.videoToolboxBridgeInstalled ? "Installed" : "Not installed")
+                                    .foregroundColor(st.videoToolboxBridgeInstalled ? .green : .secondary)
+                                Text("VT Launcher:").bold()
+                                Text(st.videoToolboxBridgeInstalled ? "garnetctl vt-run -- <cmd>" : "n/a")
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                            GridRow {
                                 Text("SMU Telemetry:").bold()
                                 Text(smuTelemetryLabel(st))
                                     .foregroundColor(smuTelemetryColor(st))

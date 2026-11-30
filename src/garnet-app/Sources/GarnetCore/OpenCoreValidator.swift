@@ -1041,7 +1041,9 @@ public enum OpenCoreValidator {
                 "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
                 "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
                 "garnet-apps=", "garnet-apps-all=", "garnet-full-bar=", "garnet-aux=",
-                "garnet-rebar-compat=", "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
+                "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-watchdog=",
+                "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=",
+                "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
             ] + powerManagedPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
                 !stripPrefixes.contains(where: { tok.hasPrefix($0) })

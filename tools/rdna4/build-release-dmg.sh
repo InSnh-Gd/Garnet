@@ -110,7 +110,7 @@ ${QUICKSTART_HEADER}
 3. Strict Kext Separation (DO NOT mix these paths!)
    - OpenCore EFI/OC/Kexts/:  GarnetPCIBarCompat.kext (enabled for Full-BAR (8/16 GiB) default; disable/omit in 256 MiB Small-BAR fallback),
      and in AMFI trust-anchor mode (no amfi=0x80): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext (all before AMFIPass.kext if used).
-   - OpenCore EFI/OC/Tools/:  GarnetRecover.efi (registered in Misc -> Tools for safe boot & one-click system-disk uninstall; zero ESP writes).
+   - OpenCore EFI/OC/Tools/:  GarnetRecover.efi (registered in Misc -> Tools with FullNvramAccess=true, RealPath=true, TextMode=true; [1] writes zero ESP files, [2] restores validated pre-Garnet baseline on the booted ESP before uninstall).
    - macOS /Library/Extensions/ (AuxKC): ONLY Garnet.kext + GarnetAccel.kext (installed & managed by Garnet.app / garnetctl).
    - Garnet never auto-mounts your EFI System Partition; OpenCore Assistant only updates or restores a config.plist you explicitly pick (with automatic backup).
 
@@ -123,15 +123,23 @@ ${QUICKSTART_HEADER}
    c) If Preflight showed "SIP SETUP NEEDED", reboot once so the updated csr-active-config takes effect.
    d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
 
-5. Emergency Recovery & Kill-Switches
+5. Emergency Recovery, Boot Watchdog, Kill-Switches & VideoToolbox Helper
+   - Automatic boot watchdog:
+       Two consecutive incomplete boots auto-park Garnet on the third boot (safe fallback display, zero GPU bring-up).
+       Reset in Garnet.app -> "Status & Denylist" ("Reset Watchdog & Re-enable") or run: sudo garnetctl watchdog reset, then reboot once.
    - OpenCore Picker -> "Garnet: Safe Boot & Recovery" (GarnetRecover.efi):
-       [1] Safe Boot Once (sets garnet=0 garnet-aux=0 garnet-rebar-compat=0 for this boot, keeps driver installed)
-       [2] Safe Boot & Uninstall Garnet (uninstalls system-disk files on next macOS boot, stays on safe desktop; then mount EFI & use Restore OpenCore)
+       [1] Safe Boot Once (sets garnet=0 garnet-aux=0 in NVRAM for this boot, keeps GarnetPCIBarCompat active on Full-BAR hosts, zero ESP writes)
+       [2] Safe Boot & Uninstall Garnet (restores validated config.plist.garnet-pre-garnet on the booted ESP after saving config.plist.garnet-before-recover, then uninstalls system-disk files on next macOS boot and stays on safe desktop; if no valid baseline exists, leaves ESP untouched for Restore OpenCore)
    - Manual boot-arg kill-switches:
        garnet=0               Disable Garnet primary driver completely
        garnet-aux=0           Disable GarnetAccel / framebuffer integration
        garnet-rebar-compat=0  Disable GarnetPCIBarCompat Full-BAR hook without removing the kext
+       garnet-watchdog=0      Bypass automatic boot-failure watchdog auto-park
        garnet-apps-all=0      Disable global app Metal acceleration while keeping core desktop & allowlisted tools
+       garnet-vcn=0           Disable VCN hardware video initialization while keeping graphics enabled
+       garnet-vcn-dpg=0       Use static VCN power gating (diagnose dynamic power gating)
+   - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
+       /Applications/Garnet.app/Contents/Resources/garnetctl vt-run -- <command> [args...]
 
 -----------------------------------------------------------------------------------------
 快速安装提示（简体中文）
@@ -140,8 +148,10 @@ ${SUPPORTED_GPU_ZH}
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 严格区分路径：GarnetPCIBarCompat.kext（Full-BAR 默认启用）与信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext 仅放 EFI/OC/Kexts/；
   GarnetRecover.efi 放 EFI/OC/Tools/；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入系统盘 /Library/Extensions/ 并重建 AuxKC，严禁放入 OpenCore EFI。
-- 手动挂载 EFI 分区后，可在“OpenCore Assistant”点击“Configure OpenCore...”自动保存首次基线备份并配置 config.plist（含恢复菜单项与可选无 amfi=0x80 信任锚模式），
-  应急排障或回滚可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”，安全进桌面后挂载 EFI 点击“Restore OpenCore...”还原配置；程序绝不自动挂载 ESP。
+- 手动挂载 EFI 分区后，可在“OpenCore Assistant”点击“Configure OpenCore...”自动保存首次基线备份并配置 config.plist（含恢复菜单项与可选无 amfi=0x80 信任锚模式），程序绝不自动挂载 ESP。
+- 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
+  也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
+- 启动参数开关含 garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-all=0、garnet-vcn=0、garnet-vcn-dpg=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
 EOF
 
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete

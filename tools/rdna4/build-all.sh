@@ -22,6 +22,39 @@ record_input() {
         || fail "cannot record input identity: $label"
     cat "$work/input-$label.txt" >> "$input_identities"
 }
+resolve_vk_include_dir() {
+    local mesa_src=$1
+    shift
+    if [ -n "$mesa_src" ] && [ -f "$mesa_src/include/vulkan/vulkan.h" ]; then
+        (cd "$mesa_src/include" && pwd -P)
+        return 0
+    fi
+    local flag candidate
+    while [ "$#" -gt 0 ]; do
+        flag=$1
+        shift
+        candidate=
+        case "$flag" in
+            -I|-isystem)
+                if [ "$#" -gt 0 ]; then
+                    candidate=$1
+                    shift
+                fi
+                ;;
+            -I?*)
+                candidate=${flag#-I}
+                ;;
+            -isystem?*)
+                candidate=${flag#-isystem}
+                ;;
+        esac
+        if [ -n "$candidate" ] && [ -f "$candidate/vulkan/vulkan.h" ]; then
+            (cd "$candidate" && pwd -P)
+            return 0
+        fi
+    done
+    return 1
+}
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -42,7 +75,8 @@ if [ "$1" = --label-self-check ]; then
         label=${name//-/_}
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
     done
-    for label in OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
+    for label in GARNET_VT_LIB GARNET_FFX_SDK GARNET_FSR3_SHADERS \
+        OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
         OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST; do
@@ -50,6 +84,20 @@ if [ "$1" = --label-self-check ]; then
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
         fail 'label self-check produced a non-uppercase identity key'
+    fi
+    mkdir -p "$work/vk/vulkan" "$work/mesa/include/vulkan" "$work/empty"
+    : > "$work/vk/vulkan/vulkan.h"
+    : > "$work/mesa/include/vulkan/vulkan.h"
+    vk_dir=$(cd "$work/vk" && pwd -P)
+    mesa_inc=$(cd "$work/mesa/include" && pwd -P)
+    [ "$(resolve_vk_include_dir "$work/mesa" -I"$work/vk")" = "$mesa_inc" ] \
+        || fail 'resolve_vk_include_dir did not prefer GARNET_MESA_SRC/include'
+    [ "$(resolve_vk_include_dir "" -I"$work/empty" -I"$work/vk")" = "$vk_dir" ] \
+        || fail 'resolve_vk_include_dir did not resolve -I<dir>'
+    [ "$(resolve_vk_include_dir "" -isystem "$work/vk")" = "$vk_dir" ] \
+        || fail 'resolve_vk_include_dir did not resolve -isystem <dir>'
+    if resolve_vk_include_dir "" -I"$work/empty" >/dev/null; then
+        fail 'resolve_vk_include_dir accepted directory without vulkan/vulkan.h'
     fi
     printf 'build-all label self-check passed\n'
     exit 0
@@ -124,6 +172,23 @@ fi
 if [ -z "${RDNA4_VK_INC:-}" ]; then
     [ -n "${GARNET_MESA_SRC:-}" ] || fail 'Set RDNA4_VK_INC to Vulkan include flags, or set GARNET_MESA_SRC for its include directory'
     RDNA4_VK_INC="-I$GARNET_MESA_SRC/include"
+fi
+GARNET_BUILD_VT=${GARNET_BUILD_VT:-}
+case "$GARNET_BUILD_VT" in
+    ''|0|1) ;;
+    *) fail "GARNET_BUILD_VT must be empty, 0, or 1: $GARNET_BUILD_VT";;
+esac
+if [ -n "${GARNET_VT_LIB:-}" ]; then
+    require_file GARNET_VT_LIB "$GARNET_VT_LIB"
+    GARNET_VT_LIB=$(absolute_file "$GARNET_VT_LIB")
+fi
+if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+    [ -n "${GARNET_FFX_SDK:-}" ] && [ -n "${GARNET_FSR3_SHADERS:-}" ] \
+        || fail 'Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1'
+    require_dir GARNET_FFX_SDK "$GARNET_FFX_SDK"
+    require_dir GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
+    GARNET_FFX_SDK=$(cd "$GARNET_FFX_SDK" && pwd -P)
+    GARNET_FSR3_SHADERS=$(cd "$GARNET_FSR3_SHADERS" && pwd -P)
 fi
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
@@ -202,6 +267,10 @@ fi
 if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
     record_input RDNA4_EXTRA_VARIANTS_DIR "$RDNA4_EXTRA_VARIANTS_DIR"
 fi
+if [ -n "${GARNET_FFX_SDK:-}" ]; then
+    record_input GARNET_FFX_SDK "$GARNET_FFX_SDK"
+    record_input GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
+fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
 
 if [ -z "${GARNET_RADV_LIB:-}" ]; then
@@ -213,6 +282,16 @@ if [ -z "${GARNET_XLATE_LIB:-}" ]; then
     GARNET_XLATE_LIB=$(bash "$repo/tools/rdna4/build-xlate.sh" "$GARNET_M2V_SRC" "$work/xlate")
 else
     bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
+fi
+if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
+    && { [ "$RDNA4_RELEASE" = 1 ] || [ "${GARNET_BUILD_VT:-}" = 1 ]; } \
+    && [ -f "$repo/src/garnet-vt/Makefile" ]; then
+    if vt_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}"); then
+        make -C "$repo/src/garnet-vt" all "BUILD=$work/vt" "VK_INCLUDE=$vt_vk_include" >&2
+        GARNET_VT_LIB="$work/vt/libgarnetvt.dylib"
+    elif [ "${GARNET_BUILD_VT:-}" = 1 ]; then
+        fail 'GARNET_BUILD_VT=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
+    fi
 fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
@@ -227,7 +306,7 @@ record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input GARNET_VT_LIB "$GARNET_VT_LIB"
 fi
-export GARNET_RADV_LIB GARNET_XLATE_LIB RDNA4_VK_INC GARNET_KC_WORK
+export GARNET_RADV_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WORK GARNET_FFX_SDK GARNET_FSR3_SHADERS
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
     "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
@@ -571,6 +650,9 @@ fi
     fi
     printf 'BUILD_METAL_OPTIONS=RDNA4_LAZY=%s RDNA4_9D=%s\n' \
         "${RDNA4_LAZY:-1}" "${RDNA4_9D:-1}"
+    if [ -n "${GARNET_FFX_SDK:-}" ]; then
+        printf 'BUILD_METAL_FSR3=builtin-hlsl\n'
+    fi
     printf 'BUILD_METAL_SPVCACHE_SOURCE=%s spv=%s meta=%s\n' \
         "$metal_cache" "$metal_spv_count" "$metal_meta_count"
     printf 'KEXT_SIGNING=strict-verified-after-ad-hoc-fallback\n'

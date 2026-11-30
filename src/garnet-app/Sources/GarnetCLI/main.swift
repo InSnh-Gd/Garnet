@@ -366,7 +366,7 @@ struct GarnetCLI {
             print("Installed Version: \(rep.installedVersion ?? "none")")
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
-            print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
+            print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             let amfiSummary: String
             if rep.garnetAnchorLoaded {
                 amfiSummary = "AMFIAnchor active (InstallStatus=\(rep.amfiAnchorInstallStatus.map(String.init) ?? "1"), org.garnet.code-signing loaded)"

@@ -1387,7 +1387,7 @@ GARNET_INTERNAL_EXTERN void rdna4_maybe_attach_video_bridge(void);
 - (int)llvmVersion { return 0x7d17; }
 
 #if RDNA4_9D
-GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error);
+GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError **error);
 - (BOOL)supportsFamily:(NSInteger)family {
     // Mac1..2, Common1..3, MacCatalyst1..2, and Metal3 -> YES; Metal4 -> YES only under GARNET_METAL4=1 for non-WindowServer with live Vulkan 1.4; Apple1..10 stay NO.
     const int ws = rdna4_is_ws() ? 1 : 0;

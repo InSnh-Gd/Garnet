@@ -821,6 +821,13 @@ class BuildIdentityTests(unittest.TestCase):
                 result = self.run_cli("verify-release-payload", str(payload))
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
 
+        (payload / "MANIFEST.txt").write_text(
+            m_text.replace("CHIPS=navi44\n", "CHIPS=navi44\nBUILD_METAL_FSR3=builtin-hlsl\n")
+        )
+        self._write_sha256sums(payload)
+        ok_fsr3 = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok_fsr3.returncode, 0, ok_fsr3.stderr)
+
         (payload / "MANIFEST.txt").write_text(m_text)
         self._write_sha256sums(payload)
 
