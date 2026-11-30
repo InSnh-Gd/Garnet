@@ -100,6 +100,26 @@ static void test_sample(void) {
     CFRelease(format);
 }
 
+static void test_hevc_format_with_sei(void) {
+    const uint8_t vps[] = {0x40, 1, 0x0c, 1, 0xff, 0xff, 2, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0x92, 0x80, 0x90};
+    const uint8_t sps[] = {0x42, 1, 1, 2, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x10, 0x20, 0x61,
+                           0x36, 0x59, 0x2a, 0x49, 0x32, 0xbc, 5, 0xa0, 0x20, 0, 0, 3, 0, 0x20, 0, 0, 3, 3, 0xc1};
+    const uint8_t pps[] = {0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40};
+    const uint8_t sei[] = {0x4e, 1, 0x93, 1, 0x12, 0x80};
+    const uint8_t *nals[] = {vps, sps, pps, sei};
+    const size_t sizes[] = {sizeof(vps), sizeof(sps), sizeof(pps), sizeof(sei)};
+    CMVideoFormatDescriptionRef format = NULL;
+    assert(!CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 4, nals, sizes, 4, NULL, &format));
+    size_t count = 0;
+    assert(!CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, NULL) && count == 4);
+    const struct garnet_video_device noDevice = {0};
+    struct garnet_vt_h265_parameters parsed;
+    struct garnet_vt_session session;
+    assert(garnet_vt_create_h265_decode_session(&noDevice, format, &parsed, &session) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(!session.handle && parsed.sps.pic_width_in_luma_samples == 128 && parsed.sps.bit_depth_luma_minus8 == 2);
+    CFRelease(format);
+}
+
 static void test_av1_format(void) {
     const uint8_t configuration[] = {0x81, 0x00, 0x4c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00,
                                     0x04, 0x3c, 0xfe, 0xfc, 0xda, 0xf9, 0x40, 0x40};
@@ -202,6 +222,7 @@ static void test_vp9_format(void) {
 
 int main(void) {
     test_sample();
+    test_hevc_format_with_sei();
     test_av1_format();
     test_vp9_sample();
     test_vp9_format();

@@ -487,7 +487,7 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
 
     VkVideoDecodeH265DpbSlotInfoKHR codecSlots[16];
     VkVideoReferenceSlotInfoKHR referenceSlots[17];
-    uint32_t activeCount = 0, boundCount = 0;
+    uint32_t boundCount = 0;
     for (size_t includeUsed = 0; includeUsed < 2; ++includeUsed) {
         uint32_t selected = includeUsed ? retained & ~used : used;
         while (selected) {
@@ -500,7 +500,6 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
                 .pNext = &codecSlots[boundCount], .slotIndex = (int32_t)index, .pPictureResource = &slots[index] };
             ++boundCount;
         }
-        if (!includeUsed) activeCount = boundCount;
     }
     codecSlots[boundCount] = (VkVideoDecodeH265DpbSlotInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_DPB_SLOT_INFO_KHR,
         .pStdReferenceInfo = &next.references[slot] };
@@ -515,8 +514,8 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
     const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR, .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR };
     const VkVideoDecodeInfoKHR decode = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &codec,
         .srcBuffer = bitstream->buffer, .srcBufferRange = bytes + padding, .dstPictureResource = *destination,
-        .pSetupReferenceSlot = first.picture.flags.IsReference ? &setup : NULL, .referenceSlotCount = activeCount,
-        .pReferenceSlots = activeCount ? referenceSlots : NULL };
+        .pSetupReferenceSlot = &setup, .referenceSlotCount = boundCount,
+        .pReferenceSlots = boundCount ? referenceSlots : NULL };
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
     const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, reset ? &control : NULL, &decode, VK_NULL_HANDLE);
     if (result == VK_SUCCESS) *pending = next;

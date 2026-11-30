@@ -85,6 +85,7 @@ bool static_pg(const DeviceContext &dev, const Device::Instance &instance, bool 
 
 kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering = false) {
     auto &instance = ctx.vcn.instances[index];
+    constexpr uint32_t ringMask = kRingBytes / sizeof(uint32_t) - 1;
     instance.idle.cancel();
     if (!instance.powerUnconfirmed) return kIOReturnSuccess;
     if (!recovering && instance.ringEnabled && instance.retired != instance.emitted) return kIOReturnTimeout;
@@ -93,14 +94,15 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
     if (instance.dpgEnabled) {
         if (!update(dev, instance, DpgPause, kPauseRequest | kPauseAck, 0) ||
             !wait(dev, instance, PowerStatus, kTilesOff, kTilesOff)) return kIOReturnTimeout;
-        if (instance.ringEnabled && !wait(dev, instance, RingRead, UINT32_MAX, instance.writePointer))
+        // A hung ring never drains; Linux stop_dpg_mode ignores this wait too.
+        if (!recovering && instance.ringEnabled && !wait(dev, instance, RingRead, ringMask, instance.writePointer))
             return kIOReturnTimeout;
         if (!update(dev, instance, PowerStatus, kDpgMode, 0) ||
             read(dev, instance, Status) == UINT32_MAX) return kIOReturnIOError;
         instance.dpgEnabled = false;
     }
     if (instance.staticPowered) {
-        if (instance.ringEnabled && (!wait(dev, instance, RingRead, UINT32_MAX, instance.writePointer) ||
+        if (!recovering && instance.ringEnabled && (!wait(dev, instance, RingRead, ringMask, instance.writePointer) ||
             !wait(dev, instance, Status, 7, kVcpuReady))) return kIOReturnTimeout;
         if (!wait(dev, instance, LmiStatus, kLmiClean, kLmiClean) ||
             !update(dev, instance, LmiControl2, kLmiStallUmc, kLmiStallUmc) ||
@@ -268,7 +270,7 @@ kern_return_t emit(BringupContext &ctx, uint32_t index, uint32_t vmid, const uin
     bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.ring) + offset * sizeof(uint32_t),
                        packets, sizeof(packets));
     amdgpu_hdp_flush(dev);
-    instance.writePointer += kRingFetchDwords;
+    instance.writePointer = (instance.writePointer + kRingFetchDwords) & (ringDwords - 1);
     ++instance.emitted;
     if (vmid) ctx.vcn.vmids.noteSubmit(vmid, rdna4vmid::kDomainVcn0 + index, instance.emitted);
     WDOORBELL32(dev, uint64_t{nbif_vcn_doorbell(index)} * 4, instance.writePointer);
@@ -295,6 +297,10 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         __atomic_store_n(video.pendingFault, video.userEmitted, __ATOMIC_RELEASE);
         video.pendingFault = nullptr;
         n1c_video_strike(video.pendingAppKey);
+        AMDGPU_LOG("vcn", "user timeout: idx %u rptr %#x wptr %#x host %#x fence %#x expect %#x retired %llu emitted %llu",
+                   video.pendingIndex, read(*ctx.dev, instance, RingRead), read(*ctx.dev, instance, RingWrite),
+                   instance.writePointer, RBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence)),
+                   static_cast<uint32_t>(instance.emitted), instance.retired, instance.emitted);
         const auto status = __atomic_exchange_n(&video.probeStatus, 0, __ATOMIC_ACQ_REL);
         auto reset = stop_instance(ctx, video.pendingIndex, true);
         if (reset == kIOReturnSuccess) {
@@ -353,7 +359,7 @@ kern_return_t probe_fence(BringupContext &ctx, uint32_t index) {
     return submit_probe(ctx, index, probe);
 }
 
-kern_return_t probe_vm(BringupContext &ctx, const Device::Instance &instance, bool encode, uint64_t &root) {
+kern_return_t probe_vm(BringupContext &ctx, const Device::Instance &instance, uint64_t &root) {
     using namespace rdna4native;
     const auto &dev = *ctx.dev;
     const uint64_t tableOffset = vram_offset(ctx, instance.memory.probePageTable);
@@ -374,7 +380,8 @@ kern_return_t probe_vm(BringupContext &ctx, const Device::Instance &instance, bo
         bar0_memcpy_to_vram(dev, tableOffset + level * pageBytes + indices[level] * sizeof(entry), &entry, sizeof(entry));
     }
     for (uint32_t page = 0; page < pages; ++page) {
-        const uint64_t flags = page ? kPteValid | kPteRead | (encode ? kPteWrite : 0) : kPteFlagsRwx & ~kPteWrite;
+        // Decode firmware writes back into the message page like encode does into its context.
+        const uint64_t flags = page ? kPteValid | kPteRead | kPteWrite : kPteFlagsRwx & ~kPteWrite;
         const uint64_t entry = pte_encode(data + page * pageBytes, flags);
         const uint64_t offset = tableOffset + 3 * pageBytes + (idx_ptb(kProbeIbVa) + page) * sizeof(entry);
         bar0_memcpy_to_vram(dev, offset, &entry, sizeof(entry));
@@ -414,6 +421,15 @@ kern_return_t detach_all_vmids(BringupContext &ctx) {
     return kIOReturnSuccess;
 }
 
+// detach_vmid clears ENABLE; a disabled context bypasses translation without faulting, so the host
+// re-enables it before every submit instead of trusting the in-ring CNTL write.
+uint32_t enable_vmid(const DeviceContext &dev, const VcnVmRegs &regs) {
+    const uint32_t control = RREG32(dev, regs.contextControl);
+    if (control == UINT32_MAX) return control;
+    WREG32(dev, regs.contextControl, rdna4native::cntl_native(control));
+    return RREG32(dev, regs.contextControl);
+}
+
 kern_return_t release_vmid(BringupContext &ctx, uintptr_t owner, uint32_t vmid) {
     if (!vmid) return kIOReturnSuccess;
     auto &pool = ctx.vcn.vmids;
@@ -436,7 +452,7 @@ kern_return_t run_session_probe(BringupContext &ctx, uint32_t index, bool encode
     auto &instance = ctx.vcn.instances[index];
     VcnVmRegs regs {};
     uint64_t root = 0;
-    const auto prepared = probe_vm(ctx, instance, encode, root);
+    const auto prepared = probe_vm(ctx, instance, root);
     if (prepared != kIOReturnSuccess) return prepared;
     const auto owner = reinterpret_cast<uintptr_t>(&instance);
     rdna4vmid::Grant grant {};
@@ -444,7 +460,8 @@ kern_return_t run_session_probe(BringupContext &ctx, uint32_t index, bool encode
     instance.probeVmid = grant.vmid;
     const auto mapped = mmhub_vmid_regs(ctx, grant.vmid, regs);
     if (mapped != kIOReturnSuccess) return mapped;
-    const uint32_t initialControl = RREG32(dev, regs.contextControl);
+    const uint32_t initialControl = enable_vmid(dev, regs);
+    if (initialControl == UINT32_MAX || !(initialControl & rdna4native::kCntlEnableMask)) return kIOReturnIOError;
     for (unsigned close = 0; close < 2; ++close) {
         uint32_t ib[kProbeIbDwords], message[kProbeMessageDwords];
         const size_t words = build_session_probe(encode, close != 0, kProbeScratchVa, ib, message);
@@ -459,11 +476,20 @@ kern_return_t run_session_probe(BringupContext &ctx, uint32_t index, bool encode
             !packets.fence(instance.memory.fence, static_cast<uint32_t>(instance.emitted + 1)) ||
             !packets.end()) return kIOReturnBadArgument;
 
-        if (!encode)
+        if (!encode) {
+            // Linux zeroes the whole 4 KiB message page; the encode probe left its session context here.
+            bar0_memset_vram(dev, vram_offset(ctx, instance.memory.probeScratch), 0, 4096);
             bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.probeScratch), message, sizeof(message));
+        }
         bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.probeIb), ib, sizeof(ib));
         const auto result = submit_probe(ctx, index, probe);
-        if (result != kIOReturnSuccess) return result;
+        if (result != kIOReturnSuccess) {
+            gmc_log_vm_faults(dev, ctx.gmc);
+            AMDGPU_LOG("vcn", "probe timeout: CNTL %#x base %#x:%#x rptr %#x wptr %#x status %#x",
+                       RREG32(dev, regs.contextControl), RREG32(dev, regs.baseHi), RREG32(dev, regs.baseLo),
+                       read(dev, instance, RingRead), instance.writePointer, read(dev, instance, Status));
+            return result;
+        }
     }
     return release_probe_vmid(ctx, instance);
 }
@@ -514,7 +540,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         }
         uint32_t block[kRingFetchDwords] {};
         uint32_t prefix[40];
-        const size_t prefixWords = build_vcn_vm_prefix(grant.vmid, root, RREG32(*ctx.dev, regs.contextControl), regs, prefix);
+        const size_t prefixWords = build_vcn_vm_prefix(grant.vmid, root, enable_vmid(*ctx.dev, regs), regs, prefix);
         if (!prefixWords) return kIOReturnIOError;
         for (size_t word = 0; word < prefixWords; ++word) block[word] = prefix[word];
         RingPackets packets(block + prefixWords, kRingFetchDwords - prefixWords);
@@ -625,7 +651,17 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
             result = run_session_probe(ctx, index, false);
             AMDGPU_LOG("vcn", "instance %u decode IB: %#x", index, result);
         }
-        if (result != kIOReturnSuccess) break;
+        if (result != kIOReturnSuccess) {
+            // A hung probe never retires its fence, so teardown's release_probe_vmid would stay Busy.
+            auto &instance = video.instances[index];
+            const auto reset = stop_instance(ctx, index, true);
+            if (reset == kIOReturnSuccess) {
+                instance.retired = instance.emitted;
+                (void)release_probe_vmid(ctx, instance);
+            }
+            AMDGPU_LOG("vcn", "instance %u probe reset: %#x", index, reset);
+            break;
+        }
     }
     uint64_t deadline = 0;
     if (result == kIOReturnSuccess) {

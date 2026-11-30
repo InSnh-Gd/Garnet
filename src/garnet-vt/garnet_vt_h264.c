@@ -68,7 +68,7 @@ VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
         .maxCodedExtent = { (parameters->sps.pic_width_in_mbs_minus1 + 1) * 16,
                             (parameters->sps.pic_height_in_map_units_minus1 + 1) * 16 },
         .referencePictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-        .maxDpbSlots = references ? references + 1 : 0, .maxActiveReferencePictures = references,
+        .maxDpbSlots = references + 1, .maxActiveReferencePictures = references ? references : 1,
     };
     return garnet_vt_create_session(device, &info, &parameters->info, session);
 }
@@ -303,7 +303,16 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
                 if (bidirectional) read_weight_list(&reader, countL1);
             }
         }
-        if (!idr && reference && read_bits(&reader, 1)) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        if (!idr && reference && read_bits(&reader, 1)) {
+            for (;;) {
+                const uint32_t operation = read_ue(&reader, 6);
+                if (!operation) break;
+                if (operation != 1 || picture->unmarkedCount == 16) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                const uint32_t distance = read_ue(&reader, UINT16_MAX) + 1u;
+                picture->unmarked[picture->unmarkedCount++] =
+                    (uint16_t)((frameNum + maxFrameNum - distance % maxFrameNum) % maxFrameNum);
+            }
+        }
         const bool noPriorOutput = idr && read_bits(&reader, 1);
         const bool longTermReference = idr && read_bits(&reader, 1);
         if (reader.invalid || top < INT32_MIN || top > INT32_MAX || bottom < INT32_MIN || bottom > INT32_MAX)
@@ -311,8 +320,9 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
         if (index && (picture->std.flags.IdrPicFlag != idr || picture->std.flags.is_reference != reference ||
                       picture->std.frame_num != frameNum || picture->std.idr_pic_id != idrId || picture->std.PicOrderCnt[0] != top ||
                       picture->std.PicOrderCnt[1] != bottom || picture->noPriorOutput != noPriorOutput ||
-                      picture->reference.flags.used_for_long_term_reference != longTermReference))
+                      picture->reference.flags.used_for_long_term_reference != longTermReference)) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        }
         picture->std.flags = (StdVideoDecodeH264PictureInfoFlags){ .is_intra = type == 2 && (!index || picture->std.flags.is_intra),
             .IdrPicFlag = idr, .is_reference = reference };
         picture->std.frame_num = (uint16_t)frameNum;
@@ -346,7 +356,7 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     const VkDeviceSize alignment = session->bitstreamSizeAlignment;
     const uint32_t maxRefs = parameters->sps.max_num_ref_frames;
     if (!alignment || !bitstream->buffer || !bytes || bytes > bitstream->bytes || !bitstream->mapping ||
-        !destination || !destination->imageViewBinding || !slots || !maxRefs || state == pending)
+        !destination || !destination->imageViewBinding || !slots || state == pending)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const VkDeviceSize remainder = bytes % alignment;
     const VkDeviceSize padding = remainder ? alignment - remainder : 0;
@@ -363,7 +373,7 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     struct garnet_vt_h264_dpb next = *state;
     next.order = frame.order;
     next.active = active;
-    if (frame.std.flags.is_reference) {
+    if (maxRefs && frame.std.flags.is_reference) {
         const uint32_t maxFrameNum = 1u << (parameters->sps.log2_max_frame_num_minus4 + 4);
         const uint32_t frameNum = frame.std.frame_num;
         if (!reset && frameNum != (state->lastReference + 1u) % maxFrameNum)
@@ -385,6 +395,14 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
         next.active |= 1u << slot;
         next.references[slot] = frame.reference;
         next.lastReference = frame.std.frame_num;
+    }
+    for (uint32_t index = 0; index < frame.unmarkedCount; ++index) {
+        uint32_t found = UINT32_MAX;
+        for (uint32_t candidate = 0; candidate <= maxRefs && found == UINT32_MAX; ++candidate)
+            if ((next.active & (1u << candidate)) && next.references[candidate].FrameNum == frame.unmarked[index])
+                found = candidate;
+        if (found == UINT32_MAX) continue;
+        next.active &= ~(1u << found);
     }
 
     VkVideoDecodeH264DpbSlotInfoKHR h264Refs[16];

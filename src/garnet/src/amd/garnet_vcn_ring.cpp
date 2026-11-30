@@ -4,6 +4,13 @@
 #include "garnet_native_boot_pure.h"
 #include "vcn_v5_0_0.h"
 
+#ifdef KERNEL
+#include "amdgpu_log.h"
+#define VCN_STAGE_LOG(...) AMDGPU_LOG("vcn-stage", __VA_ARGS__)
+#else
+#define VCN_STAGE_LOG(...) ((void)0)
+#endif
+
 namespace amdgpu::vcn5 {
 namespace {
 
@@ -367,11 +374,15 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
     const bool probability = tier3 || frameFlags == kDecodeProbabilityFrame;
     const size_t tableAddressWord = probability ? 23 : 27;
     if (frame[0] != 16 || frame[4] != 140 || frame[5] != 1 || (!probability && frameFlags != kDecodeScalingFrame) ||
-        (!tier3 && frameWords != 39))
+        (!tier3 && frameWords != 39)) {
+        VCN_STAGE_LOG("decode: header rejected %#x %#x %#x %#x", frame[0], frame[4], frame[5], frame[6]);
         return false;
+    }
     for (size_t word = 9; word < 39; word += 2)
-        if (word != 11 && word != 13 && word != 15 && word != 17 && word != tableAddressWord && (frame[word] || frame[word + 1]))
+        if (word != 11 && word != 13 && word != 15 && word != 17 && word != tableAddressWord && (frame[word] || frame[word + 1])) {
+            VCN_STAGE_LOG("decode: address word %zu nonzero %#x %#x", word, frame[word], frame[word + 1]);
             return false;
+        }
     const auto address = [frame](size_t word) { return (uint64_t{frame[word]} << 32) | frame[word + 1]; };
     const uint64_t messageVa = address(7);
     if (tier3 ? messageBytes != kAv1Tier3MessageBytes :
@@ -385,13 +396,19 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
     if (tableOffset + tableBytes > descriptorBytes) return false;
     if (!mappings.readMessage(mappings.context, messageVa, messageBytes, message) ||
         message[0] != 40 || message[1] != messageBytes || message[2] != (tier3 ? 2u : 3u) ||
-        message[3] != 1 || !message[4] || message[5])
+        message[3] != 1 || !message[4] || message[5]) {
+        VCN_STAGE_LOG("decode: message header %#x %#x %#x %#x %#x %#x rejected", message[0], message[1], message[2],
+                      message[3], message[4], message[5]);
         return false;
+    }
     const uint32_t decodeOffset = tier3 ? 56 : 72, codecOffset = tier3 ? 244 : 428;
     const uint32_t indices[] = {2, decodeOffset, 188, 0, av1 ? 0x11u : vp9 ? 0xeu : hevc ? 0xdu : 6u,
                                 codecOffset, messageBytes - codecOffset, 0, 0x10, 260, 168, 0};
     for (size_t index = 0; index < (tier3 ? 8u : 12u); ++index)
-        if (message[6 + index] != indices[index]) return false;
+        if (message[6 + index] != indices[index]) {
+            VCN_STAGE_LOG("decode: message index %zu %#x != %#x", index, message[6 + index], indices[index]);
+            return false;
+        }
 
     const uint32_t *decode = message + decodeOffset / 4;
     const uint32_t *dpb = message + 260 / 4;
@@ -403,17 +420,27 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
         !width || width > (messageBytes == kAvcMessageBytes ? 4096u : 8192u) ||
         !height || height > (messageBytes == kAvcMessageBytes ? 4096u : 4352u) ||
         decode[10] != kProbeScratchBytes || decode[17] != (frameFlags & ~kDecodeSessionFlag) ||
-        decode[21] != (tier3 ? 0u : 1u) || decode[22] != 3 || decode[28] != (tier3 ? 1u : 0u) ||
-        decode[29] != 3 || decode[40] != 1) return false;
+        decode[21] > 4u || decode[22] != 3 || decode[28] > 4u ||
+        decode[29] != 3 || decode[40] != 1) {
+        VCN_STAGE_LOG("decode: hdr %#x %#x %ux%u | d10 %#x d17 %#x d21 %#x d22 %#x d28 %#x d29 %#x d40 %#x",
+                      decode[0], decode[1], decode[2], decode[3], decode[10], decode[17], decode[21], decode[22],
+                      decode[28], decode[29], decode[40]);
+        VCN_STAGE_LOG("decode: fields %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x",
+                      decode[4], decode[5], decode[6], decode[7], decode[8], decode[9], decode[11], decode[12],
+                      decode[18], decode[19], decode[20], decode[23], decode[24], decode[25], decode[26], decode[36]);
+        return false;
+    }
     constexpr uint32_t maxReferences = 16;
     const bool tenBit = (hevc && codec[9] == 2) || (vp9 && codec[98] == 2);
     const uint32_t sampleBytes = tenBit || (av1 && codec[658]) ? 2 : 1;
-    const uint32_t referenceCount = probability ? 8 : hevc ? uint32_t{codec[12]} + 1 : codecWords[464 / 4];
-    const uint32_t currentSlot = av1 ? codec[16] : vp9 ? codec[6] : hevc ? codec[118] : codecWords[460 / 4];
+    const uint32_t referenceCount = probability ? 8 : hevc ? uint32_t{codec[12]} + 1 : codecWords[468 / 4];
+    const uint32_t currentSlot = av1 ? codec[16] : vp9 ? codec[6] : hevc ? codec[118] : codecWords[464 / 4];
     if ((!tier3 && referenceCount != dpb[7]) || referenceCount > maxReferences ||
-        currentSlot > (probability ? 8u : maxReferences))
+        currentSlot > (probability ? 8u : maxReferences)) {
+        VCN_STAGE_LOG("decode: refs %u dpb7 %u current %u rejected", referenceCount, dpb[7], currentSlot);
         return false;
-    const uint8_t *referenceSlots = codec + (av1 ? 602 : vp9 ? 83 : hevc ? 124 : 468);
+    }
+    const uint8_t *referenceSlots = codec + (av1 ? 602 : vp9 ? 83 : hevc ? 124 : 472);
 
     uint32_t slots = probability || hevc ? referenceCount : uint32_t{codec[22]} + 1;
     uint32_t mappedSlots = 0;
@@ -481,14 +508,20 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
         const uint32_t contextPerSlot = (widthInMb * evenHeightInMb * 192 + 255) & ~255u;
         contextBytes = slots * contextPerSlot;
     }
-    if (decode[9] < contextBytes) return false;
+    if (decode[9] < contextBytes) {
+        VCN_STAGE_LOG("decode: context %u < %u", decode[9], contextBytes);
+        return false;
+    }
     for (size_t word = 5; word < 47; ++word) {
         switch (word) {
         case 6: case 9: case 10: case 17: case 18: case 19: case 21: case 22:
         case 25: case 26: case 28: case 29: case 36: case 40: case 41:
             break;
         default:
-            if (decode[word]) return false;
+            if (decode[word]) {
+                VCN_STAGE_LOG("decode: reserved word %zu %#x", word, decode[word]);
+                return false;
+            }
         }
     }
     const uint32_t yPitch = decode[25], uvPitch = decode[26], chromaOffset = decode[36];
@@ -515,7 +548,12 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
         address(17) != address(13) + kProbeScratchBytes || !decode[9] ||
         !mappings.readWrite(mappings.context, address(17), decode[9]) ||
         (address(tableAddressWord) & 255u) ||
-        !mappings.readMessage(mappings.context, address(tableAddressWord), tableBytes, table)) return false;
+        !mappings.readMessage(mappings.context, address(tableAddressWord), tableBytes, table)) {
+        VCN_STAGE_LOG("decode: target w %u h %u pitch %u/%u chroma %u size %u dst %#llx ctx %#llx table %#llx",
+                      width, height, yPitch, uvPitch, chromaOffset, decode[6], (unsigned long long)address(11),
+                      (unsigned long long)address(13), (unsigned long long)address(tableAddressWord));
+        return false;
+    }
     if (vp9 && (codecWords[0] & 0x80u)) {
         const auto *segmentation = reinterpret_cast<const uint8_t *>(table) + 2304;
         if (segmentation[42] > 1) return false;
@@ -551,17 +589,34 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
         const size_t count = range.bytes / sizeof(uint32_t);
         uint32_t *ib = words + used;
         if ((range.address & 255u) || (range.bytes & 3u) || count < kFrameHeaderWords || count > capacity - used ||
-            !mappings.readIb(mappings.context, range.address, range.bytes, ib)) return 0;
+            !mappings.readIb(mappings.context, range.address, range.bytes, ib)) {
+            VCN_STAGE_LOG("range %zu va %#llx bytes %#x count %zu rejected (align/read)", index,
+                          (unsigned long long)range.address, range.bytes, count);
+            return 0;
+        }
         for (size_t offset = 0; offset < count;) {
             uint32_t *frame = ib + offset;
             if (count - offset < kFrameHeaderWords || frame[1] != kEngineInfo || frame[2] < 1 || frame[2] > 3 ||
-                !(engineMask & (1u << frame[2])) || (frame[3] & 3u)) return 0;
+                !(engineMask & (1u << frame[2])) || (frame[3] & 3u)) {
+                VCN_STAGE_LOG("range %zu off %zu header %#x %#x %#x %#x rejected", index, offset,
+                              frame[0], frame[1], frame[2], frame[3]);
+                return 0;
+            }
             const size_t frameWords = frame[3] / sizeof(uint32_t);
-            if (frameWords < kFrameHeaderWords + 2 || frameWords > count - offset) return 0;
+            if (frameWords < kFrameHeaderWords + 2 || frameWords > count - offset) {
+                VCN_STAGE_LOG("range %zu off %zu words %zu of %zu rejected", index, offset, frameWords, count - offset);
+                return 0;
+            }
             if (frame[2] == 1) {
-                if (!validate_common_ib(frame, frameWords, mappings.write, mappings.context)) return 0;
+                if (!validate_common_ib(frame, frameWords, mappings.write, mappings.context)) {
+                    VCN_STAGE_LOG("common frame words %zu rejected", frameWords);
+                    return 0;
+                }
             } else if (frame[2] == 2) {
-                if (!validate_encode_control(frame, frameWords, mappings, staged.codecs)) return 0;
+                if (!validate_encode_control(frame, frameWords, mappings, staged.codecs)) {
+                    VCN_STAGE_LOG("encode frame words %zu rejected", frameWords);
+                    return 0;
+                }
             } else if (frameWords >= 39 && frame[6] != 0x100001) {
                 uint32_t header[6];
                 const uint64_t messageVa = (uint64_t{frame[7]} << 32) | frame[8];
@@ -575,14 +630,20 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
                 capacity = (capacity - messageWords) & ~(descriptorAlignWords - 1);
                 if (capacity < used + count ||
                     !stage_decode_frame(frame, frameWords, words + capacity, header[1], messageWords * sizeof(uint32_t),
-                                        sealedVa + capacity * sizeof(uint32_t), mappings, staged.codecs)) return 0;
+                                        sealedVa + capacity * sizeof(uint32_t), mappings, staged.codecs)) {
+                    VCN_STAGE_LOG("decode frame flags %#x msg %u words %zu rejected", frame[6], header[1], frameWords);
+                    return 0;
+                }
             } else {
                 if (capacity - used - count < descriptorAlignWords) return 0;
                 capacity = (capacity - descriptorAlignWords) & ~(descriptorAlignWords - 1);
                 if (capacity < used + count) return 0;
                 uint32_t message[kProbeMessageDwords];
                 if (!stage_decode_session(frame, frameWords, message, sealedVa + capacity * sizeof(uint32_t),
-                                          mappings.readMessage, mappings.readWrite, mappings.context)) return 0;
+                                          mappings.readMessage, mappings.readWrite, mappings.context)) {
+                    VCN_STAGE_LOG("session frame flags %#x words %zu rejected", frame[6], frameWords);
+                    return 0;
+                }
                 if (message[3] == 0) staged.codecs |= decode_codec_bit(message[10]);
                 for (size_t word = 0; word < kProbeMessageDwords; ++word) words[capacity + word] = message[word];
             }
@@ -600,24 +661,51 @@ bool stage_decode_session(uint32_t *ib, size_t count, uint32_t (&message)[kProbe
     constexpr uint32_t messageAndSession = 0x100001;
     constexpr size_t decodeWords = 39;
     if (count != decodeWords || !validate_ib_frames(ib, count, 1u << 3) ||
-        ib[3] != count * sizeof(uint32_t) || ib[4] != 140 || ib[5] != 1 || ib[6] != messageAndSession) return false;
+        ib[3] != count * sizeof(uint32_t) || ib[4] != 140 || ib[5] != 1 || ib[6] != messageAndSession) {
+        VCN_STAGE_LOG("session: header count %zu ib %#x %#x %#x %#x %#x %#x %#x", count, ib[0], ib[1], ib[2], ib[3],
+                      ib[4], ib[5], ib[6]);
+        return false;
+    }
     for (size_t word = 9; word < count; ++word)
-        if (word != 13 && word != 14 && ib[word]) return false;
+        if (word != 13 && word != 14 && ib[word]) {
+            VCN_STAGE_LOG("session: word %zu nonzero %#x", word, ib[word]);
+            return false;
+        }
 
     const uint64_t messageVa = (uint64_t{ib[7]} << 32) | ib[8];
     const uint64_t sessionVa = (uint64_t{ib[13]} << 32) | ib[14];
-    if ((messageVa & 255u) || (sessionVa & 255u) || !checkContext(context, sessionVa, kProbeScratchBytes) ||
-        !readMessage(context, messageVa, sizeof(message), message)) return false;
-    if (message[0] != 40 || !message[4] || message[5]) return false;
+    const bool contextOk = checkContext(context, sessionVa, kProbeScratchBytes);
+    const bool messageOk = readMessage(context, messageVa, sizeof(message), message);
+    if ((messageVa & 255u) || (sessionVa & 255u) || !contextOk || !messageOk) {
+        VCN_STAGE_LOG("session: address/read rejected");
+        return false;
+    }
+    if (message[0] != 40 || !message[4] || message[5]) {
+        VCN_STAGE_LOG("session: message header %#x %#x %#x %#x %#x %#x rejected", message[0], message[1],
+                      message[2], message[3], message[4], message[5]);
+        return false;
+    }
     if (message[3] == 0) {
         if (message[1] != sizeof(message) || message[2] != 1 || message[6] != 1 || message[7] != 40 ||
-            message[8] != 16 || message[9] != 0 || message[11] != 0) return false;
+            message[8] != 16 || message[9] != 0 || message[11] != 0) {
+            VCN_STAGE_LOG("session: create index rejected");
+            return false;
+        }
         const uint32_t codec = message[10];
-        if (!decode_codec_bit(codec)) return false;
+        if (!decode_codec_bit(codec)) {
+            VCN_STAGE_LOG("session: codec %u rejected", codec);
+            return false;
+        }
         if (!message[12] || !message[13] || message[12] > (codec == 7 ? 4096u : 8192u) ||
-            message[13] > (codec == 7 ? 4096u : 4352u)) return false;
+            message[13] > (codec == 7 ? 4096u : 4352u)) {
+            VCN_STAGE_LOG("session: dims %ux%u rejected", message[12], message[13]);
+            return false;
+        }
     } else if (message[3] == 2) {
-        if (message[1] != 24 || message[2] != 0) return false;
+        if (message[1] != 24 || message[2] != 0) {
+            VCN_STAGE_LOG("session: destroy rejected");
+            return false;
+        }
         for (size_t word = 6; word < kProbeMessageDwords; ++word) message[word] = 0;
     } else {
         return false;

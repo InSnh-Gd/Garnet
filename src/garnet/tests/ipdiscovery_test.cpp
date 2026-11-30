@@ -60,26 +60,24 @@ static std::vector<uint8_t> binary(bool wide = false, uint16_t version = 1) {
     return b;
 }
 
-static std::vector<uint8_t> videoBinary() {
+static std::vector<uint8_t> videoBinary(uint8_t vcnBases = 5) {
     auto bytes = binary(true, 2);
     put16(bytes, 12, 4);
     put16(bytes, 0x14, 0x168);
     put16(bytes, 0x86, 0x168);
     put16(bytes, 0x102, 10);
+    static constexpr uint32_t kVcnBases[5] = {0xc0010000u, 0xc0011000u, 0xc0012000u, 0xc0013000u, 0xc0020000u};
+    size_t record = 0x124;
     for (unsigned instance = 0; instance < 2; ++instance) {
-        const size_t record = 0x124 + instance * 48;
         put16(bytes, record, IpDiscovery::HwVcn);
         bytes[record + 2] = instance;
-        bytes[record + 3] = 5;
+        bytes[record + 3] = vcnBases;
         bytes[record + 4] = 5;
         bytes[record + 6] = instance == 0 ? 0x80 : 0;
-        put32(bytes, record + 8, 0xc0010000 + instance * 0x1000);
-        put32(bytes, record + 16, 0xc0011000 + instance * 0x1000);
-        put32(bytes, record + 24, 0xc0012000 + instance * 0x1000);
-        put32(bytes, record + 32, 0xc0013000 + instance * 0x1000);
-        put32(bytes, record + 40, 0xc0020000 + instance * 0x1000);
+        for (uint8_t seg = 0; seg < vcnBases && seg < 5; ++seg)
+            put32(bytes, record + 8 + size_t(seg) * 8, kVcnBases[seg] + instance * 0x1000);
+        record += 8 + size_t(vcnBases) * 8;
     }
-    size_t record = 0x184;
     for (uint16_t hwId : {IpDiscovery::HwMp1, IpDiscovery::HwMmhub, IpDiscovery::HwOsssys,
                           IpDiscovery::HwHdp, IpDiscovery::HwSdma0, IpDiscovery::HwNbif}) {
         put16(bytes, record, hwId);
@@ -192,6 +190,12 @@ int main(int argc, char **argv) {
     seal(video);
     expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
            "VCN_INFO cannot extend into readable bytes past the discovery binary");
+    video = videoBinary(2);
+    expect(d.init(video.data(), video.size()) && d.readVcn5(info) && info.instances[0].ip.numBases == 2,
+           "VCN 5.0.0 accepts two base segments as shipped on single-instance RDNA4 hardware");
+    video = videoBinary(1);
+    expect(d.init(video.data(), video.size()) && !d.readVcn5(info),
+           "VCN 5.0.0 rejects records missing BASE_IDX 1");
     if (argc == 2) {
         std::ifstream file(argv[1], std::ios::binary);
         const std::vector<uint8_t> captured((std::istreambuf_iterator<char>(file)), {});
@@ -204,7 +208,8 @@ int main(int argc, char **argv) {
                 const auto &instance = info.instances[index];
                 if (!instance.ip.numBases) continue;
                 std::printf("VCN %u: dword bases", index);
-                for (unsigned segment = 0; segment < 5; ++segment) std::printf(" %#x", instance.ip.bases[segment]);
+                for (unsigned segment = 0; segment < instance.ip.numBases; ++segment)
+                    std::printf(" %#x", instance.ip.bases[segment]);
                 std::printf(", direction disable: %#x, codec disable: %#x\n",
                             instance.directionDisableMask, instance.codecDisableMask);
             }

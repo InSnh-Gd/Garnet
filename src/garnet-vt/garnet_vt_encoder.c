@@ -278,7 +278,8 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     if (result == VK_SUCCESS && !state->av1Reference.valid && !state->hevcReference.valid && !state->reference.valid)
         result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
     if (result == VK_SUCCESS)
-        result = garnet_vt_import_surface_image(device, &state->imports, &surface, &state->profile.info,
+        result = garnet_vt_import_surface_image(device, &state->imports, &surface,
+                                               (VkExtent2D){surface.layout.width, surface.layout.height}, &state->profile.info,
                                                state->commands.video, state->commands.transfer, false, &state->picture);
     struct garnet_vt_h264_encode_state pending;
     struct garnet_vt_h265_encode_state hevcPending;

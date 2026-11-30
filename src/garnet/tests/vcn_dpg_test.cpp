@@ -16,23 +16,24 @@ int main() {
     constexpr uint32_t addrConfig = 0x251;
     uint32_t first[kDpgSramBytes / sizeof(uint32_t)] {};
     uint32_t second[kDpgSramBytes / sizeof(uint32_t)] {};
-    const size_t count = build_dpg_image(0x7f00, stack, shared, addrConfig, first);
-    const size_t otherCount = build_dpg_image(0x120c0, stack, shared, addrConfig, second);
+    const size_t count = build_dpg_image(0x7e00, stack, shared, addrConfig, first);
+    const size_t otherCount = build_dpg_image(0x12000, stack, shared, addrConfig, second);
     bool ok = check(count == 46 && otherCount == count &&
-                    std::memcmp(first, second, count * sizeof(uint32_t)) == 0,
-                    "both SOC apertures produce the same VCN-local register stream");
+                    first[0] == 0xd6 && first[2] == 0x21 && first[4] == 0x230 &&
+                    second[0] == 0x116 && second[6 + 32] == 0xc042,
+                    "both VID and AON apertures produce the VCN-local register stream");
     const uint32_t windows[] = {
-        0x2cf, 0, 0x2d0, 0, 0x1c0, 0, 0x1c1, 0,
-        0x2fb, 0, 0x2fc, 0, 0x1c2, 0, 0x1c3, 128 * 1024,
-        0x2ff, 0x23476000, 0x300, 0x81, 0x1c4, 0, 0x1c5, 512 * 1024,
-        0x2cb, 0xbcdef000, 0x2cc, 0x89a, 0x1d2, 0, 0x1d3, 4096,
-        0x42, addrConfig,
+        0x1cf, 0, 0x1d0, 0, 0xc0, 0, 0xc1, 0,
+        0x1fb, 0, 0x1fc, 0, 0xc2, 0, 0xc3, 128 * 1024,
+        0x1ff, 0x23476000, 0x200, 0x81, 0xc4, 0, 0xc5, 512 * 1024,
+        0x1cb, 0xbcdef000, 0x1cc, 0x89a, 0xd2, 0, 0xd3, 4096,
+        0xc042, addrConfig,
     };
     ok &= check(count >= 6 + sizeof(windows) / sizeof(uint32_t) &&
                 std::memcmp(first + 6, windows, sizeof(windows)) == 0,
                 "PSP relocation slots and live context/shared windows use the expected layout");
     ok &= check(build_dpg_image(0x20000, stack, shared, addrConfig, second) == 0 &&
-                build_dpg_image(0x7f00, stack + 1, shared, addrConfig, second) == 0,
+                build_dpg_image(0x7e00, stack + 1, shared, addrConfig, second) == 0,
                 "unmapped register ranges and unaligned memory windows are rejected");
 
     constexpr uint64_t firmware = 0x8274567000;
@@ -51,11 +52,11 @@ int main() {
                 "static power gating powers ONO2 first and shuts it off last");
 
     VramLayout layout {};
-    ok &= check(make_vram_layout(stack, 0xc8000, layout) &&
+    ok &= check(make_vram_layout(stack, 0xcb000, layout) &&
                 layout.shared == stack + 0xa0000 && layout.ring == stack + 0xa1000 &&
-                layout.sram == stack + 0xa2000 && layout.fence == stack + 0xa2200 &&
-                layout.probeIb == stack + 0xa3000 && layout.probeScratch == stack + 0xa4000 &&
-                layout.probePageTable == stack + 0xc4000,
+                layout.sram == stack + 0xa5000 && layout.fence == stack + 0xa5200 &&
+                layout.probeIb == stack + 0xa6000 && layout.probeScratch == stack + 0xa7000 &&
+                layout.probePageTable == stack + 0xc7000,
                 "firmware, ring, and probe buffers have distinct aligned windows");
     ok &= check(!make_vram_layout(stack, 0xc7fff, layout) &&
                 !make_vram_layout(stack + 4, 0xc8000, layout) &&

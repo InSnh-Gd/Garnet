@@ -59,8 +59,8 @@ static bool test_decode_frame() {
     uint32_t *avc = input.descriptor + 428 / 4;
     avc[4] = 1;
     avc[5] = 1u << 16;
-    avc[464 / 4] = 1;
-    avc[468 / 4] = 0xffffff00u;
+    avc[468 / 4] = 1;
+    avc[472 / 4] = 0xffffff00u;
 
     const IbMappings mappings {
         [](void *opaque, uint64_t address, uint32_t bytes, uint32_t *dest) {
@@ -112,6 +112,12 @@ static bool test_decode_frame() {
                     sealed[8] == 0x2800 && sealed[28] == 0x2f00 &&
                     sealed[(0x800 + 300) / 4] == referenceVa && sealed[0xf00 / 4] == 0x01020304u,
                     "decode snapshots the indexed message and scaling table in the private arena");
+    decode[21] = 2;
+    decode[28] = 2;
+    ok &= check(stage() == 39 && usage.engines == (1u << 3),
+                "decode accepts tiled ADDR3 4KB_2D DPB and destination surfaces");
+    decode[21] = 1;
+    decode[28] = 0;
     input.readReference = false;
     ok &= check(!stage() && !usage.engines && !usage.codecs, "decode rejects a reference without read access to both planes");
     input.readReference = true;
@@ -121,9 +127,9 @@ static bool test_decode_frame() {
     decode[9] = 0x2fff;
     ok &= check(!stage() && !usage.engines, "decode rejects a mapped AVC context too small for the coded extent and DPB");
     decode[9] = 0x3000;
-    avc[464 / 4] = 2;
+    avc[468 / 4] = 2;
     ok &= check(!stage() && !usage.engines, "decode rejects AVC and DPB reference counts that disagree");
-    avc[464 / 4] = 1;
+    avc[468 / 4] = 1;
     input.descriptor[11] = 264;
     ok &= check(!stage() && !usage.engines, "decode rejects an overlapping indexed payload");
 
@@ -572,13 +578,11 @@ int main() {
     mesaMessage[7] = 40;
     const IbRange decodeRange {0x10000, 156};
     uint32_t sealed[1024] {};
-    ok &= check(!stage_video_ibs(&decodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, decodeMappings, usage) &&
-                !usage.engines && !sealed[960], "user codec engines stay gated while frame validation is incomplete");
-    ok &= check(stage_video_ibs(&decodeRange, 1, sealed, 1024, 0x2000, 1u << 3, decodeMappings, usage) == 39 &&
+    ok &= check(stage_video_ibs(&decodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, decodeMappings, usage) == 39 &&
                 usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC && sealed[8] == 0x2f00 &&
                 std::memcmp(sealed + 960, mesaMessage, sizeof(mesaMessage)) == 0 &&
                 !stage_video_ibs(&decodeRange, 1, sealed, 127, 0x2000, 1u << 3, decodeMappings, usage),
-                "staging keeps a 256-byte-aligned descriptor outside the submitted IB and rejects an overlapping arena");
+                "validated user decode staging seals descriptors outside the submitted IB and rejects overlapping arenas");
 
     uint32_t combined[48];
     std::memcpy(combined, commonFrames, 36);
@@ -613,7 +617,9 @@ int main() {
     const IbMappings encodeMappings {readEncode, nullptr, nullptr, contextMapped, encodeControl};
     const IbRange encodeRange {0x10000, sizeof(encodeControl)};
     ok &= check(stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage) == 17 &&
-                usage.engines == (1u << 2) && !usage.codecs, "encode control checks the firmware interface and session mapping");
+                usage.engines == (1u << 2) && !usage.codecs &&
+                !stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, encodeMappings, usage),
+                "encode control checks the firmware interface and stays gated for default user submission");
     encodeControl[8] += 256;
     ok &= check(!stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage),
                 "encode control rejects a short session mapping");
@@ -621,8 +627,9 @@ int main() {
     encodeControl[16] = 0x01000003;
     ok &= check(!stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage),
                 "encode control cannot launch an unvalidated frame");
-    ok &= check(!user_submit_mask(3, kValidatedUserEngines) && !user_submit_mask(0, 0xe) &&
-                user_submit_mask(2, 0xe) == 2,
-                "user submits require both complete engine validation and a live VCN instance");
+    ok &= check(!user_submit_mask(3, 1u << 1) && !user_submit_mask(3, 1u << 3) &&
+                !user_submit_mask(0, kValidatedUserEngines) &&
+                user_submit_mask(1, kValidatedUserEngines) == 1 && user_submit_mask(2, 0xe) == 2,
+                "user submits require common engine validation, a validated codec engine, and a live VCN instance");
     return (ok & test_decode_frame()) ? 0 : 1;
 }

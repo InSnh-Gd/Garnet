@@ -871,10 +871,12 @@ static const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t 
     return nullptr;
 }
 
+// RADV marks every device-local VRAM BO with PTE.DCC and disables write compression for non-image
+// allocations. VCN accesses those buffers linearly, so DCC is not a reason to refuse the mapping.
 static bool video_write_mapped(void *context, uint64_t address, uint32_t bytes) {
     const auto &session = *static_cast<const Session *>(context);
     const auto *map = video_mapping(session, address, bytes, RDNA4N_VM_PAGE_WRITEABLE);
-    return map && !session.bo[map->handle].hro && !session.bo[map->handle].dcc;
+    return map && !session.bo[map->handle].hro;
 }
 
 static bool video_read(const Session &session, uint64_t va, uint32_t bytes, uint32_t *copy, uint32_t flags) {
@@ -923,18 +925,35 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
         [](void *context, uint64_t va, uint32_t bytes) {
             const auto &owner = *static_cast<const Session *>(context);
             const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
-            return map && !owner.bo[map->handle].hro && !owner.bo[map->handle].dcc;
+            if (!map) {
+                const auto *ro = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE);
+                const auto *wo = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_WRITEABLE);
+                AMDGPU_LOG("vcn", "checkContext va %#llx bytes %#x rw 0 ro %d wo %d",
+                           (unsigned long long)va, bytes, ro != nullptr, wo != nullptr);
+                if (ro) AMDGPU_LOG("vcn", "checkContext ro flags %#x handle %u kind %u hro %d dcc %d",
+                                   ro->flags, ro->handle, (uint32_t)owner.bo[ro->handle].kind,
+                                   (int)owner.bo[ro->handle].hro, (int)owner.bo[ro->handle].dcc);
+            }
+            return map && !owner.bo[map->handle].hro;
         },
         &session,
         [](void *context, uint64_t va, uint32_t bytes) {
             const auto &owner = *static_cast<const Session *>(context);
             const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE);
-            return map && !owner.bo[map->handle].dcc;
+            return map != nullptr;
         },
     };
     vcn5::BatchUsage usage {};
     const auto words = vcn5::stage_video_ibs(ranges, ibCount, copy, arenaBytes / sizeof(*copy), ibVa,
                                             vcn5::kValidatedUserEngines, mappings, usage);
+    if (!words) {
+        uint64_t va0 = 0; uint32_t by0 = 0;
+        if (ibCount) cs_ib(input, 0, &va0, &by0);
+        uint32_t probe[6] = {};
+        const bool execRead = ibCount && by0 >= sizeof(probe) && video_read(session, va0, sizeof(probe), probe, kIbNeedFlags);
+        AMDGPU_LOG("vcn", "stage rejected: ibs %u va0 %#llx bytes %#x execRead %d words %#x %#x %#x %#x %#x %#x",
+                   ibCount, va0, by0, (int)execRead, probe[0], probe[1], probe[2], probe[3], probe[4], probe[5]);
+    }
     auto result = kIOReturnBadArgument;
     if (words) {
         if (!session.videoIbPa[0]) {

@@ -56,7 +56,8 @@ VkResult garnet_vt_destroy_surface_image(const struct garnet_video_device *devic
 }
 
 VkResult garnet_vt_import_surface_image(const struct garnet_video_device *device, struct garnet_vt_import_device *imports,
-                                       const struct garnet_vt_surface *surface, const VkVideoProfileInfoKHR *profile,
+                                       const struct garnet_vt_surface *surface, VkExtent2D codedExtent,
+                                       const VkVideoProfileInfoKHR *profile,
                                        VkCommandBuffer videoCommands, VkCommandBuffer transferCommands,
                                        bool toSurface, struct garnet_vt_surface_image *picture) {
     *picture = (struct garnet_vt_surface_image){0};
@@ -77,11 +78,13 @@ VkResult garnet_vt_import_surface_image(const struct garnet_video_device *device
     const VkImageLayout videoLayout = toSurface ? VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR : VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
     VkImageCreateInfo imageInfo = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
         .flags = VK_IMAGE_CREATE_ALIAS_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = layout->format,
-        .extent = {layout->width, layout->height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .extent = {codedExtent.width, codedExtent.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_LINEAR, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = toSurface ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED };
     VkImage image = VK_NULL_HANDLE;
-    VkResult result = create(device->device, &imageInfo, NULL, &image);
+    const bool direct = codedExtent.width == layout->width && codedExtent.height == layout->height;
+    VkResult result = direct ? create(device->device, &imageInfo, NULL, &image) : VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (result == VK_SUCCESS) {
         result = garnet_vt_prepare_frame(imports, surface, image, VK_NULL_HANDLE, VK_NULL_HANDLE, toSurface, &picture->frame);
         if (result != VK_SUCCESS) destroy(device->device, image, NULL);
@@ -119,7 +122,7 @@ VkResult garnet_vt_import_surface_image(const struct garnet_video_device *device
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = layout->format,
         .subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 } };
     picture->resource = (VkVideoPictureResourceInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
-        .codedExtent = {layout->width, layout->height} };
+        .codedExtent = codedExtent };
     result = createView(device->device, &viewInfo, NULL, &picture->resource.imageViewBinding);
     if (result == VK_SUCCESS) {
         const VkImageLayout sourceLayout = !toSurface && picture->backing ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : imageInfo.initialLayout;

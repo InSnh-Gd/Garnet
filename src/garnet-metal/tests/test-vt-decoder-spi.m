@@ -93,8 +93,44 @@ static OSStatus run_probe(void) {
     return status;
 }
 
+static bool hardware_property(void) {
+    const uint8_t sps[] = {0x67, 0x64, 0x00, 0x0d, 0xac, 0xd9, 0x41, 0x41, 0x9f, 0x9f, 0x01, 0x10,
+                           0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60};
+    const uint8_t pps[] = {0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0};
+    const uint8_t *sets[] = { sps, pps };
+    const size_t sizes[] = { sizeof(sps), sizeof(pps) };
+    CMVideoFormatDescriptionRef format = NULL;
+    VTDecompressionSessionRef session = NULL;
+    CFDictionaryRef supported = NULL;
+    CFTypeRef value = NULL;
+    const CFStringRef key = kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
+    const NSDictionary *spec = @{ (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
+    OSStatus status = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format);
+    if (!status) status = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec, NULL, NULL, &session);
+    if (!status) status = VTSessionCopySupportedPropertyDictionary(session, &supported);
+    if (!status) status = VTSessionCopyProperty(session, key, NULL, &value);
+    const CFDictionaryRef metadata = supported ? CFDictionaryGetValue(supported, key) : NULL;
+    const bool found = !status && value == kCFBooleanTrue && metadata &&
+        CFDictionaryGetValue(metadata, kVTPropertyReadWriteStatusKey) == kVTPropertyReadWriteStatus_ReadOnly &&
+        CFDictionaryGetValue(metadata, kVTPropertyTypeKey) == kVTPropertyType_Boolean;
+    if (!found) fprintf(stderr, "Hardware decoder property unavailable or invalid (%d)\n", (int)status);
+    if (value) CFRelease(value);
+    if (supported) CFRelease(supported);
+    if (session) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    if (format) CFRelease(format);
+    return found;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "hardware-property")) {
+            if (!hardware_property()) return 1;
+            puts("PASS hardware decoder property and metadata");
+            return 0;
+        }
         if (argc == 3 && !strcmp(argv[1], "garnet")) {
             if (setenv("GARNET_VT", "1", 1) || setenv("GARNET_NO_VT", "1", 1)) return 1;
             void *bridge = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
@@ -112,7 +148,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc != 2 || (strcmp(argv[1], "legacy") && strcmp(argv[1], "with-info"))) {
-            fprintf(stderr, "Usage: %s legacy|with-info|garnet <disabled-bridge-path>\n", argv[0]);
+            fprintf(stderr, "Usage: %s legacy|with-info|hardware-property|garnet <disabled-bridge-path>\n", argv[0]);
             return 2;
         }
         OSStatus status;

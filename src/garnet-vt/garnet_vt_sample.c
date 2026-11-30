@@ -79,11 +79,21 @@ VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ProtectedContentOriginalFormat))
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-    const uint8_t *nals[3];
-    size_t sizes[3], count = 0;
-    for (size_t index = 0; index < 3; ++index) {
-        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, index, &nals[index], &sizes[index], &count, NULL) || count != 3)
+    const uint8_t *nals[3] = {0};
+    size_t sizes[3] = {0}, count = 0;
+    if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, NULL) || count < 3)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    for (size_t index = 0; index < count; ++index) {
+        const uint8_t *nal = NULL;
+        size_t bytes = 0;
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, index, &nal, &bytes, NULL, NULL) || !nal || bytes < 2)
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        const unsigned type = (nal[0] >> 1) & 0x3f;
+        if (type == 39 || type == 40) continue;
+        if (type < 32 || type > 34 || nals[type - 32])
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        nals[type - 32] = nal;
+        sizes[type - 32] = bytes;
     }
     const VkResult result = garnet_vt_h265_parameters_init(parameters, nals, sizes);
     return result == VK_SUCCESS ? garnet_vt_h265_decode_session(device, parameters, session) : result;
@@ -105,13 +115,25 @@ static VkResult clear_video_sample(CMSampleBufferRef sample, CMFormatDescription
             return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     }
     CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
-    const size_t bytes = CMSampleBufferGetSampleSize(sample, 0);
-    if (!data || !bytes || bytes > UINT32_MAX || CMBlockBufferGetDataLength(data) != bytes)
+    const size_t bytes = garnet_vt_sample_length(sample);
+    if (!data || !bytes || bytes > UINT32_MAX || CMBlockBufferGetDataLength(data) < bytes)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     *formatOut = format;
     *dataOut = data;
     *bytesOut = bytes;
     return VK_SUCCESS;
+}
+
+/* External VT clients (ffmpeg's videotoolbox hwaccel) leave the sample size table empty and
+ * describe the bitstream only through the block buffer, so the block length is the fallback. */
+size_t garnet_vt_sample_length(CMSampleBufferRef sample) {
+    if (!sample) return 0;
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
+    if (!data) return 0;
+    const size_t available = CMBlockBufferGetDataLength(data);
+    size_t bytes = CMSampleBufferGetSampleSize(sample, 0);
+    if (!bytes || bytes > available) bytes = available;
+    return bytes;
 }
 
 VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream, size_t capacity,

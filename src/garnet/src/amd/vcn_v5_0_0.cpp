@@ -26,11 +26,18 @@ constexpr uint32_t kLmiOutstandingWrites = 0x1fu << 17;
 
 bool dpg_video_offset(uint32_t baseDword, uint32_t reg, uint32_t &offset) {
     constexpr uint32_t videoApertures[] = {0x1fc00, 0x48300};
-    constexpr uint32_t videoBytes = 0x2600;
+    constexpr uint32_t aonApertures[] = {0x1f800, 0x48000};
+    constexpr uint32_t videoBytes = 0x2600, aonBytes = 0x600, aonIpOffset = 0x30000;
     const uint32_t address = static_cast<uint32_t>((uint64_t{baseDword} + reg) * 4 & 0xfffffu);
     for (uint32_t aperture : videoApertures) {
         if (address >= aperture && address - aperture < videoBytes) {
             offset = (address - aperture) / 4;
+            return true;
+        }
+    }
+    for (uint32_t aperture : aonApertures) {
+        if (address >= aperture && address - aperture < aonBytes) {
+            offset = (address - aperture + aonIpOffset) / 4;
             return true;
         }
     }

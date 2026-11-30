@@ -109,7 +109,7 @@ static inline bool garnet_vt_direct_layout(const struct garnet_vt_layout *layout
     struct garnet_vt_plane planes[2];
     const uint32_t count = garnet_vt_planes(layout, planes);
     const uint64_t bytes = garnet_vt_import_size(layout->bytes, alignment);
-    if (!count || !bytes || bytes != layout->bytes || bytes > RDNA4N_IMPORT_MAX_BO) return false;
+    if (!count || !bytes || bytes < layout->bytes || bytes > RDNA4N_IMPORT_MAX_BO) return false;
     uint64_t previousEnd = 0;
     for (uint32_t index = 0; index < count; ++index) {
         if (((layout->pitch[index] | layout->offset[index]) & 255u) || layout->offset[index] != gpu[index].offset ||
@@ -142,7 +142,8 @@ static inline bool garnet_vt_transfer_rows(const struct garnet_vt_layout *layout
     }
     const uint64_t bytes = dataOffset + (rows - 1) * pitch + plane->rowBytes;
     const uint64_t importSize = garnet_vt_import_size(bytes, alignment);
-    if (!importSize || importSize > layout->bytes - importOffset) return false;
+    if (!importSize || importOffset >= garnet_vt_import_size(layout->bytes, alignment) ||
+        importSize > garnet_vt_import_size(layout->bytes, alignment) - importOffset) return false;
     *transfer = (struct garnet_vt_transfer){ .importOffset = importOffset,
         .importSize = importSize, .copy = {
             .bufferOffset = dataOffset, .bufferRowLength = pitch / plane->element,

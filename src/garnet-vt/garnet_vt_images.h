@@ -18,7 +18,8 @@ struct garnet_vt_dpb_image {
 };
 
 VkResult garnet_vt_import_surface_image(const struct garnet_video_device *device, struct garnet_vt_import_device *imports,
-                                       const struct garnet_vt_surface *surface, const VkVideoProfileInfoKHR *profile,
+                                       const struct garnet_vt_surface *surface, VkExtent2D codedExtent,
+                                       const VkVideoProfileInfoKHR *profile,
                                        VkCommandBuffer videoCommands, VkCommandBuffer transferCommands,
                                        bool toSurface, struct garnet_vt_surface_image *picture);
 VkResult garnet_vt_destroy_surface_image(const struct garnet_video_device *device, struct garnet_vt_import_device *imports,

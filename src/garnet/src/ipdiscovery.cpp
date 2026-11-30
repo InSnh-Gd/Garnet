@@ -220,7 +220,7 @@ bool IpDiscovery::readVcn5(VcnInfo &out) const {
 	for (uint16_t index = 0; index < numIps; ++index) {
 		if (!ipAt(index, ip)) return false;
 		if (ip.hwId != HwVcn) continue;
-		if (ip.instance >= VcnInfo::MaxInstances || ip.numBases < 5 ||
+		if (ip.instance >= VcnInfo::MaxInstances || ip.numBases < 2 ||
 		    ip.major != 5 || ip.minor != 0 || (ip.revision & 0x3f) != 0)
 			return false;
 		const uint8_t bit = 1u << ip.instance;

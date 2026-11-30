@@ -555,8 +555,10 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
             out->vcn_ip_version = (uint32_t{instance.ip.major} << 16) |
                                   (uint32_t{instance.ip.minor} << 8) | instance.ip.revision;
             out->vcn_codec_disable_mask |= instance.codecDisableMask;
-            if (!(instance.directionDisableMask & 0x40)) out->vcn_flags |= RDNA4N_VIDEO_DECODE;
-            if (!(instance.directionDisableMask & 0x80)) out->vcn_flags |= RDNA4N_VIDEO_ENCODE;
+            if ((vcn5::kValidatedUserEngines & (1u << 3)) && !(instance.directionDisableMask & 0x40))
+                out->vcn_flags |= RDNA4N_VIDEO_DECODE;
+            if ((vcn5::kValidatedUserEngines & (1u << 2)) && !(instance.directionDisableMask & 0x80))
+                out->vcn_flags |= RDNA4N_VIDEO_ENCODE;
             ++out->vcn_num_instances;
         }
     }

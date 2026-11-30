@@ -42,13 +42,14 @@ typedef OSStatus (*VTVideoDecoderFunction_CreateInstance)(FourCharCode, CFAlloca
 typedef OSStatus (*VTVideoDecoderFunction_StartSession)(VTVideoDecoderRef, VTVideoDecoderSession, CMVideoFormatDescriptionRef);
 typedef OSStatus (*VTVideoDecoderFunction_DecodeFrame)(VTVideoDecoderRef, VTVideoDecoderFrame, CMSampleBufferRef,
                                                      VTDecodeFrameFlags, VTDecodeInfoFlags *);
+typedef OSStatus (*VTVideoDecoderFunction_CopySupportedPropertyDictionary)(VTVideoDecoderRef, CFDictionaryRef *);
 typedef OSStatus (*VTVideoDecoderFunction_TBD)();
 
 typedef struct {
     CMBaseClassVersion version;
     VTVideoDecoderFunction_StartSession startSession;
     VTVideoDecoderFunction_DecodeFrame decodeFrame;
-    VTVideoDecoderFunction_TBD copySupportedPropertyDictionary;
+    VTVideoDecoderFunction_CopySupportedPropertyDictionary copySupportedPropertyDictionary;
     VTVideoDecoderFunction_TBD setProperties;
     VTVideoDecoderFunction_TBD copySerializableProperties;
     VTVideoDecoderFunction_TBD canAcceptFormatDescription;

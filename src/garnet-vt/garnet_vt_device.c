@@ -8,7 +8,9 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -45,6 +47,61 @@ bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity) {
 }
 
 #ifdef __APPLE__
+static pthread_mutex_t denylist_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    struct stat file;
+    char identifier[512];
+    char process[PATH_MAX];
+    bool allowed;
+} denylist_snapshot;
+
+static bool same_denylist(const struct stat *left, const struct stat *right) {
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino &&
+           left->st_size == right->st_size && left->st_uid == right->st_uid && left->st_mode == right->st_mode &&
+           left->st_ctimespec.tv_sec == right->st_ctimespec.tv_sec && left->st_ctimespec.tv_nsec == right->st_ctimespec.tv_nsec &&
+           left->st_mtimespec.tv_sec == right->st_mtimespec.tv_sec && left->st_mtimespec.tv_nsec == right->st_mtimespec.tv_nsec;
+}
+
+static bool denylist_allows(int cls, const char *identifier, const char *process) {
+    if (rdna4g_denylist_builtin_match(identifier, process)) return false;
+    const int descriptor = open(RDNA4G_DENYLIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (descriptor < 0) {
+        const int error = errno;
+        if (error == EPERM || error == EACCES) {
+            struct stat current;
+            pthread_mutex_lock(&denylist_lock);
+            const bool allowed = denylist_snapshot.allowed && !strcmp(denylist_snapshot.identifier, identifier) &&
+                                 !strcmp(denylist_snapshot.process, process) && !lstat(RDNA4G_DENYLIST_PATH, &current) &&
+                                 same_denylist(&denylist_snapshot.file, &current);
+            pthread_mutex_unlock(&denylist_lock);
+            return allowed;
+        }
+        if (error != ENOENT && error != ENOTDIR) return false;
+        int legacyError = 0;
+        return rdna4g_denylist_eval(cls, RDNA4G_LEGACY_DENYLIST_PATH, identifier, process, &legacyError) == RDNA4G_DENY_NONE &&
+               (!legacyError || legacyError == ENOENT || legacyError == ENOTDIR);
+    }
+    FILE *stream = fdopen(descriptor, "r");
+    if (!stream) {
+        close(descriptor);
+        return false;
+    }
+    struct stat before, after, current;
+    const bool allowed = !fstat(descriptor, &before) && S_ISREG(before.st_mode) && before.st_uid == 0 &&
+                         !(before.st_mode & (S_IWGRP | S_IWOTH)) &&
+                         rdna4g_denylist_check_stream(stream, identifier, process) == RDNA4G_DENY_NONE &&
+                         !ferror(stream) && !fstat(descriptor, &after) && same_denylist(&before, &after) &&
+                         !lstat(RDNA4G_DENYLIST_PATH, &current) && same_denylist(&after, &current);
+    fclose(stream);
+    pthread_mutex_lock(&denylist_lock);
+    denylist_snapshot.allowed = allowed &&
+        strlcpy(denylist_snapshot.identifier, identifier, sizeof(denylist_snapshot.identifier)) < sizeof(denylist_snapshot.identifier) &&
+        strlcpy(denylist_snapshot.process, process, sizeof(denylist_snapshot.process)) < sizeof(denylist_snapshot.process);
+    if (denylist_snapshot.allowed) denylist_snapshot.file = after;
+    pthread_mutex_unlock(&denylist_lock);
+    return allowed;
+}
+
 bool garnet_vt_video_allowed(void) {
     const char *process = getprogname();
     const int cls = rdna4g_class(process && !strcmp(process, "WindowServer"), 0);
@@ -59,10 +116,7 @@ bool garnet_vt_video_allowed(void) {
     CFBundleRef main = CFBundleGetMainBundle();
     CFStringRef bundleID = main ? CFBundleGetIdentifier(main) : NULL;
     if (bundleID && !CFStringGetCString(bundleID, identifier, sizeof(identifier), kCFStringEncodingUTF8)) return false;
-    int error = 0;
-    return rdna4g_denylist_eval_with_fallback(cls, RDNA4G_DENYLIST_PATH, RDNA4G_LEGACY_DENYLIST_PATH,
-                                          identifier, process, &error, NULL) == RDNA4G_DENY_NONE &&
-           (!error || error == ENOENT || error == ENOTDIR);
+    return denylist_allows(cls, identifier, process);
 }
 
 static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *device) {

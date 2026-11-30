@@ -20,6 +20,7 @@ VkResult garnet_vt_create_h26x_encode_format(const struct garnet_video_device *d
 VkResult garnet_vt_create_av1_encode_format(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                             VkExtent2D extent, uint32_t depth, uint8_t level, CMVideoFormatDescriptionRef *format);
 
+size_t garnet_vt_sample_length(CMSampleBufferRef sample);
 VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream, size_t capacity,
                                     uint32_t *sliceOffsets, uint32_t maxSlices, size_t *bytesWritten,
                                     uint32_t *sliceCount);
