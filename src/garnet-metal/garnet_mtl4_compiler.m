@@ -112,6 +112,18 @@ static BOOL rdna4_mtl4_has_static_links(MTL4StaticLinkingDescriptor * _Nullable 
 }
 
 API_AVAILABLE(macos(26.0))
+static BOOL rdna4_mtl4_pipeline_options(MTL4PipelineOptions * _Nullable options, NSUInteger *legacyOptionsOut) {
+    if (legacyOptionsOut) *legacyOptionsOut = 0;
+    if (!options) return YES;
+    if (options.shaderValidation == MTLShaderValidationEnabled) return NO;
+    NSUInteger legacy = 0;
+    if (options.shaderReflection & MTL4ShaderReflectionBindingInfo) legacy |= MTLPipelineOptionBindingInfo;
+    if (options.shaderReflection & MTL4ShaderReflectionBufferTypeInfo) legacy |= MTLPipelineOptionBufferTypeInfo;
+    if (legacyOptionsOut) *legacyOptionsOut = legacy;
+    return YES;
+}
+
+API_AVAILABLE(macos(26.0))
 static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *source,
                                        MTLRenderPipelineColorAttachmentDescriptorArray *destination) {
     for (NSUInteger index = 0; index < 8; ++index) {
@@ -161,9 +173,10 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    if (link || options.lookupArchives.count || descriptor.options || descriptor.supportBinaryLinking ||
-        rdna4_mtl4_has_static_links(descriptor.staticLinkingDescriptor))
-        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking, archive lookup and pipeline options are unavailable");
+    NSUInteger legacyOpts = 0;
+    if (link || options.lookupArchives.count || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts) ||
+        descriptor.supportBinaryLinking || rdna4_mtl4_has_static_links(descriptor.staticLinkingDescriptor))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking, archive lookup and shader validation are unavailable");
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.computeFunctionDescriptor, _device, error);
     if (!function) return nil;
     MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
@@ -173,7 +186,7 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
     legacy.requiredThreadsPerThreadgroup = descriptor.requiredThreadsPerThreadgroup;
     legacy.supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
-    return [_device newComputePipelineStateWithDescriptor:legacy options:0 reflection:NULL error:error];
+    return [_device newComputePipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error];
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
@@ -183,8 +196,9 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
     dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    if (link || options.lookupArchives.count || descriptor.options)
-        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking, archive lookup and pipeline options are unavailable");
+    NSUInteger legacyOpts = 0;
+    if (link || options.lookupArchives.count || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking, archive lookup and shader validation are unavailable");
     if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         MTL4RenderPipelineDescriptor *render = (MTL4RenderPipelineDescriptor *)descriptor;
         if (render.supportVertexBinaryLinking || render.supportFragmentBinaryLinking || render.colorAttachmentMappingState ||
@@ -199,15 +213,17 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
         }
         if (render.label) legacy.label = render.label;
         legacy.vertexDescriptor = render.vertexDescriptor;
-        legacy.rasterSampleCount = render.rasterSampleCount;
+        legacy.rasterSampleCount = render.rasterSampleCount ?: 1;
         legacy.alphaToCoverageEnabled = render.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
         legacy.alphaToOneEnabled = render.alphaToOneState == MTL4AlphaToOneStateEnabled;
         legacy.rasterizationEnabled = render.rasterizationEnabled;
-        legacy.maxVertexAmplificationCount = render.maxVertexAmplificationCount;
+        legacy.maxVertexAmplificationCount = render.maxVertexAmplificationCount ?: 1;
         legacy.inputPrimitiveTopology = render.inputPrimitiveTopology;
         legacy.supportIndirectCommandBuffers = render.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
         rdna4_mtl4_color_attachments(render.colorAttachments, legacy.colorAttachments);
-        return [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+        return legacyOpts
+            ? [_device newRenderPipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error]
+            : [_device newRenderPipelineStateWithDescriptor:legacy error:error];
     }
     if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         MTL4MeshRenderPipelineDescriptor *mesh = (MTL4MeshRenderPipelineDescriptor *)descriptor;
@@ -235,14 +251,14 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
         legacy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = mesh.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
         legacy.payloadMemoryLength = mesh.payloadMemoryLength;
         legacy.maxTotalThreadgroupsPerMeshGrid = mesh.maxTotalThreadgroupsPerMeshGrid;
-        legacy.rasterSampleCount = mesh.rasterSampleCount;
+        legacy.rasterSampleCount = mesh.rasterSampleCount ?: 1;
         legacy.alphaToCoverageEnabled = mesh.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
         legacy.alphaToOneEnabled = mesh.alphaToOneState == MTL4AlphaToOneStateEnabled;
         legacy.rasterizationEnabled = mesh.rasterizationEnabled;
-        legacy.maxVertexAmplificationCount = mesh.maxVertexAmplificationCount;
+        legacy.maxVertexAmplificationCount = mesh.maxVertexAmplificationCount ?: 1;
         legacy.supportIndirectCommandBuffers = mesh.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
         rdna4_mtl4_color_attachments(mesh.colorAttachments, legacy.colorAttachments);
-        return [_device newRenderPipelineStateWithMeshDescriptor:legacy options:0 reflection:NULL error:error];
+        return [_device newRenderPipelineStateWithMeshDescriptor:legacy options:legacyOpts reflection:NULL error:error];
     }
     return rdna4_mtl4_compile_error(error, @"Metal 4 tile pipelines are unavailable");
 }

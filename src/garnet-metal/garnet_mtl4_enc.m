@@ -236,13 +236,22 @@ API_AVAILABLE(macos(26.0))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 compacted-size range"];
     [encoder writeCompactedAccelerationStructureSize:acceleration toBuffer:(id<MTLBuffer>)buffer offset:offset sizeDataType:MTLDataTypeULong];
 }
-- (id)forwardingTargetForSelector:(SEL)selector {
-    [self rdna4CheckEncoding];
+static BOOL rdna4_mtl4_compute_is_blit_sel(SEL selector) {
     const char *name = sel_getName(selector);
-    if (!strncmp(name, "copyFrom", 8) || !strncmp(name, "optimizeContentsFor", 19) ||
+    return !strncmp(name, "copyFrom", 8) || !strncmp(name, "optimizeContentsFor", 19) ||
         selector == @selector(fillBuffer:range:value:) || selector == @selector(generateMipmapsForTexture:) ||
         selector == @selector(resetCommandsInBuffer:withRange:) || selector == @selector(optimizeIndirectCommandBuffer:withRange:) ||
-        selector == @selector(copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:)) {
+        selector == @selector(copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:);
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    if ([super respondsToSelector:selector]) return YES;
+    if (selector == @selector(setComputePipelineState:) || selector == @selector(setThreadgroupMemoryLength:atIndex:))
+        return [_legacy respondsToSelector:selector];
+    return rdna4_mtl4_compute_is_blit_sel(selector) && [RDNA4BlitEncoder instancesRespondToSelector:selector];
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    [self rdna4CheckEncoding];
+    if (rdna4_mtl4_compute_is_blit_sel(selector)) {
         if (!_blit) _blit = (id<MTLBlitCommandEncoder>)[[RDNA4BlitEncoder alloc] initWithCommandBuffer:_recording blit:0];
         if ([_blit respondsToSelector:selector]) return _blit;
     }
@@ -291,6 +300,15 @@ static const MTLRenderStages rdna4_mtl4_render_stages[] API_AVAILABLE(macos(26.0
         const SEL stride = stage == 0 ? @selector(setVertexBuffer:offset:attributeStride:atIndex:) : NULL;
         rdna4_mtl4_bind(_legacy, _recording.device, _tables[stage], &_bound[stage], buffer[stage], stride, texture[stage], sampler[stage]);
     }
+}
+- (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
+    [self rdna4CheckEncoding];
+    if (mapping) [NSException raise:NSInvalidArgumentException format:@"Metal 4 color attachment remapping is unavailable"];
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    if ([super respondsToSelector:selector]) return YES;
+    struct objc_method_description description = protocol_getMethodDescription(@protocol(MTL4RenderCommandEncoder), selector, YES, YES);
+    return description.name && [_legacy respondsToSelector:selector];
 }
 - (nullable NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
     NSMethodSignature *signature = [super methodSignatureForSelector:selector];

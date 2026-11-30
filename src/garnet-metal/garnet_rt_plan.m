@@ -122,8 +122,27 @@ static MTLAccelerationStructureDescriptor *rdna4_mtl4_instance_descriptor(
         }
     } else {
         MTL4IndirectInstanceAccelerationStructureDescriptor *source = (MTL4IndirectInstanceAccelerationStructureDescriptor *)input;
-        if (source.instanceDescriptorType != output.instanceDescriptorType ||
-            source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor) return nil;
+        if (source.instanceTransformationMatrixLayout != MTLMatrixLayoutColumnMajor) return nil;
+        if (source.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion) {
+            if (!rdna4_rt_motion_enabled() || source.maxMotionTransformCount > UINT32_MAX ||
+                source.instanceDescriptorStride > UINT32_MAX)
+                return nil;
+            NSUInteger stride;
+            switch (source.motionTransformType) {
+            case MTLTransformTypePackedFloat4x3: stride = RDNA4RT_TRANSFORM_SIZE; break;
+            case MTLTransformTypeComponent: stride = RDNA4RT_MTL_COMPONENT_TRANSFORM_SIZE; break;
+            default: return nil;
+            }
+            if (source.motionTransformStride && source.motionTransformStride != stride) return nil;
+            output.instanceDescriptorType = source.instanceDescriptorType;
+            output.maxMotionTransformCount = source.maxMotionTransformCount;
+            output.motionTransformType = source.motionTransformType;
+            output.motionTransformStride = source.motionTransformStride;
+            RDNA4_MTL4_AS_RANGE(source, output, motionTransformBuffer);
+            RDNA4_MTL4_AS_RANGE(source, output, motionTransformCountBuffer);
+        } else if (source.instanceDescriptorType != output.instanceDescriptorType) {
+            return nil;
+        }
         RDNA4_MTL4_AS_RANGE(source, output, instanceDescriptorBuffer);
         RDNA4_MTL4_AS_RANGE(source, output, instanceCountBuffer);
         output.instanceDescriptorStride = source.instanceDescriptorStride;
@@ -1845,8 +1864,8 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         SEL dtSel = sel_registerName("instanceDescriptorType");
         if ([desc respondsToSelector:dtSel])
             descType = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, dtSel);
-        id rawMotionBuf = nil;
-        NSUInteger motionCount = 0, motionOff = 0;
+        id rawMotionBuf = nil, rawMotionCountBuf = nil;
+        NSUInteger motionCount = 0, motionOff = 0, motionCountOff = 0;
         rdna4rt_xform_type_t xformType = RDNA4RT_XFORM_PACKED_FLOAT4X3;
         SEL mbSel = sel_registerName("motionTransformBuffer");
         if ([desc respondsToSelector:mbSel])
@@ -1854,14 +1873,23 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         SEL moSel = sel_registerName("motionTransformBufferOffset");
         if ([desc respondsToSelector:moSel])
             motionOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, moSel);
+        SEL mcbSel = sel_registerName("motionTransformCountBuffer");
+        if ([desc respondsToSelector:mcbSel])
+            rawMotionCountBuf = ((id (*)(id, SEL))objc_msgSend)(desc, mcbSel);
+        SEL mcoSel = sel_registerName("motionTransformCountBufferOffset");
+        if ([desc respondsToSelector:mcoSel])
+            motionCountOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, mcoSel);
+        SEL mmcSel = sel_registerName("maxMotionTransformCount");
         SEL mcSel = sel_registerName("motionTransformCount");
-        if ([desc respondsToSelector:mcSel])
+        if ([desc respondsToSelector:mmcSel])
+            motionCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, mmcSel);
+        else if ([desc respondsToSelector:mcSel])
             motionCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, mcSel);
         SEL mtSel = sel_registerName("motionTransformType");
         if ([desc respondsToSelector:mtSel])
             xformType = (rdna4rt_xform_type_t)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, mtSel);
 
-        RDNA4Buffer *instBuf = nil, *countBuf = nil, *motionBuf = nil;
+        RDNA4Buffer *instBuf = nil, *countBuf = nil, *motionBuf = nil, *motionCountBuf = nil;
         NSString *bwhy = nil;
         if (!rdna4_rt_check_buffer(rawInstBuf, dev, NO, &instBuf, &bwhy)) {
             if (err) *err = rdna4_err(145, bwhy ?: @"invalid indirect TLAS instanceDescriptorBuffer");
@@ -1873,6 +1901,15 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         }
         if (!rdna4_rt_check_buffer(rawMotionBuf, dev, NO, &motionBuf, &bwhy)) {
             if (err) *err = rdna4_err(145, bwhy ?: @"invalid indirect TLAS motionTransformBuffer");
+            return NO;
+        }
+        if (!rdna4_rt_check_buffer(rawMotionCountBuf, dev, NO, &motionCountBuf, &bwhy)) {
+            if (err) *err = rdna4_err(145, bwhy ?: @"invalid indirect TLAS motionTransformCountBuffer");
+            return NO;
+        }
+        if (motionCountBuf && ((motionCountOff % 4u) != 0u || motionCountOff > [motionCountBuf length] ||
+            [motionCountBuf length] - motionCountOff < sizeof(uint32_t))) {
+            if (err) *err = rdna4_err(145, @"indirect TLAS motionTransformCountBuffer out of bounds or misaligned");
             return NO;
         }
 
