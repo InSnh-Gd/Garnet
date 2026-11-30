@@ -56,9 +56,16 @@ constexpr uint32_t user_submit_mask(uint32_t probedInstances, uint32_t validated
     constexpr uint32_t codecEngines = (1u << 2) | (1u << 3);
     return (validatedEngines & commonEngine) && (validatedEngines & codecEngines) ? probedInstances : 0;
 }
+constexpr size_t kVp9TableBytes = 2560;
+constexpr size_t kVp9TableWords = kVp9TableBytes / sizeof(uint32_t);
+struct Vp9ProbStaging {
+    uint32_t *words;
+    uint64_t va;
+    bool used;
+};
 size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words, size_t capacity,
                        uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage,
-                       size_t *tailWordOut = nullptr);
+                       size_t *tailWordOut = nullptr, Vp9ProbStaging *vp9Prob = nullptr);
 constexpr size_t kProbeIbDwords = 64;
 constexpr size_t kProbeMessageDwords = 14;
 bool stage_decode_session(uint32_t *ib, size_t count, uint32_t (&message)[kProbeMessageDwords], uint64_t sealedAddress,

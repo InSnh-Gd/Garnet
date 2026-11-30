@@ -188,11 +188,27 @@ static bool test_decode_frame() {
     avc[108 / 4] = 512;
     avc[112 / 4] = 128;
     input.scaling[0] = 0xaabbccdd;
-    auto stageVp9 = [&] { return stage_video_ibs(&range, 1, sealed, 2048, 0x2000, 1u << 3, mappings, usage); };
+    uint32_t vp9ProbWords[kVp9TableWords] {};
+    constexpr uint64_t vp9ProbVa = 0xf000;
+    Vp9ProbStaging vp9Prob {vp9ProbWords, vp9ProbVa, false};
+    auto stageVp9 = [&] { return stage_video_ibs(&range, 1, sealed, 2048, 0x2000, 1u << 3, mappings, usage, nullptr, &vp9Prob); };
+    ok &= check(!stage_video_ibs(&range, 1, sealed, 2048, 0x2000, 1u << 3, mappings, usage) && !usage.engines,
+                "VP9 decode refuses staging without a writable probability table page");
     const auto vp9Staged = stageVp9();
-    ok &= check(vp9Staged == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_VP9 && sealed[24] == 0x3300 &&
-                    sealed[0x1300 / 4] == 0xaabbccdd,
-                    "VP9 decode snapshots the probability table in the private arena");
+    ok &= check(vp9Staged == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_VP9 &&
+                    vp9Prob.used && sealed[8] == 0x3d00 && sealed[24] == vp9ProbVa &&
+                    vp9ProbWords[0] == 0xaabbccdd,
+                "VP9 decode keeps the message in the RO arena and stages PROB_TBL_BUFFER in the writable page");
+    const IbRange twoVp9[2] {range, range};
+    ok &= check(!stage_video_ibs(twoVp9, 2, sealed, 2048, 0x2000, 1u << 3, mappings, usage, nullptr, &vp9Prob) &&
+                    !usage.engines && !vp9Prob.used,
+                "VP9 decode rejects two VP9 frames in one batch that would alias the single writable prob page");
+    avc[0] |= 0x80u;
+    reinterpret_cast<uint8_t *>(input.scaling)[2304 + 42] = 2;
+    ok &= check(!stageVp9() && !usage.engines && !vp9Prob.used,
+                "VP9 decode rejects an invalid segmentation abs_delta in PROB_TBL_BUFFER");
+    reinterpret_cast<uint8_t *>(input.scaling)[2304 + 42] = 0;
+    avc[0] &= ~0x80u;
     avc[108 / 4] = 4096;
     ok &= check(!stageVp9() && !usage.engines, "VP9 rejects a compressed header beyond the bitstream range");
     avc[108 / 4] = 512;

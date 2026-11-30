@@ -389,7 +389,7 @@ static bool validate_tier2_dpb(const uint32_t *dpb, const uint32_t *decode, uint
 
 static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *message, uint32_t messageBytes,
                                size_t descriptorBytes, uint64_t sealedAddress, const IbMappings &mappings,
-                               uint32_t &codecs) {
+                               uint32_t &codecs, Vp9ProbStaging *vp9Prob) {
     const uint32_t frameFlags = frame[6];
     const bool tier3 = frameFlags == kDecodeAv1Tier3Frame;
     const bool probability = tier3 || frameFlags == kDecodeProbabilityFrame;
@@ -412,9 +412,10 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
         return false;
     const bool av1 = tier3 || messageBytes == kAv1MessageBytes, vp9 = messageBytes == kVp9MessageBytes;
     const bool hevc = messageBytes == kHevcMessageBytes;
+    if (vp9 && (!vp9Prob || !vp9Prob->words || (vp9Prob->va & 255u) || vp9Prob->used)) return false;
     const uint32_t tableOffset = (messageBytes + 255u) & ~255u;
-    const uint32_t tableBytes = av1 ? kAv1TableBytes : vp9 ? 2560 : hevc ? 992 : 224;
-    if (tableOffset + tableBytes > descriptorBytes) return false;
+    const uint32_t tableBytes = av1 ? kAv1TableBytes : vp9 ? static_cast<uint32_t>(kVp9TableBytes) : hevc ? 992 : 224;
+    if ((vp9 ? messageBytes : tableOffset + tableBytes) > descriptorBytes) return false;
     if (!mappings.readMessage(mappings.context, messageVa, messageBytes, message) ||
         message[0] != 40 || message[1] != messageBytes || message[2] != (tier3 ? 2u : 3u) ||
         message[3] != 1 || !message[4] || message[5]) {
@@ -559,7 +560,9 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
             uint64_t{yPitch} * dbHeight * sampleBytes > chromaOffset) return false;
     }
     const auto checkTarget = retainsTarget ? mappings.readWrite : mappings.write;
-    uint32_t *table = message + tableOffset / sizeof(uint32_t);
+    /* VCN 5.0 VP9 firmware writes compressed-header prob deltas into PROB_TBL_BUFFER[0..2303]
+     * during decode, so stage VP9's table in the kernel-owned writable page instead of the RO arena. */
+    uint32_t *table = vp9 ? vp9Prob->words : message + tableOffset / sizeof(uint32_t);
     if (yPitch < targetWidth || yPitch > 65536 || uvPitch < (targetWidth + 1) / 2 || uvPitch > 32768 ||
         (tier3 && (yPitch % 16 || uvPitch % (16 / sampleBytes) || ((address(11) | chromaOffset) & 255u))) ||
         chromaOffset < uint64_t{yPitch} * yRows * sampleBytes || chromaOffset > decode[6] ||
@@ -586,9 +589,10 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
                                     probability, hevc, mappings)) return false;
     frame[7] = static_cast<uint32_t>(sealedAddress >> 32);
     frame[8] = static_cast<uint32_t>(sealedAddress);
-    const uint64_t tableAddress = sealedAddress + tableOffset;
+    const uint64_t tableAddress = vp9 ? vp9Prob->va : sealedAddress + tableOffset;
     frame[tableAddressWord] = static_cast<uint32_t>(tableAddress >> 32);
     frame[tableAddressWord + 1] = static_cast<uint32_t>(tableAddress);
+    if (vp9) vp9Prob->used = true;
     codecs |= decode_codec_bit(decode[0]);
     return true;
 }
@@ -601,11 +605,13 @@ bool supports_batch(BatchUsage usage, uint32_t directionDisableMask, uint32_t co
 
 size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words, size_t capacity,
                        uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage,
-                       size_t *tailWordOut) {
+                       size_t *tailWordOut, Vp9ProbStaging *vp9Prob) {
     constexpr size_t descriptorAlignWords = 256 / sizeof(uint32_t);
     size_t used = 0;
     usage = {};
     if (tailWordOut) *tailWordOut = capacity;
+    if (vp9Prob) vp9Prob->used = false;
+    Vp9ProbStaging stagedVp9 = vp9Prob ? *vp9Prob : Vp9ProbStaging {};
     BatchUsage staged {};
     for (size_t index = 0; index < rangeCount; ++index) {
         const auto &range = ranges[index];
@@ -646,14 +652,17 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
                 if (!mappings.read || (messageVa & 255u) ||
                     !mappings.readMessage(mappings.context, messageVa, sizeof(header), header)) return 0;
                 const bool av1 = header[1] == kAv1MessageBytes || header[1] == kAv1Tier3MessageBytes;
+                const bool vp9 = frame[6] == kDecodeProbabilityFrame && header[1] == kVp9MessageBytes;
                 const size_t messageWords = av1 ?
                     (((header[1] + 255u) & ~255u) + kAv1TableBytes) / sizeof(uint32_t) :
+                    vp9 ? ((header[1] + 255u) & ~255u) / sizeof(uint32_t) :
                     (frame[6] == kDecodeProbabilityFrame ? 16 : 8) * descriptorAlignWords;
                 if (capacity - used - count < messageWords) return 0;
                 capacity = (capacity - messageWords) & ~(descriptorAlignWords - 1);
                 if (capacity < used + count ||
                     !stage_decode_frame(frame, frameWords, words + capacity, header[1], messageWords * sizeof(uint32_t),
-                                        sealedVa + capacity * sizeof(uint32_t), mappings, staged.codecs)) {
+                                        sealedVa + capacity * sizeof(uint32_t), mappings, staged.codecs,
+                                        vp9Prob ? &stagedVp9 : nullptr)) {
                     VCN_STAGE_LOG("decode frame flags %#x msg %u words %zu rejected", frame[6], header[1], frameWords);
                     return 0;
                 }
@@ -676,6 +685,7 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
         used += count;
     }
     usage = staged;
+    if (vp9Prob) vp9Prob->used = stagedVp9.used;
     if (tailWordOut) *tailWordOut = capacity;
     return used;
 }

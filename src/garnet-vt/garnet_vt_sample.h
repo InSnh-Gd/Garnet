@@ -30,6 +30,7 @@ VkResult garnet_vt_record_h264_sample(const struct garnet_video_device *device, 
                                          uint32_t *offsets, uint32_t maxSlices, const VkVideoPictureResourceInfoKHR *destination,
                                          const VkVideoPictureResourceInfoKHR *slots, const struct garnet_vt_h264_dpb *state,
                                          struct garnet_vt_h264_dpb *pending);
+VkResult garnet_vt_copy_vp9_sample(CMSampleBufferRef sample, uint8_t *destination, size_t capacity, size_t *bytesOut);
 VkResult garnet_vt_record_vp9_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                      VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
                                      CMSampleBufferRef sample, const VkVideoPictureResourceInfoKHR *output,

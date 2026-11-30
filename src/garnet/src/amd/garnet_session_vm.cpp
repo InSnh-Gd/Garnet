@@ -415,10 +415,11 @@ void n1c_close(const N1cRef &ref, const char *how) {
     if (!leak && !own_wait(s)) leak = true;            // a timeout here latched the hang (switch ON: or left this slot's work unproven)
     if (vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s)) != kIOReturnSuccess) leak = true;
     if (s->videoIbScratch != nullptr) {
-        IOFree(s->videoIbScratch, kVideoIbPages * kPage);
+        IOFree(s->videoIbScratch, kVideoArenaPages * kPage);
         s->videoIbScratch = nullptr;
         s->videoIbPrevUsedWords = 0;
         s->videoIbPrevTailWord = 0;
+        s->videoProbDirty = false;
     }
     const bool ownIdle = !leak;
     uint32_t nBos = 0, nHost = 0; uint64_t vramB = 0, gttB = 0, hostB = 0;

@@ -94,6 +94,8 @@ using rdna4native::g2::kMaxSessions;
 constexpr uint32_t kArenaBlocks = (uint32_t)(kPtCap / 16384ull);   // 2048 blocks of 16 KiB (the pool's minimum allocation): one session's page-table cap
 constexpr uint32_t kArenaBlockBytes = 16384u;
 constexpr uint32_t kVideoIbPages = 13;
+constexpr uint32_t kVideoProbPages = 1;
+constexpr uint32_t kVideoArenaPages = kVideoIbPages + kVideoProbPages;
 constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;   // page-table reserve scaled to the hardware VMID budget
 static_assert(kArenaReserve <= 0xFFFFu, "page-table block indices fit the uint16_t lists");
 struct Session {
@@ -110,9 +112,11 @@ struct Session {
     uint64_t  rootPa;
     uint64_t  bufferIbPa;      // protected page in the session's kernel PT arena; recycled only after retirement
     uint64_t  videoIbPa[kVideoIbPages];
-    uint32_t *videoIbScratch;  // lazily allocated reusable host staging buffer (kVideoIbPages * kPage), freed on close
+    uint64_t  videoProbPa;     // kernel-owned VCN-writable page for VP9 PROB_TBL_BUFFER (still < kVaFirst)
+    uint32_t *videoIbScratch;  // lazily allocated reusable host staging buffer (kVideoArenaPages * kPage), freed on close
     uint32_t  videoIbPrevUsedWords;
     uint32_t  videoIbPrevTailWord;
+    bool      videoProbDirty;
     bool      bufferSubmitting; // session lock held; ring_put_locked records this operation before publishing its sequence
     uint64_t  gttUsed;
     uint64_t  vramBytes;       // vis + hi bytes held

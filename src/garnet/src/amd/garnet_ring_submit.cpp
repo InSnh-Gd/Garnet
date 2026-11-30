@@ -1073,12 +1073,16 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
     constexpr uint64_t ibVa = 0x2000;
     constexpr size_t arenaBytes = kVideoIbPages * kPage;
     constexpr size_t arenaWords = arenaBytes / sizeof(uint32_t);
-    static_assert(ibVa + arenaBytes <= kVaFirst);
+    constexpr uint64_t vp9ProbVa = ibVa + arenaBytes;
+    constexpr size_t scratchBytes = kVideoArenaPages * kPage;
+    static_assert(vp9ProbVa + kVideoProbPages * kPage <= kVaFirst);
+    static_assert(vcn5::kVp9TableBytes <= kVideoProbPages * kPage);
     if (!session.videoIbScratch) {
-        session.videoIbScratch = static_cast<uint32_t *>(IOMallocZero(arenaBytes));
+        session.videoIbScratch = static_cast<uint32_t *>(IOMallocZero(scratchBytes));
         if (!session.videoIbScratch) return kIOReturnNoMemory;
         session.videoIbPrevUsedWords = 0;
         session.videoIbPrevTailWord = static_cast<uint32_t>(arenaWords);
+        session.videoProbDirty = false;
     } else {
         if (session.videoIbPrevUsedWords) {
             bzero(session.videoIbScratch, static_cast<size_t>(session.videoIbPrevUsedWords) * sizeof(uint32_t));
@@ -1087,10 +1091,15 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
             bzero(session.videoIbScratch + session.videoIbPrevTailWord,
                   (arenaWords - session.videoIbPrevTailWord) * sizeof(uint32_t));
         }
+        if (session.videoProbDirty) {
+            bzero(session.videoIbScratch + arenaWords, vcn5::kVp9TableBytes);
+            session.videoProbDirty = false;
+        }
         session.videoIbPrevUsedWords = 0;
         session.videoIbPrevTailWord = static_cast<uint32_t>(arenaWords);
     }
     uint32_t *copy = session.videoIbScratch;
+    uint32_t *vp9ProbWords = copy + arenaWords;
     const vcn5::IbMappings mappings {
         [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
             return video_read(*static_cast<const Session *>(context), va, bytes, dest, kIbNeedFlags);
@@ -1122,10 +1131,11 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
     };
     vcn5::BatchUsage usage {};
     size_t tailWord = arenaWords;
+    vcn5::Vp9ProbStaging vp9Prob {vp9ProbWords, vp9ProbVa, false};
     const auto words = vcn5::stage_video_ibs(ranges, ibCount, copy, arenaWords, ibVa,
-                                            vcn5::kValidatedUserEngines, mappings, usage, &tailWord);
+                                            vcn5::kValidatedUserEngines, mappings, usage, &tailWord, &vp9Prob);
     if (!words) {
-        bzero(copy, arenaBytes);
+        bzero(copy, scratchBytes);
         uint64_t va0 = 0; uint32_t by0 = 0;
         if (ibCount) cs_ib(input, 0, &va0, &by0);
         uint32_t probe[6] = {};
@@ -1136,6 +1146,7 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
     }
     session.videoIbPrevUsedWords = static_cast<uint32_t>(words);
     session.videoIbPrevTailWord = static_cast<uint32_t>(tailWord);
+    session.videoProbDirty = vp9Prob.used;
     auto result = kIOReturnBadArgument;
     if (!session.videoIbPa[0]) {
         if (!own_wait(&session)) return kIOReturnTimeout;
@@ -1148,14 +1159,21 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
             if (!pa) break;
         }
         if (session.videoIbPa[kVideoIbPages - 1])
+            session.videoProbPa = memory.alloc_page();
+        if (session.videoProbPa) {
             mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
                                   kPteFlagsRwx & ~kPteWrite, memory);
+            if (mapped == kOk)
+                mapped = pt_map_pages(session.rootPa, vp9ProbVa, kVideoProbPages, &session.videoProbPa,
+                                      kPteFlagsRwx, memory);
+        }
         if (mapped == kOk) {
             amdgpu_hdp_flush(*gCtx->dev);
             (void)session_flush_if_bound_locked(&session);
         } else {
-            memory.rollback(snap, session.rootPa, ibVa, kVideoIbPages);
+            memory.rollback(snap, session.rootPa, ibVa, kVideoArenaPages);
             for (auto &pa : session.videoIbPa) pa = 0;
+            session.videoProbPa = 0;
         }
         IOLockUnlock(gCliLock);
         result = static_cast<IOReturn>(mapped);
@@ -1173,6 +1191,11 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
                                     copyBytes + static_cast<size_t>(page) * kPage + spans.off[si],
                                     spans.len[si]);
             }
+        }
+        if (vp9Prob.used) {
+            bar0_memcpy_to_vram(*gCtx->dev,
+                                session.videoProbPa - gCtx->gmc.vram_base_offset,
+                                vp9ProbWords, vcn5::kVp9TableBytes);
         }
         const vcn5::UserIb ib {ibVa, static_cast<uint32_t>(words)};
         const uint64_t tlbSeq = __atomic_load_n(&session.tlbSeq, __ATOMIC_ACQUIRE);

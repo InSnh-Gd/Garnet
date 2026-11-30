@@ -381,21 +381,31 @@ VkResult garnet_vt_record_h264_sample(const struct garnet_video_device *device, 
     return garnet_vt_record_h264(device, session, parameters, commands, bitstream, bytes, offsets, slices, destination, slots, state, pending);
 }
 
-VkResult garnet_vt_record_vp9_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
-                                     VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
-                                     CMSampleBufferRef sample, const VkVideoPictureResourceInfoKHR *output,
-                                     const VkVideoPictureResourceInfoKHR slots[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
-                                     const struct garnet_vt_vp9_dpb *dpb, struct garnet_vt_vp9_frame *pending) {
+VkResult garnet_vt_copy_vp9_sample(CMSampleBufferRef sample, uint8_t *destination, size_t capacity, size_t *bytesOut) {
+    *bytesOut = 0;
     CMFormatDescriptionRef format;
     CMBlockBufferRef data;
     size_t bytes;
     const VkResult result = clear_video_sample(sample, &format, &data, &bytes);
     if (result != VK_SUCCESS) return result;
-    if (CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_VP9 ||
-        session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR)
+    if (CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_VP9)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-    if (!bitstream->mapping) return VK_ERROR_INITIALIZATION_FAILED;
-    if (bytes > bitstream->bytes) return VK_INCOMPLETE;
-    if (!read_sample_block(data, 0, bitstream->mapping, bytes)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (!destination) return VK_ERROR_INITIALIZATION_FAILED;
+    if (bytes > capacity) return VK_INCOMPLETE;
+    if (!read_sample_block(data, 0, destination, bytes)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    *bytesOut = bytes;
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_record_vp9_sample(const struct garnet_video_device *device, const struct garnet_vt_session *session,
+                                     VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
+                                     CMSampleBufferRef sample, const VkVideoPictureResourceInfoKHR *output,
+                                     const VkVideoPictureResourceInfoKHR slots[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
+                                     const struct garnet_vt_vp9_dpb *dpb, struct garnet_vt_vp9_frame *pending) {
+    if (session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR)
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    size_t bytes = 0;
+    const VkResult result = garnet_vt_copy_vp9_sample(sample, bitstream->mapping, bitstream->bytes, &bytes);
+    if (result != VK_SUCCESS) return result;
     return garnet_vt_record_vp9(device, session, commands, bitstream, bytes, output, slots, dpb, pending);
 }
