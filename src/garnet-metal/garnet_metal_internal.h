@@ -762,6 +762,7 @@ typedef struct {
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
     BOOL _mtl4AddressRegistered;
+    uint64_t _traceGen;
 }
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts heap:(RDNA4Heap *)heap error:(NSError **)err;

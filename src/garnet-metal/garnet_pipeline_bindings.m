@@ -728,8 +728,9 @@ GARNET_INTERNAL BOOL rdna4_encoder_take_segment_change(uint64_t *tracked,
             return;
         }
         if (_entries[i].obj == (__bridge CFTypeRef)object) return;
-        CFRelease(_entries[i].obj);
+        CFTypeRef oldObj = _entries[i].obj;
         _entries[i].obj = (__bridge_retained CFTypeRef)object;
+        CFRelease(oldObj);
         _entries[i].snapshotted = 0u;
         _hasUnsnapshotted = YES;
         return;

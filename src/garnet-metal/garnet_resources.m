@@ -7,9 +7,52 @@
 #endif
 #include "garnet_nocopy.h"
 #include "garnet_buffer_ranges.h"
+#include "garnet_buffer_trace.h"
 #include "garnet_resources_internal.h"
+#include <execinfo.h>
 
 #include "garnet_mtl4_pure.h"
+
+static _Atomic int rdna4_buftrace_state = -1;
+static _Atomic uint64_t rdna4_buftrace_gen_seq;
+static pthread_mutex_t rdna4_buftrace_mu = PTHREAD_MUTEX_INITIALIZER;
+static rdna4_bt_ring_t rdna4_buftrace_ring;
+
+static BOOL rdna4_buftrace_enabled(void) {
+    int st = atomic_load_explicit(&rdna4_buftrace_state, memory_order_relaxed);
+    if (st >= 0) return st != 0;
+    const char *proc = getprogname();
+    int on = rdna4_bt_should_enable(getenv("GARNET_TRACE_BUFFERS"),
+                                    getenv("GARNET_TRACE_BUFFERS_PROC"),
+                                    "/private/tmp/garnet-trace-buffers",
+                                    proc);
+    atomic_store_explicit(&rdna4_buftrace_state, on ? 1 : 0, memory_order_relaxed);
+    return on != 0;
+}
+
+static void rdna4_buftrace_log(rdna4_bt_kind_t kind, const void *obj, uint64_t gen,
+                               const void *heap, uint64_t length) {
+    if (!rdna4_buftrace_enabled()) return;
+    void *raw[RDNA4_BT_MAX_FRAMES + 2];
+    int nraw = backtrace(raw, (int)(RDNA4_BT_MAX_FRAMES + 2));
+    uintptr_t frames[RDNA4_BT_MAX_FRAMES];
+    uint32_t nframes = 0;
+    for (int i = 1; i < nraw && nframes < RDNA4_BT_MAX_FRAMES; ++i)
+        frames[nframes++] = (uintptr_t)raw[i];
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    rdna4_bt_entry_t snap = {0};
+    pthread_mutex_lock(&rdna4_buftrace_mu);
+    uint64_t seq = rdna4_bt_ring_record(&rdna4_buftrace_ring, kind,
+                                        (uint64_t)(uintptr_t)obj, gen,
+                                        (uint64_t)(uintptr_t)heap, length,
+                                        tid, frames, nframes);
+    if (seq) snap = rdna4_buftrace_ring.entries[(seq - 1u) % RDNA4_BT_RING_CAP];
+    pthread_mutex_unlock(&rdna4_buftrace_mu);
+    char line[320];
+    if (rdna4_bt_format_entry(&snap, line, sizeof(line)))
+        RDNA4LOG_ERR("%s", line);
+}
 
 static garnet_bda_map_t rdna4_mtl4_addresses;
 static NSMapTable<NSNumber *, RDNA4Buffer *> *rdna4_mtl4_buffers;
@@ -1429,6 +1472,10 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
                 return nil;
             }
         }
+        if (rdna4_buftrace_enabled()) {
+            _traceGen = atomic_fetch_add_explicit(&rdna4_buftrace_gen_seq, 1u, memory_order_relaxed) + 1u;
+            rdna4_buftrace_log(RDNA4_BT_ALLOC_HEAP, (__bridge const void *)self, _traceGen, (__bridge const void *)heap, (uint64_t)len);
+        }
         RDNA4LOGR("RDNA4Buffer %p: heap %lu bytes (req %llu, block %llu, bind %llu) mapped at %p", (__bridge void *)self, (unsigned long)len,
                (unsigned long long)mr.size, (unsigned long long)_hpBlk, (unsigned long long)_hpBindOff, _ptr);
         return self;
@@ -1481,6 +1528,10 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
     }
     if (sm == 2 && len > RDNA4_BUFFER_LEGACY_MAX && !nozero &&
         ![self rdna4ZeroLargePrivate:len unresolved:NULL error:err]) return nil;
+    if (rdna4_buftrace_enabled()) {
+        _traceGen = atomic_fetch_add_explicit(&rdna4_buftrace_gen_seq, 1u, memory_order_relaxed) + 1u;
+        rdna4_buftrace_log(RDNA4_BT_ALLOC, (__bridge const void *)self, _traceGen, NULL, (uint64_t)len);
+    }
     RDNA4LOGR("RDNA4Buffer %p: %lu bytes (alloc %llu, memtype %d) mapped at %p", (__bridge void *)self, (unsigned long)len,
            (unsigned long long)mr.size, mt, _ptr);
     return self;
@@ -1638,6 +1689,10 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
     _vkoff = delta;
     _ptr = p; _deallocator = [d copy];
     [self rdna4CheckHostReadOnly:imp.pHostPointer length:(NSUInteger)ma.allocationSize];
+    if (rdna4_buftrace_enabled()) {
+        _traceGen = atomic_fetch_add_explicit(&rdna4_buftrace_gen_seq, 1u, memory_order_relaxed) + 1u;
+        rdna4_buftrace_log(RDNA4_BT_ALLOC_NOCOPY, (__bridge const void *)self, _traceGen, NULL, (uint64_t)len);
+    }
     RDNA4LOGR("RDNA4Buffer %p: NO-COPY %lu bytes at %p imported as [%p, +%llu) offset %llu", (__bridge void *)self, (unsigned long)len, p, hostBase, (unsigned long long)span, (unsigned long long)delta);
     #undef NCFAIL
     return self;
@@ -1664,6 +1719,8 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
     if (!_noacct && (!_imported || _ownedHostSpan)) { atomic_fetch_sub(&rdna4_alloc_total, (uint64_t)_asz); _noacct = YES; }
 }
 - (void)dealloc {
+    if (_traceGen)
+        rdna4_buftrace_log(RDNA4_BT_DEALLOC, (__bridge const void *)self, _traceGen, (__bridge const void *)_hpHeap, (uint64_t)_len);
     const BOOL heapBacked = _hpHeap && _hpBlk;
     [self rdna4UnregisterAddress];
     RDNA4_HEAP_DEALLOC;
@@ -1690,6 +1747,8 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 - (NSUInteger)rdna4ResourceHeapOffset { return (_hpHeap && [_hpHeap type] == MTLHeapTypePlacement) ? _hpOff : 0; }
 - (BOOL)rdna4ResourceAliasable { return _hpAl; }
 - (void)rdna4ResourceMakeAliasable {
+    if (_traceGen)
+        rdna4_buftrace_log(RDNA4_BT_ALIASABLE, (__bridge const void *)self, _traceGen, (__bridge const void *)_hpHeap, (uint64_t)_len);
     RDNA4_HEAP_RETIRE;
     [self rdna4UnregisterAddress];
 }

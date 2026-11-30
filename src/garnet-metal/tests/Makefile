@@ -19,6 +19,7 @@ NOARG_TESTS := \
   test-argument-summary-plan \
   test-argument-writer-epochs \
   test-binary-archive \
+  test-buffer-trace \
   test-compute-icb \
   test-counters-amp \
   test-devcaps \
