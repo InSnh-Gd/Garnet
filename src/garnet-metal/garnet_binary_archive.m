@@ -413,6 +413,9 @@ static BOOL rdna4_ba_decode_meta(NSData *raw, NSDictionary **outMeta, NSError **
     }
     _dev = dev;
     _lock = [NSLock new];
+    _options = [descriptor respondsToSelector:@selector(options)]
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(options))
+        : 0;
     static dispatch_once_t crcOnce;
     dispatch_once(&crcOnce, ^{ (void)rdna4crc32(0, "", 0); });
     if (!rdna4_ba_device_fingerprint(&_fp, error)) return nil;
@@ -453,6 +456,91 @@ static BOOL rdna4_ba_decode_meta(NSData *raw, NSDictionary **outMeta, NSError **
 RDNA4_DNR(RDNA4BinaryArchive)
 
 - (id)device { return _dev; }
+- (NSUInteger)options { return _options; }
+
+// Private Metal.framework MultiLevel*Cache / _MTLLibrary / MTLCompiler hooks.
+// Returning nil/NO reports a clean cache miss so Metal falls through to MTLCompiler.
+- (id)newSpecializedFunctionWithHash:(const void *)hash libraryPath:(NSString *)libraryPath {
+    (void)hash; (void)libraryPath;
+    return nil;
+}
+- (BOOL)supportsAIRNT { return NO; }
+- (BOOL)stripped { return NO; }
+- (BOOL)remoteInsertionBegin { return NO; }
+- (void)remoteInsertionEnd {}
+- (id)getArchiveIDWithErrorInternal:(NSError **)error {
+    if (error) *error = nil;
+    return nil;
+}
+- (id)getBinaryDataForKey:(id)key reflectionType:(int8_t)reflectionType {
+    (void)key; (void)reflectionType;
+    return nil;
+}
+- (id)newArchiveDataForKeyInternal:(const void *)key {
+    (void)key;
+    return nil;
+}
+- (id)newStitchedLibraryWithKey:(const void *)key descriptors:(const void *)descriptors {
+    (void)key; (void)descriptors;
+    return nil;
+}
+- (void)addBinaryEntryInternal:(id)entry forKey:(id)key {
+    (void)entry; (void)key;
+}
+- (void)addArchiveEntryInternal:(id)entry forKey:(const void *)key {
+    (void)entry; (void)key;
+}
+- (void)addStitchedLibraryWithKey:(const void *)key descriptors:(const void *)descriptors
+                   inputFunctions:(id)functions library:(id)library {
+    (void)key; (void)descriptors; (void)functions; (void)library;
+}
+- (id)newArchiverIdWithBinaryKey:(id)key entry:(id)entry
+                   srcArchiverId:(id)srcId functionType:(NSUInteger)functionType {
+    (void)key; (void)entry; (void)srcId; (void)functionType;
+    return nil;
+}
+- (void)updatePipelineWithPipelineArchiverId:(id)archiverId key:(id)key
+                                functionType:(NSUInteger)functionType {
+    (void)archiverId; (void)key; (void)functionType;
+}
+- (void *)findProgramObjectForFunction:(const void *)key {
+    (void)key;
+    return NULL;
+}
+- (void *)programObjectForFunction:(const void *)key {
+    (void)key;
+    return NULL;
+}
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                          options:(NSUInteger)options error:(NSError **)error {
+    (void)options;
+    return [self addComputePipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                         options:(NSUInteger)options error:(NSError **)error {
+    (void)options;
+    return [self addRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
+                                             options:(NSUInteger)options error:(NSError **)error {
+    (void)options;
+    return [self addTileRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(id)descriptor
+                                             options:(NSUInteger)options error:(NSError **)error {
+    (void)options;
+    return [self addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error {
+    (void)options;
+    return [self serializeToURL:url error:error];
+}
+- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorCompilationFailure,
+        @"addLibraryWithDescriptor: is not supported by Garnet binary archives", nil);
+    return NO;
+}
 
 - (NSString *)label {
     [_lock lock];

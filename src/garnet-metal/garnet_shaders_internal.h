@@ -38,11 +38,13 @@
     id _dev;
     NSString *_lbl;
     NSLock *_lock;
+    NSUInteger _options;
     rdna4ba_fingerprint_t _fp;
     rdna4ba_archive_t _archive;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error;
 - (id)device;
+- (NSUInteger)options;
 - (NSString *)label;
 - (void)setLabel:(NSString *)label;
 - (NSUInteger)rdna4EntryCount;

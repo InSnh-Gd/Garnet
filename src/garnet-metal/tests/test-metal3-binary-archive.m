@@ -174,6 +174,11 @@ int main(int argc, char **argv) {
              "                            uint i [[thread_position_in_grid]]) {\n"
              "    outB[i] = i ^ 0x55AAu;\n"
              "}\n"
+             "constant uint kConstAdd [[function_constant(0)]];\n"
+             "kernel void ba_compute_const(device uint *outB [[buffer(0)]],\n"
+             "                             uint i [[thread_position_in_grid]]) {\n"
+             "    outB[i] = i + kConstAdd;\n"
+             "}\n"
              "struct VSOut { float4 pos [[position]]; };\n"
              "vertex VSOut ba_vs(uint vid [[vertex_id]]) {\n"
              "    const float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
@@ -238,6 +243,20 @@ int main(int argc, char **argv) {
         archive.label = @"metal3-binary-archive-test";
         require([archive.label isEqualToString:@"metal3-binary-archive-test"] && archive.device == dev,
                 @"archive label/device mismatch");
+
+        if (!reference) {
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            uint32_t cval = 42;
+            [cv setConstantValue:&cval type:MTLDataTypeUInt atIndex:0];
+            MTLFunctionDescriptor *specFd = [MTLFunctionDescriptor functionDescriptor];
+            specFd.name = @"ba_compute_const";
+            specFd.constantValues = cv;
+            specFd.binaryArchives = @[ archive ];
+            NSError *specErr = nil;
+            id<MTLFunction> specFn = [lib newFunctionWithDescriptor:specFd error:&specErr];
+            require(specFn != nil && specErr == nil,
+                    [NSString stringWithFormat:@"specialized function lookup with empty archive failed: %@", specErr]);
+        }
 
         require([archive addComputePipelineFunctionsWithDescriptor:compDesc error:&err],
                 [NSString stringWithFormat:@"addComputePipelineFunctions: %@", err]);
