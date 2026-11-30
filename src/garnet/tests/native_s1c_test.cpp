@@ -642,9 +642,18 @@ static void u12_pins(const std::string &root) {
     expect(re != std::string::npos && sp != std::string::npos && wr != std::string::npos && on != std::string::npos && em != std::string::npos && hf != std::string::npos && db != std::string::npos, "ring_put_locked's steps are present");
     expect(re < sp && sp < wr && wr < on && on < em && em < hf && hf < db, "ORDER in ring_put_locked: space check, ring write, owner record, emitted++, HDP flush, doorbell");
     expect_u("each hardware ring (GFX + MEC KCQ) is written in exactly one place", count_of(eng, "ring[ring_idx(wc, mask)] = dw[i]"), 2);
-    expect_u("0.0.623: the only other ring stores are G1's NOP fills (the scrub outside the live range, the remap clear) and 0.0.627's recovery scrub", count_of(eng, "ring[i] = cp_p3_nop1();"), 3);
-    { const size_t g1b = eng.find("// ==== 0.0.623: GPU-apps stage G1"), sc = eng.find("static void g2_scrub_locked("), n1 = eng.find("ring[i] = cp_p3_nop1();"), n2 = eng.find("ring[i] = cp_p3_nop1();", n1 + 1);
-      expect(sc != std::string::npos && n1 > sc && n1 < eng.find("\n}\n", sc) && n2 > g1b, "the NOP fills: one in g2_scrub_locked (the recovery), the other two inside the G1 block"); }
+    expect_u("the only other ring stores are NOP fills (KGQ scrub, KCQ scrub/remap clear, and G1 scrub/remap clear)", count_of(eng, "ring[i] = cp_p3_nop1();"), 5);
+    { const size_t g1b = eng.find("// ==== 0.0.623: GPU-apps stage G1"), sc = eng.find("static void g2_scrub_locked("),
+                   ksc = eng.find("static void kcq_scrub_locked("), kr = eng.find("static bool kcq_recover("),
+                   n1 = eng.find("ring[i] = cp_p3_nop1();"),
+                   n2 = eng.find("ring[i] = cp_p3_nop1();", n1 + 1),
+                   n3 = eng.find("ring[i] = cp_p3_nop1();", n2 + 1),
+                   n4 = eng.find("ring[i] = cp_p3_nop1();", n3 + 1);
+      expect(sc != std::string::npos && ksc != std::string::npos && kr != std::string::npos &&
+             n1 > sc && n1 < eng.find("\n}\n", sc) &&
+             n2 > ksc && n2 < eng.find("\n}\n", ksc) &&
+             n3 > kr && n3 < eng.find("\n}\n", kr) && n4 > g1b,
+             "the NOP fills: KGQ g2_scrub_locked, KCQ kcq_scrub_locked/kcq_recover, and two inside the G1 block"); }
     expect_u("each hardware ring's doorbell (GFX + MEC KCQ) is rung in exactly one place", count_of(eng, "WDOORBELL64("), 2);
     { const std::string rs = fn_body(eng, "static uint32_t ring_submit(");
       expect(!rs.empty() && in_order(rs, { "IOLockLock(gRingLock);", "const uint64_t seq = emitted_now() + 1ull;", "build_submit(gSubmitBuf,", "ring_put_locked(gSubmitBuf, n, seq,", "IOLockUnlock(gRingLock);", "if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }" }),

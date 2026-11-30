@@ -142,6 +142,8 @@ private:
 	bool probeMemSize();
 	bool loadOnDieDiscovery();
 	bool selectAsic(bool haveDiscovery);   // Pick a supported chip and its die geometry, or refuse startup.
+	void inspectAndConfigurePcieAtomic();
+	void restorePcieAtomic();
 	void surveyIPs();
 	void surveyPSP();
 	void surveySMU();
@@ -195,6 +197,9 @@ private:
 
 	IOPCIDevice       *pciDevice  { nullptr };
 	uint32_t           bootPciIdentity { UINT32_MAX };
+	uint8_t            pcieAtomicCapOff { 0 };
+	uint16_t           pcieAtomicSavedDevCtl2 { 0 };
+	bool               pcieAtomicModified { false };
 	IOMemoryMap       *rmmioMap   { nullptr };
 	volatile uint32_t *rmmio      { nullptr };
 	size_t             rmmioSize  { 0 };

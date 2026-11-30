@@ -35,6 +35,7 @@
 #include "amd/garnet_multisession_pure.h"        // 0.0.627 (GPU-apps G2): sessstat (verb 103, boot-arg garnet-multisession=1)
 #include "amd/garnet_app_policy_pure.h"        // 0.0.640 (GPU-apps G4): appallow (verb 104, boot-args garnet-apps=1 + garnet-multisession=1)
 #include "amd/garnet_boot_watchdog_pure.h"
+#include "amd/garnet_pcie_atomic_pure.h"
 #include "dcn/fbname.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -1316,6 +1317,7 @@ bool GarnetDriver::start(IOService *provider) {
 	const bool haveDiscovery = loadOnDieDiscovery();
 	bootPciIdentity = pciDevice->configRead32(kIOPCIConfigVendorID);
 	if (!selectAsic(haveDiscovery)) { unmapRegisters(); return false; }
+	inspectAndConfigurePcieAtomic();
 	if (!sleepLock) sleepLock = IOLockAlloc();
 	uint32_t sysSleepArg = 1u;
 	PE_parse_boot_argn("garnet-syssleep", &sysSleepArg, sizeof(sysSleepArg));
@@ -1775,6 +1777,7 @@ void GarnetDriver::stop(IOService *provider) {
 	if (drained) {
 		disarmInterrupts();
 		if (result == kIOReturnSuccess) {
+			restorePcieAtomic();
 			if (bar2Map) {
 				bar2Map->release();
 				bar2Map = nullptr;
@@ -1857,6 +1860,125 @@ void GarnetDriver::logPciSleepState(const char *tag) {
 	const uint32_t bar0Hi = pciDevice->configRead32(kIOPCIConfigBaseAddress1);
 	RDNA4LOG("sleep: %s pci=%04x:%04x cmd=0x%04x sts=0x%04x bar0=0x%08x_%08x",
 	         tag ? tag : "?", vid, did, cmd, sts, bar0Hi, bar0Lo);
+}
+
+static amdgpu::PcieAtomicHop readPcieAtomicHop(IOPCIDevice *dev, uint8_t *outCapOff) {
+	amdgpu::PcieAtomicHop hop {};
+	if (outCapOff) *outCapOff = 0u;
+	if (!dev) return hop;
+	const uint16_t status = dev->configRead16(kIOPCIConfigStatus);
+	if (status == UINT16_MAX || (status & kIOPCIStatusCapabilities) == 0u) return hop;
+	uint8_t capOff = 0u;
+	const uint32_t cap = dev->findPCICapability(kIOPCIPCIExpressCapability, &capOff);
+	if ((cap & UINT8_MAX) != kIOPCIPCIExpressCapability ||
+	    capOff < amdgpu::kPcieCapMinOffset || capOff > amdgpu::kPcieCapMaxOffsetV1 || (capOff & 3u) != 0u) {
+		return hop;
+	}
+	const uint16_t pcieCap = dev->configRead16(static_cast<UInt8>(capOff + amdgpu::kPcieCapRegFlags));
+	if (pcieCap == UINT16_MAX) return hop;
+	hop.hasPcieCap = true;
+	hop.pcieCap = pcieCap;
+	if (amdgpu::garnet_pcie_cap_version(pcieCap) >= 2u) {
+		if (capOff > amdgpu::kPcieCapMaxOffsetV2) {
+			hop.hasPcieCap = false;
+			return hop;
+		}
+		hop.devCap2 = dev->configRead32(static_cast<UInt8>(capOff + amdgpu::kPcieCapRegDevCap2));
+		hop.devCtl2 = dev->configRead16(static_cast<UInt8>(capOff + amdgpu::kPcieCapRegDevCtl2));
+	}
+	if (outCapOff) *outCapOff = capOff;
+	return hop;
+}
+
+void GarnetDriver::inspectAndConfigurePcieAtomic() {
+	if (!pciDevice) {
+		setProperty("Garnet,PcieAtomicOps", "malformed-chain");
+		return;
+	}
+	amdgpu::PcieAtomicHop hops[amdgpu::kPcieAtomicMaxHops] {};
+	size_t hopCount = 0;
+	uint8_t epCapOff = 0u;
+	bool overflow = false;
+	bool hitRoot = false;
+
+	IORegistryEntry *cur = pciDevice;
+	cur->retain();
+	// Walk upstream in gIOServicePlane across IOPCI2PCIBridge wrappers, recording each IOPCIDevice port.
+	for (uint32_t step = 0; cur != nullptr && step < 64u; ++step) {
+		if (auto *pci = OSDynamicCast(IOPCIDevice, cur)) {
+			if (hopCount >= amdgpu::kPcieAtomicMaxHops) {
+				overflow = true;
+				break;
+			}
+			uint8_t capOff = 0u;
+			hops[hopCount] = readPcieAtomicHop(pci, hopCount == 0 ? &capOff : nullptr);
+			if (hopCount == 0) epCapOff = capOff;
+			const bool isRoot = hops[hopCount].hasPcieCap &&
+				amdgpu::garnet_pcie_port_type(hops[hopCount].pcieCap) == amdgpu::kPciePortRootPort;
+			++hopCount;
+			if (isRoot) { hitRoot = true; break; }
+		}
+		IORegistryEntry *parent = cur->copyParentEntry(gIOServicePlane);
+		cur->release();
+		cur = parent;
+	}
+	if (cur != nullptr) {
+		if (!hitRoot) overflow = true;
+		cur->release();
+	}
+
+	const size_t evalCount = overflow ? (amdgpu::kPcieAtomicMaxHops + 1u) : hopCount;
+	uint32_t atomicArg = 0u;
+	const bool atomicPresent = PE_parse_boot_argn("garnet-pcie-atomic", &atomicArg, sizeof(atomicArg));
+	const bool optIn = amdgpu::garnet_pcie_atomic_boot_enabled(atomicPresent, atomicArg);
+	const amdgpu::PcieAtomicResult res = amdgpu::garnet_pcie_eval_atomic_chain(hops, evalCount, optIn);
+	const char *propStr = amdgpu::garnet_pcie_atomic_status_str(res);
+
+	if (res.shouldEnableEndpoint) {
+		if (epCapOff >= amdgpu::kPcieCapMinOffset && epCapOff <= amdgpu::kPcieCapMaxOffsetV2 && (epCapOff & 3u) == 0u) {
+			const uint8_t devCtl2Off = static_cast<uint8_t>(epCapOff + amdgpu::kPcieCapRegDevCtl2);
+			const uint16_t orig = pciDevice->configRead16(devCtl2Off);
+			if (orig != UINT16_MAX) {
+				const uint16_t updated = static_cast<uint16_t>(orig | amdgpu::kPcieDevCtl2AtomicReq);
+				if (updated != orig) {
+					pciDevice->configWrite16(devCtl2Off, updated);
+					pcieAtomicCapOff = epCapOff;
+					pcieAtomicSavedDevCtl2 = orig;
+					pcieAtomicModified = true;
+				}
+				const uint16_t readback = pciDevice->configRead16(devCtl2Off);
+				if ((readback & amdgpu::kPcieDevCtl2AtomicReq) == 0u) {
+					if (pcieAtomicModified) {
+						pciDevice->configWrite16(devCtl2Off, orig);
+						pcieAtomicModified = false;
+					}
+					propStr = "enable-failed";
+				}
+				RDNA4LOG("pcie-atomic: %s (hops=%zu devctl2=%#06x->%#06x readback=%#06x)",
+				         propStr, hopCount, orig, updated, readback);
+			} else {
+				propStr = "malformed-chain";
+				RDNA4LOG("pcie-atomic: endpoint DEVCTL2 read returned 0xffff; leaving untouched");
+			}
+		} else {
+			propStr = "malformed-chain";
+		}
+	} else {
+		RDNA4LOG("pcie-atomic: %s (opt-in=%u hops=%zu failHop=%u)",
+		         propStr, optIn ? 1u : 0u, evalCount, res.failingHop);
+	}
+	setProperty("Garnet,PcieAtomicOps", propStr);
+}
+
+void GarnetDriver::restorePcieAtomic() {
+	if (!pcieAtomicModified || !pciDevice) return;
+	if (pciDevice->configRead32(kIOPCIConfigVendorID) == bootPciIdentity &&
+	    pcieAtomicCapOff >= amdgpu::kPcieCapMinOffset && pcieAtomicCapOff <= amdgpu::kPcieCapMaxOffsetV2) {
+		const uint8_t devCtl2Off = static_cast<uint8_t>(pcieAtomicCapOff + amdgpu::kPcieCapRegDevCtl2);
+		pciDevice->configWrite16(devCtl2Off, pcieAtomicSavedDevCtl2);
+		RDNA4LOG("pcie-atomic: restored endpoint DEVCTL2=%#06x", pcieAtomicSavedDevCtl2);
+	}
+	pcieAtomicModified = false;
 }
 
 IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageType,

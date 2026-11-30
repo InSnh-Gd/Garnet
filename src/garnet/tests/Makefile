@@ -36,6 +36,8 @@ TESTS += $(BUILD)/dcn41_hpd_test
 TESTS += $(BUILD)/webkit_mmap_hook_test
 TESTS += $(BUILD)/garnet_gfxoff_guard_test
 TESTS += $(BUILD)/garnet_boot_watchdog_test
+TESTS += $(BUILD)/garnet_kcq_reset_test
+TESTS += $(BUILD)/garnet_pcie_atomic_test
 TESTS += $(BUILD)/sdma_doorbell_test
 TESTS += $(BUILD)/vcn_dpg_test
 TESTS += $(BUILD)/vcn_ring_test
@@ -210,6 +212,12 @@ $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garne
 
 $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
+
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_kcq_reset_test.cpp -o $@
+
+$(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_pcie_atomic_test.cpp -o $@
 
 $(BUILD)/sdma_doorbell_test: sdma_doorbell_test.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections $< $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@

@@ -131,6 +131,67 @@ constexpr uint64_t ctx_state2(bool hung, bool poisoned) { return (hung || poison
 // whether the CP executed or discarded them is not known (SUSPECTED either way; there is no replay). Counted for the stat page.
 constexpr uint64_t collateral(uint64_t guiltySeq, uint64_t emittedAtReset) { return emittedAtReset > guiltySeq ? emittedAtReset - guiltySeq : 0ull; }
 
+// ---- KCQ async-compute stall recovery --------------------------------------------------------------------------------------------------------------------------
+// GFX12 CP firmware has no in-band pipe reset (gfx_v12_pipe_reset_support() == false);
+// once MES compute-queue reset/remap or the post-reset probe fails, fall back fail-closed to global GPU HUNG.
+enum KcqRecoverOutcome : uint32_t {
+    kKcqRecOk = 0u,
+    kKcqRecSkipped = 1u,
+    kKcqRecGfxOffFailed = 2u,
+    kKcqRecResetFailed = 3u,
+    kKcqRecMqdInitFailed = 4u,
+    kKcqRecRemapFailed = 5u,
+    kKcqRecProbeEmitFailed = 6u,
+    kKcqRecProbeTimeout = 7u,
+};
+constexpr uint32_t kcq_stall_action(bool kcqMapped, bool guiltyKnown, uint8_t guiltySlot,
+                                    bool userSession, bool guiltyIsWs, bool mesTimedOut,
+                                    bool g1Holds) {
+    if (!kcqMapped || !guiltyKnown || guiltySlot >= kMaxSessions || !userSession ||
+        guiltyIsWs || mesTimedOut || g1Holds) {
+        return kStallLatch;
+    }
+    return kStallRecover;
+}
+constexpr uint32_t kcq_stall_action_budgeted(bool kcqMapped, bool guiltyKnown, uint8_t guiltySlot,
+                                             bool userSession, bool guiltyIsWs, bool mesTimedOut,
+                                             bool g1Holds, uint64_t attemptsSoFar) {
+    return recovery_budget_left(attemptsSoFar)
+        ? kcq_stall_action(kcqMapped, guiltyKnown, guiltySlot, userSession, guiltyIsWs,
+                           mesTimedOut, g1Holds)
+        : (uint32_t)kStallLatch;
+}
+constexpr bool kcq_recovery_ok(bool resetAndUnmapOk, bool mqdInitOk, bool remapOk,
+                               bool probeEmitted, bool probeRetired) {
+    return resetAndUnmapOk && mqdInitOk && remapOk && probeEmitted && probeRetired;
+}
+template <class E>
+inline uint32_t kcq_recovery_exec(E &e) {
+    if (!e.wake_gfxoff()) return kKcqRecGfxOffFailed;
+    e.lock_kcq();
+    e.scrub_and_poison_guilty();
+    if (!e.reset_and_unmap()) {
+        e.unlock_kcq();
+        return kKcqRecResetFailed;
+    }
+    e.clear_ring_state();
+    if (!e.init_mqd()) {
+        e.unlock_kcq();
+        return kKcqRecMqdInitFailed;
+    }
+    if (!e.remap_queue()) {
+        e.unlock_kcq();
+        return kKcqRecRemapFailed;
+    }
+    if (!e.emit_probe()) {
+        e.unlock_kcq();
+        return kKcqRecProbeEmitFailed;
+    }
+    const bool retired = e.wait_probe();
+    e.unlock_kcq();
+    return retired ? kKcqRecOk : kKcqRecProbeTimeout;
+}
+
 // ---- the shared non-WindowServer VRAM allowance -----------------------------------------------------------------------------------------------------------
 // Non-WindowServer sessions together may hold up to app_vram_cap() of the VRAM pools: the whole pools minus what WindowServer and the kernel already hold,
 // minus headroom for page tables / kernel work and WindowServer growth. WindowServer's own allocations are never limited by it. The allowance is computed

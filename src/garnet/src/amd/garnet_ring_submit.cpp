@@ -170,6 +170,7 @@ static bool gLegacyLogged[8];
 static uint32_t gSubmitBuf[280];
 static uint32_t gKcqSubmitBuf[280];
 static rdna4native::g2::OwnerLog gOwners;
+static rdna4native::g2::OwnerLog gKcqOwners;
 static BufferFlight gBufferFlights[kMaxSessions];
 static volatile UInt32 gRecovering;
 uint64_t gVramOthers;
@@ -270,6 +271,7 @@ static void hang_announce(uint64_t emitted, uint64_t retired) {
     n1c_irq_notify();
 }
 static bool stall_handle(uint64_t em, uint64_t re);   // 0.0.627 (G2): below the ring
+static bool kcq_stall_handle(uint64_t kcqEm, uint64_t kcqRe);
 // Rule 6.3(b), on any GPU-dependent call: true when THIS call latched the hang. 0.0.627 (G2): with the switch ON a detected stall goes to stall_handle
 // first (which may recover a non-WindowServer session instead of latching); with it OFF this is the 0.0.626 function.
 static bool hang_poll() {
@@ -320,26 +322,18 @@ uint32_t stall_from_wait() {
 }
 static bool kcq_hang_poll() {
     if (!async_compute_on()) return false;
-    const uint64_t em = kcq_emitted_now();
-    if (em == 0ull) return false;
-    const uint64_t re = kcq_retired_now(em), now = now_ns();
-    bool det = false;
+    const uint64_t kcqEm = kcq_emitted_now();
+    if (kcqEm == 0ull) return false;
+    const uint64_t kcqRe = kcq_retired_now(kcqEm), now = now_ns();
+    bool expired = false;
     IOLockLock(gHangLock);
-    if (!gHang.hung) {
-        hang_note(gKcqHang, re, em, now);
-        if (hang_expired(gKcqHang, re, em, now)) {
-            det = hang_latch_wait(gHang);
-            (void)hang_latch_wait(gKcqHang);
-        }
+    if (!gHang.hung && __atomic_load_n(&gRecovering, __ATOMIC_SEQ_CST) == 0u) {
+        hang_note(gKcqHang, kcqRe, kcqEm, now);
+        expired = hang_expired(gKcqHang, kcqRe, kcqEm, now);
+        if (expired) __atomic_store_n(&gRecovering, 1u, __ATOMIC_SEQ_CST);
     }
     IOLockUnlock(gHangLock);
-    if (det) {
-        N1C_LOG("KCQ HUNG: compute seq emitted %llu retired %llu rptr %u wptr %llu",
-                (unsigned long long)em, (unsigned long long)re,
-                gCtx->kcq.rptr_cpu ? *gCtx->kcq.rptr_cpu : 0u, (unsigned long long)gCtx->kcq.wptr);
-        hang_announce(emitted_now(), retired_now(emitted_now()));
-    }
-    return det;
+    return expired ? kcq_stall_handle(kcqEm, kcqRe) : false;
 }
 // The prologue of every GPU-dependent call: Aborted after a latch (or for a poisoned session), Timeout for the call that detects it, else kOk.
 uint32_t gpu_gate(const Session *s) {
@@ -376,7 +370,8 @@ bool own_wait(Session *s, bool *noBlame) {
         if (!stalled && el >= kWaitCapNs) {
             if (!multi_on()) { hang_from_wait(); return false; }   // switch OFF: exactly the 0.0.626 idle wait (latch, not idle)
             if (ownKcq != 0ull && !rdna4native::g2::own_idle(kcq_retired_now(kcq_emitted_now()), ownKcq)) {
-                if (kcq_hang_poll()) return false;
+                if (kcq_hang_poll() || sess_poisoned(s)) return false;
+                if (rdna4native::g2::own_idle(kcq_retired_now(kcq_emitted_now()), ownKcq)) continue;
                 if (noBlame != nullptr) *noBlame = true;
                 return false;
             }
@@ -624,7 +619,7 @@ static uint32_t ring_submit_app_g5(Session *s, const uint64_t *va, const uint32_
 
 // ---- MEC async compute ring (ctx.kcq) ------------------------------------------------------------------------------------------
 // Runs completely independently of gRingLock so GFX and Compute submissions never serialize on ring writes or GPU execution.
-static uint32_t kcq_put_locked(const uint32_t *dw, uint32_t n, uint64_t rawSeq, Session *owner) {
+static uint32_t kcq_put_locked(const uint32_t *dw, uint32_t n, uint64_t rawSeq, uint8_t ownerSlot, uint32_t ownerId, Session *owner) {
     DeviceContext &dev = *gCtx->dev;
     if (dev.graphicsPowerQuarantined()) return kNotReady;
     ComputeQueue &cq = gCtx->kcq;
@@ -659,6 +654,8 @@ static uint32_t kcq_put_locked(const uint32_t *dw, uint32_t n, uint64_t rawSeq, 
     IOLockLock(gHangLock);
     hang_kick(gKcqHang, reNow, emBefore, now_ns());
     IOLockUnlock(gHangLock);
+    const uint8_t ownerVmid = owner != nullptr ? (uint8_t)__atomic_load_n(&owner->vmid, __ATOMIC_ACQUIRE) : 0u;
+    rdna4native::g2::owner_note(gKcqOwners, rawSeq, ownerSlot, ownerId, startWc, ownerVmid);
     if (owner != nullptr) __atomic_store_n(&owner->emittedKcq, rawSeq, __ATOMIC_RELEASE);
     __atomic_store_n(&gKcqEmitted, rawSeq, __ATOMIC_RELEASE);
     amdgpu_hdp_flush(dev);
@@ -678,7 +675,7 @@ static uint32_t kcq_submit(Session *s, const uint64_t *va, const uint32_t *by, u
                                             va, by, nIbs, __atomic_load_n(&s->vmid, __ATOMIC_ACQUIRE), hasFence,
                                             fenceAddr, taggedSeq, gCtx->kcq.wb_bus + kWbOffsetNativeSeq, rawSeq);
     if (n == 0u) { IOLockUnlock(gKcqRingLock); return (uint32_t)kIOReturnInternalError; }
-    const uint32_t er = kcq_put_locked(gKcqSubmitBuf, n, rawSeq, s);
+    const uint32_t er = kcq_put_locked(gKcqSubmitBuf, n, rawSeq, (uint8_t)s->slot, s->id, s);
     IOLockUnlock(gKcqRingLock);
     if (er == kTimeout) { (void)kcq_hang_poll(); return kTimeout; }
     if (er != kOk) return er;
@@ -790,6 +787,170 @@ static bool stall_handle(uint64_t em, uint64_t re) {
     __atomic_store_n(&gRecovering, 0u, __ATOMIC_SEQ_CST);
     IOLockUnlock(gHangLock);
     if (det) hang_announce(em, re);
+    return det;
+}
+
+static void kcq_scrub_locked(uint64_t liveStart) {
+    ComputeQueue &cq = gCtx->kcq;
+    const uint32_t mask = cq.ring_ptr_mask;
+    auto *ring = static_cast<volatile uint32_t *>(cq.ring_cpu);
+    uint32_t n = 0;
+    if (gKcqWc >= liveStart && gKcqWc - liveStart <= (uint64_t)cq.ring_size_dwords) {
+        for (uint32_t i = 0; i < cq.ring_size_dwords; ++i) {
+            if (!rdna4native::g1::in_live_range(i, liveStart, gKcqWc, mask)) {
+                ring[i] = cp_p3_nop1();
+                ++n;
+            }
+        }
+    }
+    sysmem_wmb();
+    N1C_LOG("kcq recovery: ring scrub: %u of %u dwords outside [%llu, %llu) set to NOP",
+            n, cq.ring_size_dwords, (unsigned long long)liveStart, (unsigned long long)gKcqWc);
+}
+
+// GFX12 CP firmware has no in-band pipe reset (gfx_v12_pipe_reset_support() == false):
+// recover a hung KCQ via MESAPI__RESET (reset_queue_only) + REMOVE_QUEUE + MQD/ring remap + probe,
+// holding gKcqRingLock so GFX/WindowServer keeps running; any failure falls back to global GPU HUNG.
+static bool kcq_recover(const rdna4native::g2::Guilty &g, Session *gs) {
+    using namespace rdna4native::g2;
+    DeviceContext &dev = *gCtx->dev;
+    ComputeQueue &cq = gCtx->kcq;
+    ScopedGfxOffGuard gfxOffGuard(dev);
+
+    struct KcqRecoverEnv {
+        DeviceContext &dev;
+        ComputeQueue &cq;
+        const Guilty &g;
+        Session *gs;
+        bool gfxOffOk;
+        uint64_t emAt = 0;
+        uint64_t probe = 0;
+        uint64_t actNs = 0;
+        uint64_t verifyNs = 0;
+        kern_return_t resetRc = kIOReturnSuccess;
+        kern_return_t mqdRc = kIOReturnSuccess;
+        kern_return_t mapRc = kIOReturnSuccess;
+
+        bool wake_gfxoff() { return gfxOffOk; }
+        void lock_kcq() { IOLockLock(gKcqRingLock); }
+        void unlock_kcq() { IOLockUnlock(gKcqRingLock); }
+        void scrub_and_poison_guilty() {
+            emAt = kcq_emitted_now();
+            kcq_scrub_locked(g.startWc);
+            __atomic_store_n(&gs->poisoned, 1u, __ATOMIC_SEQ_CST);
+            n1c_irq_notify();
+        }
+        bool reset_and_unmap() {
+            const uint64_t t0 = now_ns();
+            resetRc = mes_reset_legacy_compute_queue(dev, gCtx->mes, cq.pipe, cq.queue, cq.doorbell_index);
+            actNs = now_ns() - t0;
+            return resetRc == kIOReturnSuccess;
+        }
+        void clear_ring_state() {
+            cq.mapped = false;
+            gCtx->kcqMapped = false;
+            auto *ring = static_cast<volatile uint32_t *>(cq.ring_cpu);
+            for (uint32_t i = 0; i < cq.ring_size_dwords; ++i) ring[i] = cp_p3_nop1();
+            *cq.rptr_cpu = 0u;
+            *reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = 0ull;
+            gKcqWc = 0ull;
+            cq.wptr = 0ull;
+            sysmem_wmb();
+        }
+        bool init_mqd() {
+            mqdRc = cp_compute_mqd_init(dev, cq);
+            return mqdRc == kIOReturnSuccess;
+        }
+        bool remap_queue() {
+            mapRc = cp_compute_queue_map_mes(dev, cq, gCtx->mes);
+            if (mapRc == kIOReturnSuccess) gCtx->kcqMapped = true;
+            return mapRc == kIOReturnSuccess;
+        }
+        bool emit_probe() {
+            uint32_t dw[8];
+            probe = emAt + 1ull;
+            (void)emit_release_mem(dw, cq.wb_bus + kWbOffsetNativeSeq, probe);
+            return kcq_put_locked(dw, 8u, probe, kOwnerKernel, 0u, nullptr) == kOk;
+        }
+        bool wait_probe() {
+            bool ret = false;
+            const uint64_t t1 = now_ns();
+            while (!ret) {
+                const uint64_t ep = n1c_irq_epoch();
+                ret = kcq_retired_now(kcq_emitted_now()) >= probe;
+                verifyNs = now_ns() - t1;
+                if (ret || verifyNs >= kVerifyNs) break;
+                n1c_wait_relax(verifyNs, kVerifyNs - verifyNs, ep);
+            }
+            return ret;
+        }
+    };
+
+    KcqRecoverEnv env { dev, cq, g, gs, gfxOffGuard.ok() };
+    const uint32_t outcome = kcq_recovery_exec(env);
+    const bool ok = (outcome == kKcqRecOk);
+    if (ok) {
+        gG2.recoveries++;
+        gG2.lastGuiltySlot = g.slot;
+        gG2.lastGuiltySeq = g.seq;
+        gG2.collateralTotal += collateral(g.seq, env.emAt);
+    } else {
+        gG2.failed++;
+    }
+    N1C_LOG("kcq recovery: outcome %u reset=%#x (%llu us) mqd=%#x map=%#x probe=%llu (%llu us); "
+            "guilty slot %u session %u seq %llu POISONED (%llu collateral): %s",
+            outcome, env.resetRc, (unsigned long long)(env.actNs / 1000ull), env.mqdRc, env.mapRc,
+            (unsigned long long)env.probe, (unsigned long long)(env.verifyNs / 1000ull),
+            g.slot, g.sessId, (unsigned long long)g.seq, (unsigned long long)collateral(g.seq, env.emAt),
+            ok ? "RECOVERED, GFX and healthy sessions continue" : "FAILED: latching GPU HUNG");
+    return ok;
+}
+
+static bool kcq_stall_handle(uint64_t kcqEm, uint64_t kcqRe) {
+    using namespace rdna4native::g2;
+    const Guilty g = guilty_of(gKcqOwners, kcqRe, kcqEm);
+    Session *gs = (g.known && g.slot < kMaxSessions) ? slot_ptr(g.slot) : nullptr;
+    const bool user = gs != nullptr && __atomic_load_n(&gs->open, __ATOMIC_ACQUIRE) &&
+                      __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == g.sessId &&
+                      __atomic_load_n(&gs->hello, __ATOMIC_ACQUIRE);
+    const bool ws = user && __atomic_load_n(&gs->ws, __ATOMIC_ACQUIRE);
+    const uint64_t tried = gG2.recoveries + gG2.failed;
+    const uint32_t act = kcq_stall_action_budgeted(gCtx != nullptr && gCtx->kcqMapped && gCtx->kcq.mapped,
+                                                   g.known, g.slot, user, ws, mes_timeout_seen(),
+                                                   g1_holds(), tried);
+    N1C_LOG("kcq stall: seq emitted %llu retired %llu; oldest unretired seq %llu belongs to %s (slot %u, session %u%s): %s",
+            (unsigned long long)kcqEm, (unsigned long long)kcqRe, (unsigned long long)g.seq,
+            !g.known ? "an unknown owner" : g.slot == kOwnerKernel ? "the kernel" : user ? "a user session" : "a non-user context",
+            g.slot, g.sessId, ws ? ", WindowServer" : "",
+            act == kStallRecover ? "attempting MES compute-queue reset"
+                : !recovery_budget_left(tried) ? "latching HUNG (recovery budget exhausted)"
+                : "latching HUNG");
+    if (act == kStallRecover && __atomic_load_n(&gs->app, __ATOMIC_ACQUIRE)) {
+        const uint32_t strikes = rdna4native::g4::strike_add(gStrikes, gs->appKey);
+        N1C_LOG("kcq stall: strike %u of %u for application key %#llx (session %u)%s",
+                strikes, rdna4native::g4::kStrikeLimit, (unsigned long long)gs->appKey, g.sessId,
+                rdna4native::g4::strike_refused(strikes) ? ": refused at open for rest of boot" : "");
+    }
+    if (act == kStallRecover && kcq_recover(g, gs)) {
+        const uint64_t em2 = kcq_emitted_now(), re2 = kcq_retired_now(em2);
+        IOLockLock(gHangLock);
+        gKcqHang.lastRetired = re2;
+        gKcqHang.tProgress = now_ns();
+        __atomic_store_n(&gRecovering, 0u, __ATOMIC_SEQ_CST);
+        IOLockUnlock(gHangLock);
+        return false;
+    }
+    IOLockLock(gHangLock);
+    const bool det = hang_latch_wait(gHang);
+    (void)hang_latch_wait(gKcqHang);
+    __atomic_store_n(&gRecovering, 0u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gHangLock);
+    if (det) {
+        N1C_LOG("KCQ HUNG: compute seq emitted %llu retired %llu rptr %u wptr %llu",
+                (unsigned long long)kcqEm, (unsigned long long)kcqRe,
+                gCtx->kcq.rptr_cpu ? *gCtx->kcq.rptr_cpu : 0u, (unsigned long long)gCtx->kcq.wptr);
+        hang_announce(emitted_now(), retired_now(emitted_now()));
+    }
     return det;
 }
 
@@ -1231,6 +1392,14 @@ static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, ui
     }
     if (kcq_hang_poll()) return kIOReturnTimeout;
     if (sess_poisoned(s)) return kIOReturnAborted;
+    em = kcq_emitted_now();
+    re = kcq_retired_now(em);
+    if (rawTarget == 0ull || re >= rawTarget) {
+        out[0] = 0;
+        out[1] = seq_with_ring(re, true);
+        out[2] = seq_with_ring(em, true);
+        return kIOReturnSuccess;
+    }
     out[0] = 1;
     out[1] = seq_with_ring(re, true);
     out[2] = seq_with_ring(em, true);

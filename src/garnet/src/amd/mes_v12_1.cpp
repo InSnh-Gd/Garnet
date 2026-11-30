@@ -1313,6 +1313,40 @@ mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &mes,
     return r;
 }
 
+// GFX12 has no in-band CP pipe reset (gfx_v12_pipe_reset_support() == false):
+// reset the hung KCQ via MESAPI__RESET (reset_queue_only) on SCHED (2 s bound),
+// then unmap with remove_queue_after_reset when MES sched version >= 0x5a.
+kern_return_t
+mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContext &mes,
+                               uint32_t pipe_id, uint32_t queue_id,
+                               uint32_t doorbell_offset)
+{
+    if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
+
+    MES_ResetQueue pkt;
+    mes_build_reset_legacy_compute_queue_pkt(pkt, doorbell_offset);
+
+    MES_LOG("reset_legacy_compute_queue: pipe=%u queue=%u doorbell=%#x (RESET reset_queue_only)",
+            pipe_id, queue_id, doorbell_offset);
+
+    const uint32_t api_status_dw = offsetof(MES_ResetQueue, api_status) / 4;
+    kern_return_t r = mes_submit_pkt(dev, mes, MESPipe::Sched,
+                                     reinterpret_cast<const uint32_t *>(&pkt),
+                                     api_status_dw,
+                                     /*timeout_us=*/2000000);
+    MES_LOG("reset_legacy_compute_queue: RESET %s (%#x)",
+            r == kIOReturnSuccess ? "acked" : "not acked", r);
+    if (r != kIOReturnSuccess) return r;
+
+    const uint32_t unmap_flags = mes_remove_after_reset_flags(true, mes.sched_version);
+    r = mes_remove_hw_queue_flags(dev, mes, kMESQueueType_COMPUTE,
+                                  pipe_id, queue_id, doorbell_offset, unmap_flags);
+    MES_LOG("reset_legacy_compute_queue: REMOVE_QUEUE(flags=%#x) %s (%#x)",
+            unmap_flags, r == kIOReturnSuccess ? "acked" : "not acked", r);
+    return r;
+}
+
 //------------------------------------------------------------------
 // mes_kiq_setting — port of mes_v12_0_kiq_setting (mes_v12_0.c:1728).
 //

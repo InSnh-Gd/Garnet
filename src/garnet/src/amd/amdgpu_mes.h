@@ -884,6 +884,7 @@ static_assert(offsetof(MES_ResetQueue, flags) == 4 && offsetof(MES_ResetQueue, g
               "MES_ResetQueue: the upstream MESAPI__RESET offsets (measured with clang on mes_v12_api_def.h)");
 // RESET flags (bit positions, mes_v12_api_def.h:550-560): 0 reset_queue_only, 1 hang_detect_then_reset, 2 hang_detect_only, 3 reset_legacy_gfx,
 // 4 use_connected_queue_index, 5 use_connected_queue_index_p1.
+constexpr uint32_t kResetFlag_reset_queue_only = 1u << 0;
 constexpr uint32_t kResetFlag_reset_legacy_gfx = 1u << 3;
 // mes_v12_0_unmap_legacy_queue (mes_v12_0.c:762-766): remove_queue_after_reset is set only for a reset-time unmap and only from sched version 0x5a.
 constexpr uint32_t kMES_RemoveAfterResetMinVersion = 0x5au;
@@ -893,6 +894,24 @@ constexpr uint32_t kMESQueueType_GFX     = 0;
 constexpr uint32_t kMESQueueType_COMPUTE = 1;
 constexpr uint32_t kMESQueueType_SDMA    = 2;
 constexpr uint32_t kMESQueueType_SCHQ    = 3;
+
+inline void mes_build_reset_legacy_compute_queue_pkt(MES_ResetQueue &pkt,
+                                                     uint32_t doorbell_offset) {
+    pkt = MES_ResetQueue{};
+    pkt.header.u32All   = mes_api_header(kMES_API_TYPE_SCHEDULER,
+                                         MESSchOp::RESET,
+                                         kMES_API_FRAME_DWORDS);
+    pkt.flags           = kResetFlag_reset_queue_only;
+    pkt.doorbell_offset = doorbell_offset;
+    pkt.queue_type      = kMESQueueType_COMPUTE;
+}
+
+constexpr uint32_t mes_remove_after_reset_flags(bool reset_acked, uint32_t sched_version) {
+    return kRemoveQueueFlag_unmap_legacy_queue |
+           ((reset_acked && (sched_version & kMES_VERSION_MASK) >= kMES_RemoveAfterResetMinVersion)
+                ? kRemoveQueueFlag_remove_after_reset
+                : 0u);
+}
 
 //------------------------------------------------------------------
 // Inputs for the high-level helpers.
@@ -959,6 +978,12 @@ kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &m
                                          uint32_t pipe_id, uint32_t queue_id, uint32_t vmid,
                                          uint64_t mqd_addr, uint32_t doorbell_offset,
                                          uint64_t wptr_addr);
+// GFX12 CP firmware has no in-band pipe reset (gfx_v12_pipe_reset_support() == false);
+// MESAPI__RESET (reset_queue_only) + REMOVE_QUEUE (remove_queue_after_reset on sched >= 0x5a)
+// is the sole queue-level compute recovery before falling back to global GPU HUNG.
+kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContext &mes,
+                                             uint32_t pipe_id, uint32_t queue_id,
+                                             uint32_t doorbell_offset);
 
 // Program CP_MES_DOORBELL_CONTROL{1..5} with the 5 aggregated
 // doorbell offsets + CP_HQD_GFX_CONTROL.DB_UPDATED_MSG_EN.
