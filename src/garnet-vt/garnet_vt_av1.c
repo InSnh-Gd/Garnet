@@ -51,7 +51,7 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
             parameters->operatingPointIdc[op] = (uint16_t)av1_read(&reader, 12);
             const unsigned level = av1_read(&reader, 5);
             const unsigned tier = level > 7 ? av1_read(&reader, 1) : 0;
-            if (op == 0 && ((level > 23 && level != 31) || level != (config[1] & 31u) || tier != config[2] >> 7))
+            if (op == 0 && ((level > 23 && level != 31) || (config && (level != (config[1] & 31u) || tier != config[2] >> 7))))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             if (delayBits && av1_read(&reader, 1)) {
                 parameters->opDecoderModelMask |= 1u << op;
@@ -63,7 +63,7 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
         }
     } else {
         const unsigned level = av1_read(&reader, 5);
-        if ((level > 23 && level != 31) || level != (config[1] & 31u) || (config[2] >> 7))
+        if ((level > 23 && level != 31) || (config && (level != (config[1] & 31u) || (config[2] >> 7))))
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
     seq->frame_width_bits_minus_1 = av1_read(&reader, 4);
@@ -119,10 +119,59 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
     color->flags.separate_uv_delta_q = av1_read(&reader, 1);
     seq->flags.film_grain_params_present = av1_read(&reader, 1);
     if (color->chroma_sample_position == STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_RESERVED ||
-        color->chroma_sample_position != (config[2] & 3u) || (color->BitDepth == 10) != !!(config[2] & 0x40u) ||
+        (config && (color->chroma_sample_position != (config[2] & 3u) || (color->BitDepth == 10) != !!(config[2] & 0x40u))) ||
         av1_read(&reader, 1) != 1 || reader.bits - reader.index > 7 || av1_read(&reader, reader.bits - reader.index) || reader.invalid)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     seq->pColorConfig = color;
+    return VK_SUCCESS;
+}
+
+void garnet_vt_av1_rebind_parameters(struct garnet_vt_av1_parameters *parameters) {
+    parameters->sequence.pColorConfig = &parameters->color;
+    parameters->sequence.pTimingInfo = parameters->sequence.flags.timing_info_present_flag ? &parameters->timing : NULL;
+    parameters->info = (VkVideoDecodeAV1SessionParametersCreateInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        .pStdSequenceHeader = &parameters->sequence,
+    };
+}
+
+VkResult garnet_vt_av1_parse_sequence(struct garnet_vt_av1_parameters *parameters, const uint8_t *payload, size_t bytes) {
+    *parameters = (struct garnet_vt_av1_parameters){0};
+    if (!payload || !bytes || bytes > sizeof(parameters->sequencePayload))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const VkResult result = read_sequence(parameters, payload, bytes, NULL);
+    if (result != VK_SUCCESS) return result;
+    memcpy(parameters->sequencePayload, payload, bytes);
+    parameters->sequenceBytes = (uint16_t)bytes;
+    garnet_vt_av1_rebind_parameters(parameters);
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_av1_replace_parameters(const struct garnet_video_device *device, struct garnet_vt_session *session,
+                                          struct garnet_vt_av1_parameters *parameters, const uint8_t *payload, size_t bytes) {
+    if (!device || !device->device || !device->getDeviceProcAddr || !session || !session->handle ||
+        session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR || !parameters)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    struct garnet_vt_av1_parameters next;
+    const VkResult parsed = garnet_vt_av1_parse_sequence(&next, payload, bytes);
+    if (parsed != VK_SUCCESS) return parsed;
+    PFN_vkCreateVideoSessionParametersKHR createParameters = (PFN_vkCreateVideoSessionParametersKHR)
+        device->getDeviceProcAddr(device->device, "vkCreateVideoSessionParametersKHR");
+    PFN_vkDestroyVideoSessionParametersKHR destroyParameters = (PFN_vkDestroyVideoSessionParametersKHR)
+        device->getDeviceProcAddr(device->device, "vkDestroyVideoSessionParametersKHR");
+    if (!createParameters || !destroyParameters) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkVideoSessionParametersCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        .pNext = &next.info,
+        .videoSession = session->handle,
+    };
+    VkVideoSessionParametersKHR handle = VK_NULL_HANDLE;
+    const VkResult created = createParameters(device->device, &info, NULL, &handle);
+    if (created != VK_SUCCESS) return created;
+    if (session->parameters) destroyParameters(device->device, session->parameters, NULL);
+    session->parameters = handle;
+    *parameters = next;
+    garnet_vt_av1_rebind_parameters(parameters);
     return VK_SUCCESS;
 }
 

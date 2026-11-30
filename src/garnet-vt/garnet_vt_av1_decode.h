@@ -24,14 +24,20 @@ struct garnet_vt_av1_dpb {
 struct garnet_vt_av1_tu_result {
     uint32_t frameCount;
     uint32_t decodeCount;
+    const uint8_t *sequencePayload;
+    uint16_t sequenceBytes;
+    uint16_t dpbWrittenMask;
     uint8_t mirrorAllocMask;
     uint8_t mirrorWrittenMask;
     bool needsScratchOutput;
     bool hasOutput;
     bool outputIsMirror;
     int8_t outputMirrorIndex;
+    int8_t outputDpbSlot;
     bool outputWasWritten;
 };
+
+typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
 
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
@@ -40,10 +46,11 @@ VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *paramet
 VkResult garnet_vt_record_av1_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                  const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,
                                  const struct garnet_vt_bitstream *bitstream, size_t bytes, VkExtent2D codedExtent,
-                                 const struct garnet_vt_optimal_image *scratchOutput,
-                                 const struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
-                                 const VkVideoPictureResourceInfoKHR *slots,
+                                 struct garnet_vt_optimal_image *scratchOutput,
+                                 struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                                 struct garnet_vt_optimal_image dpbImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
                                  const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending,
+                                 garnet_vt_av1_flush_fn flushVideo, void *flushContext,
                                  struct garnet_vt_av1_tu_result *resultOut);
 
 VkResult garnet_vt_record_av1_decode(const struct garnet_video_device *device, const struct garnet_vt_session *session,

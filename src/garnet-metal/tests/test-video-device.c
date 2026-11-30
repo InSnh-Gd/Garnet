@@ -326,9 +326,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL new_video_image(VkDevice device, const VkI
         assert(info->sharingMode == VK_SHARING_MODE_EXCLUSIVE);
     } else {
         const bool isDecode = (info->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) != 0;
-        const VkImageUsageFlags expected = isDecode
+        VkImageUsageFlags expected = isDecode
             ? (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
             : (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (isDecode && profiles->pProfiles->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
+            expected |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
         assert(info->usage == expected && info->sharingMode == VK_SHARING_MODE_CONCURRENT &&
                info->queueFamilyIndexCount == 2 && info->pQueueFamilyIndices[0] == 1 && info->pQueueFamilyIndices[1] == 2);
     }
@@ -638,8 +640,17 @@ static void test_surface_image(void) {
     assert(garnet_vt_retire_surface_image(&device, &picture, 0) == VK_SUCCESS);
     garnet_vt_destroy_optimal_image(&video, &mirror);
 
+    /* AV1 decode optimal mirrors/scratch carry DECODE_DPB_BIT_KHR so VCN 5.0 selects Tier 3. */
+    const VkVideoProfileInfoKHR av1DecodeProfile = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+        .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+    };
+    assert(garnet_vt_create_optimal_image(&video, &av1DecodeProfile, (VkExtent2D){64, 16},
+                                          VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, true, &mirror) == VK_SUCCESS);
+    garnet_vt_destroy_optimal_image(&video, &mirror);
+
     garnet_vt_destroy_output_pool(&video, &pool);
-    assert(destroyedPictures == 4 && destroyedViews == 4);
+    assert(destroyedPictures == 5 && destroyedViews == 5);
     assert(garnet_vt_import_purge(&device) && !retainedOwners);
 
     /* Native DPB creation stays EXCLUSIVE and untouched by transfer usage. */
@@ -2332,6 +2343,42 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL av1_tu_proc(VkDevice device, con
     return NULL;
 }
 
+static unsigned replaceCreateCalls, replaceDestroyCalls;
+static bool replaceFailCreate;
+static VkVideoSessionParametersKHR replaceDestroyedHandle;
+
+static VKAPI_ATTR VkResult VKAPI_CALL replace_create_params(VkDevice device,
+        const VkVideoSessionParametersCreateInfoKHR *info,
+        const VkAllocationCallbacks *allocator, VkVideoSessionParametersKHR *out) {
+    assert(device && !allocator && info->sType == VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR &&
+           info->videoSession == (VkVideoSessionKHR)(uintptr_t)4 && info->pNext);
+    const VkVideoDecodeAV1SessionParametersCreateInfoKHR *av1 = info->pNext;
+    assert(av1->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR && av1->pStdSequenceHeader);
+    ++replaceCreateCalls;
+    if (replaceFailCreate) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = (VkVideoSessionParametersKHR)(uintptr_t)(100 + replaceCreateCalls);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL replace_destroy_params(VkDevice device, VkVideoSessionParametersKHR handle,
+        const VkAllocationCallbacks *allocator) {
+    assert(device && !allocator && handle);
+    ++replaceDestroyCalls;
+    replaceDestroyedHandle = handle;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL replace_params_proc(VkDevice device, const char *name) {
+    assert(device);
+    if (!strcmp(name, "vkCreateVideoSessionParametersKHR")) return (PFN_vkVoidFunction)&replace_create_params;
+    if (!strcmp(name, "vkDestroyVideoSessionParametersKHR")) return (PFN_vkVoidFunction)&replace_destroy_params;
+    return NULL;
+}
+
+static VkResult test_av1_flush_cb(void *context) {
+    ++(*(unsigned *)context);
+    return VK_SUCCESS;
+}
+
 static void test_av1_tu_and_mirrors(void) {
     const struct garnet_video_device device = {
         .device = (VkDevice)(uintptr_t)2,
@@ -2345,13 +2392,17 @@ static void test_av1_tu_and_mirrors(void) {
         .bitstreamOffsetAlignment = 128,
     };
     const VkExtent2D extent = {64, 64};
-    VkVideoPictureResourceInfoKHR dpbSlots[9];
+    struct garnet_vt_optimal_image dpbImages[9];
     for (unsigned i = 0; i < 9; ++i) {
-        dpbSlots[i] = (VkVideoPictureResourceInfoKHR){
-            .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
-            .codedExtent = extent,
-            .baseArrayLayer = i,
-            .imageViewBinding = (VkImageView)(uintptr_t)(100 + i),
+        dpbImages[i] = (struct garnet_vt_optimal_image){
+            .image = (VkImage)(uintptr_t)(50 + i),
+            .view = (VkImageView)(uintptr_t)(100 + i),
+            .resource = {
+                .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+                .codedExtent = extent,
+                .imageViewBinding = (VkImageView)(uintptr_t)(100 + i),
+            },
+            .layout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
     }
     struct garnet_vt_optimal_image mirrors[8];
@@ -2367,7 +2418,7 @@ static void test_av1_tu_and_mirrors(void) {
             .layout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
     }
-    const struct garnet_vt_optimal_image scratch = {
+    struct garnet_vt_optimal_image scratch = {
         .image = (VkImage)(uintptr_t)299,
         .view = (VkImageView)(uintptr_t)399,
         .resource = {
@@ -2392,7 +2443,7 @@ static void test_av1_tu_and_mirrors(void) {
            params.bufferRemovalTimeLengthMinus1 == 3 &&
            params.framePresentationTimeLengthMinus1 == 5);
 
-    /* 2. Keyframe (OH=0, id=1, refresh=0xFF, grain=0) -> allocates mirror 0. */
+    /* 2. Keyframe (OH=0, id=1, refresh=0xFF, grain=0) -> Tier-3 COINCIDE directly on dpbImages[0], no mirror allocated. */
     struct garnet_vt_av1_dpb dpb = {0}, next = {0};
     struct garnet_vt_av1_tu_result summary = {0}, tuRes = {0};
     struct av1_test_frame_spec fKey = {
@@ -2402,17 +2453,20 @@ static void test_av1_tu_and_mirrors(void) {
     };
     size_t len = av1_append_test_frame_obu(staging, 0, &fKey);
     assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
-    assert(summary.frameCount == 1 && summary.decodeCount == 1 && summary.mirrorAllocMask == 1u &&
-           !summary.needsScratchOutput && summary.hasOutput && summary.outputIsMirror &&
-           summary.outputMirrorIndex == 0 && summary.outputWasWritten);
+    assert(summary.frameCount == 1 && summary.decodeCount == 1 && !summary.mirrorAllocMask &&
+           !summary.needsScratchOutput && summary.hasOutput && !summary.outputIsMirror &&
+           summary.outputDpbSlot == 0 && summary.outputWasWritten);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     assert(av1Cap.decodeCount == 1 && av1Cap.resetCount == 1 && av1Cap.frameIds[0] == 1 &&
-           av1Cap.dstViews[0] == mirrors[0].view && !av1Cap.hasGrain[0]);
+           av1Cap.dstViews[0] == dpbImages[0].view && !av1Cap.hasGrain[0] &&
+           dpbImages[0].layout == VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
+    dpbImages[0].layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; /* simulate transfer download */
     dpb = next;
 
-    /* 3. Hidden-only TU with showable_frame=1 & apply_grain=1 (OH=8, id=2, refresh slot 1, ROTZOOM global motion). */
+    /* 3. Hidden-only TU with showable_frame=1 & apply_grain=1 (OH=8, id=2, refresh slot 1, ROTZOOM global motion):
+     *    DISTINCT: un-grained ref in dpbImages[1], grained output in mirrors[0]; transitions dpbImages[0] back to DPB. */
     struct av1_test_frame_spec fHiddenGrain = {
         .frameType = 1, .showFrame = false, .showableFrame = true, .orderHint = 8,
         .primaryRef = 7, .refreshFlags = 0x02, .refIdx = {0, 0, 0, 0, 0, 0, 0},
@@ -2426,12 +2480,15 @@ static void test_av1_tu_and_mirrors(void) {
     len = av1_append_test_frame_obu(staging, 0, &fHiddenGrain);
     assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
     assert(summary.frameCount == 1 && summary.decodeCount == 1 && !summary.hasOutput &&
-           summary.mirrorAllocMask == (1u << 1) && !summary.needsScratchOutput);
+           summary.mirrorAllocMask == (1u << 0) && !summary.needsScratchOutput);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     assert(av1Cap.decodeCount == 1 && !av1Cap.resetCount && !tuRes.hasOutput &&
-           av1Cap.dstViews[0] == mirrors[1].view && av1Cap.hasGrain[0] && av1Cap.grainSeed[0] == 0x4321 &&
+           av1Cap.dstViews[0] == mirrors[0].view && av1Cap.hasGrain[0] && av1Cap.grainSeed[0] == 0x4321 &&
+           dpbImages[0].layout == VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR &&
+           dpbImages[1].layout == VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR &&
+           mirrors[0].layout == VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR &&
            av1Cap.expectedFrameIds[0][0] == 1 &&
            av1Cap.gm[0].GmType[1] == 2 /* ROTZOOM */ &&
            av1Cap.gm[0].gm_params[1][0] == (4 << 10) && av1Cap.gm[0].gm_params[1][1] == (-3 << 10) &&
@@ -2439,14 +2496,9 @@ static void test_av1_tu_and_mirrors(void) {
            av1Cap.gm[0].gm_params[1][4] == (-2 << 4) && av1Cap.gm[0].gm_params[1][5] == ((1 << 16) + (5 << 4)));
     dpb = next;
 
-    /* 4. Multi-Frame OBU TU:
-     *    Frame A: hidden non-showable (OH=4, id=3, refresh slot 2, apply_grain skipped by spec 5.9.30, AFFINE GM
-     *             delta-predicted from slot 1 via primary_ref_frame=0!)
-     *    Frame B: shown inter (OH=2, id=4, refresh slot 3, frame_refs_short_signaling=1, TRANSLATION GM low-prec)
-     *    Ref slots before Frame B: slot 0 OH=0, slot 1 OH=8, slot 2 OH=4, slots 3..7 OH=0 (all map to dpb slot 0).
-     *    With cur OH=2, lastIdx=0 (OH=0), goldIdx=3 (OH=0):
-     *      backward (>=2): slot 1 (OH=8) latest -> ALTREF; slot 2 (OH=4) earliest -> BWDREF;
-     *      forward (<2): remaining slots 4..7 have OH=0 -> LAST2, LAST3, ALTREF2. */
+    /* 4. Multi-Frame OBU TU with flushVideo callback (1 flush between 2 frames):
+     *    Frame A: hidden non-showable (OH=4, id=3, refresh slot 2, AFFINE GM delta-predicted from slot 1) -> dpbImages[2]
+     *    Frame B: shown inter (OH=2, id=4, refresh slot 3, short_signaling=1, TRANSLATION GM) -> dpbImages[3] */
     struct av1_test_frame_spec fHiddenAffine = {
         .frameType = 1, .showFrame = false, .showableFrame = false, .orderHint = 4,
         .primaryRef = 0, .refreshFlags = 0x04, .refIdx = {1, 0, 0, 0, 0, 0, 0},
@@ -2471,59 +2523,59 @@ static void test_av1_tu_and_mirrors(void) {
     len = av1_append_test_frame_obu(staging, len, &fShownShort);
     assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
     assert(summary.frameCount == 2 && summary.decodeCount == 2 && summary.hasOutput &&
-           summary.outputIsMirror && summary.outputMirrorIndex == 3 && summary.outputWasWritten &&
-           summary.mirrorAllocMask == ((1u << 2) | (1u << 3)));
+           !summary.outputIsMirror && summary.outputDpbSlot == 3 && summary.outputWasWritten &&
+           !summary.mirrorAllocMask);
     av1Cap = (struct av1_tu_capture){0};
+    unsigned flushes = 0;
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
-    assert(av1Cap.decodeCount == 2 && av1Cap.beginCount == 2 && av1Cap.endCount == 2 &&
-           av1Cap.dpbBarriers == 1 && av1Cap.imageBarriers == 2 &&
-           av1Cap.dstViews[0] == mirrors[2].view && av1Cap.dstViews[1] == mirrors[3].view &&
+                                   &scratch, mirrors, dpbImages, &dpb, &next, &test_av1_flush_cb, &flushes, &tuRes) == VK_SUCCESS);
+    assert(flushes == 1 && av1Cap.decodeCount == 2 && av1Cap.beginCount == 2 && av1Cap.endCount == 2 &&
+           av1Cap.dpbBarriers == 0 && av1Cap.imageBarriers == 2 &&
+           av1Cap.dstViews[0] == dpbImages[2].view && av1Cap.dstViews[1] == dpbImages[3].view &&
            !av1Cap.hasGrain[0] && !av1Cap.hasGrain[1]);
     /* Verify AFFINE global motion delta-prediction on frame 0. */
     assert(av1Cap.gm[0].GmType[1] == 3 /* AFFINE */ &&
            av1Cap.gm[0].gm_params[1][0] == (6 << 10) && av1Cap.gm[0].gm_params[1][1] == (-2 << 10) &&
            av1Cap.gm[0].gm_params[1][2] == ((1 << 16) + (7 << 4)) && av1Cap.gm[0].gm_params[1][3] == (3 << 4) &&
            av1Cap.gm[0].gm_params[1][4] == (-1 << 4) && av1Cap.gm[0].gm_params[1][5] == ((1 << 16) + (4 << 4)));
-    /* Verify AV1 7.8 set_frame_refs() derived slots + TRANSLATION GM on frame 1:
-     * LAST(0)=dpb0, LAST2(1)=dpb0, LAST3(2)=dpb0, GOLDEN(3)=dpb0, BWDREF(4)=dpb2(slot 2 OH=4), ALTREF2(5)=dpb0, ALTREF(6)=dpb1(slot 1 OH=8). */
+    /* Verify AV1 7.8 set_frame_refs() derived slots + TRANSLATION GM on frame 1. */
     assert(av1Cap.refSlots[1][0] == 0 && av1Cap.refSlots[1][3] == 0 &&
            av1Cap.refSlots[1][4] == 2 && av1Cap.refSlots[1][6] == 1 &&
            av1Cap.gm[1].GmType[1] == 1 /* TRANSLATION */ &&
            av1Cap.gm[1].gm_params[1][0] == (-5 << 14) && av1Cap.gm[1].gm_params[1][1] == (7 << 14));
     dpb = next;
 
-    /* 5. show_existing_frame == 1 for apply_grain==1 hidden frame (slot 1 -> mirror 1): 0 VCN decodes! */
+    /* 5. show_existing_frame == 1 for apply_grain==1 hidden frame (slot 1 -> mirror 0): 0 VCN decodes! */
     struct av1_test_frame_spec fShowGrain1 = {
         .showExisting = true, .showExistingIdx = 1, .decoderModel = true, .frameIds = true, .frameId = 2,
     };
     len = av1_append_test_frame_obu(staging, 0, &fShowGrain1);
     assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
     assert(summary.frameCount == 1 && summary.decodeCount == 0 && summary.hasOutput &&
-           summary.outputIsMirror && summary.outputMirrorIndex == 1 && !summary.outputWasWritten);
+           summary.outputIsMirror && summary.outputMirrorIndex == 0 && !summary.outputWasWritten);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, VK_NULL_HANDLE, &bitstream, len, extent,
-                                   NULL, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   NULL, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     assert(av1Cap.decodeCount == 0 && av1Cap.beginCount == 0 && av1Cap.endCount == 0 &&
            tuRes.decodeCount == 0 && tuRes.hasOutput && tuRes.outputIsMirror &&
-           tuRes.outputMirrorIndex == 1 && !tuRes.outputWasWritten);
+           tuRes.outputMirrorIndex == 0 && !tuRes.outputWasWritten);
     dpb = next;
 
-    /* 6. show_existing_frame == 1 for apply_grain==0 keyframe (slot 0 -> mirror 0):
-     *    0 VCN decodes AND refreshes all 8 logical ref slots + mirrors (AV1 spec 5.9.2 KEY_FRAME rule)! */
+    /* 6. show_existing_frame == 1 for apply_grain==0 keyframe (slot 0 -> dpbImages[0]):
+     *    0 VCN decodes AND refreshes all 8 logical ref slots (AV1 spec 5.9.2 KEY_FRAME rule)! */
     struct av1_test_frame_spec fShowGrain0Key = {
         .showExisting = true, .showExistingIdx = 0, .decoderModel = true, .frameIds = true, .frameId = 1,
     };
     len = av1_append_test_frame_obu(staging, 0, &fShowGrain0Key);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, VK_NULL_HANDLE, &bitstream, len, extent,
-                                   NULL, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
-    assert(av1Cap.decodeCount == 0 && tuRes.hasOutput && tuRes.outputIsMirror &&
-           tuRes.outputMirrorIndex == 0 && !tuRes.outputWasWritten);
-    for (unsigned i = 0; i < 8; ++i) assert(next.map[i] == 0 && next.mirrorMap[i] == 0);
+                                   NULL, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 0 && tuRes.hasOutput && !tuRes.outputIsMirror &&
+           tuRes.outputDpbSlot == 0 && !tuRes.outputWasWritten);
+    for (unsigned i = 0; i < 8; ++i) assert(next.map[i] == 0 && next.mirrorMap[i] == UINT8_MAX);
     dpb = next;
 
-    /* 7. Non-reference shown frame (refresh_frame_flags=0): uses scratchOutput, preserves all mirrors. */
+    /* 7. Non-reference shown frame (refresh_frame_flags=0): COINCIDE on scratchOutput, preserves all DPB slots. */
     struct av1_test_frame_spec fNoRef = {
         .frameType = 1, .showFrame = true, .orderHint = 10, .primaryRef = 7, .refreshFlags = 0x00,
         .refIdx = {0, 0, 0, 0, 0, 0, 0},
@@ -2533,57 +2585,117 @@ static void test_av1_tu_and_mirrors(void) {
     len = av1_append_test_frame_obu(staging, 0, &fNoRef);
     assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
     assert(summary.needsScratchOutput && !summary.mirrorAllocMask && summary.hasOutput &&
-           !summary.outputIsMirror && summary.outputMirrorIndex == -1);
+           !summary.outputIsMirror && summary.outputMirrorIndex == -1 && summary.outputDpbSlot == -1);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     assert(av1Cap.decodeCount == 1 && av1Cap.dstViews[0] == scratch.view &&
            !memcmp(next.mirrorMap, dpb.mirrorMap, sizeof(dpb.mirrorMap)));
     dpb = next;
 
-    /* 8. 8-slot pigeonhole mirror allocation: fill slots 1..7 with distinct frames, then overwrite slot 0 -> reuses mirror 0! */
-    const size_t simpleCfgLen = av1_build_seq_config(cfg, false, false, false);
-    assert(garnet_vt_av1_config(&params, cfg, simpleCfgLen) == VK_SUCCESS);
+    /* 8. 8-slot pigeonhole mirror allocation with apply_grain==1: fill slots 0..7, overwrite slot 0 -> reuses mirror 0! */
+    const size_t grainSimpleCfgLen = av1_build_seq_config(cfg, false, false, true);
+    assert(garnet_vt_av1_config(&params, cfg, grainSimpleCfgLen) == VK_SUCCESS);
     dpb = (struct garnet_vt_av1_dpb){0};
-    struct av1_test_frame_spec fSimple = { .frameType = 0, .showFrame = true, .orderHint = 250, .refreshFlags = 0xff };
+    struct av1_test_frame_spec fSimple = {
+        .frameType = 0, .showFrame = true, .orderHint = 250, .refreshFlags = 0xff,
+        .seqFilmGrain = true, .applyGrain = true, .grainSeed = 1,
+    };
     len = av1_append_test_frame_obu(staging, 0, &fSimple);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     dpb = next;
     for (unsigned slot = 1; slot < 8; ++slot) {
         struct av1_test_frame_spec fFill = {
             .frameType = 1, .showFrame = false, .showableFrame = true, .orderHint = (uint8_t)(250u + slot),
             .primaryRef = 7, .refreshFlags = (uint8_t)(1u << slot), .refIdx = {0, 0, 0, 0, 0, 0, 0},
+            .seqFilmGrain = true, .applyGrain = true, .grainSeed = (uint16_t)(10 + slot),
         };
         len = av1_append_test_frame_obu(staging, 0, &fFill);
         av1Cap = (struct av1_tu_capture){0};
         assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                       &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                       &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
         assert(next.mirrorMap[slot] == slot);
         dpb = next;
     }
-    /* All 8 mirrors 0..7 are now live on logical slots 0..7 (OH 250..255, 0, 1);
-     * refreshing slot 0 with short_signaling across OH wrap-around (cur OH=254, last=3 (OH=253), gold=0 (OH=250))
-     * must resolve backward refs (OH=1->slot7 ALTREF, OH=254->slot4 BWDREF, OH=255->slot5 ALTREF2) and reuse mirror 0! */
+    /* Refreshing slot 0 with short_signaling across OH wrap-around reuses mirror 0 and resolves wrapped ALTREF. */
     struct av1_test_frame_spec fWrap = {
         .frameType = 1, .showFrame = true, .orderHint = 254, .primaryRef = 7, .refreshFlags = 0x01,
         .shortSignaling = true, .lastIdx = 3, .goldIdx = 0,
+        .seqFilmGrain = true, .applyGrain = true, .grainSeed = 99,
     };
     len = av1_append_test_frame_obu(staging, 0, &fWrap);
     av1Cap = (struct av1_tu_capture){0};
     assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
-                                   &scratch, mirrors, dpbSlots, &dpb, &next, &tuRes) == VK_SUCCESS);
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
     assert(tuRes.outputIsMirror && tuRes.outputMirrorIndex == 0 && next.mirrorMap[0] == 0 &&
            av1Cap.dstViews[0] == mirrors[0].view &&
-           av1Cap.refSlots[0][0] == dpb.map[3] && /* LAST = slot 3 (OH=253) */
-           av1Cap.refSlots[0][1] == dpb.map[2] && /* LAST2 = slot 2 (OH=252) */
-           av1Cap.refSlots[0][2] == dpb.map[1] && /* LAST3 = slot 1 (OH=251) */
-           av1Cap.refSlots[0][3] == dpb.map[0] && /* GOLDEN = slot 0 (OH=250) */
-           av1Cap.refSlots[0][4] == dpb.map[4] && /* BWDREF = slot 4 (OH=254) */
-           av1Cap.refSlots[0][5] == dpb.map[5] && /* ALTREF2 = slot 5 (OH=255) */
-           av1Cap.refSlots[0][6] == dpb.map[7]);  /* ALTREF = slot 7 (OH=1, wrapped!) */
+           av1Cap.refSlots[0][0] == dpb.map[3] &&
+           av1Cap.refSlots[0][1] == dpb.map[2] &&
+           av1Cap.refSlots[0][2] == dpb.map[1] &&
+           av1Cap.refSlots[0][3] == dpb.map[0] &&
+           av1Cap.refSlots[0][4] == dpb.map[4] &&
+           av1Cap.refSlots[0][5] == dpb.map[5] &&
+           av1Cap.refSlots[0][6] == dpb.map[7]);
     for (unsigned slot = 1; slot < 8; ++slot) assert(next.mirrorMap[slot] == slot);
+
+    /* 9. In-band OBU_SEQUENCE_HEADER differing in coding tools from av1C (e.g. SVT-AV1):
+     *    inspect accepts & exposes payload, replace_parameters updates session params, record succeeds;
+     *    turning film_grain_params_present from 0->1 mid-session is rejected fail-closed. */
+    uint8_t svtCfg[128];
+    const size_t svtCfgLen = av1_build_seq_config(svtCfg, true, false, false);
+    assert(garnet_vt_av1_config(&params, svtCfg, svtCfgLen) == VK_SUCCESS);
+    assert(!params.sequence.flags.film_grain_params_present);
+    uint8_t altSeqCfg[128];
+    const size_t altSeqCfgLen = av1_build_seq_config(altSeqCfg, false, false, false);
+    const size_t seqObuLen = altSeqCfgLen - 4;
+    memcpy(staging, altSeqCfg + 4, seqObuLen);
+    struct av1_test_frame_spec fInBand = { .frameType = 0, .showFrame = true, .orderHint = 0, .refreshFlags = 0xff };
+    len = av1_append_test_frame_obu(staging, seqObuLen, &fInBand);
+    dpb = (struct garnet_vt_av1_dpb){0};
+    assert(garnet_vt_inspect_av1_tu(&params, staging, len, extent, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.sequenceBytes == seqObuLen - 2 && summary.sequencePayload == staging + 2 && summary.decodeCount == 1);
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+    uint8_t grainCfg[128];
+    const size_t grainCfgLen = av1_build_seq_config(grainCfg, false, false, true);
+    memcpy(staging, grainCfg + 4, grainCfgLen - 4);
+    const size_t badLen = av1_append_test_frame_obu(staging, grainCfgLen - 4, &fInBand);
+    assert(garnet_vt_inspect_av1_tu(&params, staging, badLen, extent, &dpb, &summary) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+    struct garnet_vt_session replaceSession = {
+        .handle = (VkVideoSessionKHR)(uintptr_t)4,
+        .parameters = (VkVideoSessionParametersKHR)(uintptr_t)5,
+        .operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+        .bitstreamSizeAlignment = 256,
+        .bitstreamOffsetAlignment = 128,
+    };
+    const struct garnet_video_device replaceDevice = {
+        .device = (VkDevice)(uintptr_t)2,
+        .getDeviceProcAddr = &replace_params_proc,
+    };
+    replaceCreateCalls = replaceDestroyCalls = 0;
+    replaceDestroyedHandle = VK_NULL_HANDLE;
+    replaceFailCreate = true;
+    assert(garnet_vt_av1_replace_parameters(&replaceDevice, &replaceSession, &params,
+                                            altSeqCfg + 6, seqObuLen - 2) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(replaceSession.parameters == (VkVideoSessionParametersKHR)(uintptr_t)5 &&
+           replaceDestroyCalls == 0 && params.decoderModel);
+    replaceFailCreate = false;
+    assert(garnet_vt_av1_replace_parameters(&replaceDevice, &replaceSession, &params,
+                                            altSeqCfg + 6, seqObuLen - 2) == VK_SUCCESS);
+    assert(replaceDestroyCalls == 1 && replaceDestroyedHandle == (VkVideoSessionParametersKHR)(uintptr_t)5 &&
+           replaceSession.parameters == (VkVideoSessionParametersKHR)(uintptr_t)102 &&
+           params.sequenceBytes == seqObuLen - 2 && !params.decoderModel &&
+           params.sequence.pColorConfig == &params.color && params.info.pStdSequenceHeader == &params.sequence);
+    memcpy(staging, altSeqCfg + 4, seqObuLen);
+    len = av1_append_test_frame_obu(staging, seqObuLen, &fInBand);
+    av1Cap = (struct av1_tu_capture){0};
+    assert(garnet_vt_record_av1_tu(&device, &session, &params, commands, &bitstream, len, extent,
+                                   &scratch, mirrors, dpbImages, &dpb, &next, NULL, NULL, &tuRes) == VK_SUCCESS);
+    assert(av1Cap.decodeCount == 1 && !tuRes.outputIsMirror && tuRes.outputDpbSlot == 0);
 }
 
 static void test_rate_control(void) {

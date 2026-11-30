@@ -18,5 +18,9 @@ struct garnet_vt_av1_parameters {
 };
 
 VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const uint8_t *configuration, size_t bytes);
+VkResult garnet_vt_av1_parse_sequence(struct garnet_vt_av1_parameters *parameters, const uint8_t *payload, size_t bytes);
+void garnet_vt_av1_rebind_parameters(struct garnet_vt_av1_parameters *parameters);
+VkResult garnet_vt_av1_replace_parameters(const struct garnet_video_device *device, struct garnet_vt_session *session,
+                                          struct garnet_vt_av1_parameters *parameters, const uint8_t *payload, size_t bytes);
 VkResult garnet_vt_av1_decode_session(const struct garnet_video_device *device,
                                      const struct garnet_vt_av1_parameters *parameters, struct garnet_vt_session *session);

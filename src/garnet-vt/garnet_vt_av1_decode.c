@@ -831,9 +831,11 @@ static VkResult emit_dpb_decode_barrier(const struct garnet_video_device *device
 static VkResult commit_or_record_frame(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                        VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
                                        VkDeviceSize paddedRange, const VkVideoPictureResourceInfoKHR *fallbackDst,
-                                       const struct garnet_vt_optimal_image *scratchOutput,
-                                       const struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
-                                       const VkVideoPictureResourceInfoKHR *slots,
+                                       struct garnet_vt_optimal_image *scratchOutput,
+                                       struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                                       struct garnet_vt_optimal_image dpbImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
+                                       const VkVideoPictureResourceInfoKHR *legacySlots,
+                                       garnet_vt_av1_flush_fn flushVideo, void *flushContext,
                                        struct av1_frame *frame, struct garnet_vt_av1_dpb *working,
                                        struct garnet_vt_av1_tu_result *summary, bool record) {
     if (frame->showExisting) {
@@ -841,7 +843,8 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         const uint8_t mirrorIdx = working->mirrorMap[frame->showExistingIdx];
         if (refSlot >= STD_VIDEO_AV1_NUM_REF_FRAMES + 1 || !working->slots[refSlot].valid)
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        if (mirrors && mirrorIdx >= STD_VIDEO_AV1_NUM_REF_FRAMES)
+        const bool isMirror = working->slots[refSlot].applyGrain;
+        if (isMirror && mirrorIdx >= STD_VIDEO_AV1_NUM_REF_FRAMES)
             return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
         if (working->slots[refSlot].info.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY) {
             for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
@@ -851,10 +854,12 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         }
         if (summary->hasOutput) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         summary->hasOutput = true;
-        summary->outputIsMirror = true;
-        summary->outputMirrorIndex = (int8_t)(mirrorIdx < STD_VIDEO_AV1_NUM_REF_FRAMES ? mirrorIdx : -1);
-        summary->outputWasWritten = mirrorIdx < STD_VIDEO_AV1_NUM_REF_FRAMES &&
-                                    (summary->mirrorWrittenMask & (1u << mirrorIdx)) != 0;
+        summary->outputIsMirror = isMirror;
+        summary->outputMirrorIndex = isMirror ? (int8_t)mirrorIdx : -1;
+        summary->outputDpbSlot = isMirror ? -1 : (int8_t)refSlot;
+        summary->outputWasWritten = isMirror
+            ? (summary->mirrorWrittenMask & (1u << mirrorIdx)) != 0
+            : (summary->dpbWrittenMask & (1u << refSlot)) != 0;
         ++summary->frameCount;
         return VK_SUCCESS;
     }
@@ -883,7 +888,11 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
     if (used & ~live) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const unsigned slot = (unsigned)__builtin_ctz(~live);
 
-    const bool useMirror = frame->standard.refresh_frame_flags != 0;
+    const bool isRef = frame->standard.refresh_frame_flags != 0;
+    const bool applyGrain = frame->standard.flags.apply_grain != 0;
+    /* VCN 5.0 Tier 3 (UNIFIED_DT) writes non-grain references directly to decode target (coincide),
+     * and only separates un-grained DPB vs grained output when apply_grain == 1. */
+    const bool useMirror = isRef && applyGrain;
     uint8_t mirrorIdx = UINT8_MAX;
     if (useMirror) {
         const int8_t protectedMirror = (summary->hasOutput && summary->outputIsMirror) ? summary->outputMirrorIndex : -1;
@@ -892,9 +901,11 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
             return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
         summary->mirrorAllocMask |= (uint8_t)(1u << mirrorIdx);
         summary->mirrorWrittenMask |= (uint8_t)(1u << mirrorIdx);
-    } else {
+    } else if (!isRef) {
         summary->needsScratchOutput = true;
     }
+    if (isRef || applyGrain)
+        summary->dpbWrittenMask |= (uint16_t)(1u << slot);
 
     struct garnet_vt_av1_dpb next = *working;
     next.initialized = true;
@@ -914,40 +925,88 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         summary->hasOutput = true;
         summary->outputIsMirror = useMirror;
         summary->outputMirrorIndex = useMirror ? (int8_t)mirrorIdx : -1;
+        summary->outputDpbSlot = (isRef && !applyGrain) ? (int8_t)slot : -1;
         summary->outputWasWritten = true;
     }
 
     if (record) {
-        if (!slots[slot].imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        if (summary->decodeCount > 0) {
+            if (flushVideo) {
+                const VkResult fl = flushVideo(flushContext);
+                if (fl != VK_SUCCESS) return fl;
+            } else {
+                const VkResult bar = emit_dpb_decode_barrier(device, commands);
+                if (bar != VK_SUCCESS) return bar;
+            }
+        }
         const VkVideoPictureResourceInfoKHR *dstResource = fallbackDst;
-        VkImage dstImage = VK_NULL_HANDLE;
-        if (mirrors) {
-            if (useMirror) {
-                if (!mirrors[mirrorIdx].image || !mirrors[mirrorIdx].resource.imageViewBinding)
+        const VkVideoPictureResourceInfoKHR *setupResource = legacySlots ? &legacySlots[slot] : NULL;
+        if (dpbImages) {
+            for (unsigned r = live; r;) {
+                const unsigned idx = (unsigned)__builtin_ctz(r);
+                r &= r - 1;
+                if (!dpbImages[idx].image || !dpbImages[idx].resource.imageViewBinding)
                     return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-                dstResource = &mirrors[mirrorIdx].resource;
-                dstImage = mirrors[mirrorIdx].image;
+                if (dpbImages[idx].layout != VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR) {
+                    const VkResult tr = garnet_vt_record_image_transition(
+                        device, commands, dpbImages[idx].image, dpbImages[idx].layout,
+                        VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR);
+                    if (tr != VK_SUCCESS) return tr;
+                    dpbImages[idx].layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
+                }
+            }
+            if (!dpbImages[slot].image || !dpbImages[slot].resource.imageViewBinding)
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            const VkPipelineStageFlags2 priorStage =
+                (summary->decodeCount && !flushVideo) ? VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR : VK_PIPELINE_STAGE_2_NONE;
+            const VkAccessFlags2 priorAccess =
+                (summary->decodeCount && !flushVideo) ? VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR : VK_ACCESS_2_NONE;
+            if (isRef && !applyGrain) {
+                setupResource = &dpbImages[slot].resource;
+                dstResource = &dpbImages[slot].resource;
+                const VkResult tr = garnet_vt_record_image_transition(
+                    device, commands, dpbImages[slot].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, priorStage, priorAccess,
+                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+                if (tr != VK_SUCCESS) return tr;
+                dpbImages[slot].layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
+            } else if (applyGrain) {
+                setupResource = &dpbImages[slot].resource;
+                const VkResult trDpb = garnet_vt_record_image_transition(
+                    device, commands, dpbImages[slot].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, priorStage, priorAccess,
+                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+                if (trDpb != VK_SUCCESS) return trDpb;
+                dpbImages[slot].layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
+                struct garnet_vt_optimal_image *outImg = useMirror ? &mirrors[mirrorIdx] : scratchOutput;
+                if (!outImg || !outImg->image || !outImg->resource.imageViewBinding)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                dstResource = &outImg->resource;
+                const VkResult trDst = garnet_vt_record_image_transition(
+                    device, commands, outImg->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, priorStage, priorAccess,
+                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+                if (trDst != VK_SUCCESS) return trDst;
+                outImg->layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
             } else {
                 if (!scratchOutput || !scratchOutput->image || !scratchOutput->resource.imageViewBinding)
                     return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                setupResource = &scratchOutput->resource;
                 dstResource = &scratchOutput->resource;
-                dstImage = scratchOutput->image;
+                const VkResult tr = garnet_vt_record_image_transition(
+                    device, commands, scratchOutput->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, priorStage, priorAccess,
+                    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+                if (tr != VK_SUCCESS) return tr;
+                scratchOutput->layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
             }
+        } else {
+            if (!setupResource || !setupResource->imageViewBinding)
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
         }
-        if (!dstResource || !dstResource->imageViewBinding) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-
-        if (summary->decodeCount > 0) {
-            const VkResult bar = emit_dpb_decode_barrier(device, commands);
-            if (bar != VK_SUCCESS) return bar;
-        }
-        if (dstImage != VK_NULL_HANDLE) {
-            const VkResult tr = garnet_vt_record_image_transition(
-                device, commands, dstImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
-                summary->decodeCount ? VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR : VK_PIPELINE_STAGE_2_NONE,
-                summary->decodeCount ? VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR : VK_ACCESS_2_NONE,
-                VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
-            if (tr != VK_SUCCESS) return tr;
-        }
+        if (!dstResource || !dstResource->imageViewBinding || !setupResource || !setupResource->imageViewBinding)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 
         VkVideoDecodeAV1DpbSlotInfoKHR codecSlots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
         VkVideoReferenceSlotInfoKHR referenceSlots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
@@ -957,7 +1016,8 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
             while (selected) {
                 const unsigned index = (unsigned)__builtin_ctz(selected);
                 selected &= selected - 1;
-                if (!slots[index].imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                const VkVideoPictureResourceInfoKHR *refRes = dpbImages ? &dpbImages[index].resource : &legacySlots[index];
+                if (!refRes->imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
                 codecSlots[boundCount] = (VkVideoDecodeAV1DpbSlotInfoKHR){
                     .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
                     .pStdReferenceInfo = &working->slots[index].info,
@@ -966,7 +1026,7 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
                     .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
                     .pNext = &codecSlots[boundCount],
                     .slotIndex = (int32_t)index,
-                    .pPictureResource = &slots[index],
+                    .pPictureResource = refRes,
                 };
                 ++boundCount;
             }
@@ -980,12 +1040,12 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
             .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
             .pNext = &codecSlots[boundCount],
             .slotIndex = (int32_t)slot,
-            .pPictureResource = &slots[slot],
+            .pPictureResource = setupResource,
         };
         referenceSlots[boundCount] = (VkVideoReferenceSlotInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
             .slotIndex = -1,
-            .pPictureResource = &slots[slot],
+            .pPictureResource = setupResource,
         };
         const VkVideoBeginCodingInfoKHR begin = {
             .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
@@ -1022,12 +1082,16 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
                             const struct garnet_vt_bitstream *bitstream, const uint8_t *sample, size_t bytes,
                             VkDeviceSize paddedRange, VkExtent2D codedExtent,
                             const VkVideoPictureResourceInfoKHR *fallbackDst,
-                            const struct garnet_vt_optimal_image *scratchOutput,
-                            const struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
-                            const VkVideoPictureResourceInfoKHR *slots,
+                            struct garnet_vt_optimal_image *scratchOutput,
+                            struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                            struct garnet_vt_optimal_image dpbImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
+                            const VkVideoPictureResourceInfoKHR *legacySlots,
+                            garnet_vt_av1_flush_fn flushVideo, void *flushContext,
                             const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending,
-                            struct garnet_vt_av1_tu_result *summary, bool record) {
-    *summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1 };
+                            struct garnet_vt_av1_tu_result *summary, bool record, bool allowSequenceUpdate) {
+    *summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    struct garnet_vt_av1_parameters active = *parameters;
+    garnet_vt_av1_rebind_parameters(&active);
     struct garnet_vt_av1_dpb working = *state;
     struct av1_frame current = {0};
     bool openFrame = false;
@@ -1055,12 +1119,29 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
         const size_t end = cursor + (size_t)size;
 
         if (type == 1) {
-            if (openFrame || size != parameters->sequenceBytes || memcmp(sample + cursor, parameters->sequencePayload, size))
-                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (openFrame) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (size != active.sequenceBytes || memcmp(sample + cursor, active.sequencePayload, size)) {
+                if (!allowSequenceUpdate || record || summary->frameCount)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                struct garnet_vt_av1_parameters candidate;
+                const VkResult parsed = garnet_vt_av1_parse_sequence(&candidate, sample + cursor, (size_t)size);
+                if (parsed != VK_SUCCESS) return parsed;
+                if (candidate.color.BitDepth != parameters->color.BitDepth ||
+                    candidate.color.flags.color_range != parameters->color.flags.color_range ||
+                    candidate.sequence.max_frame_width_minus_1 + 1u > codedExtent.width ||
+                    candidate.sequence.max_frame_height_minus_1 + 1u > codedExtent.height ||
+                    (candidate.sequence.flags.film_grain_params_present && !parameters->sequence.flags.film_grain_params_present))
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                active = candidate;
+                garnet_vt_av1_rebind_parameters(&active);
+                summary->sequencePayload = sample + cursor;
+                summary->sequenceBytes = (uint16_t)size;
+            }
         } else if (type == 3 || type == 6) {
             if (openFrame) {
                 const VkResult fl = commit_or_record_frame(device, session, commands, bitstream, paddedRange,
-                                                           fallbackDst, scratchOutput, mirrors, slots,
+                                                           fallbackDst, scratchOutput, mirrors, dpbImages,
+                                                           legacySlots, flushVideo, flushContext,
                                                            &current, &working, summary, record);
                 if (fl != VK_SUCCESS) return fl;
                 openFrame = false;
@@ -1068,7 +1149,7 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
             if (!size) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             current = (struct av1_frame){0};
             struct av1_bits reader = { .data = sample + cursor, .bits = (size_t)size * 8 };
-            if (!av1_frame_header(&reader, &current, parameters, &working, codedExtent, temporalId, spatialId))
+            if (!av1_frame_header(&reader, &current, &active, &working, codedExtent, temporalId, spatialId))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             current.info.frameHeaderOffset = (uint32_t)start;
             if (type == 3 || current.showExisting) {
@@ -1087,7 +1168,8 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
             openFrame = true;
             if (current.showExisting || current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
                 const VkResult fl = commit_or_record_frame(device, session, commands, bitstream, paddedRange,
-                                                           fallbackDst, scratchOutput, mirrors, slots,
+                                                           fallbackDst, scratchOutput, mirrors, dpbImages,
+                                                           legacySlots, flushVideo, flushContext,
                                                            &current, &working, summary, record);
                 if (fl != VK_SUCCESS) return fl;
                 openFrame = false;
@@ -1097,7 +1179,8 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             if (current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
                 const VkResult fl = commit_or_record_frame(device, session, commands, bitstream, paddedRange,
-                                                           fallbackDst, scratchOutput, mirrors, slots,
+                                                           fallbackDst, scratchOutput, mirrors, dpbImages,
+                                                           legacySlots, flushVideo, flushContext,
                                                            &current, &working, summary, record);
                 if (fl != VK_SUCCESS) return fl;
                 openFrame = false;
@@ -1119,36 +1202,38 @@ VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *paramet
     if (!parameters || !sample || !bytes || bytes > UINT32_MAX / 8 || !state || !summary)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     return walk_av1_tu(NULL, NULL, parameters, VK_NULL_HANDLE, NULL, sample, bytes, 0, codedExtent,
-                       NULL, NULL, NULL, NULL, state, NULL, summary, false);
+                       NULL, NULL, NULL, NULL, NULL, NULL, NULL, state, NULL, summary, false, true);
 }
 
 VkResult garnet_vt_record_av1_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                  const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,
                                  const struct garnet_vt_bitstream *bitstream, size_t bytes, VkExtent2D codedExtent,
-                                 const struct garnet_vt_optimal_image *scratchOutput,
-                                 const struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
-                                 const VkVideoPictureResourceInfoKHR *slots,
+                                 struct garnet_vt_optimal_image *scratchOutput,
+                                 struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                                 struct garnet_vt_optimal_image dpbImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
                                  const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending,
+                                 garnet_vt_av1_flush_fn flushVideo, void *flushContext,
                                  struct garnet_vt_av1_tu_result *resultOut) {
     if (session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     const VkDeviceSize alignment = session->bitstreamSizeAlignment;
     if (!alignment || !bytes || bytes > bitstream->bytes || bytes > UINT32_MAX / 8 ||
-        !bitstream->mapping || !bitstream->buffer || !state || !pending || state == pending)
+        !bitstream->mapping || !bitstream->buffer || !dpbImages || !state || !pending || state == pending)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const VkDeviceSize padding = (alignment - bytes % alignment) % alignment;
     if (padding > bitstream->bytes - bytes) return VK_INCOMPLETE;
 
     struct garnet_vt_av1_tu_result summary;
     const VkResult valid = walk_av1_tu(NULL, NULL, parameters, VK_NULL_HANDLE, NULL, bitstream->mapping, bytes,
-                                       0, codedExtent, NULL, NULL, mirrors, NULL, state, NULL, &summary, false);
+                                       0, codedExtent, NULL, NULL, mirrors, dpbImages, NULL, NULL, NULL,
+                                       state, NULL, &summary, false, false);
     if (valid != VK_SUCCESS) return valid;
 
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
     struct garnet_vt_av1_tu_result recorded;
     const VkResult result = walk_av1_tu(device, session, parameters, commands, bitstream, bitstream->mapping, bytes,
-                                        bytes + padding, codedExtent, NULL, scratchOutput, mirrors, slots,
-                                        state, pending, &recorded, true);
+                                        bytes + padding, codedExtent, NULL, scratchOutput, mirrors, dpbImages,
+                                        NULL, flushVideo, flushContext, state, pending, &recorded, true, false);
     if (result == VK_SUCCESS && resultOut) *resultOut = recorded;
     return result;
 }
@@ -1169,11 +1254,12 @@ VkResult garnet_vt_record_av1_decode(const struct garnet_video_device *device, c
 
     struct garnet_vt_av1_tu_result summary;
     const VkResult valid = walk_av1_tu(NULL, NULL, parameters, VK_NULL_HANDLE, NULL, bitstream->mapping, bytes,
-                                       0, destination->codedExtent, NULL, NULL, NULL, NULL, state, NULL, &summary, false);
+                                       0, destination->codedExtent, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                       state, NULL, &summary, false, false);
     if (valid != VK_SUCCESS) return valid;
 
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
     return walk_av1_tu(device, session, parameters, commands, bitstream, bitstream->mapping, bytes,
-                       bytes + padding, destination->codedExtent, destination, NULL, NULL, slots,
-                       state, pending, &summary, true);
+                       bytes + padding, destination->codedExtent, destination, NULL, NULL, NULL, slots,
+                       NULL, NULL, state, pending, &summary, true, false);
 }
