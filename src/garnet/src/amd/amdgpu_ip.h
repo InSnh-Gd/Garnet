@@ -349,6 +349,7 @@ namespace PPSMC {
     // Upstream smu_v14_0_2_ppsmc.h DPM floor / table query / GFXOFF opcodes.
     constexpr uint32_t SetHardMinByFreq           = 0x1B;
     constexpr uint32_t GetDpmFreqByIndex          = 0x1F;
+    constexpr uint32_t SetWorkloadMask            = 0x24;
     constexpr uint32_t AllowGfxOff                = 0x28;
     constexpr uint32_t DisallowGfxOff             = 0x29;
     constexpr uint32_t PowerUpVcn                 = 0x2A;

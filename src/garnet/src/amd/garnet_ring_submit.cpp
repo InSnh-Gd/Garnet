@@ -911,9 +911,25 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
         cs_ib(input, index, &ranges[index].address, &ranges[index].bytes);
     constexpr uint64_t ibVa = 0x2000;
     constexpr size_t arenaBytes = kVideoIbPages * kPage;
+    constexpr size_t arenaWords = arenaBytes / sizeof(uint32_t);
     static_assert(ibVa + arenaBytes <= kVaFirst);
-    auto *copy = static_cast<uint32_t *>(IOMallocZero(arenaBytes));
-    if (!copy) return kIOReturnNoMemory;
+    if (!session.videoIbScratch) {
+        session.videoIbScratch = static_cast<uint32_t *>(IOMallocZero(arenaBytes));
+        if (!session.videoIbScratch) return kIOReturnNoMemory;
+        session.videoIbPrevUsedWords = 0;
+        session.videoIbPrevTailWord = static_cast<uint32_t>(arenaWords);
+    } else {
+        if (session.videoIbPrevUsedWords) {
+            bzero(session.videoIbScratch, static_cast<size_t>(session.videoIbPrevUsedWords) * sizeof(uint32_t));
+        }
+        if (session.videoIbPrevTailWord < arenaWords) {
+            bzero(session.videoIbScratch + session.videoIbPrevTailWord,
+                  (arenaWords - session.videoIbPrevTailWord) * sizeof(uint32_t));
+        }
+        session.videoIbPrevUsedWords = 0;
+        session.videoIbPrevTailWord = static_cast<uint32_t>(arenaWords);
+    }
+    uint32_t *copy = session.videoIbScratch;
     const vcn5::IbMappings mappings {
         [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
             return video_read(*static_cast<const Session *>(context), va, bytes, dest, kIbNeedFlags);
@@ -944,56 +960,69 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
         },
     };
     vcn5::BatchUsage usage {};
-    const auto words = vcn5::stage_video_ibs(ranges, ibCount, copy, arenaBytes / sizeof(*copy), ibVa,
-                                            vcn5::kValidatedUserEngines, mappings, usage);
+    size_t tailWord = arenaWords;
+    const auto words = vcn5::stage_video_ibs(ranges, ibCount, copy, arenaWords, ibVa,
+                                            vcn5::kValidatedUserEngines, mappings, usage, &tailWord);
     if (!words) {
+        bzero(copy, arenaBytes);
         uint64_t va0 = 0; uint32_t by0 = 0;
         if (ibCount) cs_ib(input, 0, &va0, &by0);
         uint32_t probe[6] = {};
         const bool execRead = ibCount && by0 >= sizeof(probe) && video_read(session, va0, sizeof(probe), probe, kIbNeedFlags);
         AMDGPU_LOG("vcn", "stage rejected: ibs %u va0 %#llx bytes %#x execRead %d words %#x %#x %#x %#x %#x %#x",
                    ibCount, va0, by0, (int)execRead, probe[0], probe[1], probe[2], probe[3], probe[4], probe[5]);
+        return kIOReturnBadArgument;
     }
+    session.videoIbPrevUsedWords = static_cast<uint32_t>(words);
+    session.videoIbPrevTailWord = static_cast<uint32_t>(tailWord);
     auto result = kIOReturnBadArgument;
-    if (words) {
-        if (!session.videoIbPa[0]) {
-            if (!own_wait(&session)) {
-                IOFree(copy, arenaBytes);
-                return kIOReturnTimeout;
-            }
-            IOLockLock(gCliLock);
-            PtMem memory {&session};
-            const auto snap = memory.snapshot();
-            uint32_t mapped = kNoMemory;
-            for (auto &pa : session.videoIbPa) {
-                pa = memory.alloc_page();
-                if (!pa) break;
-            }
-            if (session.videoIbPa[kVideoIbPages - 1])
-                mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
-                                      kPteFlagsRwx & ~kPteWrite, memory);
-            if (mapped != kOk) {
-                memory.rollback(snap, session.rootPa, ibVa, kVideoIbPages);
-                for (auto &pa : session.videoIbPa) pa = 0;
-            }
-            IOLockUnlock(gCliLock);
-            result = static_cast<IOReturn>(mapped);
+    if (!session.videoIbPa[0]) {
+        if (!own_wait(&session)) return kIOReturnTimeout;
+        IOLockLock(gCliLock);
+        PtMem memory {&session};
+        const auto snap = memory.snapshot();
+        uint32_t mapped = kNoMemory;
+        for (auto &pa : session.videoIbPa) {
+            pa = memory.alloc_page();
+            if (!pa) break;
         }
-        if (session.videoIbPa[0]) {
-            for (uint32_t page = 0; page < kVideoIbPages; ++page)
-                bar0_memcpy_to_vram(*gCtx->dev, session.videoIbPa[page] - gCtx->gmc.vram_base_offset,
-                                    copy + page * (kPage / sizeof(*copy)), kPage);
-            const vcn5::UserIb ib {ibVa, static_cast<uint32_t>(words)};
-            uint64_t seq = 0;
-            result = vcn5::submit_user(*gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa,
-                                       ib, usage, session.videoInstanceMask, seq, session.failedVcn);
-            if (result == kIOReturnSuccess) {
-                __atomic_store_n(&session.emittedVcn, seq, __ATOMIC_RELEASE);
-                *sequence = seq_with_vcn(seq);
+        if (session.videoIbPa[kVideoIbPages - 1])
+            mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
+                                  kPteFlagsRwx & ~kPteWrite, memory);
+        if (mapped == kOk) {
+            amdgpu_hdp_flush(*gCtx->dev);
+            (void)session_flush_if_bound_locked(&session);
+        } else {
+            memory.rollback(snap, session.rootPa, ibVa, kVideoIbPages);
+            for (auto &pa : session.videoIbPa) pa = 0;
+        }
+        IOLockUnlock(gCliLock);
+        result = static_cast<IOReturn>(mapped);
+    }
+    if (session.videoIbPa[0]) {
+        const uint32_t lowBytes = static_cast<uint32_t>(words * sizeof(*copy));
+        const uint32_t highStart = static_cast<uint32_t>(tailWord * sizeof(*copy));
+        const auto *copyBytes = reinterpret_cast<const uint8_t *>(copy);
+        for (uint32_t page = 0; page < kVideoIbPages; ++page) {
+            const auto spans = garnet_vcn_arena_page_spans(page, static_cast<uint32_t>(kPage),
+                                                           lowBytes, highStart, static_cast<uint32_t>(arenaBytes));
+            for (uint32_t si = 0; si < spans.count; ++si) {
+                bar0_memcpy_to_vram(*gCtx->dev,
+                                    session.videoIbPa[page] - gCtx->gmc.vram_base_offset + spans.off[si],
+                                    copyBytes + static_cast<size_t>(page) * kPage + spans.off[si],
+                                    spans.len[si]);
             }
+        }
+        const vcn5::UserIb ib {ibVa, static_cast<uint32_t>(words)};
+        const uint64_t tlbSeq = __atomic_load_n(&session.tlbSeq, __ATOMIC_ACQUIRE);
+        uint64_t seq = 0;
+        result = vcn5::submit_user(*gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa, tlbSeq,
+                                   ib, usage, session.videoInstanceMask, seq, session.failedVcn);
+        if (result == kIOReturnSuccess) {
+            __atomic_store_n(&session.emittedVcn, seq, __ATOMIC_RELEASE);
+            *sequence = seq_with_vcn(seq);
         }
     }
-    IOFree(copy, arenaBytes);
     return result;
 }
 
@@ -1773,6 +1802,63 @@ IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_
     }
     IOLockUnlock(gG1Lock);
     return ret;
+}
+
+static volatile uint64_t gAppSelAllowed[RDNA4N_SEL_COUNT_1_14] = {};
+static volatile uint64_t gAppSelRefused[RDNA4N_SEL_COUNT_1_14] = {};
+static volatile uint64_t gAppSelOtherRefused = 0;
+
+void n1c_app_sel_note(uint32_t selector, bool allowed) {
+    if (selector < RDNA4N_SEL_COUNT_1_14) {
+        if (allowed) __atomic_add_fetch(&gAppSelAllowed[selector], 1ull, __ATOMIC_RELAXED);
+        else __atomic_add_fetch(&gAppSelRefused[selector], 1ull, __ATOMIC_RELAXED);
+    } else if (!allowed) {
+        __atomic_add_fetch(&gAppSelOtherRefused, 1ull, __ATOMIC_RELAXED);
+    }
+}
+
+void n1c_app_sel_stats(bool reset, uint64_t *outExtra, uint32_t outCount) {
+    uint64_t ok[RDNA4N_SEL_COUNT_1_14] = {};
+    uint64_t ref[RDNA4N_SEL_COUNT_1_14] = {};
+    uint64_t totalOk = 0, totalRef = 0;
+    for (uint32_t s = 0; s < RDNA4N_SEL_COUNT_1_14; ++s) {
+        ok[s] = reset ? __atomic_exchange_n(&gAppSelAllowed[s], 0ull, __ATOMIC_ACQ_REL)
+                      : __atomic_load_n(&gAppSelAllowed[s], __ATOMIC_RELAXED);
+        ref[s] = reset ? __atomic_exchange_n(&gAppSelRefused[s], 0ull, __ATOMIC_ACQ_REL)
+                       : __atomic_load_n(&gAppSelRefused[s], __ATOMIC_RELAXED);
+        totalOk += ok[s];
+        totalRef += ref[s];
+    }
+    const uint64_t otherRef = reset ? __atomic_exchange_n(&gAppSelOtherRefused, 0ull, __ATOMIC_ACQ_REL)
+                                    : __atomic_load_n(&gAppSelOtherRefused, __ATOMIC_RELAXED);
+    totalRef += otherRef;
+
+    AMDGPU_LOG("app-sel", "summary (%s): allowed=%llu refused=%llu (otherRef=%llu)",
+               reset ? "reset" : "dump",
+               (unsigned long long)totalOk, (unsigned long long)totalRef, (unsigned long long)otherRef);
+    for (uint32_t s = 0; s < RDNA4N_SEL_COUNT_1_14; ++s) {
+        if (ok[s] || ref[s]) {
+            AMDGPU_LOG("app-sel", "  sel %2u: ok=%llu refused=%llu",
+                       s, (unsigned long long)ok[s], (unsigned long long)ref[s]);
+        }
+    }
+
+    if (outExtra) {
+        for (uint32_t i = 0; i < outCount; ++i) outExtra[i] = 0ull;
+        if (outCount > 0) outExtra[0] = totalOk;
+        if (outCount > 1) outExtra[1] = totalRef;
+        if (outCount > 2) outExtra[2] = ok[RDNA4N_SEL_HELLO];
+        if (outCount > 3) outExtra[3] = ok[RDNA4N_SEL_QUERYINFO];
+        if (outCount > 4) outExtra[4] = ok[RDNA4N_SEL_BOCREATE];
+        if (outCount > 5) outExtra[5] = ok[RDNA4N_SEL_BOCREATE_APP];
+        if (outCount > 6) outExtra[6] = ok[RDNA4N_SEL_BO_IMPORT_HOST];
+        if (outCount > 7) outExtra[7] = ok[RDNA4N_SEL_BO_IMPORT_HOST_APP];
+        if (outCount > 8) outExtra[8] = ok[RDNA4N_SEL_BUFFER_COPY];
+        if (outCount > 9) outExtra[9] = ok[RDNA4N_SEL_BUFFER_COPY_APP];
+        if (outCount > 10) outExtra[10] = ok[RDNA4N_SEL_QUERY_VIDEO];
+        if (outCount > 11) outExtra[11] = ok[RDNA4N_SEL_SUBMIT];
+        if (outCount > 12) outExtra[12] = ok[RDNA4N_SEL_WAITSEQ];
+    }
 }
 
 } // namespace amdgpu

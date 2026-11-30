@@ -51,6 +51,9 @@ bool n1c_rings_busy();
 // ABI 1.14: kernel-authoritative kill switch (synced with /private/tmp/garnet-off via root-only accel action 115).
 bool n1c_kill_switch();
 void n1c_set_kill_switch(bool on);
+// Per-selector hit counters for APP sessions (read/reset via accel action 116 subcommand 6).
+void n1c_app_sel_note(uint32_t selector, bool allowed);
+void n1c_app_sel_stats(bool reset, uint64_t *outExtra, uint32_t outCount);
 
 // Selector bodies. The caller (the client) has already checked scalar counts and struct sizes EXACTLY. Every one returns NotReady
 // until Hello succeeded. Locking is described in the contract: all but QueryInfo / ReadRegs / WaitSeq take the client lock.

@@ -441,7 +441,7 @@ static void t8_pins(const std::string &root) {
                            "if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;" }),
            "T8: the user client lets 104 past the old action bound only with the role on");
     expect(slurp(K + "src/GarnetUserClient.cpp").find("kIOClientPrivilegeAdministrator") != std::string::npos, "T8: the verb's user client is the root-only legacy client");
-    expect(cmd.find("else if (what && !strcmp(what, \"appallow\")) in = 104;") != std::string::npos && cmd.find("in == 104 ? \"appallow\" :") != std::string::npos && cmd.find("scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch\\n") != std::string::npos &&
+    expect(cmd.find("else if (what && !strcmp(what, \"appallow\")) in = 104;") != std::string::npos && cmd.find("in == 104 ? \"appallow\" :") != std::string::npos && cmd.find("scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch vcnctl\\n") != std::string::npos &&
            cmd.find("appallow add <name>/remove <name>/list/strikes]") != std::string::npos, "T8: rdna4test: the table line, the name, the known list and the usage");
     expect(cmd.find("rdna4a_arg(isAdd ? RDNA4A_OP_ADD : RDNA4A_OP_REMOVE, rdna4a_comm_key(arg2))") != std::string::npos && cmd.find("rdna4a_arg(RDNA4A_OP_LIST, arg2 ? strtoull(arg2, NULL, 0) : 0)") != std::string::npos && cmd.find("GarnetAppKey.h") != std::string::npos, "T8: garnettest hashes the name with the kext's own function");
     expect(g4p.find("#include \"../GarnetAppKey.h\"") != std::string::npos && cli.find("#include \"GarnetAppKey.h\"") != std::string::npos, "T8: kext and CLI share one key header");
@@ -867,7 +867,7 @@ static void t16_app_denylist(const std::string &root) {
     expect(cli.find("else if (what && !strcmp(what, \"appdeny\")) in = 110;") != std::string::npos &&
            cli.find("in == 110 ? \"appdeny\"") != std::string::npos &&
            cli.find("RDNA4A_OP_CLEAR") != std::string::npos &&
-           cli.find("|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|capstream") != std::string::npos,
+           cli.find("|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream") != std::string::npos,
            "T16: garnettest CLI supports accel appdeny");
 }
 

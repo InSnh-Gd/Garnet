@@ -314,6 +314,61 @@ void test_mmhub_recycle_preserves_owner_when_unbind_fails() {
 	      "reassignment requires the old root to be detached even if no new job is emitted");
 }
 
+void test_vcn_post_retire_flush_and_powerdown_invalidation() {
+	using namespace rdna4vmid;
+	FenceMock fence {};
+	Pool video;
+	video.init(&FenceMock::reached, &fence, kMmhubReserved);
+
+	const uintptr_t sess = 0x4242u;
+	const uint64_t rootPa = 0x8002000000ull;
+	Grant g {};
+	check(video.grab(sess, rootPa, 1u, g) == Result::Ok && g.vmid == 8u &&
+	      g.rebind && g.flush && g.flushSeq == 1u,
+	      "VCN initial submit requests rebind + flush at session.tlbSeq=1");
+	video.noteSubmit(g.vmid, kDomainVcn0, 1u);
+
+	// Before retirement (do NOT call flushComplete at emit time): a subsequent grab
+	// at the same tlbSeq MUST still require flush!
+	Grant gPreRetire {};
+	check(video.grab(sess, rootPa, 1u, gPreRetire) == Result::Ok &&
+	      gPreRetire.vmid == 8u && !gPreRetire.rebind && gPreRetire.flush,
+	      "unretired flush is not acknowledged prematurely at emit time");
+
+	// Fence retires in poll_user() -> flushComplete() advances boundSeq -> next grab is clean (0-dw eligible).
+	fence.completed[kDomainVcn0] = 1u;
+	check(video.flushComplete(sess, g.vmid, 1u), "post-retire flushComplete succeeds");
+	Grant gClean {};
+	check(video.grab(sess, rootPa, 1u, gClean) == Result::Ok &&
+	      gClean.vmid == 8u && !gClean.rebind && !gClean.flush,
+	      "steady-state submit after post-retire flushComplete needs neither rebind nor flush");
+
+	// Session PTE mutation bumps tlbSeq -> grab demands flush without rebind.
+	Grant gTlbBump {};
+	check(video.grab(sess, rootPa, 2u, gTlbBump) == Result::Ok &&
+	      gTlbBump.vmid == 8u && !gTlbBump.rebind && gTlbBump.flush && gTlbBump.flushSeq == 2u,
+	      "live session.tlbSeq bump triggers VCN flush without rebind");
+	check(video.flushComplete(sess, gTlbBump.vmid, 2u), "second flush retires cleanly");
+
+	// Timeout reset path: detach_vmid routed through forget(owner, true) forces rebind + flush next time.
+	uint32_t detachedVmid = 0u;
+	check(video.forget(sess, true, detachedVmid) && detachedVmid == 8u && video.vmidOf(sess) == 0u,
+	      "timeout detach forgets VMID from pool");
+	Grant gAfterTimeout {};
+	check(video.grab(sess, rootPa, 2u, gAfterTimeout) == Result::Ok &&
+	      gAfterTimeout.rebind && gAfterTimeout.flush && gAfterTimeout.flushSeq == 2u,
+	      "first submit after timeout detach forces rebind + flush");
+	check(video.flushComplete(sess, gAfterTimeout.vmid, 2u), "rebound flush retires");
+
+	// Idle power-down (stop_instance) calls unbindAll() -> first submit after power-up forces rebind + flush.
+	video.unbindAll();
+	check(video.vmidOf(sess) == 0u, "idle power-down unbindAll clears owner binding");
+	Grant gAfterPowerUp {};
+	check(video.grab(sess, rootPa, 2u, gAfterPowerUp) == Result::Ok &&
+	      gAfterPowerUp.rebind && gAfterPowerUp.flush && gAfterPowerUp.flushSeq == 2u,
+	      "first submit after VCN idle power-down forces rebind + flush");
+}
+
 } // namespace
 
 int main() {
@@ -323,6 +378,7 @@ int main() {
 	test_dual_domain_gfx_and_compute_eviction();
 	test_mmhub_pool_is_independent();
 	test_mmhub_recycle_preserves_owner_when_unbind_fails();
+	test_vcn_post_retire_flush_and_powerdown_invalidation();
 	std::printf("vmid_pool_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

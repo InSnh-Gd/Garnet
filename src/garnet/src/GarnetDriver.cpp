@@ -1524,6 +1524,14 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t *outInstalled,
 		if (outExtra) outExtra[0] = now;
 		return kIOReturnSuccess;
 	}
+	// action 116: root-only VCN5 runtime controls, synthetic probe, APP selector stats, and VT gate/denylist.
+	if (rdna4native::policy::vcn_control_is_action(action)) {
+		uint64_t v[kAccelExtraScalars] = { 0 };
+		const IOReturn kr = amdgpu::vcn5::control_verb(gBringup, argScalar, v, kAccelExtraScalars);
+		if (outExtra)
+			for (unsigned i = 0; i < kAccelExtraScalars; i++) outExtra[i] = v[i];
+		return kr;
+	}
 	if (!rdna4scan::accel_exempt(action, argScalar) && !rdna4disp::native_exempt(rdna4disp_latched_on(), action, argScalar)) {
 	if (action != 0 && amdgpu::native_s1b_refuse(0)) return kIOReturnNotPermitted;
 	}

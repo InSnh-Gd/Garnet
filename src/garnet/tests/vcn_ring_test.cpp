@@ -1,4 +1,7 @@
 #include "garnet_vcn_ring.h"
+#include "garnet_vcn_control_pure.h"
+#include "native_open_policy_pure.h"
+#include "GarnetNativeABI.h"
 #include "GarnetNativeABI.h"
 
 #include <cstdio>
@@ -377,6 +380,224 @@ static bool test_decode_frame() {
     return ok;
 }
 
+static bool test_vcn_control_and_prefix_switches() {
+    bool ok = true;
+
+    // 1. ABI bit constants & action 116 routing
+    ok &= check(RDNA4N_INFO_VT_ENABLED == (1u << 12) && RDNA4N_INFO_VT_DENIED == (1u << 13),
+                "ABI VT enable/denied flags match locked bit positions");
+    ok &= check(rdna4native::policy::vcn_control_is_action(116u) &&
+                !rdna4native::policy::vcn_control_is_action(115u) &&
+                !rdna4native::policy::vcn_control_is_action(117u),
+                "action 116 predicate admits only kActVcnControl");
+
+    // 2. Action 116 arg pack/decode/validation
+    ok &= check(garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_STATUS, 0)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_STATUS, 1)),
+                "action 116 STATUS requires zero payload");
+    for (uint64_t m = 0; m <= 3; ++m) {
+        const uint64_t arg = garnet_vcnctl_pack(GARNET_VCNCTL_PREFIX, m);
+        ok &= check(garnet_vcnctl_arg_ok(arg) && garnet_vcnctl_subcmd(arg) == GARNET_VCNCTL_PREFIX &&
+                    garnet_vcnctl_val(arg) == m, "action 116 PREFIX accepts 0..3");
+    }
+    ok &= check(!garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_PREFIX, 4)),
+                "action 116 PREFIX rejects >= 4");
+    ok &= check(garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_WORKLOAD, 0)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_WORKLOAD, 1)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_WORKLOAD, 2)),
+                "action 116 WORKLOAD validates 0/1");
+    ok &= check(garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_ENABLE, 1)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_ENABLE, 2)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_XPC_MMAP, 1)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_XPC_MMAP, 2)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VCN_PROBE, 1)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VCN_PROBE, 2)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_APP_SEL_STATS, 1)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_APP_SEL_STATS, 2)),
+                "action 116 boolean switches validate 0/1");
+    ok &= check(!garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_ADD, 0)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_ADD, 0x1234)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_REM, 0)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_CLEAR, 0)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_CLEAR, 1)) &&
+                garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_LIST, 7)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_LIST, 8)) &&
+                !garnet_vcnctl_arg_ok(garnet_vcnctl_pack(11u, 0)),
+                "action 116 VT denylist subcommands and unknown subcommand validation");
+
+    // 3. Dedicated MMHUB engines vs legacy Eng17 and trimmed 24-dw prefix
+    ok &= check(garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_LEGACY39_ENG17, 0, 17) == 17 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_LEGACY39_ENG17, 1, 17) == 17 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_TRIM24_ENG17, 0, 17) == 17 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_TRIM24_ENG17, 1, 17) == 17 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_TRIM24_ENG01, 0, 17) == 0 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_TRIM24_ENG01, 1, 17) == 1 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_ZERO_CLEAN, 0, 17) == 0 &&
+                garnet_vcn_prefix_engine(GARNET_VCN_PREFIX_ZERO_CLEAN, 1, 17) == 1,
+                "S_prefix maps Eng17 for modes 0/1 and dedicated Eng0/Eng1 for modes 2/3");
+
+    const VcnVmRegs regs {0x1010, 0x1020, 0x1021, 0x1030, 0x1031, 0x1040, 0x1041, 0x1050, 0x1051, 0x1052};
+    uint32_t fullPrefix[40] {};
+    uint32_t trimPrefix[40] {};
+    const size_t fullWords = build_vcn_vm_prefix(9, 0x8001234000ull, 0x55aau, regs, fullPrefix);
+    const size_t trimWords = build_vcn_vm_prefix_trimmed(9, 0x8001234000ull, regs, trimPrefix);
+    ok &= check(fullWords == 39 && trimWords == 24,
+                "full prefix is 39 dwords and trimmed prefix is exactly 24 dwords");
+    bool trimmedHasForbiddenReg = false;
+    for (size_t i = 0; i < trimWords; ++i) {
+        const uint32_t w = trimPrefix[i];
+        if (w == regs.contextControl * 4u || w == regs.startLo * 4u || w == regs.startHi * 4u ||
+            w == regs.endLo * 4u || w == regs.endHi * 4u) {
+            trimmedHasForbiddenReg = true;
+        }
+    }
+    ok &= check(!trimmedHasForbiddenReg &&
+                trimPrefix[1] == regs.invalidateSemaphore * 4u &&
+                trimPrefix[5] == regs.baseLo * 4u && trimPrefix[8] == regs.baseHi * 4u &&
+                trimPrefix[11] == regs.invalidateRequest * 4u && trimPrefix[14] == regs.invalidateAck * 4u &&
+                trimPrefix[15] == (1u << 9) && trimPrefix[16] == (1u << 9) &&
+                trimPrefix[18] == regs.invalidateSemaphore * 4u && trimPrefix[19] == 0u &&
+                trimPrefix[21] == regs.baseLo * 4u,
+                "trimmed 24-dw prefix omits CNTL/START/END and keeps SEM/BASE/REQ/ACK");
+    ok &= check(build_vcn_vm_prefix_trimmed(0, 0x8001234000ull, regs, trimPrefix) == 0 &&
+                build_vcn_vm_prefix_trimmed(16, 0x8001234000ull, regs, trimPrefix) == 0 &&
+                build_vcn_vm_prefix_trimmed(9, 0x8001234001ull, regs, trimPrefix) == 0,
+                "trimmed 24-dw prefix rejects invalid VMID or misaligned root");
+
+    // 4. Prefix plan across S_prefix 0..3 + fail-closed CNTL guard
+    const auto p0Clean = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_LEGACY39_ENG17, 0, 17, 0, 0, 1);
+    ok &= check(p0Clean.engine == 17 && p0Clean.prefix_kind == GARNET_VCN_PREFIX_KIND_FULL39 &&
+                p0Clean.write_host_cntl == 1 && p0Clean.write_host_bounds == 0 && p0Clean.cntl_repaired == 0,
+                "S_prefix=0 steady-state emits 39-dw on Eng17 and writes host CNTL");
+    const auto p1Clean = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_TRIM24_ENG17, 0, 17, 0, 0, 1);
+    ok &= check(p1Clean.engine == 17 && p1Clean.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24 &&
+                p1Clean.write_host_cntl == 0 && p1Clean.write_host_bounds == 0 && p1Clean.cntl_repaired == 0,
+                "S_prefix=1 steady-state emits 24-dw on Eng17 without host CNTL/bounds writes");
+    const auto p2Rebind = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_TRIM24_ENG01, 1, 17, 1, 1, 1);
+    ok &= check(p2Rebind.engine == 1 && p2Rebind.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24 &&
+                p2Rebind.write_host_cntl == 1 && p2Rebind.write_host_bounds == 1 && p2Rebind.cntl_repaired == 0,
+                "S_prefix=2 rebind on VCN1 uses Eng1, writes host CNTL + START/END, and emits 24-dw");
+    const auto p3Clean = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_ZERO_CLEAN, 0, 17, 0, 0, 1);
+    ok &= check(p3Clean.engine == 0 && p3Clean.prefix_kind == GARNET_VCN_PREFIX_KIND_NONE0 &&
+                p3Clean.write_host_cntl == 0 && p3Clean.write_host_bounds == 0 && p3Clean.cntl_repaired == 0,
+                "S_prefix=3 clean steady-state emits 0-dw prefix when CNTL is enabled");
+    const auto p3Flush = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_ZERO_CLEAN, 0, 17, 0, 1, 1);
+    ok &= check(p3Flush.engine == 0 && p3Flush.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24 &&
+                p3Flush.write_host_cntl == 0 && p3Flush.write_host_bounds == 0 && p3Flush.cntl_repaired == 0,
+                "S_prefix=3 flush-needed frame emits 24-dw prefix on Eng0");
+    const auto p3Repair = garnet_vcn_make_prefix_plan(GARNET_VCN_PREFIX_ZERO_CLEAN, 0, 17, 0, 0, 0);
+    ok &= check(p3Repair.engine == 0 && p3Repair.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24 &&
+                p3Repair.write_host_cntl == 1 && p3Repair.write_host_bounds == 1 && p3Repair.cntl_repaired == 1,
+                "S_prefix=3 fail-closed CNTL guard forces CNTL+bounds repair and 24-dw flush when ENABLE==0");
+
+    // 5. Partial-page arena copy spans (low IB + high sealed descriptors)
+    constexpr uint32_t kPageSz = 4096u;
+    constexpr uint32_t kArenaSz = 13u * kPageSz;
+    const auto sp0 = garnet_vcn_arena_page_spans(0, kPageSz, 192, kArenaSz - 2048, kArenaSz);
+    const auto sp5 = garnet_vcn_arena_page_spans(5, kPageSz, 192, kArenaSz - 2048, kArenaSz);
+    const auto sp12 = garnet_vcn_arena_page_spans(12, kPageSz, 192, kArenaSz - 2048, kArenaSz);
+    ok &= check(sp0.count == 1 && sp0.off[0] == 0 && sp0.len[0] == 192 &&
+                sp5.count == 0 &&
+                sp12.count == 1 && sp12.off[0] == 2048 && sp12.len[0] == 2048,
+                "partial-page arena copy touches only low IB and high descriptor tail pages");
+    const auto spBoth = garnet_vcn_arena_page_spans(0, kPageSz, 256, 3072, kPageSz);
+    const auto spMerge = garnet_vcn_arena_page_spans(0, kPageSz, 2500, 2000, kPageSz);
+    ok &= check(spBoth.count == 2 && spBoth.off[0] == 0 && spBoth.len[0] == 256 &&
+                spBoth.off[1] == 3072 && spBoth.len[1] == 1024 &&
+                spMerge.count == 1 && spMerge.off[0] == 0 && spMerge.len[0] == kPageSz,
+                "single-page dual spans emit two slices when disjoint and coalesce when overlapping");
+
+    // 6. S_workload desired-state idempotent transitions & S3 resume
+    garnet_vcn_workload_state_t wl {};
+    garnet_vcn_workload_init(&wl);
+    uint32_t want = 0;
+    ok &= check(!garnet_vcn_workload_next(&wl, 0, 1, 0, &want) && want == GARNET_SMU_WORKLOAD_DEFAULT,
+                "S_workload=0 never requests SMU video mask");
+    ok &= check(!garnet_vcn_workload_next(&wl, 1, 0, 0, &want) && want == GARNET_SMU_WORKLOAD_DEFAULT,
+                "S_workload=1 with VCN idle stays at default mask");
+    ok &= check(garnet_vcn_workload_next(&wl, 1, 1, 0, &want) && want == GARNET_SMU_WORKLOAD_VIDEO,
+                "S_workload=1 with VCN active requests 0x09 video mask");
+    // Failure (commit with ok=0) stays dirty for retry
+    garnet_vcn_workload_commit(&wl, want, 0);
+    ok &= check(garnet_vcn_workload_next(&wl, 1, 1, 0, &want) && want == GARNET_SMU_WORKLOAD_VIDEO,
+                "failed SMU SetWorkloadMask stays dirty without losing desired state");
+    garnet_vcn_workload_commit(&wl, want, 1);
+    ok &= check(!garnet_vcn_workload_next(&wl, 1, 1, 0, &want),
+                "applied 0x09 mask is idempotent while VCN stays active");
+    ok &= check(garnet_vcn_workload_next(&wl, 1, 0, 0, &want) && want == GARNET_SMU_WORKLOAD_DEFAULT,
+                "VCN power-down restores 0x01 default mask");
+    garnet_vcn_workload_commit(&wl, want, 1);
+    ok &= check(!garnet_vcn_workload_next(&wl, 1, 0, 0, &want),
+                "restored 0x01 mask is idempotent");
+    garnet_vcn_workload_commit(&wl, GARNET_SMU_WORKLOAD_VIDEO, 1);
+    garnet_vcn_workload_on_resume(&wl, 1);
+    ok &= check(garnet_vcn_workload_next(&wl, 1, 1, 0, &want) && want == GARNET_SMU_WORKLOAD_VIDEO,
+                "S3 resume marks dirty so active VCN re-asserts 0x09");
+    ok &= check(garnet_vcn_workload_desired(1, 1, 1) == GARNET_SMU_WORKLOAD_DEFAULT,
+                "suspended VCN forces default workload mask");
+
+    // 7. MMHUB READREGS diagnostic allowlist (NEVER allows ENGn_SEM)
+    constexpr uint64_t mmBase = 0x1a000ull;
+    constexpr uint32_t kEng0Sem = 0x0575u, kEng0Req = 0x0587u, kEng0Ack = 0x0599u, kEngDist = 1u;
+    ok &= check(garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Req, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Ack, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Req + 1u, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Ack + 1u, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Req + 17u, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Ack + 17u, 1) &&
+                garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + GARNET_MMHUB_FAULT_STATUS_LO, 4),
+                "MMHUB diagnostic allowlist admits ENG0/1/17 REQ/ACK and L2 fault status/addr");
+    bool semRejected = true;
+    for (uint32_t e = 0; e <= 17u; ++e) {
+        semRejected &= !garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist,
+                                                       mmBase + kEng0Sem + e, 1);
+    }
+    ok &= check(semRejected &&
+                !garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Sem + 17u, 2) &&
+                !garnet_mmhub_diag_regs_allowed(mmBase, kEng0Sem, kEng0Req, kEng0Ack, kEngDist, mmBase + kEng0Req + 2u, 1),
+                "MMHUB diagnostic allowlist unconditionally refuses all ENGn_SEM and other engines");
+
+    // 8. Synthetic probe latency summary
+    const uint32_t lats[10] = {500, 120, 25000, 300, 180, 400, 21000, 250, 350, 200};
+    const auto sum = garnet_vcn_probe_summarize(lats, 10);
+    // sorted: [120, 180, 200, 250, 300, 350, 400, 500, 21000, 25000]; idx(p50)=(9/2)=4->300, idx(p95)=(9*95/100)=8->21000
+    ok &= check(sum.count == 10 && sum.p50_us == 300 && sum.p95_us == 21000 &&
+                sum.max_us == 25000 && sum.stalls_over_20ms == 2,
+                "synthetic probe summarizes p50/p95/max and >20ms stalls accurately");
+
+    // 9. Kernel VT denylist table & WindowServer always-denied invariant
+    uint64_t denySlots[GARNET_VT_DENY_MAX] {};
+    const uint64_t kVt1 = garnet_vt_proc_key("VTDecoderXPCService");
+    const uint64_t kVt2 = garnet_vt_proc_key("VTDecoderXPCService2");
+    ok &= check(kVt1 != 0 && kVt2 != 0 && kVt1 != kVt2 && (kVt1 >> 56) == 0,
+                "VT process key distinguishes >16-char names and fits in 56 bits");
+    ok &= check(amdgpu::vcnctl::vt_proc_is_denied(denySlots, "WindowServer", false) &&
+                amdgpu::vcnctl::vt_proc_is_denied(denySlots, "any", true) &&
+                !amdgpu::vcnctl::vt_proc_is_denied(denySlots, "VTDecoderXPCService", false),
+                "WindowServer is always VT-denied even with empty denylist");
+    ok &= check(amdgpu::vcnctl::vt_deny_add(denySlots, kVt1) == amdgpu::vcnctl::kDenyOk &&
+                amdgpu::vcnctl::vt_deny_add(denySlots, kVt1) == amdgpu::vcnctl::kDenyExists &&
+                amdgpu::vcnctl::vt_proc_is_denied(denySlots, "VTDecoderXPCService", false) &&
+                !amdgpu::vcnctl::vt_proc_is_denied(denySlots, "VTDecoderXPCService2", false) &&
+                amdgpu::vcnctl::vt_deny_count(denySlots) == 1,
+                "VT denylist adds, deduplicates, and matches exact process key");
+    ok &= check(amdgpu::vcnctl::vt_deny_remove(denySlots, kVt1) == amdgpu::vcnctl::kDenyOk &&
+                amdgpu::vcnctl::vt_deny_remove(denySlots, kVt1) == amdgpu::vcnctl::kDenyNotFound &&
+                !amdgpu::vcnctl::vt_proc_is_denied(denySlots, "VTDecoderXPCService", false) &&
+                amdgpu::vcnctl::vt_deny_count(denySlots) == 0,
+                "VT denylist removes cleanly");
+    bool filled = true;
+    for (uint32_t i = 0; i < GARNET_VT_DENY_MAX; ++i)
+        filled &= amdgpu::vcnctl::vt_deny_add(denySlots, 0x100ull + i) == amdgpu::vcnctl::kDenyOk;
+    ok &= check(filled &&
+                amdgpu::vcnctl::vt_deny_add(denySlots, 0x9999ull) == amdgpu::vcnctl::kDenyFull &&
+                amdgpu::vcnctl::vt_deny_clear(denySlots) == amdgpu::vcnctl::kDenyOk &&
+                amdgpu::vcnctl::vt_deny_count(denySlots) == 0,
+                "VT denylist enforces 64-entry cap and clears cleanly");
+
+    return ok;
+}
+
 int main() {
     uint32_t packet[64] {};
     RingPackets stream(packet, 64);
@@ -578,11 +799,13 @@ int main() {
     mesaMessage[7] = 40;
     const IbRange decodeRange {0x10000, 156};
     uint32_t sealed[1024] {};
-    ok &= check(stage_video_ibs(&decodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, decodeMappings, usage) == 39 &&
+    size_t tailWord = 0;
+    ok &= check(stage_video_ibs(&decodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, decodeMappings, usage, &tailWord) == 39 &&
+                tailWord == 960 &&
                 usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC && sealed[8] == 0x2f00 &&
                 std::memcmp(sealed + 960, mesaMessage, sizeof(mesaMessage)) == 0 &&
                 !stage_video_ibs(&decodeRange, 1, sealed, 127, 0x2000, 1u << 3, decodeMappings, usage),
-                "validated user decode staging seals descriptors outside the submitted IB and rejects overlapping arenas");
+                "validated user decode staging seals descriptors outside the submitted IB, reports tailWord, and rejects overlapping arenas");
 
     uint32_t combined[48];
     std::memcpy(combined, commonFrames, 36);
@@ -631,5 +854,7 @@ int main() {
                 !user_submit_mask(0, kValidatedUserEngines) &&
                 user_submit_mask(1, kValidatedUserEngines) == 1 && user_submit_mask(2, 0xe) == 2,
                 "user submits require common engine validation, a validated codec engine, and a live VCN instance");
-    return (ok & test_decode_frame()) ? 0 : 1;
+    ok &= test_decode_frame();
+    ok &= test_vcn_control_and_prefix_switches();
+    return ok ? 0 : 1;
 }

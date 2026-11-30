@@ -110,6 +110,9 @@ struct Session {
     uint64_t  rootPa;
     uint64_t  bufferIbPa;      // protected page in the session's kernel PT arena; recycled only after retirement
     uint64_t  videoIbPa[kVideoIbPages];
+    uint32_t *videoIbScratch;  // lazily allocated reusable host staging buffer (kVideoIbPages * kPage), freed on close
+    uint32_t  videoIbPrevUsedWords;
+    uint32_t  videoIbPrevTailWord;
     bool      bufferSubmitting; // session lock held; ring_put_locked records this operation before publishing its sequence
     uint64_t  gttUsed;
     uint64_t  vramBytes;       // vis + hi bytes held

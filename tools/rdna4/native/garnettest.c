@@ -37,6 +37,7 @@
 #include "dcn/disp2.h" /* 0.0.631: disp2 - the ops, the statuses, the result layouts and the status register list, one source of truth with the kext */
 #include "GarnetDisplayOps.h" /* 0.0.652 (M5): fbpublish - the status codes and their texts, one source of truth with the kext and the aux framebuffer */
 #include "GarnetAppKey.h" /* 0.0.640: appallow - the name -> key function and the argument packing, one source of truth with the kext */
+#include "amd/garnet_vcn_control_pure.h" /* action 116: VCN5 runtime controls, synthetic probe, APP selector stats, and VT gate/denylist */
 
 static inline uint32_t rdna4_ring_caught_up(uint32_t rptr, uint32_t wptr, uint32_t ring)
 {
@@ -1593,6 +1594,232 @@ static int cmd_disp2(const char *a1, const char *a2) {
     return r.status == RDNA4D2_OK ? 0 : 3;
 }
 
+static int vcnctl_call(uint64_t packedArg, uint64_t out[16]) {
+    uint64_t in2[2] = { GARNET_ACT_VCN_CONTROL, packedArg };
+    uint32_t outCnt = 16;
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRDNA4SelAccelExperiment, in2, 2, out, &outCnt);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "accel vcnctl: call FAILED (0x%x)\n", kr);
+        return -1;
+    }
+    return 0;
+}
+
+static int vcnctl_parse_bool(const char *s, uint64_t *valOut) {
+    if (!s || !valOut) return 0;
+    if (!strcmp(s, "0") || !strcmp(s, "off")) { *valOut = 0; return 1; }
+    if (!strcmp(s, "1") || !strcmp(s, "on"))  { *valOut = 1; return 1; }
+    return 0;
+}
+
+static void vcnctl_print_status(const uint64_t out[16]) {
+    const uint64_t p = out[3];
+    const uint64_t pool = out[15];
+    static const char *pnames[] = { "0 (39-dw@Eng17)", "1 (24-dw@Eng17)", "2 (24-dw@Eng0/1)", "3 (0-dw clean / 24-dw@Eng0/1)" };
+    const unsigned pm = (unsigned)(p & 3ull);
+    printf("  S_prefix                : %s\n", pnames[pm]);
+    printf("  S_workload              : %llu (SMU video mask active: %llu)\n",
+           (unsigned long long)((p >> 2) & 1ull), (unsigned long long)((p >> 5) & 1ull));
+    printf("  S_vt_enable             : %llu (RDNA4N_INFO_VT_ENABLED)\n", (unsigned long long)((p >> 3) & 1ull));
+    printf("  S_vt_xpc_mmap           : %llu (VTDecoderXPCService mmap hook)\n", (unsigned long long)((p >> 4) & 1ull));
+    printf("  VT denylist entries     : %llu (hits: %llu)\n",
+           (unsigned long long)((p >> 8) & 0xFFull), (unsigned long long)out[14]);
+    printf("  VCN probe mask / DPG    : %#llx / %llu\n",
+           (unsigned long long)((p >> 16) & 0xFFull), (unsigned long long)((p >> 24) & 1ull));
+    printf("  user emitted / retired  : %llu / %llu\n",
+           (unsigned long long)out[4], (unsigned long long)out[5]);
+    printf("  prefix full/trim/zero   : %llu / %llu / %llu (cntl repairs: %llu)\n",
+           (unsigned long long)out[6], (unsigned long long)out[7],
+           (unsigned long long)out[8], (unsigned long long)out[9]);
+    printf("  SMU workload sets/errs  : %llu / %llu\n",
+           (unsigned long long)out[10], (unsigned long long)out[11]);
+    printf("  mmap hook allows/vtxpc  : %llu / %llu\n",
+           (unsigned long long)out[12], (unsigned long long)out[13]);
+    printf("  VMID pool r/b/f/u       : %llu / %llu / %llu / %llu\n",
+           (unsigned long long)(pool & 0xFFFFull),
+           (unsigned long long)((pool >> 16) & 0xFFFFull),
+           (unsigned long long)((pool >> 32) & 0xFFFFull),
+           (unsigned long long)((pool >> 48) & 0xFFFFull));
+}
+
+static void vcnctl_usage(void) {
+    fprintf(stderr,
+            "accel vcnctl: usage:\n"
+            "  vcnctl [status]\n"
+            "  vcnctl prefix <0..3>\n"
+            "  vcnctl workload <0|1|off|on>\n"
+            "  vcnctl vt <0|1|off|on>\n"
+            "  vcnctl vtxpc <0|1|off|on>\n"
+            "  vcnctl probe [0|1|fence|prefix]\n"
+            "  vcnctl appsel [dump|reset]\n"
+            "  vcnctl vtdeny add <name> | remove <name> | clear | list [page 0..7] | sync [path]\n");
+}
+
+static int cmd_vcnctl(const char *arg, const char *arg2, const char *arg3) {
+    uint64_t out[16];
+    if (!arg || !strcmp(arg, "status")) {
+        if (arg2) { vcnctl_usage(); return 2; }
+        if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_STATUS, 0), out) != 0) return 1;
+        printf("accel vcnctl status:\n");
+        vcnctl_print_status(out);
+        return 0;
+    }
+    if (!strcmp(arg, "prefix")) {
+        char *end = NULL;
+        if (!arg2 || !arg2[0] || arg3) { vcnctl_usage(); return 2; }
+        unsigned long long v = strtoull(arg2, &end, 0);
+        if (!end || *end != '\0' || v > 3ull) { vcnctl_usage(); return 2; }
+        if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_PREFIX, v), out) != 0) return 1;
+        printf("accel vcnctl prefix %llu:\n", v);
+        vcnctl_print_status(out);
+        return 0;
+    }
+    if (!strcmp(arg, "workload") || !strcmp(arg, "vt") || !strcmp(arg, "vtxpc")) {
+        uint64_t v = 0;
+        if (!arg2 || arg3 || !vcnctl_parse_bool(arg2, &v)) { vcnctl_usage(); return 2; }
+        const uint32_t sub = !strcmp(arg, "workload") ? GARNET_VCNCTL_WORKLOAD
+                           : !strcmp(arg, "vt")       ? GARNET_VCNCTL_VT_ENABLE
+                                                      : GARNET_VCNCTL_VT_XPC_MMAP;
+        if (vcnctl_call(garnet_vcnctl_pack(sub, v), out) != 0) return 1;
+        printf("accel vcnctl %s %llu:\n", arg, (unsigned long long)v);
+        vcnctl_print_status(out);
+        return 0;
+    }
+    if (!strcmp(arg, "probe")) {
+        uint64_t mode = GARNET_VCN_PROBE_FENCE_ONLY;
+        if (arg3) { vcnctl_usage(); return 2; }
+        if (arg2) {
+            if (!strcmp(arg2, "0") || !strcmp(arg2, "fence")) mode = GARNET_VCN_PROBE_FENCE_ONLY;
+            else if (!strcmp(arg2, "1") || !strcmp(arg2, "prefix")) mode = GARNET_VCN_PROBE_PREFIX_FENCE;
+            else { vcnctl_usage(); return 2; }
+        }
+        if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_VCN_PROBE, mode), out) != 0) return 1;
+        printf("accel vcnctl probe (%s, prefix=%llu, eng=%llu):\n",
+               mode ? "prefix+fence" : "fence-only",
+               (unsigned long long)((out[14] >> 8) & 0xFFull),
+               (unsigned long long)((out[14] >> 16) & 0xFFull));
+        printf("  result / completed      : %#llx / %llu of %u\n",
+               (unsigned long long)out[3], (unsigned long long)out[4], GARNET_VCN_PROBE_ITERS);
+        printf("  latency p50/p95/max us  : %llu / %llu / %llu (stalls >20ms: %llu)\n",
+               (unsigned long long)out[5], (unsigned long long)out[6],
+               (unsigned long long)out[7], (unsigned long long)out[8]);
+        printf("  MMHUB ENG0  req/ack     : %#llx / %#llx\n",
+               (unsigned long long)(out[9] & 0xFFFFFFFFull), (unsigned long long)(out[9] >> 32));
+        printf("  MMHUB ENG1  req/ack     : %#llx / %#llx\n",
+               (unsigned long long)(out[10] & 0xFFFFFFFFull), (unsigned long long)(out[10] >> 32));
+        printf("  MMHUB ENG17 req/ack     : %#llx / %#llx\n",
+               (unsigned long long)(out[11] & 0xFFFFFFFFull), (unsigned long long)(out[11] >> 32));
+        printf("  MMHUB fault status/addr : %#llx:%#llx / %#llx:%#llx\n",
+               (unsigned long long)(out[12] & 0xFFFFFFFFull), (unsigned long long)(out[12] >> 32),
+               (unsigned long long)(out[13] & 0xFFFFFFFFull), (unsigned long long)(out[13] >> 32));
+        return out[3] == 0 ? 0 : 3;
+    }
+    if (!strcmp(arg, "appsel")) {
+        uint64_t reset = 0;
+        if (arg3) { vcnctl_usage(); return 2; }
+        if (arg2) {
+            if (!strcmp(arg2, "0") || !strcmp(arg2, "dump")) reset = 0;
+            else if (!strcmp(arg2, "1") || !strcmp(arg2, "reset")) reset = 1;
+            else { vcnctl_usage(); return 2; }
+        }
+        if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_APP_SEL_STATS, reset), out) != 0) return 1;
+        printf("accel vcnctl appsel (%s; full table in `garnettest log`):\n", reset ? "reset" : "dump");
+        printf("  total allowed / refused : %llu / %llu\n",
+               (unsigned long long)out[3], (unsigned long long)out[4]);
+        printf("  HELLO(0) / QUERYINFO(1) : %llu / %llu\n",
+               (unsigned long long)out[5], (unsigned long long)out[6]);
+        printf("  BOCREATE(3) / _APP(30)  : %llu / %llu\n",
+               (unsigned long long)out[7], (unsigned long long)out[8]);
+        printf("  IMPORT(21)  / _APP(31)  : %llu / %llu\n",
+               (unsigned long long)out[9], (unsigned long long)out[10]);
+        printf("  BUFCOPY(27) / _APP(39)  : %llu / %llu\n",
+               (unsigned long long)out[11], (unsigned long long)out[12]);
+        printf("  QUERY_VIDEO(29)         : %llu\n", (unsigned long long)out[13]);
+        printf("  SUBMIT(7) / WAITSEQ(8)  : %llu / %llu\n",
+               (unsigned long long)out[14], (unsigned long long)out[15]);
+        return 0;
+    }
+    if (!strcmp(arg, "vtdeny")) {
+        if (!arg2) { vcnctl_usage(); return 2; }
+        if (!strcmp(arg2, "clear")) {
+            if (arg3) { vcnctl_usage(); return 2; }
+            if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_CLEAR, 0), out) != 0) return 1;
+            printf("accel vcnctl vtdeny clear: entries=%llu/%llu\n",
+                   (unsigned long long)out[4], (unsigned long long)out[6]);
+            return 0;
+        }
+        if (!strcmp(arg2, "add") || !strcmp(arg2, "remove")) {
+            if (!arg3 || !arg3[0]) { vcnctl_usage(); return 2; }
+            const uint64_t key = garnet_vt_proc_key(arg3);
+            const uint32_t sub = !strcmp(arg2, "add") ? GARNET_VCNCTL_VT_DENY_ADD : GARNET_VCNCTL_VT_DENY_REM;
+            if (vcnctl_call(garnet_vcnctl_pack(sub, key), out) != 0) return 1;
+            printf("accel vcnctl vtdeny %s \"%s\" (key %#llx): code=%llu entries=%llu/%llu\n",
+                   arg2, arg3, (unsigned long long)key,
+                   (unsigned long long)out[3], (unsigned long long)out[4], (unsigned long long)out[6]);
+            return (out[3] == 0 || out[3] == 3 || out[3] == 4) ? 0 : 3;
+        }
+        if (!strcmp(arg2, "list")) {
+            uint64_t pgStart = 0, pgEnd = GARNET_VT_DENY_PAGES - 1;
+            if (arg3) {
+                char *end = NULL;
+                unsigned long long pg = strtoull(arg3, &end, 0);
+                if (!arg3[0] || !end || *end != '\0' || pg >= GARNET_VT_DENY_PAGES) { vcnctl_usage(); return 2; }
+                pgStart = pg; pgEnd = pg;
+            }
+            for (uint64_t pg = pgStart; pg <= pgEnd; ++pg) {
+                if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_LIST, pg), out) != 0) return 1;
+                if (pg == pgStart)
+                    printf("accel vcnctl vtdeny list: entries=%llu/%llu\n",
+                           (unsigned long long)out[4], (unsigned long long)out[6]);
+                for (unsigned i = 0; i < GARNET_VT_DENY_PER_PAGE; ++i) {
+                    const uint64_t k = out[7 + i];
+                    if (arg3 || k != 0ull)
+                        printf("  slot %2llu : %#llx\n",
+                               (unsigned long long)(pg * GARNET_VT_DENY_PER_PAGE + i),
+                               (unsigned long long)k);
+                }
+            }
+            return 0;
+        }
+        if (!strcmp(arg2, "sync")) {
+            const char *path = arg3 ? arg3 : "/private/tmp/garnet-vt-deny";
+            FILE *fp = fopen(path, "r");
+            if (!fp) {
+                fprintf(stderr, "accel vcnctl vtdeny sync: cannot open \"%s\"\n", path);
+                return 1;
+            }
+            if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_CLEAR, 0), out) != 0) {
+                fclose(fp);
+                return 1;
+            }
+            char line[256];
+            unsigned added = 0;
+            while (fgets(line, (int)sizeof(line), fp)) {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') ++p;
+                size_t n = strlen(p);
+                while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r' || p[n - 1] == ' ' || p[n - 1] == '\t'))
+                    p[--n] = '\0';
+                if (n == 0 || p[0] == '#') continue;
+                const uint64_t key = garnet_vt_proc_key(p);
+                if (key == 0ull) continue;
+                if (vcnctl_call(garnet_vcnctl_pack(GARNET_VCNCTL_VT_DENY_ADD, key), out) != 0) {
+                    fclose(fp);
+                    return 1;
+                }
+                ++added;
+            }
+            fclose(fp);
+            printf("accel vcnctl vtdeny sync \"%s\": synced %u entries (active=%llu/%llu)\n",
+                   path, added, (unsigned long long)out[4], (unsigned long long)out[6]);
+            return 0;
+        }
+    }
+    vcnctl_usage();
+    return 2;
+}
+
 static int appdeny_parse_args(const char *arg, const char *arg2, const char *arg3, uint64_t *argOut, int *warnLongOut) {
     const int isClear = arg && !strcmp(arg, "clear");
     const int isList = arg && !strcmp(arg, "list");
@@ -1971,6 +2198,8 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     else if (what && !strcmp(what, "appdeny")) in = 110;
     // 115 - ABI 1.14: `killswitch [0|1|status]` syncs /private/tmp/garnet-off to RDNA4N_INFO_KILL_SWITCH.
     else if (what && !strcmp(what, "killswitch")) in = 115;
+    // 116 - VCN5 runtime controls, diagnostics, APP selector stats, and VT gate/denylist.
+    else if (what && !strcmp(what, "vcnctl")) in = GARNET_ACT_VCN_CONTROL;
     // 51 — 0.0.239, `shadercache [1|2|3]` (milestone 3 step 2, an earlier analysis).
     // Arms the hash-keyed substitution of gfx1201 code for Apple's GFX10 shaders at
     // the residency copy: kernsub's seam, with kernsub's one hard-coded kernel at one
@@ -2046,10 +2275,10 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
         fprintf(stderr, "accel: unknown verb \"%s\"\n", what);
         fprintf(stderr, "  known: status fire memenable synctables enablerings "
                         "startengines ringstate dumpring programqueue ringhooks "
-                        "dumpib rebaseib enablequeue kickdoorbell ringrefs queuestate opengate neuterpoll chanstate pokecompletion signalcompletion bindchannel schedstate stampstate signalstamp stampgap runcheckts runadvance xlatregs srbmprobe resume pm4powerup setvspace kiqenable kiqstamp kiqchan gfxmap gfxstate sdmamap sdmastate faultclear vmstate vmib ringib pagecopy flushdrop kernsub vmpage renderxlat eopbridge bootchain shadercache vmroots ringmap vmctx rootwrite rearmdrain pairing drain flushhook scanout gfxcensus gfxneuter finishread gfxcapture gfxprobe pipeguard agdc agdchold cqprobe ucprobe fbbench fbwc pipeshim pipemode emcensus routea dcnstate dcnvbl dcnflip dcnmode fbname sdmadcc pipeadopt pipearm pipestat pipestamps pipeshortcut pipeagdc pipevbl pipereload ddcread dmubring dispcensus region4read region4dump dmubsend dmubmode dmubctx disp2 hangtest hangrecover hangstat sessstat scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch\n");
+                        "dumpib rebaseib enablequeue kickdoorbell ringrefs queuestate opengate neuterpoll chanstate pokecompletion signalcompletion bindchannel schedstate stampstate signalstamp stampgap runcheckts runadvance xlatregs srbmprobe resume pm4powerup setvspace kiqenable kiqstamp kiqchan gfxmap gfxstate sdmamap sdmastate faultclear vmstate vmib ringib pagecopy flushdrop kernsub vmpage renderxlat eopbridge bootchain shadercache vmroots ringmap vmctx rootwrite rearmdrain pairing drain flushhook scanout gfxcensus gfxneuter finishread gfxcapture gfxprobe pipeguard agdc agdchold cqprobe ucprobe fbbench fbwc pipeshim pipemode emcensus routea dcnstate dcnvbl dcnflip dcnmode fbname sdmadcc pipeadopt pipearm pipestat pipestamps pipeshortcut pipeagdc pipevbl pipereload ddcread dmubring dispcensus region4read region4dump dmubsend dmubmode dmubctx disp2 hangtest hangrecover hangstat sessstat scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch vcnctl\n");
         return 2;
     }
-    const char *verb = in == 115 ? "killswitch" : in == 110 ? "appdeny" : in == 109 ? "bartest" : in == 108 ? "vramstat" : in == 107 ? "m6xstat" : in == 106 ? "m6stat" : in == 105 ? "fbpublish" : in == 104 ? "appallow" : in == 103 ? "sessstat" : in == 99 ? "scdcread" : in == 102 ? "hangstat" : in == 101 ? "hangrecover" : in == 100 ? "hangtest" : in == 98 ? "disp2" : in == 97 ? "dmubctx" : in == 96 ? "dmubmode" : in == 95 ? "dmubsend" : in == 94 ? "region4read" : in == 93 ? "dispcensus" : in == 92 ? "dmubring" : in == 91 ? "ddcread" : in == 90 ? "pipereload" : in == 89 ? "pipevbl" : in == 88 ? "pipeagdc" : in == 87 ? "pipeshortcut" : in == 86 ? "pipestamps" : in == 85 ? "pipestat" : in == 84 ? "pipearm" : in == 83 ? "pipeadopt" : in == 82 ? "sdmadcc" : in == 81 ? "ucprobe" : in == 80 ? "cqprobe" : in == 79 ? "agdchold" : in == 78 ? "fbname" : in == 77 ? "dcnmode" : in == 76 ? "dcnflip" : in == 75 ? "dcnvbl" : in == 74 ? "dcnstate" : in == 73 ? "routea" : in == 72 ? "emcensus" : in == 71 ? "pipemode" : in == 70 ? "pipeshim" : in == 69 ? "fbwc" : in == 68 ? "fbbench" : in == 67 ? "agdc" : in == 66 ? "pipeguard" : in == 65 ? "gfxprobe" : in == 64 ? "gfxcapture" : in == 63 ? "finishread" : in == 62 ? "gfxneuter" : in == 61 ? "gfxcensus" : in == 60 ? "scanout" : in == 59 ? "flushhook" : in == 58 ? "drain" : in == 57 ? "pairing" : in == 56 ? "rearmdrain" : in == 55 ? "rootwrite" : in == 54 ? "vmctx" : in == 53 ? "ringmap" : in == 52 ? "vmroots" : in == 51 ? "shadercache" : in == 50 ? "bootchain" : in == 49 ? "eopbridge" : in == 48 ? "renderxlat" : in == 47 ? "vmpage" : in == 46 ? "kernsub" : in == 45 ? "flushdrop" : in == 44 ? "pagecopy" : in == 43 ? "ringib" : in == 42 ? "vmib" : in == 41 ? "vmstate" : in == 40 ? "faultclear"
+    const char *verb = in == GARNET_ACT_VCN_CONTROL ? "vcnctl" : in == 115 ? "killswitch" : in == 110 ? "appdeny" : in == 109 ? "bartest" : in == 108 ? "vramstat" : in == 107 ? "m6xstat" : in == 106 ? "m6stat" : in == 105 ? "fbpublish" : in == 104 ? "appallow" : in == 103 ? "sessstat" : in == 99 ? "scdcread" : in == 102 ? "hangstat" : in == 101 ? "hangrecover" : in == 100 ? "hangtest" : in == 98 ? "disp2" : in == 97 ? "dmubctx" : in == 96 ? "dmubmode" : in == 95 ? "dmubsend" : in == 94 ? "region4read" : in == 93 ? "dispcensus" : in == 92 ? "dmubring" : in == 91 ? "ddcread" : in == 90 ? "pipereload" : in == 89 ? "pipevbl" : in == 88 ? "pipeagdc" : in == 87 ? "pipeshortcut" : in == 86 ? "pipestamps" : in == 85 ? "pipestat" : in == 84 ? "pipearm" : in == 83 ? "pipeadopt" : in == 82 ? "sdmadcc" : in == 81 ? "ucprobe" : in == 80 ? "cqprobe" : in == 79 ? "agdchold" : in == 78 ? "fbname" : in == 77 ? "dcnmode" : in == 76 ? "dcnflip" : in == 75 ? "dcnvbl" : in == 74 ? "dcnstate" : in == 73 ? "routea" : in == 72 ? "emcensus" : in == 71 ? "pipemode" : in == 70 ? "pipeshim" : in == 69 ? "fbwc" : in == 68 ? "fbbench" : in == 67 ? "agdc" : in == 66 ? "pipeguard" : in == 65 ? "gfxprobe" : in == 64 ? "gfxcapture" : in == 63 ? "finishread" : in == 62 ? "gfxneuter" : in == 61 ? "gfxcensus" : in == 60 ? "scanout" : in == 59 ? "flushhook" : in == 58 ? "drain" : in == 57 ? "pairing" : in == 56 ? "rearmdrain" : in == 55 ? "rootwrite" : in == 54 ? "vmctx" : in == 53 ? "ringmap" : in == 52 ? "vmroots" : in == 51 ? "shadercache" : in == 50 ? "bootchain" : in == 49 ? "eopbridge" : in == 48 ? "renderxlat" : in == 47 ? "vmpage" : in == 46 ? "kernsub" : in == 45 ? "flushdrop" : in == 44 ? "pagecopy" : in == 43 ? "ringib" : in == 42 ? "vmib" : in == 41 ? "vmstate" : in == 40 ? "faultclear"
                      : in == 39 ? "sdmastate" : in == 38 ? "sdmamap"
                      : in == 37 ? "gfxstate" : in == 36 ? "gfxmap"
                      : in == 35 ? "kiqchan" : in == 34 ? "kiqstamp" : in == 33 ? "kiqenable" : in == 32 ? "setvspace" : in == 31 ? "pm4powerup" : in == 30 ? "resume" : in == 29 ? "srbmprobe" : in == 28 ? "xlatregs" : in == 27 ? "runadvance" : in == 26 ? "runcheckts" : in == 25 ? "stampgap" : in == 24 ? "signalstamp" : in == 23 ? "stampstate" : in == 22 ? "schedstate" : in == 21 ? "bindchannel" : in == 20 ? "signalcompletion" : in == 19 ? "pokecompletion" : in == 18 ? "chanstate" : in == 17 ? "neuterpoll" : in == 16 ? "opengate" : in == 15 ? "queuestate" : in == 14 ? "ringrefs" : in == 13 ? "kickdoorbell" : in == 12 ? "enablequeue" : in == 11 ? "rebaseib" : in == 10 ? "dumpib" : in == 9 ? "ringhooks" : in == 8 ? "programqueue" : in == 7 ? "dumpring" : in == 6 ? "ringstate" : in == 5 ? "startengines" : in == 4 ? "enablerings" : in == 3 ? "synctables"
@@ -2066,6 +2295,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     if (in == 96) return cmd_dmubmode(arg);
     if (in == 97) return cmd_dmubctx(arg, arg2, arg3);
     if (in == 105) return cmd_fbpublish(arg);               // 0.0.652 (M5): own layout (GarnetDisplayOps.h)
+    if (in == GARNET_ACT_VCN_CONTROL) return cmd_vcnctl(arg, arg2, arg3);
     if (in == 109) return cmd_bartest(arg);                 // enable-rdna4-16g-bar Task 4.1: direct BAR0 <-> GPU bidirectional test (action 109)
     if (in == 108) return cmd_vramstat(arg);                // 0.0.663: own layout (GarnetDriver.cpp accelExperiment, action 108)
     if (in == 107) return cmd_m6xstat(arg, arg2);           // 0.0.661 (M6 Stage 1b): own layout (dcn/dcn.cpp scanXReport); 0.0.662: arg2 = the page after an instance
@@ -3722,7 +3952,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s info|counters|reg <dw>|regs (list on stdin)|poke|submit|log|metrics|power <n>|logreset|\n       accel [status|fire [1 gate closed|2 gate open]|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1|2|3]|vmpage [va]|renderxlat [0|1|3|4|5|0x101|base|flags|n<<4|6 or 7]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain|flushhook [1|2|3]|scanout [0|1|2|3|4|5|6|7 <vramOff> [gcr]|8|full [file]|10]|sdmadcc [0|1|2]|gfxcensus [1|2]|gfxneuter [1|2]|finishread|gfxcapture [1|2]|gfxprobe [1|2]|pipeguard [1]|agdc [1]|agdchold [ms 1..5000]|cqprobe|ucprobe [0|1|2]|fbbench [rows]|fbwc [1]|pipeshim [0|1|2|3|4|5]|pipemode [0|1]|emcensus [0|1|2]|routea [0|1|2]|dcnstate [1]|dcnvbl [0|1|2]|dcnflip [0|1|2..30|1002..1240]|dcnmode [0|1..30|101..130]|fbname [0|1]|pipeadopt|pipearm [0|1]|pipestat [0|1|2|3|4]|pipestamps|pipeshortcut [0|1]|pipeagdc [0|1]|pipevbl [0|1]|pipereload [0|1]|ddcread <line 2|3> <block 0..3>|dmubring [0|1..25|0x80]|dispcensus [0|1|2..9]|region4read <off> [1..64]|region4dump|dmubsend detect <ctx>/begin/end/setmode <ctx>/enable <ctx>/disable <0x7000|0x7800>/replay <slot_off>/pclk otg3-on|otg3-off|otg1-on|otg1-off/phyc enable|disable/digc setup|dmubmode save/restore/0x1a6/0x1d4|dmubctx <ctx> status <v>|disp2 [timing|timing1440|connect|off|status [1|2]|plane|show|flipA|flipB|crc|planeoff 2]|hangtest [1]|hangrecover <0..4>|hangstat [0..8]|sessstat [0..9]|scdcread <line 2|3> <off 0..0x5f> [len 1..16]|appallow add <name>/remove <name>/list/strikes]|fbpublish 2|1|m6stat [0|1|2|3]|m6xstat [0|1|2]|vramstat|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|capstream <file> [ms] [s] [stopfile]|bigmem [mb]|test <id> <iters> [us]|suite [iters]\n", argv[0]);
+        fprintf(stderr, "usage: %s info|counters|reg <dw>|regs (list on stdin)|poke|submit|log|metrics|power <n>|logreset|\n       accel [status|fire [1 gate closed|2 gate open]|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1|2|3]|vmpage [va]|renderxlat [0|1|3|4|5|0x101|base|flags|n<<4|6 or 7]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain|flushhook [1|2|3]|scanout [0|1|2|3|4|5|6|7 <vramOff> [gcr]|8|full [file]|10]|sdmadcc [0|1|2]|gfxcensus [1|2]|gfxneuter [1|2]|finishread|gfxcapture [1|2]|gfxprobe [1|2]|pipeguard [1]|agdc [1]|agdchold [ms 1..5000]|cqprobe|ucprobe [0|1|2]|fbbench [rows]|fbwc [1]|pipeshim [0|1|2|3|4|5]|pipemode [0|1]|emcensus [0|1|2]|routea [0|1|2]|dcnstate [1]|dcnvbl [0|1|2]|dcnflip [0|1|2..30|1002..1240]|dcnmode [0|1..30|101..130]|fbname [0|1]|pipeadopt|pipearm [0|1]|pipestat [0|1|2|3|4]|pipestamps|pipeshortcut [0|1]|pipeagdc [0|1]|pipevbl [0|1]|pipereload [0|1]|ddcread <line 2|3> <block 0..3>|dmubring [0|1..25|0x80]|dispcensus [0|1|2..9]|region4read <off> [1..64]|region4dump|dmubsend detect <ctx>/begin/end/setmode <ctx>/enable <ctx>/disable <0x7000|0x7800>/replay <slot_off>/pclk otg3-on|otg3-off|otg1-on|otg1-off/phyc enable|disable/digc setup|dmubmode save/restore/0x1a6/0x1d4|dmubctx <ctx> status <v>|disp2 [timing|timing1440|connect|off|status [1|2]|plane|show|flipA|flipB|crc|planeoff 2]|hangtest [1]|hangrecover <0..4>|hangstat [0..8]|sessstat [0..9]|scdcread <line 2|3> <off 0..0x5f> [len 1..16]|appallow add <name>/remove <name>/list/strikes]|fbpublish 2|1|m6stat [0|1|2|3]|m6xstat [0|1|2]|vramstat|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream <file> [ms] [s] [stopfile]|bigmem [mb]|test <id> <iters> [us]|suite [iters]\n", argv[0]);
         return 2;
     }
     if (!strcmp(argv[1], "accel") && argc > 2 && !strcmp(argv[2], "bartest")) {

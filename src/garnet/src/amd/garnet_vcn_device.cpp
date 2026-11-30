@@ -5,6 +5,7 @@
 #include "garnet_vcn_ring.h"
 #include "nbif_v6_3_1.h"
 #include "native_s1c.h"
+#include "../webkit_mmap_hook.hpp"
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
@@ -30,10 +31,18 @@ constexpr uint32_t kLmiCoherency = 0x203100, kLmiClean = 0xf, kUmcClean = 0x240;
 constexpr uint32_t kWaitMs = 100, kIdleMs = 1000;
 constexpr uint64_t kJobTimeoutNs = RDNA4N_WAIT_CAP_NS;
 IOLock *gVideoLock;
+volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
+volatile uint32_t gWorkloadSwitch = 0u;
+volatile uint32_t gVtEnabled = 0u;
+uint64_t gVtDenySlots[GARNET_VT_DENY_MAX] {};
+volatile uint64_t gVtDenyHits = 0ull;
 constexpr uint64_t kProbeIbVa = 0x200000;
 constexpr uint64_t kProbeScratchVa = kProbeIbVa + 4096;
 constexpr uint32_t kFirmwareTypes[] = {PSPGfxFwType::VCN, PSPGfxFwType::VCN1};
 constexpr uint32_t kSramTypes[] = {PSPGfxFwType::VCN0_RAM, PSPGfxFwType::VCN1_RAM};
+
+void sync_workload_mask(BringupContext &ctx);
+void detach_idle_vmids_for_powerdown(BringupContext &ctx);
 
 uint32_t read(const DeviceContext &dev, const Device::Instance &instance, Register reg) {
     return RREG32(dev, instance.base + reg);
@@ -119,6 +128,8 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
     if (result != kIOReturnSuccess) return result;
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
+    if (!recovering) detach_idle_vmids_for_powerdown(ctx);
+    sync_workload_mask(ctx);
     return kIOReturnSuccess;
 }
 
@@ -251,7 +262,9 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     if (!update(dev, instance, RingEnable, kRing1Enable, kRing1Enable)) return kIOReturnIOError;
     write_queue_mode(ctx, instance, 0);
     write(dev, instance, DoorbellControl, (nbif_vcn_doorbell(index) << 2) | kDoorbellEnable);
-    return read(dev, instance, Status) != UINT32_MAX ? kIOReturnSuccess : kIOReturnIOError;
+    if (read(dev, instance, Status) == UINT32_MAX) return kIOReturnIOError;
+    sync_workload_mask(ctx);
+    return kIOReturnSuccess;
 }
 
 bool vmid_reached(void *context, uint32_t domain, uint64_t seq) {
@@ -285,6 +298,7 @@ bool is_retired(BringupContext &ctx, Device::Instance &instance) {
 }
 
 kern_return_t detach_vmid(BringupContext &ctx, uint32_t vmid);
+kern_return_t detach_and_forget_vmid(BringupContext &ctx, uintptr_t owner, uint32_t vmid);
 kern_return_t probe_fence(BringupContext &ctx, uint32_t index);
 
 void poll_user(BringupContext &ctx, uint64_t now) {
@@ -308,7 +322,11 @@ void poll_user(BringupContext &ctx, uint64_t now) {
             WBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence), static_cast<uint32_t>(instance.retired));
             amdgpu_hdp_flush(*ctx.dev);
             video.userRetired = video.userEmitted;
-            reset = detach_vmid(ctx, video.pendingVmid);
+            reset = detach_and_forget_vmid(ctx, video.pendingOwner, video.pendingVmid);
+            video.pendingOwner = 0;
+            video.pendingVmid = 0;
+            video.pendingFlushed = false;
+            video.pendingFlushedTlbSeq = 0;
             if (reset == kIOReturnSuccess && !video.suspended && (status & (1u << video.pendingIndex))) {
                 reset = start_instance(ctx, video.pendingIndex, (status & kProbeDpg) != 0);
                 if (reset == kIOReturnSuccess) reset = probe_fence(ctx, video.pendingIndex);
@@ -318,10 +336,17 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         AMDGPU_LOG("vcn", "instance %u timeout reset: %#x", video.pendingIndex, reset);
         n1c_irq_notify();
         if (instance.retired != instance.emitted) return;
+    } else if (video.pendingFlushed && video.pendingOwner && video.pendingVmid) {
+        (void)video.vmids.flushComplete(video.pendingOwner, video.pendingVmid, video.pendingFlushedTlbSeq);
     }
     video.userRetired = video.userEmitted;
     video.jobDeadline = 0;
     video.pendingFault = nullptr;
+    video.pendingOwner = 0;
+    video.pendingVmid = 0;
+    video.pendingFlushed = false;
+    video.pendingFlushedTlbSeq = 0;
+    if (video.rebindAllAfterDrain) detach_idle_vmids_for_powerdown(ctx);
     if (!video.suspended && instance.ringEnabled) {
         uint64_t idleDeadline = 0;
         clock_interval_to_deadline(kIdleMs, kMillisecondScale, &idleDeadline);
@@ -405,6 +430,63 @@ kern_return_t detach_vmid(BringupContext &ctx, uint32_t vmid) {
     return gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, vmid, 0);
 }
 
+kern_return_t detach_and_forget_vmid(BringupContext &ctx, uintptr_t owner, uint32_t vmid) {
+    if (!vmid) return kIOReturnSuccess;
+    const auto detached = detach_vmid(ctx, vmid);
+    if (detached == kIOReturnSuccess) {
+        if (owner) {
+            uint32_t released = 0;
+            (void)ctx.vcn.vmids.forget(owner, true, released);
+        }
+    } else if (owner) {
+        (void)ctx.vcn.vmids.quarantine(owner, vmid);
+    }
+    return detached;
+}
+
+void detach_idle_vmids_for_powerdown(BringupContext &ctx) {
+    auto &video = ctx.vcn;
+    if (video.userEmitted != video.userRetired) {
+        video.rebindAllAfterDrain = true;
+        return;
+    }
+    auto &pool = video.vmids;
+    bool anyQuarantined = false;
+    for (uint32_t vmid = 8; vmid <= rdna4vmid::kLast; ++vmid) {
+        if (pool.isQuarantined(vmid)) { anyQuarantined = true; continue; }
+        const uintptr_t owner = pool.ownerOf(vmid);
+        if (!owner) continue;
+        if (!pool.idle(vmid)) {
+            video.rebindAllAfterDrain = true;
+            return;
+        }
+        if (detach_and_forget_vmid(ctx, owner, vmid) != kIOReturnSuccess) anyQuarantined = true;
+    }
+    if (!anyQuarantined) pool.unbindAll();
+    video.rebindAllAfterDrain = false;
+}
+
+void sync_workload_mask(BringupContext &ctx) {
+    if (!ctx.dev || !ctx.dev->smuOnline) return;
+    auto &video = ctx.vcn;
+    const bool switchOn = __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE) != 0u;
+    const bool anyPower = video.instances[0].powerUnconfirmed || video.instances[1].powerUnconfirmed;
+    uint32_t wantMask = GARNET_SMU_WORKLOAD_DEFAULT;
+    if (!garnet_vcn_workload_next(&video.workload, switchOn ? 1 : 0, anyPower ? 1 : 0,
+                                  video.suspended ? 1 : 0, &wantMask))
+        return;
+    const auto r = smu_set_workload_mask(*ctx.dev, wantMask);
+    garnet_vcn_workload_commit(&video.workload, wantMask, r == kIOReturnSuccess ? 1 : 0);
+    if (r == kIOReturnSuccess) {
+        ++video.workloadSetCount;
+        AMDGPU_LOG("vcn", "SetWorkloadMask(%#x) ok (switch=%u active=%u)",
+                   wantMask, switchOn ? 1u : 0u, anyPower ? 1u : 0u);
+    } else {
+        ++video.workloadErrCount;
+        AMDGPU_LOG("vcn", "SetWorkloadMask(%#x) failed kr=%#x (fail-open)", wantMask, r);
+    }
+}
+
 bool detach_victim(void *context, uint32_t vmid) {
     return detach_vmid(*static_cast<BringupContext *>(context), vmid) == kIOReturnSuccess;
 }
@@ -412,10 +494,15 @@ bool detach_victim(void *context, uint32_t vmid) {
 kern_return_t detach_all_vmids(BringupContext &ctx) {
     auto &pool = ctx.vcn.vmids;
     for (uint32_t vmid = 8; vmid <= rdna4vmid::kLast; ++vmid) {
-        if (!pool.ownerOf(vmid) && !pool.isQuarantined(vmid)) continue;
+        const uintptr_t owner = pool.ownerOf(vmid);
+        if (!owner && !pool.isQuarantined(vmid)) continue;
         if (!pool.idle(vmid)) return kIOReturnBusy;
         const auto detached = detach_vmid(ctx, vmid);
         if (detached != kIOReturnSuccess) return detached;
+        if (owner) {
+            uint32_t released = 0;
+            (void)pool.forget(owner, true, released);
+        }
     }
     pool.unbindAll();
     return kIOReturnSuccess;
@@ -500,7 +587,7 @@ uint32_t submit_mask(const BringupContext &ctx) {
     return user_submit_mask(__atomic_load_n(&ctx.vcn.probeStatus, __ATOMIC_ACQUIRE) & 3u, kValidatedUserEngines);
 }
 
-kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root,
+kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault) {
     auto &video = ctx.vcn;
     if (!submit_mask(ctx)) return kIOReturnNotReady;
@@ -526,22 +613,53 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         }
         if (index == 2) return kIOReturnUnsupported;
         auto &instance = video.instances[index];
-        rdna4vmid::Grant grant {};
-        if (video.vmids.grab(owner, root, 1, grant) != rdna4vmid::Result::Ok) return kIOReturnBusy;
-        VcnVmRegs regs {};
-        auto rc = mmhub_vmid_regs(ctx, grant.vmid, regs);
-        if (rc != kIOReturnSuccess) return rc;
         if (!instance.ringEnabled) {
-            rc = start_instance(ctx, index, (status & kProbeDpg) != 0);
-            if (rc != kIOReturnSuccess) {
+            const auto started = start_instance(ctx, index, (status & kProbeDpg) != 0);
+            if (started != kIOReturnSuccess) {
                 __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
-                return rc;
+                return started;
             }
         }
+        const uint32_t prefixMode = __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE);
+        const uint32_t invEngine = garnet_vcn_prefix_engine(prefixMode, index, kGartInvalidateEngine);
+        rdna4vmid::Grant grant {};
+        if (video.vmids.grab(owner, root, tlbSeq, grant) != rdna4vmid::Result::Ok) return kIOReturnBusy;
+        VcnVmRegs regs {};
+        auto rc = mmhub_vmid_regs(ctx, grant.vmid, regs, invEngine);
+        if (rc != kIOReturnSuccess) return rc;
+        // Fail-closed CNTL guard on every submit (including 0-dw steady state): a disabled context
+        // bypasses translation silently without faulting, so readback and verify before emitting.
+        uint32_t control = RREG32(*ctx.dev, regs.contextControl);
+        if (control == UINT32_MAX) return kIOReturnIOError;
+        const bool cntlOk = ((control & rdna4native::kCntlEnableMask) != 0u) &&
+                            (control == rdna4native::cntl_native(control));
+        const auto plan = garnet_vcn_make_prefix_plan(prefixMode, index, kGartInvalidateEngine,
+                                                      grant.rebind ? 1 : 0, grant.flush ? 1 : 0,
+                                                      cntlOk ? 1 : 0);
+        if (plan.cntl_repaired) ++video.cntlRepairCount;
+        if (plan.write_host_cntl) {
+            WREG32(*ctx.dev, regs.contextControl, rdna4native::cntl_native(control));
+            control = RREG32(*ctx.dev, regs.contextControl);
+            if (control == UINT32_MAX || !(control & rdna4native::kCntlEnableMask)) return kIOReturnIOError;
+        }
+        if (plan.write_host_bounds) {
+            constexpr uint64_t lastPfn = rdna4native::kMaxPfn - 1;
+            WREG32(*ctx.dev, regs.startLo, 0);
+            WREG32(*ctx.dev, regs.startHi, 0);
+            WREG32(*ctx.dev, regs.endLo, static_cast<uint32_t>(lastPfn));
+            WREG32(*ctx.dev, regs.endHi, static_cast<uint32_t>(lastPfn >> 32));
+        }
+
         uint32_t block[kRingFetchDwords] {};
-        uint32_t prefix[40];
-        const size_t prefixWords = build_vcn_vm_prefix(grant.vmid, root, enable_vmid(*ctx.dev, regs), regs, prefix);
-        if (!prefixWords) return kIOReturnIOError;
+        uint32_t prefix[40] {};
+        size_t prefixWords = 0;
+        if (plan.prefix_kind == GARNET_VCN_PREFIX_KIND_FULL39) {
+            prefixWords = build_vcn_vm_prefix(grant.vmid, root, control, regs, prefix);
+            if (!prefixWords) return kIOReturnIOError;
+        } else if (plan.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24) {
+            prefixWords = build_vcn_vm_prefix_trimmed(grant.vmid, root, regs, prefix);
+            if (!prefixWords) return kIOReturnIOError;
+        }
         for (size_t word = 0; word < prefixWords; ++word) block[word] = prefix[word];
         RingPackets packets(block + prefixWords, kRingFetchDwords - prefixWords);
         if (!packets.indirectBuffer(grant.vmid, ib.va, ib.dwords) ||
@@ -552,12 +670,19 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         rc = emit(ctx, index, grant.vmid, block);
         if (rc != kIOReturnSuccess) return rc;
 
+        if (plan.prefix_kind == GARNET_VCN_PREFIX_KIND_FULL39) ++video.prefixFullCount;
+        else if (plan.prefix_kind == GARNET_VCN_PREFIX_KIND_TRIM24) ++video.prefixTrimCount;
+        else ++video.prefixZeroCount;
+
         if (usage.engines & ((1u << 2) | (1u << 3))) instanceMask = 1u << index;
         instance.idle.cancel();
         video.pendingIndex = index;
         video.pendingAppKey = appKey;
         video.pendingFault = &fault;
+        video.pendingOwner = owner;
         video.pendingVmid = grant.vmid;
+        video.pendingFlushed = grant.flush && (prefixWords != 0);
+        video.pendingFlushedTlbSeq = video.pendingFlushed ? grant.flushSeq : 0;
         clock_interval_to_deadline(static_cast<uint32_t>(kJobTimeoutNs / 1000000), kMillisecondScale, &video.jobDeadline);
         sequence = ++video.userEmitted;
         return kIOReturnSuccess;
@@ -631,6 +756,7 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
     video.timer->enable();
 
     IOLockLock(video.lock);
+    garnet_vcn_workload_init(&video.workload);
     video.vmids.init(&vmid_reached, &ctx, rdna4vmid::kMmhubReserved, &detach_victim);
     kern_return_t result = kIOReturnSuccess;
     for (uint32_t index = 0; index < 2; ++index) {
@@ -706,6 +832,9 @@ void resume(BringupContext &ctx) {
     if (!ctx.vcn.lock) return;
     IOLockLock(ctx.vcn.lock);
     ctx.vcn.suspended = false;
+    const bool sw = __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE) != 0u;
+    garnet_vcn_workload_on_resume(&ctx.vcn.workload, sw ? 1 : 0);
+    sync_workload_mask(ctx);
     arm_next_timer(ctx.vcn);
     IOLockUnlock(ctx.vcn.lock);
 }
@@ -749,6 +878,312 @@ kern_return_t teardown(BringupContext &ctx) {
     }();
     if (video.lock) IOLockUnlock(video.lock);
     return result;
+}
+
+namespace {
+
+struct MmhubDiagSnap {
+    uint32_t req0 = 0, ack0 = 0;
+    uint32_t req1 = 0, ack1 = 0;
+    uint32_t req17 = 0, ack17 = 0;
+    uint32_t faultStatusLo = 0, faultStatusHi = 0;
+    uint32_t faultAddrLo = 0, faultAddrHi = 0;
+    bool valid = false;
+};
+
+// Read-only MMHUB diagnostic snapshot; NEVER reads ENGn_SEM (reading SEM acquires the hardware semaphore).
+void read_mmhub_diag_snapshot(const BringupContext &ctx, MmhubDiagSnap &snap) {
+    snap = {};
+    if (!ctx.dev || !ctx.dev->rmmio || !ctx.gmc.mmhub.inited || !ctx.dev->ip.isResolved(ctx.gmc.mmhub.ip)) return;
+    const auto &dev = *ctx.dev;
+    const auto &hub = ctx.gmc.mmhub;
+    const uint64_t base = dev.ip.getBase(hub.ip, hub.base_idx);
+    const uint64_t regLimit = dev.rmmioSize / 4;
+    auto safeRead = [&dev, base, regLimit](uint64_t rel) -> uint32_t {
+        const uint64_t abs = base + rel;
+        return (abs < regLimit) ? RREG32(dev, static_cast<uint32_t>(abs)) : 0u;
+    };
+    snap.req0 = safeRead(hub.vm_invalidate_eng0_req);
+    snap.ack0 = safeRead(hub.vm_invalidate_eng0_ack);
+    snap.req1 = safeRead(uint64_t{hub.vm_invalidate_eng0_req} + hub.eng_distance);
+    snap.ack1 = safeRead(uint64_t{hub.vm_invalidate_eng0_ack} + hub.eng_distance);
+    snap.req17 = safeRead(uint64_t{hub.vm_invalidate_eng0_req} + 17ull * hub.eng_distance);
+    snap.ack17 = safeRead(uint64_t{hub.vm_invalidate_eng0_ack} + 17ull * hub.eng_distance);
+    snap.faultStatusLo = safeRead(GARNET_MMHUB_FAULT_STATUS_LO);
+    snap.faultStatusHi = safeRead(GARNET_MMHUB_FAULT_STATUS_HI);
+    snap.faultAddrLo = safeRead(GARNET_MMHUB_FAULT_ADDR_LO);
+    snap.faultAddrHi = safeRead(GARNET_MMHUB_FAULT_ADDR_HI);
+    snap.valid = true;
+}
+
+void fill_control_status(const BringupContext &ctx, uint64_t *outExtra, uint32_t outCount) {
+    if (!outExtra || !outCount) return;
+    for (uint32_t i = 0; i < outCount; ++i) outExtra[i] = 0ull;
+    const auto &video = ctx.vcn;
+    const uint32_t prefixMode = __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE) & 3u;
+    const uint32_t workloadSw = __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    const uint32_t vtEn = __atomic_load_n(&gVtEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    const uint32_t vtXpc = garnet_webkit::vt_xpc_mmap_enabled() ? 1u : 0u;
+    const uint32_t smuActive = (video.workload.applied_mask == GARNET_SMU_WORKLOAD_VIDEO) ? 1u : 0u;
+    const uint32_t denyCount = vcnctl::vt_deny_count(gVtDenySlots) & 0xFFu;
+    const uint32_t probeSt = __atomic_load_n(&video.probeStatus, __ATOMIC_ACQUIRE);
+    const uint64_t packed = uint64_t{prefixMode} |
+                            (uint64_t{workloadSw} << 2) |
+                            (uint64_t{vtEn} << 3) |
+                            (uint64_t{vtXpc} << 4) |
+                            (uint64_t{smuActive} << 5) |
+                            (uint64_t{denyCount} << 8) |
+                            (uint64_t{probeSt & 0xFFu} << 16) |
+                            (uint64_t{(probeSt & kProbeDpg) ? 1u : 0u} << 24);
+    const auto &st = video.vmids.stats();
+    const uint64_t poolPacked = uint64_t{st.reuses & 0xFFFFu} |
+                                (uint64_t{st.binds & 0xFFFFu} << 16) |
+                                (uint64_t{st.flushes & 0xFFFFu} << 32) |
+                                (uint64_t{st.unbinds & 0xFFFFu} << 48);
+    if (outCount > 0) outExtra[0] = packed;
+    if (outCount > 1) outExtra[1] = video.userEmitted;
+    if (outCount > 2) outExtra[2] = video.userRetired;
+    if (outCount > 3) outExtra[3] = video.prefixFullCount;
+    if (outCount > 4) outExtra[4] = video.prefixTrimCount;
+    if (outCount > 5) outExtra[5] = video.prefixZeroCount;
+    if (outCount > 6) outExtra[6] = video.cntlRepairCount;
+    if (outCount > 7) outExtra[7] = video.workloadSetCount;
+    if (outCount > 8) outExtra[8] = video.workloadErrCount;
+    if (outCount > 9) outExtra[9] = garnet_webkit::allow_count();
+    if (outCount > 10) outExtra[10] = garnet_webkit::vt_xpc_allow_count();
+    if (outCount > 11) outExtra[11] = __atomic_load_n(&gVtDenyHits, __ATOMIC_RELAXED);
+    if (outCount > 12) outExtra[12] = poolPacked;
+}
+
+kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *outExtra, uint32_t outCount) {
+    auto &video = ctx.vcn;
+    if (!video.lock || !ctx.dev) return kIOReturnNotReady;
+    IOLockLock(video.lock);
+    const auto rc = [&]() -> kern_return_t {
+        const uint32_t status = __atomic_load_n(&video.probeStatus, __ATOMIC_ACQUIRE);
+        if (video.suspended || !(status & 1u) || ctx.psp.ringUnconfirmed) return kIOReturnNotReady;
+        uint64_t now = 0;
+        clock_get_uptime(&now);
+        poll_user(ctx, now);
+        if (video.userEmitted != video.userRetired) return kIOReturnBusy;
+
+        auto &instance = video.instances[0];
+        if (!instance.ringEnabled) {
+            const auto started = start_instance(ctx, 0, (status & kProbeDpg) != 0);
+            if (started != kIOReturnSuccess) {
+                __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
+                return started;
+            }
+        }
+        const uint32_t prefixMode = __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE);
+        const uint32_t invEngine = garnet_vcn_prefix_engine(prefixMode, 0, kGartInvalidateEngine);
+        uint64_t root = 0;
+        VcnVmRegs regs {};
+        uint32_t control = 0;
+        bool hasProbeVmid = false;
+        if (mode == GARNET_VCN_PROBE_PREFIX_FENCE) {
+            auto r = probe_vm(ctx, instance, root);
+            if (r != kIOReturnSuccess) return r;
+            const auto owner = reinterpret_cast<uintptr_t>(&instance);
+            rdna4vmid::Grant grant {};
+            if (video.vmids.grab(owner, root, 1, grant) != rdna4vmid::Result::Ok) return kIOReturnBusy;
+            instance.probeVmid = grant.vmid;
+            hasProbeVmid = true;
+            r = mmhub_vmid_regs(ctx, grant.vmid, regs, invEngine);
+            if (r != kIOReturnSuccess) { (void)release_probe_vmid(ctx, instance); return r; }
+            control = enable_vmid(*ctx.dev, regs);
+            if (control == UINT32_MAX || !(control & rdna4native::kCntlEnableMask)) {
+                (void)release_probe_vmid(ctx, instance);
+                return kIOReturnIOError;
+            }
+            constexpr uint64_t lastPfn = rdna4native::kMaxPfn - 1;
+            WREG32(*ctx.dev, regs.startLo, 0);
+            WREG32(*ctx.dev, regs.startHi, 0);
+            WREG32(*ctx.dev, regs.endLo, static_cast<uint32_t>(lastPfn));
+            WREG32(*ctx.dev, regs.endHi, static_cast<uint32_t>(lastPfn >> 32));
+        }
+
+        uint32_t samples[GARNET_VCN_PROBE_ITERS] {};
+        uint32_t completed = 0;
+        kern_return_t loopRc = kIOReturnSuccess;
+        for (uint32_t i = 0; i < GARNET_VCN_PROBE_ITERS; ++i) {
+            if (i != 0u) IOSleep(GARNET_VCN_PROBE_PACE_MS);
+            uint32_t block[kRingFetchDwords] {};
+            if (mode == GARNET_VCN_PROBE_FENCE_ONLY) {
+                if (!build_fence_probe(instance.memory.fence, static_cast<uint32_t>(instance.emitted + 1), block)) {
+                    loopRc = kIOReturnBadArgument;
+                    break;
+                }
+            } else {
+                uint32_t prefix[40] {};
+                const size_t prefixWords = (prefixMode == GARNET_VCN_PREFIX_LEGACY39_ENG17)
+                    ? build_vcn_vm_prefix(instance.probeVmid, root, control, regs, prefix)
+                    : build_vcn_vm_prefix_trimmed(instance.probeVmid, root, regs, prefix);
+                if (!prefixWords) { loopRc = kIOReturnIOError; break; }
+                for (size_t w = 0; w < prefixWords; ++w) block[w] = prefix[w];
+                RingPackets packets(block + prefixWords, kRingFetchDwords - prefixWords);
+                if (!packets.fence(instance.memory.fence, static_cast<uint32_t>(instance.emitted + 1)) ||
+                    !packets.end()) {
+                    loopRc = kIOReturnBadArgument;
+                    break;
+                }
+            }
+            uint64_t t0 = 0, t1 = 0, dtNs = 0;
+            clock_get_uptime(&t0);
+            loopRc = emit(ctx, 0, hasProbeVmid ? instance.probeVmid : 0u, block);
+            if (loopRc != kIOReturnSuccess) break;
+            if (!wait_fence(ctx, instance, 250ull * 1000000ull)) {
+                loopRc = kIOReturnTimeout;
+                break;
+            }
+            clock_get_uptime(&t1);
+            absolutetime_to_nanoseconds(t1 - t0, &dtNs);
+            const uint64_t dtUs = dtNs / 1000ull;
+            samples[completed++] = dtUs > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(dtUs);
+        }
+
+        MmhubDiagSnap snap {};
+        read_mmhub_diag_snapshot(ctx, snap);
+        const auto summary = garnet_vcn_probe_summarize(samples, completed);
+
+        if (loopRc != kIOReturnSuccess) {
+            const auto stopped = stop_instance(ctx, 0, true);
+            if (stopped == kIOReturnSuccess) {
+                instance.retired = instance.emitted;
+                WBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence), static_cast<uint32_t>(instance.retired));
+                amdgpu_hdp_flush(*ctx.dev);
+                if (hasProbeVmid) (void)release_probe_vmid(ctx, instance);
+            }
+            if (stopped != kIOReturnSuccess) __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
+        } else {
+            if (hasProbeVmid) (void)release_probe_vmid(ctx, instance);
+            if (!video.suspended && instance.ringEnabled) {
+                uint64_t idleDeadline = 0;
+                clock_interval_to_deadline(kIdleMs, kMillisecondScale, &idleDeadline);
+                instance.idle.arm(idleDeadline);
+                arm_next_timer(video);
+            }
+        }
+
+        AMDGPU_LOG("vcn",
+                   "probe mode=%u prefix=%u eng=%u: %u/%u ok (kr=%#x) p50=%u us p95=%u us max=%u us stalls>20ms=%u | "
+                   "mmhub eng0=%#x/%#x eng1=%#x/%#x eng17=%#x/%#x fault=%#x:%#x addr=%#x:%#x",
+                   mode, prefixMode, invEngine, completed, GARNET_VCN_PROBE_ITERS, loopRc,
+                   summary.p50_us, summary.p95_us, summary.max_us, summary.stalls_over_20ms,
+                   snap.req0, snap.ack0, snap.req1, snap.ack1, snap.req17, snap.ack17,
+                   snap.faultStatusLo, snap.faultStatusHi, snap.faultAddrLo, snap.faultAddrHi);
+
+        if (outExtra) {
+            for (uint32_t i = 0; i < outCount; ++i) outExtra[i] = 0ull;
+            if (outCount > 0) outExtra[0] = static_cast<uint32_t>(loopRc);
+            if (outCount > 1) outExtra[1] = completed;
+            if (outCount > 2) outExtra[2] = summary.p50_us;
+            if (outCount > 3) outExtra[3] = summary.p95_us;
+            if (outCount > 4) outExtra[4] = summary.max_us;
+            if (outCount > 5) outExtra[5] = summary.stalls_over_20ms;
+            if (outCount > 6) outExtra[6] = uint64_t{snap.req0} | (uint64_t{snap.ack0} << 32);
+            if (outCount > 7) outExtra[7] = uint64_t{snap.req1} | (uint64_t{snap.ack1} << 32);
+            if (outCount > 8) outExtra[8] = uint64_t{snap.req17} | (uint64_t{snap.ack17} << 32);
+            if (outCount > 9) outExtra[9] = uint64_t{snap.faultStatusLo} | (uint64_t{snap.faultStatusHi} << 32);
+            if (outCount > 10) outExtra[10] = uint64_t{snap.faultAddrLo} | (uint64_t{snap.faultAddrHi} << 32);
+            if (outCount > 11) outExtra[11] = uint64_t{mode} | (uint64_t{prefixMode} << 8) | (uint64_t{invEngine} << 16);
+        }
+        return loopRc;
+    }();
+    IOLockUnlock(video.lock);
+    return rc;
+}
+
+} // namespace
+
+bool vt_enabled() {
+    return __atomic_load_n(&gVtEnabled, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool vt_proc_denied(const char *procName, bool isWsSession) {
+    const bool denied = vcnctl::vt_proc_is_denied(gVtDenySlots, procName, isWsSession);
+    if (denied) __atomic_add_fetch(&gVtDenyHits, 1ull, __ATOMIC_RELAXED);
+    return denied;
+}
+
+kern_return_t control_verb(BringupContext &ctx, uint64_t argScalar, uint64_t *outExtra, uint32_t outCount) {
+    if (!garnet_vcnctl_arg_ok(argScalar)) return kIOReturnBadArgument;
+    const uint32_t sub = garnet_vcnctl_subcmd(argScalar);
+    const uint64_t val = garnet_vcnctl_val(argScalar);
+    switch (sub) {
+    case GARNET_VCNCTL_STATUS:
+        fill_control_status(ctx, outExtra, outCount);
+        AMDGPU_LOG("vcn", "vcnctl status: prefix=%u workload=%u vt=%u vtxpc=%u deny=%u full=%llu trim=%llu zero=%llu cntlRepair=%llu",
+                   __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE),
+                   __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE),
+                   __atomic_load_n(&gVtEnabled, __ATOMIC_ACQUIRE),
+                   garnet_webkit::vt_xpc_mmap_enabled() ? 1u : 0u,
+                   vcnctl::vt_deny_count(gVtDenySlots),
+                   ctx.vcn.prefixFullCount, ctx.vcn.prefixTrimCount, ctx.vcn.prefixZeroCount, ctx.vcn.cntlRepairCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_PREFIX:
+        __atomic_store_n(&gPrefixMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+        AMDGPU_LOG("vcn", "vcnctl: S_prefix -> %u", static_cast<uint32_t>(val));
+        fill_control_status(ctx, outExtra, outCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_WORKLOAD:
+        if (ctx.vcn.lock) IOLockLock(ctx.vcn.lock);
+        __atomic_store_n(&gWorkloadSwitch, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+        sync_workload_mask(ctx);
+        if (ctx.vcn.lock) IOLockUnlock(ctx.vcn.lock);
+        AMDGPU_LOG("vcn", "vcnctl: S_workload -> %u", static_cast<uint32_t>(val));
+        fill_control_status(ctx, outExtra, outCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_VT_ENABLE:
+        __atomic_store_n(&gVtEnabled, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+        AMDGPU_LOG("vcn", "vcnctl: S_vt_enable -> %u", static_cast<uint32_t>(val));
+        fill_control_status(ctx, outExtra, outCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_VT_XPC_MMAP:
+        garnet_webkit::set_vt_xpc_mmap(val != 0ull);
+        AMDGPU_LOG("vcn", "vcnctl: S_vt_xpc_mmap -> %u", static_cast<uint32_t>(val));
+        fill_control_status(ctx, outExtra, outCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_VCN_PROBE:
+        return run_synthetic_probe(ctx, static_cast<uint32_t>(val), outExtra, outCount);
+    case GARNET_VCNCTL_APP_SEL_STATS:
+        n1c_app_sel_stats(val != 0ull, outExtra, outCount);
+        return kIOReturnSuccess;
+    case GARNET_VCNCTL_VT_DENY_ADD:
+    case GARNET_VCNCTL_VT_DENY_REM:
+    case GARNET_VCNCTL_VT_DENY_CLEAR:
+    case GARNET_VCNCTL_VT_DENY_LIST: {
+        if (outExtra) for (uint32_t i = 0; i < outCount; ++i) outExtra[i] = 0ull;
+        uint32_t code = vcnctl::kDenyOk;
+        if (sub == GARNET_VCNCTL_VT_DENY_ADD) {
+            code = vcnctl::vt_deny_add(gVtDenySlots, val);
+            if (outExtra && outCount > 4) outExtra[4] = val;
+            if (code == vcnctl::kDenyOk) AMDGPU_LOG("vcn", "vtdeny: ADDED key %#llx (count=%u)", val, vcnctl::vt_deny_count(gVtDenySlots));
+        } else if (sub == GARNET_VCNCTL_VT_DENY_REM) {
+            code = vcnctl::vt_deny_remove(gVtDenySlots, val);
+            if (outExtra && outCount > 4) outExtra[4] = val;
+            if (code == vcnctl::kDenyOk) AMDGPU_LOG("vcn", "vtdeny: REMOVED key %#llx (count=%u)", val, vcnctl::vt_deny_count(gVtDenySlots));
+        } else if (sub == GARNET_VCNCTL_VT_DENY_CLEAR) {
+            code = vcnctl::vt_deny_clear(gVtDenySlots);
+            AMDGPU_LOG("vcn", "vtdeny: CLEARED");
+        } else {
+            for (uint32_t i = 0; i < GARNET_VT_DENY_PER_PAGE; ++i) {
+                const uint32_t idx = static_cast<uint32_t>(val) * GARNET_VT_DENY_PER_PAGE + i;
+                if (outExtra && outCount > 4u + i)
+                    outExtra[4u + i] = idx < GARNET_VT_DENY_MAX ? __atomic_load_n(&gVtDenySlots[idx], __ATOMIC_ACQUIRE) : 0ull;
+            }
+        }
+        if (outExtra) {
+            if (outCount > 0) outExtra[0] = code;
+            if (outCount > 1) outExtra[1] = vcnctl::vt_deny_count(gVtDenySlots);
+            if (outCount > 2) outExtra[2] = sub;
+            if (outCount > 3) outExtra[3] = GARNET_VT_DENY_MAX;
+        }
+        return code == vcnctl::kDenyFull ? kIOReturnNoSpace : kIOReturnSuccess;
+    }
+    default:
+        return kIOReturnBadArgument;
+    }
 }
 
 } // namespace amdgpu::vcn5

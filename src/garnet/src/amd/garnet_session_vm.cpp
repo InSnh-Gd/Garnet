@@ -1,7 +1,9 @@
 // garnet_session_vm.cpp — Native VM page tables, VMID pool, session open/close,
 // scanout pins/selectors, and display mode/DAL selectors (split from native_s1c.cpp).
 #include "garnet_submit_internal.hpp"
+#include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
+#include "../webkit_mmap_hook.hpp"
 
 namespace amdgpu {
 
@@ -19,8 +21,8 @@ bool gVmid8Dead;
 bool gVmidCtxReady[rdna4vmid::kSlots];
 thread_t gG1OpenThread;
 
-kern_return_t vcn5::mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs) {
-    if (!vmid_ok(vmid)) return kIOReturnBadArgument;
+kern_return_t vcn5::mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs, uint32_t engine) {
+    if (!vmid_ok(vmid) || engine > kGartInvalidateEngine) return kIOReturnBadArgument;
     const auto &dev = *ctx.dev;
     const auto &hub = ctx.gmc.mmhub;
     if (!hub.gart_enabled || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
@@ -34,7 +36,7 @@ kern_return_t vcn5::mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, Vc
     };
     const uint64_t addrDelta = uint64_t{vmid} * hub.ctx_addr_distance;
     const uint64_t boundDelta = addrDelta - hub.ctx_addr_distance;
-    const uint64_t engineDelta = uint64_t{kGartInvalidateEngine} * hub.eng_distance;
+    const uint64_t engineDelta = uint64_t{engine} * hub.eng_distance;
     const bool valid = hub.ctx_distance && hub.ctx_addr_distance && hub.eng_distance &&
         checkReg(hub.ctx1_cntl, uint64_t{vmid - 1} * hub.ctx_distance, regs.contextControl) &&
         checkReg(hub.ctx0_pt_base_lo, addrDelta, regs.baseLo) &&
@@ -412,6 +414,12 @@ void n1c_close(const N1cRef &ref, const char *how) {
     bool leak = hung_now();
     if (!leak && !own_wait(s)) leak = true;            // a timeout here latched the hang (switch ON: or left this slot's work unproven)
     if (vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s)) != kIOReturnSuccess) leak = true;
+    if (s->videoIbScratch != nullptr) {
+        IOFree(s->videoIbScratch, kVideoIbPages * kPage);
+        s->videoIbScratch = nullptr;
+        s->videoIbPrevUsedWords = 0;
+        s->videoIbPrevTailWord = 0;
+    }
     const bool ownIdle = !leak;
     uint32_t nBos = 0, nHost = 0; uint64_t vramB = 0, gttB = 0, hostB = 0;
     bool hadVisDcc = false;
@@ -574,6 +582,10 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     memset(o, 0, sizeof(*o));
     const IPVersion v = c.dev->ip.getVersion(IPBlock::GC);
     const uint64_t em = emitted_now();
+    char callerName[GARNET_VT_PROC_NAME_MAX + 1] = {};
+    garnet_webkit::current_proc_name(callerName, sizeof(callerName));
+    const bool vtEnabled = vcn5::vt_enabled();
+    const bool vtDenied = vcn5::vt_proc_denied(callerName, s->ws);
     o->abi_version = RDNA4N_ABI_VERSION; o->kext_build = kN1cKextBuild;
     o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO |
                (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
@@ -582,7 +594,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
                (native_s1b_state().gate == kGateOn ? RDNA4N_INFO_NATIVE_BOOT : 0u) |
                ((garnetmetal_ready() && !hung_now()) ? RDNA4N_INFO_READY : 0u) |
                (rdna4disp_pipe_armed() ? RDNA4N_INFO_DISPLAY_ACTIVE : 0u) |
-               (n1c_kill_switch() ? RDNA4N_INFO_KILL_SWITCH : 0u);
+               (n1c_kill_switch() ? RDNA4N_INFO_KILL_SWITCH : 0u) |
+               (vtEnabled ? RDNA4N_INFO_VT_ENABLED : 0u) |
+               (vtDenied ? RDNA4N_INFO_VT_DENIED : 0u);
     o->vmid = __atomic_load_n(&s->vmid, __ATOMIC_ACQUIRE);
     {
         ScopedGfxOffGuard gfxOffGuard(*c.dev);
@@ -628,7 +642,14 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallReadRegs)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): an APP session never reads registers
     if (count < 1 || count > 16 || instance != 0xFFFFFFFFull) return kIOReturnBadArgument;
-    if (!regs_allowed(off, count) || (off + count) * 4ull > gCtx->dev->rmmioSize) return kIOReturnBadArgument;   // allowlist 0x263e..0x2641 only
+    const auto &mmhub = gCtx->gmc.mmhub;
+    const uint64_t mmhubBase = (mmhub.inited && gCtx->dev->ip.isResolved(mmhub.ip))
+        ? gCtx->dev->ip.getBase(mmhub.ip, mmhub.base_idx) : 0ull;
+    const bool mmhubAllowed = garnet_mmhub_diag_regs_allowed(
+        mmhubBase, mmhub.vm_invalidate_eng0_sem, mmhub.vm_invalidate_eng0_req,
+        mmhub.vm_invalidate_eng0_ack, mmhub.eng_distance, off, count) != 0;
+    if (!regs_allowed(off, count) && !mmhubAllowed) return kIOReturnBadArgument;
+    if ((off + count) * 4ull > gCtx->dev->rmmioSize) return kIOReturnBadArgument;
     ScopedGfxOffGuard gfxOffGuard(*gCtx->dev);
     if (!gfxOffGuard.ok()) return gfxOffGuard.status();
     for (uint64_t i = 0; i < count; i++) out[i] = RREG32(*gCtx->dev, (uint32_t)(off + i));

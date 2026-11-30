@@ -108,6 +108,27 @@ size_t build_vcn_vm_prefix(uint32_t vmid, uint64_t rootPa, uint32_t contextContr
     return packets.size();
 }
 
+size_t build_vcn_vm_prefix_trimmed(uint32_t vmid, uint64_t rootPa,
+                                   const VcnVmRegs &regs, uint32_t (&prefix)[40]) {
+    using namespace rdna4native;
+    if (!vmid_ok(vmid) || !rootPa || (rootPa & ~kPdeAddrMask)) return 0;
+
+    RingPackets packets(prefix, sizeof(prefix) / sizeof(prefix[0]));
+    const uint64_t root = pde_encode(rootPa);
+    const uint32_t vmidBit = 1u << vmid;
+    const uint32_t request = vmidBit | MMVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PTES_MASK |
+        MMVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE0_MASK | MMVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE1_MASK |
+        MMVM_INVALIDATE_ENG0_REQ__INVALIDATE_L2_PDE2_MASK | MMVM_INVALIDATE_ENG0_REQ__INVALIDATE_L1_PTES_MASK;
+    if (!packets.regWait(regs.invalidateSemaphore, 1, 1) ||
+        !packets.regWrite(regs.baseLo, static_cast<uint32_t>(root)) ||
+        !packets.regWrite(regs.baseHi, static_cast<uint32_t>(root >> 32)) ||
+        !packets.regWrite(regs.invalidateRequest, request) ||
+        !packets.regWait(regs.invalidateAck, vmidBit, vmidBit) ||
+        !packets.regWrite(regs.invalidateSemaphore, 0) ||
+        !packets.regWait(regs.baseLo, UINT32_MAX, static_cast<uint32_t>(root))) return 0;
+    return packets.size();
+}
+
 bool validate_ib_frames(const uint32_t *words, size_t count, uint32_t engineMask) {
     if (!words || !count) return false;
     while (count >= kFrameHeaderWords) {
@@ -579,10 +600,12 @@ bool supports_batch(BatchUsage usage, uint32_t directionDisableMask, uint32_t co
 }
 
 size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words, size_t capacity,
-                       uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage) {
+                       uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage,
+                       size_t *tailWordOut) {
     constexpr size_t descriptorAlignWords = 256 / sizeof(uint32_t);
     size_t used = 0;
     usage = {};
+    if (tailWordOut) *tailWordOut = capacity;
     BatchUsage staged {};
     for (size_t index = 0; index < rangeCount; ++index) {
         const auto &range = ranges[index];
@@ -653,6 +676,7 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
         used += count;
     }
     usage = staged;
+    if (tailWordOut) *tailWordOut = capacity;
     return used;
 }
 

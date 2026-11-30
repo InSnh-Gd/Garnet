@@ -147,8 +147,11 @@ static const char *smu_msg_name(uint32_t msgId)
     case PPSMC::SetSoftMaxByFreq:           return "SetSoftMaxByFreq";
     case PPSMC::SetHardMinByFreq:           return "SetHardMinByFreq";
     case PPSMC::GetDpmFreqByIndex:          return "GetDpmFreqByIndex";
+    case PPSMC::SetWorkloadMask:            return "SetWorkloadMask";
     case PPSMC::AllowGfxOff:                return "AllowGfxOff";
     case PPSMC::DisallowGfxOff:             return "DisallowGfxOff";
+    case PPSMC::PowerUpVcn:                 return "PowerUpVcn";
+    case PPSMC::PowerDownVcn:               return "PowerDownVcn";
     case PPSMC::NotifyPowerSource:          return "NotifyPowerSource";
     case PPSMC::RunDcBtc:                   return "RunDcBtc";
     default:                                return "?";
@@ -877,6 +880,13 @@ smu_set_power_state(const DeviceContext &dev, uint32_t state)
     SMU_LOG("set_power_state: state=%u min=%u max=%u kr=0x%x",
             state, min_mhz, max_mhz, (unsigned)firstErr);
     return firstErr;
+}
+
+kern_return_t
+smu_set_workload_mask(const DeviceContext &dev, uint32_t mask)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    return smu_send_msg_with_param(dev, PPSMC::SetWorkloadMask, mask, nullptr);
 }
 
 static kern_return_t uclk_wait_pending_reply(const DeviceContext &dev)

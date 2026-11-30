@@ -157,21 +157,25 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t selector, IOExternal
 	// 0.0.656 (G6): a client attached to the accelerator reaches the APP selector set (0, 1, 3..8, 21) ONLY, whatever its role: 19 / 20 (the Metal nub publish / withdraw) would terminate its own provider, ReadRegs and the
 	// scanout set belong to the GarnetDriver route. (The checks below still apply on top: this one only narrows.)
 	if (!rdna4native::policy::route_selector_ok(route, selector)) {
+		if (appSession) amdgpu::n1c_app_sel_note(selector, false);
 		static volatile UInt32 gRouteSelRefusedLogged = 0;
 		if (gRouteSelRefusedLogged < 16u && OSIncrementAtomic((volatile SInt32 *)&gRouteSelRefusedLogged) < 16) NCLOG("selector %u refused: not permitted on the accelerator route (APP selector set only)", selector);
 		return kIOReturnNotPrivileged;
 	}
 	// 0.0.612 (review item E): a client admitted by the uid-88 rule reaches only selectors 0..14 and 21. An administrator client reaches every selector, as before.
 	if (!rdna4native::policy::selector_allowed(adminClient, selector)) {
+		if (appSession) amdgpu::n1c_app_sel_note(selector, false);
 		static volatile UInt32 gSelRefusedLogged = 0;
 		if (gSelRefusedLogged < 16u && OSIncrementAtomic((volatile SInt32 *)&gSelRefusedLogged) < 16) NCLOG("selector %u refused: not permitted for a uid-88 (non-administrator) client", selector);
 		return kIOReturnNotPrivileged;
 	}
 	if (appSession && !rdna4native::policy::selector_allowed_for_app(selector, videoHelper)) {
+		amdgpu::n1c_app_sel_note(selector, false);
 		static volatile UInt32 gAppSelRefusedLogged = 0;
 		if (gAppSelRefusedLogged < 16u && OSIncrementAtomic((volatile SInt32 *)&gAppSelRefusedLogged) < 16) NCLOG("selector %u refused: not permitted for an APP (user application) client", selector);
 		return kIOReturnNotPrivileged;
 	}
+	if (appSession) amdgpu::n1c_app_sel_note(selector, true);
 	switch (selector) {
 	case RDNA4N_SEL_HELLO:
 		if (!shape(2, 4, 0, 0)) return kIOReturnBadArgument;

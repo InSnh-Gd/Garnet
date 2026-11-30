@@ -34,6 +34,8 @@ struct VcnVmRegs {
 };
 size_t build_vcn_vm_prefix(uint32_t vmid, uint64_t rootPa, uint32_t contextControl,
                            const VcnVmRegs &regs, uint32_t (&prefix)[40]);
+size_t build_vcn_vm_prefix_trimmed(uint32_t vmid, uint64_t rootPa,
+                                   const VcnVmRegs &regs, uint32_t (&prefix)[40]);
 bool validate_ib_frames(const uint32_t *words, size_t count, uint32_t engineMask);
 using CheckWrite = bool (*)(void *, uint64_t, uint32_t);
 bool validate_common_ib(const uint32_t *words, size_t count, CheckWrite checkWrite, void *context);
@@ -55,7 +57,8 @@ constexpr uint32_t user_submit_mask(uint32_t probedInstances, uint32_t validated
     return (validatedEngines & commonEngine) && (validatedEngines & codecEngines) ? probedInstances : 0;
 }
 size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words, size_t capacity,
-                       uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage);
+                       uint64_t sealedVa, uint32_t engineMask, const IbMappings &mappings, BatchUsage &usage,
+                       size_t *tailWordOut = nullptr);
 constexpr size_t kProbeIbDwords = 64;
 constexpr size_t kProbeMessageDwords = 14;
 bool stage_decode_session(uint32_t *ib, size_t count, uint32_t (&message)[kProbeMessageDwords], uint64_t sealedAddress,

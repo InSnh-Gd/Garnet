@@ -1,6 +1,7 @@
 #pragma once
 
 #include "amdgpu_vram.h"
+#include "garnet_vcn_control_pure.h"
 #include "rdna4_vmid_pool.h"
 #include "vcn_v5_0_0.h"
 #include <IOKit/IOLocks.h>
@@ -45,9 +46,20 @@ struct Device {
     uint64_t userEmitted = 0;
     uint64_t userRetired = 0;
     uint64_t *pendingFault = nullptr;
+    uintptr_t pendingOwner = 0;
     uint32_t pendingVmid = 0;
+    uint64_t pendingFlushedTlbSeq = 0;
+    bool pendingFlushed = false;
+    bool rebindAllAfterDrain = false;
     uint64_t jobDeadline = 0;
     uint64_t pendingAppKey = 0;
+    garnet_vcn_workload_state_t workload { GARNET_SMU_WORKLOAD_DEFAULT, 0u };
+    uint64_t prefixFullCount = 0;
+    uint64_t prefixTrimCount = 0;
+    uint64_t prefixZeroCount = 0;
+    uint64_t cntlRepairCount = 0;
+    uint64_t workloadSetCount = 0;
+    uint64_t workloadErrCount = 0;
     bool suspended = false;
 };
 
@@ -55,11 +67,14 @@ struct VcnVmRegs;
 struct BatchUsage;
 struct UserIb { uint64_t va; uint32_t dwords; };
 uint32_t submit_mask(const BringupContext &ctx);
-kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root,
+kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault);
 kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3]);
 kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);
-kern_return_t mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs);
+kern_return_t mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs, uint32_t engine = 17u);
+kern_return_t control_verb(BringupContext &ctx, uint64_t argScalar, uint64_t *outExtra, uint32_t outCount);
+bool vt_enabled();
+bool vt_proc_denied(const char *procName, bool isWsSession);
 kern_return_t boot_probe(BringupContext &ctx, bool dpg);
 kern_return_t quiesce(BringupContext &ctx);
 void resume(BringupContext &ctx);
