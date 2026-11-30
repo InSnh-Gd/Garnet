@@ -799,6 +799,7 @@ static int render_phase(const VkFns *vk, VkDevice dev, VkQueue gfxQ, VkQueue pre
 }
 
 int main(int argc, const char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
         const char *vk_lib_arg = NULL;
         bool allow_moltenvk = false;
@@ -920,6 +921,7 @@ int main(int argc, const char **argv) {
                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        [window setReleasedWhenClosed:NO];
         [window setTitle:@"Garnet Vulkan Minecraft Prep"];
         NSView *content = [window contentView];
         CAMetalLayer *metalLayer = [CAMetalLayer layer];
@@ -1540,7 +1542,8 @@ int main(int argc, const char **argv) {
         vk.DestroyInstance(instance, NULL);
         [window orderOut:nil];
         [window close];
-        dlclose(dl);
+        /* Keep dlopen handle resident: wsi_common_metal_layer registers ObjC objects in the autorelease pool. */
+        (void)dl;
 
         printf("VULKAN_MINECRAFT_PREP_PASS: gpu=\"%s\" api=%u.%u.%u frames=%d depthFmt=%d final=%ux%u\n",
                props.deviceName,

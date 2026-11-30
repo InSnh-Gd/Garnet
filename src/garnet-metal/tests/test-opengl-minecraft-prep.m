@@ -206,6 +206,7 @@ int main(int argc, char **argv) {
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        window.releasedWhenClosed = NO;
         window.title = @"Garnet OpenGL 4.1 Minecraft Prep";
 
         NSOpenGLView *glView = [[NSOpenGLView alloc] initWithFrame:initialRect pixelFormat:pf];
