@@ -89,7 +89,7 @@ full-stack GFX12 PRT and sparse resources as a hardware capability while
 | RT01 | `MTLAccelerationStructure` & `MTLAccelerationStructureCommandEncoder` (triangle BLAS, bounding-box BLAS, instance TLAS, build, refit, writeCompactedSize, copyAndCompact, copy, `MTLHeap` AS, async compute AS builds) | `supportsRaytracing` (`rdna4dc_metal3_raytracing_supported`); `accelerationStructureSizesWithDescriptor:` | `VK_KHR_deferred_host_operations`, `VK_KHR_acceleration_structure` (`accelerationStructure`, `bufferDeviceAddress`, `minAccelerationStructureScratchOffsetAlignment`), Private `VkBuffer` + BDA + retirement list | Size queries match Vulkan requirements; build -> compact -> refit -> copy succeed; undersized scratch/AS buffer or invalid descriptor returns controlled error with zero UAF/hang (`test-metal3-rt-accel.m`, `test-rt-accel.c`) |
 | RT02 | Inline Ray Query lowering & compute ray tracing (`raytracing::intersector`, `intersection_query`, `@air.intersect.*`, `primitiveDataBuffer`) | `supportsRaytracing` | `VK_KHR_ray_query` (`rayQuery`) -> SPIR-V `RayQueryKHR` (`OpRayQueryInitializeKHR` / `ProceedKHR` / `ConfirmIntersectionKHR` / `GenerateIntersectionKHR`), metal2vulkan | Triangle hit/miss, distance, primitive ID, instance ID/transform, visibility mask, hit barycentrics, `primitiveDataBuffer`, and post-refit hits match analytic CPU oracle (`test-metal3-raytracing.m`, `test-rt-runtime.c`) |
 | RT03 | Render-stage ray tracing & `MTLIntersectionFunctionTable` (vertex/fragment TLAS binding incl. Tier 2 argument buffers; custom bounding-box intersection & triangle any-hit functions) | `supportsRaytracingFromRender` (subject to Footnote 10 mutual exclusion with Mesh pipelines); `newIntersectionFunctionTableWithDescriptor:` | `VK_KHR_ray_query` in vertex/fragment + `descriptorBindingAccelerationStructureUpdateAfterBind` + bounded switch-table intersection function dispatch (IFT ABI v2) | Fragment shadow/reflection rays and custom sphere bounding-box intersection distance/normal + any-hit filtering match analytic reference; early ARC release (`-O0`/`-O2`) has zero UAF (`test-metal3-raytracing.m`) |
-| RT04 | Curve geometry (`MTLAccelerationStructureCurveGeometryDescriptor`) and primitive/instance motion blur (`MTLAccelerationStructureMotion*Descriptor`, `intersector::intersect(..., time)`) | Opt-in gates `GARNET_RT_CURVES=1` and `GARNET_RT_MOTION=1` (with `GARNET_ALLOW=1`); `supportsPrimitiveMotionBlur` defaults to `NO` until full release certification | Compute AABB/union-AABB BLAS & motion TLAS builders plus metal2vulkan patches `0088`, `0089`, and `0090` | Opt-in RX 9060 XT exact-oracle suites pass (`test-metal3-rt-curves.m` 10,000-ray oracle, `test-metal3-rt-motion.m`, `test-rt-curves.c`, `test-rt-motion.c`); default path keeps both off and returns `NO` |
+| RT04 | Curve geometry (`MTLAccelerationStructureCurveGeometryDescriptor`) and primitive/instance motion blur (`MTLAccelerationStructureMotion*Descriptor`, `intersector::intersect(..., time)`) | `supportsPrimitiveMotionBlur` defaults to `YES` for admitted apps (WindowServer remains `NO`; `GARNET_RT_MOTION=0` kill-switch); curves remain opt-in (`GARNET_RT_CURVES=1` with `GARNET_ALLOW=1`) | Compute AABB/union-AABB BLAS & motion TLAS builders plus metal2vulkan curve/motion lowering | RX 9060 XT exact-oracle suites pass at `-O0` and `-O2` (`test-metal3-rt-curves.m` 10,000-ray oracle, `test-metal3-rt-motion.m`, `test-rt-curves.c`, `test-rt-motion.c`) |
 
 ## Metal 3 numeric limits and rules (`ML01..ML14`)
 
@@ -158,10 +158,11 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
   `supportsRaytracingFromRender`, `supportsFunctionPointers`,
   `supportsFunctionPointersFromRender`, `supportsPullModelInterpolation`,
   `supportsShaderBarycentricCoordinates`, `supportsDynamicLibraries`,
-  `supportsRenderDynamicLibraries`, and `supportsBinaryArchives` report `YES`;
-  `supportsPrimitiveMotionBlur` remains `NO` by default (opt-in curve and motion
-  blur paths require `GARNET_ALLOW=1` with `GARNET_RT_CURVES=1` /
-  `GARNET_RT_MOTION=1`).
+  `supportsRenderDynamicLibraries`, `supportsBinaryArchives`, and
+  `supportsPrimitiveMotionBlur` report `YES` (WindowServer keeps
+  `supportsPrimitiveMotionBlur == NO`, and `GARNET_RT_MOTION=0` acts as a
+  kill-switch; curve geometry remains opt-in via `GARNET_ALLOW=1` +
+  `GARNET_RT_CURVES=1`).
 - `EX01..EX08` remain strictly `NO`.
 - WindowServer keeps `supportsFamily:(MTLGPUFamilyMetal3) == YES` and
   `supportsBinaryArchives == NO`.

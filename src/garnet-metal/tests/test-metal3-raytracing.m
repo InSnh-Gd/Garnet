@@ -387,8 +387,10 @@ int main(int argc, char **argv) {
         require(dev.supportsRaytracing, @"supportsRaytracing must be YES");
         require(dev.supportsRaytracingFromRender, @"supportsRaytracingFromRender must be YES");
         if (!reference) {
-            require(!dev.supportsPrimitiveMotionBlur,
-                    @"Garnet supportsPrimitiveMotionBlur must honestly be NO on RADV GFX12");
+            const char *mv = getenv("GARNET_RT_MOTION");
+            const BOOL expectMotion = !(mv && strcmp(mv, "0") == 0);
+            require(dev.supportsPrimitiveMotionBlur == expectMotion,
+                    @"Garnet supportsPrimitiveMotionBlur must match default-ON (or GARNET_RT_MOTION=0 kill-switch)");
         }
         printf("PASS capabilities (rt=%d renderRT=%d motionBlur=%d)\n",
                dev.supportsRaytracing ? 1 : 0,

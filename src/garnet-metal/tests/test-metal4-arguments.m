@@ -383,8 +383,7 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         [queue commit:commands count:1];
         [queue signalEvent:event value:5];
         assert([event waitUntilSignaledValue:5 timeoutMS:5000]);
-        const char *motionMode = getenv("GARNET_RT_MOTION");
-        if (motionMode && !strcmp(motionMode, "1")) {
+        if (device.supportsPrimitiveMotionBlur) {
             MTL4AccelerationStructureMotionTriangleGeometryDescriptor *moving = [MTL4AccelerationStructureMotionTriangleGeometryDescriptor new];
             moving.vertexFormat = triangle.vertexFormat;
             moving.vertexStride = triangle.vertexStride;

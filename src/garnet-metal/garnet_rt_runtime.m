@@ -117,9 +117,10 @@ GARNET_INTERNAL BOOL rdna4_rt_curves_enabled(void) {
 }
 
 GARNET_INTERNAL BOOL rdna4_rt_motion_enabled(void) {
-    if (!rdna4_allow()) return NO;
+    if (rdna4_is_ws()) return NO;
     const char *v = garnet_getenv("GARNET_RT_MOTION", NULL);
-    return (v && v[0] && v[0] != '0') ? YES : NO;
+    if (v && v[0] == '0' && v[1] == '\0') return NO;
+    return YES;
 }
 
 __attribute__((unused)) static rdna4rtr_hw_caps_t rdna4_rt_runtime_caps(void) {

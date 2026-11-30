@@ -156,7 +156,10 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
     // Metal 3 parity capability queries & explicit discrete-GPU / unimplemented NO overrides
     check(callBool0(dev, @selector(supportsRaytracing)), @"query supportsRaytracing == YES");
     check(callBool0(dev, @selector(supportsRaytracingFromRender)), @"query supportsRaytracingFromRender == YES");
-    check(!callBool0(dev, @selector(supportsPrimitiveMotionBlur)), @"query supportsPrimitiveMotionBlur == NO");
+    const char *motionEnv = getenv("GARNET_RT_MOTION");
+    const BOOL expectMotion = !(motionEnv && strcmp(motionEnv, "0") == 0);
+    check(callBool0(dev, @selector(supportsPrimitiveMotionBlur)) == expectMotion,
+          @"query supportsPrimitiveMotionBlur matches default-ON / GARNET_RT_MOTION=0");
     check(callBool0(dev, @selector(supportsFunctionPointers)), @"query supportsFunctionPointers == YES");
     check(callBool0(dev, @selector(supportsFunctionPointersFromRender)), @"query supportsFunctionPointersFromRender == YES");
     check(callBool0(dev, @selector(supportsPullModelInterpolation)), @"query supportsPullModelInterpolation == YES");

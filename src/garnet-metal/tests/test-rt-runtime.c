@@ -1297,7 +1297,7 @@ static void test_source_pins(void) {
         CHECK(strstr(live, "createGarnetDevice") != NULL, "live test uses self-contained createGarnetDevice");
         CHECK(strstr(live, "supportsRaytracing") != NULL, "live test checks supportsRaytracing");
         CHECK(strstr(live, "supportsRaytracingFromRender") != NULL, "live test checks supportsRaytracingFromRender");
-        CHECK(strstr(live, "supportsPrimitiveMotionBlur") != NULL, "live test checks supportsPrimitiveMotionBlur == NO");
+        CHECK(strstr(live, "supportsPrimitiveMotionBlur") != NULL, "live test checks supportsPrimitiveMotionBlur");
         CHECK(strstr(live, "setAccelerationStructure:") != NULL, "live test binds AS directly and in argbuf");
         CHECK(strstr(live, "setFragmentAccelerationStructure:") != NULL, "live test exercises fragment-stage ray query");
         CHECK(strstr(live, "copyAndCompactAccelerationStructure:") != NULL, "live test traverses compacted AS");
