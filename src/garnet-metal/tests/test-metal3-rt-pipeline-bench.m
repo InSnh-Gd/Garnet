@@ -501,9 +501,9 @@ static NSData *runSceneA(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary
     uint32_t *idx = (uint32_t *)malloc((size_t)tCount * 3u * sizeof(uint32_t));
     require(verts != NULL && idx != NULL, "scene A mesh alloc");
     for (uint32_t y = 0; y <= N; ++y) {
-        float fy = ((float)y / (float)N) * 3.2f - 1.6f;
+        float fy = ((float)y / (float)N) * 6.4f - 3.2f;
         for (uint32_t x = 0; x <= N; ++x) {
-            float fx = ((float)x / (float)N) * 5.6f - 2.8f;
+            float fx = ((float)x / (float)N) * 11.0f - 5.5f;
             float fz = -3.0f + 0.35f * sinf(fx * 3.0f) * cosf(fy * 3.0f);
             size_t o = ((size_t)y * (N + 1u) + x) * 3u;
             verts[o + 0] = fx;

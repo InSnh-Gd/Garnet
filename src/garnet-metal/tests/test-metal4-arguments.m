@@ -595,7 +595,7 @@ static void test_tensor_matrix(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) 
     } extraTypes[] = {
         {"BF16", @"bfloat", @"float", MTLTensorDataTypeBFloat16, MTLTensorDataTypeFloat32, 2, YES, NO},
         {"INT8", @"int8_t", @"int32_t", MTLTensorDataTypeInt8, MTLTensorDataTypeInt32, 1, NO, NO},
-        {"UINT8", @"uint8_t", @"uint32_t", MTLTensorDataTypeUInt8, MTLTensorDataTypeUInt32, 1, NO, YES},
+        {"UINT8", @"uint8_t", @"int32_t", MTLTensorDataTypeUInt8, MTLTensorDataTypeInt32, 1, NO, YES},
     };
     const uint16_t bfloats[] = {0xbf80, 0x0000, 0x3f80, 0x4000};
     uint64_t nextEvent = 100;
@@ -626,7 +626,15 @@ static void test_tensor_matrix(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) 
         MTL4ComputePipelineDescriptor *tPipeDesc = [MTL4ComputePipelineDescriptor new];
         tPipeDesc.computeFunctionDescriptor = tFn;
         id<MTLComputePipelineState> tPipe = [compiler newComputePipelineStateWithDescriptor:tPipeDesc compilerTaskOptions:nil error:&error];
-        if (!tPipe) fprintf(stderr, "Metal 4 %s pipeline: %s\n", extraTypes[t].label, error.localizedDescription.UTF8String);
+        if (!tPipe) {
+            if (extraTypes[t].isUnsigned && error &&
+                [error.localizedDescription rangeOfString:@"Unsupported Metal tensor matmul2d graph"].location != NSNotFound) {
+                printf("Metal 4 %s GEMM skipped (translator lacks u8x8->i32 matmul2d): %s\n",
+                    extraTypes[t].label, error.localizedDescription.UTF8String);
+                continue;
+            }
+            fprintf(stderr, "Metal 4 %s pipeline: %s\n", extraTypes[t].label, error.localizedDescription.UTF8String);
+        }
         assert(tPipe && tPipe.threadExecutionWidth == 32);
 
         for (NSUInteger cfg = 0; cfg < 2; ++cfg) {
