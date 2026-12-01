@@ -304,11 +304,60 @@ static void test_subgroup_mlas_rt_sidecar_and_vertex_cache(void) {
     assert(strcmp(shaNull, shaVd1) != 0 && strcmp(shaVd1, shaVd2) != 0);
 }
 
+static void test_arg_table_inline_bump_allocator(void) {
+    const uint64_t base = UINT64_C(0x100000000);
+    const size_t cap = RDNA4X_V4_ARG_INLINE_CHUNK;
+    size_t used = 0u, off = 0u;
+    uint64_t gpu = 0ull;
+
+    /* 1. Sequential 16-byte-aligned packing from aligned and unaligned cursors. */
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 24u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 1);
+    assert(off == 0u && gpu == base && used == 24u);
+
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 32u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 1);
+    assert(off == 32u && (off % 16u) == 0u && gpu == base + 32u && used == 64u);
+
+    /* 2. Interleaved 256-byte upload-ring alignment (mirrors RDNA4CommandBuffer rdna4Bytes:). */
+    const size_t bytesOff = (used + 255u) & ~(size_t)255u;
+    assert(bytesOff == 256u);
+    used = bytesOff + 256u; /* 512 */
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 48u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 1);
+    assert(off == 512u && gpu == base + 512u && used == 560u);
+
+    /* 3. Exact end-of-chunk boundary fit and overflow fallback leaving *ioUsed untouched. */
+    used = cap - 32u;
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 32u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 1);
+    assert(off == cap - 32u && gpu == base + (cap - 32u) && used == cap);
+
+    used = cap - 24u; /* aligns to cap - 16, leaving only 16 B */
+    size_t savedUsed = used;
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 32u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 0);
+    assert(used == savedUsed); /* unchanged on fallback */
+
+    /* Oversized request (> inline chunk) rejects cleanly for dedicated-buffer fallback. */
+    used = 0u;
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, cap + 16u, RDNA4X_V4_ARG_TABLE_ALIGN, base, &off, &gpu) == 0);
+    assert(used == 0u);
+
+    /* 4. Invalid arguments, misaligned base BDA, and arithmetic wrap guards. */
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 0u, 16u, base, &off, &gpu) == 0);
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 16u, 16u, 0ull, &off, &gpu) == 0);
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 16u, 8u, base, &off, &gpu) == 0);
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 16u, 24u, base, &off, &gpu) == 0);
+    assert(rdna4x_v4_arg_bump_alloc(&used, cap, 16u, 16u, base + 8u, &off, &gpu) == 0);
+    used = SIZE_MAX - 8u;
+    assert(rdna4x_v4_arg_bump_alloc(&used, SIZE_MAX, 16u, 16u, base, &off, &gpu) == 0);
+    used = 32u;
+    assert(rdna4x_v4_arg_bump_alloc(&used, 256u, 16u, 16u, UINT64_MAX - 15ull, &off, &gpu) == 0);
+    assert(used == 32u);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
     test_fail_closed_bad_json();
     test_subgroup_mlas_rt_sidecar_and_vertex_cache();
+    test_arg_table_inline_bump_allocator();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

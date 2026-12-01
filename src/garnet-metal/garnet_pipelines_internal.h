@@ -283,7 +283,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(
     const rdna4x_v4_bind_plan_t *plan, VkDescriptorSetLayout *outSet0Dsl, VkPipelineLayout *outPl,
     VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4_v4_fill_stage_inputs(
-    const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out);
+    const rdna4x_v4_stage_plan_t *sp, const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_bind_set0(
     RDNA4CommandBuffer *cb, id dev, VkCommandBuffer cmd, VkPipelineBindPoint bp,
     VkPipelineLayout layout, VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan,

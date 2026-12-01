@@ -1849,17 +1849,19 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 - (void)rdna4UnregisterAddress {
     if (!(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4)) return;
     pthread_mutex_lock(&rdna4_mtl4_address_lock);
-    if (_mtl4AddressRegistered) {
+    if (atomic_load_explicit(&_mtl4AddressRegistered, memory_order_relaxed)) {
         rdna4mtl4_bda_remove(&rdna4_mtl4_addresses, _gpuAddress, _vkbuf);
         [rdna4_mtl4_buffers removeObjectForKey:@(_gpuAddress)];
-        _mtl4AddressRegistered = NO;
+        atomic_store_explicit(&_mtl4AddressRegistered, 0, memory_order_release);
     }
     pthread_mutex_unlock(&rdna4_mtl4_address_lock);
 }
 - (uint64_t)gpuAddress {
-    if (!_gpuAddress || !(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4)) return _gpuAddress;
+    if (!_gpuAddress || !(RDNA4R.vulkan14Paths & RDNA4G_VK14_METAL4) || _hpAl ||
+        atomic_load_explicit(&_mtl4AddressRegistered, memory_order_acquire))
+        return _gpuAddress;
     pthread_mutex_lock(&rdna4_mtl4_address_lock);
-    if (!_mtl4AddressRegistered && !_hpAl) {
+    if (!atomic_load_explicit(&_mtl4AddressRegistered, memory_order_relaxed) && !_hpAl) {
         garnet_bda_map_t *map = &rdna4_mtl4_addresses;
         if (map->count == map->capacity && map->capacity <= SIZE_MAX / sizeof(*map->entries) / 2) {
             size_t capacity = map->capacity ? map->capacity * 2 : 64;
@@ -1869,7 +1871,7 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
         if (rdna4mtl4_bda_insert(map, _gpuAddress, _len, _vkbuf)) {
             if (!rdna4_mtl4_buffers) rdna4_mtl4_buffers = [NSMapTable strongToWeakObjectsMapTable];
             [rdna4_mtl4_buffers setObject:self forKey:@(_gpuAddress)];
-            _mtl4AddressRegistered = YES;
+            atomic_store_explicit(&_mtl4AddressRegistered, 1, memory_order_release);
         }
     }
     pthread_mutex_unlock(&rdna4_mtl4_address_lock);

@@ -192,49 +192,98 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(
 }
 
 GARNET_INTERNAL void rdna4_v4_fill_stage_inputs(
-    const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out)
+    const rdna4x_v4_stage_plan_t *sp, const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out)
 {
-    memset(out, 0, sizeof *out);
+    /* Only zero the small scalar tail; every array slot read by rdna4x_v4_pack_stage_push is filled on demand from sp->push[]. */
+    memset(&out->fetched_color, 0, sizeof(*out) - offsetof(rdna4x_v4_stage_inputs_t, fetched_color));
     out->zero_addr = zeroAddr;
-    if (constexprIdx) {
-        memcpy(out->constexpr_samp_idx, constexprIdx, sizeof out->constexpr_samp_idx);
-    }
-    if (!st) return;
-    for (uint32_t i = 0; i < 31u; i++) {
-        if (!((st->bufMask >> i) & 1u) || !st->buf[i].b) continue;
-        out->buf_gpu_addr[i] = [st->buf[i].b gpuAddress];
-        out->buf_bind_offset[i] = (uint64_t)st->buf[i].off;
-        out->buf_length[i] = (uint64_t)st->buf[i].len;
-        out->buf_desc_residual[i] = (uint32_t)st->buf[i].off;
-    }
-    for (uint32_t i = 0; i < 128u; i++) {
-        const BOOL bound = (i < 64u) ? ((st->texMaskLo >> i) & 1ull) != 0 : ((st->texMaskHi >> (i - 64u)) & 1ull) != 0;
-        if (!bound || !st->tex[i]) continue;
-        RDNA4Texture *t = st->tex[i];
-        out->tex_res_id[i] = rdna4_v4_texture_resource_id(t);
-        out->tex_levels[i] = [t rdna4Levels];
-        out->tex_level_base[i] = 0u;
-    }
-    for (uint32_t i = 0; i < 16u; i++) {
-        if (!((st->smpMask >> i) & 1u) || !st->smp[i]) continue;
-        RDNA4SamplerStorage *storage = [st->smp[i] rdna4Storage];
-        if (storage) out->samp_res_id[i] = rdna4_v4_sampler_storage_resource_id(storage);
-    }
-    for (uint32_t i = 0; i < RDNA4RTR_MAX_BUFFER_SLOTS && i < 31u; i++) {
-        id asObj = st->rt.as[i];
-        if (!asObj) continue;
-        GarnetASPrimData *pd = [(id<GarnetASInternal>)asObj rdna4CurrentPrimData];
-        if (!pd) continue;
-        if (pd->_kind != RDNA4RT_PRIM_KIND_BLAS) {
-            out->as_instance_count[i] = pd->_count;
-            /* shortcut: multi-BLAS TLAS curve/motion sidecars require prim-registry BDA lookup per instance;
-             * unwrap single-BLAS TLAS directly until multi-BLAS sidecar dispatch table lands. */
-            if (pd->_referencedPrimData.count == 1u) pd = pd->_referencedPrimData[0];
-        }
-        if (pd->_kind == RDNA4RT_PRIM_KIND_BLAS && pd->_bda != 0ull) {
-            out->rt_sidecar_bda[i] = (uint64_t)pd->_bda;
-            out->rt_sidecar_curve_off[i] = pd->_entryStride;
-            out->rt_sidecar_motion_off[i] = pd->_refOffset;
+    if (!sp || sp->npush == 0u) return;
+    for (uint32_t fi = 0u; fi < sp->npush; fi++) {
+        const rdna4x_v4_push_entry_t *f = &sp->push[fi];
+        const uint32_t i = f->slot_index;
+        switch (f->kind) {
+        case RDNA4X_V4_PF_SLOT_GUEST_BASE:
+            if (f->slot_class == RDNA4X_V4_SLOT_BUFFER && i < 31u) {
+                if (st && ((st->bufMask >> i) & 1u) && st->buf[i].b) {
+                    out->buf_gpu_addr[i] = [st->buf[i].b gpuAddress];
+                    out->buf_bind_offset[i] = (uint64_t)st->buf[i].off;
+                } else {
+                    out->buf_gpu_addr[i] = 0ull;
+                    out->buf_bind_offset[i] = 0ull;
+                }
+            } else if (f->slot_class == RDNA4X_V4_SLOT_TEXTURE && i < 128u) {
+                RDNA4Texture *t = (st && st->tex[i]) ? st->tex[i] : nil;
+                out->tex_res_id[i] = t ? rdna4_v4_texture_resource_id(t) : 0ull;
+            } else if (f->slot_class == RDNA4X_V4_SLOT_SAMPLER && i < 16u) {
+                RDNA4SamplerStorage *storage = (st && st->smp[i]) ? [st->smp[i] rdna4Storage] : nil;
+                out->samp_res_id[i] = storage ? rdna4_v4_sampler_storage_resource_id(storage) : 0ull;
+            }
+            break;
+        case RDNA4X_V4_PF_SLOT_BOUNDS:
+            if (f->slot_class == RDNA4X_V4_SLOT_BUFFER && i < 31u) {
+                if (st && ((st->bufMask >> i) & 1u) && st->buf[i].b) {
+                    out->buf_gpu_addr[i] = [st->buf[i].b gpuAddress];
+                    out->buf_bind_offset[i] = (uint64_t)st->buf[i].off;
+                    out->buf_length[i] = (uint64_t)st->buf[i].len;
+                } else {
+                    out->buf_gpu_addr[i] = 0ull;
+                    out->buf_bind_offset[i] = 0ull;
+                    out->buf_length[i] = 0ull;
+                }
+            }
+            break;
+        case RDNA4X_V4_PF_SLOT_BIND_OFFSET:
+            if (i < 31u) {
+                out->buf_desc_residual[i] = (st && ((st->bufMask >> i) & 1u) && st->buf[i].b)
+                    ? (uint32_t)st->buf[i].off : 0u;
+            }
+            break;
+        case RDNA4X_V4_PF_TEX_LEVELS:
+            if (i < 128u) out->tex_levels[i] = (st && st->tex[i]) ? [st->tex[i] rdna4Levels] : 0u;
+            break;
+        case RDNA4X_V4_PF_TEX_LEVEL_BASE:
+            if (i < 128u) out->tex_level_base[i] = 0u;
+            break;
+        case RDNA4X_V4_PF_TEX_INT_CHANNELS:
+            if (i < 128u) out->tex_int_channels[i] = 0u;
+            break;
+        case RDNA4X_V4_PF_BICUBIC_TEXELS:
+            if (i < 128u) out->tex_bicubic[i] = 0u;
+            break;
+        case RDNA4X_V4_PF_CONSTEXPR_SAMPLER:
+            if (i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS)
+                out->constexpr_samp_idx[i] = constexprIdx ? constexprIdx[i] : 0u;
+            break;
+        case RDNA4X_V4_PF_VBUF_STRIDE:
+        case RDNA4X_V4_PF_STAGE_IN_STRIDE:
+            if (i < 31u) out->vbuf_stride[i] = 0u;
+            break;
+        case RDNA4X_V4_PF_INSTANCE_COUNT:
+        case RDNA4X_V4_PF_RT_SIDECAR_ADDR:
+            if (i < 31u) {
+                out->as_instance_count[i] = 0u;
+                out->rt_sidecar_bda[i] = 0ull;
+                out->rt_sidecar_curve_off[i] = 0u;
+                out->rt_sidecar_motion_off[i] = 0u;
+                id asObj = (st && i < RDNA4RTR_MAX_BUFFER_SLOTS) ? st->rt.as[i] : nil;
+                GarnetASPrimData *pd = asObj ? [(id<GarnetASInternal>)asObj rdna4CurrentPrimData] : nil;
+                if (pd) {
+                    if (pd->_kind != RDNA4RT_PRIM_KIND_BLAS) {
+                        out->as_instance_count[i] = pd->_count;
+                        /* shortcut: multi-BLAS TLAS curve/motion sidecars require prim-registry BDA lookup per instance;
+                         * unwrap single-BLAS TLAS directly until multi-BLAS sidecar dispatch table lands. */
+                        if (pd->_referencedPrimData.count == 1u) pd = pd->_referencedPrimData[0];
+                    }
+                    if (pd->_kind == RDNA4RT_PRIM_KIND_BLAS && pd->_bda != 0ull) {
+                        out->rt_sidecar_bda[i] = (uint64_t)pd->_bda;
+                        out->rt_sidecar_curve_off[i] = pd->_entryStride;
+                        out->rt_sidecar_motion_off[i] = pd->_refOffset;
+                    }
+                }
+            }
+            break;
+        default:
+            break;
         }
     }
 }

@@ -1270,80 +1270,92 @@ RDNA4_ENCODER_SHARED
     const rdna4x_v4_stage_plan_t *vsp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_VERTEX) : NULL;
     const rdna4x_v4_stage_plan_t *fsp = (_psoFast.hasFrag && plan) ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_FRAGMENT) : NULL;
     if (!plan || !vsp) { [_cb rdna4Fail:@"v4 render draw: missing bind_plan"]; return NO; }
+    if (_drawDirty & GARNET_DRAW_DIRTY_PASS) {
+        _v4BindlessLayout = VK_NULL_HANDLE;
+        _v4Set0Layout = VK_NULL_HANDLE;
+    }
     id dev = [_cb device];
     NSError *e = nil;
     const uint64_t zeroAddr = rdna4_v4_zero_address(dev, &e);
     if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return NO; }
-    if (plan->nset0 > 0u) {
+    if (plan->nset0 > 0u &&
+        (!_dcOn || _v4Set0Layout != _psoFast.layout ||
+         (_drawDirty & (GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_FSTAGE | GARNET_DRAW_DIRTY_PASS)))) {
         if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 _psoFast.layout, _psoFast.dsl[0], plan,
                                 &sc->sv, fsp ? &sc->sf : NULL, NULL))
             return NO;
+        _v4Set0Layout = _psoFast.layout;
     }
-    if (plan->uses_bindless_heap) {
+    if (plan->uses_bindless_heap && (!_dcOn || _v4BindlessLayout != _psoFast.layout)) {
         VkDescriptorSet heapSet = rdna4_v4_bindless_set();
         if (!heapSet) { [_cb rdna4Fail:@"v4 Set-1 Bindless heap unavailable"]; return NO; }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, 1u, 1u, &heapSet, 0u, NULL);
+        _v4BindlessLayout = _psoFast.layout;
     }
-    for (uint32_t i = 0; i < plan->nvtx_bindings; i++) {
-        const rdna4x_v4_vtx_binding_t *vb = &plan->vtx_bindings[i];
-        if (vb->buffer_index >= 31u || !sc->sv.buf[vb->buffer_index].b) {
-            [_cb rdna4Fail:[NSString stringWithFormat:@"v4 vertex buffer at index %u is unbound", vb->buffer_index]];
-            return NO;
+    if (plan->nvtx_bindings > 0u && (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_VB | GARNET_DRAW_DIRTY_PASS)))) {
+        uint32_t boundMask = 0u;
+        for (uint32_t i = 0; i < plan->nvtx_bindings; i++) {
+            const rdna4x_v4_vtx_binding_t *vb = &plan->vtx_bindings[i];
+            if (vb->buffer_index >= 31u || !sc->sv.buf[vb->buffer_index].b) {
+                [_cb rdna4Fail:[NSString stringWithFormat:@"v4 vertex buffer at index %u is unbound", vb->buffer_index]];
+                return NO;
+            }
+            const uint32_t bit = 1u << vb->buffer_index;
+            if (_dcOn && !(_drawDirty & GARNET_DRAW_DIRTY_PIPE) && !(_vbDirtyMask & bit)) continue;
+            const RDNA4BufSlot sl = sc->sv.buf[vb->buffer_index];
+            uint64_t vo = 0ull, viewSize = 0ull;
+            if (sl.dev != dev || !rdna4_buffer_view(sl.len, sl.off, sl.vkOff, 1, UINT32_MAX, &vo, &viewSize)) {
+                [_cb rdna4Fail:@"v4 vertex buffer window is outside the logical resource"];
+                return NO;
+            }
+            vkCmdBindVertexBuffers(cmd, vb->binding, 1u, &sl.vkBuf, &vo);
+            boundMask |= bit;
         }
-        const RDNA4BufSlot sl = sc->sv.buf[vb->buffer_index];
-        uint64_t vo = 0ull, viewSize = 0ull;
-        if (sl.dev != dev || !rdna4_buffer_view(sl.len, sl.off, sl.vkOff, 1, UINT32_MAX, &vo, &viewSize)) {
-            [_cb rdna4Fail:@"v4 vertex buffer window is outside the logical resource"];
-            return NO;
-        }
-        vkCmdBindVertexBuffers(cmd, vb->binding, 1u, &sl.vkBuf, &vo);
+        _vbDirtyMask &= ~boundMask;
     }
     uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
-    memset(pushBuf, 0, sizeof pushBuf);
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 render push constant block exceeds 256 bytes"]; return NO; }
+    if (plan->push_range_size > 0u)
+        memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
     const uint32_t *cidx = [_pso rdna4V4ConstexprIndices];
 
-    rdna4x_v4_stage_inputs_t vin;
-    rdna4_v4_fill_stage_inputs(&sc->sv, cidx, zeroAddr, &vin);
-    vin.viewport_count = vpCount;
-    vin.rt_array_len = _layers ? _layers : 1u;
-    vin.amp_layer_off = _ampLayerOff;
-    vin.depth_clamp[0] = (float)_vp.znear;
-    vin.depth_clamp[1] = (float)_vp.zfar;
-    memcpy(vin.blend_color, _blend, sizeof vin.blend_color);
-    RDNA4Buffer *vArgBuf = nil;
-    if (vsp->argument_table_size > 0u) {
-        vArgBuf = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)vsp->argument_table_size options:MTLResourceStorageModeShared error:&e];
-        if (!vArgBuf || ![vArgBuf contents]) { [_cb rdna4Fail:@"v4 vertex ArgumentTable buffer failed"]; return NO; }
-        [_cb rdna4RetainEncoded:vArgBuf];
-        vin.arg_table_addr = [vArgBuf gpuAddress];
-    }
-    if (rdna4x_v4_pack_stage_push(vsp, &vin, pushBuf, sizeof pushBuf,
-                                  vArgBuf ? (uint8_t *)[vArgBuf contents] : NULL,
-                                  vsp->argument_table_size) != 0) {
-        [_cb rdna4Fail:@"v4 vertex push constant packing failed"]; return NO;
-    }
-    if (fsp) {
-        rdna4x_v4_stage_inputs_t fin;
-        rdna4_v4_fill_stage_inputs(&sc->sf, cidx, zeroAddr, &fin);
-        fin.viewport_count = vpCount;
-        fin.rt_array_len = _layers ? _layers : 1u;
-        fin.amp_layer_off = _ampLayerOff;
-        fin.depth_clamp[0] = (float)_vp.znear;
-        fin.depth_clamp[1] = (float)_vp.zfar;
-        memcpy(fin.blend_color, _blend, sizeof fin.blend_color);
-        RDNA4Buffer *fArgBuf = nil;
-        if (fsp->argument_table_size > 0u) {
-            fArgBuf = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)fsp->argument_table_size options:MTLResourceStorageModeShared error:&e];
-            if (!fArgBuf || ![fArgBuf contents]) { [_cb rdna4Fail:@"v4 fragment ArgumentTable buffer failed"]; return NO; }
-            [_cb rdna4RetainEncoded:fArgBuf];
-            fin.arg_table_addr = [fArgBuf gpuAddress];
+    if (vsp->npush > 0u || vsp->has_tail_word || vsp->argument_table_size > 0u) {
+        rdna4_v4_fill_stage_inputs(vsp, &sc->sv, cidx, zeroAddr, &sc->v4In);
+        sc->v4In.viewport_count = vpCount;
+        sc->v4In.rt_array_len = _layers ? _layers : 1u;
+        sc->v4In.amp_layer_off = _ampLayerOff;
+        sc->v4In.depth_clamp[0] = (float)_vp.znear;
+        sc->v4In.depth_clamp[1] = (float)_vp.zfar;
+        memcpy(sc->v4In.blend_color, _blend, sizeof sc->v4In.blend_color);
+        uint8_t *vArgPtr = NULL;
+        if (vsp->argument_table_size > 0u) {
+            if (![_cb rdna4V4AllocArgTable:(NSUInteger)vsp->argument_table_size
+                                    cpuPtr:&vArgPtr gpuAddr:&sc->v4In.arg_table_addr])
+                return NO;
         }
-        if (rdna4x_v4_pack_stage_push(fsp, &fin, pushBuf, sizeof pushBuf,
-                                      fArgBuf ? (uint8_t *)[fArgBuf contents] : NULL,
-                                      fsp->argument_table_size) != 0) {
+        if (rdna4x_v4_pack_stage_push(vsp, &sc->v4In, pushBuf, sizeof pushBuf,
+                                      vArgPtr, vsp->argument_table_size) != 0) {
+            [_cb rdna4Fail:@"v4 vertex push constant packing failed"]; return NO;
+        }
+    }
+    if (fsp && (fsp->npush > 0u || fsp->has_tail_word || fsp->argument_table_size > 0u)) {
+        rdna4_v4_fill_stage_inputs(fsp, &sc->sf, cidx, zeroAddr, &sc->v4In);
+        sc->v4In.viewport_count = vpCount;
+        sc->v4In.rt_array_len = _layers ? _layers : 1u;
+        sc->v4In.amp_layer_off = _ampLayerOff;
+        sc->v4In.depth_clamp[0] = (float)_vp.znear;
+        sc->v4In.depth_clamp[1] = (float)_vp.zfar;
+        memcpy(sc->v4In.blend_color, _blend, sizeof sc->v4In.blend_color);
+        uint8_t *fArgPtr = NULL;
+        if (fsp->argument_table_size > 0u) {
+            if (![_cb rdna4V4AllocArgTable:(NSUInteger)fsp->argument_table_size
+                                    cpuPtr:&fArgPtr gpuAddr:&sc->v4In.arg_table_addr])
+                return NO;
+        }
+        if (rdna4x_v4_pack_stage_push(fsp, &sc->v4In, pushBuf, sizeof pushBuf,
+                                      fArgPtr, fsp->argument_table_size) != 0) {
             [_cb rdna4Fail:@"v4 fragment push constant packing failed"]; return NO;
         }
     }
@@ -1452,13 +1464,31 @@ RDNA4_ENCODER_SHARED
         [_cb rdna4Fail:[NSString stringWithFormat:@"vertex buffer at index %u is read by the vertex descriptor but never bound", need[i]]]; return NO; }
     id dev = [_cb device];
     if (_psoFast.isV4) {
-        for (uint32_t i = 0; i < 128u; i++) {
-            const BOOL vb = (i < 64u) ? ((sc->sv.texMaskLo >> i) & 1ull) != 0 : ((sc->sv.texMaskHi >> (i - 64u)) & 1ull) != 0;
-            if (vb && sc->sv.tex[i])
-                [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sv.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
-            if (hasFrag) {
-                const BOOL fb = (i < 64u) ? ((sc->sf.texMaskLo >> i) & 1ull) != 0 : ((sc->sf.texMaskHi >> (i - 64u)) & 1ull) != 0;
-                if (fb && sc->sf.tex[i])
+        if (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_PASS))) {
+            uint64_t m = sc->sv.texMaskLo;
+            while (m) {
+                unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+                if (sc->sv.tex[i])
+                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sv.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+            }
+            m = sc->sv.texMaskHi;
+            while (m) {
+                unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+                if (sc->sv.tex[i])
+                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sv.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+            }
+        }
+        if (hasFrag && (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_FTEX | GARNET_DRAW_DIRTY_PASS)))) {
+            uint64_t m = sc->sf.texMaskLo;
+            while (m) {
+                unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+                if (sc->sf.tex[i])
+                    [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sf.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+            }
+            m = sc->sf.texMaskHi;
+            while (m) {
+                unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+                if (sc->sf.tex[i])
                     [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sf.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
             }
         }
@@ -1677,11 +1707,26 @@ RDNA4_ENCODER_SHARED
     if (_psoFast.isV4) {
         if (![self rdna4BindV4Draw:cmd scratch:sc vpCount:vpCount]) return NO;
         _lastTopo = topo;
-        if (_dcOn) rdna4dc_enc_layout(&sc->dc, 0);
-        _drawDirty = GARNET_DRAW_DIRTY_ALL;
-        _cleanFastOk = NO;
+        if (_dcOn) {
+            rdna4dc_enc_layout(&sc->dc, 0);
+            const uint32_t reqDyn = GARNET_DYN_VIEWPORT | GARNET_DYN_SCISSOR | GARNET_DYN_BLEND |
+                                    (gplDyn ? (GARNET_DYN_RAST | GARNET_DYN_TOPO) : 0u) |
+                                    (_psoFast.hasDS ? (GARNET_DYN_STENCIL_M | GARNET_DYN_STENCIL_R |
+                                                       (gplDyn ? GARNET_DYN_DS_OP : 0u) |
+                                                       (_psoFast.hasDepth ? GARNET_DYN_DEPTHBIAS : 0u)) : 0u);
+            _dynReqMask = reqDyn;
+            _drawDirty = 0u;
+            _cleanFastOk = _inPass && !_fetch && !_hasDispAtt && !_occ &&
+                           !fallback && !_psoFast.isTess && !_psoFast.isMesh &&
+                           !_hasSamplePos && (_dynDirty & reqDyn) == 0u && !_argumentResources && !_argumentWritable;
+        } else {
+            _drawDirty = GARNET_DRAW_DIRTY_ALL;
+            _cleanFastOk = NO;
+        }
         return YES;
     }
+    _v4BindlessLayout = VK_NULL_HANDLE;
+    _v4Set0Layout = VK_NULL_HANDLE;
     if (argTables && argTables->active) [_cb rdna4BindArguments:argTables point:VK_PIPELINE_BIND_POINT_GRAPHICS layout:_psoFast.layout];
     if (_dcOn && (!argTables || !argTables->active)) {   // GPU tables get a fresh stage set for each immutable snapshot.
         rdna4dc_enc_layout(&sc->dc, (uint64_t)(uintptr_t)_psoFast.layout);

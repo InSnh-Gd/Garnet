@@ -25,6 +25,37 @@
 #define RDNA4X_V4_MAX_VTX_BINDINGS       32u
 #define RDNA4X_V4_MAX_VTX_ATTRS          32u
 #define RDNA4X_V4_MAX_PUSH_BYTES        256u
+#define RDNA4X_V4_ARG_TABLE_ALIGN        16u
+#define RDNA4X_V4_ARG_INLINE_CHUNK   262144u
+
+/* Bump sub-allocator for 16-byte-aligned ABI v4 ArgumentTable spill slices inside a shared
+ * command-buffer upload ring. Returns 1 on success (updating *ioUsed) or 0 when the slice
+ * does not fit / inputs are invalid (leaving *ioUsed unchanged so callers allocate a new
+ * ring chunk or fall back to a dedicated buffer). */
+static inline int rdna4x_v4_arg_bump_alloc(
+    size_t *ioUsed,
+    size_t cap,
+    size_t size,
+    size_t align,
+    uint64_t baseGpuAddr,
+    size_t *outOffset,
+    uint64_t *outGpuAddr)
+{
+    if (!ioUsed || !outOffset || !outGpuAddr) return 0;
+    if (size == 0u || baseGpuAddr == 0ull) return 0;
+    if (align < RDNA4X_V4_ARG_TABLE_ALIGN || (align & (align - 1u)) != 0u) return 0;
+    if ((baseGpuAddr & (uint64_t)(align - 1u)) != 0ull) return 0;
+    const size_t mask = align - 1u;
+    const size_t cur = *ioUsed;
+    if (cur > SIZE_MAX - mask) return 0;
+    const size_t aligned = (cur + mask) & ~mask;
+    if (aligned > cap || size > cap - aligned) return 0;
+    if ((uint64_t)aligned > UINT64_MAX - baseGpuAddr) return 0;
+    *ioUsed = aligned + size;
+    *outOffset = aligned;
+    *outGpuAddr = baseGpuAddr + (uint64_t)aligned;
+    return 1;
+}
 
 /* Slot classes matching crates/garnetxlate/src/metadata.rs */
 #define RDNA4X_V4_SLOT_BUFFER   0u

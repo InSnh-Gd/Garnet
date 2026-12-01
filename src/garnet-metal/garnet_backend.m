@@ -2942,9 +2942,15 @@ static struct {
     rdna4x_v4_slot_alloc_t texAlloc;
     rdna4x_v4_slot_alloc_t smpAlloc;
     RDNA4Buffer *zeroBuf;
+    _Atomic uint64_t zeroAddr;
+    _Atomic int zeroBufReady;
+    _Atomic uintptr_t heapSetAtomic;
+    _Atomic uintptr_t heapDslAtomic;
 } RDNA4V4 = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
+    if (atomic_load_explicit(&RDNA4V4.zeroBufReady, memory_order_acquire))
+        return RDNA4V4.zeroBuf;
     if (!rdna4x_v4_active()) return nil;
     if (!rdna4_radv_open(err)) return nil;
     pthread_mutex_lock(&RDNA4V4.mu);
@@ -2952,7 +2958,10 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
         RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:dev length:4096u options:MTLResourceStorageModeShared error:err];
         if (b) {
             if ([b contents]) memset([b contents], 0, 4096u);
+            const uint64_t addr = [b gpuAddress];
             RDNA4V4.zeroBuf = b;
+            atomic_store_explicit(&RDNA4V4.zeroAddr, addr, memory_order_release);
+            atomic_store_explicit(&RDNA4V4.zeroBufReady, 1, memory_order_release);
         }
     }
     RDNA4Buffer *out = RDNA4V4.zeroBuf;
@@ -2961,6 +2970,8 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_zero_address(id dev, NSError **err) {
+    const uint64_t cached = atomic_load_explicit(&RDNA4V4.zeroAddr, memory_order_acquire);
+    if (cached) return cached;
     RDNA4Buffer *b = rdna4_v4_zero_buffer(dev, err);
     return b ? [b gpuAddress] : 0ull;
 }
@@ -2987,6 +2998,7 @@ static VkSampler rdna4_v4_make_default_sampler(BOOL cmp) {
 }
 
 GARNET_INTERNAL BOOL rdna4_v4_bindless_ensure(NSError **err) {
+    if (atomic_load_explicit(&RDNA4V4.heapSetAtomic, memory_order_acquire)) return YES;
     if (!rdna4x_v4_active()) {
         if (err) *err = rdna4_err(49, @"ABI v4 bindless heap requested when GARNET_XLATE_V4 is disabled");
         return NO;
@@ -3105,6 +3117,8 @@ GARNET_INTERNAL BOOL rdna4_v4_bindless_ensure(NSError **err) {
                                 MIN(RDNA4V4.caps.uniform_texel_bufs, RDNA4V4.caps.storage_texel_bufs));
     rdna4x_v4_slot_alloc_init(&RDNA4V4.texAlloc, texLim);
     rdna4x_v4_slot_alloc_init(&RDNA4V4.smpAlloc, RDNA4V4.caps.samplers_per_array);
+    atomic_store_explicit(&RDNA4V4.heapDslAtomic, (uintptr_t)RDNA4V4.heapDsl, memory_order_release);
+    atomic_store_explicit(&RDNA4V4.heapSetAtomic, (uintptr_t)RDNA4V4.heapSet, memory_order_release);
     RDNA4V4.heapReady = YES;
     RDNA4LOG("ABI v4 Set-1 Bindless heap ready: tex=%u samplers=%u/array", texLim, RDNA4V4.caps.samplers_per_array);
     pthread_mutex_unlock(&RDNA4V4.mu);
@@ -3112,17 +3126,11 @@ GARNET_INTERNAL BOOL rdna4_v4_bindless_ensure(NSError **err) {
 }
 
 GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
-    pthread_mutex_lock(&RDNA4V4.mu);
-    VkDescriptorSetLayout dsl = RDNA4V4.heapDsl;
-    pthread_mutex_unlock(&RDNA4V4.mu);
-    return dsl;
+    return (VkDescriptorSetLayout)atomic_load_explicit(&RDNA4V4.heapDslAtomic, memory_order_acquire);
 }
 
 GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
-    pthread_mutex_lock(&RDNA4V4.mu);
-    VkDescriptorSet set = RDNA4V4.heapSet;
-    pthread_mutex_unlock(&RDNA4V4.mu);
-    return set;
+    return (VkDescriptorSet)atomic_load_explicit(&RDNA4V4.heapSetAtomic, memory_order_acquire);
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t) {

@@ -777,7 +777,7 @@ typedef struct {
     BOOL _noacct;   // heap resource: the heap's size is in rdna4_alloc_total, not this buffer's memory
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
-    BOOL _mtl4AddressRegistered;
+    _Atomic int _mtl4AddressRegistered;
     uint64_t _traceGen;
 }
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts error:(NSError **)err;
@@ -908,6 +908,7 @@ typedef struct {
     VkImageLayout curLay[9];
     uint32_t slvl[8], sslice[8], rlvl[8], rslice[8];
     NSUInteger sact[8];
+    rdna4x_v4_stage_inputs_t v4In;
 } RDNA4RenderScratch;
 
 typedef struct {
@@ -1342,6 +1343,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (void)rdna4Fail:(NSString *)why;
 - (NSError *)rdna4Error;
 - (BOOL)rdna4Bytes:(const void *)p length:(NSUInteger)n buffer:(RDNA4Buffer * __strong *)ob offset:(NSUInteger *)oo;
+- (BOOL)rdna4V4AllocArgTable:(NSUInteger)size cpuPtr:(uint8_t **)outCpu gpuAddr:(uint64_t *)outGpu;
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l;
 - (rdna4dc_cbcache *)rdna4DrawCache;
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
@@ -1376,6 +1378,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (BOOL)rdna4PrepareArguments:(const RDNA4ArgumentTables *)tables resources:(NSSet *)resources writable:(NSSet *)writable scan:(const RDNA4ArgumentScanPrepared *)scan textures:(void (^)(RDNA4Texture *, VkImageLayout, BOOL))prepare;
 - (void)rdna4CopyArgumentSets:(VkDescriptorSet [3])outSets;
 - (BOOL)rdna4Bytes:(const void *)p length:(NSUInteger)n buffer:(RDNA4Buffer * __strong *)ob offset:(NSUInteger *)oo;
+- (BOOL)rdna4V4AllocArgTable:(NSUInteger)size cpuPtr:(uint8_t **)outCpu gpuAddr:(uint64_t *)outGpu;
 #endif
 @end
 

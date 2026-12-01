@@ -2731,14 +2731,65 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         [self rdna4Fail:@"upload byte count or source is invalid"]; return NO;
     }
     NSUInteger need = ((n ? n : 1) + 255) & ~(NSUInteger)255;
-    if (!_ring || _ringUsed > [_ring length] || need > [_ring length] - _ringUsed) {
+    // Align _ringUsed up to 256 in case 16-byte v4 ArgumentTable sub-allocations interleaved on _ring.
+    NSUInteger off = (_ringUsed <= NSUIntegerMax - 255) ? ((_ringUsed + 255) & ~(NSUInteger)255) : NSUIntegerMax;
+    if (!_ring || off > [_ring length] || need > [_ring length] - off) {
         NSError *e = nil; NSUInteger sz = need > 262144 ? need : 262144;
         RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
         if (!nb) { [self rdna4Fail:[NSString stringWithFormat:@"upload ring: %@", e.localizedDescription]]; return NO; }
-        _ring = nb; _ringUsed = 0; [self rdna4RetainArgument:nb];
+        _ring = nb; _ringUsed = 0; off = 0;
     }
-    memcpy((uint8_t *)[_ring contents] + _ringUsed, p, n);
-    *ob = _ring; *oo = _ringUsed; _ringUsed += need;
+    [self rdna4RetainArgument:_ring];
+    if (_encErr) return NO;
+    memcpy((uint8_t *)[_ring contents] + off, p, n);
+    *ob = _ring; *oo = off; _ringUsed = off + need;
+    return YES;
+}
+// Sub-allocates a 16-byte-aligned ABI v4 ArgumentTable slice from the command buffer's Shared upload ring,
+// falling back to a dedicated RDNA4Buffer only when size exceeds one inline ring chunk.
+- (BOOL)rdna4V4AllocArgTable:(NSUInteger)size cpuPtr:(uint8_t **)outCpu gpuAddr:(uint64_t *)outGpu {
+    if (!size || !outCpu || !outGpu) {
+        [self rdna4Fail:@"v4 ArgumentTable allocation parameters invalid"]; return NO;
+    }
+    if (size <= RDNA4X_V4_ARG_INLINE_CHUNK) {
+        size_t used = (size_t)_ringUsed, off = 0u;
+        uint64_t gpu = 0ull;
+        if (!_ring || ![_ring contents] ||
+            !rdna4x_v4_arg_bump_alloc(&used, (size_t)[_ring length], (size_t)size,
+                                      RDNA4X_V4_ARG_TABLE_ALIGN, [_ring gpuAddress], &off, &gpu)) {
+            NSError *e = nil;
+            RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:RDNA4X_V4_ARG_INLINE_CHUNK
+                                                          options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+            if (!nb || ![nb contents]) {
+                [self rdna4Fail:[NSString stringWithFormat:@"v4 ArgumentTable ring: %@", e.localizedDescription ?: @"allocation failed"]];
+                return NO;
+            }
+            _ring = nb; _ringUsed = 0; used = 0u;
+            if (!rdna4x_v4_arg_bump_alloc(&used, (size_t)[_ring length], (size_t)size,
+                                          RDNA4X_V4_ARG_TABLE_ALIGN, [_ring gpuAddress], &off, &gpu)) {
+                [self rdna4Fail:@"v4 ArgumentTable inline sub-allocation failed"];
+                return NO;
+            }
+        }
+        _ringUsed = (NSUInteger)used;
+        [self rdna4RetainEncoded:_ring];
+        if (_encErr) return NO;
+        *outCpu = (uint8_t *)[_ring contents] + off;
+        *outGpu = gpu;
+        return YES;
+    }
+    NSError *e = nil;
+    RDNA4Buffer *fb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:size
+                                                  options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+    const uint64_t gpu = fb ? [fb gpuAddress] : 0ull;
+    if (!fb || ![fb contents] || !gpu || (gpu & (RDNA4X_V4_ARG_TABLE_ALIGN - 1u)) != 0ull) {
+        [self rdna4Fail:[NSString stringWithFormat:@"v4 ArgumentTable buffer: %@", e.localizedDescription ?: @"allocation failed"]];
+        return NO;
+    }
+    [self rdna4RetainEncoded:fb];
+    if (_encErr) return NO;
+    *outCpu = (uint8_t *)[fb contents];
+    *outGpu = gpu;
     return YES;
 }
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l {
