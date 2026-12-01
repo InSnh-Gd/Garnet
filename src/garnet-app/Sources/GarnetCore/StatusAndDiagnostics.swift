@@ -155,6 +155,51 @@ public struct BootWatchdogStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct MediaExtensionStatus: Codable, Equatable, Sendable {
+    public let embedded: Bool
+    public let registered: Bool
+    public let enabled: Bool
+    public let bundlePath: String?
+
+    public init(
+        embedded: Bool = false,
+        registered: Bool = false,
+        enabled: Bool = false,
+        bundlePath: String? = nil
+    ) {
+        self.embedded = embedded
+        self.registered = registered
+        self.enabled = enabled
+        self.bundlePath = bundlePath
+    }
+
+    public var summary: String {
+        if enabled {
+            return "Enabled (AV1/VP9 via MediaExtension)"
+        }
+        if registered {
+            return "Registered — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        }
+        if embedded {
+            return "Embedded — launch Garnet.app from /Applications and enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        }
+        return "Not embedded"
+    }
+
+    public static func parsePluginkitOutput(_ stdout: String) -> (registered: Bool, enabled: Bool) {
+        for rawLine in stdout.components(separatedBy: .newlines) {
+            let lower = rawLine.lowercased()
+            guard lower.contains(GarnetPaths.mediaExtensionBundleID)
+                || lower.contains("garnetvideodecoder.appex") else {
+                continue
+            }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (true, trimmed.hasPrefix("+"))
+        }
+        return (false, false)
+    }
+}
+
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let accelLoaded: Bool
@@ -168,6 +213,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let installedVersion: String?
     public let vulkanInstalled: Bool
     public let videoToolboxBridgeInstalled: Bool
+    public let mediaExtension: MediaExtensionStatus
     public let sipReadyForAuxKC: Bool
     public let bootArgs: String?
     public let iopciCompatMatchMode: String?
@@ -184,6 +230,10 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let amfiDisabledByBootArg: Bool
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
+    public let s3Status: String?
+    public let runPmStatus: String?
+    public let patStatus: String?
+    public let thermalStatus: String?
     public let bootWatchdog: BootWatchdogStatus
 }
 
@@ -191,7 +241,7 @@ public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
 
-    public static func collectStatus(env: HostEnvironment) -> RuntimeStatusReport {
+    public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
@@ -215,6 +265,10 @@ public enum DiagnosticsManager {
         var pwrSubVP: String?
         var pwrWatchdog: String?
         var pwrWatchdogFailCount: Int?
+        var s3Status: String?
+        var runPmStatus: String?
+        var patStatus: String?
+        var thermalStatus: String?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -250,6 +304,14 @@ public enum DiagnosticsManager {
                 pwrWatchdogFailCount = v
             } else if line.contains("\"Garnet,Watchdog\""), let s = stringValue(from: line) {
                 pwrWatchdog = s
+            } else if line.contains("\"Garnet,S3Status\""), let s = stringValue(from: line) {
+                s3Status = s
+            } else if line.contains("\"Garnet,RunPmStatus\""), let s = stringValue(from: line) {
+                runPmStatus = s
+            } else if line.contains("\"Garnet,PatStatus\""), let s = stringValue(from: line) {
+                patStatus = s
+            } else if line.contains("\"Garnet,Thermal\""), let s = stringValue(from: line) {
+                thermalStatus = s
             }
         }
 
@@ -286,6 +348,32 @@ public enum DiagnosticsManager {
         var vtStat = stat()
         let videoToolboxBridgeInstalled =
             lstat(vtBridgeURL.path, &vtStat) == 0 && (vtStat.st_mode & S_IFMT) == S_IFREG
+
+        var candidateAppBundles: [URL] = []
+        if let explicitApp = appBundleURL {
+            candidateAppBundles.append(explicitApp)
+        } else if env.sysRoot.path == "/" {
+            candidateAppBundles.append(Bundle.main.bundleURL)
+        }
+        candidateAppBundles.append(env.url(forSystemPath: GarnetPaths.appInstallPath))
+
+        var embeddedMediaExtPath: String?
+        for appURL in candidateAppBundles {
+            let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
+            var extStat = stat()
+            if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
+                embeddedMediaExtPath = extURL.path
+                break
+            }
+        }
+        let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
+        let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
+        let mediaExtStatus = MediaExtensionStatus(
+            embedded: embeddedMediaExtPath != nil,
+            registered: pkParsed.registered,
+            enabled: pkParsed.enabled,
+            bundlePath: embeddedMediaExtPath
+        )
 
         let sip = env.readSIPStatus()
         var vramSummary: String?
@@ -376,6 +464,7 @@ public enum DiagnosticsManager {
             installedVersion: instVer,
             vulkanInstalled: vulkanInstalled,
             videoToolboxBridgeInstalled: videoToolboxBridgeInstalled,
+            mediaExtension: mediaExtStatus,
             sipReadyForAuxKC: sip.readyForAuxKC,
             bootArgs: sip.bootArgs,
             iopciCompatMatchMode: matchMode,
@@ -392,6 +481,10 @@ public enum DiagnosticsManager {
             amfiDisabledByBootArg: amfiStatus.amfiDisabledByBootArg,
             recoveryCompleteNotice: recoveryNotice,
             powerFeatures: powerStatus,
+            s3Status: s3Status,
+            runPmStatus: runPmStatus,
+            patStatus: patStatus,
+            thermalStatus: thermalStatus,
             bootWatchdog: watchdogStatus
         )
     }
@@ -661,6 +754,7 @@ public enum DiagnosticsManager {
             "\(GarnetPaths.extensionsDir)/GarnetAccel.kext",
             "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.videoToolboxBridgePath,
+            "\(GarnetPaths.appInstallPath)/\(GarnetPaths.mediaExtensionBundleRelPath)",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.nativeSupportDir,
             GarnetPaths.legacyNativeSupportDir,

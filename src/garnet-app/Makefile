@@ -5,6 +5,7 @@ SWIFTC ?= swiftc
 TARGET := x86_64-apple-macosx14.0
 SWIFT_FLAGS := -target $(TARGET) -sdk $(SDK) -swift-version 5 -parse-as-library -O
 GARNET_EMBED_PAYLOAD ?=
+GARNET_EMBED_MEDIA_EXT ?=
 
 CORE_SRCS := $(sort $(wildcard Sources/GarnetCore/*.swift))
 CLI_SRCS := $(sort $(wildcard Sources/GarnetCLI/*.swift))
@@ -54,6 +55,11 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 		[ -d "$(GARNET_EMBED_PAYLOAD)" ] || { echo "GARNET_EMBED_PAYLOAD not found: $(GARNET_EMBED_PAYLOAD)" >&2; exit 1; }; \
 		mkdir -p $(APP_BUNDLE)/Contents/Resources/Payload; \
 		cp -R "$(GARNET_EMBED_PAYLOAD)"/. $(APP_BUNDLE)/Contents/Resources/Payload/; \
+	fi
+	if [ -n "$(GARNET_EMBED_MEDIA_EXT)" ]; then \
+		[ -d "$(GARNET_EMBED_MEDIA_EXT)" ] || { echo "GARNET_EMBED_MEDIA_EXT not found: $(GARNET_EMBED_MEDIA_EXT)" >&2; exit 1; }; \
+		mkdir -p $(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex; \
+		cp -pR "$(GARNET_EMBED_MEDIA_EXT)"/. $(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex/; \
 	fi
 	find $(APP_BUNDLE) \( -name '.DS_Store' -o -name '._*' \) -delete
 	xattr -cr $(APP_BUNDLE) 2>/dev/null || true

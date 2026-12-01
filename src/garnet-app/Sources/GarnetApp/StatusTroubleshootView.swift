@@ -105,6 +105,23 @@ struct StatusTroubleshootView: View {
                                     .font(.system(.caption, design: .monospaced))
                             }
                             GridRow {
+                                Text("MediaExtension (AV1/VP9):").bold()
+                                Text(mediaExtBadge(st.mediaExtension))
+                                    .foregroundColor(mediaExtColor(st.mediaExtension))
+                                Text("Extension Settings:").bold()
+                                Text(GarnetPaths.mediaExtensionSettingsPath)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            if let thermal = st.thermalStatus {
+                                GridRow {
+                                    Text("Thermal (Temp / Fan):").bold()
+                                    Text(thermal)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .gridCellColumns(3)
+                                }
+                            }
+                            GridRow {
                                 Text("SMU Telemetry:").bold()
                                 Text(smuTelemetryLabel(st))
                                     .foregroundColor(smuTelemetryColor(st))
@@ -177,6 +194,33 @@ struct StatusTroubleshootView: View {
                                     .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
                                 Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
                                     .foregroundColor(.secondary)
+                            }
+                            if let s3 = st.s3Status {
+                                GridRow {
+                                    Text("S3 Deep Sleep (garnet-s3):").bold()
+                                    Text(s3)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text("Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto.")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            if let runPm = st.runPmStatus {
+                                GridRow {
+                                    Text("Runtime PM (garnet-runpm):").bold()
+                                    Text(runPm)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text("Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3).")
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            if let pat = st.patStatus {
+                                GridRow {
+                                    Text("IA32_PAT WC (garnet-pat-wc):").bold()
+                                    Text(pat)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text("Opt-in all-core PA6=WC override; remove or set garnet-pat-wc=0 to revert.")
+                                        .foregroundColor(.secondary)
+                                }
                             }
                         }
                         .font(.caption)
@@ -361,6 +405,19 @@ struct StatusTroubleshootView: View {
         if panel.runModal() == .OK, let outURL = panel.url {
             model.exportDiagnostics(to: outURL, revealInFinder: true)
         }
+    }
+
+    private func mediaExtBadge(_ status: MediaExtensionStatus) -> String {
+        if status.enabled { return "Enabled" }
+        if status.registered { return "Registered (Enable in System Settings)" }
+        if status.embedded { return "Embedded (Not yet registered)" }
+        return "Not embedded"
+    }
+
+    private func mediaExtColor(_ status: MediaExtensionStatus) -> Color {
+        if status.enabled { return .green }
+        if status.registered || status.embedded { return .orange }
+        return .secondary
     }
 
     private func powerBadgeColor(_ badge: String) -> Color {

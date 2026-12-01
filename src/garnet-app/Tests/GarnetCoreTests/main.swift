@@ -701,6 +701,7 @@ struct GarnetCoreTestsRunner {
         var failGarnetTest = false
         var nvramWatchdogValue: String?
         var nvramDeleteNoop = false
+        var pluginkitStdout = ""
         var calls: [(exe: String, args: [String])] = []
 
         func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
@@ -831,6 +832,9 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/bin/log" {
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
+            }
+            if executable == "/usr/bin/pluginkit" {
+                return CommandResult(exitCode: 0, stdout: pluginkitStdout, stderr: "")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
@@ -2219,6 +2223,13 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-mall=0")
               && killText.contains("garnet-vcn=0")
               && killText.contains("garnet-vcn-dpg=0")
+              && killText.contains("garnet-s3=1")
+              && killText.contains("garnet-runpm=1")
+              && killText.contains("garnet-pat-wc=1")
+              && killText.contains("garnet-linkbpc=")
+              && killText.contains("garnet-fb30=")
+              && killText.contains("garnet-hdradv=")
+              && killText.contains("garnet-hdr10=")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
               && killText.contains("config.plist.garnet-pre-garnet"))
@@ -2492,6 +2503,113 @@ struct GarnetCoreTestsRunner {
         let readReset = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
         check("OC readPowerOptions returns all false after stripping",
               readReset == OpenCoreValidator.PowerFeatureOptions())
+
+        // 12. S3 / RunPM / PAT-WC / display color boot-arg guidance and strip-only cleanup
+        let s3Dir = tempRoot.appendingPathComponent("oc-s3-display/EFI/OC")
+        try FileManager.default.createDirectory(at: s3Dir, withIntermediateDirectories: true)
+        let s3ConfigURL = s3Dir.appendingPathComponent("config.plist")
+        let s3Plist = makeOCPlist(
+            bootArgs: "-v keepsyms=1 amfi=0x80 garnet-s3=1 garnet-runpm=1 garnet-pat-wc=1 garnet-linkbpc=10 garnet-fb30=1 garnet-hdradv=1 garnet-hdr10=1"
+        )
+        try writePlist(s3Plist, to: s3ConfigURL)
+        let s3Report = try OpenCoreValidator.validate(configURL: s3ConfigURL, mode: .full)
+        check("OC validate accepts S3, RunPM, PAT-WC, and 10-bit/HDR boot-args with info guidance",
+              s3Report.valid
+              && s3Report.warnCount == 0
+              && s3Report.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-s3]" })
+              && s3Report.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-runpm]" })
+              && s3Report.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-pat-wc]" }))
+
+        let badColorURL = s3Dir.appendingPathComponent("config-bad-color.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-linkbpc=99 garnet-fb30=2"), to: badColorURL)
+        let badColorReport = try OpenCoreValidator.validate(configURL: badColorURL, mode: .full)
+        check("OC validate warns on unexpected garnet-linkbpc / garnet-fb30 values",
+              badColorReport.valid
+              && badColorReport.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-linkbpc]" })
+              && badColorReport.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-fb30]" }))
+
+        _ = try OpenCoreValidator.restore(targetURL: s3ConfigURL, stripOnly: true)
+        let strippedArgs = try readBootArgs(s3ConfigURL)
+        check("OC restore --strip-only strips S3, RunPM, PAT-WC, and 10-bit/HDR boot-args while keeping keepsyms=1",
+              strippedArgs.contains("keepsyms=1")
+              && !strippedArgs.contains(where: {
+                  $0.hasPrefix("garnet-s3=") || $0.hasPrefix("garnet-runpm=") || $0.hasPrefix("garnet-pat-wc=")
+                  || $0.hasPrefix("garnet-linkbpc=") || $0.hasPrefix("garnet-fb30=")
+                  || $0.hasPrefix("garnet-hdradv=") || $0.hasPrefix("garnet-hdr10=")
+              }))
+
+        // 13. StatusAndDiagnostics S3 / RunPM / PAT / Thermal IORegistry parsing and absent tolerance
+        let diagMock = MockCommandRunner()
+        diagMock.garnetDriverIoreg = """
+            "ReBAR,BAR0,CurrentMB" = 16384
+            "Garnet,S3Status" = "armed (cycles=2 lastEvict=1024MiB rebar=restored)"
+            "Garnet,RunPmStatus" = "BAMACO D0 (blocker=active-display)"
+            "Garnet,PatStatus" = "pa6=wc (16/16 cores verified)"
+            "Garnet,Thermal" = "edge=41C hotspot=46C mem=48C fan=0rpm"
+            """
+        let diagSysRoot = tempRoot.appendingPathComponent("diag-mediaext-root")
+        let diagEnv = HostEnvironment(sysRoot: diagSysRoot, runner: diagMock, effectiveUID: 501)
+        let diagRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus parses Garnet,S3Status, RunPmStatus, PatStatus, and Thermal",
+              diagRep.s3Status == "armed (cycles=2 lastEvict=1024MiB rebar=restored)"
+              && diagRep.runPmStatus == "BAMACO D0 (blocker=active-display)"
+              && diagRep.patStatus == "pa6=wc (16/16 cores verified)"
+              && diagRep.thermalStatus == "edge=41C hotspot=46C mem=48C fan=0rpm"
+              && !diagRep.mediaExtension.embedded
+              && !diagRep.mediaExtension.registered)
+
+        diagMock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 256"
+        let olderKextRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus leaves S3/RunPM/PAT/Thermal nil on older kexts without failing",
+              olderKextRep.s3Status == nil
+              && olderKextRep.runPmStatus == nil
+              && olderKextRep.patStatus == nil
+              && olderKextRep.thermalStatus == nil)
+
+        // 14. MediaExtension path constant, pluginkit parser, and embedded bundle detection (rejecting symlinks)
+        check("GarnetPaths.mediaExtensionBundleRelPath matches Contents/PlugIns/GarnetVideoDecoder.appex",
+              GarnetPaths.mediaExtensionBundleRelPath == "Contents/PlugIns/GarnetVideoDecoder.appex")
+
+        let pkEnabled = MediaExtensionStatus.parsePluginkitOutput(
+            "+    org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkUnelected = MediaExtensionStatus.parsePluginkitOutput(
+            "     org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkDisabled = MediaExtensionStatus.parsePluginkitOutput(
+            "-    org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkEmpty = MediaExtensionStatus.parsePluginkitOutput("     com.other.decoder(1.0)\n")
+        check("MediaExtensionStatus.parsePluginkitOutput classifies enabled, unelected, disabled, and absent",
+              pkEnabled.registered && pkEnabled.enabled
+              && pkUnelected.registered && !pkUnelected.enabled
+              && pkDisabled.registered && !pkDisabled.enabled
+              && !pkEmpty.registered && !pkEmpty.enabled)
+
+        let extDir = diagSysRoot
+            .appendingPathComponent("Applications/Garnet.app")
+            .appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        diagMock.pluginkitStdout = "+    org.garnet.app.videodecoder(0.1.2)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        let embeddedRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus detects embedded and enabled MediaExtension under /Applications/Garnet.app",
+              embeddedRep.mediaExtension.embedded
+              && embeddedRep.mediaExtension.registered
+              && embeddedRep.mediaExtension.enabled
+              && embeddedRep.mediaExtension.bundlePath == extDir.path)
+
+        // Symlink at PlugIns/GarnetVideoDecoder.appex must be rejected.
+        let symApp = tempRoot.appendingPathComponent("SymlinkGarnet.app")
+        try FileManager.default.createDirectory(at: symApp.appendingPathComponent("Contents/PlugIns"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symApp.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath),
+            withDestinationURL: extDir
+        )
+        let emptyRoot = tempRoot.appendingPathComponent("diag-symlink-root")
+        let symEnv = HostEnvironment(sysRoot: emptyRoot, runner: diagMock, effectiveUID: 501)
+        let symRep = DiagnosticsManager.collectStatus(env: symEnv, appBundleURL: symApp)
+        check("collectStatus rejects symlinked GarnetVideoDecoder.appex",
+              !symRep.mediaExtension.embedded && symRep.mediaExtension.bundlePath == nil)
     }
 
     static func runOptionalReal25G332Checks() throws {

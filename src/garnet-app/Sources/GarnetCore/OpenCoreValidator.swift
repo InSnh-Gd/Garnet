@@ -408,6 +408,54 @@ public enum OpenCoreValidator {
             ))
         }
 
+        if argSet.contains("garnet-s3=1") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-s3]",
+                message: "garnet-s3=1 enables opt-in ACPI S3 deep sleep (remove or set garnet-s3=0 to restore the default sleep veto)."
+            ))
+        }
+        if argSet.contains("garnet-runpm=1") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-runpm]",
+                message: "garnet-runpm=1 enables opt-in runtime PCIe D3hot BAMACO/BACO for idle headless/secondary GPUs (requires zero active displays, zero live BAR0 mmaps, and Func 1 audio in D3)."
+            ))
+        }
+        if argSet.contains("garnet-pat-wc=1") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-pat-wc]",
+                message: "garnet-pat-wc=1 enables opt-in all-core IA32_PAT PA6=WC write-combining (remove or set garnet-pat-wc=0 to revert)."
+            ))
+        }
+        for tok in argTokens where tok.hasPrefix("garnet-linkbpc=") {
+            let val = String(tok.dropFirst("garnet-linkbpc=".count))
+            if !["0", "8", "10", "12"].contains(val) {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[garnet-linkbpc]",
+                    message: "Unexpected \(tok) value; expected 8, 10, 12, or 0 (auto)."
+                ))
+            }
+        }
+        for (key, label) in [
+            ("garnet-fb30", "10-bit RGB30 framebuffer"),
+            ("garnet-hdradv", "HDR capability advertisement"),
+            ("garnet-hdr10", "HDR10 signaling")
+        ] {
+            for tok in argTokens where tok.hasPrefix("\(key)=") {
+                let val = String(tok.dropFirst(key.count + 1))
+                if val != "0" && val != "1" {
+                    findings.append(OpenCoreFinding(
+                        severity: .warn,
+                        keyPath: "NVRAM.boot-args[\(key)]",
+                        message: "Unexpected \(tok) value for \(label); expected 0 or 1."
+                    ))
+                }
+            }
+        }
+
         let expectedRequiredArgs = baseRequiredBootArgs + (amfiMode == .legacy ? ["amfi=0x80"] : [])
         let missingArgs = expectedRequiredArgs.filter { !argSet.contains($0) }
         if missingArgs.isEmpty {
@@ -1156,6 +1204,8 @@ public enum OpenCoreValidator {
                 "garnet-apps=", "garnet-apps-all=", "garnet-apps-allowlist=", "garnet-full-bar=", "garnet-aux=",
                 "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-watchdog=",
                 "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=", "garnet-synth-modes=",
+                "garnet-s3=", "garnet-runpm=", "garnet-pat-wc=",
+                "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
             ] + powerManagedPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
@@ -1351,6 +1401,13 @@ public enum OpenCoreValidator {
           - `garnet-dmcub-fw=0`     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
           - `garnet-fams2=0`        Keeps firmware-assisted display memory-clock switching off.
           - `garnet-mall=0`         Keeps SubVP and static-screen display caching off.
+          - `garnet-s3=1` / `=0`    Opt-in ACPI S3 deep sleep (default OFF; `=0` or removing restores the default sleep veto).
+          - `garnet-runpm=1` / `=0` Opt-in runtime PCIe D3hot BAMACO/BACO for headless/secondary GPUs (default OFF; `=0` disables).
+          - `garnet-pat-wc=1` / `=0` Opt-in all-core x86_64 IA32_PAT PA6=WC write-combining (default OFF; `=0` disables).
+          - `garnet-linkbpc=<8|10>` Overrides DisplayPort link color depth in bits per channel (`0` = auto).
+          - `garnet-fb30=<0|1>`     Controls 10-bit RGB30 framebuffer mode (`=0` forces 8-bit).
+          - `garnet-hdradv=<0|1>`   Controls HDR capability advertisement (`=0` disables HDR advertisement).
+          - `garnet-hdr10=<0|1>`    Controls HDR10 ST2084/BT.2020 signaling (`=0` disables HDR10 output).
         """
     }
 }

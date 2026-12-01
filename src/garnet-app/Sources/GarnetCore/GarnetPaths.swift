@@ -11,6 +11,11 @@ public enum GarnetPaths {
     public static let extensionsDir = "/Library/Extensions"
     public static let gpuBundlesDir = "/Library/GPUBundles"
     public static let videoToolboxBridgePath = gpuBundlesDir + "/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib"
+    public static let appInstallPath = "/Applications/Garnet.app"
+    public static let mediaExtensionBundleRelPath = "Contents/PlugIns/GarnetVideoDecoder.appex"
+    public static let mediaExtensionBundleID = "org.garnet.app.videodecoder"
+    public static let mediaExtensionPointID = "com.apple.mediaextension.videodecoder"
+    public static let mediaExtensionSettingsPath = "System Settings -> General -> Login Items & Extensions -> Media Extensions"
     public static let launchDaemonsDir = "/Library/LaunchDaemons"
 
     public static let supportRoot = "/Library/Application Support/Garnet"
