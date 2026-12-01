@@ -197,6 +197,29 @@ int main(int argc, char **argv) {
               rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_RGBA8_UNORM, RDNA4TD_USE_PFV, 1) &&
               rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_BGRA8_UNORM, 0, 0),
               "cross-family format reinterpretation stays fail-closed without PixelFormatView");
+        // sRGB ShaderWrite extended-usage policy: only RGBA8/BGRA8 sRGB resolve via their UNORM twin.
+        int ext = -1;
+        CHECK(rdna4td_srgb_storage_twin(RDNA4TD_PF_RGBA8_SRGB) == RDNA4TD_PF_RGBA8_UNORM &&
+              rdna4td_srgb_storage_twin(RDNA4TD_PF_BGRA8_SRGB) == RDNA4TD_PF_BGRA8_UNORM &&
+              rdna4td_srgb_storage_twin(RDNA4TD_PF_RGBA8_UNORM) == 0 &&
+              rdna4td_srgb_storage_twin(RDNA4TD_PF_BGRA8_UNORM) == 0 &&
+              rdna4td_srgb_storage_twin(RDNA4TD_PF_BC7_SRGB) == 0,
+              "sRGB storage twin maps only non-BC RGBA8/BGRA8 sRGB to their UNORM twins");
+        CHECK(rdna4td_storage_support(RDNA4TD_PF_BGRA8_SRGB, 0x1dd81u, 0x1dd83u, 0x2u, &ext) == 1 && ext == 1,
+              "BGRA8_sRGB ShaderWrite succeeds via extended usage when BGRA8_UNORM has STORAGE_IMAGE");
+        CHECK(rdna4td_storage_support(RDNA4TD_PF_RGBA8_SRGB, 0x1dd81u, 0x1dd83u, 0x2u, &ext) == 1 && ext == 1,
+              "RGBA8_sRGB ShaderWrite succeeds via extended usage when RGBA8_UNORM has STORAGE_IMAGE");
+        CHECK(rdna4td_storage_support(RDNA4TD_PF_BGRA8_UNORM, 0x1dd83u, 0x1dd81u, 0x2u, &ext) == 1 && ext == 0,
+              "UNORM ShaderWrite succeeds directly without extended usage");
+        CHECK(rdna4td_storage_support(RDNA4TD_PF_BGRA8_SRGB, 0x1dd81u, 0x1dd81u, 0x2u, &ext) == 0 && ext == 0 &&
+              rdna4td_storage_support(RDNA4TD_PF_BC7_SRGB, 0x1dd81u, 0x1dd83u, 0x2u, &ext) == 0 && ext == 0 &&
+              rdna4td_storage_support(1u /* A8Unorm */, 0x1dd81u, 0x1dd83u, 0x2u, &ext) == 0 && ext == 0,
+              "formats lacking direct and UNORM-twin STORAGE_IMAGE fail closed");
+        CHECK(rdna4td_view_restricted_usage(0x1fu, 1, 0x8u, 0x1dd81u, 0x2u) == 0x17u &&
+              rdna4td_view_restricted_usage(0x1fu, 1, 0x8u, 0x1dd83u, 0x2u) == 0u &&
+              rdna4td_view_restricted_usage(0x1fu, 0, 0x8u, 0x1dd81u, 0x2u) == 0u &&
+              rdna4td_view_restricted_usage(0x17u, 1, 0x8u, 0x1dd81u, 0x2u) == 0u,
+              "restricted view usage strips STORAGE_BIT only for non-storage views of extended-usage images");
     }
     {
         rdna4td_view_t v;

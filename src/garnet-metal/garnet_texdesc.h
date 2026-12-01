@@ -169,6 +169,37 @@ static inline int rdna4td_has_srgb_twin(unsigned long pf) { return rdna4td_srgb_
 static inline int rdna4td_same_srgb_family(unsigned long a, unsigned long b) {
     return a == b || (a != 0 && rdna4td_srgb_twin(a) == b);
 }
+// Non-BC sRGB formats whose Vulkan format lacks STORAGE_IMAGE_BIT directly,
+// but supports ShaderWrite via MUTABLE_FORMAT_BIT | EXTENDED_USAGE_BIT with a
+// linear UNORM twin storage image view.
+static inline unsigned long rdna4td_srgb_storage_twin(unsigned long pf) {
+    switch (pf) {
+    case RDNA4TD_PF_RGBA8_SRGB: return RDNA4TD_PF_RGBA8_UNORM;
+    case RDNA4TD_PF_BGRA8_SRGB: return RDNA4TD_PF_BGRA8_UNORM;
+    default: return 0;
+    }
+}
+static inline int rdna4td_storage_support(unsigned long pf, unsigned baseFeats, unsigned twinFeats,
+                                          unsigned storageFeatBit, int *useExtendedUsage) {
+    if (useExtendedUsage) *useExtendedUsage = 0;
+    if ((baseFeats & storageFeatBit) != 0u) return 1;
+    if (rdna4td_srgb_storage_twin(pf) != 0 && (twinFeats & storageFeatBit) != 0u) {
+        if (useExtendedUsage) *useExtendedUsage = 1;
+        return 1;
+    }
+    return 0;
+}
+// Returns the restricted VkImageViewUsageCreateInfo.usage (omitting storageUsageBit) when a view
+// of an EXTENDED_USAGE_BIT + STORAGE_BIT image uses a format lacking STORAGE_IMAGE_BIT, or 0 if
+// no view-usage override is needed.
+static inline unsigned rdna4td_view_restricted_usage(unsigned rootImgUsage, int rootExtendedUsage,
+                                                     unsigned storageUsageBit,
+                                                     unsigned viewFmtFeats, unsigned storageFeatBit) {
+    if (!rootExtendedUsage) return 0u;
+    if ((rootImgUsage & storageUsageBit) == 0u) return 0u;
+    if ((viewFmtFeats & storageFeatBit) != 0u) return 0u;
+    return rootImgUsage & ~storageUsageBit;
+}
 // Permits same-format views, PixelFormatView views on mutable images, and same-family
 // sRGB<->UNORM views on mutable images (IOSurface/interop textures often omit PixelFormatView);
 // all other format reinterpretation fails closed.

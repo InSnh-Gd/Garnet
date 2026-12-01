@@ -3916,7 +3916,9 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
                 if (!t) { [self rdna4Fail:[NSString stringWithFormat:@"%s: writable texture(%u) is used by the shader but was never bound", nm, ix]]; return NO; }
                 if ([t rdna4IsTexel]) { [self rdna4Fail:@"storage image binding cannot use a texture buffer"]; return NO; }
                 [self rdna4RetainEncoded:t];
-                ii[nii++] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, [t rdna4StorageView], VK_IMAGE_LAYOUT_GENERAL };   // storage images: identity-swizzle full-layer view
+                VkImageView sv = [t rdna4StorageView];
+                if (!sv) { [self rdna4Fail:[NSString stringWithFormat:@"%s: writable texture(%u) lacks storage-image backing", nm, ix]]; return NO; }
+                ii[nii++] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, sv, VK_IMAGE_LAYOUT_GENERAL };   // storage images: identity-swizzle full-layer view
             }
             break;
         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:   // 11e-2: [[color(n)]] = binding 192+n = the encoder's colour attachment n, read in place (GENERAL)

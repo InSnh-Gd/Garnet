@@ -840,6 +840,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
     _samples = plan.samples;
     _aspects = plan.aspects;
     _imageFlags = ic.flags;
+    _vkUsage = ic.usage;
 
     VkResult vr = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
     if (vr != VK_SUCCESS || _img == VK_NULL_HANDLE) {
@@ -911,7 +912,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
         .components = cm,
         .subresourceRange = { wantAspect, 0u, (uint32_t)_levels, 0u, plan.td.layers },
     };
-    vr = vkCreateImageView(RDNA4R.dev, &vc, NULL, &_view);
+    vr = rdna4_create_image_view(&vc, _vkUsage, _imageFlags, _fmt, &_view);
     if (vr != VK_SUCCESS || _view == VK_NULL_HANDLE) {
         _view = VK_NULL_HANDLE;
         rdna4sp_tex_destroy(&_spState);

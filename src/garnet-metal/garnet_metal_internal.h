@@ -914,6 +914,7 @@ typedef struct {
     // Views retain their immediate parent and address its shared image through absolute mip and slice offsets.
     RDNA4Texture *_root; uint32_t _baseLevel, _baseSlice, _parentSlice; MTLTextureSwizzleChannels _swz;
     unsigned _imageFlags;
+    VkImageUsageFlags _vkUsage;
     VkImageCreateInfo _imgCreate; VkImageViewType _imgViewType; BOOL _imgCreateValid;   // re-creates a heap backing retired by makeAliasable
     unsigned _aspects, _samples;   // bundle 10: _aspects = every VkImageAspect of a depth/stencil format (0 = colour: colour, view, IOSurface- and buffer-backed textures); _samples = the sample count (0 = 1)
     unsigned _tdk;   // bundle 9: RDNA4TD_K_* (0 = 2D, so IOSurface-, buffer-backed and view textures stay 2D); _layers is also set for cube (6) and 2DArray (arrayLength)
@@ -1923,6 +1924,8 @@ GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *t, V
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout nl);
 GARNET_INTERNAL_EXTERN BOOL rdna4_region_ok(RDNA4Texture *t, MTLRegion r, NSUInteger level, NSUInteger slice, const char *what);
 GARNET_INTERNAL_EXTERN BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL aliasable, rdna4_heap_image_plan *p, NSError **err);
+GARNET_INTERNAL_EXTERN VkResult rdna4_create_image_view(VkImageViewCreateInfo *vc, VkImageUsageFlags rootImgUsage,
+                                                        unsigned rootImgFlags, const RDNA4Fmt *viewFmt, VkImageView *outView);
 GARNET_INTERNAL_EXTERN NSUInteger rdna4_alup(NSUInteger v, NSUInteger a);
 GARNET_INTERNAL_EXTERN BOOL rdna4_heap_reserve_capacity(uint64_t size, uint64_t limit);
 GARNET_INTERNAL_EXTERN VkSampler rdna4_make_sampler(const RDNA4SampCfg *c, BOOL comparison,

@@ -1382,6 +1382,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(IOSurfaceRef s, void *base, size_t ialloc
     // PixelFormatView surfaces whose format has no mutable view list (flags=0).
     const BOOL wantStorage = (reqUse & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     if (wantStorage && fmtListCnt == 2) return NO;
+    if (wantStorage && !(offs & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return NO;
     if ((mtlUsage & MTLTextureUsagePixelFormatView) && fmtListCnt == 0) return NO;
 
     const VkFormat vkFmtList[2] = { (VkFormat)fmtListU32[0], (VkFormat)fmtListU32[1] };
