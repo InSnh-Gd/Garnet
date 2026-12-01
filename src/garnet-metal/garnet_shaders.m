@@ -1721,7 +1721,9 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
     work.profile = rdna4_v4_device_profile();
     work.opts.struct_size = (uint32_t)sizeof work.opts;
     work.opts.version = RDNA4X_V4_ABI_VERSION;
-    work.opts.flags = RDNA4X_V4_OPT_STANDALONE_STAGE;
+    work.opts.flags = (!role || strcmp(role, "kernel") != 0) ? RDNA4X_V4_OPT_STANDALONE_STAGE : 0u;
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    if (wideEnv && strcmp(wideEnv, "1") == 0) work.opts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
     work.opts.raster_samples = rasterSamples;
     work.rc = -1;
 
@@ -1742,6 +1744,183 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
     RDNA4LOG_ERR("inproc v4 FAIL %s '%s' %s: code %d: %s", role, name.UTF8String, sha.UTF8String, work.rc, reason.UTF8String);
     rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED, reason);
     return NO;
+}
+
+typedef struct {
+    const rdna4x_v4_xlib *xlib;
+    const uint8_t *vAir; size_t vAirLen;
+    const char *vName;
+    const uint8_t *fAir; size_t fAirLen;
+    const char *fName;
+    rdna4x_v4_device_profile_t profile;
+    rdna4x_v4_compile_options_t opts;
+    uint8_t *vSpv; size_t vSpvLen;
+    uint8_t *fSpv; size_t fSpvLen;
+    uint8_t *meta; size_t metaLen;
+    int rc;
+    char err[512];
+} rdna4x_v4_render_work_t;
+
+static void *rdna4x_v4_render_worker(void *opaque) {
+    rdna4x_v4_render_work_t *w = (rdna4x_v4_render_work_t *)opaque;
+    w->rc = w->xlib->translate_render(
+        w->vAir, w->vAirLen,
+        w->vName ? (const uint8_t *)w->vName : NULL, w->vName ? strlen(w->vName) : 0u,
+        w->fAir, w->fAirLen,
+        w->fName ? (const uint8_t *)w->fName : NULL, w->fName ? strlen(w->fName) : 0u,
+        &w->profile, &w->opts,
+        &w->vSpv, &w->vSpvLen,
+        w->fAir ? &w->fSpv : NULL, w->fAir ? &w->fSpvLen : NULL,
+        &w->meta, &w->metaLen,
+        w->err, sizeof w->err);
+    return NULL;
+}
+
+GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
+    MTLRenderPipelineDescriptor *d, NSData **outVSpv, NSData **outFSpv, NSData **outMetaData, NSError **err)
+{
+    if (outVSpv) *outVSpv = nil;
+    if (outFSpv) *outFSpv = nil;
+    if (outMetaData) *outMetaData = nil;
+    if (!d || !d.vertexFunction) {
+        if (err) *err = rdna4_err(40, @"ABI v4 render pipeline has no vertexFunction");
+        return NO;
+    }
+    if (!rdna4_radv_open(err)) return NO;
+    const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(err);
+    if (!xlib) return NO;
+    SEL sel = NSSelectorFromString(@"bitcodeData");
+    id vfn = d.vertexFunction, ffn = d.fragmentFunction;
+    NSData *vbc = [vfn respondsToSelector:sel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, sel) : nil;
+    NSData *fbc = (ffn && [ffn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, sel) : nil;
+    if (!vbc.length) {
+        if (err) *err = rdna4_err(40, @"ABI v4 vertex function has no bitcodeData");
+        return NO;
+    }
+    if (ffn && !fbc.length) {
+        if (err) *err = rdna4_err(40, @"ABI v4 fragment function has no bitcodeData");
+        return NO;
+    }
+    NSString *vname = [vfn respondsToSelector:@selector(name)] ? [vfn name] : nil;
+    NSString *fname = (ffn && [ffn respondsToSelector:@selector(name)]) ? [ffn name] : nil;
+
+    rdna4x_v4_compile_options_t opts;
+    memset(&opts, 0, sizeof opts);
+    opts.struct_size = (uint32_t)sizeof opts;
+    opts.version = RDNA4X_V4_ABI_VERSION;
+    const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
+    if (wideEnv && strcmp(wideEnv, "1") == 0) opts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    opts.raster_samples = d.rasterSampleCount ? (uint32_t)d.rasterSampleCount : 1u;
+    uint32_t maxColor = 0u;
+    for (uint32_t i = 0; i < 8u; i++) {
+        MTLPixelFormat pf = d.colorAttachments[i].pixelFormat;
+        opts.color_formats[i] = (uint32_t)pf;
+        if (pf != MTLPixelFormatInvalid) maxColor = i + 1u;
+    }
+    opts.color_format_count = maxColor;
+    opts.depth_format = (uint32_t)d.depthAttachmentPixelFormat;
+    opts.stencil_format = (uint32_t)d.stencilAttachmentPixelFormat;
+
+    NSString *vsha = rdna4_sha256hex(vbc);
+    NSString *fsha = fbc ? rdna4_sha256hex(fbc) : @"";
+    char rsha[65];
+    if (rdna4x_v4_render_cache_sha(rsha, vsha.UTF8String, fsha.UTF8String,
+                                   opts.color_formats, opts.color_format_count,
+                                   opts.depth_format, opts.stencil_format,
+                                   opts.raster_samples) != 0) {
+        if (err) *err = rdna4_err(42, @"failed to compute ABI v4 render cache key");
+        return NO;
+    }
+    NSString *rshaNS = [NSString stringWithUTF8String:rsha];
+    NSString *dir = rdna4x_v4_user_dir();
+    if (dir) {
+        NSString *vp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".v.spv"]];
+        NSString *fp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".f.spv"]];
+        NSString *mp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".meta.json"]];
+        NSData *cv = [NSData dataWithContentsOfFile:vp];
+        NSData *cm = [NSData dataWithContentsOfFile:mp];
+        NSData *cf = ffn ? [NSData dataWithContentsOfFile:fp] : nil;
+        if (cv.length >= 20 && !(cv.length & 3) && cm.length > 0 &&
+            (!ffn || (cf.length >= 20 && !(cf.length & 3)))) {
+            if (outVSpv) *outVSpv = cv;
+            if (outFSpv) *outFSpv = cf;
+            if (outMetaData) *outMetaData = cm;
+            RDNA4LOG("v4 render cache hit %s (%lu/%lu B)", rsha, (unsigned long)cv.length, (unsigned long)cf.length);
+            return YES;
+        }
+    }
+
+    static NSMutableDictionary<NSString *, NSArray<NSData *> *> *v4RenderMem = nil;
+    pthread_mutex_lock(&RDNA4XL.mu);
+    NSArray<NSData *> *memHit = v4RenderMem[rshaNS];
+    pthread_mutex_unlock(&RDNA4XL.mu);
+    if (memHit && memHit.count >= 2) {
+        if (outVSpv) *outVSpv = memHit[0];
+        if (outMetaData) *outMetaData = memHit[1];
+        if (outFSpv) *outFSpv = memHit.count > 2 ? memHit[2] : nil;
+        return YES;
+    }
+
+    rdna4x_v4_render_work_t work;
+    memset(&work, 0, sizeof work);
+    work.xlib = xlib;
+    work.vAir = (const uint8_t *)vbc.bytes; work.vAirLen = vbc.length;
+    work.vName = vname.length ? vname.UTF8String : NULL;
+    work.fAir = fbc ? (const uint8_t *)fbc.bytes : NULL; work.fAirLen = fbc ? fbc.length : 0u;
+    work.fName = fname.length ? fname.UTF8String : NULL;
+    work.profile = rdna4_v4_device_profile();
+    work.opts = opts;
+    work.rc = -1;
+
+    const uint64_t t0 = rdna4_now();
+    const int spawnRc = rdna4x_run_on_worker_stack(rdna4x_v4_render_worker, &work);
+    const double ms = (double)(rdna4_now() - t0) / 1e6;
+    if (spawnRc != 0) {
+        if (err) *err = rdna4_err(42, @"failed to spawn ABI v4 render worker thread");
+        return NO;
+    }
+    if (work.rc != 0 || !work.vSpv || work.vSpvLen < 20 || (work.vSpvLen & 3) || !work.meta || !work.metaLen ||
+        (ffn && (!work.fSpv || work.fSpvLen < 20 || (work.fSpvLen & 3)))) {
+        NSString *why = [NSString stringWithUTF8String:work.err[0] ? work.err : "ABI v4 render translation failed"];
+        if (work.vSpv) xlib->freep(work.vSpv, work.vSpvLen);
+        if (work.fSpv) xlib->freep(work.fSpv, work.fSpvLen);
+        if (work.meta) xlib->freep(work.meta, work.metaLen);
+        RDNA4LOG_ERR("inproc v4 render FAIL '%s'/'%s' %s: code %d: %s",
+                     vname.UTF8String ?: "?", fname.UTF8String ?: "(none)", rsha, work.rc, why.UTF8String);
+        if (err) *err = rdna4_err(42, why);
+        return NO;
+    }
+    NSData *vData = [NSData dataWithBytes:work.vSpv length:work.vSpvLen];
+    NSData *fData = (work.fSpv && work.fSpvLen) ? [NSData dataWithBytes:work.fSpv length:work.fSpvLen] : nil;
+    NSData *mData = [NSData dataWithBytes:work.meta length:work.metaLen];
+    xlib->freep(work.vSpv, work.vSpvLen);
+    if (work.fSpv) xlib->freep(work.fSpv, work.fSpvLen);
+    xlib->freep(work.meta, work.metaLen);
+
+    if (dir) {
+        char pbuf[RDNA4X_PATH_MAX];
+        const char *ds = dir.fileSystemRepresentation;
+        if (snprintf(pbuf, sizeof pbuf, "%s/%s.meta.json", ds, rsha) < (int)sizeof pbuf)
+            (void)rdna4x_write_atomic(pbuf, mData.bytes, mData.length);
+        if (fData && snprintf(pbuf, sizeof pbuf, "%s/%s.f.spv", ds, rsha) < (int)sizeof pbuf)
+            (void)rdna4x_write_atomic(pbuf, fData.bytes, fData.length);
+        if (snprintf(pbuf, sizeof pbuf, "%s/%s.v.spv", ds, rsha) < (int)sizeof pbuf)
+            (void)rdna4x_write_atomic(pbuf, vData.bytes, vData.length);
+    } else {
+        pthread_mutex_lock(&RDNA4XL.mu);
+        if (!v4RenderMem) v4RenderMem = [NSMutableDictionary dictionary];
+        if (v4RenderMem.count < 256u) {
+            v4RenderMem[rshaNS] = fData ? @[ vData, mData, fData ] : @[ vData, mData ];
+        }
+        pthread_mutex_unlock(&RDNA4XL.mu);
+    }
+    RDNA4LOG("inproc v4 render OK '%s'/'%s' %s: translated in %.0f ms (%lu/%lu B)",
+             vname.UTF8String ?: "?", fname.UTF8String ?: "(none)", rsha, ms,
+             (unsigned long)vData.length, (unsigned long)fData.length);
+    if (outVSpv) *outVSpv = vData;
+    if (outFSpv) *outFSpv = fData;
+    if (outMetaData) *outMetaData = mData;
+    return YES;
 }
 
 // Both render stages share the app deadline. After timeouts, jobs still run off

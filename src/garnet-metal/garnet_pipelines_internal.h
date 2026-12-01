@@ -53,6 +53,10 @@
     VkPipelineLayout _gplVsPl, _gplFsPl;
     VkPipeline _gplFsLib, _gplFoLib;
     NSMutableDictionary *_gplVsLibs;
+    BOOL _isV4;
+    rdna4x_v4_bind_plan_t _v4Plan;
+    VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d noFallback:(BOOL)nofb error:(NSError **)err;
@@ -99,6 +103,9 @@
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage;
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor stage:(MTLRenderStages)stage;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor stage:(MTLRenderStages)stage;
+- (BOOL)rdna4IsV4;
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
+- (const uint32_t *)rdna4V4ConstexprIndices;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -143,6 +150,10 @@
     uint32_t _traceCallableCount;
     NSData *_traceGroupHandles;
     NSMutableDictionary<NSData *, NSArray *> *_traceSBTCache;
+    BOOL _isV4;
+    rdna4x_v4_bind_plan_t _v4Plan;
+    VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -182,6 +193,10 @@
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function;
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor;
+- (BOOL)rdna4IsV4;
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
+- (const uint32_t *)rdna4V4ConstexprIndices;
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount;
 @end
 
 typedef struct {
@@ -261,6 +276,15 @@ typedef struct {
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError **err, NSString **fname, NSDictionary **meta);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_samples(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSDictionary **meta);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *code, size_t bytes, const char *role, NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(
+    const rdna4x_v4_bind_plan_t *plan, VkDescriptorSetLayout *outSet0Dsl, VkPipelineLayout *outPl,
+    VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_v4_fill_stage_inputs(
+    const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out);
+GARNET_INTERNAL_EXTERN BOOL rdna4_v4_bind_set0(
+    RDNA4CommandBuffer *cb, id dev, VkCommandBuffer cmd, VkPipelineBindPoint bp,
+    VkPipelineLayout layout, VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan,
+    const RDNA4StageState *vSt, const RDNA4StageState *fSt, const RDNA4StageState *cSt);
 GARNET_INTERNAL_EXTERN NSArray *rdna4_icb_compute_reg_for_device(id dev);
 GARNET_INTERNAL_EXTERN id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta, NSString *fname, NSError **err);
 GARNET_INTERNAL_EXTERN VkSampler rdna4_sampler_object_handle(id object, BOOL comparison,

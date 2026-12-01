@@ -31,15 +31,19 @@
 #define RDNA4X_V4_MAX_SPV              (64u * 1024u * 1024u)
 #define RDNA4X_V4_MAX_META             (8u * 1024u * 1024u)
 
-/* Set-1 global bindless descriptor heap layout (matches metal2vulkan v0.2.0). */
+/* Set-1 global bindless descriptor heap layout (matches metal2vulkan v0.2.0 docs/RESOURCE-ID.md). */
 #define RDNA4X_V4_HEAP_SET                         1u
 #define RDNA4X_V4_HEAP_BINDING_SAMPLED_IMAGES      0u
 #define RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES      1u
-#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_NORM       2u
-#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_PIXEL      3u
-#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_CMP        4u
+#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN      2u
+#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_COMPARE    3u
+#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_INTEGER    4u
 #define RDNA4X_V4_HEAP_BINDING_UNIFORM_TEXEL_BUFS  5u
 #define RDNA4X_V4_HEAP_BINDING_STORAGE_TEXEL_BUFS  6u
+#define RDNA4X_V4_HEAP_BINDING_COUNT               7u
+/* Legacy aliases */
+#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_NORM       RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN
+#define RDNA4X_V4_HEAP_BINDING_SAMPLERS_CMP        RDNA4X_V4_HEAP_BINDING_SAMPLERS_COMPARE
 
 /* Stage constants matching crates/garnetxlate/garnetxlate.h. */
 #define RDNA4X_V4_STAGE_VERTEX   0u
@@ -83,6 +87,7 @@
 
 #define RDNA4X_V4_OPT_OPENCL_MODE       (1u << 0)
 #define RDNA4X_V4_OPT_STANDALONE_STAGE  (1u << 1)
+#define RDNA4X_V4_OPT_WIDE_BUFFERS      (1u << 2)
 
 /* Exact C ABI mirror of crates/garnetxlate/garnetxlate.h (verified by check-dep-abi.py). */
 typedef struct {
@@ -264,9 +269,9 @@ static inline uint64_t rdna4x_v4_encode_resource_id(uint32_t heapIndex, uint32_t
     return (((uint64_t)descriptorWord) << 32) | (uint64_t)heapIndex;
 }
 
-/* SlotGuestBase = gpuAddress - 2^31 (matches upstream IdentityDomains SLOT_ADDRESS_BIAS). */
+/* SlotGuestBase = (gpuAddress - 2^31) mod 2^64 (matches docs/API.md IdentityDomains SLOT_ADDRESS_BIAS). */
 static inline int rdna4x_v4_slot_guest_base(uint64_t gpuAddress, uint64_t *outBase) {
-    if (!outBase || gpuAddress < RDNA4X_V4_SLOT_GUEST_BIAS) return 0;
+    if (!outBase || gpuAddress == 0ull) return 0;
     *outBase = gpuAddress - RDNA4X_V4_SLOT_GUEST_BIAS;
     return 1;
 }
@@ -451,6 +456,38 @@ static inline int rdna4x_v4_translate_stage_to_cache(
     xlib->freep(spv, spvLen);
     xlib->freep(meta, metaLen);
     return rc;
+}
+
+/* Render-pair cache key: SHA-256 over domain + vertex/fragment SHAs + attachment formats + samples. */
+static inline void rdna4x_v4_render_cache_sha(
+    char outSha[65],
+    const char *vsha, const char *fsha,
+    const uint32_t colorFormats[8], uint32_t colorCount,
+    uint32_t depthFormat, uint32_t stencilFormat, uint32_t rasterSamples)
+{
+    static const char hex[] = "0123456789abcdef";
+    rdna4dl_sha256_ctx ctx;
+    rdna4dl_sha256_init(&ctx);
+    const char tag[] = "rdna4x-v4-render-pair\0";
+    rdna4dl_sha256_update(&ctx, tag, sizeof tag);
+    const char *vs = vsha ? vsha : "";
+    const char *fs = fsha ? fsha : "";
+    rdna4dl_sha256_update(&ctx, vs, strlen(vs) + 1u);
+    rdna4dl_sha256_update(&ctx, fs, strlen(fs) + 1u);
+    uint32_t hdr[12];
+    hdr[0] = colorCount;
+    for (uint32_t i = 0; i < 8u; i++) hdr[1u + i] = (colorFormats && i < colorCount) ? colorFormats[i] : 0u;
+    hdr[9] = depthFormat;
+    hdr[10] = stencilFormat;
+    hdr[11] = rasterSamples;
+    rdna4dl_sha256_update(&ctx, hdr, sizeof hdr);
+    uint8_t digest[32];
+    rdna4dl_sha256_final(&ctx, digest);
+    for (size_t i = 0; i < 32u; i++) {
+        outSha[2u * i] = hex[digest[i] >> 4];
+        outSha[2u * i + 1u] = hex[digest[i] & 0x0Fu];
+    }
+    outSha[64] = 0;
 }
 
 #endif /* GARNET_XLATE_V4_H */

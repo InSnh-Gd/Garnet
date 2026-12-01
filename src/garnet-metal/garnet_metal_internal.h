@@ -76,6 +76,7 @@
 #include "garnet_gate.h"
 #include "garnet_crc.h"
 #include "garnet_xlate_v4.h"
+#include "garnet_xlate_v4_bind.h"
 #include "garnet_cblog.h"
 #include "garnet_t1.h"
 #include "garnet_impcache.h"
@@ -927,7 +928,7 @@ typedef struct {
     const RDNA4ArgumentTables *argTables;
     VkFormat dsVk;
     uint32_t sampleCount, maxAmp, drawBits, fetchMax;
-    uint8_t hasFrag, hasDS, hasDepth, fetch, isFallback, isTess, isMesh, hasAddrReg, useGpl;
+    uint8_t hasFrag, hasDS, hasDepth, fetch, isFallback, isTess, isMesh, hasAddrReg, useGpl, isV4;
     uint8_t pushStage[2];
     uint8_t hasEmbeddedTex[2];
 } RDNA4RenderPSOFast;
@@ -963,6 +964,8 @@ typedef struct {
     os_unfair_lock _fbLock;
     RDNA4TexFBCacheEnt _fbCache[4];
     uint8_t _fbCacheN;
+    uint32_t _v4HeapIdx;
+    uint64_t _v4ResId;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
@@ -1044,6 +1047,10 @@ typedef struct {
 - (void)rdna4AbortHeapConstruction;
 - (void)rdna4DestroyRetiredBacking;
 - (VkFramebuffer)rdna4CachedFramebufferForRP:(VkRenderPass)rp view:(VkImageView)view width:(uint32_t)w height:(uint32_t)h;
+- (MTLTextureSwizzleChannels)rdna4Swizzle;
+- (uint32_t)rdna4V4HeapIdx;
+- (uint64_t)rdna4V4ResId;
+- (void)rdna4SetV4HeapIdx:(uint32_t)idx resId:(uint64_t)resId;
 @end
 
 @interface RDNA4SamplerStorage : NSObject {
@@ -1053,6 +1060,8 @@ typedef struct {
     NSUInteger references, argumentReferences;
     uint32_t handles;
     BOOL argumentReserved;
+    uint32_t v4HeapIdx;
+    uint64_t v4ResId;
 }
 @end
 
@@ -1937,6 +1946,18 @@ GARNET_INTERNAL_EXTERN const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err
 GARNET_INTERNAL_EXTERN NSString *rdna4x_v4_user_dir(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_memcache_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_render_pair(MTLRenderPipelineDescriptor *d, NSData **outVSpv, NSData **outFSpv, NSData **outMetaData, NSError **err);
+GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_zero_address(id dev, NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4_v4_bindless_ensure(NSError **err);
+GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);
+GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t);
+GARNET_INTERNAL_EXTERN void rdna4_v4_texture_release(RDNA4Texture *t);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st);
+GARNET_INTERNAL_EXTERN void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st);
+GARNET_INTERNAL_EXTERN BOOL rdna4_v4_register_constexpr_sampler(const rdna4x_v4_constexpr_sampler_t *cs, VkSampler *outSamp, uint32_t *outIdx, NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
 GARNET_INTERNAL_EXTERN NSString *rdna4x_user_dir(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_memcache_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal);

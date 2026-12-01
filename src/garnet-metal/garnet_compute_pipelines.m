@@ -175,6 +175,119 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
     return self;
 }
+- (instancetype)rdna4InitV4WithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
+    (void)dev; (void)fn;
+    NSError *jErr = nil;
+    NSData *metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jErr];
+    if (!metaJson.length) {
+        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': failed to serialize meta: %@", fname, jErr.localizedDescription ?: @"unknown"]);
+        return nil;
+    }
+    char perr[256] = "";
+    if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
+        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
+        return nil;
+    }
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp) {
+        if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"v4 compute '%@': bind_plan lacks kernel stage", fname]);
+        return nil;
+    }
+    if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, err)) {
+        return nil;
+    }
+    _sm = rdna4_spv_module(spv.bytes, spv.length, "kernel-v4", err);
+    if (!_sm) return nil;
+    _spv = spv;
+    _isV4 = YES;
+    _mode = 1;
+    _local[0] = 1u; _local[1] = 1u; _local[2] = 1u;
+    _pcOff = _v4Plan.push_range_offset;
+    _pcSize = _v4Plan.push_range_size;
+    strlcpy(_ep, sp->entry[0] ? sp->entry : "main", sizeof _ep);
+    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u",
+             (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
+             _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec);
+    return self;
+}
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp || !l) return VK_NULL_HANDLE;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
+        RDNA4LOG("v4 compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    uint64_t key = (uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40) | ((uint64_t)(multiRegion ? 1u : 0u) << 62);
+    NSMutableArray *ka = nil;
+    for (uint32_t i = 0; i < sp->nspec; i++) {
+        if (sp->spec[i].kind == RDNA4X_V4_SPEC_TG_LENGTH) {
+            if (!ka) { ka = [NSMutableArray arrayWithObject:@(key)]; }
+            const uint32_t idx = sp->spec[i].index;
+            const uint32_t val = (tgLens && idx < tgCount) ? tgLens[idx] : sp->spec[i].default_val;
+            [ka addObject:@(val)];
+        }
+    }
+    id<NSCopying> k = ka ? (id<NSCopying>)[ka copy] : (id<NSCopying>)@(key);
+    uint64_t compileNs = 0; BOOL compiledOk = NO;
+    [_lock lock];
+    NSValue *v = _variants[k];
+    if (!v) {
+        rdna4x_v4_spec_ctx_t sctx;
+        memset(&sctx, 0, sizeof sctx);
+        sctx.local_xyz[0] = l[0]; sctx.local_xyz[1] = l[1]; sctx.local_xyz[2] = l[2];
+        sctx.multi_region = multiRegion ? 1 : 0;
+        sctx.tg_lengths = tgLens;
+        sctx.tg_length_count = tgCount;
+        VkSpecializationMapEntry entries[RDNA4X_V4_MAX_SPEC];
+        uint32_t vals[RDNA4X_V4_MAX_SPEC];
+        VkSpecializationInfo si;
+        if (rdna4x_v4_build_vk_spec(sp, &sctx, entries, vals, &si) != 0) {
+            [_lock unlock];
+            return VK_NULL_HANDLE;
+        }
+        const uint32_t reqSg = sp->required_subgroup_size;
+        const BOOL useSg = (reqSg != 0u && RDNA4R.minSubgroupSize != 0u &&
+                            reqSg >= RDNA4R.minSubgroupSize && reqSg <= RDNA4R.maxSubgroupSize);
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = reqSg,
+        };
+        VkComputePipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .layout = _pl,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = useSg ? &sgCi : NULL,
+                .flags = 0u,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = _sm,
+                .pName = _ep,
+                .pSpecializationInfo = si.mapEntryCount ? &si : NULL,
+            },
+        };
+        VkPipelineCache pc = RDNA4R.pc;
+#ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
+        pc = rdna4_ba_vkcache();
+#endif
+        VkPipeline p = VK_NULL_HANDLE;
+        uint64_t t_ = rdna4_now();
+        VkResult r = rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, _spv.length, &p);
+        compileNs = rdna4_now() - t_;
+        rdna4t_add(&T1.cmp, compileNs);
+        atomic_fetch_add(&rdna4_pipes_new, 1);
+        if (r != VK_SUCCESS) {
+            RDNA4LOG_ERR("v4 vkCreateComputePipelines(local %u,%u,%u) = %d", l[0], l[1], l[2], (int)r);
+        } else {
+            compiledOk = YES;
+            v = [NSValue valueWithPointer:(void *)p];
+            _variants[k] = v;
+        }
+    }
+    [_lock unlock];
+    if (compiledOk) rdna4_pc_maybe_save_after_compile(compileNs, "compute-v4-compile");
+    return v ? (VkPipeline)v.pointerValue : VK_NULL_HANDLE;
+}
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
     self = [super init]; if (!self) return nil;
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
@@ -182,6 +295,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!fname) fname = @"?";
     NSError *e = nil;
     if (!rdna4_radv_open(err)) return nil;
+    if (rdna4x_v4_active() && [meta[@"abi_version"] unsignedIntValue] == RDNA4X_V4_ABI_VERSION) {
+        return [self rdna4InitV4WithDevice:dev function:fn spv:spv meta:meta fname:fname error:err];
+    }
     const uint64_t deadline = rdna4_is_ws()
         ? (rdna4_now() + (uint64_t)RDNA4G_SYNC_WAIT_WS_MS * 1000000ull)
         : UINT64_MAX;
@@ -651,6 +767,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return [self pipelineForLocal:l indirect:indirect threadgroupElems:elems elemCount:_wgSpec.count];
 }
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount {
+    if (_isV4) return [self rdna4V4PipelineForLocal:l multiRegion:NO tgLengths:elems tgCount:elemCount];
     rdna4dc_caps caps = rdna4_device_caps();
     if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
         RDNA4LOG("compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]); return VK_NULL_HANDLE;
@@ -906,6 +1023,13 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (void)dealloc {
     [self rdna4DestroyICBGPUState];
     if (RDNA4R.ok) {
+        if (_isV4) {
+            for (uint32_t i = 0; i < _v4Plan.nconstexpr && i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; i++) {
+                rdna4_v4_release_constexpr_sampler(_v4ConstexprIdx[i], _v4ConstexprSamps[i]);
+                _v4ConstexprIdx[i] = 0u;
+                _v4ConstexprSamps[i] = VK_NULL_HANDLE;
+            }
+        }
         if (_tracePipeline) vkDestroyPipeline(RDNA4R.dev, _tracePipeline, NULL);
         if (_traceLayout) vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL);
         for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
@@ -946,6 +1070,9 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (BOOL)pushDesc { return _pushDesc; }
 - (const rdna4_argument_scan_reflection_plan *)scanPlan { return &_scan; }
 - (BOOL)rdna4HasAddressRegistry { return _hasAddressRegistry; }
+- (BOOL)rdna4IsV4 { return _isV4; }
+- (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
+- (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
 - (const uint32_t *)nominalLocal { return _local; } - (int)mode { return _mode; } - (uint32_t)pcOffset { return _pcOff; } - (uint32_t)pcSize { return _pcSize; }
 - (id)reflection { return _reflection; }
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection { _reflection = reflection; }

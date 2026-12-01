@@ -92,7 +92,9 @@ static void test_resource_and_arena_math(void) {
     assert(rdna4x_v4_encode_resource_id(42u, 0x12345678u) == UINT64_C(0x123456780000002A));
 
     uint64_t base = 0;
-    assert(rdna4x_v4_slot_guest_base(RDNA4X_V4_SLOT_GUEST_BIAS - 1ull, &base) == 0);
+    assert(rdna4x_v4_slot_guest_base(0ull, &base) == 0);
+    assert(rdna4x_v4_slot_guest_base(UINT64_C(0x400000), &base) == 1);
+    assert(base == (UINT64_C(0x400000) - RDNA4X_V4_SLOT_GUEST_BIAS));
     assert(rdna4x_v4_slot_guest_base(UINT64_C(0x100000000), &base) == 1);
     assert(base == UINT64_C(0x80000000));
 

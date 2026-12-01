@@ -46,7 +46,9 @@ NOARG_TESTS := \
   test-vertex-divisor \
   test-vulkan-mc-audit \
   test-workgroup-spec \
-  test-xlate-v4
+  test-xlate-v4 \
+  test-xlate-v4-bind \
+  test-xlate-v4-vulkan
 
 SRCDIR_TESTS := \
   test-fencewait \

@@ -306,6 +306,150 @@ RDNA4_ENCODER_SHARED
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 
+- (void)rdna4DispatchV4:(MTLSize)grid tpt:(MTLSize)tpt exactThreads:(BOOL)exact indirect:(RDNA4Buffer *)indirect offset:(NSUInteger)offset {
+    const rdna4x_v4_bind_plan_t *plan = [_pso rdna4V4Plan];
+    const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
+    if (!plan || !sp) { [_cb rdna4Fail:@"v4 compute dispatch: missing bind_plan"]; return; }
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, tpt.width, tpt.height, tpt.depth)) {
+        [_cb rdna4Fail:[NSString stringWithFormat:@"v4 threadsPerThreadgroup %lux%lux%lu exceeds RADV limits",
+                        (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth]];
+        return;
+    }
+    const uint32_t nom[3] = { (uint32_t)tpt.width, (uint32_t)tpt.height, (uint32_t)tpt.depth };
+    const uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
+    if (!indirect && (!g[0] || !g[1] || !g[2])) return;
+    id dev = [_cb device];
+    if ([_cb rdna4CurrentSegmentIsCompute] && (_st.texMaskLo || _st.texMaskHi || _argumentResources.count)) {
+        [_cb rdna4EnsureGfxSegment];
+        if ([_cb rdna4Error]) return;
+        _compSegSerial = [_cb rdna4SegmentSerial];
+        _pendingSerialBarrier = NO;
+        [self rdna4ResetComputeCache];
+    }
+    VkCommandBuffer cmd = [_cb vk];
+    const BOOL compSeg = [_cb rdna4CurrentSegmentIsCompute];
+    for (uint32_t i = 0; i < 128u; i++) {
+        const BOOL bound = (i < 64u) ? ((_st.texMaskLo >> i) & 1ull) != 0 : ((_st.texMaskHi >> (i - 64u)) & 1ull) != 0;
+        if (!bound || !_st.tex[i]) continue;
+        RDNA4Texture *t = _st.tex[i];
+        rdna4_ios_usek(_cb, t, YES, ([t usage] & MTLTextureUsageShaderWrite) != 0, RDNA4DF_W_COMPUTE);
+        if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    for (id res in _argumentResources) {
+        if ([res isKindOfClass:[RDNA4Texture class]]) {
+            RDNA4Texture *t = (RDNA4Texture *)res;
+            rdna4_ios_usek(_cb, t, YES, [_argumentWritable containsObject:t], RDNA4DF_W_COMPUTE);
+            if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+            else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        }
+    }
+    NSError *e = nil;
+    const uint64_t zeroAddr = rdna4_v4_zero_address(dev, &e);
+    if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return; }
+    rdna4x_v4_stage_inputs_t sin;
+    rdna4_v4_fill_stage_inputs(&_st, [_pso rdna4V4ConstexprIndices], zeroAddr, &sin);
+    if (plan->private_arena_slot_bytes > 0u) {
+        uint64_t totalInv = (uint64_t)nom[0] * (uint64_t)nom[1] * (uint64_t)nom[2];
+        if (!indirect) {
+            const uint64_t gx = exact ? ((uint64_t)g[0] + nom[0] - 1ull) / nom[0] : (uint64_t)g[0];
+            const uint64_t gy = exact ? ((uint64_t)g[1] + nom[1] - 1ull) / nom[1] : (uint64_t)g[1];
+            const uint64_t gz = exact ? ((uint64_t)g[2] + nom[2] - 1ull) / nom[2] : (uint64_t)g[2];
+            totalInv *= gx * gy * gz;
+        } else {
+            totalInv *= 1024ull;
+        }
+        uint64_t arenaBytes = 0ull;
+        if (!rdna4x_v4_private_arena_bytes(plan->private_arena_slot_bytes, totalInv, &arenaBytes) || !arenaBytes) {
+            [_cb rdna4Fail:@"v4 PrivateArena size overflow"]; return;
+        }
+        RDNA4Buffer *arena = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)arenaBytes options:MTLResourceStorageModePrivate error:&e];
+        if (!arena) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 PrivateArena allocation failed"]; return; }
+        [_cb rdna4RetainEncoded:arena];
+        sin.private_arena_addr = [arena gpuAddress];
+    }
+    RDNA4Buffer *argBuf = nil;
+    if (sp->argument_table_size > 0u) {
+        argBuf = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)sp->argument_table_size options:MTLResourceStorageModeShared error:&e];
+        if (!argBuf || ![argBuf contents]) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 ArgumentTable buffer failed"]; return; }
+        [_cb rdna4RetainEncoded:argBuf];
+        sin.arg_table_addr = [argBuf gpuAddress];
+    }
+    const VkPipelineLayout layout = [_pso layout];
+    if (plan->nset0 > 0u) {
+        if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, [_pso dsl], plan, NULL, NULL, &_st))
+            return;
+    }
+    if (plan->uses_bindless_heap) {
+        VkDescriptorSet heapSet = rdna4_v4_bindless_set();
+        if (!heapSet) { [_cb rdna4Fail:@"v4 Set-1 Bindless heap unavailable"]; return; }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1u, 1u, &heapSet, 0u, NULL);
+    }
+    uint32_t tgLens32[RDNA4_ICB_MAX_TG_MEM_INDICES];
+    for (uint32_t ti = 0; ti < RDNA4_ICB_MAX_TG_MEM_INDICES; ++ti)
+        tgLens32[ti] = _tgMemLengths[ti] > UINT32_MAX ? UINT32_MAX : (uint32_t)_tgMemLengths[ti];
+
+    uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
+    const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
+    if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 push constant block exceeds 256 bytes"]; return; }
+
+    if (indirect) {
+        VkPipeline p = [_pso rdna4V4PipelineForLocal:nom multiRegion:NO tgLengths:tgLens32 tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
+        if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant (indirect)"]; return; }
+        const uint32_t z3[3] = { 0u, 0u, 0u };
+        rdna4x_v4_pack_dispatch_region(sin.dispatch_region, z3, nom, z3, 0u);
+        memset(pushBuf, 0, sizeof pushBuf);
+        if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
+                                      argBuf ? (uint8_t *)[argBuf contents] : NULL,
+                                      sp->argument_table_size) != 0) {
+            [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+        if (plan->push_range_size > 0u) {
+            vkCmdPushConstants(cmd, layout, plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT,
+                               plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
+        }
+        rdna4_full_barrier(cmd);
+        _pendingSerialBarrier = NO;
+        vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
+    } else {
+        uint32_t threads[3];
+        for (int d = 0; d < 3; d++) threads[d] = exact ? g[d] : g[d] * nom[d];
+        RDNA4Region reg[8];
+        const int nr = rdna4_plan(threads, nom, reg);
+        if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
+            [self rdna4ICBComputeBarrier];
+        for (int i = 0; i < nr; i++) {
+            VkPipeline p = [_pso rdna4V4PipelineForLocal:reg[i].local multiRegion:(nr > 1) tgLengths:tgLens32 tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
+            if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
+            RDNA4Buffer *regArg = (i == 0) ? argBuf : nil;
+            if (i > 0 && sp->argument_table_size > 0u) {
+                regArg = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)sp->argument_table_size options:MTLResourceStorageModeShared error:&e];
+                if (!regArg || ![regArg contents]) { [_cb rdna4Fail:@"v4 ArgumentTable buffer failed"]; return; }
+                [_cb rdna4RetainEncoded:regArg];
+                sin.arg_table_addr = [regArg gpuAddress];
+            }
+            rdna4x_v4_pack_dispatch_region(sin.dispatch_region, reg[i].gbase, reg[i].local, threads, 0u);
+            memset(pushBuf, 0, sizeof pushBuf);
+            if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
+                                          regArg ? (uint8_t *)[regArg contents] : NULL,
+                                          sp->argument_table_size) != 0) {
+                [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
+            }
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+            if (plan->push_range_size > 0u) {
+                vkCmdPushConstants(cmd, layout, plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT,
+                                   plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
+            }
+            vkCmdDispatch(cmd, reg[i].groups[0], reg[i].groups[1], reg[i].groups[2]);
+        }
+    }
+    _boundPipe = VK_NULL_HANDLE;
+    _boundPCValid = NO;
+    _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
+}
+
 // grid: threads (dispatchThreads) or groups*tpt (dispatchThreadgroups). The Metal call's threadsPerThreadgroup must equal the local size the
 // module was translated with (meta local_size); otherwise the command buffer completes with an NSError instead of dispatching.
 - (void)rdna4Dispatch:(MTLSize)grid tpt:(MTLSize)tpt exactThreads:(BOOL)exact indirect:(RDNA4Buffer *)indirect offset:(NSUInteger)offset {
@@ -338,6 +482,7 @@ RDNA4_ENCODER_SHARED
         }
     }
     if ([_pso noop]) { RDNA4LOGR("COMPUTE FALLBACK: dispatch %lux%lux%lu (tpt %lux%lux%lu) skipped, placeholder pipeline encodes nothing", (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth, (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth); return; }
+    if ([_pso rdna4IsV4]) { [self rdna4DispatchV4:grid tpt:tpt exactThreads:exact indirect:indirect offset:offset]; return; }
     uint32_t nom[3] = { [_pso nominalLocal][0], [_pso nominalLocal][1], [_pso nominalLocal][2] };
     if ([_pso mode] == 1) {
         // #12 R2: a ThreadsDynamic module declares its local size through spec ids 0..2 (checked: every kernel in spvcache), so the

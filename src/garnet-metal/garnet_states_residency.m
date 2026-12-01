@@ -210,6 +210,7 @@ GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler sampler,
 
 @implementation RDNA4SamplerStorage
 - (void)dealloc {
+    if (v4HeapIdx) rdna4_v4_sampler_storage_release(self);
     rdna4_destroy_sampler(normal, self);
     rdna4_destroy_sampler(comparison, self);
     rdna4_destroy_sampler(normalizedNormal, self);
@@ -467,6 +468,10 @@ RDNA4_DNR(RDNA4SamplerState)
 - (BOOL)supportArgumentBuffers { return _argumentBuffers; }
 - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) {
     MTLResourceID identifier = { 0 };
+    if (rdna4x_v4_active()) {
+        identifier._impl = rdna4_v4_sampler_storage_resource_id(_storage);
+        return identifier;
+    }
     if (!_argumentBuffers) {
         RDNA4_ONCE("RDNA4SamplerState.gpuResourceID: sampler created with supportArgumentBuffers=NO; returning 0");
         return identifier;

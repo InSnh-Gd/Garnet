@@ -752,6 +752,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     return YES;
 }
 - (void)dealloc {
+    if (_v4HeapIdx) rdna4_v4_texture_release(self);
     [self rdna4DestroyFBCache];
     const BOOL heapBacked = _hpHeap && _hpBlk;
     RDNA4_HEAP_DEALLOC;
@@ -1389,8 +1390,12 @@ RDNA4_DNR(RDNA4Texture)
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_opts & 0xF); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)((_opts >> 8) & 0x3); }
 // ---- gap census: MTLResource / MTLTexture surface sent by QuartzCore, SkyLight and Metal ----
-// Bridge 1 (Metal 3 Bindless): unify texture uniqueIdentifier & gpuResourceID to the ABI-10 0x5244... token when device-bound.
-RDNA4_RESOURCE_SPI_CUSTOM_UID(_dev ? (rdna4_argument_resource_token_bindless(self, _dev, YES, YES) ?: rdna4_resource_uid(&_uid)) : rdna4_resource_uid(&_uid))
+// Bridge 1 (Metal 3 Bindless): unify texture uniqueIdentifier & gpuResourceID to the ABI-10 0x5244... token when device-bound (or Set-1 Bindless ID under GARNET_XLATE_V4=1).
+RDNA4_RESOURCE_SPI_CUSTOM_UID(_dev ? (rdna4x_v4_active() ? (rdna4_v4_texture_resource_id(self) ?: rdna4_resource_uid(&_uid)) : (rdna4_argument_resource_token_bindless(self, _dev, YES, YES) ?: rdna4_resource_uid(&_uid))) : rdna4_resource_uid(&_uid))
+- (MTLTextureSwizzleChannels)rdna4Swizzle { return _swz; }
+- (uint32_t)rdna4V4HeapIdx { return _v4HeapIdx; }
+- (uint64_t)rdna4V4ResId { return _v4ResId; }
+- (void)rdna4SetV4HeapIdx:(uint32_t)idx resId:(uint64_t)resId { _v4HeapIdx = idx; _v4ResId = resId; }
 - (id)rootResource { return _root ? [_root rootResource] : self; }
 - (BOOL)isShareable { return NO; }
 - (id)newSharedTextureHandle { RDNA4_ONCE("newSharedTextureHandle: shared texture handles are not implemented; nil"); return nil; }

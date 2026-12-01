@@ -2865,4 +2865,428 @@ int garnet_metal_video_device_v2(VkQueueFlagBits direction, struct garnet_video_
     return 1;
 }
 
+// ---- Opt-in ABI v4 runtime (Set-1 Bindless heap + ZeroAddress buffer) ----
+// Completely inert unless GARNET_XLATE_V4=1 outside WindowServer.
+static struct {
+    pthread_mutex_t mu;
+    BOOL heapReady;
+    rdna4x_v4_heap_caps_t caps;
+    VkDescriptorSetLayout heapDsl;
+    VkDescriptorPool heapPool;
+    VkDescriptorSet heapSet;
+    VkSampler defPlain, defCmp, defInt;
+    rdna4x_v4_slot_alloc_t texAlloc;
+    rdna4x_v4_slot_alloc_t smpAlloc;
+    RDNA4Buffer *zeroBuf;
+} RDNA4V4 = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
+    if (!rdna4x_v4_active()) return nil;
+    if (!rdna4_radv_open(err)) return nil;
+    pthread_mutex_lock(&RDNA4V4.mu);
+    if (!RDNA4V4.zeroBuf && dev) {
+        RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:dev length:4096u options:MTLResourceStorageModeShared error:err];
+        if (b) {
+            if ([b contents]) memset([b contents], 0, 4096u);
+            RDNA4V4.zeroBuf = b;
+        }
+    }
+    RDNA4Buffer *out = RDNA4V4.zeroBuf;
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return out;
+}
+
+GARNET_INTERNAL uint64_t rdna4_v4_zero_address(id dev, NSError **err) {
+    RDNA4Buffer *b = rdna4_v4_zero_buffer(dev, err);
+    return b ? [b gpuAddress] : 0ull;
+}
+
+static VkSampler rdna4_v4_make_default_sampler(BOOL cmp) {
+    VkSamplerCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = cmp ? VK_TRUE : VK_FALSE,
+        .compareOp = VK_COMPARE_OP_NEVER,
+        .minLod = 0.0f,
+        .maxLod = 1000.0f,
+        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+    };
+    VkSampler s = VK_NULL_HANDLE;
+    if (vkCreateSampler(RDNA4R.dev, &ci, NULL, &s) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return s;
+}
+
+GARNET_INTERNAL BOOL rdna4_v4_bindless_ensure(NSError **err) {
+    if (!rdna4x_v4_active()) {
+        if (err) *err = rdna4_err(49, @"ABI v4 bindless heap requested when GARNET_XLATE_V4 is disabled");
+        return NO;
+    }
+    if (!rdna4_radv_open(err)) return NO;
+    pthread_mutex_lock(&RDNA4V4.mu);
+    if (RDNA4V4.heapReady) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        return YES;
+    }
+    const VkPhysicalDeviceVulkan12Properties *p12 = &RDNA4R.descriptorLimits;
+    uint32_t maxSampled = p12->maxDescriptorSetUpdateAfterBindSampledImages;
+    if (p12->maxPerStageDescriptorUpdateAfterBindSampledImages &&
+        (!maxSampled || p12->maxPerStageDescriptorUpdateAfterBindSampledImages < maxSampled))
+        maxSampled = p12->maxPerStageDescriptorUpdateAfterBindSampledImages;
+    uint32_t maxStorage = p12->maxDescriptorSetUpdateAfterBindStorageImages;
+    if (p12->maxPerStageDescriptorUpdateAfterBindStorageImages &&
+        (!maxStorage || p12->maxPerStageDescriptorUpdateAfterBindStorageImages < maxStorage))
+        maxStorage = p12->maxPerStageDescriptorUpdateAfterBindStorageImages;
+    uint32_t maxSamplers = p12->maxDescriptorSetUpdateAfterBindSamplers;
+    if (p12->maxPerStageDescriptorUpdateAfterBindSamplers &&
+        (!maxSamplers || p12->maxPerStageDescriptorUpdateAfterBindSamplers < maxSamplers))
+        maxSamplers = p12->maxPerStageDescriptorUpdateAfterBindSamplers;
+    const uint32_t halfSampled = maxSampled ? (maxSampled / 2u) : 65536u;
+    const uint32_t halfStorage = maxStorage ? (maxStorage / 2u) : 65536u;
+    RDNA4V4.caps = rdna4x_v4_clamp_heap_caps(halfSampled, halfStorage, maxSamplers, halfSampled, halfStorage);
+
+    VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_HEAP_BINDING_COUNT];
+    VkDescriptorBindingFlags flags[RDNA4X_V4_HEAP_BINDING_COUNT];
+    rdna4x_v4_heap_layout_bindings(&RDNA4V4.caps, bindings, flags);
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bf = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        .bindingCount = RDNA4X_V4_HEAP_BINDING_COUNT,
+        .pBindingFlags = flags,
+    };
+    VkDescriptorSetLayoutCreateInfo dslCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .pNext = &bf,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+        .bindingCount = RDNA4X_V4_HEAP_BINDING_COUNT,
+        .pBindings = bindings,
+    };
+    VkResult vr = vkCreateDescriptorSetLayout(RDNA4R.dev, &dslCi, NULL, &RDNA4V4.heapDsl);
+    if (vr != VK_SUCCESS) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        if (err) *err = rdna4_err(49, [NSString stringWithFormat:@"v4 bindless vkCreateDescriptorSetLayout = %d", (int)vr]);
+        return NO;
+    }
+    VkDescriptorPoolSize poolSizes[5] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RDNA4V4.caps.sampled_images },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, RDNA4V4.caps.storage_images },
+        { VK_DESCRIPTOR_TYPE_SAMPLER, RDNA4V4.caps.samplers_per_array * 3u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, RDNA4V4.caps.uniform_texel_bufs },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, RDNA4V4.caps.storage_texel_bufs },
+    };
+    VkDescriptorPoolCreateInfo poolCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+        .maxSets = 1u,
+        .poolSizeCount = 5u,
+        .pPoolSizes = poolSizes,
+    };
+    vr = vkCreateDescriptorPool(RDNA4R.dev, &poolCi, NULL, &RDNA4V4.heapPool);
+    if (vr != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(RDNA4R.dev, RDNA4V4.heapDsl, NULL);
+        RDNA4V4.heapDsl = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        if (err) *err = rdna4_err(49, [NSString stringWithFormat:@"v4 bindless vkCreateDescriptorPool = %d", (int)vr]);
+        return NO;
+    }
+    VkDescriptorSetAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = RDNA4V4.heapPool,
+        .descriptorSetCount = 1u,
+        .pSetLayouts = &RDNA4V4.heapDsl,
+    };
+    vr = vkAllocateDescriptorSets(RDNA4R.dev, &allocCi, &RDNA4V4.heapSet);
+    if (vr != VK_SUCCESS) {
+        vkDestroyDescriptorPool(RDNA4R.dev, RDNA4V4.heapPool, NULL);
+        vkDestroyDescriptorSetLayout(RDNA4R.dev, RDNA4V4.heapDsl, NULL);
+        RDNA4V4.heapPool = VK_NULL_HANDLE;
+        RDNA4V4.heapDsl = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        if (err) *err = rdna4_err(49, [NSString stringWithFormat:@"v4 bindless vkAllocateDescriptorSets = %d", (int)vr]);
+        return NO;
+    }
+    RDNA4V4.defPlain = rdna4_v4_make_default_sampler(NO);
+    RDNA4V4.defCmp = rdna4_v4_make_default_sampler(YES);
+    RDNA4V4.defInt = rdna4_v4_make_default_sampler(NO);
+    if (RDNA4V4.defPlain && RDNA4V4.defCmp && RDNA4V4.defInt) {
+        VkDescriptorImageInfo si[3] = {
+            { .sampler = RDNA4V4.defPlain },
+            { .sampler = RDNA4V4.defCmp },
+            { .sampler = RDNA4V4.defInt },
+        };
+        VkWriteDescriptorSet writes[3];
+        const uint32_t sbind[3] = {
+            RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN,
+            RDNA4X_V4_HEAP_BINDING_SAMPLERS_COMPARE,
+            RDNA4X_V4_HEAP_BINDING_SAMPLERS_INTEGER,
+        };
+        for (uint32_t i = 0; i < 3u; i++) {
+            writes[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = RDNA4V4.heapSet,
+                .dstBinding = sbind[i],
+                .dstArrayElement = 0u,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                .pImageInfo = &si[i],
+            };
+        }
+        vkUpdateDescriptorSets(RDNA4R.dev, 3u, writes, 0u, NULL);
+    }
+    const uint32_t texLim = MIN(MIN(RDNA4V4.caps.sampled_images, RDNA4V4.caps.storage_images),
+                                MIN(RDNA4V4.caps.uniform_texel_bufs, RDNA4V4.caps.storage_texel_bufs));
+    rdna4x_v4_slot_alloc_init(&RDNA4V4.texAlloc, texLim);
+    rdna4x_v4_slot_alloc_init(&RDNA4V4.smpAlloc, RDNA4V4.caps.samplers_per_array);
+    RDNA4V4.heapReady = YES;
+    RDNA4LOG("ABI v4 Set-1 Bindless heap ready: tex=%u samplers=%u/array", texLim, RDNA4V4.caps.samplers_per_array);
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return YES;
+}
+
+GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
+    pthread_mutex_lock(&RDNA4V4.mu);
+    VkDescriptorSetLayout dsl = RDNA4V4.heapDsl;
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return dsl;
+}
+
+GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
+    pthread_mutex_lock(&RDNA4V4.mu);
+    VkDescriptorSet set = RDNA4V4.heapSet;
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return set;
+}
+
+GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t) {
+    if (!t || !rdna4x_v4_active()) return 0ull;
+    uint64_t cached = [t rdna4V4ResId];
+    if (cached) return cached;
+    if (!rdna4_v4_bindless_ensure(NULL)) return 0ull;
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
+    uint32_t word = 0u;
+    if (xl && xl->texture_word) {
+        MTLTextureSwizzleChannels swz = [t rdna4Swizzle];
+        (void)xl->texture_word((uint32_t)[t pixelFormat], (uint32_t)swz.red, (uint32_t)swz.green,
+                               (uint32_t)swz.blue, (uint32_t)swz.alpha, &word);
+    }
+    pthread_mutex_lock(&RDNA4V4.mu);
+    cached = [t rdna4V4ResId];
+    if (cached) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        return cached;
+    }
+    uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.texAlloc);
+    if (idx == 0u) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        RDNA4LOG_WARN("ABI v4 Set-1 Bindless texture heap exhausted");
+        return 0ull;
+    }
+    VkWriteDescriptorSet writes[2];
+    VkDescriptorImageInfo imgInfo[2];
+    VkBufferView bv[2];
+    uint32_t nw = 0u;
+    if ([t rdna4IsTexel]) {
+        VkBufferView tv = [t rdna4TexelView];
+        if (tv) {
+            bv[0] = tv;
+            writes[nw++] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = RDNA4V4.heapSet,
+                .dstBinding = RDNA4X_V4_HEAP_BINDING_UNIFORM_TEXEL_BUFS,
+                .dstArrayElement = idx,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                .pTexelBufferView = &bv[0],
+            };
+            if ([t rdna4TexelWritable]) {
+                bv[1] = tv;
+                writes[nw++] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = RDNA4V4.heapSet,
+                    .dstBinding = RDNA4X_V4_HEAP_BINDING_STORAGE_TEXEL_BUFS,
+                    .dstArrayElement = idx,
+                    .descriptorCount = 1u,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                    .pTexelBufferView = &bv[1],
+                };
+            }
+        }
+    } else {
+        VkImageView sv = [t vkView];
+        if (sv) {
+            imgInfo[0] = (VkDescriptorImageInfo){ .imageView = sv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            writes[nw++] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = RDNA4V4.heapSet,
+                .dstBinding = RDNA4X_V4_HEAP_BINDING_SAMPLED_IMAGES,
+                .dstArrayElement = idx,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                .pImageInfo = &imgInfo[0],
+            };
+        }
+        VkImageView stv = ([t usage] & MTLTextureUsageShaderWrite) ? [t rdna4StorageView] : VK_NULL_HANDLE;
+        if (stv) {
+            imgInfo[1] = (VkDescriptorImageInfo){ .imageView = stv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            writes[nw++] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = RDNA4V4.heapSet,
+                .dstBinding = RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES,
+                .dstArrayElement = idx,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                .pImageInfo = &imgInfo[1],
+            };
+        }
+    }
+    if (nw) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);
+    const uint64_t resId = rdna4x_v4_encode_resource_id(idx, word);
+    [t rdna4SetV4HeapIdx:idx resId:resId];
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return resId;
+}
+
+GARNET_INTERNAL void rdna4_v4_texture_release(RDNA4Texture *t) {
+    if (!t) return;
+    const uint32_t idx = [t rdna4V4HeapIdx];
+    if (!idx) return;
+    pthread_mutex_lock(&RDNA4V4.mu);
+    if (RDNA4V4.heapReady) rdna4x_v4_slot_alloc_give(&RDNA4V4.texAlloc, idx);
+    [t rdna4SetV4HeapIdx:0u resId:0ull];
+    pthread_mutex_unlock(&RDNA4V4.mu);
+}
+
+GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st) {
+    if (!st || !rdna4x_v4_active()) return 0ull;
+    if (st->v4ResId) return st->v4ResId;
+    if (!rdna4_v4_bindless_ensure(NULL)) return 0ull;
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
+    uint32_t word = 0u;
+    if (xl && xl->sampler_word) {
+        const RDNA4SampCfg *c = &st->config;
+        (void)xl->sampler_word((uint32_t)c->minF, (uint32_t)c->magF, (uint32_t)c->mipF,
+                               (uint32_t)c->as, (uint32_t)c->at, (uint32_t)c->ar,
+                               (uint32_t)c->border, c->unnorm ? 0u : 1u,
+                               c->lodMin, c->lodMax, c->anisotropy ? c->anisotropy : 1u,
+                               (uint32_t)c->cmp, 0u, &word);
+    }
+    VkSampler plain = VK_NULL_HANDLE, cmp = VK_NULL_HANDLE;
+    @synchronized (st) {
+        if (st->config.unnorm) {
+            if (!st->normalizedNormal) st->normalizedNormal = rdna4_make_sampler(&st->config, NO, YES, st, NULL);
+            plain = st->normalizedNormal;
+        } else {
+            plain = st->normal;
+        }
+        if (!st->comparison) st->comparison = rdna4_make_sampler(&st->config, YES, YES, st, NULL);
+        cmp = st->comparison;
+    }
+    pthread_mutex_lock(&RDNA4V4.mu);
+    if (st->v4ResId) {
+        uint64_t out = st->v4ResId;
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        return out;
+    }
+    uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.smpAlloc);
+    if (idx == 0u) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        RDNA4LOG_WARN("ABI v4 Set-1 Bindless sampler heap exhausted");
+        return 0ull;
+    }
+    VkDescriptorImageInfo si[3] = {
+        { .sampler = plain ?: RDNA4V4.defPlain },
+        { .sampler = cmp ?: RDNA4V4.defCmp },
+        { .sampler = plain ?: RDNA4V4.defInt },
+    };
+    const uint32_t sbind[3] = {
+        RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN,
+        RDNA4X_V4_HEAP_BINDING_SAMPLERS_COMPARE,
+        RDNA4X_V4_HEAP_BINDING_SAMPLERS_INTEGER,
+    };
+    VkWriteDescriptorSet writes[3];
+    for (uint32_t i = 0; i < 3u; i++) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = RDNA4V4.heapSet,
+            .dstBinding = sbind[i],
+            .dstArrayElement = idx,
+            .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+            .pImageInfo = &si[i],
+        };
+    }
+    vkUpdateDescriptorSets(RDNA4R.dev, 3u, writes, 0u, NULL);
+    st->v4HeapIdx = idx;
+    st->v4ResId = rdna4x_v4_encode_resource_id(idx, word);
+    uint64_t out = st->v4ResId;
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    return out;
+}
+
+GARNET_INTERNAL void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st) {
+    if (!st || !st->v4HeapIdx) return;
+    pthread_mutex_lock(&RDNA4V4.mu);
+    if (RDNA4V4.heapReady) rdna4x_v4_slot_alloc_give(&RDNA4V4.smpAlloc, st->v4HeapIdx);
+    st->v4HeapIdx = 0u;
+    st->v4ResId = 0ull;
+    pthread_mutex_unlock(&RDNA4V4.mu);
+}
+
+GARNET_INTERNAL BOOL rdna4_v4_register_constexpr_sampler(
+    const rdna4x_v4_constexpr_sampler_t *cs, VkSampler *outSamp, uint32_t *outIdx, NSError **err) {
+    if (!cs || !outSamp || !outIdx) return NO;
+    *outSamp = VK_NULL_HANDLE;
+    *outIdx = 0u;
+    if (!rdna4_v4_bindless_ensure(err)) return NO;
+    VkSamplerReductionModeCreateInfo red = {0};
+    VkSamplerCreateInfo ci = rdna4x_v4_constexpr_sampler_ci(cs, &red);
+    if (!RDNA4R.samplerAnisotropy) { ci.anisotropyEnable = VK_FALSE; ci.maxAnisotropy = 1.0f; }
+    else if (ci.maxAnisotropy > RDNA4R.lim.maxSamplerAnisotropy) ci.maxAnisotropy = RDNA4R.lim.maxSamplerAnisotropy;
+    VkSampler s = VK_NULL_HANDLE;
+    VkResult vr = vkCreateSampler(RDNA4R.dev, &ci, NULL, &s);
+    if (vr != VK_SUCCESS) {
+        if (err) *err = rdna4_err(72, [NSString stringWithFormat:@"v4 constexpr vkCreateSampler = %d", (int)vr]);
+        return NO;
+    }
+    pthread_mutex_lock(&RDNA4V4.mu);
+    uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.smpAlloc);
+    if (idx == 0u) {
+        pthread_mutex_unlock(&RDNA4V4.mu);
+        vkDestroySampler(RDNA4R.dev, s, NULL);
+        if (err) *err = rdna4_err(72, @"ABI v4 Set-1 Bindless sampler heap exhausted for constexpr sampler");
+        return NO;
+    }
+    const uint32_t dstBind = (cs->set1_binding >= RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN &&
+                              cs->set1_binding <= RDNA4X_V4_HEAP_BINDING_SAMPLERS_INTEGER)
+        ? cs->set1_binding : RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN;
+    VkDescriptorImageInfo si = { .sampler = s };
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = RDNA4V4.heapSet,
+        .dstBinding = dstBind,
+        .dstArrayElement = idx,
+        .descriptorCount = 1u,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+        .pImageInfo = &si,
+    };
+    vkUpdateDescriptorSets(RDNA4R.dev, 1u, &w, 0u, NULL);
+    pthread_mutex_unlock(&RDNA4V4.mu);
+    *outSamp = s;
+    *outIdx = idx;
+    return YES;
+}
+
+GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
+    if (idx) {
+        pthread_mutex_lock(&RDNA4V4.mu);
+        if (RDNA4V4.heapReady) rdna4x_v4_slot_alloc_give(&RDNA4V4.smpAlloc, idx);
+        pthread_mutex_unlock(&RDNA4V4.mu);
+    }
+    if (RDNA4R.ok && samp) vkDestroySampler(RDNA4R.dev, samp, NULL);
+}
+
 #endif // !defined(GARNET_ARGUMENT_LIMIT_SNAPSHOT_ONLY)
