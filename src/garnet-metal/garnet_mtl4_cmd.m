@@ -14,6 +14,42 @@
 #include "garnet_mtl4_counter.h"
 #include "garnet_mtl4_enc.h"
 #include "garnet_arguments_internal.h"
+#include <math.h>
+
+static VkResult rdna4_mtl4_arena_begin(rdna4mtl4_pool * _Nonnull pool, VkDevice _Nonnull device,
+                                       VkCommandBuffer _Nullable * _Nonnull out) {
+    VkResult result = VK_SUCCESS;
+    if (pool->used == pool->count) {
+        if (pool->count == pool->capacity) {
+            size_t capacity = pool->capacity ? pool->capacity * 2 : 4;
+            VkCommandBuffer *arena = capacity <= SIZE_MAX / sizeof(*arena) ?
+                realloc(pool->arena, capacity * sizeof(*arena)) : NULL;
+            if (!arena) result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            else {
+                pool->arena = arena;
+                pool->capacity = capacity;
+            }
+        }
+        if (result == VK_SUCCESS) {
+            const VkCommandBufferAllocateInfo info = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = pool->commands,
+                .commandBufferCount = 1,
+            };
+            result = vkAllocateCommandBuffers(device, &info, &pool->arena[pool->count]);
+            if (result == VK_SUCCESS) ++pool->count;
+        }
+    }
+    if (result == VK_SUCCESS) {
+        const VkCommandBufferBeginInfo info = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        result = vkBeginCommandBuffer(pool->arena[pool->used], &info);
+    }
+    if (result == VK_SUCCESS) *out = pool->arena[pool->used++];
+    return result;
+}
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -23,8 +59,10 @@ API_AVAILABLE(macos(26.0))
 @property (readonly, nullable) NSString *label;
 - (nullable instancetype)initWithDevice:(nonnull id<MTLDevice>)device
                              descriptor:(nullable MTL4CommandAllocatorDescriptor *)descriptor;
-- (VkResult)rdna4Begin:(nonnull rdna4mtl4_command *)command buffer:(VkCommandBuffer _Nullable * _Nonnull)buffer;
-- (VkResult)rdna4End:(nonnull rdna4mtl4_command *)command buffer:(nonnull VkCommandBuffer)buffer;
+- (BOOL)rdna4HasComputePool;
+- (VkResult)rdna4BeginCommand:(nonnull rdna4mtl4_command *)command;
+- (VkResult)rdna4OpenSegment:(nonnull rdna4mtl4_command *)command family:(rdna4mtl4_family)family;
+- (VkResult)rdna4EndCommand:(nonnull rdna4mtl4_command *)command;
 - (BOOL)rdna4Submit:(nonnull rdna4mtl4_command *)command;
 - (void)rdna4Unsubmit:(nonnull rdna4mtl4_command *)command;
 - (BOOL)rdna4Discard:(nonnull rdna4mtl4_command *)command;
@@ -33,41 +71,86 @@ API_AVAILABLE(macos(26.0))
 
 @implementation RDNA4MTL4CommandAllocator {
     rdna4mtl4_pool _pool;
+    rdna4mtl4_pool _computePool;
 }
 
 - (nullable instancetype)initWithDevice:(nonnull id<MTLDevice>)device
                              descriptor:(nullable MTL4CommandAllocatorDescriptor *)descriptor {
     if (!(self = [super init])) return nil;
     if (rdna4mtl4_pool_open(&_pool, RDNA4R.dev, RDNA4R.qfi) != VK_SUCCESS) return nil;
+    if (!rdna4_is_ws() && RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE &&
+        RDNA4R.computeQfi != RDNA4R.qfi) {
+        if (rdna4mtl4_pool_open(&_computePool, RDNA4R.dev, RDNA4R.computeQfi) != VK_SUCCESS)
+            _computePool = (rdna4mtl4_pool){0};
+    }
     _device = device;
     _label = [descriptor.label copy];
     return self;
 }
 
 - (void)dealloc {
+    if (_computePool.commands) rdna4mtl4_pool_close(&_computePool, RDNA4R.dev);
     if (_pool.commands) rdna4mtl4_pool_close(&_pool, RDNA4R.dev);
 }
 
+- (BOOL)rdna4HasComputePool {
+    return _computePool.commands != VK_NULL_HANDLE;
+}
+
 - (uint64_t)allocatedSize {
-    @synchronized (self) { return _pool.capacity * sizeof(*_pool.arena); }
+    @synchronized (self) { return (_pool.capacity + _computePool.capacity) * sizeof(*_pool.arena); }
 }
 
 - (void)reset {
     @synchronized (self) {
-        VkResult result = rdna4mtl4_pool_reset(&_pool, RDNA4R.dev);
+        rdna4mtl4_allocator next = _pool.lifecycle;
+        if (!rdna4mtl4_allocator_reset(&next))
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 command allocator cannot reset (%d)", VK_NOT_READY];
+        VkResult result = vkResetCommandPool(RDNA4R.dev, _pool.commands, 0);
+        if (result == VK_SUCCESS && _computePool.commands)
+            result = vkResetCommandPool(RDNA4R.dev, _computePool.commands, 0);
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 command allocator cannot reset (%d)", result];
+        _pool.lifecycle = next;
+        _pool.used = 0;
+        _computePool.used = 0;
     }
 }
 
-- (VkResult)rdna4Begin:(nonnull rdna4mtl4_command *)command buffer:(VkCommandBuffer _Nullable * _Nonnull)buffer {
+- (VkResult)rdna4BeginCommand:(nonnull rdna4mtl4_command *)command {
     @synchronized (self) {
-        return rdna4mtl4_pool_begin(&_pool, RDNA4R.dev, command, buffer);
+        rdna4mtl4_command next = *command;
+        if (_pool.recording || !rdna4mtl4_command_begin(&next, &_pool.lifecycle)) return VK_NOT_READY;
+        *command = next;
+        _pool.recording = true;
+        return VK_SUCCESS;
     }
 }
 
-- (VkResult)rdna4End:(nonnull rdna4mtl4_command *)command buffer:(nonnull VkCommandBuffer)buffer {
-    @synchronized (self) { return rdna4mtl4_pool_end(&_pool, command, buffer); }
+- (VkResult)rdna4OpenSegment:(nonnull rdna4mtl4_command *)command family:(rdna4mtl4_family)family {
+    @synchronized (self) {
+        if (command->state != RDNA4MTL4_RECORDING || command->segment_count >= RDNA4MTL4_MAX_SEGMENTS)
+            return VK_NOT_READY;
+        rdna4mtl4_pool *target = (family == RDNA4MTL4_FAM_COMPUTE && _computePool.commands) ? &_computePool : &_pool;
+        const rdna4mtl4_family actual = (target == &_computePool) ? RDNA4MTL4_FAM_COMPUTE : RDNA4MTL4_FAM_GFX;
+        VkCommandBuffer vk = VK_NULL_HANDLE;
+        const VkResult result = rdna4_mtl4_arena_begin(target, RDNA4R.dev, &vk);
+        if (result != VK_SUCCESS) return result;
+        command->segments[command->segment_count++] = (rdna4mtl4_segment){.command = vk, .family = actual};
+        return VK_SUCCESS;
+    }
+}
+
+- (VkResult)rdna4EndCommand:(nonnull rdna4mtl4_command *)command {
+    @synchronized (self) {
+        if (command->state != RDNA4MTL4_RECORDING || !command->segment_count) return VK_NOT_READY;
+        const VkCommandBuffer last = command->segments[command->segment_count - 1].command;
+        const VkResult result = vkEndCommandBuffer(last);
+        if (result == VK_SUCCESS) rdna4mtl4_command_end(command);
+        else rdna4mtl4_command_discard(command);
+        _pool.recording = false;
+        return result;
+    }
 }
 
 - (BOOL)rdna4Submit:(nonnull rdna4mtl4_command *)command {
@@ -155,24 +238,32 @@ API_AVAILABLE(macos(26.0))
 @property (copy, atomic, nullable) NSString *label;
 - (nonnull instancetype)initWithDevice:(nonnull id<MTLDevice>)device;
 - (void)rdna4BeginWithAllocator:(id<MTL4CommandAllocator>)allocator;
-- (nullable VkCommandBuffer)rdna4Prepare:(nonnull NSMutableArray *)retained;
+- (uint32_t)rdna4PrepareSegments:(nonnull rdna4mtl4_segment *)outSegments
+                        maxCount:(uint32_t)maxCount
+                        retained:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
 - (void)rdna4PublishSubmission:(uint64_t)epoch;
 - (void)rdna4Retire:(BOOL)submitted;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits;
 - (void)rdna4FailFences:(VkResult)fault;
+- (rdna4mtl4_family)rdna4CurrentFamily;
+- (nullable RDNA4CommandBuffer *)rdna4SwitchActiveEncoderToGfx:(id<MTL4CommandEncoder>)encoder;
+- (NSString *)rdna4LastQueueFamily;
+- (NSUInteger)rdna4LastSegmentCount;
 @end
 
 @implementation RDNA4MTL4CommandBuffer {
     RDNA4MTL4CommandAllocator *_allocator;
     rdna4mtl4_command _recording;
-    VkCommandBuffer _command;
     NSMutableArray<RDNA4ResidencySet *> *_residency;
     NSMutableArray<NSString *> *_debugGroups;
     NSMutableArray *_resources;
-    RDNA4CommandBuffer *_encoderRecording;
+    NSMutableArray<RDNA4CommandBuffer *> *_encoderRecordings;
+    RDNA4CommandBuffer *_activeRecording;
     id<MTL4CommandEncoder> _encoder;
+    NSUInteger _lastSegmentCount;
+    BOOL _lastUsedCompute;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
@@ -182,6 +273,75 @@ API_AVAILABLE(macos(26.0))
 
 - (void)dealloc {
     [_allocator rdna4Discard:&_recording];
+}
+
+- (VkCommandBuffer)rdna4CurrentVk {
+    return _recording.segment_count ? _recording.segments[_recording.segment_count - 1].command : VK_NULL_HANDLE;
+}
+
+- (rdna4mtl4_family)rdna4CurrentFamily {
+    return _recording.segment_count ? _recording.segments[_recording.segment_count - 1].family : RDNA4MTL4_FAM_GFX;
+}
+
+- (NSString *)rdna4LastQueueFamily {
+    @synchronized (self) { return _lastUsedCompute ? @"mec" : @"gfx"; }
+}
+
+- (NSUInteger)rdna4LastSegmentCount {
+    @synchronized (self) { return _lastSegmentCount; }
+}
+
+- (void)rdna4FinishActiveSegment {
+    if (_activeRecording) {
+        if (![_activeRecording rdna4FinishMetal4Recording]) {
+            NSError *error = [_activeRecording rdna4Error];
+            [_allocator rdna4Discard:&_recording];
+            _activeRecording = nil;
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 recording failed: %@", error.localizedDescription];
+        }
+        _activeRecording = nil;
+    } else if (_recording.segment_count) {
+        rdna4_host_visibility_barrier([self rdna4CurrentVk]);
+    }
+}
+
+- (BOOL)rdna4EnsureSegmentForFamily:(rdna4mtl4_family)want withRecording:(BOOL)needRecording {
+    if (!_recording.segment_count) {
+        const rdna4mtl4_family initFam =
+            (want == RDNA4MTL4_FAM_COMPUTE && RDNA4MTL4_MAX_SEGMENTS < 2) ? RDNA4MTL4_FAM_GFX : want;
+        VkResult result = [_allocator rdna4OpenSegment:&_recording family:initFam];
+        if (result != VK_SUCCESS) {
+            [_allocator rdna4Discard:&_recording];
+            [NSException raise:NSInternalInconsistencyException format:@"Cannot open Metal 4 command segment (%d)", result];
+        }
+    } else {
+        const rdna4mtl4_family cur = [self rdna4CurrentFamily];
+        uint32_t nextNseg = 0;
+        if (rdna4mtl4_segment_next(cur, want, _recording.segment_count, RDNA4MTL4_MAX_SEGMENTS, &nextNseg)) {
+            const VkCommandBuffer prev = [self rdna4CurrentVk];
+            [self rdna4FinishActiveSegment];
+            VkResult endRes = vkEndCommandBuffer(prev);
+            if (endRes != VK_SUCCESS) {
+                [_allocator rdna4Discard:&_recording];
+                [NSException raise:NSInternalInconsistencyException format:@"Cannot end Metal 4 command segment (%d)", endRes];
+            }
+            VkResult openRes = [_allocator rdna4OpenSegment:&_recording family:want];
+            if (openRes != VK_SUCCESS) {
+                [_allocator rdna4Discard:&_recording];
+                [NSException raise:NSInternalInconsistencyException format:@"Cannot open Metal 4 command segment (%d)", openRes];
+            }
+        }
+    }
+    if (needRecording) {
+        if (!_activeRecording) {
+            _activeRecording = [[RDNA4CommandBuffer alloc] initWithMetal4Device:_device command:[self rdna4CurrentVk]];
+            if (!_activeRecording) return NO;
+            [_encoderRecordings addObject:_activeRecording];
+        }
+        for (RDNA4ResidencySet *set in _residency)
+            [_activeRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
+    }
+    return YES;
 }
 
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
@@ -200,14 +360,15 @@ API_AVAILABLE(macos(26.0))
         RDNA4MTL4CommandAllocator *owner = (RDNA4MTL4CommandAllocator *)allocator;
         if (_recording.state != RDNA4MTL4_IDLE && _allocator != owner)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 command buffer is still in use"];
-        VkResult result = [owner rdna4Begin:&_recording buffer:&_command];
+        VkResult result = [owner rdna4BeginCommand:&_recording];
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Cannot begin Metal 4 command buffer (%d)", result];
         _allocator = owner;
         [_residency removeAllObjects];
         [_debugGroups removeAllObjects];
         _resources = [NSMutableArray array];
-        _encoderRecording = nil;
+        _encoderRecordings = [NSMutableArray array];
+        _activeRecording = nil;
         _encoder = nil;
     }
 }
@@ -218,50 +379,86 @@ API_AVAILABLE(macos(26.0))
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 command buffer is not recording"];
         if (_encoder)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 encoder must end before its command buffer"];
-        if (_encoderRecording && ![_encoderRecording rdna4FinishMetal4Recording]) {
-            NSError *error = [_encoderRecording rdna4Error];
-            [_allocator rdna4Discard:&_recording];
-            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 recording failed: %@", error.localizedDescription];
-        }
-        if (!_encoderRecording) rdna4_host_visibility_barrier(_command);
-        VkResult result = [_allocator rdna4End:&_recording buffer:_command];
+        if (!_recording.segment_count)
+            [self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:NO];
+        [self rdna4FinishActiveSegment];
+        const uint32_t segCount = _recording.segment_count;
+        BOOL usedCompute = NO;
+        for (uint32_t i = 0; i < segCount; ++i)
+            if (_recording.segments[i].family == RDNA4MTL4_FAM_COMPUTE) usedCompute = YES;
+        VkResult result = [_allocator rdna4EndCommand:&_recording];
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Cannot end Metal 4 command buffer (%d)", result];
+        _lastSegmentCount = segCount;
+        _lastUsedCompute = usedCompute;
     }
 }
 
-- (nullable VkCommandBuffer)rdna4Prepare:(NSMutableArray *)retained {
+- (uint32_t)rdna4PrepareSegments:(nonnull rdna4mtl4_segment *)outSegments
+                        maxCount:(uint32_t)maxCount
+                        retained:(nonnull NSMutableArray *)retained {
     @synchronized (self) {
-        if (![_allocator rdna4Submit:&_recording]) return VK_NULL_HANDLE;
+        if (!_recording.segment_count || _recording.segment_count > maxCount || ![_allocator rdna4Submit:&_recording])
+            return 0;
+        memcpy(outSegments, _recording.segments, _recording.segment_count * sizeof(*outSegments));
         for (RDNA4ResidencySet *set in _residency) [retained addObject:[set rdna4CommittedSnapshot]];
-        return _command;
+        return _recording.segment_count;
     }
 }
 
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
 
-- (void)rdna4PublishSubmission:(uint64_t)epoch { [_encoderRecording rdna4PublishMetal4Submission:epoch]; }
+- (void)rdna4PublishSubmission:(uint64_t)epoch {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4PublishMetal4Submission:epoch];
+    }
+}
 
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates {
-    @synchronized (self) { return _encoderRecording ? [_encoderRecording rdna4Metal4FenceUpdates] : @[]; }
+    @synchronized (self) {
+        if (!_encoderRecordings.count) return @[];
+        if (_encoderRecordings.count == 1) return [_encoderRecordings[0] rdna4Metal4FenceUpdates];
+        NSMutableArray<RDNA4FenceCheckpoint *> *all = [NSMutableArray array];
+        for (RDNA4CommandBuffer *rec in _encoderRecordings)
+            [all addObjectsFromArray:[rec rdna4Metal4FenceUpdates]];
+        return all;
+    }
 }
 
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits {
-    @synchronized (self) { return _encoderRecording ? [_encoderRecording rdna4Metal4FenceWaits] : @[]; }
+    @synchronized (self) {
+        if (!_encoderRecordings.count) return @[];
+        if (_encoderRecordings.count == 1) return [_encoderRecordings[0] rdna4Metal4FenceWaits];
+        NSMutableArray<RDNA4FenceCheckpoint *> *waits = [NSMutableArray array];
+        NSHashTable<RDNA4FenceCheckpoint *> *earlierUpdates = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            for (RDNA4FenceCheckpoint *cp in [rec rdna4Metal4FenceWaits]) {
+                if (![earlierUpdates containsObject:cp]) [waits addObject:cp];
+            }
+            for (RDNA4FenceCheckpoint *cp in [rec rdna4Metal4FenceUpdates])
+                [earlierUpdates addObject:cp];
+        }
+        return waits;
+    }
 }
 
 - (void)rdna4FailFences:(VkResult)fault {
-    @synchronized (self) { [_encoderRecording rdna4FailMetal4FenceUpdates:fault]; }
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4FailMetal4FenceUpdates:fault];
+    }
 }
 
 - (void)rdna4Retire:(BOOL)submitted {
     @synchronized (self) {
-        if (submitted) [_encoderRecording rdna4RetireMetal4Recording];
+        if (submitted) {
+            for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4RetireMetal4Recording];
+        }
         [_allocator rdna4Retire:&_recording];
         _allocator = nil;
         [_residency removeAllObjects];
         _resources = nil;
-        _encoderRecording = nil;
+        _encoderRecordings = nil;
+        _activeRecording = nil;
     }
 }
 
@@ -271,7 +468,7 @@ API_AVAILABLE(macos(26.0))
     if (!_residency) _residency = [NSMutableArray array];
     RDNA4ResidencySet *set = (RDNA4ResidencySet *)residencySet;
     [_residency addObject:set];
-    [_encoderRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
+    [_activeRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets count:(NSUInteger)count {
@@ -285,67 +482,103 @@ API_AVAILABLE(macos(26.0))
 
 - (void)popDebugGroup { [_debugGroups removeLastObject]; }
 
-- (BOOL)rdna4BeginEncoder {
-    if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
-    if (!_encoderRecording) _encoderRecording = [[RDNA4CommandBuffer alloc] initWithMetal4Device:_device command:_command];
-    for (RDNA4ResidencySet *set in _residency)
-        [_encoderRecording rdna4AttachResidencySnapshot:[set rdna4CommittedSnapshot]];
-    return _encoderRecording != nil;
+- (nullable RDNA4CommandBuffer *)rdna4SwitchActiveEncoderToGfx:(id<MTL4CommandEncoder>)encoder {
+    @synchronized (self) {
+        if (_recording.state != RDNA4MTL4_RECORDING || _encoder != encoder)
+            return nil;
+        if (![self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:YES])
+            return nil;
+        return _activeRecording;
+    }
 }
+
 - (void)rdna4EncoderEnded:(id<MTL4CommandEncoder>)encoder {
     if (_encoder == encoder) _encoder = nil;
 }
+
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor {
     return [self renderCommandEncoderWithDescriptor:descriptor options:0];
 }
+
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
                                                            options:(MTL4RenderEncoderOptions)options {
-    if (options || ![self rdna4BeginEncoder]) return nil;
-    id<MTL4RenderCommandEncoder> encoder = rdna4_mtl4_render_encoder(self, _encoderRecording, descriptor);
-    _encoder = encoder;
-    return encoder;
+    if (options) return nil;
+    @synchronized (self) {
+        if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+        const rdna4mtl4_family want = rdna4mtl4_encoder_family(
+            rdna4_is_ws() ? 1 : 0, [_allocator rdna4HasComputePool] ? 1 : 0, 1, 0, 0, 0, 0);
+        if (![self rdna4EnsureSegmentForFamily:want withRecording:YES]) return nil;
+        id<MTL4RenderCommandEncoder> encoder = rdna4_mtl4_render_encoder(self, _activeRecording, descriptor);
+        _encoder = encoder;
+        return encoder;
+    }
 }
+
 - (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
-    if (![self rdna4BeginEncoder]) return nil;
-    id<MTL4ComputeCommandEncoder> encoder = rdna4_mtl4_compute_encoder(self, _encoderRecording);
-    _encoder = encoder;
-    return encoder;
+    @synchronized (self) {
+        if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
+            [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+        const rdna4mtl4_family want = rdna4mtl4_encoder_family(
+            rdna4_is_ws() ? 1 : 0, [_allocator rdna4HasComputePool] ? 1 : 0, 0, 0,
+            _residency.count != 0 ? 1 : 0, 0, 0);
+        if (![self rdna4EnsureSegmentForFamily:want withRecording:YES]) return nil;
+        id<MTL4ComputeCommandEncoder> encoder = rdna4_mtl4_compute_encoder(self, _activeRecording);
+        _encoder = encoder;
+        return encoder;
+    }
 }
+
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { return nil; }
+
 - (RDNA4MTL4CounterHeap *)rdna4CounterHeap:(id<MTL4CounterHeap>)counterHeap {
     if (_recording.state != RDNA4MTL4_RECORDING || ![counterHeap isKindOfClass:RDNA4MTL4CounterHeap.class] ||
         [(RDNA4MTL4CounterHeap *)counterHeap buffer].device != _device)
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 counters require an active recording and a heap on the same device"];
     return (RDNA4MTL4CounterHeap *)counterHeap;
 }
+
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
-    RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
-    [heap rdna4Write:_command index:index];
-    [_resources addObject:heap];
+    @synchronized (self) {
+        RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
+        if (!_recording.segment_count ||
+            (!_encoder && [self rdna4CurrentFamily] == RDNA4MTL4_FAM_COMPUTE && !RDNA4R.timestampComputeAndGraphics))
+            [self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:NO];
+        [heap rdna4Write:[self rdna4CurrentVk] index:index];
+        [_resources addObject:heap];
+    }
 }
+
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap withRange:(NSRange)range intoBuffer:(MTL4BufferRange)bufferRange
                  waitFence:(nullable id<MTLFence>)fenceToWait updateFence:(nullable id<MTLFence>)fenceToUpdate {
-    RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
-    [heap rdna4ValidateRange:range];
-    if (!range.length) return;
-    if ((fenceToWait || fenceToUpdate) && ![self rdna4BeginEncoder])
-        [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize the Metal 4 recording"];
-    const VkDeviceSize bytes = range.length * sizeof(MTL4TimestampHeapEntry);
-    VkDeviceSize offset;
-    RDNA4Buffer *destination = rdna4_mtl4_lookup_buffer(_device, bufferRange.bufferAddress, bufferRange.length, &offset);
-    if (!destination || [destination rdna4HostReadOnly] || bytes > bufferRange.length ||
-        (([destination rdna4VkOffset] + offset) % sizeof(MTL4TimestampHeapEntry)))
-        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 counter resolve buffer range"];
-    RDNA4Buffer *source = heap.buffer;
-    const VkBufferCopy region = {.srcOffset = [source rdna4VkOffset] + range.location * sizeof(MTL4TimestampHeapEntry),
-        .dstOffset = [destination rdna4VkOffset] + offset, .size = bytes};
-    if (fenceToWait) [_encoderRecording rdna4WaitForFence:fenceToWait];
-    else rdna4_full_barrier(_command);
-    vkCmdCopyBuffer(_command, [source vkBuffer], [destination vkBuffer], 1, &region);
-    if (fenceToUpdate) [_encoderRecording rdna4UpdateFence:fenceToUpdate];
-    [_resources addObject:heap];
-    [_resources addObject:destination];
+    @synchronized (self) {
+        RDNA4MTL4CounterHeap *heap = [self rdna4CounterHeap:counterHeap];
+        [heap rdna4ValidateRange:range];
+        if (!range.length) return;
+        const BOOL needFences = fenceToWait != nil || fenceToUpdate != nil;
+        if (!_recording.segment_count) {
+            if (![self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:needFences])
+                [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize the Metal 4 recording"];
+        } else if (needFences && ![self rdna4EnsureSegmentForFamily:[self rdna4CurrentFamily] withRecording:YES]) {
+            [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize the Metal 4 recording"];
+        }
+        const VkDeviceSize bytes = range.length * sizeof(MTL4TimestampHeapEntry);
+        VkDeviceSize offset;
+        RDNA4Buffer *destination = rdna4_mtl4_lookup_buffer(_device, bufferRange.bufferAddress, bufferRange.length, &offset);
+        if (!destination || [destination rdna4HostReadOnly] || bytes > bufferRange.length ||
+            (([destination rdna4VkOffset] + offset) % sizeof(MTL4TimestampHeapEntry)))
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 counter resolve buffer range"];
+        RDNA4Buffer *source = heap.buffer;
+        const VkBufferCopy region = {.srcOffset = [source rdna4VkOffset] + range.location * sizeof(MTL4TimestampHeapEntry),
+            .dstOffset = [destination rdna4VkOffset] + offset, .size = bytes};
+        const VkCommandBuffer cmd = [self rdna4CurrentVk];
+        if (fenceToWait) [_activeRecording rdna4WaitForFence:fenceToWait];
+        else rdna4_full_barrier(cmd);
+        vkCmdCopyBuffer(cmd, [source vkBuffer], [destination vkBuffer], 1, &region);
+        if (fenceToUpdate) [_activeRecording rdna4UpdateFence:fenceToUpdate];
+        [_resources addObject:heap];
+        [_resources addObject:destination];
+    }
 }
 @end
 
@@ -410,12 +643,18 @@ API_AVAILABLE(macos(26.0))
 - (nullable id<RDNA4MTL4FeedbackDispatch>)commitFeedbackDispatch;
 @end
 
+typedef struct {
+    uint32_t offset, count;
+    rdna4mtl4_family family;
+} RDNA4MTL4SubmitRun;
+
 API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4CommandQueue : NSObject <MTL4CommandQueue>
 @property (readonly, nonnull) id<MTLDevice> device;
 @property (readonly, nullable) NSString *label;
-- (instancetype)initWithDevice:(nonnull id<MTLDevice>)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor;
+- (nullable instancetype)initWithDevice:(nonnull id<MTLDevice>)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor;
 - (NSArray *)rdna4ResidencySnapshots;
+- (NSString *)rdna4LastSubmittedQueue;
 @end
 
 static pthread_mutex_t rdna4_mtl4_queues_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -467,15 +706,36 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     dispatch_queue_t _work, _retirement;
     _Atomic int _fault;
     NSMutableSet<RDNA4ResidencySet *> *_residency;
+    VkSemaphore _orderSem;
+    garnet_async_qorder_t _order;
+    _Atomic uint32_t _lastSubmittedCompute;
 }
 
-- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor {
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor {
     if (!(self = [super init])) return nil;
     _device = device;
     _label = [descriptor.label copy];
     _work = dispatch_queue_create("garnet.metal4.queue", DISPATCH_QUEUE_SERIAL);
     _retirement = dispatch_queue_create("garnet.metal4.retirement", DISPATCH_QUEUE_SERIAL);
     _residency = [NSMutableSet set];
+    _order = (garnet_async_qorder_t){0, 0};
+    atomic_init(&_lastSubmittedCompute, 0u);
+    if (RDNA4R.ok && !rdna4_is_ws() && RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE &&
+        RDNA4R.computeQfi != RDNA4R.qfi && vkCreateSemaphore && vkDestroySemaphore) {
+        const VkSemaphoreTypeCreateInfo stci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0,
+        };
+        const VkSemaphoreCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &stci,
+        };
+        if (vkCreateSemaphore(RDNA4R.dev, &sci, NULL, &_orderSem) != VK_SUCCESS) {
+            _orderSem = VK_NULL_HANDLE;
+            return nil;
+        }
+    }
     pthread_mutex_lock(&rdna4_mtl4_queues_lock);
     if (!rdna4_mtl4_queues) rdna4_mtl4_queues = [NSHashTable weakObjectsHashTable];
     [rdna4_mtl4_queues addObject:self];
@@ -487,6 +747,11 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     pthread_mutex_lock(&rdna4_mtl4_queues_lock);
     [rdna4_mtl4_queues removeObject:self];
     pthread_mutex_unlock(&rdna4_mtl4_queues_lock);
+    if (RDNA4R.ok && _orderSem && vkDestroySemaphore) vkDestroySemaphore(RDNA4R.dev, _orderSem, NULL);
+}
+
+- (NSString *)rdna4LastSubmittedQueue {
+    return atomic_load_explicit(&_lastSubmittedCompute, memory_order_acquire) ? @"mec" : @"gfx";
 }
 
 - (NSArray *)rdna4ResidencySnapshots {
@@ -518,22 +783,29 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
 - (void)rdna4Commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count
    feedbackDispatch:(nullable id<RDNA4MTL4FeedbackDispatch>)feedbackDispatch {
     if (!count) return;
-    if (!buffers || count > UINT32_MAX || count > SIZE_MAX / sizeof(VkCommandBuffer))
+    if (!buffers || count > UINT32_MAX / RDNA4MTL4_MAX_SEGMENTS ||
+        count > SIZE_MAX / (RDNA4MTL4_MAX_SEGMENTS * sizeof(rdna4mtl4_segment)))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 command buffer array"];
     NSMutableArray<RDNA4MTL4CommandBuffer *> *batch = [NSMutableArray arrayWithCapacity:count];
     NSMutableArray *retained = [NSMutableArray array];
-    NSMutableData *storage = [NSMutableData dataWithLength:count * sizeof(VkCommandBuffer)];
-    VkCommandBuffer *commands = storage.mutableBytes;
+    NSMutableData *segStorage = [NSMutableData dataWithLength:count * RDNA4MTL4_MAX_SEGMENTS * sizeof(rdna4mtl4_segment)];
+    rdna4mtl4_segment *segments = segStorage.mutableBytes;
+    uint32_t totalSegments = 0;
     NSMutableArray<RDNA4FenceCheckpoint *> *externalWaits = [NSMutableArray array];
     @synchronized (self) {
         for (NSUInteger index = 0; index < count; ++index) {
             id<MTL4CommandBuffer> buffer = buffers[index];
-            if ([buffer isKindOfClass:RDNA4MTL4CommandBuffer.class] && buffer.device == _device)
-                commands[index] = [(RDNA4MTL4CommandBuffer *)buffer rdna4Prepare:retained];
-            if (!commands[index]) {
+            uint32_t segCount = 0;
+            if ([buffer isKindOfClass:RDNA4MTL4CommandBuffer.class] && buffer.device == _device) {
+                segCount = [(RDNA4MTL4CommandBuffer *)buffer rdna4PrepareSegments:segments + totalSegments
+                                                                         maxCount:RDNA4MTL4_MAX_SEGMENTS
+                                                                         retained:retained];
+            }
+            if (!segCount) {
                 for (RDNA4MTL4CommandBuffer *prepared in batch) [prepared rdna4Unsubmit];
                 [NSException raise:NSInvalidArgumentException format:@"Metal 4 commit requires distinct ended command buffers on the same device"];
             }
+            totalSegments += segCount;
             [batch addObject:(RDNA4MTL4CommandBuffer *)buffer];
         }
         size_t totalWaits = 0, totalUpdates = 0;
@@ -588,35 +860,104 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
             uint64_t submissionEpoch = 0;
             uint64_t earliest = 0;
             rdna4mtl4_timing timing = {0};
-            NSData *submission = storage;
-            uint32_t submissionCount = (uint32_t)count;
             if (result == VK_SUCCESS && externalWaits.count)
                 result = rdna4_mtl4_wait_external_fences(externalWaits, &self->_fault);
             if (result == VK_SUCCESS) result = rdna4_fence_take(&fence);
+
+            const rdna4mtl4_segment *flatSegs = segStorage.bytes;
+            BOOL allCompute = YES, anyCompute = NO;
+            for (uint32_t i = 0; i < totalSegments; ++i) {
+                if (flatSegs[i].family == RDNA4MTL4_FAM_COMPUTE) anyCompute = YES;
+                else allCompute = NO;
+            }
+            rdna4mtl4_family timingFamily = RDNA4MTL4_FAM_GFX;
             if (result == VK_SUCCESS && feedbackDispatch && RDNA4R.timestampValidBits &&
-                count <= UINT32_MAX - 2u && count <= SIZE_MAX / sizeof(VkCommandBuffer) - 2u) {
+                totalSegments <= UINT32_MAX - 2u) {
                 PFN_vkCmdWriteTimestamp2 writeTimestamp = (PFN_vkCmdWriteTimestamp2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteTimestamp2");
-                if (writeTimestamp && vkGetQueryPoolResults &&
-                    rdna4mtl4_timing_open(RDNA4R.dev, RDNA4R.qfi, writeTimestamp, &timing)) {
-                    NSMutableData *timedSubmission = [NSMutableData dataWithLength:(count + 2) * sizeof(VkCommandBuffer)];
-                    VkCommandBuffer *timedCommands = timedSubmission.mutableBytes;
-                    timedCommands[0] = timing.commands[0];
-                    memcpy(timedCommands + 1, storage.bytes, storage.length);
-                    timedCommands[count + 1] = timing.commands[1];
-                    submission = timedSubmission;
-                    submissionCount += 2;
+                if (writeTimestamp && vkGetQueryPoolResults) {
+                    const BOOL computeTiming = allCompute && RDNA4R.asyncComputeOn &&
+                        RDNA4R.computeQ != VK_NULL_HANDLE && RDNA4R.timestampComputeAndGraphics;
+                    const uint32_t timingQfi = computeTiming ? RDNA4R.computeQfi : RDNA4R.qfi;
+                    if (rdna4mtl4_timing_open(RDNA4R.dev, timingQfi, writeTimestamp, &timing))
+                        timingFamily = computeTiming ? RDNA4MTL4_FAM_COMPUTE : RDNA4MTL4_FAM_GFX;
                 }
             }
-            if (result == VK_SUCCESS) {
-                rdna4_qlock();
-                result = (VkResult)atomic_load(&rdna4_submit_fault);
-                if (result == VK_SUCCESS) {
-                    if (timing.queries) earliest = rdna4_now();
-                    result = rdna4mtl4_submit(RDNA4R.q, submissionCount, submission.bytes, fence);
-                    submitted = result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
-                    if (result == VK_SUCCESS) submissionEpoch = rdna4_argument_next_submission_epoch();
+
+            // Build coalesced per-family submission runs, bracketing with timing markers when active.
+            const uint32_t maxCmds = totalSegments + 2u;
+            NSMutableData *cmdData = [NSMutableData dataWithLength:maxCmds * sizeof(VkCommandBuffer)];
+            NSMutableData *runData = [NSMutableData dataWithLength:maxCmds * sizeof(RDNA4MTL4SubmitRun)];
+            VkCommandBuffer *runCmds = cmdData.mutableBytes;
+            RDNA4MTL4SubmitRun *runs = runData.mutableBytes;
+            uint32_t cmdCount = 0, runCount = 0;
+            if (timing.queries) {
+                runCmds[cmdCount++] = timing.commands[0];
+                runs[runCount++] = (RDNA4MTL4SubmitRun){0u, 1u, timingFamily};
+            }
+            for (uint32_t i = 0; i < totalSegments; ++i) {
+                if (runCount && runs[runCount - 1].family == flatSegs[i].family) {
+                    runs[runCount - 1].count++;
+                } else {
+                    runs[runCount++] = (RDNA4MTL4SubmitRun){cmdCount, 1u, flatSegs[i].family};
                 }
-                pthread_mutex_unlock(&RDNA4R.qlock);
+                runCmds[cmdCount++] = flatSegs[i].command;
+            }
+            if (timing.queries) {
+                if (runCount && runs[runCount - 1].family == timingFamily) {
+                    runs[runCount - 1].count++;
+                } else {
+                    runs[runCount++] = (RDNA4MTL4SubmitRun){cmdCount, 1u, timingFamily};
+                }
+                runCmds[cmdCount++] = timing.commands[1];
+            }
+
+            if (result == VK_SUCCESS) {
+                for (uint32_t r = 0; r < runCount && result == VK_SUCCESS; ++r) {
+                    const BOOL isComp = runs[r].family == RDNA4MTL4_FAM_COMPUTE &&
+                        RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE;
+                    const VkFence runFence = (r + 1u == runCount) ? fence : VK_NULL_HANDLE;
+                    VkTimelineSemaphoreSubmitInfo tsi = {
+                        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                    };
+                    VkPipelineStageFlags waitStage = isComp
+                        ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                    VkSubmitInfo si = {
+                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .commandBufferCount = runs[r].count,
+                        .pCommandBuffers = runCmds + runs[r].offset,
+                    };
+                    garnet_async_submit_order_t ord = {0u, 0u};
+                    if (self->_orderSem != VK_NULL_HANDLE) {
+                        ord = garnet_async_qorder_next(&self->_order, isComp ? 1 : 0);
+                        tsi.signalSemaphoreValueCount = 1u;
+                        tsi.pSignalSemaphoreValues = &ord.signal_value;
+                        si.pNext = &tsi;
+                        si.signalSemaphoreCount = 1u;
+                        si.pSignalSemaphores = &self->_orderSem;
+                        if (ord.wait_value > 0u) {
+                            tsi.waitSemaphoreValueCount = 1u;
+                            tsi.pWaitSemaphoreValues = &ord.wait_value;
+                            si.waitSemaphoreCount = 1u;
+                            si.pWaitSemaphores = &self->_orderSem;
+                            si.pWaitDstStageMask = &waitStage;
+                        }
+                    }
+                    if (isComp) rdna4_compute_qlock();
+                    else rdna4_qlock();
+                    result = (VkResult)atomic_load(&rdna4_submit_fault);
+                    if (result == VK_SUCCESS) {
+                        if (r == 0 && timing.queries) earliest = rdna4_now();
+                        result = vkQueueSubmit(isComp ? RDNA4R.computeQ : RDNA4R.q, 1, &si, runFence);
+                        if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) submitted = YES;
+                        if (result == VK_SUCCESS && r + 1u == runCount)
+                            submissionEpoch = rdna4_argument_next_submission_epoch();
+                    }
+                    if (isComp) pthread_mutex_unlock(&RDNA4R.computeQlock);
+                    else pthread_mutex_unlock(&RDNA4R.qlock);
+                }
+                if (result == VK_SUCCESS)
+                    atomic_store_explicit(&self->_lastSubmittedCompute, anyCompute ? 1u : 0u, memory_order_release);
             }
             if (result == VK_SUCCESS)
                 for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4PublishSubmission:submissionEpoch];
@@ -716,6 +1057,7 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
 
 @implementation RDNA4MTL4ArgumentTable {
     rdna4mtl4_arguments _arguments;
+    _Atomic uint64_t _generation;
 }
 
 - (nullable instancetype)initWithDevice:(nonnull id<MTLDevice>)device
@@ -728,6 +1070,7 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
         if (error) *error = rdna4_err(1, @"Invalid Metal 4 argument table descriptor");
         return nil;
     }
+    atomic_init(&_generation, _arguments.generation);
     _device = device;
     _label = [descriptor.label copy];
     return self;
@@ -737,7 +1080,16 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     @synchronized (self) {
         if (!rdna4mtl4_argument_write(&_arguments, index, binding))
             [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 argument binding at index %lu", (unsigned long)index];
+        atomic_store_explicit(&_generation, _arguments.generation, memory_order_release);
     }
+}
+
+- (uint64_t)rdna4Generation {
+    return atomic_load_explicit(&_generation, memory_order_acquire);
+}
+
+- (BOOL)rdna4HasTextureCapacity {
+    return _arguments.textures > 0;
 }
 
 - (void)setAddress:(MTLGPUAddress)address atIndex:(NSUInteger)index {
@@ -780,6 +1132,11 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 }
 
 @implementation GarnetDevice (GarnetMetal4)
+- (uint64_t)queryTimestampFrequency API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_radv_open(NULL) || !RDNA4R.timestampValidBits || !(RDNA4R.timestampPeriod > 0.0f)) return 0;
+    return (uint64_t)llround(1e9 / (double)RDNA4R.timestampPeriod);
+}
+
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
     return type == MTL4CounterHeapTypeTimestamp ? sizeof(MTL4TimestampHeapEntry) : 0;
 }
@@ -823,7 +1180,9 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 - (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
     error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
     if (!rdna4_mtl4_commands_available(error)) return nil;
-    return [[RDNA4MTL4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    id<MTL4CommandQueue> queue = [[RDNA4MTL4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
+    if (!queue && error) *error = rdna4_err(1, @"Cannot create Metal 4 command queue");
+    return queue;
 }
 
 - (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(nonnull MTL4ArgumentTableDescriptor *)descriptor

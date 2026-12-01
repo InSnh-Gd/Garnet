@@ -127,13 +127,162 @@ static void test_argument_table_distinguishes_unset_from_explicit_nil(void) {
     rdna4mtl4_arguments table;
     rdna4mtl4_binding binding;
     assert(rdna4mtl4_arguments_init(&table, 1, 1, 0, false, false));
+    assert(table.generation == 1);
     assert(rdna4mtl4_argument_read(&table, RDNA4MTL4_TEXTURE, 0, &binding) && binding.kind == RDNA4MTL4_UNSET);
     assert(rdna4mtl4_argument_write(&table, 0, (rdna4mtl4_binding){RDNA4MTL4_TEXTURE, 0, 0}));
+    assert(table.generation == 2);
     assert(rdna4mtl4_argument_read(&table, RDNA4MTL4_TEXTURE, 0, &binding) && binding.kind == RDNA4MTL4_NIL);
     assert(!rdna4mtl4_argument_write(&table, 0, (rdna4mtl4_binding){RDNA4MTL4_ADDRESS_STRIDED, 0x2000, 0}));
+    assert(table.generation == 2);
+    table.generation = UINT64_MAX;
+    assert(rdna4mtl4_argument_write(&table, 0, (rdna4mtl4_binding){RDNA4MTL4_ADDRESS, 0x2000, 0}));
+    assert(table.generation == 1);
     assert(rdna4mtl4_arguments_init(&table, 1, 1, 0, true, false));
+    assert(table.generation == 1);
     assert(rdna4mtl4_argument_read(&table, RDNA4MTL4_ADDRESS, 0, &binding) && binding.kind == RDNA4MTL4_NIL);
     assert(!rdna4mtl4_argument_read(&table, RDNA4MTL4_SAMPLER, 0, &binding));
+}
+
+static void test_narrow_compute_barrier_mask_table(void) {
+    VkMemoryBarrier2 barrier;
+    const VkPipelineStageFlags2 narrowDstStage =
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    const VkAccessFlags2 narrowDstAccess =
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+
+    assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_DISPATCH,
+                             RDNA4MTL4_VISIBILITY_DEVICE, 0, &barrier));
+    assert(barrier.sType == VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    assert(barrier.srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(barrier.srcAccessMask == VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    assert(barrier.dstStageMask == narrowDstStage);
+    assert(barrier.dstAccessMask == narrowDstAccess);
+
+    // Execution-only Dispatch->Dispatch stays access-free.
+    assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_DISPATCH, 0, 0, &barrier));
+    assert(barrier.srcStageMask == narrowDstStage && barrier.dstStageMask == narrowDstStage);
+    assert(barrier.srcAccessMask == 0 && barrier.dstAccessMask == 0);
+
+    // Resource-alias visibility keeps full memory accesses even for Dispatch->Dispatch.
+    const uint64_t broadVis[] = {
+        RDNA4MTL4_VISIBILITY_RESOURCE_ALIAS,
+        RDNA4MTL4_VISIBILITY_DEVICE | RDNA4MTL4_VISIBILITY_RESOURCE_ALIAS,
+    };
+    for (size_t i = 0; i < sizeof(broadVis) / sizeof(broadVis[0]); ++i) {
+        assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_DISPATCH, broadVis[i], 0, &barrier));
+        assert(barrier.srcStageMask == narrowDstStage && barrier.dstStageMask == narrowDstStage);
+        assert(barrier.srcAccessMask == VK_ACCESS_2_MEMORY_WRITE_BIT);
+        assert(barrier.dstAccessMask == (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+    }
+
+    // Any non-Dispatch stage in after or before keeps broad memory accesses.
+    const struct { uint64_t after, before; } broadPairs[] = {
+        {RDNA4MTL4_STAGE_DISPATCH | RDNA4MTL4_STAGE_BLIT, RDNA4MTL4_STAGE_DISPATCH},
+        {RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_DISPATCH | RDNA4MTL4_STAGE_BLIT},
+        {RDNA4MTL4_STAGE_BLIT, RDNA4MTL4_STAGE_DISPATCH},
+        {RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_BLIT},
+        {RDNA4MTL4_STAGE_VERTEX, RDNA4MTL4_STAGE_DISPATCH},
+        {RDNA4MTL4_STAGE_DISPATCH, RDNA4MTL4_STAGE_FRAGMENT},
+        {INT64_MAX, RDNA4MTL4_STAGE_DISPATCH},
+        {RDNA4MTL4_STAGE_DISPATCH, INT64_MAX},
+    };
+    for (size_t i = 0; i < sizeof(broadPairs) / sizeof(broadPairs[0]); ++i) {
+        assert(rdna4mtl4_barrier(broadPairs[i].after, broadPairs[i].before,
+                                 RDNA4MTL4_VISIBILITY_DEVICE, 0, &barrier));
+        assert(barrier.srcAccessMask == VK_ACCESS_2_MEMORY_WRITE_BIT);
+        assert(barrier.dstAccessMask == (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+    }
+}
+
+static void test_encoder_family_and_segment_routing(void) {
+    // Full 2^7 truth table: only non-WS, asyncOn, compute encoder with zero fallbacks routes to COMPUTE.
+    for (int mask = 0; mask < 128; ++mask) {
+        const int isWs = (mask >> 0) & 1;
+        const int asyncOn = (mask >> 1) & 1;
+        const int isRender = (mask >> 2) & 1;
+        const int needsGfxOnly = (mask >> 3) & 1;
+        const int argPrep = (mask >> 4) & 1;
+        const int icbOrRt = (mask >> 5) & 1;
+        const int incompatTex = (mask >> 6) & 1;
+        const rdna4mtl4_family got = rdna4mtl4_encoder_family(
+            isWs, asyncOn, isRender, needsGfxOnly, argPrep, icbOrRt, incompatTex);
+        const rdna4mtl4_family expected =
+            (!isWs && asyncOn && !isRender && !needsGfxOnly && !argPrep && !icbOrRt && !incompatTex)
+                ? RDNA4MTL4_FAM_COMPUTE
+                : RDNA4MTL4_FAM_GFX;
+        assert(got == expected);
+    }
+
+    // Segment cap and reservation: alternating GFX <-> COMPUTE never strands on COMPUTE at cap.
+    uint32_t out = 99;
+    assert(!rdna4mtl4_segment_next(RDNA4MTL4_FAM_GFX, RDNA4MTL4_FAM_COMPUTE, 0, 0, &out) && out == 0);
+    assert(rdna4mtl4_segment_next(RDNA4MTL4_FAM_GFX, RDNA4MTL4_FAM_GFX, 0, RDNA4MTL4_MAX_SEGMENTS, &out) && out == 1);
+    assert(!rdna4mtl4_segment_next(RDNA4MTL4_FAM_GFX, RDNA4MTL4_FAM_GFX, 1, RDNA4MTL4_MAX_SEGMENTS, &out) && out == 1);
+
+    // Starting on GFX and alternating hits the reserved GFX slot at nseg=7 and stays GFX thereafter.
+    rdna4mtl4_family cur = RDNA4MTL4_FAM_GFX;
+    uint32_t nseg = 1;
+    for (int step = 0; step < 12; ++step) {
+        const rdna4mtl4_family want = (step & 1) ? RDNA4MTL4_FAM_GFX : RDNA4MTL4_FAM_COMPUTE;
+        if (rdna4mtl4_segment_next(cur, want, nseg, RDNA4MTL4_MAX_SEGMENTS, &out)) {
+            assert(out == nseg + 1);
+            nseg = out;
+            cur = want;
+        } else if (cur != want) {
+            assert(cur == RDNA4MTL4_FAM_GFX && nseg >= RDNA4MTL4_MAX_SEGMENTS - 1);
+        }
+    }
+    assert(cur == RDNA4MTL4_FAM_GFX && nseg == RDNA4MTL4_MAX_SEGMENTS - 1);
+
+    // Starting on COMPUTE fills all 8 slots ending on GFX, then stays GFX on overflow.
+    cur = RDNA4MTL4_FAM_COMPUTE;
+    nseg = 1;
+    for (int step = 0; step < 12; ++step) {
+        const rdna4mtl4_family want = (step & 1) ? RDNA4MTL4_FAM_COMPUTE : RDNA4MTL4_FAM_GFX;
+        if (rdna4mtl4_segment_next(cur, want, nseg, RDNA4MTL4_MAX_SEGMENTS, &out)) {
+            nseg = out;
+            cur = want;
+        } else if (cur != want) {
+            assert(cur == RDNA4MTL4_FAM_GFX && nseg == RDNA4MTL4_MAX_SEGMENTS);
+        }
+    }
+    assert(cur == RDNA4MTL4_FAM_GFX && nseg == RDNA4MTL4_MAX_SEGMENTS);
+
+    // Render -> Compute -> Compute -> Render yields 3 segments with timeline waits on both transitions.
+    const int isRenderSeq[] = {1, 0, 0, 1};
+    rdna4mtl4_family segs[RDNA4MTL4_MAX_SEGMENTS];
+    uint32_t count = 0;
+    for (size_t i = 0; i < sizeof(isRenderSeq) / sizeof(isRenderSeq[0]); ++i) {
+        const rdna4mtl4_family want = rdna4mtl4_encoder_family(0, 1, isRenderSeq[i], 0, 0, 0, 0);
+        const rdna4mtl4_family active = count ? segs[count - 1] : RDNA4MTL4_FAM_GFX;
+        if (rdna4mtl4_segment_next(active, want, count, RDNA4MTL4_MAX_SEGMENTS, &out)) {
+            segs[out - 1] = want;
+            count = out;
+        }
+    }
+    assert(count == 3);
+    assert(segs[0] == RDNA4MTL4_FAM_GFX && segs[1] == RDNA4MTL4_FAM_COMPUTE && segs[2] == RDNA4MTL4_FAM_GFX);
+    garnet_async_qorder_t qorder = {0, 0};
+    const garnet_async_submit_order_t s0 = garnet_async_qorder_next(&qorder, segs[0] == RDNA4MTL4_FAM_COMPUTE);
+    const garnet_async_submit_order_t s1 = garnet_async_qorder_next(&qorder, segs[1] == RDNA4MTL4_FAM_COMPUTE);
+    const garnet_async_submit_order_t s2 = garnet_async_qorder_next(&qorder, segs[2] == RDNA4MTL4_FAM_COMPUTE);
+    assert(s0.wait_value == 0u && s0.signal_value == 1u);
+    assert(s1.wait_value == 1u && s1.signal_value == 2u);
+    assert(s2.wait_value == 2u && s2.signal_value == 3u);
+
+    // WindowServer stays on a single GFX segment with zero cross-queue waits.
+    count = 0;
+    for (size_t i = 0; i < sizeof(isRenderSeq) / sizeof(isRenderSeq[0]); ++i) {
+        const rdna4mtl4_family want = rdna4mtl4_encoder_family(1, 1, isRenderSeq[i], 0, 0, 0, 0);
+        const rdna4mtl4_family active = count ? segs[count - 1] : RDNA4MTL4_FAM_GFX;
+        if (rdna4mtl4_segment_next(active, want, count, RDNA4MTL4_MAX_SEGMENTS, &out)) {
+            segs[out - 1] = want;
+            count = out;
+        }
+    }
+    assert(count == 1 && segs[0] == RDNA4MTL4_FAM_GFX);
 }
 
 static void test_fence_batch_dependency_plan(void) {
@@ -193,7 +342,9 @@ int main(void) {
     test_execution_barrier_and_unavailable_stages();
     test_argument_table_keeps_binding_banks_and_bounds();
     test_argument_table_distinguishes_unset_from_explicit_nil();
+    test_narrow_compute_barrier_mask_table();
+    test_encoder_family_and_segment_routing();
     test_fence_batch_dependency_plan();
-    puts("Metal 4 allocator, address lookup, stage barriers, argument tables, and batch fences passed");
+    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, and batch fences passed");
     return 0;
 }

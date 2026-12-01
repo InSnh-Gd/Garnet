@@ -6,6 +6,20 @@
 #include <string.h>
 #include <vulkan/vulkan_core.h>
 
+#include "garnet_async_compute.h"
+
+enum { RDNA4MTL4_MAX_SEGMENTS = 8 };
+
+typedef enum {
+    RDNA4MTL4_FAM_GFX = 0,
+    RDNA4MTL4_FAM_COMPUTE = 1,
+} rdna4mtl4_family;
+
+typedef struct {
+    VkCommandBuffer command;
+    rdna4mtl4_family family;
+} rdna4mtl4_segment;
+
 typedef struct {
     uint64_t generation;
     uint32_t busy;
@@ -22,7 +36,43 @@ typedef struct {
     rdna4mtl4_allocator *allocator;
     uint64_t generation;
     rdna4mtl4_command_state state;
+    uint32_t segment_count;
+    rdna4mtl4_segment segments[RDNA4MTL4_MAX_SEGMENTS];
 } rdna4mtl4_command;
+
+static inline rdna4mtl4_family rdna4mtl4_encoder_family(
+    int isWs, int asyncOn, int isRender,
+    int needsGfxOnlyOp, int argPrep, int icbOrRt, int incompatTex) {
+    if (isWs || !asyncOn || isRender || needsGfxOnlyOp)
+        return RDNA4MTL4_FAM_GFX;
+    if (garnet_async_compute_needs_gfx_fallback(1, argPrep ? 1 : 0, icbOrRt ? 1 : 0, incompatTex ? 1 : 0))
+        return RDNA4MTL4_FAM_GFX;
+    return RDNA4MTL4_FAM_COMPUTE;
+}
+
+// Reserve the final segment slot when switching to compute so a later graphics encoder can always open GFX.
+static inline int rdna4mtl4_segment_next(rdna4mtl4_family cur, rdna4mtl4_family want,
+                                         uint32_t nseg, uint32_t cap,
+                                         uint32_t *outNseg) {
+    if (!cap) {
+        if (outNseg) *outNseg = nseg;
+        return 0;
+    }
+    if (!nseg) {
+        if (outNseg) *outNseg = 1u;
+        return 1;
+    }
+    if (cur == want || nseg >= cap) {
+        if (outNseg) *outNseg = nseg;
+        return 0;
+    }
+    if (want == RDNA4MTL4_FAM_COMPUTE && nseg + 1u >= cap) {
+        if (outNseg) *outNseg = nseg;
+        return 0;
+    }
+    if (outNseg) *outNseg = nseg + 1u;
+    return 1;
+}
 
 static inline bool rdna4mtl4_allocator_reset(rdna4mtl4_allocator *allocator) {
     if (allocator->busy || allocator->generation == UINT64_MAX) return false;
@@ -35,7 +85,11 @@ static inline bool rdna4mtl4_command_begin(rdna4mtl4_command *command, rdna4mtl4
         (command->state != RDNA4MTL4_EXECUTABLE || command->generation == command->allocator->generation)))
         return false;
     ++allocator->busy;
-    *command = (rdna4mtl4_command){allocator, allocator->generation, RDNA4MTL4_RECORDING};
+    *command = (rdna4mtl4_command){
+        .allocator = allocator,
+        .generation = allocator->generation,
+        .state = RDNA4MTL4_RECORDING,
+    };
     return true;
 }
 
@@ -178,6 +232,19 @@ static inline bool rdna4mtl4_barrier(uint64_t after, uint64_t before, uint64_t v
     const VkPipelineStageFlags2 source = rdna4mtl4_stage_mask(after, enabled_optional);
     const VkPipelineStageFlags2 destination = rdna4mtl4_stage_mask(before, enabled_optional);
     if (!source || !destination) return false;
+    if (after == RDNA4MTL4_STAGE_DISPATCH && before == RDNA4MTL4_STAGE_DISPATCH &&
+        visibility == RDNA4MTL4_VISIBILITY_DEVICE) {
+        *out = (VkMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        };
+        return true;
+    }
     *out = (VkMemoryBarrier2){
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = source, .dstStageMask = destination,
@@ -211,6 +278,7 @@ typedef struct {
 typedef struct {
     uint32_t buffers, textures, samplers;
     bool initialize_nil, attribute_strides;
+    uint64_t generation;
     rdna4mtl4_binding slots[RDNA4MTL4_MAX_BUFFERS + RDNA4MTL4_MAX_TEXTURES + RDNA4MTL4_MAX_SAMPLERS];
 } rdna4mtl4_arguments;
 
@@ -219,7 +287,8 @@ static inline bool rdna4mtl4_arguments_init(rdna4mtl4_arguments *table, uint64_t
     if (buffers > RDNA4MTL4_MAX_BUFFERS || textures > RDNA4MTL4_MAX_TEXTURES || samplers > RDNA4MTL4_MAX_SAMPLERS)
         return false;
     *table = (rdna4mtl4_arguments){.buffers = (uint32_t)buffers, .textures = (uint32_t)textures,
-        .samplers = (uint32_t)samplers, .initialize_nil = initialize_nil, .attribute_strides = attribute_strides};
+        .samplers = (uint32_t)samplers, .initialize_nil = initialize_nil,
+        .attribute_strides = attribute_strides, .generation = 1};
     return true;
 }
 
@@ -243,6 +312,7 @@ static inline bool rdna4mtl4_argument_write(rdna4mtl4_arguments *table, uint64_t
     if (slot < 0 || (binding.kind == RDNA4MTL4_ADDRESS_STRIDED && !table->attribute_strides)) return false;
     if (binding.kind != RDNA4MTL4_ADDRESS_STRIDED) binding.stride = 0;
     table->slots[slot] = binding.value ? binding : (rdna4mtl4_binding){.kind = RDNA4MTL4_NIL};
+    if (!++table->generation) ++table->generation;
     return true;
 }
 

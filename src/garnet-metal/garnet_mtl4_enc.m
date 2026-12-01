@@ -12,6 +12,18 @@
 NS_ASSUME_NONNULL_BEGIN
 
 API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4ArgumentTable (GarnetGeneration)
+- (uint64_t)rdna4Generation;
+- (BOOL)rdna4HasTextureCapacity;
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface NSObject (GarnetMTL4SegmentFallback)
+- (rdna4mtl4_family)rdna4CurrentFamily;
+- (nullable RDNA4CommandBuffer *)rdna4SwitchActiveEncoderToGfx:(id<MTL4CommandEncoder>)encoder;
+@end
+
+API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4Encoder : NSObject <MTL4CommandEncoder> {
     RDNA4CommandBuffer *_recording;
     id<MTLCommandEncoder> _legacy;
@@ -98,7 +110,7 @@ static id<MTLBuffer> rdna4_mtl4_indirect_buffer(id device, uint64_t address, siz
 typedef struct { uint32_t buffers, textures, samplers; } RDNA4MTL4BindingCounts;
 
 API_AVAILABLE(macos(26.0))
-static void rdna4_mtl4_bind(id encoder, id device, RDNA4MTL4ArgumentTable * _Nullable table, RDNA4MTL4BindingCounts *bound,
+static uint64_t rdna4_mtl4_bind(id encoder, id device, RDNA4MTL4ArgumentTable * _Nullable table, RDNA4MTL4BindingCounts *bound,
     SEL setBuffer, SEL _Nullable setStridedBuffer, SEL setTexture, SEL setSampler) {
     const rdna4mtl4_arguments arguments = table ? [table rdna4Snapshot] : (rdna4mtl4_arguments){0};
     for (uint32_t index = 0; index < MAX(bound->buffers, arguments.buffers); ++index) {
@@ -134,6 +146,7 @@ static void rdna4_mtl4_bind(id encoder, id device, RDNA4MTL4ArgumentTable * _Nul
         ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(encoder, setSampler, sampler, index);
     }
     *bound = (RDNA4MTL4BindingCounts){arguments.buffers, arguments.textures, arguments.samplers};
+    return arguments.generation;
 }
 
 API_AVAILABLE(macos(26.0))
@@ -144,31 +157,156 @@ API_AVAILABLE(macos(26.0))
 #pragma clang diagnostic ignored "-Wprotocol"
 @implementation RDNA4MTL4ComputeCommandEncoder {
     RDNA4MTL4ArgumentTable *_table;
+    RDNA4MTL4ArgumentTable *_boundTable;
+    uint64_t _boundGeneration;
+    BOOL _hasBound;
     RDNA4MTL4BindingCounts _bound;
+    id<MTLComputePipelineState> _pipeline;
+    NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES];
+    uint32_t _tgMemMask;
     id<MTLBlitCommandEncoder> _blit;
     GarnetAccelerationStructureCommandEncoder *_acceleration;
 }
 - (MTLStages)stages {
     return MTLStageDispatch | MTLStageBlit | (RDNA4R.accelStruct ? MTLStageAccelerationStructure : 0);
 }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
+    [self rdna4CheckEncoding];
+    _pipeline = pipeline;
+    [(id<MTLComputeCommandEncoder>)_legacy setComputePipelineState:pipeline];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    [self rdna4CheckEncoding];
+    if (index < RDNA4_ICB_MAX_TG_MEM_INDICES) {
+        _tgMemLengths[index] = length;
+        _tgMemMask |= 1u << index;
+    }
+    [(id<MTLComputeCommandEncoder>)_legacy setThreadgroupMemoryLength:length atIndex:index];
+}
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)table {
     [self rdna4CheckEncoding];
     _table = rdna4_mtl4_table(table, _recording.device);
 }
+- (void)rdna4SwitchToGfxIfCompute {
+    if ([(id)self.commandBuffer rdna4CurrentFamily] != RDNA4MTL4_FAM_COMPUTE) return;
+    [_blit endEncoding];
+    [_acceleration endEncoding];
+    _blit = nil;
+    _acceleration = nil;
+    [_legacy endEncoding];
+    RDNA4CommandBuffer *gfx = [(id)self.commandBuffer rdna4SwitchActiveEncoderToGfx:self];
+    if (!gfx) [NSException raise:NSInternalInconsistencyException format:@"Cannot switch Metal 4 compute encoder to graphics segment"];
+    _recording = gfx;
+    _legacy = (id)[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:_recording dispatchType:MTLDispatchTypeConcurrent];
+    if (!_legacy) [NSException raise:NSInternalInconsistencyException format:@"Cannot recreate Metal 4 compute encoder on graphics segment"];
+    _bound = (RDNA4MTL4BindingCounts){0};
+    _boundTable = nil;
+    _boundGeneration = 0;
+    _hasBound = NO;
+    if (_pipeline) [(id<MTLComputeCommandEncoder>)_legacy setComputePipelineState:_pipeline];
+    for (uint32_t i = 0; i < RDNA4_ICB_MAX_TG_MEM_INDICES; ++i) {
+        if (_tgMemMask & (1u << i))
+            [(id<MTLComputeCommandEncoder>)_legacy setThreadgroupMemoryLength:_tgMemLengths[i] atIndex:i];
+    }
+}
+- (void)rdna4PrepareComputeQueueForDispatch:(BOOL)isIcb {
+    if ([(id)self.commandBuffer rdna4CurrentFamily] != RDNA4MTL4_FAM_COMPUTE) return;
+    RDNA4ComputePipelineState *pso = [_pipeline isKindOfClass:RDNA4ComputePipelineState.class]
+        ? (RDNA4ComputePipelineState *)_pipeline : nil;
+    const RDNA4ArgumentTables *argTables = pso ? [pso argumentTables] : NULL;
+    const int argPrep = ((argTables && argTables->active) || (pso && [pso rdna4HasAddressRegistry]) ||
+        [_recording rdna4HasResidency] || rdna4_rt_any_arg_owners()) ? 1 : 0;
+    const int icbOrRt = (isIcb || rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? 1 : 0;
+    int incompatTex = 0;
+    const BOOL checkTex = !argPrep && !icbOrRt && _table && [_table rdna4HasTextureCapacity];
+    rdna4mtl4_arguments texArgs = {0};
+    if (checkTex) {
+        texArgs = [_table rdna4Snapshot];
+        for (uint32_t index = 0; index < texArgs.textures; ++index) {
+            rdna4mtl4_binding binding = {0};
+            if (!rdna4mtl4_argument_read(&texArgs, RDNA4MTL4_TEXTURE, index, &binding) || !binding.value) continue;
+            id resource = rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
+            if (![resource isKindOfClass:RDNA4Texture.class]) continue;
+            RDNA4Texture *t = (RDNA4Texture *)resource;
+            const int isIos = ([t rdna4IsIOS] || [t rdna4IsDisp]) ? 1 : 0;
+            const int isDs = ([t rdna4Aspects] & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ? 1 : 0;
+            const VkImageLayout curL = [t layout];
+            const int inAtt = (curL == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                               curL == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ? 1 : 0;
+            if (!garnet_async_compute_texture_ok(isIos, isDs, inAtt)) {
+                incompatTex = 1;
+                break;
+            }
+        }
+    }
+    const rdna4mtl4_family want = rdna4mtl4_encoder_family(
+        rdna4_is_ws() ? 1 : 0, 1, 0, 0, argPrep, icbOrRt, incompatTex);
+    if (want == RDNA4MTL4_FAM_GFX) {
+        [self rdna4SwitchToGfxIfCompute];
+        return;
+    }
+    // Pre-transition compatible textures on compute queue so legacy RDNA4ComputeEncoder skips graphics stage barriers.
+    if (checkTex && pso) {
+        const RDNA4PB *pb = [pso pb];
+        const uint32_t npb = [pso npb];
+        for (uint32_t i = 0; i < npb; ++i) {
+            const BOOL isSampled = (pb[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                pb[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) && pb[i].binding >= 32 && pb[i].binding < 160;
+            const BOOL isStorage = (pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) && pb[i].binding >= 480 && pb[i].binding < 608;
+            if (!isSampled && !isStorage) continue;
+            const uint32_t base = isSampled ? (pb[i].binding - 32u) : (pb[i].binding - 480u);
+            const VkImageLayout targetLayout = (isStorage || pb[i].gpuArguments)
+                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            for (uint32_t k = 0; k < pb[i].count; ++k) {
+                rdna4mtl4_binding binding = {0};
+                if (!rdna4mtl4_argument_read(&texArgs, RDNA4MTL4_TEXTURE, base + k, &binding) || !binding.value) continue;
+                id resource = rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
+                if ([resource isKindOfClass:RDNA4Texture.class])
+                    rdna4_tex_to_compute([_recording vk], (RDNA4Texture *)resource, targetLayout);
+            }
+        }
+    }
+}
 - (void)rdna4Bind {
     [self rdna4CheckEncoding];
-    rdna4_mtl4_bind(_legacy, _recording.device, _table, &_bound, @selector(setBuffer:offset:atIndex:),
-        @selector(setBuffer:offset:attributeStride:atIndex:), @selector(setTexture:atIndex:), @selector(setSamplerState:atIndex:));
+    const uint64_t gen = _table ? [_table rdna4Generation] : 0;
+    if (_hasBound && _table == _boundTable && gen == _boundGeneration) return;
+    _hasBound = NO;
+    const uint64_t applied = rdna4_mtl4_bind(_legacy, _recording.device, _table, &_bound,
+        @selector(setBuffer:offset:atIndex:),
+        @selector(setBuffer:offset:attributeStride:atIndex:),
+        @selector(setTexture:atIndex:), @selector(setSamplerState:atIndex:));
+    _boundTable = _table;
+    _boundGeneration = applied;
+    _hasBound = YES;
+}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before
+                visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self rdna4CheckEncoding];
+    if ([(id)self.commandBuffer rdna4CurrentFamily] == RDNA4MTL4_FAM_COMPUTE) {
+        const uint64_t compMask = RDNA4MTL4_STAGE_DISPATCH | RDNA4MTL4_STAGE_BLIT;
+        const BOOL afterGfx = after != (uint64_t)INT64_MAX && (after & ~compMask) != 0;
+        const BOOL beforeGfx = before != (uint64_t)INT64_MAX && (before & ~compMask) != 0;
+        if (afterGfx || beforeGfx) [self rdna4SwitchToGfxIfCompute];
+    }
+    [super barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:visibility];
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:NO];
     [self rdna4Bind];
     [(id<MTLComputeCommandEncoder>)_legacy dispatchThreads:grid threadsPerThreadgroup:local];
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:NO];
     [self rdna4Bind];
     [(id<MTLComputeCommandEncoder>)_legacy dispatchThreadgroups:grid threadsPerThreadgroup:local];
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerThreadgroup:(MTLSize)local {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:NO];
     [self rdna4Bind];
     VkDeviceSize offset;
     id<MTLBuffer> buffer = rdna4_mtl4_indirect_buffer(_recording.device, address, sizeof(MTLDispatchThreadgroupsIndirectArguments), &offset);
@@ -176,10 +314,14 @@ API_AVAILABLE(macos(26.0))
         indirectBufferOffset:offset threadsPerThreadgroup:local];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:YES];
     [self rdna4Bind];
     [(id<MTLComputeCommandEncoder>)_legacy executeCommandsInBuffer:buffer withRange:range];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(MTLGPUAddress)address {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:YES];
     [self rdna4Bind];
     VkDeviceSize offset;
     id<MTLBuffer> range = rdna4_mtl4_indirect_buffer(_recording.device, address, sizeof(MTLIndirectCommandBufferExecutionRange), &offset);
@@ -189,12 +331,14 @@ API_AVAILABLE(macos(26.0))
     [self rdna4CheckEncoding];
     if (granularity != MTL4TimestampGranularityRelaxed && granularity != MTL4TimestampGranularityPrecise)
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 timestamp granularity"];
+    if (!RDNA4R.timestampComputeAndGraphics) [self rdna4SwitchToGfxIfCompute];
     [self.commandBuffer writeTimestampIntoHeap:heap atIndex:index];
 }
 - (GarnetAccelerationStructureCommandEncoder *)rdna4AccelerationEncoder {
     [self rdna4CheckEncoding];
     if (!RDNA4R.accelStruct)
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 acceleration structures are unavailable"];
+    [self rdna4SwitchToGfxIfCompute];
     if (!_acceleration) _acceleration = [[GarnetAccelerationStructureCommandEncoder alloc]
         initWithCommandBuffer:_recording descriptor:nil];
     return _acceleration;
@@ -243,19 +387,21 @@ static BOOL rdna4_mtl4_compute_is_blit_sel(SEL selector) {
         selector == @selector(resetCommandsInBuffer:withRange:) || selector == @selector(optimizeIndirectCommandBuffer:withRange:) ||
         selector == @selector(copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:);
 }
+static BOOL rdna4_mtl4_compute_is_gfx_blit_sel(SEL selector) {
+    return selector != @selector(copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:) &&
+           selector != @selector(fillBuffer:range:value:);
+}
 - (BOOL)respondsToSelector:(SEL)selector {
     if ([super respondsToSelector:selector]) return YES;
-    if (selector == @selector(setComputePipelineState:) || selector == @selector(setThreadgroupMemoryLength:atIndex:))
-        return [_legacy respondsToSelector:selector];
     return rdna4_mtl4_compute_is_blit_sel(selector) && [RDNA4BlitEncoder instancesRespondToSelector:selector];
 }
 - (id)forwardingTargetForSelector:(SEL)selector {
     [self rdna4CheckEncoding];
     if (rdna4_mtl4_compute_is_blit_sel(selector)) {
+        if (rdna4_mtl4_compute_is_gfx_blit_sel(selector)) [self rdna4SwitchToGfxIfCompute];
         if (!_blit) _blit = (id<MTLBlitCommandEncoder>)[[RDNA4BlitEncoder alloc] initWithCommandBuffer:_recording blit:0];
         if ([_blit respondsToSelector:selector]) return _blit;
     }
-    if (selector == @selector(setComputePipelineState:) || selector == @selector(setThreadgroupMemoryLength:atIndex:)) return _legacy;
     return [super forwardingTargetForSelector:selector];
 }
 - (void)endEncoding {
@@ -263,6 +409,11 @@ static BOOL rdna4_mtl4_compute_is_blit_sel(SEL selector) {
     [_acceleration endEncoding];
     _blit = nil;
     _acceleration = nil;
+    _table = nil;
+    _boundTable = nil;
+    _pipeline = nil;
+    _boundGeneration = 0;
+    _hasBound = NO;
     [super endEncoding];
 }
 @end
