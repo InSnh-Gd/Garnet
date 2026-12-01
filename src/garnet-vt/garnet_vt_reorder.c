@@ -44,8 +44,8 @@ int garnet_vt_timestamp_compare(struct garnet_vt_timestamp a, struct garnet_vt_t
 }
 
 size_t garnet_vt_av1_write_show_existing_obu(uint8_t mapIdx, uint8_t out[3]) {
-    /* OBU_FRAME_HEADER (type=3, has_size_field=1), size=1, show_existing_frame=1 + mapIdx + trailing_one_bit. */
-    out[0] = 0x32u;
+    /* OBU_FRAME_HEADER (type=3, has_size_field=1 -> (3<<3)|2 = 0x1A), size=1, show_existing_frame=1 + mapIdx + trailing_one_bit. */
+    out[0] = 0x1Au;
     out[1] = 0x01u;
     out[2] = (uint8_t)(0x88u | ((mapIdx & 7u) << 4));
     return 3u;

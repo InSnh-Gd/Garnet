@@ -2112,8 +2112,8 @@ static void test_encoder_min_extent_rgba_and_bframe_reorder(void) {
     }
     uint8_t showObu[3];
     assert(garnet_vt_av1_write_show_existing_obu(1, showObu) == 3);
-    assert(showObu[0] == 0x32u && showObu[1] == 0x01u && showObu[2] == 0x98u);
-    assert(garnet_vt_av1_write_show_existing_obu(0, showObu) == 3 && showObu[2] == 0x88u);
+    assert(showObu[0] == 0x1Au && showObu[1] == 0x01u && showObu[2] == 0x98u);
+    assert(garnet_vt_av1_write_show_existing_obu(0, showObu) == 3 && showObu[0] == 0x1Au && showObu[2] == 0x88u);
 
     /* Mock Vulkan H.264 B-slice and AV1 bidirectional compound command recording */
     const struct garnet_video_device dev = make_mock_device();
