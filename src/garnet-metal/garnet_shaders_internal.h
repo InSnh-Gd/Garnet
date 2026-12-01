@@ -77,6 +77,8 @@
 - (NSString *)label;
 - (void)setLabel:(NSString *)label;
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
+- (dispatch_data_t)airData NS_RETURNS_RETAINED;
+- (NSString *)libraryPath;
 - (NSArray<NSDictionary *> *)rdna4PayloadModules;
 - (NSArray<NSString *> *)rdna4ExportedSymbols;
 - (BOOL)rdna4HasExportedSymbol:(NSString *)symbol;

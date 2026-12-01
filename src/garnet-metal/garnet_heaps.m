@@ -780,7 +780,21 @@ static uint64_t rdna4_heap_completed_serial(void) {
     }
 }
 - (NSUInteger)setPurgeableState:(NSUInteger)st {
-    @synchronized (self) { NSUInteger prev = _purge; if (st >= 2 && st <= 4) _purge = st; RDNA4_ONCE("heap setPurgeableState: tracked as a flag only (no memory is ever reclaimed)"); return prev; }
+    @synchronized (self) {
+        NSUInteger prev = _purge;
+        if (st >= 2 && st <= 4) _purge = st;
+        if (st == 4) {
+            // MTLPurgeableStateEmpty: reap finished leases and reclaim idle warm slabs
+            // (blocks with any live/in-flight lease, open handle, or placement backing stay intact).
+            [self rdna4CollectLocked];
+            rdna4hb_reclaim emptyBlock;
+            while (rdna4hb_take_reclaimable_ex(&_hb, 0, &emptyBlock))
+                [self rdna4FreeBlockLocked:emptyBlock];
+            if (_hb.size > (uint64_t)_size)
+                _hb.size = _hb.backing > (uint64_t)_size ? _hb.backing : (uint64_t)_size;
+        }
+        return prev;
+    }
 }
 - (void)rdna4TrackResource:(id)resource {
     if (!resource) return;

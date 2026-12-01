@@ -158,13 +158,28 @@ static BOOL rdna4_dl_append_unique_module(rdna4dl_container_t *container,
     NSMutableArray<NSDictionary *> *mods = [NSMutableArray arrayWithCapacity:_container.module_count];
     for (uint32_t i = 0; i < _container.module_count; i++) {
         const rdna4dl_module_t *m = &_container.modules[i];
-        NSData *d = [NSData dataWithBytes:m->data length:m->size];
+        NSData *d = nil;
+        uint32_t outKind = m->kind;
+        if (m->kind == RDNA4DL_PAYLOAD_AIR_BITCODE && _container.install_name && _container.install_name[0]) {
+            uint8_t *mtlbBuf = NULL;
+            size_t mtlbLen = 0u;
+            if (rdna4dl_wrap_dynamic_metallib(_container.install_name,
+                                              (const char *const *)_container.symbols,
+                                              _container.symbol_count,
+                                              m->data, m->size,
+                                              &mtlbBuf, &mtlbLen) == RDNA4DL_OK &&
+                mtlbBuf && mtlbLen) {
+                d = [NSData dataWithBytesNoCopy:mtlbBuf length:mtlbLen freeWhenDone:YES];
+                outKind = RDNA4DL_PAYLOAD_METALLIB;
+            }
+        }
+        if (!d) d = [NSData dataWithBytes:m->data length:m->size];
         if (!d) continue;
         NSString *sha = rdna4_sha256hex(d);
         NSString *mname = (_container.module_count == 1u)
             ? (_installName ?: @"dylib")
             : [NSString stringWithFormat:@"%@#%u", _installName ?: @"dylib", i];
-        [mods addObject:@{ @"name": mname, @"kind": @(m->kind), @"data": d, @"sha": sha }];
+        [mods addObject:@{ @"name": mname, @"kind": @(outKind), @"data": d, @"sha": sha }];
     }
     _modulesCache = [mods copy];
 
@@ -389,6 +404,22 @@ RDNA4_DNR(RDNA4DynamicLibrary)
 - (NSString *)installName { return _installName; }
 - (NSString *)label { [_lock lock]; NSString *l = _lbl; [_lock unlock]; return l; }
 - (void)setLabel:(NSString *)label { [_lock lock]; _lbl = [label copy]; [_lock unlock]; }
+// Metal.framework MTLCompilerService SPI for MTLCompileOptions.libraries: must return a +1 retained dispatch_data_t.
+- (dispatch_data_t)airData NS_RETURNS_RETAINED {
+    [_lock lock];
+    dispatch_data_t result = nil;
+    for (uint32_t i = 0; i < _container.module_count; i++) {
+        const rdna4dl_module_t *m = &_container.modules[i];
+        if ((m->kind == RDNA4DL_PAYLOAD_AIR_BITCODE || m->kind == RDNA4DL_PAYLOAD_METALLIB) &&
+            m->data && m->size > 0) {
+            result = dispatch_data_create(m->data, m->size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            break;
+        }
+    }
+    [_lock unlock];
+    return result;
+}
+- (NSString *)libraryPath { return nil; }
 - (NSArray<NSDictionary *> *)rdna4PayloadModules { return _modulesCache ?: @[]; }
 - (NSArray<NSString *> *)rdna4ExportedSymbols { return _symbolsCache ?: @[]; }
 

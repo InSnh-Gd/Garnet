@@ -165,14 +165,14 @@ int main(int argc, char **argv) {
         NSString *dynSrc =
             @"#include <metal_stdlib>\n"
              "using namespace metal;\n"
-             "[[visible]] uint dyn_compute_xform(uint v, uint idx) {\n"
+             "uint dyn_compute_xform(uint v, uint idx) {\n"
              "    return v * 5u + idx * 3u + 11u;\n"
              "}\n"
-             "[[visible]] float4 dyn_vertex_pos(uint vid) {\n"
+             "float4 dyn_vertex_pos(uint vid) {\n"
              "    float2 p[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };\n"
              "    return float4(p[vid], 0.0f, 1.0f);\n"
              "}\n"
-             "[[visible]] float4 dyn_fragment_shade(float4 base) {\n"
+             "float4 dyn_fragment_shade(float4 base) {\n"
              "    return float4(base.r * 0.5f + 0.25f, base.g + 0.5f, base.b * 0.25f + 0.75f, 1.0f);\n"
              "}\n";
 
@@ -213,13 +213,12 @@ int main(int argc, char **argv) {
                 [NSString stringWithFormat:@"reloaded installName mismatch: %@", reloaded.installName]);
 
         // 1. Compute + Vertex + Fragment caller library using dynamic library symbols.
-        NSString *declQual = reference ? @"extern" : @"[[visible]]";
-        NSString *callerSrc = [NSString stringWithFormat:
+        NSString *callerSrc =
             @"#include <metal_stdlib>\n"
              "using namespace metal;\n"
-             "%@ uint dyn_compute_xform(uint v, uint idx);\n"
-             "%@ float4 dyn_vertex_pos(uint vid);\n"
-             "%@ float4 dyn_fragment_shade(float4 base);\n"
+             "extern uint dyn_compute_xform(uint v, uint idx);\n"
+             "extern float4 dyn_vertex_pos(uint vid);\n"
+             "extern float4 dyn_fragment_shade(float4 base);\n"
              "kernel void dl_compute_main(device const uint *inA [[buffer(0)]],\n"
              "                            device uint *outB [[buffer(1)]],\n"
              "                            uint gid [[thread_position_in_grid]]) {\n"
@@ -230,11 +229,11 @@ int main(int argc, char **argv) {
              "}\n"
              "fragment float4 dl_fs_main(float4 pos [[position]]) {\n"
              "    return dyn_fragment_shade(float4(0.5f, 0.0f, 0.5f, 1.0f));\n"
-             "}\n", declQual, declQual, declQual];
+             "}\n";
 
         MTLCompileOptions *callerOpts = [MTLCompileOptions new];
         callerOpts.languageVersion = MTLLanguageVersion2_4;
-        if (reference) callerOpts.libraries = @[ reloaded ];
+        callerOpts.libraries = @[ reloaded ];
         id<MTLLibrary> callerLib = [dev newLibraryWithSource:callerSrc options:callerOpts error:&err];
         require(callerLib != nil, [NSString stringWithFormat:@"compile caller library failed: %@", err]);
 
@@ -338,7 +337,7 @@ int main(int argc, char **argv) {
             NSString *wrongDynSrc =
                 @"#include <metal_stdlib>\n"
                  "using namespace metal;\n"
-                 "[[visible]] uint unrelated_sym(uint x) { return x + 1u; }\n";
+                 "uint unrelated_sym(uint x) { return x + 1u; }\n";
             MTLCompileOptions *wrongOpts = [MTLCompileOptions new];
             wrongOpts.languageVersion = MTLLanguageVersion2_4;
             wrongOpts.libraryType = MTLLibraryTypeDynamic;
@@ -348,8 +347,29 @@ int main(int argc, char **argv) {
             id<MTLDynamicLibrary> wrongDyn = [dev newDynamicLibrary:wrongMtllib error:&err];
             require(wrongDyn != nil, @"newDynamicLibrary for wrong library failed");
 
+            MTLCompileOptions *badCallerOpts = [MTLCompileOptions new];
+            badCallerOpts.languageVersion = MTLLanguageVersion2_4;
+            badCallerOpts.libraries = @[ wrongDyn ];
+            NSError *ce = nil;
+            id<MTLLibrary> badLib = [dev newLibraryWithSource:callerSrc options:badCallerOpts error:&ce];
+            require(badLib == nil && ce != nil,
+                    [NSString stringWithFormat:@"missing dynlib symbol must fail caller compile, got lib=%@ err=%@", badLib, ce]);
+
+            NSString *missingVisSrc =
+                @"#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "[[visible]] uint missing_vis_sym(uint x);\n"
+                 "kernel void dl_missing_vis(device uint *outB [[buffer(0)]],\n"
+                 "                           uint gid [[thread_position_in_grid]]) {\n"
+                 "    outB[gid] = missing_vis_sym(gid);\n"
+                 "}\n";
+            id<MTLLibrary> missingVisLib = [dev newLibraryWithSource:missingVisSrc options:stdOpts error:&err];
+            require(missingVisLib != nil, @"compile missing-visible caller failed");
+            id<MTLFunction> missingVisFn = [missingVisLib newFunctionWithName:@"dl_missing_vis"];
+            require(missingVisFn != nil, @"dl_missing_vis function missing");
+
             MTLComputePipelineDescriptor *badCpd = [MTLComputePipelineDescriptor new];
-            badCpd.computeFunction = computeFn;
+            badCpd.computeFunction = missingVisFn;
             badCpd.preloadedLibraries = @[ wrongDyn ];
             NSError *me = nil;
             id<MTLComputePipelineState> badPso =

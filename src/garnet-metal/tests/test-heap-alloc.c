@@ -768,6 +768,21 @@ static void test_warm_slab_retention_and_linear_eviction(void) {
     CHECK("cursor pass saw both once and evicted only detached block B",
           seen == 2 && evicted == 1 && rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == blkB && hb.nblk == 1,
           "seen=%zu evicted=%zu nblk=%zu", seen, evicted, hb.nblk);
+    // 4. Explicit purge (keep_slabs=0) refuses a block while an alias handle is still open,
+    //    then reclaims it once the last alias handle closes and its retired lease finalizes.
+    CHECK("purge refuses warm slab while alias handle remains open",
+          !rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && hb.nblk == 1 && hb.backing == 2 * MIB,
+          "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
+    rdna4hb_handle_close(&hb, blkA);
+    rdna4hb_finalized_retired(&hb, lA);
+    CHECK("keep_slabs=1 retains idle slab after last alias handle closes",
+          !rdna4hb_take_reclaimable_ex(&hb, 1, &rec) && hb.nblk == 1 && hb.backing == 2 * MIB &&
+              rdna4hb_live_bytes(&hb) == 0,
+          "nblk=%zu backing=%llu live=%llu", hb.nblk, (unsigned long long)hb.backing,
+          (unsigned long long)rdna4hb_live_bytes(&hb));
+    CHECK("explicit purge (keep_slabs=0) reclaims idle slab to zero backing",
+          rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == blkA && hb.nblk == 0 && hb.backing == 0,
+          "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
     rdna4hb_destroy(&hb);
 }
 

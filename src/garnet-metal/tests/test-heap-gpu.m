@@ -755,9 +755,13 @@ static void testAliasCycles(id<MTLDevice> device, id<MTLCommandQueue> queue) {
         [aliases removeAllObjects];
         aliases = nil;
         require(heap.usedSize == 0, "alias-cycle heap leaked logical usage");
-        if (!gReferenceMode)
+        if (!gReferenceMode) {
+            require(backingInUse(heap) == 0 && backingBytes(heap) <= physical,
+                    "released alias handles leaked in-use or extra physical backing");
+            [heap setPurgeableState:MTLPurgeableStateEmpty];
             require(backingBytes(heap) == 0,
                     "released alias handles did not reclaim physical backing");
+        }
         heap = nil;
         readback = nil;
     }

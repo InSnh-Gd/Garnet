@@ -725,6 +725,94 @@ static void test_source_pins(const char *src_dir) {
     }
 }
 
+static void test_wrap_dynamic_metallib(void) {
+    // 1. Raw BC\xc0\xde bitcode gets a 20-byte 0x0b17c0de wrapper inside a MTLB file_type=2 container.
+    const uint8_t raw_bc[28] = {
+        0x42u, 0x43u, 0xC0u, 0xDEu, 0x21u, 0x0Cu, 0x00u, 0x00u,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+        0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+        0xAAu, 0xBBu, 0xCCu, 0xDDu
+    };
+    const char *iname = "@executable_path/libgarnet_wrap.metallib";
+    const char *syms[2] = { "_Z17dyn_compute_xformjj", "_Z14dyn_vertex_posj" };
+    uint8_t *mtlb = NULL;
+    size_t mtlb_len = 0u;
+    rdna4dl_status_t st = rdna4dl_wrap_dynamic_metallib(iname, syms, 2u, raw_bc, sizeof raw_bc, &mtlb, &mtlb_len);
+    CHECK(st == RDNA4DL_OK && mtlb != NULL && mtlb_len > 0x58u, "wrap raw bitcode into dynamic MTLB succeeds");
+    if (mtlb && mtlb_len >= 0x58u) {
+        CHECK(memcmp(mtlb, "MTLB", 4u) == 0 && mtlb[10] == 2u, "MTLB magic and file_type=2 (Dynamic)");
+        uint64_t fsz = rdna4dl_get_u64(mtlb + 16u);
+        uint64_t list_off = rdna4dl_get_u64(mtlb + 24u);
+        uint64_t list_sz = rdna4dl_get_u64(mtlb + 32u);
+        uint64_t pub_off = rdna4dl_get_u64(mtlb + 40u);
+        uint64_t pub_sz = rdna4dl_get_u64(mtlb + 48u);
+        uint64_t priv_off = rdna4dl_get_u64(mtlb + 56u);
+        uint64_t priv_sz = rdna4dl_get_u64(mtlb + 64u);
+        uint64_t bc_off = rdna4dl_get_u64(mtlb + 72u);
+        uint64_t bc_sz = rdna4dl_get_u64(mtlb + 80u);
+        CHECK(fsz == (uint64_t)mtlb_len && list_off == 0x58u && pub_sz == 16u && priv_sz == 16u,
+              "MTLB header sizes and offsets match 2 exported functions");
+        CHECK(bc_sz == 20u + sizeof raw_bc && bc_off + bc_sz < fsz &&
+              rdna4dl_get_u32(mtlb + list_off) == 2u &&
+              pub_off == list_off + 4u + list_sz + 26u && priv_off == pub_off + pub_sz,
+              "MTLB section layout places wrapped bitcode and HDYN extended header");
+        CHECK(mtlb[bc_off + 0u] == 0xDEu && mtlb[bc_off + 1u] == 0xC0u &&
+              mtlb[bc_off + 2u] == 0x17u && mtlb[bc_off + 3u] == 0x0Bu &&
+              rdna4dl_get_u32(mtlb + bc_off + 8u) == 20u &&
+              rdna4dl_get_u32(mtlb + bc_off + 12u) == sizeof raw_bc &&
+              memcmp(mtlb + bc_off + 20u, raw_bc, sizeof raw_bc) == 0,
+              "raw bitcode wrapped with 20-byte 0x0b17c0de header");
+        // Extended header HDYN tag points to trailing HDYN region containing installName.
+        const uint8_t *ext = mtlb + list_off + 4u + list_sz;
+        CHECK(memcmp(ext, "HDYN", 4u) == 0 && memcmp(ext + 22u, "ENDT", 4u) == 0,
+              "MTLB extended header contains HDYN + ENDT");
+        uint64_t hdyn_off = rdna4dl_get_u64(ext + 6u);
+        uint64_t hdyn_len = rdna4dl_get_u64(ext + 14u);
+        CHECK(hdyn_off == bc_off + bc_sz && hdyn_off + hdyn_len == fsz &&
+              memcmp(mtlb + hdyn_off, "NAME", 4u) == 0 &&
+              memcmp(mtlb + hdyn_off + 6u, iname, strlen(iname) + 1u) == 0,
+              "HDYN region records NUL-terminated installName");
+        // Verify existing MTLB passes through byte-for-byte unchanged.
+        uint8_t *pass = NULL;
+        size_t pass_len = 0u;
+        CHECK(rdna4dl_wrap_dynamic_metallib(iname, syms, 2u, mtlb, mtlb_len, &pass, &pass_len) == RDNA4DL_OK &&
+              pass != NULL && pass_len == mtlb_len && memcmp(pass, mtlb, mtlb_len) == 0,
+              "existing MTLB payload passes through unchanged");
+        free(pass);
+    }
+    free(mtlb);
+
+    // 2. Already-wrapped 0x0b17c0de bitcode is not double-wrapped, and 0 symbols stay valid.
+    uint8_t wrapped_bc[20u + sizeof raw_bc];
+    wrapped_bc[0] = 0xDEu; wrapped_bc[1] = 0xC0u; wrapped_bc[2] = 0x17u; wrapped_bc[3] = 0x0Bu;
+    rdna4dl_put_u32(wrapped_bc + 4u, 0u);
+    rdna4dl_put_u32(wrapped_bc + 8u, 20u);
+    rdna4dl_put_u32(wrapped_bc + 12u, (uint32_t)sizeof raw_bc);
+    rdna4dl_put_u32(wrapped_bc + 16u, UINT32_MAX);
+    memcpy(wrapped_bc + 20u, raw_bc, sizeof raw_bc);
+
+    mtlb = NULL; mtlb_len = 0u;
+    st = rdna4dl_wrap_dynamic_metallib(iname, NULL, 0u, wrapped_bc, sizeof wrapped_bc, &mtlb, &mtlb_len);
+    CHECK(st == RDNA4DL_OK && mtlb != NULL && mtlb_len > 0x58u, "already-wrapped bitcode with 0 symbols wraps cleanly");
+    if (mtlb && mtlb_len >= 0x58u) {
+        uint64_t bc_off = rdna4dl_get_u64(mtlb + 72u);
+        uint64_t bc_sz = rdna4dl_get_u64(mtlb + 80u);
+        CHECK(rdna4dl_get_u32(mtlb + 0x58u) == 0u && bc_sz == sizeof wrapped_bc &&
+              memcmp(mtlb + bc_off, wrapped_bc, sizeof wrapped_bc) == 0,
+              "already-wrapped bitcode is stored once without double wrapping");
+    }
+    free(mtlb);
+
+    // 3. Invalid inputs fail closed cleanly.
+    const uint8_t junk[8] = { 'J', 'U', 'N', 'K', 0, 1, 2, 3 };
+    CHECK(rdna4dl_wrap_dynamic_metallib(iname, syms, 2u, junk, sizeof junk, &mtlb, &mtlb_len) == RDNA4DL_ERR_MAGIC &&
+          mtlb == NULL && mtlb_len == 0u, "non-bitcode magic rejected");
+    CHECK(rdna4dl_wrap_dynamic_metallib("", syms, 2u, raw_bc, sizeof raw_bc, &mtlb, &mtlb_len) == RDNA4DL_ERR_INVALID,
+          "empty installName rejected");
+    CHECK(rdna4dl_wrap_dynamic_metallib(iname, NULL, 1u, raw_bc, sizeof raw_bc, &mtlb, &mtlb_len) == RDNA4DL_ERR_INVALID,
+          "NULL symbols with non-zero count rejected");
+}
+
 int main(int argc, char **argv) {
     const char *src_dir = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : "src/garnet-metal";
     test_grdl_roundtrip();
@@ -735,6 +823,7 @@ int main(int argc, char **argv) {
     test_vft_buffer_encoder();
     test_vft_reflection_json();
     test_footnote10_exclusion();
+    test_wrap_dynamic_metallib();
     test_source_pins(src_dir);
 
     printf("test-dynlib-vft: %d passed, %d failed\n", g_pass, g_fail);

@@ -680,6 +680,183 @@ static inline void rdna4dl_sha256_final(rdna4dl_sha256_ctx *ctx, uint8_t out[32]
     }
 }
 
+static inline void rdna4dl_put_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void rdna4dl_put_mtlb_tag(uint8_t **cur, const char fourcc[4],
+                                        const void *data, uint16_t len) {
+    memcpy(*cur, fourcc, 4u);
+    rdna4dl_put_u16(*cur + 4u, len);
+    if (len && data) memcpy(*cur + 6u, data, len);
+    *cur += 6u + (size_t)len;
+}
+
+// Wrap a bare AIR bitcode module (raw BC\xc0\xde or 20-byte 0x0b17c0de wrapper) into a
+// dynamic metallib container (MTLB file_type=2, format 2.9, HDYN installName, TYPE=3 Exported
+// entries sharing one bitcode section) so ABI v4 DynamicLibrary::loaded() can link it.
+// An existing MTLB payload is copied unchanged.
+static inline rdna4dl_status_t rdna4dl_wrap_dynamic_metallib(
+    const char *install_name,
+    const char *const *symbols, uint32_t symbol_count,
+    const uint8_t *bc, size_t bc_len,
+    uint8_t **out_buf, size_t *out_len)
+{
+    if (!out_buf || !out_len) return RDNA4DL_ERR_INVALID;
+    *out_buf = NULL;
+    *out_len = 0u;
+    if (!install_name || !install_name[0] || !bc || bc_len < 4u) return RDNA4DL_ERR_INVALID;
+    if (symbol_count && !symbols) return RDNA4DL_ERR_INVALID;
+    if (symbol_count > RDNA4DL_MAX_SYMBOLS) return RDNA4DL_ERR_BOUNDS;
+
+    size_t iname_len = strlen(install_name);
+    if (iname_len == 0u || iname_len > RDNA4DL_MAX_INSTALL_NAME || iname_len + 1u > UINT16_MAX)
+        return RDNA4DL_ERR_BOUNDS;
+    if (rdna4dl_str_has_nul(install_name, iname_len)) return RDNA4DL_ERR_INVALID;
+
+    if (rdna4dl_is_metallib_magic(bc, bc_len)) {
+        if ((uint64_t)bc_len > RDNA4DL_MAX_FILE_BYTES) return RDNA4DL_ERR_BOUNDS;
+        uint8_t *copy = (uint8_t *)malloc(bc_len);
+        if (!copy) return RDNA4DL_ERR_OOM;
+        memcpy(copy, bc, bc_len);
+        *out_buf = copy;
+        *out_len = bc_len;
+        return RDNA4DL_OK;
+    }
+    if (!rdna4dl_is_bitcode_magic(bc, bc_len)) return RDNA4DL_ERR_MAGIC;
+
+    const int already_wrapped =
+        (bc[0] == 0xDEu && bc[1] == 0xC0u && bc[2] == 0x17u && bc[3] == 0x0Bu);
+    if (!already_wrapped && bc_len > UINT32_MAX) return RDNA4DL_ERR_BOUNDS;
+    const size_t wrap_hdr_len = already_wrapped ? 0u : 20u;
+    if (bc_len > RDNA4DL_MAX_MODULE_BYTES || wrap_hdr_len > RDNA4DL_MAX_MODULE_BYTES - bc_len)
+        return RDNA4DL_ERR_BOUNDS;
+    const size_t wrapped_len = wrap_hdr_len + bc_len;
+
+    uint8_t wrap_hdr[20];
+    if (!already_wrapped) {
+        wrap_hdr[0] = 0xDEu; wrap_hdr[1] = 0xC0u; wrap_hdr[2] = 0x17u; wrap_hdr[3] = 0x0Bu;
+        rdna4dl_put_u32(wrap_hdr + 4u, 0u);
+        rdna4dl_put_u32(wrap_hdr + 8u, 20u);
+        rdna4dl_put_u32(wrap_hdr + 12u, (uint32_t)bc_len);
+        rdna4dl_put_u32(wrap_hdr + 16u, UINT32_MAX);
+    }
+
+    uint8_t bc_hash[32];
+    rdna4dl_sha256_ctx sctx;
+    rdna4dl_sha256_init(&sctx);
+    if (!already_wrapped) rdna4dl_sha256_update(&sctx, wrap_hdr, sizeof wrap_hdr);
+    rdna4dl_sha256_update(&sctx, bc, bc_len);
+    rdna4dl_sha256_final(&sctx, bc_hash);
+
+    uint32_t valid_syms = 0u;
+    uint64_t entries_len = 0u;
+    for (uint32_t i = 0u; i < symbol_count; i++) {
+        if (!symbols[i] || !symbols[i][0]) continue;
+        size_t slen = strlen(symbols[i]);
+        if (slen > RDNA4DL_MAX_SYMBOL_LEN || slen + 1u > UINT16_MAX) return RDNA4DL_ERR_BOUNDS;
+        uint64_t esz = 118u + (uint64_t)slen;
+        if (esz > RDNA4DL_MAX_FILE_BYTES - entries_len) return RDNA4DL_ERR_BOUNDS;
+        entries_len += esz;
+        valid_syms++;
+    }
+
+    const uint64_t list_off = 0x58u;
+    const uint64_t ext_len = 26u;
+    const uint64_t public_len = (uint64_t)valid_syms * 8u;
+    const uint64_t private_len = (uint64_t)valid_syms * 8u;
+    const uint64_t hdyn_len = 11u + (uint64_t)iname_len;
+
+    const uint64_t pub_off = list_off + 4u + entries_len + ext_len;
+    const uint64_t priv_off = pub_off + public_len;
+    const uint64_t bc_off = priv_off + private_len;
+    const uint64_t hdyn_off = bc_off + (uint64_t)wrapped_len;
+    const uint64_t file_size = hdyn_off + hdyn_len;
+    if (file_size > RDNA4DL_MAX_FILE_BYTES) return RDNA4DL_ERR_BOUNDS;
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)file_size);
+    if (!buf) return RDNA4DL_ERR_OOM;
+
+    // 88-byte MTLB 2.9 header (file_type=2 dynamic library, macOS 26.0).
+    uint8_t *cur = buf;
+    memcpy(cur, "MTLB", 4u); cur += 4u;
+    rdna4dl_put_u16(cur, 0x8001u); cur += 2u;
+    rdna4dl_put_u16(cur, 2u); cur += 2u;
+    rdna4dl_put_u16(cur, 9u); cur += 2u;
+    *cur++ = 2u;     // FILE_TYPE_DYNAMIC
+    *cur++ = 0x81u;  // macOS
+    rdna4dl_put_u16(cur, 26u); cur += 2u;
+    rdna4dl_put_u16(cur, 0u); cur += 2u;
+    rdna4dl_put_u64(cur, file_size); cur += 8u;
+    rdna4dl_put_u64(cur, list_off); cur += 8u;
+    rdna4dl_put_u64(cur, entries_len); cur += 8u;
+    rdna4dl_put_u64(cur, pub_off); cur += 8u;
+    rdna4dl_put_u64(cur, public_len); cur += 8u;
+    rdna4dl_put_u64(cur, priv_off); cur += 8u;
+    rdna4dl_put_u64(cur, private_len); cur += 8u;
+    rdna4dl_put_u64(cur, bc_off); cur += 8u;
+    rdna4dl_put_u64(cur, (uint64_t)wrapped_len); cur += 8u;
+
+    // Function list: count + per-symbol TYPE 3 (Exported) entries sharing bitcode offset 0.
+    rdna4dl_put_u32(cur, valid_syms); cur += 4u;
+    static const uint8_t vers_bytes[8] = { 2u, 0u, 8u, 0u, 2u, 0u, 4u, 0u };
+    uint32_t sym_idx = 0u;
+    for (uint32_t i = 0u; i < symbol_count; i++) {
+        if (!symbols[i] || !symbols[i][0]) continue;
+        size_t slen = strlen(symbols[i]);
+        uint32_t esz = (uint32_t)(118u + slen);
+        rdna4dl_put_u32(cur, esz); cur += 4u;
+        rdna4dl_put_mtlb_tag(&cur, "NAME", symbols[i], (uint16_t)(slen + 1u));
+        uint8_t type_code = 3u; // FunctionStage::Exported
+        rdna4dl_put_mtlb_tag(&cur, "TYPE", &type_code, 1u);
+        rdna4dl_put_mtlb_tag(&cur, "HASH", bc_hash, 32u);
+        uint8_t mdsz[8];
+        rdna4dl_put_u64(mdsz, (uint64_t)wrapped_len);
+        rdna4dl_put_mtlb_tag(&cur, "MDSZ", mdsz, 8u);
+        uint8_t offt[24];
+        uint64_t md_off = (uint64_t)sym_idx * 8u;
+        rdna4dl_put_u64(offt + 0u, md_off);
+        rdna4dl_put_u64(offt + 8u, md_off);
+        rdna4dl_put_u64(offt + 16u, 0u);
+        rdna4dl_put_mtlb_tag(&cur, "OFFT", offt, 24u);
+        rdna4dl_put_mtlb_tag(&cur, "VERS", vers_bytes, 8u);
+        memcpy(cur, "ENDT", 4u); cur += 4u;
+        sym_idx++;
+    }
+
+    // Extended header pointing to the trailing HDYN region.
+    uint8_t hdyn_loc[16];
+    rdna4dl_put_u64(hdyn_loc + 0u, hdyn_off);
+    rdna4dl_put_u64(hdyn_loc + 8u, hdyn_len);
+    rdna4dl_put_mtlb_tag(&cur, "HDYN", hdyn_loc, 16u);
+    memcpy(cur, "ENDT", 4u); cur += 4u;
+
+    // Empty public & private metadata records (8 bytes each: u32(4) + "ENDT").
+    for (uint32_t i = 0u; i < valid_syms * 2u; i++) {
+        rdna4dl_put_u32(cur, 4u); cur += 4u;
+        memcpy(cur, "ENDT", 4u); cur += 4u;
+    }
+
+    // Shared wrapped AIR bitcode section.
+    if (!already_wrapped) {
+        memcpy(cur, wrap_hdr, sizeof wrap_hdr); cur += sizeof wrap_hdr;
+    }
+    memcpy(cur, bc, bc_len); cur += bc_len;
+
+    // HDYN region: installName + ENDT.
+    rdna4dl_put_mtlb_tag(&cur, "NAME", install_name, (uint16_t)(iname_len + 1u));
+    memcpy(cur, "ENDT", 4u); cur += 4u;
+
+    if ((uint64_t)(cur - buf) != file_size) {
+        free(buf);
+        return RDNA4DL_ERR_HEADER;
+    }
+    *out_buf = buf;
+    *out_len = (size_t)file_size;
+    return RDNA4DL_OK;
+}
+
 static inline int rdna4dl_hex_sha_ok(const char *s) {
     if (!s) return 0;
     for (size_t i = 0; i < 64u; i++) {
