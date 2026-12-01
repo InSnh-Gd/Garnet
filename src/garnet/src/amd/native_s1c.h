@@ -158,4 +158,22 @@ bool n1c_g5_latched_on();                       // both latches ON
 // accel action 103 `sessstat 9`: the G5 page (exists only with G5 ON). `o` receives rdna4native::g2::kOutN (13) scalars; read-only.
 IOReturn n1c_g5_stat(uint64_t *o);
 
+// S3 sleep and runtime D3hot/BAMACO/BACO lifecycle hooks.
+using N1cPmWakeFn = IOReturn (*)(void *);
+void     n1c_pm_set_runtime_wake(N1cPmWakeFn fn, void *ctx);
+IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint64_t drainTimeoutMs);
+void     n1c_pm_finish_suspend();
+void     n1c_pm_abort_suspend(BringupContext &ctx);
+void     n1c_pm_resume_open();
+void     n1c_pm_quarantine();
+uint32_t n1c_pm_barrier_phase();
+uint32_t n1c_live_user_bar0_mmap_count();
+uint32_t n1c_in_flight_submits(const BringupContext *ctx);
+IOReturn n1c_drain_all_queues(BringupContext &ctx, uint64_t timeoutMs);
+bool     n1c_s3_evict_budget_ok(uint64_t *outRequiredBytes, uint64_t *outMaxAllowedBytes);
+IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks);
+IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes);
+void     n1c_s3_discard_evicted();
+IOReturn n1c_s3_restore_contexts(BringupContext &ctx);
+
 } // namespace amdgpu

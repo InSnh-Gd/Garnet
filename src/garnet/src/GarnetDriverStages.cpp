@@ -1070,3 +1070,101 @@ void GarnetDriver::runStages(uint32_t target) {
 	RDNA4LOG("stages: ladder %s — reached %u (%s), result 0x%x", r == kIOReturnSuccess ? "complete" : "stopped",
 	       (unsigned)ctx.reached, amdgpu::stage_name(ctx.reached), r);
 }
+
+bool GarnetDriver::s3PostIfNeeded() {
+	if (!pciDevice || !rmmio || rmmioSize == 0u) return false;
+	uint32_t nbioBase1 = 0u;
+	IpDiscovery::IpEntry nbifIp {};
+	if (ipDiscovery.findIp(IpDiscovery::HwNbif, 0, nbifIp) &&
+	    nbifIp.numBases > amdgpu::kNbifBiosScratchBaseIdx) {
+		nbioBase1 = nbifIp.bases[amdgpu::kNbifBiosScratchBaseIdx];
+	}
+
+	amdgpu::VbiosInfo vbiosInfo {};
+	bool haveVbiosInfo = false;
+	if (vfctRom && vfctRomSize > 0u) {
+		const uint32_t vendorDevice = pciDevice->configRead32(kIOPCIConfigVendorID);
+		const uint32_t subsystem = pciDevice->configRead32(kIOPCIConfigSubSystemVendorID);
+		const amdgpu::VbiosPciIdentity pciId {
+			pciDevice->getBusNumber(), pciDevice->getDeviceNumber(), pciDevice->getFunctionNumber(),
+			static_cast<uint16_t>(vendorDevice), static_cast<uint16_t>(vendorDevice >> 16),
+			subsystem != UINT32_MAX ? static_cast<uint16_t>(subsystem) : static_cast<uint16_t>(0),
+			subsystem != UINT32_MAX ? static_cast<uint16_t>(subsystem >> 16) : static_cast<uint16_t>(0),
+		};
+		haveVbiosInfo = amdgpu::vbios_validate(vfctRom, vfctRomSize, &pciId, vbiosInfo);
+	}
+
+	const uint32_t scratch7Dword = amdgpu::vbios_resolve_scratch7_dword(
+		haveVbiosInfo ? &vbiosInfo : nullptr, nbioBase1);
+	const uint32_t biosScratch7 = regRead32(scratch7Dword * 4u);
+	const amdgpu::VbiosPostProbe probe { biosScratch7, vramMB, /*anyOtgActive=*/false, /*bootFbInBar0=*/false };
+	const amdgpu::VbiosPostDecision dec = amdgpu::vbios_evaluate_post(probe);
+	if (dec == amdgpu::VbiosPostDecision::AlreadyPostedGop) {
+		RDNA4LOG("s3-wake: GPU already POSTed (scratch7[0x%x]=0x%08x)", scratch7Dword, biosScratch7);
+		return true;
+	}
+	if (!vfctRom || vfctRomSize == 0u) {
+		RDNA4LOG("s3-wake: GPU needs POST (scratch7=0x%08x) but no cached VBIOS image", biosScratch7);
+		return false;
+	}
+
+	auto *vm = static_cast<amdgpu::AtomVm *>(IOMalloc(sizeof(amdgpu::AtomVm)));
+	if (!vm) return false;
+	MmioCallbackCtx atomCtx { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, 0u };
+	amdgpu::AtomHwOps atomOps {};
+	atomOps.ctx = &atomCtx;
+	atomOps.reg_read32 = [](void *c, uint32_t regDword) -> uint32_t {
+		auto *m = static_cast<MmioCallbackCtx *>(c);
+		return readMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword);
+	};
+	atomOps.reg_write32 = [](void *c, uint32_t regDword, uint32_t val) {
+		auto *m = static_cast<MmioCallbackCtx *>(c);
+		writeMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword, val);
+	};
+	atomOps.pci_read32 = [](void *c, uint32_t offset) -> uint32_t {
+		auto *m = static_cast<MmioCallbackCtx *>(c);
+		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return 0xFFFFFFFFu;
+		return offset >= 0x100u ? m->pci->extendedConfigRead32(offset)
+		                        : m->pci->configRead32(static_cast<UInt8>(offset));
+	};
+	atomOps.pci_write32 = [](void *c, uint32_t offset, uint32_t val) {
+		auto *m = static_cast<MmioCallbackCtx *>(c);
+		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return;
+		if (offset >= 0x100u) m->pci->extendedConfigWrite32(offset, val);
+		else m->pci->configWrite32(static_cast<UInt8>(offset), val);
+	};
+	atomOps.delay_us = [](void *, uint32_t us) { IODelay(us); };
+	atomOps.delay_ms = [](void *, uint32_t ms) { IOSleep(ms); };
+
+	const amdgpu::AtomExecResult ar =
+		amdgpu::atom_exec_asic_init(*vm, vfctRom, vfctRomSize, true, atomOps);
+	IOFree(vm, sizeof(amdgpu::AtomVm));
+	if (ar.status != amdgpu::AtomStatus::Ok) {
+		RDNA4LOG("s3-wake: AtomBIOS asic_init FAILED (%s, table=%u, opcode=0x%02x)",
+		         amdgpu::atom_status_name(ar.status), ar.tableIndex, ar.opcode);
+		return false;
+	}
+	RDNA4LOG("s3-wake: AtomBIOS asic_init OK (steps=%u, scratch7=0x%08x)",
+	         ar.steps, regRead32(scratch7Dword * 4u));
+	return true;
+}
+
+bool GarnetDriver::s3BootPspSos() {
+	if (amdgpu::psp_is_sos_alive(dev)) return true;
+	const amdgpu::AsicInfo *chip = amdgpu::asic_current();
+	const amdgpu::FwBlob *sos = amdgpu::fw_get(amdgpu::FwId::PSP_SOS);
+	if (!chip || !amdgpu::fw_chip_complete(chip) || !sos || !sos->data) return false;
+	HwBridge hw(this);
+	rdna4::PspLoader psp(hw);
+	if (!psp.parseContainer(sos->data, sos->size)) return false;
+	if (!psp.setFwPriOffset(vramBase)) return false;
+	if (!psp.preflight()) return false;
+	const bool ok = psp.runChain();
+	RDNA4LOG("s3-wake: PSP bootloader chain %s (step=%s status=0x%08x)",
+	         ok ? "OK" : "FAILED", psp.lastStep(), psp.lastBootloaderStatus());
+	return ok;
+}
+
+bool GarnetDriver::s3BootPspTrampoline(void *ctx) {
+	return ctx != nullptr && static_cast<GarnetDriver *>(ctx)->s3BootPspSos();
+}

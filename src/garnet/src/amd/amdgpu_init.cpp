@@ -904,6 +904,7 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
     ih_release(ctx.ih);
     psp_release(ctx.psp);
     gmc_release_resources(ctx.gmc);
+    bringup_s3_free_saved_gart(ctx);
 
     ctx.gfxhubReady      = false;
     ctx.doorbellPathReady = false;
@@ -1047,6 +1048,266 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         INIT_LOG("GFXCLK auto (garnet-idle-dpm=0 disabled idle governor); pass garnet-idle-clamp=1 to clamp to 200 MHz.");
     }
     return ladderResult;
+}
+
+// ===========================================================================
+//  Non-destructive hardware suspend / resume (S3 Deep Sleep & Runtime BACO)
+// ===========================================================================
+void bringup_s3_free_saved_gart(BringupContext &ctx) {
+    if (ctx.s3SavedGartPt != nullptr && ctx.s3SavedGartPtSize != 0ull) {
+        IOFree(ctx.s3SavedGartPt, static_cast<vm_size_t>(ctx.s3SavedGartPtSize));
+    }
+    ctx.s3SavedGartPt = nullptr;
+    ctx.s3SavedGartPtSize = 0ull;
+}
+
+kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
+    if (ctx.dev == nullptr) return kIOReturnNotReady;
+    if (ctx.hwSuspended) return kIOReturnSuccess;
+    DeviceContext &dev = *ctx.dev;
+
+    // 1. Save VRAM-resident GART page table before shutting down hubs/engines so
+    //    resume can restore every kernel SysMem GART binding without reallocating.
+    bringup_s3_free_saved_gart(ctx);
+    if (ctx.gmc.inited && ctx.gmc.gart_pt_size > 0ull &&
+        bar0_range_ok(dev, ctx.gmc.gart_pt_vram_offset, ctx.gmc.gart_pt_size)) {
+        void *buf = IOMalloc(static_cast<vm_size_t>(ctx.gmc.gart_pt_size));
+        if (buf == nullptr) {
+            INIT_LOG("hw_suspend: failed to allocate %llu B for GART PT snapshot",
+                     (unsigned long long)ctx.gmc.gart_pt_size);
+            return kIOReturnNoMemory;
+        }
+        auto *dst = static_cast<uint64_t *>(buf);
+        const uint64_t qwords = ctx.gmc.gart_pt_size / sizeof(uint64_t);
+        for (uint64_t i = 0; i < qwords; ++i) {
+            dst[i] = RBAR0_64(dev, ctx.gmc.gart_pt_vram_offset + i * sizeof(uint64_t));
+        }
+        ctx.s3SavedGartPt = buf;
+        ctx.s3SavedGartPtSize = ctx.gmc.gart_pt_size;
+    }
+
+    // 2. Stop software governors, VCN5, and GFXOFF.
+    smu_idle_dpm_stop();
+    const kern_return_t vkr = vcn5::quiesce(ctx);
+    if (vkr != kIOReturnSuccess) {
+        INIT_LOG("hw_suspend: VCN5 quiesce failed (%#x)", vkr);
+    }
+    (void)gfx_off_teardown(dev, ctx.smu);
+    ctx.gfxOffAllowed = false;
+
+    // 3. Quiesce SDMA rings without freeing their VRAM/SysMem storage.
+    for (auto &inst : ctx.sdma.instance) {
+        if (!inst.inited || !inst.enabled) continue;
+        const kern_return_t sr = sdma_quiesce_for_teardown(dev, inst);
+        if (sr != kIOReturnSuccess) {
+            INIT_LOG("hw_suspend: SDMA%u quiesce warning (%#x)", inst.instance, sr);
+        }
+        inst.enabled = false;
+    }
+
+    // 4. Disable GFX12 clock gating before halting CP/MES.
+    if (ctx.rlc.cg_enabled && dev.ip.isResolved(IPBlock::GC)) {
+        (void)rlc_set_clock_gating(dev, ctx.rlc, false, ctx.sdma.instance_present[1]);
+        ctx.rlc.cg_enabled = false;
+    }
+
+    // 5. Unmap KGQ and KCQ from MES while scheduler is still running.
+    if (ctx.kgqMapped && ctx.mes.pipe[0].inited && ctx.mes.pipe[0].enabled) {
+        (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_GFX, 0, 0, ctx.cp.doorbell_index);
+        ctx.kgqMapped = false;
+        ctx.cp.kgq_mapped = false;
+    }
+    if (ctx.kcqMapped && ctx.mes.pipe[0].inited && ctx.mes.pipe[0].enabled) {
+        (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_COMPUTE,
+                                  ctx.kcq.pipe, ctx.kcq.queue, ctx.kcq.doorbell_index);
+        ctx.kcqMapped = false;
+    }
+
+    // 6. Stop CP front-ends and park MES scheduler.
+    if (dev.ip.isResolved(IPBlock::GC)) {
+        if (ctx.cp.inited) {
+            cp_enable(dev, false);
+            cp_compute_enable(dev, false);
+        }
+        if (ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled) {
+            (void)mes_unmap_sched_queue(dev, ctx.mes);
+            (void)mes_enable(dev, ctx.mes, false);
+        }
+        ctx.mes.pipe[0].enabled = false;
+        ctx.mes.pipe[1].enabled = false;
+    }
+
+    // 7. Stop IH interrupt ring and destroy PSP GPCOM ring (keeping all buffers).
+    if (ctx.ih.inited) {
+        ih_v7_0_hw_fini(dev, ctx.ih);
+        ctx.ih.enabled = false;
+    }
+    if (ctx.psp.ringCreated) {
+        (void)psp_ring_destroy(dev, ctx.psp);
+        ctx.psp.ringCreated = false;
+    }
+
+    // 8. Notify MP1 PMFW before power removal (S3) if requested.
+    if (sendPrepareUnload && ctx.smuOnline) {
+        const kern_return_t ur = smu_prepare_mp1_for_unload(dev);
+        INIT_LOG("hw_suspend: PrepareMp1ForUnload %s (%#x)",
+                 ur == kIOReturnSuccess ? "OK" : "FAILED", ur);
+    }
+
+    dev.smuOnline            = false;
+    ctx.smuOnline            = false;
+    ctx.gfxhubReady          = false;
+    ctx.doorbellPathReady    = false;
+    ctx.gmc.mmhub.gart_enabled  = false;
+    ctx.gmc.gfxhub.gart_enabled = false;
+    ctx.psp.sosAlive         = false;
+    ctx.psp.tmrSetUp         = false;
+    ctx.rlc.bootload_complete = false;
+    ctx.rlc.srm_enabled      = false;
+    ctx.hwSuspended          = true;
+    ctx.reached              = BringupStage::IPDiscovery;
+    INIT_LOG("hw_suspend: hardware halted non-destructively (allocators & sessions preserved)");
+    return kIOReturnSuccess;
+}
+
+kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool skipPspStages) {
+    if (ctx.dev == nullptr) return kIOReturnNotReady;
+    DeviceContext &dev = *ctx.dev;
+    if ((uint32_t)target > (uint32_t)BringupStage::Max) target = BringupStage::Max;
+
+    // 1. Re-enable doorbell path and IH ring (reuses allocated ih.ring_mem).
+    ctx.ih.enable_cpu_intr = ctx.wantInterrupts;
+    ctx.ih.rptr = 0;
+    if (ctx.ih.wptr_shadow_cpu != nullptr) *ctx.ih.wptr_shadow_cpu = 0u;
+    kern_return_t r = ensure_doorbell_path(ctx);
+    if (r != kIOReturnSuccess) return r;
+    r = ih_init_full(dev, ctx.ih);
+    if (r != kIOReturnSuccess) {
+        INIT_LOG("hw_resume: IHInit failed (%#x)", r);
+        return r;
+    }
+    ctx.reached = BringupStage::IHInit;
+
+    // 2. Non-destructive GMC restore: restore saved GART PT bytes in place,
+    //    then re-enable MMHUB GART without touching vram_alloc / vram_alloc_hi.
+    if (ctx.s3SavedGartPt != nullptr && ctx.s3SavedGartPtSize == ctx.gmc.gart_pt_size &&
+        bar0_range_ok(dev, ctx.gmc.gart_pt_vram_offset, ctx.gmc.gart_pt_size)) {
+        bar0_memcpy_to_vram(dev, ctx.gmc.gart_pt_vram_offset,
+                            ctx.s3SavedGartPt, ctx.s3SavedGartPtSize);
+        (void)gmc_hdp_flush(dev);
+    }
+    r = gmc_mmhub_gart_enable(dev, ctx.gmc);
+    if (r != kIOReturnSuccess) {
+        INIT_LOG("hw_resume: gmc_mmhub_gart_enable failed (%#x)", r);
+        return r;
+    }
+    (void)gmc_set_fault_enable_default(dev, ctx.gmc.mmhub, true);
+    ctx.reached = BringupStage::GMCInit;
+
+    // 3. Re-run PSP -> SMU -> IMU -> RLC -> CP -> MES -> GFX stages.
+    const bool savedAdopt = ctx.adoptProvisioned;
+    ctx.adoptProvisioned = skipPspStages;
+    if (!skipPspStages) {
+        ctx.psp.fenceCounter = 0u;
+        ctx.mes.sched_ucode_loaded = false;
+        ctx.sdma.microcode_loaded = false;
+    }
+    const uint32_t lastCoreStage = (uint32_t)target < (uint32_t)BringupStage::GFXInit
+                                       ? (uint32_t)target
+                                       : (uint32_t)BringupStage::GFXInit;
+    for (uint32_t s = (uint32_t)BringupStage::PSPInit; s <= lastCoreStage; ++s) {
+        r = run_stage(ctx, static_cast<BringupStage>(s));
+        ctx.lastResult = r;
+        if (r != kIOReturnSuccess) {
+            ctx.failedAt = static_cast<BringupStage>(s);
+            ctx.adoptProvisioned = savedAdopt;
+            INIT_LOG("hw_resume: stage %u (%s) FAILED (%#x)", s, stage_name(static_cast<BringupStage>(s)), r);
+            return r;
+        }
+        ctx.reached = static_cast<BringupStage>(s);
+    }
+    ctx.adoptProvisioned = savedAdopt;
+
+    // 4. Re-init SDMA engines (without destructive/slow boot copy sweeps).
+    if ((uint32_t)target >= (uint32_t)BringupStage::SDMAInit) {
+        r = ensure_gfxhub_gart(ctx);
+        if (r != kIOReturnSuccess) return r;
+        r = nbif_v6_3_1_sdma_doorbell_range(
+            dev, 0, true,
+            static_cast<int>(sdma_nbif_doorbell_range_offset(dev.doorbell.index)),
+            static_cast<int>(sdma_nbif_doorbell_range_size(dev.doorbell.index)));
+        if (r != kIOReturnSuccess) return r;
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) ctx.sdma.instance[i].wptr = 0ull;
+        r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
+        if (r != kIOReturnSuccess) {
+            INIT_LOG("hw_resume: sdma_init_full failed (%#x)", r);
+            return r;
+        }
+        rdna4_sdmadcc_default();
+        ctx.reached = BringupStage::SDMAInit;
+    }
+
+    // 5. Re-map KGQ & KCQ via MES cleanly (no leaked boot scratch allocations).
+    if ((uint32_t)target >= (uint32_t)BringupStage::PM4Test && !ctx.cpLegacyRb) {
+        if (ctx.mesFailed || !ctx.mes.pipe[0].inited || !ctx.mes.pipe[0].enabled) {
+            return kIOReturnNotReady;
+        }
+        ctx.cp.wptr = 0u;
+        if (ctx.cp.rptr_cpu != nullptr) *ctx.cp.rptr_cpu = 0u;
+        r = cp_gfx_mqd_init(dev, ctx.cp);
+        if (r != kIOReturnSuccess) return r;
+        r = cp_map_gfx_kgq_mes(dev, ctx.cp, ctx.mes);
+        ctx.kgqMapped = (r == kIOReturnSuccess);
+        if (r != kIOReturnSuccess) return r;
+        r = cp_gfx_start(dev, ctx.cp, /*legacy_unhalt=*/false);
+        if (r != kIOReturnSuccess) return r;
+        r = cp_ring_test_scratch(dev, ctx.cp, 1000000);
+        if (r != kIOReturnSuccess) return r;
+
+        if (ctx.wantKcq && ctx.kcq.inited) {
+            ctx.kcq.wptr = 0u;
+            if (ctx.kcq.rptr_cpu != nullptr) *ctx.kcq.rptr_cpu = 0u;
+            r = cp_compute_mqd_init(dev, ctx.kcq);
+            if (r == kIOReturnSuccess) r = cp_compute_mqd_publish(dev, ctx.kcq);
+            if (r == kIOReturnSuccess) r = cp_compute_queue_map_mes(dev, ctx.kcq, ctx.mes);
+            ctx.kcqMapped = (r == kIOReturnSuccess);
+            if (!ctx.kcqMapped) {
+                INIT_LOG("hw_resume: KCQ map failed (%#x) — continuing with KGQ only", r);
+            }
+        }
+        ctx.reached = target;
+    }
+
+    // 6. Re-enable GFX12 clock gating, reset GFXOFF quarantine, and restart idle DPM governor.
+    gfx_off_reset_for_s3_resume(dev, ctx.smu);
+    uint32_t cgArg = 1u;
+    const bool cgPresent = PE_parse_boot_argn("garnet-gfx-cg", &cgArg, sizeof(cgArg));
+    const bool cgAllowed = rdna4pwr::gfx_cg_enabled(cgPresent, cgArg);
+    bool gfxOffBootDisallowed = false;
+    if (ctx.smuOnline && ctx.rlc.bootload_complete) {
+        SmuSeq seq;
+        gfxOffBootDisallowed = seq.held && (smu_set_gfx_off(dev, false) == kIOReturnSuccess);
+        if (cgAllowed) {
+            const bool sdma1Ready = ctx.sdma.instance_present[1] && !ctx.sdma.instance[1].dma_unconfirmed;
+            (void)rlc_set_clock_gating(dev, ctx.rlc, true, sdma1Ready);
+        }
+    }
+    uint32_t goArg = 0u;
+    bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
+    if (rdna4gfxoff::gfxoff_hw_opt_in(goPresent, goArg) && ctx.gfxOffSleepObserved && gfxOffBootDisallowed) {
+        (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &ctx.gfxOffAllowed);
+        ctx.gfxOffStatus = ctx.gfxOffAllowed ? "armed" : "refused:init-failed";
+    }
+    if (ctx.smuOnline) {
+        smu_idle_dpm_start(dev, ctx.smu, ctx.idleDpmEnabled, ctx.idleClamp,
+                           &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+    }
+
+    ctx.hwSuspended = false;
+    bringup_s3_free_saved_gart(ctx);
+    INIT_LOG("hw_resume: hardware restored cleanly to stage %u (%s)",
+             (unsigned)ctx.reached, stage_name(ctx.reached));
+    return kIOReturnSuccess;
 }
 
 } // namespace amdgpu

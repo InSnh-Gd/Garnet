@@ -175,8 +175,11 @@ namespace MP0Regs {
 namespace MP1Regs {
     constexpr uint32_t C2PMSG_51 = 0x0073;  // DAL mailbox arg (MP1 seg 1)
     constexpr uint32_t C2PMSG_52 = 0x0074;  // DAL mailbox resp (MP1 seg 1)
+    constexpr uint32_t C2PMSG_53 = 0x0075;  // Debug mailbox param (MP1 seg 1)
+    constexpr uint32_t C2PMSG_54 = 0x0076;  // Debug mailbox resp (MP1 seg 1)
     constexpr uint32_t C2PMSG_66 = 0x0082;  // message id (host → SMU)
     constexpr uint32_t C2PMSG_74 = 0x008A;  // DAL mailbox msg (MP1 seg 1)
+    constexpr uint32_t C2PMSG_75 = 0x008B;  // Debug mailbox msg (MP1 seg 1)
     constexpr uint32_t C2PMSG_82 = 0x0092;  // parameter / return value
     constexpr uint32_t C2PMSG_90 = 0x009A;  // response (SMU → host)
 }
@@ -357,6 +360,11 @@ namespace PPSMC {
     // default powerplay table on this message; gives us a real fan
     // curve + populates the chip-specific allowed-feature mask.
     constexpr uint32_t UseDefaultPPTable          = 0x14;
+    // Runtime D3hot / BACO / BAMACO messages (smu_v14_0_2_ppsmc.h).
+    constexpr uint32_t EnterBaco                  = 0x15;
+    constexpr uint32_t ExitBaco                   = 0x16;
+    constexpr uint32_t ArmD3                      = 0x17;
+    constexpr uint32_t BacoAudioD3PME             = 0x18;
     // v0.1.29 — per-state GFXCLK soft-clamp messages. Encoding is
     // (clk_id << 16) | freq_mhz; clk_id=0 == PPCLK_GFXCLK on v14.
     // See smu_v14_0_set_soft_freq_limited_range (smu_v14_0.c:1099).
@@ -370,11 +378,25 @@ namespace PPSMC {
     constexpr uint32_t DisallowGfxOff             = 0x29;
     constexpr uint32_t PowerUpVcn                 = 0x2A;
     constexpr uint32_t PowerDownVcn               = 0x2B;
+    constexpr uint32_t PrepareMp1ForUnload        = 0x2E;
     // v0.1.29 — AC/DC source notify. Upstream smu_smc_hw_setup sends
     // this after RunDcBtc. Param: 0=DC, 1=AC. Opcode per upstream
     // smu_v14_0_2_ppsmc.h (#define PPSMC_MSG_NotifyPowerSource 0x35).
     constexpr uint32_t NotifyPowerSource          = 0x35;
     constexpr uint32_t RunDcBtc                   = 0x36;
+}
+
+// Debug mailbox opcodes sent on MP1 C2PMSG_75/53/54 (smu_v14_0_2_ppsmc.h).
+namespace DebugSMC {
+    constexpr uint32_t Mode1Reset = 0x02;
+}
+
+// D3HOTSequence_e parameters for EnterBaco / ArmD3 (smu14_driver_if_v14_0.h).
+namespace D3HotSeq {
+    constexpr uint32_t Baco   = 0;
+    constexpr uint32_t Msr    = 1;
+    constexpr uint32_t Bamaco = 2;
+    constexpr uint32_t Ulps   = 3;
 }
 
 // PPCLK enum (subset) — drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/

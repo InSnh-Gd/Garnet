@@ -74,6 +74,7 @@
 
 #include "amdgpu_smu.h"
 #include "amdgpu_log.h"
+#include "garnet_s3_driver_pure.h"
 
 #ifdef KERNEL
 #include <IOKit/IOService.h>
@@ -145,6 +146,10 @@ static const char *smu_msg_name(uint32_t msgId)
     case PPSMC::TransferTableSmu2Dram:      return "TransferTableSmu2Dram";
     case PPSMC::TransferTableDram2Smu:      return "TransferTableDram2Smu";
     case PPSMC::UseDefaultPPTable:          return "UseDefaultPPTable";
+    case PPSMC::EnterBaco:                  return "EnterBaco";
+    case PPSMC::ExitBaco:                   return "ExitBaco";
+    case PPSMC::ArmD3:                      return "ArmD3";
+    case PPSMC::BacoAudioD3PME:             return "BacoAudioD3PME";
     case PPSMC::SetSoftMinByFreq:           return "SetSoftMinByFreq";
     case PPSMC::SetSoftMaxByFreq:           return "SetSoftMaxByFreq";
     case PPSMC::SetHardMinByFreq:           return "SetHardMinByFreq";
@@ -154,6 +159,7 @@ static const char *smu_msg_name(uint32_t msgId)
     case PPSMC::DisallowGfxOff:             return "DisallowGfxOff";
     case PPSMC::PowerUpVcn:                 return "PowerUpVcn";
     case PPSMC::PowerDownVcn:               return "PowerDownVcn";
+    case PPSMC::PrepareMp1ForUnload:        return "PrepareMp1ForUnload";
     case PPSMC::NotifyPowerSource:          return "NotifyPowerSource";
     case PPSMC::RunDcBtc:                   return "RunDcBtc";
     default:                                return "?";
@@ -1766,6 +1772,153 @@ smu_log_metrics(const SmuMetricsResult &res)
         SMU_LOG("metrics raw[%02u..%02u]: %08x %08x %08x %08x %08x %08x %08x %08x",
                 i, i + 7, w[i], w[i+1], w[i+2], w[i+3], w[i+4], w[i+5], w[i+6], w[i+7]);
     }
+}
+
+//=====================================================================
+//  S3 sleep, aborted-S3 Mode 1 reset, and runtime D3hot/BACO/BAMACO
+//=====================================================================
+kern_return_t
+smu_send_debug_msg(const DeviceContext &dev, uint32_t msgId,
+                   uint32_t param, bool waitResp)
+{
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    if (!dev.ip.isResolved(IPBlock::MP1, /*baseIdx=*/1)) {
+        SMU_LOG("debug_msg: MP1 BASE_IDX 1 unresolved");
+        return kIOReturnNotReady;
+    }
+    const uint32_t regMsg   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_75);
+    const uint32_t regParam = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_53);
+    const uint32_t regResp  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::MP1, 1, MP1Regs::C2PMSG_54);
+    uint32_t highDword = regMsg;
+    if (regParam > highDword) highDword = regParam;
+    if (regResp  > highDword) highDword = regResp;
+    if (dev.rmmio == nullptr || static_cast<uint64_t>(highDword) * 4ull + 4ull > dev.rmmioSize) {
+        SMU_LOG("debug_msg: mailbox out of BAR5 range (max dword 0x%x)", highDword);
+        return kIOReturnNotReady;
+    }
+
+    WREG32(dev, regResp, 0u);
+    WREG32(dev, regParam, param);
+    WREG32(dev, regMsg, msgId);
+    if (!waitResp) {
+        SMU_LOG("debug_msg: sent id=0x%x param=0x%x (no-wait)", msgId, param);
+        return kIOReturnSuccess;
+    }
+
+    uint32_t resp = 0u;
+    for (uint32_t ms = 0; ms < 2000u; ++ms) {
+        resp = RREG32(dev, regResp);
+        if (resp != 0u) break;
+        IOSleep(1);
+    }
+    if (resp == 0u) {
+        SMU_LOG("debug_msg: id=0x%x timeout", msgId);
+        return kIOReturnTimeout;
+    }
+    if (resp != SMUResp::OK) {
+        SMU_LOG("debug_msg: id=0x%x resp=0x%x (%s)", msgId, resp, smu_resp_name(resp));
+        return kIOReturnError;
+    }
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+smu_mode1_reset(const DeviceContext &dev)
+{
+    SMU_LOG("mode1_reset: issuing DEBUGSMC_MSG_Mode1Reset (0x%x)", DebugSMC::Mode1Reset);
+    kern_return_t r = smu_send_debug_msg(dev, DebugSMC::Mode1Reset, 0u, /*waitResp=*/false);
+    if (r != kIOReturnSuccess) return r;
+    // ASIC tears down internal fabrics during Mode 1 reset; avoid MMIO for 1000 ms.
+    IOSleep(1000);
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+smu_prepare_mp1_for_unload(const DeviceContext &dev)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    return smu_send_msg(dev, PPSMC::PrepareMp1ForUnload);
+}
+
+kern_return_t
+smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps)
+{
+    if (!outCaps) return kIOReturnBadArgument;
+    *outCaps = 0u;
+    if (!dev.smuOnline) return kIOReturnNotReady;
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+
+    const uint64_t tableMc = smu_driver_table_mc(dev);
+    if (tableMc == 0ull) return kIOReturnNotReady;
+
+    kern_return_t r = smu_transfer_table_smu_to_dram(dev, kSMUTableComboPPTable);
+    if (r != kIOReturnSuccess) {
+        SMU_LOG("read_platform_caps: TransferTableSmu2Dram(%u) failed 0x%x",
+                kSMUTableComboPPTable, (unsigned)r);
+        return r;
+    }
+
+    uint8_t hdr[garnets3::kPptableMinHeaderBytes] = {};
+    const uint64_t off = dev.vramBase + kSMUDriverTableVRAMOffset;
+    for (uint32_t i = 0; i < garnets3::kPptableMinHeaderBytes / 4u; ++i) {
+        const uint32_t w = RVRAM32_via_mm(dev, off + static_cast<uint64_t>(i) * 4ull);
+        hdr[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
+        hdr[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+        hdr[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+        hdr[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+    }
+
+    if (!garnets3::parse_pptable_platform_caps(hdr, sizeof(hdr), outCaps)) {
+        return kIOReturnError;
+    }
+    SMU_LOG("read_platform_caps: platform_caps=0x%x (BACO=%u MACO=%u)",
+            *outCaps,
+            (*outCaps & garnets3::kPlatformCapBaco) ? 1u : 0u,
+            (*outCaps & garnets3::kPlatformCapMaco) ? 1u : 0u);
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+smu_baco_enter(const DeviceContext &dev, bool bamaco, bool useArmD3)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    const uint32_t seq = bamaco ? D3HotSeq::Bamaco : D3HotSeq::Baco;
+    const uint32_t msg = useArmD3 ? PPSMC::ArmD3 : PPSMC::EnterBaco;
+    return smu_send_msg_with_param(dev, msg, seq, nullptr);
+}
+
+kern_return_t
+smu_baco_exit(const DeviceContext &dev, bool useArmD3)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    if (useArmD3) {
+        IOSleep(10);
+        return smu_send_msg_with_param(dev, PPSMC::ArmD3, D3HotSeq::Ulps, nullptr);
+    }
+    return smu_send_msg(dev, PPSMC::ExitBaco);
+}
+
+kern_return_t
+smu_baco_audio_d3_pme(const DeviceContext &dev)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    return smu_send_msg(dev, PPSMC::BacoAudioD3PME);
+}
+
+void
+gfx_off_reset_for_s3_resume(DeviceContext &dev, SMUContext &smu)
+{
+    SmuSeq seq;
+    if (!seq.held) return;
+    smu.sleepPending   = false;
+    smu.wakeUnverified = false;
+    DisplayWakePhase idle = DisplayWakePhase::Idle;
+    __atomic_store(&smu.displayWakePhase, &idle, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+    smu.gfxoff = rdna4gfxoff::GuardState{};
 }
 
 } // namespace amdgpu

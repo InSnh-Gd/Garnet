@@ -35,6 +35,7 @@
 #include "dcn/dcn41_atom_pure.h"
 #include "dcn/display_state_pure.h"   // in-kext display state & primary hand-off (pure)
 #include "amd/amdgpu_init.h"
+#include "amd/garnet_s3_lifecycle.hpp"
 struct RDNA4Counters;
 
 #define RDNA4LOG(fmt, ...) ::amdgpu::rdna4_logf("Garnet: " fmt "\n", ##__VA_ARGS__)
@@ -52,8 +53,19 @@ public:
 	bool       willTerminate(IOService *provider, IOOptionBits options) override;
 	void       stop(IOService *provider) override;
 	void       free() override;
+	IOReturn   setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+	IOReturn   powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
+	                                  IOService *whatDevice) override;
 	IOReturn   callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
 	                                void *param1, void *param2, void *param3, void *param4) override;
+
+	// Power lifecycle hooks exposed for framebuffer PM tree ordering and DPMS UCLK unpinning.
+	bool       s3OptInEnabled() const { return s3OptIn; }
+	bool       registerFramebufferPowerChild(IOService *fb);
+	void       s3QuiesceDisplayHook();
+	void       s3RestoreDisplayHook();
+	IOReturn   dpmsReleaseUclkPin(bool blanked);
+	void       noteDisplayActiveCount(uint32_t activeCount);
 
 	uint32_t   registerPrimaryFramebuffer(IOService *fb, const rdna4peer::PrimaryView &candidate,
 	                                      rdna4peer::Snapshot *outSnapshot = nullptr,
@@ -176,12 +188,31 @@ private:
 	void logPciSleepState(const char *tag);
 	static IOReturn sleepWakeCallback(void *target, void *refCon, UInt32 messageType,
 	                                  IOService *provider, void *messageArgument, vm_size_t argSize);
+	static IOReturn s3SleepInterestCallback(void *target, void *refCon, UInt32 messageType,
+	                                        IOService *provider, void *messageArgument, vm_size_t argSize);
+	void initPowerManagement();
+	void handleS3Suspend();
+	void handleS3Resume();
+	bool s3PostIfNeeded();
+	bool s3BootPspSos();
+	static bool s3BootPspTrampoline(void *ctx);
+	void publishS3Status(const char *detail);
 
 	IOWorkLoop             *workLoop  { nullptr };
 	IOInterruptEventSource *intSource { nullptr };
 	IONotifier             *sleepNotifier { nullptr };
+	IONotifier             *s3SleepNotifier { nullptr };
 	IOLock                 *sleepLock { nullptr };
 	rdna4sleep::State       sleepState {};
+	bool                    pmInited { false };
+	bool                    s3OptIn { false };
+	bool                    runPmOptIn { false };
+	bool                    s3Suspended { false };
+	bool                    s3WakeQuarantined { false };
+	uint32_t                s3CycleCount { 0u };
+	uint32_t                patRestoreCount { 0u };
+	garnets3::PciConfigSnapshot s3PciSnapshot {};
+	amdgpu::RuntimePmController runPmCtl {};
 	bool     intArmed     { false };
 	uint64_t irqCount     { 0 };   // times the handler ran
 	uint64_t irqEntries   { 0 };   // IH entries drained

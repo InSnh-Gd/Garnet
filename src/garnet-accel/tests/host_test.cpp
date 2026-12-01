@@ -108,8 +108,10 @@ static void a1_source(const std::string &root) {
         expect(sfam < spr && spr < ssp && ssp < sunw && sunw < sreg, "ORDER in start: family start < pre_register < start_plan < unwind stop < registerService");
         expect(s.find("if (p.unwind)") != std::string::npos && s.find("if (p.unwind)") < sunw, "start unwinds via IOGraphicsAccelerator2::stop when start_plan requests unwind");
     }
-    {   // the kill switch reads garnet-aux; aux 0.0.4 adds exactly ONE more boot-arg, garnet-metal-ws, read only by GarnetFramebuffer::start (that boot gives the DP to the GPU desktop)
-        expect_u("the aux kext reads exactly three boot-args (0.0.7: garnet-aux, garnet-metal-ws, garnet-m6)", count_of(src, "PE_parse_boot_argn("), 3);
+    {   // the kill switch reads garnet-aux; GarnetFramebuffer reads garnet-metal-ws, garnet-m6, and garnet-s3 (initForPM only)
+        expect_u("the aux kext reads exactly four boot-args (garnet-aux, garnet-metal-ws, garnet-m6, garnet-s3)", count_of(src, "PE_parse_boot_argn("), 4);
+        expect(src.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-s3\"") == 1, "garnet-s3 is read at ONE site");
+        { const std::string b = body_of(src, "void GarnetFramebuffer::initForPM() {"); expect(b.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos, "garnet-s3 is read by GarnetFramebuffer::initForPM only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-m6\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-m6\"") == 1, "the third is garnet-m6, read at ONE site");
         { const std::string b = body_of(src, "bool GarnetFramebuffer::start("); expect(b.find("PE_parse_boot_argn(\"garnet-m6\"") != std::string::npos, "garnet-m6 is read by GarnetFramebuffer::start only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-aux\"") != std::string::npos, "one is garnet-aux");
@@ -602,7 +604,9 @@ static void a8_framebuffer(const std::string &root) {
     { const std::string b = body_of(src, "IODeviceMemory *GarnetFramebuffer::getVRAMRange("); expect(b.find("fb_aperture(&snap, true, &phys, &len)") != std::string::npos, "getVRAMRange is the same range"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::enableController() {"); expect(b.find("initForPM();") != std::string::npos && b.find("return kIOReturnSuccess;") != std::string::npos, "enableController: initForPM, then success"); }
     { const std::string b = body_of(src, "void GarnetFramebuffer::initForPM() {");
-      for (const char *t : { "kIOPMPreventSystemSleep", "registerPowerDriver(this, powerStates, 3)", "temporaryPowerClampOn()", "changePowerStateTo(1)", "{ 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }" }) expect(b.find(t) != std::string::npos, (std::string("initForPM (RDNA4FB verbatim): ") + t).c_str()); }
+      for (const char *t : { "kIOPMPreventSystemSleep", "registerPowerDriver(this, powerStates, 3)", "temporaryPowerClampOn()", "changePowerStateTo(1)", "{ 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }" }) expect(b.find(t) != std::string::npos, (std::string("initForPM (RDNA4FB verbatim): ") + t).c_str());
+      expect(b.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos && b.find("s3v == 1u") != std::string::npos,
+             "initForPM gates kIOPMPreventSystemSleep removal strictly on garnet-s3=1"); }
     { const std::string b = body_of(src, "IOReturn GarnetFramebuffer::setAttribute(");
       expect(b.find("powerState = (uint32_t)value;") != std::string::npos && b.find("return kIOReturnSuccess;") != std::string::npos && b.find("if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);") != std::string::npos && b.find("if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);") < b.find("powerState = (uint32_t)value;"), "setAttribute(power): only 'powr' is recorded (then success); everything else is super's");
       expect(b.find("fb_effective_power(powerState, connPower)") != std::string::npos && b.find("dops->power((void *)getProvider(), eff)") != std::string::npos, "setAttribute(power): forwards effective power through dops->power");

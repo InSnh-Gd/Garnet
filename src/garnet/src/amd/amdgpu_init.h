@@ -148,11 +148,20 @@ struct BringupContext {
     bool kcqMapped { false };        // PM4Test: MES acked ADD_QUEUE(COMPUTE) for the kernel compute queue
     bool kcqTestPassed { false };    // PM4Test: a WRITE_DATA IB executed on the compute ring
     uint32_t smuVersion { 0 };
+    void    *s3SavedGartPt { nullptr };
+    uint64_t s3SavedGartPtSize { 0 };
+    bool     hwSuspended { false };
 };
 
 // Runs stages reached+1 .. target in order; stops at the first failure.
 kern_return_t bringup_to(BringupContext &ctx, BringupStage target);
 kern_return_t run_stage(BringupContext &ctx, BringupStage s);
+
+// Non-destructive hardware suspend/resume for S3 sleep and runtime BACO/BAMACO.
+// Keeps gmc allocators, SysMem ring/WB descriptors, and native sessions intact.
+kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload);
+kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool skipPspStages);
+void          bringup_s3_free_saved_gart(BringupContext &ctx);
 
 // Unwind whatever bringup_to() brought up, in reverse order, and release
 // every buffer the ladder allocated. Safe to call at any reached stage and

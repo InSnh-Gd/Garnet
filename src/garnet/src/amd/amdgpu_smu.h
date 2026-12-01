@@ -403,6 +403,7 @@ void n1c_compute_telemetry_counts(uint64_t *kcqSubmits, uint64_t *gfxSubmits,
 // the card reports a different interface version, every field below is at
 // the wrong offset and the numbers are nonsense — so smu_read_metrics
 // checks the version first and refuses rather than reporting garbage.
+constexpr uint32_t kSMUTableComboPPTable   = 1;      // TABLE_COMBO_PPTABLE
 constexpr uint32_t kSMUTableMetrics        = 5;      // TABLE_SMU_METRICS
 constexpr uint32_t kSMUDriverIfVersion_14_0_2 = 0x2E;
 // IF 0x33 (RX 9060 XT / Navi44 PMFW) verified empirically against raw[00..31]:
@@ -523,5 +524,16 @@ kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out);
 // Summary into the driver log, including the layout caveat and a raw hex dump
 // of the first 128 bytes so the offsets can be checked by eye.
 void smu_log_metrics(const SmuMetricsResult &r);
+
+// S3 sleep, aborted-S3 Mode 1 reset, and runtime D3hot/BACO/BAMACO helpers.
+kern_return_t smu_send_debug_msg(const DeviceContext &dev, uint32_t msgId,
+                                 uint32_t param, bool waitResp);
+kern_return_t smu_mode1_reset(const DeviceContext &dev);
+kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev);
+kern_return_t smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps);
+kern_return_t smu_baco_enter(const DeviceContext &dev, bool bamaco, bool useArmD3);
+kern_return_t smu_baco_exit(const DeviceContext &dev, bool useArmD3);
+kern_return_t smu_baco_audio_d3_pme(const DeviceContext &dev);
+void          gfx_off_reset_for_s3_resume(DeviceContext &dev, SMUContext &smu);
 
 } // namespace amdgpu

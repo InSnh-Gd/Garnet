@@ -1,0 +1,362 @@
+#include "garnet_s3_driver_pure.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+static unsigned gRun = 0, gFail = 0;
+
+static void expect(bool ok, const char *what) {
+    ++gRun;
+    if (!ok) {
+        ++gFail;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+static void expect_u(const char *what, uint64_t got, uint64_t want) {
+    ++gRun;
+    if (got != want) {
+        ++gFail;
+        std::printf("FAIL: %s: got %#llx want %#llx\n",
+                    what, (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+static std::string slurp(const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static void test_opt_in_gates() {
+    using namespace garnets3;
+    expect(!s3_opt_in(false, 0u) && !s3_opt_in(false, 1u), "garnet-s3 absent defaults OFF");
+    expect(!s3_opt_in(true, 0u) && !s3_opt_in(true, 2u), "garnet-s3 non-1 stays OFF");
+    expect(s3_opt_in(true, 1u), "garnet-s3=1 opts in");
+
+    expect(!runpm_opt_in(false, 0u) && !runpm_opt_in(false, 1u), "garnet-runpm absent defaults OFF");
+    expect(!runpm_opt_in(true, 0u) && !runpm_opt_in(true, 2u), "garnet-runpm non-1 stays OFF");
+    expect(runpm_opt_in(true, 1u), "garnet-runpm=1 opts in");
+
+    expect(prevent_system_sleep(false), "kIOPMPreventSystemSleep preserved when garnet-s3 OFF");
+    expect(!prevent_system_sleep(true), "kIOPMPreventSystemSleep cleared when garnet-s3=1");
+}
+
+static void test_suspend_barrier() {
+    using namespace garnets3;
+    SuspendBarrier b {};
+    expect_u("initial phase Open", (uint32_t)b.phase(), (uint32_t)BarrierPhase::Open);
+    expect_u("initial in_flight 0", b.in_flight(), 0u);
+
+    expect(b.try_enter() && b.try_enter(), "two concurrent entries succeed");
+    expect_u("in_flight == 2", b.in_flight(), 2u);
+    expect(b.begin_drain(), "begin_drain transitions Open -> Draining");
+    expect(!b.try_enter(), "try_enter refused while Draining");
+    expect(!b.finish_suspend(), "finish_suspend refused while in_flight > 0");
+
+    b.leave();
+    expect_u("in_flight == 1", b.in_flight(), 1u);
+    expect(!b.finish_suspend(), "finish_suspend still refused at in_flight == 1");
+    b.leave();
+    expect_u("in_flight == 0", b.in_flight(), 0u);
+    expect(b.finish_suspend(), "finish_suspend succeeds at in_flight == 0");
+    expect_u("phase Suspended", (uint32_t)b.phase(), (uint32_t)BarrierPhase::Suspended);
+    expect(!b.try_enter(), "try_enter refused while Suspended");
+    expect(!b.begin_drain(), "begin_drain refused while Suspended");
+    expect(b.resume_open(), "resume_open transitions Suspended -> Open");
+    expect(b.try_enter(), "try_enter succeeds after resume_open");
+    b.leave();
+
+    // Abort drain path (e.g. OOM refusal)
+    expect(b.begin_drain(), "begin_drain for abort test");
+    expect(b.abort_drain(), "abort_drain returns to Open");
+    expect(b.try_enter(), "try_enter succeeds after abort_drain");
+    b.leave();
+
+    // Quarantine is sticky and never reopens
+    b.quarantine();
+    expect_u("phase Quarantined", (uint32_t)b.phase(), (uint32_t)BarrierPhase::Quarantined);
+    expect(!b.try_enter() && !b.begin_drain() && !b.resume_open() && !b.abort_drain(),
+           "Quarantined barrier refuses every transition");
+
+    // Multi-threaded stress test: 6 workers contend with 40 suspend/resume cycles
+    b.reset();
+    std::atomic<bool> stop { false };
+    std::atomic<uint64_t> enteredOk { 0 };
+    std::atomic<uint64_t> refused { 0 };
+    std::atomic<uint32_t> suspendedViolation { 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 6; ++t) {
+        workers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                if (b.try_enter()) {
+                    if (b.phase() == BarrierPhase::Suspended) {
+                        suspendedViolation.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    enteredOk.fetch_add(1u, std::memory_order_relaxed);
+                    b.leave();
+                } else {
+                    refused.fetch_add(1u, std::memory_order_relaxed);
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (int cyc = 0; cyc < 40; ++cyc) {
+        while (!b.begin_drain()) std::this_thread::yield();
+        while (b.in_flight() != 0u) std::this_thread::yield();
+        expect(b.finish_suspend(), "mt cycle finish_suspend");
+        expect_u("mt cycle zero in_flight while suspended", b.in_flight(), 0u);
+        expect(b.resume_open(), "mt cycle resume_open");
+        std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto &w : workers) w.join();
+    expect_u("zero workers inside barrier while Suspended", suspendedViolation.load(), 0u);
+    expect(enteredOk.load() > 0u, "workers entered barrier during open windows");
+    expect_u("final in_flight == 0 after join", b.in_flight(), 0u);
+}
+
+static void test_eviction_budget_and_chunking() {
+    using namespace garnets3;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kMiB = 1ull << 20;
+
+    // 16 GiB RAM -> 8 GiB max staging cap (50% cap)
+    expect_u("16 GiB host cap is 8 GiB", eviction_budget_limit(16ull * kGiB), 8ull * kGiB);
+    // 1 GiB RAM -> 512 MiB cap (headroom = 512 MiB)
+    expect_u("1 GiB host cap is 512 MiB", eviction_budget_limit(1ull * kGiB), 512ull * kMiB);
+    // <= 512 MiB RAM -> 0 cap (fail closed)
+    expect_u("512 MiB host cap is 0", eviction_budget_limit(512ull * kMiB), 0ull);
+    expect_u("0 host RAM cap is 0", eviction_budget_limit(0ull), 0ull);
+
+    const EvictionBudget empty = check_eviction_budget(0ull, 0ull);
+    expect(empty.ok && empty.chunkCount == 0u, "0-byte live VRAM always succeeds");
+
+    const EvictionBudget fit = check_eviction_budget(4ull * kGiB, 16ull * kGiB);
+    expect(fit.ok && fit.chunkCount == 256u, "4 GiB live VRAM on 16 GiB RAM fits in 256x 16 MiB chunks");
+
+    const EvictionBudget oom = check_eviction_budget(10ull * kGiB, 16ull * kGiB);
+    expect(!oom.ok && oom.chunkCount == 0u, "10 GiB live VRAM on 16 GiB RAM fails closed (OOM)");
+
+    const EvictionBudget bigHost = check_eviction_budget(16ull * kGiB, 64ull * kGiB);
+    expect(bigHost.ok && bigHost.chunkCount == 1024u, "16 GiB live VRAM on 64 GiB RAM fits");
+
+    // Chunk & SDMA packet slicing
+    expect_u("eviction_chunk_len full 16 MiB", eviction_chunk_len(35ull * kMiB, 0ull), 16ull * kMiB);
+    expect_u("eviction_chunk_len tail 3 MiB", eviction_chunk_len(35ull * kMiB, 32ull * kMiB), 3ull * kMiB);
+    expect_u("eviction_chunk_len past end 0", eviction_chunk_len(35ull * kMiB, 35ull * kMiB), 0ull);
+    expect_u("sdma_subcopy_len caps at 4 MiB", sdma_subcopy_len(16ull * kMiB), 4ull * kMiB);
+    expect_u("sdma_subcopy_len tail", sdma_subcopy_len(12288ull), 12288ull);
+}
+
+static void test_pci_rebar_and_pfm64_wake() {
+    using namespace garnets3;
+    constexpr uint64_t kGiB = 1ull << 30;
+
+    // Type-1 bridge PFM64 window covering [0x40_0000_0000, 0x47_FFFF_FFFF] (32 GiB)
+    const Pfm64Window win = decode_pfm64(0x0001u, 0xFFF1u, 0x00000040u, 0x00000047u);
+    expect(win.valid, "PFM64 window valid");
+    expect_u("PFM64 base", win.base, 0x0000004000000000ull);
+    expect_u("PFM64 limit inclusive", win.limitInclusive, 0x00000047FFFFFFFFull);
+    expect(pfm64_encloses(win, 0x0000004000000000ull, 16ull * kGiB), "16 GiB BAR0 fits inside PFM64");
+    expect(!pfm64_encloses(win, 0x0000004400000000ull, 32ull * kGiB), "overflowing BAR0 rejected by PFM64");
+    expect(!decode_pfm64(0x0000u, 0xFFF0u, 0u, 0u).valid, "32-bit PFM rejected as non-PFM64");
+
+    // ReBAR control size-code patching preserves all non-[12:8] bits
+    const uint32_t ctrl256M = 0x00000840u; // bar=0, num=2, size_code=8 (256 MiB)
+    const uint32_t ctrl16G  = rebar_ctrl_patch_size(ctrl256M, 14u); // code 14 = 16 GiB
+    expect_u("patched ReBAR code == 14", rebar_ctrl_size_code(ctrl16G), 14u);
+    expect_u("non-size bits preserved", ctrl16G & ~(0x1Fu << 8), ctrl256M & ~(0x1Fu << 8));
+    expect(rebar_needs_restore(ctrl16G, ctrl256M), "shrink from 16 GiB to 256 MiB detected");
+    expect(!rebar_needs_restore(ctrl16G, ctrl16G), "matching ReBAR code needs no rewrite");
+
+    PciConfigSnapshot saved {};
+    saved.bar[0]        = 0x0000000Cu; // 64-bit prefetchable
+    saved.bar[1]        = 0x00000040u; // 0x40_0000_0000
+    saved.bar[2]        = 0x0000000Cu;
+    saved.bar[3]        = 0x00000044u; // BAR2 at 0x44_0000_0000
+    saved.bar[5]        = 0xFC000000u; // BAR5 32-bit MMIO
+    saved.bar0Addr      = decode_bar_addr(saved.bar, 0u);
+    saved.bar0Len       = 16ull * kGiB;
+    saved.bar2Addr      = decode_bar_addr(saved.bar, 2u);
+    saved.bar5Addr      = decode_bar_addr(saved.bar, 5u);
+    saved.rebarPresent  = true;
+    saved.rebarCtrl     = ctrl16G;
+    saved.command       = 0x0007u;
+    saved.devCtl2       = kPcieDevCtl2AtomicReq;
+    saved.devCtl2Valid  = true;
+    saved.valid         = true;
+
+    PciConfigSnapshot after = saved;
+    expect_u("nominal wake verifies Ok",
+             (uint32_t)verify_wake_pci(saved, after, win, true), (uint32_t)WakeVerifyResult::Ok);
+
+    // Silent ReBAR shrinkage fails closed (fatal)
+    after = saved;
+    after.rebarCtrl = ctrl256M;
+    const WakeVerifyResult rShrink = verify_wake_pci(saved, after, win, true);
+    expect_u("ReBAR shrink detected", (uint32_t)rShrink, (uint32_t)WakeVerifyResult::RebarShrank);
+    expect(wake_result_fatal(rShrink), "ReBAR shrink is fatal -> quarantine");
+
+    // BAR0 relocation mismatch fails closed
+    after = saved;
+    after.bar0Addr += 0x10000000ull;
+    expect_u("BAR0 mismatch fatal", (uint32_t)verify_wake_pci(saved, after, win, true),
+             (uint32_t)WakeVerifyResult::Bar0Mismatch);
+
+    // Upstream PFM64 window shrank below BAR0 -> fatal
+    const Pfm64Window tightWin = decode_pfm64(0x0001u, 0x0FF1u, 0x00000040u, 0x00000040u);
+    expect_u("PFM64 shrinkage fatal", (uint32_t)verify_wake_pci(saved, saved, tightWin, true),
+             (uint32_t)WakeVerifyResult::Pfm64Mismatch);
+
+    // Dead device (0xFFFFFFFF) -> fatal
+    after = saved;
+    after.bar[0] = 0xFFFFFFFFu;
+    expect_u("0xFFFFFFFF -> DeviceDead", (uint32_t)verify_wake_pci(saved, after, win, true),
+             (uint32_t)WakeVerifyResult::DeviceDead);
+
+    // DEVCTL2.ATOMIC_REQ lost -> reported but non-fatal
+    after = saved;
+    after.devCtl2 = 0u;
+    const WakeVerifyResult rAtom = verify_wake_pci(saved, after, win, true);
+    expect_u("DEVCTL2.ATOMIC_REQ lost reported", (uint32_t)rAtom, (uint32_t)WakeVerifyResult::AtomicReqLost);
+    expect(!wake_result_fatal(rAtom), "DEVCTL2.ATOMIC_REQ loss is non-fatal");
+}
+
+static void test_aborted_s3_and_runpm() {
+    using namespace garnets3;
+
+    // Aborted-S3 MP0_C2PMSG_81 two-read heuristic
+    expect(!need_mode1_reset_on_resume(0u, 0u), "cold wake C2PMSG_81==0 needs no Mode1Reset");
+    expect(!need_mode1_reset_on_resume(0xFFFFFFFFu, 0xFFFFFFFFu), "0xFFFFFFFF needs no Mode1Reset");
+    expect(!need_mode1_reset_on_resume(0x1234u, 0x1234u), "static non-ticking C2PMSG_81 needs no Mode1Reset");
+    expect(need_mode1_reset_on_resume(0x1234u, 0x1235u), "ticking C2PMSG_81 triggers Mode1Reset");
+
+    // SMU 14.0.2/14.0.3 PPTable platform_caps parser + BAMACO preference
+    uint8_t ppt[40] = {};
+    uint32_t caps = 0u;
+    expect(!parse_pptable_platform_caps(ppt, 32u, &caps), "truncated pptable rejected");
+    // Write little-endian 0x00000018 (BACO | MACO) at offset 32
+    ppt[32] = 0x18u; ppt[33] = 0x00u; ppt[34] = 0x00u; ppt[35] = 0x00u;
+    expect(parse_pptable_platform_caps(ppt, sizeof(ppt), &caps) && caps == 0x18u,
+           "platform_caps parsed at byte offset 32");
+    expect_u("BACO|MACO selects BAMACO", (uint32_t)select_runpm_mode(0x18u), (uint32_t)RunPmMode::Bamaco);
+    expect_u("MACO-only selects BAMACO", (uint32_t)select_runpm_mode(0x10u), (uint32_t)RunPmMode::Bamaco);
+    expect_u("BACO-only selects BACO", (uint32_t)select_runpm_mode(0x08u), (uint32_t)RunPmMode::Baco);
+    expect_u("no cap selects None", (uint32_t)select_runpm_mode(0x00u), (uint32_t)RunPmMode::None);
+
+    // Companion PCI Func 1 HDA audio detection & PMCSR D3
+    expect(pci_func1_is_amd_audio(0x1002u, 0x04030000u), "1002:AB40 class 0x0403 detected as AMD audio");
+    expect(!pci_func1_is_amd_audio(0x8086u, 0x04030000u), "non-AMD audio ignored");
+    expect(!pci_func1_is_amd_audio(0x1002u, 0x03000000u), "display controller class 0x03 ignored");
+    expect(pmcsr_is_d3(0x0003u) && pmcsr_is_d3(0x800Bu), "PMCSR[1:0]==3 is D3");
+    expect(!pmcsr_is_d3(0x0000u) && !pmcsr_is_d3(0x0002u), "PMCSR D0/D2 is not D3");
+
+    // 4-way Runtime PM gate
+    RunPmGateInput okIn {};
+    okIn.optInEnabled          = true;
+    okIn.quarantined           = false;
+    okIn.mode                  = RunPmMode::Bamaco;
+    okIn.activeDisplayCount    = 0u;
+    okIn.liveUserBar0MmapCount = 0u;
+    okIn.inFlightSubmits       = 0u;
+    okIn.audioFuncPresent      = true;
+    okIn.audioFuncInD3         = true;
+    expect_u("4-way gate allows idle headless GPU with Func 1 in D3",
+             (uint32_t)evaluate_runpm_gate(okIn), (uint32_t)RunPmGateReason::Allow);
+
+    RunPmGateInput t = okIn; t.audioFuncPresent = false; t.audioFuncInD3 = false;
+    expect_u("absent Func 1 audio allowed", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::Allow);
+
+    t = okIn; t.optInEnabled = false;
+    expect_u("opt-in OFF blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::Disabled);
+    t = okIn; t.quarantined = true;
+    expect_u("quarantined blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::Quarantined);
+    t = okIn; t.mode = RunPmMode::None;
+    expect_u("no BACO/MACO cap blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::NoBacoCap);
+    t = okIn; t.activeDisplayCount = 1u;
+    expect_u("active display blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::DisplayActive);
+    t = okIn; t.liveUserBar0MmapCount = 1u;
+    expect_u("live user BAR0 mmap blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::UserBar0Mapped);
+    t = okIn; t.inFlightSubmits = 1u;
+    expect_u("in-flight submits block", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::SubmitsInFlight);
+    t = okIn; t.audioFuncInD3 = false;
+    expect_u("Func 1 HDA audio in D0 blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::AudioInD0);
+}
+
+static void test_source_contracts(const std::string &root) {
+    const std::string drv   = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
+    const std::string smu   = slurp(root + "/src/garnet/src/amd/smu_v14_0.cpp");
+    const std::string ip    = slurp(root + "/src/garnet/src/amd/amdgpu_ip.h");
+    const std::string init  = slurp(root + "/src/garnet/src/amd/amdgpu_init.cpp");
+    const std::string vram  = slurp(root + "/src/garnet/src/amd/garnet_vram_alloc.cpp");
+    const std::string ring  = slurp(root + "/src/garnet/src/amd/garnet_ring_submit.cpp");
+    const std::string life  = slurp(root + "/src/garnet/src/amd/garnet_s3_lifecycle.cpp");
+    const std::string accel = slurp(root + "/src/garnet-accel/src/garnet_accel_display_impl.inc");
+
+    expect(ip.find("EnterBaco                  = 0x15") != std::string::npos &&
+           ip.find("ExitBaco                   = 0x16") != std::string::npos &&
+           ip.find("ArmD3                      = 0x17") != std::string::npos &&
+           ip.find("BacoAudioD3PME             = 0x18") != std::string::npos &&
+           ip.find("PrepareMp1ForUnload        = 0x2E") != std::string::npos &&
+           ip.find("Mode1Reset = 0x02") != std::string::npos,
+           "amdgpu_ip.h defines all verified SMU 14.0.2/14.0.3 S3/BACO/Mode1Reset opcodes");
+    expect(smu.find("smu_prepare_mp1_for_unload") != std::string::npos &&
+           smu.find("smu_mode1_reset") != std::string::npos &&
+           smu.find("smu_read_platform_caps") != std::string::npos &&
+           smu.find("smu_baco_enter") != std::string::npos &&
+           smu.find("smu_baco_exit") != std::string::npos,
+           "smu_v14_0.cpp implements S3/BACO/Mode1Reset/platform_caps helpers");
+    expect(drv.find("PMinit();") != std::string::npos &&
+           drv.find("pciDevice->joinPMtree(this);") != std::string::npos &&
+           drv.find("registerPowerDriver(this, powerStates, 2);") != std::string::npos &&
+           drv.find("kIOPMPreventSystemSleep") != std::string::npos &&
+           drv.find("\"Garnet,S3Status\"") != std::string::npos,
+           "GarnetDriver wires IOKit PM preserving kIOPMPreventSystemSleep when default OFF");
+    expect(drv.find("s3_restore_and_verify_pci") != std::string::npos &&
+           drv.find("need_mode1_reset_on_resume") != std::string::npos &&
+           drv.find("s3PostIfNeeded()") != std::string::npos &&
+           drv.find("bringup_hw_resume") != std::string::npos &&
+           drv.find("n1c_s3_restore_vram") != std::string::npos &&
+           drv.find("n1c_s3_restore_contexts") != std::string::npos,
+           "GarnetDriver::handleS3Resume runs full wake restore sequence");
+    expect(init.find("bringup_hw_suspend(") != std::string::npos &&
+           init.find("bringup_hw_resume(") != std::string::npos &&
+           init.find("smu_prepare_mp1_for_unload") != std::string::npos,
+           "amdgpu_init.cpp provides non-destructive hw_suspend and hw_resume");
+    expect(vram.find("n1c_live_user_bar0_mmap_count()") != std::string::npos &&
+           vram.find("n1c_s3_evict_vram(") != std::string::npos &&
+           vram.find("n1c_s3_restore_vram(") != std::string::npos &&
+           vram.find("rdna4_sdma_copy_linear_sync") != std::string::npos,
+           "garnet_vram_alloc.cpp tracks BAR0 mmaps and evicts/restores via SDMA0");
+    expect(ring.find("n1c_pm_begin_suspend(") != std::string::npos &&
+           ring.find("n1c_drain_all_queues(") != std::string::npos &&
+           ring.find("n1c_s3_restore_contexts(") != std::string::npos,
+           "garnet_ring_submit.cpp implements suspend barrier, queue drain, and context restore");
+    expect(life.find("s3_inspect_companion_audio") != std::string::npos &&
+           life.find("\"Garnet,RunPmStatus\"") != std::string::npos &&
+           life.find("evaluate_runpm_gate") != std::string::npos,
+           "garnet_s3_lifecycle.cpp implements companion Func 1 check and RunPM telemetry");
+    expect(accel.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos &&
+           accel.find("kIOPMPreventSystemSleep") != std::string::npos,
+           "garnet_accel_display_impl.inc gates sleep veto strictly on garnet-s3=1");
+}
+
+int main(int argc, char **argv) {
+    test_opt_in_gates();
+    test_suspend_barrier();
+    test_eviction_budget_and_chunking();
+    test_pci_rebar_and_pfm64_wake();
+    test_aborted_s3_and_runpm();
+    if (argc > 1) test_source_contracts(argv[1]);
+    std::printf("garnet_s3_kernel_test: %u checks, %u failed\n", gRun, gFail);
+    return gFail ? 1 : 0;
+}

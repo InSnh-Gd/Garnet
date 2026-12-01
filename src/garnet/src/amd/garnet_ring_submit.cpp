@@ -24,6 +24,9 @@ volatile UInt32 gOpenFlag;
 Hang gHang;
 Hang gKcqHang;
 IOLock *gCliLock, *gRingLock, *gKcqRingLock, *gHangLock, *gTlbLock, *gWaitLock;
+garnets3::SuspendBarrier gPmBarrier;
+static N1cPmWakeFn gPmWakeFn = nullptr;
+static void *gPmWakeCtx = nullptr;
 static volatile uint64_t gIrqEpoch;
 static uint8_t gIrqEvent;
 static volatile UInt32 gIrqWaitLatch = rdna4native::irqwait::kLatchUnset;
@@ -959,6 +962,8 @@ static bool kcq_stall_handle(uint64_t kcqEm, uint64_t kcqRe) {
 }
 
 IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
@@ -1232,6 +1237,8 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
 }
 
 IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_t *seqOut) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     CsView v;
     const uint32_t prc = cs_parse(in, size, &v, async_compute_on(), vcn5::submit_mask(*gCtx) != 0);
@@ -1403,6 +1410,8 @@ uint32_t bo_gpu_gl2_inv(Session *s) {
 IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t *seqOut) {
     if (!in || !seqOut) return kIOReturnBadArgument;
     *seqOut = 0;
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     const rdna4n_buffer_op q = *in;
     smu_idle_dpm_note_activity(true);
@@ -1456,6 +1465,8 @@ static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, ui
 }
 
 IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64_t out[3]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     Session *s = sess_peek(ref);
     if (s == nullptr) return kIOReturnNotReady;
@@ -1490,6 +1501,236 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     if (sess_poisoned(s)) return kIOReturnAborted;           // 0.0.627: this call's stall named the caller guilty
     out[0] = 1; out[1] = re; out[2] = em;
     return kIOReturnSuccess;
+}
+
+//=====================================================================
+//  S3 / Runtime-PM suspend barrier, queue drain, and wake resync
+//=====================================================================
+void n1c_pm_set_runtime_wake(N1cPmWakeFn fn, void *ctx) {
+    __atomic_store_n(&gPmWakeCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPmWakeFn, fn, __ATOMIC_RELEASE);
+}
+
+bool pm_enter_or_wake() {
+    if (gPmBarrier.try_enter()) return true;
+    if (gPmBarrier.phase() == garnets3::BarrierPhase::Suspended) {
+        N1cPmWakeFn fn = __atomic_load_n(&gPmWakeFn, __ATOMIC_ACQUIRE);
+        void *ctx = __atomic_load_n(&gPmWakeCtx, __ATOMIC_ACQUIRE);
+        if (fn != nullptr && fn(ctx) == kIOReturnSuccess) {
+            return gPmBarrier.try_enter();
+        }
+    }
+    return false;
+}
+
+uint32_t n1c_pm_barrier_phase() {
+    return static_cast<uint32_t>(gPmBarrier.phase());
+}
+
+uint32_t n1c_in_flight_submits(const BringupContext *ctx) {
+    uint32_t n = gPmBarrier.in_flight();
+    if (n1c_rings_busy()) ++n;
+    const BringupContext *c = ctx != nullptr ? ctx : gCtx;
+    if (c != nullptr) {
+        if (c->vcn.userEmitted != c->vcn.userRetired) ++n;
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+            const SDMAInstance &inst = c->sdma.instance[i];
+            if (!inst.inited || !inst.enabled || c->dev == nullptr) continue;
+            const uint32_t wb = sdma_wb_read32(*c->dev, inst, kSDMAWBRptrOffset);
+            if (((wb >> 2) & inst.ring_ptr_mask) != (inst.wptr & inst.ring_ptr_mask)) {
+                ++n;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+IOReturn n1c_drain_all_queues(BringupContext &ctx, uint64_t timeoutMs) {
+    const uint64_t deadlineNs = now_ns() + timeoutMs * 1000000ull;
+
+    // 1. Drain KGQ (GFX kernel ring)
+    if (gCtx != nullptr && gCtx->cp.inited && gCtx->cp.wb_cpu != nullptr) {
+        const uint64_t em = emitted_now();
+        while (retired_now(em) < em) {
+            if (hung_now()) return kIOReturnAborted;
+            if (now_ns() >= deadlineNs) {
+                N1C_LOG("pm-drain: KGQ timeout (retired=%llu emitted=%llu)",
+                        (unsigned long long)retired_now(em), (unsigned long long)em);
+                return kIOReturnTimeout;
+            }
+            IOSleep(1);
+        }
+    }
+
+    // 2. Drain KCQ (MEC async compute ring)
+    if (gCtx != nullptr && gCtx->kcq.inited && gCtx->kcq.wb_cpu != nullptr) {
+        const uint64_t kem = kcq_emitted_now();
+        while (kcq_retired_now(kem) < kem) {
+            if (hung_now()) return kIOReturnAborted;
+            if (now_ns() >= deadlineNs) {
+                N1C_LOG("pm-drain: KCQ timeout (retired=%llu emitted=%llu)",
+                        (unsigned long long)kcq_retired_now(kem), (unsigned long long)kem);
+                return kIOReturnTimeout;
+            }
+            IOSleep(1);
+        }
+    }
+
+    // 3. Drain SDMA0/1 queues
+    if (ctx.dev != nullptr) {
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+            const SDMAInstance &inst = ctx.sdma.instance[i];
+            if (!inst.inited || !inst.enabled) continue;
+            for (;;) {
+                const uint32_t wb = sdma_wb_read32(*ctx.dev, inst, kSDMAWBRptrOffset);
+                if (((wb >> 2) & inst.ring_ptr_mask) == (inst.wptr & inst.ring_ptr_mask)) break;
+                if (now_ns() >= deadlineNs) {
+                    N1C_LOG("pm-drain: SDMA%u timeout (rptr=%u wptr=%llu)",
+                            i, (unsigned)((wb >> 2) & inst.ring_ptr_mask),
+                            (unsigned long long)(inst.wptr & inst.ring_ptr_mask));
+                    return kIOReturnTimeout;
+                }
+                IOSleep(1);
+            }
+        }
+    }
+
+    // 4. Quiesce VCN5 instances and detach VCN VMIDs
+    const kern_return_t vkr = vcn5::quiesce(ctx);
+    if (vkr != kIOReturnSuccess) {
+        N1C_LOG("pm-drain: VCN5 quiesce failed (0x%x)", (unsigned)vkr);
+        return vkr;
+    }
+
+    return kIOReturnSuccess;
+}
+
+IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint64_t drainTimeoutMs) {
+    if (!gPmBarrier.begin_drain()) {
+        return kIOReturnBusy;
+    }
+    const uint64_t deadlineNs = now_ns() + drainTimeoutMs * 1000000ull;
+    while (gPmBarrier.in_flight() != 0u) {
+        if (now_ns() >= deadlineNs) {
+            N1C_LOG("pm-suspend: barrier drain timeout (%u active selectors)",
+                    gPmBarrier.in_flight());
+            gPmBarrier.abort_drain();
+            return kIOReturnTimeout;
+        }
+        IOSleep(1);
+    }
+    const IOReturn drc = n1c_drain_all_queues(ctx, drainTimeoutMs);
+    if (drc != kIOReturnSuccess) {
+        vcn5::resume(ctx);
+        gPmBarrier.abort_drain();
+        return drc;
+    }
+    return kIOReturnSuccess;
+}
+
+void n1c_pm_finish_suspend() {
+    (void)gPmBarrier.finish_suspend();
+}
+
+void n1c_pm_abort_suspend(BringupContext &ctx) {
+    vcn5::resume(ctx);
+    (void)gPmBarrier.abort_drain();
+}
+
+void n1c_pm_resume_open() {
+    (void)gPmBarrier.resume_open();
+}
+
+void n1c_pm_quarantine() {
+    gPmBarrier.quarantine();
+}
+
+IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
+    if (gCtx == nullptr || ctx.dev == nullptr) return kIOReturnSuccess;
+    if (gCliLock == nullptr || gRingLock == nullptr || gKcqRingLock == nullptr || gHangLock == nullptr) {
+        return kIOReturnSuccess;
+    }
+
+    // Re-sync software ring write cursors & writeback fence slots to freshly mapped KGQ/KCQ rings.
+    IOLockLock(gRingLock);
+    gWc = ctx.cp.wptr;
+    gWcInit = true;
+    if (ctx.cp.wb_cpu != nullptr) {
+        *seq_slot() = gEmitted;
+        sysmem_wmb();
+    }
+    memset(&gOwners, 0, sizeof(gOwners));
+    IOLockUnlock(gRingLock);
+
+    IOLockLock(gKcqRingLock);
+    gKcqWc = ctx.kcq.wptr;
+    gKcqWcInit = true;
+    if (kcq_seq_slot() != nullptr) {
+        *kcq_seq_slot() = gKcqEmitted;
+        sysmem_wmb();
+    }
+    memset(&gKcqOwners, 0, sizeof(gKcqOwners));
+    IOLockUnlock(gKcqRingLock);
+
+    IOLockLock(gHangLock);
+    const uint64_t tNow = now_ns();
+    gHang.lastRetired = emitted_now();
+    gHang.tProgress = tNow;
+    gKcqHang.lastRetired = kcq_emitted_now();
+    gKcqHang.tProgress = tNow;
+    IOLockUnlock(gHangLock);
+
+    // Reprogram CONTEXT8..15 page-table roots & control registers, reset pooled VMID bindings,
+    // and flush GFXHUB + MMHUB TLBs so every surviving session resumes against its restored PTs.
+    IOLockLock(gCliLock);
+    for (uint32_t i = 0; i < rdna4vmid::kSlots; ++i) gVmidCtxReady[i] = false;
+    gVmidPoolInited = false;
+    ensure_vmid_pool_locked();
+
+    uint64_t vmid8Root = gPark.have ? gPark.pa : 0ull;
+    for (uint32_t i = 0; i < kMaxSessions; ++i) {
+        Session *s = slot_ptr(i);
+        if (s == nullptr || !__atomic_load_n(&s->open, __ATOMIC_ACQUIRE)) continue;
+        __atomic_add_fetch(&s->tlbSeq, 1ull, __ATOMIC_RELEASE);
+        if (s->pinnedVmid && s->rootPa != 0ull) {
+            vmid8Root = s->rootPa;
+        } else if (!s->pinnedVmid) {
+            __atomic_store_n(&s->vmid, 0u, __ATOMIC_RELEASE);
+        }
+    }
+
+    IOReturn rc = kIOReturnSuccess;
+    if (gPark.have) {
+        for (uint32_t v = kNativeVmid; v < 16u; ++v) {
+            bool ok = false;
+            const uint32_t prc = ctx_prepare_vmid(v, &ok);
+            if (prc != kOk || !ok) {
+                N1C_LOG("s3-restore-ctx: ctx_prepare_vmid(%u) failed (%#x)", v, prc);
+                rc = kIOReturnIOError;
+                break;
+            }
+            const uint64_t root = (v == kNativeVmid && vmid8Root != 0ull) ? vmid8Root : gPark.pa;
+            const uint32_t rrc = program_root(v, root);
+            if (rrc != kOk) {
+                N1C_LOG("s3-restore-ctx: program_root(%u, %#llx) failed (%#x)",
+                        v, (unsigned long long)root, rrc);
+                rc = kIOReturnIOError;
+                break;
+            }
+        }
+    }
+    IOLockUnlock(gCliLock);
+
+    if (rc == kIOReturnSuccess) {
+        amdgpu_hdp_flush(*ctx.dev);
+        (void)flush_vmid(0u);
+        if (ctx.gmc.mmhub.gart_enabled) {
+            (void)gmc_flush_gpu_tlb(*ctx.dev, ctx.gmc, ctx.gmc.mmhub, 0u, 2u);
+        }
+        vcn5::resume(ctx);
+    }
+    return rc;
 }
 
 // ==== Multi-session support (boot-arg garnet-multisession; default ON, =0 disables) =================================================

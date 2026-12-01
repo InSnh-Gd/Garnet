@@ -76,16 +76,76 @@ constexpr uint64_t kMaxBar0Map    = rdna4rebar::kMaxBar0Map;   // 0.0.663 (ReBAR
 inline void storeFence() { __asm__ __volatile__("sfence" ::: "memory"); }
 
 #if defined(__x86_64__)
-// Pure read-only IA32_PAT (MSR 0x277) inspection; checks CPUID.01H:EDX.PAT[16] first.
-bool readIa32PatMsr(uint64_t *outMsr) {
-	if (!outMsr) return false;
+// Exported in com.apple.kpi.unsupported (verified against BootKernelExtensions.kc).
+// Runs action_func(arg) simultaneously on all active logical CPUs with interrupts disabled.
+extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
+
+bool cpuHasPat() {
 	uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
 	__asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
-	if ((edx & (1u << 16)) == 0u) return false;
+	return (edx & (1u << 16)) != 0u;
+}
+
+// Pure read-only IA32_PAT (MSR 0x277) inspection; checks CPUID.01H:EDX.PAT[16] first.
+bool readIa32PatMsr(uint64_t *outMsr) {
+	if (!outMsr || !cpuHasPat()) return false;
 	uint32_t lo = 0u, hi = 0u;
 	__asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(garnetpat::kIa32PatMsr));
 	*outMsr = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
 	return true;
+}
+
+struct PatRestoreCtx {
+	volatile uint32_t coresSeen;
+	volatile uint32_t coresVerified;
+	volatile uint32_t coresWritten;
+	volatile uint32_t coresFailed;
+	volatile uint32_t coreMismatch;
+	volatile uint32_t haveFirst;
+	uint64_t          firstBefore;
+	uint64_t          firstAfter;
+};
+
+// Intel SDM Vol. 3A §11.12.4: interrupts disabled across all cores, wbinvd,
+// rdmsr 0x277, patch only PA6 [50:48] to WC (0x01), wrmsr 0x277, wbinvd, verify.
+void patRestoreCoreAction(void *arg) {
+	auto *ctx = static_cast<PatRestoreCtx *>(arg);
+	if (!ctx) return;
+	__atomic_add_fetch(&ctx->coresSeen, 1u, __ATOMIC_ACQ_REL);
+	if (!cpuHasPat()) {
+		__atomic_add_fetch(&ctx->coresFailed, 1u, __ATOMIC_ACQ_REL);
+		return;
+	}
+
+	__asm__ __volatile__("wbinvd" ::: "memory");
+	uint32_t lo = 0u, hi = 0u;
+	__asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(garnetpat::kIa32PatMsr));
+	const uint64_t before = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+	const uint64_t target = garnetpat::patch_pa6_wc(before);
+	if (target != before) {
+		const uint32_t wlo = static_cast<uint32_t>(target & 0xFFFFFFFFull);
+		const uint32_t whi = static_cast<uint32_t>(target >> 32);
+		__asm__ __volatile__("wrmsr" :: "a"(wlo), "d"(whi), "c"(garnetpat::kIa32PatMsr) : "memory");
+		__atomic_add_fetch(&ctx->coresWritten, 1u, __ATOMIC_ACQ_REL);
+	}
+	__asm__ __volatile__("wbinvd" ::: "memory");
+
+	uint32_t alo = 0u, ahi = 0u;
+	__asm__ __volatile__("rdmsr" : "=a"(alo), "=d"(ahi) : "c"(garnetpat::kIa32PatMsr));
+	const uint64_t after = (static_cast<uint64_t>(ahi) << 32) | static_cast<uint64_t>(alo);
+
+	if (__atomic_exchange_n(&ctx->haveFirst, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		ctx->firstBefore = before;
+		ctx->firstAfter  = after;
+	} else if (after != ctx->firstAfter) {
+		__atomic_store_n(&ctx->coreMismatch, 1u, __ATOMIC_RELEASE);
+	}
+
+	if (garnetpat::pa6_restore_verified(before, after)) {
+		__atomic_add_fetch(&ctx->coresVerified, 1u, __ATOMIC_ACQ_REL);
+	} else {
+		__atomic_add_fetch(&ctx->coresFailed, 1u, __ATOMIC_ACQ_REL);
+	}
 }
 #endif
 
@@ -222,6 +282,42 @@ bool GarnetDriver::validatedAtomBoard(rdna4atom::Board *out) const {
 
 void GarnetDriver::publishPatDiagnostics() {
 #if defined(__x86_64__)
+	uint32_t patWcArg = 0u;
+	const bool patWcPresent = PE_parse_boot_argn("garnet-pat-wc", &patWcArg, sizeof(patWcArg));
+	const bool patWcOptIn = garnetpat::pat_wc_opt_in(patWcPresent, patWcArg);
+
+	if (patWcOptIn) {
+		if (!cpuHasPat()) {
+			RDNA4LOG("pat: garnet-pat-wc=1 requested but CPUID reports IA32_PAT unavailable");
+			setProperty("Garnet,PatStatus",
+			            garnetpat::restore_status(garnetpat::RestoreResult::Unavailable, 0ull));
+			return;
+		}
+		PatRestoreCtx rctx {};
+		mp_rendezvous_no_intrs(&patRestoreCoreAction, &rctx);
+		const bool allVerified = (rctx.coresSeen > 0u) && (rctx.coresFailed == 0u) &&
+		                         (rctx.coresVerified == rctx.coresSeen) &&
+		                         (rctx.coreMismatch == 0u) &&
+		                         garnetpat::pa6_wc_active(rctx.firstAfter);
+		const garnetpat::RestoreResult res =
+			allVerified ? garnetpat::RestoreResult::Restored : garnetpat::RestoreResult::Degraded;
+		const char *statusStr = garnetpat::restore_status(res, rctx.firstAfter);
+		const garnetpat::DecodedPat pat = garnetpat::decode(rctx.firstAfter);
+		if (allVerified) ++patRestoreCount;
+		RDNA4LOG("pat: garnet-pat-wc=1 all-core restore %s (before=%#018llx after=%#018llx cores=%u/%u written=%u mismatch=%u count=%u)",
+		         statusStr,
+		         static_cast<unsigned long long>(rctx.firstBefore),
+		         static_cast<unsigned long long>(rctx.firstAfter),
+		         rctx.coresVerified, rctx.coresSeen, rctx.coresWritten,
+		         rctx.coreMismatch, patRestoreCount);
+		setProperty("Garnet,PatMsr", pat.msr, 64);
+		setProperty("Garnet,PatPA6", static_cast<uint64_t>(pat.raw[6]), 32);
+		setProperty("Garnet,PatStatus", statusStr);
+		setProperty("Garnet,PatCoresVerified", static_cast<uint64_t>(rctx.coresVerified), 32);
+		setProperty("Garnet,PatRestoreCount", static_cast<uint64_t>(patRestoreCount), 32);
+		return;
+	}
+
 	uint64_t msr = 0u;
 	if (!readIa32PatMsr(&msr)) {
 		RDNA4LOG("pat: CPUID reports IA32_PAT unavailable");
@@ -1535,13 +1631,28 @@ bool GarnetDriver::start(IOService *provider) {
 	latchPciBars(pciDevice);   // 0.0.612 (review item A): every BAR's FULL base and size, once, for BoImportHost's device-page refusal
 	inspectAndConfigurePcieAtomic();
 	if (!sleepLock) sleepLock = IOLockAlloc();
+	{
+		uint32_t s3Arg = 0u, runPmArg = 0u;
+		const bool s3Present = PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg));
+		const bool runPmPresent = PE_parse_boot_argn("garnet-runpm", &runPmArg, sizeof(runPmArg));
+		s3OptIn = garnets3::s3_opt_in(s3Present, s3Arg);
+		runPmOptIn = garnets3::runpm_opt_in(runPmPresent, runPmArg);
+	}
 	uint32_t sysSleepArg = 1u;
 	PE_parse_boot_argn("garnet-syssleep", &sysSleepArg, sizeof(sysSleepArg));
-	if (sysSleepArg != 0u && sleepLock && !sleepNotifier) {
-		sleepNotifier = registerPrioritySleepWakeInterest(&GarnetDriver::sleepWakeCallback, this, nullptr);
-		RDNA4LOG("sleep: priority sleep/wake interest %s", sleepNotifier ? "registered" : "failed");
+	if (s3OptIn) {
+		if (!s3SleepNotifier) {
+			s3SleepNotifier = registerSleepWakeInterest(&GarnetDriver::s3SleepInterestCallback, this, nullptr);
+			RDNA4LOG("s3: opt-in garnet-s3=1 active (sleep-interest=%s)", s3SleepNotifier ? "registered" : "failed");
+		}
+		gBringup.gfxOffSleepObserved = true;
+	} else {
+		if (sysSleepArg != 0u && sleepLock && !sleepNotifier) {
+			sleepNotifier = registerPrioritySleepWakeInterest(&GarnetDriver::sleepWakeCallback, this, nullptr);
+			RDNA4LOG("sleep: priority sleep/wake interest %s", sleepNotifier ? "registered" : "failed");
+		}
+		gBringup.gfxOffSleepObserved = sleepNotifier != nullptr;
 	}
-	gBringup.gfxOffSleepObserved = sleepNotifier != nullptr;
 	setProperty("Garnet,GfxOff", "off");
 	setProperty("Garnet,SubVP", "off");
 	if (!haveDiscovery) {
@@ -1568,6 +1679,7 @@ bool GarnetDriver::start(IOService *provider) {
 	publishDisplayPeer(rdna4peer::kStateReady);
 	rdna4dcn::handoffDalDmub(this);
 	garnet_webkit::install(this);
+	initPowerManagement();
 	garnet_boot_hold(this);
 	registerService();
 	garnet_primary_fb_notify_driver_ready(this);
@@ -2003,6 +2115,16 @@ void GarnetDriver::stop(IOService *provider) {
 	rdna4dcn::dmubHandoffShutdown();
 	GarnetDisplayNub::shutdown();
 	const bool drained = waitForDisplayLeasesAndReleasePrimary();
+	amdgpu::runpm_stop(runPmCtl);
+	amdgpu::n1c_s3_discard_evicted();
+	if (s3SleepNotifier) {
+		s3SleepNotifier->remove();
+		s3SleepNotifier = nullptr;
+	}
+	if (pmInited) {
+		PMstop();
+		pmInited = false;
+	}
 	if (sleepNotifier) {
 		sleepNotifier->remove();
 		sleepNotifier = nullptr;
@@ -2320,4 +2442,286 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 	}
 	ackIfNeeded();
 	return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in ACPI S3 Deep Sleep (garnet-s3=1) and Runtime PM (garnet-runpm=1)
+// ---------------------------------------------------------------------------
+
+void GarnetDriver::publishS3Status(const char *detail) {
+	char buf[160];
+	snprintf(buf, sizeof(buf), "%s:opt_in=%u,cycles=%u,suspended=%u,quarantined=%u",
+	         detail ? detail : "unknown",
+	         s3OptIn ? 1u : 0u, s3CycleCount,
+	         s3Suspended ? 1u : 0u, s3WakeQuarantined ? 1u : 0u);
+	setProperty("Garnet,S3Status", buf);
+}
+
+void GarnetDriver::initPowerManagement() {
+	if (!pciDevice || pmInited) return;
+	(void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnapshot);
+
+	// Preserve kIOPMPreventSystemSleep whenever garnet-s3=1 is not explicitly set.
+	const IOPMPowerFlags vetoFlag = garnets3::prevent_system_sleep(s3OptIn) ? kIOPMPreventSystemSleep : 0u;
+	static IOPMPowerState powerStates[2] = {
+		{ kIOPMPowerStateVersion1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+		{ kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	powerStates[0].capabilityFlags = vetoFlag;
+	powerStates[1].capabilityFlags = kIOPMDeviceUsable | vetoFlag;
+
+	PMinit();
+	pciDevice->joinPMtree(this);
+	registerPowerDriver(this, powerStates, 2);
+	changePowerStateTo(1);
+	pmInited = true;
+
+	publishS3Status(s3OptIn ? "ready" : "disabled");
+	amdgpu::runpm_start(runPmCtl, this, pciDevice, gBringup, s3PciSnapshot,
+	                    static_cast<amdgpu::BringupStage>(targetStage),
+	                    &GarnetDriver::s3BootPspTrampoline, this, runPmOptIn);
+}
+
+bool GarnetDriver::registerFramebufferPowerChild(IOService *fb) {
+	if (!fb || !pmInited || !s3OptIn) return false;
+	return addPowerChild(fb) == kIOReturnSuccess;
+}
+
+void GarnetDriver::s3QuiesceDisplayHook() {
+	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+	garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
+	garnet_primary_fb_disarm_fams2_for_sleep(this);
+	rdna4dcn::dmubHandoffSuspend();
+	garnet_primary_fb_drain_system_transitions();
+}
+
+void GarnetDriver::s3RestoreDisplayHook() {
+	garnet_primary_fb_resume_system_transitions();
+	rdna4dcn::handoffDalDmub(this);
+	garnet_primary_fb_notify_wake(this);
+	if (thmBaseDword != 0u && !s3WakeQuarantined && !dev.graphicsPowerQuarantined()) {
+		__atomic_store_n(&thmTelemetryReady, 1u, __ATOMIC_RELEASE);
+	}
+}
+
+IOReturn GarnetDriver::dpmsReleaseUclkPin(bool blanked) {
+	if (!dev.smuOnline || s3WakeQuarantined || dev.graphicsPowerQuarantined()) {
+		return kIOReturnNotReady;
+	}
+	if (blanked) {
+		return amdgpu::smu_set_uclk_hard_min(dev, 0u);
+	}
+	return amdgpu::smu_pin_uclk_top(dev);
+}
+
+void GarnetDriver::noteDisplayActiveCount(uint32_t activeCount) {
+	amdgpu::runpm_note_active_displays(runPmCtl, activeCount);
+}
+
+IOReturn GarnetDriver::s3SleepInterestCallback(void *target, void *, UInt32 messageType,
+                                               IOService *, void *messageArgument, vm_size_t) {
+	auto *self = static_cast<GarnetDriver *>(target);
+	if (!self) return kIOReturnSuccess;
+
+	if (messageType == kIOMessageCanSystemSleep) {
+		uint64_t reqBytes = 0ull, limitBytes = 0ull;
+		if (self->s3WakeQuarantined || !amdgpu::n1c_s3_evict_budget_ok(&reqBytes, &limitBytes)) {
+			RDNA4LOG("s3: vetoing sleep (quarantined=%u, liveVRAM=%llu MiB, hostBudget=%llu MiB)",
+			         self->s3WakeQuarantined ? 1u : 0u,
+			         (unsigned long long)(reqBytes >> 20), (unsigned long long)(limitBytes >> 20));
+			self->publishS3Status(self->s3WakeQuarantined ? "vetoed-quarantined" : "refused-oom-budget");
+			if (messageArgument) (void)vetoSleepWakeNotification(messageArgument);
+			return kIOReturnNoMemory;
+		}
+		if (messageArgument) (void)acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	}
+
+	if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+		__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+		garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
+		garnet_primary_fb_disarm_fams2_for_sleep(self);
+		rdna4dcn::dmubHandoffSuspend();
+		if (self->sleepLock) IOLockLock(self->sleepLock);
+		(void)amdgpu::vcn5::quiesce(gBringup);
+		(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
+		if (self->sleepLock) IOLockUnlock(self->sleepLock);
+		garnet_primary_fb_drain_system_transitions();
+	}
+
+	if (messageArgument &&
+	    (messageType == kIOMessageSystemWillSleep ||
+	     messageType == kIOMessageSystemWillPowerOff ||
+	     messageType == kIOMessageSystemWillRestart)) {
+		(void)acknowledgeSleepWakeNotification(messageArgument);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn GarnetDriver::powerStateWillChangeTo(IOPMPowerFlags capabilities,
+                                              unsigned long stateNumber,
+                                              IOService *whatDevice) {
+	(void)capabilities;
+	(void)whatDevice;
+	if (s3OptIn && stateNumber == 0 && !s3Suspended && !s3WakeQuarantined) {
+		RDNA4LOG("s3: powerStateWillChangeTo(0) — preparing for S3 suspend");
+	}
+	return kIOPMAckImplied;
+}
+
+void GarnetDriver::handleS3Suspend() {
+	if (s3Suspended || s3WakeQuarantined) return;
+
+	if (amdgpu::runpm_ensure_awake(runPmCtl) != kIOReturnSuccess) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		publishS3Status("quarantined-runpm-wake");
+		return;
+	}
+
+	(void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnapshot);
+	s3QuiesceDisplayHook();
+
+	const IOReturn brc = amdgpu::n1c_pm_begin_suspend(gBringup, 5000u);
+	if (brc != kIOReturnSuccess) {
+		RDNA4LOG("s3-suspend: queue/barrier drain failed (%#x) — aborting cleanly", brc);
+		s3RestoreDisplayHook();
+		publishS3Status("aborted-drain");
+		return;
+	}
+
+	uint64_t evictedBytes = 0ull;
+	uint32_t evictedChunks = 0u;
+	const IOReturn erc = amdgpu::n1c_s3_evict_vram(gBringup, &evictedBytes, &evictedChunks);
+	if (erc != kIOReturnSuccess) {
+		RDNA4LOG("s3-suspend: VRAM eviction refused/failed (%#x) — leaving GPU running", erc);
+		amdgpu::n1c_pm_abort_suspend(gBringup);
+		s3RestoreDisplayHook();
+		publishS3Status(erc == kIOReturnNoMemory ? "refused-evict-oom" : "aborted-evict-io");
+		return;
+	}
+
+	const kern_return_t hkr = amdgpu::bringup_hw_suspend(gBringup, /*sendPrepareUnload=*/true);
+	if (hkr != kIOReturnSuccess) {
+		RDNA4LOG("s3-suspend: hw_suspend failed (%#x) — aborting cleanly", hkr);
+		amdgpu::n1c_s3_discard_evicted();
+		amdgpu::n1c_pm_abort_suspend(gBringup);
+		s3RestoreDisplayHook();
+		publishS3Status("aborted-hw-suspend");
+		return;
+	}
+
+	if (intSource) intSource->disable();
+	amdgpu::n1c_pm_finish_suspend();
+	s3Suspended = true;
+	RDNA4LOG("s3-suspend: complete (evicted=%llu MiB, chunks=%u)",
+	         (unsigned long long)(evictedBytes >> 20), evictedChunks);
+	publishS3Status("suspended");
+}
+
+void GarnetDriver::handleS3Resume() {
+	if (!s3Suspended) return;
+
+	// Step 1: BEFORE any MMIO or BAR0 access, restore and verify PCIe ReBAR (0x15),
+	// BAR0..5, DEVCTL2.ATOMIC_REQ, and upstream bridge PFM64 window.
+	garnets3::WakeVerifyResult verifyRes = garnets3::WakeVerifyResult::Ok;
+	bool rebarRestored = false;
+	if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnapshot, &verifyRes, &rebarRestored)) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		amdgpu::n1c_s3_discard_evicted();
+		publishS3Status(garnets3::wake_verify_name(verifyRes));
+		RDNA4LOG("s3-resume: QUARANTINED (%s) — refusing BAR0/MMIO access",
+		         garnets3::wake_verify_name(verifyRes));
+		return;
+	}
+
+	// Step 2: Re-apply opt-in all-core IA32_PAT PA6=WC restoration across woken CPUs.
+	publishPatDiagnostics();
+
+	// Step 3: Aborted-S3 liveness check (MP0_C2PMSG_81 two reads 100 ms apart).
+	const uint32_t sol1 = regReadIp(IpDiscovery::HwMp0, 0, 0, rdna4::kPspC2PMsg81);
+	uint32_t sol2 = sol1;
+	if (sol1 != 0u && sol1 != 0xFFFFFFFFu) {
+		IOSleep(100);
+		sol2 = regReadIp(IpDiscovery::HwMp0, 0, 0, rdna4::kPspC2PMsg81);
+	}
+	if (garnets3::need_mode1_reset_on_resume(sol1, sol2)) {
+		RDNA4LOG("s3-resume: aborted S3 detected (C2PMSG_81 0x%08x -> 0x%08x) — running Mode 1 reset",
+		         sol1, sol2);
+		(void)amdgpu::smu_mode1_reset(dev);
+		if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnapshot, &verifyRes, &rebarRestored)) {
+			s3WakeQuarantined = true;
+			amdgpu::n1c_pm_quarantine();
+			amdgpu::n1c_s3_discard_evicted();
+			publishS3Status("quarantined-post-mode1");
+			return;
+		}
+	}
+
+	// Step 4: Cold AtomBIOS asic_init when GPU is un-POSTed, then PSP SOS chain.
+	if (!s3PostIfNeeded()) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		amdgpu::n1c_s3_discard_evicted();
+		publishS3Status("quarantined-post-failed");
+		return;
+	}
+	if (!s3BootPspSos()) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		amdgpu::n1c_s3_discard_evicted();
+		publishS3Status("quarantined-psp-failed");
+		return;
+	}
+
+	// Step 5: Re-enable MSI source and run non-destructive hardware resume.
+	if (intSource) intSource->enable();
+	const kern_return_t hkr = amdgpu::bringup_hw_resume(
+		gBringup, static_cast<amdgpu::BringupStage>(targetStage), /*skipPspStages=*/false);
+	if (hkr != kIOReturnSuccess) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		amdgpu::n1c_s3_discard_evicted();
+		publishS3Status("quarantined-hw-resume");
+		return;
+	}
+
+	// Step 6: Restore evicted VRAM & 4-level PTs in place, then resync rings & CONTEXT8..15.
+	uint64_t restoredBytes = 0ull;
+	const IOReturn vrc = amdgpu::n1c_s3_restore_vram(gBringup, &restoredBytes);
+	if (vrc != kIOReturnSuccess) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		publishS3Status("quarantined-vram-restore");
+		return;
+	}
+	const IOReturn crc = amdgpu::n1c_s3_restore_contexts(gBringup);
+	if (crc != kIOReturnSuccess) {
+		s3WakeQuarantined = true;
+		amdgpu::n1c_pm_quarantine();
+		publishS3Status("quarantined-ctx-restore");
+		return;
+	}
+
+	s3Suspended = false;
+	++s3CycleCount;
+	amdgpu::n1c_pm_resume_open();
+	s3RestoreDisplayHook();
+	RDNA4LOG("s3-resume: complete (cycle #%u, restored=%llu MiB, rebarRestored=%u)",
+	         s3CycleCount, (unsigned long long)(restoredBytes >> 20), rebarRestored ? 1u : 0u);
+	publishS3Status(rebarRestored ? "ok-rebar-restored" : "ok");
+}
+
+IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) {
+	(void)whatDevice;
+	if (!s3OptIn) return kIOPMAckImplied;
+	if (sleepLock) IOLockLock(sleepLock);
+	if (powerStateOrdinal == 0) {
+		handleS3Suspend();
+	} else {
+		handleS3Resume();
+	}
+	if (sleepLock) IOLockUnlock(sleepLock);
+	return kIOPMAckImplied;
 }

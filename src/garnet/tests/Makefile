@@ -73,7 +73,7 @@ EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test 
   $(BUILD)/native_g1_test $(BUILD)/native_g2_test $(BUILD)/native_g4_test \
   $(BUILD)/native_g5_test $(BUILD)/native_g6_test $(BUILD)/native_rebar_test \
   $(BUILD)/native_sdmaorder_test $(BUILD)/native_metal_test \
-  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test
+  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_s3_kernel_test
 LIVERASTER_TEST := $(BUILD)/dcn_liveraster_test
 LIVERASTER_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetDriver.cpp $(SRC)/dcn/agdc_service.cpp
 TLB83_ARGS := $(SRC)/amd/gmc_v12_0.cpp $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetDriver.cpp $(SRC)/amd
@@ -436,6 +436,9 @@ $(BUILD)/native_scanx_test: native_scanx_test.cpp | $(BUILD)
 
 $(BUILD)/native_disp2_test: native_disp2_test.cpp ../../dcn41/dcn41_allow.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -x c++ ../../dcn41/dcn41_allow.c -o $@
+
+$(BUILD)/garnet_s3_kernel_test: garnet_s3_kernel_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

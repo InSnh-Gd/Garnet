@@ -193,6 +193,11 @@ static __attribute__((noinline)) void opened_log(const Session *s, uint32_t cntl
 }
 IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     using namespace rdna4native::g2;
+    ScopedPmAccess pm;
+    if (!pm.ok()) {
+        N1C_LOG("open refused (NotReady): GPU power state suspended or quarantined");
+        return kIOReturnNotReady;
+    }
     DeviceContext *dev = ctx.dev;
     const NativeS1bState &s1b = native_s1b_state();
     // (1) the ladder: stage 17 reached, CP up, the compute test passed.
@@ -425,6 +430,10 @@ bool scan_unpin2(uint32_t h, Bo &b, RelMode mode) { return scan_unpinx(2u, h, b,
 
 void n1c_close(const N1cRef &ref, const char *how) {
     if (gCliLock == nullptr) return;
+    // Wake runtime-PM suspended GPU before touching VM/TLB registers; if wake fails or
+    // S3 wake quarantined the device, treat the session as leaked so dead MMIO is untouched.
+    ScopedPmAccess pm;
+    const bool pmUnavailable = !pm.ok();
     Session *s = sess_lock(ref, false);
     if (s == nullptr) return;
     IOLock *const sl = s->lock;   // 0.0.629 (G2 review fix R1): the lock this thread holds, kept LOCAL: after the last gCliLock below the record may be re-opened
@@ -434,10 +443,13 @@ void n1c_close(const N1cRef &ref, const char *how) {
     IOLockLock(gCliLock);
     // 0.0.603: the console plane FIRST - before the own wait, before the HUNG decision, before anything is freed or leaked. 0.0.627 (G2): with the switch ON only the
     // session that holds the plane restores it (another client's close never takes WindowServer's plane away).
-    if (!multi || __atomic_load_n(&gScanOwner, __ATOMIC_ACQUIRE) == s->id) { uint64_t tr[2]; scan_teardown(s, how, tr); if (multi) __atomic_store_n(&gScanOwner, 0u, __ATOMIC_RELEASE); }
+    if (!pmUnavailable) {
+        if (!multi || __atomic_load_n(&gScanOwner, __ATOMIC_ACQUIRE) == s->id) { uint64_t tr[2]; scan_teardown(s, how, tr); if (multi) __atomic_store_n(&gScanOwner, 0u, __ATOMIC_RELEASE); }
+    }
     rdna4dcn::modeHoldSessionClosed(s->id);   // 0.0.609: a row-120 hold owned by this session ends (or, HANDOFF, passes on) - AFTER the plane is back; atomic words only
     IOLockUnlock(gCliLock);
     bool leak = hung_now();
+    if (pmUnavailable) leak = true;
     if (!leak && !own_wait(s)) leak = true;            // a timeout here latched the hang (switch ON: or left this slot's work unproven)
     if (vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s)) != kIOReturnSuccess) leak = true;
     if (s->videoIbScratch != nullptr) {
@@ -551,6 +563,7 @@ void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc) {
             IOMemoryMap *m = uc->removeMappingForDescriptor(vmd);
             if (m == nullptr) break;
             m->release(); removed++;
+            n1c_note_bar0_mmap_changed();
         }
         vmd->release();
     }
@@ -570,6 +583,8 @@ void n1c_set_kill_switch(bool on) {
 }
 
 IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t flags, uint64_t out[4]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     Session *s = sess_lock(ref, false);
     if (s == nullptr) return kIOReturnNotReady;
     IOReturn rc = kIOReturnSuccess;
@@ -677,6 +692,8 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
 }
 
 IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t instance, uint32_t *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallReadRegs)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): an APP session never reads registers
     if (count < 1 || count > 16 || instance != 0xFFFFFFFFull) return kIOReturnBadArgument;
@@ -705,11 +722,15 @@ static inline bool scan_foreign(const Session *s) {
     return o != 0u && o != s->id;
 }
 IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     return (IOReturn)rdna4dcn::scanQuery(out);
 }
 IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if (flags != 0ull) return kIOReturnBadArgument;
@@ -726,6 +747,8 @@ IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]) {
     return rc;
 }
 IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if (in->reserved0 != 0u) return kIOReturnBadArgument;
@@ -751,6 +774,8 @@ IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_
     return rc;
 }
 IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slot, uint64_t flags, uint64_t out[3]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     Session *s = sess_peek(ref);
@@ -759,12 +784,16 @@ IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slot, uint64_t flags, uint
     return (IOReturn)rdna4dcn::scanPresent(slot, flags, out);
 }
 IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     rdna4disp_m6_flush();   // 0.0.661 (review M1): the DP's 1 s keep-alive also flushes a deferred table publish (instance 2 may never be acquired); inert unless both latches are ON
     return (IOReturn)rdna4dcn::scanStatus(out);
 }
 IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     Session *s = sess_lock(ref, true);
@@ -790,6 +819,8 @@ static inline bool scanx_on() { return rdna4m6_latched_on() && rdna4m6flip_latch
 static inline bool scanx_inst_ok(uint64_t inst) { return rdna4scanx::inst_admitted(inst, rdna4m6flip1_latched_on()); }
 static inline bool scanx_owner(const Session *s) { return multi_on() ? __atomic_load_n(&gScanOwner, __ATOMIC_ACQUIRE) == s->id : rdna4dcn::scanActive(); }
 IOReturn n1c_scanx_acquire(const N1cRef &ref, uint64_t inst, uint64_t flags, uint64_t out[5]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;
     if (!scanx_on()) return kIOReturnUnsupported;
@@ -804,6 +835,8 @@ IOReturn n1c_scanx_acquire(const N1cRef &ref, uint64_t inst, uint64_t flags, uin
     return rc;
 }
 IOReturn n1c_scanx_register(const N1cRef &ref, uint64_t inst, const rdna4n_scan_reg *in, uint64_t out[2]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;
     if (!scanx_on()) return kIOReturnUnsupported;
@@ -839,6 +872,8 @@ IOReturn n1c_scanx_register(const N1cRef &ref, uint64_t inst, const rdna4n_scan_
     return rc;
 }
 IOReturn n1c_scanx_present(const N1cRef &ref, uint64_t inst, uint64_t slot, uint64_t flags, uint64_t out[3]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;
     if (!scanx_on()) return kIOReturnUnsupported;
@@ -849,6 +884,8 @@ IOReturn n1c_scanx_present(const N1cRef &ref, uint64_t inst, uint64_t slot, uint
     return (IOReturn)rdna4dcn::scanXPresent((uint32_t)inst, slot, flags, out);
 }
 IOReturn n1c_scanx_status(const N1cRef &ref, uint64_t inst, rdna4n_scan_status *out, uint64_t sout[4]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;
     if (!scanx_on()) return kIOReturnUnsupported;
@@ -859,6 +896,8 @@ IOReturn n1c_scanx_status(const N1cRef &ref, uint64_t inst, rdna4n_scan_status *
     return (IOReturn)rdna4dcn::scanXStatus((uint32_t)inst, out, sout);
 }
 IOReturn n1c_scanx_release(const N1cRef &ref, uint64_t inst, uint64_t out[2]) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;
     if (!scanx_on()) return kIOReturnUnsupported;
@@ -887,6 +926,8 @@ IOReturn n1c_scanx_release(const N1cRef &ref, uint64_t inst, uint64_t out[2]) {
 // sleeps for up to ~65 s (E4's dwell) and a racing close must not wait for it; smu_dal.cpp's own busy flag refuses a second concurrent step, and
 // its latch, gate and allowlist do all the refusing. Nothing here touches a session field.
 IOReturn n1c_dal_step(const N1cRef &ref, uint64_t step, uint64_t flags, rdna4n_dal_result *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if (flags != 0ull || step < RDNA4N_DAL_STEP_E1B || step > RDNA4N_DAL_STEP_E4 || out == nullptr) return kIOReturnBadArgument;
@@ -896,6 +937,8 @@ IOReturn n1c_dal_step(const N1cRef &ref, uint64_t step, uint64_t flags, rdna4n_d
 // ---- ABI 1.3: the timed mode trial (0.0.605). The client lock is NOT held (the trial sleeps for up to dwell + ~12 s and a racing close must not wait for it); dcn/dcn.cpp's
 // busy flag, latch, gate and deny checks do all the refusing. Nothing here touches a session field.
 IOReturn n1c_mode_trial(const N1cRef &ref, uint64_t row, uint64_t dwellMs, uint64_t flags, rdna4n_mode_result *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if ((flags & ~(uint64_t)RDNA4N_MODE_TF_MASK) != 0ull || out == nullptr) return kIOReturnBadArgument;   // 0.0.606: the flags word carries RDNA4N_MODE_TF_* (0.0.605 required 0)
@@ -904,12 +947,16 @@ IOReturn n1c_mode_trial(const N1cRef &ref, uint64_t row, uint64_t dwellMs, uint6
 
 // ---- ABI 1.7: the HELD mode of row 120 (0.0.609). Like the trial: no client lock is held (the launch waits up to ~20 s, the release up to ~30 s); the session id names the owner.
 IOReturn n1c_mode_hold(const N1cRef &ref, uint64_t maxMs, uint64_t flags, rdna4n_mode_result *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if ((flags & ~(uint64_t)RDNA4N_HOLD_F_MASK) != 0ull || out == nullptr) return kIOReturnBadArgument;
     return (IOReturn)rdna4dcn::modeHold(ref.id, maxMs, flags, out);   // 0.0.627: the caller's own session id
 }
 IOReturn n1c_mode_release(const N1cRef &ref, uint64_t flags, rdna4n_mode_result *out) {
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
     if (!sess_hello(ref)) return kIOReturnNotReady;
     if (app_refused(ref, rdna4native::g4::kCallScanout)) return kIOReturnNotPrivileged;   // 0.0.640 (G4): the display plane / mode / DAL belong to WindowServer and the administrator
     if ((flags & ~(uint64_t)RDNA4N_REL_F_MASK) != 0ull || out == nullptr) return kIOReturnBadArgument;

@@ -34,6 +34,7 @@
 #include "garnet_irq_wait_pure.h"     // Stage 2A: MSI EOP IRQ-driven fence wakeup policy (kill-switch garnet-irq-wait=0)
 #include "amdgpu_sysmem.h"
 #include "garnet_app_policy_pure.h"   // 0.0.640 (G4): the APP role, the allow-list, the budget report, the close-path mapping rule (boot-arg garnet-apps=1, default OFF)
+#include "garnet_s3_driver_pure.h"
 #include <pexpert/pexpert.h>  // 0.0.623: PE_parse_boot_argn (rdna4-g1)
 
 #define N1C_LOG(fmt, ...) AMDGPU_LOG("native-s1c", fmt, ##__VA_ARGS__)
@@ -388,5 +389,19 @@ struct PtMem {
 
 // Return a session's page-table blocks to the reserve (never to vram_alloc). Caller holds gCliLock.
 void pt_release_blocks(Session *s);
+
+// Refcounted S3/runtime-PM barrier guarding user-client selectors and GPU submissions.
+extern garnets3::SuspendBarrier gPmBarrier;
+bool pm_enter_or_wake();
+void n1c_note_bar0_mmap_changed();
+
+struct ScopedPmAccess {
+    bool entered;
+    ScopedPmAccess() : entered(pm_enter_or_wake()) {}
+    ~ScopedPmAccess() { if (entered) gPmBarrier.leave(); }
+    bool ok() const { return entered; }
+    ScopedPmAccess(const ScopedPmAccess &) = delete;
+    ScopedPmAccess &operator=(const ScopedPmAccess &) = delete;
+};
 
 } // namespace amdgpu

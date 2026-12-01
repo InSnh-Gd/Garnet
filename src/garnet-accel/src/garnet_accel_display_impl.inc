@@ -79,7 +79,12 @@ void GarnetFramebuffer::initForPM() {
 		{ 1, 0,                0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 		{ 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 	};
-	for (auto &state : powerStates) state.capabilityFlags |= kIOPMPreventSystemSleep;
+	uint32_t s3v = 0u;
+	const bool s3OptIn = PE_parse_boot_argn("garnet-s3", &s3v, sizeof(s3v)) && s3v == 1u;
+	for (auto &state : powerStates) {
+		if (s3OptIn) state.capabilityFlags &= ~static_cast<IOPMPowerFlags>(kIOPMPreventSystemSleep);
+		else state.capabilityFlags |= kIOPMPreventSystemSleep;
+	}
 	registerPowerDriver(this, powerStates, 3);
 	temporaryPowerClampOn();
 	changePowerStateTo(1);

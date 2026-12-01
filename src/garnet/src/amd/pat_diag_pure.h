@@ -1,9 +1,10 @@
 //
-//  pat_diag_pure.h - read-only x86_64 IA32_PAT (MSR 0x277) decoder.
+//  pat_diag_pure.h - x86_64 IA32_PAT (MSR 0x277) decoder and PA6=WC patch helpers.
 //
-//  Pure integer helpers shared between GarnetDriver boot diagnostics and host
-//  unit tests. Never modifies MSR 0x277; reports all 8 PAT entries (PA0..PA7)
-//  and whether PA6 carries Write-Combining (0x01) or was degraded (e.g. 0x06 WB).
+//  Pure integer helpers shared between GarnetDriver and host unit tests.
+//  Reports all 8 PAT entries (PA0..PA7), decodes whether PA6 carries
+//  Write-Combining (0x01), and computes bit-exact PA6=WC replacement for
+//  opt-in garnet-pat-wc=1 restoration.
 //
 #pragma once
 
@@ -13,6 +14,8 @@ namespace garnetpat {
 
 constexpr uint32_t kIa32PatMsr = 0x277u;
 constexpr uint32_t kEntryCount = 8u;
+constexpr uint32_t kPa6Shift   = 48u;
+constexpr uint64_t kPa6Mask    = 0xFFull << kPa6Shift;
 
 constexpr uint8_t kMemUC  = 0x00u;  // Uncacheable
 constexpr uint8_t kMemWC  = 0x01u;  // Write Combining
@@ -44,6 +47,44 @@ constexpr const char *type_name(uint8_t raw) {
 
 constexpr bool pa6_wc_active(uint64_t msr) {
     return entry_raw(msr, 6u) == kMemWC;
+}
+
+constexpr bool pat_wc_opt_in(bool present, uint32_t value) {
+    return present && value == 1u;
+}
+
+// Replace only PA6 byte [55:48] with architectural WC (0x01); leaves PA0..PA5 and PA7 untouched.
+constexpr uint64_t patch_pa6_wc(uint64_t msr) {
+    return (msr & ~kPa6Mask) | (static_cast<uint64_t>(kMemWC) << kPa6Shift);
+}
+
+constexpr bool non_pa6_preserved(uint64_t before, uint64_t after) {
+    return (before & ~kPa6Mask) == (after & ~kPa6Mask);
+}
+
+constexpr bool pa6_restore_verified(uint64_t before, uint64_t after) {
+    return pa6_wc_active(after) && non_pa6_preserved(before, after);
+}
+
+enum class RestoreResult : uint8_t {
+    Disabled    = 0,
+    Unavailable = 1,
+    Restored    = 2,
+    Degraded    = 3,
+};
+
+constexpr const char *restore_status(RestoreResult r, uint64_t afterMsr) {
+    switch (r) {
+    case RestoreResult::Unavailable:
+        return "WC_RESTORE_UNAVAILABLE";
+    case RestoreResult::Restored:
+        return pa6_wc_active(afterMsr) ? "WC_RESTORED" : "WB_DEGRADED";
+    case RestoreResult::Degraded:
+        return "WB_DEGRADED";
+    case RestoreResult::Disabled:
+    default:
+        return nullptr;
+    }
 }
 
 constexpr const char *pa6_status(uint64_t msr) {

@@ -80,16 +80,65 @@ int main(int argc, char **argv) {
     expect(!entry_valid(2u) && !entry_valid(3u) && !entry_valid(0x11u), "reserved PAT values rejected");
     expect_u("out-of-range index returns 0xFF", entry_raw(wcPat, 8u), 0xFFu);
 
+    // Opt-in boot-arg gating (strict default OFF unless garnet-pat-wc=1)
+    expect(!pat_wc_opt_in(false, 0u), "absent garnet-pat-wc defaults OFF");
+    expect(!pat_wc_opt_in(false, 1u), "absent garnet-pat-wc with value 1 stays OFF");
+    expect(!pat_wc_opt_in(true, 0u), "garnet-pat-wc=0 stays OFF");
+    expect(!pat_wc_opt_in(true, 2u), "garnet-pat-wc=2 stays OFF");
+    expect(pat_wc_opt_in(true, 1u), "garnet-pat-wc=1 opts in");
+
+    // Bit-exact PA6 replacement + PA0..PA5/PA7 preservation across degraded PAT values
+    const uint64_t degradedCases[] = {
+        0x0006010600070106ull, // PA6 = WB (FixPAT)
+        0x0700040506070106ull, // PA6 = UC, varied PA7=UC-, PA5=WT, PA4=WP
+        0x0607050400010706ull, // PA6 = UC-, varied PA7=WB
+        0xFF86AABBCCDDEEFFull, // reserved bits in PA6 cleared, all other bytes preserved verbatim
+        0x0001010600070106ull, // already WC: idempotent
+    };
+    for (uint64_t before : degradedCases) {
+        const uint64_t patched = patch_pa6_wc(before);
+        expect_u("patch_pa6_wc sets PA6 to 0x01", entry_raw(patched, 6u), kMemWC);
+        expect(non_pa6_preserved(before, patched), "patch_pa6_wc preserves PA0..PA5 and PA7 bit-for-bit");
+        expect(pa6_restore_verified(before, patched), "pa6_restore_verified passes on patched MSR");
+        expect(!pa6_restore_verified(before, patched ^ 1ull), "pa6_restore_verified rejects PA0 mutation");
+        expect(!pa6_restore_verified(before, patched ^ (1ull << 56)), "pa6_restore_verified rejects PA7 mutation");
+        expect(!pa6_restore_verified(before, before & ~kPa6Mask), "pa6_restore_verified rejects PA6=UC");
+    }
+
+    // Status strings for opt-in restore outcomes
+    expect(std::strcmp(restore_status(RestoreResult::Restored, wcPat), "WC_RESTORED") == 0,
+           "Restored + WC -> WC_RESTORED");
+    expect(std::strcmp(restore_status(RestoreResult::Restored, wbPat), "WB_DEGRADED") == 0,
+           "Restored + WB readback -> WB_DEGRADED");
+    expect(std::strcmp(restore_status(RestoreResult::Unavailable, 0ull), "WC_RESTORE_UNAVAILABLE") == 0,
+           "Unavailable -> WC_RESTORE_UNAVAILABLE");
+    expect(std::strcmp(restore_status(RestoreResult::Degraded, wbPat), "WB_DEGRADED") == 0,
+           "Degraded -> WB_DEGRADED");
+    expect(restore_status(RestoreResult::Disabled, wbPat) == nullptr,
+           "Disabled returns nullptr (legacy read-only status used)");
+
     if (argc > 1) {
         const std::string drv = slurp(std::string(argv[1]) + "/src/garnet/src/GarnetDriver.cpp");
         expect(!drv.empty(), "GarnetDriver.cpp readable");
         expect(drv.find("garnetpat::kIa32PatMsr") != std::string::npos, "GarnetDriver reads IA32_PAT (0x277)");
-        expect(drv.find("\"rdmsr\"") != std::string::npos, "GarnetDriver uses read-only rdmsr");
-        expect(drv.find("wrmsr") == std::string::npos, "GarnetDriver NEVER writes MSR (zero wrmsr)");
+        expect(drv.find("\"rdmsr\"") != std::string::npos, "GarnetDriver uses rdmsr");
+        expect(drv.find("\"garnet-pat-wc\"") != std::string::npos &&
+               drv.find("garnetpat::pat_wc_opt_in") != std::string::npos,
+               "GarnetDriver gates PAT write strictly behind garnet-pat-wc=1");
+        expect(drv.find("mp_rendezvous_no_intrs") != std::string::npos,
+               "GarnetDriver uses public com.apple.kpi.unsupported mp_rendezvous_no_intrs");
+        expect(drv.find("mp_cpus_call") == std::string::npos,
+               "GarnetDriver NEVER references private mp_cpus_call KPI");
+        expect(drv.find("\"wbinvd\"") != std::string::npos &&
+               drv.find("\"wrmsr\"") != std::string::npos &&
+               drv.find("garnetpat::patch_pa6_wc") != std::string::npos &&
+               drv.find("garnetpat::pa6_restore_verified") != std::string::npos,
+               "GarnetDriver follows Intel SDM Vol. 3A 11.12.4 wbinvd/rdmsr/patch/wrmsr/wbinvd/verify");
         expect(drv.find("\"Garnet,PatPA6\"") != std::string::npos &&
                drv.find("\"Garnet,PatStatus\"") != std::string::npos,
-               "GarnetDriver publishes read-only Garnet,PatPA6 and Garnet,PatStatus IORegistry properties");
-        expect(drv.find("publishPatDiagnostics();") != std::string::npos, "GarnetDriver::start calls publishPatDiagnostics()");
+               "GarnetDriver publishes Garnet,PatPA6 and Garnet,PatStatus IORegistry properties");
+        expect(drv.find("publishPatDiagnostics();") != std::string::npos,
+               "GarnetDriver::start and S3 wake call publishPatDiagnostics()");
     }
 
     std::printf("pat_diag_test: %u checks, %u failed\n", gRun, gFail);
