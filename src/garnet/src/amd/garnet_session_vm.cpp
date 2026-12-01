@@ -311,6 +311,24 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         const GttLimits gl = gtt_limits(host_physmem_bytes(), ws);
         s->gttCap = gl.cap; s->gttMaxBo = gl.maxBo;
         s->faultAtOpen = fault_snap("open", slot);   // R5: read only
+        // Heap-allocate per-session BO and VA-map tables on open so static gSess BSS and idle slots stay small.
+        uint8_t *boUsed = static_cast<uint8_t *>(IOMalloc(sizeof(uint8_t) * RDNA4N_MAX_BOS));
+        Bo *bo = static_cast<Bo *>(IOMalloc(sizeof(Bo) * RDNA4N_MAX_BOS));
+        VaEnt *maps = static_cast<VaEnt *>(IOMalloc(sizeof(VaEnt) * kMaxMaps));
+        if (boUsed == nullptr || bo == nullptr || maps == nullptr) {
+            if (maps != nullptr) IOFree(maps, sizeof(VaEnt) * kMaxMaps);
+            if (bo != nullptr) IOFree(bo, sizeof(Bo) * RDNA4N_MAX_BOS);
+            if (boUsed != nullptr) IOFree(boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS);
+            N1C_LOG("open refused (NoMemory): session table allocation failed (%u BOs, %u maps)", RDNA4N_MAX_BOS, kMaxMaps);
+            rc = kIOReturnNoMemory;
+            break;
+        }
+        bzero(boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS);
+        bzero(bo, sizeof(Bo) * RDNA4N_MAX_BOS);
+        bzero(maps, sizeof(VaEnt) * kMaxMaps);
+        s->boUsed = boUsed;
+        s->bo = bo;
+        s->maps = maps;
         s->pagesInBlk = 4u;   // forces the first block
         PtMem mem{ s };
         s->rootPa = mem.alloc_page();
@@ -339,7 +357,12 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         opened_log(s, cntl, gWin[slot].reserved ? gWin[slot].mc : 0ull);
     } while (false);
     if (rc != kIOReturnSuccess) {
-        if (s != nullptr) pt_release_blocks(s);
+        if (s != nullptr) {
+            pt_release_blocks(s);
+            if (s->maps != nullptr) { IOFree(s->maps, sizeof(VaEnt) * kMaxMaps); s->maps = nullptr; }
+            if (s->bo != nullptr) { IOFree(s->bo, sizeof(Bo) * RDNA4N_MAX_BOS); s->bo = nullptr; }
+            if (s->boUsed != nullptr) { IOFree(s->boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS); s->boUsed = nullptr; }
+        }
         if (!multi) OSCompareAndSwap(1, 0, &gOpenFlag);
     }
     IOLockUnlock(gCliLock);
@@ -482,6 +505,14 @@ void n1c_close(const N1cRef &ref, const char *how) {
         if (!leak) { uint32_t rv = 0u; (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), true, rv); }
         else (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), closeVmid);
     }
+    // Detach CPU bookkeeping tables before publishing open=false; free outside both locks.
+    // On HUNG leak, GPU VRAM/GTT/host backing descriptors remain leaked, while these CPU arrays are safe to free.
+    VaEnt *const mapsFree = s->maps;
+    Bo *const boFree = s->bo;
+    uint8_t *const boUsedFree = s->boUsed;
+    s->maps = nullptr;
+    s->bo = nullptr;
+    s->boUsed = nullptr;
     __atomic_store_n(&s->vmid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->hello, false, __ATOMIC_RELEASE);
     __atomic_store_n(&s->open, false, __ATOMIC_RELEASE);          // the Session itself is static (slot 0) or never freed (slots 1..63)
@@ -492,6 +523,9 @@ void n1c_close(const N1cRef &ref, const char *how) {
     else __atomic_sub_fetch(&gOpenFlag, 1u, __ATOMIC_SEQ_CST);
     IOLockUnlock(gCliLock);
     IOLockUnlock(sl);   // R1: through the local, never the record: a racing n1c_open may already be re-initialising it (it never writes the lock field)
+    if (mapsFree != nullptr) IOFree(mapsFree, sizeof(VaEnt) * kMaxMaps);
+    if (boFree != nullptr) IOFree(boFree, sizeof(Bo) * RDNA4N_MAX_BOS);
+    if (boUsedFree != nullptr) IOFree(boUsedFree, sizeof(uint8_t) * RDNA4N_MAX_BOS);
 }
 
 void n1c_latch_bar0_conflict(bool conflict) {

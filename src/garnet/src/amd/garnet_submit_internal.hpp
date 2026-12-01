@@ -101,9 +101,9 @@ constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;   /
 static_assert(kArenaReserve <= 0xFFFFu, "page-table block indices fit the uint16_t lists");
 struct Session {
     bool      hello;
-    uint8_t   boUsed[RDNA4N_MAX_BOS];
-    Bo        bo[RDNA4N_MAX_BOS];
-    VaEnt     maps[kMaxMaps];
+    uint8_t  *boUsed;           // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
+    Bo       *bo;               // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
+    VaEnt    *maps;             // heap-allocated on n1c_open (kMaxMaps entries), freed on n1c_close
     uint8_t   ctxUsed[RDNA4N_MAX_CTX + 1];
     FenceSlot fslot[RDNA4N_FENCE_SLOTS];
     uint16_t  blk[kArenaBlocks];   // indices into gPt (the per-boot page-table reserve)

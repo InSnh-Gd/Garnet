@@ -29,7 +29,7 @@
 #define RDNA4N_ABI_MINOR     15u
 #define RDNA4N_HELLO_F_MINOR (1u << 8)     /* Hello flags bit 8: "report the minor": out[0] = ABI | (MINOR << 16). Without it out[0] is exactly the major, as in v1.0. Bit 8, not 0: flags = 1, which T1 leg 1 sends and expects refused, still is. */
 #define RDNA4N_MAX_IBS       64u
-#define RDNA4N_MAX_BOS       4096u            /* handles 1..4095; 0 is never valid */
+#define RDNA4N_MAX_BOS       16384u           /* handles 1..16383; 0 is never valid */
 #define RDNA4N_MAX_CTX       64u              /* ids 1..64 */
 #define RDNA4N_FENCE_SLOTS   16u
 #define RDNA4N_WAIT_CAP_NS   2000000000ull
@@ -272,7 +272,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "video info is 64 B
 #define RDNA4N_PLACED_ZEROED       (1u << 1)
 #define RDNA4N_PLACED_HI_POOL      (1u << 2)
 #define RDNA4N_PLACED_HOST_IMPORT  (1u << 3)   /* ABI 1.9: the BO is an import of caller memory (SYSTEM pages) */
-#define RDNA4N_IMPORT_MAX_BO       (64ull << 20)   /* ABI 1.9: per BoImportHost call */
+#define RDNA4N_IMPORT_MAX_BO       (256ull << 20)  /* per BoImportHost call */
 #define RDNA4N_IMPORT_CAP          (4096ull << 20) /* ABI 1.9: LEGACY per-client advisory, 4 GiB since kext 0.0.621 (2 GiB in 0.0.620, 256 MiB before), separate from the 512 MiB GTT cap. UNCHANGED: old clients keep small mode; the 3.5 kernel enforces the independent host-system budget (physmem - 2 GiB reserve) instead of refusing every > 4 GiB total. Per-BO 64 MiB unchanged. */
 
 /* ---- ABI 1.1: native scanout (kext 0.0.603) ------------------------------------------------------------------------------------ */

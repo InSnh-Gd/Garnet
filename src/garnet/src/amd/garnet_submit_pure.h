@@ -47,7 +47,7 @@ constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
     return GttLimits{ cap, bo };
 }
 constexpr uint64_t kPtCap      = 32ull << 20;       // page-table bytes per client
-constexpr uint32_t kMaxMaps    = 4096u;
+constexpr uint32_t kMaxMaps    = 16384u;
 constexpr uint64_t kVaFirst    = 0x10000ull;
 constexpr uint64_t kWaitCapNs  = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlack  = 16u;

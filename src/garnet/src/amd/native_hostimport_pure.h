@@ -6,7 +6,7 @@
 //  it (IOMemoryDescriptor::withAddressRange(task) + prepare()), records the physical page list (scattered: one entry per 4 KiB page) and maps those pages into VMID 8 as SYSTEM entries.
 //  Mapping is done either by the ordinary GemVa MAP on the returned handle (the path RADV's buffer_from_ptr takes: RADV owns the VA space) or, when the caller passes a GPU VA, at import.
 //
-//  Limits: 4 KiB aligned, non-zero, <= 64 MiB per BO. WindowServer / switch OFF keep the legacy 4 GiB per-client total; a multi-session
+//  Limits: 4 KiB aligned, non-zero, <= 256 MiB per BO. WindowServer / switch OFF keep the legacy 4 GiB per-client total; a multi-session
 //  non-WindowServer client uses the independent host-system budget below. The 512 MiB GTT cap is separate.
 //
 #pragma once
@@ -17,13 +17,13 @@
 namespace rdna4native {
 namespace s1c {
 
-constexpr uint64_t kImportMaxBo   = 64ull << 20;                 // per BO
+constexpr uint64_t kImportMaxBo   = 256ull << 20;                // per BO
 constexpr uint64_t kImportCap     = 4096ull << 20;               // per client, 4 GiB (0.0.621; 2 GiB in 0.0.620), separate from kGttCap (512 MiB)
 constexpr uint64_t kImportUserMax = 1ull << 47;                  // the x86-64 user half: a host range must end at or below it
-constexpr uint32_t kImportMaxPages = (uint32_t)(kImportMaxBo / kPage);   // 16384: the page list of one BO (128 KiB)
+constexpr uint32_t kImportMaxPages = (uint32_t)(kImportMaxBo / kPage);   // 65536: the page list of one BO (512 KiB heap-allocated via IOMalloc)
 // The flags word is the GemVa vm-flags subset that matters for a leaf: R / W / X and the MTYPE. Non-zero only together with a GPU VA (map at import).
 constexpr uint32_t kImportVmMask  = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE | RDNA4N_VM_MTYPE_MASK;
-static_assert(kImportMaxPages == 16384u, "64 MiB / 4 KiB");
+static_assert(kImportMaxPages == 65536u, "256 MiB / 4 KiB");
 static_assert(kImportCap > kImportMaxBo && kImportCap != kGttCap, "the import cap is its own cap");
 
 struct ImportChk { uint32_t rc; uint64_t pages; uint64_t gpuStripped; };   // gpuStripped: the 48-bit VA to map at (0 = no map at import)

@@ -86,7 +86,7 @@ static void u1_abi() {
     expect_u("NoMemory", kNoMemory, 0xe00002bdu); expect_u("NoResources", kNoResources, 0xe00002beu); expect_u("NotReady", kNotReady, 0xe00002d8u);
     expect_u("ExclusiveAccess", kExclusive, 0xe00002c5u); expect_u("NotPrivileged", kNotPrivileged, 0xe00002c1u);
     expect_u("NotPermitted", kNotPermitted, 0xe00002e2u); expect_u("Timeout", kTimeout, 0xe00002d6u); expect_u("Aborted", kAborted, 0xe00002ebu);
-    expect_u("limits: max IBs", RDNA4N_MAX_IBS, 64); expect_u("max BOs", RDNA4N_MAX_BOS, 4096); expect_u("max ctx", RDNA4N_MAX_CTX, 64);
+    expect_u("limits: max IBs", RDNA4N_MAX_IBS, 64); expect_u("max BOs", RDNA4N_MAX_BOS, 16384); expect_u("max ctx", RDNA4N_MAX_CTX, 64);
     expect_u("fence slots", RDNA4N_FENCE_SLOTS, 16); expect_u("wait cap", RDNA4N_WAIT_CAP_NS, 2000000000ull);
     expect_u("seq last", RDNA4N_SEQ_LAST, ~0ull);
     expect_u("info flags", RDNA4N_INFO_HUNG | RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT, 7);
@@ -188,9 +188,9 @@ static void u4_tables() {
     expect(!id_live(used, RDNA4N_MAX_BOS - 1, 0), "handle 0 is never live");
     expect(!id_live(used, RDNA4N_MAX_BOS - 1, RDNA4N_MAX_BOS) && !id_live(used, RDNA4N_MAX_BOS - 1, 0xFFFFFFFFu), "out-of-range handles are not live");
     for (uint32_t i = 1; i < RDNA4N_MAX_BOS; i++) used[i] = 1;
-    expect_u("full table (4095 handles) -> 0", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 0);
+    expect_u("full table (16383 handles) -> 0", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), 0);
     used[RDNA4N_MAX_BOS - 1] = 0;
-    expect_u("the last handle, 4095, is usable", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), RDNA4N_MAX_BOS - 1);
+    expect_u("the last handle, 16383, is usable", lowest_free(used, 1, RDNA4N_MAX_BOS - 1), RDNA4N_MAX_BOS - 1);
     // Double free: the second free finds the handle not live.
     uint8_t u2[8] = { 0 }; u2[3] = 1;
     expect(id_live(u2, 7, 3), "live before the free"); u2[3] = 0; expect(!id_live(u2, 7, 3), "a double free sees NotFound");
@@ -683,6 +683,13 @@ static void u12_pins(const std::string &root) {
     expect_u("every locked selector re-checks the session under the lock (6 + ScanoutAcquire / Register / Release, 0.0.603 + BoImportHost, 0.0.612)", count_of(eng, "closed while we waited for the lock"), 10);
     expect(eng.find("static Session gSess;") != std::string::npos && eng.find("IOFree(ns") == std::string::npos && count_of(eng, "IOMalloc(sizeof(Session))") == 1 && eng.find("IOMallocAligned") == std::string::npos && eng.find("IOFreeAligned") == std::string::npos,
            "SESSION LIFETIME: slot 0 is static, slots 1..7 (0.0.627) are allocated once and never freed");
+    expect(eng.find("uint8_t  *boUsed;") != std::string::npos && eng.find("Bo       *bo;") != std::string::npos && eng.find("VaEnt    *maps;") != std::string::npos &&
+           eng.find("boUsed[RDNA4N_MAX_BOS]") == std::string::npos && eng.find("bo[RDNA4N_MAX_BOS]") == std::string::npos && eng.find("maps[kMaxMaps]") == std::string::npos &&
+           eng.find("IOMalloc(sizeof(Bo) * RDNA4N_MAX_BOS)") != std::string::npos &&
+           eng.find("IOMalloc(sizeof(VaEnt) * kMaxMaps)") != std::string::npos &&
+           eng.find("IOFree(boFree, sizeof(Bo) * RDNA4N_MAX_BOS)") != std::string::npos &&
+           eng.find("IOFree(mapsFree, sizeof(VaEnt) * kMaxMaps)") != std::string::npos,
+           "SESSION TABLES: boUsed, bo, and maps are heap-allocated on open and freed on close/error");
     { const std::string query = fn_body(eng, "IOReturn n1c_query_info(");
       expect(query.find("sess_lock(") == std::string::npos && query.find("Session *s = sess_peek(ref);") != std::string::npos &&
              in_order(query, { "IOLockLock(gCliLock);", "c.gmc.vram_alloc.bytes_free()", "IOLockUnlock(gCliLock);" }),

@@ -224,11 +224,13 @@ Session *sess_lock(const N1cRef &r, bool needHello) {
     IOLock *l = s != nullptr ? __atomic_load_n(&s->lock, __ATOMIC_ACQUIRE) : nullptr;
     if (l == nullptr) return nullptr;
     IOLockLock(l);
-    if (!s->open || r.id == 0u || s->id != r.id || (needHello && !s->hello)) { IOLockUnlock(l); return nullptr; }
+    if (!s->open || r.id == 0u || s->id != r.id || (needHello && !s->hello) ||
+        s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr) { IOLockUnlock(l); return nullptr; }
     return s;
 }
 // Sync session PRT refcount (maps + pages) and global atomic PRT count from s->maps. Caller holds s->lock.
 void session_sync_prt(Session *s) {
+    if (s == nullptr || s->maps == nullptr) return;
     const PrtStats st = va_prt_stats(s->maps, kMaxMaps);
     const int64_t delta = (int64_t)st.maps - (int64_t)s->prtMaps;
     s->prtMaps = st.maps;
@@ -1039,9 +1041,10 @@ bool n1c_rings_busy() {
 }
 
 static const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t bytes, uint32_t flags) {
-    if (!va_canonical(va) || !bytes) return nullptr;
+    if (!va_canonical(va) || !bytes || session.maps == nullptr || session.boUsed == nullptr || session.bo == nullptr) return nullptr;
     const uint64_t start = va_strip(va);
-    for (const auto &map : session.maps) {
+    for (uint32_t i = 0; i < kMaxMaps; ++i) {
+        const VaEnt &map = session.maps[i];
         if (!map.size || !id_live(session.boUsed, RDNA4N_MAX_BOS - 1, map.handle) ||
             (map.flags & flags) != flags || start < map.start) continue;
         const uint64_t offset = start - map.start;
@@ -1797,7 +1800,8 @@ struct G1Env {
         Session *s = &gSess;
         uint32_t rc = kOk;
         do {
-            if (!s->open || s->id != gG1.ref.id || gG1.ref.slot != 0u || s->hello || s->nBos != 0u) { rc = kNotReady; break; }   // the context is ours: fresh, no client, no BO
+            if (!s->open || s->id != gG1.ref.id || gG1.ref.slot != 0u || s->hello || s->nBos != 0u ||
+                s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr) { rc = kNotReady; break; }   // the context is ours: fresh, no client, no BO
             VRAMAllocation a {};
             if (!gCtx->gmc.vram_alloc.alloc(kTestBytes, kArenaBlockBytes, &a)) { rc = kNoMemory; break; }
             const uint64_t off = a.gpu_va - gCtx->gmc.vram_start;

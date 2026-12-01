@@ -636,7 +636,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
                 N1C_LOG("BoImportHost refused at system-budget invariant: multi non-WS import reached MAP without a reservation (slot %u, id %u)", s->slot, seq0);
                 rc = kIOReturnInternalError; break;
             }
-            c = import_check(hostVa, size, flags, gpuVa, 0ull);   // args only: size <= 64 MiB so the legacy per-client cap always passes; system already reserved
+            c = import_check(hostVa, size, flags, gpuVa, 0ull);   // args only: size <= 256 MiB so the legacy per-client cap always passes; system already reserved
             if (c.rc != kOk) {
                 N1C_LOG("BoImportHost refused at locked argument check (3.5 args-only): rc %#x (slot %u, va %#llx, size %llu KiB)", c.rc, s->slot, (unsigned long long)hostVa, (unsigned long long)(size >> 10));
                 rc = (IOReturn)c.rc; break;

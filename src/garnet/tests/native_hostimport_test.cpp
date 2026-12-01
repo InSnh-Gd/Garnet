@@ -55,7 +55,7 @@ constexpr uint64_t MiB = 1ull << 20;
 
 // ---- H1 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void h1_check() {
-    expect_u("limits: 64 MiB per BO", kImportMaxBo, 64 * MiB); expect_u("limits: 4 GiB per client (0.0.621)", kImportCap, 4096 * MiB);
+    expect_u("limits: 256 MiB per BO", kImportMaxBo, 256 * MiB); expect_u("limits: 4 GiB per client (0.0.621)", kImportCap, 4096 * MiB);
     expect_u("the ABI macros agree (per BO)", RDNA4N_IMPORT_MAX_BO, kImportMaxBo); expect_u("the ABI macros agree (cap)", RDNA4N_IMPORT_CAP, kImportCap);
     expect(kImportCap != kGttCapLegacy && kGttCapLegacy == 512 * MiB, "the import cap is separate from the 512 MiB legacy GTT cap");
     {
@@ -65,8 +65,10 @@ static void h1_check() {
         expect(ws16.cap == kGttCapLegacy && ws16.maxBo == kGttMaxBoLegacy, "WS 16 GiB host keeps legacy GTT cap / max BO");
     }
     { const ImportChk c = import_check(HV, 0x1000, 0, 0, 0);            expect(c.rc == kOk && c.pages == 1 && c.gpuStripped == 0, "one page, no map: OK"); }
-    { const ImportChk c = import_check(HV, 64 * MiB, 0, 0, 0);          expect(c.rc == kOk && c.pages == 16384, "exactly 64 MiB: OK"); }
-    { const ImportChk c = import_check(HV, 64 * MiB + 0x1000, 0, 0, 0); expect_u("64 MiB + 4 KiB: refused (BadArg)", c.rc, kBadArg); }
+    { const ImportChk c = import_check(HV, 64 * MiB, 0, 0, 0);          expect(c.rc == kOk && c.pages == 16384, "64 MiB: OK"); }
+    { const ImportChk c = import_check(HV, 256 * MiB, 0, 0, 0);         expect(c.rc == kOk && c.pages == 65536, "exactly 256 MiB: OK"); }
+    { const ImportChk c = import_check(HV, 256 * MiB + 0x1000, 0, 0, 0); expect_u("256 MiB + 4 KiB: refused (BadArg)", c.rc, kBadArg); }
+    { const ImportChk c = import_check(HV, 260 * MiB, 0, 0, 0);         expect_u("260 MiB: refused (BadArg)", c.rc, kBadArg); }
     { const ImportChk c = import_check(HV, 0, 0, 0, 0);                 expect_u("size 0: refused", c.rc, kBadArg); }
     { const ImportChk c = import_check(HV + 0x800, 0x1000, 0, 0, 0);   expect_u("host va not 4 KiB aligned: refused", c.rc, kBadArg); }
     { const ImportChk c = import_check(HV, 0x1800, 0, 0, 0);            expect_u("size not a 4 KiB multiple: refused", c.rc, kBadArg); }
@@ -111,22 +113,22 @@ static void h1_check() {
         const uint64_t pagesAtCap = kImportCap / kPage;
         expect_u("4 GiB of pages is 1048576 (fits a uint32 page count)", pagesAtCap, 1048576ull);
         expect(pagesAtCap <= 0xFFFFFFFFull, "the page count of the whole cap fits uint32");
-        expect_u("one BO's page list is still 16384 entries (128 KiB), unchanged", (uint64_t)kImportMaxPages, 16384ull);
+        expect_u("one BO's page list is 65536 entries (512 KiB heap-allocated)", (uint64_t)kImportMaxPages, 65536ull);
         expect_u("all page lists at the cap are 8 MiB of kernel heap", pagesAtCap * sizeof(uint64_t), 8 * MiB);
-        expect(kImportCap % kImportMaxBo == 0 && kImportCap / kImportMaxBo == 64, "the cap is 64 whole max-size BOs");
+        expect(kImportCap % kImportMaxBo == 0 && kImportCap / kImportMaxBo == 16, "the cap is 16 whole max-size BOs");
     }
     // accounting: separate from the GTT cap
     {
         uint64_t used = 0, gtt = 0; int n = 0;
         gtt = 500 * MiB;                                                  // GTT nearly full: irrelevant to imports
-        while (import_check(HV, 64 * MiB, 0, 0, used).rc == kOk) { used += 64 * MiB; n++; }
-        expect_u("exactly sixty-four 64 MiB imports fit with the GTT at 500 MiB", (uint64_t)n, 64);
+        while (import_check(HV, 256 * MiB, 0, 0, used).rc == kOk) { used += 256 * MiB; n++; }
+        expect_u("exactly sixteen 256 MiB imports fit with the GTT at 500 MiB", (uint64_t)n, 16);
         expect_u("the running total is the cap", used, kImportCap);
         expect(!would_exceed(gtt, 12 * MiB, kGttCap), "the GTT cap has its own room (nothing here touched it)");
-        used = import_after_free(used, 64 * MiB); expect_u("a free returns the room", used, 4032 * MiB);
-        expect_u("and one more import fits again", import_check(HV, 64 * MiB, 0, 0, used).rc, kOk);
-        used = import_after_free(used, 64 * MiB * 65); expect_u("a stray over-free clamps at 0, never wraps", used, 0);
-        expect_u("after which the whole cap is available", import_check(HV, 64 * MiB, 0, 0, used).rc, kOk);
+        used = import_after_free(used, 256 * MiB); expect_u("a free returns the room", used, 3840 * MiB);
+        expect_u("and one more import fits again", import_check(HV, 256 * MiB, 0, 0, used).rc, kOk);
+        used = import_after_free(used, 256 * MiB * 17); expect_u("a stray over-free clamps at 0, never wraps", used, 0);
+        expect_u("after which the whole cap is available", import_check(HV, 256 * MiB, 0, 0, used).rc, kOk);
     }
 }
 
@@ -167,10 +169,10 @@ static void h2_collect() {
     { FakeSeg s; s.runs = { { 0x10000000, 0x100000 } };                  expect_u("collect: more pages than the cap", collect_pages(s, 33 * kPage, out, 32), kBadArg); }
     { FakeSeg s; s.runs = { { 0x10000000, 0x100000 } };                  expect_u("collect: size 0", collect_pages(s, 0, out, 32), kBadArg); }
     { FakeSeg s; s.runs = { { 0x10000000, 0x100000 } };                  expect_u("collect: an unaligned size", collect_pages(s, 0x1800, out, 32), kBadArg); }
-    { FakeSeg s; for (int i = 0; i < 16384; i++) s.runs.push_back({ 0x100000000ull + (uint64_t)i * 0x3000, 0x1000 });
+    { FakeSeg s; for (int i = 0; i < (int)kImportMaxPages; i++) s.runs.push_back({ 0x100000000ull + (uint64_t)i * 0x3000, 0x1000 });
       static uint64_t big[kImportMaxPages];
-      expect_u("collect: a fully scattered 64 MiB range", collect_pages(s, 64 * MiB, big, kImportMaxPages), kOk);
-      expect(big[16383] == 0x100000000ull + 16383ull * 0x3000, "collect: the last of 16384 scattered pages"); }
+      expect_u("collect: a fully scattered 256 MiB range", collect_pages(s, 256 * MiB, big, kImportMaxPages), kOk);
+      expect(big[kImportMaxPages - 1] == 0x100000000ull + (uint64_t)(kImportMaxPages - 1) * 0x3000, "collect: the last of 65536 scattered pages"); }
 }
 
 // ---- H3 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -418,7 +420,7 @@ static void h5_pins(const std::string &root) {
     expect(imp.find("b.hro = hro;") != std::string::npos && eng.find("uint8_t   hro;") != std::string::npos, "b43: the read-only wiring is recorded on the BO");
     expect(imp.find("IOReturn prepareRc = md->prepare();") != std::string::npos && imp.find("if (prepareRc != kIOReturnSuccess) {") != std::string::npos, "b43: the InOut prepare result decides the fallback");
     expect(eng.find("static_assert(kRelNormal == kHostRelNormal && kRelLeak == kHostRelLeak && kRelClosing == kHostRelClosing") != std::string::npos, "the pure release modes are the kernel's RelMode");
-    expect(pure.find("constexpr uint64_t kImportMaxBo   = 64ull << 20;") != std::string::npos && pure.find("constexpr uint64_t kImportCap     = 4096ull << 20;") != std::string::npos, "the limits in the pure header");
+    expect(pure.find("constexpr uint64_t kImportMaxBo   = 256ull << 20;") != std::string::npos && pure.find("constexpr uint64_t kImportCap     = 4096ull << 20;") != std::string::npos, "the limits in the pure header");
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION");
     expect(imp.find("BoImportHost refused at withAddressRange:") != std::string::npos &&
            imp.find("BoImportHost refused at prepare: IOReturn") != std::string::npos &&
@@ -434,8 +436,8 @@ static void h5_pins(const std::string &root) {
         expect(imp.find("if (pre.rc == kNoMemory) N1C_LOG(\"import refused: per-client cap of %llu MiB reached (") != std::string::npos && imp.find("reached (%llu MiB held, %llu KiB asked)\", (unsigned long long)(kImportCap >> 20), ") != std::string::npos, "the advisory cap refusal is logged with kImportCap");
         expect(imp.find("if (c.rc == kNoMemory) N1C_LOG(\"import refused: per-client cap of %llu MiB reached under the lock (") != std::string::npos && imp.find("reached under the lock (%llu MiB held, %llu KiB asked)\", (unsigned long long)(kImportCap >> 20), ") != std::string::npos, "the authoritative cap refusal is logged with kImportCap");
         expect(imp.find("268435456") == std::string::npos && imp.find("256ull") == std::string::npos && imp.find("<< 20) ==") == std::string::npos, "the import path hard-codes no 256 MiB");
-        expect(abi.find("#define RDNA4N_IMPORT_CAP          (4096ull << 20)") != std::string::npos && abi.find("(256ull << 20)") == std::string::npos && abi.find("(2048ull << 20)") == std::string::npos, "the ABI header carries the 4 GiB cap and no 256 MiB or 2 GiB cap");
-        expect(abi.find("#define RDNA4N_MAX_BOS       4096u") != std::string::npos && pure.find("kImportMaxPages = (uint32_t)(kImportMaxBo / kPage)") != std::string::npos, "the handle table and the per-BO page list are unchanged (4 GiB at ~1 MB average needs ~4000 of the 4095 handles: the BO table binds first, below ~1 MB average; raising it is NOT contained, see the 0.0.621 report)");
+        expect(abi.find("#define RDNA4N_IMPORT_CAP          (4096ull << 20)") != std::string::npos && abi.find("#define RDNA4N_IMPORT_MAX_BO       (256ull << 20)") != std::string::npos && abi.find("(2048ull << 20)") == std::string::npos, "the ABI header carries the 4 GiB per-client cap and 256 MiB per-BO import cap");
+        expect(abi.find("#define RDNA4N_MAX_BOS       16384u") != std::string::npos && pure.find("kImportMaxPages = (uint32_t)(kImportMaxBo / kPage)") != std::string::npos, "the BO handle table is 16384 and per-BO page list tracks kImportMaxBo");
     }
     // no hardware register is written by the import (only the PTEs of the client's own tree through the existing PtMem, and the existing TLB flush)
     expect(imp.find("WREG32") == std::string::npos && imp.find("WBAR0") == std::string::npos && imp.find("WDOORBELL") == std::string::npos && imp.find("ring_emit") == std::string::npos, "no register, doorbell or ring write in the import");

@@ -101,8 +101,8 @@ struct TestMem {
 static void l1_quotas() {
     expect_u("per-client PT cap 32 MiB", kPtCap, 32ull << 20);
     expect_u("pool is 8192 table pages", kPtCap / kPage, 8192ull);
-    expect_u("max maps", (uint64_t)kMaxMaps, 4096ull);
-    expect_u("handles 1..4095", (uint64_t)RDNA4N_MAX_BOS - 1, 4095ull);
+    expect_u("max maps", (uint64_t)kMaxMaps, 16384ull);
+    expect_u("handles 1..16383", (uint64_t)RDNA4N_MAX_BOS - 1, 16383ull);
     const uint64_t p4 = (4ull << 30) / kPage, p8 = (8ull << 30) / kPage;
     expect_u("4 GiB pages", p4, 1048576ull);
     expect_u("8 GiB pages", p8, 2097152ull);
