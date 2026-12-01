@@ -1,0 +1,62 @@
+# Builds GarnetVADriver.bundle (optional AppleGVA -> VCN5 Vulkan Video bridge) using Apple CLT.
+CC := clang
+TARGET ?= x86_64-apple-macos14.0
+BUILD ?= $(or $(TMPDIR),/tmp)/garnet-va-gva-$(TARGET)
+VK_INCLUDE ?=
+RADV_LIB ?=
+SIGN_ID ?= -
+
+VT_DIR := ../garnet-vt
+VT_SRCS := $(wildcard $(VT_DIR)/*.c)
+
+HEADERS := \
+	garnet_va_gva_abi.h \
+	garnet_va_gva_bridge.h \
+	../garnet-media-ext/garnet_gva_guard_pure.h \
+	../garnet-metal/garnet_gate.h
+
+BUNDLE := $(BUILD)/GarnetVADriver.bundle
+EXEC := $(BUNDLE)/Contents/MacOS/GarnetVADriver
+
+BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garnet-metal $(CFLAGS) \
+	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
+
+ifneq ($(strip $(VK_INCLUDE)),)
+BUILD_SRCS := garnet_va_gva_bridge.c $(VT_SRCS)
+EXTRA_FLAGS := -DGARNET_VA_GVA_WITH_VT=1 -I$(VT_DIR) -I"$(VK_INCLUDE)"
+EXTRA_FRAMEWORKS := -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox
+else
+BUILD_SRCS := garnet_va_gva_bridge.c
+EXTRA_FLAGS :=
+EXTRA_FRAMEWORKS :=
+endif
+
+.PHONY: all bundle test clean
+
+all: bundle
+
+bundle: $(BUNDLE)
+
+$(BUNDLE): $(BUILD_SRCS) $(HEADERS) Info.plist Makefile
+	rm -rf "$(BUNDLE)"
+	mkdir -p "$(BUNDLE)/Contents/MacOS" "$(BUNDLE)/Contents/Resources"
+	cp Info.plist "$(BUNDLE)/Contents/Info.plist"
+	$(CC) $(BASE_FLAGS) $(EXTRA_FLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
+		$(BUILD_SRCS) \
+		-framework CoreFoundation -framework IOKit $(EXTRA_FRAMEWORKS) \
+		-o "$(EXEC)"
+	chmod 755 "$(EXEC)"
+	if [ -n "$(RADV_LIB)" ]; then \
+		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \
+		install -m 755 "$(RADV_LIB)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
+		codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
+	fi
+	xattr -cr "$(BUNDLE)" 2>/dev/null || true
+	codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)"
+	codesign --verify --deep --strict "$(BUNDLE)"
+
+test:
+	$(MAKE) -C tests BUILD="$(BUILD)/tests" test
+
+clean:
+	rm -rf "$(BUILD)"

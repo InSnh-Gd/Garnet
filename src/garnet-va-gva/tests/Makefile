@@ -1,0 +1,24 @@
+# Host unit tests for GarnetVADriver.bundle ABI and fail-closed bridge (Linux/macOS).
+CC := clang
+BUILD ?= ../build-host-va-gva-tests
+CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+	-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	-I.. -I../../garnet-media-ext -I../../garnet-metal
+
+.PHONY: all test clean
+
+all: test
+
+$(BUILD):
+	mkdir -p "$(BUILD)"
+
+$(BUILD)/test-va-gva: test-va-gva.c ../garnet_va_gva_bridge.c ../garnet_va_gva_bridge.h \
+		../garnet_va_gva_abi.h ../../garnet-media-ext/garnet_gva_guard_pure.h \
+		../../garnet-metal/garnet_gate.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test-va-gva.c ../garnet_va_gva_bridge.c -o $@
+
+test: $(BUILD)/test-va-gva
+	"$(BUILD)/test-va-gva"
+
+clean:
+	rm -rf "$(BUILD)"
