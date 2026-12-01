@@ -1,75 +1,185 @@
-"""Read a class vtable straight out of an x86_64 MH_OBJECT: per slot either a defined
-function (section+addend) or an extern relocation to a symbol. No linking involved."""
-import struct, subprocess, bisect
+"""Unlinked x86_64 MH_OBJECT section, symbol-table, relocation, and vtable reader."""
 
-def parse(path):
-    f = open(path, 'rb').read()
-    magic, cput, csub, ftype, ncmds, sz, flags, _ = struct.unpack_from('<IiiIIIII', f, 0)
-    assert magic == 0xfeedfacf and ftype == 1, 'not an x86_64 MH_OBJECT'
-    off = 32
-    secs = []
-    symtab = None
+from __future__ import annotations
+
+import struct
+
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_OBJECT = 1
+_LC_SYMTAB = 0x02
+_LC_SEGMENT_64 = 0x19
+_N_TYPE_MASK = 0x0E
+_N_SECT = 0x0E
+
+
+def parse(path: str) -> tuple[bytes, list[dict], list[dict]]:
+    """Parse an x86_64 MH_OBJECT file into (raw_bytes, sections, symbols)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+
+    total = len(raw)
+    if total < 32:
+        raise ValueError(f"Mach-O object truncated: {path}")
+
+    magic, _, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", raw, 0)
+    if magic != _MH_MAGIC_64:
+        raise ValueError(f"not a 64-bit Mach-O file (magic=0x{magic:08x}): {path}")
+    if filetype != _MH_OBJECT:
+        raise ValueError(f"expected MH_OBJECT (1), got filetype={filetype}: {path}")
+
+    cmd_end = 32 + sizeofcmds
+    if cmd_end > total:
+        raise ValueError(f"load commands exceed file size: {path}")
+
+    sections: list[dict] = []
+    symbols: list[dict] = []
+    pos = 32
+
     for _ in range(ncmds):
-        cmd, csz = struct.unpack_from('<II', f, off)
-        if cmd == 0x19:
-            nsects = struct.unpack_from('<I', f, off + 64)[0]
-            so = off + 72
-            for _ in range(nsects):
-                sectname = f[so:so + 16].split(b'\0')[0].decode()
-                segname = f[so + 16:so + 32].split(b'\0')[0].decode()
-                addr, size, offset, align, reloff, nreloc = struct.unpack_from('<QQIIII', f, so + 32)
-                secs.append(dict(name=segname + ',' + sectname, addr=addr, size=size, offset=offset,
-                                 reloff=reloff, nreloc=nreloc))
-                so += 80
-        elif cmd == 2:
-            symtab = struct.unpack_from('<IIII', f, off + 8)
-        off += csz
-    symoff, nsyms, stroff, strsize = symtab
-    syms = []
-    for i in range(nsyms):
-        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from('<IBBHQ', f, symoff + 16 * i)
-        name = f[stroff + n_strx: f.index(b'\0', stroff + n_strx)].decode()
-        syms.append(dict(name=name, type=n_type, sect=n_sect, value=n_value, ext=bool(n_type & 1)))
-    return f, secs, syms
+        if pos + 8 > cmd_end:
+            raise ValueError("truncated load command header")
+        cmd, cmdsize = struct.unpack_from("<II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            raise ValueError("invalid load command size")
+
+        if cmd == _LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError("truncated LC_SEGMENT_64 command")
+            nsects = struct.unpack_from("<I", raw, pos + 64)[0]
+            if 72 + 80 * nsects > cmdsize:
+                raise ValueError("section array exceeds LC_SEGMENT_64 size")
+            for idx in range(nsects):
+                soff = pos + 72 + 80 * idx
+                sectname = raw[soff : soff + 16].split(b"\x00", 1)[0].decode(
+                    "ascii", errors="replace"
+                )
+                segname = raw[soff + 16 : soff + 32].split(b"\x00", 1)[0].decode(
+                    "ascii", errors="replace"
+                )
+                addr, size, offset, align, reloff, nreloc = struct.unpack_from(
+                    "<QQIIII", raw, soff + 32
+                )
+                if offset and size and offset + size > total:
+                    raise ValueError(f"section {segname},{sectname} out of bounds")
+                if nreloc and reloff + 8 * nreloc > total:
+                    raise ValueError(f"relocations for {segname},{sectname} out of bounds")
+
+                relocs: list[tuple[int, int, int, int]] = []
+                for r_idx in range(nreloc):
+                    r_addr, r_info = struct.unpack_from("<iI", raw, reloff + 8 * r_idx)
+                    r_symnum = r_info & 0xFFFFFF
+                    r_extern = (r_info >> 27) & 1
+                    r_type = (r_info >> 28) & 0xF
+                    relocs.append((r_addr, r_symnum, r_extern, r_type))
+
+                sections.append(
+                    {
+                        "sectname": sectname,
+                        "segname": segname,
+                        "addr": addr,
+                        "size": size,
+                        "offset": offset,
+                        "align": align,
+                        "reloff": reloff,
+                        "nreloc": nreloc,
+                        "relocs": relocs,
+                    }
+                )
+        elif cmd == _LC_SYMTAB:
+            if cmdsize < 24:
+                raise ValueError("truncated LC_SYMTAB command")
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", raw, pos + 8)
+            if symoff + 16 * nsyms > total or stroff + strsize > total:
+                raise ValueError("symbol or string table out of bounds")
+            strtab_end = stroff + strsize
+            for s_idx in range(nsyms):
+                n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from(
+                    "<IBBHQ", raw, symoff + 16 * s_idx
+                )
+                if n_strx < strsize:
+                    name_bytes = raw[stroff + n_strx : strtab_end].split(b"\x00", 1)[0]
+                    name = name_bytes.decode("utf-8", errors="replace")
+                else:
+                    name = ""
+                symbols.append(
+                    {
+                        "name": name,
+                        "type": n_type,
+                        "sect": n_sect,
+                        "desc": n_desc,
+                        "value": n_value,
+                    }
+                )
+
+        pos += cmdsize
+
+    return (raw, sections, symbols)
 
 
-def vtable(path, vtsym):
-    """-> list of slots [{'kind': 'ref'|'def', 'sym': mangled}] for vtsym (slot 0 = vtable+16)."""
-    f, secs, syms = parse(path)
-    v = [s for s in syms if s['name'] == vtsym and (s['type'] & 0xe) == 0xe]
-    if not v:
+def vtable(path: str, vtsym: str) -> list[dict[str, str]] | None:
+    """Extract ordered slot descriptors for vtsym from an x86_64 MH_OBJECT file."""
+    raw, sections, symbols = parse(path)
+    target = next(
+        (
+            sym
+            for sym in symbols
+            if sym["name"] == vtsym and (sym["type"] & _N_TYPE_MASK) == _N_SECT
+        ),
+        None,
+    )
+    if target is None:
         return None
-    v = v[0]
-    sec = secs[v['sect'] - 1]
-    # vtable extent: next symbol in the same section above it, or section end
-    above = sorted(s['value'] for s in syms if (s['type'] & 0xe) == 0xe and s['sect'] == v['sect'] and s['value'] > v['value'])
-    end = above[0] if above else sec['addr'] + sec['size']
-    base = v['value'] - sec['addr']
-    n = (end - v['value'] - 16) // 8
-    relocs = {}
-    for r in range(sec['nreloc']):
-        r_address, r_info = struct.unpack_from('<iI', f, sec['reloff'] + 8 * r)
-        symnum = r_info & 0xffffff
-        r_ext = (r_info >> 27) & 1
-        r_type = (r_info >> 28) & 0xf
-        relocs[r_address] = (symnum, r_ext, r_type)
-    text_syms = sorted((s['value'], s['name'], s['sect']) for s in syms if (s['type'] & 0xe) == 0xe)
-    tv = [t[0] for t in text_syms]
-    out = []
-    for i in range(n):
-        a = base + 16 + 8 * i
-        rl = relocs.get(a)
-        raw = struct.unpack_from('<Q', f, sec['offset'] + a)[0]
-        if rl and rl[1]:
-            sy = syms[rl[0]]
-            out.append(dict(kind='def' if (sy['type'] & 0xe) == 0xe else 'ref', sym=sy['name']))
-        elif rl or raw:
-            # non-extern: address inside a section of this object
-            j = bisect.bisect_right(tv, raw) - 1
-            nm = None
-            if j >= 0 and text_syms[j][0] == raw:
-                nm = text_syms[j][1]
-            out.append(dict(kind='def', sym=nm or '<local 0x%x>' % raw))
+
+    sect_idx = target["sect"]
+    if sect_idx < 1 or sect_idx > len(sections):
+        raise ValueError(f"invalid section index {sect_idx} for {vtsym}")
+    sec = sections[sect_idx - 1]
+
+    sec_end = sec["addr"] + sec["size"]
+    next_addrs = [
+        sym["value"]
+        for sym in symbols
+        if (sym["type"] & _N_TYPE_MASK) == _N_SECT
+        and sym["sect"] == sect_idx
+        and sym["value"] > target["value"]
+    ]
+    end = min(min(next_addrs), sec_end) if next_addrs else sec_end
+
+    base_off = target["value"] - sec["addr"]
+    nslots = (end - target["value"] - 16) // 8
+    if nslots < 0:
+        raise ValueError(f"vtable {vtsym} shorter than 16-byte Itanium prefix")
+
+    rel_map: dict[int, tuple[int, int, int]] = {
+        r_addr: (r_symnum, r_extern, r_type)
+        for r_addr, r_symnum, r_extern, r_type in sec["relocs"]
+    }
+
+    def_by_addr: dict[int, str] = {}
+    for sym in symbols:
+        if (sym["type"] & _N_TYPE_MASK) == _N_SECT:
+            def_by_addr.setdefault(sym["value"], sym["name"])
+
+    slots: list[dict[str, str]] = []
+    for i in range(nslots):
+        slot_off = base_off + 16 + 8 * i
+        file_off = sec["offset"] + slot_off
+        if file_off < 0 or file_off + 8 > len(raw):
+            raise ValueError(f"vtable slot {vtsym}[{i}] out of file bounds")
+        val = struct.unpack_from("<Q", raw, file_off)[0]
+        rel = rel_map.get(slot_off)
+
+        if rel is not None and rel[1] == 1:
+            sym_idx = rel[0]
+            if sym_idx >= len(symbols):
+                raise ValueError(f"relocation symbol index {sym_idx} out of range")
+            sym = symbols[sym_idx]
+            kind = "def" if (sym["type"] & _N_TYPE_MASK) == _N_SECT else "ref"
+            slots.append({"kind": kind, "sym": sym["name"]})
+        elif rel is not None or val != 0:
+            sym_name = def_by_addr.get(val, f"<local 0x{val:x}>")
+            slots.append({"kind": "def", "sym": sym_name})
         else:
-            out.append(dict(kind='null', sym=''))
-    return out
+            slots.append({"kind": "null", "sym": ""})
+
+    return slots

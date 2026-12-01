@@ -1,30 +1,47 @@
-"""Exported (global, defined) symbols of the images a leaf kext links against:
-IOAcceleratorFamily2 (the carved family kext), the Boot KC (kernel + boot kexts) and the System KC (IOGraphicsFamily,
-IOSurface, ...). A vtable slot may only be REFERENCED by name if its symbol is in this set;
-a slot whose family symbol is not exported must be overridden in the leaf class (see gen_header.py, GARNET_FWD_*)."""
-import os, subprocess
-from kcmod import FAMILY, SYS_KC, BOOT_KC, NM
+"""Memoized exported-symbol index across IOAcceleratorFamily2, Boot KC, and System KC."""
 
-_cache = None
+from __future__ import annotations
 
+import subprocess
+from typing import Iterable
 
-def load():
-    global _cache
-    if _cache is not None:
-        return _cache
-    ex = {}
-    for tag, p in (('family', FAMILY), ('boot', BOOT_KC), ('system', SYS_KC)):
-        for l in subprocess.run([NM, '-gU', p], capture_output=True, text=True).stdout.splitlines():
-            q = l.split(' ', 2)
-            if len(q) == 3:
-                ex.setdefault(q[2], tag)
-    _cache = ex
-    return ex
+import kcmod
+
+_CACHE: dict[str, str] | None = None
 
 
-def exported_name(mangled_list):
-    ex = load()
-    for m in mangled_list:
-        if m in ex:
-            return m
+def load() -> dict[str, str]:
+    """Return every globally exported defined symbol mapped to its first-seen image tag."""
+    global _CACHE
+    if _CACHE is not None:
+        return _CACHE
+
+    table: dict[str, str] = {}
+    sources = (
+        (kcmod.FAMILY, "family"),
+        (kcmod.BOOT_KC, "boot"),
+        (kcmod.SYS_KC, "system"),
+    )
+    for path, tag in sources:
+        proc = subprocess.run(
+            [kcmod.NM, "-gU", path],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        for line in proc.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                table.setdefault(parts[2], tag)
+
+    _CACHE = table
+    return table
+
+
+def exported_name(mangled_list: Iterable[str]) -> str | None:
+    """Return the first symbol from mangled_list present in the exported symbol table."""
+    table = load()
+    for sym in mangled_list:
+        if sym in table:
+            return sym
     return None

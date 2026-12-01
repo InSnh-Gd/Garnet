@@ -1,127 +1,215 @@
 #!/usr/bin/env python3
-"""Decode every vtable in IOAcceleratorFamily2 + AppleParavirtGPU (and their base chain
-IOAccelerator / IOService / IORegistryEntry / OSObject / OSMetaClassBase out of the
-System/Boot KCs) into vtables/<Class>.tsv, generated/model.json and summary.md.
+"""Dump vtable model, per-class TSV tables, paravirt overrides, and Markdown summary."""
 
-Inputs (read only): $GARNET_KC_WORK/kexts/{com.apple.iokit.IOAcceleratorFamily2,
-com.apple.driver.AppleParavirtGPU}, $GARNET_KC_WORK/kc/{System,Boot}KernelExtensions.kc (see kcmod.py).
-Outputs: $GARNET_LAYOUT_OUT/{vtables/*.tsv, model.json, paravirt_overrides.tsv, summary.md}. Apple-derived: do not publish.
-Slot N of a vtable sits at <vtable symbol> + 16 + 8*N; the 64-bit value is a chained
-fixup (see kcmod.py): target = raw & 0x3FFFFFFF, cache level = bits 30-31.
-Usage: GARNET_KC_WORK=... dump_vtables.py
-"""
-import json, os, re, sys
-here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
-import model as M
-from kcmod import OUT
+from __future__ import annotations
 
-SIG_RE = re.compile(r'^(?P<cls>[A-Za-z_][\w]*)::(?P<name>~?[A-Za-z_]\w*)\((?P<args>.*)\)(?P<cv> const)?$')
+import json
+import os
+import re
 
+import kcmod
+import model as kc_model
 
-def sig_of(demangled):
-    m = SIG_RE.match(demangled)
-    return m.groupdict() if m else None
+_SIG_RE = re.compile(r"^([A-Za-z_]\w*)::([A-Za-z_~]\w*)\((.*)\)( const)?$")
 
-
-def descendants(model, cls):
-    """Classes (paravirt first, then family) whose chain contains cls, deterministic order."""
-    out = [c for c, v in model['classes'].items() if cls in v['chain'][1:]]
-    out.sort(key=lambda c: (model['classes'][c]['image'] != 'AppleParavirtGPU', len(model['classes'][c]['chain']), c))
-    return out
+_VTABLE_COLUMNS = (
+    "idx",
+    "byte_off(from vtable symbol)",
+    "target(lvl:va)",
+    "pure",
+    "introduced_by",
+    "kind",
+    "demangled",
+    "mangled",
+    "aliases",
+)
 
 
-def slot_signature(model, cls, i):
-    """Best real signature for slot i of cls (whoever first implements it below), or None."""
-    row = model['classes'][cls]['rows'][i]
-    if not row['pure'] and not row['name'].startswith('<'):
-        s = sig_of(row['name'])
-        if s and s['cls'] == cls or (s and s['cls'] in model['classes'][cls]['chain']):
-            return dict(s, source=cls)
-    for d in descendants(model, cls):
-        r = model['classes'][d]['rows']
-        if i < len(r) and not r[i]['pure'] and not r[i]['name'].startswith('<'):
-            s = sig_of(r[i]['name'])
-            if s and s['cls'] in model['classes'][d]['chain']:
-                return dict(s, source=d)
+def sig_of(demangled: str) -> dict[str, str | None] | None:
+    """Parse an unqualified C++ member signature <Class>::<method>(<args>)[ const]."""
+    match = _SIG_RE.match(demangled)
+    if not match:
+        return None
+    return {
+        "cls": match.group(1),
+        "name": match.group(2),
+        "args": match.group(3),
+        "cv": match.group(4) or "",
+    }
+
+
+def descendants(model: dict, cls: str) -> list[str]:
+    """Return strict subclasses of cls prioritizing AppleParavirtGPU, shorter chains, then name."""
+    classes = model["classes"]
+    subs = [
+        name
+        for name, info in classes.items()
+        if name != cls and cls in info["chain"]
+    ]
+    subs.sort(
+        key=lambda name: (
+            classes[name]["image"] != "AppleParavirtGPU",
+            len(classes[name]["chain"]),
+            name,
+        )
+    )
+    return subs
+
+
+def slot_signature(model: dict, cls: str, i: int) -> dict | None:
+    """Resolve the best concrete signature for slot i of cls or its descendants."""
+    classes = model["classes"]
+    candidates = [cls, *descendants(model, cls)]
+    for cand in candidates:
+        info = classes[cand]
+        if i >= info["nslots"]:
+            continue
+        row = info["rows"][i]
+        if row["pure"]:
+            continue
+        parsed = sig_of(row["name"])
+        if parsed is not None and parsed["cls"] in info["chain"]:
+            return {
+                "cls": parsed["cls"],
+                "name": parsed["name"],
+                "args": parsed["args"],
+                "cv": parsed["cv"],
+                "from": cand,
+            }
     return None
 
 
-def write_tsv(model):
-    for c, v in model['classes'].items():
-        with open(os.path.join(OUT, 'vtables', c + '.tsv'), 'w') as f:
-            f.write('# %s image=%s vtable=%s nslots=%d (+%d terminator) size=%s super=%s chain=%s\n' % (
-                c, v['image'], v['vt_sym'], v['nslots'], v['nterm'], hex(v['size']) if v['size'] else '?', v['super'],
-                '>'.join(v['chain'])))
-            f.write('# columns: idx\tbyte_off(from vtable symbol)\ttarget(lvl:va)\tpure\tintroduced_by\tkind\tdemangled\tmangled\taliases\n')
-            for r in v['rows']:
-                tgt = '-' if r['lvl'] is None else '%d:0x%x' % (r['lvl'], r['va'])
-                f.write('\t'.join([str(r['i']), '0x%x' % r['off'], tgt, 'PURE' if r['pure'] else '',
-                                   r['intro'], r['kind'], r['name'], ','.join(r['mangled']),
-                                   ' | '.join(r['aliases'])]) + '\n')
+def _write_vtable_tsvs(model: dict, out_dir: str) -> None:
+    vt_dir = os.path.join(out_dir, "vtables")
+    os.makedirs(vt_dir, exist_ok=True)
+    header_cols = "# columns: " + "\t".join(_VTABLE_COLUMNS)
+
+    for cls in sorted(model["classes"]):
+        info = model["classes"][cls]
+        sz_text = hex(info["size"]) if info["size"] else "?"
+        chain_text = ">".join(info["chain"])
+        meta_line = (
+            f"# {cls} image={info['image']} vtable={info['vt_sym']} "
+            f"nslots={info['nslots']} (+{info['nterm']} terminator) "
+            f"size={sz_text} super={info['super']} chain={chain_text}"
+        )
+        lines = [meta_line, header_cols]
+        for row in info["rows"]:
+            target = "-" if row["lvl"] is None else f"{row['lvl']}:0x{row['va']:x}"
+            pure_col = "PURE" if row["pure"] else ""
+            lines.append(
+                "\t".join(
+                    (
+                        str(row["i"]),
+                        f"0x{row['off']:x}",
+                        target,
+                        pure_col,
+                        row["intro"],
+                        row["kind"],
+                        row["name"],
+                        ",".join(row["mangled"]),
+                        " | ".join(row["aliases"]),
+                    )
+                )
+            )
+        path = os.path.join(vt_dir, f"{cls}.tsv")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
 
 
-def write_paravirt(model):
-    """generated/paravirt_overrides.tsv: every slot an AppleParavirtGPU class overrides vs its parent."""
-    C = model['classes']
-    with open(os.path.join(OUT, 'paravirt_overrides.tsv'), 'w') as f:
-        f.write('paravirt_class\tparent\tslot\tbyte_off\tintroduced_by\tdemangled\n')
-        for c in sorted(C):
-            v = C[c]
-            if v['image'] != 'AppleParavirtGPU':
-                continue
-            for r in v['rows']:
-                if r['kind'] in ('override', 'new'):
-                    f.write('%s\t%s\t%d\t0x%x\t%s\t%s\n' % (c, v['super'], r['i'], r['off'], r['intro'], r['name']))
-
-
-def write_summary(model):
-    C = model['classes']
-    L = []
-    w = L.append
-    w('# IOAcceleratorFamily2 vtable / layout reconstruction (generated by dump_vtables.py; do not edit)\n')
-    w('Sources: the family + paravirt kexts and the Boot/System KCs named in kcmod.py.')
-    w('Slot N at vtable symbol + 16 + 8*N; chained-fixup target = raw & 0x3FFFFFFF (cache level bits 30-31).')
-    w('`kind`: new = slot beyond the parent vtable, override = target differs from parent slot, inherit = same target.\n')
-    w('\n## All classes\n')
-    w('| class | image | slots | size | super | new | overrides | inherited | pure |')
-    w('|---|---|---|---|---|---|---|---|---|')
-    for c in sorted(C):
-        v = C[c]
-        k = {'new': 0, 'override': 0, 'inherit': 0}
-        for r in v['rows']:
-            k[r['kind']] += 1
-        w('| %s | %s | %d | %s | %s | %d | %d | %d | %d |' % (
-            c, v['image'], v['nslots'], hex(v['size']) if v['size'] else '?', v['super'] or '-',
-            k['new'], k['override'], k['inherit'], sum(r['pure'] for r in v['rows'])))
-    w('\n## Pure virtuals\n')
-    w('Signatures come from the first paravirt (else family) descendant that implements the slot; '
-      'C++ mangling omits return types, so RETURN TYPES ARE UNKNOWN.\n')
-    for c in sorted(C):
-        pures = [r for r in C[c]['rows'] if r['pure']]
-        if not pures:
+def _write_paravirt_overrides(model: dict, out_dir: str) -> None:
+    lines = ["paravirt_class\tparent\tslot\tbyte_off\tintroduced_by\tdemangled"]
+    for cls in sorted(model["classes"]):
+        info = model["classes"][cls]
+        if info["image"] != "AppleParavirtGPU":
             continue
-        w('### %s (%d pure of %d slots)\n' % (c, len(pures), C[c]['nslots']))
-        w('| slot | byte off | signature (from) |')
-        w('|---|---|---|')
-        for r in pures:
-            s = slot_signature(model, c, r['i'])
-            txt = ('`%s(%s)%s` (%s)' % (s['name'], s['args'], s['cv'] or '', s['source'])) if s else 'no implementing descendant found'
-            w('| %d | 0x%x | %s |' % (r['i'], r['off'], txt))
-        w('')
-    open(os.path.join(OUT, 'summary.md'), 'w').write('\n'.join(L) + '\n')
+        for row in info["rows"]:
+            if row["kind"] not in ("override", "new"):
+                continue
+            lines.append(
+                "\t".join(
+                    (
+                        cls,
+                        str(info["super"]),
+                        str(row["i"]),
+                        f"0x{row['off']:x}",
+                        row["intro"],
+                        row["name"],
+                    )
+                )
+            )
+    path = os.path.join(out_dir, "paravirt_overrides.tsv")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
-def main():
-    m = M.build()
-    os.makedirs(OUT, exist_ok=True)
-    os.makedirs(os.path.join(OUT, 'vtables'), exist_ok=True)
-    json.dump(m, open(os.path.join(OUT, 'model.json'), 'w'), indent=0, sort_keys=True)
-    write_tsv(m)
-    write_summary(m)
-    write_paravirt(m)
-    print('classes:', len(m['classes']), '->', OUT)
+def _write_summary(model: dict, out_dir: str) -> None:
+    classes = model["classes"]
+    lines = [
+        "# IOAcceleratorFamily2 Vtable Summary",
+        "",
+        "Generated from local x86_64 kernel collection images.",
+        "",
+        "## All classes",
+        "",
+        "| class | image | slots | size | super | new | overrides | inherited | pure |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+
+    for cls in sorted(classes):
+        info = classes[cls]
+        rows = info["rows"]
+        n_new = sum(1 for r in rows if r["kind"] == "new")
+        n_ovr = sum(1 for r in rows if r["kind"] == "override")
+        n_inh = sum(1 for r in rows if r["kind"] == "inherit")
+        n_pure = sum(1 for r in rows if r["pure"])
+        sz_text = hex(info["size"]) if info["size"] else "?"
+        sup_text = info["super"] if info["super"] else "-"
+        lines.append(
+            f"| {cls} | {info['image']} | {info['nslots']} | {sz_text} | "
+            f"{sup_text} | {n_new} | {n_ovr} | {n_inh} | {n_pure} |"
+        )
+
+    lines.extend(["", "## Pure virtuals", ""])
+    for cls in sorted(classes):
+        info = classes[cls]
+        pure_rows = [r for r in info["rows"] if r["pure"]]
+        if not pure_rows:
+            continue
+        lines.extend(
+            [
+                f"### {cls} ({len(pure_rows)} pure of {info['nslots']} slots)",
+                "",
+                "| slot | byte off | signature (from) |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for row in pure_rows:
+            sig = slot_signature(model, cls, row["i"])
+            if sig is not None:
+                desc = f"`{sig['name']}({sig['args']}){sig['cv']}` ({sig['from']})"
+            else:
+                desc = "no implementing descendant found"
+            lines.append(f"| {row['i']} | 0x{row['off']:x} | {desc} |")
+        lines.append("")
+
+    path = os.path.join(out_dir, "summary.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines).rstrip() + "\n")
 
 
-if __name__ == '__main__':
+def main() -> None:
+    os.makedirs(kcmod.OUT, exist_ok=True)
+    data = kc_model.build()
+
+    model_path = os.path.join(kcmod.OUT, "model.json")
+    with open(model_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=0, sort_keys=True))
+
+    _write_vtable_tsvs(data, kcmod.OUT)
+    _write_paravirt_overrides(data, kcmod.OUT)
+    _write_summary(data, kcmod.OUT)
+
+
+if __name__ == "__main__":
     main()

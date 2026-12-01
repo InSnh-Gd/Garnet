@@ -1,102 +1,195 @@
-"""Shared Mach-O / kernel-collection reader for the ioaccel-layout tools.
+"""Environment bindings, x86_64 Mach-O image reader, and Itanium C++ demangler."""
 
-Vtable slots in a KC are chained fixups (DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE):
-  bits 0-29  target offset, bits 30-31 cache level (0 = boot KC / kernel,
-  1 = system KC), higher bits: diversity / next / auth flags.
-Target VA = offset (level 1: system KC vmaddrs are 0-based) or
-KERNEL_BASE + offset (level 0: the kernel, whose own vtables hold plain VAs).
-Nothing here is hand-typed per class.
+from __future__ import annotations
 
-Inputs come from the USER'S OWN macOS install (nothing Apple-derived ships with this tool):
-  $GARNET_KC_WORK/kc/BootKernelExtensions.kc, $GARNET_KC_WORK/kc/SystemKernelExtensions.kc
-  $GARNET_KC_WORK/kexts/com.apple.iokit.IOAcceleratorFamily2, $GARNET_KC_WORK/kexts/com.apple.driver.AppleParavirtGPU
-    (the two kexts carved out of the kernel collection as standalone Mach-O files)
-Outputs go to $GARNET_LAYOUT_OUT (default ./layout-out) and must NOT be redistributed (Apple-derived).
-"""
-import struct, subprocess, bisect, os, shutil, sys
+import bisect
+import mmap
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from typing import Sequence
 
-KERNEL_BASE = 0xffffff8000100000   # level-0 target offset base (verified: pure-virtual offset 0xab4820 -> ___cxa_pure_virtual at 0xffffff8000bb4820)
-WORK = os.environ.get('GARNET_KC_WORK')
-if not WORK:
-    sys.exit('set GARNET_KC_WORK to the directory holding kc/ and kexts/ (see README.md)')
-WORK = os.path.expanduser(WORK)
-OUT = os.path.abspath(os.environ.get('GARNET_LAYOUT_OUT') or 'layout-out')
-KEXTDIR = WORK + '/kexts'
-BOOT_KC = WORK + '/kc/BootKernelExtensions.kc'
-SYS_KC = WORK + '/kc/SystemKernelExtensions.kc'
-FAMILY = KEXTDIR + '/com.apple.iokit.IOAcceleratorFamily2'
-PARAVIRT = KEXTDIR + '/com.apple.driver.AppleParavirtGPU'
-NM = os.environ.get('GARNET_NM') or 'nm'   # tool choice: Makefile exports GARNET_NM (llvm-nm on Linux cross)
-CXXFILT = os.environ.get('GARNET_CXXFILT') or shutil.which('llvm-cxxfilt') or shutil.which('c++filt') or 'c++filt'
+KERNEL_BASE: int = 0xFFFFFF8000100000
+
+_MH_MAGIC_64 = 0xFEEDFACF
+_LC_SEGMENT_64 = 0x19
+_DEFINED_NM_TYPES = frozenset({"S", "T", "t", "D", "d", "s", "b", "B"})
 
 
-def demangle(names):
-    """Batch c++filt (names keep their leading underscore -> use -_)."""
+def _require_env(var_name: str) -> str:
+    value = os.environ.get(var_name, "").strip()
+    if not value:
+        sys.exit(f"error: {var_name} must be set and non-empty")
+    return os.path.expanduser(value)
+
+
+def _resolve_cxxfilt() -> str:
+    override = os.environ.get("GARNET_CXXFILT", "").strip()
+    if override:
+        return override
+    for candidate in ("llvm-cxxfilt", "c++filt"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return "c++filt"
+
+
+WORK: str = _require_env("GARNET_KC_WORK")
+OUT: str = os.path.abspath(
+    os.path.expanduser(os.environ.get("GARNET_LAYOUT_OUT", "").strip() or "layout-out")
+)
+KEXTDIR: str = os.path.join(WORK, "kexts")
+BOOT_KC: str = os.path.join(WORK, "kc", "BootKernelExtensions.kc")
+SYS_KC: str = os.path.join(WORK, "kc", "SystemKernelExtensions.kc")
+FAMILY: str = os.path.join(KEXTDIR, "com.apple.iokit.IOAcceleratorFamily2")
+PARAVIRT: str = os.path.join(KEXTDIR, "com.apple.driver.AppleParavirtGPU")
+NM: str = os.environ.get("GARNET_NM", "").strip() or "nm"
+CXXFILT: str = _resolve_cxxfilt()
+
+
+def demangle(names: Sequence[str]) -> list[str]:
+    """Demangle Mach-O Itanium C++ symbols in one batch invocation."""
     if not names:
         return []
-    out = subprocess.run([CXXFILT, '-_'], input='\n'.join(names) + '\n',
-                         capture_output=True, text=True).stdout.split('\n')
-    return out[:len(names)]
+    payload = "\n".join(names) + "\n"
+    result = subprocess.run(
+        [CXXFILT, "-_"],
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.splitlines()
+
+
+def _parse_segments(buf: mmap.mmap | bytes) -> list[tuple[int, int, int, str]]:
+    size = len(buf)
+    if size < 32:
+        raise ValueError("Mach-O file truncated before mach_header_64")
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", buf, 0)
+    if magic != _MH_MAGIC_64:
+        raise ValueError(f"unsupported Mach-O magic 0x{magic:08x}")
+    cmd_end = 32 + sizeofcmds
+    if cmd_end > size:
+        raise ValueError("Mach-O load commands exceed file size")
+
+    segs: list[tuple[int, int, int, str]] = []
+    pos = 32
+    for _ in range(ncmds):
+        if pos + 8 > cmd_end:
+            raise ValueError("truncated load command header")
+        cmd, cmdsize = struct.unpack_from("<II", buf, pos)
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            raise ValueError("invalid load command size")
+        if cmd == _LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError("truncated LC_SEGMENT_64 command")
+            raw_name = bytes(buf[pos + 8 : pos + 24])
+            segname = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            vmaddr, _, fileoff, filesize = struct.unpack_from("<4Q", buf, pos + 24)
+            if fileoff > size or filesize > size - fileoff:
+                raise ValueError(f"segment {segname!r} extends past end of file")
+            segs.append((vmaddr, filesize, fileoff, segname))
+        pos += cmdsize
+    return segs
+
+
+def _load_nm_symbols(path: str, va_bias: int) -> list[tuple[int, str]]:
+    proc = subprocess.run(
+        [NM, "-n", path],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    entries: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        if not line or line[0] in (" ", "\t"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        addr_hex, sym_type, sym_name = parts
+        if not addr_hex or sym_type not in _DEFINED_NM_TYPES:
+            continue
+        entries.append((int(addr_hex, 16) - va_bias, sym_name))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return entries
 
 
 class Image:
-    """One Mach-O (carved kext or whole KC): segments + symbols by VA."""
+    """Read-only view of an x86_64 Mach-O image's segments and defined symbols."""
 
-    def __init__(self, path, name=None, va_bias=0):
-        self.path = path
-        self.name = name or os.path.basename(path)
-        self.bias = va_bias          # subtract from nm VA to get the offset space
-        self.f = open(path, 'rb').read()
-        n = struct.unpack_from('<I', self.f, 16)[0]
-        off = 32
-        self.segs = []
-        for _ in range(n):
-            cmd, sz = struct.unpack_from('<II', self.f, off)
-            if cmd == 0x19:
-                vm, vs, fo, fs = struct.unpack_from('<QQQQ', self.f, off + 24)
-                self.segs.append((vm, vs, fo, fs))
-            off += sz
-        self.syms = []
-        for l in subprocess.run([NM, '-n', path], capture_output=True, text=True).stdout.splitlines():
-            p = l.split(' ', 2)
-            if len(p) == 3 and p[0].strip() and p[1] in 'STtDdsdbB':
-                self.syms.append((int(p[0], 16) - va_bias, p[2]))
-        self.syms.sort()
-        self.addrs = [a for a, _ in self.syms]
-        self.by_name = {}
-        for a, n_ in self.syms:
-            self.by_name.setdefault(n_, a)
+    def __init__(self, path: str, name: str | None = None, va_bias: int = 0) -> None:
+        self.path: str = path
+        self.name: str = name if name is not None else os.path.basename(path)
+        self.bias: int = va_bias
 
-    def rd64(self, va):
-        for vm, vs, fo, fs in self.segs:
-            va2 = va + self.bias
-            if vm <= va2 < vm + fs:
-                return struct.unpack_from('<Q', self.f, fo + va2 - vm)[0]
+        with open(path, "rb") as fh:
+            if fh.seek(0, os.SEEK_END) < 32:
+                raise ValueError(f"Mach-O image too small: {path}")
+            self._buf: mmap.mmap = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+
+        self.segs: list[tuple[int, int, int, str]] = _parse_segments(self._buf)
+        self.syms: list[tuple[int, str]] = _load_nm_symbols(path, va_bias)
+        self.addrs: list[int] = [addr for addr, _ in self.syms]
+        self.by_name: dict[str, int] = {sym: addr for addr, sym in self.syms}
+
+    def _file_offset(self, va: int, length: int) -> int | None:
+        if length < 0:
+            return None
+        addr = va + self.bias
+        for vmaddr, filesize, fileoff, _ in self.segs:
+            if vmaddr <= addr and (addr - vmaddr) <= filesize - length:
+                return fileoff + (addr - vmaddr)
         return None
 
-    def sym_at(self, va):
-        i = bisect.bisect_right(self.addrs, va) - 1
-        if i >= 0:
-            return self.syms[i]
+    def rd64(self, va: int) -> int | None:
+        off = self._file_offset(va, 8)
+        if off is None:
+            return None
+        return struct.unpack_from("<Q", self._buf, off)[0]
+
+    def rdbytes(self, va: int, n: int) -> bytes | None:
+        off = self._file_offset(va, n)
+        if off is None:
+            return None
+        return bytes(self._buf[off : off + n])
+
+    def cstr(self, va: int) -> str | None:
+        addr = va + self.bias
+        for vmaddr, filesize, fileoff, _ in self.segs:
+            if vmaddr <= addr < vmaddr + filesize:
+                avail = min(128, (vmaddr + filesize) - addr)
+                off = fileoff + (addr - vmaddr)
+                raw = bytes(self._buf[off : off + avail]).split(b"\x00", 1)[0]
+                try:
+                    return raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
         return None
 
-    def sym_exact(self, va):
-        s = self.sym_at(va)
-        return s[1] if s and s[0] == va else None
+    def sym_at(self, va: int) -> tuple[int, str] | None:
+        idx = bisect.bisect_right(self.addrs, va) - 1
+        if idx < 0:
+            return None
+        return self.syms[idx]
 
-    def vtable_end(self, name):
-        """End of a vtable = next symbol above it (vtables are contiguous S syms)."""
-        a = self.by_name[name]
-        i = bisect.bisect_right(self.addrs, a)
-        return self.addrs[i] if i < len(self.addrs) else a + 0x2000
+    def sym_exact(self, va: int) -> str | None:
+        hit = self.sym_at(va)
+        if hit is None or hit[0] != va:
+            return None
+        return hit[1]
 
-    def rdbytes(self, va, n):
-        for vm, vs, fo, fs in self.segs:
-            va2 = va + self.bias
-            if vm <= va2 < vm + fs:
-                return self.f[fo + va2 - vm: fo + va2 - vm + n]
-        return None
+    def aliases_at(self, va: int) -> list[str]:
+        lo = bisect.bisect_left(self.addrs, va)
+        hi = bisect.bisect_right(self.addrs, va)
+        return [self.syms[i][1] for i in range(lo, hi)]
 
-    def cstr(self, va):
-        b = self.rdbytes(va, 128)
-        return b.split(b'\0')[0].decode() if b else None
+    def vtable_end(self, name: str) -> int:
+        start = self.by_name[name]
+        idx = bisect.bisect_right(self.addrs, start)
+        if idx < len(self.addrs):
+            return self.addrs[idx]
+        return start + 0x2000

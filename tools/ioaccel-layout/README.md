@@ -1,82 +1,80 @@
-# ioaccel-layout
+# IOAcceleratorFamily2 Layout Tools
 
-Reconstructs the C++ vtable layout and instance sizes of Apple's `IOAcceleratorFamily2` (macOS Tahoe, x86_64) from
-**your own** kernel collections, and emits a header that lets a `-fapple-kext` subclass reproduce that layout without
-Apple's private headers.
+Tools in this directory inspect local x86_64 macOS Kernel Collections, recover `IOAcceleratorFamily2` and `IOFramebuffer` vtable layouts, generate the C++ declaration header used by GarnetAccel, and verify compiled object vtables against the target kernel collection.
 
-This directory contains only the scripts. It contains no Apple binaries, symbol tables, vtable dumps or generated headers,
-and you must not redistribute what the scripts write. The output is derived from Apple software on your machine and
-stays on your machine.
+## Local-Only Output Policy
 
-## Pipeline
+Kernel collection binaries, carved kext images, and everything written to `layout-out/` are derived from local macOS installations. Keep them outside Git; `.gitignore` excludes `layout-out/` and `__pycache__/`. Never commit kernel collections, extracted binaries, `model.json`, TSV dumps, or generated headers.
 
-| script | job |
-|---|---|
-| `extract_fileset.py` | Creates an analysis image for one x86_64 KC fileset member, retaining shared LINKEDIT data and original file offsets. |
-| `kcmod.py` | Mach-O / kernel-collection reader (segments, `nm` symbols, chained-fixup vtable slots). Shared by the others. |
-| `model.py` | Builds the class model: superclass chain, instance size, per-slot target and kind (new / override / inherit / pure). |
-| `dump_vtables.py` | Runs the model over every class in the two kexts; writes `model.json`, `vtables/*.tsv`, `summary.md`, `paravirt_overrides.tsv`. |
-| `exports.py` | Which symbols the family, boot KC and system KC export (a slot may only be referenced by name if it is exported). |
-| `gen_header.py` | Writes `IOAccelFamily2_decl.h`, `slots.json`, `forwarded.json`, `downgraded.txt`. |
-| `objvt.py` | Reads a vtable out of an x86_64 `MH_OBJECT` (no linking). |
-| `check_layout.py` | Compiles a test subclass of every generated class and checks slot count, order and symbols against the KC. Prints `MATCH` or the first mismatch. |
+## Environment Variables
 
-## What you need
+All tools read `GARNET_*` environment variables and fail closed when required inputs are absent:
 
-- macOS with Xcode Command Line Tools (`nm`, `c++filt`, `clang++`), Python 3.
-- A MacKernelSDK checkout (`Headers/`), for `check_layout.py` only: `export GARNET_MKSDK=/path/to/MacKernelSDK`.
-- A work directory with, from your own Mac:
+| Variable | Required By | Purpose |
+| --- | --- | --- |
+| `GARNET_KC_WORK` | All layout tools | Work directory containing `kc/BootKernelExtensions.kc`, `kc/SystemKernelExtensions.kc`, and carved `kexts/` images |
+| `GARNET_LAYOUT_OUT` | All layout tools | Output directory (defaults to `./layout-out`) |
+| `GARNET_NM` | `kcmod`, `exports`, `check_layout` | Symbol lister (`nm` by default; pass `llvm-nm` on Linux) |
+| `GARNET_CXXFILT` | `kcmod` | Itanium C++ demangler (`llvm-cxxfilt` or `c++filt` by default) |
+| `GARNET_MKSDK` | `check_layout` | MacKernelSDK directory containing `Headers/` |
+| `GARNET_SDK` | `check_layout` | macOS SDK sysroot (defaults to `xcrun --sdk macosx --show-sdk-path`) |
+| `KEXT_CXX` / `CXX` | `check_layout` | C++ compiler binary (`clang++` by default) |
 
-```
-$GARNET_KC_WORK/kc/BootKernelExtensions.kc
-$GARNET_KC_WORK/kc/SystemKernelExtensions.kc
-$GARNET_KC_WORK/kexts/com.apple.iokit.IOAcceleratorFamily2     # standalone Mach-O carved from the KC
-$GARNET_KC_WORK/kexts/com.apple.driver.AppleParavirtGPU        # standalone Mach-O carved from the KC
-```
+## Workflow
 
-The two kernel collections come from `/System/Library/KernelCollections/` (the paths differ per OS build; use the ones
-that match the OS you will load on). For an x86_64 `MH_FILESET` system collection, create the two analysis images with:
+### 1. Carve Kext Images Locally
 
-```sh
+Create `<GARNET_KC_WORK>/kexts/` from your local `SystemKernelExtensions.kc` so `nm` and segment readers can inspect each member directly while keeping original file offsets and shared `__LINKEDIT` tables intact:
+
+```bash
 mkdir -p "$GARNET_KC_WORK/kexts"
-python3 extract_fileset.py "$GARNET_KC_WORK/kc/SystemKernelExtensions.kc" \
-  com.apple.iokit.IOAcceleratorFamily2 "$GARNET_KC_WORK/kexts/com.apple.iokit.IOAcceleratorFamily2"
-python3 extract_fileset.py "$GARNET_KC_WORK/kc/SystemKernelExtensions.kc" \
-  com.apple.driver.AppleParavirtGPU "$GARNET_KC_WORK/kexts/com.apple.driver.AppleParavirtGPU"
-python3 test_extract_fileset.py
+python3 tools/ioaccel-layout/extract_fileset.py \
+  "$GARNET_KC_WORK/kc/SystemKernelExtensions.kc" \
+  com.apple.iokit.IOAcceleratorFamily2 \
+  "$GARNET_KC_WORK/kexts/com.apple.iokit.IOAcceleratorFamily2"
+python3 tools/ioaccel-layout/extract_fileset.py \
+  "$GARNET_KC_WORK/kc/SystemKernelExtensions.kc" \
+  com.apple.driver.AppleParavirtGPU \
+  "$GARNET_KC_WORK/kexts/com.apple.driver.AppleParavirtGPU"
 ```
 
-Each output has the full collection's file size. The extractor overlays the selected member's Mach-O header at offset
-zero and preserves its segments, symbol-table offsets and chained pointers. These are local analysis inputs for `nm`
-and the layout scripts; do not install them as kernel extensions. Existing output files are never overwritten.
+### 2. Dump Vtable Model and Generate Header
 
-## Run
-
-```sh
-export GARNET_KC_WORK=$HOME/garnet-kc-work  # input directory above
-export GARNET_LAYOUT_OUT=$PWD/layout-out    # output directory (default ./layout-out)
-export GARNET_MKSDK=$HOME/MacKernelSDK
-python3 dump_vtables.py
-python3 gen_header.py
-python3 check_layout.py                     # expect MATCH
+```bash
+python3 tools/ioaccel-layout/dump_vtables.py
+python3 tools/ioaccel-layout/gen_header.py
 ```
 
-The accelerator build and its gates use the same `GARNET_LAYOUT_OUT` directory.
-Keep that export when running `make -C ../../src/garnet-accel` from this
-directory. Without an override, that build looks in this directory's
-`layout-out/`. `GARNET_KC_WORK` must still point to the matching target system's
-kernel collections and carved kexts; generating a header alone does not
-establish binary compatibility.
+Outputs written to `$GARNET_LAYOUT_OUT`:
 
-Memory: `kcmod.Image` reads each input file into memory (the system KC is about 360 MB). Close other heavy jobs on a
-16 GB machine.
+- `model.json`: decoded inheritance chains, `OSMetaClass` sizes, and slot tables
+- `vtables/<Class>.tsv`: per-class slot tables
+- `paravirt_overrides.tsv`: slots introduced or overridden by `AppleParavirtGPU`
+- `summary.md`: class inventory and pure-virtual report
+- `IOAccelFamily2_decl.h`: C++ class declarations, padding checks, and naked forwarder macros
+- `slots.json`, `forwarded.json`, `downgraded.txt`: slot metadata, non-exported forwarder indices, and placeholder downgrade diagnostics
 
-## Notes
+### 3. Verify Layout and Export Fingerprint
 
-- Return types are unknown (C++ mangling omits them). Every recovered signature returns `GARNET_R_<Class>_<slot>`, which
-  defaults to `uint64_t`; `#define` it before including the header to change it. The `GARNET_` prefix is the project's.
-- Slot indices of the SDK base classes (`OSObject`, `IORegistryEntry`, `IOService`, `IOUserClient`) are looked up by method
-  signature in your kernel's own `IOUserClient` vtable at run time, not stored.
-- `kcmod.KERNEL_BASE` (`0xffffff8000100000`) is the level-0 chained-fixup base. It was verified against
-  `___cxa_pure_virtual` on macOS 26.x. If `check_layout.py` reports nonsense on another OS build, check this first.
-- Verified on x86_64 macOS 26.x (`25G83` and `25G332`); re-run against your target machine's kernel collections whenever macOS updates.
+Compile minimal test subclasses against `IOAccelFamily2_decl.h` and verify every compiled vtable slot and undefined link reference:
+
+```bash
+python3 tools/ioaccel-layout/check_layout.py
+```
+
+Useful flags: `--all` checks every emitted class, `--only ClassA,ClassB` restricts the run, `--regen` reruns `dump_vtables.py` and `gen_header.py` first, and `--keep` retains generated build files under `$GARNET_LAYOUT_OUT/build/`.
+
+Export a canonical layout fingerprint (containing only slot indices, instance sizes, and symbol names):
+
+```bash
+python3 tools/ioaccel-layout/export_fingerprint.py \
+  --layout-out "$GARNET_LAYOUT_OUT" \
+  --out "$GARNET_LAYOUT_OUT/layout-fingerprint.json" \
+  --print-layout-id
+```
+
+### 4. Offline Unit Tests
+
+```bash
+python3 -m unittest discover -s tools/ioaccel-layout -p 'test_*.py'
+```

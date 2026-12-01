@@ -1,369 +1,629 @@
 #!/usr/bin/env python3
-"""Generate $GARNET_LAYOUT_OUT/IOAccelFamily2_decl.h (+ slots.json) from $GARNET_LAYOUT_OUT/model.json (written by dump_vtables.py).
+"""Generate IOAccelFamily2 C++ declarations, slot metadata, and forwarder macros."""
 
-For every IOAcceleratorFamily2 class (and IOAccelerator from IOGraphicsFamily) the header
-declares, in vtable order, exactly the virtual methods the class INTRODUCES beyond its parent:
-  * a real signature for slots that are pure in the class or its parent, and for slots that an
-    AppleParavirtGPU subclass overrides (name/arguments recovered from the demangled symbol);
-    RETURN TYPES ARE UNKNOWN (C++ mangling omits them): each such method returns
-    GARNET_R_<Class>_<slot>, default uint64_t (rax-compatible superset), overridable by #define;
-  * `virtual void _vslotN();` placeholders (N = absolute slot index) for everything else.
-Bases IOService / IOUserClient / OSObject come from the MacKernelSDK headers; check_layout.py
-proves their slot counts equal the kernel's. Nothing is hand-typed: run dump_vtables.py first.
-"""
-import json, os, re, sys
-here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
-from kcmod import OUT   # regenerating into a different GARNET_LAYOUT_OUT lets you diff two runs
-import dump_vtables as D
-import exports as X
+from __future__ import annotations
 
-SDK_BASES = {'IOService': 'IOKit/IOService.h', 'IOUserClient': 'IOKit/IOUserClient.h', 'OSObject': 'libkern/c++/OSObject.h'}
-# Classes of IOGraphicsFamily that a leaf kext class derives from DIRECTLY (e.g. a framebuffer leaf : IOFramebuffer). They are NOT emitted (the SDK declares them); the header only carries their KC size / slot count and a static_assert
-# that the SDK's instance size equals the running kernel's (a leaf's members sit after the parent's: a wrong parent size would corrupt memory). The leaf's vtable is proven slot by slot by gates A / the host twin / the runtime gate.
-EXTRA_SDK = {'IOFramebuffer': 'IOKit/graphics/IOFramebuffer.h'}
-BUILTIN = {'unsigned', 'signed', 'long', 'int', 'short', 'char', 'bool', 'void', 'float', 'double', 'const', 'volatile'}
-PARAM_RE = re.compile(r'^(?:(?:const|volatile) )*(?:unsigned |signed )?(?:long long|long|int|short|char|bool|void|float|double|[A-Za-z_]\w*)(?: (?:const|volatile))*(?:\*+(?: const)?)*&?$')
+import json
+import os
+import re
+import sys
 
+import dump_vtables
+import exports
+import kcmod
 
-def split_args(a):
-    out, depth, cur = [], 0, ''
-    for ch in a:
-        if ch in '(<[':
-            depth += 1
-        elif ch in ')>]':
-            depth -= 1
-        if ch == ',' and depth == 0:
-            out.append(cur.strip())
-            cur = ''
-        else:
-            cur += ch
-    if cur.strip():
-        out.append(cur.strip())
-    return out
-
-
-def san(c):
-    return re.sub(r'\W', '_', c)
-
-
-def usable(sig, family):
-    """Signature usable as real declaration? returns (ok, list of identifiers, enums, byvalue_unknown)."""
-    if sig is None:
-        return False, set(), set(), set()
-    ids, enums, bad = set(), set(), False
-    for p in split_args(sig['args']):
-        if p == 'void' or p == '':
-            continue
-        if not PARAM_RE.match(p) or '...' in p:
-            return False, set(), set(), set()
-        base = re.sub(r'\b(const|volatile|unsigned|signed|long|int|short|char|bool|void|float|double)\b', '', p).replace('*', '').replace('&', '').strip()
-        byval = '*' not in p and '&' not in p
-        for t in re.findall(r'[A-Za-z_]\w*', p):
-            if t not in BUILTIN:
-                ids.add(t)
-        if base and byval:
-            if re.match(r'^e[A-Z]', base):
-                enums.add(base)
-            else:
-                return False, set(), set(), set()   # by-value struct: cannot declare safely
-    return True, ids, enums, set()
-
-
-# SDK-range slots (IOService / OSObject virtuals) that a FAMILY class overrides. A subclass must inherit the family's implementation
-# (e.g. IOGraphicsAccelerator2::start), not IOService's, so each family class redeclares them with the SDK signature and the family's
-# exact exported symbol as asm label. Keyed by absolute slot number (identical for OSObject- and IOService-derived classes).
-# Compile-checked: `override` fails on a wrong signature, and gate A compares the linked vtable slot by slot.
-# Slot numbers are NOT stored here: each entry is looked up by its method signature in the kernel's own decoded IOUserClient vtable
-# (model.json), so the indices always come from the user's kernel. The declarations are the public IOKit/libkern API.
-SDK_OVR_BY_NAME = {
-    'getRetainCount() const': 'int getRetainCount() const', 'retain() const': 'void retain() const',
-    'attach(IOService*)': 'bool attach(IOService *)',
-    'externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)':
-        'IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *)',
-    'clientClose()': 'IOReturn clientClose()', 'connectClient(IOUserClient*)': 'IOReturn connectClient(IOUserClient *)',
-    'clientMemoryForType(unsigned int, unsigned int*, IOMemoryDescriptor**)': 'IOReturn clientMemoryForType(UInt32, IOOptionBits *, IOMemoryDescriptor **)',
-    'getTargetAndMethodForIndex(IOService**, unsigned int)': 'IOExternalMethod *getTargetAndMethodForIndex(IOService **, UInt32)',
-    'release() const': 'void release() const', 'free()': 'void free()', 'setProperties(OSObject*)': 'IOReturn setProperties(OSObject *)',
-    'requestTerminate(IOService*, unsigned int)': 'bool requestTerminate(IOService *, IOOptionBits)',
-    'didTerminate(IOService*, unsigned int, bool*)': 'bool didTerminate(IOService *, IOOptionBits, bool *)',
-    'configureReport(IOReportChannelList*, unsigned int, void*, void*)': 'IOReturn configureReport(IOReportChannelList *, IOReportConfigureAction, void *, void *)',
-    'updateReport(IOReportChannelList*, unsigned int, void*, void*)': 'IOReturn updateReport(IOReportChannelList *, IOReportConfigureAction, void *, void *)',
-    'start(IOService*)': 'bool start(IOService *)', 'stop(IOService*)': 'void stop(IOService *)',
-    'terminate(unsigned int)': 'bool terminate(IOOptionBits)', 'finalize(unsigned int)': 'bool finalize(IOOptionBits)',
-    'getWorkLoop() const': 'IOWorkLoop *getWorkLoop() const', 'requestProbe(unsigned int)': 'IOReturn requestProbe(IOOptionBits)',
-    'message(unsigned int, IOService*, void*)': 'IOReturn message(UInt32, IOService *, void *)',
-    'newUserClient(task*, void*, unsigned int, IOUserClient**)': 'IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **)',
+SDK_BASES: dict[str, str] = {
+    "OSObject": "libkern/c++/OSObject.h",
+    "IOService": "IOKit/IOService.h",
+    "IOUserClient": "IOKit/IOUserClient.h",
 }
-# dtors (D0/D1) and getMetaClass: OSDeclareAbstractStructors declares them (natural symbol == the family's). Resolved by name too.
-SDK_SKIP_NAMES = ('~', 'getMetaClass() const')
+
+EXTRA_SDK: dict[str, str] = {
+    "IOFramebuffer": "IOKit/graphics/IOFramebuffer.h",
+}
+
+_SDK_VIRTUAL_SPECS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("int", "getRetainCount", (), " const"),
+    ("void", "retain", (), " const"),
+    ("void", "release", (), " const"),
+    ("void", "free", (), ""),
+    ("IOReturn", "setProperties", ("OSObject *",), ""),
+    ("bool", "attach", ("IOService *",), ""),
+    ("bool", "start", ("IOService *",), ""),
+    ("void", "stop", ("IOService *",), ""),
+    ("bool", "terminate", ("IOOptionBits",), ""),
+    ("bool", "finalize", ("IOOptionBits",), ""),
+    ("bool", "requestTerminate", ("IOService *", "IOOptionBits"), ""),
+    ("bool", "didTerminate", ("IOService *", "IOOptionBits", "bool *"), ""),
+    ("IOWorkLoop *", "getWorkLoop", (), " const"),
+    ("IOReturn", "requestProbe", ("IOOptionBits",), ""),
+    ("IOReturn", "message", ("UInt32", "IOService *", "void *"), ""),
+    ("IOReturn", "newUserClient", ("task_t", "void *", "UInt32", "IOUserClient **"), ""),
+    (
+        "IOReturn",
+        "configureReport",
+        ("IOReportChannelList *", "IOReportConfigureAction", "void *", "void *"),
+        "",
+    ),
+    (
+        "IOReturn",
+        "updateReport",
+        ("IOReportChannelList *", "IOReportConfigureAction", "void *", "void *"),
+        "",
+    ),
+    (
+        "IOReturn",
+        "externalMethod",
+        (
+            "uint32_t",
+            "IOExternalMethodArguments *",
+            "IOExternalMethodDispatch *",
+            "OSObject *",
+            "void *",
+        ),
+        "",
+    ),
+    ("IOReturn", "clientClose", (), ""),
+    ("IOReturn", "connectClient", ("IOUserClient *",), ""),
+    (
+        "IOReturn",
+        "clientMemoryForType",
+        ("UInt32", "IOOptionBits *", "IOMemoryDescriptor **"),
+        "",
+    ),
+    ("IOExternalMethod *", "getTargetAndMethodForIndex", ("IOService **", "UInt32"), ""),
+)
+
+_TYPEDEF_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\buint32_t\b"), "unsigned int"),
+    (re.compile(r"\bUInt32\b"), "unsigned int"),
+    (re.compile(r"\bIOOptionBits\b"), "unsigned int"),
+    (re.compile(r"\bIOReportConfigureAction\b"), "unsigned int"),
+    (re.compile(r"\btask_t\b"), "task*"),
+)
+
+_BUILTIN_WORDS = frozenset(
+    {
+        "bool",
+        "char",
+        "const",
+        "double",
+        "float",
+        "int",
+        "long",
+        "short",
+        "signed",
+        "unsigned",
+        "void",
+        "volatile",
+    }
+)
+
+_PARAM_RE = re.compile(
+    r"^(?:(?:const|volatile)\s+)*"
+    r"(?:(?:signed|unsigned)\s+)?"
+    r"(?:long\s+long|bool|char|double|float|int|long|short|void|[A-Za-z_]\w*)"
+    r"(?:\s+(?:const|volatile))*"
+    r"(?:\s*\*+(?:\s*const)?)*"
+    r"(?:\s*&)?$"
+)
+
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+_DECL_HEAD_RE = re.compile(r"^(.*?)([A-Za-z_~]\w*)$")
 
 
-def resolve_sdk_slots(C):
-    """-> (SDK_OVR {slot: declaration}, SDK_SKIP {slot}) derived from the running kernel's IOUserClient vtable."""
-    ovr, skip, found = {}, set(), set()
-    for r in C['IOUserClient']['rows']:
-        tail = r['name'].split('::', 1)[1] if '::' in r['name'] else r['name']
-        if tail in SDK_OVR_BY_NAME:
-            ovr[r['i']] = SDK_OVR_BY_NAME[tail]
-            found.add(tail)
-        if tail.startswith(SDK_SKIP_NAMES[0]) or tail == SDK_SKIP_NAMES[1]:
-            skip.add(r['i'])
-    missing = set(SDK_OVR_BY_NAME) - found
-    assert not missing, 'SDK methods not found in the kernel IOUserClient vtable (macOS version too different?): %s' % sorted(missing)
-    return ovr, skip
+def san(name: str) -> str:
+    """Replace every non-word character with an underscore for C macro identifiers."""
+    return re.sub(r"\W", "_", name)
 
 
-def label_for(c, i, row):
-    """asm label for the declaration of slot i introduced/overridden in class c: the family's EXACT exported symbol for this class's
-    vtable entry; else a never-defined marker (gate B fails the build if any of our vtables still references it)."""
-    m = X.exported_name(row['mangled'])
-    return m if m else '__garnet_nonexported_%s_%d' % (san(c), i)
+def split_args(arg_str: str) -> list[str]:
+    """Split a C++ parameter list on top-level commas outside (), <>, and []."""
+    items: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in arg_str:
+        if ch in "(<[":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")>]":
+            if depth > 0:
+                depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                items.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
 
 
-def main():
-    global SDK_OVR, SDK_SKIP
-    m = json.load(open(os.path.join(OUT, 'model.json')))
-    C = m['classes']
-    SDK_OVR, SDK_SKIP = resolve_sdk_slots(C)
-    emit = [c for c, v in C.items() if v['size'] and v['super'] and (v['image'] == 'IOAcceleratorFamily2' or c == 'IOAccelerator')]
-    # topological: parents first
-    order, seen = [], set()
+def _format_sdk_decl(ret: str, method: str, params: tuple[str, ...], cv: str) -> str:
+    sep = "" if ret.endswith("*") else " "
+    return f"{ret}{sep}{method}({', '.join(params)}){cv}"
 
-    def visit(c):
-        if c in seen or c not in emit:
-            return
-        seen.add(c)
-        p = C[c]['super']
-        if p in emit:
-            visit(p)
-        order.append(c)
-    for c in sorted(emit):
-        visit(c)
-    for c in order:
-        p = C[c]['super']
-        assert p in emit or p in SDK_BASES, 'unsupported base %s of %s' % (p, c)
 
-    para = {}   # class -> set(slot) overridden by any paravirt descendant vs the class's own target
-    for c in order:
-        s = set()
-        for d in D.descendants(m, c):
-            if C[d]['image'] != 'AppleParavirtGPU':
-                continue
-            for r in C[d]['rows']:
-                if r['i'] < C[c]['nslots'] and (r['va'], r['lvl']) != (C[c]['rows'][r['i']]['va'], C[c]['rows'][r['i']]['lvl']):
-                    s.add(r['i'])
-        para[c] = s
+def _sdk_demangled_tail(method: str, params: tuple[str, ...], cv: str) -> str:
+    norm_params: list[str] = []
+    for param in params:
+        text = param
+        for pattern, repl in _TYPEDEF_EXPANSIONS:
+            text = pattern.sub(repl, text)
+        text = re.sub(r"\s+\*", "*", text)
+        norm_params.append(text)
+    return f"{method}({', '.join(norm_params)}){cv}"
 
-    ids_needed, enums_needed = set(), set()
-    body = []
-    slots_json = {}
-    rep = {'real': 0, 'placeholder': 0, 'downgraded': []}
-    declared_sigs = {}   # class -> set of (name,args,cv) declared along its chain
-    declmap = {}         # class -> {slot: declaration entry visible in that class}
-    for c in order:
-        v = C[c]
-        p = v['super']
-        pn = C[p]['nslots'] if p in C else None
-        psz = C[p]['size']
-        chain_sigs = set(declared_sigs.get(p, set())) if p in emit else set()
-        decls = []
-        js = {}
-        dm = dict(declmap.get(p, {})) if p in emit else {}
-        k_new = 0
-        sdk = next(b for b in v['chain'] if b in SDK_BASES)
-        nsdk = C[sdk]['nslots']
-        for r in v['rows']:
-            i = r['i']
-            parent_pure = (p in C and i < pn and C[p]['rows'][i]['pure'])
-            is_new = i >= pn
-            redeclare = parent_pure and not r['pure']       # implemented here, pure above
-            differs = (not is_new) and (r['va'], r['lvl']) != (C[p]['rows'][i]['va'], C[p]['rows'][i]['lvl'])
-            lab = label_for(c, i, r)
-            asm = ' __asm__("%s")' % lab
-            if i < nsdk and differs and i not in SDK_SKIP:
-                # SDK-range slot this family class overrides: redeclare it with the SDK signature and the family's exact symbol
-                if i not in SDK_OVR:
-                    rep.setdefault('sdk_unhandled', []).append('%s slot %d (%s)' % (c, i, r['name']))
-                    continue
-                decls.append('    virtual %s override%s;   // slot %d  (SDK-range override, family symbol %s)' % (
-                    SDK_OVR[i], asm, i, lab))
-                js[i] = dict(kind='sdk', name=SDK_OVR[i], args='', cv='', pure=False, new=False, owner=c, label=lab)
-                dm[i] = js[i]
-                continue
-            if not (is_new or redeclare):
-                if differs and i >= nsdk and not r['pure'] and i in dm:
-                    # family slot re-implemented here (not pure above): redeclare the visible declaration, family's exact symbol
-                    e = dict(dm[i], pure=False, new=False, label=lab)
-                    if e['kind'] == 'real':
-                        macro = 'GARNET_R_%s_%d' % (san(e['owner']), i)
-                        decls.append('    virtual %s %s(%s)%s override%s;   // slot %d  (re-implemented here)' % (macro, e['name'], e['args'], e['cv'], asm, i))
-                    else:
-                        decls.append('    virtual void _vslot%d() override%s;   // slot %d  (re-implemented here)' % (i, asm, i))
-                    js[i] = e
-                    dm[i] = e
-                continue
-            pure_txt = ' = 0' if r['pure'] else ''
-            asm_u = '' if r['pure'] else asm
-            if redeclare and i in dm:
-                # implemented here but pure above: re-declare EXACTLY the parent's declaration (an override, not a new slot)
-                e = dict(dm[i], pure=False, new=False, label=lab)
-                ok = e['kind'] == 'real'
-                if ok:
-                    macro = 'GARNET_R_%s_%d' % (san(e['owner']), i)
-                    decls.append('    virtual %s %s(%s)%s override%s;   // slot %d  (implemented here, pure in %s)' % (
-                        macro, e['name'], e['args'], e['cv'], asm, i, e['owner']))
+
+def _resolve_sdk_tables(classes: dict) -> tuple[set[int], dict[int, str]]:
+    expected: dict[str, str] = {}
+    for ret, method, params, cv in _SDK_VIRTUAL_SPECS:
+        tail = _sdk_demangled_tail(method, params, cv)
+        expected[tail] = _format_sdk_decl(ret, method, params, cv)
+
+    skip: set[int] = set()
+    overrides: dict[int, str] = {}
+    matched_tails: set[str] = set()
+
+    for row in classes["IOUserClient"]["rows"]:
+        idx = row["i"]
+        name = row["name"]
+        tail = name.split("::", 1)[1] if "::" in name else name
+        if tail.startswith("~") or tail == "getMetaClass() const":
+            skip.add(idx)
+        if tail in expected:
+            overrides[idx] = expected[tail]
+            matched_tails.add(tail)
+
+    missing = sorted(set(expected) - matched_tails)
+    if missing:
+        raise RuntimeError(f"missing SDK virtuals in IOUserClient: {', '.join(missing)}")
+    return skip, overrides
+
+
+def _check_params(arg_str: str) -> tuple[bool, set[str], set[str], str]:
+    """Validate ABI safety of parameter types and return (ok, fwd_classes, fwd_enums, reason)."""
+    fwd_classes: set[str] = set()
+    fwd_enums: set[str] = set()
+    for param in split_args(arg_str):
+        if not param or param == "void":
+            continue
+        if param == "...":
+            return (False, set(), set(), "variadic parameter")
+        if not _PARAM_RE.match(param):
+            return (False, set(), set(), f"unsupported parameter syntax: {param}")
+        user_types = [tok for tok in _IDENT_RE.findall(param) if tok not in _BUILTIN_WORDS]
+        if not user_types:
+            continue
+        by_value = "*" not in param and "&" not in param
+        if by_value:
+            for typ in user_types:
+                if len(typ) >= 2 and typ[0] == "e" and "A" <= typ[1] <= "Z":
+                    fwd_enums.add(typ)
                 else:
-                    decls.append('    virtual void _vslot%d() override%s;   // slot %d (implemented here, pure above)' % (i, asm, i))
-                js[i] = e
-                dm[i] = e
-                continue
-            want_real = r['pure'] or parent_pure or (i in para[c])
-            sig = D.slot_signature(m, c, i) if want_real else None
-            ok, ids, enums, _ = usable(sig, emit)
-            if want_real and ok:
-                key = (sig['name'], sig['args'], sig['cv'] or '')
-                if key in chain_sigs:
-                    ok = False
-                    rep['downgraded'].append('%s slot %d duplicate signature %s(%s)' % (c, i, sig['name'], sig['args']))
-            elif want_real and not ok:
-                rep['downgraded'].append('%s slot %d: no usable signature (%s)' % (c, i, sig['name'] + '(' + sig['args'] + ')' if sig else 'no descendant'))
-            if ok:
-                chain_sigs.add(key)
-                ids_needed |= ids
-                enums_needed |= enums
-                macro = 'GARNET_R_%s_%d' % (san(c), i)
-                decls.append('    virtual %s %s(%s)%s%s%s;   // slot %d  [%s]' % (
-                    macro, sig['name'], sig['args'], sig['cv'] or '', asm_u, pure_txt, i, sig['source']))
-                js[i] = dict(kind='real', name=sig['name'], args=sig['args'], cv=sig['cv'] or '', pure=r['pure'], new=is_new, owner=c, label=lab)
-                rep['real'] += 1
-            else:
-                decls.append('    virtual void _vslot%d()%s%s;   // slot %d' % (i, asm_u, pure_txt, i))
-                js[i] = dict(kind='placeholder', name='_vslot%d' % i, args='', cv='', pure=r['pure'], new=is_new, owner=c, label=lab)
-                rep['placeholder'] += 1
-            dm[i] = js[i]
-            if is_new:
-                k_new += 1
-        declared_sigs[c] = chain_sigs
-        declmap[c] = dm
-        slots_json[c] = dict(super=p, size=v['size'], nslots=v['nslots'], parent_nslots=pn, parent_size=psz, slots=js)
-        pad = v['size'] - psz
-        assert pad >= 0 and pad % 8 == 0, (c, pad)
-        b = []
-        b.append('// ---- %s : %s   size 0x%x   %d slots (%d new, parent %d)   [%s]' % (c, p, v['size'], v['nslots'], k_new, pn, v['image']))
-        b.append('#define GARNET_%s_SIZE 0x%xu' % (san(c), v['size']))
-        b.append('#define GARNET_%s_NSLOTS %d' % (san(c), v['nslots']))
-        b.append('class %s : public %s {' % (c, p))
-        b.append('    OSDeclareAbstractStructors(%s)' % c)
-        b.append('public:')
-        b.extend(decls)
-        if pad:
-            b.append('private:')
-            b.append('    alignas(8) uint8_t _garnet_pad_%s[0x%x];' % (san(c), pad))
-        b.append('};')
-        b.append('static_assert(sizeof(%s) == GARNET_%s_SIZE, "instance size of %s differs from the KC");' % (c, san(c), c))
-        b.append('static_assert(GARNET_%s_NSLOTS == GARNET_%s_NSLOTS + %d, "slot arithmetic for %s");' % (san(c), san(p), k_new, c))
-        b.append('')
-        body.append('\n'.join(b))
+                    return (False, set(), set(), f"by-value user type: {typ}")
+        else:
+            fwd_classes.update(user_types)
+    return (True, fwd_classes, fwd_enums, "")
 
-    # ---- forwarders: slots whose implementation the family does NOT export. A leaf subclass cannot reference them, so it overrides
-    # them with a naked tail-jump into the parent's own vtable slot (read at run time from the exported __ZTV<Parent>): same behaviour
-    # as inheriting, no unresolved symbol. GARNET_FWD_DECLS_<P> goes in the leaf class body; GARNET_FWD_DEFS_<P>(Leaf) at file scope.
-    fwdlist = {}
-    fwd_macros = []
-    for c in order:
-        v = C[c]
-        sdk = next(b for b in v['chain'] if b in SDK_BASES)
-        items = []
-        for r in v['rows']:
-            i = r['i']
-            if r['pure'] or i in SDK_SKIP or X.exported_name(r['mangled']):
+
+def _topo_order(classes: dict) -> tuple[set[str], list[str]]:
+    emit = {
+        cls
+        for cls, info in classes.items()
+        if info["size"]
+        and info["super"]
+        and (info["image"] == "IOAcceleratorFamily2" or cls == "IOAccelerator")
+    }
+    order: list[str] = []
+    seen: set[str] = set()
+
+    def visit(cls: str) -> None:
+        if cls in seen:
+            return
+        seen.add(cls)
+        sup = classes[cls]["super"]
+        if sup in emit:
+            visit(sup)
+        order.append(cls)
+
+    for cls in sorted(emit):
+        visit(cls)
+
+    for cls in order:
+        sup = classes[cls]["super"]
+        if sup not in emit and sup not in SDK_BASES:
+            raise RuntimeError(f"unsupported superclass {sup!r} for emitted class {cls!r}")
+    return emit, order
+
+
+def _paravirt_override_slots(model: dict, order: list[str]) -> dict[str, set[int]]:
+    classes = model["classes"]
+    result: dict[str, set[int]] = {}
+    for cls in order:
+        crows = classes[cls]["rows"]
+        overridden: set[int] = set()
+        for desc in dump_vtables.descendants(model, cls):
+            if classes[desc]["image"] != "AppleParavirtGPU":
                 continue
-            if i < C[sdk]['nslots']:
-                if i not in SDK_OVR:
-                    rep.setdefault('sdk_unhandled', []).append('%s slot %d NOT EXPORTED (%s)' % (c, i, r['name']))
+            drows = classes[desc]["rows"]
+            limit = min(len(crows), len(drows))
+            for i in range(limit):
+                if (drows[i]["va"], drows[i]["lvl"]) != (crows[i]["va"], crows[i]["lvl"]):
+                    overridden.add(i)
+        result[cls] = overridden
+    return result
+
+
+def _slot_label(cls: str, idx: int, row: dict) -> str:
+    exported = exports.exported_name(row["mangled"])
+    if exported is not None:
+        return exported
+    return f"__garnet_nonexported_{san(cls)}_{idx}"
+
+
+def _format_forward_def(cls: str, idx: int, decl_text: str) -> str:
+    head, tail = decl_text.split("(", 1)
+    match = _DECL_HEAD_RE.match(head)
+    if not match:
+        raise RuntimeError(f"cannot parse forwarder declaration: {decl_text!r}")
+    ret_prefix, method_name = match.group(1), match.group(2)
+    vt_sym = f"__ZTV{len(cls)}{cls}"
+    byte_off = 16 + 8 * idx
+    asm_body = (
+        f"movq {vt_sym}@GOTPCREL(%rip), %rax\\n\\t"
+        f"movq {byte_off}(%rax), %rax\\n\\t"
+        f"jmpq *%rax"
+    )
+    return (
+        f'__attribute__((naked)) {ret_prefix}Leaf::{method_name}({tail} '
+        f'{{ __asm__("{asm_body}"); }}'
+    )
+
+
+def generate(out_dir: str) -> None:
+    model_path = os.path.join(out_dir, "model.json")
+    with open(model_path, "r", encoding="utf-8") as fh:
+        model = json.load(fh)
+    classes = model["classes"]
+
+    emit, order = _topo_order(classes)
+    sdk_skip, sdk_overrides = _resolve_sdk_tables(classes)
+    pv_over = _paravirt_override_slots(model, order)
+
+    class_vis: dict[str, dict[int, dict]] = {}
+    class_sigs: dict[str, set[tuple[str, str, str]]] = {}
+    class_decls: dict[str, list[str]] = {}
+    class_new_counts: dict[str, int] = {}
+    slots_classes: dict[str, dict] = {}
+    all_fwd_classes: set[str] = set()
+    all_fwd_enums: set[str] = set()
+    downgraded: list[str] = []
+    unhandled_sdk: list[str] = []
+
+    for cls in order:
+        info = classes[cls]
+        parent = info["super"]
+        pinfo = classes[parent]
+        pn = pinfo["nslots"]
+        psz = pinfo["size"]
+        prows = pinfo["rows"]
+
+        sdk_base = next(anc for anc in info["chain"] if anc in SDK_BASES)
+        nsdk = classes[sdk_base]["nslots"]
+
+        vis = dict(class_vis.get(parent, {}))
+        sigs = set(class_sigs.get(parent, set()))
+        my_slots: dict[int, dict] = {}
+        decls: list[str] = []
+        new_count = 0
+
+        for row in info["rows"]:
+            idx = row["i"]
+            is_new = idx >= pn
+            parent_pure = (not is_new) and prows[idx]["pure"]
+            concrete_over_pure = parent_pure and (not row["pure"])
+            changed_target = (not is_new) and (
+                (row["va"], row["lvl"]) != (prows[idx]["va"], prows[idx]["lvl"])
+            )
+
+            if idx < nsdk and changed_target and idx not in sdk_skip:
+                if idx not in sdk_overrides:
+                    unhandled_sdk.append(f"{cls}[{idx}] {row['name']}")
                     continue
-                txt = SDK_OVR[i]
+                label = _slot_label(cls, idx, row)
+                sdk_decl = sdk_overrides[idx]
+                decls.append(f'    virtual {sdk_decl} override __asm__("{label}");')
+                entry = {
+                    "kind": "sdk",
+                    "name": sdk_decl,
+                    "args": "",
+                    "cv": "",
+                    "pure": False,
+                    "new": False,
+                    "owner": cls,
+                    "label": label,
+                }
+                my_slots[idx] = entry
+                vis[idx] = entry
+            elif is_new or (row["pure"] and idx not in vis):
+                want_real = row["pure"] or parent_pure or (idx in pv_over[cls])
+                chosen_sig: dict | None = None
+                if want_real:
+                    cand = dump_vtables.slot_signature(model, cls, idx)
+                    if cand is None:
+                        downgraded.append(f"{cls}\t{idx}\tno concrete signature")
+                    else:
+                        ok, f_cls, f_enum, reason = _check_params(cand["args"])
+                        if not ok:
+                            downgraded.append(
+                                f"{cls}\t{idx}\t{cand['name']}({cand['args']}){cand['cv']}\t{reason}"
+                            )
+                        else:
+                            sig_key = (cand["name"], cand["args"], cand["cv"])
+                            if sig_key in sigs:
+                                downgraded.append(
+                                    f"{cls}\t{idx}\t{cand['name']}({cand['args']}){cand['cv']}\toverload collision"
+                                )
+                            else:
+                                chosen_sig = cand
+                                sigs.add(sig_key)
+                                all_fwd_classes.update(f_cls)
+                                all_fwd_enums.update(f_enum)
+
+                label = _slot_label(cls, idx, row)
+                asm_part = "" if row["pure"] else f' __asm__("{label}")'
+                pure_part = " = 0" if row["pure"] else ""
+
+                if chosen_sig is not None:
+                    ret_macro = f"GARNET_R_{san(cls)}_{idx}"
+                    decls.append(
+                        f"    virtual {ret_macro} {chosen_sig['name']}"
+                        f"({chosen_sig['args']}){chosen_sig['cv']}{asm_part}{pure_part};"
+                    )
+                    entry = {
+                        "kind": "real",
+                        "name": chosen_sig["name"],
+                        "args": chosen_sig["args"],
+                        "cv": chosen_sig["cv"],
+                        "pure": bool(row["pure"]),
+                        "new": is_new,
+                        "owner": cls,
+                        "label": label,
+                    }
+                else:
+                    placeholder = f"_vslot{idx}"
+                    decls.append(f"    virtual void {placeholder}(){asm_part}{pure_part};")
+                    entry = {
+                        "kind": "placeholder",
+                        "name": placeholder,
+                        "args": "",
+                        "cv": "",
+                        "pure": bool(row["pure"]),
+                        "new": is_new,
+                        "owner": cls,
+                        "label": label,
+                    }
+
+                my_slots[idx] = entry
+                vis[idx] = entry
+                if is_new:
+                    new_count += 1
+            elif concrete_over_pure and idx in vis:
+                label = _slot_label(cls, idx, row)
+                entry = dict(vis[idx])
+                entry["pure"] = False
+                entry["new"] = False
+                entry["label"] = label
+                if entry["kind"] == "real":
+                    ret_macro = f"GARNET_R_{san(entry['owner'])}_{idx}"
+                    decls.append(
+                        f"    virtual {ret_macro} {entry['name']}"
+                        f'({entry["args"]}){entry["cv"]} override __asm__("{label}");'
+                    )
+                else:
+                    decls.append(
+                        f'    virtual void _vslot{idx}() override __asm__("{label}");'
+                    )
+                my_slots[idx] = entry
+                vis[idx] = entry
+            elif (not is_new) and (not concrete_over_pure):
+                if changed_target and idx >= nsdk and (not row["pure"]) and idx in vis:
+                    label = _slot_label(cls, idx, row)
+                    entry = dict(vis[idx])
+                    entry["pure"] = False
+                    entry["new"] = False
+                    entry["label"] = label
+                    if entry["kind"] == "real":
+                        ret_macro = f"GARNET_R_{san(entry['owner'])}_{idx}"
+                        decls.append(
+                            f"    virtual {ret_macro} {entry['name']}"
+                            f'({entry["args"]}){entry["cv"]} override __asm__("{label}");'
+                        )
+                    else:
+                        decls.append(
+                            f'    virtual void _vslot{idx}() override __asm__("{label}");'
+                        )
+                    my_slots[idx] = entry
+                    vis[idx] = entry
+
+        class_vis[cls] = vis
+        class_sigs[cls] = sigs
+        class_decls[cls] = decls
+        class_new_counts[cls] = new_count
+        slots_classes[cls] = {
+            "nslots": info["nslots"],
+            "parent_nslots": pn,
+            "parent_size": psz,
+            "size": info["size"],
+            "super": parent,
+            "slots": my_slots,
+        }
+
+    # Build forwarder declarations and naked tail-jump macros.
+    forwarded: dict[str, list[int]] = {}
+    fwd_macro_lines: list[str] = []
+    for cls in order:
+        info = classes[cls]
+        sdk_base = next(anc for anc in info["chain"] if anc in SDK_BASES)
+        nsdk = classes[sdk_base]["nslots"]
+        vis = class_vis[cls]
+
+        items: list[tuple[int, str]] = []
+        for row in info["rows"]:
+            idx = row["i"]
+            if row["pure"] or idx in sdk_skip:
+                continue
+            if exports.exported_name(row["mangled"]) is not None:
+                continue
+            if idx < nsdk:
+                if idx not in sdk_overrides:
+                    unhandled_sdk.append(f"fwd:{cls}[{idx}] {row['name']}")
+                    continue
+                decl_text = sdk_overrides[idx]
             else:
-                e = declmap[c].get(i)
-                if e is None:
+                entry = vis.get(idx)
+                if entry is None:
                     continue
-                ret = ('GARNET_R_%s_%d' % (san(e['owner']), i)) if e['kind'] == 'real' else 'void'
-                txt = '%s %s(%s)%s' % (ret, e['name'], e['args'], e['cv'])
-            items.append((i, txt))
+                if entry["kind"] == "real":
+                    ret_macro = f"GARNET_R_{san(entry['owner'])}_{idx}"
+                    decl_text = f"{ret_macro} {entry['name']}({entry['args']}){entry['cv']}"
+                else:
+                    decl_text = f"void _vslot{idx}()"
+            items.append((idx, decl_text))
+
         if not items:
             continue
-        fwdlist[c] = [i for i, _ in items]
-        vt = '__ZTV%d%s' % (len(c), c)
-        L = ['#define GARNET_FWD_DECLS_%s \\' % san(c)]
-        for k, (i, txt) in enumerate(items):
-            L.append('    virtual %s override; /* slot %d: family symbol not exported -> forwarded */ \\' % (txt, i))
-        L[-1] = L[-1].rstrip(' \\')
-        fwd_macros.append('\n'.join(L))
-        L = ['#define GARNET_FWD_DEFS_%s(Leaf) \\' % san(c)]
-        for k, (i, txt) in enumerate(items):
-            head, rest = txt.split('(', 1)
-            name = re.search(r'(\w+)\s*$', head).group(1)
-            ret = head[:head.rfind(name)]
-            L.append('    __attribute__((naked)) %sLeaf::%s(%s { __asm__("movq %s@GOTPCREL(%%rip), %%rax\\n\\tmovq %d(%%rax), %%rax\\n\\tjmpq *%%rax"); } \\' % (ret, name, rest, vt, 16 + 8 * i))
-        L[-1] = L[-1].rstrip(' \\')
-        fwd_macros.append('\n'.join(L))
-    json.dump(fwdlist, open(os.path.join(OUT, 'forwarded.json'), 'w'), indent=1, sort_keys=True)
-    if rep.get('sdk_unhandled'):
-        print('SDK-range overrides without a SDK_OVR entry (classes using them are not supported by the leaf build):')
-        for x in sorted(set(rep['sdk_unhandled'])):
-            print('   ' + x)
+        forwarded[cls] = [idx for idx, _ in items]
+        csan = san(cls)
 
-    # parents from the SDK have their size/slot constants defined from the KC too
-    pre = []
-    for sdk in sorted(SDK_BASES) + sorted(EXTRA_SDK):
-        pre.append('#define GARNET_%s_SIZE 0x%xu\n#define GARNET_%s_NSLOTS %d' % (san(sdk), C[sdk]['size'], san(sdk), C[sdk]['nslots']))
-        pre.append('static_assert(sizeof(%s) == GARNET_%s_SIZE, "SDK %s size differs from the running kernel");' % (sdk, san(sdk), sdk))
+        decl_macro = [f"#define GARNET_FWD_DECLS_{csan} \\"]
+        for pos, (_, decl_text) in enumerate(items):
+            cont = " \\" if pos + 1 < len(items) else ""
+            decl_macro.append(f"    virtual {decl_text} override;{cont}")
+        fwd_macro_lines.extend(decl_macro)
+        fwd_macro_lines.append("")
 
-    fam_classes = set(order)
-    fwd = sorted(t for t in ids_needed if t not in fam_classes and t not in enums_needed and t not in SDK_BASES)
-    hdr = []
-    hdr.append('// GENERATED by gen_header.py from model.json (decoded from the local kernel collection). DO NOT EDIT. Apple-derived: do not redistribute.')
-    hdr.append('// Reconstructs the virtual-method ORDER (vtable layout) and instance sizes of IOAcceleratorFamily2 (macOS Tahoe, x86_64)')
-    hdr.append('// for -fapple-kext subclasses without Apple headers. Vtable slot N of a class sits at vtable + 16 + 8*N.')
-    hdr.append('// Real names/signatures: from AppleParavirtGPU overrides (SUSPECTED for slot identity, CONFIRMED for slot index).')
-    hdr.append('// Return types are UNKNOWN (mangling omits them): GARNET_R_<Class>_<slot> defaults to uint64_t; define it before including to change.')
-    hdr.append('#ifndef GARNET_IOACCELFAMILY2_DECL_H\n#define GARNET_IOACCELFAMILY2_DECL_H')
-    hdr.append('#include <stdint.h>\n#include <IOKit/IOService.h>\n#include <IOKit/IOUserClient.h>\n#include <libkern/c++/OSObject.h>\n#include <IOKit/graphics/IOFramebuffer.h>')
-    hdr.append('#pragma clang diagnostic push\n#pragma clang diagnostic ignored "-Wmismatched-tags"\n#pragma clang diagnostic ignored "-Woverloaded-virtual"')
-    hdr.append('')
-    hdr.extend(pre)
-    hdr.append('')
-    hdr.append('// forward declarations of argument types')
-    for t in sorted(enums_needed):
-        hdr.append('enum %s : unsigned int;' % t)
-    for t in fwd:
-        hdr.append('class %s;' % t)
-    for c in order:
-        hdr.append('class %s;' % c)
-    hdr.append('')
-    # return-type macros (defaults)
-    macros = []
-    for c in order:
-        for i, e in slots_json[c]['slots'].items():
-            if e['kind'] == 'real':
-                macros.append('GARNET_R_%s_%d' % (san(c), i))
-    hdr.append('// return type per real-signature slot (UNKNOWN; default uint64_t)')
-    for mname in macros:
-        hdr.append('#ifndef %s\n#define %s uint64_t\n#endif' % (mname, mname))
-    hdr.append('')
-    hdr.extend(body)
-    hdr.append('// ---- forwarders for slots the family does not export (see gen_header.py)')
-    hdr.extend(fwd_macros)
-    hdr.append('')
-    hdr.append('#pragma clang diagnostic pop\n#endif')
-    text = '\n'.join(hdr)
-    open(os.path.join(OUT, 'IOAccelFamily2_decl.h'), 'w').write(text + '\n')
-    json.dump(dict(order=order, classes=slots_json), open(os.path.join(OUT, 'slots.json'), 'w'), indent=0, sort_keys=True)
-    print('classes emitted: %d, real-signature slots: %d, placeholders: %d, downgraded: %d' % (len(order), rep['real'], rep['placeholder'], len(rep['downgraded'])))
-    with open(os.path.join(OUT, 'downgraded.txt'), 'w') as f:
-        f.write('\n'.join(rep['downgraded']) + '\n')
+        def_macro = [f"#define GARNET_FWD_DEFS_{csan}(Leaf) \\"]
+        for pos, (idx, decl_text) in enumerate(items):
+            cont = " \\" if pos + 1 < len(items) else ""
+            def_macro.append(f"    {_format_forward_def(cls, idx, decl_text)}{cont}")
+        fwd_macro_lines.extend(def_macro)
+        fwd_macro_lines.append("")
+
+    # Assemble IOAccelFamily2_decl.h.
+    hdr: list[str] = [
+        "/* Auto-generated IOAcceleratorFamily2 layout declarations. Local build artifact. */",
+        "#ifndef GARNET_IOACCELFAMILY2_DECL_H",
+        "#define GARNET_IOACCELFAMILY2_DECL_H",
+        "",
+        "#include <stdint.h>",
+        "#include <IOKit/IOService.h>",
+        "#include <IOKit/IOUserClient.h>",
+        "#include <libkern/c++/OSObject.h>",
+        "#include <IOKit/graphics/IOFramebuffer.h>",
+        "",
+        "#pragma clang diagnostic push",
+        '#pragma clang diagnostic ignored "-Wmismatched-tags"',
+        '#pragma clang diagnostic ignored "-Woverloaded-virtual"',
+        "",
+    ]
+
+    for sdk_cls in [*sorted(SDK_BASES), *sorted(EXTRA_SDK)]:
+        sinfo = classes[sdk_cls]
+        sc = san(sdk_cls)
+        hdr.append(f"#define GARNET_{sc}_SIZE 0x{sinfo['size']:x}u")
+        hdr.append(f"#define GARNET_{sc}_NSLOTS {sinfo['nslots']}")
+        hdr.append(
+            f'static_assert(sizeof({sdk_cls}) == GARNET_{sc}_SIZE, "{sdk_cls} size mismatch");'
+        )
+    hdr.append("")
+
+    for enum_name in sorted(all_fwd_enums):
+        hdr.append(f"enum {enum_name} : unsigned int;")
+    ext_classes = sorted(
+        typ
+        for typ in all_fwd_classes
+        if typ not in emit and typ not in all_fwd_enums and typ not in SDK_BASES
+    )
+    for ext_name in ext_classes:
+        hdr.append(f"class {ext_name};")
+    for cls in order:
+        hdr.append(f"class {cls};")
+    hdr.append("")
+
+    for cls in order:
+        csan = san(cls)
+        for idx, entry in sorted(slots_classes[cls]["slots"].items()):
+            if entry["kind"] == "real":
+                macro = f"GARNET_R_{csan}_{idx}"
+                hdr.append(f"#ifndef {macro}")
+                hdr.append(f"#define {macro} uint64_t")
+                hdr.append("#endif")
+    hdr.append("")
+
+    for cls in order:
+        info = classes[cls]
+        parent = info["super"]
+        sz = info["size"]
+        psz = classes[parent]["size"]
+        pad = sz - psz
+        if pad < 0 or (pad % 8) != 0:
+            raise RuntimeError(
+                f"invalid padding delta {pad} for {cls} (size={sz}, parent {parent}={psz})"
+            )
+        csan = san(cls)
+        psan = san(parent)
+        hdr.append(f"#define GARNET_{csan}_SIZE 0x{sz:x}u")
+        hdr.append(f"#define GARNET_{csan}_NSLOTS {info['nslots']}")
+        hdr.append(f"class {cls} : public {parent} {{")
+        hdr.append(f"    OSDeclareAbstractStructors({cls})")
+        hdr.append("public:")
+        hdr.extend(class_decls[cls])
+        if pad > 0:
+            hdr.append("private:")
+            hdr.append(f"    alignas(8) uint8_t _garnet_pad_{csan}[0x{pad:x}];")
+        hdr.append("};")
+        hdr.append(
+            f'static_assert(sizeof({cls}) == GARNET_{csan}_SIZE, "{cls} instance size mismatch");'
+        )
+        hdr.append(
+            f"static_assert(GARNET_{csan}_NSLOTS == GARNET_{psan}_NSLOTS + "
+            f'{class_new_counts[cls]}, "{cls} slot count mismatch");'
+        )
+        hdr.append("")
+
+    hdr.extend(fwd_macro_lines)
+    hdr.append("#pragma clang diagnostic pop")
+    hdr.append("#endif")
+
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "downgraded.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(downgraded) + ("\n" if downgraded else ""))
+
+    with open(os.path.join(out_dir, "forwarded.json"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(forwarded, indent=1, sort_keys=True))
+
+    with open(os.path.join(out_dir, "slots.json"), "w", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"order": order, "classes": slots_classes}, indent=0, sort_keys=True)
+        )
+
+    with open(os.path.join(out_dir, "IOAccelFamily2_decl.h"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(hdr) + "\n")
+
+    if unhandled_sdk:
+        for item in unhandled_sdk:
+            print(f"warning: unhandled SDK slot: {item}", file=sys.stderr)
 
 
-if __name__ == '__main__':
+def main() -> None:
+    generate(kcmod.OUT)
+
+
+if __name__ == "__main__":
     main()
