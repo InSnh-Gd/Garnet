@@ -2354,7 +2354,7 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
         // only drain local dirty state to keep rdna4_managed_any_dirty balanced.
         os_unfair_lock_lock(&_managedLock);
         const BOOL hadDirty = (_managedRanges.count > 0u || _managedNeedsZero);
-        _managedRanges.count = 0u;
+        garnet_managed_dirty_destroy(&_managedRanges);
         _managedNeedsZero = NO;
         atomic_store_explicit(&_managedDirty, 0u, memory_order_release);
         if (hadDirty) atomic_fetch_sub_explicit(&rdna4_managed_any_dirty, 1u, memory_order_acq_rel);
@@ -2479,6 +2479,32 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
         atomic_fetch_sub_explicit(&rdna4_managed_any_dirty, 1u, memory_order_acq_rel);
     }
     os_unfair_lock_unlock(&_managedLock);
+    if (outNeedsZero) *outNeedsZero = hadNeedsZero;
+    if (wasDirty) rdna4_managed_dirty_table_remove(self);
+    return n;
+}
+- (uint32_t)rdna4DrainManagedDirtyInline:(garnet_managed_range_t *)inlineRanges
+                                     max:(uint32_t)inlineMax
+                               outRanges:(garnet_managed_range_t **)outRanges
+                            outHeapOwned:(BOOL *)outHeapOwned
+                               needsZero:(BOOL *)outNeedsZero {
+    if (outRanges) *outRanges = NULL;
+    if (outHeapOwned) *outHeapOwned = NO;
+    if (outNeedsZero) *outNeedsZero = NO;
+    if (!_managedDual || !atomic_load_explicit(&_managedDirty, memory_order_acquire)) return 0u;
+    os_unfair_lock_lock(&_managedLock);
+    const BOOL hadNeedsZero = _managedNeedsZero;
+    int heapOwned = 0;
+    const uint32_t n = garnet_managed_dirty_drain_exact(&_managedRanges, inlineRanges, inlineMax,
+                                                        outRanges, &heapOwned);
+    _managedNeedsZero = NO;
+    const BOOL wasDirty = (n > 0u || hadNeedsZero);
+    if (wasDirty) {
+        atomic_store_explicit(&_managedDirty, 0u, memory_order_release);
+        atomic_fetch_sub_explicit(&rdna4_managed_any_dirty, 1u, memory_order_acq_rel);
+    }
+    os_unfair_lock_unlock(&_managedLock);
+    if (outHeapOwned) *outHeapOwned = heapOwned != 0;
     if (outNeedsZero) *outNeedsZero = hadNeedsZero;
     if (wasDirty) rdna4_managed_dirty_table_remove(self);
     return n;

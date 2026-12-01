@@ -622,6 +622,7 @@ typedef struct {
     garnet_bar_policy_t barPolicy;
     VkQueue computeQ; uint32_t computeQfi; uint32_t sharedQfis[2]; pthread_mutex_t computeQlock; BOOL asyncComputeOn;
     PFN_vkWaitSemaphores waitSemaphores;
+    VkSemaphore managedSem; uint64_t managedSeq; _Atomic uint64_t managedSeqPublished; _Atomic uint32_t managedPrepActive;
     // GPL fast-link + Vulkan 1.3 / EDS3 dynamic states (zero Mesa changes).
     BOOL gplExt, eds3PolyMode, eds3DepthClamp;
     BOOL vertexDivisorExt, vertexZeroDivisor;
@@ -771,6 +772,7 @@ typedef struct {
 - (VkBuffer)rdna4ShadowVkBuffer;
 - (VkDeviceSize)rdna4ShadowVkOffset;
 - (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges needsZero:(BOOL *)outNeedsZero;
+- (uint32_t)rdna4DrainManagedDirtyInline:(garnet_managed_range_t *)inlineRanges max:(uint32_t)inlineMax outRanges:(garnet_managed_range_t **)outRanges outHeapOwned:(BOOL *)outHeapOwned needsZero:(BOOL *)outNeedsZero;
 - (BOOL)isAliasable;
 @end
 

@@ -2666,13 +2666,27 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             vkCreateSemaphore && vkDestroySemaphore && vkResetCommandPool;
         if (!RDNA4R.waitSemaphores && vkGetDeviceProcAddr)
             RDNA4R.waitSemaphores = (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(RDNA4R.dev, "vkWaitSemaphoresKHR");
+        RDNA4R.managedSem = VK_NULL_HANDLE;
+        RDNA4R.managedSeq = 0ull;
+        atomic_store_explicit(&RDNA4R.managedSeqPublished, 0ull, memory_order_relaxed);
+        atomic_store_explicit(&RDNA4R.managedPrepActive, 0u, memory_order_relaxed);
         if (wantAsyncCompute && vkCreateSemaphore && vkDestroySemaphore) {
             vkGetDeviceQueue(RDNA4R.dev, cqfi, 0, &RDNA4R.computeQ);
             if (RDNA4R.computeQ != VK_NULL_HANDLE) {
-                RDNA4R.computeQfi = cqfi;
-                RDNA4R.sharedQfis[0] = qfi;
-                RDNA4R.sharedQfis[1] = cqfi;
-                RDNA4R.asyncComputeOn = YES;
+                VkSemaphoreTypeCreateInfo mstci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                    .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
+                VkSemaphoreCreateInfo msci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &mstci };
+                if (vkCreateSemaphore(RDNA4R.dev, &msci, NULL, &RDNA4R.managedSem) == VK_SUCCESS &&
+                    RDNA4R.managedSem != VK_NULL_HANDLE) {
+                    RDNA4R.computeQfi = cqfi;
+                    RDNA4R.sharedQfis[0] = qfi;
+                    RDNA4R.sharedQfis[1] = cqfi;
+                    RDNA4R.asyncComputeOn = YES;
+                } else {
+                    RDNA4R.managedSem = VK_NULL_HANDLE;
+                    RDNA4R.computeQ = VK_NULL_HANDLE;
+                    RDNA4LOG_WARN("radv: managed timeline semaphore create failed; async compute disabled");
+                }
             }
         }
         RDNA4LOG("radv: async compute queue %s (dedicatedQF=%d cqfi=%u timeline=%d ws=%d kill=%d)",

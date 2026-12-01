@@ -23,10 +23,11 @@
  * barrier so encoder boundaries defer barriers until the actual consumer is known.
  */
 enum {
-    GARNET_SEG_DIRTY_NONE     = 0u,
-    GARNET_SEG_DIRTY_COMPUTE  = 1u << 0,
-    GARNET_SEG_DIRTY_TRANSFER = 1u << 1,
-    GARNET_SEG_DIRTY_FULL     = 1u << 2,
+    GARNET_SEG_DIRTY_NONE               = 0u,
+    GARNET_SEG_DIRTY_COMPUTE            = 1u << 0,
+    GARNET_SEG_DIRTY_TRANSFER           = 1u << 1,
+    GARNET_SEG_DIRTY_FULL               = 1u << 2,
+    GARNET_SEG_DIRTY_CONCURRENT_COMPUTE = 1u << 3,
 };
 
 enum {
@@ -66,14 +67,22 @@ static inline void garnet_seg_barrier_reset(garnet_seg_barrier_state_t *s) {
 static inline void garnet_seg_barrier_note_write(garnet_seg_barrier_state_t *s, uint8_t dirty_bits) {
     if (!dirty_bits) return;
     s->dirty_src |= dirty_bits;
-    s->stale_dst = GARNET_SEG_DST_ALL;
+    if (dirty_bits & (GARNET_SEG_DIRTY_COMPUTE | GARNET_SEG_DIRTY_TRANSFER | GARNET_SEG_DIRTY_FULL))
+        s->stale_dst = GARNET_SEG_DST_ALL;
+    else
+        s->stale_dst |= (GARNET_SEG_DST_TRANSFER | GARNET_SEG_DST_GRAPHICS);
 }
 
-static inline int garnet_seg_barrier_needs_flush(const garnet_seg_barrier_state_t *s,
-                                                 garnet_seg_consumer_t consumer) {
+static inline int garnet_seg_barrier_needs_flush_ex(const garnet_seg_barrier_state_t *s,
+                                                    garnet_seg_consumer_t consumer,
+                                                    int allow_concurrent_compute) {
     switch (consumer) {
-    case GARNET_SEG_CONSUME_COMPUTE:
-        return (s->dirty_src != 0u || (s->stale_dst & GARNET_SEG_DST_COMPUTE) != 0u) ? 1 : 0;
+    case GARNET_SEG_CONSUME_COMPUTE: {
+        const uint8_t eff = allow_concurrent_compute
+            ? (uint8_t)(s->dirty_src & ~GARNET_SEG_DIRTY_CONCURRENT_COMPUTE)
+            : s->dirty_src;
+        return (eff != 0u || (s->stale_dst & GARNET_SEG_DST_COMPUTE) != 0u) ? 1 : 0;
+    }
     case GARNET_SEG_CONSUME_TRANSFER:
         return (s->dirty_src != 0u || (s->stale_dst & GARNET_SEG_DST_TRANSFER) != 0u) ? 1 : 0;
     case GARNET_SEG_CONSUME_GRAPHICS:
@@ -84,11 +93,17 @@ static inline int garnet_seg_barrier_needs_flush(const garnet_seg_barrier_state_
     return 1;
 }
 
-static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
+static inline int garnet_seg_barrier_needs_flush(const garnet_seg_barrier_state_t *s,
+                                                 garnet_seg_consumer_t consumer) {
+    return garnet_seg_barrier_needs_flush_ex(s, consumer, 0);
+}
+
+static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume_ex(
     garnet_seg_barrier_state_t *s,
     garnet_seg_consumer_t consumer,
     int is_compute_queue,
-    int force_compute_src) {
+    int force_compute_src,
+    int allow_concurrent_compute) {
     garnet_seg_barrier_plan_t p = { 0, 0, 0, 0, 0 };
     uint8_t dirty = s->dirty_src;
     if (force_compute_src) dirty |= GARNET_SEG_DIRTY_COMPUTE;
@@ -101,7 +116,12 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
     case GARNET_SEG_CONSUME_SEGMENT_END: dst_bit = GARNET_SEG_DST_ALL;      break;
     }
 
-    if (dirty == 0u && (s->stale_dst & dst_bit) == 0u)
+    const uint8_t eff_dirty = (consumer == GARNET_SEG_CONSUME_COMPUTE &&
+                               allow_concurrent_compute && !force_compute_src)
+        ? (uint8_t)(dirty & ~GARNET_SEG_DIRTY_CONCURRENT_COMPUTE)
+        : dirty;
+
+    if (eff_dirty == 0u && (s->stale_dst & dst_bit) == 0u)
         return p;
 
     p.emit = 1;
@@ -115,7 +135,7 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
                 p.src_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             }
         } else {
-            if (dirty & GARNET_SEG_DIRTY_COMPUTE) {
+            if (dirty & (GARNET_SEG_DIRTY_COMPUTE | GARNET_SEG_DIRTY_CONCURRENT_COMPUTE)) {
                 p.src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
                 p.src_access |= VK_ACCESS_SHADER_WRITE_BIT;
             }
@@ -184,6 +204,54 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
     return p;
 }
 
+static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
+    garnet_seg_barrier_state_t *s,
+    garnet_seg_consumer_t consumer,
+    int is_compute_queue,
+    int force_compute_src) {
+    return garnet_seg_barrier_consume_ex(s, consumer, is_compute_queue, force_compute_src, 0);
+}
+
+// Unconditional WAR/WAW pre-transfer barrier for Managed dual-copy uploads and host readbacks.
+// Never skipped when segment barrierState is clean (e.g. start of CB2 while CB1 reads _vkbuf).
+static inline garnet_seg_barrier_plan_t garnet_managed_pre_transfer_barrier_plan(int is_compute_queue) {
+    garnet_seg_barrier_plan_t p = {
+        1, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+    };
+    if (is_compute_queue) {
+        p.src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT |
+                      VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        p.src_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    } else {
+        p.src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        p.src_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
+    return p;
+}
+
+static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_plan(int is_compute_queue) {
+    garnet_seg_barrier_plan_t p = {
+        1, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+        VK_ACCESS_TRANSFER_WRITE_BIT, 0
+    };
+    if (is_compute_queue) {
+        p.dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT |
+                      VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        p.dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    } else {
+        p.dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        p.dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
+    return p;
+}
+
 #ifndef GARNET_COMMANDS_BARRIER_PURE_ONLY
 
 @interface RDNA4CommandSegment : NSObject {
@@ -208,7 +276,7 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
     NSMutableArray *argumentPools;
     NSMutableArray *descriptorPools;
     NSArray *argumentSummaryAttempts;
-    BOOL ended, submitted, retirementUnknown, done, hasWork, pruned, terminal, isComputeQueue, barrierClean, gfxInflightCounted;
+    BOOL ended, submitted, retirementUnknown, done, hasWork, pruned, terminal, isComputeQueue, managedInitIsGfx, barrierClean, gfxInflightCounted;
     garnet_seg_barrier_state_t barrierState;
     uint64_t argumentSubmissionEpoch;
     NSUInteger hostWritebackCopies;
@@ -599,7 +667,9 @@ static inline void rdna4_ios_use(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL n
 - (void)rdna4NotePendingBarrier:(uint8_t)dirtyBits;
 - (void)rdna4NoteFullBarrier;
 - (BOOL)rdna4HasPendingBarrierForCompute;
+- (BOOL)rdna4HasPendingBarrierForComputeConcurrent:(BOOL)allowConcurrent;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute;
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent;
 - (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative;
 - (void)rdna4FlushPendingBarrierForGraphics;
 - (void)rdna4FlushPendingBarrierForAll;

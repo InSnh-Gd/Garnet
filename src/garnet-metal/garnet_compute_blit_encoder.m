@@ -299,6 +299,7 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     }
     RDNA4SamplerBinding *old = _st.smp[i];
     rdna4_stage_set_smp(&_st, i, binding);
+    if (old != binding) _compStateDirty = YES;
     if (binding) {
         if (!_samplerBindings) _samplerBindings = [NSMutableSet set];
         [_samplerBindings addObject:binding];
@@ -831,9 +832,10 @@ RDNA4_ENCODER_SHARED
             _pendingSerialBarrier = NO;
             vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
         } else {
+            const BOOL isConcurrent = (_dispatchType == GARNET_COMP_DISPATCH_CONCURRENT);
             const BOOL needSerial = garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0) != 0;
-            if (needSerial || [_cb rdna4HasPendingBarrierForCompute]) {
-                [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial];
+            if (needSerial || [_cb rdna4HasPendingBarrierForComputeConcurrent:isConcurrent]) {
+                [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial concurrent:isConcurrent];
                 _pendingSerialBarrier = NO;
             }
             vkCmdDispatch(cmd, exact ? g[0] / nom[0] : g[0], exact ? g[1] / nom[1] : g[1], exact ? g[2] / nom[2] : g[2]);
@@ -850,9 +852,10 @@ RDNA4_ENCODER_SHARED
             if (rdna4x_v4_pack_stage_push(sp, sinp, pushBuf, sizeof pushBuf,
                                           useStack ? stackArg : argPtr, sp->argument_table_size) == 0) {
                 if (useStack) memcpy(argPtr, stackArg, sp->argument_table_size);
+                const BOOL isConcurrent = (_dispatchType == GARNET_COMP_DISPATCH_CONCURRENT);
                 const BOOL needSerial = garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0) != 0;
-                if (needSerial || [_cb rdna4HasPendingBarrierForCompute]) {
-                    [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial];
+                if (needSerial || [_cb rdna4HasPendingBarrierForComputeConcurrent:isConcurrent]) {
+                    [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial concurrent:isConcurrent];
                     _pendingSerialBarrier = NO;
                 }
                 if ([_pso rdna4V4TraceCommand:cmd cb:_cb dev:dev stageState:&_st pushBuf:pushBuf extent:traceExtent]) {
@@ -861,7 +864,7 @@ RDNA4_ENCODER_SHARED
                     _boundPCValid = NO;
                     _hasDispatched = YES;
                     _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
-                    if (_pendingSerialBarrier) [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_COMPUTE];
+                    [_cb rdna4NotePendingBarrier:_pendingSerialBarrier ? GARNET_SEG_DIRTY_COMPUTE : GARNET_SEG_DIRTY_CONCURRENT_COMPUTE];
                     if ([_cb rdna4HasArgumentWrites]) [_cb rdna4ArgumentCheckpoint];
                     return;
                 }
@@ -877,9 +880,10 @@ RDNA4_ENCODER_SHARED
         }
         RDNA4Region reg[8];
         const int nr = rdna4_plan(threads, nom, reg);
+        const BOOL isConcurrent = (_dispatchType == GARNET_COMP_DISPATCH_CONCURRENT);
         const BOOL needSerial = garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0) != 0;
-        if (needSerial || [_cb rdna4HasPendingBarrierForCompute]) {
-            [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial];
+        if (needSerial || [_cb rdna4HasPendingBarrierForComputeConcurrent:isConcurrent]) {
+            [_cb rdna4FlushPendingBarrierForCompute:cmd forceCompute:needSerial concurrent:isConcurrent];
             _pendingSerialBarrier = NO;
         }
         for (int i = 0; i < nr; i++) {
@@ -911,7 +915,7 @@ RDNA4_ENCODER_SHARED
     _compStateDirty = NO;
     _hasDispatched = YES;
     _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
-    if (_pendingSerialBarrier) [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_COMPUTE];
+    [_cb rdna4NotePendingBarrier:_pendingSerialBarrier ? GARNET_SEG_DIRTY_COMPUTE : GARNET_SEG_DIRTY_CONCURRENT_COMPUTE];
     if ([_cb rdna4HasArgumentWrites]) [_cb rdna4ArgumentCheckpoint];
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self rdna4Dispatch:g tpt:t exactThreads:NO indirect:nil offset:0]; }

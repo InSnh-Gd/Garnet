@@ -1180,6 +1180,73 @@ static void suite_seg_barrier(void) {
           p.src_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) &&
           (p.src_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0);
 
+    // Concurrent compute dispatch tracking: zero barrier between independent concurrent dispatches,
+    // while mid-encoder checkpoints/transfers/barriers and subsequent encoders always synchronize.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_CONCURRENT_COMPUTE);
+    CHECK("seg_barrier concurrent compute skips flush for next concurrent dispatch",
+          garnet_seg_barrier_needs_flush_ex(&s, GARNET_SEG_CONSUME_COMPUTE, 1) == 0);
+    p = garnet_seg_barrier_consume_ex(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 0, 1);
+    CHECK("seg_barrier concurrent compute consume noop preserves dirty bit",
+          p.emit == 0 && (s.dirty_src & GARNET_SEG_DIRTY_CONCURRENT_COMPUTE) != 0u);
+    CHECK("seg_barrier concurrent compute triggers flush for transfer/graphics/segment_end/serial",
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_TRANSFER) == 1 &&
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_GRAPHICS) == 1 &&
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_SEGMENT_END) == 1 &&
+          garnet_seg_barrier_needs_flush_ex(&s, GARNET_SEG_CONSUME_COMPUTE, 0) == 1);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_SEGMENT_END, 0, 0);
+    CHECK("seg_barrier concurrent compute flushes on mid-encoder checkpoint/all",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          (p.dst_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 &&
+          (p.dst_access & VK_ACCESS_HOST_READ_BIT) != 0);
+    // Encoder-end promotion from concurrent compute to serial compute orders next concurrent encoder.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_CONCURRENT_COMPUTE);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_COMPUTE);
+    CHECK("seg_barrier encoder-end promotion flushes next concurrent encoder",
+          garnet_seg_barrier_needs_flush_ex(&s, GARNET_SEG_CONSUME_COMPUTE, 1) == 1);
+    p = garnet_seg_barrier_consume_ex(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 0, 1);
+    CHECK("seg_barrier encoder-end promoted barrier is compute->compute",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+    // Managed pre/post transfer barrier plans: always emit WAR/WAW protection on both GFX and compute queues.
+    p = garnet_managed_pre_transfer_barrier_plan(0);
+    CHECK("managed pre-transfer barrier gfx covers WAR/WAW",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+          p.src_access == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) &&
+          p.dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.dst_access == (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+    p = garnet_managed_post_transfer_barrier_plan(0);
+    CHECK("managed post-transfer barrier gfx publishes writes",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.src_access == VK_ACCESS_TRANSFER_WRITE_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+          p.dst_access == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT));
+    p = garnet_managed_pre_transfer_barrier_plan(1);
+    CHECK("managed pre-transfer barrier compute clamps to compute/transfer/indirect",
+          p.emit == 1 &&
+          (p.src_stage & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) == 0 &&
+          (p.src_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0 &&
+          (p.src_stage & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) ==
+              (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) &&
+          (p.src_access & (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)) ==
+              (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) &&
+          p.dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    p = garnet_managed_post_transfer_barrier_plan(1);
+    CHECK("managed post-transfer barrier compute clamps to compute/transfer/indirect",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          (p.dst_stage & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) == 0 &&
+          (p.dst_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0 &&
+          (p.dst_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0);
+
     // Intra-CB buffer-backed copy-path-b texture <-> buffer aliasing (RAW 410 scenarios).
     rdna4ia ia;
     rdna4ia_init(&ia);
@@ -1237,14 +1304,20 @@ static void suite_managed_dualcopy(void) {
           garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, -1) == 0 &&
           garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 2, 2) == 0);
 
-    // Commit preamble flush decision: post-encode didModifyRange: before commit flushes only for real GPU segments.
-    CHECK("managed commit flush skipped when clean or host-only or no gpu segment",
-          garnet_managed_commit_flush_needed(0u, 1, 0) == 0 &&
-          garnet_managed_commit_flush_needed(1u, 0, 0) == 0 &&
-          garnet_managed_commit_flush_needed(2u, 1, 1) == 0);
-    CHECK("managed commit flush fires when dirty and gpu segment present",
-          garnet_managed_commit_flush_needed(1u, 1, 0) == 1 &&
+    // Submit-time preamble & cross-queue timeline coordination policy.
+    CHECK("managed submit flush skipped when clean+idle or host-only or no gpu segment",
+          garnet_managed_submit_flush_needed(0u, 0u, 1, 0) == 0 &&
+          garnet_managed_submit_flush_needed(1u, 0u, 0, 0) == 0 &&
+          garnet_managed_submit_flush_needed(2u, 1u, 1, 1) == 0 &&
+          garnet_managed_commit_flush_needed(0u, 1, 0) == 0);
+    CHECK("managed submit flush fires when dirty or in-flight prep active",
+          garnet_managed_submit_flush_needed(1u, 0u, 1, 0) == 1 &&
+          garnet_managed_submit_flush_needed(0u, 1u, 1, 0) == 1 &&
           garnet_managed_commit_flush_needed(5u, 1, 0) == 1);
+    CHECK("managed compute queue always waits once GFX has published any upload seq",
+          garnet_managed_compute_wait_needed(0ULL) == 0 &&
+          garnet_managed_compute_wait_needed(1ULL) == 1 &&
+          garnet_managed_compute_wait_needed(4ULL) == 1);
 
     // Dirty-range coalescer: clamping, overflow, adjacent/overlap merge, 8-range cap, drain, full coverage.
     garnet_managed_dirty_t d;
@@ -1292,24 +1365,67 @@ static void suite_managed_dualcopy(void) {
           garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
           out[0].offset == 0ULL && out[0].length == 300ULL && d.count == 0u);
 
-    // 8 disjoint ranges stay distinct; 9th collapses to enclosing [min, max)
-    for (uint32_t i = 0; i < GARNET_MANAGED_MAX_RANGES; i++) {
-        const uint64_t off = (uint64_t)(GARNET_MANAGED_MAX_RANGES - 1u - i) * 100ULL + 10ULL;
-        const int first = garnet_managed_dirty_add(&d, 4096ULL, off, 20ULL);
-        CHECK("managed dirty 8 disjoint sorted insert", first == (i == 0u ? 1 : 0));
+    // 40 disjoint ranges (well past inline capacity) stay exact with ZERO unmodified gap synthesis.
+    const uint32_t many = 40u;
+    for (uint32_t i = 0u; i < many; i++) {
+        const uint64_t off = (uint64_t)(many - 1u - i) * 100ULL + 10ULL;
+        const int first = garnet_managed_dirty_add(&d, 65536ULL, off, 20ULL);
+        CHECK("managed dirty 40 disjoint sorted insert", first == (i == 0u ? 1 : 0));
     }
-    CHECK("managed dirty holds 8 sorted ranges",
-          d.count == GARNET_MANAGED_MAX_RANGES &&
-          d.ranges[0].offset == 10ULL && d.ranges[0].length == 20ULL &&
-          d.ranges[7].offset == 710ULL && d.ranges[7].length == 20ULL);
-    CHECK("managed dirty 9th disjoint collapses to enclosing span",
-          garnet_managed_dirty_add(&d, 4096ULL, 900ULL, 40ULL) == 0 &&
-          d.count == 1u && d.ranges[0].offset == 10ULL && d.ranges[0].length == 930ULL);
-    CHECK("managed dirty drain after overflow collapse",
-          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
-          out[0].offset == 10ULL && out[0].length == 930ULL && d.count == 0u);
+    const garnet_managed_range_t *cur = garnet_managed_dirty_data(&d);
+    CHECK("managed dirty spills cleanly to heap with zero gap synthesis",
+          d.count == many && d.heap_ranges != NULL && cur == d.heap_ranges &&
+          cur[0].offset == 10ULL && cur[0].length == 20ULL &&
+          cur[many - 1u].offset == 3910ULL && cur[many - 1u].length == 20ULL);
+    int allExact = 1;
+    for (uint32_t i = 0u; i < many; i++) {
+        if (cur[i].offset != (uint64_t)i * 100ULL + 10ULL || cur[i].length != 20ULL) allExact = 0;
+    }
+    CHECK("managed dirty all 40 spilled ranges exact and sorted", allExact == 1);
+    garnet_managed_range_t *drained = NULL;
+    int heapOwned = 0;
+    const uint32_t drainedN = garnet_managed_dirty_drain_exact(&d, out, GARNET_MANAGED_MAX_RANGES, &drained, &heapOwned);
+    CHECK("managed dirty exact drain transfers heap array cleanly",
+          drainedN == many && heapOwned == 1 && drained != NULL &&
+          d.count == 0u && d.heap_ranges == NULL && d.heap_cap == 0u &&
+          drained[0].offset == 10ULL && drained[many - 1u].offset == 3910ULL);
+    free(drained);
 
-    // Defensive small max_out drain
+    // Ring wrap + interior disjoint ranges never clobber untouched middle gaps.
+    CHECK("managed dirty ring wrap + interior ranges stay exact",
+          garnet_managed_dirty_add(&d, 65536ULL, 0ULL, 64ULL) == 1 &&
+          garnet_managed_dirty_add(&d, 65536ULL, 65472ULL, 64ULL) == 0);
+    for (uint32_t i = 1u; i <= 20u; i++) {
+        (void)garnet_managed_dirty_add(&d, 65536ULL, (uint64_t)i * 2048ULL, 32ULL);
+    }
+    drained = NULL; heapOwned = 0;
+    const uint32_t ringN = garnet_managed_dirty_drain_exact(&d, out, GARNET_MANAGED_MAX_RANGES, &drained, &heapOwned);
+    uint64_t totalBytes = 0ULL;
+    for (uint32_t i = 0u; i < ringN; i++) totalBytes += drained[i].length;
+    CHECK("managed dirty ring wrap uploads exact bytes only (zero middle gap)",
+          ringN == 22u && heapOwned == 1 && totalBytes == (64ULL + 64ULL + 20ULL * 32ULL) &&
+          drained[0].offset == 0ULL && drained[ringN - 1u].offset == 65472ULL);
+    free(drained);
+
+    // Inline drain stays zero-malloc and clean destroy frees spilled storage.
+    CHECK("managed dirty inline drain stays stack-backed",
+          garnet_managed_dirty_add(&d, 4096ULL, 100ULL, 10ULL) == 1 &&
+          garnet_managed_dirty_add(&d, 4096ULL, 500ULL, 25ULL) == 0);
+    drained = NULL; heapOwned = 0;
+    const uint32_t inlineN = garnet_managed_dirty_drain_exact(&d, out, GARNET_MANAGED_MAX_RANGES, &drained, &heapOwned);
+    CHECK("managed dirty inline drain zero heap alloc",
+          inlineN == 2u && heapOwned == 0 && drained == out &&
+          out[0].offset == 100ULL && out[0].length == 10ULL &&
+          out[1].offset == 500ULL && out[1].length == 25ULL && d.count == 0u);
+
+    // Explicit destroy frees spilled heap storage without leaking.
+    for (uint32_t i = 0u; i < 24u; i++)
+        (void)garnet_managed_dirty_add(&d, 65536ULL, (uint64_t)i * 256ULL, 16ULL);
+    CHECK("managed dirty destroy frees spilled array", d.count == 24u && d.heap_ranges != NULL);
+    garnet_managed_dirty_destroy(&d);
+    CHECK("managed dirty destroyed state is empty", d.count == 0u && d.heap_ranges == NULL && d.heap_cap == 0u);
+
+    // Defensive small max_out drain on fixed-buffer API
     CHECK("managed dirty two ranges small-out collapse",
           garnet_managed_dirty_add(&d, 4096ULL, 100ULL, 10ULL) == 1 &&
           garnet_managed_dirty_add(&d, 4096ULL, 500ULL, 25ULL) == 0 &&
