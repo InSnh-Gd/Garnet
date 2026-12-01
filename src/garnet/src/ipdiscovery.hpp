@@ -33,6 +33,7 @@ public:
 		HwMp1    = 1,
 		HwGc     = 11,
 		HwVcn    = 12,
+		HwThm    = 15,
 		HwMmhub  = 34,
 		HwOsssys = 40,
 		HwHdp    = 41,

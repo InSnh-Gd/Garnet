@@ -133,6 +133,15 @@ inline StartPlan start_plan(bool familyOk, int32_t preRegRc) {
     return { false, true };
 }
 
+// ---- hardware telemetry in PerformanceStatistics (ABI 5) -------------------------------------------------------------------
+// Enabled only when the ops table is ABI >= 5, carries at least GARNET_METAL_OPS_V5 bytes, sets GARNET_CAP_TELEMETRY,
+// and provides a non-NULL get_telemetry hook. Older tables (<= 160 bytes) are never read past their declared size.
+inline bool telemetry_enabled(const GarnetMetalOps *o) {
+    return o && o->abi >= 5u && o->size >= GARNET_METAL_OPS_V5 && cap_has(o, GARNET_CAP_TELEMETRY) && o->get_telemetry != nullptr;
+}
+enum StatsChoice : uint32_t { kStatsOurs = 1, kStatsFamily = 2 };
+inline StatsChoice stats_choice(bool telemOn, bool allocated) { return (telemOn && allocated) ? kStatsOurs : kStatsFamily; }
+
 // ---- the monitor B framebuffer (aux 0.0.4, milestone M5; GarnetFramebuffer design) ----------------------------------------------------------------
 // GarnetFramebuffer answers IOFramebuffer's questions from the IMMUTABLE GarnetDispSnap the bring-up kext took at `fbpublish 2` (GarnetDisplayOps.h). Every answer below is a pure function of the snapshot, host-tested; the class in
 // GarnetAccel.cpp only copies the results into IOKit structures. No register is read or written, nothing is looked up at run time. The shared validators (garnetdisp_ops_check, garnetdisp_snap_valid) are in GarnetDisplayOps.h.

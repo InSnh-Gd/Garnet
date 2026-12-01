@@ -173,8 +173,30 @@ int main(int argc, char **argv) {
            "VCN bases, harvest, direction bits and reordered per-instance codec fuses decoded");
     amdgpu::IPBaseTable bases;
     expect(amdgpu::fill_ip_base_table(d, bases, info) && info.activeMask == 1 &&
-           bases.get(amdgpu::IPBlock::MMHUB) == 0x3022,
-           "bring-up receives VCN topology along with required graphics bases");
+           bases.get(amdgpu::IPBlock::MMHUB) == 0x3022 &&
+           !bases.isResolved(amdgpu::IPBlock::THM, 0),
+           "bring-up receives VCN topology along with required graphics bases (missing optional THM stays unresolved)");
+    // Add an optional THM (HWID 15) record and verify dynamic base resolution (never hardcoded).
+    {
+        auto withThm = videoBinary();
+        put16(withThm, 0x102, 11);
+        const size_t thmRec = 0x124 + 2 * (8 + 5 * 8) + 6 * 16;
+        put16(withThm, thmRec, IpDiscovery::HwThm);
+        withThm[thmRec + 3] = 1;
+        withThm[thmRec + 4] = 14;
+        withThm[thmRec + 6] = 2;
+        put32(withThm, thmRec + 8, 0xc0014200u);
+        put16(withThm, 0x14, 0x178);
+        put16(withThm, 0x86, 0x178);
+        seal(withThm);
+        amdgpu::IPBaseTable thmBases;
+        IpDiscovery::VcnInfo thmVcn {};
+        expect(d.init(withThm.data(), withThm.size()) &&
+               amdgpu::fill_ip_base_table(d, thmBases, thmVcn) &&
+               thmBases.isResolved(amdgpu::IPBlock::THM, 0) &&
+               thmBases.getBase(amdgpu::IPBlock::THM, 0) == 0x14200u,
+               "THM_HWID (15) resolves dynamically into IPBlock::THM base segment 0");
+    }
     video[0x2ac] ^= 1;
     seal(video);
     expect(d.init(video.data(), video.size()) && amdgpu::fill_ip_base_table(d, bases, info) && info.activeMask == 0,

@@ -38,6 +38,7 @@ enum class IPBlock : uint8_t {
     GMC,
     MMHUB,     // owns regMMMC_VM_FB_LOCATION_BASE — needed to find vram_start
     DMU,       // display micro-unit (DCN)
+    THM,       // thermal / fan tachometer block (THM_HWID = 15)
     Count,
 };
 
@@ -178,6 +179,15 @@ namespace MP1Regs {
     constexpr uint32_t C2PMSG_74 = 0x008A;  // DAL mailbox msg (MP1 seg 1)
     constexpr uint32_t C2PMSG_82 = 0x0092;  // parameter / return value
     constexpr uint32_t C2PMSG_90 = 0x009A;  // response (SMU → host)
+}
+
+// THM registers from upstream Linux thm_14_0_2_offset.h / thm_14_0_2_sh_mask.h
+// (shared by SMU 14.0.2 Navi 48 and SMU 14.0.3 Navi 44). All BASE_IDX 0,
+// added to the runtime-discovered IPBlock::THM segment 0 base.
+namespace THMRegs {
+    constexpr uint32_t TCON_CUR_TMP   = 0x0000;  // CUR_TEMP[31:21] (1/8 C), RANGE_SEL[19] (-49 C)
+    constexpr uint32_t CG_TACH_CTRL   = 0x0014;  // EDGE_PER_REV[2:0], TARGET_PERIOD[31:3]
+    constexpr uint32_t CG_TACH_STATUS = 0x0015;  // TACH_PERIOD[31:0]
 }
 
 // MMHUB registers — owns the VRAM/framebuffer location in MC space.

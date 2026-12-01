@@ -264,6 +264,22 @@ int op_disp_hook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint6
 	return rdna4disp_hook(ctx, cls, slot, self, args, nargs, ret);
 }
 
+int32_t op_get_telemetry(void *ctx, int32_t *temp_c, uint32_t *fan_rpm, uint32_t *valid_mask) {
+	if (!temp_c || !fan_rpm || !valid_mask) return (int32_t)kIOReturnBadArgument;
+	*temp_c = 0; *fan_rpm = 0u; *valid_mask = 0u;
+	Dev *d = (Dev *)ctx;
+	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
+	if (!live || __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u || !gLock) return (int32_t)kIOReturnNotReady;
+	if (!IOLockTryLock(gLock)) return (int32_t)kIOReturnBusy;
+	GarnetDriver *owner = gOwner;
+	if (owner) owner->retain();
+	IOLockUnlock(gLock);
+	if (!owner) return (int32_t)kIOReturnNotReady;
+	const int32_t rc = owner->readThermalTelemetry(temp_c, fan_rpm, valid_mask);
+	owner->release();
+	return rc;
+}
+
 // Called by GarnetAccelerator::start after IOGraphicsAccelerator2::start and BEFORE registerService().
 // Non-zero causes the aux kext to unwind family start and never register the accelerator.
 int32_t op_pre_register(void *ctx, void *accelPtr) {
@@ -345,7 +361,7 @@ int32_t op_pre_register(void *ctx, void *accelPtr) {
 	return (int32_t)kIOReturnSuccess;
 }
 
-// ABI 4 tables: pci_device is NULL (direct IOPCIDevice provider); pre_register is populated in both.
+// ABI 5 tables: pci_device is NULL (direct IOPCIDevice provider); pre_register and get_telemetry are populated in both.
 const GarnetMetalOps gOps = {
 	GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,
 	op_device_open, op_device_close, op_populate_config, op_stamp_memory, op_stamp_va, op_task_window,
@@ -354,6 +370,7 @@ const GarnetMetalOps gOps = {
 	GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,
 	op_native_open,
 	op_pre_register,
+	op_get_telemetry,
 };
 
 const GarnetMetalOps gOpsOff = {
@@ -364,6 +381,7 @@ const GarnetMetalOps gOpsOff = {
 	0u, 0u, nullptr, nullptr,
 	op_native_open,
 	op_pre_register,
+	op_get_telemetry,
 };
 
 } // namespace

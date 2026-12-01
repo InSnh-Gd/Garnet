@@ -76,6 +76,8 @@ static void a1_source(const std::string &root) {
         { "GarnetEventMachine", "completeBarrier", "trace only" }, { "GarnetEventMachine", "writeBarrierElement", "trace only" },
         { "GarnetDisplayMachine", "displayModeWillChange", "constant true" }, { "GarnetDisplayMachine", "displayModeDidChange", "constant true" },
         { "GarnetDisplayPipe", "_vslot277", "naked tail jump into garnet_dp_perform, whose first statement is the kill switch (pinned in A7)" },
+        { "GarnetAccelerator", "_vslot336", "naked tail jump into garnet_acc_new_stats, whose first statement is the kill switch (pinned in A12)" },
+        { "GarnetStatistics", "_vslot36", "naked tail jump into garnet_stats_write_perf, whose first statement is the kill switch (pinned in A12)" },
     };
     int guarded = 0;
     for (const Fn &f : fns) {
@@ -276,7 +278,7 @@ static void a5_thin(const std::string &root, const std::string &bringRoot) {
     for (const char *c : { "class GarnetAccelerator : public IOGraphicsAccelerator2", "class GarnetEventMachine : public IOAccelEventMachineFast2", "class GarnetTask : public IOAccelTask", "class GarnetDisplayMachine : public IOAccelDisplayMachine",
                            "class GarnetSysMemory : public IOAccelSysMemory", "class GarnetMemoryMap : public IOAccelMemoryMap", "class GarnetVidMemory : public IOAccelVidMemory", "class GarnetResource : public IOAccelResource2",
                            "class Garnet2DContext : public IOAccel2DContext2", "class GarnetSharedUserClient : public IOAccelSharedUserClient2", "class GarnetCommandQueue : public IOAccelCommandQueue",
-                           "class GarnetDisplayPipe : public IOAccelDisplayPipe", "class GarnetFramebuffer : public IOFramebuffer" }) expect(src.find(c) != std::string::npos, (std::string("class graph: ") + c).c_str());
+                           "class GarnetDisplayPipe : public IOAccelDisplayPipe", "class GarnetStatistics : public IOAccelStatistics2", "class GarnetFramebuffer : public IOFramebuffer" }) expect(src.find(c) != std::string::npos, (std::string("class graph: ") + c).c_str());
     expect(src.find("GARNET_FACT_VIDMEMORY, 333) ? OSTypeAlloc(GarnetVidMemory) : nullptr") != std::string::npos && src.find("GARNET_FACT_RESOURCE, 334) ? OSTypeAlloc(GarnetResource) : nullptr") != std::string::npos && src.find("GARNET_FACT_CTX2D, 327) ? OSTypeAlloc(Garnet2DContext) : nullptr") != std::string::npos, "the optional classes are created only when the bring-up kext allows it, else NULL");
     expect(src.find("garnet_fact(this, GARNET_FACT_SHAREDUC, 322) ? OSTypeAlloc(GarnetSharedUserClient) : (IOAccelSharedUserClient2 *)IOGraphicsAccelerator2::newSharedUserClient()") != std::string::npos && src.find("garnet_fact(this, GARNET_FACT_CMDQUEUE, 348) ? OSTypeAlloc(GarnetCommandQueue) : (IOAccelCommandQueue *)IOGraphicsAccelerator2::newCommandQueue()") != std::string::npos && src.find("IOGraphicsAccelerator2::newSharedUserClient()") != std::string::npos && src.find("IOGraphicsAccelerator2::newCommandQueue()") != std::string::npos, "newSharedUserClient / newCommandQueue fall back to the family's own object");
     // no virtual is introduced by a leaf class (the gate would also catch it at run time and link time): no `virtual` keyword in the file outside comments
@@ -339,7 +341,7 @@ static std::string body_of(const std::string &src, const std::string &head) { co
 static int32_t o_prereg(void *, void *) { return 0; }
 static void a7_display(const std::string &root) {
     GarnetMetalOps o = good_ops(); o.disp_flags = GARNET_DISP_F_ON; o.disp_hook = d_hook; o.pci_device = d_pci; o.pre_register = o_prereg;
-    expect_u("the table we test is ABI 4 and 160 bytes", o.abi * 1000u + o.size, 4160);
+    expect_u("the table we test is ABI 5 and 168 bytes", o.abi * 1000u + o.size, 5168);
     expect(disp_enabled(&o), "ABI 2, full size, the ON flag and the hook: display ON");
     { GarnetMetalOps x = o; x.abi = 1; expect(!disp_enabled(&x), "an ABI-1 table is display OFF, whatever its later bytes say"); }
     { GarnetMetalOps x = o; x.size = GARNET_METAL_OPS_MIN; expect(!disp_enabled(&x), "a 120-byte table is display OFF"); }
@@ -415,10 +417,10 @@ static void a7_display(const std::string &root) {
         expect(src.find("__attribute__((naked)) void GarnetDisplayPipe::_vslot277() { __asm__(\"jmp _garnet_dp_perform\"); }") != std::string::npos, "slot 277 is a bare tail jump (rdi/rsi untouched)"); }
     expect(src.find("GARNET_TR_DEFS_GarnetDisplayPipe(GarnetDisplayPipe)") != std::string::npos && src.find("GARNET_META(GarnetDisplayPipe, IOAccelDisplayPipe)") != std::string::npos, "the display pipe class is defined and its trampolines instantiated");
     expect(lv.find("'GarnetDisplayPipe':       ('GARNET_VC_DISPLAYPIPE',  {267: 'base', 278: 'base', 279: 'base'}, 'garnet_disp_vhook')") != std::string::npos, "leaves: 267 / 278 / 279 hooked through garnet_disp_vhook, the family's own slot by default");
-    expect(lv.find("('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277])") != std::string::npos && lv.find("[183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos && lv.find("('GarnetDisplayMachine','IOAccelDisplayMachine',    [])") != std::string::npos,
-           "leaves: the hand overrides 277 (pipe), 329 (newDisplayPipe), and DisplayMachine has no start override");
+    expect(lv.find("('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277])") != std::string::npos && lv.find("[183, 184, 18, 322, 348, 329, 239, 238, 336])") != std::string::npos && lv.find("('GarnetDisplayMachine','IOAccelDisplayMachine',    [])") != std::string::npos,
+           "leaves: the hand overrides 277 (pipe), 329 (newDisplayPipe), 336 (newStatistics), and DisplayMachine has no start override");
     expect(lv.find("HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}") != std::string::npos, "leaves: slot 277 of the display pipe is hand written (HAND), never generated from its placeholder declaration");
-    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("def expected_slots(") != std::string::npos, "leaves.py pins 13 classes and derives slot totals dynamically via expected_slots()");
+    expect(lv.find("EXPECT_CLASSES = 14") != std::string::npos && lv.find("def expected_slots(") != std::string::npos, "leaves.py pins 14 classes and derives slot totals dynamically via expected_slots()");
     {   const std::string g = body_of(src, "static bool garnet_layout_gate() {");
         expect(!g.empty() && g.find("continue") == std::string::npos && g.find("for (const ClassGate &g : kGate) {") != std::string::npos, "the runtime layout gate walks EVERY generated class (no skip)"); }
     {   const std::string inc = slurp(root + "/build/gen/garnet_tramp.inc");
@@ -654,8 +656,8 @@ static int32_t o_native(void *, void *, void *, void *, uint32_t, void **h) { if
 static void a9_native_open(const std::string &root, const std::string &bring) {
     // the type constant, the capability, the table shape
     expect_u("the type constant is 'GRNT'", GARNET_METAL_UC_GARNETN, 0x47524E54u);
-    expect_u("ops ABI 4", GARNET_METAL_ABI, 4); expect_u("160 bytes", sizeof(GarnetMetalOps), 160); expect_u("native_open at 144", offsetof(GarnetMetalOps, native_open), 144); expect_u("pre_register at 152", offsetof(GarnetMetalOps, pre_register), 152);
-    expect_u("the capability is bit 1", GARNET_CAP_NATIVE_OPEN, 2); expect_u("pre_register capability is bit 2", GARNET_CAP_PRE_REGISTER, 4);
+    expect_u("ops ABI 5", GARNET_METAL_ABI, 5); expect_u("168 bytes", sizeof(GarnetMetalOps), 168); expect_u("native_open at 144", offsetof(GarnetMetalOps, native_open), 144); expect_u("pre_register at 152", offsetof(GarnetMetalOps, pre_register), 152); expect_u("get_telemetry at 160", offsetof(GarnetMetalOps, get_telemetry), 160);
+    expect_u("the capability is bit 1", GARNET_CAP_NATIVE_OPEN, 2); expect_u("pre_register capability is bit 2", GARNET_CAP_PRE_REGISTER, 4); expect_u("telemetry capability is bit 3", GARNET_CAP_TELEMETRY, 8);
     // native_open_usable: every way a table can fail to carry a usable hook
     GarnetMetalOps good = good_ops(); good.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN; good.native_open = o_native;
     expect(native_open_usable(&good), "a good ABI-3 table with the capability and the hook is usable");
@@ -695,8 +697,8 @@ static void a9_native_open(const std::string &root, const std::string &bring) {
     expect(kIoSuccess == 0 && kIoUnsupported == (int32_t)0xE00002C7 && kIoBadArgument == (int32_t)0xE00002C2 && kIoInternalError == (int32_t)0xE00002C9, "the IOReturn constants");
     // the source: slot 239 and the wiring
     const std::string src = slurp(root + "/src/GarnetAccel.cpp"), lv = slurp(root + "/gates/leaves.py"), plist = slurp(root + "/Info.plist"), inst = slurp(root + "/INSTALL.md"), kmod = slurp(root + "/src/kmod_info.c");
-    expect(lv.find("('GarnetAccelerator',   'IOGraphicsAccelerator2',   [183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos, "leaves: both newUserClient entries are overrides of GarnetAccelerator");
-    expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("def expected_slots(") != std::string::npos && lv.find("EXPECT_SLOTS =") == std::string::npos, "the layout gate stays at 13 classes with model-driven expected_slots() (no hardcoded slot total)");
+    expect(lv.find("('GarnetAccelerator',   'IOGraphicsAccelerator2',   [183, 184, 18, 322, 348, 329, 239, 238, 336])") != std::string::npos, "leaves: both newUserClient entries and newStatistics are overrides of GarnetAccelerator");
+    expect(lv.find("EXPECT_CLASSES = 14") != std::string::npos && lv.find("def expected_slots(") != std::string::npos && lv.find("EXPECT_SLOTS =") == std::string::npos, "the layout gate pins 14 classes with model-driven expected_slots() (no hardcoded slot total)");
     expect(src.find("IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;") != std::string::npos, "the class declares the 4-argument newUserClient override");
     const std::string b = body_of(src, "IOReturn GarnetAccelerator::newUserClient(");
     expect(!b.empty(), "newUserClient is defined");
@@ -731,7 +733,56 @@ static void a9_native_open(const std::string &root, const std::string &bring) {
       expect(sec.find("kmutil load -p /Library/Extensions/GarnetAccel-0.0.5.kext") != std::string::npos && sec.find("backup/auxkc-pre-0.0.5") != std::string::npos, "the 0.0.5 section: back up the aux KC, one load at the new path"); }
     // the two GarnetMetalOps.h copies
     { const std::string a = slurp(root + "/src/GarnetMetalOps.h"), c = slurp(bring + "/src/garnet/src/GarnetMetalOps.h");
-      expect(!a.empty() && !c.empty() && a == c, "the aux and bring-up copies of GarnetMetalOps.h are byte-identical (ABI 4)"); }
+      expect(!a.empty() && !c.empty() && a == c, "the aux and bring-up copies of GarnetMetalOps.h are byte-identical (ABI 5)"); }
+}
+
+// A12 (ABI 5): hardware telemetry in PerformanceStatistics via GarnetStatistics (zero MMIO in aux kext).
+static int32_t o_telem(void *, int32_t *t, uint32_t *f, uint32_t *v) {
+    if (t) *t = 48;
+    if (f) *f = 1200u;
+    if (v) *v = GARNET_TELEM_TEMP | GARNET_TELEM_FAN;
+    return 0;
+}
+static void a12_telemetry(const std::string &root) {
+    GarnetMetalOps to = good_ops();
+    to.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY;
+    to.get_telemetry = o_telem;
+    expect(telemetry_enabled(&to), "ABI 5 table with cap and get_telemetry is telemetry_enabled");
+    expect(!telemetry_enabled(nullptr), "null table is not telemetry_enabled");
+    { GarnetMetalOps x = to; x.abi = 4; expect(!telemetry_enabled(&x), "ABI 4 is not telemetry_enabled"); }
+    { GarnetMetalOps x = to; x.size = GARNET_METAL_OPS_V4; expect(!telemetry_enabled(&x), "160-byte table is not telemetry_enabled"); }
+    { GarnetMetalOps x = to; x.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER; expect(!telemetry_enabled(&x), "missing GARNET_CAP_TELEMETRY is not telemetry_enabled"); }
+    { GarnetMetalOps x = to; x.get_telemetry = nullptr; expect(!telemetry_enabled(&x), "null get_telemetry is not telemetry_enabled"); }
+    { GarnetMetalOps x = to; x.abi = 6; x.size = GARNET_METAL_OPS_V5 + 16; expect(telemetry_enabled(&x), "newer append-only table stays telemetry_enabled"); }
+    {
+        alignas(8) static uint8_t v4buf[sizeof(GarnetMetalOps)];
+        GarnetMetalOps v4 = to; v4.abi = 4; v4.size = GARNET_METAL_OPS_V4;
+        std::memcpy(v4buf, &v4, GARNET_METAL_OPS_V4);
+        ASAN_POISON_MEMORY_REGION(v4buf + GARNET_METAL_OPS_V4, sizeof(GarnetMetalOps) - GARNET_METAL_OPS_V4);
+        expect(!telemetry_enabled((const GarnetMetalOps *)v4buf), "160-byte V4 table: telemetry_enabled never reads past byte 160");
+        uint32_t five = 5; std::memcpy(v4buf + 4, &five, 4);
+        expect(!telemetry_enabled((const GarnetMetalOps *)v4buf), "abi=5 with size=160: telemetry_enabled never reads past byte 160");
+        ASAN_UNPOISON_MEMORY_REGION(v4buf + GARNET_METAL_OPS_V4, sizeof(GarnetMetalOps) - GARNET_METAL_OPS_V4);
+    }
+    expect(stats_choice(true, true) == kStatsOurs && stats_choice(true, false) == kStatsFamily &&
+           stats_choice(false, true) == kStatsFamily && stats_choice(false, false) == kStatsFamily,
+           "stats_choice: GarnetStatistics only when telemetry enabled and allocated");
+    const std::string src = slurp(root + "/src/GarnetAccel.cpp"), lv = slurp(root + "/gates/leaves.py");
+    expect(lv.find("('GarnetStatistics',    'IOAccelStatistics2',       [36])") != std::string::npos, "leaves: GarnetStatistics overrides slot 36 (writePerformanceStats)");
+    expect(src.find("GARNET_META(GarnetStatistics, IOAccelStatistics2)") != std::string::npos, "GarnetStatistics metaclass and size check defined");
+    {
+        const std::string b = body_of(src, "extern \"C\" __attribute__((used, visibility(\"hidden\"))) IOAccelStatistics2 *garnet_acc_new_stats(");
+        const size_t ks = b.find("GARNET_AUX_ENTER("), on = b.find("telemetry_enabled(gOps)"), al = b.find("OSTypeAlloc(GarnetStatistics)"), fb = b.find("garnet_ztvfam_IOGraphicsAccelerator2[2 + 336]");
+        expect(ks != std::string::npos && on != std::string::npos && al != std::string::npos && fb != std::string::npos && ks < on && on < al, "garnet_acc_new_stats: kill switch < telemetry_enabled < alloc < family fallback");
+        expect(src.find("__attribute__((naked)) void GarnetAccelerator::_vslot336() { __asm__(\"jmp _garnet_acc_new_stats\"); }") != std::string::npos, "slot 336 is a bare tail jump");
+    }
+    {
+        const std::string b = body_of(src, "extern \"C\" __attribute__((used, visibility(\"hidden\"))) void garnet_stats_write_perf(");
+        const size_t ks = b.find("GARNET_AUX_ENTER_V();"), sup = b.find("garnet_ztvfam_IOAccelStatistics2[2 + 36]"), tel = b.find("gOps->get_telemetry(gCtx, &tempC, &fanRpm, &validMask)"), kT = b.find("\"Temperature(C)\""), kF = b.find("\"Fan Speed(RPM)\"");
+        expect(ks != std::string::npos && sup != std::string::npos && tel != std::string::npos && kT != std::string::npos && kF != std::string::npos && ks < sup && sup < tel && tel < kT && tel < kF,
+               "garnet_stats_write_perf: kill switch < super writePerformanceStats < get_telemetry < Temperature(C) & Fan Speed(RPM)");
+        expect(src.find("__attribute__((naked)) void GarnetStatistics::_vslot36() { __asm__(\"jmp _garnet_stats_write_perf\"); }") != std::string::npos, "slot 36 is a bare tail jump");
+    }
 }
 
 // ---- A10 (aux 0.0.6, Run B): the monitor A as display index 2 ------------------------------------------------------------------------------------------------------
@@ -812,7 +863,7 @@ static void a11_m6_install(const std::string &root) {
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string bring = argc > 2 ? argv[2] : root;
-    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root, bring); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root);
+    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root, bring); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root); a12_telemetry(root);
     std::printf("garnetaccel host_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

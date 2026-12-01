@@ -166,7 +166,7 @@ plant 46 Info.plist "IOMatchCategory changes" '<key>IOMatchCategory</key>
 plant 47 Info.plist "the kext is required at boot" '<key>OSBundleLibraries</key>' '<key>OSBundleRequired</key>
 	<string>Local-Root</string>
 	<key>OSBundleLibraries</key>'
-plant 48 src/GarnetMetalOps.h "the ops header differs from the bring-up kext's copy" '#define GARNET_METAL_ABI              4u' '#define GARNET_METAL_ABI              4u
+plant 48 src/GarnetMetalOps.h "the ops header differs from the bring-up kext's copy" '#define GARNET_METAL_ABI              5u' '#define GARNET_METAL_ABI              5u
 /* drift */'
 plant 49 Makefile "make does not run the gates" 'python3 gates/gate_link.py $(EXEC) $(BUILD)/accel.o
 	python3 gates/layout_gate_host.py $(EXEC)' 'true'
@@ -309,15 +309,15 @@ plant 139 $S "the hook is called although the layout gate did not pass" 'nuc_pla
 plant 140 $S "the hook gets no accelerator identity" 'gOps->native_open(ctx, this, (void *)owningTask' 'gOps->native_open(ctx, nullptr, (void *)owningTask'
 plant 141 $S "*handler is written on a refusal" '	if (out == kIoSuccess) *handler = uc;
 	else if (uc) { uc->release(); uc = nullptr; }' '	*handler = uc;'
-plant 142 $L "slot 239 is not in the expected override list" "[183, 184, 18, 322, 348, 329, 239, 238])" "[183, 184, 18, 322, 348, 329, 238])"
+plant 142 $L "slot 239 is not in the expected override list" "[183, 184, 18, 322, 348, 329, 239, 238, 336])" "[183, 184, 18, 322, 348, 329, 238, 336])"
 plant 143 $P "the type constant is not 'GRNT'" 'if (type != GARNET_METAL_UC_GARNETN) return kNucFamily;' 'if (type != 0x47524E55u) return kNucFamily;'
 plant 144 Info.plist "the short version stays 0.0.4" '<key>CFBundleShortVersionString</key>
 	<string>0.1.2</string>' '<key>CFBundleShortVersionString</key>
 	<string>0.0.4</string>'
 plant 145 INSTALL.md "the install path is the old one" '/Library/Extensions/GarnetAccel-0.0.5.kext && sudo chown' '/Library/Extensions/GarnetAccel-0.0.4.kext && sudo chown'
 plant 146 INSTALL.md "the 0.0.5 section suggests kmutil install --update-all" '    Kill switch at any time: boot-arg `garnet-aux=0` (a '"'"'GRNT'"'"' open on the accelerator then returns kIOReturnUnsupported).' '    sudo kmutil install --update-all'
-plant 147 src/GarnetMetalOps.h "the ops header drifts from the bring-up copy (a changed offset comment)" '/* 152 */
-};' '/* 156 */
+plant 147 src/GarnetMetalOps.h "the ops header drifts from the bring-up copy (a changed offset comment)" '/* 160 */
+};' '/* 164 */
 };'
 plant 148 $S "newUserClient forgets to set the trace (the open leaves no line)" '	garnet_trace(GARNET_TR_NATIVE_OPEN, (uint64_t)(uint32_t)out, (uint64_t)(uintptr_t)uc);
 ' ''

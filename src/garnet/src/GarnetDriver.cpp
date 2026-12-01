@@ -38,6 +38,9 @@
 #include "amd/garnet_app_policy_pure.h"        // 0.0.640 (GPU-apps G4): appallow (verb 104, boot-args garnet-apps=1 + garnet-multisession=1)
 #include "amd/garnet_boot_watchdog_pure.h"
 #include "amd/garnet_pcie_atomic_pure.h"
+#include "amd/pat_diag_pure.h"
+#include "amd/thm_telemetry_pure.h"
+#include "GarnetMetalOps.h"
 #include "dcn/fbname.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -71,6 +74,27 @@ constexpr uint64_t kMaxBar0Map    = rdna4rebar::kMaxBar0Map;   // 0.0.663 (ReBAR
 // Drain write-combining buffers so BAR0 writes are visible to the GPU before
 // we ring its doorbell registers.
 inline void storeFence() { __asm__ __volatile__("sfence" ::: "memory"); }
+
+#if defined(__x86_64__)
+// Pure read-only IA32_PAT (MSR 0x277) inspection; checks CPUID.01H:EDX.PAT[16] first.
+bool readIa32PatMsr(uint64_t *outMsr) {
+	if (!outMsr) return false;
+	uint32_t eax = 1u, ebx = 0u, ecx = 0u, edx = 0u;
+	__asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+	if ((edx & (1u << 16)) == 0u) return false;
+	uint32_t lo = 0u, hi = 0u;
+	__asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(garnetpat::kIa32PatMsr));
+	*outMsr = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+	return true;
+}
+#endif
+
+uint64_t driverUptimeNs() {
+	uint64_t t = 0u, ns = 0u;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns;
+}
 
 IOService *openNvram() {
 	auto *match = IOService::serviceMatching("IODTNVRAM");
@@ -194,6 +218,121 @@ bool GarnetDriver::validatedAtomBoard(rdna4atom::Board *out) const {
 	if (!atomBoardValid) return false;
 	if (out) *out = atomBoard;
 	return true;
+}
+
+void GarnetDriver::publishPatDiagnostics() {
+#if defined(__x86_64__)
+	uint64_t msr = 0u;
+	if (!readIa32PatMsr(&msr)) {
+		RDNA4LOG("pat: CPUID reports IA32_PAT unavailable");
+		setProperty("Garnet,PatStatus", "unavailable");
+		return;
+	}
+	const garnetpat::DecodedPat pat = garnetpat::decode(msr);
+	RDNA4LOG("pat: IA32_PAT=%#018llx PA0=%s(%u) PA1=%s(%u) PA2=%s(%u) PA3=%s(%u) PA4=%s(%u) PA5=%s(%u) PA6=%s(%u) PA7=%s(%u) -> %s%s",
+	         static_cast<unsigned long long>(pat.msr),
+	         garnetpat::type_name(pat.raw[0]), static_cast<unsigned>(pat.raw[0]),
+	         garnetpat::type_name(pat.raw[1]), static_cast<unsigned>(pat.raw[1]),
+	         garnetpat::type_name(pat.raw[2]), static_cast<unsigned>(pat.raw[2]),
+	         garnetpat::type_name(pat.raw[3]), static_cast<unsigned>(pat.raw[3]),
+	         garnetpat::type_name(pat.raw[4]), static_cast<unsigned>(pat.raw[4]),
+	         garnetpat::type_name(pat.raw[5]), static_cast<unsigned>(pat.raw[5]),
+	         garnetpat::type_name(pat.raw[6]), static_cast<unsigned>(pat.raw[6]),
+	         garnetpat::type_name(pat.raw[7]), static_cast<unsigned>(pat.raw[7]),
+	         pat.status, pat.pa6Wc ? " (WC active)" : " (WC degraded)");
+	setProperty("Garnet,PatMsr", pat.msr, 64);
+	setProperty("Garnet,PatPA6", static_cast<uint64_t>(pat.raw[6]), 32);
+	setProperty("Garnet,PatStatus", pat.status);
+#else
+	setProperty("Garnet,PatStatus", "unsupported-arch");
+#endif
+}
+
+int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uint32_t *validMask) {
+	if (!tempC || !fanRpm || !validMask) return static_cast<int32_t>(kIOReturnBadArgument);
+	*tempC = 0;
+	*fanRpm = 0u;
+	*validMask = 0u;
+	if (__atomic_load_n(&thmTelemetryReady, __ATOMIC_ACQUIRE) == 0u || amdgpu::n1c_hung()) {
+		return static_cast<int32_t>(kIOReturnNotReady);
+	}
+	const uint64_t nowNs = driverUptimeNs();
+
+	auto readCached = [&](bool *outHas, uint64_t *outTs, int32_t *outT, uint32_t *outF, uint32_t *outV) -> bool {
+		for (uint32_t tries = 0; tries < 8u; ++tries) {
+			const uint32_t s1 = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_ACQUIRE);
+			if ((s1 & 1u) != 0u) continue;
+			const bool has = thmHasCache != 0u;
+			const uint64_t ts = thmLastReadNs;
+			const int32_t t = thmCachedTempC;
+			const uint32_t f = thmCachedFanRpm;
+			const uint32_t v = thmCachedValid;
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			const uint32_t s2 = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_ACQUIRE);
+			if (s1 == s2) {
+				*outHas = has; *outTs = ts; *outT = t; *outF = f; *outV = v;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	bool hasCache = false;
+	uint64_t lastNs = 0u;
+	int32_t cachedT = 0;
+	uint32_t cachedF = 0u, cachedV = 0u;
+	if (readCached(&hasCache, &lastNs, &cachedT, &cachedF, &cachedV) &&
+	    garnetthm::cache_fresh(hasCache, lastNs, nowNs)) {
+		*tempC = cachedT;
+		*fanRpm = cachedF;
+		*validMask = cachedV;
+		return static_cast<int32_t>(kIOReturnSuccess);
+	}
+
+	uint32_t expected = 0u;
+	if (!__atomic_compare_exchange_n(&thmTelemetryBusy, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		if (hasCache) {
+			*tempC = cachedT;
+			*fanRpm = cachedF;
+			*validMask = cachedV;
+			return static_cast<int32_t>(kIOReturnSuccess);
+		}
+		return static_cast<int32_t>(kIOReturnBusy);
+	}
+
+	int32_t rc = static_cast<int32_t>(kIOReturnNotReady);
+	if (__atomic_load_n(&thmTelemetryReady, __ATOMIC_ACQUIRE) != 0u && !amdgpu::n1c_hung()) {
+		const uint32_t base = thmBaseDword;
+		uint32_t tempByteOff = 0u, tachByteOff = 0u;
+		if (rmmio &&
+		    garnetthm::reg_byte_offset(base, amdgpu::THMRegs::TCON_CUR_TMP, rmmioSize, &tempByteOff) &&
+		    garnetthm::reg_byte_offset(base, amdgpu::THMRegs::CG_TACH_STATUS, rmmioSize, &tachByteOff)) {
+			// Direct read-only BAR5 THM MMIO (no SMU mailbox).
+			const uint32_t rawTemp = regRead32(tempByteOff);
+			const uint32_t rawTach = regRead32(tachByteOff);
+			int32_t t = 0;
+			uint32_t f = 0u, v = 0u;
+			if (garnetthm::decode_temp_c(rawTemp, &t)) v |= GARNET_TELEM_TEMP;
+			if (garnetthm::decode_fan_rpm(rawTach, &f)) v |= GARNET_TELEM_FAN;
+
+			const uint32_t s = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_RELAXED);
+			__atomic_store_n(&thmTelemetrySeq, s + 1u, __ATOMIC_RELEASE);
+			__atomic_thread_fence(__ATOMIC_RELEASE);
+			thmCachedTempC = t;
+			thmCachedFanRpm = f;
+			thmCachedValid = v;
+			thmLastReadNs = nowNs;
+			thmHasCache = 1u;
+			__atomic_store_n(&thmTelemetrySeq, s + 2u, __ATOMIC_RELEASE);
+
+			*tempC = t;
+			*fanRpm = f;
+			*validMask = v;
+			rc = static_cast<int32_t>(kIOReturnSuccess);
+		}
+	}
+	__atomic_store_n(&thmTelemetryBusy, 0u, __ATOMIC_RELEASE);
+	return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1522,7 @@ bool GarnetDriver::start(IOService *provider) {
 		if (nvram) nvram->release();
 	}
 	if (!publishAtomBoard(*pciDevice)) RDNA4LOG("start: no validated VFCT display board inputs");
+	publishPatDiagnostics();
 	pciDevice->setMemoryEnable(true);
 	publishDisplayPeer(rdna4peer::kStateStarting);
 
@@ -1851,6 +1991,7 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 }
 
 void GarnetDriver::stop(IOService *provider) {
+	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
 	garnet_boot_cancel(this);
 	garnet_accel_link::shutdown(this);
 	garnet_webkit::uninstall();
@@ -1881,6 +2022,9 @@ void GarnetDriver::stop(IOService *provider) {
 				dev.bar2Size = 0;
 			}
 			unmapVramAperture();
+			for (uint32_t wait = 0; wait < 1000u && __atomic_load_n(&thmTelemetryBusy, __ATOMIC_ACQUIRE) != 0u; ++wait) {
+				IODelay(10);
+			}
 			unmapRegisters();
 		} else {
 			provider->setProperty("Garnet,TeardownQuarantined", true);
@@ -2119,6 +2263,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		tag = "woken";
 	} else {
 		if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+			__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
 			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 			garnet_primary_fb_disarm_fams2_for_sleep(self);
 			rdna4dcn::dmubHandoffSuspend();
@@ -2133,6 +2278,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		return kIOReturnSuccess;
 	}
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
+		__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
 		garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
 		garnet_primary_fb_disarm_fams2_for_sleep(self);
 		rdna4dcn::dmubHandoffSuspend();
@@ -2148,6 +2294,9 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 	const bool recoverDisplay = act.recoverDisplayPads && amdgpu::smu_display_wake_pin_allowed(gBringup.smu);
 	if (recoverDisplay || (powerEvent == amdgpu::GfxOffPowerEvent::WillNotSleep && powerResult == kIOReturnSuccess)) {
 		garnet_primary_fb_resume_system_transitions();
+		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
+			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
+		}
 	}
 	if (act.logPci) self->logPciSleepState(tag);
 	IOLockUnlock(self->sleepLock);
@@ -2160,8 +2309,14 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		garnet_primary_fb_notify_sleep(self, true);
 	} else if (recoverDisplay) {
 		garnet_primary_fb_notify_wake(self);
+		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
+			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
+		}
 	} else if (act.resumeEngines && powerResult == kIOReturnSuccess) {
 		garnet_primary_fb_notify_sleep(self, false);
+		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
+			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
+		}
 	}
 	ackIfNeeded();
 	return kIOReturnSuccess;

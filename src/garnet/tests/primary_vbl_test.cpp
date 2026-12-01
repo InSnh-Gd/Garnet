@@ -230,6 +230,8 @@ struct GarnetDriver : OSObject {
 	IOLock sleepMutex;
 	IOLock *sleepLock = &sleepMutex;
 	rdna4sleep::State sleepState;
+	uint32_t thmTelemetryReady = 0u;
+	uint32_t thmBaseDword = 0u;
 	void logPciSleepState(const char *) {}
 	static IOReturn sleepWakeCallback(void *, void *, UInt32, IOService *, void *, vm_size_t);
 	amdgpu::DeviceContext *deviceContext() { return &dev; }

@@ -1,0 +1,97 @@
+#include "pat_diag_pure.h"
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+static unsigned gRun = 0, gFail = 0;
+
+static void expect(bool ok, const char *what) {
+    ++gRun;
+    if (!ok) {
+        ++gFail;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+static void expect_u(const char *what, uint64_t got, uint64_t want) {
+    ++gRun;
+    if (got != want) {
+        ++gFail;
+        std::printf("FAIL: %s: got %#llx want %#llx\n",
+                    what, (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+static std::string slurp(const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+int main(int argc, char **argv) {
+    using namespace garnetpat;
+
+    expect_u("IA32_PAT MSR address is 0x277", kIa32PatMsr, 0x277u);
+
+    // Typical macOS/Linux PAT with PA6 = WC (0x01): PA0=WB PA1=WC PA2=UC- PA3=UC PA4=WB PA5=WC PA6=WC PA7=UC
+    const uint64_t wcPat = 0x0001010600070106ull;
+    const DecodedPat dWc = decode(wcPat);
+    expect_u("PA0 = WB", dWc.raw[0], kMemWB);
+    expect_u("PA1 = WC", dWc.raw[1], kMemWC);
+    expect_u("PA2 = UC-", dWc.raw[2], kMemUCM);
+    expect_u("PA3 = UC", dWc.raw[3], kMemUC);
+    expect_u("PA4 = WB", dWc.raw[4], kMemWB);
+    expect_u("PA5 = WC", dWc.raw[5], kMemWC);
+    expect_u("PA6 = WC", dWc.raw[6], kMemWC);
+    expect_u("PA7 = UC", dWc.raw[7], kMemUC);
+    expect(dWc.pa6Wc, "PA6 == 0x01 reports WC active");
+    expect(std::strcmp(dWc.status, "wc") == 0, "PA6 == 0x01 status is 'wc'");
+
+    // Degraded PAT (e.g. OpenCore FixPAT setting PA6 = WB = 0x06)
+    const uint64_t wbPat = 0x0006010600070106ull;
+    const DecodedPat dWb = decode(wbPat);
+    expect_u("degraded PA6 = WB", dWb.raw[6], kMemWB);
+    expect(!dWb.pa6Wc, "PA6 == 0x06 reports WC degraded");
+    expect(std::strcmp(dWb.status, "degraded-wb") == 0, "PA6 == 0x06 status is 'degraded-wb'");
+
+    // All architectural encodings + reserved/corrupt upper bits
+    expect(std::strcmp(pa6_status(0x0000000000000000ull), "degraded-uc") == 0, "PA6=0x00 -> degraded-uc");
+    expect(std::strcmp(pa6_status(0x0007000000000000ull), "degraded-uc-") == 0, "PA6=0x07 -> degraded-uc-");
+    expect(std::strcmp(pa6_status(0x0004000000000000ull), "degraded-wt") == 0, "PA6=0x04 -> degraded-wt");
+    expect(std::strcmp(pa6_status(0x0005000000000000ull), "degraded-wp") == 0, "PA6=0x05 -> degraded-wp");
+    expect(std::strcmp(pa6_status(0x0002000000000000ull), "degraded-rsvd") == 0, "PA6=0x02 -> degraded-rsvd");
+    expect(std::strcmp(pa6_status(0x0003000000000000ull), "degraded-rsvd") == 0, "PA6=0x03 -> degraded-rsvd");
+    expect(std::strcmp(pa6_status(0x0081000000000000ull), "degraded-rsvd") == 0, "PA6=0x81 (reserved high bit set) -> degraded-rsvd");
+    expect(!pa6_wc_active(0x0081000000000000ull), "reserved upper bit on PA6 does not count as WC");
+
+    expect(std::strcmp(type_name(kMemUC), "UC") == 0, "type_name UC");
+    expect(std::strcmp(type_name(kMemWC), "WC") == 0, "type_name WC");
+    expect(std::strcmp(type_name(kMemWT), "WT") == 0, "type_name WT");
+    expect(std::strcmp(type_name(kMemWP), "WP") == 0, "type_name WP");
+    expect(std::strcmp(type_name(kMemWB), "WB") == 0, "type_name WB");
+    expect(std::strcmp(type_name(kMemUCM), "UC-") == 0, "type_name UC-");
+    expect(std::strcmp(type_name(2u), "RSVD") == 0 && std::strcmp(type_name(3u), "RSVD") == 0, "type_name RSVD");
+    expect(entry_valid(kMemUC) && entry_valid(kMemWC) && entry_valid(kMemWT) &&
+           entry_valid(kMemWP) && entry_valid(kMemWB) && entry_valid(kMemUCM), "all 6 architectural PAT types valid");
+    expect(!entry_valid(2u) && !entry_valid(3u) && !entry_valid(0x11u), "reserved PAT values rejected");
+    expect_u("out-of-range index returns 0xFF", entry_raw(wcPat, 8u), 0xFFu);
+
+    if (argc > 1) {
+        const std::string drv = slurp(std::string(argv[1]) + "/src/garnet/src/GarnetDriver.cpp");
+        expect(!drv.empty(), "GarnetDriver.cpp readable");
+        expect(drv.find("garnetpat::kIa32PatMsr") != std::string::npos, "GarnetDriver reads IA32_PAT (0x277)");
+        expect(drv.find("\"rdmsr\"") != std::string::npos, "GarnetDriver uses read-only rdmsr");
+        expect(drv.find("wrmsr") == std::string::npos, "GarnetDriver NEVER writes MSR (zero wrmsr)");
+        expect(drv.find("\"Garnet,PatPA6\"") != std::string::npos &&
+               drv.find("\"Garnet,PatStatus\"") != std::string::npos,
+               "GarnetDriver publishes read-only Garnet,PatPA6 and Garnet,PatStatus IORegistry properties");
+        expect(drv.find("publishPatDiagnostics();") != std::string::npos, "GarnetDriver::start calls publishPatDiagnostics()");
+    }
+
+    std::printf("pat_diag_test: %u checks, %u failed\n", gRun, gFail);
+    return gFail ? 1 : 0;
+}

@@ -154,9 +154,9 @@ static void m4_misc() {
     expect_u("factory mask 0 with the arg 0", factory_mask(true, 0), 0);
     expect_u("factory mask from the arg", factory_mask(true, 3), 3);
     expect_u("factory mask ignores unknown bits", factory_mask(true, 0xff), 0x7f);
-    expect_u("ops flags: software only", kOpsFlags, GARNET_METAL_F_SOFTWARE_ONLY); expect_u("caps: vhook, native_open, and pre_register", kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER);
+    expect_u("ops flags: software only", kOpsFlags, GARNET_METAL_F_SOFTWARE_ONLY); expect_u("caps: vhook, native_open, pre_register, and telemetry", kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY);
     // the ops struct layout (both kexts are built against it)
-    expect_u("sizeof(GarnetMetalOps): ABI 4", sizeof(GarnetMetalOps), 160);
+    expect_u("sizeof(GarnetMetalOps): ABI 5", sizeof(GarnetMetalOps), 168);
     expect_u("offsetof size", offsetof(GarnetMetalOps, size), 8);
     expect_u("offsetof device_open", offsetof(GarnetMetalOps, device_open), 24);
     expect_u("offsetof populate_config", offsetof(GarnetMetalOps, populate_config), 40);
@@ -165,8 +165,8 @@ static void m4_misc() {
     expect_u("offsetof trace", offsetof(GarnetMetalOps, trace), 88);
     expect_u("offsetof vhook", offsetof(GarnetMetalOps, vhook), 96); expect_u("offsetof caps", offsetof(GarnetMetalOps, caps), 104); expect_u("offsetof reserved1", offsetof(GarnetMetalOps, reserved1), 112);
     expect_u("offsetof disp_flags", offsetof(GarnetMetalOps, disp_flags), 120); expect_u("offsetof disp_hook", offsetof(GarnetMetalOps, disp_hook), 128); expect_u("offsetof pci_device", offsetof(GarnetMetalOps, pci_device), 136);
-    expect_u("offsetof native_open", offsetof(GarnetMetalOps, native_open), 144); expect_u("offsetof pre_register", offsetof(GarnetMetalOps, pre_register), 152);
-    expect_u("magic", GARNET_METAL_OPS_MAGIC, 0x4F4E5247u); expect_u("abi", GARNET_METAL_ABI, 4); expect_u("the oldest accepted abi", GARNET_METAL_ABI_MIN, 1); expect_u("ABI 1 was 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160", GARNET_METAL_OPS_V4, 160);
+    expect_u("offsetof native_open", offsetof(GarnetMetalOps, native_open), 144); expect_u("offsetof pre_register", offsetof(GarnetMetalOps, pre_register), 152); expect_u("offsetof get_telemetry", offsetof(GarnetMetalOps, get_telemetry), 160);
+    expect_u("magic", GARNET_METAL_OPS_MAGIC, 0x4F4E5247u); expect_u("abi", GARNET_METAL_ABI, 5); expect_u("the oldest accepted abi", GARNET_METAL_ABI_MIN, 1); expect_u("ABI 1 was 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160", GARNET_METAL_OPS_V4, 160); expect_u("ABI 5 is 168", GARNET_METAL_OPS_V5, 168);
 }
 
 // ---- M5: source pins -------------------------------------------------------------------------------------------------------------------------------------
@@ -305,11 +305,11 @@ static void m5_pins(const std::string &root, const std::string &auxroot) {
     expect(lnk.find("return (int)kIOReturnUnsupported;") != std::string::npos, "mm_hook refuses");
     expect(count_of(lnk, "GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") == 2 &&
            lnk.find("op_vhook, garnetmetal::kOpsCaps, 0,") != std::string::npos &&
-           lnk.find("GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,\n\top_native_open,\n\top_pre_register,\n};") != std::string::npos,
-           "gOps is ABI 4 / 160 bytes with display hook, null pci_device, native_open, and pre_register");
+           lnk.find("GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,\n\top_native_open,\n\top_pre_register,\n\top_get_telemetry,\n};") != std::string::npos,
+           "gOps is ABI 5 / 168 bytes with display hook, null pci_device, native_open, pre_register, and get_telemetry");
     expect(lnk.find("const GarnetMetalOps gOpsOff = {\n\tGARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") != std::string::npos &&
-           lnk.find("0u, 0u, nullptr, nullptr,\n\top_native_open,\n\top_pre_register,\n};") != std::string::npos,
-           "gOpsOff is ABI 4 / 160 bytes with display off, native_open, and pre_register");
+           lnk.find("0u, 0u, nullptr, nullptr,\n\top_native_open,\n\top_pre_register,\n\top_get_telemetry,\n};") != std::string::npos,
+           "gOpsOff is ABI 5 / 168 bytes with display off, native_open, pre_register, and get_telemetry");
     expect(lnk.find("if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) return;") != std::string::npos, "device_close is idempotent and identity-checked");
     expect(lnk.find("garnetmetal::vhook_handle(mask, cls, slot, args, nargs, ret, garnetmetal::kKernelMin)") != std::string::npos &&
            lnk.find("garnetmetal::vhook_count(gVhCounts, cls, slot)") != std::string::npos &&

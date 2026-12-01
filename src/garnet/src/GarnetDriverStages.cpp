@@ -14,6 +14,7 @@
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_s1b.h"
+#include "amd/thm_telemetry_pure.h"
 #include "amd/vbios_rom.h"
 #include "fw/fw_table.h"
 #include "psp.hpp"
@@ -589,6 +590,22 @@ bool GarnetDriver::buildDeviceContext() {
 	if (fbBase == 0xFFFFFFFF) { RDNA4LOG("dev: cannot read FB_LOCATION_BASE"); return false; }
 	dev.vramMcBase = static_cast<uint64_t>(fbBase & 0x00FFFFFF) << 24;
 	if (!amdgpu::fill_ip_base_table(ipDiscovery, dev.ip, dev.vcnDiscovery)) { RDNA4LOG("dev: IP base table incomplete"); return false; }
+	thmBaseDword = 0u;
+	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+	if (dev.ip.isResolved(amdgpu::IPBlock::THM, 0)) {
+		const uint32_t thmBase = dev.ip.getBase(amdgpu::IPBlock::THM, 0);
+		uint32_t tmpOff = 0u, tachOff = 0u;
+		if (garnetthm::reg_byte_offset(thmBase, amdgpu::THMRegs::TCON_CUR_TMP, rmmioSize, &tmpOff) &&
+		    garnetthm::reg_byte_offset(thmBase, amdgpu::THMRegs::CG_TACH_STATUS, rmmioSize, &tachOff)) {
+			thmBaseDword = thmBase;
+			__atomic_store_n(&thmTelemetryReady, 1u, __ATOMIC_RELEASE);
+			RDNA4LOG("dev: THM telemetry enabled (THM[0]=0x%x, cur_tmp=%#x, tach=%#x)", thmBase, tmpOff, tachOff);
+		} else {
+			RDNA4LOG("dev: THM[0]=0x%x outside BAR5 (%zu B) — telemetry disabled (fail-closed)", thmBase, rmmioSize);
+		}
+	} else {
+		RDNA4LOG("dev: THM IP block absent from discovery — telemetry disabled (fail-closed)");
+	}
 	RDNA4LOG("dev: context ready — MC base 0x%llx, region vram+[0x%llx, 0x%llx), GC base 0x%x MP0 base 0x%x MMHUB base 0x%x",
 	       dev.vramMcBase, dev.vramBase, dev.vramLimit, dev.ip.get(amdgpu::IPBlock::GC),
 	       dev.ip.get(amdgpu::IPBlock::MP0), dev.ip.get(amdgpu::IPBlock::MMHUB));

@@ -17,7 +17,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
@@ -143,6 +145,7 @@ public:
 	GARNET_R_IOGraphicsAccelerator2_322 newSharedUserClient() override;
 	GARNET_R_IOGraphicsAccelerator2_348 newCommandQueue() override;
 	GARNET_R_IOGraphicsAccelerator2_329 newDisplayPipe() override;
+	void _vslot336() override;   // slot 336: IOGraphicsAccelerator2::newStatistics()
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
 };
@@ -210,6 +213,13 @@ public:
 	void _vslot277() override;
 };
 
+// ABI 5: IOAccelStatistics2 subclass that appends Garnet.kext THM temperature & fan RPM to PerformanceStatistics.
+class GarnetStatistics : public IOAccelStatistics2 {
+	OSDeclareDefaultStructors(GarnetStatistics)
+public:
+	void _vslot36() override;    // slot 36: IOAccelStatistics2::writePerformanceStats(OSDictionary*, bool)
+};
+
 // aux 0.0.4 (M5): the monitor B framebuffer (GarnetFramebuffer design). A plain IOFramebuffer subclass (the SDK's class, size and slot count proven against the running
 // kernel by the generated header's static_assert and the layout gates). Exactly these overrides, nothing else: start (184), getVRAMRange (310), enableController (311), setDisplayMode (319), getStartupDisplayMode (322),
 // setAttribute (325), getAttribute (326), getConnectionCount (330), setAttributeForConnection (331), getAttributeForConnection (332), hasDDCConnect (344), getDDCBlock (345) and the pure virtuals getApertureRange (309),
@@ -261,6 +271,7 @@ GARNET_META(Garnet2DContext, IOAccel2DContext2)
 GARNET_META(GarnetSharedUserClient, IOAccelSharedUserClient2)
 GARNET_META(GarnetCommandQueue, IOAccelCommandQueue)
 GARNET_META(GarnetDisplayPipe, IOAccelDisplayPipe)
+GARNET_META(GarnetStatistics, IOAccelStatistics2)
 GARNET_META(GarnetFramebuffer, IOFramebuffer)
 
 // forwarders for the slots whose family symbol is not exported (generated: GARNET_FWD_DEFS_<Parent>): naked tail-jumps into the parent's own vtable slot
@@ -295,6 +306,41 @@ extern "C" __attribute__((used, visibility("hidden"))) uint64_t garnet_dp_perfor
 	return ((uint64_t (*)(GarnetDisplayPipe *, IOAccelDisplayPipeTransaction2 *))(garnet_ztvfam_IOAccelDisplayPipe[2 + 277]))(self, txn);
 }
 __attribute__((naked)) void GarnetDisplayPipe::_vslot277() { __asm__("jmp _garnet_dp_perform"); }
+
+// Slot 336 IOGraphicsAccelerator2::newStatistics() and slot 36 IOAccelStatistics2::writePerformanceStats(OSDictionary*, bool).
+// Both are placeholder slots in IOAccelFamily2_decl.h; naked tail-jumps preserve ABI arguments verbatim and gate via telemetry_enabled(gOps).
+typedef IOAccelStatistics2 *(*GarnetNewStatsFn)(IOGraphicsAccelerator2 *);
+extern "C" __attribute__((used, visibility("hidden"))) IOAccelStatistics2 *garnet_acc_new_stats(GarnetAccelerator *self) {
+	GARNET_AUX_ENTER(((GarnetNewStatsFn)(garnet_ztvfam_IOGraphicsAccelerator2[2 + 336]))(self));
+	const bool on = telemetry_enabled(gOps);
+	GarnetStatistics *mine = on ? OSTypeAlloc(GarnetStatistics) : nullptr;
+	if (stats_choice(on, mine != nullptr) == kStatsOurs) return mine;
+	return ((GarnetNewStatsFn)(garnet_ztvfam_IOGraphicsAccelerator2[2 + 336]))(self);
+}
+__attribute__((naked)) void GarnetAccelerator::_vslot336() { __asm__("jmp _garnet_acc_new_stats"); }
+
+typedef void (*GarnetWritePerfFn)(IOAccelStatistics2 *, OSDictionary *, bool);
+extern "C" __attribute__((used, visibility("hidden"))) void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *dict, bool reset) {
+	GARNET_AUX_ENTER_V();
+	((GarnetWritePerfFn)(garnet_ztvfam_IOAccelStatistics2[2 + 36]))(self, dict, reset);
+	if (!dict || !gCtx || !telemetry_enabled(gOps)) return;
+	int32_t tempC = 0;
+	uint32_t fanRpm = 0u, validMask = 0u;
+	if (gOps->get_telemetry(gCtx, &tempC, &fanRpm, &validMask) != 0) return;
+	if ((validMask & GARNET_TELEM_TEMP) != 0u) {
+		if (OSNumber *n = OSNumber::withNumber((uint64_t)(int64_t)tempC, 64)) {
+			dict->setObject("Temperature(C)", n);
+			n->release();
+		}
+	}
+	if ((validMask & GARNET_TELEM_FAN) != 0u) {
+		if (OSNumber *n = OSNumber::withNumber((uint64_t)fanRpm, 64)) {
+			dict->setObject("Fan Speed(RPM)", n);
+			n->release();
+		}
+	}
+}
+__attribute__((naked)) void GarnetStatistics::_vslot36() { __asm__("jmp _garnet_stats_write_perf"); }
 
 extern "C" kmod_info_t kmod_info;   // kmod_info.c (KMOD_EXPLICIT_DECL)
 static uintptr_t garnet_anchor() { return (uintptr_t)&garnet_anchor; }

@@ -128,7 +128,7 @@ constexpr bool ready_sticky_after(bool stickyNo, bool hangEvent) { return sticky
 
 // ---- the ops table's identity ---------------------------------------------------------------------------------------------
 constexpr uint32_t kOpsFlags = GARNET_METAL_F_SOFTWARE_ONLY;
-constexpr uint64_t kOpsCaps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER;
+constexpr uint64_t kOpsCaps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY;
 
 // ---- native_open (ops ABI 3+): 'GRNT' user-client route on GarnetAccelerator ----------------------------------------------
 // Returns an IOReturn (kOk = 0), never a bool. Order: type, live device, accelerator identity, active link.

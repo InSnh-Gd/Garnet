@@ -103,10 +103,10 @@ constexpr bool native_exempt(bool latchOn, uint32_t action, uint64_t arg) { retu
 // 0.0.659 (M6 Stage 1a, R4): with the garnet-m6 latch ON the interlock is LIFTED - the routing guard (garnet_multidisplay_route_pure.h) replaces it: a pipe on the monitor B's framebuffer never copies into the DP and a surface mapped to another instance is never presented.
 constexpr bool fb_interlock_refuses(uint32_t action, uint64_t arg, bool displayNubExists, bool m6On = false) { return !m6On && displayNubExists && (action == kActAdopt || (action == kActArm && arg == 1ull)); }
 
-// ---- the ops table shape (ABI 4 / 160 bytes in both display-on and display-off modes) -------------------------------------
+// ---- the ops table shape (ABI 5 / 168 bytes in both display-on and display-off modes) -------------------------------------
 struct OpsShape { uint32_t abi, size, dispFlags; };
 constexpr OpsShape ops_shape(bool latchOn) {
-    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V4, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V4, 0u };
+    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V5, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V5, 0u };
 }
 
 // ---- the factory mask -------------------------------------------------------------------------------------------------------------------------------------
