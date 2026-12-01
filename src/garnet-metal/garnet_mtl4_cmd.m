@@ -62,6 +62,8 @@ API_AVAILABLE(macos(26.0))
 - (BOOL)rdna4HasComputePool;
 - (VkResult)rdna4BeginCommand:(nonnull rdna4mtl4_command *)command;
 - (VkResult)rdna4OpenSegment:(nonnull rdna4mtl4_command *)command family:(rdna4mtl4_family)family;
+- (VkResult)rdna4BeginAuxiliaryCommandForFamily:(rdna4mtl4_family)family
+                                           out:(VkCommandBuffer _Nullable * _Nonnull)out;
 - (VkResult)rdna4EndCommand:(nonnull rdna4mtl4_command *)command;
 - (BOOL)rdna4Submit:(nonnull rdna4mtl4_command *)command;
 - (void)rdna4Unsubmit:(nonnull rdna4mtl4_command *)command;
@@ -138,6 +140,15 @@ API_AVAILABLE(macos(26.0))
         if (result != VK_SUCCESS) return result;
         command->segments[command->segment_count++] = (rdna4mtl4_segment){.command = vk, .family = actual};
         return VK_SUCCESS;
+    }
+}
+
+- (VkResult)rdna4BeginAuxiliaryCommandForFamily:(rdna4mtl4_family)family
+                                           out:(VkCommandBuffer _Nullable * _Nonnull)out {
+    @synchronized (self) {
+        if (!_pool.recording) return VK_NOT_READY;
+        rdna4mtl4_pool *target = (family == RDNA4MTL4_FAM_COMPUTE && _computePool.commands) ? &_computePool : &_pool;
+        return rdna4_mtl4_arena_begin(target, RDNA4R.dev, out);
     }
 }
 
@@ -242,6 +253,7 @@ API_AVAILABLE(macos(26.0))
                         maxCount:(uint32_t)maxCount
                         retained:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
+- (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (void)rdna4PublishSubmission:(uint64_t)epoch;
 - (void)rdna4Retire:(BOOL)submitted;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates;
@@ -293,12 +305,23 @@ API_AVAILABLE(macos(26.0))
 
 - (void)rdna4FinishActiveSegment {
     if (_activeRecording) {
-        if (![_activeRecording rdna4FinishMetal4Recording]) {
+        VkCommandBuffer linearInit = VK_NULL_HANDLE;
+        if ([_activeRecording rdna4NeedsMetal4LinearInit]) {
+            VkResult initRes = [_allocator rdna4BeginAuxiliaryCommandForFamily:[self rdna4CurrentFamily] out:&linearInit];
+            if (initRes != VK_SUCCESS) {
+                [_allocator rdna4Discard:&_recording];
+                _activeRecording = nil;
+                [NSException raise:NSInternalInconsistencyException
+                            format:@"Cannot allocate Metal 4 linear IOSurface init command (%d)", initRes];
+            }
+        }
+        if (![_activeRecording rdna4FinishMetal4RecordingWithLinearInit:linearInit]) {
             NSError *error = [_activeRecording rdna4Error];
             [_allocator rdna4Discard:&_recording];
             _activeRecording = nil;
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 recording failed: %@", error.localizedDescription];
         }
+        if (linearInit) _recording.segments[_recording.segment_count - 1].linear_init = linearInit;
         _activeRecording = nil;
     } else if (_recording.segment_count) {
         rdna4_host_visibility_barrier([self rdna4CurrentVk]);
@@ -407,6 +430,12 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
+
+- (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4CollectMetal4SurfaceIDs:surfaceIDs];
+    }
+}
 
 - (void)rdna4PublishSubmission:(uint64_t)epoch {
     @synchronized (self) {
@@ -702,8 +731,63 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     }
 }
 
+@protocol RDNA4MTL4TexturedDrawable <MTLDrawable>
+@property (readonly, nonatomic, nullable) id<MTLTexture> texture;
+@end
+
+static pthread_mutex_t rdna4_mtl4_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rdna4_mtl4_surfaces_cond = PTHREAD_COND_INITIALIZER;
+static rdna4mtl4_surface_tracker rdna4_mtl4_surfaces;
+static const void *const rdna4_mtl4_work_key = &rdna4_mtl4_work_key;
+static const void *const rdna4_mtl4_retire_key = &rdna4_mtl4_retire_key;
+
+static uint32_t rdna4_mtl4_validate_drawable(id<MTLDrawable> _Nullable drawable, id<MTLDevice> device) {
+    if (!drawable)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 drawable must not be nil"];
+    if (![drawable respondsToSelector:@selector(texture)]) return 0;
+    id<MTLTexture> texture = [(id<RDNA4MTL4TexturedDrawable>)drawable texture];
+    if (texture && texture.device != device)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 drawable belongs to a different device"];
+    if (texture && [texture isKindOfClass:RDNA4Texture.class]) {
+        IOSurfaceRef surface = [(RDNA4Texture *)texture rdna4UCSurface];
+        if (surface) return (uint32_t)IOSurfaceGetID(surface);
+    }
+    return 0;
+}
+
+static VkResult rdna4_mtl4_wait_surface(uint32_t surfaceID, uint64_t targetSeq, _Atomic int *queueFault) {
+    if (!surfaceID || !targetSeq) return VK_SUCCESS;
+    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
+    VkResult result = VK_SUCCESS;
+    for (;;) {
+        result = (VkResult)atomic_load(queueFault);
+        if (result != VK_SUCCESS) break;
+        if (rdna4mtl4_surface_is_done(&rdna4_mtl4_surfaces, surfaceID, targetSeq)) break;
+        const uint64_t now = rdna4_now();
+        if (now >= deadline) { result = VK_TIMEOUT; break; }
+        uint64_t remain = deadline - now;
+        if (remain > UINT64_C(50000000)) remain = UINT64_C(50000000);
+        struct timespec rel = { .tv_sec = (time_t)(remain / UINT64_C(1000000000)),
+                                .tv_nsec = (long)(remain % UINT64_C(1000000000)) };
+        (void)pthread_cond_timedwait_relative_np(&rdna4_mtl4_surfaces_cond, &rdna4_mtl4_surfaces_lock, &rel);
+    }
+    pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
+    return result;
+}
+
+// Presentation-sync seam: returns YES when an async drawable signal hook handles
+// synchronization; the baseline drains retirement synchronously in signalDrawable:.
+static BOOL rdna4_mtl4_try_async_drawable_signal(id<MTLDrawable> drawable,
+                                                 dispatch_queue_t workQueue,
+                                                 dispatch_queue_t retirementQueue,
+                                                 _Atomic int *fault) {
+    (void)drawable; (void)workQueue; (void)retirementQueue; (void)fault;
+    return NO;
+}
+
 @implementation RDNA4MTL4CommandQueue {
-    dispatch_queue_t _work, _retirement;
+    dispatch_queue_t _work, _retirement, _feedbackQueue;
     _Atomic int _fault;
     NSMutableSet<RDNA4ResidencySet *> *_residency;
     VkSemaphore _orderSem;
@@ -717,6 +801,9 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     _label = [descriptor.label copy];
     _work = dispatch_queue_create("garnet.metal4.queue", DISPATCH_QUEUE_SERIAL);
     _retirement = dispatch_queue_create("garnet.metal4.retirement", DISPATCH_QUEUE_SERIAL);
+    _feedbackQueue = descriptor.feedbackQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_queue_set_specific(_work, rdna4_mtl4_work_key, (__bridge void *)self, NULL);
+    dispatch_queue_set_specific(_retirement, rdna4_mtl4_retire_key, (__bridge void *)self, NULL);
     _residency = [NSMutableSet set];
     _order = (garnet_async_qorder_t){0, 0};
     atomic_init(&_lastSubmittedCompute, 0u);
@@ -783,7 +870,8 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
 - (void)rdna4Commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count
    feedbackDispatch:(nullable id<RDNA4MTL4FeedbackDispatch>)feedbackDispatch {
     if (!count) return;
-    if (!buffers || count > UINT32_MAX / RDNA4MTL4_MAX_SEGMENTS ||
+    if (!buffers || count > (UINT32_MAX - 2u) / (RDNA4MTL4_MAX_SEGMENTS * 2u) ||
+        count > SIZE_MAX / (RDNA4MTL4_MAX_SEGMENTS * 2u * sizeof(VkCommandBuffer)) ||
         count > SIZE_MAX / (RDNA4MTL4_MAX_SEGMENTS * sizeof(rdna4mtl4_segment)))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 command buffer array"];
     NSMutableArray<RDNA4MTL4CommandBuffer *> *batch = [NSMutableArray arrayWithCapacity:count];
@@ -853,6 +941,19 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
             }
         }
         for (RDNA4ResidencySet *set in _residency) [retained addObject:[set rdna4CommittedSnapshot]];
+        NSMutableSet<NSNumber *> *touchedSurfaces = [NSMutableSet set];
+        for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4CollectSurfaceIDs:touchedSurfaces];
+        uint64_t surfaceSeq = 0;
+        bool surfaceOverflowed = false;
+        if (touchedSurfaces.count) {
+            NSMutableData *sidData = [NSMutableData dataWithLength:touchedSurfaces.count * sizeof(uint32_t)];
+            uint32_t *sids = sidData.mutableBytes;
+            size_t sidCount = 0;
+            for (NSNumber *sid in touchedSurfaces) sids[sidCount++] = sid.unsignedIntValue;
+            pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
+            surfaceSeq = rdna4mtl4_surface_begin(&rdna4_mtl4_surfaces, sids, sidCount, &surfaceOverflowed);
+            pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
+        }
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
@@ -884,7 +985,7 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
             }
 
             // Build coalesced per-family submission runs, bracketing with timing markers when active.
-            const uint32_t maxCmds = totalSegments + 2u;
+            const uint32_t maxCmds = totalSegments * 2u + 2u;
             NSMutableData *cmdData = [NSMutableData dataWithLength:maxCmds * sizeof(VkCommandBuffer)];
             NSMutableData *runData = [NSMutableData dataWithLength:maxCmds * sizeof(RDNA4MTL4SubmitRun)];
             VkCommandBuffer *runCmds = cmdData.mutableBytes;
@@ -895,11 +996,13 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
                 runs[runCount++] = (RDNA4MTL4SubmitRun){0u, 1u, timingFamily};
             }
             for (uint32_t i = 0; i < totalSegments; ++i) {
+                const uint32_t add = flatSegs[i].linear_init ? 2u : 1u;
                 if (runCount && runs[runCount - 1].family == flatSegs[i].family) {
-                    runs[runCount - 1].count++;
+                    runs[runCount - 1].count += add;
                 } else {
-                    runs[runCount++] = (RDNA4MTL4SubmitRun){cmdCount, 1u, flatSegs[i].family};
+                    runs[runCount++] = (RDNA4MTL4SubmitRun){cmdCount, add, flatSegs[i].family};
                 }
+                if (flatSegs[i].linear_init) runCmds[cmdCount++] = flatSegs[i].linear_init;
                 runCmds[cmdCount++] = flatSegs[i].command;
             }
             if (timing.queries) {
@@ -985,9 +1088,15 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
                     if (fence) rdna4_fence_give(fence);
                     for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4Retire:submitted];
                 }
+                if (surfaceSeq) {
+                    pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
+                    rdna4mtl4_surface_end(&rdna4_mtl4_surfaces, surfaceSeq, surfaceOverflowed);
+                    pthread_cond_broadcast(&rdna4_mtl4_surfaces_cond);
+                    pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
+                }
                 if (feedbackDispatch) {
                     RDNA4MTL4CommitFeedback *feedback = [[RDNA4MTL4CommitFeedback alloc] initWithResult:retired start:times[0] end:times[1]];
-                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    dispatch_async(self->_feedbackQueue, ^{
                         [feedbackDispatch executeBlocksWithCommitFeedback:feedback];
                     });
                 }
@@ -1035,8 +1144,40 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
     }
 }
 
-- (void)signalDrawable:(id<MTLDrawable>)drawable { (void)drawable; [self doesNotRecognizeSelector:_cmd]; }
-- (void)waitForDrawable:(id<MTLDrawable>)drawable { (void)drawable; [self doesNotRecognizeSelector:_cmd]; }
+- (void)signalDrawable:(id<MTLDrawable>)drawable {
+    (void)rdna4_mtl4_validate_drawable(drawable, _device);
+    if (atomic_load(&_fault) != VK_SUCCESS) return;
+    if (rdna4_mtl4_try_async_drawable_signal(drawable, _work, _retirement, &_fault)) return;
+    // Avoid self-deadlock if invoked from this queue's own worker or retirement queue.
+    if (dispatch_get_specific(rdna4_mtl4_retire_key) == (__bridge void *)self ||
+        dispatch_get_specific(rdna4_mtl4_work_key) == (__bridge void *)self)
+        return;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(_work, ^{
+        dispatch_async(self->_retirement, ^{
+            dispatch_semaphore_signal(done);
+        });
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) != 0) {
+        atomic_store(&_fault, VK_TIMEOUT);
+        RDNA4LOG_ERR("Metal 4 queue signalDrawable timed out");
+    }
+}
+
+- (void)waitForDrawable:(id<MTLDrawable>)drawable {
+    const uint32_t surfaceID = rdna4_mtl4_validate_drawable(drawable, _device);
+    uint64_t waitSeq = 0;
+    if (surfaceID) {
+        pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
+        waitSeq = rdna4mtl4_surface_wait_target(&rdna4_mtl4_surfaces, surfaceID);
+        pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
+    }
+    if (!waitSeq) return;
+    dispatch_async(_work, ^{
+        VkResult result = rdna4_mtl4_wait_surface(surfaceID, waitSeq, &self->_fault);
+        if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
+    });
+}
 - (void)updateTextureMappings:(id<MTLTexture>)texture heap:(nullable id<MTLHeap>)heap
     operations:(const MTL4UpdateSparseTextureMappingOperation[_Nonnull])operations count:(NSUInteger)count {
     (void)texture; (void)heap; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];

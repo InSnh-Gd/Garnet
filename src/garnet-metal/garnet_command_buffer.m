@@ -57,6 +57,19 @@ static rdna4crc_rec_t *rdna4s_crc_check(RDNA4Texture *dt, int slot, uint64_t seq
 // 11h.6 IOSurface coherency. Path (a) stays in GENERAL after its first submitted transition. Path (b) uploads at first use and copies
 // back after writes. Uploads run outside render passes, and both paths make writes visible to the host before completing.
 // Both run at GPU execution time, so CPU writes made before commit are seen and the CPU sees the result after the completion handler / waitUntilCompleted.
+static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
+    return ([texture height] - 1) * [texture rdna4IOSBytesPerRow] + [texture width] * [texture bytesPerPixel];
+}
+static NSUInteger rdna4_linear_init_scratch_length(RDNA4CommandSegment *segment) {
+    NSUInteger scratchLength = 0;
+    if (!segment) return 0;
+    for (RDNA4Texture *texture in segment->touches) {
+        if (![texture rdna4IOSLinearNeedsInit]) continue;
+        const NSUInteger bytes = rdna4_linear_image_span(texture);
+        scratchLength = MAX(scratchLength, bytes);
+    }
+    return scratchLength;
+}
 static void rdna4_ios_linear_init(VkCommandBuffer cmd, RDNA4Texture *texture, RDNA4Buffer *saved, NSUInteger bytes) {
     rdna4_full_barrier(cmd);
     VkBufferCopy copy = { .srcOffset = [texture rdna4IOSOffset], .dstOffset = [saved rdna4VkOffset], .size = bytes };
@@ -72,6 +85,15 @@ static void rdna4_ios_linear_init(VkCommandBuffer cmd, RDNA4Texture *texture, RD
     VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+}
+static BOOL rdna4_record_linear_images(VkCommandBuffer init, RDNA4CommandSegment *segment, RDNA4Buffer *saved, NSError **error) {
+    for (RDNA4Texture *texture in segment->touches)
+        if ([texture rdna4IOSLinearNeedsInit])
+            rdna4_ios_linear_init(init, texture, saved, rdna4_linear_image_span(texture));
+    VkResult result = vkEndCommandBuffer(init);
+    if (result == VK_SUCCESS) return YES;
+    if (error) *error = rdna4_err(55, [NSString stringWithFormat:@"IOSurface initialization command end = %d", result]);
+    return NO;
 }
 static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
     VkCommandBuffer cmd = [cb vk];
@@ -658,14 +680,23 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     _pser = rdna4_fence_open();
     return _pser ? self : nil;
 }
-- (BOOL)rdna4FinishMetal4Recording {
+- (BOOL)rdna4NeedsMetal4LinearInit {
+    return rdna4_linear_init_scratch_length(_curSegment) != 0;
+}
+- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit {
     _ended = YES;
     if (_encErr) return NO;
-    for (RDNA4Texture *texture in _curSegment->touches) {
-        if ([texture rdna4IOSLinearNeedsInit]) {
-            [self rdna4Fail:@"Metal 4 recording cannot initialize a linear IOSurface"];
+    const NSUInteger scratchLength = rdna4_linear_init_scratch_length(_curSegment);
+    if (scratchLength) {
+        NSError *initErr = nil;
+        RDNA4Buffer *saved = linearInit ? [[RDNA4Buffer alloc] initWithDevice:[self device] length:scratchLength
+            options:MTLResourceStorageModePrivate | RDNA4_OPT_NOZERO error:&initErr] : nil;
+        if (!saved || !rdna4_record_linear_images(linearInit, _curSegment, saved, &initErr)) {
+            [self rdna4Fail:initErr.localizedDescription ?: @"Metal 4 linear IOSurface initialization failed"];
             return NO;
         }
+        [_curSegment->commandRefs addObject:saved];
+        _curSegment->linearInit = linearInit;
     }
     [self rdna4FlushEventWrites:_vk];
     if (_encErr) return NO;
@@ -680,14 +711,25 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     _curSegment->ended = YES;
     return YES;
 }
+- (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs {
+    for (RDNA4Texture *texture in _iot) {
+        IOSurfaceRef surface = [texture rdna4UCSurface];
+        if (surface) [surfaceIDs addObject:@((uint32_t)IOSurfaceGetID(surface))];
+    }
+}
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
     _submitAttempted = YES;
     _curSegment->submitted = YES;
     _curSegment->argumentSubmissionEpoch = epoch;
+    if (_curSegment->linearInit) {
+        for (RDNA4Texture *texture in _curSegment->touches)
+            if ([texture rdna4IOSLinearNeedsInit]) [texture rdna4IOSLinearDidSubmit];
+    }
     for (id intent in _curSegment->argumentIntents) rdna4_argument_sampler_submit(intent, epoch);
 }
 - (void)rdna4RetireMetal4Recording {
     _curSegment->vk = _vk = VK_NULL_HANDLE;
+    _curSegment->linearInit = VK_NULL_HANDLE;
     _curSegment->done = YES;
     [self rdna4SignalSegment:_curSegment];
     [self rdna4PoolDone];
@@ -2072,17 +2114,8 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     });
 }
 
-static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
-    return ([texture height] - 1) * [texture rdna4IOSBytesPerRow] + [texture width] * [texture bytesPerPixel];
-}
-
 - (BOOL)rdna4PrepareLinearImages:(RDNA4CommandSegment *)segment error:(NSError **)error {
-    NSUInteger scratchLength = 0;
-    for (RDNA4Texture *texture in segment->touches) {
-        if (![texture rdna4IOSLinearNeedsInit]) continue;
-        const NSUInteger bytes = rdna4_linear_image_span(texture);
-        scratchLength = MAX(scratchLength, bytes);
-    }
+    const NSUInteger scratchLength = rdna4_linear_init_scratch_length(segment);
     if (!scratchLength) return YES;
     RDNA4Buffer *saved = [[RDNA4Buffer alloc] initWithDevice:[self device] length:scratchLength
         options:MTLResourceStorageModePrivate | RDNA4_OPT_NOZERO error:error];
@@ -2108,16 +2141,10 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
         result = vkBeginCommandBuffer(init, &begin);
     }
     if (result != VK_SUCCESS) {
-        *error = rdna4_err(55, [NSString stringWithFormat:@"IOSurface initialization command begin = %d", result]);
+        if (error) *error = rdna4_err(55, [NSString stringWithFormat:@"IOSurface initialization command begin = %d", result]);
         return NO;
     }
-    for (RDNA4Texture *texture in segment->touches)
-        if ([texture rdna4IOSLinearNeedsInit])
-            rdna4_ios_linear_init(init, texture, saved, rdna4_linear_image_span(texture));
-    result = vkEndCommandBuffer(init);
-    if (result == VK_SUCCESS) return YES;
-    *error = rdna4_err(55, [NSString stringWithFormat:@"IOSurface initialization command end = %d", result]);
-    return NO;
+    return rdna4_record_linear_images(init, segment, saved, error);
 }
 
 - (BOOL)rdna4AdvanceWithQueue:(RDNA4CommandQueue *)queue {

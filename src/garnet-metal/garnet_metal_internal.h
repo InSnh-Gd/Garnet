@@ -1311,7 +1311,9 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (void)rdna4NoteShaderFallback;
 - (VkCommandBuffer)vk;
 - (instancetype)initWithMetal4Device:(id<MTLDevice>)device command:(VkCommandBuffer)command;
-- (BOOL)rdna4FinishMetal4Recording;
+- (BOOL)rdna4NeedsMetal4LinearInit;
+- (BOOL)rdna4FinishMetal4RecordingWithLinearInit:(VkCommandBuffer)linearInit;
+- (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch;
 - (void)rdna4RetireMetal4Recording;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4Metal4FenceUpdates;

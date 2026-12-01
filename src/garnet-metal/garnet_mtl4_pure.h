@@ -17,6 +17,7 @@ typedef enum {
 
 typedef struct {
     VkCommandBuffer command;
+    VkCommandBuffer linear_init;
     rdna4mtl4_family family;
 } rdna4mtl4_segment;
 
@@ -365,6 +366,90 @@ static inline bool rdna4mtl4_fence_batch_plan(
         }
     }
     *external_count = total_external;
+    return true;
+}
+
+enum { RDNA4MTL4_MAX_SURFACE_INFLIGHT = 64 };
+
+typedef struct {
+    uint32_t surface_id;
+    uint64_t seq;
+} rdna4mtl4_surface_ref;
+
+typedef struct {
+    uint64_t next_seq;
+    uint32_t count;
+    uint32_t overflow_count;
+    uint64_t overflow_seq;
+    rdna4mtl4_surface_ref refs[RDNA4MTL4_MAX_SURFACE_INFLIGHT];
+} rdna4mtl4_surface_tracker;
+
+static inline uint64_t rdna4mtl4_surface_begin(rdna4mtl4_surface_tracker *tracker,
+                                               const uint32_t *surface_ids, size_t count,
+                                               bool *overflowed) {
+    if (overflowed) *overflowed = false;
+    if (!surface_ids || !count) return 0;
+    bool has_any = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (surface_ids[i]) { has_any = true; break; }
+    }
+    if (!has_any || tracker->next_seq == UINT64_MAX) return 0;
+    const uint64_t seq = ++tracker->next_seq;
+    bool ovf = false;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t sid = surface_ids[i];
+        if (!sid) continue;
+        bool dup = false;
+        for (size_t j = 0; j < i; ++j) {
+            if (surface_ids[j] == sid) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (tracker->count < RDNA4MTL4_MAX_SURFACE_INFLIGHT) {
+            tracker->refs[tracker->count++] = (rdna4mtl4_surface_ref){sid, seq};
+        } else {
+            ovf = true;
+        }
+    }
+    if (ovf) {
+        ++tracker->overflow_count;
+        tracker->overflow_seq = seq;
+        if (overflowed) *overflowed = true;
+    }
+    return seq;
+}
+
+static inline void rdna4mtl4_surface_end(rdna4mtl4_surface_tracker *tracker,
+                                         uint64_t seq, bool overflowed) {
+    if (!seq) return;
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < tracker->count; ++i) {
+        if (tracker->refs[i].seq != seq) tracker->refs[out++] = tracker->refs[i];
+    }
+    tracker->count = out;
+    if (overflowed && tracker->overflow_count) {
+        if (--tracker->overflow_count == 0) tracker->overflow_seq = 0;
+    }
+}
+
+static inline uint64_t rdna4mtl4_surface_wait_target(const rdna4mtl4_surface_tracker *tracker,
+                                                     uint32_t surface_id) {
+    if (!surface_id) return 0;
+    uint64_t target = tracker->overflow_count ? tracker->overflow_seq : 0;
+    for (uint32_t i = 0; i < tracker->count; ++i) {
+        if (tracker->refs[i].surface_id == surface_id && tracker->refs[i].seq > target)
+            target = tracker->refs[i].seq;
+    }
+    return target;
+}
+
+static inline bool rdna4mtl4_surface_is_done(const rdna4mtl4_surface_tracker *tracker,
+                                             uint32_t surface_id, uint64_t target_seq) {
+    if (!surface_id || !target_seq) return true;
+    if (tracker->overflow_count && target_seq <= tracker->overflow_seq) return false;
+    for (uint32_t i = 0; i < tracker->count; ++i) {
+        if (tracker->refs[i].surface_id == surface_id && tracker->refs[i].seq <= target_seq)
+            return false;
+    }
     return true;
 }
 

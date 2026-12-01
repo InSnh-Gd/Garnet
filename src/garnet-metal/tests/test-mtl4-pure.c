@@ -334,6 +334,72 @@ static void test_fence_batch_dependency_plan(void) {
     }
 }
 
+static void test_surface_inflight_tracker(void) {
+    rdna4mtl4_surface_tracker tracker = {0};
+    bool overflowed = true;
+    assert(rdna4mtl4_surface_wait_target(&tracker, 0) == 0);
+    assert(rdna4mtl4_surface_wait_target(&tracker, 42) == 0);
+    assert(rdna4mtl4_surface_is_done(&tracker, 42, 0));
+    assert(rdna4mtl4_surface_is_done(&tracker, 0, 99));
+
+    // Zero-only or empty batches do not allocate sequence numbers.
+    const uint32_t zeros[] = {0, 0};
+    assert(rdna4mtl4_surface_begin(&tracker, NULL, 0, &overflowed) == 0 && !overflowed);
+    assert(rdna4mtl4_surface_begin(&tracker, zeros, 2, &overflowed) == 0 && !overflowed);
+    assert(tracker.next_seq == 0 && tracker.count == 0);
+
+    // Duplicate IDs deduplicate; distinct surfaces remain independent.
+    const uint32_t batch1[] = {42, 0, 42, 77};
+    const uint64_t seq1 = rdna4mtl4_surface_begin(&tracker, batch1, 4, &overflowed);
+    assert(seq1 == 1 && !overflowed && tracker.count == 2);
+    assert(rdna4mtl4_surface_wait_target(&tracker, 42) == 1);
+    assert(rdna4mtl4_surface_wait_target(&tracker, 77) == 1);
+    assert(rdna4mtl4_surface_wait_target(&tracker, 99) == 0);
+    assert(!rdna4mtl4_surface_is_done(&tracker, 42, 1));
+    assert(rdna4mtl4_surface_is_done(&tracker, 99, 1));
+
+    // Out-of-order retirement across two batches on the same surface stays pending until both finish.
+    const uint32_t batch2[] = {42};
+    const uint64_t seq2 = rdna4mtl4_surface_begin(&tracker, batch2, 1, &overflowed);
+    assert(seq2 == 2 && !overflowed);
+    const uint64_t target = rdna4mtl4_surface_wait_target(&tracker, 42);
+    assert(target == 2);
+
+    // A later batch committed after the wait snapshot does not block completion of target=2.
+    const uint64_t seq3 = rdna4mtl4_surface_begin(&tracker, batch2, 1, &overflowed);
+    assert(seq3 == 3 && !overflowed);
+    rdna4mtl4_surface_end(&tracker, seq2, false);
+    assert(!rdna4mtl4_surface_is_done(&tracker, 42, target));
+    rdna4mtl4_surface_end(&tracker, seq1, false);
+    assert(rdna4mtl4_surface_is_done(&tracker, 42, target));
+    assert(!rdna4mtl4_surface_is_done(&tracker, 42, seq3));
+    rdna4mtl4_surface_end(&tracker, seq3, false);
+    assert(rdna4mtl4_surface_is_done(&tracker, 42, seq3));
+    assert(tracker.count == 0);
+
+    // Table overflow fails closed conservatively until overflowing batches retire.
+    uint64_t seqs[RDNA4MTL4_MAX_SURFACE_INFLIGHT + 2];
+    bool ovfs[RDNA4MTL4_MAX_SURFACE_INFLIGHT + 2];
+    for (uint32_t i = 0; i < RDNA4MTL4_MAX_SURFACE_INFLIGHT + 2; ++i) {
+        const uint32_t sid = 1000u + i;
+        seqs[i] = rdna4mtl4_surface_begin(&tracker, &sid, 1, &ovfs[i]);
+        assert(seqs[i] > 0);
+        assert(ovfs[i] == (i >= RDNA4MTL4_MAX_SURFACE_INFLIGHT));
+    }
+    const uint32_t overflowSid = 1000u + RDNA4MTL4_MAX_SURFACE_INFLIGHT + 1u;
+    const uint64_t ovfTarget = rdna4mtl4_surface_wait_target(&tracker, overflowSid);
+    assert(ovfTarget == seqs[RDNA4MTL4_MAX_SURFACE_INFLIGHT + 1u]);
+    assert(!rdna4mtl4_surface_is_done(&tracker, overflowSid, ovfTarget));
+    // Retiring the newer overflow batch first keeps the older overflow batch blocking.
+    rdna4mtl4_surface_end(&tracker, seqs[RDNA4MTL4_MAX_SURFACE_INFLIGHT + 1u], ovfs[RDNA4MTL4_MAX_SURFACE_INFLIGHT + 1u]);
+    assert(!rdna4mtl4_surface_is_done(&tracker, overflowSid, ovfTarget));
+    rdna4mtl4_surface_end(&tracker, seqs[RDNA4MTL4_MAX_SURFACE_INFLIGHT], ovfs[RDNA4MTL4_MAX_SURFACE_INFLIGHT]);
+    assert(rdna4mtl4_surface_is_done(&tracker, overflowSid, ovfTarget));
+    for (uint32_t i = 0; i < RDNA4MTL4_MAX_SURFACE_INFLIGHT; ++i)
+        rdna4mtl4_surface_end(&tracker, seqs[i], ovfs[i]);
+    assert(tracker.count == 0 && tracker.overflow_count == 0 && tracker.overflow_seq == 0);
+}
+
 int main(void) {
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
@@ -345,6 +411,7 @@ int main(void) {
     test_narrow_compute_barrier_mask_table();
     test_encoder_family_and_segment_routing();
     test_fence_batch_dependency_plan();
-    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, and batch fences passed");
+    test_surface_inflight_tracker();
+    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, batch fences, and surface tracking passed");
     return 0;
 }
