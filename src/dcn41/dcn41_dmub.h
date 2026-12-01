@@ -1,24 +1,5 @@
-/*
- * dcn41_dmub.h - DMUB (display microcontroller) access for DCN 4.1: read-only state probe, the GPINT register
- * channel, the inbox1 command ring, and byte-exact builders for the VBIOS-service commands that enable an output.
- *
- * NOT WIRED INTO ANY BUILD YET. Same rules as dcn41.h: C11/C++17, no heap, no floating point, every register from
- * dcn41_regs.h. DMUB register layout and probing rules.
- *
- * Linux references (238650ef6c7c, MIT):
- *   ABI and ring        display/dmub/inc/dmub_cmd.h (struct dmub_cmd_header, union dmub_rb_cmd, dmub_rb_*),
- *                       include/atomfirmware.h (the *_parameters_v1_x payloads)
- *   register access     display/dmub/src/dmub_dcn401.c (reset, gpint, inbox1 pointers, boot status)
- *   service logic       display/dmub/src/dmub_srv.c (send_gpint_command, fb_cmd_queue/_execute, wait_for_idle)
- *   command builders    display/dc/bios/command_table2.c (encoder_control_digx_v1_5, transmitter_control_v1_7,
- *                       set_pixel_clock_v7, enable_disp_power_gating_v2_1), dc/dc_dmub_srv.c (query caps)
- * Layout: dcn41_dmub_layout.h holds _Static_asserts GENERATED from Linux's own headers (tools/dcn41/gen_dmub_layout.py)
- * for every struct size, field offset, header bit position and enum value below.
- * Byte and register equivalence: tools/dcn41/harness.py (dmub scenarios) against Linux's compiled command_table2.c,
- * dmub_srv.c and dmub_dcn401.c.
- */
-#ifndef RDNA4_DCN41_DMUB_H
-#define RDNA4_DCN41_DMUB_H
+#ifndef DCN41_DMUB_API_H
+#define DCN41_DMUB_API_H
 
 #include "dcn41.h"
 
@@ -26,232 +7,219 @@
 extern "C" {
 #endif
 
-/* ---- ABI constants (dmub_cmd.h) ------------------------------------------------------------------------ */
-#define DCN41_DMUB_CMD_SIZE 64u                   /* DMUB_RB_CMD_SIZE */
-#define DCN41_DMUB_RB_SIZE (64u * 128u)           /* DMUB_RB_SIZE = DMUB_RB_CMD_SIZE * DMUB_RB_MAX_ENTRY */
-#define DCN41_DMUB_CMD_QUERY_FEATURE_CAPS 6u      /* DMUB_CMD__QUERY_FEATURE_CAPS */
-#define DCN41_DMUB_CMD_VBIOS 128u                 /* DMUB_CMD__VBIOS */
-#define DCN41_DMUB_VBIOS_DIGX_ENCODER_CONTROL 0u
+/* Command slot and ring-buffer dimensions */
+#define DCN41_DMUB_CMD_SIZE 64u
+#define DCN41_DMUB_RB_SIZE  (64u * 128u)
+
+/* Inbox command types and VBIOS subtypes */
+#define DCN41_DMUB_CMD_QUERY_FEATURE_CAPS        6u
+#define DCN41_DMUB_CMD_VBIOS                     128u
+#define DCN41_DMUB_VBIOS_DIGX_ENCODER_CONTROL    0u
 #define DCN41_DMUB_VBIOS_DIG1_TRANSMITTER_CONTROL 1u
-#define DCN41_DMUB_VBIOS_SET_PIXEL_CLOCK 2u
+#define DCN41_DMUB_VBIOS_SET_PIXEL_CLOCK         2u
 #define DCN41_DMUB_VBIOS_ENABLE_DISP_POWER_GATING 3u
-#define DCN41_DMUB_FW_META_MAGIC 0x444D5542u      /* "DMUB" */
+
+/* Firmware trailer magic and GPINT constants */
+#define DCN41_DMUB_FW_META_MAGIC          0x444D5542u
 #define DCN41_DMUB_GPINT_STOP_FW_RESPONSE 0xDEADDEADu
-#define DCN41_DMUB_GPINT_GET_FW_VERSION 1u        /* DMUB_GPINT__GET_FW_VERSION: "Queries the firmware version." */
-#define DCN41_DMUB_GPINT_STOP_FW 2u               /* DMUB_GPINT__STOP_FW */
+#define DCN41_DMUB_GPINT_GET_FW_VERSION   1u
+#define DCN41_DMUB_GPINT_STOP_FW          2u
 
-#define DCN41_DMUB_CW0_BASE 0x60000000u
-#define DCN41_DMUB_CW1_BASE 0x61000000u
-#define DCN41_DMUB_CW3_BASE 0x63000000u
-#define DCN41_DMUB_CW5_BASE 0x65000000u
-#define DCN41_DMUB_CW6_BASE 0x66000000u
-#define DCN41_DMUB_TRACE_ENTRY_OFFSET 16u
-#define DCN41_DMUB_OUTBOX0_TRACE_BASE (0xa0000000u + DCN41_DMUB_TRACE_ENTRY_OFFSET)
+/* DMCUB internal address-space bases */
+#define DCN41_DMUB_CW0_BASE            0x60000000u
+#define DCN41_DMUB_CW1_BASE            0x61000000u
+#define DCN41_DMUB_CW3_BASE            0x63000000u
+#define DCN41_DMUB_CW4_BASE            0x64000000u
+#define DCN41_DMUB_CW5_BASE            0x65000000u
+#define DCN41_DMUB_CW6_BASE            0x66000000u
+#define DCN41_DMUB_REGION4_INBOX1_BASE 0x80000000u
+#define DCN41_DMUB_TRACE_ENTRY_OFFSET  16u
+#define DCN41_DMUB_OUTBOX0_TRACE_BASE  (0xa0000000u + DCN41_DMUB_TRACE_ENTRY_OFFSET)
 
-/* struct dmub_cmd_header bit positions (encoded explicitly; dcn41_dmub_layout.h checks them against Linux's bitfields) */
-#define DCN41_DMUB_HDR_TYPE_SHIFT 0u
-#define DCN41_DMUB_HDR_TYPE_MASK 0x000000FFu
-#define DCN41_DMUB_HDR_SUB_TYPE_SHIFT 8u
-#define DCN41_DMUB_HDR_SUB_TYPE_MASK 0x0000FF00u
-#define DCN41_DMUB_HDR_RET_STATUS_MASK 0x00010000u
+/* Command header bit definitions */
+#define DCN41_DMUB_HDR_TYPE_SHIFT            0u
+#define DCN41_DMUB_HDR_TYPE_MASK             0x000000FFu
+#define DCN41_DMUB_HDR_SUB_TYPE_SHIFT        8u
+#define DCN41_DMUB_HDR_SUB_TYPE_MASK         0x0000FF00u
+#define DCN41_DMUB_HDR_RET_STATUS_MASK       0x00010000u
 #define DCN41_DMUB_HDR_MULTI_CMD_PENDING_MASK 0x00020000u
-#define DCN41_DMUB_HDR_IS_REG_BASED_MASK 0x00040000u
-#define DCN41_DMUB_HDR_PAYLOAD_BYTES_SHIFT 24u
-#define DCN41_DMUB_HDR_PAYLOAD_BYTES_MASK 0x3F000000u
+#define DCN41_DMUB_HDR_IS_REG_BASED_MASK     0x00040000u
+#define DCN41_DMUB_HDR_PAYLOAD_BYTES_SHIFT   24u
+#define DCN41_DMUB_HDR_PAYLOAD_BYTES_MASK    0x3F000000u
 
-/* union dmub_gpint_data_register (DMCUB_GPINT_DATAIN1): param[15:0], command_code[27:16], status[31:28] */
-#define DCN41_DMUB_GPINT_PARAM_MASK 0x0000FFFFu
+/* GPINT mailbox bit definitions */
+#define DCN41_DMUB_GPINT_PARAM_MASK    0x0000FFFFu
 #define DCN41_DMUB_GPINT_COMMAND_SHIFT 16u
-#define DCN41_DMUB_GPINT_COMMAND_MASK 0x0FFF0000u
-#define DCN41_DMUB_GPINT_STATUS_SHIFT 28u
-#define DCN41_DMUB_GPINT_STATUS_MASK 0xF0000000u
+#define DCN41_DMUB_GPINT_COMMAND_MASK  0x0FFF0000u
+#define DCN41_DMUB_GPINT_STATUS_SHIFT  28u
+#define DCN41_DMUB_GPINT_STATUS_MASK   0xF0000000u
 
-/* union dmub_fw_boot_status (DMCUB_SCRATCH0) */
-#define DCN41_DMUB_BOOT_DAL_FW 0x001u
-#define DCN41_DMUB_BOOT_MAILBOX_RDY 0x002u
+/* SCRATCH0 boot status flags */
+#define DCN41_DMUB_BOOT_DAL_FW              0x001u
+#define DCN41_DMUB_BOOT_MAILBOX_RDY         0x002u
 #define DCN41_DMUB_BOOT_OPTIMIZED_INIT_DONE 0x004u
-#define DCN41_DMUB_BOOT_RESTORE_REQUIRED 0x008u
-#define DCN41_DMUB_BOOT_DEFER_LOAD 0x010u
-#define DCN41_DMUB_BOOT_FAMS_ENABLED 0x020u
-#define DCN41_DMUB_BOOT_DETECTION_REQUIRED 0x040u
-#define DCN41_DMUB_BOOT_HW_POWER_INIT_DONE 0x080u
+#define DCN41_DMUB_BOOT_RESTORE_REQUIRED    0x008u
+#define DCN41_DMUB_BOOT_DEFER_LOAD          0x010u
+#define DCN41_DMUB_BOOT_FAMS_ENABLED        0x020u
+#define DCN41_DMUB_BOOT_DETECTION_REQUIRED  0x040u
+#define DCN41_DMUB_BOOT_HW_POWER_INIT_DONE  0x080u
 #define DCN41_DMUB_BOOT_ONO_REGIONS_ENABLED 0x100u
 
-/* union dmub_fw_boot_options (DMCUB_SCRATCH14) */
-#define DCN41_DMUB_BOOT_OPT_PEMU_ENV (1u << 0)
-#define DCN41_DMUB_BOOT_OPT_FPGA_ENV (1u << 1)
-#define DCN41_DMUB_BOOT_OPT_OPTIMIZED_INIT (1u << 2)
-#define DCN41_DMUB_BOOT_OPT_SKIP_PHY_ACCESS (1u << 3)
-#define DCN41_DMUB_BOOT_OPT_DISABLE_CLK_GATE (1u << 4)
+/* SCRATCH14 boot option bits */
+#define DCN41_DMUB_BOOT_OPT_PEMU_ENV                (1u << 0)
+#define DCN41_DMUB_BOOT_OPT_FPGA_ENV                (1u << 1)
+#define DCN41_DMUB_BOOT_OPT_OPTIMIZED_INIT          (1u << 2)
+#define DCN41_DMUB_BOOT_OPT_SKIP_PHY_ACCESS         (1u << 3)
+#define DCN41_DMUB_BOOT_OPT_DISABLE_CLK_GATE        (1u << 4)
 #define DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ (1u << 5)
-#define DCN41_DMUB_BOOT_OPT_Z10_DISABLE (1u << 6)
+#define DCN41_DMUB_BOOT_OPT_Z10_DISABLE             (1u << 6)
 
-/* firmware address-space constants of the two mailbox mappings (dmub_srv.c DMUB_CW4_BASE; dmub_dcn20.c setup_mailbox
- * writes 0x80000000 to DMCUB_INBOX1_BASE_ADDRESS when the inbox is uncached and mapped through REGION4) */
-#define DCN41_DMUB_CW4_BASE 0x64000000u
-#define DCN41_DMUB_REGION4_INBOX1_BASE 0x80000000u
-
-#pragma pack(push, 1)
-/* union dmub_rb_cmd: one 64-byte ring entry */
-struct dcn41_dmub_cmd {
+/* Firmware ABI wire-format structures (byte-packed, little-endian) */
+struct __attribute__((packed)) dcn41_dmub_cmd {
     uint32_t header;
-    uint8_t payload[60];
+    uint8_t  payload[60];
 };
-/* struct dig_encoder_stream_setup_parameters_v1_5 (atomfirmware.h) */
-struct dcn41_dmub_encoder_stream_setup_v1_5 {
-    uint8_t digid, action, digmode, lanenum;
+
+struct __attribute__((packed)) dcn41_dmub_encoder_stream_setup_v1_5 {
+    uint8_t  digid;
+    uint8_t  action;
+    uint8_t  digmode;
+    uint8_t  lanenum;
     uint32_t pclk_10khz;
-    uint8_t bitpercolor, dplinkrate_270mhz;
-    uint8_t reserved[2];
+    uint8_t  bitpercolor;
+    uint8_t  dplinkrate_270mhz;
+    uint8_t  reserved[2];
 };
-/* struct dmub_dig_transmitter_control_data_v1_7 (dmub_cmd.h) */
-struct dcn41_dmub_transmitter_control_v1_7 {
-    uint8_t phyid, action, mode_laneset, lanenum;
-    uint32_t symclk;                     /* symclk_10khz, or symclk_Hz for FRL (a union in Linux) */
-    uint8_t hpdsel, digfe_sel, connobj_id, hpo_instance, txffe_lane_sel, skip_phy_ssc_reduction;
-    uint8_t reserved2[2];
+
+struct __attribute__((packed)) dcn41_dmub_transmitter_control_v1_7 {
+    uint8_t  phyid;
+    uint8_t  action;
+    uint8_t  mode_laneset;
+    uint8_t  lanenum;
+    uint32_t symclk;
+    uint8_t  hpdsel;
+    uint8_t  digfe_sel;
+    uint8_t  connobj_id;
+    uint8_t  hpo_instance;
+    uint8_t  txffe_lane_sel;
+    uint8_t  skip_phy_ssc_reduction;
+    uint8_t  reserved2[2];
     uint32_t reserved3[11];
 };
-/* struct set_pixel_clock_parameter_v1_7 (atomfirmware.h) */
-struct dcn41_dmub_set_pixel_clock_v1_7 {
+
+struct __attribute__((packed)) dcn41_dmub_set_pixel_clock_v1_7 {
     uint32_t pixclk_100hz;
-    uint8_t pll_id, encoderobjid, encoder_mode, miscinfo, crtc_id, deep_color_ratio;
-    uint8_t reserved1[2];
+    uint8_t  pll_id;
+    uint8_t  encoderobjid;
+    uint8_t  encoder_mode;
+    uint8_t  miscinfo;
+    uint8_t  crtc_id;
+    uint8_t  deep_color_ratio;
+    uint8_t  reserved1[2];
     uint32_t reserved2;
 };
-/* struct enable_disp_power_gating_parameters_v2_1 (atomfirmware.h) */
-struct dcn41_dmub_disp_power_gating_v2_1 {
-    uint8_t disp_pipe_id, enable;
+
+struct __attribute__((packed)) dcn41_dmub_disp_power_gating_v2_1 {
+    uint8_t disp_pipe_id;
+    uint8_t enable;
     uint8_t padding[2];
 };
-/* struct dmub_feature_caps (dmub_cmd.h), the QUERY_FEATURE_CAPS reply payload */
-struct dcn41_dmub_feature_caps {
-    uint8_t psr, fw_assisted_mclk_switch_ver;
+
+struct __attribute__((packed)) dcn41_dmub_feature_caps {
+    uint8_t psr;
+    uint8_t fw_assisted_mclk_switch_ver;
     uint8_t reserved[4];
-    uint8_t subvp_psr_support, gecc_enable, replay_supported;
+    uint8_t subvp_psr_support;
+    uint8_t gecc_enable;
+    uint8_t replay_supported;
     uint8_t replay_reserved[3];
-    uint8_t abm_aux_backlight_support, lsdma_support_in_dmu;
+    uint8_t abm_aux_backlight_support;
+    uint8_t lsdma_support_in_dmu;
 };
-/* struct dmub_fw_meta_info (dmub_cmd.h): at DMUB_FW_META_OFFSET (0x24) from the end of a firmware image */
-struct dcn41_dmub_fw_meta_info {
-    uint32_t magic_value, fw_region_size, trace_buffer_size, fw_version;
-    uint8_t dal_fw;
-    uint8_t reserved[3];
+
+struct __attribute__((packed)) dcn41_dmub_fw_meta_info {
+    uint32_t magic_value;
+    uint32_t fw_region_size;
+    uint32_t trace_buffer_size;
+    uint32_t fw_version;
+    uint8_t  dal_fw;
+    uint8_t  reserved[3];
     uint32_t shared_state_size;
-    uint16_t shared_state_features, reserved2;
+    uint16_t shared_state_features;
+    uint16_t reserved2;
     uint32_t feature_bits;
 };
-#pragma pack(pop)
 
-/* ---- read-only probe ------------------------------------------------------------------------------------ */
 enum dcn41_dmub_verdict {
-    DCN41_DMUB_ALIVE_IDLE = 0,       /* enabled, not in reset, powered up (dmub_dcn35_is_hw_powered_up: mailbox_rdy, plus
-                                      * hw_power_init_done when dal_fw; VBIOS firmware has dal_fw 0), pointers equal */
-    DCN41_DMUB_ALIVE_BUSY,           /* as above but RPTR != WPTR */
-    DCN41_DMUB_NOT_RUNNING,          /* DMCUB_ENABLE clear */
-    DCN41_DMUB_IN_RESET,             /* DMCUB_SOFT_RESET set */
-    DCN41_DMUB_NOT_READY,            /* enabled but not powered up: mailbox_rdy clear, or dal_fw without hw_power_init_done */
-    DCN41_DMUB_RING_INSANE           /* size 0, not a multiple of 64, above 64 KiB, or a pointer beyond the size */
+    DCN41_DMUB_ALIVE_IDLE = 0,
+    DCN41_DMUB_ALIVE_BUSY,
+    DCN41_DMUB_NOT_RUNNING,
+    DCN41_DMUB_IN_RESET,
+    DCN41_DMUB_NOT_READY,
+    DCN41_DMUB_RING_INSANE
 };
 
 enum dcn41_dmub_ring_map {
     DCN41_DMUB_MAP_UNKNOWN = 0,
-    DCN41_DMUB_MAP_CW4,              /* INBOX1_BASE inside the enabled REGION3_CW4 window (cached inbox) */
-    DCN41_DMUB_MAP_REGION4           /* INBOX1_BASE 0x80000000 and REGION4 enabled (uncached inbox, older firmware) */
+    DCN41_DMUB_MAP_CW4,
+    DCN41_DMUB_MAP_REGION4
 };
 
 struct dcn41_dmub_state {
-    uint32_t cntl, cntl2, sec_cntl, scratch0, scratch7, scratch14, scratch15, gpint_datain1, fault_addr;
-    uint32_t inbox1_base, inbox1_size, inbox1_wptr, inbox1_rptr;
-    uint32_t outbox1_base, outbox1_size, outbox1_wptr, outbox1_rptr;
-    uint32_t cw4_offset, cw4_offset_high, cw4_base, cw4_top;
-    uint32_t region4_offset, region4_offset_high, region4_top;
-    uint32_t fb_location_base, fb_location_top, fb_offset;
-    uint8_t enabled, soft_reset, dal_fw, mailbox_rdy;
-    uint8_t verdict;                 /* enum dcn41_dmub_verdict */
-    uint8_t ring_map;                /* enum dcn41_dmub_ring_map */
-    uint64_t ring_addr;              /* the window OFFSET value + (INBOX1_BASE - window base): GPU address of ring byte 0 */
-    uint64_t fb_base_mc;             /* DCN_VM_FB_LOCATION_BASE << 24 */
+    uint32_t cntl;
+    uint32_t cntl2;
+    uint32_t sec_cntl;
+    uint32_t scratch0;
+    uint32_t scratch7;
+    uint32_t scratch14;
+    uint32_t scratch15;
+    uint32_t gpint_datain1;
+    uint32_t fault_addr;
+    uint32_t inbox1_base;
+    uint32_t inbox1_size;
+    uint32_t inbox1_wptr;
+    uint32_t inbox1_rptr;
+    uint32_t outbox1_base;
+    uint32_t outbox1_size;
+    uint32_t outbox1_wptr;
+    uint32_t outbox1_rptr;
+    uint32_t cw4_offset;
+    uint32_t cw4_offset_high;
+    uint32_t cw4_base;
+    uint32_t cw4_top;
+    uint32_t region4_offset;
+    uint32_t region4_offset_high;
+    uint32_t region4_top;
+    uint32_t fb_location_base;
+    uint32_t fb_location_top;
+    uint32_t fb_offset;
+    uint8_t  enabled;
+    uint8_t  soft_reset;
+    uint8_t  dal_fw;
+    uint8_t  mailbox_rdy;
+    uint8_t  verdict;
+    uint8_t  ring_map;
+    uint64_t ring_addr;
+    uint64_t fb_base_mc;
 };
-/* Reads only (27 registers, no write, no delay). Classifies the firmware and locates the inbox1 ring. */
-int dcn41_dmub_probe(struct dcn41_dev *dev, struct dcn41_dmub_state *st);
-/* Containment only: neither this nor dcn41_dmub_probe proves firmware recovery. */
-bool dcn41_dmub_ring_in_vram_reservation(const struct dcn41_dmub_state *st, uint64_t vram_size,
-                                        uint64_t reserve_vram_off, uint32_t reserve_size);
 
-/* ---- GPINT: the register command channel ----------------------------------------------------------------- */
-/* dmub_srv_send_gpint_command: DATAIN1 = status 1 | command << 16 | param; then up to timeout_us times udelay(1) and
- * compare DATAIN1 with the status nibble cleared. DCN41_E_TIMEOUT if never acknowledged. */
-int dcn41_dmub_gpint(struct dcn41_dev *dev, uint32_t command, uint16_t param, uint32_t timeout_us);
-/* dmub_dcn401_get_gpint_response: DMCUB_SCRATCH7 */
-int dcn41_dmub_gpint_response(struct dcn41_dev *dev, uint32_t *response);
-
-/* ---- the inbox1 ring -------------------------------------------------------------------------------------- */
-typedef uint32_t (*dcn41_mem_read32_fn)(void *cookie, uint64_t gpu_addr);
-typedef void (*dcn41_mem_write32_fn)(void *cookie, uint64_t gpu_addr, uint32_t value);
+typedef uint32_t (*dcn41_mem_read32_fn)(void *ctx, uint64_t mc);
+typedef void (*dcn41_mem_write32_fn)(void *ctx, uint64_t mc, uint32_t val);
 
 struct dcn41_dmub_ring {
-    struct dcn41_dev *dev;
-    dcn41_mem_read32_fn mread;
+    struct dcn41_dev    *dev;
+    dcn41_mem_read32_fn  mread;
     dcn41_mem_write32_fn mwrite;
-    void *mcookie;
-    uint64_t ring_addr;              /* GPU address of ring byte 0 (dcn41_dmub_state.ring_addr) */
-    uint32_t capacity;               /* DMCUB_INBOX1_SIZE */
-    uint32_t wptr;                   /* dmub->inbox1.rb.wrpt: our last written pointer */
-    uint32_t rptr;                   /* dmub->inbox1.rb.rptr: last hardware read pointer seen */
-    uint32_t submitted, reported;
-    uint32_t magic;
+    void                *mcookie;
+    uint64_t             ring_addr;
+    uint32_t             capacity;
+    uint32_t             wptr;
+    uint32_t             rptr;
+    uint32_t             submitted;
+    uint32_t             reported;
+    uint32_t             magic;
 };
 
-/* Attach to a live, idle ring: requires verdict ALIVE_IDLE and a known mapping. Adopts the hardware pointers the way
- * dmub_srv_sync_inbox1 does. No register writes. */
-int dcn41_dmub_ring_attach(struct dcn41_dmub_ring *ring, struct dcn41_dev *dev, const struct dcn41_dmub_state *st,
-                           dcn41_mem_read32_fn mread, dcn41_mem_write32_fn mwrite, void *mcookie);
-/* dmub_rb_full: one entry is always unusable */
-bool dcn41_dmub_ring_full(const struct dcn41_dmub_ring *ring);
-/* Queue and execute one command (dmub_srv_fb_cmd_queue + dmub_srv_fb_cmd_execute): refuses if the hardware WPTR no longer
- * equals ours (someone else wrote), or the ring is full; writes the 16 dwords at wptr, reads them back and refuses on any
- * mismatch WITHOUT moving WPTR, then writes DMCUB_INBOX1_WPTR. */
-int dcn41_dmub_ring_submit(struct dcn41_dmub_ring *ring, const struct dcn41_dmub_cmd *cmd);
-/* Under caller serialization, stage and verify all entries before publishing them with one WPTR write. */
-int dcn41_dmub_ring_submit_batch(struct dcn41_dmub_ring *ring, const struct dcn41_dmub_cmd *cmds, uint32_t count);
-/* dmub_srv_wait_for_idle: poll DMCUB_INBOX1_RPTR (udelay(1) between polls) until it equals our WPTR. */
-int dcn41_dmub_ring_wait_idle(struct dcn41_dmub_ring *ring, uint32_t timeout_us);
-/* dmub_rb_get_return_data: the entry just behind RPTR, for commands sent with ret_status set. */
-int dcn41_dmub_ring_return_data(struct dcn41_dmub_ring *ring, struct dcn41_dmub_cmd *out);
-
-/* ---- command builders (byte-identical to command_table2.c for the same ATOM-level inputs) ------------------ */
-uint32_t dcn41_dmub_header(uint32_t type, uint32_t sub_type, uint32_t payload_bytes, bool ret_status);
-void dcn41_dmub_cmd_zero(struct dcn41_dmub_cmd *cmd);
-/* encoder_control_digx_v1_5: pixel_clock_khz / 10, scaled 30/24, 36/24 or 48/24 for HDMI at 10, 12, 16 bpc. */
-void dcn41_dmub_build_encoder_control(struct dcn41_dmub_cmd *cmd, uint8_t digid, uint8_t action, uint8_t digmode,
-                                      uint8_t lanenum, uint32_t pixel_clock_khz, uint8_t atom_bitpercolor,
-                                      bool is_hdmi);
-/* transmitter_control_v1_7: symclk = pixel_clock_khz / 10 (the symbol clock DC passes; see the design note). */
-void dcn41_dmub_build_transmitter_control(struct dcn41_dmub_cmd *cmd, uint8_t phyid, uint8_t action,
-                                          uint8_t mode_laneset, uint8_t lanenum, uint32_t pixel_clock_khz,
-                                          uint8_t hpdsel, uint8_t digfe_sel, uint8_t connobj_id,
-                                          uint8_t hpo_instance, uint8_t skip_phy_ssc_reduction);
-void dcn41_dmub_build_set_pixel_clock(struct dcn41_dmub_cmd *cmd, uint32_t pixclk_100hz, uint8_t pll_id,
-                                      uint8_t encoderobjid, uint8_t encoder_mode, uint8_t miscinfo, uint8_t crtc_id,
-                                      uint8_t deep_color_ratio);
-void dcn41_dmub_build_disp_power_gating(struct dcn41_dmub_cmd *cmd, uint8_t disp_pipe_id, uint8_t enable);
-/* dc_dmub_srv_query_caps_cmd: ret_status 1, payload sizeof(struct dmub_cmd_query_feature_caps_data) */
-void dcn41_dmub_build_query_feature_caps(struct dcn41_dmub_cmd *cmd);
-
-/* ---- decoding helpers (pure) ----------------------------------------------------------------------------- */
-/* dmub_get_fw_meta_info_from_blob: union dmub_fw_meta (64 bytes) ends meta_offset bytes before the blob's end; its first
- * dword must be DMUB_FW_META_MAGIC. The bss_data blob uses meta_offset 0x24 (DMUB_FW_META_OFFSET); an inst_const blob is
- * scanned at 0..15 (dcn41_dmub_fw_meta_scan). DCN41_E_ARG if too small or no magic. */
-int dcn41_dmub_fw_meta_from_blob(const uint8_t *blob, uint32_t size, uint32_t meta_offset,
-                                 struct dcn41_dmub_fw_meta_info *out);
-int dcn41_dmub_fw_meta_scan(const uint8_t *blob, uint32_t size, struct dcn41_dmub_fw_meta_info *out);
-/* Accept exactly the signed PSP LOAD_IP_FW slice, excluding the common file header.
- * On success, report the size excluding the PSP header/footer if code_bytes is non-null. */
-int dcn41_dmub_fw_meta_from_psp(const uint8_t *signed_blob, uint32_t signed_bytes,
-                                struct dcn41_dmub_fw_meta_info *out, uint32_t *code_bytes);
-
-/* ---- VBIOS -> DAL DMUB handoff hardware helpers (dmub_dcn401.c) ------------------------------------------- */
 struct dcn41_dmub_window {
     uint64_t gpu_addr;
     uint32_t base;
@@ -259,23 +227,86 @@ struct dcn41_dmub_window {
 };
 
 struct dcn41_dmub_handoff_windows {
-    struct dcn41_dmub_window cw0, cw1, cw2, cw3, cw4, cw5, cw6, region6;
-    uint32_t inbox1_base, inbox1_size;
-    uint32_t outbox1_base, outbox1_size;
-    uint32_t outbox0_base, outbox0_size;
+    struct dcn41_dmub_window cw0;
+    struct dcn41_dmub_window cw1;
+    struct dcn41_dmub_window cw2;
+    struct dcn41_dmub_window cw3;
+    struct dcn41_dmub_window cw4;
+    struct dcn41_dmub_window cw5;
+    struct dcn41_dmub_window cw6;
+    struct dcn41_dmub_window region6;
+    uint32_t                 inbox1_base;
+    uint32_t                 inbox1_size;
+    uint32_t                 outbox1_base;
+    uint32_t                 outbox1_size;
+    uint32_t                 outbox0_base;
+    uint32_t                 outbox0_size;
 };
 
-/* Read-only preflight: CC_DC_PIPE_DIS.DC_DMCUB_ENABLE (dmub_dcn401_is_supported). */
-int dcn41_dmub_is_supported(struct dcn41_dev *dev, bool *supported);
-/* Caller must exclusively own GPINT throughout. E_STATE means no register was written. */
-int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t timeout_us);
-/* Read-only check that DMCUB_ENABLE == 0 and DMCUB_SOFT_RESET == 1 (e.g. after PSP LOAD_IP_FW). */
+/* Probe, VRAM bounds, and GPINT mailbox */
+bool dcn41_dmub_ring_in_vram_reservation(const struct dcn41_dmub_state *state,
+                                         uint64_t vram_bytes,
+                                         uint64_t res_off, uint64_t res_bytes);
+int  dcn41_dmub_probe(struct dcn41_dev *dev, struct dcn41_dmub_state *state);
+int  dcn41_dmub_gpint(struct dcn41_dev *dev, uint32_t cmd_code,
+                      uint16_t param, uint32_t limit_us);
+int  dcn41_dmub_gpint_response(struct dcn41_dev *dev, uint32_t *out_val);
+
+/* Inbox1 ring submission and completion */
+int  dcn41_dmub_ring_attach(struct dcn41_dmub_ring *ring, struct dcn41_dev *dev,
+                            const struct dcn41_dmub_state *state,
+                            dcn41_mem_read32_fn rfn, dcn41_mem_write32_fn wfn,
+                            void *ctx);
+bool dcn41_dmub_ring_full(const struct dcn41_dmub_ring *ring);
+int  dcn41_dmub_ring_submit_batch(struct dcn41_dmub_ring *ring,
+                                  const struct dcn41_dmub_cmd *cmds,
+                                  uint32_t count);
+int  dcn41_dmub_ring_submit(struct dcn41_dmub_ring *ring,
+                            const struct dcn41_dmub_cmd *cmd);
+int  dcn41_dmub_ring_wait_idle(struct dcn41_dmub_ring *ring, uint32_t limit_us);
+int  dcn41_dmub_ring_return_data(const struct dcn41_dmub_ring *ring,
+                                 struct dcn41_dmub_cmd *out_cmd);
+
+/* Pure command builders */
+uint32_t dcn41_dmub_header(uint8_t type, uint8_t sub, uint8_t bytes, bool ret);
+void     dcn41_dmub_cmd_zero(struct dcn41_dmub_cmd *cmd);
+void     dcn41_dmub_build_encoder_control(struct dcn41_dmub_cmd *cmd,
+                                          uint8_t digid, uint8_t action,
+                                          uint8_t digmode, uint8_t lanenum,
+                                          uint32_t pclk_khz, uint8_t bpc_atom,
+                                          bool hdmi);
+void     dcn41_dmub_build_transmitter_control(struct dcn41_dmub_cmd *cmd,
+                                              uint8_t phyid, uint8_t action,
+                                              uint8_t mode_laneset, uint8_t lanenum,
+                                              uint32_t pclk_khz, uint8_t hpdsel,
+                                              uint8_t digfe_sel, uint8_t connobj_id,
+                                              uint8_t hpo_instance, bool skip_ssc);
+void     dcn41_dmub_build_set_pixel_clock(struct dcn41_dmub_cmd *cmd,
+                                          uint32_t pclk_100hz, uint8_t pll_id,
+                                          uint8_t enc_obj, uint8_t enc_mode,
+                                          uint8_t misc, uint8_t crtc, uint8_t dcr);
+void     dcn41_dmub_build_disp_power_gating(struct dcn41_dmub_cmd *cmd,
+                                            uint8_t pipe_id, bool en);
+void     dcn41_dmub_build_query_feature_caps(struct dcn41_dmub_cmd *cmd);
+
+/* Firmware metadata parsers */
+int dcn41_dmub_fw_meta_from_blob(const uint8_t *buf, uint32_t len, uint32_t tail_off,
+                                 struct dcn41_dmub_fw_meta_info *out);
+int dcn41_dmub_fw_meta_scan(const uint8_t *buf, uint32_t len,
+                            struct dcn41_dmub_fw_meta_info *out);
+int dcn41_dmub_fw_meta_from_psp(const uint8_t *signed_buf, uint32_t signed_len,
+                                struct dcn41_dmub_fw_meta_info *out,
+                                uint32_t *out_code_len);
+
+/* VBIOS-to-DAL firmware handoff helpers */
+int dcn41_dmub_is_supported(struct dcn41_dev *dev, bool *out_sup);
 int dcn41_dmub_verify_reset(struct dcn41_dev *dev);
-/* PSP mode: CW0/CW1 and the security reset are not programmed by this helper. */
-int dcn41_dmub_program_windows(struct dcn41_dev *dev, const struct dcn41_dmub_handoff_windows *w);
-/* Write DMCUB_SCRATCH14 (union dmub_fw_boot_options) while DMCUB is disabled and held in reset. */
-int dcn41_dmub_write_boot_options(struct dcn41_dev *dev, uint32_t boot_options);
-int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_version, uint32_t timeout_us);
+int dcn41_dmub_write_boot_options(struct dcn41_dev *dev, uint32_t opts);
+int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t limit_us);
+int dcn41_dmub_program_windows(struct dcn41_dev *dev,
+                               const struct dcn41_dmub_handoff_windows *cfg);
+int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_ver,
+                                uint32_t limit_us);
 
 #ifdef __cplusplus
 }
@@ -283,4 +314,4 @@ int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_version, uin
 
 #include "dcn41_dmub_layout.h"
 
-#endif /* RDNA4_DCN41_DMUB_H */
+#endif /* DCN41_DMUB_API_H */

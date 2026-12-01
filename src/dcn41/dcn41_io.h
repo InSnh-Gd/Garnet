@@ -1,99 +1,109 @@
-/*
- * dcn41_io.h - internal register primitives of the dcn41 layer (not part of the public API).
- *
- * Each primitive reproduces the register-level behaviour of the Linux DC helper it names (dc/dc_helper.c,
- * dc/dm_services.h, 238650ef6c7c), because the trace harness compares our reads and writes one for one:
- *   dcn41_update  REG_UPDATE*  -> generic_reg_update_ex: one read, then one write of (v & ~mask) | bits
- *   dcn41_set     REG_SET*     -> generic_reg_set_ex:    one write of (init & ~mask) | bits, no read
- *   dcn41_get     REG_GET*     -> generic_reg_get:       one read, (v & mask) >> shift
- *   dcn41_wait    REG_WAIT     -> generic_reg_wait:      read; compare; between tries msleep(d/1000) if d >= 1000
- *                                                        else udelay(d); tries = max_try + 1 reads at most
- * `bits` is always the field value already shifted and masked: DCN41_FV(REG, FIELD, value).
- * Every address passes through dcn41_abs(), which returns DCN41_BAD_OFFSET for an unknown offset or base; the public
- * functions validate instances before the first primitive, so a BAD address here is a programming error and is
- * refused without I/O.
- */
-#ifndef RDNA4_DCN41_IO_H
-#define RDNA4_DCN41_IO_H
+#ifndef DCN41_IO_INLINE_H
+#define DCN41_IO_INLINE_H
 
 #include "dcn41.h"
 
-#define DCN41_FV(REG, FIELD, value) \
-    ((((uint32_t)(value)) << REG##__##FIELD##__SHIFT) & REG##__##FIELD##_MASK)
-#define DCN41_FG(REG, FIELD, regval) \
-    ((((uint32_t)(regval)) & REG##__##FIELD##_MASK) >> REG##__##FIELD##__SHIFT)
-#define DCN41_M(REG, FIELD) (REG##__##FIELD##_MASK)
+/* Pack, unpack, mask, and resolve DCN register fields and addresses */
+#define DCN41_FV(REG, FIELD, val) \
+    (((uint32_t)(val) << REG##__##FIELD##__SHIFT) & REG##__##FIELD##_MASK)
 
-static inline bool dcn41_ready(const struct dcn41_dev *dev)
-{
-    return dev && dev->magic == DCN41_DEV_MAGIC && dev->rreg && dev->wreg && dev->udelay;
-}
+#define DCN41_FG(REG, FIELD, word) \
+    (((uint32_t)(word) & REG##__##FIELD##_MASK) >> REG##__##FIELD##__SHIFT)
 
-static inline int dcn41_read(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t *v)
-{
-    if (abs_dword == DCN41_BAD_OFFSET)
-        return DCN41_E_WINDOW;
-    *v = dev->rreg(dev->cookie, abs_dword);
-    return DCN41_OK;
-}
+#define DCN41_M(REG, FIELD) \
+    (REG##__##FIELD##_MASK)
 
-static inline int dcn41_write(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t v)
-{
-    if (abs_dword == DCN41_BAD_OFFSET)
-        return DCN41_E_WINDOW;
-    dev->wreg(dev->cookie, abs_dword, v);
-    return DCN41_OK;
-}
+#define DCN41_ADDR_I(dev, R, idx) \
+    dcn41_abs((dev), R(idx), R##_BASE_IDX)
 
-static inline int dcn41_update(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t mask, uint32_t bits)
-{
-    uint32_t v = 0;
-    int rc = dcn41_read(dev, abs_dword, &v);
-    if (rc)
-        return rc;
-    return dcn41_write(dev, abs_dword, (v & ~mask) | bits);
-}
+#define DCN41_ADDR(dev, R) \
+    dcn41_abs((dev), R, R##_BASE_IDX)
 
-static inline int dcn41_set(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t init, uint32_t mask, uint32_t bits)
+static inline bool dcn41_ready(const struct dcn41_dev *d)
 {
-    return dcn41_write(dev, abs_dword, (init & ~mask) | bits);
-}
-
-static inline int dcn41_get(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t mask, uint32_t shift, uint32_t *field)
-{
-    uint32_t v = 0;
-    int rc = dcn41_read(dev, abs_dword, &v);
-    if (rc)
-        return rc;
-    *field = (v & mask) >> shift;
-    return DCN41_OK;
-}
-
-static inline int dcn41_wait(struct dcn41_dev *dev, uint32_t abs_dword, uint32_t mask, uint32_t shift,
-                             uint32_t condition, uint32_t delay_us, uint32_t max_try)
-{
-    uint32_t i, field = 0;
-    if (abs_dword == DCN41_BAD_OFFSET)
-        return DCN41_E_WINDOW;
-    for (i = 0; i <= max_try; i++) {
-        int rc;
-        if (i) {
-            if (delay_us >= 1000)
-                dev->udelay(dev->cookie, (delay_us / 1000) * 1000);
-            else if (delay_us > 0)
-                dev->udelay(dev->cookie, delay_us);
-        }
-        rc = dcn41_get(dev, abs_dword, mask, shift, &field);
-        if (rc)
-            return rc;
-        if (field == condition)
-            return DCN41_OK;
+    if (d == NULL) {
+        return false;
     }
-    return DCN41_E_TIMEOUT;
+    if (d->magic != DCN41_DEV_MAGIC) {
+        return false;
+    }
+    return (d->rreg != NULL) && (d->wreg != NULL) && (d->udelay != NULL);
 }
 
-/* absolute address of an instanced register: R is the generated name without its (i) */
-#define DCN41_ADDR_I(dev, R, i) dcn41_abs((dev), R(i), R##_BASE_IDX)
-#define DCN41_ADDR(dev, R) dcn41_abs((dev), R, R##_BASE_IDX)
+static inline int dcn41_read(struct dcn41_dev *d, uint32_t reg, uint32_t *out)
+{
+    if (reg == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+    *out = d->rreg(d->cookie, reg);
+    return DCN41_OK;
+}
 
-#endif /* RDNA4_DCN41_IO_H */
+static inline int dcn41_write(struct dcn41_dev *d, uint32_t reg, uint32_t val)
+{
+    if (reg == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+    d->wreg(d->cookie, reg, val);
+    return DCN41_OK;
+}
+
+static inline int dcn41_update(struct dcn41_dev *d, uint32_t reg,
+                               uint32_t field_mask, uint32_t shifted_val)
+{
+    uint32_t existing = 0u;
+    int rc = dcn41_read(d, reg, &existing);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    return dcn41_write(d, reg, (existing & ~field_mask) | shifted_val);
+}
+
+static inline int dcn41_set(struct dcn41_dev *d, uint32_t reg, uint32_t base_val,
+                            uint32_t field_mask, uint32_t shifted_val)
+{
+    return dcn41_write(d, reg, (base_val & ~field_mask) | shifted_val);
+}
+
+static inline int dcn41_get(struct dcn41_dev *d, uint32_t reg,
+                            uint32_t field_mask, uint32_t field_shift, uint32_t *out)
+{
+    uint32_t raw_word = 0u;
+    int rc = dcn41_read(d, reg, &raw_word);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    *out = (raw_word & field_mask) >> field_shift;
+    return DCN41_OK;
+}
+
+static inline int dcn41_wait(struct dcn41_dev *d, uint32_t reg,
+                             uint32_t field_mask, uint32_t field_shift,
+                             uint32_t target, uint32_t wait_us, uint32_t retries)
+{
+    if (reg == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+    for (uint32_t iter = 0u; ; ++iter) {
+        if (iter > 0u) {
+            if (wait_us >= 1000u) {
+                d->udelay(d->cookie, (wait_us / 1000u) * 1000u);
+            } else if (wait_us > 0u) {
+                d->udelay(d->cookie, wait_us);
+            }
+        }
+        uint32_t sampled = 0u;
+        int rc = dcn41_get(d, reg, field_mask, field_shift, &sampled);
+        if (rc != DCN41_OK) {
+            return rc;
+        }
+        if (sampled == target) {
+            return DCN41_OK;
+        }
+        if (iter == retries) {
+            return DCN41_E_TIMEOUT;
+        }
+    }
+}
+
+#endif /* DCN41_IO_INLINE_H */

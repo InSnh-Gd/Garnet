@@ -1,140 +1,208 @@
-/*
- * dcn41_core.c - device setup, address resolution and refresh arithmetic for the dcn41 layer. See dcn41.h.
- */
 #include "dcn41_io.h"
 
-#pragma GCC poison float double   /* after the includes: <stddef.h> itself names long double */
+#pragma GCC poison float double
 
-int dcn41_dev_init(struct dcn41_dev *dev, void *cookie, dcn41_rreg_fn rreg, dcn41_wreg_fn wreg,
-                   dcn41_udelay_fn udelay, const uint32_t seg[DCN41_NUM_SEGS], uint32_t mmio_dwords, uint32_t flags)
+#define DCN41_MC_ADDR_LIMIT (1ull << 48)
+
+static void core_zero_mem(void *dst, size_t nbytes)
 {
-    static const uint32_t expected[DCN41_NUM_SEGS] = {
-        DCN41_SEG0_EXPECTED, DCN41_SEG1_EXPECTED, DCN41_SEG2_EXPECTED, DCN41_SEG3_EXPECTED, DCN41_SEG4_EXPECTED,
-    };
-    uint32_t i;
-
-    if (!dev)
-        return DCN41_E_ARG;
-    for (i = 0; i < sizeof(*dev); i++)
-        ((uint8_t *)dev)[i] = 0;
-    if (!rreg || !wreg || !udelay || !seg || mmio_dwords == 0)
-        return DCN41_E_ARG;
-    if (!(flags & DCN41_F_ALLOW_OTHER_BASES)) {
-        for (i = 0; i < DCN41_NUM_SEGS; i++)
-            if (seg[i] != expected[i])
-                return DCN41_E_BASES;
+    volatile uint8_t *cursor = (volatile uint8_t *)dst;
+    for (size_t i = 0u; i < nbytes; ++i) {
+        cursor[i] = 0u;
     }
-    for (i = 0; i < DCN41_NUM_SEGS; i++) {
-        uint32_t max_off = 0;
-        if (!(DCN41_BASE_IDX_USED_MASK & (1u << i)))
-            continue;
+}
+
+static uint32_t core_max_offset_for_seg(uint32_t seg_idx)
+{
+    switch (seg_idx) {
+    case 0u:
 #ifdef DCN41_MAX_OFFSET_BASE0
-        if (i == 0) max_off = DCN41_MAX_OFFSET_BASE0;
+        return DCN41_MAX_OFFSET_BASE0;
+#else
+        return 0u;
 #endif
+    case 1u:
 #ifdef DCN41_MAX_OFFSET_BASE1
-        if (i == 1) max_off = DCN41_MAX_OFFSET_BASE1;
+        return DCN41_MAX_OFFSET_BASE1;
+#else
+        return 0u;
 #endif
+    case 2u:
 #ifdef DCN41_MAX_OFFSET_BASE2
-        if (i == 2) max_off = DCN41_MAX_OFFSET_BASE2;
+        return DCN41_MAX_OFFSET_BASE2;
+#else
+        return 0u;
 #endif
+    case 3u:
 #ifdef DCN41_MAX_OFFSET_BASE3
-        if (i == 3) max_off = DCN41_MAX_OFFSET_BASE3;
+        return DCN41_MAX_OFFSET_BASE3;
+#else
+        return 0u;
 #endif
+    case 4u:
 #ifdef DCN41_MAX_OFFSET_BASE4
-        if (i == 4) max_off = DCN41_MAX_OFFSET_BASE4;
+        return DCN41_MAX_OFFSET_BASE4;
+#else
+        return 0u;
 #endif
-        if (seg[i] == 0 || (uint64_t)seg[i] + max_off >= mmio_dwords)
+    default:
+        return 0u;
+    }
+}
+
+int dcn41_dev_init(struct dcn41_dev *d, void *ctx,
+                   dcn41_rreg_fn rfn, dcn41_wreg_fn wfn, dcn41_udelay_fn ufn,
+                   const uint32_t segs[DCN41_NUM_SEGS],
+                   uint32_t bar_dwords, uint32_t init_flags)
+{
+    static const uint32_t expected_bases[DCN41_NUM_SEGS] = {
+        DCN41_SEG0_EXPECTED,
+        DCN41_SEG1_EXPECTED,
+        DCN41_SEG2_EXPECTED,
+        DCN41_SEG3_EXPECTED,
+        DCN41_SEG4_EXPECTED
+    };
+
+    if (d == NULL) {
+        return DCN41_E_ARG;
+    }
+    core_zero_mem(d, sizeof(*d));
+
+    if (rfn == NULL || wfn == NULL || ufn == NULL || segs == NULL || bar_dwords == 0u) {
+        return DCN41_E_ARG;
+    }
+
+    if ((init_flags & DCN41_F_ALLOW_OTHER_BASES) == 0u) {
+        for (uint32_t i = 0u; i < DCN41_NUM_SEGS; ++i) {
+            if (segs[i] != expected_bases[i]) {
+                return DCN41_E_BASES;
+            }
+        }
+    }
+
+    for (uint32_t s = 0u; s < DCN41_NUM_SEGS; ++s) {
+        if ((DCN41_BASE_IDX_USED_MASK & (1u << s)) == 0u) {
+            continue;
+        }
+        uint32_t span_max = core_max_offset_for_seg(s);
+        if (segs[s] == 0u || (uint64_t)segs[s] + (uint64_t)span_max >= (uint64_t)bar_dwords) {
             return DCN41_E_WINDOW;
+        }
     }
-    dev->cookie = cookie;
-    dev->rreg = rreg;
-    dev->wreg = wreg;
-    dev->udelay = udelay;
-    for (i = 0; i < DCN41_NUM_SEGS; i++)
-        dev->seg[i] = seg[i];
-    dev->mmio_dwords = mmio_dwords;
-    dev->flags = flags;
-    dev->magic = DCN41_DEV_MAGIC;
+
+    d->cookie = ctx;
+    d->rreg = rfn;
+    d->wreg = wfn;
+    d->udelay = ufn;
+    for (uint32_t s = 0u; s < DCN41_NUM_SEGS; ++s) {
+        d->seg[s] = segs[s];
+    }
+    d->mmio_dwords = bar_dwords;
+    d->flags = init_flags;
+    d->magic = DCN41_DEV_MAGIC;
     return DCN41_OK;
 }
 
-int dcn41_dev_set_scanout_window(struct dcn41_dev *dev, uint64_t lo, uint64_t hi)
+int dcn41_dev_set_scanout_window(struct dcn41_dev *d, uint64_t low, uint64_t high)
 {
-    if (!dcn41_ready(dev))
+    if (!dcn41_ready(d)) {
         return DCN41_E_UNINIT;
-    if (hi != 0 && (lo >= hi || hi > (1ull << 48)))
-        return DCN41_E_ARG;
-    dev->scanout_lo = lo;
-    dev->scanout_hi = hi;
+    }
+    if (high != 0u) {
+        if (low >= high || high > DCN41_MC_ADDR_LIMIT) {
+            return DCN41_E_ARG;
+        }
+    }
+    d->scanout_lo = low;
+    d->scanout_hi = high;
     return DCN41_OK;
 }
 
-int dcn41_dev_set_flip_exact(struct dcn41_dev *dev, const uint64_t *addrs, uint32_t n)
+int dcn41_dev_set_flip_exact(struct dcn41_dev *d, const uint64_t *list, uint32_t count)
 {
-    uint32_t i;
-
-    if (!dcn41_ready(dev))
+    if (!dcn41_ready(d)) {
         return DCN41_E_UNINIT;
-    if (n > 2u || (n != 0u && !addrs))
-        return DCN41_E_ARG;
-    for (i = 0; i < n; i++) {
-        if (addrs[i] == 0 || addrs[i] >= (1ull << 48))
-            return DCN41_E_ARG;
-        if (dev->scanout_hi != 0 && (addrs[i] < dev->scanout_lo || addrs[i] >= dev->scanout_hi))
-            return DCN41_E_ARG;
     }
-    dev->flip_exact[0] = n > 0u ? addrs[0] : 0u;
-    dev->flip_exact[1] = n > 1u ? addrs[1] : 0u;
-    dev->flip_exact_n = n;
+    if (count > 2u || (count != 0u && list == NULL)) {
+        return DCN41_E_ARG;
+    }
+
+    for (uint32_t k = 0u; k < count; ++k) {
+        uint64_t candidate = list[k];
+        if (candidate == 0u || candidate >= DCN41_MC_ADDR_LIMIT) {
+            return DCN41_E_ARG;
+        }
+        if (d->scanout_hi != 0u) {
+            if (candidate < d->scanout_lo || candidate >= d->scanout_hi) {
+                return DCN41_E_ARG;
+            }
+        }
+    }
+
+    d->flip_exact[0] = (count > 0u) ? list[0] : 0u;
+    d->flip_exact[1] = (count > 1u) ? list[1] : 0u;
+    d->flip_exact_n = count;
     return DCN41_OK;
 }
 
 uint32_t dcn41_abs(const struct dcn41_dev *dev, uint32_t offset, uint32_t base_idx)
 {
-    uint64_t a;
-    if (!dcn41_ready(dev) || offset == DCN41_BAD_OFFSET || base_idx >= DCN41_NUM_SEGS ||
-        !(DCN41_BASE_IDX_USED_MASK & (1u << base_idx)))
+    if (!dcn41_ready(dev)) {
         return DCN41_BAD_OFFSET;
-    a = (uint64_t)dev->seg[base_idx] + offset;
-    if (a >= dev->mmio_dwords)
+    }
+    if (offset == DCN41_BAD_OFFSET || base_idx >= DCN41_NUM_SEGS) {
         return DCN41_BAD_OFFSET;
-    return (uint32_t)a;
+    }
+    if ((DCN41_BASE_IDX_USED_MASK & (1u << base_idx)) == 0u) {
+        return DCN41_BAD_OFFSET;
+    }
+    uint64_t resolved = (uint64_t)dev->seg[base_idx] + (uint64_t)offset;
+    if (resolved >= (uint64_t)dev->mmio_dwords) {
+        return DCN41_BAD_OFFSET;
+    }
+    return (uint32_t)resolved;
 }
 
-/* 0.0.628 (M4a): the READ-ONLY twin of dcn41_abs. It also resolves BASE_IDX 1 (DCCG, 0xc0) and 3 (0x9000), which the write layer never uses
- * (DCN41_BASE_IDX_USED_MASK stays 0x4, so dcn41_abs and every write helper keep refusing them). Same checks otherwise: ready device, valid offset,
- * the sum inside the BAR5 window. Only the census and ddcread's prescale READ may call it; there is no write path from this address. */
 uint32_t dcn41_abs_rd(const struct dcn41_dev *dev, uint32_t offset, uint32_t base_idx)
 {
-    uint64_t a;
-    if (!dcn41_ready(dev) || offset == DCN41_BAD_OFFSET || base_idx >= DCN41_NUM_SEGS ||
-        !(DCN41_BASE_IDX_READ_MASK & (1u << base_idx)) || dev->seg[base_idx] == 0)
+    if (!dcn41_ready(dev)) {
         return DCN41_BAD_OFFSET;
-    a = (uint64_t)dev->seg[base_idx] + offset;
-    if (a >= dev->mmio_dwords)
+    }
+    if (offset == DCN41_BAD_OFFSET || base_idx >= DCN41_NUM_SEGS) {
         return DCN41_BAD_OFFSET;
-    return (uint32_t)a;
+    }
+    if ((DCN41_BASE_IDX_READ_MASK & (1u << base_idx)) == 0u) {
+        return DCN41_BAD_OFFSET;
+    }
+    if (dev->seg[base_idx] == 0u) {
+        return DCN41_BAD_OFFSET;
+    }
+    uint64_t resolved = (uint64_t)dev->seg[base_idx] + (uint64_t)offset;
+    if (resolved >= (uint64_t)dev->mmio_dwords) {
+        return DCN41_BAD_OFFSET;
+    }
+    return (uint32_t)resolved;
 }
 
-uint32_t dcn41_frame_delta(uint32_t count0, uint32_t count1)
+uint32_t dcn41_frame_delta(uint32_t start_cnt, uint32_t end_cnt)
 {
-    return (count1 - count0) & DCN41_FRAME_COUNT_MASK;
+    return (end_cnt - start_cnt) & DCN41_FRAME_COUNT_MASK;
 }
 
-uint64_t dcn41_refresh_mhz(uint32_t count0, uint32_t count1, uint64_t elapsed_ns)
+uint64_t dcn41_refresh_mhz(uint32_t start_cnt, uint32_t end_cnt, uint64_t dt_ns)
 {
-    /* frames * 1e12 / ns = mHz. frames <= 0xFFFFFF, so frames * 1e12 <= 1.68e19 < 2^64 (1.84e19): no overflow. */
-    uint64_t frames = dcn41_frame_delta(count0, count1);
-    if (elapsed_ns == 0)
-        return 0;
-    return (frames * 1000000000000ull + elapsed_ns / 2) / elapsed_ns;
+    if (dt_ns == 0u) {
+        return 0u;
+    }
+    uint64_t frames = (uint64_t)dcn41_frame_delta(start_cnt, end_cnt);
+    return (frames * 1000000000000ull + (dt_ns / 2u)) / dt_ns;
 }
 
-uint64_t dcn41_nominal_refresh_mhz(uint32_t pix_clk_100hz, uint32_t h_total, uint32_t v_total)
+uint64_t dcn41_nominal_refresh_mhz(uint32_t pclk_100hz, uint32_t htot, uint32_t vtot)
 {
-    /* pixel clock (Hz) = pix_clk_100hz * 100; mHz = Hz * 1000 / (h_total * v_total). 2^32 * 1e5 < 2^64. */
-    uint64_t pixels = (uint64_t)h_total * v_total;
-    if (pixels == 0)
-        return 0;
-    return ((uint64_t)pix_clk_100hz * 100000ull + pixels / 2) / pixels;
+    uint64_t pixels_per_frame = (uint64_t)htot * (uint64_t)vtot;
+    if (pixels_per_frame == 0u) {
+        return 0u;
+    }
+    return ((uint64_t)pclk_100hz * 100000ull + (pixels_per_frame / 2u)) / pixels_per_frame;
 }
