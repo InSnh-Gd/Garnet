@@ -95,13 +95,16 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
           @"query supportsFamily:MacCatalyst1..2 == YES");
     check(callBoolInt(dev, @selector(supportsFamily:), 5001 /* Metal3 */),
           @"query supportsFamily:Metal3 == YES");
+    const char *metal4Env = getenv("GARNET_METAL4");
+    const BOOL expectMetal4 = (!metal4Env || !metal4Env[0] || strcmp(metal4Env, "1") == 0);
+    check(callBoolInt(dev, @selector(supportsFamily:), 5002 /* Metal4 */) == expectMetal4,
+          @"query supportsFamily:Metal4 matches default-ON / GARNET_METAL4=0");
     BOOL badFam = NO;
     for (NSInteger af = 1001; af <= 1010; af++) badFam |= callBoolInt(dev, @selector(supportsFamily:), af);
     check(!badFam &&
           !callBoolInt(dev, @selector(supportsFamily:), 4003) &&
-          !callBoolInt(dev, @selector(supportsFamily:), 5002 /* Metal4 */) &&
           !callBoolInt(dev, @selector(supportsFamily:), 0),
-          @"query out-of-scope families (Apple1..10 incl. Apple6, Metal4, unknown) == NO");
+          @"query out-of-scope families (Apple1..10 incl. Apple6, unknown) == NO");
 
     check(callBool1(dev, @selector(supportsFeatureSet:), 10000) &&
           callBool1(dev, @selector(supportsFeatureSet:), 10001) &&

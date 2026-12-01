@@ -415,7 +415,7 @@ enum { RDNA4G_VK14_FSR3 = 1u << 0, RDNA4G_VK14_METAL4 = 1u << 1 };
 static inline unsigned rdna4g_vulkan14_requests(int isWs, const char *metalfx,
                                                const char *framegen, const char *metal4) {
     if (isWs) return 0;
-    unsigned paths = metal4 && !strcmp(metal4, "1") ? RDNA4G_VK14_METAL4 : 0;
+    unsigned paths = (!metal4 || !metal4[0] || !strcmp(metal4, "1")) ? RDNA4G_VK14_METAL4 : 0;
     if (rdna4g_metalfx_route(isWs, metalfx, framegen) != RDNA4G_METALFX_OFF)
         paths |= RDNA4G_VK14_FSR3;
     return paths;
@@ -435,9 +435,11 @@ static inline unsigned rdna4g_fsr3_search_wave(unsigned minSize, unsigned maxSiz
 
 // ---- the GPU family claim ----
 // Advertise Mac1..2, Common1..3, MacCatalyst1..2 (deprecated aliases of Mac2 in
-// MTLDevice.h), and Metal3 for both applications and WindowServer. Apple Silicon
-// families (Apple1..10, including Apple6 despite GFX12 Sparse/PRT), Metal4, and
-// unknown values stay strictly 0.
+// MTLDevice.h), and Metal3 for both applications and WindowServer; Metal4 (5002)
+// is advertised via rdna4g_supports_family_ex by default for non-WindowServer
+// processes with live Vulkan 1.4 (GARNET_METAL4=0 disables; WindowServer stays on
+// Metal3). Apple Silicon families (Apple1..10, including Apple6 despite GFX12
+// Sparse/PRT) and unknown values stay strictly 0.
 #define RDNA4G_FAMILY_MAC1         2001
 #define RDNA4G_FAMILY_MAC2         2002
 #define RDNA4G_FAMILY_COMMON1      3001
@@ -456,7 +458,7 @@ static inline int rdna4g_supports_family(long family, int isWs) {
     case RDNA4G_FAMILY_COMMON1: case RDNA4G_FAMILY_COMMON2: case RDNA4G_FAMILY_COMMON3:
     case RDNA4G_FAMILY_MACCATALYST1: case RDNA4G_FAMILY_MACCATALYST2:
     case RDNA4G_FAMILY_METAL3: return 1;
-    default: return 0;    // Apple1..10 (incl. Apple6), default-off Metal4, unknown
+    default: return 0;    // Apple1..10 (incl. Apple6), Metal4 (gated via rdna4g_supports_family_ex), unknown
     }
 }
 static inline int rdna4g_supports_family_ex(long family, int isWs, int metal4Enabled) {

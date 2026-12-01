@@ -374,11 +374,21 @@ plant 178 $S "start calls registerService before pre_register" '	const int32_t r
 	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
 	const StartPlan p = start_plan(true, rc);
 	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	uint32_t glv = 0u;
+	if (gl_enabled(PE_parse_boot_argn("garnet-gl", &glv, sizeof(glv)), glv))
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	else
+		removeProperty("IOGLBundleName");
 	registerService();' '	registerService();
 	const int32_t rc = gOps->pre_register(gCtx, this);
 	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
 	const StartPlan p = start_plan(true, rc);
-	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }'
+	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	uint32_t glv = 0u;
+	if (gl_enabled(PE_parse_boot_argn("garnet-gl", &glv, sizeof(glv)), glv))
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	else
+		removeProperty("IOGLBundleName");'
 plant 179 $S "non-zero pre_register still registers (unwind skipped)" '	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }' '	(void)p;'
 plant 180 $P "start_plan registers on non-zero pre_register" '    if (preRegRc == kIoSuccess) return { true, false };' '    (void)preRegRc; return { true, false };'
 plant 181 $S "probe skips link_usable" '	if (!o || !link_usable(o)) { if (drv) drv->release(); return nullptr; }' '	if (!o) { if (drv) drv->release(); return nullptr; }'
@@ -395,6 +405,19 @@ plant 186 Info.plist "IOPCIPrimaryMatch drifts from Garnet.kext" '<string>0x7550
 plant 187 $D "metal_ws_on reverted to presence-only" '	const bool metalWsArg = metal_ws_on(PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv)), wsv);' '	const bool metalWsArg = PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv));'
 plant 188 $P "metal_ws_on treats garnet-metal-ws=0 as ON" 'constexpr bool metal_ws_on(bool present, uint32_t value) { return !present || value != 0u; }' 'constexpr bool metal_ws_on(bool present, uint32_t value) { (void)present; (void)value; return true; }'
 plant 189 $S "probe drops the driver-category lookup" '	IOService *drv = garnet_copy_driver(provider);' '	IOService *drv = provider;'
+plant 190 $P "gl_enabled ignores garnet-gl=0" 'constexpr bool gl_enabled(bool present, uint32_t value) { return !(present && value == 0u); }' 'constexpr bool gl_enabled(bool present, uint32_t value) { (void)present; (void)value; return true; }'
+plant 191 $S "start reads wrong boot-arg for garnet-gl" 'PE_parse_boot_argn("garnet-gl",' 'PE_parse_boot_argn("garnet-glx",'
+plant 192 $S "start skips removeProperty on garnet-gl=0" '	else
+		removeProperty("IOGLBundleName");' ''
+plant 193 $S "start publishes IOGLBundleName after registerService" '	if (gl_enabled(PE_parse_boot_argn("garnet-gl", &glv, sizeof(glv)), glv))
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	else
+		removeProperty("IOGLBundleName");
+	registerService();' '	registerService();
+	if (gl_enabled(PE_parse_boot_argn("garnet-gl", &glv, sizeof(glv)), glv))
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	else
+		removeProperty("IOGLBundleName");'
 
 echo "plants: $total run, $escaped escaped/failed"
 [ "$escaped" -eq 0 ]

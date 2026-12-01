@@ -251,6 +251,11 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
               "boundary: GL section in garnet_device.m has zero glProgramAir references");
         CHECK(gl_sec != NULL && strstr(gl_sec, "GarnetAccelerator") != NULL,
               "pin: rdna4_gl_create_surface filters for GarnetAccelerator");
+        const char *ctrl_fn = gl_sec ? strstr(gl_sec, "rdna4gl_surface_control(") : NULL;
+        const char *shape_fn = ctrl_fn ? strstr(ctrl_fn, "rdna4gl_surface_set_shape(") : NULL;
+        const char *ensure_call = ctrl_fn ? strstr(ctrl_fn, "rdna4gl_ensure_buffers_locked(") : NULL;
+        CHECK(ctrl_fn && shape_fn && ensure_call && ensure_call < shape_fn,
+              "pin: rdna4gl_surface_control ensures IOSurface buffers on GET_BUFFER");
         free(gl_sec);
         free(impl_src);
     }

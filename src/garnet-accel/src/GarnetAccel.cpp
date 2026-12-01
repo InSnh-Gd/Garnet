@@ -429,6 +429,11 @@ bool GarnetAccelerator::start(IOService *provider) {
 	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
 	const StartPlan p = start_plan(true, rc);
 	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	uint32_t glv = 0u;
+	if (gl_enabled(PE_parse_boot_argn("garnet-gl", &glv, sizeof(glv)), glv))
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	else
+		removeProperty("IOGLBundleName");
 	registerService();
 	garnet_trace(GARNET_TR_STARTED, 1, (uint64_t)(uintptr_t)this);
 	return true;

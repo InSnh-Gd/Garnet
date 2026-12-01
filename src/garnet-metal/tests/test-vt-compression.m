@@ -52,22 +52,30 @@ static void compressed(void *context, void *source, OSStatus status, VTEncodeInf
     if (atomic_fetch_or(&output->frames, bit) & bit) atomic_store(&output->failed, true);
 }
 
+static CVReturn create_packed_iosurface_input(OSType fourcc, size_t bytesPerRow, CVPixelBufferRef *buffer) {
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(bytesPerRow),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(fourcc),
+    });
+    if (!surface) return kCVReturnAllocationFailed;
+    const CVReturn status = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, buffer);
+    CFRelease(surface);
+    return status;
+}
+
 static CVReturn create_input(OSType fourcc, bool misaligned, CVPixelBufferRef *buffer) {
-    if (misaligned) {
-        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-            (__bridge NSString *)kIOSurfaceWidth: @(width), (__bridge NSString *)kIOSurfaceHeight: @(height),
-            (__bridge NSString *)kIOSurfaceBytesPerElement: @4, (__bridge NSString *)kIOSurfaceBytesPerRow: @(misalignedPitch),
-            (__bridge NSString *)kIOSurfacePixelFormat: @(fourcc),
-        });
-        if (!surface) return kCVReturnAllocationFailed;
-        const CVReturn status = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, buffer);
-        CFRelease(surface);
-        return status;
-    }
-    return CVPixelBufferCreate(kCFAllocatorDefault, width, height, fourcc, (__bridge CFDictionaryRef)@{
+    if (misaligned) return create_packed_iosurface_input(fourcc, misalignedPitch, buffer);
+    const CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, fourcc, (__bridge CFDictionaryRef)@{
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @256,
     }, buffer);
+    // CoreVideo returns -6680 (kCVReturnInvalidPixelFormat) for 32RGBA on macOS; back it via IOSurfaceCreate.
+    if (status == kCVReturnInvalidPixelFormat && fourcc == kCVPixelFormatType_32RGBA) {
+        const size_t alignedPitch = ((size_t)width * 4u + 255u) & ~(size_t)255u;
+        return create_packed_iosurface_input(fourcc, alignedPitch, buffer);
+    }
+    return status;
 }
 
 static OSStatus configure(VTCompressionSessionRef session, CFStringRef profile, bool lowLatency, bool rateLimit) {

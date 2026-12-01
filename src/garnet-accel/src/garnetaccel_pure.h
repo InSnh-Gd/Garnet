@@ -20,6 +20,9 @@ namespace garnetaccel {
 // (the GARNET_AUX_ENTER guard in GarnetAccel.cpp, pinned by tests/host_test.cpp's source scan: it must be the first statement of each entry point).
 inline bool aux_enabled(bool argPresent, uint32_t argValue) { return !(argPresent && argValue == 0u); }
 
+// boot-arg garnet-gl=0 disables OpenGL-on-Metal (IOGLBundleName) without disabling Metal. Absent or non-zero: enabled.
+constexpr bool gl_enabled(bool present, uint32_t value) { return !(present && value == 0u); }
+
 // ---- the ops table -----------------------------------------------------------------------------------------------------------------------
 enum OpsVerdict : uint32_t { kOpsOk = 0, kOpsNull = 1, kOpsMagic = 2, kOpsAbi = 3, kOpsSize = 4, kOpsMissing = 5 };
 // Required hooks of ABI 1 present? Optional ones are never checked here. An ABI-1 table stays valid after ABI 2 (it means "display off", see disp_enabled).

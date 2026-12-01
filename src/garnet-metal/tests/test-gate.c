@@ -91,25 +91,28 @@ int main(int argc, char **argv) {
           rdna4g_vulkan14_requests(1, NULL, NULL, NULL) == 0 &&
           rdna4g_vulkan14_requests(1, "auto", "fsr3", "1") == 0 &&
           rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0);
-    CHECK("Vulkan 1.4: non-WS defaults to auto MetalFX routing and honors apple rollback",
+    CHECK("Vulkan 1.4: non-WS defaults to auto MetalFX + Metal 4 and honors apple/metal4=0 rollback",
           rdna4g_metalfx_route(0, NULL, NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "", NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "auto", NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "apple", NULL) == RDNA4G_METALFX_OFF &&
-          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "", NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "auto", NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "", NULL, "") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "auto", NULL, NULL) == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, "0") == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, NULL) == RDNA4G_VK14_METAL4 &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0);
     CHECK("Vulkan 1.4: explicit fsr3, fsr4, and apple framegen opt in",
           rdna4g_metalfx_route(0, "fsr3", NULL) == RDNA4G_METALFX_FSR3 &&
           rdna4g_metalfx_route(0, "fsr4", NULL) == RDNA4G_METALFX_FSR4 &&
           rdna4g_metalfx_route(0, "apple", "fsr3") == RDNA4G_METALFX_APPLE_FG &&
-          rdna4g_vulkan14_requests(0, "fsr3", NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "fsr4", NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "apple", "fsr3", NULL) == RDNA4G_VK14_FSR3);
-    CHECK("Vulkan 1.4: Metal 4 opts in independently and invalid values fail closed",
+          rdna4g_vulkan14_requests(0, "fsr3", NULL, "0") == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "fsr4", NULL, "0") == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "apple", "fsr3", "0") == RDNA4G_VK14_FSR3);
+    CHECK("Vulkan 1.4: Metal 4 enables by default/1, disables on 0, and invalid values fail closed",
           rdna4g_metalfx_route(0, "fsr30", "fsr3") == RDNA4G_METALFX_OFF &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "1") == RDNA4G_VK14_METAL4 &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, "") == RDNA4G_VK14_METAL4 &&
           rdna4g_vulkan14_requests(0, NULL, NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "auto", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "fsr3", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
@@ -267,8 +270,8 @@ int main(int argc, char **argv) {
           rdna4g_supports_family(RDNA4G_FAMILY_MACCATALYST2, 0) && rdna4g_supports_family(RDNA4G_FAMILY_MACCATALYST2, 1));
     { int any = 0; static const long no[] = { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 4000, 4003, 5002, 6001, 0, -1, 99999 };
       for (unsigned i = 0; i < sizeof no / sizeof no[0]; i++) any |= rdna4g_supports_family(no[i], 0) | rdna4g_supports_family(no[i], 1);
-      CHECK("G14: Apple1..10 (incl. Apple6), default-off Metal4 and unknown values are all NO", !any); }
-    CHECK("G14: opt-in Metal4 (5002) is YES only for non-WindowServer when enabled; Apple1..10 remain NO",
+      CHECK("G14: Apple1..10 (incl. Apple6), ungated Metal4 and unknown values are all NO in base helper", !any); }
+    CHECK("G14: Metal4 (5002) is YES only for non-WindowServer when enabled; WindowServer and Apple1..10 remain NO",
           RDNA4G_FAMILY_METAL4 == 5002 &&
           rdna4g_supports_family_ex(RDNA4G_FAMILY_METAL4, 0, 1) == 1 &&
           rdna4g_supports_family_ex(RDNA4G_FAMILY_METAL4, 0, 0) == 0 &&

@@ -108,8 +108,10 @@ static void a1_source(const std::string &root) {
         expect(sfam < spr && spr < ssp && ssp < sunw && sunw < sreg, "ORDER in start: family start < pre_register < start_plan < unwind stop < registerService");
         expect(s.find("if (p.unwind)") != std::string::npos && s.find("if (p.unwind)") < sunw, "start unwinds via IOGraphicsAccelerator2::stop when start_plan requests unwind");
     }
-    {   // the kill switch reads garnet-aux; GarnetFramebuffer reads garnet-metal-ws, garnet-m6, garnet-dual-display, and garnet-s3 (initForPM only)
-        expect_u("the aux kext reads exactly five boot-args (garnet-aux, garnet-metal-ws, garnet-m6, garnet-dual-display, garnet-s3)", count_of(src, "PE_parse_boot_argn("), 5);
+    {   // the kill switch reads garnet-aux; GarnetAccelerator::start reads garnet-gl; GarnetFramebuffer reads garnet-metal-ws, garnet-m6, garnet-dual-display, and garnet-s3 (initForPM only)
+        expect_u("the aux kext reads exactly six boot-args (garnet-aux, garnet-gl, garnet-metal-ws, garnet-m6, garnet-dual-display, garnet-s3)", count_of(src, "PE_parse_boot_argn("), 6);
+        expect(src.find("PE_parse_boot_argn(\"garnet-gl\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-gl\"") == 1, "garnet-gl is read at ONE site");
+        { const std::string b = body_of(src, "bool GarnetAccelerator::start("); expect(b.find("PE_parse_boot_argn(\"garnet-gl\"") != std::string::npos, "garnet-gl is read by GarnetAccelerator::start only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-s3\"") == 1, "garnet-s3 is read at ONE site");
         { const std::string b = body_of(src, "void GarnetFramebuffer::initForPM() {"); expect(b.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos, "garnet-s3 is read by GarnetFramebuffer::initForPM only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-m6\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-m6\"") == 1, "the third is garnet-m6, read at ONE site");
@@ -866,10 +868,32 @@ static void a11_m6_install(const std::string &root) {
     expect(sec.find("garnet-m6=1") != std::string::npos && sec.find("stage17-native-1440-metal-disp-amfi-m6.plist") != std::string::npos && sec.find("accel fbpublish 2") != std::string::npos && sec.find("accel pipeadopt") != std::string::npos && sec.find("accel pipeagdc 1") != std::string::npos && sec.find("accel m6stat") != std::string::npos, "the 0.0.7 section carries the garnet-m6 latch and the Stage 1a order");
 }
 
+// A13: OpenGL-on-Metal (IOGLBundleName) dynamic publication and garnet-gl=0 kill-switch.
+static void a13_opengl_bundle(const std::string &root) {
+    expect(gl_enabled(false, 0), "garnet-gl absent (value 0): OpenGL enabled by default");
+    expect(gl_enabled(false, 1), "garnet-gl absent (value 1): OpenGL enabled by default");
+    expect(!gl_enabled(true, 0), "garnet-gl=0: OpenGL disabled");
+    expect(gl_enabled(true, 1), "garnet-gl=1: OpenGL enabled");
+    expect(gl_enabled(true, 2), "garnet-gl=2: OpenGL enabled");
+    expect(gl_enabled(true, 0xffffffffu), "garnet-gl=-1: OpenGL enabled");
+    const std::string src = slurp(root + "/src/GarnetAccel.cpp");
+    const std::string b = body_of(src, "bool GarnetAccelerator::start(");
+    const size_t unw = b.find("IOGraphicsAccelerator2::stop(");
+    const size_t gl = b.find("gl_enabled(PE_parse_boot_argn(\"garnet-gl\", &glv, sizeof(glv)), glv)");
+    const size_t pub = b.find("setProperty(\"IOGLBundleName\", \"AppleMetalOpenGLRenderer\")");
+    const size_t rem = b.find("removeProperty(\"IOGLBundleName\")");
+    const size_t reg = b.find("registerService()");
+    expect(unw != std::string::npos && gl != std::string::npos && pub != std::string::npos &&
+           rem != std::string::npos && reg != std::string::npos,
+           "start gates IOGLBundleName via gl_enabled(garnet-gl) with setProperty/removeProperty");
+    expect(unw < gl && gl < pub && pub < rem && rem < reg,
+           "ORDER in start: unwind < garnet-gl check < setProperty(IOGLBundleName) < removeProperty(IOGLBundleName) < registerService");
+}
+
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string bring = argc > 2 ? argv[2] : root;
-    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root, bring); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root); a12_telemetry(root);
+    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root, bring); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root); a12_telemetry(root); a13_opengl_bundle(root);
     std::printf("garnetaccel host_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }
