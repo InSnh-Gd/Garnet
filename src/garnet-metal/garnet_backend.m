@@ -2664,13 +2664,18 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         RDNA4R.asyncComputeOn = NO;
         RDNA4R.waitSemaphores = vkGetDeviceProcAddr
             ? (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(RDNA4R.dev, "vkWaitSemaphores") : NULL;
+        RDNA4R.getSemaphoreCounterValue = vkGetDeviceProcAddr
+            ? (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetSemaphoreCounterValue") : NULL;
         const BOOL metal4Commands = RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress && RDNA4R.waitSemaphores &&
             vkCreateSemaphore && vkDestroySemaphore && vkResetCommandPool;
         if (!RDNA4R.waitSemaphores && vkGetDeviceProcAddr)
             RDNA4R.waitSemaphores = (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(RDNA4R.dev, "vkWaitSemaphoresKHR");
+        if (!RDNA4R.getSemaphoreCounterValue && vkGetDeviceProcAddr)
+            RDNA4R.getSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetSemaphoreCounterValueKHR");
         RDNA4R.managedSem = VK_NULL_HANDLE;
         RDNA4R.managedSeq = 0ull;
         atomic_store_explicit(&RDNA4R.managedSeqPublished, 0ull, memory_order_relaxed);
+        atomic_store_explicit(&RDNA4R.managedSeqCompleted, 0ull, memory_order_relaxed);
         atomic_store_explicit(&RDNA4R.managedPrepActive, 0u, memory_order_relaxed);
         if (wantAsyncCompute && vkCreateSemaphore && vkDestroySemaphore) {
             vkGetDeviceQueue(RDNA4R.dev, cqfi, 0, &RDNA4R.computeQ);

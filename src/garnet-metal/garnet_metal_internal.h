@@ -622,7 +622,8 @@ typedef struct {
     garnet_bar_policy_t barPolicy;
     VkQueue computeQ; uint32_t computeQfi; uint32_t sharedQfis[2]; pthread_mutex_t computeQlock; BOOL asyncComputeOn;
     PFN_vkWaitSemaphores waitSemaphores;
-    VkSemaphore managedSem; uint64_t managedSeq; _Atomic uint64_t managedSeqPublished; _Atomic uint32_t managedPrepActive;
+    PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue;
+    VkSemaphore managedSem; uint64_t managedSeq; _Atomic uint64_t managedSeqPublished; _Atomic uint64_t managedSeqCompleted; _Atomic uint32_t managedPrepActive;
     // GPL fast-link + Vulkan 1.3 / EDS3 dynamic states (zero Mesa changes).
     BOOL gplExt, eds3PolyMode, eds3DepthClamp;
     BOOL vertexDivisorExt, vertexZeroDivisor;
@@ -734,6 +735,7 @@ typedef struct {
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
     BOOL _managedDual; BOOL _shadowPooled; BOOL _shadowImported; BOOL _managedNeedsZero;
+    int _vramMt; BOOL _hasLinearTexAlias;
     VkBuffer _shadowBuf; VkDeviceMemory _shadowMem; RDNA4Mem _shadowPm;
     os_unfair_lock _managedLock;
     _Atomic uint32_t _managedDirty;
@@ -771,6 +773,8 @@ typedef struct {
 - (BOOL)rdna4ManagedHasDirty;
 - (VkBuffer)rdna4ShadowVkBuffer;
 - (VkDeviceSize)rdna4ShadowVkOffset;
+- (BOOL)rdna4BackingVkMemory:(VkDeviceMemory *)outMem offset:(uint64_t *)outOff size:(uint64_t *)outSize memType:(int *)outMt;
+- (void)rdna4MarkLinearTexAlias;
 - (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges needsZero:(BOOL *)outNeedsZero;
 - (uint32_t)rdna4DrainManagedDirtyInline:(garnet_managed_range_t *)inlineRanges max:(uint32_t)inlineMax outRanges:(garnet_managed_range_t **)outRanges outHeapOwned:(BOOL *)outHeapOwned needsZero:(BOOL *)outNeedsZero;
 - (BOOL)isAliasable;
@@ -916,7 +920,8 @@ typedef struct {
     BOOL _is1D, _arr1D; NSUInteger _layers;   // m11h3: MTLTextureType1D / 1DArray (VkImageType 1D, arrayLayers = _layers); 2D textures keep _is1D NO, _layers 0
     // m11h9: mip levels (2D and 3D), 3D textures (VkImageType 3D, _depth slices) and A8 (the view carries a swizzle, so an identity view per level is made on demand for attachments / storage)
     NSUInteger _levels, _depth; BOOL _is3D, _viewSwz; NSMutableDictionary<NSNumber *, NSNumber *> *_lvViews;
-    RDNA4Buffer *_hostBuf; NSUInteger _hoff;   // no-copy: the texture is backed by this buffer's memory at _hoff (copy path b, as an IOSurface texture)
+    RDNA4Buffer *_hostBuf; NSUInteger _hoff;   // no-copy: the texture is backed by this buffer's memory at _hoff (copy path b, or direct linear VRAM alias when _bufLinear)
+    BOOL _bufLinear;   // zero-copy VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR VkImage bound directly onto _hostBuf's DEVICE_LOCAL VRAM memory
     VkBufferView _texelView; BOOL _texel, _texelOwnedBuffer, _texelStorage;
     RDNA4_RES_IVARS
     uint64_t _acct;   // bytes added to rdna4_alloc_total for this texture's image memory
@@ -964,6 +969,7 @@ typedef struct {
 - (IOSurfaceRef)rdna4UCSurface;   // build 16 (F3): the retained surface (also for a GPU-only texture), NULL for a buffer-backed one
 - (void)rdna4AliasKey:(uint32_t *)sid off:(uint64_t *)off;   // build 16 (P1): the range this texture covers: (IOSurface id, plane offset), or (0, host address) for a buffer-backed texture
 - (BOOL)rdna4IsIOS;
+- (BOOL)rdna4BufLinear;
 - (BOOL)rdna4IsDisp;
 - (VkBuffer)rdna4DispBuf;
 - (BOOL)rdna4DispImgOnly;   // P6: a display surface with no CPU mapping (protected): its copy source is the VkImage, not a buffer
@@ -1861,6 +1867,8 @@ GARNET_INTERNAL_EXTERN void rdna4nc_note_readonly_buffer(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4nc_any_readonly_buffer(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_managed_any_dirty_count(void);
 GARNET_INTERNAL_EXTERN NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void);
+GARNET_INTERNAL_EXTERN void rdna4_note_gfx_or_rt_encoded(void);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_gfx_or_rt_ever_encoded_load(void);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_any_arg_owners(void);

@@ -1779,7 +1779,7 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
 
 @interface RDNA4Buffer (GarnetManagedInternal)
 - (void)rdna4ManagedDualCleanupPartial;
-- (BOOL)rdna4TryInitManagedDualCopy:(NSUInteger)len nozero:(BOOL)nozero initBytes:(BOOL)initBytes fatalError:(BOOL *)fatalErr error:(NSError **)err;
+- (BOOL)rdna4TryInitManagedDualCopy:(NSUInteger)len workingSet:(uint64_t)workingSet allocTotal:(uint64_t)allocTotal nozero:(BOOL)nozero initBytes:(BOOL)initBytes fatalError:(BOOL *)fatalErr error:(NSError **)err;
 @end
 
 @implementation RDNA4Buffer
@@ -1804,10 +1804,14 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
     if (!rdna4dc_buffer_ok(&caps, len)) { if (err) *err = rdna4_err(25, @"buffer length exceeds the implemented logical allocation limit"); return nil; }
     unsigned sm = (unsigned)((opts >> 4) & 0xF);
     if (sm > 2) { if (err) *err = rdna4_err(25, @"buffer storage mode Memoryless is not supported"); return nil; }
-    if (!heap && sm == 1 && len >= GARNET_MANAGED_DUALCOPY_MIN && len <= GARNET_MANAGED_DUALCOPY_MAX && !rdna4_managed_dualcopy_disabled()) {
-        BOOL fatalErr = NO;
-        if ([self rdna4TryInitManagedDualCopy:len nozero:nozero initBytes:initBytes fatalError:&fatalErr error:err]) return self;
-        if (fatalErr) return nil;
+    if (!heap && sm == 1 && len >= GARNET_MANAGED_DUALCOPY_MIN && !rdna4_managed_dualcopy_disabled()) {
+        const uint64_t managedWorkingSet = caps.working_set;
+        const uint64_t managedAllocTotal = atomic_load_explicit(&rdna4_alloc_total, memory_order_relaxed);
+        if ((uint64_t)len <= garnet_managed_dualcopy_headroom_cap(managedWorkingSet, managedAllocTotal)) {
+            BOOL fatalErr = NO;
+            if ([self rdna4TryInitManagedDualCopy:len workingSet:managedWorkingSet allocTotal:managedAllocTotal nozero:nozero initBytes:initBytes fatalError:&fatalErr error:err]) return self;
+            if (fatalErr) return nil;
+        }
     }
     if (!heap && sm < 2 && len > (64ull << 20)) {
         if (!RDNA4R.hostExt || !rdna4_vkGetMHPP) { if (err) *err = rdna4_err(112, @"large Shared/Managed buffers require coherent host import"); return nil; }
@@ -2000,14 +2004,15 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
     if (_ownedHostSpan && _ptr) {
         (void)munmap(_ptr, (size_t)_ownedHostSpan);
     }
-    _ownedHostSpan = 0; _impSpan = 0; _ptr = NULL; _asz = 0; _gpuAddress = 0; _managedDual = NO;
+    _ownedHostSpan = 0; _impSpan = 0; _ptr = NULL; _asz = 0; _gpuAddress = 0; _managedDual = NO; _vramMt = -1; _hasLinearTexAlias = NO;
 }
-- (BOOL)rdna4TryInitManagedDualCopy:(NSUInteger)len nozero:(BOOL)nozero initBytes:(BOOL)initBytes fatalError:(BOOL *)fatalErr error:(NSError **)err {
+- (BOOL)rdna4TryInitManagedDualCopy:(NSUInteger)len workingSet:(uint64_t)workingSet allocTotal:(uint64_t)allocTotal nozero:(BOOL)nozero initBytes:(BOOL)initBytes fatalError:(BOOL *)fatalErr error:(NSError **)err {
     if (fatalErr) *fatalErr = NO;
     (void)err;
+    _vramMt = -1;
     const int hostProbe = rdna4_find_cached_host_mem(UINT32_MAX);
     const int vramProbe = rdna4_find_vram_only_mem(UINT32_MAX);
-    if (!garnet_managed_dualcopy_eligible(1u, 0, 0, (uint64_t)len, 0, vramProbe, hostProbe)) return NO;
+    if (!garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, (uint64_t)len, 0, vramProbe, hostProbe, workingSet, allocTotal)) return NO;
 
     VkBufferCreateInfo bc = rdna4_heap_buffer_create_info(len, NULL);
     if (vkCreateBuffer(RDNA4R.dev, &bc, NULL, &_vkbuf) != VK_SUCCESS) {
@@ -2020,7 +2025,9 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
         return NO;
     }
     const int vramMt = rdna4_find_vram_only_mem(mr.memoryTypeBits);
-    if (!garnet_managed_dualcopy_eligible(1u, 0, 0, (uint64_t)len, 0, vramMt, hostProbe)) {
+    const uint64_t reqBytes = mr.size > (uint64_t)len ? (uint64_t)mr.size : (uint64_t)len;
+    const uint64_t curAlloc = atomic_load_explicit(&rdna4_alloc_total, memory_order_relaxed);
+    if (!garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, reqBytes, 0, vramMt, hostProbe, workingSet, curAlloc)) {
         [self rdna4ManagedDualCleanupPartial];
         return NO;
     }
@@ -2069,7 +2076,7 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
         VkMemoryRequirements smr = {0};
         vkGetBufferMemoryRequirements(RDNA4R.dev, _shadowBuf, &smr);
         hostMt = rdna4_find_cached_host_mem(smr.memoryTypeBits);
-        if (!garnet_managed_dualcopy_eligible(1u, 0, 0, (uint64_t)len, 0, vramMt, hostMt)) {
+        if (hostMt < 0 || hostMt == vramMt) {
             [self rdna4ManagedDualCleanupPartial];
             return NO;
         }
@@ -2123,7 +2130,7 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
         }
         hostMt = rdna4_find_cached_host_mem(hp.memoryTypeBits & smr.memoryTypeBits);
         if (hostMt < 0) hostMt = rdna4_find_mem(hp.memoryTypeBits & smr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (!garnet_managed_dualcopy_eligible(1u, 0, 0, (uint64_t)len, 0, vramMt, hostMt)) {
+        if (hostMt < 0 || hostMt == vramMt) {
             [self rdna4ManagedDualCleanupPartial];
             return NO;
         }
@@ -2148,6 +2155,7 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
     }
 
     _managedDual = YES;
+    _vramMt = vramMt;
     _managedLock = OS_UNFAIR_LOCK_INIT;
     if (wantZero && _pooled && !_pm.fresh) {
         _managedNeedsZero = YES;
@@ -2365,9 +2373,24 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
     RDNA4_HEAP_DEALLOC;
     if (RDNA4R.ok && !heapBacked) {
         if (_vkbuf) vkDestroyBuffer(RDNA4R.dev, _vkbuf, NULL);
-        if (_pooled) { rdna4_mem_free(&_pm); if (!_noacct) atomic_fetch_sub(&rdna4_alloc_total, (uint64_t)_asz); }   // P1
+        if (_pooled) {
+            if (_hasLinearTexAlias) {
+                uint64_t sub = 0;
+                rdna4_fence_snapshot(&sub, NULL);
+                rdna4_mem_free_deferred(&_pm, sub);
+            } else {
+                rdna4_mem_free(&_pm);
+            }
+            if (!_noacct) atomic_fetch_sub(&rdna4_alloc_total, (uint64_t)_asz);
+        }   // P1
         else if (_vkmem) {
-            vkFreeMemory(RDNA4R.dev, _vkmem, NULL);
+            if (_hasLinearTexAlias) {
+                uint64_t sub = 0;
+                rdna4_fence_snapshot(&sub, NULL);
+                rdna4_v4_defer_vk_handle(sub, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)_vkmem);
+            } else {
+                vkFreeMemory(RDNA4R.dev, _vkmem, NULL);
+            }
             if (_imported) { @synchronized ([GarnetDevice class]) { RDNA4R.impTotal -= _impSpan; } }
             if (!_noacct && (!_imported || _ownedHostSpan)) atomic_fetch_sub(&rdna4_alloc_total, (uint64_t)_asz);
         }
@@ -2466,6 +2489,20 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 - (BOOL)rdna4ManagedHasDirty { return _managedDual && atomic_load_explicit(&_managedDirty, memory_order_acquire) != 0u; }
 - (VkBuffer)rdna4ShadowVkBuffer { return _shadowBuf; }
 - (VkDeviceSize)rdna4ShadowVkOffset { return 0; }
+- (BOOL)rdna4BackingVkMemory:(VkDeviceMemory *)outMem offset:(uint64_t *)outOff size:(uint64_t *)outSize memType:(int *)outMt {
+    if (!_managedDual || _hpHeap || _imported || _vramMt < 0) return NO;
+    VkDeviceMemory mem = _pooled ? _pm.mem : _vkmem;
+    if (mem == VK_NULL_HANDLE) return NO;
+    const uint64_t off = _pooled ? _pm.off : 0ull;
+    const uint64_t cap = _pooled ? _pm.size : (uint64_t)_asz;
+    if (!cap) return NO;
+    if (outMem) *outMem = mem;
+    if (outOff) *outOff = off;
+    if (outSize) *outSize = cap;
+    if (outMt) *outMt = _vramMt;
+    return YES;
+}
+- (void)rdna4MarkLinearTexAlias { _hasLinearTexAlias = YES; }
 - (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges needsZero:(BOOL *)outNeedsZero {
     if (outNeedsZero) *outNeedsZero = NO;
     if (!_managedDual || !atomic_load_explicit(&_managedDirty, memory_order_acquire)) return 0u;

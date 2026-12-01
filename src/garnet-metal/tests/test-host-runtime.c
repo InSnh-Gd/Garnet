@@ -1247,6 +1247,21 @@ static void suite_seg_barrier(void) {
           (p.dst_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0 &&
           (p.dst_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0);
 
+    // Pure-compute barrier narrowing: GFX queue narrows to compute scope until first render/RT pass.
+    CHECK("managed barrier scope narrowing policy",
+          garnet_managed_barrier_use_compute_scope(0, 0) == 1 &&
+          garnet_managed_barrier_use_compute_scope(0, 1) == 0 &&
+          garnet_managed_barrier_use_compute_scope(1, 0) == 1 &&
+          garnet_managed_barrier_use_compute_scope(1, 1) == 1);
+    p = garnet_managed_pre_transfer_barrier_plan(garnet_managed_barrier_use_compute_scope(0, 0));
+    CHECK("managed pre-transfer gfx-queue compute-only skips ALL_COMMANDS",
+          p.emit == 1 &&
+          (p.src_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0 &&
+          (p.src_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0);
+    p = garnet_managed_pre_transfer_barrier_plan(garnet_managed_barrier_use_compute_scope(0, 1));
+    CHECK("managed pre-transfer gfx-queue after render/RT keeps ALL_COMMANDS",
+          p.emit == 1 && p.src_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+
     // Intra-CB buffer-backed copy-path-b texture <-> buffer aliasing (RAW 410 scenarios).
     rdna4ia ia;
     rdna4ia_init(&ia);
@@ -1318,6 +1333,65 @@ static void suite_managed_dualcopy(void) {
           garnet_managed_compute_wait_needed(0ULL) == 0 &&
           garnet_managed_compute_wait_needed(1ULL) == 1 &&
           garnet_managed_compute_wait_needed(4ULL) == 1);
+    CHECK("managed compute wait elided once published seq has completed",
+          garnet_managed_compute_wait_needed_ex(0ULL, 0ULL) == 0 &&
+          garnet_managed_compute_wait_needed_ex(3ULL, 0ULL) == 1 &&
+          garnet_managed_compute_wait_needed_ex(3ULL, 2ULL) == 1 &&
+          garnet_managed_compute_wait_needed_ex(3ULL, 3ULL) == 0 &&
+          garnet_managed_compute_wait_needed_ex(3ULL, 5ULL) == 0);
+
+    // Dynamic VRAM headroom cap: reserves max(2 GiB, working_set/4) and scales above 256 MiB.
+    const uint64_t MIB = 1ULL << 20;
+    const uint64_t GIB = 1ULL << 30;
+    CHECK("managed dualcopy headroom cap 8 GiB & 16 GiB & reserve floor",
+          garnet_managed_dualcopy_headroom_cap(2ULL * GIB, 0ULL) == 0ULL &&
+          garnet_managed_dualcopy_headroom_cap(6400ULL * MIB, 0ULL) == 2176ULL * MIB &&
+          garnet_managed_dualcopy_headroom_cap(14ULL * GIB, 0ULL) == 5376ULL * MIB &&
+          garnet_managed_dualcopy_headroom_cap(14ULL * GIB, 10ULL * GIB) == 512ULL * MIB &&
+          garnet_managed_dualcopy_headroom_cap(14ULL * GIB, 11ULL * GIB) == 0ULL);
+    CHECK("managed dualcopy headroom accepts >256 MiB Feature Matching matrix & rejects OOM",
+          garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, 384ULL * MIB, 0, 0, 2, 6400ULL * MIB, 512ULL * MIB) == 1 &&
+          garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, 384ULL * MIB, 0, 0, 2, 14ULL * GIB, 1ULL * GIB) == 1 &&
+          garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, 600ULL * MIB, 0, 0, 2, 14ULL * GIB, 10ULL * GIB) == 0 &&
+          garnet_managed_dualcopy_eligible_headroom(0u, 0, 0, 384ULL * MIB, 0, 0, 2, 14ULL * GIB, 0ULL) == 0 &&
+          garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, 32ULL << 10, 0, 0, 2, 14ULL * GIB, 0ULL) == 0 &&
+          garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, 384ULL * MIB, 1, 0, 2, 14ULL * GIB, 0ULL) == 0);
+
+    // Copy-path-b writeback host visibility policy: only host-visible backings sync immediately.
+    CHECK("ios writeback host sync deferred for Managed dual-copy only",
+          garnet_ios_writeback_needs_host_sync(0) == 1 &&
+          garnet_ios_writeback_needs_host_sync(1) == 0);
+
+    // Zero-copy linear VRAM image alias eligibility for buffer-backed Managed textures.
+    // Positive cases matching Geekbench 7 RAW (4208x3120), Photo Filter (3884x5616), Background Blur (1920x1080).
+    CHECK("buf_tex_linear accepts RAW / Photo Filter / Background Blur dual-copy Managed views",
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u,
+                                         16896ULL, 16896ULL, 0ULL, 0, 0x1u,
+                                         65536ULL, 52715520ULL, 0ULL, 256ULL, 1ULL, 52715520ULL) == 1 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u,
+                                         15616ULL, 15616ULL, 0ULL, 0, 0x3u,
+                                         0ULL, 87700000ULL, 0ULL, 256ULL, 256ULL, 87699456ULL) == 1 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u,
+                                         7680ULL, 7680ULL, 0ULL, 1, 0x2u,
+                                         4096ULL, 16ULL * MIB, 4096ULL, 256ULL, 4096ULL, 8294400ULL) == 1);
+    CHECK("buf_tex_linear rejects Shared, disabled, BC/DS/non-2D/mip/array/MSAA",
+          garnet_buf_tex_linear_eligible(0, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 1, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 1, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 1, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 0, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 2u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 2u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 4u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0);
+    CHECK("buf_tex_linear rejects layout/memType/alignment/bounds/overflow mismatches",
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 17152ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 256ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, -1, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 1, 0x1u, 0ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 128ULL, 64ULL * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 64ULL * MIB, 256ULL, 256ULL, 4096ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, 0ULL, 52715520ULL, 256ULL, 256ULL, 1ULL, 52715520ULL) == 0 &&
+          garnet_buf_tex_linear_eligible(1, 0, 0, 0, 1, 1u, 1u, 1u, 16896ULL, 16896ULL, 0ULL, 0, 0x1u, UINT64_MAX - 16ULL, 64ULL * MIB, 256ULL, 256ULL, 1ULL, 4096ULL) == 0);
 
     // Dirty-range coalescer: clamping, overflow, adjacent/overlap merge, 8-range cap, drain, full coverage.
     garnet_managed_dirty_t d;

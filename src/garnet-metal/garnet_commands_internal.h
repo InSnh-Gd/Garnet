@@ -212,6 +212,13 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
     return garnet_seg_barrier_consume_ex(s, consumer, is_compute_queue, force_compute_src, 0);
 }
 
+// Narrow Managed upload/sync barriers to compute+transfer stages when either executing on
+// the dedicated compute queue or no graphics/RT commands have ever been encoded in this process.
+static inline int garnet_managed_barrier_use_compute_scope(int is_compute_queue,
+                                                           uint32_t gfx_or_rt_ever_encoded) {
+    return (is_compute_queue != 0 || gfx_or_rt_ever_encoded == 0u) ? 1 : 0;
+}
+
 // Unconditional WAR/WAW pre-transfer barrier for Managed dual-copy uploads and host readbacks.
 // Never skipped when segment barrierState is clean (e.g. start of CB2 while CB1 reads _vkbuf).
 static inline garnet_seg_barrier_plan_t garnet_managed_pre_transfer_barrier_plan(int is_compute_queue) {

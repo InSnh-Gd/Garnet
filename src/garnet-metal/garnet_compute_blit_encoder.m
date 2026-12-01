@@ -619,17 +619,24 @@ RDNA4_ENCODER_SHARED
             unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
             RDNA4Texture *t = _st.tex[i];
             if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:nil];
+            else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:nil];
         }
         for (uint64_t m = _st.texMaskHi; m; ) {
             unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
             RDNA4Texture *t = _st.tex[i];
             if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:nil];
+            else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:nil];
         }
         for (id res in _argumentResources) {
             if ([res isKindOfClass:[RDNA4Buffer class]])
                 (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:nil];
             else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
                 (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                     [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[(RDNA4Texture *)res buffer] endPass:nil];
             else if ([res isKindOfClass:[RDNA4Heap class]]) {
                 for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                     if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
@@ -642,6 +649,9 @@ RDNA4_ENCODER_SHARED
                 (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:nil];
             else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
                 (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                     [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[(RDNA4Texture *)res buffer] endPass:nil];
             else if ([res isKindOfClass:[RDNA4Heap class]]) {
                 for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                     if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
@@ -1238,6 +1248,11 @@ RDNA4_DNR(RDNA4BlitEncoder)
         }
     }
     rdna4_ios_use(_cb, t, YES, NO);
+    if ([t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]] &&
+        [(RDNA4Buffer *)[t buffer] rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     if ([b rdna4ManagedHasDirty]) {
         (void)[_cb rdna4FlushManagedBuffer:b endPass:nil];
         if ([_cb rdna4Error]) return;
@@ -1281,6 +1296,11 @@ RDNA4_DNR(RDNA4BlitEncoder)
         if ([_cb rdna4Error]) return;
     }
     rdna4_ios_usek(_cb, t, YES, YES, RDNA4DF_W_BLIT);
+    if ([t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]] &&
+        [(RDNA4Buffer *)[t buffer] rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     VkCommandBuffer cmd = [_cb rdna4TrackedVK];
     [_cb rdna4FlushPendingBarrierForTransferPreserveNative:NO];
     rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1331,11 +1351,21 @@ RDNA4_DNR(RDNA4BlitEncoder)
         [_cb rdna4Fail:@"blit copyFromTexture:toTexture: source and destination overlap"]; return;
     }
     rdna4_ios_use(_cb, a, YES, NO);
+    if ([a rdna4BufLinear] && [[a buffer] isKindOfClass:[RDNA4Buffer class]] &&
+        [(RDNA4Buffer *)[a buffer] rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[a buffer] endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     IOSurfaceRef sourceSurface = [a rdna4UCSurface], destinationSurface = [b rdna4UCSurface];
     if (!sameImage && destinationSurface && (sourceSurface ? IOSurfaceGetID(sourceSurface) != IOSurfaceGetID(destinationSurface)
                                                           : ![a rdna4IsIOS]))
         rdna4_blit_note_overwrite(_cb, b, dorg, sz, dl, ds);
     rdna4_ios_usek(_cb, b, YES, YES, RDNA4DF_W_BLIT);
+    if ([b rdna4BufLinear] && [[b buffer] isKindOfClass:[RDNA4Buffer class]] &&
+        [(RDNA4Buffer *)[b buffer] rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[b buffer] endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     VkCommandBuffer cmd = [_cb rdna4TrackedVK];
     [_cb rdna4FlushPendingBarrierForTransferPreserveNative:NO];
     VkImageLayout sourceLayout = rdna4_use_layout(a, sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

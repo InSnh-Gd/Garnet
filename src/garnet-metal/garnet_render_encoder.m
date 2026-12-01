@@ -174,6 +174,7 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLRenderPassDescriptor *)d {
     self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
+    rdna4_note_gfx_or_rt_encoded();
     #define RFAIL() do { _ended = YES; [super endEncoding]; return nil; } while (0)
     _cb = cb; _wind = MTLWindingClockwise; _tessFactorScale = 1.0f;
     _fillMode = MTLTriangleFillModeFill; _depthClipMode = MTLDepthClipModeClip;
@@ -1498,22 +1499,30 @@ RDNA4_ENCODER_SHARED
                 unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
                 RDNA4Texture *t = sc->sv.tex[i];
                 if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                    (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:endPassForManaged];
             }
             for (uint64_t m = sc->sv.texMaskHi; m; ) {
                 unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
                 RDNA4Texture *t = sc->sv.tex[i];
                 if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                    (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:endPassForManaged];
             }
             if (hasFrag) {
                 for (uint64_t m = sc->sf.texMaskLo; m; ) {
                     unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
                     RDNA4Texture *t = sc->sf.tex[i];
                     if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                    else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:endPassForManaged];
                 }
                 for (uint64_t m = sc->sf.texMaskHi; m; ) {
                     unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
                     RDNA4Texture *t = sc->sf.tex[i];
                     if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                    else if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:endPassForManaged];
                 }
             }
             for (id res in _argumentResources) {
@@ -1521,6 +1530,9 @@ RDNA4_ENCODER_SHARED
                     (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:endPassForManaged];
                 else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
                     (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:endPassForManaged];
+                else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                         [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]])
+                    (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[(RDNA4Texture *)res buffer] endPass:endPassForManaged];
                 else if ([res isKindOfClass:[RDNA4Heap class]]) {
                     for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                         if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
@@ -1534,6 +1546,9 @@ RDNA4_ENCODER_SHARED
                         (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:endPassForManaged];
                     else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
                         (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:endPassForManaged];
+                    else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                             [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[(RDNA4Texture *)res buffer] endPass:endPassForManaged];
                     else if ([res isKindOfClass:[RDNA4Heap class]]) {
                         for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                             if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])

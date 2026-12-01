@@ -8,9 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GARNET_MANAGED_MAX_RANGES    16u
-#define GARNET_MANAGED_DUALCOPY_MIN  (64ULL << 10)
-#define GARNET_MANAGED_DUALCOPY_MAX  (256ULL << 20)
+#define GARNET_MANAGED_MAX_RANGES        16u
+#define GARNET_MANAGED_DUALCOPY_MIN      (64ULL << 10)
+#define GARNET_MANAGED_DUALCOPY_MAX      (256ULL << 20)
+#define GARNET_MANAGED_VRAM_RESERVE_MIN  (2ULL << 30)
 
 typedef struct {
     uint64_t offset;
@@ -35,6 +36,41 @@ static inline void garnet_managed_dirty_destroy(garnet_managed_dirty_t *d) {
     d->heap_ranges = NULL;
     d->heap_cap = 0u;
     d->count = 0u;
+}
+
+// Dynamic single-buffer VRAM cap for dual-copy Managed buffers. Reserves
+// max(2 GiB, working_set / 4) for render targets, heaps, and fragmentation,
+// and bounds each buffer to half of usable VRAM and the remaining headroom.
+static inline uint64_t garnet_managed_dualcopy_headroom_cap(uint64_t working_set,
+                                                            uint64_t alloc_total) {
+    const uint64_t quarter = working_set >> 2;
+    const uint64_t reserve = quarter > GARNET_MANAGED_VRAM_RESERVE_MIN
+                                 ? quarter
+                                 : GARNET_MANAGED_VRAM_RESERVE_MIN;
+    if (working_set <= reserve) return 0ULL;
+    const uint64_t usable = working_set - reserve;
+    if (alloc_total >= usable) return 0ULL;
+    const uint64_t headroom = usable - alloc_total;
+    const uint64_t single_cap = usable >> 1;
+    return headroom < single_cap ? headroom : single_cap;
+}
+
+static inline int garnet_managed_dualcopy_eligible_headroom(unsigned storage_mode,
+                                                            int is_heap,
+                                                            int is_imported,
+                                                            uint64_t length,
+                                                            int disabled,
+                                                            int vram_mt,
+                                                            int host_mt,
+                                                            uint64_t working_set,
+                                                            uint64_t alloc_total) {
+    if (storage_mode != 1u) return 0;
+    if (is_heap || is_imported || disabled) return 0;
+    if (length < GARNET_MANAGED_DUALCOPY_MIN) return 0;
+    if (vram_mt < 0 || host_mt < 0 || vram_mt == host_mt) return 0;
+    const uint64_t cap = garnet_managed_dualcopy_headroom_cap(working_set, alloc_total);
+    if (!cap || length > cap) return 0;
+    return 1;
 }
 
 static inline int garnet_managed_dualcopy_eligible(unsigned storage_mode,
@@ -75,11 +111,59 @@ static inline int garnet_managed_commit_flush_needed(uint32_t any_dirty_count,
     return garnet_managed_submit_flush_needed(any_dirty_count, 0u, has_gpu_segment, host_only);
 }
 
-// Compute-queue submissions must always wait on the device Managed upload timeline
-// semaphore whenever GFX has published any upload sequence (in Vulkan, a semaphore wait
-// on an earlier compute submission does not order later submissions on the same queue).
+// Compute-queue submissions must wait on the device Managed upload timeline semaphore
+// whenever GFX has published an upload sequence that has not yet completed. Once
+// completed_seq >= published_seq, steady-state compute submits skip the semaphore wait.
+static inline int garnet_managed_compute_wait_needed_ex(uint64_t published_seq,
+                                                        uint64_t completed_seq) {
+    return (published_seq > 0ULL && completed_seq < published_seq) ? 1 : 0;
+}
+
 static inline int garnet_managed_compute_wait_needed(uint64_t published_seq) {
-    return (published_seq > 0ULL) ? 1 : 0;
+    return garnet_managed_compute_wait_needed_ex(published_seq, 0ULL);
+}
+
+// Copy-path-b writeback host visibility policy: host-visible backings (IOSurface, Shared,
+// NoCopy) need immediate host visibility; dual-copy Managed buffers write back into
+// DEVICE_LOCAL VRAM only and defer VRAM->shadow host sync strictly to synchronizeResource:.
+static inline int garnet_ios_writeback_needs_host_sync(int is_managed_dual) {
+    return is_managed_dual ? 0 : 1;
+}
+
+// Zero-copy linear VRAM image alias eligibility for -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:].
+// Strictly limited to DEVICE_LOCAL dual-copy Managed buffers whose linear subresource layout,
+// memory type, alignment, and capacity match the requested Metal buffer view with zero copies.
+static inline int garnet_buf_tex_linear_eligible(int is_managed_dual,
+                                                 int disabled,
+                                                 int is_bc,
+                                                 int is_ds,
+                                                 int is_2d,
+                                                 uint32_t mip_levels,
+                                                 uint32_t array_layers,
+                                                 uint32_t samples,
+                                                 uint64_t bpr,
+                                                 uint64_t row_pitch,
+                                                 uint64_t subresource_offset,
+                                                 int vram_mt,
+                                                 uint32_t mem_type_bits,
+                                                 uint64_t buf_mem_off,
+                                                 uint64_t buf_mem_cap,
+                                                 uint64_t tex_offset,
+                                                 uint64_t mem_align,
+                                                 uint64_t buf_img_gran,
+                                                 uint64_t req_size) {
+    if (!is_managed_dual || disabled) return 0;
+    if (is_bc || is_ds || !is_2d) return 0;
+    if (mip_levels != 1u || array_layers != 1u || samples != 1u) return 0;
+    if (!bpr || row_pitch != bpr || subresource_offset != 0ULL) return 0;
+    if (vram_mt < 0 || vram_mt >= 32) return 0;
+    if ((mem_type_bits & (1u << (unsigned)vram_mt)) == 0u) return 0;
+    if (!req_size || tex_offset > buf_mem_cap || req_size > buf_mem_cap - tex_offset) return 0;
+    if (tex_offset > UINT64_MAX - buf_mem_off) return 0;
+    const uint64_t bind_off = buf_mem_off + tex_offset;
+    if (mem_align > 1ULL && (bind_off % mem_align) != 0ULL) return 0;
+    if (buf_img_gran > 1ULL && (bind_off % buf_img_gran) != 0ULL) return 0;
+    return 1;
 }
 
 // Records a CPU-modified byte range [offset, offset + length) clamped to [0, buf_len).

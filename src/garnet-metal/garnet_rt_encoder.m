@@ -32,6 +32,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(id)d {
     self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
+    rdna4_note_gfx_or_rt_encoded();
     _cb = cb;
     if (d && [d respondsToSelector:@selector(sampleBufferAttachments)]) {
         id sbas = ((id (*)(id, SEL))objc_msgSend)(d, @selector(sampleBufferAttachments));

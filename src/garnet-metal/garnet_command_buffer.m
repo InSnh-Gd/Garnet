@@ -17,6 +17,15 @@
 @class RDNA4CommandBuffer;
 
 static _Atomic uint32_t rdna4_gfx_inflight;
+static _Atomic uint32_t rdna4_gfx_or_rt_ever_encoded;
+
+GARNET_INTERNAL void rdna4_note_gfx_or_rt_encoded(void) {
+    if (__builtin_expect(atomic_load_explicit(&rdna4_gfx_or_rt_ever_encoded, memory_order_relaxed) == 0u, 0))
+        atomic_store_explicit(&rdna4_gfx_or_rt_ever_encoded, 1u, memory_order_release);
+}
+GARNET_INTERNAL uint32_t rdna4_gfx_or_rt_ever_encoded_load(void) {
+    return atomic_load_explicit(&rdna4_gfx_or_rt_ever_encoded, memory_order_acquire);
+}
 
 // CRC diagnostic, completion time (fence done, the copy ran): A1, B, A2. Returns the record the present step uses for C (nil when the check cannot run).
 static rdna4crc_rec_t *rdna4s_crc_check(RDNA4Texture *dt, int slot, uint64_t seq) {
@@ -150,23 +159,18 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
         rdna4_vs_note_write([t rdna4VramSurfId], seed, YES);
         return YES;
     }
+    id tb = [t buffer];
+    const BOOL isManagedDual = ([tb isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)tb rdna4ManagedDual]) ? YES : NO;
     if (![t rdna4IOSLinear]) {
         rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy bic = { .bufferOffset = [t rdna4IOSOffset], .bufferRowLength = (uint32_t)([t rdna4IOSBytesPerRow] / [t bytesPerPixel]), .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
         vkCmdCopyImageToBuffer(cmd, [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, [t rdna4IOSBuffer], 1, &bic);
-        id tb = [t buffer];
-        if ([tb isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)tb rdna4ManagedDual]) {
-            const VkBuffer shadow = [(RDNA4Buffer *)tb rdna4ShadowVkBuffer];
-            if (shadow != VK_NULL_HANDLE) {
-                VkBufferImageCopy shadowBic = bic;
-                shadowBic.bufferOffset = [(RDNA4Buffer *)tb rdna4ShadowVkOffset] + [t bufferOffset];
-                vkCmdCopyImageToBuffer(cmd, [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shadow, 1, &shadowBic);
-            }
-        }
     }
-    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (garnet_ios_writeback_needs_host_sync(isManagedDual ? 1 : 0)) {
+        VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
     return YES;
 }
 GARNET_INTERNAL void rdna4_host_visibility_barrier(VkCommandBuffer cmd) {
@@ -1746,9 +1750,10 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
         return NO;
     }
     const int isComp = (_curSegment && _curSegment->isComputeQueue) ? 1 : 0;
+    const int useCompScope = garnet_managed_barrier_use_compute_scope(isComp, rdna4_gfx_or_rt_ever_encoded_load());
     if (_curSegment)
         (void)garnet_seg_barrier_consume(&_curSegment->barrierState, GARNET_SEG_CONSUME_TRANSFER, isComp, 0);
-    const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(isComp);
+    const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(useCompScope);
     rdna4_emit_seg_barrier_plan(cmd, &pre);
     const BOOL ok = rdna4_record_managed_buf_upload(cmd, buf, needsZero, ranges, count);
     if (heapOwned) free(ranges);
@@ -1809,7 +1814,8 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
             }
             // Explicit pre-transfer WAR/WAW barrier: wait for any in-flight prior command buffer
             // reading or writing _vkbuf before managedInit copies into _vkbuf.
-            const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(0);
+            const int useCompScope = garnet_managed_barrier_use_compute_scope(0, rdna4_gfx_or_rt_ever_encoded_load());
+            const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(useCompScope);
             rdna4_emit_seg_barrier_plan(init, &pre);
         }
         const BOOL ok = rdna4_record_managed_buf_upload(init, b, needsZero, ranges, count);
@@ -1829,7 +1835,8 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
         return YES;
     }
     _native.blocked = true;
-    const garnet_seg_barrier_plan_t post = garnet_managed_post_transfer_barrier_plan(0);
+    const int useCompScope = garnet_managed_barrier_use_compute_scope(0, rdna4_gfx_or_rt_ever_encoded_load());
+    const garnet_seg_barrier_plan_t post = garnet_managed_post_transfer_barrier_plan(useCompScope);
     rdna4_emit_seg_barrier_plan(init, &post);
     const VkResult endRes = vkEndCommandBuffer(init);
     if (endRes != VK_SUCCESS) {
@@ -1848,9 +1855,10 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
     VkCommandBuffer cmd = [self rdna4TrackedVK];
     if (!cmd) return;
     const int isComp = (_curSegment && _curSegment->isComputeQueue) ? 1 : 0;
+    const int useCompScope = garnet_managed_barrier_use_compute_scope(isComp, rdna4_gfx_or_rt_ever_encoded_load());
     if (_curSegment)
         (void)garnet_seg_barrier_consume(&_curSegment->barrierState, GARNET_SEG_CONSUME_TRANSFER, isComp, 0);
-    const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(isComp);
+    const garnet_seg_barrier_plan_t pre = garnet_managed_pre_transfer_barrier_plan(useCompScope);
     rdna4_emit_seg_barrier_plan(cmd, &pre);
     VkBufferCopy bc = {
         .srcOffset = [buf rdna4VkOffset],
@@ -2923,7 +2931,21 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
                     }
                 }
                 const uint64_t pubManagedSeq = atomic_load_explicit(&RDNA4R.managedSeqPublished, memory_order_acquire);
-                if (garnet_managed_compute_wait_needed(pubManagedSeq) != 0) {
+                uint64_t doneManagedSeq = atomic_load_explicit(&RDNA4R.managedSeqCompleted, memory_order_acquire);
+                if (garnet_managed_compute_wait_needed_ex(pubManagedSeq, doneManagedSeq) != 0 &&
+                    RDNA4R.getSemaphoreCounterValue && RDNA4R.managedSem != VK_NULL_HANDLE) {
+                    uint64_t curVal = 0ull;
+                    if (RDNA4R.getSemaphoreCounterValue(RDNA4R.dev, RDNA4R.managedSem, &curVal) == VK_SUCCESS &&
+                        curVal > doneManagedSeq) {
+                        doneManagedSeq = curVal;
+                        uint64_t prev = atomic_load_explicit(&RDNA4R.managedSeqCompleted, memory_order_relaxed);
+                        while (curVal > prev &&
+                               !atomic_compare_exchange_weak_explicit(&RDNA4R.managedSeqCompleted, &prev, curVal,
+                                                                      memory_order_release, memory_order_relaxed)) {}
+                    }
+                }
+                if (garnet_managed_compute_wait_needed_ex(pubManagedSeq, doneManagedSeq) != 0 &&
+                    RDNA4R.managedSem != VK_NULL_HANDLE) {
                     waitSems[waitCount] = RDNA4R.managedSem;
                     waitVals[waitCount] = pubManagedSeq;
                     waitStages[waitCount] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
