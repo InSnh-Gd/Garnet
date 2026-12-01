@@ -28,22 +28,27 @@ sign_one() {
     local item=$1
     local ent=${2:-}
     local parent base tmp signed
-    local sign_args=()
     parent=$(dirname "$item")
     base=$(basename "$item")
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/garnet-sign.XXXXXXXX")
     trap 'rm -rf "$tmp"' RETURN
     signed="$tmp/$base"
     if [ -n "$ent" ]; then
-        sign_args+=(--entitlements-xml-file "$ent")
+        "$RCODESIGN" sign -C /dev/null --timestamp-url none \
+            --pem-file "$ca_dir/leaf.key.pem" \
+            --pem-file "$ca_dir/leaf.cert.pem" \
+            --pem-file "$ca_dir/intermediate.cert.pem" \
+            --pem-file "$ca_dir/root.cert.pem" \
+            --entitlements-xml-file "$ent" \
+            "$item" "$signed"
+    else
+        "$RCODESIGN" sign -C /dev/null --timestamp-url none \
+            --pem-file "$ca_dir/leaf.key.pem" \
+            --pem-file "$ca_dir/leaf.cert.pem" \
+            --pem-file "$ca_dir/intermediate.cert.pem" \
+            --pem-file "$ca_dir/root.cert.pem" \
+            "$item" "$signed"
     fi
-    "$RCODESIGN" sign -C /dev/null --timestamp-url none \
-        --pem-file "$ca_dir/leaf.key.pem" \
-        --pem-file "$ca_dir/leaf.cert.pem" \
-        --pem-file "$ca_dir/intermediate.cert.pem" \
-        --pem-file "$ca_dir/root.cert.pem" \
-        "${sign_args[@]}" \
-        "$item" "$signed"
     if [ -d "$item" ]; then
         [ -s "$signed/Contents/_CodeSignature/CodeResources" ] || fail "Missing bundle seal: $item"
         if command -v codesign >/dev/null 2>&1; then
