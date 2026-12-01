@@ -135,6 +135,7 @@
     rdna4rtr_reflection_t _rt;
     BOOL _hasAddressRegistry;
     BOOL _pushDesc;
+    BOOL _tracePushDesc;
     VkPipeline _tracePipeline;
     BOOL _tensorMatrix;
     BOOL _usesSubgroup;
@@ -278,12 +279,13 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_samples(id fn, const char *role,
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *code, size_t bytes, const char *role, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(
     const rdna4x_v4_bind_plan_t *plan, VkDescriptorSetLayout *outSet0Dsl, VkPipelineLayout *outPl,
-    VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], NSError **err);
+    VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS],
+    BOOL *outUsePushDesc, NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4_v4_fill_stage_inputs(
     const rdna4x_v4_stage_plan_t *sp, const RDNA4StageState *st, const uint32_t *constexprIdx, uint64_t zeroAddr, rdna4x_v4_stage_inputs_t *out);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_bind_set0(
     RDNA4CommandBuffer *cb, id dev, VkCommandBuffer cmd, VkPipelineBindPoint bp,
-    VkPipelineLayout layout, VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan,
+    VkPipelineLayout layout, VkDescriptorSetLayout dsl, BOOL usePushDesc, const rdna4x_v4_bind_plan_t *plan,
     const RDNA4StageState *vSt, const RDNA4StageState *fSt, const RDNA4StageState *cSt);
 GARNET_INTERNAL_EXTERN NSArray *rdna4_icb_compute_reg_for_device(id dev);
 GARNET_INTERNAL_EXTERN id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta, NSString *fname, NSError **err);

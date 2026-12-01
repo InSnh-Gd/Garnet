@@ -333,7 +333,8 @@ static void suite_pool(void) {
           (rdna4p_alloc(&p, 2, 100, 65536, 0, &r), r.off == 65536) &&
           (rdna4p_alloc(&p, 2, 100, 256, 0, &r), r.off == 256) &&
           rdna4p_alloc(&p, 2, 100, 8 * MIB, 0, &r) == RDNA4P_R_DIRECT &&
-          rdna4p_alloc(&p, 2, 65 * MIB, 4096, 0, &r) == RDNA4P_R_DIRECT);
+          rdna4p_alloc(&p, 2, 129 * MIB, 4096, 0, &r) == RDNA4P_R_DIRECT &&
+          rdna4p_alloc(&p, 2, 100 * MIB, 4096, 0, &r) == RDNA4P_R_NEED_WHOLE);
     rdna4p_destroy(&p);
 
     rdna4p_init(&p, 1); sid = pool_fill_slab(&p, 5, 0, off); rdna4p_slab *s = rdna4p_find_slab(&p, sid);
@@ -366,7 +367,7 @@ static void suite_pool(void) {
     for (int i = 0; i < 5; i++) rdna4p_free_whole(&p, 1, 64 * MIB, (void *)(uintptr_t)(0x10 + i), NULL, (uint64_t)(i + 1) * SEC / 100);
     CHECK("pool recycle cap", p.nrc == 4 && p.recBytes == 256 * MIB &&
           rdna4p_pop_release(&p, &rel) && rel.mem == (void *)0x10 && !rel.slab && !rdna4p_pop_release(&p, &rel) &&
-          rdna4p_free_whole(&p, 1, 64 * MIB + 4096, (void *)0x99, NULL, 0) == 0);
+          rdna4p_free_whole(&p, 1, 128 * MIB + 4096, (void *)0x99, NULL, 0) == 0);
     uint64_t t0 = SEC / 100 * 5;
     rdna4p_trim(&p, t0 + 2 * SEC); CHECK("pool recycle 2s exact", p.nrc == 1 && p.rc[0].mem == (void *)0x14);
     rdna4p_trim(&p, t0 + 2 * SEC + 1); CHECK("pool recycle expired", p.nrc == 0 && p.recBytes == 0);
@@ -421,6 +422,78 @@ static void suite_pool(void) {
             CHECK("pool push_ready fills to cap 32", rdna4p_h_push_ready(&p, 0xC00u + i, 32) == 1);
         CHECK("pool push_ready refuses past cap 32",
               rdna4p_h_push_ready(&p, 0xD00u, 32) == 0 && rdna4p_h_count(&p) == 32u);
+        rdna4p_destroy(&p);
+    }
+
+    // Async zero-on-free (slab + whole), per-mt OOM flush, GTT slab cap, and configurable recCap.
+    {
+        rdna4p_init(&p, 1);
+        rdna4p_slab *s;
+        uint64_t sidz = rdna4p_add_slab(&p, 2, RDNA4P_SLAB_SIZE, (void *)0x5000, NULL, 0);
+        CHECK("pool virgin slab alloc is fresh",
+              rdna4p_alloc(&p, 2, 4096, 256, 0, &r) == RDNA4P_R_SUB && r.fresh == 1 && r.off == 0);
+        uint64_t sbz = rdna4p_submit(&p);
+        rdna4p_free_sub_z(&p, sidz, r.off, 4096, 1, 1 * SEC);
+        s = rdna4p_find_slab(&p, sidz);
+        rdna4p_zreq zq = {0};
+        CHECK("pool deferred needZero waits for fence and pins slab",
+              s && !s->empty && rdna4p_zero_pending(&p) == 0 && rdna4p_pop_zero(&p, 1 * SEC, &zq) == 0);
+        rdna4p_done(&p, sbz);
+        CHECK("pool fence clear moves needZero sub-alloc to zq while slab stays pinned",
+              rdna4p_pop_zero(&p, 2 * SEC, &zq) == 1 && !zq.whole && zq.slab == sidz &&
+              zq.off == 0 && zq.size == 4096 && zq.mem == (void *)0x5000 && !s->empty);
+        rdna4p_trim(&p, 100 * SEC);
+        CHECK("pool pinned slab cannot be trimmed while async zero is in flight",
+              p.nsl == 1 && !rdna4p_pop_release(&p, &rel));
+        rdna4p_zero_finish(&p, &zq, 1, 10 * SEC);
+        CHECK("pool zero_finish(clean=1) unpins slab and yields fresh reuse",
+              s->empty && rdna4p_alloc(&p, 2, 4096, 256, 10 * SEC, &r) == RDNA4P_R_SUB &&
+              r.off == 0 && r.fresh == 1);
+        rdna4p_free_sub_z(&p, sidz, r.off, 4096, 1, 11 * SEC);
+        CHECK("pool zero_finish(clean=0) returns dirty range requiring fallback zero",
+              rdna4p_pop_zero(&p, 11 * SEC, &zq) == 1 &&
+              (rdna4p_zero_finish(&p, &zq, 0, 11 * SEC), 1) &&
+              rdna4p_alloc(&p, 2, 4096, 256, 11 * SEC, &r) == RDNA4P_R_SUB &&
+              r.off == 0 && r.fresh == 0);
+
+        // Whole allocation async zero + configurable 512 MiB recCap + 128 MiB bucket.
+        p.recCap = 512 * MIB;
+        CHECK("pool 128M bucket", rdna4p_bucket_size(100 * MIB) == 112 * MIB &&
+              rdna4p_bucket_size(128 * MIB) == 128 * MIB);
+        CHECK("pool whole needZero queues and reuses clean",
+              rdna4p_free_whole_z(&p, 4, 128 * MIB, (void *)0x6001, NULL, 1, 20 * SEC) == 1 &&
+              rdna4p_pop_zero(&p, 20 * SEC, &zq) == 1 && zq.whole && zq.size == 128 * MIB &&
+              (rdna4p_zero_finish(&p, &zq, 1, 20 * SEC), 1) &&
+              rdna4p_alloc(&p, 4, 128 * MIB, 4096, 20 * SEC, &r) == RDNA4P_R_REC &&
+              r.mem == (void *)0x6001 && r.fresh == 1);
+        for (int i = 0; i < 4; i++)
+            rdna4p_free_whole(&p, 4, 128 * MIB, (void *)(uintptr_t)(0x6100 + i), NULL, 21 * SEC);
+        CHECK("pool 512M recCap holds 4x128M", p.nrc == 4 && p.recBytes == 512 * MIB && !rdna4p_pop_release(&p, &rel));
+
+        // Per-memory-type OOM flush: mt = key >> 1 (mt=2 has keys 4,5; mt=3 has keys 6,7).
+        rdna4p_free_whole(&p, 6, 4 * MIB, (void *)0x7001, NULL, 22 * SEC);
+        rdna4p_add_slab(&p, 5, RDNA4P_SLAB_SIZE, (void *)0x7002, NULL, 22 * SEC);
+        rdna4p_add_slab(&p, 7, RDNA4P_SLAB_SIZE, (void *)0x7003, NULL, 22 * SEC);
+        rdna4p_flush_mt(&p, 2, 22 * SEC);
+        int relMt2 = 0;
+        while (rdna4p_pop_release(&p, &rel)) { if ((rel.key >> 1) == 2u) relMt2++; }
+        CHECK("pool flush_mt drains only target mt",
+              relMt2 == 5 && p.nrc == 1 && p.rc[0].key == 6u && p.nsl == 2);
+        rdna4p_destroy(&p);
+
+        // GTT slab cap + stepdown.
+        rdna4p_init(&p, 1);
+        p.gttSlabCap = 1536 * KIB;
+        rdna4p_mark_nonlocal(&p, 3);
+        CHECK("pool gtt slab cap starts 1M, steps down to 512K, then stops",
+              rdna4p_slab_target(&p, 3, 0, 256 * KIB, 0) == 1 * MIB &&
+              (rdna4p_add_slab(&p, 3, 1 * MIB, (void *)0x8001, NULL, 0), p.gttSlabBytes == 1 * MIB) &&
+              rdna4p_slab_target(&p, 3, 0, 256 * KIB, 0) == 512 * KIB &&
+              (rdna4p_add_slab(&p, 3, 512 * KIB, (void *)0x8002, NULL, 0), p.gttSlabBytes == 1536 * KIB) &&
+              rdna4p_slab_target(&p, 3, 0, 256 * KIB, 0) == 0);
+        rdna4p_flush_mt(&p, 1, 0); // key 3 -> mt 1
+        CHECK("pool gtt slab release restores gttSlabBytes", p.gttSlabBytes == 0 &&
+              rdna4p_slab_target(&p, 3, 0, 256 * KIB, 0) == 1 * MIB);
         rdna4p_destroy(&p);
     }
 

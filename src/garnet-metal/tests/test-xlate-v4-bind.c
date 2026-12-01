@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../garnet_xlate_v4_bind.h"
+#include "../garnet_sampler.h"
 #include "../garnet_spvrefl.h"
 
 static void test_bind_plan_parse_and_pack_compute(void) {
@@ -150,8 +151,17 @@ static void test_bind_plan_parse_and_pack_compute(void) {
 static void test_heap_caps_and_slot_allocator(void) {
     rdna4x_v4_heap_caps_t c = rdna4x_v4_clamp_heap_caps(1000000u, 500000u, 3000u, 1000000u, 500000u);
     assert(c.sampled_images == 65536u);
-    assert(c.storage_images == 65536u);
+    assert(c.tex_slots == 65536u);
+    assert(c.level_run_base == 65536u);
+    assert(c.level_run_count == 4096u);
+    assert(c.storage_images == 65536u + 4096u * RDNA4X_V4_LEVEL_RUN);
     assert(c.samplers_per_array == 1000u);
+
+    /* Constrained maxStorageUAB partitions [0..tex_slots) + 16-slot runs without exceeding limit. */
+    rdna4x_v4_heap_caps_t sm = rdna4x_v4_clamp_heap_caps(1024u, 512u, 900u, 1024u, 1024u);
+    assert(sm.storage_images <= 512u && sm.level_run_count > 0u);
+    assert(sm.level_run_base == sm.tex_slots);
+    assert(sm.storage_images == sm.tex_slots + sm.level_run_count * RDNA4X_V4_LEVEL_RUN);
     VkDescriptorSetLayoutBinding b[RDNA4X_V4_HEAP_BINDING_COUNT];
     VkDescriptorBindingFlags f[RDNA4X_V4_HEAP_BINDING_COUNT];
     rdna4x_v4_heap_layout_bindings(&c, b, f);
@@ -352,12 +362,147 @@ static void test_arg_table_inline_bump_allocator(void) {
     assert(used == 32u);
 }
 
+static uint32_t mock_bicubic_fn(uint32_t fmt, uint32_t swz) {
+    (void)swz;
+    return fmt == 70u ? 0x12345678u : 0u;
+}
+static uint32_t mock_int_ch_fn(uint32_t fmt) {
+    return fmt == 23u ? 0x10101010u : 0u;
+}
+
+static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
+    const uint32_t identity = 0x05040302u; /* (R,G,B,A) */
+
+    /* 1. Bicubic & int_channels fallbacks match verified m2v-v02 values bit-for-bit. */
+    assert(RDNA4X_V4_BICUBIC_TEXELS_UNBOUND == 0x00D240F0u);
+    assert(rdna4x_v4_bicubic_texels_fallback(0u, identity) == 0x00D240F0u);
+    assert(rdna4x_v4_bicubic_texels_fallback(0u, 0u) == 0x00D240F0u);
+    assert(rdna4x_v4_bicubic_texels_fallback(23u, identity) == 0u);          /* R16Uint */
+    assert(rdna4x_v4_bicubic_texels_fallback(70u, identity) == 0x00D241F2u); /* RGBA8Unorm */
+    assert(rdna4x_v4_bicubic_texels_fallback(80u, identity) == 0x00D241F2u); /* BGRA8Unorm */
+    assert(rdna4x_v4_bicubic_texels_fallback(73u, identity) == 0u);          /* RGBA8Uint */
+    assert(rdna4x_v4_bicubic_texels_fallback(113u, identity) == 0u);         /* RGBA16Uint */
+    assert(rdna4x_v4_bicubic_texels_fallback(114u, identity) == 0u);         /* RGBA16Sint */
+    assert(rdna4x_v4_bicubic_texels_fallback(115u, identity) == 0x00D240F8u);/* RGBA16Float */
+    assert(rdna4x_v4_bicubic_texels_fallback(125u, identity) == 0x00D240F1u);/* RGBA32Float */
+    assert(rdna4x_v4_bicubic_texels_fallback(71u, identity) == 0u);          /* RGBA8Unorm_sRGB -> unsupported */
+    /* Invalid swizzle nibble (> 5) returns 0; non-identity swizzle alters border bits. */
+    assert(rdna4x_v4_bicubic_texels_fallback(70u, 0x06040302u) == 0u);
+    assert(rdna4x_v4_bicubic_texels_fallback(70u, 0x01020304u) != 0x00D241F2u);
+
+    /* Query helper prefers optional dylib FFI when present and never emits 0. */
+    rdna4x_v4_xlib xl;
+    memset(&xl, 0, sizeof xl);
+    assert(rdna4x_v4_query_bicubic_texels(&xl, 0u, identity) == 0x00D240F0u);
+    assert(rdna4x_v4_query_bicubic_texels(&xl, 70u, identity) == 0x00D241F2u);
+    assert(rdna4x_v4_query_bicubic_texels(&xl, 23u, identity) == 0x00D240F0u);
+    xl.bicubic_texels = mock_bicubic_fn;
+    xl.int_channels = mock_int_ch_fn;
+    assert(rdna4x_v4_query_bicubic_texels(&xl, 70u, identity) == 0x12345678u);
+    assert(rdna4x_v4_query_bicubic_texels(&xl, 115u, identity) == 0x00D240F0u);
+    assert(rdna4x_v4_query_int_channels(&xl, 23u) == 0x10101010u);
+
+    assert(rdna4x_v4_int_channels_fallback(0u) == 0u);
+    assert(rdna4x_v4_int_channels_fallback(23u) == 0x10101010u);
+    assert(rdna4x_v4_int_channels_fallback(70u) == 0u);
+    assert(rdna4x_v4_int_channels_fallback(80u) == 0u);
+    assert(rdna4x_v4_int_channels_fallback(73u) == 0x18181818u);
+    assert(rdna4x_v4_int_channels_fallback(113u) == 0x10101010u);
+    assert(rdna4x_v4_int_channels_fallback(114u) == 0x10101010u);
+    assert(rdna4x_v4_int_channels_fallback(91u) == 0x1E161616u);
+    assert(rdna4x_v4_int_channels_fallback(115u) == 0u);
+    assert(rdna4x_v4_int_channels_fallback(125u) == 0u);
+
+    /* 2. PF_BICUBIC_TEXELS on unbound/zero slot emits BICUBIC_TEXELS_UNBOUND, never 0; stage_in_region packs 8 words. */
+    rdna4x_v4_stage_plan_t sp;
+    memset(&sp, 0, sizeof sp);
+    sp.npush = 3u;
+    sp.push[0] = (rdna4x_v4_push_entry_t){ RDNA4X_V4_PF_BICUBIC_TEXELS, 2u, 1u, 0u, 0u, 0u, 4u };
+    sp.push[1] = (rdna4x_v4_push_entry_t){ RDNA4X_V4_PF_TEX_INT_CHANNELS, 2u, 1u, 1u, 0u, 4u, 4u };
+    sp.push[2] = (rdna4x_v4_push_entry_t){ RDNA4X_V4_PF_STAGE_IN_REGION, 2u, 0u, 0u, 0u, 8u, 32u };
+    rdna4x_v4_stage_inputs_t in;
+    memset(&in, 0, sizeof in);
+    in.tex_int_channels[1] = rdna4x_v4_int_channels_fallback(113u);
+    rdna4x_v4_pack_stage_in_region(in.stage_in_region, 10u, 20u, 30u, 64u, 32u, 4u);
+    uint8_t pbuf[64];
+    memset(pbuf, 0, sizeof pbuf);
+    assert(rdna4x_v4_pack_stage_push(&sp, &in, pbuf, sizeof pbuf, NULL, 0u) == 0);
+    uint32_t outW[10];
+    memcpy(outW, pbuf, sizeof outW);
+    assert(outW[0] == RDNA4X_V4_BICUBIC_TEXELS_UNBOUND);
+    assert(outW[1] == 0x10101010u);
+    assert(outW[2] == 10u && outW[3] == 20u && outW[4] == 30u && outW[5] == 0u);
+    assert(outW[6] == 64u && outW[7] == 32u && outW[8] == 4u && outW[9] == 0u);
+
+    /* 3. Set-0 buffer window 64-bit math (>4 GiB offset, residual, empty-at-end -> zero, overflow reject). */
+    uint64_t vkOff = 0ull, vkRange = 0ull;
+    uint32_t residual = 0u;
+    int useZero = 0;
+    const uint64_t bigOff = (UINT64_C(5) << 30) + 12u;
+    const uint64_t bigLen = (UINT64_C(6) << 30);
+    assert(rdna4x_v4_compute_set0_buf_window(256ull, bigOff, bigLen, 64ull, 1024ull * 1024ull,
+                                             &vkOff, &vkRange, &residual, &useZero) == 1);
+    assert(useZero == 0 && (vkOff % 64ull) == 0ull && residual == 12u);
+    assert(vkOff + residual == 256ull + bigOff && vkRange == 1024ull * 1024ull);
+    assert(rdna4x_v4_compute_set0_buf_window(0ull, 4096ull, 4096ull, 16ull, 0ull,
+                                             &vkOff, &vkRange, &residual, &useZero) == 1);
+    assert(useZero == 1);
+    assert(rdna4x_v4_compute_set0_buf_window(0ull, 4097ull, 4096ull, 16ull, 0ull,
+                                             &vkOff, &vkRange, &residual, &useZero) == 0);
+
+    /* 4. Push-descriptor eligibility (<=32 descriptors OK, >32 or dynamic buffer rejected). */
+    rdna4x_v4_bind_plan_t bp;
+    memset(&bp, 0, sizeof bp);
+    bp.nset0 = 2u;
+    bp.set0[0] = (rdna4x_v4_set0_binding_t){ 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u, 32u, 1u, 2u, 0u };
+    bp.set0[1] = (rdna4x_v4_set0_binding_t){ 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16u, 32u, 1u, 2u, 1u };
+    assert(rdna4x_v4_can_use_push_desc(1, 32u, &bp) == 1);
+    assert(rdna4x_v4_can_use_push_desc(0, 32u, &bp) == 0);
+    bp.set0[1].count = 17u;
+    assert(rdna4x_v4_can_use_push_desc(1, 32u, &bp) == 0);
+    bp.set0[1].count = 1u;
+    bp.set0[1].vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    assert(rdna4x_v4_can_use_push_desc(1, 32u, &bp) == 0);
+
+    /* 5. Fence-gated FIFO retirement ring. */
+    rdna4x_v4_retire_ring_t rr;
+    memset(&rr, 0, sizeof rr);
+    for (uint32_t i = 1u; i <= 80u; i++) {
+        rdna4x_v4_retire_entry_t e = { i, RDNA4X_V4_RETIRE_TEX_SLOT, i, { 0, 0, 0, 0 } };
+        assert(rdna4x_v4_retire_push(&rr, e) == 1);
+    }
+    assert(rdna4x_v4_retire_pending(&rr) == 80u);
+    rdna4x_v4_retire_entry_t got;
+    assert(rdna4x_v4_retire_pop(&rr, 0u, &got) == 0);
+    for (uint32_t i = 1u; i <= 50u; i++) {
+        assert(rdna4x_v4_retire_pop(&rr, 50u, &got) == 1 && got.index == i);
+    }
+    assert(rdna4x_v4_retire_pop(&rr, 50u, &got) == 0 && rdna4x_v4_retire_pending(&rr) == 30u);
+    rdna4x_v4_retire_destroy(&rr);
+
+    /* 6. Integer sampler variant forces NEAREST + INT border colors and clears aniso/compare/unnorm. */
+    RDNA4SampCfg sc = { 1, 1, 2, 5, 5, 5, 2, 3, 0, 0.0f, 10.0f, 8u }; /* LINEAR + aniso + opaque white border */
+    VkSamplerCreateInfo sci;
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.minFilter == VK_FILTER_NEAREST && sci.magFilter == VK_FILTER_NEAREST);
+    assert(sci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    assert(sci.anisotropyEnable == VK_FALSE && sci.compareEnable == VK_FALSE && sci.unnormalizedCoordinates == VK_FALSE);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE);
+    sc.border = 1;
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    sc.as = 4; /* ClampToZero overrides opaque white/black -> INT_TRANSPARENT_BLACK */
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
     test_fail_closed_bad_json();
     test_subgroup_mlas_rt_sidecar_and_vertex_cache();
     test_arg_table_inline_bump_allocator();
+    test_bicubic_int_channels_set0_push_retire_and_int_sampler();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

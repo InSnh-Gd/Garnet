@@ -58,9 +58,10 @@ static int checkBundle(const char *argument) {
     const char *radvSymbols[] = {"vk_icdGetInstanceProcAddr", "radv_darwin_set_service_class",
         "radv_darwin_get_argument_limits_v1", "radv_darwin_buffer_copy",
         "radv_darwin_buffer_fill", "radv_darwin_buffer_wait", NULL};
-    const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_translate", "garnetx_free", "garnetx_translate_linked",
-        "garnetx_translate_with_capabilities", "garnetx_translate_linked_with_capabilities",
-        "garnetx_lower_argument_resources_with_capabilities", NULL};
+    const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_v4_free",
+        "garnetx_v4_profile_fingerprint", "garnetx_v4_translate_stage",
+        "garnetx_v4_translate_render", "garnetx_v4_texture_word",
+        "garnetx_v4_sampler_word", NULL};
     const char **symbols[] = {radvSymbols, xlateSymbols};
     // Keep both handles alive through NSBundle loading; only the pure ABI query is called.
     for (NSUInteger i = 0; i < 2; ++i) {
@@ -83,7 +84,7 @@ static int checkBundle(const char *argument) {
             printf("PASS export: %s\n", *name);
             if (strcmp(*name, "garnetx_abi_version") == 0) {
                 uint32_t abi = ((uint32_t (*)(void))symbol)();
-                if (abi != 3) return fail(4, [NSString stringWithFormat:@"translator ABI expected 3, got %u", abi]);
+                if (abi != 4) return fail(4, [NSString stringWithFormat:@"translator ABI expected 4, got %u", abi]);
                 printf("PASS translator ABI: %u\n", abi);
             }
         }

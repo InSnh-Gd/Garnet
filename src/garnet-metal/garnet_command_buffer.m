@@ -16,6 +16,8 @@
 
 @class RDNA4CommandBuffer;
 
+static _Atomic uint32_t rdna4_gfx_inflight;
+
 // CRC diagnostic, completion time (fence done, the copy ran): A1, B, A2. Returns the record the present step uses for C (nil when the check cannot run).
 static rdna4crc_rec_t *rdna4s_crc_check(RDNA4Texture *dt, int slot, uint64_t seq) {
     const uint8_t *src = [dt rdna4IBase]; IOSurfaceRef ios = [dt rdna4IOSRef];
@@ -411,7 +413,12 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     if (!rdna4cbl_on()) return;
     texture = [texture rootResource];
     const BOOL readOnly = [texture rdna4HostReadOnly], display = [texture rdna4IsDisp];
-    if ((!readOnly && !display) || [texture pixelFormat] != MTLPixelFormatBGRA8Unorm) return;
+    const MTLPixelFormat pf = [texture pixelFormat];
+    const BOOL traceFmt = (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB ||
+                           pf == MTLPixelFormatBGR10A2Unorm || pf == MTLPixelFormatRGBA16Float ||
+                           pf == MTLPixelFormatBGR10_XR || pf == MTLPixelFormatBGR10_XR_sRGB ||
+                           pf == MTLPixelFormatBGRA10_XR || pf == MTLPixelFormatBGRA10_XR_sRGB);
+    if ((!readOnly && !display) || !traceFmt) return;
     IOSurfaceRef surface = [texture rdna4UCSurface];
     pthread_mutex_lock(&RDNA4CB.mu);
     rdna4cbl_line_locked("T t=%llu cb=%llu tex=%p base=%p sid=%u disp=%d ro=%d size=%lux%lu pitch=%zu use=%s",
@@ -471,18 +478,33 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
 }
 - (void)rdna4CommitStampResources {
     NSHashTable *stamped = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
-    void (^track)(id) = ^(id o) {
-        if (!o || [stamped containsObject:o] || ![o respondsToSelector:@selector(rdna4CommitBegin)]) return;
-        [stamped addObject:o];
-        [o rdna4CommitBegin];
+    __block void (^track)(id);
+    void (^trackImpl)(id) = ^(id o) {
+        if (!o || [stamped containsObject:o]) return;
+        if ([o respondsToSelector:@selector(rdna4CommitBegin)]) {
+            [stamped addObject:o];
+            [o rdna4CommitBegin];
+        }
+        if ([o isKindOfClass:[RDNA4Texture class]]) {
+            RDNA4Texture *tx = (RDNA4Texture *)o;
+            id root = [tx rootResource];
+            if (root && root != o) track(root);
+            id buf = [tx buffer];
+            if (buf && buf != o) track(buf);
+        }
     };
+    track = trackImpl;
     for (id o in _refs) track(o);
     for (id o in _iot) track(o);
     for (id o in _residencyHeapResources) track(o);
+    for (id<RDNA4ResidencySnapshotInternal> snap in _residencySnapshots) {
+        for (id o in [snap rdna4Allocations]) track(o);
+    }
     for (RDNA4CommandSegment *seg in _segments) {
         for (id o in seg->commandRefs) track(o);
         for (id o in seg->argumentRefs) track(o);
     }
+    track = nil;
     os_unfair_lock_lock(&_commitLock);
     const int prev = atomic_load_explicit(&_commitState, memory_order_relaxed);
     if (prev == 0) {
@@ -921,7 +943,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     BOOL writes = _eventDirty.count != 0;
     [self rdna4FlushEventWrites:_curSegment->vk];
     if (_encErr) { if (err) *err = _encErr; return NO; }
-    rdna4_full_barrier(_curSegment->vk);
+    if (!_curSegment->barrierClean) rdna4_full_barrier(_curSegment->vk);
     if (!rdna4_argument_summary_owners_encode(_curSegment->argumentIntents,
             _curSegment->vk, &_curSegment->argumentSummaryAttempts, err)) {
         if (!_encErr) _encErr = err && *err ? *err :
@@ -1136,6 +1158,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
 
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)vk {
     if (!_eventDirty.count) return;
+    if (_curSegment) _curSegment->barrierClean = NO;
     // A CPU listener may touch the pages between segments, and a copy-path consumer
     // cannot wait for terminal completion. Make the pages current before the fence.
     RDNA4LOGR("segment boundary: host write-back for %lu IOSurface texture(s)", (unsigned long)_eventDirty.count);
@@ -1181,10 +1204,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
     RDNA4FenceCheckpoint *checkpoint = [(RDNA4Fence *)f rdna4WaitCheckpoint];
     int state = atomic_load_explicit(&checkpoint->state, memory_order_acquire);
     if ((checkpoint->producerCBId && checkpoint->producerCBId == _cbid) || state == RDNA4FenceCheckpointReady) {
-        // Intra-CB or already-satisfied fence dependency is ordered by an in-CB barrier; avoid splitting VkCommandBuffer segments.
+        // Intra-CB or already-satisfied fence dependency is ordered by an in-CB barrier; avoid splitting segments or blocking queue pipelining.
         [self rdna4Retain:f];
         _curSegment->hasWork = YES;
-        _hasEvents = YES;
+        _curSegment->barrierClean = YES;
         _native.blocked = true;
         rdna4_full_barrier(_vk);
         return;
@@ -1411,8 +1434,9 @@ RDNA4_DNR(RDNA4CommandBuffer)
 
 - (NSUInteger)protectionOptions { return _prot; }
 - (void)setProtectionOptions:(NSUInteger)o { _prot = o; RDNA4_ONCE("cb setProtectionOptions: recorded only (no protected content)"); }
-- (VkCommandBuffer)vk { _native.blocked = true; if (_curSegment) _curSegment->hasWork = YES; return _vk; }
-- (VkCommandBuffer)rdna4BlitVK { if (_curSegment) _curSegment->hasWork = YES; return _vk; }
+- (VkCommandBuffer)vk { _native.blocked = true; if (_curSegment) { _curSegment->hasWork = YES; _curSegment->barrierClean = NO; } return _vk; }
+- (VkCommandBuffer)rdna4BlitVK { if (_curSegment) { _curSegment->hasWork = YES; _curSegment->barrierClean = NO; } return _vk; }
+- (void)rdna4NoteEndBarrier { if (_curSegment) _curSegment->barrierClean = YES; }
 - (id)rdna4TrackFXEncoder:(id)encoder {
     if (!rdna4_is_ws()) _fxEncoder = encoder;
     return encoder;
@@ -1502,6 +1526,8 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (BOOL)rdna4NativeEligible {
     if (_curSegment && _curSegment->isComputeQueue) return NO;
     if (_nq && [_nq respondsToSelector:@selector(rdna4OrderLastWasCompute)] && [_nq rdna4OrderLastWasCompute]) return NO;
+    // Never drain an active graphics queue with vkQueueWaitIdle under RDNA4R.qlock; fall back to pipelined Vulkan transfer.
+    if (atomic_load_explicit(&rdna4_gfx_inflight, memory_order_acquire) > 0u) return NO;
     return !_native.blocked && _native.count && !_iot.count &&
         rdna4_vkQueueWaitIdle && rdna4_native_bridge.copy && rdna4_native_bridge.fill && rdna4_native_bridge.wait;
 }
@@ -1915,29 +1941,38 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             rdna4df_plan_t pl; pl.slot = -1; pl.inst = 0; pl.tent = 0;
             const rdna4x_desc_t *const pxd = rdna4x_desc((uint32_t)pinst);   // bundle 15: the planned instance's geometry (the DP's plane for instance 0)
             const uint32_t gw_ = pxd ? pxd->w : RDNA4S.pw, gh_ = pxd ? pxd->h : RDNA4S.ph, gp_ = pxd ? pxd->pitch_bytes : RDNA4S.pitch;
+            const BOOL hdrPq = (!imgsrc && pinst == RDNA4X_PLAN_DP && rdna4s_hdr_surf_is_compute_pq([dt rdna4DispSid]));
             // bundle 17 (R-B1): the width / height check applies to EVERY frame, not only the image-sourced ones; a buffer-sourced frame (the surface's pages) also needs bytes-per-row == the plan's pitch (the copy reads pitch*height bytes of the surface)
-            if (take && !((imgsrc ? rdna4df_img_ok(gw_, gh_, gp_, 4) : (BOOL)YES) && [dt bytesPerPixel] == 4 && [dt width] == gw_ && [dt height] == gh_ && [dt rdna4Levels] == 1 && (imgsrc || [dt rdna4IOSBytesPerRow] == gp_))) {   // refuse before a slot is taken
+            if (hdrPq) {
+                const NSUInteger bpp = [dt bytesPerPixel];
+                const NSUInteger sbpr = [dt rdna4IOSBytesPerRow];
+                if (take && !((bpp == 4 || bpp == 8) && [dt width] == gw_ && [dt height] == gh_ && [dt rdna4Levels] == 1 && sbpr >= (NSUInteger)gw_ * bpp)) {
+                    static _Atomic int rlHdr; if (atomic_fetch_add(&rlHdr, 1) < 8) RDNA4LOG_WARN("scanout: HDR display surface %u cannot be tone-mapped (%lux%lu bpp %lu bpr %lu; plan %ux%u): frame not copied", [dt rdna4DispSid], (unsigned long)[dt width], (unsigned long)[dt height], (unsigned long)bpp, (unsigned long)sbpr, gw_, gh_);
+                    take = NO;
+                }
+            } else if (take && !((imgsrc ? rdna4df_img_ok(gw_, gh_, gp_, 4) : (BOOL)YES) && [dt bytesPerPixel] == 4 && [dt width] == gw_ && [dt height] == gh_ && [dt rdna4Levels] == 1 && (imgsrc || [dt rdna4IOSBytesPerRow] == gp_))) {   // refuse before a slot is taken
                 static _Atomic int rl; if (atomic_fetch_add(&rl, 1) < 8) RDNA4LOG_WARN("scanout: display surface %u cannot be copied to the slot (%lux%lu bpp %lu bpr %lu, %s; plan %ux%u pitch %u): frame not copied", [dt rdna4DispSid], (unsigned long)[dt width], (unsigned long)[dt height], (unsigned long)[dt bytesPerPixel], (unsigned long)(imgsrc ? 0 : [dt rdna4IOSBytesPerRow]), imgsrc ? "no CPU mapping" : "buffer source", gw_, gh_, gp_);
                 take = NO; }
             const BOOL vramImgSrc = imgsrc || [dt rdna4VramSurfCached];
-            if (take && vramImgSrc && !imgsrc && !rdna4df_img_ok(gw_, gh_, gp_, 4)) take = NO;
+            const BOOL useVramImg = vramImgSrc && !hdrPq;
+            if (take && useVramImg && !imgsrc && !rdna4df_img_ok(gw_, gh_, gp_, 4)) take = NO;
             int sl = take ? rdna4s_plan(dwr, pinst, ptent, &pl) : -1;
             // A mapped display copy reads the IOSurface pages (whether path (a) or (b)), so a CPU update
             // after the signal is visible without touching the texture. A protected display surface or a
             // Phase B VRAM-resident display surface copies directly from its OPTIMAL VkImage into the scanout slot.
             if (sl >= 0) {
-                const VkImageLayout savedDispLayout = vramImgSrc ? [dt layout] : VK_IMAGE_LAYOUT_UNDEFINED;
-                if (_nq && (!vramImgSrc || savedDispLayout != VK_IMAGE_LAYOUT_UNDEFINED)) {
+                const VkImageLayout savedDispLayout = useVramImg ? [dt layout] : VK_IMAGE_LAYOUT_UNDEFINED;
+                if (_nq && (!useVramImg || savedDispLayout != VK_IMAGE_LAYOUT_UNDEFINED)) {
                     // Defer dispCopyVk allocation and recording until submit time so superseded-elided
                     // frames (96%+ during compositing bursts) avoid wasted VkCommandBuffer churn.
                     _curSegment->dispCopyPending = YES;
-                    _curSegment->dispCopyVramImg = vramImgSrc;
+                    _curSegment->dispCopyVramImg = useVramImg;
                     _curSegment->dispCopyPlan = pl;
                     _curSegment->dispCopyTex = dt;
                     _curSegment->dispCopySavedLayout = savedDispLayout;
                 } else {
                     rdna4_full_barrier(_vk);
-                    if (vramImgSrc) rdna4s_record_copy_img(_vk, dt, &pl);
+                    if (useVramImg) rdna4s_record_copy_img(_vk, dt, &pl);
                     else rdna4s_record_copy(_vk, [dt rdna4DispBuf], [dt rdna4IOSOffset], &pl);
                     rdna4_full_barrier(_vk);
                 }
@@ -2071,6 +2106,10 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     BOOL terminal = NO;
     BOOL terminalClaimed = NO;
     pthread_mutex_lock(&self->_smu);
+    if (segment->gfxInflightCounted) {
+        segment->gfxInflightCounted = NO;
+        atomic_fetch_sub_explicit(&rdna4_gfx_inflight, 1u, memory_order_release);
+    }
     if (r == VK_SUCCESS) segment->done = YES;
     terminal = segment->terminal;
     if (!delivered && (r != VK_SUCCESS || terminal)) terminalClaimed = [self rdna4ClaimTerminal];
@@ -2540,6 +2579,8 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             r = vkQueueSubmit(RDNA4R.q, 1, &si, fence);
             if (r != VK_SUCCESS) atomic_store(&rdna4_submit_fault, (int)r);
             else {
+                segment->gfxInflightCounted = YES;
+                atomic_fetch_add_explicit(&rdna4_gfx_inflight, 1u, memory_order_release);
                 if (segment->linearInit)
                     for (RDNA4Texture *texture in segment->touches)
                         if ([texture rdna4IOSLinearNeedsInit]) [texture rdna4IOSLinearDidSubmit];
@@ -2623,6 +2664,8 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     _oj[_noj].o = o; _oj[_noj].qp = *qp; _oj[_noj].base = *base; _noj++;
     if (!_ojb) _ojb = [NSMutableArray array];
     [_ojb addObject:vb]; [self rdna4Retain:vb];
+    if (!_ojSegs) _ojSegs = [NSMutableArray array];
+    [_ojSegs addObject:(_curSegment ?: (id)[NSNull null])];
     return o;
 }
 // The GPU is finished with this command buffer (or it never ran): write every selected offset of every visibility buffer, once. Results are read WITHOUT waiting (a lost device must not hang the completion thread):
@@ -2635,6 +2678,14 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     for (uint32_t j = 0; j < nj; j++) {
         rdna4occ *o = _oj[j].o; RDNA4Buffer *vb = _ojb[j]; uint8_t *base = (uint8_t *)[vb contents];
         uint64_t res[RDNA4OCC_MAXQ]; BOOL ok = ran && _oj[j].qp != VK_NULL_HANDLE;
+        if (RDNA4R.ok && RDNA4R.occOK && _oj[j].qp != VK_NULL_HANDLE && j < _ojSegs.count) {
+            id segObj = _ojSegs[j];
+            if ([segObj isKindOfClass:[RDNA4CommandSegment class]]) {
+                RDNA4CommandSegment *seg = (RDNA4CommandSegment *)segObj;
+                if (seg->done && !seg->retirementUnknown) ok = YES;
+                else if (seg->submitted && (!seg->done || seg->retirementUnknown)) ok = NO;
+            }
+        }
         if (ok && o->nq) {
             uint64_t raw[2 * RDNA4OCC_MAXQ];   // (result, availability) pairs
             VkResult r = vkGetQueryPoolResults(RDNA4R.dev, _oj[j].qp, _oj[j].base, o->nq, sizeof raw, raw, 2 * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
@@ -2650,6 +2701,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         free(o); _oj[j].o = NULL;
     }
     [_ojb removeAllObjects];
+    [_ojSegs removeAllObjects];
 }
 - (void)rdna4ArgumentIntent:(id)intent {
     if (!intent) { [self rdna4Fail:@"argument write intent allocation failed"]; return; }

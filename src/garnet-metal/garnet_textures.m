@@ -99,14 +99,21 @@ GARNET_INTERNAL VkImageLayout rdna4_use_layout(RDNA4Texture *texture, VkImageLay
 // Layout transition recorded into cmd; the texture object tracks the layout at RECORD time (command buffers execute in order).
 GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout nl) {
     if ([t rdna4IsTexel]) {
+        const VkImageLayout oldLayout = [t layout];
+        const BOOL writable = [t rdna4TexelWritable];
+        if (oldLayout == nl && !writable) return;
         RDNA4Buffer *buffer = [t rdna4TexelBuffer];
+        if (!buffer) return;
         VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = writable ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_SHADER_READ_BIT,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .buffer = [buffer vkBuffer], .offset = [buffer rdna4VkOffset] + [t bufferOffset],
-            .size = [t width] * [t bytesPerPixel]};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            .size = (VkDeviceSize)[t width] * (VkDeviceSize)[t bytesPerPixel]};
+        const VkPipelineStageFlags dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dstStages,
             0, 0, NULL, 1, &barrier, 0, NULL);
         [t setLayout:nl];
         return;
@@ -114,7 +121,24 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *t, VkImageL
     if (![t rdna4IOSLinear]) rdna4_image_transition(cmd, t, [t layout], nl);
 }
 GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout nl) {
-    if ([t rdna4IsTexel]) { rdna4_tex_to(cmd, t, nl); return; }
+    if ([t rdna4IsTexel]) {
+        const VkImageLayout oldLayout = [t layout];
+        const BOOL writable = [t rdna4TexelWritable];
+        if (oldLayout == nl && !writable) return;
+        RDNA4Buffer *buffer = [t rdna4TexelBuffer];
+        if (!buffer) return;
+        VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = writable ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_SHADER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = [buffer vkBuffer], .offset = [buffer rdna4VkOffset] + [t bufferOffset],
+            .size = (VkDeviceSize)[t width] * (VkDeviceSize)[t bytesPerPixel]};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 1, &barrier, 0, NULL);
+        [t setLayout:nl];
+        return;
+    }
     if ([t rdna4IOSLinear]) return;
     const VkImageLayout oldLayout = [t layout];
     if (oldLayout == nl) return;
@@ -270,8 +294,12 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     if (!rdna4swz_is_identity(rdna4_swz_from_mtl(d.swizzle))) p->canRT = NO;
     // Vulkan forbids VK_IMAGE_USAGE_STORAGE_BIT on multisample images without shaderStorageImageMultisample;
     // MSAA textures with RenderTarget/ShaderRead (e.g., ANGLE WebGL) omit STORAGE_BIT while staying renderable/sampled.
-    p->wantSt = (d.usage & MTLTextureUsageShaderWrite) != 0 && p->td.samples <= 1;
-    if (p->wantSt && !(ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+    // Metal treats MTLTextureUsageUnknown (0) as allowing any format-compatible usage including shader write.
+    const BOOL explicitSt = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    const BOOL autoSt = (d.usage == MTLTextureUsageUnknown) && !p->isDS && !rdna4_fmt_is_bc(p->fmt) &&
+        p->td.samples <= 1 && ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
+    p->wantSt = (explicitSt && p->td.samples <= 1) || autoSt;
+    if (explicitSt && p->wantSt && !(ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         if (err) *err = rdna4_err(40, [NSString stringWithFormat:@"pixel format %lu (vk %d) has no storage-image support on RADV (features 0x%x)",
             (unsigned long)d.pixelFormat, p->fmt->vk, ff]);
         return NO;
@@ -292,6 +320,11 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     VkImageType vit = (VkImageType)p->td.imageType;
     VkImageFormatProperties ifp = {0};
     VkResult qr = vkGetPhysicalDeviceImageFormatProperties ? vkGetPhysicalDeviceImageFormatProperties(RDNA4R.pd, p->fmt->vk, vit, VK_IMAGE_TILING_OPTIMAL, iu, icf, &ifp) : VK_SUCCESS;
+    if (qr != VK_SUCCESS && autoSt && (iu & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        iu &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        p->wantSt = NO;
+        qr = vkGetPhysicalDeviceImageFormatProperties(RDNA4R.pd, p->fmt->vk, vit, VK_IMAGE_TILING_OPTIMAL, iu, icf, &ifp);
+    }
     if (qr != VK_SUCCESS && p->canRT && !(d.usage & MTLTextureUsageRenderTarget)) {
         iu &= ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
         qr = vkGetPhysicalDeviceImageFormatProperties(RDNA4R.pd, p->fmt->vk, vit, VK_IMAGE_TILING_OPTIMAL, iu, icf, &ifp);
@@ -395,6 +428,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     _texel = YES; _dev = dev; _hostBuf = buffer; _hoff = off;
     _texelStorage = (features.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0 &&
         (!d.usage || (d.usage & MTLTextureUsageShaderWrite));
+    _hasStorageUsage = _texelStorage;
     _w = d.width; _h = _depth = _levels = 1; _pf = d.pixelFormat; _fmt = format;
     _usage = d.usage; _opts = [buffer resourceOptions]; _size = [buffer allocatedSize];
     _swz = (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
@@ -434,6 +468,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     _is1D = is1D; _arr1D = plan.arr1D; _layers = ti.layersIvar; _tdk = ti.kind; _is3D = is3D; _levels = levels; _depth = depth; _samples = plan.samples; _aspects = plan.aspects;
     VkImageCreateInfo ic = plan.create;
     _imageFlags = ic.flags;
+    _hasStorageUsage = (ic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     _imgCreate = ic; _imgCreateValid = YES; _imgViewType = (VkImageViewType)ti.viewType;
     VkResult r = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
     if (r != VK_SUCCESS) { if (err) *err = rdna4_err(32, [NSString stringWithFormat:@"vkCreateImage = %d", r]); return nil; }
@@ -547,7 +582,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
         VkImageView v = VK_NULL_HANDLE; VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &v);
         if (r != VK_SUCCESS) { RDNA4LOG("rdna4AttViewLevel %u layer %u: vkCreateImageView = %d; falling back to the sampling view", lv, ly, r); return _view; }
         _lvViews[key] = @((unsigned long long)(uintptr_t)v);
-        [_hpBacking addView:v];
+        [(_root ? _viewHpBacking : _hpBacking) addView:v];
         return v;
     }
 }
@@ -564,7 +599,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
         VkImageView v = VK_NULL_HANDLE; VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &v);
         if (r != VK_SUCCESS) { RDNA4LOG("rdna4AttViewLevel %u layer %u+%u: vkCreateImageView = %d; falling back to single layer", lv, ly, lc, r); return [self rdna4AttViewLevel:lv layer:ly]; }
         _lvViews[key] = @((unsigned long long)(uintptr_t)v);
-        [_hpBacking addView:v];
+        [(_root ? _viewHpBacking : _hpBacking) addView:v];
         return v;
     }
 }
@@ -583,14 +618,62 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
         VkImageView v = VK_NULL_HANDLE; VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &v);
         if (r != VK_SUCCESS) { RDNA4LOG_WARN("rdna4AttView3DLevel %u depthPlane %u+%u: vkCreateImageView = %d", lv, av.baseLayer, av.layerCount, r); return VK_NULL_HANDLE; }
         _lvViews[key] = @((unsigned long long)(uintptr_t)v);
-        [_hpBacking addView:v];
+        [(_root ? _viewHpBacking : _hpBacking) addView:v];
+        return v;
+    }
+}
+- (VkImageView)rdna4StorageViewForMip:(uint32_t)lv {
+    if (_aspects || _texel) return VK_NULL_HANDLE;
+    if (lv >= [self mipmapLevelCount]) return VK_NULL_HANDLE;
+    const BOOL isCube = (_tdk == RDNA4TD_K_CUBE || _tdk == RDNA4TD_K_CUBEARRAY);
+    if (lv == 0u && _levels <= 1u && !_viewSwz && !isCube) return _view;
+    VkImageViewType vt = VK_IMAGE_VIEW_TYPE_2D;
+    uint32_t baseLayer = _is3D ? 0u : [self rdna4Slice:0];
+    uint32_t layerCount = 1u;
+    if (_is3D) {
+        vt = VK_IMAGE_VIEW_TYPE_3D;
+        layerCount = 1u;
+    } else if (_tdk == RDNA4TD_K_1D) {
+        vt = VK_IMAGE_VIEW_TYPE_1D;
+        layerCount = 1u;
+    } else if (_tdk == RDNA4TD_K_1DARRAY) {
+        vt = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        layerCount = [self rdna4Layers];
+    } else if (rdna4td_is_layered2d(_tdk)) {
+        vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        layerCount = [self rdna4Layers];
+    }
+    @synchronized (self) {
+        if (!_lvViews) _lvViews = [NSMutableDictionary dictionary];
+        NSNumber *key = @((3ULL << 62) | (unsigned long long)lv);
+        NSNumber *have = _lvViews[key];
+        if (have) return (VkImageView)(uintptr_t)have.unsignedLongLongValue;
+        VkImage img = [self vkImage];
+        if (!img) return VK_NULL_HANDLE;
+        VkImageViewCreateInfo vc = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = img,
+            .viewType = vt,
+            .format = _fmt->vk,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, [self rdna4MipLevel:lv], 1u, baseLayer, layerCount },
+        };
+        VkImageView v = VK_NULL_HANDLE;
+        VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &v);
+        if (r != VK_SUCCESS) {
+            RDNA4LOG_WARN("rdna4StorageViewForMip %u: vkCreateImageView = %d", lv, r);
+            return VK_NULL_HANDLE;
+        }
+        _lvViews[key] = @((unsigned long long)(uintptr_t)v);
+        [(_root ? _viewHpBacking : _hpBacking) addView:v];
         return v;
     }
 }
 - (VkImageView)rdna4StorageView {
-    if (!_viewSwz && _levels <= 1 && !_aspects) return _view;
-    if (rdna4td_is_layered2d(_tdk)) return [self rdna4AttViewLevel:0 layer:0 layerCount:[self rdna4Layers]];
-    return [self rdna4AttViewLevel:0];
+    return [self rdna4StorageViewForMip:0u];
+}
+- (BOOL)rdna4HasStorageUsage { return _hasStorageUsage; }
+- (BOOL)rdna4IsWritableUsage {
+    return _hasStorageUsage && (_usage == MTLTextureUsageUnknown || (_usage & MTLTextureUsageShaderWrite) != 0);
 }
 - (BOOL)rdna4FXImage:(garnet_fx_image_t *)image writable:(BOOL)writable {
     RDNA4Texture *root = [self rdna4ImageRoot];
@@ -706,6 +789,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     return VK_NULL_HANDLE;
 }
 - (void)rdna4DestroyRetiredBacking {
+    if (_v4HeapIdx || atomic_load_explicit(&_v4LevelBase, memory_order_relaxed)) rdna4_v4_texture_release(self);
     [self rdna4DestroyFBCache];
     if (_texelView && RDNA4R.ok) vkDestroyBufferView(RDNA4R.dev, _texelView, NULL);
     _texelView = VK_NULL_HANDLE;
@@ -798,14 +882,22 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     return YES;
 }
 - (void)dealloc {
-    if (_v4HeapIdx) rdna4_v4_texture_release(self);
+    if (_v4HeapIdx || atomic_load_explicit(&_v4LevelBase, memory_order_relaxed)) rdna4_v4_texture_release(self);
     [self rdna4DestroyFBCache];
     const BOOL heapBacked = _hpHeap && _hpBlk;
     RDNA4_HEAP_DEALLOC;
     if (RDNA4R.ok && !heapBacked) {
         if (_texelView) vkDestroyBufferView(RDNA4R.dev, _texelView, NULL);
-        for (NSNumber *lvv in _lvViews.allValues) vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)lvv.unsignedLongLongValue, NULL);
-        if (_view) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+        if (_root && _viewHpBacking) {
+            for (NSNumber *lvv in _lvViews.allValues) {
+                VkImageView v = (VkImageView)(uintptr_t)lvv.unsignedLongLongValue;
+                if ([_viewHpBacking removeView:v]) vkDestroyImageView(RDNA4R.dev, v, NULL);
+            }
+            if (_view && [_viewHpBacking removeView:_view]) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+        } else {
+            for (NSNumber *lvv in _lvViews.allValues) vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)lvv.unsignedLongLongValue, NULL);
+            if (_view) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+        }
         if (_vramSurfCached) {
             uint64_t vsId = _vramSurfId;
             _vramSurfCached = NO; _vramSurfId = 0; _img = VK_NULL_HANDLE; _ibuf = VK_NULL_HANDLE;
@@ -892,8 +984,11 @@ RDNA4_DNR(RDNA4Texture)
         if (!f1 && (_w != sw || _h != sh)) IOSFAIL(79, @"IOSurface has no CPU mapping and the descriptor %lux%lu differs from the plane %zux%zu", (unsigned long)_w, (unsigned long)_h, sw, sh);
         VkFormatFeatureFlags nbf = rdna4_fmt_feats(_fmt);
         BOOL nbAtt = !(_fmt->flags & RDNA4F_A8) && (nbf & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+        BOOL nbSt = ((d.usage & MTLTextureUsageShaderWrite) != 0 || d.usage == MTLTextureUsageUnknown) &&
+            ((nbf & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
         VkImageUsageFlags nbu = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (nbAtt ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) : 0) |
-                                ((d.usage & MTLTextureUsageShaderWrite) ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+                                (nbSt ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+        _hasStorageUsage = nbSt;
         VkImageCreateInfo nic = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = _fmt->vk, .extent = { (uint32_t)_w, (uint32_t)_h, 1 },
             .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = nbu, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
         if (garnet_async_compute_use_concurrent_image(RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi, 0)) {
@@ -986,17 +1081,24 @@ RDNA4_DNR(RDNA4Texture)
         rdna4_vs_try_bind(s, base, ialloc, alloc, poff, _w, _h, bpr, _fmt, d.usage, use, offs, attOK, _disp, _hostReadOnly, &ma, &_img, &_ibuf, &_vramSurfId)) {
         _vramSurfCached = YES;
         _iosLinear = NO;
+        _hasStorageUsage = (use & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
         uint32_t vsListCnt = 0;
         (void)garnet_vs_format_family((uint32_t)_fmt->vk, NULL, NULL, &vsListCnt);
         _imageFlags = vsListCnt == 2u ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     }
+    if (!_vramSurfCached && !_disp && d.usage == MTLTextureUsageUnknown && (offs & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        use |= VK_IMAGE_USAGE_STORAGE_BIT;
     // The first submitted segment restores the first-use snapshot with vkCmdCopyBufferToImage into the
     // LINEAR image bound to these host pages, even for a sampled-only use. RO imports need path (b).
     BOOL tryA = !_vramSurfCached && !_hostReadOnly && !(force && force[0] == 'b');
+    VkImageUsageFlags linUse = use;
     if (tryA) {   // path (a) needs the LINEAR-tiling features for every usage asked for (RADV does not check at vkCreateImage); otherwise the copy path (b)
         VkFormatProperties lfp = {0}; vkGetPhysicalDeviceFormatProperties(RDNA4R.pd, _fmt->vk, &lfp);
+        if (d.usage == MTLTextureUsageUnknown && (linUse & VK_IMAGE_USAGE_STORAGE_BIT) &&
+            !(lfp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            linUse &= ~VK_IMAGE_USAGE_STORAGE_BIT;
         VkFormatFeatureFlags lneed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-            (attOK ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0) | ((d.usage & MTLTextureUsageShaderWrite) ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : 0);
+            (attOK ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0) | ((linUse & VK_IMAGE_USAGE_STORAGE_BIT) ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : 0);
         if ((lfp.linearTilingFeatures & lneed) != lneed) { RDNA4LOGR("newTexture(iosurface): path (a) unavailable: LINEAR features 0x%x lack 0x%x for vk format %d", lfp.linearTilingFeatures, lneed & ~lfp.linearTilingFeatures, _fmt->vk); tryA = NO; }
         else RDNA4LOGR("newTexture(iosurface): LINEAR features 0x%x cover 0x%x for vk format %d", lfp.linearTilingFeatures, lneed, _fmt->vk);
     }
@@ -1004,19 +1106,20 @@ RDNA4_DNR(RDNA4Texture)
         const VkImageCreateFlags liFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         const rdna4li_key lk = { .id = IOSurfaceGetID(s), .base = (uint64_t)(uintptr_t)base, .size = ialloc, .poff = poff,
                                  .w = (uint32_t)_w, .h = (uint32_t)_h, .bpr = bpr,
-                                 .vk_fmt = (uint32_t)_fmt->vk, .usage = (uint32_t)use, .flags = (uint32_t)liFlags,
+                                 .vk_fmt = (uint32_t)_fmt->vk, .usage = (uint32_t)linUse, .flags = (uint32_t)liFlags,
                                  .mem = (void *)_imem };
         VkImage cachedImg = VK_NULL_HANDLE; int cachedInited = 0;
         if (RDNA4IC.on && _impShared && rdna4_linimg_get(&lk, &cachedImg, &cachedInited)) {
             _img = cachedImg;
             _iosLinear = YES;
             _iosLinearCached = YES;
+            _hasStorageUsage = (linUse & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
             _imageFlags = liFlags;
             if (cachedInited) { _iosLinearSubmitted = YES; _layout = VK_IMAGE_LAYOUT_GENERAL; }
         } else {
         VkExternalMemoryImageCreateInfo emi = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
         VkImageCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &emi, .flags = liFlags, .imageType = VK_IMAGE_TYPE_2D, .format = _fmt->vk, .extent = { (uint32_t)_w, (uint32_t)_h, 1 },
-            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = linUse, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
         if (garnet_async_compute_use_concurrent_image(RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi, 0)) {
             ic.sharingMode = VK_SHARING_MODE_CONCURRENT;
             ic.queueFamilyIndexCount = 2;
@@ -1094,6 +1197,7 @@ RDNA4_DNR(RDNA4Texture)
             if (fits && !alreadyBound) { r = vkBindImageMemory(RDNA4R.dev, li, _imem, poff); if (r != VK_SUCCESS) { RDNA4LOGR("newTexture(iosurface): path (a) unavailable: vkBindImageMemory = %d", r); fits = NO; } }
             if (fits && li) {
                 _iosLinear = YES;
+                _hasStorageUsage = (linUse & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
                 _imageFlags = liFlags;
                 if (RDNA4IC.on && _impShared) {
                     int racedInited = 0;
@@ -1122,6 +1226,7 @@ RDNA4_DNR(RDNA4Texture)
         }
         if (r != VK_SUCCESS) { _img = VK_NULL_HANDLE; IOSFAIL(85, @"vkCreateImage(optimal) = %d", r); }
         _imageFlags = ic.flags;
+        _hasStorageUsage = (ic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
         VkMemoryRequirements mr; vkGetImageMemoryRequirements(RDNA4R.dev, _img, &mr);
         int mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (mt < 0) IOSFAIL(86, @"no device-local memory type");
@@ -1145,7 +1250,7 @@ RDNA4_DNR(RDNA4Texture)
         VkExternalMemoryBufferCreateInfo emb = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
         VkBufferCreateInfo bc = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &emb,
-            .size = alloc, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+            .size = alloc, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
         if (garnet_async_compute_use_concurrent_buffer(RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi)) {
             bc.sharingMode = VK_SHARING_MODE_CONCURRENT;
             bc.queueFamilyIndexCount = 2;
@@ -1202,6 +1307,7 @@ RDNA4_DNR(RDNA4Texture)
     _fmt = plan.fmt;
     VkImageCreateInfo ic = plan.create;
     _imageFlags = ic.flags;
+    _hasStorageUsage = (ic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     VkResult r = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
     if (r != VK_SUCCESS) { _img = VK_NULL_HANDLE; BFAIL(126, @"vkCreateImage = %d", r); }
     VkMemoryRequirements mr; vkGetImageMemoryRequirements(RDNA4R.dev, _img, &mr);
@@ -1310,6 +1416,8 @@ RDNA4_DNR(RDNA4Texture)
         RDNA4LOGR("replaceRegion: %lux%lu into the IOSurface memory", (unsigned long)r.size.width, (unsigned long)r.size.height); return;
     }
     if ([self storageMode] == MTLStorageModePrivate) { RDNA4LOG_WARN("replaceRegion: texture %p is Private: CPU access refused (no NSError channel; no-op)", (__bridge void *)self); return; }
+    const VkImageAspectFlags copyAsp = (VkImageAspectFlags)[self rdna4CopyAspect];
+    if (!copyAsp) { RDNA4LOG_WARN("replaceRegion: combined depth+stencil CPU transfer unsupported; refused"); return; }
     NSUInteger nz = r.size.depth;
     NSError *err = nil;
     NSUInteger opts = MTLResourceStorageModeShared | RDNA4_OPT_NOZERO;
@@ -1320,7 +1428,7 @@ RDNA4_DNR(RDNA4Texture)
     BOOL ok = rdna4_oneshot(&err, ^(VkCommandBuffer cmd) {
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy bic = { .bufferOffset = [stg rdna4VkOffset], .bufferRowLength = 0, .bufferImageHeight = 0,
-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, [self rdna4MipLevel:lvl], [self rdna4Slice:slice], 1 }, .imageOffset = { (int32_t)r.origin.x, (int32_t)r.origin.y, (int32_t)r.origin.z },
+            .imageSubresource = { copyAsp, [self rdna4MipLevel:lvl], [self rdna4Slice:slice], 1 }, .imageOffset = { (int32_t)r.origin.x, (int32_t)r.origin.y, (int32_t)r.origin.z },
             .imageExtent = { (uint32_t)r.size.width, (uint32_t)r.size.height, (uint32_t)nz } };
         vkCmdCopyBufferToImage(cmd, [stg vkBuffer], [self vkImage], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1363,6 +1471,8 @@ RDNA4_DNR(RDNA4Texture)
         return;
     }
     if ([self storageMode] == MTLStorageModePrivate) { RDNA4LOG_WARN("getBytes: texture %p is Private: CPU access refused (no NSError channel; no-op)", (__bridge void *)self); return; }
+    const VkImageAspectFlags copyAsp = (VkImageAspectFlags)[self rdna4CopyAspect];
+    if (!copyAsp) { RDNA4LOG_WARN("getBytes: combined depth+stencil CPU transfer unsupported; refused"); return; }
     NSUInteger nz = r.size.depth;
     NSError *err = nil;
     RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:transfer.packed_bytes options:MTLResourceStorageModeShared error:&err];
@@ -1370,7 +1480,7 @@ RDNA4_DNR(RDNA4Texture)
     VkImageLayout was = [self layout];
     BOOL ok = rdna4_oneshot(&err, ^(VkCommandBuffer cmd) {
         rdna4_tex_to(cmd, self, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkBufferImageCopy bic = { .bufferOffset = [stg rdna4VkOffset], .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, [self rdna4MipLevel:lvl], [self rdna4Slice:slice], 1 }, .imageOffset = { (int32_t)r.origin.x, (int32_t)r.origin.y, (int32_t)r.origin.z },
+        VkBufferImageCopy bic = { .bufferOffset = [stg rdna4VkOffset], .imageSubresource = { copyAsp, [self rdna4MipLevel:lvl], [self rdna4Slice:slice], 1 }, .imageOffset = { (int32_t)r.origin.x, (int32_t)r.origin.y, (int32_t)r.origin.z },
             .imageExtent = { (uint32_t)r.size.width, (uint32_t)r.size.height, (uint32_t)nz } };
         vkCmdCopyImageToBuffer(cmd, [self vkImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, [stg vkBuffer], 1, &bic);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
@@ -1480,8 +1590,17 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4_v4_texture_resource_id(s
 }
 - (MTLTextureSwizzleChannels)rdna4Swizzle { return _swz; }
 - (uint32_t)rdna4V4HeapIdx { return _v4HeapIdx; }
-- (uint64_t)rdna4V4ResId { return _v4ResId; }
-- (void)rdna4SetV4HeapIdx:(uint32_t)idx resId:(uint64_t)resId { _v4HeapIdx = idx; _v4ResId = resId; }
+- (uint64_t)rdna4V4ResId { return atomic_load_explicit(&_v4ResId, memory_order_acquire); }
+- (void)rdna4SetV4HeapIdx:(uint32_t)idx resId:(uint64_t)resId {
+    _v4HeapIdx = idx;
+    atomic_store_explicit(&_v4ResId, resId, memory_order_release);
+}
+- (uint32_t)rdna4V4LevelBase { return atomic_load_explicit(&_v4LevelBase, memory_order_acquire); }
+- (uint32_t)rdna4V4LevelRunId { return _v4LevelRunId; }
+- (void)rdna4SetV4LevelBase:(uint32_t)base runId:(uint32_t)runId {
+    _v4LevelRunId = runId;
+    atomic_store_explicit(&_v4LevelBase, base, memory_order_release);
+}
 - (id)rootResource { return _root ? [_root rootResource] : self; }
 - (BOOL)isShareable { return NO; }
 - (id)newSharedTextureHandle { RDNA4_ONCE("newSharedTextureHandle: shared texture handles are not implemented; nil"); return nil; }
@@ -1568,11 +1687,15 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4_v4_texture_resource_id(s
     const char *swzWhy = NULL;
     if (!rdna4swz_check(composed, (unsigned long)root->_usage, 0, 1, &swzWhy))
         VFAIL(97, @"%s", swzWhy);
+    if ([imageRoot rdna4Samples] > 1 && !rdna4swz_is_identity(composed))
+        VFAIL(97, @"non-identity swizzle is unsupported on multisample texture views");
     _swz = rdna4_swz_to_mtl(composed);
     if (root->_is3D) VFAIL(99, @"views of 3D textures are not implemented");
     VkComponentMapping vcm = rdna4_view_map(f, _swz);   // composes the client swizzle with the format's own (A8: (0,0,0,R))
     // Attachments and storage images require identity mapping, including views.
     _levels = levels.length; _depth = 1; _aspects = viewAspects; _viewSwz = !rdna4_is_identity_map(&vcm);
+    _hasStorageUsage = [imageRoot rdna4HasStorageUsage] && !viewAspects && !rdna4_fmt_is_bc(f) &&
+        _samples <= 1 && ((rdna4_fmt_feats(f) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
     VkImage rootImg = [root vkImage];
     if (!rootImg) {
         NSError *rebuildError = nil;
@@ -1585,6 +1708,8 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4_v4_texture_resource_id(s
             _baseLevel, (uint32_t)_levels, _baseSlice, rdna4td_nlayers(view.layersIvar) } };
     VkResult r = vkCreateImageView(RDNA4R.dev, &vc, NULL, &_view);
     if (r != VK_SUCCESS) VFAIL(98, @"vkCreateImageView = %d", r);
+    _viewHpBacking = imageRoot->_hpBacking;
+    [_viewHpBacking addView:_view];
     [[self rdna4ResourceHeap] rdna4TrackResource:self];
     RDNA4LOGR("RDNA4Texture view %p of %p: pf %lu -> %lu (vk format %d -> %d), swizzle %u%u%u%u", (__bridge void *)self, (__bridge void *)root, (unsigned long)root->_pf, (unsigned long)pf, root->_fmt->vk, f->vk,
            swz.red, swz.green, swz.blue, swz.alpha);

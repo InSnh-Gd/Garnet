@@ -135,11 +135,26 @@ static kern_return_t rdna4gl_set_scale(uint64_t connect, uint32_t options, const
     return KERN_SUCCESS;
 }
 
+static void rdna4gl_drain_queues(void) {
+    if (!RDNA4R.ok || !RDNA4R.dev || !rdna4_vkQueueWaitIdle) return;
+    if (RDNA4R.q) {
+        rdna4_qlock();
+        (void)rdna4_vkQueueWaitIdle(RDNA4R.q);
+        pthread_mutex_unlock(&RDNA4R.qlock);
+    }
+    if (RDNA4R.asyncComputeOn && RDNA4R.computeQ) {
+        rdna4_compute_qlock();
+        (void)rdna4_vkQueueWaitIdle(RDNA4R.computeQ);
+        pthread_mutex_unlock(&RDNA4R.computeQlock);
+    }
+}
+
 static kern_return_t rdna4gl_wait_surface(uint64_t connect) {
     if (!rdna4gl_is_connect(connect)) {
         rdna4gl_wait_fn original = atomic_load_explicit(&rdna4gl_original_wait, memory_order_acquire);
         return original ? original(connect) : kIOReturnBadArgument;
     }
+    rdna4gl_drain_queues();
     return KERN_SUCCESS;
 }
 
@@ -309,6 +324,7 @@ static bool rdna4gl_ensure_buffers_locked(rdna4gl_slot *slot, void **retired, un
 - (unsigned long long)windowMode { return 0; }
 - (int)signalSharedEvent:(id)e value:(unsigned long long)v operation:(unsigned long long)op {
     (void)op;
+    rdna4gl_drain_queues();
     if (e && [e respondsToSelector:@selector(setSignaledValue:)]) [(id<MTLSharedEvent>)e setSignaledValue:v];
     return 0;
 }

@@ -708,6 +708,47 @@ int main(int argc, char **argv) {
         (void)unlink(pCrash); (void)unlink(p2r); (void)unlink(p4c); (void)rmdir(rdir);
     }
 
+    // 8. Atomic link() marker exclusivity, unique-temp atomic write, and O(n log n) trim coalescing.
+    {
+        char adir[640];
+        snprintf(adir, sizeof adir, "%s/atomic-trim", base);
+        mkdir(adir, 0700);
+        char shA[65], shB[65], shC[65];
+        make_sha(shA, 0x601); make_sha(shB, 0x602); make_sha(shC, 0x603);
+
+        /* Atomic marker creation: 1st succeeds with PID content; 2nd returns 1 (EEXIST). */
+        CHECK("A1: marker_create succeeds once and refuses duplicate with 1",
+              rdna4x_marker_create(adir, shA) == 0 && rdna4x_marker_create(adir, shA) == 1);
+        char pA[RDNA4X_PATH_MAX];
+        rdna4x_file_path(pA, sizeof pA, adir, shA, RDNA4X_EXT_INFLIGHT);
+        CHECK("A2: marker contains live current PID",
+              rdna4x_marker_pid(pA) == (long)getpid());
+        rdna4x_marker_remove(adir, shA);
+
+        /* Atomic write + O(n log n) trim coalescing (.spv + .meta.json counted together, oldest evicted first). */
+        char pBs[RDNA4X_PATH_MAX], pBm[RDNA4X_PATH_MAX], pCs[RDNA4X_PATH_MAX], pCm[RDNA4X_PATH_MAX];
+        rdna4x_file_path(pBs, sizeof pBs, adir, shB, RDNA4X_EXT_SPV);
+        rdna4x_file_path(pBm, sizeof pBm, adir, shB, RDNA4X_EXT_META);
+        rdna4x_file_path(pCs, sizeof pCs, adir, shC, RDNA4X_EXT_SPV);
+        rdna4x_file_path(pCm, sizeof pCm, adir, shC, RDNA4X_EXT_META);
+        uint8_t blob[512];
+        memset(blob, 0xAB, sizeof blob);
+        CHECK("A3: write_atomic creates spv+meta pairs",
+              rdna4x_write_atomic(pBs, blob, sizeof blob) == 0 &&
+              rdna4x_write_atomic(pBm, "{\"v\":1}", 7) == 0 &&
+              rdna4x_write_atomic(pCs, blob, sizeof blob) == 0 &&
+              rdna4x_write_atomic(pCm, "{\"v\":2}", 7) == 0);
+        struct timeval oldTv[2] = { { 1000000, 0 }, { 1000000, 0 } };
+        struct timeval newTv[2] = { { 2000000, 0 }, { 2000000, 0 } };
+        (void)utimes(pBs, oldTv); (void)utimes(pBm, oldTv);
+        (void)utimes(pCs, newTv); (void)utimes(pCm, newTv);
+        size_t trimmed = rdna4x_trim_dir(adir, 700u); /* 80% target = 560 B: 1038 B evicts oldest 519 B, leaves 519 B */
+        CHECK("A4: trim_dir coalesces per-SHA bytes and evicts oldest entry completely",
+              trimmed == 1u && !rdna4x_exists(pBs) && !rdna4x_exists(pBm) &&
+              rdna4x_exists(pCs) && rdna4x_exists(pCm));
+        (void)unlink(pCs); (void)unlink(pCm); (void)rmdir(adir);
+    }
+
     // Cleanup temp fixture
     unlink(symtmp); unlink(blocker);
     printf("test-xlate-fallback: %d checks, %d failed\n", g_runs, g_fails);

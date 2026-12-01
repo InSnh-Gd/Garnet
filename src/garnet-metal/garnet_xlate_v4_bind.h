@@ -27,6 +27,7 @@
 #define RDNA4X_V4_MAX_PUSH_BYTES        256u
 #define RDNA4X_V4_ARG_TABLE_ALIGN        16u
 #define RDNA4X_V4_ARG_INLINE_CHUNK   262144u
+#define RDNA4X_V4_LEVEL_RUN              16u
 
 /* Bump sub-allocator for 16-byte-aligned ABI v4 ArgumentTable spill slices inside a shared
  * command-buffer upload ring. Returns 1 on success (updating *ioUsed) or 0 when the slice
@@ -732,6 +733,198 @@ static inline int rdna4x_v4_pack_dispatch_region(
     return 0;
 }
 
+static inline void rdna4x_v4_pack_stage_in_region(
+    uint8_t out[32],
+    uint32_t ox, uint32_t oy, uint32_t oz,
+    uint32_t sx, uint32_t sy, uint32_t sz)
+{
+    if (!out) return;
+    const uint32_t w[8] = { ox, oy, oz, 0u, sx, sy, sz, 0u };
+    memcpy(out, w, sizeof w);
+}
+
+/* Pure-C fallback for garnetx_v4_int_channels (matches metal2vulkan::metal::format::integer_channels_word). */
+static inline uint32_t rdna4x_v4_int_channels_fallback(uint32_t mtlPixelFormat) {
+    switch (mtlPixelFormat) {
+    /* 8-bit integer formats: R8/RG8/RGB8/RGBA8/RGBX8 Uint/Sint -> (32 - 8) = 24 per channel. */
+    case 13u: case 14u: case 33u: case 34u: case 47u: case 48u:
+    case 73u: case 74u: case 303u: case 304u:
+        return 0x18181818u;
+    /* 16-bit integer formats: R16/RG16/RGB16/RGBA16/RGBX16 Uint/Sint -> (32 - 16) = 16 per channel. */
+    case 23u: case 24u: case 63u: case 64u: case 97u: case 98u:
+    case 113u: case 114u: case 313u: case 314u:
+        return 0x10101010u;
+    /* RGB10A2Uint: [10, 10, 10, 2] -> shifts [22, 22, 22, 30]. */
+    case 91u:
+        return 0x1E161616u;
+    default:
+        return 0u;
+    }
+}
+
+/* Pure-C fallback for garnetx_v4_bicubic_texels (matches metal2vulkan::metal::format::bicubic_texels_word).
+ * Returns RDNA4X_V4_BICUBIC_TEXELS_UNBOUND when mtlPixelFormat == 0, or 0 for unsupported/sRGB/invalid swizzle. */
+static inline uint32_t rdna4x_v4_bicubic_texels_fallback(uint32_t mtlPixelFormat, uint32_t swzPacked) {
+    if (mtlPixelFormat == 0u) return RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
+    const uint8_t sw[4] = {
+        (uint8_t)(swzPacked & 0xffu),
+        (uint8_t)((swzPacked >> 8) & 0xffu),
+        (uint8_t)((swzPacked >> 16) & 0xffu),
+        (uint8_t)((swzPacked >> 24) & 0xffu),
+    };
+    if (sw[0] > 5u || sw[1] > 5u || sw[2] > 5u || sw[3] > 5u) return 0u;
+
+    const uint32_t fLinear = 1u << 0;
+    const uint32_t fUnorm  = 1u << 1;
+    const uint32_t fSnorm  = 1u << 2;
+    const uint32_t fHalf   = 1u << 3;
+    const uint32_t fExact  = 1u << 8;
+    const uint32_t fWide16 = 1u << 9;
+    const uint32_t exact8u = fUnorm | fExact;
+    const uint32_t exact16u = exact8u | fWide16;
+    const uint32_t exact8s = fSnorm | fExact;
+    const uint32_t exact16s = exact8s | fWide16;
+
+    uint32_t flags = 0u, channels = 0u;
+    switch (mtlPixelFormat) {
+    case 55u: case 252u: flags = fLinear; channels = 0x1u; break;  /* R32Float, Depth32Float */
+    case 105u:           flags = fLinear; channels = 0x3u; break;  /* RG32Float */
+    case 325u:           flags = fLinear; channels = 0x7u; break;  /* RGBX32Float */
+    case 125u:           flags = fLinear; channels = 0xfu; break;  /* RGBA32Float */
+    case 10u:            flags = exact8u; channels = 0x1u; break;  /* R8Unorm */
+    case 30u:            flags = exact8u; channels = 0x3u; break;  /* RG8Unorm */
+    case 1u:             flags = exact8u; channels = 0x8u; break;  /* A8Unorm */
+    case 70u: case 80u:  flags = exact8u; channels = 0xfu; break;  /* RGBA8Unorm, BGRA8Unorm */
+    case 300u: case 240u: case 241u: flags = exact8u; channels = 0x7u; break; /* RGBX8Unorm, GBGR422, BGRG422 */
+    case 20u:            flags = exact16u; channels = 0x1u; break; /* R16Unorm */
+    case 60u:            flags = exact16u; channels = 0x3u; break; /* RG16Unorm */
+    case 110u:           flags = exact16u; channels = 0xfu; break; /* RGBA16Unorm */
+    case 250u:           flags = fUnorm; channels = 0x1u; break;   /* Depth16Unorm */
+    case 40u:            flags = fUnorm; channels = 0x7u; break;   /* B5G6R5Unorm */
+    case 41u: case 42u: case 43u: case 90u: case 94u:              /* A1BGR5, ABGR4, BGR5A1, RGB10A2, BGR10A2 */
+        flags = fUnorm; channels = 0xfu; break;
+    case 12u:            flags = exact8s; channels = 0x1u; break;  /* R8Snorm */
+    case 32u:            flags = exact8s; channels = 0x3u; break;  /* RG8Snorm */
+    case 302u:           flags = exact8s; channels = 0x7u; break;  /* RGBX8Snorm */
+    case 72u:            flags = exact8s; channels = 0xfu; break;  /* RGBA8Snorm */
+    case 22u:            flags = exact16s; channels = 0x1u; break; /* R16Snorm */
+    case 62u:            flags = exact16s; channels = 0x3u; break; /* RG16Snorm */
+    case 112u:           flags = exact16s; channels = 0xfu; break; /* RGBA16Snorm */
+    case 25u:            flags = fHalf; channels = 0x1u; break;    /* R16Float */
+    case 65u:            flags = fHalf; channels = 0x3u; break;    /* RG16Float */
+    case 92u: case 93u: case 315u: flags = fHalf; channels = 0x7u; break; /* RG11B10F, RGB9E5F, RGBX16F */
+    case 115u:           flags = fHalf; channels = 0xfu; break;    /* RGBA16Float */
+    default:
+        return 0u; /* sRGB, integer, compressed, extended-range, or unknown */
+    }
+    static const uint8_t bcol[3][4] = {
+        { 0u, 0u, 0u, 0u },
+        { 0u, 0u, 0u, 1u },
+        { 1u, 1u, 1u, 1u },
+    };
+    uint32_t bits = flags | (channels << 4);
+    for (uint32_t b = 0u; b < 3u; b++) {
+        uint8_t v[4];
+        for (uint32_t c = 0u; c < 4u; c++) {
+            if ((channels >> c) & 1u) {
+                const uint32_t src = (c == 3u && mtlPixelFormat == 1u) ? 0u : c;
+                v[c] = bcol[b][src];
+            } else {
+                v[c] = (c == 3u) ? 1u : 0u;
+            }
+        }
+        for (uint32_t c = 0u; c < 4u; c++) {
+            uint8_t one = 0u;
+            switch (sw[c]) {
+            case 0u: one = 0u; break;
+            case 1u: one = 1u; break;
+            case 2u: one = v[0]; break;
+            case 3u: one = v[1]; break;
+            case 4u: one = v[2]; break;
+            case 5u: one = v[3]; break;
+            default: break;
+            }
+            if (one) bits |= 1u << (12u + 3u * c + b);
+        }
+    }
+    return bits;
+}
+
+static inline uint32_t rdna4x_v4_query_int_channels(const rdna4x_v4_xlib *xl, uint32_t mtlPixelFormat) {
+    if (mtlPixelFormat == 0u) return 0u;
+    if (xl && xl->int_channels) return xl->int_channels(mtlPixelFormat);
+    return rdna4x_v4_int_channels_fallback(mtlPixelFormat);
+}
+
+static inline uint32_t rdna4x_v4_query_bicubic_texels(const rdna4x_v4_xlib *xl, uint32_t mtlPixelFormat, uint32_t swzPacked) {
+    if (mtlPixelFormat == 0u) return RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
+    const uint32_t w = (xl && xl->bicubic_texels)
+        ? xl->bicubic_texels(mtlPixelFormat, swzPacked)
+        : rdna4x_v4_bicubic_texels_fallback(mtlPixelFormat, swzPacked);
+    return w ? w : RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
+}
+
+/* Compute aligned Set-0 buffer descriptor window and BindOffset residual without 32-bit truncation.
+ * Returns 1 on success (*outUseZero = 1 when off == len so caller binds the zero buffer), 0 on invalid/overflow. */
+static inline int rdna4x_v4_compute_set0_buf_window(
+    uint64_t vkOff, uint64_t bindOff, uint64_t bufLen,
+    uint64_t minAlign, uint64_t maxRange,
+    uint64_t *outVkOff, uint64_t *outVkRange, uint32_t *outResidual, int *outUseZero)
+{
+    if (!outVkOff || !outVkRange || !outResidual || !outUseZero) return 0;
+    *outVkOff = 0ull; *outVkRange = 0ull; *outResidual = 0u; *outUseZero = 0;
+    if (bindOff > bufLen) return 0;
+    if (bindOff == bufLen) { *outUseZero = 1; return 1; }
+    if (bindOff > UINT64_MAX - vkOff) return 0;
+    uint64_t align = minAlign < 16ull ? 16ull : minAlign;
+    if ((align & (align - 1ull)) != 0ull) {
+        /* Round up to next power of two if a device ever reports non-POT alignment. */
+        uint64_t p = 16ull;
+        while (p < align && p < (UINT64_C(1) << 30)) p <<= 1;
+        align = p;
+    }
+    const uint64_t absOff = vkOff + bindOff;
+    const uint64_t alignedOff = absOff & ~(align - 1ull);
+    const uint64_t residual = absOff - alignedOff;
+    if (residual > UINT32_MAX) return 0;
+    const uint64_t rem = bufLen - bindOff;
+    if (residual > UINT64_MAX - rem) return 0;
+    uint64_t range = rem + residual;
+    if (maxRange > 0ull && range > maxRange) range = maxRange;
+    *outVkOff = alignedOff;
+    *outVkRange = range;
+    *outResidual = (uint32_t)residual;
+    return 1;
+}
+
+/* Returns 1 when a pipeline's Set-0 descriptor layout fits within VK_KHR_push_descriptor limits. */
+static inline int rdna4x_v4_can_use_push_desc(
+    int pushDescExt,
+    uint32_t maxPushDesc,
+    const rdna4x_v4_bind_plan_t *plan)
+{
+    if (!pushDescExt || maxPushDesc == 0u || !plan || plan->nset0 == 0u) return 0;
+    uint32_t total = 0u;
+    for (uint32_t i = 0u; i < plan->nset0 && i < RDNA4X_V4_MAX_SET0; i++) {
+        const VkDescriptorType ty = (VkDescriptorType)plan->set0[i].vk_type;
+        if (ty != VK_DESCRIPTOR_TYPE_SAMPLER &&
+            ty != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+            ty != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+            ty != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            ty != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+            ty != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
+            ty != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            ty != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+            ty != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
+            ty != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+            return 0;
+        const uint32_t cnt = plan->set0[i].count ? plan->set0[i].count : 1u;
+        if (cnt > maxPushDesc || total > maxPushDesc - cnt) return 0;
+        total += cnt;
+    }
+    return total > 0u && total <= maxPushDesc;
+}
+
 /* ---- Stage PushConstant + ArgumentTable spill packer ---- */
 
 typedef struct {
@@ -815,6 +1008,7 @@ static inline int rdna4x_v4_pack_stage_push(
             uint64_t val = 0ull;
             if (f->slot_class == RDNA4X_V4_SLOT_BUFFER) {
                 if (f->slot_index < 31u && in->buf_gpu_addr[f->slot_index] != 0ull) {
+                    if (in->buf_bind_offset[f->slot_index] > UINT64_MAX - in->buf_gpu_addr[f->slot_index]) return -1;
                     const uint64_t addr = in->buf_gpu_addr[f->slot_index] + in->buf_bind_offset[f->slot_index];
                     if (!rdna4x_v4_slot_guest_base(addr, &val)) return -1;
                 } else if (in->zero_addr != 0ull) {
@@ -883,7 +1077,9 @@ static inline int rdna4x_v4_pack_stage_push(
             break;
         }
         case RDNA4X_V4_PF_BICUBIC_TEXELS: {
-            uint32_t v = (f->slot_index < 128u) ? in->tex_bicubic[f->slot_index] : 0u;
+            uint32_t v = (f->slot_index < 128u && in->tex_bicubic[f->slot_index] != 0u)
+                ? in->tex_bicubic[f->slot_index]
+                : RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
             memcpy(tmp, &v, 4u);
             break;
         }
@@ -1071,6 +1267,9 @@ typedef struct {
     uint32_t samplers_per_array;
     uint32_t uniform_texel_bufs;
     uint32_t storage_texel_bufs;
+    uint32_t tex_slots;       /* 1-slot texture partition [0..tex_slots) */
+    uint32_t level_run_base;  /* STORAGE_IMAGES base index for fixed 16-slot multi-mip runs */
+    uint32_t level_run_count; /* number of fixed RDNA4X_V4_LEVEL_RUN-slot runs */
 } rdna4x_v4_heap_caps_t;
 
 static inline rdna4x_v4_heap_caps_t rdna4x_v4_clamp_heap_caps(
@@ -1082,7 +1281,6 @@ static inline rdna4x_v4_heap_caps_t rdna4x_v4_clamp_heap_caps(
 {
     rdna4x_v4_heap_caps_t c;
     c.sampled_images = (maxSampledUAB && maxSampledUAB < 65536u) ? maxSampledUAB : 65536u;
-    c.storage_images = (maxStorageUAB && maxStorageUAB < 65536u) ? maxStorageUAB : 65536u;
     /* 3 sampler arrays (bindings 2, 3, 4) share maxDescriptorSetUpdateAfterBindSamplers. */
     uint32_t perSamp = 4000u;
     if (maxSamplersUAB && maxSamplersUAB / 3u < perSamp) perSamp = maxSamplersUAB / 3u;
@@ -1090,6 +1288,22 @@ static inline rdna4x_v4_heap_caps_t rdna4x_v4_clamp_heap_caps(
     c.samplers_per_array = perSamp;
     c.uniform_texel_bufs = (maxUniformTexelUAB && maxUniformTexelUAB < 65536u) ? maxUniformTexelUAB : 65536u;
     c.storage_texel_bufs = (maxStorageTexelUAB && maxStorageTexelUAB < 65536u) ? maxStorageTexelUAB : 65536u;
+    uint32_t baseTex = c.sampled_images;
+    if (c.uniform_texel_bufs < baseTex) baseTex = c.uniform_texel_bufs;
+    if (c.storage_texel_bufs < baseTex) baseTex = c.storage_texel_bufs;
+    /* Partition STORAGE_IMAGES into [0..tex_slots) for 1-slot textures + fixed 16-slot runs for multi-mip storage. */
+    const uint32_t maxSt = (maxStorageUAB && maxStorageUAB < 131072u) ? maxStorageUAB : 131072u;
+    if (maxSt >= baseTex + RDNA4X_V4_LEVEL_RUN) {
+        c.tex_slots = baseTex;
+        c.level_run_base = c.tex_slots;
+        c.level_run_count = (maxSt - c.tex_slots) / RDNA4X_V4_LEVEL_RUN;
+    } else {
+        c.level_run_count = (maxSt >= 64u) ? (maxSt / 4u) / RDNA4X_V4_LEVEL_RUN : 0u;
+        c.tex_slots = maxSt - c.level_run_count * RDNA4X_V4_LEVEL_RUN;
+        if (c.tex_slots > baseTex) c.tex_slots = baseTex;
+        c.level_run_base = c.tex_slots;
+    }
+    c.storage_images = c.tex_slots + c.level_run_count * RDNA4X_V4_LEVEL_RUN;
     return c;
 }
 
@@ -1172,6 +1386,61 @@ static inline void rdna4x_v4_slot_alloc_give(rdna4x_v4_slot_alloc_t *a, uint32_t
         a->free_cap = ncap;
     }
     a->free_list[a->free_count++] = idx;
+}
+
+/* Fence-gated FIFO retirement queue for Set-1 Bindless slots, multi-mip level runs, and deferred VkSamplers. */
+#define RDNA4X_V4_RETIRE_TEX_SLOT   1u
+#define RDNA4X_V4_RETIRE_LEVEL_RUN  2u
+#define RDNA4X_V4_RETIRE_SMP_SLOT   3u
+#define RDNA4X_V4_RETIRE_CSMP_SLOT  4u
+
+typedef struct {
+    uint64_t stamp;
+    uint32_t kind;
+    uint32_t index;
+    uint64_t handles[4];
+} rdna4x_v4_retire_entry_t;
+
+typedef struct {
+    rdna4x_v4_retire_entry_t *items;
+    size_t head, count, cap;
+} rdna4x_v4_retire_ring_t;
+
+static inline void rdna4x_v4_retire_destroy(rdna4x_v4_retire_ring_t *r) {
+    if (!r) return;
+    free(r->items);
+    memset(r, 0, sizeof *r);
+}
+
+static inline int rdna4x_v4_retire_push(rdna4x_v4_retire_ring_t *r, rdna4x_v4_retire_entry_t e) {
+    if (!r) return 0;
+    if (r->head > 0u && r->count == r->cap) {
+        const size_t live = r->count - r->head;
+        memmove(r->items, r->items + r->head, live * sizeof *r->items);
+        r->count = live;
+        r->head = 0u;
+    }
+    if (r->count == r->cap) {
+        const size_t ncap = r->cap ? r->cap * 2u : 64u;
+        if (ncap > SIZE_MAX / sizeof *r->items) return 0;
+        rdna4x_v4_retire_entry_t *ni = (rdna4x_v4_retire_entry_t *)realloc(r->items, ncap * sizeof *ni);
+        if (!ni) return 0;
+        r->items = ni;
+        r->cap = ncap;
+    }
+    r->items[r->count++] = e;
+    return 1;
+}
+
+static inline int rdna4x_v4_retire_pop(rdna4x_v4_retire_ring_t *r, uint64_t completed, rdna4x_v4_retire_entry_t *out) {
+    if (!r || !out || r->head >= r->count || r->items[r->head].stamp > completed) return 0;
+    *out = r->items[r->head++];
+    if (r->head == r->count) r->head = r->count = 0u;
+    return 1;
+}
+
+static inline size_t rdna4x_v4_retire_pending(const rdna4x_v4_retire_ring_t *r) {
+    return r ? (r->count - r->head) : 0u;
 }
 
 static inline VkSamplerCreateInfo rdna4x_v4_constexpr_sampler_ci(

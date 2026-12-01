@@ -26,6 +26,7 @@ NOARG_TESTS := \
   test-dispflip \
   test-dynlib-vft \
   test-gather-caps \
+  test-hdr-pq \
   test-heap-alloc \
   test-host-display \
   test-host-memory \

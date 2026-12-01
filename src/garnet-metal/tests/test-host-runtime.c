@@ -265,7 +265,7 @@ static void suite_async_compute(void) {
             fclose(rf);
         }
     }
-    CHECK("async resources concurrent count", imgCreates == 5u && bufCreates == 3u && concAssign == imgCreates + bufCreates);
+    CHECK("async resources concurrent count", imgCreates == 5u && bufCreates == 4u && concAssign == imgCreates + bufCreates);
     CHECK("async resources drm sharingMode", sawDrmSharing);
 }
 

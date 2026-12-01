@@ -91,8 +91,10 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)dealloc {
-    if (_computePool.commands) rdna4mtl4_pool_close(&_computePool, RDNA4R.dev);
-    if (_pool.commands) rdna4mtl4_pool_close(&_pool, RDNA4R.dev);
+    if (RDNA4R.ok && RDNA4R.dev) {
+        if (_computePool.commands) rdna4mtl4_pool_close(&_computePool, RDNA4R.dev);
+        if (_pool.commands) rdna4mtl4_pool_close(&_pool, RDNA4R.dev);
+    }
 }
 
 - (BOOL)rdna4HasComputePool {
@@ -219,7 +221,7 @@ API_AVAILABLE(macos(26.0))
     return self;
 }
 
-- (void)dealloc { if (_pool) vkDestroyQueryPool(RDNA4R.dev, _pool, NULL); }
+- (void)dealloc { if (_pool && RDNA4R.ok && RDNA4R.dev) vkDestroyQueryPool(RDNA4R.dev, _pool, NULL); }
 - (MTL4CounterHeapType)type { return MTL4CounterHeapTypeTimestamp; }
 - (void)rdna4ValidateRange:(NSRange)range {
     if (range.location > _count || range.length > _count - range.location)

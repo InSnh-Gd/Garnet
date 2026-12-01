@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -167,11 +168,17 @@ static inline size_t rdna4x_trim_select(const rdna4x_ent *e, size_t n, uint64_t 
     return k;
 }
 
+static int rdna4x_ent_sha_cmp(const void *a, const void *b) {
+    return strcmp(((const rdna4x_ent *)a)->sha, ((const rdna4x_ent *)b)->sha);
+}
+
 static inline size_t rdna4x_trim_dir(const char *dir, uint64_t capBytes) {
+    static pthread_mutex_t trimMu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&trimMu);
     DIR *d = opendir(dir);
-    if (!d) return 0;
-    size_t cap = 256, n = 0; rdna4x_ent *e = (rdna4x_ent *)malloc(cap * sizeof *e);
-    if (!e) { closedir(d); return 0; }
+    if (!d) { pthread_mutex_unlock(&trimMu); return 0; }
+    size_t cap = 256, rawN = 0; rdna4x_ent *e = (rdna4x_ent *)malloc(cap * sizeof *e);
+    if (!e) { closedir(d); pthread_mutex_unlock(&trimMu); return 0; }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         const char *nm = de->d_name; const size_t l = strlen(nm);
@@ -183,11 +190,8 @@ static inline size_t rdna4x_trim_dir(const char *dir, uint64_t capBytes) {
         if (!rdna4x_sha_ok(sha)) continue;
         char p[RDNA4X_PATH_MAX]; struct stat st;
         if (snprintf(p, sizeof p, "%s/%s", dir, nm) >= (int)sizeof p || lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        size_t i = 0; while (i < n && strcmp(e[i].sha, sha)) i++;
-        if (i == n) {
-            if (n == cap) { rdna4x_ent *g = (rdna4x_ent *)realloc(e, cap * 2 * sizeof *e); if (!g) break; e = g; cap *= 2; }
-            memcpy(e[n].sha, sha, 65); e[n].mtime = 0; e[n].bytes = 0; n++;
-        }
+        if (rawN == cap) { rdna4x_ent *g = (rdna4x_ent *)realloc(e, cap * 2 * sizeof *e); if (!g) break; e = g; cap *= 2; }
+        memcpy(e[rawN].sha, sha, 65);
 #ifdef __APPLE__
         const int64_t modified = (int64_t)st.st_mtimespec.tv_sec;
         const int64_t accessed = (int64_t)st.st_atimespec.tv_sec;
@@ -195,15 +199,30 @@ static inline size_t rdna4x_trim_dir(const char *dir, uint64_t capBytes) {
         const int64_t modified = (int64_t)st.st_mtim.tv_sec;
         const int64_t accessed = (int64_t)st.st_atim.tv_sec;
 #endif
-        const int64_t recency = isSpv && accessed > modified ? accessed : modified;
-        if (recency > e[i].mtime) e[i].mtime = recency;
-        e[i].bytes += (uint64_t)st.st_size;
+        e[rawN].mtime = (isSpv && accessed > modified) ? accessed : modified;
+        e[rawN].bytes = (uint64_t)st.st_size;
+        rawN++;
     }
     closedir(d);
+    /* Sort by SHA and coalesce in O(n log n) instead of O(n^2) linear probing. */
+    size_t n = 0;
+    if (rawN > 0) {
+        qsort(e, rawN, sizeof *e, rdna4x_ent_sha_cmp);
+        n = 1;
+        for (size_t i = 1; i < rawN; i++) {
+            if (strcmp(e[i].sha, e[n - 1].sha) == 0) {
+                if (e[i].mtime > e[n - 1].mtime) e[n - 1].mtime = e[i].mtime;
+                e[n - 1].bytes += e[i].bytes;
+            } else {
+                e[n++] = e[i];
+            }
+        }
+    }
     unsigned char *del = (unsigned char *)calloc(n ? n : 1, 1);
     size_t removed = 0;
     if (del && rdna4x_trim_select(e, n, capBytes, del)) {
-        static const char *const exts[] = { RDNA4X_EXT_META, RDNA4X_EXT_SPV, ".v.spv", ".f.spv", RDNA4X_EXT_FAIL };
+        /* Unlink SPIR-V payloads BEFORE metadata so concurrent readers never see a live .spv without .meta.json. */
+        static const char *const exts[] = { RDNA4X_EXT_SPV, ".v.spv", ".f.spv", RDNA4X_EXT_META, RDNA4X_EXT_FAIL };
         for (size_t i = 0; i < n; i++) if (del[i]) {
             for (size_t x = 0; x < 5; x++) {
                 char p[RDNA4X_PATH_MAX]; struct stat st;
@@ -214,6 +233,7 @@ static inline size_t rdna4x_trim_dir(const char *dir, uint64_t capBytes) {
         }
     }
     free(del); free(e);
+    pthread_mutex_unlock(&trimMu);
     return removed;
 }
 
@@ -265,9 +285,11 @@ static inline int rdna4x_spawn(pthread_t *t, void *(*fn)(void *), void *arg, siz
 }
 
 static inline int rdna4x_write_atomic(const char *path, const void *data, size_t n) {
-    char tmp[RDNA4X_PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid()) >= (int)sizeof tmp) return -1;
-    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    static _Atomic uint64_t seq;
+    char tmp[RDNA4X_PATH_MAX + 64];
+    const unsigned long long nseq = (unsigned long long)atomic_fetch_add_explicit(&seq, 1ull, memory_order_relaxed);
+    if (snprintf(tmp, sizeof tmp, "%s.tmp%d.%llu", path, (int)getpid(), nseq) >= (int)sizeof tmp) return -1;
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     const char *p = (const char *)data; size_t left = n; int ok = 1;
     while (left) { const ssize_t w = write(fd, p, left); if (w <= 0) { ok = 0; break; } p += w; left -= (size_t)w; }

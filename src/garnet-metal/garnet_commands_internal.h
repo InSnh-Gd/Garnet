@@ -32,7 +32,7 @@
     NSMutableArray *argumentPools;
     NSMutableArray *descriptorPools;
     NSArray *argumentSummaryAttempts;
-    BOOL ended, submitted, retirementUnknown, done, hasWork, pruned, terminal, isComputeQueue;
+    BOOL ended, submitted, retirementUnknown, done, hasWork, pruned, terminal, isComputeQueue, barrierClean, gfxInflightCounted;
     uint64_t argumentSubmissionEpoch;
     NSUInteger hostWritebackCopies;
     NSUInteger hostLinearWrites;
@@ -131,7 +131,7 @@
 - (void)rdna4ReleaseRenderHandles;
 @end
 
-@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; }
+@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect, _boundMultiRegion; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; }
 - (instancetype)initWithCommandBuffer:(id)cb dispatchType:(NSUInteger)dispatchType;
 - (instancetype)initWithCommandBuffer:(id)cb compute:(int)dummy;
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLComputePassDescriptor *)d;
@@ -202,8 +202,11 @@
 - (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)setBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i;
 - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i;
 - (void)setBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r;
+- (void)setBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)strides withRange:(NSRange)r;
 - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)setBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i;
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i;
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)t withBufferRange:(NSRange)r;
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accel atBufferIndex:(NSUInteger)i;

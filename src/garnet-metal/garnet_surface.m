@@ -435,6 +435,15 @@ static BOOL rdna4s_hdr_surf_find_locked(uint32_t sid, uint32_t *bpr, garnet_colo
     return NO;
 }
 
+GARNET_INTERNAL BOOL rdna4s_hdr_surf_is_compute_pq(uint32_t sid) {
+    if (!sid) return NO;
+    garnet_scan_action_t act = GARNET_SCAN_RAW_COPY;
+    pthread_mutex_lock(&RDNA4S.mu);
+    BOOL found = rdna4s_hdr_surf_find_locked(sid, NULL, NULL, &act);
+    pthread_mutex_unlock(&RDNA4S.mu);
+    return found && (act == GARNET_SCAN_COMPUTE_PQ_FP16 || act == GARNET_SCAN_COMPUTE_PQ_W30R);
+}
+
 // Generic DP primary scanout slot registration supporting both fmt 8 (ARGB8888) and
 // fmt 10 (ARGB2101010) via radv_darwin_rdna4n_call + bohandle without Mesa changes.
 static int rdna4s_k_register(VkDeviceMemory mem, uint32_t pitch, uint32_t w, uint32_t h,

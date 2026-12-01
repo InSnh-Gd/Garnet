@@ -81,4 +81,29 @@ static inline const char *rdna4_sampler_info_normalized(const RDNA4SampCfg *c,
         maxAnisotropy, mirrorClampEnabled, out);
 }
 
+/*
+ * Integer-format texture sampling requires NEAREST filtering, NEAREST mipmap mode,
+ * no anisotropy, no depth comparison, normalized coordinates, and INT border colors.
+ */
+static inline const char *rdna4_sampler_info_integer(const RDNA4SampCfg *c,
+    int mirrorClampEnabled, VkSamplerCreateInfo *out) {
+    VkSamplerCreateInfo base;
+    const char *invalid = rdna4_sampler_info_normalized(c, 0, 1, 16.0f,
+        mirrorClampEnabled, &base);
+    if (invalid) return invalid;
+    const int zero = (c->as == 4 || c->at == 4 || c->ar == 4);
+    base.magFilter = VK_FILTER_NEAREST;
+    base.minFilter = VK_FILTER_NEAREST;
+    base.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    base.anisotropyEnable = VK_FALSE;
+    base.maxAnisotropy = 1.0f;
+    base.compareEnable = VK_FALSE;
+    base.compareOp = VK_COMPARE_OP_NEVER;
+    base.unnormalizedCoordinates = VK_FALSE;
+    base.borderColor = (zero || c->border == 0) ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
+        c->border == 1 ? VK_BORDER_COLOR_INT_OPAQUE_BLACK : VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+    *out = base;
+    return NULL;
+}
+
 #endif

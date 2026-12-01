@@ -1,9 +1,12 @@
 // Build from the repository root on macOS (development tools are build-time only):
 // xcrun clang -arch x86_64 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -lproc -I src/garnet-metal tools/rdna4/native/native-translate.m tools/rdna4/native/native-translate-pool.m -o native-translate  (tools/rdna4/build-native-tools.sh)
-// Runtime: Foundation, libSystem/libproc, packaged libgarnetxlate, OS GPUCompiler LLVM.
+// Runtime: Foundation, libSystem/libproc, packaged libgarnetxlate (ABI v4, zero GPUCompiler/LLVM).
 // No external validator is invoked; structural checks below are not spirv-val.
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include "garnet_xlate.h"
+#include "garnet_xlate_v4.h"
+#include "garnet_xlate_v4_bind.h"
 #include "native-translate-pool.h"
 #include <libproc.h>
 #include <spawn.h>
@@ -190,32 +193,46 @@ static BOOL libraryHash(const char *path, uint8_t hash[32]) {
     }
     return ok;
 }
+static rdna4x_v4_device_profile_t defaultV4Profile(void) {
+    rdna4x_v4_device_profile_t p;
+    memset(&p, 0, sizeof p);
+    p.struct_size = (uint32_t)sizeof p;
+    p.version = RDNA4X_V4_ABI_VERSION;
+    p.api_version = (1u << 22) | (3u << 12); /* Vulkan 1.3 baseline */
+    p.max_push_constants_size = 256u;
+    p.subgroup_size = 64u;
+    p.min_subgroup_size = 32u;
+    p.max_subgroup_size = 64u;
+    p.max_compute_shared_memory_size = 65536u;
+    p.max_compute_workgroup_invocations = 1024u;
+    p.max_compute_workgroup_size_x = 1024u;
+    p.max_compute_workgroup_size_y = 1024u;
+    p.max_compute_workgroup_size_z = 1024u;
+    p.min_storage_buffer_offset_alignment = 16u;
+    p.max_storage_buffer_range = 0xFFFFFFFFu;
+    p.feature_flags = RDNA4X_V4_FEAT_SHADER_INT64 | RDNA4X_V4_FEAT_SHADER_FLOAT16 |
+                      RDNA4X_V4_FEAT_SHADER_INT16 | RDNA4X_V4_FEAT_SHADER_INT8 |
+                      RDNA4X_V4_FEAT_SCALAR_BLOCK_LAYOUT | RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS |
+                      RDNA4X_V4_FEAT_DESCRIPTOR_INDEXING | RDNA4X_V4_FEAT_MAINTENANCE4 |
+                      RDNA4X_V4_FEAT_SYNCHRONIZATION2 | RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
+                      RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    return p;
+}
 static BOOL translationKey(const char *library, char key[17]) {
-    static BOOL readerCached;
-    static uint8_t cachedReaderID[16];
+    static BOOL osCached;
     static char cachedOS[128];
-    uint8_t libHash[32], overrideHash[32];
+    uint8_t libHash[32];
     if (!libraryHash(library, libHash)) return NO;
-    if (!readerCached) {
-        rdna4x_reader reader; char why[256];
-        if (rdna4x_reader_load(&reader, RDNA4X_GPUC_BASE, NULL, why, sizeof why) != 0) {
-            fprintf(stderr, "%s\n", why); return NO;
-        }
-        Dl_info image = {0};
-        BOOL ok = dladdr((const void *)reader.ParseBitcodeInContext2, &image) && image.dli_fbase &&
-            rdna4x_macho_uuid(image.dli_fbase, 65536, cachedReaderID);
-        dlclose(reader.h);
+    if (!osCached) {
         size_t len = sizeof cachedOS;
         memset(cachedOS, 0, sizeof cachedOS);
-        if (!ok || sysctlbyname("kern.osversion", cachedOS, &len, NULL, 0) != 0 || !cachedOS[0]) return NO;
-        readerCached = YES;
+        if (sysctlbyname("kern.osversion", cachedOS, &len, NULL, 0) != 0 || !cachedOS[0]) return NO;
+        osCached = YES;
     }
-    rdna4x_override_hash(overrideHash);
-    // Include every dylib byte (also handles fat Mach-O), reader UUID, overrides and OS.
-    char engineKey[17]; rdna4x_key(engineKey, libHash, cachedReaderID, overrideHash, cachedOS);
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-    CC_SHA256_Update(&ctx, "rdna4-worker-1", 14);
-    CC_SHA256_Update(&ctx, engineKey, 16); CC_SHA256_Update(&ctx, libHash, sizeof libHash);
+    CC_SHA256_Update(&ctx, "rdna4-worker-v4", 15);
+    CC_SHA256_Update(&ctx, libHash, sizeof libHash);
+    CC_SHA256_Update(&ctx, cachedOS, strlen(cachedOS) + 1u);
     uint8_t digest[32]; CC_SHA256_Final(digest, &ctx); rdna4x_hex(key, digest, 8);
     return YES;
 }
@@ -245,10 +262,7 @@ static BOOL usablePair(const char *dir, const char *sha, NSData **spvOut, NSData
         if (!count || count > words - p) return NO;
         p += count;
     }
-    id j = [NSJSONSerialization JSONObjectWithData:meta options:0 error:NULL];
-    if (![j isKindOfClass:NSDictionary.class] || ![j[@"entry_point"] isKindOfClass:NSString.class] ||
-        ![j[@"entry_point"] length] || ![j[@"stage"] isKindOfClass:NSString.class] ||
-        ![j[@"bindings"] isKindOfClass:NSArray.class]) return NO;
+    if (!rdna4x_v4_meta_is_compatible((const char *)meta.bytes, meta.length, 1)) return NO;
     if (spvOut) *spvOut = spv;
     if (metaOut) *metaOut = meta;
     return YES;
@@ -316,8 +330,13 @@ static int workerMain(int argc, char **argv) {
     if (!privateDirectory(STATE) || !privateDirectory(dir))
         _exit(RDNA4X_E_IO);
 
-    rdna4x_engine engine;
-    rdna4x_engine_init(&engine, NULL, RDNA4X_GPUC_BASE, NULL, argv[3], RDNA4X_WORKER_STACK);
+    rdna4x_v4_xlib xlib;
+    char loadErr[256] = {0};
+    if (rdna4x_v4_xlib_load(&xlib, argv[3], loadErr, sizeof loadErr) != 0) {
+        fprintf(stderr, "v4 xlib load failed: %s\n", loadErr);
+        _exit(RDNA4X_E_UNAVAILABLE);
+    }
+    const rdna4x_v4_device_profile_t prof = defaultV4Profile();
 
     for (uint32_t served = 0; served < XL_POOL_MAX_REQS_PER_WORKER; ) {
         @autoreleasepool {
@@ -346,9 +365,16 @@ static int workerMain(int argc, char **argv) {
 
             int secs = req.seconds > 0 ? req.seconds : defaultSeconds;
             alarm((unsigned)secs + 1u);
+            rdna4x_v4_compile_options_t opts;
+            memset(&opts, 0, sizeof opts);
+            opts.struct_size = (uint32_t)sizeof opts;
+            opts.version = RDNA4X_V4_ABI_VERSION;
+            opts.timeout_ms = (uint32_t)secs * 1000u;
             char why[512] = { 0 };
-            int rc = rdna4x_engine_run(&engine, dir, req.sha, req.name, air.bytes, air.length,
-                                       secs * 1000, why, sizeof why);
+            int tr = rdna4x_v4_translate_stage_to_cache(
+                &xlib, dir, NULL, req.sha, air.bytes, air.length,
+                req.name[0] ? req.name : NULL, NULL, 0u, &prof, &opts, why, sizeof why);
+            int rc = (tr == 0) ? RDNA4X_OK : RDNA4X_E_REFUSED;
             alarm(0);
             if (rc == RDNA4X_OK && !usablePair(dir, req.sha, NULL, NULL)) rc = RDNA4X_E_REFUSED;
             if (rc != RDNA4X_OK) fprintf(stderr, "%s rc=%d %s\n", req.sha, rc, why);
@@ -357,7 +383,6 @@ static int workerMain(int argc, char **argv) {
                 ? XL_REP_FLAG_EXITING : 0u;
             if (xl_proto_send_rep(3, rc, flags) != 0) break;
             if (flags & XL_REP_FLAG_EXITING) {
-                // Recycle after timeout (detached engine thread) or request cap.
                 fflush(NULL);
                 _exit(0);
             }
@@ -384,13 +409,24 @@ static int request(int argc, char **argv) {
     if (!translationKey(argv[5], actualKey) || strcmp(actualKey, argv[3])) return RDNA4X_E_UNAVAILABLE;
     char dir[RDNA4X_PATH_MAX]; cachePath(dir, argv[3]);
     if (!privateDirectory(STATE) || !privateDirectory(dir)) return RDNA4X_E_IO;
-    rdna4x_engine engine;
-    rdna4x_engine_init(&engine, NULL, RDNA4X_GPUC_BASE, NULL, argv[5], RDNA4X_WORKER_STACK);
+    rdna4x_v4_xlib xlib;
     char why[512] = {0};
-    int rc = rdna4x_engine_run(&engine, dir, sha, argv[4], air.bytes, air.length, seconds * 1000, why, sizeof why);
+    if (rdna4x_v4_xlib_load(&xlib, argv[5], why, sizeof why) != 0) {
+        fprintf(stderr, "%s load failed: %s\n", sha, why);
+        fflush(NULL); _exit(RDNA4X_E_UNAVAILABLE);
+    }
+    const rdna4x_v4_device_profile_t prof = defaultV4Profile();
+    rdna4x_v4_compile_options_t opts;
+    memset(&opts, 0, sizeof opts);
+    opts.struct_size = (uint32_t)sizeof opts;
+    opts.version = RDNA4X_V4_ABI_VERSION;
+    opts.timeout_ms = (uint32_t)seconds * 1000u;
+    int tr = rdna4x_v4_translate_stage_to_cache(
+        &xlib, dir, NULL, sha, air.bytes, air.length,
+        argv[4][0] ? argv[4] : NULL, NULL, 0u, &prof, &opts, why, sizeof why);
+    int rc = (tr == 0) ? RDNA4X_OK : RDNA4X_E_REFUSED;
     if (rc == RDNA4X_OK && !usablePair(dir, sha, NULL, NULL)) rc = RDNA4X_E_REFUSED;
     if (rc != RDNA4X_OK) fprintf(stderr, "%s rc=%d %s\n", sha, rc, why);
-    // The engine's detached thread must not outlive the request's stack or AIR data.
     fflush(NULL); _exit(rc);
 }
 

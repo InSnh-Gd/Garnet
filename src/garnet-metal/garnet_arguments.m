@@ -1237,16 +1237,19 @@ static _Atomic uint64_t rdna4_argument_pool_descriptors;
     for (id object in resources) {
         // Declarations remain active when an encoder continues in a new segment.
         [self rdna4RetainArgument:object];
-        if ([object isKindOfClass:[RDNA4Buffer class]]) [bufferResources addObject:object];
+        if ([object isKindOfClass:[RDNA4Buffer class]] && ![object isAliasable]) [bufferResources addObject:object];
         if ([object isKindOfClass:[RDNA4IntersectionFunctionTable class]]) {
             RDNA4IntersectionFunctionTable *ift = (RDNA4IntersectionFunctionTable *)object;
             RDNA4Buffer *backing = [ift rdna4BackingBuffer];
-            if (backing) { [self rdna4RetainArgument:backing]; [bufferResources addObject:backing]; }
+            if (backing) {
+                [self rdna4RetainArgument:backing];
+                if (![backing isAliasable]) [bufferResources addObject:backing];
+            }
             for (uint32_t i = 0; i < RDNA4RTR_MAX_ATTACH_BUFFERS; ++i) {
                 RDNA4Buffer *att = [ift rdna4AttachedBufferAtIndex:i offset:NULL];
                 if (att) {
                     [self rdna4RetainArgument:att];
-                    [bufferResources addObject:att];
+                    if (![att isAliasable]) [bufferResources addObject:att];
                     if (!iftAttachedBuffers) iftAttachedBuffers = [NSMutableSet set];
                     [iftAttachedBuffers addObject:att];
                 }
@@ -1254,12 +1257,18 @@ static _Atomic uint64_t rdna4_argument_pool_descriptors;
                 if (nvft) {
                     [self rdna4RetainArgument:nvft];
                     RDNA4Buffer *nbacking = [nvft rdna4BackingBuffer];
-                    if (nbacking) { [self rdna4RetainArgument:nbacking]; [bufferResources addObject:nbacking]; }
+                    if (nbacking) {
+                        [self rdna4RetainArgument:nbacking];
+                        if (![nbacking isAliasable]) [bufferResources addObject:nbacking];
+                    }
                 }
             }
         } else if ([object isKindOfClass:[RDNA4VisibleFunctionTable class]]) {
             RDNA4Buffer *backing = [(RDNA4VisibleFunctionTable *)object rdna4BackingBuffer];
-            if (backing) { [self rdna4RetainArgument:backing]; [bufferResources addObject:backing]; }
+            if (backing) {
+                [self rdna4RetainArgument:backing];
+                if (![backing isAliasable]) [bufferResources addObject:backing];
+            }
         }
         if ([object isKindOfClass:[RDNA4Heap class]])
             for (id resource in [object rdna4LiveResources]) if (![resource isAliasable]) {

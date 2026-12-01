@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@
 #define RDNA4X_V4_LIB_NAME             "libgarnetxlate.dylib"
 #define RDNA4X_V4_DEEP_TG_THRESHOLD    64u
 #define RDNA4X_V4_SLOT_GUEST_BIAS      (UINT64_C(1) << 31)
+#define RDNA4X_V4_BICUBIC_TEXELS_UNBOUND 0x00D240F0u
 #define RDNA4X_V4_MAX_AIR              (16u * 1024u * 1024u)
 #define RDNA4X_V4_MAX_SPV              (64u * 1024u * 1024u)
 #define RDNA4X_V4_MAX_META             (8u * 1024u * 1024u)
@@ -192,6 +194,8 @@ typedef struct {
     int (*specialize_spirv)(const uint8_t *, size_t, const uint32_t *, const uint32_t *, size_t, uint8_t **, size_t *, char *, size_t);
     int (*texture_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
     int (*sampler_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t, uint32_t *);
+    uint32_t (*bicubic_texels)(uint32_t, uint32_t);
+    uint32_t (*int_channels)(uint32_t);
     int (*translate_matmul2d)(const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
     uint32_t (*rt_pipeline_profile)(const uint8_t *, size_t);
     int (*lower_rt_raygen)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
@@ -225,6 +229,8 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
     *(void **)&x->specialize_spirv = dlsym(h, "garnetx_v4_specialize_spirv");
     *(void **)&x->texture_word = dlsym(h, "garnetx_v4_texture_word");
     *(void **)&x->sampler_word = dlsym(h, "garnetx_v4_sampler_word");
+    *(void **)&x->bicubic_texels = dlsym(h, "garnetx_v4_bicubic_texels");
+    *(void **)&x->int_channels = dlsym(h, "garnetx_v4_int_channels");
     *(void **)&x->translate_matmul2d = dlsym(h, "garnetx_v4_translate_matmul2d");
     *(void **)&x->rt_pipeline_profile = dlsym(h, "garnetx_v4_rt_pipeline_profile");
     *(void **)&x->lower_rt_raygen = dlsym(h, "garnetx_v4_lower_rt_raygen");
@@ -410,9 +416,11 @@ static inline int rdna4x_v4_build_spec_values(const rdna4x_v4_spec_entry_t *entr
 }
 
 static inline int rdna4x_v4_write_atomic(const char *path, const void *data, size_t n) {
-    char tmp[RDNA4X_PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid()) >= (int)sizeof tmp) return -1;
-    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    static _Atomic uint64_t seq;
+    const uint64_t id = atomic_fetch_add_explicit(&seq, 1u, memory_order_relaxed);
+    char tmp[RDNA4X_PATH_MAX + 64];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp%d.%llu", path, (int)getpid(), (unsigned long long)id) >= (int)sizeof tmp) return -1;
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     const uint8_t *p = (const uint8_t *)data;
     size_t left = n;

@@ -210,10 +210,14 @@ GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler sampler,
 
 @implementation RDNA4SamplerStorage
 - (void)dealloc {
-    if (v4HeapIdx) rdna4_v4_sampler_storage_release(self);
-    rdna4_destroy_sampler(normal, self);
-    rdna4_destroy_sampler(comparison, self);
-    rdna4_destroy_sampler(normalizedNormal, self);
+    if (v4HeapIdx) {
+        rdna4_v4_sampler_storage_release(self);
+    } else {
+        rdna4_destroy_sampler(normal, self);
+        rdna4_destroy_sampler(comparison, self);
+        rdna4_destroy_sampler(normalizedNormal, self);
+        rdna4_destroy_sampler(integer, self);
+    }
 }
 @end
 
@@ -252,7 +256,7 @@ static const char *rdna4_sampler_lod_clamp_invalid(double lodMin, double lodMax)
     return NULL;
 }
 
-static VkSampler rdna4_make_sampler_bounded(const RDNA4SampCfg *config,
+GARNET_INTERNAL VkSampler rdna4_make_sampler_bounded(const RDNA4SampCfg *config,
     BOOL comparison, BOOL normalized, RDNA4SamplerStorage *storage, NSError **err) {
     RDNA4SampCfg bounded = *config;
     // rdna4_sampler_info caps maxLod at 1000. Cap minLod identically so a
@@ -262,6 +266,29 @@ static VkSampler rdna4_make_sampler_bounded(const RDNA4SampCfg *config,
         if (bounded.lodMax > 1000.0f) bounded.lodMax = 1000.0f;
     }
     return rdna4_make_sampler(&bounded, comparison, normalized, storage, err);
+}
+
+GARNET_INTERNAL VkSampler rdna4_make_sampler_integer(const RDNA4SampCfg *config,
+    RDNA4SamplerStorage *storage, NSError **err) {
+    if (!rdna4_radv_open(err)) return VK_NULL_HANDLE;
+    RDNA4SampCfg bounded = *config;
+    if (!bounded.unnorm && bounded.mipF != 0) {
+        if (bounded.lodMin > 1000.0f) bounded.lodMin = 1000.0f;
+        if (bounded.lodMax > 1000.0f) bounded.lodMax = 1000.0f;
+    }
+    VkSamplerCreateInfo sc;
+    const char *invalid = rdna4_sampler_info_integer(&bounded, RDNA4R.samplerMirrorClamp, &sc);
+    if (invalid) { if (err) *err = rdna4_err(71, [NSString stringWithUTF8String:invalid]); return VK_NULL_HANDLE; }
+    if (!rdna4_sampler_budget_charge(storage, err))
+        return VK_NULL_HANDLE;
+    VkSampler s = VK_NULL_HANDLE;
+    VkResult r = vkCreateSampler(RDNA4R.dev, &sc, NULL, &s);
+    if (r != VK_SUCCESS) {
+        rdna4_sampler_budget_release(storage);
+        if (err) *err = rdna4_err(72, [NSString stringWithFormat:@"vkCreateSampler(int) = %d", r]);
+        return VK_NULL_HANDLE;
+    }
+    return s;
 }
 
 static const char *rdna4_sampler_descriptor_invalid(MTLSamplerDescriptor *d) {
@@ -437,6 +464,16 @@ static VkSampler rdna4_sampler_storage_handle(RDNA4SamplerStorage *storage,
     RDNA4LOGR("RDNA4SamplerState %p: vk %p (min %d mag %d mip %d addr %d/%d/%d cmp %d %s)", (__bridge void *)self, (void *)_storage->normal, c.minF, c.magF, c.mipF, c.as, c.at, c.ar, c.cmp, c.unnorm ? "unnormalized" : "normalized");
     return self;
 }
+- (instancetype)initWithDevice:(id)dev storage:(RDNA4SamplerStorage *)storage {
+    self = [super init]; if (!self || !storage) return nil;
+    _dev = dev;
+    @synchronized ([RDNA4SamplerStorage class]) {
+        if (!storage->references) return nil;
+        ++storage->references;
+        _storage = storage;
+    }
+    return self;
+}
 - (void)dealloc {
     rdna4_sampler_storage_release(_storage, _argumentBuffers);
 }
@@ -469,6 +506,7 @@ RDNA4_DNR(RDNA4SamplerState)
 - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) {
     MTLResourceID identifier = { 0 };
     identifier._impl = rdna4_v4_sampler_storage_resource_id(_storage);
+    if (identifier._impl) rdna4_v4_register_sampler_state(self, identifier._impl);
     return identifier;
 }
 - (id)device { return _dev; }

@@ -137,7 +137,8 @@ def main() -> int:
           and ".oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = savedLayout" in res_m)
     check("B: rdna4_vs_latch / report / tick wired in garnet_backend.m",
           "rdna4_vs_latch();" in be_m
-          and "rdna4_vs_report(tick); rdna4_vs_tick();" in be_m)
+          and "rdna4_vs_report(tick);" in be_m
+          and "rdna4_vs_tick();" in be_m)
     check("B: DisplaySurface in VRAM uses layout-preserving rdna4s_record_copy_img_preserve in dispCopyVk while preserving test-m6x pin",
           "const BOOL vramImgSrc = imgsrc || [dt rdna4VramSurfCached];" in cmd_m
           and "rdna4s_record_copy_img_preserve(dcvk, dcTex, &segment->dispCopyPlan, segment->dispCopySavedLayout);" in cmd_m
@@ -176,9 +177,9 @@ def main() -> int:
           and "elidedDispCopy && segment->dispCopyPending" in cmd_m)
     check("W7B: VK_KHR_push_descriptor enabled and guarded against audit/hook/non-standard bindings",
           "VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME" in be_m
-          and "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR" in shd_m
-          and "rdna4_stage_dsl_ex(" in pipe_m
-          and "RDNA4R.cmdPushDescSet(" in cmd_m)
+          and "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR" in pipe_m
+          and "rdna4x_v4_can_use_push_desc(" in pipe_m
+          and "RDNA4R.cmdPushDescSet(" in pipe_m)
     check("W7C: RDNA4RenderEncoder borrows CB-owned RDNA4RenderScratch and RDNA4ResourceBindings",
           "RDNA4RenderScratch *_sc;" in int_h
           and "rdna4_stage_reset(" in int_h
@@ -209,10 +210,9 @@ def main() -> int:
           and "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" not in cmd_m
           and "VK_ACCESS_UNIFORM_READ_BIT" in cmd_m)
     check("W9B: compute pipelines use VK_KHR_push_descriptor with COMPUTE bind point",
-          "rdna4_stage_dsl_ex(r, 0, VK_SHADER_STAGE_COMPUTE_BIT" in pipe_m
+          "rdna4_v4_create_set0_and_layout(" in pipe_m
           and "- (BOOL)pushDesc { return _pushDesc; }" in pipe_m
-          and "fromRender ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE" in cmd_m
-          and "const BOOL usePush = [_pso pushDesc];" in cmd_m)
+          and "rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, [_pso dsl], [_pso pushDesc]," in cmd_m)
 
     print(f"test-160fps-contracts: {checks} checks, {fails} failed")
     return 1 if fails else 0

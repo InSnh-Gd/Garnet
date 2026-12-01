@@ -574,6 +574,10 @@ static NSDictionary *rdna4_argument_live_samplers(id device) {
     return live;
 }
 
+GARNET_INTERNAL BOOL rdna4_argument_sampler_any_tracked(void) {
+    return atomic_load_explicit(&rdna4_argument_sampler_registered, memory_order_acquire) != 0u;
+}
+
 @interface RDNA4ArgumentIncScanCache : NSObject {
 @public
     rdna4_as_inc_cache cache;
@@ -1531,6 +1535,7 @@ GARNET_INTERNAL void rdna4_argument_sampler_complete(id token) {
             [NSException raise:NSInvalidArgumentException format:@"Argument sampler has an invalid class or device"];
         token = rdna4_v4_sampler_storage_resource_id([(RDNA4SamplerState *)sampler rdna4ArgumentIdentity]);
         if (!token) [NSException raise:NSInvalidArgumentException format:@"Argument sampler token could not be allocated"];
+        rdna4_v4_register_sampler_state((RDNA4SamplerState *)sampler, token);
     }
     return token;
 }

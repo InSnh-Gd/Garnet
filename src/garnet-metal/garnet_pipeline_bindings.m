@@ -596,19 +596,20 @@ GARNET_INTERNAL VkBufferView rdna4_dummy_null_texel(id dev, const rdna4ns_shape 
         if (result == VK_SUCCESS) {
             VkMemoryRequirements requirements = {0};
             vkGetBufferMemoryRequirements(RDNA4R.dev, built.buffer, &requirements);
-            uint32_t memoryType = UINT32_MAX;
-            VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            for (uint32_t i = 0; i < RDNA4R.mp.memoryTypeCount; ++i)
-                if ((requirements.memoryTypeBits & (1u << i)) &&
-                    (RDNA4R.mp.memoryTypes[i].propertyFlags & flags) == flags) {
-                    memoryType = i;
-                    break;
-                }
-            if (memoryType == UINT32_MAX) result = VK_ERROR_FEATURE_NOT_PRESENT;
+            int hostMt = rdna4_find_mem(requirements.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            int vramHostMt = rdna4_find_mem(requirements.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (hostMt < 0 && vramHostMt < 0) result = VK_ERROR_FEATURE_NOT_PRESENT;
             else {
                 VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    .allocationSize = requirements.size, .memoryTypeIndex = memoryType};
+                    .allocationSize = requirements.size,
+                    .memoryTypeIndex = (uint32_t)(hostMt >= 0 ? hostMt : vramHostMt)};
                 result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
+                if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && vramHostMt >= 0 && vramHostMt != (int)info.memoryTypeIndex) {
+                    info.memoryTypeIndex = (uint32_t)vramHostMt;
+                    result = vkAllocateMemory(RDNA4R.dev, &info, NULL, &built.memory);
+                }
             }
         }
         if (result == VK_SUCCESS)

@@ -113,11 +113,15 @@ GARNET_INTERNAL VkShaderModule rdna4_spv_module(const void *code, size_t bytes, 
 // ---- Shared ABI v4 layout, Set-0 descriptor, and PushField input helpers ----
 GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(
     const rdna4x_v4_bind_plan_t *plan, VkDescriptorSetLayout *outSet0Dsl, VkPipelineLayout *outPl,
-    VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], NSError **err)
+    VkSampler outSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS], uint32_t outIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS],
+    BOOL *outUsePushDesc, NSError **err)
 {
     if (!plan || !outSet0Dsl || !outPl) return NO;
     *outSet0Dsl = VK_NULL_HANDLE;
     *outPl = VK_NULL_HANDLE;
+    const BOOL usePushDesc = rdna4x_v4_can_use_push_desc(
+        (RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet) ? 1 : 0, RDNA4R.maxPushDesc, plan) ? YES : NO;
+    if (outUsePushDesc) *outUsePushDesc = usePushDesc;
     VkDescriptorSetLayoutBinding bnd[RDNA4X_V4_MAX_SET0];
     for (uint32_t i = 0; i < plan->nset0 && i < RDNA4X_V4_MAX_SET0; i++) {
         bnd[i] = (VkDescriptorSetLayoutBinding){
@@ -129,6 +133,7 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(
     }
     VkDescriptorSetLayoutCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = usePushDesc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
         .bindingCount = plan->nset0,
         .pBindings = plan->nset0 ? bnd : NULL,
     };
@@ -228,21 +233,43 @@ GARNET_INTERNAL void rdna4_v4_fill_stage_inputs(
             break;
         case RDNA4X_V4_PF_SLOT_BIND_OFFSET:
             if (i < 31u) {
-                out->buf_desc_residual[i] = (st && ((st->bufMask >> i) & 1u) && st->buf[i].b)
-                    ? (uint32_t)st->buf[i].off : 0u;
+                uint32_t residual = 0u;
+                if (st && ((st->bufMask >> i) & 1u) && st->buf[i].b) {
+                    uint64_t vo = 0ull, vr = 0ull;
+                    int uz = 0;
+                    if (rdna4x_v4_compute_set0_buf_window((uint64_t)st->buf[i].vkOff, (uint64_t)st->buf[i].off,
+                                                          (uint64_t)st->buf[i].len,
+                                                          RDNA4R.lim.minStorageBufferOffsetAlignment,
+                                                          RDNA4R.lim.maxStorageBufferRange,
+                                                          &vo, &vr, &residual, &uz) && uz)
+                        residual = 0u;
+                }
+                out->buf_desc_residual[i] = residual;
             }
             break;
         case RDNA4X_V4_PF_TEX_LEVELS:
-            if (i < 128u) out->tex_levels[i] = (st && st->tex[i]) ? [st->tex[i] rdna4Levels] : 0u;
+            if (i < 128u) out->tex_levels[i] = (st && st->tex[i]) ? (uint32_t)[st->tex[i] mipmapLevelCount] : 0u;
             break;
         case RDNA4X_V4_PF_TEX_LEVEL_BASE:
-            if (i < 128u) out->tex_level_base[i] = 0u;
+            if (i < 128u) out->tex_level_base[i] = (st && st->tex[i]) ? rdna4_v4_texture_level_base(st->tex[i]) : 0u;
             break;
         case RDNA4X_V4_PF_TEX_INT_CHANNELS:
-            if (i < 128u) out->tex_int_channels[i] = 0u;
+            if (i < 128u) {
+                RDNA4Texture *t = (st && st->tex[i]) ? st->tex[i] : nil;
+                const rdna4x_v4_xlib *xl = t ? rdna4x_v4_ensure_xlib(NULL) : NULL;
+                out->tex_int_channels[i] = t ? rdna4x_v4_query_int_channels(xl, (uint32_t)[t pixelFormat]) : 0u;
+            }
             break;
         case RDNA4X_V4_PF_BICUBIC_TEXELS:
-            if (i < 128u) out->tex_bicubic[i] = 0u;
+            if (i < 128u) {
+                RDNA4Texture *t = (st && st->tex[i]) ? st->tex[i] : nil;
+                if (!t) {
+                    out->tex_bicubic[i] = RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
+                } else {
+                    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);
+                    out->tex_bicubic[i] = rdna4x_v4_query_bicubic_texels(xl, (uint32_t)[t pixelFormat], [t swizzleKey]);
+                }
+            }
             break;
         case RDNA4X_V4_PF_CONSTEXPR_SAMPLER:
             if (i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS)
@@ -250,7 +277,7 @@ GARNET_INTERNAL void rdna4_v4_fill_stage_inputs(
             break;
         case RDNA4X_V4_PF_VBUF_STRIDE:
         case RDNA4X_V4_PF_STAGE_IN_STRIDE:
-            if (i < 31u) out->vbuf_stride[i] = 0u;
+            if (i < 31u) out->vbuf_stride[i] = (st && ((st->bufMask >> i) & 1u)) ? st->buf[i].attrStride : 0u;
             break;
         case RDNA4X_V4_PF_INSTANCE_COUNT:
         case RDNA4X_V4_PF_RT_SIDECAR_ADDR:
@@ -284,15 +311,20 @@ GARNET_INTERNAL void rdna4_v4_fill_stage_inputs(
 
 GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
     RDNA4CommandBuffer *cb, id dev, VkCommandBuffer cmd, VkPipelineBindPoint bp,
-    VkPipelineLayout layout, VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan,
+    VkPipelineLayout layout, VkDescriptorSetLayout dsl, BOOL usePushDesc, const rdna4x_v4_bind_plan_t *plan,
     const RDNA4StageState *vSt, const RDNA4StageState *fSt, const RDNA4StageState *cSt)
 {
     if (!plan || plan->nset0 == 0u) return YES;
-    VkDescriptorSet set0 = [cb rdna4AllocSet:dsl];
-    if (!set0) { [cb rdna4Fail:@"v4 failed to allocate Set-0 descriptor set"]; return NO; }
+    const BOOL doPush = usePushDesc && RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet != NULL;
+    VkDescriptorSet set0 = VK_NULL_HANDLE;
+    if (!doPush) {
+        set0 = [cb rdna4AllocSet:dsl];
+        if (!set0) { [cb rdna4Fail:@"v4 failed to allocate Set-0 descriptor set"]; return NO; }
+    }
     NSError *e = nil;
     RDNA4Buffer *zbuf = rdna4_v4_zero_buffer(dev, &e);
     if (!zbuf) { [cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer unavailable"]; return NO; }
+    [cb rdna4RetainEncoded:zbuf];
     VkWriteDescriptorSet writes[RDNA4X_V4_MAX_SET0];
     VkDescriptorBufferInfo bufInfos[RDNA4X_V4_MAX_SET0];
     VkDescriptorImageInfo imgInfos[RDNA4X_V4_MAX_SET0];
@@ -308,9 +340,28 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
             VkDeviceSize voff = [zbuf rdna4VkOffset];
             VkDeviceSize vlen = [zbuf length];
             if (st && b->slot_index < 31u && ((st->bufMask >> b->slot_index) & 1u) && st->buf[b->slot_index].b) {
-                vb = st->buf[b->slot_index].vkBuf;
-                voff = st->buf[b->slot_index].vkOff;
-                vlen = st->buf[b->slot_index].len ? st->buf[b->slot_index].len : VK_WHOLE_SIZE;
+                const RDNA4BufSlot sl = st->buf[b->slot_index];
+                if (sl.dev != dev) {
+                    [cb rdna4Fail:[NSString stringWithFormat:@"v4 Set-0 buffer slot %u belongs to another device", b->slot_index]];
+                    return NO;
+                }
+                uint64_t wo = 0ull, wr = 0ull;
+                uint32_t wres = 0u;
+                int useZero = 0;
+                if (!rdna4x_v4_compute_set0_buf_window((uint64_t)sl.vkOff, (uint64_t)sl.off, (uint64_t)sl.len,
+                                                       RDNA4R.lim.minStorageBufferOffsetAlignment,
+                                                       RDNA4R.lim.maxStorageBufferRange,
+                                                       &wo, &wr, &wres, &useZero)) {
+                    [cb rdna4Fail:[NSString stringWithFormat:@"v4 Set-0 buffer slot %u offset %lu exceeds length %lu",
+                                   b->slot_index, (unsigned long)sl.off, (unsigned long)sl.len]];
+                    return NO;
+                }
+                if (!useZero) {
+                    [cb rdna4RetainEncoded:sl.b];
+                    vb = sl.vkBuf;
+                    voff = (VkDeviceSize)wo;
+                    vlen = (VkDeviceSize)wr;
+                }
             }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vb, .offset = voff, .range = vlen };
             writes[nw] = (VkWriteDescriptorSet){
@@ -334,7 +385,12 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
                     return NO;
                 }
                 GarnetASHandle *ash = [asObj rdna4CurrentHandle];
-                if (ash) h = ash->_vkAS;
+                if (ash) {
+                    h = ash->_vkAS;
+                    [cb rdna4RetainEncoded:ash];
+                }
+                GarnetASPrimData *pd = [asObj rdna4CurrentPrimData];
+                if (pd) [cb rdna4RetainEncoded:pd];
             }
             if (!h) {
                 [cb rdna4Fail:[NSString stringWithFormat:@"v4 Set-0 acceleration structure slot %u unbound", b->slot_index]];
@@ -361,7 +417,8 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
                 [cb rdna4Fail:[NSString stringWithFormat:@"v4 Set-0 input attachment %u unbound", b->slot_index]];
                 return NO;
             }
-            imgInfos[nw] = (VkDescriptorImageInfo){ .imageView = [att vkView], .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+            VkImageView av = [att rdna4AttViewLevel:0u];
+            imgInfos[nw] = (VkDescriptorImageInfo){ .imageView = av ?: [att vkView], .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = set0,
@@ -373,8 +430,12 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
             nw++;
         }
     }
-    if (nw) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);
-    vkCmdBindDescriptorSets(cmd, bp, layout, 0u, 1u, &set0, 0u, NULL);
+    if (doPush) {
+        if (nw) RDNA4R.cmdPushDescSet(cmd, bp, layout, 0u, nw, writes);
+    } else {
+        if (nw) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);
+        vkCmdBindDescriptorSets(cmd, bp, layout, 0u, 1u, &set0, 0u, NULL);
+    }
     return YES;
 }
 
@@ -561,7 +622,7 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
         _iftOwnerToken = rdna4_vft_next_owner_token();
         if (!rdna4_rt_parse_meta(metaDict, &_rtV, err)) return nil;
         if (hasFrag && !rdna4_rt_parse_meta(metaDict, &_rtF, err)) return nil;
-        BOOL hasVftMeta = (_vftV.count > 0 || _vftF.count > 0) ? YES : NO;
+        BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
         BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
         if ((hasVftMeta || hasRenderRT) &&
             !rdna4_vft_validate_render_footnote10(d, NO, hasVftMeta, hasRenderRT, err))
@@ -706,8 +767,10 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
         VkResult r = vkCreatePipelineLayout(RDNA4R.dev, &plc, NULL, &_pl);
         if (r != VK_SUCCESS) { if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(fallback) = %d", (int)r]); return nil; }
     } else {
-        if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl[0], &_pl, _v4ConstexprSamps, _v4ConstexprIdx, err))
+        BOOL usePush0 = NO;
+        if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl[0], &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &usePush0, err))
             return nil;
+        _pushStage[0] = usePush0 ? 1u : 0u;
         _pcs = _v4Plan.push_range_size;
         _pcf = (VkShaderStageFlags)_v4Plan.push_stage_mask;
         if (_v4Plan.nvtx_bindings > 0u || _v4Plan.nvtx_attrs > 0u) {
@@ -1270,7 +1333,7 @@ static void rdna4_gpl_prewarm_v4_one(NSString *fspvPath, unsigned *done, unsigne
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkSampler cSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS] = {0};
     uint32_t cIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS] = {0};
-    if (rdna4_v4_create_set0_and_layout(&plan, &set0Dsl, &pl, cSamps, cIdx, NULL)) {
+    if (rdna4_v4_create_set0_and_layout(&plan, &set0Dsl, &pl, cSamps, cIdx, NULL, NULL)) {
         VkAttachmentDescription ads[8];
         VkAttachmentReference refs[8];
         for (uint32_t a = 0; a < na; a++) {

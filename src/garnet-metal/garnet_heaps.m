@@ -259,6 +259,7 @@ static uint64_t rdna4_heap_completed_serial(void) {
                     BOOL grew = NO;
                     uint64_t needBlk = rdna4hb_alup(mr.size, granularity);
                     uint64_t softCap = (uint64_t)_size <= UINT64_MAX / 4u ? (uint64_t)_size * 4u : (uint64_t)_size;
+                    if (softCap < (64ULL << 20)) softCap = (64ULL << 20);
                     rdna4dc_caps caps = rdna4_device_caps();
                     if (caps.allocation_budget && softCap > caps.allocation_budget) softCap = caps.allocation_budget;
                     if (needBlk != UINT64_MAX && _hb.backing <= softCap && needBlk <= softCap - _hb.backing) {
@@ -296,6 +297,7 @@ static uint64_t rdna4_heap_completed_serial(void) {
             uint64_t allocationSize = blockSize;
             uint32_t memoryType = 0;
             VkMemoryHostPointerPropertiesEXT hostProps = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+            int altMemoryType = -1;
             if (hostImport) {
                 uint64_t hostSpan = 0;
                 ownedHost = rdna4nc_owned_allocate(blockSize, RDNA4R.hostAlign, &hostSpan);
@@ -326,6 +328,12 @@ static uint64_t rdna4_heap_completed_serial(void) {
                 int mt = rdna4_find_mem(mr.memoryTypeBits,
                     hostMapped ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (hostMapped) {
+                    int vramHostMt = rdna4_find_mem(mr.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    if (mt < 0) mt = vramHostMt;
+                    else if (vramHostMt >= 0 && vramHostMt != mt) altMemoryType = vramHostMt;
+                }
                 if (mt < 0) {
                     if (err) *err = rdna4_err(22, hostMapped ? @"no host-visible coherent memory type for the heap block"
                                                              : @"no device-local memory type for the heap block");
@@ -349,6 +357,11 @@ static uint64_t rdna4_heap_completed_serial(void) {
             VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
                 .allocationSize = allocationSize, .memoryTypeIndex = memoryType };
             VkResult vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
+            if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY && altMemoryType >= 0) {
+                memoryType = (uint32_t)altMemoryType;
+                allocation.memoryTypeIndex = memoryType;
+                vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
+            }
             if (vr != VK_SUCCESS) {
                 if (ownedHost) (void)munmap(ownedHost, (size_t)allocationSize);
                 if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"vkAllocateMemory(heap block %llu) = %d",

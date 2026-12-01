@@ -93,6 +93,7 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     _boundSet = VK_NULL_HANDLE;
     _v4CompBindlessLayout = VK_NULL_HANDLE;
     _v4CompSet0Layout = VK_NULL_HANDLE;
+    _boundMultiRegion = NO;
     _boundTgCount = 0;
     _boundPushValid = NO;
     _boundPCValid = NO;
@@ -118,16 +119,31 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     [self rdna4OwnResource:b kind:RDNA4_RESOURCE_BUFFER fragment:NO index:i];
 }
 - (void)setBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
-    if (stride != 0 && stride != (NSUInteger)-1)
-        RDNA4LOG("compute setBuffer:attributeStride:%lu atIndex:%lu ignoring dynamic stride", (unsigned long)stride, (unsigned long)i);
     [self setBuffer:b offset:o atIndex:i];
+    if (i < 31) _st.buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
 }
 - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < 31) { _st.buf[i].off = o; _compStateDirty = YES; } }
+- (void)setBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    if (i < 31) {
+        _st.buf[i].off = o;
+        _st.buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        _compStateDirty = YES;
+    }
+}
 - (void)setBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setBuffer:b[k] offset:o[k] atIndex:r.location + k]; }
+- (void)setBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)strides withRange:(NSRange)r {
+    for (NSUInteger k = 0; k < r.length; k++)
+        [self setBuffer:b[k] offset:o[k] attributeStride:(strides ? strides[k] : NSUIntegerMax) atIndex:r.location + k];
+}
 - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
     if (i >= 31 || !p) { [_cb rdna4Fail:@"compute setBytes: bad index/bytes"]; return; }
     RDNA4Buffer *b = nil; NSUInteger off = 0;
     if ([_cb rdna4Bytes:p length:n buffer:&b offset:&off]) [self setBuffer:b offset:off atIndex:i];
+}
+- (void)setBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    if (i >= 31 || !p) { [_cb rdna4Fail:@"compute setBytes: bad index/bytes"]; return; }
+    RDNA4Buffer *b = nil; NSUInteger off = 0;
+    if ([_cb rdna4Bytes:p length:n buffer:&b offset:&off]) [self setBuffer:b offset:off attributeStride:stride atIndex:i];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {
     if ([_cb rdna4Error]) return;
@@ -356,6 +372,10 @@ RDNA4_ENCODER_SHARED
                         (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth]];
         return;
     }
+    if (!indirect && (grid.width > UINT32_MAX || grid.height > UINT32_MAX || grid.depth > UINT32_MAX)) {
+        [_cb rdna4Fail:@"v4 compute dispatch grid exceeds 32-bit limits"];
+        return;
+    }
     const uint32_t nom[3] = { (uint32_t)tpt.width, (uint32_t)tpt.height, (uint32_t)tpt.depth };
     const uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
     if ([_pso mode] == 0) {
@@ -373,12 +393,58 @@ RDNA4_ENCODER_SHARED
     if (!indirect && (!g[0] || !g[1] || !g[2])) return;
     id dev = [_cb device];
     const BOOL hasIcbOrRt = (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? YES : NO;
-    if ([_cb rdna4CurrentSegmentIsCompute] && (_st.texMaskLo || _st.texMaskHi || _argumentResources.count || hasIcbOrRt)) {
-        [_cb rdna4EnsureGfxSegment];
-        if ([_cb rdna4Error]) return;
-        _compSegSerial = [_cb rdna4SegmentSerial];
-        _pendingSerialBarrier = NO;
-        [self rdna4ResetComputeCache];
+    NSSet *residency = [_cb rdna4HasResidency] ? [_cb rdna4ResidencyDeclaredResources] : nil;
+    if ([_cb rdna4CurrentSegmentIsCompute]) {
+        BOOL needGfx = hasIcbOrRt;
+        BOOL (^texAsyncOk)(RDNA4Texture *) = ^BOOL(RDNA4Texture *t) {
+            if (!t) return YES;
+            const VkImageLayout lay = [t layout];
+            const int inAtt = (lay == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                               lay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ? 1 : 0;
+            return garnet_async_compute_texture_ok([t rdna4IsIOS] ? 1 : 0, [t rdna4IsDS] ? 1 : 0, inAtt) != 0;
+        };
+        for (uint64_t m = _st.texMaskLo; m && !needGfx; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+            if (!texAsyncOk(_st.tex[i])) needGfx = YES;
+        }
+        for (uint64_t m = _st.texMaskHi; m && !needGfx; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+            if (!texAsyncOk(_st.tex[i])) needGfx = YES;
+        }
+        for (id res in _argumentResources) {
+            if (needGfx) break;
+            if ([res isKindOfClass:[RDNA4Texture class]]) {
+                if (!texAsyncOk((RDNA4Texture *)res)) needGfx = YES;
+            } else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                    if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable] && !texAsyncOk((RDNA4Texture *)child)) {
+                        needGfx = YES; break;
+                    }
+                }
+            }
+        }
+        for (id res in residency) {
+            if (needGfx) break;
+            if ([res isKindOfClass:[RDNA4Texture class]]) {
+                if (!texAsyncOk((RDNA4Texture *)res)) needGfx = YES;
+            } else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                    if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable] && !texAsyncOk((RDNA4Texture *)child)) {
+                        needGfx = YES; break;
+                    }
+                }
+            }
+        }
+        if (needGfx) {
+            [_cb rdna4EnsureGfxSegment];
+            if ([_cb rdna4Error]) return;
+            _compSegSerial = [_cb rdna4SegmentSerial];
+            _pendingSerialBarrier = NO;
+            [self rdna4ResetComputeCache];
+            // Re-snapshot bound resources into the new GFX segment so they stay retained until its fence retires.
+            [self rdna4SnapshotResources];
+            if (indirect) [_cb rdna4RetainEncoded:indirect];
+        }
     }
     if (hasIcbOrRt) {
         NSMutableSet *icbRefs = [NSMutableSet set];
@@ -420,28 +486,46 @@ RDNA4_ENCODER_SHARED
     }
     VkCommandBuffer cmd = [_cb vk];
     const BOOL compSeg = [_cb rdna4CurrentSegmentIsCompute];
+    void (^transitionTex)(RDNA4Texture *, BOOL) = ^(RDNA4Texture *t, BOOL writable) {
+        if (!t) return;
+        rdna4_ios_usek(self->_cb, t, YES, writable, RDNA4DF_W_COMPUTE);
+        if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+    };
     for (uint64_t m = _st.texMaskLo; m; ) {
         unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
         RDNA4Texture *t = _st.tex[i];
-        if (!t) continue;
-        rdna4_ios_usek(_cb, t, YES, ([t usage] & MTLTextureUsageShaderWrite) != 0, RDNA4DF_W_COMPUTE);
-        if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
-        else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        if (t) transitionTex(t, [t rdna4IsWritableUsage]);
     }
     for (uint64_t m = _st.texMaskHi; m; ) {
         unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
         RDNA4Texture *t = _st.tex[i];
-        if (!t) continue;
-        rdna4_ios_usek(_cb, t, YES, ([t usage] & MTLTextureUsageShaderWrite) != 0, RDNA4DF_W_COMPUTE);
-        if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
-        else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+        if (t) transitionTex(t, [t rdna4IsWritableUsage]);
     }
     for (id res in _argumentResources) {
         if ([res isKindOfClass:[RDNA4Texture class]]) {
             RDNA4Texture *t = (RDNA4Texture *)res;
-            rdna4_ios_usek(_cb, t, YES, [_argumentWritable containsObject:t], RDNA4DF_W_COMPUTE);
-            if (compSeg) rdna4_tex_to_compute(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
-            else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
+            transitionTex(t, [_argumentWritable containsObject:t] || [t rdna4IsWritableUsage]);
+        } else if ([res isKindOfClass:[RDNA4Heap class]]) {
+            for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable]) {
+                    RDNA4Texture *t = (RDNA4Texture *)child;
+                    transitionTex(t, [t rdna4IsWritableUsage]);
+                }
+            }
+        }
+    }
+    for (id res in residency) {
+        if ([res isKindOfClass:[RDNA4Texture class]]) {
+            RDNA4Texture *t = (RDNA4Texture *)res;
+            transitionTex(t, [t rdna4IsWritableUsage]);
+        } else if ([res isKindOfClass:[RDNA4Heap class]]) {
+            for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable]) {
+                    RDNA4Texture *t = (RDNA4Texture *)child;
+                    transitionTex(t, [t rdna4IsWritableUsage]);
+                }
+            }
         }
     }
     if (![_pso rdna4ValidateTensorMatrixBindings:&_st cb:_cb dev:dev]) return;
@@ -450,21 +534,31 @@ RDNA4_ENCODER_SHARED
     if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return; }
     rdna4x_v4_stage_inputs_t sin;
     rdna4_v4_fill_stage_inputs(sp, &_st, [_pso rdna4V4ConstexprIndices], zeroAddr, &sin);
+    if (_hasStageInRegion) {
+        rdna4x_v4_pack_stage_in_region(sin.stage_in_region,
+            (uint32_t)_stageInRegion.origin.x, (uint32_t)_stageInRegion.origin.y, (uint32_t)_stageInRegion.origin.z,
+            (uint32_t)_stageInRegion.size.width, (uint32_t)_stageInRegion.size.height, (uint32_t)_stageInRegion.size.depth);
+    }
     if (plan->private_arena_slot_bytes > 0u) {
+        if (indirect) {
+            [_cb rdna4Fail:@"v4 indirect compute dispatch with PrivateArena is unsupported"];
+            return;
+        }
         uint64_t totalInv = (uint64_t)nom[0] * (uint64_t)nom[1] * (uint64_t)nom[2];
-        if (!indirect) {
-            const uint64_t gx = exact ? ((uint64_t)g[0] + nom[0] - 1ull) / nom[0] : (uint64_t)g[0];
-            const uint64_t gy = exact ? ((uint64_t)g[1] + nom[1] - 1ull) / nom[1] : (uint64_t)g[1];
-            const uint64_t gz = exact ? ((uint64_t)g[2] + nom[2] - 1ull) / nom[2] : (uint64_t)g[2];
-            totalInv *= gx * gy * gz;
-        } else {
-            totalInv *= 1024ull;
+        const uint64_t gx = exact ? ((uint64_t)g[0] + nom[0] - 1ull) / nom[0] : (uint64_t)g[0];
+        const uint64_t gy = exact ? ((uint64_t)g[1] + nom[1] - 1ull) / nom[1] : (uint64_t)g[1];
+        const uint64_t gz = exact ? ((uint64_t)g[2] + nom[2] - 1ull) / nom[2] : (uint64_t)g[2];
+        uint64_t gxy = 0ull, groups = 0ull;
+        if (__builtin_mul_overflow(gx, gy, &gxy) ||
+            __builtin_mul_overflow(gxy, gz, &groups) ||
+            __builtin_mul_overflow(totalInv, groups, &totalInv)) {
+            [_cb rdna4Fail:@"v4 PrivateArena dispatch size overflow"]; return;
         }
         uint64_t arenaBytes = 0ull;
         if (!rdna4x_v4_private_arena_bytes(plan->private_arena_slot_bytes, totalInv, &arenaBytes) || !arenaBytes) {
             [_cb rdna4Fail:@"v4 PrivateArena size overflow"]; return;
         }
-        RDNA4Buffer *arena = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)arenaBytes options:MTLResourceStorageModePrivate error:&e];
+        RDNA4Buffer *arena = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)arenaBytes options:(MTLResourceStorageModePrivate | RDNA4_OPT_NOZERO) error:&e];
         if (!arena) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 PrivateArena allocation failed"]; return; }
         [_cb rdna4RetainEncoded:arena];
         sin.private_arena_addr = [arena gpuAddress];
@@ -476,7 +570,7 @@ RDNA4_ENCODER_SHARED
     }
     const VkPipelineLayout layout = [_pso layout];
     if (plan->nset0 > 0u && (_compStateDirty || _v4CompSet0Layout != layout)) {
-        if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, [_pso dsl], plan, NULL, NULL, &_st))
+        if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, [_pso dsl], [_pso pushDesc], plan, NULL, NULL, &_st))
             return;
         _v4CompSet0Layout = layout;
     }
@@ -491,23 +585,46 @@ RDNA4_ENCODER_SHARED
         tgLens32[ti] = _tgMemLengths[ti] > UINT32_MAX ? UINT32_MAX : (uint32_t)_tgMemLengths[ti];
 
     uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
+    uint8_t stackArg[4096];
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 push constant block exceeds 256 bytes"]; return; }
 
+    const uint32_t *tgLensPtr = tgLens32;
+    const size_t tgLensBytes = sizeof tgLens32;
+    VkPipeline (^resolveAndBindPipe)(const uint32_t *, BOOL) = ^VkPipeline(const uint32_t *loc, BOOL multiReg) {
+        if (self->_boundPipe != VK_NULL_HANDLE && self->_boundLayout == layout &&
+            self->_boundMultiRegion == multiReg &&
+            self->_boundLocal[0] == loc[0] && self->_boundLocal[1] == loc[1] && self->_boundLocal[2] == loc[2] &&
+            self->_boundTgCount == RDNA4_ICB_MAX_TG_MEM_INDICES &&
+            memcmp(self->_boundTgElems, tgLensPtr, tgLensBytes) == 0) {
+            return self->_boundPipe;
+        }
+        VkPipeline pipe = [self->_pso rdna4V4PipelineForLocal:loc multiRegion:multiReg tgLengths:tgLensPtr tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
+        if (!pipe) return VK_NULL_HANDLE;
+        if (pipe != self->_boundPipe) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        self->_boundPipe = pipe;
+        self->_boundLayout = layout;
+        self->_boundMultiRegion = multiReg;
+        self->_boundLocal[0] = loc[0]; self->_boundLocal[1] = loc[1]; self->_boundLocal[2] = loc[2];
+        memcpy(self->_boundTgElems, tgLensPtr, tgLensBytes);
+        self->_boundTgCount = RDNA4_ICB_MAX_TG_MEM_INDICES;
+        return pipe;
+    };
+
     if (indirect || [_pso mode] == 0) {
-        VkPipeline p = [_pso rdna4V4PipelineForLocal:nom multiRegion:NO tgLengths:tgLens32 tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
-        if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
         const uint32_t z3[3] = { 0u, 0u, 0u };
         rdna4x_v4_pack_dispatch_region(sin.dispatch_region, z3, nom, z3, 0u);
         if (plan->push_range_size > 0u)
             memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
         if (sp->npush > 0u || sp->has_tail_word || sp->argument_table_size > 0u) {
+            const BOOL useStack = argPtr && sp->argument_table_size > 0u && sp->argument_table_size <= sizeof stackArg;
             if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
-                                          argPtr, sp->argument_table_size) != 0) {
+                                          useStack ? stackArg : argPtr, sp->argument_table_size) != 0) {
                 [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
             }
+            if (useStack) memcpy(argPtr, stackArg, sp->argument_table_size);
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+        if (!resolveAndBindPipe(nom, NO)) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
         if (plan->push_range_size > 0u) {
             vkCmdPushConstants(cmd, layout, plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT,
                                plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
@@ -529,8 +646,10 @@ RDNA4_ENCODER_SHARED
             rdna4x_v4_pack_dispatch_region(sin.dispatch_region, z3, one3, traceExtent, 0u);
             if (plan->push_range_size > 0u)
                 memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
+            const BOOL useStack = argPtr && sp->argument_table_size > 0u && sp->argument_table_size <= sizeof stackArg;
             if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
-                                          argPtr, sp->argument_table_size) == 0) {
+                                          useStack ? stackArg : argPtr, sp->argument_table_size) == 0) {
+                if (useStack) memcpy(argPtr, stackArg, sp->argument_table_size);
                 if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
                     [self rdna4ICBComputeBarrier];
                 if ([_pso rdna4V4TraceCommand:cmd cb:_cb dev:dev stageState:&_st pushBuf:pushBuf extent:traceExtent]) {
@@ -543,14 +662,18 @@ RDNA4_ENCODER_SHARED
             }
         }
         uint32_t threads[3];
-        for (int d = 0; d < 3; d++) threads[d] = exact ? g[d] : g[d] * nom[d];
+        for (int d = 0; d < 3; d++) {
+            if (exact) {
+                threads[d] = g[d];
+            } else if (__builtin_mul_overflow(g[d], nom[d], &threads[d])) {
+                [_cb rdna4Fail:@"v4 compute dispatch thread count overflow"]; return;
+            }
+        }
         RDNA4Region reg[8];
         const int nr = rdna4_plan(threads, nom, reg);
         if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
             [self rdna4ICBComputeBarrier];
         for (int i = 0; i < nr; i++) {
-            VkPipeline p = [_pso rdna4V4PipelineForLocal:reg[i].local multiRegion:(nr > 1) tgLengths:tgLens32 tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
-            if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
             uint8_t *regArgPtr = (i == 0) ? argPtr : NULL;
             if (i > 0 && sp->argument_table_size > 0u) {
                 if (![_cb rdna4V4AllocArgTable:(NSUInteger)sp->argument_table_size cpuPtr:&regArgPtr gpuAddr:&sin.arg_table_addr])
@@ -560,11 +683,13 @@ RDNA4_ENCODER_SHARED
             rdna4x_v4_pack_dispatch_region(sin.dispatch_region, reg[i].gbase, nom, threads, 0u);
             if (plan->push_range_size > 0u)
                 memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
+            const BOOL useStack = regArgPtr && sp->argument_table_size > 0u && sp->argument_table_size <= sizeof stackArg;
             if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
-                                          regArgPtr, sp->argument_table_size) != 0) {
+                                          useStack ? stackArg : regArgPtr, sp->argument_table_size) != 0) {
                 [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
             }
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+            if (useStack) memcpy(regArgPtr, stackArg, sp->argument_table_size);
+            if (!resolveAndBindPipe(reg[i].local, (nr > 1))) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
             if (plan->push_range_size > 0u) {
                 vkCmdPushConstants(cmd, layout, plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT,
                                    plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
@@ -572,7 +697,6 @@ RDNA4_ENCODER_SHARED
             vkCmdDispatch(cmd, reg[i].groups[0], reg[i].groups[1], reg[i].groups[2]);
         }
     }
-    _boundPipe = VK_NULL_HANDLE;
     _boundPCValid = NO;
     _compStateDirty = NO;
     _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
@@ -689,6 +813,8 @@ RDNA4_ENCODER_SHARED
             _csbEnd[k] = nil;
         }
         _nCsbEnd = 0u;
+    } else {
+        [_cb rdna4NoteEndBarrier];
     }
     [_cb rdna4ArgumentCheckpoint];
     RDNA4LOGR("RDNA4ComputeEncoder endEncoding");
@@ -864,24 +990,26 @@ RDNA4_DNR(RDNA4BlitEncoder)
             toBuffer:b destinationOffset:doff size:sz.width * [t bytesPerPixel]];
         return;
     }
-    NSRange argumentRange = NSMakeRange(0, 0);
-    NSArray<NSValue *> *argumentRanges = rdna4_blit_texture_buffer_ranges(t, sz, doff, bpr, bpi,
-                                                                           [b length], &argumentRange);
-    if (!argumentRanges) {
-        [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: buffer layout overflows or exceeds the destination"];
-        return;
-    }
-    if (argumentRanges.count) {
-        // Texture contents are opaque to CPU argument scanning. A mapped
-        // destination is refined from its final bytes; an unmapped destination
-        // must conservatively retain the owners it had before this copy.
-        RDNA4ArgumentWriteIntent *intent =
-            rdna4_argument_sampler_intent_ranges(b, argumentRange, argumentRanges, nil, NO);
-        if (!intent) {
-            [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: argument-write intent is invalid"];
+    if (rdna4_argument_sampler_owners(b, NO) != nil) {
+        NSRange argumentRange = NSMakeRange(0, 0);
+        NSArray<NSValue *> *argumentRanges = rdna4_blit_texture_buffer_ranges(t, sz, doff, bpr, bpi,
+                                                                               [b length], &argumentRange);
+        if (!argumentRanges) {
+            [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: buffer layout overflows or exceeds the destination"];
             return;
         }
-        [_cb rdna4ArgumentIntent:intent];
+        if (argumentRanges.count) {
+            // Texture contents are opaque to CPU argument scanning. A mapped
+            // destination is refined from its final bytes; an unmapped destination
+            // must conservatively retain the owners it had before this copy.
+            RDNA4ArgumentWriteIntent *intent =
+                rdna4_argument_sampler_intent_ranges(b, argumentRange, argumentRanges, nil, NO);
+            if (!intent) {
+                [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: argument-write intent is invalid"];
+                return;
+            }
+            [_cb rdna4ArgumentIntent:intent];
+        }
     }
     rdna4_ios_use(_cb, t, YES, NO);
     VkCommandBuffer cmd = [_cb vk];
@@ -925,9 +1053,20 @@ RDNA4_DNR(RDNA4BlitEncoder)
     if (![src isKindOfClass:[RDNA4Texture class]] || ![dst isKindOfClass:[RDNA4Texture class]]) { [_cb rdna4Fail:@"blit copyFromTexture:toTexture: bad classes"]; return; }
     if (rdna4nc_drop_write(dst, RDNA4NC_COPY_TEXTURE, "copyFromTexture:toTexture:", "BlitCommandEncoder")) { [_cb rdna4Fail:@"copyFromTexture:toTexture: destination is read-only"]; return; }
     RDNA4Texture *a = src, *b = dst; [_cb rdna4RetainArgument:a]; [_cb rdna4RetainArgument:b];
-    if ([a rdna4Aspects] != [b rdna4Aspects] || [a rdna4Samples] != [b rdna4Samples]) { [_cb rdna4Fail:@"blit copyFromTexture:toTexture: the textures differ in aspects (colour / depth / stencil) or sample count"]; return; }   // bundle 10
-    if (!rdna4_blit_region_ok(a, so, sz, sl, ss, "blit copyFromTexture:toTexture: (source)") || !rdna4_blit_region_ok(b, dorg, sz, dl, ds, "blit copyFromTexture:toTexture: (destination)")) {
+    if ([a rdna4Aspects] != [b rdna4Aspects] || [a rdna4Samples] != [b rdna4Samples] ||
+        [a bytesPerPixel] != [b bytesPerPixel] || [a isCompressed] != [b isCompressed]) {
+        [_cb rdna4Fail:@"blit copyFromTexture:toTexture: incompatible aspects, sample count, or texel size"];
+        return;
+    }
+    BOOL a3 = [a textureType] == MTLTextureType3D, b3 = [b textureType] == MTLTextureType3D;
+    MTLSize aCheckSz = (!a3 && b3) ? MTLSizeMake(sz.width, sz.height, 1) : sz;
+    MTLSize bCheckSz = (a3 && !b3) ? MTLSizeMake(sz.width, sz.height, 1) : sz;
+    if (!rdna4_blit_region_ok(a, so, aCheckSz, sl, ss, "blit copyFromTexture:toTexture: (source)") ||
+        !rdna4_blit_region_ok(b, dorg, bCheckSz, dl, ds, "blit copyFromTexture:toTexture: (destination)")) {
         [_cb rdna4Fail:@"blit copyFromTexture:toTexture: region outside a texture level"]; return; }
+    if ((!a3 && b3 && (!sz.depth || ss > [a rdna4Layers] || sz.depth > [a rdna4Layers] - ss)) ||
+        (a3 && !b3 && (!sz.depth || ds > [b rdna4Layers] || sz.depth > [b rdna4Layers] - ds))) {
+        [_cb rdna4Fail:@"blit copyFromTexture:toTexture: 2D/3D slice count exceeds target array layers"]; return; }
     if ([a rdna4IsTexel] || [b rdna4IsTexel]) {
         if (a.pixelFormat != b.pixelFormat) { [_cb rdna4Fail:@"texture-buffer copy requires identical pixel formats"]; return; }
         NSUInteger row = sz.width * [a bytesPerPixel];
@@ -956,14 +1095,15 @@ RDNA4_DNR(RDNA4BlitEncoder)
         rdna4_blit_note_overwrite(_cb, b, dorg, sz, dl, ds);
     rdna4_ios_usek(_cb, b, YES, YES, RDNA4DF_W_BLIT);
     VkCommandBuffer cmd = [_cb vk];
-    BOOL a3 = [a textureType] == MTLTextureType3D, b3 = [b textureType] == MTLTextureType3D;
     VkImageLayout sourceLayout = rdna4_use_layout(a, sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageLayout destinationLayout = rdna4_use_layout(b, sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     rdna4_tex_to(cmd, a, sourceLayout);
     rdna4_tex_to(cmd, b, destinationLayout);
-    VkImageCopy ic = { .srcSubresource = { [a rdna4Aspects], sourceMip, sourceSlice, 1 }, .srcOffset = { (int32_t)so.x, (int32_t)so.y, a3 ? (int32_t)so.z : 0 },
-        .dstSubresource = { [b rdna4Aspects], destinationMip, destinationSlice, 1 }, .dstOffset = { (int32_t)dorg.x, (int32_t)dorg.y, b3 ? (int32_t)dorg.z : 0 },
-        .extent = { (uint32_t)sz.width, (uint32_t)sz.height, (a3 || b3) ? (uint32_t)sz.depth : 1 } };
+    const uint32_t srcLayerCount = (!a3 && b3) ? (uint32_t)sz.depth : 1u;
+    const uint32_t dstLayerCount = (a3 && !b3) ? (uint32_t)sz.depth : 1u;
+    VkImageCopy ic = { .srcSubresource = { [a rdna4Aspects], sourceMip, sourceSlice, srcLayerCount }, .srcOffset = { (int32_t)so.x, (int32_t)so.y, a3 ? (int32_t)so.z : 0 },
+        .dstSubresource = { [b rdna4Aspects], destinationMip, destinationSlice, dstLayerCount }, .dstOffset = { (int32_t)dorg.x, (int32_t)dorg.y, b3 ? (int32_t)dorg.z : 0 },
+        .extent = { (uint32_t)sz.width, (uint32_t)sz.height, (a3 || b3) ? (uint32_t)sz.depth : 1u } };
     vkCmdCopyImage(cmd, [a vkImage], sourceLayout, [b vkImage], destinationLayout, 1, &ic);
     rdna4_full_barrier(cmd);
 }
@@ -988,12 +1128,16 @@ RDNA4_DNR(RDNA4BlitEncoder)
         }
     }
     [_cb rdna4RetainArgument:src]; [_cb rdna4RetainArgument:dst];
-    RDNA4ArgumentWriteIntent *copyIntent = rdna4_argument_sampler_copy(a, so, b, doff, size);
-    if (!copyIntent) {
-        [_cb rdna4Fail:@"blit buffer copy argument-write intent is invalid"];
-        return;
+    if (rdna4_argument_sampler_any_tracked() ||
+        rdna4_argument_sampler_owners(a, NO) != nil ||
+        rdna4_argument_sampler_owners(b, NO) != nil) {
+        RDNA4ArgumentWriteIntent *copyIntent = rdna4_argument_sampler_copy(a, so, b, doff, size);
+        if (!copyIntent) {
+            [_cb rdna4Fail:@"blit buffer copy argument-write intent is invalid"];
+            return;
+        }
+        [_cb rdna4ArgumentIntent:copyIntent];
     }
-    [_cb rdna4ArgumentIntent:copyIntent];
     uint64_t ao = 0, bo = 0;
     VkDeviceMemory am = [a rdna4NativeMemory:&ao], bm = [b rdna4NativeMemory:&bo];
     [_cb rdna4NativeRecord:(RDNA4NativeOp){ .src = am, .dst = bm,
@@ -1014,7 +1158,8 @@ RDNA4_DNR(RDNA4BlitEncoder)
     }
     if (!r.length) return;
     [_cb rdna4RetainArgument:buf];
-    [_cb rdna4ArgumentWrite:buf range:r candidates:nil fillOnly:YES];
+    if (rdna4_argument_sampler_owners(buf, NO) != nil)
+        [_cb rdna4ArgumentWrite:buf range:r candidates:nil fillOnly:YES];
     uint32_t w = v * 0x01010101u;
     uint64_t bo = 0; VkDeviceMemory bm = [(RDNA4Buffer *)buf rdna4NativeMemory:&bo];
     [_cb rdna4NativeRecord:(RDNA4NativeOp){ .dst = bm,
@@ -1091,7 +1236,8 @@ RDNA4_DNR(RDNA4BlitEncoder)
     }
     [_cb rdna4RetainEncoded:csb];
     [_cb rdna4RetainEncoded:dst];
-    [_cb rdna4ArgumentWrite:dst range:NSMakeRange(destinationOffset, (NSUInteger)bytes) candidates:nil fillOnly:YES];
+    if (rdna4_argument_sampler_owners(dst, NO) != nil)
+        [_cb rdna4ArgumentWrite:dst range:NSMakeRange(destinationOffset, (NSUInteger)bytes) candidates:nil fillOnly:YES];
     NSError *queueErr = nil;
     if (![_cb rdna4EncodeOrderedHostAction:^BOOL(NSError **actionErr) {
         uint64_t *tmp = (uint64_t *)malloc((size_t)bytes);
@@ -1264,6 +1410,7 @@ RDNA4_ENCODER_SHARED
         _nCsbEnd = 0u;
     } else {
         rdna4_full_barrier([_cb rdna4BlitVK]);
+        [_cb rdna4NoteEndBarrier];
     }
     [_cb rdna4ArgumentCheckpoint];
     RDNA4LOG("RDNA4BlitEncoder endEncoding");

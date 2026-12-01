@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "garnet_gate.h"
@@ -487,17 +488,24 @@ static inline int rdna4x_probe(const char *dir, const char *sha) {
     }
     return plan;
 }
-// Creates <sha>.inflight with O_EXCL (mode 0600) holding the pid.
-// 0 = marker written, 1 = another live process holds it, negative = -errno.
+// Atomically creates <sha>.inflight holding the pid via write-temp + link(2) so concurrent
+// readers never observe a 0-byte marker. 0 = marker written, 1 = another live process holds it, <0 = -errno.
 static inline int rdna4x_marker_create(const char *dir, const char *sha) {
-    char infl[RDNA4X_PATH_MAX];
+    static _Atomic uint64_t seq;
+    char infl[RDNA4X_PATH_MAX], tmp[RDNA4X_PATH_MAX + 64];
     if (!rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) return -EINVAL;
-    const int fd = open(infl, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) return errno == EEXIST ? 1 : -errno;
+    const unsigned long long nseq = (unsigned long long)atomic_fetch_add_explicit(&seq, 1ull, memory_order_relaxed);
+    if (snprintf(tmp, sizeof tmp, "%s.tmp%d.%llu", infl, (int)getpid(), nseq) >= (int)sizeof tmp) return -ENAMETOOLONG;
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -errno;
     char b[32]; const int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
     const ssize_t w = write(fd, b, (size_t)n);
     const int c = close(fd);
-    if (w != n || c != 0) { const int er = errno ? errno : EIO; (void)unlink(infl); return -er; }
+    if (w != n || c != 0) { const int er = errno ? errno : EIO; (void)unlink(tmp); return -er; }
+    const int lr = link(tmp, infl);
+    const int lerr = lr != 0 ? errno : 0;
+    (void)unlink(tmp);
+    if (lr != 0) return lerr == EEXIST ? 1 : -lerr;
     return 0;
 }
 static inline void rdna4x_marker_remove(const char *dir, const char *sha) {

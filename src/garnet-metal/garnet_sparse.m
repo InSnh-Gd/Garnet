@@ -866,6 +866,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
         return nil;
     }
 
+    _hasStorageUsage = plan.wantSt;
     VkComponentMapping cm = rdna4_view_map(_fmt, _swz);
     _viewSwz = !rdna4_is_identity_map(&cm);
     VkImageViewCreateInfo vc = {
@@ -901,6 +902,8 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
 }
 
 - (void)dealloc {
+    if (_v4HeapIdx || atomic_load_explicit(&_v4LevelBase, memory_order_relaxed))
+        rdna4_v4_texture_release(self);
     // Destroy image views & sparse VkImage FIRST so RADV tears down the PRT VA range
     // before physical 64 KiB slots are returned to _spPool for reuse.
     if (RDNA4R.ok && RDNA4R.dev) {

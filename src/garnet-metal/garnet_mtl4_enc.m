@@ -134,14 +134,18 @@ static uint64_t rdna4_mtl4_bind(id encoder, id device, RDNA4MTL4ArgumentTable * 
     for (uint32_t index = 0; index < MAX(bound->textures, arguments.textures); ++index) {
         rdna4mtl4_binding binding = {0};
         rdna4mtl4_argument_read(&arguments, RDNA4MTL4_TEXTURE, index, &binding);
-        id texture = rdna4_argument_resource_for_token(binding.value, YES, device);
+        id texture = binding.value
+            ? (rdna4_v4_lookup_texture(binding.value, device) ?: rdna4_argument_resource_for_token(binding.value, YES, device))
+            : nil;
         if (binding.value && !texture) [NSException raise:NSInvalidArgumentException format:@"Unknown Metal 4 texture resource"];
         ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(encoder, setTexture, texture, index);
     }
     for (uint32_t index = 0; index < MAX(bound->samplers, arguments.samplers); ++index) {
         rdna4mtl4_binding binding = {0};
         rdna4mtl4_argument_read(&arguments, RDNA4MTL4_SAMPLER, index, &binding);
-        id sampler = rdna4_argument_resource_for_token(binding.value, NO, device);
+        id sampler = binding.value
+            ? (rdna4_v4_lookup_sampler(binding.value, device) ?: rdna4_argument_resource_for_token(binding.value, NO, device))
+            : nil;
         if (binding.value && !sampler) [NSException raise:NSInvalidArgumentException format:@"Unknown Metal 4 sampler resource"];
         ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(encoder, setSampler, sampler, index);
     }
@@ -225,7 +229,8 @@ API_AVAILABLE(macos(26.0))
         for (uint32_t index = 0; index < texArgs.textures; ++index) {
             rdna4mtl4_binding binding = {0};
             if (!rdna4mtl4_argument_read(&texArgs, RDNA4MTL4_TEXTURE, index, &binding) || !binding.value) continue;
-            id resource = rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
+            id resource = rdna4_v4_lookup_texture(binding.value, _recording.device)
+                ?: rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
             if (![resource isKindOfClass:RDNA4Texture.class]) continue;
             RDNA4Texture *t = (RDNA4Texture *)resource;
             const int isIos = ([t rdna4IsIOS] || [t rdna4IsDisp]) ? 1 : 0;
@@ -245,26 +250,15 @@ API_AVAILABLE(macos(26.0))
         [self rdna4SwitchToGfxIfCompute];
         return;
     }
-    // Pre-transition compatible textures on compute queue so legacy RDNA4ComputeEncoder skips graphics stage barriers.
+    // Pre-transition compatible textures on compute queue directly from bound argument table slots.
     if (checkTex && pso) {
-        const RDNA4PB *pb = [pso pb];
-        const uint32_t npb = [pso npb];
-        for (uint32_t i = 0; i < npb; ++i) {
-            const BOOL isSampled = (pb[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                pb[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) && pb[i].binding >= 32 && pb[i].binding < 160;
-            const BOOL isStorage = (pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) && pb[i].binding >= 480 && pb[i].binding < 608;
-            if (!isSampled && !isStorage) continue;
-            const uint32_t base = isSampled ? (pb[i].binding - 32u) : (pb[i].binding - 480u);
-            const VkImageLayout targetLayout = (isStorage || pb[i].gpuArguments)
-                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            for (uint32_t k = 0; k < pb[i].count; ++k) {
-                rdna4mtl4_binding binding = {0};
-                if (!rdna4mtl4_argument_read(&texArgs, RDNA4MTL4_TEXTURE, base + k, &binding) || !binding.value) continue;
-                id resource = rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
-                if ([resource isKindOfClass:RDNA4Texture.class])
-                    rdna4_tex_to_compute([_recording vk], (RDNA4Texture *)resource, targetLayout);
-            }
+        for (uint32_t index = 0; index < texArgs.textures; ++index) {
+            rdna4mtl4_binding binding = {0};
+            if (!rdna4mtl4_argument_read(&texArgs, RDNA4MTL4_TEXTURE, index, &binding) || !binding.value) continue;
+            id resource = rdna4_v4_lookup_texture(binding.value, _recording.device)
+                ?: rdna4_argument_resource_for_token(binding.value, YES, _recording.device);
+            if ([resource isKindOfClass:RDNA4Texture.class])
+                rdna4_tex_to_compute([_recording vk], (RDNA4Texture *)resource, VK_IMAGE_LAYOUT_GENERAL);
         }
     }
 }

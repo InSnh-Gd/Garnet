@@ -564,6 +564,11 @@ RDNA4_DNR(RDNA4RenderEncoder)
     unsigned sw = (unsigned)MAX((NSUInteger)1, src.width >> _sc->slvl[i]), sh = (unsigned)MAX((NSUInteger)1, src.height >> _sc->slvl[i]), dw = (unsigned)MAX((NSUInteger)1, dst.width >> _sc->rlvl[i]), dh = (unsigned)MAX((NSUInteger)1, dst.height >> _sc->rlvl[i]);
     const char *why = NULL;
     if (!rdna4sa_target_ok(sw, sh, (unsigned)[src vkFormat], [src rdna4Aspects], dw, dh, (unsigned)[dst vkFormat], (unsigned)[dst rdna4Samples], &why)) { RDNA4LOG_WARN("render pass: attachment %u: %s; refused", i, why); return NO; }
+    if ([[src rdna4ImageRoot] vkFormat] != [[dst rdna4ImageRoot] vkFormat]) {
+        RDNA4LOG_WARN("render pass: attachment %u: resolve root VkFormat (%d vs %d) differs; refused",
+                      i, (int)[[src rdna4ImageRoot] vkFormat], (int)[[dst rdna4ImageRoot] vkFormat]);
+        return NO;
+    }
     return YES;
 }
 - (void)rdna4RunDSResolveInto:(RDNA4Texture *)dst level:(uint32_t)dlvl slice:(uint32_t)dslice
@@ -642,8 +647,11 @@ RDNA4_DNR(RDNA4RenderEncoder)
         [_cb rdna4RetainEncoded:dst];
         rdna4_ios_usek(_cb, dst, NO, YES, RDNA4DF_W_BLIT);
         rdna4_tex_to(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); rdna4_tex_to(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageResolve rg = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, _sc->slvl[i], _sc->sslice[i], _layers }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, _sc->rlvl[i], _sc->rslice[i], _layers },
-            .extent = { (uint32_t)MAX((NSUInteger)1, src.width >> _sc->slvl[i]), (uint32_t)MAX((NSUInteger)1, src.height >> _sc->slvl[i]), 1 } };
+        VkImageResolve rg = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, [src rdna4MipLevel:_sc->slvl[i]], [src rdna4Slice:_sc->sslice[i]], _layers },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, [dst rdna4MipLevel:_sc->rlvl[i]], [dst rdna4Slice:_sc->rslice[i]], _layers },
+            .extent = { (uint32_t)MAX((NSUInteger)1, src.width >> _sc->slvl[i]), (uint32_t)MAX((NSUInteger)1, src.height >> _sc->slvl[i]), 1 }
+        };
         vkCmdResolveImage(cmd, [src vkImage], rdna4_use_layout(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
             [dst vkImage], rdna4_use_layout(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &rg);
         didResolve = YES;
@@ -1026,10 +1034,32 @@ RDNA4_ENCODER_SHARED
     [self rdna4SetSampler:s lodMinClamp:0 lodMaxClamp:0 override:NO index:i frag:f];
 }
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self rdna4SetBuffer:b offset:o index:i frag:NO]; }
+- (void)setVertexBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    [self rdna4SetBuffer:b offset:o index:i frag:NO];
+    if (i < 31) [self rdna4Stage:NO]->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+}
 - (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self rdna4SetBuffer:b offset:o index:i frag:YES]; }
 - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < 31) { [self rdna4Stage:NO]->buf[i].off = o; _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB; _vbDirtyMask |= (1u << i); _cleanFastOk = NO; } }
+- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    if (i < 31) {
+        RDNA4StageState *st = [self rdna4Stage:NO];
+        st->buf[i].off = o;
+        st->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB;
+        _vbDirtyMask |= (1u << i);
+        _cleanFastOk = NO;
+    }
+}
 - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < 31) { [self rdna4Stage:YES]->buf[i].off = o; _drawDirty |= GARNET_DRAW_DIRTY_FSTAGE; _cleanFastOk = NO; } }
 - (void)setVertexBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self rdna4SetBuffer:b[k] offset:o[k] index:r.location + k frag:NO]; }
+- (void)setVertexBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)strides withRange:(NSRange)r {
+    for (NSUInteger k = 0; k < r.length; k++)
+        [self setVertexBuffer:b[k] offset:o[k] attributeStride:(strides ? strides[k] : NSUIntegerMax) atIndex:r.location + k];
+}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    [self rdna4SetBytes:p length:n index:i frag:NO];
+    if (i < 31) [self rdna4Stage:NO]->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+}
 - (void)setFragmentBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self rdna4SetBuffer:b[k] offset:o[k] index:r.location + k frag:YES]; }
 - (void)rdna4SetVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i frag:(BOOL)f {
     if ([_cb rdna4Error]) return;
@@ -1210,7 +1240,7 @@ RDNA4_ENCODER_SHARED
         (!_dcOn || _v4Set0Layout != _psoFast.layout ||
          (_drawDirty & (GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_FSTAGE | GARNET_DRAW_DIRTY_PASS)))) {
         if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                _psoFast.layout, _psoFast.dsl[0], plan,
+                                _psoFast.layout, _psoFast.dsl[0], _psoFast.pushStage[0] != 0, plan,
                                 &sc->sv, fsp ? &sc->sf : NULL, NULL))
             return NO;
         _v4Set0Layout = _psoFast.layout;
@@ -1230,7 +1260,7 @@ RDNA4_ENCODER_SHARED
                 return NO;
             }
             const uint32_t bit = 1u << vb->buffer_index;
-            if (_dcOn && !(_drawDirty & GARNET_DRAW_DIRTY_PIPE) && !(_vbDirtyMask & bit)) continue;
+            if (_dcOn && !(_drawDirty & (GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_PASS)) && !(_vbDirtyMask & bit)) continue;
             const RDNA4BufSlot sl = sc->sv.buf[vb->buffer_index];
             uint64_t vo = 0ull, viewSize = 0ull;
             if (sl.dev != dev || !rdna4_buffer_view(sl.len, sl.off, sl.vkOff, 1, UINT32_MAX, &vo, &viewSize)) {
@@ -1243,6 +1273,7 @@ RDNA4_ENCODER_SHARED
         _vbDirtyMask &= ~boundMask;
     }
     uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
+    uint8_t stackArg[4096];
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 render push constant block exceeds 256 bytes"]; return NO; }
     if (plan->push_range_size > 0u)
@@ -1263,10 +1294,12 @@ RDNA4_ENCODER_SHARED
                                     cpuPtr:&vArgPtr gpuAddr:&sc->v4In.arg_table_addr])
                 return NO;
         }
+        const BOOL useStack = vArgPtr && vsp->argument_table_size > 0u && vsp->argument_table_size <= sizeof stackArg;
         if (rdna4x_v4_pack_stage_push(vsp, &sc->v4In, pushBuf, sizeof pushBuf,
-                                      vArgPtr, vsp->argument_table_size) != 0) {
+                                      useStack ? stackArg : vArgPtr, vsp->argument_table_size) != 0) {
             [_cb rdna4Fail:@"v4 vertex push constant packing failed"]; return NO;
         }
+        if (useStack) memcpy(vArgPtr, stackArg, vsp->argument_table_size);
     }
     if (fsp && (fsp->npush > 0u || fsp->has_tail_word || fsp->argument_table_size > 0u)) {
         rdna4_v4_fill_stage_inputs(fsp, &sc->sf, cidx, zeroAddr, &sc->v4In);
@@ -1282,10 +1315,12 @@ RDNA4_ENCODER_SHARED
                                     cpuPtr:&fArgPtr gpuAddr:&sc->v4In.arg_table_addr])
                 return NO;
         }
+        const BOOL useStack = fArgPtr && fsp->argument_table_size > 0u && fsp->argument_table_size <= sizeof stackArg;
         if (rdna4x_v4_pack_stage_push(fsp, &sc->v4In, pushBuf, sizeof pushBuf,
-                                      fArgPtr, fsp->argument_table_size) != 0) {
+                                      useStack ? stackArg : fArgPtr, fsp->argument_table_size) != 0) {
             [_cb rdna4Fail:@"v4 fragment push constant packing failed"]; return NO;
         }
+        if (useStack) memcpy(fArgPtr, stackArg, fsp->argument_table_size);
     }
     if (plan->push_range_size > 0u) {
         vkCmdPushConstants(cmd, _psoFast.layout,
@@ -1389,37 +1424,55 @@ RDNA4_ENCODER_SHARED
     if (!vkp) { [_cb rdna4Fail:@"cannot build a pipeline variant for this draw"]; return NO; }
     const BOOL fallback = _psoFast.isFallback != 0;
     if (!fallback) {
-        if (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_PASS))) {
+        if (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_VTEX, GARNET_DRAW_DIRTY_VSTAGE, 0)) {
             uint64_t m = sc->sv.texMaskLo;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
                 if (sc->sv.tex[i])
-                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sv.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:[sc->sv.tex[i] rdna4IsWritableUsage]];
             }
             m = sc->sv.texMaskHi;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
                 if (sc->sv.tex[i])
-                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sv.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+                    [self rdna4NeedTex:sc->sv.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:[sc->sv.tex[i] rdna4IsWritableUsage]];
             }
         }
-        if (hasFrag && (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_FTEX | GARNET_DRAW_DIRTY_PASS)))) {
+        if (hasFrag && (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_FTEX, GARNET_DRAW_DIRTY_FSTAGE, 0))) {
             uint64_t m = sc->sf.texMaskLo;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
                 if (sc->sf.tex[i])
-                    [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sf.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+                    [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:[sc->sf.tex[i] rdna4IsWritableUsage]];
             }
             m = sc->sf.texMaskHi;
             while (m) {
                 unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
                 if (sc->sf.tex[i])
-                    [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:([sc->sf.tex[i] usage] & MTLTextureUsageShaderWrite) != 0];
+                    [self rdna4NeedTex:sc->sf.tex[i] layout:VK_IMAGE_LAYOUT_GENERAL writable:[sc->sf.tex[i] rdna4IsWritableUsage]];
             }
         }
         for (id res in _argumentResources) {
             if ([res isKindOfClass:[RDNA4Texture class]])
-                [self rdna4NeedTex:(RDNA4Texture *)res layout:VK_IMAGE_LAYOUT_GENERAL writable:[_argumentWritable containsObject:res]];
+                [self rdna4NeedTex:(RDNA4Texture *)res layout:VK_IMAGE_LAYOUT_GENERAL writable:[_argumentWritable containsObject:res] || [(RDNA4Texture *)res rdna4IsWritableUsage]];
+            else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                    if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable])
+                        [self rdna4NeedTex:(RDNA4Texture *)child layout:VK_IMAGE_LAYOUT_GENERAL writable:[(RDNA4Texture *)child rdna4IsWritableUsage]];
+                }
+            }
+        }
+        if ([_cb rdna4HasResidency]) {
+            for (id res in [_cb rdna4ResidencyDeclaredResources]) {
+                if ([res isKindOfClass:[RDNA4Texture class]])
+                    [self rdna4NeedTex:(RDNA4Texture *)res layout:VK_IMAGE_LAYOUT_GENERAL writable:[(RDNA4Texture *)res rdna4IsWritableUsage]];
+                else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                    for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                        if ([child isKindOfClass:[RDNA4Texture class]] && ![child isAliasable])
+                            [self rdna4NeedTex:(RDNA4Texture *)child layout:VK_IMAGE_LAYOUT_GENERAL writable:[(RDNA4Texture *)child rdna4IsWritableUsage]];
+                    }
+                }
+            }
         }
         if (rdna4_rt_any_arg_owners()) {
             for (uint32_t i = 0; i < 31u; i++) {

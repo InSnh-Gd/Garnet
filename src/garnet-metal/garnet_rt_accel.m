@@ -435,6 +435,28 @@ static BOOL rdna4_rt_staging_pool_push(const RDNA4RTStagingSlot *slot) {
     return YES;
 }
 
+GARNET_INTERNAL unsigned rdna4_rt_staging_pool_drain(void) {
+    if (!RDNA4R.ok || !RDNA4R.dev) return 0u;
+    RDNA4RTStagingSlot drained[RDNA4RT_STAGING_POOL_MAX_SLABS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_rtStagingPool.mu);
+    if (g_rtStagingPool.dev == RDNA4R.dev && g_rtStagingPool.count > 0u) {
+        n = g_rtStagingPool.count;
+        memcpy(drained, g_rtStagingPool.slots, n * sizeof(drained[0]));
+        g_rtStagingPool.count = 0u;
+        g_rtStagingPool.totalBytes = 0u;
+    }
+    pthread_mutex_unlock(&g_rtStagingPool.mu);
+    for (uint32_t i = 0; i < n; i++) {
+        if (drained[i].buf) vkDestroyBuffer(RDNA4R.dev, drained[i].buf, NULL);
+        if (drained[i].mem) {
+            vkFreeMemory(RDNA4R.dev, drained[i].mem, NULL);
+            atomic_fetch_sub(&rdna4_alloc_total, drained[i].allocSize);
+        }
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Retirement-owned Vulkan helpers: retained on RDNA4CommandBuffer segments until GPU fence completion.
 // ---------------------------------------------------------------------------------------------------------------
@@ -482,9 +504,11 @@ static BOOL rdna4_rt_staging_pool_push(const RDNA4RTStagingSlot *slot) {
     }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(RDNA4R.dev, _buf, &mr);
-    int mt = rdna4_find_mem(mr.memoryTypeBits,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mt < 0) {
+    int hostMt = rdna4_find_mem(mr.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    int vramHostMt = rdna4_find_mem(mr.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (hostMt < 0 && vramHostMt < 0) {
         if (err) *err = rdna4_err(140, @"rt staging: no host-visible coherent memory type");
         return nil;
     }
@@ -496,9 +520,15 @@ static BOOL rdna4_rt_staging_pool_push(const RDNA4RTStagingSlot *slot) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &afi,
         .allocationSize = mr.size,
-        .memoryTypeIndex = (uint32_t)mt
+        .memoryTypeIndex = (uint32_t)(hostMt >= 0 ? hostMt : vramHostMt)
     };
     r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &_mem);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && rdna4_rt_staging_pool_drain() > 0u)
+        r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &_mem);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && vramHostMt >= 0 && vramHostMt != (int)mai.memoryTypeIndex) {
+        mai.memoryTypeIndex = (uint32_t)vramHostMt;
+        r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &_mem);
+    }
     if (r != VK_SUCCESS || !_mem) {
         if (err) *err = rdna4_err(140, [NSString stringWithFormat:@"rt staging vkAllocateMemory = %d", r]);
         return nil;
@@ -686,9 +716,11 @@ static BOOL rdna4_rt_prim_table_ensure_locked(NSError **err) {
     }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(RDNA4R.dev, buf, &mr);
-    int mt = rdna4_find_mem(mr.memoryTypeBits,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mt < 0) {
+    int hostMt = rdna4_find_mem(mr.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    int vramHostMt = rdna4_find_mem(mr.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (hostMt < 0 && vramHostMt < 0) {
         vkDestroyBuffer(RDNA4R.dev, buf, NULL);
         if (err) *err = rdna4_err(146, @"rt prim table: no host-visible coherent memory type");
         return NO;
@@ -701,10 +733,16 @@ static BOOL rdna4_rt_prim_table_ensure_locked(NSError **err) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &afi,
         .allocationSize = mr.size,
-        .memoryTypeIndex = (uint32_t)mt
+        .memoryTypeIndex = (uint32_t)(hostMt >= 0 ? hostMt : vramHostMt)
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &mem);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && rdna4_rt_staging_pool_drain() > 0u)
+        r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &mem);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && vramHostMt >= 0 && vramHostMt != (int)mai.memoryTypeIndex) {
+        mai.memoryTypeIndex = (uint32_t)vramHostMt;
+        r = vkAllocateMemory(RDNA4R.dev, &mai, NULL, &mem);
+    }
     if (r != VK_SUCCESS || !mem) {
         vkDestroyBuffer(RDNA4R.dev, buf, NULL);
         if (err) *err = rdna4_err(146, [NSString stringWithFormat:@"rt prim table vkAllocateMemory = %d", r]);

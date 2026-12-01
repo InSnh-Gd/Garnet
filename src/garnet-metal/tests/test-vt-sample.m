@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../garnet-vt/garnet_vt_session.c"
+#include "../../garnet-vt/garnet_vt_import.c"
+#undef DeviceProc
+#include "../../garnet-vt/garnet_vt_images.c"
 #include "../../garnet-vt/garnet_vt_av1.c"
 #include "../../garnet-vt/garnet_vt_av1_decode.c"
 #include "../../garnet-vt/garnet_vt_h264.c"

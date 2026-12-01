@@ -12,6 +12,7 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_luma_workgroup.h"
 #include "garnet_indirect_compute.h"
+#include "garnet_tensor_pure.h"
 #include "garnet_tensor_matrix_pure.h"
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -312,7 +313,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"v4 compute '%@': bind_plan lacks kernel stage", fname]);
         return nil;
     }
-    if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, err))
+    if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &_pushDesc, err))
         return nil;
     _sm = rdna4_spv_module(spv.bytes, spv.length, "kernel-v4", err);
     if (!_sm) return nil;
@@ -375,8 +376,11 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
         };
     }
+    _tracePushDesc = rdna4x_v4_can_use_push_desc(
+        (RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet) ? 1 : 0, RDNA4R.maxPushDesc, &_v4Plan) ? YES : NO;
     VkDescriptorSetLayoutCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = _tracePushDesc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
         .bindingCount = _v4Plan.nset0,
         .pBindings = _v4Plan.nset0 ? bindings : NULL,
     };
@@ -452,7 +456,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent {
     if (!_isV4 || !_tracePipeline || !_traceLayout || !RDNA4R.cmdTraceRays || !extent) return NO;
     if (_v4Plan.nset0 > 0u) {
-        if (!rdna4_v4_bind_set0(cb, dev, cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, _traceDsl, &_v4Plan, NULL, NULL, st))
+        if (!rdna4_v4_bind_set0(cb, dev, cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, _traceDsl, _tracePushDesc, &_v4Plan, NULL, NULL, st))
             return NO;
     }
     if (_v4Plan.uses_bindless_heap) {

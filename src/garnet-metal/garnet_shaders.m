@@ -829,6 +829,20 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     if (!rdna4_radv_open(err)) return NO;
     SEL sel = NSSelectorFromString(@"bitcodeData");
     id vfn = d.vertexFunction, ffn = d.fragmentFunction;
+    NSError *vLkErr = rdna4_lk_error(vfn);
+    NSError *fLkErr = ffn ? rdna4_lk_error(ffn) : nil;
+    if (vLkErr || fLkErr) {
+        if (err) *err = vLkErr ?: fLkErr;
+        return NO;
+    }
+    RDNA4LinkCtx *vlk = rdna4_lk_for(vfn);
+    RDNA4LinkCtx *flk = ffn ? rdna4_lk_for(ffn) : nil;
+    const BOOL hasRenderLinks = (vlk && (vlk->deps.count || vlk->dynlibs.count || vlk->intersectionFns.count)) ||
+                                (flk && (flk->deps.count || flk->dynlibs.count || flk->intersectionFns.count));
+    if (hasRenderLinks) {
+        if (err) *err = rdna4_err(42, @"render pipeline linked/binary functions are not yet supported by ABI v4 render pair translation");
+        return NO;
+    }
     NSData *vbc = [vfn respondsToSelector:sel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, sel) : nil;
     NSData *fbc = (ffn && [ffn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, sel) : nil;
     if (!vbc.length) {

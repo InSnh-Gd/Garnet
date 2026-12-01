@@ -602,5 +602,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_rt_record_prim_data_clone(
     GarnetAccelerationStructure *srcAS,
     GarnetAccelerationStructure *dstAS, uint64_t dstAsBda,
     NSError **err);
+GARNET_INTERNAL_EXTERN unsigned rdna4_rt_staging_pool_drain(void);
 
 #endif /* GARNET_RT_INTERNAL_H */

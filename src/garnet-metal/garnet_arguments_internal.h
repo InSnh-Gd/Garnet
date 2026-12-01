@@ -220,6 +220,7 @@ GARNET_INTERNAL_EXTERN RDNA4ArgumentWriteIntent *rdna4_argument_sampler_intent(i
 GARNET_INTERNAL_EXTERN void rdna4_argument_sampler_add_candidates(id token, NSSet *candidates);
 GARNET_INTERNAL_EXTERN RDNA4ArgumentWriteIntent *rdna4_argument_sampler_copy(id source, NSUInteger sourceOffset,
         id destination, NSUInteger offset, NSUInteger size);
+GARNET_INTERNAL_EXTERN BOOL rdna4_argument_sampler_any_tracked(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_argument_next_submission_epoch(void);
 GARNET_INTERNAL_EXTERN void rdna4_argument_sampler_submit(id token, uint64_t submissionEpoch);
 GARNET_INTERNAL_EXTERN void rdna4_argument_sampler_abandon(id token);

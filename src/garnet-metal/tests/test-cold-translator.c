@@ -1,4 +1,4 @@
-// Test-only translation delay/refusal around the real translator ABI.
+// Test-only translation delay/refusal wrapper around the real ABI v4 translator.
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdint.h>
@@ -7,7 +7,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-#include "garnet_query_caps.h"
+#include "garnet_xlate_v4.h"
 
 static void *realLibrary;
 static _Atomic unsigned calls;
@@ -25,7 +25,6 @@ unsigned rdna4_cold_call_count(void) { return atomic_load(&calls); }
 static int beforeTranslation(char *error, size_t length) {
     unsigned call = atomic_fetch_add(&calls, 1);
     if (slow && call == 0) {
-        // The caller selects a delay below or above the current 3-second budget.
         struct timespec left = {slow, 0};
         while (nanosleep(&left, &left) && errno == EINTR) { }
     }
@@ -40,83 +39,105 @@ uint32_t garnetx_abi_version(void) {
     return version();
 }
 
-static int refuseTranslation(uint8_t **spv, size_t *spvLength, uint8_t **meta,
-                             size_t *metaLength, char *error, size_t errorLength) {
-    if (!beforeTranslation(error, errorLength)) return 0;
-    if (spv) *spv = NULL;
-    if (spvLength) *spvLength = 0;
-    if (meta) *meta = NULL;
-    if (metaLength) *metaLength = 0;
-    return 1;
-}
-
-int garnetx_translate(const uint8_t *text, size_t textLength, const uint32_t *local,
-                   uint8_t **spv, size_t *spvLength, uint8_t **meta, size_t *metaLength,
-                   char *error, size_t errorLength) {
-    if (refuseTranslation(spv, spvLength, meta, metaLength, error, errorLength)) return 1;
-    int (*translate)(const uint8_t *, size_t, const uint32_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
-    *(void **)&translate = dlsym(realLibrary, "garnetx_translate");
-    if (!translate) abort();
-    return translate(text, textLength, local, spv, spvLength, meta, metaLength, error, errorLength);
-}
-
-int garnetx_translate_linked(const uint8_t *text, size_t textLength, const uint32_t *local,
-                          const void *deps, size_t count, uint8_t **spv, size_t *spvLength,
-                          uint8_t **meta, size_t *metaLength, char *error, size_t errorLength) {
-    if (refuseTranslation(spv, spvLength, meta, metaLength, error, errorLength)) return 1;
-    int (*translate)(const uint8_t *, size_t, const uint32_t *, const void *, size_t, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
-    *(void **)&translate = dlsym(realLibrary, "garnetx_translate_linked");
-    if (!translate) abort();
-    return translate(text, textLength, local, deps, count, spv, spvLength, meta, metaLength, error, errorLength);
-}
-
-void garnetx_free(uint8_t *bytes, size_t length) {
+void garnetx_v4_free(uint8_t *bytes, size_t length) {
     void (*release)(uint8_t *, size_t);
-    *(void **)&release = dlsym(realLibrary, "garnetx_free");
+    *(void **)&release = dlsym(realLibrary, "garnetx_v4_free");
     if (!release) abort();
     release(bytes, length);
 }
 
-int garnetx_lower_argument_resources(const uint8_t *spv, size_t spvLength, const uint8_t *meta, size_t metaLength,
-    uint8_t **code, size_t *codeLength, uint8_t **json, size_t *jsonLength, char *error, size_t errorLength) {
-    int (*lower)(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
-    *(void **)&lower = dlsym(realLibrary, "garnetx_lower_argument_resources");
-    if (!lower) { snprintf(error, errorLength, "real translator lacks argument lowering"); return 1; }
-    return lower(spv, spvLength, meta, metaLength, code, codeLength, json, jsonLength, error, errorLength);
+int garnetx_v4_profile_fingerprint(
+    const rdna4x_v4_device_profile_t *profile, uint8_t outHash[32],
+    char *error, size_t errorLength)
+{
+    int (*fn)(const rdna4x_v4_device_profile_t *, uint8_t *, char *, size_t);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_profile_fingerprint");
+    if (!fn) abort();
+    return fn(profile, outHash, error, errorLength);
 }
 
-int garnetx_translate_with_capabilities(const uint8_t *text, size_t textLength, const uint32_t *local,
-    uint8_t **spv, size_t *spvLength, uint8_t **meta, size_t *metaLength,
-    char *error, size_t errorLength, const rdna4x_backend_capabilities *capabilities) {
-    if (refuseTranslation(spv, spvLength, meta, metaLength, error, errorLength)) return 1;
-    int (*translate)(const uint8_t *, size_t, const uint32_t *, uint8_t **, size_t *, uint8_t **,
-        size_t *, char *, size_t, const rdna4x_backend_capabilities *);
-    *(void **)&translate = dlsym(realLibrary, "garnetx_translate_with_capabilities");
-    if (!translate) abort();
-    return translate(text, textLength, local, spv, spvLength, meta, metaLength,
-        error, errorLength, capabilities);
+int garnetx_v4_translate_stage(
+    const uint8_t *air, size_t airLen,
+    const uint8_t *entryName, size_t entryNameLen,
+    const rdna4x_v4_linked_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *profile,
+    const rdna4x_v4_compile_options_t *opts,
+    uint8_t **spv, size_t *spvLength,
+    uint8_t **meta, size_t *metaLength,
+    char *error, size_t errorLength)
+{
+    if (beforeTranslation(error, errorLength)) {
+        if (spv) *spv = NULL;
+        if (spvLength) *spvLength = 0;
+        if (meta) *meta = NULL;
+        if (metaLength) *metaLength = 0;
+        return 1;
+    }
+    int (*fn)(const uint8_t *, size_t, const uint8_t *, size_t,
+              const rdna4x_v4_linked_t *, size_t,
+              const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *,
+              uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_translate_stage");
+    if (!fn) abort();
+    return fn(air, airLen, entryName, entryNameLen, linked, nlinked, profile, opts,
+              spv, spvLength, meta, metaLength, error, errorLength);
 }
 
-int garnetx_translate_linked_with_capabilities(const uint8_t *text, size_t textLength, const uint32_t *local,
-    const void *deps, size_t count, uint8_t **spv, size_t *spvLength, uint8_t **meta, size_t *metaLength,
-    char *error, size_t errorLength, const rdna4x_backend_capabilities *capabilities) {
-    if (refuseTranslation(spv, spvLength, meta, metaLength, error, errorLength)) return 1;
-    int (*translate)(const uint8_t *, size_t, const uint32_t *, const void *, size_t, uint8_t **,
-        size_t *, uint8_t **, size_t *, char *, size_t, const rdna4x_backend_capabilities *);
-    *(void **)&translate = dlsym(realLibrary, "garnetx_translate_linked_with_capabilities");
-    if (!translate) abort();
-    return translate(text, textLength, local, deps, count, spv, spvLength, meta, metaLength,
-        error, errorLength, capabilities);
+int garnetx_v4_translate_render(
+    const uint8_t *vAir, size_t vAirLen,
+    const uint8_t *vName, size_t vNameLen,
+    const uint8_t *fAir, size_t fAirLen,
+    const uint8_t *fName, size_t fNameLen,
+    const rdna4x_v4_device_profile_t *profile,
+    const rdna4x_v4_compile_options_t *opts,
+    uint8_t **vSpv, size_t *vSpvLen,
+    uint8_t **fSpv, size_t *fSpvLen,
+    uint8_t **meta, size_t *metaLen,
+    char *error, size_t errorLength)
+{
+    if (beforeTranslation(error, errorLength)) {
+        if (vSpv) *vSpv = NULL;
+        if (vSpvLen) *vSpvLen = 0;
+        if (fSpv) *fSpv = NULL;
+        if (fSpvLen) *fSpvLen = 0;
+        if (meta) *meta = NULL;
+        if (metaLen) *metaLen = 0;
+        return 1;
+    }
+    int (*fn)(const uint8_t *, size_t, const uint8_t *, size_t,
+              const uint8_t *, size_t, const uint8_t *, size_t,
+              const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *,
+              uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_translate_render");
+    if (!fn) abort();
+    return fn(vAir, vAirLen, vName, vNameLen, fAir, fAirLen, fName, fNameLen,
+              profile, opts, vSpv, vSpvLen, fSpv, fSpvLen, meta, metaLen, error, errorLength);
 }
 
-int garnetx_lower_argument_resources_with_capabilities(const uint8_t *spv, size_t spvLength,
-    const uint8_t *meta, size_t metaLength, uint8_t **code, size_t *codeLength,
-    uint8_t **json, size_t *jsonLength, char *error, size_t errorLength,
-    const rdna4x_backend_capabilities *capabilities) {
-    int (*lower)(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t **, size_t *,
-        uint8_t **, size_t *, char *, size_t, const rdna4x_backend_capabilities *);
-    *(void **)&lower = dlsym(realLibrary, "garnetx_lower_argument_resources_with_capabilities");
-    if (!lower) abort();
-    return lower(spv, spvLength, meta, metaLength, code, codeLength, json, jsonLength,
-        error, errorLength, capabilities);
+int garnetx_v4_texture_word(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t *out) {
+    int (*fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_texture_word");
+    if (!fn) abort();
+    return fn(a, b, c, d, e, f, out);
+}
+
+int garnetx_v4_sampler_word(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f,
+                            uint32_t g, uint32_t h, uint32_t i, uint32_t j, uint32_t k, uint32_t l, uint32_t *out) {
+    int (*fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_sampler_word");
+    if (!fn) abort();
+    return fn(a, b, c, d, e, f, g, h, i, j, k, l, out);
+}
+
+uint32_t garnetx_v4_bicubic_texels(uint32_t fmt, uint32_t swz) {
+    uint32_t (*fn)(uint32_t, uint32_t);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_bicubic_texels");
+    return fn ? fn(fmt, swz) : RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
+}
+
+uint32_t garnetx_v4_int_channels(uint32_t fmt) {
+    uint32_t (*fn)(uint32_t);
+    *(void **)&fn = dlsym(realLibrary, "garnetx_v4_int_channels");
+    return fn ? fn(fmt) : 0u;
 }
