@@ -49,9 +49,8 @@ extern "C" {
 #define DCN41_NUM_PIPES 4u                     /* res_cap_dcn4_01: 4 OTG, 4 HUBP (dcn401_resource.c) */
 #define DCN41_NUM_HPD 4u
 
-/* The DMU (discovery hw id 271, v4.1.0) segment bases measured on this card:
- * notes/logs/runs/sacomp1/driverlog-stream.txt:1413
- * "Navi48Ttl:   hwId 271 inst 0  v4.1.0  5 segs: 00000012 000000c0 000034c0 00009000 02403c00 00000000"
+/* The DMU (discovery hw id 271, v4.1.0) segment bases from RDNA 4 IP discovery:
+ *   hwId 271 inst 0  v4.1.0  5 segs: 00000012 000000c0 000034c0 00009000 02403c00 00000000
  * and Linux's own irq_service_dcn401.c: "#define DCN_BASE__INST0_SEG2 0x000034C0". */
 #define DCN41_SEG0_EXPECTED 0x00000012u
 #define DCN41_SEG1_EXPECTED 0x000000c0u

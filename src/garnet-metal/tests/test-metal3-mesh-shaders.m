@@ -1,4 +1,4 @@
-// test-metal3-mesh-shaders.m: live macOS / RX 9060 XT verification for Task 6.2
+// test-metal3-mesh-shaders.m: live macOS / RDNA 4 verification
 // (RDNA4MeshRenderPipelineState & Mesh/Object Draw Encoder Runtime:
 //  mesh-only triangle + PerPrimitiveEXT, object+mesh+16 KiB payload with multi-group grid,
 //  drawMeshThreads: + object threadgroup memory, GPU-driven drawMeshThreadgroupsWithIndirectBuffer:

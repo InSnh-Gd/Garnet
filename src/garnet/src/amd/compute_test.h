@@ -1,6 +1,5 @@
 //
-//  compute_test.h — Phase 3's finish line: one compute dispatch on the
-//  Radeon RX 9070 XT (Navi 48, GC 12.0.1 / gfx1201).
+//  compute_test.h — single GFX12 compute dispatch self-test through the CP GFX ring.
 //
 //  A shader we wrote and assembled ourselves (shaders/store_magic.s, embedded
 //  as src/fw/fw_shader_store_magic.c) is placed in VRAM, dispatched as PM4

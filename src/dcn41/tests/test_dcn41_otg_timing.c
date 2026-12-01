@@ -224,7 +224,7 @@ static void test_decode_against_hardware(void)
     struct dcn41_timing_decoded d;
     memset(&t, 0, sizeof(t));
     t.valid = 1;
-    /* verbatim from notes/logs/runs/t1a/passA.txt, OTG0 */
+    /* captured live OTG timing baseline */
     t.w[DCN41_TW_H_TOTAL]            = 0x00000a9f;
     t.w[DCN41_TW_H_BLANK_START_END]  = 0x00700a70;
     t.w[DCN41_TW_H_SYNC_A]           = 0x00200000;

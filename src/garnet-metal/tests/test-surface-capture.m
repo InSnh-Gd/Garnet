@@ -21,9 +21,9 @@ static NSArray *captures(NSString *directory) {
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 2 || geteuid() != 0) return 2;
     alarm(30); setvbuf(stdout, NULL, _IONBF, 0);
-    const char *flag = "/private/tmp/rdna4m-surfaces";
+    const char *flag = "/private/tmp/garnet-surfaces";
     if (access(flag, F_OK) == 0) fail(@"test needs an absent capture flag");
-    setenv("RDNA4M_ALLOW", "1", 1); setenv("RDNA4M_IOS_PATH", "b", 1);
+    setenv("GARNET_ALLOW", "1", 1); setenv("GARNET_IOS_PATH", "b", 1);
     setenv("MVK_CONFIG_USE_MTLHEAP", "0", 1);
     NSError *error = nil;
     if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
@@ -47,7 +47,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     td.storageMode = MTLStorageModeManaged; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> texture = [device newTextureWithDescriptor:td iosurface:surface plane:0];
     if (!texture) fail(@"surface import refused");
-    NSString *directory = @"/private/tmp/rdna4m/0";
+    NSString *directory = @"/private/tmp/garnet-xlate/0";
     for (unsigned enabled = 0; enabled < 2; ++enabled) {
         if (enabled) {
             int fd = open(flag, O_CREAT | O_EXCL | O_WRONLY, 0644);

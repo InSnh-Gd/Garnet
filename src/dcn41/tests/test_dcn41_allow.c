@@ -30,13 +30,12 @@ static int failures, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
     printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-/* This card's DMU segment bases (notes/logs/runs/adopt1/driverlog-post.txt:1371). */
+/* RDNA 4 DMU segment bases from IP discovery (hwId 271 inst 0 v4.1.0). */
 static const uint32_t kSegs[5] = { 0x00000012u, 0x000000c0u, 0x000034c0u, 0x00009000u, 0x02403c00u };
 /* A generous register window, used for most cases below. */
 #define BAR5_DWORDS 0x40000u
-/* The window this card actually maps, quoted from the kext's own line in
- * notes/logs/runs/t2a/driverlog.txt: "dcn: display layer ARMED - segs 00000012 000000c0 000034c0
- * 00009000 02403c00, BAR5 131072 dwords". 131072 dwords is 512 KiB, and the SMU message mailbox at
+/* Observed 512 KiB BAR5 window ("dcn: display layer ARMED - segs 00000012 000000c0 000034c0
+ * 00009000 02403c00, BAR5 131072 dwords"). 131072 dwords is 512 KiB, and the SMU message mailbox at
  * 0x16282 is INSIDE it - so the SMU denial is load-bearing, not theoretical, and the window check
  * alone would never have caught it. test_measured_window() pins that. */
 #define BAR5_MEASURED 0x20000u

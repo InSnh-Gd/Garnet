@@ -1,5 +1,5 @@
 #!/bin/bash
-# Dual-mode (4K@60Hz + 4K@160Hz) physical RX 9060 XT performance, latency, and
+# Multi-refresh physical RDNA 4 performance, latency, and
 # SMU power baseline orchestrator. Runs from the Linux dev host over SSH into
 # an isolated ~/rdna4-build/perf-bench directory on the macOS target; never
 # modifies /Users/Shared/RDNA4HardwareTest, never loads kexts, and always
@@ -13,7 +13,7 @@ export LC_ALL=C
 usage() {
     cat <<'EOF'
 Usage: bench-perf.sh <label> --host user@ip [--modes "60 160"] [--idle-secs 15] [--key path]
-  <label>           Run label (e.g. stage1-baseline, stage1-post, stage2-post)
+  <label>           Run label (e.g. baseline, post-fix)
   --modes           Space-separated refresh rates to sample (default: "60 160")
   --idle-secs       Idle sampling duration per mode in seconds (default: 15)
   --host            SSH target (required, or set GARNET_TEST_HOST / RDNA4_TEST_HOST / RDNA4_SSH_TARGET)

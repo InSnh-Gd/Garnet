@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert run(original, changed, original)['comparison'] == 'source-differs-with-later-submission'
     assert run(original, original, changed)['source_changed_rows'] == [1]
     assert run(original, original, original)['scanout_binding'] == 'not-recorded'
-    boot = '0113E762-C3E8-430B-95EA-5BA535D14237'
+    boot = '11111111-2222-4333-8444-555555555555'
     meta.update(scanout_verified=True, scanout_before_present=9, scanout_after_present=9,
                 scanout_before_mc=4096, scanout_after_mc=4096, scanout_slot_mc=4096,
                 scanout_latched_frame=12, boot_uuid=boot)

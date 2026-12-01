@@ -1,5 +1,4 @@
-// primary_fb_pure.h — pure mode, pixel-format, DDC, and aperture helpers for GarnetPrimaryFramebuffer.
-// Header-only, C++17, no kernel/IOKit headers, no floating point or 128-bit division.
+// primary_fb_pure.h — mode, pixel-format, DDC, and aperture helpers for GarnetPrimaryFramebuffer.
 #pragma once
 
 #include <stddef.h>

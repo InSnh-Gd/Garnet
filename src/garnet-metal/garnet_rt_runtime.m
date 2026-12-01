@@ -9,14 +9,14 @@
 #include "garnet_shaders_internal.h"
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 3 Hardware Ray Tracing Runtime Binding & MTLIntersectionFunctionTable (Task 7.3).
+// Metal 3 Hardware Ray Tracing Runtime Binding & MTLIntersectionFunctionTable.
 // Implements RDNA4IntersectionFunctionTable (MTLIntersectionFunctionTable + MTLResource) backed by a
 // host-coherent Shared RDNA4Buffer matching 0077 (`word[0]=slot_count, word[1+slot]=handle_id`),
 // compute/vertex/fragment AS & IFT encoder helpers (`VkWriteDescriptorSetAccelerationStructureKHR` at
 // `BUFFER_BINDING_BASE + idx`), argument-buffer 64-bit BDA (`u64_device_address`) encoders + GPU
 // retirement retention, pipeline IFT/handle helpers, and honest ray tracing capability helpers.
 //
-// Wave 3E integration checklist:
+// GarnetDevice integration notes:
 //   1. GarnetDevice.m:
 //      a) Place right after `#include "rdna4_dynlib_vft_impl.m"` (before render/compute pipelines):
 //           #include "rdna4_rt_runtime_impl.m"

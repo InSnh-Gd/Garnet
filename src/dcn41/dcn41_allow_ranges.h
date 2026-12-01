@@ -3,7 +3,7 @@
  * The DCN 4.1 DISPLAY write allowlist, as absolute BAR5 dword ranges. Absolute = seg[BASE_IDX] + offset
  * with the DMU segment bases this card's own IP discovery table reports:
  *   0x00000012 0x000000c0 0x000034c0 0x00009000 0x02403c00
- * (notes/logs/runs/adopt1/driverlog-post.txt:1371, hwId 271 inst 0 v4.1.0). Offsets and BASE_IDX come
+ * (IP discovery hwId 271 inst 0 v4.1.0). Offsets and BASE_IDX come
  * from Linux 238650ef6c7c dcn_4_1_0_offset.h; offsets inside one segment are merged into a range when
  * they are at most 0x40 dwords apart, so a range is a stretch of the display block, not a segment.
  *

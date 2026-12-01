@@ -1,5 +1,5 @@
 // test-mesh-runtime.c: pure-C host test suite for garnet_mesh.h and source pins for
-// garnet_mesh.m / test-metal3-mesh-shaders.m (Wave 3D Task 6.2).
+// garnet_mesh.m / test-metal3-mesh-shaders.m.
 //
 // Compile & run (GCC -Werror):
 //   gcc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wsign-conversion -Werror -Isrc/garnet-metal src/garnet-metal/test-mesh-runtime.c -o "$TMPDIR/test-mesh-runtime-gcc"
@@ -1042,7 +1042,7 @@ static void test_source_pins(void) {
         "rdna4_mesh_cift_fn",
         "rdna4_mesh_translate_stage3_fn",
         "rdna4_mesh_patch_frag_per_primitive",
-        "Wave 3E integration checklist",
+        "Mesh/Object integration notes",
     };
     for (size_t i = 0; i < sizeof(impl_pins) / sizeof(impl_pins[0]); i++) {
         CHECK(strstr(impl, impl_pins[i]) != NULL);

@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
                && strstr(devSrc, "- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)pf")
                && strstr(devSrc, "- (BOOL)supportsFeatureSet:(NSUInteger)featureSet")
                && strstr(devSrc, "- (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet"));
-      CHECK("G14: GarnetDevice.m wires Wave 2A counters, binary archive, IO queue, and residency set factories",
+      CHECK("G14: GarnetDevice.m wires counters, binary archive, IO queue, and residency set factories",
             gm && devSrc && rpSrc
                && (assembled || (strstr(gm, "#include \"garnet_shaders.m\"")
                                  && strstr(gm, "#include \"garnet_binary_archive.m\"")
@@ -365,7 +365,7 @@ int main(int argc, char **argv) {
                && strstr(devSrc, "[[RDNA4IOFileHandle alloc] initWithDevice:self")
                && strstr(devSrc, "[[RDNA4IOCommandQueue alloc] initWithDevice:self descriptor:descriptor error:error]")
                && strstr(devSrc, "[[RDNA4ResidencySet alloc] initWithDevice:self descriptor:descriptor error:error]"));
-      CHECK("G14: GarnetDevice.m wires Wave 3A sparse/PRT and ray-tracing acceleration structure modules",
+      CHECK("G14: GarnetDevice.m wires sparse/PRT and ray-tracing acceleration structure modules",
             gm && devSrc && cbSrc
                && (assembled ? (strstr(gm, "@implementation RDNA4ResourceStateEncoder")
                                 && strstr(gm, "@implementation GarnetAccelerationStructureCommandEncoder"))
@@ -395,7 +395,7 @@ int main(int argc, char **argv) {
                && strstr(cbSrc, "objc_getClass(\"GarnetAccelerationStructure\")")
                && strstr(cbSrc, "rdna4CurrentHandle")
                && strstr(cbSrc, "objc_getClass(\"RDNA4SparseHeap\")"));
-      CHECK("G14: GarnetDevice.m wires Wave 3B dynlib/VFT, AS buffer build-input bit, and sparse residency",
+      CHECK("G14: GarnetDevice.m wires dynlib/VFT, AS buffer build-input bit, and sparse residency",
             gm && devSrc && rpSrc && cpSrc && reSrc && ceSrc && bfSrc && rsSrc && srSrc
                && (assembled ? (strstr(gm, "@implementation RDNA4DynamicLibrary")
                                 && strstr(gm, "@implementation RDNA4FunctionHandle")
@@ -429,7 +429,7 @@ int main(int argc, char **argv) {
                && strstr(bfSrc, "VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR")
                && strstr(rsSrc, "objc_getClass(\"RDNA4SparseHeap\")")
                && strstr(rsSrc, "sparse textures/heaps are not supported") == NULL);
-      CHECK("G14: GarnetDevice.m wires Wave 3E mesh shaders and ray-tracing runtime/IFT",
+      CHECK("G14: GarnetDevice.m wires mesh shaders and ray-tracing runtime/IFT",
             gm && devSrc && hdrSrc && rpSrc && cpSrc && reSrc && ceSrc && cbSrc && srSrc && bkSrc && sbSrc
                && (assembled ? (strstr(gm, "@implementation RDNA4IntersectionFunctionTable")
                                 && strstr(gm, "@implementation RDNA4MeshRenderPipelineState")

@@ -897,7 +897,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 @end
 
 // ---------------------------------------------------------------------------------------------------------------
-// Device entry helpers (wired into GarnetDevice in Wave 3).
+// Device entry helpers (wired into GarnetDevice).
 // ---------------------------------------------------------------------------------------------------------------
 static __attribute__((unused)) BOOL rdna4_rt_device_supports_raytracing(void) {
     const rdna4dc_metal3_caps m3 = rdna4_metal3_caps();

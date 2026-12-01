@@ -1,5 +1,4 @@
-// edid_modes_pure.h — pure EDID / CTA-861 / DisplayID timing parser and bounded mode builder.
-// Header-only, no kernel or IOKit dependencies; usable in both kernel and host tests.
+// edid_modes_pure.h — EDID / CTA-861 / DisplayID timing parser and bounded mode builder.
 #pragma once
 
 #include <stddef.h>

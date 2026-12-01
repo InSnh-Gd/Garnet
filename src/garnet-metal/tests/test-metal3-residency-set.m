@@ -1,4 +1,4 @@
-// test-metal3-residency-set.m: live macOS / RX 9060 XT verification for Task 4.2
+// test-metal3-residency-set.m: live macOS / RDNA 4 verification
 // (MTLResidencySet: staged vs committed mutations, immutable snapshots across in-flight
 // GPU work, queue addResidencySet: and command-buffer useResidencySet:, early ARC release
 // of indirect BDA buffers and heap-backed resources at -O0/-O2, and leak-free reclamation).

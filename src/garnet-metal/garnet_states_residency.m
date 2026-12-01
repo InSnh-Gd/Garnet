@@ -582,9 +582,9 @@ RDNA4_DNR(RDNA4Fence)
 // Indirect resources must survive command execution, even without a bound descriptor.
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 3.2 Residency Sets (Task 4.2): RDNA4ResidencySnapshot & RDNA4ResidencySet.
+// Metal 3.2 Residency Sets: RDNA4ResidencySnapshot & RDNA4ResidencySet.
 //
-// Wave 2B GarnetDevice.m integration:
+// GarnetDevice.m integration:
 //   1. Include order in GarnetDevice.m: place after `#include "rdna4_gl_drawable_impl.m"`
 //      (after RDNA4Buffer, RDNA4Texture, RDNA4Heap, and RDNA4Residency*Internal protocols in
 //      rdna4_command_queue_impl.inc are defined):

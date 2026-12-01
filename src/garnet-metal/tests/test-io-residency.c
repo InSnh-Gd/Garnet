@@ -1,5 +1,5 @@
 // test-io-residency.c: pure-C host unit tests + source/structure pins for
-// Task 4.1 (MTLIOCommandQueue) and Task 4.2 (MTLResidencySet).
+// MTLIOCommandQueue and MTLResidencySet pure-C contract and source-pin tests.
 // Build/run:
 //   cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Isrc/garnet-metal -o "$TMPDIR/test-io-residency" src/garnet-metal/test-io-residency.c
 //   "$TMPDIR/test-io-residency" src/garnet-metal "$TMPDIR/assembled"
@@ -512,12 +512,12 @@ static void test_source_pins(const char *src_dir, const char *asm_dir) {
           "src=%s asm=%s", src_dir, asm_dir);
     if (!io_inc || !rs_inc || !cq_inc || !cb_inc || !dev_m) goto out;
 
-    CHECK("pin: io_queue_impl documents Wave 2B integration & factory selectors",
+    CHECK("pin: io_queue_impl documents GarnetDevice integration & factory selectors",
           strstr(io_inc, "newIOFileHandleWithURL:(NSURL *)url error:") != NULL &&
           strstr(io_inc, "newIOFileHandleWithURL:(NSURL *)url compressionMethod:") != NULL &&
           strstr(io_inc, "newIOCommandQueueWithDescriptor:(id)descriptor error:") != NULL &&
           strstr(io_inc, "RDNA4_IO_MAX_COMMANDS == RDNA4DC_IO_MAX_COMMANDS") != NULL,
-          "Wave 2B header + static assert");
+          "GarnetDevice header + static assert");
 
     CHECK("pin: io_queue_impl enforces compression check, 8192 limit, pread, GPU lock, events, cancel",
           strstr(io_inc, "rdna4io_check_compression(") != NULL &&
@@ -555,7 +555,7 @@ static void test_source_pins(const char *src_dir, const char *asm_dir) {
               "no +1 ARC leak on scratchBufferAllocator");
     }
 
-    CHECK("pin: residency_set_impl documents Wave 2B integration & accepts sparse heaps/textures",
+    CHECK("pin: residency_set_impl documents GarnetDevice integration & accepts sparse heaps/textures",
           strstr(rs_inc, "newResidencySetWithDescriptor:(id)descriptor error:") != NULL &&
           strstr(rs_inc, "rdna4rs_commit(&_state, &diff)") != NULL &&
           strstr(rs_inc, "@implementation RDNA4ResidencySnapshot") != NULL &&

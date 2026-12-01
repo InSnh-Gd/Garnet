@@ -49,7 +49,7 @@ enum class BringupStage : uint32_t {
     GFXInit       = 14,
     SDMAInit      = 15,
     PM4Test       = 16,   // ours: PM4 WRITE_DATA + EOP fence through the GFX ring (CP proof)
-    ComputeDispatch = 17, // ours: gfx1201 shader stores a value; readback (Phase 3 finish line)
+    ComputeDispatch = 17, // GFX12 compute shader self-test dispatch and readback
     Max           = 17,
 };
 const char *stage_name(BringupStage s);

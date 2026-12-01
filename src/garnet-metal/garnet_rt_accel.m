@@ -12,12 +12,12 @@
 #include "garnet_rt_spv_motion.h"
 
 // ---------------------------------------------------------------------------------------------------------------
-// Hardware Ray Tracing Acceleration Structures (Task 7.1):
+// Hardware Ray Tracing Acceleration Structures:
 //   GarnetAccelerationStructure (MTLAccelerationStructure + MTLResource)
 //   GarnetAccelerationStructureCommandEncoder (MTLAccelerationStructureCommandEncoder + MTLCommandEncoder)
 //   Backed by VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations.
 //
-// Wave 3 integration checklist (GarnetDevice.m, rdna4_command_buffer_impl.inc, rdna4_buffer_impl.inc):
+// GarnetDevice integration notes:
 //   1. GarnetDevice.m include order: place after `#include "rdna4_gl_drawable_impl.m"`
 //      (and after `#include "rdna4_counters_impl.m"` so pass sampleBufferAttachments work):
 //        #include "rdna4_rt_accel_impl.m"
@@ -47,9 +47,8 @@
 //        - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d {
 //            return rdna4_rt_device_new_with_descriptor(self, d);
 //        }
-//      Keep supportsRaytracing / supportsRaytracingFromRender / supportsPrimitiveMotionBlur returning NO
-//      until Task 7.3/8.2 verifies full compute/render ray-query execution (helpers:
-//      rdna4_rt_device_supports_raytracing(), rdna4_rt_device_supports_primitive_motion_blur()).
+//      Gate supportsRaytracing / supportsRaytracingFromRender / supportsPrimitiveMotionBlur via
+//      rdna4_rt_device_supports_raytracing() and rdna4_rt_device_supports_primitive_motion_blur().
 //   5. rdna4_buffer_impl.inc (`rdna4_heap_buffer_create_info`):
 //      OR `(RDNA4R.accelStruct ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0)`
 //      into `.usage` so user vertex/index/AABB/transform buffers carry Vulkan AS build-input usage bits.
@@ -144,7 +143,7 @@ GARNET_INTERNAL void rdna4_rt_emit_barrier(VkCommandBuffer cmd, rdna4rt_barrier_
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Lazy push-constant-only BDA compute pipelines for GPU-driven RT AS builds (Wave 3.2):
+// Lazy push-constant-only BDA compute pipelines for GPU-driven RT AS builds:
 //   - instPipe:  MTLStorageModePrivate instanceDescriptorBuffer (Default 64B / UserID 68B / Indirect 72B)
 //                and zero-CPU-readback MTLIndirectInstanceAccelerationStructureDescriptor
 //   - xformPipe: MTLStorageModePrivate transformationMatrixBuffer (column-major 4x3 / unaligned row-major 3x4)
@@ -366,7 +365,7 @@ GARNET_INTERNAL BOOL rdna4_rt_ensure_motion_pipes(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Fence-retired RT staging buffer pool (Wave 3.1): blocks return to pool in dealloc after segment fence retires.
+// Fence-retired RT staging buffer pool: blocks return to pool in dealloc after segment fence retires.
 // ---------------------------------------------------------------------------------------------------------------
 typedef struct {
     VkBuffer buf;
@@ -623,7 +622,7 @@ static BOOL rdna4_rt_qp_pool_push(VkQueryPool qp) {
 @end
 
 // ---------------------------------------------------------------------------------------------------------------
-// Wave 4.1B: Device-wide GPU hash table (RDNA4RTPrimDataTable) + per-AS snapshot buffer (GarnetASPrimData).
+// Device-wide GPU hash table (RDNA4RTPrimDataTable) + per-AS snapshot buffer (GarnetASPrimData).
 // ---------------------------------------------------------------------------------------------------------------
 typedef struct {
     pthread_mutex_t mu;
@@ -1758,6 +1757,6 @@ RDNA4_DNR(GarnetAccelerationStructure)
 - (uint64_t)rdna4BackingBlock { return _hpBlk; }
 - (uint64_t)rdna4BackingOffset { return _hpBindOff; }
 - (uint64_t)rdna4BackingSize { return _hpPhysSize; }
-// Bridge 3 (Metal 3 Bindless): return 64-bit GPU BDA (valid before & after build via Wave 0 Invariant #2).
+// Metal 3 Bindless: return 64-bit GPU BDA (valid before & after build).
 RDNA4_RESOURCE_SPI_CUSTOM_UID([self rdna4BindlessGPUAddress] ?: rdna4_resource_uid(&_uid))
 @end

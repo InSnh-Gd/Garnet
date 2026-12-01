@@ -1,4 +1,4 @@
-// test-metal3-io-queue.m: live macOS / RX 9060 XT verification for Task 4.1
+// test-metal3-io-queue.m: live macOS / RDNA 4 verification
 // (MTLIOFileHandle, MTLIOCommandQueue, MTLIOCommandBuffer: async loadBuffer/loadTexture
 // into Private resources, guard preservation, early handle release, MTLSharedEvent handoff,
 // enqueueBarrier / serial ordering, 8192-command limit, EOF/missing-file/compression/tryCancel).

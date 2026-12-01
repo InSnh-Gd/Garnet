@@ -114,8 +114,7 @@ static void pre_test_snapshot(BringupContext &ctx, const char *test) {
 }
 
 // ===========================================================================
-//  PDB0 (option B') self-test — an internal review note Q3,
-//  "First testable increments" item 2.
+//  GFXHUB VMID-0 PDB0 alias self-test.
 // ===========================================================================
 //
 // Three SDMA CONSTANT_FILLs on VMID 0, differing ONLY in the destination
@@ -512,8 +511,8 @@ kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         // The same single write + readback + log line the default has always made; only its position moved. `rdna4-sdmadcc=0`
         // skips it; the later runStages call is then a logged no-op.
         rdna4_sdmadcc_default();
-        // Phase 3 sub-milestone: the GPU copies a known pattern between two VRAM
-        // buffers and we read the result back through the MM window.
+        // GPU VRAM copy self-test: copy a known pattern between two VRAM
+        // buffers and read the result back through the MM window.
         r = sdma_vram_copy_test(dev, ctx.gmc, ctx.sdma.instance[0], 4096, &ctx.sdmaCopy);
         ctx.sdmaCopyPassed = (r == kIOReturnSuccess && ctx.sdmaCopy.mismatched == 0);
         INIT_LOG("SDMAInit: VRAM copy test %s (kr=%#x, %u bytes, %u mismatched, %llu us)",

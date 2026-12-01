@@ -1,4 +1,4 @@
-// test-metal3-dynamic-lib.m: live RX 9060 XT / reference Metal verification for Task 3.2
+// test-metal3-dynamic-lib.m: live RDNA 4 / reference Metal verification
 // (MTLDynamicLibrary: newDynamicLibrary:error:, serializeToURL:error: ('GRDL' on Garnet),
 // newDynamicLibraryWithURL:error: reload, compute + vertex + fragment dynamic library linking via
 // preloadedLibraries / vertexPreloadedLibraries / fragmentPreloadedLibraries, MTLLinkedFunctions.binaryFunctions,

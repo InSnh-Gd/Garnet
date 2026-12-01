@@ -1,7 +1,7 @@
 #!/bin/zsh
-# census-run.sh <runname> — T1: the read-only DCN 4.1 register census on the PC.
+# census-run.sh <runname> — read-only DCN 4.1 register census on the target host.
 #
-#   tools/dcn41/census-run.sh t1a
+#   GARNET_TEST_HOST=user@host tools/dcn41/census-run.sh census1
 #
 # READ ONLY. The only thing it makes the PC do is `garnettest regs`, whose only kernel call is
 # kRDNA4SelRegRead (a bare BAR5 dword read, bounds-checked in amd/amdgpu_regs.h). It arms nothing,
@@ -14,18 +14,22 @@
 # CLOCK_MONOTONIC_RAW microsecond stamp taken immediately before the read, so the refresh derived
 # from two OTG_STATUS_FRAME_COUNT samples uses that register's own elapsed time.
 #
-# Positive control (rule 25: an empty read set is a claim about the reader): three extra rows are
+# Positive control (an empty read set is a claim about the reader): three extra rows are
 # appended to each pass — one register whose value is known non-zero and stable on this card
 # (MP1 is not read; the control is inside the GC block our ladder already proves), one deliberately
 # out-of-window address, and one re-read of the first census row. See CONTROLS below.
 set -eu
 P=${0:A:h:h:h}
-HOST=${GARNET_HOST:-${RDNA4_HOST:-garnet}}
+HOST=${GARNET_TEST_HOST:-${GARNET_HOST:-${RDNA4_HOST:-}}}
+if [[ -z "$HOST" ]]; then
+  echo "census-run.sh: set GARNET_TEST_HOST (e.g. user@host)" >&2
+  exit 2
+fi
 GARNETTEST=${GARNETTEST:-"/Library/Application Support/Garnet/native/garnettest"}
-RUN=${1:-t1}
+RUN=${1:-census}
 GAP=${PASS_GAP:-10}
 TSV="$P/src/dcn41/dcn41_census.tsv"
-OUT="$P/notes/logs/runs/$RUN"
+OUT="${GARNET_CENSUS_OUT:-${TMPDIR:-/tmp}/garnet-dcn41-census/$RUN}"
 
 [[ -f "$TSV" ]] || { echo "missing $TSV"; exit 1; }
 if ! ssh -o BatchMode=yes -o ConnectTimeout=6 "$HOST" true 2>/dev/null; then
@@ -39,7 +43,7 @@ mkdir -p "$OUT"
 awk -F'\t' 'NR>1 && $1 !~ /^#/ && $5 ~ /^0x/ { printf "%s %s/%s\n", $5, $1, $2 }' "$TSV" > "$OUT/listA.txt"
 awk -F'\t' 'NR>1 && $1 !~ /^#/ && $5 ~ /^0x/ && $6==2 { printf "%s %s/%s\n", $5, $1, $2 }' "$TSV" > "$OUT/listB.txt"
 
-# CONTROLS (rule 25) — appended to both passes, so "everything read 0" can never be a silent reader
+# CONTROLS — appended to both passes, so "everything read 0" can never be a silent reader
 # failure, and so 0xFFFFFFFF is known to be distinguishable from a live read:
 #   reread    the first census row again: repeatability inside one pass.
 #   0x0fffffff  far outside the BAR5 window (1 MiB = 0x40000 dwords). amd/amdgpu_regs.h RREG32

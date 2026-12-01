@@ -619,7 +619,7 @@ static void h5_pins2(const std::string &root) {
     }
 }
 static void h6_fullbar_16g_exclusion() {
-    // Task 3.2: full 16 GiB BAR0 at high 64-bit physical address (including 4/8/12 GiB boundaries
+    // Full 16 GiB BAR0 at high 64-bit physical address (including 4/8/12 GiB boundaries
     // and invalid tail [16304 MiB, 16384 MiB)) must be wholly excluded from BoImportHost!
     const uint64_t GiB = 1ull << 30;
     const uint64_t bar0Base = 0x7C00000000ull;

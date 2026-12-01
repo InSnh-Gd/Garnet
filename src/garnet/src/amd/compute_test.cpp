@@ -1,7 +1,7 @@
 //
-//  compute_test.cpp — one compute dispatch on gfx1201 through the CP GFX ring.
+//  compute_test.cpp — one compute dispatch on GFX12 through the CP GFX ring.
 //
-//  Phase 3's finish line. See compute_test.h for what this proves.
+//  See compute_test.h for what this proves.
 //
 //  ORIGIN / AUTHORITY
 //  ------------------
@@ -19,8 +19,7 @@
 //      ref/linux-asic-reg/gc_12_0_0_offset.h
 //      ref/linux-asic-reg/gc_12_0_0_sh_mask.h
 //  with the line the value came from. All COMPUTE_* registers carry
-//  reg<NAME>_BASE_IDX 0, so they are reached at GC[0] — which this card has
-//  at absolute dword 0x1260 (hardware-confirmed, notes/logs/stage12-run2).
+//  reg<NAME>_BASE_IDX 0, so they are reached at GC[0] (absolute dword 0x1260).
 //
 //  COMPUTE_PGM_RSRC1 / _RSRC2 / _RSRC3 are NOT hand-derived: LLVM computes
 //  them from shaders/store_magic.s's .amdhsa_kernel block and

@@ -1,4 +1,4 @@
-// test-metal3-sparse-prt.m: live RX 9060 XT / reference Metal verification for Task 5.3
+// test-metal3-sparse-prt.m: live RDNA 4 / reference Metal verification
 // (64 KiB sparse tile queries, pixel<->tile region conversions, MTLHeapTypeSparse +
 // sparse 2D texture creation, MTLResourceStateCommandEncoder direct/batch/indirect map &
 // unmap with MTLFence synchronization, MSL sparse_color<float4>::resident() / non-resident

@@ -737,12 +737,12 @@ static void u12_pins(const std::string &root) {
     expect(mk.find("src/GarnetNativeClient.cpp") != std::string::npos, "the Makefile builds the client");
     expect(garnet_test_ver::plist_matches_version(root, plist) && garnet_test_ver::all_match(root), "Info.plist and version sources match VERSION");
     expect(pure.find("kWbOffsetNativeSeq = 0x0C0u") != std::string::npos, "the native seqno slot offset");
-    // Wave 11: GFX12 PTE.DCC capability, boot-arg kill-switch, and VRAM leaf propagation
+    // GFX12 PTE.DCC capability, boot-arg kill-switch, and VRAM leaf propagation
     expect(abi.find("#define RDNA4N_CAP_GFX12_DCC      (1u << 5)") != std::string::npos, "GarnetNativeABI.h defines RDNA4N_CAP_GFX12_DCC");
     expect(eng.find("dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u") != std::string::npos, "n1c_query_info gates RDNA4N_CAP_GFX12_DCC on dcc_on()");
     expect(eng.find("PE_parse_boot_argn(\"garnet-dcc\"") != std::string::npos, "garnet-dcc boot-arg kill-switch exists");
     expect(eng.find("else if (b.dcc) rc = kIOReturnNotPermitted;") != std::string::npos, "GFX12 DCC BOs refuse raw BAR0 CPU mapping");
-    // Wave 12: 2 MiB PDB0 huge pages, kill-switch, opportunistic alignment, and locked pt_unmap_tx
+    // 2 MiB PDB0 huge pages, kill-switch, opportunistic alignment, and locked pt_unmap_tx
     expect(eng.find("PE_parse_boot_argn(\"garnet-hugepage\"") != std::string::npos, "garnet-hugepage boot-arg kill-switch exists");
     expect(eng.find("bo_alloc_align(p.size, p.align, hugepage_on())") != std::string::npos, "n1c_bo_create uses opportunistic 2 MiB alignment");
     expect_u("CLEAR uses transactional pt_unmap_tx under gCliLock", count_of(eng, "pt_unmap_tx(s->rootPa, vaCanon, pages, mem)"), 1);

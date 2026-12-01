@@ -35,7 +35,7 @@ enum RDNA4Selector {
     // in: action (0 = status only, 1 = fire)
     // out: installed, ttl_total_calls, ttl_first_unsupported_slot
     //
-    // Fires the Phase 4 accelerator experiment ON DEMAND rather than at boot.
+    // Runs accelerator diagnostic actions ON DEMAND rather than at boot.
     // This is a safety property, not a convenience: if Apple's accelerator
     // panics while driving our TTL, an experiment that ran automatically at
     // boot would panic again on the next boot, and again, with nobody at the

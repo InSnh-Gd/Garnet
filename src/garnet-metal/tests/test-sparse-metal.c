@@ -1,5 +1,5 @@
 // test-sparse-metal.c: pure-C host unit tests + Vulkan 1.4 struct checks + source pins
-// for Task 5.3 (Metal 64 KiB sparse tile geometry, pixel<->tile conversions, mip-tail
+// for Metal 64 KiB sparse tile geometry, pixel<->tile conversions, mip-tail
 // calculation, tile pool, atomic bind/unbind batch planner, and negative/overflow checks).
 // Build/run:
 //   cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wsign-conversion -Werror -Isrc/garnet-metal -o "$TMPDIR/test-sparse-metal" src/garnet-metal/test-sparse-metal.c
@@ -628,7 +628,7 @@ static void test_source_pins(const char *dir) {
               strstr(hdr, "RDNA4SparseTexture : RDNA4Texture") != NULL &&
               strstr(impl, "RDNA4SparseHeap") != NULL &&
               strstr(impl, "RDNA4Heap (RDNA4SparseBacking)") != NULL &&
-              strstr(impl, "Wave 3 integration notes") != NULL,
+              strstr(impl, "Sparse texture integration notes") != NULL,
               "encoder + sparse texture/heap + fence wait + safety guards present");
         CHECK("pin: garnet_sparse.m never enables MTLGPUFamilyApple6",
               strstr(impl, "RDNA4G_FAMILY_APPLE6") == NULL &&

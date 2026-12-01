@@ -105,7 +105,7 @@ def main():
     if escaped:
         print('NEGATIVE CONTROLS: %d of %d mismatched %s tables ACCEPTED' % (escaped, len(cases), parent)); return 1
     print('NEGATIVE CONTROLS: all %d mismatched %s tables refused' % (len(cases), parent))
-    # aux 0.0.4 (M5): the same for GarnetFramebuffer vs IOFramebuffer over EVERY slot 305..348 (the slots the M5 spec lists: isConsoleDevice 305 ... interrupts 346-348): a family slot that moved is refused when we inherit it, and a
+    # GarnetFramebuffer vs IOFramebuffer over EVERY slot 305..348 (isConsoleDevice 305 ... interrupts 346-348): a family slot that moved is refused when we inherit it, and a
     # slot we override that points outside our text, or at the family's own code, is refused. Plus a longer / shorter family vtable.
     if negfb is None:
         print('NEGATIVE CONTROLS: class %s not found' % FB_LEAF); return 1

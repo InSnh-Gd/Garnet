@@ -1,10 +1,10 @@
 //
-//  webkit_mmap_hook.cpp — Standalone, zero-Lilu, kernel-version-independent
+//  webkit_mmap_hook.cpp — Standalone, kernel-version-independent
 //  _mac_file_check_mmap MACF hook for Safari (com.apple.WebKit.GPU) Metal loading
-//  with macOS SSV completely sealed and untouched (Option B).
+//  with macOS SSV sealed and untouched.
 //
-//  Modularized behind garnet_webkit::{install, uninstall} so a future Lilu
-//  migration can replace only this translation unit.
+//  Encapsulated behind garnet_webkit::{install, uninstall} to isolate hook
+//  installation from GarnetDriver and policy logic.
 //
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"

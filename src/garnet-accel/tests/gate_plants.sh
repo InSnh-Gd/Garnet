@@ -100,7 +100,7 @@ plant 15 $A/gates/leaves.py "the display pipe leaf is left out of the gate's lea
 " ""
 plant 16 $A/gates/leaves.py "the expected totals still say 11 classes" none "EXPECT_CLASSES = 13" "EXPECT_CLASSES = 11"
 
-# ---- aux 0.0.4: GarnetFramebuffer vs IOFramebuffer in the gates (350 slots; the slots 305-348 of the M5 spec are covered one by one by the twin's 65 negative controls) ----
+# ---- GarnetFramebuffer vs IOFramebuffer in the gates (350 slots; slots 305-348 are covered one by one by the twin's 65 negative controls) ----
 plant 17 $S "the framebuffer introduces a virtual (its vtable grows past IOFramebuffer's 350 slots)" twin 'class GarnetFramebuffer : public IOFramebuffer {
 	OSDeclareDefaultStructors(GarnetFramebuffer)
 public:' 'class GarnetFramebuffer : public IOFramebuffer {

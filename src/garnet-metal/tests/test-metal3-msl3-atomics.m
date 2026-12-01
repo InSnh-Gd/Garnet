@@ -1,4 +1,4 @@
-// test-metal3-msl3-atomics.m: live RX 9060 XT / reference Metal verification for Task 2.6
+// test-metal3-msl3-atomics.m: live RDNA 4 / reference Metal verification
 // (MSL 2.2-3.2: device atomic<float> add/sub/exchange/load/store/CAS min+max,
 // threadgroup atomic_uint/atomic_int, 64-bit integer atomics atomic_ulong/atomic<int64_t>
 // via Int64Atomics, bfloat / bfloat4 FMA, math & conversions, storage-texture atomics on

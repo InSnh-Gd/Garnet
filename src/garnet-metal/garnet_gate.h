@@ -352,15 +352,14 @@ static inline int rdna4g_fallback_ok(int isWs, int force, int testAsWs, int appA
     return isWs || force || testAsWs || appAdmitted;
 }
 
-// ---- the AIR dump directories (0.0.641 safety rules, 0.0.652 / bundle build 6: ONE SUBDIRECTORY PER UID; C1 finding A) ----
-// 0.0.641: /tmp/rdna4m was created 0700 and used only when owned by the caller. That made it per-BOOT, not per-user: the first uid to create it (WindowServer, uid 88) locked every uid-501 app out of
-// dumping, so an admitted app's spvcache misses stayed magenta for good (sandbox shader-cache compatibility).
-// Now:  PARENT  /tmp/rdna4m            a real directory (lstat, never a symlink), mode 01777 (sticky, world-writable: every uid can make its own subdirectory, none can remove another's),
+// ---- the AIR dump directories (one subdirectory per UID) ----
+// Previously the root dump dir was created 0700 and used only when owned by the caller, locking uid-501 apps out once WindowServer (uid 88) created it.
+// Now:  PARENT  /private/tmp/garnet-xlate  a real directory (lstat, never a symlink), mode 01777 (sticky, world-writable: every uid can make its own subdirectory, none can remove another's),
 //                                    owned by root, by the translate daemon's user (RDNA4G_DAEMON_UID) or by the caller. A parent that is OURS (owner == caller) with the wrong mode is repaired to 01777
 //                                    without following links (fchmodat AT_SYMLINK_NOFOLLOW); a parent owned by anyone else with the wrong mode (or a symlink) means: skip dumping.
 //       SUBDIR  /private/tmp/garnet-xlate/<euid>     created by that uid, 0700, lstat-checked: a real directory OWNED BY THE CALLER (a planted subdir of someone else, or a symlink, skips the dump).
 //                                    The daemon's user is granted list+search on it by an ACL entry (garnet_dumpacl.h), so the mode stays 0700 for everyone else.
-// The daemon scans every numeric subdirectory and trusts a file only when the directory AND the file are owned by the uid in the directory's name (pc-translate.sh).
+// The daemon scans every numeric subdirectory and trusts a file only when the directory AND the file are owned by the uid in the directory's name (native-translate).
 #ifndef RDNA4G_DUMP_DIR
 #define RDNA4G_DUMP_DIR "/private/tmp/garnet-xlate"   // tests (test-dumpdir.sh) compile the real helper with -DRDNA4G_DUMP_DIR pointing into a scratch directory
 #endif

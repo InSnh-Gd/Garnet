@@ -1,4 +1,4 @@
-// test-counters-amp.c: pure-C host unit tests + source pins for Task 2.5
+// test-counters-amp.c: pure-C host unit tests + source pins for timestamp counters and vertex amplification.
 // (GPU Timestamp Counter Sampling and Vertex Amplification validation).
 // Build/run:
 //   cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Isrc/garnet-metal -o "$TMPDIR/test-counters-amp" src/garnet-metal/test-counters-amp.c
@@ -385,7 +385,7 @@ static void test_source_pins(const char *assembled_dir, const char *src_dir) {
                   strstr(c, "rdna4_device_supports_counter_sampling") != NULL &&
                   strstr(c, "rdna4_device_counter_sets") != NULL &&
                   strstr(c, "rdna4_device_new_counter_sample_buffer") != NULL,
-                  "Vulkan timestamp backend & Wave 2B helpers");
+                  "Vulkan timestamp backend & device counter helpers");
             free(c);
         }
     }

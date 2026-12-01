@@ -96,7 +96,7 @@
 @end
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 3 Mesh & Object Shader Runtime (Task 6.2):
+// Metal 3 Mesh & Object Shader Runtime:
 //   RDNA4MeshRenderPipelineState (subclass of RDNA4RenderPipelineState conforming to MTLRenderPipelineState)
 //   RDNA4RenderEncoder (RDNA4Mesh) (object/mesh bindings + direct/threads/indirect mesh draws)
 //   Supports:
@@ -105,7 +105,7 @@
 //     3. GFX-ring compute-emulated Object (`GLCompute` with GARNETX_CAP_MESH_EMULATED_PAYLOAD) +
 //        `COMPUTE -> DRAW_INDIRECT | MESH_SHADER` barrier + `vkCmdDrawMeshTasksIndirectEXT` (0078 ABI)
 //
-// Wave 3E integration checklist (GarnetDevice.m, rdna4_backend_impl.inc, rdna4_render_encoder_impl.inc, rdna4_shader_runtime_impl.inc):
+// Mesh/Object integration notes (GarnetDevice.m, garnet_backend.m, garnet_render_encoder.m, garnet_shaders.m):
 //   1. rdna4_backend_impl.inc (REQUIRED for multi-group / indirect emulated Object+Mesh `drawCount > 1`
 //      under VUID-vkCmdDrawMeshTasksIndirectEXT-drawCount-02718):
 //        Enable `ef.multiDrawIndirect = pf.multiDrawIndirect;` in `VkPhysicalDeviceFeatures`,
@@ -143,8 +143,8 @@
 #define RDNA4_MESH_IMPL_INC
 
 
-// Distinct encoder resource-binding slot kinds (1..6 live in rdna4_encoder_bindings.inc;
-// reserve 32..35 for Object/Mesh so Wave 3E integration cannot collide with RT/other bands).
+// Distinct encoder resource-binding slot kinds (1..6 live in encoder bindings;
+// reserve 32..35 for Object/Mesh so bindings cannot collide with RT/other bands).
 enum {
     RDNA4_RESOURCE_OBJECT_BUFFER  = 32,
     RDNA4_RESOURCE_OBJECT_TEXTURE = 33,
@@ -1590,7 +1590,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 @end
 
 // =================================================================================================
-// 5. Device factory helpers for GarnetDevice.m (Wave 3E)
+// 5. Device factory helpers for GarnetDevice.m
 // =================================================================================================
 
 __attribute__((unused)) GARNET_INTERNAL id rdna4_mesh_device_new_pipeline(

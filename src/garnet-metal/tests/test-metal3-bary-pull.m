@@ -1,4 +1,4 @@
-// test-metal3-bary-pull.m: live RX 9060 XT / reference Metal verification for Task 2.4
+// test-metal3-bary-pull.m: live RDNA 4 / reference Metal verification
 // (Shader Barycentric Coordinates: [[barycentric_coord]] perspective + center_no_perspective,
 // and Pull-Model Interpolation: interpolant<T>::interpolate_at_{center,centroid,sample,offset}
 // at 4x MSAA for float2 perspective/no_perspective and half2 no_perspective vs analytical oracle).

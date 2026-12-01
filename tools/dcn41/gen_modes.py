@@ -242,8 +242,7 @@ def header(rows_, ctl):
         " *",
         " * Precomputed timings for three attached sinks, with the OTG register values",
         " * optc1_program_timing would write, the DCCG pixel-rate divider, the link requirement, and the VSTARTUP bound.",
-        " * Sources per mode: EDID_DTD and EDID_CTA_DTD are the sink's own bytes (notes/logs/rdna4fb/"
-        "edid-capture.txt);",
+        " * Sources per mode: EDID_DTD and EDID_CTA_DTD are the sink's own bytes (edid-capture.txt);",
         " * CVT_RB2 is computed here because that sink's own high-refresh timing was never captured - SUSPECTED, replace",
         f" * it with the sink's CTA timing when the PC reads it. CVT-RB v1 control: 2560x1440@60 -> {ctl[0]}x{ctl[1]} "
         f"at {ctl[2]} kHz, equal to the SINK-A's own detailed timing.",

@@ -7,7 +7,7 @@
 #endif
 
 /* =========================================================================
- * Wave 2.1: Metal 3.1 Curve Geometry Validation, Basis Conversion & Solver
+ * Metal 3.1 Curve Geometry Validation, Basis Conversion & Solver
  * ========================================================================= */
 
 /* Exact Apple Metal SDK enums (verified against macOS 26.7.2 Metal.framework). */
@@ -799,7 +799,7 @@ static inline int rdna4rt_cpu_intersect_curve_cubic(
     return hit;
 }
 
-/* GPU sidecar metadata structs for Wave 2.2/2.3 compute AABB expansion & SPIR-V curve solver. */
+/* GPU sidecar metadata structs for compute AABB expansion & SPIR-V curve solver. */
 #define RDNA4RT_CURVE_META_MAGIC UINT32_C(0x52544356) /* 'RTCV' */
 
 typedef struct {

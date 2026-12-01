@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""decode-census.py - decode a T1 census capture into named fields.
+"""decode-census.py - decode a DCN 4.1 register census capture into named fields.
 
-  python3 tools/dcn41/decode-census.py notes/logs/runs/<run>/passA.txt [--only OTG0,DIG1] [--nonzero]
+  python3 tools/dcn41/decode-census.py <census-out>/passA.txt [--only OTG0,DIG1] [--nonzero]
 
 Every field name, mask and shift comes from Linux's dcn_4_1_0_sh_mask.h (238650ef6c7c), looked up by
 the census row's own register name: no bit position is typed here. A register whose name has no mask

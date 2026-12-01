@@ -515,7 +515,7 @@ static int cmd_suite(uint32_t iters) {
 }
 
 
-// accel [status|fire|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1-4]|vmpage [va]|renderxlat [mode]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain] — the Phase 4 experiment.
+// accel [status|fire|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1-4]|vmpage [va]|renderxlat [mode]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain] — accelerator diagnostics and controls.
 //
 // "fire" installs the TTL hook and lets Apple's AMDRadeonX6000 accelerator match
 // this card, driving the GPU through our RDNA4Ttl instead of Apple's. It is a
@@ -1317,7 +1317,7 @@ static int cmd_disp2_plane(const char *a1, uint32_t op, uint32_t bufIdx) {
 // and publishes GarnetDisplayNub under the GPU's PCI device (0.0.658: ONE nub per display index: `fbpublish 2` = the monitor B = instance 2 = GarnetDisplayIndex 1, `fbpublish 1` = the monitor A = instance 1 = GarnetDisplayIndex 2); the aux kext's GarnetFramebuffer
 // (org.garnet.accel 0.0.8; 0.0.6 for the monitor A) then matches it and WindowServer sees another display. Needs boot-args garnet-metal-disp=1
 // garnet-disp2=1 garnet-fb2=1 (NOT garnet-metal-ws). NO withdraw: a reboot is the only way back. The statuses and their texts are GarnetDisplayOps.h's (GARNET_FBP_*).
-// ---- 0.0.663 (ReBAR + Stage 2 review S3): `accel vramstat` (action 108). READ-ONLY. Layout (out[3..15] = v[0..12]): v0 status (0 ok, 1 the ladder / allocator is not up), v1 visible total, v2 visible free, v3 hi total, v4 hi free, v5 vramLimit,
+// ---- ReBAR VRAM telemetry: `accel vramstat` (action 108). READ-ONLY. Layout (out[3..15] = v[0..12]): v0 status (0 ok, 1 the ladder / allocator is not up), v1 visible total, v2 visible free, v3 hi total, v4 hi free, v5 vramLimit,
 // v6 mapped BAR0 bytes, v7 BAR0 phys, v8 VRAM bytes, v9 vramBase, v10 the GMC's CPU-visible size, v11 bit0 hi pool exists, v12 hi pool base. Needs boot-arg garnet-metal-disp=1.
 static int cmd_vramstat(const char *a1) {
     if (a1) { fprintf(stderr, "usage: accel vramstat   (no argument; read-only)\n"); return 2; }
@@ -1400,7 +1400,7 @@ static int cmd_bartest(const char *a1) {
     }
     return (v[0] == 0 && v[1] > 0 && v[2] == v[1]) ? 0 : 1;
 }
-// ---- 0.0.659 (M6 Stage 1a): `accel m6stat [0|1|2|3]` (action 106). READ-ONLY report of the multi-display routing (boot-arg garnet-m6=1 and garnet-metal-disp=1): the per-pipe submits, the IOSurface IDs the kernel learned (3 per pipe are expected), the
+// ---- Multi-display routing telemetry: `accel m6stat [0|1|2|3]` (action 106). READ-ONLY report of the multi-display routing (boot-arg garnet-m6=1 and garnet-metal-disp=1): the per-pipe submits, the IOSurface IDs the kernel learned (3 per pipe are expected), the
 // ambiguous ones, the refused presents and their reasons, the performs completed without a copy (pipes on the monitor A / the monitor B), the vblank stamps per OTG and the AGDC answers. No argument prints all four pages (0.0.660: page 3 = per-pipe last-transaction age and the table's self-healing counters). Layout: native_disp.cpp rdna4disp_verb.
 static int m6stat_page(unsigned page) {
     uint64_t o[16];
@@ -1419,7 +1419,7 @@ static int m6stat_page(unsigned page) {
         for (int i = 0; i < 3; i++) printf("  %-24s : %llu vblank stamps written, %llu refused, last period %llu ns\n", nm[i], (unsigned long long)v[2 + i], (unsigned long long)v[5 + i], (unsigned long long)v[8 + i]);
         printf("  guard refusals: unknown %llu, ambiguous %llu, other instance %llu, no readable ID %llu\n", (unsigned long long)(v[11] & 0xFFFFu), (unsigned long long)((v[11] >> 16) & 0xFFFFu), (unsigned long long)((v[11] >> 32) & 0xFFFFu), (unsigned long long)((v[11] >> 48) & 0xFFFFu));
         printf("  AGDC: %llu framebuffers in the last 0x980 reply; 0x921 answered for a non-DP endpoint %llu times, 0x711 %llu times; last endpoint dword %llu\n", (unsigned long long)(v[12] & 0xFFu), (unsigned long long)((v[12] >> 8) & 0xFFFFu), (unsigned long long)((v[12] >> 24) & 0xFFFFu), (unsigned long long)((v[12] >> 40) & 0xFFFFFFu));
-    } else if (page == 4) {   /* 0.0.662 (Stage 2 item 10): the AGDC replies PER INSTANCE and the endpoint dwords seen */
+    } else if (page == 4) {   /* AGDC replies per display instance and endpoint dwords seen */
         for (int i = 0; i < 3; i++) printf("  %-24s : AGDC 0x921 answered %llu times, 0x711 %llu times\n", nm[i], (unsigned long long)v[2 + i], (unsigned long long)v[5 + i]);
         printf("  endpoint dwords seen (bitmask 0x%llx:", (unsigned long long)v[8]);
         for (int e = 0; e < 32; e++) if ((v[8] >> e) & 1ull) printf(" %d%s", e, e == 31 ? "+" : "");
@@ -1438,7 +1438,7 @@ static int m6stat_page(unsigned page) {
     }
     return 0;
 }
-// ---- 0.0.661 (M6 Stage 1b) + 0.0.662 (M6 Stage 2): `accel m6xstat [page]` / `accel m6xstat <1|2> <page|all>` (action 107). READ-ONLY report of an HDMI instance's scanout (instance 2 = the monitor B, HUBP2 / OTG2, the default; instance 1 = the monitor A, HUBP1 / OTG1) behind boot-args garnet-m6=1 AND garnet-m6flip=1 (instance 1: and garnet-m6flip1=1).
+// ---- Secondary HDMI scanout telemetry: `accel m6xstat [page]` / `accel m6xstat <1|2> <page|all>` (action 107). READ-ONLY report of an HDMI instance's scanout (instance 2 = HUBP2 / OTG2, the default; instance 1 = HUBP1 / OTG1) behind boot-args garnet-m6=1 AND garnet-m6flip=1 (instance 1: and garnet-m6flip1=1).
 // ONE argument is a PAGE of the monitor B, exactly as 0.0.661 (the 1b kit parses it); TWO arguments are the instance then the page (or `all`). The action argument is page | instance << 8 (the monitor B is sent as the plain page: an older kernel still understands it). Page 0: acquired / restoring / the counters (presents, latched,
 // replaced, refused, reuse_inuse_refused, watchdog restores, restores and failures) / A and B; page 1: the three slots (MC, presents, latches), writer refusals, the last address written; page 2: the LIVE registers the run kit reads every minute
 // (HUBP2 underflow bits, ODM2 bit 10, the VM fault register, FLIP_PENDING, the programmed address and EARLIEST_INUSE2, OTG2's frame counter). No argument prints all three pages.
@@ -2083,7 +2083,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     // value. Any other argument, and 2 before a capture, is refused. SDMA1 is never written; no other register
     // is written by this verb. The kext log lines are `sdmadcc:`.
     else if (what && !strcmp(what, "sdmadcc")) in = 82;
-    // 70-71 - 0.0.288 (an internal review note).
+    // 70-71: display pipe shim and mode controls.
     // `pipeshim [0|1|2|3|4|5]`: the vendor-slot shim on the SAME per-instance vtable copy pipeguard installed. 0 refuses every
     // transaction as before; 1 participates (validate accepts, submit returns kIOReturnNotReady - the only value that
     // reaches perform while skipping the AMD event machine's fence check - and perform censuses each plane and presents
@@ -2097,12 +2097,12 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     // refusal and the WRITE_DATA->DCN guard stay armed. Call it BEFORE `pipeguard 1`. It isolates cause 2 of the
     // T-compose failure (section 498): whether the census interfered with Metal's present-fence completion.
     else if (what && !strcmp(what, "emcensus")) in = 72;
-    // 73 - 0.0.295 (an internal review note). `routea [0|1|2]`: corrected route A, DEFAULT OFF. 1 arms
+    // 73: `routea [0|1|2]`: display-pipe route A override, DEFAULT OFF. 1 arms
     // on the safety core's guarded pipes - slot 267 returns a kext-owned VidMemory-shaped object and sets pipe+0x298,
     // and slot 46 (AMDAccelResource::prepare) is neutralised on the framebuffer resource only (per-instance vptr swap of
     // pipe+0xe0). 0 sets the runtime mode off (inert) and reads. Never calls reserveFrameBuffer; needs pipeguard armed.
     else if (what && !strcmp(what, "routea")) in = 73;
-    // 74 - 0.0.300 (Track D stage 1, an earlier analysis). `dcnstate [1]`: READ-ONLY DCN 4.1 display state -
+    // 74: `dcnstate [1]`: READ-ONLY DCN 4.1 display state -
     //   which OTG is lit, its frame count, position and OTG_GLOBAL_SYNC_STATUS, the classified DCN interrupt
     //   counters, and the write allowlist's counters and samples. 1 also runs the allowlist self-test in the kernel.
     // 75 - 0.0.300 (T2-VBL). `dcnvbl [0|1|2]`: 0 disable, 1 enable VUPDATE_NO_LOCK on the lit OTG, 2 enable
@@ -2186,24 +2186,24 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     // GPU session (name = the executable's base name, the first 16 characters; see GarnetAppKey.h for what that is worth). Touches no hardware. Exists ONLY when the PC booted with BOTH
     // boot-args garnet-apps=1 and garnet-multisession=1 (else 0xe00002c2). The list is empty at every boot and holds 32 entries; this verb is the only way to change it.
     else if (what && !strcmp(what, "appallow")) in = 104;
-    // 105 - 0.0.652 (multi-monitor stage M5): fbpublish 2 - publish the monitor B's display nub for the aux kext's GarnetFramebuffer (after disp2 plane / show / fbhold 2); 0.0.658: `fbpublish 1` = the monitor A's (display index 2). Needs boot-args garnet-metal-disp=1 garnet-disp2=1 garnet-fb2=1. No withdraw: reboot.
+    // 105: fbpublish <1|2> - publish a secondary display nub for GarnetFramebuffer (after disp2 plane / show / fbhold). Needs boot-args garnet-metal-disp=1 garnet-disp2=1 garnet-fb2=1. No withdraw: reboot.
     else if (what && !strcmp(what, "fbpublish")) in = 105;
-    // 106 - 0.0.659 (M6 Stage 1a): `m6stat [0|1|2|3]` - READ-ONLY report of the multi-display routing: per pipe transactions, the IOSurface IDs the kernel learned (3 per pipe expected), ambiguous IDs, presents refused by the routing guard, performs completed
+    // 106: `m6stat [0|1|2|3]` - READ-ONLY report of the multi-display routing: per pipe transactions, the IOSurface IDs the kernel learned (3 per pipe expected), ambiguous IDs, presents refused by the routing guard, performs completed
     // without a copy, vblank stamps per OTG, the AGDC answers. Same latch as the pipe verbs (boot-arg garnet-metal-disp=1); the counters stay 0 without boot-arg garnet-m6=1. No argument = all three pages.
     else if (what && !strcmp(what, "m6stat")) in = 106;
-    // 107 - 0.0.661 (M6 Stage 1b): `m6xstat [0|1|2]` - READ-ONLY report of instance 2's scanout (the monitor B): acquired, slots, EARLIEST_INUSE2, FLIP_PENDING, the counters, the watchdog restores, the live HUBP2 / OTG2 health registers. Needs boot-args garnet-m6=1 AND garnet-m6flip=1.
+    // 107: `m6xstat [0|1|2]` - READ-ONLY report of secondary HDMI scanout: acquired, slots, EARLIEST_INUSE2, FLIP_PENDING, the counters, the watchdog restores, the live HUBP2 / OTG2 health registers. Needs boot-args garnet-m6=1 AND garnet-m6flip=1.
     else if (what && !strcmp(what, "m6xstat")) in = 107;
-    // 108 - 0.0.663 (ReBAR + Stage 2 review S3): `vramstat` - READ-ONLY: the kernel allocator's free visible-VRAM bytes and the visible / hi pool sizes, vramLimit, the mapped BAR0 bytes and BAR0's physical address. No argument. Same latch as the pipe verbs (boot-arg garnet-metal-disp=1).
+    // 108: `vramstat` - READ-ONLY: the kernel allocator's free visible-VRAM bytes and the visible / hi pool sizes, vramLimit, the mapped BAR0 bytes and BAR0's physical address. No argument. Same latch as the pipe verbs (boot-arg garnet-metal-disp=1).
     else if (what && !strcmp(what, "vramstat")) in = 108;
-    // 109 - enable-rdna4-16g-bar Task 4.1: `bartest [0|1]` - direct CPU BAR0 <-> GPU (SDMA0 QUEUE0) bidirectional test (0 = 4/8/12 GiB + top valid in full BAR mode; 1 = top valid point of current BAR).
+    // 109: `bartest [0|1]` - direct CPU BAR0 <-> GPU (SDMA0 QUEUE0) bidirectional test (0 = 4 GiB boundaries + top valid in full BAR mode; 1 = top valid point of current BAR).
     else if (what && !strcmp(what, "bartest")) in = 109;
-    // 110 - prepare-release-multi26x-driver Task 3.1/3.2: `appdeny add <name>|remove <name>|list [page 0..7]|clear`, kernel 64-slot denylist overriding garnet-apps-all=1.
+    // 110: `appdeny add <name>|remove <name>|list [page 0..7]|clear`, kernel 64-slot denylist overriding default desktop app admission.
     else if (what && !strcmp(what, "appdeny")) in = 110;
     // 115 - ABI 1.14: `killswitch [0|1|status]` syncs /private/tmp/garnet-off to RDNA4N_INFO_KILL_SWITCH.
     else if (what && !strcmp(what, "killswitch")) in = 115;
     // 116 - VCN5 runtime controls, diagnostics, APP selector stats, and VT gate/denylist.
     else if (what && !strcmp(what, "vcnctl")) in = GARNET_ACT_VCN_CONTROL;
-    // 51 — 0.0.239, `shadercache [1|2|3]` (milestone 3 step 2, an earlier analysis).
+    // 51: `shadercache [1|2|3]` (hash-keyed shader substitution).
     // Arms the hash-keyed substitution of gfx1201 code for Apple's GFX10 shaders at
     // the residency copy: kernsub's seam, with kernsub's one hard-coded kernel at one
     // hard-coded offset generalised to a keyed lookup in an embedded cache blob, with
@@ -2233,7 +2233,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     // an ordinary PTE page. No argument reserves and reports only; 1 also builds.
     else if (what && !strcmp(what, "ringmap")) in = 53;
     // 54 — 0.0.247, `vmctx` (milestone 3 step 4, the OBSERVE BOOT of
-    // notes/an internal review note section 7.1). READ-ONLY: neither this verb nor the
+    // 61: `vmroots`: inspect VMID-0 GFXHUB PDB0 root/leaf PTEs. READ-ONLY: neither this verb nor the
     // VMM slot-40/41 hooks it reports on write anything — not Apple's page tables, not
     // Apple's objects, not a register, not VRAM. RUN IT WHILE A METAL CLIENT IS ALIVE.
     // It prints, for every AMDHWVMContext Apple created this boot, the root page-table
@@ -2297,12 +2297,12 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     if (in == 95) return cmd_dmubsend(arg, arg2);          // 0.0.625: own layout (dmubcmd.h)
     if (in == 96) return cmd_dmubmode(arg);
     if (in == 97) return cmd_dmubctx(arg, arg2, arg3);
-    if (in == 105) return cmd_fbpublish(arg);               // 0.0.652 (M5): own layout (GarnetDisplayOps.h)
+    if (in == 105) return cmd_fbpublish(arg);               // secondary display nub publish (GarnetDisplayOps.h)
     if (in == GARNET_ACT_VCN_CONTROL) return cmd_vcnctl(arg, arg2, arg3);
-    if (in == 109) return cmd_bartest(arg);                 // enable-rdna4-16g-bar Task 4.1: direct BAR0 <-> GPU bidirectional test (action 109)
-    if (in == 108) return cmd_vramstat(arg);                // 0.0.663: own layout (GarnetDriver.cpp accelExperiment, action 108)
-    if (in == 107) return cmd_m6xstat(arg, arg2);           // 0.0.661 (M6 Stage 1b): own layout (dcn/dcn.cpp scanXReport); 0.0.662: arg2 = the page after an instance
-    if (in == 106) return cmd_m6stat(arg);                  // 0.0.659 (M6 Stage 1a): own layout (native_disp.cpp rdna4disp_verb)
+    if (in == 109) return cmd_bartest(arg);                 // direct BAR0 <-> GPU bidirectional test (action 109)
+    if (in == 108) return cmd_vramstat(arg);                // VRAM/BAR0 telemetry (GarnetDriver.cpp accelExperiment, action 108)
+    if (in == 107) return cmd_m6xstat(arg, arg2);           // secondary HDMI scanout telemetry (dcn/dcn.cpp scanXReport)
+    if (in == 106) return cmd_m6stat(arg);                  // multi-display routing telemetry (native_disp.cpp rdna4disp_verb)
     if (in == 98) return cmd_disp2(arg, arg2);             // 0.0.631: own layout (disp2.h); 0.0.633: arg2 = the instance (1 monitor A, 2 monitor B)
     uint64_t out[16] = {0};
     uint32_t outCnt = 16;
@@ -2579,7 +2579,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
         printf("  mergeEvent / enStamp    : %llu / %llu\n", out[8] & 0xffffffffULL, out[8] >> 32);
     }
     if (in == 73) {
-        // 0.0.295 (an internal review note): out[3 + i] = v[i] of rdna4_routea_control.
+        // out[3 + i] = v[i] of rdna4_routea_control.
         printf("  routea status           : %llu (0 ok, 1 safety core not armed, 2 accel/slide, 3 display machine, 4 pipe,\n"
                "                            5 resource vtable, 6 not AMDGarnetPrimaryFramebuffer, 7 geometry, 8 alloc, 9 vptr swap, 10 arg)\n", out[3]);
         printf("  armed / mode / verified : %llu / %llu / %llu (pipeguard armed %llu)\n",
@@ -2744,7 +2744,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
             printf("  gcvm fault now / prev   : %#llx (vmid %llu) / %#llx (vmid %llu)%s\n", out[14], (out[14] >> 20) & 0xf, out[15], (out[15] >> 20) & 0xf,
                    out[14] != out[15] ? "  CHANGED since the previous sessstat 8" : "");
         } else if (c == 0 && out[4] == 9) {
-            /* 0.0.650 (G5 Stage 1): out[3 + i] = v[i] of amdgpu::n1c_g5_stat (amd/garnet_app_credit_pure.h stat_out); exists only with boot-arg garnet-g5=1 */
+            /* Per-app credit accounting: out[3 + i] = v[i] of amdgpu::n1c_g5_stat (amd/garnet_app_credit_pure.h stat_out); exists only with boot-arg garnet-g5=1 */
             printf("  G5 flags                : G5 on%s%s\n", (out[5] & 2) ? ", WindowServer ACTIVE (submitted in the last 100 ms)" : ", WindowServer idle", (out[5] & 4) ? ", WindowServer open" : ", no WindowServer open");
             printf("  credit K                : %llu app job(s) may be in flight ahead of WindowServer (boot-arg garnet-g5credit, default 1)\n", out[6]);
             printf("  app jobs in flight now  : %llu    WindowServer seqnos outstanding now: %llu\n", out[7], out[8]);

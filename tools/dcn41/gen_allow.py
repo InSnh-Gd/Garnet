@@ -35,9 +35,8 @@ OFFSETS = ROOT / "re/linux-dc/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_4_1_0
 OUT = ROOT / "src/dcn41/dcn41_allow_ranges.h"
 REGS_H = ROOT / "src/dcn41/dcn41_regs.h"
 
-# The DMU (discovery hw id 271, v4.1.0) segment bases measured on THIS card:
-#   notes/logs/runs/sacomp1/driverlog-stream.txt:1413 and notes/logs/runs/adopt1/driverlog-post.txt:1371
-#   "Navi48Ttl:   hwId 271 inst 0  v4.1.0  5 segs: 00000012 000000c0 000034c0 00009000 02403c00"
+# The DMU (discovery hw id 271, v4.1.0) segment bases from RDNA 4 IP discovery:
+#   hwId 271 inst 0  v4.1.0  5 segs: 00000012 000000c0 000034c0 00009000 02403c00
 SEGS = (0x00000012, 0x000000c0, 0x000034c0, 0x00009000, 0x02403c00)
 ALLOWED_BASE_IDX = (1, 2, 3)
 MERGE_GAP = 0x40           # dwords; 0x40 = 256 bytes, one small register block
@@ -162,8 +161,7 @@ def audit(ranges):
             if r["abs_lo"] <= hi and lo <= r["abs_hi"]:
                 problems.append(f"range {r['name']} 0x{r['abs_lo']:x}-0x{r['abs_hi']:x} intersects "
                                 f"denied 0x{lo:x}-0x{hi:x} ({why.split(':')[0]})")
-    # 3. no non-DMU IP's segment base falls inside an allowed range. Bases quoted verbatim from the
-    #    discovery dump in notes/logs/runs/adopt1/driverlog-post.txt:1360-1405 (every IP except hwId 271).
+    # 3. no non-DMU IP's segment base falls inside an allowed range (every IP except hwId 271).
     other_bases = [
         0x00000c00, 0x02408c00, 0x00016c00, 0x02401800, 0x00016e00, 0x02401c00, 0x00017000, 0x02402000,
         0x00017200, 0x02402400, 0x0001b000, 0x0242d800, 0x0001b200, 0x0242dc00, 0x0001b400, 0x0242e000,
@@ -213,7 +211,7 @@ def render(ranges, coverage):
     A(" * The DCN 4.1 DISPLAY write allowlist, as absolute BAR5 dword ranges. Absolute = seg[BASE_IDX] + offset")
     A(" * with the DMU segment bases this card's own IP discovery table reports:")
     A(" *   " + " ".join(f"{s:#010x}" for s in SEGS))
-    A(" * (notes/logs/runs/adopt1/driverlog-post.txt:1371, hwId 271 inst 0 v4.1.0). Offsets and BASE_IDX come")
+    A(" * (IP discovery hwId 271 inst 0 v4.1.0). Offsets and BASE_IDX come")
     A(" * from Linux 238650ef6c7c dcn_4_1_0_offset.h; offsets inside one segment are merged into a range when")
     A(f" * they are at most {MERGE_GAP:#x} dwords apart, so a range is a stretch of the display block, not a segment.")
     A(" *")

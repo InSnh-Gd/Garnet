@@ -54,7 +54,7 @@ static inline int rdna4dm_latch_is_on(uint32_t latch) { return latch == RDNA4DM_
 #define RDNA4DM_MODE_DWORDS  8u
 #define RDNA4DM_CTX_STATUS   0x1a0u        /* display context + 0x1a0: the status dword (bit 1 = detected) */
 #define RDNA4DM_RING_MAX     0x10000u
-#define RDNA4DM_RING_SIZE    0x2000u       /* 0.0.626: the MEASURED inbox1 ring size (notes/logs/runs/m1-622/region4.txt): the only size this code will write into, so slot + 0x40 can never reach +0x3100 */
+#define RDNA4DM_RING_SIZE    0x2000u       /* Observed inbox1 ring size: the only size this code will write into, so slot + 0x40 can never reach +0x3100 */
 
 // ---- the poll bound -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // RPTR is read once per 10 us step, at most 10000 times: 100 ms, the plan's bound. No retry of any kind.

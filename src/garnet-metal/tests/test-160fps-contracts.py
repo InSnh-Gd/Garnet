@@ -162,7 +162,7 @@ def main() -> int:
           and "IOSurfaceUnlock(s, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL)" in res_m
           and "IOSurfaceLock(s, kIOSurfaceLockAvoidSync, NULL)" not in res_m)
 
-    # --- Wave 7: Sync commit, lazy dispCopyVk, VK_KHR_push_descriptor, CB render scratch ---
+    # --- Sync commit, lazy dispCopyVk, VK_KHR_push_descriptor, CB render scratch ---
     shd_m = read(GM / "garnet_shaders.m") + "\n" + read(GM / "garnet_spvcache.m")
     pipe_m = "\n".join(read(GM / n) for n in (
         "garnet_pipelines.m", "garnet_compute_pipelines.m", "garnet_pipeline_bindings.m",
@@ -185,7 +185,7 @@ def main() -> int:
           and "rdna4AcquireRenderScratch:" in cmd_m
           and "rdna4AcquireResourceBindings:" in cmd_m)
 
-    # --- Wave 8: Active-scanout WindowServer pipelining + texture-dirty gating ---
+    # --- Active-scanout WindowServer pipelining + texture-dirty gating ---
     dc_h = read(GM / "garnet_drawcache.h")
     check("W8A: WindowServer commitAndWaitUntilSubmitted pipelines when RDNA4DF_ACTIVE owns scanout (keeps wait on fallback/dlate/override)",
           "garnet_qp_ws_needs_completion_wait(" in qp_h
@@ -196,7 +196,7 @@ def main() -> int:
           and "rdna4dc_stage_needs_tex(" in dc_h
           and "rdna4dc_stage_needs_tex(" in cmd_m)
 
-    # --- Wave 9: Compute GL2/MALL-preserving barriers, MTLDispatchTypeConcurrent, compute push descriptors ---
+    # --- Compute GL2/MALL-preserving barriers, MTLDispatchTypeConcurrent, compute push descriptors ---
     dev_m = read(GM / "garnet_device.m")
     check("W9A: pure-C compute barrier policy helpers wired in garnet_queue_pipe.h and RDNA4ComputeEncoder",
           "garnet_comp_needs_pre_barrier(" in qp_h

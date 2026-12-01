@@ -9,16 +9,16 @@
 #include "garnet_shaders_internal.h"
 
 // ---------------------------------------------------------------------------------------------------------------
-// RDNA4BinaryArchive (Task 3.1, Metal 3 MTLBinaryArchive):
+// RDNA4BinaryArchive (Metal 3 MTLBinaryArchive):
 // Versioned Garnet binary archive ('GRBA') persisting translated SPIR-V, reflection metadata JSON, and
 // RADV VkPipelineCache blobs indexed by canonical SHA-256 + 64-bit pipeline descriptor keys.
 //
-// Wave 2B integration checklist (GarnetDevice.m + rdna4_render_pipeline_impl.inc):
+// GarnetDevice integration notes:
 //   1. GarnetDevice.m (right after #include "garnet_icb_abi.h", before #include "rdna4_render_pipeline_impl.m"):
 //        #include "rdna4_binary_archive_impl.m"
 //   2. GarnetDevice.m +load:
 //        { const char *n[] = { "MTLBinaryArchive" }; rdna4_add_protocols([RDNA4BinaryArchive class], n, 1, "RDNA4BinaryArchive"); }
-//   3. GarnetDevice.m -newBinaryArchiveWithDescriptor:error: (keep -supportsBinaryArchives NO until Task 8.2):
+//   3. GarnetDevice.m -newBinaryArchiveWithDescriptor:error::
 //        - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error {
 //            return [[RDNA4BinaryArchive alloc] initWithDevice:self descriptor:descriptor error:error];
 //        }

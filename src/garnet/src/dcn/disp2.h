@@ -574,9 +574,9 @@ static inline const char *rdna4d2_status_name(uint32_t s)
 #define RDNA4D2_PHYPLL_PLL2 2u                             /* measured after `dmubsend pclk otg1-on` () */
 #define RDNA4D2_DVI_MODE 2u                                /* DIG FE / BE mode TMDS-DVI (enc401_stream_encoder_enable / dcn401_link_encoder_setup) */
 
-// ---- the timing: the monitor A SINK-B's EDID detailed timing descriptor (notes/logs/runs/m1-622/ddc.txt, line 2 block 0, bytes 0x36..0x47) ---------------------------------------------------------------------
+// ---- CEA VIC 16 (1920x1080@60) EDID detailed timing descriptor (block 0, bytes 0x36..0x47) ----
 static const uint8_t rdna4d2_mona_dtd[18] = { 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x09, 0x25, 0x21, 0x00, 0x00, 0x1e };
-// 0.0.634 (M4b): the monitor B SINK-C's 2560x1440@60 detailed timing, CTA extension block (notes/logs/runs/m1-622/ddc.txt line 3 block 1, bytes 0x64..0x75 = `56 5e 00 a0 a0 a0 29 50 30 20 35 00 55 50 21 00 00 1a`):
+// 2560x1440@60 detailed timing descriptor from CTA extension block (bytes 0x64..0x75 = `56 5e 00 a0 a0 a0 29 50 30 20 35 00 55 50 21 00 00 1a`):
 // 241.50 MHz, 2560 + 160 = 2720, fp 48 / sync 32 / bp 80, 1440 + 41 = 1481, fp 3 / sync 5 / bp 33, hsync + / vsync -. rdna4d2_dtd_decode decodes it; the host test re-derives every field by hand.
 static const uint8_t rdna4d2_monb_dtd1440[18] = { 0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a };
 struct rdna4d2_timing {
@@ -609,7 +609,7 @@ static inline uint32_t rdna4d2_dtd_decode(const uint8_t d[18], struct rdna4d2_ti
     return (t->pix_clk_10khz != 0u && t->digital_separate) ? 0u : 1u;
 }
 // The values Linux's optc1_program_timing / optc1_set_vtg_params compute from a timing (no borders, progressive, TMDS: start point 0, h_div none), plus the global sync this card's GOP chose for OTG0
-// (VSTARTUP 13 lines, VUPDATE offset 680 / width 320 pixels, VREADY 300 pixels: notes/logs, OTG0 VSTARTUP_PARAM 0x5045 = 0xd, VUPDATE 0x014002a8, VREADY 0x12c) - Linux takes them from DML, which we do not run.
+// (VSTARTUP 13 lines, VUPDATE offset 680 / width 320 pixels, VREADY 300 pixels: OTG0 VSTARTUP_PARAM 0x5045 = 0xd, VUPDATE 0x014002a8, VREADY 0x12c).
 #define RDNA4D2_VSTARTUP_LINES 13u
 #define RDNA4D2_VUPDATE_OFFSET 680u
 #define RDNA4D2_VUPDATE_WIDTH 320u
@@ -1696,8 +1696,7 @@ static inline uint32_t rdna4d2_build_flip_i(uint32_t inst, struct rdna4d2_step *
 static inline uint32_t rdna4d2_build_crc_i(uint32_t inst, struct rdna4d2_step *s) { return inst == RDNA4D2_INST_MONA ? rdna4d1_build_crc(s) : rdna4d2_build_crc(s); }
 static inline uint32_t rdna4d2_build_planeoff_i(uint32_t inst, struct rdna4d2_step *s) { return inst == RDNA4D2_INST_MONA ? rdna4d1_build_planeoff(s) : rdna4d2_build_planeoff(s); }
 
-// The step list of an op over the CEA VIC 16 timing (1920x1080@60, 148.5 MHz) of the given instance (0.0.633: 1 = the monitor A, 2 = the monitor B; any other instance = no list; 0.0.634: op 7 over the monitor B's 2560x1440@60 DTD, instance 2 only). The monitor A's EDID DTD IS VIC 16; the monitor B SINK-C
-// lists VIC 16 (its CTA block's video data block, notes/logs/runs/m1-622/ddc.txt line 3 block 1: VICs 97 1 3 2 4 5 16 18 ...), so the same descriptor, the same 148.5 MHz values apply (rdna4d2_mona_dtd is the VIC 16 timing for both).
+// The step list of an op over CEA VIC 16 (1920x1080@60, 148.5 MHz) for instance 1 or 2 (or op 7 over 2560x1440@60 DTD for instance 2). Both HDMI test sinks advertise VIC 16 so rdna4d2_mona_dtd applies to both.
 // 0 for status / a bad op / a list that does not fit.
 static inline uint32_t rdna4d2_build_i(uint32_t inst, uint32_t op, struct rdna4d2_step *s)
 {

@@ -374,9 +374,7 @@ constexpr bool pipe_may_copy(uint32_t pipeInst) { return pipeInst == kInstDp; }
 
 // ---- AGDC: 0x921 / 0x711 answer PER ENDPOINT (study D3) ----------------------------------------------------------------------------------------------------------------------------------------
 // IOPresentment issues each call once per IOPresentmentCapabilities object with an endpoint dword already at out+0 (`movl 0x50(%r15),%eax; movl %eax,0x2c(%rbx)` at 0x7ff81599cb72 in
-// __GatherAGDCLogicalDeviceCapabilities, CONFIRMED by the study; the 0x711 site is 0x7ff81599cce4). 0.0.660: THE ENDPOINT DWORD IS THE INDEX INTO THE 0x980 LIST - MEASURED on hardware (queue 291, the
-// Stage 1a run on 0.0.659: with a 2-entry list [DP, monitor B] IOPresentment's 0x921 / 0x711 calls carried endpoint dwords 0 and 1, notes/logs/runs/m6-s1a/20261006-034405, ep.d). 0.0.659 accepted both the index
-// and a mask-bit reading, which answered the DP for BOTH endpoints (harmless while the monitor B's constants equalled the DP's raster; wrong from Stage 2):
+// __GatherAGDCLogicalDeviceCapabilities; the 0x711 site is 0x7ff81599cce4). The endpoint dword is the 0-based index into the 0x980 framebuffer list (e.g. endpoints 0 and 1 for a 2-entry list):
 //    ep < nfb      -> the framebuffer at list position ep
 //    anything else -> position 0 (the DP: 0.0.658's answer for every call), AND counted (AgdcList::nOor / lastOor, m6stat page 3): an endpoint the list does not have is a surprise worth seeing
 // With nfb == 1 (no latch) EVERY endpoint answers the DP, exactly 0.0.658.

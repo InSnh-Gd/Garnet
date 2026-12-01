@@ -1,17 +1,12 @@
 //
 //  GarnetUserClient.hpp — userspace access to the Garnet driver.
 //
-//  Phase 3 consolidation, Stage A6. Until now every experiment was a new kext
-//  binary, an approval click and a reboot. This exposes the pieces the ladder
-//  already proved — VRAM allocation, CPU access to VRAM through BAR0, indirect
-//  buffer submission on the MES-mapped GFX ring, fences — so a userspace tool
-//  can run thousands of variations against one loaded binary.
+//  Exposes driver bring-up and diagnostic controls — VRAM allocation, CPU
+//  access to VRAM through BAR0, indirect buffer submission on the MES-mapped
+//  GFX ring, fences — so userspace tools can query and exercise the driver.
 //
-//  It is NOT an accelerator interface. Apple's graphics stack reaches a GPU
-//  through IOAcceleratorFamily2's user clients with a private, versioned C++
-//  ABI (not Apple's private IOAccelerator ABI); this is a plain IOUserClient with our own
-//  selectors, for our own test harness. Phase 4 is where the Apple-shaped
-//  interface gets built.
+//  It is NOT an IOAcceleratorFamily2 interface; this is a plain IOUserClient
+//  with Garnet's diagnostic selectors.
 //
 //  Safety: every selector validates its arguments against the actual
 //  allocation table and the ring geometry before touching the GPU. Submitted

@@ -1,4 +1,4 @@
-// test-metal3-function-tables.m: live RX 9060 XT / reference Metal verification for Task 3.3
+// test-metal3-function-tables.m: live RDNA 4 / reference Metal verification
 // (MTLVisibleFunctionTable: compute + fragment functionHandleWithFunction:, newVisibleFunctionTableWithDescriptor:,
 // setFunction:atIndex:, setFunctions:withRange:, dynamic swap on the SAME PSO, null & OOB slot safety without
 // GPU hang, gpuResourceID, ARC early-release lifetime, and Footnote 10 mesh + render function pointer rejection).

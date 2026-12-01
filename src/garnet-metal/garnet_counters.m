@@ -10,7 +10,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // GPU Timestamp Counter Sampling (MTLCounter / MTLCounterSet / MTLCounterSampleBuffer) over VK_QUERY_TYPE_TIMESTAMP.
 //
-// Wave 2B GarnetDevice.m wiring notes (do NOT edit GarnetDevice.m in Wave 2A):
+// GarnetDevice.m wiring notes:
 //   1. Include after #include "rdna4_command_buffer_impl.m" (order vs encoders is flexible):
 //        #include "rdna4_counters_impl.m"
 //   2. Register protocols in +[GarnetDevice load]:
@@ -41,7 +41,7 @@
 //        }
 //      Existing `- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }`
 //      already matches RDNA4AMP_MAX_SUPPORTED_COUNT (1) and test-gate.c:188.
-//   5. Note for Wave 2B / Task 8.1 test-occ.c source-pin updates:
+//   5. Note for test-occ.c source-pin updates:
 //      `rdna4_render_encoder_impl.inc` adds 3 pass-split `[self rdna4EndPass]` call sites
 //      (counter sampling + layer-shifted amplification) and `rdna4_counters_impl.inc` uses
 //      `VK_QUERY_RESULT_WITH_AVAILABILITY_BIT` (without `VK_QUERY_RESULT_WAIT_BIT`).

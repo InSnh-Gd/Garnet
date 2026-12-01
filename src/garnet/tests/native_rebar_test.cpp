@@ -1,4 +1,4 @@
-// native_rebar_test.cpp - build 0.0.663 (Resizable BAR support, ReBAR BAR0 sizing contract; plus `vramstat`, Stage 2 review S3).
+// native_rebar_test.cpp - Resizable BAR support, ReBAR BAR0 sizing contract, and `vramstat`.
 //   clang++ -std=c++17 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
 //       -I src/garnet/src -I src/garnet/src/amd src/garnet/tests/native_rebar_test.cpp -o /tmp/native_rebar && /tmp/native_rebar .
 //   (run from the repo root; the argument is the repo root the source pins read from; tests/native_rebar_plant.sh plants breaks)
@@ -375,11 +375,12 @@ static void p7_mesa(const std::string &root) {
         expect_u(k ? "P7: 738 whole MiB at 1 GiB" : "P7: 162 whole MiB at 256 MiB", maxAlloc >> 20, k ? 738 : 162);
         expect_u("P7: total VRAM is 15497 MiB either way", vramTotal >> 20, 15497);
     }
-    // Pin the formulas against the Mesa tree when it is next to this one (no Mesa change is part of this build).
-    const char *home = std::getenv("HOME");
-    const std::string mesa = std::string(home ? home : "") + "/garnet-native/mesa-mac/src/amd/";
+    // Pin the formulas against the Mesa tree when GARNET_MESA_SRC is provided.
+    const char *mesaRoot = std::getenv("GARNET_MESA_SRC");
+    if (!mesaRoot || !mesaRoot[0]) { std::printf("note: GARNET_MESA_SRC unset: P7 formula pins skipped\n"); (void)root; return; }
+    const std::string mesa = std::string(mesaRoot) + "/src/amd/";
     const std::string drm = slurp(mesa + "common/darwin/ac_darwin_drm.c"), rpd = slurp(mesa + "vulkan/radv_physical_device.c");
-    if (drm.empty() || rpd.empty()) { std::printf("note: the Mesa tree is not at %s: P7 formula pins skipped\n", mesa.c_str()); (void)root; return; }
+    if (drm.empty() || rpd.empty()) { std::printf("note: Mesa sources not found under %s: P7 formula pins skipped\n", mesa.c_str()); (void)root; return; }
     expect(has(drm, "m->vram.max_allocation = k.vram_vis_total * 3 / 4;") && has(drm, "const uint64_t vram_total = k.vram_vis_total + k.vram_hi_total;") && has(drm, "m->cpu_accessible_vram.total_heap_size = k.vram_vis_total;"), "P7: ac_darwin_drm.c computes the heaps from the kernel's figures (no 256 MiB constant)");
     expect(has(rpd, "if (vram_size > 0 && vram_size * 9 >= visible_vram_size) {") && has(rpd, "return total_size - MIN2(total_size, (uint64_t)pdev->info.vram_vis_size_kb * 1024);"), "P7: radv_physical_device.c keeps a VRAM heap while hidden VRAM >= visible / 9");
 }
@@ -428,7 +429,7 @@ static void p10_pins664(const std::string &root) {
     expect(has(b, "smallest %llu MiB, current %llu MiB"), "P10: the census logs the smallest supported size");
 }
 
-// P11 (Task 3.1): explicit opt-in 16 GiB full-BAR policy, 64-bit aperture/VRAM/pool separation, BAR overlap, boundary checks.
+// P11: full-BAR policy, 64-bit aperture/VRAM/pool separation, BAR overlap, boundary checks.
 static void p11_fullbar_policy() {
     expect_u("P11: kMaxBar0Full is 32 GiB (ReBAR code 15)", kMaxBar0Full, 32 * GiB);
     expect_u("P11: ReBAR code 15 == kMaxBar0Full", entry_bytes(kFullBarRebarCode << 8), kMaxBar0Full);
@@ -541,7 +542,7 @@ static void p11_fullbar_policy() {
         expect(!layout_points_clear_console(4 * GiB - 4096, 8192, ex, n), "P11: console overlapping 4 GiB boundary is refused");
         expect_u("P11: vramLimit above valid VRAM yields 0 boundary points", aperture_boundary_points(kBase, 16 * GiB, 16 * GiB, kVram, ex), 0u);
     }
-    // Console containment in high 64-bit BAR0 (Task 3.3)
+    // Console containment in high 64-bit BAR0
     {
         const uint64_t hiBar = 0x7C00000000ull;
         uint64_t off = 0;
@@ -553,7 +554,7 @@ static void p11_fullbar_policy() {
     }
 }
 
-// P12 (Task 3.2): 64-bit CPU mapping boundary enforcement and visible-VRAM bounds.
+// P12: 64-bit CPU mapping boundary enforcement and visible-VRAM bounds.
 static void p12_cpumap_bounds() {
     const uint64_t vramStart = 0x8000000000ull;
     const uint64_t bar0Phys  = 0x7C00000000ull;
@@ -588,7 +589,7 @@ static void p12_cpumap_bounds() {
     expect(!vis_vram_range_ok(vramStart + kVram, 65536ull, vramStart, 0ull, bar0Size, kVram), "P12: vis_vram_range_ok refuses invalid tail [16304, 16384) MiB");
 }
 
-// P13 (Task 4.1): VRAMBumpAllocator::alloc_at + direct CPU BAR <-> GPU bidirectional test simulation + fault injection + source pins.
+// P13: VRAMBumpAllocator::alloc_at + direct CPU BAR <-> GPU bidirectional test simulation + fault injection + source pins.
 struct FakeBarVram {
     std::map<uint64_t, uint32_t> mem;
     uint64_t vramStart = 0x8000000000ull;

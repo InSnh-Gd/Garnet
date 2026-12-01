@@ -1,4 +1,4 @@
-// test-metal3-counters-amp.m: live RX 9060 XT / reference Metal verification for Task 2.5
+// test-metal3-counters-amp.m: live RDNA 4 / reference Metal verification
 // (GPU Timestamp Counter Sampling: counterSets, supportsCounterSampling:, sampleTimestamps:gpuTimestamp:,
 // render/compute/blit sampleCountersInBuffer:atSampleIndex:withBarrier:, pass-descriptor
 // sampleBufferAttachments, resolveCounterRange:, blit resolveCounters:inRange:destinationBuffer:,

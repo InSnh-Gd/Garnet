@@ -7,7 +7,7 @@
 #endif
 
 /* =========================================================================
- * Wave 3.1: Primitive & Instance Motion Blur Pure-C Core (Task 4.1)
+ * Primitive & Instance Motion Blur Pure-C Core
  * ========================================================================= */
 
 #define RDNA4RT_MOTION_GEOM_MAGIC     UINT32_C(0x52544D47) /* 'RTMG' */

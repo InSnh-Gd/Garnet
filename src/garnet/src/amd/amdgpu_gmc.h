@@ -59,8 +59,7 @@ static constexpr uint64_t kAppleArenaCarveReserve = 256ull << 20;
 static constexpr uint64_t kVramHiTotalReserve     =
     kVramHiTailReserve + kAppleArenaCarveReserve;
 
-// ---- GFXHUB VMID-0 two-level page table (option B', notes/re/
-//      an internal review note Q3) ---------------------------------
+// ---- GFXHUB VMID-0 two-level page table (PDB0 alias) -----------------------
 //
 // 0-based VRAM addresses map via GFXHUB VMID-0 alias into MC 0x8000000000:
 //

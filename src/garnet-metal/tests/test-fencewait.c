@@ -334,12 +334,12 @@ int main(int argc, char **argv) {
         size_t iow_len = (iow && iow_end) ? (size_t)(iow_end - iow) : 0;
         char *iow_body = iow_len ? (char *)malloc(iow_len + 1) : NULL;
         if (iow_body) { memcpy(iow_body, iow, iow_len); iow_body[iow_len] = 0; }
-        CHECK("pin: Task A rdna4IOWritten linear IOSurface deferral preserved",
+        CHECK("pin: rdna4IOWritten linear IOSurface deferral preserved",
               iow_body != NULL &&
               strstr(iow_body, "[t rdna4IsIOS]") != NULL &&
               strstr(iow_body, "_scheduleAfterPublish = YES;") != NULL &&
               strstr(iow_body, "![t rdna4IOSLinear]") == NULL,
-              "Task A intact");
+              "linear IOSurface deferral intact");
         free(fw_body);
         free(iow_body);
     }

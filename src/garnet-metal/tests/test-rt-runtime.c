@@ -1,4 +1,4 @@
-// Pure-C host unit tests for garnet_rt_runtime.h and Task 7.3 runtime source pins.
+// Pure-C host unit tests for garnet_rt_runtime.h and RT runtime source pins.
 // Build (GCC):
 //   gcc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wsign-conversion -Werror src/garnet-metal/test-rt-runtime.c -o test-rt-runtime
 // Build (Clang ASan+UBSan):
@@ -346,7 +346,7 @@ static void test_ift_reflection_json(void) {
     CHECK(rdna4rtr_parse_ift_json(dup_tbl, strlen(dup_tbl), &r) == RDNA4RTR_ERR_DUPLICATE,
           "duplicate IFT table metal_index rejected");
 
-    // Wave 2 IFT ABI v2 reflection (abi_version=2, header_words=66) accepted; mismatched header rejected.
+    // IFT ABI v2 reflection (abi_version=2, header_words=66) accepted; mismatched header rejected.
     const char *v2_doc =
         "{\"intersection_function_tables\":{\"abi_version\":2,\"header_words\":66,"
         "\"tables\":[{\"param_index\":1,\"metal_index\":1,\"descriptor\":{\"set\":0,\"binding\":1,\"count\":1}}],"
@@ -566,7 +566,7 @@ static void test_ift_encoder_and_dispatch_sim(void) {
           "OOB slot 9 -> safe skip on AABB");
     rdna4rtr_ift_destroy(&t);
 
-    // 3. Wave 2 IFT ABI v2: 66-word header with attached_bda[31] + handle_id[] starting at word 66.
+    // 3. IFT ABI v2: 66-word header with attached_bda[31] + handle_id[] starting at word 66.
     rdna4rtr_ift_table_t t2;
     CHECK(rdna4rtr_ift_init_with_abi(&t2, 4u, 2u, 99u) == RDNA4RTR_ERR_ABI_MISMATCH,
           "invalid ABI version rejected");
@@ -1092,15 +1092,15 @@ static void test_source_pins(void) {
               strstr(impl, "rdna4_rt_prim_pool_push") != NULL &&
               strstr(impl, "rdna4_rt_qp_pool_pop") != NULL &&
               strstr(impl, "rdna4_rt_qp_pool_push") != NULL,
-              "Wave 4.1B GPU-timeline prim-data table, pooled snapshot/query-pool, and copy/compact rebase wired");
+              "GPU-timeline prim-data table, pooled snapshot/query-pool, and copy/compact rebase wired");
         CHECK(strstr(impl, "per-primitive data buffers are not supported") == NULL &&
               strstr(impl, "per-primitive-only refit without vertex data is unsupported") == NULL,
-              "Wave 4.1B removes legacy primitiveDataBuffer and PerPrimitiveData-only refit rejections");
+              "removes legacy primitiveDataBuffer and PerPrimitiveData-only refit rejections");
         CHECK(strstr(impl, "rdna4_rt_device_heap_as_size_align_with_size") != NULL &&
               strstr(impl, "rdna4_rt_heap_new_as_with_size") != NULL &&
               strstr(impl, "rdna4_rt_heap_new_as_with_descriptor") != NULL &&
               strstr(impl, "RDNA4_HEAP_RETIRE") != NULL,
-              "Wave 4.2 MTLHeap placement/automatic AS helpers and lifecycle retirement wired");
+              "MTLHeap placement/automatic AS helpers and lifecycle retirement wired");
         CHECK(strstr(impl, "RDNA4R.ok ? (rdna4dc_metal3_raytracing_supported(&m3) ? 1u : 0u) : 1u") != NULL,
               "pre-open supportsRaytracing reports RDNA4-guaranteed RT hw caps with radv_open=0");
         CHECK(strstr(impl, "intersectionFunctionTableOffset") != NULL &&
@@ -1110,7 +1110,7 @@ static void test_source_pins(void) {
               strstr(impl, "rdna4rt_state_apply_refit_ex") != NULL &&
               strstr(impl, "rdna4rt_blas_table_entry_t") != NULL &&
               strstr(impl, "rdna4GeomIftBase") != NULL,
-              "Wave 5 BLAS geometry intersectionFunctionTableOffset capture, propagation, and CPU+GPU TLAS combine wired");
+              "BLAS geometry intersectionFunctionTableOffset capture, propagation, and CPU+GPU TLAS combine wired");
         CHECK(strstr(impl, "GARNET_RT_MOTION") != NULL &&
               strstr(impl, "rdna4_rt_motion_enabled") != NULL &&
               strstr(impl, "rdna4_rt_ensure_motion_pipes") != NULL &&
@@ -1119,7 +1119,7 @@ static void test_source_pins(void) {
               strstr(impl, "RDNA4RT_PRIM_KIND_TLAS_MOTION") != NULL &&
               strstr(impl, "MTLAccelerationStructureMotionTriangleGeometryDescriptor") != NULL &&
               strstr(impl, "MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor") != NULL,
-              "Wave 3.2 runtime motion gate, pipelines, unit-box BLAS, motion BLAS/TLAS builders, and sidecars wired");
+              "runtime motion gate, pipelines, unit-box BLAS, motion BLAS/TLAS builders, and sidecars wired");
         free(impl);
     }
 
@@ -1133,7 +1133,7 @@ static void test_source_pins(void) {
 
     char *shd = read_source_file("src/garnet-metal/garnet_shaders.m", "garnet_shaders.m");
     char *spv = read_source_file("src/garnet-metal/garnet_spvcache.m", "garnet_spvcache.m");
-    CHECK(shd != NULL && spv != NULL, "read garnet_shaders.m and garnet_spvcache.m for Wave 4.1B pins");
+    CHECK(shd != NULL && spv != NULL, "read garnet_shaders.m and garnet_spvcache.m for prim-data pins");
     if (shd && spv) {
         CHECK(strstr(shd, "GARNETX_CAP_RT_PRIMITIVE_DATA") != NULL &&
               strstr(spv, "rtPrimDataTable") != NULL &&
@@ -1145,13 +1145,13 @@ static void test_source_pins(void) {
         CHECK(strstr(shd, "if (RDNA4R.shaderInt64)\n        caps.flags |= GARNETX_CAP_NATIVE_INT64;") != NULL,
               "R6: rdna4_rt_xlate_caps sets GARNETX_CAP_NATIVE_INT64 when RDNA4R.shaderInt64 is enabled");
         CHECK(strstr(shd, "GARNETX_CAP_RT_MOTION_BLUR") != NULL,
-              "Wave 3.2: garnet_shaders wires GARNETX_CAP_RT_MOTION_BLUR");
+              "garnet_shaders wires GARNETX_CAP_RT_MOTION_BLUR");
     }
     free(shd);
     free(spv);
 
     char *devm = read_source_file("src/garnet-metal/garnet_device.m", "garnet_device.m");
-    CHECK(devm != NULL, "read garnet_device.m for Wave 4.2 pins");
+    CHECK(devm != NULL, "read garnet_device.m for heap AS pins");
     if (devm) {
         CHECK(strstr(devm, "heapAccelerationStructureSizeAndAlignWithSize:") != NULL &&
               strstr(devm, "heapAccelerationStructureSizeAndAlignWithDescriptor:") != NULL,
@@ -1281,7 +1281,7 @@ static void test_source_pins(void) {
     char *tex = read_source_file("src/garnet-metal/garnet_textures.m", "garnet_textures.m");
     char *sr = read_source_file("src/garnet-metal/garnet_states_residency.m", "garnet_states_residency.m");
     char *heaps = read_source_file("src/garnet-metal/garnet_heaps.m", "garnet_heaps.m");
-    CHECK(tex != NULL && sr != NULL && heaps != NULL, "read garnet_textures.m, garnet_states_residency.m, and garnet_heaps.m for Wave 2 Bindless Bridges 1 & 2 pins");
+    CHECK(tex != NULL && sr != NULL && heaps != NULL, "read garnet_textures.m, garnet_states_residency.m, and garnet_heaps.m for Bindless Bridges 1 & 2 pins");
     if (tex && sr && heaps) {
         CHECK(strstr(tex, "rdna4_argument_resource_token_bindless(self, _dev, YES, YES)") != NULL,
               "Bridge 1: RDNA4Texture unifies uniqueIdentifier/gpuResourceID to 0x5244 token");
@@ -1289,7 +1289,7 @@ static void test_source_pins(void) {
               "Bridge 2: RDNA4SamplerState.gpuResourceID marks bindlessQueried");
         CHECK(strstr(heaps, "newAccelerationStructureWithSize:(NSUInteger)size offset:") != NULL &&
               strstr(heaps, "newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d offset:") != NULL,
-              "Wave 4.2: RDNA4Heap wires placement & automatic acceleration structure constructors");
+              "RDNA4Heap wires placement & automatic acceleration structure constructors");
     }
     free(tex);
     free(sr);
@@ -1336,7 +1336,7 @@ static void test_wave2_curve_caps_and_ift(void) {
     uint32_t kind = 99u;
     CHECK(rdna4rtr_infer_ift_kind_from_ir(curve_air_ir, strlen(curve_air_ir), "curve_anyhit", &kind) == 1 &&
           kind == RDNA4RTR_IFT_KIND_CURVE,
-          "Wave 0.1 curve_anyhit (!\"air.curve\", !\"air.curve_data\") -> Curve");
+          "curve_anyhit (!\"air.curve\", !\"air.curve_data\") -> Curve");
 
     /* Reflection JSON "Curve" / "CurveAnyHit" kind parsing. */
     rdna4rtr_ift_reflection_t r;

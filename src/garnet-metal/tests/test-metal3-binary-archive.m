@@ -1,4 +1,4 @@
-// test-metal3-binary-archive.m: live RX 9060 XT / reference Metal verification for Task 3.1
+// test-metal3-binary-archive.m: live RDNA 4 / reference Metal verification
 // (MTLBinaryArchive: addComputePipelineFunctionsWithDescriptor:, addRenderPipelineFunctionsWithDescriptor:,
 // addFunctionWithDescriptor:library:error:, tile pipeline refusal, serializeToURL:, reload in fresh archive,
 // MTLPipelineOptionFailOnBinaryArchiveMiss hit & miss, bit-exact compute+render GPU execution, and corrupt/tampered rejection).

@@ -1,4 +1,4 @@
-// Pure-C host unit tests for garnet_rt_accel.h (Task 7.1).
+// Pure-C host unit tests for garnet_rt_accel.h.
 // Build (GCC):
 //   gcc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wshadow -Wsign-conversion -Werror src/garnet-metal/test-rt-accel.c -lm -o test-rt-accel
 // Build (Clang ASan+UBSan):
@@ -422,7 +422,7 @@ static void test_tlas_and_instance_conversion(void) {
     tl.descriptor_type = RDNA4RT_INST_DESC_MOTION;
     CHECK(rdna4rt_validate_tlas_desc(&tl, 0, 0, &caps, &tp) == RDNA4RT_ERR_MOTION_UNSUPPORTED, "Motion TLAS gated off when unsupported");
 
-    /* Wave 3: Indirect instance descriptor conversion (72B) + Indirect TLAS descriptor + staging buckets + targeted barriers. */
+    /* Indirect instance descriptor conversion (72B) + Indirect TLAS descriptor + staging buckets + targeted barriers. */
     rdna4rt_mtl_instance_indirect_t ind0 = {
         .transform = {{ {1,0,0}, {0,1,0}, {0,0,1}, {7,8,9} }},
         .options = RDNA4RT_INST_OPT_OPAQUE,
@@ -838,7 +838,7 @@ static void test_wave4_prim_refit_and_barriers(void) {
     uint32_t pc[1] = { 8u };
     uint64_t topo = rdna4rt_topology_hash(sig, pc, 1u);
     CHECK(rdna4rt_state_apply_build(&blas, RDNA4RT_KIND_BLAS, 2048u, RDNA4RT_USAGE_REFIT, 1u, topo) == RDNA4RT_OK,
-          "build refittable BLAS for Wave 4 prim-refit test");
+          "build refittable BLAS for prim-refit test");
 
     /* options == 0 rejected. */
     CHECK(rdna4rt_state_can_refit(&blas, &blas, RDNA4RT_KIND_BLAS, 2048u, 1u, topo, 0u) == RDNA4RT_ERR_INVALID_ARG,

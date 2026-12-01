@@ -8,9 +8,9 @@
 #include "garnet_io_internal.h"
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal 3 Fast Resource Loading (Task 4.1): RDNA4IOFileHandle, RDNA4IOCommandQueue, RDNA4IOCommandBuffer.
+// Metal 3 Fast Resource Loading: RDNA4IOFileHandle, RDNA4IOCommandQueue, RDNA4IOCommandBuffer.
 //
-// Wave 2B GarnetDevice.m integration:
+// GarnetDevice.m integration:
 //   1. Include order in GarnetDevice.m: place after `#include "rdna4_gl_drawable_impl.m"`
 //      (after RDNA4Buffer, RDNA4Texture, RDNA4CommandQueue, rdna4_full_barrier, rdna4_oneshot,
 //      and rdna4_event_* / rdna4_schedule_kick are defined):

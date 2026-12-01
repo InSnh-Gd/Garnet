@@ -1,8 +1,6 @@
 //
-//  webkit_mmap_hook_pure.h — Pure, host-testable logic for Garnet's standalone
-//  kernel-version-independent _mac_file_check_mmap MACF hook (Option B).
-//
-//  Zero kernel headers, zero hardcoded offsets, zero kernel UUIDs:
+//  webkit_mmap_hook_pure.h — Kernel-version-independent _mac_file_check_mmap
+//  MACF hook resolution and validation logic:
 //    1. Parses Mach-O 64-bit LC_SYMTAB from /System/Library/Kernels/kernel.
 //    2. Computes and cross-verifies dual-anchor __TEXT slide against live KPI
 //       addresses (&current_proc and &vn_getpath).

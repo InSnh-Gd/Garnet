@@ -1,5 +1,5 @@
-// test-dynlib-vft.c: Pure-C host verification suite for Metal 3 dynamic libraries (Task 3.2,
-// '.grdl' container + Stage 2 SHA + exported symbol JSON) and visible function tables (Task 3.3,
+// test-dynlib-vft.c: Pure-C host verification suite for Metal 3 dynamic libraries
+// ('.grdl' container + Stage 2 SHA + exported symbol JSON) and visible function tables (
 // patch 0074 buffer layout + 'visible_function_tables' JSON parser + Footnote 10 exclusion +
 // runtime source pins).
 //

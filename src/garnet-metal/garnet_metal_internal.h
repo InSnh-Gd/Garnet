@@ -959,7 +959,7 @@ typedef struct {
     BOOL _iosLinearCached;   // Phase A4: _img is borrowed from RDNA4IC.li (release via rdna4_linimg_put, never vkDestroyImage)
     BOOL _vramSurfCached;    // Phase B: _img/_ibuf are borrowed from RDNA4VS (320 GB/s OPTIMAL hi-pool VRAM)
     uint64_t _vramSurfId;
-    _Atomic uint64_t _pathBSeedState; // Wave 4: packed (1<<32)|seed for WindowServer Path (b) upload elision
+    _Atomic uint64_t _pathBSeedState; // packed (1<<32)|seed for WindowServer Path (b) upload elision
     BOOL _led;   // build 16 (P5 Step 0): entered in the live-import ledger (removed in -dealloc)
     os_unfair_lock _fbLock;
     RDNA4TexFBCacheEnt _fbCache[4];

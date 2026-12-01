@@ -157,13 +157,13 @@
 @end
 
 // ---------------------------------------------------------------------------------------------------------------
-// Metal Sparse Textures & MTLResourceStateCommandEncoder (Task 5.3) over Vulkan vkQueueBindSparse / GFX12 PRT.
+// Metal Sparse Textures & MTLResourceStateCommandEncoder over Vulkan vkQueueBindSparse / GFX12 PRT.
 //
 // CRITICAL: NEVER enable MTLGPUFamilyApple6 (1006). Sparse textures work on Mac2/Metal3 via explicit
 // sparseTileSize* queries, sparse heaps, and MTLResourceStateCommandEncoder gated strictly on
 // rdna4dc_metal3_sparse_texture_ok() (which itself requires kernel ABI 1.13 RDNA4N_CAP_VM_PRT + RADV 0028).
 //
-// Wave 3 integration notes (do NOT edit existing files in Wave 2B):
+// Sparse texture integration notes:
 //   1. GarnetDevice.m:
 //      a) Place `#include "rdna4_sparse_impl.m"` after `#include "rdna4_gl_drawable_impl.m"`
 //         (after RDNA4Buffer, RDNA4Texture, RDNA4Heap, RDNA4Fence, RDNA4CommandBuffer, rdna4_oneshot,
@@ -215,8 +215,7 @@
 //      RDNA4SparseTexture subclasses RDNA4Texture (isSparse == YES, firstMipmapInTail, tailSizeInBytes),
 //      so all existing render/compute/blit encoders accept it via isKindOfClass:[RDNA4Texture class].
 //      RDNA4Heap (RDNA4SparseBacking) attaches a lazy 64 KiB backing pool for Private Automatic/Placement
-//      heaps; RDNA4SparseHeap natively backs MTLHeapTypeSparse. For residency sets, relax the temporary
-//      `isSparse` check in rdna4_residency_set_impl.inc once Wave 3 lands.
+//      heaps; RDNA4SparseHeap natively backs MTLHeapTypeSparse and is accepted by residency sets.
 // ---------------------------------------------------------------------------------------------------------------
 #ifndef RDNA4_SPARSE_IMPL_INC
 #define RDNA4_SPARSE_IMPL_INC
@@ -1348,7 +1347,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_cb_new_resource_state_encoder(R
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// MTLDevice sparse query & coordinate conversion helpers (called by GarnetDevice in Wave 3).
+// MTLDevice sparse query & coordinate conversion helpers (called by GarnetDevice).
 // Never opens RADV unexpectedly and NEVER claims MTLGPUFamilyApple6.
 // ---------------------------------------------------------------------------------------------------------------
 GARNET_INTERNAL __attribute__((unused)) NSUInteger rdna4_device_sparse_tile_size_in_bytes(void) {

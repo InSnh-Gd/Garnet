@@ -1,4 +1,4 @@
-// test-metal3-swizzle.m: live RX 9060 XT / reference Metal verification for Task 2.1
+// test-metal3-swizzle.m: live RDNA 4 / reference Metal verification
 // (MTLTextureDescriptor.swizzle, newTextureViewWithPixelFormat:...:swizzle:, composition,
 // Zero/One/BGRA/A8/Depth32Float sampling, and illegal swizzle usage refusal).
 // Build on macOS:

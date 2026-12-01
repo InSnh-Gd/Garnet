@@ -1206,7 +1206,7 @@ gmc_mmhub_gart_enable(DeviceContext &dev, GMCContext &gmc)
 }
 
 // ============================================================
-// GFXHUB VMID-0 PDB0 — option B' (an internal review note Q3).
+// GFXHUB VMID-0 PDB0 (two-level alias page table).
 //
 // Builds the one-page, 5-entry PDB0 described in amdgpu_gmc.h. Structure and
 // flags follow amdgpu_gmc_init_pdb0 (ref/linux-amdgpu/amdgpu_gmc.c:1140-1181)

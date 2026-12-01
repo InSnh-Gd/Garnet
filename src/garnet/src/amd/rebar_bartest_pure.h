@@ -1,5 +1,4 @@
-// rebar_bartest_pure.h - pure high-VRAM direct CPU BAR <-> GPU bidirectional test logic.
-// Header-only, C++17, no kernel types, no hardware access; compiled by both Garnet.kext and host unit tests.
+// rebar_bartest_pure.h - high-VRAM direct CPU BAR <-> GPU bidirectional test logic.
 //
 // Invariants:
 //   - Direct CPU BAR0 access ONLY (WC drain + HDP flush). NEVER falls back to MM_INDEX.

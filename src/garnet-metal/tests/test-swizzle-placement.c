@@ -1,5 +1,5 @@
 // test-swizzle-placement.c: pure-C host unit tests + assembled GarnetDevice.m source pins
-// for Task 2.1 (Texture Swizzle) and Task 2.2 (MTLHeapTypePlacement).
+// for Texture Swizzle and MTLHeapTypePlacement.
 // Build/run:
 //   cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Isrc/garnet-metal -o "$TMPDIR/test-swizzle-placement" src/garnet-metal/test-swizzle-placement.c
 //   "$TMPDIR/test-swizzle-placement" [assembled-dir]

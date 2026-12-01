@@ -35,7 +35,7 @@ __attribute__((constructor)) static void rdna4_cienv_ctor(void) {
     else if (r == RDNA4CE_ALREADY_SET) RDNA4_ONCE("cienv: " RDNA4CE_VAR " is already set in this process (=%s); left alone", getenv(RDNA4CE_VAR));
     else RDNA4_ONCE_WARN("cienv: setenv " RDNA4CE_VAR " failed (errno %d)", errno);
 }
-// 0.0.641 (G4 review LOW) kept, bundle build 6 (C1 finding A): the dump area is /tmp/rdna4m (sticky 01777 parent, rdna4g_dumproot_ok) and every uid dumps into ITS OWN subdirectory /private/tmp/garnet-xlate/<euid> (0700, a
+// Dump root is /private/tmp/garnet-xlate (sticky 01777 parent, rdna4g_dumproot_ok) and each uid dumps into /private/tmp/garnet-xlate/<euid> (0700, a
 // real directory owned by the caller, rdna4g_dumpdir_ok). No chmod ever follows a symlink; any failed check skips the dump (and says so once per reason in the log). The translate daemon's
 // account is granted list+search on the subdirectory by an ACL entry on the open directory descriptor (garnet_dumpacl.h); a failed grant is logged and the dump still happens.
 GARNET_INTERNAL int rdna4_dump_dir_ready(char *sub, size_t subn) {

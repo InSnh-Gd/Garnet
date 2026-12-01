@@ -1,4 +1,4 @@
-// test-metal3-raytracing.m: live macOS / RX 9060 XT verification for Task 7.3
+// test-metal3-raytracing.m: live macOS / RDNA 4 verification
 // (Hardware Ray Tracing Runtime Binding & MTLIntersectionFunctionTable:
 //  honest capability queries, compute ray query hit/miss/mask/instance transform/userID/barycentrics,
 //  compacted & refit BLAS/TLAS traversal, argument-buffer 64-bit BDA AS traversal,

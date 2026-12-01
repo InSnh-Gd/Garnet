@@ -1,12 +1,12 @@
 // Host test of garnet_gl_surface_pure.h plus source pins on assembled GarnetDevice.m.
 // Build/run from repo root (dev host):
 //   python3 src/garnet-metal/assemble-device.py src/garnet-metal/GarnetDevice.m \
-//     --output temp/scratch/garnet-assembled-device.m
+//     --output "${TMPDIR:-/tmp}/garnet-assembled-device.m"
 //   clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-//     -Isrc/garnet-metal -o src/garnet/build-host-rdna4/test-gl-surface \
-//     src/garnet-metal/test-gl-surface.c
-//   ./src/garnet/build-host-rdna4/test-gl-surface \
-//     temp/scratch/garnet-assembled-device.m src/garnet-metal
+//     -Isrc/garnet-metal -o "${TMPDIR:-/tmp}/test-gl-surface" \
+//     src/garnet-metal/tests/test-gl-surface.c
+//   "${TMPDIR:-/tmp}/test-gl-surface" \
+//     "${TMPDIR:-/tmp}/garnet-assembled-device.m" src/garnet-metal
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

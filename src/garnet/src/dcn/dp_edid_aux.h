@@ -1,7 +1,6 @@
-// dp_edid_aux.h — Pure DCN 4.1 active-output detector, spec-compliant DP AUX
+// dp_edid_aux.h — DCN 4.1 active-output detector, spec-compliant DP AUX
 // I2C-over-AUX E-DDC reader (blocks 0..3 with 0x30 segment pointer), and DPCD
 // capability reader (DP 1.4 / DSC 1.2a / DP 2.1 UHBR).
-// Header-only, C++17, no kernel/IOKit dependencies; host-tested in dp_edid_aux_test.cpp.
 #pragma once
 
 #include <stddef.h>

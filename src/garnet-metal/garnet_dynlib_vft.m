@@ -8,12 +8,12 @@
 #include "garnet_shaders_internal.h"
 
 // ---------------------------------------------------------------------------------------------------------------
-// RDNA4DynamicLibrary (Task 3.2, Metal 3 MTLDynamicLibrary) and
-// RDNA4FunctionHandle / RDNA4VisibleFunctionTable (Task 3.3, Metal 3 MTLVisibleFunctionTable).
+// RDNA4DynamicLibrary (Metal 3 MTLDynamicLibrary) and
+// RDNA4FunctionHandle / RDNA4VisibleFunctionTable (Metal 3 MTLVisibleFunctionTable).
 // Backed by '.grdl' container codec (garnet_dynlib_vft.h), garnetxlate Stage 2 FFI (0073/0074),
 // and host-coherent Shared RDNA4Buffer storage matching 0074 (`word[0]=slot_count, word[1+slot]=handle_id`).
 //
-// Wave 3B integration checklist:
+// GarnetDevice integration notes:
 //   1. GarnetDevice.m:
 //      a) Place right after `#include "rdna4_binary_archive_impl.m"` (before render/compute pipelines):
 //           #include "rdna4_dynlib_vft_impl.m"
@@ -26,7 +26,7 @@
 //             rdna4_add_protocols([RDNA4VisibleFunctionTable class], n, 2, "RDNA4VisibleFunctionTable"); }
 //      c) Wire MTLDevice dynamic library factories in @implementation GarnetDevice (keep
 //         supportsDynamicLibraries / supportsRenderDynamicLibraries / supportsFunctionPointers /
-//         supportsFunctionPointersFromRender returning NO until live verification / Task 8.2):
+//         supportsFunctionPointersFromRender capability gates):
 //           - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
 //               return (id<MTLDynamicLibrary>)[[RDNA4DynamicLibrary alloc] initWithDevice:self library:library error:error];
 //           }
@@ -734,7 +734,7 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID(_backing ? [_backing gpuAddress] : rdna4_resource_
 @end
 
 // =================================================================================================
-// Pipeline & Footnote 10 integration helpers (used by Wave 3B compute/render/mesh pipeline wiring)
+// Pipeline & Footnote 10 integration helpers (compute/render/mesh pipeline wiring)
 // =================================================================================================
 static _Atomic uint64_t rdna4_vft_owner_seq;
 

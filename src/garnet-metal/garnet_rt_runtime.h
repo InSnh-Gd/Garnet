@@ -54,7 +54,7 @@
 #define GARNETX_CAP_RT_MOTION_BLUR          (1u << 14)
 #endif
 
-// Exact Wave 4.1 RT primitiveDataBuffer lookup table ABI (shared bit-for-bit with garnetxlate).
+// Exact RT primitiveDataBuffer lookup table ABI (shared bit-for-bit with garnetxlate).
 #define RDNA4RT_PRIM_DATA_BINDING            UINT32_C(676)
 #define RDNA4RT_PRIM_DATA_STAGE_TABLE_BYTES  UINT32_C(264)
 #define RDNA4RT_PRIM_TABLE_CAP               UINT32_C(4096)
@@ -76,7 +76,7 @@ _Static_assert((RDNA4RT_PRIM_TABLE_CAP & (RDNA4RT_PRIM_TABLE_CAP - 1u)) == 0u &&
                RDNA4RT_PRIM_TABLE_MASK == RDNA4RT_PRIM_TABLE_CAP - 1u,
                "RT prim table capacity must be power-of-two");
 
-// Exact 0077 / Wave 2 IFT buffer ABI constants:
+// Exact IFT buffer ABI constants:
 //   ABI v1: word[0]=slot_count, word[1+slot]=handle_id
 //   ABI v2: word[0]=slot_count, word[1]=2, word[2]=attached_buf_mask, word[3]=0,
 //           word[4..65]=u64 attached_bda[31] (lo, hi), word[66+slot]=handle_id
@@ -1533,7 +1533,7 @@ static inline rdna4rtr_status_t rdna4rtr_ift_read_attached_bda(const uint32_t *w
     return RDNA4RTR_OK;
 }
 
-// Host mirror of 0077 / Wave 2 ray_query_air.rs IFT lookup + dispatch switch (for unit verification).
+// Host mirror of ray_query_air.rs IFT lookup + dispatch switch (for unit verification).
 typedef enum {
     RDNA4RTR_DISPATCH_CONFIRM_TRIANGLE = 0, // handle_id==0 on triangle -> OpRayQueryConfirmIntersectionKHR
     RDNA4RTR_DISPATCH_SKIP_AABB        = 1, // handle_id==0 on AABB -> safe skip (no confirm)
@@ -1709,7 +1709,7 @@ static inline int rdna4rtr_arg_kind_is_rt(rdna4rtr_arg_kind_t k) {
 }
 
 // =================================================================================================
-// 8. Wave 4.1 RT Per-Primitive Data Lookup Table ABI (Binding 676 + Device-Wide Open-Address Hash)
+// 8. RT Per-Primitive Data Lookup Table ABI (Binding 676 + Device-Wide Open-Address Hash)
 // =================================================================================================
 
 typedef struct {

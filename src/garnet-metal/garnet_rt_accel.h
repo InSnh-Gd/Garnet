@@ -1885,7 +1885,7 @@ static inline rdna4rt_err_t rdna4rt_scan_indirect_as_ids(
     return RDNA4RT_OK;
 }
 
-/* Wave 4.1B: BLAS primitiveDataBuffer validation, GPU snapshot layout, and copy/compact header rebase. */
+/* BLAS primitiveDataBuffer validation, GPU snapshot layout, and copy/compact header rebase. */
 #define RDNA4RT_PRIM_DATA_ALIGN       UINT64_C(4)
 #define RDNA4RT_PRIM_SLICE_ALIGN      UINT64_C(16)
 #define RDNA4RT_PRIM_UPDATE_BUF_MAX   UINT64_C(65536)
@@ -2052,7 +2052,7 @@ static inline rdna4rt_err_t rdna4rt_blas_prim_rebase_headers(
     return RDNA4RT_OK;
 }
 
-/* Wave 4.2: MTLHeap placement & automatic acceleration structure size/align/offset validation. */
+/* MTLHeap placement & automatic acceleration structure size/align/offset validation. */
 #define RDNA4RT_HEAP_AS_ALIGN         RDNA4RT_AS_SIZE_ALIGN
 #define RDNA4RT_HEAP_STORAGE_SHARED   UINT32_C(0)
 #define RDNA4RT_HEAP_STORAGE_MANAGED  UINT32_C(1)

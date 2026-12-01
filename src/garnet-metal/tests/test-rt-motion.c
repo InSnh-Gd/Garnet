@@ -59,7 +59,7 @@ static void test_wave3_motion_blur_math_layout_and_oracles(void) {
           sizeof(rdna4rt_motion_tlas_inst_t) == 64u &&
           RDNA4RT_MOTION_GEOM_MAGIC == UINT32_C(0x52544D47) &&
           RDNA4RT_MOTION_TLAS_MAGIC == UINT32_C(0x52544D54),
-          "Wave 3.1 motion blur ABI sizes and magic constants pinned");
+          "motion blur ABI sizes and magic constants pinned");
 
     /* 2. rdna4rt_motion_time_eval across t in {-0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25}. */
     {

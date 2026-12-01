@@ -1,4 +1,4 @@
-// test-metal3-rt-curves.m: live macOS / RX 9060 XT verification for Wave 2.3
+// test-metal3-rt-curves.m: live macOS / RDNA 4 curve geometry verification
 // (MTLAccelerationStructureCurveGeometryDescriptor: Linear/Bezier/CatmullRom/BSpline bases,
 //  Round & Flat curve types, None/Disk/Sphere end caps, Float3/Half3 control points, Float/Half radii,
 //  10,000-ray randomized exact-oracle comparison against garnet_rt_curves.h CPU analytic solver,

@@ -1,4 +1,4 @@
-// test-metal3-placement-heap.m: live RX 9060 XT / reference Metal verification for Task 2.2
+// test-metal3-placement-heap.m: live RDNA 4 / reference Metal verification
 // (MTLHeapTypePlacement: newBufferWithLength:options:offset:, newTextureWithDescriptor:offset:,
 // heapOffset, explicit-offset aliasing after sync, alignment/bounds refusal, accounting & teardown).
 // Build on macOS (verify both -O0 and -O2 for ARC lifetime):

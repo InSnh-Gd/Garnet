@@ -192,7 +192,7 @@ int main() {
 	expect_u("makePrimaryView passes validate_primary",
 	         rdna4peer::validate_primary(snap, pv), rdna4peer::kOk);
 
-	// 5. High 64-bit 16 GiB BAR0 aperture & snapshot agreement checks (Task 3.3).
+	// 5. High 64-bit 16 GiB BAR0 aperture & snapshot agreement checks.
 	{
 		const uint64_t hiBar = 0x7C00000000ull;
 		const uint64_t bar16G = 16ull << 30;

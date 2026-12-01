@@ -1,9 +1,9 @@
 //
 //  webkit_mmap_hook.hpp — Modular seam for Garnet's WebKit executable-mmap hook.
 //
-//  Currently backed by Garnet's standalone version-independent MACF hook
-//  (webkit_mmap_hook.cpp). Designed so a future Lilu migration can swap only
-//  the hook installation backend without touching GarnetDriver or policy logic.
+//  Backed by Garnet's standalone version-independent MACF hook
+//  (webkit_mmap_hook.cpp), keeping hook installation separate from
+//  GarnetDriver and policy logic.
 //
 #ifndef Garnet_webkit_mmap_hook_hpp
 #define Garnet_webkit_mmap_hook_hpp

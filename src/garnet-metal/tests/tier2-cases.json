@@ -435,9 +435,6 @@
           "sampler-coordinate-state"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/sampler-reference-execution-r2.log"
-      ],
       "backend_gap": "A missing compare-enabled representation or unsupported anisotropy must fail visibly; the coordinate support checks are host-only, and an explicitly requested capture-only AIR run is not a PASS oracle."
     },
     {
@@ -638,11 +635,6 @@
       "known_failure": {
         "status": "open",
         "observation": "system Metal full execution reproduced actual=23 expected=22 at pixel=(3,1) channel=0 in quad-reference-r2; the earlier RDNA4 candidate observed the same mismatch",
-        "evidence": [
-          "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-reference-r2.log",
-          "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-lod-reference-r5.log",
-          "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-lod-candidate-r5.log"
-        ],
         "analysis": "Uniform-selection and explicit-gradient controls pass on both endpoints. That localizes the mismatch to the divergent implicit path or the fixture coordinate/mip oracle, not to the sampler clamp or texture upload. A shared failure is not a PASS, and the expected value or tolerance must not be changed to hide it in this task."
       },
       "backend_gap": "quadDivergentImplicitLod=false requires the planned explicit-gradient lowering; until then this case remains an open failure, not a capability skip."
@@ -683,12 +675,7 @@
           "argument-quad-lod-uniform-bundle"
         ]
       },
-      "backend_gap": "A backend that mishandles uniform implicit LOD must fail; this control cannot certify divergent-resource derivative lowering.",
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-reference-r2.log",
-        "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-uniform-reference-r1.log",
-        "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-uniform-candidate-r1.log"
-      ]
+      "backend_gap": "A backend that mishandles uniform implicit LOD must fail; this control cannot certify divergent-resource derivative lowering."
     },
     {
       "id": "T02.quad-explicit-gradient-control",
@@ -726,12 +713,7 @@
           "argument-quad-lod-gradient-bundle"
         ]
       },
-      "backend_gap": "Explicit-gradient support is only a control; missing or incorrect non-uniform implicit-LOD lowering remains a visible failure.",
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-reference-r2.log",
-        "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-grad-reference-r1.log",
-        "logs/rdna4-metal2/20261106-depth-comparison/guest-red-and-quad-controls-r1.tar!quad-grad-candidate-r1.log"
-      ]
+      "backend_gap": "Explicit-gradient support is only a control; missing or incorrect non-uniform implicit-LOD lowering remains a visible failure."
     },
     {
       "id": "A05.simulated-layout-postpass",
@@ -808,10 +790,6 @@
           "sampler-compare-bundle"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/sampler-compare-reference-r2.log",
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/sampler-compare-candidate-r5-r1.log"
-      ],
       "backend_gap": "Comparison must use a real compare sampler representation; an AIR capture or ordinary-only sampler is not an execution PASS."
     },
     {
@@ -890,11 +868,6 @@
           "sampler-retire-writer-epochs-bundle"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/writer-epochs-r3/logs/reference-writer-epochs.log",
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/writer-epochs-candidate-r5-r1.log",
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/writer-epochs-r5-r2.log"
-      ],
       "backend_gap": "The selectable writer-only case reports scan_budget=not_run. It cannot replace the full 128-unique-decoy scan-budget case; the latest abandoned-copy run failed and must remain visible until a new pass."
     },
     {
@@ -931,9 +904,6 @@
           "private-retire-layout"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/source-preflight-r9-logs/test-argument-private-retire.log"
-      ],
       "backend_gap": "Layout-only does not execute blit/device copies, sampler summary publication or retirement."
     },
     {
@@ -1017,9 +987,6 @@
           "private-summary-runtime"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/private-summary-r10-r1/logs/run-sudo.log"
-      ],
       "source_file": "test-argument-private-summary.m",
       "backend_gap": "This runtime-only case has no MSL/AIR translator or ABI8 acceptance and does not include the later summary producer postcase."
     },
@@ -1060,9 +1027,6 @@
         ]
       },
       "source_file": "test-argument-submit-faults.m",
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/RESULT-r14-r18-checkpoints.md"
-      ],
       "backend_gap": "Fault injection is host-only and cannot prove real Vulkan delivery, driver failure behavior or target-GPU quarantine."
     },
     {
@@ -1137,9 +1101,6 @@
           "sampler-api-reject"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/sampler-tests/api-reject/STRICT-COMPILE.txt"
-      ],
       "source_file": "test-sampler-api-reject.m",
       "backend_gap": "The strict compile does not by itself prove runtime rejection counters; the selectable host check must run. Comparison retry remains covered by the sampler-runtime case."
     },
@@ -1180,9 +1141,6 @@
           "sampler-metadata"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/sampler-metadata-r5-r1.log"
-      ],
       "source_file": "test-sampler-metadata.m",
       "backend_gap": "The runner requires an explicit --metadata-samples directory and is frozen to the five r2 actual samples. It does not automatically consume r3 ABI8 samples, and captured metadata cannot prove pipeline execution or descriptor binding on a GPU."
     },
@@ -1226,9 +1184,6 @@
           "sampler-coordinates-bundle"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/sampler-coordinates-reference-r2.log"
-      ],
       "source_file": "test-sampler-coordinates.m",
       "backend_gap": "No RDNA4 full candidate log is registered yet; reference success cannot stand in for candidate execution."
     },
@@ -1315,9 +1270,6 @@
           "sampler-coordinate-state"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/source-preflight-r9-logs/test-sampler-coordinate-runtime.log"
-      ],
       "backend_gap": "These host checks cannot establish coordinate sampling, descriptor binding or target-GPU support."
     },
     {
@@ -1357,15 +1309,9 @@
           "quad-margin-implicit-bundle"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-margin-reference-r1.log"
-      ],
       "known_failure": {
         "status": "open",
         "observation": "system Metal reported mode=image-only sampling=implicit flip=1 pixel=(3,2) channel=0 actual=23 expected=21",
-        "evidence": [
-          "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-margin-reference-r1.log"
-        ],
         "analysis": "The old expected value and tolerance remain unchanged. This selector must report FAIL until the fixture or implementation is corrected with independent evidence."
       },
       "source_file": "test-argument-quad-margin.m",
@@ -1446,10 +1392,6 @@
           "quad-margin-gradient-bundle"
         ]
       },
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-margin-sampling-r2/logs/reference-gradient.log",
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/quad-margin-sampling-r2/logs/candidate-gradient.log"
-      ],
       "source_file": "test-argument-quad-margin.m",
       "backend_gap": "Gradient control success does not close implicit divergent LOD or bias1."
     },
@@ -1961,10 +1903,7 @@
       "backend_gap": "Candidate success does not resolve the system-reference mismatch. Controls do not replace this original divergent implicit oracle.",
       "known_failure": {
         "status": "open",
-        "observation": "system Metal sampler implicit actual=13 expected=11",
-        "evidence": [
-          "logs/rdna4-metal2/20261106-tier2-implementation/native/RESULT-r14-r18-checkpoints.md"
-        ]
+        "observation": "system Metal sampler implicit actual=13 expected=11"
       }
     },
     {
@@ -2005,10 +1944,7 @@
       "backend_gap": "Candidate success does not resolve the system-reference mismatch. Controls do not replace this original divergent implicit oracle.",
       "known_failure": {
         "status": "open",
-        "observation": "system Metal image implicit actual=23 expected=21",
-        "evidence": [
-          "logs/rdna4-metal2/20261106-tier2-implementation/native/RESULT-r14-r18-checkpoints.md"
-        ]
+        "observation": "system Metal image implicit actual=23 expected=21"
       }
     },
     {
@@ -2047,10 +1983,7 @@
         ]
       },
       "source_file": "test-argument-quad-margin.m",
-      "backend_gap": "Paired control PASS isolates coordinate/explicit-LOD behavior; it does not close the original sampler/image implicit reference failures.",
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/RESULT-r14-r18-checkpoints.md"
-      ]
+      "backend_gap": "Paired control PASS isolates coordinate/explicit-LOD behavior; it does not close the original sampler/image implicit reference failures."
     },
     {
       "id": "T02.quad-margin-control-lod1",
@@ -2088,10 +2021,7 @@
         ]
       },
       "source_file": "test-argument-quad-margin.m",
-      "backend_gap": "Paired control PASS isolates coordinate/explicit-LOD behavior; it does not close the original sampler/image implicit reference failures.",
-      "evidence": [
-        "logs/rdna4-metal2/20261106-tier2-implementation/native/RESULT-r14-r18-checkpoints.md"
-      ]
+      "backend_gap": "Paired control PASS isolates coordinate/explicit-LOD behavior; it does not close the original sampler/image implicit reference failures."
     },
     {
       "id": "PROJECT.null-shape-reflection",
@@ -3927,9 +3857,6 @@
       "known_failure": {
         "status": "open",
         "observation": "system Metal state=0 resource=0 pixel=5,2 channel=0 actual=24 expected=22",
-        "evidence": [
-          "logs/rdna4-metal2/20261111-fragment-exits/fragment-exits-final-r1/argument-fragment-flow-runtime-coordinate-discard-reference.log"
-        ],
         "analysis": "Candidate and the matching explicit-Grad controls pass the independent fixed mip oracle. Reference implicit sampling remains a failure; neither tolerance nor expected values are changed."
       }
     },
@@ -3977,9 +3904,6 @@
       "known_failure": {
         "status": "open",
         "observation": "system Metal state=0 resource=0 pixel=3,2 channel=0 actual=24 expected=23",
-        "evidence": [
-          "logs/rdna4-metal2/20261111-fragment-exits/fragment-exits-final-r1/argument-fragment-flow-runtime-coordinate-continue-reference.log"
-        ],
         "analysis": "Candidate and the matching explicit-Grad controls pass the independent fixed mip oracle. Reference implicit sampling remains a failure; neither tolerance nor expected values are changed."
       }
     },
@@ -4070,9 +3994,6 @@
       "known_failure": {
         "status": "open",
         "observation": "system Metal state=0 resource=0 pixel=3,2 channel=0 actual=24 expected=23",
-        "evidence": [
-          "logs/rdna4-metal2/20261111-fragment-exits/fragment-exits-final-r1/argument-fragment-flow-runtime-coordinate-affine-reference.log"
-        ],
         "analysis": "Candidate and the matching explicit-Grad controls pass the independent fixed mip oracle. Reference implicit sampling remains a failure; neither tolerance nor expected values are changed."
       }
     },

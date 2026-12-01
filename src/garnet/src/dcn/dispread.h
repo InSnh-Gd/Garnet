@@ -258,7 +258,7 @@ static inline int rdna4dr_ddc_arg_ok(uint64_t arg)
 static inline uint64_t rdna4dr_ddc_arg(uint32_t line, uint32_t block, uint32_t page) { return (uint64_t)block | ((uint64_t)line << 8) | ((uint64_t)page << 16); }
 
 // ---- scdcread (0.0.633) -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// The HDMI 2.0 Status and Control Data Channel lives at I2C slave 0x54 (Linux dc_hdmi_types.h HDMI_SCDC_ADDRESS). The HF-VSDB of the monitor B SINK-C' EDID says SCDC is present (notes/logs/runs/m1-622/ddc.txt line 3 block 1).
+// The HDMI 2.0 Status and Control Data Channel lives at I2C slave 0x54 (Linux dc_hdmi_types.h HDMI_SCDC_ADDRESS) when advertised by the sink HF-VSDB.
 // scdcread contract: lines 2 and 3 ONLY (as ddcread); offsets 0x00..0x5F ONLY with off + len <= 0x60 (the sink version, TMDS config, scrambler status, status flags and the character error counters live there;
 // nothing above 0x5F is ever addressed); 1..16 bytes. The ONLY bus write is the 1-byte register offset to address 0x54 (bus byte 0xA8); then a repeated-start read from 0xA9 (STOP after it). Nothing is ever
 // written INTO the sink: the SCDC write registers (0x02, 0x10, 0x20, 0x30, ...) cannot be reached because a write transaction carries the offset byte and nothing else.

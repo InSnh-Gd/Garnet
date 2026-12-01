@@ -102,7 +102,7 @@ static inline int garnet_qp_ws_needs_completion_wait(int is_ws, int no_ws_comple
     return is_frame && (!scanout_active || dlate);
 }
 
-// Compute encoder barrier policy (Wave 9):
+// Compute encoder barrier policy:
 //   MTLDispatchTypeSerial (0): defer a compute-only barrier to the next direct
 //   dispatch, skipping DRAW_INDIRECT / PFP_SYNC_ME / WB_L2 so 4 MiB GL2 and
 //   32 MiB Infinity Cache (MALL) stay warm. Indirect dispatches and endEncoding
