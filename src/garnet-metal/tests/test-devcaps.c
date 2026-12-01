@@ -118,6 +118,29 @@ int main(void) {
     CHECK("composite discovery does not confuse current budget with logical length",
         rdna4dc_from_native_memory(&native, 0).buffer_length == 8 * GIB &&
         !rdna4dc_from_native_memory(&native, 0).allocation_budget);
+
+    // RX 9060 XT 8 GB & RX 9070 GRE 12 GB native memory snapshots stay bounded by real VRAM (never overcommit).
+    {
+        rdna4dc_native_memory rx9060_8g = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+            .physical = 8112 * MIB, .pool = 7500 * MIB, .visible = 7400 * MIB,
+            .application_budget = 6400 * MIB, .max_buffer = UINT64_C(0xfffffffc),
+            .composite_max_buffer = 7500 * MIB };
+        rdna4dc_caps c8 = rdna4dc_from_native_memory(&rx9060_8g, 0);
+        CHECK("RX 9060 XT 8 GB caps working_set to app budget and max_buffer to pool (< 8 GiB)",
+            rdna4dc_native_memory_valid(&rx9060_8g) &&
+            c8.working_set == 6400 * MIB && c8.allocation_budget == 6400 * MIB &&
+            c8.buffer_length == 7500 * MIB && rdna4dc_from_native_memory(&rx9060_8g, 1).working_set == 7500 * MIB);
+
+        rdna4dc_native_memory rx9070_gre = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+            .physical = 12208 * MIB, .pool = 11600 * MIB, .visible = 11500 * MIB,
+            .application_budget = 10400 * MIB, .max_buffer = UINT64_C(0xfffffffc),
+            .composite_max_buffer = 8 * GIB };
+        rdna4dc_caps c12 = rdna4dc_from_native_memory(&rx9070_gre, 0);
+        CHECK("RX 9070 GRE 12 GB caps working_set below 12 GiB and composite buffer at 8 GiB",
+            rdna4dc_native_memory_valid(&rx9070_gre) &&
+            c12.working_set == 10400 * MIB && c12.allocation_budget == 10400 * MIB &&
+            c12.buffer_length == 8 * GIB && rdna4dc_from_native_memory(&rx9070_gre, 1).working_set == 11600 * MIB);
+    }
     const uint64_t invalid_composite[] = {UINT64_MAX, 16 * GIB, 9 * GIB, GIB};
     for (size_t i = 0; i < sizeof invalid_composite / sizeof invalid_composite[0]; i++) {
         native.composite_max_buffer = invalid_composite[i];

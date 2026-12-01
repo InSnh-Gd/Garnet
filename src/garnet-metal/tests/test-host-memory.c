@@ -480,6 +480,8 @@ static void suite_bar_policy(void) {
     CHECK("bar fullMode small bar0", p.full_bar == 0 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
     p = garnet_bar_choose_policy(1, 8192, 0, 0);
     CHECK("bar 8G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
+    p = garnet_bar_choose_policy(1, 12288, 0, 0);
+    CHECK("bar 12G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
     p = garnet_bar_choose_policy(1, 16384, 0, 0);
     CHECK("bar 16G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
     p = garnet_bar_choose_policy(1, 16384, 1, 0);

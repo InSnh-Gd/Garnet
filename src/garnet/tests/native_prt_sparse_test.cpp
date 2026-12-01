@@ -57,7 +57,17 @@ constexpr uint32_t kArenaBlocks = (uint32_t)(kPtCap / 16384u);
 constexpr uint32_t kArenaBlockBytes = 16384u;
 constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;
 
-struct DeviceContext { size_t bar0Size = 0; };
+struct DeviceContext { size_t bar0Size = 0; uint64_t vramLimit = 0; uint64_t vramSizeBytes = 0; };
+static inline uint64_t bar0_cpu_bound(const DeviceContext &ctx) {
+    uint64_t cap = static_cast<uint64_t>(ctx.bar0Size);
+    if (ctx.vramLimit != 0 && ctx.vramLimit < cap) cap = ctx.vramLimit;
+    if (ctx.vramSizeBytes != 0 && ctx.vramSizeBytes < cap) cap = ctx.vramSizeBytes;
+    return cap;
+}
+static inline bool bar0_range_ok(const DeviceContext &ctx, uint64_t offset, uint64_t bytes) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    return offset <= bound && bytes <= bound - offset;
+}
 struct VRAMAllocation { uint64_t gpu_va = 0; void *cpu_ptr = nullptr; uint64_t size = 0; uint64_t alignment = 0; };
 struct VRAMBumpAllocator {
     uint64_t total = 0, freeBytes = 0, nextVa = 0x1000;
@@ -104,16 +114,16 @@ static DeviceContext gDevStore;
 
 static inline uint64_t pa_of_mc(uint64_t mc) { return gCtx->gmc.vram_base_offset + mc - gCtx->gmc.vram_start; }
 static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byte_offset) {
-    if (byte_offset + 8 > ctx.bar0Size) return ~0ULL;
+    if (!bar0_range_ok(ctx, byte_offset, 8)) return ~0ULL;
     auto it = gBarMem.find(byte_offset);
     return it == gBarMem.end() ? 0ull : it->second;
 }
 static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
-    if (byte_offset + 8 > ctx.bar0Size) return;
+    if (!bar0_range_ok(ctx, byte_offset, 8)) return;
     gBarMem[byte_offset] = value;
 }
 static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vram_byte_offset, uint32_t pattern, uint64_t size_bytes) {
-    if (vram_byte_offset + size_bytes > ctx.bar0Size) return;
+    if (!bar0_range_ok(ctx, vram_byte_offset, size_bytes)) return;
     uint64_t pat64 = ((uint64_t)pattern << 32) | pattern;
     for (uint64_t o = 0; o < size_bytes; o += 8) gBarMem[vram_byte_offset + o] = pat64;
 }

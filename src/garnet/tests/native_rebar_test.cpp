@@ -879,10 +879,128 @@ static void p14_smallbar_fallback(const std::string &root) {
            "P14 pin: mapVramAperture invokes plan_bar0_with_fallback and publishes FullFallback properties");
 }
 
+// P15: Multi-SKU VRAM/BAR0 matrix for RX 9060 XT 8 GB, RX 9070 XT 16 GB, and RX 9070 GRE 12 GB (12 GiB VRAM inside 16 GiB BAR0).
+static void p15_multi_sku_vram() {
+    const uint64_t vramStart = 0x8000000000ull;
+    const uint64_t bar0Phys  = 0x7C00000000ull;
+    const uint64_t visFloor  = kBase + kVisAllocOffset;
+    uint64_t phys = 0;
+
+    // 1) RX 9060 XT 8 GB (8112 MiB live RCC_CONFIG_MEMSIZE) — Full-BAR 8 GiB & Small-BAR 256 MiB.
+    {
+        constexpr uint64_t kVram8G = 8112 * MiB;
+        PlanIn full = mk(8 * GiB, 8 * GiB);
+        full.vramBytes = kVram8G;
+        full.mapCap = kMaxBar0Full;
+        full.requireFullBar = true;
+        const PlanOut fo = plan_bar0(full);
+        expect(fo.ok && fo.mapLen == 8 * GiB && fo.vramLimit == kVram8G - kReserve - kLimitSlack,
+               "P15: RX 9060 XT 8 GB Full-BAR maps 8 GiB with vramLimit below 8112 MiB");
+
+        const Pools fp = pool_sizes(kBase, kVisAllocOffset, fo.vramLimit, kVram8G, kReserve);
+        expect(fp.visBase == visFloor && fp.visBase + fp.visSize == fo.vramLimit &&
+               fp.hi && fp.hiBase == fo.vramLimit && fp.hiBase + fp.hiSize == kVram8G - kReserve,
+               "P15: RX 9060 XT 8 GB Full-BAR bounds visible + hi pools strictly below 8112 MiB - reserve");
+
+        uint64_t ex[kMaxExtraAperturePoints] = {};
+        const uint32_t n = aperture_boundary_points(kBase, fo.vramLimit, 8 * GiB, kVram8G, ex);
+        expect_u("P15: RX 9060 XT 8 GB emits 2 boundary points (4 GiB -64KiB and 4 GiB, never 8 GiB)", n, 2u);
+        expect(ex[0] == 4 * GiB - 64 * 1024 && ex[1] == 4 * GiB, "P15: 8 GB boundary points at 4 GiB only");
+        expect(cpu_map_vram_ok(vramStart + 4 * GiB, 65536ull, vramStart, kBase, kVisAllocOffset, fo.vramLimit, 8 * GiB, bar0Phys, kVram8G, &phys) &&
+               phys == bar0Phys + 4 * GiB, "P15: 8 GB CPU map accepts 4 GiB");
+        expect(!cpu_map_vram_ok(vramStart + fo.vramLimit, 65536ull, vramStart, kBase, kVisAllocOffset, fo.vramLimit, 8 * GiB, bar0Phys, kVram8G, &phys) &&
+               !vis_vram_range_ok(vramStart + kVram8G, 65536ull, vramStart, fo.vramLimit, 8 * GiB, kVram8G),
+               "P15: 8 GB refuses [vramLimit, 8 GiB) and [8112 MiB, 8 GiB) tail");
+
+        uint64_t bt[kMaxBarTestTargets] = {};
+        uint32_t btCount = 0u;
+        expect_u("P15: 8 GB bartest plans targets cleanly",
+                 bartest_plan_targets(true, 0ull, visFloor, fo.vramLimit, 8 * GiB, kVram8G, 0ull, 14745600ull, bt, &btCount),
+                 kBtOk);
+        expect_u("P15: 8 GB bartest plans 2 targets (4G straddle + top)", btCount, 2u);
+        for (uint32_t i = 0; i < btCount; i++)
+            expect(bt[i] + kBarTestBlockBytes <= fo.vramLimit, "P15: 8 GB bartest targets stay strictly below vramLimit");
+
+        // Small-BAR 256 MiB fallback on 8 GB card keeps hi pool cleanly below 8112 MiB - kReserve.
+        PlanIn sm = mk(256 * MiB, 0xD0000000ull);
+        sm.vramBytes = kVram8G;
+        const PlanOut so = plan_bar0(sm);
+        const Pools sp = pool_sizes(kBase, kVisAllocOffset, so.vramLimit, kVram8G, kReserve);
+        expect(so.ok && sp.hi && sp.hiBase == so.vramLimit && sp.hiBase + sp.hiSize == kVram8G - kReserve,
+               "P15: RX 9060 XT 8 GB Small-BAR splits visible + high VRAM cleanly below 8112 MiB - reserve");
+    }
+
+    // 2) RX 9070 GRE 12 GB (12208 MiB & 12288 MiB VRAM inside 16 GiB BAR0) — [12 GiB, 16 GiB) MUST NEVER be touched.
+    for (uint64_t vram12 : { 12208 * MiB, 12288 * MiB }) {
+        PlanIn gre = mk(16 * GiB, 16 * GiB);
+        gre.vramBytes = vram12;
+        gre.mapCap = kMaxBar0Full;
+        gre.requireFullBar = true;
+        bool fellBack = true;
+        const PlanOut go = plan_bar0_with_fallback(gre, &fellBack);
+        expect(go.ok && !fellBack && go.mapLen == 16 * GiB && go.vramLimit == vram12 - kReserve - kLimitSlack,
+               "P15: RX 9070 GRE 12 GB maps 16 GiB BAR0 directly with vramLimit clamped below live 12 GiB VRAM");
+
+        const Pools gp = pool_sizes(kBase, kVisAllocOffset, go.vramLimit, vram12, kReserve);
+        expect(gp.visBase == visFloor && gp.hi && gp.hiBase == go.vramLimit && gp.hiBase + gp.hiSize == vram12 - kReserve &&
+               gp.visBase + gp.visSize == go.vramLimit,
+               "P15: RX 9070 GRE 12 GB Full-BAR pools stay strictly below 12 GiB - reserve");
+
+        uint64_t ex[kMaxExtraAperturePoints] = {};
+        const uint32_t n = aperture_boundary_points(kBase, go.vramLimit, 16 * GiB, vram12, ex);
+        expect_u("P15: RX 9070 GRE 12 GB emits 4 boundary points (4/8 GiB only, NEVER 12 GiB)", n, 4u);
+        expect(ex[0] == 4 * GiB - 64 * 1024 && ex[1] == 4 * GiB &&
+               ex[2] == 8 * GiB - 64 * 1024 && ex[3] == 8 * GiB,
+               "P15: RX 9070 GRE boundary points stay at 4 GiB and 8 GiB");
+        expect(cpu_map_vram_ok(vramStart + 8 * GiB, 65536ull, vramStart, kBase, kVisAllocOffset, go.vramLimit, 16 * GiB, bar0Phys, vram12, &phys) &&
+               phys == bar0Phys + 8 * GiB, "P15: RX 9070 GRE CPU map accepts 8 GiB");
+        expect(!cpu_map_vram_ok(vramStart + go.vramLimit, 65536ull, vramStart, kBase, kVisAllocOffset, go.vramLimit, 16 * GiB, bar0Phys, vram12, &phys) &&
+               !cpu_map_vram_ok(vramStart + 12 * GiB, 65536ull, vramStart, kBase, kVisAllocOffset, go.vramLimit, 16 * GiB, bar0Phys, vram12, &phys) &&
+               !cpu_map_vram_ok(vramStart + 14 * GiB, 65536ull, vramStart, kBase, kVisAllocOffset, 16 * GiB, 16 * GiB, bar0Phys, vram12, &phys),
+               "P15: RX 9070 GRE CPU map REFUSES [vramLimit, 16 GiB) even if vramLimit were raised to 16 GiB");
+        expect(!vis_vram_range_ok(vramStart + 12 * GiB, 65536ull, vramStart, go.vramLimit, 16 * GiB, vram12) &&
+               !vis_vram_range_ok(vramStart + 12 * GiB, 65536ull, vramStart, 0ull, 16 * GiB, vram12),
+               "P15: RX 9070 GRE vis_vram_range_ok REFUSES [12 GiB, 16 GiB) unbacked BAR0 tail");
+
+        uint64_t bt[kMaxBarTestTargets] = {};
+        uint32_t btCount = 0u;
+        expect_u("P15: RX 9070 GRE bartest plans targets cleanly",
+                 bartest_plan_targets(true, 0ull, visFloor, go.vramLimit, 16 * GiB, vram12, 0ull, 14745600ull, bt, &btCount),
+                 kBtOk);
+        expect_u("P15: RX 9070 GRE bartest plans 3 targets (4G, 8G, top; no 12G)", btCount, 3u);
+        for (uint32_t i = 0; i < btCount; i++)
+            expect(bt[i] + kBarTestBlockBytes <= go.vramLimit && bt[i] < 12 * GiB,
+                   "P15: RX 9070 GRE bartest target strictly below 12 GiB VRAM");
+
+        // Small-BAR 256 MiB on RX 9070 GRE 12 GB.
+        PlanIn sm = mk(256 * MiB, 0xD0000000ull);
+        sm.vramBytes = vram12;
+        const PlanOut so = plan_bar0(sm);
+        const Pools sp = pool_sizes(kBase, kVisAllocOffset, so.vramLimit, vram12, kReserve);
+        expect(so.ok && sp.hi && sp.hiBase == so.vramLimit && sp.hiBase + sp.hiSize == vram12 - kReserve,
+               "P15: RX 9070 GRE 12 GB Small-BAR bounds high VRAM below 12 GiB - reserve");
+    }
+
+    // 3) RX 9070 XT 16 GB (16304 MiB live VRAM inside 16 GiB BAR0) — Full-BAR 16 GiB & Small-BAR 256 MiB.
+    {
+        PlanIn xt = mk(16 * GiB, 16 * GiB);
+        xt.vramBytes = kVram;
+        xt.mapCap = kMaxBar0Full;
+        xt.requireFullBar = true;
+        bool fellBack = true;
+        const PlanOut xo = plan_bar0_with_fallback(xt, &fellBack);
+        const Pools xp = pool_sizes(kBase, kVisAllocOffset, xo.vramLimit, kVram, kReserve);
+        expect(xo.ok && !fellBack && xo.mapLen == 16 * GiB && xo.vramLimit == kVram - kReserve - kLimitSlack &&
+               xp.visBase == visFloor && xp.visBase + xp.visSize == xo.vramLimit &&
+               xp.hi && xp.hiBase + xp.hiSize == kVram - kReserve,
+               "P15: RX 9070 XT 16 GB Full-BAR maps 16 GiB with pools bounded below 16304 MiB - reserve");
+    }
+}
+
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     p1_plan(); p2_census(); p3_pure(); p4_high(); p8_identity(); p3b_layout(); p10_pins664(root); p5_pins(root); p6_vramstat(root); p7_mesa(root);
-    p11_fullbar_policy(); p12_cpumap_bounds(); p13_bartest(root); p14_smallbar_fallback(root);
+    p11_fullbar_policy(); p12_cpumap_bounds(); p13_bartest(root); p14_smallbar_fallback(root); p15_multi_sku_vram();
     std::printf("native_rebar_test: %d checks, %d failed\n", gRun, gFail);
     return gFail == 0 ? 0 : 1;
 }

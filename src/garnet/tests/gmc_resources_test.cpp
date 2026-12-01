@@ -115,6 +115,13 @@ int main() {
         expect(gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 12288ull << 20,
                                          0x8300000000ull, 256ull << 20, 512u, geom) == kIOReturnUnsupported,
                "misaligned 12 GiB gart_start (0x8300000000) is refused");
+        expect(gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 12208ull << 20,
+                                         0x8400000000ull, 256ull << 20, 512u, geom) == kIOReturnSuccess &&
+               geom.idx_gart == 66u && geom.n_leaves == 2u &&
+               gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 12288ull << 20,
+                                         0x8400000000ull, 256ull << 20, 512u, geom) == kIOReturnSuccess &&
+               geom.idx_gart == 66u && geom.n_leaves == 2u,
+               "12 GiB RX 9070 GRE PDB0 with 8 GiB-aligned gart_start (0x8400000000) computes 2 leaves + GART PDE at [66]");
         expect(gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 16384ull << 20,
                                          0x8200000000ull, 256ull << 20, 512u, geom) == kIOReturnUnsupported,
                "identity leaves overlapping GART PDE are refused");

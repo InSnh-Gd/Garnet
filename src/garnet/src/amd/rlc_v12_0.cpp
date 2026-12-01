@@ -392,13 +392,13 @@ rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc,
         // Deviation 4(b): bar0_memcpy_to_vram() silently does nothing if
         // the range leaves the mapped aperture. Programming CSIB after a
         // dropped write would point RLC at uninitialised VRAM, so check.
-        if (rlc.csb_vram_byte_offset + csb_bytes > dev.bar0Size) {
+        if (!bar0_range_ok(dev, rlc.csb_vram_byte_offset, csb_bytes)) {
             RLC_LOG("CSB at vram+%#llx (+%llu B) is outside the mapped "
                     "BAR0 aperture (%llu bytes) — refusing; the copy "
                     "would be dropped and RLC would fetch garbage",
                     static_cast<unsigned long long>(rlc.csb_vram_byte_offset),
                     static_cast<unsigned long long>(csb_bytes),
-                    static_cast<unsigned long long>(dev.bar0Size));
+                    static_cast<unsigned long long>(bar0_cpu_bound(dev)));
             return kIOReturnNoMemory;
         }
 

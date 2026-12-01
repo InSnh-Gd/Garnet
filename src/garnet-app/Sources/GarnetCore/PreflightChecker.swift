@@ -131,7 +131,7 @@ public enum PreflightChecker {
             if hasNavi48R9700 {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Unsupported Radeon AI PRO R9700 (1002:7551) detected (\(detectedStr)); Navi 48 experimental target supports 1002:7550 (RX 9070 XT / RX 9070) only"
+                gpuDetail = "Unsupported Radeon AI PRO R9700 (1002:7551) detected (\(detectedStr)); Navi 48 experimental target supports 1002:7550 (RX 9070 XT / RX 9070 / RX 9070 GRE) only"
             } else if hasNavi48RX9070 && !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "WARN"
@@ -143,7 +143,7 @@ public enum PreflightChecker {
             } else {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "No AMD Radeon RX 9070 XT / RX 9070 (1002:7550) found (detected: \(detectedStr))"
+                gpuDetail = "No AMD Radeon RX 9070 XT / RX 9070 / RX 9070 GRE (1002:7550) found (detected: \(detectedStr))"
             }
         default:
             gpuOk = false

@@ -1025,10 +1025,10 @@ sdma_q1_selftest(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
     // CPU ring writes go through BAR0: outside the aperture WBAR0_32 drops them
     // silently and the engine would fetch stale memory (the same trap
     // sdma_alloc_storage guards).
-    if (ring_off + kRingBytes > dev.bar0Size) {
+    if (!bar0_range_ok(dev, ring_off, kRingBytes)) {
         SDMA_LOG("q1-selftest: scratch ring vram_off %#llx + %u is outside BAR0 "
                  "(%llu bytes) — skipping", (unsigned long long)ring_off,
-                 kRingBytes, (unsigned long long)dev.bar0Size);
+                 kRingBytes, (unsigned long long)bar0_cpu_bound(dev));
         gmc.vram_alloc.free(ring);
         return kIOReturnNoMemory;
     }
@@ -1352,10 +1352,10 @@ sdma_srbm_selftest(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
         return kIOReturnNoMemory;
     }
     const uint64_t ib_off = ib.gpu_va - gmc.vram_start;
-    if (ib_off + 4096 > dev.bar0Size) {
+    if (!bar0_range_ok(dev, ib_off, 4096)) {
         SDMA_LOG("srbm-test: IB page vram_off %#llx is outside BAR0 (%llu bytes) "
                  "— skipping", (unsigned long long)ib_off,
-                 (unsigned long long)dev.bar0Size);
+                 (unsigned long long)bar0_cpu_bound(dev));
         gmc.vram_alloc.free(ib);
         return kIOReturnNoMemory;
     }
@@ -2127,11 +2127,11 @@ sdma_vram_copy_sweep(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst)
         return kIOReturnNoSpace;
     }
     const uint64_t rOff = rgn.gpu_va - gmc.vram_start;
-    if (rOff + kRegionBytes > dev.bar0Size) {
+    if (!bar0_range_ok(dev, rOff, kRegionBytes)) {
         SDMA_LOG("copy_sweep: region vram_off %#llx + %u is outside the BAR0 "
                  "aperture (%#llx) — REFUSING (we stage through BAR0)",
                  (unsigned long long)rOff, kRegionBytes,
-                 (unsigned long long)dev.bar0Size);
+                 (unsigned long long)bar0_cpu_bound(dev));
         gmc.vram_alloc.free(rgn);
         return kIOReturnNoSpace;
     }

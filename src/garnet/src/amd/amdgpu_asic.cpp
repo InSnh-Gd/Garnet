@@ -124,6 +124,8 @@ ActiveCuGeometry asic_active_cus(uint16_t device, uint8_t pciRev, uint32_t activ
     if (device == 0x7550) {
         if (pciRev == 0xC3) result.count = 56;
         if (pciRev == 0xC2) result.count = 48;
+    } else if (device == 0x7590 && pciRev == 0xC7) {
+        result.count = 28;
     }
     const uint32_t wgpsPerSe = result.count / geometry.max_shader_engines / 2;
     for (unsigned sa = 0; sa < geometry.max_sh_per_se; ++sa) {

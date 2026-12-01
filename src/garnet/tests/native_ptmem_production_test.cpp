@@ -52,7 +52,17 @@ constexpr uint32_t kArenaBlockBytes = 16384u;
 constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;
 static_assert(kArenaReserve <= 0xFFFFu, "page-table block indices fit the uint16_t lists");
 
-struct DeviceContext { size_t bar0Size = 0; };
+struct DeviceContext { size_t bar0Size = 0; uint64_t vramLimit = 0; uint64_t vramSizeBytes = 0; };
+static inline uint64_t bar0_cpu_bound(const DeviceContext &ctx) {
+    uint64_t cap = static_cast<uint64_t>(ctx.bar0Size);
+    if (ctx.vramLimit != 0 && ctx.vramLimit < cap) cap = ctx.vramLimit;
+    if (ctx.vramSizeBytes != 0 && ctx.vramSizeBytes < cap) cap = ctx.vramSizeBytes;
+    return cap;
+}
+static inline bool bar0_range_ok(const DeviceContext &ctx, uint64_t offset, uint64_t bytes) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    return offset <= bound && bytes <= bound - offset;
+}
 struct VRAMAllocation { uint64_t gpu_va = 0; void *cpu_ptr = nullptr; uint64_t size = 0; uint64_t alignment = 0; };
 struct VRAMBumpAllocator {
     uint64_t total = 0, freeBytes = 0, nextVa = 0x1000;
@@ -101,16 +111,16 @@ static VRAMBumpAllocator gAllocStore;
 
 static inline uint64_t pa_of_mc(uint64_t mc) { return gCtx->gmc.vram_base_offset + mc - gCtx->gmc.vram_start; }
 static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byte_offset) {
-    if (byte_offset + 8 > ctx.bar0Size) return ~0ULL;
+    if (!bar0_range_ok(ctx, byte_offset, 8)) return ~0ULL;
     auto it = gBarMem.find(byte_offset);
     return it == gBarMem.end() ? 0ull : it->second;
 }
 static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
-    if (byte_offset + 8 > ctx.bar0Size) return;
+    if (!bar0_range_ok(ctx, byte_offset, 8)) return;
     gBarMem[byte_offset] = value;
 }
 static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vram_byte_offset, uint32_t pattern, uint64_t size_bytes) {
-    if (vram_byte_offset + size_bytes > ctx.bar0Size) return;
+    if (!bar0_range_ok(ctx, vram_byte_offset, size_bytes)) return;
     uint64_t pat64 = ((uint64_t)pattern << 32) | pattern;
     for (uint64_t o = 0; o < size_bytes; o += 8) gBarMem[vram_byte_offset + o] = pat64;
 }
@@ -130,6 +140,8 @@ static void test_reset(uint64_t visTotal, uint64_t visFree) {
     gCtxStore.gmc.vram_start = 0x80000000ull;
     gCtxStore.gmc.vram_base_offset = 0x100000000ull;
     gDevStore.bar0Size = (size_t)(1ull << 32);
+    gDevStore.vramLimit = 0;
+    gDevStore.vramSizeBytes = 0;
     gCtxStore.dev = &gDevStore;
     gCtx = &gCtxStore;
     gPtN = 0; gPtFreeN = 0;
@@ -425,6 +437,24 @@ static void mmhub_session_leaves() {
     expect_u("MMHUB split leaf marks bit 63", splitLeaf >> 63, 1);
 }
 
+static void gre_12g_in_16g_bar0_clamps_pt_arena() {
+    constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
+    amdgpu::test_reset(12 * GiB, 12 * GiB);
+    amdgpu::gDevStore.bar0Size = static_cast<size_t>(16 * GiB);
+    amdgpu::gDevStore.vramSizeBytes = 12 * GiB;
+    amdgpu::gDevStore.vramLimit = 12 * GiB - 32 * MiB;
+    // Block landing inside [vramLimit, bar0Size) on RX 9070 GRE must be rejected and freed back.
+    amdgpu::gCtxStore.gmc.vram_alloc.nextVa = 12 * GiB - 16 * MiB;
+    const uint64_t freeBefore = amdgpu::gCtxStore.gmc.vram_alloc.bytes_free();
+    amdgpu::Session s;
+    amdgpu::PtMem m{ &s };
+    expect_u("GRE 12 GiB in 16 GiB BAR0 refuses PT block above vramLimit", m.alloc_page(), 0ull);
+    expect_u("GRE rejected PT block returned to allocator", amdgpu::gCtxStore.gmc.vram_alloc.bytes_free(), freeBefore);
+    // Block strictly below vramLimit succeeds cleanly.
+    amdgpu::gCtxStore.gmc.vram_alloc.nextVa = 12 * GiB - 64 * MiB;
+    expect(m.alloc_page() != 0ull, "GRE 12 GiB in 16 GiB BAR0 accepts PT block below vramLimit");
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <repo> <generated-include>\n", argv[0]);
@@ -433,6 +463,7 @@ int main(int argc, char **argv) {
     std::string root = argc > 1 ? argv[1] : ".";
     l0_generated(root, argv[2]); l1_partial_retry(); l2_global_reserve(); l3_sibling(); l4_huge_2m_rollback();
     mmhub_session_leaves();
+    gre_12g_in_16g_bar0_clamps_pt_arena();
     std::printf("native_ptmem_production_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

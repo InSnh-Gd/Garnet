@@ -300,7 +300,7 @@ struct PtMem {
                 VRAMAllocation a {};
                 if (!gCtx->gmc.vram_alloc.alloc(kArenaBlockBytes, kArenaBlockBytes, &a)) return 0ull;
                 const uint64_t off = a.gpu_va - gCtx->gmc.vram_start;
-                if (a.size < kArenaBlockBytes || a.gpu_va < gCtx->gmc.vram_start || off > gCtx->dev->bar0Size || a.size > gCtx->dev->bar0Size - off) { gCtx->gmc.vram_alloc.free(a); return 0ull; }
+                if (a.size < kArenaBlockBytes || a.gpu_va < gCtx->gmc.vram_start || !bar0_range_ok(*gCtx->dev, off, a.size)) { gCtx->gmc.vram_alloc.free(a); return 0ull; }
                 gPt[gPtN] = a;
                 idx = gPtN++;
             }

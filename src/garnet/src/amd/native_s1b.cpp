@@ -379,10 +379,10 @@ kern_return_t native_s1b_run(BringupContext &ctx)
     E.dataOff = E.data.gpu_va - ctx.gmc.vram_start;
     E.tblPa = pa_of(E.tbl.gpu_va);
     E.dataPa = pa_of(E.data.gpu_va);
-    if (E.tblOff + kTblBytes > dev->bar0Size || E.dataOff + kDataBytes > dev->bar0Size ||
+    if (!bar0_range_ok(*dev, E.tblOff, kTblBytes) || !bar0_range_ok(*dev, E.dataOff, kDataBytes) ||
         (E.tblPa & 0xFFFull) != 0 || (E.dataPa & 0xFFFull) != 0) {
         NAT_LOG("NOT RUN: table vram+%#llx / data vram+%#llx outside BAR0 (%llu) or not 4 KiB aligned",
-                (unsigned long long)E.tblOff, (unsigned long long)E.dataOff, (unsigned long long)dev->bar0Size);
+                (unsigned long long)E.tblOff, (unsigned long long)E.dataOff, (unsigned long long)bar0_cpu_bound(*dev));
         ctx.gmc.vram_alloc.free(E.data); ctx.gmc.vram_alloc.free(E.tbl);
         NAT_LOG("RESULT FAIL (not run)");
         return kIOReturnNoMemory;

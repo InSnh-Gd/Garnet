@@ -287,8 +287,12 @@ gmc_mc_init(DeviceContext &dev, GMCContext &gmc)
     // align, which coincides on its hardware but not on ours — see
     // Deviation 5.
     gmc.gart_size  = kGARTInitialSize;
-    gmc.gart_start = (gmc.vram_end + 1 + kGARTAlignment - 1)
-                     & ~(kGARTAlignment - 1);
+    // When PDB0 (8 GiB leaves) is requested, align gart_start to the leaf span so 12 GiB SKUs do not collide.
+    const uint64_t gart_align = (gmc.pdb0_want && gmc.pdb0_block_size == 12u)
+                                ? (1ULL << (gmc.pdb0_block_size + 21))
+                                : kGARTAlignment;
+    gmc.gart_start = (gmc.vram_end + 1 + gart_align - 1)
+                     & ~(gart_align - 1);
     gmc.gart_end   = gmc.gart_start + gmc.gart_size - 1;
 
     // VM manager params for GFX12: 4-level page tables (num_level=3
@@ -2103,12 +2107,12 @@ gmc_vmfrag_selftest(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
     }
     const uint64_t tbl_off  = tbl.gpu_va  - gmc.vram_start;
     const uint64_t data_off = data.gpu_va - gmc.vram_start;
-    if (tbl_off + kVMFragTableBytes > dev.bar0Size ||
-        data_off + kVMFragDataBytes > dev.bar0Size) {
+    if (!bar0_range_ok(dev, tbl_off, kVMFragTableBytes) ||
+        !bar0_range_ok(dev, data_off, kVMFragDataBytes)) {
         GMC_LOG("vmfrag: table vram+%#llx / data vram+%#llx outside BAR0 (%llu) "
                 "— REFUSING (every entry and every check is a BAR0 access)",
                 (unsigned long long)tbl_off, (unsigned long long)data_off,
-                (unsigned long long)dev.bar0Size);
+                (unsigned long long)bar0_cpu_bound(dev));
         gmc.vram_alloc.free(data); gmc.vram_alloc.free(tbl);
         return kIOReturnNoMemory;
     }

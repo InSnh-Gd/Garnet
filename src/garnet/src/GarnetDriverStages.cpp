@@ -1012,6 +1012,8 @@ void GarnetDriver::runStages(uint32_t target) {
 			setProperty("SMU,MetricsLayoutVerified", amdgpu::smu_driver_if_verified(ctx.dev->smuDriverIfVersion));
 		}
 	}
+	if (ctx.gfx.num_active_cus != 0u)
+		setProperty("ASIC,ActiveCUs", static_cast<uint64_t>(ctx.gfx.num_active_cus), 32);
 	if (ctx.mesFailed) setProperty("Garnet,MESFailed", true);
 	if (ctx.reached >= amdgpu::BringupStage::ComputeDispatch || ctx.failedAt == amdgpu::BringupStage::ComputeDispatch) {
 		setProperty("Garnet,ComputeDispatch", ctx.computePassed ? "passed" : "failed");

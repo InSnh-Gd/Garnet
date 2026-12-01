@@ -207,7 +207,7 @@ static uint32_t fm_engage_locked(bool seedB) {
 				}
 			} else if (gFm.len != len) { why = 8u; what = "the console's shape changed since B was allocated"; }
 			if (!why) {
-				const uint32_t br = rdna4_fm_buffers_ok(aOff, gFm.bOff, len, gBringup.dev->bar0Size, gBringup.dev->vramBase,
+				const uint32_t br = rdna4_fm_buffers_ok(aOff, gFm.bOff, len, amdgpu::bar0_cpu_bound(*gBringup.dev), gBringup.dev->vramBase,
 				                                      gBringup.gmc.vram_start);
 				if (br) { why = 9u; what = br == 5u ? "a buffer ends above 256 MiB (ADDRESS_HIGH could change)"
 				                              : "A/B placement (overlap, alignment, BAR0 or the MC high dword)"; }

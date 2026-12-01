@@ -124,10 +124,13 @@ int main() {
     const auto rx9070 = asic_active_cus(0x7550, 0xC3, 0, unread);
     const auto gre = asic_active_cus(0x7550, 0xC2, 0, unread);
     const auto navi44 = asic_active_cus(0x7590, 0xC0, 0, unread);
+    const auto rx9060 = asic_active_cus(0x7590, 0xC7, 0, unread);
     expect(xt.count == 64 && xt.se_masks[3] == 0x000000ff000000ffull &&
            rx9070.count == 56 && rx9070.se_masks[3] == 0x0000003f000000ffull &&
            gre.count == 48 && gre.se_masks[3] == 0x0000003f0000003full &&
-           navi44.count == 32 && navi44.se_masks[1] == 0x000000ff000000ffull && navi44.se_masks[2] == 0,
+           navi44.count == 32 && navi44.se_masks[1] == 0x000000ff000000ffull && navi44.se_masks[2] == 0 &&
+           rx9060.count == 28 && rx9060.se_masks[0] == 0x0000003f000000ffull &&
+           rx9060.se_masks[1] == 0x0000003f000000ffull && rx9060.se_masks[2] == 0,
            "unavailable harvest uses SKU counts and estimates whole WGPs per SA");
 
     // ---- firmware selection: Navi 48 ----

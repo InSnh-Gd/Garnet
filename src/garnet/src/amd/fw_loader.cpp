@@ -83,6 +83,7 @@ kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderSta
             st.vcnVersion = firmware.version;
             for (uint32_t instance = 0; instance < sizeof(vcnTypes) / sizeof(vcnTypes[0]); ++instance) {
                 if (!(activeVcn & (1u << instance))) continue;
+                if (st.count >= FwLoaderState::kMaxEntries) return reject(kIOReturnNoSpace);
                 st.entries[st.count++] = {vcnTypes[instance], firmware.payload, firmware.size,
                                           0, false, blob->name};
             }

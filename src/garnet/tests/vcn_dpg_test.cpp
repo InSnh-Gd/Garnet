@@ -36,6 +36,18 @@ int main() {
                 build_dpg_image(0x7e00, stack + 1, shared, addrConfig, second) == 0,
                 "unmapped register ranges and unaligned memory windows are rejected");
 
+    // Navi 48 (RX 9070 XT / RX 9070 GRE 12 GB): VCN 5.0.0 DPG SRAM with live GB_ADDR_CONFIG and high VRAM address.
+    {
+        constexpr uint64_t greStack = 0x82b0000000ull; // inside 12 GiB VRAM ([0x8000000000, 0x8300000000))
+        constexpr uint32_t navi48Gb = 0x08200545u;
+        VramLayout greLayout {};
+        uint32_t navi48Dpg[kDpgSramBytes / sizeof(uint32_t)] {};
+        ok &= check(make_vram_layout(greStack, kVramBytes, greLayout) &&
+                    build_dpg_image(0x7e00, greStack, greLayout.shared, navi48Gb, navi48Dpg) == 46 &&
+                    navi48Dpg[6 + 32] == 0xc042 && navi48Dpg[6 + 33] == navi48Gb,
+                    "Navi 48 / RX 9070 GRE VCN 5.0.0 DPG image encodes live GB_ADDR_CONFIG and 12 GiB backing");
+    }
+
     constexpr uint64_t firmware = 0x8274567000;
     const auto direct = memory_windows(stack, shared, addrConfig, firmware, 0x6b000);
     ok &= check(direct.writes[0].reg == 0x2cf && direct.writes[0].value == 0x74567000 &&

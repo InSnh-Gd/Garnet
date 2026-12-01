@@ -215,10 +215,15 @@ int main() {
     navi48Metrics[142] = 87;
     amdgpu::SmuMetrics decoded {};
     std::memcpy(&decoded, navi48Metrics, sizeof(decoded));
-    expect(amdgpu::smu_driver_if_verified(0x33) && amdgpu::smu_metrics_plausible(decoded) &&
+    expect(amdgpu::smu_driver_if_verified(0x32) && amdgpu::smu_driver_if_verified(0x33) &&
+           amdgpu::smu_metrics_plausible(decoded) &&
            amdgpu::smu_effective_gfxclk_mhz(decoded) == 2700 &&
            decoded.AvgTemperature[amdgpu::SMUTemp::HOTSPOT] == 87,
-           "SMU 14.0.3 IF 0x33 decodes the active clock and temperature fields");
+           "SMU 14.0.3 IF 0x32/0x33 decodes the active clock and temperature fields");
+    expect(amdgpu::PPSMC::PowerUpVcn == 0x2Au && amdgpu::PPSMC::PowerDownVcn == 0x2Bu &&
+           amdgpu::PPSMC::SetWorkloadMask == 0x24u && amdgpu::PPSMC::AllowGfxOff == 0x28u &&
+           amdgpu::PPSMC::DisallowGfxOff == 0x29u,
+           "SMU 14.0.2/14.0.3 share identical VCN power-gate, workload, and GfxOff PPSMC IDs");
     navi48Metrics[142] = 126;
     std::memcpy(&decoded, navi48Metrics, sizeof(decoded));
     expect(!amdgpu::smu_metrics_plausible(decoded), "SMU 14.0.3 rejects an out-of-range hotspot");

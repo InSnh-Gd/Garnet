@@ -58,7 +58,7 @@ struct D2KextEnv {
 	bool desktop_acquired() { return __atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u; }
 	bool vfill(unsigned k, uint32_t byteOff, uint32_t pattern, uint32_t bytes) {      // bounds-checked HERE (bar0_memset_vram silently returns on an out-of-range request)
 		const uint64_t off = k > 1u ? 0u : gD2Off[d2i(inst)][k];
-		if (k > 1u || off == 0u || !gDcn.dev || (uint64_t)byteOff + bytes > rdna4d2_surf_get(inst)->buf_bytes || off + byteOff + bytes > gDcn.dev->bar0Size) return false;
+		if (k > 1u || off == 0u || !gDcn.dev || (uint64_t)byteOff + bytes > rdna4d2_surf_get(inst)->buf_bytes || !amdgpu::bar0_range_ok(*gDcn.dev, off + byteOff, bytes)) return false;
 		amdgpu::bar0_memset_vram(*gDcn.dev, off + byteOff, pattern, bytes);
 		return true;
 	}
@@ -109,7 +109,7 @@ void fbView(rdna4dcn::FbView *v, uint32_t inst) {      // 0.0.658: of an INSTANC
 	v->pinned = amdgpu::n1c_d2_pinned(inst);
 	v->devOk = gDcn.dev != nullptr && __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u;
 	v->mc[0] = gD2Pl[pi].mc[0]; v->mc[1] = gD2Pl[pi].mc[1]; v->offA = gD2Off[pi][0];
-	v->bar0Phys = gDcn.dev ? gDcn.dev->bar0Phys : 0u; v->bar0Size = gDcn.dev ? gDcn.dev->bar0Size : 0u;
+	v->bar0Phys = gDcn.dev ? gDcn.dev->bar0Phys : 0u; v->bar0Size = gDcn.dev ? amdgpu::bar0_cpu_bound(*gDcn.dev) : 0u;
 	v->cur = gD2Pl[pi].cur;
 	v->bufBytes = rdna4d2_surf_get(inst)->buf_bytes;
 }
