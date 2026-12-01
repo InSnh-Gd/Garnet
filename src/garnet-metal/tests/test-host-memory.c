@@ -527,6 +527,19 @@ static void suite_bar_policy(void) {
     CHECK("bar nosam-off", p.full_bar == 0 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
     p = garnet_bar_choose_policy(0, 256, 16ULL << 30, 1, 1);
     CHECK("bar force precedence", p.enable_nosam == 1);
+    {
+        int pri = -1, alt = -1;
+        garnet_bar_choose_shared_memtypes(0, 1, 1, 2, 3, &pri, &alt);
+        CHECK("shared small-bar stays GTT only", pri == 2 && alt == -1);
+        garnet_bar_choose_shared_memtypes(1, 0, 0, 2, 3, &pri, &alt);
+        CHECK("shared full-bar default GTT with BAR0 spill", pri == 2 && alt == 3);
+        garnet_bar_choose_shared_memtypes(1, 1, 0, 2, 3, &pri, &alt);
+        CHECK("shared full-bar nozero upload ring prefers BAR0", pri == 3 && alt == 2);
+        garnet_bar_choose_shared_memtypes(1, 0, 1, 2, 3, &pri, &alt);
+        CHECK("shared full-bar GARNET_SHARED_VRAM prefers BAR0", pri == 3 && alt == 2);
+        garnet_bar_choose_shared_memtypes(1, 0, 0, -1, 3, &pri, &alt);
+        CHECK("shared full-bar missing GTT uses BAR0", pri == 3 && alt == -1);
+    }
 
     rdna4li_cache lc; rdna4li_init(&lc, 1, 64);
     rdna4li_key k1 = { .id = 41, .base = 0x100000, .size = 33554432, .poff = 0,

@@ -1530,31 +1530,50 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
     }
     // 11e: Shared (0) and Managed (1) are host-visible coherent memory (the CPU and GPU copies are one, so didModifyRange: is a no-op);
     // Private (2) is DEVICE_LOCAL with no CPU mapping (contents = NULL). Memoryless (3) is refused.
-    int mt = sm == 2 ? rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                     : rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    int mt = -1, altMt = -1;
+    if (sm == 2) {
+        mt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    } else {
+        const int hostMt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        const int vramHostMt = rdna4_find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        const char *sv = getenv("GARNET_SHARED_VRAM");
+        const int forceSharedVram = (sv && sv[0] == '1' && sv[1] == '\0') ? 1 : 0;
+        garnet_bar_choose_shared_memtypes(RDNA4R.barPolicy.full_bar, nozero ? 1 : 0, forceSharedVram,
+                                          hostMt, vramHostMt, &mt, &altMt);
+    }
     if (mt < 0) { if (err) *err = rdna4_err(21, sm == 2 ? @"no device-local memory type" : @"no host-visible coherent memory type"); return nil; }
     VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
     VkMemoryAllocateInfo ma = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = RDNA4R.bufferAddress ? &flags : NULL,
         .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt };
-    if (RDNA4P.on) {   // P1: slab range / recycled allocation; the host-visible memory is mapped once by the pool (zeroed here unless the caller said it will overwrite it)
-        r = rdna4_mem_alloc((uint32_t)mt, mr, sm != 2, sm != 2 && !nozero, _vkbuf, VK_NULL_HANDLE, &_pm);
-        if (r == VK_SUCCESS) {
-            _pooled = YES; atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
-            r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _pm.mem, _pm.off);
-            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d (pool, offset %llu)", r, (unsigned long long)_pm.off]); return nil; }
-            if (sm != 2) _ptr = _pm.map;
-        }
-    } else {
-        r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &_vkmem);
-        if (r == VK_SUCCESS) {
-            atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
-            r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
-            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d", r]); return nil; }
-            if (sm != 2) {
-                r = vkMapMemory(RDNA4R.dev, _vkmem, 0, VK_WHOLE_SIZE, 0, &_ptr);
-                if (r != VK_SUCCESS) { if (err) *err = rdna4_err(24, [NSString stringWithFormat:@"vkMapMemory = %d", r]); return nil; }
+    for (int tryIdx = 0; tryIdx < 2; tryIdx++) {
+        const int curMt = (tryIdx == 0) ? mt : altMt;
+        if (curMt < 0) break;
+        ma.memoryTypeIndex = (uint32_t)curMt;
+        if (RDNA4P.on) {   // P1: slab range / recycled allocation; the host-visible memory is mapped once by the pool (zeroed here unless the caller said it will overwrite it)
+            r = rdna4_mem_alloc((uint32_t)curMt, mr, sm != 2, sm != 2 && !nozero, _vkbuf, VK_NULL_HANDLE, &_pm);
+            if (r == VK_SUCCESS) {
+                mt = curMt;
+                _pooled = YES; atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _pm.mem, _pm.off);
+                if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d (pool, offset %llu)", r, (unsigned long long)_pm.off]); return nil; }
+                if (sm != 2) _ptr = _pm.map;
+                break;
+            }
+        } else {
+            r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &_vkmem);
+            if (r == VK_SUCCESS) {
+                mt = curMt;
+                atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
+                if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d", r]); return nil; }
+                if (sm != 2) {
+                    r = vkMapMemory(RDNA4R.dev, _vkmem, 0, VK_WHOLE_SIZE, 0, &_ptr);
+                    if (r != VK_SUCCESS) { if (err) *err = rdna4_err(24, [NSString stringWithFormat:@"vkMapMemory = %d", r]); return nil; }
+                }
+                break;
             }
         }
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
     }
     if (r != VK_SUCCESS) {
         if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !heap && sm < 2 && RDNA4R.hostExt && rdna4_vkGetMHPP) {

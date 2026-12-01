@@ -41,4 +41,28 @@ static inline garnet_bar_policy_t garnet_bar_choose_policy(int bar0_full_mode,
     return (garnet_bar_policy_t){ full, nosam, cap };
 }
 
+// Pick primary and OOM-spill Vulkan memory types for Shared/Managed buffers.
+// On Full-BAR systems, write-only upload rings (nozero) or explicit GARNET_SHARED_VRAM=1
+// prefer CPU-visible BAR0 VRAM (vram_host_mt) with GTT fallback; ordinary Shared/Managed
+// buffers prefer cached GTT (host_mt) and spill to BAR0 VRAM only on GTT OOM.
+static inline void garnet_bar_choose_shared_memtypes(int full_bar,
+                                                     int nozero,
+                                                     int force_shared_vram,
+                                                     int host_mt,
+                                                     int vram_host_mt,
+                                                     int *primary_out,
+                                                     int *fallback_out) {
+    const int eff_vram = full_bar ? vram_host_mt : -1;
+    int primary = -1, fallback = -1;
+    if (eff_vram >= 0 && (nozero || force_shared_vram)) {
+        primary = eff_vram;
+        if (host_mt >= 0 && host_mt != eff_vram) fallback = host_mt;
+    } else {
+        primary = host_mt >= 0 ? host_mt : eff_vram;
+        if (eff_vram >= 0 && eff_vram != primary) fallback = eff_vram;
+    }
+    if (primary_out) *primary_out = primary;
+    if (fallback_out) *fallback_out = fallback;
+}
+
 #endif
