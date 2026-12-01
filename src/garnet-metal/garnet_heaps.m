@@ -249,28 +249,26 @@ static uint64_t rdna4_heap_completed_serial(void) {
                     *rangeSize = res.range_size;
                     return YES;
                 }
-                if (action == RDNA4HB_R_RETRY || action == RDNA4HB_R_NO_SPACE) {
+                if (rdna4hb_should_recover_space(action, _hz == (unsigned)MTLHazardTrackingModeTracked ? 1 : 0)) {
                     if (action == RDNA4HB_R_RETRY && [self rdna4EvictRetiredBlocksLocked]) continue;
-                    // Retired or in-flight aliasable blocks may still be pinned by live ObjC
-                    // resources or active GPU serials: reuse oversized blocks first, grow up to
-                    // softCap for pipelined aliasing, and wait on the oldest pending GPU serial
-                    // once softCap is reached.
+                    // Retired blocks pinned by live ObjC handles (RETRY) or in-flight aliasable
+                    // leases on a tracked heap (NO_SPACE): reuse oversized retired blocks first,
+                    // grow up to softCap, and wait on the oldest pending GPU serial once softCap
+                    // is reached. Untracked heaps refuse in-flight aliasing without growing or blocking.
                     if (!allowOversized) {
                         allowOversized = 1;
                         continue;
                     }
                     BOOL grew = NO;
                     uint64_t needBlk = rdna4hb_alup(mr.size, granularity);
-                    uint64_t softCap = (uint64_t)_size <= UINT64_MAX / 4u ? (uint64_t)_size * 4u : (uint64_t)_size;
-                    if (softCap < (64ULL << 20)) softCap = (64ULL << 20);
                     rdna4dc_caps caps = rdna4_device_caps();
-                    if (caps.allocation_budget && softCap > caps.allocation_budget) softCap = caps.allocation_budget;
+                    uint64_t softCap = rdna4hb_recovery_soft_cap((uint64_t)_size, caps.allocation_budget, action);
                     if (needBlk != UINT64_MAX && _hb.backing <= softCap && needBlk <= softCap - _hb.backing) {
                         uint64_t grown = _hb.backing + needBlk;
                         if (grown > _hb.size) { _hb.size = grown; grew = YES; }
                     }
                     if (grew) continue;
-                    if (waitPass == 0) {
+                    if (action == RDNA4HB_R_NO_SPACE && waitPass == 0) {
                         uint64_t oldest = rdna4hb_min_pending_stamp(&_hb);
                         if (oldest > rdna4_heap_completed_serial()) {
                             waitStamp = oldest;
@@ -759,8 +757,26 @@ static uint64_t rdna4_heap_completed_serial(void) {
 - (NSUInteger)setPurgeableState:(NSUInteger)st {
     @synchronized (self) { NSUInteger prev = _purge; if (st >= 2 && st <= 4) _purge = st; RDNA4_ONCE("heap setPurgeableState: tracked as a flag only (no memory is ever reclaimed)"); return prev; }
 }
-- (void)rdna4TrackResource:(id)resource { @synchronized (self) { if (resource) [_members addObject:resource]; } }
-- (NSArray *)rdna4LiveResources { @synchronized (self) { return _members.allObjects; } }
+- (void)rdna4TrackResource:(id)resource {
+    if (!resource) return;
+    // Weak NSHashTable probing and rehashing read existing weak slots via objc_loadWeak(),
+    // which autoreleases those members into the caller's pool and delays -dealloc / heap
+    // usage release. Drain transient weak-load autoreleases outside @synchronized (self).
+    @autoreleasepool {
+        @synchronized (self) {
+            [_members addObject:resource];
+        }
+    }
+}
+- (NSArray *)rdna4LiveResources {
+    NSArray *snapshot = nil;
+    @autoreleasepool {
+        @synchronized (self) {
+            snapshot = _members.allObjects;
+        }
+    }
+    return snapshot;
+}
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }

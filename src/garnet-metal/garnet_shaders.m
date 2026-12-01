@@ -423,7 +423,7 @@ static void rdna4x_translation_error(NSError **error, const char *role, NSString
         reason.length ? reason : @"no failure reason was reported"]);
 }
 
-GARNET_INTERNAL NSString *rdna4x_cached_refusal(NSString *dir, NSString *sha) {
+__attribute__((unused)) GARNET_INTERNAL NSString *rdna4x_cached_refusal(NSString *dir, NSString *sha) {
     char path[RDNA4X_PATH_MAX];
     if (!rdna4x_file_path(path, sizeof path, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_FAIL)) return nil;
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -680,7 +680,7 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
             stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode) &&
             rdna4x_file_path(metap, sizeof metap, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_META)) {
             NSData *mdata = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metap]];
-            if (mdata.length && rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 1))
+            if (mdata.length && rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 0))
                 return YES;
         }
     } else if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {

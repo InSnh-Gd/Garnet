@@ -223,6 +223,27 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!fname) fname = @"?";
     if (!rdna4_radv_open(err)) return nil;
 
+    if ([meta[@"abi_version"] unsignedIntValue] != RDNA4X_V4_ABI_VERSION) {
+        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"compute '%@': metadata is not ABI v4", fname]);
+        return nil;
+    }
+    NSError *jErr = nil;
+    NSData *metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jErr];
+    if (!metaJson.length) {
+        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': failed to serialize meta: %@", fname, jErr.localizedDescription ?: @"unknown"]);
+        return nil;
+    }
+    char perr[256] = "";
+    if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
+        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
+        return nil;
+    }
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp) {
+        if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"v4 compute '%@': bind_plan lacks kernel stage", fname]);
+        return nil;
+    }
+
     const BOOL isWmma = [meta[@"wmma"] isKindOfClass:[NSDictionary class]] && [meta[@"tensor_matrix"] isKindOfClass:[NSString class]];
     if (isWmma) {
         rdna4_tm_type tm;
@@ -239,48 +260,58 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
                               (mcaps && (mcaps->types & RDNA4DC_MATRIX_BF16)) ? 1 : 0,
                               (mcaps && (mcaps->types & RDNA4DC_MATRIX_FP8)) ? 1 : 0) ||
             ![meta[@"kernel_dispatch"] isEqual:@"Workgroups"] ||
-            !rdna4_tm_local_ok(lx, ly, lz, RDNA4R.lim.maxComputeWorkGroupInvocations)) {
+            !rdna4_tm_local_ok(lx, ly, lz, RDNA4R.lim.maxComputeWorkGroupInvocations) ||
+            sp->required_subgroup_size != 32u || !sp->require_full_subgroups) {
             if (err) *err = rdna4_err(62, @"Metal tensor matrix configuration is unavailable on this device");
             return nil;
         }
-        memset(&_v4Plan, 0, sizeof _v4Plan);
-        _v4Plan.abi_version = RDNA4X_V4_ABI_VERSION;
-        _v4Plan.nstages = 1u;
-        rdna4x_v4_stage_plan_t *sp = &_v4Plan.stages[0];
-        sp->stage = RDNA4X_V4_STAGE_KERNEL;
-        NSString *ep = [meta[@"entry_point"] isKindOfClass:[NSString class]] ? meta[@"entry_point"] : @"main";
-        strlcpy(sp->entry, ep.UTF8String ?: "main", sizeof sp->entry);
-        sp->required_subgroup_size = 32u;
-        sp->require_full_subgroups = 1u;
         NSArray *bindings = [meta[@"bindings"] isKindOfClass:[NSArray class]] ? meta[@"bindings"] : nil;
+        uint32_t slotMask = 0u, writes = 0u;
         for (id item in bindings) {
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             if (![item[@"kind"] isEqual:@"StorageBuffer"]) continue;
-            if (_v4Plan.nset0 >= RDNA4X_V4_MAX_SET0 || _tmCount >= 3u) {
+            if (_tmCount >= 3u) {
                 if (err) *err = rdna4_err(62, @"WMMA tensor matrix binding count exceeds limit");
                 return nil;
             }
-            const uint32_t bslot = [item[@"binding"] unsignedIntValue];
+            NSNumber *bnum = [item[@"binding"] isKindOfClass:[NSNumber class]] ? item[@"binding"] : nil;
+            if (!bnum) {
+                if (err) *err = rdna4_err(62, @"WMMA tensor matrix metadata missing storage buffer binding slot");
+                return nil;
+            }
+            const uint32_t bslot = bnum.unsignedIntValue;
+            if (bslot >= 31u || (slotMask & (1u << bslot))) {
+                if (err) *err = rdna4_err(62, @"Invalid or duplicate WMMA tensor matrix binding slot");
+                return nil;
+            }
             const BOOL writable = [item[@"access"] isEqual:@"ReadWrite"];
             if (!writable && ![item[@"access"] isEqual:@"ReadOnly"]) {
                 if (err) *err = rdna4_err(62, @"Invalid WMMA tensor matrix access mode");
                 return nil;
             }
-            _v4Plan.set0[_v4Plan.nset0++] = (rdna4x_v4_set0_binding_t){
-                .binding = bslot,
-                .vk_type = (uint32_t)VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                .count = 1u,
-                .stage_mask = (uint32_t)VK_SHADER_STAGE_COMPUTE_BIT,
-                .source_kind = RDNA4X_V4_SET0_SRC_BUFFER,
-                .slot_stage = RDNA4X_V4_STAGE_KERNEL,
-                .slot_index = bslot,
-            };
+            BOOL inPlan = NO;
+            for (uint32_t si = 0u; si < _v4Plan.nset0; si++) {
+                const rdna4x_v4_set0_binding_t *sb = &_v4Plan.set0[si];
+                if (sb->binding == bslot && sb->slot_index == bslot &&
+                    sb->vk_type == (uint32_t)VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                    sb->source_kind == RDNA4X_V4_SET0_SRC_BUFFER &&
+                    sb->slot_stage == RDNA4X_V4_STAGE_KERNEL) {
+                    inPlan = YES;
+                    break;
+                }
+            }
+            if (!inPlan) {
+                if (err) *err = rdna4_err(62, @"WMMA tensor matrix binding missing from ABI v4 bind_plan");
+                return nil;
+            }
+            slotMask |= (1u << bslot);
+            if (writable) writes++;
             _tmSlot[_tmCount] = bslot;
             _tmType[_tmCount] = (NSUInteger)(writable ? tm.mtlOut : tm.mtlIn);
             _tmWrite[_tmCount] = writable;
             _tmCount++;
         }
-        if (_tmCount == 0u) {
+        if (!rdna4_tm_bindings_ok(_tmCount, slotMask, writes) || _v4Plan.nset0 != _tmCount) {
             if (err) *err = rdna4_err(62, @"WMMA tensor matrix metadata missing storage buffer bindings");
             return nil;
         }
@@ -289,29 +320,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         _mode = 0;
         _local[0] = lx; _local[1] = ly; _local[2] = lz;
     } else {
-        if ([meta[@"abi_version"] unsignedIntValue] != RDNA4X_V4_ABI_VERSION) {
-            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"compute '%@': metadata is not ABI v4", fname]);
-            return nil;
-        }
-        NSError *jErr = nil;
-        NSData *metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jErr];
-        if (!metaJson.length) {
-            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': failed to serialize meta: %@", fname, jErr.localizedDescription ?: @"unknown"]);
-            return nil;
-        }
-        char perr[256] = "";
-        if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
-            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
-            return nil;
-        }
         _mode = 1;
         _local[0] = 1u; _local[1] = 1u; _local[2] = 1u;
-    }
-
-    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
-    if (!sp) {
-        if (err) *err = rdna4_err(64, [NSString stringWithFormat:@"v4 compute '%@': bind_plan lacks kernel stage", fname]);
-        return nil;
     }
     if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &_pushDesc, err))
         return nil;

@@ -67,7 +67,7 @@ static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSam
             if (cand.length < 20 || (cand.length & 3)) continue;
             NSString *mpath = [dir stringByAppendingPathComponent:[cs stringByAppendingString:@".meta.json"]];
             NSData *mdata = [NSData dataWithContentsOfFile:mpath];
-            if (!mdata.length || !rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 1))
+            if (!mdata.length || !rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 0))
                 continue;
             id mobj = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:NULL];
             if (![mobj isKindOfClass:[NSDictionary class]]) continue;

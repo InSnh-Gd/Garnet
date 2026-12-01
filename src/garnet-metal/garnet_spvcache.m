@@ -962,7 +962,7 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
 }
 
 // MTLVertexFormat -> VkFormat (0 = unsupported).
-GARNET_INTERNAL VkFormat rdna4_vkvfmt(MTLVertexFormat f) {
+__attribute__((unused)) GARNET_INTERNAL VkFormat rdna4_vkvfmt(MTLVertexFormat f) {
     switch (f) {
     case MTLVertexFormatUChar: return VK_FORMAT_R8_UINT; case MTLVertexFormatUChar2: return VK_FORMAT_R8G8_UINT; case MTLVertexFormatUChar3: return VK_FORMAT_R8G8B8_UINT; case MTLVertexFormatUChar4: return VK_FORMAT_R8G8B8A8_UINT;
     case MTLVertexFormatChar: return VK_FORMAT_R8_SINT; case MTLVertexFormatChar2: return VK_FORMAT_R8G8_SINT; case MTLVertexFormatChar3: return VK_FORMAT_R8G8B8_SINT; case MTLVertexFormatChar4: return VK_FORMAT_R8G8B8A8_SINT;
@@ -1042,7 +1042,7 @@ static rdna4hs_key_obs rdna4hs_stat_pair(NSString *sha, BOOL needMeta) {
             pair.meta = rdna4hs_stat_path(mp);
             if (pair.meta.present) {
                 NSData *md = [NSData dataWithContentsOfFile:mp];
-                if (!md.length || !rdna4x_v4_meta_is_compatible((const char *)md.bytes, md.length, 1))
+                if (!md.length || !rdna4x_v4_meta_is_compatible((const char *)md.bytes, md.length, 0))
                     continue;
             }
         }

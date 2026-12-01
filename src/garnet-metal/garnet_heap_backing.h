@@ -411,6 +411,23 @@ static inline uint64_t rdna4hb_min_pending_stamp(const rdna4hb_heap *h) {
     return oldest;
 }
 
+// Space-recovery policy for automatic heaps:
+// - RDNA4HB_R_RETRY (completed retired blocks pinned by live ObjC handles) always
+//   allows eviction, oversized reuse, and bounded soft-cap growth (up to 4x heap size).
+// - RDNA4HB_R_NO_SPACE (uncompleted in-flight GPU leases) pipelines via bounded
+//   soft-cap growth and oldest-serial wait only on tracked heaps; untracked heaps
+//   refuse in-flight aliasing without growing backing or blocking.
+static inline int rdna4hb_should_recover_space(int action, int hazard_tracked) {
+    return action == RDNA4HB_R_RETRY || (action == RDNA4HB_R_NO_SPACE && hazard_tracked != 0);
+}
+
+static inline uint64_t rdna4hb_recovery_soft_cap(uint64_t heap_size, uint64_t budget, int action) {
+    uint64_t soft_cap = heap_size <= UINT64_MAX / 4u ? heap_size * 4u : heap_size;
+    if (action == RDNA4HB_R_NO_SPACE && soft_cap < (64ULL << 20)) soft_cap = (64ULL << 20);
+    if (budget && soft_cap > budget) soft_cap = budget;
+    return soft_cap;
+}
+
 // Finds one retired non-dedicated lease on an empty block whose handles can all be
 // finalized so the block can be reclaimed under space pressure.
 static inline int rdna4hb_evict_candidate(rdna4hb_heap *h, uint64_t *lease_id,

@@ -558,10 +558,75 @@ static void test_inflight_aliasable_min_pending_stamp(void) {
     rdna4hb_destroy(&hb);
 }
 
+static void test_mixed_heap_usage_and_inflight_recovery_policy(void) {
+    // Mixed automatic heap layout (compact 1008 + buffer 65552 + BGRA8 1024 + RGBA16F 512):
+    // every logical release drops usedSize immediately while physical leases stay fence-gated.
+    RDNA4HeapAlloc ha;
+    rdna4ha_init(&ha, 1130496u);
+    uint64_t off[4] = {0}, ids[4] = {0};
+    const uint64_t sz[4] = { 1008u, 65552u, 1024u, 512u };
+    const uint64_t al[4] = { 16u, 16u, 256u, 256u };
+    for (int i = 0; i < 4; i++) {
+        CHECK("mixed logical alloc succeeds",
+              rdna4ha_alloc_ext(&ha, sz[i], sz[i], al[i], &off[i], &ids[i]),
+              "i=%d sz=%llu", i, (unsigned long long)sz[i]);
+    }
+    CHECK("mixed logical usedSize sums all four resources", ha.used == 68096u,
+          "used=%llu", (unsigned long long)ha.used);
+    rdna4ha_free(&ha, ids[0]);
+    CHECK("releasing compact drops usedSize immediately", ha.used == 67088u,
+          "used=%llu", (unsigned long long)ha.used);
+    rdna4ha_free(&ha, ids[1]);
+    rdna4ha_free(&ha, ids[2]);
+    rdna4ha_free(&ha, ids[3]);
+    CHECK("releasing all mixed resources zeros usedSize", ha.used == 0u && ha.nblk == 0u,
+          "used=%llu nblk=%zu", (unsigned long long)ha.used, ha.nblk);
+    rdna4ha_destroy(&ha);
+
+    // Space-recovery policy: untracked heaps refuse in-flight aliasing (NO_SPACE)
+    // without growing backing or blocking; tracked heaps pipeline up to softCap,
+    // and completed retired-handle blocks (RETRY) recover on both hazard modes.
+    CHECK("untracked heap refuses NO_SPACE in-flight recovery",
+          rdna4hb_should_recover_space(RDNA4HB_R_NO_SPACE, 0) == 0,
+          "expected 0");
+    CHECK("tracked heap enables NO_SPACE in-flight recovery",
+          rdna4hb_should_recover_space(RDNA4HB_R_NO_SPACE, 1) == 1,
+          "expected 1");
+    CHECK("RETRY retired-handle recovery enabled regardless of hazard mode",
+          rdna4hb_should_recover_space(RDNA4HB_R_RETRY, 0) == 1 &&
+              rdna4hb_should_recover_space(RDNA4HB_R_RETRY, 1) == 1,
+          "expected 1 for both");
+    CHECK("non-recovery actions stay gated off",
+          rdna4hb_should_recover_space(RDNA4HB_R_OK, 1) == 0 &&
+              rdna4hb_should_recover_space(RDNA4HB_R_NEED_BLOCK, 1) == 0 &&
+              rdna4hb_should_recover_space(RDNA4HB_R_INVALID, 1) == 0,
+          "expected 0");
+
+    // Soft-cap computation: NO_SPACE applies 64 MiB floor (bounded by budget); RETRY stays at 4x.
+    CHECK("NO_SPACE small tracked heap gets 64 MiB soft-cap floor",
+          rdna4hb_recovery_soft_cap(4 * MIB, 512 * MIB, RDNA4HB_R_NO_SPACE) == 64 * MIB,
+          "got=%llu", (unsigned long long)rdna4hb_recovery_soft_cap(4 * MIB, 512 * MIB, RDNA4HB_R_NO_SPACE));
+    CHECK("NO_SPACE 38 MiB tracked heap scales to 4x within budget",
+          rdna4hb_recovery_soft_cap(38 * MIB, 512 * MIB, RDNA4HB_R_NO_SPACE) == 152 * MIB,
+          "got=%llu", (unsigned long long)rdna4hb_recovery_soft_cap(38 * MIB, 512 * MIB, RDNA4HB_R_NO_SPACE));
+    CHECK("NO_SPACE soft-cap clamps to device allocation budget",
+          rdna4hb_recovery_soft_cap(38 * MIB, 100 * MIB, RDNA4HB_R_NO_SPACE) == 100 * MIB,
+          "got=%llu", (unsigned long long)rdna4hb_recovery_soft_cap(38 * MIB, 100 * MIB, RDNA4HB_R_NO_SPACE));
+    CHECK("RETRY small heap caps at 4x without 64 MiB bump",
+          rdna4hb_recovery_soft_cap(4 * MIB, 512 * MIB, RDNA4HB_R_RETRY) == 16 * MIB,
+          "got=%llu", (unsigned long long)rdna4hb_recovery_soft_cap(4 * MIB, 512 * MIB, RDNA4HB_R_RETRY));
+    CHECK("soft-cap avoids uint64 overflow on huge heap_size",
+          rdna4hb_recovery_soft_cap(UINT64_MAX, 0, RDNA4HB_R_NO_SPACE) == UINT64_MAX,
+          "got=%llu", (unsigned long long)rdna4hb_recovery_soft_cap(UINT64_MAX, 0, RDNA4HB_R_NO_SPACE));
+}
+
 static void test_source_pins(void) {
     char *tex = read_text_file("garnet_textures.m");
     char *heaps = read_text_file("garnet_heaps.m");
     char *dev = read_text_file("garnet_device.m");
+    char *comp = read_text_file("garnet_compute_pipelines.m");
+    char *shd = read_text_file("garnet_shaders.m");
+    char *spv = read_text_file("garnet_spvcache.m");
     CHECK("garnet_textures.m, garnet_heaps.m, and garnet_device.m readable", tex != NULL && heaps != NULL && dev != NULL,
           "run from src/garnet-metal");
     if (tex && heaps && dev) {
@@ -582,13 +647,36 @@ static void test_source_pins(void) {
                   strstr(heaps, "rdna4hb_finalized_retired") != NULL &&
                   strstr(heaps, "rdna4ConsumeHandleOpen") != NULL,
               "eviction helpers missing in garnet_heaps.m");
+        CHECK("garnet_heaps.m drains weak-table autoreleases outside @synchronized (self)",
+              strstr(heaps, "- (void)rdna4TrackResource:(id)resource") != NULL &&
+                  strstr(heaps, "@autoreleasepool {\n        @synchronized (self) {\n            [_members addObject:resource];") != NULL &&
+                  strstr(heaps, "@autoreleasepool {\n        @synchronized (self) {\n            snapshot = _members.allObjects;") != NULL,
+              "weak NSHashTable autorelease drain missing in garnet_heaps.m");
+        CHECK("garnet_heaps.m gates NO_SPACE pipelining on MTLHazardTrackingModeTracked",
+              strstr(heaps, "rdna4hb_should_recover_space(action, _hz == (unsigned)MTLHazardTrackingModeTracked ? 1 : 0)") != NULL &&
+                  strstr(heaps, "rdna4hb_recovery_soft_cap((uint64_t)_size, caps.allocation_budget, action)") != NULL,
+              "tracked-only NO_SPACE recovery gate missing in garnet_heaps.m");
         CHECK("garnet_textures.m falls back from prefersDedicated when !requiresDedicated",
               strstr(tex, "if (!acquired && dedicated && !requiresDedicated)") != NULL,
               "prefersDedicated fallback missing in garnet_textures.m");
     }
+    if (comp && shd && spv) {
+        CHECK("garnet_compute_pipelines.m parses WMMA pipelines via shared rdna4x_v4_bind_plan_parse",
+              strstr(comp, "rdna4x_v4_bind_plan_parse(") != NULL &&
+                  strstr(comp, "WMMA tensor matrix binding missing from ABI v4 bind_plan") != NULL &&
+                  strstr(comp, "WMMA tensor matrix metadata missing storage buffer bindings") != NULL,
+              "WMMA ABI v4 bind_plan validation missing in garnet_compute_pipelines.m");
+        CHECK("garnet_shaders.m and garnet_spvcache.m guard standalone unused helpers",
+              strstr(shd, "__attribute__((unused)) GARNET_INTERNAL NSString *rdna4x_cached_refusal(") != NULL &&
+                  strstr(spv, "__attribute__((unused)) GARNET_INTERNAL VkFormat rdna4_vkvfmt(") != NULL,
+              "__attribute__((unused)) missing on rdna4x_cached_refusal or rdna4_vkvfmt");
+    }
     free(tex);
     free(heaps);
     free(dev);
+    free(comp);
+    free(shd);
+    free(spv);
 }
 
 int main(void) {
@@ -597,6 +685,7 @@ int main(void) {
     test_inflight_safety_and_same_block_reuse_and_dedicated_fallback();
     test_live_retired_oversized_reuse_and_convergence();
     test_inflight_aliasable_min_pending_stamp();
+    test_mixed_heap_usage_and_inflight_recovery_policy();
     test_source_pins();
     printf(fails ? "FAIL test-heap-alloc (%d of %d failed)\n"
                  : "PASS test-heap-alloc (%d checks)\n",
