@@ -86,9 +86,11 @@ int main(void) {
     rdna4dc_caps cold = rdna4dc_from_native_memory(&native, 0);
     CHECK("a known native device exposes implemented memory limits before opening RADV",
         cold.buffer_length == UINT64_C(0xfffffffc) && cold.allocation_budget == 14 * GIB - 64 * MIB);
-    CHECK("the recommendation is independent of the allocation budget",
-        cold.working_set == 12 * GIB && rdna4dc_heap_available(&cold, 12 * GIB) == 2 * GIB - 64 * MIB);
-    CHECK("WindowServer retains its unbudgeted pool", rdna4dc_from_native_memory(&native, 1).allocation_budget == 15 * GIB);
+    CHECK("working_set tracks the application budget without a static 12 GiB clamp",
+        cold.working_set == 14 * GIB - 64 * MIB && rdna4dc_heap_available(&cold, 12 * GIB) == 2 * GIB - 64 * MIB);
+    CHECK("WindowServer retains its unbudgeted pool",
+        rdna4dc_from_native_memory(&native, 1).allocation_budget == 15 * GIB &&
+        rdna4dc_from_native_memory(&native, 1).working_set == 15 * GIB);
     CHECK("a memory-only snapshot does not invent higher compute limits", cold.invocations == fallback.invocations && cold.shared_memory == fallback.shared_memory);
     const rdna4dc_native_memory malformed[] = {
         {0}, {2, 16 * GIB, 15 * GIB, 217 * MIB, 14 * GIB, GIB, 0},
@@ -119,29 +121,49 @@ int main(void) {
         rdna4dc_from_native_memory(&native, 0).buffer_length == 8 * GIB &&
         !rdna4dc_from_native_memory(&native, 0).allocation_budget);
 
-    // RX 9060 XT 8 GB & RX 9070 GRE 12 GB native memory snapshots stay bounded by real VRAM (never overcommit).
+    // 8 GiB, 12 GiB, 16 GiB, and 32 GiB native memory snapshots expose real VRAM budgets without static 12/8 GiB clamps.
     {
-        rdna4dc_native_memory rx9060_8g = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+        rdna4dc_native_memory vram8 = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
             .physical = 8112 * MIB, .pool = 7500 * MIB, .visible = 7400 * MIB,
             .application_budget = 6400 * MIB, .max_buffer = UINT64_C(0xfffffffc),
             .composite_max_buffer = 7500 * MIB };
-        rdna4dc_caps c8 = rdna4dc_from_native_memory(&rx9060_8g, 0);
-        CHECK("RX 9060 XT 8 GB caps working_set to app budget and max_buffer to pool (< 8 GiB)",
-            rdna4dc_native_memory_valid(&rx9060_8g) &&
+        rdna4dc_caps c8 = rdna4dc_from_native_memory(&vram8, 0);
+        CHECK("8 GiB VRAM exposes real app budget and pool-bounded composite buffer",
+            rdna4dc_native_memory_valid(&vram8) &&
             c8.working_set == 6400 * MIB && c8.allocation_budget == 6400 * MIB &&
-            c8.buffer_length == 7500 * MIB && rdna4dc_from_native_memory(&rx9060_8g, 1).working_set == 7500 * MIB);
+            c8.buffer_length == 7500 * MIB && rdna4dc_from_native_memory(&vram8, 1).working_set == 7500 * MIB);
 
-        rdna4dc_native_memory rx9070_gre = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+        rdna4dc_native_memory vram12 = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
             .physical = 12208 * MIB, .pool = 11600 * MIB, .visible = 11500 * MIB,
             .application_budget = 10400 * MIB, .max_buffer = UINT64_C(0xfffffffc),
-            .composite_max_buffer = 8 * GIB };
-        rdna4dc_caps c12 = rdna4dc_from_native_memory(&rx9070_gre, 0);
-        CHECK("RX 9070 GRE 12 GB caps working_set below 12 GiB and composite buffer at 8 GiB",
-            rdna4dc_native_memory_valid(&rx9070_gre) &&
+            .composite_max_buffer = 10 * GIB };
+        rdna4dc_caps c12 = rdna4dc_from_native_memory(&vram12, 0);
+        CHECK("12 GiB VRAM exposes real working_set and >8 GiB composite buffer",
+            rdna4dc_native_memory_valid(&vram12) &&
             c12.working_set == 10400 * MIB && c12.allocation_budget == 10400 * MIB &&
-            c12.buffer_length == 8 * GIB && rdna4dc_from_native_memory(&rx9070_gre, 1).working_set == 11600 * MIB);
+            c12.buffer_length == 10 * GIB && rdna4dc_from_native_memory(&vram12, 1).working_set == 11600 * MIB);
+
+        rdna4dc_native_memory vram16 = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+            .physical = 16 * GIB, .pool = 15 * GIB, .visible = 15 * GIB,
+            .application_budget = 14 * GIB, .max_buffer = UINT64_C(0xfffffffc),
+            .composite_max_buffer = 12 * GIB };
+        rdna4dc_caps c16 = rdna4dc_from_native_memory(&vram16, 0);
+        CHECK("16 GiB VRAM exposes full 14 GiB working_set and 12 GiB composite buffer",
+            rdna4dc_native_memory_valid(&vram16) &&
+            c16.working_set == 14 * GIB && c16.allocation_budget == 14 * GIB &&
+            c16.buffer_length == 12 * GIB && rdna4dc_from_native_memory(&vram16, 1).working_set == 15 * GIB);
+
+        rdna4dc_native_memory vram32 = { .version = RDNA4DC_MEMORY_CAPS_VERSION,
+            .physical = 32 * GIB, .pool = 31 * GIB, .visible = 31 * GIB,
+            .application_budget = 30 * GIB, .max_buffer = UINT64_C(0xfffffffc),
+            .composite_max_buffer = 24 * GIB };
+        rdna4dc_caps c32 = rdna4dc_from_native_memory(&vram32, 0);
+        CHECK("32 GiB VRAM (R9700) exposes 30 GiB working_set and 24 GiB composite buffer",
+            rdna4dc_native_memory_valid(&vram32) &&
+            c32.working_set == 30 * GIB && c32.allocation_budget == 30 * GIB &&
+            c32.buffer_length == 24 * GIB && rdna4dc_from_native_memory(&vram32, 1).working_set == 31 * GIB);
     }
-    const uint64_t invalid_composite[] = {UINT64_MAX, 16 * GIB, 9 * GIB, GIB};
+    const uint64_t invalid_composite[] = {UINT64_MAX, 16 * GIB, 15 * GIB + 1, GIB};
     for (size_t i = 0; i < sizeof invalid_composite / sizeof invalid_composite[0]; i++) {
         native.composite_max_buffer = invalid_composite[i];
         CHECK("invalid optional composite limits preserve the valid legacy capacity",
@@ -190,7 +212,15 @@ int main(void) {
     p.storage_buffer_range = UINT64_MAX;
     heaps[1].size = 16 * GIB;
     c = rdna4dc_from_properties(&p);
-    CHECK("a 12 GiB recommendation does not cap the disjoint allocation budget", c.working_set == 12 * GIB && c.allocation_budget == 16 * GIB + 256 * MIB && c.buffer_length == UINT32_MAX);
+    CHECK("16 GiB device exposes full working_set while keeping non-BDA descriptor range at UINT32_MAX",
+        c.working_set == 16 * GIB + 256 * MIB && c.allocation_budget == 16 * GIB + 256 * MIB && c.buffer_length == UINT32_MAX);
+    heaps[1].size = 32 * GIB;
+    p.addressing64 = 1; p.logical_buffer_size = 24 * GIB; p.allocation_size = 24 * GIB;
+    c = rdna4dc_from_properties(&p);
+    CHECK("32 GiB device exposes full working_set and >8 GiB BDA64 buffer length",
+        c.working_set == 32 * GIB + 256 * MIB && c.allocation_budget == 32 * GIB + 256 * MIB && c.buffer_length == 24 * GIB);
+    p.addressing64 = 0; p.logical_buffer_size = 0; p.allocation_size = 0;
+    heaps[1].size = 16 * GIB;
     p.budget_valid = 1; p.allocation_budget = 9 * GIB;
     c = rdna4dc_from_properties(&p);
     CHECK("the backend budget bounds the pool without shrinking physical heaps", c.allocation_budget == 9 * GIB && c.working_set == 9 * GIB && heaps[1].size == 16 * GIB);

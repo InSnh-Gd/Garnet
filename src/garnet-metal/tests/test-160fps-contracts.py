@@ -94,9 +94,11 @@ def main() -> int:
     imp_h = read(GM / "garnet_impcache.h")
     be_m = read(GM / "garnet_backend.m")
     res_m = read(GM / "garnet_resources.m") + "\n" + read(GM / "garnet_textures.m")
-    check("A4: dual-BAR policy caps (512 MiB Small-BAR / 1536 MiB Full-BAR)",
+    check("A4: dual-BAR policy caps (512 MiB Small-BAR / VRAM-scaled Full-BAR 512..2048 MiB)",
           "GARNET_VRAM_SURF_CAP_SMALL_BAR  (512ULL << 20)" in bar_h
-          and "GARNET_VRAM_SURF_CAP_FULL_BAR   (1536ULL << 20)" in bar_h)
+          and "GARNET_VRAM_SURF_CAP_FULL_BAR_MIN (512ULL << 20)" in bar_h
+          and "GARNET_VRAM_SURF_CAP_FULL_BAR_MAX (2048ULL << 20)" in bar_h
+          and "garnet_bar_vram_surf_cap(" in bar_h)
     check("A4: garnet_backend.m probes GarnetDriver via port 0 (no deprecated kIOMasterPortDefault call)",
           'IOServiceGetMatchingService(0, IOServiceMatching("GarnetDriver"))' in be_m
           and "IOServiceGetMatchingService(kIOMasterPortDefault" not in be_m

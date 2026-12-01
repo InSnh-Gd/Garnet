@@ -772,8 +772,9 @@ static void suite_devcaps(void) {
     rdna4dc_caps cold = rdna4dc_from_native_memory(&native, 0);
     CHECK("devcaps cold native",
           cold.buffer_length == UINT64_C(0xfffffffc) && cold.allocation_budget == 14 * GIB - 64 * MIB &&
-          cold.working_set == 12 * GIB && rdna4dc_heap_available(&cold, 12 * GIB) == 2 * GIB - 64 * MIB &&
+          cold.working_set == 14 * GIB - 64 * MIB && rdna4dc_heap_available(&cold, 12 * GIB) == 2 * GIB - 64 * MIB &&
           rdna4dc_from_native_memory(&native, 1).allocation_budget == 15 * GIB &&
+          rdna4dc_from_native_memory(&native, 1).working_set == 15 * GIB &&
           cold.invocations == fallback.invocations && cold.shared_memory == fallback.shared_memory);
     const rdna4dc_native_memory malformed[] = {
         {0}, {2, 16 * GIB, 15 * GIB, 217 * MIB, 14 * GIB, GIB, 0},
@@ -793,7 +794,7 @@ static void suite_devcaps(void) {
     CHECK("devcaps composite discovery", cold.buffer_length == 8 * GIB && native.max_buffer == UINT64_C(0xfffffffc));
     native.application_budget = 0;
     CHECK("devcaps composite zero budget", rdna4dc_from_native_memory(&native, 0).buffer_length == 8 * GIB && !rdna4dc_from_native_memory(&native, 0).allocation_budget);
-    const uint64_t invalid_composite[] = {UINT64_MAX, 16 * GIB, 9 * GIB, GIB};
+    const uint64_t invalid_composite[] = {UINT64_MAX, 16 * GIB, 15 * GIB + 1, GIB};
     for (size_t i = 0; i < sizeof invalid_composite / sizeof invalid_composite[0]; i++) {
         native.composite_max_buffer = invalid_composite[i];
         CHECK("devcaps invalid composite", rdna4dc_from_native_memory(&native, 0).buffer_length == native.max_buffer);
@@ -826,7 +827,7 @@ static void suite_devcaps(void) {
     p.allocation_size = 0; p.storage_buffer_range = 16 * MIB; c = rdna4dc_from_properties(&p);
     CHECK("devcaps storage range cap", c.buffer_length == 16 * MIB);
     p.storage_buffer_range = UINT64_MAX; heaps[1].size = 16 * GIB; c = rdna4dc_from_properties(&p);
-    CHECK("devcaps 12G working set", c.working_set == 12 * GIB && c.allocation_budget == 16 * GIB + 256 * MIB && c.buffer_length == UINT32_MAX);
+    CHECK("devcaps 16G working set", c.working_set == 16 * GIB + 256 * MIB && c.allocation_budget == 16 * GIB + 256 * MIB && c.buffer_length == UINT32_MAX);
     p.budget_valid = 1; p.allocation_budget = 9 * GIB; c = rdna4dc_from_properties(&p);
     CHECK("devcaps budget clamp", c.allocation_budget == 9 * GIB && c.working_set == 9 * GIB && heaps[1].size == 16 * GIB);
     p.allocation_budget = UINT64_MAX; CHECK("devcaps oversized budget", rdna4dc_from_properties(&p).allocation_budget == 16 * GIB + 256 * MIB);

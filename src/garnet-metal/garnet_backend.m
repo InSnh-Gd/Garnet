@@ -1771,6 +1771,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             // Probe GarnetDriver's IORegistry properties via port 0 (kIOMasterPortDefault / kIOMainPortDefault); fail-closed to Small-BAR.
             int bar0FullMode = 0;
             uint64_t bar0MB = 0;
+            uint64_t vramMB = 0;
             io_service_t drv = IOServiceGetMatchingService(0, IOServiceMatching("GarnetDriver"));
             if (drv) {
                 CFTypeRef fm = IORegistryEntryCreateCFProperty(drv, CFSTR("BAR0,FullMode"), kCFAllocatorDefault, 0);
@@ -1785,12 +1786,19 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                     (void)rdna4_number_u64(sz, &bar0MB);
                     CFRelease(sz);
                 }
+                CFTypeRef vm = IORegistryEntryCreateCFProperty(drv, CFSTR("VRAM,TotalMB"), kCFAllocatorDefault, 0);
+                if (!vm) vm = IORegistryEntryCreateCFProperty(drv, CFSTR("BAR0,ValidVramMB"), kCFAllocatorDefault, 0);
+                if (vm) {
+                    (void)rdna4_number_u64(vm, &vramMB);
+                    CFRelease(vm);
+                }
                 IOObjectRelease(drv);
             }
             struct stat sb_;
             const int forceNosam = (rdna4_sb_stat("/private/tmp/garnet-nosam", &sb_) == 0) ? 1 : 0;
             const int forceNosamOff = (rdna4_sb_stat("/private/tmp/garnet-nosam-off", &sb_) == 0) ? 1 : 0;
-            RDNA4R.barPolicy = garnet_bar_choose_policy(bar0FullMode, bar0MB, forceNosam, forceNosamOff);
+            const uint64_t vramBytes = vramMB <= (UINT64_MAX >> 20) ? (vramMB << 20) : 0;
+            RDNA4R.barPolicy = garnet_bar_choose_policy(bar0FullMode, bar0MB, vramBytes, forceNosam, forceNosamOff);
             if (RDNA4R.barPolicy.enable_nosam) {
                 const char *pt = getenv("RADV_PERFTEST");
                 if (!rdna4_csv_has_token(pt, "nosam")) {

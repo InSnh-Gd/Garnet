@@ -501,23 +501,31 @@ static void suite_pool(void) {
 
 static void suite_bar_policy(void) {
     garnet_bar_policy_t p;
-    p = garnet_bar_choose_policy(0, 256, 0, 0);
+    p = garnet_bar_choose_policy(0, 256, 8ULL << 30, 0, 0);
     CHECK("bar small", p.full_bar == 0 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
-    p = garnet_bar_choose_policy(0, 0, 0, 0);
+    p = garnet_bar_choose_policy(0, 0, 0, 0, 0);
     CHECK("bar probe fail", p.full_bar == 0 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
-    p = garnet_bar_choose_policy(1, 256, 0, 0);
+    p = garnet_bar_choose_policy(1, 256, 16ULL << 30, 0, 0);
     CHECK("bar fullMode small bar0", p.full_bar == 0 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
-    p = garnet_bar_choose_policy(1, 8192, 0, 0);
-    CHECK("bar 8G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
-    p = garnet_bar_choose_policy(1, 12288, 0, 0);
-    CHECK("bar 12G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
-    p = garnet_bar_choose_policy(1, 16384, 0, 0);
-    CHECK("bar 16G full", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
-    p = garnet_bar_choose_policy(1, 16384, 1, 0);
-    CHECK("bar force nosam", p.full_bar == 1 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR);
-    p = garnet_bar_choose_policy(0, 256, 0, 1);
+    p = garnet_bar_choose_policy(1, 4096, 4ULL << 30, 0, 0);
+    CHECK("bar 4G full clamps to 512M floor", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR_MIN);
+    p = garnet_bar_choose_policy(1, 8192, 8ULL << 30, 0, 0);
+    CHECK("bar 8G full scales to 10% VRAM", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == (8ULL << 30) / 10ULL);
+    p = garnet_bar_choose_policy(1, 16384, 12ULL << 30, 0, 0);
+    CHECK("bar 12G VRAM with 16G BAR0 scales to 10% VRAM", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == (12ULL << 30) / 10ULL);
+    p = garnet_bar_choose_policy(1, 16384, 16ULL << 30, 0, 0);
+    CHECK("bar 16G full scales to 10% VRAM", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == (16ULL << 30) / 10ULL);
+    p = garnet_bar_choose_policy(1, 32768, 32ULL << 30, 0, 0);
+    CHECK("bar 32G full clamps to 2048M ceiling", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR_MAX);
+    p = garnet_bar_choose_policy(1, 8192, 32ULL << 30, 0, 0);
+    CHECK("bar 32G partial ReBAR 8G uses VRAM cap ceiling", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_FULL_BAR_MAX);
+    p = garnet_bar_choose_policy(1, 8192, 0, 0, 0);
+    CHECK("bar missing VRAM falls back to bar0_mb", p.full_bar == 1 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == (8ULL << 30) / 10ULL);
+    p = garnet_bar_choose_policy(1, 16384, 16ULL << 30, 1, 0);
+    CHECK("bar force nosam", p.full_bar == 1 && p.enable_nosam == 1 && p.vram_surf_cap_bytes == (16ULL << 30) / 10ULL);
+    p = garnet_bar_choose_policy(0, 256, 16ULL << 30, 0, 1);
     CHECK("bar nosam-off", p.full_bar == 0 && p.enable_nosam == 0 && p.vram_surf_cap_bytes == GARNET_VRAM_SURF_CAP_SMALL_BAR);
-    p = garnet_bar_choose_policy(0, 256, 1, 1);
+    p = garnet_bar_choose_policy(0, 256, 16ULL << 30, 1, 1);
     CHECK("bar force precedence", p.enable_nosam == 1);
 
     rdna4li_cache lc; rdna4li_init(&lc, 1, 64);

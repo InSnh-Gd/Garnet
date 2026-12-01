@@ -281,12 +281,11 @@ static inline rdna4dc_caps rdna4dc_from_native_memory(const rdna4dc_native_memor
     rdna4dc_caps c = rdna4dc_fallback();
     if (!rdna4dc_native_memory_valid(m)) return c;
     c.allocation_budget = is_ws ? m->pool : m->application_budget;
-    c.working_set = rdna4dc_min(c.allocation_budget, UINT64_C(12) << 30);
+    c.working_set = c.allocation_budget;
     c.buffer_length = m->max_buffer;
     // Additive schema-v1 field: old bundles keep their descriptor-sized limit.
     if (m->composite_max_buffer >= m->max_buffer &&
-        m->composite_max_buffer <= m->pool &&
-        m->composite_max_buffer <= (UINT64_C(8) << 30))
+        m->composite_max_buffer <= m->pool)
         c.buffer_length = m->composite_max_buffer;
     return c;
 }
@@ -308,7 +307,7 @@ static inline rdna4dc_caps rdna4dc_from_properties(const rdna4dc_properties *p) 
         pool = size > UINT64_MAX - pool ? UINT64_MAX : pool + size;
     }
     c.allocation_budget = p->budget_valid ? rdna4dc_min(pool, p->allocation_budget) : pool;
-    c.working_set = rdna4dc_min(c.allocation_budget, UINT64_C(12) << 30);
+    c.working_set = c.allocation_budget;
     c.buffer_length = p->addressing64 && p->logical_buffer_size
         ? rdna4dc_min(p->logical_buffer_size, local)
         : rdna4dc_min(rdna4dc_min(p->storage_buffer_range, local), UINT32_MAX);

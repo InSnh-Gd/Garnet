@@ -5,9 +5,10 @@
 
 #include <stdint.h>
 
-#define GARNET_BAR_FULL_MIN_MB          4096ULL
+#define GARNET_BAR_FULL_MIN_MB            4096ULL
 #define GARNET_VRAM_SURF_CAP_SMALL_BAR  (512ULL << 20)
-#define GARNET_VRAM_SURF_CAP_FULL_BAR   (1536ULL << 20)
+#define GARNET_VRAM_SURF_CAP_FULL_BAR_MIN (512ULL << 20)
+#define GARNET_VRAM_SURF_CAP_FULL_BAR_MAX (2048ULL << 20)
 
 typedef struct {
     int full_bar;                 // 1 when BAR0,FullMode=true and BAR0 >= 4096 MiB
@@ -15,16 +16,28 @@ typedef struct {
     uint64_t vram_surf_cap_bytes; // Phase B OPTIMAL VRAM surface cache cap
 } garnet_bar_policy_t;
 
+// Scale Full-BAR surface cache to 10% of VRAM clamped to [512 MiB, 2048 MiB] so 8 GiB cards aren't starved.
+static inline uint64_t garnet_bar_vram_surf_cap(int full_bar, uint64_t vram_bytes) {
+    if (!full_bar) return GARNET_VRAM_SURF_CAP_SMALL_BAR;
+    const uint64_t scaled = vram_bytes / 10ULL;
+    if (scaled < GARNET_VRAM_SURF_CAP_FULL_BAR_MIN) return GARNET_VRAM_SURF_CAP_FULL_BAR_MIN;
+    if (scaled > GARNET_VRAM_SURF_CAP_FULL_BAR_MAX) return GARNET_VRAM_SURF_CAP_FULL_BAR_MAX;
+    return scaled;
+}
+
 // Decide BAR-dependent knobs from IORegistry probe + user file overrides.
 // Fail-closed: if IORegistry probe fails (0, 0), treat as Small-BAR (nosam ON, 512 MiB cap).
 // Precedence for nosam: force_nosam (/private/tmp/garnet-nosam) > force_nosam_off (/private/tmp/garnet-nosam-off) > auto.
 static inline garnet_bar_policy_t garnet_bar_choose_policy(int bar0_full_mode,
                                                            uint64_t bar0_mb,
+                                                           uint64_t vram_bytes,
                                                            int force_nosam,
                                                            int force_nosam_off) {
     const int full = (bar0_full_mode != 0 && bar0_mb >= GARNET_BAR_FULL_MIN_MB) ? 1 : 0;
     const int nosam = force_nosam ? 1 : (force_nosam_off ? 0 : (full ? 0 : 1));
-    const uint64_t cap = full ? GARNET_VRAM_SURF_CAP_FULL_BAR : GARNET_VRAM_SURF_CAP_SMALL_BAR;
+    const uint64_t effective_vram = vram_bytes ? vram_bytes
+        : (bar0_mb <= (UINT64_MAX >> 20) ? (bar0_mb << 20) : UINT64_MAX);
+    const uint64_t cap = garnet_bar_vram_surf_cap(full, effective_vram);
     return (garnet_bar_policy_t){ full, nosam, cap };
 }
 
