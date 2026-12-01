@@ -50,6 +50,20 @@
 static pthread_mutex_t rdna4_gl_mu = PTHREAD_MUTEX_INITIALIZER;
 static rdna4gl_table rdna4_gl_surfaces;
 
+static void rdna4gl_drain_queues(void) {
+    if (!RDNA4R.ok || !RDNA4R.dev || !rdna4_vkQueueWaitIdle) return;
+    if (RDNA4R.q) {
+        rdna4_qlock();
+        (void)rdna4_vkQueueWaitIdle(RDNA4R.q);
+        pthread_mutex_unlock(&RDNA4R.qlock);
+    }
+    if (RDNA4R.asyncComputeOn && RDNA4R.computeQ) {
+        rdna4_compute_qlock();
+        (void)rdna4_vkQueueWaitIdle(RDNA4R.computeQ);
+        pthread_mutex_unlock(&RDNA4R.computeQlock);
+    }
+}
+
 #if defined(__x86_64__)
 typedef kern_return_t (*rdna4gl_create_fn)(io_service_t, uint32_t, uint32_t, uint64_t *);
 typedef kern_return_t (*rdna4gl_destroy_fn)(uint64_t);
@@ -133,20 +147,6 @@ static kern_return_t rdna4gl_set_scale(uint64_t connect, uint32_t options, const
         return original ? original(connect, options, scale) : kIOReturnBadArgument;
     }
     return KERN_SUCCESS;
-}
-
-static void rdna4gl_drain_queues(void) {
-    if (!RDNA4R.ok || !RDNA4R.dev || !rdna4_vkQueueWaitIdle) return;
-    if (RDNA4R.q) {
-        rdna4_qlock();
-        (void)rdna4_vkQueueWaitIdle(RDNA4R.q);
-        pthread_mutex_unlock(&RDNA4R.qlock);
-    }
-    if (RDNA4R.asyncComputeOn && RDNA4R.computeQ) {
-        rdna4_compute_qlock();
-        (void)rdna4_vkQueueWaitIdle(RDNA4R.computeQ);
-        pthread_mutex_unlock(&RDNA4R.computeQlock);
-    }
 }
 
 static kern_return_t rdna4gl_wait_surface(uint64_t connect) {
