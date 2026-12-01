@@ -600,11 +600,15 @@ static void testInFlightAlias(id<MTLDevice> device, id<MTLCommandQueue> queue) {
                                 options:MTLResourceStorageModeShared];
         id<MTLSharedEvent> gate = [device newSharedEvent];
         require(source && readback && gate, "in-flight alias resources");
-        uint64_t block = 0, offset = 0, physical = 0;
+        uint64_t block = 0, offset = 0, physical = 0, physicalInUse = 0;
         if (!gReferenceMode) {
             block = backingBlock(source);
             offset = backingOffset(source);
             physical = backingBytes(heap);
+            physicalInUse = backingInUse(heap);
+            require(physical > 0 && physicalInUse > 0 &&
+                        physicalInUse <= physical,
+                    "in-flight alias physical backing accounting");
         }
         NSUInteger deviceSetup = device.currentAllocatedSize;
         NSUInteger availableWhileLive = [heap maxAvailableSizeWithAlignment:sizing.align];
@@ -631,7 +635,7 @@ static void testInFlightAlias(id<MTLDevice> device, id<MTLCommandQueue> queue) {
                 [source makeAliasable];
                 require(source.isAliasable && heap.usedSize == 0,
                         "in-flight buffer did not release logical usage");
-                require(backingInUse(heap) == physical,
+                require(backingInUse(heap) == physicalInUse,
                         "in-flight alias released physical backing too early");
                 require([heap maxAvailableSizeWithAlignment:sizing.align] == availableWhileLive,
                         "in-flight alias range was exposed as available");
