@@ -5,6 +5,7 @@
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 
 #include "dcn/dcn41_cursor_pure.h"
@@ -247,6 +248,7 @@ private:
 	bool fUclkLeasePinPending { false };
 	uint8_t fUclkRecoveryAttempts { 0u };
 	bool fPmRegistered { false };
+	IOPMDriverAssertionID fIdleSleepAssertion { 0 };
 	bool fPeerRegistered { false };
 	uint64_t fPeerGeneration { 0u };
 	IOLock *fVblLock { nullptr };

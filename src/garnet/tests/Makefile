@@ -51,6 +51,7 @@ TESTS += $(BUILD)/dcn41_dml21_soc_test
 TESTS += $(BUILD)/dcn41_fams2_runtime_test
 TESTS += $(BUILD)/vbios_rom_test
 TESTS += $(BUILD)/atom_exec_test
+TESTS += $(BUILD)/garnet_timestamp_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -450,6 +451,9 @@ $(BUILD)/garnet_s3_pm_test: garnet_s3_pm_test.cpp $(SRC)/amd/garnet_s3_pm_pure.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/garnet_baco_test: garnet_baco_test.cpp $(SRC)/amd/garnet_baco_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_timestamp_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)

@@ -81,6 +81,7 @@ constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) 
            (!videoHelper && (sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL ||
                              sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP)) ||
            sel == (uint32_t)RDNA4N_SEL_QUERY_VIDEO ||
+           sel == (uint32_t)RDNA4N_SEL_QUERY_TIMESTAMP ||
            sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP;
 }
 
@@ -94,6 +95,7 @@ constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= (uint32_t)RDNA4N_SEL_SCAN_RELEASE || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST ||
            sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL ||
            sel == (uint32_t)RDNA4N_SEL_QUERY_VIDEO ||
+           sel == (uint32_t)RDNA4N_SEL_QUERY_TIMESTAMP ||
            sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP ||
            sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP ||
            (sel >= (uint32_t)RDNA4N_SEL_SCANX_ACQUIRE && sel <= (uint32_t)RDNA4N_SEL_SCANX_RELEASE);   // 0.0.661 (ABI 1.11): instance 2's scanout - WindowServer's bundle presents the monitor B with them (APPs and the accelerator route still never reach them)

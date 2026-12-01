@@ -1299,6 +1299,65 @@ inline void setDscPowerGate(const Hw &hw, uint32_t dscInst, bool powerOn) {
 	}
 }
 
+// ---- DCN 4.01 VPG SRAM wake & generic packet upload helpers ----
+constexpr uint32_t kVpgMemLightSleepDis     = (1u << 0);
+constexpr uint32_t kVpgMemLightSleepForce   = (1u << 4);
+constexpr uint32_t kVpgMemPwrState          = (1u << 8);
+constexpr uint32_t kVpgGenericConflictOcc   = (1u << 1);
+constexpr uint32_t kVpgGenericConflictClr   = (1u << 4);
+constexpr uint32_t kVpgGenericDataIndexMask = 0x000000ffu;
+
+// Wake VPG generic-packet SRAM and poll VPG_GSP_MEM_PWR_STATE (bit 8) == 0 fail-closed.
+inline bool wakeVpgSram(const Hw &hw, uint32_t digBase) {
+	uint32_t vpgPwr = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + digBase);
+	if (vpgPwr == 0xffffffffu) return false;
+	const uint32_t wantPwr = (vpgPwr & ~kVpgMemLightSleepForce) | kVpgMemLightSleepDis;
+	if (wantPwr != vpgPwr) {
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + digBase, wantPwr)) return false;
+	}
+	for (uint32_t i = 0u; i < 500u; ++i) {
+		const uint32_t cur = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + digBase);
+		if (cur == 0xffffffffu) return false;
+		if ((cur & kVpgMemPwrState) == 0u) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	return false;
+}
+
+// Upload 9 dwords into VPG slot 0..14: poll VPG_GENERIC_CONFLICT_OCCURED (bit 1) fail-closed,
+// clear conflict, RMW VPG_GENERIC_PACKET_ACCESS_CTRL, write data, and RMW VPG_GSP_IMMEDIATE_UPDATE_CTRL.
+inline bool writeVpgSlotWords(const Hw &hw, uint32_t digBase, uint32_t slot, const uint32_t words[9]) {
+	if (slot > 14u || !words) return false;
+	uint32_t st = 0u;
+	bool conflictFree = false;
+	for (uint32_t i = 0u; i <= 50u; ++i) {
+		st = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0Status + digBase);
+		if (st == 0xffffffffu) return false;
+		if ((st & kVpgGenericConflictOcc) == 0u) {
+			conflictFree = true;
+			break;
+		}
+		if (i < 50u && hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	if (!conflictFree) return false;
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0Status + digBase, st | kVpgGenericConflictClr)) return false;
+
+	const uint32_t accPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0AccessCtrl + digBase);
+	if (accPrev == 0xffffffffu) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0AccessCtrl + digBase,
+	              (accPrev & ~kVpgGenericDataIndexMask) | (slot * 9u))) {
+		return false;
+	}
+	for (uint32_t dw = 0u; dw < 9u; ++dw) {
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0PacketData + digBase, words[dw])) return false;
+	}
+
+	const uint32_t immPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0ImmUpdate + digBase);
+	if (immPrev == 0xffffffffu) return false;
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0ImmUpdate + digBase, immPrev | (1u << slot));
+}
+
 // ---- Program DCN 4.1 DSC0 + DSCCLK0 + DSCRM0 + VPG PPS SDP + VBID6 + DPCD 0x0160 ----
 inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out,
                                  bool enable, const DscParams *d) {
@@ -1394,12 +1453,8 @@ inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out
 	// 4. Route OPP -> DSC (DSCRM). (OPTC DSC framing is programmed while OTG is stopped / locked.)
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + dscInst, 1u | (otg << 4))) return false;
 
-	// 5. Power on VPG SRAM (vpg31_poweron) and upload 128-byte VESA PPS SDP into packets 11..14 + VBID[6].
-	uint32_t vpgPwr = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + digBase);
-	if (vpgPwr != 0xffffffffu) {
-		vpgPwr = (vpgPwr & ~(1u << 4)) | 1u; // VPG_GSP_LIGHT_SLEEP_FORCE=0, VPG_GSP_MEM_LIGHT_SLEEP_DIS=1
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + digBase, vpgPwr);
-	}
+	// 5. Power on VPG SRAM (vpg31_poweron), wait for VPG_GSP_MEM_PWR_STATE == 0, and upload 128-byte VESA PPS SDP into packets 11..14 + VBID[6].
+	if (!wakeVpgSram(hw, digBase)) return false;
 	uint8_t pps[128] {};
 	packDscPps128(*d, pps);
 	uint32_t sec2 = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + digBase);
@@ -1408,17 +1463,15 @@ inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out
 	if (afmt != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0AfmtCntl + digBase, afmt | 1u); // AFMT_AUDIO_CLOCK_EN
 	for (uint32_t pIdx = 0u; pIdx < 4u; ++pIdx) {
 		const uint32_t pkt = 11u + pIdx;
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0Status + digBase, 1u << 4); // VPG_GENERIC_CONFLICT_CLR
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0AccessCtrl + digBase, pkt * 9u);
+		uint32_t pktWords[9] {};
 		// SDP header: hb0=0, hb1=0x10 (PPS), hb2=127, hb3=0
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0PacketData + digBase, (0x10u << 8) | (127u << 16));
+		pktWords[0] = (0x10u << 8) | (127u << 16);
 		for (uint32_t dw = 0u; dw < 8u; ++dw) {
 			const uint8_t *src = pps + pIdx * 32u + dw * 4u;
-			const uint32_t word = static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
-			                      (static_cast<uint32_t>(src[2]) << 16) | (static_cast<uint32_t>(src[3]) << 24);
-			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0PacketData + digBase, word);
+			pktWords[1u + dw] = static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
+			                    (static_cast<uint32_t>(src[2]) << 16) | (static_cast<uint32_t>(src[3]) << 24);
 		}
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0ImmUpdate + digBase, 1u << pkt);
+		if (!writeVpgSlotWords(hw, digBase, pkt, pktWords)) return false;
 	}
 	// VBID[6] CompressedStream_Flag line number MUST be > PPS transmit line number (2 < 3).
 	uint32_t gsp = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + digBase);
@@ -1611,32 +1664,20 @@ inline bool uploadVpgGenericPacket(const Hw &hw, uint32_t dig, uint32_t slot, co
 	if (!hw.rdSeg || !hw.wrSeg || dig >= 4u || slot > 10u || !pkt) return false;
 	const uint32_t db = dig * kSeg2DigStride;
 
-	uint32_t vpgPwr = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + db);
-	if (vpgPwr == 0xffffffffu) return false;
-	vpgPwr = (vpgPwr & ~(1u << 4)) | 1u; // wake VPG SRAM
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0MemPwr + db, vpgPwr)) return false;
+	if (!wakeVpgSram(hw, db)) return false;
 
 	uint32_t afmt = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0AfmtCntl + db);
 	if (afmt != 0xffffffffu && (afmt & 1u) == 0u) {
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0AfmtCntl + db, afmt | 1u);
 	}
 
-	if (hw.delayUs) {
-		for (uint32_t i = 0u; i < 100u; ++i) {
-			const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg0Status + db);
-			if (st == 0xffffffffu || (st & 1u) == 0u) break;
-			hw.delayUs(hw.cookie, 10u);
-		}
-	}
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0Status + db, 1u << 4)) return false; // VPG_GENERIC_CONFLICT_CLR
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0AccessCtrl + db, slot * 9u)) return false;
+	uint32_t words[9] {};
 	for (uint32_t dw = 0u; dw < 9u; ++dw) {
 		const uint8_t *s = pkt + dw * 4u;
-		const uint32_t word = static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) |
-		                      (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24);
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0PacketData + db, word)) return false;
+		words[dw] = static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) |
+		            (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24);
 	}
-	return hw.wrSeg(hw.cookie, 2u, kSeg2Vpg0ImmUpdate + db, 1u << slot);
+	return writeVpgSlotWords(hw, db, slot, words);
 }
 
 // Enter DP 1.4 HDR10 signaling (HDR SMD on VPG slot 3, optional VSC rev5 on slot 0 when DPCD 0x2210 bit 3 = 1).
@@ -1686,13 +1727,15 @@ inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	(void)uploadVpgGenericPacket(hw, out.dig, 3u, sdrPkt);
 	if (sdrHoldUs > 0u && hw.delayUs) hw.delayUs(hw.cookie, sdrHoldUs);
 
-	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
-	if (sec == 0xffffffffu) return false;
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, sec & ~(kDpSecGsp3Enable | kDpSecGsp0Enable))) return false;
-
+	// Clear DP_MSA_MISC[6] (VSC colorimetry) before disabling GSP0/GSP3 so the sink never sees
+	// VSC-colorimetry signaling with GSP0 already off.
 	const uint32_t msaMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db);
 	if (msaMisc == 0xffffffffu) return false;
-	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db, msaMisc & ~kDpMsaMiscVscColorimetry);
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db, msaMisc & ~kDpMsaMiscVscColorimetry)) return false;
+
+	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+	if (sec == 0xffffffffu) return false;
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, sec & ~(kDpSecGsp3Enable | kDpSecGsp0Enable));
 }
 
 // ---- Register snapshot for atomic rollback ----

@@ -5,7 +5,7 @@ namespace amdgpu {
 
 namespace {
 // Linux soc15_hw_ip.h hardware ids (same values the reference's HWID enum uses).
-constexpr uint16_t kHwMp1 = 1, kHwGc = 11, kHwThm = 15, kHwMmhub = 34, kHwOsssys = 40, kHwHdp = 41,
+constexpr uint16_t kHwMp1 = 1, kHwSmuio = 4, kHwGc = 11, kHwThm = 15, kHwMmhub = 34, kHwOsssys = 40, kHwHdp = 41,
                    kHwSdma0 = 42, kHwSdma1 = 43, kHwNbif = 108, kHwMp0 = 255, kHwDmu = 271;
 struct Map { IPBlock block; uint16_t hwId; uint8_t instance; bool required; };
 const Map kMap[] = {
@@ -20,6 +20,7 @@ const Map kMap[] = {
     { IPBlock::MMHUB,  kHwMmhub,  0, true  },
     { IPBlock::DMU,    kHwDmu,    0, false },
     { IPBlock::THM,    kHwThm,    0, false },
+    { IPBlock::SMUIO,  kHwSmuio,  0, false },
 };
 }
 
@@ -31,6 +32,7 @@ const char *ip_block_name(IPBlock b) {
     case IPBlock::NBIO: return "NBIO";   case IPBlock::OSSSYS: return "OSSSYS";
     case IPBlock::GMC: return "GMC";     case IPBlock::MMHUB: return "MMHUB";
     case IPBlock::DMU: return "DMU";     case IPBlock::THM: return "THM";
+    case IPBlock::SMUIO: return "SMUIO";
     default: return "?";
     }
 }

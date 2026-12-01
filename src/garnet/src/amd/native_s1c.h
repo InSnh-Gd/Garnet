@@ -60,6 +60,7 @@ void n1c_app_sel_stats(bool reset, uint64_t *outExtra, uint32_t outCount);
 IOReturn n1c_hello(const N1cRef &ref, uint64_t clientAbi, uint64_t flags, uint64_t out[4]);
 IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *out, uint64_t *chipInfo);
 IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out);
+IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut);
 IOReturn n1c_read_regs(const N1cRef &ref, uint64_t dwordOff, uint64_t count, uint64_t instance, uint32_t *out);
 IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64_t out[4]);
 IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle);

@@ -39,6 +39,7 @@ enum class IPBlock : uint8_t {
     MMHUB,     // owns regMMMC_VM_FB_LOCATION_BASE — needed to find vram_start
     DMU,       // display micro-unit (DCN)
     THM,       // thermal / fan tachometer block (THM_HWID = 15)
+    SMUIO,     // SMU I/O front-end and always-on Golden TSC block (SMUIO_HWID = 4)
     Count,
 };
 
@@ -191,6 +192,15 @@ namespace THMRegs {
     constexpr uint32_t TCON_CUR_TMP   = 0x0000;  // CUR_TEMP[31:21] (1/8 C), RANGE_SEL[19] (-49 C)
     constexpr uint32_t CG_TACH_CTRL   = 0x0014;  // EDGE_PER_REV[2:0], TARGET_PERIOD[31:3]
     constexpr uint32_t CG_TACH_STATUS = 0x0015;  // TACH_PERIOD[31:0]
+}
+
+// SMUIO v14.0.2 always-on 100 MHz GPU timestamp counter (smuio_14_0_2_offset.h,
+// shared by Navi 44 GC 12.0.0 and Navi 48 GC 12.0.1). Both registers live in
+// IPBlock::SMUIO segment 1 (BASE_IDX = 1, direct BAR5 MMIO).
+namespace SMUIORegs {
+    constexpr int      GOLDEN_TSC_BASE_IDX    = 1;
+    constexpr uint32_t GOLDEN_TSC_COUNT_UPPER = 0x0030;
+    constexpr uint32_t GOLDEN_TSC_COUNT_LOWER = 0x0031;
 }
 
 // MMHUB registers — owns the VRAM/framebuffer location in MC space.
@@ -384,6 +394,8 @@ namespace PPSMC {
     // smu_v14_0_2_ppsmc.h (#define PPSMC_MSG_NotifyPowerSource 0x35).
     constexpr uint32_t NotifyPowerSource          = 0x35;
     constexpr uint32_t RunDcBtc                   = 0x36;
+    // smu_v14_0_2_ppsmc.h: param 0 = disallow DF C-states, 1 = allow (shared by Navi 44 & Navi 48).
+    constexpr uint32_t SetExternalClientDfCstateAllow = 0x3B;
 }
 
 // Debug mailbox opcodes sent on MP1 C2PMSG_75/53/54 (smu_v14_0_2_ppsmc.h).
@@ -407,6 +419,7 @@ namespace PPCLK {
     constexpr uint32_t SOCCLK = 1;
     constexpr uint32_t UCLK   = 2;
     constexpr uint32_t FCLK   = 3;
+    constexpr uint32_t DCLK_0 = 4;
 }
 
 // Linux SMU mailbox response codes — smu_msg_v1_decode_response().

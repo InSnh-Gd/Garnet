@@ -611,6 +611,67 @@ static bool test_vcn_control_and_prefix_switches() {
                 amdgpu::vcnctl::vt_deny_count(denySlots) == 0,
                 "VT denylist enforces 64-entry cap and clears cleanly");
 
+    // 10. VT boot-arg default (ON by default; garnet-vt=0 kill-switch disables)
+    ok &= check(garnet_vt_boot_default(0, 0u) == 1u &&
+                garnet_vt_boot_default(0, 1u) == 1u &&
+                garnet_vt_boot_default(1, 1u) == 1u &&
+                garnet_vt_boot_default(1, 2u) == 1u &&
+                garnet_vt_boot_default(1, 0u) == 0u,
+                "VT routing defaults ON and honors garnet-vt=0 kill-switch");
+
+    // 11. VCN 5.0 DF C-state allow (0x3B) + DCLK0 soft-min floor state machine
+    garnet_vcn_perf_hint_state_t ph {};
+    garnet_vcn_perf_hint_init(&ph);
+    auto phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min &&
+                phAct.df_cstate_allow == 1u && phAct.dclk0_min_mhz == 0u,
+                "VCN perf hints idle on init emit no SMU traffic");
+    ok &= check(garnet_vcn_perf_hint_active_dclk_mhz(0u) == GARNET_VCN_DCLK0_FALLBACK_MHZ &&
+                garnet_vcn_perf_hint_active_dclk_mhz(1600u) == 1600u &&
+                garnet_vcn_perf_hint_active_dclk_mhz(2600u) == GARNET_VCN_DCLK0_MAX_CAP_MHZ,
+                "VCN active DCLK0 floor uses queried DPM max capped at 2000 MHz with 1000 MHz fallback");
+    ph.queried_dclk0_mhz = 1600u;
+    phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
+    ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u &&
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 1600u,
+                "VCN power-up disallows DF C-state (0x3B=0) and raises DCLK0 soft-min");
+    // Failed power-up send stays dirty & conservatively marks disallowed so teardown still restores 1
+    garnet_vcn_perf_hint_commit(&ph, phAct, 0, 1);
+    ok &= check(ph.df_cstate_disallowed == 1u && ph.dirty == 1u && ph.applied_dclk0_mhz == 1600u,
+                "failed DF C-state disallow conservatively tracks active so teardown restores allow=1");
+    phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
+    ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u,
+                "dirty DF C-state retries while VCN remains active");
+    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+    phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min,
+                "applied VCN perf hints are idempotent while instances stay active");
+    // Power-down restores DF C-state allow=1 and releases DCLK0 soft-min=0
+    phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
+    ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
+                "VCN power-down restores DF C-state allow=1 and releases DCLK0 soft-min");
+    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+    phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min &&
+                ph.df_cstate_disallowed == 0u && ph.applied_dclk0_mhz == 0u,
+                "restored VCN perf hints are idempotent while idle");
+    // Unconditional teardown/error restore ALWAYS sends 0x3B(1) + DCLK0(0), even if active or already idle
+    phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 1);
+    ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
+                "teardown/error forceRestore unconditionally restores DF C-state allow=1 and DCLK0=0");
+    // Suspended VCN forces restore even when powerUnconfirmed is still set
+    garnet_vcn_perf_hint_commit(&ph, garnet_vcn_perf_hint_plan(&ph, 1, 0, 0), 1, 1);
+    phAct = garnet_vcn_perf_hint_plan(&ph, 1, 1, 0);
+    ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
+                "suspended VCN forces DF C-state allow=1 and DCLK0=0");
+    // S3 resume invalidates cached DCLK0 query and marks dirty when previously active
+    garnet_vcn_perf_hint_on_resume(&ph);
+    ok &= check(ph.queried_dclk0_mhz == 0u && ph.dirty == 1u,
+                "S3 resume resets cached DCLK0 DPM query and marks perf hints dirty");
+
     return ok;
 }
 
@@ -834,6 +895,210 @@ static bool test_encode_frame() {
     st.allowSdb = false;
     ok &= check(!runStage() && !usage.engines, "AV1 encode frame rejects unmapped SDB context buffer");
     st.allowSdb = true;
+
+    // B-slice and picture-type consistency validation (H.264/AV1 B-frames accepted; HEVC B=0 rejected)
+    constexpr uint64_t dpbLuma2 = 0x380000;
+    struct BState {
+        uint32_t ib[2048] {};
+        uint32_t ibBytes = 0;
+    } bst;
+    const auto bAppend = [&](uint32_t op, const uint32_t *payload, size_t n, size_t &pos) {
+        bst.ib[pos++] = static_cast<uint32_t>((n + 2) * sizeof(uint32_t));
+        bst.ib[pos++] = op;
+        for (size_t i = 0; i < n; ++i) bst.ib[pos++] = payload[i];
+    };
+    const IbMappings bMaps {
+        [](void *opaque, uint64_t addr, uint32_t bytes, uint32_t *dest) {
+            const auto &s = *static_cast<const BState *>(opaque);
+            if (addr != 0x10000 || bytes != s.ibBytes) return false;
+            std::memcpy(dest, s.ib, bytes);
+            return true;
+        },
+        nullptr,
+        [](void *, uint64_t addr, uint32_t bytes) {
+            return (addr == bsVa && bytes <= 65536) || (addr == fbVa && bytes == 56);
+        },
+        [](void *, uint64_t addr, uint32_t bytes) {
+            if (addr == sessionVa && bytes == 128 * 1024) return true;
+            if (addr == av1SdbVa && bytes == 947200) return true;
+            if (addr >= dpbLuma0 && addr + bytes <= dpbLuma0 + 0x40000) return true;
+            if (addr >= dpbLuma1 && addr + bytes <= dpbLuma1 + 0x40000) return true;
+            if (addr >= dpbLuma2 && addr + bytes <= dpbLuma2 + 0x40000) return true;
+            return false;
+        },
+        &bst,
+        [](void *, uint64_t addr, uint32_t bytes) {
+            return (addr == inLumaVa && bytes <= 131072) || (addr == inChromaVa && bytes <= 32768) ||
+                   (addr == av1CdfVa && bytes == 81920);
+        },
+    };
+    const auto runBStage = [&] {
+        const IbRange r {0x10000, bst.ibBytes};
+        return stage_video_ibs(&r, 1, sealed, 2048, 0x2000, kValidatedUserEngines, bMaps, usage);
+    };
+    const auto buildCustomFrame = [&](uint32_t standard, uint32_t picType, uint32_t reconSlot,
+                                      bool h264BPicEn, uint32_t h264L0Cnt, uint32_t h264L1Cnt,
+                                      uint32_t h264L0Slot, uint32_t h264L1Slot,
+                                      uint32_t h264Lsm1List, uint32_t h264Lsm1Idx,
+                                      uint32_t av1Ref0, uint32_t av1Ref3, uint32_t av1Ref6,
+                                      uint32_t av1Lsm0, uint32_t av1Lsm1,
+                                      uint32_t numDpbSlots) {
+        std::memset(bst.ib, 0, sizeof(bst.ib));
+        size_t pos = 0;
+        bst.ib[pos++] = 16; bst.ib[pos++] = 0x30000001; bst.ib[pos++] = 2; bst.ib[pos++] = 0;
+        const uint32_t si[] = {0x1000a, static_cast<uint32_t>(sessionVa >> 32), static_cast<uint32_t>(sessionVa), 0};
+        bAppend(0x01, si, 4, pos);
+        const size_t taskSizeIdx = pos + 2;
+        const uint32_t ti[] = {0, 1, 1};
+        bAppend(0x02, ti, 3, pos);
+        const uint32_t sinit[10] = {standard, 256, 128, 0, 0, 0, 0, 0, 0, 0};
+        bAppend(0x03, sinit, 10, pos);
+        if (standard == 1) {
+            const uint32_t sc[] = {0, 128};
+            bAppend(0x00200001, sc, 2, pos);
+            const uint32_t sm[] = {0, 1, 0, 1, 1, 1, 100, 40, h264BPicEn ? 1u : 0u, 0};
+            bAppend(0x00200002, sm, 10, pos);
+            const uint32_t db[] = {0, 0, 0, 0, 0};
+            bAppend(0x00200004, db, 5, pos);
+            uint32_t sh[48] {};
+            sh[16] = 1; sh[17] = 8; sh[18] = 0x00020000; sh[20] = 0;
+            bAppend(0x0000000b, sh, 48, pos);
+        } else if (standard == 0) {
+            const uint32_t sc[] = {0, 8, 8};
+            bAppend(0x00100001, sc, 3, pos);
+            const uint32_t sm[] = {0, 1, 1, 0, 0, 1, 1, 1, 0, 1};
+            bAppend(0x00100002, sm, 10, pos);
+            const uint32_t db[] = {1, 0, 0, 0, 0, 0, 1};
+            bAppend(0x00100003, db, 7, pos);
+            uint32_t sh[48] {};
+            sh[16] = 1; sh[17] = 16; sh[18] = 0x00010001; sh[20] = 0;
+            bAppend(0x0000000b, sh, 48, pos);
+        } else {
+            uint32_t sm[48] {};
+            sm[1] = 0x10;
+            bAppend(0x00300001, sm, 48, pos);
+            uint32_t tc[88] {};
+            tc[0] = 1; tc[1] = 1; tc[2] = 4; tc[4] = 2; tc[20] = 1; tc[85] = 2; tc[86] = 0; tc[87] = 3;
+            bAppend(0x00300002, tc, 88, pos);
+            const uint32_t bsInst[] = {12, 2, 1, 16, 1, 16, 0x32000000, 8, 3, 8, 10, 8, 14, 8, 4, 8, 0};
+            bAppend(0x00300003, bsInst, sizeof(bsInst) / sizeof(uint32_t), pos);
+        }
+        const uint32_t ep[10] = {
+            picType, 65536,
+            static_cast<uint32_t>(inLumaVa >> 32), static_cast<uint32_t>(inLumaVa),
+            static_cast<uint32_t>(inChromaVa >> 32), static_cast<uint32_t>(inChromaVa),
+            256, 128, 2, reconSlot,
+        };
+        bAppend(0x0000000f, ep, 10, pos);
+        if (standard == 1) {
+            uint32_t hp[75] {};
+            hp[2] = (picType == 0u) ? 0u : 1u; // is_reference
+            hp[5] = h264L0Slot;
+            hp[37] = h264L0Cnt;
+            hp[38] = h264L1Slot;
+            hp[70] = h264L1Cnt;
+            hp[71] = 0; hp[72] = 0;
+            hp[73] = h264Lsm1List; hp[74] = h264Lsm1Idx;
+            bAppend(0x00200003, hp, 75, pos);
+        } else if (standard == 0) {
+            uint32_t hp[17] {};
+            hp[0] = 0;
+            hp[15] = (picType == 2u) ? 0u : 1u;
+            bAppend(0x00100004, hp, 17, pos);
+        } else {
+            uint32_t ap[10] = {av1Ref0, UINT32_MAX, UINT32_MAX, av1Ref3, UINT32_MAX, UINT32_MAX, av1Ref6,
+                               av1Lsm0, av1Lsm1, 1};
+            bAppend(0x00300004, ap, 10, pos);
+            const uint32_t cdf[] = {1, static_cast<uint32_t>(av1CdfVa >> 32), static_cast<uint32_t>(av1CdfVa)};
+            bAppend(0x00000019, cdf, 3, pos);
+        }
+        uint32_t ctx[1029] {};
+        if (standard == 2) {
+            ctx[0] = static_cast<uint32_t>(av1SdbVa >> 32);
+            ctx[1] = static_cast<uint32_t>(av1SdbVa);
+        }
+        ctx[2] = numDpbSlots;
+        const uint64_t slotVas[3] = {dpbLuma0, dpbLuma1, dpbLuma2};
+        for (uint32_t s = 0; s < numDpbSlots && s < 3; ++s) {
+            fillDpbSlot(ctx + 3 + s * 15, slotVas[s], 256, slotVas[s] + 0x10000ull, slotVas[s] + 0x18000ull);
+        }
+        bAppend(0x00000011, ctx, 1029, pos);
+        const uint32_t bs[] = {0, static_cast<uint32_t>(bsVa >> 32), static_cast<uint32_t>(bsVa), 65536, 0};
+        bAppend(0x00000012, bs, 5, pos);
+        const uint32_t fb[] = {0, static_cast<uint32_t>(fbVa >> 32), static_cast<uint32_t>(fbVa), 16, 56};
+        bAppend(0x00000015, fb, 5, pos);
+        const uint32_t ir[] = {0, 0, 0};
+        bAppend(0x00000010, ir, 3, pos);
+        const uint32_t qm[] = {0, 0, 0, 0};
+        bAppend(0x00000014, qm, 4, pos);
+        const uint32_t infmt[] = {0, 0, 0, 0, 0, 0, 0};
+        bAppend(0x0000000c, infmt, 7, pos);
+        const uint32_t outfmt[] = {0, 1, 0, 0, 0};
+        bAppend(0x0000000d, outfmt, 5, pos);
+        bAppend(0x01000003, nullptr, 0, pos);
+        bst.ib[3] = static_cast<uint32_t>(pos * sizeof(uint32_t));
+        bst.ib[taskSizeIdx] = static_cast<uint32_t>((pos - 10) * sizeof(uint32_t));
+        bst.ibBytes = bst.ib[3];
+    };
+
+    // Positive: H.264 B-slice (3-slot DPB, distinct reconIdx=2, L0=0, L1=1)
+    buildCustomFrame(1, 0, 2, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(runBStage() == bst.ibBytes / 4 && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC,
+                "VCN 5.0 H.264 B-slice with L0/L1 refs and distinct recon slot validates");
+    // Positive: H.264 I-slice and HEVC I-slice
+    buildCustomFrame(1, 2, 0, true, 0, 0, 0, UINT32_MAX, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(runBStage() == bst.ibBytes / 4, "VCN 5.0 H.264 I-slice with zero refs validates");
+    buildCustomFrame(0, 2, 0, false, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(runBStage() == bst.ibBytes / 4, "VCN 5.0 HEVC I-slice with zero refs validates");
+    // Negative: HEVC B-slice rejected fail-closed (B=0)
+    buildCustomFrame(0, 0, 1, false, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "VCN 5.0 HEVC B-slice is rejected fail-closed (B=0)");
+    // Negative: H.264 B-slice with b_picture_enabled=0
+    buildCustomFrame(1, 0, 2, false, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when b_picture_enabled=0");
+    // Negative: H.264 B-slice missing L1 ref
+    buildCustomFrame(1, 0, 2, true, 1, 0, 0, UINT32_MAX, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when num_active_references_l1==0");
+    // Negative: H.264 B-slice with out-of-range LSM list_index
+    buildCustomFrame(1, 0, 2, true, 1, 1, 0, 1, 1, 1, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when lsm list_index >= num_l1");
+    // Negative: H.264 B-slice with unbound L1 DPB slot (slot 2 unbound when numDpbSlots=2)
+    buildCustomFrame(1, 0, 1, true, 1, 1, 0, 2, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when L1 reference slot is unbound");
+    // Negative: H.264 B-slice with recon slot aliasing L1 reference
+    buildCustomFrame(1, 0, 1, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when reconIdx aliases active L1 ref");
+    // Negative: H.264 P-slice with L1 refs / I-slice with L0 refs
+    buildCustomFrame(1, 1, 2, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "H.264 P-slice rejected when num_l1 != 0");
+    buildCustomFrame(1, 2, 1, true, 1, 0, 0, UINT32_MAX, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "H.264 I-slice rejected when num_l0 != 0");
+
+    // Positive: AV1 bidirectional compound B-frame (LAST=0, ALTREF=1, recon=2) & unidirectional (LAST=0, GOLDEN=1)
+    buildCustomFrame(2, 0, 2, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, 1, 0, 6, 3);
+    ok &= check(runBStage() == bst.ibBytes / 4 && usage.codecs == RDNA4N_VIDEO_DISABLE_AV1,
+                "VCN 5.0 AV1 bidirectional compound B-frame validates with distinct recon slot");
+    buildCustomFrame(2, 0, 2, false, 0, 0, 0, 0, 0, 0, 0, 1, UINT32_MAX, 0, 3, 3);
+    ok &= check(runBStage() == bst.ibBytes / 4 && usage.codecs == RDNA4N_VIDEO_DISABLE_AV1,
+                "VCN 5.0 AV1 unidirectional compound B-frame validates");
+    // Positive: AV1 KEY I-frame
+    buildCustomFrame(2, 2, 0, false, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(runBStage() == bst.ibBytes / 4, "VCN 5.0 AV1 KEY I-frame with zero refs validates");
+    // Negative: AV1 B-frame missing second LSM ref
+    buildCustomFrame(2, 0, 2, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, 1, 0, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "AV1 compound B-frame rejected when lsm[1] is absent");
+    // Negative: AV1 B-frame with duplicate LSM refs
+    buildCustomFrame(2, 0, 2, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, 1, 0, 0, 3);
+    ok &= check(!runBStage() && !usage.engines, "AV1 compound B-frame rejected when lsm[0]==lsm[1]");
+    // Negative: AV1 B-frame with lsm[1] referencing empty ref_frames entry
+    buildCustomFrame(2, 0, 2, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, 0, 6, 3);
+    ok &= check(!runBStage() && !usage.engines, "AV1 compound B-frame rejected when lsm[1] points to unused ref");
+    // Negative: AV1 B-frame with reconIdx aliasing ALTREF slot
+    buildCustomFrame(2, 0, 1, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, 1, 0, 6, 3);
+    ok &= check(!runBStage() && !usage.engines, "AV1 compound B-frame rejected when reconIdx aliases ALTREF ref");
+    // Negative: AV1 I-frame with populated ref_frames
+    buildCustomFrame(2, 2, 1, false, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "AV1 I-frame rejected when ref_frames is populated");
     return ok;
 }
 

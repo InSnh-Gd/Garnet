@@ -43,8 +43,8 @@ static std::string fn_body(const std::string &src, const std::string &sig) {    
 
 // ---- R1 ------------------------------------------------------------------------------------------------------------------------------------------------
 // The expected sets are written out here, NOT derived from the functions under test.
-static bool in_app_set(uint32_t sel) { return sel <= 1 || (sel >= 3 && sel <= 8) || sel == 21 || (sel >= 27 && sel <= 31) || sel == 39; }
-static bool in_ws_set(uint32_t sel) { return sel <= 14 || (sel >= 21 && sel <= 31) || sel == 39; }
+static bool in_app_set(uint32_t sel) { return sel <= 1 || (sel >= 3 && sel <= 8) || sel == 21 || (sel >= 27 && sel <= 32) || sel == 39; }
+static bool in_ws_set(uint32_t sel) { return sel <= 14 || (sel >= 21 && sel <= 32) || sel == 39; }
 static void r1_matrix() {
     expect_u("route Bringup is 0", kRouteBringup, 0); expect_u("route Accelerator is 1", kRouteAccelerator, 1);
     expect(route_valid(0) && route_valid(1) && !route_valid(2) && !route_valid(0xFFFFFFFFu), "only the two routes are valid");
@@ -66,8 +66,9 @@ static void r1_matrix() {
             expect(selector_permitted(kRouteBringup, admin != 0, app != 0, sel) == (selector_allowed(admin != 0, sel) && (!app || selector_allowed_for_app(sel))), "BRINGUP route = the two old predicates and nothing else");
         }
     }
-    expect_u("the accelerator route admits 15 selectors for each role combination", accelAllowed, 15 * 4);
+    expect_u("the accelerator route admits 16 selectors for each role combination", accelAllowed, 16 * 4);
     expect(selector_permitted(kRouteAccelerator, false, true, 29), "an APP can query video on the accelerator route");
+    expect(selector_permitted(kRouteAccelerator, false, true, 32), "an APP can query GPU timestamp on the accelerator route");
     expect(selector_permitted(kRouteAccelerator, false, true, 30) && selector_permitted(kRouteAccelerator, false, true, 31) && selector_permitted(kRouteAccelerator, false, true, 39), "accelerator route, APP, WebKit-silent aliases 30/31/39: allowed");
     // the named cases of the brief
     expect(selector_permitted(kRouteAccelerator, true, false, 4), "accelerator route, administrator, BoCreate: allowed");

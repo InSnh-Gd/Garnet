@@ -10,6 +10,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_power_policy_pure.h"
+#include "amd/garnet_s3_pm_pure.h"
 #include "amd/native_disp.h"
 #include "amd/rdna4_log.h"
 #include "amd/smu_dal_pure.h"
@@ -2656,6 +2657,15 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 		fPeerGeneration = 0u;
 	}
 
+	uint64_t assertionId = static_cast<uint64_t>(fIdleSleepAssertion);
+	if (garnet_s3::release_idle_sleep_assertion(assertionId, [](uint64_t id) {
+		    if (IOPMrootDomain *root = getPMRootDomain()) {
+			    (void)root->releasePMAssertion(static_cast<IOPMDriverAssertionID>(id));
+		    }
+	    })) {
+		fIdleSleepAssertion = 0;
+	}
+
 	fPci = nullptr;
 	super::stop(provider);
 }
@@ -3410,6 +3420,22 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
 	if (allowS3) (void)drv->registerFramebufferPowerChild(this);
 	registerPowerDriver(this, allowS3 ? s3PowerStates : powerStates, 3);
 	if (drv) drv->release();
+	uint64_t assertionId = static_cast<uint64_t>(fIdleSleepAssertion);
+	if (garnet_s3::acquire_idle_sleep_assertion(allowS3, assertionId, [this]() -> uint64_t {
+		    IOPMrootDomain *root = getPMRootDomain();
+		    if (!root) return 0ull;
+		    return static_cast<uint64_t>(root->createPMAssertion(
+		        kIOPMDriverAssertionPreventSystemIdleSleepBit,
+		        kIOPMDriverAssertionLevelOn,
+		        this,
+		        "Garnet: prevent idle sleep while garnet-s3 is off"));
+	    })) {
+		fIdleSleepAssertion = static_cast<IOPMDriverAssertionID>(assertionId);
+	}
+	if (garnet_s3::prevent_system_idle_sleep(allowS3)) {
+		RDNA4LOG("primaryfb: idle sleep assertion %s",
+		         fIdleSleepAssertion ? "held (garnet-s3=0)" : "unavailable");
+	}
 	temporaryPowerClampOn();
 	// Mirror IONDRVFramebuffer: hold at Doze (1) so AppleDisplay sleep/wake drives state 2 <-> 1
 	// (DPMS off/on) without dropping to system-sleep state 0; garnet-dpms=0 clamps at state 2.

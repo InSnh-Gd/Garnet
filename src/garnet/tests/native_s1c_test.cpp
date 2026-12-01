@@ -678,7 +678,7 @@ static void u12_pins(const std::string &root) {
                "this selector takes the caller's SESSION lock (0.0.627: the per-session successor of the one client lock)");
     }
     const std::string import = fn_body(eng, "IOReturn n1c_bo_import_host(");
-    expect_u("24 selector bodies use the direct Hello guard (QueryInfo enforces hello under sess_lock)", count_of(eng, "if (!sess_hello(ref)) return kIOReturnNotReady;"), 24);
+    expect_u("25 selector bodies use the direct Hello guard (QueryInfo enforces hello under sess_lock)", count_of(eng, "if (!sess_hello(ref)) return kIOReturnNotReady;"), 25);
     expect(in_order(import, { "if (!sess_hello(ref)) {", "return kIOReturnNotReady;" }), "BoImportHost also checks Hello using its multiline error path");
     expect_u("every locked selector re-checks the session under the lock (6 + ScanoutAcquire / Register / Release, 0.0.603 + BoImportHost, 0.0.612)", count_of(eng, "closed while we waited for the lock"), 10);
     expect(eng.find("static Session gSess;") != std::string::npos && eng.find("IOFree(ns") == std::string::npos && count_of(eng, "IOMalloc(sizeof(Session))") == 1 && eng.find("IOMallocAligned") == std::string::npos && eng.find("IOFreeAligned") == std::string::npos,
@@ -708,7 +708,7 @@ static void u12_pins(const std::string &root) {
     expect(eng.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fn_body(eng, "IOReturn n1c_bo_free(").find("bo_release(s, h, m);") != std::string::npos, "BoFree under HUNG leaks and succeeds");
     // client: exact shapes, nothing inline-refusable slips through
     expect(cli.find("args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr") != std::string::npos, "out-of-line structs are refused");
-    expect_u("the client dispatches 33 selectors including QueryVideo, bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 33);
+    expect_u("the client dispatches 34 selectors including QueryVideo, QueryTimestamp, bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 34);
     expect(cli.find("return kIOReturnBadArgument;   // an unknown selector") != std::string::npos && cli.find("super::externalMethod") == std::string::npos, "an unknown selector never falls through to IOUserClient");
     expect(cli.find("kIOClientPrivilegeAdministrator") != std::string::npos, "root only");
     expect(cli.find("if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\")") != std::string::npos && cli.find("amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\")") != std::string::npos, "close runs atomically from clientClose and stop, with this client's session");

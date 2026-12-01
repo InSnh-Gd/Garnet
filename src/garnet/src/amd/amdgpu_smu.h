@@ -289,6 +289,8 @@ kern_return_t smu_set_uclk_hard_min(const DeviceContext &dev, uint32_t mhz);
 kern_return_t smu_pin_uclk_top(const DeviceContext &dev, uint32_t *outTopMhz = nullptr);
 kern_return_t smu_set_gfx_off(const DeviceContext &dev, bool allow);
 kern_return_t smu_set_workload_mask(const DeviceContext &dev, uint32_t mask);
+kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, bool allow);
+bool          smu_query_dpm_max_mhz(const DeviceContext &dev, uint32_t clkId, uint32_t *outMaxMhz);
 
 // Per-driver SMU runtime state: refcounted GC MMIO GFXOFF guard with
 // ~100 ms delayed-idle AllowGfxOff hysteresis and activity-driven GFXCLK idle DPM governor.

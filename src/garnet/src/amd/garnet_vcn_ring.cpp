@@ -277,10 +277,17 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
     uint32_t outputBitDepth = 0;
 
     bool seenEncParams = false;
-    uint32_t allowedMaxBs = 0, inLumaPitch = 0, inChromaPitch = 0, reconIdx = 0;
+    uint32_t encPicType = 0, allowedMaxBs = 0, inLumaPitch = 0, inChromaPitch = 0, reconIdx = 0;
     uint64_t inLumaVa = 0, inChromaVa = 0;
 
     bool seenCodecParams = false;
+    bool seenH264SpecMisc = false;
+    uint32_t h264BPicEnabled = 0;
+    uint32_t hevcNumL0 = 0, hevcLsmIdx = 0;
+    uint32_t h264NumL0 = 0, h264NumL1 = 0;
+    uint32_t h264LsmList[2] {}, h264LsmIdx[2] {};
+    uint32_t av1RefFrames[7] {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    uint32_t av1Lsm[2] {UINT32_MAX, UINT32_MAX};
     uint64_t requiredRefMask = 0;
 
     const uint32_t *ctxPacket = nullptr;
@@ -373,6 +380,7 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
             if (bytes != 48 || seenEncParams || packet[2] > 3 || !packet[3] || packet[10] > 4 || packet[11] >= kMaxRecon)
                 return false;
             seenEncParams = true;
+            encPicType = packet[2];
             allowedMaxBs = packet[3];
             inLumaVa = (uint64_t{packet[4]} << 32) | packet[5];
             inChromaVa = (uint64_t{packet[6]} << 32) | packet[7];
@@ -448,6 +456,8 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
                 if (packet[2 + i] >= kMaxRecon) return false;
                 requiredRefMask |= 1ull << packet[2 + i];
             }
+            hevcNumL0 = packet[17];
+            hevcLsmIdx = packet[18];
             seenCodecParams = true;
             break;
         }
@@ -466,6 +476,8 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
         case 0x00200002:
             if (!seenSessionInit || standard != 1 || bytes != 48 || packet[2] > 1 || packet[3] > 1 || packet[4] > 2 ||
                 packet[5] > 1 || packet[6] != 1 || packet[7] != 1 || packet[10] > 1 || packet[11] > 2) return false;
+            seenH264SpecMisc = true;
+            h264BPicEnabled = packet[10];
             break;
         case 0x00200003: {
             if (!seenSessionInit || standard != 1 || bytes != 308 || seenCodecParams ||
@@ -480,6 +492,12 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
                 if (packet[40 + i] >= kMaxRecon) return false;
                 requiredRefMask |= 1ull << packet[40 + i];
             }
+            h264NumL0 = packet[39];
+            h264NumL1 = packet[72];
+            h264LsmList[0] = packet[73];
+            h264LsmIdx[0] = packet[74];
+            h264LsmList[1] = packet[75];
+            h264LsmIdx[1] = packet[76];
             seenCodecParams = true;
             break;
         }
@@ -511,6 +529,7 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
         case 0x00300004: {
             if (!seenSessionInit || standard != 2 || bytes != 48 || seenCodecParams) return false;
             for (uint32_t i = 0; i < 7; ++i) {
+                av1RefFrames[i] = packet[2 + i];
                 if (packet[2 + i] != UINT32_MAX) {
                     if (packet[2 + i] >= kMaxRecon) return false;
                     requiredRefMask |= 1ull << packet[2 + i];
@@ -518,6 +537,8 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
             }
             if ((packet[9] != UINT32_MAX && packet[9] >= 7) || (packet[10] != UINT32_MAX && packet[10] >= 7))
                 return false;
+            av1Lsm[0] = packet[9];
+            av1Lsm[1] = packet[10];
             seenCodecParams = true;
             break;
         }
@@ -557,6 +578,51 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
                       (int)seenBitstream, (int)seenFeedback, (int)seenInputFmt, (int)seenOutputFmt,
                       (int)seenCdfDefault, feedbackAllowed);
         return false;
+    }
+
+    // Picture-type / reference-list / B-slice consistency checks (HEVC stays B=0 fail-closed).
+    const bool reconAliasesRef = (requiredRefMask & (1ull << reconIdx)) != 0ull;
+    if (standard == 0) {
+        if (encPicType == 0u) {
+            VCN_STAGE_LOG("encode: HEVC B-slice rejected (B=0)");
+            return false;
+        }
+        if (encPicType == 2u) {
+            if (hevcNumL0 != 0u || hevcLsmIdx != 0u) return false;
+        } else {
+            if (hevcNumL0 < 1u || hevcLsmIdx >= hevcNumL0 || reconAliasesRef) return false;
+        }
+    } else if (standard == 1) {
+        for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t listCount = (h264LsmList[k] == 0u) ? h264NumL0 : h264NumL1;
+            if (h264LsmIdx[k] != 0u && h264LsmIdx[k] >= listCount) return false;
+        }
+        if (encPicType == 0u) {
+            if (!seenH264SpecMisc || h264BPicEnabled != 1u || h264NumL0 < 1u || h264NumL1 < 1u || reconAliasesRef) {
+                VCN_STAGE_LOG("encode: H.264 B-slice rejected spec=%d ben=%u l0=%u l1=%u alias=%d",
+                              (int)seenH264SpecMisc, h264BPicEnabled, h264NumL0, h264NumL1, (int)reconAliasesRef);
+                return false;
+            }
+        } else if (encPicType == 2u) {
+            if (h264NumL0 != 0u || h264NumL1 != 0u) return false;
+        } else {
+            if (h264NumL0 < 1u || h264NumL1 != 0u || reconAliasesRef) return false;
+        }
+    } else {
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (av1Lsm[k] != UINT32_MAX && av1RefFrames[av1Lsm[k]] == UINT32_MAX) return false;
+        }
+        if (encPicType == 0u) {
+            if (av1Lsm[0] == UINT32_MAX || av1Lsm[1] == UINT32_MAX || av1Lsm[0] == av1Lsm[1] || reconAliasesRef) {
+                VCN_STAGE_LOG("encode: AV1 compound/B frame rejected lsm=%u/%u alias=%d",
+                              av1Lsm[0], av1Lsm[1], (int)reconAliasesRef);
+                return false;
+            }
+        } else if (encPicType == 2u) {
+            if (av1Lsm[0] != UINT32_MAX || av1Lsm[1] != UINT32_MAX || requiredRefMask != 0ull) return false;
+        } else {
+            if (av1Lsm[0] == UINT32_MAX || av1Lsm[1] != UINT32_MAX || reconAliasesRef) return false;
+        }
     }
 
     const uint32_t picW = codedW - padW;

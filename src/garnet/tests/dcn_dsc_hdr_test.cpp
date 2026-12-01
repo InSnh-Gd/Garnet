@@ -306,13 +306,27 @@ void testSdrExitOrderingAndAllowlist() {
 		uint32_t vpgIdx = 0u;
 		uint8_t slotData[15][36] {};
 		bool ppsTouched = false;
+		uint32_t sramWakePollsRemaining = 0u;
+		uint32_t conflictPollsRemaining = 0u;
+		bool sramStuck = false;
+		bool conflictStuck = false;
+		bool dataWrittenBeforeWake = false;
 	} st;
 
 	const uint32_t dig = 1u;
 	const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+	constexpr uint32_t kPreExistingPpsImm = (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14);
+	constexpr uint32_t kPreExistingAccHi  = 0xAB00u;
 	st.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] = rdna4modeset::kDpSecStreamEnable; // DSC PPS active
 	st.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] = 0x00000001u;
-	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + db] = 0x00000010u;
+	// Start VPG SRAM in light sleep with PWR_STATE bit 8 = 1; wake clears after 2 polls.
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + db] = rdna4modeset::kVpgMemLightSleepForce | rdna4modeset::kVpgMemPwrState;
+	st.sramWakePollsRemaining = 2u;
+	// Bit 0 (LOCK_STATUS) stays 1 while bit 1 (CONFLICT_OCCURED) clears after 2 polls.
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0Status + db] = (1u << 0) | rdna4modeset::kVpgGenericConflictOcc;
+	st.conflictPollsRemaining = 2u;
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0ImmUpdate + db] = kPreExistingPpsImm;
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db] = kPreExistingAccHi;
 
 	auto allowed = [](uint32_t absDw) -> bool {
 		for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i)
@@ -329,8 +343,31 @@ void testSdrExitOrderingAndAllowlist() {
 	hw.cookie = &st;
 	hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
 		auto *s = static_cast<TraceHw *>(c);
+		const uint32_t digB = rdna4modeset::kSeg2DigStride;
 		const uint32_t a = (seg == 1u ? kSeg1 : kSeg2) + off;
-		return s->regs.count(a) ? s->regs[a] : 0u;
+		uint32_t v = s->regs.count(a) ? s->regs[a] : 0u;
+		if (seg == 2u && off == rdna4modeset::kSeg2Vpg0MemPwr + digB) {
+			if (!s->sramStuck && (v & rdna4modeset::kVpgMemLightSleepDis) != 0u &&
+			    (v & rdna4modeset::kVpgMemLightSleepForce) == 0u &&
+			    (v & rdna4modeset::kVpgMemPwrState) != 0u) {
+				if (s->sramWakePollsRemaining > 0u) {
+					--s->sramWakePollsRemaining;
+				} else {
+					v &= ~rdna4modeset::kVpgMemPwrState;
+					s->regs[a] = v;
+				}
+			}
+		} else if (seg == 2u && off == rdna4modeset::kSeg2Vpg0Status + digB) {
+			if (!s->conflictStuck && (v & rdna4modeset::kVpgGenericConflictOcc) != 0u) {
+				if (s->conflictPollsRemaining > 0u) {
+					--s->conflictPollsRemaining;
+				} else {
+					v &= ~rdna4modeset::kVpgGenericConflictOcc;
+					s->regs[a] = v;
+				}
+			}
+		}
+		return v;
 	};
 	hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
 		auto *s = static_cast<TraceHw *>(c);
@@ -342,9 +379,12 @@ void testSdrExitOrderingAndAllowlist() {
 		s->events.push_back({ Event::Write, off, val });
 		const uint32_t digB = rdna4modeset::kSeg2DigStride;
 		if (seg == 2u && off == rdna4modeset::kSeg2Vpg0AccessCtrl + digB) {
-			s->vpgIdx = val;
-			if (val / 9u >= 11u) s->ppsTouched = true;
+			const uint32_t idx = val & rdna4modeset::kVpgGenericDataIndexMask;
+			s->vpgIdx = idx;
+			if (idx / 9u >= 11u) s->ppsTouched = true;
 		} else if (seg == 2u && off == rdna4modeset::kSeg2Vpg0PacketData + digB) {
+			const uint32_t memPwr = s->regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + digB];
+			if ((memPwr & rdna4modeset::kVpgMemPwrState) != 0u) s->dataWrittenBeforeWake = true;
 			const uint32_t pkt = s->vpgIdx / 9u;
 			const uint32_t w = s->vpgIdx % 9u;
 			if (pkt >= 11u) s->ppsTouched = true;
@@ -370,7 +410,12 @@ void testSdrExitOrderingAndAllowlist() {
 
 	bool usedVsc = false;
 	assert(rdna4modeset::enterHdr10Signaling(hw, out, dpcd, 10u, rdna4modeset::defaultBt2020HdrMeta(), &usedVsc));
-	assert(usedVsc && !st.ppsTouched && st.denied == 0u);
+	assert(usedVsc && !st.ppsTouched && !st.dataWrittenBeforeWake && st.denied == 0u);
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + db] & rdna4modeset::kVpgMemPwrState) == 0u);
+	// RMW preserves pre-existing DSC PPS slots 11..14 alongside HDR SMD slot 3 and VSC slot 0.
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0ImmUpdate + db] == (kPreExistingPpsImm | (1u << 3) | (1u << 0)));
+	// RMW preserves upper bits of VPG_GENERIC_PACKET_ACCESS_CTRL while setting slot 0 index.
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db] == (kPreExistingAccHi | 0u));
 	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] == 0x00000041u); // bit 0 preserved, bit 6 set
 
 	// Verify uploadVpgGenericPacket refuses PPS slots 11..14 fail-closed.
@@ -380,29 +425,47 @@ void testSdrExitOrderingAndAllowlist() {
 	}
 	assert(!st.ppsTouched);
 
-	// Trace SDR exit: slot 3 EOTF=0 immediate update + delay MUST precede GSP3/GSP0 clear and MISC1 clear.
+	// Fail-closed: stuck VPG_GSP_MEM_PWR_STATE (bit 8) aborts before any packet data write.
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + db] = rdna4modeset::kVpgMemLightSleepForce | rdna4modeset::kVpgMemPwrState;
+	st.sramStuck = true;
+	assert(!rdna4modeset::uploadVpgGenericPacket(hw, dig, 3u, dummy));
+	assert(!st.dataWrittenBeforeWake);
+	st.sramStuck = false;
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + db] = rdna4modeset::kVpgMemLightSleepDis;
+
+	// Fail-closed: stuck VPG_GENERIC_CONFLICT_OCCURED (bit 1) times out and refuses upload.
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0Status + db] = rdna4modeset::kVpgGenericConflictOcc;
+	st.conflictStuck = true;
+	assert(!rdna4modeset::uploadVpgGenericPacket(hw, dig, 3u, dummy));
+	st.conflictStuck = false;
+	// Bit 0 (LOCK_STATUS) alone must NOT block upload when bit 1 (CONFLICT_OCCURED) is clear.
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0Status + db] = (1u << 0);
+
+	// Trace SDR exit: slot 3 EOTF=0 immediate update + delay MUST precede MISC1[6] clear, which MUST precede GSP3/GSP0 clear.
 	st.events.clear();
 	assert(rdna4modeset::exitHdr10Signaling(hw, out, 25000u));
 	assert(!st.ppsTouched && st.denied == 0u);
 	assert(st.slotData[3][6] == 0x00u); // EOTF=0
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0ImmUpdate + db] == (kPreExistingPpsImm | (1u << 3) | (1u << 0)));
 	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] == 0x00000001u); // bit 0 preserved, bit 6 cleared
 	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] == rdna4modeset::kDpSecStreamEnable);
 
-	int idxImm3 = -1, idxDelay = -1, idxSecClr = -1, idxMiscClr = -1;
+	int idxImm3 = -1, idxDelay = -1, idxMiscClr = -1, idxSecClr = -1;
 	for (int i = 0; i < static_cast<int>(st.events.size()); ++i) {
 		const auto &ev = st.events[static_cast<size_t>(i)];
-		if (ev.kind == Event::Write && ev.off == rdna4modeset::kSeg2Vpg0ImmUpdate + db && ev.val == (1u << 3))
+		if (ev.kind == Event::Write && ev.off == rdna4modeset::kSeg2Vpg0ImmUpdate + db &&
+		    (ev.val & (1u << 3)) != 0u && (ev.val & kPreExistingPpsImm) == kPreExistingPpsImm)
 			idxImm3 = i;
 		if (ev.kind == Event::Delay && ev.val == 25000u)
 			idxDelay = i;
-		if (ev.kind == Event::Write && ev.off == rdna4modeset::kSeg2Dp0SecCntl + db &&
-		    (ev.val & (rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecGsp0Enable)) == 0u)
-			idxSecClr = i;
 		if (ev.kind == Event::Write && ev.off == rdna4modeset::kSeg2Dp0MsaMisc + db &&
 		    (ev.val & rdna4modeset::kDpMsaMiscVscColorimetry) == 0u)
 			idxMiscClr = i;
+		if (ev.kind == Event::Write && ev.off == rdna4modeset::kSeg2Dp0SecCntl + db &&
+		    (ev.val & (rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecGsp0Enable)) == 0u)
+			idxSecClr = i;
 	}
-	assert(idxImm3 >= 0 && idxDelay > idxImm3 && idxSecClr > idxDelay && idxMiscClr > idxSecClr);
+	assert(idxImm3 >= 0 && idxDelay > idxImm3 && idxMiscClr > idxDelay && idxSecClr > idxMiscClr);
 }
 
 } // namespace

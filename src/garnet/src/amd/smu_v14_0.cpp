@@ -159,6 +159,7 @@ static const char *smu_msg_name(uint32_t msgId)
     case PPSMC::DisallowGfxOff:             return "DisallowGfxOff";
     case PPSMC::PowerUpVcn:                 return "PowerUpVcn";
     case PPSMC::PowerDownVcn:               return "PowerDownVcn";
+    case PPSMC::SetExternalClientDfCstateAllow: return "SetExternalClientDfCstateAllow";
     case PPSMC::PrepareMp1ForUnload:        return "PrepareMp1ForUnload";
     case PPSMC::NotifyPowerSource:          return "NotifyPowerSource";
     case PPSMC::RunDcBtc:                   return "RunDcBtc";
@@ -922,6 +923,22 @@ kern_return_t
 smu_set_workload_mask(const DeviceContext &dev, uint32_t mask)
 {
     return compute_power_send_video_mask(dev, mask);
+}
+
+kern_return_t
+smu_set_external_client_df_cstate_allow(const DeviceContext &dev, bool allow)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    const uint32_t param = allow ? 1u : 0u;
+    return smu_send_msg_with_param(dev, PPSMC::SetExternalClientDfCstateAllow, param, nullptr);
+}
+
+bool
+smu_query_dpm_max_mhz(const DeviceContext &dev, uint32_t clkId, uint32_t *outMaxMhz)
+{
+    if (outMaxMhz) *outMaxMhz = 0u;
+    if (!dev.smuOnline) return false;
+    return smu_query_max_dpm_mhz(dev, clkId, outMaxMhz);
 }
 
 static kern_return_t uclk_wait_pending_reply(const DeviceContext &dev)

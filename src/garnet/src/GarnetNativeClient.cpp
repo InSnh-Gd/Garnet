@@ -192,6 +192,9 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t selector, IOExternal
 	case RDNA4N_SEL_QUERY_VIDEO:
 		if (!shape(0, 0, 0, sizeof(rdna4n_video_info))) return kIOReturnBadArgument;
 		return amdgpu::n1c_query_video(r, static_cast<rdna4n_video_info *>(args->structureOutput));
+	case RDNA4N_SEL_QUERY_TIMESTAMP:
+		if (!shape(0, 1, 0, 0)) return kIOReturnBadArgument;
+		return amdgpu::n1c_query_timestamp(r, so);
 	case RDNA4N_SEL_READREGS: {
 		if (sic != 3 || soc != 0 || sis != 0) return kIOReturnBadArgument;
 		if (si[1] < 1 || si[1] > 16 || sos != (uint32_t)si[1] * 4u || args->structureOutput == nullptr) return kIOReturnBadArgument;

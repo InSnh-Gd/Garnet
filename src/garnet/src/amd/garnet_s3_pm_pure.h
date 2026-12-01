@@ -25,6 +25,28 @@ constexpr bool prevent_system_sleep(bool s3OptIn) {
     return !s3OptIn;
 }
 
+// On macOS 26, kIOPMPreventSystemSleep alone blocks S3 but permits Idle Sleep
+// (0xf -> 0x9). Acquire kIOPMDriverAssertionPreventSystemIdleSleepBit iff !s3OptIn.
+constexpr bool prevent_system_idle_sleep(bool s3OptIn) {
+    return !s3OptIn;
+}
+
+template <class CreateFn>
+inline bool acquire_idle_sleep_assertion(bool allowS3, uint64_t &assertionId, CreateFn createFn) {
+    if (!prevent_system_idle_sleep(allowS3) || assertionId != 0ull) return false;
+    assertionId = createFn();
+    return assertionId != 0ull;
+}
+
+template <class ReleaseFn>
+inline bool release_idle_sleep_assertion(uint64_t &assertionId, ReleaseFn releaseFn) {
+    if (assertionId == 0ull) return false;
+    const uint64_t id = assertionId;
+    assertionId = 0ull;
+    releaseFn(id);
+    return true;
+}
+
 // ---- S3 Suspend / Resume State Machine & Direct-PCI PM Ordering ------------
 
 enum class S3State : uint8_t {

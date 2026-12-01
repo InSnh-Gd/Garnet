@@ -39,6 +39,9 @@ extern "C" {
 #define GARNET_SMU_WORKLOAD_DEFAULT 0x01u
 #define GARNET_SMU_WORKLOAD_VIDEO   0x09u
 
+#define GARNET_VCN_DCLK0_FALLBACK_MHZ 1000u
+#define GARNET_VCN_DCLK0_MAX_CAP_MHZ  2000u
+
 #define GARNET_VT_DENY_MAX      64u
 #define GARNET_VT_DENY_PER_PAGE 8u
 #define GARNET_VT_DENY_PAGES    (GARNET_VT_DENY_MAX / GARNET_VT_DENY_PER_PAGE)
@@ -190,6 +193,98 @@ static inline void garnet_vcn_workload_commit(garnet_vcn_workload_state_t *st, u
 static inline void garnet_vcn_workload_on_resume(garnet_vcn_workload_state_t *st, int switchOn) {
     /* Hardware resets workload profile across S3; re-sync only when switch is ON or last applied wasn't default. */
     if (switchOn || st->applied_mask != GARNET_SMU_WORKLOAD_DEFAULT) {
+        st->dirty = 1u;
+    }
+}
+
+/* Default VideoToolbox routing ON unless boot-arg garnet-vt=0 explicitly disables it. */
+static inline uint32_t garnet_vt_boot_default(int present, uint32_t value) {
+    return (present && value == 0u) ? 0u : 1u;
+}
+
+/* VCN 5.0 DF C-state allow (SMU 0x3B) and DCLK0 soft-min floor state machine.
+ * Invariant: power-down, error, suspend/quiesce, and teardown always restore
+ * DF C-state allow = 1 and release DCLK0 soft-min = 0. */
+typedef struct garnet_vcn_perf_hint_state {
+    uint8_t  df_cstate_disallowed;
+    uint8_t  dirty;
+    uint16_t applied_dclk0_mhz;
+    uint16_t queried_dclk0_mhz;
+} garnet_vcn_perf_hint_state_t;
+
+typedef struct garnet_vcn_perf_hint_action {
+    uint8_t  send_df_cstate;
+    uint8_t  df_cstate_allow;
+    uint8_t  send_dclk0_min;
+    uint16_t dclk0_min_mhz;
+} garnet_vcn_perf_hint_action_t;
+
+static inline void garnet_vcn_perf_hint_init(garnet_vcn_perf_hint_state_t *st) {
+    st->df_cstate_disallowed = 0u;
+    st->dirty = 0u;
+    st->applied_dclk0_mhz = 0u;
+    st->queried_dclk0_mhz = 0u;
+}
+
+static inline uint16_t garnet_vcn_perf_hint_active_dclk_mhz(uint32_t queriedMhz) {
+    if (queriedMhz >= 100u && queriedMhz <= 5000u) {
+        return (uint16_t)(queriedMhz > GARNET_VCN_DCLK0_MAX_CAP_MHZ
+                              ? GARNET_VCN_DCLK0_MAX_CAP_MHZ
+                              : queriedMhz);
+    }
+    return (uint16_t)GARNET_VCN_DCLK0_FALLBACK_MHZ;
+}
+
+static inline garnet_vcn_perf_hint_action_t garnet_vcn_perf_hint_plan(
+    const garnet_vcn_perf_hint_state_t *st, int anyActive, int suspended, int forceRestore) {
+    garnet_vcn_perf_hint_action_t act;
+    act.send_df_cstate = 0u;
+    act.df_cstate_allow = 1u;
+    act.send_dclk0_min = 0u;
+    act.dclk0_min_mhz = 0u;
+    const int wantActive = (anyActive && !suspended && !forceRestore) ? 1 : 0;
+    if (wantActive) {
+        const uint16_t wantDclk = garnet_vcn_perf_hint_active_dclk_mhz(st->queried_dclk0_mhz);
+        act.df_cstate_allow = 0u;
+        act.dclk0_min_mhz = wantDclk;
+        act.send_df_cstate = (st->dirty || !st->df_cstate_disallowed) ? 1u : 0u;
+        act.send_dclk0_min = (st->dirty || st->applied_dclk0_mhz != wantDclk) ? 1u : 0u;
+    } else {
+        act.df_cstate_allow = 1u;
+        act.dclk0_min_mhz = 0u;
+        act.send_df_cstate = (forceRestore || st->dirty || st->df_cstate_disallowed) ? 1u : 0u;
+        act.send_dclk0_min = (forceRestore || st->dirty || st->applied_dclk0_mhz != 0u) ? 1u : 0u;
+    }
+    return act;
+}
+
+static inline void garnet_vcn_perf_hint_commit(garnet_vcn_perf_hint_state_t *st,
+                                               garnet_vcn_perf_hint_action_t act,
+                                               int dfOk, int dclkOk) {
+    int anyFail = 0;
+    if (act.send_df_cstate) {
+        if (dfOk) {
+            st->df_cstate_disallowed = act.df_cstate_allow ? 0u : 1u;
+        } else {
+            /* Conservatively keep disallowed set so power-down/teardown still sends allow=1. */
+            st->df_cstate_disallowed = 1u;
+            anyFail = 1;
+        }
+    }
+    if (act.send_dclk0_min) {
+        if (dclkOk) {
+            st->applied_dclk0_mhz = act.dclk0_min_mhz;
+        } else {
+            if (act.dclk0_min_mhz != 0u) st->applied_dclk0_mhz = act.dclk0_min_mhz;
+            anyFail = 1;
+        }
+    }
+    st->dirty = anyFail ? 1u : 0u;
+}
+
+static inline void garnet_vcn_perf_hint_on_resume(garnet_vcn_perf_hint_state_t *st) {
+    st->queried_dclk0_mhz = 0u;
+    if (st->df_cstate_disallowed || st->applied_dclk0_mhz != 0u) {
         st->dirty = 1u;
     }
 }

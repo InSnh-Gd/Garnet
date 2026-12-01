@@ -1,6 +1,7 @@
 // garnet_session_vm.cpp — Native VM page tables, VMID pool, session open/close,
 // scanout pins/selectors, and display mode/DAL selectors (split from native_s1c.cpp).
 #include "garnet_submit_internal.hpp"
+#include "garnet_timestamp_pure.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "../webkit_mmap_hook.hpp"
@@ -667,6 +668,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     garnet_webkit::current_proc_name(callerName, sizeof(callerName));
     const bool vtEnabled = vcn5::vt_enabled();
     const bool vtDenied = vcn5::vt_proc_denied(callerName, ws);
+    const bool hasTimestamp = c.dev->ip.isResolved(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX) &&
+                              timestamp::regs_in_rmmio(c.dev->ip.getBase(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX),
+                                                       c.dev->rmmioSize);
     o->abi_version = RDNA4N_ABI_VERSION; o->kext_build = kN1cKextBuild;
     o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO |
                (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
@@ -677,7 +681,8 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
                (rdna4disp_pipe_armed() ? RDNA4N_INFO_DISPLAY_ACTIVE : 0u) |
                (n1c_kill_switch() ? RDNA4N_INFO_KILL_SWITCH : 0u) |
                (vtEnabled ? RDNA4N_INFO_VT_ENABLED : 0u) |
-               (vtDenied ? RDNA4N_INFO_VT_DENIED : 0u);
+               (vtDenied ? RDNA4N_INFO_VT_DENIED : 0u) |
+               (hasTimestamp ? RDNA4N_CAP_TIMESTAMP : 0u);
     o->vmid = vmid;
     {
         ScopedGfxOffGuard gfxOffGuard(*c.dev);
@@ -718,6 +723,43 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
         memcpy(chipInfo + 4, cus.se_masks, sizeof(cus.se_masks));
     }
     return kIOReturnSuccess;
+}
+
+IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut) {
+    if (!ticksOut) return kIOReturnBadArgument;
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
+    if (!sess_hello(ref)) return kIOReturnNotReady;
+    if (hung_now()) return kIOReturnTimeout;
+    BringupContext &c = *gCtx;
+    ScopedGfxOffGuard gfxOffGuard(*c.dev);
+    if (!gfxOffGuard.ok()) return gfxOffGuard.status();
+    const uint32_t seg1Base = c.dev->ip.isResolved(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX)
+                                  ? c.dev->ip.getBase(IPBlock::SMUIO, SMUIORegs::GOLDEN_TSC_BASE_IDX)
+                                  : 0u;
+    const auto res = timestamp::read_gpu_timestamp_64(
+        c.dev->rmmio != nullptr,
+        hung_now(),
+        c.dev->graphicsPowerQuarantined(),
+        seg1Base,
+        c.dev->rmmioSize,
+        [&c](uint32_t reg) -> uint32_t { return RREG32(*c.dev, reg); });
+    switch (res.status) {
+    case timestamp::Status::Ok:
+        *ticksOut = res.ticks;
+        return kIOReturnSuccess;
+    case timestamp::Status::DeviceHung:
+        return kIOReturnTimeout;
+    case timestamp::Status::BaseUnresolved:
+    case timestamp::Status::OutOfBounds:
+        return kIOReturnUnsupported;
+    case timestamp::Status::BusDead:
+    case timestamp::Status::LatchTimeout:
+        return kIOReturnIOError;
+    case timestamp::Status::DeviceNotReady:
+    default:
+        return kIOReturnNotReady;
+    }
 }
 
 IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t instance, uint32_t *out) {

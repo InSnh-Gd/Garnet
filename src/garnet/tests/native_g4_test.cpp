@@ -112,7 +112,7 @@ static void t3_selectors() {
     using namespace policy;
     uint32_t nAllowed = 0;
     for (uint32_t sel = 0; sel < 64; sel++) {
-        const bool helper = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 29 || sel == 30 || sel == 31;
+        const bool helper = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 29 || sel == 30 || sel == 31 || sel == 32;
         const bool want = helper || sel == 27 || sel == 28 || sel == 39;
         expect(selector_allowed_for_app(sel) == want, "T3: an APP retains copy/fill/copy_app and can query video metadata");
         expect(selector_allowed_for_app(sel, true) == helper, "T3: a video helper may call only its unprivileged selector set (never selector 39 GFX CP_DMA copy)");
@@ -120,7 +120,7 @@ static void t3_selectors() {
     }
     expect(!selector_allowed_for_app(RDNA4N_SEL_BUFFER_COPY_APP, true) && selector_allowed_for_app(RDNA4N_SEL_BUFFER_COPY_APP, false),
            "T3: video helper is refused RDNA4N_SEL_BUFFER_COPY_APP (39) while ordinary APP keeps it");
-    expect_u("T3: fifteen APP selectors including QueryVideo", nAllowed, 15);
+    expect_u("T3: sixteen APP selectors including QueryVideo and QueryTimestamp", nAllowed, 16);
     expect_u("T3: canonical alias 30 -> 3", canonical_app_selector(RDNA4N_SEL_BOCREATE_APP), RDNA4N_SEL_BOCREATE);
     expect_u("T3: canonical alias 31 -> 21", canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP), RDNA4N_SEL_BO_IMPORT_HOST);
     expect_u("T3: canonical alias 39 -> 27", canonical_app_selector(RDNA4N_SEL_BUFFER_COPY_APP), RDNA4N_SEL_BUFFER_COPY);
@@ -269,8 +269,9 @@ static void t5_budget() {
     }
     expect(RDNA4N_INFO_R_BUDGET_FLAGS == 3u && RDNA4N_INFO_R_BUDGET_CAP_LO == 4u && RDNA4N_INFO_R_BUDGET_CAP_HI == 5u && RDNA4N_INFO_R_BUDGET_AVAIL_LO == 6u && RDNA4N_INFO_R_BUDGET_AVAIL_HI == 7u, "T5: the ABI indices");
     expect(sizeof(((rdna4n_info *)nullptr)->reserved) / sizeof(uint32_t) == 8, "T5: reserved[] has eight words (the struct size is unchanged)");
-    expect_u("T5: ABI minor 15", RDNA4N_ABI_MINOR, 15);
+    expect_u("T5: ABI minor 16", RDNA4N_ABI_MINOR, 16);
     static_assert(RDNA4N_SEL_QUERY_VIDEO == 29 && sizeof(rdna4n_video_info) == 64);
+    static_assert(RDNA4N_SEL_QUERY_TIMESTAMP == 32 && RDNA4N_CAP_TIMESTAMP == (1u << 14));
     static_assert(sizeof(rdna4n_info) == 192 && offsetof(rdna4n_info, reserved) == 160);
 }
 

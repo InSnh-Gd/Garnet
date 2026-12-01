@@ -9,6 +9,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 namespace amdgpu::vcn5 {
 namespace {
@@ -33,7 +34,8 @@ constexpr uint64_t kJobTimeoutNs = RDNA4N_WAIT_CAP_NS;
 IOLock *gVideoLock;
 volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
 volatile uint32_t gWorkloadSwitch = 0u;
-volatile uint32_t gVtEnabled = 0u;
+volatile uint32_t gVtEnabled = 1u;
+volatile uint32_t gVtBootLatched = 0u;
 uint64_t gVtDenySlots[GARNET_VT_DENY_MAX] {};
 volatile uint64_t gVtDenyHits = 0ull;
 constexpr uint64_t kProbeIbVa = 0x200000;
@@ -41,7 +43,20 @@ constexpr uint64_t kProbeScratchVa = kProbeIbVa + 4096;
 constexpr uint32_t kFirmwareTypes[] = {PSPGfxFwType::VCN, PSPGfxFwType::VCN1};
 constexpr uint32_t kSramTypes[] = {PSPGfxFwType::VCN0_RAM, PSPGfxFwType::VCN1_RAM};
 
+void ensure_vt_boot_latched() {
+    if (__atomic_load_n(&gVtBootLatched, __ATOMIC_ACQUIRE) != 0u) return;
+    uint32_t argVal = 1u;
+    const bool present = PE_parse_boot_argn("garnet-vt", &argVal, sizeof(argVal));
+    const uint32_t defVal = garnet_vt_boot_default(present ? 1 : 0, argVal);
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gVtBootLatched, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gVtEnabled, defVal, __ATOMIC_RELEASE);
+        if (!defVal) AMDGPU_LOG("vcn", "garnet-vt=0 boot-arg: VideoToolbox routing disabled at boot");
+    }
+}
+
 void sync_workload_mask(BringupContext &ctx);
+void sync_vcn_perf_hints(BringupContext &ctx, bool forceRestore = false);
 void detach_idle_vmids_for_powerdown(BringupContext &ctx);
 
 uint32_t read(const DeviceContext &dev, const Device::Instance &instance, Register reg) {
@@ -97,39 +112,45 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
     constexpr uint32_t ringMask = kRingBytes / sizeof(uint32_t) - 1;
     instance.idle.cancel();
     if (!instance.powerUnconfirmed) return kIOReturnSuccess;
+    const bool otherActive = ctx.vcn.instances[index ^ 1u].powerUnconfirmed;
+    const auto restoreOnErr = [&](kern_return_t err) -> kern_return_t {
+        if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
+        return err;
+    };
     if (!recovering && instance.ringEnabled && instance.retired != instance.emitted) return kIOReturnTimeout;
     auto &dev = *ctx.dev;
     if (instance.ringEnabled) write_queue_mode(ctx, instance, kQueueHoldOff);
     if (instance.dpgEnabled) {
         if (!update(dev, instance, DpgPause, kPauseRequest | kPauseAck, 0) ||
-            !wait(dev, instance, PowerStatus, kTilesOff, kTilesOff)) return kIOReturnTimeout;
+            !wait(dev, instance, PowerStatus, kTilesOff, kTilesOff)) return restoreOnErr(kIOReturnTimeout);
         // A hung ring never drains; Linux stop_dpg_mode ignores this wait too.
         if (!recovering && instance.ringEnabled && !wait(dev, instance, RingRead, ringMask, instance.writePointer))
-            return kIOReturnTimeout;
+            return restoreOnErr(kIOReturnTimeout);
         if (!update(dev, instance, PowerStatus, kDpgMode, 0) ||
-            read(dev, instance, Status) == UINT32_MAX) return kIOReturnIOError;
+            read(dev, instance, Status) == UINT32_MAX) return restoreOnErr(kIOReturnIOError);
         instance.dpgEnabled = false;
     }
     if (instance.staticPowered) {
         if (!recovering && instance.ringEnabled && (!wait(dev, instance, RingRead, ringMask, instance.writePointer) ||
-            !wait(dev, instance, Status, 7, kVcpuReady))) return kIOReturnTimeout;
+            !wait(dev, instance, Status, 7, kVcpuReady))) return restoreOnErr(kIOReturnTimeout);
         if (!wait(dev, instance, LmiStatus, kLmiClean, kLmiClean) ||
             !update(dev, instance, LmiControl2, kLmiStallUmc, kLmiStallUmc) ||
-            !wait(dev, instance, LmiStatus, kUmcClean, kUmcClean)) return kIOReturnTimeout;
+            !wait(dev, instance, LmiStatus, kUmcClean, kUmcClean)) return restoreOnErr(kIOReturnTimeout);
         if (!update(dev, instance, RingEnable, kRing1Enable, 0) ||
             !update(dev, instance, RingArb, kVcpuDisable, kVcpuDisable) ||
             !update(dev, instance, VcpuControl, kVcpuReset | kVcpuClockEnable, kVcpuReset) ||
-            !update(dev, instance, SoftReset, kLmiReset, kLmiReset)) return kIOReturnIOError;
+            !update(dev, instance, SoftReset, kLmiReset, kLmiReset)) return restoreOnErr(kIOReturnIOError);
         write(dev, instance, Status, 0);
-        if (!static_pg(dev, instance, false)) return kIOReturnTimeout;
+        if (!static_pg(dev, instance, false)) return restoreOnErr(kIOReturnTimeout);
         instance.staticPowered = false;
     }
     const auto result = smu_send_msg_with_param(dev, PPSMC::PowerDownVcn, index << 16, nullptr);
-    if (result != kIOReturnSuccess) return result;
+    if (result != kIOReturnSuccess) return restoreOnErr(result);
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
     if (!recovering) detach_idle_vmids_for_powerdown(ctx);
     sync_workload_mask(ctx);
+    sync_vcn_perf_hints(ctx, false);
     return kIOReturnSuccess;
 }
 
@@ -224,53 +245,62 @@ kern_return_t load_firmware(BringupContext &ctx, uint32_t index) {
 kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     auto &dev = *ctx.dev;
     auto &instance = ctx.vcn.instances[index];
+    const bool otherActive = ctx.vcn.instances[index ^ 1u].powerUnconfirmed;
     auto result = nbif_v6_3_1_vcn_doorbell_range(dev, index, true);
     if (result != kIOReturnSuccess) return result;
     instance.routed = true;
     instance.powerUnconfirmed = true;
     result = smu_send_msg_with_param(dev, PPSMC::PowerUpVcn, index << 16, nullptr);
-    if (result != kIOReturnSuccess) return result;
+    if (result != kIOReturnSuccess) {
+        if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
+        return result;
+    }
+    sync_vcn_perf_hints(ctx, false);
+    const auto failStart = [&](kern_return_t err) -> kern_return_t {
+        if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
+        return err;
+    };
     if (dpg) {
         if (!update(dev, instance, PowerStatus, kTilesOff | kDpgMode | kPowerGate,
-                    kTilesOff | kDpgMode | kPowerGate)) return kIOReturnIOError;
+                    kTilesOff | kDpgMode | kPowerGate)) return failStart(kIOReturnIOError);
         instance.dpgEnabled = true;
         result = psp_load_ip_fw(dev, ctx.psp, instance.memory.sram, instance.sramBytes, kSramTypes[index]);
-        if (result != kIOReturnSuccess) return result;
+        if (result != kIOReturnSuccess) return failStart(result);
     } else {
         instance.staticPowered = true;
-        if (!static_pg(dev, instance, true)) return kIOReturnTimeout;
+        if (!static_pg(dev, instance, true)) return failStart(kIOReturnTimeout);
         if (!update(dev, instance, Status, kVcpuBusy, kVcpuBusy) ||
             !update(dev, instance, VcpuControl, kVcpuClockEnable, kVcpuClockEnable) ||
             !update(dev, instance, MasterInterrupt, kVcpuInterrupt, 0) ||
             !update(dev, instance, LmiControl2, kLmiStallUmc, 0) ||
             !update(dev, instance, SoftReset, kLmiReset, 0) ||
-            !update(dev, instance, LmiControl, kLmiCoherency, kLmiCoherency)) return kIOReturnIOError;
+            !update(dev, instance, LmiControl, kLmiCoherency, kLmiCoherency)) return failStart(kIOReturnIOError);
         const auto windows = memory_windows(instance.backing.gpu_va, instance.memory.shared,
                                             ctx.gfx.gb_addr_config_raw, ctx.psp.tmr_fw_addr_by_type[kFirmwareTypes[index]],
                                             instance.firmwareWindowBytes);
         for (const auto &window : windows.writes) write(dev, instance, window.reg, window.value);
         if (!update(dev, instance, RingArb, kVcpuDisable, 0) ||
-            !update(dev, instance, VcpuControl, kVcpuReset, 0)) return kIOReturnIOError;
-        if (!wait(dev, instance, Status, kVcpuReady, kVcpuReady)) return kIOReturnTimeout;
+            !update(dev, instance, VcpuControl, kVcpuReset, 0)) return failStart(kIOReturnIOError);
+        if (!wait(dev, instance, Status, kVcpuReady, kVcpuReady)) return failStart(kIOReturnTimeout);
         if (!update(dev, instance, MasterInterrupt, kVcpuInterrupt, kVcpuInterrupt) ||
-            !update(dev, instance, Status, kVcpuBusy, 0)) return kIOReturnIOError;
+            !update(dev, instance, Status, kVcpuBusy, 0)) return failStart(kIOReturnIOError);
     }
 
     const uint64_t ring = instance.memory.ring;
     write(dev, instance, RingBaseLo, static_cast<uint32_t>(ring));
     write(dev, instance, RingBaseHi, static_cast<uint32_t>(ring >> 32));
     write(dev, instance, RingSize, kRingBytes / 4);
-    if (!update(dev, instance, RingEnable, kRing1Enable, 0)) return kIOReturnIOError;
+    if (!update(dev, instance, RingEnable, kRing1Enable, 0)) return failStart(kIOReturnIOError);
     write_queue_mode(ctx, instance, kQueueReset | kQueueHoldOff);
     write(dev, instance, RingRead, 0);
     write(dev, instance, RingWrite, 0);
-    if (read(dev, instance, RingRead) != 0 || read(dev, instance, RingWrite) != 0) return kIOReturnIOError;
+    if (read(dev, instance, RingRead) != 0 || read(dev, instance, RingWrite) != 0) return failStart(kIOReturnIOError);
     instance.writePointer = 0;
     instance.ringEnabled = true;
-    if (!update(dev, instance, RingEnable, kRing1Enable, kRing1Enable)) return kIOReturnIOError;
+    if (!update(dev, instance, RingEnable, kRing1Enable, kRing1Enable)) return failStart(kIOReturnIOError);
     write_queue_mode(ctx, instance, 0);
     write(dev, instance, DoorbellControl, (nbif_vcn_doorbell(index) << 2) | kDoorbellEnable);
-    if (read(dev, instance, Status) == UINT32_MAX) return kIOReturnIOError;
+    if (read(dev, instance, Status) == UINT32_MAX) return failStart(kIOReturnIOError);
     sync_workload_mask(ctx);
     return kIOReturnSuccess;
 }
@@ -493,6 +523,44 @@ void sync_workload_mask(BringupContext &ctx) {
         ++video.workloadErrCount;
         AMDGPU_LOG("vcn", "SetWorkloadMask(%#x) failed kr=%#x (fail-open)", wantMask, r);
     }
+}
+
+void sync_vcn_perf_hints(BringupContext &ctx, bool forceRestore) {
+    if (!ctx.dev || !ctx.dev->smuOnline) return;
+    auto &video = ctx.vcn;
+    const bool anyPower = video.instances[0].powerUnconfirmed || video.instances[1].powerUnconfirmed;
+    if (anyPower && !video.suspended && !forceRestore && video.perfHint.queried_dclk0_mhz == 0u) {
+        uint32_t maxDclkMhz = 0u;
+        if (smu_query_dpm_max_mhz(*ctx.dev, PPCLK::DCLK_0, &maxDclkMhz)) {
+            video.perfHint.queried_dclk0_mhz = static_cast<uint16_t>(maxDclkMhz);
+        } else {
+            video.perfHint.queried_dclk0_mhz = static_cast<uint16_t>(GARNET_VCN_DCLK0_FALLBACK_MHZ);
+        }
+    }
+    const auto act = garnet_vcn_perf_hint_plan(&video.perfHint, anyPower ? 1 : 0,
+                                               video.suspended ? 1 : 0, forceRestore ? 1 : 0);
+    if (!act.send_df_cstate && !act.send_dclk0_min) return;
+    SmuSeq seq;
+    if (!seq.held) {
+        garnet_vcn_perf_hint_commit(&video.perfHint, act, 0, 0);
+        return;
+    }
+    kern_return_t dfKr = kIOReturnSuccess;
+    kern_return_t dclkKr = kIOReturnSuccess;
+    if (!act.df_cstate_allow) {
+        if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, false);
+        if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, act.dclk0_min_mhz, 0u);
+    } else {
+        if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, 0u, 0u);
+        if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, true);
+    }
+    garnet_vcn_perf_hint_commit(&video.perfHint, act,
+                                dfKr == kIOReturnSuccess ? 1 : 0,
+                                dclkKr == kIOReturnSuccess ? 1 : 0);
+    AMDGPU_LOG("vcn", "perf hints: df_cstate_allow=%u (kr=%#x) dclk0_min=%u MHz (kr=%#x) active=%u force=%u",
+               static_cast<unsigned>(act.df_cstate_allow), dfKr,
+               static_cast<unsigned>(act.dclk0_min_mhz), dclkKr,
+               anyPower ? 1u : 0u, forceRestore ? 1u : 0u);
 }
 
 bool detach_victim(void *context, uint32_t vmid) {
@@ -790,7 +858,9 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
     video.timer->enable();
 
     IOLockLock(video.lock);
+    ensure_vt_boot_latched();
     garnet_vcn_workload_init(&video.workload);
+    garnet_vcn_perf_hint_init(&video.perfHint);
     video.vmids.init(&vmid_reached, &ctx, rdna4vmid::kMmhubReserved, &detach_victim);
     kern_return_t result = kIOReturnSuccess;
     for (uint32_t index = 0; index < 2; ++index) {
@@ -855,6 +925,8 @@ kern_return_t quiesce(BringupContext &ctx) {
         const auto stopped = stop_instance(ctx, index);
         if (stopped != kIOReturnSuccess) result = stopped;
     }
+    sync_workload_mask(ctx);
+    sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
     if (result == kIOReturnSuccess) result = detach_all_vmids(ctx);
     if (result != kIOReturnSuccess) __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
     IOLockUnlock(video.lock);
@@ -868,7 +940,9 @@ void resume(BringupContext &ctx) {
     ctx.vcn.suspended = false;
     const bool sw = __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE) != 0u;
     garnet_vcn_workload_on_resume(&ctx.vcn.workload, sw ? 1 : 0);
+    garnet_vcn_perf_hint_on_resume(&ctx.vcn.perfHint);
     sync_workload_mask(ctx);
+    sync_vcn_perf_hints(ctx, false);
     arm_next_timer(ctx.vcn);
     IOLockUnlock(ctx.vcn.lock);
 }
@@ -910,6 +984,8 @@ kern_return_t teardown(BringupContext &ctx) {
         }
         return stoppedResult == kIOReturnSuccess ? detach_all_vmids(ctx) : stoppedResult;
     }();
+    sync_workload_mask(ctx);
+    sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
     if (video.lock) IOLockUnlock(video.lock);
     return result;
 }
@@ -952,6 +1028,7 @@ void read_mmhub_diag_snapshot(const BringupContext &ctx, MmhubDiagSnap &snap) {
 
 void fill_control_status(const BringupContext &ctx, uint64_t *outExtra, uint32_t outCount) {
     if (!outExtra || !outCount) return;
+    ensure_vt_boot_latched();
     for (uint32_t i = 0; i < outCount; ++i) outExtra[i] = 0ull;
     const auto &video = ctx.vcn;
     const uint32_t prefixMode = __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE) & 3u;
@@ -1133,6 +1210,7 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
 } // namespace
 
 bool vt_enabled() {
+    ensure_vt_boot_latched();
     return __atomic_load_n(&gVtEnabled, __ATOMIC_ACQUIRE) != 0u;
 }
 
@@ -1171,6 +1249,7 @@ kern_return_t control_verb(BringupContext &ctx, uint64_t argScalar, uint64_t *ou
         fill_control_status(ctx, outExtra, outCount);
         return kIOReturnSuccess;
     case GARNET_VCNCTL_VT_ENABLE:
+        __atomic_store_n(&gVtBootLatched, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gVtEnabled, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
         AMDGPU_LOG("vcn", "vcnctl: S_vt_enable -> %u", static_cast<uint32_t>(val));
         fill_control_status(ctx, outExtra, outCount);

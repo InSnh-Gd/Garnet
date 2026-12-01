@@ -105,6 +105,34 @@ void test_boot_arg_and_sleep_veto() {
 
     expect(prevent_system_sleep(false), "S3 off retains kIOPMPreventSystemSleep");
     expect(!prevent_system_sleep(true), "S3 on lifts kIOPMPreventSystemSleep");
+    expect(prevent_system_idle_sleep(false), "S3 off requests idle-sleep assertion");
+    expect(!prevent_system_idle_sleep(true), "S3 on does not request idle-sleep assertion");
+
+    {
+        uint64_t id = 0ull;
+        uint32_t creates = 0u, releases = 0u;
+        uint64_t releasedId = 0ull;
+        expect(!acquire_idle_sleep_assertion(true, id, [&]() { ++creates; return 0x42ull; }),
+               "garnet-s3=1 never acquires idle-sleep assertion");
+        expect(creates == 0u && id == 0ull, "garnet-s3=1 leaves assertion ID zero without calling PM root");
+        expect(!release_idle_sleep_assertion(id, [&](uint64_t v) { ++releases; releasedId = v; }),
+               "releasing unset assertion is a no-op");
+        expect(releases == 0u, "no releasePMAssertion call when ID is zero");
+
+        expect(acquire_idle_sleep_assertion(false, id, [&]() { ++creates; return 0x42ull; }),
+               "garnet-s3=0 acquires idle-sleep assertion");
+        expect(creates == 1u && id == 0x42ull, "assertion ID saved on acquire");
+        expect(!acquire_idle_sleep_assertion(false, id, [&]() { ++creates; return 0x99ull; }),
+               "second acquire while already held is idempotent");
+        expect(creates == 1u && id == 0x42ull, "held assertion ID preserved");
+        expect(release_idle_sleep_assertion(id, [&](uint64_t v) { ++releases; releasedId = v; }),
+               "stop releases held idle-sleep assertion");
+        expect(releases == 1u && releasedId == 0x42ull && id == 0ull,
+               "released exact ID and cleared stored assertion ID");
+        expect(!release_idle_sleep_assertion(id, [&](uint64_t v) { ++releases; releasedId = v; }),
+               "repeated stop release is idempotent");
+        expect(releases == 1u, "releasePMAssertion not called twice");
+    }
 
     expect(!pat_wc_boot_enabled(false, 1u), "garnet-pat-wc absent stays OFF");
     expect(!pat_wc_boot_enabled(true, 0u), "garnet-pat-wc=0 stays OFF");
