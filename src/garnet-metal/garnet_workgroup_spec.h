@@ -573,7 +573,20 @@ static inline int rdna4_wg_plan_dispatch(const RDNA4WorkgroupSpec *spec,
             uint64_t bytes = (lengths && slot->metal_index < length_count)
                 ? lengths[slot->metal_index] : 0u;
             if (!bytes) continue;
-            if (bytes > shared_memory_limit || total_bytes > shared_memory_limit - bytes) {
+            if (luma_strict && (bytes % slot->elem_bytes != 0u)) {
+                if (why_out) *why_out = "luma threadgroup memory length is not a whole number of float4 elements or exceeds the device limit";
+                return 0;
+            }
+            if (bytes < slot->elem_bytes) {
+                if (why_out) *why_out = "threadgroup memory length is smaller than one element or overflows";
+                return 0;
+            }
+            // Metal requires 16-byte alignment, not element-stride alignment: round up for
+            // non-luma slots when bytes >= elem_bytes so the specialized array is never smaller than `bytes`.
+            uint64_t elems = luma_strict
+                ? (bytes / slot->elem_bytes)
+                : ((bytes - 1u) / slot->elem_bytes + 1u);
+            if (!elems || elems > UINT32_MAX || elems > (uint64_t)shared_memory_limit / slot->elem_bytes) {
                 if (why_out) {
                     *why_out = luma_strict
                         ? "luma threadgroup memory length is not a whole number of float4 elements or exceeds the device limit"
@@ -581,16 +594,16 @@ static inline int rdna4_wg_plan_dispatch(const RDNA4WorkgroupSpec *spec,
                 }
                 return 0;
             }
-            total_bytes += bytes;
-            if (luma_strict && (bytes % slot->elem_bytes != 0u)) {
-                if (why_out) *why_out = "luma threadgroup memory length is not a whole number of float4 elements or exceeds the device limit";
+            uint64_t alloc_bytes = elems * slot->elem_bytes;
+            if (alloc_bytes > shared_memory_limit || total_bytes > shared_memory_limit - alloc_bytes) {
+                if (why_out) {
+                    *why_out = luma_strict
+                        ? "luma threadgroup memory length is not a whole number of float4 elements or exceeds the device limit"
+                        : "threadgroup memory length exceeds the device limit";
+                }
                 return 0;
             }
-            uint64_t elems = bytes / slot->elem_bytes;
-            if (!elems || elems > UINT32_MAX) {
-                if (why_out) *why_out = "threadgroup memory length is smaller than one element or overflows";
-                return 0;
-            }
+            total_bytes += alloc_bytes;
             if (luma_strict && local) {
                 uint64_t invocations = (uint64_t)local[0] * (uint64_t)local[1] * (uint64_t)local[2];
                 if (elems < invocations) {

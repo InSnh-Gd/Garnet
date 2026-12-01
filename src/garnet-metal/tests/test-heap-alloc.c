@@ -463,6 +463,75 @@ static void test_inflight_safety_and_same_block_reuse_and_dedicated_fallback(voi
     }
 }
 
+// Reproduces the MPS makeAliasable pattern where retired empty blocks still have
+// live non-detached owners (eviction returns 0) and a smaller subsequent request
+// arrives: allow_oversized_reuse must reuse the empty retired block with zero new
+// backing growth, while a strictly-larger request past softCap must fail cleanly.
+static void test_live_retired_oversized_reuse_and_convergence(void) {
+    rdna4hb_heap hb;
+    rdna4hb_init(&hb, 4 * MIB, RDNA4HB_MAX_NORMAL);
+
+    // Fill a 4 MiB heap with two 1.5 MiB blocks + one 1 MiB block (all < 4 MiB target),
+    // then alias/retire them while their owners stay live (handles > 0, cannot evict).
+    mock_backing owners[3] = {{0}};
+    uint64_t sizes[3] = { 1536 * KIB, 1536 * KIB, 1024 * KIB };
+    uint64_t leases[3] = {0};
+    uint64_t blocks[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        rdna4hb_res res = {0};
+        int act = rdna4hb_alloc(&hb, sizes[i], 65536, 4096, 1, 0, 0, 0, NULL, &res);
+        CHECK("live-retired setup needs exact block", act == RDNA4HB_R_NEED_BLOCK, "act=%d", act);
+        uintptr_t tok = (uintptr_t)(0x20000 + (i + 1) * 0x100);
+        CHECK("live-retired setup add_block",
+              rdna4hb_add_block(&hb, res.block_size, 0, 0, 0, res.exclusive, 0,
+                                (void *)tok, NULL, &blocks[i]),
+              "add_block %d", i);
+        act = rdna4hb_alloc(&hb, sizes[i], 65536, 4096, 1, 0, 0, 0, &owners[i], &res);
+        CHECK("live-retired setup alloc ok", act == RDNA4HB_R_OK && res.block == blocks[i],
+              "act=%d blk=%llu", act, (unsigned long long)res.block);
+        CHECK("live-retired setup handle_open", rdna4hb_handle_open(&hb, res.block), "handle_open");
+        owners[i].handle_open = 1;
+        leases[i] = res.lease;
+        rdna4hb_release(&hb, leases[i], 1);
+    }
+    rdna4hb_reap(&hb, 1);
+    CHECK("live-retired setup filled 4 MiB heap with 3 empty retired blocks",
+          hb.backing == 4 * MIB && hb.nblk == 3 && rdna4hb_has_evictable_retired(&hb),
+          "backing=%llu nblk=%zu", (unsigned long long)hb.backing, hb.nblk);
+
+    // Default pass (allow_oversized_reuse=0) skips oversized empty retired blocks (>25% slack)
+    // and requests RETRY so detached blocks would be evicted first.
+    rdna4hb_res res = {0};
+    int act0 = rdna4hb_alloc_ex(&hb, 512 * KIB, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res);
+    CHECK("default alloc requests retry before reusing oversized retired block",
+          act0 == RDNA4HB_R_RETRY, "act0=%d", act0);
+
+    // When eviction finds only live non-detached owners, retrying with allow_oversized_reuse=1
+    // immediately reuses an existing empty retired block with 0 new backing and 0 size growth.
+    int act1 = rdna4hb_alloc_ex(&hb, 512 * KIB, 65536, 4096, 1, 0, 0, 0, 1, NULL, &res);
+    CHECK("allow_oversized_reuse reuses empty retired block without growing heap",
+          act1 == RDNA4HB_R_OK && res.block == blocks[0] && res.offset == 0 &&
+              hb.backing == 4 * MIB && hb.size == 4 * MIB && hb.nblk == 3,
+          "act1=%d blk=%llu backing=%llu size=%llu nblk=%zu",
+          act1, (unsigned long long)res.block, (unsigned long long)hb.backing,
+          (unsigned long long)hb.size, hb.nblk);
+    rdna4hb_release(&hb, res.lease, 2);
+    rdna4hb_reap(&hb, 2);
+
+    // If a request is strictly larger than every live empty retired block (2 MiB > 1.5 MiB),
+    // allow_oversized_reuse=1 still returns RETRY so the caller can attempt bounded softCap
+    // growth once and fail closed immediately if softCap cannot grow.
+    int act2 = rdna4hb_alloc_ex(&hb, 2 * MIB, 65536, 4096, 1, 0, 0, 0, 1, NULL, &res);
+    CHECK("larger-than-all-retired-blocks still requests retry for bounded growth or clean fail",
+          act2 == RDNA4HB_R_RETRY, "act2=%d", act2);
+
+    // Clean up retired leases/handles.
+    sim_evict_and_collect(&hb, 2, NULL);
+    CHECK("live-retired cleanup reclaimed all backing", hb.backing == 0 && hb.nlease == 0,
+          "backing=%llu nlease=%zu", (unsigned long long)hb.backing, hb.nlease);
+    rdna4hb_destroy(&hb);
+}
+
 static void test_source_pins(void) {
     char *tex = read_text_file("garnet_textures.m");
     char *heaps = read_text_file("garnet_heaps.m");
@@ -500,6 +569,7 @@ int main(void) {
     test_pf115_query_extent_and_alignment_parity();
     test_mediaanalysisd_shattered_2mib_and_3_to_7mib_heaps();
     test_inflight_safety_and_same_block_reuse_and_dedicated_fallback();
+    test_live_retired_oversized_reuse_and_convergence();
     test_source_pins();
     printf(fails ? "FAIL test-heap-alloc (%d of %d failed)\n"
                  : "PASS test-heap-alloc (%d checks)\n",

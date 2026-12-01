@@ -437,6 +437,29 @@ static void test_struct_layout_and_luma_strict(const char *dump_dir) {
     lengths[0] = 1032u; /* not a multiple of 16 */
     assert(rdna4_wg_plan_dispatch(&luma, lengths, 1, 32768u, 1, local, elems, &active, &uncovered, NULL) == 0);
 
+    /* Non-luma ceiling rounding: Metal 16 B aligned lengths >= elem_bytes that are not
+     * multiples of elem_bytes must round up (never under-allocate), lengths < elem_bytes
+     * remain rejected, and rounded allocations exceeding shared_memory_limit fail closed. */
+    RDNA4WorkgroupSpec struct32 = { .count = 1u, .slots = {{ .metal_index = 0, .spec_id = 5, .elem_bytes = 32, .default_elems = 64 }} };
+    lengths[0] = 48u; /* 48 / 32 -> ceil = 2 elems (64 B) */
+    assert(rdna4_wg_plan_dispatch(&struct32, lengths, 1, 32768u, 0, local, elems, &active, &uncovered, NULL) == 1);
+    assert(elems[0] == 2u && active == 1u && uncovered == 0u);
+    lengths[0] = 16u; /* 16 < 32 -> smaller than one element, rejected */
+    assert(rdna4_wg_plan_dispatch(&struct32, lengths, 1, 32768u, 0, local, elems, &active, &uncovered, NULL) == 0);
+
+    /* Rounded size exceeding shared_memory_limit fails closed (single-slot and multi-slot sum). */
+    RDNA4WorkgroupSpec struct24 = { .count = 1u, .slots = {{ .metal_index = 0, .spec_id = 6, .elem_bytes = 24, .default_elems = 64 }} };
+    lengths[0] = 32768u; /* ceil(32768 / 24) = 1366 -> 32784 B > 32768 B */
+    assert(rdna4_wg_plan_dispatch(&struct24, lengths, 1, 32768u, 0, local, elems, &active, &uncovered, NULL) == 0);
+    RDNA4WorkgroupSpec two32 = { .count = 2u, .slots = {
+        { .metal_index = 0, .spec_id = 7, .elem_bytes = 32, .default_elems = 8 },
+        { .metal_index = 1, .spec_id = 8, .elem_bytes = 32, .default_elems = 8 },
+    } };
+    uint64_t two_lengths[2] = { 48u, 48u }; /* 64 B + 64 B = 128 B > 96 B limit */
+    assert(rdna4_wg_plan_dispatch(&two32, two_lengths, 2, 96u, 0, local, elems, &active, &uncovered, NULL) == 0);
+    assert(rdna4_wg_plan_dispatch(&two32, two_lengths, 2, 128u, 0, local, elems, &active, &uncovered, NULL) == 1);
+    assert(elems[0] == 2u && elems[1] == 2u && active == 2u);
+
     free(out);
     rdna4s_free(&mod);
     free(b.w);

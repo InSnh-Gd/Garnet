@@ -217,10 +217,11 @@ static uint64_t rdna4_heap_completed_serial(void) {
         // texture CPU staging path. Only Shared/Managed heap buffers are mapped.
         const BOOL hostMapped = buffer && _st < 2;
         uint64_t granularity = RDNA4R.lim.bufferImageGranularity ? RDNA4R.lim.bufferImageGranularity : 1;
-        for (int attempt = 0; attempt < 5; attempt++) {
+        int allowOversized = 0;
+        for (int attempt = 0; attempt < 6; attempt++) {
             rdna4hb_res res = {0};
-            int action = rdna4hb_alloc(&_hb, mr.size, mr.alignment, granularity, mr.memoryTypeBits,
-                                       hostMapped, hostImport, dedicated, NULL, &res);
+            int action = rdna4hb_alloc_ex(&_hb, mr.size, mr.alignment, granularity, mr.memoryTypeBits,
+                                          hostMapped, hostImport, dedicated, allowOversized, NULL, &res);
             if (action == RDNA4HB_R_OK) {
                 rdna4hb_block *found = rdna4hb_find_block(&_hb, res.block);
                 if (!found) {
@@ -249,15 +250,26 @@ static uint64_t rdna4_heap_completed_serial(void) {
             if (action == RDNA4HB_R_RETRY) {
                 if (![self rdna4EvictRetiredBlocksLocked]) {
                     // Retired blocks still belong to live ObjC resources (e.g. MPS/Espresso
-                    // calling -makeAliasable before executing the graph): grow physical backing
-                    // within a bounded soft cap instead of destroying live VkImage handles.
+                    // calling -makeAliasable before executing the graph): first allow reusing
+                    // oversized empty retired blocks before growing physical backing.
+                    if (!allowOversized) {
+                        allowOversized = 1;
+                        continue;
+                    }
+                    BOOL grew = NO;
                     uint64_t needBlk = rdna4hb_alup(mr.size, granularity);
                     uint64_t softCap = (uint64_t)_size <= UINT64_MAX / 4u ? (uint64_t)_size * 4u : (uint64_t)_size;
                     rdna4dc_caps caps = rdna4_device_caps();
                     if (caps.allocation_budget && softCap > caps.allocation_budget) softCap = caps.allocation_budget;
                     if (needBlk != UINT64_MAX && _hb.backing <= softCap && needBlk <= softCap - _hb.backing) {
                         uint64_t grown = _hb.backing + needBlk;
-                        if (grown > _hb.size) _hb.size = grown;
+                        if (grown > _hb.size) { _hb.size = grown; grew = YES; }
+                    }
+                    if (!grew) {
+                        if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu, soft cap %llu)",
+                                                       (unsigned long long)mr.size, (unsigned long long)_hb.backing,
+                                                       (unsigned long long)_hb.size, (unsigned long long)softCap]);
+                        return NO;
                     }
                 }
                 continue;

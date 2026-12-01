@@ -297,9 +297,11 @@ static inline int rdna4hb_lease_add(rdna4hb_heap *h, rdna4hb_block *b, uint64_t 
 
 // Reserves a range in an existing block, or describes the block the caller must create.
 // memory_type_bits is the resource's VkMemoryRequirements.memoryTypeBits.
-static inline int rdna4hb_alloc(rdna4hb_heap *h, uint64_t size, uint64_t alignment, uint64_t granularity,
-                                uint32_t memory_type_bits, int host_mapped, int host_import, int dedicated,
-                                void *owner, rdna4hb_res *out) {
+// When allow_oversized_reuse is non-zero, empty retired blocks larger than `need`
+// are reused directly instead of being deferred for eviction.
+static inline int rdna4hb_alloc_ex(rdna4hb_heap *h, uint64_t size, uint64_t alignment, uint64_t granularity,
+                                   uint32_t memory_type_bits, int host_mapped, int host_import, int dedicated,
+                                   int allow_oversized_reuse, void *owner, rdna4hb_res *out) {
     if (!out) return RDNA4HB_R_INVALID;
     memset(out, 0, sizeof *out);
     if (!h || !size || !alignment || !memory_type_bits || !h->size) return RDNA4HB_R_INVALID;
@@ -318,7 +320,7 @@ static inline int rdna4hb_alloc(rdna4hb_heap *h, uint64_t size, uint64_t alignme
         if (host_import ? !(b->host_mapped && b->owned_host)
                         : (b->host_mapped != (host_mapped != 0) || (host_mapped && b->owned_host))) continue;
         if (!(memory_type_bits & (1u << b->memory_type))) continue;
-        if (!b->nrng && b->handles && b->size > need && b->size < RDNA4HB_TARGET_BLOCK &&
+        if (!allow_oversized_reuse && !b->nrng && b->handles && b->size > need && b->size < RDNA4HB_TARGET_BLOCK &&
             (b->size - need) > (b->size >> 2) && rdna4hb_block_evictable_retired(h, b))
             continue;
         uint64_t off;
@@ -355,6 +357,13 @@ static inline int rdna4hb_alloc(rdna4hb_heap *h, uint64_t size, uint64_t alignme
         out->block_size = need;
     out->range_size = need;
     return RDNA4HB_R_NEED_BLOCK;
+}
+
+static inline int rdna4hb_alloc(rdna4hb_heap *h, uint64_t size, uint64_t alignment, uint64_t granularity,
+                                uint32_t memory_type_bits, int host_mapped, int host_import, int dedicated,
+                                void *owner, rdna4hb_res *out) {
+    return rdna4hb_alloc_ex(h, size, alignment, granularity, memory_type_bits,
+                            host_mapped, host_import, dedicated, 0, owner, out);
 }
 
 // Marks a lease's physical range for reuse after the GPU serial `stamp` completes.
