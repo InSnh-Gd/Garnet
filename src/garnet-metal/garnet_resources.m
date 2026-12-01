@@ -86,7 +86,7 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress
 // fence-only timeline under the same mutex, while the pool timeline remains gated by
 // its own switch.
 GARNET_INTERNAL RDNA4HeapTimelineState RDNA4HT;
-GARNET_INTERNAL RDNA4PoolState RDNA4P = { .mu = PTHREAD_MUTEX_INITIALIZER };
+GARNET_INTERNAL RDNA4PoolState RDNA4P = { .mu = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
 GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL void rdna4_pool_latch(void) {
     static int done; if (done) return; done = 1;
@@ -270,7 +270,7 @@ static void rdna4_async_zero_kick(void) {
             }
             VkMemoryRequirements bmr;
             vkGetBufferMemoryRequirements(RDNA4R.dev, buf, &bmr);
-            const uint32_t mt = z->key >> 1;
+            const uint32_t mt = z->key / 3u;
             const BOOL fits = (mt < 32u) && ((bmr.memoryTypeBits & (1u << mt)) != 0u) &&
                               (bmr.alignment == 0u || (z->off % bmr.alignment) == 0u) &&
                               (bmr.size <= z->backingSize) && (z->off <= z->backingSize - bmr.size);
@@ -393,9 +393,10 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, B
     if (!map && devLocal && gran < 4u) gran = 4u;   // keep pooled Private ranges 4-byte multiples for async vkCmdFillBuffer
     uint64_t align = mr.alignment > gran ? mr.alignment : gran;
     if (!map && devLocal && align < 16u) align = 16u;
+    const BOOL zeroOnFree = (!map && zero);
     uint64_t sz = rdna4p_alup(mr.size, gran), sub = sz;
-    uint32_t key = mt * 2u + (map ? 1u : 0u);
-    if (RDNA4P.on && !map && devLocal) rdna4_async_zero_poll(NO);
+    uint32_t key = mt * 3u + (map ? 1u : (zeroOnFree ? 0u : 2u));
+    if (RDNA4P.on && zeroOnFree && devLocal) rdna4_async_zero_poll(NO);
     BOOL ded = rdna4_pool_dedicated(b, i), newSlab = NO;
     if (RDNA4P.on && !ded && devLocal && !map && sz > RDNA4P_SUB_MAX && sz <= RDNA4P_REC_MAX)
         sz = rdna4p_alup(rdna4p_bucket_size(sz), gran);
@@ -412,12 +413,12 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, B
         }
         pthread_mutex_unlock(&RDNA4P.mu);
         if (k == RDNA4P_R_SUB) {
-            *m = (RDNA4Mem){ 1, (VkDeviceMemory)r.mem, r.map ? (uint8_t *)r.map + r.off : NULL, r.slab, r.off, sub, key, r.fresh ? YES : NO };
+            *m = (RDNA4Mem){ 1, (VkDeviceMemory)r.mem, r.map ? (uint8_t *)r.map + r.off : NULL, r.slab, r.off, sub, key, r.fresh ? YES : NO, zeroOnFree };
             if (zero && m->map) memset(m->map, 0, mr.size);
             return VK_SUCCESS;
         }
         if (k == RDNA4P_R_REC) {
-            *m = (RDNA4Mem){ 2, (VkDeviceMemory)r.mem, (uint8_t *)r.map, 0, 0, r.size, key, r.fresh ? YES : NO };
+            *m = (RDNA4Mem){ 2, (VkDeviceMemory)r.mem, (uint8_t *)r.map, 0, 0, r.size, key, r.fresh ? YES : NO, zeroOnFree };
             if (zero && m->map) memset(m->map, 0, mr.size);
             return VK_SUCCESS;
         }
@@ -451,21 +452,21 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, B
         if (k == RDNA4P_R_NEED_WHOLE) {
             VkDeviceMemory wm; uint8_t *wmap; VkResult vr = rdna4_pool_vkalloc(mt, sz, map, &wm, &wmap);
             if (vr != VK_SUCCESS) return vr;
-            *m = (RDNA4Mem){ 2, wm, wmap, 0, 0, sz, key, YES };   // fresh from the kernel: already zero; size matches rdna4p_alloc's granularity-rounded sz
+            *m = (RDNA4Mem){ 2, wm, wmap, 0, 0, sz, key, YES, zeroOnFree };   // fresh from the kernel: already zero; size matches rdna4p_alloc's granularity-rounded sz
             return VK_SUCCESS;
         }
         break;   // DIRECT
     }
     VkDeviceMemory dm; uint8_t *dmap; VkResult vr = rdna4_pool_vkalloc(mt, mr.size, map, &dm, &dmap);
     if (vr != VK_SUCCESS) return vr;
-    *m = (RDNA4Mem){ 0, dm, dmap, 0, 0, mr.size, key, YES };
+    *m = (RDNA4Mem){ 0, dm, dmap, 0, 0, mr.size, key, YES, zeroOnFree };
     return VK_SUCCESS;
 }
-GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
+GARNET_INTERNAL void rdna4_mem_free_deferred(RDNA4Mem *m, uint64_t deferStamp) {
     if (!m->mem) return;
     uint64_t now = rdna4_now(); int own = 0;
-    const uint32_t mt = m->key >> 1;
-    const BOOL wantZero = rdna4_async_zero_enabled() && !m->map &&
+    const uint32_t mt = m->key / 3u;
+    const BOOL wantZero = m->zeroOnFree && rdna4_async_zero_enabled() && !m->map &&
         mt < RDNA4R.mp.memoryTypeCount &&
         (RDNA4R.mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
         (m->off & 3u) == 0u && (m->size & 3u) == 0u;
@@ -477,10 +478,16 @@ GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
     zeroPending = rdna4p_zero_pending(&RDNA4P.p);
     if (now - RDNA4P.lastTrim > 250000000ULL) { RDNA4P.lastTrim = now; rdna4p_trim(&RDNA4P.p, now); }
     pthread_mutex_unlock(&RDNA4P.mu);
-    if (own) vkFreeMemory(RDNA4R.dev, m->mem, NULL);   // an own allocation, or one the pool declined (over the deferred-bytes bound)
+    if (own) {
+        if (deferStamp) rdna4_v4_defer_vk_handle(deferStamp, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)m->mem);
+        else vkFreeMemory(RDNA4R.dev, m->mem, NULL);   // an own allocation, or one the pool declined (over the deferred-bytes bound)
+    }
     if (zeroPending > 0u) rdna4_async_zero_kick_async();
     rdna4_pool_drain_async();
     memset(m, 0, sizeof *m);
+}
+GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
+    rdna4_mem_free_deferred(m, 0ull);
 }
 GARNET_INTERNAL void rdna4_fence_snapshot(uint64_t *outSubmitted, uint64_t *outCompleted) {
     uint64_t sub = 0, comp = 0;
@@ -535,9 +542,32 @@ GARNET_INTERNAL void rdna4_fence_close(uint64_t s) {
         rdna4p_done(&RDNA4P.p, s);
         if (RDNA4P.p.nd > RDNA4P.p.hd || rdna4p_zero_pending(&RDNA4P.p) > 0u) kickZero = YES;
     }
-    if (RDNA4HT.ready) rdna4p_done(&RDNA4HT.p, s);
+    if (RDNA4HT.ready) {
+        rdna4p_done(&RDNA4HT.p, s);
+        pthread_cond_broadcast(&RDNA4P.cond);
+    }
     pthread_mutex_unlock(&RDNA4P.mu);
     if (kickZero) rdna4_async_zero_kick_async();
+    rdna4_v4_reap_retired_if_pending();
+}
+GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs) {
+    if (!serial) return YES;
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    uint64_t ns = (uint64_t)dl.tv_nsec + timeoutNs;
+    dl.tv_sec += (time_t)(ns / 1000000000ull);
+    dl.tv_nsec = (long)(ns % 1000000000ull);
+    pthread_mutex_lock(&RDNA4P.mu);
+    BOOL done = NO;
+    for (;;) {
+        if (!RDNA4HT.ready || RDNA4HT.p.completed >= serial) { done = YES; break; }
+        if (pthread_cond_timedwait(&RDNA4P.cond, &RDNA4P.mu, &dl) == ETIMEDOUT) {
+            done = (!RDNA4HT.ready || RDNA4HT.p.completed >= serial);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&RDNA4P.mu);
+    return done;
 }
 // Descriptor pools: a segment's pools go back here at that segment's fence instead of being destroyed.
 GARNET_INTERNAL BOOL rdna4_dp_give(VkDescriptorPool dp) {
@@ -1669,8 +1699,9 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(NSUInteger)opts heap:(RDNA4Heap *)heap offset:(NSUInteger)offset hasOffset:(BOOL)hasOffset error:(NSError **)err {
     self = [super init];
     if (!self) return nil;
-    _dev = dev; _len = len; BOOL nozero = (opts & RDNA4_OPT_NOZERO) != 0; _opts = opts & ~RDNA4_OPT_NOZERO;   // P1: the marker never leaves this init
+    _dev = dev; _len = len; BOOL nozero = (opts & RDNA4_OPT_NOZERO) != 0; BOOL noacct = (opts & RDNA4_OPT_NOACCT) != 0; _opts = opts & ~(RDNA4_OPT_NOZERO | RDNA4_OPT_NOACCT);   // P1: internal markers never leave this init
     opts = _opts;
+    if (noacct) _noacct = YES;
     _hpHeap = heap;
     if (!rdna4_radv_open(err)) return nil;
     rdna4dc_caps caps = rdna4_device_caps();
@@ -1786,10 +1817,10 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
         if (curMt < 0) break;
         ma.memoryTypeIndex = (uint32_t)curMt;
         if (RDNA4P.on) {   // P1: slab range / recycled allocation; the host-visible memory is mapped once by the pool (zeroed here unless the caller said it will overwrite it)
-            r = rdna4_mem_alloc((uint32_t)curMt, mr, sm != 2, sm != 2 && !nozero, _vkbuf, VK_NULL_HANDLE, &_pm);
+            r = rdna4_mem_alloc((uint32_t)curMt, mr, sm != 2, !nozero, _vkbuf, VK_NULL_HANDLE, &_pm);
             if (r == VK_SUCCESS) {
                 mt = curMt;
-                _pooled = YES; atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                _pooled = YES; if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
                 r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _pm.mem, _pm.off);
                 if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d (pool, offset %llu)", r, (unsigned long long)_pm.off]); return nil; }
                 if (sm != 2) _ptr = _pm.map;
@@ -1799,7 +1830,7 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
             r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &_vkmem);
             if (r == VK_SUCCESS) {
                 mt = curMt;
-                atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
                 r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
                 if (r != VK_SUCCESS) { if (err) *err = rdna4_err(23, [NSString stringWithFormat:@"vkBindBufferMemory = %d", r]); return nil; }
                 if (sm != 2) {

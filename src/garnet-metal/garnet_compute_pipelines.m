@@ -475,6 +475,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     return YES;
 }
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
+    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull];
+}
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi {
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
     if (!sp || !l) return VK_NULL_HANDLE;
     rdna4dc_caps caps = rdna4_device_caps();
@@ -495,6 +498,13 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             const uint32_t idx = sp->spec[i].index;
             const uint32_t val = (tgLens && idx < tgCount) ? tgLens[idx] : sp->spec[i].default_val;
             [ka addObject:@(val)];
+        } else if (sp->spec[i].kind == RDNA4X_V4_SPEC_SPARSE_TEXTURE) {
+            if (!ka) { ka = [NSMutableArray arrayWithObject:@(key)]; }
+            const uint32_t idx = sp->spec[i].index;
+            const uint32_t val = (idx < 64u) ? (uint32_t)((sparseLo >> idx) & 1ull)
+                               : (idx < 128u) ? (uint32_t)((sparseHi >> (idx - 64u)) & 1ull)
+                               : sp->spec[i].default_val;
+            [ka addObject:@(val)];
         }
     }
     id<NSCopying> k = ka ? (id<NSCopying>)[ka copy] : (id<NSCopying>)@(key);
@@ -508,6 +518,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         sctx.multi_region = multiRegion ? 1 : 0;
         sctx.tg_lengths = tgLens;
         sctx.tg_length_count = tgCount;
+        sctx.sparse_tex_mask_lo = sparseLo;
+        sctx.sparse_tex_mask_hi = sparseHi;
         VkSpecializationMapEntry entries[RDNA4X_V4_MAX_SPEC];
         uint32_t vals[RDNA4X_V4_MAX_SPEC];
         VkSpecializationInfo si;

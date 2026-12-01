@@ -1888,8 +1888,9 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t *outInstalled,
 			v[5] = bar0Limit; v[6] = bar0Size; v[7] = bar0Phys; v[8] = static_cast<uint64_t>(vramMB) << 20; v[9] = vramBase;
 			if (gBringup.dev && gBringup.gmc.vram_alloc.is_inited()) {
 				const amdgpu::GMCContext &g = gBringup.gmc;
-				v[1] = g.vram_alloc.size(); v[2] = g.vram_alloc.bytes_free();
-				if (g.vram_alloc_hi.is_inited()) { v[3] = g.vram_alloc_hi.size(); v[4] = g.vram_alloc_hi.bytes_free(); v[11] = 1ull; v[12] = g.vram_hi_base; }
+				v[1] = g.vram_alloc.size();
+				if (g.vram_alloc_hi.is_inited()) { v[3] = g.vram_alloc_hi.size(); v[11] = 1ull; v[12] = g.vram_hi_base; }
+				amdgpu::n1c_vram_free_bytes_excl(gBringup, &v[2], &v[4]);
 				v[10] = g.visible_vram_size;
 			} else v[0] = 1ull;
 			// 0.0.664: the census for the step-B3 choice of ResizeAppleGpuBars: bit1 = the capability was found for BAR0, bits 8..31 = its current size in MiB, bits 32..63 = its supported-sizes mask (bit k = 1 MiB << k)

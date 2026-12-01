@@ -144,10 +144,8 @@ IOReturn GarnetUserClient::doGetInfo(IOExternalMethodArguments *args) {
 	const amdgpu::IPVersion v = dev->ip.getVersion(amdgpu::IPBlock::GC);
 	info.gc_version    = ((uint32_t)v.major << 16) | ((uint32_t)v.minor << 8) | v.rev;
 	info.vram_total_bytes = dev->vramSizeBytes;
-	info.vram_free_bytes  = ctx->gmc.vram_alloc.is_inited() ? ctx->gmc.vram_alloc.bytes_free() : 0;
 	info.vram_hi_total_bytes = ctx->gmc.vram_hi_size;
-	info.vram_hi_free_bytes  = ctx->gmc.vram_alloc_hi.is_inited()
-	                              ? ctx->gmc.vram_alloc_hi.bytes_free() : 0;
+	amdgpu::n1c_vram_free_bytes_excl(*ctx, &info.vram_free_bytes, &info.vram_hi_free_bytes);
 	info.vram_start_mc    = ctx->gmc.vram_start;
 	info.doorbell_gfx_ring0   = ctx->cp.doorbell_index;
 	info.cp_ring_size_dwords  = ctx->cp.ring_size_dwords;

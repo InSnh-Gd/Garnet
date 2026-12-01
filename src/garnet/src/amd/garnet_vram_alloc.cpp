@@ -609,6 +609,17 @@ void n1c_vram_free_hi_excl(BringupContext &ctx, const VRAMAllocation &a) {
     if (ctx.gmc.vram_alloc_hi.is_inited()) ctx.gmc.vram_alloc_hi.free(a);
     IOLockUnlock(gCliLock);
 }
+void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *hiFree) {
+    uint64_t vf = 0, hf = 0;
+    if (lazy_lock(&gCliLock) != nullptr) {
+        IOLockLock(gCliLock);
+        if (ctx.gmc.vram_alloc.is_inited()) vf = ctx.gmc.vram_alloc.bytes_free();
+        if (ctx.gmc.vram_alloc_hi.is_inited()) hf = ctx.gmc.vram_alloc_hi.bytes_free();
+        IOLockUnlock(gCliLock);
+    }
+    if (visFree) *visFree = vf;
+    if (hiFree) *hiFree = hf;
+}
 
 void n1c_d2_free(uint32_t inst) {
     if ((inst != 1u && inst != 2u) || gCliLock == nullptr) return;

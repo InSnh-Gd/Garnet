@@ -175,7 +175,7 @@ GARNET_INTERNAL BOOL rdna4_argument_table_uses_shape_registry(NSDictionary *meta
         version >= 9 && version <= 10;
 }
 
-GARNET_INTERNAL BOOL rdna4_argument_table_stages_compatible(NSDictionary *a,
+GARNET_INTERNAL __attribute__((unused)) BOOL rdna4_argument_table_stages_compatible(NSDictionary *a,
                                                     NSDictionary *b) {
     id at = a[@"argument_resource_tables"];
     id bt = b[@"argument_resource_tables"];

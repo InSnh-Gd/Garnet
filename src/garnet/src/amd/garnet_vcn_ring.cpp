@@ -187,25 +187,138 @@ bool validate_common_ib(const uint32_t *words, size_t count, CheckWrite checkWri
     return true;
 }
 
-static bool validate_encode_control(const uint32_t *words, size_t count, const IbMappings &mappings, uint32_t &codecs) {
+static bool validate_slice_header(const uint32_t *packet, uint32_t bytes, uint32_t standard) {
+    if (bytes != 200) return false;
+    bool ended = false;
+    uint32_t copiedBits = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        const uint32_t inst = packet[18 + 2 * i];
+        const uint32_t bits = packet[19 + 2 * i];
+        if (ended) {
+            if (inst || bits) return false;
+            continue;
+        }
+        if (inst == 0) {
+            if (bits) return false;
+            ended = true;
+        } else if (inst == 1) {
+            if (!bits || bits > 512 - copiedBits) return false;
+            copiedBits += bits;
+        } else if (standard == 0 && inst >= 0x00010000u && inst <= 0x00010007u) {
+            if (bits) return false;
+        } else if (standard == 1 && inst >= 0x00020000u && inst <= 0x00020001u) {
+            if (bits) return false;
+        } else {
+            return false;
+        }
+    }
+    return ended;
+}
+
+static bool validate_av1_bs_instructions(const uint32_t *packet, uint32_t bytes) {
+    const size_t totalWords = bytes / sizeof(uint32_t);
+    if (totalWords < 4) return false;
+    bool ended = false;
+    for (size_t sub = 2; sub < totalWords;) {
+        if (ended || totalWords - sub < 2) return false;
+        const uint32_t subBytes = packet[sub];
+        const uint32_t inst = packet[sub + 1];
+        if (subBytes < 8 || (subBytes & 3u) || subBytes / sizeof(uint32_t) > totalWords - sub) return false;
+        if (inst == 0) {
+            if (subBytes != 8) return false;
+            ended = true;
+        } else if (inst == 1) {
+            if (subBytes < 12) return false;
+            const uint32_t bits = packet[sub + 2];
+            if (!bits || bits > 4096 || subBytes != 12u + ((bits + 31u) / 32u) * 4u) return false;
+        } else if (inst == 2) {
+            if (subBytes != 12 || packet[sub + 2] < 1 || packet[sub + 2] > 3) return false;
+        } else if (inst >= 3 && inst <= 0xe) {
+            if (subBytes != 8) return false;
+        } else {
+            return false;
+        }
+        sub += subBytes / sizeof(uint32_t);
+    }
+    return ended;
+}
+
+static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMappings &mappings, uint32_t &codecs) {
     constexpr size_t firstCommand = 15;
+    constexpr uint32_t kMaxRecon = 34;
+    constexpr uint32_t kAv1SdbBytes = 947200;
+    constexpr uint32_t kAv1CdfDefaultBytes = 81920;
+    constexpr uint32_t kAv1CdfCtxBytes = 22528;
+    constexpr uint32_t kAv1CdefCtxBytes = 64 * 8 * 3;
+    constexpr uint32_t kMetaBaseBytes = 1024;
+    constexpr uint32_t kFeedbackDataBytes = 14 * sizeof(uint32_t);
+    constexpr uint32_t kStatsBytes = 14 * sizeof(uint32_t);
+
     if (count < firstCommand + 2 || words[3] != count * sizeof(uint32_t) || !validate_ib_frames(words, count, 1u << 2) ||
         words[4] != 24 || words[5] != 1 || words[6] != 0x1000a || words[9] ||
-        words[10] != 20 || words[11] != 2 || words[12] != (count - 10) * sizeof(uint32_t) || words[14]) return false;
-    const uint64_t address = (uint64_t{words[7]} << 32) | words[8];
-    if ((address & 255u) || !mappings.readWrite(mappings.context, address, 128 * 1024)) return false;
+        words[10] != 20 || words[11] != 2 || words[12] != (count - 10) * sizeof(uint32_t) || words[14] > 1) {
+        VCN_STAGE_LOG("encode: header rejected count %zu w6 %#x w14 %u", count, count > 6 ? words[6] : 0u,
+                      count > 14 ? words[14] : 0u);
+        return false;
+    }
+    const uint32_t feedbackAllowed = words[14];
+    const uint64_t sessionVa = (uint64_t{words[7]} << 32) | words[8];
+    if ((sessionVa & 255u) || !mappings.readWrite(mappings.context, sessionVa, 128 * 1024)) {
+        VCN_STAGE_LOG("encode: session va %#llx rejected", (unsigned long long)sessionVa);
+        return false;
+    }
+
+    bool seenSessionInit = false, hasEncodeOp = false;
+    uint32_t standard = 0, codedW = 0, codedH = 0, padW = 0, padH = 0;
+
+    bool seenInputFmt = false, inputIsRgb = false;
+    uint32_t inputBitDepth = 0;
+    bool seenOutputFmt = false;
+    uint32_t outputBitDepth = 0;
+
+    bool seenEncParams = false;
+    uint32_t allowedMaxBs = 0, inLumaPitch = 0, inChromaPitch = 0, reconIdx = 0;
+    uint64_t inLumaVa = 0, inChromaVa = 0;
+
+    bool seenCodecParams = false;
+    uint64_t requiredRefMask = 0;
+
+    const uint32_t *ctxPacket = nullptr;
+    bool seenBitstream = false;
+    uint64_t bsVa = 0;
+    uint32_t bsSize = 0;
+
+    bool seenFeedback = false;
+    uint64_t fbVa = 0;
+    bool seenStats = false;
+    uint64_t statsVa = 0;
+
+    bool seenQpMap = false;
+    uint64_t qpMapVa = 0;
+
+    bool seenCdfDefault = false;
+    uint64_t cdfDefaultVa = 0;
+
     for (size_t offset = firstCommand; offset < count;) {
         const auto *packet = words + offset;
         const uint32_t bytes = packet[0];
-        switch (packet[1]) {
+        const uint32_t op = packet[1];
+        switch (op) {
         case 0x03: {
             if (bytes != 48 || packet[2] > 2 || !packet[3] || !packet[4] ||
                 packet[3] > (packet[2] == 1 ? 4096u : 8192u) || packet[4] > (packet[2] == 1 ? 4096u : 4352u) ||
                 packet[5] >= packet[3] || packet[6] >= packet[4]) return false;
             for (size_t word = 7; word < 12; ++word)
                 if (packet[word]) return false;
+            if (seenSessionInit) return false;
+            seenSessionInit = true;
+            standard = packet[2];
+            codedW = packet[3];
+            codedH = packet[4];
+            padW = packet[5];
+            padH = packet[6];
             constexpr uint32_t standards[] = {RDNA4N_VIDEO_DISABLE_HEVC, RDNA4N_VIDEO_DISABLE_AVC, RDNA4N_VIDEO_DISABLE_AV1};
-            codecs |= standards[packet[2]];
+            codecs |= standards[standard];
             break;
         }
         case 0x04:
@@ -228,8 +341,189 @@ static bool validate_encode_control(const uint32_t *words, size_t count, const I
         case 0x09:
             if (bytes != 28 || packet[2] || packet[3] || packet[4] || packet[5] || packet[6]) return false;
             break;
+        case 0x0b:
+            if (!seenSessionInit || standard > 1 || !validate_slice_header(packet, bytes, standard)) return false;
+            break;
+        case 0x0c: {
+            if (bytes != 36 || seenInputFmt) return false;
+            const uint32_t vol = packet[2], space = packet[3], range = packet[4], sub = packet[5], loc = packet[6];
+            const uint32_t depth = packet[7], pack = packet[8];
+            if ((vol != 0 && vol != 514) || space > 1 || range != 0 || sub > 1 || loc != 0 || depth > 1) return false;
+            if (space == 0) {
+                if (sub != 0 || (depth == 0 ? pack != 0 : pack != 1)) return false;
+            } else {
+                if (sub != 1) return false;
+                if (depth == 0 ? (pack != 4 && pack != 7) : (pack != 5 && pack != 8)) return false;
+            }
+            seenInputFmt = true;
+            inputIsRgb = (space == 1);
+            inputBitDepth = depth;
+            break;
+        }
+        case 0x0d: {
+            if (bytes != 28 || seenOutputFmt) return false;
+            const uint32_t vol = packet[2], range = packet[3], sub = packet[4], loc = packet[5], depth = packet[6];
+            if ((vol != 0 && vol != 514) || range > 1 || sub != 0 || loc > 1 || depth > 1) return false;
+            if (seenSessionInit && standard == 1 && depth != 0) return false;
+            seenOutputFmt = true;
+            outputBitDepth = depth;
+            break;
+        }
+        case 0x0f: {
+            if (bytes != 48 || seenEncParams || packet[2] > 3 || !packet[3] || packet[10] > 4 || packet[11] >= kMaxRecon)
+                return false;
+            seenEncParams = true;
+            allowedMaxBs = packet[3];
+            inLumaVa = (uint64_t{packet[4]} << 32) | packet[5];
+            inChromaVa = (uint64_t{packet[6]} << 32) | packet[7];
+            inLumaPitch = packet[8];
+            inChromaPitch = packet[9];
+            reconIdx = packet[11];
+            break;
+        }
+        case 0x10:
+            if (bytes != 20 || packet[2] > 2 || (packet[2] == 0 && (packet[3] || packet[4]))) return false;
+            break;
+        case 0x11:
+            if (bytes != 4124 || ctxPacket) return false;
+            ctxPacket = packet;
+            break;
+        case 0x12:
+            if (bytes != 28 || seenBitstream || packet[2] != 0 || !packet[5] || packet[6] != 0) return false;
+            seenBitstream = true;
+            bsVa = (uint64_t{packet[3]} << 32) | packet[4];
+            bsSize = packet[5];
+            break;
+        case 0x14: {
+            if (bytes != 24 || seenQpMap) return false;
+            const uint32_t mode = packet[2];
+            const uint64_t va = (uint64_t{packet[3]} << 32) | packet[4];
+            if (mode == 0) {
+                if (va || packet[5]) return false;
+            } else if (mode == 1) {
+                if (packet[5]) return false;
+                if (va) qpMapVa = va;
+            } else {
+                return false;
+            }
+            seenQpMap = true;
+            break;
+        }
+        case 0x15:
+            if (bytes != 28 || seenFeedback || packet[2] != 0 || packet[5] != 16 || packet[6] != kFeedbackDataBytes)
+                return false;
+            seenFeedback = true;
+            fbVa = (uint64_t{packet[3]} << 32) | packet[4];
+            break;
         case 0x18:
             if (bytes != 12 || (packet[2] != 0 && packet[2] != 1000)) return false;
+            break;
+        case 0x19:
+            if (bytes != 20 || !seenSessionInit || standard != 2 || seenCdfDefault || packet[2] > 1) return false;
+            seenCdfDefault = true;
+            cdfDefaultVa = (uint64_t{packet[3]} << 32) | packet[4];
+            break;
+        case 0x1a:
+            if (bytes != 20 || seenStats || packet[2] != 1) return false;
+            seenStats = true;
+            statsVa = (uint64_t{packet[3]} << 32) | packet[4];
+            break;
+        case 0x00100001:
+            if (!seenSessionInit || standard != 0 || bytes != 20 || (packet[2] != 0 && packet[2] != 2) ||
+                !packet[3] || !packet[4]) return false;
+            break;
+        case 0x00100002:
+            if (!seenSessionInit || standard != 0 || bytes != 48 || packet[2] > 3 || packet[3] > 1 ||
+                packet[4] > 1 || packet[5] > 1 || packet[6] > 1 || packet[7] != 1 || packet[8] != 1 ||
+                packet[9] > 1 || packet[10] != 0 || packet[11] > 1) return false;
+            break;
+        case 0x00100003:
+            if (!seenSessionInit || standard != 0 || bytes != 36 || packet[2] > 1 || packet[3] > 1 || packet[8] > 1)
+                return false;
+            break;
+        case 0x00100004: {
+            if (!seenSessionInit || standard != 0 || bytes != 76 || seenCodecParams || packet[17] > 15 || packet[18] > 15)
+                return false;
+            for (uint32_t i = 0; i < packet[17]; ++i) {
+                if (packet[2 + i] >= kMaxRecon) return false;
+                requiredRefMask |= 1ull << packet[2 + i];
+            }
+            seenCodecParams = true;
+            break;
+        }
+        case 0x00100005: {
+            if (!seenSessionInit || standard != 0 || bytes < 20) return false;
+            const uint32_t n = packet[2];
+            if (!n || n > 32 || bytes != (3u + 2u * n) * sizeof(uint32_t)) return false;
+            for (uint32_t i = 0; i < n; ++i)
+                if (packet[4 + 2 * i] > 1) return false;
+            break;
+        }
+        case 0x00200001:
+            if (!seenSessionInit || standard != 1 || bytes != 16 || (packet[2] != 0 && packet[2] != 2) || !packet[3])
+                return false;
+            break;
+        case 0x00200002:
+            if (!seenSessionInit || standard != 1 || bytes != 48 || packet[2] > 1 || packet[3] > 1 || packet[4] > 2 ||
+                packet[5] > 1 || packet[6] != 1 || packet[7] != 1 || packet[10] > 1 || packet[11] > 2) return false;
+            break;
+        case 0x00200003: {
+            if (!seenSessionInit || standard != 1 || bytes != 308 || seenCodecParams ||
+                packet[2] != 0 || packet[4] > 1 || packet[5] > 1 || packet[6] != 0 ||
+                packet[39] > 32 || packet[72] > 32 ||
+                packet[73] > 1 || packet[74] > 31 || packet[75] > 1 || packet[76] > 31) return false;
+            for (uint32_t i = 0; i < packet[39]; ++i) {
+                if (packet[7 + i] >= kMaxRecon) return false;
+                requiredRefMask |= 1ull << packet[7 + i];
+            }
+            for (uint32_t i = 0; i < packet[72]; ++i) {
+                if (packet[40 + i] >= kMaxRecon) return false;
+                requiredRefMask |= 1ull << packet[40 + i];
+            }
+            seenCodecParams = true;
+            break;
+        }
+        case 0x00200004:
+            if (!seenSessionInit || standard != 1 || bytes != 28 || packet[2] > 2) return false;
+            break;
+        case 0x00200005: {
+            if (!seenSessionInit || standard != 1 || bytes < 16) return false;
+            const uint32_t n = packet[2];
+            if (!n || n > 32 || bytes != (3u + n) * sizeof(uint32_t)) return false;
+            break;
+        }
+        case 0x00300001:
+            if (!seenSessionInit || standard != 2 || bytes != 200 || packet[2] > 1 ||
+                (packet[3] != 0 && packet[3] != 0x10 && packet[3] != 0x30) || packet[4] > 1 ||
+                packet[39] != 0 || packet[40] > 1 || packet[41] > 1 || packet[42] > 1 ||
+                packet[48] != 0 || packet[49] != 0) return false;
+            break;
+        case 0x00300002: {
+            if (!seenSessionInit || standard != 2 || bytes != 360) return false;
+            const uint32_t cols = packet[2], rows = packet[3], ngroups = packet[22];
+            if (!cols || cols > 2 || !rows || rows > 16 || !ngroups || ngroups > 32 ||
+                (packet[87] != 1 && packet[87] != 2) || packet[88] >= cols * rows || packet[89] > 3) return false;
+            break;
+        }
+        case 0x00300003:
+            if (!seenSessionInit || standard != 2 || !validate_av1_bs_instructions(packet, bytes)) return false;
+            break;
+        case 0x00300004: {
+            if (!seenSessionInit || standard != 2 || bytes != 48 || seenCodecParams) return false;
+            for (uint32_t i = 0; i < 7; ++i) {
+                if (packet[2 + i] != UINT32_MAX) {
+                    if (packet[2 + i] >= kMaxRecon) return false;
+                    requiredRefMask |= 1ull << packet[2 + i];
+                }
+            }
+            if ((packet[9] != UINT32_MAX && packet[9] >= 7) || (packet[10] != UINT32_MAX && packet[10] >= 7))
+                return false;
+            seenCodecParams = true;
+            break;
+        }
+        case 0x01000003:
+            if (bytes != 8 || hasEncodeOp) return false;
+            hasEncodeOp = true;
             break;
         case 0x01000001:
         case 0x01000002:
@@ -242,9 +536,161 @@ static bool validate_encode_control(const uint32_t *words, size_t count, const I
             if (bytes != 8) return false;
             break;
         default:
+            VCN_STAGE_LOG("encode: unknown opcode %#x bytes %u", op, bytes);
             return false;
         }
         offset += bytes / sizeof(uint32_t);
+    }
+
+    if (!hasEncodeOp) {
+        if (feedbackAllowed || seenEncParams || seenCodecParams || ctxPacket || seenBitstream ||
+            seenFeedback || seenStats || seenQpMap || seenCdfDefault || seenInputFmt || seenOutputFmt)
+            return false;
+        return true;
+    }
+
+    if (!seenSessionInit || !seenEncParams || !seenCodecParams || !ctxPacket || !seenBitstream ||
+        !seenFeedback || !seenInputFmt || !seenOutputFmt || (standard == 2 && !seenCdfDefault) ||
+        feedbackAllowed != 1 || !mappings.read || !mappings.write) {
+        VCN_STAGE_LOG("encode: missing frame pkt si=%d ep=%d cp=%d ctx=%d bs=%d fb=%d if=%d of=%d cdf=%d fba=%u",
+                      (int)seenSessionInit, (int)seenEncParams, (int)seenCodecParams, ctxPacket != nullptr,
+                      (int)seenBitstream, (int)seenFeedback, (int)seenInputFmt, (int)seenOutputFmt,
+                      (int)seenCdfDefault, feedbackAllowed);
+        return false;
+    }
+
+    const uint32_t picW = codedW - padW;
+    const uint32_t picH = codedH - padH;
+
+    // Bitstream, feedback, optional stats, optional AV1 CDF, optional QP map
+    if (!bsVa || (bsVa & 3u) || allowedMaxBs > bsSize || !mappings.write(mappings.context, bsVa, bsSize)) {
+        VCN_STAGE_LOG("encode: bitstream va %#llx size %u max %u rejected", (unsigned long long)bsVa, bsSize, allowedMaxBs);
+        return false;
+    }
+    if (!fbVa || (fbVa & 3u) || !mappings.write(mappings.context, fbVa, kFeedbackDataBytes)) {
+        VCN_STAGE_LOG("encode: feedback va %#llx rejected", (unsigned long long)fbVa);
+        return false;
+    }
+    if (seenStats && (!statsVa || (statsVa & 3u) || !mappings.write(mappings.context, statsVa, kStatsBytes))) {
+        VCN_STAGE_LOG("encode: stats va %#llx rejected", (unsigned long long)statsVa);
+        return false;
+    }
+    if (seenCdfDefault && (!cdfDefaultVa || (cdfDefaultVa & 255u) ||
+                           !mappings.read(mappings.context, cdfDefaultVa, kAv1CdfDefaultBytes))) {
+        VCN_STAGE_LOG("encode: av1 cdf va %#llx rejected", (unsigned long long)cdfDefaultVa);
+        return false;
+    }
+    if (qpMapVa) {
+        const uint32_t unit = (standard == 1) ? 16u : 64u;
+        const uint32_t mw = (((codedW + unit - 1u) / unit) + 1u) & ~1u;
+        const uint32_t mh = (codedH + unit - 1u) / unit;
+        const uint64_t qpBytes = uint64_t{mw} * mh * sizeof(int16_t);
+        if ((qpMapVa & 3u) || !qpBytes || qpBytes > UINT32_MAX ||
+            !mappings.read(mappings.context, qpMapVa, static_cast<uint32_t>(qpBytes))) {
+            VCN_STAGE_LOG("encode: qpmap va %#llx bytes %llu rejected", (unsigned long long)qpMapVa,
+                          (unsigned long long)qpBytes);
+            return false;
+        }
+    }
+
+    // Input picture planes
+    const uint32_t inSampleBytes = inputBitDepth ? 2u : 1u;
+    const uint32_t inLumaElem = inputIsRgb ? 4u : inSampleBytes;
+    if (!inLumaVa || (inLumaVa & 3u) || inLumaPitch < picW || inLumaPitch > 65536) return false;
+    const uint64_t inLumaBytes = uint64_t{inLumaPitch} * picH * inLumaElem;
+    if (inLumaBytes > UINT32_MAX || !mappings.read(mappings.context, inLumaVa, static_cast<uint32_t>(inLumaBytes))) {
+        VCN_STAGE_LOG("encode: input luma va %#llx pitch %u h %u bytes %llu rejected",
+                      (unsigned long long)inLumaVa, inLumaPitch, picH, (unsigned long long)inLumaBytes);
+        return false;
+    }
+    if (inputIsRgb) {
+        if (inChromaVa || inChromaPitch) return false;
+    } else {
+        if (!inChromaVa || (inChromaVa & 3u) || inChromaPitch < (picW + 1u) / 2u || inChromaPitch > 32768)
+            return false;
+        const uint64_t inChromaBytes = uint64_t{inChromaPitch} * 2u * ((picH + 1u) / 2u) * inSampleBytes;
+        if (inChromaBytes > UINT32_MAX ||
+            !mappings.read(mappings.context, inChromaVa, static_cast<uint32_t>(inChromaBytes))) {
+            VCN_STAGE_LOG("encode: input chroma va %#llx pitch %u h %u bytes %llu rejected",
+                          (unsigned long long)inChromaVa, inChromaPitch, picH, (unsigned long long)inChromaBytes);
+            return false;
+        }
+    }
+
+    // VCN 5 encode context buffer (DPB reconstructed slots + optional AV1 SDB context)
+    const uint64_t ctxVa = (uint64_t{ctxPacket[2]} << 32) | ctxPacket[3];
+    const uint32_t numRecon = ctxPacket[4];
+    if (!numRecon || numRecon > kMaxRecon) return false;
+    if (standard == 2) {
+        if (!ctxVa || (ctxVa & 255u) || !mappings.readWrite(mappings.context, ctxVa, kAv1SdbBytes)) {
+            VCN_STAGE_LOG("encode: av1 ctx va %#llx rejected", (unsigned long long)ctxVa);
+            return false;
+        }
+    } else if (ctxVa) {
+        return false;
+    }
+    // Pre-encode slots (34 * 15 dwords) and trailing 6 reserved dwords must be zero
+    for (size_t w = 5 + kMaxRecon * 15; w < 1031; ++w)
+        if (ctxPacket[w]) return false;
+
+    const uint32_t dpbSampleBytes = outputBitDepth ? 2u : 1u;
+    const uint32_t dpbAlignedW = (picW + 63u) & ~63u;
+    const uint32_t dpbAlignedH = (picH + 63u) & ~63u;
+    const uint32_t minDpbPitch = (dpbAlignedW + 255u) & ~255u;
+    const uint32_t minDpbH = dpbAlignedH < 256u ? 256u : dpbAlignedH;
+    uint32_t minMetaRaw = kMetaBaseBytes;
+    if (standard == 1) {
+        const uint32_t collocBytes = ((((dpbAlignedW / 16u) + 63u) & ~63u) / 2u) * (dpbAlignedH / 16u);
+        minMetaRaw += collocBytes;
+    } else if (standard == 2) {
+        minMetaRaw += kAv1CdfCtxBytes + kAv1CdefCtxBytes;
+    }
+    const uint32_t minMetaBytes = (minMetaRaw + 255u) & ~255u;
+
+    uint64_t boundReconMask = 0;
+    for (uint32_t i = 0; i < kMaxRecon; ++i) {
+        const uint32_t *s = ctxPacket + 5 + i * 15;
+        bool allZero = true;
+        for (size_t k = 0; k < 15; ++k)
+            if (s[k]) { allZero = false; break; }
+        if (allZero) continue;
+        if (i >= numRecon) return false;
+        if (s[6] || s[7] || s[8] || s[9] != 1u ||
+            s[12] != kMetaBaseBytes || s[13] != kMetaBaseBytes + kAv1CdfCtxBytes || s[14] != 0)
+            return false;
+        const uint64_t lumaVa = (uint64_t{s[0]} << 32) | s[1];
+        const uint32_t lumaPitch = s[2];
+        const uint64_t chromaVa = (uint64_t{s[3]} << 32) | s[4];
+        const uint32_t chromaPitch = s[5];
+        const uint64_t fcbVa = (uint64_t{s[10]} << 32) | s[11];
+        if (!lumaVa || (lumaVa & 255u) || !chromaVa || (chromaVa & 255u) || !fcbVa || (fcbVa & 255u) ||
+            lumaPitch < minDpbPitch || (lumaPitch & 255u) || lumaPitch > 65536 || chromaPitch != lumaPitch / 2u ||
+            chromaVa <= lumaVa || fcbVa <= chromaVa)
+            return false;
+        const uint64_t baseLuma = ((uint64_t{lumaPitch} * minDpbH) + 255ull) & ~255ull;
+        const uint64_t baseChroma = ((baseLuma / 2ull) + 255ull) & ~255ull;
+        const uint64_t minLumaBytes = baseLuma * dpbSampleBytes;
+        const uint64_t minChromaBytes = baseChroma * dpbSampleBytes;
+        const uint64_t actualLuma = chromaVa - lumaVa;
+        const uint64_t actualChroma = fcbVa - chromaVa;
+        if (actualLuma < minLumaBytes || actualLuma > (256ull << 20) ||
+            actualChroma < minChromaBytes || actualChroma > (256ull << 20) ||
+            !mappings.readWrite(mappings.context, lumaVa, static_cast<uint32_t>(actualLuma)) ||
+            !mappings.readWrite(mappings.context, chromaVa, static_cast<uint32_t>(actualChroma)) ||
+            !mappings.readWrite(mappings.context, fcbVa, minMetaBytes)) {
+            VCN_STAGE_LOG("encode: dpb slot %u va %#llx/%#llx/%#llx bytes %llu/%llu/%u rejected",
+                          i, (unsigned long long)lumaVa, (unsigned long long)chromaVa, (unsigned long long)fcbVa,
+                          (unsigned long long)actualLuma, (unsigned long long)actualChroma, minMetaBytes);
+            return false;
+        }
+        boundReconMask |= 1ull << i;
+    }
+
+    const uint64_t neededSlots = requiredRefMask | (1ull << reconIdx);
+    if ((neededSlots & ~boundReconMask) != 0) {
+        VCN_STAGE_LOG("encode: unbound dpb slots need %#llx bound %#llx",
+                      (unsigned long long)neededSlots, (unsigned long long)boundReconMask);
+        return false;
     }
     return true;
 }
@@ -642,7 +1088,7 @@ size_t stage_video_ibs(const IbRange *ranges, size_t rangeCount, uint32_t *words
                     return 0;
                 }
             } else if (frame[2] == 2) {
-                if (!validate_encode_control(frame, frameWords, mappings, staged.codecs)) {
+                if (!validate_encode_ib(frame, frameWords, mappings, staged.codecs)) {
                     VCN_STAGE_LOG("encode frame words %zu rejected", frameWords);
                     return 0;
                 }

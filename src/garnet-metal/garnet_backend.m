@@ -1389,6 +1389,8 @@ GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     if (RDNA4R.storageBuffer16BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_16BIT;
     if (RDNA4R.storageBuffer8BitAccess) f |= RDNA4X_V4_FEAT_STORAGE_8BIT;
     if (RDNA4R.atomicInt64) f |= RDNA4X_V4_FEAT_INT64_ATOMICS;
+    if (RDNA4R.barycentric) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC;
+    if (RDNA4R.shaderResourceResidency) f |= RDNA4X_V4_FEAT_SHADER_RESOURCE_RESIDENCY;
     if (RDNA4MatrixCaps.count) {
         f |= RDNA4X_V4_FEAT_VULKAN_MEMORY_MODEL;
         if (RDNA4R.tensorMatrixWave32) f |= RDNA4X_V4_FEAT_COOPERATIVE_MATRIX;
@@ -2394,6 +2396,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             ef.sparseResidency8Samples = pf.sparseResidency8Samples;
             ef.sparseResidency16Samples = pf.sparseResidency16Samples;
             ef.sparseResidencyAliased = pf.sparseResidencyAliased;
+            ef.shaderResourceResidency = pf.shaderResourceResidency;
         }
         RDNA4LOG("radv: fragment shader pixel interlock %s", RDNA4R.fragInterlock ? "enabled" : "unavailable");
         RDNA4LOG("radv: null descriptors %s", RDNA4R.nullDescriptors ? "enabled" : "unavailable (typed dummy images)");
@@ -2714,6 +2717,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         RDNA4R.storageImageWriteWithoutFormat = ef.shaderStorageImageWriteWithoutFormat != VK_FALSE;
         RDNA4R.fragmentStoresAndAtomics = ef.fragmentStoresAndAtomics != VK_FALSE;
         RDNA4R.vertexStoresAndAtomics = ef.vertexPipelineStoresAndAtomics != VK_FALSE;
+        RDNA4R.shaderResourceResidency = ef.shaderResourceResidency != VK_FALSE;
         RDNA4R.fsrSearchWave = fsr3Compute ? fsrSearchWave : 0;
         if (fsr3Compute) RDNA4LOG("radv: FSR 3.1 optical flow search subgroup size %u", fsrSearchWave);
         if (requested14)
@@ -2999,6 +3003,7 @@ static struct {
     _Atomic int zeroBufReady;
     _Atomic uintptr_t heapSetAtomic;
     _Atomic uintptr_t heapDslAtomic;
+    _Atomic uint32_t retirePending;
 } RDNA4V4 = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static void rdna4_v4_reset_sampler_slot_locked(uint32_t idx) {
@@ -3028,54 +3033,121 @@ static void rdna4_v4_reset_sampler_slot_locked(uint32_t idx) {
     vkUpdateDescriptorSets(RDNA4R.dev, 3u, writes, 0u, NULL);
 }
 
-static void rdna4_v4_destroy_reaped_samplers(const VkSampler *samps, const BOOL *budgeted, uint32_t count) {
+typedef struct { uint32_t kind; uint64_t handle; } rdna4_v4_reaped_t;
+
+static inline void rdna4_v4_sync_retire_pending_locked(void) {
+    const size_t n = rdna4x_v4_retire_pending(&RDNA4V4.retire);
+    atomic_store_explicit(&RDNA4V4.retirePending, n > UINT32_MAX ? UINT32_MAX : (uint32_t)n, memory_order_release);
+}
+
+static void rdna4_v4_destroy_reaped(const rdna4_v4_reaped_t *items, uint32_t count) {
     if (!RDNA4R.ok) return;
     for (uint32_t i = 0u; i < count; i++) {
-        if (!samps[i]) continue;
-        if (budgeted[i]) rdna4_destroy_sampler(samps[i], NULL);
-        else vkDestroySampler(RDNA4R.dev, samps[i], NULL);
+        if (!items[i].handle) continue;
+        switch (items[i].kind) {
+            case RDNA4X_V4_RETIRE_SMP_SLOT:
+                rdna4_destroy_sampler((VkSampler)(uintptr_t)items[i].handle, NULL);
+                break;
+            case RDNA4X_V4_RETIRE_CSMP_SLOT:
+                vkDestroySampler(RDNA4R.dev, (VkSampler)(uintptr_t)items[i].handle, NULL);
+                break;
+            case RDNA4X_V4_RETIRE_IMAGE_VIEW:
+                vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)items[i].handle, NULL);
+                break;
+            case RDNA4X_V4_RETIRE_BUFFER_VIEW:
+                vkDestroyBufferView(RDNA4R.dev, (VkBufferView)(uintptr_t)items[i].handle, NULL);
+                break;
+            case RDNA4X_V4_RETIRE_IMAGE:
+                vkDestroyImage(RDNA4R.dev, (VkImage)(uintptr_t)items[i].handle, NULL);
+                break;
+            case RDNA4X_V4_RETIRE_MEMORY:
+                vkFreeMemory(RDNA4R.dev, (VkDeviceMemory)(uintptr_t)items[i].handle, NULL);
+                break;
+            default:
+                break;
+        }
     }
 }
 
-static void rdna4_v4_reap_locked(uint64_t completed, VkSampler *outSamps, BOOL *outBudgeted,
-                                 uint32_t maxSamps, uint32_t *ioCount) {
+static void rdna4_v4_reap_locked(uint64_t completed, rdna4_v4_reaped_t *outItems,
+                                 uint32_t maxItems, uint32_t *ioCount) {
     rdna4x_v4_retire_entry_t e;
-    while (*ioCount + 4u <= maxSamps && rdna4x_v4_retire_pop(&RDNA4V4.retire, completed, &e)) {
+    while (*ioCount + 4u <= maxItems && rdna4x_v4_retire_pop(&RDNA4V4.retire, completed, &e)) {
         if (e.kind == RDNA4X_V4_RETIRE_TEX_SLOT) {
             if (RDNA4V4.heapReady) rdna4x_v4_slot_alloc_give(&RDNA4V4.texAlloc, e.index);
         } else if (e.kind == RDNA4X_V4_RETIRE_LEVEL_RUN) {
             if (RDNA4V4.heapReady) rdna4x_v4_slot_alloc_give(&RDNA4V4.levelRunAlloc, e.index);
-        } else if (e.kind == RDNA4X_V4_RETIRE_SMP_SLOT || e.kind == RDNA4X_V4_RETIRE_CSMP_SLOT) {
-            if (RDNA4V4.heapReady && e.index) {
+        } else {
+            if ((e.kind == RDNA4X_V4_RETIRE_SMP_SLOT || e.kind == RDNA4X_V4_RETIRE_CSMP_SLOT) &&
+                RDNA4V4.heapReady && e.index) {
                 rdna4_v4_reset_sampler_slot_locked(e.index);
                 rdna4x_v4_slot_alloc_give(&RDNA4V4.smpAlloc, e.index);
             }
-            const BOOL bud = (e.kind == RDNA4X_V4_RETIRE_SMP_SLOT);
             for (uint32_t k = 0u; k < 4u; k++) {
                 if (e.handles[k]) {
-                    outSamps[*ioCount] = (VkSampler)(uintptr_t)e.handles[k];
-                    outBudgeted[*ioCount] = bud;
+                    outItems[*ioCount] = (rdna4_v4_reaped_t){ e.kind, e.handles[k] };
                     (*ioCount)++;
                 }
             }
         }
     }
+    rdna4_v4_sync_retire_pending_locked();
 }
 
 GARNET_INTERNAL void rdna4_v4_reap_retired(void) {
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
     for (;;) {
-        VkSampler samps[64];
-        BOOL budgeted[64];
+        rdna4_v4_reaped_t items[64];
         uint32_t n = 0u;
         pthread_mutex_lock(&RDNA4V4.mu);
-        rdna4_v4_reap_locked(comp, samps, budgeted, 64u, &n);
+        rdna4_v4_reap_locked(comp, items, 64u, &n);
         const BOOL more = (n > 0u) && (rdna4x_v4_retire_pending(&RDNA4V4.retire) > 0u);
         pthread_mutex_unlock(&RDNA4V4.mu);
-        rdna4_v4_destroy_reaped_samplers(samps, budgeted, n);
+        rdna4_v4_destroy_reaped(items, n);
         if (!more) break;
     }
+}
+
+GARNET_INTERNAL void rdna4_v4_reap_retired_if_pending(void) {
+    if (atomic_load_explicit(&RDNA4V4.retirePending, memory_order_acquire) == 0u) return;
+    rdna4_v4_reap_retired();
+}
+
+GARNET_INTERNAL void rdna4_v4_defer_vk_handle(uint64_t stamp, uint32_t kind, uint64_t handle) {
+    if (!handle) return;
+    if (!stamp) {
+        const rdna4_v4_reaped_t one = { kind, handle };
+        rdna4_v4_destroy_reaped(&one, 1u);
+        return;
+    }
+    pthread_mutex_lock(&RDNA4V4.mu);
+    BOOL merged = NO;
+    if (RDNA4V4.retire.count > RDNA4V4.retire.head) {
+        rdna4x_v4_retire_entry_t *tail = &RDNA4V4.retire.items[RDNA4V4.retire.count - 1u];
+        if (tail->stamp == stamp && tail->kind == kind) {
+            for (uint32_t k = 0u; k < 4u; k++) {
+                if (tail->handles[k] == 0ull) {
+                    tail->handles[k] = handle;
+                    merged = YES;
+                    break;
+                }
+            }
+        }
+    }
+    if (!merged) {
+        rdna4x_v4_retire_entry_t e = {
+            .stamp = stamp,
+            .kind = kind,
+            .index = 0u,
+            .handles = { handle, 0ull, 0ull, 0ull },
+        };
+        if (!rdna4x_v4_retire_push(&RDNA4V4.retire, e)) {
+            RDNA4LOG_WARN("ABI v4 retirement ring OOM; deferring handle kind %u leak-safely", kind);
+        }
+    }
+    rdna4_v4_sync_retire_pending_locked();
+    pthread_mutex_unlock(&RDNA4V4.mu);
 }
 
 GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
@@ -3084,7 +3156,7 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_v4_zero_buffer(id dev, NSError **err) {
     if (!rdna4_radv_open(err)) return nil;
     pthread_mutex_lock(&RDNA4V4.mu);
     if (!RDNA4V4.zeroBuf && dev) {
-        RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:dev length:4096u options:MTLResourceStorageModeShared error:err];
+        RDNA4Buffer *b = [[RDNA4Buffer alloc] initWithDevice:dev length:4096u options:(MTLResourceStorageModeShared | RDNA4_OPT_NOACCT) error:err];
         if (b) {
             if ([b contents]) memset([b contents], 0, 4096u);
             const uint64_t addr = [b gpuAddress];
@@ -3283,8 +3355,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t) {
     VkImageView stv = (!isTexel && [t rdna4IsWritableUsage]) ? [t rdna4StorageView] : VK_NULL_HANDLE;
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
     cached = [t rdna4V4ResId];
@@ -3292,11 +3363,11 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t) {
         pthread_mutex_unlock(&RDNA4V4.mu);
         return cached;
     }
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 64u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 64u, &nreaped);
     uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.texAlloc);
     if (idx == 0u) {
         pthread_mutex_unlock(&RDNA4V4.mu);
-        rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+        rdna4_v4_destroy_reaped(reaped, nreaped);
         RDNA4LOG_WARN("ABI v4 Set-1 Bindless texture heap exhausted");
         return 0ull;
     }
@@ -3360,7 +3431,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t) {
     [t rdna4SetV4HeapIdx:idx resId:resId];
     [RDNA4V4.texByIdx setObject:t forKey:@(idx)];
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
     return resId;
 }
 
@@ -3378,8 +3449,7 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *t) {
     for (uint32_t lv = 0u; lv < nlv; lv++) mviews[lv] = [t rdna4StorageViewForMip:lv];
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
     cached = [t rdna4V4LevelBase];
@@ -3387,11 +3457,11 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *t) {
         pthread_mutex_unlock(&RDNA4V4.mu);
         return cached;
     }
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 64u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 64u, &nreaped);
     const uint32_t runId = rdna4x_v4_slot_alloc_take(&RDNA4V4.levelRunAlloc);
     if (runId == 0u) {
         pthread_mutex_unlock(&RDNA4V4.mu);
-        rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+        rdna4_v4_destroy_reaped(reaped, nreaped);
         RDNA4LOG_WARN("ABI v4 Set-1 Bindless multi-mip storage level-run pool exhausted");
         return 0u;
     }
@@ -3416,17 +3486,17 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *t) {
     if (nw) vkUpdateDescriptorSets(RDNA4R.dev, nw, writes, 0u, NULL);
     [t rdna4SetV4LevelBase:base runId:runId];
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
     return base;
 }
 
-GARNET_INTERNAL void rdna4_v4_texture_release(RDNA4Texture *t) {
-    if (!t) return;
+GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *t) {
+    if (!t) return 0ull;
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
+    uint64_t deferStamp = 0ull;
     pthread_mutex_lock(&RDNA4V4.mu);
     const uint32_t idx = [t rdna4V4HeapIdx];
     const uint32_t runId = [t rdna4V4LevelRunId];
@@ -3435,8 +3505,9 @@ GARNET_INTERNAL void rdna4_v4_texture_release(RDNA4Texture *t) {
         [t rdna4SetV4LevelBase:0u runId:0u];
         if (idx) [RDNA4V4.texByIdx removeObjectForKey:@(idx)];
         if (RDNA4V4.heapReady) {
-            rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 64u, &nreaped);
+            rdna4_v4_reap_locked(comp, reaped, 64u, &nreaped);
             const BOOL readyNow = (sub <= comp && rdna4x_v4_retire_pending(&RDNA4V4.retire) == 0u);
+            if (!readyNow && sub > comp) deferStamp = sub;
             if (idx) {
                 if (readyNow) rdna4x_v4_slot_alloc_give(&RDNA4V4.texAlloc, idx);
                 else (void)rdna4x_v4_retire_push(&RDNA4V4.retire, (rdna4x_v4_retire_entry_t){ sub, RDNA4X_V4_RETIRE_TEX_SLOT, idx, {0} });
@@ -3445,10 +3516,12 @@ GARNET_INTERNAL void rdna4_v4_texture_release(RDNA4Texture *t) {
                 if (readyNow) rdna4x_v4_slot_alloc_give(&RDNA4V4.levelRunAlloc, runId);
                 else (void)rdna4x_v4_retire_push(&RDNA4V4.retire, (rdna4x_v4_retire_entry_t){ sub, RDNA4X_V4_RETIRE_LEVEL_RUN, runId, {0} });
             }
+            rdna4_v4_sync_retire_pending_locked();
         }
     }
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
+    return deferStamp;
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st) {
@@ -3483,8 +3556,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorag
     }
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
     cached = atomic_load_explicit(&st->v4ResId, memory_order_acquire);
@@ -3492,11 +3564,11 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorag
         pthread_mutex_unlock(&RDNA4V4.mu);
         return cached;
     }
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 64u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 64u, &nreaped);
     uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.smpAlloc);
     if (idx == 0u) {
         pthread_mutex_unlock(&RDNA4V4.mu);
-        rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+        rdna4_v4_destroy_reaped(reaped, nreaped);
         RDNA4LOG_WARN("ABI v4 Set-1 Bindless sampler heap exhausted");
         return 0ull;
     }
@@ -3528,7 +3600,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorag
     atomic_store_explicit(&st->v4ResId, out, memory_order_release);
     [RDNA4V4.smpByIdx setObject:st forKey:@(idx)];
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
     return out;
 }
 
@@ -3541,8 +3613,7 @@ GARNET_INTERNAL void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st) {
     st->comparison = VK_NULL_HANDLE;
     st->normalizedNormal = VK_NULL_HANDLE;
     st->integer = VK_NULL_HANDLE;
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
     const uint32_t idx = st->v4HeapIdx;
@@ -3552,7 +3623,7 @@ GARNET_INTERNAL void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st) {
         [RDNA4V4.smpByIdx removeObjectForKey:@(idx)];
         [RDNA4V4.smpStateByIdx removeObjectForKey:@(idx)];
     }
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 60u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 60u, &nreaped);
     const BOOL readyNow = !idx || !RDNA4V4.heapReady ||
         (sub <= comp && rdna4x_v4_retire_pending(&RDNA4V4.retire) == 0u);
     if (readyNow) {
@@ -3562,9 +3633,7 @@ GARNET_INTERNAL void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st) {
         }
         for (uint32_t k = 0u; k < 4u; k++) {
             if (owned[k]) {
-                reapedSamps[nreaped] = owned[k];
-                reapedBudget[nreaped] = YES;
-                nreaped++;
+                reaped[nreaped++] = (rdna4_v4_reaped_t){ RDNA4X_V4_RETIRE_SMP_SLOT, (uint64_t)(uintptr_t)owned[k] };
             }
         }
     } else {
@@ -3579,9 +3648,10 @@ GARNET_INTERNAL void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st) {
             /* OOM on retirement ring: keep slot leaked rather than causing GPU UAF. */
             RDNA4LOG_WARN("ABI v4 Set-1 sampler retirement ring OOM; deferring slot %u leak-safely", idx);
         }
+        rdna4_v4_sync_retire_pending_locked();
     }
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
 }
 
 GARNET_INTERNAL void rdna4_v4_register_sampler_state(RDNA4SamplerState *s, uint64_t resId) {
@@ -3638,15 +3708,14 @@ GARNET_INTERNAL BOOL rdna4_v4_register_constexpr_sampler(
     }
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 64u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 64u, &nreaped);
     uint32_t idx = rdna4x_v4_slot_alloc_take(&RDNA4V4.smpAlloc);
     if (idx == 0u) {
         pthread_mutex_unlock(&RDNA4V4.mu);
-        rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+        rdna4_v4_destroy_reaped(reaped, nreaped);
         vkDestroySampler(RDNA4R.dev, s, NULL);
         if (err) *err = rdna4_err(72, @"ABI v4 Set-1 Bindless sampler heap exhausted for constexpr sampler");
         return NO;
@@ -3666,7 +3735,7 @@ GARNET_INTERNAL BOOL rdna4_v4_register_constexpr_sampler(
     };
     vkUpdateDescriptorSets(RDNA4R.dev, 1u, &w, 0u, NULL);
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
     *outSamp = s;
     *outIdx = idx;
     return YES;
@@ -3676,11 +3745,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     if (!idx && !samp) return;
     uint64_t sub = 0, comp = 0;
     rdna4_fence_snapshot(&sub, &comp);
-    VkSampler reapedSamps[64];
-    BOOL reapedBudget[64];
+    rdna4_v4_reaped_t reaped[64];
     uint32_t nreaped = 0u;
     pthread_mutex_lock(&RDNA4V4.mu);
-    rdna4_v4_reap_locked(comp, reapedSamps, reapedBudget, 60u, &nreaped);
+    rdna4_v4_reap_locked(comp, reaped, 60u, &nreaped);
     const BOOL readyNow = !idx || !RDNA4V4.heapReady ||
         (sub <= comp && rdna4x_v4_retire_pending(&RDNA4V4.retire) == 0u);
     if (readyNow) {
@@ -3689,9 +3757,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
             rdna4x_v4_slot_alloc_give(&RDNA4V4.smpAlloc, idx);
         }
         if (samp) {
-            reapedSamps[nreaped] = samp;
-            reapedBudget[nreaped] = NO;
-            nreaped++;
+            reaped[nreaped++] = (rdna4_v4_reaped_t){ RDNA4X_V4_RETIRE_CSMP_SLOT, (uint64_t)(uintptr_t)samp };
         }
     } else {
         rdna4x_v4_retire_entry_t e = {
@@ -3701,9 +3767,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
             .handles = { (uint64_t)(uintptr_t)samp, 0, 0, 0 },
         };
         (void)rdna4x_v4_retire_push(&RDNA4V4.retire, e);
+        rdna4_v4_sync_retire_pending_locked();
     }
     pthread_mutex_unlock(&RDNA4V4.mu);
-    rdna4_v4_destroy_reaped_samplers(reapedSamps, reapedBudget, nreaped);
+    rdna4_v4_destroy_reaped(reaped, nreaped);
 }
 
 #endif // !defined(GARNET_ARGUMENT_LIMIT_SNAPSHOT_ONLY)

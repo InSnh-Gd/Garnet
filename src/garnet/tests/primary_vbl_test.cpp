@@ -139,6 +139,7 @@ static bool scanActive() { return gMockScanActive; }
 static void scanEscape(const char *) {
 	trace_push(gDisplayLeaseHeld ? "scanEscape" : "scanEscape_NO_LEASE");
 }
+static void scanEscapeModeChange(const char *why) { scanEscape(why); }
 }
 static void rdna4disp_on_mode_change() {
 	++gModeChangeCalls;

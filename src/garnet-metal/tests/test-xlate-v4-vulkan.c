@@ -771,7 +771,7 @@ static void run_render_case(
     VK_CHECK(v->createSm(v->dev, &vsmci, NULL, &vsm));
     VK_CHECK(v->createSm(v->dev, &fsmci, NULL, &fsm));
 
-    rdna4x_v4_spec_ctx_t sctx = { { 1u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { 1u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u, 0u, 0u };
     VkSpecializationMapEntry vMe[RDNA4X_V4_MAX_SPEC], fMe[RDNA4X_V4_MAX_SPEC];
     uint32_t vVal[RDNA4X_V4_MAX_SPEC], fVal[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo vSi = {0}, fSi = {0};
@@ -1003,7 +1003,7 @@ static void run_bindless_sample_case(
     VkShaderModule sm = VK_NULL_HANDLE;
     VK_CHECK(v->createSm(v->dev, &smci, NULL, &sm));
 
-    rdna4x_v4_spec_ctx_t sctx = { { 4u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { 4u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u, 0u, 0u };
     VkSpecializationMapEntry me[RDNA4X_V4_MAX_SPEC];
     uint32_t vals[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo specInfo;
@@ -1244,7 +1244,7 @@ static void run_vertex_descriptor_render_case(
     VK_CHECK(v->createSm(v->dev, &vsmci, NULL, &vsm));
     VK_CHECK(v->createSm(v->dev, &fsmci, NULL, &fsm));
 
-    rdna4x_v4_spec_ctx_t sctx = { { 1u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { 1u, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u, 0u, 0u };
     VkSpecializationMapEntry vMe[RDNA4X_V4_MAX_SPEC], fMe[RDNA4X_V4_MAX_SPEC];
     uint32_t vVal[RDNA4X_V4_MAX_SPEC], fVal[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo vSi = {0}, fSi = {0};
@@ -1480,7 +1480,7 @@ static void run_simd_wave32_case(
     VkShaderModule sm = VK_NULL_HANDLE;
     VK_CHECK(v->createSm(v->dev, &smci, NULL, &sm));
 
-    rdna4x_v4_spec_ctx_t sctx = { { localX, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { localX, 1u, 1u }, 0u, 0, NULL, 0u, 1u, 1u, 0u, 0u };
     VkSpecializationMapEntry me[RDNA4X_V4_MAX_SPEC];
     uint32_t vals[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo si;

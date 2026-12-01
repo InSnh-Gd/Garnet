@@ -51,6 +51,7 @@ static pthread_mutex_t rdna4_gl_mu = PTHREAD_MUTEX_INITIALIZER;
 static rdna4gl_table rdna4_gl_surfaces;
 
 static void rdna4gl_drain_queues(void) {
+    rdna4_schedule_drain_all();
     if (!RDNA4R.ok || !RDNA4R.dev || !rdna4_vkQueueWaitIdle) return;
     if (RDNA4R.q) {
         rdna4_qlock();

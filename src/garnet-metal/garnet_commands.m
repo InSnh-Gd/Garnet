@@ -312,6 +312,14 @@ static void rdna4_schedule_unregister(RDNA4CommandQueue *queue) {
     pthread_mutex_unlock(&rdna4_schedule_mu);
 }
 
+GARNET_INTERNAL void rdna4_schedule_drain_all(void) {
+    NSArray *queues = nil;
+    pthread_mutex_lock(&rdna4_schedule_mu);
+    queues = rdna4_schedule_queues ? rdna4_schedule_queues.allObjects : @[];
+    pthread_mutex_unlock(&rdna4_schedule_mu);
+    for (RDNA4CommandQueue *q in queues) [q rdna4DrainPending];
+}
+
 GARNET_INTERNAL void rdna4_schedule_kick(void) {
     dispatch_queue_t queue = nil;
     BOOL launch = NO;
@@ -370,6 +378,7 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
     _orderSem = VK_NULL_HANDLE;
     _order = (garnet_async_qorder_t){ 0, 0 };
     atomic_init(&_orderLastWasCompute, 0);
+    atomic_init(&_gfxSticky, 0);
     const unsigned maxInFlight = rdna4_sb_access_exists(GARNET_SERIAL_QUEUE_FILE)
         ? GARNET_QP_SERIAL_MAX_INFLIGHT : GARNET_QP_DEFAULT_MAX_INFLIGHT;
     garnet_qp_init(&_qp, maxInFlight);
@@ -416,6 +425,20 @@ RDNA4_DNR(RDNA4CommandQueue)
     // Lock-free: called from rdna4NativeEligible -> rdna4PipelineEligible while caller already holds _qmu.
     return _orderSem != VK_NULL_HANDLE &&
            atomic_load_explicit(&_orderLastWasCompute, memory_order_acquire) != 0;
+}
+- (void)rdna4MarkQueueUsedGfx {
+    atomic_store_explicit(&_gfxSticky, 1, memory_order_release);
+}
+- (BOOL)rdna4QueuePrefersGfx {
+    return atomic_load_explicit(&_gfxSticky, memory_order_acquire) != 0;
+}
+- (void)rdna4DrainPending {
+    if (dispatch_get_specific(&rdna4_cq_key) == (__bridge void *)self) return;
+    RDNA4CommandBuffer *tail = nil;
+    pthread_mutex_lock(&_qmu);
+    tail = _pending.lastObject;
+    pthread_mutex_unlock(&_qmu);
+    if (tail) [tail waitUntilCompleted];
 }
 - (uint64_t)rdna4PendingCrossQueueWaitForCompute:(BOOL)isCompute {
     pthread_mutex_lock(&_qmu);

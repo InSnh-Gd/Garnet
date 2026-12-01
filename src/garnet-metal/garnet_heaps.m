@@ -209,49 +209,52 @@ static uint64_t rdna4_heap_completed_serial(void) {
         if (err) *err = rdna4_err(22, @"invalid heap backing request");
         return NO;
     }
-    @synchronized (self) {
-        // A completion callback cannot reach the heap, so reap finished retirement
-        // before deciding that capacity is exhausted.
-        [self rdna4CollectLocked];
-        // Optimal images always keep the old DEVICE_LOCAL route and use the
-        // texture CPU staging path. Only Shared/Managed heap buffers are mapped.
-        const BOOL hostMapped = buffer && _st < 2;
-        uint64_t granularity = RDNA4R.lim.bufferImageGranularity ? RDNA4R.lim.bufferImageGranularity : 1;
-        int allowOversized = 0;
-        for (int attempt = 0; attempt < 6; attempt++) {
-            rdna4hb_res res = {0};
-            int action = rdna4hb_alloc_ex(&_hb, mr.size, mr.alignment, granularity, mr.memoryTypeBits,
-                                          hostMapped, hostImport, dedicated, allowOversized, NULL, &res);
-            if (action == RDNA4HB_R_OK) {
-                rdna4hb_block *found = rdna4hb_find_block(&_hb, res.block);
-                if (!found) {
-                    rdna4hb_release(&_hb, res.lease, 0);
-                    rdna4hb_reap(&_hb, 0);
-                    [self rdna4CollectLocked];
-                    if (err) *err = rdna4_err(22, @"heap backing block disappeared");
-                    return NO;
+    for (int waitPass = 0; waitPass < 2; waitPass++) {
+        uint64_t waitStamp = 0;
+        @synchronized (self) {
+            // A completion callback cannot reach the heap, so reap finished retirement
+            // before deciding that capacity is exhausted.
+            [self rdna4CollectLocked];
+            // Optimal images always keep the old DEVICE_LOCAL route and use the
+            // texture CPU staging path. Only Shared/Managed heap buffers are mapped.
+            const BOOL hostMapped = buffer && _st < 2;
+            uint64_t granularity = RDNA4R.lim.bufferImageGranularity ? RDNA4R.lim.bufferImageGranularity : 1;
+            int allowOversized = 0;
+            for (int attempt = 0; attempt < 8; attempt++) {
+                rdna4hb_res res = {0};
+                int action = rdna4hb_alloc_ex(&_hb, mr.size, mr.alignment, granularity, mr.memoryTypeBits,
+                                              hostMapped, hostImport, dedicated, allowOversized, NULL, &res);
+                if (action == RDNA4HB_R_OK) {
+                    rdna4hb_block *found = rdna4hb_find_block(&_hb, res.block);
+                    if (!found) {
+                        rdna4hb_release(&_hb, res.lease, 0);
+                        rdna4hb_reap(&_hb, 0);
+                        [self rdna4CollectLocked];
+                        if (err) *err = rdna4_err(22, @"heap backing block disappeared");
+                        return NO;
+                    }
+                    if (found->host_mapped != hostMapped || (hostImport && !found->owned_host) ||
+                        (hostMapped && !hostImport && found->owned_host)) {
+                        rdna4hb_release(&_hb, res.lease, 0);
+                        rdna4hb_reap(&_hb, 0);
+                        [self rdna4CollectLocked];
+                        if (err) *err = rdna4_err(22, @"heap backing class mismatch");
+                        return NO;
+                    }
+                    *mem = (VkDeviceMemory)found->mem;
+                    *map = (uint8_t *)found->map;
+                    *offset = res.offset;
+                    *block = res.block;
+                    *lease = res.lease;
+                    *rangeSize = res.range_size;
+                    return YES;
                 }
-                if (found->host_mapped != hostMapped || (hostImport && !found->owned_host) ||
-                    (hostMapped && !hostImport && found->owned_host)) {
-                    rdna4hb_release(&_hb, res.lease, 0);
-                    rdna4hb_reap(&_hb, 0);
-                    [self rdna4CollectLocked];
-                    if (err) *err = rdna4_err(22, @"heap backing class mismatch");
-                    return NO;
-                }
-                *mem = (VkDeviceMemory)found->mem;
-                *map = (uint8_t *)found->map;
-                *offset = res.offset;
-                *block = res.block;
-                *lease = res.lease;
-                *rangeSize = res.range_size;
-                return YES;
-            }
-            if (action == RDNA4HB_R_RETRY) {
-                if (![self rdna4EvictRetiredBlocksLocked]) {
-                    // Retired blocks still belong to live ObjC resources (e.g. MPS/Espresso
-                    // calling -makeAliasable before executing the graph): first allow reusing
-                    // oversized empty retired blocks before growing physical backing.
+                if (action == RDNA4HB_R_RETRY || action == RDNA4HB_R_NO_SPACE) {
+                    if (action == RDNA4HB_R_RETRY && [self rdna4EvictRetiredBlocksLocked]) continue;
+                    // Retired or in-flight aliasable blocks may still be pinned by live ObjC
+                    // resources or active GPU serials: reuse oversized blocks first, grow up to
+                    // softCap for pipelined aliasing, and wait on the oldest pending GPU serial
+                    // once softCap is reached.
                     if (!allowOversized) {
                         allowOversized = 1;
                         continue;
@@ -266,130 +269,140 @@ static uint64_t rdna4_heap_completed_serial(void) {
                         uint64_t grown = _hb.backing + needBlk;
                         if (grown > _hb.size) { _hb.size = grown; grew = YES; }
                     }
-                    if (!grew) {
-                        if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu, soft cap %llu)",
-                                                       (unsigned long long)mr.size, (unsigned long long)_hb.backing,
-                                                       (unsigned long long)_hb.size, (unsigned long long)softCap]);
+                    if (grew) continue;
+                    if (waitPass == 0) {
+                        uint64_t oldest = rdna4hb_min_pending_stamp(&_hb);
+                        if (oldest > rdna4_heap_completed_serial()) {
+                            waitStamp = oldest;
+                            break;
+                        }
+                    }
+                    if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu, soft cap %llu)",
+                                                   (unsigned long long)mr.size, (unsigned long long)_hb.backing,
+                                                   (unsigned long long)_hb.size, (unsigned long long)softCap]);
+                    return NO;
+                }
+                if (action != RDNA4HB_R_NEED_BLOCK) {
+                    if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu)",
+                                                   (unsigned long long)mr.size, (unsigned long long)_hb.backing, (unsigned long long)_hb.size]);
+                    return NO;
+                }
+
+                uint64_t blockSize = res.block_size;
+                if (!blockSize || blockSize > _hb.size - _hb.backing) {
+                    [self rdna4CollectLocked];
+                    blockSize = res.block_size;
+                    if (!blockSize || blockSize > _hb.size - _hb.backing) {
+                        if (err) *err = rdna4_err(22, @"physical heap backing capacity exhausted");
                         return NO;
                     }
                 }
-                continue;
-            }
-            if (action != RDNA4HB_R_NEED_BLOCK) {
-                if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"no physical heap backing for %llu bytes (backing %llu of %llu)",
-                                               (unsigned long long)mr.size, (unsigned long long)_hb.backing, (unsigned long long)_hb.size]);
-                return NO;
-            }
 
-            uint64_t blockSize = res.block_size;
-            if (!blockSize || blockSize > _hb.size - _hb.backing) {
-                [self rdna4CollectLocked];
-                blockSize = res.block_size;
-                if (!blockSize || blockSize > _hb.size - _hb.backing) {
-                    if (err) *err = rdna4_err(22, @"physical heap backing capacity exhausted");
-                    return NO;
+                VkDeviceMemory newMemory = VK_NULL_HANDLE;
+                uint8_t *newMap = NULL;
+                void *ownedHost = NULL;
+                uint64_t allocationSize = blockSize;
+                uint32_t memoryType = 0;
+                VkMemoryHostPointerPropertiesEXT hostProps = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+                int altMemoryType = -1;
+                if (hostImport) {
+                    uint64_t hostSpan = 0;
+                    ownedHost = rdna4nc_owned_allocate(blockSize, RDNA4R.hostAlign, &hostSpan);
+                    if (!ownedHost || !hostSpan) {
+                        if (err) *err = rdna4_err(22, @"cannot reserve owned CPU memory for a heap backing block");
+                        return NO;
+                    }
+                    if (hostSpan > _hb.size - _hb.backing) {
+                        (void)munmap(ownedHost, (size_t)hostSpan);
+                        if (err) *err = rdna4_err(22, @"aligned heap import block exceeds its remaining capacity");
+                        return NO;
+                    }
+                    allocationSize = hostSpan;
+                    VkResult hr = rdna4_vkGetMHPP(RDNA4R.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ownedHost, &hostProps);
+                    int mt = hr == VK_SUCCESS && hostProps.memoryTypeBits
+                        ? rdna4_find_mem(hostProps.memoryTypeBits & mr.memoryTypeBits,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                        : -1;
+                    if (mt < 0) {
+                        (void)munmap(ownedHost, (size_t)hostSpan);
+                        if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"host import has no coherent heap memory type (vk %d, bits 0x%x / 0x%x)",
+                                                       hr, hostProps.memoryTypeBits, mr.memoryTypeBits]);
+                        return NO;
+                    }
+                    memoryType = (uint32_t)mt;
+                    newMap = ownedHost;
+                } else {
+                    int mt = rdna4_find_mem(mr.memoryTypeBits,
+                        hostMapped ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                   : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    if (hostMapped) {
+                        int vramHostMt = rdna4_find_mem(mr.memoryTypeBits,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                        if (mt < 0) mt = vramHostMt;
+                        else if (vramHostMt >= 0 && vramHostMt != mt) altMemoryType = vramHostMt;
+                    }
+                    if (mt < 0) {
+                        if (err) *err = rdna4_err(22, hostMapped ? @"no host-visible coherent memory type for the heap block"
+                                                                 : @"no device-local memory type for the heap block");
+                        return NO;
+                    }
+                    memoryType = (uint32_t)mt;
                 }
-            }
 
-            VkDeviceMemory newMemory = VK_NULL_HANDLE;
-            uint8_t *newMap = NULL;
-            void *ownedHost = NULL;
-            uint64_t allocationSize = blockSize;
-            uint32_t memoryType = 0;
-            VkMemoryHostPointerPropertiesEXT hostProps = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
-            int altMemoryType = -1;
-            if (hostImport) {
-                uint64_t hostSpan = 0;
-                ownedHost = rdna4nc_owned_allocate(blockSize, RDNA4R.hostAlign, &hostSpan);
-                if (!ownedHost || !hostSpan) {
-                    if (err) *err = rdna4_err(22, @"cannot reserve owned CPU memory for a heap backing block");
-                    return NO;
+                VkMemoryDedicatedAllocateInfo dedicatedInfo = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                    .buffer = buffer, .image = image };
+                VkImportMemoryHostPointerInfoEXT importInfo = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ownedHost };
+                VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                    .flags = RDNA4R.bufferAddress ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0 };
+                if (dedicated) {
+                    dedicatedInfo.pNext = hostImport ? &importInfo : NULL;
+                    flags.pNext = &dedicatedInfo;
+                } else if (hostImport) {
+                    flags.pNext = &importInfo;
                 }
-                if (hostSpan > _hb.size - _hb.backing) {
-                    (void)munmap(ownedHost, (size_t)hostSpan);
-                    if (err) *err = rdna4_err(22, @"aligned heap import block exceeds its remaining capacity");
-                    return NO;
+                VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
+                    .allocationSize = allocationSize, .memoryTypeIndex = memoryType };
+                VkResult vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
+                if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY && altMemoryType >= 0) {
+                    memoryType = (uint32_t)altMemoryType;
+                    allocation.memoryTypeIndex = memoryType;
+                    vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
                 }
-                allocationSize = hostSpan;
-                VkResult hr = rdna4_vkGetMHPP(RDNA4R.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ownedHost, &hostProps);
-                int mt = hr == VK_SUCCESS && hostProps.memoryTypeBits
-                    ? rdna4_find_mem(hostProps.memoryTypeBits & mr.memoryTypeBits,
-                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                    : -1;
-                if (mt < 0) {
-                    (void)munmap(ownedHost, (size_t)hostSpan);
-                    if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"host import has no coherent heap memory type (vk %d, bits 0x%x / 0x%x)",
-                                                   hr, hostProps.memoryTypeBits, mr.memoryTypeBits]);
-                    return NO;
-                }
-                memoryType = (uint32_t)mt;
-                newMap = ownedHost;
-            } else {
-                int mt = rdna4_find_mem(mr.memoryTypeBits,
-                    hostMapped ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                if (hostMapped) {
-                    int vramHostMt = rdna4_find_mem(mr.memoryTypeBits,
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-                    if (mt < 0) mt = vramHostMt;
-                    else if (vramHostMt >= 0 && vramHostMt != mt) altMemoryType = vramHostMt;
-                }
-                if (mt < 0) {
-                    if (err) *err = rdna4_err(22, hostMapped ? @"no host-visible coherent memory type for the heap block"
-                                                             : @"no device-local memory type for the heap block");
-                    return NO;
-                }
-                memoryType = (uint32_t)mt;
-            }
-
-            VkMemoryDedicatedAllocateInfo dedicatedInfo = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                .buffer = buffer, .image = image };
-            VkImportMemoryHostPointerInfoEXT importInfo = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ownedHost };
-            VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-                .flags = RDNA4R.bufferAddress ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0 };
-            if (dedicated) {
-                dedicatedInfo.pNext = hostImport ? &importInfo : NULL;
-                flags.pNext = &dedicatedInfo;
-            } else if (hostImport) {
-                flags.pNext = &importInfo;
-            }
-            VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
-                .allocationSize = allocationSize, .memoryTypeIndex = memoryType };
-            VkResult vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
-            if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY && altMemoryType >= 0) {
-                memoryType = (uint32_t)altMemoryType;
-                allocation.memoryTypeIndex = memoryType;
-                vr = vkAllocateMemory(RDNA4R.dev, &allocation, NULL, &newMemory);
-            }
-            if (vr != VK_SUCCESS) {
-                if (ownedHost) (void)munmap(ownedHost, (size_t)allocationSize);
-                if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"vkAllocateMemory(heap block %llu) = %d",
-                                               (unsigned long long)allocationSize, vr]);
-                return NO;
-            }
-            if (hostMapped && !hostImport) {
-                vr = vkMapMemory(RDNA4R.dev, newMemory, 0, VK_WHOLE_SIZE, 0, (void **)&newMap);
                 if (vr != VK_SUCCESS) {
-                    vkFreeMemory(RDNA4R.dev, newMemory, NULL);
-                    if (err) *err = rdna4_err(24, [NSString stringWithFormat:@"vkMapMemory(heap block) = %d", vr]);
+                    if (ownedHost) (void)munmap(ownedHost, (size_t)allocationSize);
+                    if (err) *err = rdna4_err(22, [NSString stringWithFormat:@"vkAllocateMemory(heap block %llu) = %d",
+                                                   (unsigned long long)allocationSize, vr]);
                     return NO;
                 }
+                if (hostMapped && !hostImport) {
+                    vr = vkMapMemory(RDNA4R.dev, newMemory, 0, VK_WHOLE_SIZE, 0, (void **)&newMap);
+                    if (vr != VK_SUCCESS) {
+                        vkFreeMemory(RDNA4R.dev, newMemory, NULL);
+                        if (err) *err = rdna4_err(24, [NSString stringWithFormat:@"vkMapMemory(heap block) = %d", vr]);
+                        return NO;
+                    }
+                }
+                uint64_t newBlock = 0;
+                if (!rdna4hb_add_block(&_hb, allocationSize, memoryType, hostMapped, dedicated,
+                                       res.exclusive, hostImport, newMemory, newMap, &newBlock)) {
+                    if (hostMapped && !hostImport) vkUnmapMemory(RDNA4R.dev, newMemory);
+                    vkFreeMemory(RDNA4R.dev, newMemory, NULL);
+                    if (ownedHost) (void)munmap(ownedHost, (size_t)allocationSize);
+                    if (err) *err = rdna4_err(22, @"heap backing metadata rejected the Vulkan allocation");
+                    return NO;
+                }
+                if (hostImport) @synchronized ([GarnetDevice class]) { RDNA4R.impTotal += allocationSize; }
             }
-            uint64_t newBlock = 0;
-            if (!rdna4hb_add_block(&_hb, allocationSize, memoryType, hostMapped, dedicated,
-                                   res.exclusive, hostImport, newMemory, newMap, &newBlock)) {
-                if (hostMapped && !hostImport) vkUnmapMemory(RDNA4R.dev, newMemory);
-                vkFreeMemory(RDNA4R.dev, newMemory, NULL);
-                if (ownedHost) (void)munmap(ownedHost, (size_t)allocationSize);
-                if (err) *err = rdna4_err(22, @"heap backing metadata rejected the Vulkan allocation");
+            if (!waitStamp) {
+                if (err) *err = rdna4_err(22, @"heap backing allocator did not converge");
                 return NO;
             }
-            if (hostImport) @synchronized ([GarnetDevice class]) { RDNA4R.impTotal += allocationSize; }
         }
-        if (err) *err = rdna4_err(22, @"heap backing allocator did not converge");
-        return NO;
+        (void)rdna4_fence_wait_serial(waitStamp, 2000000000ULL);
     }
+    if (err) *err = rdna4_err(22, @"heap backing allocator did not converge");
+    return NO;
 }
 - (BOOL)rdna4AcquirePlacementBackingForBuffer:(VkBuffer)buffer image:(VkImage)image requirements:(VkMemoryRequirements)mr
                                        offset:(NSUInteger)placeOffset hostImport:(BOOL)hostImport

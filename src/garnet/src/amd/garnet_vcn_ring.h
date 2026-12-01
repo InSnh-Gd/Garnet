@@ -50,7 +50,7 @@ struct IbMappings {
     void *context;
     CheckWrite read = nullptr;
 };
-constexpr uint32_t kValidatedUserEngines = (1u << 1) | (1u << 3);
+constexpr uint32_t kValidatedUserEngines = (1u << 1) | (1u << 2) | (1u << 3);
 constexpr uint32_t user_submit_mask(uint32_t probedInstances, uint32_t validatedEngines) {
     constexpr uint32_t commonEngine = 1u << 1;
     constexpr uint32_t codecEngines = (1u << 2) | (1u << 3);

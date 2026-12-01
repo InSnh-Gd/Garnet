@@ -1198,6 +1198,8 @@ typedef struct {
     size_t tg_length_count;
     uint32_t sample_count;
     uint32_t amp_count;
+    uint64_t sparse_tex_mask_lo; /* bits 0..63 for texture slots 0..63 */
+    uint64_t sparse_tex_mask_hi; /* bits 0..63 for texture slots 64..127 */
 } rdna4x_v4_spec_ctx_t;
 
 static inline int rdna4x_v4_build_vk_spec(
@@ -1242,6 +1244,11 @@ static inline int rdna4x_v4_build_vk_spec(
             break;
         case RDNA4X_V4_SPEC_AMP_COUNT:
             val = ctx->amp_count ? ctx->amp_count : s->default_val;
+            break;
+        case RDNA4X_V4_SPEC_SPARSE_TEXTURE:
+            if (s->index < 64u) val = ((ctx->sparse_tex_mask_lo >> s->index) & 1ull) ? 1u : 0u;
+            else if (s->index < 128u) val = ((ctx->sparse_tex_mask_hi >> (s->index - 64u)) & 1ull) ? 1u : 0u;
+            else val = s->default_val;
             break;
         default:
             val = s->default_val;
@@ -1388,11 +1395,15 @@ static inline void rdna4x_v4_slot_alloc_give(rdna4x_v4_slot_alloc_t *a, uint32_t
     a->free_list[a->free_count++] = idx;
 }
 
-/* Fence-gated FIFO retirement queue for Set-1 Bindless slots, multi-mip level runs, and deferred VkSamplers. */
-#define RDNA4X_V4_RETIRE_TEX_SLOT   1u
-#define RDNA4X_V4_RETIRE_LEVEL_RUN  2u
-#define RDNA4X_V4_RETIRE_SMP_SLOT   3u
-#define RDNA4X_V4_RETIRE_CSMP_SLOT  4u
+/* Fence-gated FIFO retirement queue for Set-1 Bindless slots, multi-mip level runs, and deferred Vulkan handles. */
+#define RDNA4X_V4_RETIRE_TEX_SLOT    1u
+#define RDNA4X_V4_RETIRE_LEVEL_RUN   2u
+#define RDNA4X_V4_RETIRE_SMP_SLOT    3u
+#define RDNA4X_V4_RETIRE_CSMP_SLOT   4u
+#define RDNA4X_V4_RETIRE_IMAGE_VIEW  5u
+#define RDNA4X_V4_RETIRE_BUFFER_VIEW 6u
+#define RDNA4X_V4_RETIRE_IMAGE       7u
+#define RDNA4X_V4_RETIRE_MEMORY      8u
 
 typedef struct {
     uint64_t stamp;

@@ -124,6 +124,7 @@ bool n1c_vram_alloc_excl_at(BringupContext &ctx, uint64_t gpuVa, uint64_t bytes,
 void n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a);
 bool n1c_vram_alloc_hi_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);
 void n1c_vram_free_hi_excl(BringupContext &ctx, const VRAMAllocation &a);
+void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *hiFree);
 // 0.0.652 (M5, `accel disp2 fbhold 2`): pin the pair for the rest of the boot (the framebuffer scans A, WindowServer maps it). pin: under gCliLock, true only when the allocator holds exactly mc[0] / mc[1] for that instance and nothing was pinned yet. While
 // pinned n1c_d2_free is a LOGGED NO-OP (nothing returns to the allocator; the pair stays held, so a second alloc is refused as before). There is no unpin: a reboot is the release. 0.0.655: per instance.
 bool n1c_d2_pin(uint32_t inst, const uint64_t mc[2]);

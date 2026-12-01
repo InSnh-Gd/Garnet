@@ -40,6 +40,7 @@ GARNET_INTERNAL_EXTERN RDNA4VramSurfState RDNA4VS;
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL zero, VkBuffer b, VkImage i, RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN void rdna4_mem_free(RDNA4Mem *m);
+GARNET_INTERNAL_EXTERN void rdna4_mem_free_deferred(RDNA4Mem *m, uint64_t deferStamp);
 GARNET_INTERNAL_EXTERN VkResult rdna4_import_alloc(const VkMemoryAllocateInfo *ma, VkDeviceMemory *out);
 GARNET_INTERNAL_EXTERN VkResult rdna4_imp_get(IOSurfaceRef s, void *base, size_t ialloc, const VkMemoryAllocateInfo *ma, VkDeviceMemory *out, BOOL *hit);
 GARNET_INTERNAL_EXTERN void rdna4_imp_put(VkDeviceMemory mem);

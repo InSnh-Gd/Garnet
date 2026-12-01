@@ -532,6 +532,32 @@ static void test_live_retired_oversized_reuse_and_convergence(void) {
     rdna4hb_destroy(&hb);
 }
 
+static void test_inflight_aliasable_min_pending_stamp(void) {
+    rdna4hb_heap hb;
+    const uint64_t heapSz = 38 * MIB;
+    const uint64_t texSz = 37 * MIB;
+    rdna4hb_init(&hb, heapSz, RDNA4HB_MAX_NORMAL);
+    rdna4hb_res res = {0};
+    int act = rdna4hb_alloc_ex(&hb, texSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res);
+    CHECK("first large heap alloc needs block", act == RDNA4HB_R_NEED_BLOCK, "act=%d", act);
+    uint64_t blk = 0;
+    CHECK("add first block", rdna4hb_add_block(&hb, res.block_size, 0, 0, 0, 0, 0, (void *)0x101, NULL, &blk), "add failed");
+    act = rdna4hb_alloc_ex(&hb, texSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res);
+    CHECK("first large alloc placed", act == RDNA4HB_R_OK, "act=%d", act);
+    rdna4hb_release(&hb, res.lease, 7);
+    // Serial 7 still in flight -> NO_SPACE, and min_pending_stamp exposes serial 7 for wait/growth.
+    act = rdna4hb_alloc_ex(&hb, texSz, 65536, 4096, 1, 0, 0, 0, 1, NULL, &res);
+    CHECK("in-flight aliasable lease returns NO_SPACE and exposes oldest stamp",
+          act == RDNA4HB_R_NO_SPACE && rdna4hb_min_pending_stamp(&hb) == 7,
+          "act=%d stamp=%llu", act, (unsigned long long)rdna4hb_min_pending_stamp(&hb));
+    rdna4hb_reap(&hb, 7);
+    CHECK("reaped lease clears pending stamp and reuses block",
+          rdna4hb_min_pending_stamp(&hb) == 0 &&
+              rdna4hb_alloc_ex(&hb, texSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK,
+          "stamp=%llu", (unsigned long long)rdna4hb_min_pending_stamp(&hb));
+    rdna4hb_destroy(&hb);
+}
+
 static void test_source_pins(void) {
     char *tex = read_text_file("garnet_textures.m");
     char *heaps = read_text_file("garnet_heaps.m");
@@ -570,6 +596,7 @@ int main(void) {
     test_mediaanalysisd_shattered_2mib_and_3_to_7mib_heaps();
     test_inflight_safety_and_same_block_reuse_and_dedicated_fallback();
     test_live_retired_oversized_reuse_and_convergence();
+    test_inflight_aliasable_min_pending_stamp();
     test_source_pins();
     printf(fails ? "FAIL test-heap-alloc (%d of %d failed)\n"
                  : "PASS test-heap-alloc (%d checks)\n",

@@ -789,21 +789,24 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     return VK_NULL_HANDLE;
 }
 - (void)rdna4DestroyRetiredBacking {
-    if (_v4HeapIdx || atomic_load_explicit(&_v4LevelBase, memory_order_relaxed)) rdna4_v4_texture_release(self);
+    const uint64_t v4Wait = (atomic_load_explicit(&_v4HeapIdx, memory_order_acquire) ||
+                             atomic_load_explicit(&_v4LevelBase, memory_order_relaxed))
+        ? rdna4_v4_texture_release(self) : 0ull;
     [self rdna4DestroyFBCache];
-    if (_texelView && RDNA4R.ok) vkDestroyBufferView(RDNA4R.dev, _texelView, NULL);
+    if (_texelView && RDNA4R.ok) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_BUFFER_VIEW, (uint64_t)(uintptr_t)_texelView);
     _texelView = VK_NULL_HANDLE;
     if (_hpBacking) [_hpBacking destroyHandles];
     else if (RDNA4R.ok) {
-        for (NSNumber *lvv in _lvViews.allValues) vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)lvv.unsignedLongLongValue, NULL);
-        if (_view) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+        for (NSNumber *lvv in _lvViews.allValues)
+            rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, lvv.unsignedLongLongValue);
+        if (_view) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, (uint64_t)(uintptr_t)_view);
         if (_vramSurfCached) {
             uint64_t vsId = _vramSurfId;
             _vramSurfCached = NO; _vramSurfId = 0; _img = VK_NULL_HANDLE; _ibuf = VK_NULL_HANDLE;
             rdna4_vs_put(vsId);
         } else if (_img && !_root) {
             if (_iosLinearCached) rdna4_linimg_put(_img);
-            else vkDestroyImage(RDNA4R.dev, _img, NULL);
+            else rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE, (uint64_t)(uintptr_t)_img);
         }
         _iosLinearCached = NO;
     }
@@ -882,21 +885,24 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     return YES;
 }
 - (void)dealloc {
-    if (_v4HeapIdx || atomic_load_explicit(&_v4LevelBase, memory_order_relaxed)) rdna4_v4_texture_release(self);
+    const uint64_t v4Wait = (atomic_load_explicit(&_v4HeapIdx, memory_order_acquire) ||
+                             atomic_load_explicit(&_v4LevelBase, memory_order_relaxed))
+        ? rdna4_v4_texture_release(self) : 0ull;
     [self rdna4DestroyFBCache];
     const BOOL heapBacked = _hpHeap && _hpBlk;
     RDNA4_HEAP_DEALLOC;
     if (RDNA4R.ok && !heapBacked) {
-        if (_texelView) vkDestroyBufferView(RDNA4R.dev, _texelView, NULL);
+        if (_texelView) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_BUFFER_VIEW, (uint64_t)(uintptr_t)_texelView);
         if (_root && _viewHpBacking) {
             for (NSNumber *lvv in _lvViews.allValues) {
                 VkImageView v = (VkImageView)(uintptr_t)lvv.unsignedLongLongValue;
-                if ([_viewHpBacking removeView:v]) vkDestroyImageView(RDNA4R.dev, v, NULL);
+                if ([_viewHpBacking removeView:v]) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, (uint64_t)(uintptr_t)v);
             }
-            if (_view && [_viewHpBacking removeView:_view]) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+            if (_view && [_viewHpBacking removeView:_view]) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, (uint64_t)(uintptr_t)_view);
         } else {
-            for (NSNumber *lvv in _lvViews.allValues) vkDestroyImageView(RDNA4R.dev, (VkImageView)(uintptr_t)lvv.unsignedLongLongValue, NULL);
-            if (_view) vkDestroyImageView(RDNA4R.dev, _view, NULL);
+            for (NSNumber *lvv in _lvViews.allValues)
+                rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, lvv.unsignedLongLongValue);
+            if (_view) rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE_VIEW, (uint64_t)(uintptr_t)_view);
         }
         if (_vramSurfCached) {
             uint64_t vsId = _vramSurfId;
@@ -905,11 +911,11 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
         } else {
             if (_img && !_root) {
                 if (_iosLinearCached) rdna4_linimg_put(_img);
-                else vkDestroyImage(RDNA4R.dev, _img, NULL);
+                else rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_IMAGE, (uint64_t)(uintptr_t)_img);
             }
             _iosLinearCached = NO;
-            if (_pooled) { rdna4_mem_free(&_pm); atomic_fetch_sub(&rdna4_alloc_total, _acct); }   // P1
-            else if (_mem) { vkFreeMemory(RDNA4R.dev, _mem, NULL); atomic_fetch_sub(&rdna4_alloc_total, _acct); }
+            if (_pooled) { rdna4_mem_free_deferred(&_pm, v4Wait); atomic_fetch_sub(&rdna4_alloc_total, _acct); }   // P1
+            else if (_mem) { rdna4_v4_defer_vk_handle(v4Wait, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)_mem); atomic_fetch_sub(&rdna4_alloc_total, _acct); }
             if (_ibuf) vkDestroyBuffer(RDNA4R.dev, _ibuf, NULL);
         }
         if (_imem && _impShared) rdna4_imp_put(_imem);   // P4: the shared import goes back to the cache (kept 2 s; freed later through the fence)
@@ -1475,7 +1481,7 @@ RDNA4_DNR(RDNA4Texture)
     if (!copyAsp) { RDNA4LOG_WARN("getBytes: combined depth+stencil CPU transfer unsupported; refused"); return; }
     NSUInteger nz = r.size.depth;
     NSError *err = nil;
-    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:transfer.packed_bytes options:MTLResourceStorageModeShared error:&err];
+    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:_dev length:transfer.packed_bytes options:(MTLResourceStorageModeShared | RDNA4_OPT_NOZERO) error:&err];
     if (!stg) { RDNA4LOG_ERR("getBytes: staging buffer failed: %s", err.localizedDescription.UTF8String); return; }
     VkImageLayout was = [self layout];
     BOOL ok = rdna4_oneshot(&err, ^(VkCommandBuffer cmd) {
@@ -1589,10 +1595,10 @@ RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4_v4_texture_resource_id(s
     if (root->_hostBuf) [root->_hostBuf waitUntilComplete];
 }
 - (MTLTextureSwizzleChannels)rdna4Swizzle { return _swz; }
-- (uint32_t)rdna4V4HeapIdx { return _v4HeapIdx; }
+- (uint32_t)rdna4V4HeapIdx { return atomic_load_explicit(&_v4HeapIdx, memory_order_acquire); }
 - (uint64_t)rdna4V4ResId { return atomic_load_explicit(&_v4ResId, memory_order_acquire); }
 - (void)rdna4SetV4HeapIdx:(uint32_t)idx resId:(uint64_t)resId {
-    _v4HeapIdx = idx;
+    atomic_store_explicit(&_v4HeapIdx, idx, memory_order_release);
     atomic_store_explicit(&_v4ResId, resId, memory_order_release);
 }
 - (uint32_t)rdna4V4LevelBase { return atomic_load_explicit(&_v4LevelBase, memory_order_acquire); }

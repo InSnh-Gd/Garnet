@@ -399,6 +399,18 @@ static inline void rdna4hb_reap(rdna4hb_heap *h, uint64_t completed) {
     }
 }
 
+// Returns the oldest GPU serial among pending (unretired) leases, or 0 if none.
+static inline uint64_t rdna4hb_min_pending_stamp(const rdna4hb_heap *h) {
+    if (!h) return 0;
+    uint64_t oldest = 0;
+    for (size_t i = 0; i < h->nlease; i++) {
+        const rdna4hb_lease *l = &h->lease[i];
+        if (!l->pending || l->retired || !l->stamp) continue;
+        if (!oldest || l->stamp < oldest) oldest = l->stamp;
+    }
+    return oldest;
+}
+
 // Finds one retired non-dedicated lease on an empty block whose handles can all be
 // finalized so the block can be reclaimed under space pressure.
 static inline int rdna4hb_evict_candidate(rdna4hb_heap *h, uint64_t *lease_id,

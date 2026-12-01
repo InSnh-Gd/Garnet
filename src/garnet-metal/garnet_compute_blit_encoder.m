@@ -95,6 +95,8 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     _v4CompSet0Layout = VK_NULL_HANDLE;
     _boundMultiRegion = NO;
     _boundTgCount = 0;
+    _boundSparseLo = 0ull;
+    _boundSparseHi = 0ull;
     _boundPushValid = NO;
     _boundPCValid = NO;
 }
@@ -204,7 +206,6 @@ RDNA4_DNR(RDNA4ComputeEncoder)
 - (void)setTexture:(id)t atIndex:(NSUInteger)i {
     if (i >= 128 || (t && ![t isKindOfClass:[RDNA4Texture class]])) { [_cb rdna4Fail:@"compute setTexture: bad index or class"]; return; }
     rdna4_stage_set_tex(&_st, i, t);
-    _compStateDirty = YES;
     [self rdna4OwnResource:t kind:RDNA4_RESOURCE_TEXTURE fragment:NO index:i];
 }
 - (void)setTextures:(const id __unsafe_unretained *)t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTexture:t[k] atIndex:r.location + k]; }
@@ -228,7 +229,6 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     }
     RDNA4SamplerBinding *old = _st.smp[i];
     rdna4_stage_set_smp(&_st, i, binding);
-    _compStateDirty = YES;
     if (binding) {
         if (!_samplerBindings) _samplerBindings = [NSMutableSet set];
         [_samplerBindings addObject:binding];
@@ -263,7 +263,6 @@ RDNA4_DNR(RDNA4ComputeEncoder)
     }
     _tgMemLengths[index] = length;
     if (index == 0) _threadgroupBytes = length;
-    _compStateDirty = YES;
 }
 - (void)setStageInRegion:(MTLRegion)region {
     _stageInRegion = region;
@@ -589,6 +588,16 @@ RDNA4_ENCODER_SHARED
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 push constant block exceeds 256 bytes"]; return; }
 
+    uint64_t sparseLo = 0ull, sparseHi = 0ull;
+    for (uint32_t si = 0; si < sp->nspec; si++) {
+        if (sp->spec[si].kind == RDNA4X_V4_SPEC_SPARSE_TEXTURE) {
+            const uint32_t idx = sp->spec[si].index;
+            if (idx < 128u && _st.tex[idx] && [_st.tex[idx] isSparse]) {
+                if (idx < 64u) sparseLo |= (1ull << idx);
+                else sparseHi |= (1ull << (idx - 64u));
+            }
+        }
+    }
     const uint32_t *tgLensPtr = tgLens32;
     const size_t tgLensBytes = sizeof tgLens32;
     VkPipeline (^resolveAndBindPipe)(const uint32_t *, BOOL) = ^VkPipeline(const uint32_t *loc, BOOL multiReg) {
@@ -596,10 +605,11 @@ RDNA4_ENCODER_SHARED
             self->_boundMultiRegion == multiReg &&
             self->_boundLocal[0] == loc[0] && self->_boundLocal[1] == loc[1] && self->_boundLocal[2] == loc[2] &&
             self->_boundTgCount == RDNA4_ICB_MAX_TG_MEM_INDICES &&
+            self->_boundSparseLo == sparseLo && self->_boundSparseHi == sparseHi &&
             memcmp(self->_boundTgElems, tgLensPtr, tgLensBytes) == 0) {
             return self->_boundPipe;
         }
-        VkPipeline pipe = [self->_pso rdna4V4PipelineForLocal:loc multiRegion:multiReg tgLengths:tgLensPtr tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
+        VkPipeline pipe = [self->_pso rdna4V4PipelineForLocal:loc multiRegion:multiReg tgLengths:tgLensPtr tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES sparseLo:sparseLo sparseHi:sparseHi];
         if (!pipe) return VK_NULL_HANDLE;
         if (pipe != self->_boundPipe) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         self->_boundPipe = pipe;
@@ -608,6 +618,8 @@ RDNA4_ENCODER_SHARED
         self->_boundLocal[0] = loc[0]; self->_boundLocal[1] = loc[1]; self->_boundLocal[2] = loc[2];
         memcpy(self->_boundTgElems, tgLensPtr, tgLensBytes);
         self->_boundTgCount = RDNA4_ICB_MAX_TG_MEM_INDICES;
+        self->_boundSparseLo = sparseLo;
+        self->_boundSparseHi = sparseHi;
         return pipe;
     };
 

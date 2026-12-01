@@ -621,6 +621,7 @@ static BOOL rdna4x_try_matmul2d_prepass(
                  name.UTF8String, sha.UTF8String, (double)(rdna4_now() - t0) / 1e6);
         return YES;
     }
+    if (work.err[0]) RDNA4LOG("inproc wmma skip kernel '%s' %s: %s", name.UTF8String, sha.UTF8String, work.err);
     return NO;
 }
 

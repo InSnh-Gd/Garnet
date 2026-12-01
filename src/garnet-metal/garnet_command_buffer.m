@@ -972,6 +972,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 - (BOOL)rdna4TrySwitchToComputeQueue {
     if (!RDNA4R.asyncComputeOn || !_nq || _ended || _encErr || !_curSegment) return NO;
+    if ([_nq respondsToSelector:@selector(rdna4QueuePrefersGfx)] && [_nq rdna4QueuePrefersGfx]) return NO;
     if (![_nq respondsToSelector:@selector(rdna4OrderSemaphore)] || [_nq rdna4OrderSemaphore] == VK_NULL_HANDLE) return NO;
     const int syncItems = (_curSegment->waits.count || _curSegment->signals.count ||
                            _curSegment->fenceWaits.count || _curSegment->fenceUpdates.count) ? 1 : 0;
@@ -1005,6 +1006,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     return YES;
 }
 - (void)rdna4EnsureGfxSegment {
+    if (_nq && [_nq respondsToSelector:@selector(rdna4MarkQueueUsedGfx)]) [_nq rdna4MarkQueueUsedGfx];
     if (!_curSegment || !_curSegment->isComputeQueue || _curSegment->ended || _ended || _encErr) return;
     const BOOL pristine = !_curSegment->hasWork && !_curSegment->waits.count && !_curSegment->signals.count &&
                           !_curSegment->fenceWaits.count && !_curSegment->fenceUpdates.count &&

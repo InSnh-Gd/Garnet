@@ -614,6 +614,229 @@ static bool test_vcn_control_and_prefix_switches() {
     return ok;
 }
 
+static bool test_encode_frame() {
+    constexpr uint64_t sessionVa = 0x40000;
+    constexpr uint64_t inLumaVa = 0x100000, inChromaVa = 0x120000;
+    constexpr uint64_t dpbLuma0 = 0x200000, dpbLuma1 = 0x300000;
+    constexpr uint64_t bsVa = 0x400000, fbVa = 0x480000, statsVa = 0x490000;
+    constexpr uint64_t av1SdbVa = 0x500000, av1CdfVa = 0x600000;
+
+    struct State {
+        uint32_t ib[2048] {};
+        uint32_t ibBytes = 0;
+        bool allowRead = true, allowWrite = true, allowRw = true;
+        bool allowCdf = true, allowSdb = true;
+    } st;
+
+    const auto appendPkt = [&](uint32_t op, const uint32_t *payload, size_t n, size_t &pos) {
+        st.ib[pos++] = static_cast<uint32_t>((n + 2) * sizeof(uint32_t));
+        st.ib[pos++] = op;
+        for (size_t i = 0; i < n; ++i) st.ib[pos++] = payload[i];
+    };
+    const auto fillDpbSlot = [](uint32_t *s, uint64_t luma, uint32_t pitch, uint64_t chroma, uint64_t fcb) {
+        s[0] = static_cast<uint32_t>(luma >> 32); s[1] = static_cast<uint32_t>(luma);
+        s[2] = pitch;
+        s[3] = static_cast<uint32_t>(chroma >> 32); s[4] = static_cast<uint32_t>(chroma);
+        s[5] = pitch / 2;
+        s[6] = s[7] = s[8] = 0;
+        s[9] = 1; // RENCODE_REC_SWIZZLE_MODE_256B_D_GFX12
+        s[10] = static_cast<uint32_t>(fcb >> 32); s[11] = static_cast<uint32_t>(fcb);
+        s[12] = 1024;
+        s[13] = 1024 + 22528;
+        s[14] = 0;
+    };
+
+    const auto buildFrame = [&](uint32_t standard, bool rgbIn, bool tenBitOut, bool withStats) {
+        std::memset(st.ib, 0, sizeof(st.ib));
+        size_t pos = 0;
+        // Frame header
+        st.ib[pos++] = 16; st.ib[pos++] = 0x30000001; st.ib[pos++] = 2; st.ib[pos++] = 0;
+        // session_info
+        const uint32_t si[] = {0x1000a, static_cast<uint32_t>(sessionVa >> 32), static_cast<uint32_t>(sessionVa), 0};
+        appendPkt(0x01, si, 4, pos);
+        // task_info (feedback = 1)
+        const size_t taskSizeIdx = pos + 2;
+        const uint32_t ti[] = {0, 1, 1};
+        appendPkt(0x02, ti, 3, pos);
+        // session_init (256x128)
+        const uint32_t sinit[10] = {standard, 256, 128, 0, 0, 0, 0, 0, 0, 0};
+        appendPkt(0x03, sinit, 10, pos);
+        if (standard == 1) { // H.264
+            const uint32_t sc[] = {0, 128};
+            appendPkt(0x00200001, sc, 2, pos);
+            const uint32_t sm[] = {0, 1, 0, 1, 1, 1, 100, 40, 1, 0};
+            appendPkt(0x00200002, sm, 10, pos);
+            const uint32_t db[] = {0, 0, 0, 0, 0};
+            appendPkt(0x00200004, db, 5, pos);
+            uint32_t sh[48] {};
+            sh[16] = 1; sh[17] = 8; // COPY 8 bits
+            sh[18] = 0x00020000;    // FIRST_MB
+            sh[20] = 0;             // END
+            appendPkt(0x0000000b, sh, 48, pos);
+        } else if (standard == 0) { // HEVC
+            const uint32_t sc[] = {0, 8, 8};
+            appendPkt(0x00100001, sc, 3, pos);
+            const uint32_t sm[] = {0, 1, 1, 0, 0, 1, 1, 1, 0, 1};
+            appendPkt(0x00100002, sm, 10, pos);
+            const uint32_t db[] = {1, 0, 0, 0, 0, 0, 1};
+            appendPkt(0x00100003, db, 7, pos);
+            uint32_t sh[48] {};
+            sh[16] = 1; sh[17] = 16;
+            sh[18] = 0x00010001; // FIRST_SLICE
+            sh[20] = 0;
+            appendPkt(0x0000000b, sh, 48, pos);
+        } else { // AV1
+            uint32_t sm[48] {};
+            sm[1] = 0x10;
+            appendPkt(0x00300001, sm, 48, pos);
+            uint32_t tc[88] {};
+            tc[0] = 1; tc[1] = 1; tc[2] = 4; tc[4] = 2; tc[20] = 1; tc[85] = 2; tc[86] = 0; tc[87] = 3;
+            appendPkt(0x00300002, tc, 88, pos);
+            const uint32_t bsInst[] = {
+                12, 2, 1,               // OBU_START(FRAME)
+                16, 1, 16, 0x32000000,  // COPY 16 bits
+                8, 3,                   // OBU_SIZE
+                8, 10,                  // V5 BASE_Q_IDX
+                8, 14,                  // TILE_GROUP_OBU
+                8, 4,                   // OBU_END
+                8, 0,                   // END
+            };
+            appendPkt(0x00300003, bsInst, sizeof(bsInst) / sizeof(uint32_t), pos);
+        }
+        // enc_params
+        const uint32_t ep[10] = {
+            1, 65536,
+            static_cast<uint32_t>(inLumaVa >> 32), static_cast<uint32_t>(inLumaVa),
+            rgbIn ? 0u : static_cast<uint32_t>(inChromaVa >> 32), rgbIn ? 0u : static_cast<uint32_t>(inChromaVa),
+            256, rgbIn ? 0u : 128u, 2, 1,
+        };
+        appendPkt(0x0000000f, ep, 10, pos);
+        if (standard == 1) {
+            uint32_t hp[75] {};
+            hp[2] = 1; hp[5] = 0; hp[37] = 1; hp[38] = UINT32_MAX; hp[73] = 1;
+            appendPkt(0x00200003, hp, 75, pos);
+        } else if (standard == 0) {
+            uint32_t hp[17] {};
+            hp[0] = 0; hp[15] = 1;
+            appendPkt(0x00100004, hp, 17, pos);
+        } else {
+            uint32_t ap[10] = {0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0, UINT32_MAX, 1};
+            appendPkt(0x00300004, ap, 10, pos);
+            const uint32_t cdf[] = {1, static_cast<uint32_t>(av1CdfVa >> 32), static_cast<uint32_t>(av1CdfVa)};
+            appendPkt(0x00000019, cdf, 3, pos);
+        }
+        // ctx2 (1029 payload dwords)
+        uint32_t ctx[1029] {};
+        if (standard == 2) {
+            ctx[0] = static_cast<uint32_t>(av1SdbVa >> 32);
+            ctx[1] = static_cast<uint32_t>(av1SdbVa);
+        }
+        ctx[2] = 2;
+        const uint64_t lumaStride = tenBitOut ? 0x20000ull : 0x10000ull;
+        const uint64_t chromaStride = tenBitOut ? 0x10000ull : 0x8000ull;
+        fillDpbSlot(ctx + 3 + 0 * 15, dpbLuma0, 256, dpbLuma0 + lumaStride, dpbLuma0 + lumaStride + chromaStride);
+        fillDpbSlot(ctx + 3 + 1 * 15, dpbLuma1, 256, dpbLuma1 + lumaStride, dpbLuma1 + lumaStride + chromaStride);
+        appendPkt(0x00000011, ctx, 1029, pos);
+        // bitstream + feedback + optional stats + intra_refresh + qp_map + input/output format + OP_ENCODE
+        const uint32_t bs[] = {0, static_cast<uint32_t>(bsVa >> 32), static_cast<uint32_t>(bsVa), 65536, 0};
+        appendPkt(0x00000012, bs, 5, pos);
+        const uint32_t fb[] = {0, static_cast<uint32_t>(fbVa >> 32), static_cast<uint32_t>(fbVa), 16, 56};
+        appendPkt(0x00000015, fb, 5, pos);
+        if (withStats) {
+            const uint32_t s[] = {1, static_cast<uint32_t>(statsVa >> 32), static_cast<uint32_t>(statsVa)};
+            appendPkt(0x0000001a, s, 3, pos);
+        }
+        const uint32_t ir[] = {0, 0, 0};
+        appendPkt(0x00000010, ir, 3, pos);
+        const uint32_t qm[] = {0, 0, 0, 0};
+        appendPkt(0x00000014, qm, 4, pos);
+        const uint32_t infmt[] = {0, rgbIn ? 1u : 0u, 0, rgbIn ? 1u : 0u, 0, 0, rgbIn ? 4u : 0u};
+        appendPkt(0x0000000c, infmt, 7, pos);
+        const uint32_t outfmt[] = {0, 1, 0, 0, tenBitOut ? 1u : 0u};
+        appendPkt(0x0000000d, outfmt, 5, pos);
+        appendPkt(0x01000003, nullptr, 0, pos);
+        st.ib[3] = static_cast<uint32_t>(pos * sizeof(uint32_t));
+        st.ib[taskSizeIdx] = static_cast<uint32_t>((pos - 10) * sizeof(uint32_t));
+        st.ibBytes = st.ib[3];
+    };
+
+    const IbMappings maps {
+        [](void *opaque, uint64_t addr, uint32_t bytes, uint32_t *dest) {
+            const auto &s = *static_cast<const State *>(opaque);
+            if (addr != 0x10000 || bytes != s.ibBytes) return false;
+            std::memcpy(dest, s.ib, bytes);
+            return true;
+        },
+        nullptr,
+        [](void *opaque, uint64_t addr, uint32_t bytes) {
+            const auto &s = *static_cast<const State *>(opaque);
+            if (!s.allowWrite) return false;
+            return (addr == bsVa && bytes <= 65536) || (addr == fbVa && bytes == 56) ||
+                   (addr == statsVa && bytes == 56);
+        },
+        [](void *opaque, uint64_t addr, uint32_t bytes) {
+            const auto &s = *static_cast<const State *>(opaque);
+            if (!s.allowRw) return false;
+            if (addr == sessionVa && bytes == 128 * 1024) return true;
+            if (addr == av1SdbVa && bytes == 947200) return s.allowSdb;
+            if (addr >= dpbLuma0 && addr + bytes <= dpbLuma0 + 0x40000) return true;
+            if (addr >= dpbLuma1 && addr + bytes <= dpbLuma1 + 0x40000) return true;
+            return false;
+        },
+        &st,
+        [](void *opaque, uint64_t addr, uint32_t bytes) {
+            const auto &s = *static_cast<const State *>(opaque);
+            if (!s.allowRead) return false;
+            if (addr == inLumaVa && bytes <= 131072) return true;
+            if (addr == inChromaVa && bytes <= 32768) return true;
+            if (addr == av1CdfVa && bytes == 81920) return s.allowCdf;
+            return false;
+        },
+    };
+    uint32_t sealed[2048] {};
+    BatchUsage usage {};
+    const auto runStage = [&] {
+        const IbRange r {0x10000, st.ibBytes};
+        return stage_video_ibs(&r, 1, sealed, 2048, 0x2000, kValidatedUserEngines, maps, usage);
+    };
+
+    buildFrame(1, false, false, true);
+    bool ok = check(runStage() == st.ibBytes / 4 && usage.engines == (1u << 2) &&
+                    usage.codecs == RDNA4N_VIDEO_DISABLE_AVC,
+                    "VCN 5.0 H.264 encode frame validates all BO mappings, DPB slots, and stats");
+    st.allowWrite = false;
+    ok &= check(!runStage() && !usage.engines, "encode frame rejects unmapped bitstream/feedback write targets");
+    st.allowWrite = true;
+    st.allowRead = false;
+    ok &= check(!runStage() && !usage.engines, "encode frame rejects unreadable input picture planes");
+    st.allowRead = true;
+    // Inject non-zero word in pre-encode section of ctx2
+    const size_t ctxStart = (st.ibBytes / 4) - 2 - 7 - 9 - 6 - 5 - 5 - 7 - 7 - 1031;
+    st.ib[ctxStart + 5 + 34 * 15] = 0x1000;
+    ok &= check(!runStage() && !usage.engines, "encode frame rejects non-zero pre-encode slot injection");
+    st.ib[ctxStart + 5 + 34 * 15] = 0;
+    // Unbind DPB slot 0 while H.264 ref_list0 references slot 0
+    std::memset(st.ib + ctxStart + 5, 0, 15 * sizeof(uint32_t));
+    ok &= check(!runStage() && !usage.engines, "encode frame rejects active reference slot missing from DPB");
+
+    buildFrame(0, true, true, false);
+    ok &= check(runStage() == st.ibBytes / 4 && usage.engines == (1u << 2) &&
+                usage.codecs == RDNA4N_VIDEO_DISABLE_HEVC,
+                "VCN 5.0 10-bit HEVC encode with RGB input validates cleanly");
+
+    buildFrame(2, false, false, false);
+    ok &= check(runStage() == st.ibBytes / 4 && usage.engines == (1u << 2) &&
+                usage.codecs == RDNA4N_VIDEO_DISABLE_AV1,
+                "VCN 5.0 AV1 encode frame validates CDF default table, SDB context, and OBU instructions");
+    st.allowCdf = false;
+    ok &= check(!runStage() && !usage.engines, "AV1 encode frame rejects unmapped CDF default table");
+    st.allowCdf = true;
+    st.allowSdb = false;
+    ok &= check(!runStage() && !usage.engines, "AV1 encode frame rejects unmapped SDB context buffer");
+    st.allowSdb = true;
+    return ok;
+}
+
 int main() {
     uint32_t packet[64] {};
     RingPackets stream(packet, 64);
@@ -857,19 +1080,20 @@ int main() {
     const IbRange encodeRange {0x10000, sizeof(encodeControl)};
     ok &= check(stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage) == 17 &&
                 usage.engines == (1u << 2) && !usage.codecs &&
-                !stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, encodeMappings, usage),
-                "encode control checks the firmware interface and stays gated for default user submission");
+                stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, kValidatedUserEngines, encodeMappings, usage) == 17,
+                "encode control checks the firmware interface and is admitted in kValidatedUserEngines");
     encodeControl[8] += 256;
     ok &= check(!stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage),
                 "encode control rejects a short session mapping");
     encodeControl[8] -= 256;
     encodeControl[16] = 0x01000003;
     ok &= check(!stage_video_ibs(&encodeRange, 1, sealed, 1024, 0x2000, 1u << 2, encodeMappings, usage),
-                "encode control cannot launch an unvalidated frame");
+                "encode op without mandatory frame packets is rejected");
     ok &= check(!user_submit_mask(3, 1u << 1) && !user_submit_mask(3, 1u << 3) &&
                 !user_submit_mask(0, kValidatedUserEngines) &&
                 user_submit_mask(1, kValidatedUserEngines) == 1 && user_submit_mask(2, 0xe) == 2,
                 "user submits require common engine validation, a validated codec engine, and a live VCN instance");
+    ok &= test_encode_frame();
     ok &= test_decode_frame();
     ok &= test_vcn_control_and_prefix_switches();
     return ok ? 0 : 1;

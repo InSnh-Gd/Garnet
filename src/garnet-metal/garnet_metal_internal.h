@@ -192,6 +192,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
 #define RDNA4_CBLOG_INV_LOGGED 20
 #define RDNA4S_FOURCC_BGRA 0x42475241u   // 'BGRA'
 #define RDNA4_OPT_NOZERO (1ULL << 40)   // internal marker in RDNA4Buffer's options: the contents need not be zeroed (the upload ring)
+#define RDNA4_OPT_NOACCT (1ULL << 41)   // internal marker in RDNA4Buffer's options: exclude internal device buffers from currentAllocatedSize
 #define RDNA4_RES_IVARS NSUInteger _prot; int _respPid; BOOL _respSet; _Atomic uint64_t _uid; _Atomic uint32_t _inFlight; RDNA4Heap *_hpHeap; NSUInteger _hpOff, _hpSize; uint64_t _hpId; BOOL _hpAl; \
     uint64_t _hpBlk, _hpLease, _hpBindOff, _hpPhysSize; BOOL _hpDedicated; RDNA4HeapBacking *_hpBacking;
 #define RDNA4_HEAP_RETIRE do { if (_hpHeap && (_hpId || _hpLease) && !_hpAl) { _hpAl = YES; [_hpHeap rdna4RetireResource:self logical:_hpId lease:_hpLease]; } } while (0)
@@ -450,7 +451,7 @@ typedef struct {
     RDNA4ArgumentScanStage stages[2];
     size_t count;
 } RDNA4ArgumentScanPrepared;
-typedef struct { int kind; VkDeviceMemory mem; uint8_t *map; uint64_t slab, off, size; uint32_t key; BOOL fresh; } RDNA4Mem;   // kind 0 = own allocation, 1 = slab range, 2 = whole (recycled / recyclable)
+typedef struct { int kind; VkDeviceMemory mem; uint8_t *map; uint64_t slab, off, size; uint32_t key; BOOL fresh, zeroOnFree; } RDNA4Mem;   // kind 0 = own allocation, 1 = slab range, 2 = whole (recycled / recyclable)
 typedef struct {
     const RDNA4Fmt *fmt;
     rdna4td_t td;
@@ -601,7 +602,7 @@ typedef struct {
     BOOL timestampQuery, timestampComputeAndGraphics;
     float timestampPeriod;
     uint32_t timestampValidBits;
-    BOOL sparseBinding, sparseResidencyBuffer, sparseResidencyImage2D, sparseResidencyImage3D;
+    BOOL sparseBinding, sparseResidencyBuffer, sparseResidencyImage2D, sparseResidencyImage3D, shaderResourceResidency;
     // Stage 2B: real Vulkan entry points captured at radv open; pooling bypasses when test hooks override them.
     PFN_vkCreateFence realCreateFence;
     PFN_vkDestroyFence realDestroyFence;
@@ -643,7 +644,7 @@ typedef struct {
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
 } RDNA4BackendState;
 typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; } RDNA4T1State;
-typedef struct { BOOL on; BOOL auditSubmit; pthread_mutex_t mu; rdna4p_pool p; BOOL reqOK; uint64_t lastTrim, lastSig; unsigned unchanged;
+typedef struct { BOOL on; BOOL auditSubmit; pthread_mutex_t mu; pthread_cond_t cond; rdna4p_pool p; BOOL reqOK; uint64_t lastTrim, lastSig; unsigned unchanged;
     PFN_vkGetBufferMemoryRequirements2 bmr2; PFN_vkGetImageMemoryRequirements2 imr2; PFN_vkResetDescriptorPool rdp;
     garnet_vkpool_t fences; garnet_vkpool_t oneshotCmds; } RDNA4PoolState;
 typedef struct { BOOL on; pthread_mutex_t mu; rdna4dc_rpcache *rp; _Atomic uint64_t draws, setsReused, setsAlloc, pipesSkipped, pipesBound, pcHits, rpHits, rpCreated, rpUncached; uint64_t lastSig; } RDNA4DrawOptState;
@@ -918,7 +919,7 @@ typedef struct {
     uint8_t _fbCacheN;
     BOOL _hasStorageUsage;
     RDNA4HeapBacking *_viewHpBacking;
-    uint32_t _v4HeapIdx;
+    _Atomic uint32_t _v4HeapIdx;
     _Atomic uint64_t _v4ResId;
     _Atomic uint32_t _v4LevelBase;
     uint32_t _v4LevelRunId;
@@ -1127,6 +1128,7 @@ typedef struct {
     VkSemaphore _orderSem;
     garnet_async_qorder_t _order;
     _Atomic int _orderLastWasCompute;
+    _Atomic uint8_t _gfxSticky;
     garnet_qp_t _qp;
     NSUInteger _launchedCount;
     BOOL _submitting, _scheduleKickNeeded, _deferTimerArmed;
@@ -1142,6 +1144,9 @@ typedef struct {
 - (void)rdna4GiveComputeCmdBuf:(VkCommandBuffer)cmd;
 - (VkSemaphore)rdna4OrderSemaphore;
 - (BOOL)rdna4OrderLastWasCompute;
+- (void)rdna4MarkQueueUsedGfx;
+- (BOOL)rdna4QueuePrefersGfx;
+- (void)rdna4DrainPending;
 - (uint64_t)rdna4PendingCrossQueueWaitForCompute:(BOOL)isCompute;
 - (garnet_async_submit_order_t)rdna4NextOrderForCompute:(BOOL)isCompute;
 - (BOOL)rdna4HasResidencySets;
@@ -1824,6 +1829,7 @@ GARNET_INTERNAL_EXTERN void rdna4_pool_report(unsigned tick);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_fence_open(void);
 GARNET_INTERNAL_EXTERN void rdna4_fence_close(uint64_t s);
 GARNET_INTERNAL_EXTERN void rdna4_fence_snapshot(uint64_t *outSubmitted, uint64_t *outCompleted);
+GARNET_INTERNAL_EXTERN BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_dp_give(VkDescriptorPool dp);
 GARNET_INTERNAL_EXTERN void rdna4_dp_created(void);
 GARNET_INTERNAL_EXTERN VkDescriptorPool rdna4_dp_take(void);
@@ -1940,13 +1946,15 @@ GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);
 GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *t);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_level_base(RDNA4Texture *t);
-GARNET_INTERNAL_EXTERN void rdna4_v4_texture_release(RDNA4Texture *t);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_release(RDNA4Texture *t);
+GARNET_INTERNAL_EXTERN void rdna4_v4_defer_vk_handle(uint64_t stamp, uint32_t kind, uint64_t handle);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st);
 GARNET_INTERNAL_EXTERN void rdna4_v4_sampler_storage_release(RDNA4SamplerStorage *st);
 GARNET_INTERNAL_EXTERN void rdna4_v4_register_sampler_state(RDNA4SamplerState *s, uint64_t resId);
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN void rdna4_v4_reap_retired(void);
+GARNET_INTERNAL_EXTERN void rdna4_v4_reap_retired_if_pending(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_register_constexpr_sampler(const rdna4x_v4_constexpr_sampler_t *cs, VkSampler *outSamp, uint32_t *outIdx, NSError **err);
 GARNET_INTERNAL_EXTERN void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp);
 GARNET_INTERNAL_EXTERN void rdna4x_touch_hit(NSString *path, NSString *sha);

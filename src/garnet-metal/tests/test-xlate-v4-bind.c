@@ -132,7 +132,7 @@ static void test_bind_plan_parse_and_pack_compute(void) {
     uint32_t vals[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo si;
     const uint32_t tgLens[1] = { 4096u };
-    rdna4x_v4_spec_ctx_t sctx = { { 16u, 16u, 1u }, 0u, 0, tgLens, 1u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { 16u, 16u, 1u }, 0u, 0, tgLens, 1u, 1u, 1u, 0u, 0u };
     assert(rdna4x_v4_build_vk_spec(sp, &sctx, me, vals, &si) == 0);
     assert(si.mapEntryCount == 10u);
     assert(vals[3] == 256u && vals[4] == 0u && vals[5] == 16u && vals[6] == 16u && vals[7] == 1u && vals[9] == 4096u);
@@ -140,6 +140,18 @@ static void test_bind_plan_parse_and_pack_compute(void) {
     sctx.local_xyz[0] = 2u; sctx.local_xyz[1] = 2u; sctx.local_xyz[2] = 128u; sctx.multi_region = 1;
     assert(rdna4x_v4_build_vk_spec(sp, &sctx, me, vals, &si) == 0);
     assert(vals[3] == 512u && vals[4] == 1u && vals[5] == 512u && vals[6] == 1u && vals[7] == 1u && vals[8] == 1u);
+
+    /* SparseTexture specialization resolves slots 0..63 and 64..127 from sparse_tex_mask_{lo,hi}. */
+    rdna4x_v4_stage_plan_t sparseStage;
+    memset(&sparseStage, 0, sizeof sparseStage);
+    sparseStage.nspec = 3u;
+    sparseStage.spec[0] = (rdna4x_v4_stage_spec_t){ 0u, RDNA4X_V4_SPEC_SPARSE_TEXTURE, 0u, 0u };
+    sparseStage.spec[1] = (rdna4x_v4_stage_spec_t){ 1u, RDNA4X_V4_SPEC_SPARSE_TEXTURE, 5u, 0u };
+    sparseStage.spec[2] = (rdna4x_v4_stage_spec_t){ 2u, RDNA4X_V4_SPEC_SPARSE_TEXTURE, 70u, 0u };
+    sctx.sparse_tex_mask_lo = (1ull << 0);
+    sctx.sparse_tex_mask_hi = (1ull << 6);
+    assert(rdna4x_v4_build_vk_spec(&sparseStage, &sctx, me, vals, &si) == 0);
+    assert(si.mapEntryCount == 3u && vals[0] == 1u && vals[1] == 0u && vals[2] == 1u);
 
     /* Constexpr sampler CI preserves reduction mode chain. */
     VkSamplerReductionModeCreateInfo red;
@@ -478,6 +490,18 @@ static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
         assert(rdna4x_v4_retire_pop(&rr, 50u, &got) == 1 && got.index == i);
     }
     assert(rdna4x_v4_retire_pop(&rr, 50u, &got) == 0 && rdna4x_v4_retire_pending(&rr) == 30u);
+    /* Deferred texture handles preserve FIFO view -> image -> memory order at stamp 90. */
+    assert(rdna4x_v4_retire_push(&rr, (rdna4x_v4_retire_entry_t){ 90u, RDNA4X_V4_RETIRE_IMAGE_VIEW, 0u, { 0x101u, 0x102u, 0u, 0u } }) == 1);
+    assert(rdna4x_v4_retire_push(&rr, (rdna4x_v4_retire_entry_t){ 90u, RDNA4X_V4_RETIRE_IMAGE, 0u, { 0x201u, 0u, 0u, 0u } }) == 1);
+    assert(rdna4x_v4_retire_push(&rr, (rdna4x_v4_retire_entry_t){ 90u, RDNA4X_V4_RETIRE_MEMORY, 0u, { 0x301u, 0u, 0u, 0u } }) == 1);
+    for (uint32_t i = 51u; i <= 80u; i++) {
+        assert(rdna4x_v4_retire_pop(&rr, 89u, &got) == 1 && got.index == i);
+    }
+    assert(rdna4x_v4_retire_pop(&rr, 89u, &got) == 0 && rdna4x_v4_retire_pending(&rr) == 3u);
+    assert(rdna4x_v4_retire_pop(&rr, 90u, &got) == 1 && got.kind == RDNA4X_V4_RETIRE_IMAGE_VIEW && got.handles[0] == 0x101u && got.handles[1] == 0x102u);
+    assert(rdna4x_v4_retire_pop(&rr, 90u, &got) == 1 && got.kind == RDNA4X_V4_RETIRE_IMAGE && got.handles[0] == 0x201u);
+    assert(rdna4x_v4_retire_pop(&rr, 90u, &got) == 1 && got.kind == RDNA4X_V4_RETIRE_MEMORY && got.handles[0] == 0x301u);
+    assert(rdna4x_v4_retire_pending(&rr) == 0u);
     rdna4x_v4_retire_destroy(&rr);
 
     /* 6. Integer sampler variant forces NEAREST + INT border colors and clears aniso/compare/unnorm. */
