@@ -1849,6 +1849,8 @@ GARNET_INTERNAL_EXTERN void rdna4_fence_close(uint64_t s);
 GARNET_INTERNAL_EXTERN BOOL rdna4_dp_give(VkDescriptorPool dp);
 GARNET_INTERNAL_EXTERN void rdna4_dp_created(void);
 GARNET_INTERNAL_EXTERN VkDescriptorPool rdna4_dp_take(void);
+GARNET_INTERNAL_EXTERN VkResult rdna4_dp_create_tiered(VkDescriptorPool *out);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_dp_prewarm(uint32_t n);
 GARNET_INTERNAL_EXTERN BOOL rdna4_cmd_pool_active(void);
 GARNET_INTERNAL_EXTERN VkResult rdna4_fence_take(VkFence *out);
 GARNET_INTERNAL_EXTERN void rdna4_fence_give(VkFence f);

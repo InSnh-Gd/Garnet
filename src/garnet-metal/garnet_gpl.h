@@ -78,4 +78,38 @@ static inline uint64_t garnet_gpl_vslib_key(uint32_t topo, uint32_t rflags,
     return (uint64_t)tc | ((uint64_t)krf << 8);
 }
 
+/* Vulkan VkShaderStageFlagBits numeric constants (validated statically in garnet_pipelines.m). */
+#define GARNET_VK_STAGE_VERTEX_BIT       0x00000001u
+#define GARNET_VK_STAGE_TESS_EVAL_BIT    0x00000004u
+#define GARNET_VK_STAGE_FRAGMENT_BIT     0x00000010u
+
+typedef struct {
+    uint32_t stageFlags;
+    uint32_t offset;
+    uint32_t size;
+} garnet_gpl_pc_range_t;
+
+/* Shared push-constant range builder for both render PSO init and GPL fragment prewarm
+ * so both construct identical VkPipelineLayout push-constant masks and sizes. */
+static inline garnet_gpl_pc_range_t garnet_gpl_push_range_raw(uint32_t vsPc, uint32_t fsPc, uint32_t vsStage) {
+    garnet_gpl_pc_range_t r = { 0u, 0u, 0u };
+    if (vsPc) {
+        r.stageFlags |= vsStage;
+        r.size = vsPc;
+    }
+    if (fsPc) {
+        r.stageFlags |= GARNET_VK_STAGE_FRAGMENT_BIT;
+        if (fsPc > r.size) r.size = fsPc;
+    }
+    return r;
+}
+
+#if defined(VK_VERSION_1_0)
+static inline VkPushConstantRange garnet_gpl_push_range(uint32_t vsPc, uint32_t fsPc, VkShaderStageFlags vsStage) {
+    garnet_gpl_pc_range_t r = garnet_gpl_push_range_raw(vsPc, fsPc, (uint32_t)vsStage);
+    VkPushConstantRange out = { (VkShaderStageFlags)r.stageFlags, r.offset, r.size };
+    return out;
+}
+#endif
+
 #endif

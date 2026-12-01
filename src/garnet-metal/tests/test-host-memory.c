@@ -391,9 +391,38 @@ static void suite_pool(void) {
           rdna4p_alloc(&p, 1, 1 * MIB, 256, 0, &r) == RDNA4P_R_DIRECT &&
           rdna4p_alloc(&p, 1, 100 * MIB, 256, 0, &r) == RDNA4P_R_DIRECT &&
           (rdna4p_free_sub(&p, 1, 0, 4096, 0), rdna4p_free_whole(&p, 1, 1 * MIB, (void *)1, NULL, 0) == 0) &&
-          (rdna4p_done(&p, 1), rdna4p_h_push(&p, 5, 32) == 0 && rdna4p_h_pop(&p) == 0 && rdna4p_h_count(&p) == 0) &&
+          (rdna4p_done(&p, 1), rdna4p_h_push(&p, 5, 32) == 0 && rdna4p_h_push_ready(&p, 5, 32) == 0 && rdna4p_h_pop(&p) == 0 && rdna4p_h_count(&p) == 0) &&
           !p.nsl && !p.nrc && !p.nd && !p.nrl && !p.subAlloc && !p.subFree && !p.recMiss && !p.avoided && !p.directAlloc && !p.slabNew);
     rdna4p_destroy(&p); CHECK("pool off stays off", p.on == 0);
+
+    // Prewarm handle queue: rdna4p_h_push_ready respects cap and !on, rejects 0, and pops ahead of parked entries.
+    {
+        rdna4p_init(&p, 1);
+        CHECK("pool h_push_ready rejects 0", rdna4p_h_push_ready(&p, 0, 32) == 0);
+        uint64_t sb = rdna4p_submit(&p);
+        CHECK("pool park one handle behind active submit",
+              rdna4p_h_push(&p, 0xA01u, 32) == 1 && rdna4p_h_pop(&p) == 0);
+        CHECK("pool push_ready inserts ahead of parked entry and pops immediately",
+              rdna4p_h_push_ready(&p, 0xB01u, 32) == 1 &&
+              rdna4p_h_push_ready(&p, 0xB02u, 32) == 1 &&
+              rdna4p_h_count(&p) == 3u &&
+              rdna4p_h_pop(&p) == 0xB02u &&
+              rdna4p_h_pop(&p) == 0xB01u &&
+              rdna4p_h_pop(&p) == 0);
+        // Push ready into non-zero hh slot after pops, then fill to cap 32.
+        CHECK("pool push_ready reuses hh>0 front slot",
+              rdna4p_h_push_ready(&p, 0xB03u, 32) == 1 &&
+              rdna4p_h_pop(&p) == 0xB03u &&
+              rdna4p_h_pop(&p) == 0);
+        rdna4p_done(&p, sb);
+        CHECK("pool parked handle pops once fence completes",
+              rdna4p_h_pop(&p) == 0xA01u && rdna4p_h_count(&p) == 0u);
+        for (uint64_t i = 1; i <= 32; i++)
+            CHECK("pool push_ready fills to cap 32", rdna4p_h_push_ready(&p, 0xC00u + i, 32) == 1);
+        CHECK("pool push_ready refuses past cap 32",
+              rdna4p_h_push_ready(&p, 0xD00u, 32) == 0 && rdna4p_h_count(&p) == 32u);
+        rdna4p_destroy(&p);
+    }
 
     { rdna4p_init(&p, 1); srand(23);
       enum { NL = 300, NF = 4000 };

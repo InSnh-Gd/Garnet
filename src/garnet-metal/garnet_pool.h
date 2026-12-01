@@ -280,10 +280,47 @@ static inline void rdna4p_flush(rdna4p_pool *p, uint64_t now) { rdna4p_trim_x(p,
 // ---- (d) fence-gated handle FIFO (descriptor pools) ----------------------------------------------------------------------------------
 // push: 0 when the list already holds `cap` handles (the caller destroys it). pop: the oldest handle whose stamp is cleared, or 0.
 static inline int rdna4p_h_push(rdna4p_pool *p, uint64_t h, size_t cap) {
-    if (!p->on || p->hn - p->hh >= cap) return 0;
+    if (!p->on || !h || p->hn - p->hh >= cap) return 0;
     if (p->hh && p->hn == p->hc) { memmove(p->hv, &p->hv[p->hh], (p->hn - p->hh) * sizeof *p->hv); memmove(p->hs, &p->hs[p->hh], (p->hn - p->hh) * sizeof *p->hs); p->hn -= p->hh; p->hh = 0; }
-    if (p->hn == p->hc) { p->hc = p->hc ? p->hc * 2 : 16; p->hv = (uint64_t *)realloc(p->hv, p->hc * sizeof *p->hv); p->hs = (uint64_t *)realloc(p->hs, p->hc * sizeof *p->hs); }
+    if (p->hn == p->hc) {
+        size_t ncap = p->hc ? p->hc * 2 : 16;
+        uint64_t *nv = (uint64_t *)realloc(p->hv, ncap * sizeof *p->hv);
+        if (!nv) return 0;
+        p->hv = nv;
+        uint64_t *ns = (uint64_t *)realloc(p->hs, ncap * sizeof *p->hs);
+        if (!ns) return 0;
+        p->hs = ns;
+        p->hc = ncap;
+    }
     p->hv[p->hn] = h; p->hs[p->hn] = p->submitted; p->hn++; return 1;
+}
+// Inserts an already-idle handle (stamp 0) at the head so it pops immediately ahead of fence-parked handles.
+static inline int rdna4p_h_push_ready(rdna4p_pool *p, uint64_t h, size_t cap) {
+    if (!p->on || !h || p->hn - p->hh >= cap) return 0;
+    if (p->hh > 0) {
+        p->hh--;
+        p->hv[p->hh] = h;
+        p->hs[p->hh] = 0;
+        return 1;
+    }
+    if (p->hn == p->hc) {
+        size_t ncap = p->hc ? p->hc * 2 : 16;
+        uint64_t *nv = (uint64_t *)realloc(p->hv, ncap * sizeof *p->hv);
+        if (!nv) return 0;
+        p->hv = nv;
+        uint64_t *ns = (uint64_t *)realloc(p->hs, ncap * sizeof *p->hs);
+        if (!ns) return 0;
+        p->hs = ns;
+        p->hc = ncap;
+    }
+    if (p->hn > 0) {
+        memmove(&p->hv[1], &p->hv[0], p->hn * sizeof *p->hv);
+        memmove(&p->hs[1], &p->hs[0], p->hn * sizeof *p->hs);
+    }
+    p->hv[0] = h;
+    p->hs[0] = 0;
+    p->hn++;
+    return 1;
 }
 static inline uint64_t rdna4p_h_pop(rdna4p_pool *p) {
     if (p->on && p->hh < p->hn && p->hs[p->hh] <= p->completed) { uint64_t h = p->hv[p->hh++]; if (p->hh == p->hn) p->hh = p->hn = 0; p->dpReuse++; p->avoided++; return h; }

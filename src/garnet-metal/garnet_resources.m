@@ -9,6 +9,7 @@
 #include "garnet_buffer_ranges.h"
 #include "garnet_buffer_trace.h"
 #include "garnet_resources_internal.h"
+#include "garnet_rt_internal.h"
 #include <execinfo.h>
 
 #include "garnet_mtl4_pure.h"
@@ -319,6 +320,53 @@ GARNET_INTERNAL VkDescriptorPool rdna4_dp_take(void) {   // VK_NULL_HANDLE: none
     if (!dp) return VK_NULL_HANDLE;
     if (RDNA4P.rdp(RDNA4R.dev, dp, 0) != VK_SUCCESS) { vkDestroyDescriptorPool(RDNA4R.dev, dp, NULL); return VK_NULL_HANDLE; }
     return dp;
+}
+// Tiered VkDescriptorPool allocation shared by rdna4AllocSet and startup prewarm: degrades maxSets
+// from 256 -> 64 -> 16 under memory pressure so a single command buffer does not fail the frame.
+GARNET_INTERNAL VkResult rdna4_dp_create_tiered(VkDescriptorPool *out) {
+    if (!out || !RDNA4R.dev) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    static const uint32_t sets[3] = { 256, 64, 16 }, div[3] = { 1, 4, 16 };
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (int tier = 0; tier < 3; tier++) {
+        VkDescriptorPoolSize sz[10] = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256 / div[tier] },
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_SAMPLER, 512 / div[tier] },
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256 / div[tier] }, { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 256 / div[tier] },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256 / div[tier] },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 / div[tier] } };
+        uint32_t nsz = rdna4_rt_descriptor_pool_append(sz, 9u, 10u, div[tier]);
+        VkDescriptorPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = sets[tier],
+                                          .poolSizeCount = nsz, .pPoolSizes = sz };
+        r = vkCreateDescriptorPool(RDNA4R.dev, &pc, NULL, out);
+        if (r == VK_SUCCESS) return VK_SUCCESS;
+        *out = VK_NULL_HANDLE;
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) break;
+    }
+    return r;
+}
+GARNET_INTERNAL uint32_t rdna4_dp_prewarm(uint32_t n) {
+    if (!RDNA4P.on || !RDNA4P.rdp || !RDNA4R.dev || n == 0u) return 0u;
+    uint32_t made = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        pthread_mutex_lock(&RDNA4P.mu);
+        size_t have = rdna4p_h_count(&RDNA4P.p);
+        pthread_mutex_unlock(&RDNA4P.mu);
+        if (have >= 32u) break;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        if (rdna4_dp_create_tiered(&dp) != VK_SUCCESS || !dp) break;
+        pthread_mutex_lock(&RDNA4P.mu);
+        int pushed = rdna4p_h_push_ready(&RDNA4P.p, (uint64_t)(uintptr_t)dp, 32u);
+        if (pushed) RDNA4P.p.dpCreate++;
+        pthread_mutex_unlock(&RDNA4P.mu);
+        if (!pushed) {
+            vkDestroyDescriptorPool(RDNA4R.dev, dp, NULL);
+            break;
+        }
+        made++;
+    }
+    if (made) RDNA4LOG("T1 pool: prewarmed %u descriptor pool(s)", made);
+    return made;
 }
 
 static BOOL rdna4_fence_pool_active(void) {

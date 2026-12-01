@@ -1,4 +1,7 @@
 // Host ASan+UBSan unit + contract test for garnet_gpl.h and GPL + EDS1/2/3 wiring.
+#if __has_include(<vulkan/vulkan_core.h>)
+#include <vulkan/vulkan_core.h>
+#endif
 #include "garnet_gpl.h"
 
 #include <stdio.h>
@@ -79,6 +82,31 @@ int main(void) {
     uint64_t km_exp = 3ull | (2ull << 8) | (1ull << 16) | (0xABCDull << 24) | (0x15ull << 56);
     check(km == km_exp, "monolithic key matches exact legacy layout");
 
+    // 3b. Push-constant range builder truth table (shared by init and prewarm)
+    {
+        garnet_gpl_pc_range_t r0 = garnet_gpl_push_range_raw(0u, 0u, GARNET_VK_STAGE_VERTEX_BIT);
+        check(r0.stageFlags == 0u && r0.offset == 0u && r0.size == 0u, "push_range none -> empty");
+        garnet_gpl_pc_range_t rv = garnet_gpl_push_range_raw(32u, 0u, GARNET_VK_STAGE_VERTEX_BIT);
+        check(rv.stageFlags == GARNET_VK_STAGE_VERTEX_BIT && rv.offset == 0u && rv.size == 32u, "push_range VS only");
+        garnet_gpl_pc_range_t rf = garnet_gpl_push_range_raw(0u, 48u, GARNET_VK_STAGE_VERTEX_BIT);
+        check(rf.stageFlags == GARNET_VK_STAGE_FRAGMENT_BIT && rf.offset == 0u && rf.size == 48u, "push_range FS only");
+        garnet_gpl_pc_range_t rb1 = garnet_gpl_push_range_raw(64u, 16u, GARNET_VK_STAGE_VERTEX_BIT);
+        check(rb1.stageFlags == (GARNET_VK_STAGE_VERTEX_BIT | GARNET_VK_STAGE_FRAGMENT_BIT) && rb1.offset == 0u && rb1.size == 64u,
+              "push_range VS > FS merges flags and takes max size");
+        garnet_gpl_pc_range_t rb2 = garnet_gpl_push_range_raw(16u, 80u, GARNET_VK_STAGE_VERTEX_BIT);
+        check(rb2.stageFlags == (GARNET_VK_STAGE_VERTEX_BIT | GARNET_VK_STAGE_FRAGMENT_BIT) && rb2.offset == 0u && rb2.size == 80u,
+              "push_range FS > VS merges flags and takes max size");
+        garnet_gpl_pc_range_t rt = garnet_gpl_push_range_raw(24u, 24u, GARNET_VK_STAGE_TESS_EVAL_BIT);
+        check(rt.stageFlags == (GARNET_VK_STAGE_TESS_EVAL_BIT | GARNET_VK_STAGE_FRAGMENT_BIT) && rt.size == 24u,
+              "push_range preserves tessellation eval stage");
+#if defined(VK_VERSION_1_0)
+        VkPushConstantRange vkr = garnet_gpl_push_range(32u, 64u, VK_SHADER_STAGE_VERTEX_BIT);
+        check(vkr.stageFlags == (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) &&
+              vkr.offset == 0u && vkr.size == 64u,
+              "VkPushConstantRange garnet_gpl_push_range matches Vulkan types");
+#endif
+    }
+
     // 4. Source contract checks
     char *be = slurp("garnet_backend.m");
     char *pi = slurp("garnet_pipelines.m");
@@ -106,6 +134,21 @@ int main(void) {
               strstr(pi, "0fddae4cfb947d265b833f525390d8eb9efb806d99d54a83f5af8248dae6cc3c") != NULL &&
               strstr(pi, "rdna4_pc_save(\"prewarm\")") != NULL,
               "garnet_pipelines.m pre-warms all 4 giant spvcache shaders and persists cache on miss");
+        {
+            const char *firstPush = strstr(pi, "garnet_gpl_push_range(");
+            const char *secondPush = firstPush ? strstr(firstPush + 1, "garnet_gpl_push_range(") : NULL;
+            check(firstPush != NULL && secondPush != NULL,
+                  "both PSO init and GPL prewarm build push constants via garnet_gpl_push_range");
+        }
+        check(strstr(pi, "rdna4_pc_maybe_save_after_compile(rdna4_now() - tInit, \"gfx-pipeline-init\")") != NULL &&
+              strstr(pi, "QOS_CLASS_USER_INITIATED") != NULL &&
+              strstr(pi, "QOS_CLASS_UTILITY") != NULL,
+              "garnet_pipelines.m triggers incremental PSO-init save and USER_INITIATED->UTILITY prewarm QoS");
+        check(strstr(be, "MESA_SHADER_CACHE_DISABLE") != NULL &&
+              strstr(be, "rdna4_dp_prewarm(2u)") != NULL &&
+              strstr(be, "rdna4pc_derive_key_v3(") != NULL &&
+              strstr(be, "rdna4pc_over_cap(") != NULL,
+              "garnet_backend.m wires Mesa cache disable, WS pool prewarm, v3 key derivation, and cap warning");
         check(strstr(cm, "RDNA4R.cmdSetCullMode(cmd, cull)") != NULL &&
               strstr(cm, "RDNA4R.cmdSetFrontFace(cmd, front)") != NULL &&
               strstr(cm, "RDNA4R.cmdSetPrimitiveTopology(cmd, topo)") != NULL &&

@@ -1451,37 +1451,50 @@ GARNET_INTERNAL void rdna4_quarantine(id resources, VkResult fault) {
     RDNA4LOG_ERR("GPU work unresolved (%d): retaining resources until process exit; further submissions disabled", fault);
 }
 
-static struct { char path[300]; uint8_t key[32], uuid[16]; uint32_t vendor, device; BOOL save; uint64_t lastHash, savedPipes, lastSaveNs; pthread_mutex_t mu; } RDNA4PC = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct { char path[300]; uint8_t key[32], uuid[16]; uint32_t vendor, device; BOOL save, capWarned; uint64_t lastHash, savedPipes, lastSaveNs; pthread_mutex_t mu; } RDNA4PC = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
-static BOOL rdna4_pc_derive_key(void) {
+static BOOL rdna4_pc_derive_key(const VkPhysicalDeviceProperties *pp) {
+    if (!pp) return NO;
     NSBundle *b = [NSBundle bundleForClass:[GarnetDevice class]];
     NSString *lib = [[b resourcePath] stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
-    NSData *backend = [NSData dataWithContentsOfFile:lib options:NSDataReadingMappedIfSafe error:NULL];
-    if (!backend.length || backend.length > UINT32_MAX) return NO;
-    // Vulkan keys pipeline inputs itself; a Metal bundle rebuild does not change cached RADV machine code.
-    static const char domain[] = "rdna4-vulkan-pipeline-cache-v2";
-    uint8_t material[sizeof domain - 1 + CC_SHA256_DIGEST_LENGTH];
-    memcpy(material, domain, sizeof domain - 1);
-    CC_SHA256(backend.bytes, (CC_LONG)backend.length, material + sizeof domain - 1);
-    CC_SHA256(material, sizeof material, RDNA4PC.key);
-    return YES;
+    const char *p = lib.fileSystemRepresentation;
+    struct stat st;
+    uint8_t libUuid[16];
+    // Hash RADV Mach-O LC_UUID + byte size + Vulkan pipelineCacheUUID/vendor/device without reading the full binary.
+    if (!p || stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || !rdna4x_file_uuid(p, libUuid))
+        return NO;
+    return rdna4pc_derive_key_v3(RDNA4PC.key, libUuid, (uint64_t)st.st_size,
+                                 pp->pipelineCacheUUID, pp->vendorID, pp->deviceID) ? YES : NO;
 }
-// Called from rdna4_radv_open_once after the device exists (class lock held). Never fails the open: no cache = pipelines compile as before.
-static void rdna4_pc_open(const VkPhysicalDeviceProperties *pp) {
-    if (!vkCreatePipelineCache || !vkGetPipelineCacheData) { RDNA4LOG("T2 pipeline cache: entry points not exposed by RADV, running without"); return; }
-    if (rdna4_sb_access_exists("/private/tmp/garnet-nopcache") || (rdna4_allow() && garnet_getenv("GARNET_NOPCACHE", "RDNA4M_NOPCACHE"))) { RDNA4LOG("T2 pipeline cache: disabled (kill file /private/tmp/garnet-nopcache or GARNET_NOPCACHE)"); return; }
-    memcpy(RDNA4PC.uuid, pp->pipelineCacheUUID, 16); RDNA4PC.vendor = pp->vendorID; RDNA4PC.device = pp->deviceID;
-    if (!rdna4_pc_derive_key()) { RDNA4LOG("T2 pipeline cache: backend identity unavailable, running without"); return; }
-    // GPU-apps G4: WindowServer and GARNET_ALLOW root tools use /private/var/tmp/garnet-pipecache.bin; any other (admitted application) process uses a file of its OWN under the
-    // user's cache directory (confstr _CS_DARWIN_USER_CACHE_DIR, the one cache directory a sandboxed GPU process may write) and has NO cache if that directory is unavailable (garnet_gate.h).
+static BOOL rdna4_pc_resolve_path(char pathOut[300], BOOL *saveOut) {
     const int pcls = rdna4g_class(rdna4_is_ws(), rdna4_allow());
     char ucd[1024]; ucd[0] = 0;
     if (pcls == RDNA4G_CLASS_OTHER) { const size_t cn = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd); if (cn == 0 || cn > sizeof ucd) ucd[0] = 0; }
     const char *envdirVal = rdna4_allow() ? garnet_getenv("GARNET_PCACHE_DIR", "RDNA4M_PCACHE_DIR") : NULL;
     const char *envdir = envdirVal ? envdirVal : NULL;
     const int vtw = (pcls != RDNA4G_CLASS_OTHER) ? (rdna4_sb_can_write("/private/var/tmp") && access("/private/var/tmp", W_OK) == 0) : 0;
-    if (!rdna4g_pcache_path(RDNA4PC.path, sizeof RDNA4PC.path, pcls, envdir, vtw, ucd, getprogname())) { RDNA4LOG("T2 pipeline cache: no cache directory for this process (user cache dir unavailable), running without"); return; }
-    RDNA4PC.save = rdna4g_pcache_save(pcls, (rdna4_allow() && garnet_getenv("GARNET_PCACHE_SAVE", "RDNA4M_PCACHE_SAVE")) ? 1 : 0) ? YES : NO;   // WindowServer and an application write (its own file); a root tool only with GARNET_PCACHE_SAVE: its file would block WindowServer's rename in the sticky dir
+    if (!rdna4g_pcache_path(pathOut, 300, pcls, envdir, vtw, ucd, getprogname())) return NO;
+    if (saveOut) *saveOut = rdna4g_pcache_save(pcls, (rdna4_allow() && garnet_getenv("GARNET_PCACHE_SAVE", "RDNA4M_PCACHE_SAVE")) ? 1 : 0) ? YES : NO;
+    return YES;
+}
+static BOOL rdna4_pc_policy_on(void) {
+    if (rdna4_sb_access_exists("/private/tmp/garnet-nopcache") || (rdna4_allow() && garnet_getenv("GARNET_NOPCACHE", "RDNA4M_NOPCACHE"))) return NO;
+    char tmp[300];
+    return rdna4_pc_resolve_path(tmp, NULL);
+}
+// Called from rdna4_radv_open_once after the device exists (class lock held). Never fails the open: no cache = pipelines compile as before.
+static void rdna4_pc_open(const VkPhysicalDeviceProperties *pp) {
+    if (!vkCreatePipelineCache || !vkGetPipelineCacheData) { RDNA4LOG("T2 pipeline cache: entry points not exposed by RADV, running without"); return; }
+    if (rdna4_sb_access_exists("/private/tmp/garnet-nopcache") || (rdna4_allow() && garnet_getenv("GARNET_NOPCACHE", "RDNA4M_NOPCACHE"))) { RDNA4LOG("T2 pipeline cache: disabled (kill file /private/tmp/garnet-nopcache or GARNET_NOPCACHE)"); return; }
+    memcpy(RDNA4PC.uuid, pp->pipelineCacheUUID, 16); RDNA4PC.vendor = pp->vendorID; RDNA4PC.device = pp->deviceID;
+    uint64_t tk0 = rdna4_now();
+    BOOL keyOk = rdna4_pc_derive_key(pp);
+    uint64_t dtKey = rdna4_now() - tk0;
+    if (!keyOk) { RDNA4LOG("T2 pipeline cache: backend identity unavailable, running without"); return; }
+    // GPU-apps G4: WindowServer and GARNET_ALLOW root tools use /private/var/tmp/garnet-pipecache.bin; any other (admitted application) process uses a file of its OWN under the
+    // user's cache directory (confstr _CS_DARWIN_USER_CACHE_DIR, the one cache directory a sandboxed GPU process may write) and has NO cache if that directory is unavailable (garnet_gate.h).
+    const int pcls = rdna4g_class(rdna4_is_ws(), rdna4_allow());
+    if (!rdna4_pc_resolve_path(RDNA4PC.path, &RDNA4PC.save)) { RDNA4LOG("T2 pipeline cache: no cache directory for this process (user cache dir unavailable), running without"); return; }
     char marker[sizeof RDNA4PC.path + 16]; snprintf(marker, sizeof marker, "%s.loading", RDNA4PC.path);
     if (access(marker, F_OK) == 0) { unlink(RDNA4PC.path); unlink(marker); RDNA4LOG("T2 pipeline cache: a previous load never finished (%s present): cache file discarded", marker); }
     const uint64_t maxPay = rdna4pc_max_payload(rdna4_is_ws() ? 1 : 0);
@@ -1528,7 +1541,7 @@ static void rdna4_pc_open(const VkPhysicalDeviceProperties *pp) {
     }
     if (r != VK_SUCCESS) { RDNA4R.pc = VK_NULL_HANDLE; RDNA4LOG("T2 pipeline cache: vkCreatePipelineCache = %d, running without", r); free(buf); return; }
     if (payload && !seeded) RDNA4PC.lastHash = rdna4pc_fnv(payload, plen);
-    RDNA4LOG("T2 pipeline cache: %p created from %s in %.2f ms (initialData %zu B%s); key %02x%02x%02x%02x uuid %02x%02x%02x%02x", (void *)RDNA4R.pc, RDNA4PC.path, (double)dt / 1e6, plen, payload ? ", ACCEPTED" : ", none",
+    RDNA4LOG("T2 pipeline cache: %p created from %s in %.2f ms (key %.2f ms, initialData %zu B%s); key %02x%02x%02x%02x uuid %02x%02x%02x%02x", (void *)RDNA4R.pc, RDNA4PC.path, (double)dt / 1e6, (double)dtKey / 1e6, plen, payload ? ", ACCEPTED" : ", none",
            RDNA4PC.key[0], RDNA4PC.key[1], RDNA4PC.key[2], RDNA4PC.key[3], RDNA4PC.uuid[0], RDNA4PC.uuid[1], RDNA4PC.uuid[2], RDNA4PC.uuid[3]);
     free(buf);
 }
@@ -1540,23 +1553,32 @@ GARNET_INTERNAL void rdna4_pc_save(const char *why) {
     if (np == RDNA4PC.savedPipes) { pthread_mutex_unlock(&RDNA4PC.mu); return; }
     RDNA4PC.savedPipes = np;   // retried only when another pipeline appears (no log spam on a persistent write failure)
     uint64_t t0 = rdna4_now(); size_t sz = 0; uint8_t *buf = NULL;
-    if (vkGetPipelineCacheData(RDNA4R.dev, RDNA4R.pc, &sz, NULL) == VK_SUCCESS && sz >= 32 && (uint64_t)sz <= maxPay && (buf = malloc(sizeof(rdna4pc_hdr) + sz))) {
-        VkResult r = vkGetPipelineCacheData(RDNA4R.dev, RDNA4R.pc, &sz, buf + sizeof(rdna4pc_hdr));
-        if (r == VK_SUCCESS && rdna4pc_vk_header_ok(buf + sizeof(rdna4pc_hdr), sz, RDNA4PC.uuid, RDNA4PC.vendor, RDNA4PC.device)) {
-            uint64_t h = rdna4pc_fnv(buf + sizeof(rdna4pc_hdr), sz);
-            if (h == RDNA4PC.lastHash) { RDNA4PC.lastSaveNs = rdna4_now(); free(buf); pthread_mutex_unlock(&RDNA4PC.mu); return; }   // nothing new in the cache
-            rdna4pc_hdr hd; rdna4pc_fill(&hd, RDNA4PC.key, RDNA4PC.uuid, RDNA4PC.vendor, RDNA4PC.device, buf + sizeof hd, sz); memcpy(buf, &hd, sizeof hd);
-            char tmp[sizeof RDNA4PC.path + 24]; snprintf(tmp, sizeof tmp, "%s.tmp.%d", RDNA4PC.path, (int)getpid());
-            int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644); BOOL ok = NO; int en = 0;
-            if (fd >= 0) {
-                size_t put = 0, tot = sizeof hd + sz; while (put < tot) { ssize_t n = write(fd, buf + put, tot - put); if (n <= 0) break; put += (size_t)n; }
-                ok = put == tot && fsync(fd) == 0; en = errno; close(fd);
-                if (ok && rename(tmp, RDNA4PC.path) != 0) { ok = NO; en = errno; }
-                if (!ok) unlink(tmp);
-            } else en = errno;
-            if (ok) { RDNA4PC.lastHash = h; RDNA4PC.lastSaveNs = rdna4_now(); RDNA4LOG("T2 pipeline cache: SAVED %zu B to %s (%s; %llu pipelines created so far) in %.2f ms", sizeof hd + sz, RDNA4PC.path, why, (unsigned long long)np, (double)(rdna4_now() - t0) / 1e6); }
-            else RDNA4LOG_WARN("T2 pipeline cache: save to %s FAILED (errno %d)", RDNA4PC.path, en);
-        } else RDNA4LOG_WARN("T2 pipeline cache: vkGetPipelineCacheData = %d / header check failed, not saved", r);
+    if (vkGetPipelineCacheData(RDNA4R.dev, RDNA4R.pc, &sz, NULL) == VK_SUCCESS && sz >= 32) {
+        if (rdna4pc_over_cap((uint64_t)sz, maxPay)) {
+            if (!RDNA4PC.capWarned) {
+                RDNA4PC.capWarned = YES;
+                RDNA4LOG_WARN("T2 pipeline cache: %zu B exceeds the %llu B cap; not saved (pipelines %llu)",
+                              sz, (unsigned long long)maxPay, (unsigned long long)np);
+            }
+        } else if ((buf = malloc(sizeof(rdna4pc_hdr) + sz))) {
+            RDNA4PC.capWarned = NO;
+            VkResult r = vkGetPipelineCacheData(RDNA4R.dev, RDNA4R.pc, &sz, buf + sizeof(rdna4pc_hdr));
+            if (r == VK_SUCCESS && rdna4pc_vk_header_ok(buf + sizeof(rdna4pc_hdr), sz, RDNA4PC.uuid, RDNA4PC.vendor, RDNA4PC.device)) {
+                uint64_t h = rdna4pc_fnv(buf + sizeof(rdna4pc_hdr), sz);
+                if (h == RDNA4PC.lastHash) { RDNA4PC.lastSaveNs = rdna4_now(); free(buf); pthread_mutex_unlock(&RDNA4PC.mu); return; }   // nothing new in the cache
+                rdna4pc_hdr hd; rdna4pc_fill(&hd, RDNA4PC.key, RDNA4PC.uuid, RDNA4PC.vendor, RDNA4PC.device, buf + sizeof hd, sz); memcpy(buf, &hd, sizeof hd);
+                char tmp[sizeof RDNA4PC.path + 24]; snprintf(tmp, sizeof tmp, "%s.tmp.%d", RDNA4PC.path, (int)getpid());
+                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644); BOOL ok = NO; int en = 0;
+                if (fd >= 0) {
+                    size_t put = 0, tot = sizeof hd + sz; while (put < tot) { ssize_t n = write(fd, buf + put, tot - put); if (n <= 0) break; put += (size_t)n; }
+                    ok = put == tot && fsync(fd) == 0; en = errno; close(fd);
+                    if (ok && rename(tmp, RDNA4PC.path) != 0) { ok = NO; en = errno; }
+                    if (!ok) unlink(tmp);
+                } else en = errno;
+                if (ok) { RDNA4PC.lastHash = h; RDNA4PC.lastSaveNs = rdna4_now(); RDNA4LOG("T2 pipeline cache: SAVED %zu B to %s (%s; %llu pipelines created so far) in %.2f ms", sizeof hd + sz, RDNA4PC.path, why, (unsigned long long)np, (double)(rdna4_now() - t0) / 1e6); }
+                else RDNA4LOG_WARN("T2 pipeline cache: save to %s FAILED (errno %d)", RDNA4PC.path, en);
+            } else RDNA4LOG_WARN("T2 pipeline cache: vkGetPipelineCacheData = %d / header check failed, not saved", r);
+        }
     }
     free(buf);
     pthread_mutex_unlock(&RDNA4PC.mu);
@@ -1710,6 +1732,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
     rdna4_argument_limit_result seenResult =
         RDNA4_ARGUMENT_LIMIT_RESULT_CROSSCHECK_UNAVAILABLE;
     int sourceMatches = 0;
+    BOOL pcPolicyOn = NO;
     {
         NSString *dir = [[NSBundle bundleForClass:[GarnetDevice class]] resourcePath];
         NSString *path = [dir stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
@@ -1791,6 +1814,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                      RDNA4R.barPolicy.enable_nosam ? "ON" : "OFF", getenv("RADV_PERFTEST") ?: "-",
                      (unsigned long long)(RDNA4R.barPolicy.vram_surf_cap_bytes >> 20));
         }
+        // Suppress Mesa's duplicate disk cache when our persisted VkPipelineCache policy is active (overwrite=0 lets caller override).
+        pcPolicyOn = rdna4_pc_policy_on();
+        if (pcPolicyOn) setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
         VkResult r = rdna4_vkCreateInstance(&ici, NULL, &RDNA4R.inst);
         if (ai.apiVersion == VK_API_VERSION_1_4 && r == VK_ERROR_INCOMPATIBLE_DRIVER) {
             RDNA4LOG_WARN("radv: instance rejected Vulkan 1.4; keeping the Vulkan 1.3 path");
@@ -2619,7 +2645,10 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion), VK_API_VERSION_PATCH(pp.apiVersion),
                 requested14, RDNA4R.vulkan14Paths);
         rdna4_pc_open(&pp);
+        if (pcPolicyOn && !RDNA4R.pc)
+            RDNA4LOG_WARN("T2 pipeline cache: unavailable while MESA_SHADER_CACHE_DISABLE=true");
         rdna4_pool_latch();   // P1: reads /private/tmp/garnet-pool ONCE
+        if (rdna4_is_ws()) (void)rdna4_dp_prewarm(2u);
         rdna4_imp_latch();    // P4: reads the kill file /private/tmp/garnet-noimpcache ONCE (build 16: the cache is ON by default)
         rdna4_vs_latch();     // Phase B: WindowServer OPTIMAL VRAM surface cache (kill file /private/tmp/garnet-no-vram-surf)
         rdna4_drawopt_latch();   // P5b: reads /private/tmp/garnet-drawopt ONCE

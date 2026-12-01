@@ -2720,28 +2720,7 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
             VkDescriptorPool reuse_ = rdna4_dp_take();   // P1: a fence-cleared, reset pool of an earlier command buffer (VK_NULL_HANDLE when OFF)
             if (reuse_) _pool = reuse_;
             else {
-                // A 256-set pool with room for 1024 storage buffers is RADV memory proportional to
-                // maxSets x descriptors. One such pool per command buffer can fail under memory
-                // pressure (login: many pipelines + imports at once) and a failed pool fails the
-                // whole command buffer, i.e. a frame is never drawn. Degrade the bound instead:
-                // the numbers are upper bounds, rdna4AllocSet already replaces an exhausted pool.
-                static const uint32_t sets[3] = { 256, 64, 16 }, div[3] = { 1, 4, 16 };
-                VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-                for (int tier = 0; tier < 3; tier++) {
-                    VkDescriptorPoolSize sz[10] = {
-                        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256 / div[tier] },
-                        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_SAMPLER, 512 / div[tier] },
-                        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256 / div[tier] }, { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 256 / div[tier] },
-                        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024 / div[tier] }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256 / div[tier] },
-                        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 / div[tier] } };
-                    uint32_t nsz = rdna4_rt_descriptor_pool_append(sz, 9u, 10u, div[tier]);
-                    VkDescriptorPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = sets[tier],
-                                                      .poolSizeCount = nsz, .pPoolSizes = sz };
-                    r = vkCreateDescriptorPool(RDNA4R.dev, &pc, NULL, &_pool);
-                    if (r == VK_SUCCESS) break;
-                    _pool = VK_NULL_HANDLE;
-                    if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) break;
-                }
+                VkResult r = rdna4_dp_create_tiered(&_pool);
                 if (r != VK_SUCCESS) { [self rdna4Fail:[NSString stringWithFormat:@"vkCreateDescriptorPool = %d (all three pool sizes refused)", r]]; return VK_NULL_HANDLE; }
                 rdna4_dp_created();
             }

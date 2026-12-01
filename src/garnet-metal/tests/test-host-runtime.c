@@ -103,7 +103,59 @@ static void suite_t1(void) {
     CHECK("t1 pc inner vk uuid", rdna4pc_check(f, flen, key, uuid, 0x1002, 0x7550, &pp, &pl) == RDNA4PC_VKHDR);
     free(f); free(pay);
 
-    CHECK("t1 max payload bounds", rdna4pc_max_payload(1) == (32ULL << 20) && rdna4pc_max_payload(0) == (256ULL << 20));
+    CHECK("t1 max payload bounds", rdna4pc_max_payload(1) == (64ULL << 20) && rdna4pc_max_payload(0) == (256ULL << 20));
+    CHECK("t1 over_cap ws 64 MiB and app 256 MiB boundaries",
+          rdna4pc_over_cap(64ULL << 20, rdna4pc_max_payload(1)) == 0 &&
+          rdna4pc_over_cap((64ULL << 20) + 1ULL, rdna4pc_max_payload(1)) == 1 &&
+          rdna4pc_over_cap(256ULL << 20, rdna4pc_max_payload(0)) == 0 &&
+          rdna4pc_over_cap((256ULL << 20) + 1ULL, rdna4pc_max_payload(0)) == 1);
+    {
+        // Key v3: determinism, every single-field flip, fail-closed args, and rejection of v2-keyed files.
+        uint8_t lu1[16], lu2[16], pu1[16], pu2[16];
+        for (int i = 0; i < 16; i++) {
+            lu1[i] = (uint8_t)(0x10 + i);
+            lu2[i] = (uint8_t)(0x10 + i);
+            pu1[i] = (uint8_t)(0x80 + i);
+            pu2[i] = (uint8_t)(0x80 + i);
+        }
+        lu2[15] ^= 1u;
+        pu2[0] ^= 1u;
+        uint8_t kA[32], kB[32], kLibUuid[32], kLibSize[32], kPcUuid[32], kVendor[32], kDevice[32];
+        CHECK("t1 key v3 fail closed on null/zero size",
+              rdna4pc_derive_key_v3(NULL, lu1, 4096, pu1, 0x1002u, 0x7590u) == 0 &&
+              rdna4pc_derive_key_v3(kA, NULL, 4096, pu1, 0x1002u, 0x7590u) == 0 &&
+              rdna4pc_derive_key_v3(kA, lu1, 0, pu1, 0x1002u, 0x7590u) == 0 &&
+              rdna4pc_derive_key_v3(kA, lu1, 4096, NULL, 0x1002u, 0x7590u) == 0);
+        CHECK("t1 key v3 deterministic",
+              rdna4pc_derive_key_v3(kA, lu1, 123456789ULL, pu1, 0x1002u, 0x7590u) == 1 &&
+              rdna4pc_derive_key_v3(kB, lu1, 123456789ULL, pu1, 0x1002u, 0x7590u) == 1 &&
+              memcmp(kA, kB, 32) == 0);
+        CHECK("t1 key v3 flips on libUuid",
+              rdna4pc_derive_key_v3(kLibUuid, lu2, 123456789ULL, pu1, 0x1002u, 0x7590u) == 1 &&
+              memcmp(kA, kLibUuid, 32) != 0);
+        CHECK("t1 key v3 flips on libSize",
+              rdna4pc_derive_key_v3(kLibSize, lu1, 123456790ULL, pu1, 0x1002u, 0x7590u) == 1 &&
+              memcmp(kA, kLibSize, 32) != 0);
+        CHECK("t1 key v3 flips on pcUuid",
+              rdna4pc_derive_key_v3(kPcUuid, lu1, 123456789ULL, pu2, 0x1002u, 0x7590u) == 1 &&
+              memcmp(kA, kPcUuid, 32) != 0);
+        CHECK("t1 key v3 flips on vendor",
+              rdna4pc_derive_key_v3(kVendor, lu1, 123456789ULL, pu1, 0x1003u, 0x7590u) == 1 &&
+              memcmp(kA, kVendor, 32) != 0);
+        CHECK("t1 key v3 flips on device",
+              rdna4pc_derive_key_v3(kDevice, lu1, 123456789ULL, pu1, 0x1002u, 0x7591u) == 1 &&
+              memcmp(kA, kDevice, 32) != 0);
+        // A v2-keyed cache file is cleanly rejected with RDNA4PC_KEY under v3.
+        uint8_t v2Key[32];
+        memset(v2Key, 0x22, sizeof v2Key);
+        uint8_t pay3[64]; memset(pay3, 0x5A, sizeof pay3);
+        uint32_t vk3[4] = { 32, 1, 0x1002u, 0x7590u }; memcpy(pay3, vk3, 16); memcpy(pay3 + 16, pu1, 16);
+        uint8_t f3[sizeof(rdna4pc_hdr) + sizeof pay3];
+        rdna4pc_hdr h3; rdna4pc_fill(&h3, v2Key, pu1, 0x1002u, 0x7590u, pay3, sizeof pay3);
+        memcpy(f3, &h3, sizeof h3); memcpy(f3 + sizeof h3, pay3, sizeof pay3);
+        CHECK("t1 v2-keyed file rejected by v3 key with RDNA4PC_KEY",
+              rdna4pc_check_bounded(f3, sizeof f3, kA, pu1, 0x1002u, 0x7590u, rdna4pc_max_payload(1), &pp, &pl) == RDNA4PC_KEY);
+    }
     {
         uint8_t pay2[128]; memset(pay2, 0x3C, sizeof pay2);
         uint32_t vk2[4] = { 32, 1, 0x1002, 0x7590 }; memcpy(pay2, vk2, 16); memcpy(pay2 + 16, uuid, 16);
