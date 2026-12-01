@@ -331,7 +331,15 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
         } else if (b->source_kind == RDNA4X_V4_SET0_SRC_AS) {
             VkAccelerationStructureKHR h = VK_NULL_HANDLE;
             if (st && b->slot_index < RDNA4RTR_MAX_BUFFER_SLOTS && st->rt.as[b->slot_index]) {
-                GarnetASHandle *ash = [(id<GarnetASInternal>)st->rt.as[b->slot_index] rdna4CurrentHandle];
+                id<GarnetASInternal> asObj = (id<GarnetASInternal>)st->rt.as[b->slot_index];
+                const uint32_t depth = [asObj rdna4NestingDepth];
+                if (depth > 1u && !plan->uses_multi_level_rt) {
+                    [cb rdna4Fail:[NSString stringWithFormat:
+                        @"v4 multi-level acceleration structure (depth %u) requires a pipeline compiled with MSL 3.2 max_levels<3>",
+                        depth]];
+                    return NO;
+                }
+                GarnetASHandle *ash = [asObj rdna4CurrentHandle];
                 if (ash) h = ash->_vkAS;
             }
             if (!h) {

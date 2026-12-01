@@ -1728,6 +1728,7 @@ RDNA4_DNR(GarnetAccelerationStructure)
 
 - (uint32_t)rdna4AccelKind { return (uint32_t)[self rdna4MetaSnapshot].kind; }
 - (uint32_t)rdna4GeomIftBase { return [self rdna4MetaSnapshot].geom_ift_base; }
+- (uint32_t)rdna4NestingDepth { return [self rdna4MetaSnapshot].nesting_depth; }
 - (BOOL)rdna4IsBuilt { return [self rdna4MetaSnapshot].state != RDNA4RT_STATE_UNBUILT; }
 - (BOOL)rdna4AllowsRefit { return [self rdna4MetaSnapshot].allow_refit != 0u; }
 - (BOOL)rdna4AllowsCompaction { return [self rdna4MetaSnapshot].allow_compaction != 0u; }

@@ -133,12 +133,18 @@ static void test_dynamic_spec_mapping(void) {
     assert(vals[5] == 8u && vals[6] == 8u && vals[7] == 1u);
     assert(vals[8] == 0u && vals[9] == 4096u && vals[10] == 1024u);
 
-    /* 16x16x1 = 256 threads > 64 -> deep (DeepThreadgroup == 1, WorkgroupSize == 256,1,1). */
-    rdna4x_v4_dispatch_spec_t deep = { { 16u, 16u, 1u }, 0u, 1, tgLens, 2u };
+    /* 16x16x1 = 256 threads with Z=1 <= 64 -> shallow (no unnecessary flattening). */
+    rdna4x_v4_dispatch_spec_t shallow2d = { { 16u, 16u, 1u }, 0u, 1, tgLens, 2u };
+    assert(rdna4x_v4_build_spec_values(entries, 11u, &shallow2d, ids, vals, 16u, &count) == 0);
+    assert(vals[3] == 256u && vals[4] == 0u);
+    assert(vals[5] == 16u && vals[6] == 16u && vals[7] == 1u && vals[8] == 1u);
+
+    /* 2x2x128 (Z=128 > 64) -> deep (DeepThreadgroup == 1, WorkgroupSize == 512,1,1). */
+    rdna4x_v4_dispatch_spec_t deep = { { 2u, 2u, 128u }, 0u, 1, tgLens, 2u };
     assert(rdna4x_v4_build_spec_values(entries, 11u, &deep, ids, vals, 16u, &count) == 0);
-    assert(vals[3] == 256u);
+    assert(vals[3] == 512u);
     assert(vals[4] == 1u);
-    assert(vals[5] == 256u && vals[6] == 1u && vals[7] == 1u);
+    assert(vals[5] == 512u && vals[6] == 1u && vals[7] == 1u);
     assert(vals[8] == 1u);
 
     /* Missing TgLength slot fails closed. */

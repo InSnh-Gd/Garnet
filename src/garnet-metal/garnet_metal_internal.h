@@ -361,6 +361,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
 @protocol GarnetASInternal <NSObject>
 - (GarnetASHandle *)rdna4CurrentHandle;
 - (GarnetASPrimData *)rdna4CurrentPrimData;
+- (uint32_t)rdna4NestingDepth;
 @end
 
 @protocol RDNA4ResidencySnapshotInternal <NSObject>

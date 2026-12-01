@@ -212,7 +212,7 @@ static NSString *const kTraceMlasShaderSource = @
     "    r.direction = normalize(float3(u * 0.72f, v * 0.72f - 0.06f, -1.0f));\n"
     "    r.min_distance = 0.001f;\n"
     "    r.max_distance = 50.0f;\n"
-    "    intersector<triangle_data, instancing, max_levels<2>> it;\n"
+    "    intersector<triangle_data, instancing, max_levels<3>> it;\n"
     "    auto res = it.intersect(r, scene, 0xFF);\n"
     "    uint idx = gid.y * p.width + gid.x;\n"
     "    if (res.type == intersection_type::triangle) {\n"
@@ -736,9 +736,9 @@ int main(int argc, char **argv) {
             finishOK(cb, "restore_test_phase_tlas");
         }
 
-        /* 7. Optional Depth-2 nested MDLAS probe (requires MSL 3.2 max_levels<2> + ABI v4 on Garnet). */
+        /* 7. Optional Depth-2 nested MDLAS probe (requires MSL 3.2 max_levels<3> + ABI v4 on Garnet). */
         const char *xlateV4Env = getenv("GARNET_XLATE_V4");
-        BOOL allowMlasTrace = useReference || (xlateV4Env && strcmp(xlateV4Env, "1") == 0);
+        BOOL allowMlasTrace = reference || (xlateV4Env && strcmp(xlateV4Env, "1") == 0);
         id<MTLComputePipelineState> traceMlasPso = nil;
         if (allowMlasTrace) {
             if (@available(macOS 15.0, *)) {

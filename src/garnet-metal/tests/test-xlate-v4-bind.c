@@ -126,19 +126,19 @@ static void test_bind_plan_parse_and_pack_compute(void) {
     assert(dr[3] == (3u | (1u << 10) | (2u << 20)));
     assert(dr[4] == 10u && dr[5] == 20u && dr[6] == 30u && dr[7] == 0u);
 
-    /* Dynamic VkSpecializationInfo: shallow (8x8x1=64) vs deep (16x16x1=256). */
+    /* Dynamic VkSpecializationInfo: shallow 2D (16x16x1, Z=1) vs deep Z (2x2x128, Z>64). */
     VkSpecializationMapEntry me[RDNA4X_V4_MAX_SPEC];
     uint32_t vals[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo si;
     const uint32_t tgLens[1] = { 4096u };
-    rdna4x_v4_spec_ctx_t sctx = { { 8u, 8u, 1u }, 0u, 0, tgLens, 1u, 1u, 1u };
+    rdna4x_v4_spec_ctx_t sctx = { { 16u, 16u, 1u }, 0u, 0, tgLens, 1u, 1u, 1u };
     assert(rdna4x_v4_build_vk_spec(sp, &sctx, me, vals, &si) == 0);
     assert(si.mapEntryCount == 10u);
-    assert(vals[3] == 64u && vals[4] == 0u && vals[5] == 8u && vals[6] == 8u && vals[7] == 1u && vals[9] == 4096u);
+    assert(vals[3] == 256u && vals[4] == 0u && vals[5] == 16u && vals[6] == 16u && vals[7] == 1u && vals[9] == 4096u);
 
-    sctx.local_xyz[0] = 16u; sctx.local_xyz[1] = 16u; sctx.local_xyz[2] = 1u; sctx.multi_region = 1;
+    sctx.local_xyz[0] = 2u; sctx.local_xyz[1] = 2u; sctx.local_xyz[2] = 128u; sctx.multi_region = 1;
     assert(rdna4x_v4_build_vk_spec(sp, &sctx, me, vals, &si) == 0);
-    assert(vals[3] == 256u && vals[4] == 1u && vals[5] == 256u && vals[6] == 1u && vals[7] == 1u && vals[8] == 1u);
+    assert(vals[3] == 512u && vals[4] == 1u && vals[5] == 512u && vals[6] == 1u && vals[7] == 1u && vals[8] == 1u);
 
     /* Constexpr sampler CI preserves reduction mode chain. */
     VkSamplerReductionModeCreateInfo red;

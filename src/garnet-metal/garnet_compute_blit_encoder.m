@@ -462,7 +462,8 @@ RDNA4_ENCODER_SHARED
                 if (![_cb rdna4V4AllocArgTable:(NSUInteger)sp->argument_table_size cpuPtr:&regArgPtr gpuAddr:&sin.arg_table_addr])
                     return;
             }
-            rdna4x_v4_pack_dispatch_region(sin.dispatch_region, reg[i].gbase, reg[i].local, threads, 0u);
+            /* DispatchRegion[0].w carries Metal's nominal local size L so edge regions compute (gbase + wg) * L + lid. */
+            rdna4x_v4_pack_dispatch_region(sin.dispatch_region, reg[i].gbase, nom, threads, 0u);
             if (plan->push_range_size > 0u)
                 memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
             if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,

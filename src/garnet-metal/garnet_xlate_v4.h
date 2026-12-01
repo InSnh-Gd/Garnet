@@ -385,7 +385,8 @@ static inline int rdna4x_v4_build_spec_values(const rdna4x_v4_spec_entry_t *entr
     if (flat64 == 0ull || flat64 > UINT32_MAX) return -1;
     const uint32_t flat = (uint32_t)flat64;
     const uint32_t threshold = disp->deep_threshold ? disp->deep_threshold : RDNA4X_V4_DEEP_TG_THRESHOLD;
-    const int deep = flat > threshold ? 1 : 0;
+    /* DeepThreadgroup tracks Z depth > threshold (matches metal2vulkan lower::dispatch::threadgroup_constants). */
+    const int deep = lz > threshold ? 1 : 0;
 
     size_t n = 0;
     for (size_t i = 0; i < nentries; i++) {
