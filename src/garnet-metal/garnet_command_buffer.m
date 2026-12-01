@@ -2016,7 +2016,6 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
 }
 - (uint64_t)rdna4SegmentSerial { return _segmentSerial; }
 - (rdna4dc_cbcache *)rdna4DrawCache { return &_dcCache; }
-- (uint64_t)rdna4CBId { return _cbid; }
 - (BOOL)rdna4HasResidency {
     return _residencySnapshots.count != 0 || _residencyHeapResources.count != 0 || [_nq rdna4HasResidencySets];
 }

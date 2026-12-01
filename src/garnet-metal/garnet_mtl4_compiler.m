@@ -336,31 +336,41 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     return self;
 }
 - (RDNA4BinaryArchive *)rdna4BinaryArchive { return _archive; }
-- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                                                                        error:(NSError **)error {
-    return [self newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
-}
-- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
-                                                                        error:(NSError **)error {
+- (nullable id<MTLComputePipelineState>)rdna4NewComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                          dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
+                                                                             error:(NSError **)error {
     RDNA4MTL4Compiler *compiler = [[RDNA4MTL4Compiler alloc] initWithDevice:_device label:nil serializer:nil];
     MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
     opts.lookupArchives = @[(id<MTL4Archive>)self];
     return [compiler newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link
                                        compilerTaskOptions:opts error:error];
 }
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                                      error:(NSError **)error {
-    return [self newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                                        error:(NSError **)error {
+    return [self rdna4NewComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
 }
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
-                                                                      error:(NSError **)error {
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor *)link
+                                                                        error:(NSError **)error {
+    return [self rdna4NewComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link error:error];
+}
+- (nullable id<MTLRenderPipelineState>)rdna4NewRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                        dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
+                                                                           error:(NSError **)error {
     RDNA4MTL4Compiler *compiler = [[RDNA4MTL4Compiler alloc] initWithDevice:_device label:nil serializer:nil];
     MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
     opts.lookupArchives = @[(id<MTL4Archive>)self];
     return [compiler newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link
                                       compilerTaskOptions:opts error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                                      error:(NSError **)error {
+    return [self rdna4NewRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)link
+                                                                      error:(NSError **)error {
+    return [self rdna4NewRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link error:error];
 }
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                                              error:(NSError **)error {
@@ -388,7 +398,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     if (!_archive) return nil;
     _device = device;
     _configuration = (descriptor && [descriptor respondsToSelector:@selector(configuration)])
-        ? (NSUInteger)[(id)descriptor configuration] : 0u;
+        ? (NSUInteger)[descriptor configuration] : 0u;
     return self;
 }
 - (NSUInteger)rdna4Configuration { return _configuration; }
