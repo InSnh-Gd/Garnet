@@ -786,6 +786,23 @@ case_uninstall_check() {
     deploy uninstall --check
     assert_check_unchanged
     check uninstall-plan
+    ! grep -Fq 'OC_REMAINING_KEXTS=' "$base/output"
+
+    python3 - "$base/root/ESP/EFI/OC/config.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    doc = plistlib.load(f)
+doc["Kernel"]["Add"].append({"BundlePath": "GarnetPCIBarCompat.kext", "Enabled": True})
+doc["Kernel"]["Add"].append({"BundlePath": "AMFIAnchor.kext", "Enabled": True})
+with open(p, "wb") as f:
+    plistlib.dump(doc, f, fmt=plistlib.FMT_XML)
+PY
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq 'OC_REMAINING_KEXTS=GarnetPCIBarCompat.kext AMFIAnchor.kext' "$base/output"
+    grep -Fq 'garnetctl restore-oc --config' "$base/output"
 }
 case_uninstall() {
     fresh uninstall
@@ -887,6 +904,21 @@ case_macos_version_gate() {
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
     check check-plan
+
+    fresh macos-26-plain-accepted
+    before_check
+    export RDNA4_DEPLOY_TEST_PRODUCT=26 RDNA4_DEPLOY_TEST_BUILD=25A100
+    deploy install --check
+    unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    assert_check_unchanged
+    check check-plan
+
+    fresh macos-260-rejected
+    before_check
+    export RDNA4_DEPLOY_TEST_PRODUCT=260 RDNA4_DEPLOY_TEST_BUILD=25A100
+    expect_failure 'Unsupported macOS version: 260' deploy install --check
+    unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
+    assert_check_unchanged
 
     fresh macos-15x-rejected
     before_check

@@ -30,7 +30,7 @@ work=$(cd "$(dirname "$0")" && pwd)
 product_ver=$(sw_vers -productVersion)
 build_ver=$(sw_vers -buildVersion)
 case "$product_ver" in
-    26.[0-9]*) [ -n "$build_ver" ] || fail "Expected macOS 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
+    26|26.*) [ -n "$build_ver" ] || fail "Expected macOS 26.x with build version (got ${product_ver:-unknown} / ${build_ver:-unknown})" ;;
     *) fail "Unsupported macOS version: ${product_ver:-unknown} (macOS 26.x required)" ;;
 esac
 vmm=0

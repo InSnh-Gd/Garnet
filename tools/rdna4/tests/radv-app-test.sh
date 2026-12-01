@@ -86,4 +86,9 @@ exec_out=$(env -u VK_ICD_FILENAMES -u VK_DRIVER_FILES -u DYLD_LIBRARY_PATH \
     bash -c 'printf "%s|%s|%s|%s\n" "$VK_ICD_FILENAMES" "$VK_DRIVER_FILES" "$DYLD_LIBRARY_PATH" "$1"' _ --app-flag)
 [ "$exec_out" = "$icd_dylib_dir/radeon_icd.json|$icd_dylib_dir/radeon_icd.json|$icd_dylib_dir|--app-flag" ]
 
-printf 'RADV_APP_PASS cases=7\n'
+# 8. Standard /Library/Vulkan/icd.d path precedes legacy /Users/Shared/RDNA4HardwareTest path in candidate order.
+lib_line=$(grep -Fn '/Library/Vulkan/icd.d/radeon_icd.x86_64.json' "$launcher" | head -n1 | cut -d: -f1)
+shared_line=$(grep -Fn '/Users/Shared/RDNA4HardwareTest/icd/rdna4-production.json' "$launcher" | head -n1 | cut -d: -f1)
+[ -n "$lib_line" ] && [ -n "$shared_line" ] && [ "$lib_line" -lt "$shared_line" ]
+
+printf 'RADV_APP_PASS cases=8\n'

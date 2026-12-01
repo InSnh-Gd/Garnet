@@ -133,11 +133,11 @@ esac
 if [ "$RDNA4_RELEASE" = 1 ]; then
     case "$CHIPS" in
         navi44) RELEASE_TARGET_SILICON=navi44; RELEASE_TARGET_PCI_IDS=1002:7590 ;;
-        navi48) RELEASE_TARGET_SILICON=navi48; RELEASE_TARGET_PCI_IDS=1002:7550 ;;
+        navi48) RELEASE_TARGET_SILICON=navi48; RELEASE_TARGET_PCI_IDS=1002:7550,1002:7551 ;;
         'navi48 navi44'|'navi44 navi48')
             CHIPS='navi48 navi44'
             RELEASE_TARGET_SILICON=rdna4
-            RELEASE_TARGET_PCI_IDS=1002:7590,1002:7550
+            RELEASE_TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551
             ;;
         *) fail "Unsupported release CHIPS '$CHIPS'. Use navi44, navi48, or 'navi48 navi44'." ;;
     esac

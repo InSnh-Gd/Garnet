@@ -15,7 +15,7 @@ product=$(sw_vers -productVersion 2>/dev/null) || product=
 build=$(sw_vers -buildVersion 2>/dev/null) || build=
 inf "macOS ${product:-unknown} build ${build:-unknown} (expect 26.x)"
 case "$product" in
-  26.[0-9]*) [ -n "$build" ] && ok "target macOS 26.x ($product / $build)" || no "unsupported macOS (expected 26.x with build version, got ${product:-unknown} / ${build:-unknown})" ;;
+  26|26.*) [ -n "$build" ] && ok "target macOS 26.x ($product / $build)" || no "unsupported macOS (expected 26.x with build version, got ${product:-unknown} / ${build:-unknown})" ;;
   *) no "unsupported macOS (expected 26.x, got ${product:-unknown} / ${build:-unknown})" ;;
 esac
 inf "boot-args: $(nvram boot-args 2>/dev/null | cut -f2)"

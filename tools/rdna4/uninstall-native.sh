@@ -101,6 +101,18 @@ else
     kernel_disable_bundle "$next" Navi48Bringup.kext || fail 'Cannot disable Navi48Bringup.kext'
     kernel_disable_bundle "$next" Navi48Accel.kext || fail 'Cannot disable Navi48Accel.kext'
 fi
+oc_extra_kexts=()
+if [ "$legacy_only" -eq 0 ]; then
+    oc_add_list=$(kernel_add_list "$next" 2>/dev/null || :)
+    for extra_kext in GarnetPCIBarCompat.kext GarnetAnchorInjector.kext AMFIAnchor.kext; do
+        while IFS=$'\t' read -r _i _b _e; do
+            if [ "${_b##*/}" = "$extra_kext" ]; then
+                oc_extra_kexts+=("$extra_kext")
+                break
+            fi
+        done <<< "$oc_add_list"
+    done
+fi
 old_args=$($buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" 2>/dev/null) || old_args=
 if [ "$legacy_only" -eq 1 ]; then
     args=$(migrate_args "$old_args")
@@ -118,6 +130,11 @@ if [ "$check" -eq 1 ]; then
         [ ! -e "$p" ] || printf 'STOP=%s\n' "$d"
     done
     [ "$legacy_only" -eq 1 ] || printf 'KERNEL_REMOVE=%s\nKERNEL_DISABLE=%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+    if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then
+        printf 'OC_REMAINING_KEXTS=%s\n' "${oc_extra_kexts[*]}"
+        printf 'WARN: OpenCore config still references %s; run `garnetctl restore-oc --config %s` to restore baseline or strip entries safely.\n' \
+            "${oc_extra_kexts[*]}" "$config"
+    fi
     printf 'AUX_REBUILD=preserve-foreign remove='
     if [ "$legacy_only" -eq 1 ]; then printf 'retired-RDNA4-and-Navi48\n'; else printf 'managed-Garnet-and-retired\n'; fi
     while IFS= read -r p; do [ -n "$p" ] && printf 'LEGACY_REMOVE=%s\n' "$p"; done < <(legacy_present)
@@ -249,5 +266,9 @@ sync
 committed=1
 trap - EXIT
 rm -rf "$stage"
+if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then
+    printf 'WARN: OpenCore config still references %s; run `garnetctl restore-oc --config %s` before rebooting.\n' \
+        "${oc_extra_kexts[*]}" "$config" >&2
+fi
 printf 'UNINSTALLED legacy_only=%s BACKUP=%s\nBOOT_ARGS=%s\nReboot to apply.\n' \
     "$legacy_only" "$backup" "$args"

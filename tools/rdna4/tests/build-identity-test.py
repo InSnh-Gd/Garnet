@@ -723,23 +723,31 @@ class BuildIdentityTests(unittest.TestCase):
         ok_navi48 = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
             "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
-            "--target-silicon", "navi48", "--target-pci-ids", "1002:7550",
+            "--target-silicon", "navi48", "--target-pci-ids", "1002:7550,1002:7551",
             "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
         )
         self.assertEqual(ok_navi48.returncode, 0, ok_navi48.stderr)
         kv48 = parse_kv(ok_navi48.stdout)
         self.assertEqual(kv48["RELEASE_MODE"], "1")
         self.assertEqual(kv48["TARGET_SILICON"], "navi48")
-        self.assertEqual(kv48["TARGET_PCI_IDS"], "1002:7550")
+        self.assertEqual(kv48["TARGET_PCI_IDS"], "1002:7550,1002:7551")
 
         unified = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
             "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
-            "--target-silicon", "rdna4", "--target-pci-ids", "1002:7590,1002:7550",
+            "--target-silicon", "rdna4", "--target-pci-ids", "1002:7590,1002:7550,1002:7551",
             "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
         )
         self.assertEqual(unified.returncode, 0, unified.stderr)
-        self.assertEqual(parse_kv(unified.stdout)["TARGET_PCI_IDS"], "1002:7590,1002:7550")
+        self.assertEqual(parse_kv(unified.stdout)["TARGET_PCI_IDS"], "1002:7590,1002:7550,1002:7551")
+
+        bad_navi48_incomplete = self.run_cli(
+            "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
+            "--pcibarcompat-identity", str(p_file), "--release-mode", "1",
+            "--target-silicon", "navi48", "--target-pci-ids", "1002:7550",
+            "--default-layout-id", good_lid, "--amd-firmware-license", "LICENSE.amdgpu",
+        )
+        self.assertNotEqual(bad_navi48_incomplete.returncode, 0)
 
         bad_mismatch = self.run_cli(
             "manifest", "--garnet-identity", str(g_file), "--accel-identity", str(a_file),
@@ -806,7 +814,7 @@ class BuildIdentityTests(unittest.TestCase):
         # Full single-chip navi48 payload must pass, whereas multi-chip CHIPS must fail
         m_navi48 = (
             m_text.replace("TARGET_SILICON=navi44", "TARGET_SILICON=navi48")
-            .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7550")
+            .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7550,1002:7551")
             .replace("CHIPS=navi44", "CHIPS=navi48")
         )
         (payload / "MANIFEST.txt").write_text(m_navi48)
@@ -820,11 +828,12 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
 
         m_rdna4 = (m_text.replace("TARGET_SILICON=navi44", "TARGET_SILICON=rdna4")
-                   .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7590,1002:7550")
+                   .replace("TARGET_PCI_IDS=1002:7590", "TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551")
                    .replace("CHIPS=navi44", "CHIPS=navi48 navi44"))
         for manifest, expected in (
             (m_rdna4, True),
-            (m_rdna4.replace("1002:7550", "1002:7551"), False),
+            (m_rdna4.replace(",1002:7551", ""), False),
+            (m_rdna4.replace("1002:7551", "1002:7552"), False),
             (m_rdna4.replace("CHIPS=navi48 navi44", "CHIPS=navi44"), False),
         ):
             with self.subTest(manifest=manifest.splitlines()[2:5]):

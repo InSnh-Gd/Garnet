@@ -22,8 +22,8 @@ VARIANTS_SCHEMA = "garnet-accel-variants-v2"
 ACCEL_METAL_ABI = 4
 RELEASE_TARGETS = {
     "navi44": "1002:7590",
-    "navi48": "1002:7550",
-    "rdna4": "1002:7590,1002:7550",
+    "navi48": "1002:7550,1002:7551",
+    "rdna4": "1002:7590,1002:7550,1002:7551",
 }
 RELEASE_FIRMWARE_LICENSE = "LICENSE.amdgpu"
 RELEASE_VULKAN_LIB = (
