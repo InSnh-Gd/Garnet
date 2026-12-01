@@ -108,10 +108,14 @@ private:
 	bool readLiveHardwareEdid(IOPCIDevice *pci, GarnetDriver *driver);
 	void queryClockCaps(IOPCIDevice *pci, GarnetDriver *driver);
 	void rebuildModeTable(uint32_t w, uint32_t h, uint32_t rb);
+	bool allow30Bit() const;
+	bool applyPlaneDepthOnlyLocked(IOIndex depth, GarnetDriver *driver);
+	void clearConsoleVram(uint32_t bytes);
 	bool applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &target,
 	                             bool forceRetrain = false,
 	                             GarnetDriver *knownDriver = nullptr,
-	                             bool deferPostModePolicy = false);
+	                             bool deferPostModePolicy = false,
+	                             int32_t targetDepth = -1);
 	bool applyDpmsLocked(bool wantOn, GarnetDriver *knownDriver = nullptr, bool systemWake = false);
 	void updateUclkPolicyLocked(GarnetDriver *driver, const rdna4det::Hw &detHw,
 	                            uint32_t hActive, uint32_t hTotal,
@@ -173,7 +177,11 @@ private:
 	uint32_t fMaxDispClkKhz { 0u };
 	uint32_t fMaxDppClkKhz { 0u };
 	uint8_t fActiveLinkRate { 0u };
+	uint8_t fLinkBpcCap { 10u };
+	uint8_t fActiveLinkBpc { 8u };
+	uint16_t fActiveDscBppX16 { 0u };
 	bool fActiveDscOn { false };
+	bool fFb30Gate { false };
 	uint8_t fEdid[rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks] {};
 	size_t fEdidLen { 0u };
 	uint64_t fBar0Phys { 0u };

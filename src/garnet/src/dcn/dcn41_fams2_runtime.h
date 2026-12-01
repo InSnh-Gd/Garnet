@@ -26,6 +26,8 @@ struct KernelArmParams {
 	rdna4edidmodes::DetailedTiming timing {};
 	uint32_t      pitchPixels { 0u };
 	uint8_t       activeLinkRate { 0u };
+	uint8_t       bpc { 8u };
+	uint16_t      dscBppX16 { 0u };
 	bool          dscEnabled { false };
 	bool          det0Allowed { true };
 	bool          fams2Allowed { true };

@@ -83,6 +83,8 @@ struct MockDcn {
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
 		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
 		const uint32_t hb = otg * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb = otg * rdna4modeset::kSeg2CnvcStride;
+		const uint32_t fb = otg * rdna4modeset::kSeg2FmtStride;
 		const uint32_t odmB = otg * rdna4modeset::kSeg2OdmStride;
 
 		// Exact hardware-captured RX 9060 XT + Mi Monitor 4K@60Hz registers
@@ -124,6 +126,12 @@ struct MockDcn {
 		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfTtu0 + hb] = 0x08002800u;
 		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfTtu1 + hb] = 0x00002800u;
 		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0TtuQosWm + hb] = 0x06000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb]  = 0x00000008u; // ARGB8888
+		regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb]  = 0x00003210u; // non-swapped ARGB crossbar
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb]      = 0x00000008u; // ARGB8888
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb]     = 0x00000100u; // ALPHA_EN=1
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb] = 0xffaa5500u;
+		regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] = 0x0000d100u; // GOP 10 bpc SPATIAL10
 
 		// ODM0/OPTC
 		regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal + odmB]   = 0x00000000u;
@@ -1242,6 +1250,168 @@ void testParameterizedLinkAndDowngradeFallback() {
 	}
 }
 
+void testTenBitSdrLinkAndPlaneFormat() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+	const auto out = makeOut();
+	const uint32_t db = out.dig * rdna4modeset::kSeg2DigStride;
+	const uint32_t fb = out.otg * rdna4modeset::kSeg2FmtStride;
+	const uint32_t hb = out.otg * rdna4modeset::kSeg2HubpStride;
+	const uint32_t cb = out.otg * rdna4modeset::kSeg2CnvcStride;
+
+	// 1. Pure DP_PIXEL_FORMAT / DP_MSA_COLORIMETRY / FMT_BIT_DEPTH_CONTROL bitfield preservation.
+	assert(rdna4modeset::dpComponentDepthCode(6u) == 0u);
+	assert(rdna4modeset::dpComponentDepthCode(8u) == 1u);
+	assert(rdna4modeset::dpComponentDepthCode(10u) == 2u);
+	assert(rdna4modeset::dpComponentDepthCode(12u) == 3u);
+	assert(rdna4modeset::decodeDpPixelFormatBpc(0x00000000u) == 6u);
+	assert(rdna4modeset::decodeDpPixelFormatBpc(0x00000100u) == 8u);
+	assert(rdna4modeset::decodeDpPixelFormatBpc(0x00000200u) == 10u);
+	assert(rdna4modeset::decodeDpPixelFormatBpc(0x00000300u) == 12u);
+	assert(rdna4modeset::dpPixelFormatValue(0xa50107ffu, 10u, false) == 0xa50002ceu);
+	assert(rdna4modeset::dpPixelFormatValue(0xa50107ffu, 10u, true) == 0xa50002cfu);
+	assert(rdna4modeset::dpPixelFormatValue(0x00000200u, 8u, false) == 0x00000100u);
+	assert(rdna4modeset::msaMisc0(6u) == 0x00u);
+	assert(rdna4modeset::msaMisc0(8u) == 0x20u);
+	assert(rdna4modeset::msaMisc0(10u) == 0x40u);
+	assert(rdna4modeset::msaMisc0(12u) == 0x60u);
+	assert(rdna4modeset::dpMsaColorimetryValue(0x20abcdefu, 10u) == 0x40abcdefu);
+	assert(rdna4modeset::dpMsaColorimetryValue(0x40123456u, 8u) == 0x20123456u);
+	assert(rdna4modeset::fmtBitDepthControl(8u) == 0x0000c900u);  // SPATIAL8
+	assert(rdna4modeset::fmtBitDepthControl(10u) == 0x0000d100u); // SPATIAL10
+	assert(rdna4modeset::fmtBitDepthControl(12u) == 0x00000000u); // passthrough
+
+	// 2. DSC 1.2a 10 bpc and 12 bpc parameter / PPS verification (Linux drm_dsc_helper.c 1.2 4:4:4 @ 12 bpp).
+	{
+		rdna4modeset::DscParams p10 {}, p12 {};
+		uint8_t pps10[128] {}, pps12[128] {};
+		assert(rdna4modeset::computeDscParams(3840u, 2160u, 4u, 108u, 13u, &p10, true, 2u, 10u));
+		rdna4modeset::packDscPps128(p10, pps10);
+		assert(p10.bpc == 10u && p10.bppX16 == 192u && p10.flatnessMinQp == 7u && p10.rcQuantIncrLimit0 == 15u);
+		assert(((pps10[3] >> 4) & 0xfu) == 10u);
+		assert(p10.rangeMinQp[0] == 0u && p10.rangeMaxQp[0] == 2u && p10.rangeMinQp[14] == 14u && p10.rangeMaxQp[14] == 15u);
+
+		assert(rdna4modeset::computeDscParams(3840u, 2160u, 4u, 108u, 13u, &p12, true, 2u, 12u));
+		rdna4modeset::packDscPps128(p12, pps12);
+		assert(p12.bpc == 12u && p12.bppX16 == 192u && p12.flatnessMinQp == 11u && p12.rcQuantIncrLimit0 == 19u);
+		assert(((pps12[3] >> 4) & 0xfu) == 12u);
+		assert(p12.rangeMinQp[0] == 0u && p12.rangeMaxQp[0] == 6u && p12.rangeMinQp[14] == 18u && p12.rangeMaxQp[14] == 19u);
+	}
+
+	// 3. planMode invariant sweep across timings, link caps, sinkMaxBpc {8,10,12}, and capBpc {8,10,12}.
+	{
+		const rdna4edidmodes::DetailedTiming timings[] = {
+			rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 60u),
+			rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 144u),
+			rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u),
+			rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u),
+			rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL),
+		};
+		const uint8_t sinkBpcs[] = { 8u, 10u, 12u };
+		const uint8_t capBpcs[]  = { 8u, 10u, 12u };
+		const auto dFull = makeMiMonitorDpcd(0x14u); // HBR2 live, HBR3+DSC 8/10/12 bpc cap (0x0e)
+		for (const auto &t : timings) {
+			for (uint8_t sb : sinkBpcs) {
+				uint8_t prevBpc = 0u;
+				for (uint8_t cbpc : capBpcs) {
+					const auto p = rdna4modeset::planMode(t, dFull, kDispMax, kDppMax, true, true, sb, cbpc);
+					assert(p.tier != rdna4modeset::LinkTier::Unsupported);
+					const uint8_t lim = (sb < cbpc) ? sb : cbpc;
+					assert(p.bpc >= 8u && p.bpc <= lim);
+					assert(p.bpc >= prevBpc); // monotonic with cap
+					prevBpc = p.bpc;
+					if (!p.useDsc) {
+						const uint64_t cap = rdna4aux::payloadKbps8b10b(p.targetLinkRate, p.targetLanes);
+						const uint64_t req = rdna4aux::requiredRgbKbps(t.pixelClockHz, p.bpc);
+						assert(req * 1003ULL <= cap * 1000ULL);
+					}
+				}
+			}
+		}
+
+		// 4K@60Hz (533.25 MHz) on 4-lane HBR2 fits 10 bpc uncompressed (15.998 Gbps <= 17.28 Gbps)!
+		const auto p4k60_10 = rdna4modeset::planMode(timings[2], dFull, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p4k60_10.tier == rdna4modeset::LinkTier::Current8bpc && !p4k60_10.useDsc && p4k60_10.bpc == 10u);
+
+		// 4K@120Hz (~1083 MHz) on 4-lane HBR3 (25.92 Gbps): 10 bpc uncompressed needs ~32.5 Gbps ->
+		// uncompressed 8 bpc fits HBR3 (25.99 Gbps? CVT-RB2 4K120 is ~1066 MHz -> 25.58 Gbps <= 25.92 Gbps).
+		// On 4K@160Hz (1420 MHz), DSC is required; with sink DSC 0x006A supporting 10 bpc -> picks 10 bpc DSC!
+		const auto p4k160_10 = rdna4modeset::planMode(timings[4], dFull, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p4k160_10.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p4k160_10.useDsc && p4k160_10.bpc == 10u);
+
+		// When sink DSC 0x006A only advertises 8 bpc (0x02), 4K@160Hz gracefully falls back to 8 bpc DSC.
+		auto dDsc8Only = dFull;
+		dDsc8Only.dscColorDepthCap = 0x02u;
+		const auto p4k160_8 = rdna4modeset::planMode(timings[4], dDsc8Only, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p4k160_8.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p4k160_8.useDsc && p4k160_8.bpc == 8u);
+	}
+
+	// 4. applyMode preserves GOP 10 bpc across modeset AND DPMS forceRetrain, programs FMT SPATIAL10,
+	//    honors capBpc=8 kill switch, and rolls back FMT + DP_PIXEL_FORMAT + plane regs on failure.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto d = makeMiMonitorDpcd(0x14u);
+		const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		const auto r10 = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k60, kDispMax, kDppMax,
+		                                         true, true, /*forceRetrain=*/true, /*sinkMaxBpc=*/10u, /*capBpc=*/10u,
+		                                         /*planeDepth=*/1);
+		assert(r10.status == rdna4modeset::kOk && r10.bpcUsed == 10u && !r10.rolledBack);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (2u << 8));
+		assert(((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaColorim + db] >> 24) & 0xffu) == 0x40u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000d100u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb] & (1u << 8)) != 0u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb] == 0xffaa5500u);
+		assert(mock.deniedWrites == 0u);
+
+		// capBpc=8 kill switch downgrades link to 8 bpc + SPATIAL8, and planeDepth=0 restores fmt 8.
+		const auto r8 = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k60, kDispMax, kDppMax,
+		                                        true, true, false, /*sinkMaxBpc=*/10u, /*capBpc=*/8u,
+		                                        /*planeDepth=*/0);
+		assert(r8.status == rdna4modeset::kOk && r8.bpcUsed == 8u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (1u << 8));
+		assert(((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaColorim + db] >> 24) & 0xffu) == 0x20u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000c900u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 8u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 8u);
+		assert(mock.deniedWrites == 0u);
+
+		// Frame stall during 8->10 bpc + depth 1 switch rolls back FMT, MSA, DP_PIXEL_FORMAT, and HUBP/CNVC!
+		mock.injectFrameStall = true;
+		const auto rFail = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k60, kDispMax, kDppMax,
+		                                           true, true, false, /*sinkMaxBpc=*/10u, /*capBpc=*/10u,
+		                                           /*planeDepth=*/1);
+		assert(rFail.status == rdna4modeset::kRateMismatch && rFail.rolledBack);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (1u << 8));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000c900u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 8u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 8u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 5. Atomic depth-only programPlaneFormat on OTG0 and non-zero OTG2 (all writes inside allow ranges).
+	{
+		for (uint32_t pipe : { 0u, 2u }) {
+			MockDcn mock;
+			mock.otg = pipe;
+			mock.initLiveMiMonitor4k60();
+			const uint32_t pHb = pipe * rdna4modeset::kSeg2HubpStride;
+			const uint32_t pCb = pipe * rdna4modeset::kSeg2CnvcStride;
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 10u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + pCb] == 0xffaa5500u);
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 0));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 8u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 8u);
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 2));
+			assert(mock.deniedWrites == 0u);
+		}
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1255,6 +1425,7 @@ int main() {
 	testLineBufDepthDecodeAndOverflowFix();
 	testModesetWaitPureAndBlankIdle();
 	testParameterizedLinkAndDowngradeFallback();
+	testTenBitSdrLinkAndPlaneFormat();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

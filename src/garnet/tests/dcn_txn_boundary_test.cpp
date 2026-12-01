@@ -206,7 +206,7 @@ struct ScanGlobals {
 	bool restoring;
 	bool wantRestore;
 	const char *wantWhy;
-	uint32_t width, height, pitchPx;
+	uint32_t width, height, pitchPx, fmt;
 	uint32_t otg { 0u };
 	uint64_t lastActivityNs;
 	uint64_t wdRestores;
@@ -229,10 +229,11 @@ static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
 	       "scan watchdog heals VUPDATE ACK after poll and geometry MMIO reads before releasing lease");
 	if (checkHwStatus) gAckRecovHwChecks++;
 }
+static uint32_t gLiveFmt = 8u;
 static void scan_poll_locked(bool) { gScanPollCalls++; }
 static void scan_read_geom(ScanGeom *g) {
 	gScanGeomCalls++;
-	*g = ScanGeom { gScan.width, gScan.height, gScan.pitchPx, 0u, 0u, false };
+	*g = ScanGeom { gScan.width, gScan.height, gScan.pitchPx, gLiveFmt, 0u, false };
 }
 static uint32_t gScanFams2FaultDisarms;
 static bool gPhantomBusy;
@@ -281,6 +282,8 @@ static void reset_world() {
 	gSleepHookPersistent = false;
 	rdna4dcn::gScan = rdna4dcn::ScanGlobals {};
 	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.fmt = 8u;
+	rdna4dcn::gLiveFmt = 8u;
 	rdna4dcn::gSX[1] = rdna4scanx::ScanX {};
 	rdna4dcn::gSX[2] = rdna4scanx::ScanX {};
 	rdna4dcn::gSXLock[1] = nullptr;
@@ -529,6 +532,47 @@ static void scan_watchdog_checks() {
 	rdna4dcn::scan_watchdog((void *)10u, 0);
 	expect(gAckRecovCalls == 1u && gScanPollCalls == 1u && gScanGeomCalls == 1u,
 	       "non-zero OTG watchdog round runs post-MMIO VUPDATE ACK recovery once");
+
+	// Live plane format drift (ARGB8888 <-> ARGB2101010) must trip geomBad and trigger restore.
+	reset_world();
+	gScanActive = true;
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 11u;
+	rdna4dcn::gScan.fmt = 8u;
+	rdna4dcn::gLiveFmt = 10u;
+	rdna4dcn::gScan.watchdogAlive = 1u;
+	rdna4dcn::scan_watchdog((void *)11u, 0);
+	expect(gRestoreCalls == 1u && rdna4dcn::gScan.wdRestores == 1u,
+	       "watchdog trips geomBad and restores when live plane format drifts 8 -> 10");
+
+	reset_world();
+	gScanActive = true;
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 12u;
+	rdna4dcn::gScan.fmt = 10u;
+	rdna4dcn::gLiveFmt = 8u;
+	rdna4dcn::gScan.watchdogAlive = 1u;
+	rdna4dcn::scan_watchdog((void *)12u, 0);
+	expect(gRestoreCalls == 1u && rdna4dcn::gScan.wdRestores == 1u,
+	       "watchdog trips geomBad and restores when live plane format drifts 10 -> 8");
+
+	reset_world();
+	gScanActive = true;
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 13u;
+	rdna4dcn::gScan.fmt = 10u;
+	rdna4dcn::gLiveFmt = 10u;
+	rdna4dcn::gScan.watchdogAlive = 1u;
+	gSleepHookPersistent = true;
+	gSleepHook = [] {
+		if (gSleepCalls >= 2u) rdna4dcn::gScan.acquired = false;
+	};
+	rdna4dcn::scan_watchdog((void *)13u, 0);
+	expect(gRestoreCalls == 0u && rdna4dcn::gScan.wdRestores == 0u,
+	       "watchdog allows steady matching ARGB2101010 (fmt 10) scanout without restore");
 }
 
 int main() {

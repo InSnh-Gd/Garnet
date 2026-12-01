@@ -278,12 +278,13 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "video info is 64 B
 /* ---- ABI 1.1: native scanout (kext 0.0.603) ------------------------------------------------------------------------------------ */
 #define RDNA4N_SCAN_MAX_SLOTS   3u
 #define RDNA4N_SCAN_NO_SLOT     0xFFFFFFFFu
-#define RDNA4N_SCAN_FMT_ARGB8888 8u          /* HUBP SURFACE_PIXEL_FORMAT 8: dword 0xAARRGGBB = VK_FORMAT_B8G8R8A8_UNORM memory order */
+#define RDNA4N_SCAN_FMT_ARGB8888    8u       /* HUBP SURFACE_PIXEL_FORMAT 8: dword 0xAARRGGBB = VK_FORMAT_B8G8R8A8_UNORM memory order */
+#define RDNA4N_SCAN_FMT_ARGB2101010 10u      /* HUBP SURFACE_PIXEL_FORMAT 10: ARGB2101010 = VK_FORMAT_A2R10G10B10_UNORM_PACK32 ('l10r') */
 /* rdna4n_scan_query.flags */
 #define RDNA4N_SCANQ_LIT        (1u << 0)    /* OTG0 is master-enabled */
 #define RDNA4N_SCANQ_NATIVE     (1u << 1)    /* native boot (S1b gate accepted) */
 #define RDNA4N_SCANQ_ACQUIRED   (1u << 2)    /* the plane is taken (by this or an earlier call of this client) */
-#define RDNA4N_SCANQ_GEOM_OK    (1u << 3)    /* linear ARGB8888, no DCC, plausible viewport/pitch: Acquire would proceed */
+#define RDNA4N_SCANQ_GEOM_OK    (1u << 3)    /* linear ARGB8888/ARGB2101010, no DCC, plausible viewport/pitch: Acquire would proceed */
 #define RDNA4N_SCANQ_DTO_VALID  (1u << 4)    /* refresh derived from the DP DTO; else from the EDID row matching the raster, else 0 */
 #define RDNA4N_SCANQ_M6FLIP1    (1u << 7)    /* 0.0.662 (M6 Stage 2): boot-arg garnet-m6flip1=1 is latched ON as well as garnet-m6=1 and garnet-m6flip=1: ABI 1.12's instance 1 (the monitor A) is live; a flag bit in an existing word */
 #define RDNA4N_SCANQ_M6FLIP     (1u << 6)    /* 0.0.661 (M6 Stage 1b): boot-arg garnet-m6flip=1 is latched ON as well as garnet-m6=1: ABI 1.11's selectors 22..26 (instance 2) are live; a flag bit in an existing word */

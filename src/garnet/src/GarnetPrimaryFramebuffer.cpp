@@ -40,6 +40,14 @@
 
 static_assert(sizeof(IOFramebuffer) == 464,
               "IOFramebuffer size must match macOS 26.x SDK layout (464)");
+static_assert(sizeof(rdna4fbprimary::kPixelFmt32) == sizeof(IO32BitDirectPixels),
+              "kPixelFmt32 length must match IO32BitDirectPixels");
+static_assert(sizeof(rdna4fbprimary::kPixelFmt30) == sizeof(kIO30BitDirectPixels),
+              "kPixelFmt30 length must match kIO30BitDirectPixels");
+static_assert(kIOPixelEncodingRGB444 == 0x0001u && kIOBitsPerColorComponent8 == 0x0002u &&
+                  kIOBitsPerColorComponent10 == 0x0004u && kIOBitsPerColorComponent12 == 0x0008u &&
+                  kIOColorimetrysRGB == 0x0002u && kIODynamicRangeSDR == 0x0001u,
+              "timingColorInfoForBpc bitmasks must match IOGraphicsTypes.h");
 
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
@@ -714,12 +722,13 @@ void log_edid_and_dpcd(const rdna4aux::ActiveOutput &out,
 		         dpcd.tps3Supported ? 1u : 0u, dpcd.tps4Supported ? 1u : 0u, dpcd.fecCap,
 		         dpcd.curLinkBwSet, dpcd.curLaneCountSet, dpcd.curDscEnable,
 		         dpcd.laneStatus[0], dpcd.laneStatus[1], dpcd.laneStatus[2]);
-		RDNA4LOG("primaryfb: DPCD DSC=%u rev=0x%02x rcBlk=0x%02x rcSz=0x%02x slice1=0x%02x slice2=0x%02x lineDepth=0x%02x blkPred=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x maxW=0x%02x bppInc=0x%02x | extMaxRate=0x%02x extMaxLanes=%u UHBR valid=%u rates=0x%02x",
+		RDNA4LOG("primaryfb: DPCD DSC=%u rev=0x%02x rcBlk=0x%02x rcSz=0x%02x slice1=0x%02x slice2=0x%02x lineDepth=0x%02x blkPred=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x maxW=0x%02x bppInc=0x%02x | extMaxRate=0x%02x extMaxLanes=%u dprxFeat=0x%02x UHBR valid=%u rates=0x%02x | edidMaxBpc=%u",
 		         dpcd.dscSupported ? 1u : 0u, dpcd.dscRev, dpcd.dscRcBufBlkSize, dpcd.dscRcBufSize,
 		         dpcd.dscSliceCap1, dpcd.dscSliceCap2, dpcd.dscLineBufDepth, dpcd.dscBlockPred,
 		         dpcd.dscColorFormatCap, dpcd.dscColorDepthCap, dpcd.dscPeakThroughput0,
 		         dpcd.dscMaxSliceWidth, dpcd.dscMinBppInc, dpcd.extMaxLinkRate, dpcd.extMaxLaneCount,
-		         dpcd.uhbrValid ? 1u : 0u, dpcd.uhbrRates);
+		         dpcd.dprxFeature, dpcd.uhbrValid ? 1u : 0u, dpcd.uhbrRates,
+		         rdna4edidmodes::edidMaxBpc(edid, edidLen));
 	}
 }
 
@@ -792,6 +801,19 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 	const rdna4aux::ActiveOutput out = rdna4aux::detectActiveOutput(io, consoleVramOff);
 	fActiveOutput = out;
 	__atomic_store_n(&gPrimaryActiveOtg, out.found ? out.otg : 4u, __ATOMIC_RELEASE);
+	if (out.found && out.isDp && out.dig < 4u && out.otg < 4u) {
+		const uint32_t db = out.dig * rdna4modeset::kSeg2DigStride;
+		const uint32_t fb = out.otg * rdna4modeset::kSeg2FmtStride;
+		const uint32_t pfmt = aux_mmio_read(&m, rdna4modeset::kSeg2Dp0PixelFormat + db);
+		const uint32_t msaCol = aux_mmio_read(&m, rdna4modeset::kSeg2Dp0MsaColorim + db);
+		const uint32_t fmtBd = aux_mmio_read(&m, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb);
+		const uint32_t fmtCtl = aux_mmio_read(&m, rdna4modeset::kSeg2Fmt0Control + fb);
+		if (pfmt != 0xffffffffu) {
+			fActiveLinkBpc = rdna4modeset::decodeDpPixelFormatBpc(pfmt);
+		}
+		RDNA4LOG("primaryfb: GOP DP color OTG%u/DIG%u bpc=%u pfmt=0x%08x msaCol=0x%08x fmtBd=0x%08x fmtCtl=0x%08x",
+		         out.otg, out.dig, fActiveLinkBpc, pfmt, msaCol, fmtBd, fmtCtl);
+	}
 	bool gotEdid = false;
 	auto *tmpEdid = static_cast<uint8_t *>(IOMalloc(rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks));
 	if (tmpEdid) {
@@ -863,11 +885,59 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 	return gotEdid;
 }
 
+bool AMDGarnetPrimaryFramebuffer::allow30Bit() const {
+	const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+	const uint8_t effLinkBpc = (fActiveLinkBpc < fLinkBpcCap) ? fActiveLinkBpc : fLinkBpcCap;
+	return rdna4fbprimary::fb30_allowed(fFb30Gate, sinkBpc, effLinkBpc);
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
+	if (!fConsolePhys || !fConsoleLen || bytes == 0u) return;
+	const uint64_t len = (static_cast<uint64_t>(bytes) < fConsoleLen) ? static_cast<uint64_t>(bytes) : fConsoleLen;
+	IODeviceMemory *mem = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(fConsolePhys),
+	                                                static_cast<IOPhysicalLength>(len));
+	if (!mem) return;
+	IOMemoryMap *map = mem->map(kIOMapWriteCombineCache);
+	if (!map) map = mem->map();
+	if (map && map->getVirtualAddress() && map->getLength() >= len) {
+		bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(len));
+	}
+	if (map) map->release();
+	mem->release();
+}
+
+__attribute__((noinline))
+bool AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth, GarnetDriver *driver) {
+	if (!fPci || !fActiveOutput.found || fActiveOutput.otg >= 4u) return false;
+	ModesetCtx ctx {};
+	if (!acquire_mmio(fPci, driver, &ctx.mmio)) return false;
+	ctx.out = fActiveOutput;
+	rdna4modeset::Hw hw {};
+	hw.cookie = &ctx;
+	hw.rdSeg = modeset_rd_seg;
+	hw.wrSeg = modeset_wr_seg;
+	hw.nowUs = aux_now_us;
+	hw.delayUs = aux_delay_us;
+	const bool ok = rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg, static_cast<int32_t>(depth));
+	const uint32_t hb = fActiveOutput.otg * rdna4modeset::kSeg2HubpStride;
+	const uint32_t cb = fActiveOutput.otg * rdna4modeset::kSeg2CnvcStride;
+	RDNA4LOG("primaryfb: plane depth switch %d -> %d %s (OTG%u hubpCfg=0x%08x cnvcFmt=0x%08x cnvcCtl=0x%08x)",
+	         static_cast<int>(fCurrentDepth), static_cast<int>(depth), ok ? "OK" : "FAILED",
+	         fActiveOutput.otg,
+	         modeset_rd_seg(&ctx, 2u, rdna4modeset::kSeg2Hubp0SurfConfig + hb),
+	         modeset_rd_seg(&ctx, 2u, rdna4modeset::kSeg2Cnvc0PixFmt + cb),
+	         modeset_rd_seg(&ctx, 2u, rdna4modeset::kSeg2Cnvc0FmtCntl + cb));
+	release_mmio(ctx.mmio);
+	return ok;
+}
+
 __attribute__((noinline))
 bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &target,
                                                           bool forceRetrain,
                                                           GarnetDriver *knownDriver,
-                                                          bool deferPostModePolicy) {
+                                                          bool deferPostModePolicy,
+                                                          int32_t targetDepth) {
 	if (!fPci || !fActiveOutput.found || !fActiveOutput.isDp || !fActiveOutput.auxValid || !fDpcdCaps.valid)
 		return false;
 	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
@@ -884,13 +954,16 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		if (ownDriver) driver->release();
 		return false;
 	}
+	const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
 	const rdna4modeset::ModePlan prePlan = rdna4modeset::planMode(
-	    target, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true);
+	    target, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true,
+	    sinkMaxBpc, fLinkBpcCap);
 	if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
-		RDNA4LOG("primaryfb: setDisplayMode refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz (dsc=%u rev=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x slice1=0x%02x maxW=0x%02x)",
+		RDNA4LOG("primaryfb: setDisplayMode refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz (sinkBpc=%u capBpc=%u dsc=%u rev=0x%02x fmt=0x%02x bpc=0x%02x peak0=0x%02x slice1=0x%02x maxW=0x%02x)",
 		         target.width, target.height,
 		         target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
 		         static_cast<unsigned long long>(target.pixelClockHz),
+		         sinkMaxBpc, fLinkBpcCap,
 		         fDpcdCaps.dscSupported ? 1u : 0u, fDpcdCaps.dscRev, fDpcdCaps.dscColorFormatCap,
 		         fDpcdCaps.dscColorDepthCap, fDpcdCaps.dscPeakThroughput0,
 		         fDpcdCaps.dscSliceCap1, fDpcdCaps.dscMaxSliceWidth);
@@ -934,13 +1007,16 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 
 	const rdna4modeset::ApplyResult r = rdna4modeset::applyMode(
 	    hw, fActiveOutput, fDpcdCaps, target, fMaxDispClkKhz, fMaxDppClkKhz,
-	    /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain);
+	    /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
+	    sinkMaxBpc, fLinkBpcCap, targetDepth);
 
 	if (r.status == rdna4modeset::kOk) {
 		(void)rdna4aux::readDpcdCaps(hw.auxIo, fActiveOutput.aux, fActiveOutput.hpd, &fDpcdCaps);
 		fActiveLinkRate = fDpcdCaps.curLinkBwSet;
 		fActiveDscOn = ((fDpcdCaps.curDscEnable & 1u) != 0u) ||
 		               (r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
+		fActiveLinkBpc = r.bpcUsed ? r.bpcUsed : 8u;
+		fActiveDscBppX16 = fActiveDscOn ? r.dscBppX16 : 0u;
 		if (!deferPostModePolicy) {
 			configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
 			updateUclkPolicyLocked(driver, detHw,
@@ -951,29 +1027,35 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		const uint32_t db = fActiveOutput.dig * rdna4modeset::kSeg2DigStride;
 		const uint32_t link = (fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig;
 		const uint32_t be = link * rdna4modeset::kSeg2DigStride;
-		RDNA4LOG("primaryfb: setDisplayMode HW OK: %ux%u@%u.%03uHz (measured=%u.%03uHz, tier=%u, rate=0x%02x, dsc=%u, link=%u, lanes=%02x%02x%02x, blank_idle_us=%u)",
+		const uint32_t fb = fActiveOutput.otg * rdna4modeset::kSeg2FmtStride;
+		const uint32_t cb = fActiveOutput.otg * rdna4modeset::kSeg2CnvcStride;
+		RDNA4LOG("primaryfb: setDisplayMode HW OK: %ux%u@%u.%03uHz (measured=%u.%03uHz, tier=%u, rate=0x%02x, bpc=%u, dsc=%u, link=%u, lanes=%02x%02x%02x, blank_idle_us=%u)",
 		         target.width, target.height, target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
 		         r.measuredMilliHz / 1000u, r.measuredMilliHz % 1000u, static_cast<unsigned>(r.tierUsed),
-		         fActiveLinkRate, fActiveDscOn ? 1u : 0u, link,
+		         fActiveLinkRate, fActiveLinkBpc, fActiveDscOn ? 1u : 0u, link,
 		         fDpcdCaps.laneStatus[0], fDpcdCaps.laneStatus[1], fDpcdCaps.laneStatus[2], r.blankIdleUs);
-		RDNA4LOG("primaryfb:   regs stream=0x%08x vidM=0x%06x vidN=0x%06x dphy=0x%08x pfmt=0x%08x vbid=0x%08x gsp11=0x%08x",
+		RDNA4LOG("primaryfb:   regs stream=0x%08x vidM=0x%06x vidN=0x%06x dphy=0x%08x pfmt=0x%08x msaCol=0x%08x fmtBd=0x%08x vbid=0x%08x gsp11=0x%08x",
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidM + db) & 0xffffffu,
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidN + db) & 0xffffffu,
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0DphyCntl + be),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0PixelFormat + db),
+		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0MsaColorim + db),
+		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0MsaVbidMisc + db),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0Gsp11Cntl + db));
 		const uint32_t dscBase = fActiveOutput.otg * rdna4modeset::kSeg2DscStride;
 		const uint32_t odmB = fActiveOutput.otg * rdna4modeset::kSeg2OdmStride;
 		const uint32_t hb = fActiveOutput.otg * rdna4modeset::kSeg2HubpStride;
-		RDNA4LOG("primaryfb:   dsc pg=0x%08x vpgPwr=0x%08x cfg0=0x%08x st=0x%08x optcFmt=0x%08x hubpB0=0x%08x fifo=0x%08x vtim=0x%08x",
+		RDNA4LOG("primaryfb:   dsc pg=0x%08x vpgPwr=0x%08x cfg0=0x%08x st=0x%08x optcFmt=0x%08x hubpB0=0x%08x hubpCfg=0x%08x cnvcFmt=0x%08x fifo=0x%08x vtim=0x%08x",
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Domain16PgStat + fActiveOutput.otg * 2u),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Vpg0MemPwr + db),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dscc0Cfg0 + dscBase),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dscc0Status + dscBase),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2OptcDataFmt + odmB),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2HubpReq0Blank0 + hb),
+		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Hubp0SurfConfig + hb),
+		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Cnvc0PixFmt + cb),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidTiming + db));
 	} else {
@@ -1200,7 +1282,9 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 
 		rdna4edidmodes::DetailedTiming curTiming {};
 		if (rdna4fbprimary::modeForId(fModeTable, fCurrentMode, &curTiming)) {
-			woke = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver);
+			const int32_t wakeDepth = (fCurrentDepth != 0) ? static_cast<int32_t>(fCurrentDepth) : -1;
+			woke = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver,
+			                               /*deferPostModePolicy=*/false, wakeDepth);
 		}
 		if (woke) {
 			RDNA4LOG("primaryfb: DPMS ON retrain OK (%ux%u@%u.%03uHz, rate=0x%02x, dsc=%u)",
@@ -1786,7 +1870,7 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	if (pitchPixels == 0u) {
 		rdna4fbprimary::PixelSpec px {};
 		if (!overrideTiming &&
-		    rdna4fbprimary::pixelSpecForMode(fModeTable, fCurrentMode, fCurrentDepth, true, &px) &&
+		    rdna4fbprimary::pixelSpecForMode(fModeTable, fCurrentMode, fCurrentDepth, true, &px, allow30Bit()) &&
 		    px.bytesPerRow >= timing.width * 4u) {
 			pitchPixels = px.bytesPerRow / 4u;
 		} else if (timing.width > 0u) {
@@ -1804,6 +1888,8 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	params.timing = timing;
 	params.pitchPixels = pitchPixels;
 	params.activeLinkRate = fActiveLinkRate;
+	params.bpc = fActiveLinkBpc;
+	params.dscBppX16 = dscEnabled ? fActiveDscBppX16 : 0u;
 	params.dscEnabled = dscEnabled;
 	params.det0Allowed = fDet0Allowed;
 	params.fams2Allowed = fFams2Allowed;
@@ -2005,6 +2091,15 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		if (!fDpmsAllowed) {
 			RDNA4LOG("primaryfb: hardware DPMS disabled by boot-arg garnet-dpms=0");
 		}
+		uint32_t bpcArg = 10u;
+		const bool bpcPresent = PE_parse_boot_argn("garnet-linkbpc", &bpcArg, sizeof(bpcArg));
+		fLinkBpcCap = rdna4fbprimary::link_bpc_cap(bpcPresent, bpcArg);
+		uint32_t fb30Arg = 0u;
+		const bool fb30Present = PE_parse_boot_argn("garnet-fb30", &fb30Arg, sizeof(fb30Arg));
+		fFb30Gate = rdna4fbprimary::fb30_enabled(fb30Present, fb30Arg);
+		RDNA4LOG("primaryfb: color policy linkBpcCap=%u activeLinkBpc=%u edidMaxBpc=%u fb30Gate=%u allow30=%u",
+		         fLinkBpcCap, fActiveLinkBpc, rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen),
+		         fFb30Gate ? 1u : 0u, allow30Bit() ? 1u : 0u);
 	}
 	fDet0Expanded = false;
 	fModeGeneration = 0u;
@@ -2788,8 +2883,9 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 			}
 
 			// Defer DML2.1 solve + FAMS2/UCLK policy until GarnetExclusiveDisplayTxn releases.
+			const int32_t hpdDepth = (fCurrentDepth != 0) ? static_cast<int32_t>(fCurrentDepth) : -1;
 			recovered = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver,
-			                                    /*deferPostModePolicy=*/true);
+			                                    /*deferPostModePolicy=*/true, hpdDepth);
 
 			// Verify DIG_FIFO_CTRL0 error bit is clear and PIXEL_PER_CYCLE matches mode; explicitly reset if needed.
 			MmioAccess mPost {};
@@ -3057,8 +3153,7 @@ IODeviceMemory *AMDGarnetPrimaryFramebuffer::getVRAMRange() {
 }
 
 const char *AMDGarnetPrimaryFramebuffer::getPixelFormats() {
-	static const char kFormats[] = IO32BitDirectPixels "\0";
-	return kFormats;
+	return rdna4fbprimary::pixelFormatsList(allow30Bit());
 }
 
 IOItemCount AMDGarnetPrimaryFramebuffer::getDisplayModeCount() {
@@ -3077,7 +3172,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getInformationForDisplayMode(IODisplayMode
                                                                IODisplayModeInformation *info) {
 	if (!info) return kIOReturnBadArgument;
 	rdna4fbprimary::ModeInfoSummary summary {};
-	if (!rdna4fbprimary::modeInfoForId(fModeTable, displayMode, &summary)) {
+	if (!rdna4fbprimary::modeInfoForId(fModeTable, displayMode, &summary, allow30Bit())) {
 		return kIOReturnBadArgument;
 	}
 	bzero(info, sizeof(*info));
@@ -3107,7 +3202,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getPixelInformation(IODisplayModeID displa
 	if (!pixelInfo || depth < 0) return kIOReturnBadArgument;
 	rdna4fbprimary::PixelSpec px {};
 	if (!rdna4fbprimary::pixelSpecForMode(fModeTable, displayMode, depth,
-	                                      aperture == kIOFBSystemAperture, &px)) {
+	                                      aperture == kIOFBSystemAperture, &px, allow30Bit())) {
 		return kIOReturnBadArgument;
 	}
 	bzero(pixelInfo, sizeof(*pixelInfo));
@@ -3132,14 +3227,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::getCurrentDisplayMode(IODisplayModeID *dis
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOIndex depth) {
-	if (depth != 0) return kIOReturnUnsupported;
+	const bool fb30 = allow30Bit();
+	if (depth != 0 && !(depth == 1 && fb30)) return kIOReturnUnsupported;
 	if (fDpmsLock) IOLockLock(fDpmsLock);
 	if (fStopping) {
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnNotReady;
 	}
 	rdna4fbprimary::PixelSpec px {};
-	if (!rdna4fbprimary::pixelSpecForMode(fModeTable, displayMode, depth, true, &px) ||
+	if (!rdna4fbprimary::pixelSpecForMode(fModeTable, displayMode, depth, true, &px, fb30) ||
 	    static_cast<uint64_t>(px.bytesPerPlane) > fConsoleLen) {
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnUnsupported;
@@ -3148,6 +3244,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnSuccess;
 	}
+	const bool depthOnly = (displayMode == fCurrentMode && depth != fCurrentDepth);
+	const bool depthChanged = (depth != fCurrentDepth);
 	rdna4edidmodes::DetailedTiming target {};
 	if (!rdna4fbprimary::modeForId(fModeTable, displayMode, &target)) {
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
@@ -3166,8 +3264,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnNotReady;
 	}
-	RDNA4LOG("primaryfb: setDisplayMode request id=%d -> %d (%ux%u@%u.%03uHz pclk=%lluHz)",
+	RDNA4LOG("primaryfb: setDisplayMode request id=%d -> %d depth=%d -> %d (%ux%u@%u.%03uHz pclk=%lluHz)",
 	         static_cast<int>(fCurrentMode), static_cast<int>(displayMode),
+	         static_cast<int>(fCurrentDepth), static_cast<int>(depth),
 	         target.width, target.height,
 	         target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
 	         static_cast<unsigned long long>(target.pixelClockHz));
@@ -3212,8 +3311,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 			if (rdna4dcn::scanActive()) {
 				rdna4dcn::scanEscape("display mode change");
 			}
-			applied = applyHardwareModeLocked(target, /*forceRetrain=*/false, driver,
-			                                  /*deferPostModePolicy=*/true);
+			if (depthOnly) {
+				applied = applyPlaneDepthOnlyLocked(depth, driver);
+			} else {
+				const int32_t planeDepth = (depthChanged || depth != 0) ? static_cast<int32_t>(depth) : -1;
+				applied = applyHardwareModeLocked(target, /*forceRetrain=*/false, driver,
+				                                  /*deferPostModePolicy=*/true, planeDepth);
+			}
 		}
 	}
 	if (!txnOk) {
@@ -3231,6 +3335,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 	}
 	fCurrentMode = displayMode;
 	fCurrentDepth = depth;
+	if (depthChanged) {
+		clearConsoleVram(px.bytesPerPlane);
+	}
 	optimizeDet0AndUclkLocked(driver);
 	reprogramCursorAfterModesetLocked(driver);
 	rearmVblAndTimer();
@@ -3329,6 +3436,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
 	info->detailedInfo.v2.verticalSyncPulseWidth = ts.vSyncWidth;
 	info->detailedInfo.v2.horizontalSyncConfig = ts.hPositive ? kIOSyncPositivePolarity : 0u;
 	info->detailedInfo.v2.verticalSyncConfig = ts.vPositive ? kIOSyncPositivePolarity : 0u;
+	const uint8_t effBpc = (fActiveLinkBpc < fLinkBpcCap) ? fActiveLinkBpc : fLinkBpcCap;
+	const rdna4fbprimary::TimingColorInfo color = rdna4fbprimary::timingColorInfoForBpc(effBpc);
+	info->detailedInfo.v2.pixelEncoding = color.pixelEncoding;
+	info->detailedInfo.v2.bitsPerColorComponent = color.bitsPerColorComponent;
+	info->detailedInfo.v2.colorimetry = color.colorimetry;
+	info->detailedInfo.v2.dynamicRange = color.dynamicRange;
 	return kIOReturnSuccess;
 }
 

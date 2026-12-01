@@ -255,7 +255,7 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		// The live plane must still be the one acquired (covers --hold, where no Present would notice): every 50 ms.
 		ScanGeom g {};
 		scan_read_geom(&g);
-		const bool geomBad = rdna4scan::geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != rdna4scan::kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx;
+		const bool geomBad = rdna4scan::geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != rdna4scan::kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx || g.fmt != gScan.fmt;
 		const char *why = nullptr;
 		if (gScan.wantRestore) why = gScan.wantWhy ? gScan.wantWhy : "requested";
 		else if (geomBad) why = "live plane geometry changed";
@@ -515,7 +515,7 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		gScan.haveConsole = true;
 		gScan.consoleMc = cur;
 		gScan.consoleBytes = (uint64_t)g.pitchPx * 4ull * g.h;
-		gScan.width = g.w; gScan.height = g.h; gScan.pitchPx = g.pitchPx;
+		gScan.width = g.w; gScan.height = g.h; gScan.pitchPx = g.pitchPx; gScan.fmt = g.fmt;
 		table_init(gScan.tbl, cur, gScan.consoleBytes);
 		gScan.fc = FcExt{ 0, false };
 		gScan.storm = Storm{ 0, 0, false };
@@ -545,8 +545,9 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		irqOn = false;   // owned by the acquisition now
 		rdna4mt::hold_take_owner(gMt, sess);   // 0.0.609: a HANDOFF hold with no owner passes to this session (atomic words only); a no-op when no hold is up
 		out[0] = cur; out[1] = gScan.fc.v;
-		RDNA4LOG("rdna4scan: ACQUIRED gen %u: plane %ux%u pitch %u px ARGB8888 linear, console %#llx (%llu bytes), window [%#llx, %#llx), VUPDATE_NO_LOCK enabled on OTG0, frame %llu",
-		       gScan.gen, g.w, g.h, g.pitchPx, (unsigned long long)cur, (unsigned long long)gScan.consoleBytes,
+		RDNA4LOG("rdna4scan: ACQUIRED gen %u: plane %ux%u pitch %u px %s (fmt %u) linear, console %#llx (%llu bytes), window [%#llx, %#llx), VUPDATE_NO_LOCK enabled on OTG0, frame %llu",
+		       gScan.gen, g.w, g.h, g.pitchPx, g.fmt == kFmtArgb2101010 ? "ARGB2101010" : "ARGB8888", g.fmt,
+		       (unsigned long long)cur, (unsigned long long)gScan.consoleBytes,
 		       (unsigned long long)gDcn.d.scanout_lo, (unsigned long long)gDcn.d.scanout_hi, (unsigned long long)gScan.fc.v);
 	} while (false);
 	if (rc != kOk && irqOn) {
@@ -571,8 +572,8 @@ uint32_t scanRegister(bool boVis, uint64_t boMc, uint64_t boSize, uint64_t offse
 		gScan.lastActivityNs = now_ns();
 		ScanGeom g {};
 		scan_read_geom(&g);
-		if (geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx) { rc = kNotReady; break; }
-		if (width != g.w || format != kFmtArgb8888) { rc = kBadArg; break; }
+		if (geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx || g.fmt != gScan.fmt) { rc = kNotReady; break; }
+		if (width != g.w || format != gScan.fmt) { rc = kBadArg; break; }
 		const Fb fb { gDcn.d.scanout_lo, gDcn.d.scanout_hi, gScan.consoleMc, gScan.consoleBytes };
 		uint64_t mc = 0, bytes = 0;
 		rc = reg_bounds(BoRef{ boVis, boMc, boSize, boDcc }, offset, pitchBytes, height, g.pitchPx * 4u, g.h, fb, &mc, &bytes);
@@ -604,7 +605,7 @@ uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 		gScan.lastActivityNs = now_ns();
 		ScanGeom g {};
 		scan_read_geom(&g);
-		if (geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx) {
+		if (geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) != kGeomOk || g.w != gScan.width || g.h != gScan.height || g.pitchPx != gScan.pitchPx || g.fmt != gScan.fmt) {
 			gScan.geomRefused++; gScan.refused++;
 			if (!gScan.geomWarned) { gScan.geomWarned = true; RDNA4LOG("rdna4scan: Present refused: the live plane %ux%u pitch %u fmt %u SW_MODE %u DCC %d is no longer the acquired geometry", g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc ? 1 : 0); }
 			rc = kNotReady; break;

@@ -347,9 +347,15 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	uint64_t fConsoleLen = 64ULL << 20;
 	IODisplayModeID fCurrentMode = 1;
 	IOIndex fCurrentDepth = 0;
+	uint8_t fLinkBpcCap = 10u;
+	uint8_t fActiveLinkBpc = 8u;
+	bool fFb30Gate = false;
 	bool fPeerRegistered = false;
 	bool mockApplyResult = true;
+	bool mockDepthOnlyResult = true;
 	bool lastApplyDeferredPolicy = false;
+	int32_t lastPlaneDepth = -1;
+	unsigned clearConsoleCalls = 0u;
 	unsigned wakeRetrains = 0;
 	bool fDet0Expanded = true, fUclkForcePin = false, fUclkUnpinTripped = false;
 	uint64_t fPeerGeneration = 7;
@@ -388,9 +394,24 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 		trace_push("registerPeer");
 		optimizeDet0AndUclkLocked(driver);
 	}
+	bool allow30Bit() const {
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+		const uint8_t eff = (fActiveLinkBpc < fLinkBpcCap) ? fActiveLinkBpc : fLinkBpcCap;
+		return rdna4fbprimary::fb30_allowed(fFb30Gate, sinkBpc, eff);
+	}
+	bool applyPlaneDepthOnlyLocked(IOIndex depth, GarnetDriver *) {
+		lastPlaneDepth = static_cast<int32_t>(depth);
+		trace_push(gDisplayLeaseHeld ? "applyPlaneDepth" : "applyPlaneDepth_NO_LEASE");
+		return mockDepthOnlyResult;
+	}
+	void clearConsoleVram(uint32_t) {
+		++clearConsoleCalls;
+		trace_push("clearConsole");
+	}
 	bool applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &, bool, GarnetDriver *,
-	                             bool deferPostModePolicy = false) {
+	                             bool deferPostModePolicy = false, int32_t targetDepth = -1) {
 		lastApplyDeferredPolicy = deferPostModePolicy;
+		lastPlaneDepth = targetDepth;
 		trace_push(gDisplayLeaseHeld ? "applyMode" : "applyMode_NO_LEASE");
 		return mockApplyResult;
 	}
@@ -1317,7 +1338,38 @@ int main() {
 		expect(rcBusy == kIOReturnBusy && ordFb.fCurrentMode == 2 && traceIndex("vblArm") >= 0 &&
 		       traceIndex("applyMode") < 0,
 		       "setDisplayMode returns kIOReturnBusy on lease contention and re-arms VBL");
+
+		// Depth 1 (30-bit ARGB2101010) rejected while gate is OFF, accepted for depth-only switch when gated ON + 10 bpc sink/link.
 		gMockTxnAllowed = true;
+		gMockScanActive = true;
+		expect(ordFb.setDisplayMode(2, 1) == kIOReturnUnsupported && ordFb.fCurrentDepth == 0,
+		       "setDisplayMode rejects depth 1 while fb30 gate is off");
+		// Synthesize valid 10 bpc EDID header + checksum.
+		ordFb.fEdid[0] = 0x00u;
+		for (size_t i = 1u; i <= 6u; ++i) ordFb.fEdid[i] = 0xffu;
+		ordFb.fEdid[7] = 0x00u;
+		ordFb.fEdid[20] = 0x80u | (3u << 4); // digital 10 bpc
+		uint32_t csum = 0u;
+		for (size_t i = 0u; i < 127u; ++i) csum += ordFb.fEdid[i];
+		ordFb.fEdid[127] = static_cast<uint8_t>(0u - csum);
+		ordFb.fFb30Gate = true;
+		ordFb.fActiveLinkBpc = 10u;
+		ordFb.clearConsoleCalls = 0u;
+		gTrace.clear();
+		gRecordTrace = true;
+		const IOReturn rcDepth = ordFb.setDisplayMode(2, 1);
+		gRecordTrace = false;
+		expect(rcDepth == kIOReturnSuccess && ordFb.fCurrentMode == 2 && ordFb.fCurrentDepth == 1 &&
+		       ordFb.lastPlaneDepth == 1 && ordFb.clearConsoleCalls == 1u,
+		       "depth-only 0 -> 1 switch succeeds, updates fCurrentDepth, and clears console VRAM");
+		const int iEscD   = traceIndex("scanEscape");
+		const int iPlaneD = traceIndex("applyPlaneDepth");
+		const int iEndXD  = traceIndex("txnEndX");
+		const int iClrD   = traceIndex("clearConsole");
+		expect(iEscD >= 0 && iPlaneD > iEscD && iEndXD > iPlaneD && iClrD > iEndXD &&
+		       traceIndex("applyMode") < 0 && gLockOrderViolations == 0u,
+		       "depth-only switch escapes scanout under exclusive txn, skips link retrain, and clears VRAM outside txn");
+
 		gMockScanActive = false;
 		fakeDriver = nullptr;
 	}

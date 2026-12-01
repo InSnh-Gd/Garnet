@@ -29,6 +29,7 @@ constexpr uint32_t kSeg2Domain16PgCfg    = 0x0089u; // DOMAIN16_PG_CONFIG (DSC0.
 constexpr uint32_t kSeg2Domain16PgStat   = 0x008au; // DOMAIN16_PG_STATUS (PGFSM_PWR_STATUS[31:30]: 0=on, 2=off)
 constexpr uint32_t kSeg2DcIpReqCntl      = 0x00a0u; // DC_IP_REQUEST_CNTL (IP_REQUEST_EN[0])
 constexpr uint32_t kSeg2Vtg0Control      = 0x0530u; // VTG0_CONTROL (abs 0x39f0; stride 1)
+constexpr uint32_t kSeg2Hubp0SurfConfig  = 0x05e5u; // HUBP0_DCSURF_SURFACE_CONFIG (abs 0x3aa5)
 constexpr uint32_t kSeg2Hubp0Cntl        = 0x05f4u; // HUBP0_DCHUBP_CNTL (abs 0x3ab4)
 constexpr uint32_t kSeg2HubpReq0TtuQosWm = 0x0621u; // HUBPREQ0_DCN_TTU_QOS_WM (abs 0x3ae1)
 constexpr uint32_t kSeg2HubpReq0SurfTtu0 = 0x0623u; // HUBPREQ0_DCN_SURF0_TTU_CNTL0 (abs 0x3ae3)
@@ -42,7 +43,18 @@ constexpr uint32_t kSeg2HubpReq0Nom1     = 0x064au; // HUBPREQ0_NOM_PARAMETERS_1
 constexpr uint32_t kSeg2HubpReq0PerLineP = 0x0651u; // HUBPREQ0_PER_LINE_DELIVERY_PRE (abs 0x3b11)
 constexpr uint32_t kSeg2HubpReq0PerLine  = 0x0652u; // HUBPREQ0_PER_LINE_DELIVERY (abs 0x3b12)
 constexpr uint32_t kSeg2HubpReq0RefToPix = 0x0654u; // HUBPREQ0_REF_FREQ_TO_PIX_FREQ (abs 0x3b14)
+constexpr uint32_t kSeg2HubpRet0Control  = 0x066du; // HUBPRET0_HUBPRET_CONTROL (abs 0x3b2d)
 constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBP instance stride
+
+constexpr uint32_t kSeg2Cnvc0PixFmt      = 0x0ccfu; // CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT (stride 0x16b)
+constexpr uint32_t kSeg2Cnvc0FmtCntl     = 0x0cd0u; // CNVC_CFG0_FORMAT_CONTROL
+constexpr uint32_t kSeg2Cnvc0Alpha2BitLut = 0x0cddu; // CNVC_CFG0_ALPHA_2BIT_LUT
+constexpr uint32_t kSeg2CnvcStride       = 0x016bu; // CNVC_CFG0..3 stride (0x0ccf, 0x0e3a, 0x0fa5, 0x1110)
+
+constexpr uint32_t kSeg2Fmt0Control      = 0x1840u; // FMT0_FMT_CONTROL (stride 0x5a)
+constexpr uint32_t kSeg2Fmt0BitDepthCntl = 0x1841u; // FMT0_FMT_BIT_DEPTH_CONTROL (0x1841, 0x189b, 0x18f5, 0x194f)
+constexpr uint32_t kSeg2Fmt0ClampCntl    = 0x1845u; // FMT0_FMT_CLAMP_CNTL
+constexpr uint32_t kSeg2FmtStride        = 0x005au; // FMT instance stride
 
 constexpr uint32_t kSeg2Dscrm0Forward    = 0x1a64u; // DSCRM0_DSCRM_DSC_FORWARD_CONFIG (stride 1)
 constexpr uint32_t kSeg2OptcInGlobal     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a, stride 0x10)
@@ -159,6 +171,7 @@ enum Status : uint32_t {
 
 struct ModePlan {
 	LinkTier tier;
+	uint8_t bpc;              // Selected link color depth: 8, 10, or 12 bpc (0 if Unsupported)
 	uint8_t targetLinkRate;   // DPCD link BW code (0x14=HBR2, 0x1e=HBR3)
 	uint8_t targetLanes;      // 1, 2, or 4
 	bool useDsc;
@@ -172,6 +185,68 @@ struct ModePlan {
 	uint32_t needDispClkKhz;
 	uint32_t needDppClkKhz;
 };
+
+// DCN 4.01 DP_PIXEL_FORMAT.UNCOMPRESSED_COMPONENT_DEPTH[10:8]: 6/8/10/12/16 bpc -> 0/1/2/3/4.
+inline uint32_t dpComponentDepthCode(uint8_t bpc) {
+	switch (bpc) {
+		case 6u:  return 0u;
+		case 8u:  return 1u;
+		case 10u: return 2u;
+		case 12u: return 3u;
+		case 16u: return 4u;
+		default:  return 1u;
+	}
+}
+
+inline uint8_t decodeDpPixelFormatBpc(uint32_t dpPixelFormat) {
+	if (dpPixelFormat == 0xffffffffu) return 8u;
+	switch ((dpPixelFormat >> 8) & 0x07u) {
+		case 0u: return 6u;
+		case 1u: return 8u;
+		case 2u: return 10u;
+		case 3u: return 12u;
+		case 4u: return 16u;
+		default: return 8u;
+	}
+}
+
+// Mask 0x00010731 covers PIXEL_ENCODING_TYPE[0], UNCOMPRESSED_PIXEL_FORMAT[5:4] (0=RGB444),
+// UNCOMPRESSED_COMPONENT_DEPTH[10:8], and COMPRESSED_PIXEL_FORMAT[16] (0=RGB).
+inline uint32_t dpPixelFormatValue(uint32_t prev, uint8_t bpc, bool dsc) {
+	return (prev & ~0x00010731u) | (dsc ? 1u : 0u) | (dpComponentDepthCode(bpc) << 8);
+}
+
+// DP MSA MISC0 bits [7:5] color depth (full-range sRGB, synchronous clock bit 0 preserved in caller).
+inline uint32_t msaMisc0(uint8_t bpc) {
+	switch (bpc) {
+		case 6u:  return 0x00u;
+		case 8u:  return 0x20u;
+		case 10u: return 0x40u;
+		case 12u: return 0x60u;
+		case 16u: return 0x80u;
+		default:  return 0x20u;
+	}
+}
+
+inline uint32_t dpMsaColorimetryValue(uint32_t prev, uint8_t bpc) {
+	return (prev & ~0xff000000u) | (msaMisc0(bpc) << 24);
+}
+
+// Linux dc_resource default FMT_BIT_DEPTH_CONTROL (0x1841) for RGB outputs:
+// SPATIAL8 (depth=1) for 8 bpc, SPATIAL10 (depth=2) for 10 bpc, disabled for >=12 bpc.
+inline uint32_t fmtBitDepthControl(uint8_t bpc) {
+	constexpr uint32_t kSpatialBase = (1u << 8) | (1u << 14) | (1u << 15); // EN | RGB_RANDOM | HIGHPASS_RANDOM
+	if (bpc >= 12u) return 0u;
+	if (bpc >= 10u) return kSpatialBase | (2u << 11); // SPATIAL10 (0x0000d100)
+	if (bpc <= 6u)  return 0x00000023u | kSpatialBase; // TRUNCATE10_ROUND + SPATIAL6
+	return kSpatialBase | (1u << 11); // SPATIAL8 (0x0000c900)
+}
+
+inline uint8_t normalizeLinkBpc(uint8_t bpc) {
+	if (bpc >= 12u) return 12u;
+	if (bpc >= 10u) return 10u;
+	return 8u;
+}
 
 struct DscParams {
 	uint32_t picWidth;
@@ -278,7 +353,8 @@ inline bool computeDscParams(uint32_t picW, uint32_t picH,
                              uint32_t sinkLineBufDepthBits,
                              DscParams *out,
                              bool blockPredEnable = true,
-                             uint32_t dscVersionMinor = 2u);
+                             uint32_t dscVersionMinor = 2u,
+                             uint32_t bpc = 8u);
 
 // Validate static sink RGB DSC capabilities (DPCD 0x0060..0x006F) for a target bpc and bppX16.
 // Zero-field policy per VESA DP 1.4:
@@ -346,25 +422,17 @@ inline bool validateDscSinkCaps(const rdna4edidmodes::DetailedTiming &t,
 	if (sliceH == 0u || (t.height % sliceH) != 0u) return false;
 
 	uint64_t requiredRcBits = 0ULL;
-	if (bpc == 8u && bppX16 == 12u * 16u) {
+	if ((bpc == 8u || bpc == 10u || bpc == 12u) && bppX16 == 12u * 16u) {
 		DscParams check {};
 		if (!computeDscParams(t.width, t.height, slicesH, sliceH, stat.lineBufDepth,
-		                      &check, stat.blockPredEnable, stat.dscVersionMinor)) {
+		                      &check, stat.blockPredEnable, stat.dscVersionMinor, bpc)) {
 			return false;
 		}
 		requiredRcBits = check.rcBufferModelSize;
 	} else {
 		const uint32_t sliceW = t.width / slicesH;
 		const uint32_t groupsPerLine = (sliceW + 2u) / 3u;
-		if (bppX16 == 12u * 16u) {
-			// VESA DSC 1.2a Table E-4 12.0 bpp uses identical HRD buffer terms across 8/10/12 bpc.
-			const uint32_t rbsMin = (8192u - 2048u) + ((341u * bppX16 + 15u) / 16u) +
-			                        groupsPerLine * 15u;
-			const uint32_t hrdDelay = (rbsMin * 16u + bppX16 - 1u) / bppX16;
-			requiredRcBits = (hrdDelay * bppX16) / 16u;
-		} else {
-			requiredRcBits = 8192ULL + static_cast<uint64_t>(groupsPerLine) * 12ULL;
-		}
+		requiredRcBits = 8192ULL + static_cast<uint64_t>(groupsPerLine) * 12ULL;
 	}
 	if (requiredRcBits > stat.rcBufBits) return false;
 
@@ -433,13 +501,14 @@ inline bool selectMinDpLink(uint64_t requiredKbps, uint64_t marginNum, uint64_t 
 	return false;
 }
 
-// Plan the exact hardware link, clock, and compression tier for a target timing.
-// ponytail: single-pipe 1-pixel/clock envelope and 12.0 bpp fixed DSC target (visually lossless 2:1);
-// upgrade path for >maxDppClkKhz (e.g. 5K/8K@160+) is 2:1 ODM combine.
+// Plan the exact hardware link, bpc, clock, and compression tier for a target timing.
+// Prefers uncompressed across candidate bpc {min(sinkMaxBpc, capBpc) .. 8} before falling back to DSC 1.2a @ 12.0 bpp.
+// shortcut: single-pipe 1-pixel/clock envelope and 12.0 bpp fixed DSC target, upgrade to 2:1 ODM combine for >maxDppClkKhz.
 inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
                          const rdna4aux::DpcdCaps &dpcd,
                          uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
-                         bool allowRetrain = true, bool allowDsc = true) {
+                         bool allowRetrain = true, bool allowDsc = true,
+                         uint8_t sinkMaxBpc = 8u, uint8_t capBpc = 10u) {
 	ModePlan p {};
 	if (!t.width || !t.height || !t.pixelClockHz) return p;
 
@@ -457,43 +526,57 @@ inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
 	const uint8_t maxRate = (dpcd.valid && dpcd.extMaxLinkRate > baseMaxRate) ? dpcd.extMaxLinkRate : baseMaxRate;
 	const uint8_t maxLanes = (dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes) ? dpcd.extMaxLaneCount : baseMaxLanes;
 
-	// Required 8 bpc RGB uncompressed bandwidth (kbps) with 0.5% framing overhead safety margin.
-	const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, 8u);
+	const uint8_t sinkBpc = normalizeLinkBpc(sinkMaxBpc);
+	const uint8_t cap = normalizeLinkBpc(capBpc);
+	const uint8_t topBpc = (sinkBpc < cap) ? sinkBpc : cap;
+	static constexpr uint8_t kBpcOrder[3] = { 12u, 10u, 8u };
 	const uint64_t curCapKbps = rdna4aux::payloadKbps8b10b(curRate, curLanes);
-	if (curCapKbps > 0ULL && rawRgbKbps * 1005ULL <= curCapKbps * 1000ULL) {
-		p.tier = LinkTier::Current8bpc;
-		p.targetLinkRate = curRate;
-		p.targetLanes = curLanes;
-		return p;
+
+	// Pass 1 (uncompressed): try highest feasible bpc first, keeping current link before retraining.
+	for (uint8_t bpc : kBpcOrder) {
+		if (bpc > topBpc) continue;
+		const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
+		if (curCapKbps > 0ULL && rawRgbKbps * 1005ULL <= curCapKbps * 1000ULL) {
+			p.tier = LinkTier::Current8bpc;
+			p.bpc = bpc;
+			p.targetLinkRate = curRate;
+			p.targetLanes = curLanes;
+			return p;
+		}
+		uint8_t rate = 0u, lanes = 0u;
+		if (allowRetrain && selectMinDpLink(rawRgbKbps, 1003ULL, 1000ULL, false, maxRate, maxLanes, &rate, &lanes)) {
+			p.tier = LinkTier::Hbr3_8bpc;
+			p.bpc = bpc;
+			p.targetLinkRate = rate;
+			p.targetLanes = lanes;
+			return p;
+		}
 	}
 
-	// Tier 2: Uncompressed 8 bpc RGB at the minimum (rate, lanes) within sink DPCD caps.
-	uint8_t rate = 0u, lanes = 0u;
-	if (allowRetrain && selectMinDpLink(rawRgbKbps, 1003ULL, 1000ULL, false, maxRate, maxLanes, &rate, &lanes)) {
-		p.tier = LinkTier::Hbr3_8bpc;
-		p.targetLinkRate = rate;
-		p.targetLanes = lanes;
-		return p;
-	}
-
-	// Tier 3: Minimum (rate, lanes) + FEC (97% net) + DSC 1.2a @ 12.0 bpp, gated by DPCD 0x0060..0x006F.
-	DscValidatedConfig dscCfg {};
-	const uint64_t dsc12Kbps = (t.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
-	if (allowRetrain && allowDsc &&
-	    validateDscSinkCaps(t, dpcd, 8u, 12u * 16u, &dscCfg) &&
-	    selectMinDpLink(dsc12Kbps, 102ULL, 100ULL, true, maxRate, maxLanes, &rate, &lanes)) {
-		p.tier = LinkTier::Hbr3_Dsc12;
-		p.targetLinkRate = rate;
-		p.targetLanes = lanes;
-		p.useDsc = true;
-		p.useFec = (dpcd.fecCap & 1u) != 0u;
-		p.dscBlockPred = dscCfg.blockPredEnable;
-		p.dscVersionMinor = dscCfg.dscVersionMinor;
-		p.dscSlicesH = dscCfg.slicesH;
-		p.dscSliceHeight = dscCfg.sliceHeight;
-		p.dscBppX16 = dscCfg.bppX16;
-		p.dscLineBufDepth = dscCfg.lineBufDepth;
-		return p;
+	// Pass 2 (DSC 1.2a @ 12.0 bpp + FEC): try highest sink-supported bpc in {topBpc .. 8}.
+	if (allowRetrain && allowDsc) {
+		uint8_t rate = 0u, lanes = 0u;
+		const uint64_t dsc12Kbps = (t.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
+		if (selectMinDpLink(dsc12Kbps, 102ULL, 100ULL, true, maxRate, maxLanes, &rate, &lanes)) {
+			for (uint8_t bpc : kBpcOrder) {
+				if (bpc > topBpc) continue;
+				DscValidatedConfig dscCfg {};
+				if (!validateDscSinkCaps(t, dpcd, bpc, 12u * 16u, &dscCfg)) continue;
+				p.tier = LinkTier::Hbr3_Dsc12;
+				p.bpc = bpc;
+				p.targetLinkRate = rate;
+				p.targetLanes = lanes;
+				p.useDsc = true;
+				p.useFec = (dpcd.fecCap & 1u) != 0u;
+				p.dscBlockPred = dscCfg.blockPredEnable;
+				p.dscVersionMinor = dscCfg.dscVersionMinor;
+				p.dscSlicesH = dscCfg.slicesH;
+				p.dscSliceHeight = dscCfg.sliceHeight;
+				p.dscBppX16 = dscCfg.bppX16;
+				p.dscLineBufDepth = dscCfg.lineBufDepth;
+				return p;
+			}
+		}
 	}
 
 	return p;
@@ -540,17 +623,19 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 	return (linkCapHz < clkCapHz) ? linkCapHz : clkCapHz;
 }
 
-// ---- VESA DSC 1.2a integer PPS + RC parameter calculator (8 bpc RGB, 12.0 bpp) ----
+// ---- VESA DSC 1.2a integer PPS + RC parameter calculator (8/10/12 bpc RGB, 12.0 bpp) ----
 inline bool computeDscParams(uint32_t picW, uint32_t picH,
                              uint32_t numSlicesH, uint32_t sliceH,
                              uint32_t sinkLineBufDepthBits,
                              DscParams *out,
                              bool blockPredEnable,
-                             uint32_t dscVersionMinor) {
+                             uint32_t dscVersionMinor,
+                             uint32_t bpc) {
 	if (!out || !picW || !picH || !numSlicesH || !sliceH) return false;
 	if ((picW % numSlicesH) != 0u || (picH % sliceH) != 0u) return false;
 	if (sinkLineBufDepthBits < 8u || sinkLineBufDepthBits > 16u) return false;
 	if (dscVersionMinor != 1u && dscVersionMinor != 2u) return false;
+	if (bpc != 8u && bpc != 10u && bpc != 12u) return false;
 	*out = DscParams {};
 
 	out->picWidth = picW;
@@ -559,47 +644,55 @@ inline bool computeDscParams(uint32_t picW, uint32_t picH,
 	out->numSlicesV = picH / sliceH;
 	out->sliceWidth = picW / numSlicesH;
 	out->sliceHeight = sliceH;
-	out->bpc = 8u;
+	out->bpc = bpc;
 	out->bppX16 = 12u * 16u; // 12.0 bpp
 	out->lineBufDepth = (sinkLineBufDepthBits > kDcn41MaxLineBufDepth) ? kDcn41MaxLineBufDepth : sinkLineBufDepthBits;
 	out->dscVersionMinor = dscVersionMinor;
 	out->blockPredEnable = blockPredEnable;
 
-	// VESA DSC 1.2a Table E-4 recommended parameters for 8 bpc RGB @ 12.0 bpp.
+	// VESA DSC 1.2a Table E-4 / Linux drm_dsc_helper.c (MIT) rc_parameters_1_2_444 @ 12.0 bpp.
+	const size_t bpcIdx = (bpc == 8u) ? 0u : ((bpc == 10u) ? 1u : 2u);
+	static constexpr uint8_t kFlatMin[3] = { 3u, 7u, 11u };
+	static constexpr uint8_t kFlatMax[3] = { 12u, 16u, 20u };
+	static constexpr uint8_t kQuantLim[3] = { 11u, 15u, 19u };
 	out->initialXmitDelay = 341u;
 	out->firstLineBpgOffset = 15u;
 	out->initialOffset = 2048u;
-	out->flatnessMinQp = 3u;
-	out->flatnessMaxQp = 12u;
+	out->flatnessMinQp = kFlatMin[bpcIdx];
+	out->flatnessMaxQp = kFlatMax[bpcIdx];
 	out->rcModelSize = 8192u;
 	out->rcEdgeFactor = 6u;
-	out->rcQuantIncrLimit0 = 11u;
-	out->rcQuantIncrLimit1 = 11u;
+	out->rcQuantIncrLimit0 = kQuantLim[bpcIdx];
+	out->rcQuantIncrLimit1 = kQuantLim[bpcIdx];
 	out->rcTgtOffsetHi = 3u;
 	out->rcTgtOffsetLo = 3u;
 
 	static constexpr uint8_t kThresh[14] = {
 		14u, 28u, 42u, 56u, 70u, 84u, 98u, 105u, 112u, 119u, 121u, 123u, 125u, 126u
 	};
-	static constexpr uint8_t kMinQp[15] = {
-		0u, 0u, 1u, 1u, 3u, 3u, 3u, 3u, 3u, 3u, 5u, 5u, 5u, 7u, 10u
+	static constexpr uint8_t kMinQp[3][15] = {
+		{ 0u, 0u, 1u, 1u, 3u, 3u, 3u, 3u, 3u, 3u, 5u, 5u, 5u, 7u, 10u },
+		{ 0u, 2u, 3u, 4u, 6u, 7u, 7u, 7u, 7u, 7u, 9u, 9u, 9u, 11u, 14u },
+		{ 0u, 4u, 7u, 8u, 10u, 11u, 11u, 11u, 11u, 11u, 13u, 13u, 13u, 15u, 18u },
 	};
-	static constexpr uint8_t kMaxQp[15] = {
-		2u, 4u, 5u, 6u, 7u, 7u, 7u, 8u, 8u, 9u, 9u, 9u, 9u, 10u, 11u
+	static constexpr uint8_t kMaxQp[3][15] = {
+		{ 2u, 4u, 5u, 6u, 7u, 7u, 7u, 8u, 8u, 9u, 9u, 9u, 9u, 10u, 11u },
+		{ 2u, 5u, 7u, 8u, 9u, 10u, 11u, 12u, 12u, 13u, 13u, 13u, 13u, 14u, 15u },
+		{ 6u, 9u, 11u, 12u, 13u, 14u, 15u, 16u, 16u, 17u, 17u, 17u, 17u, 18u, 19u },
 	};
 	static constexpr int8_t kBpgOff[15] = {
 		2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -12, -12, -12, -12
 	};
 	memcpy(out->rcBufThresh, kThresh, sizeof(kThresh));
-	memcpy(out->rangeMinQp, kMinQp, sizeof(kMinQp));
-	memcpy(out->rangeMaxQp, kMaxQp, sizeof(kMaxQp));
+	memcpy(out->rangeMinQp, kMinQp[bpcIdx], sizeof(kMinQp[bpcIdx]));
+	memcpy(out->rangeMaxQp, kMaxQp[bpcIdx], sizeof(kMaxQp[bpcIdx]));
 	memcpy(out->rangeBpgOffset, kBpgOff, sizeof(kBpgOff));
 
 	// Exact VESA DSC 1.2a integer RC computation (matches Linux drm_dsc_compute_rc_parameters).
 	const uint32_t groupsPerLine = (out->sliceWidth + 2u) / 3u;
 	out->sliceChunkSize = static_cast<uint32_t>(
 	    (static_cast<uint64_t>(out->sliceWidth) * out->bppX16 + 127ULL) / 128ULL);
-	const uint32_t muxWordSize = 48u; // bpc <= 10
+	const uint32_t muxWordSize = (out->bpc <= 10u) ? 48u : 64u;
 	uint32_t numExtraMuxBits = 3u * (muxWordSize + (4u * out->bpc + 4u) - 2u);
 	const uint64_t sliceBits = 8ULL * out->sliceChunkSize * out->sliceHeight;
 	if (numExtraMuxBits > sliceBits) numExtraMuxBits = static_cast<uint32_t>(sliceBits);
@@ -1219,6 +1312,55 @@ inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out
 	return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &dscOn, 1u);
 }
 
+// Program HUBP + DPP/CNVC surface pixel format for depth 0 (ARGB8888, fmt 8) or depth 1 (ARGB2101010, fmt 10).
+// Caller must hold OTG_MASTER_UPDATE_LOCK for `otg`. Preserves HUBPRET crossbar (non-swapped ARGB order).
+inline bool programPlaneFormatLocked(const Hw &hw, uint32_t otg, int32_t depth) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
+	const uint32_t fmt = (depth == 1) ? 10u : 8u;
+	const uint32_t hb = otg * kSeg2HubpStride;
+	const uint32_t cb = otg * kSeg2CnvcStride;
+
+	// Verify HUBPRET_CONTROL is live; both ARGB8888 and ARGB2101010 share non-swapped B=2/R=3 crossbar.
+	if (hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb) == 0xffffffffu) return false;
+	const uint32_t surfCfg = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+	const uint32_t cnvcPix = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+	const uint32_t cnvcCtl = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+	if (surfCfg == 0xffffffffu || cnvcPix == 0xffffffffu || cnvcCtl == 0xffffffffu) return false;
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, (surfCfg & ~0x7fu) | fmt)) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, (cnvcPix & ~0x17fu) | fmt)) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, cnvcCtl | (1u << 8))) return false;
+	if (depth == 1) {
+		// Map 2-bit alpha {0,1,2,3} -> {0x00, 0x55, 0xAA, 0xFF} (Linux cnv_alpha_2bit_lut defaults).
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, 0xffaa5500u)) return false;
+	}
+	return true;
+}
+
+// Atomic depth-only plane format transition under OTG_MASTER_UPDATE_LOCK (no link retrain).
+inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
+	const uint32_t ob = otg * kSeg2OtgStride;
+	const uint32_t hb = otg * kSeg2HubpStride;
+	const uint32_t cb = otg * kSeg2CnvcStride;
+	const uint32_t origSurf = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+	const uint32_t origPix  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+	const uint32_t origCtl  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+	const uint32_t origLut  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+	if (origSurf == 0xffffffffu || origPix == 0xffffffffu || origCtl == 0xffffffffu) return false;
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u)) return false;
+	const bool ok = programPlaneFormatLocked(hw, otg, depth);
+	if (!ok) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, origPix);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl);
+		if (origLut != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, origLut);
+	}
+	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
+	return ok;
+}
+
 // ---- Register snapshot for atomic rollback ----
 struct Snapshot {
 	bool valid;
@@ -1232,7 +1374,8 @@ struct Snapshot {
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t optcDataSrc, optcMemCfg, optcDataFmt, optcBytesPerPx, optcWidthCtrl;
 	uint32_t msa1, msa2, msa3, msa4, pixelFmt, msaColorim, vidTiming, vidN, vidM, msaVbidMisc;
-	uint32_t hubpBlank0;
+	uint32_t hubpBlank0, fmtBitDepth;
+	uint32_t hubpSurfCfg, cnvcPixFmt, cnvcFmtCntl, cnvcAlpha2BitLut;
 };
 
 inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
@@ -1249,6 +1392,8 @@ inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t db = out.dig * kSeg2DigStride;
 	const uint32_t be = s->link * kSeg2DigStride;
 	const uint32_t hb = out.otg * kSeg2HubpStride;
+	const uint32_t cb = out.otg * kSeg2CnvcStride;
+	const uint32_t fb = out.otg * kSeg2FmtStride;
 
 	s->dtoPhase   = hw.rdSeg(hw.cookie, 1u, kSeg1DpDto0Phase + out.otg * 4u);
 	s->dtoModulo  = hw.rdSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + out.otg * 4u);
@@ -1292,6 +1437,11 @@ inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	s->vidM        = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidM + db);
 	s->msaVbidMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
 	s->hubpBlank0  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb);
+	s->fmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
+	s->hubpSurfCfg = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+	s->cnvcPixFmt  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+	s->cnvcFmtCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+	s->cnvcAlpha2BitLut = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
 	const uint32_t dphy = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
 	s->dscWasOn = (s->pixelFmt != 0xffffffffu) && ((s->pixelFmt & 1u) != 0u);
 	s->fecWasOn = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
@@ -1322,20 +1472,27 @@ struct ApplyResult {
 	uint32_t blankIdleUs { 0u };
 	uint8_t trainedLinkRate { 0u };
 	uint8_t trainedLanes { 0u };
+	uint8_t bpcUsed { 0u };
+	uint16_t dscBppX16 { 0u };
 };
 
-// Apply a target timing to the live DCN 4.1 pipe (OTG -> DIG -> DP) with automatic rollback on failure.
+// Apply a target timing (and optional plane depth 0/1) to the live DCN 4.1 pipe with automatic rollback on failure.
 inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
                              const rdna4aux::DpcdCaps &dpcd,
                              const rdna4edidmodes::DetailedTiming &target,
                              uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
                              bool allowRetrain = true, bool allowDsc = true,
-                             bool forceRetrain = false) {
+                             bool forceRetrain = false,
+                             uint8_t sinkMaxBpc = 8u, uint8_t capBpc = 10u,
+                             int32_t planeDepth = -1) {
 	ApplyResult res { kInvalid, 0u, LinkTier::Unsupported, false };
 	if (!hw.rdSeg || !hw.wrSeg || !hw.nowUs || !hw.delayUs || !out.found || !out.isDp || out.otg >= 4u || out.dig >= 4u)
 		return res;
+	if (planeDepth >= 0 && planeDepth != 0 && planeDepth != 1)
+		return res;
 
-	const ModePlan plan = planMode(target, dpcd, maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc);
+	const ModePlan plan = planMode(target, dpcd, maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc,
+	                               sinkMaxBpc, capBpc);
 	if (plan.tier == LinkTier::Unsupported) {
 		res.status = kUnsupported;
 		return res;
@@ -1358,7 +1515,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	if (plan.useDsc) {
 		if (!computeDscParams(target.width, target.height, plan.dscSlicesH, plan.dscSliceHeight,
 		                      plan.dscLineBufDepth, &dscParams,
-		                      plan.dscBlockPred, plan.dscVersionMinor)) {
+		                      plan.dscBlockPred, plan.dscVersionMinor, plan.bpc)) {
 			res.status = kUnsupported;
 			return res;
 		}
@@ -1376,6 +1533,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t db = out.dig * kSeg2DigStride;
 	const uint32_t be = link * kSeg2DigStride;
 	const uint32_t hb = out.otg * kSeg2HubpStride;
+	const uint32_t cb = out.otg * kSeg2CnvcStride;
+	const uint32_t fb = out.otg * kSeg2FmtStride;
 	const uint32_t divShift = 1u + out.otg * 5u;
 	const uint32_t divMask = 0x0fu << divShift;
 
@@ -1568,6 +1727,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	uint8_t activeLinkRate = plan.targetLinkRate;
 	uint8_t activeLanes = plan.targetLanes;
+	uint8_t activeBpc = plan.bpc ? plan.bpc : 8u;
 	bool activeUseDsc = plan.useDsc;
 	bool activeUseFec = plan.useFec;
 	bool linkRetrained = false;
@@ -1607,6 +1767,13 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		startOtg();
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb, snap.hubpBlank0);
+		if (snap.fmtBitDepth != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, snap.fmtBitDepth);
+		if (planeDepth >= 0) {
+			if (snap.hubpSurfCfg != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, snap.hubpSurfCfg);
+			if (snap.cnvcPixFmt != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, snap.cnvcPixFmt);
+			if (snap.cnvcFmtCntl != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, snap.cnvcFmtCntl);
+			if (snap.cnvcAlpha2BitLut != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, snap.cnvcAlpha2BitLut);
+		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam1 + db, snap.msa1);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, snap.msa2);
@@ -1634,7 +1801,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	    activeUseFec != snap.fecWasOn) {
 		const uint64_t reqKbps = activeUseDsc
 		                             ? ((target.pixelClockHz * 12ULL + 999ULL) / 1000ULL)
-		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, 8u);
+		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, activeBpc);
 		const uint64_t mNum = activeUseDsc ? 102ULL : 1003ULL;
 		const uint64_t mDen = activeUseDsc ? 100ULL : 1000ULL;
 		uint8_t trainedRate = activeLinkRate;
@@ -1642,22 +1809,28 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		                                       activeUseFec, reqKbps, mNum, mDen, &trainedRate);
 		if (!trained && allowDsc && !activeUseDsc) {
 			const uint8_t lowerRate = nextLowerDpRate(activeLinkRate);
-			DscValidatedConfig fbCfg {};
-			DscParams fbParams {};
 			const uint64_t dsc12Kbps = (target.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
 			const bool fbFec = (dpcd.fecCap & 1u) != 0u;
-			if (lowerRate >= 0x0au &&
-			    validateDscSinkCaps(target, dpcd, 8u, 12u * 16u, &fbCfg) &&
-			    computeDscParams(target.width, target.height, fbCfg.slicesH, fbCfg.sliceHeight,
-			                     fbCfg.lineBufDepth, &fbParams, fbCfg.blockPredEnable,
-			                     fbCfg.dscVersionMinor) &&
-			    trainDpLinkWithFallback(hw, out, dpcd, lowerRate, activeLanes, fbFec,
-			                            dsc12Kbps, 102ULL, 100ULL, &trainedRate)) {
-				trained = true;
-				activeUseDsc = true;
-				activeUseFec = fbFec;
-				dscParams = fbParams;
-				res.tierUsed = LinkTier::Hbr3_Dsc12;
+			const uint8_t fbBpcs[2] = { activeBpc, 8u };
+			for (uint8_t fbBpc : fbBpcs) {
+				DscValidatedConfig fbCfg {};
+				if (lowerRate < 0x0au) break;
+				if (!validateDscSinkCaps(target, dpcd, fbBpc, 12u * 16u, &fbCfg)) continue;
+				if (!computeDscParams(target.width, target.height, fbCfg.slicesH, fbCfg.sliceHeight,
+				                      fbCfg.lineBufDepth, &dscParams, fbCfg.blockPredEnable,
+				                      fbCfg.dscVersionMinor, fbBpc)) {
+					continue;
+				}
+				if (trainDpLinkWithFallback(hw, out, dpcd, lowerRate, activeLanes, fbFec,
+				                            dsc12Kbps, 102ULL, 100ULL, &trainedRate)) {
+					trained = true;
+					activeUseDsc = true;
+					activeUseFec = fbFec;
+					activeBpc = fbBpc;
+					res.tierUsed = LinkTier::Hbr3_Dsc12;
+					break;
+				}
+				break;
 			}
 		}
 		if (!trained) {
@@ -1709,7 +1882,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + out.otg, tr.vtgCtrl & 0x7fff7fffu);
 	startOtg();
 
-	// Update HUBPREQ0_BLANK_OFFSET_0 (exact 50 MHz DCHUB ref clock formula from modeset.hpp:145) under OTG lock.
+	// Update HUBPREQ0_BLANK_OFFSET_0, FMT_BIT_DEPTH_CONTROL, and optional plane pixel format under OTG lock.
 	const uint32_t pixClkKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
 	if (pixClkKhz > 0u) {
 		const uint32_t refHBlankEnd = static_cast<uint32_t>(
@@ -1717,18 +1890,25 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		const uint32_t dlgBlank = ((tr.vBlankEnd & 0x7fffu) << 16) | (refHBlankEnd & 0x1fffu);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb, dlgBlank);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
+		const bool planeOk = (planeDepth < 0) || programPlaneFormatLocked(hw, out.otg, planeDepth);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
+		if (!planeOk) {
+			res.status = kResyncFailed;
+			rollback();
+			return res;
+		}
 	}
 
-	// 7. Program DP MSA timing + 8 bpc RGB (or DSC compressed) format + initial DP_VID_M/N.
+	// 7. Program DP MSA timing + active bpc RGB (or DSC compressed) format + initial DP_VID_M/N.
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam1 + db, tr.msa1);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
 
-	uint32_t pf = (snap.pixelFmt & ~0x00010731u) | (activeUseDsc ? 1u : 0u) | (1u << 8); // 8 bpc RGB, DSC bit 0
+	const uint32_t pf = dpPixelFormatValue(snap.pixelFmt, activeBpc, activeUseDsc);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, pf);
-	uint32_t col = (snap.msaColorim & ~0xff000000u) | (0x20u << 24); // MISC0: 8 bpc RGB
+	const uint32_t col = dpMsaColorimetryValue(snap.msaColorim, activeBpc);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, col);
 	programVidMN(target.pixelClockHz, activeLinkRate, targetPixCode);
 
@@ -1794,6 +1974,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	res.trainedLinkRate = activeLinkRate;
 	res.trainedLanes = activeLanes;
+	res.bpcUsed = activeBpc;
+	res.dscBppX16 = activeUseDsc ? static_cast<uint16_t>(dscParams.bppX16) : 0u;
 	res.status = kOk;
 	return res;
 }

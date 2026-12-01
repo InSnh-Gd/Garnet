@@ -108,6 +108,7 @@ struct DpcdCaps {
 	uint8_t dscMinBppInc;       // 0x006f
 	bool uhbrValid;
 	uint8_t uhbrRates;          // 0x2215: bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5
+	uint8_t dprxFeature;        // 0x2210: bit3=VSC_SDP_EXTENSION_FOR_COLORIMETRY_SUPPORTED
 	uint8_t extMaxLinkRate;     // 0x2201
 	uint8_t extMaxLaneCount;    // 0x2202 & 0x1f
 };
@@ -816,6 +817,10 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		if (readDpcdBytes(s, 0x2200u, ext, 16u)) {
 			out->extMaxLinkRate = ext[1];
 			out->extMaxLaneCount = ext[2] & 0x1fu;
+		}
+		uint8_t feat = 0u;
+		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {
+			out->dprxFeature = feat;
 		}
 		uint8_t uhbr = 0u;
 		if (readDpcdBytes(s, 0x2215u, &uhbr, 1u)) {

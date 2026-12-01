@@ -54,6 +54,30 @@ struct TimingSpec {
 	bool vPositive;
 };
 
+struct TimingColorInfo {
+	uint16_t pixelEncoding;
+	uint16_t bitsPerColorComponent;
+	uint16_t colorimetry;
+	uint16_t dynamicRange;
+};
+
+struct PlaneFormatSpec {
+	uint32_t hubpFmt;
+	uint32_t cnvcFmt;
+	bool is2bit;
+};
+
+// Exact IOGraphicsTypes.h pixel format strings: IO32BitDirectPixels (depth 0) and kIO30BitDirectPixels (depth 1).
+inline constexpr char kPixelFmt32[] = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
+inline constexpr char kPixelFmt30[] = "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB";
+
+inline const char *pixelFormatsList(bool allow30) {
+	static constexpr char kOnly32[] = "--------RRRRRRRRGGGGGGGGBBBBBBBB\0";
+	static constexpr char kWith30[] =
+	    "--------RRRRRRRRGGGGGGGGBBBBBBBB\0--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB\0";
+	return allow30 ? kWith30 : kOnly32;
+}
+
 inline uint64_t consolePhysicalAddress(uint64_t baseAddress) {
 	return baseAddress & ~3ull;
 }
@@ -62,6 +86,51 @@ inline uint64_t consolePhysicalAddress(uint64_t baseAddress) {
 // when disabled, only explicit EDID/CTA/DisplayID timings are exposed.
 constexpr bool synth_modes_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
+}
+
+// Boot-arg `garnet-linkbpc` (default 10; 8 restores 8 bpc kill-switch, 12 opts into 12 bpc).
+constexpr uint8_t link_bpc_cap(bool present, uint32_t value) {
+	if (!present) return 10u;
+	if (value <= 8u) return 8u;
+	if (value >= 12u) return 12u;
+	return 10u;
+}
+
+// Boot-arg `garnet-fb30` (default OFF until paired with 30-bit Metal scanout classify).
+constexpr bool fb30_enabled(bool present, uint32_t value) {
+	return present && value != 0u;
+}
+
+// Expose depth index 1 (ARGB2101010) only when gated on and both sink and live link carry >=10 bpc.
+constexpr bool fb30_allowed(bool gateOn, uint8_t sinkMaxBpc, uint8_t linkBpc) {
+	return gateOn && sinkMaxBpc >= 10u && linkBpc >= 10u;
+}
+
+inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
+	if (!out) return false;
+	if (depth == 0) {
+		*out = PlaneFormatSpec { 8u, 8u, false };
+		return true;
+	}
+	if (depth == 1) {
+		*out = PlaneFormatSpec { 10u, 10u, true };
+		return true;
+	}
+	return false;
+}
+
+// IODetailedTimingInformationV2 SDR color fields matching IOGraphicsTypes.h enums.
+constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc) {
+	const uint16_t bpcMask = (bpc >= 12u) ? 0x0008u
+	                       : (bpc >= 10u) ? 0x0004u
+	                       : (bpc <= 6u)  ? 0x0001u
+	                                      : 0x0002u;
+	return TimingColorInfo {
+		0x0001u, // kIOPixelEncodingRGB444
+		bpcMask,
+		0x0002u, // kIOColorimetrysRGB
+		0x0001u, // kIODynamicRangeSDR
+	};
 }
 
 inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
@@ -143,7 +212,8 @@ inline bool modeForId(const ModeTable &t, int32_t modeId,
 	return false;
 }
 
-inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *out) {
+inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *out,
+                          bool allow30 = false) {
 	if (!out) return false;
 	rdna4edidmodes::DetailedTiming m {};
 	uint32_t idx = 0u;
@@ -153,7 +223,7 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->nominalWidth = m.width;
 	out->nominalHeight = m.height;
 	out->refreshFixed16_16 = m.refresh1616();
-	out->maxDepthIndex = 0u;
+	out->maxDepthIndex = allow30 ? 1u : 0u;
 	// Valid | Safe (0x3); Default (0x4) only on activeModeId; Native (0x02000000) on preferred / primary console match.
 	out->flags = 0x3u;
 	if (static_cast<uint32_t>(modeId) == t.activeModeId) {
@@ -167,8 +237,10 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 }
 
 inline bool pixelSpecForMode(const ModeTable &t, int32_t modeId, int32_t depth,
-                             bool isSystemAperture, PixelSpec *out) {
-	if (!out || depth != 0 || !isSystemAperture) return false;
+                             bool isSystemAperture, PixelSpec *out,
+                             bool allow30 = false) {
+	if (!out || !isSystemAperture) return false;
+	if (depth != 0 && !(depth == 1 && allow30)) return false;
 	rdna4edidmodes::DetailedTiming m {};
 	if (!modeForId(t, modeId, &m)) return false;
 
@@ -184,12 +256,19 @@ inline bool pixelSpecForMode(const ModeTable &t, int32_t modeId, int32_t depth,
 	out->bitsPerPixel = 32u;
 	out->pixelType = 2u;  // kIORGBDirectPixels
 	out->componentCount = 3u;
-	out->bitsPerComponent = 8u;
-	out->componentMasks[0] = 0x00FF0000u;
-	out->componentMasks[1] = 0x0000FF00u;
-	out->componentMasks[2] = 0x000000FFu;
-	static constexpr char kFmt[] = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
-	memcpy(out->pixelFormat, kFmt, sizeof(kFmt));
+	if (depth == 1) {
+		out->bitsPerComponent = 10u;
+		out->componentMasks[0] = 0x3FF00000u;
+		out->componentMasks[1] = 0x000FFC00u;
+		out->componentMasks[2] = 0x000003FFu;
+		memcpy(out->pixelFormat, kPixelFmt30, sizeof(kPixelFmt30));
+	} else {
+		out->bitsPerComponent = 8u;
+		out->componentMasks[0] = 0x00FF0000u;
+		out->componentMasks[1] = 0x0000FF00u;
+		out->componentMasks[2] = 0x000000FFu;
+		memcpy(out->pixelFormat, kPixelFmt32, sizeof(kPixelFmt32));
+	}
 	out->activeWidth = m.width;
 	out->activeHeight = m.height;
 	return true;

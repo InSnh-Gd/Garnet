@@ -53,6 +53,19 @@ struct rdna4_display_txn {
     }
     ~rdna4_display_txn() { release(); }
 };
+struct rdna4_display_fast_txn {
+    bool ok = true;
+    bool released = false;
+    explicit rdna4_display_fast_txn(bool = false) { gTxnHeld = true; }
+    void release() {
+        if (ok && !released) {
+            released = true;
+            gTxnHeld = false;
+            ++gTxnReleases;
+        }
+    }
+    ~rdna4_display_fast_txn() { release(); }
+};
 static int dcn41_irq_set(Device *, struct dcn41_irq, bool) { locked(); return DCN41_OK; }
 // The full production ScanState declaration, not a test copy of its fields.
 #include "scan_present_state.inc"
@@ -65,6 +78,7 @@ static struct Hardware {
     bool failFams2Flip = false;
     int primaryRc = DCN41_OK, earlyRc = DCN41_OK, flipRc = DCN41_OK;
     uint32_t flipControl = 0x100, frame = 20, writes = 0;
+    uint32_t liveFmt = kFmtArgb8888;
     uint32_t fams2FlipCalls = 0, fams2FaultDisarmCalls = 0;
     uint32_t recoverCalls = 0;
     uint64_t fams2FlipMc = 0;
@@ -72,7 +86,7 @@ static struct Hardware {
     bool fams2FaultSawLock = false, fams2FaultSawTxn = false;
     bool recoverSawAfterFams2Flip = false, recoverSawTxn = false;
 } hw;
-static bool scan_fams2_passthrough_flip(uint64_t mc) {
+static bool scan_fams2_passthrough_flip(uint32_t, uint64_t mc) {
     ++hw.fams2FlipCalls;
     hw.fams2FlipMc = mc;
     hw.fams2FlipSawLock = lock.held;
@@ -85,7 +99,7 @@ static void garnet_primary_fb_disarm_fams2_for_fault() {
     hw.fams2FaultSawLock = lock.held;
     hw.fams2FaultSawTxn = gTxnHeld;
 }
-static void scan_read_geom(ScanGeom *g) { locked(); calls += 'G'; *g = {64, 64, 64, kFmtArgb8888, 0, false}; }
+static void scan_read_geom(ScanGeom *g) { locked(); calls += 'G'; *g = {64, 64, 64, hw.liveFmt, 0, false}; }
 static int dcn41_hubp_require_linear(Device *, uint32_t inst) {
     locked(); expect(inst == 0, "restore checks live layout on HUBP0");
     return hw.linear ? DCN41_OK : -1;
@@ -132,6 +146,7 @@ static void setup(const char *name) {
     scenario = name; expect(!lock.held, "previous scenario released lock");
     gScan = ScanState{}; gScan.lock = &lock; gScan.acquired = true;
     gScan.width = gScan.height = gScan.pitchPx = 64;
+    gScan.fmt = kFmtArgb8888;
     gScan.presentSeq = 7; gScan.vupdates = 9;
     table_init(gScan.tbl, 0x100000, 0x10000);
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
@@ -206,6 +221,34 @@ static void register_cases() {
     expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb8888, out, false) == kOk &&
            gScan.tbl.s[0].used && out[0] == 0 && out[1] == target && calls.find('X') != std::string::npos,
            "ordinary linear backing is registered and checks overlap");
+    expect(scanRegister(true, target + 0x10000, 0x10000, 0, 256, 64, 64, kFmtArgb2101010, out, false) == kBadArg,
+           "fmt 10 surface rejected against fmt 8 acquired plane");
+
+    // 10-bit ARGB2101010 (fmt 10) session accepts matching fmt 10 register & present, rejects fmt 8 and live drift.
+    setup("register and present ARGB2101010 fmt 10");
+    gScan.fmt = kFmtArgb2101010;
+    hw.liveFmt = kFmtArgb2101010;
+    gScan.consoleMc = 0x100000;
+    gScan.consoleBytes = 0x4000;
+    table_init(gScan.tbl, gScan.consoleMc, gScan.consoleBytes);
+    expect(geom_check(64, 64, 64, kFmtArgb2101010, 0, false) == kGeomOk, "geom_check admits fmt 10");
+    expect(geom_check(64, 64, 64, 24u, 0, false) == kGeomFormat, "geom_check still rejects FP16 fmt 24");
+    expect(geom_matches_acquired(64, 64, 64, kFmtArgb2101010, 0, false, 64, 64, 64, kFmtArgb2101010),
+           "geom_matches_acquired accepts matching fmt 10");
+    expect(!geom_matches_acquired(64, 64, 64, kFmtArgb8888, 0, false, 64, 64, 64, kFmtArgb2101010),
+           "geom_matches_acquired detects format drift 10 -> 8");
+    expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb8888, out, false) == kBadArg,
+           "fmt 8 surface rejected against fmt 10 acquired plane");
+    expect(scanRegister(true, target, 0x10000, 0, 256, 64, 64, kFmtArgb2101010, out, false) == kOk &&
+           gScan.tbl.s[0].used && out[0] == 0 && out[1] == target,
+           "fmt 10 surface registered cleanly against fmt 10 acquired plane");
+    uint64_t presOut10[3] = {};
+    expect(scanPresent(0, 0, presOut10) == kOk && hw.writes == 1u && hw.programmed == target,
+           "scanPresent succeeds on matching fmt 10 plane");
+    hw.liveFmt = kFmtArgb8888;
+    const uint32_t writesBeforeDrift = hw.writes;
+    expect(scanPresent(0, 0, presOut10) == kNotReady && hw.writes == writesBeforeDrift,
+           "scanPresent refuses with kNotReady when live plane format drifts 10 -> 8");
 }
 
 static void restore_cases() {

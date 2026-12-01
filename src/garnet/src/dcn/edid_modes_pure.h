@@ -103,6 +103,23 @@ inline bool baseBlockValid(const uint8_t *base) {
     return blockChecksumOk(base);
 }
 
+// EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
+// (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
+inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {
+    if (!edid || len < BlockSize || !baseBlockValid(edid)) return 8u;
+    const uint8_t input = edid[20];
+    if ((input & 0x80u) == 0u) return 8u;
+    switch ((input >> 4) & 0x07u) {
+        case 1u: return 6u;
+        case 2u: return 8u;
+        case 3u: return 10u;
+        case 4u: return 12u;
+        case 5u: return 14u;
+        case 6u: return 16u;
+        default: return 8u;
+    }
+}
+
 inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlockIndices = nullptr) {
     if (!edid || bytes < BlockSize || !baseBlockValid(edid)) return 0u;
     if (outBlockIndices) outBlockIndices[0] = 0u;

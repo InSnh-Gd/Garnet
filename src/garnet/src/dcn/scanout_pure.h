@@ -26,9 +26,14 @@ constexpr uint64_t kIdleNs        = 5000000000ull;      // 5 s without any scano
 constexpr uint32_t kStormLimit    = 1000u;              // classified DCE IRQs per window (120 Hz is 120)
 constexpr uint64_t kStormWindowNs = 1000000000ull;
 constexpr uint32_t kFcMask        = 0x00FFFFFFu;        // OTG_STATUS_FRAME_COUNT.OTG_FRAME_COUNT is 24 bits
-constexpr uint32_t kFmtArgb8888   = 8u;                 // HUBP SURFACE_PIXEL_FORMAT 8 = ARGB8888: dword 0xAARRGGBB, bytes B,G,R,A = B8G8R8A8_UNORM
-constexpr uint32_t kMaxDim        = 8192u;
-constexpr uint32_t kMaxPitchPx    = 16384u;
+constexpr uint32_t kFmtArgb8888    = 8u;                // HUBP SURFACE_PIXEL_FORMAT 8 = ARGB8888: dword 0xAARRGGBB, bytes B,G,R,A = B8G8R8A8_UNORM
+constexpr uint32_t kFmtArgb2101010 = 10u;               // HUBP SURFACE_PIXEL_FORMAT 10 = ARGB2101010: A2R10G10B10_UNORM_PACK32 ('l10r')
+constexpr uint32_t kMaxDim         = 8192u;
+constexpr uint32_t kMaxPitchPx     = 16384u;
+
+constexpr bool fmt_supported(uint32_t fmt) {
+    return fmt == kFmtArgb8888 || fmt == kFmtArgb2101010;
+}
 
 // ---- the native-boot accel exemption (decision D-S2-2) ----------------------------------------------------------------------
 // On a native boot every accel verb but action 0 is refused (native_s1b_refuse). EXACTLY these (action, arg) pairs are exempt, and they
@@ -46,14 +51,21 @@ constexpr uint64_t refresh_mhz(uint64_t pixHz, uint32_t hTotal, uint32_t vTotal)
 
 // ---- the plane geometry the kernel is willing to scan a client buffer through --------------------------------------------------
 enum GeomWhy : uint32_t { kGeomOk = 0, kGeomDims = 1, kGeomFormat = 2, kGeomTiling = 3, kGeomDcc = 4, kGeomPitch = 5 };
-// A linear (SW_MODE 0), uncompressed (PRIMARY_SURFACE_DCC_EN clear) ARGB8888 plane with a plausible viewport and pitch.
+// A linear (SW_MODE 0), uncompressed (PRIMARY_SURFACE_DCC_EN clear) 4 B/px ARGB8888 or ARGB2101010 plane with a plausible viewport and pitch.
 constexpr uint32_t geom_check(uint32_t w, uint32_t h, uint32_t pitchPx, uint32_t fmt, uint32_t swMode, bool dccEn) {
     if (w == 0u || h == 0u || w > kMaxDim || h > kMaxDim) return kGeomDims;
     if (pitchPx < w || pitchPx > kMaxPitchPx) return kGeomPitch;
-    if (fmt != kFmtArgb8888) return kGeomFormat;
+    if (!fmt_supported(fmt)) return kGeomFormat;
     if (swMode != 0u) return kGeomTiling;
     if (dccEn) return kGeomDcc;
     return kGeomOk;
+}
+
+constexpr bool geom_matches_acquired(uint32_t w, uint32_t h, uint32_t pitchPx, uint32_t fmt,
+                                     uint32_t swMode, bool dccEn,
+                                     uint32_t acqW, uint32_t acqH, uint32_t acqPitchPx, uint32_t acqFmt) {
+    return geom_check(w, h, pitchPx, fmt, swMode, dccEn) == kGeomOk &&
+           w == acqW && h == acqH && pitchPx == acqPitchPx && fmt == acqFmt;
 }
 
 // ---- what makes the restore EXACT (Acquire refuses otherwise) ------------------------------------------------------------------

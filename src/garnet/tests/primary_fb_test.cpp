@@ -239,6 +239,74 @@ int main() {
 	expect(synth_modes_enabled(true, 1u), "garnet-synth-modes=1 keeps synthesized refresh steps ON");
 	expect(!synth_modes_enabled(true, 0u), "garnet-synth-modes=0 disables synthesized refresh steps");
 
+	// 7. 10-bit SDR link bpc cap, fb30 gate, pixel format strings, depth 1 pixel spec, and V2 colorimetry.
+	{
+		expect_u("garnet-linkbpc absent defaults 10", link_bpc_cap(false, 0u), 10u);
+		expect_u("garnet-linkbpc=8 caps at 8", link_bpc_cap(true, 8u), 8u);
+		expect_u("garnet-linkbpc=6 clamps to 8", link_bpc_cap(true, 6u), 8u);
+		expect_u("garnet-linkbpc=10 returns 10", link_bpc_cap(true, 10u), 10u);
+		expect_u("garnet-linkbpc=12 opts into 12", link_bpc_cap(true, 12u), 12u);
+		expect_u("garnet-linkbpc=16 clamps to 12", link_bpc_cap(true, 16u), 12u);
+
+		expect(!fb30_enabled(false, 1u), "garnet-fb30 absent defaults OFF");
+		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 stays OFF");
+		expect(fb30_enabled(true, 1u), "garnet-fb30=1 turns ON");
+
+		expect(!fb30_allowed(false, 10u, 10u), "fb30_allowed false when gate off");
+		expect(!fb30_allowed(true, 8u, 10u), "fb30_allowed false when sink is 8 bpc");
+		expect(!fb30_allowed(true, 10u, 8u), "fb30_allowed false when active link is 8 bpc");
+		expect(fb30_allowed(true, 10u, 10u), "fb30_allowed true when gate on and sink/link >= 10 bpc");
+		expect(fb30_allowed(true, 12u, 10u), "fb30_allowed true for 12 bpc sink on 10 bpc link");
+
+		const char *fmtOnly32 = pixelFormatsList(false);
+		expect(std::strcmp(fmtOnly32, kPixelFmt32) == 0 && fmtOnly32[std::strlen(fmtOnly32) + 1] == '\0',
+		       "pixelFormatsList(false) is double-NUL-terminated 32-bit list");
+		const char *fmtWith30 = pixelFormatsList(true);
+		const size_t len0 = std::strlen(fmtWith30);
+		const char *second = fmtWith30 + len0 + 1;
+		const size_t len1 = std::strlen(second);
+		expect(std::strcmp(fmtWith30, kPixelFmt32) == 0 &&
+		       std::strcmp(second, "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB") == 0 &&
+		       len1 == 32u && second[len1 + 1] == '\0',
+		       "pixelFormatsList(true) exposes IO32BitDirectPixels + kIO30BitDirectPixels + double-NUL");
+
+		ModeInfoSummary mi0 {}, mi1 {};
+		expect(modeInfoForId(tbl, static_cast<int32_t>(tbl.activeModeId), &mi0, false) && mi0.maxDepthIndex == 0u,
+		       "modeInfoForId(allow30=false) caps maxDepthIndex at 0");
+		expect(modeInfoForId(tbl, static_cast<int32_t>(tbl.activeModeId), &mi1, true) && mi1.maxDepthIndex == 1u,
+		       "modeInfoForId(allow30=true) exposes maxDepthIndex = 1");
+
+		PixelSpec px30 {};
+		expect(!pixelSpecForMode(tbl, static_cast<int32_t>(tbl.activeModeId), 1, true, &px30, false),
+		       "depth 1 rejected when allow30=false");
+		expect(pixelSpecForMode(tbl, static_cast<int32_t>(tbl.activeModeId), 1, true, &px30, true),
+		       "depth 1 accepted when allow30=true");
+		expect_u("depth 1 bitsPerPixel", px30.bitsPerPixel, 32u);
+		expect_u("depth 1 bitsPerComponent", px30.bitsPerComponent, 10u);
+		expect_u("depth 1 red mask", px30.componentMasks[0], 0x3ff00000u);
+		expect_u("depth 1 green mask", px30.componentMasks[1], 0x000ffc00u);
+		expect_u("depth 1 blue mask", px30.componentMasks[2], 0x000003ffu);
+		expect(std::strcmp(px30.pixelFormat, kPixelFmt30) == 0, "depth 1 pixelFormat matches kIO30BitDirectPixels");
+		expect(!pixelSpecForMode(tbl, static_cast<int32_t>(tbl.activeModeId), 2, true, &px30, true),
+		       "depth 2 rejected even when allow30=true");
+
+		PlaneFormatSpec pf {};
+		expect(planeFormatForDepth(0, &pf) && pf.hubpFmt == 8u && pf.cnvcFmt == 8u && !pf.is2bit,
+		       "planeFormatForDepth(0) -> ARGB8888 fmt 8");
+		expect(planeFormatForDepth(1, &pf) && pf.hubpFmt == 10u && pf.cnvcFmt == 10u && pf.is2bit,
+		       "planeFormatForDepth(1) -> ARGB2101010 fmt 10 + 2-bit alpha LUT");
+		expect(!planeFormatForDepth(2, &pf), "planeFormatForDepth rejects depth 2");
+
+		const TimingColorInfo ci8 = timingColorInfoForBpc(8u);
+		const TimingColorInfo ci10 = timingColorInfoForBpc(10u);
+		const TimingColorInfo ci12 = timingColorInfoForBpc(12u);
+		expect(ci8.pixelEncoding == 0x0001u && ci8.bitsPerColorComponent == 0x0002u &&
+		       ci8.colorimetry == 0x0002u && ci8.dynamicRange == 0x0001u,
+		       "timingColorInfoForBpc(8) -> RGB444 8bpc sRGB SDR");
+		expect(ci10.bitsPerColorComponent == 0x0004u && ci12.bitsPerColorComponent == 0x0008u,
+		       "timingColorInfoForBpc(10/12) -> 10bpc / 12bpc SDR bitmasks");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

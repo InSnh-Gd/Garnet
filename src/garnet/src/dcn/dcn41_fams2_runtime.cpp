@@ -84,7 +84,7 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.hPositive = p.timing.hPositive;
 	out.vPositive = p.timing.vPositive;
 	out.isDp = p.output.isDp;
-	out.bpc = 8u;
+	out.bpc = p.bpc ? p.bpc : 8u;
 	out.cursorEnabled = p.cursor.visible && p.cursor.width > 0u && p.cursor.height > 0u;
 	out.cursorWidth = p.cursor.width;
 	out.cursorHeight = p.cursor.height;
@@ -100,7 +100,7 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.dscEnabled = p.dscEnabled;
 	if (p.dscEnabled) {
 		out.dscSlices = static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(p.timing.width, p.dpcd));
-		out.dscBppX16 = 12u * 16u;
+		out.dscBppX16 = p.dscBppX16 ? p.dscBppX16 : static_cast<uint16_t>(12u * 16u);
 	}
 	return true;
 }

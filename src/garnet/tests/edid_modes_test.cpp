@@ -206,6 +206,28 @@ int main() {
 		expect(out[0].pixelClockHz == 1408000000ULL, "DisplayID 2.0 1408 MHz pixel clock");
 	}
 
+	// Exhaustive 256-value EDID byte 20 color bit depth decode + malformed fallbacks.
+	{
+		expect_u("edidMaxBpc null -> 8", rdna4edidmodes::edidMaxBpc(nullptr, 0u), 8u);
+		uint8_t base[128] {};
+		base[0] = 0x00u;
+		for (size_t i = 1u; i <= 6u; ++i) base[i] = 0xffu;
+		base[7] = 0x00u;
+		base[20] = 0x80u | (3u << 4);
+		expect_u("edidMaxBpc short buffer -> 8", rdna4edidmodes::edidMaxBpc(base, 127u), 8u);
+		base[127] = 0x55u; // bad checksum
+		expect_u("edidMaxBpc bad checksum -> 8", rdna4edidmodes::edidMaxBpc(base, 128u), 8u);
+
+		static constexpr uint8_t kExpectedDigital[8] = { 8u, 6u, 8u, 10u, 12u, 14u, 16u, 8u };
+		for (uint32_t v = 0u; v < 256u; ++v) {
+			base[20] = static_cast<uint8_t>(v);
+			fix_checksum(base);
+			const uint8_t want = ((v & 0x80u) == 0u) ? 8u : kExpectedDigital[(v >> 4) & 7u];
+			const uint8_t got = rdna4edidmodes::edidMaxBpc(base, 128u);
+			expect(got == want, "edidMaxBpc matches EDID 1.4 byte 20 spec for every byte value");
+		}
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }
