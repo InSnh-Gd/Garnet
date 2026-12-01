@@ -444,10 +444,14 @@ GARNET_INTERNAL BOOL rdna4s_hdr_surf_is_compute_pq(uint32_t sid) {
     return found && (act == GARNET_SCAN_COMPUTE_PQ_FP16 || act == GARNET_SCAN_COMPUTE_PQ_W30R);
 }
 
-// Generic DP primary scanout slot registration supporting both fmt 8 (ARGB8888) and
-// fmt 10 (ARGB2101010) via radv_darwin_rdna4n_call + bohandle without Mesa changes.
+// Primary DP scanout slot registration: use radv_darwin_scanout_register for
+// fmt 8 (ARGB8888) so SDR scanout does not depend on radv_darwin_rdna4n_call
+// selector 11 passthrough, and use radv_darwin_rdna4n_call + bohandle for
+// non-8-bit formats such as fmt 10 (ARGB2101010).
 static int rdna4s_k_register(VkDeviceMemory mem, uint32_t pitch, uint32_t w, uint32_t h,
                              uint32_t fmt, uint32_t *slot, uint64_t *mc) {
+    if (fmt == RDNA4N_SCAN_FMT_ARGB8888 && RDNA4S.fg)
+        return RDNA4S.fg(RDNA4R.dev, mem, 0, pitch, w, h, slot, mc);
     if (RDNA4X.call && RDNA4X.bohandle) {
         uint32_t handle = 0;
         int rc = RDNA4X.bohandle(RDNA4R.dev, mem, &handle);
@@ -465,8 +469,7 @@ static int rdna4s_k_register(VkDeviceMemory mem, uint32_t pitch, uint32_t w, uin
         *mc = o[1];
         return 0;
     }
-    if (fmt != RDNA4N_SCAN_FMT_ARGB8888) return -ENOSYS;
-    return RDNA4S.fg(RDNA4R.dev, mem, 0, pitch, w, h, slot, mc);
+    return -ENOSYS;
 }
 
 static BOOL rdna4s_hdr_ensure_pipeline(void) {

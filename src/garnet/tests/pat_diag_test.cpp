@@ -117,6 +117,13 @@ int main(int argc, char **argv) {
     expect(restore_status(RestoreResult::Disabled, wbPat) == nullptr,
            "Disabled returns nullptr (legacy read-only status used)");
 
+    // Wait-free cross-core OR/AND agreement predicate
+    expect(all_cores_match(wcPat, wcPat, 12u), "identical after across 12 cores matches");
+    expect(all_cores_match(0ull, 0ull, 1u), "all-zero MSR across 1 core matches");
+    expect(!all_cores_match(wcPat, wcPat, 0u), "0 cores seen fails match");
+    expect(!all_cores_match(wcPat | wbPat, wcPat & wbPat, 12u), "1 mismatched core breaks match");
+    expect(!all_cores_match(wcPat | 1ull, wcPat & ~1ull, 2u), "1-bit divergence breaks match");
+
     if (argc > 1) {
         const std::string drv = slurp(std::string(argv[1]) + "/src/garnet/src/GarnetDriver.cpp");
         expect(!drv.empty(), "GarnetDriver.cpp readable");

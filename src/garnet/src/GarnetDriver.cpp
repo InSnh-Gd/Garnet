@@ -100,10 +100,11 @@ struct PatRestoreCtx {
 	volatile uint32_t coresVerified;
 	volatile uint32_t coresWritten;
 	volatile uint32_t coresFailed;
-	volatile uint32_t coreMismatch;
 	volatile uint32_t haveFirst;
 	uint64_t          firstBefore;
 	uint64_t          firstAfter;
+	volatile uint64_t afterOr;
+	volatile uint64_t afterAnd;
 };
 
 // Intel SDM Vol. 3A §11.12.4: interrupts disabled across all cores, wbinvd,
@@ -134,11 +135,12 @@ void patRestoreCoreAction(void *arg) {
 	__asm__ __volatile__("rdmsr" : "=a"(alo), "=d"(ahi) : "c"(garnetpat::kIa32PatMsr));
 	const uint64_t after = (static_cast<uint64_t>(ahi) << 32) | static_cast<uint64_t>(alo);
 
+	// Accumulate OR/AND wait-free so publishPatDiagnostics compares after rendezvous completes.
+	__atomic_fetch_or(&ctx->afterOr, after, __ATOMIC_RELAXED);
+	__atomic_fetch_and(&ctx->afterAnd, after, __ATOMIC_RELAXED);
 	if (__atomic_exchange_n(&ctx->haveFirst, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		ctx->firstBefore = before;
 		ctx->firstAfter  = after;
-	} else if (after != ctx->firstAfter) {
-		__atomic_store_n(&ctx->coreMismatch, 1u, __ATOMIC_RELEASE);
 	}
 
 	if (garnetpat::pa6_restore_verified(before, after)) {
@@ -294,10 +296,12 @@ void GarnetDriver::publishPatDiagnostics() {
 			return;
 		}
 		PatRestoreCtx rctx {};
+		rctx.afterAnd = ~0ull;
 		mp_rendezvous_no_intrs(&patRestoreCoreAction, &rctx);
+		const bool coreMismatch = !garnetpat::all_cores_match(rctx.afterOr, rctx.afterAnd, rctx.coresSeen);
 		const bool allVerified = (rctx.coresSeen > 0u) && (rctx.coresFailed == 0u) &&
 		                         (rctx.coresVerified == rctx.coresSeen) &&
-		                         (rctx.coreMismatch == 0u) &&
+		                         !coreMismatch &&
 		                         garnetpat::pa6_wc_active(rctx.firstAfter);
 		const garnetpat::RestoreResult res =
 			allVerified ? garnetpat::RestoreResult::Restored : garnetpat::RestoreResult::Degraded;
@@ -309,7 +313,7 @@ void GarnetDriver::publishPatDiagnostics() {
 		         static_cast<unsigned long long>(rctx.firstBefore),
 		         static_cast<unsigned long long>(rctx.firstAfter),
 		         rctx.coresVerified, rctx.coresSeen, rctx.coresWritten,
-		         rctx.coreMismatch, patRestoreCount);
+		         static_cast<unsigned>(coreMismatch), patRestoreCount);
 		setProperty("Garnet,PatMsr", pat.msr, 64);
 		setProperty("Garnet,PatPA6", static_cast<uint64_t>(pat.raw[6]), 32);
 		setProperty("Garnet,PatStatus", statusStr);

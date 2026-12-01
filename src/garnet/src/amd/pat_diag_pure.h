@@ -66,6 +66,12 @@ constexpr bool pa6_restore_verified(uint64_t before, uint64_t after) {
     return pa6_wc_active(after) && non_pa6_preserved(before, after);
 }
 
+// Wait-free cross-core equality check: bitwise OR equals bitwise AND across all
+// cores iff every core read back the exact same 64-bit IA32_PAT MSR value.
+constexpr bool all_cores_match(uint64_t afterOr, uint64_t afterAnd, uint32_t coresSeen) {
+    return coresSeen > 0u && afterOr == afterAnd;
+}
+
 enum class RestoreResult : uint8_t {
     Disabled    = 0,
     Unavailable = 1,
