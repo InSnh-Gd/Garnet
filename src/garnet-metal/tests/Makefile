@@ -43,6 +43,7 @@ NOARG_TESTS := \
   test-rt-runtime \
   test-sparse-metal \
   test-swizzle-placement \
+  test-tensor-matrix-pure \
   test-vertex-divisor \
   test-vulkan-mc-audit \
   test-workgroup-spec \
@@ -130,6 +131,7 @@ $(BUILD)/test-metal4-pool-vulkan $(BUILD)/test-rt-sbt-vulkan: LDFLAGS += -lvulka
 $(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
 $(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h ../garnet_rt_triangle_spv.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
+$(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
 
 $(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
 	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"
