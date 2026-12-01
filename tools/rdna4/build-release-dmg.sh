@@ -1,16 +1,18 @@
 #!/bin/bash
-# Build a self-contained, ad-hoc signed macOS .dmg installer for Garnet.
+# Build a self-contained, ad-hoc signed macOS ULFO .dmg + companion .zip installer for Garnet.
 # Usage:
-#   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version]
+#   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]
 set -euo pipefail
 umask 022
 
 usage() {
     cat <<'EOF'
-Usage: build-release-dmg.sh <release_payload_dir> <out_dir> [version]
+Usage: build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]
   <release_payload_dir>  Verified RDNA4_RELEASE=1 payload directory
-  <out_dir>              Output directory for .dmg and .dmg.sha256
+  <out_dir>              Output directory for .dmg, .dmg.sha256, .zip, and .zip.sha256
   [version]              Optional override (defaults to GARNET_VERSION in MANIFEST.txt)
+  [media_ext_appex]      Optional path to GarnetVideoDecoder.appex outside <release_payload_dir>
+                         (or set GARNET_MEDIA_EXT_SRC; auto-detects sibling ../GarnetVideoDecoder.appex)
 EOF
 }
 
@@ -18,8 +20,8 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     usage
     exit 0
 fi
-[ "$#" -ge 2 ] && [ "$#" -le 3 ] || { usage >&2; exit 2; }
-[ "$(uname -s)" = Darwin ] || { echo "build-release-dmg.sh: must run on macOS (requires swiftc, codesign, hdiutil)" >&2; exit 1; }
+[ "$#" -ge 2 ] && [ "$#" -le 4 ] || { usage >&2; exit 2; }
+[ "$(uname -s)" = Darwin ] || { echo "build-release-dmg.sh: must run on macOS (requires swiftc, codesign, hdiutil, zip)" >&2; exit 1; }
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
@@ -78,9 +80,20 @@ cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT
 
 MEDIA_EXT_SRC=""
-if [ -d "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ]; then
+if [ -n "${4:-}" ]; then
+    [ ! -L "$4" ] && [ -d "$4" ] || { echo "build-release-dmg.sh: media_ext_appex must be a real directory: $4" >&2; exit 1; }
+    MEDIA_EXT_SRC=$(cd "$4" && pwd -P)
+    echo "build-release-dmg: embedding MediaExtension from arg ($MEDIA_EXT_SRC)..."
+elif [ -n "${GARNET_MEDIA_EXT_SRC:-}" ]; then
+    [ ! -L "$GARNET_MEDIA_EXT_SRC" ] && [ -d "$GARNET_MEDIA_EXT_SRC" ] || { echo "build-release-dmg.sh: GARNET_MEDIA_EXT_SRC must be a real directory: $GARNET_MEDIA_EXT_SRC" >&2; exit 1; }
+    MEDIA_EXT_SRC=$(cd "$GARNET_MEDIA_EXT_SRC" && pwd -P)
+    echo "build-release-dmg: embedding MediaExtension from GARNET_MEDIA_EXT_SRC ($MEDIA_EXT_SRC)..."
+elif [ ! -L "$PAYLOAD_DIR/../GarnetVideoDecoder.appex" ] && [ -d "$PAYLOAD_DIR/../GarnetVideoDecoder.appex" ]; then
+    MEDIA_EXT_SRC=$(cd "$PAYLOAD_DIR/../GarnetVideoDecoder.appex" && pwd -P)
+    echo "build-release-dmg: embedding sibling MediaExtension ($MEDIA_EXT_SRC)..."
+elif [ ! -L "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ] && [ -d "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ]; then
     MEDIA_EXT_SRC="$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex"
-    echo "build-release-dmg: embedding MediaExtension ($MEDIA_EXT_SRC)..."
+    echo "build-release-dmg: WARNING: embedding legacy in-payload MediaExtension ($MEDIA_EXT_SRC); rebuild payload with build-all.sh to avoid duplicating libvulkan_radeon.dylib inside Payload/." >&2
 fi
 
 APP_BUILD="$STAGE/app-build"
@@ -202,23 +215,36 @@ xattr -cr "$DMG_ROOT" 2>/dev/null || true
 
 DMG_NAME="Garnet-${VERSION}-${SILICON_TAG}-macOS26.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
-rm -f "$DMG_PATH" "$DMG_PATH.sha256"
+ZIP_NAME="Garnet-${VERSION}-${SILICON_TAG}-macOS26.zip"
+ZIP_PATH="$OUT_DIR/$ZIP_NAME"
+rm -f "$DMG_PATH" "$DMG_PATH.sha256" "$ZIP_PATH" "$ZIP_PATH.sha256"
 
-echo "build-release-dmg: creating compressed UDZO image $DMG_PATH..."
+echo "build-release-dmg: creating compressed ULFO (LZFSE) image $DMG_PATH..."
 hdiutil create \
     -volname "Garnet-${VERSION}-${SILICON_TAG}" \
     -srcfolder "$DMG_ROOT" \
-    -ov -format UDZO \
+    -ov -format ULFO \
     "$DMG_PATH"
 
 echo "build-release-dmg: verifying DMG..."
 hdiutil verify "$DMG_PATH"
 
+echo "build-release-dmg: creating companion ZIP $ZIP_PATH..."
 (
     cd "$OUT_DIR"
     shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
+    zip -q -0 -X "$ZIP_NAME" "$DMG_NAME" "${DMG_NAME}.sha256"
+    unzip -tq "$ZIP_NAME"
+    shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
 )
 
+DMG_BYTES=$(stat -f %z "$DMG_PATH")
+ZIP_BYTES=$(stat -f %z "$ZIP_PATH")
+DMG_MIB=$(awk -v b="$DMG_BYTES" 'BEGIN { printf "%.2f MiB (%.2f MB)", b / 1048576, b / 1000000 }')
+ZIP_MIB=$(awk -v b="$ZIP_BYTES" 'BEGIN { printf "%.2f MiB (%.2f MB)", b / 1048576, b / 1000000 }')
+
 echo "build-release-dmg: PASS"
-echo "  DMG:    $DMG_PATH"
-echo "  SHA256: $(cat "$DMG_PATH.sha256")"
+echo "  DMG:        $DMG_PATH — $DMG_BYTES bytes ($DMG_MIB)"
+echo "  DMG SHA256: $(cat "$DMG_PATH.sha256")"
+echo "  ZIP:        $ZIP_PATH — $ZIP_BYTES bytes ($ZIP_MIB)"
+echo "  ZIP SHA256: $(cat "$ZIP_PATH.sha256")"

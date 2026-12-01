@@ -243,6 +243,32 @@ public struct MediaExtensionStatus: Codable, Equatable, Sendable {
         }
         return (false, false)
     }
+
+    /// Parses `SELECT userElection FROM Election` / `LegacyElection` output from macOS
+    /// LaunchServices SettingsStore (`(userElection & 0xFF) == 1` enabled/use, `== 2` disabled/ignore).
+    public static func parseLaunchServicesElectionOutput(_ stdout: String) -> Bool? {
+        guard let firstLine = stdout
+            .components(separatedBy: .newlines)
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }),
+              let rawValue = Int(firstLine) else {
+            return nil
+        }
+        switch rawValue & 0xFF {
+        case 1:
+            return true
+        case 2:
+            return false
+        default:
+            return nil
+        }
+    }
+
+    /// Precedence: an explicit LaunchServices SettingsStore election (`true`/`false`)
+    /// overrides the legacy `pluginkit` `+` prefix (macOS 26 ExtensionKit omits `+`).
+    public static func resolveEnabled(pluginkitEnabled: Bool, electionEnabled: Bool?) -> Bool {
+        electionEnabled ?? pluginkitEnabled
+    }
 }
 
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
@@ -426,10 +452,14 @@ public enum DiagnosticsManager {
         }
         let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
         let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
+        let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
+        let mediaExtEnabled = pkParsed.registered
+            ? MediaExtensionStatus.resolveEnabled(pluginkitEnabled: pkParsed.enabled, electionEnabled: electionEnabled)
+            : false
         let mediaExtStatus = MediaExtensionStatus(
             embedded: embeddedMediaExtPath != nil,
             registered: pkParsed.registered,
-            enabled: pkParsed.enabled,
+            enabled: mediaExtEnabled,
             bundlePath: embeddedMediaExtPath
         )
 
@@ -551,6 +581,50 @@ public enum DiagnosticsManager {
             thermalStatus: thermalStatus,
             bootWatchdog: watchdogStatus
         )
+    }
+
+    private static func safeLaunchServicesSettingsStoreURL(in homeURL: URL) -> URL? {
+        var st = stat()
+        guard lstat(homeURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        let components = GarnetPaths.launchServicesSettingsStoreRelPath.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { return nil }
+        var current = homeURL
+        for (idx, part) in components.enumerated() {
+            current = current.appendingPathComponent(part)
+            var compStat = stat()
+            guard lstat(current.path, &compStat) == 0 else {
+                return nil
+            }
+            let ftype = compStat.st_mode & S_IFMT
+            if idx == components.count - 1 {
+                guard ftype == S_IFREG else { return nil }
+            } else {
+                guard ftype == S_IFDIR else { return nil }
+            }
+        }
+        return current
+    }
+
+    public static func readLaunchServicesMediaExtensionElection(env: HostEnvironment) -> Bool? {
+        let queries = [
+            "SELECT userElection FROM Election WHERE identifier='\(GarnetPaths.mediaExtensionBundleID)' LIMIT 1;",
+            "SELECT userElection FROM LegacyElection WHERE identifier='\(GarnetPaths.mediaExtensionBundleID)' LIMIT 1;"
+        ]
+        for homeURL in env.candidateUserHomeURLs() {
+            guard let dbURL = safeLaunchServicesSettingsStoreURL(in: homeURL) else {
+                continue
+            }
+            for sql in queries {
+                let res = env.runner.run("/usr/bin/sqlite3", ["-readonly", dbURL.path, sql])
+                if res.exitCode == 0,
+                   let elected = MediaExtensionStatus.parseLaunchServicesElectionOutput(res.stdout) {
+                    return elected
+                }
+            }
+        }
+        return nil
     }
 
     public static func nvramValue(from output: String, key: String) -> String? {

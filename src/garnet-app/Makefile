@@ -29,6 +29,7 @@ $(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(CLI_SRCS) \
 		-framework Foundation -framework CryptoKit -framework IOKit \
 		-o $@
+	strip -x $@
 	xattr -cr $@ 2>/dev/null || true
 	codesign --force --sign - $@
 
@@ -49,6 +50,7 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(APP_SRCS) \
 		-framework SwiftUI -framework AppKit -framework Foundation -framework CryptoKit -framework IOKit \
 		-o $(APP_BUNDLE)/Contents/MacOS/Garnet
+	strip -x $(APP_BUNDLE)/Contents/MacOS/Garnet
 	cp $(CLI_BIN) $(APP_BUNDLE)/Contents/Resources/garnetctl
 	chmod 755 $(APP_BUNDLE)/Contents/MacOS/Garnet $(APP_BUNDLE)/Contents/Resources/garnetctl
 	if [ -n "$(GARNET_EMBED_PAYLOAD)" ]; then \

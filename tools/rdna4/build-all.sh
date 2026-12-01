@@ -79,7 +79,7 @@ if [ "$1" = --label-self-check ]; then
         OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
-        OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST; do
+        OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX; do
         record_input "$label" "$work/fixture"
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
@@ -238,6 +238,7 @@ fi
 printf '#include <vulkan/vulkan.h>\n' | clang -arch x86_64 "${vk_flags[@]}" -E -x c - >/dev/null \
     || fail 'RDNA4_VK_INC does not resolve Vulkan headers'
 [ ! -e "$out/payload" ] && [ ! -L "$out/payload" ] || fail 'OUT_DIR/payload already exists; choose a fresh OUT_DIR'
+[ ! -e "$out/GarnetVideoDecoder.appex" ] && [ ! -L "$out/GarnetVideoDecoder.appex" ] || fail 'OUT_DIR/GarnetVideoDecoder.appex already exists; choose a fresh OUT_DIR'
 mkdir -p "$out/work"
 out=$(cd "$out" && pwd -P)
 work="$out/work"
@@ -387,9 +388,12 @@ else
     accel_kext="$payload/$accel_rel"
     cp -R "$work/accel/GarnetAccel.kext" "$accel_kext"
 fi
+staged_media_ext=
 if [ -n "$media_ext_appex" ]; then
-    mkdir -p "$payload/optional"
-    cp -R "$media_ext_appex" "$payload/optional/GarnetVideoDecoder.appex"
+    # Stage GarnetVideoDecoder.appex as a sibling of $payload (never inside $payload/optional/)
+    # so Garnet.app embeds it only in Contents/PlugIns/ without duplicating libvulkan_radeon.dylib inside Payload/.
+    staged_media_ext="$out/GarnetVideoDecoder.appex"
+    cp -R "$media_ext_appex" "$staged_media_ext"
 fi
 if [ -n "$va_gva_bundle" ]; then
     mkdir -p "$payload/optional"
@@ -434,8 +438,8 @@ check_identity "$accel_kext" org.garnet.accel GarnetAccel
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     check_identity "$payload/optional/GarnetPCIBarCompat.kext" org.garnet.pcibarcompat GarnetPCIBarCompat
 fi
-if [ -n "$media_ext_appex" ]; then
-    check_identity "$payload/optional/GarnetVideoDecoder.appex" org.garnet.app.videodecoder GarnetVideoDec
+if [ -n "$staged_media_ext" ]; then
+    check_identity "$staged_media_ext" org.garnet.app.videodecoder GarnetVideoDec
 fi
 if [ -n "$va_gva_bundle" ]; then
     check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
@@ -516,10 +520,10 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     for name in "${tools[@]}"; do
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/$name" >&2
     done
-    if [ -n "$media_ext_appex" ]; then
+    if [ -n "$staged_media_ext" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" \
             --entitlements "$repo/src/garnet-media-ext/GarnetVideoDecoder.entitlements" \
-            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVideoDecoder.appex" >&2
+            "$GARNET_SIGN_CA_DIR" "$staged_media_ext" >&2
     fi
     if [ -n "$va_gva_bundle" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" \
@@ -599,9 +603,9 @@ if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     require_file 'Kext executable' "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
     check_legacy "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
 fi
-if [ -n "$media_ext_appex" ]; then
-    check_legacy "$payload/optional/GarnetVideoDecoder.appex/Contents/MacOS/GarnetVideoDec"
-    record_input OUTPUT_MEDIA_EXT_APPEX "$payload/optional/GarnetVideoDecoder.appex"
+if [ -n "$staged_media_ext" ]; then
+    check_legacy "$staged_media_ext/Contents/MacOS/GarnetVideoDec"
+    record_input OUTPUT_MEDIA_EXT_APPEX "$staged_media_ext"
 fi
 if [ -n "$va_gva_bundle" ]; then
     check_legacy "$payload/optional/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"

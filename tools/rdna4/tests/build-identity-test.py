@@ -993,7 +993,7 @@ class BuildIdentityTests(unittest.TestCase):
             v_new / "GarnetAccel.kext",
             "org.garnet.accel",
             "GarnetAccel",
-            "0.1.2",
+            "0.2.0",
             binary_bytes=b"\xcf\xfa\xed\xfe\x07\x00\x00\x01extra-26x-variant\n",
         )
 
@@ -1006,7 +1006,7 @@ class BuildIdentityTests(unittest.TestCase):
             v_same / "GarnetAccel.kext",
             "org.garnet.accel",
             "GarnetAccel",
-            "0.1.2",
+            "0.2.0",
             binary_bytes=b"\xcf\xfa\xed\xfe\x07\x00\x00\x01should-not-overwrite-primary\n",
         )
         (extra_dir / "variants" / "index.json").write_text(
@@ -1072,7 +1072,7 @@ class BuildIdentityTests(unittest.TestCase):
         (bad_v / "layout-fingerprint.json").write_text(
             json.dumps(extra_fp, indent=2) + "\n", encoding="utf-8"
         )
-        make_kext(bad_v / "GarnetAccel.kext", "org.garnet.accel", "GarnetAccel", "0.1.2")
+        make_kext(bad_v / "GarnetAccel.kext", "org.garnet.accel", "GarnetAccel", "0.2.0")
         self.assertNotEqual(
             self.run_cli(
                 "merge-variants", "--extra-dir", str(bad_extra), "--payload", str(bad_dir_payload)
@@ -1090,7 +1090,7 @@ class BuildIdentityTests(unittest.TestCase):
             bad_lv / "GarnetAccel.kext",
             "org.garnet.accel",
             "GarnetAccel",
-            "0.1.2",
+            "0.2.0",
             binary_bytes=b"\xcf\xfa\xed\xfeRDNA4Accel\n",
         )
         self.assertNotEqual(
@@ -1119,7 +1119,7 @@ class BuildIdentityTests(unittest.TestCase):
             bad_accel,
             "org.garnet.accel",
             "GarnetAccel",
-            "0.1.2",
+            "0.2.0",
             extra_plist={
                 "IOKitPersonalities": {
                     "GarnetAccelerator": {
@@ -1139,7 +1139,7 @@ class BuildIdentityTests(unittest.TestCase):
             no_prop,
             "org.garnet.accel",
             "GarnetAccel",
-            "0.1.2",
+            "0.2.0",
             extra_plist={
                 "IOKitPersonalities": {
                     "GarnetAccelerator": {

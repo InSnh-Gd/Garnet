@@ -1,5 +1,10 @@
 import Foundation
 import Dispatch
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct CommandResult: Sendable {
     public let exitCode: Int32
@@ -156,19 +161,22 @@ public struct HostEnvironment: Sendable {
     public let systemKCPath: String
     public let runner: CommandRunning
     public let effectiveUID: UInt32
+    public let userHomeDirectories: [String]?
 
     public init(
         sysRoot: URL = URL(fileURLWithPath: "/"),
         bootKCPath: String = "/System/Library/KernelCollections/BootKernelExtensions.kc",
         systemKCPath: String = "/System/Library/KernelCollections/SystemKernelExtensions.kc",
         runner: CommandRunning = ProcessCommandRunner(),
-        effectiveUID: UInt32 = geteuid()
+        effectiveUID: UInt32 = geteuid(),
+        userHomeDirectories: [String]? = nil
     ) {
         self.sysRoot = sysRoot
         self.bootKCPath = bootKCPath
         self.systemKCPath = systemKCPath
         self.runner = runner
         self.effectiveUID = effectiveUID
+        self.userHomeDirectories = userHomeDirectories
     }
 
     public func url(forSystemPath absPath: String) -> URL {
@@ -177,6 +185,130 @@ public struct HostEnvironment: Sendable {
         }
         let trimmed = absPath.hasPrefix("/") ? String(absPath.dropFirst()) : absPath
         return sysRoot.appendingPathComponent(trimmed)
+    }
+
+    public static func isValidUsername(_ username: String) -> Bool {
+        guard !username.isEmpty,
+              username.count <= 64,
+              username != ".",
+              username != ".." else {
+            return false
+        }
+        return username.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".")
+        }
+    }
+
+    public static func resolveCandidateUserHomes(
+        effectiveUID: UInt32,
+        environment: [String: String],
+        currentHome: String,
+        effectiveUIDHome: String? = nil,
+        lookupUserHome: (String) -> String?,
+        consoleUserHome: () -> String?
+    ) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+
+        func appendHome(_ raw: String?) {
+            guard let raw else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("/"),
+                  trimmed.count > 1,
+                  !trimmed.contains("\0"),
+                  !trimmed.split(separator: "/").contains("..") else {
+                return
+            }
+            let normalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+
+        if effectiveUID == 0 {
+            if let sudoUser = environment["SUDO_USER"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               sudoUser != "root",
+               isValidUsername(sudoUser) {
+                appendHome(lookupUserHome(sudoUser))
+            }
+            appendHome(consoleUserHome())
+            appendHome(currentHome)
+            appendHome(effectiveUIDHome)
+        } else {
+            appendHome(currentHome)
+            appendHome(effectiveUIDHome)
+        }
+        return result
+    }
+
+    public func candidateUserHomeURLs() -> [URL] {
+        if let explicit = userHomeDirectories {
+            var seen: Set<String> = []
+            var urls: [URL] = []
+            for raw in explicit {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("/"),
+                      trimmed.count > 1,
+                      !trimmed.contains("\0"),
+                      !trimmed.split(separator: "/").contains("..") else {
+                    continue
+                }
+                let normalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+                if seen.insert(normalized).inserted {
+                    urls.append(url(forSystemPath: normalized))
+                }
+            }
+            return urls
+        }
+        let isLiveRoot = sysRoot.path == "/"
+        let homes = Self.resolveCandidateUserHomes(
+            effectiveUID: effectiveUID,
+            environment: ProcessInfo.processInfo.environment,
+            currentHome: NSHomeDirectory(),
+            effectiveUIDHome: isLiveRoot ? Self.homeDirectory(forUID: effectiveUID) : nil,
+            lookupUserHome: { Self.homeDirectory(forUsername: $0) },
+            consoleUserHome: { isLiveRoot ? Self.consoleUserHomeDirectory() : nil }
+        )
+        return homes.map { url(forSystemPath: $0) }
+    }
+
+    private static func homeDirectory(forUsername username: String) -> String? {
+        guard isValidUsername(username) else { return nil }
+        var pwd = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buf = [CChar](repeating: 0, count: 4096)
+        return username.withCString { cName in
+            buf.withUnsafeMutableBufferPointer { ptr -> String? in
+                let rc = getpwnam_r(cName, &pwd, ptr.baseAddress, ptr.count, &result)
+                guard rc == 0, let pw = result, let dirPtr = pw.pointee.pw_dir else {
+                    return nil
+                }
+                let dir = String(cString: dirPtr)
+                return dir.isEmpty ? nil : dir
+            }
+        }
+    }
+
+    private static func homeDirectory(forUID uid: uid_t) -> String? {
+        var pwd = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buf = [CChar](repeating: 0, count: 4096)
+        return buf.withUnsafeMutableBufferPointer { ptr -> String? in
+            let rc = getpwuid_r(uid, &pwd, ptr.baseAddress, ptr.count, &result)
+            guard rc == 0, let pw = result, let dirPtr = pw.pointee.pw_dir else {
+                return nil
+            }
+            let dir = String(cString: dirPtr)
+            return dir.isEmpty ? nil : dir
+        }
+    }
+
+    private static func consoleUserHomeDirectory() -> String? {
+        var st = stat()
+        guard stat("/dev/console", &st) == 0, st.st_uid != 0 else {
+            return nil
+        }
+        return homeDirectory(forUID: st.st_uid)
     }
 
     public func readProductVersion() -> String {

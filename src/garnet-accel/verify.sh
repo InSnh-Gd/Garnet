@@ -24,7 +24,7 @@ inf "boot-args: $(nvram boot-args 2>/dev/null | cut -f2)"
 [ -d "$R/Library/Extensions/RDNA4AccelProbe.kext" ] && no "the old /Library/Extensions/RDNA4AccelProbe.kext is still installed" || ok "no old RDNA4AccelProbe.kext in /Library/Extensions"
 if [ -d "$K" ]; then
   version=$($PLISTBUDDY -c 'Print :CFBundleVersion' "$K/Contents/Info.plist" 2>&1) || version="<read failed>"
-  [ "$version" = 0.1.2 ] && ok "GarnetAccel version 0.1.2" || no "GarnetAccel version is $version (expect 0.1.2)"
+  [ "$version" = 0.2.0 ] && ok "GarnetAccel version 0.2.0" || no "GarnetAccel version is $version (expect 0.2.0)"
 else
   no "GarnetAccel is not installed at $K"
 fi
@@ -81,7 +81,7 @@ if [ -n "$layout_pass_line" ]; then
     lhs=${layout_ratio%% *}
     rhs=${layout_ratio#* }
     if [ "$lhs" -gt 0 ] && [ "$lhs" -eq "$rhs" ]; then
-      ok "[GATE] aux 0.1.2: 14 classes / $lhs slots compared (GarnetFramebuffer included)"
+      ok "[GATE] aux 0.2.0: 14 classes / $lhs slots compared (GarnetFramebuffer included)"
     else
       no "[GATE] unexpected layout PASS slot ratio: ${lhs}/${rhs}"
     fi

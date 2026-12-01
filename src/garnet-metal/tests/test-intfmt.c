@@ -72,6 +72,6 @@ int main(int argc, char **argv) {
     CHECK("pin: the include of garnet_intfmt.h", count(m_, "#include \"garnet_intfmt.h\"") == 1, "present");
     CHECK("pin: texture and pipeline creation check the backend format features", count(m_, "rdna4_fmt_feats(p->fmt)") == 1 && count(m_, "rdna4_fmt_feats(f)") >= 1 && count(m_, "RADV features 0x%x lack") >= 1 && count(m_, "p->canRT = p->isDS ?") == 1, "texture allocation uses the shared image plan");
     free(m_);
-    { char *pl = slurp(dir, "Info.plist"); CHECK("pin: Info.plist CFBundleVersion is 45", pl && strstr(pl, "<key>CFBundleVersion</key>\n\t<string>45</string>"), "expected build 45"); free(pl); }
+    { char *pl = slurp(dir, "Info.plist"); CHECK("pin: Info.plist CFBundleVersion is 46", pl && strstr(pl, "<key>CFBundleVersion</key>\n\t<string>46</string>"), "expected build 46"); free(pl); }
     printf("%s (%d failed)\n", fails ? "FAILED" : "all passed", fails); return fails ? 1 : 0;
 }

@@ -65,6 +65,7 @@ $(APPEX): $(VT_OBJS) $(OBJ_DIR)/GarnetMediaExtDecoder.o Info.plist GarnetVideoDe
 		-framework CoreVideo -framework IOKit -framework IOSurface \
 		-framework MediaExtension -framework VideoToolbox \
 		-o "$(EXEC)"
+	strip -x "$(EXEC)"
 	chmod 755 "$(EXEC)"
 	if [ -n "$(RADV_LIB)" ]; then \
 		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \

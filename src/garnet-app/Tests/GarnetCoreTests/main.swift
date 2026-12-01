@@ -504,7 +504,8 @@ struct GarnetCoreTestsRunner {
         fingerprint: LayoutFingerprint,
         includeRecoverEFI: Bool = true,
         trustAnchorSKID: String? = nil,
-        includeAMFIAnchor: Bool = false
+        includeAMFIAnchor: Bool = false,
+        version: String = "0.2.0"
     ) throws {
         let fm = FileManager.default
         try? fm.removeItem(at: payload)
@@ -560,16 +561,16 @@ struct GarnetCoreTestsRunner {
           </dict>
         </dict>
         """
-        try writeDummyBundle(at: payload.appendingPathComponent("Garnet.kext"), bid: "org.garnet.driver", exec: "Garnet", ver: "0.1.2")
-        try writeDummyBundle(at: vDir.appendingPathComponent("GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", ver: "0.1.2", extraDictXML: accelPersonalities)
+        try writeDummyBundle(at: payload.appendingPathComponent("Garnet.kext"), bid: "org.garnet.driver", exec: "Garnet", ver: version)
+        try writeDummyBundle(at: vDir.appendingPathComponent("GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", ver: version, extraDictXML: accelPersonalities)
         try writeDummyBundle(at: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext"), bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat", ver: "1.0.0")
 
         // Create real GarnetMetal.bundle.tar using system tar so SystemDiskInstaller extraction works
         let tmpBundleRoot = payload.appendingPathComponent(".metal-stage")
         try fm.createDirectory(at: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources"), withIntermediateDirectories: true)
-        try Data("metal-info".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Info.plist"))
-        try Data("metal-bin".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/MacOS/GarnetMetal"))
+        try Data("metal-info-\(version)".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Info.plist"))
+        try Data("metal-bin-\(version)".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/MacOS/GarnetMetal"))
         try Data("radv-bin".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"))
         try Data("xlate-bin".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib"))
         let tarRes = runSystemTar([
@@ -602,7 +603,7 @@ struct GarnetCoreTestsRunner {
             "native-bundle-check", "mtlprobe-direct",
             "com.garnet.native-translate.plist", "com.garnet.recovery.plist"
         ] {
-            try Data("fixture-\(rel)\n".utf8).write(to: payload.appendingPathComponent(rel))
+            try Data("fixture-\(rel)-\(version)\n".utf8).write(to: payload.appendingPathComponent(rel))
         }
 
         let trustLines: String
@@ -629,9 +630,9 @@ struct GarnetCoreTestsRunner {
         DEFAULT_LAYOUT_ID=\(fingerprint.layoutId)
         AMD_FIRMWARE_LICENSE=LICENSE.amdgpu
         GARNET_BUNDLE_ID=org.garnet.driver
-        GARNET_VERSION=0.1.2
+        GARNET_VERSION=\(version)
         ACCEL_BUNDLE_ID=org.garnet.accel
-        ACCEL_VERSION=0.1.2
+        ACCEL_VERSION=\(version)
         PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat
         PCIBARCOMPAT_VERSION=1.0.0
         \(trustLines)
@@ -702,6 +703,11 @@ struct GarnetCoreTestsRunner {
         var nvramWatchdogValue: String?
         var nvramDeleteNoop = false
         var pluginkitStdout = ""
+        var sqliteElectionStdout = ""
+        var sqliteLegacyElectionStdout = ""
+        var sqliteElectionByPath: [String: String] = [:]
+        var sqliteLegacyElectionByPath: [String: String] = [:]
+        var sqliteExitCode: Int32 = 0
         var calls: [(exe: String, args: [String])] = []
 
         func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
@@ -835,6 +841,25 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/bin/pluginkit" {
                 return CommandResult(exitCode: 0, stdout: pluginkitStdout, stderr: "")
+            }
+            if executable == "/usr/bin/sqlite3" {
+                guard arguments.count >= 3, arguments[0] == "-readonly" else {
+                    return CommandResult(exitCode: 2, stdout: "", stderr: "sqlite3 must be invoked with -readonly")
+                }
+                let dbPath = arguments[1]
+                let sql = arguments[2]
+                if sqliteExitCode != 0 {
+                    return CommandResult(exitCode: sqliteExitCode, stdout: "", stderr: "mock sqlite3 error")
+                }
+                if sql.contains("FROM LegacyElection") {
+                    let out = sqliteLegacyElectionByPath[dbPath] ?? sqliteLegacyElectionStdout
+                    return CommandResult(exitCode: 0, stdout: out, stderr: "")
+                }
+                if sql.contains("FROM Election") {
+                    let out = sqliteElectionByPath[dbPath] ?? sqliteElectionStdout
+                    return CommandResult(exitCode: 0, stdout: out, stderr: "")
+                }
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
@@ -2248,6 +2273,85 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: markerPcache.path)
               && (try? String(contentsOf: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/keep/sentinel.txt"), encoding: .utf8)) == "keep-hw-bak\n")
 
+        // v0.1.2 -> v0.2.0 sandbox upgrade verification (kexts, Metal bundle, MANIFEST, LaunchDaemons, AuxKC, denylist, foreign kexts, Vulkan ICD)
+        let upg020Root = tempRoot.appendingPathComponent("sysroot-v012-to-v020")
+        try fm.createDirectory(at: upg020Root, withIntermediateDirectories: true)
+        let upg020Fix = try buildSyntheticKCsAndPayload(root: upg020Root, iopciData: iopci)
+        let upg020FPData = try Data(contentsOf: upg020Fix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let upg020FP = try JSONDecoder().decode(LayoutFingerprint.self, from: upg020FPData)
+        let v012Payload = tempRoot.appendingPathComponent("payload-v012")
+        let v020Payload = tempRoot.appendingPathComponent("payload-v020")
+        try makeCompleteReleasePayload(at: v012Payload, fingerprint: upg020FP, version: "0.1.2")
+        try makeCompleteReleasePayload(at: v020Payload, fingerprint: upg020FP, version: "0.2.0")
+
+        let upgForeignKext = upg020Root.appendingPathComponent("Library/Extensions/ThirdPartyAudio.kext")
+        try fm.createDirectory(at: upgForeignKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try Data("foreign-audio".utf8).write(to: upgForeignKext.appendingPathComponent("Contents/MacOS/ThirdPartyAudio"))
+        let upgAuxURL = upg020Root.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try fm.createDirectory(at: upgAuxURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("initial-auxkc".utf8).write(to: upgAuxURL)
+
+        let upg020Mock = MockCommandRunner()
+        upg020Mock.foreignAuxKexts = [
+            (bundleID: "com.thirdparty.Audio", bundlePath: "/Library/Extensions/ThirdPartyAudio.kext")
+        ]
+        let upg020Env = HostEnvironment(
+            sysRoot: upg020Root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: upg020Mock,
+            effectiveUID: 501
+        )
+        let v012Res = try SystemDiskInstaller.install(
+            payloadURL: v012Payload,
+            options: InstallOptions(installVulkanICD: true, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: upg020Env
+        )
+        check("v0.1.2 baseline install succeeded with Vulkan ICD and foreign kext",
+              v012Res.executed && v012Res.payloadVersion == "0.1.2" && v012Res.vulkanICDInstalled
+              && v012Res.preservedForeignAuxKexts.map(\.bundleID) == ["com.thirdparty.Audio"])
+        _ = try DenylistManager.add(kind: .bundle, value: "com.example.KeepAcross020Upgrade", env: upg020Env, syncLiveKernel: false)
+        let preStatus012 = DiagnosticsManager.collectStatus(env: upg020Env)
+        check("v0.1.2 baseline status reports installedVersion 0.1.2 and Vulkan ICD installed",
+              preStatus012.installedVersion == "0.1.2" && preStatus012.vulkanInstalled)
+
+        // Upgrade from v0.1.2 -> v0.2.0 using default installVulkanICD=false (must still preserve existing Vulkan ICD!)
+        let v020Res = try SystemDiskInstaller.install(
+            payloadURL: v020Payload,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: upg020Env
+        )
+        let garnetPlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/Extensions/Garnet.kext/Contents/Info.plist"), encoding: .utf8)) ?? ""
+        let accelPlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/Extensions/GarnetAccel.kext/Contents/Info.plist"), encoding: .utf8)) ?? ""
+        let metalInfo020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"), encoding: .utf8)) ?? ""
+        let manifest020 = (try? PayloadVerifier.parseKVFile(at: upg020Root.appendingPathComponent("Library/Application Support/Garnet/native/MANIFEST.txt"))) ?? [:]
+        let translatePlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/LaunchDaemons/com.garnet.native-translate.plist"), encoding: .utf8)) ?? ""
+        let recoveryPlist020 = (try? String(contentsOf: upg020Root.appendingPathComponent("Library/LaunchDaemons/com.garnet.recovery.plist"), encoding: .utf8)) ?? ""
+        let auxKC020 = (try? String(contentsOf: upgAuxURL, encoding: .utf8)) ?? ""
+        let deny020 = try DenylistManager.load(env: upg020Env)
+        let postStatus020 = DiagnosticsManager.collectStatus(env: upg020Env)
+        check("v0.1.2 -> v0.2.0 upgrade updates Garnet.kext, GarnetAccel.kext, GarnetMetal.bundle, MANIFEST, and LaunchDaemons",
+              v020Res.executed
+              && v020Res.payloadVersion == "0.2.0"
+              && v020Res.denylistPreservedOnUpgrade
+              && garnetPlist020.contains("<string>0.2.0</string>")
+              && accelPlist020.contains("<string>0.2.0</string>")
+              && metalInfo020 == "metal-info-0.2.0"
+              && manifest020["GARNET_VERSION"] == "0.2.0"
+              && manifest020["ACCEL_VERSION"] == "0.2.0"
+              && translatePlist020.contains("0.2.0")
+              && recoveryPlist020.contains("0.2.0")
+              && postStatus020.installedVersion == "0.2.0")
+        check("v0.1.2 -> v0.2.0 upgrade preserves user app-denylist.txt, foreign AuxKC kexts, and existing Vulkan ICD",
+              v020Res.preservedForeignAuxKexts.map(\.bundleID) == ["com.thirdparty.Audio"]
+              && auxKC020.contains("org.garnet.driver")
+              && auxKC020.contains("org.garnet.accel")
+              && auxKC020.contains("com.thirdparty.Audio")
+              && deny020.contains(where: { $0.kind == .bundle && $0.value == "com.example.KeepAcross020Upgrade" })
+              && fm.fileExists(atPath: upg020Root.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && fm.isExecutableFile(atPath: upg020Root.appendingPathComponent("usr/local/bin/radv-app").path)
+              && postStatus020.vulkanInstalled)
+
         check("OpenCoreMode displayName uses human-readable labels",
               OpenCoreMode.full.displayName == "Full-BAR (8/16 GiB)"
               && OpenCoreMode.modeSmall.displayName == "256 MiB Small-BAR")
@@ -2623,18 +2727,20 @@ struct GarnetCoreTestsRunner {
               && olderKextRep.patStatus == nil
               && olderKextRep.thermalStatus == nil)
 
-        // 14. MediaExtension path constant, pluginkit parser, and embedded bundle detection (rejecting symlinks)
+        // 14. MediaExtension path constant, pluginkit parser, LaunchServices SettingsStore Election, and embedded bundle detection
         check("GarnetPaths.mediaExtensionBundleRelPath matches Contents/PlugIns/GarnetVideoDecoder.appex",
               GarnetPaths.mediaExtensionBundleRelPath == "Contents/PlugIns/GarnetVideoDecoder.appex")
+        check("GarnetPaths.launchServicesSettingsStoreRelPath matches macOS LaunchServices SettingsStore",
+              GarnetPaths.launchServicesSettingsStoreRelPath == "Library/Preferences/com.apple.LaunchServices/com.apple.LaunchServices.SettingsStore.sql")
 
         let pkEnabled = MediaExtensionStatus.parsePluginkitOutput(
-            "+    org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+            "+    org.garnet.app.videodecoder(0.2.0)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
         )
         let pkUnelected = MediaExtensionStatus.parsePluginkitOutput(
-            "     org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+            "     org.garnet.app.videodecoder(0.2.0)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
         )
         let pkDisabled = MediaExtensionStatus.parsePluginkitOutput(
-            "-    org.garnet.app.videodecoder(0.1.2)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+            "-    org.garnet.app.videodecoder(0.2.0)\t11111111-2222-3333-4444-555555555555\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
         )
         let pkEmpty = MediaExtensionStatus.parsePluginkitOutput("     com.other.decoder(1.0)\n")
         check("MediaExtensionStatus.parsePluginkitOutput classifies enabled, unelected, disabled, and absent",
@@ -2643,17 +2749,149 @@ struct GarnetCoreTestsRunner {
               && pkDisabled.registered && !pkDisabled.enabled
               && !pkEmpty.registered && !pkEmpty.enabled)
 
+        check("MediaExtensionStatus.parseLaunchServicesElectionOutput handles 1, 257 (enabled), 2, 258 (disabled), and 0/empty/invalid (nil)",
+              MediaExtensionStatus.parseLaunchServicesElectionOutput("1\n") == true
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("  257 \n") == true
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("2\n") == false
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("258\n") == false
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("0\n") == nil
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("") == nil
+              && MediaExtensionStatus.parseLaunchServicesElectionOutput("Error: no such table\n") == nil)
+
+        check("MediaExtensionStatus.resolveEnabled prefers explicit SettingsStore election over pluginkit prefix",
+              MediaExtensionStatus.resolveEnabled(pluginkitEnabled: false, electionEnabled: true) == true
+              && MediaExtensionStatus.resolveEnabled(pluginkitEnabled: true, electionEnabled: false) == false
+              && MediaExtensionStatus.resolveEnabled(pluginkitEnabled: true, electionEnabled: nil) == true
+              && MediaExtensionStatus.resolveEnabled(pluginkitEnabled: false, electionEnabled: nil) == false)
+
+        let sudoHomes = HostEnvironment.resolveCandidateUserHomes(
+            effectiveUID: 0,
+            environment: ["SUDO_USER": "alice"],
+            currentHome: "/var/root",
+            lookupUserHome: { $0 == "alice" ? "/Users/alice" : nil },
+            consoleUserHome: { "/Users/console" }
+        )
+        let badSudoHomes = HostEnvironment.resolveCandidateUserHomes(
+            effectiveUID: 0,
+            environment: ["SUDO_USER": "../etc"],
+            currentHome: "/var/root",
+            lookupUserHome: { _ in "/etc" },
+            consoleUserHome: { "/Users/console" }
+        )
+        let normalUserHomes = HostEnvironment.resolveCandidateUserHomes(
+            effectiveUID: 501,
+            environment: ["SUDO_USER": "ignored"],
+            currentHome: "/Users/bob",
+            lookupUserHome: { _ in "/Users/ignored" },
+            consoleUserHome: { "/Users/console" }
+        )
+        check("HostEnvironment.resolveCandidateUserHomes prioritizes SUDO_USER/console homes when root and rejects invalid usernames",
+              sudoHomes == ["/Users/alice", "/Users/console", "/var/root"]
+              && badSudoHomes == ["/Users/console", "/var/root"]
+              && normalUserHomes == ["/Users/bob"])
+
         let extDir = diagSysRoot
             .appendingPathComponent("Applications/Garnet.app")
             .appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
         try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
-        diagMock.pluginkitStdout = "+    org.garnet.app.videodecoder(0.1.2)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
-        let embeddedRep = DiagnosticsManager.collectStatus(env: diagEnv)
-        check("collectStatus detects embedded and enabled MediaExtension under /Applications/Garnet.app",
+
+        // Missing SettingsStore DB falls back to legacy pluginkit '+' prefix.
+        let missingDbEnv = HostEnvironment(
+            sysRoot: diagSysRoot,
+            runner: diagMock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/missingdb"]
+        )
+        diagMock.pluginkitStdout = "+    org.garnet.app.videodecoder(0.2.0)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        let embeddedRep = DiagnosticsManager.collectStatus(env: missingDbEnv)
+        check("collectStatus falls back to pluginkit '+' when SettingsStore DB is missing",
               embeddedRep.mediaExtension.embedded
               && embeddedRep.mediaExtension.registered
               && embeddedRep.mediaExtension.enabled
               && embeddedRep.mediaExtension.bundlePath == extDir.path)
+
+        // macOS 26 ExtensionKit: pluginkit prints leading spaces (no '+'), Election row = 1 or 257 -> enabled!
+        let lsDbURL = diagSysRoot
+            .appendingPathComponent("Users/tester")
+            .appendingPathComponent(GarnetPaths.launchServicesSettingsStoreRelPath)
+        try FileManager.default.createDirectory(at: lsDbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("sqlite-fixture".utf8).write(to: lsDbURL)
+        let lsEnv = HostEnvironment(
+            sysRoot: diagSysRoot,
+            runner: diagMock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/tester"]
+        )
+        diagMock.pluginkitStdout = "     org.garnet.app.videodecoder(0.2.0)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = "1\n"
+        diagMock.sqliteLegacyElectionStdout = ""
+        let mac26EnabledRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus detects enabled MediaExtension from SettingsStore Election=1 even without pluginkit '+'",
+              mac26EnabledRep.mediaExtension.embedded
+              && mac26EnabledRep.mediaExtension.registered
+              && mac26EnabledRep.mediaExtension.enabled)
+
+        diagMock.sqliteElectionStdout = "257\n"
+        let mac26Enabled257Rep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus detects enabled MediaExtension from SettingsStore Election=257 ((val & 0xFF) == 1)",
+              mac26Enabled257Rep.mediaExtension.registered && mac26Enabled257Rep.mediaExtension.enabled)
+
+        // Explicit Election=2 overrides pluginkit '+' prefix -> disabled.
+        diagMock.pluginkitStdout = "+    org.garnet.app.videodecoder(0.2.0)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = "2\n"
+        let mac26DisabledRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus trusts explicit SettingsStore Election=2 as disabled even when pluginkit has '+'",
+              mac26DisabledRep.mediaExtension.registered && !mac26DisabledRep.mediaExtension.enabled)
+
+        // Empty Election falls back to LegacyElection=1.
+        diagMock.pluginkitStdout = "     org.garnet.app.videodecoder(0.2.0)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = "1\n"
+        let legacyElectionRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus falls back to LegacyElection when Election table has no row",
+              legacyElectionRep.mediaExtension.registered && legacyElectionRep.mediaExtension.enabled)
+
+        // Registered-but-not-enabled: leading spaces in pluginkit and no Election/LegacyElection row.
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = ""
+        let regNotEnabledRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus reports registered-but-not-enabled when both pluginkit and SettingsStore have no election",
+              regNotEnabledRep.mediaExtension.embedded
+              && regNotEnabledRep.mediaExtension.registered
+              && !regNotEnabledRep.mediaExtension.enabled)
+
+        // Root / sudo multi-home check: skips missing /var/root DB and reads /Users/tester DB.
+        let rootMultiHomeEnv = HostEnvironment(
+            sysRoot: diagSysRoot,
+            runner: diagMock,
+            effectiveUID: 0,
+            userHomeDirectories: ["/var/root", "/Users/tester"]
+        )
+        diagMock.sqliteElectionStdout = "1\n"
+        let sudoStatusRep = DiagnosticsManager.collectStatus(env: rootMultiHomeEnv)
+        check("collectStatus checks SUDO_USER/console user SettingsStore DB when running as root",
+              sudoStatusRep.mediaExtension.registered && sudoStatusRep.mediaExtension.enabled)
+
+        // Symlinked SettingsStore.sql must be refused (must not invoke sqlite3 on symlink).
+        let symDbURL = diagSysRoot
+            .appendingPathComponent("Users/symuser")
+            .appendingPathComponent(GarnetPaths.launchServicesSettingsStoreRelPath)
+        try FileManager.default.createDirectory(at: symDbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symDbURL, withDestinationURL: lsDbURL)
+        let symDbEnv = HostEnvironment(
+            sysRoot: diagSysRoot,
+            runner: diagMock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/symuser"]
+        )
+        diagMock.calls.removeAll()
+        diagMock.pluginkitStdout = "     org.garnet.app.videodecoder(0.2.0)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = "1\n"
+        let symDbRep = DiagnosticsManager.collectStatus(env: symDbEnv)
+        check("collectStatus refuses symlinked LaunchServices SettingsStore.sql without invoking sqlite3",
+              symDbRep.mediaExtension.registered
+              && !symDbRep.mediaExtension.enabled
+              && !diagMock.calls.contains(where: { $0.exe == "/usr/bin/sqlite3" }))
 
         // Symlink at PlugIns/GarnetVideoDecoder.appex must be rejected.
         let symApp = tempRoot.appendingPathComponent("SymlinkGarnet.app")

@@ -145,6 +145,7 @@ compile_modular() {
         -o "$out" "${objs[@]}" "${extra[@]}"
 }
 compile_modular x86_64 "$W/obj-x86_64" "$APP/Contents/MacOS/GarnetMetal" "-mmacosx-version-min=12.0"
+strip -x "$APP/Contents/MacOS/GarnetMetal"
 xattr -cr "$APP"
 codesign --force --sign - "$APP/Contents/Resources/libvulkan_radeon.dylib"
 codesign --force --sign - "$APP/Contents/Resources/libgarnetxlate.dylib"
