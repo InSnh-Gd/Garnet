@@ -58,7 +58,7 @@ static int checkBundle(const char *argument) {
     const char *radvSymbols[] = {"vk_icdGetInstanceProcAddr", "radv_darwin_set_service_class",
         "radv_darwin_get_argument_limits_v1", "radv_darwin_buffer_copy",
         "radv_darwin_buffer_fill", "radv_darwin_buffer_wait", NULL};
-    const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_v4_free",
+    const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_free",
         "garnetx_v4_profile_fingerprint", "garnetx_v4_translate_stage",
         "garnetx_v4_translate_render", "garnetx_v4_texture_word",
         "garnetx_v4_sampler_word", NULL};
