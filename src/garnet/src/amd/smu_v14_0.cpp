@@ -134,6 +134,8 @@ static const char *smu_msg_name(uint32_t msgId)
     case PPSMC::SetAllowedFeaturesMaskHigh: return "SetAllowedFeaturesMaskHigh";
     case PPSMC::EnableAllSmuFeatures:       return "EnableAllSmuFeatures";
     case PPSMC::DisableAllSmuFeatures:      return "DisableAllSmuFeatures";
+    case PPSMC::EnableSmuFeaturesLow:       return "EnableSmuFeaturesLow";
+    case PPSMC::DisableSmuFeaturesLow:      return "DisableSmuFeaturesLow";
     case PPSMC::GetRunningSmuFeaturesLow:   return "GetRunningSmuFeaturesLow";
     case PPSMC::GetRunningSmuFeaturesHigh:  return "GetRunningSmuFeaturesHigh";
     case PPSMC::SetDriverDramAddrHigh:      return "SetDriverDramAddrHigh";
@@ -885,8 +887,7 @@ smu_set_power_state(const DeviceContext &dev, uint32_t state)
 kern_return_t
 smu_set_workload_mask(const DeviceContext &dev, uint32_t mask)
 {
-    if (!dev.smuOnline) return kIOReturnNotReady;
-    return smu_send_msg_with_param(dev, PPSMC::SetWorkloadMask, mask, nullptr);
+    return compute_power_send_video_mask(dev, mask);
 }
 
 static kern_return_t uclk_wait_pending_reply(const DeviceContext &dev)
@@ -1183,6 +1184,7 @@ gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent event)
             return (smu.sleepPending || smu.wakeUnverified) ? kIOReturnNotReady : kIOReturnSuccess;
         }
         if (event != GfxOffPowerEvent::WillSleep && event != GfxOffPowerEvent::Shutdown) {
+            compute_power_on_resume();
             if (!smu.sleepPending && !smu.powerEpochManaged) return kIOReturnSuccess;
             smu.wakeUnverified = true;
             if (smu.powerEpochManaged) {
@@ -1196,6 +1198,7 @@ gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent event)
         } else if (smu.wakeUnverified || smu.sleepPending) {
             return kIOReturnNotReady;
         } else {
+            compute_power_stop(false);
             smu.sleepPending = true;
             if (!smu.powerEpochManaged) return kIOReturnSuccess;
             __atomic_store_n(&dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
@@ -1453,8 +1456,11 @@ static void smu_idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender)
 
             const bool isLow = gov.active() && gov.is_low();
             __atomic_store_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_RELEASE);
-            if (gov.active() && !gov.is_low()) {
-                nextTimerMs = kIdleDpmPollMs;
+            compute_power_tick(nowNs);
+            if ((gov.active() && !gov.is_low()) || compute_power_needs_poll()) {
+                if (nextTimerMs == 0u || nextTimerMs > kIdleDpmPollMs) {
+                    nextTimerMs = kIdleDpmPollMs;
+                }
             }
         }
     }
@@ -1469,7 +1475,8 @@ static void smu_idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender)
 void
 smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                    bool dpmEnabled, bool idleClamp,
-                   IdleDpmBusyFn hwBusyFn, void *hwBusyCtx)
+                   IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
+                   IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx)
 {
     smu_idle_dpm_stop();
 
@@ -1497,11 +1504,8 @@ smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
         __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
     }
 
-    if (!smu.idleDpm.active()) {
-        SMU_LOG("idle-dpm: inactive (enabled=%u idleClamp=%u)",
-                dpmEnabled ? 1u : 0u, idleClamp ? 1u : 0u);
-        return;
-    }
+    compute_power_init(dev, smu, kcqBusyFn, kcqBusyCtx);
+    const bool idleActive = smu.idleDpm.active();
 
 #ifdef KERNEL
     IOWorkLoop *wl = IOWorkLoop::workLoop();
@@ -1523,12 +1527,17 @@ smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
     gIdleDpmWorkLoop = wl;
     gIdleDpmTimer    = timer;
     __atomic_store_n(&gIdleDpmStopping, 0u, __ATOMIC_RELEASE);
-    (void)timer->setTimeoutMS(kIdleDpmPollMs);
+    if (idleActive) (void)timer->setTimeoutMS(kIdleDpmPollMs);
     if (l != nullptr) IOLockUnlock(l);
 #else
     __atomic_store_n(&gIdleDpmStopping, 0u, __ATOMIC_RELEASE);
 #endif
 
+    if (!idleActive) {
+        SMU_LOG("idle-dpm: inactive (enabled=%u idleClamp=%u)",
+                dpmEnabled ? 1u : 0u, idleClamp ? 1u : 0u);
+        return;
+    }
     SMU_LOG("idle-dpm: started (1000 ms quiet -> Low; light <24 Hz stays Low, >=32 Hz / heavy / 50 ms busy -> Auto; garnet-idle-dpm=0 disables)");
 }
 
@@ -1559,6 +1568,7 @@ smu_idle_dpm_stop()
     if (wl != nullptr) wl->release();
 #endif
 
+    compute_power_stop(true);
     SmuSeq seq;
     if (seq.held) {
         gIdleDpmDev     = nullptr;
@@ -1566,6 +1576,16 @@ smu_idle_dpm_stop()
         gIdleDpmBusyFn  = nullptr;
         gIdleDpmBusyCtx = nullptr;
     }
+}
+
+bool smu_idle_dpm_is_low()
+{
+    return __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void smu_idle_dpm_arm_poll()
+{
+    smu_idle_dpm_arm_timer_ms(kIdleDpmPollMs);
 }
 
 void

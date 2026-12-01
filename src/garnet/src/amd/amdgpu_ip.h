@@ -329,6 +329,8 @@ namespace PPSMC {
     constexpr uint32_t SetAllowedFeaturesMaskHigh = 0x05;
     constexpr uint32_t EnableAllSmuFeatures       = 0x06;
     constexpr uint32_t DisableAllSmuFeatures      = 0x07;
+    constexpr uint32_t EnableSmuFeaturesLow       = 0x08;
+    constexpr uint32_t DisableSmuFeaturesLow      = 0x0A;
     constexpr uint32_t GetRunningSmuFeaturesLow   = 0x0C;
     constexpr uint32_t GetRunningSmuFeaturesHigh  = 0x0D;
     constexpr uint32_t SetDriverDramAddrHigh      = 0x0E;

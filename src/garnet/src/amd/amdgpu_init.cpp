@@ -20,6 +20,10 @@ static bool idle_dpm_hw_busy(void *) {
     return n1c_rings_busy();
 }
 
+static bool idle_dpm_kcq_busy(void *) {
+    return n1c_kcq_busy();
+}
+
 const char *stage_name(BringupStage s) {
     switch (s) {
     case BringupStage::None: return "None";               case BringupStage::IPDiscovery: return "IPDiscovery";
@@ -1024,18 +1028,18 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         }
         if (ladderOk) {
             smu_idle_dpm_start(*ctx.dev, ctx.smu, ctx.idleDpmEnabled, /*idleClamp=*/true,
-                               &idle_dpm_hw_busy, nullptr);
+                               &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
         }
     } else if (plan.startIdleDpm) {
         if (!ctx.dev->graphicsPowerQuarantined()) {
             smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
-                               &idle_dpm_hw_busy, nullptr);
+                               &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
         } else {
             smu_idle_dpm_stop();
         }
     } else if (ctx.smuOnline) {
         smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
-                           &idle_dpm_hw_busy, nullptr);
+                           &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
         INIT_LOG("GFXCLK auto (garnet-idle-dpm=0 disabled idle governor); pass garnet-idle-clamp=1 to clamp to 200 MHz.");
     }
     return ladderResult;

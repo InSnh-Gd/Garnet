@@ -103,6 +103,11 @@ constexpr uint32_t kIdleDpmKeepAutoSubmits = 6u;  // >= 6 submits / 250 ms (24 H
 constexpr uint32_t kIdleDpmBusyProbeMs     = 50u; // quick hwBusy probe after a light submit while Low
 constexpr uint32_t kIdleDpmWindowRemainMs  = 200u; // remaining 250 ms rate window after 50 ms probe
 
+// App submits leave 200 MHz Low immediately; WindowServer GFX frames stay on the rate rule.
+constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession) {
+	return ipType == 1u /* RDNA4N_HW_IP_COMPUTE */ || !wsSession;
+}
+
 enum class IdleDpmAction : uint8_t {
 	None    = 0,
 	SetAuto = 1, // Low -> Auto transition

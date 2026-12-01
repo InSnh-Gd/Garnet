@@ -1,4 +1,5 @@
 #include "amd/garnet_power_policy_pure.h"
+#include "amd/garnet_compute_power_pure.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -434,6 +435,153 @@ int main() {
 	expect(det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 0ULL) == 0u, "zero pixel clock fails closed");
 	expect(vblank_us(2160u, 2160u, 4000u, 533250000ULL) == 0u, "zero vblank fails closed");
 	expect(vblank_us(2160u, 2222u, 4000u, 0ULL) == 0u, "zero pixel clock vblank fails closed");
+
+	// Idle-DPM heavy submit classification: {GFX=0, COMPUTE=1, VCN=2} x {ws, app}.
+	{
+		constexpr uint32_t kIpGfx = 0u, kIpCompute = 1u, kIpVcn = 2u;
+		expect(!idle_dpm_submit_heavy(kIpGfx, true), "WS GFX submit stays light");
+		expect(idle_dpm_submit_heavy(kIpGfx, false), "app GFX submit is heavy");
+		expect(idle_dpm_submit_heavy(kIpCompute, true), "WS COMPUTE submit is heavy");
+		expect(idle_dpm_submit_heavy(kIpCompute, false), "app COMPUTE submit is heavy");
+		expect(!idle_dpm_submit_heavy(kIpVcn, true), "WS VCN submit stays light");
+		expect(idle_dpm_submit_heavy(kIpVcn, false), "app VCN submit is heavy");
+
+		constexpr uint64_t kMs = 1000ULL * 1000ULL;
+		IdleDpmGovernor gov {};
+		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs);
+		expect(gov.on_tick(2000ULL * kMs, false) == IdleDpmAction::SetLow, "idle enters Low");
+		gov.commit(IdleDpmAction::SetLow, true);
+
+		// Low -> single WS GFX submit stays Low with the 50 ms / 200 ms probe armed.
+		expect(!idle_dpm_submit_heavy(kIpGfx, true), "WS GFX takes light path");
+		uint32_t nextMs = 0u;
+		bool resetWin = false;
+		expect(gov.on_low_probe(2050ULL * kMs, false, 1u, &nextMs, &resetWin) == IdleDpmAction::None &&
+		       nextMs == kIdleDpmWindowRemainMs && !resetWin && gov.is_low(),
+		       "Low -> single WS GFX submit stays Low with probe armed");
+
+		// Low -> single app GFX submit takes heavy path and requests SetAuto immediately.
+		expect(idle_dpm_submit_heavy(kIpGfx, false), "app GFX takes heavy path");
+		const IdleDpmAction appBoost = gov.on_activity(2100ULL * kMs);
+		expect(appBoost == IdleDpmAction::SetAuto, "Low -> single app GFX submit requests SetAuto");
+		gov.commit(appBoost, true);
+		expect(!gov.is_low(), "committed app GFX boost leaves Low");
+	}
+
+	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.
+	{
+		using namespace rdna4cpw;
+		constexpr auto no_vr_bit_ever = []() constexpr -> bool {
+			constexpr uint32_t reqs[] = {0u, 0x01u, 0x08u, 0x09u, 0x10u, 0x11u, 0x19u, 0xFFFFFFFFu};
+			for (uint32_t r : reqs) {
+				if ((compose(r, false) & 0x10u) != 0u) return false;
+				if ((compose(r, true) & 0x10u) != 0u) return false;
+			}
+			return true;
+		};
+		static_assert(no_vr_bit_ever(), "compose() must never set bit 4 (VR = 0x10)");
+		static_assert(compose(0u, false) == 0x01u, "default idle mask is 0x01");
+		static_assert(compose(0u, true) == 0x21u, "default compute mask is 0x21");
+		static_assert(compose(0x01u, false) == 0x01u, "explicit default idle mask is 0x01");
+		static_assert(compose(0x01u, true) == 0x21u, "explicit default compute mask is 0x21");
+		static_assert(compose(0x09u, false) == 0x09u, "video idle mask is 0x09");
+		static_assert(compose(0x09u, true) == 0x29u, "video + compute mask is 0x29");
+
+		// Lease expiry boundary (kLeaseNs - 1 active, kLeaseNs expired) and force modes.
+		const uint64_t t0 = 5000000000ull;
+		expect(!want_active(Mode::Auto, t0, 0ull, false), "Auto inactive with no KCQ timestamp and idle ring");
+		expect(want_active(Mode::Auto, t0, 0ull, true), "Auto active when KCQ ring is busy");
+		expect(want_active(Mode::Auto, t0 - 1ull, t0, false), "Auto stays active if concurrent submit stamped newer ts");
+		expect(want_active(Mode::Auto, t0 + kLeaseNs - 1ull, t0, false), "Auto active at kLeaseNs - 1");
+		expect(!want_active(Mode::Auto, t0 + kLeaseNs, t0, false), "Auto expires at exact kLeaseNs");
+		expect(want_active(Mode::Auto, t0 + kLeaseNs, t0, true), "Auto stays active past kLeaseNs while kcqBusy");
+		expect(want_active(Mode::ForceOn, t0 + kLeaseNs * 10ull, 0ull, false), "ForceOn is always active");
+		expect(!want_active(Mode::ForceOff, t0, t0, true), "ForceOff is always inactive");
+
+		// DS_GFXCLK Unsupported stays completely silent on enter and leave.
+		{
+			State s {};
+			s.ds = DsState::Unsupported;
+			const Plan pOn = plan(s, true);
+			expect(pOn.sendMask && pOn.mask == 0x21u && pOn.ds == 0, "Unsupported DS stays silent on compute enter");
+			commit(s, pOn, true, true);
+			expect(s.active && s.applied == 0x21u && !s.dirty && s.ds == DsState::Unsupported,
+			       "Unsupported DS enter commit");
+			const Plan pIdle = plan(s, true);
+			expect(!pIdle.sendMask && pIdle.ds == 0, "steady active compute emits zero SMU messages");
+			const Plan pOff = plan(s, false);
+			expect(pOff.sendMask && pOff.mask == 0x01u && pOff.ds == 0, "Unsupported DS stays silent on compute leave");
+			commit(s, pOff, true, true);
+			expect(!s.active && s.applied == 0x01u && s.ds == DsState::Unsupported, "Unsupported DS leave commit");
+		}
+
+		// Enabled -> Suppressed -> Enabled round trip, with video mask composition.
+		{
+			State s {};
+			s.ds = DsState::Enabled;
+			s.videoReq = 0x09u;
+			const Plan pOn = plan(s, true);
+			expect(pOn.sendMask && pOn.mask == 0x29u && pOn.ds == -1,
+			       "Enabled DS requests disable (-1) and video+compute mask 0x29");
+			commit(s, pOn, true, true);
+			expect(s.active && s.applied == 0x29u && !s.dirty && s.ds == DsState::Suppressed,
+			       "Enabled -> Suppressed committed");
+			const Plan pOff = plan(s, false);
+			expect(pOff.sendMask && pOff.mask == 0x09u && pOff.ds == +1,
+			       "Suppressed DS requests re-enable (+1) and restores video mask 0x09");
+			commit(s, pOff, true, true);
+			expect(!s.active && s.applied == 0x09u && !s.dirty && s.ds == DsState::Enabled,
+			       "Suppressed -> Enabled committed");
+		}
+
+		// Mask failure sets dirty and skips suppressing DS; DS failure latches CtlFailed with no retry storm.
+		{
+			State s {};
+			s.ds = DsState::Enabled;
+			const Plan pFailMask = plan(s, true);
+			commit(s, pFailMask, /*maskOk=*/false, /*dsOk=*/true);
+			expect(s.dirty && !s.active && s.applied == 0x01u && s.ds == DsState::Enabled,
+			       "mask failure keeps dirty=true and leaves DS Enabled");
+
+			const Plan pFailDs = plan(s, true);
+			expect(pFailDs.sendMask && pFailDs.mask == 0x21u && pFailDs.ds == -1, "dirty mask retries plan");
+			commit(s, pFailDs, /*maskOk=*/true, /*dsOk=*/false);
+			expect(!s.dirty && s.active && s.applied == 0x21u && s.ds == DsState::CtlFailed,
+			       "DS disable failure latches CtlFailed while keeping active mask");
+
+			const Plan pNoRetry = plan(s, true);
+			expect(!pNoRetry.sendMask && pNoRetry.ds == 0, "CtlFailed stops DS retry storm while active");
+			const Plan pLeave = plan(s, false);
+			expect(pLeave.sendMask && pLeave.mask == 0x01u && pLeave.ds == 0,
+			       "CtlFailed stays silent on DS when leaving compute");
+			commit(s, pLeave, true, true);
+			expect(!s.active && s.ds == DsState::CtlFailed, "CtlFailed persists across leave");
+		}
+
+		// on_resume re-dirties and resets Suppressed -> Enabled, preserving Unsupported and CtlFailed.
+		{
+			State s {};
+			s.ds = DsState::Suppressed;
+			s.active = true;
+			s.applied = 0x21u;
+			s.dirty = false;
+			on_resume(s);
+			expect(s.dirty && s.ds == DsState::Enabled, "on_resume re-dirties and restores Suppressed -> Enabled");
+			const Plan pAfter = plan(s, true);
+			expect(pAfter.sendMask && pAfter.mask == 0x21u && pAfter.ds == -1,
+			       "post-resume plan re-sends mask and re-suppresses DS");
+
+			State sUnsup {};
+			sUnsup.ds = DsState::Unsupported;
+			on_resume(sUnsup);
+			expect(sUnsup.dirty && sUnsup.ds == DsState::Unsupported, "on_resume preserves Unsupported");
+
+			State sFail {};
+			sFail.ds = DsState::CtlFailed;
+			on_resume(sFail);
+			expect(sFail.dirty && sFail.ds == DsState::CtlFailed, "on_resume preserves CtlFailed");
+		}
+	}
 
 	std::printf("garnet_power_policy_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;

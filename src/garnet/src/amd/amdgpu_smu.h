@@ -33,6 +33,7 @@
 
 #include <stdint.h>
 #include "amdgpu_regs.h"
+#include "garnet_compute_power_pure.h"
 #include "garnet_gfxoff_pure.h"
 #include "garnet_power_policy_pure.h"
 
@@ -349,7 +350,8 @@ struct ScopedGfxOffGuard {
 using IdleDpmBusyFn = bool (*)(void *);
 void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         bool dpmEnabled, bool idleClamp,
-                        IdleDpmBusyFn hwBusyFn, void *hwBusyCtx);
+                        IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
+                        IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
 void smu_idle_dpm_stop();
 // Notify governor of GFX/KCQ/SDMA submission activity.
 // `canBlock == true` boosts Low -> Auto synchronously (caller must hold no GPU
@@ -358,6 +360,32 @@ void smu_idle_dpm_stop();
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
 // Lock out automatic idle governance after manual `garnettest power <state>`.
 void smu_idle_dpm_manual_override(uint32_t state);
+bool smu_idle_dpm_is_low();
+void smu_idle_dpm_arm_poll();
+
+// SMU COMPUTE workload (0x20) lease and GFXCLK deep-sleep guard.
+struct ComputePowerSnapshot {
+    uint32_t workloadApplied;
+    uint32_t mode;
+    uint32_t active;
+    uint32_t dsState;
+};
+void compute_power_init(DeviceContext &dev, SMUContext &smu,
+                        IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
+void compute_power_note_kcq_submit();
+void compute_power_tick(uint64_t nowNs);
+kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask);
+kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mode,
+                                     uint32_t *outApplied = nullptr);
+void compute_power_on_resume();
+void compute_power_stop(bool detach = false);
+bool compute_power_needs_poll();
+void compute_power_snapshot(ComputePowerSnapshot *out);
+
+// Lock-free KCQ busy probe and telemetry submit/fence counters (garnet_ring_submit.cpp).
+bool n1c_kcq_busy();
+void n1c_compute_telemetry_counts(uint64_t *kcqSubmits, uint64_t *gfxSubmits,
+                                  uint64_t *kcqEmitted, uint64_t *kcqRetired);
 
 //=====================================================================
 //  Telemetry — the SMU metrics table

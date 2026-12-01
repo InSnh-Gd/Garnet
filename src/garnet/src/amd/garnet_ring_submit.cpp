@@ -267,6 +267,7 @@ static void hang_log(uint64_t emitted, uint64_t retired) {
 // and it writes RDNA4,Ready = 0 on the Metal nub (sticky: never back to 1 this boot). Called with no hang lock held.
 static void hang_announce(uint64_t emitted, uint64_t retired) {
     hang_log(emitted, retired);
+    compute_power_stop(false);
     GarnetMetalNub::hungLatched();
     n1c_irq_notify();
 }
@@ -1011,13 +1012,17 @@ static uint32_t resolve_fence(Session *s, uint32_t handle, uint32_t off, uint64_
     return kOk;
 }
 
+bool n1c_kcq_busy() {
+    if (gCtx == nullptr) return false;
+    const uint64_t kcqEm = kcq_emitted_now();
+    return kcqEm != 0ull && kcq_retired_now(kcqEm) < kcqEm;
+}
+
 bool n1c_rings_busy() {
     if (gCtx == nullptr) return false;
     const uint64_t gfxEm = emitted_now();
     if (gfxEm != 0ull && retired_now(gfxEm) < gfxEm) return true;
-    const uint64_t kcqEm = kcq_emitted_now();
-    if (kcqEm != 0ull && kcq_retired_now(kcqEm) < kcqEm) return true;
-    return false;
+    return n1c_kcq_busy();
 }
 
 static const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t bytes, uint32_t flags) {
@@ -1215,7 +1220,10 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
     CsView v;
     const uint32_t prc = cs_parse(in, size, &v, async_compute_on(), vcn5::submit_mask(*gCtx) != 0);
     if (prc != kOk) return (IOReturn)prc;
-    smu_idle_dpm_note_activity(true, v.ipType == RDNA4N_HW_IP_COMPUTE);
+    const Session *peek = slot_ptr(ref.slot); // ws is fixed at n1c_open; a racing reopen only changes a clock hint
+    const bool ws = peek != nullptr && __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
+    smu_idle_dpm_note_activity(true, rdna4pwr::idle_dpm_submit_heavy(v.ipType, ws));
+    if (v.ipType == RDNA4N_HW_IP_COMPUTE) compute_power_note_kcq_submit();
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
     IOReturn rc = kIOReturnSuccess;

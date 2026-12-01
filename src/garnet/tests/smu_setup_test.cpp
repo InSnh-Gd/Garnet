@@ -3,6 +3,11 @@
 #include <cstring>
 #include <vector>
 
+static_assert(amdgpu::PPSMC::EnableSmuFeaturesLow == 0x08u, "EnableSmuFeaturesLow matches smu_v14_0_2_ppsmc.h");
+static_assert(amdgpu::PPSMC::DisableSmuFeaturesLow == 0x0Au, "DisableSmuFeaturesLow matches smu_v14_0_2_ppsmc.h");
+static_assert(amdgpu::PPSMC::GetRunningSmuFeaturesLow == 0x0Cu, "GetRunningSmuFeaturesLow matches smu_v14_0_2_ppsmc.h");
+static_assert(amdgpu::PPSMC::SetWorkloadMask == 0x24u, "SetWorkloadMask matches smu_v14_0_2_ppsmc.h");
+
 constexpr kern_return_t kIOReturnNoResources = static_cast<kern_return_t>(0xe00002beu);
 
 namespace {

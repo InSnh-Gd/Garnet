@@ -203,7 +203,7 @@ $(BUILD)/dcn41_vbl_irq_test: dcn41_vbl_irq_test.cpp $(SRC)/dcn/dcn41_vbl_irq_pur
 $(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dpms_test.cpp -o $@
 
-$(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h | $(BUILD)
+$(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_power_policy_test.cpp -o $@
 
 $(BUILD)/dcn41_det_test: dcn41_det_test.cpp $(SRC)/dcn/dcn41_det_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
@@ -278,7 +278,7 @@ $(SCANOUT_FULL_TEST): scanout_full_test.cpp $(SRC)/dcn/scanout_full.h $(SRC)/dcn
 gfx-golden: $(BUILD)/gfx_golden_test
 	$<
 
-NATIVE_S2_DAL_SRCS := native_s2_dal_test.cpp $(SRC)/amd/smu_dal.cpp $(SRC)/amd/smu_v14_0.cpp
+NATIVE_S2_DAL_SRCS := native_s2_dal_test.cpp $(SRC)/amd/smu_dal.cpp $(SRC)/amd/smu_v14_0.cpp $(SRC)/amd/garnet_compute_power.cpp
 $(NATIVE_S2_DAL_TEST): $(NATIVE_S2_DAL_SRCS) garnet_version_check.h $(SRC)/GarnetNativeABI.h \
   $(SRC)/dcn/dcn.hpp $(wildcard $(SRC)/amd/*.h dalshim/*/*.h) Makefile | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread $(NATIVE_S2_DAL_SRCS) -o $@
