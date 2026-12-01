@@ -37,6 +37,7 @@ struct MockDcn {
 	std::unordered_map<uint32_t, uint32_t> regs; // absDw -> val
 	std::unordered_map<uint32_t, uint8_t> dpcd;  // dpcdAddr -> byte
 	uint64_t nowUs = 1000000ULL;
+	uint64_t frameAccum = 0ULL;
 	uint32_t frameCount = 100u;
 	uint32_t phyEnableCalls = 0u;
 	uint32_t phyDisableCalls = 0u;
@@ -77,6 +78,7 @@ struct MockDcn {
 	void initLiveMiMonitor4k60() {
 		regs.clear();
 		dpcd.clear();
+		frameAccum = 0ULL;
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
 		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
 		const uint32_t hb = otg * rdna4modeset::kSeg2HubpStride;
@@ -187,8 +189,12 @@ struct MockDcn {
 		const uint64_t hTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob] & 0x7fffu) + 1ULL;
 		const uint64_t vTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob] & 0x7fffu) + 1ULL;
 		const uint64_t pclk = livePixClkHz();
-		if (hTot && vTot && pclk && us >= 1000u) {
-			const uint64_t frames = (pclk * us) / (hTot * vTot * 1000000ULL);
+		if (hTot && vTot && pclk && us > 0u) {
+			const uint64_t denom = hTot * vTot * 1000000ULL;
+			const unsigned __int128 total = static_cast<unsigned __int128>(frameAccum) +
+			                                static_cast<unsigned __int128>(pclk) * us;
+			const uint64_t frames = static_cast<uint64_t>(total / denom);
+			frameAccum = static_cast<uint64_t>(total % denom);
 			frameCount += static_cast<uint32_t>(frames);
 			regs[kSeg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob] = frameCount;
 		}
@@ -1031,6 +1037,130 @@ void testLineBufDepthDecodeAndOverflowFix() {
 	}
 }
 
+void testModesetWaitPureAndBlankIdle() {
+	// 1. Dynamic edge-synced frame verification across generic refresh rates
+	static constexpr uint32_t kRatesMilliHz[] = {
+		24000u, 48000u, 59940u, 60000u, 120000u, 144000u, 160000u, 240000u, 300000u, 360000u
+	};
+	assert(rdna4modeset::frame_period_us(0u) == rdna4modeset::kFrameVerifyCapUs);
+	assert(rdna4modeset::frame_verify_budget_us(0u) == rdna4modeset::kFrameVerifyCapUs);
+	for (uint32_t rateMHz : kRatesMilliHz) {
+		const uint32_t periodUs = rdna4modeset::frame_period_us(rateMHz);
+		const uint32_t budgetUs = rdna4modeset::frame_verify_budget_us(rateMHz);
+		const uint32_t pollUs = rdna4modeset::frame_verify_poll_us(rateMHz);
+		assert(pollUs >= 50u && pollUs <= 500u);
+		if (rateMHz <= 26000u) {
+			assert(budgetUs == rdna4modeset::kFrameVerifyCapUs);
+		} else {
+			assert(budgetUs <= rdna4modeset::kFrameVerifyCapUs);
+			assert(budgetUs == (rdna4modeset::kFrameVerifyMinFrames + 2u) * periodUs);
+		}
+
+		// Synthetic frame counter starting mid-frame with small poll jitter (+/- 15 us).
+		const uint64_t tStart = 500000ULL;
+		const uint64_t phaseOffsetUs = periodUs / 3u;
+		uint32_t fBase = 1000u;
+		auto synthFrameAt = [&](uint64_t tUs) -> uint32_t {
+			const uint64_t dt = tUs - tStart + phaseOffsetUs;
+			const uint64_t adv = (dt * rateMHz) / 1000000000ULL;
+			return fBase + static_cast<uint32_t>(adv);
+		};
+
+		rdna4modeset::FrameVerify fv { synthFrameAt(tStart), 0u, 0u, 0u, false };
+		uint64_t tNow = tStart;
+		bool finished = false;
+		uint32_t iter = 0u;
+		while (tNow - tStart < budgetUs) {
+			const int32_t jitter = ((iter & 1u) != 0u) ? 15 : -15;
+			const uint32_t stepUs = (pollUs > 20u) ? static_cast<uint32_t>(static_cast<int32_t>(pollUs) + jitter) : pollUs;
+			tNow += stepUs;
+			++iter;
+			if (rdna4modeset::frame_verify_step(fv, synthFrameAt(tNow), tNow)) {
+				finished = true;
+				break;
+			}
+		}
+		if (rateMHz <= 26000u) {
+			// Cap path: even if < 3 post-sync edges fit inside 150 ms, fallback computes quantized mHz.
+			const uint32_t fEnd = synthFrameAt(tNow);
+			const uint32_t got = (finished && fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames)
+			                         ? rdna4modeset::measured_milli_hz(fv.frames, tNow - fv.tEdgeUs)
+			                         : rdna4modeset::measured_milli_hz(fEnd - fv.f0, tNow - tStart);
+			assert(got > 0u);
+		} else {
+			assert(finished && fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames);
+			const uint32_t got = rdna4modeset::measured_milli_hz(fv.frames, tNow - fv.tEdgeUs);
+			const uint32_t diff = (got >= rateMHz) ? (got - rateMHz) : (rateMHz - got);
+			// Measured mHz must be within 1% at 3 edge-synced frames.
+			assert(diff * 100u <= rateMHz);
+		}
+
+		// Missing edge (stalled counter): never finishes early and never divides by zero.
+		rdna4modeset::FrameVerify stalled { 42u, 0u, 0u, 0u, false };
+		assert(!rdna4modeset::frame_verify_step(stalled, 42u, tStart + pollUs));
+		assert(!stalled.synced && stalled.frames == 0u);
+		assert(rdna4modeset::measured_milli_hz(0u, 0u) == 0u);
+	}
+
+	// 2. blank_idle_us / same_link_no_dsc truth table across generic profiles
+	//    1080p300 HBR2x4, 1440p240 HBR3x4, 4K160 HBR3x4 DSC, 4K60 HBR2x4
+	struct LinkProfile {
+		uint8_t rate;
+		uint8_t lanes;
+		bool fec;
+		bool dsc;
+	};
+	constexpr LinkProfile k1080p300Hbr2 { 0x14u, 4u, false, false };
+	constexpr LinkProfile k1440p240Hbr3 { 0x1eu, 4u, false, false };
+	constexpr LinkProfile k4k160Hbr3Dsc { 0x1eu, 4u, true,  true  };
+	constexpr LinkProfile k4k60Hbr2     { 0x14u, 4u, false, false };
+
+	auto idleFor = [](LinkProfile cur, LinkProfile tgt, bool forceRetrain) {
+		return rdna4modeset::blank_idle_us(rdna4modeset::same_link_no_dsc(
+		    forceRetrain, cur.rate, tgt.rate, cur.lanes, tgt.lanes,
+		    cur.fec, tgt.fec, cur.dsc, tgt.dsc));
+	};
+	// Same link, no DSC either side, no forceRetrain -> 2000 us
+	assert(idleFor(k4k60Hbr2, k1080p300Hbr2, false) == rdna4modeset::kBlankIdleSameLinkUs);
+	assert(idleFor(k1440p240Hbr3, k1440p240Hbr3, false) == rdna4modeset::kBlankIdleSameLinkUs);
+	// forceRetrain -> 20000 us
+	assert(idleFor(k4k60Hbr2, k1080p300Hbr2, true) == rdna4modeset::kBlankIdleFullUs);
+	// Rate difference -> 20000 us
+	assert(idleFor(k4k60Hbr2, k1440p240Hbr3, false) == rdna4modeset::kBlankIdleFullUs);
+	// Lane difference -> 20000 us
+	assert(idleFor(LinkProfile{ 0x14u, 2u, false, false }, k4k60Hbr2, false) == rdna4modeset::kBlankIdleFullUs);
+	// FEC difference -> 20000 us
+	assert(idleFor(LinkProfile{ 0x1eu, 4u, true, false }, k1440p240Hbr3, false) == rdna4modeset::kBlankIdleFullUs);
+	// DSC entering, leaving, or DSC -> DSC -> 20000 us
+	assert(idleFor(k1440p240Hbr3, k4k160Hbr3Dsc, false) == rdna4modeset::kBlankIdleFullUs);
+	assert(idleFor(k4k160Hbr3Dsc, k1440p240Hbr3, false) == rdna4modeset::kBlankIdleFullUs);
+	assert(idleFor(k4k160Hbr3Dsc, k4k160Hbr3Dsc, false) == rdna4modeset::kBlankIdleFullUs);
+
+	// 3. End-to-end applyMode records blankIdleUs: 2000 us on same-link non-DSC, 20000 us on DSC switch.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto out = makeOut();
+		const auto d = makeMiMonitorDpcd(0x14u);
+		const auto t1080p240 = rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 240u, 420000u, 540000000ULL);
+		const auto rFast = rdna4modeset::applyMode(mock.makeHw(), out, d, t1080p240, 1900000u, 1800000u);
+		assert(rFast.status == rdna4modeset::kOk);
+		assert(rFast.blankIdleUs == rdna4modeset::kBlankIdleSameLinkUs);
+		assert(mock.deniedWrites == 0u);
+	}
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto out = makeOut();
+		const auto d = makeMiMonitorDpcd(0x14u);
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const auto rDsc = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k160, 1900000u, 1800000u);
+		assert(rDsc.status == rdna4modeset::kOk);
+		assert(rDsc.blankIdleUs == rdna4modeset::kBlankIdleFullUs);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1042,6 +1172,7 @@ int main() {
 	testDscCapabilityGating();
 	testDscRejectBeforeTeardownAndBlockPredHw();
 	testLineBufDepthDecodeAndOverflowFix();
+	testModesetWaitPureAndBlankIdle();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

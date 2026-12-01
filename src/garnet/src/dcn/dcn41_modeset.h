@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dcn41_modeset_wait_pure.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
 
@@ -1245,6 +1246,7 @@ struct ApplyResult {
 	uint32_t measuredMilliHz;
 	LinkTier tierUsed;
 	bool rolledBack;
+	uint32_t blankIdleUs { 0u };
 };
 
 // Apply a target timing to the live DCN 4.1 pipe (OTG -> DIG -> DP) with automatic rollback on failure.
@@ -1359,7 +1361,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (fe != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeCntl + db, (fe & ~7u) | (out.otg & 7u));
 	};
 
-	auto blankStream = [&]() -> bool {
+	auto blankStream = [&](uint32_t idleWaitUs) -> bool {
 		uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
 		if (v == 0xffffffffu) return false;
 		v = (v & ~(1u | (3u << 8))) | (2u << 8); // ENABLE=0, DIS_DEFER=2
@@ -1373,7 +1375,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!idle) return false;
 		uint32_t sf = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SteerFifo + db);
 		if (sf != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SteerFifo + db, sf | 2u);
-		hw.delayUs(hw.cookie, 20000u); // 20ms idle pattern for clean sink transition
+		hw.delayUs(hw.cookie, idleWaitUs);
 		return true;
 	};
 
@@ -1483,9 +1485,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t snapPixCode = computePixPerCycleCode(snapPixHz);
 	const uint32_t targetPixCode = computePixPerCycleCode(target.pixelClockHz);
 
+	const bool sameLinkNoDsc = same_link_no_dsc(
+	    forceRetrain, snap.linkRate, plan.targetLinkRate, snap.lanes, plan.targetLanes,
+	    snap.fecWasOn, plan.useFec, snap.dscWasOn, plan.useDsc);
+	const uint32_t forwardBlankIdleUs = blank_idle_us(sameLinkNoDsc);
+	res.blankIdleUs = forwardBlankIdleUs;
+
 	auto rollback = [&]() {
 		res.rolledBack = true;
-		(void)blankStream();
+		(void)blankStream(kBlankIdleFullUs);
 		stopOtg();
 		if (plan.useDsc && !snap.dscWasOn) (void)configureDscHardware(hw, out, false, nullptr);
 		if (plan.targetLinkRate != snap.linkRate || plan.useFec != snap.fecWasOn) {
@@ -1532,7 +1540,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	};
 
 	// 2. Blank DP stream and stop OTG cleanly before changing link / DTO / timing / DSC (modeset.cpp:258-276).
-	if (!blankStream()) {
+	if (!blankStream(forwardBlankIdleUs)) {
 		res.status = kBlankTimeout;
 		return res;
 	}
@@ -1623,25 +1631,40 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, (optcG & ~0x80003c00u) | 0x1000u);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, optcG & ~0x80003c00u);
 	}
-	// Sample OTG_STATUS_FRAME_COUNT over 150 ms to verify frames advance at target refresh rate.
+	// Edge-synchronised frame progression poll bounded by <=150 ms; falls back
+	// to total observed frames/dt if the budget expires before min frames (<=26 Hz).
+	const uint32_t wantMilliHz = target.refreshMilliHz();
+	const uint32_t budgetUs = frame_verify_budget_us(wantMilliHz);
+	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
 	const uint64_t t0 = hw.nowUs(hw.cookie);
 	const uint32_t f0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
-	hw.delayUs(hw.cookie, 150000u);
-	const uint64_t t1 = hw.nowUs(hw.cookie);
-	const uint32_t f1 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
-	const uint64_t dtUs = (t1 > t0) ? (t1 - t0) : 0ULL;
-	const uint32_t df = f1 - f0;
+	FrameVerify fv { f0, 0u, 0ULL, 0u, false };
+	uint64_t t1 = t0;
+	uint32_t f1 = f0;
+	while (t1 >= t0 && (t1 - t0) < budgetUs) {
+		hw.delayUs(hw.cookie, pollUs);
+		t1 = hw.nowUs(hw.cookie);
+		f1 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+		if (frame_verify_step(fv, f1, t1)) break;
+	}
+	uint32_t df = 0u;
+	uint64_t dtUs = 0ULL;
+	if (fv.synced && fv.frames >= kFrameVerifyMinFrames && t1 > fv.tEdgeUs) {
+		df = fv.frames;
+		dtUs = t1 - fv.tEdgeUs;
+	} else {
+		df = f1 - f0;
+		dtUs = (t1 > t0) ? (t1 - t0) : 0ULL;
+	}
 	if (df == 0u || dtUs == 0ULL) {
 		res.status = kRateMismatch;
 		rollback();
 		return res;
 	}
-	res.measuredMilliHz = static_cast<uint32_t>((static_cast<uint64_t>(df) * 1000000000ULL) / dtUs);
-	const uint32_t wantMilliHz = target.refreshMilliHz();
+	res.measuredMilliHz = measured_milli_hz(df, dtUs);
 	const uint32_t diff = (res.measuredMilliHz >= wantMilliHz)
 	                          ? (res.measuredMilliHz - wantMilliHz)
 	                          : (wantMilliHz - res.measuredMilliHz);
-	// Allow +/- 15% over an 80 ms window (integer frame quantization is +/- 1 frame = ~12.5 Hz).
 	if (static_cast<uint64_t>(diff) * 100ULL > static_cast<uint64_t>(wantMilliHz) * 15ULL + 1500000ULL) {
 		res.status = kRateMismatch;
 		rollback();

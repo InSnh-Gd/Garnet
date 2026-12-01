@@ -7,14 +7,23 @@
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_asic.h"
 #include "amd/native_disp.h"
+#include "dcn/dcn.hpp"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 
 static_assert(static_cast<uint32_t>(amdgpu::AsicId::Navi48) == rdna4peer::kAsicNavi48,
               "peer ASIC mapping");
 static_assert(static_cast<uint32_t>(amdgpu::AsicId::Navi44) == rdna4peer::kAsicNavi44,
               "peer ASIC mapping");
+
+static uint64_t display_gate_now_ns() {
+	uint64_t abs = 0, ns = 0;
+	clock_get_uptime(&abs);
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns;
+}
 
 static uint64_t display_thread_owner() {
 	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(current_thread()));
@@ -111,7 +120,8 @@ void GarnetDriver::publishDisplayDiagnostics(const rdna4peer::Snapshot &s,
 	setProperty(rdna4peer::kPropStateName, rdna4peer::state_name(s.state));
 	setProperty(rdna4peer::kPropStatus, status ? status : "?");
 	setProperty(rdna4peer::kPropGeneration, s.generation, 64);
-	setProperty(rdna4peer::kPropActiveLeases, static_cast<uint64_t>(g.activeLease), 32);
+	setProperty(rdna4peer::kPropActiveLeases,
+	            static_cast<uint64_t>(g.activeLease + g.fastCount), 32);
 	setProperty(rdna4peer::kPropVersion, static_cast<uint64_t>(s.version), 32);
 	setProperty(rdna4peer::kPropVendor, static_cast<uint64_t>(s.vendor), 16);
 	setProperty(rdna4peer::kPropDevice, static_cast<uint64_t>(s.device), 16);
@@ -170,6 +180,16 @@ void GarnetDriver::publishDisplayDiagnostics(const rdna4peer::Snapshot &s,
 	            static_cast<uint64_t>(p.consoleRowBytes), 32);
 	setProperty(rdna4peer::kPropPrimaryConsoleDepth,
 	            static_cast<uint64_t>(p.consoleDepth), 32);
+
+	uint64_t refusedXTotal = 0;
+	for (unsigned i = 0; i < 6u; ++i) refusedXTotal += displayPeerRefusedX[i];
+	setProperty("Garnet,DisplayPeerRefusedX", refusedXTotal, 64);
+	setProperty("Garnet,DisplayPeerRefusedS", displayPeerRefusedS, 64);
+	setProperty("Garnet,DisplayPeerRefusedUpgrade", displayPeerRefusedUpgrade, 64);
+	setProperty("Garnet,DisplayPeerSDeferredByWriter", displayPeerSDeferredByWriter, 64);
+	setProperty("Garnet,DisplayPeerHealCount", displayPeerHealCount, 64);
+	setProperty("Garnet,DisplayPeerLastRefusal",
+	            rdna4peer::reason_name(displayPeerLastRefusalReason));
 }
 
 // Publish only facts that have been captured in full.  In particular, a
@@ -304,7 +324,7 @@ bool GarnetDriver::displayPeerCallerUnderGpu(IOService *caller) const {
 }
 
 bool GarnetDriver::displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID,
-                                    uint64_t *token) {
+                                    uint64_t *token, bool ackPriority) {
 	if (!token) return false;
 	*token = 0;
 	if (!displayPeerLock) return false;
@@ -316,20 +336,77 @@ bool GarnetDriver::displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID,
 	else if (fbEntryID == 0)
 		fbEntryID = displayPeerGate.primaryRegistered ? displayPrimary.fbEntryID :
 		                                               snapshot.providerEntryID;
-	uint32_t why = rdna4peer::validate_local_acquire(snapshot, displayPeerGate,
-	                                                 displayPeerGate.generation,
-	                                                 fbEntryID, kind, 0, 0);
-	if (why == rdna4peer::kOk)
-		why = rdna4peer::gate_acquire(displayPeerGate,
-		                              snapshot.generation,
-		                              fbEntryID, kind,
-		                              display_thread_owner(), *token);
+	uint32_t why = rdna4peer::kOk;
+	if (kind == rdna4peer::kLeaseLocalFast) {
+		why = rdna4peer::validate_local_acquire_fast(snapshot, displayPeerGate,
+		                                             displayPeerGate.generation,
+		                                             fbEntryID);
+		if (why == rdna4peer::kOk) {
+			why = rdna4peer::gate_acquire_fast(displayPeerGate,
+			                                   snapshot.generation,
+			                                   fbEntryID,
+			                                   display_thread_owner(),
+			                                   ackPriority,
+			                                   *token);
+		}
+	} else {
+		why = rdna4peer::validate_local_acquire(snapshot, displayPeerGate,
+		                                        displayPeerGate.generation,
+		                                        fbEntryID, kind, 0, 0);
+		if (why == rdna4peer::kOk) {
+			why = rdna4peer::gate_acquire(displayPeerGate,
+			                              snapshot.generation,
+			                              fbEntryID, kind,
+			                              display_thread_owner(), *token);
+		}
+	}
 	if (why != rdna4peer::kOk) {
-		const bool log = displayPeerRefusals++ < 16u;
+		displayPeerLastRefusalReason = why;
+		if (why == rdna4peer::kUpgradeRefused) {
+			displayPeerRefusedUpgrade++;
+		} else if (kind == rdna4peer::kLeaseLocalFast) {
+			displayPeerRefusedS++;
+			if (why == rdna4peer::kExclusivePending) displayPeerSDeferredByWriter++;
+		} else {
+			displayPeerRefusedX[kind < 6u ? kind : 0u]++;
+		}
+		const bool logVerbatim = displayPeerRefusals++ < 16u;
+		bool logAgg = false;
+		uint64_t aggTotal = 0, aggMs = 0, aggX = 0, aggS = 0, aggUpg = 0, aggHeal = 0;
+		if (!logVerbatim) {
+			const uint64_t nowNs = display_gate_now_ns();
+			if (displayPeerWindowStartNs == 0u) displayPeerWindowStartNs = nowNs;
+			displayPeerWindowRefusals++;
+			if (why == rdna4peer::kUpgradeRefused) displayPeerWindowUpgrade++;
+			else if (kind == rdna4peer::kLeaseLocalFast) displayPeerWindowS++;
+			else displayPeerWindowX++;
+			if (nowNs >= displayPeerWindowStartNs &&
+			    nowNs - displayPeerWindowStartNs >= 1000000000ull) {
+				aggTotal = displayPeerWindowRefusals;
+				aggMs = (nowNs - displayPeerWindowStartNs) / 1000000ull;
+				aggX = displayPeerWindowX;
+				aggS = displayPeerWindowS;
+				aggUpg = displayPeerWindowUpgrade;
+				aggHeal = displayPeerWindowHeal;
+				displayPeerWindowRefusals = 0;
+				displayPeerWindowX = 0;
+				displayPeerWindowS = 0;
+				displayPeerWindowUpgrade = 0;
+				displayPeerWindowHeal = 0;
+				displayPeerWindowStartNs = nowNs;
+				logAgg = true;
+			}
+		}
 		IOLockUnlock(displayPeerLock);
-		if (log)
+		if (logVerbatim) {
 			RDNA4LOG("display-peer: local lease REFUSED: %s (kind %u, fb %#llx)",
 			         rdna4peer::reason_name(why), kind, (unsigned long long)fbEntryID);
+		} else if (logAgg) {
+			RDNA4LOG("display-peer: %llu lease refusals in last %llu ms (X=%llu S=%llu upgrade=%llu heal=%llu)",
+			         (unsigned long long)aggTotal, (unsigned long long)aggMs,
+			         (unsigned long long)aggX, (unsigned long long)aggS,
+			         (unsigned long long)aggUpg, (unsigned long long)aggHeal);
+		}
 		return false;
 	}
 	IOLockUnlock(displayPeerLock);
@@ -338,9 +415,35 @@ bool GarnetDriver::displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID,
 
 void GarnetDriver::displayGateEnd(uint64_t token) {
 	if (!displayPeerLock || token == 0) return;
+	const uint64_t owner = display_thread_owner();
+	if ((token & rdna4peer::kFastTokenBit) != 0ull) {
+		IOLockLock(displayPeerLock);
+		const uint32_t why = rdna4peer::gate_release_fast(displayPeerGate, token, owner);
+		const bool log = why != rdna4peer::kOk && displayPeerRefusals++ < 16u;
+		IOLockUnlock(displayPeerLock);
+		if (log) {
+			RDNA4LOG("display-peer: local fast lease RELEASE REFUSED: %s (token %#llx)",
+			         rdna4peer::reason_name(why), (unsigned long long)token);
+		}
+		return;
+	}
+
+	// Central VUPDATE heal on final X release: keep the X lease held across the
+	// ACK recovery outside displayPeerLock so no other writer can interleave.
 	IOLockLock(displayPeerLock);
-	const uint32_t why = rdna4peer::gate_release(displayPeerGate, token, 0, 0,
-	                                             display_thread_owner());
+	const bool shouldHeal = displayPeerGate.activeLease != 0 &&
+	                        displayPeerGate.activeDepth == 1 &&
+	                        displayPeerGate.activeToken == token &&
+	                        displayPeerGate.activeOwner == owner &&
+	                        rdna4dcn::vupdateHealNeeded();
+	if (shouldHeal) {
+		IOLockUnlock(displayPeerLock);
+		const uint32_t healed = rdna4dcn::healLatchedVupdateBeforeRelease();
+		IOLockLock(displayPeerLock);
+		displayPeerHealCount += healed;
+		displayPeerWindowHeal += healed;
+	}
+	const uint32_t why = rdna4peer::gate_release(displayPeerGate, token, 0, 0, owner);
 	const bool log = why != rdna4peer::kOk && displayPeerRefusals++ < 16u;
 	IOLockUnlock(displayPeerLock);
 	if (why == rdna4peer::kOk) return;
@@ -357,12 +460,36 @@ bool GarnetDriver::displayGateHeldFor(uint64_t expectedFbEntryID) const {
 	if (!displayPeerLock) return false;
 	IOLockLock(displayPeerLock);
 	const bool held = displayPeerSnapshot.state == displayPeerGate.state &&
-	                  rdna4peer::gate_held(displayPeerGate,
-	                                       displayPeerSnapshot.generation,
-	                                       display_thread_owner(),
-	                                       expectedFbEntryID);
+	                  rdna4peer::gate_held_any(displayPeerGate,
+	                                           displayPeerSnapshot.generation,
+	                                           display_thread_owner(),
+	                                           expectedFbEntryID);
 	IOLockUnlock(displayPeerLock);
 	return held;
+}
+
+bool GarnetDriver::displayGateHeldCovers(uint32_t kind,
+                                         uint64_t expectedFbEntryID) const {
+	if (!displayPeerLock) return false;
+	IOLockLock(displayPeerLock);
+	const bool covers = displayPeerSnapshot.state == displayPeerGate.state &&
+	                    rdna4peer::gate_covers(displayPeerGate,
+	                                           displayPeerSnapshot.generation,
+	                                           display_thread_owner(),
+	                                           expectedFbEntryID, kind);
+	IOLockUnlock(displayPeerLock);
+	return covers;
+}
+
+void GarnetDriver::displayGateExclusiveWait(bool enter) {
+	if (!displayPeerLock) return;
+	IOLockLock(displayPeerLock);
+	if (enter) {
+		displayPeerGate.xWaiters++;
+	} else if (displayPeerGate.xWaiters > 0) {
+		displayPeerGate.xWaiters--;
+	}
+	IOLockUnlock(displayPeerLock);
 }
 
 bool GarnetDriver::displayPeerActive() const {
@@ -387,7 +514,7 @@ bool GarnetDriver::waitForDisplayLeasesAndReleasePrimary() {
 	for (;;) {
 		IOLockLock(displayPeerLock);
 		drained = rdna4peer::gate_drained(displayPeerGate);
-		active = displayPeerGate.activeLease;
+		active = displayPeerGate.activeLease + displayPeerGate.fastCount;
 		IOLockUnlock(displayPeerLock);
 		if (drained) break;
 		const bool mark = ms == 1000u || ms == 2000u || ms == 5000u ||
@@ -572,7 +699,17 @@ bool rdna4displaytxn::begin(uint32_t kind, uint64_t expectedFbEntryID,
 	IOService *service = garnet_driver_service_retained();
 	if (!service) return false;
 	const bool ok = static_cast<GarnetDriver *>(service)->displayGateBegin(
-		kind, expectedFbEntryID, token);
+		kind, expectedFbEntryID, token, false);
+	service->release();
+	return ok;
+}
+
+bool rdna4displaytxn::begin_fast(bool ackPriority, uint64_t *token,
+                                 uint64_t expectedFbEntryID) {
+	IOService *service = garnet_driver_service_retained();
+	if (!service) return false;
+	const bool ok = static_cast<GarnetDriver *>(service)->displayGateBegin(
+		rdna4peer::kLeaseLocalFast, expectedFbEntryID, token, ackPriority);
 	service->release();
 	return ok;
 }
@@ -599,5 +736,21 @@ bool rdna4displaytxn::held_for(uint64_t expectedFbEntryID) {
 		static_cast<GarnetDriver *>(service)->displayGateHeldFor(expectedFbEntryID);
 	service->release();
 	return held;
+}
+
+bool rdna4displaytxn::covers(uint32_t kind, uint64_t expectedFbEntryID) {
+	IOService *service = garnet_driver_service_retained();
+	if (!service) return false;
+	const bool c =
+		static_cast<GarnetDriver *>(service)->displayGateHeldCovers(kind, expectedFbEntryID);
+	service->release();
+	return c;
+}
+
+void rdna4displaytxn::exclusive_wait(bool enter) {
+	IOService *service = garnet_driver_service_retained();
+	if (!service) return;
+	static_cast<GarnetDriver *>(service)->displayGateExclusiveWait(enter);
+	service->release();
 }
 

@@ -773,13 +773,9 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
 	bool notifyPrimaryHpdShort = false;
 	bool notifyPrimaryHpdSense = false;
 	{
-		// The work-loop entry is a complete, non-blocking attempt at the same local
-		// display transaction every other DCN write path takes.  If another thread
-		// owns the transaction, consume the entry without touching DCN registers:
-		// no ACK, no plane write and no source disable.  Returning true only says
-		// this DCE entry was consumed rather than falling through to the generic IH
-		// accounting; it is not an ACK-success result.
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		// Acquire the shared fast lease with ACK priority so VUPDATE/HPD ACKs
+		// coexist with fast scanout flips and are not deferred by waiting X writers.
+		rdna4_display_fast_txn txn(/*ackPriority=*/true);
 		if (!txn.ok) {
 			gDcn.dceEntries++;
 			gDcn.irqRefusals++;
@@ -1192,7 +1188,7 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
 	// Bounded retry around rdna4_display_txn: ihEntry() holds the local-display lease for only
 	// a few microseconds per frame and never sleeps, so transient collisions clear quickly.
 	for (uint32_t attempt = 0u; attempt < 25u; ++attempt) {
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		rdna4_display_fast_txn txn(false);
 		if (!txn.ok) {
 			IODelay(100u);
 			continue;
@@ -1267,12 +1263,49 @@ void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
 	}
 }
 
+bool vupdateHealNeeded() {
+	return __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) &&
+	       __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+}
+
+uint32_t healLatchedVupdateBeforeRelease() {
+	if (!vupdateHealNeeded() || !rdna4displaytxn::held()) return 0u;
+	uint32_t pipes[2];
+	uint32_t n = 0u;
+	if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
+	    gDcn.primaryVblOtg < DCN41_NUM_PIPES) {
+		pipes[n++] = gDcn.primaryVblOtg;
+	}
+	if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK &&
+	    gDcn.srcInst < DCN41_NUM_PIPES) {
+		if (n == 0u || pipes[0] != gDcn.srcInst) pipes[n++] = gDcn.srcInst;
+	}
+	uint32_t healed = 0u;
+	for (uint32_t i = 0u; i < n; ++i) {
+		const uint32_t otg = pipes[i];
+		if (i > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
+		IOLock *l = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && otg == gScan.otg)
+		                ? gScan.lock
+		                : nullptr;
+		if (l != nullptr) IOLockLock(l);
+		const bool before = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+		recoverVupdateAckUnderTxn(otg, /*checkHwStatus=*/false);
+		if (before && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+			healed++;
+		}
+		if (l != nullptr) IOLockUnlock(l);
+	}
+	return healed;
+}
+
 void primaryVblRecoverAckIfNeeded(uint32_t otg) {
 	if (otg >= DCN41_NUM_PIPES) return;
 	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	rdna4_display_fast_txn txn(false);
 	if (!txn.ok) return;
-	IOLock *l = (otg == 0u) ? gScan.lock : nullptr;
+	IOLock *l = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && otg == gScan.otg)
+	                ? gScan.lock
+	                : nullptr;
 	if (l != nullptr) IOLockLock(l);
 	recoverVupdateAckUnderTxn(otg, /*checkHwStatus=*/true);
 	if (l != nullptr) IOLockUnlock(l);

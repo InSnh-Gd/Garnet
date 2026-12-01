@@ -36,30 +36,28 @@ struct dcn41_irq {
 	uint8_t inst;
 };
 
-namespace rdna4peer {
-static constexpr uint32_t kLeaseLocalDisplay = 5;
-}
-
 static bool gTxnAllowed = true;
 static bool gLeaseActive = false;
 static uint32_t gTxnBegins;
 static uint32_t gTxnEnds;
+static bool gLastFastAckPriority = false;
 
-struct rdna4_display_txn {
+struct rdna4_display_fast_txn {
 	bool ok;
-	explicit rdna4_display_txn(uint32_t) {
+	explicit rdna4_display_fast_txn(bool ackPriority = false) {
 		gTxnBegins++;
+		gLastFastAckPriority = ackPriority;
 		ok = gTxnAllowed;
 		gLeaseActive = ok;
 	}
-	~rdna4_display_txn() {
+	~rdna4_display_fast_txn() {
 		if (ok) {
 			gTxnEnds++;
 			gLeaseActive = false;
 		}
 	}
-	rdna4_display_txn(const rdna4_display_txn &) = delete;
-	rdna4_display_txn &operator=(const rdna4_display_txn &) = delete;
+	rdna4_display_fast_txn(const rdna4_display_fast_txn &) = delete;
+	rdna4_display_fast_txn &operator=(const rdna4_display_fast_txn &) = delete;
 };
 
 struct DcnState {
@@ -183,6 +181,7 @@ static void reset_world() {
 	gTxnAllowed = true;
 	gLeaseActive = false;
 	gTxnBegins = gTxnEnds = 0;
+	gLastFastAckPriority = false;
 }
 
 static void contract_checks() {
@@ -206,8 +205,8 @@ static void contract_checks() {
 	gDcn.heldFrameCap = 0u;
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, 7u, 8u),
 	       "a leased DCN entry is consumed");
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive,
-	       "the successful path creates and releases exactly one lease");
+	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive && gLastFastAckPriority,
+	       "the successful path creates and releases exactly one ACK-priority fast lease");
 	expect(gScanCalls == 1u, "an active scanout path calls scanIrq once");
 	expect(gWatchdogCalls == 1u && gDcn.watchdogRestores == 1u,
 	       "the VUPDATE watchdog restore runs once");

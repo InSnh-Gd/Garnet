@@ -96,7 +96,11 @@ enum LeaseKind : uint32_t {
     kLeaseDisplayStop = 3,
     kLeaseDisplaySurface = 4,
     kLeaseLocalDisplay = 5,
+    kLeaseLocalFast = 6,
 };
+
+constexpr uint32_t kMaxFastHolders = 8u;
+constexpr uint64_t kFastTokenBit = 1ull << 63;
 
 enum Reason : uint32_t {
     kOk = 0,
@@ -125,6 +129,9 @@ enum Reason : uint32_t {
     kLeaseMissing = 23,
     kNoMemory = 24,
     kAsicMismatch = 25,
+    kUpgradeRefused = 26,
+    kExclusivePending = 27,
+    kFastFull = 28,
 };
 
 inline const char *reason_name(uint32_t r) {
@@ -155,6 +162,9 @@ inline const char *reason_name(uint32_t r) {
     case kLeaseMissing: return "display lease token does not exist";
     case kNoMemory: return "display grant allocation failed";
     case kAsicMismatch: return "peer ASIC mismatch";
+    case kUpgradeRefused: return "shared-to-exclusive display lease upgrade refused";
+    case kExclusivePending: return "shared display lease deferred for exclusive waiter";
+    case kFastFull: return "shared display lease holder table full";
     default: return "?";
     }
 }
@@ -268,8 +278,8 @@ struct Surface {
     uint32_t height;
 };
 
-// One lease at a time. The kernel protects this POD with one IOLock; the
-// host concurrency test protects it with a mutex around the same functions.
+// Exclusive (X, kinds 1..5) or shared fast-path (S, kind 6) display leases.
+// Protected by displayPeerLock in the kernel and a mutex in host tests.
 struct GateState {
     uint32_t state;
     uint32_t activeLease;
@@ -282,6 +292,12 @@ struct GateState {
     uint64_t activeFbEntryID;
     uint64_t activeOwner;
     uint32_t activeKind;
+    uint32_t fastCount;
+    uint32_t xWaiters;
+    uint64_t fastOwner[kMaxFastHolders];
+    uint32_t fastDepth[kMaxFastHolders];
+    uint64_t fastToken[kMaxFastHolders];
+    uint64_t fastFbEntryID[kMaxFastHolders];
 };
 
 inline Grant no_grant() {
@@ -536,9 +552,25 @@ inline uint32_t gate_begin_stop(GateState &g) {
     return kOk;
 }
 
+inline int gate_fast_find_owner(const GateState &g, uint64_t owner) {
+    if (owner == 0 || g.fastCount == 0) return -1;
+    for (uint32_t i = 0; i < kMaxFastHolders; ++i) {
+        if (g.fastDepth[i] != 0 && g.fastOwner[i] == owner) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline int gate_fast_find_token(const GateState &g, uint64_t token) {
+    if (token == 0 || (token & kFastTokenBit) == 0 || g.fastCount == 0) return -1;
+    for (uint32_t i = 0; i < kMaxFastHolders; ++i) {
+        if (g.fastDepth[i] != 0 && g.fastToken[i] == token) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 inline uint32_t gate_finish_stop(GateState &g) {
     if (g.state != kStateStopping) return kStopping;
-    if (g.activeLease != 0) return kOwnershipConflict;
+    if (g.activeLease != 0 || g.fastCount != 0) return kOwnershipConflict;
     g.generation++;
     if (g.generation == 0) g.generation = 1;
     g.state = kStateStopped;
@@ -548,15 +580,11 @@ inline uint32_t gate_finish_stop(GateState &g) {
 }
 
 inline bool gate_drained(const GateState &g) {
-    return g.activeLease == 0;
+    return g.activeLease == 0 && g.fastCount == 0;
 }
 
-// True when `owner` (a thread token) holds the lease at `generation`, and,
-// when `fbEntryID` is nonzero, that lease belongs to exactly that framebuffer.
-// STOPPING blocks new acquisitions but an already-held transaction keeps its
-// permission until it releases: the stop path drains, it does not cut a
-// half-finished display operation off in the middle. A conflicted primary
-// keeps its old lease record but only a STOP teardown lease survives it.
+// True when `owner` (a thread token) holds the exclusive lease at `generation`,
+// and, when `fbEntryID` is nonzero, that lease belongs to that framebuffer.
 inline bool gate_held(const GateState &g, uint64_t generation, uint64_t owner,
                       uint64_t fbEntryID) {
     const bool liveState = g.state == kStateReady || g.state == kStateStopping;
@@ -564,6 +592,24 @@ inline bool gate_held(const GateState &g, uint64_t generation, uint64_t owner,
     if (g.generation != generation || g.activeOwner != owner) return false;
     if (g.primaryConflict && g.activeKind != kLeaseDisplayStop) return false;
     return fbEntryID == 0 || g.activeFbEntryID == fbEntryID;
+}
+
+inline bool gate_held_any(const GateState &g, uint64_t gen, uint64_t owner,
+                          uint64_t fb) {
+    if (gate_held(g, gen, owner, fb)) return true;
+    const bool liveState = g.state == kStateReady || g.state == kStateStopping;
+    if (!liveState || g.fastCount == 0 || g.generation != gen || owner == 0) return false;
+    if (g.primaryConflict) return false;
+    const int idx = gate_fast_find_owner(g, owner);
+    if (idx < 0) return false;
+    return fb == 0 || g.fastFbEntryID[idx] == fb;
+}
+
+inline bool gate_covers(const GateState &g, uint64_t gen, uint64_t owner,
+                        uint64_t fb, uint32_t kind) {
+    if (gate_held(g, gen, owner, fb)) return true;
+    if (kind == kLeaseLocalFast) return gate_held_any(g, gen, owner, fb);
+    return false;
 }
 
 // A non-init display lease belongs to the framebuffer that registered the
@@ -582,7 +628,8 @@ inline uint32_t gate_acquire(GateState &g, uint64_t expectedGeneration,
                              uint64_t &token) {
     token = 0;
     const bool stopOwner = kind == kLeaseDisplayStop &&
-                           g.state == kStateStopping && g.activeLease == 0;
+                           g.state == kStateStopping &&
+                           g.activeLease == 0 && g.fastCount == 0;
     if (g.state != kStateReady && !stopOwner)
         return g.state == kStateStopping ? kStopping :
                g.state == kStateStopped ? kStopped : kNotReady;
@@ -595,6 +642,11 @@ inline uint32_t gate_acquire(GateState &g, uint64_t expectedGeneration,
     // stop lease is safe: it exists to shut the path down.
     if (g.primaryConflict && kind != kLeaseDisplayStop)
         return kPrimaryConflict;
+    // No shared-to-exclusive upgrade: a fast holder must release S before taking X.
+    if (owner != 0 && gate_fast_find_owner(g, owner) >= 0)
+        return kUpgradeRefused;
+    if (g.fastCount != 0)
+        return kOwnershipConflict;
     if (g.activeLease != 0) {
         if (owner != 0 && g.activeOwner == owner &&
             g.activeFbEntryID == fbEntryID && g.activeKind == kind) {
@@ -604,7 +656,7 @@ inline uint32_t gate_acquire(GateState &g, uint64_t expectedGeneration,
         }
         return kOwnershipConflict;
     }
-    g.nextToken++;
+    g.nextToken = (g.nextToken + 1ull) & ~kFastTokenBit;
     if (g.nextToken == 0) g.nextToken = 1;
     g.activeLease = 1;
     g.activeDepth = 1;
@@ -618,7 +670,8 @@ inline uint32_t gate_acquire(GateState &g, uint64_t expectedGeneration,
 
 inline uint32_t gate_release(GateState &g, uint64_t token, uint64_t fbEntryID,
                              uint64_t expectedGeneration, uint64_t owner) {
-    if (token == 0 || g.activeLease == 0 || token != g.activeToken)
+    if (token == 0 || (token & kFastTokenBit) != 0 ||
+        g.activeLease == 0 || token != g.activeToken)
         return kLeaseMissing;
     if (fbEntryID != 0 && fbEntryID != g.activeFbEntryID)
         return kBadCaller;
@@ -638,6 +691,66 @@ inline uint32_t gate_release(GateState &g, uint64_t token, uint64_t fbEntryID,
     return kOk;
 }
 
+inline uint32_t gate_acquire_fast(GateState &g, uint64_t expectedGen,
+                                  uint64_t fb, uint64_t owner,
+                                  bool ackPriority, uint64_t &token) {
+    token = 0;
+    if (g.state != kStateReady)
+        return g.state == kStateStopping ? kStopping :
+               g.state == kStateStopped ? kStopped : kNotReady;
+    if (expectedGen != g.generation) return kBadGeneration;
+    if (fb == 0 || owner == 0) return kBadCaller;
+    if (g.primaryConflict) return kPrimaryConflict;
+    if (g.activeLease != 0) return kOwnershipConflict;
+
+    const int existing = gate_fast_find_owner(g, owner);
+    if (existing >= 0) {
+        if (g.fastFbEntryID[existing] != fb) return kOwnershipConflict;
+        g.fastDepth[existing]++;
+        token = g.fastToken[existing];
+        return kOk;
+    }
+
+    if (g.xWaiters > 0 && !ackPriority) return kExclusivePending;
+    if (g.fastCount >= kMaxFastHolders) return kFastFull;
+
+    uint32_t slot = kMaxFastHolders;
+    for (uint32_t i = 0; i < kMaxFastHolders; ++i) {
+        if (g.fastDepth[i] == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kMaxFastHolders) return kFastFull;
+
+    g.nextToken = (g.nextToken + 1ull) & ~kFastTokenBit;
+    if (g.nextToken == 0) g.nextToken = 1;
+    const uint64_t tok = g.nextToken | kFastTokenBit;
+    g.fastOwner[slot] = owner;
+    g.fastDepth[slot] = 1;
+    g.fastToken[slot] = tok;
+    g.fastFbEntryID[slot] = fb;
+    g.fastCount++;
+    token = tok;
+    return kOk;
+}
+
+inline uint32_t gate_release_fast(GateState &g, uint64_t token, uint64_t owner) {
+    const int idx = gate_fast_find_token(g, token);
+    if (idx < 0) return kLeaseMissing;
+    if (owner != 0 && owner != g.fastOwner[idx]) return kOwnershipConflict;
+    if (g.fastDepth[idx] > 1) {
+        g.fastDepth[idx]--;
+        return kOk;
+    }
+    g.fastDepth[idx] = 0;
+    g.fastOwner[idx] = 0;
+    g.fastToken[idx] = 0;
+    g.fastFbEntryID[idx] = 0;
+    g.fastCount--;
+    return kOk;
+}
+
 inline uint32_t primary_register(GateState &g, PrimaryView &stored,
                                  const PrimaryView &candidate) {
     if (g.state != kStateReady)
@@ -645,7 +758,7 @@ inline uint32_t primary_register(GateState &g, PrimaryView &stored,
     // The primary identity must not change under a running display
     // transaction: consumers hold the snapshot and would otherwise act on a
     // stale generation.
-    if (g.activeLease != 0) return kOwnershipConflict;
+    if (g.activeLease != 0 || g.fastCount != 0) return kOwnershipConflict;
     if (g.primaryConflict) return kPrimaryConflict;
     if (!g.primaryRegistered) {
         stored = candidate;
@@ -731,9 +844,24 @@ inline uint32_t validate_local_acquire(const Snapshot &s, const GateState &g,
 // Local paths reach the same window through the local lock; the display never
 // programs the window itself.
 
+inline uint32_t validate_local_acquire_fast(const Snapshot &s, const GateState &g,
+                                            uint64_t expectedGeneration,
+                                            uint64_t fbEntryID) {
+    if (g.state != kStateReady || s.state != kStateReady)
+        return (g.state == kStateStopping || s.state == kStateStopping) ? kStopping :
+               (g.state == kStateStopped || s.state == kStateStopped) ? kStopped :
+               kNotReady;
+    if (!s.generation || s.generation != g.generation ||
+        expectedGeneration != g.generation)
+        return kBadGeneration;
+    if (fbEntryID == 0) return kBadCaller;
+    if (g.primaryConflict) return kPrimaryConflict;
+    return validate_snapshot_layout(s);
+}
+
 inline uint32_t primary_unregister(GateState &g, PrimaryView &stored,
                                    uint64_t fbEntryID, uint64_t generation) {
-    if (g.activeLease != 0) return kOwnershipConflict;
+    if (g.activeLease != 0 || g.fastCount != 0) return kOwnershipConflict;
     if (!g.primaryRegistered) return kPrimaryAbsent;
     if (fbEntryID != stored.fbEntryID) return kBadCaller;
     if (generation != stored.generation) return kBadGeneration;
@@ -755,6 +883,8 @@ inline uint32_t primary_query(const GateState &g, const PrimaryView &stored,
         return g.state == kStateStopping ? kStopping : kNotReady;
     if (g.primaryConflict) return kPrimaryConflict;
     if (g.activeLease != 0 && (owner == 0 || g.activeOwner != owner))
+        return kOwnershipConflict;
+    if (g.fastCount != 0 && (owner == 0 || gate_fast_find_owner(g, owner) < 0))
         return kOwnershipConflict;
     if (!g.primaryRegistered) return kPrimaryAbsent;
     if (expectedGeneration != 0 && expectedGeneration != g.generation)

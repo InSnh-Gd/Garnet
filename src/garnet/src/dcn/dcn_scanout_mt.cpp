@@ -234,10 +234,9 @@ static void scan_watchdog_loop(uint32_t myGen) {
 	bool haveLastVupdates = false;
 	for (;;) {
 		IOSleep(50);
-		// Acquire before the scan lock: every hardware read in this round,
-		// including the poll and geometry check, must be covered by the same
-		// display transaction as a possible restore.
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		// Poll and geometry checks run under the shared fast lease; a restore
+		// releases S first and re-acquires X via scan_restore's generation check.
+		rdna4_display_fast_txn txn(false);
 		if (!txn.ok) {
 			if (!scanActive()) break;
 			if (refusals++ < 8u)
@@ -266,9 +265,15 @@ static void scan_watchdog_loop(uint32_t myGen) {
 		recoverVupdateAckUnderTxn(gScan.otg, vupdateStalled);
 		IOLockUnlock(l);
 		if (why) {
+			txn.release();
+			rdna4_display_txn xtxn(rdna4peer::kLeaseLocalDisplay);
+			if (!xtxn.ok) {
+				if (!scanActive()) break;
+				continue;
+			}
 			RDNA4LOG("rdna4scan: WATCHDOG restoring the console: %s", why);
 			(void)scan_restore(why, false, myGen, nullptr);
-			txn.release();
+			xtxn.release();
 			if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
 				garnet_primary_fb_disarm_fams2_for_fault();
 			}
@@ -585,7 +590,7 @@ uint32_t scanRegister(bool boVis, uint64_t boMc, uint64_t boSize, uint64_t offse
 
 uint32_t scanPresent(uint64_t slotIn, uint64_t flags, uint64_t out[3]) {
 	using namespace rdna4scan;
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	rdna4_display_fast_txn txn(false);
 	if (!txn.ok) return kBusy;
 	if (flags != 0ull || slotIn >= kMaxSlots) return kBadArg;
 	IOLock *l = gScan.lock;

@@ -59,6 +59,8 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable);
 bool primaryVblIrqActive();
 void primaryVblRecoverAckIfNeeded(uint32_t otg);
 void primaryVblShutdown();
+bool vupdateHealNeeded();
+uint32_t healLatchedVupdateBeforeRelease();
 
 // Primary framebuffer DisplayPort HPD / HPD_RX IRQ control, rate-storm guarded.
 bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable);

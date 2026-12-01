@@ -18,6 +18,7 @@
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dispread_flow.h"
+#include "dcn/garnet_display_lease.h"
 #include "dcn41_allow_ranges.h"
 #include "dcn41_dmub.h"
 #include "dcn41_regs.h"
@@ -923,11 +924,11 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		const uint32_t db = fActiveOutput.dig * rdna4modeset::kSeg2DigStride;
 		const uint32_t link = (fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig;
 		const uint32_t be = link * rdna4modeset::kSeg2DigStride;
-		RDNA4LOG("primaryfb: setDisplayMode HW OK: %ux%u@%u.%03uHz (measured=%u.%03uHz, tier=%u, rate=0x%02x, dsc=%u, link=%u, lanes=%02x%02x%02x)",
+		RDNA4LOG("primaryfb: setDisplayMode HW OK: %ux%u@%u.%03uHz (measured=%u.%03uHz, tier=%u, rate=0x%02x, dsc=%u, link=%u, lanes=%02x%02x%02x, blank_idle_us=%u)",
 		         target.width, target.height, target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
 		         r.measuredMilliHz / 1000u, r.measuredMilliHz % 1000u, static_cast<unsigned>(r.tierUsed),
 		         fActiveLinkRate, fActiveDscOn ? 1u : 0u, link,
-		         fDpcdCaps.laneStatus[0], fDpcdCaps.laneStatus[1], fDpcdCaps.laneStatus[2]);
+		         fDpcdCaps.laneStatus[0], fDpcdCaps.laneStatus[1], fDpcdCaps.laneStatus[2], r.blankIdleUs);
 		RDNA4LOG("primaryfb:   regs stream=0x%08x vidM=0x%06x vidN=0x%06x dphy=0x%08x pfmt=0x%08x vbid=0x%08x gsp11=0x%08x",
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db),
 		         modeset_rd_seg(ctx, 2u, rdna4modeset::kSeg2Dp0VidM + db) & 0xffffffu,
@@ -1294,8 +1295,9 @@ bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver, 
 }
 
 // Lock order (strictly acyclic):
-//   fUclkTimerLock -> fUclkWorkLoop gate -> fDpmsLock -> displayGate -> SmuSeq
-// Never call IOTimerEventSource::setTimeoutMS()/cancelTimeout() while holding fDpmsLock.
+//   fUclkTimerLock -> fUclkWorkLoop gate -> fDpmsLock -> { fCursorLock, displayGate -> SmuSeq }
+// Never acquire fDpmsLock or fCursorLock while holding a displayGate lease, and
+// never call IOTimerEventSource::setTimeoutMS()/cancelTimeout() while holding fDpmsLock.
 bool AMDGarnetPrimaryFramebuffer::ensureUclkWatchdog() {
 	if (!fUclkTimerLock) return false;
 	IOLockLock(fUclkTimerLock);
@@ -2139,6 +2141,7 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
 			initCursorSlot(driver);
 		}
 		if (fPeerRegistered) optimizeDet0AndUclkLocked(driver);
+		else registerPeerLocked(driver);
 		syncHardwareVbl(true);
 		syncHardwareHpd(true, driver);
 		if (fVblLock) {
@@ -2149,7 +2152,6 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
 				fVblTimer->setTimeoutUS(vblInitialTimeoutUs());
 			}
 		}
-		if (!fPeerRegistered) registerPeerLocked(driver);
 	}
 	if (fDpmsLock) IOLockUnlock(fDpmsLock);
 	if (fStopping) return;
@@ -2734,29 +2736,6 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 		IOLockUnlock(fCursorLock);
 	}
 
-	struct RetryDisplayTxn {
-		uint64_t token { 0u };
-		bool ok { false };
-		explicit RetryDisplayTxn(uint32_t kind) {
-			if (rdna4displaytxn::held_for(0u)) {
-				ok = true;
-				return;
-			}
-			for (uint32_t attempt = 0u; attempt < 25u; ++attempt) {
-				if (rdna4displaytxn::begin(kind, 0u, &token)) {
-					ok = true;
-					return;
-				}
-				IOSleep(2u);
-			}
-		}
-		~RetryDisplayTxn() {
-			if (token) rdna4displaytxn::end(token);
-		}
-		RetryDisplayTxn(const RetryDisplayTxn &) = delete;
-		RetryDisplayTxn &operator=(const RetryDisplayTxn &) = delete;
-	};
-
 	if (fFams2State.fams2Armed || fFams2State.subvpArmed || fFams2State.mallTouched) {
 		++fUclkWatchGeneration;
 		fUclkWatchNeedsArm = false;
@@ -2767,7 +2746,7 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 	bool recovered = false;
 	uint32_t fifoAfter = 0xffffffffu;
 	{
-		RetryDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
+		GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 		if (!txn.ok) {
 			RDNA4LOG("primaryfb: HPD%u recovery deferred — display transaction lease busy", fActiveOutput.hpd);
 		} else {
@@ -2783,7 +2762,7 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 				release_mmio(mDpcd);
 			}
 
-			// Defer DML2.1 solve + FAMS2/UCLK policy until RetryDisplayTxn releases.
+			// Defer DML2.1 solve + FAMS2/UCLK policy until GarnetExclusiveDisplayTxn releases.
 			recovered = applyHardwareModeLocked(curTiming, /*forceRetrain=*/true, driver,
 			                                    /*deferPostModePolicy=*/true);
 
@@ -2818,24 +2797,8 @@ bool AMDGarnetPrimaryFramebuffer::runHpdRecoveryLocked(rdna4hpd::Reason reason, 
 	}
 
 	// Step 3: Re-program HW cursor, re-arm hardware VBL IRQ, and clear any latched HPD ACK outside txn.
-	if (recovered && fCursorLock) {
-		IOLockLock(fCursorLock);
-		if (fCursorHwAvailable && !fCursorDpmsSuspended && fCursorVisible && fCursorW > 0u && fCursorH > 0u) {
-			MmioAccess mCur {};
-			if (acquire_mmio(fPci, driver, &mCur)) {
-				const rdna4cursor::CursorHw chw { &mCur, cursor_rd_seg2, cursor_wr_seg2 };
-				const rdna4cursor::CursorPlaneConfig cfg {
-					fCursorPipe, fCursorMcAddr, fCursorW, fCursorH,
-					fCursorX, fCursorY, fCursorHotX, fCursorHotY,
-					currentPixelClockKhz(), true,
-				};
-				if (rdna4cursor::program_cursor_plane(chw, cfg)) {
-					fCursorNeedsProgram = false;
-				}
-				release_mmio(mCur);
-			}
-		}
-		IOLockUnlock(fCursorLock);
+	if (recovered) {
+		reprogramCursorAfterModesetLocked(driver);
 	}
 
 	if (!__atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE) && !fStopping) {
@@ -3191,25 +3154,82 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		return kIOReturnError;
 	}
 	syncHardwareVbl(false);
-	const bool applied = applyHardwareModeLocked(target, /*forceRetrain=*/false, driver);
-	driver->release();
-	if (!applied) {
+	vblDispatchDrain();
+	if (fCursorLock) {
+		IOLockLock(fCursorLock);
+		if (fCursorHwAvailable) fCursorNeedsProgram = true;
+		IOLockUnlock(fCursorLock);
+	}
+	if (fFams2State.fams2Armed || fFams2State.subvpArmed ||
+	    fFams2State.mallTouched || fFams2State.dalsmcArmed) {
+		++fUclkWatchGeneration;
+		fUclkWatchNeedsArm = false;
+		disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
+	}
+	auto rearmVblAndTimer = [&]() {
 		syncHardwareVbl(true);
+		if (fVblTimer) {
+			bool enabled = false;
+			if (fVblLock) IOLockLock(fVblLock);
+			enabled = fVblEnabled && !fStopping;
+			if (fVblLock) IOLockUnlock(fVblLock);
+			if (enabled) {
+				fVblTimer->setTimeoutUS(vblInitialTimeoutUs());
+			}
+		}
+	};
+	bool txnOk = false;
+	bool applied = false;
+	{
+		GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
+		txnOk = txn.ok;
+		if (txnOk) {
+			if (rdna4dcn::scanActive()) {
+				rdna4dcn::scanEscape("display mode change");
+			}
+			applied = applyHardwareModeLocked(target, /*forceRetrain=*/false, driver,
+			                                  /*deferPostModePolicy=*/true);
+		}
+	}
+	if (!txnOk) {
+		RDNA4LOG("primaryfb: setDisplayMode deferred — display transaction lease busy");
+		driver->release();
+		rearmVblAndTimer();
+		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		return kIOReturnBusy;
+	}
+	if (!applied) {
+		driver->release();
+		rearmVblAndTimer();
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnError;
 	}
 	fCurrentMode = displayMode;
 	fCurrentDepth = depth;
-	syncHardwareVbl(true);
-	if (fVblTimer) {
-		bool enabled = false;
-		if (fVblLock) IOLockLock(fVblLock);
-		enabled = fVblEnabled && !fStopping;
-		if (fVblLock) IOLockUnlock(fVblLock);
-		if (enabled) {
-			fVblTimer->setTimeoutUS(vblInitialTimeoutUs());
+	optimizeDet0AndUclkLocked(driver);
+	reprogramCursorAfterModesetLocked(driver);
+	rearmVblAndTimer();
+	if (fActiveOutput.found && fActiveOutput.otg < rdna4det::kNumPipes) {
+		MmioAccess mUf {};
+		if (acquire_mmio(fPci, driver, &mUf)) {
+			uint32_t optcReg = UINT32_MAX;
+			const rdna4det::Hw ufHw { &mUf, cursor_rd_seg2, nullptr, nullptr };
+			const bool underflow = rdna4det::probe_optc_underflow(ufHw, fActiveOutput.otg, 0u, &optcReg);
+			release_mmio(mUf);
+			if (underflow) {
+				fUclkUnpinTripped = true;
+				const bool pinned = pinUclkForModesetLocked(driver);
+				RDNA4LOG("primaryfb: post-modeset OPTC%u underflow (0x%08x, uclkPinned=%u)",
+				         fActiveOutput.otg, optcReg, pinned ? 1u : 0u);
+				if (fFams2State.fams2Armed || fFams2State.subvpArmed ||
+				    fFams2State.mallTouched || fFams2State.dalsmcArmed) {
+					disarmFams2Locked(driver, nullptr, rdna4fams2rt::DisarmReason::Underflow,
+					                  /*pinUclk=*/!pinned);
+				}
+			}
 		}
 	}
+	driver->release();
 	if (fDpmsLock) IOLockUnlock(fDpmsLock);
 	syncUclkWatchdog();
 	rdna4disp_on_mode_change();
@@ -3453,6 +3473,27 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
 			release_mmio(mmio);
 		}
 	}
+}
+
+void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModesetLocked(GarnetDriver *driver) {
+	if (!fCursorLock) return;
+	IOLockLock(fCursorLock);
+	if (fCursorHwAvailable && !fCursorDpmsSuspended && fCursorVisible && fCursorW > 0u && fCursorH > 0u) {
+		MmioAccess mCur {};
+		if (acquire_mmio(fPci, driver, &mCur)) {
+			const rdna4cursor::CursorHw chw { &mCur, cursor_rd_seg2, cursor_wr_seg2 };
+			const rdna4cursor::CursorPlaneConfig cfg {
+				fCursorPipe, fCursorMcAddr, fCursorW, fCursorH,
+				fCursorX, fCursorY, fCursorHotX, fCursorHotY,
+				currentPixelClockKhz(), true,
+			};
+			if (rdna4cursor::program_cursor_plane(chw, cfg)) {
+				fCursorNeedsProgram = false;
+			}
+			release_mmio(mCur);
+		}
+	}
+	IOLockUnlock(fCursorLock);
 }
 
 void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {

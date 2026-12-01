@@ -1,6 +1,7 @@
 // Behavioral host tests for the RDNA4 display/device resource contract.
 // No kernel, VM, GPU, or source-text inspection is involved.
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <mutex>
@@ -767,6 +768,185 @@ static void full_bar_64bit_checks() {
              validate_snapshot_layout(sWrap), kRangeOverflow);
 }
 
+static void fast_lease_checks() {
+    GateState g = ready_gate();
+    Snapshot s = snapshot();
+
+    // validate_local_acquire rejects kLeaseLocalFast on the X path; validate_local_acquire_fast accepts it.
+    expect_u("fast: X validator rejects kLeaseLocalFast",
+             validate_local_acquire(s, g, g.generation, kFramebuffer, kLeaseLocalFast, 0, 0),
+             kBadRequest);
+    expect_u("fast: fast validator accepts READY snapshot",
+             validate_local_acquire_fast(s, g, g.generation, kFramebuffer), kOk);
+
+    // S/S coexist up to kMaxFastHolders (8); 9th distinct owner gives kFastFull.
+    uint64_t tokens[kMaxFastHolders] {};
+    for (uint32_t i = 0; i < kMaxFastHolders; ++i) {
+        const uint64_t owner = 0x5000ull + i;
+        expect_u("fast: acquire distinct S holder",
+                 gate_acquire_fast(g, g.generation, kFramebuffer, owner, false, tokens[i]), kOk);
+        expect((tokens[i] & kFastTokenBit) != 0, "fast: token carries kFastTokenBit");
+        expect(gate_held_any(g, g.generation, owner, kFramebuffer), "fast: holder recognised by gate_held_any");
+        expect(gate_covers(g, g.generation, owner, kFramebuffer, kLeaseLocalFast), "fast: S covers fast kind");
+        expect(!gate_covers(g, g.generation, owner, kFramebuffer, kLeaseLocalDisplay),
+               "fast: S does not cover exclusive kind");
+    }
+    expect_u("fast: fastCount reaches kMaxFastHolders", g.fastCount, kMaxFastHolders);
+    uint64_t overflowTok = 0;
+    expect_u("fast: 9th distinct owner refused with kFastFull",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x5999ull, true, overflowTok), kFastFull);
+
+    // Same-owner S nesting succeeds even when all 8 slots are occupied.
+    uint64_t nestedTok = 0;
+    expect_u("fast: same-owner S nests when table full",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x5000ull, false, nestedTok), kOk);
+    expect_u("fast: nested S returns same token", nestedTok, tokens[0]);
+    expect_u("fast: wrong owner release refused",
+             gate_release_fast(g, tokens[0], 0x5001ull), kOwnershipConflict);
+    expect_u("fast: wrong token release refused",
+             gate_release_fast(g, tokens[0] ^ 0x10ull, 0x5000ull), kLeaseMissing);
+
+    // S blocks X for another owner, and same-owner S->X gives kUpgradeRefused.
+    uint64_t xTok = 0;
+    expect_u("fast: same-owner S->X refused with kUpgradeRefused",
+             gate_acquire(g, g.generation, kFramebuffer, kLeaseLocalDisplay, 0x5000ull, xTok),
+             kUpgradeRefused);
+    expect_u("fast: other-owner X blocked while S held",
+             gate_acquire(g, g.generation, kFramebuffer, kLeaseLocalDisplay, 0x7777ull, xTok),
+             kOwnershipConflict);
+
+    // Release nested S once (still held), then release all 8 S holders.
+    expect_u("fast: nested S release keeps slot", gate_release_fast(g, tokens[0], 0x5000ull), kOk);
+    expect_u("fast: fastCount still full after inner release", g.fastCount, kMaxFastHolders);
+    for (uint32_t i = 0; i < kMaxFastHolders; ++i) {
+        expect_u("fast: outer S release succeeds",
+                 gate_release_fast(g, tokens[i], 0x5000ull + i), kOk);
+    }
+    expect_u("fast: fastCount drained to 0", g.fastCount, 0u);
+
+    // Writer preference: xWaiters > 0 refuses non-priority S with kExclusivePending,
+    // while ackPriority S bypasses xWaiters.
+    g.xWaiters = 1u;
+    uint64_t nonPrioTok = 0;
+    expect_u("fast: non-priority S refused while xWaiters > 0",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x6001ull, false, nonPrioTok),
+             kExclusivePending);
+    uint64_t ackTok = 0;
+    expect_u("fast: ackPriority S bypasses xWaiters",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x6002ull, true, ackTok), kOk);
+    expect_u("fast: release ackPriority S", gate_release_fast(g, ackTok, 0x6002ull), kOk);
+    g.xWaiters = 0u;
+
+    // X blocks S for another owner; same-owner X covers S via gate_covers.
+    expect_u("fast: acquire X",
+             gate_acquire(g, g.generation, kFramebuffer, kLeaseLocalDisplay, 0x8001ull, xTok), kOk);
+    expect(gate_covers(g, g.generation, 0x8001ull, kFramebuffer, kLeaseLocalFast),
+           "fast: same-owner X covers S via gate_covers");
+    expect(gate_covers(g, g.generation, 0x8001ull, kFramebuffer, kLeaseLocalDisplay),
+           "fast: same-owner X covers matching X");
+    expect(gate_covers(g, g.generation, 0x8001ull, kFramebuffer, kLeaseDisplayControl),
+           "fast: same-owner X covers all lease kinds");
+    uint64_t blockedSTok = 0;
+    expect_u("fast: other-owner S blocked while X held",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x8002ull, true, blockedSTok),
+             kOwnershipConflict);
+    expect_u("fast: release X",
+             gate_release(g, xTok, kFramebuffer, g.generation, 0x8001ull), kOk);
+
+    // STOPPING refuses new S; gate_drained and gate_finish_stop refuse while fastCount > 0.
+    uint64_t stopSTok = 0;
+    expect_u("fast: acquire S before stop",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x9001ull, false, stopSTok), kOk);
+    expect_u("fast: begin stop with active S", gate_begin_stop(g), kOk);
+    expect(!gate_drained(g), "fast: gate_drained false while fastCount > 0");
+    expect_u("fast: gate_finish_stop refused while fastCount > 0",
+             gate_finish_stop(g), kOwnershipConflict);
+    uint64_t lateSTok = 0;
+    expect_u("fast: STOPPING refuses new S",
+             gate_acquire_fast(g, g.generation, kFramebuffer, 0x9002ull, true, lateSTok), kStopping);
+    expect_u("fast: in-flight S can still release during STOPPING",
+             gate_release_fast(g, stopSTok, 0x9001ull), kOk);
+    expect(gate_drained(g), "fast: gate_drained true once S released");
+    expect_u("fast: gate_finish_stop succeeds once S released", gate_finish_stop(g), kOk);
+
+    // Threaded stress: 4 S threads at 300 Hz cadence + 1 X thread on 25 x 2 ms retry.
+    GateState sg = ready_gate();
+    std::mutex mu;
+    std::atomic<bool> done { false };
+    std::atomic<uint32_t> ackRefusedForWaiter { 0u };
+    std::atomic<uint32_t> xAcquireFail { 0u };
+    std::atomic<uint32_t> xAcquired { 0u };
+    std::atomic<uint32_t> sAcquired { 0u };
+
+    std::vector<std::thread> workers;
+    for (uint32_t tid = 0; tid < 4u; ++tid) {
+        workers.emplace_back([&, tid]() {
+            const uint64_t owner = 0xA000ull + tid;
+            const bool ackPrio = (tid < 2u);
+            while (!done.load(std::memory_order_relaxed)) {
+                uint64_t tok = 0;
+                uint32_t rc = kOk;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    rc = gate_acquire_fast(sg, sg.generation, kFramebuffer, owner, ackPrio, tok);
+                }
+                if (rc == kOk) {
+                    sAcquired.fetch_add(1u, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                    std::lock_guard<std::mutex> lk(mu);
+                    const uint32_t rel = gate_release_fast(sg, tok, owner);
+                    if (rel != kOk) xAcquireFail.fetch_add(1u, std::memory_order_relaxed);
+                } else if (ackPrio && rc == kExclusivePending) {
+                    ackRefusedForWaiter.fetch_add(1u, std::memory_order_relaxed);
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(3100));
+            }
+        });
+    }
+
+    for (uint32_t round = 0; round < 12u; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        uint64_t tok = 0;
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            sg.xWaiters++;
+        }
+        for (uint32_t attempt = 0; attempt < 25u; ++attempt) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (gate_acquire(sg, sg.generation, kFramebuffer, kLeaseLocalDisplay, 0xB000ull, tok) == kOk) {
+                    got = true;
+                }
+            }
+            if (got) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (sg.xWaiters > 0u) sg.xWaiters--;
+        }
+        if (got) {
+            xAcquired.fetch_add(1u, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(400));
+            std::lock_guard<std::mutex> lk(mu);
+            if (gate_release(sg, tok, kFramebuffer, sg.generation, 0xB000ull) != kOk) {
+                xAcquireFail.fetch_add(1u, std::memory_order_relaxed);
+            }
+        } else {
+            xAcquireFail.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto &w : workers) w.join();
+
+    expect_u("fast stress: every X acquired within 25 x 2 ms retry budget", xAcquireFail.load(), 0u);
+    expect_u("fast stress: all 12 X rounds completed", xAcquired.load(), 12u);
+    expect(sAcquired.load() > 0u, "fast stress: S holders made progress");
+    expect_u("fast stress: ACK-priority S never refused for xWaiters", ackRefusedForWaiter.load(), 0u);
+    expect(gate_drained(sg), "fast stress: gate fully drained at end");
+}
+
 int main() {
     arithmetic_checks();
     layout_checks();
@@ -774,6 +954,7 @@ int main() {
     snapshot_overflow_checks();
     surface_checks();
     gate_lifecycle_checks();
+    fast_lease_checks();
     transaction_revalidation_checks();
     survey_stop_checks();
     lease_drain_checks();

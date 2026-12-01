@@ -97,10 +97,13 @@ public:
 	bool     consoleGeometry(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes) const;
 	bool     consoleWrite(uint64_t consoleOff, const void *src, size_t len);
 	bool     bar0WriteCombined() const { return bar0Map && (bar0Map->getMapOptions() & kIOMapWriteCombineCache) != 0; }   // 0.0.615 (W1): the option the BAR0 map was made with (the same test mapVramAperture logs)
-	bool     displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID, uint64_t *token);
+	bool     displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID, uint64_t *token,
+	                          bool ackPriority = false);
 	void     displayGateEnd(uint64_t token);
 	bool     displayGateHeld() const;
 	bool     displayGateHeldFor(uint64_t expectedFbEntryID) const;
+	bool     displayGateHeldCovers(uint32_t kind, uint64_t expectedFbEntryID) const;
+	void     displayGateExclusiveWait(bool enter);
 	bool     displayPeerActive() const;        // READY snapshot and gate at one generation
 	bool     displayWakePciReady() const;
 	bool     validatedVfctRom(const uint8_t **bytes, uint32_t *size) const;
@@ -227,6 +230,18 @@ private:
 	rdna4peer::PrimaryView displayPrimary {};
 	IOService         *displayPrimaryService { nullptr };
 	uint32_t           displayPeerRefusals { 0 };
+	uint64_t           displayPeerRefusedX[6] {};
+	uint64_t           displayPeerRefusedS { 0 };
+	uint64_t           displayPeerRefusedUpgrade { 0 };
+	uint64_t           displayPeerSDeferredByWriter { 0 };
+	uint64_t           displayPeerHealCount { 0 };
+	uint32_t           displayPeerLastRefusalReason { rdna4peer::kOk };
+	uint64_t           displayPeerWindowRefusals { 0 };
+	uint64_t           displayPeerWindowX { 0 };
+	uint64_t           displayPeerWindowS { 0 };
+	uint64_t           displayPeerWindowUpgrade { 0 };
+	uint64_t           displayPeerWindowHeal { 0 };
+	uint64_t           displayPeerWindowStartNs { 0 };
 	uint8_t           *onDieDisc  { nullptr };
 	uint8_t           *vfctRom    { nullptr };
 	uint32_t           vfctRomSize { 0 };

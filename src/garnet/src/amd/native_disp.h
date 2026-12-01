@@ -9,30 +9,44 @@
 
 // One display transaction lease.  Construct it at a complete public display
 // operation boundary (mode, flip, blank, AUX, DMUB, scanout), never around a
-// single register write.  Same-thread nesting is legal and counted; another
-// thread or another framebuffer is refused.
+// single register write.  Exclusive leases (kinds 1..5) cover nested exclusive
+// and fast operations on the same thread; shared fast leases (kind 6) cover
+// only fast operations and never upgrade to exclusive.
 namespace rdna4displaytxn {
 bool begin(uint32_t kind, uint64_t expectedFbEntryID, uint64_t *token);
+bool begin_fast(bool ackPriority, uint64_t *token, uint64_t expectedFbEntryID = 0);
 void end(uint64_t token);
-bool held(void);                              // any lease held by this thread
-bool held_for(uint64_t expectedFbEntryID);    // held, and the lease belongs to that FB (0 = any)
+bool held(void);                              // exclusive or shared lease held by this thread
+bool held_for(uint64_t expectedFbEntryID);    // held (X or S) for that FB (0 = any)
+bool covers(uint32_t kind, uint64_t expectedFbEntryID); // X covers all; S covers kLeaseLocalFast
+void exclusive_wait(bool enter);
 }
 
 struct rdna4_display_txn {
 	uint64_t token { 0 };
 	bool     ok { false };
 	rdna4_display_txn(uint32_t kind, uint64_t expectedFbEntryID = 0) {
-		// A same-thread caller already inside a complete display transaction
-		// does not acquire a second, differently-kinded lease. The existing
-		// owner covers the nested write only when the caller names the same
-		// framebuffer (or names none); another FB must not ride the lease.
-		if (rdna4displaytxn::held_for(expectedFbEntryID)) ok = true;
+		if (rdna4displaytxn::covers(kind, expectedFbEntryID)) ok = true;
 		else ok = rdna4displaytxn::begin(kind, expectedFbEntryID, &token);
 	}
 	void release() { if (token) { rdna4displaytxn::end(token); token = 0; } }
 	~rdna4_display_txn() { release(); }
 	rdna4_display_txn(const rdna4_display_txn &) = delete;
 	rdna4_display_txn &operator=(const rdna4_display_txn &) = delete;
+};
+
+struct rdna4_display_fast_txn {
+	static constexpr uint32_t kFastKind = 6u;
+	uint64_t token { 0 };
+	bool     ok { false };
+	explicit rdna4_display_fast_txn(bool ackPriority = false, uint64_t expectedFbEntryID = 0) {
+		if (rdna4displaytxn::covers(kFastKind, expectedFbEntryID)) ok = true;
+		else ok = rdna4displaytxn::begin_fast(ackPriority, &token, expectedFbEntryID);
+	}
+	void release() { if (token) { rdna4displaytxn::end(token); token = 0; } }
+	~rdna4_display_fast_txn() { release(); }
+	rdna4_display_fast_txn(const rdna4_display_fast_txn &) = delete;
+	rdna4_display_fast_txn &operator=(const rdna4_display_fast_txn &) = delete;
 };
 
 bool     rdna4disp_latched_on(void);                 // boot-arg garnet-metal-disp == 1, read and latched ONCE at the first call (first writer wins, never re-read)

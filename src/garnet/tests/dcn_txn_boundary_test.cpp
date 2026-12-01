@@ -43,17 +43,22 @@ static constexpr uint32_t kLeaseLocalDisplay = 5;
 
 static bool gParentHeld;
 static bool gLeaseHeld;
+static bool gFastHeld;
 static bool gTxnAllowed = true;
 static uint32_t gTxnBegins;
 static uint32_t gTxnEnds;
+static uint32_t gFastBegins;
+static uint32_t gFastEnds;
+static bool gRestoreSawFastReleased;
 
 namespace rdna4displaytxn {
-static bool held() { return gParentHeld || gLeaseHeld; }
+static bool held() { return gParentHeld || gLeaseHeld || gFastHeld; }
 }  // namespace rdna4displaytxn
 
 struct rdna4_display_txn {
 	bool ok { false };
 	explicit rdna4_display_txn(uint32_t) {
+		expect(!gFastHeld, "exclusive display txn must never be acquired while fast txn is still held");
 		gTxnBegins++;
 		ok = gTxnAllowed;
 		if (ok) gLeaseHeld = true;
@@ -68,6 +73,25 @@ struct rdna4_display_txn {
 	~rdna4_display_txn() { release(); }
 	rdna4_display_txn(const rdna4_display_txn &) = delete;
 	rdna4_display_txn &operator=(const rdna4_display_txn &) = delete;
+};
+
+struct rdna4_display_fast_txn {
+	bool ok { false };
+	explicit rdna4_display_fast_txn(bool = false) {
+		gFastBegins++;
+		ok = gTxnAllowed;
+		if (ok) gFastHeld = true;
+	}
+	void release() {
+		if (ok) {
+			gFastEnds++;
+			gFastHeld = false;
+			ok = false;
+		}
+	}
+	~rdna4_display_fast_txn() { release(); }
+	rdna4_display_fast_txn(const rdna4_display_fast_txn &) = delete;
+	rdna4_display_fast_txn &operator=(const rdna4_display_fast_txn &) = delete;
 };
 
 namespace rdna4scan {
@@ -222,6 +246,7 @@ static void garnet_primary_fb_disarm_fams2_for_fault() {
 static int dcn41_hubp_is_flip_pending(dcn41_state *, uint32_t, bool *, uint64_t *) { return 0; }
 static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *) {
 	gRestoreCalls++;
+	gRestoreSawFastReleased = !gFastHeld && (gLeaseHeld || gParentHeld);
 	if (gRestoreSetsFams2Fault) __atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
 	return 0u;
 }
@@ -235,8 +260,11 @@ void scanXShutdown();
 static void reset_world() {
 	gParentHeld = false;
 	gLeaseHeld = false;
+	gFastHeld = false;
 	gTxnAllowed = true;
 	gTxnBegins = gTxnEnds = 0;
+	gFastBegins = gFastEnds = 0;
+	gRestoreSawFastReleased = false;
 	gRestoreCalls = gMtShutdownCalls = gXReleaseCalls = gXBoGoneCalls = gXWatchdogSteps = 0;
 	gXWatchdogStepResult = false;
 	gMtWdAlive = gMtHoldAlive = gSleepCalls = 0;
@@ -445,7 +473,7 @@ static void scan_watchdog_checks() {
 	rdna4dcn::gScan.watchdogAlive = 1u;
 	gSleepHook = [] { gScanActive = false; };
 	rdna4dcn::scan_watchdog((void *)7u, 0);
-	expect(gTxnBegins != 0u && gScanPollCalls == 0u && gScanGeomCalls == 0u && gRestoreCalls == 0u && gLockCalls == 0u,
+	expect(gFastBegins != 0u && gTxnBegins == 0u && gScanPollCalls == 0u && gScanGeomCalls == 0u && gRestoreCalls == 0u && gLockCalls == 0u,
 	       "a transaction-refused scan watchdog performs no register read or restore");
 	expect(rdna4dcn::gScan.watchdogAlive == 0u,
 	       "a transaction-refused scan watchdog clears its alive count before return");
@@ -459,10 +487,11 @@ static void scan_watchdog_checks() {
 	rdna4dcn::gScan.watchdogAlive = 1u;
 	rdna4dcn::gRestoreSetsFams2Fault = true;
 	rdna4dcn::scan_watchdog((void *)8u, 0);
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && rdna4dcn::gScanFams2FaultDisarms == 1u,
-	       "an admitted scan watchdog round owns one transaction and disarms FAMS2 fault after txn.release()");
+	expect(gFastBegins == 1u && gFastEnds == 1u && gTxnBegins == 1u && gTxnEnds == 1u &&
+	       gRestoreSawFastReleased && rdna4dcn::gScanFams2FaultDisarms == 1u,
+	       "an admitted scan watchdog polls under fast lease, releases fast before exclusive restore, and disarms FAMS2 after X release");
 	expect(gScanPollCalls == 1u && gScanGeomCalls == 1u && gRestoreCalls == 1u,
-	       "the scan watchdog holds that transaction across poll, geometry read and restore");
+	       "the scan watchdog runs poll and geometry under fast lease and restore under exclusive lease");
 	expect(gAckRecovCalls == 1u && gAckRecovHwChecks == 0u,
 	       "first watchdog round checks ACK recovery flag under lease without assuming stall");
 	expect(rdna4dcn::gScan.watchdogAlive == 0u,

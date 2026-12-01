@@ -163,6 +163,7 @@ private:
 	void initCursorSlot(GarnetDriver *driver);
 	void teardownCursorSlot();
 	void disableCursorLocked(GarnetDriver *driver);
+	void reprogramCursorAfterModesetLocked(GarnetDriver *driver);
 	uint32_t currentPixelClockKhz() const;
 
 	IOPCIDevice *fPci { nullptr };

@@ -19,6 +19,8 @@ methods = (
     "teardownUclkWatchdog",
     "onSystemWake",
     "drainSystemTransitions",
+    "onDriverReady",
+    "setDisplayMode",
 )
 helpers = re.search(r"^struct UclkDisplayLease \{.*?^constexpr uint8_t kUclkRecoveryLimit = .*?;", source,
                     re.MULTILINE | re.DOTALL)

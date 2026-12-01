@@ -3,6 +3,7 @@
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
+#include "dcn/primary_fb_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/rdna4_sleep_pure.h"
 #include <atomic>
@@ -13,11 +14,15 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 using IOSelect = uint32_t;
 using UInt32 = uint32_t;
 using IOReturn = int;
+using IODisplayModeID = int32_t;
+using IOIndex = int32_t;
 using vm_size_t = size_t;
 using kern_return_t = IOReturn;
 struct IOService {};
@@ -27,19 +32,38 @@ constexpr IOReturn kIOReturnUnsupported = 1;
 constexpr IOReturn kIOReturnBadArgument = 2;
 constexpr IOReturn kIOReturnNoMemory = 3;
 constexpr IOReturn kIOReturnNotReady = 4;
+constexpr IOReturn kIOReturnError = 5;
+constexpr IOReturn kIOReturnBusy = 6;
 constexpr UInt32 kEnabledInterruptState = 1;
+
+static bool gDisplayLeaseHeld = false;
+static unsigned gLockOrderViolations = 0u;
+static bool gRecordTrace = false;
+static std::vector<std::string> gTrace;
+static bool gMockScanActive = false;
+static bool gMockTxnAllowed = true;
+static unsigned gModeChangeCalls = 0u;
+
+static void trace_push(const char *ev) {
+	if (gRecordTrace) gTrace.emplace_back(ev);
+}
 
 struct OSObject {
 	std::atomic<int> retainCount{1};
 	void retain() { ++retainCount; }
 	void release() { --retainCount; }
 };
+struct OSData : OSObject {
+	static OSData *withBytes(const void *, unsigned) { return nullptr; }
+};
 struct IOLock {
 	std::mutex mutex;
 	bool held = false;
+	bool forbidUnderLease = false;
 	void (*beforeLock)() = nullptr;
 };
 void IOLockLock(IOLock *lock) {
+	if (lock->forbidUnderLease && gDisplayLeaseHeld) ++gLockOrderViolations;
 	if (lock->beforeLock) lock->beforeLock();
 	lock->mutex.lock();
 	lock->held = true;
@@ -111,12 +135,33 @@ using IOFBInterruptProc = void (*)(OSObject *, void *);
 namespace rdna4dcn {
 static bool gMockDalDmubFaulted = false;
 static bool dcn_dal_dmub_faulted() { return gMockDalDmubFaulted; }
+static bool scanActive() { return gMockScanActive; }
+static void scanEscape(const char *) {
+	trace_push(gDisplayLeaseHeld ? "scanEscape" : "scanEscape_NO_LEASE");
 }
-namespace rdna4peer {
-constexpr unsigned kLeaseLocalDisplay = 5;
-struct PrimaryView { uint64_t generation, fbEntryID; };
-struct Snapshot { uint64_t generation; };
 }
+static void rdna4disp_on_mode_change() {
+	++gModeChangeCalls;
+	trace_push("dispModeChange");
+}
+struct GarnetExclusiveDisplayTxn {
+	bool ok { false };
+	explicit GarnetExclusiveDisplayTxn(uint32_t) {
+		ok = gMockTxnAllowed;
+		if (ok) {
+			gDisplayLeaseHeld = true;
+			trace_push("txnBeginX");
+		}
+	}
+	~GarnetExclusiveDisplayTxn() {
+		if (ok) {
+			trace_push("txnEndX");
+			gDisplayLeaseHeld = false;
+		}
+	}
+	GarnetExclusiveDisplayTxn(const GarnetExclusiveDisplayTxn &) = delete;
+	GarnetExclusiveDisplayTxn &operator=(const GarnetExclusiveDisplayTxn &) = delete;
+};
 namespace amdgpu {
 struct DeviceContext {
 	bool smuOnline = true, pinned = true, failPin = false;
@@ -193,16 +238,20 @@ struct GarnetDriver : OSObject {
 	bool displayGateBegin(unsigned, uint64_t, uint64_t *token) {
 		if (contended) return false;
 		lease = true;
+		gDisplayLeaseHeld = true;
 		*token = 1;
 		return true;
 	}
-	void displayGateEnd(uint64_t) { lease = false; }
+	void displayGateEnd(uint64_t) { lease = false; gDisplayLeaseHeld = false; }
 	bool queryPrimaryFramebuffer(void *, rdna4peer::PrimaryView *view) {
-		*view = {generation, 22};
+		*view = rdna4peer::PrimaryView {};
+		view->generation = generation;
+		view->fbEntryID = 22;
 		return lease;
 	}
 	bool snapshotDisplayState(rdna4peer::Snapshot *snapshot) {
-		*snapshot = {generation};
+		*snapshot = rdna4peer::Snapshot {};
+		snapshot->generation = generation;
 		return true;
 	}
 };
@@ -234,6 +283,7 @@ static uint32_t cursor_rd_seg2(void *cookie, uint32_t off) {
 	optc.lastOffset = off;
 	if (!optc.reads && optc.beforeFirstRead) optc.beforeFirstRead();
 	++optc.reads;
+	trace_push("optcProbe");
 	return optc.value;
 }
 static bool cursor_wr_seg2(void *cookie, uint32_t off, uint32_t value) {
@@ -284,11 +334,22 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	rdna4hpd::StateMachine fHpdState {};
 	IOTimerEventSource *fHpdTimer = nullptr;
 	uint64_t hpdNowMs() const { return fakeNowNs / 1000000ULL; }
-	void syncHardwareHpd(bool, GarnetDriver *) {}
+	void syncHardwareHpd(bool want, GarnetDriver *) { trace_push(want ? "hpdArm" : "hpdDisarm"); }
 	void applyHpdTimerAction(const rdna4hpd::Action &, IOTimerEventSource *) {}
 	void scheduleHpdWatchdogIfNeeded() {}
-	IOLock *fCursorLock = nullptr;
+	IOLock cursorLock;
+	IOLock *fCursorLock = &cursorLock;
 	bool fCursorHwAvailable = false, fCursorNeedsProgram = false;
+	rdna4fbprimary::ModeTable fModeTable {};
+	uint8_t fEdid[rdna4edidmodes::BlockSize] {};
+	size_t fEdidLen = rdna4edidmodes::BlockSize;
+	uint32_t fMaxDispClkKhz = 1900000u, fMaxDppClkKhz = 1800000u;
+	uint64_t fConsoleLen = 64ULL << 20;
+	IODisplayModeID fCurrentMode = 1;
+	IOIndex fCurrentDepth = 0;
+	bool fPeerRegistered = false;
+	bool mockApplyResult = true;
+	bool lastApplyDeferredPolicy = false;
 	unsigned wakeRetrains = 0;
 	bool fDet0Expanded = true, fUclkForcePin = false, fUclkUnpinTripped = false;
 	uint64_t fPeerGeneration = 7;
@@ -308,6 +369,8 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	bool fUclkLeasePinPending = false;
 	uint8_t fUclkRecoveryAttempts = 0;
 	AMDGarnetPrimaryFramebuffer() {
+		dpmsLock.forbidUnderLease = true;
+		cursorLock.forbidUnderLease = true;
 		uclkWorkLoop.source = &uclkTimer;
 		uclkTimer.workLoop = &uclkWorkLoop;
 		uclkTimer.forbiddenOuterLock = &dpmsLock;
@@ -315,6 +378,30 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 		uclkTimer.action = &AMDGarnetPrimaryFramebuffer::onUclkWatchdog;
 		uclkTimer.enabled = true;
 	}
+	void setProperty(const char *, OSObject *) {}
+	bool readLiveHardwareEdid(FakeOptc *, GarnetDriver *) { return false; }
+	void rebuildModeTable(uint32_t, uint32_t, uint32_t) {}
+	void queryClockCaps(FakeOptc *, GarnetDriver *) {}
+	void initCursorSlot(GarnetDriver *) {}
+	void registerPeerLocked(GarnetDriver *driver) {
+		fPeerRegistered = true;
+		trace_push("registerPeer");
+		optimizeDet0AndUclkLocked(driver);
+	}
+	bool applyHardwareModeLocked(const rdna4edidmodes::DetailedTiming &, bool, GarnetDriver *,
+	                             bool deferPostModePolicy = false) {
+		lastApplyDeferredPolicy = deferPostModePolicy;
+		trace_push(gDisplayLeaseHeld ? "applyMode" : "applyMode_NO_LEASE");
+		return mockApplyResult;
+	}
+	void reprogramCursorAfterModesetLocked(GarnetDriver *) {
+		IOLockLock(fCursorLock);
+		fCursorNeedsProgram = false;
+		trace_push("cursorReprogram");
+		IOLockUnlock(fCursorLock);
+	}
+	void onDriverReady(GarnetDriver *);
+	IOReturn setDisplayMode(IODisplayModeID, IOIndex);
 	rdna4fams2rt::RuntimeState fFams2State {};
 	rdna4pwr::Fams2ModeProof mockFams2Proof {};
 	uint32_t mockDet0Bytes = rdna4pwr::kDet0ExpandedBytes;
@@ -338,6 +425,7 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	void disarmFams2Locked(GarnetDriver *driver, const rdna4det::Hw *,
 	                       rdna4fams2rt::DisarmReason reason, bool) {
 		++fams2DisarmCalls;
+		trace_push("fams2Disarm");
 		lastDisarmReason = reason;
 		lastDisarmSmuWasFree = !amdgpu::gSmuSeqHeld;
 		lastDisarmDriverPinned = driver && driver->dev.pinned;
@@ -362,6 +450,7 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 		return true;
 	}
 	void optimizeDet0AndUclkLocked(GarnetDriver *driver) {
+		trace_push("optimizeDet0");
 		MmioAccess mmio{&optc};
 		const rdna4det::Hw hw{&mmio, cursor_rd_seg2, cursor_wr_seg2, aux_delay_us};
 		updateUclkPolicyLocked(driver, hw, 3840u, 4000u, 2160u, 2222u, 533250000u, false);
@@ -385,6 +474,7 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	void onHardwareVbl(uint32_t otg);
 	void syncHardwareVbl(bool want) {
 		++hwSyncCalls;
+		trace_push(want ? "vblArm" : "vblDisarm");
 		__atomic_store_n(&fVblHwArmed, want && hwVblAvailable && !fStopping, __ATOMIC_RELEASE);
 	}
 	void recoverHardwareVblAckIfNeeded() {
@@ -394,6 +484,7 @@ struct AMDGarnetPrimaryFramebuffer : OSObject {
 	void vblDispatchExit() { dispatchHeld = false; }
 	void vblDispatchDrain() {
 		++drainCalls;
+		trace_push("vblDrain");
 		// Re-entrant unregisterInside runs while dispatchHeld == true without deadlocking.
 	}
 	static void vblRetainTarget(OSObject *t) { if (t) t->retain(); }
@@ -1143,6 +1234,93 @@ int main() {
 	       "unregisterInterrupt disarms hardware VBL and invokes synchronous dispatch drain barrier");
 	expect(target.retainCount == 1 && !hwFb.dispatchHeld && !framebuffer.dispatchHeld,
 	       "target retain/release and dispatch lock stay balanced across normal and re-entrant paths");
+
+	// Ordering & compile-time lock-order audit on real extracted onDriverReady() and setDisplayMode().
+	{
+		auto traceIndex = [](const char *needle) -> int {
+			for (size_t i = 0; i < gTrace.size(); ++i) {
+				if (gTrace[i] == needle) return static_cast<int>(i);
+			}
+			return -1;
+		};
+		GarnetDriver ordDriver;
+		fakeDriver = &ordDriver;
+		AMDGarnetPrimaryFramebuffer ordFb;
+		ordFb.hwVblAvailable = true;
+		ordFb.fVblEnabled = true;
+		ordFb.fCursorHwAvailable = true;
+		ordFb.fPeerRegistered = false;
+		ordFb.fModeTable.consoleWidth = 1920u;
+		ordFb.fModeTable.consoleHeight = 1080u;
+		ordFb.fModeTable.consoleRowBytes = 1920u * 4u;
+		ordFb.fModeTable.activeModeId = 1u;
+		ordFb.fModeTable.list.count = 2u;
+		ordFb.fModeTable.list.modes[0].modeId = 1u;
+		ordFb.fModeTable.list.modes[0].timing =
+		    rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 60u, 60000u, 148500000ULL);
+		ordFb.fModeTable.list.modes[1].modeId = 2u;
+		ordFb.fModeTable.list.modes[1].timing =
+		    rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 240u, 240000u, 594000000ULL);
+		ordFb.fCurrentMode = 1;
+		ordFb.fCurrentDepth = 0;
+
+		gLockOrderViolations = 0u;
+		gTrace.clear();
+		gRecordTrace = true;
+		ordFb.onDriverReady(&ordDriver);
+		gRecordTrace = false;
+
+		const int idxPeer = traceIndex("registerPeer");
+		const int idxOpt  = traceIndex("optimizeDet0");
+		const int idxVbl  = traceIndex("vblArm");
+		const int idxHpd  = traceIndex("hpdArm");
+		expect(idxPeer >= 0 && idxOpt > idxPeer && idxVbl > idxOpt && idxHpd > idxVbl,
+		       "onDriverReady registers peer and optimizes DET0/UCLK strictly before arming VBL/HPD");
+		expect(gLockOrderViolations == 0u,
+		       "onDriverReady never acquires fDpmsLock or fCursorLock under a display lease");
+
+		// setDisplayMode ordering: drain -> fams2Disarm -> txnBeginX -> scanEscape -> applyMode -> txnEndX -> optimizeDet0 -> cursorReprogram -> vblArm -> optcProbe -> dispModeChange
+		ordFb.fFams2State.fams2Armed = true;
+		gMockScanActive = true;
+		gMockTxnAllowed = true;
+		ordFb.mockApplyResult = true;
+		gTrace.clear();
+		gRecordTrace = true;
+		const IOReturn rcOk = ordFb.setDisplayMode(2, 0);
+		gRecordTrace = false;
+		expect(rcOk == kIOReturnSuccess && ordFb.fCurrentMode == 2 && ordFb.lastApplyDeferredPolicy,
+		       "setDisplayMode succeeds, updates mode, and defers post-mode policy until after X release");
+		const int iDisarm = traceIndex("vblDisarm");
+		const int iDrain  = traceIndex("vblDrain");
+		const int iFams2  = traceIndex("fams2Disarm");
+		const int iBegX   = traceIndex("txnBeginX");
+		const int iEsc    = traceIndex("scanEscape");
+		const int iApply  = traceIndex("applyMode");
+		const int iEndX   = traceIndex("txnEndX");
+		const int iPol    = traceIndex("optimizeDet0");
+		const int iCur    = traceIndex("cursorReprogram");
+		const int iVblOn  = traceIndex("vblArm");
+		const int iDisp   = traceIndex("dispModeChange");
+		expect(iDisarm >= 0 && iDrain > iDisarm && iFams2 > iDrain && iBegX > iFams2 &&
+		       iEsc > iBegX && iApply > iEsc && iEndX > iApply && iPol > iEndX &&
+		       iCur > iPol && iVblOn > iCur && iDisp > iVblOn,
+		       "setDisplayMode enforces drain -> FAMS2 disarm -> X -> scanEscape -> apply -> X release -> policy -> cursor -> vblArm -> mode-change");
+		expect(gLockOrderViolations == 0u && !gDisplayLeaseHeld,
+		       "setDisplayMode obeys lock order (never acquires fDpmsLock/fCursorLock under display lease) and releases lease");
+
+		// Lease contention returns kIOReturnBusy and re-arms VBL without changing mode.
+		gMockTxnAllowed = false;
+		gTrace.clear();
+		gRecordTrace = true;
+		const IOReturn rcBusy = ordFb.setDisplayMode(1, 0);
+		gRecordTrace = false;
+		expect(rcBusy == kIOReturnBusy && ordFb.fCurrentMode == 2 && traceIndex("vblArm") >= 0 &&
+		       traceIndex("applyMode") < 0,
+		       "setDisplayMode returns kIOReturnBusy on lease contention and re-arms VBL");
+		gMockTxnAllowed = true;
+		gMockScanActive = false;
+		fakeDriver = nullptr;
+	}
 
 	std::printf("primary_vbl_test: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;

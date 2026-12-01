@@ -496,11 +496,10 @@ int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmds, uint32_t count,
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) return DCN41_E_STATE;
 
-	// Lock order: rdna4_display_txn before gDalDmub.lock (matching handoffDalDmub).
-	// rdna4_display_txn(kLeaseLocalDisplay) checks rdna4displaytxn::held_for(0) first,
-	// so callers that already hold a same-thread display lease (kLeaseLocalDisplay or
-	// kLeasePrimaryFb) ride their existing lease without re-acquiring.
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	// Lock order: display lease before gDalDmub.lock. Ride any already-held
+	// exclusive or fast lease on this thread; acquire exclusive when unleased.
+	rdna4_display_txn txn(rdna4displaytxn::held() ? rdna4peer::kLeaseLocalFast :
+	                                                rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return DCN41_E_STATE;
 
 	IOLockLock(lock);

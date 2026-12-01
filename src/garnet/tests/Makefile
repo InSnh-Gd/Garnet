@@ -165,7 +165,7 @@ $(BUILD)/gfx_golden_test: gfx_golden_test.cpp $(SRC)/amd/gfx_v12_0.cpp $(SRC)/am
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) gfx_golden_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/native_display_peer_test: native_display_peer_test.cpp $(SRC)/dcn/display_state_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) native_display_peer_test.cpp -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread native_display_peer_test.cpp -o $@
 
 $(BUILD)/mm_index_lock_test: mm_index_lock_test.cpp $(SRC)/amd/amdgpu_regs.h ../hosttest/shim/IOKit/IOLocks.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread mm_index_lock_test.cpp -o $@
@@ -182,7 +182,7 @@ $(BUILD)/edid_modes_test: edid_modes_test.cpp $(SRC)/dcn/edid_modes_pure.h | $(B
 $(BUILD)/dp_edid_aux_test: dp_edid_aux_test.cpp $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dp_edid_aux_test.cpp -o $@
 
-$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_modeset_test.cpp -o $@
 
 $(BUILD)/dcn41_cursor_test: dcn41_cursor_test.cpp $(SRC)/dcn/dcn41_cursor_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_regs.h | $(BUILD)
@@ -238,7 +238,7 @@ $(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC
 $(BUILD)/primary_vbl_actual.inc: test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp | $(BUILD)
 	python3 test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp $@
 
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp $(BUILD)/primary_vbl_actual.inc $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h | $(BUILD)
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp $(BUILD)/primary_vbl_actual.inc $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread -I$(BUILD) primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc
