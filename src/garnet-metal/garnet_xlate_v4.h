@@ -84,6 +84,9 @@
 #define RDNA4X_V4_FEAT_STORAGE_16BIT            (UINT64_C(1) << 28)
 #define RDNA4X_V4_FEAT_STORAGE_8BIT             (UINT64_C(1) << 29)
 #define RDNA4X_V4_FEAT_INT64_ATOMICS            (UINT64_C(1) << 30)
+#define RDNA4X_V4_FEAT_COOPERATIVE_MATRIX       (UINT64_C(1) << 31)
+#define RDNA4X_V4_FEAT_SHADER_BFLOAT16          (UINT64_C(1) << 32)
+#define RDNA4X_V4_FEAT_SHADER_FLOAT8            (UINT64_C(1) << 33)
 
 #define RDNA4X_V4_OPT_OPENCL_MODE       (1u << 0)
 #define RDNA4X_V4_OPT_STANDALONE_STAGE  (1u << 1)
@@ -146,6 +149,7 @@ typedef struct {
     int (*specialize_spirv)(const uint8_t *, size_t, const uint32_t *, const uint32_t *, size_t, uint8_t **, size_t *, char *, size_t);
     int (*texture_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
     int (*sampler_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t, uint32_t *);
+    int (*translate_matmul2d)(const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
 } rdna4x_v4_xlib;
 
 /* Strictly opt-in: active only outside WindowServer when GARNET_XLATE_V4 == "1". */
@@ -181,6 +185,7 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
     *(void **)&x->specialize_spirv = dlsym(h, "garnetx_v4_specialize_spirv");
     *(void **)&x->texture_word = dlsym(h, "garnetx_v4_texture_word");
     *(void **)&x->sampler_word = dlsym(h, "garnetx_v4_sampler_word");
+    *(void **)&x->translate_matmul2d = dlsym(h, "garnetx_v4_translate_matmul2d");
     if (!x->abi_version || !x->freep || !x->profile_fingerprint || !x->inspect_air ||
         !x->translate_stage || !x->translate_render || !x->specialize_spirv ||
         !x->texture_word || !x->sampler_word) {
@@ -458,13 +463,83 @@ static inline int rdna4x_v4_translate_stage_to_cache(
     return rc;
 }
 
+/* Optional pure-matmul2d WMMA pre-pass; refusal returns non-zero without poisoning cache with .fail. */
+static inline int rdna4x_v4_translate_matmul2d_to_cache(
+    const rdna4x_v4_xlib *xlib,
+    const char *dir,
+    rdna4x_memcache_t *mc,
+    const char *sha,
+    const uint8_t *air, size_t airLen,
+    const char *entryName,
+    const rdna4x_v4_device_profile_t *profile,
+    char *err, size_t errn)
+{
+    if (err && errn) err[0] = 0;
+    const uint64_t req = RDNA4X_V4_FEAT_COOPERATIVE_MATRIX |
+                         RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
+                         RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    if (!xlib || !xlib->translate_matmul2d || !xlib->freep || !profile ||
+        (profile->feature_flags & req) != req) {
+        if (err && errn) snprintf(err, errn, "WMMA matmul2d fast path unavailable");
+        return 1;
+    }
+    if (!air || airLen < 4u || airLen > RDNA4X_V4_MAX_AIR || !rdna4x_sha_ok(sha) || !dir || !dir[0]) {
+        if (err && errn) snprintf(err, errn, "WMMA matmul2d input outside caps or bad sha/dir");
+        return 1;
+    }
+    const int memOnly = rdna4x_is_mem_dir(dir);
+    if (memOnly && !mc) {
+        if (err && errn) snprintf(err, errn, "WMMA matmul2d memory cache unavailable");
+        return 1;
+    }
+
+    uint8_t *spv = NULL, *meta = NULL;
+    size_t spvLen = 0, metaLen = 0;
+    char why[512]; why[0] = 0;
+    const size_t nameLen = (entryName && entryName[0]) ? strlen(entryName) : 0u;
+    const int tr = xlib->translate_matmul2d(
+        air, airLen,
+        nameLen ? (const uint8_t *)entryName : NULL, nameLen,
+        profile,
+        &spv, &spvLen, &meta, &metaLen,
+        why, sizeof why);
+    if (tr != 0 || !spv || !meta || spvLen < 20u || (spvLen & 3u) != 0u ||
+        spvLen > RDNA4X_V4_MAX_SPV || metaLen < 2u || metaLen > RDNA4X_V4_MAX_META) {
+        if (spv) xlib->freep(spv, spvLen);
+        if (meta) xlib->freep(meta, metaLen);
+        if (err && errn) snprintf(err, errn, "%s", why[0] ? why : "garnetx_v4_translate_matmul2d refused");
+        return tr ? tr : 1;
+    }
+
+    int rc = 0;
+    if (memOnly) {
+        if (rdna4x_memcache_put(mc, sha, spv, spvLen, meta, metaLen) != 0) {
+            if (err && errn) snprintf(err, errn, "WMMA matmul2d output exceeds memory cache cap");
+            rc = -1;
+        }
+    } else {
+        char metaPath[RDNA4X_PATH_MAX], spvPath[RDNA4X_PATH_MAX];
+        if (snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) >= (int)sizeof metaPath ||
+            snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) >= (int)sizeof spvPath ||
+            rdna4x_v4_write_atomic(metaPath, meta, metaLen) != 0 ||
+            rdna4x_v4_write_atomic(spvPath, spv, spvLen) != 0) {
+            if (err && errn) snprintf(err, errn, "failed to write WMMA matmul2d cache files into %s", dir);
+            rc = -1;
+        }
+    }
+    xlib->freep(spv, spvLen);
+    xlib->freep(meta, metaLen);
+    return rc;
+}
+
 /* Render-pair cache key: SHA-256 over domain + vertex/fragment SHAs + attachment formats + samples. */
-static inline void rdna4x_v4_render_cache_sha(
+static inline int rdna4x_v4_render_cache_sha(
     char outSha[65],
     const char *vsha, const char *fsha,
     const uint32_t colorFormats[8], uint32_t colorCount,
     uint32_t depthFormat, uint32_t stencilFormat, uint32_t rasterSamples)
 {
+    if (!outSha || colorCount > 8u) return -1;
     static const char hex[] = "0123456789abcdef";
     rdna4dl_sha256_ctx ctx;
     rdna4dl_sha256_init(&ctx);
@@ -488,6 +563,7 @@ static inline void rdna4x_v4_render_cache_sha(
         outSha[2u * i + 1u] = hex[digest[i] & 0x0Fu];
     }
     outSha[64] = 0;
+    return 0;
 }
 
 #endif /* GARNET_XLATE_V4_H */

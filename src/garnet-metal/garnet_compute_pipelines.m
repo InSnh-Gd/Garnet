@@ -12,6 +12,7 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_luma_workgroup.h"
 #include "garnet_indirect_compute.h"
+#include "garnet_tensor_matrix_pure.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputePipelineState (11e R2): SPIR-V + meta sidecar from spvcache; ThreadsDynamic modules take the local size as spec ids 0..2.
@@ -64,7 +65,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 #include "garnet_rt_triangle_pipeline.h"
 #include "garnet_rt_triangle_spv.h"
 
-@implementation RDNA4ComputePipelineState
+@implementation RDNA4ComputePipelineState {
+    BOOL _wmmaFastPath;
+}
 - (instancetype)initPlaceholderWithDevice:(id)dev function:(id)fn {
     self = [super init]; if (!self) return nil;
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array]; _noop = YES;
@@ -306,19 +309,26 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!spv) return nil;
     id matrix = meta[@"tensor_matrix"];
     if (matrix) {
-        enum rdna4dc_matrix_type input = 0, output = RDNA4DC_MATRIX_F32;
-        if ([matrix isEqual:@"f16"]) input = RDNA4DC_MATRIX_F16;
-        else if ([matrix isEqual:@"bf16"]) input = RDNA4DC_MATRIX_BF16;
-        else if ([matrix isEqual:@"i8"]) { input = RDNA4DC_MATRIX_I8; output = RDNA4DC_MATRIX_I32; }
-        else if ([matrix isEqual:@"u8"]) { input = RDNA4DC_MATRIX_U8; output = RDNA4DC_MATRIX_U32; }
-        const BOOL storage = output == RDNA4DC_MATRIX_F32 ? RDNA4R.storageBuffer16BitAccess : RDNA4R.storageBuffer8BitAccess;
-        if (!RDNA4R.tensorMatrixWave32 || !storage ||
-            !rdna4dc_tensor_matrix_supported(rdna4_device_caps().metal3.matrix, input, output) ||
-            ![meta[@"kernel_dispatch"] isEqual:@"Workgroups"] || ![meta[@"local_size"] isEqual:@[@32, @1, @1]]) {
+        rdna4_tm_type tm;
+        const char *tag = [matrix isKindOfClass:[NSString class]] ? [(NSString *)matrix UTF8String] : NULL;
+        NSArray *ls = [meta[@"local_size"] isKindOfClass:[NSArray class]] ? meta[@"local_size"] : nil;
+        const uint32_t lx = ls.count == 3 ? (uint32_t)[ls[0] unsignedIntValue] : 0u;
+        const uint32_t ly = ls.count == 3 ? (uint32_t)[ls[1] unsignedIntValue] : 0u;
+        const uint32_t lz = ls.count == 3 ? (uint32_t)[ls[2] unsignedIntValue] : 0u;
+        const rdna4dc_matrix_caps *mcaps = rdna4_device_caps().metal3.matrix;
+        if (!rdna4_tm_parse(tag, &tm) ||
+            !rdna4_tm_caps_ok(&tm, mcaps, RDNA4R.tensorMatrixWave32 ? 1 : 0,
+                              RDNA4R.storageBuffer16BitAccess ? 1 : 0,
+                              RDNA4R.storageBuffer8BitAccess ? 1 : 0,
+                              (mcaps && (mcaps->types & RDNA4DC_MATRIX_BF16)) ? 1 : 0,
+                              (mcaps && (mcaps->types & RDNA4DC_MATRIX_FP8)) ? 1 : 0) ||
+            ![meta[@"kernel_dispatch"] isEqual:@"Workgroups"] ||
+            !rdna4_tm_local_ok(lx, ly, lz, RDNA4R.lim.maxComputeWorkGroupInvocations)) {
             if (err) *err = rdna4_err(62, @"Metal tensor matrix configuration is unavailable on this device");
             return nil;
         }
         _tensorMatrix = YES;
+        _wmmaFastPath = [meta[@"wmma"] isKindOfClass:[NSDictionary class]];
     }
     _vftOwnerToken = rdna4_vft_next_owner_token();
     NSDictionary *vftMeta = (meta && meta[@"visible_function_tables"]) ? meta : preMeta;
@@ -1071,6 +1081,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (const rdna4_argument_scan_reflection_plan *)scanPlan { return &_scan; }
 - (BOOL)rdna4HasAddressRegistry { return _hasAddressRegistry; }
 - (BOOL)rdna4IsV4 { return _isV4; }
+- (NSString *)rdna4MatmulPath { return _wmmaFastPath ? @"wmma" : (_tensorMatrix ? @"v010" : @"canon"); }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
 - (const uint32_t *)nominalLocal { return _local; } - (int)mode { return _mode; } - (uint32_t)pcOffset { return _pcOff; } - (uint32_t)pcSize { return _pcSize; }

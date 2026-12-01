@@ -10,6 +10,7 @@
 #include "garnet_hotswap.h"
 #include "garnet_buffer_ranges.h"
 #include "garnet_shaders_internal.h"
+#include "garnet_tensor_matrix_pure.h"
 
 // ---- spvcache sidecars (<sha>.meta.json, add-air.py) ----
 // Hot-swap H2: the lookup directories, in order: the bundle's Resources/spvcache (read-only in practice), then (bundle 14, applications that translate in process) the user cache directory K,
@@ -782,10 +783,11 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             }
 #if __has_include(<Metal/MTL4Compiler.h>)
             if (@available(macOS 26.0, *)) {
-                if ([meta[@"tensor_matrix"] isEqual:@"f16"]) binding->tensorMatrixType = writable ? MTLDataTypeFloat : MTLDataTypeHalf;
-                else if ([meta[@"tensor_matrix"] isEqual:@"bf16"]) binding->tensorMatrixType = writable ? MTLDataTypeFloat : MTLDataTypeBFloat;
-                else if ([meta[@"tensor_matrix"] isEqual:@"i8"]) binding->tensorMatrixType = writable ? MTLDataTypeInt : MTLDataTypeChar;
-                else if ([meta[@"tensor_matrix"] isEqual:@"u8"]) binding->tensorMatrixType = writable ? MTLDataTypeUInt : MTLDataTypeUChar;
+                rdna4_tm_type tm;
+                const char *tag = [meta[@"tensor_matrix"] isKindOfClass:[NSString class]]
+                    ? [(NSString *)meta[@"tensor_matrix"] UTF8String] : NULL;
+                if (rdna4_tm_parse(tag, &tm))
+                    binding->tensorMatrixType = (MTLDataType)(writable ? tm.mtlOut : tm.mtlIn);
             }
 #endif
             if (!binding->tensorMatrixType) {
@@ -882,7 +884,7 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             return NO;
         }
     }
-    if ((tensorMatrix && (__builtin_popcount(tensorDescriptorSlots) != 3 || matrixWrites != 1 || nb != 3)) ||
+    if ((tensorMatrix && !rdna4_tm_bindings_ok(nb, tensorDescriptorSlots, matrixWrites)) ||
         (!tensorMatrix && tensorDescriptorSlots && !foundTensorRegistry)) {
         free(bnd); free(pb);
         if (err) *err = rdna4_err(49, @"Metal 4 tensor bindings require a buffer-address registry");

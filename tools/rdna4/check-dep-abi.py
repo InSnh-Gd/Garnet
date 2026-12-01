@@ -189,6 +189,21 @@ def check_xlate_v4(root):
             raise ValueError(f"{label} missing: {', '.join(sorted(missing))}")
     compare("translator v4 signature", {name: consumers[name] for name in expected},
             {name: exports[name] for name in expected})
+    optional_v4 = {"garnetx_v4_translate_matmul2d"}
+    present_optional = optional_v4 & exports.keys()
+    if present_optional:
+        missing_opt = present_optional - consumers.keys()
+        if missing_opt:
+            raise ValueError(f"v4 optional consumer bindings missing: {', '.join(sorted(missing_opt))}")
+        compare("translator v4 optional signature", {name: consumers[name] for name in present_optional},
+                {name: exports[name] for name in present_optional})
+
+    remote_feats = {name: int(bit) for name, bit in
+                    re.findall(r"^#define\s+GARNETX_V4_FEAT_(\w+)\s+\([^<]*<<\s*(\d+)\)", header, re.M)}
+    local_feats = {name: int(bit) for name, bit in
+                   re.findall(r"^#define\s+RDNA4X_V4_FEAT_(\w+)\s+\([^<]*<<\s*(\d+)\)", xlate_v4, re.M)}
+    if remote_feats:
+        compare("translator v4 feature bit", {k: local_feats.get(k) for k in remote_feats}, remote_feats)
 
     layouts = re.compile(r"\btypedef\s+struct(?:\s+\w+)?\s*\{([^{}]+)\}\s*(\w+)\s*;")
     remote = {name: fields(body.strip()) for body, name in layouts.findall(header) if name in V4_TYPES}

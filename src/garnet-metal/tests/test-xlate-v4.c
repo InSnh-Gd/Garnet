@@ -252,11 +252,104 @@ static void test_optional_live_cdylib_roundtrip(void) {
     printf("test-xlate-v4: live ABI v4 cdylib round-trip OK (tex=0x%08x smp=0x%08x)\n", texWord, smpWord);
 }
 
+static void fake_v4_free(uint8_t *p, size_t n) {
+    (void)n;
+    free(p);
+}
+
+static int fake_matmul2d_ok(
+    const uint8_t *air, size_t airLen, const uint8_t *entry, size_t entryLen,
+    const rdna4x_v4_device_profile_t *prof,
+    uint8_t **outSpv, size_t *outSpvLen, uint8_t **outMeta, size_t *outMetaLen,
+    char *err, size_t errLen)
+{
+    (void)air; (void)airLen; (void)entry; (void)entryLen; (void)prof; (void)err; (void)errLen;
+    static const uint32_t spvWords[5] = { 0x07230203u, 0x00010500u, 0u, 1u, 0u };
+    const char *meta = "{\"tensor_matrix\":\"f16\",\"wmma\":{\"version\":1}}";
+    *outSpv = (uint8_t *)malloc(sizeof spvWords);
+    assert(*outSpv != NULL);
+    memcpy(*outSpv, spvWords, sizeof spvWords);
+    *outSpvLen = sizeof spvWords;
+    *outMetaLen = strlen(meta);
+    *outMeta = (uint8_t *)malloc(*outMetaLen);
+    assert(*outMeta != NULL);
+    memcpy(*outMeta, meta, *outMetaLen);
+    return 0;
+}
+
+static int fake_matmul2d_refuse(
+    const uint8_t *air, size_t airLen, const uint8_t *entry, size_t entryLen,
+    const rdna4x_v4_device_profile_t *prof,
+    uint8_t **outSpv, size_t *outSpvLen, uint8_t **outMeta, size_t *outMetaLen,
+    char *err, size_t errLen)
+{
+    (void)air; (void)airLen; (void)entry; (void)entryLen; (void)prof;
+    (void)outSpv; (void)outSpvLen; (void)outMeta; (void)outMetaLen;
+    if (err && errLen) snprintf(err, errLen, "not a pure matmul2d");
+    return 1;
+}
+
+static void test_matmul2d_prepass_cache(void) {
+    rdna4x_v4_xlib xl;
+    memset(&xl, 0, sizeof xl);
+    xl.freep = fake_v4_free;
+    xl.translate_matmul2d = fake_matmul2d_ok;
+
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.struct_size = (uint32_t)sizeof prof;
+    prof.version = RDNA4X_V4_ABI_VERSION;
+    const uint8_t air[8] = { 'M', 'T', 'L', 'B', 1, 2, 3, 4 };
+    const char *sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    char err[256] = "";
+
+    char tmpl[] = "/tmp/garnet-xlate-v4-mm.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    /* Missing FEAT_COOPERATIVE_MATRIX refuses cleanly without writing .fail. */
+    assert(rdna4x_v4_translate_matmul2d_to_cache(&xl, dir, NULL, sha, air, sizeof air, "mm", &prof, err, sizeof err) != 0);
+    char failPath[RDNA4X_PATH_MAX], spvPath[RDNA4X_PATH_MAX], metaPath[RDNA4X_PATH_MAX];
+    assert(snprintf(failPath, sizeof failPath, "%s/%s.fail", dir, sha) < (int)sizeof failPath);
+    assert(snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) < (int)sizeof spvPath);
+    assert(snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) < (int)sizeof metaPath);
+    struct stat st;
+    assert(lstat(failPath, &st) != 0);
+
+    /* Refusal from translator also does not write .fail so fallback translation runs cleanly. */
+    prof.feature_flags = RDNA4X_V4_FEAT_COOPERATIVE_MATRIX |
+                         RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
+                         RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    xl.translate_matmul2d = fake_matmul2d_refuse;
+    assert(rdna4x_v4_translate_matmul2d_to_cache(&xl, dir, NULL, sha, air, sizeof air, "mm", &prof, err, sizeof err) == 1);
+    assert(lstat(failPath, &st) != 0);
+    assert(lstat(spvPath, &st) != 0);
+
+    /* Success writes atomic meta + spv to disk and to memcache. */
+    xl.translate_matmul2d = fake_matmul2d_ok;
+    assert(rdna4x_v4_translate_matmul2d_to_cache(&xl, dir, NULL, sha, air, sizeof air, "mm", &prof, err, sizeof err) == 0);
+    assert(lstat(metaPath, &st) == 0 && st.st_size > 10);
+    assert(lstat(spvPath, &st) == 0 && st.st_size == 20);
+
+    rdna4x_memcache_t mc;
+    rdna4x_memcache_init(&mc, RDNA4X_MEMCACHE_CAP);
+    assert(rdna4x_v4_translate_matmul2d_to_cache(&xl, RDNA4X_MEMCACHE_DIR, &mc, sha, air, sizeof air, "mm", &prof, err, sizeof err) == 0);
+    uint8_t *mSpv = NULL, *mMeta = NULL;
+    size_t mSpvLen = 0, mMetaLen = 0;
+    assert(rdna4x_memcache_get(&mc, sha, &mSpv, &mSpvLen, &mMeta, &mMetaLen, NULL, 0u) > 0);
+    assert(mSpvLen == 20u && mMetaLen > 10u);
+    free(mSpv);
+    free(mMeta);
+    rdna4x_memcache_destroy(&mc);
+    rm_tree(dir);
+}
+
 int main(void) {
     test_opt_in_gate();
     test_cache_key_and_isolation();
     test_resource_and_arena_math();
     test_dynamic_spec_mapping();
+    test_matmul2d_prepass_cache();
     test_optional_live_cdylib_roundtrip();
     printf("test-xlate-v4: all checks passed\n");
     return 0;

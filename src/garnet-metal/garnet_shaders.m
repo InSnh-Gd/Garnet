@@ -374,6 +374,21 @@ static void rdna4x_setup_locked(void) {
     else { uuid_t cu; if (_dyld_get_shared_cache_uuid(cu)) memcpy(rd, cu, 16); }   // the reader lives in the dyld shared cache (no file, not loaded yet): the cache's UUID pins it
     char osv[64] = ""; size_t osn = sizeof osv; if (sysctlbyname("kern.osversion", osv, &osn, NULL, 0) != 0) osv[0] = 0;
     uint8_t ov[CC_SHA256_DIGEST_LENGTH]; rdna4x_override_hash(ov);
+    if (!rdna4_is_ws() && RDNA4XL.v4Xlib.h && RDNA4XL.v4Xlib.translate_matmul2d && RDNA4XL.v4Xlib.profile_fingerprint) {
+        if (!RDNA4XL.v4ProfileFpReady) {
+            const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+            char fpErr[128] = "";
+            if (RDNA4XL.v4Xlib.profile_fingerprint(&prof, RDNA4XL.v4ProfileFp, fpErr, sizeof fpErr) == 0)
+                RDNA4XL.v4ProfileFpReady = 1;
+        }
+        if (RDNA4XL.v4ProfileFpReady) {
+            CC_SHA256_CTX wmCtx;
+            CC_SHA256_Init(&wmCtx);
+            CC_SHA256_Update(&wmCtx, ov, sizeof ov);
+            CC_SHA256_Update(&wmCtx, RDNA4XL.v4ProfileFp, sizeof RDNA4XL.v4ProfileFp);
+            CC_SHA256_Final(ov, &wmCtx);
+        }
+    }
     const rdna4x_backend_capabilities queryCaps = rdna4_rt_xlate_caps();
     char key[17]; rdna4x_key_with_capabilities(key, xl, rd, ov, osv, &queryCaps);
     char ucd[1024]; ucd[0] = 0;
@@ -406,6 +421,7 @@ static void rdna4x_setup_locked(void) {
 static int rdna4x_ensure_setup(void) {
     if (!rdna4x_active()) return -1;
     if (!rdna4_radv_open(NULL)) return -1;
+    if (!rdna4_is_ws()) (void)rdna4x_v4_ensure_xlib(NULL);
     pthread_mutex_lock(&RDNA4XL.mu);
     if (RDNA4XL.dirState == 0 ||
         (RDNA4XL.dirState == -1 && RDNA4XL.dirTries < 3 && rdna4_now() >= RDNA4XL.dirNextNs)) {
@@ -1640,6 +1656,58 @@ static void *rdna4x_v4_translate_worker(void *opaque) {
     return NULL;
 }
 
+static void *rdna4x_v4_matmul2d_worker(void *opaque) {
+    rdna4x_v4_work_t *w = (rdna4x_v4_work_t *)opaque;
+    w->rc = rdna4x_v4_translate_matmul2d_to_cache(
+        w->xlib, w->dir, w->mc, w->sha, w->air, w->airLen, w->entryName,
+        &w->profile, w->err, sizeof w->err);
+    return NULL;
+}
+
+static BOOL rdna4x_try_matmul2d_prepass(
+    const char *role, NSString *name, NSString *sha, NSData *bc,
+    RDNA4LinkCtx *lk, uint32_t rasterSamples, NSString *dir, rdna4x_memcache_t *mc)
+{
+    if (rdna4_is_ws() || !role || strcmp(role, "kernel") != 0 ||
+        lk || rasterSamples != 0u || !bc.length || !dir.length)
+        return NO;
+    const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(NULL);
+    if (!xlib) return NO;
+    if (!xlib->translate_matmul2d) {
+        static dispatch_once_t missingOnce;
+        dispatch_once(&missingOnce, ^{
+            RDNA4LOG("inproc wmma: %s lacks garnetx_v4_translate_matmul2d; fast path disabled", RDNA4X_V4_LIB_NAME);
+        });
+        return NO;
+    }
+    const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+    const uint64_t req = RDNA4X_V4_FEAT_COOPERATIVE_MATRIX |
+                         RDNA4X_V4_FEAT_SUBGROUP_SIZE_CONTROL |
+                         RDNA4X_V4_FEAT_COMPUTE_FULL_SUBGROUPS;
+    if ((prof.feature_flags & req) != req) return NO;
+
+    rdna4x_v4_work_t work;
+    memset(&work, 0, sizeof work);
+    work.xlib = xlib;
+    work.dir = dir.fileSystemRepresentation;
+    work.mc = mc;
+    work.sha = sha.UTF8String;
+    work.air = (const uint8_t *)bc.bytes;
+    work.airLen = bc.length;
+    work.entryName = (name.length && ![name isEqualToString:@"?"]) ? name.UTF8String : NULL;
+    work.profile = prof;
+    work.rc = 1;
+
+    const uint64_t t0 = rdna4_now();
+    if (rdna4x_run_on_worker_stack(rdna4x_v4_matmul2d_worker, &work) != 0) return NO;
+    if (work.rc == 0) {
+        RDNA4LOG("inproc wmma OK kernel '%s' %s: translated in %.0f ms",
+                 name.UTF8String, sha.UTF8String, (double)(rdna4_now() - t0) / 1e6);
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_t rasterSamples, NSError **error) {
     if (error) *error = nil;
     NSString *name = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
@@ -1690,6 +1758,8 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
     } else if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
         return YES;
     }
+    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.v4Memcache : NULL))
+        return YES;
 
     NSUInteger nd = lk ? lk->deps.count : 0;
     rdna4x_v4_linked_t *linked = nd ? (rdna4x_v4_linked_t *)calloc(nd, sizeof *linked) : NULL;
@@ -1973,6 +2043,8 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
         rdna4x_translation_error(error, role, name, sha, RDNA4X_E_UNAVAILABLE, backendError.localizedDescription);
         return NO;
     }
+    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.memcache : NULL))
+        return YES;
     if (lk && (lk->useStage2 || lk->useStage3) && (lk->requireStage2 || rdna4x_stage2_symbols_available())) {
         return rdna4x_translate_stage2_to_cache(dir, sha, name, role, bc, lk, rasterSamples, NULL, NULL, NULL, error);
     }

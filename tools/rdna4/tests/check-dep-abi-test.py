@@ -130,16 +130,24 @@ int garnetx_v4_translate_render(const uint8_t *vert_air, size_t vert_air_len, co
 int garnetx_v4_specialize_spirv(const uint8_t *spv, size_t spv_len, const uint32_t *spec_ids, const uint32_t *spec_vals, size_t count, uint8_t **out_spv, size_t *out_spv_len, char *err, size_t err_len);
 int garnetx_v4_texture_word(uint32_t pixel_format, uint32_t swz_r, uint32_t swz_g, uint32_t swz_b, uint32_t swz_a, uint32_t *out_word);
 int garnetx_v4_sampler_word(uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter, uint32_t s_addr, uint32_t t_addr, uint32_t r_addr, uint32_t border_color, uint32_t normalized_coords, float lod_min_clamp, float lod_max_clamp, uint32_t max_anisotropy, uint32_t compare_func, uint32_t reduction_mode, uint32_t *out_word);
+#define GARNETX_V4_FEAT_COOPERATIVE_MATRIX (1ull << 31)
+#define GARNETX_V4_FEAT_SHADER_BFLOAT16 (1ull << 32)
+#define GARNETX_V4_FEAT_SHADER_FLOAT8 (1ull << 33)
+int garnetx_v4_translate_matmul2d(const uint8_t *air, size_t air_len, const uint8_t *entry_name, size_t entry_name_len, const GarnetxV4DeviceProfile *profile, uint8_t **out_spv, size_t *out_spv_len, uint8_t **out_meta, size_t *out_meta_len, char *err, size_t err_len);
 """
         v4_hdr.write_text(v4_header_text)
         run(mesa, m2v_v4)
         v4_hdr.write_text(v4_header_text.replace("int garnetx_v4_specialize_spirv(", "void garnetx_v4_specialize_spirv("))
         run(mesa, m2v_v4, "garnetx_v4_specialize_spirv")
+        v4_hdr.write_text(v4_header_text.replace("int garnetx_v4_translate_matmul2d(", "void garnetx_v4_translate_matmul2d("))
+        run(mesa, m2v_v4, "garnetx_v4_translate_matmul2d")
+        v4_hdr.write_text(v4_header_text.replace("(1ull << 31)", "(1ull << 30)"))
+        run(mesa, m2v_v4, "COOPERATIVE_MATRIX")
         v4_hdr.write_text(v4_header_text.replace("uint64_t feature_flags;", "uint32_t feature_flags;"))
         run(mesa, m2v_v4, "rdna4x_v4_device_profile_t")
         v4_hdr.write_text(v4_header_text.replace("#define GARNETX_ABI_VERSION 4u", "#define GARNETX_ABI_VERSION 5u"))
         run(mesa, m2v_v4, "GARNETX_ABI_VERSION")
-    print("check-dep-abi-test: 13 checks passed")
+    print("check-dep-abi-test: 15 checks passed")
 
 
 if __name__ == "__main__":
