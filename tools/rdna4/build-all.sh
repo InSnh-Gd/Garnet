@@ -303,6 +303,21 @@ if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
         fail 'GARNET_BUILD_VT=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
     fi
 fi
+media_ext_appex=
+if [ "${GARNET_BUILD_MEDIA_EXT:-0}" = 1 ] && [ -f "$repo/src/garnet-media-ext/Makefile" ]; then
+    me_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
+        || fail 'GARNET_BUILD_MEDIA_EXT=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
+    make -C "$repo/src/garnet-media-ext" all "BUILD=$work/media-ext" \
+        "VK_INCLUDE=$me_vk_include" "RADV_LIB=$GARNET_RADV_LIB" >&2
+    media_ext_appex="$work/media-ext/GarnetVideoDecoder.appex"
+fi
+va_gva_bundle=
+if [ "${GARNET_BUILD_VA_GVA:-0}" = 1 ] && [ -f "$repo/src/garnet-va-gva/Makefile" ]; then
+    gva_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}" || true)
+    make -C "$repo/src/garnet-va-gva" all "BUILD=$work/va-gva" \
+        "VK_INCLUDE=$gva_vk_include" "RADV_LIB=$GARNET_RADV_LIB" >&2
+    va_gva_bundle="$work/va-gva/GarnetVADriver.bundle"
+fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
 if dep_read_rev "$GARNET_RADV_LIB.garnet-rev" mesa; then
@@ -369,6 +384,16 @@ else
     accel_rel=GarnetAccel.kext
     accel_kext="$payload/$accel_rel"
     cp -R "$work/accel/GarnetAccel.kext" "$accel_kext"
+fi
+if [ -n "$media_ext_appex" ]; then
+    mkdir -p "$payload/optional"
+    cp -R "$media_ext_appex" "$payload/optional/GarnetVideoDecoder.appex"
+    check_identity "$payload/optional/GarnetVideoDecoder.appex" org.garnet.app.videodecoder GarnetVideoDec
+fi
+if [ -n "$va_gva_bundle" ]; then
+    mkdir -p "$payload/optional"
+    cp -R "$va_gva_bundle" "$payload/optional/GarnetVADriver.bundle"
+    check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     mkdir -p "$payload/optional"
@@ -485,6 +510,15 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     for name in "${tools[@]}"; do
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/$name" >&2
     done
+    if [ -n "$media_ext_appex" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" \
+            --entitlements "$repo/src/garnet-media-ext/GarnetVideoDecoder.entitlements" \
+            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVideoDecoder.appex" >&2
+    fi
+    if [ -n "$va_gva_bundle" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" \
+            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle" >&2
+    fi
     (cd "$extracted" && COPYFILE_DISABLE=1 tar -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
     mkdir -p "$payload/optional"
     python3 "$repo/tools/rdna4/make_anchor_injector.py" generate \
@@ -556,6 +590,14 @@ if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     executable=$(plist_value "$payload/optional/GarnetPCIBarCompat.kext/Contents/Info.plist" CFBundleExecutable)
     require_file 'Kext executable' "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
     check_legacy "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
+fi
+if [ -n "$media_ext_appex" ]; then
+    check_legacy "$payload/optional/GarnetVideoDecoder.appex/Contents/MacOS/GarnetVideoDec"
+    record_input OUTPUT_MEDIA_EXT_APPEX "$payload/optional/GarnetVideoDecoder.appex"
+fi
+if [ -n "$va_gva_bundle" ]; then
+    check_legacy "$payload/optional/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
+    record_input OUTPUT_VA_GVA_BUNDLE "$payload/optional/GarnetVADriver.bundle"
 fi
 check_legacy "$bundle/Contents/MacOS/GarnetMetal"
 check_legacy "$GARNET_RADV_LIB"

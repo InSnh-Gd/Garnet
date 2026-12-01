@@ -2871,8 +2871,9 @@ struct GarnetCoreTestsRunner {
 
         // 4. restore-oc --strip-only removes garnet-dual-display=1 and legacy manual dual-display tokens.
         _ = try OpenCoreValidator.restore(targetURL: warnURL, stripOnly: true)
+        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: warnURL)
         check("restore --strip-only strips garnet-dual-display and legacy dual-display tokens",
-              !(try OpenCoreValidator.readExperimentalDualDisplay(configURL: warnURL)))
+              !dualAfterStrip)
 
         // 5. DiagnosticsManager.collectStatus parses Garnet,DualDisplay* IORegistry telemetry cleanly.
         let mock = MockCommandRunner()

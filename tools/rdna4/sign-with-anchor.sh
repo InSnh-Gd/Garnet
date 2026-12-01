@@ -1,11 +1,18 @@
 #!/bin/bash
-# Sign a standalone Mach-O binary or a .bundle (inner dylibs first, then bundle seal)
+# Sign a standalone Mach-O binary, .bundle, or .appex (inner dylibs first, then bundle seal)
 # with an AMFIAnchor-compatible certificate chain via rcodesign.
-# Usage: bash tools/rdna4/sign-with-anchor.sh <CA_DIR> <TARGET_PATH>
+# Usage: bash tools/rdna4/sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>
 set -euo pipefail
 
 fail() { printf 'sign-with-anchor.sh: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 2 ] || fail 'Usage: sign-with-anchor.sh <CA_DIR> <TARGET_PATH>'
+entitlements_file=
+if [ "${1:-}" = '--entitlements' ]; then
+    [ "$#" -ge 4 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>'
+    entitlements_file=$2
+    shift 2
+    [ -f "$entitlements_file" ] && [ ! -L "$entitlements_file" ] || fail "Missing or invalid entitlements plist: $entitlements_file"
+fi
+[ "$#" -eq 2 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>'
 
 ca_dir=$1
 target=$2
@@ -19,17 +26,23 @@ done
 
 sign_one() {
     local item=$1
+    local ent=${2:-}
     local parent base tmp signed
+    local sign_args=()
     parent=$(dirname "$item")
     base=$(basename "$item")
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/garnet-sign.XXXXXXXX")
     trap 'rm -rf "$tmp"' RETURN
     signed="$tmp/$base"
+    if [ -n "$ent" ]; then
+        sign_args+=(--entitlements-xml-file "$ent")
+    fi
     "$RCODESIGN" sign -C /dev/null --timestamp-url none \
         --pem-file "$ca_dir/leaf.key.pem" \
         --pem-file "$ca_dir/leaf.cert.pem" \
         --pem-file "$ca_dir/intermediate.cert.pem" \
         --pem-file "$ca_dir/root.cert.pem" \
+        "${sign_args[@]}" \
         "$item" "$signed"
     if [ -d "$item" ]; then
         [ -s "$signed/Contents/_CodeSignature/CodeResources" ] || fail "Missing bundle seal: $item"
@@ -76,7 +89,7 @@ if [ -d "$target" ]; then
     while IFS= read -r -d '' dylib; do
         sign_one "$dylib"
     done < <(bundle_dylibs "$target")
-    sign_one "$target"
+    sign_one "$target" "$entitlements_file"
 else
-    sign_one "$target"
+    sign_one "$target" "$entitlements_file"
 fi
