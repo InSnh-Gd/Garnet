@@ -1339,7 +1339,8 @@ RDNA4_ENCODER_SHARED
     if (rdna4dc_clean_draw_ready(_cleanFastOk, _drawDirty, _dynDirty & _dynReqMask, _lastTopo == topo, _inPass,
                                  [_cb rdna4Error] != nil, [_cb rdna4HasArgumentWrites],
                                  _argumentResources != nil || _argumentWritable != nil,
-                                 [_cb rdna4SegmentSerial] == _resourceSegmentSerial)) {
+                                 [_cb rdna4SegmentSerial] == _resourceSegmentSerial) &&
+        __builtin_expect(rdna4_managed_any_dirty_count() == 0u, 1)) {
         sc->dc.draws++;
         sc->dc.pipesSkipped++;
         if (_psoFast.npbV) sc->dc.setsReused++;
@@ -1427,6 +1428,73 @@ RDNA4_ENCODER_SHARED
     const BOOL fallback = _psoFast.isFallback != 0;
     BOOL wroteBufForIO = NO;
     if (!fallback) {
+        if (__builtin_expect(rdna4_managed_any_dirty_count() != 0u, 0)) {
+            void (^endPassForManaged)(void) = ^{
+                if (self->_inPass) {
+                    [self rdna4EndPass];
+                    RDNA4LOGR("render pass split: managed buffer synced for draw");
+                }
+            };
+            for (uint32_t m = sc->sv.bufMask; m; ) {
+                unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
+                if (sc->sv.buf[i].b) (void)[_cb rdna4FlushManagedBuffer:sc->sv.buf[i].b endPass:endPassForManaged];
+            }
+            if (hasFrag) {
+                for (uint32_t m = sc->sf.bufMask; m; ) {
+                    unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
+                    if (sc->sf.buf[i].b) (void)[_cb rdna4FlushManagedBuffer:sc->sf.buf[i].b endPass:endPassForManaged];
+                }
+            }
+            for (uint64_t m = sc->sv.texMaskLo; m; ) {
+                unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+                RDNA4Texture *t = sc->sv.tex[i];
+                if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+            }
+            for (uint64_t m = sc->sv.texMaskHi; m; ) {
+                unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+                RDNA4Texture *t = sc->sv.tex[i];
+                if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+            }
+            if (hasFrag) {
+                for (uint64_t m = sc->sf.texMaskLo; m; ) {
+                    unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+                    RDNA4Texture *t = sc->sf.tex[i];
+                    if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                }
+                for (uint64_t m = sc->sf.texMaskHi; m; ) {
+                    unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+                    RDNA4Texture *t = sc->sf.tex[i];
+                    if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:endPassForManaged];
+                }
+            }
+            for (id res in _argumentResources) {
+                if ([res isKindOfClass:[RDNA4Buffer class]])
+                    (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:endPassForManaged];
+                else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
+                    (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:endPassForManaged];
+                else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                    for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                        if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
+                            (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)child endPass:endPassForManaged];
+                    }
+                }
+            }
+            if ([_cb rdna4HasResidency]) {
+                for (id res in [_cb rdna4ResidencyDeclaredResources]) {
+                    if ([res isKindOfClass:[RDNA4Buffer class]])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:endPassForManaged];
+                    else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
+                        (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:endPassForManaged];
+                    else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                        for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                            if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
+                                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)child endPass:endPassForManaged];
+                        }
+                    }
+                }
+            }
+            if ([_cb rdna4Error]) return NO;
+        }
         if ([_cb rdna4HasIOTouches]) {
             void (^endPassForBuf)(void) = ^{
                 if (self->_inPass) {
@@ -1732,6 +1800,10 @@ RDNA4_ENCODER_SHARED
     }
     // A shader in an earlier draw may have generated these arguments.
     if (_inPass) [self rdna4EndPass];
+    if ([(RDNA4Buffer *)buffer rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)buffer endPass:nil];
+        if ([_cb rdna4Error]) return NO;
+    }
     if ([_cb rdna4HasIOTouches]) {
         [_cb rdna4BufferTouch:(RDNA4Buffer *)buffer write:NO endPass:nil];
         if ([_cb rdna4Error]) return NO;
@@ -1760,6 +1832,10 @@ RDNA4_ENCODER_SHARED
         [_cb rdna4Fail:@"index buffer Vulkan offset must be a multiple of the index size"]; return;
     }
     if (![self rdna4IndirectBuffer:buffer offset:off bytes:sizeof(VkDrawIndexedIndirectCommand)]) return;
+    if ([(RDNA4Buffer *)ib rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)ib endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     if ([_cb rdna4HasIOTouches]) {
         [_cb rdna4BufferTouch:(RDNA4Buffer *)ib write:NO endPass:nil];
         if ([_cb rdna4Error]) return;
@@ -1799,6 +1875,12 @@ RDNA4_ENCODER_SHARED
             }
         }
         return;
+    }
+    if ([(RDNA4Buffer *)ib rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)ib endPass:^{
+            if (self->_inPass) [self rdna4EndPass];
+        }];
+        if ([_cb rdna4Error]) return;
     }
     if ([_cb rdna4HasIOTouches]) {
         [_cb rdna4BufferTouch:(RDNA4Buffer *)ib write:NO endPass:^{
@@ -1906,6 +1988,15 @@ RDNA4_ENCODER_SHARED
             params.vb_bda[in->buf_idx] = va + vo;
             params.vb_size[in->buf_idx] = [vb length] - vo;
         }
+    }
+    if (__builtin_expect(rdna4_managed_any_dirty_count() != 0u, 0)) {
+        void (^endPassForTess)(void) = ^{
+            if (self->_inPass) [self rdna4EndPass];
+        };
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)_tessFactorBuf endPass:endPassForTess];
+        if (patchBuf) (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)patchBuf endPass:endPassForTess];
+        if (indexed) (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)cpBuf endPass:endPassForTess];
+        if ([_cb rdna4Error]) return NO;
     }
     if (![self rdna4PrepareDraw:VK_PRIMITIVE_TOPOLOGY_PATCH_LIST]) return NO;
     for (uint32_t i = 0; i < nRetainVbs; i++) [_cb rdna4RetainEncoded:retainVbs[i]];

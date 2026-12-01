@@ -98,6 +98,9 @@ static BOOL rdna4_record_linear_images(VkCommandBuffer init, RDNA4CommandSegment
     return NO;
 }
 static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
+    id tb = [t buffer];
+    if ([tb isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)tb rdna4ManagedHasDirty])
+        (void)[cb rdna4FlushManagedBuffer:(RDNA4Buffer *)tb endPass:nil];
     VkCommandBuffer cmd = [cb vk];
     if ([t rdna4VramSurfCached]) {
         IOSurfaceRef ios = [t rdna4IOSRef];
@@ -1624,6 +1627,52 @@ RDNA4_DNR(RDNA4CommandBuffer)
         }
     }
 }
+- (BOOL)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass {
+    if (!buf || ![buf rdna4ManagedHasDirty] || _ended || _encErr) return NO;
+    garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
+    const uint32_t count = [buf rdna4DrainManagedDirty:ranges max:GARNET_MANAGED_MAX_RANGES];
+    if (!count) return NO;
+    const VkBuffer src = [buf rdna4ShadowVkBuffer];
+    const VkBuffer dst = [buf vkBuffer];
+    if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE) return NO;
+    if (endPass) endPass();
+    [self rdna4FlushPendingBarrierForTransferPreserveNative:NO];
+    VkCommandBuffer cmd = [self rdna4TrackedVK];
+    if (!cmd) return NO;
+    VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
+    const VkDeviceSize srcBase = [buf rdna4ShadowVkOffset];
+    const VkDeviceSize dstBase = [buf rdna4VkOffset];
+    for (uint32_t i = 0; i < count; i++) {
+        copies[i] = (VkBufferCopy){
+            .srcOffset = srcBase + ranges[i].offset,
+            .dstOffset = dstBase + ranges[i].offset,
+            .size = ranges[i].length,
+        };
+    }
+    vkCmdCopyBuffer(cmd, src, dst, count, copies);
+    [self rdna4RetainEncoded:buf];
+    [self rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
+    return YES;
+}
+- (void)rdna4SyncManagedBufferToHost:(RDNA4Buffer *)buf {
+    if (!buf || ![buf rdna4ManagedDual] || _ended || _encErr) return;
+    if ([buf rdna4ManagedHasDirty]) (void)[self rdna4FlushManagedBuffer:buf endPass:nil];
+    const VkBuffer src = [buf vkBuffer];
+    const VkBuffer dst = [buf rdna4ShadowVkBuffer];
+    const NSUInteger len = [buf length];
+    if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE || !len) return;
+    [self rdna4FlushPendingBarrierForTransferPreserveNative:NO];
+    VkCommandBuffer cmd = [self rdna4TrackedVK];
+    if (!cmd) return;
+    VkBufferCopy bc = {
+        .srcOffset = [buf rdna4VkOffset],
+        .dstOffset = [buf rdna4ShadowVkOffset],
+        .size = (VkDeviceSize)len,
+    };
+    vkCmdCopyBuffer(cmd, src, dst, 1u, &bc);
+    [self rdna4RetainEncoded:buf];
+    [self rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
+}
 - (id)rdna4TrackFXEncoder:(id)encoder {
     if (!rdna4_is_ws()) _fxEncoder = encoder;
     return encoder;
@@ -2017,6 +2066,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }   // call with the submit lock held, right before vkQueueSubmit
 - (void)rdna4PrepareForSubmission {
     if (_prepared) return;
+    rdna4_managed_flush_bda_dirty();
     _startTime = rdna4_now();
     NSError *error = nil;
     if (![self rdna4Finish:&error]) _prepareErr = error ?: _encErr ?: rdna4_err(55, @"command buffer preparation failed");

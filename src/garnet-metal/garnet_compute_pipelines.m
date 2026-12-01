@@ -40,6 +40,82 @@ static VkResult rdna4_create_compute_pipeline_guarded(
 static pthread_mutex_t rdna4_icb_compute_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSHashTable *rdna4_icb_compute_reg;
 
+#define RDNA4_COMP_PSO_CACHE_CAP 256u
+typedef struct {
+    char sha[65];
+    const void *devPtr;
+    CFTypeRef pso;   // retained (+1) via CFBridgingRetain; released outside lock via CFBridgingRelease
+    uint64_t lru;
+} RDNA4CompPSOCacheSlot;
+static os_unfair_lock rdna4_comp_pso_cache_lock = OS_UNFAIR_LOCK_INIT;
+static RDNA4CompPSOCacheSlot rdna4_comp_pso_cache[RDNA4_COMP_PSO_CACHE_CAP];
+static uint64_t rdna4_comp_pso_cache_seq;
+
+@interface RDNA4ComputePipelineState (GarnetPSOCache)
+- (BOOL)rdna4IsCacheable;
+@end
+
+static BOOL rdna4_comp_pso_cache_disabled(void) {
+    const char *env = getenv("GARNET_NO_COMP_PSO_CACHE");
+    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+}
+
+GARNET_INTERNAL RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn) {
+    if (!dev || !fn || rdna4_comp_pso_cache_disabled()) return nil;
+    NSString *sha = rdna4_fn_sha(fn);
+    if (!sha || sha.length != 64u) return nil;
+    const char *key = sha.UTF8String;
+    if (!key) return nil;
+    const void *devPtr = (__bridge const void *)dev;
+    RDNA4ComputePipelineState *hit = nil;
+    os_unfair_lock_lock(&rdna4_comp_pso_cache_lock);
+    for (uint32_t i = 0; i < RDNA4_COMP_PSO_CACHE_CAP; i++) {
+        RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
+        if (!s->pso || s->devPtr != devPtr) continue;
+        RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
+        if (memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
+            s->lru = ++rdna4_comp_pso_cache_seq;
+            hit = cand;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&rdna4_comp_pso_cache_lock);
+    return hit;
+}
+
+GARNET_INTERNAL void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso) {
+    if (!dev || !fn || !pso || ![pso rdna4IsCacheable] || rdna4_comp_pso_cache_disabled()) return;
+    NSString *sha = rdna4_fn_sha(fn);
+    if (!sha || sha.length != 64u) return;
+    const char *key = sha.UTF8String;
+    if (!key) return;
+    const void *devPtr = (__bridge const void *)dev;
+    CFTypeRef retained = CFBridgingRetain(pso);
+    CFTypeRef evicted = NULL;
+    os_unfair_lock_lock(&rdna4_comp_pso_cache_lock);
+    uint32_t victim = 0u;
+    uint64_t bestLru = UINT64_MAX;
+    for (uint32_t i = 0; i < RDNA4_COMP_PSO_CACHE_CAP; i++) {
+        RDNA4CompPSOCacheSlot *s = &rdna4_comp_pso_cache[i];
+        if (!s->pso) { victim = i; break; }
+        RDNA4ComputePipelineState *cand = (__bridge RDNA4ComputePipelineState *)s->pso;
+        if (s->devPtr == devPtr && memcmp(s->sha, key, 64u) == 0 && [cand device] == dev) {
+            victim = i;
+            break;
+        }
+        if (s->lru < bestLru) { bestLru = s->lru; victim = i; }
+    }
+    RDNA4CompPSOCacheSlot *slot = &rdna4_comp_pso_cache[victim];
+    evicted = slot->pso;
+    memcpy(slot->sha, key, 64u);
+    slot->sha[64] = '\0';
+    slot->devPtr = devPtr;
+    slot->pso = retained;
+    slot->lru = ++rdna4_comp_pso_cache_seq;
+    os_unfair_lock_unlock(&rdna4_comp_pso_cache_lock);
+    if (evicted) (void)CFBridgingRelease(evicted);
+}
+
 static void rdna4_icb_compute_reg_add(id pso) {
     if (!pso) return;
     pthread_mutex_lock(&rdna4_icb_compute_reg_mu);
@@ -112,6 +188,11 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     rdna4_icb_compute_reg_add(self);
 }
 - (BOOL)noop { return _noop; }
+- (BOOL)rdna4IsCacheable {
+    return !_noop && !_icb && !_lbl &&
+           !_vft.present && !_rt.ift.table_count && !_rt.ift.handle_count &&
+           !_tracePipeline && !_reflection;
+}
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err {

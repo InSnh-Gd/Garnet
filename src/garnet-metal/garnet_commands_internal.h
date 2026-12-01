@@ -607,6 +607,8 @@ static inline void rdna4_ios_use(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL n
 - (BOOL)rdna4HasIOTouches;
 - (BOOL)rdna4BufferTouch:(RDNA4Buffer *)buf write:(BOOL)write endPass:(void (^)(void))endPass;
 - (void)rdna4SyncResourceNow:(id)resource;
+- (BOOL)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass;
+- (void)rdna4SyncManagedBufferToHost:(RDNA4Buffer *)buf;
 @end
 
 GARNET_INTERNAL_EXTERN id<RDNA4CounterSampleBufferInternal> rdna4_counter_buffer_check(

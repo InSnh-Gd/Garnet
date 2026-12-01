@@ -152,7 +152,6 @@ static uint64_t rdna4_heap_completed_serial(void) {
         if (lease->retired && !lease->owner && block && !block->handles) {
             uint64_t lease_id = lease->id;
             rdna4hb_finalized_retired(&_hb, lease_id);
-            i = 0;
         } else i++;
     }
     rdna4hb_reclaim block;
@@ -631,11 +630,13 @@ static uint64_t rdna4_heap_completed_serial(void) {
     }
 }
 - (void)rdna4RetireResource:(id)resource logical:(uint64_t)bid lease:(uint64_t)lease {
-    (void)resource;
-    @synchronized (self) {
-        if (bid) rdna4ha_free(&_ha, bid);
-        if (lease) rdna4hb_release(&_hb, lease, rdna4_heap_release_serial());
-        [self rdna4CollectLocked];
+    @autoreleasepool {
+        @synchronized (self) {
+            if (resource) [_members removeObject:resource];
+            if (bid) rdna4ha_free(&_ha, bid);
+            if (lease) rdna4hb_release(&_hb, lease, rdna4_heap_release_serial());
+            [self rdna4CollectLocked];
+        }
     }
 }
 - (VkDeviceMemory)rdna4BackingMemory:(uint64_t)block {

@@ -565,7 +565,10 @@ static void rdna4_census_log(void) {
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
     RDNA4LOGR("newBufferWithBytes:length:%lu options:0x%lx", (unsigned long)length, (unsigned long)options);
     RDNA4Buffer *b = [self newBufferWithLength:length options:options];
-    if (b && [b contents] && bytes) memcpy([b contents], bytes, length);
+    if (b && [b contents] && bytes) {
+        memcpy([b contents], bytes, length);
+        if ([b rdna4ManagedDual]) [b didModifyRange:NSMakeRange(0, length)];
+    }
     else if (b && bytes) RDNA4LOG_WARN("newBufferWithBytes: buffer has no CPU mapping (Private): contents NOT copied");
     return b;
 }
@@ -583,6 +586,11 @@ static void rdna4_census_log(void) {
 // apps. The existing hot-swap registration replaces them when translation arrives.
 - (id)rdna4NewComputePipeline:(id)fn descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)opts error:(NSError **)error {
     if (error) *error = nil;
+    const BOOL cacheEligible = (!desc && !opts && fn && !rdna4_force_fallback() && rdna4_lk_for(fn) == nil) ? YES : NO;
+    if (cacheEligible) {
+        RDNA4ComputePipelineState *cached = rdna4_compute_pso_cache_get(self, fn);
+        if (cached) return cached;
+    }
     NSError *e = nil;
     NSError *inprocFailure = nil;
     RDNA4_LK_SCOPE;   // build 18 (P3): the descriptor variants install the kernel's link context inside this scope; a plain function-based call must never see an old one
@@ -591,7 +599,10 @@ static void rdna4_census_log(void) {
     RDNA4ComputePipelineState *p = desc
         ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e]
         : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e];
-    if (p) return p;
+    if (p) {
+        if (cacheEligible) rdna4_compute_pso_cache_put(self, fn, p);
+        return p;
+    }
     if ((opts & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS) || [e.domain isEqualToString:MTLBinaryArchiveDomain]) {
         RDNA4LOG_WARN("compute pipeline binary archive failure: %s", e.localizedDescription.UTF8String);
         if (error) *error = e;
@@ -610,7 +621,10 @@ static void rdna4_census_log(void) {
         RDNA4ComputePipelineState *p3 = desc
             ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e3]
             : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e3];
-        if (p3) return p3;
+        if (p3) {
+            if (cacheEligible) rdna4_compute_pso_cache_put(self, fn, p3);
+            return p3;
+        }
         inprocFailure = e3 ?: rdna4_err(100, @"pipeline initializer returned nil without an NSError after in-process translation");
         RDNA4LOG_ERR("compute pipeline creation failed after the in-process translation: %s", inprocFailure.localizedDescription.UTF8String);
     }
@@ -624,7 +638,10 @@ static void rdna4_census_log(void) {
             RDNA4ComputePipelineState *p2 = desc
                 ? [[RDNA4ComputePipelineState alloc] initWithDevice:self descriptor:desc options:opts error:&e2]
                 : [[RDNA4ComputePipelineState alloc] initWithDevice:self function:fn error:&e2];
-            if (p2) return p2;
+            if (p2) {
+                if (cacheEligible) rdna4_compute_pso_cache_put(self, fn, p2);
+                return p2;
+            }
             RDNA4LOG_ERR("compute pipeline creation failed after the wait: %s", e2.localizedDescription.UTF8String);
         }
     }

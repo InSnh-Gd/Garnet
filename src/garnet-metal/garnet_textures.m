@@ -1406,6 +1406,8 @@ RDNA4_DNR(RDNA4Texture)
     if (_texel) {
         if (![_hostBuf contents]) { RDNA4LOG_WARN("replaceRegion: Private texture buffer; refused"); return; }
         memcpy((uint8_t *)[_hostBuf contents] + _hoff + r.origin.x * _fmt->bpp, bytes, rowBytes);
+        if ([_hostBuf rdna4ManagedDual])
+            [_hostBuf didModifyRange:NSMakeRange(_hoff + r.origin.x * _fmt->bpp, rowBytes)];
         return;
     }
     if ([self rdna4IsIOS]) {   // 11h.6: the IOSurface (or no-copy buffer) memory IS the CPU copy; the GPU copy (path b) is re-uploaded at the first use in each command buffer
@@ -1417,6 +1419,11 @@ RDNA4_DNR(RDNA4Texture)
         }
         uint8_t *base = (uint8_t *)[self rdna4IBase]; size_t stride = [self rdna4IOSBytesPerRow];
         for (NSUInteger y = 0; y < r.size.height; y++) memcpy(base + (r.origin.y + y) * stride + r.origin.x * _fmt->bpp, (const uint8_t *)bytes + y * bpr, rowBytes);
+        if (_hostBuf && [_hostBuf rdna4ManagedDual] && r.size.height > 0 && rowBytes > 0) {
+            const NSUInteger dirtyStart = _hoff + r.origin.y * stride + r.origin.x * _fmt->bpp;
+            const NSUInteger dirtyLen = (r.size.height - 1u) * stride + rowBytes;
+            [_hostBuf didModifyRange:NSMakeRange(dirtyStart, dirtyLen)];
+        }
         if ([self rdna4VramSurfCached]) rdna4_vs_invalidate_cpu([self rdna4VramSurfId]);
         [self rdna4PathBInvalidate];
         RDNA4LOGR("replaceRegion: %lux%lu into the IOSurface memory", (unsigned long)r.size.width, (unsigned long)r.size.height); return;

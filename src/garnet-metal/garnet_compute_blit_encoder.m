@@ -607,6 +607,48 @@ RDNA4_ENCODER_SHARED
             }
         }
     }
+    if (__builtin_expect(rdna4_managed_any_dirty_count() != 0u, 0)) {
+        for (uint32_t m = _st.bufMask; m; ) {
+            unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
+            if (_st.buf[i].b) (void)[_cb rdna4FlushManagedBuffer:_st.buf[i].b endPass:nil];
+        }
+        if (indirect) (void)[_cb rdna4FlushManagedBuffer:indirect endPass:nil];
+        for (uint64_t m = _st.texMaskLo; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i];
+            if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:nil];
+        }
+        for (uint64_t m = _st.texMaskHi; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i];
+            if (t && [t rdna4IsTexel]) (void)[_cb rdna4FlushManagedBuffer:[t rdna4TexelBuffer] endPass:nil];
+        }
+        for (id res in _argumentResources) {
+            if ([res isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
+                (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                    if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)child endPass:nil];
+                }
+            }
+        }
+        for (id res in residency) {
+            if ([res isKindOfClass:[RDNA4Buffer class]])
+                (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)res endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4IsTexel])
+                (void)[_cb rdna4FlushManagedBuffer:[(RDNA4Texture *)res rdna4TexelBuffer] endPass:nil];
+            else if ([res isKindOfClass:[RDNA4Heap class]]) {
+                for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
+                    if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable])
+                        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)child endPass:nil];
+                }
+            }
+        }
+        if ([_cb rdna4Error]) return;
+    }
     if ([_cb rdna4HasIOTouches]) {
         for (uint32_t m = _st.bufMask; m; ) {
             unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
@@ -1191,6 +1233,10 @@ RDNA4_DNR(RDNA4BlitEncoder)
         }
     }
     rdna4_ios_use(_cb, t, YES, NO);
+    if ([b rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:b endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     if ([_cb rdna4HasIOTouches]) {
         [_cb rdna4BufferTouch:b write:YES endPass:nil];
         if ([_cb rdna4Error]) return;
@@ -1221,6 +1267,10 @@ RDNA4_DNR(RDNA4BlitEncoder)
         return;
     }
     if (![(RDNA4Buffer *)src rdna4Imported]) rdna4_blit_note_overwrite(_cb, t, dorg, sz, dl, ds);
+    if ([(RDNA4Buffer *)src rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)src endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     if ([_cb rdna4HasIOTouches]) {
         [_cb rdna4BufferTouch:(RDNA4Buffer *)src write:NO endPass:nil];
         if ([_cb rdna4Error]) return;
@@ -1326,6 +1376,9 @@ RDNA4_DNR(RDNA4BlitEncoder)
         }
         [_cb rdna4ArgumentIntent:copyIntent];
     }
+    if ([a rdna4ManagedHasDirty]) (void)[_cb rdna4FlushManagedBuffer:a endPass:nil];
+    if ([b rdna4ManagedHasDirty]) (void)[_cb rdna4FlushManagedBuffer:b endPass:nil];
+    if ([_cb rdna4Error]) return;
     uint64_t ao = 0, bo = 0;
     VkDeviceMemory am = [a rdna4NativeMemory:&ao], bm = [b rdna4NativeMemory:&bo];
     [_cb rdna4NativeRecord:(RDNA4NativeOp){ .src = am, .dst = bm,
@@ -1354,6 +1407,10 @@ RDNA4_DNR(RDNA4BlitEncoder)
     [_cb rdna4RetainArgument:buf];
     if (rdna4_argument_sampler_owners(buf, NO) != nil)
         [_cb rdna4ArgumentWrite:buf range:r candidates:nil fillOnly:YES];
+    if ([(RDNA4Buffer *)buf rdna4ManagedHasDirty]) {
+        (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     uint32_t w = v * 0x01010101u;
     uint64_t bo = 0; VkDeviceMemory bm = [(RDNA4Buffer *)buf rdna4NativeMemory:&bo];
     [_cb rdna4NativeRecord:(RDNA4NativeOp){ .dst = bm,
@@ -1448,6 +1505,8 @@ RDNA4_DNR(RDNA4BlitEncoder)
         if (ok) {
             if ([dst contents]) {
                 memcpy((uint8_t *)[dst contents] + destinationOffset, tmp, (size_t)bytes);
+                if ([dst rdna4ManagedDual])
+                    [dst didModifyRange:NSMakeRange(destinationOffset, (NSUInteger)bytes)];
             } else {
                 RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:[dst device]
                                                                 length:(NSUInteger)bytes
@@ -1589,8 +1648,20 @@ RDNA4_ENCODER_SHARED
             rdna4_full_barrier([_cb vk]);
             [_cb rdna4NoteFullBarrier];
         }
-    } else if ([_cb rdna4HasIOTouches]) {
-        [_cb rdna4SyncResourceNow:r];
+    } else {
+        if ([_cb rdna4HasIOTouches]) {
+            [_cb rdna4SyncResourceNow:r];
+            if ([_cb rdna4Error]) return;
+        }
+        RDNA4Buffer *mb = nil;
+        if ([r isKindOfClass:[RDNA4Buffer class]]) mb = (RDNA4Buffer *)r;
+        else if ([r isKindOfClass:[RDNA4Texture class]]) {
+            id tb = [(RDNA4Texture *)r buffer];
+            if ([tb isKindOfClass:[RDNA4Buffer class]]) mb = (RDNA4Buffer *)tb;
+        }
+        if (mb && [mb rdna4ManagedDual]) {
+            [_cb rdna4SyncManagedBufferToHost:mb];
+        }
     }
 }
 - (void)synchronizeTexture:(id)t slice:(NSUInteger)s level:(NSUInteger)l { (void)s; (void)l; [self synchronizeResource:t]; }

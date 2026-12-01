@@ -19,6 +19,7 @@
 #include "garnet_devcaps.h"
 #include "garnet_res_complete.h"
 #include "garnet_ioalias.h"
+#include "garnet_managed_dirty.h"
 #define GARNET_COMMANDS_BARRIER_PURE_ONLY 1
 #include "garnet_commands_internal.h"
 
@@ -1207,6 +1208,89 @@ static void suite_seg_barrier(void) {
     rdna4ia_destroy(&ia);
 }
 
+static void suite_managed_dualcopy(void) {
+    // Eligibility policy: Managed standalone only, separate VRAM + cached host types, <= 256 MiB.
+    CHECK("managed dualcopy eligible for standalone Managed <= 64 MiB",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 0, 2) == 1);
+    CHECK("managed dualcopy eligible for 87 MiB Managed buffer",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 87ULL << 20, 0, 0, 2) == 1);
+    CHECK("managed dualcopy eligible at exact 256 MiB cap",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MAX, 0, 0, 2) == 1);
+    CHECK("managed dualcopy rejects > 256 MiB",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MAX + 1ULL, 0, 0, 2) == 0);
+    CHECK("managed dualcopy rejects Shared (sm=0)",
+          garnet_managed_dualcopy_eligible(0u, 0, 0, 4096ULL, 0, 0, 2) == 0);
+    CHECK("managed dualcopy rejects Private (sm=2)",
+          garnet_managed_dualcopy_eligible(2u, 0, 0, 4096ULL, 0, 0, 2) == 0);
+    CHECK("managed dualcopy rejects heap/imported/disabled/zero",
+          garnet_managed_dualcopy_eligible(1u, 1, 0, 4096ULL, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 1, 4096ULL, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 1, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 0ULL, 0, 0, 2) == 0);
+    CHECK("managed dualcopy rejects missing/identical memory types",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, -1, 0) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 0, -1) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 2, 2) == 0);
+
+    // Dirty-range coalescer: clamping, overflow, adjacent/overlap merge, 8-range cap, drain.
+    garnet_managed_dirty_t d;
+    memset(&d, 0, sizeof d);
+    garnet_managed_range_t out[GARNET_MANAGED_MAX_RANGES];
+    CHECK("managed dirty empty drain", garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 0u);
+    CHECK("managed dirty ignores zero/oob",
+          garnet_managed_dirty_add(&d, 1024ULL, 0ULL, 0ULL) == 0 &&
+          garnet_managed_dirty_add(&d, 1024ULL, 1024ULL, 16ULL) == 0 &&
+          d.count == 0u);
+
+    // Clamping + overflow safety
+    CHECK("managed dirty clamps overflow cleanly",
+          garnet_managed_dirty_add(&d, 1024ULL, 900ULL, UINT64_MAX) == 1 &&
+          d.count == 1u && d.ranges[0].offset == 900ULL && d.ranges[0].length == 124ULL);
+    CHECK("managed dirty drain clears and reports range",
+          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
+          out[0].offset == 900ULL && out[0].length == 124ULL && d.count == 0u);
+
+    // Adjacent + overlapping + out-of-order merge
+    CHECK("managed dirty first add returns 1",
+          garnet_managed_dirty_add(&d, 1024ULL, 200ULL, 100ULL) == 1);
+    CHECK("managed dirty second add returns 0",
+          garnet_managed_dirty_add(&d, 1024ULL, 0ULL, 50ULL) == 0);
+    CHECK("managed dirty adjacent merge",
+          garnet_managed_dirty_add(&d, 1024ULL, 50ULL, 50ULL) == 0 &&
+          d.count == 2u && d.ranges[0].offset == 0ULL && d.ranges[0].length == 100ULL &&
+          d.ranges[1].offset == 200ULL && d.ranges[1].length == 100ULL);
+    CHECK("managed dirty bridge merge collapses both",
+          garnet_managed_dirty_add(&d, 1024ULL, 90ULL, 120ULL) == 0 &&
+          d.count == 1u && d.ranges[0].offset == 0ULL && d.ranges[0].length == 300ULL);
+    CHECK("managed dirty drain after merge",
+          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
+          out[0].offset == 0ULL && out[0].length == 300ULL && d.count == 0u);
+
+    // 8 disjoint ranges stay distinct; 9th collapses to enclosing [min, max)
+    for (uint32_t i = 0; i < GARNET_MANAGED_MAX_RANGES; i++) {
+        const uint64_t off = (uint64_t)(GARNET_MANAGED_MAX_RANGES - 1u - i) * 100ULL + 10ULL;
+        const int first = garnet_managed_dirty_add(&d, 4096ULL, off, 20ULL);
+        CHECK("managed dirty 8 disjoint sorted insert", first == (i == 0u ? 1 : 0));
+    }
+    CHECK("managed dirty holds 8 sorted ranges",
+          d.count == GARNET_MANAGED_MAX_RANGES &&
+          d.ranges[0].offset == 10ULL && d.ranges[0].length == 20ULL &&
+          d.ranges[7].offset == 710ULL && d.ranges[7].length == 20ULL);
+    CHECK("managed dirty 9th disjoint collapses to enclosing span",
+          garnet_managed_dirty_add(&d, 4096ULL, 900ULL, 40ULL) == 0 &&
+          d.count == 1u && d.ranges[0].offset == 10ULL && d.ranges[0].length == 930ULL);
+    CHECK("managed dirty drain after overflow collapse",
+          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
+          out[0].offset == 10ULL && out[0].length == 930ULL && d.count == 0u);
+
+    // Defensive small max_out drain
+    CHECK("managed dirty two ranges small-out collapse",
+          garnet_managed_dirty_add(&d, 4096ULL, 100ULL, 10ULL) == 1 &&
+          garnet_managed_dirty_add(&d, 4096ULL, 500ULL, 25ULL) == 0 &&
+          garnet_managed_dirty_drain(&d, out, 1u) == 1u &&
+          out[0].offset == 100ULL && out[0].length == 425ULL && d.count == 0u);
+}
+
 int main(void) {
     suite_query_caps();
     suite_t1();
@@ -1218,6 +1302,7 @@ int main(void) {
     suite_devcaps();
     suite_res_complete();
     suite_seg_barrier();
+    suite_managed_dualcopy();
     printf("test-host-runtime: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

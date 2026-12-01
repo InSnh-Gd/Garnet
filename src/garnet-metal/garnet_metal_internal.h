@@ -63,6 +63,7 @@
 #include "garnet_argument_capacity.h"
 #include "garnet_vkpool.h"
 #include "garnet_queue_pipe.h"
+#include "garnet_managed_dirty.h"
 #include "garnet_bar_policy.h"
 #include "garnet_async_compute.h"
 #include "../garnet/src/GarnetNativeABI.h"
@@ -729,6 +730,12 @@ typedef struct {
     BOOL _noacct;   // heap resource: the heap's size is in rdna4_alloc_total, not this buffer's memory
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
+    BOOL _managedDual; BOOL _shadowPooled; BOOL _shadowImported;
+    VkBuffer _shadowBuf; VkDeviceMemory _shadowMem; RDNA4Mem _shadowPm;
+    os_unfair_lock _managedLock;
+    _Atomic uint32_t _managedDirty;
+    _Atomic uint32_t _managedBdaExposed;
+    garnet_managed_dirty_t _managedRanges;
     _Atomic int _mtl4AddressRegistered;
     uint64_t _traceGen;
 }
@@ -758,6 +765,11 @@ typedef struct {
 - (void)rdna4AbortHeapConstruction;
 - (void)rdna4DestroyRetiredBacking;
 - (BOOL)rdna4ZeroLargePrivate:(NSUInteger)len unresolved:(BOOL *)unresolved error:(NSError **)err;
+- (BOOL)rdna4ManagedDual;
+- (BOOL)rdna4ManagedHasDirty;
+- (VkBuffer)rdna4ShadowVkBuffer;
+- (VkDeviceSize)rdna4ShadowVkOffset;
+- (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges;
 - (BOOL)isAliasable;
 @end
 
@@ -1842,6 +1854,10 @@ GARNET_INTERNAL_EXTERN VkResult rdna4_oneshot_cmd_take(VkCommandBuffer *out);
 GARNET_INTERNAL_EXTERN void rdna4_oneshot_cmd_give(VkCommandBuffer cmd);
 GARNET_INTERNAL_EXTERN void rdna4nc_note_readonly_buffer(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4nc_any_readonly_buffer(void);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_managed_any_dirty_count(void);
+GARNET_INTERNAL_EXTERN void rdna4_managed_flush_bda_dirty(void);
+GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_any_arg_owners(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_rt_any_arg_owners(void);
 GARNET_INTERNAL_EXTERN void rdna4_drawopt_latch(void);
