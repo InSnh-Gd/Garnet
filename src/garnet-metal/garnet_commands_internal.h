@@ -3,12 +3,188 @@
 #ifndef GARNET_COMMANDS_INTERNAL_H
 #define GARNET_COMMANDS_INTERNAL_H
 
+#ifdef GARNET_COMMANDS_BARRIER_PURE_ONLY
+#include <stdint.h>
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#else
 #ifndef GARNET_INTERNAL_EXTERN
 #define GARNET_INTERNAL_EXTERN static
 #endif
 
 #include "garnet_pipelines_internal.h"
 #include "garnet_counters.h"
+#endif
+
+/* Deferred per-segment barrier state machine.
+ * Tracks which pipeline domains wrote memory since the last availability/visibility
+ * barrier so encoder boundaries defer barriers until the actual consumer is known.
+ */
+enum {
+    GARNET_SEG_DIRTY_NONE     = 0u,
+    GARNET_SEG_DIRTY_COMPUTE  = 1u << 0,
+    GARNET_SEG_DIRTY_TRANSFER = 1u << 1,
+    GARNET_SEG_DIRTY_FULL     = 1u << 2,
+};
+
+enum {
+    GARNET_SEG_DST_COMPUTE  = 1u << 0,
+    GARNET_SEG_DST_TRANSFER = 1u << 1,
+    GARNET_SEG_DST_GRAPHICS = 1u << 2,
+    GARNET_SEG_DST_ALL      = GARNET_SEG_DST_COMPUTE | GARNET_SEG_DST_TRANSFER | GARNET_SEG_DST_GRAPHICS,
+};
+
+typedef enum {
+    GARNET_SEG_CONSUME_COMPUTE     = 0,
+    GARNET_SEG_CONSUME_TRANSFER    = 1,
+    GARNET_SEG_CONSUME_GRAPHICS    = 2,
+    GARNET_SEG_CONSUME_SEGMENT_END = 3,
+} garnet_seg_consumer_t;
+
+typedef struct {
+    uint8_t dirty_src;
+    uint8_t stale_dst;
+    uint8_t avail_chain;
+} garnet_seg_barrier_state_t;
+
+typedef struct {
+    int emit;
+    VkPipelineStageFlags src_stage;
+    VkPipelineStageFlags dst_stage;
+    VkAccessFlags src_access;
+    VkAccessFlags dst_access;
+} garnet_seg_barrier_plan_t;
+
+static inline void garnet_seg_barrier_reset(garnet_seg_barrier_state_t *s) {
+    s->dirty_src = GARNET_SEG_DIRTY_NONE;
+    s->stale_dst = 0u;
+    s->avail_chain = 0u;
+}
+
+static inline void garnet_seg_barrier_note_write(garnet_seg_barrier_state_t *s, uint8_t dirty_bits) {
+    if (!dirty_bits) return;
+    s->dirty_src |= dirty_bits;
+    s->stale_dst = GARNET_SEG_DST_ALL;
+}
+
+static inline int garnet_seg_barrier_needs_flush(const garnet_seg_barrier_state_t *s,
+                                                 garnet_seg_consumer_t consumer) {
+    switch (consumer) {
+    case GARNET_SEG_CONSUME_COMPUTE:
+        return (s->dirty_src != 0u || (s->stale_dst & GARNET_SEG_DST_COMPUTE) != 0u) ? 1 : 0;
+    case GARNET_SEG_CONSUME_TRANSFER:
+        return (s->dirty_src != 0u || (s->stale_dst & GARNET_SEG_DST_TRANSFER) != 0u) ? 1 : 0;
+    case GARNET_SEG_CONSUME_GRAPHICS:
+        return (s->dirty_src != 0u || (s->stale_dst & GARNET_SEG_DST_GRAPHICS) != 0u) ? 1 : 0;
+    case GARNET_SEG_CONSUME_SEGMENT_END:
+        return (s->dirty_src != 0u || s->stale_dst != 0u) ? 1 : 0;
+    }
+    return 1;
+}
+
+static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
+    garnet_seg_barrier_state_t *s,
+    garnet_seg_consumer_t consumer,
+    int is_compute_queue,
+    int force_compute_src) {
+    garnet_seg_barrier_plan_t p = { 0, 0, 0, 0, 0 };
+    uint8_t dirty = s->dirty_src;
+    if (force_compute_src) dirty |= GARNET_SEG_DIRTY_COMPUTE;
+
+    uint8_t dst_bit = 0u;
+    switch (consumer) {
+    case GARNET_SEG_CONSUME_COMPUTE:     dst_bit = GARNET_SEG_DST_COMPUTE;  break;
+    case GARNET_SEG_CONSUME_TRANSFER:    dst_bit = GARNET_SEG_DST_TRANSFER; break;
+    case GARNET_SEG_CONSUME_GRAPHICS:    dst_bit = GARNET_SEG_DST_GRAPHICS; break;
+    case GARNET_SEG_CONSUME_SEGMENT_END: dst_bit = GARNET_SEG_DST_ALL;      break;
+    }
+
+    if (dirty == 0u && (s->stale_dst & dst_bit) == 0u)
+        return p;
+
+    p.emit = 1;
+    if (dirty != 0u) {
+        if (dirty & GARNET_SEG_DIRTY_FULL) {
+            if (is_compute_queue) {
+                p.src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                p.src_access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            } else {
+                p.src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                p.src_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            }
+        } else {
+            if (dirty & GARNET_SEG_DIRTY_COMPUTE) {
+                p.src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                p.src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+            }
+            if (dirty & GARNET_SEG_DIRTY_TRANSFER) {
+                p.src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                p.src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+        }
+    }
+    if (s->avail_chain != 0u && !(p.src_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) {
+        if (s->avail_chain & GARNET_SEG_DST_COMPUTE)  p.src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (s->avail_chain & GARNET_SEG_DST_TRANSFER) p.src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (!is_compute_queue && (s->avail_chain & GARNET_SEG_DST_GRAPHICS))
+            p.src_stage |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    }
+    if (!p.src_stage) {
+        p.src_stage = is_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+
+    switch (consumer) {
+    case GARNET_SEG_CONSUME_COMPUTE:
+        p.dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        p.dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+        break;
+    case GARNET_SEG_CONSUME_TRANSFER:
+        p.dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        p.dst_access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        break;
+    case GARNET_SEG_CONSUME_GRAPHICS:
+        if (is_compute_queue) {
+            p.dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            p.dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        } else {
+            p.dst_stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            p.dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                           VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        }
+        break;
+    case GARNET_SEG_CONSUME_SEGMENT_END:
+        if (is_compute_queue) {
+            p.dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                          VK_PIPELINE_STAGE_HOST_BIT;
+            p.dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        } else {
+            p.dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+            p.dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        }
+        break;
+    }
+
+    if (dirty != 0u) {
+        s->dirty_src = GARNET_SEG_DIRTY_NONE;
+        s->stale_dst = (uint8_t)(GARNET_SEG_DST_ALL & ~dst_bit);
+        s->avail_chain = (consumer == GARNET_SEG_CONSUME_SEGMENT_END) ? 0u : dst_bit;
+    } else {
+        s->stale_dst = (uint8_t)(s->stale_dst & ~dst_bit);
+        if (s->stale_dst == 0u) s->avail_chain = 0u;
+    }
+    return p;
+}
+
+#ifndef GARNET_COMMANDS_BARRIER_PURE_ONLY
 
 @interface RDNA4CommandSegment : NSObject {
 @public
@@ -33,6 +209,7 @@
     NSMutableArray *descriptorPools;
     NSArray *argumentSummaryAttempts;
     BOOL ended, submitted, retirementUnknown, done, hasWork, pruned, terminal, isComputeQueue, barrierClean, gfxInflightCounted;
+    garnet_seg_barrier_state_t barrierState;
     uint64_t argumentSubmissionEpoch;
     NSUInteger hostWritebackCopies;
     NSUInteger hostLinearWrites;
@@ -131,7 +308,7 @@
 - (void)rdna4ReleaseRenderHandles;
 @end
 
-@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect, _boundMultiRegion; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint64_t _boundSparseLo, _boundSparseHi; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; }
+@interface RDNA4ComputeEncoder : _MTLCommandEncoder { RDNA4CommandBuffer *_cb; BOOL _ended; NSString *_lbl; RDNA4ComputePipelineState *_pso; MTLComputePipelineReflection *_roReflection; RDNA4StageState _st; uint32_t _roWarn; NSMutableSet *_argumentResources, *_argumentWritable, *_samplerBindings; RDNA4ResourceBindings *_resourceBindings; BOOL _rbBorrowed, _resSnapDirty, _hasDispatched; uint64_t _texSyncedLo, _texSyncedHi; rdna4x_v4_stage_inputs_t *_v4In; NSUInteger _threadgroupBytes; NSUInteger _tgMemLengths[RDNA4_ICB_MAX_TG_MEM_INDICES]; uint32_t _tgLens32[RDNA4_ICB_MAX_TG_MEM_INDICES]; MTLRegion _stageInRegion; BOOL _hasStageInRegion; id<RDNA4CounterSampleBufferInternal> _csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS]; NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS]; uint32_t _nCsbEnd; VkPipeline _boundPipe; VkPipelineLayout _boundLayout; VkDescriptorSet _boundSet; uint32_t _boundLocal[3]; BOOL _boundIndirect, _boundMultiRegion; uint32_t _boundTgElems[RDNA4_WG_MAX_SLOTS]; uint32_t _boundTgCount; uint64_t _boundSparseLo, _boundSparseHi; uint32_t _boundPC[12]; BOOL _boundPCValid; uint64_t _compSegSerial; BOOL _compStateDirty; BOOL _boundPushValid; VkPipelineLayout _boundPushLayout; VkShaderStageFlags _boundPushStageMask; uint32_t _boundPushOff, _boundPushSize; uint8_t _boundPush[RDNA4X_V4_MAX_PUSH_BYTES]; NSUInteger _dispatchType; BOOL _pendingSerialBarrier; VkPipelineLayout _v4CompBindlessLayout, _v4CompSet0Layout; }
 - (instancetype)initWithCommandBuffer:(id)cb dispatchType:(NSUInteger)dispatchType;
 - (instancetype)initWithCommandBuffer:(id)cb compute:(int)dummy;
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLComputePassDescriptor *)d;
@@ -417,11 +594,28 @@ static inline void rdna4_ios_use(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL n
     rdna4_ios_usek(cb, t, needContents, write, 0);
 }
 
+@interface RDNA4CommandBuffer (GarnetBarrierInternal)
+- (VkCommandBuffer)rdna4TrackedVK;
+- (void)rdna4NotePendingBarrier:(uint8_t)dirtyBits;
+- (void)rdna4NoteFullBarrier;
+- (BOOL)rdna4HasPendingBarrierForCompute;
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute;
+- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative;
+- (void)rdna4FlushPendingBarrierForGraphics;
+- (void)rdna4FlushPendingBarrierForAll;
+- (void)rdna4FlushPendingBarrierForSegmentEnd:(RDNA4CommandSegment *)segment;
+- (BOOL)rdna4HasIOTouches;
+- (BOOL)rdna4BufferTouch:(RDNA4Buffer *)buf write:(BOOL)write endPass:(void (^)(void))endPass;
+- (void)rdna4SyncResourceNow:(id)resource;
+@end
+
 GARNET_INTERNAL_EXTERN id<RDNA4CounterSampleBufferInternal> rdna4_counter_buffer_check(
     id sampleBuffer, id expectedDevice, NSUInteger sampleIndex,
     BOOL checkIndex, NSString **whyOut);
 GARNET_INTERNAL_EXTERN BOOL rdna4_counter_pass_index_valid(
     id<RDNA4CounterSampleBufferInternal> csb, NSUInteger index);
 GARNET_INTERNAL_EXTERN void rdna4_schedule_drain_all(void);
+
+#endif /* !GARNET_COMMANDS_BARRIER_PURE_ONLY */
 
 #endif /* GARNET_COMMANDS_INTERNAL_H */

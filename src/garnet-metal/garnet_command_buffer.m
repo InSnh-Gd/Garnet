@@ -109,10 +109,11 @@ static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
         vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
         rdna4_full_barrier(cmd);
+        [cb rdna4NoteFullBarrier];
         return;
     }
     rdna4_full_barrier(cmd);
-    if ([t rdna4IOSLinear]) return;
+    if ([t rdna4IOSLinear]) { [cb rdna4NoteFullBarrier]; return; }
     IOSurfaceRef pathBIos = rdna4_vs_enabled() ? [t rdna4IOSRef] : NULL;
     const uint32_t pathBSeed = pathBIos ? IOSurfaceGetSeed(pathBIos) : 0u;
     rdna4_image_transition(cmd, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -120,6 +121,7 @@ static void rdna4_ios_upload(RDNA4CommandBuffer *cb, RDNA4Texture *t) {
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)[t width], (uint32_t)[t height], 1 } };
     vkCmdCopyBufferToImage(cmd, [t rdna4IOSBuffer], [t vkImage], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     rdna4_full_barrier(cmd);
+    [cb rdna4NoteFullBarrier];
     if (pathBIos) {
         [t rdna4PathBSetSeed:pathBSeed];
         rdna4_vs_note_pathb(NO);
@@ -224,6 +226,7 @@ GARNET_INTERNAL BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t, BO
         RDNA4Texture *x = [cb rdna4IOTex:d.flush];
         if (x && [x rdna4IsIOS]) {
             if (endPass) endPass();
+            [cb rdna4FlushPendingBarrierForAll];
             if (!rdna4_ios_writeback([cb vk], x)) {
                 [cb rdna4CBTraceSurface:x use:"writeback-refused"];
                 [cb rdna4Fail:@"IOSurface alias write-back destination is read-only"];
@@ -231,6 +234,7 @@ GARNET_INTERNAL BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t, BO
             }
             [cb rdna4NoteHostWriteback:x];
             rdna4_full_barrier([cb vk]);       // ... and the transfer write must be visible to whatever the GPU does next with those pages
+            [cb rdna4NoteFullBarrier];
             [cb rdna4IOUnwrite:x];             // the end-of-command-buffer write-back must not copy the (now older) image over a later writer
             atomic_fetch_add(&RDNA4LED.iaFlush, 1); did = YES;
         }
@@ -476,35 +480,41 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     if (!_curSegment->displaySourceReads) _curSegment->displaySourceReads = [NSMutableIndexSet indexSet];
     [_curSegment->displaySourceReads addIndex:sid];
 }
+static void rdna4_commit_stamp_object(NSHashTable *stamped, id o) {
+    if (!o || [stamped containsObject:o]) return;
+    if ([o respondsToSelector:@selector(rdna4CommitBegin)]) {
+        [stamped addObject:o];
+        [o rdna4CommitBegin];
+    }
+    if ([o isKindOfClass:[RDNA4Texture class]]) {
+        RDNA4Texture *tx = (RDNA4Texture *)o;
+        id root = [tx rootResource];
+        if (root && root != o) rdna4_commit_stamp_object(stamped, root);
+        id buf = [tx buffer];
+        if (buf && buf != o) rdna4_commit_stamp_object(stamped, buf);
+    }
+}
+static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet_seg_barrier_plan_t *p) {
+    if (!cmd || !p || !p->emit) return;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = p->src_access,
+        .dstAccessMask = p->dst_access,
+    };
+    vkCmdPipelineBarrier(cmd, p->src_stage, p->dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
+}
 - (void)rdna4CommitStampResources {
     NSHashTable *stamped = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
-    __block void (^track)(id);
-    void (^trackImpl)(id) = ^(id o) {
-        if (!o || [stamped containsObject:o]) return;
-        if ([o respondsToSelector:@selector(rdna4CommitBegin)]) {
-            [stamped addObject:o];
-            [o rdna4CommitBegin];
-        }
-        if ([o isKindOfClass:[RDNA4Texture class]]) {
-            RDNA4Texture *tx = (RDNA4Texture *)o;
-            id root = [tx rootResource];
-            if (root && root != o) track(root);
-            id buf = [tx buffer];
-            if (buf && buf != o) track(buf);
-        }
-    };
-    track = trackImpl;
-    for (id o in _refs) track(o);
-    for (id o in _iot) track(o);
-    for (id o in _residencyHeapResources) track(o);
+    for (id o in _refs) rdna4_commit_stamp_object(stamped, o);
+    for (id o in _iot) rdna4_commit_stamp_object(stamped, o);
+    for (id o in _residencyHeapResources) rdna4_commit_stamp_object(stamped, o);
     for (id<RDNA4ResidencySnapshotInternal> snap in _residencySnapshots) {
-        for (id o in [snap rdna4Allocations]) track(o);
+        for (id o in [snap rdna4Allocations]) rdna4_commit_stamp_object(stamped, o);
     }
     for (RDNA4CommandSegment *seg in _segments) {
-        for (id o in seg->commandRefs) track(o);
-        for (id o in seg->argumentRefs) track(o);
+        for (id o in seg->commandRefs) rdna4_commit_stamp_object(stamped, o);
+        for (id o in seg->argumentRefs) rdna4_commit_stamp_object(stamped, o);
     }
-    track = nil;
     os_unfair_lock_lock(&_commitLock);
     const int prev = atomic_load_explicit(&_commitState, memory_order_relaxed);
     if (prev == 0) {
@@ -943,7 +953,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     BOOL writes = _eventDirty.count != 0;
     [self rdna4FlushEventWrites:_curSegment->vk];
     if (_encErr) { if (err) *err = _encErr; return NO; }
-    if (!_curSegment->barrierClean) rdna4_full_barrier(_curSegment->vk);
+    [self rdna4FlushPendingBarrierForSegmentEnd:_curSegment];
     if (!rdna4_argument_summary_owners_encode(_curSegment->argumentIntents,
             _curSegment->vk, &_curSegment->argumentSummaryAttempts, err)) {
         if (!_encErr) _encErr = err && *err ? *err :
@@ -1160,7 +1170,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
 
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)vk {
     if (!_eventDirty.count) return;
-    if (_curSegment) _curSegment->barrierClean = NO;
+    if (_curSegment) {
+        _curSegment->barrierClean = NO;
+        garnet_seg_barrier_note_write(&_curSegment->barrierState, GARNET_SEG_DIRTY_FULL);
+    }
     // A CPU listener may touch the pages between segments, and a copy-path consumer
     // cannot wait for terminal completion. Make the pages current before the fence.
     RDNA4LOGR("segment boundary: host write-back for %lu IOSurface texture(s)", (unsigned long)_eventDirty.count);
@@ -1192,6 +1205,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     _hasEvents = YES;
     _native.blocked = true;
     rdna4_full_barrier(_vk);
+    [self rdna4NoteFullBarrier];
 }
 
 - (void)rdna4WaitForFence:(id)f {
@@ -1209,9 +1223,9 @@ RDNA4_DNR(RDNA4CommandBuffer)
         // Intra-CB or already-satisfied fence dependency is ordered by an in-CB barrier; avoid splitting segments or blocking queue pipelining.
         [self rdna4Retain:f];
         _curSegment->hasWork = YES;
-        _curSegment->barrierClean = YES;
         _native.blocked = true;
         rdna4_full_barrier(_vk);
+        [self rdna4NoteFullBarrier];
         return;
     }
     if (_mtl4Device) {
@@ -1225,6 +1239,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
         _hasEvents = YES;
         _native.blocked = true;
         rdna4_full_barrier(_vk);
+        [self rdna4NoteFullBarrier];
         return;
     }
     BOOL empty = !_curSegment->hasWork && !_curSegment->waits.count && !_curSegment->signals.count &&
@@ -1241,6 +1256,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     _hasEvents = YES;
     _native.blocked = true;
     rdna4_full_barrier(_vk);
+    [self rdna4NoteFullBarrier];
 }
 
 // MTLSharedEvent values live on the event. A plain MTLEvent has no public value API, so a weak token
@@ -1436,9 +1452,178 @@ RDNA4_DNR(RDNA4CommandBuffer)
 
 - (NSUInteger)protectionOptions { return _prot; }
 - (void)setProtectionOptions:(NSUInteger)o { _prot = o; RDNA4_ONCE("cb setProtectionOptions: recorded only (no protected content)"); }
-- (VkCommandBuffer)vk { _native.blocked = true; if (_curSegment) { _curSegment->hasWork = YES; _curSegment->barrierClean = NO; } return _vk; }
-- (VkCommandBuffer)rdna4BlitVK { if (_curSegment) { _curSegment->hasWork = YES; _curSegment->barrierClean = NO; } return _vk; }
-- (void)rdna4NoteEndBarrier { if (_curSegment) _curSegment->barrierClean = YES; }
+- (VkCommandBuffer)vk {
+    _native.blocked = true;
+    if (_curSegment) {
+        _curSegment->hasWork = YES;
+        _curSegment->barrierClean = NO;
+        garnet_seg_barrier_note_write(&_curSegment->barrierState, GARNET_SEG_DIRTY_FULL);
+    }
+    return _vk;
+}
+- (VkCommandBuffer)rdna4TrackedVK {
+    _native.blocked = true;
+    if (_curSegment) _curSegment->hasWork = YES;
+    return _vk;
+}
+- (VkCommandBuffer)rdna4BlitVK {
+    if (_curSegment) _curSegment->hasWork = YES;
+    return _vk;
+}
+- (void)rdna4NoteEndBarrier {
+    if (_curSegment) {
+        _curSegment->barrierClean = YES;
+        garnet_seg_barrier_reset(&_curSegment->barrierState);
+    }
+}
+- (void)rdna4NoteFullBarrier {
+    if (_curSegment) {
+        _curSegment->barrierClean = YES;
+        garnet_seg_barrier_reset(&_curSegment->barrierState);
+    }
+}
+- (void)rdna4NotePendingBarrier:(uint8_t)dirtyBits {
+    if (_curSegment && dirtyBits) {
+        _curSegment->barrierClean = NO;
+        garnet_seg_barrier_note_write(&_curSegment->barrierState, dirtyBits);
+    }
+}
+- (BOOL)rdna4HasPendingBarrierForCompute {
+    return _curSegment != nil &&
+        garnet_seg_barrier_needs_flush(&_curSegment->barrierState, GARNET_SEG_CONSUME_COMPUTE) != 0;
+}
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute {
+    if (!_curSegment || !cmd) return;
+    const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
+        &_curSegment->barrierState, GARNET_SEG_CONSUME_COMPUTE,
+        _curSegment->isComputeQueue ? 1 : 0, forceCompute ? 1 : 0);
+    rdna4_emit_seg_barrier_plan(cmd, &plan);
+}
+- (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative {
+    if (!_curSegment) return;
+    if (!garnet_seg_barrier_needs_flush(&_curSegment->barrierState, GARNET_SEG_CONSUME_TRANSFER)) return;
+    const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
+        &_curSegment->barrierState, GARNET_SEG_CONSUME_TRANSFER,
+        _curSegment->isComputeQueue ? 1 : 0, 0);
+    if (!plan.emit) return;
+    VkCommandBuffer cmd = preserveNative ? [self rdna4BlitVK] : [self rdna4TrackedVK];
+    rdna4_emit_seg_barrier_plan(cmd, &plan);
+}
+- (void)rdna4FlushPendingBarrierForGraphics {
+    if (!_curSegment) return;
+    if (!garnet_seg_barrier_needs_flush(&_curSegment->barrierState, GARNET_SEG_CONSUME_GRAPHICS)) return;
+    const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
+        &_curSegment->barrierState, GARNET_SEG_CONSUME_GRAPHICS,
+        _curSegment->isComputeQueue ? 1 : 0, 0);
+    if (!plan.emit) return;
+    VkCommandBuffer cmd = [self rdna4TrackedVK];
+    rdna4_emit_seg_barrier_plan(cmd, &plan);
+}
+- (void)rdna4FlushPendingBarrierForAll {
+    if (!_curSegment) return;
+    const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
+        &_curSegment->barrierState, GARNET_SEG_CONSUME_SEGMENT_END,
+        _curSegment->isComputeQueue ? 1 : 0, 0);
+    if (!plan.emit) return;
+    VkCommandBuffer cmd = [self rdna4TrackedVK];
+    rdna4_emit_seg_barrier_plan(cmd, &plan);
+    _curSegment->barrierClean = YES;
+}
+- (void)rdna4FlushPendingBarrierForSegmentEnd:(RDNA4CommandSegment *)segment {
+    if (!segment || !segment->vk) return;
+    const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
+        &segment->barrierState, GARNET_SEG_CONSUME_SEGMENT_END,
+        segment->isComputeQueue ? 1 : 0, 0);
+    if (plan.emit) {
+        rdna4_emit_seg_barrier_plan(segment->vk, &plan);
+    } else if (!segment->barrierClean && segment->hasWork) {
+        rdna4_full_barrier(segment->vk);
+    }
+    segment->barrierClean = YES;
+}
+- (BOOL)rdna4HasIOTouches {
+    return _iot.count != 0;
+}
+- (BOOL)rdna4BufferTouch:(RDNA4Buffer *)buf write:(BOOL)write endPass:(void (^)(void))endPass {
+    if (!buf || !_iot.count || _ended || _encErr) return NO;
+    const BOOL acts = rdna4_ioalias_acts();
+    RDNA4Heap *bufHeap = [buf rdna4ResourceHeap];
+    const VkBuffer bvk = [buf vkBuffer];
+    const uint64_t bOff = [buf rdna4VkOffset];
+    const uint64_t bLen = (uint64_t)[buf length];
+    BOOL didEndPass = NO, touched = NO;
+    for (RDNA4Texture *t in _iot) {
+        if (![t rdna4IsIOS] || [t rdna4IOSLinear]) continue;
+        id tb = [t buffer];
+        if (!tb) continue;
+        BOOL match = (tb == buf);
+        if (!match && bufHeap && [t rdna4ResourceHeap] == bufHeap) match = YES;
+        if (!match && bvk != VK_NULL_HANDLE && [t rdna4IOSBuffer] == bvk) {
+            const uint64_t tOff = [t rdna4IOSOffset];
+            const uint64_t tSpan = (uint64_t)[t rdna4IOSBytesPerRow] * (uint64_t)[t height];
+            if (bOff < tOff + tSpan && tOff < bOff + bLen) match = YES;
+        }
+        if (!match) continue;
+        touched = YES;
+        uint32_t sid = 0; uint64_t off = 0;
+        [t rdna4AliasKey:&sid off:&off];
+        const rdna4ia_act d = rdna4ia_touch(&_ia, sid, off, (uintptr_t)(__bridge void *)buf,
+                                            0, 1, write ? 1 : 0);
+        if (!acts && [t rdna4IOSRef]) continue;
+        if (d.flush) {
+            RDNA4Texture *x = [self rdna4IOTex:d.flush];
+            if (x && [x rdna4IsIOS]) {
+                if (endPass && !didEndPass) { endPass(); didEndPass = YES; }
+                [self rdna4EnsureGfxSegment];
+                if (_encErr) return touched;
+                [self rdna4FlushPendingBarrierForAll];
+                VkCommandBuffer cmd = [self vk];
+                if (!rdna4_ios_writeback_ex(cmd, x, YES)) {
+                    [self rdna4CBTraceSurface:x use:"writeback-refused"];
+                    [self rdna4Fail:@"buffer-backed texture write-back destination is read-only"];
+                    return touched;
+                }
+                [self rdna4NoteHostWriteback:x];
+                rdna4_full_barrier(cmd);
+                [self rdna4NoteFullBarrier];
+                [self rdna4IOUnwrite:x];
+                atomic_fetch_add(&RDNA4LED.iaFlush, 1);
+            }
+        } else if (write) {
+            [self rdna4IOUnwrite:t];
+        }
+    }
+    return touched;
+}
+- (void)rdna4SyncResourceNow:(id)resource {
+    if (!resource || !_iot.count || _ended || _encErr) return;
+    if ([resource isKindOfClass:[RDNA4Buffer class]]) {
+        [self rdna4BufferTouch:(RDNA4Buffer *)resource write:NO endPass:nil];
+        return;
+    }
+    if ([resource isKindOfClass:[RDNA4Texture class]]) {
+        RDNA4Texture *t = [(RDNA4Texture *)resource rootResource];
+        if ([t rdna4IsIOS] && ![t rdna4IOSLinear] && [_eventDirty containsObject:t]) {
+            [self rdna4EnsureGfxSegment];
+            if (_encErr) return;
+            [self rdna4FlushPendingBarrierForAll];
+            VkCommandBuffer cmd = [self vk];
+            if (!rdna4_ios_writeback_ex(cmd, t, YES)) {
+                [self rdna4CBTraceSurface:t use:"writeback-refused"];
+                [self rdna4Fail:@"synchronizeResource write-back destination is read-only"];
+                return;
+            }
+            [self rdna4NoteHostWriteback:t];
+            rdna4_full_barrier(cmd);
+            [self rdna4NoteFullBarrier];
+            uint32_t sid = 0; uint64_t off = 0;
+            [t rdna4AliasKey:&sid off:&off];
+            rdna4ia_r *ir = rdna4ia_range(&_ia, sid, off);
+            if (ir && ir->writer == (uintptr_t)(__bridge void *)t) ir->dirty = 0;
+            [self rdna4IOUnwrite:t];
+        }
+    }
+}
 - (id)rdna4TrackFXEncoder:(id)encoder {
     if (!rdna4_is_ws()) _fxEncoder = encoder;
     return encoder;

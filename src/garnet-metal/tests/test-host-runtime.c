@@ -18,6 +18,9 @@
 #include "garnet_hotswap.h"
 #include "garnet_devcaps.h"
 #include "garnet_res_complete.h"
+#include "garnet_ioalias.h"
+#define GARNET_COMMANDS_BARRIER_PURE_ONLY 1
+#include "garnet_commands_internal.h"
 
 static unsigned g_checks, g_fails;
 
@@ -1068,6 +1071,142 @@ static void suite_res_complete(void) {
     garnet_res_waiter_destroy(&w);
 }
 
+static void suite_seg_barrier(void) {
+    garnet_seg_barrier_state_t s;
+    garnet_seg_barrier_reset(&s);
+
+    // Clean segment emits no barriers for any consumer.
+    CHECK("seg_barrier clean no flush",
+          !garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_COMPUTE) &&
+          !garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_TRANSFER) &&
+          !garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_GRAPHICS) &&
+          !garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_SEGMENT_END));
+    garnet_seg_barrier_plan_t p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_SEGMENT_END, 0, 0);
+    CHECK("seg_barrier clean segment end noop", p.emit == 0);
+
+    // Compute -> Compute stays strictly in COMPUTE_SHADER (no CB/DB or ALL_COMMANDS stall).
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_COMPUTE);
+    CHECK("seg_barrier compute dirty needs flush",
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_COMPUTE) == 1);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 0);
+    CHECK("seg_barrier compute->compute narrow",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.dst_access == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT));
+    // Second compute consume without new write is a no-op unless forced.
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 0);
+    CHECK("seg_barrier compute repeat clean", p.emit == 0);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 1);
+    CHECK("seg_barrier compute forced serial",
+          p.emit == 1 && p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT);
+
+    // Compute -> Transfer (read-only) -> Compute chains availability through TRANSFER for L0/L1 visibility.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_COMPUTE);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_TRANSFER, 0, 0);
+    CHECK("seg_barrier compute->transfer",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.dst_access == (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+    CHECK("seg_barrier compute still stale after transfer-only flush",
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_COMPUTE) == 1 &&
+          garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_TRANSFER) == 0);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_COMPUTE, 0, 0);
+    CHECK("seg_barrier visibility chain transfer->compute",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.src_access == 0 &&
+          p.dst_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          (p.dst_access & VK_ACCESS_SHADER_READ_BIT) != 0);
+
+    // Transfer -> Transfer (mipgen / multi-slice copy) stays transfer-only.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_TRANSFER);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_TRANSFER, 0, 0);
+    CHECK("seg_barrier transfer->transfer",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.src_access == VK_ACCESS_TRANSFER_WRITE_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.dst_access == (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+
+    // Transfer -> Graphics flushes to ALL_GRAPHICS without ALL_COMMANDS.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_TRANSFER);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_GRAPHICS, 0, 0);
+    CHECK("seg_barrier transfer->graphics",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+          p.dst_stage == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT &&
+          (p.dst_access & (VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT)) != 0);
+
+    // Compute queue segment-end never emits graphics-only stages.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_COMPUTE);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_SEGMENT_END, 1, 0);
+    CHECK("seg_barrier compute-queue segment end valid stages",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          p.dst_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT) &&
+          (p.dst_access & VK_ACCESS_HOST_READ_BIT) != 0 &&
+          (p.dst_stage & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) == 0);
+    CHECK("seg_barrier segment end clears all state",
+          !garnet_seg_barrier_needs_flush(&s, GARNET_SEG_CONSUME_SEGMENT_END));
+
+    // GFX queue compute-only segment-end keeps narrow COMPUTE src (avoids CB/DB flush).
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_COMPUTE);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_SEGMENT_END, 0, 0);
+    CHECK("seg_barrier gfx-queue compute segment end narrow src",
+          p.emit == 1 &&
+          p.src_stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+          p.src_access == VK_ACCESS_SHADER_WRITE_BIT &&
+          p.dst_stage == (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT) &&
+          (p.dst_access & VK_ACCESS_HOST_READ_BIT) != 0);
+
+    // Full dirty on compute queue clamps src stages cleanly.
+    garnet_seg_barrier_reset(&s);
+    garnet_seg_barrier_note_write(&s, GARNET_SEG_DIRTY_FULL);
+    p = garnet_seg_barrier_consume(&s, GARNET_SEG_CONSUME_COMPUTE, 1, 0);
+    CHECK("seg_barrier full on compute queue clamped",
+          p.emit == 1 &&
+          p.src_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) &&
+          (p.src_stage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0);
+
+    // Intra-CB buffer-backed copy-path-b texture <-> buffer aliasing (RAW 410 scenarios).
+    rdna4ia ia;
+    rdna4ia_init(&ia);
+    const uintptr_t texA = 0x1001u, texB = 0x1002u, bufA = 0x2001u, bufB = 0x2002u;
+    const uint64_t offA = 0x100000u, offB = 0x200000u;
+    // Scenario 1 (Texture write -> Buffer read): texB writes, then bufB reads -> must flush texB now.
+    rdna4ia_act a = rdna4ia_touch(&ia, 0, offB, texB, 1, 1, 1);
+    CHECK("raw410 texB first touch uploads", a.flush == 0 && a.upload == 1);
+    a = rdna4ia_touch(&ia, 0, offB, bufB, 0, 1, 0);
+    CHECK("raw410 bufB read flushes dirty texB", a.flush == texB);
+    uintptr_t dirty[4] = {0};
+    CHECK("raw410 texB no longer dirty after flush", rdna4ia_dirty(&ia, dirty, 4) == 0);
+    // Scenario 2 (Ping-pong clobber): texA touched writable, then bufA overwritten -> flushes texA and clears dirty.
+    a = rdna4ia_touch(&ia, 0, offA, texA, 1, 1, 1);
+    CHECK("raw410 texA dirty before bufA write", rdna4ia_dirty(&ia, dirty, 4) == 1 && dirty[0] == texA);
+    a = rdna4ia_touch(&ia, 0, offA, bufA, 0, 1, 1);
+    CHECK("raw410 bufA overwrite flushes texA and clears dirty",
+          a.flush == texA && rdna4ia_dirty(&ia, dirty, 4) == 0);
+    // Scenario 3 (Buffer write -> Texture re-read): texA must re-upload after bufA write.
+    a = rdna4ia_touch(&ia, 0, offA, texA, 1, 1, 0);
+    CHECK("raw410 texA re-read after bufA write forces re-upload",
+          a.flush == 0 && a.upload == 1 && a.reupload == 1);
+    // Repeated read of texA without intervening bufA write does not re-upload.
+    a = rdna4ia_touch(&ia, 0, offA, texA, 1, 1, 0);
+    CHECK("raw410 texA repeated read skips re-upload", a.flush == 0 && a.upload == 0);
+    rdna4ia_destroy(&ia);
+}
+
 int main(void) {
     suite_query_caps();
     suite_t1();
@@ -1078,6 +1217,7 @@ int main(void) {
     suite_hotswap();
     suite_devcaps();
     suite_res_complete();
+    suite_seg_barrier();
     printf("test-host-runtime: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

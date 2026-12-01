@@ -783,6 +783,7 @@ RDNA4_DNR(RDNA4RenderEncoder)
     // attachments into the segment that actually records the pass.
     if (!_resClean || _snapBaseHandles != _baseHandles || _snapFetchHandles != _fetchHandles) [self rdna4SnapshotResources];
     if (continuationHandles) [_cb rdna4RetainEncoded:continuationHandles];
+    [_cb rdna4FlushPendingBarrierForGraphics];
     vkCmdBeginRenderPass([_cb vk], &rbi, VK_SUBPASS_CONTENTS_INLINE);
     if (!_begun) for (uint32_t index = 0; index < _na; index++)
         if (sc->ads[index].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
@@ -928,6 +929,7 @@ RDNA4_DNR(RDNA4RenderEncoder)
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
     _cleanFastOk = NO;
     rdna4_full_barrier([_cb vk]);
+    [_cb rdna4NoteFullBarrier];
     RDNA4_ONCE("render encoder %s: render pass split + full barrier", what);
 }
 - (void)memoryBarrierWithScope:(NSUInteger)sc afterStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)sc; (void)a; (void)b; [self rdna4Barrier:"memoryBarrierWithScope:"]; }
@@ -1273,7 +1275,7 @@ RDNA4_ENCODER_SHARED
         _vbDirtyMask &= ~boundMask;
     }
     uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
-    uint8_t stackArg[4096];
+    uint8_t stackArg[512];
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 render push constant block exceeds 256 bytes"]; return NO; }
     if (plan->push_range_size > 0u)
@@ -1423,7 +1425,39 @@ RDNA4_ENCODER_SHARED
     } else vkp = [_pso pipelineForTopology:topo cull:cull front:front ds:dk rflags:rflags];
     if (!vkp) { [_cb rdna4Fail:@"cannot build a pipeline variant for this draw"]; return NO; }
     const BOOL fallback = _psoFast.isFallback != 0;
+    BOOL wroteBufForIO = NO;
     if (!fallback) {
+        if ([_cb rdna4HasIOTouches]) {
+            void (^endPassForBuf)(void) = ^{
+                if (self->_inPass) {
+                    [self rdna4EndPass];
+                    RDNA4LOGR("render pass split: buffer-backed texture synced for draw buffer");
+                }
+            };
+            for (uint32_t m = sc->sv.bufMask; m; ) {
+                unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
+                RDNA4Buffer *b = sc->sv.buf[i].b;
+                if (b) {
+                    const BOOL w = ((sc->sv.roBufMask & (1u << i)) == 0u && ![b rdna4HostReadOnly]);
+                    if ([_cb rdna4BufferTouch:b write:w endPass:endPassForBuf] && w) wroteBufForIO = YES;
+                }
+            }
+            if (hasFrag) {
+                for (uint32_t m = sc->sf.bufMask; m; ) {
+                    unsigned i = (unsigned)__builtin_ctz(m); m &= m - 1u;
+                    RDNA4Buffer *b = sc->sf.buf[i].b;
+                    if (b) {
+                        const BOOL w = ((sc->sf.roBufMask & (1u << i)) == 0u && ![b rdna4HostReadOnly]);
+                        if ([_cb rdna4BufferTouch:b write:w endPass:endPassForBuf] && w) wroteBufForIO = YES;
+                    }
+                }
+            }
+            if (wroteBufForIO) {
+                _drawDirty |= GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_FTEX;
+                _cleanFastOk = NO;
+            }
+            if ([_cb rdna4Error]) return NO;
+        }
         if (!_dcOn || rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_VTEX, GARNET_DRAW_DIRTY_VSTAGE, 0)) {
             uint64_t m = sc->sv.texMaskLo;
             while (m) {
@@ -1631,8 +1665,8 @@ RDNA4_ENCODER_SHARED
                                                        (gplDyn ? GARNET_DYN_DS_OP : 0u) |
                                                        (_psoFast.hasDepth ? GARNET_DYN_DEPTHBIAS : 0u)) : 0u);
             _dynReqMask = reqDyn;
-            _drawDirty = 0u;
-            _cleanFastOk = _inPass && !_fetch && !_hasDispAtt && !_occ &&
+            _drawDirty = wroteBufForIO ? (GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_FTEX) : 0u;
+            _cleanFastOk = !wroteBufForIO && _inPass && !_fetch && !_hasDispAtt && !_occ &&
                            !fallback && !_psoFast.isTess && !_psoFast.isMesh &&
                            !_hasSamplePos && (_dynDirty & reqDyn) == 0u && !_argumentResources && !_argumentWritable;
         } else {
@@ -1698,7 +1732,12 @@ RDNA4_ENCODER_SHARED
     }
     // A shader in an earlier draw may have generated these arguments.
     if (_inPass) [self rdna4EndPass];
+    if ([_cb rdna4HasIOTouches]) {
+        [_cb rdna4BufferTouch:(RDNA4Buffer *)buffer write:NO endPass:nil];
+        if ([_cb rdna4Error]) return NO;
+    }
     rdna4_full_barrier([_cb vk]);
+    [_cb rdna4NoteFullBarrier];
     _dvc = 0;
     return YES;
 }
@@ -1721,6 +1760,10 @@ RDNA4_ENCODER_SHARED
         [_cb rdna4Fail:@"index buffer Vulkan offset must be a multiple of the index size"]; return;
     }
     if (![self rdna4IndirectBuffer:buffer offset:off bytes:sizeof(VkDrawIndexedIndirectCommand)]) return;
+    if ([_cb rdna4HasIOTouches]) {
+        [_cb rdna4BufferTouch:(RDNA4Buffer *)ib write:NO endPass:nil];
+        if ([_cb rdna4Error]) return;
+    }
     if (![self rdna4PrepareDraw:rdna4_topo(t)]) return;
     [_cb rdna4RetainEncoded:ib];
     [_cb rdna4RetainEncoded:buffer];
@@ -1756,6 +1799,12 @@ RDNA4_ENCODER_SHARED
             }
         }
         return;
+    }
+    if ([_cb rdna4HasIOTouches]) {
+        [_cb rdna4BufferTouch:(RDNA4Buffer *)ib write:NO endPass:^{
+            if (self->_inPass) [self rdna4EndPass];
+        }];
+        if ([_cb rdna4Error]) return;
     }
     if (![self rdna4PrepareDraw:rdna4_topo(t)]) return;
     [_cb rdna4RetainEncoded:ib];
@@ -1925,7 +1974,7 @@ RDNA4_ENCODER_SHARED
         atomic_fetch_add(&RDNA4DO.pipesSkipped, _sc->dc.pipesSkipped); atomic_fetch_add(&RDNA4DO.pipesBound, _sc->dc.pipesBound); atomic_fetch_add(&RDNA4DO.pcHits, _sc->dc.pcHits);
     }
     if (_inPass) { [self rdna4EndPass]; }
-    if ([self rdna4ResolveAll]) rdna4_full_barrier([_cb vk]);   // bundle 10: multisample resolve runs outside the pass; non-resolve passes already ran deps[1] at vkCmdEndRenderPass
+    if ([self rdna4ResolveAll]) { rdna4_full_barrier([_cb vk]); [_cb rdna4NoteFullBarrier]; }   // bundle 10: multisample resolve runs outside the pass; non-resolve passes already ran deps[1] at vkCmdEndRenderPass
     if (_nCsbEnd) {
         BOOL cbOk = ![_cb rdna4Error];
         for (uint32_t k = 0; k < _nCsbEnd; k++) {

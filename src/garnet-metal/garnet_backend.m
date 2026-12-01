@@ -1391,6 +1391,7 @@ GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     if (RDNA4R.atomicInt64) f |= RDNA4X_V4_FEAT_INT64_ATOMICS;
     if (RDNA4R.barycentric) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC;
     if (RDNA4R.shaderResourceResidency) f |= RDNA4X_V4_FEAT_SHADER_RESOURCE_RESIDENCY;
+    if (RDNA4R.fragInterlock) f |= RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
     if (RDNA4MatrixCaps.count) {
         f |= RDNA4X_V4_FEAT_VULKAN_MEMORY_MODEL;
         if (RDNA4R.tensorMatrixWave32) f |= RDNA4X_V4_FEAT_COOPERATIVE_MATRIX;
