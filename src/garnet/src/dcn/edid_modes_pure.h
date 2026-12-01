@@ -247,6 +247,52 @@ inline bool ctaVicTiming(uint8_t vic, DetailedTiming &out) {
     return false;
 }
 
+struct CtaColorCaps {
+    bool bt2020rgb;   // CTA-861 Colorimetry DB (ext 0x05) byte 2 bit 7 (BT.2020 RGB)
+    uint8_t eotfMask; // CTA-861 HDR Static Metadata DB (ext 0x06) byte 2[5:0] (bit 2 = ST.2084 PQ)
+    uint8_t smdMask;  // CTA-861 HDR Static Metadata DB (ext 0x06) byte 3 (bit 0 = Type 1)
+    uint8_t maxLum;   // Desired Content Max Luminance code (0 if omitted)
+    uint8_t maxFall;  // Desired Content Max Frame-Average Luminance code (0 if omitted)
+    uint8_t minLum;   // Desired Content Min Luminance code (0 if omitted)
+};
+
+// Parse CTA-861 extended data blocks 0x05 (Colorimetry) and 0x06 (HDR Static Metadata)
+// across all valid CTA extension blocks in an EDID blob.
+inline void parseCtaColorCaps(const uint8_t *edid, size_t len, CtaColorCaps *out) {
+    if (!out) return;
+    *out = CtaColorCaps{};
+    if (!edid || len < BlockSize * 2u || !baseBlockValid(edid)) return;
+    const size_t blocks = len / BlockSize;
+    const size_t declared = static_cast<size_t>(edid[126]) + 1u;
+    const size_t limit = (blocks < declared) ? blocks : declared;
+    for (size_t blkIdx = 1u; blkIdx < limit; ++blkIdx) {
+        const uint8_t *ext = edid + blkIdx * BlockSize;
+        if (ext[0] != 0x02u || !blockChecksumOk(ext)) continue;
+        const size_t dtdStart = ext[2];
+        if (dtdStart <= 4u || dtdStart > BlockSize - 1u) continue;
+        size_t pos = 4u;
+        while (pos < dtdStart) {
+            const uint8_t hdr = ext[pos];
+            const uint8_t tag = (hdr >> 5) & 0x07u;
+            const size_t dbLen = hdr & 0x1Fu;
+            if (pos + 1u + dbLen > dtdStart) break;
+            if (tag == 7u && dbLen >= 1u) {
+                const uint8_t extTag = ext[pos + 1u];
+                if (extTag == 0x05u && dbLen >= 3u) {
+                    if ((ext[pos + 2u] & 0x80u) != 0u) out->bt2020rgb = true;
+                } else if (extTag == 0x06u && dbLen >= 3u) {
+                    out->eotfMask |= static_cast<uint8_t>(ext[pos + 2u] & 0x3Fu);
+                    out->smdMask |= ext[pos + 3u];
+                    if (dbLen >= 4u) out->maxLum = ext[pos + 4u];
+                    if (dbLen >= 5u) out->maxFall = ext[pos + 5u];
+                    if (dbLen >= 6u) out->minLum = ext[pos + 6u];
+                }
+            }
+            pos += 1u + dbLen;
+        }
+    }
+}
+
 inline size_t parseCtaVics(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
     if (!ext || !out || maxOut == 0u || ext[0] != 0x02u || !blockChecksumOk(ext)) return 0u;
     const size_t dtdStart = ext[2];

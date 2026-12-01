@@ -436,6 +436,11 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	if (rdna4m6_latched_on()) flags |= RDNA4N_SCANQ_M6;       // 0.0.659 (M6): the bundle's second channel for the latch (the nub property is the first)
 	if (rdna4m6_latched_on() && rdna4m6flip_latched_on() && rdna4m6flip1_latched_on()) flags |= RDNA4N_SCANQ_M6FLIP1;   // 0.0.662 (Stage 2): garnet-m6flip1=1 as well: ABI 1.12's instance 1 (the monitor A) is live
 	if (rdna4m6_latched_on() && rdna4m6flip_latched_on()) flags |= RDNA4N_SCANQ_M6FLIP;   // 0.0.661 (M6 Stage 1b): garnet-m6flip=1 (with garnet-m6=1) is latched ON: ABI 1.11's selectors 22..26 (instance 2) are live
+	uint32_t hdrRefWhite = 0u;
+	if (garnet_primary_fb_hdr_state(&hdrRefWhite)) {
+		flags |= RDNA4N_SCANQ_HDR10;
+		o->hdr_ref_white_nits = hdrRefWhite;
+	}
 	o->pix_clk_khz = (uint32_t)(pixHz / 1000ull);
 	o->refresh_mhz = (uint32_t)refresh_mhz(pixHz, td.h_total, td.v_total);
 	o->pitch_px = g.pitchPx; o->hubp_format = g.fmt; o->sw_mode = g.sw; o->otg = otg >= 0 ? (uint32_t)otg : 0xFFFFFFFFu;

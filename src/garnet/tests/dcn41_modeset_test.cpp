@@ -50,6 +50,8 @@ struct MockDcn {
 	uint32_t totalWrites = 0u;
 	uint32_t deniedWrites = 0u;
 	uint8_t vpgPps[128] {};
+	uint8_t vpgSlots[15][36] {};
+	uint32_t vpgSlotWrites[15] {};
 	uint32_t vpgAccessIdx = 0u;
 	bool vpgPpsValid = false;
 
@@ -311,6 +313,13 @@ struct MockDcn {
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Vpg0PacketData + db) {
 			const uint32_t pkt = vpgAccessIdx / 9u;
 			const uint32_t w = vpgAccessIdx % 9u;
+			if (pkt < 15u && w < 9u) {
+				vpgSlots[pkt][w * 4u + 0u] = static_cast<uint8_t>(val & 0xffu);
+				vpgSlots[pkt][w * 4u + 1u] = static_cast<uint8_t>((val >> 8) & 0xffu);
+				vpgSlots[pkt][w * 4u + 2u] = static_cast<uint8_t>((val >> 16) & 0xffu);
+				vpgSlots[pkt][w * 4u + 3u] = static_cast<uint8_t>((val >> 24) & 0xffu);
+				if (w == 8u) ++vpgSlotWrites[pkt];
+			}
 			if (pkt >= 11u && pkt <= 14u && w >= 1u && w <= 8u) {
 				const size_t base = static_cast<size_t>(pkt - 11u) * 32u + static_cast<size_t>(w - 1u) * 4u;
 				vpgPps[base + 0u] = static_cast<uint8_t>(val & 0xffu);
@@ -464,7 +473,7 @@ void testPlanModeTiers() {
 	const auto p160 = rdna4modeset::planMode(t160, dpcd, kDispMax, kDppMax);
 	assert(p160.tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
 	assert(p160.useDsc && p160.useFec && p160.targetLinkRate == 0x1eu);
-	assert(p160.dscSlicesH == 4u && p160.dscSliceHeight == 108u && p160.dscBppX16 == 192u);
+	assert(p160.dscSlicesH == 4u && p160.dscSliceHeight == 108u && p160.dscBppX16 == 240u); // 15.0 bpp fits HBR3 4-lane
 
 	// Fail closed when DSC is disabled or clock ceiling is too low
 	const auto p160NoDsc = rdna4modeset::planMode(t160, dpcd, kDispMax, kDppMax, true, false);
@@ -1412,6 +1421,97 @@ void testTenBitSdrLinkAndPlaneFormat() {
 	}
 }
 
+void testMultiBppDscAndHdr10Signaling() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+	const auto out = makeOut();
+	const uint32_t db = out.dig * rdna4modeset::kSeg2DigStride;
+
+	// 1. Multi-bpp DSC planner steps through {15, 12, 10, 8} bpp as link capacity tightens.
+	{
+		auto dHbr2 = makeMiMonitorDpcd(0x14u);
+		dHbr2.maxLinkRate = 0x14u; // 4-lane HBR2: 17.28 Gbps raw, ~16.43 Gbps after FEC+2% margin
+		const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+		const auto t144 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 144u, 352000u, 1420000000ULL);
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const auto p120 = rdna4modeset::planMode(t120, dHbr2, kDispMax, kDppMax, true, true, 10u, 10u);
+		const auto p144 = rdna4modeset::planMode(t144, dHbr2, kDispMax, kDppMax, true, true, 10u, 10u);
+		const auto p160 = rdna4modeset::planMode(t160, dHbr2, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p120.useDsc && p120.bpc == 10u && p120.dscBppX16 == 15u * 16u);
+		assert(p144.useDsc && p144.bpc == 10u && p144.dscBppX16 == 12u * 16u);
+		assert(p160.useDsc && p160.bpc == 10u && p160.dscBppX16 == 10u * 16u);
+
+		// 2-lane HBR3 (~12.32 Gbps usable) at 4K@144Hz (~1278 MHz) steps down to 8 bpp!
+		auto d2Lane = makeMiMonitorDpcd(0x1eu);
+		d2Lane.maxLaneCount = 2u;
+		d2Lane.curLaneCountSet = 2u;
+		const auto p8 = rdna4modeset::planMode(t144, d2Lane, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p8.useDsc && p8.bpc == 10u && p8.dscBppX16 == 8u * 16u);
+	}
+
+	// 2. HDR10 enter/exit with DPCD 0x2210 bit 3 = 1 vs 0, preserving PPS slots 11..14, and rollback restore.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x14u);
+		d.dprxFeature = 0x08u; // VSC SDP colorimetry supported
+		const auto hw = mock.makeHw();
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const auto r160 = rdna4modeset::applyMode(hw, out, d, t160, kDispMax, kDppMax, true, true, false, 10u, 10u, 1);
+		assert(r160.status == rdna4modeset::kOk && r160.bpcUsed == 10u && r160.dscBppX16 == 15u * 16u);
+		uint8_t ppsBefore[128] {};
+		memcpy(ppsBefore, mock.vpgPps, sizeof(ppsBefore));
+		const uint32_t ppsWritesBefore = mock.vpgSlotWrites[11] + mock.vpgSlotWrites[12] +
+		                                 mock.vpgSlotWrites[13] + mock.vpgSlotWrites[14];
+
+		bool usedVsc = false;
+		const auto meta = rdna4modeset::defaultBt2020HdrMeta();
+		assert(rdna4modeset::enterHdr10Signaling(hw, out, d, 10u, meta, &usedVsc));
+		assert(usedVsc);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] &
+		        (rdna4modeset::kDpSecStreamEnable | rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecGsp0Enable)) ==
+		       (rdna4modeset::kDpSecStreamEnable | rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecGsp0Enable));
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] & rdna4modeset::kDpMsaMiscVscColorimetry) != 0u);
+		assert(mock.vpgSlots[0][1] == 0x07u && mock.vpgSlots[0][20] == 0x06u && mock.vpgSlots[0][21] == 0x02u);
+		assert(mock.vpgSlots[3][1] == 0x87u && mock.vpgSlots[3][6] == 0x02u); // PQ EOTF=2
+		assert(memcmp(ppsBefore, mock.vpgPps, sizeof(ppsBefore)) == 0);
+		assert(mock.vpgSlotWrites[11] + mock.vpgSlotWrites[12] + mock.vpgSlotWrites[13] + mock.vpgSlotWrites[14] ==
+		       ppsWritesBefore);
+
+		// Snapshot rollback during a failed 8-bpc mode switch restores exact DP_SEC_CNTL and DP_MSA_MISC.
+		const uint32_t secBefore = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db];
+		const uint32_t miscBefore = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db];
+		mock.injectFrameStall = true;
+		const auto t60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		const auto rFail = rdna4modeset::applyMode(hw, out, d, t60, kDispMax, kDppMax, true, true, false, 8u, 8u, 0);
+		assert(rFail.status == rdna4modeset::kRateMismatch && rFail.rolledBack);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] == secBefore);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] == miscBefore);
+		mock.injectFrameStall = false;
+
+		// Exit HDR10 sends EOTF=0, clears GSP3/GSP0/MISC1 bit6, preserves STREAM_ENABLE + PPS slots.
+		assert(rdna4modeset::exitHdr10Signaling(hw, out, 1000u));
+		assert(mock.vpgSlots[3][6] == 0x00u); // EOTF=0
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] &
+		        (rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecGsp0Enable)) == 0u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] & rdna4modeset::kDpSecStreamEnable) != 0u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] & rdna4modeset::kDpMsaMiscVscColorimetry) == 0u);
+		assert(memcmp(ppsBefore, mock.vpgPps, sizeof(ppsBefore)) == 0);
+		assert(mock.deniedWrites == 0u);
+
+		// Without DPCD 0x2210 bit 3: uploads HDR slot 3 only, omits VSC slot 0 and MISC1 bit 6.
+		d.dprxFeature = 0x00u;
+		const uint32_t slot0Before = mock.vpgSlotWrites[0];
+		assert(rdna4modeset::enterHdr10Signaling(hw, out, d, 10u, meta, &usedVsc));
+		assert(!usedVsc);
+		assert(mock.vpgSlotWrites[0] == slot0Before);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] & rdna4modeset::kDpSecGsp0Enable) == 0u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] & rdna4modeset::kDpSecGsp3Enable) != 0u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] & rdna4modeset::kDpMsaMiscVscColorimetry) == 0u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1426,6 +1526,7 @@ int main() {
 	testModesetWaitPureAndBlankIdle();
 	testParameterizedLinkAndDowngradeFallback();
 	testTenBitSdrLinkAndPlaneFormat();
+	testMultiBppDscAndHdr10Signaling();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

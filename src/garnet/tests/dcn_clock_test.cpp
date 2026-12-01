@@ -44,6 +44,12 @@ static void scan_read_geom(ScanGeom *g) { *g = geometry; }
 static bool rdna4m6_latched_on() { return false; }
 static bool rdna4m6flip_latched_on() { return false; }
 static bool rdna4m6flip1_latched_on() { return false; }
+static bool mockHdrActive = false;
+static uint32_t mockHdrRefWhite = 0u;
+static bool garnet_primary_fb_hdr_state(uint32_t *refWhite) {
+    if (refWhite) *refWhite = mockHdrActive ? mockHdrRefWhite : 0u;
+    return mockHdrActive;
+}
 namespace rdna4native { constexpr uint32_t kGateOn = 1; }
 namespace amdgpu {
 struct NativeState { uint32_t gate; };
@@ -191,6 +197,13 @@ int main() {
     expect(!(query.flags & RDNA4N_SCANQ_DTO_VALID) && !query.refresh_mhz, "mixed-mode query exposes no valid clock or refresh");
     expect(scanQuery(&query) == 0 && query.h_total == 2720 && query.v_total == 1525 &&
            query.pix_clk_khz == 497750 && query.refresh_mhz == 119997, "query recovers with coherent 120 Hz values");
+    expect(!(query.flags & RDNA4N_SCANQ_HDR10) && query.hdr_ref_white_nits == 0u, "SDR query clears HDR10 flag and ref white");
+    mockHdrActive = true;
+    mockHdrRefWhite = 203u;
+    expect(scanQuery(&query) == 0 && (query.flags & RDNA4N_SCANQ_HDR10) != 0u &&
+           query.hdr_ref_white_nits == 203u, "HDR10 query reports RDNA4N_SCANQ_HDR10 and ref white nits");
+    mockHdrActive = false;
+    mockHdrRefWhite = 0u;
     std::printf("dcn_clock: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

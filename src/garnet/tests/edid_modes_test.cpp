@@ -228,6 +228,71 @@ int main() {
 		}
 	}
 
+	// CTA-861 extended data blocks 0x05 (Colorimetry) and 0x06 (HDR Static Metadata).
+	{
+		rdna4edidmodes::CtaColorCaps caps {};
+		rdna4edidmodes::parseCtaColorCaps(nullptr, 0u, &caps);
+		expect(!caps.bt2020rgb && caps.eotfMask == 0u && caps.smdMask == 0u, "null EDID yields zero CTA color caps");
+
+		uint8_t edid[256] {};
+		edid[0] = 0x00u;
+		for (size_t i = 1u; i <= 6u; ++i) edid[i] = 0xffu;
+		edid[7] = 0x00u;
+		edid[126] = 1u;
+		fix_checksum(edid);
+
+		// 1-block EDID only -> zero caps.
+		rdna4edidmodes::parseCtaColorCaps(edid, 128u, &caps);
+		expect(!caps.bt2020rgb && caps.eotfMask == 0u, "base-only EDID yields zero CTA color caps");
+
+		// Valid CTA block with 0x05 (BT2020_RGB + BT2020_YCC = 0xc0) and 6-byte 0x06 (PQ + Type1 + lum).
+		uint8_t *cta = edid + 128u;
+		cta[0] = 0x02u;
+		cta[1] = 0x03u;
+		size_t p = 4u;
+		// Colorimetry DB: tag=7, len=3, ext=0x05, flags=0xc0 (BT2020RGB|BT2020YCC), md=0x00
+		cta[p++] = 0xe3u; cta[p++] = 0x05u; cta[p++] = 0xc0u; cta[p++] = 0x00u;
+		// HDR Static Metadata DB: tag=7, len=6, ext=0x06, eotf=0x05 (SDR|PQ), smd=0x01, lum=0x60/0x60/0x04
+		cta[p++] = 0xe6u; cta[p++] = 0x06u; cta[p++] = 0x05u; cta[p++] = 0x01u;
+		cta[p++] = 0x60u; cta[p++] = 0x60u; cta[p++] = 0x04u;
+		cta[2] = static_cast<uint8_t>(p);
+		fix_checksum(cta);
+
+		rdna4edidmodes::parseCtaColorCaps(edid, sizeof(edid), &caps);
+		expect(caps.bt2020rgb, "CTA 0x05 byte2 bit7 sets bt2020rgb");
+		expect_u("CTA 0x06 eotfMask", caps.eotfMask, 0x05u);
+		expect_u("CTA 0x06 smdMask", caps.smdMask, 0x01u);
+		expect_u("CTA 0x06 maxLum", caps.maxLum, 0x60u);
+		expect_u("CTA 0x06 maxFall", caps.maxFall, 0x60u);
+		expect_u("CTA 0x06 minLum", caps.minLum, 0x04u);
+
+		// Bad CTA checksum must be rejected fail-closed.
+		cta[127] ^= 0x01u;
+		rdna4edidmodes::parseCtaColorCaps(edid, sizeof(edid), &caps);
+		expect(!caps.bt2020rgb && caps.eotfMask == 0u && caps.smdMask == 0u, "bad CTA checksum yields zero caps");
+
+		// BT2020_YCC only (0x40) without BT2020_RGB + minimal 3-byte HDR DB (no optional lum bytes).
+		memset(cta, 0, 128u);
+		cta[0] = 0x02u;
+		cta[1] = 0x03u;
+		p = 4u;
+		cta[p++] = 0xe3u; cta[p++] = 0x05u; cta[p++] = 0x40u; cta[p++] = 0x00u;
+		cta[p++] = 0xe3u; cta[p++] = 0x06u; cta[p++] = 0x04u; cta[p++] = 0x01u;
+		cta[2] = static_cast<uint8_t>(p);
+		fix_checksum(cta);
+		rdna4edidmodes::parseCtaColorCaps(edid, sizeof(edid), &caps);
+		expect(!caps.bt2020rgb, "BT2020_YCC without BT2020_RGB keeps bt2020rgb false");
+		expect_u("minimal 3B CTA 0x06 eotfMask", caps.eotfMask, 0x04u);
+		expect_u("minimal 3B CTA 0x06 smdMask", caps.smdMask, 0x01u);
+		expect_u("minimal 3B CTA 0x06 optional lum stay 0", caps.maxLum | caps.maxFall | caps.minLum, 0u);
+
+		// Truncated data block (declares len overflowing dtdStart) stops cleanly without OOB read.
+		cta[2] = 7u; // cuts mid-block
+		fix_checksum(cta);
+		rdna4edidmodes::parseCtaColorCaps(edid, sizeof(edid), &caps);
+		expect(!caps.bt2020rgb && caps.eotfMask == 0u, "truncated CTA block fails closed safely");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

@@ -46,8 +46,14 @@ static_assert(sizeof(rdna4fbprimary::kPixelFmt30) == sizeof(kIO30BitDirectPixels
               "kPixelFmt30 length must match kIO30BitDirectPixels");
 static_assert(kIOPixelEncodingRGB444 == 0x0001u && kIOBitsPerColorComponent8 == 0x0002u &&
                   kIOBitsPerColorComponent10 == 0x0004u && kIOBitsPerColorComponent12 == 0x0008u &&
-                  kIOColorimetrysRGB == 0x0002u && kIODynamicRangeSDR == 0x0001u,
-              "timingColorInfoForBpc bitmasks must match IOGraphicsTypes.h");
+                  kIOColorimetrysRGB == 0x0002u && kIOColorimetryBT2020 == 0x0100u &&
+                  kIODynamicRangeSDR == 0x0001u && kIODynamicRangeHDR10 == 0x0002u &&
+                  kIORangePixelEncodingRGB444 == 0x0001u && kIORangeBitsPerColorComponent8 == 0x0002u &&
+                  kIORangeBitsPerColorComponent10 == 0x0004u && kIORangeBitsPerColorComponent12 == 0x0008u &&
+                  kIORangeColorimetrysRGB == 0x0002u && kIORangeColorimetryBT2020 == 0x0100u &&
+                  kIORangeDynamicRangeSDR == 0x0001u && kIORangeDynamicRangeHDR10 == 0x0002u &&
+                  sizeof(IOFBHDRMetaDataV1) == 64u,
+              "timing/HDR bitmasks and IOFBHDRMetaDataV1 layout must match IOGraphicsTypes.h");
 
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
@@ -56,6 +62,9 @@ namespace {
 IOLock *gPrimaryFbLock = nullptr;
 AMDGarnetPrimaryFramebuffer *gPrimaryFbInstance = nullptr;
 volatile uint32_t gPrimaryActiveOtg = 4u;
+volatile uint32_t gPrimaryHdrActive = 0u;
+volatile uint32_t gPrimaryHdrRefWhiteNits = 0u;
+bool is_kernel_ptr(uintptr_t v) { return v >= 0xffffff7000000000ULL; }
 bool gSystemDisplayTransitionsBlocked = false;
 bool gSystemDisplayShutdown = false;
 
@@ -189,6 +198,14 @@ bool garnet_primary_fb_transitions_blocked() {
 
 uint32_t garnet_primary_fb_active_otg() {
 	return __atomic_load_n(&gPrimaryActiveOtg, __ATOMIC_ACQUIRE);
+}
+
+bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {
+	const bool active = __atomic_load_n(&gPrimaryHdrActive, __ATOMIC_ACQUIRE) != 0u;
+	if (refWhiteNitsOut) {
+		*refWhiteNitsOut = active ? __atomic_load_n(&gPrimaryHdrRefWhiteNits, __ATOMIC_ACQUIRE) : 0u;
+	}
+	return active;
 }
 
 void garnet_primary_fb_drain_system_transitions() {
@@ -762,12 +779,14 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTable(uint32_t w, uint32_t h, uint3
 		maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
 		    fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true);
 	}
+	rdna4edidmodes::parseCtaColorCaps(fEdidLen ? fEdid : nullptr, fEdidLen, &fCtaCaps);
 	// Keep hardware modes at native console geometry so GarnetMetal accelerated scanout stays 1:1
 	// while macOS CoreDisplay/WindowServer automatically generates all HiDPI scaled resolution tiers
 	// across every exposed refresh rate.
 	rdna4fbprimary::buildModeTable(fEdidLen ? fEdid : nullptr, fEdidLen, w, h, rb, &fModeTable,
 	                               maxPixClkHz, /*sameSizeOnly=*/true,
 	                               /*synthesizeRefreshSteps=*/synthModes);
+	publishTimingRangeProperty();
 	RDNA4LOG("primaryfb: mode table built: %zu modes (maxPixClk=%llu Hz, canDpSwitch=%u, synth=%u, activeId=%u)",
 	         fModeTable.list.count, static_cast<unsigned long long>(maxPixClkHz),
 	         canDpSwitch ? 1u : 0u, synthModes ? 1u : 0u, fModeTable.activeModeId);
@@ -778,6 +797,207 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTable(uint32_t w, uint32_t h, uint3
 		         m.timing.refreshMilliHz() / 1000u, m.timing.refreshMilliHz() % 1000u,
 		         static_cast<unsigned long long>(m.timing.pixelClockHz), m.timing.source);
 	}
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
+	if (!fHdrAdvGate) return;
+	const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+	const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
+	                         fActiveOutput.auxValid && fDpcdCaps.valid;
+	const uint64_t maxPclk = canDpSwitch
+	                             ? rdna4modeset::maxSupportedPixelClockHz(
+	                                   fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true)
+	                             : 600000000ULL;
+	uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane default
+	if (fDpcdCaps.valid) {
+		const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)
+		                      ? fDpcdCaps.extMaxLinkRate : fDpcdCaps.maxLinkRate;
+		const uint8_t l = (fDpcdCaps.extMaxLaneCount > fDpcdCaps.maxLaneCount)
+		                      ? fDpcdCaps.extMaxLaneCount : fDpcdCaps.maxLaneCount;
+		const uint64_t kbps = rdna4aux::payloadKbps8b10b(r, l);
+		if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
+	}
+	const rdna4fbprimary::TimingRangeCaps caps =
+	    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, fLinkBpcCap, fCtaCaps, maxPclk, maxBwBps);
+
+	IODisplayTimingRangeV2 tr {};
+	tr.version = kIOTimingRangeV2;
+	tr.minPixelClock = 25000000ULL;
+	tr.maxPixelClock = caps.maxPixelClockHz;
+	tr.supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+	tr.supportedSignalLevels = kIORangeSupportsSignal_0700_0300;
+	tr.minFrameRate = (fModeTable.list.limits.valid && fModeTable.list.limits.minRefreshMilliHz >= 1000u)
+	                      ? (fModeTable.list.limits.minRefreshMilliHz / 1000u) : 24u;
+	tr.maxFrameRate = (fModeTable.list.limits.valid && fModeTable.list.limits.maxRefreshMilliHz >= 1000u)
+	                      ? (fModeTable.list.limits.maxRefreshMilliHz / 1000u) : 240u;
+	tr.maxHorizontalTotal = 16384u;
+	tr.maxVerticalTotal = 8192u;
+	tr.minHorizontalActiveClocks = 640u;
+	tr.maxHorizontalActiveClocks = 7680u;
+	tr.minHorizontalBlankingClocks = 40u;
+	tr.maxHorizontalBlankingClocks = 4096u;
+	tr.minVerticalActiveClocks = 480u;
+	tr.maxVerticalActiveClocks = 4320u;
+	tr.minVerticalBlankingClocks = 16u;
+	tr.maxVerticalBlankingClocks = 2048u;
+	tr.supportedPixelEncoding = caps.supportedPixelEncoding;
+	tr.supportedBitsPerColorComponent = caps.supportedBitsPerColorComponent;
+	tr.supportedColorimetryModes = caps.supportedColorimetryModes;
+	tr.supportedDynamicRangeModes = caps.supportedDynamicRangeModes;
+	tr.maxBandwidth = caps.maxBandwidthBps;
+	if (fDpcdCaps.valid && fDpcdCaps.dscSupported) {
+		const uint8_t effBpc = (sinkBpc < fLinkBpcCap) ? sinkBpc : fLinkBpcCap;
+		tr.dscMinSliceHeight = 8u;
+		tr.dscMaxSliceHeight = 120u;
+		tr.dscMinSliceWidth = 320u;
+		tr.dscMaxSliceWidth = rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth);
+		tr.dscMinSlicePerLine = 1u;
+		tr.dscMaxSlicePerLine = 4u;
+		tr.dscMinBPC = 8u;
+		tr.dscMaxBPC = effBpc;
+		tr.dscMinBPP = 8u;
+		tr.dscMaxBPP = 15u;
+		tr.dscVBR = 0u;
+		tr.dscBlockPredEnable = (fDpcdCaps.dscBlockPred & 1u);
+	}
+	if (OSData *data = OSData::withBytes(&tr, static_cast<unsigned int>(sizeof(tr)))) {
+		setProperty(kIOFBTimingRangeKey, data);
+		data->release();
+	}
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::publishAttrTelemetry() {
+	if (!fTelemetryLock || !fTelemetry) return;
+	char buf[768];
+	IOLockLock(fTelemetryLock);
+	rdna4fbprimary::formatFbAttrSeen(*fTelemetry, buf, sizeof(buf));
+	IOLockUnlock(fTelemetryLock);
+	setProperty("Garnet,FbAttrSeen", buf);
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::recordAttrTelemetry(uint8_t op, IOSelect attribute,
+                                                      uintptr_t value, bool copyHdrm) {
+	if (!fTelemetryLock || !fTelemetry) return;
+	uint8_t hdrmCopy[64] {};
+	const bool haveHdrm = copyHdrm && is_kernel_ptr(value);
+	if (haveHdrm) memcpy(hdrmCopy, reinterpret_cast<const void *>(value), sizeof(hdrmCopy));
+	IOLockLock(fTelemetryLock);
+	rdna4fbprimary::fbTelemetryRecordAttr(*fTelemetry, op, static_cast<uint32_t>(attribute),
+	                                      static_cast<uint64_t>(value));
+	if (attribute == kIOFBHDRMetaDataAttribute) {
+		rdna4fbprimary::fbTelemetryRecordHdrm(*fTelemetry, haveHdrm ? hdrmCopy : nullptr);
+	}
+	IOLockUnlock(fTelemetryLock);
+	publishAttrTelemetry();
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::recordGammaTelemetry(UInt32 channelCount, UInt32 dataCount,
+                                                       UInt32 dataWidth, void *data, bool syncToVBL) {
+	if (!fTelemetryLock || !fTelemetry) return;
+	uint32_t firstSample = 0u, lastSample = 0u;
+	if (data && dataCount > 0u && channelCount > 0u) {
+		if (dataWidth == 8u) {
+			const auto *p = static_cast<const uint8_t *>(data);
+			firstSample = p[0];
+			lastSample = p[dataCount - 1u];
+		} else if (dataWidth == 16u) {
+			const auto *p = static_cast<const uint16_t *>(data);
+			firstSample = p[0];
+			lastSample = p[dataCount - 1u];
+		}
+	}
+	IOLockLock(fTelemetryLock);
+	rdna4fbprimary::fbTelemetryRecordGamma(*fTelemetry, channelCount, dataCount, dataWidth,
+	                                       syncToVBL, firstSample, lastSample);
+	IOLockUnlock(fTelemetryLock);
+	publishAttrTelemetry();
+}
+
+void AMDGarnetPrimaryFramebuffer::publishHdrAtomicStateLocked(bool active, uint32_t refWhiteNits) {
+	__atomic_store_n(&gPrimaryHdrRefWhiteNits, active ? refWhiteNits : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gPrimaryHdrActive, active ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(GarnetDriver *knownDriver,
+                                                           IOIndex effectiveDepth,
+                                                           const void *existingModesetHw) {
+	const bool dpmsOff = __atomic_load_n(&fDpmsOff, __ATOMIC_ACQUIRE);
+	const bool wantHdr = !fStopping && !dpmsOff && fActiveOutput.found && fActiveOutput.isDp &&
+	                     fActiveOutput.dig < 4u &&
+	                     rdna4fbprimary::hdr10_preconditions_met(
+	                         fHdr10Gate, fCtaCaps, fActiveLinkBpc,
+	                         static_cast<int32_t>(effectiveDepth), fHdrRequested);
+	if (!wantHdr && !fHdr10Active) return;
+
+	auto applyWithHw = [&](const rdna4modeset::Hw &hw) {
+		if (wantHdr) {
+			rdna4modeset::HdrMeta meta {};
+			uint32_t refWhite = rdna4modeset::kDefaultHdrRefWhiteNits;
+			if (fHdrMetaValid) {
+				rdna4modeset::hdrMetaFromAppleV1(fHdrMetaV1Raw, &meta, &refWhite);
+			} else {
+				meta = rdna4modeset::defaultBt2020HdrMeta();
+			}
+			bool usedVsc = false;
+			if (rdna4modeset::enterHdr10Signaling(hw, fActiveOutput, fDpcdCaps,
+			                                      fActiveLinkBpc, meta, &usedVsc)) {
+				fHdr10Active = true;
+				fHdrRefWhiteNits = refWhite;
+				publishHdrAtomicStateLocked(true, refWhite);
+				RDNA4LOG("primaryfb: HDR10 signaling ON (DIG%u bpc=%u vsc=%u%s maxL=%u cll=%u fall=%u refWhite=%u)",
+				         fActiveOutput.dig, fActiveLinkBpc, usedVsc ? 1u : 0u,
+				         usedVsc ? "" : " [no DPCD 0x2210 bit3: VSC colorimetry omitted]",
+				         meta.maxLuminance, meta.maxCll, meta.maxFall, refWhite);
+			}
+		} else {
+			publishHdrAtomicStateLocked(false, 0u);
+			(void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput);
+			fHdr10Active = false;
+			fHdrRefWhiteNits = 0u;
+			RDNA4LOG("primaryfb: HDR10 signaling OFF (DIG%u)", fActiveOutput.dig);
+		}
+	};
+
+	if (existingModesetHw) {
+		applyWithHw(*static_cast<const rdna4modeset::Hw *>(existingModesetHw));
+		return;
+	}
+	if (!fPci) {
+		if (!wantHdr) {
+			publishHdrAtomicStateLocked(false, 0u);
+			fHdr10Active = false;
+			fHdrRefWhiteNits = 0u;
+		}
+		return;
+	}
+	GarnetDriver *driver = knownDriver ? knownDriver : retain_driver();
+	const bool ownDriver = (knownDriver == nullptr && driver != nullptr);
+	auto *ctx = static_cast<ModesetCtx *>(IOMalloc(sizeof(ModesetCtx)));
+	if (ctx) {
+		bzero(ctx, sizeof(*ctx));
+		if (acquire_mmio(fPci, driver, &ctx->mmio)) {
+			ctx->out = fActiveOutput;
+			rdna4modeset::Hw hw {};
+			hw.cookie = ctx;
+			hw.rdSeg = modeset_rd_seg;
+			hw.wrSeg = modeset_wr_seg;
+			hw.nowUs = aux_now_us;
+			hw.delayUs = aux_delay_us;
+			applyWithHw(hw);
+			release_mmio(ctx->mmio);
+		} else if (!wantHdr) {
+			publishHdrAtomicStateLocked(false, 0u);
+			fHdr10Active = false;
+			fHdrRefWhiteNits = 0u;
+		}
+		IOFree(ctx, sizeof(ModesetCtx));
+	}
+	if (ownDriver) driver->release();
 }
 
 __attribute__((noinline))
@@ -919,7 +1139,13 @@ bool AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth, Garne
 	hw.wrSeg = modeset_wr_seg;
 	hw.nowUs = aux_now_us;
 	hw.delayUs = aux_delay_us;
+	if (depth == 0 && fHdr10Active) {
+		syncHdr10SignalingLocked(driver, depth, &hw);
+	}
 	const bool ok = rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg, static_cast<int32_t>(depth));
+	if (ok) {
+		syncHdr10SignalingLocked(driver, depth, &hw);
+	}
 	const uint32_t hb = fActiveOutput.otg * rdna4modeset::kSeg2HubpStride;
 	const uint32_t cb = fActiveOutput.otg * rdna4modeset::kSeg2CnvcStride;
 	RDNA4LOG("primaryfb: plane depth switch %d -> %d %s (OTG%u hubpCfg=0x%08x cnvcFmt=0x%08x cnvcCtl=0x%08x)",
@@ -1017,6 +1243,8 @@ bool AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(const rdna4edidmodes::
 		               (r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
 		fActiveLinkBpc = r.bpcUsed ? r.bpcUsed : 8u;
 		fActiveDscBppX16 = fActiveDscOn ? r.dscBppX16 : 0u;
+		const IOIndex effDepth = (targetDepth >= 0) ? static_cast<IOIndex>(targetDepth) : fCurrentDepth;
+		syncHdr10SignalingLocked(driver, effDepth, &hw);
 		if (!deferPostModePolicy) {
 			configureDmlFams2AndDetLocked(driver, detHw, &target, fActiveDscOn);
 			updateUclkPolicyLocked(driver, detHw,
@@ -1214,6 +1442,12 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 				hw.auxIo = rdna4aux::Io { &ctx->mmio, aux_mmio_read, aux_mmio_write,
 				                          aux_now_us, aux_delay_us };
 				if (kind == rdna4dpms::OutputKind::Dp) {
+					if (fHdr10Active) {
+						publishHdrAtomicStateLocked(false, 0u);
+						(void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput);
+						fHdr10Active = false;
+						fHdrRefWhiteNits = 0u;
+					}
 					const rdna4dpms::OffResult off = rdna4dpms::dpStreamOff(hw, fActiveOutput);
 					ok = off.streamBlanked || off.phyDisabled;
 					RDNA4LOG("primaryfb: DPMS OFF (blank=%u d3=%u phyOff=%u, OTG%u DIG%u AUX%u)",
@@ -2041,6 +2275,14 @@ void AMDGarnetPrimaryFramebuffer::free() {
 		IOLockFree(fDpmsLock);
 		fDpmsLock = nullptr;
 	}
+	if (fTelemetryLock) {
+		IOLockFree(fTelemetryLock);
+		fTelemetryLock = nullptr;
+	}
+	if (fTelemetry) {
+		IOFree(fTelemetry, sizeof(rdna4fbprimary::FbTelemetryState));
+		fTelemetry = nullptr;
+	}
 	super::free();
 }
 
@@ -2097,9 +2339,24 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 		uint32_t fb30Arg = 0u;
 		const bool fb30Present = PE_parse_boot_argn("garnet-fb30", &fb30Arg, sizeof(fb30Arg));
 		fFb30Gate = rdna4fbprimary::fb30_enabled(fb30Present, fb30Arg);
-		RDNA4LOG("primaryfb: color policy linkBpcCap=%u activeLinkBpc=%u edidMaxBpc=%u fb30Gate=%u allow30=%u",
+		uint32_t hdrAdvArg = 0u;
+		const bool hdrAdvPresent = PE_parse_boot_argn("garnet-hdradv", &hdrAdvArg, sizeof(hdrAdvArg));
+		fHdrAdvGate = rdna4fbprimary::hdradv_enabled(hdrAdvPresent, hdrAdvArg);
+		uint32_t hdr10Arg = 0u;
+		const bool hdr10Present = PE_parse_boot_argn("garnet-hdr10", &hdr10Arg, sizeof(hdr10Arg));
+		fHdr10Gate = rdna4fbprimary::hdr10_enabled(hdr10Present, hdr10Arg);
+		fHdrRequested = false;
+		fHdrMetaValid = false;
+		fHdr10Active = false;
+		fHdrRefWhiteNits = 0u;
+		bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
+		rdna4edidmodes::parseCtaColorCaps(fEdidLen ? fEdid : nullptr, fEdidLen, &fCtaCaps);
+		publishTimingRangeProperty();
+		RDNA4LOG("primaryfb: color policy linkBpcCap=%u activeLinkBpc=%u edidMaxBpc=%u fb30Gate=%u allow30=%u hdrAdv=%u hdr10=%u cta(bt2020=%u eotf=0x%02x smd=0x%02x)",
 		         fLinkBpcCap, fActiveLinkBpc, rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen),
-		         fFb30Gate ? 1u : 0u, allow30Bit() ? 1u : 0u);
+		         fFb30Gate ? 1u : 0u, allow30Bit() ? 1u : 0u,
+		         fHdrAdvGate ? 1u : 0u, fHdr10Gate ? 1u : 0u,
+		         fCtaCaps.bt2020rgb ? 1u : 0u, fCtaCaps.eotfMask, fCtaCaps.smdMask);
 	}
 	fDet0Expanded = false;
 	fModeGeneration = 0u;
@@ -2211,6 +2468,15 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 	if (!fHpdLock) {
 		fHpdLock = IOLockAlloc();
 		if (!fHpdLock) return false;
+	}
+	if (!fTelemetryLock) {
+		fTelemetryLock = IOLockAlloc();
+		if (!fTelemetryLock) return false;
+	}
+	if (!fTelemetry) {
+		fTelemetry = static_cast<rdna4fbprimary::FbTelemetryState *>(
+		    IOMalloc(sizeof(rdna4fbprimary::FbTelemetryState)));
+		if (fTelemetry) bzero(fTelemetry, sizeof(*fTelemetry));
 	}
 	{
 		GarnetDriver *cursorDriver = retain_driver();
@@ -2338,6 +2604,11 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 		    fFams2State.mallTouched || fFams2State.dalsmcArmed) {
 			disarmFams2Locked(nullptr, nullptr, rdna4fams2rt::DisarmReason::DriverStop,
 			                  /*pinUclk=*/fUclkFloor == UclkFloor::MayBeLowered);
+		}
+		if (fHdr10Active) {
+			syncHdr10SignalingLocked(nullptr, fCurrentDepth);
+		} else {
+			publishHdrAtomicStateLocked(false, 0u);
 		}
 		IOLockUnlock(fDpmsLock);
 	}
@@ -3398,6 +3669,25 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 		if (goingOn) handleEvent(kIOFBNotifyDidPowerOn, nullptr);
 		return kIOReturnSuccess;
 	}
+	if (attribute == kIOFBHDRMetaDataAttribute) {
+		recordAttrTelemetry('S', attribute, value, /*copyHdrm=*/true);
+		if (!fHdrAdvGate) return super::setAttribute(attribute, value);
+		if (value != 0u && !is_kernel_ptr(value)) return kIOReturnBadArgument;
+		if (fDpmsLock) IOLockLock(fDpmsLock);
+		if (value == 0u) {
+			fHdrMetaValid = false;
+			fHdrRequested = false;
+			bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
+		} else {
+			memcpy(fHdrMetaV1Raw, reinterpret_cast<const void *>(value), sizeof(fHdrMetaV1Raw));
+			fHdrMetaValid = true;
+			fHdrRequested = true;
+		}
+		syncHdr10SignalingLocked(nullptr, fCurrentDepth);
+		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		return kIOReturnSuccess;
+	}
+	recordAttrTelemetry('S', attribute, value, /*copyHdrm=*/false);
 	return super::setAttribute(attribute, value);
 }
 
@@ -3410,6 +3700,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
 		if (value) *value = fCursorHwAvailable ? 1u : 0u;
 		return kIOReturnSuccess;
 	}
+	recordAttrTelemetry('G', attribute, 0u, /*copyHdrm=*/false);
 	return super::getAttribute(attribute, value);
 }
 
@@ -3437,12 +3728,78 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
 	info->detailedInfo.v2.horizontalSyncConfig = ts.hPositive ? kIOSyncPositivePolarity : 0u;
 	info->detailedInfo.v2.verticalSyncConfig = ts.vPositive ? kIOSyncPositivePolarity : 0u;
 	const uint8_t effBpc = (fActiveLinkBpc < fLinkBpcCap) ? fActiveLinkBpc : fLinkBpcCap;
-	const rdna4fbprimary::TimingColorInfo color = rdna4fbprimary::timingColorInfoForBpc(effBpc);
+	const rdna4fbprimary::TimingColorInfo color =
+	    rdna4fbprimary::timingColorInfoForBpc(effBpc, fHdrAdvGate && fHdr10Active);
 	info->detailedInfo.v2.pixelEncoding = color.pixelEncoding;
 	info->detailedInfo.v2.bitsPerColorComponent = color.bitsPerColorComponent;
 	info->detailedInfo.v2.colorimetry = color.colorimetry;
 	info->detailedInfo.v2.dynamicRange = color.dynamicRange;
 	return kIOReturnSuccess;
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description,
+                                                             IOByteCount descripSize) {
+	if (description && descripSize >= sizeof(IODetailedTimingInformationV2) &&
+	    fTelemetryLock && fTelemetry) {
+		const auto *t = static_cast<const IODetailedTimingInformationV2 *>(description);
+		IOLockLock(fTelemetryLock);
+		rdna4fbprimary::fbTelemetryRecordTiming(
+		    *fTelemetry, 'V', t->horizontalActive, t->verticalActive,
+		    static_cast<uint32_t>(t->pixelClock / 1000ULL),
+		    t->pixelEncoding, t->bitsPerColorComponent, t->colorimetry, t->dynamicRange);
+		IOLockUnlock(fTelemetryLock);
+		publishAttrTelemetry();
+	}
+	return super::validateDetailedTiming(description, descripSize);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
+	bool sawAny = false;
+	bool sawHdr10 = false;
+	if (array) {
+		const unsigned int n = array->getCount();
+		for (unsigned int i = 0u; i < n && i < 32u; ++i) {
+			OSData *d = OSDynamicCast(OSData, array->getObject(i));
+			if (!d || !d->getBytesNoCopy() || d->getLength() < sizeof(IODetailedTimingInformationV2)) {
+				continue;
+			}
+			const auto *t = static_cast<const IODetailedTimingInformationV2 *>(d->getBytesNoCopy());
+			sawAny = true;
+			if ((t->dynamicRange & kIODynamicRangeHDR10) != 0u) sawHdr10 = true;
+			if (fTelemetryLock && fTelemetry) {
+				IOLockLock(fTelemetryLock);
+				rdna4fbprimary::fbTelemetryRecordTiming(
+				    *fTelemetry, 'D', t->horizontalActive, t->verticalActive,
+				    static_cast<uint32_t>(t->pixelClock / 1000ULL),
+				    t->pixelEncoding, t->bitsPerColorComponent, t->colorimetry, t->dynamicRange);
+				IOLockUnlock(fTelemetryLock);
+			}
+		}
+		if (sawAny) publishAttrTelemetry();
+	}
+	if (fHdrAdvGate && sawAny) {
+		if (fDpmsLock) IOLockLock(fDpmsLock);
+		if (sawHdr10) {
+			fHdrRequested = true;
+		} else if (!fHdrMetaValid) {
+			fHdrRequested = false;
+		}
+		syncHdr10SignalingLocked(nullptr, fCurrentDepth);
+		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+	}
+	return super::setDetailedTimings(array);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                                    UInt32 dataWidth, void *data) {
+	recordGammaTelemetry(channelCount, dataCount, dataWidth, data, /*syncToVBL=*/false);
+	return super::setGammaTable(channelCount, dataCount, dataWidth, data);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                                    UInt32 dataWidth, void *data, bool syncToVBL) {
+	recordGammaTelemetry(channelCount, dataCount, dataWidth, data, syncToVBL);
+	return super::setGammaTable(channelCount, dataCount, dataWidth, data, syncToVBL);
 }
 
 IOItemCount AMDGarnetPrimaryFramebuffer::getConnectionCount() {
@@ -3463,6 +3820,25 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
 		scheduleHpdWatchdogIfNeeded();
 		return kIOReturnSuccess;
 	}
+	if (attribute == kIOFBHDRMetaDataAttribute) {
+		recordAttrTelemetry('s', attribute, value, /*copyHdrm=*/true);
+		if (!fHdrAdvGate) return super::setAttributeForConnection(connectIndex, attribute, value);
+		if (value != 0u && !is_kernel_ptr(value)) return kIOReturnBadArgument;
+		if (fDpmsLock) IOLockLock(fDpmsLock);
+		if (value == 0u) {
+			fHdrMetaValid = false;
+			fHdrRequested = false;
+			bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
+		} else {
+			memcpy(fHdrMetaV1Raw, reinterpret_cast<const void *>(value), sizeof(fHdrMetaV1Raw));
+			fHdrMetaValid = true;
+			fHdrRequested = true;
+		}
+		syncHdr10SignalingLocked(nullptr, fCurrentDepth);
+		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		return kIOReturnSuccess;
+	}
+	recordAttrTelemetry('s', attribute, value, /*copyHdrm=*/false);
 	return super::setAttributeForConnection(connectIndex, attribute, value);
 }
 
@@ -3493,6 +3869,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
 		case kConnectionSupportsLLDDCSense:
 			return kIOReturnUnsupported;
 		default:
+			recordAttrTelemetry('g', attribute, 0u, /*copyHdrm=*/false);
 			return super::getAttributeForConnection(connectIndex, attribute, value);
 	}
 }

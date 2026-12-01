@@ -1,6 +1,7 @@
 #include "agdc_service.hpp"
 #include "agdc_types.h"
 #include "dcn.hpp"
+#include "primary_fb_pure.h"
 #include "../GarnetDisplayNub.hpp"
 #include "../amd/native_agdc_flow.h"
 #include "../amd/native_disp.h"
@@ -76,9 +77,30 @@ struct {
     uint64_t calls, vendorInfo, gpuCap, linkCfg, pipeCaps, other, badLen, logged;
     uint32_t cmdSeen[16];
     uint64_t cmdCount[16];
+    rdna4fbprimary::AgdcUnknownRing unknownSeen;
     uint32_t dumped711, dumpedCmd;
     uint32_t holdMs, holdFired, holdEntered, holdSkipped;
 } gAg {};
+
+__attribute__((noinline))
+void agdc_publish_unknown_seen(uint32_t cmd, const unsigned long *in, unsigned long inLen, size_t outLen) {
+    const uint8_t *inBytes = (in && agdc_kptr(in) && inLen > 0u) ? reinterpret_cast<const uint8_t *>(in) : nullptr;
+    const size_t avail = inBytes ? static_cast<size_t>(inLen) : 0u;
+    char buf[512];
+    IOService *target = nullptr;
+    if (gAgdcLock) IOLockLock(gAgdcLock);
+    rdna4fbprimary::agdcRecordUnknown(gAg.unknownSeen, cmd, static_cast<uint32_t>(inLen),
+                                      static_cast<uint32_t>(outLen), inBytes, avail);
+    rdna4fbprimary::formatAgdcSeen(gAg.unknownSeen, buf, sizeof(buf));
+    target = gAg.obj;
+    if (target && agdc_kptr(target)) target->retain();
+    else target = nullptr;
+    if (gAgdcLock) IOLockUnlock(gAgdcLock);
+    if (target) {
+        target->setProperty("Garnet,AgdcSeen", buf);
+        target->release();
+    }
+}
 
 rdna4m6::AgdcList gAgm {};
 IOService *gAgmObj[rdna4m6::kInstCount] = {nullptr, nullptr, nullptr};
@@ -246,6 +268,7 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         }
     } else {
         gAg.other++;
+        agdc_publish_unknown_seen(cmd, in, inLen, len);
     }
 
     if (gAg.logged < 48u) {

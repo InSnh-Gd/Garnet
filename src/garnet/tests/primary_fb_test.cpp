@@ -305,6 +305,89 @@ int main() {
 		       "timingColorInfoForBpc(8) -> RGB444 8bpc sRGB SDR");
 		expect(ci10.bitsPerColorComponent == 0x0004u && ci12.bitsPerColorComponent == 0x0008u,
 		       "timingColorInfoForBpc(10/12) -> 10bpc / 12bpc SDR bitmasks");
+
+		const TimingColorInfo ciHdr = timingColorInfoForBpc(10u, true);
+		expect(ciHdr.pixelEncoding == 0x0001u && ciHdr.bitsPerColorComponent == 0x0004u &&
+		       ciHdr.colorimetry == 0x0100u && ciHdr.dynamicRange == 0x0002u,
+		       "timingColorInfoForBpc(10, hdrActive=true) -> RGB444 10bpc BT2020 HDR10");
+
+		// HDR opt-in boot-arg gates default OFF.
+		expect(!hdradv_enabled(false, 1u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
+		       "garnet-hdradv defaults OFF and enables only when explicitly non-zero");
+		expect(!hdr10_enabled(false, 1u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
+		       "garnet-hdr10 defaults OFF and enables only when explicitly non-zero");
+
+		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05, CTA 0x06 bit 2.
+		rdna4edidmodes::CtaColorCaps ctaNone {};
+		const TimingRangeCaps trSdr = buildTimingRangeCaps(8u, 10u, ctaNone, 600000000ULL, 17280000000ULL);
+		expect(trSdr.supportedPixelEncoding == 0x0001u &&
+		       trSdr.supportedBitsPerColorComponent == 0x0002u &&
+		       trSdr.supportedColorimetryModes == 0x0002u &&
+		       trSdr.supportedDynamicRangeModes == 0x0001u,
+		       "8 bpc SDR sink TimingRange exposes RGB444 / 8bpc / sRGB / SDR only");
+
+		rdna4edidmodes::CtaColorCaps ctaHdr { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		const TimingRangeCaps trHdr10 = buildTimingRangeCaps(12u, 10u, ctaHdr, 1600000000ULL, 25920000000ULL);
+		expect(trHdr10.supportedPixelEncoding == 0x0001u &&
+		       trHdr10.supportedBitsPerColorComponent == (0x0002u | 0x0004u) &&
+		       trHdr10.supportedColorimetryModes == (0x0002u | 0x0100u) &&
+		       trHdr10.supportedDynamicRangeModes == (0x0001u | 0x0002u),
+		       "12 bpc HDR sink with cap=10 TimingRange exposes RGB444 / 8|10bpc / sRGB|BT2020 / SDR|HDR10");
+		const TimingRangeCaps trHdr12 = buildTimingRangeCaps(12u, 12u, ctaHdr, 1600000000ULL, 25920000000ULL);
+		expect(trHdr12.supportedBitsPerColorComponent == (0x0002u | 0x0004u | 0x0008u),
+		       "12 bpc HDR sink with cap=12 exposes 8|10|12 bpc");
+
+		// Exhaustive 5-variable truth table for hdr10_preconditions_met.
+		for (int g = 0; g < 2; ++g) {
+			for (int e = 0; e < 2; ++e) {
+				for (int b = 0; b < 2; ++b) {
+					for (int d = 0; d < 2; ++d) {
+						for (int r = 0; r < 2; ++r) {
+							rdna4edidmodes::CtaColorCaps c {};
+							c.eotfMask = e ? 0x04u : 0x01u;
+							const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
+							const bool want = (g && e && b && d == 1 && r);
+							expect(got == want, "hdr10_preconditions_met matches exact conjunction");
+						}
+					}
+				}
+			}
+		}
+
+		// Deduplicated FB telemetry ring + overflow wrap + formatting.
+		FbTelemetryState tel {};
+		fbTelemetryRecordAttr(tel, 'G', 0x6864726du, 0u);
+		fbTelemetryRecordAttr(tel, 'G', 0x6864726du, 1u);
+		expect_u("attr dedup keeps single slot", tel.attrCount, 1u);
+		expect_u("attr dedup increments count", tel.attrs[0].count, 2u);
+		for (uint32_t i = 0u; i < 40u; ++i) fbTelemetryRecordAttr(tel, 'S', 0x41414100u + i, i);
+		expect_u("attr ring bounds count at kMaxAttrs", tel.attrCount, FbTelemetryState::kMaxAttrs);
+		uint8_t hdrm[64] {};
+		hdrm[0] = 0x34u; hdrm[1] = 0x12u;
+		fbTelemetryRecordHdrm(tel, hdrm);
+		fbTelemetryRecordTiming(tel, 'D', 3840u, 2160u, 533250u, 1u, 4u, 0x0100u, 2u);
+		fbTelemetryRecordGamma(tel, 3u, 256u, 16u, true, 0x0000u, 0xffffu);
+		char fbBuf[768] {};
+		const size_t fbLen = formatFbAttrSeen(tel, fbBuf, sizeof(fbBuf));
+		expect(fbLen > 0u && std::strstr(fbBuf, "timings=D:3840x2160") != nullptr &&
+		       std::strstr(fbBuf, "gamma=1:3x256x16[0000..ffff]") != nullptr &&
+		       std::strstr(fbBuf, "hdrm=1:3412") != nullptr,
+		       "formatFbAttrSeen renders attr/timing/gamma/hdrm telemetry");
+
+		// Deduplicated AGDC unknown command ring + 16 B input head capture.
+		AgdcUnknownRing ag {};
+		const uint8_t inHead[20] = { 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+		agdcRecordUnknown(ag, 0x0999u, 20u, 64u, inHead, sizeof(inHead));
+		agdcRecordUnknown(ag, 0x0999u, 20u, 64u, inHead, sizeof(inHead));
+		expect_u("AGDC unknown dedup count", ag.count, 1u);
+		expect_u("AGDC unknown repeat tally", ag.entries[0].count, 2u);
+		expect_u("AGDC unknown head capped at 16 B", ag.entries[0].inHeadLen, 16u);
+		for (uint32_t i = 0u; i < 20u; ++i) agdcRecordUnknown(ag, 0x1000u + i, 4u, 8u, inHead, 4u);
+		expect_u("AGDC unknown ring bounded at kMaxEntries", ag.count, AgdcUnknownRing::kMaxEntries);
+		char agBuf[512] {};
+		const size_t agLen = formatAgdcSeen(ag, agBuf, sizeof(agBuf));
+		expect(agLen > 0u && std::strstr(agBuf, "head=aabbccdd") != nullptr,
+		       "formatAgdcSeen renders cmd, sizes, and input head");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

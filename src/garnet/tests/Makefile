@@ -8,7 +8,7 @@ CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -O1 -g \
   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 TESTS := $(BUILD)/ipdiscovery_test $(BUILD)/asic_rdna4_test $(BUILD)/fw_loader_test $(BUILD)/gfx_golden_test \
   $(BUILD)/native_display_identity_test $(BUILD)/native_display_peer_test $(BUILD)/native_edid_map_test \
-  $(BUILD)/edid_modes_test $(BUILD)/dp_edid_aux_test $(BUILD)/dcn41_modeset_test $(BUILD)/primary_fb_test $(BUILD)/mm_index_lock_test \
+  $(BUILD)/edid_modes_test $(BUILD)/dp_edid_aux_test $(BUILD)/dcn41_modeset_test $(BUILD)/dcn_dsc_hdr_test $(BUILD)/primary_fb_test $(BUILD)/mm_index_lock_test \
   $(BUILD)/dcn_irq_contract_test $(BUILD)/dcn_txn_boundary_test
 TLB83_TEST := $(BUILD)/gfx_tlb83_test
 SCANOUT_FULL_TEST := $(BUILD)/scanout_full_test
@@ -186,6 +186,9 @@ $(BUILD)/dp_edid_aux_test: dp_edid_aux_test.cpp $(SRC)/dcn/dp_edid_aux.h $(SRC)/
 
 $(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_modeset_test.cpp -o $@
+
+$(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_dsc_hdr_test.cpp -o $@
 
 $(BUILD)/dcn41_cursor_test: dcn41_cursor_test.cpp $(SRC)/dcn/dcn41_cursor_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_regs.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_cursor_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@

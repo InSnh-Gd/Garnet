@@ -32,6 +32,7 @@ void garnet_primary_fb_resume_system_transitions();
 bool garnet_primary_fb_transitions_blocked();
 void garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
+bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 void garnet_primary_fb_notify_vbl(uint32_t otg);
 void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 IOMemoryDescriptor *rdna4_scanout_descriptor(bool viaFramebuffer);
@@ -72,6 +73,12 @@ public:
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
 	IOReturn getTimingInfoForDisplayMode(IODisplayModeID displayMode,
 	                                     IOTimingInformation *info) override;
+	IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override;
+	IOReturn setDetailedTimings(OSArray *array) override;
+	IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+	                       UInt32 dataWidth, void *data) override;
+	IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+	                       UInt32 dataWidth, void *data, bool syncToVBL) override;
 
 	IOItemCount getConnectionCount() override;
 	IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
@@ -108,6 +115,14 @@ private:
 	bool readLiveHardwareEdid(IOPCIDevice *pci, GarnetDriver *driver);
 	void queryClockCaps(IOPCIDevice *pci, GarnetDriver *driver);
 	void rebuildModeTable(uint32_t w, uint32_t h, uint32_t rb);
+	void publishTimingRangeProperty();
+	void recordAttrTelemetry(uint8_t op, IOSelect attribute, uintptr_t value, bool copyHdrm);
+	void publishAttrTelemetry();
+	void recordGammaTelemetry(UInt32 channelCount, UInt32 dataCount,
+	                          UInt32 dataWidth, void *data, bool syncToVBL);
+	void publishHdrAtomicStateLocked(bool active, uint32_t refWhiteNits);
+	void syncHdr10SignalingLocked(GarnetDriver *knownDriver, IOIndex effectiveDepth,
+	                              const void *existingModesetHw = nullptr);
 	bool allow30Bit() const;
 	bool applyPlaneDepthOnlyLocked(IOIndex depth, GarnetDriver *driver);
 	void clearConsoleVram(uint32_t bytes);
@@ -182,6 +197,16 @@ private:
 	uint16_t fActiveDscBppX16 { 0u };
 	bool fActiveDscOn { false };
 	bool fFb30Gate { false };
+	bool fHdrAdvGate { false };
+	bool fHdr10Gate { false };
+	bool fHdrRequested { false };
+	bool fHdrMetaValid { false };
+	bool fHdr10Active { false };
+	uint32_t fHdrRefWhiteNits { 0u };
+	uint8_t fHdrMetaV1Raw[64] {};
+	rdna4edidmodes::CtaColorCaps fCtaCaps {};
+	IOLock *fTelemetryLock { nullptr };
+	rdna4fbprimary::FbTelemetryState *fTelemetry { nullptr };
 	uint8_t fEdid[rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks] {};
 	size_t fEdidLen { 0u };
 	uint64_t fBar0Phys { 0u };

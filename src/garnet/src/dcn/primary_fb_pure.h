@@ -101,9 +101,25 @@ constexpr bool fb30_enabled(bool present, uint32_t value) {
 	return present && value != 0u;
 }
 
+// Boot-arg `garnet-hdradv` (default OFF: opt-in IOFBTimingRange + 'hdrm' acceptance).
+constexpr bool hdradv_enabled(bool present, uint32_t value) {
+	return present && value != 0u;
+}
+
+// Boot-arg `garnet-hdr10` (default OFF: opt-in DCN VSC rev5 + HDR Static Metadata SDP signaling).
+constexpr bool hdr10_enabled(bool present, uint32_t value) {
+	return present && value != 0u;
+}
+
 // Expose depth index 1 (ARGB2101010) only when gated on and both sink and live link carry >=10 bpc.
 constexpr bool fb30_allowed(bool gateOn, uint8_t sinkMaxBpc, uint8_t linkBpc) {
 	return gateOn && sinkMaxBpc >= 10u && linkBpc >= 10u;
+}
+
+// All preconditions required to drive live DP 1.4 HDR10 signaling (PQ + optional VSC BT.2020).
+constexpr bool hdr10_preconditions_met(bool hdr10Gate, const rdna4edidmodes::CtaColorCaps &cta,
+                                       uint8_t linkBpc, int32_t depth, bool hdrRequested) {
+	return hdr10Gate && ((cta.eotfMask & 0x04u) != 0u) && linkBpc >= 10u && depth == 1 && hdrRequested;
 }
 
 inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
@@ -119,18 +135,308 @@ inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
 	return false;
 }
 
-// IODetailedTimingInformationV2 SDR color fields matching IOGraphicsTypes.h enums.
-constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc) {
+// IODetailedTimingInformationV2 color fields matching IOGraphicsTypes.h enums.
+constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc, bool hdrActive = false) {
 	const uint16_t bpcMask = (bpc >= 12u) ? 0x0008u
 	                       : (bpc >= 10u) ? 0x0004u
 	                       : (bpc <= 6u)  ? 0x0001u
 	                                      : 0x0002u;
 	return TimingColorInfo {
-		0x0001u, // kIOPixelEncodingRGB444
+		0x0001u,                                 // kIOPixelEncodingRGB444
 		bpcMask,
-		0x0002u, // kIOColorimetrysRGB
-		0x0001u, // kIODynamicRangeSDR
+		hdrActive ? uint16_t(0x0100u) : uint16_t(0x0002u), // kIOColorimetryBT2020 : kIOColorimetrysRGB
+		hdrActive ? uint16_t(0x0002u) : uint16_t(0x0001u), // kIODynamicRangeHDR10 : kIODynamicRangeSDR
 	};
+}
+
+// Pure capability masks for IODisplayTimingRangeV2 ("IOFBTimingRange") matching IOGraphicsTypes.h.
+struct TimingRangeCaps {
+	uint16_t supportedPixelEncoding;
+	uint16_t supportedBitsPerColorComponent;
+	uint16_t supportedColorimetryModes;
+	uint16_t supportedDynamicRangeModes;
+	uint64_t maxPixelClockHz;
+	uint64_t maxBandwidthBps;
+};
+
+inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcCap,
+                                            const rdna4edidmodes::CtaColorCaps &cta,
+                                            uint64_t maxPixelClockHz, uint64_t maxBandwidthBps) {
+	const uint8_t effBpc = (sinkMaxBpc < linkBpcCap) ? sinkMaxBpc : linkBpcCap;
+	uint16_t bpcMask = 0x0002u; // kIORangeBitsPerColorComponent8
+	if (effBpc >= 10u) bpcMask |= 0x0004u; // kIORangeBitsPerColorComponent10
+	if (effBpc >= 12u) bpcMask |= 0x0008u; // kIORangeBitsPerColorComponent12
+	uint16_t colorMask = 0x0002u; // kIORangeColorimetrysRGB
+	if (cta.bt2020rgb) colorMask |= 0x0100u; // kIORangeColorimetryBT2020
+	uint16_t dynMask = 0x0001u; // kIORangeDynamicRangeSDR
+	if ((cta.eotfMask & 0x04u) != 0u) dynMask |= 0x0002u; // kIORangeDynamicRangeHDR10
+	return TimingRangeCaps {
+		0x0001u, // kIORangePixelEncodingRGB444
+		bpcMask,
+		colorMask,
+		dynMask,
+		maxPixelClockHz,
+		maxBandwidthBps,
+	};
+}
+
+// ---- Behavior-neutral telemetry rings (exported read-only as Garnet,FbAttrSeen / Garnet,AgdcSeen) ----
+struct FbAttrRecord {
+	uint8_t op;       // 'G'=getAttr, 'S'=setAttr, 'g'=getConnAttr, 's'=setConnAttr
+	uint32_t selector;
+	uint32_t count;
+	uint64_t lastValue;
+};
+
+struct FbTimingColorRecord {
+	uint8_t op; // 'V'=validateDetailedTiming, 'D'=setDetailedTimings
+	uint16_t pixelEncoding;
+	uint16_t bpc;
+	uint16_t colorimetry;
+	uint16_t dynamicRange;
+	uint32_t width;
+	uint32_t height;
+	uint32_t pclkKhz;
+	uint32_t count;
+};
+
+struct FbGammaRecord {
+	uint32_t calls;
+	uint32_t channelCount;
+	uint32_t dataCount;
+	uint32_t dataWidth;
+	uint32_t firstSample;
+	uint32_t lastSample;
+	bool syncToVbl;
+};
+
+struct FbTelemetryState {
+	static constexpr size_t kMaxAttrs = 32u;
+	static constexpr size_t kMaxTimings = 8u;
+	FbAttrRecord attrs[kMaxAttrs];
+	size_t attrCount;
+	size_t attrNext;
+	uint8_t hdrmBytes[64];
+	uint32_t hdrmCount;
+	bool hdrmValid;
+	FbTimingColorRecord timings[kMaxTimings];
+	size_t timingCount;
+	size_t timingNext;
+	FbGammaRecord gamma;
+};
+
+inline void fbTelemetryRecordAttr(FbTelemetryState &s, uint8_t op, uint32_t selector, uint64_t value) {
+	for (size_t i = 0u; i < s.attrCount; ++i) {
+		if (s.attrs[i].op == op && s.attrs[i].selector == selector) {
+			++s.attrs[i].count;
+			s.attrs[i].lastValue = value;
+			return;
+		}
+	}
+	const size_t idx = (s.attrCount < FbTelemetryState::kMaxAttrs) ? s.attrCount++ : s.attrNext;
+	s.attrs[idx] = FbAttrRecord { op, selector, 1u, value };
+	s.attrNext = (idx + 1u) % FbTelemetryState::kMaxAttrs;
+}
+
+inline void fbTelemetryRecordHdrm(FbTelemetryState &s, const uint8_t raw64[64]) {
+	++s.hdrmCount;
+	if (raw64) {
+		memcpy(s.hdrmBytes, raw64, 64u);
+		s.hdrmValid = true;
+	}
+}
+
+inline void fbTelemetryRecordTiming(FbTelemetryState &s, uint8_t op, uint32_t w, uint32_t h,
+                                    uint32_t pclkKhz, uint16_t enc, uint16_t bpc,
+                                    uint16_t colorim, uint16_t dynRange) {
+	for (size_t i = 0u; i < s.timingCount; ++i) {
+		auto &r = s.timings[i];
+		if (r.op == op && r.width == w && r.height == h && r.pixelEncoding == enc &&
+		    r.bpc == bpc && r.colorimetry == colorim && r.dynamicRange == dynRange) {
+			++r.count;
+			r.pclkKhz = pclkKhz;
+			return;
+		}
+	}
+	const size_t idx = (s.timingCount < FbTelemetryState::kMaxTimings) ? s.timingCount++ : s.timingNext;
+	s.timings[idx] = FbTimingColorRecord { op, enc, bpc, colorim, dynRange, w, h, pclkKhz, 1u };
+	s.timingNext = (idx + 1u) % FbTelemetryState::kMaxTimings;
+}
+
+inline void fbTelemetryRecordGamma(FbTelemetryState &s, uint32_t channels, uint32_t count,
+                                   uint32_t width, bool syncToVbl, uint32_t firstSample,
+                                   uint32_t lastSample) {
+	++s.gamma.calls;
+	s.gamma.channelCount = channels;
+	s.gamma.dataCount = count;
+	s.gamma.dataWidth = width;
+	s.gamma.syncToVbl = syncToVbl;
+	s.gamma.firstSample = firstSample;
+	s.gamma.lastSample = lastSample;
+}
+
+struct AgdcUnknownRecord {
+	uint32_t cmd;
+	uint32_t count;
+	uint32_t inSize;
+	uint32_t outSize;
+	uint8_t inHead[16];
+	uint8_t inHeadLen;
+};
+
+struct AgdcUnknownRing {
+	static constexpr size_t kMaxEntries = 16u;
+	AgdcUnknownRecord entries[kMaxEntries];
+	size_t count;
+	size_t next;
+};
+
+inline void agdcRecordUnknown(AgdcUnknownRing &r, uint32_t cmd, uint32_t inSize, uint32_t outSize,
+                              const uint8_t *inBytes, size_t inAvail) {
+	const size_t copyLen = (inBytes && inAvail > 0u) ? ((inAvail < 16u) ? inAvail : 16u) : 0u;
+	for (size_t i = 0u; i < r.count; ++i) {
+		if (r.entries[i].cmd == cmd) {
+			++r.entries[i].count;
+			r.entries[i].inSize = inSize;
+			r.entries[i].outSize = outSize;
+			r.entries[i].inHeadLen = static_cast<uint8_t>(copyLen);
+			if (copyLen) memcpy(r.entries[i].inHead, inBytes, copyLen);
+			return;
+		}
+	}
+	const size_t idx = (r.count < AgdcUnknownRing::kMaxEntries) ? r.count++ : r.next;
+	AgdcUnknownRecord rec {};
+	rec.cmd = cmd;
+	rec.count = 1u;
+	rec.inSize = inSize;
+	rec.outSize = outSize;
+	rec.inHeadLen = static_cast<uint8_t>(copyLen);
+	if (copyLen) memcpy(rec.inHead, inBytes, copyLen);
+	r.entries[idx] = rec;
+	r.next = (idx + 1u) % AgdcUnknownRing::kMaxEntries;
+}
+
+namespace detail {
+inline void appendChar(char *buf, size_t cap, size_t &pos, char c) {
+	if (pos + 1u < cap) buf[pos++] = c;
+}
+inline void appendStr(char *buf, size_t cap, size_t &pos, const char *s) {
+	while (s && *s && pos + 1u < cap) buf[pos++] = *s++;
+}
+inline void appendHex(char *buf, size_t cap, size_t &pos, uint64_t v, unsigned digits) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	for (unsigned i = digits; i > 0u; --i) {
+		appendChar(buf, cap, pos, kHex[(v >> ((i - 1u) * 4u)) & 0xfu]);
+	}
+}
+inline void appendDec(char *buf, size_t cap, size_t &pos, uint64_t v) {
+	char tmp[24];
+	size_t n = 0u;
+	do {
+		tmp[n++] = static_cast<char>('0' + (v % 10u));
+		v /= 10u;
+	} while (v > 0u && n < sizeof(tmp));
+	while (n > 0u) appendChar(buf, cap, pos, tmp[--n]);
+}
+inline void append4cc(char *buf, size_t cap, size_t &pos, uint32_t sel) {
+	bool printable = true;
+	char cc[4];
+	for (int i = 0; i < 4; ++i) {
+		const unsigned char c = static_cast<unsigned char>((sel >> (24 - i * 8)) & 0xffu);
+		if (c < 0x20u || c > 0x7eu) printable = false;
+		cc[i] = static_cast<char>(c);
+	}
+	if (printable) {
+		appendChar(buf, cap, pos, '\'');
+		for (int i = 0; i < 4; ++i) appendChar(buf, cap, pos, cc[i]);
+		appendChar(buf, cap, pos, '\'');
+	} else {
+		appendStr(buf, cap, pos, "0x");
+		appendHex(buf, cap, pos, sel, 8u);
+	}
+}
+} // namespace detail
+
+inline size_t formatFbAttrSeen(const FbTelemetryState &s, char *buf, size_t cap) {
+	if (!buf || cap == 0u) return 0u;
+	size_t pos = 0u;
+	detail::appendStr(buf, cap, pos, "attrs=");
+	for (size_t i = 0u; i < s.attrCount; ++i) {
+		if (i > 0u) detail::appendChar(buf, cap, pos, ',');
+		detail::appendChar(buf, cap, pos, static_cast<char>(s.attrs[i].op));
+		detail::appendChar(buf, cap, pos, ':');
+		detail::append4cc(buf, cap, pos, s.attrs[i].selector);
+		detail::appendChar(buf, cap, pos, 'x');
+		detail::appendDec(buf, cap, pos, s.attrs[i].count);
+	}
+	if (s.timingCount > 0u) {
+		detail::appendStr(buf, cap, pos, " timings=");
+		for (size_t i = 0u; i < s.timingCount; ++i) {
+			if (i > 0u) detail::appendChar(buf, cap, pos, ',');
+			const auto &t = s.timings[i];
+			detail::appendChar(buf, cap, pos, static_cast<char>(t.op));
+			detail::appendChar(buf, cap, pos, ':');
+			detail::appendDec(buf, cap, pos, t.width);
+			detail::appendChar(buf, cap, pos, 'x');
+			detail::appendDec(buf, cap, pos, t.height);
+			detail::appendStr(buf, cap, pos, "/e");
+			detail::appendHex(buf, cap, pos, t.pixelEncoding, 2u);
+			detail::appendStr(buf, cap, pos, "b");
+			detail::appendHex(buf, cap, pos, t.bpc, 2u);
+			detail::appendStr(buf, cap, pos, "c");
+			detail::appendHex(buf, cap, pos, t.colorimetry, 4u);
+			detail::appendStr(buf, cap, pos, "d");
+			detail::appendHex(buf, cap, pos, t.dynamicRange, 2u);
+		}
+	}
+	if (s.gamma.calls > 0u) {
+		detail::appendStr(buf, cap, pos, " gamma=");
+		detail::appendDec(buf, cap, pos, s.gamma.calls);
+		detail::appendChar(buf, cap, pos, ':');
+		detail::appendDec(buf, cap, pos, s.gamma.channelCount);
+		detail::appendChar(buf, cap, pos, 'x');
+		detail::appendDec(buf, cap, pos, s.gamma.dataCount);
+		detail::appendChar(buf, cap, pos, 'x');
+		detail::appendDec(buf, cap, pos, s.gamma.dataWidth);
+		detail::appendStr(buf, cap, pos, "[");
+		detail::appendHex(buf, cap, pos, s.gamma.firstSample, 4u);
+		detail::appendStr(buf, cap, pos, "..");
+		detail::appendHex(buf, cap, pos, s.gamma.lastSample, 4u);
+		detail::appendChar(buf, cap, pos, ']');
+	}
+	if (s.hdrmCount > 0u) {
+		detail::appendStr(buf, cap, pos, " hdrm=");
+		detail::appendDec(buf, cap, pos, s.hdrmCount);
+		if (s.hdrmValid) {
+			detail::appendChar(buf, cap, pos, ':');
+			for (size_t i = 0u; i < 24u; ++i) detail::appendHex(buf, cap, pos, s.hdrmBytes[i], 2u);
+		}
+	}
+	buf[pos] = '\0';
+	return pos;
+}
+
+inline size_t formatAgdcSeen(const AgdcUnknownRing &r, char *buf, size_t cap) {
+	if (!buf || cap == 0u) return 0u;
+	size_t pos = 0u;
+	for (size_t i = 0u; i < r.count; ++i) {
+		if (i > 0u) detail::appendChar(buf, cap, pos, ';');
+		const auto &e = r.entries[i];
+		detail::appendStr(buf, cap, pos, "0x");
+		detail::appendHex(buf, cap, pos, e.cmd, 4u);
+		detail::appendChar(buf, cap, pos, 'x');
+		detail::appendDec(buf, cap, pos, e.count);
+		detail::appendStr(buf, cap, pos, " in=");
+		detail::appendDec(buf, cap, pos, e.inSize);
+		detail::appendStr(buf, cap, pos, " out=");
+		detail::appendDec(buf, cap, pos, e.outSize);
+		if (e.inHeadLen > 0u) {
+			detail::appendStr(buf, cap, pos, " head=");
+			for (uint8_t j = 0u; j < e.inHeadLen; ++j) detail::appendHex(buf, cap, pos, e.inHead[j], 2u);
+		}
+	}
+	buf[pos] = '\0';
+	return pos;
 }
 
 inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
