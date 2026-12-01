@@ -246,7 +246,7 @@ static void test_subgroup_mlas_rt_sidecar_and_vertex_cache(void) {
     int sentinel = 42;
     assert(rdna4x_v4_fill_mlas_create_flags2(&f2, &sentinel, 0) == &sentinel);
     assert(rdna4x_v4_fill_mlas_create_flags2(&f2, &sentinel, 1) == &f2);
-    assert((uint32_t)f2.sType == 1000470001u && f2.pNext == &sentinel && f2.flags == (UINT64_C(1) << 47));
+    assert((uint32_t)f2.sType == 1000470005u && f2.pNext == &sentinel && f2.flags == (UINT64_C(1) << 47));
 
     /* 3. Vulkan Subgroup Size Control VUID-02755 / VUID-02756 / VUID-02758 enforcement. */
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi;
