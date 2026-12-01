@@ -253,6 +253,8 @@ metal_cache="$repo/src/garnet-metal/spvcache"
 require_dir 'Metal shader cache' "$metal_cache"
 # Empty spvcache is valid under ABI v4 (WindowServer translates in-process); when populated,
 # verify every .spv/.v.spv/.f.spv has a matching .meta.json and vice versa.
+metal_spv_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
+metal_meta_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
 while IFS= read -r spv_file; do
     [ -z "$spv_file" ] && continue
     stem=${spv_file%.v.spv}
