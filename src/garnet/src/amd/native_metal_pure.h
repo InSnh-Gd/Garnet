@@ -147,4 +147,12 @@ constexpr uint64_t composite_max_buffer_bytes(uint64_t largestPool, uint64_t app
     return capped > single ? capped : single;
 }
 
+// Optional AppleGVA IORegistry advertisement (garnet-gva=1, default OFF).
+// Published only when explicitly opted in, VCN 5.0 is usable, VT is enabled, and GPU is healthy.
+constexpr uint32_t kGvaRendererId = 0x01020000u;
+constexpr uint32_t kGvaRendererSubId = 3u;
+constexpr bool gva_publish_enabled(bool optIn, uint32_t vcnSubmitMask, bool vtEnabled, bool hungNow) {
+    return optIn && (vcnSubmitMask != 0u) && vtEnabled && !hungNow;
+}
+
 } // namespace garnetmetal

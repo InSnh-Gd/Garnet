@@ -17,6 +17,7 @@
 #include "amd/native_disp_pure.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_vcn_device.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -27,6 +28,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 
 #define MNLOG(fmt, ...) AMDGPU_LOG("metal", fmt, ##__VA_ARGS__)
@@ -125,6 +127,36 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
 	if (vram) vram->release();
 	if (ready) ready->release();
 	if (memory) memory->release();
+	if (ok && ctx) {
+		uint32_t gvaArg = 0u;
+		const bool gvaOptIn = PE_parse_boot_argn("garnet-gva", &gvaArg, sizeof(gvaArg)) && gvaArg != 0u;
+		if (garnetmetal::gva_publish_enabled(gvaOptIn, amdgpu::vcn5::submit_mask(*ctx),
+		                                     amdgpu::vcn5::vt_enabled(), amdgpu::n1c_hung())) {
+			OSString *bundle = OSString::withCString("GarnetVADriver");
+			OSNumber *rendId = OSNumber::withNumber((uint64_t)garnetmetal::kGvaRendererId, 32);
+			OSNumber *rendSub = OSNumber::withNumber((uint64_t)garnetmetal::kGvaRendererSubId, 32);
+			OSString *codec = OSString::withCString("AMDVCN2");
+			OSString *hevcDec = OSString::withCString("1");
+			OSDictionary *hevcCaps = OSDictionary::withCapacity(1);
+			if (bundle && rendId && rendSub && codec && hevcDec && hevcCaps &&
+			    accel->setProperty("IODVDBundleName", bundle) &&
+			    accel->setProperty("IOVARendererID", rendId) &&
+			    accel->setProperty("IOVARendererSubID", rendSub) &&
+			    accel->setProperty("IOGVACodec", codec) &&
+			    accel->setProperty("IOGVAHEVCDecode", hevcDec) &&
+			    accel->setProperty("IOGVAHEVCDecodeCapabilities", hevcCaps)) {
+				MNLOG("pre_register: published optional AppleGVA keys (garnet-gva=1)");
+			} else {
+				MNLOG("pre_register: optional AppleGVA property publish failed");
+			}
+			if (bundle) bundle->release();
+			if (rendId) rendId->release();
+			if (rendSub) rendSub->release();
+			if (codec) codec->release();
+			if (hevcDec) hevcDec->release();
+			if (hevcCaps) hevcCaps->release();
+		}
+	}
 	return ok;
 }
 

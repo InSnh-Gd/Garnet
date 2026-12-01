@@ -274,6 +274,16 @@ static void m6_config_atomic_and_vhook() {
         expect_u("16 GiB SKU compositeMaxBuffer scales to 14 GiB", composite_max_buffer_bytes(15 * GiB, 14 * GiB), 14 * GiB);
         expect_u("32 GiB R9700 compositeMaxBuffer scales to 30 GiB", composite_max_buffer_bytes(31 * GiB, 30 * GiB), 30 * GiB);
     }
+    // (5) Opt-in AppleGVA IORegistry gate (default OFF, fails closed without VCN/VT or when hung)
+    {
+        expect_u("GVA renderer ID matches AMD AppleGVA whitelist", kGvaRendererId, 0x01020000u);
+        expect_u("GVA renderer sub-ID", kGvaRendererSubId, 3u);
+        expect(!gva_publish_enabled(false, 1u, true, false), "GVA keys withheld by default");
+        expect(!gva_publish_enabled(true, 0u, true, false), "GVA keys withheld when VCN submit mask is 0");
+        expect(!gva_publish_enabled(true, 1u, false, false), "GVA keys withheld when VT is disabled");
+        expect(!gva_publish_enabled(true, 1u, true, true), "GVA keys withheld when GPU is hung");
+        expect(gva_publish_enabled(true, 1u, true, false), "GVA keys published only when opted in and VCN+VT healthy");
+    }
 }
 
 static void m5_pins(const std::string &root, const std::string &auxroot) {
