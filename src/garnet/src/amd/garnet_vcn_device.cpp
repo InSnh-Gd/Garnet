@@ -961,22 +961,24 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
     IOLockLock(video.lock);
     const auto rc = [&]() -> kern_return_t {
         const uint32_t status = __atomic_load_n(&video.probeStatus, __ATOMIC_ACQUIRE);
-        if (video.suspended || !(status & 1u) || ctx.psp.ringUnconfirmed) return kIOReturnNotReady;
+        const uint32_t activeMask = status & ctx.dev->vcnDiscovery.activeMask & 3u;
+        if (video.suspended || activeMask == 0u || ctx.psp.ringUnconfirmed) return kIOReturnNotReady;
+        const uint32_t instIdx = (activeMask & 1u) ? 0u : 1u;
         uint64_t now = 0;
         clock_get_uptime(&now);
         poll_user(ctx, now);
         if (video.userEmitted != video.userRetired) return kIOReturnBusy;
 
-        auto &instance = video.instances[0];
+        auto &instance = video.instances[instIdx];
         if (!instance.ringEnabled) {
-            const auto started = start_instance(ctx, 0, (status & kProbeDpg) != 0);
+            const auto started = start_instance(ctx, instIdx, (status & kProbeDpg) != 0);
             if (started != kIOReturnSuccess) {
                 __atomic_store_n(&video.probeStatus, 0, __ATOMIC_RELEASE);
                 return started;
             }
         }
         const uint32_t prefixMode = __atomic_load_n(&gPrefixMode, __ATOMIC_ACQUIRE);
-        const uint32_t invEngine = garnet_vcn_prefix_engine(prefixMode, 0, kGartInvalidateEngine);
+        const uint32_t invEngine = garnet_vcn_prefix_engine(prefixMode, instIdx, kGartInvalidateEngine);
         uint64_t root = 0;
         VcnVmRegs regs {};
         uint32_t control = 0;
@@ -1030,7 +1032,7 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
             }
             uint64_t t0 = 0, t1 = 0, dtNs = 0;
             clock_get_uptime(&t0);
-            loopRc = emit(ctx, 0, hasProbeVmid ? instance.probeVmid : 0u, block);
+            loopRc = emit(ctx, instIdx, hasProbeVmid ? instance.probeVmid : 0u, block);
             if (loopRc != kIOReturnSuccess) break;
             if (!wait_fence(ctx, instance, 250ull * 1000000ull)) {
                 loopRc = kIOReturnTimeout;
@@ -1047,7 +1049,7 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
         const auto summary = garnet_vcn_probe_summarize(samples, completed);
 
         if (loopRc != kIOReturnSuccess) {
-            const auto stopped = stop_instance(ctx, 0, true);
+            const auto stopped = stop_instance(ctx, instIdx, true);
             if (stopped == kIOReturnSuccess) {
                 instance.retired = instance.emitted;
                 WBAR0_32(*ctx.dev, vram_offset(ctx, instance.memory.fence), static_cast<uint32_t>(instance.retired));

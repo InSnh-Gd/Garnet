@@ -843,8 +843,10 @@ static bool mt_otg_ok(void *) {
 }
 static bool mt_clocks(void *, rdna4dal::Decoded *d) {
 	if (gDcn.dev == nullptr) return false;
+	const uint32_t regDentist = rdna4dal::resolve_reg(gDcn.dev->ip.getBase(amdgpu::IPBlock::DMU, 1),
+	                                                  rdna4dal::kDmuDentistOff, rdna4dal::kRegDentist);
 	*d = rdna4dal::decode_clocks(amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegPllReq), amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDfs0),
-	                           amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDfs1), amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDentist));
+	                           amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDfs1), amdgpu::RREG32(*gDcn.dev, regDentist));
 	return true;
 }
 static void mt_log(void *, uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d);

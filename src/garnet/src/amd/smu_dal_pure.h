@@ -11,17 +11,20 @@
 
 namespace rdna4dal {
 
-// ---- the three DAL mailbox dwords (absolute BAR5 dword indexes; compile-time constants, section 1 of the design) -------------------
+// ---- the three DAL mailbox dwords (fallback BAR5 dword indexes + IP-relative offsets) ---------------------------------------------
 constexpr uint32_t kRegResp = 0x16274u;   // mmDAL_RESP_REG  (C2PMSG_52)
 constexpr uint32_t kRegArg  = 0x16273u;   // mmDAL_ARG_REG   (C2PMSG_51)
 constexpr uint32_t kRegMsg  = 0x1628Au;   // mmDAL_MSG_REG   (C2PMSG_74)
+constexpr uint32_t kMp1DalArgOff  = 0x0073u;  // MP1 seg 1 + C2PMSG_51
+constexpr uint32_t kMp1DalRespOff = 0x0074u;  // MP1 seg 1 + C2PMSG_52
+constexpr uint32_t kMp1DalMsgOff  = 0x008Au;  // MP1 seg 1 + C2PMSG_74
 // The PPSMC triple (smu_v14_0.cpp) - the DAL triple must stay disjoint from it.
 constexpr uint32_t kPpsmcMsg = 0x16282u, kPpsmcArg = 0x16292u, kPpsmcResp = 0x1629Au;
 static_assert(kRegResp != kPpsmcMsg && kRegResp != kPpsmcArg && kRegResp != kPpsmcResp &&
               kRegArg != kPpsmcMsg && kRegArg != kPpsmcArg && kRegArg != kPpsmcResp &&
               kRegMsg != kPpsmcMsg && kRegMsg != kPpsmcArg && kRegMsg != kPpsmcResp, "the DAL mailbox is disjoint from the PPSMC one");
 
-// ---- the clock / display registers the experiment reads (absolute dwords; E1 read all of them on the native boot) -----------------
+// ---- the clock / display registers the experiment reads (fallback absolute dwords + DMU-relative offsets) -------------------------
 constexpr uint32_t kRegPllReq = 0x16E37u;   // CLK0_CLK_PLL_REQ
 constexpr uint32_t kRegDfs0   = 0x16E69u;   // CLK0_CLK0_DFS_CNTL  (DISPCLK slice)
 constexpr uint32_t kRegDfs1   = 0x16E6Cu;   // CLK0_CLK1_DFS_CNTL  (DPPCLK slice)
@@ -30,6 +33,12 @@ constexpr uint32_t kRegDchubTimer = 0x39e7u;
 constexpr uint32_t kDchubTimerOffset = 0x527u;
 constexpr uint32_t kDchubTimerEnable = 0x1000u;
 constexpr uint32_t kRegDentist = 0x124u;    // DENTIST_DISPCLK_CNTL
+constexpr uint32_t kDmuDentistOff = 0x0064u; // DMU seg 1 + DENTIST_DISPCLK_CNTL
+
+// Resolve a register dword via IP discovery base when present, falling back to fallbackAbs only if absent.
+constexpr uint32_t resolve_reg(uint32_t ipBase, uint32_t relOff, uint32_t fallbackAbs) {
+    return (ipBase != 0u && ipBase != 0xFFFFFFFFu) ? (ipBase + relOff) : fallbackAbs;
+}
 
 // ---- DAL message ids (dalsmc.h) -----------------------------------------------------------------------------------------------------
 constexpr uint32_t kMsgGetSmuVersion = 0x2u, kMsgGetDriverIfVersion = 0x3u, kMsgGetMsgHeaderVersion = 0x4u;
@@ -49,10 +58,11 @@ constexpr uint32_t param_cab_for_uclk(uint8_t numWays) {
 
 // ---- limits ---------------------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kMaxLevel = 4u;
-constexpr uint32_t kMinMhz = 250u;            // never request below (the boot clock is 272.73)
+constexpr uint32_t kMinMhz = 100u;            // minimum allowed hard-min / baseline clock
+constexpr uint32_t kBaselineMaxMhz = 1600u;   // maximum accepted baseline DISPCLK/DPPCLK (covers 4K/high-refresh boot modes)
 constexpr uint32_t kCapLevel23Mhz = 320u;     // E2 / E3
 constexpr uint32_t kCapLevel4Mhz = 600u;      // E4
-constexpr uint32_t kRestoreMhz = 272u;        // the restore request: (6 << 16) | 272. 0.0.606 (S2-120HZ F1): 272, NOT 273 - Linux asks khz_to_mhz_floor first, and a 273 floor is ABOVE the 272.73 MHz boot clock (DID 0x40 = 281.25 MHz), so a 273 restore could never read AT_START
+constexpr uint32_t kRestoreMhz = 272u;        // fallback restore MHz when baseline is unavailable
 constexpr uint32_t kRespWaitUs = 2000u * 1000u;        // RESP <= 2 s (Linux's bound: 10 us x 200000)
 constexpr uint32_t kHardMinPollUs = 1000u * 1000u;     // ReturnHardMinStatus polled <= 1 s, every 1 ms
 constexpr uint32_t kDpmMaxLevels = 16u;
@@ -238,9 +248,17 @@ constexpr bool at_start(const Decoded &base, const Decoded &now) { return now.ok
 constexpr uint32_t restore_mask(uint32_t raisedMask, const Decoded &base, const Decoded &now) {
     return raisedMask | ((now.ok && now.dispKhz < base.dispKhz) ? (1u << kClkDispclk) : 0u) | ((now.ok && now.dppKhz < base.dppKhz) ? (1u << kClkDppclk) : 0u);
 }
-// A baseline the experiment may start from: readable, DENTIST agreeing with the DFS view and CHG_DONE set, both clocks in [250, 700] MHz.
+// Floor MHz for restoring a raised clock back to its pre-step baseline (falling back to kRestoreMhz if invalid).
+constexpr uint32_t restore_mhz_for(const Decoded &base, uint32_t clk) {
+    const uint32_t khz = (clk == kClkDppclk) ? base.dppKhz : base.dispKhz;
+    if (!base.ok || khz < kMinMhz * 1000u) return kRestoreMhz;
+    return khz / 1000u;
+}
+// A baseline the experiment may start from: readable, DENTIST agreeing with the DFS view and CHG_DONE set, both clocks in [100, 1600] MHz.
 constexpr bool baseline_ok(const Decoded &d) {
-    return d.ok && d.dentAgree && d.chgDone && d.dispKhz >= kMinMhz * 1000u && d.dispKhz <= 700000u && d.dppKhz >= kMinMhz * 1000u && d.dppKhz <= 700000u;
+    return d.ok && d.dentAgree && d.chgDone &&
+           d.dispKhz >= kMinMhz * 1000u && d.dispKhz <= kBaselineMaxMhz * 1000u &&
+           d.dppKhz >= kMinMhz * 1000u && d.dppKhz <= kBaselineMaxMhz * 1000u;
 }
 
 // Frame counter arithmetic (24 bits).
@@ -387,7 +405,7 @@ inline bool hold_unwind(const HoldIo &io, HoldCtl &c, HoldRep &rep, bool mailbox
         for (uint32_t k = 0; k < 2u && !bad; k++) {
             if ((c.ackedMask & (1u << order[k])) == 0u) continue;
             bool acked = false;
-            const uint32_t hr = io.hard_min(io.ctx, order[k], kRestoreMhz, &acked);
+            const uint32_t hr = io.hard_min(io.ctx, order[k], restore_mhz_for(c.base, order[k]), &acked);
             rep.nMsg++;
             if (hr == kHmMailbox) { bad = true; rep.flags |= kHfMailboxLost; }
             // kHmFailed / kHmPollTimeout: the mailbox is alive; the readback below decides
@@ -489,7 +507,7 @@ inline uint32_t hold_release(const HoldIo &io, HoldCtl &c, HoldRep &rep, bool re
     const uint32_t order[2] = { kClkDppclk, kClkDispclk };
     for (uint32_t k = 0; k < 2u; k++) {
         bool acked = false;
-        const uint32_t hr = io.hard_min(io.ctx, order[k], kRestoreMhz, &acked);
+        const uint32_t hr = io.hard_min(io.ctx, order[k], restore_mhz_for(c.base, order[k]), &acked);
         rep.nMsg++;
         hold_lg(io, kHlHardMin, order[k], hr, acked ? 1u : 0u);
         if (hr == kHmMailbox) { rc = kRlMailbox; rep.flags |= kHfMailboxLost; break; }

@@ -76,32 +76,50 @@ static kern_return_t resp_to_rc(uint32_t resp) {
     }
 }
 
+static uint32_t dal_reg_resp(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalRespOff, kRegResp);
+}
+static uint32_t dal_reg_arg(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalArgOff, kRegArg);
+}
+static uint32_t dal_reg_msg(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalMsgOff, kRegMsg);
+}
+static uint32_t dal_reg_dentist(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::DMU, 1), kDmuDentistOff, kRegDentist);
+}
+static uint32_t dal_reg_dchub_timer(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::DMU, 2), kDchubTimerOffset, kRegDchubTimer);
+}
+
 static bool dal_mmio_available(const DeviceContext &dev) {
-    return dev.rmmio && dev.rmmioSize / 4u > kRegMsg &&
-        dev.rmmioSize / 4u > kRegArg && dev.rmmioSize / 4u > kRegResp;
+    const uint32_t regMsg = dal_reg_msg(dev), regArg = dal_reg_arg(dev), regResp = dal_reg_resp(dev);
+    return dev.rmmio && dev.rmmioSize / 4u > regMsg &&
+        dev.rmmioSize / 4u > regArg && dev.rmmioSize / 4u > regResp;
 }
 
 static kern_return_t dal_transfer_locked(const DeviceContext &dev, uint32_t msg, uint32_t param,
                                          uint64_t deadline, DalMsg &out) {
     const uint64_t start = now_us();
     if (start >= deadline) return kIOReturnTimeout;
-    out.preResp = RREG32(dev, kRegResp);
+    const uint32_t regResp = dal_reg_resp(dev), regArg = dal_reg_arg(dev), regMsg = dal_reg_msg(dev);
+    out.preResp = RREG32(dev, regResp);
     if (resp_pre_check(out.preResp) != kAllow) {
         out.refuse = kRefRespZero;
         return kIOReturnNotReady;
     }
-    WREG32(dev, kRegResp, 0u);
-    WREG32(dev, kRegArg, param);
-    WREG32(dev, kRegMsg, msg);
+    WREG32(dev, regResp, 0u);
+    WREG32(dev, regArg, param);
+    WREG32(dev, regMsg, msg);
     uint32_t resp = 0;
     do {
-        resp = RREG32(dev, kRegResp);
+        resp = RREG32(dev, regResp);
         if (resp != 0u || now_us() >= deadline) break;
         IOSleep(1);
     } while (now_us() < deadline);
     out.us = us32(now_us() - start);
     out.resp = resp;
-    out.arg = RREG32(dev, kRegArg);
+    out.arg = RREG32(dev, regArg);
     return resp_to_rc(resp);
 }
 
@@ -149,7 +167,7 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dc
         return kIOReturnNotPermitted;
     if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
     if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
-    if (!dev.ip.isVersionRange(IPBlock::GC, 12, 0, 0, 12, 0, 1) || dchubTimerAddress != kRegDchubTimer)
+    if (!dev.ip.isVersionRange(IPBlock::GC, 12, 0, 0, 12, 0, 1) || dchubTimerAddress != dal_reg_dchub_timer(dev))
         return kIOReturnUnsupported;
     if (dev.rmmioSize / sizeof(uint32_t) <= kRegDpRefDfs) return kIOReturnNoDevice;
 
@@ -332,7 +350,7 @@ static Run gRun;
 
 static Decoded read_decoded() {
     const DeviceContext &d = *gRun.dev;
-    return decode_clocks(RREG32(d, kRegPllReq), RREG32(d, kRegDfs0), RREG32(d, kRegDfs1), RREG32(d, kRegDentist));
+    return decode_clocks(RREG32(d, kRegPllReq), RREG32(d, kRegDfs0), RREG32(d, kRegDfs1), RREG32(d, dal_reg_dentist(d)));
 }
 
 // Send one message on behalf of the running step. Returns 0 when the reply was OK. Otherwise records the failure (first one only), sets the
@@ -414,7 +432,7 @@ static void fill_before(const Decoded &b) {
     r->dfs_before[0] = RREG32(*gRun.dev, kRegDfs0); r->dfs_before[1] = RREG32(*gRun.dev, kRegDfs1);
     r->khz_before[0] = b.dispKhz; r->khz_before[1] = b.dppKhz;
     r->pll_req = RREG32(*gRun.dev, kRegPllReq);
-    r->dentist_before = RREG32(*gRun.dev, kRegDentist);
+    r->dentist_before = RREG32(*gRun.dev, dal_reg_dentist(*gRun.dev));
 }
 static void fill_after(const Decoded &a, uint32_t *khz) {
     khz[0] = a.dispKhz; khz[1] = a.dppKhz;
@@ -499,7 +517,7 @@ static void step_raise(uint32_t step, const Decoded &b0) {
         for (uint32_t k = 0; j != kPass && k < 60u; k++) { IOSleep(5); a = read_decoded(); j = judge_reading(plan, b0, a); }
         if (j != kPass) gRun.verdict = j;
     }
-    r->dentist_after = RREG32(*gRun.dev, kRegDentist);
+    r->dentist_after = RREG32(*gRun.dev, dal_reg_dentist(*gRun.dev));
     r->dfs_after[0] = RREG32(*gRun.dev, kRegDfs0); r->dfs_after[1] = RREG32(*gRun.dev, kRegDfs1);
     fill_after(a, r->khz_after);
     // ---- dwell ----
@@ -552,7 +570,7 @@ static void step_raise(uint32_t step, const Decoded &b0) {
                 if ((mask & (1u << clk)) == 0u || (done & (1u << clk)) != 0u) continue;   // only clocks that were raised or are below their start, once each
                 done |= 1u << clk;
                 gRun.verdict = kVNone;
-                const uint32_t hr = hard_min(clk, kRestoreMhz, false);
+                const uint32_t hr = hard_min(clk, restore_mhz_for(b0, clk), false);
                 if (hr == 1u) {
                     restoreBad = true;
                     if (restoreVerdict == kVNone) restoreVerdict = gRun.verdict;
@@ -618,7 +636,7 @@ IOReturn dal_run_step(DeviceContext &dev, uint32_t step, rdna4n_dal_result *out)
     out->latched = gDal.latch.stopped ? 1u : 0u;
     if (gDal.latch.stopped) out->flags |= RDNA4N_DAL_F_LATCHED;
     if (gDal.e1bOk) out->flags |= RDNA4N_DAL_F_E1B_DONE;
-    if (out->dentist_after == 0u) out->dentist_after = RREG32(dev, kRegDentist);
+    if (out->dentist_after == 0u) out->dentist_after = RREG32(dev, dal_reg_dentist(dev));
     DAL_LOG("dal-step E%s verdict=%s(%u) rc=0x%x failmsg=0x%x nmsg=%u latched=%u flags=0x%x khz before %u/%u after %u/%u restored %u/%u frames %u..%u dwell %u ms",
             step == kE1b ? "1b" : step == kE2 ? "2" : step == kE3 ? "3" : "4", verdict_name(out->verdict), out->verdict, out->rc, out->fail_msg, out->nmsg,
             out->latched, out->flags, out->khz_before[0], out->khz_before[1], out->khz_after[0], out->khz_after[1], out->khz_restored[0], out->khz_restored[1],
@@ -649,7 +667,7 @@ static uint32_t hold_io_hard_min(void *, uint32_t clk, uint32_t mhz, bool *acked
 }
 static bool hold_io_decode(void *, Decoded *d) {
     const DeviceContext &dv = *gHoldDev;
-    *d = decode_clocks(RREG32(dv, kRegPllReq), RREG32(dv, kRegDfs0), RREG32(dv, kRegDfs1), RREG32(dv, kRegDentist));
+    *d = decode_clocks(RREG32(dv, kRegPllReq), RREG32(dv, kRegDfs0), RREG32(dv, kRegDfs1), RREG32(dv, dal_reg_dentist(dv)));
     return true;
 }
 static void hold_io_sleep(void *, uint32_t ms) { IOSleep(ms); }

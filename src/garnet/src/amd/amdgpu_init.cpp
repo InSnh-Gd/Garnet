@@ -1,6 +1,7 @@
 // Port of bringup_to / run_stage from lemonade-sdk/mac-amdgpu dext/amdgpu/amdgpu_init.cpp (MIT, 3bdeed2).
 // See amdgpu_init.h for the deviations list.
 #include "amdgpu_init.h"
+#include "amdgpu_asic.h"
 #include "amdgpu_log.h"
 #include "../fw/fw_table.h"
 #include "garnet_power_policy_pure.h"
@@ -775,8 +776,10 @@ kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         kern_return_t r = compute_dispatch_test(dev, ctx.gmc, ctx.cp, &ctx.computeResult, ctx.hsaAbi);
         const ComputeTestResult &cr = ctx.computeResult;
         ctx.computePassed = (r == kIOReturnSuccess) && cr.lanes_mismatched == 0;
-        INIT_LOG("ComputeDispatch: %s — kr=%#x IB test %s, fence %s (%llu us), lanes %u/%u correct, observed %08x %08x %08x %08x expected %08x %08x %08x %08x",
-                 ctx.computePassed ? "PASSED — a shader ran on the RX 9070 XT and wrote VRAM" : "FAILED", r,
+        const char *gpuName = asic_pci_name_rev(asic_current(), dev.pciDeviceId, dev.pciRevId);
+        INIT_LOG("ComputeDispatch: %s (%s) — kr=%#x IB test %s, fence %s (%llu us), lanes %u/%u correct, observed %08x %08x %08x %08x expected %08x %08x %08x %08x",
+                 ctx.computePassed ? "PASSED — a shader ran and wrote VRAM" : "FAILED",
+                 gpuName ? gpuName : "RDNA 4", r,
                  cr.ib_test_passed ? "passed" : "FAILED",
                  cr.fence_landed ? "landed" : "did not land", (unsigned long long)cr.elapsed_us,
                  cr.lanes_checked - cr.lanes_mismatched, cr.lanes_checked,

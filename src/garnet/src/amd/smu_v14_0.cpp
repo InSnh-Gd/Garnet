@@ -811,6 +811,26 @@ smu_set_soft_freq_range(const DeviceContext &dev, uint32_t clk_id,
     return firstErr;
 }
 
+static bool smu_query_max_dpm_mhz(const DeviceContext &dev, uint32_t clkId, uint32_t *outMaxMhz)
+{
+    if (outMaxMhz) *outMaxMhz = 0u;
+    uint32_t countRaw = 0u;
+    kern_return_t r = smu_send_msg_with_param(
+        dev, PPSMC::GetDpmFreqByIndex, (clkId << 16) | 0xFFu, &countRaw);
+    if (r != kIOReturnSuccess) return false;
+    const bool fine = (countRaw & 0x80000000u) != 0u;
+    const uint32_t cnt = countRaw & 0x7FFFFFFFu;
+    if (!fine && (cnt == 0u || cnt > 32u)) return false;
+    const uint32_t maxIdx = fine ? 1u : (cnt - 1u);
+    uint32_t freqRaw = 0u;
+    r = smu_send_msg_with_param(
+        dev, PPSMC::GetDpmFreqByIndex, (clkId << 16) | maxIdx, &freqRaw);
+    const uint32_t maxMhz = freqRaw & 0x7FFFFFFFu;
+    if (r != kIOReturnSuccess || maxMhz < 100u || maxMhz > 5000u) return false;
+    if (outMaxMhz) *outMaxMhz = maxMhz;
+    return true;
+}
+
 kern_return_t
 smu_set_power_state(const DeviceContext &dev, uint32_t state)
 {
@@ -844,10 +864,18 @@ smu_set_power_state(const DeviceContext &dev, uint32_t state)
         min_mhz = 1500;
         max_mhz = 0;       // leave max alone
         break;
-    case SMUPowerState::Peak:
-        min_mhz = 2400;
-        max_mhz = 2400;
+    case SMUPowerState::Peak: {
+        uint32_t peakMhz = 0u;
+        if (smu_query_max_dpm_mhz(dev, PPCLK::GFXCLK, &peakMhz)) {
+            min_mhz = peakMhz;
+            max_mhz = 0xFFFFu;
+        } else {
+            // Query failed: leave soft max unclamped and skip pinning an unverified min clock.
+            min_mhz = 0u;
+            max_mhz = 0xFFFFu;
+        }
         break;
+    }
     default:
         SMU_LOG("set_power_state: bad state=%u", state);
         return kIOReturnBadArgument;
@@ -958,7 +986,8 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
     if (smu.displayWakeDev != &dev || !smu_display_wake_pin_allowed(smu) || !dev.smuOnline ||
-        !expectedVersion || expectedVersion == UINT32_MAX || !smu_driver_if_verified(dev.smuDriverIfVersion))
+        !expectedVersion || expectedVersion == UINT32_MAX ||
+        !dev.smuDriverIfVersion || dev.smuDriverIfVersion == UINT32_MAX)
         return kIOReturnNotReady;
     kern_return_t result = uclk_wait_pending_reply(dev);
     if (result != kIOReturnSuccess) return result;

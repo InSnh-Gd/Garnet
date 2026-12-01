@@ -382,8 +382,8 @@ static void p2_allow() {
     expect_u("clk 8 refused", allow_check(2, kMsgSetHardMinByFreq, hm_param(8, 300), 600, 600), kRefClk);
     expect_u("clk 6 allowed", allow_check(2, kMsgSetHardMinByFreq, hm_param(6, 300), 600, 600), kAllow);
     expect_u("clk 7 allowed", allow_check(3, kMsgSetHardMinByFreq, hm_param(7, 300), 600, 600), kAllow);
-    expect_u("249 MHz refused", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 249), 600, 600), kRefLow);
-    expect_u("250 MHz allowed", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 250), 600, 600), kAllow);
+    expect_u("99 MHz refused", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 99), 600, 600), kRefLow);
+    expect_u("100 MHz allowed", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 100), 600, 600), kAllow);
     expect_u("0 MHz refused", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 0), 600, 600), kRefLow);
     expect_u("601 MHz refused at level 4", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 601), 700, 700), kRefCap);
     expect_u("600 MHz allowed at level 4 (max 700)", allow_check(4, kMsgSetHardMinByFreq, hm_param(6, 600), 700, 700), kAllow);
@@ -463,8 +463,18 @@ static void p3_rules() {
     expect_u("dwell: healthy -> PASS", judge_dwell(e2, base, dec_did(0x3C, 0x41)), kPass);
     // restore / baseline
     expect(restored_ok(base, dec_did(0x41, 0x41)) && restored_ok(base, dec_did(0x40, 0x41)) && !restored_ok(base, dec_did(0x42, 0x41)) && !restored_ok(base, dec_did(0x41, 0x42)), "restored_ok: at least the start value, both clocks");
-    expect(baseline_ok(base) && !baseline_ok(dec_did(0x41, 0x41, false)) && !baseline_ok(dec_did(0x41, 0x41, true, false)) && !baseline_ok(dec_did(0x7F, 0x41)) && !baseline_ok(dec_did(0x08, 0x41)),
-           "baseline_ok: readable, agreeing, CHG_DONE, both clocks in [250, 700] MHz");
+    expect(baseline_ok(base) && !baseline_ok(dec_did(0x41, 0x41, false)) && !baseline_ok(dec_did(0x41, 0x41, true, false)) &&
+           !baseline_ok(dec_did(0x7F, 0x41)) && !baseline_ok(dec_did(0x08, 0x41)) &&
+           baseline_ok(dec_did(0x5A, 0x5A)) && baseline_ok(dec_did(0x0F, 0x0F)) && !baseline_ok(dec_did(0x0B, 0x0B)),
+           "baseline_ok: readable, agreeing, CHG_DONE, both clocks in [100, 1600] MHz");
+    // dynamic restore_mhz_for (replaces hardcoded 272 on non-272 baselines) and resolve_reg IP base helper
+    expect_u("restore_mhz_for 272.73 MHz baseline -> 272", restore_mhz_for(base, kClkDispclk), 272u);
+    expect_u("restore_mhz_for 1200 MHz baseline -> 1200", restore_mhz_for(dec_did(0x0F, 0x18), kClkDispclk), 1200u);
+    expect_u("restore_mhz_for 750 MHz DPP baseline -> 750", restore_mhz_for(dec_did(0x0F, 0x18), kClkDppclk), 750u);
+    expect_u("restore_mhz_for invalid baseline falls back to kRestoreMhz", restore_mhz_for(Decoded{}, kClkDispclk), kRestoreMhz);
+    expect_u("resolve_reg uses IP base when present", resolve_reg(0x20000u, kMp1DalMsgOff, kRegMsg), 0x2008Au);
+    expect_u("resolve_reg falls back on 0 / 0xFFFFFFFF", resolve_reg(0u, kMp1DalMsgOff, kRegMsg), kRegMsg);
+    expect_u("resolve_reg falls back on sentinel", resolve_reg(0xFFFFFFFFu, kDmuDentistOff, kRegDentist), kRegDentist);
     // E1b
     expect_u("E1b: 2 levels, max 540 -> PASS", judge_e1b(2, 540), kPass);
     expect_u("E1b: max 539 -> SHORT", judge_e1b(2, 539), kShort);
@@ -521,7 +531,7 @@ static std::vector<std::pair<uint32_t, uint32_t>> e1b_expected() {
 static void check_no_stray(const char *what) {   // every message the PMFW saw is on the allowlist (independent of the sender's own check)
     for (auto &m : W.seen) {
         const bool ok = m.first == 2 || m.first == 3 || m.first == 4 || m.first == 0xB || m.first == 0xC || m.first == 0x15 ||
-                        (m.first == 9 && ((m.second >> 16) == 6 || (m.second >> 16) == 7) && (m.second & 0xFFFF) >= 250 && (m.second & 0xFFFF) <= 600);
+                        (m.first == 9 && ((m.second >> 16) == 6 || (m.second >> 16) == 7) && (m.second & 0xFFFF) >= 100 && (m.second & 0xFFFF) <= 600);
         if (!ok) { gFail++; std::printf("FAIL: %s: the PMFW received message %#x param %#x, which is not on the allowlist\n", what, m.first, m.second); }
         gRun++;
     }
@@ -557,7 +567,7 @@ static void b1_sender() {
         world_reset(4); (void)step(kE1b);                       // records max 600 / 600
         const size_t seenAfterE1b = W.seen.size();
         struct Case { uint32_t msg, param; const char *what; };
-        const Case bad[] = { { 9, hm_param(0, 300), "clk 0" }, { 9, hm_param(6, 601), "601 MHz" }, { 9, hm_param(6, 249), "249 MHz" }, { 0x5, 0, "message 0x5" },
+        const Case bad[] = { { 9, hm_param(0, 300), "clk 0" }, { 9, hm_param(6, 601), "601 MHz" }, { 9, hm_param(6, 99), "99 MHz" }, { 0x5, 0, "message 0x5" },
                              { 0x6, 0, "message 0x6" }, { 0x8, 0, "message 0x8" }, { 0xA, 0, "message 0xA" }, { 0xD, 0, "message 0xD" }, { 9, hm_param(7, 700), "700 MHz" },
                              { 0xB, (6u << 16) | 16, "index 16" }, { 0xC, (3u << 16), "0xC clk 3" }, { 0x2, 7, "0x2 with a parameter" } };
         for (const Case &c : bad) {
@@ -1434,6 +1444,42 @@ static void b9_display_wake_pmfw() {
         W.ppsmcRejectMsg = PPSMC::GetDpmFreqByIndex;
         expect(smu_repin_uclk_after_wake(gDev, smu, W.smuVersion) != 0 && W.ppsmcSeen.size() == 4u &&
                W.seen.empty(), "failed DPM query has no follow-up write or DAL traffic");
+    }
+
+    SCEN("unlisted newer PMFW driver IF wakes cleanly when matching boot IF; Peak power state queries GFXCLK DPM") {
+        setup();
+        SMUContext smu;
+        cycle(smu);
+        // Unlisted driver_if_version 0x38 (> 0x33): metrics verification stays false, wake repin still succeeds.
+        gDev.smuDriverIfVersion = 0x38u;
+        W.ifVersion = 0x38u;
+        W.ppsmcSeen.clear();
+        expect(!amdgpu::smu_driver_if_verified(0x38u), "unlisted 0x38 stays gated on metrics read");
+        expect(smu_repin_uclk_after_wake(gDev, smu, W.smuVersion) == 0 &&
+               W.ppsmcHardParam == ((PPCLK::UCLK << 16) | 1258u),
+               "wake UCLK repin succeeds on unlisted PMFW matching boot driver_if_version");
+        // Missing/zero boot driver_if_version still refuses.
+        gDev.smuDriverIfVersion = 0u;
+        expect(smu_repin_uclk_after_wake(gDev, smu, W.smuVersion) != 0,
+               "zero boot driver_if_version refuses wake repin");
+        gDev.smuDriverIfVersion = 0x33u;
+
+        // SMUPowerState::Peak queries GFXCLK DPM max via GetDpmFreqByIndex instead of hardcoded 2400 MHz.
+        W.ppsmcSeen.clear();
+        expect(amdgpu::smu_set_power_state(gDev, amdgpu::SMUPowerState::Peak) == 0,
+               "SMUPowerState::Peak succeeds via live GFXCLK DPM query");
+        expect(W.ppsmcSeen == std::vector<uint32_t>{
+                   PPSMC::GetDpmFreqByIndex, PPSMC::GetDpmFreqByIndex,
+                   PPSMC::SetSoftMaxByFreq, PPSMC::SetSoftMinByFreq},
+               "Peak queries GFXCLK count+max then sets SoftMax(0xFFFF) and SoftMin(queriedMax)");
+        // Query failure falls back gracefully to unclamped SoftMax(0xFFFF) without hardcoded 2400 MHz min.
+        W.ppsmcSeen.clear();
+        W.ppsmcRejectMsg = PPSMC::GetDpmFreqByIndex;
+        expect(amdgpu::smu_set_power_state(gDev, amdgpu::SMUPowerState::Peak) == 0,
+               "SMUPowerState::Peak falls back cleanly when DPM query fails");
+        expect(W.ppsmcSeen == std::vector<uint32_t>{
+                   PPSMC::GetDpmFreqByIndex, PPSMC::SetSoftMaxByFreq},
+               "Peak fallback leaves soft max unclamped and skips hardcoded min pin");
     }
 }
 

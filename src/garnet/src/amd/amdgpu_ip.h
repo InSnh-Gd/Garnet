@@ -37,6 +37,7 @@ enum class IPBlock : uint8_t {
     OSSSYS,    // IH lives here
     GMC,
     MMHUB,     // owns regMMMC_VM_FB_LOCATION_BASE — needed to find vram_start
+    DMU,       // display micro-unit (DCN)
     Count,
 };
 
@@ -171,7 +172,10 @@ namespace MP0Regs {
 //   4. poll C2PMSG_90 != 0             — response = status code
 //   5. RREG32(C2PMSG_82)               — read return value
 namespace MP1Regs {
+    constexpr uint32_t C2PMSG_51 = 0x0073;  // DAL mailbox arg (MP1 seg 1)
+    constexpr uint32_t C2PMSG_52 = 0x0074;  // DAL mailbox resp (MP1 seg 1)
     constexpr uint32_t C2PMSG_66 = 0x0082;  // message id (host → SMU)
+    constexpr uint32_t C2PMSG_74 = 0x008A;  // DAL mailbox msg (MP1 seg 1)
     constexpr uint32_t C2PMSG_82 = 0x0092;  // parameter / return value
     constexpr uint32_t C2PMSG_90 = 0x009A;  // response (SMU → host)
 }
