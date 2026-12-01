@@ -128,7 +128,7 @@ static NSString *const kMlasTraceMSL =
     @"    constant TraceRay *rays [[buffer(1)]],\n"
     @"    device TraceHit *hits [[buffer(2)]],\n"
     @"    uint gid [[thread_position_in_grid]]) {\n"
-    @"    intersector<triangle_data, instancing, max_levels<2>> isect;\n"
+    @"    intersector<triangle_data, instancing, max_levels<3>> isect;\n"
     @"    ray r(float3(rays[gid].o), float3(rays[gid].d), rays[gid].tmin, rays[gid].tmax);\n"
     @"    auto res = isect.intersect(r, scene);\n"
     @"    TraceHit h = { res.type != intersection_type::none ? 1u : 0u,\n"
@@ -140,7 +140,7 @@ static NSString *const kMlasTraceMSL =
     @"    constant TraceRay *rays [[buffer(1)]],\n"
     @"    device TraceHit *hits [[buffer(2)]],\n"
     @"    uint gid [[thread_position_in_grid]]) {\n"
-    @"    intersector<triangle_data, instancing, max_levels<3>> isect;\n"
+    @"    intersector<triangle_data, instancing, max_levels<4>> isect;\n"
     @"    ray r(float3(rays[gid].o), float3(rays[gid].d), rays[gid].tmin, rays[gid].tmax);\n"
     @"    auto res = isect.intersect(r, scene);\n"
     @"    TraceHit h = { res.type != intersection_type::none ? 1u : 0u,\n"
@@ -313,6 +313,24 @@ int main(int argc, char **argv) {
         id<MTLAccelerationStructure> mid1 = buildInstanceAS(
             dev, q, @[ mid2 ], 0.0f, 20.0f, 0.0f, MTLAccelerationStructureUsageRefit,
             nil, &mid1Desc, @"build-d2-mid1");
+
+        // Negative guard: single-level pipeline (trace_d1) must fail closed on depth-2 mid1 instead of stalling GPU.
+        {
+            TraceRay ray = { 10.0f, 20.0f, 5.0f, 0.01f, 0.0f, 0.0f, -1.0f, 100.0f };
+            id<MTLBuffer> rbuf = [dev newBufferWithBytes:&ray length:sizeof(ray) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> hbuf = [dev newBufferWithLength:sizeof(TraceHit) options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:pso1];
+            [ce setAccelerationStructure:mid1 atBufferIndex:0];
+            [ce setBuffer:rbuf offset:0 atIndex:1];
+            [ce setBuffer:hbuf offset:0 atIndex:2];
+            [ce useResource:mid2 usage:MTLResourceUsageRead];
+            [ce useResource:blas usage:MTLResourceUsageRead];
+            [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [ce endEncoding];
+            finishExpectError(cb, @"single-level-pso-rejects-depth2");
+        }
 
         TraceHit h2 = runTrace(dev, q, pso2, mid1, @[ mid2, blas ], 10.0f, 20.0f, @"trace-d2-mid1");
         require(h2.hit == 1u && fabsf(h2.dist - 5.0f) < 1e-3f, @"Depth-2 Mid1 ray hit mismatch");
