@@ -14,6 +14,12 @@
 #import <Metal/MTL4BinaryFunctionDescriptor.h>
 #import <Metal/MTL4ComputePipeline.h>
 #import <Metal/MTL4LibraryFunctionDescriptor.h>
+#if __has_include(<Metal/MTL4LinkingDescriptor.h>)
+#import <Metal/MTL4LinkingDescriptor.h>
+#endif
+#if __has_include(<Metal/MTL4StitchedFunctionDescriptor.h>)
+#import <Metal/MTL4StitchedFunctionDescriptor.h>
+#endif
 #import <Metal/MTL4MeshRenderPipeline.h>
 #import <Metal/MTL4SpecializedFunctionDescriptor.h>
 #import <Metal/MTLTensor.h>
@@ -33,19 +39,27 @@ typedef void (^RDNA4MTL4Compiled)(id _Nullable, NSError * _Nullable);
 API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4BinaryFunction : NSObject <MTL4BinaryFunction>
 @property (readonly, nullable) NSString *name;
-- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline;
+- (instancetype)initWithName:(NSString *)name function:(id<MTLFunction>)function
+                    pipeline:(nullable id<MTLComputePipelineState>)pipeline;
+- (id<MTLFunction>)rdna4Function;
 @end
 
 @implementation RDNA4MTL4BinaryFunction {
+    id<MTLFunction> _function;
+    MTLFunctionType _functionType;
     id<MTLComputePipelineState> _pipeline;
 }
-- (instancetype)initWithName:(NSString *)name pipeline:(id<MTLComputePipelineState>)pipeline {
+- (instancetype)initWithName:(NSString *)name function:(id<MTLFunction>)function
+                    pipeline:(nullable id<MTLComputePipelineState>)pipeline {
     if (!(self = [super init])) return nil;
     _name = [name copy];
+    _function = function;
+    _functionType = function ? function.functionType : MTLFunctionTypeKernel;
     _pipeline = pipeline;
     return self;
 }
-- (MTLFunctionType)functionType { return MTLFunctionTypeKernel; }
+- (MTLFunctionType)functionType { return _functionType; }
+- (id<MTLFunction>)rdna4Function { return _function; }
 @end
 
 API_AVAILABLE(macos(26.0))
@@ -124,11 +138,44 @@ static id _Nullable rdna4_mtl4_compile_error(NSError **error, NSString *message)
 
 API_AVAILABLE(macos(26.0))
 static id<MTLFunction> _Nullable rdna4_mtl4_function(MTL4FunctionDescriptor *descriptor, id<MTLDevice> device, NSError **error) {
+    if (!descriptor)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compiler requires a non-nil function descriptor");
     MTL4SpecializedFunctionDescriptor *specialized = [descriptor isKindOfClass:MTL4SpecializedFunctionDescriptor.class] ?
         (MTL4SpecializedFunctionDescriptor *)descriptor : nil;
     MTL4FunctionDescriptor *base = specialized ? specialized.functionDescriptor : descriptor;
+    Class stitchedCls = objc_getClass("MTL4StitchedFunctionDescriptor");
+    if (stitchedCls && [base isKindOfClass:stitchedCls]) {
+        id graph = [base respondsToSelector:sel_registerName("functionGraph")]
+            ? ((id (*)(id, SEL))objc_msgSend)(base, sel_registerName("functionGraph")) : nil;
+        NSArray<MTL4FunctionDescriptor *> *srcDescs = [base respondsToSelector:sel_registerName("functionDescriptors")]
+            ? ((id (*)(id, SEL))objc_msgSend)(base, sel_registerName("functionDescriptors")) : nil;
+        NSString *graphName = (graph && [graph respondsToSelector:sel_registerName("functionName")])
+            ? ((id (*)(id, SEL))objc_msgSend)(graph, sel_registerName("functionName")) : nil;
+        if (!graph || !graphName.length)
+            return rdna4_mtl4_compile_error(error, @"Metal 4 stitched function requires a named functionGraph");
+        NSMutableArray<id<MTLFunction>> *srcFunctions = [NSMutableArray arrayWithCapacity:srcDescs.count];
+        for (MTL4FunctionDescriptor *srcDesc in srcDescs) {
+            id<MTLFunction> srcFn = rdna4_mtl4_function(srcDesc, device, error);
+            if (!srcFn) return nil;
+            [srcFunctions addObject:srcFn];
+        }
+        MTLStitchedLibraryDescriptor *stitchDesc = [MTLStitchedLibraryDescriptor new];
+        stitchDesc.functionGraphs = @[graph];
+        stitchDesc.functions = srcFunctions;
+        id<MTLLibrary> stitchedLib = [device newLibraryWithStitchedDescriptor:stitchDesc error:error];
+        if (!stitchedLib) return nil;
+        if (specialized) {
+            MTLFunctionDescriptor *fnDesc = [MTLFunctionDescriptor functionDescriptor];
+            fnDesc.name = graphName;
+            fnDesc.specializedName = specialized.specializedName;
+            fnDesc.constantValues = specialized.constantValues;
+            return [stitchedLib newFunctionWithDescriptor:fnDesc error:error];
+        }
+        id<MTLFunction> stitchedFn = [stitchedLib newFunctionWithName:graphName];
+        return stitchedFn ?: rdna4_mtl4_compile_error(error, @"Metal 4 stitched function was not found in stitched library");
+    }
     if (![base isKindOfClass:MTL4LibraryFunctionDescriptor.class])
-        return rdna4_mtl4_compile_error(error, @"Metal 4 compiler requires a library function descriptor");
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compiler requires a library or stitched function descriptor");
     MTL4LibraryFunctionDescriptor *library = (MTL4LibraryFunctionDescriptor *)base;
     if (library.library.device != device || !library.name.length)
         return rdna4_mtl4_compile_error(error, @"Metal 4 function requires a named entry from a library on this device");
@@ -144,8 +191,81 @@ static id<MTLFunction> _Nullable rdna4_mtl4_function(MTL4FunctionDescriptor *des
 }
 
 API_AVAILABLE(macos(26.0))
-static BOOL rdna4_mtl4_has_static_links(MTL4StaticLinkingDescriptor * _Nullable descriptor) {
-    return descriptor.functionDescriptors.count || descriptor.privateFunctionDescriptors.count || descriptor.groups.count;
+static BOOL rdna4_mtl4_build_linked_functions(
+    MTL4StaticLinkingDescriptor * _Nullable staticLink,
+    MTL4PipelineStageDynamicLinkingDescriptor * _Nullable dynLink,
+    id<MTLDevice> device,
+    MTLLinkedFunctions * _Nullable * _Nonnull linkedOut,
+    NSArray<id<MTLDynamicLibrary>> * _Nullable * _Nullable preloadedOut,
+    NSUInteger * _Nullable maxCallStackDepthOut,
+    BOOL * _Nullable hasBinaryFunctionsOut,
+    NSError **error) {
+    *linkedOut = nil;
+    if (preloadedOut) *preloadedOut = nil;
+    if (maxCallStackDepthOut) *maxCallStackDepthOut = 0;
+    if (hasBinaryFunctionsOut) *hasBinaryFunctionsOut = NO;
+
+    NSMutableArray<id<MTLFunction>> *fns = [NSMutableArray array];
+    NSMutableArray<id<MTLFunction>> *privFns = [NSMutableArray array];
+    NSMutableArray<id<MTLFunction>> *binFns = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups = [NSMutableDictionary dictionary];
+
+    for (MTL4FunctionDescriptor *fd in staticLink.functionDescriptors) {
+        id<MTLFunction> f = rdna4_mtl4_function(fd, device, error);
+        if (!f) return NO;
+        [fns addObject:f];
+    }
+    for (MTL4FunctionDescriptor *fd in staticLink.privateFunctionDescriptors) {
+        id<MTLFunction> f = rdna4_mtl4_function(fd, device, error);
+        if (!f) return NO;
+        [privFns addObject:f];
+    }
+    if (staticLink.groups.count) {
+        for (NSString *gname in staticLink.groups) {
+            NSArray<MTL4FunctionDescriptor *> *gdescs = staticLink.groups[gname];
+            NSMutableArray<id<MTLFunction>> *gfns = [NSMutableArray arrayWithCapacity:gdescs.count];
+            for (MTL4FunctionDescriptor *fd in gdescs) {
+                id<MTLFunction> f = rdna4_mtl4_function(fd, device, error);
+                if (!f) return NO;
+                [gfns addObject:f];
+            }
+            groups[gname] = gfns;
+        }
+    }
+    if (dynLink) {
+        for (id<MTL4BinaryFunction> bf in dynLink.binaryLinkedFunctions) {
+            if (![bf isKindOfClass:RDNA4MTL4BinaryFunction.class]) {
+                rdna4_mtl4_compile_error(error, @"Metal 4 dynamic linking requires Garnet MTL4BinaryFunction objects");
+                return NO;
+            }
+            id<MTLFunction> f = [(RDNA4MTL4BinaryFunction *)bf rdna4Function];
+            if (!f || f.device != device) {
+                rdna4_mtl4_compile_error(error, @"Metal 4 binary linked function belongs to another device or is invalid");
+                return NO;
+            }
+            [binFns addObject:f];
+        }
+        if (dynLink.preloadedLibraries.count) {
+            for (id<MTLDynamicLibrary> dl in dynLink.preloadedLibraries) {
+                if (dl.device != device) {
+                    rdna4_mtl4_compile_error(error, @"Metal 4 preloaded dynamic library belongs to another device");
+                    return NO;
+                }
+            }
+            if (preloadedOut) *preloadedOut = dynLink.preloadedLibraries;
+        }
+        if (maxCallStackDepthOut) *maxCallStackDepthOut = dynLink.maxCallStackDepth;
+    }
+    if (hasBinaryFunctionsOut) *hasBinaryFunctionsOut = binFns.count > 0;
+    if (fns.count || privFns.count || binFns.count || groups.count) {
+        MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
+        if (fns.count) linked.functions = fns;
+        if (privFns.count) linked.privateFunctions = privFns;
+        if (binFns.count) linked.binaryFunctions = binFns;
+        if (groups.count) linked.groups = groups;
+        *linkedOut = linked;
+    }
+    return YES;
 }
 
 API_AVAILABLE(macos(26.0))
@@ -334,14 +454,20 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
     NSUInteger legacyOpts = 0;
-    if (link || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts) ||
-        descriptor.supportBinaryLinking || rdna4_mtl4_has_static_links(descriptor.staticLinkingDescriptor))
-        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking and shader validation are unavailable");
+    if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
     NSArray<id<MTLBinaryArchive>> *archives = nil;
     if (options.lookupArchives.count) {
         archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
         if (!archives) return nil;
     }
+    MTLLinkedFunctions *linked = nil;
+    NSArray<id<MTLDynamicLibrary>> *preloaded = nil;
+    NSUInteger maxCallStackDepth = 0;
+    BOOL hasBinaryLinks = NO;
+    if (!rdna4_mtl4_build_linked_functions(descriptor.staticLinkingDescriptor, link, _device,
+                                           &linked, &preloaded, &maxCallStackDepth, &hasBinaryLinks, error))
+        return nil;
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.computeFunctionDescriptor, _device, error);
     if (!function) return nil;
     MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
@@ -351,6 +477,10 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
     legacy.requiredThreadsPerThreadgroup = descriptor.requiredThreadsPerThreadgroup;
     legacy.supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+    legacy.supportAddingBinaryFunctions = descriptor.supportBinaryLinking || hasBinaryLinks;
+    if (linked) legacy.linkedFunctions = linked;
+    if (preloaded.count) legacy.preloadedLibraries = preloaded;
+    if (maxCallStackDepth) legacy.maxCallStackDepth = maxCallStackDepth;
     if (archives.count) legacy.binaryArchives = archives;
     id<MTLComputePipelineState> pso = [_device newComputePipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error];
     if (pso && _serializer) [_serializer rdna4RecordComputeDescriptor:legacy];
@@ -365,8 +495,8 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
     NSUInteger legacyOpts = 0;
-    if (link || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
-        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking and shader validation are unavailable");
+    if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
     NSArray<id<MTLBinaryArchive>> *archives = nil;
     if (options.lookupArchives.count) {
         archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
@@ -374,9 +504,18 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     }
     if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         MTL4RenderPipelineDescriptor *render = (MTL4RenderPipelineDescriptor *)descriptor;
-        if (render.supportVertexBinaryLinking || render.supportFragmentBinaryLinking || render.colorAttachmentMappingState ||
-            rdna4_mtl4_has_static_links(render.vertexStaticLinkingDescriptor) || rdna4_mtl4_has_static_links(render.fragmentStaticLinkingDescriptor))
-            return rdna4_mtl4_compile_error(error, @"Metal 4 render linking and attachment remapping are unavailable");
+        if (render.colorAttachmentMappingState)
+            return rdna4_mtl4_compile_error(error, @"Metal 4 color attachment remapping is unavailable");
+        MTLLinkedFunctions *vLinked = nil, *fLinked = nil;
+        NSArray<id<MTLDynamicLibrary>> *vPreloaded = nil, *fPreloaded = nil;
+        NSUInteger vMaxDepth = 0, fMaxDepth = 0;
+        BOOL vHasBin = NO, fHasBin = NO;
+        if (!rdna4_mtl4_build_linked_functions(render.vertexStaticLinkingDescriptor, link.vertexLinkingDescriptor,
+                                               _device, &vLinked, &vPreloaded, &vMaxDepth, &vHasBin, error))
+            return nil;
+        if (!rdna4_mtl4_build_linked_functions(render.fragmentStaticLinkingDescriptor, link.fragmentLinkingDescriptor,
+                                               _device, &fLinked, &fPreloaded, &fMaxDepth, &fHasBin, error))
+            return nil;
         MTLRenderPipelineDescriptor *legacy = [MTLRenderPipelineDescriptor new];
         legacy.vertexFunction = rdna4_mtl4_function(render.vertexFunctionDescriptor, _device, error);
         if (!legacy.vertexFunction) return nil;
@@ -393,6 +532,14 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
         legacy.maxVertexAmplificationCount = render.maxVertexAmplificationCount ?: 1;
         legacy.inputPrimitiveTopology = render.inputPrimitiveTopology;
         legacy.supportIndirectCommandBuffers = render.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+        legacy.supportAddingVertexBinaryFunctions = render.supportVertexBinaryLinking || vHasBin;
+        legacy.supportAddingFragmentBinaryFunctions = render.supportFragmentBinaryLinking || fHasBin;
+        if (vLinked) legacy.vertexLinkedFunctions = vLinked;
+        if (fLinked) legacy.fragmentLinkedFunctions = fLinked;
+        if (vPreloaded.count) legacy.vertexPreloadedLibraries = vPreloaded;
+        if (fPreloaded.count) legacy.fragmentPreloadedLibraries = fPreloaded;
+        if (vMaxDepth) legacy.maxVertexCallStackDepth = vMaxDepth;
+        if (fMaxDepth) legacy.maxFragmentCallStackDepth = fMaxDepth;
         if (archives.count) legacy.binaryArchives = archives;
         rdna4_mtl4_color_attachments(render.colorAttachments, legacy.colorAttachments);
         id<MTLRenderPipelineState> pso = legacyOpts
@@ -403,10 +550,18 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     }
     if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         MTL4MeshRenderPipelineDescriptor *mesh = (MTL4MeshRenderPipelineDescriptor *)descriptor;
-        if (mesh.supportObjectBinaryLinking || mesh.supportMeshBinaryLinking || mesh.supportFragmentBinaryLinking || mesh.colorAttachmentMappingState ||
-            rdna4_mtl4_has_static_links(mesh.objectStaticLinkingDescriptor) || rdna4_mtl4_has_static_links(mesh.meshStaticLinkingDescriptor) ||
-            rdna4_mtl4_has_static_links(mesh.fragmentStaticLinkingDescriptor))
-            return rdna4_mtl4_compile_error(error, @"Metal 4 mesh linking and attachment remapping are unavailable");
+        if (mesh.colorAttachmentMappingState)
+            return rdna4_mtl4_compile_error(error, @"Metal 4 color attachment remapping is unavailable");
+        MTLLinkedFunctions *oLinked = nil, *mLinked = nil, *fLinked = nil;
+        if (!rdna4_mtl4_build_linked_functions(mesh.objectStaticLinkingDescriptor, link.objectLinkingDescriptor,
+                                               _device, &oLinked, NULL, NULL, NULL, error))
+            return nil;
+        if (!rdna4_mtl4_build_linked_functions(mesh.meshStaticLinkingDescriptor, link.meshLinkingDescriptor,
+                                               _device, &mLinked, NULL, NULL, NULL, error))
+            return nil;
+        if (!rdna4_mtl4_build_linked_functions(mesh.fragmentStaticLinkingDescriptor, link.fragmentLinkingDescriptor,
+                                               _device, &fLinked, NULL, NULL, NULL, error))
+            return nil;
         MTLMeshRenderPipelineDescriptor *legacy = [MTLMeshRenderPipelineDescriptor new];
         legacy.meshFunction = rdna4_mtl4_function(mesh.meshFunctionDescriptor, _device, error);
         if (!legacy.meshFunction) return nil;
@@ -433,6 +588,10 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
         legacy.rasterizationEnabled = mesh.rasterizationEnabled;
         legacy.maxVertexAmplificationCount = mesh.maxVertexAmplificationCount ?: 1;
         legacy.supportIndirectCommandBuffers = mesh.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+        if (oLinked) legacy.objectLinkedFunctions = oLinked;
+        if (mLinked) legacy.meshLinkedFunctions = mLinked;
+        if (fLinked) legacy.fragmentLinkedFunctions = fLinked;
+        if (archives.count) legacy.binaryArchives = archives;
         rdna4_mtl4_color_attachments(mesh.colorAttachments, legacy.colorAttachments);
         return [_device newRenderPipelineStateWithMeshDescriptor:legacy options:legacyOpts reflection:NULL error:error];
     }
@@ -441,13 +600,67 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
     pipeline:(id<MTLRenderPipelineState>)pipeline error:(NSError **)error {
-    (void)descriptor; (void)pipeline;
-    return rdna4_mtl4_compile_error(error, @"Metal 4 pipeline specialization is unavailable");
+    NSUInteger legacyOpts = 0;
+    if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
+    if (![pipeline isKindOfClass:RDNA4RenderPipelineState.class] || pipeline.device != _device)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 pipeline specialization requires a Garnet render pipeline on this device");
+    if (![descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class])
+        return rdna4_mtl4_compile_error(error, @"Metal 4 tile or unsupported pipeline specialization is unavailable");
+    MTL4RenderPipelineDescriptor *render = (MTL4RenderPipelineDescriptor *)descriptor;
+    if (render.colorAttachmentMappingState)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 color attachment remapping is unavailable");
+    MTLRenderPipelineDescriptor *baseDesc = [(RDNA4RenderPipelineState *)pipeline rdna4BaseDescriptor];
+    if (!baseDesc)
+        return rdna4_mtl4_compile_error(error, @"Base render pipeline has no descriptor snapshot for specialization");
+    MTLRenderPipelineDescriptor *specialized = [baseDesc copy];
+    if (render.label) specialized.label = render.label;
+    if (render.vertexFunctionDescriptor) {
+        specialized.vertexFunction = rdna4_mtl4_function(render.vertexFunctionDescriptor, _device, error);
+        if (!specialized.vertexFunction) return nil;
+    }
+    if (render.fragmentFunctionDescriptor) {
+        specialized.fragmentFunction = rdna4_mtl4_function(render.fragmentFunctionDescriptor, _device, error);
+        if (!specialized.fragmentFunction) return nil;
+    }
+    if (render.vertexDescriptor) specialized.vertexDescriptor = render.vertexDescriptor;
+    if (render.rasterSampleCount) specialized.rasterSampleCount = render.rasterSampleCount;
+    if (render.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled ||
+        render.alphaToCoverageState == MTL4AlphaToCoverageStateDisabled)
+        specialized.alphaToCoverageEnabled = render.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
+    if (render.alphaToOneState == MTL4AlphaToOneStateEnabled ||
+        render.alphaToOneState == MTL4AlphaToOneStateDisabled)
+        specialized.alphaToOneEnabled = render.alphaToOneState == MTL4AlphaToOneStateEnabled;
+    specialized.rasterizationEnabled = render.rasterizationEnabled;
+    if (render.maxVertexAmplificationCount) specialized.maxVertexAmplificationCount = render.maxVertexAmplificationCount;
+    if (render.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified)
+        specialized.inputPrimitiveTopology = render.inputPrimitiveTopology;
+    for (NSUInteger index = 0; index < 8; ++index) {
+        MTL4RenderPipelineColorAttachmentDescriptor *input = render.colorAttachments[index];
+        MTLRenderPipelineColorAttachmentDescriptor *output = specialized.colorAttachments[index];
+        if (input.pixelFormat != MTLPixelFormatInvalid) output.pixelFormat = input.pixelFormat;
+        if (input.blendingState == MTL4BlendStateEnabled || input.blendingState == MTL4BlendStateDisabled) {
+            output.blendingEnabled = input.blendingState == MTL4BlendStateEnabled;
+            output.sourceRGBBlendFactor = input.sourceRGBBlendFactor;
+            output.destinationRGBBlendFactor = input.destinationRGBBlendFactor;
+            output.rgbBlendOperation = input.rgbBlendOperation;
+            output.sourceAlphaBlendFactor = input.sourceAlphaBlendFactor;
+            output.destinationAlphaBlendFactor = input.destinationAlphaBlendFactor;
+            output.alphaBlendOperation = input.alphaBlendOperation;
+        }
+        output.writeMask = input.writeMask;
+    }
+    id<MTLRenderPipelineState> pso = legacyOpts
+        ? [_device newRenderPipelineStateWithDescriptor:specialized options:legacyOpts reflection:NULL error:error]
+        : [_device newRenderPipelineStateWithDescriptor:specialized error:error];
+    if (pso && _serializer) [_serializer rdna4RecordRenderDescriptor:specialized];
+    return pso;
 }
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    if (!descriptor.name.length || descriptor.options != MTL4BinaryFunctionOptionNone)
-        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and standalone kernel options");
+    const MTL4BinaryFunctionOptions allowedOpts = MTL4BinaryFunctionOptionNone | MTL4BinaryFunctionOptionPipelineIndependent;
+    if (!descriptor.name.length || (descriptor.options & ~allowedOpts) != 0)
+        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and supported options");
     NSArray<id<MTLBinaryArchive>> *archives = nil;
     if (options.lookupArchives.count) {
         archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
@@ -455,16 +668,17 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     }
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.functionDescriptor, _device, error);
     if (!function) return nil;
-    if (function.functionType != MTLFunctionTypeKernel)
-        return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation supports standalone kernels only");
-    MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
-    legacy.computeFunction = function;
-    if (archives.count) legacy.binaryArchives = archives;
-    id<MTLComputePipelineState> pipeline = [_device newComputePipelineStateWithDescriptor:legacy options:0 reflection:NULL error:error];
-    if (![pipeline isKindOfClass:RDNA4ComputePipelineState.class] || [(RDNA4ComputePipelineState *)pipeline noop])
-        return rdna4_mtl4_compile_error(error, @"Metal 4 binary kernel could not be compiled");
+    id<MTLComputePipelineState> pipeline = nil;
+    if (function.functionType == MTLFunctionTypeKernel && !(descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent)) {
+        MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
+        legacy.computeFunction = function;
+        if (archives.count) legacy.binaryArchives = archives;
+        pipeline = [_device newComputePipelineStateWithDescriptor:legacy options:0 reflection:NULL error:error];
+        if (![pipeline isKindOfClass:RDNA4ComputePipelineState.class] || [(RDNA4ComputePipelineState *)pipeline noop])
+            return rdna4_mtl4_compile_error(error, @"Metal 4 binary kernel could not be compiled");
+    }
     if (_serializer) [_serializer rdna4RecordBinaryFunctionName:descriptor.name function:function];
-    return [[RDNA4MTL4BinaryFunction alloc] initWithName:descriptor.name pipeline:pipeline];
+    return [[RDNA4MTL4BinaryFunction alloc] initWithName:descriptor.name function:function pipeline:pipeline];
 }
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
     error:(NSError **)error {

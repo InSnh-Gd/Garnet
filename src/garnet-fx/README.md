@@ -8,10 +8,37 @@ an absolute regular-file path in `GARNET_FSR4_PROVIDER_PATH` and rejects root
 and set-ID processes. MetalFX routing is responsible for skipping WindowServer
 and non-Garnet devices before calling it.
 
-With `GARNET_METALFX_BACKEND=fsr4`, Garnet tries the provider for temporal
-upscaling and frame interpolation on devices with enabled FP8 matrix support.
-An absent provider or a refused effect falls back to FSR 3.1 when its Vulkan
-requirements are met. The denoised scaler remains unavailable.
+With `GARNET_METALFX_BACKEND=auto` (default) or `fsr4`, Garnet tries the
+provider for temporal upscaling and frame interpolation on devices with enabled
+FP8 matrix support. An absent provider or a refused effect falls back to built-in
+MIT FSR 3.1.4 when its Vulkan requirements are met. The denoised scaler remains
+unavailable (G3).
+
+### ABI v2 & Backwards-Compatible v2 -> v1 Handshake
+
+`GARNET_FX_PROVIDER_ABI_VERSION` is `2u` (`GARNET_FX_PROVIDER_ABI_VERSION_2`).
+All ABI v1 fields remain at identical leading byte offsets in
+`garnet_fx_vk_host_t`, `garnet_fx_effect_desc_t`, `garnet_fx_frame_t`, and
+`garnet_fx_provider_t`. ABI v2 appends:
+
+- `garnet_fx_vk_host_t`: `vk_api_version`, subgroup size bounds, ground-truth
+  enabled `host_features` (`GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8`),
+  `max_push_descriptors`, and optional host `log_message` callback.
+- `garnet_fx_effect_desc_t`: `struct_size`, `effect_flags`, `color_transfer`,
+  `quality_hint`, `exposure_format`, `min_input_scale`/`max_input_scale`, and
+  `paired_upscaler_effect` for `MTLFXFrameInterpolatorDescriptor.scaler`.
+- `garnet_fx_frame_t`: `struct_size`, `dispatch_flags`, monotonic `frame_id`,
+  camera scalars (`near_plane`, `far_plane`, `vertical_fov_radians`,
+  `aspect_ratio`, `view_space_to_meters`), sharpening parameters, and
+  `interpolation_rect`.
+- `garnet_fx_provider_t`: `provider_capabilities` (`GARNET_FX_PROV_CAP_*`),
+  `provider_version_id`, `provider_name`, and optional `configure()` hook.
+
+The loader (`garnet_fx_loader.c`) first offers ABI v2; if a legacy v1 provider
+returns `VK_ERROR_INCOMPATIBLE_DRIVER` or `VK_ERROR_INITIALIZATION_FAILED`, the
+loader retries once with v1 headers (`GARNET_FX_VK_HOST_V1_SIZE` /
+`GARNET_FX_PROVIDER_V1_SIZE`) and zeroes the v2 tail fields. Both
+`get_instance_proc_addr` and `get_device_proc_addr` are mandatory.
 
 The host initializes both ABI headers with the requested version and structure
 size. The provider first checks those headers, then fills `out` and returns

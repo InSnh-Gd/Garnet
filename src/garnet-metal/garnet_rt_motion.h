@@ -10,12 +10,14 @@
  * Primitive & Instance Motion Blur Pure-C Core
  * ========================================================================= */
 
-#define RDNA4RT_MOTION_GEOM_MAGIC     UINT32_C(0x52544D47) /* 'RTMG' */
-#define RDNA4RT_MOTION_GEOM_TRIANGLES UINT32_C(0)
-#define RDNA4RT_MOTION_GEOM_AABBS     UINT32_C(1)
-#define RDNA4RT_MOTION_TRI_STRIDE     UINT32_C(36) /* 3 x packed vec3 (9 floats) */
-#define RDNA4RT_MOTION_AABB_STRIDE    UINT32_C(24) /* min_xyz, max_xyz (6 floats) */
-#define RDNA4RT_MOTION_TLAS_MAGIC     UINT32_C(0x52544D54) /* 'RTMT' */
+#define RDNA4RT_MOTION_GEOM_MAGIC      UINT32_C(0x52544D47) /* 'RTMG' */
+#define RDNA4RT_MOTION_GEOM_TRIANGLES  UINT32_C(0)
+#define RDNA4RT_MOTION_GEOM_AABBS      UINT32_C(1)
+#define RDNA4RT_MOTION_GEOM_CURVES     UINT32_C(2)
+#define RDNA4RT_MOTION_TRI_STRIDE      UINT32_C(36) /* 3 x packed vec3 (9 floats) */
+#define RDNA4RT_MOTION_AABB_STRIDE     UINT32_C(24) /* min_xyz, max_xyz (6 floats) */
+#define RDNA4RT_MOTION_CURVE_SEG_STRIDE UINT32_C(64) /* 4 x vec4 (x, y, z, radius) */
+#define RDNA4RT_MOTION_TLAS_MAGIC      UINT32_C(0x52544D54) /* 'RTMT' */
 
 typedef struct {
     uint32_t magic;
@@ -818,6 +820,26 @@ static inline int rdna4rt_cpu_intersect_mlas_motion_tri(
         prim_kf_tris, prim_kf_count, prim_start_time, prim_end_time,
         prim_start_border, prim_end_border,
         cw_winding, cull_mode, t_out, u_out, v_out, front_out);
+}
+
+/* Pure-C oracle mirroring GPU motion_blas_build keyframe table indexing (8B vs 16B MTL4BufferRange). */
+static inline uint64_t rdna4rt_motion_kf_table_entry_offset(uint32_t kf_index, uint32_t packed_flags) {
+    const uint32_t stride = (packed_flags & (UINT32_C(1) << 13u)) ? 16u : 8u;
+    return (uint64_t)kf_index * (uint64_t)stride;
+}
+
+/* Pure-C oracle mirroring GPU motion_tlas_build indirect xform_count_addr clamping.
+ * Returns 1 iff [xf_start, xf_start + xf_count] lies within min(max_xform_count, *xform_count_addr). */
+static inline int rdna4rt_motion_tlas_clamp_xform_range(
+    uint32_t max_xform_count, int has_indirect_count, uint32_t indirect_xform_count,
+    uint32_t xf_start, uint32_t xf_count, uint32_t *effective_count_out) {
+    uint32_t eff = max_xform_count;
+    if (has_indirect_count && indirect_xform_count < eff)
+        eff = indirect_xform_count;
+    if (effective_count_out) *effective_count_out = eff;
+    if (xf_count == 0u) return 0;
+    if (xf_start > eff) return 0;
+    return xf_count <= (eff - xf_start) ? 1 : 0;
 }
 
 

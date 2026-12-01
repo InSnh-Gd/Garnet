@@ -822,6 +822,14 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (BOOL)supportIndirectCommandBuffers { return _icb; }
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsRefl { return &_rt.as; }
 - (const rdna4rtr_ift_reflection_t *)rdna4RtIftRefl { return &_rt.ift; }
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)binaryFunction {
+    RDNA4ComputePipelineState *real = [self rdna4Real];
+    if (real) return [real functionHandleWithBinaryFunction:binaryFunction];
+    SEL sel = sel_registerName("rdna4Function");
+    if (!binaryFunction || ![binaryFunction respondsToSelector:sel]) return nil;
+    id<MTLFunction> fn = ((id<MTLFunction> (*)(id, SEL))objc_msgSend)(binaryFunction, sel);
+    return fn ? [self functionHandleWithFunction:fn] : nil;
+}
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
     RDNA4ComputePipelineState *real = [self rdna4Real];
     if (real) return [real functionHandleWithFunction:function];

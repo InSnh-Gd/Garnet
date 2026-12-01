@@ -1,0 +1,128 @@
+; Clean-room MIT FSR 4.1.2 RDNA 4 FP8 capability-envelope mock compute shader.
+; Declares the exact Vulkan 1.3/1.4 SPIR-V capabilities exercised by RDNA 4 FP8 providers:
+;   VulkanMemoryModel + VulkanMemoryModelDeviceScope + VariablePointers +
+;   Float8CooperativeMatrixEXT + CooperativeMatrixKHR + StorageBuffer8BitAccess +
+;   Float16 + Int8 + ComputeDerivativeGroupLinearKHR + StorageImageWriteWithoutFormat.
+OpCapability Shader
+OpCapability VulkanMemoryModel
+OpCapability VulkanMemoryModelDeviceScope
+OpCapability VariablePointers
+OpCapability VariablePointersStorageBuffer
+OpCapability StorageBuffer8BitAccess
+OpCapability Float16
+OpCapability Int8
+OpCapability CooperativeMatrixKHR
+OpCapability Float8CooperativeMatrixEXT
+OpCapability ComputeDerivativeGroupLinearKHR
+OpCapability StorageImageWriteWithoutFormat
+OpExtension "SPV_KHR_variable_pointers"
+OpExtension "SPV_KHR_cooperative_matrix"
+OpExtension "SPV_EXT_float8"
+OpExtension "SPV_KHR_compute_shader_derivatives"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main" %input_a %input_b %output_buf %output_img %local_id %workgroup_id
+OpExecutionMode %main LocalSize 32 1 1
+OpExecutionMode %main DerivativeGroupLinearKHR
+OpDecorate %array_fp8 ArrayStride 1
+OpDecorate %array_float ArrayStride 4
+OpMemberDecorate %input_block 0 Offset 0
+OpMemberDecorate %output_block 0 Offset 0
+OpDecorate %input_block Block
+OpDecorate %output_block Block
+OpDecorate %input_a DescriptorSet 0
+OpDecorate %input_a Binding 0
+OpDecorate %input_b DescriptorSet 0
+OpDecorate %input_b Binding 1
+OpDecorate %output_buf DescriptorSet 0
+OpDecorate %output_buf Binding 2
+OpDecorate %output_img DescriptorSet 0
+OpDecorate %output_img Binding 3
+OpDecorate %output_img NonReadable
+OpDecorate %local_id BuiltIn LocalInvocationId
+OpDecorate %workgroup_id BuiltIn WorkgroupId
+
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%uint3 = OpTypeVector %uint 3
+%int2 = OpTypeVector %int 2
+%fp8 = OpTypeFloat 8 Float8E4M3EXT
+%float = OpTypeFloat 32
+%float4 = OpTypeVector %float 4
+%img2d = OpTypeImage %float 2D 0 0 0 2 Unknown
+
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%subgroup = OpConstant %uint 3
+%tile = OpConstant %uint 16
+%elements = OpConstant %uint 256
+%mem_sem_dev = OpConstant %uint 72
+%zero_i = OpConstant %int 0
+%zero_f = OpConstant %float 0
+%one_f = OpConstant %float 1
+
+%array_fp8 = OpTypeArray %fp8 %elements
+%array_float = OpTypeRuntimeArray %float
+%input_block = OpTypeStruct %array_fp8
+%output_block = OpTypeStruct %array_float
+
+%input_ptr = OpTypePointer StorageBuffer %input_block
+%output_ptr = OpTypePointer StorageBuffer %output_block
+%fp8_ptr = OpTypePointer StorageBuffer %fp8
+%float_ptr = OpTypePointer StorageBuffer %float
+%img_ptr = OpTypePointer UniformConstant %img2d
+%in_uint3_ptr = OpTypePointer Input %uint3
+
+%input_a = OpVariable %input_ptr StorageBuffer
+%input_b = OpVariable %input_ptr StorageBuffer
+%output_buf = OpVariable %output_ptr StorageBuffer
+%output_img = OpVariable %img_ptr UniformConstant
+%local_id = OpVariable %in_uint3_ptr Input
+%workgroup_id = OpVariable %in_uint3_ptr Input
+
+%matrix_a = OpTypeCooperativeMatrixKHR %fp8 %subgroup %tile %tile %zero
+%matrix_b = OpTypeCooperativeMatrixKHR %fp8 %subgroup %tile %tile %one
+%matrix_c = OpTypeCooperativeMatrixKHR %float %subgroup %tile %tile %two
+%clear = OpConstantComposite %matrix_c %zero_f
+
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+; Exercise VariablePointersStorageBuffer via OpSelect on storage buffer pointers.
+%lid = OpLoad %uint3 %local_id
+%lid_x = OpCompositeExtract %uint %lid 0
+%wg = OpLoad %uint3 %workgroup_id
+%wg_x = OpCompositeExtract %uint %wg 0
+%wg_y = OpCompositeExtract %uint %wg 1
+%always_true = OpIEqual %bool %zero %zero
+%sel_a = OpSelect %input_ptr %always_true %input_a %input_b
+%addr_a = OpAccessChain %fp8_ptr %sel_a %zero %zero
+%addr_b = OpAccessChain %fp8_ptr %input_b %zero %zero
+%base = OpIMul %uint %wg_x %elements
+%addr_out = OpAccessChain %float_ptr %output_buf %zero %base
+
+; 16x16x16 FP8 E4M3 WMMA matmul -> FP32 accumulate.
+%mat_a = OpCooperativeMatrixLoadKHR %matrix_a %addr_a %zero %tile
+%mat_b = OpCooperativeMatrixLoadKHR %matrix_b %addr_b %zero %tile
+%prod = OpCooperativeMatrixMulAddKHR %matrix_c %mat_a %mat_b %clear
+OpCooperativeMatrixStoreKHR %addr_out %prod %zero %tile
+
+; Device-scope memory barrier (exercises VulkanMemoryModelDeviceScope) + storage image write without format.
+OpControlBarrier %two %one %mem_sem_dev
+%elem0 = OpLoad %float %addr_out
+%px_val = OpCompositeConstruct %float4 %elem0 %elem0 %elem0 %one_f
+%img = OpLoad %img2d %output_img
+%is_lane0 = OpIEqual %bool %lid_x %zero
+OpSelectionMerge %done None
+OpBranchConditional %is_lane0 %write_px %done
+%write_px = OpLabel
+%ix = OpBitcast %int %wg_x
+%iy = OpBitcast %int %wg_y
+%coord = OpCompositeConstruct %int2 %ix %iy
+OpImageWrite %img %coord %px_val
+OpBranch %done
+%done = OpLabel
+OpReturn
+OpFunctionEnd

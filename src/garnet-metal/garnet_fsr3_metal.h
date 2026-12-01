@@ -5,11 +5,26 @@
 
 @class RDNA4CommandBuffer;
 
+typedef struct {
+    uint64_t frame_id;
+    uint32_t dispatch_flags;
+    float view_to_clip[16];
+    float world_to_view[16];
+    float aspect_ratio;
+    float view_space_to_meters;
+    float sharpness;
+    VkBool32 enable_sharpening;
+    VkRect2D interpolation_rect;
+} GarnetFXFrameExtra;
+
 @interface GarnetFSR3Context : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device config:(garnet_fsr3_effect_config)config
-                     descriptor:(garnet_fx_effect_desc_t)descriptor interpolation:(BOOL)interpolation;
+                     descriptor:(garnet_fx_effect_desc_t)descriptor interpolation:(BOOL)interpolation
+            pairedScalerContext:(GarnetFSR3Context *)pairedScalerContext;
+- (void *)rdna4ProvidedEffectForProvider:(const garnet_fx_provider_t **)providerOut;
 - (VkResult)encode:(RDNA4CommandBuffer *)commandBuffer bindings:(const GarnetFXImageBinding *)bindings
-             fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame reversedDepth:(BOOL)reversedDepth preExposure:(float)preExposure;
+             fence:(id<MTLFence>)fence frame:(garnet_fsr3_frame)frame extra:(const GarnetFXFrameExtra *)extra
+     reversedDepth:(BOOL)reversedDepth preExposure:(float)preExposure;
 @end
 
 GARNET_INTERNAL_EXTERN BOOL garnet_fx_available(BOOL interpolation);

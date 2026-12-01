@@ -10,6 +10,7 @@
 #import <MetalFX/MTL4FXTemporalScaler.h>
 #import <MetalFX/MTL4FXFrameInterpolator.h>
 #import <QuartzCore/QuartzCore.h>
+#import <simd/simd.h>
 #include <assert.h>
 #include <string.h>
 #include "../../garnet-fx/garnet_fx_pacing.h"
@@ -149,6 +150,9 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     temporal.colorTextureFormat = temporal.outputTextureFormat = MTLPixelFormatRGBA16Float;
     temporal.depthTextureFormat = MTLPixelFormatR32Float;
     temporal.motionTextureFormat = MTLPixelFormatRG16Float;
+    temporal.inputContentPropertiesEnabled = YES;
+    temporal.inputContentMinScale = 0.5f;
+    temporal.inputContentMaxScale = 1.0f;
     assert([MTLFXTemporalScalerDescriptor supportsMetal4FX:device]);
     assert(![temporal newTemporalScalerWithDevice:device compiler:nilCompiler]);
     id<MTL4FXTemporalScaler> scaler = [temporal newTemporalScalerWithDevice:device compiler:compiler];
@@ -162,6 +166,7 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     interpolation.colorTextureFormat = interpolation.outputTextureFormat = MTLPixelFormatRGBA16Float;
     interpolation.depthTextureFormat = MTLPixelFormatR32Float;
     interpolation.motionTextureFormat = MTLPixelFormatRG16Float;
+    interpolation.scaler = scaler;
     assert([MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]);
     assert(![interpolation newFrameInterpolatorWithDevice:device compiler:nilCompiler]);
     id<MTL4FXFrameInterpolator> interpolator = [interpolation newFrameInterpolatorWithDevice:device compiler:compiler];
@@ -189,6 +194,8 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     scaler.depthTexture = depth;
     scaler.motionTexture = motion;
     scaler.outputTexture = upscaled;
+    scaler.inputContentWidth = input;
+    scaler.inputContentHeight = input;
     scaler.reset = YES;
 
     interpolator.colorTexture = upscaled;
@@ -196,6 +203,12 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     interpolator.depthTexture = depth;
     interpolator.motionTexture = motion;
     interpolator.outputTexture = interpOut;
+    interpolator.nearPlane = 0.1f;
+    interpolator.farPlane = 500.0f;
+    interpolator.fieldOfView = 60.0f;
+    interpolator.aspectRatio = 1.0f;
+    interpolator.viewToClipMatrix = matrix_identity_float4x4;
+    interpolator.worldToViewMatrix = matrix_identity_float4x4;
     interpolator.shouldResetHistory = YES;
 
     id<MTL4CommandQueue> m4Queue = [device newMTL4CommandQueue];

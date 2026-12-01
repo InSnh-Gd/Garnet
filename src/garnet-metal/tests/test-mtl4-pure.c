@@ -1,4 +1,5 @@
 #include "garnet_mtl4_pure.h"
+#include "garnet_mtl4_indirect_spv.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -605,6 +606,19 @@ static void test_indirect_threads_dispatch_helper(void) {
 
     const rdna4mtl4_dispatch_threads_indirect_args zero_local = {{64, 32, 1}, {16, 0, 1}};
     assert(!rdna4mtl4_indirect_threads_to_groups(&zero_local, groups));
+
+    const rdna4mtl4_dispatch_threads_indirect_args max_grid = {{UINT32_MAX, UINT32_MAX, 1u}, {1u, 64u, 32u}};
+    assert(rdna4mtl4_indirect_threads_to_groups(&max_grid, groups));
+    assert(groups[0] == UINT32_MAX && groups[1] == 67108864u && groups[2] == 1u);
+
+    /* Private indirect dispatch 1-thread compute helper shader ABI + SPIR-V 1.6 magic. */
+    assert(sizeof(rdna4mtl4_indirect_threads_pc_t) == 32u);
+    assert(offsetof(rdna4mtl4_indirect_threads_pc_t, src_addr) == 0u);
+    assert(offsetof(rdna4mtl4_indirect_threads_pc_t, dst_addr) == 8u);
+    assert(offsetof(rdna4mtl4_indirect_threads_pc_t, local_override) == 16u);
+    assert(sizeof(rdna4mtl4_spv_indirect_threads) / sizeof(uint32_t) > 16u);
+    assert(rdna4mtl4_spv_indirect_threads[0] == 0x07230203u);
+    assert(rdna4mtl4_spv_indirect_threads[1] == 0x00010600u);
 }
 
 int main(void) {

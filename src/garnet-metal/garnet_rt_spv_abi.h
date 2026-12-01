@@ -3,6 +3,7 @@
 #ifndef GARNET_RT_SPV_ABI_H
 #define GARNET_RT_SPV_ABI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -60,6 +61,8 @@ static inline uint32_t rdna4rt_curve_pack_flags(
 
 _Static_assert(sizeof(rdna4rt_curve_build_pc_t) == 64u, "curve build push constant size");
 
+#define RDNA4RT_MOTION_FLAG_KF_STRIDE16 (UINT32_C(1) << 13u)
+
 typedef struct {
     uint64_t kf_addrs_bda;
     uint64_t idx_addr;
@@ -73,12 +76,19 @@ typedef struct {
     uint32_t packed_flags;
 } rdna4rt_motion_blas_build_pc_t;
 
-static inline uint32_t rdna4rt_motion_blas_pack_flags(
-    uint32_t vfmt, uint32_t idx_type, uint32_t geom_kind, uint32_t xform_row_major) {
+static inline uint32_t rdna4rt_motion_blas_pack_flags_ex(
+    uint32_t vfmt, uint32_t idx_type, uint32_t geom_kind,
+    uint32_t xform_row_major, uint32_t kf_stride16) {
     return (vfmt & 0xFu) |
            ((idx_type & 0xFu) << 4u) |
            ((geom_kind & 0xFu) << 8u) |
-           ((xform_row_major & 0x1u) << 12u);
+           ((xform_row_major & 0x1u) << 12u) |
+           ((kf_stride16 & 0x1u) ? RDNA4RT_MOTION_FLAG_KF_STRIDE16 : 0u);
+}
+
+static inline uint32_t rdna4rt_motion_blas_pack_flags(
+    uint32_t vfmt, uint32_t idx_type, uint32_t geom_kind, uint32_t xform_row_major) {
+    return rdna4rt_motion_blas_pack_flags_ex(vfmt, idx_type, geom_kind, xform_row_major, 0u);
 }
 
 typedef struct {
@@ -102,10 +112,12 @@ typedef struct {
     uint32_t xform_count;
     uint32_t packed_flags;
     uint32_t _pad;
+    uint64_t xform_count_addr;
 } rdna4rt_motion_tlas_build_pc_t;
 
 _Static_assert(sizeof(rdna4rt_motion_blas_build_pc_t) == 64u, "motion blas build push constant size");
 _Static_assert(sizeof(rdna4rt_motion_blas_entry_t) == 24u, "motion blas entry size");
-_Static_assert(sizeof(rdna4rt_motion_tlas_build_pc_t) == 80u, "motion tlas build push constant size");
+_Static_assert(sizeof(rdna4rt_motion_tlas_build_pc_t) == 88u, "motion tlas build push constant size");
+_Static_assert(offsetof(rdna4rt_motion_tlas_build_pc_t, xform_count_addr) == 80u, "xform_count_addr offset");
 
 #endif /* GARNET_RT_SPV_ABI_H */

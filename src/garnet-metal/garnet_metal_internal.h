@@ -644,6 +644,8 @@ typedef struct {
     BOOL zeroInitWorkgroupMemory, maintenance4, pipelineRobustness, robustImageAccess2, robustBufferAccessUAB;
     BOOL scalarBlockLayout, shaderFloat16, shaderInt16, shaderInt8, multiLevelRayTracing;
     BOOL subgroupSizeControl, computeFullSubgroups;
+    BOOL vulkanMemoryModel, vulkanMemoryModelDeviceScope, variablePointers, shaderIntegerDotProduct;
+    BOOL synchronization2, computeDerivativesLinear, computeDerivativesQuads;
     BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
     BOOL a8UnormNative;   // VK_FORMAT_A8_UNORM_KHR supports color attachment + sampled + transfer on this RADV device
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;

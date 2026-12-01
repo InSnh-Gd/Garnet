@@ -983,5 +983,163 @@ static inline rdna4rt_err_t rdna4rt_blas_curve_layout_compute(
         NULL, NULL, total_bytes_out, any_prim_data_out, any_curve_out, NULL);
 }
 
+/* =========================================================================
+ * Motion Curve BLAS Validation & Union-AABB Oracle (Metal 3.1 / Metal 4)
+ * ========================================================================= */
+
+typedef struct {
+    rdna4rt_curve_type_t curve_type;
+    rdna4rt_curve_basis_t curve_basis;
+    rdna4rt_curve_endcaps_t curve_end_caps;
+    uint32_t keyframe_count;
+    uint32_t segment_control_point_count;
+    uint64_t segment_count;
+    uint64_t control_point_count;
+    rdna4rt_curve_cp_fmt_t control_point_format;
+    const int *has_cp_bufs;
+    const uint64_t *cp_buf_gpu_addrs;
+    const uint64_t *cp_buf_lens;
+    const uint64_t *cp_buf_offsets;
+    uint64_t control_point_stride;
+    rdna4rt_curve_rad_fmt_t radius_format;
+    const int *has_rad_bufs;
+    const uint64_t *rad_buf_gpu_addrs;
+    const uint64_t *rad_buf_lens;
+    const uint64_t *rad_buf_offsets;
+    uint64_t radius_stride;
+    int has_index_buf;
+    rdna4rt_index_type_t index_type;
+    uint64_t index_buf_gpu_addr;
+    uint64_t index_buf_len;
+    uint64_t index_buf_offset;
+    int opaque;
+    int allow_duplicate_any_hit;
+} rdna4rt_motion_curve_geom_t;
+
+typedef struct {
+    uint32_t keyframe_count;
+    uint32_t cp_elem_bytes;
+    uint32_t cp_align;
+    uint64_t cp_stride;
+    uint32_t rad_elem_bytes;
+    uint32_t rad_align;
+    uint64_t rad_stride;
+    rdna4rt_index_type_t effective_index_type;
+    uint64_t index_addr;
+    uint32_t segment_count;
+    uint32_t segment_cp_count;
+    uint32_t sub_splits;
+    uint32_t aabb_count;
+    uint64_t payload_bytes;
+    uint32_t vk_geom_flags;
+} rdna4rt_motion_curve_plan_t;
+
+static inline rdna4rt_err_t rdna4rt_validate_motion_curve_geom(
+    const rdna4rt_motion_curve_geom_t *g, uint64_t max_primitives,
+    int require_buffers, int allow_motion_blur, rdna4rt_motion_curve_plan_t *out) {
+    if (!g || !out) return RDNA4RT_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    if (!allow_motion_blur) return RDNA4RT_ERR_MOTION_UNSUPPORTED;
+    if (g->keyframe_count < 2u) return RDNA4RT_ERR_INVALID_ARG;
+
+    rdna4rt_curve_plan_t ref_plan;
+    memset(&ref_plan, 0, sizeof(ref_plan));
+    if (g->segment_count > 0u && require_buffers &&
+        (!g->has_cp_bufs || !g->cp_buf_gpu_addrs || !g->cp_buf_lens || !g->cp_buf_offsets ||
+         !g->has_rad_bufs || !g->rad_buf_gpu_addrs || !g->rad_buf_lens || !g->rad_buf_offsets))
+        return RDNA4RT_ERR_INVALID_ARG;
+
+    for (uint32_t kf = 0u; kf < g->keyframe_count; kf++) {
+        rdna4rt_curve_geom_t single;
+        memset(&single, 0, sizeof(single));
+        single.curve_type = g->curve_type;
+        single.curve_basis = g->curve_basis;
+        single.curve_end_caps = g->curve_end_caps;
+        single.segment_control_point_count = g->segment_control_point_count;
+        single.segment_count = g->segment_count;
+        single.control_point_count = g->control_point_count;
+        single.control_point_format = g->control_point_format;
+        single.has_control_point_buf = g->has_cp_bufs ? g->has_cp_bufs[kf] : 0;
+        single.control_point_buf_gpu_addr = g->cp_buf_gpu_addrs ? g->cp_buf_gpu_addrs[kf] : 0u;
+        single.control_point_buf_len = g->cp_buf_lens ? g->cp_buf_lens[kf] : 0u;
+        single.control_point_buf_offset = g->cp_buf_offsets ? g->cp_buf_offsets[kf] : 0u;
+        single.control_point_stride = g->control_point_stride;
+        single.radius_format = g->radius_format;
+        single.has_radius_buf = g->has_rad_bufs ? g->has_rad_bufs[kf] : 0;
+        single.radius_buf_gpu_addr = g->rad_buf_gpu_addrs ? g->rad_buf_gpu_addrs[kf] : 0u;
+        single.radius_buf_len = g->rad_buf_lens ? g->rad_buf_lens[kf] : 0u;
+        single.radius_buf_offset = g->rad_buf_offsets ? g->rad_buf_offsets[kf] : 0u;
+        single.radius_stride = g->radius_stride;
+        single.has_index_buf = g->has_index_buf;
+        single.index_type = g->index_type;
+        single.index_buf_gpu_addr = g->index_buf_gpu_addr;
+        single.index_buf_len = g->index_buf_len;
+        single.index_buf_offset = g->index_buf_offset;
+        single.opaque = g->opaque;
+        single.allow_duplicate_any_hit = g->allow_duplicate_any_hit;
+
+        rdna4rt_curve_plan_t kf_plan;
+        rdna4rt_err_t e = rdna4rt_validate_curve_geom_ex(&single, max_primitives, require_buffers, &kf_plan);
+        if (e != RDNA4RT_OK) return e;
+        if (kf == 0u) ref_plan = kf_plan;
+    }
+
+    const uint32_t sub_splits = rdna4rt_curve_sub_splits(g->curve_basis);
+    uint32_t aabb_count = 0u;
+    rdna4rt_err_t ace = rdna4rt_curve_aabb_count(ref_plan.segment_count, sub_splits, &aabb_count);
+    if (ace != RDNA4RT_OK) return ace;
+    if (max_primitives > 0u && aabb_count > max_primitives) return RDNA4RT_ERR_LIMIT;
+
+    uint64_t aabb_kf = 0u, pay_bytes = 0u;
+    if (!rdna4rt_mul_u64((uint64_t)aabb_count, (uint64_t)g->keyframe_count, &aabb_kf) ||
+        !rdna4rt_mul_u64(aabb_kf, UINT64_C(24), &pay_bytes))
+        return RDNA4RT_ERR_OVERFLOW;
+
+    out->keyframe_count = g->keyframe_count;
+    out->cp_elem_bytes = ref_plan.cp_elem_bytes;
+    out->cp_align = ref_plan.cp_align;
+    out->cp_stride = ref_plan.cp_stride;
+    out->rad_elem_bytes = ref_plan.rad_elem_bytes;
+    out->rad_align = ref_plan.rad_align;
+    out->rad_stride = ref_plan.rad_stride;
+    out->effective_index_type = ref_plan.effective_index_type;
+    out->index_addr = ref_plan.index_addr;
+    out->segment_count = ref_plan.segment_count;
+    out->segment_cp_count = ref_plan.segment_cp_count;
+    out->sub_splits = sub_splits;
+    out->aabb_count = aabb_count;
+    out->payload_bytes = pay_bytes;
+    out->vk_geom_flags = ref_plan.vk_geom_flags;
+    return RDNA4RT_OK;
+}
+
+static inline rdna4rt_err_t rdna4rt_curve_motion_union_aabb(
+    rdna4rt_curve_basis_t basis, uint32_t cp_count, uint32_t kf_count,
+    const rdna4rt_vec4_t *kf_cps, float t0, float t1, rdna4rt_vk_aabb_t *aabb_out) {
+    if (!kf_cps || !aabb_out || kf_count == 0u || !rdna4rt_curve_valid_seg_cp_count(basis, cp_count))
+        return RDNA4RT_ERR_INVALID_ARG;
+    rdna4rt_vk_aabb_t acc = {0};
+    for (uint32_t kf = 0u; kf < kf_count; kf++) {
+        rdna4rt_vec4_t bez[4];
+        rdna4rt_err_t be = rdna4rt_curve_to_bezier_4(basis, cp_count, kf_cps + (size_t)kf * cp_count, bez);
+        if (be != RDNA4RT_OK) return be;
+        rdna4rt_vk_aabb_t cur = {0};
+        rdna4rt_err_t ae = rdna4rt_curve_bezier_sub_aabb(bez, t0, t1, &cur);
+        if (ae != RDNA4RT_OK) return ae;
+        if (kf == 0u) {
+            acc = cur;
+        } else {
+            if (cur.min_x < acc.min_x) acc.min_x = cur.min_x;
+            if (cur.min_y < acc.min_y) acc.min_y = cur.min_y;
+            if (cur.min_z < acc.min_z) acc.min_z = cur.min_z;
+            if (cur.max_x > acc.max_x) acc.max_x = cur.max_x;
+            if (cur.max_y > acc.max_y) acc.max_y = cur.max_y;
+            if (cur.max_z > acc.max_z) acc.max_z = cur.max_z;
+        }
+    }
+    *aabb_out = acc;
+    return RDNA4RT_OK;
+}
+
 
 #endif /* GARNET_RT_CURVES_H */

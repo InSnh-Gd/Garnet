@@ -4,6 +4,7 @@
 
 #if __has_include(<Metal/MTL4ArgumentTable.h>)
 #include "garnet_mtl4_enc.h"
+#include "garnet_mtl4_indirect_spv.h"
 #include "garnet_arguments_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_rt_internal.h"
@@ -307,6 +308,70 @@ API_AVAILABLE(macos(26.0))
     [(id<MTLComputeCommandEncoder>)_legacy dispatchThreadgroupsWithIndirectBuffer:buffer
         indirectBufferOffset:offset threadsPerThreadgroup:local];
 }
+static BOOL rdna4_mtl4_ensure_indirect_threads_pipe(VkPipelineLayout *outLayout, VkPipeline *outPipe) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static VkDevice cachedDev = VK_NULL_HANDLE;
+    static VkPipelineLayout cachedLayout = VK_NULL_HANDLE;
+    static VkPipeline cachedPipe = VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !RDNA4R.dev) return NO;
+    pthread_mutex_lock(&mu);
+    if (cachedDev == RDNA4R.dev && cachedLayout != VK_NULL_HANDLE && cachedPipe != VK_NULL_HANDLE) {
+        *outLayout = cachedLayout;
+        *outPipe = cachedPipe;
+        pthread_mutex_unlock(&mu);
+        return YES;
+    }
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(rdna4mtl4_spv_indirect_threads),
+        .pCode = rdna4mtl4_spv_indirect_threads,
+    };
+    if (vkCreateShaderModule(RDNA4R.dev, &smci, NULL, &mod) != VK_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return NO;
+    }
+    VkPushConstantRange pcr = {
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .offset = 0u,
+        .size = (uint32_t)sizeof(rdna4mtl4_indirect_threads_pc_t),
+    };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .pushConstantRangeCount = 1u,
+        .pPushConstantRanges = &pcr,
+    };
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult r = vkCreatePipelineLayout(RDNA4R.dev, &plci, NULL, &layout);
+    if (r == VK_SUCCESS) {
+        VkComputePipelineCreateInfo cpci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = mod,
+                .pName = "main",
+            },
+            .layout = layout,
+        };
+        r = vkCreateComputePipelines(RDNA4R.dev, RDNA4R.pc, 1u, &cpci, NULL, &pipe);
+    }
+    vkDestroyShaderModule(RDNA4R.dev, mod, NULL);
+    if (r != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
+        if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(RDNA4R.dev, layout, NULL);
+        pthread_mutex_unlock(&mu);
+        return NO;
+    }
+    cachedDev = RDNA4R.dev;
+    cachedLayout = layout;
+    cachedPipe = pipe;
+    *outLayout = layout;
+    *outPipe = pipe;
+    pthread_mutex_unlock(&mu);
+    return YES;
+}
+
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)address {
     [self rdna4CheckEncoding];
     [self rdna4PrepareComputeQueueForDispatch:NO];
@@ -315,18 +380,69 @@ API_AVAILABLE(macos(26.0))
     RDNA4Buffer *buffer = (RDNA4Buffer *)rdna4_mtl4_indirect_buffer(_recording.device, address,
         sizeof(rdna4mtl4_dispatch_threads_indirect_args), &offset);
     const uint8_t *mapped = [buffer contents];
-    if (!mapped) {
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Metal 4 dispatchThreadsWithIndirectBuffer requires a CPU-visible indirect arguments buffer"];
+    if (mapped) {
+        rdna4mtl4_dispatch_threads_indirect_args args;
+        memcpy(&args, mapped + offset, sizeof(args));
+        uint32_t groups[3] = {0, 0, 0};
+        if (!rdna4mtl4_indirect_threads_to_groups(&args, groups))
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 indirect thread dispatch dimensions"];
+        const MTLSize grid = MTLSizeMake(args.threads_per_grid[0], args.threads_per_grid[1], args.threads_per_grid[2]);
+        const MTLSize local = MTLSizeMake(args.threads_per_threadgroup[0], args.threads_per_threadgroup[1], args.threads_per_threadgroup[2]);
+        [(id<MTLComputeCommandEncoder>)_legacy dispatchThreads:grid threadsPerThreadgroup:local];
+        return;
     }
-    rdna4mtl4_dispatch_threads_indirect_args args;
-    memcpy(&args, mapped + offset, sizeof(args));
-    uint32_t groups[3] = {0, 0, 0};
-    if (!rdna4mtl4_indirect_threads_to_groups(&args, groups))
-        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 indirect thread dispatch dimensions"];
-    const MTLSize grid = MTLSizeMake(args.threads_per_grid[0], args.threads_per_grid[1], args.threads_per_grid[2]);
-    const MTLSize local = MTLSizeMake(args.threads_per_threadgroup[0], args.threads_per_threadgroup[1], args.threads_per_threadgroup[2]);
-    [(id<MTLComputeCommandEncoder>)_legacy dispatchThreads:grid threadsPerThreadgroup:local];
+    /* GPU-written MTLStorageModePrivate indirect arguments: run 1-thread compute helper to emit 12B VkDispatchIndirectCommand. */
+    RDNA4ComputePipelineState *pso = [_pipeline isKindOfClass:RDNA4ComputePipelineState.class]
+        ? (RDNA4ComputePipelineState *)_pipeline : nil;
+    if (!pso || [pso noop])
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 private dispatchThreadsWithIndirectBuffer requires a valid compute pipeline"];
+    VkPipelineLayout helperLayout = VK_NULL_HANDLE;
+    VkPipeline helperPipe = VK_NULL_HANDLE;
+    if (!RDNA4R.cmdPipelineBarrier2 || !rdna4_mtl4_ensure_indirect_threads_pipe(&helperLayout, &helperPipe))
+        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 indirect threads compute helper pipeline unavailable"];
+    const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+    RDNA4Buffer *cmdBuf = nil;
+    NSUInteger cmdOff = 0;
+    if (![_recording rdna4Bytes:zeros length:sizeof(zeros) buffer:&cmdBuf offset:&cmdOff] || !cmdBuf || ![cmdBuf gpuAddress])
+        [NSException raise:NSInternalInconsistencyException format:@"Cannot allocate transient indirect dispatch buffer"];
+    const uint32_t *nom = [pso nominalLocal];
+    const uint32_t lx = (nom && nom[0]) ? nom[0] : 1u;
+    const uint32_t ly = (nom && nom[1]) ? nom[1] : 1u;
+    const uint32_t lz = (nom && nom[2]) ? nom[2] : 1u;
+    VkCommandBuffer vkCmd = [_recording vk];
+    const VkMemoryBarrier2 preBarrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    };
+    const VkDependencyInfo preDep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1u, .pMemoryBarriers = &preBarrier };
+    RDNA4R.cmdPipelineBarrier2(vkCmd, &preDep);
+    rdna4mtl4_indirect_threads_pc_t pc = {
+        .src_addr = address,
+        .dst_addr = [cmdBuf gpuAddress] + (uint64_t)cmdOff,
+        .local_override = { lx, ly, lz },
+        ._pad = 0u,
+    };
+    vkCmdBindPipeline(vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, helperPipe);
+    vkCmdPushConstants(vkCmd, helperLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(pc), &pc);
+    vkCmdDispatch(vkCmd, 1u, 1u, 1u);
+    const VkMemoryBarrier2 postBarrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+    };
+    const VkDependencyInfo postDep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1u, .pMemoryBarriers = &postBarrier };
+    RDNA4R.cmdPipelineBarrier2(vkCmd, &postDep);
+    [_recording rdna4RetainEncoded:buffer];
+    [_recording rdna4RetainEncoded:cmdBuf];
+    if ([(id)_legacy respondsToSelector:@selector(rdna4ResetComputeCache)])
+        [(RDNA4ComputeEncoder *)_legacy rdna4ResetComputeCache];
+    [(id<MTLComputeCommandEncoder>)_legacy dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)cmdBuf
+        indirectBufferOffset:cmdOff threadsPerThreadgroup:MTLSizeMake(lx, ly, lz)];
 }
 typedef struct {
     VkCommandBuffer cmd;

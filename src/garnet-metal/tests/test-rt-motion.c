@@ -309,19 +309,99 @@ static void test_wave3_motion_blur_math_layout_and_oracles(void) {
 
     CHECK(sizeof(rdna4rt_motion_blas_build_pc_t) == 64u &&
           sizeof(rdna4rt_motion_blas_entry_t) == 24u &&
-          sizeof(rdna4rt_motion_tlas_build_pc_t) == 80u,
-          "motion compute push-constant & BLAS table structs match shader ABI");
+          sizeof(rdna4rt_motion_tlas_build_pc_t) == 88u &&
+          offsetof(rdna4rt_motion_tlas_build_pc_t, xform_count_addr) == 80u,
+          "motion compute push-constant (88B TLAS PC with xform_count_addr) & BLAS table structs match shader ABI");
     CHECK(rdna4rt_motion_blas_pack_flags(3u, 2u, 1u, 1u) ==
           (3u | (2u << 4u) | (1u << 8u) | (1u << 12u)),
           "motion_blas_pack_flags encodes vfmt, idx_type, geom_kind, xform_row_major");
-    CHECK(sizeof(rdna4rt_spv_motion_blas_build) / sizeof(uint32_t) == 7575u &&
+    CHECK(rdna4rt_motion_blas_pack_flags_ex(3u, 2u, 0u, 1u, 1u) ==
+          (3u | (2u << 4u) | (0u << 8u) | (1u << 12u) | RDNA4RT_MOTION_FLAG_KF_STRIDE16) &&
+          rdna4rt_motion_kf_table_entry_offset(3u, rdna4rt_motion_blas_pack_flags(0u, 0u, 0u, 0u)) == 24u &&
+          rdna4rt_motion_kf_table_entry_offset(3u, rdna4rt_motion_blas_pack_flags_ex(0u, 0u, 0u, 0u, 1u)) == 48u,
+          "RDNA4RT_MOTION_FLAG_KF_STRIDE16 switches kf_addrs_bda indexing from 8B to 16B MTL4BufferRange stride");
+    CHECK(sizeof(rdna4rt_spv_motion_blas_build) / sizeof(uint32_t) == 7627u &&
           rdna4rt_spv_motion_blas_build[0] == 0x07230203u &&
           rdna4rt_spv_motion_blas_build[1] == 0x00010600u,
           "embedded motion_blas_build SPIR-V 1.6 magic & size match");
-    CHECK(sizeof(rdna4rt_spv_motion_tlas_build) / sizeof(uint32_t) == 9552u &&
+    CHECK(sizeof(rdna4rt_spv_motion_tlas_build) / sizeof(uint32_t) == 9625u &&
           rdna4rt_spv_motion_tlas_build[0] == 0x07230203u &&
           rdna4rt_spv_motion_tlas_build[1] == 0x00010600u,
           "embedded motion_tlas_build SPIR-V 1.6 magic & size match");
+}
+
+static void test_slice2_rt_motion_tail_items(void) {
+    /* 1. 88B motion TLAS indirect xform_count_addr clamping oracle. */
+    uint32_t eff = 0u;
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(10u, 0, 0u, 2u, 4u, &eff) == 1 && eff == 10u,
+          "xform_count_addr==0 uses static max_xform_count");
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(10u, 1, 5u, 2u, 3u, &eff) == 1 && eff == 5u,
+          "indirect xform_count clamps lower than max and accepts in-bounds [2, 5)");
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(10u, 1, 5u, 2u, 4u, &eff) == 0 && eff == 5u,
+          "indirect xform_count rejects instance exceeding clamped count [2, 6) > 5");
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(4u, 1, 99u, 1u, 3u, &eff) == 1 && eff == 4u,
+          "indirect xform_count above max_xform_count is clamped to max_xform_count");
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(4u, 1, 99u, 1u, 4u, &eff) == 0 && eff == 4u,
+          "indirect xform_count above max rejects range exceeding max_xform_count");
+    CHECK(rdna4rt_motion_tlas_clamp_xform_range(8u, 1, 8u, 0u, 0u, &eff) == 0 &&
+          rdna4rt_motion_tlas_clamp_xform_range(8u, 1, 8u, UINT32_MAX, 2u, &eff) == 0,
+          "xform range clamp rejects zero count and uint32 wraparound");
+
+    /* 2. Motion curve BLAS validator & union-AABB oracle. */
+    int has_bufs[2] = { 1, 1 };
+    uint64_t cp_addrs[2] = { UINT64_C(0x100000), UINT64_C(0x200000) };
+    uint64_t cp_lens[2] = { 4u * 12u, 4u * 12u };
+    uint64_t cp_offs[2] = { 0u, 0u };
+    uint64_t rad_addrs[2] = { UINT64_C(0x300000), UINT64_C(0x400000) };
+    uint64_t rad_lens[2] = { 4u * 4u, 4u * 4u };
+    uint64_t rad_offs[2] = { 0u, 0u };
+    rdna4rt_motion_curve_geom_t mcd;
+    memset(&mcd, 0, sizeof(mcd));
+    mcd.curve_type = RDNA4RT_CURVE_TYPE_ROUND;
+    mcd.curve_basis = RDNA4RT_CURVE_BASIS_BEZIER;
+    mcd.curve_end_caps = RDNA4RT_CURVE_ENDCAPS_SPHERE;
+    mcd.keyframe_count = 2u;
+    mcd.segment_control_point_count = 4u;
+    mcd.segment_count = 1u;
+    mcd.control_point_count = 4u;
+    mcd.control_point_format = RDNA4RT_CURVE_CP_FLOAT3;
+    mcd.has_cp_bufs = has_bufs;
+    mcd.cp_buf_gpu_addrs = cp_addrs;
+    mcd.cp_buf_lens = cp_lens;
+    mcd.cp_buf_offsets = cp_offs;
+    mcd.radius_format = RDNA4RT_CURVE_RAD_FLOAT;
+    mcd.has_rad_bufs = has_bufs;
+    mcd.rad_buf_gpu_addrs = rad_addrs;
+    mcd.rad_buf_lens = rad_lens;
+    mcd.rad_buf_offsets = rad_offs;
+    mcd.opaque = 1;
+
+    rdna4rt_motion_curve_plan_t mcp;
+    CHECK(rdna4rt_validate_motion_curve_geom(&mcd, 1000u, 1, 0, &mcp) == RDNA4RT_ERR_MOTION_UNSUPPORTED,
+          "motion curve BLAS rejected when motion blur disabled");
+    CHECK(rdna4rt_validate_motion_curve_geom(&mcd, 1000u, 1, 1, &mcp) == RDNA4RT_OK &&
+          mcp.keyframe_count == 2u && mcp.sub_splits == 2u && mcp.aabb_count == 2u &&
+          mcp.payload_bytes == 2u * 2u * 24u,
+          "motion curve BLAS validates 2 keyframes cubic Bezier and computes exact sub-split AABB/payload sizes");
+    rad_lens[1] = 8u;
+    CHECK(rdna4rt_validate_motion_curve_geom(&mcd, 1000u, 1, 1, &mcp) == RDNA4RT_ERR_BOUNDS,
+          "motion curve BLAS rejects undersized keyframe radius buffer");
+    rad_lens[1] = 16u;
+    mcd.keyframe_count = 1u;
+    CHECK(rdna4rt_validate_motion_curve_geom(&mcd, 1000u, 1, 1, &mcp) == RDNA4RT_ERR_INVALID_ARG,
+          "motion curve BLAS rejects keyframe_count < 2");
+
+    /* Union-AABB across 2 moving linear curve keyframes. */
+    rdna4rt_vec4_t kf_cps[4] = {
+        { 0.0f, 0.0f, 0.0f, 0.5f }, { 1.0f, 0.0f, 0.0f, 0.5f },
+        { 2.0f, 3.0f, 0.0f, 1.0f }, { 4.0f, 3.0f, 0.0f, 1.0f },
+    };
+    rdna4rt_vk_aabb_t ubox = {0};
+    CHECK(rdna4rt_curve_motion_union_aabb(RDNA4RT_CURVE_BASIS_LINEAR, 2u, 2u, kf_cps, 0.0f, 1.0f, &ubox) == RDNA4RT_OK &&
+          ubox.min_x <= -0.5f && ubox.max_x >= 5.0f &&
+          ubox.min_y <= -0.5f && ubox.max_y >= 4.0f &&
+          ubox.min_z <= -1.0f && ubox.max_z >= 1.0f,
+          "motion curve union-AABB tightly encloses both keyframes including radii");
 }
 
 static void test_mlas_nested_motion(void) {
@@ -453,6 +533,7 @@ static void test_mlas_nested_motion(void) {
 
 int main(void) {
     test_wave3_motion_blur_math_layout_and_oracles();
+    test_slice2_rt_motion_tail_items();
     test_mlas_nested_motion();
     printf("test-rt-motion: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

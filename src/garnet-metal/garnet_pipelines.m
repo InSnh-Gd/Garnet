@@ -1001,8 +1001,10 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     if (fb && renderSha) {
         _hsDesc = [d copy];
         rdna4hs_register(self, @[ renderSha ], YES, [NSString stringWithFormat:@"%@ / %@", vname, fname], ^BOOL(id o) { return [(RDNA4RenderPipelineState *)o rdna4HotRebuild]; });
-    } else if (cacheEligible && !fb && !baHit && [self rdna4IsRenderCacheable]) {
-        rdna4_render_pso_cache_put(&cacheKey, self);
+    } else {
+        _specDesc = [d copy];
+        if (cacheEligible && !fb && !baHit && [self rdna4IsRenderCacheable])
+            rdna4_render_pso_cache_put(&cacheKey, self);
     }
     return self;
 }
@@ -1436,6 +1438,19 @@ RDNA4_DNR(RDNA4RenderPipelineState)
 - (BOOL)rdna4IsMeshPipeline { return NO; }
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsReflV { return &_rtV.as; }
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsReflF { return &_rtF.as; }
+- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real) return [real rdna4BaseDescriptor];
+    return _specDesc ?: _hsDesc;
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)binaryFunction stage:(MTLRenderStages)stage {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real) return [real functionHandleWithBinaryFunction:binaryFunction stage:stage];
+    SEL sel = sel_registerName("rdna4Function");
+    if (!binaryFunction || ![binaryFunction respondsToSelector:sel]) return nil;
+    id<MTLFunction> fn = ((id<MTLFunction> (*)(id, SEL))objc_msgSend)(binaryFunction, sel);
+    return fn ? [self functionHandleWithFunction:fn stage:stage] : nil;
+}
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage {
     RDNA4RenderPipelineState *real = [self rdna4Real];
     if (real) return [real functionHandleWithFunction:function stage:stage];

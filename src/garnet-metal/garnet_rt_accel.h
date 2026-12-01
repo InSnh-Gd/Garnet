@@ -149,6 +149,7 @@ typedef enum {
     RDNA4RT_GEOM_CURVES           = 3u,
     RDNA4RT_GEOM_MOTION_TRIANGLES = 4u,
     RDNA4RT_GEOM_MOTION_AABBS     = 5u,
+    RDNA4RT_GEOM_MOTION_CURVES    = 6u,
 } rdna4rt_geom_kind_t;
 
 typedef enum {

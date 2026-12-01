@@ -4,6 +4,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_instance_proc(VkInstance instance, const char *name) {
+    (void)instance;
+    (void)name;
+    return NULL;
+}
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc(VkDevice device, const char *name) {
     (void)device;
@@ -20,6 +27,12 @@ static void select_fixture(const char *directory, const char *name) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    /* ABI v1 prefix byte-offset invariants. */
+    assert(GARNET_FX_VK_HOST_V1_SIZE == 80u);
+    assert(GARNET_FX_EFFECT_DESC_V1_SIZE == 80u);
+    assert(GARNET_FX_FRAME_V1_SIZE == 648u);
+    assert(GARNET_FX_PROVIDER_V1_SIZE == 64u);
+
     const VkCooperativeMatrixPropertiesKHR matrix = {
         .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
         .MSize = 16, .NSize = 16, .KSize = 16,
@@ -30,44 +43,146 @@ int main(int argc, char **argv) {
         .scope = VK_SCOPE_SUBGROUP_KHR,
     };
     garnet_fx_vk_host_t host = {
-        .abi_version = GARNET_FX_PROVIDER_ABI_VERSION,
-        .struct_size = sizeof(host),
+        .abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2,
+        .struct_size = (uint32_t)sizeof(host),
         .instance = (VkInstance)(uintptr_t)1,
         .physical_device = (VkPhysicalDevice)(uintptr_t)2,
         .device = (VkDevice)(uintptr_t)3,
         .queue = (VkQueue)(uintptr_t)4,
         .queue_family = 7,
+        .get_instance_proc_addr = get_instance_proc,
         .get_device_proc_addr = get_device_proc,
         .matrix_count = 1,
         .matrix_rows = &matrix,
+        .vk_api_version = VK_API_VERSION_1_4,
+        .subgroup_size = 32u,
+        .min_subgroup_size = 32u,
+        .max_subgroup_size = 64u,
+        .host_features = GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8 | GARNET_FX_HOST_FEAT_SHADER_INT_DOT_PRODUCT |
+                         GARNET_FX_HOST_FEAT_COMPUTE_DERIVATIVES_QUADS,
     };
+
     garnet_fx_loaded_provider_t loaded = {0};
     assert(unsetenv("GARNET_FSR4_PROVIDER_PATH") == 0);
     assert(!garnet_fx_provider_load(&host, &loaded));
     assert(setenv("GARNET_FSR4_PROVIDER_PATH", "valid.provider", 1) == 0);
     assert(!garnet_fx_provider_load(&host, &loaded));
+
     const char *unusable[] = {"missing", "invalid", "symlink", "no-symbol", "wrong-version", "wrong-size", "incomplete"};
     for (size_t index = 0; index < sizeof(unusable) / sizeof(*unusable); ++index) {
         select_fixture(argv[1], unusable[index]);
         assert(!garnet_fx_provider_load(&host, &loaded));
         assert(!loaded.handle && !loaded.ops.create_temporal_upscaler);
     }
+
+    /* Fail-closed host checks: NULL get_instance_proc_addr, truncated struct_size, bad abi_version, missing required feature bits. */
     select_fixture(argv[1], "valid");
+    host.get_instance_proc_addr = NULL;
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    host.get_instance_proc_addr = get_instance_proc;
+
+    host.struct_size = GARNET_FX_VK_HOST_V1_SIZE;
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    host.struct_size = (uint32_t)sizeof(host);
+
+    host.abi_version = 3u;
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    host.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2;
+
+    host.host_features &= ~GARNET_FX_HOST_FEAT_VULKAN_MEMORY_MODEL_DEVICE_SCOPE;
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    host.host_features |= GARNET_FX_HOST_FEAT_VULKAN_MEMORY_MODEL_DEVICE_SCOPE;
+
+    host.host_features &= ~GARNET_FX_HOST_FEAT_VARIABLE_POINTERS;
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    host.host_features |= GARNET_FX_HOST_FEAT_VARIABLE_POINTERS;
+
     host.matrix_count = 0;
     assert(!garnet_fx_provider_load(&host, &loaded));
     host.matrix_count = 1;
+
+    /* ABI v2 handshake pass + paired scaler + configure + monotonic frame_id + camera matrices + exact-once release. */
     assert(garnet_fx_provider_load(&host, &loaded));
-    assert(!loaded.ops.create_denoised_upscaler && !loaded.ops.create_frame_interpolator);
+    assert(loaded.ops.abi_version == GARNET_FX_PROVIDER_ABI_VERSION_2);
+    assert(loaded.ops.struct_size == sizeof(garnet_fx_provider_t));
+    assert(loaded.ops.provider_name && strcmp(loaded.ops.provider_name, "cleanroom-fixture-v2") == 0);
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_PAIRED_SCALER) != 0);
+    assert(!loaded.ops.create_denoised_upscaler);
     assert(!garnet_fx_provider_load(&host, &loaded));
-    const garnet_fx_effect_desc_t desc = {.output_extent = {1440, 810}};
-    const garnet_fx_frame_t frame = {.output.image = (VkImage)(uintptr_t)1};
-    garnet_fx_submission_t submission = {0};
-    void *effect = loaded.ops.create_temporal_upscaler(&host, &desc);
-    assert(effect);
-    assert(loaded.ops.encode_temporal_upscaler(effect, (VkCommandBuffer)(uintptr_t)1, &frame, &submission) == VK_SUCCESS);
-    if (submission.release) submission.release(submission.context);
-    loaded.ops.destroy(effect);
+
+    const garnet_fx_effect_desc_t up_desc = {
+        .input_extent = {960, 540},
+        .output_extent = {1440, 810},
+        .struct_size = (uint32_t)sizeof(garnet_fx_effect_desc_t),
+        .effect_flags = GARNET_FX_EFFECT_DYNAMIC_RESOLUTION | GARNET_FX_EFFECT_METAL4_TIMELINE,
+        .color_transfer = GARNET_FX_TRANSFER_LINEAR_HDR,
+        .quality_hint = GARNET_FX_QUALITY_QUALITY,
+        .min_input_scale = 0.5f,
+        .max_input_scale = 1.0f,
+    };
+    void *upscaler = loaded.ops.create_temporal_upscaler(&host, &up_desc);
+    assert(upscaler);
+    assert(loaded.ops.configure && loaded.ops.configure(upscaler, 1u, 42u, NULL) == VK_SUCCESS);
+
+    const garnet_fx_effect_desc_t fg_desc = {
+        .input_extent = {960, 540},
+        .output_extent = {1440, 810},
+        .struct_size = (uint32_t)sizeof(garnet_fx_effect_desc_t),
+        .effect_flags = GARNET_FX_EFFECT_PAIRED_SCALER | GARNET_FX_EFFECT_METAL4_TIMELINE,
+        .paired_upscaler_effect = upscaler,
+    };
+    void *interp = loaded.ops.create_frame_interpolator(&host, &fg_desc);
+    assert(interp);
+
+    for (uint64_t fid = 0; fid < 3u; ++fid) {
+        garnet_fx_frame_t frame = {
+            .output.image = (VkImage)(uintptr_t)1,
+            .output.extent = {1440, 810},
+            .delta_time_seconds = 1.0f / 60.0f,
+            .reset = (fid == 0u) ? VK_TRUE : VK_FALSE,
+            .struct_size = (uint32_t)sizeof(garnet_fx_frame_t),
+            .frame_id = fid,
+            .near_plane = 0.1f,
+            .far_plane = 1000.0f,
+            .vertical_fov_radians = 1.0472f,
+            .aspect_ratio = 16.0f / 9.0f,
+            .view_space_to_meters = 1.0f,
+            .interpolation_rect = {{0, 0}, {1440, 810}},
+        };
+        frame.view_to_clip[0] = frame.view_to_clip[5] = frame.view_to_clip[10] = frame.view_to_clip[15] = 1.0f;
+        frame.world_to_view[0] = frame.world_to_view[5] = frame.world_to_view[10] = frame.world_to_view[15] = 1.0f;
+        garnet_fx_submission_t sub_up = {0}, sub_fg = {0};
+        assert(loaded.ops.encode_temporal_upscaler(upscaler, (VkCommandBuffer)(uintptr_t)1, &frame, &sub_up) == VK_SUCCESS);
+        assert(sub_up.release != NULL);
+        sub_up.release(sub_up.context);
+        assert(loaded.ops.encode_frame_interpolator(interp, (VkCommandBuffer)(uintptr_t)1, &frame, &sub_fg) == VK_SUCCESS);
+        assert(sub_fg.release != NULL);
+        sub_fg.release(sub_fg.context);
+    }
+    loaded.ops.destroy(interp);
+    loaded.ops.destroy(upscaler);
     garnet_fx_provider_unload(&loaded);
     assert(!loaded.handle && !loaded.ops.create_temporal_upscaler);
-    puts("provider load, ABI rejection, Vulkan capability handoff and unload passed");
+
+    /* Backwards-compatible ABI v2 -> v1 fallback negotiation against legacy v1 fixture. */
+    select_fixture(argv[1], "legacy-v1");
+    assert(garnet_fx_provider_load(&host, &loaded));
+    assert(loaded.ops.abi_version == GARNET_FX_PROVIDER_ABI_VERSION_1);
+    assert(loaded.ops.struct_size == GARNET_FX_PROVIDER_V1_SIZE);
+    assert(loaded.ops.provider_capabilities == 0u && loaded.ops.provider_name == NULL && loaded.ops.configure == NULL);
+    garnet_fx_vk_host_t host_v1 = host;
+    host_v1.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_1;
+    host_v1.struct_size = GARNET_FX_VK_HOST_V1_SIZE;
+    void *legacy_fx = loaded.ops.create_temporal_upscaler(&host_v1, &up_desc);
+    assert(legacy_fx);
+    const garnet_fx_frame_t legacy_frame = {.output.image = (VkImage)(uintptr_t)1};
+    garnet_fx_submission_t legacy_sub = {0};
+    assert(loaded.ops.encode_temporal_upscaler(legacy_fx, (VkCommandBuffer)(uintptr_t)1, &legacy_frame, &legacy_sub) == VK_SUCCESS);
+    if (legacy_sub.release) legacy_sub.release(legacy_sub.context);
+    loaded.ops.destroy(legacy_fx);
+    garnet_fx_provider_unload(&loaded);
+    assert(!loaded.handle);
+
+    puts("provider ABI v2, v2->v1 fallback, capability validation, paired scaler, lifecycle and unload passed");
+    return 0;
 }

@@ -1929,8 +1929,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDeviceVulkan13Features enabled13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation,
             .shaderZeroInitializeWorkgroupMemory = supported13.shaderZeroInitializeWorkgroupMemory,
+            .shaderIntegerDotProduct = supported13.shaderIntegerDotProduct,
             .maintenance4 = supported13.maintenance4,
-            .synchronization2 = (eligible14 & RDNA4G_VK14_METAL4) && graphicsCompute &&
+            .synchronization2 = (eligible14 & (RDNA4G_VK14_METAL4 | RDNA4G_VK14_FSR3)) && graphicsCompute &&
                 supported12.timelineSemaphore && supported12.bufferDeviceAddress && supported13.synchronization2 };
         VkPhysicalDeviceVulkan12Features enabled12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &enabled13,
             .samplerMirrorClampToEdge = supported12.samplerMirrorClampToEdge,
@@ -2469,6 +2470,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         const uint32_t baseExtensionCount = devExtCount;
         void *baseFeatureChain = enabled13.pNext;
         const VkBool32 baseMemoryModel = enabled12.vulkanMemoryModel;
+        const VkBool32 baseMemoryModelDeviceScope = enabled12.vulkanMemoryModelDeviceScope;
         BOOL enablePipeRobust = NO;
 #ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
         VkPhysicalDevicePipelineRobustnessFeaturesEXT enabledPipeRobust = {
@@ -2517,6 +2519,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         }
         if (matrixCaps.count) {
             enabled12.vulkanMemoryModel = VK_TRUE;
+            enabled12.vulkanMemoryModelDeviceScope = supported12.vulkanMemoryModelDeviceScope;
             matrixFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
             matrixFeat.pNext = enabled13.pNext;
             enabled13.pNext = &matrixFeat;
@@ -2552,7 +2555,6 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 ? VK_TRUE : VK_FALSE;
         }
         if (fsr3Compute) {
-            derivativesFeat.computeDerivativeGroupQuads = VK_FALSE;
             derivativesFeat.pNext = enabled13.pNext;
             enabled13.pNext = &derivativesFeat;
             devExts[devExtCount++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
@@ -2579,6 +2581,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             dci.enabledExtensionCount = baseExtensionCount;
             enabled13.pNext = baseFeatureChain;
             enabled12.vulkanMemoryModel = baseMemoryModel;
+            enabled12.vulkanMemoryModelDeviceScope = baseMemoryModelDeviceScope;
             enabled13.subgroupSizeControl = VK_FALSE;
             enabled13.computeFullSubgroups = VK_FALSE;
             enabled13.synchronization2 = VK_FALSE;
@@ -2744,6 +2747,13 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         RDNA4R.shaderInt8 = enabled12.shaderInt8 != VK_FALSE;
         RDNA4R.subgroupSizeControl = enabled13.subgroupSizeControl != VK_FALSE;
         RDNA4R.computeFullSubgroups = enabled13.computeFullSubgroups != VK_FALSE;
+        RDNA4R.vulkanMemoryModel = enabled12.vulkanMemoryModel != VK_FALSE;
+        RDNA4R.vulkanMemoryModelDeviceScope = enabled12.vulkanMemoryModelDeviceScope != VK_FALSE;
+        RDNA4R.variablePointers = (enabled11.variablePointersStorageBuffer && enabled11.variablePointers) ? YES : NO;
+        RDNA4R.shaderIntegerDotProduct = enabled13.shaderIntegerDotProduct != VK_FALSE;
+        RDNA4R.synchronization2 = (enabled13.synchronization2 && RDNA4R.cmdPipelineBarrier2 != NULL) ? YES : NO;
+        RDNA4R.computeDerivativesLinear = (fsr3Compute && derivativesFeat.computeDerivativeGroupLinear) ? YES : NO;
+        RDNA4R.computeDerivativesQuads = (fsr3Compute && derivativesFeat.computeDerivativeGroupQuads) ? YES : NO;
         RDNA4R.multiLevelRayTracing = enabledMlas.multiLevelAccelerationStructure != VK_FALSE;
         RDNA4R.storageImageReadWithoutFormat = ef.shaderStorageImageReadWithoutFormat != VK_FALSE;
         RDNA4R.storageImageWriteWithoutFormat = ef.shaderStorageImageWriteWithoutFormat != VK_FALSE;

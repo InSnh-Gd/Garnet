@@ -37,6 +37,7 @@
     _Atomic uintptr_t _fastPipe;   // lock-free single-variant fast-path (published once, immutable until dealloc)
     rdna4pc_t _pc; MTLPixelFormat _dpf, _spf; VkFormat _dsVk; unsigned _dsAsp;   // bundle 10: fixed config (samples, dynamic states, depth bias), the depth / stencil attachment formats, the attachment's VkFormat (UNDEFINED = none) and aspects
     MTLRenderPipelineDescriptor *_hsDesc; _Atomic(uintptr_t) _realp;   // hot-swap: creation descriptor (fallback only); the published real object (+1, written once)
+    MTLRenderPipelineDescriptor *_specDesc;
     MTLRenderPipelineReflection *_reflection;
     RDNA4ArgumentTables _argumentTables;
     rdna4_argument_scan_reflection_plan _scanV, _scanF;
@@ -100,6 +101,8 @@
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsReflV;
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsReflF;
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage;
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)binaryFunction stage:(MTLRenderStages)stage;
+- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor;
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor stage:(MTLRenderStages)stage;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor stage:(MTLRenderStages)stage;
 - (BOOL)rdna4IsV4;
@@ -193,6 +196,7 @@
 - (const rdna4rtr_as_reflection_t *)rdna4RtAsRefl;
 - (const rdna4rtr_ift_reflection_t *)rdna4RtIftRefl;
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function;
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)binaryFunction;
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor;
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor;
 - (BOOL)rdna4IsV4;

@@ -58,14 +58,22 @@ GARNET_INTERNAL BOOL rdna4_mtl4_as_buffer(id device, MTL4BufferRange range, id<M
         (destination).field = buffer; \
     } while (0)
 
+static char rdna4_mtl4_motion_table_key;
+
 API_AVAILABLE(macos(26.0))
 static NSArray<MTLMotionKeyframeData *> *rdna4_mtl4_motion_keys(id device, MTL4BufferRange table,
-    NSUInteger count, BOOL requireBuffers) {
+    NSUInteger count, BOOL requireBuffers, id targetDesc) {
     if (count < 2 || count > UINT32_MAX || count > RDNA4R.lim.maxStorageBufferRange / sizeof(MTL4BufferRange)) return nil;
     id<MTLBuffer> buffer;
     if (!rdna4_mtl4_as_buffer(device, table, &buffer)) return nil;
+    if (requireBuffers && (!buffer || buffer.length < count * sizeof(MTL4BufferRange))) return nil;
     const uint8_t *bytes = requireBuffers ? buffer.contents : NULL;
-    if (requireBuffers && (!bytes || buffer.length < count * sizeof(MTL4BufferRange))) return nil;
+    if (requireBuffers && !bytes) {
+        /* GPU-driven MTLStorageModePrivate MTL4BufferRange table: keep BDA table for 16B-stride GPU indexing. */
+        RDNA4Buffer *gpuTable = [buffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)buffer : nil;
+        if (!targetDesc || !gpuTable || ![gpuTable gpuAddress] || ([gpuTable gpuAddress] % 8u) != 0u) return nil;
+        objc_setAssociatedObject(targetDesc, &rdna4_mtl4_motion_table_key, gpuTable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     NSMutableArray<MTLMotionKeyframeData *> *frames = [NSMutableArray arrayWithCapacity:count];
     for (NSUInteger index = 0; index < count; ++index) {
         MTLMotionKeyframeData *frame = [MTLMotionKeyframeData new];
@@ -193,7 +201,7 @@ static MTLAccelerationStructureDescriptor *rdna4_mtl4_as_descriptor(id device, M
         } else if ([geometry isKindOfClass:MTL4AccelerationStructureMotionTriangleGeometryDescriptor.class]) {
             MTL4AccelerationStructureMotionTriangleGeometryDescriptor *source = (MTL4AccelerationStructureMotionTriangleGeometryDescriptor *)geometry;
             MTLAccelerationStructureMotionTriangleGeometryDescriptor *target = [MTLAccelerationStructureMotionTriangleGeometryDescriptor new];
-            target.vertexBuffers = rdna4_mtl4_motion_keys(device, source.vertexBuffers, primitive.motionKeyframeCount, requireBuffers);
+            target.vertexBuffers = rdna4_mtl4_motion_keys(device, source.vertexBuffers, primitive.motionKeyframeCount, requireBuffers, target);
             if (!target.vertexBuffers.count) return nil;
             RDNA4_MTL4_AS_RANGE(source, target, indexBuffer);
             RDNA4_MTL4_AS_RANGE(source, target, transformationMatrixBuffer);
@@ -206,7 +214,7 @@ static MTLAccelerationStructureDescriptor *rdna4_mtl4_as_descriptor(id device, M
         } else if ([geometry isKindOfClass:MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor.class]) {
             MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *source = (MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *)geometry;
             MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor *target = [MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor new];
-            target.boundingBoxBuffers = rdna4_mtl4_motion_keys(device, source.boundingBoxBuffers, primitive.motionKeyframeCount, requireBuffers);
+            target.boundingBoxBuffers = rdna4_mtl4_motion_keys(device, source.boundingBoxBuffers, primitive.motionKeyframeCount, requireBuffers, target);
             if (!target.boundingBoxBuffers.count) return nil;
             target.boundingBoxStride = source.boundingBoxStride;
             target.boundingBoxCount = source.boundingBoxCount;
@@ -229,6 +237,45 @@ static MTLAccelerationStructureDescriptor *rdna4_mtl4_as_descriptor(id device, M
             target.curveBasis = source.curveBasis;
             target.curveEndCaps = source.curveEndCaps;
             converted = target;
+        } else if (objc_getClass("MTL4AccelerationStructureMotionCurveGeometryDescriptor") &&
+                   [geometry isKindOfClass:objc_getClass("MTL4AccelerationStructureMotionCurveGeometryDescriptor")]) {
+            Class targetCls = objc_getClass("MTLAccelerationStructureMotionCurveGeometryDescriptor");
+            if (!targetCls) return nil;
+            id target = [targetCls new];
+            MTL4BufferRange cpRange = ((MTL4BufferRange (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("controlPointBuffers"));
+            MTL4BufferRange radRange = ((MTL4BufferRange (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("radiusBuffers"));
+            MTL4BufferRange idxRange = ((MTL4BufferRange (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("indexBuffer"));
+            NSArray<MTLMotionKeyframeData *> *cpFrames = rdna4_mtl4_motion_keys(device, cpRange, primitive.motionKeyframeCount, requireBuffers, nil);
+            NSArray<MTLMotionKeyframeData *> *radFrames = rdna4_mtl4_motion_keys(device, radRange, primitive.motionKeyframeCount, requireBuffers, nil);
+            if (!cpFrames.count || !radFrames.count) return nil;
+            id<MTLBuffer> idxBuf = nil;
+            if (!rdna4_mtl4_as_buffer(device, idxRange, &idxBuf)) return nil;
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setControlPointBuffers:"), cpFrames);
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setRadiusBuffers:"), radFrames);
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setIndexBuffer:"), idxBuf);
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setControlPointCount:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("controlPointCount")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setControlPointStride:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("controlPointStride")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setControlPointFormat:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("controlPointFormat")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setRadiusFormat:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("radiusFormat")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setRadiusStride:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("radiusStride")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setIndexType:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("indexType")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setSegmentCount:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("segmentCount")));
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(target, sel_registerName("setSegmentControlPointCount:"),
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("segmentControlPointCount")));
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(target, sel_registerName("setCurveType:"),
+                ((NSInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("curveType")));
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(target, sel_registerName("setCurveBasis:"),
+                ((NSInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("curveBasis")));
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(target, sel_registerName("setCurveEndCaps:"),
+                ((NSInteger (*)(id, SEL))objc_msgSend)(geometry, sel_registerName("curveEndCaps")));
+            converted = (MTLAccelerationStructureGeometryDescriptor *)target;
         } else {
             return nil;
         }
@@ -897,6 +944,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
         uint64_t nextTransform = 0u;
         Class motionTriCls = objc_getClass("MTLAccelerationStructureMotionTriangleGeometryDescriptor");
         Class motionBoxCls = objc_getClass("MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor");
+        Class motionCurveCls = objc_getClass("MTLAccelerationStructureMotionCurveGeometryDescriptor");
         Class curveCls = objc_getClass("MTLAccelerationStructureCurveGeometryDescriptor");
         int hasTriangles = 0;
         rdna4rt_geom_ift_acc_t geomIftAcc = { 0u, 0u, 0 };
@@ -990,6 +1038,22 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     }
                 }
 
+                RDNA4Buffer *gpuKfTable = nil;
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+                gpuKfTable = objc_getAssociatedObject(gd, &rdna4_mtl4_motion_table_key);
+                if (gpuKfTable) {
+                    RDNA4Buffer *checkedTable = nil;
+                    if (!rdna4_rt_check_buffer(gpuKfTable, dev, NO, &checkedTable, &bwhy) || !checkedTable ||
+                        ![checkedTable gpuAddress] || ([checkedTable gpuAddress] % 8u) != 0u ||
+                        [checkedTable length] < (uint64_t)kfCount * 16u) {
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, bwhy ?: @"invalid GPU motion triangle keyframe table buffer");
+                        return NO;
+                    }
+                    gpuKfTable = checkedTable;
+                    if (requireBuffers) [retainedObjects addObject:gpuKfTable];
+                }
+#endif
                 int *hasVbs = kfCount ? (int *)calloc(kfCount, sizeof(*hasVbs)) : NULL;
                 uint64_t *vbAddrs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*vbAddrs)) : NULL;
                 uint64_t *vbLens = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*vbLens)) : NULL;
@@ -1001,25 +1065,27 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     if (err) *err = rdna4_err(145, @"out of host memory validating motion triangle keyframes");
                     return NO;
                 }
-                for (uint32_t k = 0u; k < kfCount; k++) {
-                    id kfItem = kfArray[k];
-                    id rawKfBuf = [kfItem respondsToSelector:sel_registerName("buffer")]
-                        ? ((id (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("buffer")) : nil;
-                    NSUInteger kfOff = [kfItem respondsToSelector:sel_registerName("offset")]
-                        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("offset")) : 0u;
-                    RDNA4Buffer *kfBuf = nil;
-                    if (!rdna4_rt_check_buffer(rawKfBuf, dev, NO, &kfBuf, &bwhy)) {
-                        free(hasVbs); free(vbAddrs); free(vbLens); free(vbOffs); free(kfEffAddrs);
-                        free(geomSigs); rdna4_rt_plan_free(plan);
-                        if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion triangle keyframe vertex buffer");
-                        return NO;
+                if (!gpuKfTable) {
+                    for (uint32_t k = 0u; k < kfCount; k++) {
+                        id kfItem = kfArray[k];
+                        id rawKfBuf = [kfItem respondsToSelector:sel_registerName("buffer")]
+                            ? ((id (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("buffer")) : nil;
+                        NSUInteger kfOff = [kfItem respondsToSelector:sel_registerName("offset")]
+                            ? ((NSUInteger (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("offset")) : 0u;
+                        RDNA4Buffer *kfBuf = nil;
+                        if (!rdna4_rt_check_buffer(rawKfBuf, dev, NO, &kfBuf, &bwhy)) {
+                            free(hasVbs); free(vbAddrs); free(vbLens); free(vbOffs); free(kfEffAddrs);
+                            free(geomSigs); rdna4_rt_plan_free(plan);
+                            if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion triangle keyframe vertex buffer");
+                            return NO;
+                        }
+                        hasVbs[k] = kfBuf != nil ? 1 : 0;
+                        vbAddrs[k] = kfBuf ? [kfBuf gpuAddress] : 0u;
+                        vbLens[k] = kfBuf ? (uint64_t)[kfBuf length] : 0u;
+                        vbOffs[k] = (uint64_t)kfOff;
+                        kfEffAddrs[k] = vbAddrs[k] + vbOffs[k];
+                        if (requireBuffers && kfBuf) [retainedObjects addObject:kfBuf];
                     }
-                    hasVbs[k] = kfBuf != nil ? 1 : 0;
-                    vbAddrs[k] = kfBuf ? [kfBuf gpuAddress] : 0u;
-                    vbLens[k] = kfBuf ? (uint64_t)[kfBuf length] : 0u;
-                    vbOffs[k] = (uint64_t)kfOff;
-                    kfEffAddrs[k] = vbAddrs[k] + vbOffs[k];
-                    if (requireBuffers && kfBuf) [retainedObjects addObject:kfBuf];
                 }
 
                 rdna4rt_motion_tri_geom_desc_t mtd = {
@@ -1045,7 +1111,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     .allow_duplicate_any_hit = gd.allowDuplicateIntersectionFunctionInvocation ? 1 : 0
                 };
                 rdna4rt_motion_tri_plan_t mtplan;
-                rdna4rt_err_t mte = rdna4rt_validate_motion_tri_geom(&mtd, requireBuffers ? 1 : 0, allowMotion, &m3, &mtplan);
+                rdna4rt_err_t mte = rdna4rt_validate_motion_tri_geom(&mtd, (requireBuffers && !gpuKfTable) ? 1 : 0, allowMotion, &m3, &mtplan);
                 free(hasVbs); free(vbAddrs); free(vbLens); free(vbOffs);
                 if (mte != RDNA4RT_OK) {
                     free(kfEffAddrs);
@@ -1086,10 +1152,12 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                 if (requireBuffers && mtplan.primitive_count > 0u) {
                     RDNA4RTStagingBuffer *aabbStg = [[RDNA4RTStagingBuffer alloc]
                         initWithSize:(uint64_t)mtplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN error:err];
-                    VkDeviceAddress keyTable = rdna4_rt_store_motion_keys(aabbStg,
-                        (uint64_t)mtplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN,
-                        kfEffAddrs, kfCount, retainedObjects, err);
-                    if (!keyTable) {
+                    VkDeviceAddress keyTable = gpuKfTable
+                        ? (VkDeviceAddress)[gpuKfTable gpuAddress]
+                        : rdna4_rt_store_motion_keys(aabbStg,
+                            (uint64_t)mtplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN,
+                            kfEffAddrs, kfCount, retainedObjects, err);
+                    if (!aabbStg || !keyTable) {
                         free(kfEffAddrs);
                         free(geomSigs); rdna4_rt_plan_free(plan);
                         return NO;
@@ -1106,9 +1174,10 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                         .prim_count = mtplan.primitive_count,
                         .keyframe_count = mtplan.keyframe_count,
                         .src_stride = (uint32_t)mtplan.vertex_stride,
-                        .packed_flags = rdna4rt_motion_blas_pack_flags(
+                        .packed_flags = rdna4rt_motion_blas_pack_flags_ex(
                             (uint32_t)pureVfmt, (uint32_t)mtplan.effective_index_type, 0u,
-                            (tbuf && mtd.transform_layout == RDNA4RT_MATRIX_ROW_MAJOR) ? 1u : 0u)
+                            (tbuf && mtd.transform_layout == RDNA4RT_MATRIX_ROW_MAJOR) ? 1u : 0u,
+                            gpuKfTable ? 1u : 0u)
                     };
                     if (!rdna4_rt_plan_append_motion_blas(plan, &mpc, (uint32_t)i)) {
                         free(kfEffAddrs);
@@ -1166,6 +1235,23 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                 NSUInteger boxStride = [gd respondsToSelector:sel_registerName("boundingBoxStride")]
                     ? ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("boundingBoxStride")) : 0u;
 
+                NSString *bwhy = nil;
+                RDNA4Buffer *gpuKfTable = nil;
+#if __has_include(<Metal/MTL4AccelerationStructure.h>)
+                gpuKfTable = objc_getAssociatedObject(gd, &rdna4_mtl4_motion_table_key);
+                if (gpuKfTable) {
+                    RDNA4Buffer *checkedTable = nil;
+                    if (!rdna4_rt_check_buffer(gpuKfTable, dev, NO, &checkedTable, &bwhy) || !checkedTable ||
+                        ![checkedTable gpuAddress] || ([checkedTable gpuAddress] % 8u) != 0u ||
+                        [checkedTable length] < (uint64_t)kfCount * 16u) {
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, bwhy ?: @"invalid GPU motion bounding-box keyframe table buffer");
+                        return NO;
+                    }
+                    gpuKfTable = checkedTable;
+                    if (requireBuffers) [retainedObjects addObject:gpuKfTable];
+                }
+#endif
                 int *hasBbs = kfCount ? (int *)calloc(kfCount, sizeof(*hasBbs)) : NULL;
                 uint64_t *bbAddrs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*bbAddrs)) : NULL;
                 uint64_t *bbLens = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*bbLens)) : NULL;
@@ -1177,26 +1263,27 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     if (err) *err = rdna4_err(145, @"out of host memory validating motion bounding-box keyframes");
                     return NO;
                 }
-                NSString *bwhy = nil;
-                for (uint32_t k = 0u; k < kfCount; k++) {
-                    id kfItem = kfArray[k];
-                    id rawKfBuf = [kfItem respondsToSelector:sel_registerName("buffer")]
-                        ? ((id (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("buffer")) : nil;
-                    NSUInteger kfOff = [kfItem respondsToSelector:sel_registerName("offset")]
-                        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("offset")) : 0u;
-                    RDNA4Buffer *kfBuf = nil;
-                    if (!rdna4_rt_check_buffer(rawKfBuf, dev, NO, &kfBuf, &bwhy)) {
-                        free(hasBbs); free(bbAddrs); free(bbLens); free(bbOffs); free(kfEffAddrs);
-                        free(geomSigs); rdna4_rt_plan_free(plan);
-                        if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion bounding-box keyframe buffer");
-                        return NO;
+                if (!gpuKfTable) {
+                    for (uint32_t k = 0u; k < kfCount; k++) {
+                        id kfItem = kfArray[k];
+                        id rawKfBuf = [kfItem respondsToSelector:sel_registerName("buffer")]
+                            ? ((id (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("buffer")) : nil;
+                        NSUInteger kfOff = [kfItem respondsToSelector:sel_registerName("offset")]
+                            ? ((NSUInteger (*)(id, SEL))objc_msgSend)(kfItem, sel_registerName("offset")) : 0u;
+                        RDNA4Buffer *kfBuf = nil;
+                        if (!rdna4_rt_check_buffer(rawKfBuf, dev, NO, &kfBuf, &bwhy)) {
+                            free(hasBbs); free(bbAddrs); free(bbLens); free(bbOffs); free(kfEffAddrs);
+                            free(geomSigs); rdna4_rt_plan_free(plan);
+                            if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion bounding-box keyframe buffer");
+                            return NO;
+                        }
+                        hasBbs[k] = kfBuf != nil ? 1 : 0;
+                        bbAddrs[k] = kfBuf ? [kfBuf gpuAddress] : 0u;
+                        bbLens[k] = kfBuf ? (uint64_t)[kfBuf length] : 0u;
+                        bbOffs[k] = (uint64_t)kfOff;
+                        kfEffAddrs[k] = bbAddrs[k] + bbOffs[k];
+                        if (requireBuffers && kfBuf) [retainedObjects addObject:kfBuf];
                     }
-                    hasBbs[k] = kfBuf != nil ? 1 : 0;
-                    bbAddrs[k] = kfBuf ? [kfBuf gpuAddress] : 0u;
-                    bbLens[k] = kfBuf ? (uint64_t)[kfBuf length] : 0u;
-                    bbOffs[k] = (uint64_t)kfOff;
-                    kfEffAddrs[k] = bbAddrs[k] + bbOffs[k];
-                    if (requireBuffers && kfBuf) [retainedObjects addObject:kfBuf];
                 }
 
                 rdna4rt_motion_aabb_geom_desc_t mad = {
@@ -1211,7 +1298,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     .allow_duplicate_any_hit = gd.allowDuplicateIntersectionFunctionInvocation ? 1 : 0
                 };
                 rdna4rt_motion_aabb_plan_t maplan;
-                rdna4rt_err_t mae = rdna4rt_validate_motion_aabb_geom(&mad, requireBuffers ? 1 : 0, allowMotion, &m3, &maplan);
+                rdna4rt_err_t mae = rdna4rt_validate_motion_aabb_geom(&mad, (requireBuffers && !gpuKfTable) ? 1 : 0, allowMotion, &m3, &maplan);
                 free(hasBbs); free(bbAddrs); free(bbLens); free(bbOffs);
                 if (mae != RDNA4RT_OK) {
                     free(kfEffAddrs);
@@ -1248,10 +1335,12 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                 if (requireBuffers && maplan.primitive_count > 0u) {
                     RDNA4RTStagingBuffer *aabbStg = [[RDNA4RTStagingBuffer alloc]
                         initWithSize:(uint64_t)maplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN error:err];
-                    VkDeviceAddress keyTable = rdna4_rt_store_motion_keys(aabbStg,
-                        (uint64_t)maplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN,
-                        kfEffAddrs, kfCount, retainedObjects, err);
-                    if (!keyTable) {
+                    VkDeviceAddress keyTable = gpuKfTable
+                        ? (VkDeviceAddress)[gpuKfTable gpuAddress]
+                        : rdna4_rt_store_motion_keys(aabbStg,
+                            (uint64_t)maplan.primitive_count * RDNA4RT_AABB_STRIDE_MIN,
+                            kfEffAddrs, kfCount, retainedObjects, err);
+                    if (!aabbStg || !keyTable) {
                         free(kfEffAddrs);
                         free(geomSigs); rdna4_rt_plan_free(plan);
                         return NO;
@@ -1268,7 +1357,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                         .prim_count = maplan.primitive_count,
                         .keyframe_count = maplan.keyframe_count,
                         .src_stride = (uint32_t)maplan.stride,
-                        .packed_flags = rdna4rt_motion_blas_pack_flags(0u, 0u, 1u, 0u)
+                        .packed_flags = rdna4rt_motion_blas_pack_flags_ex(0u, 0u, 1u, 0u, gpuKfTable ? 1u : 0u)
                     };
                     if (!rdna4_rt_plan_append_motion_blas(plan, &mpc, (uint32_t)i)) {
                         free(kfEffAddrs);
@@ -1780,6 +1869,287 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                         return NO;
                     }
                 }
+            } else if (motionCurveCls && [gd isKindOfClass:motionCurveCls]) {
+                if (!allowCurves || !allowMotion) {
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, @"motion curve geometry requires curve and motion blur support");
+                    return NO;
+                }
+                NSArray *cpArray = [gd respondsToSelector:sel_registerName("controlPointBuffers")]
+                    ? ((id (*)(id, SEL))objc_msgSend)(gd, sel_registerName("controlPointBuffers")) : nil;
+                NSArray *radArray = [gd respondsToSelector:sel_registerName("radiusBuffers")]
+                    ? ((id (*)(id, SEL))objc_msgSend)(gd, sel_registerName("radiusBuffers")) : nil;
+                uint32_t kfCount = (uint32_t)MIN(cpArray.count, (NSUInteger)UINT32_MAX);
+                rdna4rt_motion_params_t mp = {
+                    .is_motion = 1,
+                    .keyframe_count = motionKeyframes > 1 ? (uint32_t)MIN(motionKeyframes, (NSUInteger)UINT32_MAX) : kfCount,
+                    .keyframe_buffer_count = kfCount,
+                    .start_border_mode = startBorder,
+                    .end_border_mode = endBorder,
+                    .start_time = startTime,
+                    .end_time = endTime
+                };
+                rdna4rt_err_t me = rdna4rt_validate_motion_params(&mp, allowMotion);
+                if (me != RDNA4RT_OK || radArray.count != cpArray.count ||
+                    (motionKeyframes > 1 && cpArray.count != motionKeyframes)) {
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(me != RDNA4RT_OK ? me : RDNA4RT_ERR_INVALID_ARG)]);
+                    return NO;
+                }
+                NSUInteger cpCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("controlPointCount"));
+                NSUInteger cpStride = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("controlPointStride"));
+                NSUInteger cpMtlFmt = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("controlPointFormat"));
+                NSUInteger radStride = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("radiusStride"));
+                NSUInteger radMtlFmt = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("radiusFormat"));
+                id rawIdxBuf = ((id (*)(id, SEL))objc_msgSend)(gd, sel_registerName("indexBuffer"));
+                NSUInteger idxOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("indexBufferOffset"));
+                NSUInteger idxMtlType = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("indexType"));
+                NSUInteger segCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("segmentCount"));
+                NSUInteger segCpCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("segmentControlPointCount"));
+                NSInteger curveType = ((NSInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("curveType"));
+                NSInteger curveBasis = ((NSInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("curveBasis"));
+                NSInteger curveCaps = ((NSInteger (*)(id, SEL))objc_msgSend)(gd, sel_registerName("curveEndCaps"));
+
+                RDNA4Buffer *idxBuf = nil;
+                NSString *bwhy = nil;
+                if (!rdna4_rt_check_buffer(rawIdxBuf, dev, NO, &idxBuf, &bwhy)) {
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion curve index buffer");
+                    return NO;
+                }
+                rdna4rt_curve_cp_fmt_t cpFmt = RDNA4RT_CURVE_CP_FLOAT3;
+                rdna4rt_curve_rad_fmt_t radFmt = RDNA4RT_CURVE_RAD_FLOAT;
+                if (!rdna4_rt_curve_cp_fmt_from_mtl(cpMtlFmt, &cpFmt) ||
+                    !rdna4_rt_curve_rad_fmt_from_mtl(radMtlFmt, &radFmt)) {
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, @"unsupported motion curve format");
+                    return NO;
+                }
+                rdna4rt_index_type_t cIdxType = RDNA4RT_INDEX_NONE;
+                if (idxBuf) {
+                    if (idxMtlType == MTLIndexTypeUInt16) cIdxType = RDNA4RT_INDEX_UINT16;
+                    else if (idxMtlType == MTLIndexTypeUInt32) cIdxType = RDNA4RT_INDEX_UINT32;
+                    else {
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, @"unsupported motion curve indexType");
+                        return NO;
+                    }
+                }
+                int *hasCps = kfCount ? (int *)calloc(kfCount, sizeof(*hasCps)) : NULL;
+                uint64_t *cpAddrs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*cpAddrs)) : NULL;
+                uint64_t *cpLens = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*cpLens)) : NULL;
+                uint64_t *cpOffs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*cpOffs)) : NULL;
+                int *hasRads = kfCount ? (int *)calloc(kfCount, sizeof(*hasRads)) : NULL;
+                uint64_t *radAddrs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*radAddrs)) : NULL;
+                uint64_t *radLens = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*radLens)) : NULL;
+                uint64_t *radOffs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*radOffs)) : NULL;
+                uint64_t *kfAabbAddrs = kfCount ? (uint64_t *)calloc(kfCount, sizeof(*kfAabbAddrs)) : NULL;
+                if (kfCount && (!hasCps || !cpAddrs || !cpLens || !cpOffs ||
+                                !hasRads || !radAddrs || !radLens || !radOffs || !kfAabbAddrs)) {
+                    free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                    free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, @"out of host memory validating motion curve keyframes");
+                    return NO;
+                }
+                for (uint32_t k = 0u; k < kfCount; k++) {
+                    id cpItem = cpArray[k], radItem = radArray[k];
+                    id rawCp = [cpItem respondsToSelector:sel_registerName("buffer")]
+                        ? ((id (*)(id, SEL))objc_msgSend)(cpItem, sel_registerName("buffer")) : nil;
+                    NSUInteger cOff = [cpItem respondsToSelector:sel_registerName("offset")]
+                        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(cpItem, sel_registerName("offset")) : 0u;
+                    id rawRad = [radItem respondsToSelector:sel_registerName("buffer")]
+                        ? ((id (*)(id, SEL))objc_msgSend)(radItem, sel_registerName("buffer")) : nil;
+                    NSUInteger rOff = [radItem respondsToSelector:sel_registerName("offset")]
+                        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(radItem, sel_registerName("offset")) : 0u;
+                    RDNA4Buffer *cBuf = nil, *rBuf = nil;
+                    if (!rdna4_rt_check_buffer(rawCp, dev, NO, &cBuf, &bwhy) ||
+                        !rdna4_rt_check_buffer(rawRad, dev, NO, &rBuf, &bwhy)) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, bwhy ?: @"invalid motion curve keyframe buffer");
+                        return NO;
+                    }
+                    hasCps[k] = cBuf != nil ? 1 : 0;
+                    cpAddrs[k] = cBuf ? [cBuf gpuAddress] : 0u;
+                    cpLens[k] = cBuf ? (uint64_t)[cBuf length] : 0u;
+                    cpOffs[k] = (uint64_t)cOff;
+                    hasRads[k] = rBuf != nil ? 1 : 0;
+                    radAddrs[k] = rBuf ? [rBuf gpuAddress] : 0u;
+                    radLens[k] = rBuf ? (uint64_t)[rBuf length] : 0u;
+                    radOffs[k] = (uint64_t)rOff;
+                    if (requireBuffers && cBuf) [retainedObjects addObject:cBuf];
+                    if (requireBuffers && rBuf) [retainedObjects addObject:rBuf];
+                }
+                rdna4rt_motion_curve_geom_t mcd = {
+                    .curve_type = (rdna4rt_curve_type_t)curveType,
+                    .curve_basis = (rdna4rt_curve_basis_t)curveBasis,
+                    .curve_end_caps = (rdna4rt_curve_endcaps_t)curveCaps,
+                    .keyframe_count = kfCount,
+                    .segment_control_point_count = (uint32_t)MIN(segCpCount, (NSUInteger)UINT32_MAX),
+                    .segment_count = (uint64_t)segCount,
+                    .control_point_count = (uint64_t)cpCount,
+                    .control_point_format = cpFmt,
+                    .has_cp_bufs = hasCps,
+                    .cp_buf_gpu_addrs = cpAddrs,
+                    .cp_buf_lens = cpLens,
+                    .cp_buf_offsets = cpOffs,
+                    .control_point_stride = (uint64_t)cpStride,
+                    .radius_format = radFmt,
+                    .has_rad_bufs = hasRads,
+                    .rad_buf_gpu_addrs = radAddrs,
+                    .rad_buf_lens = radLens,
+                    .rad_buf_offsets = radOffs,
+                    .radius_stride = (uint64_t)radStride,
+                    .has_index_buf = idxBuf != nil ? 1 : 0,
+                    .index_type = cIdxType,
+                    .index_buf_gpu_addr = idxBuf ? [idxBuf gpuAddress] : 0u,
+                    .index_buf_len = idxBuf ? (uint64_t)[idxBuf length] : 0u,
+                    .index_buf_offset = (uint64_t)idxOff,
+                    .opaque = gd.opaque ? 1 : 0,
+                    .allow_duplicate_any_hit = gd.allowDuplicateIntersectionFunctionInvocation ? 1 : 0
+                };
+                rdna4rt_motion_curve_plan_t mcplan;
+                rdna4rt_err_t mce = rdna4rt_validate_motion_curve_geom(&mcd, m3.rt_max_primitives, requireBuffers ? 1 : 0, allowMotion, &mcplan);
+                if (mce != RDNA4RT_OK) {
+                    free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                    free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"motion curve geometry[%lu]: %s", (unsigned long)i, rdna4rt_err_str(mce)]);
+                    return NO;
+                }
+                if (validatePrimData) {
+                    if (!rdna4_rt_extract_prim_data_geom(gd, dev, mcplan.segment_count, collectPrimBuffers,
+                                                         retainedObjects, &plan->primPlans[i],
+                                                         &plan->primSrcVkBufs[i], &plan->primSrcVkOffs[i], err)) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        return NO;
+                    }
+                }
+                if (requireBuffers && idxBuf) [retainedObjects addObject:idxBuf];
+
+                plan->hasMotionGeoms = YES;
+                plan->motionPlans[i] = (RDNA4RTMotionGeomPlanEntry){
+                    .isMotion = 1,
+                    .geomKind = RDNA4RT_MOTION_GEOM_CURVES,
+                    .keyframeCount = mcplan.keyframe_count,
+                    .primCount = mcplan.aabb_count,
+                    .startBorder = startBorder,
+                    .endBorder = endBorder,
+                    .startTime = startTime,
+                    .endTime = endTime,
+                    .primStride = RDNA4RT_MOTION_AABB_STRIDE,
+                    .flags = gd.opaque ? 1u : 0u,
+                    .payloadBytes = mcplan.payload_bytes
+                };
+
+                VkDeviceAddress aabbAddr = 0u;
+                if (requireBuffers && mcplan.aabb_count > 0u) {
+                    const uint64_t kfAabbBytes = (uint64_t)mcplan.aabb_count * RDNA4RT_AABB_STRIDE_MIN;
+                    uint64_t totalKfAabbBytes = 0u;
+                    if (!rdna4rt_mul_u64(kfAabbBytes, (uint64_t)kfCount, &totalKfAabbBytes)) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, @"motion curve AABB staging size overflow");
+                        return NO;
+                    }
+                    RDNA4RTStagingBuffer *aabbStg = [[RDNA4RTStagingBuffer alloc] initWithSize:kfAabbBytes error:err];
+                    RDNA4RTStagingBuffer *kfSlab = aabbStg ? [[RDNA4RTStagingBuffer alloc] initWithSize:totalKfAabbBytes error:err] : nil;
+                    if (!aabbStg || !kfSlab) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        return NO;
+                    }
+                    [retainedObjects addObject:aabbStg];
+                    [retainedObjects addObject:kfSlab];
+                    for (uint32_t k = 0u; k < kfCount; k++) {
+                        kfAabbAddrs[k] = (uint64_t)kfSlab->_addr + (uint64_t)k * kfAabbBytes;
+                        rdna4rt_curve_build_pc_t cpc = {
+                            .cp_addr = cpAddrs[k] + cpOffs[k],
+                            .rad_addr = radAddrs[k] + radOffs[k],
+                            .idx_addr = mcplan.index_addr,
+                            .aabb_dst_addr = kfAabbAddrs[k],
+                            .seg_dst_addr = 0u,
+                            .segment_count = mcplan.segment_count,
+                            .control_point_count = (uint32_t)mcd.control_point_count,
+                            .cp_stride = (uint32_t)mcplan.cp_stride,
+                            .rad_stride = (uint32_t)mcplan.rad_stride,
+                            .geom_index = (uint32_t)i,
+                            .packed_flags = rdna4rt_curve_pack_flags(
+                                (uint32_t)mcd.control_point_format,
+                                (uint32_t)mcd.radius_format,
+                                (uint32_t)mcplan.effective_index_type,
+                                (uint32_t)mcd.curve_basis,
+                                mcplan.segment_cp_count,
+                                mcplan.sub_splits)
+                        };
+                        if (!rdna4_rt_plan_append_curve(plan, &cpc)) {
+                            free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                            free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                            free(geomSigs); rdna4_rt_plan_free(plan);
+                            if (err) *err = rdna4_err(145, @"out of host memory recording motion curve keyframe dispatch");
+                            return NO;
+                        }
+                    }
+                    VkDeviceAddress keyTable = rdna4_rt_store_motion_keys(aabbStg, kfAabbBytes, kfAabbAddrs, kfCount, retainedObjects, err);
+                    if (!keyTable) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        return NO;
+                    }
+                    aabbAddr = aabbStg->_addr;
+                    rdna4rt_motion_blas_build_pc_t mpc = {
+                        .kf_addrs_bda = keyTable,
+                        .idx_addr = 0u,
+                        .xform_addr = 0u,
+                        .aabb_dst_addr = aabbAddr,
+                        .payload_dst_addr = 0u,
+                        .blas_aabb_addr = 0u,
+                        .prim_count = mcplan.aabb_count,
+                        .keyframe_count = kfCount,
+                        .src_stride = RDNA4RT_AABB_STRIDE_MIN,
+                        .packed_flags = rdna4rt_motion_blas_pack_flags(0u, 0u, 1u, 0u)
+                    };
+                    if (!rdna4_rt_plan_append_motion_blas(plan, &mpc, (uint32_t)i)) {
+                        free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                        free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+                        free(geomSigs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, @"out of host memory recording motion curve union dispatch");
+                        return NO;
+                    }
+                }
+                free(hasCps); free(cpAddrs); free(cpLens); free(cpOffs);
+                free(hasRads); free(radAddrs); free(radLens); free(radOffs); free(kfAabbAddrs);
+
+                plan->vkGeoms[i] = (VkAccelerationStructureGeometryKHR){
+                    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                    .geometryType = VK_GEOMETRY_TYPE_AABBS_KHR,
+                    .flags = mcplan.vk_geom_flags,
+                    .geometry.aabbs = {
+                        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+                        .data.deviceAddress = aabbAddr,
+                        .stride = RDNA4RT_AABB_STRIDE_MIN
+                    }
+                };
+                plan->vkRanges[i] = (VkAccelerationStructureBuildRangeInfoKHR){
+                    .primitiveCount = mcplan.aabb_count,
+                    .primitiveOffset = 0u,
+                    .firstVertex = 0u,
+                    .transformOffset = 0u
+                };
+                plan->maxPrimCounts[i] = mcplan.aabb_count;
+                signatures[i] = rdna4rt_geom_sig(RDNA4RT_GEOM_MOTION_CURVES, mcplan.effective_index_type, RDNA4RT_VFMT_FLOAT3, mcplan.vk_geom_flags);
+                if (!rdna4rt_add_u64(totalPrims, (uint64_t)mcplan.aabb_count, &totalPrims)) {
+                    free(geomSigs); rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, @"total BLAS primitive count overflow");
+                    return NO;
+                }
             } else {
                 free(geomSigs); rdna4_rt_plan_free(plan);
                 if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"unsupported geometry descriptor class %@", NSStringFromClass([gd class])]);
@@ -2247,10 +2617,11 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
             if (descType == RDNA4RT_INST_DESC_INDIRECT_MOTION) {
                 VkDeviceAddress unitBoxBda = rdna4_rt_ensure_unit_box_blas(err);
                 if (!unitBoxBda) { rdna4_rt_plan_free(plan); return NO; }
-                uint64_t motionAddr = 0u;
+                uint64_t motionAddr = 0u, motionCountAddr = 0u;
                 VkDeviceSize xformVkOff = 0u;
                 if ((motionBuf && !rdna4rt_add_u64([motionBuf gpuAddress], idesc.motion_transform_buf_offset, &motionAddr)) ||
-                    (motionBuf && __builtin_add_overflow([motionBuf rdna4VkOffset], (VkDeviceSize)motionOff, &xformVkOff))) {
+                    (motionBuf && __builtin_add_overflow([motionBuf rdna4VkOffset], (VkDeviceSize)motionOff, &xformVkOff)) ||
+                    (motionCountBuf && !rdna4rt_add_u64([motionCountBuf gpuAddress], (uint64_t)motionCountOff, &motionCountAddr))) {
                     rdna4_rt_plan_free(plan);
                     if (err) *err = rdna4_err(145, @"indirect motion TLAS transform buffer address overflow");
                     return NO;
@@ -2272,7 +2643,9 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
                     .src_stride = (uint32_t)tplan.stride,
                     .blas_count = 0u,
                     .xform_count = plan->motionTlasXformCount,
-                    .packed_flags = 1u | ((xformType == RDNA4RT_XFORM_COMPONENT ? 1u : 0u) << 1u)
+                    .packed_flags = 1u | ((xformType == RDNA4RT_XFORM_COMPONENT ? 1u : 0u) << 1u),
+                    ._pad = 0u,
+                    .xform_count_addr = motionCountAddr
                 };
                 if (motionBuf) [retainedObjects addObject:motionBuf];
                 if (motionCountBuf) [retainedObjects addObject:motionCountBuf];

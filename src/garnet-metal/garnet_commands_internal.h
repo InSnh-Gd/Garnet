@@ -418,6 +418,7 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
 - (void)rdna4SnapshotResources;
 - (void)rdna4OwnResource:(id)object kind:(uint32_t)kind fragment:(BOOL)fragment index:(NSUInteger)index;
 - (void)rdna4ICBComputeBarrier;
+- (void)rdna4ResetComputeCache;
 @end
 
 @interface RDNA4BlitEncoder (GarnetInternalMethods)
