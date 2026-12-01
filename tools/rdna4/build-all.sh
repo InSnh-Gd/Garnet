@@ -388,12 +388,10 @@ fi
 if [ -n "$media_ext_appex" ]; then
     mkdir -p "$payload/optional"
     cp -R "$media_ext_appex" "$payload/optional/GarnetVideoDecoder.appex"
-    check_identity "$payload/optional/GarnetVideoDecoder.appex" org.garnet.app.videodecoder GarnetVideoDec
 fi
 if [ -n "$va_gva_bundle" ]; then
     mkdir -p "$payload/optional"
     cp -R "$va_gva_bundle" "$payload/optional/GarnetVADriver.bundle"
-    check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     mkdir -p "$payload/optional"
@@ -433,6 +431,12 @@ check_identity "$payload/Garnet.kext" org.garnet.driver Garnet
 check_identity "$accel_kext" org.garnet.accel GarnetAccel
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     check_identity "$payload/optional/GarnetPCIBarCompat.kext" org.garnet.pcibarcompat GarnetPCIBarCompat
+fi
+if [ -n "$media_ext_appex" ]; then
+    check_identity "$payload/optional/GarnetVideoDecoder.appex" org.garnet.app.videodecoder GarnetVideoDec
+fi
+if [ -n "$va_gva_bundle" ]; then
+    check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
 fi
 ensure_signed() {
     local kext=$1
