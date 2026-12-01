@@ -1,0 +1,116 @@
+OpCapability Shader
+OpCapability GroupNonUniform
+OpCapability VulkanMemoryModel
+OpCapability CooperativeMatrixKHR
+OpCapability Float8CooperativeMatrixEXT
+OpCapability StorageBuffer8BitAccess
+OpExtension "SPV_KHR_cooperative_matrix"
+OpExtension "SPV_EXT_float8"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main" %in_a %in_b %out_c %wg_id %sub_id
+OpExecutionMode %main LocalSize 128 1 1
+OpDecorate %arr_in ArrayStride 1
+OpDecorate %arr_acc ArrayStride 4
+OpMemberDecorate %in_blk 0 Offset 0
+OpMemberDecorate %out_blk 0 Offset 0
+OpDecorate %in_blk Block
+OpDecorate %out_blk Block
+OpDecorate %in_a DescriptorSet 0
+OpDecorate %in_a Binding 0
+OpDecorate %in_b DescriptorSet 0
+OpDecorate %in_b Binding 1
+OpDecorate %out_c DescriptorSet 0
+OpDecorate %out_c Binding 2
+OpDecorate %wg_id BuiltIn WorkgroupId
+OpDecorate %sub_id BuiltIn SubgroupId
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%uint3 = OpTypeVector %uint 3
+%in_t = OpTypeFloat 8 Float8E5M2EXT
+%acc_t = OpTypeFloat 32
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u2 = OpConstant %uint 2
+%u3 = OpConstant %uint 3
+%u4 = OpConstant %uint 4
+%u16 = OpConstant %uint 16
+%u256 = OpConstant %uint 256
+%u512 = OpConstant %uint 512
+%iters = OpConstant %uint 512
+%zero_acc = OpConstant %acc_t 0.0
+%arr_in = OpTypeArray %in_t %u512
+%arr_acc = OpTypeRuntimeArray %acc_t
+%in_blk = OpTypeStruct %arr_in
+%out_blk = OpTypeStruct %arr_acc
+%p_in_blk = OpTypePointer StorageBuffer %in_blk
+%p_out_blk = OpTypePointer StorageBuffer %out_blk
+%p_in = OpTypePointer StorageBuffer %in_t
+%p_acc = OpTypePointer StorageBuffer %acc_t
+%p_wg = OpTypePointer Input %uint3
+%p_sub = OpTypePointer Input %uint
+%in_a = OpVariable %p_in_blk StorageBuffer
+%in_b = OpVariable %p_in_blk StorageBuffer
+%out_c = OpVariable %p_out_blk StorageBuffer
+%wg_id = OpVariable %p_wg Input
+%sub_id = OpVariable %p_sub Input
+%mat_a = OpTypeCooperativeMatrixKHR %in_t %u3 %u16 %u16 %u0
+%mat_b = OpTypeCooperativeMatrixKHR %in_t %u3 %u16 %u16 %u1
+%mat_c = OpTypeCooperativeMatrixKHR %acc_t %u3 %u16 %u16 %u2
+%c_zero = OpConstantComposite %mat_c %zero_acc
+%fn_t = OpTypeFunction %void
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%pa0 = OpAccessChain %p_in %in_a %u0 %u0
+%pa1 = OpAccessChain %p_in %in_a %u0 %u256
+%pb0 = OpAccessChain %p_in %in_b %u0 %u0
+%pb1 = OpAccessChain %p_in %in_b %u0 %u256
+%a0 = OpCooperativeMatrixLoadKHR %mat_a %pa0 %u0 %u16
+%a1 = OpCooperativeMatrixLoadKHR %mat_a %pa1 %u0 %u16
+%b0 = OpCooperativeMatrixLoadKHR %mat_b %pb0 %u0 %u16
+%b1 = OpCooperativeMatrixLoadKHR %mat_b %pb1 %u0 %u16
+OpBranch %loop_hdr
+%loop_hdr = OpLabel
+%i = OpPhi %uint %u0 %entry %i_next %loop_cont
+%c0_phi = OpPhi %mat_c %c_zero %entry %c0_s3 %loop_cont
+%c1_phi = OpPhi %mat_c %c_zero %entry %c1_s3 %loop_cont
+%c2_phi = OpPhi %mat_c %c_zero %entry %c2_s3 %loop_cont
+%c3_phi = OpPhi %mat_c %c_zero %entry %c3_s3 %loop_cont
+%cond = OpULessThan %bool %i %iters
+OpLoopMerge %loop_end %loop_cont None
+OpBranchConditional %cond %loop_body %loop_end
+%loop_body = OpLabel
+%c0_s0 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b0 %c0_phi
+%c1_s0 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b1 %c1_phi
+%c2_s0 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b0 %c2_phi
+%c3_s0 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b1 %c3_phi
+%c0_s1 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b0 %c0_s0
+%c1_s1 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b1 %c1_s0
+%c2_s1 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b0 %c2_s0
+%c3_s1 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b1 %c3_s0
+%c0_s2 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b0 %c0_s1
+%c1_s2 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b1 %c1_s1
+%c2_s2 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b0 %c2_s1
+%c3_s2 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b1 %c3_s1
+%c0_s3 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b0 %c0_s2
+%c1_s3 = OpCooperativeMatrixMulAddKHR %mat_c %a0 %b1 %c1_s2
+%c2_s3 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b0 %c2_s2
+%c3_s3 = OpCooperativeMatrixMulAddKHR %mat_c %a1 %b1 %c3_s2
+OpBranch %loop_cont
+%loop_cont = OpLabel
+%i_next = OpIAdd %uint %i %u1
+OpBranch %loop_hdr
+%loop_end = OpLabel
+%sum01 = OpFAdd %mat_c %c0_phi %c1_phi
+%sum23 = OpFAdd %mat_c %c2_phi %c3_phi
+%sum = OpFAdd %mat_c %sum01 %sum23
+%wg = OpLoad %uint3 %wg_id
+%wgx = OpCompositeExtract %uint %wg 0
+%sub = OpLoad %uint %sub_id
+%wbase0 = OpIMul %uint %wgx %u4
+%wbase1 = OpIAdd %uint %wbase0 %sub
+%out_idx = OpIMul %uint %wbase1 %u256
+%pout = OpAccessChain %p_acc %out_c %u0 %out_idx
+OpCooperativeMatrixStoreKHR %pout %sum %u0 %u16
+OpReturn
+OpFunctionEnd

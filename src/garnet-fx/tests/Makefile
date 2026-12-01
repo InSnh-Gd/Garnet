@@ -15,6 +15,8 @@ LIBRARIES := $(addprefix $(BUILD)/,$(addsuffix .provider,$(FIXTURES))) $(BUILD)/
 SOURCES := ../garnet_fx_loader.c ../garnet_fx_loader.h ../garnet_fx_provider.h
 MATRICES := e4m3 e5m2 bf16 f16 host-f16
 MATRIX_SHADERS := $(addprefix $(BUILD)/wmma-,$(addsuffix .spv,$(MATRICES)))
+PEAK_MATRICES := i8 e4m3 e5m2 f16 f16_f16 bf16
+PEAK_SHADERS := $(addprefix $(BUILD)/wmma-peak-,$(addsuffix .spv,$(PEAK_MATRICES)))
 F16_FILTER := -e 's/8BitAccess/16BitAccess/' -e 's/Float8CooperativeMatrixEXT/CooperativeMatrixKHR/' \
 	-e '/SPV_EXT_float8/d' -e 's/OpTypeFloat 8 Float8E4M3EXT/OpTypeFloat 16/' -e 's/ArrayStride 1$$/ArrayStride 2/'
 
@@ -27,10 +29,12 @@ test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test
 $(BUILD)/test-frame-pacing: test-frame-pacing.c ../garnet_fx_pacing.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) "$<" -o "$@"
 
-shaders: $(MATRIX_SHADERS)
+shaders: $(MATRIX_SHADERS) $(PEAK_SHADERS)
 	@set -e; for shader in $^; do spirv-val --target-env vulkan1.3 "$$shader"; done
 
 wmma: shaders $(BUILD)/test-wmma $(BUILD)/wmma.provider
+
+wmma-perf: shaders $(BUILD)/test-wmma-perf
 
 hlsl-check: $(BUILD)/test-fsr3-shaders
 	@test -n "$(HLSL_SHADERS)" || { printf '%s\n' 'Set HLSL_SHADERS to the cooked HLSL directory' >&2; exit 1; }
@@ -124,8 +128,14 @@ $(BUILD)/test-fsr3-effects: test-fsr3-effects.cpp $(FSR3_EFFECT_SOURCES) $(wildc
 $(BUILD)/test-wmma: test-wmma.c wmma-provider.h $(SOURCES) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< ../garnet_fx_loader.c $(LDFLAGS) $(LDLIBS) -lm -o "$@"
 
+$(BUILD)/test-wmma-perf: test-wmma-perf.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) $(LDLIBS) -lm -o "$@"
+
 $(BUILD)/wmma.provider: wmma-provider.c wmma-provider.h ../garnet_fx_provider.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $(SHARED) -fPIC $< -o "$@"
+
+$(BUILD)/wmma-peak-%.spv: wmma-peak-%.spvasm | $(BUILD)
+	spirv-as --target-env vulkan1.3 "$<" -o "$@"
 
 $(BUILD)/wmma-e4m3.spv: wmma-fp8.spvasm | $(BUILD)
 	spirv-as --target-env vulkan1.3 "$<" -o "$@"
@@ -166,4 +176,4 @@ $(BUILD)/invalid.provider: fixture.c | $(BUILD)
 $(BUILD)/symlink.provider: $(BUILD)/valid.provider
 	ln -sf valid.provider "$@"
 
-.PHONY: test shaders wmma hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects
+.PHONY: test shaders wmma wmma-perf hlsl-check hlsl-reflect hlsl-runtime hlsl-sdk-bindings hlsl-dispatch hlsl-effects
