@@ -1053,6 +1053,7 @@ __attribute__((unused)) static void rdna4_rt_arg_encode_as(
         [NSException raise:NSInvalidArgumentException format:@"Argument buffer destination is unmapped"];
     uint64_t addr = rdna4_rt_arg_resolve_as_address(device, accel, fieldType, byteOffset, fieldSize, [argBuf length]);
     rdna4rtr_pack_u64_le((uint8_t *)[argBuf contents] + byteOffset, addr);
+    if ([argBuf rdna4ManagedDual]) [argBuf didModifyRange:NSMakeRange(byteOffset, sizeof(uint64_t))];
     if (accel) rdna4_rt_arg_note(argBuf, accel, nil, nil);
 }
 
@@ -1068,6 +1069,7 @@ __attribute__((unused)) static void rdna4_rt_arg_encode_ift(
         [NSException raise:NSInvalidArgumentException format:@"Argument buffer destination is unmapped"];
     uint64_t addr = rdna4_rt_arg_resolve_ift_address(device, ift, fieldType, byteOffset, fieldSize, [argBuf length]);
     rdna4rtr_pack_u64_le((uint8_t *)[argBuf contents] + byteOffset, addr);
+    if ([argBuf rdna4ManagedDual]) [argBuf didModifyRange:NSMakeRange(byteOffset, sizeof(uint64_t))];
     if (ift) rdna4_rt_arg_note(argBuf, nil, (RDNA4IntersectionFunctionTable *)ift, nil);
 }
 

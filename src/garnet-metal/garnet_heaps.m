@@ -148,8 +148,9 @@ static uint64_t rdna4_heap_completed_serial(void) {
     // its handle may have been collected before the central reaper ran.
     for (size_t i = 0; i < _hb.nlease;) {
         rdna4hb_lease *lease = &_hb.lease[i];
+        if (!lease->retired || lease->owner) { i++; continue; }
         const rdna4hb_block *block = rdna4hb_find_block_const(&_hb, lease->block);
-        if (lease->retired && !lease->owner && block && !block->handles) {
+        if (block && !block->handles) {
             uint64_t lease_id = lease->id;
             rdna4hb_finalized_retired(&_hb, lease_id);
         } else i++;
@@ -162,24 +163,13 @@ static uint64_t rdna4_heap_completed_serial(void) {
 - (BOOL)rdna4EvictRetiredBlocksLocked {
     [self rdna4CollectLocked];
     BOOL evicted = NO;
-    uint64_t skippedStack[64];
-    uint64_t *skipped = skippedStack;
-    size_t nskip = 0, cskip = 64;
+    BOOL hadSkipped = NO;
     for (;;) {
         uint64_t lease = 0, block = 0; void *owner = NULL;
         if (!rdna4hb_evict_candidate(&_hb, &lease, &block, &owner)) break;
         id peek = (__bridge id)owner;
         if ([peek isKindOfClass:[RDNA4HeapBacking class]] && ![(RDNA4HeapBacking *)peek rdna4Detached]) {
-            if (nskip == cskip) {
-                size_t nextCap = cskip * 2;
-                uint64_t *grown = (uint64_t *)(skipped == skippedStack ? malloc(nextCap * sizeof(uint64_t)) : realloc(skipped, nextCap * sizeof(uint64_t)));
-                if (grown) {
-                    if (skipped == skippedStack) memcpy(grown, skippedStack, nskip * sizeof(uint64_t));
-                    skipped = grown;
-                    cskip = nextCap;
-                }
-            }
-            if (nskip < cskip) skipped[nskip++] = lease;
+            hadSkipped = YES;
             continue;
         }
         id backing = (__bridge_transfer id)owner;
@@ -190,11 +180,12 @@ static uint64_t rdna4_heap_completed_serial(void) {
         rdna4hb_finalized_retired(&_hb, lease);
         evicted = YES;
     }
-    for (size_t i = 0; i < nskip; i++) {
-        rdna4hb_lease *l = rdna4hb_find_lease(&_hb, skipped[i]);
-        if (l) l->finalizing = 0;
+    if (hadSkipped) {
+        for (size_t i = 0; i < _hb.nlease; i++) {
+            if (_hb.lease[i].retired && _hb.lease[i].finalizing)
+                _hb.lease[i].finalizing = 0;
+        }
     }
-    if (skipped != skippedStack) free(skipped);
     [self rdna4CollectLocked];
     return evicted;
 }

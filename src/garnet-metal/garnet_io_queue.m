@@ -734,6 +734,8 @@ RDNA4_DNR(RDNA4IOCommandBuffer)
 - (BOOL)rdna4IOWriteStatus:(int64_t)statusVal toBuffer:(RDNA4Buffer *)dst offset:(uint64_t)off {
     if ([dst contents]) {
         memcpy((uint8_t *)[dst contents] + off, &statusVal, sizeof statusVal);
+        if ([dst rdna4ManagedDual])
+            [dst didModifyRange:NSMakeRange((NSUInteger)off, sizeof statusVal)];
         return YES;
     }
     id custom = nil;
@@ -915,8 +917,11 @@ RDNA4_DNR(RDNA4IOCommandBuffer)
     if (!c->size) return YES;
     RDNA4Buffer *dst = c->dstBuffer;
     if ([dst contents]) {
-        return [c->handle rdna4ReadInto:(uint8_t *)[dst contents] + c->dstOffset
-                                   size:(size_t)c->size offset:c->srcOffset error:err];
+        BOOL ok = [c->handle rdna4ReadInto:(uint8_t *)[dst contents] + c->dstOffset
+                                      size:(size_t)c->size offset:c->srcOffset error:err];
+        if (ok && [dst rdna4ManagedDual])
+            [dst didModifyRange:NSMakeRange((NSUInteger)c->dstOffset, (NSUInteger)c->size)];
+        return ok;
     }
     uint64_t done = 0;
     while (done < c->size) {

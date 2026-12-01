@@ -188,7 +188,7 @@ static inline garnet_seg_barrier_plan_t garnet_seg_barrier_consume(
 
 @interface RDNA4CommandSegment : NSObject {
 @public
-    VkCommandBuffer vk, linearInit, dispCopyVk;
+    VkCommandBuffer vk, managedInit, linearInit, dispCopyVk;
     BOOL dispCopyPending, dispCopyVramImg;
     rdna4df_plan_t dispCopyPlan;
     RDNA4Texture *dispCopyTex;

@@ -1209,9 +1209,14 @@ static void suite_seg_barrier(void) {
 }
 
 static void suite_managed_dualcopy(void) {
-    // Eligibility policy: Managed standalone only, separate VRAM + cached host types, <= 256 MiB.
-    CHECK("managed dualcopy eligible for standalone Managed <= 64 MiB",
-          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 0, 2) == 1);
+    // Eligibility policy: Managed standalone only, separate VRAM + cached host types, [64 KiB, 256 MiB].
+    CHECK("managed dualcopy rejects tiny < 64 KiB Managed buffers",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 84ULL, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, 34816ULL, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN - 1ULL, 0, 0, 2) == 0);
+    CHECK("managed dualcopy eligible at exact 64 KiB floor",
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, 2) == 1);
     CHECK("managed dualcopy eligible for 87 MiB Managed buffer",
           garnet_managed_dualcopy_eligible(1u, 0, 0, 87ULL << 20, 0, 0, 2) == 1);
     CHECK("managed dualcopy eligible at exact 256 MiB cap",
@@ -1219,24 +1224,35 @@ static void suite_managed_dualcopy(void) {
     CHECK("managed dualcopy rejects > 256 MiB",
           garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MAX + 1ULL, 0, 0, 2) == 0);
     CHECK("managed dualcopy rejects Shared (sm=0)",
-          garnet_managed_dualcopy_eligible(0u, 0, 0, 4096ULL, 0, 0, 2) == 0);
+          garnet_managed_dualcopy_eligible(0u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, 2) == 0);
     CHECK("managed dualcopy rejects Private (sm=2)",
-          garnet_managed_dualcopy_eligible(2u, 0, 0, 4096ULL, 0, 0, 2) == 0);
+          garnet_managed_dualcopy_eligible(2u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, 2) == 0);
     CHECK("managed dualcopy rejects heap/imported/disabled/zero",
-          garnet_managed_dualcopy_eligible(1u, 1, 0, 4096ULL, 0, 0, 2) == 0 &&
-          garnet_managed_dualcopy_eligible(1u, 0, 1, 4096ULL, 0, 0, 2) == 0 &&
-          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 1, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 1, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 1, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, 2) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 1, 0, 2) == 0 &&
           garnet_managed_dualcopy_eligible(1u, 0, 0, 0ULL, 0, 0, 2) == 0);
     CHECK("managed dualcopy rejects missing/identical memory types",
-          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, -1, 0) == 0 &&
-          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 0, -1) == 0 &&
-          garnet_managed_dualcopy_eligible(1u, 0, 0, 4096ULL, 0, 2, 2) == 0);
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, -1, 0) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 0, -1) == 0 &&
+          garnet_managed_dualcopy_eligible(1u, 0, 0, GARNET_MANAGED_DUALCOPY_MIN, 0, 2, 2) == 0);
 
-    // Dirty-range coalescer: clamping, overflow, adjacent/overlap merge, 8-range cap, drain.
+    // Commit preamble flush decision: post-encode didModifyRange: before commit flushes only for real GPU segments.
+    CHECK("managed commit flush skipped when clean or host-only or no gpu segment",
+          garnet_managed_commit_flush_needed(0u, 1, 0) == 0 &&
+          garnet_managed_commit_flush_needed(1u, 0, 0) == 0 &&
+          garnet_managed_commit_flush_needed(2u, 1, 1) == 0);
+    CHECK("managed commit flush fires when dirty and gpu segment present",
+          garnet_managed_commit_flush_needed(1u, 1, 0) == 1 &&
+          garnet_managed_commit_flush_needed(5u, 1, 0) == 1);
+
+    // Dirty-range coalescer: clamping, overflow, adjacent/overlap merge, 8-range cap, drain, full coverage.
     garnet_managed_dirty_t d;
     memset(&d, 0, sizeof d);
     garnet_managed_range_t out[GARNET_MANAGED_MAX_RANGES];
-    CHECK("managed dirty empty drain", garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 0u);
+    CHECK("managed dirty empty drain and not full",
+          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 0u &&
+          garnet_managed_dirty_covers_full(&d, 1024ULL) == 0);
     CHECK("managed dirty ignores zero/oob",
           garnet_managed_dirty_add(&d, 1024ULL, 0ULL, 0ULL) == 0 &&
           garnet_managed_dirty_add(&d, 1024ULL, 1024ULL, 16ULL) == 0 &&
@@ -1245,10 +1261,20 @@ static void suite_managed_dualcopy(void) {
     // Clamping + overflow safety
     CHECK("managed dirty clamps overflow cleanly",
           garnet_managed_dirty_add(&d, 1024ULL, 900ULL, UINT64_MAX) == 1 &&
-          d.count == 1u && d.ranges[0].offset == 900ULL && d.ranges[0].length == 124ULL);
+          d.count == 1u && d.ranges[0].offset == 900ULL && d.ranges[0].length == 124ULL &&
+          garnet_managed_dirty_covers_full(&d, 1024ULL) == 0);
     CHECK("managed dirty drain clears and reports range",
           garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
           out[0].offset == 900ULL && out[0].length == 124ULL && d.count == 0u);
+
+    // Full coverage clears lazy VRAM zero requirement once [0, buf_len) is covered.
+    CHECK("managed dirty partial then full covers_full",
+          garnet_managed_dirty_add(&d, 65536ULL, 0ULL, 32768ULL) == 1 &&
+          garnet_managed_dirty_covers_full(&d, 65536ULL) == 0 &&
+          garnet_managed_dirty_add(&d, 65536ULL, 32768ULL, 32768ULL) == 0 &&
+          garnet_managed_dirty_covers_full(&d, 65536ULL) == 1 &&
+          garnet_managed_dirty_drain(&d, out, GARNET_MANAGED_MAX_RANGES) == 1u &&
+          out[0].offset == 0ULL && out[0].length == 65536ULL);
 
     // Adjacent + overlapping + out-of-order merge
     CHECK("managed dirty first add returns 1",

@@ -1419,10 +1419,11 @@ RDNA4_DNR(RDNA4Texture)
         }
         uint8_t *base = (uint8_t *)[self rdna4IBase]; size_t stride = [self rdna4IOSBytesPerRow];
         for (NSUInteger y = 0; y < r.size.height; y++) memcpy(base + (r.origin.y + y) * stride + r.origin.x * _fmt->bpp, (const uint8_t *)bytes + y * bpr, rowBytes);
-        if (_hostBuf && [_hostBuf rdna4ManagedDual] && r.size.height > 0 && rowBytes > 0) {
-            const NSUInteger dirtyStart = _hoff + r.origin.y * stride + r.origin.x * _fmt->bpp;
+        id tb = [self buffer];
+        if ([tb isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)tb rdna4ManagedDual] && r.size.height > 0 && rowBytes > 0) {
+            const NSUInteger dirtyStart = [self bufferOffset] + r.origin.y * stride + r.origin.x * _fmt->bpp;
             const NSUInteger dirtyLen = (r.size.height - 1u) * stride + rowBytes;
-            [_hostBuf didModifyRange:NSMakeRange(dirtyStart, dirtyLen)];
+            [(RDNA4Buffer *)tb didModifyRange:NSMakeRange(dirtyStart, dirtyLen)];
         }
         if ([self rdna4VramSurfCached]) rdna4_vs_invalidate_cpu([self rdna4VramSurfId]);
         [self rdna4PathBInvalidate];

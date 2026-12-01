@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define GARNET_MANAGED_MAX_RANGES    8u
+#define GARNET_MANAGED_DUALCOPY_MIN  (64ULL << 10)
 #define GARNET_MANAGED_DUALCOPY_MAX  (256ULL << 20)
 
 typedef struct {
@@ -28,9 +29,21 @@ static inline int garnet_managed_dualcopy_eligible(unsigned storage_mode,
                                                    int host_mt) {
     if (storage_mode != 1u) return 0;
     if (is_heap || is_imported || disabled) return 0;
-    if (length == 0ULL || length > GARNET_MANAGED_DUALCOPY_MAX) return 0;
+    if (length < GARNET_MANAGED_DUALCOPY_MIN || length > GARNET_MANAGED_DUALCOPY_MAX) return 0;
     if (vram_mt < 0 || host_mt < 0 || vram_mt == host_mt) return 0;
     return 1;
+}
+
+static inline int garnet_managed_dirty_covers_full(const garnet_managed_dirty_t *d,
+                                                   uint64_t buf_len) {
+    if (!d || !buf_len || d->count != 1u) return 0;
+    return d->ranges[0].offset == 0ULL && d->ranges[0].length >= buf_len ? 1 : 0;
+}
+
+static inline int garnet_managed_commit_flush_needed(uint32_t any_dirty_count,
+                                                     int has_gpu_segment,
+                                                     int host_only) {
+    return (any_dirty_count != 0u && has_gpu_segment != 0 && host_only == 0) ? 1 : 0;
 }
 
 // Records a CPU-modified byte range [offset, offset + length) clamped to [0, buf_len).

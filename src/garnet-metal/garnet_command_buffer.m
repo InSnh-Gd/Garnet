@@ -851,8 +851,8 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
             segment->fence = VK_NULL_HANDLE;
         }
         if (_segments.count && _nq) {
-            VkCommandBuffer *commands = calloc(_segments.count, 3 * sizeof *commands);
-            VkCommandBuffer *compCommands = calloc(_segments.count, 2 * sizeof *compCommands);
+            VkCommandBuffer *commands = calloc(_segments.count, 4 * sizeof *commands);
+            VkCommandBuffer *compCommands = calloc(_segments.count, 3 * sizeof *compCommands);
             if (commands && compCommands) {
                 uint32_t count = 0, compCount = 0;
                 for (RDNA4CommandSegment *segment in _segments) {
@@ -862,6 +862,10 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
                             if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveComputeCmdBuf:segment->vk];
                             else compCommands[compCount++] = segment->vk;
                         }
+                        if (segment->managedInit) {
+                            if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveComputeCmdBuf:segment->managedInit];
+                            else compCommands[compCount++] = segment->managedInit;
+                        }
                         if (segment->linearInit) {
                             if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveComputeCmdBuf:segment->linearInit];
                             else compCommands[compCount++] = segment->linearInit;
@@ -870,6 +874,10 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
                         if (segment->vk) {
                             if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveCmdBuf:segment->vk];
                             else commands[count++] = segment->vk;
+                        }
+                        if (segment->managedInit) {
+                            if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveCmdBuf:segment->managedInit];
+                            else commands[count++] = segment->managedInit;
                         }
                         if (segment->linearInit) {
                             if (reusable && rdna4_cmd_pool_active()) [_nq rdna4GiveCmdBuf:segment->linearInit];
@@ -1372,15 +1380,17 @@ RDNA4_DNR(RDNA4CommandBuffer)
         memset(segment->recentArgRefs, 0, sizeof segment->recentArgRefs);
         memset(segment->recentCmdRefs, 0, sizeof segment->recentCmdRefs);
     }
-    if (segment->vk || segment->linearInit || segment->dispCopyVk) {
+    if (segment->vk || segment->managedInit || segment->linearInit || segment->dispCopyVk) {
         if (segment->isComputeQueue) {
             if (rdna4_cmd_pool_active() && _nq) {
                 if (segment->vk) [_nq rdna4GiveComputeCmdBuf:segment->vk];
+                if (segment->managedInit) [_nq rdna4GiveComputeCmdBuf:segment->managedInit];
                 if (segment->linearInit) [_nq rdna4GiveComputeCmdBuf:segment->linearInit];
             } else if (_nq && [_nq computePool]) {
-                VkCommandBuffer commands[2];
+                VkCommandBuffer commands[3];
                 uint32_t count = 0;
                 if (segment->vk) commands[count++] = segment->vk;
+                if (segment->managedInit) commands[count++] = segment->managedInit;
                 if (segment->linearInit) commands[count++] = segment->linearInit;
                 if (count) {
                     rdna4_compute_qlock();
@@ -1398,12 +1408,14 @@ RDNA4_DNR(RDNA4CommandBuffer)
             }
         } else if (rdna4_cmd_pool_active() && _nq) {
             if (segment->vk) [_nq rdna4GiveCmdBuf:segment->vk];
+            if (segment->managedInit) [_nq rdna4GiveCmdBuf:segment->managedInit];
             if (segment->linearInit) [_nq rdna4GiveCmdBuf:segment->linearInit];
             if (segment->dispCopyVk) [_nq rdna4GiveCmdBuf:segment->dispCopyVk];
         } else {
-            VkCommandBuffer commands[3];
+            VkCommandBuffer commands[4];
             uint32_t count = 0;
             if (segment->vk) commands[count++] = segment->vk;
+            if (segment->managedInit) commands[count++] = segment->managedInit;
             if (segment->linearInit) commands[count++] = segment->linearInit;
             if (segment->dispCopyVk) commands[count++] = segment->dispCopyVk;
             rdna4_qlock();
@@ -1412,6 +1424,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
         }
         if (_vk == segment->vk) _vk = VK_NULL_HANDLE;
         segment->vk = VK_NULL_HANDLE;
+        segment->managedInit = VK_NULL_HANDLE;
         segment->linearInit = VK_NULL_HANDLE;
         segment->dispCopyVk = VK_NULL_HANDLE;
     }
@@ -1627,31 +1640,123 @@ RDNA4_DNR(RDNA4CommandBuffer)
         }
     }
 }
-- (BOOL)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass {
-    if (!buf || ![buf rdna4ManagedHasDirty] || _ended || _encErr) return NO;
-    garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
-    const uint32_t count = [buf rdna4DrainManagedDirty:ranges max:GARNET_MANAGED_MAX_RANGES];
-    if (!count) return NO;
+static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *buf, BOOL needsZero,
+                                            const garnet_managed_range_t *ranges, uint32_t count) {
+    if (!cmd || !buf || (!needsZero && !count)) return NO;
     const VkBuffer src = [buf rdna4ShadowVkBuffer];
     const VkBuffer dst = [buf vkBuffer];
     if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE) return NO;
+    const VkDeviceSize srcBase = [buf rdna4ShadowVkOffset];
+    const VkDeviceSize dstBase = [buf rdna4VkOffset];
+    if (needsZero) {
+        const NSUInteger len = [buf length];
+        const NSUInteger whole = len & ~(NSUInteger)3;
+        const NSUInteger tail = len - whole;
+        if (whole && (dstBase & 3u) == 0u) {
+            vkCmdFillBuffer(cmd, dst, dstBase, whole, 0u);
+        } else if (whole) {
+            VkBufferCopy wholeCopy = { srcBase, dstBase, whole };
+            vkCmdCopyBuffer(cmd, src, dst, 1u, &wholeCopy);
+        }
+        if (tail) {
+            VkBufferCopy tailCopy = { srcBase + whole, dstBase + whole, tail };
+            vkCmdCopyBuffer(cmd, src, dst, 1u, &tailCopy);
+        }
+        if (count > 0u) {
+            VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1u, &mb, 0, NULL, 0, NULL);
+        }
+    }
+    if (count > 0u) {
+        VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
+        for (uint32_t i = 0; i < count; i++) {
+            copies[i] = (VkBufferCopy){
+                .srcOffset = srcBase + ranges[i].offset,
+                .dstOffset = dstBase + ranges[i].offset,
+                .size = ranges[i].length,
+            };
+        }
+        vkCmdCopyBuffer(cmd, src, dst, count, copies);
+    }
+    return YES;
+}
+- (BOOL)rdna4FlushManagedBuffer:(RDNA4Buffer *)buf endPass:(void (^)(void))endPass {
+    if (!buf || ![buf rdna4ManagedHasDirty] || _ended || _encErr) return NO;
+    garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
+    BOOL needsZero = NO;
+    const uint32_t count = [buf rdna4DrainManagedDirty:ranges max:GARNET_MANAGED_MAX_RANGES needsZero:&needsZero];
+    if (!count && !needsZero) return NO;
+    if ([buf rdna4ShadowVkBuffer] == VK_NULL_HANDLE || [buf vkBuffer] == VK_NULL_HANDLE) return NO;
     if (endPass) endPass();
     [self rdna4FlushPendingBarrierForTransferPreserveNative:NO];
     VkCommandBuffer cmd = [self rdna4TrackedVK];
     if (!cmd) return NO;
-    VkBufferCopy copies[GARNET_MANAGED_MAX_RANGES];
-    const VkDeviceSize srcBase = [buf rdna4ShadowVkOffset];
-    const VkDeviceSize dstBase = [buf rdna4VkOffset];
-    for (uint32_t i = 0; i < count; i++) {
-        copies[i] = (VkBufferCopy){
-            .srcOffset = srcBase + ranges[i].offset,
-            .dstOffset = dstBase + ranges[i].offset,
-            .size = ranges[i].length,
-        };
-    }
-    vkCmdCopyBuffer(cmd, src, dst, count, copies);
+    if (!rdna4_record_managed_buf_upload(cmd, buf, needsZero, ranges, count)) return NO;
     [self rdna4RetainEncoded:buf];
     [self rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
+    return YES;
+}
+- (BOOL)rdna4PrepareManagedUploads:(RDNA4CommandSegment *)segment error:(NSError **)error {
+    if (__builtin_expect(!garnet_managed_commit_flush_needed(
+            rdna4_managed_any_dirty_count(),
+            (segment != nil && !segment->pruned && segment->vk != VK_NULL_HANDLE) ? 1 : 0,
+            segment ? (segment->hostOnly ? 1 : 0) : 1), 1))
+        return YES;
+    NSArray<RDNA4Buffer *> *snapshot = rdna4_managed_snapshot_dirty();
+    if (!snapshot.count || !RDNA4R.ok) return YES;
+
+    VkCommandBuffer init = VK_NULL_HANDLE;
+    BOOL recordedAny = NO;
+    for (RDNA4Buffer *b in snapshot) {
+        if (![b isKindOfClass:[RDNA4Buffer class]]) continue;
+        garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
+        BOOL needsZero = NO;
+        const uint32_t count = [b rdna4DrainManagedDirty:ranges max:GARNET_MANAGED_MAX_RANGES needsZero:&needsZero];
+        if (!count && !needsZero) continue;
+        if ([b rdna4ShadowVkBuffer] == VK_NULL_HANDLE || [b vkBuffer] == VK_NULL_HANDLE) continue;
+        if (init == VK_NULL_HANDLE) {
+            VkResult result = VK_SUCCESS;
+            if (_nq) {
+                init = segment->isComputeQueue ? [_nq rdna4TakeComputeCmdBuf:error] : [_nq rdna4TakeCmdBuf:error];
+                if (!init) result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else {
+                result = VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (result == VK_SUCCESS) {
+                segment->managedInit = init;
+                VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                result = vkBeginCommandBuffer(init, &begin);
+            }
+            if (result != VK_SUCCESS) {
+                if (error && !*error)
+                    *error = rdna4_err(55, [NSString stringWithFormat:@"managed upload preamble begin = %d", result]);
+                return NO;
+            }
+        }
+        if (rdna4_record_managed_buf_upload(init, b, needsZero, ranges, count)) {
+            [segment->commandRefs addObject:b];
+            recordedAny = YES;
+        }
+    }
+    if (!recordedAny) return YES;
+    _native.blocked = true;
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    const VkPipelineStageFlags dstStage = segment->isComputeQueue
+        ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    vkCmdPipelineBarrier(init, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
+                         0, 1u, &mb, 0, NULL, 0, NULL);
+    const VkResult endRes = vkEndCommandBuffer(init);
+    if (endRes != VK_SUCCESS) {
+        if (error) *error = rdna4_err(55, [NSString stringWithFormat:@"managed upload preamble end = %d", endRes]);
+        return NO;
+    }
     return YES;
 }
 - (void)rdna4SyncManagedBufferToHost:(RDNA4Buffer *)buf {
@@ -2066,10 +2171,21 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }   // call with the submit lock held, right before vkQueueSubmit
 - (void)rdna4PrepareForSubmission {
     if (_prepared) return;
-    rdna4_managed_flush_bda_dirty();
     _startTime = rdna4_now();
     NSError *error = nil;
-    if (![self rdna4Finish:&error]) _prepareErr = error ?: _encErr ?: rdna4_err(55, @"command buffer preparation failed");
+    if (![self rdna4Finish:&error]) {
+        _prepareErr = error ?: _encErr ?: rdna4_err(55, @"command buffer preparation failed");
+    } else {
+        RDNA4CommandSegment *firstGpu = nil;
+        for (RDNA4CommandSegment *seg in _segments) {
+            if (!seg->pruned && !seg->hostOnly && seg->vk != VK_NULL_HANDLE) {
+                firstGpu = seg;
+                break;
+            }
+        }
+        if (firstGpu && ![self rdna4PrepareManagedUploads:firstGpu error:&error])
+            _prepareErr = error ?: _encErr ?: rdna4_err(55, @"managed upload preparation failed");
+    }
     _prepared = YES;
 }
 - (BOOL)rdna4PipelineEligible {
@@ -2608,6 +2724,13 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             queue:queue unresolved:NO fault:VK_ERROR_UNKNOWN];
         return NO;
     }
+    if (_hasEvents && !segment->managedInit && ![self rdna4PrepareManagedUploads:segment error:&error]) {
+        BOOL claimed = [self rdna4ClaimTerminal];
+        pthread_mutex_unlock(&_smu);
+        if (claimed) [self rdna4DeliverTerminalFailure:error ?: rdna4_err(55, @"managed upload preparation failed")
+            queue:queue unresolved:NO fault:VK_ERROR_UNKNOWN];
+        return NO;
+    }
 
     const VkSemaphore orderSem = (queue && [queue respondsToSelector:@selector(rdna4OrderSemaphore)])
         ? [queue rdna4OrderSemaphore] : VK_NULL_HANDLE;
@@ -2666,8 +2789,9 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
                 [self rdna4CBSubmit:_startTime];
                 _cbSubmitLogged = YES;
             }
-            VkCommandBuffer commands[2];
+            VkCommandBuffer commands[3];
             uint32_t cmdCount = 0;
+            if (segment->managedInit) commands[cmdCount++] = segment->managedInit;
             if (segment->linearInit) commands[cmdCount++] = segment->linearInit;
             commands[cmdCount++] = segment->vk;
             VkTimelineSemaphoreSubmitInfo tsi = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
@@ -2787,8 +2911,9 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             }
         }
         if (r == VK_SUCCESS && !nativeDone) {
-            VkCommandBuffer commands[3];
+            VkCommandBuffer commands[4];
             uint32_t cmdCount = 0;
+            if (segment->managedInit) commands[cmdCount++] = segment->managedInit;
             if (segment->linearInit) commands[cmdCount++] = segment->linearInit;
             commands[cmdCount++] = segment->vk;
             if (segment->dispCopyVk && !elidedDispCopy) commands[cmdCount++] = segment->dispCopyVk;
@@ -2930,9 +3055,17 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             if (ok && !rdna4occ_read(o, raw, res)) ok = NO;   // an interval that is not available answers visible
         }
         if (!ok) RDNA4LOGR("occlusion: pass with %u offset(s) answered VISIBLE (fail-safe: fence %s, %u interval(s), overflow %d)", o->nu, ran ? "done" : "not done", o->nq, o->overflow);
-        for (uint32_t u = 0; u < o->nu && base; u++) {
-            uint64_t *slot = (uint64_t *)(void *)(base + o->u[u].off);
-            *slot = rdna4occ_final(o, u, ok ? res : NULL, ok, *slot);
+        if (base && o->nu) {
+            NSUInteger lo = NSUIntegerMax, hi = 0;
+            for (uint32_t u = 0; u < o->nu; u++) {
+                const NSUInteger off = (NSUInteger)o->u[u].off;
+                uint64_t *slot = (uint64_t *)(void *)(base + off);
+                *slot = rdna4occ_final(o, u, ok ? res : NULL, ok, *slot);
+                if (off < lo) lo = off;
+                if (off + sizeof(uint64_t) > hi) hi = off + sizeof(uint64_t);
+            }
+            if ([vb rdna4ManagedDual] && hi > lo)
+                [vb didModifyRange:NSMakeRange(lo, hi - lo)];
         }
         RDNA4LOGR("occlusion: resolved %u interval(s) into %u offset(s) (%s)", o->nq, o->nu, o->accumulate ? "Accumulate" : "Reset");
         free(o); _oj[j].o = NULL;

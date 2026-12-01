@@ -194,6 +194,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
 #define RDNA4S_FOURCC_BGRA 0x42475241u   // 'BGRA'
 #define RDNA4_OPT_NOZERO (1ULL << 40)   // internal marker in RDNA4Buffer's options: the contents need not be zeroed (the upload ring)
 #define RDNA4_OPT_NOACCT (1ULL << 41)   // internal marker in RDNA4Buffer's options: exclude internal device buffers from currentAllocatedSize
+#define RDNA4_OPT_INIT_BYTES (1ULL << 42)   // internal marker for Managed newBufferWithBytes:: caller overwrites entire buffer before GPU use
 #define RDNA4_RES_IVARS NSUInteger _prot; int _respPid; BOOL _respSet; _Atomic uint64_t _uid; _Atomic uint32_t _inFlight; RDNA4Heap *_hpHeap; NSUInteger _hpOff, _hpSize; uint64_t _hpId; BOOL _hpAl; \
     uint64_t _hpBlk, _hpLease, _hpBindOff, _hpPhysSize; BOOL _hpDedicated; RDNA4HeapBacking *_hpBacking;
 #define RDNA4_HEAP_RETIRE do { if (_hpHeap && (_hpId || _hpLease) && !_hpAl) { _hpAl = YES; [_hpHeap rdna4RetireResource:self logical:_hpId lease:_hpLease]; } } while (0)
@@ -730,11 +731,10 @@ typedef struct {
     BOOL _noacct;   // heap resource: the heap's size is in rdna4_alloc_total, not this buffer's memory
     RDNA4Mem _pm; BOOL _pooled;   // P1: the memory comes from the pool (slab range / recycled allocation / own allocation made through rdna4_mem_alloc); _vkmem is then NULL
     void (^_deallocator)(void *, NSUInteger); BOOL _imported; BOOL _hostReadOnly;   // no-copy buffer: client memory imported as host memory; the block is called once, at release
-    BOOL _managedDual; BOOL _shadowPooled; BOOL _shadowImported;
+    BOOL _managedDual; BOOL _shadowPooled; BOOL _shadowImported; BOOL _managedNeedsZero;
     VkBuffer _shadowBuf; VkDeviceMemory _shadowMem; RDNA4Mem _shadowPm;
     os_unfair_lock _managedLock;
     _Atomic uint32_t _managedDirty;
-    _Atomic uint32_t _managedBdaExposed;
     garnet_managed_dirty_t _managedRanges;
     _Atomic int _mtl4AddressRegistered;
     uint64_t _traceGen;
@@ -769,7 +769,7 @@ typedef struct {
 - (BOOL)rdna4ManagedHasDirty;
 - (VkBuffer)rdna4ShadowVkBuffer;
 - (VkDeviceSize)rdna4ShadowVkOffset;
-- (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges;
+- (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges needsZero:(BOOL *)outNeedsZero;
 - (BOOL)isAliasable;
 @end
 
@@ -1855,7 +1855,7 @@ GARNET_INTERNAL_EXTERN void rdna4_oneshot_cmd_give(VkCommandBuffer cmd);
 GARNET_INTERNAL_EXTERN void rdna4nc_note_readonly_buffer(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4nc_any_readonly_buffer(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_managed_any_dirty_count(void);
-GARNET_INTERNAL_EXTERN void rdna4_managed_flush_bda_dirty(void);
+GARNET_INTERNAL_EXTERN NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_any_arg_owners(void);

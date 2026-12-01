@@ -564,7 +564,9 @@ static void rdna4_census_log(void) {
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
     RDNA4LOGR("newBufferWithBytes:length:%lu options:0x%lx", (unsigned long)length, (unsigned long)options);
-    RDNA4Buffer *b = [self newBufferWithLength:length options:options];
+    const MTLResourceOptions allocOptions = (bytes && ((options >> 4) & 0xF) == 1u)
+        ? (options | RDNA4_OPT_INIT_BYTES) : options;
+    RDNA4Buffer *b = [self newBufferWithLength:length options:allocOptions];
     if (b && [b contents] && bytes) {
         memcpy([b contents], bytes, length);
         if ([b rdna4ManagedDual]) [b didModifyRange:NSMakeRange(0, length)];

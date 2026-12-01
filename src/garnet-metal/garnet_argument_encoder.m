@@ -795,22 +795,27 @@ static BOOL rdna4_argument_sampler_note_host_write_locked(
 // The mapped bytes and owner metadata become one atomic setter operation for readers.
 GARNET_INTERNAL void rdna4_argument_sampler_store(id buffer, NSUInteger offset, uint64_t value, id sampler) {
     BOOL refine = NO;
+    BOOL wrote = NO;
+    NSRange range = NSMakeRange(offset, sizeof value);
     @synchronized (buffer) {
         uint8_t *bytes = [(id<MTLBuffer>)buffer contents];
         if (!bytes || offset > [buffer length] || sizeof value > [buffer length] - offset) return;
-        NSRange range = NSMakeRange(offset, sizeof value);
         RDNA4ArgumentSamplerOwners *owners = rdna4_argument_sampler_owners(buffer, NO);
         if (owners) refine = rdna4_argument_sampler_note_host_write_locked(owners, range);
         memcpy(bytes + offset, &value, sizeof value);
+        wrote = YES;
         RDNA4ArgumentIncScanCache *incCache = rdna4_argument_inc_cache_for(buffer, NO);
         if (incCache && incCache->ready)
             rdna4_as_inc_cache_mark_dirty(&incCache->cache, (uint64_t)offset, sizeof value);
         if (!owners) owners = rdna4_argument_sampler_owners(buffer, sampler != nil);
-        if (!owners) return;
-        rdna4_argument_sampler_fill_locked(owners, range);
-        if (sampler) owners.slots[@(offset)] = @[@(value), sampler];
-        refine = refine || owners.completed.count != 0;
+        if (owners) {
+            rdna4_argument_sampler_fill_locked(owners, range);
+            if (sampler) owners.slots[@(offset)] = @[@(value), sampler];
+            refine = refine || owners.completed.count != 0;
+        }
     }
+    if (wrote && [buffer isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)buffer rdna4ManagedDual])
+        [(RDNA4Buffer *)buffer didModifyRange:range];
     if (refine) rdna4_argument_sampler_refine(buffer);
 }
 
