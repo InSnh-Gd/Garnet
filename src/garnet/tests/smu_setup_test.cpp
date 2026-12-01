@@ -92,7 +92,8 @@ int main() {
         expect(amdgpu::smu_smc_hw_setup(dev, 0x8002e00000) == kIOReturnSuccess,
                "setup completes with explicit feature-mask fallback");
         size_t hi = messages.size(), lo = messages.size();
-        unsigned ac = 0, enable = 0, hard_uclk = 0, hard_fclk = 0;
+        size_t enable_idx = messages.size(), gfx_max_idx = messages.size(), gfx_min_idx = messages.size();
+        unsigned ac = 0, enable = 0, hard_uclk = 0, hard_fclk = 0, gfx_unclamp_max = 0, gfx_unclamp_min = 0;
         for (size_t i = 0; i < messages.size(); ++i) {
             const auto &m = messages[i];
             if (m.id == amdgpu::PPSMC::NotifyPowerSource) {
@@ -101,7 +102,17 @@ int main() {
             }
             if (m.id == amdgpu::PPSMC::SetAllowedFeaturesMaskHigh) hi = i;
             if (m.id == amdgpu::PPSMC::SetAllowedFeaturesMaskLow) lo = i;
-            if (m.id == amdgpu::PPSMC::EnableAllSmuFeatures) ++enable;
+            if (m.id == amdgpu::PPSMC::EnableAllSmuFeatures) { ++enable; enable_idx = i; }
+            if (m.id == amdgpu::PPSMC::SetSoftMaxByFreq &&
+                m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0xFFFFu)) {
+                ++gfx_unclamp_max;
+                gfx_max_idx = i;
+            }
+            if (m.id == amdgpu::PPSMC::SetSoftMinByFreq &&
+                m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0u)) {
+                ++gfx_unclamp_min;
+                gfx_min_idx = i;
+            }
             if (m.id == amdgpu::PPSMC::SetHardMinByFreq) {
                 if (m.param == ((amdgpu::PPCLK::UCLK << 16) | 1258u)) ++hard_uclk;
                 if ((m.param >> 16) == amdgpu::PPCLK::FCLK) ++hard_fclk;
@@ -113,6 +124,9 @@ int main() {
             expect(lo == messages.size(), "high-word rejection does not send an invalid low-word commit");
         else
             expect(hi < lo && lo < messages.size(), "high feature word precedes low-word commit");
+        expect(gfx_unclamp_max == 1 && gfx_unclamp_min == 1 &&
+               enable_idx < gfx_max_idx && gfx_max_idx < gfx_min_idx,
+               "smc_hw_setup unclamps GFXCLK (SoftMax=65535 then SoftMin=0) after EnableAllSmuFeatures");
         expect(hard_uclk == 1, "UCLK table pins top level (1258 MHz) via SetHardMinByFreq");
         expect(hard_fclk == 0, "FCLK is left unpinned so PMFW keeps low idle SOCCLK/power");
     }
@@ -140,23 +154,82 @@ int main() {
     expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess && pinnedMhz == 1258u,
            "a confirmed hard floor reports the queried top level");
 
-    // Out-of-range frequency is skipped safely without sending a bogus floor.
+    // Out-of-range frequency is skipped safely without sending a bogus UCLK floor,
+    // while boot GFXCLK soft-limit unclamp still runs unconditionally.
     reject_hardmin = false; bad_uclk_freq = true; high_written = false;
     messages.clear();
     expect(amdgpu::smu_smc_hw_setup(dev, 0x8002e00000) == kIOReturnSuccess, "bad UCLK frequency is non-fatal");
-    unsigned any_pin = 0;
-    for (const auto &m : messages)
-        if (m.id == amdgpu::PPSMC::SetHardMinByFreq || m.id == amdgpu::PPSMC::SetSoftMinByFreq) ++any_pin;
-    expect(any_pin == 0, "bad UCLK frequency skips pinning safely");
+    unsigned any_uclk_pin = 0, boot_gfx_max = 0, boot_gfx_min = 0;
+    for (const auto &m : messages) {
+        if ((m.id == amdgpu::PPSMC::SetHardMinByFreq || m.id == amdgpu::PPSMC::SetSoftMinByFreq) &&
+            (m.param >> 16) == amdgpu::PPCLK::UCLK) ++any_uclk_pin;
+        if (m.id == amdgpu::PPSMC::SetSoftMaxByFreq &&
+            m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0xFFFFu)) ++boot_gfx_max;
+        if (m.id == amdgpu::PPSMC::SetSoftMinByFreq &&
+            m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0u)) ++boot_gfx_min;
+    }
+    expect(any_uclk_pin == 0, "bad UCLK frequency skips UCLK pinning safely");
+    expect(boot_gfx_max == 1 && boot_gfx_min == 1, "bad UCLK frequency still emits boot GFXCLK unclamp");
 
-    // Failed EnableAllSmuFeatures skips DPM floor pinning.
+    // Failed EnableAllSmuFeatures skips DPM floor pinning, but STILL clears any
+    // stale warm-reboot GFXCLK soft-max/soft-min clamp unconditionally.
     reject_enable = true; bad_uclk_freq = false; high_written = false;
     messages.clear();
     expect(amdgpu::smu_smc_hw_setup(dev, 0x8002e00000) == kIOReturnSuccess, "disabled DPM setup completes");
     unsigned any_dpm_query = 0;
-    for (const auto &m : messages)
+    boot_gfx_max = 0; boot_gfx_min = 0;
+    for (const auto &m : messages) {
         if (m.id == amdgpu::PPSMC::GetDpmFreqByIndex || m.id == amdgpu::PPSMC::SetHardMinByFreq) ++any_dpm_query;
+        if (m.id == amdgpu::PPSMC::SetSoftMaxByFreq &&
+            m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0xFFFFu)) ++boot_gfx_max;
+        if (m.id == amdgpu::PPSMC::SetSoftMinByFreq &&
+            m.param == ((amdgpu::PPCLK::GFXCLK << 16) | 0u)) ++boot_gfx_min;
+    }
     expect(any_dpm_query == 0, "failed EnableAllSmuFeatures skips DPM clock pinning");
+    expect(boot_gfx_max == 1 && boot_gfx_min == 1,
+           "failed EnableAllSmuFeatures still emits unconditional GFXCLK unclamp");
+
+    // Teardown / shutdown GFXCLK unclamp (stop / WillPowerOff / WillRestart / bringup_teardown):
+    // clears any active idle-dpm Low clamp and synchronizes idleDpm state back to Auto.
+    {
+        amdgpu::DeviceContext tdDev {};
+        amdgpu::SMUContext tdSmu {};
+        tdDev.smuOnline = true;
+        tdSmu.idleDpm.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 0ull, 1000ull, 0ull);
+        tdSmu.idleDpm.currentState = rdna4pwr::IdleDpmGovernor::kStateLow;
+        tdSmu.idleDpm.lowProbePending = true;
+
+        messages.clear();
+        expect(amdgpu::smu_teardown_unclamp_gfxclk(tdDev, tdSmu) == kIOReturnSuccess,
+               "teardown unclamp succeeds when SMU is live");
+        expect(messages.size() == 2u &&
+               messages[0].id == amdgpu::PPSMC::SetSoftMaxByFreq &&
+               messages[0].param == ((amdgpu::PPCLK::GFXCLK << 16) | 0xFFFFu) &&
+               messages[1].id == amdgpu::PPSMC::SetSoftMinByFreq &&
+               messages[1].param == ((amdgpu::PPCLK::GFXCLK << 16) | 0u),
+               "teardown unclamp emits SetSoftMaxByFreq(GFXCLK, 65535) then SetSoftMinByFreq(GFXCLK, 0)");
+        expect(!tdSmu.idleDpm.is_low() && !tdSmu.idleDpm.lowProbePending,
+               "teardown unclamp synchronizes idle-dpm governor state back to Auto");
+
+        // Fail-closed guards: offline SMU, power-quarantined, sleeping, or unverified wake emit zero messages.
+        messages.clear();
+        tdDev.smuOnline = false;
+        expect(amdgpu::smu_teardown_unclamp_gfxclk(tdDev, tdSmu) == kIOReturnNotReady,
+               "teardown unclamp skips offline SMU");
+        tdDev.smuOnline = true;
+        tdDev.gfxoffPowerQuarantined = true;
+        expect(amdgpu::smu_teardown_unclamp_gfxclk(tdDev, tdSmu) == kIOReturnNotReady,
+               "teardown unclamp skips power-quarantined device");
+        tdDev.gfxoffPowerQuarantined = false;
+        tdSmu.sleepPending = true;
+        expect(amdgpu::smu_teardown_unclamp_gfxclk(tdDev, tdSmu) == kIOReturnNotReady,
+               "teardown unclamp skips sleepPending SMU");
+        tdSmu.sleepPending = false;
+        tdSmu.wakeUnverified = true;
+        expect(amdgpu::smu_teardown_unclamp_gfxclk(tdDev, tdSmu) == kIOReturnNotReady,
+               "teardown unclamp skips wakeUnverified SMU");
+        expect(messages.empty(), "all guarded teardown unclamp rejections emit zero SMU traffic");
+    }
 
     // SMU IF 0x2E..0x33 verification and effective GFXCLK decoding.
     expect(!amdgpu::smu_driver_if_verified(0x2Du), "IF 0x2D is below verified range");

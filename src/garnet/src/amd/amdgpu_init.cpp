@@ -832,12 +832,12 @@ kern_return_t bringup_teardown(BringupContext &ctx) {
              (unsigned)ctx.reached, stage_name(ctx.reached));
 
     // (0) Power teardown: idle governor and GFXOFF already unwound above;
-    //     clamp GFXCLK to Low before disabling GFX12 clock gating so unload
-    //     cannot leave an ungated GC in SMUPowerState::Auto.
+    //     unclamp GFXCLK soft limits (SetSoftMax=65535, SetSoftMin=0) so
+    //     unload or warm reboot never leaves a sticky 200 MHz Low cap in PMFW.
     ctx.gfxOffAllowed = false;
     if (ctx.smuOnline && !dev.graphicsPowerQuarantined()) {
-        const kern_return_t pr = smu_set_power_state(dev, SMUPowerState::Low);
-        INIT_LOG("teardown: GFXCLK -> low %s (%#x)",
+        const kern_return_t pr = smu_teardown_unclamp_gfxclk(dev, ctx.smu);
+        INIT_LOG("teardown: GFXCLK unclamp %s (%#x)",
                  pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
     }
     if (ctx.rlc.cg_enabled && dev.ip.isResolved(IPBlock::GC)) {
@@ -1011,7 +1011,7 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
     // during GPU work and drops to SMUPowerState::Low (200 MHz) after 1000 ms idle.
     // Opt-in `garnet-idle-clamp=1` or any failed post-SMU stage clamps GFXCLK to Low.
     if (plan.forceLowClamp) {
-        smu_idle_dpm_stop();
+        smu_idle_dpm_stop(/*unclampGfxclk=*/false);
         if (!ctx.dev->graphicsPowerQuarantined()) {
             kern_return_t pr = smu_set_power_state(*ctx.dev, SMUPowerState::Low);
             if (!ladderOk) {
@@ -1036,7 +1036,7 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
             smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
                                &idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr);
         } else {
-            smu_idle_dpm_stop();
+            smu_idle_dpm_stop(/*unclampGfxclk=*/false);
         }
     } else if (ctx.smuOnline) {
         smu_idle_dpm_start(*ctx.dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
@@ -1082,8 +1082,11 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
         ctx.s3SavedGartPtSize = ctx.gmc.gart_pt_size;
     }
 
-    // 2. Stop software governors, VCN5, and GFXOFF.
-    smu_idle_dpm_stop();
+    // 2. Stop software governors, unclamp GFXCLK, and quiesce VCN5 & GFXOFF.
+    smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    if (ctx.smuOnline && !dev.graphicsPowerQuarantined()) {
+        (void)smu_teardown_unclamp_gfxclk(dev, ctx.smu);
+    }
     const kern_return_t vkr = vcn5::quiesce(ctx);
     if (vkr != kIOReturnSuccess) {
         INIT_LOG("hw_suspend: VCN5 quiesce failed (%#x)", vkr);

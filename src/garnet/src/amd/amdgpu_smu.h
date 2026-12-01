@@ -282,6 +282,8 @@ namespace SMUPowerState {
 
 // *** DANGER *** moves real GFX clocks. See smu_smc_hw_setup's note.
 kern_return_t smu_set_power_state(const DeviceContext &dev, uint32_t state);
+// Unconditionally unclamp GFXCLK soft limits (SetSoftMax=65535, SetSoftMin=0).
+kern_return_t smu_unclamp_gfxclk(const DeviceContext &dev);
 
 // Stage 3C: UCLK hard-min control (0 = unpin hard+soft min; >0 = pin floor)
 // and opt-in SMU GFXOFF (PPSMC::AllowGfxOff / DisallowGfxOff).
@@ -354,7 +356,11 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         bool dpmEnabled, bool idleClamp,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
-void smu_idle_dpm_stop();
+void smu_idle_dpm_stop(bool unclampGfxclk = true);
+// Serialized teardown/shutdown unclamp: sends SetSoftMaxByFreq(GFXCLK, 65535)
+// and SetSoftMinByFreq(GFXCLK, 0) when SMU is live and not quarantined/sleeping,
+// and synchronizes smu.idleDpm state back to Auto.
+kern_return_t smu_teardown_unclamp_gfxclk(const DeviceContext &dev, SMUContext &smu);
 // Notify governor of GFX/KCQ/SDMA submission activity.
 // `canBlock == true` boosts Low -> Auto synchronously (caller must hold no GPU
 // ring/scanout lock); `canBlock == false` updates timestamp lock-free and kicks

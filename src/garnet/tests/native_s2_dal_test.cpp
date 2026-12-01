@@ -67,6 +67,7 @@ struct World {
     std::map<uint32_t, uint32_t> seenCount;
     std::vector<std::pair<uint32_t, uint32_t>> seen;   // every message the PMFW received
     std::vector<uint32_t> ppsmcSeen;
+    std::vector<uint32_t> ppsmcParams;
     bool ppsmcNoReply;
     bool ppsmcUclk;
     uint32_t ppsmcHardReply;
@@ -208,6 +209,7 @@ static void service() {
     if (W.reg[0x16282] != 0u) {
         const uint32_t msg = W.reg[0x16282];
         W.ppsmcSeen.push_back(msg);
+        W.ppsmcParams.push_back(W.reg[0x16292]);
         if (W.ppsmcUclk) {
             W.reg[0x1629a] = amdgpu::SMUResp::OK;
             if (msg == amdgpu::PPSMC::TestMessage && !W.ppsmcBadEcho) ++W.reg[0x16292];
@@ -1480,6 +1482,31 @@ static void b9_display_wake_pmfw() {
         expect(W.ppsmcSeen == std::vector<uint32_t>{
                    PPSMC::GetDpmFreqByIndex, PPSMC::SetSoftMaxByFreq},
                "Peak fallback leaves soft max unclamped and skips hardcoded min pin");
+    }
+
+    SCEN("smu_idle_dpm_stop unclamps GFXCLK soft limits and syncs governor state") {
+        setup();
+        SMUContext smu;
+        amdgpu::smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false, nullptr, nullptr);
+        smu.idleDpm.currentState = rdna4pwr::IdleDpmGovernor::kStateLow;
+        smu.idleDpm.lowProbePending = true;
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        amdgpu::smu_idle_dpm_stop();
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::SetSoftMaxByFreq, PPSMC::SetSoftMinByFreq} &&
+               W.ppsmcParams == std::vector<uint32_t>{
+                   (PPCLK::GFXCLK << 16) | 0xFFFFu,
+                   (PPCLK::GFXCLK << 16) | 0u},
+               "smu_idle_dpm_stop() unclamps GFXCLK SoftMax=65535 then SoftMin=0");
+        expect(!smu.idleDpm.is_low() && !smu.idleDpm.lowProbePending && !amdgpu::smu_idle_dpm_is_low(),
+               "smu_idle_dpm_stop() resets idle-dpm software state to Auto");
+
+        // smu_idle_dpm_stop(false) detaches without touching SMU mailbox.
+        amdgpu::smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false, nullptr, nullptr);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+        expect(W.ppsmcSeen.empty(), "smu_idle_dpm_stop(false) emits zero SMU traffic");
     }
 }
 

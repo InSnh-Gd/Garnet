@@ -216,6 +216,15 @@ static IOReturn smu_set_uclk_hard_min(DeviceContext &dev, unsigned) {
 	return kIOReturnSuccess;
 }
 static bool smu_display_wake_pin_allowed(const SMUContext &smu) { return smu.postWake; }
+static unsigned idleDpmStopCalls = 0;
+static unsigned teardownUnclampCalls = 0;
+static bool unclampedBeforeSmu = false;
+static void smu_idle_dpm_stop(bool = true) { ++idleDpmStopCalls; }
+static IOReturn smu_teardown_unclamp_gfxclk(const DeviceContext &dev, SMUContext &smu) {
+	++teardownUnclampCalls;
+	unclampedBeforeSmu = dev.smuOnline && !dev.graphicsPowerQuarantined() && smu.postWake && !smu.sleepPending;
+	return kIOReturnSuccess;
+}
 static IOReturn smu_repin_uclk_after_wake(DeviceContext &dev, SMUContext &smu, uint32_t version) {
 	++smu.wakePins;
 	if (!smu.postWake || version != 0x660001 || dev.failPin) return kIOReturnNotReady;
@@ -973,6 +982,9 @@ static void wakeSleepAcknowledgement() {
 		rdna4dcn::dmubSuspendCalls = 0;
 		rdna4dcn::dmubSuspendedBeforeSmu = false;
 		amdgpu::vcn5::quiescedBeforeSmu = false;
+		amdgpu::idleDpmStopCalls = 0;
+		amdgpu::teardownUnclampCalls = 0;
+		amdgpu::unclampedBeforeSmu = false;
 		std::thread sleep([&] {
 			GarnetDriver::sleepWakeCallback(&driver, nullptr,
 			    shutdown ? kIOMessageSystemWillPowerOff : kIOMessageSystemWillSleep, nullptr, &transition, 0);
@@ -989,6 +1001,10 @@ static void wakeSleepAcknowledgement() {
 		expect(rdna4dcn::dmubSuspendCalls == 1 && rdna4dcn::dmubSuspendedBeforeSmu,
 		       "DAL DMUB CW4 ring suspends and drains before SMU sleep/shutdown event and ACK");
 		expect(amdgpu::vcn5::quiescedBeforeSmu, "VCN quiesces before the SMU sleep/shutdown event");
+		if (shutdown) {
+			expect(amdgpu::idleDpmStopCalls == 1u && amdgpu::teardownUnclampCalls == 0u,
+			       "quarantined shutdown stops idle-dpm without touching SMU unclamp");
+		}
 		fb.dpmsLock.beforeLock = nullptr;
 		const auto maps = fb.optc.maps;
 		fb.fUclkFloor = AMDGarnetPrimaryFramebuffer::UclkFloor::Unmanaged;
@@ -1003,6 +1019,27 @@ static void wakeSleepAcknowledgement() {
 			expect(fb.optc.maps == maps + 1, "a genuine successful sleep cancellation reopens admission");
 		}
 		activePrimary = nullptr;
+		wakeTransition = nullptr;
+		gSystemDisplayShutdown = false;
+		garnet_primary_fb_resume_system_transitions();
+	}
+
+	// Non-quarantined warm restart must stop idle-dpm and unclamp GFXCLK before SMU shutdown event.
+	{
+		GarnetDriver driver;
+		driver.dev.smuOnline = true;
+		driver.dev.graphicsQuarantined = false;
+		driver.bringup.smu = {false, false, true};
+		gBringup.smu = driver.bringup.smu;
+		WakeTransition transition;
+		wakeTransition = &transition;
+		amdgpu::idleDpmStopCalls = 0;
+		amdgpu::teardownUnclampCalls = 0;
+		amdgpu::unclampedBeforeSmu = false;
+		GarnetDriver::sleepWakeCallback(&driver, nullptr, kIOMessageSystemWillRestart, nullptr, &transition, 0);
+		expect(amdgpu::idleDpmStopCalls == 1u && amdgpu::teardownUnclampCalls == 1u &&
+		       amdgpu::unclampedBeforeSmu,
+		       "warm restart stops idle-dpm and unclamps GFXCLK before SMU shutdown event");
 		wakeTransition = nullptr;
 		gSystemDisplayShutdown = false;
 		garnet_primary_fb_resume_system_transitions();

@@ -25,6 +25,35 @@ int main() {
     static_assert(RDNA4N_ABI_MINOR >= 16u, "minor ABI covers timestamp query");
     static_assert(RDNA4N_SEL_QUERY_TIMESTAMP == 32u, "timestamp selector is 32");
     static_assert(RDNA4N_CAP_TIMESTAMP == (1u << 14), "timestamp capability bit is bit 14");
+    // Upstream Linux smuio_14_0_2_offset.h (Navi 44 GC 12.0.0 + Navi 48 GC 12.0.1):
+    // 0x002d/0x002e are live GOLDEN_TSC_COUNT_{UPPER,LOWER}; 0x0030/0x0031 are
+    // SOC_GOLDEN_TSC_SHADOW_LOWER / SOC_GAP_PWROK (static 0x00044938 / 0x00000001).
+    static_assert(amdgpu::SMUIORegs::GOLDEN_TSC_BASE_IDX == 1,
+                  "SMUIO 14.0.2 Golden TSC lives in segment 1 (BASE_IDX = 1)");
+    static_assert(amdgpu::SMUIORegs::GOLDEN_TSC_COUNT_UPPER == 0x002du,
+                  "SMUIO 14.0.2 regGOLDEN_TSC_COUNT_UPPER must be 0x002d, not 0x0030 shadow");
+    static_assert(amdgpu::SMUIORegs::GOLDEN_TSC_COUNT_LOWER == 0x002eu,
+                  "SMUIO 14.0.2 regGOLDEN_TSC_COUNT_LOWER must be 0x002e, not 0x0031 pwrok");
+
+    // 0. Regression guard: reads live +0x002d/+0x002e counter and ignores static +0x0030/+0x0031.
+    {
+        uint32_t liveLo = 0x10000000u;
+        auto rd = [&](uint32_t reg) -> uint32_t {
+            if (reg == kSmuioSeg1 + 0x002du) return 0x00000007u;
+            if (reg == kSmuioSeg1 + 0x002eu) {
+                liveLo += 10000000u; // +100 ms at 100 MHz
+                return liveLo;
+            }
+            if (reg == kSmuioSeg1 + 0x0030u) return 0x00044938u; // SOC_GOLDEN_TSC_SHADOW_LOWER
+            if (reg == kSmuioSeg1 + 0x0031u) return 0x00000001u; // SOC_GAP_PWROK
+            return 0xFFFFFFFFu;
+        };
+        const auto t1 = read_gpu_timestamp_64(true, false, false, kSmuioSeg1, kRmmioSize, rd);
+        const auto t2 = read_gpu_timestamp_64(true, false, false, kSmuioSeg1, kRmmioSize, rd);
+        check(t1.status == Status::Ok && t2.status == Status::Ok &&
+              (t2.ticks - t1.ticks) == 10000000ull,
+              "SMUIO 14.0.2 Golden TSC reads live +0x002d/+0x002e and advances monotonically");
+    }
 
     // 1. Steady 64-bit read latches in 1 attempt.
     {

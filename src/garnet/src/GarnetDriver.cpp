@@ -2123,7 +2123,12 @@ void GarnetDriver::stop(IOService *provider) {
 		sleepNotifier = nullptr;
 	}
 	if (sleepLock) IOLockLock(sleepLock);
-	if (drained) amdgpu::smu_idle_dpm_stop();
+	if (drained) {
+		amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+		if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+			(void)amdgpu::smu_teardown_unclamp_gfxclk(dev, gBringup.smu);
+		}
+	}
 	const kern_return_t result = drained ? amdgpu::bringup_teardown(gBringup) : kIOReturnBusy;
 	if (sleepLock) IOLockUnlock(sleepLock);
 	if (drained) {
@@ -2381,6 +2386,12 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 			garnet_primary_fb_disarm_fams2_for_sleep(self);
 			rdna4dcn::dmubHandoffSuspend();
 			IOLockLock(self->sleepLock);
+			amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+			if (self->dev.smuOnline && !self->dev.graphicsPowerQuarantined()) {
+				const kern_return_t pr = amdgpu::smu_teardown_unclamp_gfxclk(self->dev, gBringup.smu);
+				RDNA4LOG("shutdown: GFXCLK unclamp %s (%#x)",
+				         pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
+			}
 			const auto videoResult = amdgpu::vcn5::quiesce(gBringup);
 			if (videoResult != kIOReturnSuccess) RDNA4LOG("shutdown: VCN did not quiesce (%#x)", videoResult);
 			(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
@@ -2538,6 +2549,12 @@ IOReturn GarnetDriver::s3SleepInterestCallback(void *target, void *, UInt32 mess
 		garnet_primary_fb_disarm_fams2_for_sleep(self);
 		rdna4dcn::dmubHandoffSuspend();
 		if (self->sleepLock) IOLockLock(self->sleepLock);
+		amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+		if (self->dev.smuOnline && !self->dev.graphicsPowerQuarantined()) {
+			const kern_return_t pr = amdgpu::smu_teardown_unclamp_gfxclk(self->dev, gBringup.smu);
+			RDNA4LOG("shutdown: GFXCLK unclamp %s (%#x)",
+			         pr == kIOReturnSuccess ? "applied" : "FAILED", pr);
+		}
 		(void)amdgpu::vcn5::quiesce(gBringup);
 		(void)amdgpu::gfx_off_power_event(self->dev, gBringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
 		if (self->sleepLock) IOLockUnlock(self->sleepLock);

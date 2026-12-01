@@ -197,10 +197,12 @@ namespace THMRegs {
 // SMUIO v14.0.2 always-on 100 MHz GPU timestamp counter (smuio_14_0_2_offset.h,
 // shared by Navi 44 GC 12.0.0 and Navi 48 GC 12.0.1). Both registers live in
 // IPBlock::SMUIO segment 1 (BASE_IDX = 1, direct BAR5 MMIO).
+// Note: 0x0030/0x0031 are SOC_GOLDEN_TSC_SHADOW_LOWER / SOC_GAP_PWROK on SMUIO 14.0.2
+// (0x0030/0x0031 are only GOLDEN_TSC_COUNT_{UPPER,LOWER} on SMUIO 15.0.0).
 namespace SMUIORegs {
     constexpr int      GOLDEN_TSC_BASE_IDX    = 1;
-    constexpr uint32_t GOLDEN_TSC_COUNT_UPPER = 0x0030;
-    constexpr uint32_t GOLDEN_TSC_COUNT_LOWER = 0x0031;
+    constexpr uint32_t GOLDEN_TSC_COUNT_UPPER = 0x002d;
+    constexpr uint32_t GOLDEN_TSC_COUNT_LOWER = 0x002e;
 }
 
 // MMHUB registers — owns the VRAM/framebuffer location in MC space.

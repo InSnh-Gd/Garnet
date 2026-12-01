@@ -654,6 +654,22 @@ smu_smc_hw_setup(DeviceContext &dev, uint64_t driver_table_mc)
         SMU_LOG("smc_hw_setup: running features = 0x%x_0x%x", hi, lo);
     }
 
+    // 7.5 Unconditionally unclamp GFXCLK soft limits (SetSoftMax=65535,
+    //     SetSoftMin=0) so a stale idle-dpm Low clamp (200 MHz) left across a
+    //     warm reboot never survives into the new boot. Non-fatal if rejected.
+    {
+        const uint32_t maxParam = (PPCLK::GFXCLK << 16) | 0xFFFFu;
+        const uint32_t minParam = (PPCLK::GFXCLK << 16) | 0u;
+        const kern_return_t rMax = smu_send_msg_with_param(
+            dev, PPSMC::SetSoftMaxByFreq, maxParam, nullptr);
+        const kern_return_t rMin = smu_send_msg_with_param(
+            dev, PPSMC::SetSoftMinByFreq, minParam, nullptr);
+        SMU_LOG("smc_hw_setup: unclamp GFXCLK soft-max(65535) kr=0x%x soft-min(0) kr=0x%x",
+                (unsigned)rMax, (unsigned)rMin);
+        (void)rMax;
+        (void)rMin;
+    }
+
     // 8. Pin UCLK to its PMFW-reported top DPM clock (non-fatal).
     //    UEFI GOP hands off 4K@60Hz with a short VBLANK (62 lines, ~460 us)
     //    and a 192 KiB DET0 buffer (~96 us) without DML watermark/SubVP setup,
@@ -995,6 +1011,42 @@ smu_pin_uclk_top(const DeviceContext &dev, uint32_t *outTopMhz)
     const kern_return_t pinned = smu_set_uclk_hard_min(dev, maxMhz);
     if (pinned == kIOReturnSuccess && outTopMhz) *outTopMhz = maxMhz;
     return pinned;
+}
+
+kern_return_t
+smu_unclamp_gfxclk(const DeviceContext &dev)
+{
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    const uint32_t maxParam = (PPCLK::GFXCLK << 16) | 0xFFFFu;
+    const uint32_t minParam = (PPCLK::GFXCLK << 16) | 0u;
+    kern_return_t firstErr = kIOReturnSuccess;
+    const kern_return_t rMax = smu_send_msg_with_param(
+        dev, PPSMC::SetSoftMaxByFreq, maxParam, nullptr);
+    SMU_LOG("unclamp_gfxclk: SetSoftMaxByFreq(GFXCLK,65535) kr=0x%x", (unsigned)rMax);
+    if (rMax != kIOReturnSuccess) firstErr = rMax;
+    const kern_return_t rMin = smu_send_msg_with_param(
+        dev, PPSMC::SetSoftMinByFreq, minParam, nullptr);
+    SMU_LOG("unclamp_gfxclk: SetSoftMinByFreq(GFXCLK,0) kr=0x%x", (unsigned)rMin);
+    if (rMin != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = rMin;
+    return firstErr;
+}
+
+kern_return_t
+smu_teardown_unclamp_gfxclk(const DeviceContext &dev, SMUContext &smu)
+{
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    if (!dev.smuOnline || dev.graphicsPowerQuarantined() ||
+        smu.sleepPending || smu.wakeUnverified) {
+        return kIOReturnNotReady;
+    }
+    const kern_return_t r = smu_unclamp_gfxclk(dev);
+    if (r == kIOReturnSuccess) {
+        smu.idleDpm.currentState = rdna4pwr::IdleDpmGovernor::kStateAuto;
+    }
+    smu.idleDpm.lowProbePending = false;
+    SMU_LOG("teardown: unclamp GFXCLK kr=0x%x", (unsigned)r);
+    return r;
 }
 
 bool smu_display_wake_pin_allowed(const SMUContext &smu)
@@ -1530,7 +1582,7 @@ smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                    IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
                    IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx)
 {
-    smu_idle_dpm_stop();
+    smu_idle_dpm_stop(/*unclampGfxclk=*/false);
 
     if (__atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE) == nullptr) {
         IOLock *l = IOLockAlloc();
@@ -1594,7 +1646,7 @@ smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
 }
 
 void
-smu_idle_dpm_stop()
+smu_idle_dpm_stop(bool unclampGfxclk)
 {
     __atomic_store_n(&gIdleDpmStopping, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
@@ -1623,6 +1675,11 @@ smu_idle_dpm_stop()
     compute_power_stop(true);
     SmuSeq seq;
     if (seq.held) {
+        if (unclampGfxclk && gIdleDpmDev != nullptr && gIdleDpmSmu != nullptr) {
+            (void)smu_teardown_unclamp_gfxclk(*gIdleDpmDev, *gIdleDpmSmu);
+        } else if (gIdleDpmSmu != nullptr) {
+            gIdleDpmSmu->idleDpm.lowProbePending = false;
+        }
         gIdleDpmDev     = nullptr;
         gIdleDpmSmu     = nullptr;
         gIdleDpmBusyFn  = nullptr;
