@@ -97,10 +97,6 @@ inline EmPlan em_init_plan(bool superInitOk, bool haveStampVA) {
 inline bool disp_enabled(const GarnetMetalOps *o) {
     return o && o->abi >= 2u && o->size >= GARNET_METAL_OPS_V2 && (o->disp_flags & GARNET_DISP_F_ON) != 0u && o->disp_hook != nullptr;
 }
-// GarnetDisplayMachine::start: the provider the family's framebuffer walk starts from. The walk (IOAccelDisplayMachine::start, M11H section 3.2) looks only at
-// the children and clients of its argument; our argument is the nub, which has no framebuffer below it (RDNA4FB hangs off the GPU's PCI device). So with display
-// on, a nub argument and a PCI device from the bring-up kext, the walk starts at the PCI device; in every other case at what the family passed (0.0.2 behaviour).
-inline void *dm_walk_provider(bool dispOn, bool providerIsNub, void *provider, void *pci) { return (dispOn && providerIsNub && pci) ? pci : provider; }
 // GarnetAccelerator::newDisplayPipe: our subclass only with display on AND a successful allocation; otherwise the family's own allocation. Never NULL from us
 // (11h.1 correction 4: found_framebuffer stores the pipe without a NULL check).
 enum PipeChoice : uint32_t { kPipeOurs = 1, kPipeFamily = 2 };
@@ -126,17 +122,26 @@ inline NucPlan nuc_plan(uint32_t type, bool auxOn, bool gatePass, const GarnetMe
 constexpr int32_t kIoSuccess = 0, kIoInternalError = (int32_t)0xE00002C9, kIoUnsupported = (int32_t)0xE00002C7, kIoBadArgument = (int32_t)0xE00002C2;
 inline int32_t nuc_result(int32_t rc, bool haveClient) { return rc != kIoSuccess ? rc : (haveClient ? kIoSuccess : kIoInternalError); }
 
+// ---- direct-PCI link and birth-arming (ABI 4) -------------------------------------------------------------------------------------------------------------
+inline bool link_usable(const GarnetMetalOps *o) {
+    return o && o->abi >= 4u && o->size >= GARNET_METAL_OPS_V4 && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;
+}
+struct StartPlan { bool registerSvc; bool unwind; };
+inline StartPlan start_plan(bool familyOk, int32_t preRegRc) {
+    if (!familyOk) return { false, false };
+    if (preRegRc == kIoSuccess) return { true, false };
+    return { false, true };
+}
+
 // ---- the monitor B framebuffer (aux 0.0.4, milestone M5; GarnetFramebuffer design) ----------------------------------------------------------------
 // GarnetFramebuffer answers IOFramebuffer's questions from the IMMUTABLE GarnetDispSnap the bring-up kext took at `fbpublish 2` (GarnetDisplayOps.h). Every answer below is a pure function of the snapshot, host-tested; the class in
 // GarnetAccel.cpp only copies the results into IOKit structures. No register is read or written, nothing is looked up at run time. The shared validators (garnetdisp_ops_check, garnetdisp_snap_valid) are in GarnetDisplayOps.h.
 
-// start: refuse unless EVERYTHING holds, in this order: the kill switch (garnet-aux=0), boot-arg garnet-metal-ws present (any value: that boot gives the DP to the GPU desktop, the monitor B would race it), the provider is a
+// start: refuse unless EVERYTHING holds, in this order: the kill switch (garnet-aux=0), boot-arg garnet-metal-ws enabled (default ON; =0 disables), the provider is a
 // GarnetDisplayNub, the RUNTIME LAYOUT GATE passed (all 13 classes, IOFramebuffer's 350 slots included: on an fb2 boot no accelerator is probed, so the framebuffer must run the gate itself), the ops table is good (magic / ABI / size /
 // hooks), the snapshot hook answered (rc 0) and the snapshot is valid. Only then does the class call IOFramebuffer::start.
 enum FbStart : uint32_t { kFbStartOk = 0, kFbStartAuxOff = 1, kFbStartMetalWs = 2, kFbStartNotNub = 3, kFbStartOps = 4, kFbStartSnapshot = 5, kFbStartLayout = 6 };
-// 0.0.7 (M6 Stage 1a, R1): boot-arg garnet-m6 == 1 (present AND exactly 1) lifts the framebuffers' refusal to start beside garnet-metal-ws: under that latch the GPU desktop composites EVERY display through its own IOPresentment pipe (the
-// bring-up kext's routing guard keeps a monitor B frame off the DP). Without it (the default, and any other value) the refusal is exactly aux 0.0.6's. The verdict function below is unchanged: start() passes it
-// fb_metal_ws_blocks(), which is "garnet-metal-ws present" with the latch OFF and false with it ON.
+constexpr bool metal_ws_on(bool present, uint32_t value) { return !present || value != 0u; }
 constexpr bool m6_on(bool present, uint32_t value) { return present && value == 1u; }
 constexpr bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) { return metalWsPresent && !m6On; }
 inline FbStart fb_start_verdict(bool auxOn, bool metalWsPresent, bool providerIsNub, bool layoutOk, uint32_t opsVerdict, int snapRc, uint32_t snapVerdict) {

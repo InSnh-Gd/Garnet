@@ -5,7 +5,14 @@
 #   tools/native/garnetaccel/tests/plant.sh [first last]     (BRING_ROOT=<bring-up tree root> to compare the two GarnetMetalOps.h copies; default: the tree this script lives in)
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-BRING="${BRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
+if [ -n "${BRING_ROOT:-}" ]; then
+  case "$BRING_ROOT" in
+    /*) BRING="$BRING_ROOT" ;;
+    *)  BRING="$(cd "$HERE/$BRING_ROOT" && pwd)" ;;
+  esac
+else
+  BRING="$(cd "$HERE/../.." && pwd)"
+fi
 SCR="${TMPDIR:-/tmp}/garnetaccel-plant.$$"
 trap 'rm -rf "$SCR"' EXIT
 escaped=0; total=0
@@ -62,8 +69,8 @@ D=src/garnet_accel_display_impl.inc
 P=src/garnetaccel_pure.h
 control
 # ---- kill switch ----
-plant 1 $S "ORDERING: the kill switch is checked AFTER the nub check in probe" '	GARNET_AUX_ENTER(nullptr);
-	if (!garnet_provider_is_nub(provider)) return nullptr;      // nub only: never a PCI device' '	if (!garnet_provider_is_nub(provider)) return nullptr;      // nub only: never a PCI device
+plant 1 $S "ORDERING: the kill switch is checked AFTER the PCI provider check in probe" '	GARNET_AUX_ENTER(nullptr);
+	if (!garnet_provider_is_pci(provider)) return nullptr;      // IOPCIDevice provider only (no IOPCIFamily link)' '	if (!garnet_provider_is_pci(provider)) return nullptr;      // IOPCIDevice provider only (no IOPCIFamily link)
 	GARNET_AUX_ENTER(nullptr);'
 plant 2 $S "newEventMachine has no kill switch" '	GARNET_AUX_ENTER(nullptr);
 	return OSTypeAlloc(GarnetEventMachine);' '	return OSTypeAlloc(GarnetEventMachine);'
@@ -91,8 +98,8 @@ plant 13 $P "FAIL-OPEN: zero slots is a vacuous PASS" '    if (nslots == 0) { r.
 plant 14 $P "the gate stops after the first slot" '    for (uint32_t i = 0; i < nslots; ++i) {' '    for (uint32_t i = 0; i < 1 && i < nslots; ++i) {'
 plant 15 $P "the class size check accepts any size" 'inline bool size_ok(uint32_t have, uint32_t want) { return have == want; }' 'inline bool size_ok(uint32_t have, uint32_t want) { return have != 0 || want == 0; }'
 plant 16 $S "probe does not run the layout gate" '	if (!garnet_layout_gate()) return nullptr;                  // fail closed' '	(void)garnet_layout_gate;'
-plant 17 $S "start does not require the gate" '	if (!gOps || !garnet_provider_is_nub(provider) || gGateState != 1) return false;' '	if (!gOps || !garnet_provider_is_nub(provider)) return false;'
-plant 18 $S "probe accepts any provider (a PCI device)" '	if (!garnet_provider_is_nub(provider)) return nullptr;      // nub only: never a PCI device
+plant 17 $S "start does not require the gate" '	if (!gOps || !driver || !garnet_provider_is_pci(provider) || gGateState != 1) return false;' '	if (!gOps || !driver || !garnet_provider_is_pci(provider)) return false;'
+plant 18 $S "probe accepts any provider (non-PCI)" '	if (!garnet_provider_is_pci(provider)) return nullptr;      // IOPCIDevice provider only (no IOPCIFamily link)
 ' ''
 plant 19 $S "the gate result is not cached fail-closed (a FAIL is retried as unchecked)" '	OSCompareAndSwap(0, ok ? 1 : 2, &gGateState);' '	OSCompareAndSwap(0, 1, &gGateState);'
 # ---- ops ----
@@ -135,14 +142,14 @@ public:' 'class GarnetTask : public IOAccelTask {
 public:
 	virtual void extra();'
 plant 38 $S "the aux kext writes a register" '	uint8_t *cfg = (uint8_t *)this + 0xc88;' '	uint8_t *cfg = (uint8_t *)this + 0xc88; (void)"WREG32";'
-plant 39 $S "the aux kext gains a PCI call" '	if (!o) return nullptr;
-	// Static config check' '	if (!o) return nullptr;
+plant 39 $S "the aux kext gains a PCI call" '	if (!o || !link_usable(o)) { if (drv) drv->release(); return nullptr; }
+	// Static config check' '	if (!o || !link_usable(o)) { if (drv) drv->release(); return nullptr; }
 	(void)"configWrite";
 	// Static config check'
 plant 40 $S "a log line per event" 'static inline void garnet_trace(' 'static inline void garnet_log_all() { GARNET_LOG("a"); GARNET_LOG("b"); GARNET_LOG("c"); GARNET_LOG("d"); GARNET_LOG("e"); GARNET_LOG("f"); }
 static inline void garnet_trace('
 # ---- personality / identity ----
-plant 41 tests/../Info.plist "the personality matches a PCI device" '<string>GarnetMetalNub</string>' '<string>IOPCIDevice</string>'
+plant 41 tests/../Info.plist "the personality reverts to GarnetMetalNub" '<string>IOPCIDevice</string>' '<string>GarnetMetalNub</string>'
 plant 42 Info.plist "an IOResources personality (runs at every boot)" '<key>IOProbeScore</key>' '<key>IOResourceMatch</key>
 			<string>IOKit</string>
 			<key>IOProbeScore</key>'
@@ -159,7 +166,7 @@ plant 46 Info.plist "IOMatchCategory changes" '<key>IOMatchCategory</key>
 plant 47 Info.plist "the kext is required at boot" '<key>OSBundleLibraries</key>' '<key>OSBundleRequired</key>
 	<string>Local-Root</string>
 	<key>OSBundleLibraries</key>'
-plant 48 src/GarnetMetalOps.h "the ops header differs from the bring-up kext's copy" '#define GARNET_METAL_ABI         3u' '#define GARNET_METAL_ABI         3u
+plant 48 src/GarnetMetalOps.h "the ops header differs from the bring-up kext's copy" '#define GARNET_METAL_ABI              4u' '#define GARNET_METAL_ABI              4u
 /* drift */'
 plant 49 Makefile "make does not run the gates" 'python3 gates/gate_link.py $(EXEC) $(BUILD)/accel.o
 	python3 gates/layout_gate_host.py $(EXEC)' 'true'
@@ -184,9 +191,6 @@ plant 63 $P "an OLD ops table (abi 1) is treated as display ON" 'return o && o->
 plant 64 $P "a 120-byte ops table is read past its end (the size is not checked)" 'return o && o->abi >= 2u && o->size >= GARNET_METAL_OPS_V2 &&' 'return o && o->abi >= 2u &&'
 plant 65 $P "display ON without the flag the bring-up kext latched" '(o->disp_flags & GARNET_DISP_F_ON) != 0u && o->disp_hook != nullptr;' 'o->disp_hook != nullptr;'
 plant 66 $P "display ON without a display hook (a NULL call)" '(o->disp_flags & GARNET_DISP_F_ON) != 0u && o->disp_hook != nullptr;' '(o->disp_flags & GARNET_DISP_F_ON) != 0u;'
-plant 67 $P "the display-machine walk starts at the PCI device even when the argument is not the nub" 'return (dispOn && providerIsNub && pci) ? pci : provider;' 'return (dispOn && pci) ? pci : provider;'
-plant 68 $P "the display-machine walk is redirected with display OFF" 'return (dispOn && providerIsNub && pci) ? pci : provider;' 'return (providerIsNub && pci) ? pci : provider;'
-plant 69 $P "a NULL PCI device is substituted for the nub" 'return (dispOn && providerIsNub && pci) ? pci : provider;' 'return (dispOn && providerIsNub) ? pci : provider;'
 plant 70 $P "newDisplayPipe picks our pipe although the allocation failed (would return NULL)" 'return (dispOn && allocated) ? kPipeOurs : kPipeFamily;' 'return dispOn ? kPipeOurs : kPipeFamily;'
 plant 71 $P "newDisplayPipe picks our pipe with display OFF" 'return (dispOn && allocated) ? kPipeOurs : kPipeFamily;' 'return allocated ? kPipeOurs : kPipeFamily;'
 plant 72 $S "newDisplayPipe has no family fallback (a failed allocation returns NULL)" '	IOAccelDisplayPipe *p = ours ? (IOAccelDisplayPipe *)mine : IOGraphicsAccelerator2::newDisplayPipe();' '	IOAccelDisplayPipe *p = (IOAccelDisplayPipe *)mine;'
@@ -196,9 +200,6 @@ plant 74 $S "the display hook is asked with display OFF" '	if (!gCtx || !disp_en
 	return gOps->disp_hook(' '	if (!gCtx) return false;
 	return gOps->disp_hook('
 plant 75 $S "the display trampolines ask the generic vhook" 'return gOps->disp_hook(gCtx, cls, slot, self, a, n, r) == 1;' 'return gOps->vhook(gCtx, cls, slot, self, a, n, r) == 1;'
-plant 76 $D "display-machine start has no kill switch" '	GARNET_AUX_ENTER(IOAccelDisplayMachine::start(provider));
-' ''
-plant 77 $D "display-machine start substitutes the PCI device for any provider" 'dm_walk_provider(on, garnet_provider_is_nub((IOService *)(void *)provider), (void *)provider, pci)' 'dm_walk_provider(on, true, (void *)provider, pci)'
 plant 78 $S "slot 277 has no kill switch" '	GARNET_AUX_ENTER((uint64_t)0);
 	uint64_t a[6] = { (uint64_t)(uintptr_t)txn' '	uint64_t a[6] = { (uint64_t)(uintptr_t)txn'
 plant 79 $S "slot 277 falls back to the wrong family slot" 'garnet_ztvfam_IOAccelDisplayPipe[2 + 277]' 'garnet_ztvfam_IOAccelDisplayPipe[2 + 276]'
@@ -315,8 +316,8 @@ plant 144 Info.plist "the short version stays 0.0.4" '<key>CFBundleShortVersionS
 	<string>0.0.4</string>'
 plant 145 INSTALL.md "the install path is the old one" '/Library/Extensions/GarnetAccel-0.0.5.kext && sudo chown' '/Library/Extensions/GarnetAccel-0.0.4.kext && sudo chown'
 plant 146 INSTALL.md "the 0.0.5 section suggests kmutil install --update-all" '    Kill switch at any time: boot-arg `garnet-aux=0` (a '"'"'GRNT'"'"' open on the accelerator then returns kIOReturnUnsupported).' '    sudo kmutil install --update-all'
-plant 147 src/GarnetMetalOps.h "the ops header drifts from the bring-up copy (a changed offset comment)" '/* 144 */
-};' '/* 148 */
+plant 147 src/GarnetMetalOps.h "the ops header drifts from the bring-up copy (a changed offset comment)" '/* 152 */
+};' '/* 156 */
 };'
 plant 148 $S "newUserClient forgets to set the trace (the open leaves no line)" '	garnet_trace(GARNET_TR_NATIVE_OPEN, (uint64_t)(uint32_t)out, (uint64_t)(uintptr_t)uc);
 ' ''
@@ -367,6 +368,33 @@ plant 175 src/kmod_info.c 'kmod_info still says 0.0.6' '"0.1.2"' '"0.0.6"'
 plant 176 $D 'the M6 latch is read twice in start' 'const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);' 'const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On); uint32_t m6w = 0; (void)PE_parse_boot_argn("garnet-m6", &m6w, sizeof(m6w));'
 plant 177 INSTALL.md 'the 0.0.7 section suggests kmutil install --update-all' '    Kill switch at any time: boot-arg `garnet-aux=0` (both framebuffers refuse to start). With garnet-m6=1 they START' '    sudo kmutil install --update-all
     Kill switch at any time: boot-arg `garnet-aux=0` (both framebuffers refuse to start). With garnet-m6=1 they START'
+
+# ---- direct-PCI ABI 4 link, birth-arming, and metal_ws_on ----
+plant 178 $S "start calls registerService before pre_register" '	const int32_t rc = gOps->pre_register(gCtx, this);
+	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
+	const StartPlan p = start_plan(true, rc);
+	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	registerService();' '	registerService();
+	const int32_t rc = gOps->pre_register(gCtx, this);
+	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
+	const StartPlan p = start_plan(true, rc);
+	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }'
+plant 179 $S "non-zero pre_register still registers (unwind skipped)" '	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }' '	(void)p;'
+plant 180 $P "start_plan registers on non-zero pre_register" '    if (preRegRc == kIoSuccess) return { true, false };' '    (void)preRegRc; return { true, false };'
+plant 181 $S "probe skips link_usable" '	if (!o || !link_usable(o)) { if (drv) drv->release(); return nullptr; }' '	if (!o) { if (drv) drv->release(); return nullptr; }'
+plant 182 $P "link_usable ignores ABI 4" '    return o && o->abi >= 4u && o->size >= GARNET_METAL_OPS_V4 && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;' '    return o && o->size >= GARNET_METAL_OPS_V4 && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;'
+plant 183 $P "link_usable ignores size (reads past V3 table)" '    return o && o->abi >= 4u && o->size >= GARNET_METAL_OPS_V4 && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;' '    return o && o->abi >= 4u && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;'
+plant 184 $P "link_usable ignores GARNET_CAP_PRE_REGISTER" '    return o && o->abi >= 4u && o->size >= GARNET_METAL_OPS_V4 && cap_has(o, GARNET_CAP_PRE_REGISTER) && o->pre_register != nullptr;' '    return o && o->abi >= 4u && o->size >= GARNET_METAL_OPS_V4 && o->pre_register != nullptr;'
+plant 185 Info.plist "GarnetAccelerator personality loses IOPropertyMatch" '			<key>IOPropertyMatch</key>
+			<dict>
+				<key>Garnet,AccelLink</key>
+				<true/>
+			</dict>
+' ''
+plant 186 Info.plist "IOPCIPrimaryMatch drifts from Garnet.kext" '<string>0x75501002 0x75511002 0x75901002</string>' '<string>0x75501002 0x75901002</string>'
+plant 187 $D "metal_ws_on reverted to presence-only" '	const bool metalWsArg = metal_ws_on(PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv)), wsv);' '	const bool metalWsArg = PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv));'
+plant 188 $P "metal_ws_on treats garnet-metal-ws=0 as ON" 'constexpr bool metal_ws_on(bool present, uint32_t value) { return !present || value != 0u; }' 'constexpr bool metal_ws_on(bool present, uint32_t value) { (void)present; (void)value; return true; }'
+plant 189 $S "probe drops the driver-category lookup" '	IOService *drv = garnet_copy_driver(provider);' '	IOService *drv = provider;'
 
 echo "plants: $total run, $escaped escaped/failed"
 [ "$escaped" -eq 0 ]

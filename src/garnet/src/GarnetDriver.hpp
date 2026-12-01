@@ -49,8 +49,11 @@ class GarnetDriver : public IOService {
 public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool       start(IOService *provider) override;
+	bool       willTerminate(IOService *provider, IOOptionBits options) override;
 	void       stop(IOService *provider) override;
 	void       free() override;
+	IOReturn   callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+	                                void *param1, void *param2, void *param3, void *param4) override;
 
 	uint32_t   registerPrimaryFramebuffer(IOService *fb, const rdna4peer::PrimaryView &candidate,
 	                                      rdna4peer::Snapshot *outSnapshot = nullptr,

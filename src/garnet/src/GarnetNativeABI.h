@@ -66,8 +66,8 @@ enum {
     RDNA4N_SEL_MODE_HOLD     = 17,  /* ABI 1.7 (0.0.609): in: [0] max hold ms (0 = 120000; 1000..300000) [1] flags (RDNA4N_HOLD_F_*)   struct out: rdna4n_mode_result (512 B). Row 120 only. Runs the whole row-120 trial (same preconditions, apply, settle, 3 s rate window, judged) and, when that is a clean PASS so far, RETURNS with the mode HELD (verdict RDNA4N_MODE_V_HELD, the entry snapshot) instead of dwelling; blocks up to ~20 s. Any other outcome returns the trial's ordinary verdict (DENIED or a failure, already restored). */
     RDNA4N_SEL_MODE_RELEASE  = 18,  /* ABI 1.7: in: [0] flags (RDNA4N_REL_F_QUERY = report only)   struct out: rdna4n_mode_result (512 B). Ends the hold (any session may call it), waits for the whole end sequence (scanout plane back to the console FIRST, then the timing restore + verify, then the clock release) and returns the FINAL result; with QUERY it returns the entry snapshot (verdict HELD) while held and never ends anything. DENIED with deny 25 when no hold ran. Blocks up to ~30 s. */
     RDNA4N_SEL_COUNT_1_7     = 19,
-    RDNA4N_SEL_METAL_NUB_PUBLISH  = 19,  /* ABI 1.8 (0.0.610): in: [0] flags (0)   out: [0] state (1 = published) [1] nub registry entry ID [2] RDNA4_METAL_ABI [3] sizeof(GarnetMetalOps). Needs Hello. Refused unless boot-arg garnet-metal=1, a native boot with S1b POSITIVE PASS, not HUNG, no nub yet (verdicts: Unsupported / NotReady / ExclusiveAccess / Busy). Never done at boot. */
-    RDNA4N_SEL_METAL_NUB_WITHDRAW = 20,  /* ABI 1.8: in: [0] flags (0)   out: [0] previous state. Needs Hello only. Terminates the nub (and with it the aux accelerator under it). NotFound with no nub. */
+    RDNA4N_SEL_METAL_NUB_PUBLISH  = 19,  /* reserved; unsupported (GarnetAccelerator attaches directly to IOPCIDevice) */
+    RDNA4N_SEL_METAL_NUB_WITHDRAW = 20,  /* reserved; unsupported */
     RDNA4N_SEL_COUNT_1_8     = 21,
     /* ---- ABI 1.9 (kext 0.0.612): host-memory import, milestone #11 step 11c. Needs Hello first. ---- */
     RDNA4N_SEL_BO_IMPORT_HOST = 21, /* in: [0] host VA (4 KiB aligned, in the CALLER's address space) [1] size (4 KiB multiple, 1 page .. 64 MiB) [2] flags (0, or with [3] != 0 the GemVa vm flags R/W/X/MTYPE of the mapping) [3] GPU VA to map at (0 = do not map: map later with GemVa MAP on the handle, as RADV does)
@@ -230,7 +230,7 @@ struct rdna4n_info {                 /* 192 B */
 #define RDNA4N_CAP_GFX12_DCC      (1u << 5)   /* GFX12 PTE.DCC (bit 58) enabled for NO_CPU_ACCESS VRAM BOs with RDNA4N_GEM_GFX12_DCC (kill-switch: garnet-dcc=0) */
 #define RDNA4N_CAP_ASYNC_COMPUTE  (1u << 6)   /* Dedicated MEC async compute ring (RDNA4N_HW_IP_COMPUTE, seqno bit 62 tag; kill-switch: garnet-async-compute=0) */
 #define RDNA4N_CAP_VCN_UNIFIED    (1u << 7)
-#define RDNA4N_INFO_READY         (1u << 8)   /* ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1 (not HUNG) */
+#define RDNA4N_INFO_READY         (1u << 8)   /* ABI 1.14: GarnetAccelerator linked and Garnet,Ready == 1 (not HUNG) */
 #define RDNA4N_INFO_DISPLAY_ACTIVE (1u << 9)  /* ABI 1.14: primary display pipe armed (isHeadless == NO) */
 #define RDNA4N_INFO_KILL_SWITCH   (1u << 10)  /* ABI 1.14: kernel kill switch active (synced with /private/tmp/garnet-off) */
 #define RDNA4N_CAP_CHIP_INFO      (1u << 11)

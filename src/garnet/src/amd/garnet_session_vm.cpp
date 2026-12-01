@@ -4,6 +4,7 @@
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "../webkit_mmap_hook.hpp"
+#include "../GarnetAccelLink.hpp"
 
 namespace amdgpu {
 
@@ -595,7 +596,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
                (vcn5::submit_mask(c) ? RDNA4N_CAP_VCN_UNIFIED : 0u) |
                (hung_now() ? RDNA4N_INFO_HUNG : 0u) | (native_s1b_state().positivePass ? RDNA4N_INFO_S1B_POSITIVE : 0u) |
                (native_s1b_state().gate == kGateOn ? RDNA4N_INFO_NATIVE_BOOT : 0u) |
-               ((garnetmetal_ready() && !hung_now()) ? RDNA4N_INFO_READY : 0u) |
+               ((garnet_accel_link::ready() && !hung_now()) ? RDNA4N_INFO_READY : 0u) |
                (rdna4disp_pipe_armed() ? RDNA4N_INFO_DISPLAY_ACTIVE : 0u) |
                (n1c_kill_switch() ? RDNA4N_INFO_KILL_SWITCH : 0u) |
                (vtEnabled ? RDNA4N_INFO_VT_ENABLED : 0u) |

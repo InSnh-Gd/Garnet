@@ -18,7 +18,8 @@ import tempfile
 
 
 FP_SCHEMA = "garnet-layout-fingerprint-v1"
-VARIANTS_SCHEMA = "garnet-accel-variants-v1"
+VARIANTS_SCHEMA = "garnet-accel-variants-v2"
+ACCEL_METAL_ABI = 4
 RELEASE_TARGETS = {
     "navi44": "1002:7590",
     "navi48": "1002:7550",
@@ -358,6 +359,8 @@ def verify_standalone_kext(kext_path, expected_bundle, expected_id, expected_exe
     version = info.get("CFBundleVersion")
     if not version:
         raise IdentityError("{} bundle has no CFBundleVersion".format(prefix))
+    if expected_id == ACCEL_ID:
+        verify_accel_personality(info)
     output = {
         "{}.bundle".format(prefix): kext.name,
         "{}.identifier".format(prefix): info["CFBundleIdentifier"],
@@ -370,6 +373,34 @@ def verify_standalone_kext(kext_path, expected_bundle, expected_id, expected_exe
     }
     for key, value in output.items():
         print("{}={}".format(key, value))
+
+
+def verify_accel_personality(info):
+    pers = info.get("IOKitPersonalities")
+    if not isinstance(pers, dict):
+        raise IdentityError("accel Info.plist missing IOKitPersonalities")
+    ga = pers.get("GarnetAccelerator")
+    if not isinstance(ga, dict):
+        raise IdentityError("accel Info.plist missing GarnetAccelerator personality")
+    if ga.get("IOProviderClass") != "IOPCIDevice":
+        raise IdentityError(
+            "GarnetAccelerator IOProviderClass must be IOPCIDevice, got {!r}".format(
+                ga.get("IOProviderClass")
+            )
+        )
+    pm = ga.get("IOPropertyMatch")
+    if not isinstance(pm, dict) or pm.get("Garnet,AccelLink") is not True:
+        raise IdentityError(
+            "GarnetAccelerator IOPropertyMatch must require Garnet,AccelLink=true"
+        )
+
+
+def _check_variant_metal_abi(entry, context):
+    abi = entry.get("metalAbi")
+    if isinstance(abi, bool) or abi != ACCEL_METAL_ABI:
+        raise IdentityError(
+            "{} requires metalAbi == {}, got {!r}".format(context, ACCEL_METAL_ABI, abi)
+        )
 
 
 def command_garnet(args):
@@ -850,6 +881,7 @@ def command_verify_release_payload(args):
         sid = entry.get("shortId", "")
         if not re.fullmatch(r"[0-9a-f]{64}", lid) or sid != lid[:16]:
             raise IdentityError("invalid variant entry: {!r}".format(entry))
+        _check_variant_metal_abi(entry, "variants/index.json entry {}".format(sid))
         if lid in seen_lids or sid in seen_sids:
             raise IdentityError("duplicate variant entry in variants/index.json: {}".format(lid))
         seen_lids.add(lid)
@@ -934,6 +966,7 @@ def command_merge_variants(args):
         sid = item.get("shortId", "")
         if not re.fullmatch(r"[0-9a-f]{64}", lid) or sid != lid[:16]:
             raise IdentityError("invalid payload variant entry: {!r}".format(item))
+        _check_variant_metal_abi(item, "payload variant entry {}".format(sid))
         variants_by_lid[lid] = dict(item)
         short_to_lid[sid] = lid
     if default_lid not in variants_by_lid:
@@ -951,6 +984,7 @@ def command_merge_variants(args):
         if extra_idx.get("schema") != VARIANTS_SCHEMA:
             raise IdentityError("unexpected extra variants/index.json schema: {!r}".format(extra_idx.get("schema")))
         for item in extra_idx.get("variants", []):
+            _check_variant_metal_abi(item, "extra variants/index.json entry {}".format(item.get("shortId", "")))
             lid = item.get("layoutId")
             builds = item.get("verifiedBuilds", [])
             if isinstance(lid, str) and isinstance(builds, list):
@@ -1011,6 +1045,7 @@ def command_merge_variants(args):
         variants_by_lid[lid] = {
             "layoutId": lid,
             "shortId": sid,
+            "metalAbi": ACCEL_METAL_ABI,
             "accelBundleRelPath": "variants/{}/{}".format(sid, ACCEL_KEXT),
             "fingerprintRelPath": "variants/{}/layout-fingerprint.json".format(sid),
             "verifiedBuilds": sorted(set(extra_builds)),

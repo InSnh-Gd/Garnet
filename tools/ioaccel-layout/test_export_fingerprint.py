@@ -123,9 +123,10 @@ class ExportFingerprintTest(unittest.TestCase):
             self.assertNotIn("/home/", raw_text)
 
             idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            self.assertEqual(idx["schema"], "garnet-accel-variants-v1")
+            self.assertEqual(idx["schema"], "garnet-accel-variants-v2")
             self.assertEqual(idx["defaultVariant"], fp["layoutId"])
             self.assertEqual(len(idx["variants"]), 1)
+            self.assertEqual(idx["variants"][0]["metalAbi"], 4)
             self.assertEqual(idx["variants"][0]["verifiedBuilds"], ["25G332"])
 
     def test_layout_id_changes_on_size_or_symbol_mutation(self):

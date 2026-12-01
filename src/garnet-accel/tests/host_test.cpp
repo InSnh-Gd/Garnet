@@ -92,16 +92,19 @@ static void a1_source(const std::string &root) {
         if (first) guarded++;
     }
     expect(guarded >= 20, "at least 20 entry points carry the kill switch");
-    // the ordering inside probe: kill switch, nub check, layout gate, ops, config check, only then the family
+    // the ordering inside probe: kill switch, PCI provider check, layout gate, driver lookup, ops, link_usable, config check, only then the family
     {
         const size_t a = src.find("IOService *GarnetAccelerator::probe("); const size_t e = src.find("\n}\n", a); const std::string b = src.substr(a, e - a);
-        const size_t ks = b.find("GARNET_AUX_ENTER"), nb = b.find("garnet_provider_is_nub"), lg = b.find("garnet_layout_gate()"), op = b.find("garnet_get_ops"), ic = b.find("garnet_initCfg"), pc = b.find("populate_config"), fam = b.find("IOService::probe(");
-        expect(ks != std::string::npos && nb != std::string::npos && lg != std::string::npos && op != std::string::npos && ic != std::string::npos && pc != std::string::npos && fam != std::string::npos, "probe has all its steps");
-        expect(ks < nb && nb < lg && lg < op && op < ic && ic < pc && pc < fam, "ORDER in probe: kill switch < nub-only < layout gate < ops < family config defaults < config check < the family");
+        const size_t ks = b.find("GARNET_AUX_ENTER"), pp = b.find("garnet_provider_is_pci"), lg = b.find("garnet_layout_gate()"), dr = b.find("garnet_copy_driver"), op = b.find("garnet_get_ops"), lu = b.find("link_usable(o)"), ic = b.find("garnet_initCfg"), pc = b.find("populate_config"), fam = b.find("IOService::probe(");
+        expect(ks != std::string::npos && pp != std::string::npos && lg != std::string::npos && dr != std::string::npos && op != std::string::npos && lu != std::string::npos && ic != std::string::npos && pc != std::string::npos && fam != std::string::npos, "probe has all its steps");
+        expect(ks < pp && pp < lg && lg < dr && dr < op && op < lu && lu < ic && ic < pc && pc < fam, "ORDER in probe: kill switch < PCI provider < layout gate < driver lookup < ops < link_usable < family config defaults < config check < the family");
         expect(b.find("return nullptr;") != std::string::npos && b.find("if (!garnet_layout_gate()) return nullptr;") != std::string::npos, "a failed layout gate refuses the match");
         const size_t sa = src.find("bool GarnetAccelerator::start("); const size_t se = src.find("\n}\n", sa); const std::string s = src.substr(sa, se - sa);
-        expect(s.find("gGateState != 1") != std::string::npos && s.find("GARNET_AUX_ENTER") < s.find("IOGraphicsAccelerator2::start("), "start: kill switch first, never starts unless the gate passed");
-        expect(s.find("registerService()") > s.find("IOGraphicsAccelerator2::start("), "start: registerService only after the family start");
+        const size_t sks = s.find("GARNET_AUX_ENTER"), sfam = s.find("IOGraphicsAccelerator2::start("), spr = s.find("gOps->pre_register("), ssp = s.find("start_plan("), sunw = s.find("IOGraphicsAccelerator2::stop("), sreg = s.find("registerService()");
+        expect(sks != std::string::npos && sfam != std::string::npos && spr != std::string::npos && ssp != std::string::npos && sunw != std::string::npos && sreg != std::string::npos, "start has all its steps");
+        expect(s.find("gGateState != 1") != std::string::npos && s.find("!driver") != std::string::npos && sks < sfam, "start: kill switch first, never starts unless driver and gate passed");
+        expect(sfam < spr && spr < ssp && ssp < sunw && sunw < sreg, "ORDER in start: family start < pre_register < start_plan < unwind stop < registerService");
+        expect(s.find("if (p.unwind)") != std::string::npos && s.find("if (p.unwind)") < sunw, "start unwinds via IOGraphicsAccelerator2::stop when start_plan requests unwind");
     }
     {   // the kill switch reads garnet-aux; aux 0.0.4 adds exactly ONE more boot-arg, garnet-metal-ws, read only by GarnetFramebuffer::start (that boot gives the DP to the GPU desktop)
         expect_u("the aux kext reads exactly three boot-args (0.0.7: garnet-aux, garnet-metal-ws, garnet-m6)", count_of(src, "PE_parse_boot_argn("), 3);
@@ -193,12 +196,13 @@ static void a3_source(const std::string &root) {
     // every hook of the required set is called from the kext (the check and the calls agree)
     for (const char *h : { "gOps->device_open(", "gOps->device_close(", "gOps->populate_config(", "gOps->stamp_memory(", "gOps->stamp_va(", "gOps->task_window(" }) expect(src.find(h) != std::string::npos, (std::string("the kext calls the required hook ") + h).c_str());
     expect(src.find("ops_check(o)") != std::string::npos && src.find("if (v != kOpsOk)") != std::string::npos, "garnet_get_ops refuses an unacceptable table");
-    { const std::string b = body_of(src, "static const GarnetMetalOps *garnet_get_ops(IOService *nub) {"); expect(b.find("callPlatformFunction(fn, /*waitForFunction=*/false,") != std::string::npos && b.find("rc != kIOReturnSuccess") != std::string::npos, "the ops are fetched with waitForFunction=false and compared to kIOReturnSuccess"); }
+    { const std::string b = body_of(src, "static const GarnetMetalOps *garnet_get_ops(IOService *drv) {"); expect(b.find("callPlatformFunction(fn, /*waitForFunction=*/false,") != std::string::npos && b.find("rc != kIOReturnSuccess") != std::string::npos, "the ops are fetched with waitForFunction=false and compared to kIOReturnSuccess"); }
+    { const std::string b = body_of(src, "static IOService *garnet_copy_driver(IOService *provider) {"); expect(b.find("copyClientWithCategory(") != std::string::npos && b.find("GARNET_METAL_DRIVER_CATEGORY") != std::string::npos, "garnet_copy_driver looks up the GarnetDriver sibling via copyClientWithCategory"); }
     expect(src.find("config_keep(gOps != nullptr, rc)") != std::string::npos && src.find("c[i] = (uint8_t)(np >> (8 * i));") != std::string::npos && src.find("c[i] = 0") == std::string::npos, "populateAccelConfig on a refusal writes a static NON-NULL name (never NULL)");
     { const size_t a = src.find("void GarnetAccelerator::populateAccelConfig("); const std::string b = src.substr(a, src.find("\n}\n", a) - a);
       expect(b.find("device_close(ctx)") != std::string::npos && b.find("stampVA = nullptr") != std::string::npos && b.find("gCtx = nullptr") != std::string::npos, "and tears the device down: stamp VA and ctx cleared so the event machine init fails");
       expect(src.find("kFallbackName[] = \"garnetaccel\"") != std::string::npos, "the fallback name is a static string of the aux kext"); }
-    { const size_t a = src.find("void GarnetAccelerator::free()"); const std::string b = src.substr(a, src.find("\n}\n", a) - a); expect(b.find("gCtx = nullptr") != std::string::npos, "free() clears the global device context"); }
+    { const size_t a = src.find("void GarnetAccelerator::free()"); const std::string b = src.substr(a, src.find("\n}\n", a) - a); expect(b.find("gCtx = nullptr") != std::string::npos && b.find("driver->release()") != std::string::npos, "free() clears the global device context and releases driver"); }
     expect(src.find("factory_allowed(gOps != nullptr, m, GARNET_FACT_SYSMEMORY)") != std::string::npos && src.find("factory_allowed(gOps != nullptr, m, GARNET_FACT_MEMORYMAP)") != std::string::npos, "the optional factories are gated by the bring-up kext's mask");
     expect(src.find("mm_result(gOps != nullptr, have, rc)") != std::string::npos, "the memory-map hooks fail closed");
     expect(src.find("return ok ? OSTypeAlloc(GarnetSysMemory) : nullptr;") != std::string::npos && src.find("return ok ? OSTypeAlloc(GarnetMemoryMap) : nullptr;") != std::string::npos, "an optional object is created only when the factory is allowed");
@@ -249,7 +253,15 @@ static void a4_em(const std::string &root) {
 }
 
 // ---- A5 ------------------------------------------------------------------------------------------------------------------------------------------------
-static void a5_thin(const std::string &root) {
+static std::string plist_key_string(const std::string &section, const std::string &key) {
+    const std::string needle = "<key>" + key + "</key>";
+    const size_t k = section.find(needle);
+    if (k == std::string::npos) return "";
+    const size_t s1 = section.find("<string>", k + needle.size());
+    const size_t s2 = s1 == std::string::npos ? std::string::npos : section.find("</string>", s1 + 8);
+    return (s1 == std::string::npos || s2 == std::string::npos) ? "" : section.substr(s1 + 8, s2 - (s1 + 8));
+}
+static void a5_thin(const std::string &root, const std::string &bringRoot) {
     const std::string src = slurp(root + "/src/GarnetAccel.cpp") + "\n" + slurp(root + "/src/garnet_accel_display_impl.inc"), pure = slurp(root + "/src/garnetaccel_pure.h");
     // no value that belongs to the bring-up kext
     for (const char *lit : { "0x480000", "0x2000000000", "0x100000000008", "0x40004000", "0x10000000a", "AMD Radeon", "Garnet Accelerator", "0x400000000", "0xFFFFFFFFFF000", "inTaskWithPhysicalMask", "IOBufferMemoryDescriptor" })
@@ -270,14 +282,29 @@ static void a5_thin(const std::string &root) {
     // no virtual is introduced by a leaf class (the gate would also catch it at run time and link time): no `virtual` keyword in the file outside comments
     { size_t p = 0; int n = 0; while ((p = src.find("virtual ", p)) != std::string::npos) { const size_t ls = src.rfind('\n', p); if (src.substr(ls + 1, p - ls - 1).find("//") == std::string::npos) n++; p += 8; } expect_u("no leaf class declares a `virtual`", n, 0); }
     expect(src.find("#include \"garnet_gate.inc\"") != std::string::npos && src.find("GARNET_FWD_DEFS_IOGraphicsAccelerator2(GarnetAccelerator)") != std::string::npos, "the gate tables and the forwarders come from the generated files");
-    // the personality
+    // the personality: direct IOPCIDevice match gated by IOPropertyMatch{Garnet,AccelLink: true}, IOPCIPrimaryMatch byte-equal to Garnet.kext
     const std::string plist = slurp(root + "/Info.plist");
-    expect(plist.find("<string>GarnetMetalNub</string>") != std::string::npos && plist.find("<key>IOProviderClass</key>") != std::string::npos, "the personality matches the nub");
-    expect(plist.find("IOPCIDevice") == std::string::npos && plist.find("IOPCIMatch") == std::string::npos && plist.find("IOResources") == std::string::npos && plist.find("IOResourceMatch") == std::string::npos, "no PCI match and no IOResources personality (nothing runs at boot)");
-    expect(plist.find("<key>IOMatchCategory</key>\n\t\t\t<string>IOAccelerator</string>") != std::string::npos, "IOMatchCategory IOAccelerator");
-    expect(plist.find("<string>GarnetAccelerator</string>") != std::string::npos && plist.find("<key>MetalPluginName</key>\n\t\t\t<string>GarnetMetal</string>") != std::string::npos && plist.find("<string>GarnetDevice</string>") != std::string::npos, "the accelerator class and the Metal plugin names");
-    expect(plist.find("<key>IOProbeScore</key>\n\t\t\t<integer>1000</integer>") != std::string::npos, "IOProbeScore 1000");
-    expect_u("exactly three personalities (0.0.6: the accelerator and the framebuffer twice, index 1 = the monitor B and index 2 = the monitor A)", count_of(plist, "<key>IOClass</key>"), 3);
+    const size_t ga = plist.find("<key>GarnetAccelerator</key>"), ge = plist.find("<key>OSBundleLibraries</key>");
+    const std::string accP = (ga != std::string::npos && ge != std::string::npos) ? plist.substr(ga, ge - ga) : "";
+    expect(accP.find("<key>IOProviderClass</key>\n\t\t\t<string>IOPCIDevice</string>") != std::string::npos, "GarnetAccelerator personality matches IOPCIDevice directly");
+    expect(accP.find("<key>IOPropertyMatch</key>\n\t\t\t<dict>\n\t\t\t\t<key>Garnet,AccelLink</key>\n\t\t\t\t<true/>\n\t\t\t</dict>") != std::string::npos, "GarnetAccelerator personality is gated by IOPropertyMatch{Garnet,AccelLink: true}");
+    expect(plist.find("GarnetMetalNub") == std::string::npos && plist.find("IOResources") == std::string::npos && plist.find("IOResourceMatch") == std::string::npos, "no GarnetMetalNub and no IOResources personality");
+    expect(accP.find("<key>IOMatchCategory</key>\n\t\t\t<string>IOAccelerator</string>") != std::string::npos, "IOMatchCategory IOAccelerator");
+    expect(accP.find("<string>GarnetAccelerator</string>") != std::string::npos && accP.find("<key>MetalPluginName</key>\n\t\t\t<string>GarnetMetal</string>") != std::string::npos && accP.find("<string>GarnetDevice</string>") != std::string::npos, "the accelerator class and the Metal plugin names");
+    expect(accP.find("<key>IOProbeScore</key>\n\t\t\t<integer>1000</integer>") != std::string::npos, "IOProbeScore 1000");
+    const std::string accPciMatch = plist_key_string(accP, "IOPCIPrimaryMatch");
+    expect(!accPciMatch.empty(), "GarnetAccelerator carries IOPCIPrimaryMatch");
+    {
+        const std::string drvPlist = slurp(bringRoot + "/src/garnet/Info.plist");
+        if (drvPlist.empty()) std::printf("NOTE: src/garnet/Info.plist not readable under %s\n", bringRoot.c_str());
+        else {
+            const size_t da = drvPlist.find("<key>GarnetDriver</key>");
+            const std::string drvP = da == std::string::npos ? "" : drvPlist.substr(da);
+            const std::string drvPciMatch = plist_key_string(drvP, "IOPCIPrimaryMatch");
+            expect(!drvPciMatch.empty() && accPciMatch == drvPciMatch, "GarnetAccelerator IOPCIPrimaryMatch is byte-equal to Garnet.kext GarnetDriver entry");
+        }
+    }
+    expect_u("exactly three personalities (the accelerator and the two GarnetFramebuffer entries)", count_of(plist, "<key>IOClass</key>"), 3);
 }
 
 // ---- A6 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -309,9 +336,10 @@ static void a6_plist(const std::string &root, const std::string &bringRoot) {
 static int d_hook(void *, uint32_t, uint32_t, void *, const uint64_t *, uint32_t, uint64_t *) { return 1; }
 static void *d_pci(void *) { return (void *)(uintptr_t)0x1234; }
 static std::string body_of(const std::string &src, const std::string &head) { const size_t a = src.find(head); if (a == std::string::npos) return ""; const size_t e = src.find("\n}\n", a); return src.substr(a, e == std::string::npos ? std::string::npos : e - a); }
+static int32_t o_prereg(void *, void *) { return 0; }
 static void a7_display(const std::string &root) {
-    GarnetMetalOps o = good_ops(); o.disp_flags = GARNET_DISP_F_ON; o.disp_hook = d_hook; o.pci_device = d_pci;
-    expect_u("the table we test is ABI 3 and 152 bytes", o.abi * 1000u + o.size, 3152);
+    GarnetMetalOps o = good_ops(); o.disp_flags = GARNET_DISP_F_ON; o.disp_hook = d_hook; o.pci_device = d_pci; o.pre_register = o_prereg;
+    expect_u("the table we test is ABI 4 and 160 bytes", o.abi * 1000u + o.size, 4160);
     expect(disp_enabled(&o), "ABI 2, full size, the ON flag and the hook: display ON");
     { GarnetMetalOps x = o; x.abi = 1; expect(!disp_enabled(&x), "an ABI-1 table is display OFF, whatever its later bytes say"); }
     { GarnetMetalOps x = o; x.size = GARNET_METAL_OPS_MIN; expect(!disp_enabled(&x), "a 120-byte table is display OFF"); }
@@ -334,12 +362,38 @@ static void a7_display(const std::string &root) {
         ASAN_UNPOISON_MEMORY_REGION(buf + GARNET_METAL_OPS_MIN, sizeof(GarnetMetalOps) - GARNET_METAL_OPS_MIN);
         std::free(buf);
     }
-    // the walk provider: only display on + a nub argument + a PCI device substitutes
-    void *nub = (void *)(uintptr_t)0x100, *pci = (void *)(uintptr_t)0x200;
-    for (int m = 0; m < 8; ++m) {
-        const bool on = m & 1, isNub = m & 2, havePci = m & 4;
-        void *got = dm_walk_provider(on, isNub, nub, havePci ? pci : nullptr);
-        expect(got == ((on && isNub && havePci) ? pci : nub), "dm_walk_provider: the PCI device only with display on, a nub argument and a PCI device");
+    // link_usable (ABI 4) and start_plan truth tables
+    {
+        GarnetMetalOps lo = good_ops();
+        lo.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER;
+        lo.pre_register = o_prereg;
+        expect(link_usable(&lo), "ABI 4 table with cap and pre_register is link_usable");
+        expect(!link_usable(nullptr), "null table is not link_usable");
+        { GarnetMetalOps x = lo; x.abi = 3; expect(!link_usable(&x), "ABI 3 is not link_usable"); }
+        { GarnetMetalOps x = lo; x.size = GARNET_METAL_OPS_V3; expect(!link_usable(&x), "152-byte table is not link_usable"); }
+        { GarnetMetalOps x = lo; x.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN; expect(!link_usable(&x), "missing GARNET_CAP_PRE_REGISTER is not link_usable"); }
+        { GarnetMetalOps x = lo; x.pre_register = nullptr; expect(!link_usable(&x), "null pre_register is not link_usable"); }
+        { GarnetMetalOps x = lo; x.abi = 5; x.size = GARNET_METAL_OPS_V4 + 16; expect(link_usable(&x), "newer append-only table stays link_usable"); }
+        alignas(8) static uint8_t v3buf[sizeof(GarnetMetalOps)];
+        GarnetMetalOps v3 = lo; v3.abi = 3; v3.size = GARNET_METAL_OPS_V3;
+        std::memcpy(v3buf, &v3, GARNET_METAL_OPS_V3);
+        ASAN_POISON_MEMORY_REGION(v3buf + GARNET_METAL_OPS_V3, sizeof(GarnetMetalOps) - GARNET_METAL_OPS_V3);
+        expect(!link_usable((const GarnetMetalOps *)v3buf), "152-byte V3 table: link_usable never reads past byte 152");
+        uint32_t four = 4; std::memcpy(v3buf + 4, &four, 4);
+        expect(!link_usable((const GarnetMetalOps *)v3buf), "abi=4 with size=152: link_usable never reads past byte 152");
+        ASAN_UNPOISON_MEMORY_REGION(v3buf + GARNET_METAL_OPS_V3, sizeof(GarnetMetalOps) - GARNET_METAL_OPS_V3);
+    }
+    {
+        StartPlan p = start_plan(false, 0);
+        expect(!p.registerSvc && !p.unwind, "start_plan: failed family start neither registers nor unwinds");
+        p = start_plan(false, -1);
+        expect(!p.registerSvc && !p.unwind, "start_plan: failed family start ignores pre_register rc");
+        p = start_plan(true, kIoSuccess);
+        expect(p.registerSvc && !p.unwind, "start_plan: family ok + pre_register 0 registers without unwind");
+        p = start_plan(true, -1);
+        expect(!p.registerSvc && p.unwind, "start_plan: family ok + pre_register -1 unwinds and never registers");
+        p = start_plan(true, 1);
+        expect(!p.registerSvc && p.unwind, "start_plan: family ok + pre_register 1 unwinds and never registers");
     }
     expect(pipe_choice(true, true) == kPipeOurs && pipe_choice(true, false) == kPipeFamily && pipe_choice(false, true) == kPipeFamily && pipe_choice(false, false) == kPipeFamily,
            "pipe_choice: ours only with display on and a successful allocation, else the family's own pipe");
@@ -351,10 +405,7 @@ static void a7_display(const std::string &root) {
         expect(on != std::string::npos && al != std::string::npos && ch != std::string::npos && fb != std::string::npos && on < al && al < ch && ch < fb, "newDisplayPipe: display check < our allocation < pipe_choice < the family fallback");
         expect(b.find("on ? OSTypeAlloc(GarnetDisplayPipe) : nullptr") != std::string::npos, "our subclass is allocated only with display on");
         expect(b.find("return nullptr") == std::string::npos && b.find("return p;") != std::string::npos, "newDisplayPipe never returns NULL of its own (found_framebuffer stores it unchecked)"); }
-    {   const std::string b = body_of(src, "GARNET_R_IOAccelDisplayMachine_267 GarnetDisplayMachine::start(");
-        expect(!b.empty() && b.find("GARNET_AUX_ENTER(IOAccelDisplayMachine::start(provider));") != std::string::npos, "display-machine start: the kill switch passes the family's own argument through");
-        expect(b.find("(on && gCtx && gOps->pci_device) ? gOps->pci_device(gCtx) : nullptr") != std::string::npos && b.find("dm_walk_provider(on, garnet_provider_is_nub(") != std::string::npos, "display-machine start: the getter is asked only with display on and the substitution is the pure decision");
-        expect(b.find("return IOAccelDisplayMachine::start((IOPCIDevice *)use);") != std::string::npos, "display-machine start: the family's own start does the walk"); }
+    expect(src.find("GarnetDisplayMachine::start(") == std::string::npos, "GarnetDisplayMachine inherits family start directly on IOPCIDevice");
     {   const std::string b = body_of(src, "static bool garnet_disp_vhook(");
         expect(b.find("if (!gCtx || !disp_enabled(gOps)) return false;") != std::string::npos && b.find("gOps->disp_hook(gCtx, cls, slot, self, a, n, r) == 1") != std::string::npos,
                "garnet_disp_vhook: display off = not handled (-> the family's slot); only a return of exactly 1 is handled"); }
@@ -364,8 +415,8 @@ static void a7_display(const std::string &root) {
         expect(src.find("__attribute__((naked)) void GarnetDisplayPipe::_vslot277() { __asm__(\"jmp _garnet_dp_perform\"); }") != std::string::npos, "slot 277 is a bare tail jump (rdi/rsi untouched)"); }
     expect(src.find("GARNET_TR_DEFS_GarnetDisplayPipe(GarnetDisplayPipe)") != std::string::npos && src.find("GARNET_META(GarnetDisplayPipe, IOAccelDisplayPipe)") != std::string::npos, "the display pipe class is defined and its trampolines instantiated");
     expect(lv.find("'GarnetDisplayPipe':       ('GARNET_VC_DISPLAYPIPE',  {267: 'base', 278: 'base', 279: 'base'}, 'garnet_disp_vhook')") != std::string::npos, "leaves: 267 / 278 / 279 hooked through garnet_disp_vhook, the family's own slot by default");
-    expect(lv.find("('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277])") != std::string::npos && lv.find("[183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos && lv.find("('GarnetDisplayMachine','IOAccelDisplayMachine',    [267])") != std::string::npos,
-           "leaves: the hand overrides 277 (pipe), 329 (newDisplayPipe), 267 (display-machine start)");
+    expect(lv.find("('GarnetDisplayPipe',   'IOAccelDisplayPipe',       [277])") != std::string::npos && lv.find("[183, 184, 18, 322, 348, 329, 239, 238])") != std::string::npos && lv.find("('GarnetDisplayMachine','IOAccelDisplayMachine',    [])") != std::string::npos,
+           "leaves: the hand overrides 277 (pipe), 329 (newDisplayPipe), and DisplayMachine has no start override");
     expect(lv.find("HAND = {'GarnetEventMachine': [35], 'GarnetDisplayPipe': [277]}") != std::string::npos, "leaves: slot 277 of the display pipe is hand written (HAND), never generated from its placeholder declaration");
     expect(lv.find("EXPECT_CLASSES = 13") != std::string::npos && lv.find("def expected_slots(") != std::string::npos, "leaves.py pins 13 classes and derives slot totals dynamically via expected_slots()");
     {   const std::string g = body_of(src, "static bool garnet_layout_gate() {");
@@ -447,6 +498,7 @@ static void a8_framebuffer(const std::string &root) {
     expect_u("start: priority metal-ws > nub", fb_start_verdict(true, true, false, false, GARNET_DOV_MAGIC, -1, GARNET_DSV_MC), kFbStartMetalWs);
     expect_u("start: priority nub > ops", fb_start_verdict(true, false, false, false, GARNET_DOV_MAGIC, -1, GARNET_DSV_MC), kFbStartNotNub);
     // ---- 0.0.7 (M6 Stage 1a, R1): boot-arg garnet-m6 lifts the metal-ws refusal and ONLY that
+    expect(metal_ws_on(false, 0) && metal_ws_on(false, 1) && !metal_ws_on(true, 0) && metal_ws_on(true, 1) && metal_ws_on(true, 2) && metal_ws_on(true, 0xFFFFFFFFu), "metal_ws_on: default ON when absent or non-zero, OFF only on garnet-metal-ws=0");
     expect(!m6_on(false, 1) && m6_on(true, 1) && !m6_on(true, 0) && !m6_on(true, 2) && !m6_on(true, 0xFFFFFFFFu), "R1: garnet-m6 is on only when present AND exactly 1");
     expect(fb_metal_ws_blocks(true, false) && !fb_metal_ws_blocks(true, true) && !fb_metal_ws_blocks(false, false) && !fb_metal_ws_blocks(false, true), "R1: metal-ws blocks the framebuffer unless the M6 latch is on");
     expect_u("R1: metal-ws present, latch OFF -> refused (aux 0.0.6's behaviour)", fb_start_verdict(true, fb_metal_ws_blocks(true, m6_on(false, 0)), true, true, GARNET_DOV_OK, 0, GARNET_DSV_OK), kFbStartMetalWs);
@@ -541,6 +593,7 @@ static void a8_framebuffer(const std::string &root) {
       expect(b.find("snap = s; dops = o;") > rf, "the snapshot is stored only after the verdict");
       // 0.0.7: the M6 latch is read right after metal-ws and BEFORE the layout gate; `metalWs` (the name every later line uses) is the pure fb_metal_ws_blocks of the two
       const size_t m6 = b.find("PE_parse_boot_argn(\"garnet-m6\""), mw = b.find("const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);");
+      expect(b.find("const bool metalWsArg = metal_ws_on(PE_parse_boot_argn(\"garnet-metal-ws\", &wsv, sizeof(wsv)), wsv);") != std::string::npos, "GarnetFramebuffer::start evaluates garnet-metal-ws through metal_ws_on (default ON, =0 disables)");
       expect(m6 != std::string::npos && mw != std::string::npos && ws < m6 && m6 < mw && mw < nb && b.find("const bool m6On = m6_on(PE_parse_boot_argn(\"garnet-m6\", &m6v, sizeof(m6v)), m6v);") != std::string::npos, "0.0.7: ORDER: metal-ws read < garnet-m6 read < metalWs = fb_metal_ws_blocks(...) < the nub class check, and the latch goes through the pure m6_on"); }
     { const std::string b = body_of(src, "IODeviceMemory *GarnetFramebuffer::getApertureRange(");
       expect(b.find("fb_aperture(&snap, aperture == kIOFBSystemAperture, &phys, &len)") != std::string::npos && b.find("IODeviceMemory::withRange(") != std::string::npos && b.find("return nullptr;") != std::string::npos, "getApertureRange: system aperture only, from the snapshot"); }
@@ -601,8 +654,8 @@ static int32_t o_native(void *, void *, void *, void *, uint32_t, void **h) { if
 static void a9_native_open(const std::string &root, const std::string &bring) {
     // the type constant, the capability, the table shape
     expect_u("the type constant is 'GRNT'", GARNET_METAL_UC_GARNETN, 0x47524E54u);
-    expect_u("ops ABI 3", GARNET_METAL_ABI, 3); expect_u("152 bytes", sizeof(GarnetMetalOps), 152); expect_u("native_open at 144", offsetof(GarnetMetalOps, native_open), 144);
-    expect_u("the capability is bit 1", GARNET_CAP_NATIVE_OPEN, 2);
+    expect_u("ops ABI 4", GARNET_METAL_ABI, 4); expect_u("160 bytes", sizeof(GarnetMetalOps), 160); expect_u("native_open at 144", offsetof(GarnetMetalOps, native_open), 144); expect_u("pre_register at 152", offsetof(GarnetMetalOps, pre_register), 152);
+    expect_u("the capability is bit 1", GARNET_CAP_NATIVE_OPEN, 2); expect_u("pre_register capability is bit 2", GARNET_CAP_PRE_REGISTER, 4);
     // native_open_usable: every way a table can fail to carry a usable hook
     GarnetMetalOps good = good_ops(); good.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN; good.native_open = o_native;
     expect(native_open_usable(&good), "a good ABI-3 table with the capability and the hook is usable");
@@ -678,7 +731,7 @@ static void a9_native_open(const std::string &root, const std::string &bring) {
       expect(sec.find("kmutil load -p /Library/Extensions/GarnetAccel-0.0.5.kext") != std::string::npos && sec.find("backup/auxkc-pre-0.0.5") != std::string::npos, "the 0.0.5 section: back up the aux KC, one load at the new path"); }
     // the two GarnetMetalOps.h copies
     { const std::string a = slurp(root + "/src/GarnetMetalOps.h"), c = slurp(bring + "/src/garnet/src/GarnetMetalOps.h");
-      expect(!a.empty() && !c.empty() && a == c, "the aux and bring-up copies of GarnetMetalOps.h are byte-identical (ABI 3)"); }
+      expect(!a.empty() && !c.empty() && a == c, "the aux and bring-up copies of GarnetMetalOps.h are byte-identical (ABI 4)"); }
 }
 
 // ---- A10 (aux 0.0.6, Run B): the monitor A as display index 2 ------------------------------------------------------------------------------------------------------
@@ -759,7 +812,7 @@ static void a11_m6_install(const std::string &root) {
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string bring = argc > 2 ? argv[2] : root;
-    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root);
+    a1_kill_switch(); a1_source(root); a2_gate(); a3_ops(); a3_source(root); a3b_tramp(root); a4_em(root); a5_thin(root, bring); a6_plist(root, bring); a7_display(root); a8_framebuffer(root); a9_native_open(root, bring); a10_mona_framebuffer(root); a11_m6_install(root);
     std::printf("garnetaccel host_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

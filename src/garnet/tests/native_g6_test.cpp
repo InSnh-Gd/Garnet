@@ -106,13 +106,14 @@ static void r2_verdict() {
 
 // ---- R3 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void r3_ops(const std::string &root) {
-    expect_u("ops ABI is 3", GARNET_METAL_ABI, 3); expect_u("the oldest accepted ABI stays 1", GARNET_METAL_ABI_MIN, 1);
-    expect_u("ABI 1 is 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144 bytes", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152 bytes", GARNET_METAL_OPS_V3, 152);
-    expect_u("sizeof(GarnetMetalOps)", sizeof(GarnetMetalOps), 152);
+    expect_u("ops ABI is 4", GARNET_METAL_ABI, 4); expect_u("the oldest accepted ABI stays 1", GARNET_METAL_ABI_MIN, 1);
+    expect_u("ABI 1 is 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144 bytes", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152 bytes", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160 bytes", GARNET_METAL_OPS_V4, 160);
+    expect_u("sizeof(GarnetMetalOps)", sizeof(GarnetMetalOps), 160);
     expect_u("native_open sits right after the ABI-2 members", offsetof(GarnetMetalOps, native_open), 144);
+    expect_u("pre_register sits right after native_open", offsetof(GarnetMetalOps, pre_register), 152);
     expect_u("disp_flags still at 120", offsetof(GarnetMetalOps, disp_flags), 120);
-    expect_u("the capability bit is 1 << 1 (VHOOK stays 1 << 0)", GARNET_CAP_NATIVE_OPEN, 2); expect_u("VHOOK is bit 0", GARNET_CAP_VHOOK, 1);
-    expect_u("kOpsCaps carries both", garnetmetal::kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN);
+    expect_u("the capability bit is 1 << 1 (VHOOK stays 1 << 0)", GARNET_CAP_NATIVE_OPEN, 2); expect_u("VHOOK is bit 0", GARNET_CAP_VHOOK, 1); expect_u("PRE_REGISTER is bit 2", GARNET_CAP_PRE_REGISTER, 4);
+    expect_u("kOpsCaps carries all three", garnetmetal::kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER);
     expect_u("the user-client type constant equals the ABI's 'GRNT'", GARNET_METAL_UC_GARNETN, GARNETN_UC_TYPE);
     expect_u("the type is the four bytes 'GRNT'", GARNET_METAL_UC_GARNETN, 0x47524E54u);
     expect_u("trace event 15 is the native open", GARNET_TR_NATIVE_OPEN, 15);
@@ -124,11 +125,11 @@ static void r3_ops(const std::string &root) {
 // ---- R4 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void r4_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/src/";
-    const std::string cli = slurp(K + "GarnetNativeClient.cpp"), clih = slurp(K + "GarnetNativeClient.hpp"), nub = slurp(K + "GarnetMetalNub.cpp"), nubh = slurp(K + "GarnetMetalNub.hpp"), br = slurp(K + "GarnetDriver.cpp");
-    expect(!cli.empty() && !clih.empty() && !nub.empty() && !br.empty(), "the sources are readable");
+    const std::string cli = slurp(K + "GarnetNativeClient.cpp"), clih = slurp(K + "GarnetNativeClient.hpp"), lnk = slurp(K + "GarnetAccelLink.cpp"), lnkh = slurp(K + "GarnetAccelLink.hpp"), br = slurp(K + "GarnetDriver.cpp");
+    expect(!cli.empty() && !clih.empty() && !lnk.empty() && !br.empty(), "the sources are readable");
     // the class name and base: WindowServer's sandbox wants an IOAccel* name, WebKit's GPU process denies IOAccelerationUserClient by name
     expect(clih.find("class IOAccelGarnetNativeClient : public IOUserClient {") != std::string::npos, "the class keeps its name and derives from IOUserClient");
-    expect(clih.find("IOAccelerationUserClient") == std::string::npos && cli.find("IOAccelerationUserClient") == std::string::npos && nub.find("IOAccelerationUserClient") == std::string::npos, "nothing in the kext names IOAccelerationUserClient");
+    expect(clih.find("IOAccelerationUserClient") == std::string::npos && cli.find("IOAccelerationUserClient") == std::string::npos && lnk.find("IOAccelerationUserClient") == std::string::npos, "nothing in the kext names IOAccelerationUserClient");
     // create
     expect(clih.find("static IOReturn create(GarnetDriver *owner, IOService *attachTo, rdna4native::policy::Route route, task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,") != std::string::npos, "create takes the owner, the service to attach to and the route");
     const std::string cr = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::create(");
@@ -145,7 +146,7 @@ static void r4_pins(const std::string &root) {
     const std::string st = fn_body(cli, "bool IOAccelGarnetNativeClient::start(IOService *provider) {");
     expect(!st.empty() && st.find("rdna4native::policy::start_provider_ok(route, isOwner, isAccel)") != std::string::npos, "start asks start_provider_ok(route, ...)");
     expect(st.find("provider == static_cast<IOService *>(owner) && OSDynamicCast(GarnetDriver, provider) != nullptr") != std::string::npos, "start: the owner identity is the GarnetDriver that created the client");
-    expect(st.find("provider == GarnetMetalNub::registeredAccelerator()") != std::string::npos, "start: the accelerator identity is GarnetMetalNub::registeredAccelerator()");
+    expect(st.find("provider == garnet_accel_link::accelerator()") != std::string::npos, "start: the accelerator identity is garnet_accel_link::accelerator()");
     expect(st.find("provider != nullptr") != std::string::npos && st.find("return false;") != std::string::npos && st.find("super::start(provider)") != std::string::npos && st.find("return false;") < st.find("super::start(provider)"), "start refuses before the base class starts");
     // externalMethod: the route check precedes the role checks and returns NotPrivileged
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
@@ -155,30 +156,30 @@ static void r4_pins(const std::string &root) {
     expect_u("route_selector_ok is the only route test", count_of(ext, "route_selector_ok("), 1u);
     expect(clih.find("rdna4native::policy::Route route { rdna4native::policy::kRouteBringup };") != std::string::npos, "the route defaults to the Bringup route (the old behaviour)");
     // the Bringup entry point
-    expect(br.find("IOAccelGarnetNativeClient::create(this, this, rdna4native::policy::kRouteBringup, owningTask, securityID, type, properties, handler)") != std::string::npos && count_of(br, "IOAccelGarnetNativeClient::create(") == 1u, "GarnetDriver::newUserClient creates on the Bringup route with itself, and is the only caller besides the nub hook");
-    expect_u("the nub hook is the only other caller of create", count_of(nub, "IOAccelGarnetNativeClient::create("), 1u);
+    expect(br.find("IOAccelGarnetNativeClient::create(this, this, rdna4native::policy::kRouteBringup, owningTask, securityID, type, properties, handler)") != std::string::npos && count_of(br, "IOAccelGarnetNativeClient::create(") == 1u, "GarnetDriver::newUserClient creates on the Bringup route with itself, and is the only caller besides the link hook");
+    expect_u("the link hook is the only other caller of create", count_of(lnk, "IOAccelGarnetNativeClient::create("), 1u);
     // the hook
-    const std::string op = fn_body(nub, "int32_t op_native_open(");
+    const std::string op = fn_body(lnk, "int32_t op_native_open(");
     expect(!op.empty(), "op_native_open found");
     expect(op.find("IOAccelGarnetNativeClient::create(owner, static_cast<IOService *>(accel), rdna4native::policy::kRouteAccelerator, (task_t)task, securityID, type, nullptr, &uc)") != std::string::npos, "the hook creates the SAME client class on the accelerator route, attached to `accel`");
-    expect(op.find("garnetmetal::native_open_verdict(type == GARNET_METAL_UC_GARNETN, live, isAccel, nub != nullptr)") != std::string::npos, "the hook decides with native_open_verdict");
+    expect(op.find("garnetmetal::native_open_verdict(type == GARNET_METAL_UC_GARNETN, live, isAccel, linkLive && owner != nullptr)") != std::string::npos, "the hook decides with native_open_verdict");
     expect(op.find("accel == d->accel") != std::string::npos && op.find("d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE)") != std::string::npos && op.find("d->magic == kDevMagic") != std::string::npos, "identity: the ctx is the live device and `accel` is the one device_open saw");
     expect(op.find("return (int32_t)rc;") != std::string::npos && op.find("return (int32_t)v;") != std::string::npos && op.find("rc == kIOReturnSuccess)") != std::string::npos, "the hook returns IOReturn values (rc / v), compared with kIOReturnSuccess where it must branch");
     expect(op.find("return 1;") == std::string::npos && op.find("return true;") == std::string::npos && op.find("return rc ==") == std::string::npos && op.find("return !") == std::string::npos, "the hook never returns a bool-shaped value");
-    { const size_t pLock = op.find("IOLockLock(gLock);"), pUnl = op.find("IOLockUnlock(gLock);"), pCreate = op.find("IOAccelGarnetNativeClient::create("), pRel = op.find("nub->release();", pCreate);
-      expect(pLock != std::string::npos && pUnl != std::string::npos && pCreate != std::string::npos && pLock < pUnl && pUnl < pCreate && pCreate < pRel, "gLock is dropped BEFORE create (the client lock is taken inside it; hungLatched takes gLock under that lock), and the nub reference is released after");
-      expect(op.find("nub->retain()") != std::string::npos && count_of(op, "IOLockLock(gLock)") == 1u, "the nub is retained under the lock, the lock is taken once"); }
+    { const size_t pLock = op.find("IOLockLock(gLock);"), pUnl = op.find("IOLockUnlock(gLock);"), pCreate = op.find("IOAccelGarnetNativeClient::create("), pRel = op.find("owner->release();", pCreate);
+      expect(pLock != std::string::npos && pUnl != std::string::npos && pCreate != std::string::npos && pLock < pUnl && pUnl < pCreate && pCreate < pRel, "gLock is dropped BEFORE create, and the owner reference is released after");
+      expect(op.find("owner->retain()") != std::string::npos && count_of(op, "IOLockLock(gLock)") == 1u, "the owner is retained under the lock, the lock is taken once"); }
     expect(op.find("*handler = uc;") != std::string::npos && op.find("*handler = uc;") > op.find("rc == kIOReturnSuccess"), "*handler is written only on success");
-    // device_open binds the accelerator; registeredAccelerator reads it
-    expect(nub.find("d->accel = accel;") != std::string::npos && nub.find("if (!nub || !accel || gDev) return nullptr;") != std::string::npos, "device_open stores the accelerator and refuses a NULL one");
-    expect(nubh.find("static IOService *registeredAccelerator();") != std::string::npos, "the accessor is declared");
-    expect(fn_body(nub, "IOService *GarnetMetalNub::registeredAccelerator() {").find("d->magic == kDevMagic") != std::string::npos, "registeredAccelerator checks the live device");
+    // device_open binds the accelerator; accelerator() reads it
+    expect(lnk.find("d->accel = accel;") != std::string::npos && lnk.find("if (!provider || !accel || gDev || !garnet_boot_linking()) return nullptr;") != std::string::npos, "device_open stores the accelerator and gates on linking state");
+    expect(lnkh.find("IOService *accelerator();") != std::string::npos, "the accessor is declared");
+    expect(fn_body(lnk, "IOService *accelerator() {").find("d->magic == kDevMagic") != std::string::npos, "accelerator() checks the live device");
     // both tables
-    expect_u("both tables end with op_native_open", count_of(nub, "\top_native_open,\n};"), 2u);
-    expect(nub.find("const GarnetMetalOps gOps = {") != std::string::npos && nub.find("const GarnetMetalOps gOpsOff = {") != std::string::npos && nub.find("gOpsV1") == std::string::npos, "the tables are gOps (display on) and gOpsOff (display off): both ABI 3");
-    expect_u("both tables use GARNET_KEXT_BUILD", count_of(nub, "(uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD,"), 2u);
-    expect(nub.find("rdna4disp::ops_shape(rdna4disp_latched_on()).dispFlags != 0u ? &gOps : &gOpsOff;") != std::string::npos, "callPlatformFunction hands out gOps only with the display latch ON");
-    expect(nub.find("static_assert(GARNET_METAL_UC_GARNETN == GARNETN_UC_TYPE,") != std::string::npos, "the type constants are tied at compile time");
+    expect_u("both tables end with op_pre_register", count_of(lnk, "\top_pre_register,\n};"), 2u);
+    expect(lnk.find("const GarnetMetalOps gOps = {") != std::string::npos && lnk.find("const GarnetMetalOps gOpsOff = {") != std::string::npos && lnk.find("gOpsV1") == std::string::npos, "the tables are gOps (display on) and gOpsOff (display off): both ABI 4");
+    expect_u("both tables use GARNET_KEXT_BUILD", count_of(lnk, "(uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD,"), 2u);
+    expect(lnk.find("return rdna4disp::ops_shape(rdna4disp_latched_on()).dispFlags != 0u ? &gOps : &gOpsOff;") != std::string::npos, "ops() hands out gOps only with the display latch ON");
+    expect(lnk.find("static_assert(GARNET_METAL_UC_GARNETN == GARNETN_UC_TYPE,") != std::string::npos, "the type constants are tied at compile time");
     // the Info.plist version
     const std::string plist = slurp(root + "/src/garnet/Info.plist");
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION");

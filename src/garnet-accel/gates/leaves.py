@@ -8,7 +8,7 @@ LEAVES = [
     ('GarnetAccelerator',   'IOGraphicsAccelerator2',   [183, 184, 18, 322, 348, 329, 239, 238]),   # IOService::probe, ::start, ::free, newSharedUserClient, newCommandQueue, newDisplayPipe, both newUserClient entries
     ('GarnetEventMachine',  'IOAccelEventMachineFast2', [35]),             # init (the hooked slots are added from TRAMP)
     ('GarnetTask',          'IOAccelTask',              []),
-    ('GarnetDisplayMachine','IOAccelDisplayMachine',    [267]),            # start(IOPCIDevice*) (aux 0.0.3: the framebuffer walk starts at the GPU's PCI device when display is on)
+    ('GarnetDisplayMachine','IOAccelDisplayMachine',    []),               # inherits family start directly on IOPCIDevice
     ('GarnetSysMemory',     'IOAccelSysMemory',         []),
     ('GarnetMemoryMap',     'IOAccelMemoryMap',         []),
     ('GarnetVidMemory',     'IOAccelVidMemory',         []),

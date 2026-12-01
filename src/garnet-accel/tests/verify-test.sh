@@ -45,6 +45,10 @@ esac
 SH
 cat > "$work/bin/ioreg" <<'SH'
 #!/usr/bin/env bash
+case "$*" in
+    *GarnetDriver*) printf '%s\n' "${STUB_DRV:-}" ;;
+    *GarnetAccelerator*) printf '%s\n' "${STUB_ACC:-}" ;;
+esac
 exit 0
 SH
 cat > "$work/bin/nvram" <<'SH'
@@ -137,7 +141,26 @@ grep -Fq 'FAIL  [GATE] unexpected layout PASS slot ratio: 0/0' "$work/output"
 
 export STUB_LOG=""
 run_verify 0
-grep -Fq "INFO  no 'garnetaccel: layout PASS' line (expected only in PHASE 2)" "$work/output"
+grep -Fq "INFO  no 'garnetaccel: layout PASS' line" "$work/output"
 ! grep -Fq 'FAIL  ' "$work/output"
 
-printf 'VERIFY_SCRIPT_TEST cases=10 failures=0 hardware_commands=stubbed\n'
+export STUB_DRV='  "Garnet,BootState" = "ARMED"
+  "Garnet,BootReason" = "none"'
+export STUB_ACC='  "IOProviderClass" = "IOPCIDevice"
+  "IOAccelRevision" = 2
+  "MetalPluginName" = "GarnetMetal"'
+run_verify 0
+grep -Fq 'PASS  GarnetDriver boot state is ARMED' "$work/output"
+grep -Fq 'PASS  GarnetAccelerator provider is IOPCIDevice' "$work/output"
+! grep -Fq 'FAIL  ' "$work/output"
+
+export STUB_DRV='  "Garnet,BootState" = "FAILED"'
+export STUB_ACC='  "IOProviderClass" = "GarnetMetalNub"
+  "IOAccelRevision" = 2
+  "MetalPluginName" = "GarnetMetal"'
+run_verify 1
+grep -Fq 'FAIL  GarnetDriver boot state is FAILED (expect ARMED or READY_HEADLESS)' "$work/output"
+grep -Fq 'FAIL  GarnetAccelerator provider is not IOPCIDevice' "$work/output"
+unset STUB_DRV STUB_ACC
+
+printf 'VERIFY_SCRIPT_TEST cases=12 failures=0 hardware_commands=stubbed\n'

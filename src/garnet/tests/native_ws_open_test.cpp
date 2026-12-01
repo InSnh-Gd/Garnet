@@ -78,17 +78,17 @@ static void o1_policy() {
 
 // ---- O2 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void o2_latch() {
-    expect_u("boot-arg absent latches OFF", latch_value(false, 0), kLatchOff);
-    expect_u("boot-arg absent (garbage value) latches OFF", latch_value(false, 1), kLatchOff);
+    expect_u("boot-arg absent latches ON (default ON)", latch_value(false, 0), kLatchOn);
+    expect_u("boot-arg absent (garbage value) latches ON", latch_value(false, 1), kLatchOn);
     expect_u("garnet-metal-ws=0 latches OFF", latch_value(true, 0), kLatchOff);
     expect_u("garnet-metal-ws=1 latches ON", latch_value(true, 1), kLatchOn);
-    expect_u("garnet-metal-ws=2 latches OFF (only 1 enables)", latch_value(true, 2), kLatchOff);
-    expect_u("garnet-metal-ws=0xffffffff latches OFF", latch_value(true, 0xFFFFFFFFu), kLatchOff);
+    expect_u("garnet-metal-ws=2 latches ON", latch_value(true, 2), kLatchOn);
+    expect_u("garnet-metal-ws=0xffffffff latches ON", latch_value(true, 0xFFFFFFFFu), kLatchOn);
     expect(!latch_is_on(kLatchUnset) && !latch_is_on(kLatchOff) && latch_is_on(kLatchOn), "only the ON latch value enables");
     // first writer wins (the kext's compare-and-swap from Unset): model
     uint32_t w = kLatchUnset;
     auto cas = [&](uint32_t v) { if (w == kLatchUnset) w = v; };
-    cas(latch_value(true, 1)); cas(latch_value(false, 0));
+    cas(latch_value(true, 1)); cas(latch_value(true, 0));
     expect_u("a second latch attempt cannot flip the first", w, kLatchOn);
 }
 
@@ -102,7 +102,7 @@ static void o3_pins(const std::string &root) {
     expect(clih.find("class IOAccelGarnetNativeClient : public IOUserClient {") != std::string::npos && clih.find("OSDeclareDefaultStructors(IOAccelGarnetNativeClient)") != std::string::npos, "the header declares the renamed class");
     expect(std::string("IOAccelGarnetNativeClient").compare(0, 7, "IOAccel") == 0, "the class name starts with the sandbox's IOAccel prefix");
     {   // the old class name is gone as a C++ token in every kext source (file names and header guards keep it)
-        const char *files[] = { "src/GarnetNativeClient.cpp", "src/GarnetNativeClient.hpp", "src/GarnetDriver.cpp", "src/GarnetMetalNub.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp" };
+        const char *files[] = { "src/GarnetNativeClient.cpp", "src/GarnetNativeClient.hpp", "src/GarnetDriver.cpp", "src/GarnetAccelLink.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp" };
         for (const char *f : files) {
             std::string s = slurp(K + f);
             size_t bad = 0;
@@ -150,7 +150,7 @@ static void o3_pins(const std::string &root) {
     expect_u("the refuse line is the only refusal exit", count_of(init, "return false;"), 2);   // super::initWithTask failing + the refusal
     // the boot-arg: ONE reader, latched once (compare-and-swap from Unset), read nowhere else
     expect_u("boot-arg garnet-metal-ws is read in exactly one place in the whole kext", count_of(cli, "PE_parse_boot_argn(\"garnet-metal-ws\""), 1);
-    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetMetalNub.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp", "src/dcn/dcn.cpp", "src/GarnetUserClient.cpp" })
+    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetAccelLink.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp", "src/dcn/dcn.cpp", "src/GarnetUserClient.cpp" })
         expect(slurp(K + f).find("garnet-metal-ws") == std::string::npos || std::string(f) == "src/GarnetDriver.cpp", "no other source reads garnet-metal-ws");
     expect(cli.find("(void)OSCompareAndSwap(rdna4native::policy::kLatchUnset, rdna4native::policy::latch_value(present, v), &gMetalWsLatch);") != std::string::npos, "the latch is a compare-and-swap from Unset (first writer wins, never re-read)");
     expect_u("the latch is written only in latchBootArgs", count_of(cli, "&gMetalWsLatch"), 1);
@@ -223,8 +223,8 @@ static void o4_ready() {
 }
 static void o4_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), nub = slurp(K + "src/GarnetMetalNub.cpp"), nubh = slurp(K + "src/GarnetMetalNub.hpp");
-    expect(!eng.empty() && !nub.empty() && !nubh.empty(), "the sources are readable from the root given");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), lnk = slurp(K + "src/GarnetAccelLink.cpp"), lnkh = slurp(K + "src/GarnetAccelLink.hpp");
+    expect(!eng.empty() && !lnk.empty() && !lnkh.empty(), "the sources are readable from the root given");
     const std::string ann = fn_body(eng, "static void hang_announce(");
     const std::string poll = fn_body(eng, "static bool hang_poll()"), wait = fn_body(eng, "void hang_from_wait()");
     expect(!ann.empty() && !poll.empty() && !wait.empty(), "hang_announce, hang_poll and hang_from_wait are found");
@@ -237,22 +237,22 @@ static void o4_pins(const std::string &root) {
       expect(!sh.empty() && sh.find("const bool det = hang_latch_wait(gHang);") < sh.find("if (det) hang_announce(em, re);") && sh.find("IOLockUnlock(gHangLock);\n    if (det) hang_announce(em, re);") != std::string::npos, "stall_handle: the latch is set, then announced, with the hang lock released"); }
     expect_u("hang_log has exactly one caller: hang_announce", count_of(eng, "hang_log(emitted, retired);"), 1);
     expect(count_of(eng, "hang_log(") == 2, "hang_log is defined once and called once");
-    expect(ann.find("hang_log(emitted, retired);") != std::string::npos && ann.find("GarnetMetalNub::hungLatched();") != std::string::npos && ann.find("hang_log(") < ann.find("GarnetMetalNub::hungLatched();"), "hang_announce logs, then writes the property");
+    expect(ann.find("hang_log(emitted, retired);") != std::string::npos && ann.find("garnet_accel_link::hung_latched();") != std::string::npos && ann.find("hang_log(") < ann.find("garnet_accel_link::hung_latched();"), "hang_announce logs, then writes the property");
     expect_u("the engine itself never writes gHang.hung (only the pure latch functions do)", count_of(eng, ".hung = true") + count_of(eng, "hung = true;"), 0);
     {   // the pure latch functions are the only writers of `hung`
         const std::string pure = slurp(K + "src/amd/garnet_submit_pure.h");
         expect_u("the pure header sets hung in exactly two places (hang_detect, hang_latch_wait)", count_of(pure, "h.hung = true;"), 2);
     }
     // the property itself
-    const std::string lat = fn_body(nub, "void GarnetMetalNub::hungLatched()");
-    expect(!lat.empty(), "hungLatched is found");
-    expect(lat.find("nub->setProperty(\"Garnet,Ready\", (unsigned long long)garnetmetal::kReadyNo, 32);") != std::string::npos, "hungLatched writes Garnet,Ready = 0 (kReadyNo) on the published nub");
-    expect(lat.find("__atomic_store_n(&gReadyNo") != std::string::npos && lat.find("__atomic_store_n(&gReadyNo") < lat.find("IOLockLock(gLock);"), "the sticky word is stored BEFORE the nub lock is taken");
-    expect(lat.find("(unsigned long long)1") == std::string::npos && lat.find("kReadyYes") == std::string::npos, "hungLatched never writes 1");
-    expect_u("Garnet,Ready is written in exactly two places: publish (from ready_at_publish) and hungLatched", count_of(nub, "\"Garnet,Ready\""), 2);
-    expect(nub.find("nub->setProperty(\"Garnet,Ready\", ready);") != std::string::npos && nub.find("garnetmetal::ready_at_publish(__atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, g.hung)") != std::string::npos, "publish sets Ready from ready_at_publish (sticky state and the gate's HUNG)");
-    expect(nubh.find("static void hungLatched();") != std::string::npos, "the header declares hungLatched");
-    expect(nub.find("volatile uint32_t      gReadyNo = 0;") != std::string::npos, "the sticky word is initialised usable");
+    const std::string lat = fn_body(lnk, "void hung_latched()");
+    expect(!lat.empty(), "hung_latched is found");
+    expect(lat.find("acc->setProperty(\"Garnet,Ready\", (unsigned long long)garnetmetal::kReadyNo, 32);") != std::string::npos, "hung_latched writes Garnet,Ready = 0 (kReadyNo) on GarnetAccelerator");
+    expect(lat.find("__atomic_store_n(&gReadyNo") != std::string::npos && lat.find("__atomic_store_n(&gReadyNo") < lat.find("IOLockLock(gLock);"), "the sticky word is stored BEFORE the link lock is taken");
+    expect(lat.find("(unsigned long long)1") == std::string::npos && lat.find("kReadyYes") == std::string::npos, "hung_latched never writes 1");
+    expect_u("Garnet,Ready is written in exactly two places: publish_accel_properties and hung_latched", count_of(lnk, "\"Garnet,Ready\""), 2);
+    expect(lnk.find("accel->setProperty(\"Garnet,Ready\", ready);") != std::string::npos && lnk.find("garnetmetal::ready_at_publish(__atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, amdgpu::n1c_hung())") != std::string::npos, "publish_accel_properties sets Ready from ready_at_publish (sticky state and HUNG)");
+    expect(lnkh.find("void hung_latched();") != std::string::npos, "the header declares hung_latched");
+    expect(lnk.find("volatile uint32_t      gReadyNo = 0;") != std::string::npos, "the sticky word is initialised usable");
     {   // nothing else in the kext can set the property back to 1
         for (const char *f : { "src/GarnetNativeClient.cpp", "src/GarnetDriver.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp", "src/dcn/dcn.cpp" })
             expect(slurp(K + f).find("setProperty(\"Garnet,Ready\"") == std::string::npos, "no other source writes Garnet,Ready");

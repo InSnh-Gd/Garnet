@@ -12,6 +12,7 @@
 //   visible_size    gmc_mc_init's CPU-visible size.   pool_sizes   the two allocator pools.
 #pragma once
 #include <stdint.h>
+#include "garnet_boot_default_pure.h"
 
 namespace rdna4rebar {
 
@@ -26,7 +27,7 @@ constexpr uint64_t kLegacyBar   = 256ull << 20;    // today's BAR0; above it a R
 constexpr uint64_t kApertureTail = 64ull << 10;    // the top check sits this far below vramLimit
 constexpr uint64_t kNoConsole   = ~0ull;           // PlanIn::consoleOff when the console was not located inside BAR0
 
-constexpr bool     full_bar_enabled(bool present, uint32_t value) { return present && value == 1u; }
+constexpr bool     full_bar_enabled(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value); }
 constexpr uint64_t map_cap_for(bool fullBar) { return fullBar ? kMaxBar0Full : kMaxBar0Map; }
 // True when BAR0 covers a full-BAR aperture (> 1 GiB) and vramLimit extends past 1 GiB:
 // the visible pool holds nearly all usable VRAM (e.g. 15416 MiB), not a scarce <= 1 GiB window.

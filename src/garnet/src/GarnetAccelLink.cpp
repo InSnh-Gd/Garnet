@@ -1,0 +1,476 @@
+//
+//  GarnetAccelLink.cpp - direct-PCI link and ABI 4 ops table shared with GarnetAccel.kext.
+//  Plain module (not an IOService): GarnetDriver answers callPlatformFunction(GARNET_METAL_FN_SYMBOL)
+//  with garnet_accel_link::ops(), and the accelerator attaches directly to the GPU's IOPCIDevice.
+//
+#include "GarnetAccelLink.hpp"
+#include "GarnetBootSequencer.hpp"
+#include "GarnetDriver.hpp"
+#include "GarnetMetalOps.h"
+#include "garnet_version.h"
+#include "GarnetNativeClient.hpp"
+#include "amd/native_metal_pure.h"
+#include "amd/native_s1b.h"
+#include "amd/native_s1c.h"
+#include "amd/garnet_multisession_pure.h"
+#include "amd/native_disp.h"
+#include "amd/native_disp_pure.h"
+#include "amd/amdgpu_log.h"
+#include "amd/amdgpu_asic.h"
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <kern/clock.h>
+#include <libkern/OSAtomic.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
+
+#define MNLOG(fmt, ...) AMDGPU_LOG("metal", fmt, ##__VA_ARGS__)
+
+IOService *garnet_driver_pci(void);
+
+static_assert(garnetmetal::kNotReady == (uint32_t)kIOReturnNotReady && garnetmetal::kBadArg == (uint32_t)kIOReturnBadArgument && garnetmetal::kNotFound == (uint32_t)kIOReturnNotFound &&
+              garnetmetal::kUnsupported == (uint32_t)kIOReturnUnsupported && garnetmetal::kExclusive == (uint32_t)kIOReturnExclusiveAccess &&
+              garnetmetal::kBusy == (uint32_t)kIOReturnBusy && garnetmetal::kNoMemory == (uint32_t)kIOReturnNoMemory && garnetmetal::kOk == (uint32_t)kIOReturnSuccess,
+              "the pure header's codes are the IOReturn.h values");
+
+static_assert(GARNET_METAL_UC_GARNETN == GARNETN_UC_TYPE, "the aux kext's copy of the 'GRNT' type equals the user-client ABI's");
+
+uint32_t garnetmetal_factory_mask_now(void) {
+	uint32_t v = 0;
+	const bool present = PE_parse_boot_argn("garnet-metal-fact", &v, sizeof(v));
+	return rdna4disp::fact_mask(rdna4disp_latched_on(), garnetmetal::factory_mask(present, v), rdna4disp_fact_bits());
+}
+
+namespace {
+
+IOLock                *gLock = nullptr;
+GarnetDriver          *gOwner = nullptr;        // borrowed until shutdown; retained locally across create/pre_register
+IOService             *gAccel = nullptr;        // retained from pre_register until unlink/shutdown
+volatile uint32_t      gLinked = 0;             // 1 while accelerator link is live
+volatile uint32_t      gEverLinked = 0;         // sticky: 1 once linked this boot (fbpublish interlock)
+volatile uint32_t      gReadyNo = 0;            // sticky: 1 once HUNG latched this boot (Garnet,Ready stays 0)
+
+struct Dev {
+	uint32_t                    magic;
+	IOBufferMemoryDescriptor   *md;
+	volatile uint32_t          *va;
+	void                       *accel;   // identity only (NOT retained)
+};
+constexpr uint32_t kDevMagic = 0x4D44564Eu;
+Dev *gDev = nullptr;
+
+const char kAccelName[] = "Garnet Accelerator";
+
+uint64_t now_ns() {
+	uint64_t t = 0, ns = 0;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns;
+}
+
+void ensure_lock() {
+	if (gLock) return;
+	IOLock *l = IOLockAlloc();
+	if (l && !OSCompareAndSwapPtr(nullptr, l, &gLock)) IOLockFree(l);
+}
+
+bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
+	if (!owner || !accel) return false;
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, owner->getProvider());
+	const uint16_t devId = pci ? pci->configRead16(kIOPCIConfigDeviceID) : 0u;
+	const uint8_t pciRev = pci ? pci->configRead8(kIOPCIConfigRevisionID) : 0xFFu;
+	char modelName[64];
+	snprintf(modelName, sizeof(modelName), "AMD Radeon %s",
+	         amdgpu::asic_pci_name_rev(amdgpu::asic_current(), devId, pciRev));
+	OSData *model = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1));
+	const rdna4disp::OpsShape shape = rdna4disp::ops_shape(rdna4disp_latched_on());
+	OSNumber *abi = OSNumber::withNumber((uint64_t)shape.abi, 32);
+	OSNumber *va = OSNumber::withNumber((uint64_t)garnetmetal::kTaskVaSize, 64);
+	amdgpu::BringupContext *ctx = owner->bringupContext();
+	OSNumber *vram = OSNumber::withNumber(ctx ? ctx->gmc.real_vram_size : 0ull, 64);
+	OSNumber *ready = OSNumber::withNumber((uint64_t)garnetmetal::ready_at_publish(__atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, amdgpu::n1c_hung()), 32);
+	const uint64_t visible = ctx ? ctx->gmc.vram_alloc.size() : 0ull;
+	const uint64_t high = ctx && ctx->gmc.vram_alloc_hi.is_inited() ? ctx->gmc.vram_alloc_hi.size() : 0ull;
+	const uint64_t pool = visible + high;
+	const uint64_t largest = visible > high ? visible : high;
+	const char *memoryKeys[] = {"version", "physical", "pool", "visible", "applicationBudget", "maxBuffer", "compositeMaxBuffer"};
+	const uint64_t memoryValues[] = {1ull, ctx ? ctx->gmc.real_vram_size : 0ull, pool, visible,
+	    rdna4native::g2::app_budget_ceiling(pool, 0ull), largest < 0xFFFFFFFCull ? largest : 0xFFFFFFFCull,
+	    largest < (8ull << 30) ? largest : (8ull << 30)};
+	OSDictionary *memory = OSDictionary::withCapacity(7);
+	bool memoryOk = memory != nullptr;
+	for (uint32_t i = 0; memoryOk && i < 7; i++) {
+		OSNumber *number = OSNumber::withNumber(memoryValues[i], 64);
+		memoryOk = number && memory->setObject(memoryKeys[i], number);
+		if (number) number->release();
+	}
+	bool ok = model && abi && va && vram && ready && memoryOk &&
+	          accel->setProperty("Garnet,MemoryCaps", memory) &&
+	          accel->setProperty("model", model) &&
+	          accel->setProperty("Garnet,MetalABI", abi) &&
+	          accel->setProperty("Garnet,TaskVASize", va) &&
+	          accel->setProperty("Garnet,VRAMBytes", vram) &&
+	          accel->setProperty("Garnet,Ready", ready);
+	if (model) model->release();
+	if (abi) abi->release();
+	if (va) va->release();
+	if (vram) vram->release();
+	if (ready) ready->release();
+	if (memory) memory->release();
+	return ok;
+}
+
+void *op_device_open(void *accel, void *provider) {
+	if (!provider || !accel || gDev || !garnet_boot_linking()) return nullptr;
+	if (provider != garnet_driver_pci()) return nullptr;
+	const mach_vm_address_t mask = garnetmetal::kStampPhysMask;
+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone, garnetmetal::kStampBytes, mask);
+	if (!md) { MNLOG("device_open: stamp page allocation failed"); return nullptr; }
+	if (md->prepare() != kIOReturnSuccess) { md->release(); return nullptr; }
+	IOByteCount seg = 0;
+	const addr64_t phys = md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+	void *cpu = md->getBytesNoCopy();
+	if (!cpu || !garnetmetal::stamp_page_ok(phys, seg, md->getLength())) {
+		MNLOG("device_open: stamp page unusable (phys %#llx seg %llu len %llu)", (unsigned long long)phys, (unsigned long long)seg, (unsigned long long)md->getLength());
+		md->complete(); md->release(); return nullptr;
+	}
+	bzero(cpu, garnetmetal::kStampBytes);
+	Dev *d = (Dev *)IOMalloc(sizeof(Dev));
+	if (!d) { md->complete(); md->release(); return nullptr; }
+	d->magic = kDevMagic; d->md = md; d->va = (volatile uint32_t *)cpu; d->accel = accel;
+	__atomic_store_n(&gDev, d, __ATOMIC_RELEASE);
+	MNLOG("device_open: stamp page phys %#llx kva %p", (unsigned long long)phys, cpu);
+	return d;
+}
+
+void op_device_close(void *ctx) {
+	Dev *d = (Dev *)ctx;
+	if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) return;
+	__atomic_store_n(&gDev, static_cast<Dev *>(nullptr), __ATOMIC_RELEASE);
+	__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+	IOService *acc = nullptr;
+	if (gLock) {
+		IOLockLock(gLock);
+		acc = gAccel;
+		gAccel = nullptr;
+		IOLockUnlock(gLock);
+	}
+	rdna4disp_on_unlink();
+	if (acc) acc->release();
+	d->magic = 0; d->accel = nullptr;
+	if (d->md) { d->md->complete(); d->md->release(); d->md = nullptr; }
+	IOFree(d, sizeof(Dev));
+	MNLOG("device_close");
+}
+
+int op_populate_config(uint8_t *cfg, uint32_t bytes) {
+	const int rc = garnetmetal::config_populate(cfg, bytes, (uint64_t)(uintptr_t)kAccelName);
+	if (rc != 0) { MNLOG("populate_config: REFUSED rc %d (a limit the family default left at zero would cap every IOSurface for the boot)", rc); return rc; }
+	MNLOG("populate_config: ok; IOSurface limits +0x30 %llu +0x32 %llu +0x4c %llu +0x50 %llu +0x54 %llu, +0x47 (type-4 pipe) %u",
+	      (unsigned long long)garnetmetal::ld_le(cfg + garnetmetal::kOffLim30, 2), (unsigned long long)garnetmetal::ld_le(cfg + garnetmetal::kOffLim32, 2),
+	      (unsigned long long)garnetmetal::ld_le(cfg + garnetmetal::kOffLim4c, 4), (unsigned long long)garnetmetal::ld_le(cfg + garnetmetal::kOffLim50, 4),
+	      (unsigned long long)garnetmetal::ld_le(cfg + garnetmetal::kOffLim54, 4), (unsigned)cfg[garnetmetal::kOffPipeUC]);
+	for (uint32_t o = 0; o < garnetmetal::kCfgBytes; o += 0x30)
+		MNLOG("populate_config: cfg[%#x..] %016llx %016llx %016llx %016llx %016llx %016llx", o,
+		      (unsigned long long)garnetmetal::ld_le(cfg + o, 8), (unsigned long long)garnetmetal::ld_le(cfg + o + 8, 8), (unsigned long long)garnetmetal::ld_le(cfg + o + 16, 8),
+		      (unsigned long long)garnetmetal::ld_le(cfg + o + 24, 8), (unsigned long long)garnetmetal::ld_le(cfg + o + 32, 8), (unsigned long long)garnetmetal::ld_le(cfg + o + 40, 8));
+	return rc;
+}
+
+void *op_stamp_memory(void *ctx, uint32_t *n) {
+	Dev *d = (Dev *)ctx;
+	if (n) *n = 0;
+	return (d && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? (void *)d->md : nullptr;
+}
+
+volatile uint32_t *op_stamp_va(void *ctx) {
+	Dev *d = (Dev *)ctx;
+	return (d && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? d->va : nullptr;
+}
+
+int op_task_window(void *ctx, uint32_t kind, uint64_t *size, uint64_t *reserve) {
+	(void)ctx;
+	return garnetmetal::task_window(kind, size, reserve);
+}
+
+uint32_t op_factory_mask(void *ctx) {
+	(void)ctx;
+	return garnetmetal_factory_mask_now();
+}
+
+int op_mm_hook(void *ctx, uint32_t op, void *obj) {
+	(void)ctx; (void)op; (void)obj;
+	return (int)kIOReturnUnsupported;
+}
+
+void op_trace(uint32_t event, uint64_t a, uint64_t b) {
+	MNLOG("aux trace: event %u a %#llx b %#llx", event, (unsigned long long)a, (unsigned long long)b);
+	rdna4disp_on_trace(event, a, b);
+	if (event == GARNET_TR_STARTED) garnet_boot_on_accel_started(a != 0ull);
+}
+
+static garnetmetal::VhookCounts gVhCounts;
+int op_vhook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
+	(void)ctx;
+	const uint32_t n = garnetmetal::vhook_count(gVhCounts, cls, slot);
+	uint32_t mask = 0;
+	if (cls == GARNET_VC_VIDMEMORY || cls == GARNET_VC_RESOURCE) mask = op_factory_mask(nullptr);
+	int h = 0;
+	if (cls == GARNET_VC_RESOURCE && slot == 62u) h = rdna4disp_res62(self, args, nargs, ret);
+	if (!h) h = garnetmetal::vhook_handle(mask, cls, slot, args, nargs, ret, garnetmetal::kKernelMin);
+	const uint32_t k = garnetmetal::vhook_log_kind(n);
+	if (k == garnetmetal::kVhLogFull) MNLOG("vhook: cls %u slot %u nargs %u call %u: %s", cls, slot, nargs, n, h ? "handled" : "not handled (default)");
+	else if (k == garnetmetal::kVhLogCount) MNLOG("vhook: cls %u slot %u nargs %u: %u calls so far (last %s)", cls, slot, nargs, n, h ? "handled" : "default");
+	return h;
+}
+
+// Lock order: gLock is dropped BEFORE create (create takes the client lock; hung_latched takes gLock under it).
+int32_t op_native_open(void *ctx, void *accel, void *task, void *securityID, uint32_t type, void **handler) {
+	if (!handler) return (int32_t)kIOReturnBadArgument;
+	Dev *d = (Dev *)ctx;
+	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
+	const bool isAccel = live && accel != nullptr && accel == d->accel;
+	GarnetDriver *owner = nullptr;
+	const bool linkLive = __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u;
+	if (gLock) {
+		IOLockLock(gLock);
+		owner = gOwner;
+		if (owner) owner->retain();
+		IOLockUnlock(gLock);
+	}
+	const uint32_t v = garnetmetal::native_open_verdict(type == GARNET_METAL_UC_GARNETN, live, isAccel, linkLive && owner != nullptr);
+	if (v != garnetmetal::kOk) {
+		if (owner) owner->release();
+		return (int32_t)v;
+	}
+	IOUserClient *uc = nullptr;
+	IOReturn rc = IOAccelGarnetNativeClient::create(owner, static_cast<IOService *>(accel), rdna4native::policy::kRouteAccelerator, (task_t)task, securityID, type, nullptr, &uc);
+	if (rc == kIOReturnSuccess) {
+		if (uc) *handler = uc;
+		else rc = kIOReturnInternalError;
+	}
+	owner->release();
+	return (int32_t)rc;
+}
+
+int op_disp_hook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
+	return rdna4disp_hook(ctx, cls, slot, self, args, nargs, ret);
+}
+
+// Called by GarnetAccelerator::start after IOGraphicsAccelerator2::start and BEFORE registerService().
+// Non-zero causes the aux kext to unwind family start and never register the accelerator.
+int32_t op_pre_register(void *ctx, void *accelPtr) {
+	Dev *d = (Dev *)ctx;
+	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
+	if (!live || !accelPtr || accelPtr != d->accel || !garnet_boot_linking()) {
+		if (!garnet_boot_linking()) garnet_boot_note_pre_register(garnetboot::Reason::HoldTimeout, 0, 0);
+		return (int32_t)kIOReturnNotReady;
+	}
+	ensure_lock();
+	GarnetDriver *owner = nullptr;
+	if (gLock) {
+		IOLockLock(gLock);
+		owner = gOwner;
+		if (owner) owner->retain();
+		IOLockUnlock(gLock);
+	}
+	if (!owner) return (int32_t)kIOReturnNotReady;
+
+	IOService *accel = static_cast<IOService *>(accelPtr);
+	if (!publish_accel_properties(owner, accel)) {
+		owner->release();
+		return (int32_t)kIOReturnNoMemory;
+	}
+
+	// Retain gAccel before birth_arm so set_accel_* property writes work during adopt/arm.
+	accel->retain();
+	IOLockLock(gLock);
+	IOService *prev = gAccel;
+	gAccel = accel;
+	IOLockUnlock(gLock);
+	if (prev) prev->release();
+
+	if (rdna4disp_latched_on()) {
+		const uint64_t tArm = now_ns();
+		uint64_t birthOut[13] = { 0 };
+		uint32_t failStep = 0;
+		uint32_t pipes = 0;
+		const uint32_t st = rdna4disp_birth_arm(accel, birthOut, &failStep, &pipes);
+		const uint64_t curNs = now_ns();
+		const uint64_t msArm = curNs >= tArm ? (curNs - tArm) / 1000000ull : 0ull;
+		if (st != rdna4disp::kOk || !garnet_boot_linking()) {
+			const garnetboot::Reason why = !garnet_boot_linking() ? garnetboot::Reason::HoldTimeout
+			                             : (failStep == 1u ? garnetboot::Reason::Adopt : garnetboot::Reason::Arm);
+			garnet_boot_note_pre_register(why, msArm, pipes);
+			IOLockLock(gLock);
+			IOService *drop = gAccel;
+			gAccel = nullptr;
+			IOLockUnlock(gLock);
+			rdna4disp_on_unlink();
+			if (drop) drop->release();
+			owner->release();
+			MNLOG("pre_register: birth-arm refused (status %u, failStep %u, linking %d)",
+			      (unsigned)st, (unsigned)failStep, (int)garnet_boot_linking());
+			return (int32_t)kIOReturnNotReady;
+		}
+		accel->setProperty("Garnet,DisplayActive", kOSBooleanTrue);
+		__atomic_store_n(&gLinked, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gEverLinked, 1u, __ATOMIC_RELEASE);
+		garnet_boot_note_pre_register(garnetboot::Reason::None, msArm, pipes);
+	} else {
+		if (!garnet_boot_linking()) {
+			garnet_boot_note_pre_register(garnetboot::Reason::HoldTimeout, 0, 0);
+			IOLockLock(gLock);
+			IOService *drop = gAccel;
+			gAccel = nullptr;
+			IOLockUnlock(gLock);
+			if (drop) drop->release();
+			owner->release();
+			return (int32_t)kIOReturnNotReady;
+		}
+		accel->setProperty("Garnet,DisplayActive", kOSBooleanFalse);
+		__atomic_store_n(&gLinked, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gEverLinked, 1u, __ATOMIC_RELEASE);
+		garnet_boot_note_pre_register(garnetboot::Reason::None, 0, 0);
+	}
+
+	owner->release();
+	return (int32_t)kIOReturnSuccess;
+}
+
+// ABI 4 tables: pci_device is NULL (direct IOPCIDevice provider); pre_register is populated in both.
+const GarnetMetalOps gOps = {
+	GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,
+	op_device_open, op_device_close, op_populate_config, op_stamp_memory, op_stamp_va, op_task_window,
+	op_factory_mask, op_mm_hook, op_trace,
+	op_vhook, garnetmetal::kOpsCaps, 0,
+	GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,
+	op_native_open,
+	op_pre_register,
+};
+
+const GarnetMetalOps gOpsOff = {
+	GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,
+	op_device_open, op_device_close, op_populate_config, op_stamp_memory, op_stamp_va, op_task_window,
+	op_factory_mask, op_mm_hook, op_trace,
+	op_vhook, garnetmetal::kOpsCaps, 0,
+	0u, 0u, nullptr, nullptr,
+	op_native_open,
+	op_pre_register,
+};
+
+} // namespace
+
+namespace garnet_accel_link {
+
+const GarnetMetalOps *ops() {
+	return rdna4disp::ops_shape(rdna4disp_latched_on()).dispFlags != 0u ? &gOps : &gOpsOff;
+}
+
+IOReturn offer(GarnetDriver *d) {
+	IOService *pci = garnet_driver_pci();
+	if (!d || !pci) return kIOReturnNotReady;
+	ensure_lock();
+	if (!gLock) return kIOReturnNoMemory;
+	IOLockLock(gLock);
+	gOwner = d;
+	IOLockUnlock(gLock);
+	pci->setProperty(GARNET_METAL_LINK_PROPERTY, kOSBooleanTrue);
+	pci->registerService(kIOServiceAsynchronous);
+	return kIOReturnSuccess;
+}
+
+void rematch(GarnetDriver *d) {
+	(void)d;
+	IOService *pci = garnet_driver_pci();
+	if (pci) pci->registerService(kIOServiceAsynchronous);
+}
+
+void withdraw_offer(GarnetDriver *d) {
+	(void)d;
+	IOService *pci = garnet_driver_pci();
+	if (pci) pci->removeProperty(GARNET_METAL_LINK_PROPERTY);
+}
+
+IOService *accelerator() {
+	Dev *d = __atomic_load_n(&gDev, __ATOMIC_ACQUIRE);
+	return (d && d->magic == kDevMagic) ? static_cast<IOService *>(d->accel) : nullptr;
+}
+
+void hung_latched() {
+	__atomic_store_n(&gReadyNo, garnetmetal::ready_sticky_after(__atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, true) ? 1u : 0u, __ATOMIC_RELEASE);
+	rdna4disp_on_hung();
+	if (!gLock) { MNLOG("HUNG latched: Garnet,Ready = 0 (no accelerator linked)"); return; }
+	IOLockLock(gLock);
+	IOService *acc = gAccel;
+	if (acc) acc->retain();
+	IOLockUnlock(gLock);
+	if (acc) {
+		acc->setProperty("Garnet,Ready", (unsigned long long)garnetmetal::kReadyNo, 32);
+		acc->release();
+	}
+	MNLOG("HUNG latched: Garnet,Ready = 0 (%s)", acc ? "written on GarnetAccelerator" : "no accelerator linked");
+}
+
+bool set_accel_data(const char *key, const void *bytes, uint32_t len) {
+	if (!key || !bytes || !len || !gLock) return false;
+	OSData *d = OSData::withBytes(bytes, len);
+	if (!d) return false;
+	IOLockLock(gLock);
+	IOService *acc = gAccel;
+	if (acc) acc->retain();
+	IOLockUnlock(gLock);
+	const bool ok = acc && acc->setProperty(key, d);
+	if (acc) acc->release();
+	d->release();
+	return ok;
+}
+
+bool set_accel_number(const char *key, uint64_t v) {
+	if (!key || !gLock) return false;
+	IOLockLock(gLock);
+	IOService *acc = gAccel;
+	if (acc) acc->retain();
+	IOLockUnlock(gLock);
+	const bool ok = acc && acc->setProperty(key, v, 32);
+	if (acc) acc->release();
+	return ok;
+}
+
+bool ready() {
+	return __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) == 0u;
+}
+
+bool ever_linked() {
+	return __atomic_load_n(&gEverLinked, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void shutdown(GarnetDriver *d) {
+	withdraw_offer(d);
+	IOService *acc = nullptr;
+	if (gLock) {
+		IOLockLock(gLock);
+		gOwner = nullptr;
+		acc = gAccel;
+		gAccel = nullptr;
+		__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+		IOLockUnlock(gLock);
+	} else {
+		__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+	}
+	// Disarm gate byte first while acc is still retained, then terminate and release.
+	rdna4disp_on_unlink();
+	if (acc) {
+		acc->terminate();
+		acc->release();
+		MNLOG("accelerator terminated at kext stop");
+	}
+}
+
+} // namespace garnet_accel_link

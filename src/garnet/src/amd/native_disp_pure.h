@@ -14,6 +14,7 @@
 #pragma once
 #include <stdint.h>
 #include "../GarnetMetalOps.h"
+#include "garnet_boot_default_pure.h"
 #include "native_metal_pure.h"   // the IOAccelConfig store table (accel_layout_ok reads the SAME constants the populate hook writes)
 #include "../dcn/dispread.h"   // 0.0.622 (M1): verbs 91..93 and their legal arguments (rdna4dr_*_arg_ok)
 #include "../dcn/dmubcmd.h"    // 0.0.625 (M2/M3): verbs 95..97 (the DMUB command verbs; their own latch garnet-dmubcmd)
@@ -46,9 +47,9 @@ constexpr const char *status_name(uint32_t s) {
            s == kFbNub ? "a GarnetDisplayNub is published (fbpublish 2): the display machine could hand a monitor B frame to the DP; pipeadopt and pipearm 1 are REFUSED for the rest of the boot (reboot)" : "unknown";
 }
 
-// ---- the boot-arg latch (same shape as native_open_policy_pure.h's metal-ws latch) -------------------------------------------------------------------------
+// ---- the boot-arg latch (default ON; garnet-metal-disp=0 disables) --------------------------------------------------------
 constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
-constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
+constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
 // ---- the verbs (accel actions) ------------------------------------------------------------------------------------------------------------------
@@ -102,11 +103,10 @@ constexpr bool native_exempt(bool latchOn, uint32_t action, uint64_t arg) { retu
 // 0.0.659 (M6 Stage 1a, R4): with the garnet-m6 latch ON the interlock is LIFTED - the routing guard (garnet_multidisplay_route_pure.h) replaces it: a pipe on the monitor B's framebuffer never copies into the DP and a surface mapped to another instance is never presented.
 constexpr bool fb_interlock_refuses(uint32_t action, uint64_t arg, bool displayNubExists, bool m6On = false) { return !m6On && displayNubExists && (action == kActAdopt || (action == kActArm && arg == 1ull)); }
 
-// ---- the ops table the bring-up kext publishes (ABI 2 only when the latch is ON) -----------------------------------------------------------------------------
-// OFF: the ABI-1 shape (abi 1, 120 bytes, flags 0): the aux kext then takes every 0.0.2 default. ON: abi 2, 144 bytes, RDNA4_DISP_F_ON.
+// ---- the ops table shape (ABI 4 / 160 bytes in both display-on and display-off modes) -------------------------------------
 struct OpsShape { uint32_t abi, size, dispFlags; };
 constexpr OpsShape ops_shape(bool latchOn) {
-    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V3, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V3, 0u };   // 0.0.656 (G6): both ABI 3 / 152 bytes; OFF is "display flag clear, display members zero"
+    return latchOn ? OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V4, GARNET_DISP_F_ON } : OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V4, 0u };
 }
 
 // ---- the factory mask -------------------------------------------------------------------------------------------------------------------------------------

@@ -45,53 +45,17 @@ static std::string fn_body(const std::string &src, const std::string &sig) {    
     return e == std::string::npos ? src.substr(a) : src.substr(a, e - a + 3);
 }
 
-// ---- M1 ------------------------------------------------------------------------------------------------------------------------------------------------
-static GateIn good() { GateIn g {}; g.flags = 0; g.hello = true; g.bootarg = true; g.s1bGateOn = true; g.s1bRan = true; g.s1bPositive = true; g.s1bStopped = false; g.hung = false; return g; }
+// ---- M1: native_open_verdict with linkLive ----
 static void m1_verdicts() {
-    expect_u("all gates open, no nub: OK", publish_verdict(good(), kOff), kOk);
-    { GateIn g = good(); g.hello = false;      expect_u("no Hello: NotReady", publish_verdict(g, kOff), kNotReady); }
-    { GateIn g = good(); g.flags = 1;          expect_u("flags != 0: BadArgument", publish_verdict(g, kOff), kBadArg); }
-    { GateIn g = good(); g.bootarg = false;    expect_u("boot-arg garnet-metal absent: Unsupported (the feature does not exist)", publish_verdict(g, kOff), kUnsupported); }
-    { GateIn g = good(); g.s1bGateOn = false;  expect_u("S1b gate not on: NotReady", publish_verdict(g, kOff), kNotReady); }
-    { GateIn g = good(); g.s1bRan = false;     expect_u("S1b did not run: NotReady", publish_verdict(g, kOff), kNotReady); }
-    { GateIn g = good(); g.s1bPositive = false; expect_u("S1b not POSITIVE PASS: NotReady", publish_verdict(g, kOff), kNotReady); }
-    { GateIn g = good(); g.s1bStopped = true;  expect_u("S1b latched a stop: NotReady", publish_verdict(g, kOff), kNotReady); }
-    { GateIn g = good(); g.hung = true;        expect_u("GPU declared HUNG: NotReady", publish_verdict(g, kOff), kNotReady); }
-    expect_u("already published: ExclusiveAccess", publish_verdict(good(), kPublished), kExclusive);
-    expect_u("still terminating: Busy", publish_verdict(good(), kTerminating), kBusy);
-    // order: the session and the flags word before the boot-arg before S1b before HUNG before the state
-    { GateIn g = good(); g.hello = false; g.flags = 5; g.bootarg = false; expect_u("order: Hello first", publish_verdict(g, kPublished), kNotReady); }
-    { GateIn g = good(); g.flags = 5; g.bootarg = false; expect_u("order: flags before boot-arg", publish_verdict(g, kOff), kBadArg); }
-    { GateIn g = good(); g.bootarg = false; g.s1bPositive = false; expect_u("order: boot-arg before S1b", publish_verdict(g, kOff), kUnsupported); }
-    { GateIn g = good(); g.hung = true; expect_u("order: HUNG before the state", publish_verdict(g, kPublished), kNotReady); }
-    // no single satisfied gate is enough: every combination of the 7 booleans except all-open refuses
-    { int opened = 0; for (unsigned m = 0; m < 128; ++m) { GateIn g = good(); g.hello = m & 1; g.bootarg = m & 2; g.s1bGateOn = m & 4; g.s1bRan = m & 8; g.s1bPositive = m & 16; g.s1bStopped = !(m & 32); g.hung = !(m & 64);
-        if (publish_verdict(g, kOff) == kOk) { opened++; expect(m == 127, "only the all-open combination publishes"); } }
-      expect_u("exactly one of 128 gate combinations publishes", opened, 1); }
-    // withdraw: cleanup never depends on the boot-arg or S1b
-    { GateIn g = good(); g.bootarg = false; g.s1bGateOn = false; g.s1bRan = false; g.s1bPositive = false; g.s1bStopped = true; g.hung = true;
-      expect_u("withdraw works with the boot-arg gone, S1b failed and the GPU HUNG (it only cleans up)", withdraw_verdict(g, kPublished), kOk); }
-    { GateIn g = good(); g.hello = false; expect_u("withdraw needs the session: NotReady", withdraw_verdict(g, kPublished), kNotReady); }
-    { GateIn g = good(); g.flags = 3;     expect_u("withdraw flags != 0: BadArgument", withdraw_verdict(g, kPublished), kBadArg); }
-    expect_u("withdraw with no nub: NotFound", withdraw_verdict(good(), kOff), kNotFound);
-    expect_u("withdraw while terminating: Busy", withdraw_verdict(good(), kTerminating), kBusy);
-    expect(!publish_at_boot(), "the nub is never published at boot");
-}
-
-// ---- M2 ------------------------------------------------------------------------------------------------------------------------------------------------
-static void m2_sm() {
-    State s = kOff;
-    expect_u("publish 1", publish_verdict(good(), s), kOk);                     s = sm_after_publish(s);   expect_u("state Published", s, kPublished);
-    expect_u("publish 2 refused", publish_verdict(good(), s), kExclusive);      s = sm_after_publish(s);   expect_u("a refused publish leaves Published", s, kPublished);
-    expect_u("withdraw ok", withdraw_verdict(good(), s), kOk);                  s = sm_after_withdraw(s);  expect_u("state Terminating", s, kTerminating);
-    expect_u("publish while terminating refused", publish_verdict(good(), s), kBusy);
-    expect_u("withdraw while terminating refused", withdraw_verdict(good(), s), kBusy);
-    s = sm_after_withdraw(s);                                                   expect_u("withdraw does not move Terminating", s, kTerminating);
-    s = sm_after_free(s);                                                       expect_u("the nub's free() returns to Off", s, kOff);
-    expect_u("publish after free ok", publish_verdict(good(), s), kOk);         s = sm_after_publish(s);   expect_u("Published again", s, kPublished);
-    expect_u("withdraw with nothing to withdraw", withdraw_verdict(good(), sm_after_free(kOff)), kNotFound);
-    expect_u("publish never moves Terminating", sm_after_publish(kTerminating), kTerminating);
-    expect_u("withdraw never moves Off", sm_after_withdraw(kOff), kOff);
+    for (int t = 0; t < 2; ++t) for (int d = 0; d < 2; ++d) for (int a = 0; a < 2; ++a) for (int l = 0; l < 2; ++l) {
+        const uint32_t v = native_open_verdict(t != 0, d != 0, a != 0, l != 0);
+        const bool all = t && d && a && l;
+        expect((v == kOk) == all, "native_open_verdict admits iff type, live device, registered accel, and linkLive");
+        if (!t) expect_u("wrong type is Unsupported", v, kUnsupported);
+        else if (!d) expect_u("no live device is NotReady", v, kNotReady);
+        else if (!a) expect_u("foreign accel is BadArgument", v, kBadArg);
+        else if (!l) expect_u("link not live is NotReady", v, kNotReady);
+    }
 }
 
 // ---- M3: the config, against the DISASSEMBLED paravirt function ---------------------------------------------------------------------------------------------
@@ -190,9 +154,9 @@ static void m4_misc() {
     expect_u("factory mask 0 with the arg 0", factory_mask(true, 0), 0);
     expect_u("factory mask from the arg", factory_mask(true, 3), 3);
     expect_u("factory mask ignores unknown bits", factory_mask(true, 0xff), 0x7f);
-    expect_u("ops flags: software only", kOpsFlags, GARNET_METAL_F_SOFTWARE_ONLY); expect_u("caps: the generic hook and (0.0.656) native_open", kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN);
+    expect_u("ops flags: software only", kOpsFlags, GARNET_METAL_F_SOFTWARE_ONLY); expect_u("caps: vhook, native_open, and pre_register", kOpsCaps, GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN | GARNET_CAP_PRE_REGISTER);
     // the ops struct layout (both kexts are built against it)
-    expect_u("sizeof(GarnetMetalOps): ABI 3", sizeof(GarnetMetalOps), 152);
+    expect_u("sizeof(GarnetMetalOps): ABI 4", sizeof(GarnetMetalOps), 160);
     expect_u("offsetof size", offsetof(GarnetMetalOps, size), 8);
     expect_u("offsetof device_open", offsetof(GarnetMetalOps, device_open), 24);
     expect_u("offsetof populate_config", offsetof(GarnetMetalOps, populate_config), 40);
@@ -201,7 +165,8 @@ static void m4_misc() {
     expect_u("offsetof trace", offsetof(GarnetMetalOps, trace), 88);
     expect_u("offsetof vhook", offsetof(GarnetMetalOps, vhook), 96); expect_u("offsetof caps", offsetof(GarnetMetalOps, caps), 104); expect_u("offsetof reserved1", offsetof(GarnetMetalOps, reserved1), 112);
     expect_u("offsetof disp_flags", offsetof(GarnetMetalOps, disp_flags), 120); expect_u("offsetof disp_hook", offsetof(GarnetMetalOps, disp_hook), 128); expect_u("offsetof pci_device", offsetof(GarnetMetalOps, pci_device), 136);
-    expect_u("magic", GARNET_METAL_OPS_MAGIC, 0x4F4E5247u); expect_u("abi", GARNET_METAL_ABI, 3); expect_u("the oldest accepted abi", GARNET_METAL_ABI_MIN, 1); expect_u("ABI 1 was 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152", GARNET_METAL_OPS_V3, 152);
+    expect_u("offsetof native_open", offsetof(GarnetMetalOps, native_open), 144); expect_u("offsetof pre_register", offsetof(GarnetMetalOps, pre_register), 152);
+    expect_u("magic", GARNET_METAL_OPS_MAGIC, 0x4F4E5247u); expect_u("abi", GARNET_METAL_ABI, 4); expect_u("the oldest accepted abi", GARNET_METAL_ABI_MIN, 1); expect_u("ABI 1 was 120 bytes", GARNET_METAL_OPS_MIN, 120); expect_u("ABI 2 is 144", GARNET_METAL_OPS_V2, 144); expect_u("ABI 3 is 152", GARNET_METAL_OPS_V3, 152); expect_u("ABI 4 is 160", GARNET_METAL_OPS_V4, 160);
 }
 
 // ---- M5: source pins -------------------------------------------------------------------------------------------------------------------------------------
@@ -302,131 +267,80 @@ static void m6_config_atomic_and_vhook() {
 
 static void m5_pins(const std::string &root, const std::string &auxroot) {
     const std::string K = root + "/src/garnet/";
-    const std::string nub = slurp(K + "src/GarnetMetalNub.cpp"), nubh = slurp(K + "src/GarnetMetalNub.hpp"), cli = slurp(K + "src/GarnetNativeClient.cpp"), br = slurp(K + "src/GarnetDriver.cpp");
+    const std::string lnk = slurp(K + "src/GarnetAccelLink.cpp"), lnkh = slurp(K + "src/GarnetAccelLink.hpp"), cli = slurp(K + "src/GarnetNativeClient.cpp"), br = slurp(K + "src/GarnetDriver.cpp");
     const std::string abi = slurp(K + "src/GarnetNativeABI.h"), plist = slurp(K + "Info.plist"), mk = slurp(K + "Makefile"), engh = slurp(K + "src/amd/native_s1c.h"), pure = slurp(K + "src/amd/native_metal_pure.h");
     const std::string opsh = slurp(K + "src/GarnetMetalOps.h");
-    expect(!nub.empty() && !nubh.empty() && !cli.empty() && !br.empty() && !abi.empty() && !pure.empty() && !opsh.empty(), "the sources are readable from the root given");
-    // -- never at boot: the publish code has ONE caller, the native client's selector; nothing else in the kext names the nub except the stop hook --
-    expect_u("the client calls selectorPublish exactly once", count_of(cli, "GarnetMetalNub::selectorPublish("), 1);
-    expect_u("GarnetDriver.cpp never publishes the nub", count_of(br, "selectorPublish"), 0);
-    expect(br.find("GarnetMetalNub::shutdown();") != std::string::npos && count_of(br, "GarnetMetalNub::") == 1, "GarnetDriver.cpp's only use of the nub is the shutdown hook in stop()");
-    {   // 0.0.612: native_s1c.cpp names the nub exactly once, for the HUNG latch's Ready write, and never publishes it
-        const std::string e = garnet_test_ver::read_native_engine(K + "src/amd");
-        expect_u("native_s1c.cpp calls GarnetMetalNub::hungLatched() exactly once (hang_announce)", count_of(e, "GarnetMetalNub::hungLatched()"), 1);
-        expect_u("native_s1c.cpp never publishes the nub", count_of(e, "selectorPublish"), 0);
-        expect_u("native_s1c.cpp names GarnetMetalNub exactly TWICE in total (the include of its header and the one hungLatched call): a third reference is a new use of the nub", count_of(e, "GarnetMetalNub"), 2);
-        expect(e.find("#include \"GarnetMetalNub.hpp\"") != std::string::npos, "native_s1c.cpp includes the nub header (one of the two references)");
-    }
-    {   // every other source file: no reference to the nub at all
-        const char *files[] = { "src/amd/native_s1b.cpp", "src/dcn/dcn.cpp", "src/GarnetUserClient.cpp", "src/psp.cpp", "src/ipdiscovery.cpp" };
-        for (const char *f : files) { const std::string s = slurp(K + f); expect(!s.empty() && s.find("GarnetMetalNub") == std::string::npos && s.find("selectorPublish") == std::string::npos, "no other source references the nub or publishes it"); }
-    }
-    expect(nub.find("registerService()") != std::string::npos && count_of(nub, "->registerService()") == 1, "the nub is registered in exactly one place (selectorPublish)");
-    // -- ordering in selectorPublish: gate verdict, then allocation, then attach, then state, then registration --
+    expect(!lnk.empty() && !lnkh.empty() && !cli.empty() && !br.empty() && !abi.empty() && !pure.empty() && !opsh.empty(), "the sources are readable from the root given");
+    // -- direct-PCI link wiring in GarnetDriver and engine --
+    expect(br.find("garnet_boot_hold(this);") != std::string::npos && br.find("garnet_boot_run(this);") != std::string::npos, "GarnetDriver::start takes the hold and runs the boot sequencer");
+    expect(br.find("garnet_boot_cancel(this);") != std::string::npos && br.find("garnet_accel_link::shutdown(this);") != std::string::npos, "GarnetDriver::stop cancels boot sequencer and shuts down accelerator link");
+    expect(br.find("functionName->isEqualTo(GARNET_METAL_FN_SYMBOL)") != std::string::npos && br.find("garnet_accel_link::ops();") != std::string::npos, "GarnetDriver::callPlatformFunction serves garnet.metal.ops");
     {
-        const std::string b = fn_body(nub, "IOReturn GarnetMetalNub::selectorPublish(");
-        const size_t v = b.find("garnetmetal::publish_verdict("), a = b.find("OSTypeAlloc(GarnetMetalNub)"), at = b.find("nub->attach(owner)"), st = b.find("gState = garnetmetal::sm_after_publish"), rg = b.find("nub->registerService()");
-        expect(!b.empty() && v != std::string::npos && a != std::string::npos && at != std::string::npos && st != std::string::npos && rg != std::string::npos, "selectorPublish has all its steps");
-        expect(v < a && a < at && at < st && st < rg, "order in selectorPublish: gate verdict < allocation < attach < state < registerService");
-        expect(b.find("verdict != garnetmetal::kOk") != std::string::npos && b.find("return (IOReturn)verdict;") != std::string::npos, "a refusing verdict returns before anything is created");
-        expect(b.find("nub->retain();") != std::string::npos && b.find("nub->retain();") < b.find("IOLockUnlock(gLock);\n\tMNLOG(\"nub published") && b.find("nub->registerService()") < b.find("nub->release();  ", b.find("nub->registerService()")), "the nub is retained under the lock and released only after registerService()");
-        {   // free() takes gLock, so no path may release the nub while holding it
-            const size_t f = b.find("if (rc != kIOReturnSuccess) {"); const size_t u = b.find("IOLockUnlock(gLock);", f), r = b.find("nub->release();", f);
-            expect(f != std::string::npos && u != std::string::npos && r != std::string::npos && u < r, "the failed-publish path unlocks BEFORE it releases the nub (free() takes the same lock)");
-            expect(fn_body(nub, "void GarnetMetalNub::free()").find("IOLockLock(gLock)") != std::string::npos, "free() takes gLock (why the release must come after the unlock)");
-        }
-        expect(b.find("gate_now(flags, true)") != std::string::npos, "publish asks for the boot-arg");
-        const std::string w = fn_body(nub, "IOReturn GarnetMetalNub::selectorWithdraw(");
-        expect(w.find("gate_now(flags, false)") != std::string::npos && w.find("garnetmetal::withdraw_verdict(") != std::string::npos, "withdraw never asks for the boot-arg (cleanup)");
-        const std::string g = fn_body(nub, "garnetmetal::GateIn gate_now(");
-        expect(g.find("PE_parse_boot_argn(\"garnet-metal\"") != std::string::npos && g.find("v == 1u") != std::string::npos, "the boot-arg is garnet-metal and only =1 counts");
-        expect(g.find("amdgpu::n1c_hello_done()") != std::string::npos && g.find("amdgpu::n1c_hung()") != std::string::npos && g.find("s.positivePass") != std::string::npos && g.find("s.ran") != std::string::npos &&
-               g.find("rdna4native::kGateOn") != std::string::npos && g.find("s.stopped") != std::string::npos, "the gate reads Hello, HUNG, S1b gate / ran / POSITIVE / stopped from the live state");
+        const std::string e = garnet_test_ver::read_native_engine(K + "src/amd");
+        expect_u("engine calls garnet_accel_link::hung_latched() once (hang_announce)", count_of(e, "garnet_accel_link::hung_latched()"), 1);
     }
-    // -- the selectors --
+    // -- selectors 19/20 stay reserved and return Unsupported --
     expect_u("RDNA4N_SEL_METAL_NUB_PUBLISH", RDNA4N_SEL_METAL_NUB_PUBLISH, 19);
     expect_u("RDNA4N_SEL_METAL_NUB_WITHDRAW", RDNA4N_SEL_METAL_NUB_WITHDRAW, 20);
     expect_u("selector count 1.8", RDNA4N_SEL_COUNT_1_8, 21); expect_u("selector count 1.9", RDNA4N_SEL_COUNT_1_9, 22); expect_u("BoImportHost is selector 21", RDNA4N_SEL_BO_IMPORT_HOST, 21);
     expect_u("selector count 1.7 unchanged", RDNA4N_SEL_COUNT_1_7, 19);
     expect_u("ABI major unchanged", RDNA4N_ABI_VERSION, 1);
-    expect(cli.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:\n\t\tif (!shape(1, 4, 0, 0)) return kIOReturnBadArgument;") != std::string::npos, "publish: shape 1 scalar in, 4 out, no structs");
-    expect(cli.find("case RDNA4N_SEL_METAL_NUB_WITHDRAW:\n\t\tif (!shape(1, 1, 0, 0)) return kIOReturnBadArgument;") != std::string::npos, "withdraw: shape 1 in, 1 out, no structs");
-    {   // the selectors sit behind the same guard as every other native selector
-        const std::string e = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
-        const size_t g = e.find("if (!args || !opened) return kIOReturnNotReady;"), sw = e.find("switch (selector)"), p = e.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:");
-        expect(g != std::string::npos && sw != std::string::npos && p != std::string::npos && g < sw && sw < p, "the nub selectors are inside the opened-session switch");
-    }
-    // -- the hooks are the pure code --
-    expect(nub.find("garnetmetal::config_populate(cfg, bytes, (uint64_t)(uintptr_t)kAccelName)") != std::string::npos, "populate_config is the pure config_populate on the kext's own name string");
-    expect(nub.find("garnetmetal::stamp_page_ok(phys, seg, md->getLength())") != std::string::npos, "the stamp page is judged by stamp_page_ok");
-    expect(nub.find("garnetmetal::task_window(kind, size, reserve)") != std::string::npos, "task_window is the pure one");
-    expect(nub.find("garnetmetal::factory_mask(present, v)") != std::string::npos && nub.find("\"garnet-metal-fact\"") != std::string::npos, "factory_mask is the pure one behind garnet-metal-fact");
-    expect(nub.find("return (int)kIOReturnUnsupported;") != std::string::npos, "mm_hook refuses (no map entry point before #10)");
-    expect(count_of(nub, "GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") == 2 && nub.find("op_vhook, garnetmetal::kOpsCaps, 0,") != std::string::npos && nub.find("GARNET_DISP_F_ON, 0u, op_disp_hook, op_pci_device,\n\top_native_open,\n};") != std::string::npos, "the ABI-3 ops table identity: magic, abi 3, 152 bytes, GARNET_KEXT_BUILD, flags, the generic hook and the caps, the display flag and the two display members, native_open");
-    expect(nub.find("const GarnetMetalOps gOpsOff = {\n\tGARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") != std::string::npos && nub.find("0u, 0u, nullptr, nullptr,\n\top_native_open,\n};") != std::string::npos, "the OFF table is ABI 3 / 152 bytes with no display members (flags 0, no hook, no PCI getter) and native_open");
-    expect(nub.find("functionName->isEqualTo(GARNET_METAL_FN_SYMBOL)") != std::string::npos && nub.find("*(const GarnetMetalOps **)param1 = rdna4disp::ops_shape(rdna4disp_latched_on()).dispFlags != 0u ? &gOps : &gOpsOff;") != std::string::npos, "callPlatformFunction garnet.metal.ops hands out the static table the latch chooses (the display-OFF ABI-3 table unless boot-arg garnet-metal-disp=1)");
-    expect(nub.find("if (!d || d != gDev || d->magic != kDevMagic) return;") != std::string::npos, "device_close is idempotent and identity-checked");
-    // -- 0.0.611: the vhook and the config are the pure code --
-    expect(nub.find("garnetmetal::vhook_handle(mask, cls, slot, args, nargs, ret, garnetmetal::kKernelMin)") != std::string::npos && nub.find("garnetmetal::vhook_count(gVhCounts, cls, slot)") != std::string::npos &&
-           nub.find("garnetmetal::vhook_log_kind(n)") != std::string::npos, "op_vhook counts, handles and rate-limits through the pure code");
-    { const std::string b = fn_body(nub, "int op_vhook(");
-      const size_t c = b.find("vhook_count("), l = b.find("MNLOG("), h = b.find("vhook_handle(");
-      expect(!b.empty() && c != std::string::npos && h != std::string::npos && l != std::string::npos && count_of(b, "MNLOG(") == 2 && b.find("if (k == garnetmetal::kVhLogFull) MNLOG(") != std::string::npos &&
-             b.find("else if (k == garnetmetal::kVhLogCount) MNLOG(") != std::string::npos, "op_vhook logs only behind the rate-limit decision (two guarded MNLOG lines, no unconditional one)");
-      expect(b.find("op_factory_mask(nullptr)") != std::string::npos && b.find("GARNET_VC_VIDMEMORY || cls == GARNET_VC_RESOURCE") != std::string::npos, "op_vhook reads the factory mask only for the two optional classes"); }
+    expect(cli.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:\n\tcase RDNA4N_SEL_METAL_NUB_WITHDRAW:\n\t\treturn kIOReturnUnsupported;") != std::string::npos, "reserved selectors 19/20 return kIOReturnUnsupported");
+    // -- the hooks use the pure helpers --
+    expect(lnk.find("garnetmetal::config_populate(cfg, bytes, (uint64_t)(uintptr_t)kAccelName)") != std::string::npos, "populate_config is the pure config_populate on the kext's own name string");
+    expect(lnk.find("garnetmetal::stamp_page_ok(phys, seg, md->getLength())") != std::string::npos, "the stamp page is judged by stamp_page_ok");
+    expect(lnk.find("garnetmetal::task_window(kind, size, reserve)") != std::string::npos, "task_window is the pure one");
+    expect(lnk.find("garnetmetal::factory_mask(present, v)") != std::string::npos && lnk.find("\"garnet-metal-fact\"") != std::string::npos, "factory_mask is the pure one behind garnet-metal-fact");
+    expect(lnk.find("return (int)kIOReturnUnsupported;") != std::string::npos, "mm_hook refuses");
+    expect(count_of(lnk, "GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") == 2 &&
+           lnk.find("op_vhook, garnetmetal::kOpsCaps, 0,") != std::string::npos &&
+           lnk.find("GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,\n\top_native_open,\n\top_pre_register,\n};") != std::string::npos,
+           "gOps is ABI 4 / 160 bytes with display hook, null pci_device, native_open, and pre_register");
+    expect(lnk.find("const GarnetMetalOps gOpsOff = {\n\tGARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") != std::string::npos &&
+           lnk.find("0u, 0u, nullptr, nullptr,\n\top_native_open,\n\top_pre_register,\n};") != std::string::npos,
+           "gOpsOff is ABI 4 / 160 bytes with display off, native_open, and pre_register");
+    expect(lnk.find("if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) return;") != std::string::npos, "device_close is idempotent and identity-checked");
+    expect(lnk.find("garnetmetal::vhook_handle(mask, cls, slot, args, nargs, ret, garnetmetal::kKernelMin)") != std::string::npos &&
+           lnk.find("garnetmetal::vhook_count(gVhCounts, cls, slot)") != std::string::npos &&
+           lnk.find("garnetmetal::vhook_log_kind(n)") != std::string::npos, "op_vhook counts, handles and rate-limits through the pure code");
     { const std::string b = fn_body(pure, "inline int config_populate(");
       const size_t w = b.find("work[i] = cfg[i]"), f = b.find("config_fill(work"), k = b.find("config_check(work)"), r = b.find("return (int)(10u"), cp = b.find("cfg[i] = work[i]");
       expect(w != std::string::npos && f != std::string::npos && k != std::string::npos && r != std::string::npos && cp != std::string::npos && w < f && f < k && k < r && r < cp && b.find("config_fill(cfg") == std::string::npos,
-             "config_populate: local copy < fill the copy < check the copy < refusal return < copy back (the caller's struct is written last, only after the check)"); }
-    // -- the nub writes no hardware register --
-    for (const char *t : { "WREG32", "RREG32", "bar0", "bar2", "->dev", "MMIO", "WREG64" }) expect(nub.find(t) == std::string::npos, "the nub source names no register access");
-    // -- the version --
+             "config_populate: local copy < fill the copy < check the copy < refusal return < copy back"); }
+    for (const char *t : { "WREG32", "RREG32", "bar0", "bar2", "->dev", "MMIO", "WREG64" }) expect(lnk.find(t) == std::string::npos, "GarnetAccelLink names no register access");
     {
         const std::string verStr = garnet_test_ver::read_version(root);
         const uint32_t build = garnet_test_ver::parse_build(verStr);
         expect(build > 0 && garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION, carried twice");
         expect(garnet_test_ver::header_and_sources_match(root, engh), "kN1cKextBuild and ops tables match single version source");
     }
-    expect(mk.find("src/GarnetMetalNub.cpp") != std::string::npos, "the Makefile builds GarnetMetalNub.cpp");
-    expect(abi.find("RDNA4N_SEL_METAL_NUB_PUBLISH") != std::string::npos && abi.find("Never done at boot") != std::string::npos, "the ABI header documents the publish selector");
+    expect(mk.find("src/GarnetBootSequencer.cpp") != std::string::npos && mk.find("src/GarnetAccelLink.cpp") != std::string::npos && mk.find("GarnetMetalNub") == std::string::npos, "Makefile builds GarnetBootSequencer and GarnetAccelLink without GarnetMetalNub");
     expect(RDNA4N_SEL_COUNT_1_12 == 27 && RDNA4N_SEL_BUFFER_COPY == 27 && RDNA4N_SEL_BUFFER_FILL == 28,
            "the old ABI 1.12 count stays 27 while copy/fill append selectors 27/28");
-    // -- the ops header: identical to the aux kext's copy --
     {
         const std::string aux = slurp(auxroot + "/src/garnet-accel/src/GarnetMetalOps.h");
         if (aux.empty()) std::printf("NOTE: the aux kext copy of GarnetMetalOps.h is not present under %s; compare it with the aux test\n", auxroot.c_str());
         else expect(aux == opsh, "GarnetMetalOps.h is byte-identical in the bring-up kext and the aux kext");
     }
-    // -- the tool --
-    { const std::string tool = slurp(root + "/tools/rdna4/native/publish-metal.c"), bsh = slurp(root + "/tools/rdna4/build-native-tools.sh");
-      expect(tool.find("RDNA4N_SEL_METAL_NUB_PUBLISH") != std::string::npos && tool.find("GarnetAccelerator") != std::string::npos &&
-             tool.find("RDNA4N_SEL_HELLO, hello, 2, reply, &count") != std::string::npos && tool.find("reply[0] != RDNA4N_ABI_VERSION") != std::string::npos,
-             "publish-metal verifies Hello/ABI, publishes and waits for the accelerator");
-      const size_t hello = tool.find("IOConnectCallScalarMethod(connection, RDNA4N_SEL_HELLO"), query = tool.find("IOConnectCallStructMethod(connection, RDNA4N_SEL_QUERYINFO"),
-          gate = tool.find("size != sizeof(info)"), publish = tool.find("IOConnectCallScalarMethod(connection, RDNA4N_SEL_METAL_NUB_PUBLISH");
-      expect(hello != std::string::npos && query != std::string::npos && gate != std::string::npos && publish != std::string::npos &&
-             hello < query && query < gate && gate < publish && tool.find("RDNA4N_INFO_HUNG") != std::string::npos && tool.find("RDNA4N_INFO_S1B_POSITIVE | RDNA4N_INFO_NATIVE_BOOT") != std::string::npos,
-             "Hello and native self-test validation precede publication");
-      expect(bsh.find("build_tool publish-metal \"$repo/tools/rdna4/native/publish-metal.c\"") != std::string::npos, "the native tool builder builds publish-metal"); }
-    // -- IORegistry "model" must be NUL-terminated OSData (macOS PCI GPU convention) --
+    // -- IORegistry "model" must be NUL-terminated OSData --
     {
         const std::string stages = slurp(root + "/src/garnet/src/GarnetDriverStages.cpp");
-        expect(nub.find("OSData *model = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1));") != std::string::npos &&
-               nub.find("OSString *model = OSString::withCString(modelName);") == std::string::npos,
-               "GarnetMetalNub publishes model as NUL-terminated OSData");
+        expect(lnk.find("OSData *model = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1));") != std::string::npos &&
+               lnk.find("OSString *model = OSString::withCString(modelName);") == std::string::npos,
+               "GarnetAccelLink publishes model as NUL-terminated OSData on GarnetAccelerator");
         expect(stages.find("OSData::withBytes(model, static_cast<unsigned int>(strlen(model) + 1))") != std::string::npos &&
                stages.find("pciDevice->setProperty(\"model\", modelData);") != std::string::npos,
                "GarnetDriverStages publishes PCI model as NUL-terminated OSData");
     }
     // -- banned strings --
     const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";
-    for (const std::string *f : { &nub, &nubh, &pure, &opsh }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");
+    for (const std::string *f : { &lnk, &lnkh, &pure, &opsh }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");
 }
 
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string auxroot = argc > 2 ? argv[2] : root;
-    m1_verdicts(); m2_sm(); m3_config(); m4_misc(); m6_config_atomic_and_vhook(); m5_pins(root, auxroot);
+    m1_verdicts(); m3_config(); m4_misc(); m6_config_atomic_and_vhook(); m5_pins(root, auxroot);
     std::printf("native_metal_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

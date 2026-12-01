@@ -8,7 +8,7 @@
 #include "amd/native_open_policy_pure.h"   // 0.0.612: the open decision (uid 88 behind garnet-metal-ws=1)
 #include "amd/amdgpu_log.h"
 #include "dcn/dcn.hpp"
-#include "GarnetMetalNub.hpp"   // 0.0.610 (ABI 1.8): selectors 19 / 20; 0.0.656 (G6): registeredAccelerator()
+#include "GarnetAccelLink.hpp"   // garnet_accel_link::accelerator()
 #include "amd/native_disp.h"     // 0.0.617 (K1): rdna4disp_on_ws_client_closed
 
 #include <IOKit/IOLib.h>
@@ -61,7 +61,7 @@ IOReturn IOAccelGarnetNativeClient::create(GarnetDriver *owner, IOService *attac
 	return kIOReturnSuccess;
 }
 
-// 0.0.612: the boot-arg garnet-metal-ws, latched once (0 unset, 1 off, 2 on; rdna4native::policy::kLatch*). Default OFF: with it absent the open policy below is exactly the old one.
+// Boot-arg garnet-metal-ws, latched once (0 unset, 1 off, 2 on; rdna4native::policy::kLatch*). Default ON; garnet-metal-ws=0 disables uid-88 admission.
 static volatile UInt32 gMetalWsLatch = rdna4native::policy::kLatchUnset;
 void IOAccelGarnetNativeClient::latchBootArgs() {
 	uint32_t v = 0;
@@ -117,7 +117,7 @@ bool IOAccelGarnetNativeClient::initWithTask(task_t owningTask, void *securityID
 bool IOAccelGarnetNativeClient::start(IOService *provider) {
 	// 0.0.656 (G6): the provider must be what the route says. Driver route: the owner (a GarnetDriver, as before 0.0.656). Accelerator route: the accelerator the aux kext registered with device_open (identity only). Nothing else.
 	const bool isOwner = provider != nullptr && provider == static_cast<IOService *>(owner) && OSDynamicCast(GarnetDriver, provider) != nullptr;
-	const bool isAccel = provider != nullptr && provider == GarnetMetalNub::registeredAccelerator();
+	const bool isAccel = provider != nullptr && provider == garnet_accel_link::accelerator();
 	if (!rdna4native::policy::start_provider_ok(route, isOwner, isAccel)) return false;
 	return super::start(provider);
 }
@@ -288,14 +288,10 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t selector, IOExternal
 		if (!shape(1, 0, 0, sizeof(rdna4n_mode_result))) return kIOReturnBadArgument;
 		(void)rdna4dcn::bind(owner);
 		return amdgpu::n1c_mode_release(r, si[0], static_cast<rdna4n_mode_result *>(args->structureOutput));
-	// ---- ABI 1.8 (0.0.610): the Metal nub (milestone #9, route A). Publish / withdraw a software IOService under GarnetDriver for the aux accelerator kext to match.
-	// No register is written; every gate is garnetmetal::publish_verdict (amd/native_metal_pure.h).
+	// ---- ABI 1.8: selector numbers stay reserved; GarnetAccelerator matches IOPCIDevice directly.
 	case RDNA4N_SEL_METAL_NUB_PUBLISH:
-		if (!shape(1, 4, 0, 0)) return kIOReturnBadArgument;
-		return GarnetMetalNub::selectorPublish(owner, si[0], so);
 	case RDNA4N_SEL_METAL_NUB_WITHDRAW:
-		if (!shape(1, 1, 0, 0)) return kIOReturnBadArgument;
-		return GarnetMetalNub::selectorWithdraw(si[0], so);
+		return kIOReturnUnsupported;
 	// ---- ABI 1.9 (0.0.612): host-memory import (milestone #11 step 11c). The task is the one this client was opened with (the caller's own address space).
 	case RDNA4N_SEL_BO_IMPORT_HOST_APP:
 	case RDNA4N_SEL_BO_IMPORT_HOST:

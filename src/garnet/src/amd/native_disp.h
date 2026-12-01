@@ -49,30 +49,29 @@ struct rdna4_display_fast_txn {
 	rdna4_display_fast_txn &operator=(const rdna4_display_fast_txn &) = delete;
 };
 
-bool     rdna4disp_latched_on(void);                 // boot-arg garnet-metal-disp == 1, read and latched ONCE at the first call (first writer wins, never re-read)
+class IOService;
+
+bool     rdna4disp_latched_on(void);                 // boot-arg garnet-metal-disp (default ON; =0 disables), read and latched ONCE at first call
 uint32_t rdna4disp_fact_bits(void);                  // the fact bits adopt turned on at run time (0 until then, and 0 forever with the latch off)
-uint32_t garnetmetal_factory_mask_now(void);          // GarnetMetalNub.cpp: the mask the aux kext's factories see = the boot-arg's mask, plus (latch ON) rdna4disp_fact_bits()
+uint32_t garnetmetal_factory_mask_now(void);         // GarnetAccelLink.cpp: the mask the aux kext's factories see = the boot-arg's mask, plus (latch ON) rdna4disp_fact_bits()
 
-// ops-table hooks (GarnetMetalNub.cpp wires them into the ABI-2 members and the trace / vhook paths)
+// ops-table hooks (GarnetAccelLink.cpp wires them into ABI 4)
 int      rdna4disp_hook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret);   // disp_hook: slots 267 / 277 / 278 / 279 of GarnetDisplayPipe
-void    *rdna4disp_pci_device(void *ctx);            // pci_device: the GPU's IOPCIDevice (latch ON), else NULL
-void     rdna4disp_on_trace(uint32_t event, uint64_t a, uint64_t b);   // the aux kext's RDNA4_TR_DISPPIPE / RDNA4_TR_DM_START events (latch ON only)
-int      rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret);   // RDNA4Resource slot 62 (type 0xC0 surfaces); 1 = handled, 0 = the generic vhook path (latch OFF: always 0)
-void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);   // 0.0.617 (K1): the native client closed / died: WindowServer's session (0.0.627: keyed on the session, not on "not admin") disarms an armed pipe; other clients never do; latch OFF: returns at once
-void     rdna4disp_on_hung(void);                    // 0.0.617 (K2): the HUNG latch was set: disarm an armed pipe; latch OFF: returns at once
+void    *rdna4disp_pci_device(void *ctx);            // GPU's IOPCIDevice (latch ON), else NULL
+void     rdna4disp_on_trace(uint32_t event, uint64_t a, uint64_t b);   // the aux kext's GARNET_TR_DISPPIPE events (latch ON only)
+int      rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret);   // Resource slot 62 (type 0xC0 surfaces); 1 = handled, 0 = the generic vhook path (latch OFF: always 0)
+void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);   // WindowServer's session disarms an armed pipe on close; other clients never do; latch OFF: returns at once
+void     rdna4disp_on_hung(void);                    // HUNG latch set: disarm an armed pipe; latch OFF: returns at once
 void     rdna4disp_on_mode_change(void);             // primaryfb setDisplayMode HW OK: arm a one-shot K3 slot-267 exemption; latch OFF: returns at once
-void     rdna4disp_on_withdraw(void);                // the nub was withdrawn / the kext stops: forget the pipes, disarm the mirror, release the accelerator reference
+void     rdna4disp_on_unlink(void);                  // accelerator unlinked / kext stops: disarm gate byte first, forget pipes, release accelerator reference
+uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13], uint32_t *failStep = nullptr, uint32_t *outPipes = nullptr);
 
-// 0.0.652 (M5): pipeadopt succeeded this boot (gD.adopted); one atomic load. fbpublish refuses while it is true (and the display nub's presence refuses pipeadopt / pipearm 1: rdna4disp::fb_interlock_refuses).
+// pipeadopt succeeded this boot (gD.adopted); one atomic load. fbpublish refuses while true.
 bool     rdna4disp_pipe_adopted(void);
-// ABI 1.14: display pipe is currently armed (gD.armed != 0); one atomic load, reported in RDNA4N_INFO_DISPLAY_ACTIVE.
+// display pipe is currently armed (gD.armed != 0); one atomic load, reported in RDNA4N_INFO_DISPLAY_ACTIVE.
 bool     rdna4disp_pipe_armed(void);
-// GarnetDisplayNub.cpp: a GarnetDisplayNub is published (never withdrawn in M5). One atomic load.
+// GarnetDisplayNub.cpp: a GarnetDisplayNub is published. One atomic load.
 bool     rdna4fb_nub_exists(void);
-// 0.0.653: GarnetMetalNub.cpp: the Metal nub was published at any time this boot (sticky: stays true after a withdraw). One atomic load. fbpublish refuses while it is true.
-bool     garnetmetal_nub_published(void);
-// ABI 1.14: GarnetMetalNub.cpp: a live Metal nub is published and Garnet,Ready == 1 (gReadyNo == 0). One atomic load, reported in RDNA4N_INFO_READY.
-bool     garnetmetal_ready(void);
 
 // 0.0.659 (M6 Stage 1a): boot-arg garnet-m6 == 1, read and latched ONCE at the first call (first writer wins, never re-read); default OFF. With it OFF every M6 branch is skipped and the code is 0.0.658's.
 bool     rdna4m6_latched_on(void);

@@ -4,10 +4,10 @@ Never overwrite a running Auxiliary Kernel Extension bundle in `/Library/Extensi
 
 NEVER `kmutil install --update-all`
 
-## 0.0.8 (native error preservation at IOService 5-arg newUserClient)
+## 0.0.8 (native error preservation at IOService 5-arg newUserClient; direct IOPCIDevice link)
 
 1. Remove any previous `GarnetAccel*.kext` from `/Library/Extensions/` once rebooted safely, and stage `build/GarnetAccel.kext` as `/Library/Extensions/GarnetAccel.kext`.
-2. Verify ownership (`root:wheel`), `755` permissions, `xattr -cr`, and run `verify.sh` before and after `garnetnub publish`.
+2. Verify ownership (`root:wheel`), `755` permissions, `xattr -cr`, and run `verify.sh` after boot (`GarnetDriver` offers `Garnet,AccelLink` directly on `IOPCIDevice`).
 
 ## 0.0.7 (M6 Stage 1a: multi-display framebuffer latch `garnet-m6=1`)
 

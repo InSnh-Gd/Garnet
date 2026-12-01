@@ -357,7 +357,7 @@ static void t8_pins(const std::string &root) {
     expect(abi.find("#define RDNA4N_BUDGET_VALID (1u << 0)") != std::string::npos && abi.find("#define RDNA4N_BUDGET_APP   (1u << 1)") != std::string::npos, "T8: the budget flags are in the ABI header");
     // the latch: one reader, latched once, needs multi
     expect_u("T8: boot-arg garnet-apps is read in exactly one place in the whole kext", count_of(eng, "PE_parse_boot_argn(\"garnet-apps\""), 1);
-    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetNativeClient.cpp", "src/GarnetUserClient.cpp", "src/GarnetMetalNub.cpp", "src/dcn/dcn.cpp" })
+    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetNativeClient.cpp", "src/GarnetUserClient.cpp", "src/GarnetAccelLink.cpp", "src/dcn/dcn.cpp" })
         expect(slurp(K + f).find("PE_parse_boot_argn(\"garnet-apps\"") == std::string::npos, "T8: no other source reads garnet-apps");
     const std::string ap = fn_body(eng, "bool apps_on() {");
     expect(!ap.empty() && ap.find("OSCompareAndSwap(rdna4native::g4::kLatchUnset") != std::string::npos && ap.find("return rdna4native::g4::apps_enabled(rdna4native::g4::latch_is_on(l), multi_on());") != std::string::npos,

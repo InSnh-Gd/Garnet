@@ -1033,7 +1033,7 @@ static void s_pins(const std::string &root) {
     const std::string brg = slurp(src + "GarnetDriver.cpp") + "\n" + slurp(src + "GarnetDriverStages.cpp"),
                       dcn = slurp(src + "dcn/dcn.cpp") + "\n" + slurp(src + "dcn/dcn_internal.hpp") + "\n" + slurp(src + "dcn/dcn_dmub_telemetry.cpp"),
                       hpp = slurp(src + "dcn/dcn.hpp"), pure = slurp(src + "amd/native_disp_pure.h"), ucl = slurp(src + "GarnetUserClient.cpp"),
-                      cli = slurp(root + "/tools/rdna4/native/garnettest.c"), plist = slurp(root + "/src/garnet/Info.plist"), s1c = slurp(src + "amd/native_s1c.h"), nub = slurp(src + "GarnetMetalNub.cpp"),
+                      cli = slurp(root + "/tools/rdna4/native/garnettest.c"), plist = slurp(root + "/src/garnet/Info.plist"), s1c = slurp(src + "amd/native_s1c.h"), nub = slurp(src + "GarnetAccelLink.cpp"),
                       flow = slurp(src + "dcn/dispread_flow.h"), hdr = slurp(src + "dcn/dispread.h"), mk = slurp(root + "/src/garnet/Makefile"), sh = slurp(root + "/tools/rdna4/build-native-tools.sh");
     expect(!brg.empty() && !dcn.empty() && !pure.empty() && !cli.empty() && !flow.empty() && !hdr.empty(), "the sources are readable");
     // the glue region of the new file content

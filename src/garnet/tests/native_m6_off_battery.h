@@ -291,10 +291,8 @@ static uint64_t off_identity_hash() {
         std::string norm = status_name(s);
         h.b(norm.data(), norm.size());
     }
-    for (uint32_t m = 0; m < 512u; ++m) for (uint32_t st = 0; st < 3u; ++st) {
-        garnetmetal::GateIn g {};
-        g.flags = (m & 1) ? 1u : 0u; g.hello = (m >> 1) & 1; g.bootarg = (m >> 2) & 1; g.s1bGateOn = (m >> 3) & 1; g.s1bRan = (m >> 4) & 1; g.s1bPositive = (m >> 5) & 1; g.s1bStopped = (m >> 6) & 1; g.hung = (m >> 7) & 1; g.dispNub = (m >> 8) & 1;
-        h.u(garnetmetal::publish_verdict(g, (garnetmetal::State)st)); h.u(garnetmetal::withdraw_verdict(g, (garnetmetal::State)st));
+    for (uint32_t m = 0; m < 16u; ++m) {
+        h.u(garnetmetal::native_open_verdict((m & 1u) != 0, (m & 2u) != 0, (m & 4u) != 0, (m & 8u) != 0));
     }
     for (uint32_t m = 0; m < 512u; ++m) {
         rdna4fb::Pre p {};

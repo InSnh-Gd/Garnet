@@ -7,7 +7,7 @@
 #include "garnet_submit_internal.hpp"
 #include "garnet_vcn_ring.h"
 #include "native_hostimport_pure.h"
-#include "GarnetMetalNub.hpp"        // 0.0.612: hungLatched() writes Garnet,Ready = 0
+#include "GarnetAccelLink.hpp"       // hung_latched() writes Garnet,Ready = 0 on GarnetAccelerator
 
 namespace amdgpu {
 
@@ -268,7 +268,7 @@ static void hang_log(uint64_t emitted, uint64_t retired) {
 static void hang_announce(uint64_t emitted, uint64_t retired) {
     hang_log(emitted, retired);
     compute_power_stop(false);
-    GarnetMetalNub::hungLatched();
+    garnet_accel_link::hung_latched();
     n1c_irq_notify();
 }
 static bool stall_handle(uint64_t em, uint64_t re);   // 0.0.627 (G2): below the ring

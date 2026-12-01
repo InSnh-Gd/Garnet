@@ -1,17 +1,5 @@
 // ---- GarnetDisplayMachine ---------------------------------------------------------------------------------------------------------------------
-// aux 0.0.3 (M11H section 3.2 option C). IOGraphicsAccelerator2::requestProbe(1) calls this with accel+0x368, the provider cast at start, which for us is the
-// GarnetMetalNub. The family's framebuffer discovery walk only looks at the children and clients of that argument (getChildIterator /
-// copyClientWithCategory("IOFramebuffer") / getClientIterator, M11H section 3.2 and 11h.1 F4), and the nub has no framebuffer below it: RDNA4FB is attached to
-// the GPU's IOPCIDevice, a sibling of the bring-up kext. So with display on and a nub argument, the walk starts at the PCI device the bring-up kext hands us
-// (ops pci_device); every other case passes the family's own argument through (0.0.2). The walk makes IOService virtual calls only (no PCI config access).
-GARNET_R_IOAccelDisplayMachine_267 GarnetDisplayMachine::start(IOPCIDevice *provider) {
-	GARNET_AUX_ENTER(IOAccelDisplayMachine::start(provider));
-	const bool on = disp_enabled(gOps);
-	void *pci = (on && gCtx && gOps->pci_device) ? gOps->pci_device(gCtx) : nullptr;
-	void *use = dm_walk_provider(on, garnet_provider_is_nub((IOService *)(void *)provider), (void *)provider, pci);
-	garnet_trace(GARNET_TR_DM_START, (uint64_t)(uintptr_t)use, use != (void *)provider ? 1u : 0u);
-	return IOAccelDisplayMachine::start((IOPCIDevice *)use);
-}
+// GarnetAccelerator attaches directly to the GPU's IOPCIDevice, so IOAccelDisplayMachine::start inherits the family walk unchanged.
 bool GarnetDisplayMachine::displayModeWillChange() { return true; }   // AppleParavirtDisplayMachine 0x142c5608: `movb $1,%al`
 bool GarnetDisplayMachine::displayModeDidChange()  { return true; }
 
@@ -59,9 +47,9 @@ static uint32_t garnet_provider_index(IOService *nub) {
 bool GarnetFramebuffer::start(IOService *provider) {
 	GARNET_AUX_ENTER(false);
 	uint32_t wsv = 0, m6v = 0;
-	const bool metalWsArg = PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv));      // present with ANY value: that boot gives the DP to the GPU desktop
-	const bool m6On = m6_on(PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v)), m6v);       // 0.0.7 (M6 Stage 1a, R1): garnet-m6=1 lifts the refusal (the bring-up kext's routing guard replaces it)
-	const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);                                // what the verdict below judges: metal-ws present AND the M6 latch OFF
+	const bool metalWsArg = metal_ws_on(PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv)), wsv);
+	const bool m6On = m6_on(PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v)), m6v);
+	const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);
 	const bool isNub = garnet_is_class(provider, GARNET_DISP_NUB_CLASS);
 	const bool layoutOk = !metalWs && isNub && garnet_layout_gate();         // the runtime layout gate runs HERE too: on an fb2 boot no accelerator is probed (the gate's other caller), and the framebuffer must never start unproven
 	const GarnetDispOps *o = layoutOk ? garnet_get_dops(provider) : nullptr;

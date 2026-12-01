@@ -36,6 +36,7 @@ TESTS += $(BUILD)/dcn41_hpd_test
 TESTS += $(BUILD)/webkit_mmap_hook_test
 TESTS += $(BUILD)/garnet_gfxoff_guard_test
 TESTS += $(BUILD)/garnet_boot_watchdog_test
+TESTS += $(BUILD)/garnet_boot_seq_test
 TESTS += $(BUILD)/garnet_kcq_reset_test
 TESTS += $(BUILD)/garnet_pcie_atomic_test
 TESTS += $(BUILD)/sdma_doorbell_test
@@ -392,6 +393,9 @@ $(BUILD)/native_sdmaorder_test: native_sdmaorder_test.cpp | $(BUILD)
 
 $(BUILD)/native_metal_test: native_metal_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@

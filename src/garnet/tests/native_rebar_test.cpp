@@ -424,8 +424,8 @@ static void p10_pins664(const std::string &root) {
 static void p11_fullbar_policy() {
     expect_u("P11: kMaxBar0Full is 16 GiB (ReBAR code 14)", kMaxBar0Full, 16 * GiB);
     expect_u("P11: ReBAR code 14 == kMaxBar0Full", entry_bytes(kFullBarRebarCode << 8), kMaxBar0Full);
-    expect(!full_bar_enabled(false, 0u) && !full_bar_enabled(false, 1u) && !full_bar_enabled(true, 0u) && !full_bar_enabled(true, 2u) && full_bar_enabled(true, 1u),
-           "P11: garnet-full-bar requires present && value == 1");
+    expect(full_bar_enabled(false, 0u) && full_bar_enabled(false, 1u) && !full_bar_enabled(true, 0u) && full_bar_enabled(true, 2u) && full_bar_enabled(true, 1u),
+           "P11: garnet-full-bar defaults ON unless explicit =0");
     expect_u("P11: default cap is 1 GiB", map_cap_for(false), kMaxBar0Map);
     expect_u("P11: full-BAR opt-in cap is 16 GiB", map_cap_for(true), kMaxBar0Full);
     expect(!is_full_bar_aperture(256 * MiB, 256 * MiB), "P11: 256 MiB BAR0 is not full-BAR aperture");

@@ -9,8 +9,9 @@
 //  runtime vtable/layout gate) and vtable-shaped trampolines into the versioned ops table of the bring-up kext (GarnetMetalOps.h). See garnetaccel_pure.h
 //  for what stays here and why.
 //
-//  It matches ONLY a GarnetMetalNub (published on demand by the bring-up kext, never at boot): no PCI match, no IOResources personality, nothing runs
-//  at boot except the OSMetaClass registrations of the classes below. It touches no hardware, no PCI config space, no interrupts.
+//  GarnetAccelerator matches the GPU's IOPCIDevice directly, gated by IOPropertyMatch{Garnet,AccelLink: true} set by a ready
+//  GarnetDriver sibling in IOMatchCategory=GarnetDriver. No IOResources personality; nothing runs until GarnetDriver offers the link.
+//  GarnetAccel touches no hardware, no PCI config space, no BARs, and no interrupts; all GPU/display policy lives in Garnet.kext behind GarnetMetalOps.h (ABI 4).
 //
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -113,7 +114,7 @@ class GarnetAccelerator : public IOGraphicsAccelerator2 {
 	OSDeclareDefaultStructors(GarnetAccelerator)
 	GARNET_FWD_DECLS_IOGraphicsAccelerator2
 public:
-	IOService *nub;
+	IOService *driver;               // retained GarnetDriver sibling (keeps Garnet.kext and gOps alive)
 	void *ctx;
 	IOMemoryDescriptor *stampMD;     // not retained here: the bring-up kext owns it
 	volatile uint32_t *stampVA;
@@ -162,7 +163,6 @@ public:
 class GarnetDisplayMachine : public IOAccelDisplayMachine {
 	OSDeclareDefaultStructors(GarnetDisplayMachine)
 public:
-	GARNET_R_IOAccelDisplayMachine_267 start(IOPCIDevice *provider) override;
 	GARNET_R_IOAccelDisplayMachine_269 displayModeWillChange() override;
 	GARNET_R_IOAccelDisplayMachine_270 displayModeDidChange() override;
 };
@@ -331,39 +331,45 @@ static bool garnet_layout_gate() {
 }
 
 // ---- ops acquisition -----------------------------------------------------------------------------------------------------------------------------
-static const GarnetMetalOps *garnet_get_ops(IOService *nub) {
-	if (!nub) return nullptr;
+static const GarnetMetalOps *garnet_get_ops(IOService *drv) {
+	if (!drv) return nullptr;
 	const OSSymbol *fn = OSSymbol::withCString(GARNET_METAL_FN_SYMBOL);
 	if (!fn) return nullptr;
 	const GarnetMetalOps *o = nullptr;
-	const IOReturn rc = nub->callPlatformFunction(fn, /*waitForFunction=*/false, (void *)&o, nullptr, nullptr, nullptr);
+	const IOReturn rc = drv->callPlatformFunction(fn, /*waitForFunction=*/false, (void *)&o, nullptr, nullptr, nullptr);
 	fn->release();
 	if (rc != kIOReturnSuccess) { GARNET_LOG("ops: callPlatformFunction rc %#x", (unsigned)rc); return nullptr; }
 	const OpsVerdict v = ops_check(o);
 	if (v != kOpsOk) { GARNET_LOG("ops: refused (verdict %u)", (unsigned)v); return nullptr; }
 	return o;
 }
-static bool garnet_provider_is_nub(IOService *p) {
-	const OSMetaClass *mc = p ? p->getMetaClass() : nullptr;
-	const char *nm = mc ? mc->getClassName() : nullptr;
-	if (!nm) return false;
-	const char *want = GARNET_METAL_NUB_CLASS;
-	for (; *want; ++want, ++nm) if (*want != *nm) return false;
-	return *nm == 0;
+static bool garnet_provider_is_pci(IOService *p) {
+	return p && p->metaCast("IOPCIDevice") != nullptr;
+}
+static IOService *garnet_copy_driver(IOService *provider) {
+	if (!provider) return nullptr;
+	const OSSymbol *cat = OSSymbol::withCString(GARNET_METAL_DRIVER_CATEGORY);
+	if (!cat) return nullptr;
+	IOService *drv = provider->copyClientWithCategory(cat);
+	cat->release();
+	return drv;
 }
 
 // ---- GarnetAccelerator ------------------------------------------------------------------------------------------------------------------------
 IOService *GarnetAccelerator::probe(IOService *provider, SInt32 *score) {
 	GARNET_AUX_ENTER(nullptr);
-	if (!garnet_provider_is_nub(provider)) return nullptr;      // nub only: never a PCI device
+	if (!garnet_provider_is_pci(provider)) return nullptr;      // IOPCIDevice provider only (no IOPCIFamily link)
 	if (!garnet_layout_gate()) return nullptr;                  // fail closed
-	const GarnetMetalOps *o = garnet_get_ops(provider);
-	if (!o) return nullptr;
+	IOService *drv = garnet_copy_driver(provider);
+	const GarnetMetalOps *o = drv ? garnet_get_ops(drv) : nullptr;
+	if (!o || !link_usable(o)) { if (drv) drv->release(); return nullptr; }
 	// Static config check against the FAMILY'S OWN defaults, before anything can reach IOSurfaceRoot::updateLimits: run its initializeConfigStructure()
 	// (a plain field initialiser; start() does it again) and the bring-up kext's populate hook on top; a non-zero result refuses the match.
 	garnet_initCfg(this);
 	uint8_t *cfg = (uint8_t *)this + 0xc88;
-	if (o->populate_config(cfg, 0x90u) != 0) { GARNET_LOG("probe: config static check refused"); return nullptr; }
+	if (o->populate_config(cfg, 0x90u) != 0) { GARNET_LOG("probe: config static check refused"); drv->release(); return nullptr; }
+	if (driver) driver->release();
+	driver = drv;
 	gOps = o;
 	garnet_trace(GARNET_TR_PROBE_OK, (uint64_t)(uintptr_t)this);
 	return IOService::probe(provider, score);
@@ -371,25 +377,30 @@ IOService *GarnetAccelerator::probe(IOService *provider, SInt32 *score) {
 
 bool GarnetAccelerator::start(IOService *provider) {
 	GARNET_AUX_ENTER(false);
-	if (!gOps || !garnet_provider_is_nub(provider) || gGateState != 1) return false;   // probe did the work; never start unproven
-	const bool ok = IOGraphicsAccelerator2::start(provider);
-	if (ok) registerService();                                                     // AppleParavirtAccelerator::start does the same
-	garnet_trace(GARNET_TR_STARTED, ok, (uint64_t)(uintptr_t)this);
-	return ok;
+	if (!gOps || !driver || !garnet_provider_is_pci(provider) || gGateState != 1) return false;   // probe did the work; never start unproven
+	if (!IOGraphicsAccelerator2::start(provider)) { garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	const int32_t rc = gOps->pre_register(gCtx, this);
+	garnet_trace(GARNET_TR_PRE_REGISTER, (uint64_t)(uint32_t)rc, (uint64_t)(uintptr_t)this);
+	const StartPlan p = start_plan(true, rc);
+	if (p.unwind) { IOGraphicsAccelerator2::stop(provider); garnet_trace(GARNET_TR_STARTED, 0, (uint64_t)(uintptr_t)this); return false; }
+	registerService();
+	garnet_trace(GARNET_TR_STARTED, 1, (uint64_t)(uintptr_t)this);
+	return true;
 }
 
 void GarnetAccelerator::free() {
 	if (ctx && gOps) { gOps->device_close(ctx); if (gCtx == ctx) gCtx = nullptr; ctx = nullptr; stampMD = nullptr; stampVA = nullptr; }   // idempotent; the family's stop normally got here first
+	if (driver) { driver->release(); driver = nullptr; }
 	IOGraphicsAccelerator2::free();
 }
 
 bool GarnetAccelerator::configureDevice(IOPCIDevice *) {
 	GARNET_AUX_ENTER(false);
 	IOService *p = getProvider();
-	if (!gOps || !p || !garnet_provider_is_nub(p) || ctx) return false;
+	if (!gOps || !driver || !p || !garnet_provider_is_pci(p) || ctx) return false;
 	void *c = gOps->device_open(this, p);
 	if (!c) return false;
-	ctx = c; nub = p; gCtx = c;
+	ctx = c; gCtx = c;
 	stampMD = (IOMemoryDescriptor *)gOps->stamp_memory(c, nullptr);
 	stampVA = gOps->stamp_va(c);
 	garnet_trace(GARNET_TR_DEVICE_OPEN, (uint64_t)(uintptr_t)c);

@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "GarnetNativeABI.h"
+#include "garnet_boot_default_pure.h"
 
 namespace rdna4native {
 namespace policy {
@@ -118,9 +119,9 @@ constexpr bool start_provider_ok(Route r, bool providerIsOwner, bool providerIsR
     return r == kRouteBringup ? providerIsOwner : r == kRouteAccelerator ? providerIsRegisteredAccelerator : false;
 }
 
-// The boot-arg latch: 0 = not latched yet, 1 = latched OFF, 2 = latched ON. First writer wins, never re-read.
+// The boot-arg latch: 0 = not latched yet, 1 = latched OFF, 2 = latched ON. Default ON (=0 disables); first writer wins.
 constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
-constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
+constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
 // ABI 1.14 root-only accel verb 115 (`killswitch [0|1|status]`): syncs /private/tmp/garnet-off to RDNA4N_INFO_KILL_SWITCH.

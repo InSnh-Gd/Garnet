@@ -43,6 +43,20 @@ def make_kext(
     }
     if libraries is not None:
         plist["OSBundleLibraries"] = libraries
+    if bundle_id == "org.garnet.accel" and (not extra_plist or "IOKitPersonalities" not in extra_plist):
+        plist["IOKitPersonalities"] = {
+            "GarnetAccelerator": {
+                "CFBundleIdentifier": "org.garnet.accel",
+                "IOClass": "GarnetAccelerator",
+                "IOMatchCategory": "IOAccelerator",
+                "IOPCIPrimaryMatch": "0x75501002 0x75511002 0x75901002",
+                "IOProbeScore": 1000,
+                "IOPropertyMatch": {"Garnet,AccelLink": True},
+                "IOProviderClass": "IOPCIDevice",
+                "MetalPluginClassName": "GarnetDevice",
+                "MetalPluginName": "GarnetMetal",
+            }
+        }
     if extra_plist:
         plist.update(extra_plist)
     with (contents / "Info.plist").open("wb") as stream:
@@ -589,12 +603,13 @@ class BuildIdentityTests(unittest.TestCase):
             "0.1.0",
         )
         idx_doc = {
-            "schema": "garnet-accel-variants-v1",
+            "schema": "garnet-accel-variants-v2",
             "defaultVariant": lid,
             "variants": [
                 {
                     "layoutId": lid,
                     "shortId": sid,
+                    "metalAbi": 4,
                     "accelBundleRelPath": f"variants/{sid}/GarnetAccel.kext",
                     "fingerprintRelPath": f"variants/{sid}/layout-fingerprint.json",
                     "verifiedBuilds": [verified_build],
@@ -991,12 +1006,13 @@ class BuildIdentityTests(unittest.TestCase):
         (extra_dir / "variants" / "index.json").write_text(
             json.dumps(
                 {
-                    "schema": "garnet-accel-variants-v1",
+                    "schema": "garnet-accel-variants-v2",
                     "defaultVariant": extra_lid,
                     "variants": [
                         {
                             "layoutId": extra_lid,
                             "shortId": extra_sid,
+                            "metalAbi": 4,
                             "accelBundleRelPath": f"variants/{extra_sid}/GarnetAccel.kext",
                             "fingerprintRelPath": f"variants/{extra_sid}/layout-fingerprint.json",
                             "verifiedBuilds": ["25G83"],
@@ -1004,6 +1020,7 @@ class BuildIdentityTests(unittest.TestCase):
                         {
                             "layoutId": primary_lid,
                             "shortId": primary_sid,
+                            "metalAbi": 4,
                             "accelBundleRelPath": f"variants/{primary_sid}/GarnetAccel.kext",
                             "fingerprintRelPath": f"variants/{primary_sid}/layout-fingerprint.json",
                             "verifiedBuilds": ["25G340"],
@@ -1032,6 +1049,8 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(set(by_lid.keys()), {primary_lid, extra_lid})
         self.assertEqual(by_lid[primary_lid]["verifiedBuilds"], ["25G332", "25G340"])
         self.assertEqual(by_lid[extra_lid]["verifiedBuilds"], ["25G83"])
+        self.assertEqual(by_lid[primary_lid]["metalAbi"], 4)
+        self.assertEqual(by_lid[extra_lid]["metalAbi"], 4)
 
         self._write_sha256sums(payload)
         verify_res = self.run_cli("verify-release-payload", str(payload))
@@ -1084,6 +1103,65 @@ class BuildIdentityTests(unittest.TestCase):
             ).returncode,
             0,
         )
+
+    def test_variants_v2_metal_abi_and_pci_provider_enforcement(self):
+        import json
+
+        # Non-IOPCIDevice GarnetAccelerator personality must be refused by accel check.
+        bad_accel = self.root / "bad-provider" / "GarnetAccel.kext"
+        make_kext(
+            bad_accel,
+            "org.garnet.accel",
+            "GarnetAccel",
+            "0.1.2",
+            extra_plist={
+                "IOKitPersonalities": {
+                    "GarnetAccelerator": {
+                        "IOClass": "GarnetAccelerator",
+                        "IOProviderClass": "GarnetMetalNub",
+                    }
+                }
+            },
+        )
+        res = self.run_cli("accel", str(bad_accel))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("IOPCIDevice", res.stderr)
+
+        # Missing IOPropertyMatch Garnet,AccelLink must be refused.
+        no_prop = self.root / "no-prop" / "GarnetAccel.kext"
+        make_kext(
+            no_prop,
+            "org.garnet.accel",
+            "GarnetAccel",
+            "0.1.2",
+            extra_plist={
+                "IOKitPersonalities": {
+                    "GarnetAccelerator": {
+                        "IOClass": "GarnetAccelerator",
+                        "IOProviderClass": "IOPCIDevice",
+                    }
+                }
+            },
+        )
+        res = self.run_cli("accel", str(no_prop))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Garnet,AccelLink", res.stderr)
+
+        # v1 schema or wrong/bool/missing metalAbi must be refused in verify-release-payload.
+        for label, mutator in (
+            ("v1-schema", lambda idx: idx.__setitem__("schema", "garnet-accel-variants-v1")),
+            ("missing-abi", lambda idx: idx["variants"][0].pop("metalAbi")),
+            ("abi-3", lambda idx: idx["variants"][0].__setitem__("metalAbi", 3)),
+            ("abi-bool", lambda idx: idx["variants"][0].__setitem__("metalAbi", True)),
+        ):
+            payload = self._make_release_payload(self.root / f"abi-neg-{label}")
+            idx_p = payload / "variants" / "index.json"
+            idx = json.loads(idx_p.read_text(encoding="utf-8"))
+            mutator(idx)
+            idx_p.write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
+            self._write_sha256sums(payload)
+            res = self.run_cli("verify-release-payload", str(payload))
+            self.assertNotEqual(res.returncode, 0, f"{label} should have failed")
 
 
 if __name__ == "__main__":

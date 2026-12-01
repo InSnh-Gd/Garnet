@@ -344,7 +344,7 @@ uint32_t agdc_build_locked(const OSMetaClass *mc, uintptr_t slide, const rdna4ag
         obj->release();
         return rdna4agdc::kStartFailed;
     }
-    obj->setName("RDNA4AGDC");
+    obj->setName("GarnetAGDC");
     obj->setProperty("Garnet,AGDC", kAgdcToken);
     if (!obj->attach(provider)) {
         obj->release();

@@ -24,7 +24,7 @@
 #include "../dcn/dcn.hpp"   // 0.0.617 (K6): rdna4dcn::scanActive()
 #include "native_s1c.h"      // n1c_hung(): the HUNG latch (0.0.616: the prepared-descriptor cache leaks instead of completing under it)
 #include "amdgpu_log.h"
-#include "GarnetMetalNub.hpp"
+#include "GarnetAccelLink.hpp"
 #include "GarnetDisplayNub.hpp"     // 0.0.659 (M6): framebufferOf(index)
 
 #define DLOG(fmt, ...) AMDGPU_LOG("disp", fmt, ##__VA_ARGS__)
@@ -49,7 +49,7 @@ struct State {
     uint64_t          pipes[rdna4disp::kMaxPipes];    // the pointers the aux kext's newDisplayPipe trace named as its own (append only per publish)
     volatile uint32_t nPipes;
     volatile uint32_t adoptBusy, adopted, armed, capsDone, shortcutOff;   // shortcutOff 0 = the shortcut switch is ON (the default)
-    IOService        *accel;                        // retained from the first successful find until rdna4disp_on_withdraw
+    IOService        *accel;                        // retained from pre_register / find_accel until rdna4disp_on_unlink
     uint64_t          adoptedPipe;
     uint8_t          *scratch;                      // one row of scratch, allocated at the first adopt, never freed (16 KiB once per boot)
     volatile uint32_t scratchBusy;
@@ -197,7 +197,7 @@ struct KernelEnv {
         const bool v2 = rdna4m6flip_latched_on();      // 0.0.661 (R2): blob version 2 carries the generation the build covers (PubGate::curGen, set under the gate); OFF = 0.0.660's version-1 blob, byte for byte
         (void)rdna4m6::publish_serialised(gD.m6Pub,
             [v2]() -> uint32_t { return v2 ? rdna4m6::blob_build_v2(gD.m6Surf, __atomic_load_n(&gD.m6Pub.curGen, __ATOMIC_ACQUIRE), gM6Blob, sizeof gM6Blob) : rdna4m6::blob_build(gD.m6Surf, gM6Blob, sizeof gM6Blob); },
-            [](uint32_t n) -> bool { const bool ok = GarnetMetalNub::setPublishedData(RDNA4M6_PROP_SURF, gM6Blob, n); if (ok) __atomic_add_fetch(&gD.m6Published, 1ull, __ATOMIC_RELAXED); return ok; });
+            [](uint32_t n) -> bool { const bool ok = garnet_accel_link::set_accel_data(RDNA4M6_PROP_SURF, gM6Blob, n); if (ok) __atomic_add_fetch(&gD.m6Published, 1ull, __ATOMIC_RELAXED); return ok; });
     }
     // 0.0.661 (R5): with garnet-m6flip the publish is rate-limited (rdna4m6::kPubPerSec) while the table thrashes; a deferred change is flushed by the next change or by Status2 (rdna4disp_m6_flush). OFF: every change publishes at once, as 0.0.660.
     void m6_publish() {
@@ -364,18 +364,18 @@ struct KernelEnv {
         DLOG("pipe adopt: %s (%u)", rdna4disp::status_name(st), (unsigned)st);
         __atomic_store_n(&gD.adoptBusy, 0u, __ATOMIC_RELEASE);
     }
-    // The accelerator: the GarnetAccelerator the aux kext published under OUR nub. Retained once (until withdraw); a later call only re-checks its provider.
+    // The accelerator: the GarnetAccelerator attached to this GPU's IOPCIDevice (handed over in pre_register or looked up).
     bool find_accel() {
-        IOService *nub = GarnetMetalNub::published();
-        if (!nub) return false;
-        if (gD.accel) return gD.accel->getProvider() == nub;
+        IOService *pci = garnet_driver_pci();
+        if (!pci) return false;
+        if (gD.accel) return gD.accel->getProvider() == pci;
         OSDictionary *m = IOService::serviceMatching("GarnetAccelerator");
         if (!m) return false;
-        IOService *s = IOService::waitForMatchingService(m, 0);          // non-blocking lookup (the same call fbname uses)
+        IOService *s = IOService::waitForMatchingService(m, 0);
         m->release();
         if (!s) return false;
-        if (s->getProvider() != nub) { s->release(); return false; }
-        gD.accel = s;                                                    // keeps the reference from the lookup
+        if (s->getProvider() != pci) { s->release(); return false; }
+        gD.accel = s;
         return true;
     }
     uint64_t accel_addr() { return gD.accel ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gD.accel)) : 0ull; }
@@ -386,16 +386,15 @@ struct KernelEnv {
         return mc ? mc->getClassName() : nullptr;
     }
     bool class_is(uint64_t obj, const char *name) { const char *c = class_name(obj); return c && strcmp(c, name) == 0; }
-    // The accelerator's positive controls: the class (the registry lookup already matched it), the provider word (accel+0x368) equals OUR nub, and the IOAccelConfig at accel+0xc88 holds the
-    // two values our own populate hook stored (rdna4disp::accel_layout_ok), which also proves accel+0xccf is the +0x47 byte.
+    // Positive controls: GarnetAccelerator class, provider word (accel+0x368) equals this GPU's IOPCIDevice, and IOAccelConfig stores match populate_config.
     bool accel_layout_ok() {
         if (!find_accel()) return false;
-        const uint64_t acc = accel_addr(), nub = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GarnetMetalNub::published()));
+        const uint64_t acc = accel_addr(), pci = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(garnet_driver_pci()));
         uint64_t prov = 0; uint32_t f0 = 0, f4 = 0; uint8_t gate = 0xff;
-        const bool ok = class_is(acc, "GarnetAccelerator") && rd64(acc + rdna4disp::kAccelProvider, &prov) && prov == nub && rd32(acc + rdna4disp::kAccelCfgF0, &f0) &&
+        const bool ok = class_is(acc, "GarnetAccelerator") && rd64(acc + rdna4disp::kAccelProvider, &prov) && prov == pci && rd32(acc + rdna4disp::kAccelCfgF0, &f0) &&
                         rd32(acc + rdna4disp::kAccelCfgF4, &f4) && rd8(acc + rdna4disp::kAccelPipeGate, &gate);
         if (!ok || !rdna4disp::accel_layout_ok(f0, f4, gate)) {
-            DLOG("accelerator controls FAILED: class ok %d, provider word %#llx (nub %#llx), cfg+0x08 %#x, cfg+0x28 low %#x, gate byte %u", (int)ok, (unsigned long long)prov, (unsigned long long)nub, (unsigned)f0, (unsigned)f4, (unsigned)gate);
+            DLOG("accelerator controls FAILED: class ok %d, provider word %#llx (pci %#llx), cfg+0x08 %#x, cfg+0x28 low %#x, gate byte %u", (int)ok, (unsigned long long)prov, (unsigned long long)pci, (unsigned)f0, (unsigned)f4, (unsigned)gate);
             return false;
         }
         return true;
@@ -409,7 +408,7 @@ struct KernelEnv {
         if (!find_accel()) return p;
         const uint64_t acc = accel_addr();
         uint64_t prov = 0;
-        p.accelOk = class_is(acc, "GarnetAccelerator") && rd64(acc + rdna4disp::kAccelProvider, &prov) && prov == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GarnetMetalNub::published()));
+        p.accelOk = class_is(acc, "GarnetAccelerator") && rd64(acc + rdna4disp::kAccelProvider, &prov) && prov == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(garnet_driver_pci()));
         if (!p.accelOk) return p;
         uint64_t dm = 0;
         if (!rd64(acc + rdna4disp::kAccelDm, &dm) || !class_is(dm, "GarnetDisplayMachine")) return p;
@@ -498,7 +497,7 @@ struct KernelEnv {
             refs[i] = nullptr;
             __atomic_store_n(&gD.m6Fb.fb[i], map.fb[i], __ATOMIC_RELEASE);
         }
-        (void)GarnetMetalNub::setPublishedNumber(RDNA4M6_PROP_LATCH, 1ull);   // tells the bundle the latch is ON (its other channel is the scan_query flag)
+        (void)garnet_accel_link::set_accel_number(RDNA4M6_PROP_LATCH, 1ull);   // tells the bundle the latch is ON (its other channel is the scan_query flag)
         m6_publish();
         DLOG("m6: framebuffer map recorded: DP %#llx, monitor A %#llx, monitor B %#llx", (unsigned long long)gD.m6Fb.fb[0], (unsigned long long)gD.m6Fb.fb[1], (unsigned long long)gD.m6Fb.fb[2]);
     }
@@ -570,7 +569,7 @@ bool rdna4disp_latched_on(void) {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-metal-disp", &v, sizeof(v));
         if (OSCompareAndSwap(rdna4disp::kLatchUnset, rdna4disp::latch_value(present, v), &gLatch))
-            DLOG("boot-arg garnet-metal-disp %s: the display pipe is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4disp::latch_is_on(gLatch) ? "ENABLED" : "OFF");
+            DLOG("boot-arg garnet-metal-disp %s: the display pipe is %s for this boot", present ? (v == 0u ? "=0" : "nonzero") : "absent (default ON)", rdna4disp::latch_is_on(gLatch) ? "ENABLED" : "OFF");
         l = gLatch;
     }
     return rdna4disp::latch_is_on(l);
@@ -667,7 +666,7 @@ void rdna4disp_on_ws_client_closed(bool closingIsWsSession) {
     KernelEnv env;
     (void)rdna4disp::ws_client_closed_flow(env, closingIsWsSession);
 }
-// 0.0.617 (K2): the HUNG latch was set (GarnetMetalNub::hungLatched). Under HUNG the cache teardown leaks instead of draining, so this never spins.
+// HUNG latch set (garnet_accel_link::hung_latched). Under HUNG the cache teardown leaks instead of draining, so this never spins.
 void rdna4disp_on_hung(void) {
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
@@ -680,13 +679,65 @@ void rdna4disp_on_mode_change(void) {
     rdna4disp::mode_change_arm_flow(env);
 }
 
-void rdna4disp_on_withdraw(void) {
-    if (!rdna4disp_latched_on()) return;
-    KernelEnv env;
-    rdna4disp::withdraw_flow(env);                                        // 0.0.615 (P2): the gate byte back to 0 FIRST (needs gD.accel), then the pipes are forgotten
+void rdna4disp_on_unlink(void) {
+    if (rdna4disp_latched_on()) {
+        KernelEnv env;
+        rdna4disp::withdraw_flow(env);                                        // gate byte back to 0 FIRST (needs gD.accel), then pipes forgotten
+    }
     IOService *a = gD.accel; gD.accel = nullptr;
     if (a) a->release();
-    DLOG("nub withdrawn: accelerator reference released");
+    DLOG("accelerator unlinked: reference released");
+}
+
+uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13], uint32_t *failStep, uint32_t *outPipes) {
+    if (out) for (unsigned i = 0; i < 13u; ++i) out[i] = 0;
+    if (failStep) *failStep = 0u;
+    if (outPipes) *outPipes = 0u;
+    if (!rdna4disp_latched_on()) {
+        if (out) out[0] = rdna4disp::kOff;
+        return rdna4disp::kOff;
+    }
+    IOService *pci = garnet_driver_pci();
+    if (!accel || !pci || accel->getProvider() != pci) {
+        if (failStep) *failStep = 1u;
+        if (out) out[0] = rdna4disp::kNoAccel;
+        return rdna4disp::kNoAccel;
+    }
+    if (rdna4disp::fb_interlock_refuses(rdna4disp::kActAdopt, 0ull, rdna4fb_nub_exists(), rdna4m6_latched_on())) {
+        if (failStep) *failStep = 1u;
+        if (out) out[0] = rdna4disp::kFbNub;
+        return rdna4disp::kFbNub;
+    }
+    if (gD.accel != accel) {
+        IOService *old = gD.accel;
+        accel->retain();
+        gD.accel = accel;
+        if (old) old->release();
+    }
+    KernelEnv env;
+    const uint32_t adoptSt = rdna4disp::adopt_flow(env);
+    const rdna4disp::PipeProbe after = env.probe_pipe();
+    if (outPipes) *outPipes = after.count;
+    if (adoptSt != rdna4disp::kOk && adoptSt != rdna4disp::kAlready) {
+        if (failStep) *failStep = 1u;
+        if (out) out[0] = adoptSt;
+        rdna4disp_on_unlink();
+        return adoptSt;
+    }
+    const uint32_t armSt = rdna4disp::arm_flow(env, 1ull);
+    if (armSt != rdna4disp::kOk) {
+        if (failStep) *failStep = 2u;
+        if (out) out[0] = armSt;
+        rdna4disp_on_unlink();
+        return armSt;
+    }
+    if (out) {
+        out[0] = rdna4disp::kOk;
+        out[1] = flags_word();
+        out[2] = gD.adoptedPipe;
+        out[3] = after.count;
+    }
+    return rdna4disp::kOk;
 }
 
 bool rdna4disp_pipe_adopted(void) { return __atomic_load_n(&gD.adopted, __ATOMIC_ACQUIRE) != 0u; }

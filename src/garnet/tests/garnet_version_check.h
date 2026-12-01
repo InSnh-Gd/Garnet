@@ -1,6 +1,6 @@
 // Shared host-test helper verifying single-source kext version consistency
 // across src/garnet/VERSION, Info.plist, garnet_version.h, kmod_info.c,
-// native_s1c.h, GarnetMetalNub.cpp, and GarnetDisplayNub.cpp.
+// native_s1c.h, GarnetAccelLink.cpp, and GarnetDisplayNub.cpp.
 #ifndef GARNET_VERSION_CHECK_H
 #define GARNET_VERSION_CHECK_H
 
@@ -63,7 +63,7 @@ inline bool header_and_sources_match(const std::string &root, const std::string 
     if (ver.empty() || build == 0) return false;
     const std::string vh = read_all(root + "/src/garnet/src/garnet_version.h");
     const std::string kmod = read_all(root + "/src/garnet/src/kmod_info.c");
-    const std::string mnub = read_all(root + "/src/garnet/src/GarnetMetalNub.cpp");
+    const std::string mnub = read_all(root + "/src/garnet/src/GarnetAccelLink.cpp");
     const std::string dnub = read_all(root + "/src/garnet/src/GarnetDisplayNub.cpp");
     const std::string wantStr = "GARNET_KEXT_VERSION_STR \"" + ver + "\"";
     const std::string wantBuild = "GARNET_KEXT_BUILD";

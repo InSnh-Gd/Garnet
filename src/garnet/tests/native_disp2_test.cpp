@@ -4637,7 +4637,7 @@ int main(int argc, char **argv) {
     const std::string dcn = slurp(src + "dcn/dcn.cpp") + slurp(src + "dcn/dcn_internal.hpp") + slurp(src + "dcn/dcn_dmub_telemetry.cpp") + slurp(src + "dcn/dcn_scanout_mt.cpp") + slurp(src + "dcn/dcn_disp2_scanx.cpp"),
                       hpp = slurp(src + "dcn/dcn.hpp"), brg = slurp(src + "GarnetDriver.cpp") + slurp(src + "GarnetDriverStages.cpp"), pure = slurp(src + "amd/native_disp_pure.h"), ucl = slurp(src + "GarnetUserClient.cpp"),
                       flowS = slurp(src + "dcn/disp2_flow.h"), hdrS = slurp(src + "dcn/disp2.h"), cli = slurp(g_root + "/tools/rdna4/native/garnettest.c"), plist = slurp(g_root + "/src/garnet/Info.plist"),
-                      s1c = slurp(src + "amd/native_s1c.h"), nub = slurp(src + "GarnetMetalNub.cpp");
+                      s1c = slurp(src + "amd/native_s1c.h"), nub = slurp(src + "GarnetAccelLink.cpp");
     expect(!dcn.empty() && !hpp.empty() && !brg.empty() && !pure.empty() && !flowS.empty() && !hdrS.empty() && !cli.empty() && !plist.empty(), "the sources are readable");
     const size_t g0 = dcn.find("Multi-monitor display-2 control (verb 98");
     expect(g0 != std::string::npos, "the disp2 glue block is present");

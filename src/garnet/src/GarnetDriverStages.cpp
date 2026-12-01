@@ -11,6 +11,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/atom_exec.h"
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_s1b.h"
 #include "amd/vbios_rom.h"
@@ -779,7 +780,9 @@ static __attribute__((noinline)) uint32_t nativeS1bGate(IOService *svc) {
 		return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : 0u;
 	};
 	rdna4native::GateArgs ga {};
-	ga.native = bootArgU32("garnet-native");
+	uint32_t nativeVal = 0;
+	const bool nativePresent = PE_parse_boot_argn("garnet-native", &nativeVal, sizeof(nativeVal));
+	ga.native = garnetboot::on_unless_zero(nativePresent, nativeVal) ? (nativePresent ? nativeVal : 1u) : 0u;
 	if (ga.native == 0u) return (uint32_t)rdna4native::kGateOff;
 	ga.accelExperiment = bootArgU32("garnet-accel-experiment");
 	ga.bootChain       = bootArgU32("garnet-boot-chain");

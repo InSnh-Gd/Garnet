@@ -4,7 +4,7 @@
 Consumes generated GARNET_LAYOUT_OUT/{model.json,forwarded.json} and
 src/garnet-accel/gates/{common.py,leaves.py} to emit:
   - layout-fingerprint.json (schema: garnet-layout-fingerprint-v1)
-  - optional variants/index.json (schema: garnet-accel-variants-v1)
+  - optional variants/index.json (schema: garnet-accel-variants-v2)
 
 Zero Apple Mach-O sections, raw bytes, or local paths are included in outputs.
 """
@@ -21,7 +21,8 @@ import sys
 
 
 SCHEMA_FINGERPRINT = "garnet-layout-fingerprint-v1"
-SCHEMA_VARIANTS = "garnet-accel-variants-v1"
+SCHEMA_VARIANTS = "garnet-accel-variants-v2"
+ACCEL_METAL_ABI = 4
 
 
 def load_leaves_spec(gates_dir: Path):
@@ -177,6 +178,7 @@ def build_variants_index(
     entry = {
         "layoutId": layout_id,
         "shortId": short_id,
+        "metalAbi": ACCEL_METAL_ABI,
         "accelBundleRelPath": accel_rel,
         "fingerprintRelPath": fingerprint_rel,
         "verifiedBuilds": sorted(set(b for b in verified_builds if b)),
@@ -187,6 +189,9 @@ def build_variants_index(
         if old.get("schema") != SCHEMA_VARIANTS:
             raise ValueError(f"unexpected variants index schema: {old.get('schema')!r}")
         for item in old.get("variants", []):
+            abi = item.get("metalAbi")
+            if isinstance(abi, bool) or abi != ACCEL_METAL_ABI:
+                raise ValueError(f"variant entry requires metalAbi == {ACCEL_METAL_ABI}, got {abi!r}")
             lid = item.get("layoutId")
             if lid:
                 variants[lid] = item

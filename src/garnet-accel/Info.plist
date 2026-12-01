@@ -60,10 +60,17 @@
 			<string>GarnetAccelerator</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x75501002 0x75511002 0x75901002</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>Garnet,AccelLink</key>
+				<true/>
+			</dict>
 			<key>IOProviderClass</key>
-			<string>GarnetMetalNub</string>
+			<string>IOPCIDevice</string>
 			<key>MetalPluginClassName</key>
 			<string>GarnetDevice</string>
 			<key>MetalPluginName</key>

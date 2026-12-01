@@ -9,6 +9,7 @@
 //  IORegistry under the GPU's IOPCIDevice. The order is the contract: the software-only refusals (rdna4fb::pre_verdict) BEFORE any hardware read, the live gates BEFORE the DDC engine is touched,
 //  the snapshot judged (garnetdisp_snap_valid) BEFORE the nub exists.
 //
+#include "GarnetAccelLink.hpp"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
 #include "GarnetDriverInternal.hpp"
@@ -674,7 +675,7 @@ uint32_t GarnetDisplayNub::publishVerb(GarnetDriver *owner, uint64_t arg, uint64
 		pre.held = v.held; pre.pinned = v.pinned; pre.devOk = v.devOk;
 		pre.pipeAdopted = rdna4disp_pipe_adopted();
 		pre.wsOpen = amdgpu::n1c_ws_is_open();
-		pre.metalNub = garnetmetal_nub_published();                         // 0.0.653: the Metal nub (and the accelerator behind it) was published earlier this boot
+		pre.metalNub = garnet_accel_link::ever_linked();                   // accelerator was linked earlier this boot
 		pre.m6 = rdna4m6_latched_on();                                     // 0.0.659 (M6 Stage 1a, R2): under garnet-m6 the three interlocks above are lifted (the routing guard replaces them)
 		st = rdna4fb::pre_verdict(pre);
 		FBLOG("fbpublish %llu (instance %u -> display index %u, OTG%u, DDC line %u): arg %d latched %d nub %d held %d pinned %d dev %d pipe-adopted %d ws-open %d metal-nub %d -> %u (%s)", (unsigned long long)arg, inst, index, geom.otg, geom.ddcLine,

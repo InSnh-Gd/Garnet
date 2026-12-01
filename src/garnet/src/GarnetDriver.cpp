@@ -13,7 +13,9 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_regs.h"
 #include "amd/amdgpu_sdma.h"
-#include "GarnetMetalNub.hpp"   // 0.0.610: terminate a published Metal nub at stop
+#include "GarnetAccelLink.hpp"
+#include "GarnetBootSequencer.hpp"
+#include "amd/garnet_boot_default_pure.h"
 #include "GarnetDisplayNub.hpp"       // 0.0.652 (M5): fbpublish 2
 #include "webkit_mmap_hook.hpp"       // Version-independent _mac_file_check_mmap hook for Safari WebKit.GPU
 #include <libkern/c++/OSData.h>
@@ -1034,7 +1036,7 @@ IOReturn GarnetDriver::newUserClient(task_t owningTask, void *securityID, UInt32
                                       OSDictionary *properties, IOUserClient **handler) {
 	if (!handler) return kIOReturnBadArgument;
 	// NATIVE S1c (0.0.601): type 'GRNT' is the native user client; every other type is the legacy GarnetUserClient, exactly as before.
-	if (type == GARNETN_UC_TYPE) return IOAccelGarnetNativeClient::create(this, this, rdna4native::policy::kRouteBringup, owningTask, securityID, type, properties, handler);   // 0.0.656 (G6): the GarnetDriver route (WindowServer, root tools); the accelerator route is GarnetMetalNub's native_open
+	if (type == GARNETN_UC_TYPE) return IOAccelGarnetNativeClient::create(this, this, rdna4native::policy::kRouteBringup, owningTask, securityID, type, properties, handler);   // GarnetDriver route (WindowServer, root tools); accelerator route is GarnetAccelLink's native_open
 	auto *uc = OSTypeAlloc(GarnetUserClient);
 	if (!uc) return kIOReturnNoMemory;
 	if (!uc->initWithTask(owningTask, securityID, type, properties)) {
@@ -1206,7 +1208,8 @@ void GarnetDriver::publishInterruptCounters() {
 
 IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 	uint32_t on = 0;
-	if (!PE_parse_boot_argn("garnet", &on, sizeof(on)) || on == 0) return nullptr;
+	const bool present = PE_parse_boot_argn("garnet", &on, sizeof(on));
+	if (!garnetboot::on_unless_zero(present, on)) return nullptr;
 	if (!super::probe(provider, score)) return nullptr;
 	auto *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
@@ -1341,8 +1344,9 @@ bool GarnetDriver::start(IOService *provider) {
 		surveyIPs();
 		surveyPSP();
 		surveySMU();
-		if (!PE_parse_boot_argn("garnet-stage", &targetStage, sizeof(targetStage))) targetStage = 0;
-		if (targetStage) RDNA4LOG("stages: rdna4-stage=%u (mac-amdgpu BringupStage numbering; 5 = PSP SOS)", targetStage);
+		if (!PE_parse_boot_argn("garnet-stage", &targetStage, sizeof(targetStage)))
+			targetStage = static_cast<uint32_t>(amdgpu::BringupStage::Max);
+		if (targetStage) RDNA4LOG("stages: garnet-stage=%u (mac-amdgpu BringupStage numbering; 5 = PSP SOS)", targetStage);
 		uint32_t wantIrq = 1;
 		PE_parse_boot_argn("garnet-interrupts", &wantIrq, sizeof(wantIrq));
 		if (wantIrq != 0) gBringup.wantInterrupts = armInterrupts();
@@ -1358,9 +1362,11 @@ bool GarnetDriver::start(IOService *provider) {
 	publishDisplayPeer(rdna4peer::kStateReady);
 	rdna4dcn::handoffDalDmub(this);
 	garnet_webkit::install(this);
+	garnet_boot_hold(this);
 	registerService();
 	garnet_primary_fb_notify_driver_ready(this);
 	RDNA4LOG("start: ready");
+	garnet_boot_run(this);
 	return true;
 }
 
@@ -1762,7 +1768,24 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t *outInstalled,
 	return kIOReturnUnsupported;
 }
 
+bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
+	garnet_boot_cancel(this);
+	return super::willTerminate(provider, options);
+}
+
+IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                            void *param1, void *param2, void *param3, void *param4) {
+	if (functionName && functionName->isEqualTo(GARNET_METAL_FN_SYMBOL)) {
+		if (!param1) return kIOReturnBadArgument;
+		*reinterpret_cast<const GarnetMetalOps **>(param1) = garnet_accel_link::ops();
+		return kIOReturnSuccess;
+	}
+	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
 void GarnetDriver::stop(IOService *provider) {
+	garnet_boot_cancel(this);
+	garnet_accel_link::shutdown(this);
 	garnet_webkit::uninstall();
 	garnet_primary_fb_disarm_fams2_for_sleep(this);
 	publishDisplayPeer(rdna4peer::kStateStopping);
@@ -1771,7 +1794,6 @@ void GarnetDriver::stop(IOService *provider) {
 	rdna4dcn::scanShutdown();
 	rdna4dcn::dmubHandoffShutdown();
 	GarnetDisplayNub::shutdown();
-	GarnetMetalNub::shutdown();
 	const bool drained = waitForDisplayLeasesAndReleasePrimary();
 	if (sleepNotifier) {
 		sleepNotifier->remove();
