@@ -21,7 +21,9 @@
 #include "amd/compute_test.h"
 #include "amd/rdna4_log.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/amdgpu_gfx.h"
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 
 #define UCLOG(fmt, ...) IOLog("GarnetUC: " fmt "\n", ##__VA_ARGS__)
 
@@ -535,6 +537,87 @@ IOReturn GarnetUserClient::doPowerState(IOExternalMethodArguments *args) {
 	return kr;
 }
 
+IOReturn GarnetUserClient::doComputeTelemetry(IOExternalMethodArguments *args) {
+	if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4ComputeTelemetry))
+		return kIOReturnBadArgument;
+	auto *ctx = owner->bringupContext();
+	auto *dev = owner->deviceContext();
+	if (!ctx || !dev) return kIOReturnNotReady;
+
+	const uint64_t flags = (args->scalarInputCount >= 1) ? args->scalarInput[0] : 0ull;
+	if ((flags & ~static_cast<uint64_t>(kRDNA4TelemetryFlagPmfw)) != 0ull)
+		return kIOReturnBadArgument;
+
+	RDNA4ComputeTelemetry out {};
+	out.version = kRDNA4ComputeTelemetryVersion;
+
+	if (dev->ip.isResolved(amdgpu::IPBlock::GC, amdgpu::kGFXRegBaseIdx_GRBM_STATUS)) {
+		amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+		if (!gfxOffGuard.ok()) return gfxOffGuard.status();
+		out.grbm_status = amdgpu::RREG32(
+		    *dev,
+		    SOC15_REG_OFFSET_BIDX(*dev, amdgpu::IPBlock::GC,
+		                          amdgpu::kGFXRegBaseIdx_GRBM_STATUS,
+		                          amdgpu::GFXRegsRO::GRBM_STATUS));
+	}
+
+	if ((flags & kRDNA4TelemetryFlagPmfw) != 0ull && dev->smuOnline) {
+		amdgpu::SmuMetricsResult res {};
+		amdgpu::SmuSeq smuSeq;
+		if (smuSeq.held && amdgpu::smu_read_metrics(*dev, &res) == kIOReturnSuccess) {
+			const amdgpu::SmuMetrics &m = res.metrics;
+			out.gfxclk_mhz       = amdgpu::smu_effective_gfxclk_mhz(m);
+			out.uclk_mhz         = m.CurrClock[amdgpu::SMUClk::UCLK];
+			out.fclk_mhz         = m.CurrClock[amdgpu::SMUClk::FCLK];
+			out.socclk_mhz       = m.CurrClock[amdgpu::SMUClk::SOCCLK];
+			uint32_t tmask = 0u;
+			for (uint32_t i = 0; i < amdgpu::kSMUThrottlerCount; ++i) {
+				if (m.ThrottlingPercentage[i] != 0u) tmask |= (1u << i);
+			}
+			out.throttle_mask    = tmask;
+			out.gfx_activity_pct = m.AverageGfxActivity;
+			out.socket_power_w   = m.AverageSocketPower;
+			out.temp_hotspot_c   = m.AvgTemperature[amdgpu::SMUTemp::HOTSPOT];
+			out.temp_mem_c       = m.AvgTemperature[amdgpu::SMUTemp::MEM];
+		}
+	}
+
+	amdgpu::ComputePowerSnapshot cpw {};
+	amdgpu::compute_power_snapshot(&cpw);
+	out.workload_applied = cpw.workloadApplied;
+	out.compute_mode     = cpw.mode;
+	out.compute_active   = cpw.active;
+	out.ds_gfxclk_state  = cpw.dsState;
+	out.idle_dpm_low     = amdgpu::smu_idle_dpm_is_low() ? 1u : 0u;
+	out.tlb83            = __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE);
+	out.kcq_mqd_vram     = (ctx->kcq.inited && ctx->kcq.mqd_vram.size != 0) ? 1u : 0u;
+	amdgpu::n1c_compute_telemetry_counts(&out.kcq_submits, &out.gfx_submits,
+	                                     &out.kcq_emitted, &out.kcq_retired);
+
+	uint64_t ticks = 0ull, ns = 0ull;
+	clock_get_uptime(&ticks);
+	absolutetime_to_nanoseconds(ticks, &ns);
+	out.sample_ns = ns;
+
+	memcpy(args->structureOutput, &out, sizeof(out));
+	args->structureOutputSize = sizeof(out);
+	return kIOReturnSuccess;
+}
+
+IOReturn GarnetUserClient::doComputeProfile(IOExternalMethodArguments *args) {
+	if (args->scalarInputCount < 1) return kIOReturnBadArgument;
+	const uint64_t modeRaw = args->scalarInput[0];
+	if (modeRaw > static_cast<uint64_t>(rdna4cpw::Mode::ForceOff))
+		return kIOReturnBadArgument;
+	auto *dev = owner->deviceContext();
+	if (!dev) return kIOReturnNotReady;
+	uint32_t applied = 0u;
+	const IOReturn kr = amdgpu::compute_power_set_mode(
+	    *dev, static_cast<rdna4cpw::Mode>(modeRaw), &applied);
+	if (args->scalarOutputCount >= 1) args->scalarOutput[0] = applied;
+	return kr;
+}
+
 
 // build 0.0.542 (dcn/scanout_full.h): a slice of the published full-res scanout capture. Read-only; like ReadCap, at most
 // RDNA4_UC_MAX_XFER bytes per call. kIOReturnNotFound when nothing is published.
@@ -615,6 +698,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector,
 	case kRDNA4SelReadScanFull: return doReadScanFull(args);   // build 0.0.542 (`scanout full`)
 	case kRDNA4SelMetrics:     return doMetrics(args);
 	case kRDNA4SelPowerState:  return doPowerState(args);
+	case kRDNA4SelComputeTelemetry: return doComputeTelemetry(args);
+	case kRDNA4SelComputeProfile:   return doComputeProfile(args);
 	case kRDNA4SelAccelExperiment: return doAccelExperiment(args);
 	default: break;
 	}

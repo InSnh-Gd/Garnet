@@ -1013,10 +1013,22 @@ static uint32_t resolve_fence(Session *s, uint32_t handle, uint32_t off, uint64_
     return kOk;
 }
 
+static volatile uint64_t gKcqSubmits = 0ull;
+static volatile uint64_t gGfxSubmits = 0ull;
+
 bool n1c_kcq_busy() {
     if (gCtx == nullptr) return false;
     const uint64_t kcqEm = kcq_emitted_now();
     return kcqEm != 0ull && kcq_retired_now(kcqEm) < kcqEm;
+}
+
+void n1c_compute_telemetry_counts(uint64_t *kcqSubmits, uint64_t *gfxSubmits,
+                                  uint64_t *kcqEmitted, uint64_t *kcqRetired) {
+    if (kcqSubmits) *kcqSubmits = __atomic_load_n(&gKcqSubmits, __ATOMIC_ACQUIRE);
+    if (gfxSubmits) *gfxSubmits = __atomic_load_n(&gGfxSubmits, __ATOMIC_ACQUIRE);
+    const uint64_t em = kcq_emitted_now();
+    if (kcqEmitted) *kcqEmitted = em;
+    if (kcqRetired) *kcqRetired = (gCtx != nullptr) ? kcq_retired_now(em) : 0ull;
 }
 
 bool n1c_rings_busy() {
@@ -1263,6 +1275,7 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
             const uint32_t cer = s->pinnedVmid ? kcq_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)
                                                : kcq_submit_pooled(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut);
             if (cer != kOk) rc = (IOReturn)cer;
+            else __atomic_add_fetch(&gKcqSubmits, 1ull, __ATOMIC_RELAXED);
             break;
         }
         uint32_t er;
@@ -1270,6 +1283,7 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
         else if (s->ws) { __atomic_store_n(&gWsLastNs, now_ns(), __ATOMIC_RELEASE); er = ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut); }   // 0.0.650 (G5): WindowServer is stamped, never gated
         else er = ring_submit_app_g5(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut);   // 0.0.650 (G5): every other session passes the admission
         if (er != kOk) { rc = (IOReturn)er; break; }
+        __atomic_add_fetch(&gGfxSubmits, 1ull, __ATOMIC_RELAXED);
     } while (false);
     sess_unlock(s);
     return rc;

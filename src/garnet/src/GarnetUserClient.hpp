@@ -76,6 +76,8 @@ private:
 	IOReturn doReadScanFull(IOExternalMethodArguments *args);  // build 0.0.542 (`accel scanout full`'s capture)
 	IOReturn doMetrics(IOExternalMethodArguments *args);
 	IOReturn doPowerState(IOExternalMethodArguments *args);
+	IOReturn doComputeTelemetry(IOExternalMethodArguments *args);
+	IOReturn doComputeProfile(IOExternalMethodArguments *args);
 	IOReturn doAccelExperiment(IOExternalMethodArguments *args);
 
 	// True if `gpu_va .. gpu_va+len` lies inside a live allocation of ours.

@@ -15,6 +15,8 @@
 //    log                        dump the driver's own log ring (independent of `log show`)
 //    metrics [n]                live clocks / temperature / power, n times one second apart
 //    power <0-4>                clamp the GFX clock: 0 auto, 1 low, 2 nominal, 3 high, 4 peak
+//    telemetry [opts]           compute telemetry sampler (--hz N --pmfw-hz N --secs N --out file.csv)
+//    compute-profile auto|on|off  set SMU COMPUTE workload + GFXCLK deep-sleep guard mode
 //    bigmem [MiB]               allocate above the BAR0 window, stage + GPU-write it
 //    test <id> <iters> [us]     in-kernel stress: 0 nop, 1 write-data, 2 fence-burst
 //    suite [iters]              the reliability suite (default 10000 iterations)
@@ -25,6 +27,7 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <time.h>
 #include <IOKit/IOKitLib.h>
 #include "GarnetUserClientABI.h"
@@ -3950,9 +3953,177 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     return 0;
 }
 
+static volatile sig_atomic_t g_telemetry_stop = 0;
+static void telemetry_sig_handler(int sig) {
+    (void)sig;
+    g_telemetry_stop = 1;
+}
+
+static uint64_t monotonic_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int cmd_compute_profile(const char *arg) {
+    if (!arg) {
+        fprintf(stderr, "usage: garnettest compute-profile auto|on|off\n");
+        return 2;
+    }
+    uint64_t mode = 0;
+    const char *label = NULL;
+    if (!strcmp(arg, "auto") || !strcmp(arg, "0")) { mode = 0; label = "auto"; }
+    else if (!strcmp(arg, "on") || !strcmp(arg, "1")) { mode = 1; label = "on"; }
+    else if (!strcmp(arg, "off") || !strcmp(arg, "2")) { mode = 2; label = "off"; }
+    else {
+        fprintf(stderr, "usage: garnettest compute-profile auto|on|off\n");
+        return 2;
+    }
+    uint64_t applied = 0;
+    uint32_t outCnt = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(
+        conn, kRDNA4SelComputeProfile, &mode, 1, &applied, &outCnt);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "compute-profile -> %s FAILED (0x%x, applied_mask=0x%02llx)\n",
+                label, kr, (unsigned long long)applied);
+        return 1;
+    }
+    printf("compute-profile -> %s: ok (applied_mask=0x%02llx)\n",
+           label, (unsigned long long)applied);
+    return 0;
+}
+
+static int cmd_telemetry(int argc, char **argv) {
+    unsigned hz = 50u;
+    unsigned pmfw_hz = 4u;
+    unsigned secs = 10u;
+    const char *out_path = NULL;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--hz") && i + 1 < argc) {
+            hz = (unsigned)strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--pmfw-hz") && i + 1 < argc) {
+            pmfw_hz = (unsigned)strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--secs") && i + 1 < argc) {
+            secs = (unsigned)strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else {
+            fprintf(stderr, "usage: garnettest telemetry [--hz N] [--pmfw-hz N] [--secs N] [--out file.csv]\n");
+            return 2;
+        }
+    }
+    if (hz < 1u || hz > 1000u || pmfw_hz > hz || secs > 86400u) {
+        fprintf(stderr, "telemetry: invalid parameters (hz 1..1000, pmfw-hz 0..hz, secs 0..86400)\n");
+        return 2;
+    }
+
+    FILE *out = stdout;
+    if (out_path && strcmp(out_path, "-") != 0) {
+        out = fopen(out_path, "w");
+        if (!out) {
+            perror(out_path);
+            return 1;
+        }
+    }
+
+    const size_t win_cap = (size_t)hz * 2u;
+    uint8_t *win = (uint8_t *)calloc(win_cap, 1u);
+    if (!win) {
+        if (out != stdout) fclose(out);
+        fprintf(stderr, "telemetry: out of memory\n");
+        return 1;
+    }
+    size_t win_pos = 0, win_count = 0, win_active = 0;
+
+    g_telemetry_stop = 0;
+    signal(SIGINT, telemetry_sig_handler);
+    signal(SIGTERM, telemetry_sig_handler);
+
+    fprintf(out, "sample_ns,gui_active_pct,grbm_status,pmfw,gfxclk_mhz,uclk_mhz,fclk_mhz,socclk_mhz,"
+                 "throttle_mask,gfx_activity_pct,socket_power_w,temp_hotspot_c,temp_mem_c,"
+                 "workload_applied,compute_mode,compute_active,ds_gfxclk_state,idle_dpm_low,"
+                 "tlb83,kcq_mqd_vram,kcq_submits,gfx_submits,kcq_emitted,kcq_retired\n");
+
+    const uint64_t step_ns = 1000000000ull / (uint64_t)hz;
+    const uint64_t pmfw_step_ns = pmfw_hz > 0u ? (1000000000ull / (uint64_t)pmfw_hz) : 0ull;
+    const uint64_t start_ns = monotonic_now_ns();
+    const uint64_t end_ns = secs > 0u ? (start_ns + (uint64_t)secs * 1000000000ull) : 0ull;
+    uint64_t next_tick_ns = start_ns;
+    uint64_t next_pmfw_ns = start_ns;
+    unsigned long long samples = 0ull;
+    int rc = 0;
+
+    while (!g_telemetry_stop) {
+        const uint64_t now_ns = monotonic_now_ns();
+        if (end_ns != 0ull && now_ns >= end_ns) break;
+
+        uint64_t flags = 0ull;
+        if (pmfw_hz > 0u && now_ns >= next_pmfw_ns) {
+            flags = kRDNA4TelemetryFlagPmfw;
+            do { next_pmfw_ns += pmfw_step_ns; } while (next_pmfw_ns <= now_ns);
+        }
+
+        struct RDNA4ComputeTelemetry t;
+        memset(&t, 0, sizeof(t));
+        size_t out_sz = sizeof(t);
+        kern_return_t kr = IOConnectCallMethod(
+            conn, kRDNA4SelComputeTelemetry, &flags, 1, NULL, 0, NULL, NULL, &t, &out_sz);
+        if (kr != KERN_SUCCESS || out_sz < sizeof(t)) {
+            fprintf(stderr, "telemetry: ComputeTelemetry failed (0x%x, sz=%zu)\n", kr, out_sz);
+            rc = 1;
+            break;
+        }
+
+        const uint8_t active = (t.grbm_status & 0x80000000u) ? 1u : 0u;
+        if (win_count == win_cap) win_active -= win[win_pos];
+        else win_count++;
+        win[win_pos] = active;
+        win_active += active;
+        win_pos = (win_pos + 1u) % win_cap;
+        const double gui_pct = win_count ? (100.0 * (double)win_active / (double)win_count) : 0.0;
+
+        fprintf(out, "%llu,%.2f,0x%08x,%u,%u,%u,%u,%u,0x%06x,%u,%u,%u,%u,0x%02x,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu,%llu\n",
+                (unsigned long long)t.sample_ns, gui_pct, t.grbm_status,
+                (flags & kRDNA4TelemetryFlagPmfw) ? 1u : 0u,
+                t.gfxclk_mhz, t.uclk_mhz, t.fclk_mhz, t.socclk_mhz,
+                t.throttle_mask, t.gfx_activity_pct, t.socket_power_w,
+                t.temp_hotspot_c, t.temp_mem_c,
+                t.workload_applied, t.compute_mode, t.compute_active,
+                t.ds_gfxclk_state, t.idle_dpm_low, t.tlb83, t.kcq_mqd_vram,
+                (unsigned long long)t.kcq_submits, (unsigned long long)t.gfx_submits,
+                (unsigned long long)t.kcq_emitted, (unsigned long long)t.kcq_retired);
+        samples++;
+
+        next_tick_ns += step_ns;
+        const uint64_t after_ns = monotonic_now_ns();
+        if (end_ns != 0ull && after_ns >= end_ns) break;
+        if (next_tick_ns > after_ns) {
+            uint64_t wait_ns = next_tick_ns - after_ns;
+            if (end_ns != 0ull && after_ns + wait_ns > end_ns) wait_ns = end_ns - after_ns;
+            struct timespec req;
+            req.tv_sec  = (time_t)(wait_ns / 1000000000ull);
+            req.tv_nsec = (long)(wait_ns % 1000000000ull);
+            nanosleep(&req, NULL);
+        } else {
+            next_tick_ns = after_ns;
+        }
+    }
+
+    fflush(out);
+    if (out != stdout) {
+        fclose(out);
+        const double final_pct = win_count ? (100.0 * (double)win_active / (double)win_count) : 0.0;
+        printf("telemetry: %llu samples written to %s (rolling 2s GUI_ACTIVE=%.2f%%)\n",
+               samples, out_path, final_pct);
+    }
+    free(win);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s info|counters|reg <dw>|regs (list on stdin)|poke|submit|log|metrics|power <n>|logreset|\n       accel [status|fire [1 gate closed|2 gate open]|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1|2|3]|vmpage [va]|renderxlat [0|1|3|4|5|0x101|base|flags|n<<4|6 or 7]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain|flushhook [1|2|3]|scanout [0|1|2|3|4|5|6|7 <vramOff> [gcr]|8|full [file]|10]|sdmadcc [0|1|2]|gfxcensus [1|2]|gfxneuter [1|2]|finishread|gfxcapture [1|2]|gfxprobe [1|2]|pipeguard [1]|agdc [1]|agdchold [ms 1..5000]|cqprobe|ucprobe [0|1|2]|fbbench [rows]|fbwc [1]|pipeshim [0|1|2|3|4|5]|pipemode [0|1]|emcensus [0|1|2]|routea [0|1|2]|dcnstate [1]|dcnvbl [0|1|2]|dcnflip [0|1|2..30|1002..1240]|dcnmode [0|1..30|101..130]|fbname [0|1]|pipeadopt|pipearm [0|1]|pipestat [0|1|2|3|4]|pipestamps|pipeshortcut [0|1]|pipeagdc [0|1]|pipevbl [0|1]|pipereload [0|1]|ddcread <line 2|3> <block 0..3>|dmubring [0|1..25|0x80]|dispcensus [0|1|2..9]|region4read <off> [1..64]|region4dump|dmubsend detect <ctx>/begin/end/setmode <ctx>/enable <ctx>/disable <0x7000|0x7800>/replay <slot_off>/pclk otg3-on|otg3-off|otg1-on|otg1-off/phyc enable|disable/digc setup|dmubmode save/restore/0x1a6/0x1d4|dmubctx <ctx> status <v>|disp2 [timing|timing1440|connect|off|status [1|2]|plane|show|flipA|flipB|crc|planeoff 2]|hangtest [1]|hangrecover <0..4>|hangstat [0..8]|sessstat [0..9]|scdcread <line 2|3> <off 0..0x5f> [len 1..16]|appallow add <name>/remove <name>/list/strikes]|fbpublish 2|1|m6stat [0|1|2|3]|m6xstat [0|1|2]|vramstat|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream <file> [ms] [s] [stopfile]|bigmem [mb]|test <id> <iters> [us]|suite [iters]\n", argv[0]);
+        fprintf(stderr, "usage: %s info|counters|reg <dw>|regs (list on stdin)|poke|submit|log|metrics|power <n>|telemetry [--hz N] [--pmfw-hz N] [--secs N] [--out file.csv]|compute-profile auto|on|off|logreset|\n       accel [status|fire [1 gate closed|2 gate open]|memenable|synctables|enablerings|startengines|ringstate|dumpring|programqueue|ringhooks|dumpib|rebaseib|enablequeue|kickdoorbell|ringrefs|queuestate|opengate|neuterpoll|chanstate|pokecompletion|signalcompletion|bindchannel|schedstate|stampstate|signalstamp|stampgap|runcheckts|runadvance|xlatregs|srbmprobe|resume|pm4powerup|setvspace|kiqenable|kiqstamp|kiqchan|gfxmap|gfxstate|sdmamap|sdmastate|faultclear|vmstate|vmib [va]|ringib [chan]|pagecopy [1]|flushdrop|kernsub [1|2|3]|vmpage [va]|renderxlat [0|1|3|4|5|0x101|base|flags|n<<4|6 or 7]|eopbridge [1|2]|bootchain [mode]|shadercache [1|2|3]|vmroots [addr]|ringmap [0|1]|vmctx|rootwrite [0|1]|rearmdrain [0|1]|pairing [1|2]|drain|flushhook [1|2|3]|scanout [0|1|2|3|4|5|6|7 <vramOff> [gcr]|8|full [file]|10]|sdmadcc [0|1|2]|gfxcensus [1|2]|gfxneuter [1|2]|finishread|gfxcapture [1|2]|gfxprobe [1|2]|pipeguard [1]|agdc [1]|agdchold [ms 1..5000]|cqprobe|ucprobe [0|1|2]|fbbench [rows]|fbwc [1]|pipeshim [0|1|2|3|4|5]|pipemode [0|1]|emcensus [0|1|2]|routea [0|1|2]|dcnstate [1]|dcnvbl [0|1|2]|dcnflip [0|1|2..30|1002..1240]|dcnmode [0|1..30|101..130]|fbname [0|1]|pipeadopt|pipearm [0|1]|pipestat [0|1|2|3|4]|pipestamps|pipeshortcut [0|1]|pipeagdc [0|1]|pipevbl [0|1]|pipereload [0|1]|ddcread <line 2|3> <block 0..3>|dmubring [0|1..25|0x80]|dispcensus [0|1|2..9]|region4read <off> [1..64]|region4dump|dmubsend detect <ctx>/begin/end/setmode <ctx>/enable <ctx>/disable <0x7000|0x7800>/replay <slot_off>/pclk otg3-on|otg3-off|otg1-on|otg1-off/phyc enable|disable/digc setup|dmubmode save/restore/0x1a6/0x1d4|dmubctx <ctx> status <v>|disp2 [timing|timing1440|connect|off|status [1|2]|plane|show|flipA|flipB|crc|planeoff 2]|hangtest [1]|hangrecover <0..4>|hangstat [0..8]|sessstat [0..9]|scdcread <line 2|3> <off 0..0x5f> [len 1..16]|appallow add <name>/remove <name>/list/strikes]|fbpublish 2|1|m6stat [0|1|2|3]|m6xstat [0|1|2]|vramstat|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream <file> [ms] [s] [stopfile]|bigmem [mb]|test <id> <iters> [us]|suite [iters]\n", argv[0]);
         return 2;
     }
     if (!strcmp(argv[1], "accel") && argc > 2 && !strcmp(argv[2], "bartest")) {
@@ -3986,6 +4157,8 @@ int main(int argc, char **argv) {
         else { printf("driver log cleared\n"); rc = 0; }
     }
     else if (!strcmp(argv[1], "metrics"))  rc = cmd_metrics(argc > 2 ? atoi(argv[2]) : 1);
+    else if (!strcmp(argv[1], "telemetry")) rc = cmd_telemetry(argc, argv);
+    else if (!strcmp(argv[1], "compute-profile")) rc = cmd_compute_profile(argc > 2 ? argv[2] : NULL);
     else if (!strcmp(argv[1], "power") && argc > 2) {
         uint64_t st = (uint64_t)atoi(argv[2]);
         kern_return_t kr = IOConnectCallScalarMethod(conn, kRDNA4SelPowerState, &st, 1, NULL, NULL);

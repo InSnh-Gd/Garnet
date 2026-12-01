@@ -1,5 +1,10 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_compute_power_pure.h"
+#include "GarnetUserClientABI.h"
+
+static_assert(kRDNA4SelComputeTelemetry == 19, "compute telemetry selector is 19");
+static_assert(kRDNA4SelComputeProfile == 20, "compute profile selector is 20");
+static_assert(sizeof(RDNA4ComputeTelemetry) == 128, "RDNA4ComputeTelemetry is 128 B");
 
 #include <cstdio>
 #include <initializer_list>

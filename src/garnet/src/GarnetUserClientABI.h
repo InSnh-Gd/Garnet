@@ -60,7 +60,9 @@ enum RDNA4Selector {
     // build 0.0.542 (dcn/scanout_full.h): the capture `accel scanout 9` (`scanout full`) published - its 256-byte header then
     // the whole scanned-out surface. in: offset; out struct bytes (at most RDNA4_UC_MAX_XFER); out scalars: the capture's total
     // bytes (0 = none published), its number this boot. Read-only; `accel scanout 10` frees it. An older kext answers unsupported.
-    kRDNA4SelReadScanFull    = 18,
+    kRDNA4SelReadScanFull     = 18,
+    kRDNA4SelComputeTelemetry = 19,  // in scalar: flags (bit 0 = include PMFW metrics)  out struct RDNA4ComputeTelemetry
+    kRDNA4SelComputeProfile   = 20,  // in scalar: 0 auto, 1 force on, 2 force off         out scalar: applied workload mask
     kRDNA4SelCount
 };
 
@@ -166,5 +168,43 @@ struct RDNA4Counters {
     uint64_t fences_completed;
     uint64_t fence_timeouts;
 };
+
+#define kRDNA4ComputeTelemetryVersion 1u
+#define kRDNA4TelemetryFlagPmfw       (1u << 0)
+
+struct RDNA4ComputeTelemetry {
+    uint32_t version;           // kRDNA4ComputeTelemetryVersion (1)
+    uint32_t grbm_status;       // GC GRBM_STATUS (0x0DA4, base idx 0); bit 31 = GUI_ACTIVE
+    uint32_t gfxclk_mhz;        // 0 unless flags & kRDNA4TelemetryFlagPmfw
+    uint32_t uclk_mhz;
+    uint32_t fclk_mhz;
+    uint32_t socclk_mhz;
+    uint32_t throttle_mask;     // bit i = ThrottlingPercentage[i] != 0 (THROTTLER_COUNT 21)
+    uint32_t gfx_activity_pct;  // PMFW figure (informational)
+    uint32_t socket_power_w;
+    uint32_t temp_hotspot_c;
+    uint32_t temp_mem_c;
+    uint32_t workload_applied;
+    uint32_t compute_mode;      // 0 auto, 1 force on, 2 force off
+    uint32_t compute_active;
+    uint32_t ds_gfxclk_state;   // 0 unsupported, 1 enabled, 2 suppressed, 3 ctl failed
+    uint32_t idle_dpm_low;
+    uint32_t tlb83;
+    uint32_t kcq_mqd_vram;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint64_t kcq_submits;
+    uint64_t gfx_submits;
+    uint64_t kcq_emitted;
+    uint64_t kcq_retired;
+    uint64_t sample_ns;
+    uint32_t reserved[2];
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct RDNA4ComputeTelemetry) == 128, "RDNA4ComputeTelemetry must be 128 B");
+#else
+_Static_assert(sizeof(struct RDNA4ComputeTelemetry) == 128, "RDNA4ComputeTelemetry must be 128 B");
+#endif
 
 #endif /* GARNET_USER_CLIENT_ABI_H */
