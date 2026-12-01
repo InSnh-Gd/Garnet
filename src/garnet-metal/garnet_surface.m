@@ -746,9 +746,44 @@ GARNET_INTERNAL BOOL rdna4s_classify(size_t w, size_t h, uint32_t spf, NSUIntege
     return ok;
 }
 
+static BOOL rdna4s_is_mode_change_release(const struct rdna4n_scan_status *st) {
+    return st && !st->acquired && (st->flags & RDNA4N_SCANST_MODE_CHANGE) &&
+           !(st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM)) &&
+           st->watchdog_restores == 0u;
+}
+static void rdna4s_rebind_for_mode_change_locked(const char *why) {
+    rdna4x_release_all_locked();
+    if (RDNA4S.timer) { dispatch_source_cancel(RDNA4S.timer); RDNA4S.timer = nil; }
+    rdna4df_rebind(&RDNA4S.sm);
+    if (RDNA4S.fq) {
+        struct rdna4n_scan_query q; memset(&q, 0, sizeof q);
+        if (RDNA4S.fq(RDNA4R.dev, &q) == 0 && (q.flags & RDNA4N_SCANQ_GEOM_OK) &&
+            q.plane_w && q.plane_h && q.pitch_px >= q.plane_w &&
+            (q.hubp_format == RDNA4N_SCAN_FMT_ARGB8888 || q.hubp_format == RDNA4N_SCAN_FMT_ARGB2101010)) {
+            const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+            const BOOL fmtOrHdrChanged = (q.hubp_format != RDNA4HDR.liveFmt || newHdr != RDNA4HDR.hdrActive ||
+                                          q.plane_w != RDNA4S.pw || q.plane_h != RDNA4S.ph);
+            RDNA4S.pw = q.plane_w; RDNA4S.ph = q.plane_h; RDNA4S.pitch = q.pitch_px * 4;
+            RDNA4S.slotBytes = ((uint64_t)RDNA4S.pitch * RDNA4S.ph + 65535) & ~(uint64_t)65535;
+            RDNA4HDR.liveFmt = q.hubp_format;
+            RDNA4HDR.hdrActive = newHdr;
+            RDNA4S.sm.refresh_mhz = q.refresh_mhz;
+            if (fmtOrHdrChanged) {
+                memset(&RDNA4S.cc, 0, sizeof RDNA4S.cc);
+                memset(RDNA4HDR.surf, 0, sizeof RDNA4HDR.surf);
+            }
+        }
+    }
+    RDNA4LOG("scanout: kernel released plane for display mode change (%s); re-bound (%ux%u pitch %u fmt %u hdr %u refresh %u mHz) for re-acquire",
+             why ? why : "?", RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch, RDNA4HDR.liveFmt, RDNA4HDR.hdrActive, RDNA4S.sm.refresh_mhz);
+}
 static BOOL rdna4s_status_locked(struct rdna4n_scan_status *st) {
     int rc = RDNA4S.fs(RDNA4R.dev, st);
     if (rc) { char m[64]; snprintf(m, sizeof m, "scanout_status rc %d", rc); rdna4s_off_locked(RDNA4DF_R_ERROR, m); return NO; }
+    if (rdna4s_is_mode_change_release(st)) {
+        rdna4s_rebind_for_mode_change_locked("status");
+        return NO;
+    }
     if (!st->acquired || (st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM))) {
         char m[96]; snprintf(m, sizeof m, "the kernel ended the acquisition (acquired %u flags 0x%x watchdog_restores %llu)", st->acquired, st->flags, (unsigned long long)st->watchdog_restores);
         rdna4s_off_locked(RDNA4DF_R_PLANELOST, m); return NO; }
@@ -984,8 +1019,29 @@ GARNET_INTERNAL void rdna4s_prebind_on_radv_open(void) {
 // Lazy acquire at the first write of a display surface: acquire the plane, 3 slots in visible VRAM, register them. Mutex held.
 static BOOL rdna4s_acquire_locked(void) {
     if (RDNA4S.sm.state != RDNA4DF_UNBOUND) return RDNA4S.sm.state == RDNA4DF_ACTIVE;
+    static unsigned transientAcquireFails = 0;
+    if (RDNA4S.fq) {
+        struct rdna4n_scan_query q; memset(&q, 0, sizeof q);
+        if (RDNA4S.fq(RDNA4R.dev, &q) == 0 && (q.flags & RDNA4N_SCANQ_GEOM_OK) &&
+            q.plane_w && q.plane_h && q.pitch_px >= q.plane_w &&
+            (q.hubp_format == RDNA4N_SCAN_FMT_ARGB8888 || q.hubp_format == RDNA4N_SCAN_FMT_ARGB2101010)) {
+            RDNA4S.pw = q.plane_w; RDNA4S.ph = q.plane_h; RDNA4S.pitch = q.pitch_px * 4;
+            RDNA4S.slotBytes = ((uint64_t)RDNA4S.pitch * RDNA4S.ph + 65535) & ~(uint64_t)65535;
+            RDNA4HDR.liveFmt = q.hubp_format;
+            RDNA4HDR.hdrActive = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+            RDNA4S.sm.refresh_mhz = q.refresh_mhz;
+        }
+    }
     uint64_t cmc = 0, fc = 0;
     int rc = RDNA4S.fa(RDNA4R.dev, &cmc, &fc);
+    if (rc == -EBUSY || rc == -ENODEV) {
+        if (++transientAcquireFails <= 60u) {
+            if (transientAcquireFails == 1u || (transientAcquireFails % 15u) == 0u)
+                RDNA4LOG("scanout: scanout_acquire transient rc %d (attempt %u/60; modeset in progress)", rc, transientAcquireFails);
+            return NO;
+        }
+    }
+    transientAcquireFails = 0;
     if (rc) { char m[64]; snprintf(m, sizeof m, "scanout_acquire rc %d", rc); rdna4s_off_locked(RDNA4DF_R_ERROR, m); return NO; }
     rdna4df_mark_acquired(&RDNA4S.sm);
     int i = 0; char why[160] = "";
@@ -1121,7 +1177,11 @@ GARNET_INTERNAL int rdna4s_plan(const rdna4df_wr_t *wr, int inst, int tent, rdna
         return slot;
     }
     if (RDNA4S.sm.state == RDNA4DF_UNBOUND) rdna4s_acquire_locked();
-    if (RDNA4S.sm.state == RDNA4DF_ACTIVE && rdna4s_status_locked(&RDNA4S.st)) {
+    BOOL stOk = (RDNA4S.sm.state == RDNA4DF_ACTIVE) ? rdna4s_status_locked(&RDNA4S.st) : NO;
+    if (!stOk && RDNA4S.sm.state == RDNA4DF_UNBOUND) {
+        if (rdna4s_acquire_locked()) stOk = rdna4s_status_locked(&RDNA4S.st);
+    }
+    if (RDNA4S.sm.state == RDNA4DF_ACTIVE && stOk) {
         uint32_t fl[RDNA4DF_MAX_SLOTS];
         for (int i = 0; i < RDNA4DF_MAX_SLOTS; i++) fl[i] = RDNA4S.st.slot[RDNA4S.sid[i]].flags;
         rdna4df_rect_t r = { 0, 0, (int32_t)RDNA4S.pw, (int32_t)RDNA4S.ph }; int k = wr ? rdna4df_dmg_resolve(&wr->pres, RDNA4S.pw, RDNA4S.ph, &r) : RDNA4DF_K_FULL;
@@ -1411,7 +1471,11 @@ static void rdna4s_retry_run(int inst, uint64_t expected) {
         if (RDNA4S.m6.latch) (void)rdna4m6_final_count(&RDNA4S.m6, sid, RDNA4M6_PRESENT);
         RDNA4LOGR("scanout: retry presented slot %d seq %llu surface %u", slot, (unsigned long long)seq, sid);
     } else if (rc == -EBUSY || rc == -ENODEV) {
-        if (release) {
+        struct rdna4n_scan_status mst; memset(&mst, 0, sizeof mst);
+        if (!xinst && RDNA4S.fs && RDNA4S.fs(RDNA4R.dev, &mst) == 0 &&
+            (rdna4s_is_mode_change_release(&mst) || (!mst.acquired && (mst.flags & RDNA4N_SCANST_RESTORING) && !(mst.flags & RDNA4N_SCANST_STORM)))) {
+            rdna4s_rebind_for_mode_change_locked("retry-present");
+        } else if (release) {
             RDNA4LOG_ERR("scanout: FAIL CLOSED / OFF (retry refusals exhausted; rc %d)", rc);
             if (xinst) rdna4x_do_release_locked(inst); else rdna4s_do_release_locked();
         } else if (sm->retry_slot >= 0) rdna4s_retry_schedule(inst);
@@ -1494,7 +1558,12 @@ static void rdna4s_complete_run(int inst, int slot, VkResult r, uint64_t seq, ui
             }
             if (xinst && rc == 0) { RDNA4XI(inst).presents_seen++; RDNA4XI(inst).xs.recopy_pending = 0; }   // a present of an HDMI display repaints the whole surface: a pending re-copy is moot
             const int retryable = rc == -EBUSY || rc == -ENODEV;
-            if (!retryable && rdna4df_present_result(sm, rc)) {
+            struct rdna4n_scan_status mst; memset(&mst, 0, sizeof mst);
+            const BOOL modeChangeRel = (!xinst && retryable && RDNA4S.fs && RDNA4S.fs(RDNA4R.dev, &mst) == 0 &&
+                (rdna4s_is_mode_change_release(&mst) || (!mst.acquired && (mst.flags & RDNA4N_SCANST_RESTORING) && !(mst.flags & RDNA4N_SCANST_STORM))));
+            if (modeChangeRel) {
+                rdna4s_rebind_for_mode_change_locked("present");
+            } else if (!retryable && rdna4df_present_result(sm, rc)) {
                 RDNA4LOG_ERR("scanout: FAIL CLOSED / OFF (scanout-error): scanout_present(slot %d) rc %d", slot, rc);
                 if (xinst) rdna4x_do_release_locked(inst); else rdna4s_do_release_locked();   // a failed HDMI present fails THAT instance closed only
             } else if (rc == 0) RDNA4LOGR("scanout: present slot %d seq %llu id %llu target frame %llu vupdates %llu", slot, (unsigned long long)seq, (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2]);

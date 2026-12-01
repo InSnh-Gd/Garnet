@@ -833,6 +833,22 @@ int main(void) {
               "pres=%d wraw=%llu", pres2, (unsigned long long)wraw);
     }
 
+    // ---- Display mode-change rebind (ACTIVE -> UNBOUND -> ACTIVE without latching OFF) ----
+    {
+        rdna4df_t m = active();
+        int sl = rdna4df_pick(&m, all);
+        CHECK("rebind: picked slot before mode change", sl >= 0 && m.inflight[sl] == 1, "sl=%d", sl);
+        rdna4df_rebind(&m);
+        CHECK("rebind: ACTIVE returns cleanly to UNBOUND with cleared slots",
+              m.state == RDNA4DF_UNBOUND && m.acquired == 0 && m.released == 0 &&
+              m.nslots == 0 && m.inflight[sl] == 0 && m.head == -1 && m.retry_slot == -1,
+              "state=%d acq=%d", m.state, m.acquired);
+        CHECK("rebind: re-activate succeeds after mode change", rdna4df_activate(&m, 3) == 1 && m.state == RDNA4DF_ACTIVE && m.acquired == 1, "reactivated");
+        rdna4df_fail(&m, RDNA4DF_R_PLANELOST);
+        rdna4df_rebind(&m);
+        CHECK("rebind: OFF remains final (cannot rebind out of fail-closed OFF)", m.state == RDNA4DF_OFF, "state=%d", m.state);
+    }
+
     printf(fails ? "FAIL test-dispflip (%d)\n" : "PASS test-dispflip\n", fails);
     return fails ? 1 : 0;
 }

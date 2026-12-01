@@ -829,10 +829,28 @@ void testDscCapabilityGating() {
 		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
 		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == hbr3OnlyMaxHz);
 
-		d.dscPeakThroughput0 = 0x01u; // 340 MP/s per slice -> 1360 MHz @ 4 slices
+		d.dscPeakThroughput0 = 0x01u; // 340 MP/s per slice -> 1360 MHz @ 4-slice-max sink
 		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) == 1360000000ULL);
 		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
 		assert(rdna4modeset::planMode(t4k160, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
+
+		// Real 8-slice 340 MP/s sink (DPCD 0x64=0x3b, 0x6b=0x11): 4K@160Hz (1408 MHz, active 331.8 MP/s/slice) passes, 8K@60 (2084 MHz) stays refused
+		auto d8 = base;
+		d8.dscRcBufBlkSize = 0x03u;
+		d8.dscRcBufSize = 0x7fu;
+		d8.dscSliceCap1 = 0x3bu;
+		d8.dscLineBufDepth = 0x07u;
+		d8.dscColorFormatCap = 0x0fu;
+		d8.dscColorDepthCap = 0x0eu;
+		d8.dscPeakThroughput0 = 0x11u;
+		d8.dscMinBppInc = 0x04u;
+		assert(rdna4modeset::maxSupportedPixelClockHz(d8, kDispMax, kDppMax) == 1496000000ULL);
+		const auto p160Real = rdna4modeset::planMode(t4k160, d8, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p160Real.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p160Real.dscSlicesH == 4u && p160Real.bpc == 10u);
+		rdna4edidmodes::DetailedTiming t8k60 {};
+		t8k60.width = 7680u; t8k60.height = 4320u; t8k60.hBlank = 280u; t8k60.vBlank = 45u;
+		t8k60.pixelClockHz = 2084724000ULL;
+		assert(rdna4modeset::planMode(t8k60, d8, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);
 
 		d.dscPeakThroughput0 = 0x0fu; // 170 MP/s per slice -> 680 MHz @ 4 slices (< HBR3 uncompressed)
 		assert(rdna4modeset::planMode(t4k144, d, kDispMax, kDppMax).tier == rdna4modeset::LinkTier::Unsupported);

@@ -87,6 +87,29 @@ static inline void rdna4df_retry_clear(rdna4df_t *state) {
     state->retry_commit = 0;
     state->retry_attempts = 0;
 }
+// Cleanly return ACTIVE -> UNBOUND after a kernel-signalled display mode change
+// so the caller can re-query live geometry/format and re-acquire without latching OFF.
+static inline void rdna4df_rebind(rdna4df_t *s) {
+    if (s->state != RDNA4DF_ACTIVE) return;
+    s->state = RDNA4DF_UNBOUND;
+    s->reason = RDNA4DF_R_NONE;
+    s->acquired = 0;
+    s->released = 0;
+    s->nslots = 0;
+    s->last = -1;
+    s->head = -1;
+    s->head_id = 0;
+    s->last_sub_valid = 0;
+    s->carry_full = 0;
+    for (int i = 0; i < RDNA4DF_MAX_SLOTS; i++) {
+        s->inflight[i] = 0; s->poison[i] = 0; s->fid[i] = 0;
+        s->pin[i] = 0; s->basep[i] = -1;
+        s->sub_sid[i] = 0; s->sub_seq[i] = 0; s->sup_n[i] = 0; s->made[i] = 0;
+        s->slotless_seq[i] = 0; s->deferred_copy[i] = 0;
+        s->sub_commit[i] = 0; s->commit_sup[i] = 0;
+    }
+    rdna4df_retry_clear(s);
+}
 // Fail closed. Returns 1 exactly once when the caller must now call release (the plane is taken and no release was requested yet).
 static inline int rdna4df_fail(rdna4df_t *s, int reason) {
     if (s->state != RDNA4DF_OFF) { s->state = RDNA4DF_OFF; s->reason = reason; }

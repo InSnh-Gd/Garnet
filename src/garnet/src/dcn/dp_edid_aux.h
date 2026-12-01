@@ -170,6 +170,15 @@ inline bool dscSinkSupportsSlices(uint8_t sliceCap1, uint8_t sliceCap2, uint32_t
 	}
 }
 
+// Highest horizontal slice count advertised by sink DPCD 0x0064/0x006D (0 if none).
+inline uint32_t dscMaxSinkSlices(uint8_t sliceCap1, uint8_t sliceCap2) {
+	static constexpr uint32_t kAllSlices[] = { 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 2u, 1u };
+	for (uint32_t s : kAllSlices) {
+		if (dscSinkSupportsSlices(sliceCap1, sliceCap2, s)) return s;
+	}
+	return 0u;
+}
+
 // DPCD 0x0065[3:0] (DP_DSC_LINE_BUF_BIT_DEPTH): 0..7 -> 9..16 bits, 8 -> 8 bits, 9..15 -> invalid (0).
 inline uint32_t dscLineBufDepthBits(uint8_t raw) {
 	const uint8_t code = raw & 0x0fu;
@@ -193,13 +202,15 @@ inline bool dscSupportsBpc(uint8_t colorDepthCap, uint32_t bpc) {
 	}
 }
 
-// DPCD 0x006B[3:0] (DP_DSC_PEAK_THROUGHPUT Mode 0 for RGB/4:4:4): per-slice throughput in MP/s (0 = unsupported).
-inline uint32_t dscPeakThroughputMode0Mps(uint8_t peakThroughput0) {
+// DPCD 0x006B[3:0] (DP_DSC_PEAK_THROUGHPUT Mode 0 for RGB/4:4:4) + 0x0062[7:3]*2 granular delta: per-slice throughput in MP/s (0 = unsupported).
+inline uint32_t dscPeakThroughputMode0Mps(uint8_t peakThroughput0, uint8_t rcBufBlkSize = 0u) {
 	static constexpr uint16_t kMode0Mps[16] = {
 		0u, 340u, 400u, 450u, 500u, 550u, 600u, 650u,
 		700u, 750u, 800u, 850u, 900u, 950u, 1000u, 170u
 	};
-	return kMode0Mps[peakThroughput0 & 0x0fu];
+	const uint32_t base = kMode0Mps[peakThroughput0 & 0x0fu];
+	if (base == 0u) return 0u;
+	return base + (static_cast<uint32_t>(rcBufBlkSize >> 3) * 2u);
 }
 
 // DPCD 0x006C (DP_DSC_MAX_SLICE_WIDTH): units of 320 px; 0 = unspecified (DP 1.4 minimum baseline 2560 px).

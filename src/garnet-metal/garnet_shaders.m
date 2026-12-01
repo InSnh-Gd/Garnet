@@ -785,12 +785,55 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id fn, const char *role, uin
     return rdna4x_translate_fn_with_samples(fn, role, deadlineNs, 0u, error);
 }
 
+static BOOL rdna4x_v4_collect_linked(RDNA4LinkCtx *lk, rdna4x_v4_linked_t **outArr, size_t *outCount) {
+    *outArr = NULL;
+    *outCount = 0u;
+    if (!lk) return YES;
+    NSUInteger nd = lk->deps.count, nl = lk->dynlibs.count, ni = lk->intersectionFns.count;
+    NSUInteger ntot = nd + nl + ni;
+    if (!ntot) return YES;
+    rdna4x_v4_linked_t *arr = (rdna4x_v4_linked_t *)calloc(ntot, sizeof *arr);
+    if (!arr) return NO;
+    size_t li = 0;
+    for (NSUInteger i = 0; i < nd; i++) {
+        NSDictionary *d = lk->deps[i];
+        NSString *dn = d[@"name"]; NSData *dbc = d[@"bc"];
+        arr[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        arr[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        arr[li].air = (const uint8_t *)dbc.bytes; arr[li].air_len = dbc.length;
+        li++;
+    }
+    for (NSUInteger i = 0; i < nl; i++) {
+        NSDictionary *d = lk->dynlibs[i];
+        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        NSString *dn = d[@"name"]; NSData *dbc = d[@"data"];
+        if (!dbc.length) continue;
+        arr[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        arr[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        arr[li].air = (const uint8_t *)dbc.bytes; arr[li].air_len = dbc.length;
+        li++;
+    }
+    for (NSUInteger i = 0; i < ni; i++) {
+        NSDictionary *d = lk->intersectionFns[i];
+        NSString *dn = d[@"name"]; NSData *dbc = d[@"bc"];
+        arr[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        arr[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        arr[li].air = (const uint8_t *)dbc.bytes; arr[li].air_len = dbc.length;
+        li++;
+    }
+    *outArr = arr;
+    *outCount = li;
+    return YES;
+}
+
 typedef struct {
     const rdna4x_v4_xlib *xlib;
     const uint8_t *vAir; size_t vAirLen;
     const char *vName;
+    const rdna4x_v4_linked_t *vLinked; size_t nVLinked;
     const uint8_t *fAir; size_t fAirLen;
     const char *fName;
+    const rdna4x_v4_linked_t *fLinked; size_t nFLinked;
     rdna4x_v4_device_profile_t profile;
     rdna4x_v4_compile_options_t opts;
     uint8_t *vSpv; size_t vSpvLen;
@@ -802,6 +845,21 @@ typedef struct {
 
 static void *rdna4x_v4_render_worker(void *opaque) {
     rdna4x_v4_render_work_t *w = (rdna4x_v4_render_work_t *)opaque;
+    if ((w->nVLinked || w->nFLinked) && w->xlib->translate_render_linked) {
+        w->rc = w->xlib->translate_render_linked(
+            w->vAir, w->vAirLen,
+            w->vName ? (const uint8_t *)w->vName : NULL, w->vName ? strlen(w->vName) : 0u,
+            w->vLinked, w->nVLinked,
+            w->fAir, w->fAirLen,
+            w->fName ? (const uint8_t *)w->fName : NULL, w->fName ? strlen(w->fName) : 0u,
+            w->fLinked, w->nFLinked,
+            &w->profile, &w->opts,
+            &w->vSpv, &w->vSpvLen,
+            w->fAir ? &w->fSpv : NULL, w->fAir ? &w->fSpvLen : NULL,
+            &w->meta, &w->metaLen,
+            w->err, sizeof w->err);
+        return NULL;
+    }
     w->rc = w->xlib->translate_render(
         w->vAir, w->vAirLen,
         w->vName ? (const uint8_t *)w->vName : NULL, w->vName ? strlen(w->vName) : 0u,
@@ -839,10 +897,6 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     RDNA4LinkCtx *flk = ffn ? rdna4_lk_for(ffn) : nil;
     const BOOL hasRenderLinks = (vlk && (vlk->deps.count || vlk->dynlibs.count || vlk->intersectionFns.count)) ||
                                 (flk && (flk->deps.count || flk->dynlibs.count || flk->intersectionFns.count));
-    if (hasRenderLinks) {
-        if (err) *err = rdna4_err(42, @"render pipeline linked/binary functions are not yet supported by ABI v4 render pair translation");
-        return NO;
-    }
     NSData *vbc = [vfn respondsToSelector:sel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, sel) : nil;
     NSData *fbc = (ffn && [ffn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, sel) : nil;
     if (!vbc.length) {
@@ -924,8 +978,8 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         }
     }
 
-    NSString *vsha = rdna4_sha256hex(vbc);
-    NSString *fsha = fbc ? rdna4_sha256hex(fbc) : @"";
+    NSString *vsha = (vlk && vlk->lsha.length) ? vlk->lsha : rdna4_sha256hex(vbc);
+    NSString *fsha = fbc ? ((flk && flk->lsha.length) ? flk->lsha : rdna4_sha256hex(fbc)) : @"";
     char rsha[65];
     if (rdna4x_v4_render_cache_sha_v2(rsha, vsha.UTF8String, fsha.UTF8String,
                                       opts.color_formats, opts.color_format_count,
@@ -978,21 +1032,37 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     }
     const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(err);
     if (!xlib) return NO;
+    if (hasRenderLinks && !xlib->translate_render_linked) {
+        if (err) *err = rdna4_err(42, @"render pipeline linked/binary functions require garnetx_v4_translate_render_linked");
+        return NO;
+    }
     RDNA4LOG("render pipeline: not in the bundle's spvcache (%s); trying the in-process translation", rsha);
+
+    rdna4x_v4_linked_t *vLinked = NULL, *fLinked = NULL;
+    size_t nVLinked = 0u, nFLinked = 0u;
+    if (!rdna4x_v4_collect_linked(vlk, &vLinked, &nVLinked) ||
+        !rdna4x_v4_collect_linked(flk, &fLinked, &nFLinked)) {
+        free(vLinked); free(fLinked);
+        if (err) *err = rdna4_err(42, @"out of memory preparing ABI v4 render linked modules");
+        return NO;
+    }
 
     rdna4x_v4_render_work_t work;
     memset(&work, 0, sizeof work);
     work.xlib = xlib;
     work.vAir = (const uint8_t *)vbc.bytes; work.vAirLen = vbc.length;
     work.vName = vname.length ? vname.UTF8String : NULL;
+    work.vLinked = vLinked; work.nVLinked = nVLinked;
     work.fAir = fbc ? (const uint8_t *)fbc.bytes : NULL; work.fAirLen = fbc ? fbc.length : 0u;
     work.fName = fname.length ? fname.UTF8String : NULL;
+    work.fLinked = fLinked; work.nFLinked = nFLinked;
     work.profile = rdna4_v4_device_profile();
     work.opts = opts;
     work.rc = -1;
 
     const uint64_t t0 = rdna4_now();
     const int spawnRc = rdna4x_run_on_worker_stack(rdna4x_v4_render_worker, &work);
+    free(vLinked); free(fLinked);
     const double ms = (double)(rdna4_now() - t0) / 1e6;
     if (spawnRc != 0) {
         if (err) *err = rdna4_err(42, @"failed to spawn ABI v4 render worker thread");

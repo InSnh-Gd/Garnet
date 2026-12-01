@@ -301,9 +301,24 @@ struct DscSinkStatic {
 	uint32_t lineBufDepth;          // min(sink, kDcn41MaxLineBufDepth)
 	uint32_t peakThroughputMps;     // per-slice Mode 0 throughput (MP/s)
 	uint32_t maxSlicesSingleEngine; // highest sink-supported count in {4, 2, 1}
+	uint32_t maxSinkSlices;         // highest sink-supported count in DPCD 0x0064/0x006D
 	uint64_t rcBufBits;             // sink per-slice RC buffer capacity in bits
 	bool blockPredEnable;           // DPCD 0x0066 bit 0
 };
+
+// Effective single-DSCC pixel-clock ceiling (Hz). Strict peakMps * slices on <=4-slice sinks;
+// on >4-slice decoders (e.g. 8-slice 340 MP/s = 2720 MP/s total sink capacity), allows 10%
+// blanking overhead on 4 slices so active pixel rate stays <= peakMps/slice (e.g. 4K@160 1408 MHz).
+// shortcut: single-DSCC 4-slice blanking tolerance on >4-slice sinks; upgrade to 2:1 ODM combine (8 slices) for >1500 MHz / 4K240.
+inline uint64_t singleEngineDscPeakHz(uint32_t peakMps, uint32_t singleEngineSlices, uint32_t maxSinkSlices) {
+	const uint64_t baseHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(singleEngineSlices);
+	if (singleEngineSlices == 4u && maxSinkSlices > 4u) {
+		const uint64_t totalSinkHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(maxSinkSlices);
+		const uint64_t tolHz = (baseHz * 110ULL) / 100ULL;
+		return (tolHz < totalSinkHz) ? tolHz : totalSinkHz;
+	}
+	return baseHz;
+}
 
 struct DscValidatedConfig {
 	uint32_t dscVersionMinor; // 1 = DSC 1.1, 2 = DSC 1.2
@@ -322,7 +337,8 @@ inline uint32_t chooseDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dpcd,
 	if (!width) return 0u;
 	const uint32_t sinkMaxSliceW = rdna4aux::dscMaxSliceWidthPx(dpcd.dscMaxSliceWidth);
 	const uint32_t maxSliceW = (sinkMaxSliceW < kDcn41MaxSliceWidth) ? sinkMaxSliceW : kDcn41MaxSliceWidth;
-	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0);
+	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0, dpcd.dscRcBufBlkSize);
+	const uint32_t maxSinkSlices = rdna4aux::dscMaxSinkSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2);
 	if (pixelClockHz > 0ULL && peakMps == 0u) return 0u;
 
 	static constexpr uint32_t kCandidates[] = { 4u, 2u, 1u };
@@ -332,9 +348,8 @@ inline uint32_t chooseDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dpcd,
 		const uint32_t sliceW = width / slices;
 		if (sliceW == 0u || sliceW > maxSliceW) continue;
 		if (pixelClockHz > 0ULL) {
-			const uint64_t pclkKhz = (pixelClockHz + 999ULL) / 1000ULL;
-			const uint64_t perSliceKhz = (pclkKhz + slices - 1ULL) / slices;
-			if (perSliceKhz > static_cast<uint64_t>(peakMps) * 1000ULL) continue;
+			const uint64_t capHz = singleEngineDscPeakHz(peakMps, slices, maxSinkSlices);
+			if (pixelClockHz > capHz) continue;
 		}
 		return slices;
 	}
@@ -389,7 +404,7 @@ inline bool validateDscSinkStatic(const rdna4aux::DpcdCaps &dpcd,
 	const uint32_t sinkLbBits = rdna4aux::dscLineBufDepthBits(dpcd.dscLineBufDepth);
 	if (sinkLbBits < 8u) return false;
 
-	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0);
+	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0, dpcd.dscRcBufBlkSize);
 	if (peakMps == 0u) return false;
 
 	const uint32_t bppStepX16 = rdna4aux::dscBppIncrementX16(dpcd.dscMinBppInc);
@@ -407,12 +422,14 @@ inline bool validateDscSinkStatic(const rdna4aux::DpcdCaps &dpcd,
 	else if (rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 2u)) maxSlices = 2u;
 	else if (rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 1u)) maxSlices = 1u;
 	if (maxSlices == 0u) return false;
+	const uint32_t maxSinkSlices = rdna4aux::dscMaxSinkSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2);
 
 	if (out) {
 		out->dscVersionMinor = (revMinor == 1u) ? 1u : 2u;
 		out->lineBufDepth = (sinkLbBits > kDcn41MaxLineBufDepth) ? kDcn41MaxLineBufDepth : sinkLbBits;
 		out->peakThroughputMps = peakMps;
 		out->maxSlicesSingleEngine = maxSlices;
+		out->maxSinkSlices = maxSinkSlices;
 		out->rcBufBits = rcBufBits;
 		out->blockPredEnable = (dpcd.dscBlockPred & 0x01u) != 0u;
 	}
@@ -631,8 +648,8 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 		if (allowDsc && validateDscSinkStatic(dpcd, 8u, 8u * 16u, &dscStat)) {
 			const uint64_t fecKbps = (rdna4aux::payloadKbps8b10b(bestRate, bestLanes) * 97ULL) / 100ULL;
 			uint64_t dscHz = (fecKbps * 1000ULL * 100ULL) / (8ULL * 102ULL);
-			const uint64_t sinkPeakHz = static_cast<uint64_t>(dscStat.peakThroughputMps) * 1000000ULL *
-			                            static_cast<uint64_t>(dscStat.maxSlicesSingleEngine);
+			const uint64_t sinkPeakHz = singleEngineDscPeakHz(
+			    dscStat.peakThroughputMps, dscStat.maxSlicesSingleEngine, dscStat.maxSinkSlices);
 			if (sinkPeakHz < dscHz) dscHz = sinkPeakHz;
 			if (dscHz > linkCapHz) linkCapHz = dscHz;
 		}

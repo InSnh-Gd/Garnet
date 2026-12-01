@@ -128,6 +128,7 @@ struct ScanState {
 	volatile uint32_t active { 0 };     // 1 from Acquire until the restore completes
 	bool     acquired    { false };
 	bool     restoring   { false };
+	bool     modeChangeRelease { false }; // acquisition ended cleanly for setDisplayMode; WindowServer may re-acquire
 	bool     haveConsole { false };     // the console MC was learned at a first Acquire this boot (kept across releases for `dcnflip 0`)
 	bool     geomWarned  { false };
 	bool     wantRestore { false };     // set by the IRQ handler (which may not sleep): the watchdog thread does the restore

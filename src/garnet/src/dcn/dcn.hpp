@@ -240,6 +240,7 @@ uint32_t scanXReport(uint64_t arg, uint64_t *v, unsigned n);            // accel
 void scanXShutdown();                                                   // kext-stop helper: restores the HDMI instances; its 2 s watchdog waits are diagnostics only. scanShutdown() supplies the final no-timeout quiescence barrier required before unmap.
 // `dcnflip 0` on a native boot: the same restore, and it also acts when nothing is acquired but HUBP0 is off the console learned earlier.
 void scanEscape(const char *why);
+void scanEscapeModeChange(const char *why);
 void scanLogState();
 
 }  // namespace rdna4dcn

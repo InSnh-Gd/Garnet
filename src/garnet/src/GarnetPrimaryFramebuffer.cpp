@@ -3598,7 +3598,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		txnOk = txn.ok;
 		if (txnOk) {
 			if (rdna4dcn::scanActive()) {
-				rdna4dcn::scanEscape("display mode change");
+				rdna4dcn::scanEscapeModeChange("display mode change");
 			}
 			if (depthOnly) {
 				applied = applyPlaneDepthOnlyLocked(depth, driver);

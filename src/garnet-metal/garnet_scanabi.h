@@ -34,6 +34,7 @@
 #define RDNA4N_SCANST_RESTORING  (1u << 0)
 #define RDNA4N_SCANST_STORM      (1u << 1)   /* the rate guard tripped this session (the plane is being / was restored) */
 #define RDNA4N_SCANST_WANT_RESTORE (1u << 2)
+#define RDNA4N_SCANST_MODE_CHANGE  (1u << 3)
 
 struct rdna4n_scan_query {           /* 96 B, ScanoutQuery out */
     uint32_t h_active, v_active, h_total, v_total;        /*  0: live OTG timing */

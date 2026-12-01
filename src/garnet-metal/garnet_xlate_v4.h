@@ -191,6 +191,7 @@ typedef struct {
     int (*inspect_air)(const uint8_t *, size_t, uint8_t **, size_t *, char *, size_t);
     int (*translate_stage)(const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_linked_t *, size_t, const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
     int (*translate_render)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
+    int (*translate_render_linked)(const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_linked_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_linked_t *, size_t, const rdna4x_v4_device_profile_t *, const rdna4x_v4_compile_options_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
     int (*specialize_spirv)(const uint8_t *, size_t, const uint32_t *, const uint32_t *, size_t, uint8_t **, size_t *, char *, size_t);
     int (*texture_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
     int (*sampler_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t, uint32_t *);
@@ -226,6 +227,7 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
     *(void **)&x->inspect_air = dlsym(h, "garnetx_v4_inspect_air");
     *(void **)&x->translate_stage = dlsym(h, "garnetx_v4_translate_stage");
     *(void **)&x->translate_render = dlsym(h, "garnetx_v4_translate_render");
+    *(void **)&x->translate_render_linked = dlsym(h, "garnetx_v4_translate_render_linked");
     *(void **)&x->specialize_spirv = dlsym(h, "garnetx_v4_specialize_spirv");
     *(void **)&x->texture_word = dlsym(h, "garnetx_v4_texture_word");
     *(void **)&x->sampler_word = dlsym(h, "garnetx_v4_sampler_word");

@@ -209,6 +209,7 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	}
 	table_init(gScan.tbl, consoleMc, gScan.consoleBytes);
 	gScan.acquired = false;
+	gScan.modeChangeRelease = false;
 	gScan.wantRestore = false; gScan.wantWhy = nullptr;
 	gScan.restores++;
 	if (!verified) gScan.restoreFailures++;
@@ -391,6 +392,28 @@ void scanEscape(const char *why) {
 	}
 }
 
+void scanEscapeModeChange(const char *why) {
+	if (gScan.lock == nullptr) return;
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) {
+		RDNA4LOG("rdna4scan: REFUSED mode-change escape (%s): no display transaction", why ? why : "?");
+		return;
+	}
+	(void)scan_restore(why, true, 0u, nullptr);
+	IOLock *l = gScan.lock;
+	if (l != nullptr) {
+		IOLockLock(l);
+		if (!gScan.acquired && !gScan.restoreFailed && !gScan.storm.tripped) {
+			gScan.modeChangeRelease = true;
+		}
+		IOLockUnlock(l);
+	}
+	txn.release();
+	if (__atomic_exchange_n(&gScanFams2FaultPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		garnet_primary_fb_disarm_fams2_for_fault();
+	}
+}
+
 void scanLogState() {
 	if (gScan.acquires == 0) return;
 	RDNA4LOG("dcn-state: rdna4scan acquires %llu restores %llu (failed %llu) acquired %d gen %u console %#llx; this session presents %llu latched %llu replaced %llu "
@@ -535,6 +558,7 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		gScan.gen++;
 		gScan.acquires++;
 		gScan.acquired = true;
+		gScan.modeChangeRelease = false;
 		__atomic_store_n(&gScan.active, 1u, __ATOMIC_SEQ_CST);
 		thread_t th = nullptr;
 		__atomic_fetch_add(&gScan.watchdogAlive, 1u, __ATOMIC_ACQ_REL);
@@ -674,7 +698,7 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 	uint32_t raw = 0;
 	const bool haveFc = dcn41_otg_get_frame_count(&gDcn.d, 0u, &raw) == DCN41_OK;
 	o->acquired = gScan.acquired ? 1u : 0u;
-	o->flags = (gScan.restoring ? RDNA4N_SCANST_RESTORING : 0u) | (gScan.storm.tripped ? RDNA4N_SCANST_STORM : 0u) | (gScan.wantRestore ? RDNA4N_SCANST_WANT_RESTORE : 0u);
+	o->flags = (gScan.restoring ? RDNA4N_SCANST_RESTORING : 0u) | (gScan.storm.tripped ? RDNA4N_SCANST_STORM : 0u) | (gScan.wantRestore ? RDNA4N_SCANST_WANT_RESTORE : 0u) | ((!gScan.acquired && gScan.modeChangeRelease) ? RDNA4N_SCANST_MODE_CHANGE : 0u);
 	o->front_slot = gScan.tbl.front;
 	o->pending_slot = gScan.tbl.pendActive ? gScan.tbl.pendSlot : kNoSlot;
 	o->frame_count = gScan.acquired ? (haveFc ? fc_extend(gScan.fc, raw) : gScan.fc.v) : (uint64_t)raw;
