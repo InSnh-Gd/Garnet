@@ -343,6 +343,24 @@ static void m5_pins(const std::string &root, const std::string &auxroot) {
                stages.find("pciDevice->setProperty(\"model\", modelData);") != std::string::npos,
                "GarnetDriverStages publishes PCI model as NUL-terminated OSData");
     }
+    // -- fail-closed primaryfb probe, per-PCI MMIO isolation, and headless iGPU-primary boot wiring --
+    {
+        const std::string pfb = slurp(K + "src/GarnetPrimaryFramebuffer.cpp");
+        const std::string bseq = slurp(K + "src/GarnetBootSequencer.cpp");
+        const std::string pfbProbe = fn_body(pfb, "IOService *AMDGarnetPrimaryFramebuffer::probe(");
+        expect(!pfbProbe.empty() &&
+               pfbProbe.find("garnet_probe_admit_pci(pci, \"primaryfb: probe\")") != std::string::npos &&
+               pfbProbe.find("garnet_probe_admit_pci(pci, \"primaryfb: probe\")") < pfbProbe.find("read_console_and_bar0("),
+               "AMDGarnetPrimaryFramebuffer::probe enforces garnet_probe_admit_pci before read_console_and_bar0");
+        const std::string acq = fn_body(pfb, "bool acquire_mmio(");
+        const std::string qclk = fn_body(pfb, "void AMDGarnetPrimaryFramebuffer::queryClockCaps(");
+        expect(acq.find("driver && pci && driver->getProvider() == pci") != std::string::npos &&
+               qclk.find("!pci || !driver || driver->getProvider() != pci") != std::string::npos,
+               "acquire_mmio and queryClockCaps guard GarnetDriver reuse by matching PCI provider");
+        expect(bseq.find("garnetboot::display_boot_enabled(rdna4disp_latched_on(), d && d->hasConsoleFramebuffer())") != std::string::npos &&
+               lnk.find("garnetboot::display_boot_enabled(rdna4disp_latched_on(), owner->hasConsoleFramebuffer())") != std::string::npos,
+               "GarnetBootSequencer and GarnetAccelLink gate display bring-up on hasConsoleFramebuffer()");
+    }
     // -- banned strings --
     const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";
     for (const std::string *f : { &lnk, &lnkh, &pure, &opsh }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");

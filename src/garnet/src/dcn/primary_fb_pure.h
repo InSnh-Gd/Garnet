@@ -59,6 +59,12 @@ inline uint64_t consolePhysicalAddress(uint64_t baseAddress) {
 	return baseAddress & ~3ull;
 }
 
+// Boot-arg `garnet-synth-modes` (default ON unless explicitly set to 0):
+// when disabled, only explicit EDID/CTA/DisplayID timings are exposed.
+constexpr bool synth_modes_enabled(bool present, uint32_t value) {
+	return !present || value != 0u;
+}
+
 inline bool validateApertureRange(uint64_t bar0Phys, uint64_t bar0Size,
                                   uint64_t consolePhys, uint64_t consoleLen) {
 	if (!bar0Phys || !bar0Size || !consolePhys || consoleLen < 4096ull) return false;

@@ -55,6 +55,7 @@
 static IOService *gBringupSelf { nullptr };     // our GarnetDriver service
 static IOLock    *gBringupLifecycleLock { nullptr };
 static uint32_t   gDriverClaimed { 0u };        // atomic single-instance guard across multi-GPU PCI matches
+static uint32_t   gWatchdogArmedThisBoot { 0u };// set before arming NVRAM so sibling probe sees this boot's own 1->2 bump
 
 OSDefineMetaClassAndStructors(GarnetDriver, IOService)
 
@@ -1207,51 +1208,96 @@ void GarnetDriver::publishInterruptCounters() {
 // IOService lifecycle
 // ---------------------------------------------------------------------------
 
-IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
-	uint32_t on = 0;
-	const bool present = PE_parse_boot_argn("garnet", &on, sizeof(on));
-	if (!garnetboot::on_unless_zero(present, on)) return nullptr;
-	if (!super::probe(provider, score)) return nullptr;
-	auto *pci = OSDynamicCast(IOPCIDevice, provider);
-	if (!pci) return nullptr;
-	uint32_t vendorDevice = pci->configRead32(kIOPCIConfigVendorID);
-	uint16_t device = static_cast<uint16_t>(vendorDevice >> 16);
-	uint8_t pciRev = pci->configRead8(kIOPCIConfigRevisionID);
+static bool pciOwnsConsoleBar0(IOPCIDevice *pci) {
+	if (!pci) return false;
+	IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	if (!bar0) return false;
+	const uint64_t bar0Phys = static_cast<uint64_t>(bar0->getPhysicalAddress());
+	const uint64_t bar0Size = static_cast<uint64_t>(bar0->getLength());
+	if (!rdna4rebar::bar_addr_agree(bar0Phys, readCfgBar0(pci))) return false;
+
+	PE_Video video {};
+	IOPlatformExpert *pe = IOService::getPlatform();
+	if (!pe || pe->getConsoleInfo(&video) != kIOReturnSuccess) return false;
+
+	const uint64_t consolePhys = rdna4fbprimary::consolePhysicalAddress(video.v_baseAddr);
+	const uint64_t height = static_cast<uint64_t>(video.v_height);
+	const uint64_t rowBytes = static_cast<uint64_t>(video.v_rowBytes);
+	if (height == 0u || rowBytes == 0u || height > (UINT64_MAX / rowBytes)) return false;
+	return rdna4fbprimary::validateApertureRange(bar0Phys, bar0Size, consolePhys, height * rowBytes);
+}
+
+bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
+                            const amdgpu::AsicInfo **outAsic,
+                            uint16_t *outDevice,
+                            uint8_t *outRev) {
+	if (!pci) return false;
+	const char *tag = who ? who : "probe";
+	garnetboot::ProbeGateIn in {};
+	in.garnetArgPresent = PE_parse_boot_argn("garnet", &in.garnetArgValue, sizeof(in.garnetArgValue));
+	if (!garnetboot::on_unless_zero(in.garnetArgPresent, in.garnetArgValue)) return false;
+
+	const uint32_t vendorDevice = pci->configRead32(kIOPCIConfigVendorID);
+	const uint16_t vendor = static_cast<uint16_t>(vendorDevice & 0xffffu);
+	const uint16_t device = static_cast<uint16_t>(vendorDevice >> 16);
+	const uint8_t pciRev = pci->configRead8(kIOPCIConfigRevisionID);
 	// RDNA4: every chip of amdgpu_asic.h (Navi 48 7550/7551, Navi 44 7590), and only when its
 	// firmware is embedded (a CHIPS=navi48 build has empty Navi 44 stubs and must not claim a 9060 XT).
-	const amdgpu::AsicInfo *asic = amdgpu::asic_from_pci(static_cast<uint16_t>(vendorDevice & 0xffff), device);
-	if (!asic) {
-		RDNA4LOG("probe: 0x%08x not Navi 48 / Navi 44, ignoring", vendorDevice); return nullptr;
-	}
-	if (amdgpu::asic_is_kicker(device, pciRev)) {
-		RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) requires *_kicker.bin firmware (not embedded); ignoring",
-		       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
-		return nullptr;
-	}
-	if (!amdgpu::fw_chip_complete(asic)) {
-		RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) but this build has no %s firmware (make CHIPS=...); ignoring",
-		       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev, asic->family);
-		return nullptr;
-	}
+	const amdgpu::AsicInfo *asic = amdgpu::asic_from_pci(vendor, device);
+	in.asicSupported = (asic != nullptr);
+	in.isKicker = in.asicSupported && amdgpu::asic_is_kicker(device, pciRev);
+	in.fwComplete = in.asicSupported && amdgpu::fw_chip_complete(asic);
 	uint32_t watchdogArg = 1u;
 	PE_parse_boot_argn("garnet-watchdog", &watchdogArg, sizeof(watchdogArg));
-	if (watchdogArg != 0u) {
+	in.watchdogBypass = (watchdogArg == 0u);
+	if (in.asicSupported && !in.isKicker && in.fwComplete && !in.watchdogBypass) {
 		IOService *nvram = openNvram();
-		const uint32_t storedWatchdogCount = readWatchdogCount(nvram);
+		in.watchdogCount = readWatchdogCount(nvram);
 		if (nvram) nvram->release();
-		const WatchdogDecisionResult watchdog = garnet_watchdog_decide(
-			true,
-			false,
-			storedWatchdogCount
-		);
-		if (watchdog.decision == kWatchdogPark) {
-			RDNA4LOG("watchdog: auto-parked after %u consecutive failed boots; skipping GPU bring-up",
-			         storedWatchdogCount);
-			return nullptr;
-		}
+		// Acquire after reading NVRAM pairs with start()'s release store before writing NVRAM.
+		in.watchdogArmedThisBoot = (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
 	}
-	RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) — bring-up enabled",
-	       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
+
+	switch (garnetboot::probe_gate(in)) {
+	case garnetboot::ProbeVerdict::Admit:
+		if (outAsic) *outAsic = asic;
+		if (outDevice) *outDevice = device;
+		if (outRev) *outRev = pciRev;
+		return true;
+	case garnetboot::ProbeVerdict::KillSwitch:
+		return false;
+	case garnetboot::ProbeVerdict::UnsupportedPci:
+		RDNA4LOG("%s: 0x%08x not Navi 48 / Navi 44, ignoring", tag, vendorDevice);
+		return false;
+	case garnetboot::ProbeVerdict::KickerSilicon:
+		RDNA4LOG("%s: %s %s (0x%04x rev 0x%02x) requires *_kicker.bin firmware (not embedded); ignoring",
+		         tag, asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev);
+		return false;
+	case garnetboot::ProbeVerdict::FirmwareIncomplete:
+		RDNA4LOG("%s: %s %s (0x%04x rev 0x%02x) but this build has no %s firmware (make CHIPS=...); ignoring",
+		         tag, asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev, asic->family);
+		return false;
+	case garnetboot::ProbeVerdict::WatchdogParked:
+		RDNA4LOG("%s: watchdog auto-parked after %u consecutive failed boots; skipping GPU bring-up",
+		         tag, in.watchdogCount);
+		return false;
+	}
+	return false;
+}
+
+IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
+	auto *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci) return nullptr;
+	const amdgpu::AsicInfo *asic = nullptr;
+	uint16_t device = 0u;
+	uint8_t pciRev = 0u;
+	if (!garnet_probe_admit_pci(pci, "probe", &asic, &device, &pciRev)) return nullptr;
+	if (!super::probe(provider, score)) return nullptr;
+	const bool ownsConsole = pciOwnsConsoleBar0(pci);
+	if (score) *score = garnetboot::probe_score_for_console(*score, ownsConsole);
+	RDNA4LOG("probe: %s %s (0x%04x rev 0x%02x) — bring-up enabled%s",
+	       asic->family, amdgpu::asic_pci_name_rev(asic, device, pciRev), device, pciRev,
+	       ownsConsole ? " (console GPU)" : "");
 	return this;
 }
 
@@ -1309,6 +1355,8 @@ bool GarnetDriver::start(IOService *provider) {
 	PE_parse_boot_argn("garnet-watchdog", &watchdogArg, sizeof(watchdogArg));
 	if (watchdogArg == 0u) {
 		setProperty("Garnet,Watchdog", "bypassed");
+	} else if (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
+		setProperty("Garnet,Watchdog", "armed");
 	} else {
 		IOService *nvram = openNvram();
 		const uint32_t storedWatchdogCount = readWatchdogCount(nvram);
@@ -1323,6 +1371,7 @@ bool GarnetDriver::start(IOService *provider) {
 			if (nvram) nvram->release();
 			return false;
 		}
+		__atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
 		if (writeWatchdogCount(nvram, watchdog.nextCount)) {
 			setProperty("Garnet,Watchdog", "armed");
 			setProperty("Garnet,WatchdogFailCount", watchdog.nextCount, 32);
@@ -1335,7 +1384,6 @@ bool GarnetDriver::start(IOService *provider) {
 	}
 	if (!publishAtomBoard(*pciDevice)) RDNA4LOG("start: no validated VFCT display board inputs");
 	pciDevice->setMemoryEnable(true);
-	latchPciBars(pciDevice);   // 0.0.612 (review item A): every BAR's FULL base and size, once, for BoImportHost's device-page refusal
 	publishDisplayPeer(rdna4peer::kStateStarting);
 
 	if (!mapRegisters()) { RDNA4LOG("start: BAR5 unavailable — aborting"); return false; }
@@ -1343,6 +1391,8 @@ bool GarnetDriver::start(IOService *provider) {
 	const bool haveDiscovery = loadOnDieDiscovery();
 	bootPciIdentity = pciDevice->configRead32(kIOPCIConfigVendorID);
 	if (!selectAsic(haveDiscovery)) { unmapRegisters(); return false; }
+	// Latch global PCI BAR ranges only after this GPU passes early start/ASIC checks so a failing GPU #1 never pollutes GPU #2.
+	latchPciBars(pciDevice);   // 0.0.612 (review item A): every BAR's FULL base and size, once, for BoImportHost's device-page refusal
 	inspectAndConfigurePcieAtomic();
 	if (!sleepLock) sleepLock = IOLockAlloc();
 	uint32_t sysSleepArg = 1u;

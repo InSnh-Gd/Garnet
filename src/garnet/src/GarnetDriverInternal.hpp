@@ -9,7 +9,10 @@
 #include <IOKit/IOService.h>
 #include <stdint.h>
 
+class IOPCIDevice;
+
 namespace amdgpu {
+struct AsicInfo;
 struct BringupContext;
 }
 
@@ -18,6 +21,10 @@ extern IOLock *gVramMmLock;
 amdgpu::BringupContext &garnet_bringup_ctx(void);
 IOService *garnet_driver_pci(void);
 IOService *garnet_driver_service(void);
+bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
+                            const amdgpu::AsicInfo **outAsic = nullptr,
+                            uint16_t *outDevice = nullptr,
+                            uint8_t *outRev = nullptr);
 
 uint32_t rdna4_gc_base(void);
 uint32_t rdna4_reg_read32(uint32_t reg);

@@ -616,6 +616,12 @@ public enum OpenCoreValidator {
                     message: "UEFI.Output.Resolution is '\(resolution)' instead of 'Max'; Garnet locks primary display size to the UEFI GOP boot mode — set Resolution = 'Max' for native panel resolution"
                 ))
             }
+        } else {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "UEFI.Output.Resolution",
+                message: "UEFI.Output.Resolution is missing; Garnet locks primary display size to the UEFI GOP boot mode — set Resolution = 'Max' for native panel resolution"
+            ))
         }
 
         let errCnt = findings.filter { $0.severity == .error }.count
@@ -1149,7 +1155,7 @@ public enum OpenCoreValidator {
                 "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
                 "garnet-apps=", "garnet-apps-all=", "garnet-apps-allowlist=", "garnet-full-bar=", "garnet-aux=",
                 "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-watchdog=",
-                "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=",
+                "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=", "garnet-synth-modes=",
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
             ] + powerManagedPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in

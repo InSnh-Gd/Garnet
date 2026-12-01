@@ -99,7 +99,9 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
     }
 
     public var isNavi48Kicker: Bool {
-        guard isNavi48R9700, let rev = revisionID else { return false }
+        guard isNavi48R9700 else { return false }
+        // Fail closed when revision-id is unavailable on 1002:7551 (could be unsupported R9600D rev 0xC8).
+        guard let rev = revisionID else { return true }
         return (rev & 0xFF) == 0xC8
     }
 

@@ -317,7 +317,7 @@ void boot_thread_main(void *arg, wait_result_t) {
             break;
         }
 
-        const bool dispOn = rdna4disp_latched_on();
+        const bool dispOn = garnetboot::display_boot_enabled(rdna4disp_latched_on(), d && d->hasConsoleFramebuffer());
         if (dispOn) {
             const uint64_t tFb = now_ns();
             const uint32_t fbBudget = bounded_wait_ms(garnetboot::kFbWaitMs);
@@ -403,7 +403,7 @@ void boot_thread_main(void *arg, wait_result_t) {
         IOLockUnlock(gSeq.lock);
 
         if (done && accelOk) {
-            finalState = dispOn ? garnetboot::State::Armed : garnetboot::State::ReadyHeadless;
+            finalState = garnetboot::terminal_ready_state(dispOn);
             finalReason = garnetboot::Reason::None;
         } else if (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) {
             finalState = garnetboot::State::Failed;

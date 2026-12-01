@@ -1,7 +1,55 @@
 #pragma once
 #include <stdint.h>
+#include "garnet_boot_default_pure.h"
+#include "garnet_boot_watchdog_pure.h"
 
 namespace garnetboot {
+
+enum class ProbeVerdict : uint8_t {
+    Admit = 0,
+    KillSwitch,
+    UnsupportedPci,
+    KickerSilicon,
+    FirmwareIncomplete,
+    WatchdogParked,
+};
+
+struct ProbeGateIn {
+    bool garnetArgPresent;
+    uint32_t garnetArgValue;
+    bool asicSupported;
+    bool isKicker;
+    bool fwComplete;
+    bool watchdogBypass;
+    bool watchdogArmedThisBoot;
+    uint32_t watchdogCount;
+};
+
+// Shared fail-closed probe gate for GarnetDriver and AMDGarnetPrimaryFramebuffer.
+constexpr ProbeVerdict probe_gate(const ProbeGateIn &in) {
+    if (!on_unless_zero(in.garnetArgPresent, in.garnetArgValue)) return ProbeVerdict::KillSwitch;
+    if (!in.asicSupported) return ProbeVerdict::UnsupportedPci;
+    if (in.isKicker) return ProbeVerdict::KickerSilicon;
+    if (!in.fwComplete) return ProbeVerdict::FirmwareIncomplete;
+    if (!in.watchdogArmedThisBoot) {
+        const WatchdogDecisionResult wd = garnet_watchdog_decide(true, in.watchdogBypass, in.watchdogCount);
+        if (wd.decision == kWatchdogPark) return ProbeVerdict::WatchdogParked;
+    }
+    return ProbeVerdict::Admit;
+}
+
+constexpr int32_t kConsoleProbeScoreBoost = 5000;
+
+constexpr int32_t probe_score_for_console(int32_t baseScore, bool ownsConsole) {
+    if (!ownsConsole) return baseScore;
+    return baseScore <= (INT32_MAX - kConsoleProbeScoreBoost)
+               ? (baseScore + kConsoleProbeScoreBoost)
+               : INT32_MAX;
+}
+
+constexpr bool display_boot_enabled(bool dispLatchedOn, bool hasConsoleFb) {
+    return dispLatchedOn && hasConsoleFb;
+}
 
 enum class State : uint8_t {
     Idle = 0,
@@ -60,6 +108,10 @@ constexpr uint32_t kAccelLoadWaitMs = 3000u;
 
 constexpr bool link_admits(State s, bool holdHeld) {
     return s == State::Linking && holdHeld;
+}
+
+constexpr State terminal_ready_state(bool dispOn) {
+    return dispOn ? State::Armed : State::ReadyHeadless;
 }
 
 // Overflow-safe check against the 15 s hold cap.

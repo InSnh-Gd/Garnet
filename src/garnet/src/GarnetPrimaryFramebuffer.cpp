@@ -263,7 +263,7 @@ bool acquire_mmio(IOPCIDevice *pci, GarnetDriver *driver, MmioAccess *out) {
 	out->seg2Base = rdna4aux::kDefaultDmuSeg2Base;
 	out->seg3Base = 0x9000u;
 	out->mp1Seg1Base = 0u;
-	if (driver) {
+	if (driver && pci && driver->getProvider() == pci) {
 		const amdgpu::DeviceContext *dc = driver->deviceContext();
 		if (dc && dc->rmmio && dc->rmmioSize >= 0x40000u) {
 			out->rmmio = dc->rmmio;
@@ -727,6 +727,7 @@ void log_edid_and_dpcd(const rdna4aux::ActiveOutput &out,
 
 __attribute__((noinline))
 void AMDGarnetPrimaryFramebuffer::queryClockCaps(IOPCIDevice *pci, GarnetDriver *driver) {
+	if (!pci || !driver || driver->getProvider() != pci) return;
 	MmioAccess m {};
 	if (!acquire_mmio(pci, driver, &m)) return;
 	const uint32_t dispMax = dal_query_clk_max_khz(m, rdna4dal::kClkDispclk);
@@ -744,6 +745,9 @@ __attribute__((noinline))
 void AMDGarnetPrimaryFramebuffer::rebuildModeTable(uint32_t w, uint32_t h, uint32_t rb) {
 	const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
 	                         fActiveOutput.auxValid && fDpcdCaps.valid;
+	uint32_t synthArg = 1u;
+	const bool synthPresent = PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg));
+	const bool synthModes = canDpSwitch && rdna4fbprimary::synth_modes_enabled(synthPresent, synthArg);
 	uint64_t maxPixClkHz = 600000000ULL;
 	if (canDpSwitch) {
 		maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
@@ -754,10 +758,10 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTable(uint32_t w, uint32_t h, uint3
 	// across every exposed refresh rate.
 	rdna4fbprimary::buildModeTable(fEdidLen ? fEdid : nullptr, fEdidLen, w, h, rb, &fModeTable,
 	                               maxPixClkHz, /*sameSizeOnly=*/true,
-	                               /*synthesizeRefreshSteps=*/canDpSwitch);
-	RDNA4LOG("primaryfb: mode table built: %zu modes (maxPixClk=%llu Hz, canDpSwitch=%u, activeId=%u)",
+	                               /*synthesizeRefreshSteps=*/synthModes);
+	RDNA4LOG("primaryfb: mode table built: %zu modes (maxPixClk=%llu Hz, canDpSwitch=%u, synth=%u, activeId=%u)",
 	         fModeTable.list.count, static_cast<unsigned long long>(maxPixClkHz),
-	         canDpSwitch ? 1u : 0u, fModeTable.activeModeId);
+	         canDpSwitch ? 1u : 0u, synthModes ? 1u : 0u, fModeTable.activeModeId);
 	for (size_t i = 0u; i < fModeTable.list.count && i < 16u; ++i) {
 		const auto &m = fModeTable.list.modes[i];
 		RDNA4LOG("primaryfb:   modeId=%u %ux%u@%u.%03uHz pclk=%lluHz src=%u",
@@ -1957,9 +1961,7 @@ void AMDGarnetPrimaryFramebuffer::free() {
 IOService *AMDGarnetPrimaryFramebuffer::probe(IOService *provider, SInt32 *score) {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
-	const uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
-	const uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
-	if (amdgpu::asic_from_pci(vendor, device) == nullptr) {
+	if (!garnet_probe_admit_pci(pci, "primaryfb: probe")) {
 		return nullptr;
 	}
 	if (!read_console_and_bar0(pci, nullptr, nullptr, nullptr, nullptr, nullptr)) {

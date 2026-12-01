@@ -234,6 +234,11 @@ int main() {
 		       "primaryMatchesSnapshot rejects non-READY snapshot");
 	}
 
+	// 6. garnet-synth-modes boot-arg opt-out (default ON unless explicit =0).
+	expect(synth_modes_enabled(false, 0u), "garnet-synth-modes absent defaults ON");
+	expect(synth_modes_enabled(true, 1u), "garnet-synth-modes=1 keeps synthesized refresh steps ON");
+	expect(!synth_modes_enabled(true, 0u), "garnet-synth-modes=0 disables synthesized refresh steps");
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

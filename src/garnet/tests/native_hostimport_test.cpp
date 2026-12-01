@@ -593,7 +593,14 @@ static void h5_pins2(const std::string &root) {
             expect(lb.find(r) != std::string::npos, (std::string("A: BAR register read: ") + r).c_str());
         expect(lb.find("pci->getDeviceMemoryWithRegister(kRegs[i])") != std::string::npos && lb.find("const uint64_t len = m->getLength();") != std::string::npos && lb.find("bar0Size") == std::string::npos && lb.find("base[n] = (uint64_t)m->getPhysicalAddress(); size[n] = len; n++;") != std::string::npos, "A: the FULL length of each BAR from the IOPCIDevice, never bar0Size");
         expect(lb.find("amdgpu::n1c_latch_pci_bars(base, size, n);") != std::string::npos, "A: handed to the engine");
-        expect(br.find("pciDevice->setMemoryEnable(true);\n	latchPciBars(pciDevice);") != std::string::npos, "A: latched in start(), right after the memory space is enabled");
+        const std::string st = fn_body(br, "bool GarnetDriver::start(IOService *provider) {");
+        const size_t pMem = st.find("pciDevice->setMemoryEnable(true);");
+        const size_t pAsic = st.find("if (!selectAsic(haveDiscovery))");
+        const size_t pLatch = st.find("latchPciBars(pciDevice);");
+        const size_t pReg = st.find("registerService();");
+        expect(pMem != std::string::npos && pAsic != std::string::npos && pLatch != std::string::npos && pReg != std::string::npos &&
+               pMem < pAsic && pAsic < pLatch && pLatch < pReg,
+               "A: latched in start(), after memory enable and selectAsic(haveDiscovery), before registerService");
         expect_u("A: latched in exactly one place", count_of(br, "latchPciBars(pciDevice);"), 1);
     }
     expect(hook.find("uint64_t sysmem_ramtop_derived_or_zero() {\n    return (gRamTopDone != 0u && gRamTopRes.reason == RDNA4_RT_OK) ? gRamTopDerived : 0ull;\n}") != std::string::npos, "A: the accessor returns the derived top only when the map was read cleanly, else 0");

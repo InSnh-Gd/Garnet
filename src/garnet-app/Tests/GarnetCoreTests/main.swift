@@ -849,7 +849,7 @@ struct GarnetCoreTestsRunner {
         resizeApple: Int = -1,
         resizeUefi: Int = -1,
         increasePciBar: Bool = false,
-        uefiResolution: String? = nil,
+        uefiResolution: String? = "Max",
         secureBoot: String = "Disabled",
         csrHex: String? = "03080000",
         bootArgs: String = "-v keepsyms=1 amfi=0x80",
@@ -1279,6 +1279,18 @@ struct GarnetCoreTestsRunner {
         check("Preflight blocks Navi 48 payload on kicker 1002:7551 rev 0xC8 (R9600D)",
               n48OnR9600D.overallStatus == .blocked && !n48OnR9600D.canInstall)
 
+        // Navi 48 payload against 0x7551 with missing revision-id -> fail closed (blocked)
+        let unknownRev7551 = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7551, revisionID: nil,
+            classCode: 0x030000, model: "AMD Radeon AI PRO", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        check("PCIGPUInfo fails closed on 1002:7551 with nil revisionID",
+              unknownRev7551.isNavi48Kicker && !unknownRev7551.isSupportedNavi48)
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <51750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon AI PRO\""
+        let n48On7551NoRev = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        check("Preflight blocks Navi 48 payload on 1002:7551 when revision-id is missing",
+              n48On7551NoRev.overallStatus == .blocked && !n48On7551NoRev.canInstall)
+
         // Dual Navi 44 (2x RX 9060 XT) -> blocked; single Navi 44 + Intel iGPU -> ready
         mock.pciGPUsIoreg = """
         +-o PEG0@1  <class IOPCIDevice>
@@ -1390,6 +1402,9 @@ struct GarnetCoreTestsRunner {
         let warnResEmpty = try verifyCase("warn-uefi-resolution-empty", makeOCPlist(uefiResolution: ""), mode: .full, expectValid: true, expectWarn: true)
         check("OC warns when UEFI.Output.Resolution is empty string",
               warnResEmpty.findings.contains { $0.keyPath == "UEFI.Output.Resolution" && $0.severity == .warn })
+        let warnResMissing = try verifyCase("warn-uefi-resolution-missing", makeOCPlist(uefiResolution: nil), mode: .full, expectValid: true, expectWarn: true)
+        check("OC warns when UEFI.Output.Resolution is missing",
+              warnResMissing.findings.contains { $0.keyPath == "UEFI.Output.Resolution" && $0.severity == .warn })
 
         // Invalid config cases
         try verifyCase("bad-garnet-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Garnet.kext", true)]), mode: .full, expectValid: false)

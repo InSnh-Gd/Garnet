@@ -211,12 +211,108 @@ static void test_release_once_race() {
 	expect(true, "8-thread release_once race had exactly one winner across 200 rounds");
 }
 
+static garnetboot::ProbeGateIn good_probe_in() {
+	garnetboot::ProbeGateIn in {};
+	in.garnetArgPresent = false;
+	in.garnetArgValue = 0u;
+	in.asicSupported = true;
+	in.isKicker = false;
+	in.fwComplete = true;
+	in.watchdogBypass = false;
+	in.watchdogArmedThisBoot = false;
+	in.watchdogCount = 0u;
+	return in;
+}
+
+static void test_probe_gate_and_headless_boot() {
+	using namespace garnetboot;
+
+	// 1. All 4 fail-closed probe gates + unsupported PCI + priority order.
+	expect(probe_gate(good_probe_in()) == ProbeVerdict::Admit, "healthy probe inputs admit");
+	{
+		ProbeGateIn in = good_probe_in();
+		in.garnetArgPresent = true;
+		in.garnetArgValue = 1u;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "garnet=1 admits");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.garnetArgPresent = true;
+		in.garnetArgValue = 0u;
+		expect(probe_gate(in) == ProbeVerdict::KillSwitch, "garnet=0 kill-switch refuses");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.asicSupported = false;
+		expect(probe_gate(in) == ProbeVerdict::UnsupportedPci, "unsupported PCI refuses");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.isKicker = true;
+		expect(probe_gate(in) == ProbeVerdict::KickerSilicon, "kicker silicon (R9600D 7551 rev C8) refuses");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.fwComplete = false;
+		expect(probe_gate(in) == ProbeVerdict::FirmwareIncomplete, "incomplete chip firmware refuses");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.watchdogCount = 1u;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "watchdog count 1 below threshold admits");
+		in.watchdogCount = kWatchdogParkThreshold;
+		expect(probe_gate(in) == ProbeVerdict::WatchdogParked, "watchdog count >= 2 parks");
+		in.watchdogBypass = true;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "garnet-watchdog=0 bypasses parked count");
+		in.watchdogBypass = false;
+		in.watchdogArmedThisBoot = true;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "sibling probe sees already-armed boot without self-parking");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.garnetArgPresent = true;
+		in.garnetArgValue = 0u;
+		in.asicSupported = false;
+		in.isKicker = true;
+		in.fwComplete = false;
+		in.watchdogCount = 5u;
+		expect(probe_gate(in) == ProbeVerdict::KillSwitch, "priority: kill-switch wins over everything");
+		in.garnetArgPresent = false;
+		expect(probe_gate(in) == ProbeVerdict::UnsupportedPci, "priority: unsupported PCI before kicker/fw/watchdog");
+		in.asicSupported = true;
+		expect(probe_gate(in) == ProbeVerdict::KickerSilicon, "priority: kicker before fw/watchdog");
+		in.isKicker = false;
+		expect(probe_gate(in) == ProbeVerdict::FirmwareIncomplete, "priority: firmware before watchdog");
+	}
+
+	// 2. Dual-GPU console preference probe score boost.
+	expect_u("non-console GPU keeps base probe score",
+	         static_cast<uint64_t>(probe_score_for_console(10000, false)), 10000u);
+	expect_u("console GPU receives +5000 probe score boost",
+	         static_cast<uint64_t>(probe_score_for_console(10000, true)), 15000u);
+	expect(probe_score_for_console(10000, true) > probe_score_for_console(10000, false),
+	       "console GPU deterministically outscores non-console GPU");
+	expect(probe_score_for_console(INT32_MAX - 10, true) == INT32_MAX,
+	       "probe score boost saturates safely without signed overflow");
+
+	// 3. iGPU-primary + RDNA4-secondary headless transition (dispOn && terminal state).
+	expect(display_boot_enabled(true, true), "disp latch ON + console FB -> display boot ON");
+	expect(!display_boot_enabled(true, false), "disp latch ON + no console FB (iGPU primary) -> headless");
+	expect(!display_boot_enabled(false, true), "disp latch OFF + console FB -> headless");
+	expect(!display_boot_enabled(false, false), "disp latch OFF + no console FB -> headless");
+	expect(terminal_ready_state(display_boot_enabled(true, true)) == State::Armed,
+	       "console-owning GPU lands in ARMED");
+	expect(terminal_ready_state(display_boot_enabled(true, false)) == State::ReadyHeadless,
+	       "iGPU-primary + RDNA4-secondary lands in READY_HEADLESS");
+}
+
 int main() {
 	test_boot_default();
 	test_precheck();
 	test_step_fits_and_link_admits();
 	test_tokens();
 	test_release_once_race();
+	test_probe_gate_and_headless_boot();
 	std::printf("garnet_boot_seq_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail == 0 ? 0 : 1;
 }

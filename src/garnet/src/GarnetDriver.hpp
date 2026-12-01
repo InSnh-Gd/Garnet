@@ -98,6 +98,7 @@ public:
 	// 0.0.613 (the display pipe's v1 present): the console buffer (the GOP / RDNA4FB scanout) inside BAR0. consoleGeometry is false until the boot capture found it inside BAR0 and its
 	// length equals rowBytes * height; consoleWrite is bounds-checked against the console's length (overflow-safe) before the fenced BAR0 write.
 	bool     consoleGeometry(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes) const;
+	bool     hasConsoleFramebuffer() const { return bootFbOff != ~0ULL; }
 	bool     consoleWrite(uint64_t consoleOff, const void *src, size_t len);
 	bool     bar0WriteCombined() const { return bar0Map && (bar0Map->getMapOptions() & kIOMapWriteCombineCache) != 0; }   // 0.0.615 (W1): the option the BAR0 map was made with (the same test mapVramAperture logs)
 	bool     displayGateBegin(uint32_t kind, uint64_t expectedFbEntryID, uint64_t *token,

@@ -45,14 +45,14 @@ case "$TARGET_SILICON" in
     navi48)
         SILICON_TAG="Navi48"
         QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48 (experimental)"
-        SUPPORTED_GPU_EN="RX 9070 XT, RX 9070 and RX 9070 GRE (1002:7550) on bare-metal x86_64 macOS 26.x. Hardware testing is pending. Enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9070 XT、RX 9070 或 RX 9070 GRE（1002:7550）。实机验证尚未完成。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) on bare-metal x86_64 macOS 26.x. Hardware testing is pending. Enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）或 Radeon AI PRO R9700（1002:7551）。实机验证尚未完成。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     rdna4)
         SILICON_TAG="RDNA4"
         QUICKSTART_HEADER="Garnet ${VERSION} for RDNA 4"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. RX 9070 XT, RX 9070 and RX 9070 GRE (1002:7550) are experimental pending hardware testing. On those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。RX 9070 XT、RX 9070 和 RX 9070 GRE（1002:7550）尚未完成实机验证。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) are experimental pending hardware testing. On those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）和 Radeon AI PRO R9700（1002:7551）尚未完成实机验证。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     *)
         echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2

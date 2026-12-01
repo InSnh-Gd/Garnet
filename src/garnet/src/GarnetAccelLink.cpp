@@ -297,7 +297,7 @@ int32_t op_pre_register(void *ctx, void *accelPtr) {
 	IOLockUnlock(gLock);
 	if (prev) prev->release();
 
-	if (rdna4disp_latched_on()) {
+	if (garnetboot::display_boot_enabled(rdna4disp_latched_on(), owner->hasConsoleFramebuffer())) {
 		const uint64_t tArm = now_ns();
 		uint64_t birthOut[13] = { 0 };
 		uint32_t failStep = 0;
