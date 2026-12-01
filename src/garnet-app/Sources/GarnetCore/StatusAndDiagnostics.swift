@@ -1161,10 +1161,10 @@ public enum VerifyManager {
         ))
 
         let accelIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"]).stdout
-        let dispActiveVal = parseIntProp("Garnet,DisplayActive", in: accelIoreg)
+        let dispActiveVal = parseBoolProp("Garnet,DisplayActive", in: accelIoreg)
         let dispActiveOk: Bool
         if bootState == "ARMED" {
-            dispActiveOk = (dispActiveVal == 1)
+            dispActiveOk = (dispActiveVal == true)
         } else if headlessAllowed && bootState == "READY_HEADLESS" {
             dispActiveOk = (dispActiveVal != nil)
         } else {
@@ -1173,7 +1173,7 @@ public enum VerifyManager {
         add(VerifyCheckItem(
             name: "Accelerator DisplayActive",
             passed: dispActiveOk,
-            detail: dispActiveVal.map { "Garnet,DisplayActive=\($0)" } ?? "Garnet,DisplayActive absent on GarnetAccelerator",
+            detail: dispActiveVal.map { "Garnet,DisplayActive=\($0 ? "Yes" : "No")" } ?? "Garnet,DisplayActive absent on GarnetAccelerator",
             remedy: dispActiveOk ? nil : "Ensure GarnetAccelerator birth-armed the display pipe before registration."
         ))
 
@@ -1222,12 +1222,20 @@ public enum VerifyManager {
         return nil
     }
 
-    private static func parseIntProp(_ key: String, in ioreg: String) -> Int? {
+    static func parseBoolProp(_ key: String, in ioreg: String) -> Bool? {
         let needle = "\"\(key)\""
         for rawLine in ioreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.contains(needle), let eq = line.range(of: "=") else { continue }
-            return Int(line[eq.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
+            var rhs = String(line[eq.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rhs.hasPrefix("\"") && rhs.hasSuffix("\"") && rhs.count >= 2 {
+                rhs = String(rhs.dropFirst().dropLast())
+            }
+            switch rhs.lowercased() {
+            case "yes", "true", "1": return true
+            case "no", "false", "0": return false
+            default: return nil
+            }
         }
         return nil
     }

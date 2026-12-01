@@ -66,6 +66,8 @@ python3 -B "$REPO_ROOT/tools/rdna4/build_identity.py" verify-release-payload "$P
 for req_file in \
     "$REPO_ROOT/LICENSE" \
     "$REPO_ROOT/third-party/THIRD-PARTY-LICENSES.txt" \
+    "$REPO_ROOT/third-party/LICENSE-LGPL-3.0" \
+    "$REPO_ROOT/third-party/LICENSE-GPL-3.0" \
     "$PAYLOAD_DIR/LICENSE.amdgpu"
 do
     [ -s "$req_file" ] || { echo "Required license file missing or empty: $req_file" >&2; exit 1; }
@@ -75,14 +77,26 @@ STAGE=$(mktemp -d "${TMPDIR:-/tmp}/garnet-dmg.XXXXXXXX")
 cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT
 
+MEDIA_EXT_SRC=""
+if [ -d "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ]; then
+    MEDIA_EXT_SRC="$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex"
+    echo "build-release-dmg: embedding MediaExtension ($MEDIA_EXT_SRC)..."
+fi
+
 APP_BUILD="$STAGE/app-build"
 echo "build-release-dmg: building x86_64 Garnet.app + garnetctl (with embedded release payload)..."
 make -C "$REPO_ROOT/src/garnet-app" clean all \
     GARNET_EMBED_PAYLOAD="$PAYLOAD_DIR" \
+    GARNET_EMBED_MEDIA_EXT="$MEDIA_EXT_SRC" \
     BUILD="$APP_BUILD"
 
 codesign --verify --deep --strict "$APP_BUILD/Garnet.app"
 codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+if [ -n "$MEDIA_EXT_SRC" ]; then
+    EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"
+    [ -d "$EMBEDDED_APPEX" ] || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing after app build" >&2; exit 1; }
+    codesign --verify --strict "$EMBEDDED_APPEX"
+fi
 (cd "$APP_BUILD/Garnet.app/Contents/Resources/Payload" && shasum -a 256 -c SHA256SUMS >/dev/null) \
     || { echo "build-release-dmg: embedded Payload SHA256SUMS verification failed after app signing" >&2; exit 1; }
 
@@ -93,6 +107,8 @@ ln -s /Applications "$DMG_ROOT/Applications"
 cp "$REPO_ROOT/LICENSE" "$DMG_ROOT/LICENSE"
 cp "$PAYLOAD_DIR/LICENSE.amdgpu" "$DMG_ROOT/LICENSE.amdgpu"
 cp "$REPO_ROOT/third-party/THIRD-PARTY-LICENSES.txt" "$DMG_ROOT/THIRD-PARTY-LICENSES.txt"
+cp "$REPO_ROOT/third-party/LICENSE-LGPL-3.0" "$DMG_ROOT/LICENSE-LGPL-3.0"
+cp "$REPO_ROOT/third-party/LICENSE-GPL-3.0" "$DMG_ROOT/LICENSE-GPL-3.0"
 
 cat > "$DMG_ROOT/INSTALL-QUICKSTART.txt" <<EOF
 ${QUICKSTART_HEADER}
@@ -101,6 +117,12 @@ ${QUICKSTART_HEADER}
 1. Hardware & BIOS Prerequisites
    - ${SUPPORTED_GPU_EN}
    - Motherboard BIOS: Enable "Above 4G Decoding" and "Re-Size BAR Support", Disable CSM.
+
+   IMPORTANT - macOS Software Update Warning:
+   - Before installing any macOS Software Update (including minor/point updates), disable
+     Garnet (boot-arg garnet=0) or uninstall it first. macOS updates rebuild the Kernel
+     Collection and can invalidate GarnetAccel's 14-class layout fingerprint and
+     IOPCIFamily UUID until a matching layout variant is verified.
 
 2. Gatekeeper Launch (Ad-Hoc Signed App)
    - Drag Garnet.app to /Applications (or run directly from this volume after removing quarantine):
@@ -122,6 +144,8 @@ ${QUICKSTART_HEADER}
       sets SecureBootModel = Disabled and csr-active-config = <03080000>, and validates the result.
    c) If Preflight showed "SIP SETUP NEEDED", reboot once so the updated csr-active-config takes effect.
    d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
+   e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in
+      System Settings -> General -> Login Items & Extensions -> Media Extensions for system-wide AV1/VP9 hardware decode.
 
 5. Emergency Recovery, Boot Watchdog, Kill-Switches & VideoToolbox Helper
    - Automatic boot watchdog:
@@ -130,7 +154,7 @@ ${QUICKSTART_HEADER}
    - OpenCore Picker -> "Garnet: Safe Boot & Recovery" (GarnetRecover.efi):
        [1] Safe Boot Once (sets garnet=0 garnet-aux=0 in NVRAM for this boot, keeps GarnetPCIBarCompat active on Full-BAR hosts, zero ESP writes)
        [2] Safe Boot & Uninstall Garnet (restores validated config.plist.garnet-pre-garnet on the booted ESP after saving config.plist.garnet-before-recover, then uninstalls system-disk files on next macOS boot and stays on safe desktop; if no valid baseline exists, leaves ESP untouched for Restore OpenCore)
-   - Manual boot-arg kill-switches:
+   - Manual boot-arg kill-switches & opt-in flags:
        garnet=0               Disable Garnet primary driver completely
        garnet-aux=0           Disable GarnetAccel / framebuffer integration
        garnet-rebar-compat=0  Disable GarnetPCIBarCompat Full-BAR hook without removing the kext
@@ -139,20 +163,38 @@ ${QUICKSTART_HEADER}
        garnet-apps=0          Restrict Metal acceleration to WindowServer only
        garnet-vcn=0           Disable VCN hardware video initialization while keeping graphics enabled
        garnet-vcn-dpg=0       Use static VCN power gating (diagnose dynamic power gating)
+       garnet-vt=0            Disable kernel VideoToolbox VCN routing (default ON)
+       garnet-gva=1 / =0      Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF)
+       garnet-s3=1 / =0       Opt-in ACPI S3 deep sleep (default OFF; default prevents idle sleep and S3)
+       garnet-dual-display=1  Opt-in experimental automatic DP + HDMI dual display
    - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
        /Applications/Garnet.app/Contents/Resources/garnetctl vt-run -- <command> [args...]
+
+6. Licenses & LGPL-3.0 Section 4 Corresponding-Source Notice
+   - Garnet is licensed under the MIT License (see LICENSE). Bundled AMD GPU firmware is
+     redistributed under LICENSE.amdgpu. Third-party attributions are in THIRD-PARTY-LICENSES.txt.
+   - GarnetMetal.bundle dynamically loads libgarnetxlate.dylib (metal2vulkan / garnetxlate),
+     licensed under GNU LGPL-3.0-or-later. Verbatim copies of LICENSE-LGPL-3.0 and
+     LICENSE-GPL-3.0 are included on this disk image.
+   - Corresponding source for libgarnetxlate.dylib is available at:
+       https://github.com/InSnh-Gd/metal2vulkan  (branch: garnet-v02; pinned commit in deps/deps.lock and MANIFEST.txt)
+   - Per LGPL-3.0 Section 4(d)(1), you may rebuild libgarnetxlate.dylib and replace
+     GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib with a compatible build.
 
 -----------------------------------------------------------------------------------------
 快速安装提示（简体中文）
 ${SUPPORTED_GPU_ZH}
 - 在主板 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，关闭 CSM。
+- 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 14 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 严格区分路径：GarnetPCIBarCompat.kext（Full-BAR 默认启用）与信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext 仅放 EFI/OC/Kexts/；
   GarnetRecover.efi 放 EFI/OC/Tools/；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入系统盘 /Library/Extensions/ 并重建 AuxKC，严禁放入 OpenCore EFI。
 - 手动挂载 EFI 分区后，可在“OpenCore Assistant”点击“Configure OpenCore...”自动保存首次基线备份并配置 config.plist（含恢复菜单项与可选无 amfi=0x80 信任锚模式），程序绝不自动挂载 ESP。
+- 若镜像内的 Garnet.app 已内嵌 GarnetVideoDecoder.appex，拖入 /Applications 后打开一次应用，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用即可获得系统级 AV1/VP9 硬件解码。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
-- 启动参数开关含 garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=1、garnet-s3=1、garnet-dual-display=1；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnetxlate.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v02 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete

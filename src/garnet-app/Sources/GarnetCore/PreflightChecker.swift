@@ -34,10 +34,14 @@ public struct PreflightReport: Codable, Equatable, Sendable {
     public let barRecommendation: BARRecommendation
     public let barReason: String
     public let biosReminder: String
+    public let macOSUpdateWarning: String
     public let checks: [PreflightCheckItem]
 }
 
 public enum PreflightChecker {
+    public static let macOSUpdateWarning =
+        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 14-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
+
     public static func run(env: HostEnvironment, payloadURL: URL) -> PreflightReport {
         let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
         return run(env: env, payloadURL: payloadURL, targetSilicon: manifestKV["TARGET_SILICON"] ?? "", manifestKV: manifestKV)
@@ -306,6 +310,7 @@ public enum PreflightChecker {
             barRecommendation: barRec,
             barReason: barReason,
             biosReminder: "Enable 'Above 4G Decoding' and 'Re-Size BAR Support' in motherboard BIOS, and disable CSM.",
+            macOSUpdateWarning: Self.macOSUpdateWarning,
             checks: checks
         )
     }

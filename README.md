@@ -18,36 +18,36 @@ Garnet is an open-source macOS GPU and display driver stack for AMD RDNA 4 graph
 
 Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, while shared GPU-family internals use `RDNA4`. `GarnetAccel.kext` matches x86_64 macOS 26.x kernel collections by layout fingerprint (`25G332` verified baseline). `Garnet-<version>-RDNA4-macOS26.dmg` packages both firmware sets. `Garnet.kext` selects the matching firmware at startup.
 
-## Release v0.1.2 and v0.2.0 roadmap
+## Release v0.2.0
 
-### Highlights in v0.1.2
+### Highlights in v0.2.0
 
-- **Mac Catalyst Metal compatibility**: completed `RDNA4ReflectionCompiler` selector forwarding (`allowLibrariesFromOtherPlatforms`, `unloadShaderCaches`, cache stats and keys, and missing `reflectionWithFunction:` overloads) with fail-closed `RDNA4_DNR` diagnostics, and advertised `MTLGPUFamilyMacCatalyst1` and `MTLGPUFamilyMacCatalyst2` (`4001`/`4002`) so Mac Catalyst apps finish `MTLAddDevice` registration without unrecognized-selector crashes.
-- **macOS `26.x` layout generalization and multi-variant packaging**: updated `install-native.sh` and `verify.sh` to accept any macOS `26.x` build, replaced hardcoded `2720` slot totals with model- and fingerprint-driven checks across `GarnetAccel`, `GarnetCore`, and `build_identity.py`, derived the BootKC chained-fixup base from the lowest non-zero segment `vmaddr`, added fail-closed `RDNA4_EXTRA_VARIANTS_DIR` multi-variant merging (`merge-variants`), and defaulted installation to full native desktop mode.
-- **Display and power hardening**: replaced private `thread_call` timers with public-KPI `IOTimerEventSource`, routed both `SDMA0` and `SDMA1` through the NBIF S2A BAR2 doorbell window, clamped `GFXCLK` to Low on bring-up abort and teardown, added `GFXOFF` idle hysteresis (100 ms) and `seq_cst` sleep/scanout disarm guards, added HDMI TMDS/FRL and secondary multi-OTG hardware DPMS, added DCN 4.01 DisplayPort HPD recovery, and added the opt-in DAL DMUB handoff / BAR0 CW4 ring, soft-float DML2.1 solver, and 21-segment CRB/DET planner foundation.
-- **Sandboxed browsers and desktop Metal fixes**: `'GRNT'` ABI `1.14` WebKit-safe user-client selector aliases (`30`/`31`/`39`), one-way sandbox latching, two-tier `TemporaryItems` + `64 MiB` process-local shader cache fallback, MSAA `raster_sample_count` translation, cold-cache `WindowServer` fallback fixes, IORegistry `"model"` reporting (unblocking Geekbench 7), `MTLHeap` tiled alignment, concurrent non-heap `IOSurface` sharing, incremental dirty-range argument-buffer scanning, and `GarnetMetal` split into 32 parallel compilation units.
-- **OpenCore Picker recovery and `AMFIAnchor` signing**: standalone `GarnetRecover.efi` (`[1]` NVRAM-only Safe Boot Once, `[2]` Safe Boot & Uninstall with validated booted-ESP baseline restore plus a rollback snapshot), two-failure boot watchdog auto-park with one-click reset, optional `GARNET_SIGN_CA_DIR` CA signing with codeless Schema-1 `GarnetAnchorInjector.kext`, and matching `Garnet.app` / `garnetctl` controls.
-- **Metal 3.1 ray tracing (opt-in) and incremental pipeline cache**: raised application `garnet-pipecache` to `256 MiB` (`WindowServer` stays at `32 MiB`) with debounced atomic saves after slow compiles, and added opt-in curve geometry (`GARNET_RT_CURVES=1`, `0088`), primitive/instance motion blur (`GARNET_RT_MOTION=1`, `0089`), and `0090` solver/runtime optimizations (RX 9060 XT steady-state: linear curves `4.92x` faster at `1,014.8 MRays/s`, cubic curves `1.43x`, single-slot IFT updates `2.11x`; both flags stay off by default and `supportsPrimitiveMotionBlur` stays `NO` until release certification). See [CHANGES.md](CHANGES.md) for `v0.1.1` and earlier history.
+- **Direct-PCI `GarnetAccelerator`, zero-boot-arg defaults, and `garnetctl verify`**: moved `GarnetAccelerator` directly onto `IOPCIDevice` (`Garnet,AccelLink`, `GarnetMetalOps` ABI 4, `GarnetAGDC`, and `Garnet,BootState` / `BootReason` / `BootTimings` telemetry), updated layout matching to 14-class fingerprints (`variants/index.json` `garnet-accel-variants-v2`), switched core Garnet flags to default ON with `=0` kill-switches, enabled default-allow desktop Metal admission (opt-in `garnet-apps-allowlist=1`), retired boot-activation scripts, and added `mtlprobe-direct selfcheck` plus `garnetctl verify [--vm-load-only]`.
+- **Metal 3/4, pure-Rust ABI v4 translator, WMMA, and ray tracing**: switched `GarnetMetal` and `WindowServer` to the pure-Rust ABI v4 translator (`libgarnetxlate.dylib`), added Metal 4 core APIs (`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, unified argument tables, and compiler/archive plumbing), wired hardware GFX12 WMMA `matmul2d` (`FP16`, `BF16`, `INT8`, `UINT8`), added multi-level ray-tracing acceleration structures (RT-MLAS) and default-on primitive motion blur, enabled Raster Order Groups (`FragmentShaderPixelInterlock`) on GFX12 POPS, and added synthetic ABI v4 reflection fallback for stripped `.metallib` shaders.
+- **MetalFX upscaling and FidelityFX FSR 3.1.4**: implemented `MTLFXSpatialScaler`, `MTLFXTemporalScaler`, and `MTL4FX` scalers over AMD FidelityFX FSR 3.1.4 compute passes with automatic routing and native spatial fallback.
+- **VCN 5.0 hardware video decode/encode and VideoToolbox**: added Vulkan Video decode (8-bit H.264, 8/10-bit HEVC, 8/10/12-bit AV1, 8/10-bit VP9) and encode (H.264, HEVC I/P with `B=0`, AV1, with EFC RGB conversion and H.264/AV1 B-frame reordering plus fail-closed kernel IB validation), added SMU Data Fabric C-state and `DCLK0` floor handling while VCN is active, defaulted kernel VT routing ON (`garnet-vt=0` kill-switch), bundled `libgarnetvt.dylib` (`garnetctl vt-run`) and `GarnetVideoDecoder.appex` MediaExtension (AV1/VP9) inside `Garnet.app`, and added optional opt-in `GarnetVADriver.bundle` (`garnet-gva=1`) for legacy AppleGVA H.264/HEVC clients.
+- **OpenGL acceleration and calibrated GPU timestamps**: published `IOGLBundleName = "AppleMetalOpenGLRenderer"` on `GarnetAccelerator` with `GarnetGLDrawable` for hardware OpenGL-on-Metal outside `WindowServer`, and added kernel `RLC_REFCLK` timestamp queries with RADV `AMDGPU_INFO_TIMESTAMP` and `VK_EXT_calibrated_timestamps` support.
+- **Display, HDR10, dual display, and power management**: added 10-bit SDR (`ARGB2101010`), 10/12-bit DSC 1.2a RC tables, gated DP 1.4 HDR10 signaling (`garnet-hdradv=1`, `garnet-hdr10=1`) with Compute-PQ scanout and DCN 4.01 VPG register fixes, experimental one-click DP + HDMI dual display (`garnet-dual-display=1`), default macOS 26 idle-sleep prevention when `garnet-s3=0`, opt-in ACPI S3 deep sleep (`garnet-s3=1`), opt-in runtime PM BAMACO/BACO (`garnet-runpm=1`), opt-in IA32_PAT `PA6=WC` (`garnet-pat-wc=1`), direct THM temperature/fan telemetry, and 16,384 per-session BO/VA map caps.
+- **Installer hardening and LGPL-3.0 compliance**: fixed concurrent `stdout`/`stderr` pipe draining in `GarnetCore`, fixed boolean `Garnet,DisplayActive` verification in `garnetctl verify`, synchronized OpenCore boot-arg validation and kill-switch lists, added explicit macOS Software Update warnings across `Garnet.app`, `garnetctl`, and release quickstart docs, embedded `GarnetVideoDecoder.appex` in release DMGs when present, and packaged verbatim `LICENSE-LGPL-3.0`, `LICENSE-GPL-3.0`, and LGPL-3.0 Section 4 corresponding-source notices for `libgarnetxlate.dylib`. See [CHANGES.md](CHANGES.md) for `v0.1.2` and earlier history.
 
-### Planned for v0.2.0
+### Known limits and post-v0.2 work
 
-- **VCN 5.0.0 hardware video** is in development. Planned Vulkan Video decode covers 8-bit H.264, 8/10-bit HEVC, 8/10/12-bit AV1, and 8/10-bit VP9. Planned encode covers H.264, HEVC, and AV1 with EFC RGB conversion. HEVC encode is limited to I/P frames (`B=0`). VideoToolbox codec registration and GPU-backed `IOSurface` playback are still pending. Safari may prefer its built-in H.264 and HEVC decoders, and Safari support for AV1 and VP9 through `MediaExtension` depends on macOS registration and playback tests.
-- **MetalFX upscaling and frame interpolation**: `MTLFXSpatialScaler` and `MTLFXTemporalScaler` over AMD FidelityFX FSR 3.1 compute passes (with native fallback spatial scaling).
-- **Ray tracing and Blender Cycles**: benchmark-gated `VK_KHR_ray_tracing_pipeline` + SBT routing, default-on curve and motion blur certification, and end-to-end Blender 4.2 LTS Cycles (`CYCLES_METALRT=1`) scene rendering.
-- **Metal 4 core APIs**: `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, unified argument tables, and compiler/archive plumbing over RADV.
-- **Browser packaging and additional hardware**: optional APFS root-snapshot bundle deployment for Safari/Chromium, Chromium `garnet=0` panic investigation, and physical testing on RX 9060 XT 8 GB and the RX 9070 series.
+- **Additional RDNA 4 SKUs**: RX 9060 XT 8 GB and RX 9070 / Navi 48 cards (`1002:7550`) still need physical hardware validation.
+- **Display and audio features**: DisplayPort/HDMI audio, VRR/FreeSync, general 4-head SST / DP MST, HDMI refresh-rate switching, and 2:1 ODM combine are deferred to post-v0.2 work.
+- **Metal and compute extensions**: opt-in `MTLGPUFamilyApple6` and any standalone OpenCL ICD work remain separate post-v0.2 tracks.
 
 ## Architecture
 
 ```text
-  Metal / OpenGL / Vulkan apps
-        │                │
-        ▼                ▼
-  GarnetMetal.bundle   libvulkan_radeon.dylib (Mesa RADV Darwin + VK_EXT_metal_surface)
-  (org.garnet.metal,     ▲
-   libgarnetxlate.dylib) │
-        │                │ IOConnectCallMethod ('GRNT' ABI)
-        ▼                │
+  Metal / OpenGL / Vulkan / VideoToolbox apps
+        │                     │
+        ▼                     ▼
+  GarnetMetal.bundle      libvulkan_radeon.dylib (Mesa RADV Darwin + VK_EXT_metal_surface)
+  (org.garnet.metal,       ▲
+   libgarnetxlate.dylib,   │
+   libgarnetvt.dylib)      │ IOConnectCallMethod ('GRNT' ABI 1.15)
+        │                  │
+        ▼                  │
   GarnetAccel.kext (org.garnet.accel, Auxiliary Kernel Collection in /Library/Extensions)
         │  GarnetAccelerator attached directly to IOPCIDevice (Garnet,AccelLink)
         ▼
@@ -60,16 +60,20 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 - `GarnetPCIBarCompat.kext` (`src/garnet-pci-compat/`): Optional early OpenCore kext for Full-BAR (`8 GiB` on 8GB, `16 GiB` on 16GB) mode. Verifies `com.apple.iokit.IOPCIFamily` via `exact-uuid` (`25G332`) or structural checks across macOS `26.x` before enabling large GPU BAR allocation.
 - `GarnetRecover.efi` (`src/garnet-recover-efi/`): Standalone OpenCore Picker recovery tool (`EFI/OC/Tools/GarnetRecover.efi`). `[1]` is NVRAM-only and writes zero ESP files. `[2]` restores a validated `config.plist.garnet-pre-garnet` on the exact ESP it booted from, first saving `config.plist.garnet-before-recover`, then arms the self-contained `com.garnet.recovery` system-disk uninstall. With no valid baseline it leaves the ESP untouched.
 - Optional `AMFIAnchor` trust-anchor path (`GarnetAnchorInjector.kext`): Payloads built with `GARNET_SIGN_CA_DIR` sign userspace Mach-Os with a dedicated code-signing CA and ship a codeless Schema-1 `GarnetAnchorInjector.kext` (`org.garnet.code-signing`) for upstream BSD-3-Clause `b00t0x/AMFIAnchor` (`Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext`), letting macOS keep AMFI enabled without `amfi=0x80` while `Garnet.kext` and `GarnetAccel.kext` retain zero `Lilu.kext` dependency.
-- `Garnet.kext` (`src/garnet/`): Initializes PCIe BARs and IP discovery, loads GPU firmware, manages VMIDs, sparse page tables, and SMU DPM / `GFXOFF`, handles S3 sleep/wake, DP DDC/AUX, and HPD recovery, drives DCN 4.01 modesetting and 128x128 hardware cursors via `AMDGarnetPrimaryFramebuffer`, and exposes the `'GRNT'` ABI `1.14` user client (`IOAccelGarnetNativeClient`).
-- `GarnetAccel.kext` (`src/garnet-accel/`): Integrates with `IOAcceleratorFamily2` in the Auxiliary Kernel Collection using versioned layout fingerprints (`tools/ioaccel-layout/`).
-- Mesa RADV Darwin builds `libvulkan_radeon.dylib` with ACO over `'GRNT'` and supports `VK_EXT_metal_surface` with `tools/rdna4/radv-app.sh`.
-- `GarnetMetal.bundle` (`src/garnet-metal/`) subclasses `MTLIOAccelDevice` over RADV, loads `libgarnetxlate.dylib` to translate Metal AIR to SPIR-V, and provides `GarnetGLDrawable` for OpenGL-on-Metal outside `WindowServer`.
-- `Garnet.app` and `garnetctl` (`src/garnet-app/`): SwiftUI installer, CLI, preflight checker, OpenCore configurator/validator, denylist manager, and diagnostics exporter.
+- `Garnet.kext` (`src/garnet/`): Initializes PCIe BARs and IP discovery, loads GPU firmware, manages VMIDs, sparse page tables, VCN 5.0 queues, `RLC_REFCLK` timestamps, and SMU DPM / `GFXOFF` / S3 / runtime PM, handles DP DDC/AUX and HPD recovery, drives DCN 4.01 modesetting, HDR10, dual display, and 128x128 hardware cursors via `AMDGarnetPrimaryFramebuffer`, and exposes the `'GRNT'` ABI `1.15` user client (`IOAccelGarnetNativeClient`).
+- `GarnetAccel.kext` (`src/garnet-accel/`): Integrates with `IOAcceleratorFamily2` in the Auxiliary Kernel Collection using versioned 14-class layout fingerprints (`tools/ioaccel-layout/`).
+- Mesa RADV Darwin builds `libvulkan_radeon.dylib` with ACO over `'GRNT'` and supports `VK_EXT_metal_surface`, calibrated timestamps, and Vulkan Video decode/encode (`tools/rdna4/radv-app.sh`).
+- `GarnetMetal.bundle` (`src/garnet-metal/`) subclasses `MTLIOAccelDevice` over RADV, dynamically loads `libgarnetxlate.dylib` to translate Metal AIR to SPIR-V, integrates MetalFX/FSR 3.1.4 (`src/garnet-fx/`), and provides `GarnetGLDrawable` for OpenGL-on-Metal outside `WindowServer`.
+- VideoToolbox and MediaExtension (`src/garnet-vt/`, `src/garnet-media-ext/`, `src/garnet-va-gva/`): `libgarnetvt.dylib` provides in-process VideoToolbox VCN 5.0 decode/encode (`garnetctl vt-run`), `GarnetVideoDecoder.appex` embeds into `Garnet.app` for system-wide AV1/VP9 MediaExtension decode, and optional `GarnetVADriver.bundle` (`garnet-gva=1`) bridges legacy AppleGVA H.264/HEVC clients.
+- `Garnet.app` and `garnetctl` (`src/garnet-app/`): SwiftUI installer, CLI, preflight checker, OpenCore configurator/validator, denylist manager, `verify` health runner, and diagnostics exporter.
 
 ## Installation (RDNA 4)
 
 > [!IMPORTANT]
 > The installer requires bare-metal x86_64 macOS 26.x. The GPU check passes automatically for RX 9060 XT (`1002:7590`). The 16 GB card has passed physical testing and the 8 GB card still needs it. RX 9070 XT, RX 9070 and RX 9070 GRE (`1002:7550`) require experimental opt-in pending [physical testing](docs/rdna4/full-bar-aperture.md). Preflight blocks virtual machines, Apple Silicon, mixed GPU configurations and unsupported GPUs, including `1002:7551` (AI PRO R9700). Mount the EFI partition yourself before configuring OpenCore.
+
+> [!WARNING]
+> Before applying any macOS Software Update (including minor or point updates), disable Garnet with `garnet=0` or uninstall it first. macOS updates rebuild the Kernel Collection and can invalidate `GarnetAccel.kext`'s 14-class layout fingerprint and `IOPCIFamily` UUID until a matching layout variant is verified.
 
 ### Step 1: BIOS and app launch
 
@@ -90,7 +94,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
 ### Step 3: Install and reboot
 
 1. In **Garnet.app -> Install / Uninstall**, wait for `READY` and click **Install / Upgrade Driver…**. On `1002:7550`, turn on **Enable experimental Navi 48 support** first. For CLI installs, run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install` and add `--experimental-navi48` on `1002:7550`. Enable the Vulkan ICD option or pass `--with-vulkan` to install RADV Vulkan. Upgrading from `v0.1.0` migrates `app-denylist.txt` to `/Library/Application Support/Garnet/native` and removes legacy runtime directories.
-2. Reboot.
+2. Reboot. Run `/Applications/Garnet.app/Contents/Resources/garnetctl verify` to check driver health, display attachment, and Metal selfcheck. If `GarnetVideoDecoder.appex` is embedded in `Garnet.app`, launch `/Applications/Garnet.app` once and enable it in **System Settings -> General -> Login Items & Extensions -> Media Extensions** for system-wide AV1/VP9 hardware decode.
 
 ### App denylist, uninstall, and recovery
 
@@ -102,19 +106,21 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
   - `[2] Safe Boot & Uninstall Garnet` sets the same safe-boot flags, clears the watchdog, and restores the validated `config.plist.garnet-pre-garnet` baseline on the exact booted ESP after saving `config.plist.garnet-before-recover`; the restored file is verified byte-for-byte. On the next macOS boot, `com.garnet.recovery` clears the flags, runs self-contained `garnetctl uninstall`, writes `/Library/Logs/Garnet/recovery-complete.txt`, and stays on the safe desktop without auto-rebooting. If no valid baseline exists, the ESP is untouched and the daemon reports `esp_modified=no`.
 - **Restore OpenCore**: After uninstalling (normal or recovery), mount your EFI partition and click **Garnet.app -> OpenCore Assistant -> Restore OpenCore…** or run `/Applications/Garnet.app/Contents/Resources/garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist` (pass `--strip-only` if no `config.plist.garnet-pre-garnet` baseline exists). This restores your pre-Garnet `config.plist`, removes verified Garnet EFI files, and never deletes `Lilu.kext` or `AMFIAnchor.kext`.
 - Manual uninstall: click **Garnet.app -> Install / Uninstall -> Uninstall Garnet…** (or run `sudo garnetctl uninstall`), then run `restore-oc` on your mounted EFI and reboot.
-- Emergency OpenCore boot-arg overrides (normal boot requires no `garnet-*` boot arguments): `garnet=0` disables `Garnet.kext`, `garnet-aux=0` disables `GarnetAccel.kext`, `garnet-rebar-compat=0` disables the Full-BAR hook, `garnet-watchdog=0` bypasses boot-failure auto-park, `garnet-apps-allowlist=1` switches desktop app Metal admission to a strict allow-list, and `garnet-apps=0` restricts Metal acceleration to `WindowServer` only.
+- Emergency OpenCore boot-arg overrides (normal boot requires no `garnet-*` boot arguments): `garnet=0` disables `Garnet.kext`, `garnet-aux=0` disables `GarnetAccel.kext`, `garnet-rebar-compat=0` disables the Full-BAR hook, `garnet-watchdog=0` bypasses boot-failure auto-park, `garnet-apps-allowlist=1` switches desktop app Metal admission to a strict allow-list, `garnet-apps=0` restricts Metal acceleration to `WindowServer` only, `garnet-vcn=0` disables VCN hardware video, `garnet-vt=0` disables kernel VideoToolbox routing, and opt-in flags `garnet-gva=1`, `garnet-s3=1`, and `garnet-dual-display=1` enable AppleGVA, ACPI S3, and experimental DP + HDMI dual display.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `src/garnet` | Primary kext (`Garnet.kext`), DCN 4.01 modeset/cursor code, VM/sleep helpers, shaders, and host tests |
+| `src/garnet` | Primary kext (`Garnet.kext`), DCN 4.01 modeset/HDR10/cursor code, VCN 5.0, VM/sleep helpers, shaders, and host tests |
 | `src/garnet-accel` | Auxiliary Kernel Collection kext (`GarnetAccel.kext`) and layout gate tests |
 | `src/garnet-pci-compat` | Early OpenCore Full-BAR kext (`GarnetPCIBarCompat.kext`) and `IOPCIFamily` tests |
 | `src/garnet-recover-efi` | Freestanding x86_64 UEFI OpenCore Picker recovery tool (`GarnetRecover.efi`) and pure-C host tests |
-| `src/garnet-metal` | `GarnetMetal.bundle`, pure-C modules, `spvcache` metadata, and tests |
+| `src/garnet-metal` | `GarnetMetal.bundle`, Metal 3/4 and RT runtime, pure-C modules, `spvcache` metadata, and tests |
 | `src/garnet-vt` | Userspace VideoToolbox bridge (`libgarnetvt.dylib`) over Vulkan Video and VCN 5.0.0 |
-| `src/garnet-fx` | Native MetalFX provider ABI, FidelityFX FSR 3.1 host bridge, and WMMA tests |
+| `src/garnet-media-ext` | System-wide AV1/VP9 MediaExtension decoder (`GarnetVideoDecoder.appex`) over `garnet-vt` |
+| `src/garnet-va-gva` | Optional opt-in AppleGVA H.264/HEVC bridge (`GarnetVADriver.bundle`, `garnet-gva=1`) |
+| `src/garnet-fx` | Native MetalFX provider ABI, FidelityFX FSR 3.1.4 host bridge, and WMMA tests |
 | `src/garnet-app` | Swift `Garnet.app`, `garnetctl` CLI, KC/OpenCore validator and configurator, and `GarnetCoreTests` |
 | `src/dcn41` | DCN 4.01 register headers and generated write allowlist |
 | `deps/deps.lock` | Pinned source revisions for Mesa RADV Darwin and metal2vulkan |
@@ -134,8 +140,8 @@ External binary dependencies and upstream source trees must be supplied locally 
 | --- | --- | --- |
 | `MacKernelSDK` | Acidanthera `MacKernelSDK` `05094e5e88cec7caedbfb35e8449ed0db94bf95b` | Kernel SDK passed as `MKSDK` when building `Garnet.kext` and `GarnetAccel.kext` |
 | `linux-firmware` | Upstream kernel firmware repository | Source for Navi 44 / Navi 48 microcode copied into `src/garnet/firmware/` |
-| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5`, locked commit | `build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
-| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4-rt-metal4`, locked commit | `build-xlate.sh` (requires Rust >= 1.87) |
+| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5`, locked commit in `deps/deps.lock` | `build-radv.sh` (requires `glslangValidator` >= 12.2, `meson`, `ninja`) |
+| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-v02`, locked commit in `deps/deps.lock` | `build-xlate.sh` (requires Rust >= 1.87) |
 | Target macOS KC dump | `BootKernelExtensions.kc` / `SystemKernelExtensions.kc` (macOS 26.x) | Input for `tools/ioaccel-layout/` to generate `GarnetAccel` layout headers (`GARNET_KC_WORK` / `GARNET_LAYOUT_OUT`) |
 
 Run [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) to fetch both revisions from [`deps/deps.lock`](deps/deps.lock), then set `GARNET_MESA_SRC` and `GARNET_M2V_SRC` to the checkout paths. See [BUILDING.md](BUILDING.md).
@@ -164,7 +170,7 @@ For a unified release, fetch firmware with `CHIPS="navi48 navi44"`, then run `RD
 
 ## Credits and licenses
 
-Garnet code is licensed under the [MIT License](LICENSE). The dynamically loaded translator is built from the external LGPL-3.0-or-later fork; there is no LGPL source in this tree. Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. Release payloads (`RDNA4_RELEASE=1`) and DMG installers bundle the selected AMD firmware under `LICENSE.amdgpu`. The source tree contains no AMD binary firmware.
+Garnet code is licensed under the [MIT License](LICENSE). `GarnetMetal.bundle` dynamically loads `libgarnetxlate.dylib`, built from the external LGPL-3.0-or-later [metal2vulkan fork](https://github.com/InSnh-Gd/metal2vulkan) (`garnet-v02`, pinned in [deps/deps.lock](deps/deps.lock)); there is no LGPL source in this tree. Verbatim copies of [third-party/LICENSE-LGPL-3.0](third-party/LICENSE-LGPL-3.0) and [third-party/LICENSE-GPL-3.0](third-party/LICENSE-GPL-3.0) plus the LGPL-3.0 Section 4 corresponding-source notice in [third-party/THIRD-PARTY-LICENSES.txt](third-party/THIRD-PARTY-LICENSES.txt) ship with every release DMG. Kernel-side `src/dcn41/` headers derive from AMD's MIT-licensed `amdgpu` register headers. Release payloads (`RDNA4_RELEASE=1`) and DMG installers bundle the selected AMD firmware under `LICENSE.amdgpu`. The source tree contains no AMD binary firmware.
 
 Garnet builds on these projects:
 

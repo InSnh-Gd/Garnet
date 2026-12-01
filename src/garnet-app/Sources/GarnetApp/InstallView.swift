@@ -94,6 +94,18 @@ struct InstallView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).bold()
+                            .foregroundColor(.orange)
+                        Text(PreflightChecker.macOSUpdateWarning)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1))
+                    .cornerRadius(6)
+
                     Toggle("Also install optional Vulkan ICD (\(GarnetPaths.vulkanICDPath) & radv-app)", isOn: $model.installVulkanICD)
                     Text("Default OFF: Metal and OpenGL apps use GarnetMetal directly without exposing an unrequested Vulkan ICD.")
                         .font(.caption2)

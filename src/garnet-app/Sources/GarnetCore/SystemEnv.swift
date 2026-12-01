@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 
 public struct CommandResult: Sendable {
     public let exitCode: Int32
@@ -22,6 +23,10 @@ public extension CommandRunning {
     }
 }
 
+private final class PipeDataBox: @unchecked Sendable {
+    var data = Data()
+}
+
 public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
     public init() {}
 
@@ -43,14 +48,21 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
         } catch {
             return CommandResult(exitCode: 127, stdout: "", stderr: error.localizedDescription)
         }
-        // Drain stdout/stderr before waitUntilExit to avoid pipe buffer deadlocks.
+        // Drain stderr concurrently while reading stdout so >64 KiB stderr never deadlocks waitUntilExit.
+        let errBox = PipeDataBox()
+        let errDone = DispatchGroup()
+        errDone.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errDone.leave()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
         proc.waitUntilExit()
         return CommandResult(
             exitCode: proc.terminationStatus,
             stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errData, as: UTF8.self)
+            stderr: String(decoding: errBox.data, as: UTF8.self)
         )
     }
 }

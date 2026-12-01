@@ -190,17 +190,34 @@ THE SOFTWARE.
 
 ==========================================================================
 Mesa RADV Darwin (MIT)  https://github.com/InSnh-Gd/mesa
-Branch: garnet-radv-darwin. Based on https://gitlab.freedesktop.org/mesa/mesa.
+Branch: garnet-radv-darwin-vcn5. Based on https://gitlab.freedesktop.org/mesa/mesa.
 The build revision is listed in deps/deps.lock. Garnet includes MIT-licensed
 host tests in tests/radv/ and builds RADV from the external checkout.
 ==========================================================================
 
 ==========================================================================
 metal2vulkan (LGPL-3.0-or-later)  https://github.com/InSnh-Gd/metal2vulkan
-Branch: garnet-rdna4. Based on https://github.com/steelbrain/metal2vulkan.
-The fork contains the translator and garnetxlate crate under its own licence.
-The source revision for libgarnetxlate.dylib is listed in deps/deps.lock.
-Garnet loads the dylib dynamically and does not vendor LGPL source.
+Branch: garnet-v02 (pinned revision in deps/deps.lock).
+Based on https://github.com/steelbrain/metal2vulkan.
+
+LGPL-3.0 Section 4 Compliance and Corresponding-Source Notice:
+- GarnetMetal.bundle (MIT License, see top-level LICENSE) dynamically loads
+  the shared library libgarnetxlate.dylib (built from the garnetxlate crate
+  in the metal2vulkan fork above) at runtime; no LGPL source code is
+  vendored in this repository.
+- Verbatim copies of the GNU Lesser General Public License v3.0
+  (third-party/LICENSE-LGPL-3.0, distributed as LICENSE-LGPL-3.0 in release
+  DMGs) and the GNU General Public License v3.0 (third-party/LICENSE-GPL-3.0,
+  distributed as LICENSE-GPL-3.0 in release DMGs) accompany this distribution.
+- Corresponding Source for the distributed libgarnetxlate.dylib binary is
+  available at https://github.com/InSnh-Gd/metal2vulkan (branch garnet-v02;
+  exact source revision recorded in deps/deps.lock and the release
+  MANIFEST.txt), with build scripts in BUILDING.md and
+  tools/rdna4/build-xlate.sh.
+- Under LGPL-3.0 Section 4(d)(1), you may modify and rebuild
+  libgarnetxlate.dylib and replace
+  GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib with an
+  interface-compatible version.
 ==========================================================================
 
 ==========================================================================

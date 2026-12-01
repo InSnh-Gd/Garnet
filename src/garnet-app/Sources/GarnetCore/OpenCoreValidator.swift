@@ -121,11 +121,21 @@ public enum OpenCoreValidator {
         public var idleGpuSleep: Bool
         public var displayPowerFirmware: Bool
         public var highRefreshMemorySaving: Bool
+        public var acpiS3Sleep: Bool
+        public var runtimePM: Bool
 
-        public init(idleGpuSleep: Bool = false, displayPowerFirmware: Bool = false, highRefreshMemorySaving: Bool = false) {
+        public init(
+            idleGpuSleep: Bool = false,
+            displayPowerFirmware: Bool = false,
+            highRefreshMemorySaving: Bool = false,
+            acpiS3Sleep: Bool = false,
+            runtimePM: Bool = false
+        ) {
             self.idleGpuSleep = idleGpuSleep
             self.displayPowerFirmware = displayPowerFirmware
             self.highRefreshMemorySaving = highRefreshMemorySaving
+            self.acpiS3Sleep = acpiS3Sleep
+            self.runtimePM = runtimePM
         }
 
         /// Read current state from an existing boot-args string.
@@ -134,7 +144,9 @@ public enum OpenCoreValidator {
             return PowerFeatureOptions(
                 idleGpuSleep: tokens.contains("garnet-gfxoff=1"),
                 displayPowerFirmware: tokens.contains("garnet-dmcub-fw=1"),
-                highRefreshMemorySaving: tokens.contains("garnet-subvp=1")
+                highRefreshMemorySaving: tokens.contains("garnet-subvp=1") && !tokens.contains("garnet-mall=0"),
+                acpiS3Sleep: tokens.contains("garnet-s3=1"),
+                runtimePM: tokens.contains("garnet-runpm=1")
             )
         }
 
@@ -162,6 +174,8 @@ public enum OpenCoreValidator {
                 tokens.append("garnet-subvp=1")
                 tokens.append("garnet-subvp-stage=4")
             }
+            if r.acpiS3Sleep { tokens.append("garnet-s3=1") }
+            if r.runtimePM { tokens.append("garnet-runpm=1") }
             return tokens
         }
     }
@@ -182,6 +196,7 @@ public enum OpenCoreValidator {
     /// Boot-arg prefixes managed by power feature toggles.
     static let powerManagedPrefixes = [
         "garnet-gfxoff=", "garnet-dmcub-fw=", "garnet-subvp=", "garnet-subvp-stage=",
+        "garnet-s3=", "garnet-runpm=",
     ]
 
     // MARK: - Experimental Dual Display (DP + HDMI)
@@ -551,6 +566,46 @@ public enum OpenCoreValidator {
                 severity: .info,
                 keyPath: "NVRAM.boot-args[garnet-pat-wc]",
                 message: "garnet-pat-wc=1 enables opt-in all-core IA32_PAT PA6=WC write-combining (remove or set garnet-pat-wc=0 to revert)."
+            ))
+        }
+        if argSet.contains("garnet-vt=0") {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.boot-args[garnet-vt]",
+                message: "garnet-vt=0 disables kernel VideoToolbox VCN routing (default ON)."
+            ))
+        }
+        if argSet.contains("garnet-gva=1") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-gva]",
+                message: "garnet-gva=1 enables optional AppleGVA IORegistry advertisement for GarnetVADriver.bundle (remove or set garnet-gva=0 to revert)."
+            ))
+        }
+        if argSet.contains("garnet-cold-post=1") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-cold-post]",
+                message: "garnet-cold-post=1 enables cold VBIOS POST when firmware did not initialize the GPU."
+            ))
+        }
+        for (key, desc) in [
+            ("garnet-pcie-atomic", "PCIe AtomicOps requester enablement"),
+            ("garnet-fams2", "DMUB FAMS2 display memory-clock switching"),
+            ("garnet-mall", "SubVP MALL display caching"),
+            ("garnet-dpms", "hardware DisplayPort DPMS sleep/wake"),
+            ("garnet-irq-wait", "MSI interrupt fence waits"),
+            ("garnet-vbl-irq", "hardware VBLANK interrupt delivery"),
+            ("garnet-gfx-cg", "GFX12 hardware clock gating"),
+            ("garnet-det0", "DCN 4.01 DET0 buffer expansion"),
+            ("garnet-synth-modes", "synthetic scaled display modes"),
+            ("garnet-dcc", "GFX12 PTE.DCC VRAM compression"),
+            ("garnet-async-compute", "dedicated MEC async compute ring")
+        ] where argSet.contains("\(key)=0") {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.boot-args[\(key)]",
+                message: "\(key)=0 disables \(desc)."
             ))
         }
         if argSet.contains(dualDisplayEnabledToken) {
@@ -1353,10 +1408,13 @@ public enum OpenCoreValidator {
                 "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
                 "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
                 "garnet-apps=", "garnet-apps-all=", "garnet-apps-allowlist=", "garnet-full-bar=", "garnet-aux=",
-                "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-watchdog=",
-                "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=", "garnet-synth-modes=",
-                "garnet-s3=", "garnet-runpm=", "garnet-pat-wc=",
-                "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
+                "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-vt=", "garnet-gva=", "garnet-gl=",
+                "garnet-watchdog=", "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=",
+                "garnet-idle-clamp=", "garnet-uclk-pin=", "garnet-synth-modes=", "garnet-cold-post=",
+                "garnet-pcie-atomic=", "garnet-fams2=", "garnet-mall=", "garnet-dpms=", "garnet-irq-wait=",
+                "garnet-vbl-irq=", "garnet-gfx-cg=", "garnet-det0=", "garnet-dcc=", "garnet-async-compute=",
+                "garnet-hwcursor=", "garnet-hugepage=", "garnet-pdb0=", "garnet-syssleep=", "garnet-row120=",
+                "garnet-pat-wc=", "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
                 dualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
             ] + powerManagedPrefixes + legacyManualDualDisplayPrefixes
@@ -1550,6 +1608,13 @@ public enum OpenCoreValidator {
           - `garnet-gfxoff=0`       Disables SMU GFXOFF power-gating and keeps the graphics core awake.
           - `garnet-vcn=0`         Skips VCN initialization while keeping the graphics driver enabled.
           - `garnet-vcn-dpg=0`     Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
+          - `garnet-vt=0`          Disables kernel VideoToolbox VCN routing (default ON).
+          - `garnet-gva=1` / `=0`  Opt-in AppleGVA IORegistry advertisement for GarnetVADriver.bundle (default OFF; `=0` disables).
+          - `garnet-cold-post=1`   Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
+          - `garnet-pcie-atomic=0` Disables PCIe AtomicOps requester enablement on root ports and GPU endpoint.
+          - `garnet-synth-modes=0` Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).
+          - `garnet-dcc=0`         Disables GFX12 PTE.DCC VRAM delta color compression.
+          - `garnet-async-compute=0` Disables dedicated MEC async compute ring (`ctx.kcq`).
           - `garnet-dmcub-fw=0`     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
           - `garnet-fams2=0`        Keeps firmware-assisted display memory-clock switching off.
           - `garnet-mall=0`         Keeps SubVP and static-screen display caching off.

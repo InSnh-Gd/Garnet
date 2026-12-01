@@ -328,6 +328,34 @@ struct OpenCoreAssistantView: View {
                         }
                     }
 
+                    Toggle(isOn: Binding(
+                        get: { model.powerOptions.acpiS3Sleep },
+                        set: { newValue in
+                            model.powerOptions.acpiS3Sleep = newValue
+                            model.markPowerOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ACPI S3 Deep Sleep (garnet-s3=1)")
+                            Text("Opt-in ACPI S3 sleep/wake. Default OFF vetoes S3 and idle sleep to prevent black screens; enable only if testing S3 on your board.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.powerOptions.runtimePM },
+                        set: { newValue in
+                            model.powerOptions.runtimePM = newValue
+                            model.markPowerOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Runtime PM (BAMACO/BACO, garnet-runpm=1)")
+                            Text("Opt-in PCIe D3hot power-down for idle headless or secondary GPUs (requires zero active displays, zero BAR0 mmaps, and Func 1 audio in D3).")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
                     HStack(spacing: 10) {
                         Button {
                             applyConfigurationToActiveOrPick()

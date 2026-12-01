@@ -187,6 +187,7 @@ struct GarnetCLI {
             }
             print("BAR Recommendation: \(report.barRecommendation.rawValue) — \(report.barReason)")
             print("BIOS Reminder: \(report.biosReminder)")
+            print("macOS Update Warning: \(report.macOSUpdateWarning)")
         }
 
         switch report.overallStatus {
@@ -478,6 +479,7 @@ struct GarnetCLI {
             if let vram = rep.vramStatSummary {
                 print("VRAM Summary: \(vram)")
             }
+            print("macOS Update Warning: \(PreflightChecker.macOSUpdateWarning)")
         }
         return 0
     }

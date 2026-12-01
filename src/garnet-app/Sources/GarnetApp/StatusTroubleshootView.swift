@@ -173,6 +173,18 @@ struct StatusTroubleshootView: View {
                             .foregroundColor(st.smuMetricsPlausible == false ? .red : .orange)
                             .padding(.top, 4)
                         }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).bold()
+                                .foregroundColor(.orange)
+                            Text(PreflightChecker.macOSUpdateWarning)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.1))
+                        .cornerRadius(6)
+                        .padding(.top, 4)
                     } else {
                         Text("Collecting runtime status...").font(.caption).foregroundColor(.secondary)
                     }

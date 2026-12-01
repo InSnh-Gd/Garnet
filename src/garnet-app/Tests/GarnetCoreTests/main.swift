@@ -1035,6 +1035,10 @@ struct GarnetCoreTestsRunner {
         // Copy synthetic kcs under tempRoot/kcs already in fix.dir! Notice fix.dir IS tempRoot/kcs!
         let readyRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
         check("Preflight ready Navi 44", readyRep.overallStatus == .ready && readyRep.canInstall && readyRep.barRecommendation == .fullBar)
+        check("Preflight includes explicit macOS Software Update warning",
+              readyRep.macOSUpdateWarning.contains("Software Update")
+              && readyRep.macOSUpdateWarning.contains("garnet=0")
+              && readyRep.macOSUpdateWarning.contains("IOPCIFamily"))
 
         // Preflight SIP required
         mock.csrutilStatus = "System Integrity Protection status: enabled."
@@ -1634,8 +1638,12 @@ struct GarnetCoreTestsRunner {
         check("OC configure sets RealPath=true on GarnetRecover.efi so [2] can open the booted ESP",
               (recoverEntry?["RealPath"] as? Bool) == true && (recoverEntry?["FullNvramAccess"] as? Bool) == true)
         let extraGarnetTokens = [
-            "garnet-vcn=0", "garnet-vcn-dpg=0", "garnet-watchdog=0",
-            "garnet-webkitgpu=0", "garnet-hpd-recover=0", "garnet-idle-dpm=0", "garnet-uclk-pin=1"
+            "garnet-vcn=0", "garnet-vcn-dpg=0", "garnet-vt=0", "garnet-gva=1",
+            "garnet-cold-post=1", "garnet-pcie-atomic=0", "garnet-fams2=0", "garnet-mall=0",
+            "garnet-dpms=0", "garnet-irq-wait=0", "garnet-vbl-irq=0", "garnet-gfx-cg=0",
+            "garnet-det0=0", "garnet-synth-modes=0", "garnet-dcc=0", "garnet-async-compute=0",
+            "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
+            "garnet-idle-dpm=0", "garnet-uclk-pin=1"
         ]
         var seededRoot = reconfRoot
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -1648,6 +1656,24 @@ struct GarnetCoreTestsRunner {
             seededRoot["NVRAM"] = nv
             try writePlist(seededRoot, to: cfgURL)
         }
+        let syncedRep = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full)
+        check("OC validate reports synced runtime boot-arg warnings and info findings",
+              syncedRep.valid
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-vt]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-synth-modes]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dpms]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pcie-atomic]" })
+              && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
+              && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-cold-post]" }))
+        let killText = OpenCoreValidator.emergencyKillSwitchesText()
+        let requiredKillTokens = [
+            "garnet-vt=0", "garnet-gva=1", "garnet-cold-post=1", "garnet-pcie-atomic=0",
+            "garnet-fams2=0", "garnet-mall=0", "garnet-dpms=0", "garnet-irq-wait=0",
+            "garnet-vbl-irq=0", "garnet-gfx-cg=0", "garnet-det0=0", "garnet-synth-modes=0",
+            "garnet-s3=1"
+        ]
+        check("OC emergencyKillSwitchesText lists all current runtime kill-switches",
+              requiredKillTokens.allSatisfy { killText.contains($0) })
         let stripRes = try OpenCoreValidator.restore(targetURL: efi16, backupURL: nil, stripOnly: true)
         let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let strippedAdd = ((strippedRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -1946,14 +1972,34 @@ struct GarnetCoreTestsRunner {
         try Data("dummy-vt-dylib".utf8).write(to: vtBridgeSysURL)
         check("Status detects installed VideoToolbox bridge regular file", DiagnosticsManager.collectStatus(env: env).videoToolboxBridgeInstalled)
 
-        // VerifyManager checks: native ARMED pass, headless pass/fail, FAILED/SKIPPED remedies, --vm-load-only
+        // VerifyManager checks: native ARMED pass (integer 1 and boolean Yes/true), headless pass/fail, FAILED/SKIPPED remedies, --vm-load-only
         let verOk = VerifyManager.run(vmLoadOnly: false, env: env)
         check("VerifyManager passes on healthy ARMED direct-PCI desktop", verOk.passed && verOk.bootState == "ARMED" && verOk.remedies.isEmpty)
 
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = Yes\n"
+        let verBoolYes = VerifyManager.run(vmLoadOnly: false, env: env)
+        let dispCheckYes = verBoolYes.checks.first(where: { $0.name == "Accelerator DisplayActive" })
+        check("VerifyManager passes when Garnet,DisplayActive is OSBoolean Yes",
+              verBoolYes.passed && dispCheckYes?.passed == true && dispCheckYes?.detail == "Garnet,DisplayActive=Yes")
+
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = true\n"
+        let verBoolTrue = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager passes when Garnet,DisplayActive is boolean true", verBoolTrue.passed)
+
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = No\n"
+        let verBoolNoArmed = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager fails ARMED when Garnet,DisplayActive is No",
+              !verBoolNoArmed.passed
+              && verBoolNoArmed.checks.first(where: { $0.name == "Accelerator DisplayActive" })?.passed == false)
+
         mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"READY_HEADLESS\"\n\"Garnet,BootReason\" = \"disp-off\""
-        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 0\n"
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = No\n"
         mock.agdcIoreg = ""
         mock.bootArgsSysctl = "amfi=0x80 garnet-metal-disp=0\n"
+        let verHeadlessBoolNo = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager passes READY_HEADLESS with OSBoolean No DisplayActive", verHeadlessBoolNo.passed)
+
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 0\n"
         let verHeadlessOk = VerifyManager.run(vmLoadOnly: false, env: env)
         check("VerifyManager passes READY_HEADLESS when garnet-metal-disp=0 is set", verHeadlessOk.passed)
         mock.bootArgsSysctl = "amfi=0x80\n"
@@ -2391,6 +2437,14 @@ struct GarnetCoreTestsRunner {
         let gfxOnly = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true)
         check("PowerFeatureOptions gfxoff-only token", gfxOnly.bootArgTokens == ["garnet-gfxoff=1"])
 
+        // 7b. S3 / RunPM power options round-trip and garnet-mall=0 override on SubVP
+        let s3RunPmOpts = OpenCoreValidator.PowerFeatureOptions(acpiS3Sleep: true, runtimePM: true)
+        check("PowerFeatureOptions emits garnet-s3=1 and garnet-runpm=1",
+              s3RunPmOpts.bootArgTokens == ["garnet-s3=1", "garnet-runpm=1"])
+        let parsedS3RunPm = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet-s3=1 garnet-runpm=1 garnet-subvp=1 garnet-mall=0")
+        check("PowerFeatureOptions.from parses S3/RunPM and honors garnet-mall=0 kill-switch",
+              parsedS3RunPm.acpiS3Sleep && parsedS3RunPm.runtimePM && !parsedS3RunPm.highRefreshMemorySaving)
+
         // 8. Validate with power tokens should PASS (not flagged as errors)
         let withPowerPlist = makeOCPlist(
             bootArgs: "-v garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1 garnet-gfxoff=1 garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4"
@@ -2479,18 +2533,20 @@ struct GarnetCoreTestsRunner {
         check("OC readPowerOptions returns all false after default-OFF configure",
               readOff == OpenCoreValidator.PowerFeatureOptions())
 
-        // 11b. Enabling gfxoff + subvp auto-enables dmcub-fw and writes all tokens while preserving keepsyms=1
-        let enableOpts = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: false, highRefreshMemorySaving: true)
+        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw and writes all tokens while preserving keepsyms=1
+        let enableOpts = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: false, highRefreshMemorySaving: true, acpiS3Sleep: true, runtimePM: true)
         let resOn = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: enableOpts)
         let argsOn = try readBootArgs(rtConfigURL)
         check("OC configure with power options writes tokens and preserves unrelated args",
               resOn.report.valid
               && argsOn.contains("keepsyms=1") && argsOn.contains("alcid=11")
               && argsOn.contains("garnet-gfxoff=1") && argsOn.contains("garnet-dmcub-fw=1")
-              && argsOn.contains("garnet-subvp=1") && argsOn.contains("garnet-subvp-stage=4"))
+              && argsOn.contains("garnet-subvp=1") && argsOn.contains("garnet-subvp-stage=4")
+              && argsOn.contains("garnet-s3=1") && argsOn.contains("garnet-runpm=1"))
         let readOn = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
         check("OC readPowerOptions reads enabled power options back accurately",
-              readOn.idleGpuSleep && readOn.displayPowerFirmware && readOn.highRefreshMemorySaving)
+              readOn.idleGpuSleep && readOn.displayPowerFirmware && readOn.highRefreshMemorySaving
+              && readOn.acpiS3Sleep && readOn.runtimePM)
 
         // 11c. Re-configuring with toggles OFF strips all power tokens while keeping keepsyms=1
         let resReset = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: OpenCoreValidator.PowerFeatureOptions())
@@ -2499,7 +2555,8 @@ struct GarnetCoreTestsRunner {
               resReset.report.valid
               && argsReset.contains("keepsyms=1") && argsReset.contains("alcid=11")
               && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1")
-              && !argsReset.contains("garnet-subvp=1") && !argsReset.contains("garnet-subvp-stage=4"))
+              && !argsReset.contains("garnet-subvp=1") && !argsReset.contains("garnet-subvp-stage=4")
+              && !argsReset.contains("garnet-s3=1") && !argsReset.contains("garnet-runpm=1"))
         let readReset = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
         check("OC readPowerOptions returns all false after stripping",
               readReset == OpenCoreValidator.PowerFeatureOptions())
@@ -2915,6 +2972,17 @@ struct GarnetCoreTestsRunner {
               && absentRep.dualDisplay.badge == "Off")
     }
 
+    static func runProcessCommandRunnerTests() {
+        // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
+        let res = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | LC_ALL=C tr '\\000' 'E' >&2; printf 'STDOUT_OK\\n'"]
+        )
+        check("ProcessCommandRunner drains >64 KiB stderr concurrently with stdout without deadlock",
+              res.exitCode == 0 && res.stdout == "STDOUT_OK\n" && res.stderr.utf8.count == 131_072,
+              detail: "exit=\(res.exitCode) stdoutBytes=\(res.stdout.utf8.count) stderrBytes=\(res.stderr.utf8.count)")
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -2923,6 +2991,7 @@ struct GarnetCoreTestsRunner {
             try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: tempRoot) }
 
+            runProcessCommandRunnerTests()
             runPCIBarCompatTests()
             try runMachOAndPreflightTests(tempRoot: tempRoot)
             try runOpenCoreValidatorTests(tempRoot: tempRoot)

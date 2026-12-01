@@ -18,36 +18,36 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 
 驱动包名、启动参数和命令行工具使用 `Garnet`（`garnet-*`）命名，跨芯片共享的代码使用 `RDNA4`。`GarnetAccel.kext` 通过布局指纹匹配 x86_64 macOS 26.x 内核集合，验证基线为 `25G332`。`Garnet-<version>-RDNA4-macOS26.dmg` 包含两套固件，`Garnet.kext` 启动时按芯片选择。
 
-## v0.1.2 变更与 v0.2.0 路线图
+## v0.2.0 发布内容
 
-### v0.1.2 变更亮点
+### v0.2.0 主要更新
 
-- **Mac Catalyst Metal 兼容**：在 `RDNA4ReflectionCompiler` 上补全 Metal.framework 转发的编译器选择器（`allowLibrariesFromOtherPlatforms`、`unloadShaderCaches`、缓存统计与键查询以及缺失的 `reflectionWithFunction:` 重载）并保留 `RDNA4_DNR` 诊断，同时公开 `MTLGPUFamilyMacCatalyst1` 与 `MTLGPUFamilyMacCatalyst2`（`4001`/`4002`），使 Mac Catalyst 应用在 `MTLAddDevice` 注册阶段不再因未识别选择器崩溃。
-- **macOS `26.x` 布局泛化与多变体打包**：`install-native.sh` 与 `verify.sh` 接受任意带非空构建号的 macOS `26.x` 版本；`GarnetAccel`、`GarnetCore` 与 `build_identity.py` 改用模型与指纹驱动的虚表槽位校验以替代写死的 `2720`；BootKC chained-fixup 基址改由最低非零段 `vmaddr` 推导；新增 fail-closed 的 `RDNA4_EXTRA_VARIANTS_DIR` 多变体合并（`merge-variants`），安装默认直接启用完整原生桌面。
-- **显示与功耗加固**：用公开 KPI `IOTimerEventSource` 替换私有 `thread_call` 定时器，扩展 NBIF S2A BAR2 门铃窗口以同时覆盖 `SDMA0` 与 `SDMA1`，在初始化中止或卸载时将 `GFXCLK` 钳制至低频作为热安全保护，加入带 100 ms 迟滞的 `GFXOFF` 与 `seq_cst` 休眠/扫描输出解除防护，新增 HDMI TMDS/FRL 与副屏多 OTG 硬件 DPMS、DCN 4.01 DisplayPort 热插拔恢复，以及默认关闭的 DAL DMUB 接管与 BAR0 CW4 环、纯 C 软浮点 DML2.1 求解器和 21 段 CRB/DET 规划基础。
-- **沙盒浏览器与桌面 Metal 修复**：`'GRNT'` ABI `1.14` 加入 WebKit 安全选择器别名（`30`/`31`/`39`）、单向沙盒锁存及两级进程内着色器缓存回退（`TemporaryItems` 与 `64 MiB` 进程内内存缓存）；修复 MSAA `raster_sample_count` 翻译、冷缓存下 `WindowServer` 回退崩溃、IORegistry `"model"` 属性格式（解除 Geekbench 7 启动阻塞）、`MTLHeap` 平铺对齐与非 heap `IOSurface` 并发队列共享；加入增量脏区间参数缓冲扫描，并将 `GarnetMetal` 拆分为 32 个并行编译单元。
-- **OpenCore 菜单恢复与 `AMFIAnchor` 签名**：新增独立 `GarnetRecover.efi`（`[1]` 仅改 NVRAM 的单次安全启动、`[2]` 安全启动并卸载，并在启动 ESP 上校验后恢复基线且先保存回滚快照）、连续两次启动失败自动停用加速与一键重置、可选 `GARNET_SIGN_CA_DIR` 代码签名 CA 与无代码 Schema-1 `GarnetAnchorInjector.kext`，并接入 `Garnet.app` 与 `garnetctl`。
-- **Metal 3.1 光追（默认关闭）与增量管线缓存**：应用 `garnet-pipecache` 上限升至 `256 MiB`（`WindowServer` 保持 `32 MiB`）并在慢编译后防抖原子刷盘；加入默认关闭的曲线几何（`GARNET_RT_CURVES=1`、`0088`）、图元与实例动态模糊（`GARNET_RT_MOTION=1`、`0089`）及 `0090` 求解器与运行时优化（RX 9060 XT 稳态实测：线性曲线加速 `4.92x` 达 `1,014.8 MRays/s`，三次曲线加速 `1.43x`，单槽 IFT 更新加速 `2.11x`；`supportsPrimitiveMotionBlur` 在完成发布认证前保持 `NO`）。`v0.1.1` 及更早版本记录见 [CHANGES.md](CHANGES.md)。
+- **直挂 PCI 的 `GarnetAccelerator`、零启动参数默认与 `garnetctl verify`**：将 `GarnetAccelerator` 直接挂载至 `IOPCIDevice`（`Garnet,AccelLink`、`GarnetMetalOps` ABI 4、`GarnetAGDC` 以及 `Garnet,BootState` / `BootReason` / `BootTimings` 遥测），布局匹配升级至 14 类指纹（`variants/index.json` `garnet-accel-variants-v2`），核心开关默认启用并保留 `=0` 关闭参数，桌面应用默认允许使用 Metal（可选 `garnet-apps-allowlist=1` 严格白名单），移除旧版引导激活脚本，新增 `mtlprobe-direct selfcheck` 与 `garnetctl verify [--vm-load-only]`。
+- **Metal 3/4、纯 Rust ABI v4 翻译器、WMMA 与光线追踪**：`GarnetMetal` 与 `WindowServer` 切至纯 Rust ABI v4 翻译库（`libgarnetxlate.dylib`），新增 Metal 4 核心接口（`MTL4CommandQueue`、`MTL4CommandBuffer`、`MTL4CommandAllocator`、统一参数表及编译归档管线），接入 GFX12 硬件 WMMA `matmul2d`（`FP16`、`BF16`、`INT8`、`UINT8`），新增多层光追加速结构（RT-MLAS）并默认开启图元动态模糊，在 GFX12 POPS 上启用光栅顺序组（`FragmentShaderPixelInterlock`），为剥离反射信息的 `.metallib` 补齐基于 ABI v4 元数据的合成反射回退。
+- **MetalFX 超分辨率与 FidelityFX FSR 3.1.4**：基于 AMD FidelityFX FSR 3.1.4 计算着色器实现 `MTLFXSpatialScaler`、`MTLFXTemporalScaler` 与 `MTL4FX` 缩放器，支持自动路由并保留原生空间缩放回退。
+- **VCN 5.0 硬件编解码与 VideoToolbox**：支持 Vulkan Video 解码（8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1、8/10 位 VP9）与编码（H.264、HEVC I/P 帧 `B=0`、AV1，含 EFC RGB 转换及 H.264/AV1 B 帧重排与 fail-closed 内核 IB 校验），在 VCN 活动期间配置 SMU Data Fabric C-state 与 `DCLK0` 下限，默认开启内核 VT 路由（`garnet-vt=0` 可关闭），随包提供 `libgarnetvt.dylib`（`garnetctl vt-run`）与内嵌于 `Garnet.app` 的 `GarnetVideoDecoder.appex` MediaExtension（AV1/VP9），并新增默认关闭的可选 `GarnetVADriver.bundle`（`garnet-gva=1`）供传统 AppleGVA H.264/HEVC 客户端使用。
+- **OpenGL 加速与校准 GPU 时间戳**：在 `GarnetAccelerator` 上发布 `IOGLBundleName = "AppleMetalOpenGLRenderer"` 并配合 `GarnetGLDrawable` 在 `WindowServer` 以外提供 OpenGL-on-Metal 硬件加速；新增内核 `RLC_REFCLK` 时间戳查询与 RADV `AMDGPU_INFO_TIMESTAMP` / `VK_EXT_calibrated_timestamps` 支持。
+- **显示、HDR10、双屏与电源管理**：新增 10 位 SDR（`ARGB2101010`）、10/12 位 DSC 1.2a RC 参数表、可选 DP 1.4 HDR10 信号（`garnet-hdradv=1`、`garnet-hdr10=1`）与 Compute-PQ 扫描输出并修复 DCN 4.01 VPG 寄存器时序；新增一键实验性 DP + HDMI 自动双屏（`garnet-dual-display=1`）；在默认 `garnet-s3=0` 下阻止 macOS 26 空闲休眠黑屏；新增可选 ACPI S3 深度睡眠（`garnet-s3=1`）、可选运行时电源管理 BAMACO/BACO（`garnet-runpm=1`）、可选 IA32_PAT `PA6=WC`（`garnet-pat-wc=1`）、直接 THM 温控/风扇遥测，并将单会话 BO/VA 映射上限提升至 16,384。
+- **安装器加固与 LGPL-3.0 合规**：修复 `GarnetCore` 子进程 `stdout`/`stderr` 并发读取死锁，修复 `garnetctl verify` 对布尔型 `Garnet,DisplayActive` 的解析，同步 OpenCore 启动参数校验与开关列表，在 `Garnet.app`、`garnetctl` 与镜像快速指引中加入 macOS 系统更新警告，打包 DMG 时自动内嵌 `GarnetVideoDecoder.appex`，并随仓库和发行 DMG 附带完整 `LICENSE-LGPL-3.0`、`LICENSE-GPL-3.0` 及 `libgarnetxlate.dylib` 的 LGPL-3.0 第 4 条对应源码声明。`v0.1.2` 及更早版本记录见 [CHANGES.md](CHANGES.md)。
 
-### v0.2.0 剩余计划
+### 已知限制与后续工作
 
-- **VCN 5.0.0 硬件视频**仍在开发中。Vulkan Video 计划支持 8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1 和 8/10 位 VP9 解码，以及 H.264、HEVC、AV1 编码和 EFC RGB 转换。HEVC 编码仅支持 I/P 帧（`B=0`）。VideoToolbox 编解码器注册和基于 `IOSurface` 的 GPU 播放仍待完成。Safari 可能优先使用内置的 H.264 和 HEVC 解码器，经 `MediaExtension` 支持 AV1 和 VP9 则取决于 macOS 上的注册与播放测试。
-- **MetalFX 超分辨率与插帧**：基于 AMD FidelityFX FSR 3.1 计算着色器实现 `MTLFXSpatialScaler` 与 `MTLFXTemporalScaler`（空间缩放保留原生回退路径）。
-- **光追与 Blender Cycles 渲染**：按实测收益决定是否启用的 `VK_KHR_ray_tracing_pipeline` + SBT 路由、曲线与动态模糊默认启用认证，以及未修改 Blender 4.2 LTS Cycles（`CYCLES_METALRT=1`）完整场景渲染。
-- **Metal 4 核心 API**：在 RADV 后端之上实现 `MTL4CommandQueue`、`MTL4CommandBuffer`、`MTL4CommandAllocator`、统一参数表与编译/归档管线。
-- **浏览器打包与其余硬件验证**：Safari/Chromium 可选 APFS 根快照部署、Chromium 在 `garnet=0` 下的内核恐慌排查，以及 RX 9060 XT 8 GB 和 RX 9070 系列的实机验证。
+- **其余 RDNA 4 型号**：RX 9060 XT 8 GB 以及 RX 9070 / Navi 48 显卡（`1002:7550`）仍待物理机实机验证。
+- **显示与音频特性**：DisplayPort/HDMI 音频、VRR/FreeSync、通用四路 SST / DP MST、HDMI 刷新率切换与 2:1 ODM 合并留待后续版本推进。
+- **Metal 与计算扩展**：可选 `MTLGPUFamilyApple6` 与独立 OpenCL ICD 留作后续独立事项。
 
 ## 架构概览
 
 ```text
-  Metal / OpenGL / Vulkan 应用
-        │                │
-        ▼                ▼
-  GarnetMetal.bundle   libvulkan_radeon.dylib（Mesa RADV Darwin + VK_EXT_metal_surface）
-  （org.garnet.metal，   ▲
-   libgarnetxlate.dylib）│
-        │                │ IOConnectCallMethod（'GRNT' ABI）
-        ▼                │
+  Metal / OpenGL / Vulkan / VideoToolbox 应用
+        │                     │
+        ▼                     ▼
+  GarnetMetal.bundle      libvulkan_radeon.dylib（Mesa RADV Darwin + VK_EXT_metal_surface）
+  （org.garnet.metal，      ▲
+   libgarnetxlate.dylib，   │
+   libgarnetvt.dylib）      │ IOConnectCallMethod（'GRNT' ABI 1.15）
+        │                  │
+        ▼                  │
   GarnetAccel.kext（org.garnet.accel，系统盘 /Library/Extensions AuxKC）
         │  直接挂载在 IOPCIDevice 上（通过 Garnet,AccelLink 关联 Garnet.kext）
         ▼
@@ -60,16 +60,20 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 - `GarnetPCIBarCompat.kext`（`src/garnet-pci-compat/`）：面向 Full-BAR（8GB 卡 8 GiB / 16GB 卡 16 GiB）模式的可选早期 OpenCore 驱动。在跨 `26.x` 对 `com.apple.iokit.IOPCIFamily` 完成 `exact-uuid`（`25G332`）或结构校验后开启大内存 BAR。
 - `GarnetRecover.efi`（`src/garnet-recover-efi/`）：独立 OpenCore 启动菜单恢复工具（`EFI/OC/Tools/GarnetRecover.efi`）。`[1]` 仅修改 NVRAM，不写任何 ESP 文件；`[2]` 只在自身启动的 ESP 上恢复已校验的 `config.plist.garnet-pre-garnet`，恢复前先把当前文件保存为 `config.plist.garnet-before-recover`，随后交给自包含的 `com.garnet.recovery` 卸载系统盘文件；若无有效基线则完全不改 ESP。
 - 可选 `AMFIAnchor` 信任锚路径（`GarnetAnchorInjector.kext`）：构建时提供 `GARNET_SIGN_CA_DIR` 会使用专用代码签名 CA 签发用户态 Mach-O 并生成无代码 Schema-1 注入 kext（`org.garnet.code-signing`），配合上游 BSD-3-Clause 的 `b00t0x/AMFIAnchor`（加载顺序 `Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext`）即可去掉 `amfi=0x80` 保持 AMFI 开启；`Garnet.kext` 与 `GarnetAccel.kext` 仍保持零 `Lilu.kext` 依赖。
-- `Garnet.kext`（`src/garnet/`）：负责 PCIe BAR 映射、片上 IP 发现、固件加载、VMID 与稀疏页表管理、SMU DPM / `GFXOFF`、S3 休眠唤醒、DP DDC/AUX 与 HPD 热插拔恢复、`AMDGarnetPrimaryFramebuffer` 模式设置与 128x128 硬件光标，以及 `'GRNT'` ABI `1.14` 用户客户端（`IOAccelGarnetNativeClient`）。
-- `GarnetAccel.kext`（`src/garnet-accel/`）：在 Auxiliary Kernel Collection 中对接 `IOAcceleratorFamily2`，通过版本化布局指纹匹配虚表偏移与实例大小（`tools/ioaccel-layout/`）。
-- Mesa RADV Darwin 构建使用 ACO 和 `'GRNT'` 传输的 `libvulkan_radeon.dylib`，支持 `VK_EXT_metal_surface`，可通过 `tools/rdna4/radv-app.sh` 启动应用。
-- `GarnetMetal.bundle`（`src/garnet-metal/`）基于 RADV 派生 `MTLIOAccelDevice`，动态加载 `libgarnetxlate.dylib` 将 Metal AIR 转为 SPIR-V，并在 `WindowServer` 以外为 OpenGL 进程提供 `GarnetGLDrawable` 表面桥接。
-- `Garnet.app` 与 `garnetctl`（`src/garnet-app/`）：SwiftUI 安装管理应用与命令行工具，包含预检、OpenCore 自动配置与校验、应用黑名单及脱敏诊断导出。
+- `Garnet.kext`（`src/garnet/`）：负责 PCIe BAR 映射、片上 IP 发现、固件加载、VMID 与稀疏页表管理、VCN 5.0 队列、`RLC_REFCLK` 时间戳与 SMU DPM / `GFXOFF` / S3 / 运行时电源管理、DP DDC/AUX 与 HPD 热插拔恢复、`AMDGarnetPrimaryFramebuffer` 模式设置、HDR10、双屏与 128x128 硬件光标，以及 `'GRNT'` ABI `1.15` 用户客户端（`IOAccelGarnetNativeClient`）。
+- `GarnetAccel.kext`（`src/garnet-accel/`）：在 Auxiliary Kernel Collection 中对接 `IOAcceleratorFamily2`，通过版本化 14 类布局指纹匹配虚表偏移与实例大小（`tools/ioaccel-layout/`）。
+- Mesa RADV Darwin 构建使用 ACO 和 `'GRNT'` 传输的 `libvulkan_radeon.dylib`，支持 `VK_EXT_metal_surface`、校准时间戳与 Vulkan Video 编解码，可通过 `tools/rdna4/radv-app.sh` 启动应用。
+- `GarnetMetal.bundle`（`src/garnet-metal/`）基于 RADV 派生 `MTLIOAccelDevice`，动态加载 `libgarnetxlate.dylib` 将 Metal AIR 转为 SPIR-V，集成 MetalFX / FSR 3.1.4（`src/garnet-fx/`），并在 `WindowServer` 以外为 OpenGL 进程提供 `GarnetGLDrawable` 表面桥接。
+- VideoToolbox 与媒体扩展（`src/garnet-vt/`、`src/garnet-media-ext/`、`src/garnet-va-gva/`）：`libgarnetvt.dylib` 提供进程内 VCN 5.0 VideoToolbox 编解码（`garnetctl vt-run`），`GarnetVideoDecoder.appex` 内嵌于 `Garnet.app` 提供系统级 AV1/VP9 MediaExtension 解码，可选 `GarnetVADriver.bundle`（`garnet-gva=1`）桥接传统 AppleGVA H.264/HEVC 客户端。
+- `Garnet.app` 与 `garnetctl`（`src/garnet-app/`）：SwiftUI 安装管理应用与命令行工具，包含预检、OpenCore 自动配置与校验、应用黑名单、`verify` 自检及脱敏诊断导出。
 
 ## 安装指南（RDNA 4）
 
 > [!IMPORTANT]
 > 安装器要求运行 macOS 26.x 的 x86_64 物理机。RX 9060 XT（`1002:7590`）自动通过显卡预检，16 GB 版已通过实机验证，8 GB 版待验证。RX 9070 XT、RX 9070 和 RX 9070 GRE（`1002:7550`）在[实机验证](docs/rdna4/full-bar-aperture.md)完成前需手动启用实验性支持。预检会拦截虚拟机、Apple Silicon、混用显卡及不受支持的显卡，包括 `1002:7551`（AI PRO R9700）。配置 OpenCore 前请手动挂载 EFI 分区。
+
+> [!WARNING]
+> 安装任何 macOS 系统更新（包括小版本更新）前，请先使用启动参数 `garnet=0` 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 `GarnetAccel.kext` 的 14 类布局指纹与 `IOPCIFamily` UUID 失效，需等待匹配变体验证后再启用。
 
 ### 第一步：BIOS 设置与启动应用
 
@@ -90,7 +94,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 ### 第三步：安装并重启
 
 1. 在 **Garnet.app -> Install / Uninstall** 确认状态为 `READY`，然后点击 **Install / Upgrade Driver…**。使用 `1002:7550` 时，先勾选 **Enable experimental Navi 48 support**。命令行安装可执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl install`，使用 `1002:7550` 时追加 `--experimental-navi48`。需要 Vulkan 时，勾选 Vulkan ICD 或加 `--with-vulkan`。从 `v0.1.0` 升级会把 `app-denylist.txt` 迁移到 `/Library/Application Support/Garnet/native`，并清理旧版运行时目录。
-2. 重启进入桌面。
+2. 重启进入桌面。运行 `/Applications/Garnet.app/Contents/Resources/garnetctl verify` 可一次验证驱动状态、显示挂载与 Metal 自检。若 `Garnet.app` 内嵌了 `GarnetVideoDecoder.appex`，启动一次 `/Applications/Garnet.app` 后可在 **系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展** 中启用系统级 AV1/VP9 硬件解码。
 
 ### 日常管理与应急恢复
 
@@ -102,19 +106,21 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
   - `[2] Safe Boot & Uninstall Garnet`：写入安全启动参数并清除看门狗，在自身启动的 ESP 上先把当前配置保存为 `config.plist.garnet-before-recover`，再恢复并逐字节校验 `config.plist.garnet-pre-garnet`。随后选入 macOS 后由 `com.garnet.recovery` 清除标记、执行 `garnetctl uninstall`、写入 `/Library/Logs/Garnet/recovery-complete.txt`，并停留在安全桌面（不自动重启）。无有效基线时 ESP 保持原样，日志标记 `esp_modified=no`。
 - **一键恢复 OpenCore 配置（`restore-oc`）**：正常卸载或自动恢复卸载后，手动挂载 EFI 分区，在 **Garnet.app -> OpenCore Assistant** 点击 **Restore OpenCore…**，或执行 `/Applications/Garnet.app/Contents/Resources/garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`（无基线备份时可加 `--strip-only`）。该操作会恢复 `config.plist.garnet-pre-garnet`、删除已校验的 Garnet EFI 文件，且绝不删除 `Lilu.kext` 或 `AMFIAnchor.kext`。
 - **手动完整卸载**：在 **Garnet.app -> Install / Uninstall** 点击 **Uninstall Garnet…**（或执行 `sudo garnetctl uninstall`），再挂载 EFI 执行 `restore-oc` 后重启。
-- **应急启动参数**（正常启动无需任何 `garnet-*` 参数，需要排障时可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-watchdog=0` 绕过启动失败自动停用，`garnet-apps-allowlist=1` 将桌面应用 Metal 准入切换为严格白名单，`garnet-apps=0` 仅允许 `WindowServer` 使用 Metal 加速。
+- **应急启动参数**（正常启动无需任何 `garnet-*` 参数，需要排障时可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-watchdog=0` 绕过启动失败自动停用，`garnet-apps-allowlist=1` 将桌面应用 Metal 准入切换为严格白名单，`garnet-apps=0` 仅允许 `WindowServer` 使用 Metal 加速，`garnet-vcn=0` 禁用 VCN 硬件视频，`garnet-vt=0` 关闭内核 VideoToolbox 路由；可选开关 `garnet-gva=1`、`garnet-s3=1` 和 `garnet-dual-display=1` 分别启用 AppleGVA、ACPI S3 睡眠和实验性 DP + HDMI 双屏。
 
 ## 目录结构
 
 | 路径 | 内容说明 |
 | --- | --- |
-| `src/garnet` | 主驱动 `Garnet.kext`、DCN 4.01 模式设置与光标代码、VM/休眠纯逻辑模块、着色器及宿主测试 |
+| `src/garnet` | 主驱动 `Garnet.kext`、DCN 4.01 模式设置/HDR10/光标代码、VCN 5.0、VM/休眠纯逻辑模块、着色器及宿主测试 |
 | `src/garnet-accel` | 辅助内核集合驱动 `GarnetAccel.kext` 与布局守卫测试 |
 | `src/garnet-pci-compat` | OpenCore 早期 Full-BAR 扩展 `GarnetPCIBarCompat.kext` 与 `IOPCIFamily` 校验测试 |
 | `src/garnet-recover-efi` | 独立 x86_64 UEFI OpenCore 引导恢复工具 `GarnetRecover.efi` 与纯 C 宿主测试 |
-| `src/garnet-metal` | `GarnetMetal.bundle`、纯 C 不变量模块、`spvcache` 元数据与兼容测试 |
+| `src/garnet-metal` | `GarnetMetal.bundle`、Metal 3/4 与光追运行时、纯 C 不变量模块、`spvcache` 元数据与兼容测试 |
 | `src/garnet-vt` | 基于 Vulkan Video 与 VCN 5.0.0 的用户态 VideoToolbox 桥接库（`libgarnetvt.dylib`） |
-| `src/garnet-fx` | 原生 MetalFX 提供方 ABI、FidelityFX FSR 3.1 宿主桥接与 WMMA 测试 |
+| `src/garnet-media-ext` | 基于 `garnet-vt` 的系统级 AV1/VP9 MediaExtension 解码扩展（`GarnetVideoDecoder.appex`） |
+| `src/garnet-va-gva` | 可选默认关闭的 AppleGVA H.264/HEVC 桥接包（`GarnetVADriver.bundle`，`garnet-gva=1`） |
+| `src/garnet-fx` | 原生 MetalFX 提供方 ABI、FidelityFX FSR 3.1.4 宿主桥接与 WMMA 测试 |
 | `src/garnet-app` | Swift `Garnet.app`、`garnetctl` CLI、KC/OpenCore 校验与配置器及 `GarnetCoreTests` |
 | `src/dcn41` | DCN 4.01 寄存器定义与生成的写入白名单 |
 | `deps/deps.lock` | Mesa RADV Darwin 与 metal2vulkan 的固定提交 |
@@ -134,8 +140,8 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
 | --- | --- | --- |
 | `MacKernelSDK` | Acidanthera `MacKernelSDK` `05094e5e88cec7caedbfb35e8449ed0db94bf95b` | 编译 `Garnet.kext` 与 `GarnetAccel.kext` 时通过 `MKSDK` 指定 |
 | `linux-firmware` | 上游 Linux 内核固件仓库 | 提供 Navi 44 / Navi 48 微码，复制至 `src/garnet/firmware/` |
-| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5` 分支上的固定提交 | `build-radv.sh`（需 `glslangValidator` >= 12.2、`meson`、`ninja`） |
-| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-rdna4-rt-metal4` 分支上的固定提交 | `build-xlate.sh`（需 Rust >= 1.87） |
+| [Mesa RADV Darwin](https://github.com/InSnh-Gd/mesa) | `garnet-radv-darwin-vcn5` 分支（`deps/deps.lock` 固定提交） | `build-radv.sh`（需 `glslangValidator` >= 12.2、`meson`、`ninja`） |
+| [metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan) | `garnet-v02` 分支（`deps/deps.lock` 固定提交） | `build-xlate.sh`（需 Rust >= 1.87） |
 | 目标 macOS KC 转储 | `BootKernelExtensions.kc` / `SystemKernelExtensions.kc`（macOS 26.x） | 供 `tools/ioaccel-layout/` 生成 `GarnetAccel` 布局头文件（`GARNET_KC_WORK` / `GARNET_LAYOUT_OUT`） |
 
 运行 [`tools/rdna4/fetch-deps.sh`](tools/rdna4/fetch-deps.sh) 获取 [`deps/deps.lock`](deps/deps.lock) 指定的两个提交，再将检出路径分别设为 `GARNET_MESA_SRC` 和 `GARNET_M2V_SRC`。详见 [BUILDING.md](BUILDING.md)。
@@ -164,7 +170,7 @@ make -C src/garnet CHIPS=navi48 MKSDK=/path/to/MacKernelSDK all
 
 ## 致谢与许可证
 
-Garnet 代码采用 [MIT 许可证](LICENSE)。动态加载的翻译库由外部 LGPL-3.0-or-later 分支构建，本仓库不包含 LGPL 源码。`src/dcn41/` 下的寄存器头文件沿用 AMD MIT 开源寄存器头许可。发行载荷（`RDNA4_RELEASE=1`）和 DMG 安装镜像按构建目标打包 AMD 固件，随附 `LICENSE.amdgpu`。源码仓库不包含 AMD 二进制固件。
+Garnet 代码采用 [MIT 许可证](LICENSE)。`GarnetMetal.bundle` 动态加载由外部 LGPL-3.0-or-later [metal2vulkan 分支](https://github.com/InSnh-Gd/metal2vulkan)（`garnet-v02`，提交记录于 [deps/deps.lock](deps/deps.lock)）构建的 `libgarnetxlate.dylib`，本仓库不包含 LGPL 源码。完整的 [third-party/LICENSE-LGPL-3.0](third-party/LICENSE-LGPL-3.0)、[third-party/LICENSE-GPL-3.0](third-party/LICENSE-GPL-3.0) 以及 [third-party/THIRD-PARTY-LICENSES.txt](third-party/THIRD-PARTY-LICENSES.txt) 中的 LGPL-3.0 第 4 条对应源码声明均随发行 DMG 一同分发。`src/dcn41/` 下的寄存器头文件沿用 AMD MIT 开源寄存器头许可。发行载荷（`RDNA4_RELEASE=1`）和 DMG 安装镜像按构建目标打包 AMD 固件，随附 `LICENSE.amdgpu`。源码仓库不包含 AMD 二进制固件。
 
 本项目基于以下开源工作完成并致谢：
 
