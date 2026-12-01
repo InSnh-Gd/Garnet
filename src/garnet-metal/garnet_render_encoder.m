@@ -1193,97 +1193,6 @@ RDNA4_ENCODER_SHARED
     if ((isIOS || dispOnly) && writable) { [_cb rdna4IOWritten:t]; [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil]; }
     [self rdna4Need:t layout:l];
 }
-- (void)rdna4EachTex:(const RDNA4PB *)pb n:(uint32_t)n state:(const RDNA4StageState *)st dev:(id)dev {   // rdna4_each_tex, with the callback inlined
-    for (uint32_t i = 0; i < n; i++) {
-        if ((pb[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || pb[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) && pb[i].binding >= 32 && pb[i].binding < 160) {
-            for (uint32_t k = 0; k < pb[i].count; k++) { uint32_t ix = pb[i].binding - 32 + k;
-                RDNA4Texture *t = pb[i].embedded ? (RDNA4Texture *)rdna4_embedded_resource(&pb[i], k, st, YES, dev) : (ix < 128 ? st->tex[ix] : nil);
-                if (!t && !pb[i].embedded) t = rdna4_dummy_texture(dev); if (t) [self rdna4NeedTex:t layout:pb[i].gpuArguments ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL writable:NO]; }
-        } else if ((pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) && pb[i].binding >= 480 && pb[i].binding < 608) {
-            for (uint32_t k = 0; k < pb[i].count; k++) {
-                uint32_t ix = pb[i].binding - 480 + k;
-                RDNA4Texture *t = pb[i].embedded ? (RDNA4Texture *)rdna4_embedded_resource(&pb[i], k, st, YES, dev) : (ix < 128 ? st->tex[ix] : nil);
-                if (t) [self rdna4NeedTex:t layout:VK_IMAGE_LAYOUT_GENERAL writable:YES];
-            }
-        }
-    }
-}
-// One stage (idx 0 = vertex set, 1 = fragment set): signature of exactly the slots rdna4FillSet reads for these bindings; equal to the last bound one = no new set, no vkCmdBindDescriptorSets.
-// Decision (RADV, radv_cmd_buffer.c): radv_mark_descriptors_dirty() only does `descriptors_state->dirty |= descriptors_state->valid`: bound sets stay valid across vkCmdBindPipeline and are
-// re-flushed by the next draw, so a skipped vkCmdBindDescriptorSets after a pipeline bind leaves RADV with valid state (and radv_bind_descriptor_sets itself skips an already-bound valid set).
-- (BOOL)rdna4DcStage:(int)idx pb:(const RDNA4PB *)pb n:(uint32_t)n state:(const RDNA4StageState *)st dsl:(VkDescriptorSetLayout)dsl name:(const char *)nm cmd:(VkCommandBuffer)cmd {
-    rdna4dc_sig sig; rdna4dc_sig_begin(&sig, _sc->dc.layout, (uint64_t)(uintptr_t)dsl);
-    for (uint32_t i = 0; i < n; i++) {
-        const RDNA4PB *p = &pb[i];
-        if (p->addressTable || p->samplerCoordinateFlags || p->rtPrimDataTable) { sig.over = 1; break; }
-        switch (p->type) {
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-            for (uint32_t k = 0; k < p->count; k++) { uint32_t ix = p->binding + k; RDNA4BufSlot sl = ix < 31 ? st->buf[ix] : (RDNA4BufSlot){ 0 };
-                rdna4dc_sig_push(&sig, sl.b ? (uint64_t)(uintptr_t)sl.vkBuf : 0); rdna4dc_sig_push(&sig, sl.b ? sl.vkOff + (uint64_t)sl.off : 0); }
-            break;
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-            for (uint32_t k = 0; k < p->count; k++) { uint32_t ix = p->binding - 32 + k;
-                RDNA4Texture *t = p->embedded ? (RDNA4Texture *)rdna4_embedded_resource(p, k, st, YES, [_cb device]) : ((p->binding >= 32 && ix < 128) ? st->tex[ix] : nil);
-                if (t && p->embedded) [_cb rdna4RetainEncoded:t];   // non-embedded textures were already snapshotted via _resourceBindings
-                rdna4dc_sig_push(&sig, (uint64_t)(uintptr_t)(__bridge void *)t); rdna4dc_sig_push(&sig, t ? (uint64_t)(uintptr_t)[t vkView] : 0); }
-            break;
-        case VK_DESCRIPTOR_TYPE_SAMPLER:
-            rdna4dc_sig_push(&sig, (uint64_t)(uintptr_t)p->stat);
-            for (uint32_t k = 0; k < p->count; k++) { uint32_t ix = p->binding - (p->comparisonSampler ? 736 : 160) + k;
-                id sm = p->embedded ? rdna4_embedded_resource(p, k, st, NO, [_cb device]) : (ix < 16 ? st->smp[ix] : nil);
-                if (sm && p->embedded) [_cb rdna4RetainArgument:sm];   // non-embedded samplers were already retained in rdna4SetSampler:
-                VkSampler handle = VK_NULL_HANDLE;
-                if ([sm isKindOfClass:[RDNA4SamplerBinding class]])
-                    handle = [(RDNA4SamplerBinding *)sm vkSampler];
-                else if ([sm isKindOfClass:[RDNA4SamplerState class]])
-                    handle = [(RDNA4SamplerState *)sm vkSampler];
-                rdna4dc_sig_push(&sig, (uint64_t)(uintptr_t)handle); }
-            break;
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-            BOOL inp = p->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-            for (uint32_t k = 0; k < p->count; k++) {
-                uint32_t ix = p->binding - (inp ? 192 : 480) + k;
-                RDNA4Texture *t = (!inp && p->embedded)
-                    ? (RDNA4Texture *)rdna4_embedded_resource(p, k, st, YES, [_cb device])
-                    : ((p->binding >= (inp ? 192u : 480u) && ix < (inp ? 8u : 128u)) ? (inp ? st->att[ix] : st->tex[ix]) : nil);
-                rdna4dc_sig_push(&sig, (uint64_t)(uintptr_t)(__bridge void *)t); rdna4dc_sig_push(&sig, t ? (uint64_t)(uintptr_t)(inp ? [t rdna4AttViewLevel:0] : [t rdna4StorageView]) : 0); }
-            break; }
-        case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-            rdna4_rt_dc_push_accel_sig(&sig, p->binding, p->count, &st->rt);
-            break;
-        default: sig.over = 1; break;   // unsupported type: let rdna4FillSet refuse it as before
-        }
-        if (sig.over) break;
-    }
-    uint64_t set;
-    if (rdna4dc_stage_match(&_sc->dc.st[idx], &sig, &set)) { _sc->dc.setsReused++; return YES; }   // same slots, same layout: the set bound at this index is already right
-    if (_dcCB && rdna4dc_cb_lru_find(_dcCB, idx, &sig, &set)) {
-        VkDescriptorSet s = (VkDescriptorSet)(uintptr_t)set;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, (uint32_t)idx, 1, &s, 0, NULL);
-        rdna4dc_stage_store(&_sc->dc.st[idx], &sig, set);
-        _sc->dc.setsReused++;
-        return YES;
-    }
-    VkDescriptorSet s = [_cb rdna4AllocSet:dsl];
-    if (!s || ![_cb rdna4FillOrPushSet:s pushCmd:VK_NULL_HANDLE pushLayout:VK_NULL_HANDLE pushSet:0 bindings:pb count:n state:st stage:nm fromRender:YES]) {
-        rdna4dc_stage_reset(&_sc->dc.st[idx]); return NO;
-    }
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, (uint32_t)idx, 1, &s, 0, NULL);
-    rdna4dc_stage_store(&_sc->dc.st[idx], &sig, (uint64_t)(uintptr_t)s);
-    if (_dcCB) rdna4dc_cb_lru_put(_dcCB, idx, &sig, (uint64_t)(uintptr_t)s);
-    _sc->dc.setsAllocated++;
-    return YES;
-}
-- (BOOL)rdna4PushStage:(int)idx pb:(const RDNA4PB *)pb n:(uint32_t)n state:(const RDNA4StageState *)st name:(const char *)nm cmd:(VkCommandBuffer)cmd {
-    if (![_cb rdna4FillOrPushSet:VK_NULL_HANDLE pushCmd:cmd pushLayout:_psoFast.layout pushSet:(uint32_t)idx
-                        bindings:pb count:n state:st stage:nm fromRender:YES]) {
-        rdna4dc_stage_reset(&_sc->dc.st[idx]);
-        return NO;
-    }
-    _sc->dc.st[idx].valid = 1u;
-    _sc->dc.st[idx].set = 0u;
-    return YES;
-}
 - (BOOL)rdna4BindV4Draw:(VkCommandBuffer)cmd scratch:(RDNA4RenderScratch *)sc vpCount:(uint32_t)vpCount {
     const rdna4x_v4_bind_plan_t *plan = [_pso rdna4V4Plan];
     const rdna4x_v4_stage_plan_t *vsp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_VERTEX) : NULL;
@@ -1478,11 +1387,8 @@ RDNA4_ENCODER_SHARED
         }
     } else vkp = [_pso pipelineForTopology:topo cull:cull front:front ds:dk rflags:rflags];
     if (!vkp) { [_cb rdna4Fail:@"cannot build a pipeline variant for this draw"]; return NO; }
-    const uint32_t *need = _psoFast.need; uint32_t nn = _psoFast.nNeed;
-    for (uint32_t i = 0; i < nn; i++) if (need[i] != 31 && !sc->sv.buf[need[i]].b) {
-        [_cb rdna4Fail:[NSString stringWithFormat:@"vertex buffer at index %u is read by the vertex descriptor but never bound", need[i]]]; return NO; }
-    id dev = [_cb device];
-    if (_psoFast.isV4) {
+    const BOOL fallback = _psoFast.isFallback != 0;
+    if (!fallback) {
         if (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_PASS))) {
             uint64_t m = sc->sv.texMaskLo;
             while (m) {
@@ -1515,61 +1421,16 @@ RDNA4_ENCODER_SHARED
             if ([res isKindOfClass:[RDNA4Texture class]])
                 [self rdna4NeedTex:(RDNA4Texture *)res layout:VK_IMAGE_LAYOUT_GENERAL writable:[_argumentWritable containsObject:res]];
         }
-    } else if (_dcOn) {   // P5b item 5: the same visit as rdna4_each_tex, as a plain loop (no block capture on the hot path)
-        if (_psoFast.npbV && rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_VTEX, GARNET_DRAW_DIRTY_VSTAGE, _psoFast.hasEmbeddedTex[0]))
-            [self rdna4EachTex:_psoFast.pbV n:_psoFast.npbV state:&sc->sv dev:dev];
-        if (hasFrag && _psoFast.npbF && rdna4dc_stage_needs_tex(_drawDirty, GARNET_DRAW_DIRTY_FTEX, GARNET_DRAW_DIRTY_FSTAGE, _psoFast.hasEmbeddedTex[1]))
-            [self rdna4EachTex:_psoFast.pbF n:_psoFast.npbF state:&sc->sf dev:dev];
-    } else {
-        void (^needTex)(RDNA4Texture *, VkImageLayout, BOOL) = ^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-            [self rdna4NeedTex:t layout:l writable:writable];
-        };
-        rdna4_each_tex(_psoFast.pbV, _psoFast.npbV, &sc->sv, dev, needTex);
-        if (hasFrag) rdna4_each_tex(_psoFast.pbF, _psoFast.npbF, &sc->sf, dev, needTex);
-    }
-    const RDNA4ArgumentTables *argTables = _psoFast.argTables;
-    const BOOL needArgPrep = !_psoFast.isV4 && (
-        (argTables && argTables->active) ||
-        _psoFast.hasAddrReg ||
-        (sc->sv.scanPlan && sc->sv.scanPlan->plan.count) ||
-        (hasFrag && sc->sf.scanPlan && sc->sf.scanPlan->plan.count) ||
-        _argumentResources.count != 0 ||
-        _argumentWritable.count != 0 ||
-        sc->sv.rt.iftMask != 0 ||
-        (hasFrag && sc->sf.rt.iftMask != 0) ||
-        [_cb rdna4HasResidency] ||
-        rdna4_rt_any_arg_owners());
-    if (needArgPrep) {
-        if (!reflection) reflection = [_pso reflection] ?: _roReflection;
-        NSMutableSet *argumentResources = [_argumentResources mutableCopy] ?: [NSMutableSet set];
-        NSMutableSet *argumentWritable = [_argumentWritable mutableCopy] ?: [NSMutableSet set];
-        rdna4_argument_stage_resources(argumentResources, argumentWritable, _psoFast.pbV, _psoFast.npbV, &sc->sv, rdna4nc_stage_arguments(reflection, RDNA4NC_VERTEX));
-        if (hasFrag) rdna4_argument_stage_resources(argumentResources, argumentWritable, _psoFast.pbF, _psoFast.npbF, &sc->sf, rdna4nc_stage_arguments(reflection, RDNA4NC_FRAGMENT));
         if (rdna4_rt_any_arg_owners()) {
-            for (uint32_t i = 0; i < 31; i++) {
+            for (uint32_t i = 0; i < 31u; i++) {
                 if (sc->sv.buf[i].b) rdna4_rt_retain_argbuf_resources(sc->sv.buf[i].b, _cb);
                 if (hasFrag && sc->sf.buf[i].b) rdna4_rt_retain_argbuf_resources(sc->sf.buf[i].b, _cb);
             }
-            for (id res in argumentResources) {
+            for (id res in _argumentResources) {
                 if ([res isKindOfClass:[RDNA4Buffer class]])
                     rdna4_rt_retain_argbuf_resources((RDNA4Buffer *)res, _cb);
             }
         }
-        RDNA4ArgumentScanPrepared scan = {0};
-        const RDNA4StageState *scanStages[] = {&sc->sv, &sc->sf};
-        NSString *scanError = nil;
-        if (!rdna4_argument_scan_prepare(&scan, scanStages, hasFrag ? 2 : 1, argumentWritable, dev,
-                                         &scanError)) {
-            [_cb rdna4Fail:scanError ?: @"argument scan preparation failed"];
-            return NO;
-        }
-        BOOL argumentsReady = [_cb rdna4PrepareArguments:argTables
-            resources:argumentResources writable:argumentWritable scan:&scan
-            textures:^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-                [self rdna4NeedTex:t layout:l writable:writable];
-            }];
-        rdna4_argument_scan_prepared_destroy(&scan);
-        if (!argumentsReady) return NO;
     }
     const BOOL psoFetch = _psoFast.fetch != 0;
     if (psoFetch != _fetch) {   // 11e-2: framebuffer-fetch draws need the input-attachment render-pass shape; a change of shape is a pass split (LOAD continuation)
@@ -1590,14 +1451,20 @@ RDNA4_ENCODER_SHARED
     [self rdna4BeginPass];
     if ([_cb rdna4Error]) return NO;
     [self rdna4OccDraw];   // build 18 (P2): the first draw after a visibility mode / offset change (or pass split) begins its query interval
-    const BOOL fallback = _psoFast.isFallback != 0;
     if (fallback) [_cb rdna4NoteShaderFallback];
     {   // native #12 P1/D1: this draw writes a display surface; GPUPass = CoreDisplay's final display pass, ColorFill = a fill, anything else a SkyLight composite
         if (_hasDispAtt) {
-            RDNA4Texture *src = nil;   // the first IOSurface texture this draw samples in the fragment stage
-            const RDNA4PB *pbf = _psoFast.pbF; uint32_t npf = _psoFast.npbF;
-            for (uint32_t i = 0; i < npf && !src; i++) if (pbf[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && pbf[i].binding >= 32 && pbf[i].binding < 160)
-                for (uint32_t k = 0; k < pbf[i].count && !src; k++) { uint32_t ix = pbf[i].binding - 32 + k; RDNA4Texture *tt = ix < 128 ? sc->sf.tex[ix] : nil; if (tt && [tt rdna4IsIOS]) src = tt; }
+            RDNA4Texture *src = nil;   // the first IOSurface texture bound in the fragment stage
+            for (uint64_t m = sc->sf.texMaskLo; m && !src; ) {
+                unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+                RDNA4Texture *tt = sc->sf.tex[i];
+                if (tt && [tt rdna4IsIOS]) src = tt;
+            }
+            for (uint64_t m = sc->sf.texMaskHi; m && !src; ) {
+                unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+                RDNA4Texture *tt = sc->sf.tex[i];
+                if (tt && [tt rdna4IsIOS]) src = tt;
+            }
             uint32_t bits = fallback ? RDNA4DF_W_SHADER_FALLBACK : _psoFast.drawBits;
             rdna4df_rect_t rc = rdna4df_draw_rect(_vp.originX, _vp.originY, _vp.width, _vp.height, (int64_t)_sr.x, (int64_t)_sr.y, (int64_t)_sr.width, (int64_t)_sr.height, _w, _h);
             for (uint32_t i = 0; i < _na; i++) if ([_tex[i] rdna4IsDisp]) {
@@ -1700,30 +1567,7 @@ RDNA4_ENCODER_SHARED
             _dynDirty &= ~GARNET_DYN_DEPTHBIAS;
         }
     }
-    if (!_dcOn || (_drawDirty & (GARNET_DRAW_DIRTY_VB | GARNET_DRAW_DIRTY_PASS))) {
-        for (uint32_t i = 0; i < nn; i++) {
-            const uint32_t slot = need[i];
-            const uint32_t bit = slot < 32u ? (1u << slot) : 0u;
-            if (_dcOn && bit && !(_vbDirtyMask & bit)) continue;
-            VkBuffer vb; VkDeviceSize bVkOff; NSUInteger off, bLen; id bDev;
-            if (slot == 31) {
-                RDNA4Buffer *b = rdna4_dummy_buffer(dev); off = 0;
-                if (!b) { [_cb rdna4Fail:@"no dummy buffer"]; return NO; }
-                [_cb rdna4RetainEncoded:b];
-                vb = [b vkBuffer]; bVkOff = [b rdna4VkOffset]; bLen = [b length]; bDev = [b device];
-            } else {
-                const RDNA4BufSlot sl = sc->sv.buf[slot];
-                vb = sl.vkBuf; bVkOff = sl.vkOff; off = sl.off; bLen = sl.len; bDev = sl.dev;
-            }
-            uint64_t vo, viewSize;
-            if (bDev != dev || !rdna4_buffer_view(bLen, off, bVkOff, 1, UINT32_MAX, &vo, &viewSize)) {
-                [_cb rdna4Fail:@"vertex buffer window is outside the logical resource"]; return NO;
-            }
-            vkCmdBindVertexBuffers(cmd, slot, 1, &vb, &vo);
-            _vbDirtyMask &= ~bit;
-        }
-    }
-    if (_psoFast.isV4) {
+    if (!fallback) {
         if (![self rdna4BindV4Draw:cmd scratch:sc vpCount:vpCount]) return NO;
         _lastTopo = topo;
         if (_dcOn) {
@@ -1746,60 +1590,10 @@ RDNA4_ENCODER_SHARED
     }
     _v4BindlessLayout = VK_NULL_HANDLE;
     _v4Set0Layout = VK_NULL_HANDLE;
-    if (argTables && argTables->active) [_cb rdna4BindArguments:argTables point:VK_PIPELINE_BIND_POINT_GRAPHICS layout:_psoFast.layout];
-    if (_dcOn && (!argTables || !argTables->active)) {   // GPU tables get a fresh stage set for each immutable snapshot.
-        rdna4dc_enc_layout(&sc->dc, (uint64_t)(uintptr_t)_psoFast.layout);
-        if (_psoFast.npbV) {
-            if (rdna4dc_stage_can_skip(sc->dc.st[0].valid, _drawDirty, GARNET_DRAW_DIRTY_VSTAGE, needArgPrep))
-                sc->dc.setsReused++;
-            else if (_psoFast.pushStage[0]) {
-                if (![self rdna4PushStage:0 pb:_psoFast.pbV n:_psoFast.npbV state:&sc->sv name:"vertex" cmd:cmd]) return NO;
-            } else if (![self rdna4DcStage:0 pb:_psoFast.pbV n:_psoFast.npbV state:&sc->sv dsl:_psoFast.dsl[0] name:"vertex" cmd:cmd])
-                return NO;
-        }
-        if (_psoFast.npbF) {
-            if (rdna4dc_stage_can_skip(sc->dc.st[1].valid, _drawDirty, GARNET_DRAW_DIRTY_FSTAGE, needArgPrep))
-                sc->dc.setsReused++;
-            else if (_psoFast.pushStage[1]) {
-                if (![self rdna4PushStage:1 pb:_psoFast.pbF n:_psoFast.npbF state:&sc->sf name:"fragment" cmd:cmd]) return NO;
-            } else if (![self rdna4DcStage:1 pb:_psoFast.pbF n:_psoFast.npbF state:&sc->sf dsl:_psoFast.dsl[1] name:"fragment" cmd:cmd])
-                return NO;
-        }
-        const uint32_t reqDyn = GARNET_DYN_VIEWPORT | GARNET_DYN_SCISSOR | GARNET_DYN_BLEND |
-                                (gplDyn ? (GARNET_DYN_RAST | GARNET_DYN_TOPO) : 0u) |
-                                (_psoFast.hasDS ? (GARNET_DYN_STENCIL_M | GARNET_DYN_STENCIL_R |
-                                                   (gplDyn ? GARNET_DYN_DS_OP : 0u) |
-                                                   (_psoFast.hasDepth ? GARNET_DYN_DEPTHBIAS : 0u)) : 0u);
-        _dynReqMask = reqDyn;
-        _drawDirty = 0u;
-        _lastTopo = topo;
-        _cleanFastOk = _inPass && !_fetch && !_hasDispAtt && !_occ && !needArgPrep &&
-                       !fallback && !_psoFast.isTess && !_psoFast.isMesh &&
-                       !_hasSamplePos && (_dynDirty & reqDyn) == 0u && !_argumentResources && !_argumentWritable;
-        return YES;
-    }
     _lastTopo = topo;
     if (_dcOn) rdna4dc_enc_layout(&sc->dc, 0);
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
     _cleanFastOk = NO;
-    if (_psoFast.npbV) {
-        if (_psoFast.pushStage[0]) {
-            if (![_cb rdna4FillOrPushSet:VK_NULL_HANDLE pushCmd:cmd pushLayout:_psoFast.layout pushSet:0 bindings:_psoFast.pbV count:_psoFast.npbV state:&sc->sv stage:"vertex" fromRender:YES]) return NO;
-        } else {
-            VkDescriptorSet s = [_cb rdna4AllocSet:_psoFast.dsl[0]];
-            if (!s || ![_cb rdna4FillOrPushSet:s pushCmd:VK_NULL_HANDLE pushLayout:VK_NULL_HANDLE pushSet:0 bindings:_psoFast.pbV count:_psoFast.npbV state:&sc->sv stage:"vertex" fromRender:YES]) return NO;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, 0, 1, &s, 0, NULL);
-        }
-    }
-    if (_psoFast.npbF) {
-        if (_psoFast.pushStage[1]) {
-            if (![_cb rdna4FillOrPushSet:VK_NULL_HANDLE pushCmd:cmd pushLayout:_psoFast.layout pushSet:1 bindings:_psoFast.pbF count:_psoFast.npbF state:&sc->sf stage:"fragment" fromRender:YES]) return NO;
-        } else {
-            VkDescriptorSet s = [_cb rdna4AllocSet:_psoFast.dsl[1]];
-            if (!s || ![_cb rdna4FillOrPushSet:s pushCmd:VK_NULL_HANDLE pushLayout:VK_NULL_HANDLE pushSet:0 bindings:_psoFast.pbF count:_psoFast.npbF state:&sc->sf stage:"fragment" fromRender:YES]) return NO;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, 1, 1, &s, 0, NULL);
-        }
-    }
     return YES;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)c instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {

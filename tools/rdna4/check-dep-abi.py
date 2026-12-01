@@ -10,14 +10,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 METAL = ROOT / "src/garnet-metal"
-TYPES = {
-    "RDNA4xDep": "rdna4x_cdep",
-    "RDNA4xDynamicLibrary": "rdna4x_cdynlib",
-    "RDNA4xIntersectionFunction": "rdna4x_cift_fn",
-    "RDNA4xBackendCapabilities": "rdna4x_backend_capabilities",
-    "GarnetxIcbVertexAttr": "garnetx_icb_vattr_t",
-}
-PARAM_TYPES = {**TYPES, "rdna4_mesh_cift_fn": "rdna4x_cift_fn"}
 V4_TYPES = {
     "GarnetxV4LinkedModule": "rdna4x_v4_linked_t",
     "GarnetxV4DeviceProfile": "rdna4x_v4_device_profile_t",
@@ -80,7 +72,7 @@ def check_mesa(header):
     compare("native ABI", abi(ROOT / "src/garnet/src/GarnetNativeABI.h"), abi(header))
 
 
-def signature(result, params, type_map=PARAM_TYPES):
+def signature(result, params, type_map=V4_TYPES):
     def parameter(decl):
         match = re.fullmatch(r"\s*((?:const\s+)?\w+(?:\s*\*)*)\s*(?:[A-Za-z_]\w*)?\s*", decl)
         if not match:
@@ -115,76 +107,10 @@ def version_macro(text, key):
     return match[1]
 
 
-def check_xlate_v3(root):
-    header = code(root / "garnetxlate/garnetxlate.h")
-    xlate = code(METAL / "garnet_xlate.h")
-    internal = code(METAL / "garnet_metal_internal.h")
-    shaders = code(METAL / "garnet_shaders.m")
-    rt = code(METAL / "garnet_rt_runtime.m")
-    mesh = code(METAL / "garnet_mesh.m")
-    expected = set(re.search(r"^REQUIRED_SYMBOLS=\((.*?)\)",
-                             (ROOT / "tools/rdna4/xlate-guard.sh").read_text(), re.M | re.S)[1].split())
-    exports = {name: signature(result, params) for result, name, params in
-               re.findall(r"^([\w ]+)\s+(garnetx_\w+)\s*\(([^()]+)\);", header, re.M)}
-    consumer_types = {name: (result, params) for result, name, params in
-                      re.findall(r"^\s*(?:typedef\s+)?(\w+)\s*\(\*(\w+)\)\(([^()]+)\);", xlate + internal + mesh, re.M)}
-    consumers = {name: signature(*consumer_types[member]) for member, name in
-                 re.findall(r'&x->(\w+)\s*=\s*dlsym\(h,\s*"(garnetx_\w+)"\)', xlate)}
-    for holder, implementation, declarations in (("RDNA4XL", shaders, internal), ("RDNA4MeshXL", mesh, mesh)):
-        stage_types = {member: typedef for typedef, member in
-                       re.findall(r"\b(rdna4(?:x|_mesh)_\w+_fn)\s+(\w+)\s*;", declarations)}
-        bindings = re.findall(rf'&{holder}\.(\w+)\s*=\s*dlsym\([^,]+,\s*"(garnetx_\w+)"\)', implementation)
-        for member, name in bindings:
-            actual = signature(*consumer_types[stage_types[member]])
-            compare(f"{holder} binding", {name: actual}, {name: exports.get(name)})
-            if holder == "RDNA4XL":
-                consumers[name] = actual
-    for label, actual in (("header exports", exports), ("consumer bindings", consumers)):
-        missing = expected - actual.keys()
-        if missing:
-            raise ValueError(f"{label} missing: {', '.join(sorted(missing))}")
-    if not re.search(r"\brdna4x_translate_stage3_fn\s+\w+\s*=", rt):
-        raise ValueError("garnetx_translate_stage3: ray-tracing consumer no longer uses the checked typedef")
-
-    for name in ("garnetx_translate_linked", "garnetx_translate_linked_with_capabilities"):
-        result, params = consumers[name]
-        if params[3:4] == (("const", "void", "*"),):
-            consumers[name] = result, params[:3] + (("const", "rdna4x_cdep", "*"),) + params[4:]
-    compare("translator signature", {name: consumers[name] for name in expected},
-            {name: exports[name] for name in expected})
-
-    layouts = re.compile(r"\btypedef\s+struct(?:\s+\w+)?\s*\{([^{}]+)\}\s*(\w+)\s*;")
-    remote = {name: fields(body.strip()) for body, name in layouts.findall(header) if name in TYPES}
-    local = {name: fields(body.strip()) for body, name in
-             layouts.findall(xlate + internal + code(METAL / "garnet_query_caps.h")) if name in TYPES.values()}
-    mesh_layout = {name: fields(body.strip()) for body, name in layouts.findall(mesh) if name == "rdna4_mesh_cift_fn"}
-    compare("mesh ABI", mesh_layout, {"rdna4_mesh_cift_fn": local.get("rdna4x_cift_fn")})
-    icb_name = "GarnetxIcbVertexAttr"
-    icb_legacy_header = fields("uint32_t location, buffer_index, offset, vk_format, step_function, step_rate;")
-    icb_path = root / "src/passes/icb_stage.rs"
-    if icb_path.is_file():
-        rust = code(icb_path)
-        record = re.search(r"#\[repr\(C\)\]\s*(?:#\[[^\n]+\]\s*)*pub struct IcbVertexAttr\s*\{([^{}]+)\}", rust)
-        if not record:
-            raise ValueError("GarnetxIcbVertexAttr: missing repr(C) Rust wire layout")
-        rust_types = {"u32": ("uint32_t", ""), "u8": ("uint8_t", ""), "[u8;2]": ("uint8_t", "[2]")}
-        icb_wire = tuple(
-            (field_type, tokens(name + extent))
-            for name, kind in re.findall(r"pub\s+(\w+):\s*([^,]+),", record[1])
-            for field_type, extent in (rust_types["".join(tokens(kind))],)
-        )
-        compare("translator Rust layout", {icb_name: local.get(TYPES[icb_name])}, {icb_name: icb_wire})
-        if remote.get(icb_name) == icb_legacy_header:
-            remote[icb_name] = icb_wire
-    compare("translator layout", local, {local_name: remote.get(name) for name, local_name in TYPES.items()})
-    compare("translator ABI", {"GARNETX_ABI_VERSION": version_macro(xlate, "RDNA4X_ABI_VERSION")},
-            {"GARNETX_ABI_VERSION": version_macro(header, "GARNETX_ABI_VERSION")})
-
-
 def check_xlate_v4(root):
     header = code(root / "crates/garnetxlate/garnetxlate.h")
     xlate_v4 = code(METAL / "garnet_xlate_v4.h")
-    expected = set(re.search(r"^REQUIRED_SYMBOLS_V4=\((.*?)\)",
+    expected = set(re.search(r"^REQUIRED_SYMBOLS=\((.*?)\)",
                              (ROOT / "tools/rdna4/xlate-guard.sh").read_text(), re.M | re.S)[1].split())
     exports = {name: signature(result, params, V4_TYPES) for result, name, params in
                re.findall(r"^([\w ]+)\s+(garnetx_\w+)\s*\(([^()]+)\);", header, re.M)}
@@ -198,7 +124,12 @@ def check_xlate_v4(root):
             raise ValueError(f"{label} missing: {', '.join(sorted(missing))}")
     compare("translator v4 signature", {name: consumers[name] for name in expected},
             {name: exports[name] for name in expected})
-    optional_v4 = {"garnetx_v4_translate_matmul2d"}
+    optional_v4 = {
+        "garnetx_v4_translate_matmul2d",
+        "garnetx_v4_rt_pipeline_profile",
+        "garnetx_v4_lower_rt_raygen",
+        "garnetx_v4_lower_rt_stage",
+    }
     present_optional = optional_v4 & exports.keys()
     if present_optional:
         missing_opt = present_optional - consumers.keys()
@@ -247,9 +178,9 @@ def check_xlate(root):
     if (root / "crates/garnetxlate/garnetxlate.h").is_file():
         check_xlate_v4(root)
     elif (root / "garnetxlate/garnetxlate.h").is_file():
-        check_xlate_v3(root)
+        raise ValueError(f"legacy ABI v3 checkout ({root}/garnetxlate/garnetxlate.h) is removed; ABI v4 crates/garnetxlate/garnetxlate.h required")
     else:
-        raise ValueError(f"missing garnetxlate.h under {root} (checked crates/garnetxlate/ and garnetxlate/)")
+        raise ValueError(f"missing ABI v4 crates/garnetxlate/garnetxlate.h under {root}")
 
 
 def main():

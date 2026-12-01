@@ -1071,7 +1071,7 @@ static void test_source_pins(void) {
         CHECK(strstr(impl, "setOpaqueCurveIntersectionFunctionWithSignature:") != NULL, "impl handles opaque curve IFT");
         CHECK(strstr(impl, "rdna4_rt_arg_resolve_as_address") != NULL, "impl provides BDA AS argument-buffer helper");
         CHECK(strstr(impl, "rdna4_rt_runtime_supports_primitive_motion_blur") != NULL, "impl provides honest motion blur query");
-        CHECK(strstr(impl, "garnetx_translate_stage3") != NULL, "impl resolves garnetx_translate_stage3");
+        CHECK(strstr(impl, "rdna4x_v4_ensure_xlib") != NULL, "impl resolves ABI v4 translator via rdna4x_v4_ensure_xlib");
         CHECK(strstr(impl, "MTLFunctionTypeIntersection") != NULL, "impl validates MTLFunctionTypeIntersection handles");
         CHECK(strstr(impl, "rdna4_rt_parse_meta(\n    id meta,") != NULL, "rdna4_rt_parse_meta accepts id (NSDictionary or NSData)");
         CHECK(strstr(impl, "isKindOfClass:[NSDictionary class]") != NULL &&
@@ -1124,28 +1124,25 @@ static void test_source_pins(void) {
     }
 
     char *meshImpl = read_source_file("src/garnet-metal/garnet_mesh.m", "garnet_mesh.m");
-    CHECK(meshImpl != NULL, "read garnet_mesh.m for R6 source pin");
+    CHECK(meshImpl != NULL, "read garnet_mesh.m for ABI v4 profile source pin");
     if (meshImpl) {
-        CHECK(strstr(meshImpl, "if (RDNA4R.shaderInt64) work.caps.flags |= GARNETX_CAP_NATIVE_INT64;") != NULL,
-              "R6: mesh/object Stage 3 worker sets GARNETX_CAP_NATIVE_INT64 when RDNA4R.shaderInt64 is enabled");
+        CHECK(strstr(meshImpl, "work.profile = rdna4_v4_device_profile();") != NULL,
+              "mesh/object ABI v4 worker populates device profile via rdna4_v4_device_profile()");
         free(meshImpl);
     }
 
     char *shd = read_source_file("src/garnet-metal/garnet_shaders.m", "garnet_shaders.m");
     char *spv = read_source_file("src/garnet-metal/garnet_spvcache.m", "garnet_spvcache.m");
-    CHECK(shd != NULL && spv != NULL, "read garnet_shaders.m and garnet_spvcache.m for prim-data pins");
+    CHECK(shd != NULL && spv != NULL, "read garnet_shaders.m and garnet_spvcache.m for RT option pins");
     if (shd && spv) {
-        CHECK(strstr(shd, "GARNETX_CAP_RT_PRIMITIVE_DATA") != NULL &&
+        CHECK(strstr(shd, "RDNA4X_V4_OPT_RT_CURVES") != NULL &&
+              strstr(shd, "RDNA4X_V4_OPT_RT_MOTION") != NULL &&
+              strstr(shd, "RDNA4X_V4_OPT_RT_IFT") != NULL &&
               strstr(spv, "rtPrimDataTable") != NULL &&
               strstr(spv, "RTPrimDataTable") != NULL,
-              "garnet_shaders/garnet_spvcache wire GARNETX_CAP_RT_PRIMITIVE_DATA and binding 676 RTPrimDataTable");
-        CHECK(strstr(shd, "const BOOL unlimited = (deadlineNs == UINT64_MAX && !rdna4_is_ws());") != NULL &&
-              strstr(shd, "waitMs = -1;") != NULL,
-              "R4: rdna4x_translate_fn_with_error honors UINT64_MAX sentinel -> waitMs=-1 for non-WS");
-        CHECK(strstr(shd, "if (RDNA4R.shaderInt64)\n        caps.flags |= GARNETX_CAP_NATIVE_INT64;") != NULL,
-              "R6: rdna4_rt_xlate_caps sets GARNETX_CAP_NATIVE_INT64 when RDNA4R.shaderInt64 is enabled");
-        CHECK(strstr(shd, "GARNETX_CAP_RT_MOTION_BLUR") != NULL,
-              "garnet_shaders wires GARNETX_CAP_RT_MOTION_BLUR");
+              "garnet_shaders/garnet_spvcache wire ABI v4 RT flags and binding 676 RTPrimDataTable");
+        CHECK(strstr(shd, "rdna4_v4_device_profile()") != NULL,
+              "garnet_shaders uses rdna4_v4_device_profile() for ABI v4 translation");
     }
     free(shd);
     free(spv);
@@ -1211,9 +1208,6 @@ static void test_source_pins(void) {
               "RDNA4ArgumentLayout initWithArguments normalizes arrayLength == 0 to 1");
         CHECK(strstr(argenc, "field.type != MTLDataTypeInstanceAccelerationStructure && field.type != MTLDataTypePrimitiveAccelerationStructure") != NULL,
               "RDNA4ArgumentEncoder setAccelerationStructure accepts both InstanceAS (118) and PrimitiveAS (117) slots");
-        CHECK(strstr(args, "const BOOL unlimited = (deadline == UINT64_MAX && !rdna4_is_ws());") != NULL &&
-              strstr(args, "waitMs = -1;") != NULL,
-              "R4: rdna4_gpu_argument_spv honors UINT64_MAX sentinel -> waitMs=-1 for non-WS");
     }
     free(args);
     free(argenc);
@@ -1225,21 +1219,16 @@ static void test_source_pins(void) {
               "R3: RDNA4X_MAX_SPV bumped to 64 MiB for Cycles uber-shaders");
         CHECK(strstr(xl, "#define RDNA4X_CACHE_CAP     (2048ull * 1024ull * 1024ull)") != NULL,
               "R4: RDNA4X_CACHE_CAP bumped to 2 GiB for large app shader caches");
-        CHECK(strstr(xl, "if (waitMs < 0) {\n        while (!j->done) pthread_cond_wait(&e->cvDone, &e->mu);") != NULL,
-              "R4: rdna4x_engine_submit waits synchronously on pthread_cond_wait when waitMs < 0");
         free(xl);
     }
 
     char *pipes = read_source_file("src/garnet-metal/garnet_compute_pipelines.m", "garnet_compute_pipelines.m");
-    CHECK(pipes != NULL, "read garnet_compute_pipelines.m for R4 compute arg-lowering deadline pin");
+    CHECK(pipes != NULL, "read garnet_compute_pipelines.m for heavy compute serialization pin");
     if (pipes) {
-        CHECK(strstr(pipes, "const uint64_t deadline = rdna4_is_ws()\n        ? (rdna4_now() + (uint64_t)RDNA4G_SYNC_WAIT_WS_MS * 1000000ull)\n        : UINT64_MAX;") != NULL,
-              "R4: compute pipeline passes UINT64_MAX deadline to rdna4_gpu_argument_spv for non-WS");
         CHECK(strstr(pipes, "#define RDNA4_HEAVY_COMPUTE_SPV_BYTES (1u << 20)") != NULL &&
               strstr(pipes, "static pthread_mutex_t rdna4_heavy_compute_pipe_mu = PTHREAD_MUTEX_INITIALIZER;") != NULL &&
-              strstr(pipes, "rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, spvBytes, &p)") != NULL &&
-              strstr(pipes, "rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, count * 4u, &p)") != NULL,
-              "R7: garnet_pipelines serializes >=1 MiB compute vkCreateComputePipelines via leaf mutex");
+              strstr(pipes, "rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, _spv.length, &p)") != NULL,
+              "R7: garnet_compute_pipelines serializes >=1 MiB compute vkCreateComputePipelines via leaf mutex");
         free(pipes);
     }
 
@@ -1283,10 +1272,10 @@ static void test_source_pins(void) {
     char *heaps = read_source_file("src/garnet-metal/garnet_heaps.m", "garnet_heaps.m");
     CHECK(tex != NULL && sr != NULL && heaps != NULL, "read garnet_textures.m, garnet_states_residency.m, and garnet_heaps.m for Bindless Bridges 1 & 2 pins");
     if (tex && sr && heaps) {
-        CHECK(strstr(tex, "rdna4_argument_resource_token_bindless(self, _dev, YES, YES)") != NULL,
-              "Bridge 1: RDNA4Texture unifies uniqueIdentifier/gpuResourceID to 0x5244 token");
-        CHECK(strstr(sr, "rdna4_argument_resource_token_bindless(self, _dev, NO, YES)") != NULL,
-              "Bridge 2: RDNA4SamplerState.gpuResourceID marks bindlessQueried");
+        CHECK(strstr(tex, "rdna4_v4_texture_resource_id(self)") != NULL,
+              "Bridge 1: RDNA4Texture emits ABI v4 bindless texture resource ID");
+        CHECK(strstr(sr, "rdna4_v4_sampler_storage_resource_id(_storage)") != NULL,
+              "Bridge 2: RDNA4SamplerState.gpuResourceID emits ABI v4 bindless sampler resource ID");
         CHECK(strstr(heaps, "newAccelerationStructureWithSize:(NSUInteger)size offset:") != NULL &&
               strstr(heaps, "newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d offset:") != NULL,
               "RDNA4Heap wires placement & automatic acceleration structure constructors");

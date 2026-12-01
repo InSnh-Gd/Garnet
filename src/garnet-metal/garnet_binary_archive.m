@@ -79,25 +79,22 @@ static BOOL rdna4_ba_device_fingerprint(rdna4ba_fingerprint_t *out, NSError **er
     memset(&pp, 0, sizeof pp);
     vkGetPhysicalDeviceProperties(RDNA4R.pd, &pp);
     out->garnet_abi_version = RDNA4BA_ABI_VERSION;
-    out->translator_abi_version = RDNA4X_ABI_VERSION;
+    out->translator_abi_version = RDNA4X_V4_ABI_VERSION;
     out->vendor_id = pp.vendorID;
     out->device_id = pp.deviceID;
     out->driver_version = pp.driverVersion;
-    out->flags = RDNA4R.gpuArgumentTables ? 1u : 0u;
+    out->flags = 0u;
     memcpy(out->pipeline_cache_uuid, pp.pipelineCacheUUID, sizeof out->pipeline_cache_uuid);
 
     uint8_t xlUuid[16] = {0};
     (void)rdna4x_file_uuid(rdna4x_xlib_path().fileSystemRepresentation, xlUuid);
-    rdna4x_backend_capabilities qcaps = rdna4_rt_xlate_caps();
+    uint8_t profFp[32] = {0};
+    (void)rdna4x_v4_profile_fingerprint(profFp);
     rdna4ba_sha256_ctx sc;
     rdna4ba_sha256_init(&sc);
-    rdna4ba_sha256_update(&sc, RDNA4X_KEY_TAG, sizeof RDNA4X_KEY_TAG);
+    rdna4ba_sha256_update(&sc, RDNA4X_V4_KEY_TAG, sizeof RDNA4X_V4_KEY_TAG);
     rdna4ba_sha256_update(&sc, xlUuid, sizeof xlUuid);
-    rdna4ba_sha256_update_u32(&sc, RDNA4X_QUERY_POLICY_REVISION);
-    rdna4ba_sha256_update_u32(&sc, qcaps.flags);
-    rdna4ba_sha256_update_u32(&sc, qcaps.subgroup_size);
-    rdna4ba_sha256_update_u32(&sc, qcaps.subgroup_supported_stages);
-    rdna4ba_sha256_update_u32(&sc, qcaps.subgroup_supported_operations);
+    rdna4ba_sha256_update(&sc, profFp, sizeof profFp);
     rdna4ba_sha256_update_u32(&sc, out->flags);
     rdna4ba_sha256_final(&sc, out->translator_hash);
     return YES;
@@ -676,17 +673,21 @@ RDNA4_DNR(RDNA4BinaryArchive)
     uint64_t keyU64 = 0;
     if (!rdna4_ba_render_key(descriptor, keySha, &keyU64, error)) return NO;
 
-    NSData *vsSpv = nil; NSDictionary *vsMeta = nil; NSString *vname = nil;
-    if (!rdna4_ba_resolve_stage(descriptor.vertexFunction, "vertex", &vsSpv, &vsMeta, &vname, error)) return NO;
-
-    NSData *fsSpv = nil; NSDictionary *fsMeta = nil; NSString *fname = nil;
-    if (descriptor.fragmentFunction) {
-        if (!rdna4_ba_resolve_stage(descriptor.fragmentFunction, "fragment", &fsSpv, &fsMeta, &fname, error)) return NO;
+    NSString *vname = [descriptor.vertexFunction respondsToSelector:@selector(name)] ? [descriptor.vertexFunction name] : @"?";
+    NSString *fname = (descriptor.fragmentFunction && [descriptor.fragmentFunction respondsToSelector:@selector(name)]) ? [descriptor.fragmentFunction name] : @"(none)";
+    NSData *vsSpv = nil, *fsSpv = nil, *vsMetaData = nil, *fsMetaData = nil;
+    NSError *te = nil;
+    if (!rdna4x_v4_translate_render_pair(descriptor, &vsSpv, &fsSpv, &vsMetaData, NULL, &te)) {
+        if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorCompilationFailure,
+            [NSString stringWithFormat:@"Failed to translate ABI v4 render pipeline '%@/%@' for binary archive", vname, fname], te);
+        return NO;
     }
-
-    NSData *vsMetaData = nil, *fsMetaData = nil;
-    if (!rdna4_ba_encode_meta(vsMeta, NO, &vsMetaData, error)) return NO;
-    if (!rdna4_ba_encode_meta(fsMeta, NO, &fsMetaData, error)) return NO;
+    if (!rdna4ba_spv_header_ok(vsSpv.bytes, vsSpv.length) ||
+        (descriptor.fragmentFunction && !rdna4ba_spv_header_ok(fsSpv.bytes, fsSpv.length))) {
+        if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorCompilationFailure,
+            [NSString stringWithFormat:@"Invalid SPIR-V header for render pipeline '%@/%@'", vname, fname], nil);
+        return NO;
+    }
 
     MTLRenderPipelineDescriptor *cleanDesc = [descriptor copy];
     if ([cleanDesc respondsToSelector:@selector(setBinaryArchives:)]) cleanDesc.binaryArchives = nil;

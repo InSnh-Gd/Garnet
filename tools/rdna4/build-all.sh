@@ -251,10 +251,20 @@ python3 "$helper" local-source --repo "$repo" \
 
 metal_cache="$repo/src/garnet-metal/spvcache"
 require_dir 'Metal shader cache' "$metal_cache"
-metal_spv_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
-metal_meta_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
-[ "$metal_spv_count" -gt 0 ] && [ "$metal_spv_count" -eq "$metal_meta_count" ] || \
-    fail 'Metal shader cache must contain matching .spv and .meta.json files'
+# Empty spvcache is valid under ABI v4 (WindowServer translates in-process); when populated,
+# verify every .spv/.v.spv/.f.spv has a matching .meta.json and vice versa.
+while IFS= read -r spv_file; do
+    [ -z "$spv_file" ] && continue
+    stem=${spv_file%.v.spv}
+    stem=${stem%.f.spv}
+    stem=${stem%.spv}
+    [ -f "$stem.meta.json" ] || fail "Metal shader cache entry missing metadata: $spv_file"
+done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.spv')
+while IFS= read -r meta_file; do
+    [ -z "$meta_file" ] && continue
+    stem=${meta_file%.meta.json}
+    [ -f "$stem.spv" ] || [ -f "$stem.v.spv" ] || fail "Metal shader cache metadata missing SPIR-V: $meta_file"
+done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json')
 record_input MKSDK "$MKSDK"
 record_input GARNET_LAYOUT_OUT "$GARNET_LAYOUT_OUT"
 record_input GARNET_KC_WORK "$GARNET_KC_WORK"

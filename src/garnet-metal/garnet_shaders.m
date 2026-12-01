@@ -185,22 +185,15 @@ static int rdna4x_capture_request(NSString *directory, NSString *sha, NSString *
 }
 #if !defined(GARNET_SHADER_REQUEST_CAPTURE_ONLY)
 // ---------------------------------------------------------------------------------------------------------------
-// Bundle 14: in-process shader translation (driver design). The policy, the cache, the crash markers, the reader and the engine are in garnet_xlate.h (host tests test-xlate.c and
-// test-xlate-corpus.sh run that very header); this is the glue. A spvcache miss in an ADMITTED APPLICATION (or an RDNA4M_ALLOW root tool with RDNA4M_TEST_INPROC=1) is translated inside the process by the
-// operating system's own LLVM (the bitcode reader, loaded on the first miss only) and Resources/libgarnetxlate.dylib (the LGPL translator), and installed in the user's cache directory
-// <confstr user cache dir>/org.garnet.xlate/<K>/. WindowServer NEVER applies: it keeps the precompiled spvcache plus the daemon and loads neither library.
-//   /private/tmp/garnet-noinproc      exists (or cannot be read) -> in-process translation OFF for the process (read once); the dump + daemon path is then exactly bundle 13's
-//   METAL2VULKAN_*                  any such variable in the environment -> OFF (several change the translator's output; the cache key does not cover them)
-//   RDNA4M_TEST_INPROC=1              (root + RDNA4M_ALLOW=1) -> a root tool translates in process (retires the add-air.py seeding root probes needed)
-//   RDNA4M_TEST_LLVM_LIB=<dylib>      (root + RDNA4M_ALLOW=1) -> that library is the bitcode reader (a second LLVM for host comparisons)
-//   RDNA4M_TEST_USERCACHE=<dir>       (root + RDNA4M_ALLOW=1) -> replaces confstr(_CS_DARWIN_USER_CACHE_DIR) as the parent of org.garnet.xlate
+// In-process ABI v4 shader translation (pure-Rust metal2vulkan-air + metal2vulkan, zero libLLVM).
+// Sole translator across Garnet, including WindowServer.
+//   /private/tmp/garnet-noinproc      exists -> in-process translation OFF for the process (read once)
+//   METAL2VULKAN_*                    any such variable in the environment -> OFF
+//   GARNET_TEST_INPROC=1              (root + GARNET_ALLOW=1) -> root tool translates in process
+//   GARNET_TEST_USERCACHE=<dir>       (root + GARNET_ALLOW=1) -> replaces confstr(_CS_DARWIN_USER_CACHE_DIR)
 // ---------------------------------------------------------------------------------------------------------------
 
-
-// Exact C ABI match for the metal2vulkan fork's garnetxlate/garnetxlate.h Stage 2 & Stage 3 exports.
-
 extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
-extern bool _dyld_get_shared_cache_uuid(uuid_t uuid);   // libdyld (dyld_priv.h): the UUID of the running dyld shared cache; it pins every library in it
 GARNET_INTERNAL RDNA4XlateState RDNA4XL = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static NSMutableSet<NSString *> *rdna4x_logged, *rdna4x_touched;   // guarded by RDNA4XL.mu
 static BOOL rdna4x_test_inproc(void) { const char *e = garnet_getenv("GARNET_TEST_INPROC", "RDNA4M_TEST_INPROC"); return rdna4_allow() && e && !strcmp(e, "1"); }
@@ -208,34 +201,27 @@ static void rdna4x_gate_read(void) {
     pthread_mutex_lock(&RDNA4XL.mu);
     if (!RDNA4XL.gateDone) {
         RDNA4XL.gateDone = 1;
-        if (!rdna4_is_ws()) {   // WindowServer never reads these: it never applies
-            struct stat st; const int rc = rdna4_sb_stat(RDNA4X_KILL_FILE, &st), er = errno;
-            const int admitted = atomic_load(&rdna4_app_admitted);
-            RDNA4XL.killed = rdna4x_killed_from_stat_for_app(rc, er, admitted);
-            RDNA4XL.envDirty = rdna4x_env_dirty(*_NSGetEnviron());
-            if (RDNA4XL.killed) RDNA4LOG_WARN("inproc: kill file " RDNA4X_KILL_FILE " %s: in-process translation is OFF for this process", rc == 0 ? "exists" : "could not be read (fail closed)");
-            if (RDNA4XL.envDirty) RDNA4LOG("inproc: a " RDNA4X_ENV_PREFIX "* variable is set: in-process translation is OFF for this process");
-        }
+        struct stat st; const int rc = rdna4_sb_stat(RDNA4X_KILL_FILE, &st), er = errno;
+        const int allowSandboxEperm = rdna4_is_ws() || atomic_load(&rdna4_app_admitted);
+        RDNA4XL.killed = rdna4x_killed_from_stat_for_app(rc, er, allowSandboxEperm);
+        RDNA4XL.envDirty = rdna4x_env_dirty(*_NSGetEnviron());
+        if (RDNA4XL.killed) RDNA4LOG_WARN("inproc: kill file " RDNA4X_KILL_FILE " %s: in-process translation is OFF for this process", rc == 0 ? "exists" : "could not be read (fail closed)");
+        if (RDNA4XL.envDirty) RDNA4LOG("inproc: a " RDNA4X_ENV_PREFIX "* variable is set: in-process translation is OFF for this process");
     }
     pthread_mutex_unlock(&RDNA4XL.mu);
 }
-// Does this process translate in process? (garnet_xlate.h rdna4x_applies; the admitted flag is set by rdna4_admit before any pipeline exists.)
 GARNET_INTERNAL BOOL rdna4x_active(void) {
     rdna4x_gate_read();
     return rdna4x_applies(rdna4_is_ws(), atomic_load(&rdna4_app_admitted), rdna4_allow(), rdna4x_test_inproc(), RDNA4XL.killed, RDNA4XL.envDirty) ? YES : NO;
 }
-GARNET_INTERNAL BOOL rdna4x_v4_active(void) {
-    return rdna4x_v4_enabled(rdna4_is_ws() ? 1 : 0, garnet_getenv("GARNET_XLATE_V4", NULL)) ? YES : NO;
-}
 static NSString *rdna4x_resources(void) { return [[NSBundle bundleForClass:[GarnetDevice class]] resourcePath]; }
-GARNET_INTERNAL NSString *rdna4x_xlib_path(void) { return [rdna4x_resources() stringByAppendingPathComponent:@RDNA4X_LIB_NAME]; }
+GARNET_INTERNAL NSString *rdna4x_xlib_path(void) { return [rdna4x_resources() stringByAppendingPathComponent:@RDNA4X_V4_LIB_NAME]; }
 static NSString *rdna4x_v4_xlib_path(void) {
-    const char *envPath = garnet_getenv("GARNET_XLATE_V4_LIB", NULL);
-    if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
-    NSString *v4Side = [rdna4x_resources() stringByAppendingPathComponent:@RDNA4X_V4_LIB_NAME];
-    struct stat st;
-    if (v4Side.length && lstat(v4Side.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) return v4Side;
-    return [rdna4x_resources() stringByAppendingPathComponent:@RDNA4X_V4_FALLBACK_LIB_NAME];
+    if (rdna4_allow()) {
+        const char *envPath = garnet_getenv("GARNET_XLATE_LIB", NULL);
+        if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
+    }
+    return rdna4x_xlib_path();
 }
 GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     pthread_mutex_lock(&RDNA4XL.mu);
@@ -254,6 +240,22 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     }
     pthread_mutex_unlock(&RDNA4XL.mu);
     return out;
+}
+GARNET_INTERNAL BOOL rdna4x_v4_profile_fingerprint(uint8_t out[32]) {
+    if (!out) return NO;
+    memset(out, 0, 32u);
+    if (!rdna4_radv_open(NULL) || !rdna4x_v4_ensure_xlib(NULL)) return NO;
+    pthread_mutex_lock(&RDNA4XL.mu);
+    if (!RDNA4XL.v4ProfileFpReady && RDNA4XL.v4Xlib.h && RDNA4XL.v4Xlib.profile_fingerprint) {
+        const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+        char fpErr[128] = "";
+        if (RDNA4XL.v4Xlib.profile_fingerprint(&prof, RDNA4XL.v4ProfileFp, fpErr, sizeof fpErr) == 0)
+            RDNA4XL.v4ProfileFpReady = 1;
+    }
+    const BOOL ok = RDNA4XL.v4ProfileFpReady != 0;
+    if (ok) memcpy(out, RDNA4XL.v4ProfileFp, 32u);
+    pthread_mutex_unlock(&RDNA4XL.mu);
+    return ok;
 }
 static void rdna4x_v4_setup_locked(void) {
     uint8_t xl[16]; memset(xl, 0, sizeof xl);
@@ -279,7 +281,7 @@ static void rdna4x_v4_setup_locked(void) {
     if (tier == 1 || tier == 2) {
         RDNA4XL.v4DirNS = [NSString stringWithUTF8String:RDNA4XL.v4Dir];
         RDNA4XL.v4DirState = 1;
-        RDNA4LOG("inproc v4: enabled for %s; isolated cache %s (key %s); pure-Rust AIR ingestion (no libLLVM)",
+        RDNA4LOG("inproc v4: enabled for %s; cache %s (key %s); pure-Rust AIR ingestion (no libLLVM)",
                  getprogname(), RDNA4XL.v4Dir, key);
         return;
     }
@@ -294,7 +296,7 @@ static void rdna4x_v4_setup_locked(void) {
              getprogname(), (unsigned)(RDNA4X_MEMCACHE_CAP >> 20), key);
 }
 static int rdna4x_v4_ensure_setup(void) {
-    if (!rdna4x_v4_active() || !rdna4x_active()) return -1;
+    if (!rdna4x_active()) return -1;
     if (!rdna4_radv_open(NULL)) return -1;
     if (!rdna4x_v4_ensure_xlib(NULL)) return -1;
     pthread_mutex_lock(&RDNA4XL.mu);
@@ -347,150 +349,6 @@ GARNET_INTERNAL BOOL rdna4x_v4_memcache_lookup(NSString *sha, NSData **outSpv, N
     }
     return YES;
 }
-GARNET_INTERNAL rdna4x_backend_capabilities rdna4_rt_xlate_caps(void) {
-    rdna4x_backend_capabilities caps = rdna4_query_caps();
-    if (RDNA4R.rtPositionFetch) caps.flags |= GARNETX_CAP_RT_POSITION_FETCH;
-    caps.flags |= GARNETX_CAP_RT_IFT_ABI_V2;
-    if (RDNA4R.accelStruct && RDNA4R.rayQuery && RDNA4R.bufferAddress) {
-        caps.flags |= GARNETX_CAP_RT_PRIMITIVE_DATA;
-        if (rdna4_rt_curves_enabled())
-            caps.flags |= GARNETX_CAP_RT_CURVES;
-        if (rdna4_rt_motion_enabled())
-            caps.flags |= GARNETX_CAP_RT_MOTION_BLUR;
-    }
-    if (RDNA4R.shaderInt64)
-        caps.flags |= GARNETX_CAP_NATIVE_INT64;
-    return caps;
-}
-// Sets up Tier-0 <DARWIN_USER_CACHE_DIR>/org.garnet.xlate/<K>, falling back to Tier-1
-// <DARWIN_USER_TEMP_DIR>/TemporaryItems/org.garnet.xlate/<K>, and finally Tier-2 bounded 64 MiB
-// process-local memory cache (dirState == 2) for strictly read-only sandboxes like WebKit.GPU.
-// Caller holds RDNA4XL.mu.
-static void rdna4x_setup_locked(void) {
-    uint8_t xl[16], rd[16]; memset(rd, 0, sizeof rd);
-    if (!rdna4x_file_uuid(rdna4x_xlib_path().fileSystemRepresentation, xl)) { RDNA4XL.dirState = -1; RDNA4LOG_WARN("inproc: %s is missing or has no LC_UUID: in-process translation is unavailable", RDNA4X_LIB_NAME); return; }
-    const char *rl = rdna4_allow() ? garnet_getenv("GARNET_TEST_LLVM_LIB", "RDNA4M_TEST_LLVM_LIB") : NULL;
-    if (rl && rl[0]) { if (!rdna4x_file_uuid(rl, rd)) memset(rd, 0, sizeof rd); }
-    else { uuid_t cu; if (_dyld_get_shared_cache_uuid(cu)) memcpy(rd, cu, 16); }   // the reader lives in the dyld shared cache (no file, not loaded yet): the cache's UUID pins it
-    char osv[64] = ""; size_t osn = sizeof osv; if (sysctlbyname("kern.osversion", osv, &osn, NULL, 0) != 0) osv[0] = 0;
-    uint8_t ov[CC_SHA256_DIGEST_LENGTH]; rdna4x_override_hash(ov);
-    if (!rdna4_is_ws() && RDNA4XL.v4Xlib.h && RDNA4XL.v4Xlib.translate_matmul2d && RDNA4XL.v4Xlib.profile_fingerprint) {
-        if (!RDNA4XL.v4ProfileFpReady) {
-            const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
-            char fpErr[128] = "";
-            if (RDNA4XL.v4Xlib.profile_fingerprint(&prof, RDNA4XL.v4ProfileFp, fpErr, sizeof fpErr) == 0)
-                RDNA4XL.v4ProfileFpReady = 1;
-        }
-        if (RDNA4XL.v4ProfileFpReady) {
-            CC_SHA256_CTX wmCtx;
-            CC_SHA256_Init(&wmCtx);
-            CC_SHA256_Update(&wmCtx, ov, sizeof ov);
-            CC_SHA256_Update(&wmCtx, RDNA4XL.v4ProfileFp, sizeof RDNA4XL.v4ProfileFp);
-            CC_SHA256_Final(ov, &wmCtx);
-        }
-    }
-    const rdna4x_backend_capabilities queryCaps = rdna4_rt_xlate_caps();
-    char key[17]; rdna4x_key_with_capabilities(key, xl, rd, ov, osv, &queryCaps);
-    char ucd[1024]; ucd[0] = 0;
-    const char *tu = rdna4_allow() ? garnet_getenv("GARNET_TEST_USERCACHE", "RDNA4M_TEST_USERCACHE") : NULL;
-    if (tu && tu[0]) snprintf(ucd, sizeof ucd, "%s", tu);
-    else { const size_t cn = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd); if (cn == 0 || cn > sizeof ucd) ucd[0] = 0; }
-    char utd[1024]; utd[0] = 0;
-    const char *tt = rdna4_allow() ? garnet_getenv("GARNET_TEST_USERTEMP", "RDNA4M_TEST_USERTEMP") : NULL;
-    if (tt && tt[0]) snprintf(utd, sizeof utd, "%s", tt);
-    else { const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd); if (tn == 0 || tn > sizeof utd) utd[0] = 0; }
-    const int tier = rdna4x_select_disk_cache(ucd, utd, key, RDNA4XL.dir, sizeof RDNA4XL.dir);
-    if (tier == 1 || tier == 2) {
-        RDNA4XL.dirNS = [NSString stringWithUTF8String:RDNA4XL.dir];
-        RDNA4XL.dirState = 1;
-        RDNA4LOG("inproc: enabled for %s (%s); cache %s (%s, key %s); reader: the OS's GPUCompiler libLLVM, loaded on the first miss",
-                 getprogname(), rdna4_is_ws() ? "WindowServer?!" : rdna4_allow() ? "root test" : "application",
-                 RDNA4XL.dir, tier == 2 ? "TemporaryItems fallback" : "user cache", key);
-        return;
-    }
-    if (!RDNA4XL.memcacheInit) {
-        rdna4x_memcache_init(&RDNA4XL.memcache, RDNA4X_MEMCACHE_CAP);
-        RDNA4XL.memcacheInit = 1;
-    }
-    strlcpy(RDNA4XL.dir, RDNA4X_MEMCACHE_DIR, sizeof RDNA4XL.dir);
-    RDNA4XL.dirNS = nil;
-    RDNA4XL.dirState = 2;
-    RDNA4LOG("inproc: enabled for %s (disk cache denied; using bounded %u MiB in-memory SPIR-V cache, key %s)",
-             getprogname(), (unsigned)(RDNA4X_MEMCACHE_CAP >> 20), key);
-}
-static int rdna4x_ensure_setup(void) {
-    if (!rdna4x_active()) return -1;
-    if (!rdna4_radv_open(NULL)) return -1;
-    if (!rdna4_is_ws()) (void)rdna4x_v4_ensure_xlib(NULL);
-    pthread_mutex_lock(&RDNA4XL.mu);
-    if (RDNA4XL.dirState == 0 ||
-        (RDNA4XL.dirState == -1 && RDNA4XL.dirTries < 3 && rdna4_now() >= RDNA4XL.dirNextNs)) {
-        RDNA4XL.dirTries++;
-        rdna4x_setup_locked();
-        if (RDNA4XL.dirState <= 0) RDNA4XL.dirNextNs = rdna4_now() + 2000000000ull;
-    }
-    const int st = RDNA4XL.dirState;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return st;
-}
-// The user cache directory K, or nil (not applicable, unavailable, or Tier-2 memory-only mode).
-GARNET_INTERNAL NSString *rdna4x_user_dir(void) {
-    if (rdna4x_ensure_setup() != 1) return nil;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    NSString *r = RDNA4XL.dirState == 1 ? RDNA4XL.dirNS : nil;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return r;
-}
-GARNET_INTERNAL BOOL rdna4x_memcache_active(void) {
-    return rdna4x_ensure_setup() == 2 ? YES : NO;
-}
-GARNET_INTERNAL BOOL rdna4x_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal) {
-    if (outSpv) *outSpv = nil;
-    if (outMeta) *outMeta = nil;
-    if (outRefusal) *outRefusal = nil;
-    if (!sha.length || !RDNA4XL.memcacheInit) return NO;
-    uint8_t *spvBuf = NULL, *metaBuf = NULL;
-    size_t spvLen = 0, metaLen = 0;
-    char errBuf[256] = "";
-    const int hit = rdna4x_memcache_get(&RDNA4XL.memcache, sha.UTF8String,
-                                        outSpv ? &spvBuf : NULL, &spvLen,
-                                        outMeta ? &metaBuf : NULL, &metaLen,
-                                        errBuf, sizeof errBuf);
-    if (hit < 0) {
-        if (outRefusal && errBuf[0]) *outRefusal = [NSString stringWithUTF8String:errBuf];
-        return NO;
-    }
-    if (hit <= 0) return NO;
-    if (outSpv && spvBuf && spvLen >= 20 && !(spvLen & 3))
-        *outSpv = [NSData dataWithBytesNoCopy:spvBuf length:spvLen freeWhenDone:YES];
-    else
-        free(spvBuf);
-    if (outMeta && metaBuf && metaLen) {
-        id j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:metaBuf length:metaLen freeWhenDone:YES] options:0 error:NULL];
-        if ([j isKindOfClass:[NSDictionary class]]) *outMeta = (NSDictionary *)j;
-    } else {
-        free(metaBuf);
-    }
-    return YES;
-}
-GARNET_INTERNAL BOOL rdna4x_memcache_store(NSString *sha, const void *spv, size_t spvLen, const void *meta, size_t metaLen) {
-    if (!sha.length || !RDNA4XL.memcacheInit) return NO;
-    return rdna4x_memcache_put(&RDNA4XL.memcache, sha.UTF8String, (const uint8_t *)spv, spvLen, (const uint8_t *)meta, metaLen) == 0 ? YES : NO;
-}
-// A translation that failed on I/O (the cache directory vanished: a sandboxed
-// application's container cache is materialised lazily, another key's cleanup
-// removes siblings, /private/var folders are purged) gets ONE more chance with
-// the directory rebuilt. Without this, one transient I/O miss leaves the pipeline
-// a permanent no-write placeholder: nothing retries the hot-swap watcher.
-static BOOL rdna4x_dir_recheck(void) {
-    if (!rdna4x_active() || !rdna4_radv_open(NULL)) return NO;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    RDNA4XL.dirState = 0; RDNA4XL.dirTries = 0; RDNA4XL.dirNextNs = 0;
-    rdna4x_setup_locked();
-    const BOOL ok = RDNA4XL.dirState == 1 || RDNA4XL.dirState == 2;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return ok;
-}
 static int rdna4x_sb_probe_fn(void *ctx) {
     (void)ctx;
     return sandbox_check(getpid(), NULL, 0);
@@ -505,7 +363,7 @@ GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
 }
 // Unsandboxed cache hits refresh modification time once per sha per process.
 GARNET_INTERNAL void rdna4x_touch_hit(NSString *path, NSString *sha) {
-    NSString *u = RDNA4XL.dirNS;
+    NSString *u = RDNA4XL.v4DirNS;
     if (!u || ![path hasPrefix:u] || rdna4x_sandboxed()) return;
     pthread_mutex_lock(&RDNA4XL.mu);
     if (!rdna4x_touched) rdna4x_touched = [NSMutableSet set];
@@ -513,14 +371,10 @@ GARNET_INTERNAL void rdna4x_touch_hit(NSString *path, NSString *sha) {
     pthread_mutex_unlock(&RDNA4XL.mu);
     if (first) { rdna4x_touch(path.fileSystemRepresentation); if ([path hasSuffix:@".spv"]) { NSString *m = [[path stringByDeletingPathExtension] stringByAppendingString:@".meta.json"]; rdna4x_touch(m.fileSystemRepresentation); } }
 }
-// ---- build 18 (P3): linked functions (linked functions) ----
-// A pipeline stage whose descriptor links functions (MTLLinkedFunctions.functions / privateFunctions / groups) is translated TOGETHER with them: garnetxlate's garnetx_translate_linked resolves the entry's direct
-// visible-function references (RenderBox's custom effects, Maps' magenta fragment) to the exact authored dependencies. The cache key is rdna4x_link_sha (entry + sorted dependencies), never the entry's sha alone.
-// The context is per THREAD and per creation call (thread-local, cleared by a cleanup scope): the lookups, the translation request and the hot-swap registration all run on the thread that creates the
-// pipeline, keyed by the entry function object, so no signature changed and a function linked differently in another descriptor never sees this one's key.
+// ---- linked functions context (per thread, per pipeline creation) ----
 @implementation RDNA4LinkCtx @end
 static __thread RDNA4LinkCtx * __unsafe_unretained rdna4_tl_lk[3];   // 0 vertex, 1 fragment, 2 kernel
-static __thread void *rdna4_tl_keep[3];                             // the +1 that keeps rdna4_tl_lk[i] alive until it is replaced or the scope ends
+static __thread void *rdna4_tl_keep[3];
 GARNET_INTERNAL void rdna4_lk_install(int slot, RDNA4LinkCtx *c) {
     if (rdna4_tl_keep[slot]) { CFRelease(rdna4_tl_keep[slot]); rdna4_tl_keep[slot] = NULL; }
     rdna4_tl_lk[slot] = nil;
@@ -594,318 +448,7 @@ GARNET_INTERNAL NSString *rdna4x_cached_refusal(NSString *dir, NSString *sha) {
     return reason.length ? reason : nil;
 }
 
-
-GARNET_INTERNAL void rdna4x_engine_prepare(void) {
-    pthread_mutex_lock(&RDNA4XL.mu);
-    if (!RDNA4XL.memcacheInit) {
-        rdna4x_memcache_init(&RDNA4XL.memcache, RDNA4X_MEMCACHE_CAP);
-        RDNA4XL.memcacheInit = 1;
-    }
-    if (!RDNA4XL.engineInit) {
-        const char *rl = rdna4_allow() ? garnet_getenv("GARNET_TEST_LLVM_LIB", "RDNA4M_TEST_LLVM_LIB") : NULL;
-        rdna4x_engine_init(&RDNA4XL.eng, NULL, NULL, rl, rdna4x_xlib_path().fileSystemRepresentation, RDNA4X_WORKER_STACK);
-        RDNA4XL.eng.lowerTranslatedArguments = RDNA4R.gpuArgumentTables;
-        RDNA4XL.eng.capabilities = rdna4_rt_xlate_caps();
-        rdna4x_engine_set_memcache(&RDNA4XL.eng, &RDNA4XL.memcache);
-        RDNA4XL.engineInit = 1;
-    }
-    pthread_mutex_unlock(&RDNA4XL.mu);
-}
-
-// Lazy translator library access for ICB render stage lowering and Metal 3 Stage 2 linking.
-GARNET_INTERNAL const rdna4x_xlib *rdna4x_ensure_xlib_raw(NSError **err) {
-    pthread_mutex_lock(&RDNA4XL.mu);
-    if (!RDNA4XL.icbXlib.h && !RDNA4XL.icbXlibTried) {
-        char ebuf[256] = "";
-        if (rdna4x_xlib_load(&RDNA4XL.icbXlib, rdna4x_xlib_path().fileSystemRepresentation, ebuf, sizeof ebuf) != 0) {
-            strlcpy(RDNA4XL.icbXlibErr, ebuf[0] ? ebuf : "failed to load libgarnetxlate.dylib", sizeof RDNA4XL.icbXlibErr);
-            memset(&RDNA4XL.icbXlib, 0, sizeof RDNA4XL.icbXlib);
-        } else {
-            *(void **)&RDNA4XL.detectStage = dlsym(RDNA4XL.icbXlib.h, "garnetx_detect_stage");
-            *(void **)&RDNA4XL.listExportedSymbols = dlsym(RDNA4XL.icbXlib.h, "garnetx_list_exported_symbols");
-            *(void **)&RDNA4XL.translateLinkedLibraries = dlsym(RDNA4XL.icbXlib.h, "garnetx_translate_linked_libraries");
-            *(void **)&RDNA4XL.translateStage3 = dlsym(RDNA4XL.icbXlib.h, "garnetx_translate_stage3");
-        }
-        RDNA4XL.icbXlibTried = 1;
-    }
-    const rdna4x_xlib *out = RDNA4XL.icbXlib.h ? &RDNA4XL.icbXlib : NULL;
-    if (!out && err) {
-        *err = rdna4_err(42, [NSString stringWithUTF8String:RDNA4XL.icbXlibErr[0] ? RDNA4XL.icbXlibErr : "libgarnetxlate.dylib unavailable"]);
-    }
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return out;
-}
-
-GARNET_INTERNAL const rdna4x_xlib *rdna4x_ensure_xlib(NSError **err) {
-    const rdna4x_xlib *out = rdna4x_ensure_xlib_raw(err);
-    if (out && !out->lower_icb_stage) {
-        if (err) *err = rdna4_err(42, @"libgarnetxlate.dylib lacks garnetx_lower_icb_stage");
-        return NULL;
-    }
-    return out;
-}
-
-GARNET_INTERNAL NSData *rdna4_rt_raygen_spv(NSData *spv, uint32_t flags) {
-    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
-    if (!library) return nil;
-    uint8_t *binary = NULL;
-    size_t length = 0;
-    typedef int (*LowerRtRaygen)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *);
-    LowerRtRaygen lowerRt = (LowerRtRaygen)dlsym(library->h, "garnetx_lower_rt_raygen");
-    if (lowerRt) {
-        if (lowerRt(spv.bytes, spv.length, flags, &binary, &length)) return nil;
-    } else if (flags == 0u) {
-        typedef int (*LowerTriangleTrace)(const uint8_t *, size_t, uint8_t **, size_t *);
-        LowerTriangleTrace lower = (LowerTriangleTrace)dlsym(library->h, "garnetx_lower_triangle_trace");
-        if (!lower || lower(spv.bytes, spv.length, &binary, &length)) return nil;
-    } else {
-        return nil;
-    }
-    NSData *result = [NSData dataWithBytes:binary length:length];
-    library->freep(binary, length);
-    return result;
-}
-
-__attribute__((unused)) GARNET_INTERNAL NSData *rdna4_triangle_trace_spv(NSData *spv) {
-    return rdna4_rt_raygen_spv(spv, 0u);
-}
-
-typedef struct {
-    const rdna4x_xlib *library;
-    int (*lower)(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
-    const uint8_t *bitcode;
-    size_t bitcodeLen;
-    const char *symbol;
-    uint32_t stageKind;
-    uint8_t *outBytes;
-    size_t outLen;
-} rdna4_rt_stage_work_t;
-
-static void *rdna4_rt_stage_worker(void *opaque) {
-    rdna4_rt_stage_work_t *w = (rdna4_rt_stage_work_t *)opaque;
-    char *text = NULL;
-    size_t length = 0;
-    if (rdna4x_module_to_llvm_text(w->bitcode, w->bitcodeLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                   &text, &length, NULL, 0) != RDNA4X_OK)
-        return NULL;
-    uint8_t *binary = NULL;
-    size_t outLen = 0;
-    char errBuf[256] = {0};
-    int rc = w->lower((const uint8_t *)text, length, (const uint8_t *)w->symbol, strlen(w->symbol),
-                      w->stageKind, &binary, &outLen, errBuf, sizeof(errBuf));
-    free(text);
-    if (rc == 0 && binary && outLen >= 20u && !(outLen & 3u)) {
-        w->outBytes = binary;
-        w->outLen = outLen;
-    } else if (binary) {
-        w->library->freep(binary, outLen);
-    }
-    return NULL;
-}
-
-GARNET_INTERNAL BOOL rdna4_rt_stage_symbols_available(void) {
-    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
-    if (!library || !library->h) return NO;
-    return dlsym(library->h, "garnetx_lower_rt_raygen") != NULL &&
-           dlsym(library->h, "garnetx_lower_rt_stage") != NULL;
-}
-
-GARNET_INTERNAL NSData *rdna4_rt_stage_spv_bytes(NSData *bitcode, NSString *name, uint32_t stageKind) {
-    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
-    if (!library || !bitcode.length || !name.length) return nil;
-    typedef int (*LowerRtStage)(const uint8_t *, size_t, const uint8_t *, size_t,
-                                uint32_t, uint8_t **, size_t *, char *, size_t);
-    LowerRtStage lower = (LowerRtStage)dlsym(library->h, "garnetx_lower_rt_stage");
-    if (!lower) return nil;
-    rdna4_rt_stage_work_t work = {
-        .library = library,
-        .lower = lower,
-        .bitcode = (const uint8_t *)bitcode.bytes,
-        .bitcodeLen = bitcode.length,
-        .symbol = name.UTF8String,
-        .stageKind = stageKind,
-    };
-    if (rdna4x_run_on_worker_stack(rdna4_rt_stage_worker, &work) != 0 || !work.outBytes || !work.outLen)
-        return nil;
-    NSData *result = [NSData dataWithBytes:work.outBytes length:work.outLen];
-    library->freep(work.outBytes, work.outLen);
-    return result;
-}
-
-__attribute__((unused)) GARNET_INTERNAL NSData *rdna4_rt_stage_spv(id function, uint32_t stageKind) {
-    if (!function) return nil;
-    NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil;
-    SEL bitcode = NSSelectorFromString(@"bitcodeData");
-    NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-    return rdna4_rt_stage_spv_bytes(bytes, name, stageKind);
-}
-
-typedef struct {
-    uint32_t (*profileFn)(const uint8_t *, size_t);
-    int (*triFn)(const uint8_t *, size_t);
-    const uint8_t *bitcode;
-    size_t bitcodeLen;
-    uint32_t profile;
-} rdna4_rt_profile_work_t;
-
-static void *rdna4_rt_profile_worker(void *opaque) {
-    rdna4_rt_profile_work_t *w = (rdna4_rt_profile_work_t *)opaque;
-    char *text = NULL;
-    size_t length = 0;
-    if (rdna4x_module_to_llvm_text(w->bitcode, w->bitcodeLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                   &text, &length, NULL, 0) != RDNA4X_OK)
-        return NULL;
-    if (w->profileFn) w->profile = w->profileFn((const uint8_t *)text, length);
-    else if (w->triFn) w->profile = w->triFn((const uint8_t *)text, length) == 1 ? 1u : 0u;
-    free(text);
-    return NULL;
-}
-
-GARNET_INTERNAL uint32_t rdna4_rt_pipeline_profile(id function, NSDictionary *metadata) {
-    RDNA4LinkCtx *lk = rdna4_lk_for(function);
-    if (lk) {
-        if (lk->dynlibs.count || lk->deps.count > lk->visibleFns.count ||
-            (!lk->intersectionFns.count && !lk->visibleFns.count))
-            return 0u;
-    } else {
-        id cachedProfile = metadata[@"rt_pipeline_profile"];
-        if ([cachedProfile isKindOfClass:[NSNumber class]]) {
-            return [cachedProfile unsignedIntValue];
-        }
-    }
-    const rdna4x_xlib *library = rdna4x_ensure_xlib_raw(NULL);
-    typedef uint32_t (*ProfileFn)(const uint8_t *, size_t);
-    ProfileFn profileFn = library ? (ProfileFn)dlsym(library->h, "garnetx_rt_pipeline_profile") : NULL;
-    if (profileFn) {
-        SEL bitcode = NSSelectorFromString(@"bitcodeData");
-        NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-        if (bytes.length) {
-            rdna4_rt_profile_work_t work = {
-                .profileFn = profileFn,
-                .bitcode = (const uint8_t *)bytes.bytes,
-                .bitcodeLen = bytes.length,
-            };
-            if (rdna4x_run_on_worker_stack(rdna4_rt_profile_worker, &work) == 0)
-                return work.profile;
-        }
-        return 0u;
-    }
-    if (lk) return 0u;
-    id cached = metadata[@"triangle_trace_eligible"];
-    if (cached) return [cached isEqual:@YES] ? 1u : 0u;
-    typedef int (*CheckTriangleTrace)(const uint8_t *, size_t);
-    CheckTriangleTrace check = library ? (CheckTriangleTrace)dlsym(library->h, "garnetx_triangle_trace_eligible") : NULL;
-    if (!check) return 0u;
-    SEL bitcode = NSSelectorFromString(@"bitcodeData");
-    NSData *bytes = [function respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode) : nil;
-    if (!bytes.length) return 0u;
-    rdna4_rt_profile_work_t work = {
-        .triFn = check,
-        .bitcode = (const uint8_t *)bytes.bytes,
-        .bitcodeLen = bytes.length,
-    };
-    if (rdna4x_run_on_worker_stack(rdna4_rt_profile_worker, &work) != 0) return 0u;
-    return work.profile;
-}
-
-__attribute__((unused)) GARNET_INTERNAL BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata) {
-    return (rdna4_rt_pipeline_profile(function, metadata) & (1u | 2u)) != 0u;
-}
-
-static BOOL rdna4x_ensure_stage2_xlib(const rdna4x_xlib **xlibOut,
-                                      rdna4x_list_exported_symbols_fn *listOut,
-                                      rdna4x_translate_linked_libraries_fn *translateOut,
-                                      NSError **err) {
-    const rdna4x_xlib *xl = rdna4x_ensure_xlib_raw(err);
-    if (!xl) return NO;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    rdna4x_list_exported_symbols_fn listFn = RDNA4XL.listExportedSymbols;
-    rdna4x_translate_linked_libraries_fn xlatFn = RDNA4XL.translateLinkedLibraries;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    if ((listOut && !listFn) || (translateOut && !xlatFn)) {
-        if (err) *err = rdna4_err(42, @"libgarnetxlate.dylib lacks Metal 3 Stage 2 dynamic library / VFT entry points");
-        return NO;
-    }
-    if (xlibOut) *xlibOut = xl;
-    if (listOut) *listOut = listFn;
-    if (translateOut) *translateOut = xlatFn;
-    return YES;
-}
-
-GARNET_INTERNAL BOOL rdna4x_stage2_symbols_available(void) {
-    const rdna4x_xlib *xl = NULL;
-    rdna4x_list_exported_symbols_fn listFn = NULL;
-    rdna4x_translate_linked_libraries_fn xlatFn = NULL;
-    return rdna4x_ensure_stage2_xlib(&xl, &listFn, &xlatFn, NULL);
-}
-
-// Resolves garnetx_translate_stage3 from libgarnetxlate.dylib without opening RADV.
-__attribute__((unused)) GARNET_INTERNAL BOOL rdna4x_ensure_stage3_xlib(
-    const rdna4x_xlib **xlibOut,
-    rdna4x_translate_stage3_fn *translateOut,
-    NSError **err)
-{
-    const rdna4x_xlib *xl = rdna4x_ensure_xlib_raw(err);
-    if (!xl) return NO;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    rdna4x_translate_stage3_fn fn = RDNA4XL.translateStage3;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    if (translateOut && !fn) {
-        if (err) *err = rdna4_err(42, @"libgarnetxlate.dylib lacks garnetx_translate_stage3 (Stage 3 RT/IFT/Mesh)");
-        return NO;
-    }
-    if (xlibOut) *xlibOut = xl;
-    if (translateOut) *translateOut = fn;
-    return fn != NULL;
-}
-
-__attribute__((unused)) static BOOL rdna4x_ensure_detect_stage_xlib(
-    const rdna4x_xlib **xlibOut,
-    rdna4x_detect_stage_fn *detectOut,
-    NSError **err)
-{
-    const rdna4x_xlib *xl = rdna4x_ensure_xlib_raw(err);
-    if (!xl) return NO;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    rdna4x_detect_stage_fn fn = RDNA4XL.detectStage;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    if (detectOut && !fn) {
-        if (err) *err = rdna4_err(42, @"libgarnetxlate.dylib lacks garnetx_detect_stage");
-        return NO;
-    }
-    if (xlibOut) *xlibOut = xl;
-    if (detectOut) *detectOut = fn;
-    return fn != NULL;
-}
-
-__attribute__((unused)) static BOOL rdna4x_stage3_symbols_available(void) {
-    const rdna4x_xlib *xl = NULL;
-    rdna4x_translate_stage3_fn xlatFn = NULL;
-    rdna4x_detect_stage_fn detFn = NULL;
-    return rdna4x_ensure_stage3_xlib(&xl, &xlatFn, NULL) &&
-           rdna4x_ensure_detect_stage_xlib(NULL, &detFn, NULL);
-}
-
-static const rdna4x_reader *rdna4x_ensure_stage2_reader(char *errBuf, size_t errCap) {
-    pthread_mutex_lock(&RDNA4XL.mu);
-    if (!RDNA4XL.stage2Reader.h && !RDNA4XL.stage2ReaderTried) {
-        const char *rl = rdna4_allow() ? garnet_getenv("GARNET_TEST_LLVM_LIB", "RDNA4M_TEST_LLVM_LIB") : NULL;
-        char ebuf[256] = "";
-        if (rdna4x_reader_load(&RDNA4XL.stage2Reader, RDNA4X_GPUC_BASE, (rl && rl[0]) ? rl : NULL, ebuf, sizeof ebuf) != 0) {
-            strlcpy(RDNA4XL.stage2ReaderErr, ebuf[0] ? ebuf : "failed to load GPUCompiler LLVM bitcode reader",
-                    sizeof RDNA4XL.stage2ReaderErr);
-            memset(&RDNA4XL.stage2Reader, 0, sizeof RDNA4XL.stage2Reader);
-        }
-        RDNA4XL.stage2ReaderTried = 1;
-    }
-    const rdna4x_reader *out = RDNA4XL.stage2Reader.h ? &RDNA4XL.stage2Reader : NULL;
-    if (!out && errBuf && errCap)
-        snprintf(errBuf, errCap, "%s", RDNA4XL.stage2ReaderErr[0] ? RDNA4XL.stage2ReaderErr : "LLVM bitcode reader unavailable");
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return out;
-}
-
-// Run LLVM bitcode parsing / metal2vulkan Stage 2 translation on a 64 MiB stack so async GCD callers never overflow.
+// Run ABI v4 pure-Rust translation on a 64 MiB worker stack so async GCD callers never overflow.
 GARNET_INTERNAL int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return -1;
@@ -917,79 +460,19 @@ GARNET_INTERNAL int rdna4x_run_on_worker_stack(void *(*fn)(void *), void *arg) {
     return pthread_join(th, NULL) == 0 ? 0 : -1;
 }
 
-GARNET_INTERNAL int rdna4x_module_to_llvm_text(const uint8_t *bytes, size_t len, uint32_t payloadKind,
-                                      char **outText, size_t *outLen, char *errBuf, size_t errCap) {
-    *outText = NULL;
-    *outLen = 0;
-    if (!bytes || len == 0) {
-        if (errBuf && errCap) snprintf(errBuf, errCap, "empty shader/library module payload");
-        return RDNA4X_E_CAP;
-    }
-    if (payloadKind == RDNA4DL_PAYLOAD_LLVM_IR) {
-        if (!rdna4x_ll_size_ok(len)) {
-            if (errBuf && errCap) snprintf(errBuf, errCap, "LLVM IR module (%zu bytes) outside cap", len);
-            return RDNA4X_E_CAP;
-        }
-        char *copy = (char *)malloc(len + 1u);
-        if (!copy) {
-            if (errBuf && errCap) snprintf(errBuf, errCap, "out of memory copying LLVM IR module");
-            return RDNA4X_E_IO;
-        }
-        memcpy(copy, bytes, len);
-        copy[len] = '\0';
-        *outText = copy;
-        *outLen = len;
-        return RDNA4X_OK;
-    }
-    if (payloadKind != RDNA4DL_PAYLOAD_AIR_BITCODE) {
-        if (errBuf && errCap) snprintf(errBuf, errCap, "unsupported dynamic library payload kind %u (expected AIR bitcode or LLVM IR)", payloadKind);
-        return RDNA4X_E_REFUSED;
-    }
-    if (!rdna4x_air_size_ok(len)) {
-        if (errBuf && errCap) snprintf(errBuf, errCap, "AIR bitcode module (%zu bytes) outside cap", len);
-        return RDNA4X_E_CAP;
-    }
-    const rdna4x_reader *rd = rdna4x_ensure_stage2_reader(errBuf, errCap);
-    if (!rd) return RDNA4X_E_UNAVAILABLE;
-    if (rdna4x_reader_print(rd, bytes, len, outText, outLen, errBuf, errCap) != 0 || !*outText)
-        return RDNA4X_E_READER;
-    if (!rdna4x_ll_size_ok(*outLen)) {
-        free(*outText); *outText = NULL; *outLen = 0;
-        if (errBuf && errCap) snprintf(errBuf, errCap, "disassembled LLVM IR text outside cap");
-        return RDNA4X_E_CAP;
-    }
-    return RDNA4X_OK;
-}
-
 typedef struct {
-    const rdna4x_xlib *xlib;
-    rdna4x_list_exported_symbols_fn listFn;
+    const rdna4x_v4_xlib *xlib;
     const uint8_t *bytes;
     size_t len;
-    uint32_t payloadKind;
     uint8_t *jsonOut;
     size_t jsonLen;
     int rc;
     char err[512];
-} rdna4x_list_syms_work_t;
+} rdna4x_v4_inspect_work_t;
 
-static void *rdna4x_list_syms_worker(void *opaque) {
-    rdna4x_list_syms_work_t *w = (rdna4x_list_syms_work_t *)opaque;
-    char *ll = NULL;
-    size_t llLen = 0;
-    int mrc = rdna4x_module_to_llvm_text(w->bytes, w->len, w->payloadKind, &ll, &llLen, w->err, sizeof w->err);
-    if (mrc != RDNA4X_OK) {
-        w->rc = mrc;
-        return NULL;
-    }
-    int frc = w->listFn((const uint8_t *)ll, llLen, &w->jsonOut, &w->jsonLen, w->err, sizeof w->err);
-    free(ll);
-    if (frc != 0) {
-        if (!w->err[0]) snprintf(w->err, sizeof w->err, "garnetx_list_exported_symbols returned %d", frc);
-        w->rc = RDNA4X_E_REFUSED;
-        return NULL;
-    }
-    w->rc = RDNA4X_OK;
+static void *rdna4x_v4_inspect_worker(void *opaque) {
+    rdna4x_v4_inspect_work_t *w = (rdna4x_v4_inspect_work_t *)opaque;
+    w->rc = w->xlib->inspect_air(w->bytes, w->len, &w->jsonOut, &w->jsonLen, w->err, sizeof w->err);
     return NULL;
 }
 
@@ -997,41 +480,45 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(const uint8_t *byte
                                                     NSArray<NSString *> **outSymbols, NSError **err) {
     if (outSymbols) *outSymbols = nil;
     if (err) *err = nil;
-    const rdna4x_xlib *xl = NULL;
-    rdna4x_list_exported_symbols_fn listFn = NULL;
-    if (!rdna4x_ensure_stage2_xlib(&xl, &listFn, NULL, err)) return NO;
+    if (!bytes || !rdna4x_air_size_ok(len) || payloadKind != RDNA4DL_PAYLOAD_AIR_BITCODE) {
+        if (err) *err = rdna4_err(42, @"ABI v4 symbol inspection requires AIR bitcode payload");
+        return NO;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl || !xl->inspect_air) return NO;
 
-    rdna4x_list_syms_work_t work;
+    rdna4x_v4_inspect_work_t work;
     memset(&work, 0, sizeof work);
     work.xlib = xl;
-    work.listFn = listFn;
     work.bytes = bytes;
     work.len = len;
-    work.payloadKind = payloadKind;
-    if (rdna4x_run_on_worker_stack(rdna4x_list_syms_worker, &work) != 0) {
-        if (err) *err = rdna4_err(42, @"failed to spawn worker thread for dynamic library symbol enumeration");
+    work.rc = -1;
+    if (rdna4x_run_on_worker_stack(rdna4x_v4_inspect_worker, &work) != 0) {
+        if (err) *err = rdna4_err(42, @"failed to spawn worker thread for AIR symbol inspection");
         return NO;
     }
-    if (work.rc != RDNA4X_OK || !work.jsonOut || work.jsonLen == 0) {
+    if (work.rc != 0 || !work.jsonOut || !work.jsonLen) {
         if (work.jsonOut) xl->freep(work.jsonOut, work.jsonLen);
-        if (err) *err = rdna4_err(42, [NSString stringWithUTF8String:work.err[0] ? work.err : "failed to enumerate dynamic library symbols"]);
+        if (err) *err = rdna4_err(42, [NSString stringWithUTF8String:work.err[0] ? work.err : "garnetx_v4_inspect_air failed"]);
         return NO;
     }
-    rdna4dl_container_t parsed;
-    rdna4dl_init(&parsed);
-    rdna4dl_status_t pst = rdna4dl_parse_symbols_json((const char *)work.jsonOut, work.jsonLen, &parsed);
+    id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:work.jsonOut length:work.jsonLen freeWhenDone:NO]
+                                             options:0 error:NULL];
     xl->freep(work.jsonOut, work.jsonLen);
-    if (pst != RDNA4DL_OK) {
-        rdna4dl_destroy(&parsed);
-        if (err) *err = rdna4_err(42, [NSString stringWithFormat:@"invalid exported symbols JSON: %s", rdna4dl_status_str(pst)]);
+    if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"entries"] isKindOfClass:[NSArray class]]) {
+        if (err) *err = rdna4_err(42, @"invalid AIR inspection JSON from ABI v4 translator");
         return NO;
     }
-    NSMutableArray<NSString *> *syms = [NSMutableArray arrayWithCapacity:parsed.symbol_count];
-    for (uint32_t i = 0; i < parsed.symbol_count; i++) {
-        NSString *s = [NSString stringWithUTF8String:parsed.symbols[i]];
-        if (s) [syms addObject:s];
+    NSMutableArray<NSString *> *syms = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id entry in (NSArray *)obj[@"entries"]) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *nm = entry[@"name"];
+        if ([nm isKindOfClass:[NSString class]] && nm.length && ![seen containsObject:nm]) {
+            [seen addObject:nm];
+            [syms addObject:nm];
+        }
     }
-    rdna4dl_destroy(&parsed);
     if (outSymbols) *outSymbols = syms;
     return YES;
 }
@@ -1059,580 +546,6 @@ __attribute__((unused)) GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictio
         return NO;
     }
     return YES;
-}
-
-typedef struct {
-    const rdna4x_xlib *xlib;
-    rdna4x_detect_stage_fn detectFn;
-    const uint8_t *bytes;
-    size_t len;
-    uint32_t payloadKind;
-    uint32_t stageKind;
-    int rc;
-    char err[512];
-} rdna4x_detect_stage_work_t;
-
-static void *rdna4x_detect_stage_worker(void *opaque) {
-    rdna4x_detect_stage_work_t *w = (rdna4x_detect_stage_work_t *)opaque;
-    char *ll = NULL;
-    size_t llLen = 0;
-    int mrc = rdna4x_module_to_llvm_text(w->bytes, w->len, w->payloadKind, &ll, &llLen, w->err, sizeof w->err);
-    if (mrc != RDNA4X_OK) {
-        w->rc = mrc;
-        return NULL;
-    }
-    int drc = w->detectFn((const uint8_t *)ll, llLen, &w->stageKind, w->err, sizeof w->err);
-    free(ll);
-    if (drc != 0) {
-        if (!w->err[0]) snprintf(w->err, sizeof w->err, "garnetx_detect_stage returned %d", drc);
-        w->rc = RDNA4X_E_REFUSED;
-        return NULL;
-    }
-    w->rc = RDNA4X_OK;
-    return NULL;
-}
-
-__attribute__((unused)) static BOOL rdna4x_detect_stage_for_module(const uint8_t *bytes, size_t len, uint32_t payloadKind,
-                                                                   uint32_t *outStageKind, NSError **err) {
-    if (outStageKind) *outStageKind = 0u;
-    if (err) *err = nil;
-    const rdna4x_xlib *xl = NULL;
-    rdna4x_detect_stage_fn detectFn = NULL;
-    if (!rdna4x_ensure_detect_stage_xlib(&xl, &detectFn, err)) return NO;
-
-    rdna4x_detect_stage_work_t work;
-    memset(&work, 0, sizeof work);
-    work.xlib = xl;
-    work.detectFn = detectFn;
-    work.bytes = bytes;
-    work.len = len;
-    work.payloadKind = payloadKind;
-    if (rdna4x_run_on_worker_stack(rdna4x_detect_stage_worker, &work) != 0) {
-        if (err) *err = rdna4_err(42, @"failed to spawn worker thread for stage detection");
-        return NO;
-    }
-    if (work.rc != RDNA4X_OK) {
-        if (err) *err = rdna4_err(42, [NSString stringWithUTF8String:work.err[0] ? work.err : "failed to detect shader stage"]);
-        return NO;
-    }
-    if (outStageKind) *outStageKind = work.stageKind;
-    return YES;
-}
-
-
-typedef struct {
-    const rdna4x_xlib *xlib;
-    rdna4x_translate_linked_libraries_fn translateFn;
-    rdna4x_translate_stage3_fn translateStage3Fn;
-    const char *dir;
-    const char *sha;
-    const char *fname;
-    const uint8_t *entryAir;
-    size_t entryAirLen;
-    const rdna4x_stage2_in_t *deps;
-    size_t ndeps;
-    const rdna4x_stage2_in_t *dynlibs;
-    size_t ndynlibs;
-    const rdna4x_stage2_in_t *vis;
-    size_t nvis;
-    const rdna4x_stage2_in_t *ift;
-    size_t nift;
-    int useStage3;
-    rdna4x_backend_capabilities caps;
-    int lowerArgs;
-    uint8_t *outSpv;
-    size_t outSpvLen;
-    uint8_t *outMeta;
-    size_t outMetaLen;
-    int rc;
-    char err[512];
-} rdna4x_stage2_work_t;
-
-static void *rdna4x_stage2_worker(void *opaque) {
-    rdna4x_stage2_work_t *w = (rdna4x_stage2_work_t *)opaque;
-    char path[RDNA4X_PATH_MAX], failPath[RDNA4X_PATH_MAX];
-    path[0] = 0; failPath[0] = 0;
-
-    if (!w->entryAir || !rdna4x_air_size_ok(w->entryAirLen)) {
-        snprintf(w->err, sizeof w->err, "entry function bitcode size outside caps");
-        w->rc = RDNA4X_E_CAP;
-        return NULL;
-    }
-    if (!rdna4x_sha_ok(w->sha) || !w->dir || !w->dir[0]) {
-        snprintf(w->err, sizeof w->err, "bad Stage 2 cache sha or directory");
-        w->rc = RDNA4X_E_IO;
-        return NULL;
-    }
-    if (w->ndeps > RDNA4X_MAX_DEPS || w->ndynlibs > RDNA4X_MAX_DEPS || w->nvis > RDNA4X_MAX_DEPS || w->nift > RDNA4X_MAX_DEPS) {
-        snprintf(w->err, sizeof w->err, "Stage 2/3 linkage count exceeds cap (%u)", RDNA4X_MAX_DEPS);
-        w->rc = RDNA4X_E_CAP;
-        return NULL;
-    }
-
-    const int memOnly = rdna4x_is_mem_dir(w->dir);
-    if (!memOnly) {
-        switch (rdna4x_probe(w->dir, w->sha)) {
-        case RDNA4X_PL_SKIP_CRASH:
-        case RDNA4X_PL_PROMOTE_THEN_SKIP:
-            snprintf(w->err, sizeof w->err, "a Stage 2 translation of this shader crashed a process before (.crash)");
-            w->rc = RDNA4X_E_SKIP_CRASH;
-            return NULL;
-        case RDNA4X_PL_SKIP_FAIL:
-            snprintf(w->err, sizeof w->err, "the Stage 2 translator refused this shader before (.fail)");
-            w->rc = RDNA4X_E_SKIP_FAIL;
-            return NULL;
-        case RDNA4X_PL_SKIP_LIVE:
-            snprintf(w->err, sizeof w->err, "another process is translating this Stage 2 shader");
-            w->rc = RDNA4X_E_SKIP_LIVE;
-            return NULL;
-        default:
-            break;
-        }
-
-        int mk = rdna4x_marker_create(w->dir, w->sha);
-        if (mk < 0) {
-            char parent[RDNA4X_PATH_MAX], key[17];
-            const char *slash = strrchr(w->dir, '/');
-            const size_t pl = slash ? (size_t)(slash - w->dir) : 0;
-            const size_t kl = slash ? strlen(slash + 1) : 0;
-            if (slash && pl > 0 && pl < sizeof parent && kl == 16 && kl < sizeof key) {
-                memcpy(parent, w->dir, pl); parent[pl] = 0;
-                memcpy(key, slash + 1, kl + 1);
-                if (rdna4x_key_ok(key) && rdna4x_prepare_dirs(parent, w->dir, key) == 0)
-                    mk = rdna4x_marker_create(w->dir, w->sha);
-            }
-        }
-        if (mk == 1) {
-            snprintf(w->err, sizeof w->err, "another process is translating this Stage 2 shader");
-            w->rc = RDNA4X_E_SKIP_LIVE;
-            return NULL;
-        }
-        if (mk != 0) {
-            snprintf(w->err, sizeof w->err, "cannot create Stage 2 crash marker in %s: %s", w->dir, strerror(mk < 0 ? -mk : EIO));
-            w->rc = RDNA4X_E_IO;
-            return NULL;
-        }
-        (void)rdna4x_file_path(failPath, sizeof failPath, w->dir, w->sha, RDNA4X_EXT_FAIL);
-    }
-
-    char *entryLl = NULL; size_t entryLlLen = 0;
-    char **depTexts = NULL, **libTexts = NULL, **visTexts = NULL, **iftTexts = NULL;
-    rdna4x_cdep *cdeps = NULL, *cvis = NULL;
-    rdna4x_cdynlib *clibs = NULL;
-    rdna4x_cift_fn *cift = NULL;
-    uint8_t *spv = NULL, *meta = NULL;
-    size_t spvLen = 0, metaLen = 0;
-    int rc = RDNA4X_OK;
-    size_t totalLl = 0;
-
-    rc = rdna4x_module_to_llvm_text(w->entryAir, w->entryAirLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                    &entryLl, &entryLlLen, w->err, sizeof w->err);
-    if (rc != RDNA4X_OK) goto refused;
-    totalLl = entryLlLen;
-
-    if (w->ndeps) {
-        depTexts = (char **)calloc(w->ndeps, sizeof *depTexts);
-        cdeps = (rdna4x_cdep *)calloc(w->ndeps, sizeof *cdeps);
-        if (!depTexts || !cdeps) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->ndeps; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->deps[i].bytes, w->deps[i].len, w->deps[i].kind,
-                                            &depTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto refused;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "Stage 2 linked LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto refused;
-            }
-            cdeps[i].symbol = (const uint8_t *)w->deps[i].name;
-            cdeps[i].symbol_len = strlen(w->deps[i].name);
-            cdeps[i].ll = (const uint8_t *)depTexts[i];
-            cdeps[i].ll_len = tlen;
-        }
-    }
-    if (w->ndynlibs) {
-        libTexts = (char **)calloc(w->ndynlibs, sizeof *libTexts);
-        clibs = (rdna4x_cdynlib *)calloc(w->ndynlibs, sizeof *clibs);
-        if (!libTexts || !clibs) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->ndynlibs; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->dynlibs[i].bytes, w->dynlibs[i].len, w->dynlibs[i].kind,
-                                            &libTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto refused;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "Stage 2 dynamic library LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto refused;
-            }
-            clibs[i].name = (const uint8_t *)w->dynlibs[i].name;
-            clibs[i].name_len = strlen(w->dynlibs[i].name);
-            clibs[i].ll = (const uint8_t *)libTexts[i];
-            clibs[i].ll_len = tlen;
-        }
-    }
-    if (w->nvis) {
-        visTexts = (char **)calloc(w->nvis, sizeof *visTexts);
-        cvis = (rdna4x_cdep *)calloc(w->nvis, sizeof *cvis);
-        if (!visTexts || !cvis) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->nvis; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->vis[i].bytes, w->vis[i].len, w->vis[i].kind,
-                                            &visTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto refused;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "Stage 2 visible function LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto refused;
-            }
-            cvis[i].symbol = (const uint8_t *)w->vis[i].name;
-            cvis[i].symbol_len = strlen(w->vis[i].name);
-            cvis[i].ll = (const uint8_t *)visTexts[i];
-            cvis[i].ll_len = tlen;
-        }
-    }
-    if (w->nift) {
-        iftTexts = (char **)calloc(w->nift, sizeof *iftTexts);
-        cift = (rdna4x_cift_fn *)calloc(w->nift, sizeof *cift);
-        if (!iftTexts || !cift) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->nift; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->ift[i].bytes, w->ift[i].len, w->ift[i].kind,
-                                            &iftTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto refused;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "Stage 3 intersection function LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto refused;
-            }
-            uint32_t iftKind = RDNA4RTR_IFT_KIND_BOUNDING_BOX;
-            if (!rdna4rtr_infer_ift_kind_from_ir(iftTexts[i], tlen, w->ift[i].name, &iftKind)) {
-                snprintf(w->err, sizeof w->err, "cannot infer intersection function kind (bounding_box vs triangle) for '%s'",
-                         w->ift[i].name ? w->ift[i].name : "?");
-                rc = RDNA4X_E_REFUSED;
-                goto refused;
-            }
-            cift[i].symbol = (const uint8_t *)w->ift[i].name;
-            cift[i].symbol_len = strlen(w->ift[i].name);
-            cift[i].ll = (const uint8_t *)iftTexts[i];
-            cift[i].ll_len = tlen;
-            cift[i].kind = iftKind;
-        }
-    }
-
-    {
-        const uint32_t *loc = rdna4x_local_for(w->fname);
-        int tr;
-        if (w->useStage3 || w->nift > 0) {
-            if (!w->translateStage3Fn) {
-                snprintf(w->err, sizeof w->err, "libgarnetxlate.dylib lacks garnetx_translate_stage3");
-                rc = RDNA4X_E_UNAVAILABLE;
-                goto refused;
-            }
-            tr = w->translateStage3Fn((const uint8_t *)entryLl, entryLlLen, loc,
-                                      cdeps, w->ndeps, clibs, w->ndynlibs, cvis, w->nvis,
-                                      cift, w->nift, &w->caps, &spv, &spvLen, &meta, &metaLen, w->err, sizeof w->err);
-        } else {
-            tr = w->translateFn((const uint8_t *)entryLl, entryLlLen, loc,
-                                cdeps, w->ndeps, clibs, w->ndynlibs, cvis, w->nvis,
-                                &w->caps, &spv, &spvLen, &meta, &metaLen, w->err, sizeof w->err);
-        }
-        if (tr != 0) {
-            if (!w->err[0]) snprintf(w->err, sizeof w->err, "%s returned %d",
-                                     (w->useStage3 || w->nift > 0) ? "garnetx_translate_stage3" : "garnetx_translate_linked_libraries", tr);
-            rc = RDNA4X_E_REFUSED;
-            goto refused;
-        }
-    }
-    if (!spv || !meta || !rdna4x_spv_size_ok(spvLen) || !rdna4x_meta_size_ok(metaLen)) {
-        snprintf(w->err, sizeof w->err, "Stage 2/3 SPIR-V (%zu B) / meta (%zu B) outside caps", spvLen, metaLen);
-        rc = RDNA4X_E_CAP;
-        goto refused;
-    }
-    if (w->lowerArgs && w->xlib->lower_arguments_with_capabilities) {
-        uint8_t *code = NULL, *json = NULL;
-        size_t codeLen = 0, jsonLen = 0;
-        int lr = w->xlib->lower_arguments_with_capabilities(spv, spvLen, meta, metaLen,
-                                                            &code, &codeLen, &json, &jsonLen,
-                                                            w->err, sizeof w->err, &w->caps);
-        w->xlib->freep(spv, spvLen); w->xlib->freep(meta, metaLen);
-        spv = code; spvLen = codeLen; meta = json; metaLen = jsonLen;
-        if (lr != 0) {
-            if (!w->err[0]) snprintf(w->err, sizeof w->err, "Stage 2 GPU argument lowering returned %d", lr);
-            rc = RDNA4X_E_REFUSED;
-            goto refused;
-        }
-        if (!spv || !meta || !rdna4x_spv_size_ok(spvLen) || !rdna4x_meta_size_ok(metaLen)) {
-            snprintf(w->err, sizeof w->err, "Stage 2 argument postpass output outside caps");
-            rc = RDNA4X_E_CAP;
-            goto refused;
-        }
-    }
-
-    // Publish .meta.json FIRST, .spv LAST (matches rdna4x_process_job contract) when disk cache is active.
-    if (!memOnly) {
-        if (!rdna4x_file_path(path, sizeof path, w->dir, w->sha, RDNA4X_EXT_META) ||
-            rdna4x_write_atomic(path, meta, metaLen) != 0) {
-            snprintf(w->err, sizeof w->err, "cannot write Stage 2 meta file");
-            rc = RDNA4X_E_IO;
-            goto done;
-        }
-        if (!rdna4x_file_path(path, sizeof path, w->dir, w->sha, RDNA4X_EXT_SPV) ||
-            rdna4x_write_atomic(path, spv, spvLen) != 0) {
-            snprintf(w->err, sizeof w->err, "cannot write Stage 2 spv file");
-            rc = RDNA4X_E_IO;
-            goto done;
-        }
-    }
-    w->outSpv = (uint8_t *)malloc(spvLen);
-    w->outMeta = (uint8_t *)malloc(metaLen);
-    if (w->outSpv && w->outMeta) {
-        memcpy(w->outSpv, spv, spvLen); w->outSpvLen = spvLen;
-        memcpy(w->outMeta, meta, metaLen); w->outMetaLen = metaLen;
-    } else {
-        free(w->outSpv); w->outSpv = NULL; w->outSpvLen = 0;
-        free(w->outMeta); w->outMeta = NULL; w->outMetaLen = 0;
-        snprintf(w->err, sizeof w->err, "out of memory copying Stage 2 translation outputs");
-        rc = RDNA4X_E_IO;
-    }
-    goto done;
-
-refused:
-    if (!memOnly && failPath[0] && w->err[0]) (void)rdna4x_write_atomic(failPath, w->err, strlen(w->err));
-done:
-    free(entryLl);
-    if (depTexts) { for (size_t i = 0; i < w->ndeps; i++) free(depTexts[i]); free(depTexts); }
-    if (libTexts) { for (size_t i = 0; i < w->ndynlibs; i++) free(libTexts[i]); free(libTexts); }
-    if (visTexts) { for (size_t i = 0; i < w->nvis; i++) free(visTexts[i]); free(visTexts); }
-    if (iftTexts) { for (size_t i = 0; i < w->nift; i++) free(iftTexts[i]); free(iftTexts); }
-    free(cdeps); free(clibs); free(cvis); free(cift);
-    if (spv) w->xlib->freep(spv, spvLen);
-    if (meta) w->xlib->freep(meta, metaLen);
-    if (!memOnly) {
-        rdna4x_marker_remove(w->dir, w->sha);
-        if (rc == RDNA4X_OK) {
-            rdna4x_retry_remove(w->dir, w->sha);
-            (void)rdna4x_trim_dir(w->dir, RDNA4X_CACHE_CAP);
-        }
-    }
-    w->rc = rc;
-    return NULL;
-}
-
-static BOOL rdna4x_translate_stage2_to_cache(NSString *dir, NSString *sha, NSString *name, const char *role,
-                                             NSData *entryAir, RDNA4LinkCtx *lk, uint32_t rasterSamples,
-                                             NSData **outSpv, NSDictionary **outMeta,
-                                             rdna4vft_reflection_t *outVft, NSError **error) {
-    if (outSpv) *outSpv = nil;
-    if (outMeta) *outMeta = nil;
-    if (outVft) rdna4vft_refl_init(outVft);
-    if (error) *error = nil;
-    if (lk && lk->linkageError) {
-        if (error) *error = lk->linkageError;
-        return NO;
-    }
-    if (!dir.length || !sha.length || !entryAir.length) {
-        rdna4x_translation_error(error, role, name, sha, RDNA4X_E_CAP, @"missing Stage 2 translation inputs");
-        return NO;
-    }
-
-    const BOOL memOnly = rdna4x_is_mem_dir(dir.fileSystemRepresentation) ? YES : NO;
-    char spvp[RDNA4X_PATH_MAX], metap[RDNA4X_PATH_MAX];
-    struct stat sb;
-    if (memOnly) {
-        NSData *cachedSpv = nil; NSDictionary *cachedMeta = nil; NSString *refused = nil;
-        if (rdna4x_memcache_lookup(sha, &cachedSpv, &cachedMeta, &refused) && cachedSpv.length >= 20 && !(cachedSpv.length & 3) && cachedMeta) {
-            if (outVft) {
-                NSData *mdata = [NSJSONSerialization dataWithJSONObject:cachedMeta options:0 error:NULL];
-                if (!mdata.length || rdna4vft_parse_reflection_json((const char *)mdata.bytes, mdata.length, outVft) != RDNA4VFT_OK) { rdna4vft_refl_destroy(outVft); rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED, @"cached visible_function_tables metadata invalid"); return NO; }
-            }
-            if (outSpv) *outSpv = cachedSpv;
-            if (outMeta) *outMeta = cachedMeta;
-            return YES;
-        }
-        if (refused.length) {
-            rdna4x_translation_error(error, role, name, sha, RDNA4X_E_SKIP_FAIL, refused);
-            return NO;
-        }
-    } else if (rdna4x_file_path(spvp, sizeof spvp, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_SPV) &&
-        stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode)) {
-        NSData *cachedSpv = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:spvp]];
-        NSDictionary *cachedMeta = nil;
-        BOOL metaReady = NO;
-        if (rdna4x_file_path(metap, sizeof metap, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_META)) {
-            NSData *mdata = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metap]];
-            if (mdata.length) {
-                id obj = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:NULL];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    cachedMeta = (NSDictionary *)obj;
-                    if (outVft) {
-                        rdna4vft_status_t vst = rdna4vft_parse_reflection_json((const char *)mdata.bytes, mdata.length, outVft);
-                        if (vst != RDNA4VFT_OK) {
-                            rdna4vft_refl_destroy(outVft);
-                            rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED,
-                                [NSString stringWithFormat:@"cached visible_function_tables metadata invalid: %s", rdna4vft_status_str(vst)]);
-                            return NO;
-                        }
-                    }
-                    metaReady = YES;
-                }
-            }
-        }
-        if (cachedSpv.length >= 20 && !(cachedSpv.length & 3) && metaReady) {
-            if (outSpv) *outSpv = cachedSpv;
-            if (outMeta) *outMeta = cachedMeta;
-            return YES;
-        }
-        if (outVft) rdna4vft_refl_destroy(outVft);
-    }
-
-    const BOOL wantStage3 = (lk && (lk->useStage3 || lk->intersectionFns.count > 0));
-    const rdna4x_xlib *xl = NULL;
-    rdna4x_translate_linked_libraries_fn translateFn = NULL;
-    rdna4x_translate_stage3_fn translateStage3Fn = NULL;
-    NSError *xerr = nil;
-    if (wantStage3) {
-        if (!rdna4x_ensure_stage3_xlib(&xl, &translateStage3Fn, &xerr)) {
-            rdna4x_translation_error(error, role, name, sha, RDNA4X_E_UNAVAILABLE, xerr.localizedDescription);
-            return NO;
-        }
-    } else if (!rdna4x_ensure_stage2_xlib(&xl, NULL, &translateFn, &xerr)) {
-        rdna4x_translation_error(error, role, name, sha, RDNA4X_E_UNAVAILABLE, xerr.localizedDescription);
-        return NO;
-    }
-
-    NSUInteger nd = lk ? lk->deps.count : 0;
-    NSUInteger nl = lk ? lk->dynlibs.count : 0;
-    NSUInteger nv = lk ? lk->visibleFns.count : 0;
-    NSUInteger ni = lk ? lk->intersectionFns.count : 0;
-    rdna4x_stage2_in_t *inDeps = nd ? (rdna4x_stage2_in_t *)calloc(nd, sizeof *inDeps) : NULL;
-    rdna4x_stage2_in_t *inLibs = nl ? (rdna4x_stage2_in_t *)calloc(nl, sizeof *inLibs) : NULL;
-    rdna4x_stage2_in_t *inVis  = nv ? (rdna4x_stage2_in_t *)calloc(nv, sizeof *inVis)  : NULL;
-    rdna4x_stage2_in_t *inIft  = ni ? (rdna4x_stage2_in_t *)calloc(ni, sizeof *inIft)  : NULL;
-    if ((nd && !inDeps) || (nl && !inLibs) || (nv && !inVis) || (ni && !inIft)) {
-        free(inDeps); free(inLibs); free(inVis); free(inIft);
-        rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"out of memory preparing Stage 2/3 linkage");
-        return NO;
-    }
-    for (NSUInteger i = 0; i < nd; i++) {
-        NSDictionary *d = lk->deps[i];
-        NSData *bc = d[@"bc"];
-        inDeps[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)bc.bytes, bc.length, RDNA4DL_PAYLOAD_AIR_BITCODE };
-    }
-    for (NSUInteger i = 0; i < nl; i++) {
-        NSDictionary *d = lk->dynlibs[i];
-        NSData *mod = d[@"data"];
-        inLibs[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)mod.bytes, mod.length, (uint32_t)[d[@"kind"] unsignedIntValue] };
-    }
-    for (NSUInteger i = 0; i < nv; i++) {
-        NSDictionary *d = lk->visibleFns[i];
-        NSData *bc = d[@"bc"];
-        inVis[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)bc.bytes, bc.length, RDNA4DL_PAYLOAD_AIR_BITCODE };
-    }
-    for (NSUInteger i = 0; i < ni; i++) {
-        NSDictionary *d = lk->intersectionFns[i];
-        NSData *bc = d[@"bc"];
-        inIft[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)bc.bytes, bc.length, RDNA4DL_PAYLOAD_AIR_BITCODE };
-    }
-
-    const uint64_t t0 = rdna4_now();
-    rdna4x_stage2_work_t work;
-    memset(&work, 0, sizeof work);
-    work.xlib = xl;
-    work.translateFn = translateFn;
-    work.translateStage3Fn = translateStage3Fn;
-    work.dir = dir.fileSystemRepresentation;
-    work.sha = sha.UTF8String;
-    work.fname = name.UTF8String;
-    work.entryAir = (const uint8_t *)entryAir.bytes;
-    work.entryAirLen = entryAir.length;
-    work.deps = inDeps; work.ndeps = nd;
-    work.dynlibs = inLibs; work.ndynlibs = nl;
-    work.vis = inVis; work.nvis = nv;
-    work.ift = inIft; work.nift = ni;
-    work.useStage3 = wantStage3 ? 1 : 0;
-    work.caps = rdna4_rt_xlate_caps();
-    work.caps.flags |= garnetx_cap_raster_samples(rasterSamples);
-    work.lowerArgs = RDNA4R.gpuArgumentTables ? 1 : 0;
-
-    int rc = RDNA4X_E_IO;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        free(work.outSpv); work.outSpv = NULL; work.outSpvLen = 0;
-        free(work.outMeta); work.outMeta = NULL; work.outMetaLen = 0;
-        work.err[0] = 0;
-        work.dir = dir.fileSystemRepresentation;
-        if (rdna4x_run_on_worker_stack(rdna4x_stage2_worker, &work) != 0) {
-            snprintf(work.err, sizeof work.err, "failed to spawn Stage 2/3 translation worker thread");
-            rc = RDNA4X_E_IO;
-            break;
-        }
-        rc = work.rc;
-        if (rc != RDNA4X_E_IO || !rdna4x_dir_recheck()) break;
-        dir = rdna4x_user_dir() ?: (rdna4x_memcache_active() ? @RDNA4X_MEMCACHE_DIR : dir);
-        RDNA4LOG("inproc Stage 2/3 RETRY %s '%s' %s: cache directory rebuilt after: %s", role, name.UTF8String, sha.UTF8String, work.err);
-    }
-    free(inDeps); free(inLibs); free(inVis); free(inIft);
-
-    const double ms = (double)(rdna4_now() - t0) / 1e6;
-    if (rc == RDNA4X_OK) {
-        RDNA4LOG("inproc Stage %d OK %s '%s' %s: translated in %.0f ms (deps=%lu dynlibs=%lu visible=%lu intersection=%lu)",
-                 wantStage3 ? 3 : 2, role, name.UTF8String, sha.UTF8String, ms, (unsigned long)nd, (unsigned long)nl, (unsigned long)nv, (unsigned long)ni);
-        BOOL okOut = YES;
-        NSData *spvObj = nil;
-        NSDictionary *metaDict = nil;
-        if (!work.outSpv || work.outSpvLen < 20 || (work.outSpvLen & 3) || !work.outMeta || !work.outMetaLen) {
-            rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"Stage 2 translation produced empty or unaligned outputs");
-            okOut = NO;
-        }
-        if (okOut && outSpv) {
-            spvObj = [NSData dataWithBytes:work.outSpv length:work.outSpvLen];
-            if (!spvObj.length) {
-                rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"out of memory copying Stage 2 SPIR-V data");
-                okOut = NO;
-            }
-        }
-        if (okOut && outMeta) {
-            id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:work.outMeta length:work.outMetaLen freeWhenDone:NO]
-                                                     options:0 error:NULL];
-            if (![obj isKindOfClass:[NSDictionary class]]) {
-                rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED, @"Stage 2 reflection metadata is not a valid JSON object");
-                okOut = NO;
-            } else {
-                metaDict = (NSDictionary *)obj;
-            }
-        }
-        if (okOut && outVft) {
-            rdna4vft_status_t vst = rdna4vft_parse_reflection_json((const char *)work.outMeta, work.outMetaLen, outVft);
-            if (vst != RDNA4VFT_OK) {
-                rdna4vft_refl_destroy(outVft);
-                rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED,
-                    [NSString stringWithFormat:@"Stage 2 visible_function_tables metadata invalid: %s", rdna4vft_status_str(vst)]);
-                okOut = NO;
-            }
-        }
-        if (okOut) {
-            if (memOnly) (void)rdna4x_memcache_store(sha, work.outSpv, work.outSpvLen, work.outMeta, work.outMetaLen);
-            if (outSpv) *outSpv = spvObj;
-            if (outMeta) *outMeta = metaDict;
-        }
-        free(work.outSpv);
-        free(work.outMeta);
-        return okOut;
-    }
-
-    free(work.outSpv);
-    free(work.outMeta);
-    NSString *reason = [NSString stringWithUTF8String:work.err[0] ? work.err : "Stage 2 translation failed"];
-    if (rc == RDNA4X_E_SKIP_FAIL) {
-        NSString *cached = rdna4x_cached_refusal(dir, sha);
-        if (cached.length) reason = [NSString stringWithFormat:@"the translator refused before: %@", cached];
-    }
-    RDNA4LOG_ERR("inproc Stage 2 FAIL %s '%s' %s: code %d: %s", role, name.UTF8String, sha.UTF8String, rc, reason.UTF8String);
-    rdna4x_translation_error(error, role, name, sha, rc, reason);
-    return NO;
 }
 
 typedef struct {
@@ -1711,9 +624,15 @@ static BOOL rdna4x_try_matmul2d_prepass(
     return NO;
 }
 
-static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_t rasterSamples, NSError **error) {
+GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, uint64_t deadlineNs, uint32_t rasterSamples, NSError **error) {
+    (void)deadlineNs;
     if (error) *error = nil;
     NSString *name = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
+    if (!rdna4x_active()) {
+        rdna4x_translation_error(error, role, name, nil, RDNA4X_E_UNAVAILABLE,
+                                 @"in-process ABI v4 translation is disabled");
+        return NO;
+    }
     RDNA4LinkCtx *lk = rdna4_lk_for(fn);
     if (lk && lk->linkageError) {
         if (error) *error = lk->linkageError;
@@ -1754,30 +673,64 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
         sha = [NSString stringWithUTF8String:msSha];
     }
     if (!useMem) {
-        char spvp[RDNA4X_PATH_MAX]; struct stat sb;
+        rdna4x_capture_request(dir, sha, name, role, bc, lk ? lk->deps : nil);
+        char spvp[RDNA4X_PATH_MAX], metap[RDNA4X_PATH_MAX]; struct stat sb;
         if (rdna4x_file_path(spvp, sizeof spvp, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_SPV) &&
-            stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode))
-            return YES;
+            stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode) &&
+            rdna4x_file_path(metap, sizeof metap, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_META)) {
+            NSData *mdata = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metap]];
+            if (mdata.length && rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 1))
+                return YES;
+        }
     } else if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
         return YES;
     }
-    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.v4Memcache : NULL))
+    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.v4Memcache : NULL)) {
+        if (!useMem) (void)rdna4x_trim_dir(dir.fileSystemRepresentation, RDNA4X_CACHE_CAP);
         return YES;
+    }
 
     NSUInteger nd = lk ? lk->deps.count : 0;
-    rdna4x_v4_linked_t *linked = nd ? (rdna4x_v4_linked_t *)calloc(nd, sizeof *linked) : NULL;
-    if (nd && !linked) {
+    NSUInteger nl = lk ? lk->dynlibs.count : 0;
+    NSUInteger ni = lk ? lk->intersectionFns.count : 0;
+    NSUInteger ntot = nd + nl + ni;
+    rdna4x_v4_linked_t *linked = ntot ? (rdna4x_v4_linked_t *)calloc(ntot, sizeof *linked) : NULL;
+    if (ntot && !linked) {
         rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"out of memory preparing ABI v4 linked modules");
         return NO;
     }
+    NSUInteger li = 0;
     for (NSUInteger i = 0; i < nd; i++) {
         NSDictionary *d = lk->deps[i];
         NSString *dn = d[@"name"];
         NSData *dbc = d[@"bc"];
-        linked[i].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
-        linked[i].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
-        linked[i].air = (const uint8_t *)dbc.bytes;
-        linked[i].air_len = dbc.length;
+        linked[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        linked[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        linked[li].air = (const uint8_t *)dbc.bytes;
+        linked[li].air_len = dbc.length;
+        li++;
+    }
+    for (NSUInteger i = 0; i < nl; i++) {
+        NSDictionary *d = lk->dynlibs[i];
+        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        NSString *dn = d[@"name"];
+        NSData *dbc = d[@"data"];
+        if (!dbc.length) continue;
+        linked[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        linked[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        linked[li].air = (const uint8_t *)dbc.bytes;
+        linked[li].air_len = dbc.length;
+        li++;
+    }
+    for (NSUInteger i = 0; i < ni; i++) {
+        NSDictionary *d = lk->intersectionFns[i];
+        NSString *dn = d[@"name"];
+        NSData *dbc = d[@"bc"];
+        linked[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+        linked[li].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+        linked[li].air = (const uint8_t *)dbc.bytes;
+        linked[li].air_len = dbc.length;
+        li++;
     }
 
     rdna4x_v4_work_t work;
@@ -1790,7 +743,7 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
     work.airLen = bc.length;
     work.entryName = (name.length && ![name isEqualToString:@"?"]) ? name.UTF8String : NULL;
     work.linked = linked;
-    work.nlinked = nd;
+    work.nlinked = li;
     work.profile = rdna4_v4_device_profile();
     work.opts.struct_size = (uint32_t)sizeof work.opts;
     work.opts.version = RDNA4X_V4_ABI_VERSION;
@@ -1814,14 +767,22 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
         return NO;
     }
     if (work.rc == 0) {
+        if (!useMem) (void)rdna4x_trim_dir(dir.fileSystemRepresentation, RDNA4X_CACHE_CAP);
         RDNA4LOG("inproc v4 OK %s '%s' %s: translated in %.0f ms (linked=%lu)",
-                 role, name.UTF8String, sha.UTF8String, ms, (unsigned long)nd);
+                 role, name.UTF8String, sha.UTF8String, ms, (unsigned long)li);
         return YES;
     }
     NSString *reason = [NSString stringWithUTF8String:work.err[0] ? work.err : "ABI v4 translation failed"];
-    RDNA4LOG_ERR("inproc v4 FAIL %s '%s' %s: code %d: %s", role, name.UTF8String, sha.UTF8String, work.rc, reason.UTF8String);
+    pthread_mutex_lock(&RDNA4XL.mu);
+    if (!rdna4x_logged) rdna4x_logged = [NSMutableSet set];
+    const BOOL firstLog = ![rdna4x_logged containsObject:sha]; if (firstLog) [rdna4x_logged addObject:sha];
+    pthread_mutex_unlock(&RDNA4XL.mu);
+    if (firstLog) RDNA4LOG_ERR("inproc v4 FAIL %s '%s' %s: code %d: %s", role, name.UTF8String, sha.UTF8String, work.rc, reason.UTF8String);
     rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED, reason);
     return NO;
+}
+GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id fn, const char *role, uint64_t deadlineNs, NSError **error) {
+    return rdna4x_translate_fn_with_samples(fn, role, deadlineNs, 0u, error);
 }
 
 typedef struct {
@@ -1855,18 +816,17 @@ static void *rdna4x_v4_render_worker(void *opaque) {
 }
 
 GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
-    MTLRenderPipelineDescriptor *d, NSData **outVSpv, NSData **outFSpv, NSData **outMetaData, NSError **err)
+    MTLRenderPipelineDescriptor *d, NSData **outVSpv, NSData **outFSpv, NSData **outMetaData, NSString **outRenderSha, NSError **err)
 {
     if (outVSpv) *outVSpv = nil;
     if (outFSpv) *outFSpv = nil;
     if (outMetaData) *outMetaData = nil;
+    if (outRenderSha) *outRenderSha = nil;
     if (!d || !d.vertexFunction) {
         if (err) *err = rdna4_err(40, @"ABI v4 render pipeline has no vertexFunction");
         return NO;
     }
     if (!rdna4_radv_open(err)) return NO;
-    const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(err);
-    if (!xlib) return NO;
     SEL sel = NSSelectorFromString(@"bitcodeData");
     id vfn = d.vertexFunction, ffn = d.fragmentFunction;
     NSData *vbc = [vfn respondsToSelector:sel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, sel) : nil;
@@ -1961,16 +921,24 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         return NO;
     }
     NSString *rshaNS = [NSString stringWithUTF8String:rsha];
-    NSString *dir = rdna4x_v4_user_dir();
-    if (dir) {
-        NSString *vp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".v.spv"]];
-        NSString *fp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".f.spv"]];
-        NSString *mp = [dir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".meta.json"]];
+    if (outRenderSha) *outRenderSha = rshaNS;
+    if (rdna4_force_fallback()) {
+        if (err) *err = rdna4_err(41, @"RDNA4M_FORCE_FALLBACK: render pair treated as a spvcache miss");
+        return NO;
+    }
+
+    // Check bundled spvcache, user v4 cache, and side dir; cleanly ignore legacy v3 or corrupt entries.
+    for (NSString *candDir in rdna4_spv_dirs()) {
+        NSString *vp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".v.spv"]];
+        NSString *fp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".f.spv"]];
+        NSString *mp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".meta.json"]];
         NSData *cv = [NSData dataWithContentsOfFile:vp];
         NSData *cm = [NSData dataWithContentsOfFile:mp];
         NSData *cf = ffn ? [NSData dataWithContentsOfFile:fp] : nil;
         if (cv.length >= 20 && !(cv.length & 3) && cm.length > 0 &&
-            (!ffn || (cf.length >= 20 && !(cf.length & 3)))) {
+            (!ffn || (cf.length >= 20 && !(cf.length & 3))) &&
+            rdna4x_v4_meta_is_compatible((const char *)cm.bytes, cm.length, 0)) {
+            rdna4x_touch_hit(vp, rshaNS);
             if (outVSpv) *outVSpv = cv;
             if (outFSpv) *outFSpv = cf;
             if (outMetaData) *outMetaData = cm;
@@ -1989,6 +957,14 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         if (outFSpv) *outFSpv = memHit.count > 2 ? memHit[2] : nil;
         return YES;
     }
+
+    if (!rdna4x_active()) {
+        if (err) *err = rdna4_err(41, [NSString stringWithFormat:@"render pipeline: not in the bundle's spvcache (%s) and in-process translation is disabled", rsha]);
+        return NO;
+    }
+    const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(err);
+    if (!xlib) return NO;
+    RDNA4LOG("render pipeline: not in the bundle's spvcache (%s); trying the in-process translation", rsha);
 
     rdna4x_v4_render_work_t work;
     memset(&work, 0, sizeof work);
@@ -2026,6 +1002,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     if (work.fSpv) xlib->freep(work.fSpv, work.fSpvLen);
     xlib->freep(work.meta, work.metaLen);
 
+    NSString *dir = rdna4x_v4_user_dir();
     if (dir) {
         char pbuf[RDNA4X_PATH_MAX];
         const char *ds = dir.fileSystemRepresentation;
@@ -2035,6 +1012,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
             (void)rdna4x_write_atomic(pbuf, fData.bytes, fData.length);
         if (snprintf(pbuf, sizeof pbuf, "%s/%s.v.spv", ds, rsha) < (int)sizeof pbuf)
             (void)rdna4x_write_atomic(pbuf, vData.bytes, vData.length);
+        (void)rdna4x_trim_dir(ds, RDNA4X_CACHE_CAP);
     } else {
         pthread_mutex_lock(&RDNA4XL.mu);
         if (!v4RenderMem) v4RenderMem = [NSMutableDictionary dictionary];
@@ -2050,121 +1028,6 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     if (outFSpv) *outFSpv = fData;
     if (outMetaData) *outMetaData = mData;
     return YES;
-}
-
-// Both render stages share the app deadline. After timeouts, jobs still run off
-// the caller's thread and publish into the user directory watched by hot-swap.
-GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, uint64_t deadlineNs, uint32_t rasterSamples, NSError **error) {
-    if (rdna4x_v4_active())
-        return rdna4x_v4_translate_fn_with_samples(fn, role, rasterSamples, error);
-    if (error) *error = nil;
-    NSString *name = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
-    RDNA4LinkCtx *lk = rdna4_lk_for(fn);   // build 18 (P3) + Metal 3 Stage 2 linkage
-    if (lk && lk->linkageError) {
-        if (error) *error = lk->linkageError;
-        return NO;
-    }
-    NSString *dir = rdna4x_user_dir();
-    const BOOL useMem = (!dir && rdna4x_memcache_active());
-    if (useMem) dir = @RDNA4X_MEMCACHE_DIR;
-    if (!dir) {
-        rdna4x_translation_error(error, role, name, nil, RDNA4X_E_UNAVAILABLE,
-                                 @"in-process translation cache is unavailable");
-        return NO;
-    }
-    SEL sel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
-    if (!bc.length) {
-        rdna4x_translation_error(error, role, name, nil, RDNA4X_E_CAP,
-                                 @"function has no bitcodeData");
-        return NO;
-    }
-    NSString *sha = rdna4_sha256hex(bc);
-    if (lk) sha = lk->lsha;
-    if (rasterSamples != 0u) {
-        char msSha[65];
-        if (rdna4x_msaa_sha(msSha, sha.UTF8String, rasterSamples) != 0) {
-            rdna4x_translation_error(error, role, name, sha, RDNA4X_E_CAP,
-                                     @"invalid raster sample count for MSAA shader specialization");
-            return NO;
-        }
-        sha = [NSString stringWithUTF8String:msSha];
-    }
-    if (!useMem) {
-        rdna4x_capture_request(dir, sha, name, role, bc, lk ? lk->deps : nil);
-        char spvp[RDNA4X_PATH_MAX]; struct stat sb;
-        if (rdna4x_file_path(spvp, sizeof spvp, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_SPV) && stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode)) return YES;   // installed meanwhile (another thread / process)
-    } else if (rdna4x_memcache_lookup(sha, NULL, NULL, NULL)) {
-        return YES;
-    }
-    NSError *backendError = nil;
-    if (!rdna4_radv_open(&backendError)) {
-        rdna4x_translation_error(error, role, name, sha, RDNA4X_E_UNAVAILABLE, backendError.localizedDescription);
-        return NO;
-    }
-    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.memcache : NULL))
-        return YES;
-    if (lk && (lk->useStage2 || lk->useStage3) && (lk->requireStage2 || rdna4x_stage2_symbols_available())) {
-        return rdna4x_translate_stage2_to_cache(dir, sha, name, role, bc, lk, rasterSamples, NULL, NULL, NULL, error);
-    }
-    rdna4x_engine_prepare();
-    const BOOL unlimited = (deadlineNs == UINT64_MAX && !rdna4_is_ws());
-    int waitMs;
-    BOOL waiting = NO;
-    if (unlimited) {
-        waitMs = -1;
-    } else {
-        const uint64_t now = rdna4_now();
-        const uint64_t leftMs = deadlineNs > now ? (deadlineNs - now) / 1000000ull : 0;
-        waitMs = leftMs > RDNA4G_SYNC_WAIT_APP_MS ? RDNA4G_SYNC_WAIT_APP_MS : (int)leftMs;
-        waiting = waitMs > 0 && rdna4_sync_begin(!rdna4_is_ws());
-        if (!waiting) waitMs = 0;   // enqueue even when the strikes budget is exhausted
-    }
-    char err[256] = ""; const uint64_t t0 = rdna4_now();
-    int rc = RDNA4X_E_IO;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (lk) {
-            const NSUInteger nd = lk->deps.count; rdna4x_ldep *ld = (rdna4x_ldep *)calloc(nd ? nd : 1, sizeof *ld);
-            for (NSUInteger i = 0; i < nd && ld; i++) { NSDictionary *dd = lk->deps[i]; ld[i].symbol = [dd[@"name"] UTF8String]; ld[i].air = (const uint8_t *)[dd[@"bc"] bytes]; ld[i].airLen = [dd[@"bc"] length]; }
-            if (ld) rc = rdna4x_engine_run_samples(&RDNA4XL.eng, dir.fileSystemRepresentation, sha.UTF8String, name.UTF8String, bc.bytes, bc.length, ld, nd, rasterSamples, waitMs, err, sizeof err);
-            else { rc = RDNA4X_E_IO; strlcpy(err, "out of memory allocating linked dependencies", sizeof err); }
-            free(ld);
-        } else
-            rc = rdna4x_engine_run_samples(&RDNA4XL.eng, dir.fileSystemRepresentation, sha.UTF8String, name.UTF8String, bc.bytes, bc.length, NULL, 0, rasterSamples, waitMs, err, sizeof err);
-        if (useMem || rc != RDNA4X_E_IO || !rdna4x_dir_recheck()) break;
-        dir = rdna4x_user_dir() ?: (rdna4x_memcache_active() ? @RDNA4X_MEMCACHE_DIR : dir);
-        RDNA4LOG("inproc RETRY %s '%s' %s: the cache directory was rebuilt after: %s", role, name.UTF8String, sha.UTF8String, err);
-    }
-    if (waiting) rdna4_sync_end(rc == RDNA4X_OK, rc == RDNA4X_E_TIMEOUT);
-    const double ms = (double)(rdna4_now() - t0) / 1e6;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    if (!rdna4x_logged) rdna4x_logged = [NSMutableSet set];
-    const BOOL firstLog = ![rdna4x_logged containsObject:sha]; if (firstLog) [rdna4x_logged addObject:sha];
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    if (rc == RDNA4X_OK) RDNA4LOG("inproc OK %s '%s' %s: translated in %.0f ms%s", role, name.UTF8String, sha.UTF8String, ms, rasterSamples ? " (msaa)" : "");
-    else if (rc == RDNA4X_E_TIMEOUT) RDNA4LOG_WARN("inproc TIMEOUT %s '%s' %s: compilation did not finish within %d ms", role, name.UTF8String, sha.UTF8String, waitMs);
-    else if (firstLog) {
-        if (!rasterSamples && rdna4x_needs_raster_sample_count(err))
-            RDNA4LOG("inproc MSAA-RETRY %s '%s' %s: %s", role, name.UTF8String, sha.UTF8String, err);
-        else
-            RDNA4LOG_ERR("inproc FAIL %s '%s' %s: code %d: %s", role, name.UTF8String, sha.UTF8String, rc, err);
-    }
-    if (rc != RDNA4X_OK) {
-        NSString *reason = rc == RDNA4X_E_TIMEOUT
-            ? [NSString stringWithFormat:@"translation exceeded the %d ms wait deadline", waitMs]
-            : [NSString stringWithUTF8String:err[0] ? err : "translation failed without an engine reason"];
-        if (rc == RDNA4X_E_SKIP_FAIL) {
-            NSString *cached = nil;
-            if (useMem) (void)rdna4x_memcache_lookup(sha, NULL, NULL, &cached);
-            else cached = rdna4x_cached_refusal(dir, sha);
-            if (cached.length) reason = [NSString stringWithFormat:@"the translator refused before: %@", cached];
-        }
-        rdna4x_translation_error(error, role, name, sha, rc, reason);
-    }
-    return rc == RDNA4X_OK;
-}
-GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id fn, const char *role, uint64_t deadlineNs, NSError **error) {
-    return rdna4x_translate_fn_with_samples(fn, role, deadlineNs, 0u, error);
 }
 // Stage 2 linkage helpers for compute/vertex/fragment pipelines (MTLLinkedFunctions + preloadedLibraries + binaryFunctions).
 GARNET_INTERNAL BOOL rdna4x_array_nonempty(id obj, const char *prop) {
@@ -2533,44 +1396,5 @@ GARNET_INTERNAL void rdna4x_linkage_compute(id d) {
     id cf = rdna4x_prop(d, "computeFunction");
     rdna4x_linkage_check(d, "compute", "linkedFunctions", "preloadedLibraries", [[rdna4x_prop(cf, "name") description] UTF8String], cf, 2);
 }
-
-// High-level Stage 2 compile helper for compute/vertex/fragment stages with preloadedLibraries /
-// binaryFunctions / MTLLinkedFunctions, populating translated SPIR-V, metadata, and parsed VFT table.
-__attribute__((unused)) static BOOL rdna4x_compile_stage_with_linkage(id desc, id fn, const char *role, int slot,
-                                              NSData **outSpv, NSDictionary **outMeta,
-                                              rdna4vft_reflection_t *outVft, NSError **error) {
-    if (outSpv) *outSpv = nil;
-    if (outMeta) *outMeta = nil;
-    if (outVft) rdna4vft_refl_init(outVft);
-    if (error) *error = nil;
-    if (!fn) {
-        rdna4x_translation_error(error, role ?: "stage", nil, nil, RDNA4X_E_CAP, @"entry function is nil");
-        return NO;
-    }
-    const char *linkedProp = (slot == 0) ? "vertexLinkedFunctions" : (slot == 1) ? "fragmentLinkedFunctions" : "linkedFunctions";
-    const char *preloadProp = (slot == 0) ? "vertexPreloadedLibraries" : (slot == 1) ? "fragmentPreloadedLibraries" : "preloadedLibraries";
-    NSString *name = [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
-    RDNA4_LK_SCOPE;
-    if (desc) rdna4x_linkage_check(desc, role ?: "stage", linkedProp, preloadProp, name.UTF8String, fn, slot);
-    RDNA4LinkCtx *lk = rdna4_lk_for(fn);
-    if (lk && lk->linkageError) {
-        if (error) *error = lk->linkageError;
-        return NO;
-    }
-    SEL bcSel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = [fn respondsToSelector:bcSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, bcSel) : nil;
-    if (!bc.length) {
-        rdna4x_translation_error(error, role ?: "stage", name, nil, RDNA4X_E_CAP, @"function has no bitcodeData");
-        return NO;
-    }
-    NSString *dir = rdna4x_user_dir() ?: (rdna4x_memcache_active() ? @RDNA4X_MEMCACHE_DIR : nil);
-    if (!dir) {
-        rdna4x_translation_error(error, role ?: "stage", name, nil, RDNA4X_E_UNAVAILABLE, @"in-process translation cache is unavailable");
-        return NO;
-    }
-    NSString *sha = (lk && lk->lsha.length) ? lk->lsha : rdna4_sha256hex(bc);
-    return rdna4x_translate_stage2_to_cache(dir, sha, name, role ?: "stage", bc, lk, 0u, outSpv, outMeta, outVft, error);
-}
-
 
 #endif // !defined(GARNET_SHADER_REQUEST_CAPTURE_ONLY)

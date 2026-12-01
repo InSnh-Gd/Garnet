@@ -1,7 +1,7 @@
-// garnet_xlate_v4.h - Opt-in ABI v4 (metal2vulkan v0.2.0 pure-Rust AIR) C contract and helpers.
+// garnet_xlate_v4.h - ABI v4 (metal2vulkan v0.2.0 pure-Rust AIR) C contract and helpers.
 // Pure C11 with zero macOS-only headers so Linux and macOS host tests compile and exercise this
-// exact header directly (including dlopen against libgarnetxlate). Strictly opt-in via
-// GARNET_XLATE_V4=1; default ABI v3 and Resources/spvcache remain untouched.
+// exact header directly (including dlopen against libgarnetxlate). ABI v4 is the sole Metal
+// shader translator across Garnet, including WindowServer.
 #ifndef GARNET_XLATE_V4_H
 #define GARNET_XLATE_V4_H
 
@@ -23,8 +23,7 @@
 #define RDNA4X_V4_ABI_VERSION          4u
 #define RDNA4X_V4_KEY_TAG              "rdna4x-v4-m2v02-bindless"
 #define RDNA4X_V4_CACHE_SUB            "org.garnet.xlate-v4"
-#define RDNA4X_V4_LIB_NAME             "libgarnetxlate-v4.dylib"
-#define RDNA4X_V4_FALLBACK_LIB_NAME    "libgarnetxlate.dylib"
+#define RDNA4X_V4_LIB_NAME             "libgarnetxlate.dylib"
 #define RDNA4X_V4_DEEP_TG_THRESHOLD    64u
 #define RDNA4X_V4_SLOT_GUEST_BIAS      (UINT64_C(1) << 31)
 #define RDNA4X_V4_MAX_AIR              (16u * 1024u * 1024u)
@@ -198,12 +197,6 @@ typedef struct {
     int (*lower_rt_raygen)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
     int (*lower_rt_stage)(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, char *, size_t);
 } rdna4x_v4_xlib;
-
-/* Strictly opt-in: active only outside WindowServer when GARNET_XLATE_V4 == "1". */
-static inline int rdna4x_v4_enabled(int isWs, const char *envVal) {
-    if (isWs) return 0;
-    return envVal != NULL && strcmp(envVal, "1") == 0;
-}
 
 static inline void rdna4x_v4_xlib_close(rdna4x_v4_xlib *x) {
     if (!x) return;

@@ -736,18 +736,14 @@ int main(int argc, char **argv) {
             finishOK(cb, "restore_test_phase_tlas");
         }
 
-        /* 7. Optional Depth-2 nested MDLAS probe (requires MSL 3.2 max_levels<3> + ABI v4 on Garnet). */
-        const char *xlateV4Env = getenv("GARNET_XLATE_V4");
-        BOOL allowMlasTrace = reference || (xlateV4Env && strcmp(xlateV4Env, "1") == 0);
+        /* 7. Depth-2 nested MDLAS probe (requires MSL 3.2 max_levels<3>; ABI v4 is unconditional on Garnet). */
         id<MTLComputePipelineState> traceMlasPso = nil;
-        if (allowMlasTrace) {
-            if (@available(macOS 15.0, *)) {
-                MTLCompileOptions *mopts = [MTLCompileOptions new];
-                mopts.languageVersion = MTLLanguageVersion3_2;
-                id<MTLLibrary> mlib = [dev newLibraryWithSource:kTraceMlasShaderSource options:mopts error:&err];
-                id<MTLFunction> mfn = mlib ? [mlib newFunctionWithName:@"trace_tet_cage_d2"] : nil;
-                if (mfn) traceMlasPso = [dev newComputePipelineStateWithFunction:mfn error:&err];
-            }
+        if (@available(macOS 15.0, *)) {
+            MTLCompileOptions *mopts = [MTLCompileOptions new];
+            mopts.languageVersion = MTLLanguageVersion3_2;
+            id<MTLLibrary> mlib = [dev newLibraryWithSource:kTraceMlasShaderSource options:mopts error:&err];
+            id<MTLFunction> mfn = mlib ? [mlib newFunctionWithName:@"trace_tet_cage_d2"] : nil;
+            if (mfn) traceMlasPso = [dev newComputePipelineStateWithFunction:mfn error:&err];
         }
         MTLInstanceAccelerationStructureDescriptor *rootDesc =
             [MTLInstanceAccelerationStructureDescriptor descriptor];
@@ -759,7 +755,7 @@ int main(int argc, char **argv) {
 
         MTLAccelerationStructureSizes rootSizes = [dev accelerationStructureSizesWithDescriptor:rootDesc];
         if (!traceMlasPso) {
-            printf("DEPTH2_MDLAS_SKIP multi-level ray query requires GARNET_XLATE_V4=1 and MSL 3.2\n");
+            printf("DEPTH2_MDLAS_SKIP multi-level ray query requires MSL 3.2\n");
         } else if (rootSizes.accelerationStructureSize > 0 && rootSizes.buildScratchBufferSize > 0) {
             id<MTLAccelerationStructure> rootMlas =
                 [dev newAccelerationStructureWithSize:rootSizes.accelerationStructureSize];

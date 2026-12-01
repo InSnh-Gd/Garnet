@@ -432,7 +432,7 @@ GARNET_INTERNAL uint64_t rdna4_argument_resource_token_bindless(id object, id de
     return token;
 }
 
-static uint64_t rdna4_argument_resource_token(id object, id device, BOOL texture) {
+__attribute__((unused)) static uint64_t rdna4_argument_resource_token(id object, id device, BOOL texture) {
     return rdna4_argument_resource_token_bindless(object, device, texture, NO);
 }
 GARNET_INTERNAL id rdna4_argument_resource_for_token(uint64_t token, BOOL texture, id device) {
@@ -1514,7 +1514,7 @@ GARNET_INTERNAL void rdna4_argument_sampler_complete(id token) {
     if (texture) {
         if (![texture isKindOfClass:RDNA4Texture.class] || texture.device != _device)
             [NSException raise:NSInvalidArgumentException format:@"Argument texture has an invalid class or device"];
-        token = rdna4_argument_resource_token((RDNA4Texture *)texture, _device, YES);
+        token = rdna4_v4_texture_resource_id((RDNA4Texture *)texture);
         if (!token) [NSException raise:NSInvalidArgumentException format:@"Argument texture token could not be allocated"];
     }
     return token;
@@ -1529,7 +1529,7 @@ GARNET_INTERNAL void rdna4_argument_sampler_complete(id token) {
     if (sampler) {
         if (![sampler isKindOfClass:RDNA4SamplerState.class] || sampler.device != _device)
             [NSException raise:NSInvalidArgumentException format:@"Argument sampler has an invalid class or device"];
-        token = rdna4_argument_resource_token((RDNA4SamplerState *)sampler, _device, NO);
+        token = rdna4_v4_sampler_storage_resource_id([(RDNA4SamplerState *)sampler rdna4ArgumentIdentity]);
         if (!token) [NSException raise:NSInvalidArgumentException format:@"Argument sampler token could not be allocated"];
     }
     return token;

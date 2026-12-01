@@ -8,8 +8,8 @@
 //     -framework Foundation -framework Metal src/garnet-metal/tests/test-metal3-rt-mlas.m \
 //     -o "$TMPDIR/test-metal3-rt-mlas"
 // Run:
-//   sudo RDNA4M_ALLOW=1 GARNET_XLATE_V4=1 "$TMPDIR/test-metal3-rt-mlas" /path/to/GarnetMetal.bundle
-//   sudo RDNA4M_ALLOW=1 GARNET_XLATE_V4=1 GARNET_RT_MLAS=0 "$TMPDIR/test-metal3-rt-mlas" /path/to/GarnetMetal.bundle --expect-mlas-disabled
+//   sudo RDNA4M_ALLOW=1 "$TMPDIR/test-metal3-rt-mlas" /path/to/GarnetMetal.bundle
+//   sudo RDNA4M_ALLOW=1 GARNET_RT_MLAS=0 "$TMPDIR/test-metal3-rt-mlas" /path/to/GarnetMetal.bundle --expect-mlas-disabled
 //   "$TMPDIR/test-metal3-rt-mlas" --reference
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -221,7 +221,6 @@ int main(int argc, char **argv) {
             dev = MTLCreateSystemDefaultDevice();
         } else {
             setenv("RDNA4M_ALLOW", "1", 1);
-            setenv("GARNET_XLATE_V4", "1", 1);
             NSError *err = nil;
             if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&err])
                 failf([NSString stringWithFormat:@"bundle load: %@", err]);

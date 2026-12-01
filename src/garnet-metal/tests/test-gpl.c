@@ -128,18 +128,12 @@ int main(void) {
               strstr(pi, "VK_PIPELINE_CREATE_LIBRARY_BIT_KHR") != NULL &&
               strstr(pi, "VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT") == NULL,
               "garnet_pipelines.m uses 3-library GPL fast-link without LTO");
-        check(strstr(pi, "6cc985fd81b32b264203827cb3f7a8c6d9216d7a7f2b23707b18adeee36898ec") != NULL &&
-              strstr(pi, "0fca3c0b863929837cced752a6d4f37e7271ee055415c1937586c33184306f5c") != NULL &&
-              strstr(pi, "b4d554ed376a3f6f4bb279d1da1672958aaed902c73312d788ddb99283c29e70") != NULL &&
-              strstr(pi, "0fddae4cfb947d265b833f525390d8eb9efb806d99d54a83f5af8248dae6cc3c") != NULL &&
+        check(strstr(pi, "rdna4_gpl_prewarm_v4_one") != NULL &&
+              strstr(pi, "@\".f.spv\"") != NULL &&
+              strstr(pi, "rdna4x_v4_bind_plan_parse(") != NULL &&
+              strstr(pi, "rdna4_v4_create_set0_and_layout(") != NULL &&
               strstr(pi, "rdna4_pc_save(\"prewarm\")") != NULL,
-              "garnet_pipelines.m pre-warms all 4 giant spvcache shaders and persists cache on miss");
-        {
-            const char *firstPush = strstr(pi, "garnet_gpl_push_range(");
-            const char *secondPush = firstPush ? strstr(firstPush + 1, "garnet_gpl_push_range(") : NULL;
-            check(firstPush != NULL && secondPush != NULL,
-                  "both PSO init and GPL prewarm build push constants via garnet_gpl_push_range");
-        }
+              "garnet_pipelines.m dynamically pre-warms ABI v4 spvcache fragment libraries and persists cache on miss");
         check(strstr(pi, "rdna4_pc_maybe_save_after_compile(rdna4_now() - tInit, \"gfx-pipeline-init\")") != NULL &&
               strstr(pi, "QOS_CLASS_USER_INITIATED") != NULL &&
               strstr(pi, "QOS_CLASS_UTILITY") != NULL,

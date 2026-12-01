@@ -628,9 +628,6 @@ static void assert_file_contains(const char *path, const char *const *needles, s
 static void test_source_pins(void) {
     static const char *const pipe_pins[] = {
         "rdna4PrepareICBGPUVariant:",
-        "lower_icb_stage",
-        "rdna4s_icb_compute_indirect",
-        "rdna4s_icb_compute_inspect",
         "rdna4ICBToken",
         "supportIndirectCommandBuffers",
         "gpuResourceID",

@@ -23,10 +23,6 @@ static NSString *rdna4_side_dir(void) {
     return d;
 }
 GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
-    if (rdna4x_v4_active()) {
-        NSString *v4 = rdna4x_v4_user_dir();
-        return v4 ? @[ v4 ] : @[];
-    }
     static NSArray *bundleOnly, *a[4]; static dispatch_once_t o; static NSString *userFor;
     dispatch_once(&o, ^{
         const char *h = garnet_getenv("GARNET_TEST_HIDE_BUNDLE_SPV", "RDNA4M_TEST_HIDE_BUNDLE_SPV");
@@ -38,7 +34,7 @@ GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
         const char *sd = rdna4_side_dir().fileSystemRepresentation;
         sideReadable = rdna4_sb_can_stat(sd) && rdna4_sb_can_read(sd);
     });
-    NSString *u = rdna4x_user_dir();                                   // nil unless this process translates in process
+    NSString *u = rdna4x_v4_user_dir();
     const BOOL skipSide = !sideReadable || (u && rdna4x_skip_side_dir(rdna4_is_ws(), rdna4x_sandboxed()));
     const int idx = (u ? 1 : 0) | (skipSide ? 2 : 0);
     @synchronized ([GarnetDevice class]) {
@@ -1037,9 +1033,19 @@ static rdna4hs_obs rdna4hs_stat_path(NSString *path) {
 static rdna4hs_key_obs rdna4hs_stat_pair(NSString *sha, BOOL needMeta) {
     for (NSString *dir in rdna4_spv_dirs()) {
         rdna4hs_obs selected = rdna4hs_stat_path([dir stringByAppendingPathComponent:[sha stringByAppendingString:@".spv"]]);
+        if (!rdna4hs_spv_ok(&selected))
+            selected = rdna4hs_stat_path([dir stringByAppendingPathComponent:[sha stringByAppendingString:@".v.spv"]]);
         if (!rdna4hs_spv_ok(&selected)) continue;
         rdna4hs_key_obs pair = { .spv = selected };
-        if (needMeta) pair.meta = rdna4hs_stat_path([dir stringByAppendingPathComponent:[sha stringByAppendingString:@".meta.json"]]);
+        if (needMeta) {
+            NSString *mp = [dir stringByAppendingPathComponent:[sha stringByAppendingString:@".meta.json"]];
+            pair.meta = rdna4hs_stat_path(mp);
+            if (pair.meta.present) {
+                NSData *md = [NSData dataWithContentsOfFile:mp];
+                if (!md.length || !rdna4x_v4_meta_is_compatible((const char *)md.bytes, md.length, 1))
+                    continue;
+            }
+        }
         return pair;
     }
     return (rdna4hs_key_obs){0};

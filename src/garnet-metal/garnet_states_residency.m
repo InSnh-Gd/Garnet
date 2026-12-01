@@ -468,15 +468,7 @@ RDNA4_DNR(RDNA4SamplerState)
 - (BOOL)supportArgumentBuffers { return _argumentBuffers; }
 - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) {
     MTLResourceID identifier = { 0 };
-    if (rdna4x_v4_active()) {
-        identifier._impl = rdna4_v4_sampler_storage_resource_id(_storage);
-        return identifier;
-    }
-    if (!_argumentBuffers) {
-        RDNA4_ONCE("RDNA4SamplerState.gpuResourceID: sampler created with supportArgumentBuffers=NO; returning 0");
-        return identifier;
-    }
-    identifier._impl = rdna4_argument_resource_token_bindless(self, _dev, NO, YES);
+    identifier._impl = rdna4_v4_sampler_storage_resource_id(_storage);
     return identifier;
 }
 - (id)device { return _dev; }

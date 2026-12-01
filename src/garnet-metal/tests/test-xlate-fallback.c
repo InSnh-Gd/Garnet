@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "garnet_xlate.h"
 #include "garnet_xlate_fallback.h"
 #include "garnet_xlate_v4.h"
 
@@ -364,31 +365,30 @@ int main(int argc, char **argv) {
 
     rdna4x_memcache_destroy(&mc);
 
-    // 4. Production source pins
+    // 4. Production source pins (ABI v4 sole translator, including WindowServer)
     char *sh = slurp(srcDir, "garnet_shaders.m");
     char *pl = slurp(srcDir, "garnet_pipelines.m");
-    char *ag = slurp(srcDir, "garnet_arguments.m");
     char *sc = slurp(srcDir, "garnet_spvcache.m");
-    CHECK("P1: garnet_shaders.m wires sandbox kill check, two-tier select, one-way sandbox latch, and memory cache",
+    CHECK("P1: garnet_shaders.m wires sandbox kill check, two-tier v4 cache select, one-way sandbox latch, and memory cache",
           sh && strstr(sh, "rdna4x_killed_from_stat_for_app(") != NULL &&
-          strstr(sh, "rdna4x_select_disk_cache(") != NULL &&
+          strstr(sh, "rdna4x_v4_select_disk_cache(") != NULL &&
           strstr(sh, "rdna4x_memcache_init(") != NULL &&
           strstr(sh, "rdna4g_sb_check_latch(RDNA4XL.sandboxedLatched") != NULL);
-    CHECK("P2: garnet_pipelines.m checks Tier-2 memory cache in rdna4_spv_lookup_impl",
-          pl && strstr(pl, "rdna4x_memcache_active()") != NULL &&
-          strstr(pl, "rdna4x_memcache_lookup(") != NULL);
-    CHECK("P3: garnet_arguments.m supports Tier-2 memory cache in rdna4_gpu_argument_spv",
-          ag && strstr(ag, "rdna4x_memcache_active()") != NULL &&
-          strstr(ag, "rdna4x_memcache_lookup(") != NULL);
+    CHECK("P2: garnet_pipelines.m checks Tier-2 v4 memory cache in rdna4_spv_lookup_impl",
+          pl && strstr(pl, "rdna4x_v4_memcache_active()") != NULL &&
+          strstr(pl, "rdna4x_v4_memcache_lookup(") != NULL);
+    CHECK("P3: garnet_pipelines.m and garnet_spvcache.m filter legacy v3 metadata via rdna4x_v4_meta_is_compatible",
+          pl && sc && strstr(pl, "rdna4x_v4_meta_is_compatible(") != NULL &&
+          strstr(sc, "rdna4x_v4_meta_is_compatible(") != NULL);
     {
-        const char *v4Guard = sc ? strstr(sc, "if (rdna4x_v4_active())") : NULL;
-        const char *v4Dir = v4Guard ? strstr(v4Guard, "rdna4x_v4_user_dir()") : NULL;
+        const char *v4Dir = sc ? strstr(sc, "rdna4x_v4_user_dir()") : NULL;
         const char *bundleSpv = sc ? strstr(sc, "@\"spvcache\"") : NULL;
-        CHECK("P4: GARNET_XLATE_V4=1 skips bundled spvcache in rdna4_spv_dirs and stays disabled for WS",
-              rdna4x_v4_enabled(0, "1") == 1 && rdna4x_v4_enabled(1, "1") == 0 &&
-              v4Guard && v4Dir && bundleSpv && v4Guard < bundleSpv && v4Dir < bundleSpv);
+        CHECK("P4: ABI v4 is unconditional (including WindowServer) and spv_dirs combines bundle spvcache + v4 user dir",
+              rdna4x_applies(1, 0, 0, 0, 0, 0) == 1 &&
+              rdna4x_applies(1, 0, 0, 0, 1, 0) == 0 &&
+              v4Dir != NULL && bundleSpv != NULL && bundleSpv < v4Dir);
     }
-    free(sh); free(pl); free(ag); free(sc);
+    free(sh); free(pl); free(sc);
 
     // 5. Persistent translator worker protocol and pool tests
     {

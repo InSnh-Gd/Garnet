@@ -221,7 +221,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_vft_validate_render_footnote10(
 
 
 GARNET_INTERNAL_EXTERN NSString *rdna4x_xlib_path(void);
-GARNET_INTERNAL_EXTERN rdna4x_backend_capabilities rdna4_rt_xlate_caps(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_list_exported_symbols_for_module(
     const uint8_t *bytes, size_t len, uint32_t payloadKind,
     NSArray<NSString *> **outSymbols, NSError **err);

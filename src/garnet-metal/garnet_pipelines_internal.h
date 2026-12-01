@@ -23,8 +23,6 @@
     VkPipelineColorBlendAttachmentState _cba[8]; uint32_t _na; char _vep[128], _fep[128];
     NSMutableDictionary *_variants; NSLock *_lock; NSMutableArray *_owned; BOOL _fallback, _icb, _hasFrag, _rastOff;
     uint64_t _icbToken;
-    NSData *_icbVsSpv, *_icbFsSpv;
-    garnetx_icb_vattr_t _icbVAttrs[32]; uint32_t _nIcbVAttrs;
     uint32_t _pcs; VkShaderStageFlags _pcf;
     BOOL _icbGpuReady, _icbHasVsParams;
     VkShaderModule _icbVs, _icbFs, _icbTes;
@@ -185,8 +183,7 @@
 - (BOOL)rdna4HasAddressRegistry;
 - (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
 - (BOOL)rdna4TraceUsesIFT;
-- (void)rdna4Trace:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local;
-- (BOOL)rdna4TraceWithIFT:(id)ift sceneMeta:(const rdna4rt_accel_meta_t *)sceneMeta command:(VkCommandBuffer)command descriptor:(VkDescriptorSet)set extent:(const uint32_t *)extent local:(const uint32_t *)local commandBuffer:(id)cb;
+- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev;
 - (const uint32_t *)nominalLocal; - (int)mode; - (uint32_t)pcOffset; - (uint32_t)pcSize;
 - (id)reflection;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
@@ -321,10 +318,5 @@ GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_slot_key(uint32_t kind, BOOL frag
                                      NSUInteger index);
 GARNET_INTERNAL_EXTERN BOOL rdna4_encoder_take_segment_change(uint64_t *tracked,
                                               uint64_t current);
-
-GARNET_INTERNAL_EXTERN BOOL rdna4_icb_build_stage_dsl(
-    const RDNA4PB *origPb, uint32_t origN, const RDNA4sRefl *refl, uint32_t set,
-    VkShaderStageFlags stage, BOOL wantVsParams,
-    VkDescriptorSetLayout *outDsl, RDNA4PB **outPb, uint32_t *outN, NSError **err);
 
 #endif /* GARNET_PIPELINES_INTERNAL_H */

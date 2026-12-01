@@ -313,7 +313,40 @@ RDNA4_ENCODER_SHARED
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 
-- (void)rdna4DispatchV4:(MTLSize)grid tpt:(MTLSize)tpt exactThreads:(BOOL)exact indirect:(RDNA4Buffer *)indirect offset:(NSUInteger)offset {
+- (void)rdna4Dispatch:(MTLSize)grid tpt:(MTLSize)tpt exactThreads:(BOOL)exact indirect:(RDNA4Buffer *)indirect offset:(NSUInteger)offset {
+    if (_ended) { [_cb rdna4Fail:@"dispatch after endEncoding"]; return; }
+    if ([_cb rdna4Error]) return;
+    if (!_pso) { [_cb rdna4Fail:@"dispatch without a compute pipeline state"]; return; }
+    { RDNA4ComputePipelineState *r = [_pso rdna4Real];
+      if (r) {
+          _pso = r;
+          _st.scanPlan = [_pso scanPlan];
+          _st.rtAsRefl = [_pso rdna4RtAsRefl];
+          [self rdna4ResetComputeCache];
+          [self rdna4OwnResource:r kind:RDNA4_RESOURCE_PIPELINE
+                        fragment:NO index:0];
+          RDNA4LOGR("HOT-SWAP: compute encoder now uses the real pipeline %p", (__bridge void *)r);
+      } }
+    { const uint64_t segSer = [_cb rdna4SegmentSerial];
+      if (segSer != _compSegSerial) {
+          _compSegSerial = segSer;
+          _pendingSerialBarrier = NO;
+          [self rdna4ResetComputeCache];
+      } }
+    [self rdna4SnapshotResources];
+    if (_st.roBufMask && rdna4nc_any_readonly_buffer()) {
+        MTLComputePipelineReflection *reflection = [_pso reflection] ?: _roReflection;
+        if (rdna4nc_stage_writes(&_st, rdna4nc_stage_arguments(reflection, RDNA4NC_COMPUTE), RDNA4NC_COMPUTE, "compute dispatch", &_roWarn)) {
+            [_cb rdna4Fail:@"compute dispatch writes a read-only no-copy buffer"];
+            return;
+        }
+    }
+    if ([_pso noop]) {
+        RDNA4LOGR("COMPUTE FALLBACK: dispatch %lux%lux%lu (tpt %lux%lux%lu) skipped, placeholder pipeline encodes nothing",
+                  (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth,
+                  (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth);
+        return;
+    }
     const rdna4x_v4_bind_plan_t *plan = [_pso rdna4V4Plan];
     const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
     if (!plan || !sp) { [_cb rdna4Fail:@"v4 compute dispatch: missing bind_plan"]; return; }
@@ -325,14 +358,65 @@ RDNA4_ENCODER_SHARED
     }
     const uint32_t nom[3] = { (uint32_t)tpt.width, (uint32_t)tpt.height, (uint32_t)tpt.depth };
     const uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
+    if ([_pso mode] == 0) {
+        const uint32_t *fl = [_pso nominalLocal];
+        if (nom[0] != fl[0] || nom[1] != fl[1] || nom[2] != fl[2]) {
+            [_cb rdna4Fail:[NSString stringWithFormat:@"threadsPerThreadgroup %ux%ux%u != fixed SPIR-V local size %ux%ux%u",
+                            nom[0], nom[1], nom[2], fl[0], fl[1], fl[2]]];
+            return;
+        }
+        if (!indirect && exact && (g[0] % nom[0] || g[1] % nom[1] || g[2] % nom[2])) {
+            [_cb rdna4Fail:@"dispatchThreads with a partial boundary threadgroup is unsupported on fixed-workgroup kernels"];
+            return;
+        }
+    }
     if (!indirect && (!g[0] || !g[1] || !g[2])) return;
     id dev = [_cb device];
-    if ([_cb rdna4CurrentSegmentIsCompute] && (_st.texMaskLo || _st.texMaskHi || _argumentResources.count)) {
+    const BOOL hasIcbOrRt = (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? YES : NO;
+    if ([_cb rdna4CurrentSegmentIsCompute] && (_st.texMaskLo || _st.texMaskHi || _argumentResources.count || hasIcbOrRt)) {
         [_cb rdna4EnsureGfxSegment];
         if ([_cb rdna4Error]) return;
         _compSegSerial = [_cb rdna4SegmentSerial];
         _pendingSerialBarrier = NO;
         [self rdna4ResetComputeCache];
+    }
+    if (hasIcbOrRt) {
+        NSMutableSet *icbRefs = [NSMutableSet set];
+        NSMutableSet *icbPsoRefs = [NSMutableSet set];
+        for (uint32_t i = 0; i < 31u; i++) {
+            if (_st.buf[i].b) {
+                rdna4_argbuf_icb_snapshot(_st.buf[i].b, icbRefs, icbPsoRefs);
+                rdna4_rt_retain_argbuf_resources(_st.buf[i].b, _cb);
+            }
+        }
+        for (id res in _argumentResources) {
+            if ([res isKindOfClass:[RDNA4Buffer class]]) {
+                rdna4_argbuf_icb_snapshot((RDNA4Buffer *)res, icbRefs, icbPsoRefs);
+                rdna4_rt_retain_argbuf_resources((RDNA4Buffer *)res, _cb);
+            }
+        }
+        for (id pso in icbPsoRefs) [_cb rdna4RetainEncoded:pso];
+        for (id<RDNA4ICBInternal> icb in icbRefs) {
+            if ([icb device] != dev) {
+                [_cb rdna4Fail:@"compute dispatch references indirect command buffer from another device"];
+                return;
+            }
+            if (![icb rdna4PrepareForGPUProducerOnCommandBuffer:_cb]) return;
+            [_cb rdna4RetainEncoded:icb];
+            id backing = [icb rdna4GPUBacking];
+            if (backing) [_cb rdna4RetainEncoded:backing];
+            for (id pso in icbPsoRefs) {
+                if ([icb respondsToSelector:@selector(rdna4IsComputeICB)]) {
+                    BOOL wantCompute = [(id<RDNA4ComputeICBInternal>)icb rdna4IsComputeICB];
+                    BOOL isComputePso = [pso isKindOfClass:[RDNA4ComputePipelineState class]];
+                    if (wantCompute != isComputePso && icbRefs.count > 1) continue;
+                }
+                if (![icb rdna4RegisterCandidatePipeline:pso]) {
+                    [_cb rdna4Fail:@"indirect command buffer exceeds 32 candidate pipelines or pipeline type mismatch"];
+                    return;
+                }
+            }
+        }
     }
     VkCommandBuffer cmd = [_cb vk];
     const BOOL compSeg = [_cb rdna4CurrentSegmentIsCompute];
@@ -360,6 +444,7 @@ RDNA4_ENCODER_SHARED
             else rdna4_tex_to(cmd, t, VK_IMAGE_LAYOUT_GENERAL);
         }
     }
+    if (![_pso rdna4ValidateTensorMatrixBindings:&_st cb:_cb dev:dev]) return;
     NSError *e = nil;
     const uint64_t zeroAddr = rdna4_v4_zero_address(dev, &e);
     if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return; }
@@ -409,25 +494,33 @@ RDNA4_ENCODER_SHARED
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;
     if (pushEnd > sizeof pushBuf) { [_cb rdna4Fail:@"v4 push constant block exceeds 256 bytes"]; return; }
 
-    if (indirect) {
+    if (indirect || [_pso mode] == 0) {
         VkPipeline p = [_pso rdna4V4PipelineForLocal:nom multiRegion:NO tgLengths:tgLens32 tgCount:RDNA4_ICB_MAX_TG_MEM_INDICES];
-        if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant (indirect)"]; return; }
+        if (!p) { [_cb rdna4Fail:@"v4 cannot build compute pipeline variant"]; return; }
         const uint32_t z3[3] = { 0u, 0u, 0u };
         rdna4x_v4_pack_dispatch_region(sin.dispatch_region, z3, nom, z3, 0u);
         if (plan->push_range_size > 0u)
             memset(pushBuf + plan->push_range_offset, 0, plan->push_range_size);
-        if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
-                                      argPtr, sp->argument_table_size) != 0) {
-            [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
+        if (sp->npush > 0u || sp->has_tail_word || sp->argument_table_size > 0u) {
+            if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
+                                          argPtr, sp->argument_table_size) != 0) {
+                [_cb rdna4Fail:@"v4 compute push constant packing failed"]; return;
+            }
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
         if (plan->push_range_size > 0u) {
             vkCmdPushConstants(cmd, layout, plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT,
                                plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
         }
-        rdna4_full_barrier(cmd);
-        _pendingSerialBarrier = NO;
-        vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
+        if (indirect) {
+            rdna4_full_barrier(cmd);
+            _pendingSerialBarrier = NO;
+            vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
+        } else {
+            if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
+                [self rdna4ICBComputeBarrier];
+            vkCmdDispatch(cmd, exact ? g[0] / nom[0] : g[0], exact ? g[1] / nom[1] : g[1], exact ? g[2] / nom[2] : g[2]);
+        }
     } else {
         uint32_t traceExtent[3] = { 0u, 0u, 0u };
         if ([_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
@@ -444,6 +537,7 @@ RDNA4_ENCODER_SHARED
                     _boundPipe = VK_NULL_HANDLE;
                     _boundPCValid = NO;
                     _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
+                    if ([_cb rdna4HasArgumentWrites]) [_cb rdna4ArgumentCheckpoint];
                     return;
                 }
             }
@@ -482,319 +576,7 @@ RDNA4_ENCODER_SHARED
     _boundPCValid = NO;
     _compStateDirty = NO;
     _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
-}
-
-// grid: threads (dispatchThreads) or groups*tpt (dispatchThreadgroups). The Metal call's threadsPerThreadgroup must equal the local size the
-// module was translated with (meta local_size); otherwise the command buffer completes with an NSError instead of dispatching.
-- (void)rdna4Dispatch:(MTLSize)grid tpt:(MTLSize)tpt exactThreads:(BOOL)exact indirect:(RDNA4Buffer *)indirect offset:(NSUInteger)offset {
-    if (_ended) { [_cb rdna4Fail:@"dispatch after endEncoding"]; return; }
-    if ([_cb rdna4Error]) return;
-    if (!_pso) { [_cb rdna4Fail:@"dispatch without a compute pipeline state"]; return; }
-    { RDNA4ComputePipelineState *r = [_pso rdna4Real];   // hot-swap (see the render encoder)
-      if (r) {
-          _pso = r;
-          _st.scanPlan = [_pso scanPlan];
-          _st.rtAsRefl = [_pso rdna4RtAsRefl];
-          [self rdna4ResetComputeCache];
-          [self rdna4OwnResource:r kind:RDNA4_RESOURCE_PIPELINE
-                        fragment:NO index:0];
-          RDNA4LOGR("HOT-SWAP: compute encoder now uses the real pipeline %p", (__bridge void *)r);
-      } }
-    { const uint64_t segSer = [_cb rdna4SegmentSerial];
-      if (segSer != _compSegSerial) {
-          _compSegSerial = segSer;
-          _pendingSerialBarrier = NO;
-          [self rdna4ResetComputeCache];
-      } }
-    MTLComputePipelineReflection *reflection = nil;
-    [self rdna4SnapshotResources];
-    if (_st.roBufMask && rdna4nc_any_readonly_buffer()) {
-        reflection = [_pso reflection] ?: _roReflection;
-        if (rdna4nc_stage_writes(&_st, rdna4nc_stage_arguments(reflection, RDNA4NC_COMPUTE), RDNA4NC_COMPUTE, "compute dispatch", &_roWarn)) {
-            [_cb rdna4Fail:@"compute dispatch writes a read-only no-copy buffer"];
-            return;
-        }
-    }
-    if ([_pso noop]) { RDNA4LOGR("COMPUTE FALLBACK: dispatch %lux%lux%lu (tpt %lux%lux%lu) skipped, placeholder pipeline encodes nothing", (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth, (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth); return; }
-    if ([_pso rdna4IsV4]) { [self rdna4DispatchV4:grid tpt:tpt exactThreads:exact indirect:indirect offset:offset]; return; }
-    uint32_t nom[3] = { [_pso nominalLocal][0], [_pso nominalLocal][1], [_pso nominalLocal][2] };
-    if ([_pso mode] == 1) {
-        // #12 R2: a ThreadsDynamic module declares its local size through spec ids 0..2 (checked: every kernel in spvcache), so the
-        // dispatch's own threadsPerThreadgroup is the nominal local size; a pipeline variant per (x,y,z) is built lazily and cached.
-        rdna4dc_caps caps = rdna4_device_caps();
-        if (!rdna4dc_workgroup_ok(&caps, tpt.width, tpt.height, tpt.depth)) {
-            [_cb rdna4Fail:[NSString stringWithFormat:@"threadsPerThreadgroup %lux%lux%lu is zero or outside the RADV limits (per axis %u,%u,%u; invocations %u)", (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth,
-                          caps.workgroup_size[0], caps.workgroup_size[1], caps.workgroup_size[2], caps.invocations]]; return; }
-        if (tpt.width != nom[0] || tpt.height != nom[1] || tpt.depth != nom[2])
-            RDNA4LOGR("compute dispatch: threadsPerThreadgroup %lux%lux%lu overrides the translated local size %ux%ux%u (spec ids 0..2)", (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth, nom[0], nom[1], nom[2]);
-        nom[0] = (uint32_t)tpt.width; nom[1] = (uint32_t)tpt.height; nom[2] = (uint32_t)tpt.depth;
-    } else if (tpt.width != nom[0] || tpt.height != nom[1] || tpt.depth != nom[2]) {
-        [_cb rdna4Fail:[NSString stringWithFormat:@"threadsPerThreadgroup %lux%lux%lu != the SPIR-V local size %ux%ux%u the kernel was translated with (metal2vulkan --local; this module is Workgroups, local size is not specialisable)",
-                      (unsigned long)tpt.width, (unsigned long)tpt.height, (unsigned long)tpt.depth, nom[0], nom[1], nom[2]]]; return; }
-    const RDNA4WorkgroupSpec *wgSpec = [_pso rdna4WorkgroupSpec];
-    uint64_t tgLengths64[RDNA4_ICB_MAX_TG_MEM_INDICES];
-    for (uint32_t ti = 0; ti < RDNA4_ICB_MAX_TG_MEM_INDICES; ++ti) tgLengths64[ti] = (uint64_t)_tgMemLengths[ti];
-    uint32_t wgElems[RDNA4_WG_MAX_SLOTS] = {0};
-    uint32_t wgActive = 0, wgUncovered = 0;
-    const char *wgWhy = NULL;
-    if (!rdna4_wg_plan_dispatch(wgSpec, tgLengths64, RDNA4_ICB_MAX_TG_MEM_INDICES,
-                                rdna4_device_caps().shared_memory,
-                                [_pso rdna4LumaWorkgroup] ? 1 : 0, nom,
-                                wgElems, &wgActive, &wgUncovered, &wgWhy)) {
-        [_cb rdna4Fail:wgWhy ? [NSString stringWithUTF8String:wgWhy] : @"invalid threadgroup memory length"];
-        return;
-    }
-    while (wgUncovered) {
-        uint32_t ui = (uint32_t)__builtin_ctz(wgUncovered);
-        wgUncovered &= wgUncovered - 1u;
-        RDNA4LOGR("compute dispatch uses fixed threadgroup storage (requested %lu bytes at index %u)",
-                  (unsigned long)_tgMemLengths[ui], ui);
-    }
-    const uint32_t wgElemCount = wgActive ? wgSpec->count : 0u;
-    uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
-    if (!indirect && (!g[0] || !g[1] || !g[2])) return;
-    id dev = [_cb device];
-    const RDNA4ArgumentTables *argTables = [_pso argumentTables];
-    const BOOL needArgPrep =
-        (argTables && argTables->active) ||
-        [_pso rdna4HasAddressRegistry] ||
-        (_st.scanPlan && _st.scanPlan->plan.count) ||
-        _argumentResources.count != 0 ||
-        _argumentWritable.count != 0 ||
-        _st.rt.iftMask != 0 ||
-        [_cb rdna4HasResidency] ||
-        rdna4_rt_any_arg_owners();
-    if ([_cb rdna4CurrentSegmentIsCompute]) {
-        __block BOOL hasIncompatTex = NO;
-        if (_compStateDirty || needArgPrep) {
-            rdna4_each_tex([_pso pb], [_pso npb], &_st, dev, ^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-                (void)l; (void)writable;
-                if (hasIncompatTex) return;
-                const int isIos = ([t rdna4IsIOS] || [t rdna4IsDisp]) ? 1 : 0;
-                const int isDs = ([t rdna4Aspects] & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ? 1 : 0;
-                const VkImageLayout curL = [t layout];
-                const int inAtt = (curL == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-                                   curL == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ? 1 : 0;
-                if (!garnet_async_compute_texture_ok(isIos, isDs, inAtt)) hasIncompatTex = YES;
-            });
-        }
-        const int hasIcbOrRt = (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) ? 1 : 0;
-        if (garnet_async_compute_needs_gfx_fallback(1, needArgPrep ? 1 : 0, hasIcbOrRt, hasIncompatTex ? 1 : 0)) {
-            [_cb rdna4EnsureGfxSegment];
-            if ([_cb rdna4Error]) return;
-            _compSegSerial = [_cb rdna4SegmentSerial];
-            _pendingSerialBarrier = NO;
-            [self rdna4ResetComputeCache];
-        }
-    }
-    NSMutableSet *argumentResources = nil;
-    if (needArgPrep) {
-        if (_pendingSerialBarrier) {
-            rdna4_full_barrier([_cb vk]);
-            _pendingSerialBarrier = NO;
-        }
-        if (!reflection) reflection = [_pso reflection] ?: _roReflection;
-        argumentResources = [_argumentResources mutableCopy] ?: [NSMutableSet set];
-        NSMutableSet *argumentWritable = [_argumentWritable mutableCopy] ?: [NSMutableSet set];
-        rdna4_argument_stage_resources(argumentResources, argumentWritable, [_pso pb], [_pso npb], &_st, rdna4nc_stage_arguments(reflection, RDNA4NC_COMPUTE));
-        RDNA4ArgumentScanPrepared scan = {0};
-        const RDNA4StageState *scanStages[] = {&_st};
-        NSString *scanError = nil;
-        if (!rdna4_argument_scan_prepare(&scan, scanStages, 1, argumentWritable, dev,
-                                         &scanError)) {
-            [_cb rdna4Fail:scanError ?: @"argument scan preparation failed"];
-            return;
-        }
-        BOOL argumentsReady = [_cb rdna4PrepareArguments:argTables
-            resources:argumentResources writable:argumentWritable scan:&scan
-            textures:^(RDNA4Texture *t, VkImageLayout layout, BOOL writable) {
-            rdna4_ios_usek(self->_cb, t, YES, writable, RDNA4DF_W_COMPUTE);
-            rdna4_tex_to([self->_cb vk], t, layout);
-        }];
-        rdna4_argument_scan_prepared_destroy(&scan);
-        if (!argumentsReady) return;
-    }
-    if (_compStateDirty || needArgPrep) {
-        const BOOL compSeg = [_cb rdna4CurrentSegmentIsCompute];
-        rdna4_each_tex([_pso pb], [_pso npb], &_st, dev, ^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-            rdna4_ios_usek(self->_cb, t, YES, writable, RDNA4DF_W_COMPUTE);
-            if (compSeg) rdna4_tex_to_compute([self->_cb vk], t, l);
-            else rdna4_tex_to([self->_cb vk], t, l);
-        });
-    }
-    if (rdna4_icb_any_arg_owners() || rdna4_rt_any_arg_owners()) {
-        NSMutableSet *icbRefs = [NSMutableSet set];
-        NSMutableSet *icbPsoRefs = [NSMutableSet set];
-        for (uint32_t i = 0; i < 31; i++) {
-            if (_st.buf[i].b) {
-                rdna4_argbuf_icb_snapshot(_st.buf[i].b, icbRefs, icbPsoRefs);
-                rdna4_rt_retain_argbuf_resources(_st.buf[i].b, _cb);
-            }
-        }
-        for (id res in _argumentResources) {
-            if ([res isKindOfClass:[RDNA4Buffer class]])
-                rdna4_argbuf_icb_snapshot((RDNA4Buffer *)res, icbRefs, icbPsoRefs);
-        }
-        for (id res in argumentResources) {
-            if ([res isKindOfClass:[RDNA4Buffer class]])
-                rdna4_rt_retain_argbuf_resources((RDNA4Buffer *)res, _cb);
-        }
-        for (id pso in icbPsoRefs) {
-            [_cb rdna4RetainEncoded:pso];
-        }
-        for (id<RDNA4ICBInternal> icb in icbRefs) {
-            if ([icb device] != dev) {
-                [_cb rdna4Fail:@"compute dispatch references indirect command buffer from another device"];
-                return;
-            }
-            if (![icb rdna4PrepareForGPUProducerOnCommandBuffer:_cb]) return;
-            [_cb rdna4RetainEncoded:icb];
-            id backing = [icb rdna4GPUBacking];
-            if (backing) [_cb rdna4RetainEncoded:backing];
-            for (id pso in icbPsoRefs) {
-                if ([icb respondsToSelector:@selector(rdna4IsComputeICB)]) {
-                    BOOL wantCompute = [(id<RDNA4ComputeICBInternal>)icb rdna4IsComputeICB];
-                    BOOL isComputePso = [pso isKindOfClass:[RDNA4ComputePipelineState class]];
-                    if (wantCompute != isComputePso && icbRefs.count > 1) continue;
-                }
-                if (![icb rdna4RegisterCandidatePipeline:pso]) {
-                    [_cb rdna4Fail:@"indirect command buffer exceeds 32 candidate pipelines or pipeline type mismatch"];
-                    return;
-                }
-            }
-        }
-    }
-    VkCommandBuffer cmd = [_cb vk];
-    const VkPipelineLayout layout = [_pso layout];
-    const uint32_t npb = [_pso npb];
-    const RDNA4PB *pb = [_pso pb];
-    BOOL canCache = !needArgPrep && ![_pso argumentTables]->active && ![_pso rdna4HasAddressRegistry];
-    if (canCache && _compStateDirty) {
-        for (uint32_t i = 0; i < npb; i++) {
-            if (pb[i].addressTable || pb[i].samplerCoordinateFlags || pb[i].embedded || pb[i].rtPrimDataTable) { canCache = NO; break; }
-        }
-    }
-    const BOOL usePush = [_pso pushDesc];
-    VkDescriptorSet s = VK_NULL_HANDLE;
-    BOOL needBindSet = NO;
-    if (npb) {
-        if (usePush) {
-            if (!(canCache && !_compStateDirty && _boundLayout == layout && _boundPushValid)) {
-                if (![_cb rdna4FillOrPushSet:VK_NULL_HANDLE pushCmd:cmd pushLayout:layout pushSet:0
-                                    bindings:pb count:npb state:&_st stage:"compute" fromRender:NO]) return;
-                if (canCache) { _boundLayout = layout; _boundSet = VK_NULL_HANDLE; _boundPushValid = YES; }
-                else { _boundLayout = VK_NULL_HANDLE; _boundSet = VK_NULL_HANDLE; _boundPushValid = NO; }
-            }
-        } else if (canCache && !_compStateDirty && _boundLayout == layout && _boundSet != VK_NULL_HANDLE) {
-            s = _boundSet;
-        } else {
-            s = [_cb rdna4AllocSet:[_pso dsl]];
-            if (!s || ![_cb rdna4FillSet:s bindings:pb count:npb state:&_st stage:"compute"]) return;
-            needBindSet = YES;
-            if (canCache) { _boundLayout = layout; _boundSet = s; _boundPushValid = NO; }
-            else { _boundLayout = VK_NULL_HANDLE; _boundSet = VK_NULL_HANDLE; _boundPushValid = NO; }
-        }
-    }
-    uint32_t traceExtent[3];
-    if (!indirect && !wgElemCount && s && ![_cb rdna4CurrentSegmentIsCompute] &&
-        [_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
-        const rdna4rtr_as_reflection_t *reflection = [_pso rdna4RtAsRefl];
-        const rdna4rtr_as_binding_t *entry = &reflection->entries[0];
-        GarnetAccelerationStructure *scene = _st.rt.as[entry->metal_index];
-        const rdna4rt_accel_meta_t sceneMeta = [scene rdna4MetaSnapshot];
-        BOOL traced = NO;
-        if ([_pso rdna4TraceUsesIFT]) {
-            const rdna4rtr_ift_reflection_t *iftRefl = [_pso rdna4RtIftRefl];
-            id iftObj = (iftRefl && iftRefl->table_count == 1 &&
-                         iftRefl->tables[0].metal_index < RDNA4RTR_MAX_BUFFER_SLOTS)
-                ? _st.rt.ift[iftRefl->tables[0].metal_index] : nil;
-            traced = [_pso rdna4TraceWithIFT:iftObj sceneMeta:&sceneMeta command:cmd descriptor:s
-                                      extent:traceExtent local:nom commandBuffer:_cb];
-        } else if (sceneMeta.triangle_trace_safe) {
-            rdna4_full_barrier(cmd);
-            [_pso rdna4Trace:cmd descriptor:s extent:traceExtent local:nom];
-            rdna4_full_barrier(cmd);
-            traced = YES;
-        }
-        if (traced) {
-            if (canCache) {
-                _boundSet = VK_NULL_HANDLE;
-                _compStateDirty = YES;
-            }
-            _pendingSerialBarrier = NO;
-            [_cb rdna4ArgumentCheckpoint];
-            return;
-        }
-    }
-    [_cb rdna4BindArguments:[_pso argumentTables] point:VK_PIPELINE_BIND_POINT_COMPUTE layout:layout];
-    const BOOL wgMatch = (_boundTgCount == wgElemCount) &&
-        (!wgElemCount || memcmp(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0])) == 0);
-    if (indirect || [_pso mode] == 0) {   // Whole workgroups, with CPU or GPU dispatch counts.
-        if (exact && (g[0] % nom[0] || g[1] % nom[1] || g[2] % nom[2])) { [_cb rdna4Fail:@"dispatchThreads with a partial boundary threadgroup needs a ThreadsDynamic translation (this module is Workgroups)"]; return; }
-        const BOOL isInd = indirect != nil;
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        if (_boundPipe && _boundLocal[0] == nom[0] && _boundLocal[1] == nom[1] && _boundLocal[2] == nom[2] &&
-            _boundIndirect == isInd && wgMatch) {
-            pipeline = _boundPipe;
-        } else {
-            pipeline = [_pso pipelineForLocal:nom indirect:isInd threadgroupElems:wgElemCount ? wgElems : NULL elemCount:wgElemCount];
-            if (!pipeline) { [_cb rdna4Fail:@"cannot build a compute pipeline variant"]; return; }
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            _boundPipe = pipeline;
-            _boundLocal[0] = nom[0]; _boundLocal[1] = nom[1]; _boundLocal[2] = nom[2];
-            _boundIndirect = isInd;
-            _boundTgCount = wgElemCount;
-            if (wgElemCount) memcpy(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0]));
-            _boundPCValid = NO;
-        }
-        if (s && needBindSet) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s, 0, NULL);
-        if (indirect) {
-            rdna4_full_barrier(cmd);
-            _pendingSerialBarrier = NO;
-            vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
-        } else {
-            if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
-                [self rdna4ICBComputeBarrier];
-            vkCmdDispatch(cmd, exact ? g[0] / nom[0] : g[0], exact ? g[1] / nom[1] : g[1], exact ? g[2] / nom[2] : g[2]);
-        }
-    } else {                  // ThreadsDynamic: the metal2vulkan region plan, one dispatch per region
-        RDNA4Region reg[8]; uint32_t threads[3], tgpg[3];
-        for (int d = 0; d < 3; d++) { threads[d] = exact ? g[d] : g[d] * nom[d]; tgpg[d] = (threads[d] + nom[d] - 1) / nom[d]; }
-        int nr = rdna4_plan(threads, nom, reg);
-        if (s && needBindSet) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s, 0, NULL);
-        if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
-            [self rdna4ICBComputeBarrier];
-        for (int i = 0; i < nr; i++) {
-            VkPipeline p = VK_NULL_HANDLE;
-            const BOOL regionWgMatch = (_boundTgCount == wgElemCount) &&
-                (!wgElemCount || memcmp(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0])) == 0);
-            if (_boundPipe && _boundLocal[0] == reg[i].local[0] && _boundLocal[1] == reg[i].local[1] && _boundLocal[2] == reg[i].local[2] &&
-                !_boundIndirect && regionWgMatch) {
-                p = _boundPipe;
-            } else {
-                p = [_pso pipelineForLocal:reg[i].local indirect:NO threadgroupElems:wgElemCount ? wgElems : NULL elemCount:wgElemCount];
-                if (!p) { [_cb rdna4Fail:@"cannot build a compute pipeline variant"]; return; }
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-                _boundPipe = p;
-                _boundLocal[0] = reg[i].local[0]; _boundLocal[1] = reg[i].local[1]; _boundLocal[2] = reg[i].local[2];
-                _boundIndirect = NO;
-                _boundTgCount = wgElemCount;
-                if (wgElemCount) memcpy(_boundTgElems, wgElems, wgElemCount * sizeof(wgElems[0]));
-                _boundPCValid = NO;
-            }
-            uint32_t words[12] = { threads[0], threads[1], threads[2], reg[i].tbase[0], reg[i].tbase[1], reg[i].tbase[2], reg[i].gbase[0], reg[i].gbase[1], reg[i].gbase[2], tgpg[0], tgpg[1], tgpg[2] };
-            if (!_boundPCValid || memcmp(_boundPC, words, sizeof words) != 0) {
-                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, [_pso pcOffset], sizeof words, words);
-                memcpy(_boundPC, words, sizeof words);
-                _boundPCValid = YES;
-            }
-            vkCmdDispatch(cmd, reg[i].groups[0], reg[i].groups[1], reg[i].groups[2]);
-        }
-        RDNA4LOGR("compute dispatch: threads %u,%u,%u local %u,%u,%u -> %d region(s)", threads[0], threads[1], threads[2], nom[0], nom[1], nom[2], nr);
-    }
-    if (canCache) _compStateDirty = NO;
-    _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
-    [_cb rdna4ArgumentCheckpoint];
+    if ([_cb rdna4HasArgumentWrites]) [_cb rdna4ArgumentCheckpoint];
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self rdna4Dispatch:g tpt:t exactThreads:NO indirect:nil offset:0]; }
 - (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self rdna4Dispatch:g tpt:t exactThreads:YES indirect:nil offset:0]; }

@@ -7,7 +7,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "garnet_xlate.h"
 #include "garnet_xlate_v4.h"
+#include "garnet_xlate_v4_bind.h"
 
 static void rm_tree(const char *path) {
     DIR *d = opendir(path);
@@ -29,13 +31,30 @@ static void rm_tree(const char *path) {
     (void)rmdir(path);
 }
 
-static void test_opt_in_gate(void) {
-    assert(rdna4x_v4_enabled(0, NULL) == 0);
-    assert(rdna4x_v4_enabled(0, "") == 0);
-    assert(rdna4x_v4_enabled(0, "0") == 0);
-    assert(rdna4x_v4_enabled(0, "true") == 0);
-    assert(rdna4x_v4_enabled(1, "1") == 0); /* WindowServer always disabled */
-    assert(rdna4x_v4_enabled(0, "1") == 1);
+static void test_unconditional_v4_and_meta_compat(void) {
+    assert(strcmp(RDNA4X_V4_LIB_NAME, "libgarnetxlate.dylib") == 0);
+    /* WindowServer now translates in-process under ABI v4 unless killed or envDirty. */
+    assert(rdna4x_applies(1, 0, 0, 0, 0, 0) == 1);
+    assert(rdna4x_applies(1, 0, 0, 0, 1, 0) == 0);
+    assert(rdna4x_applies(1, 0, 0, 0, 0, 1) == 0);
+    /* Admitted apps translate in-process; rootAllow requires testInproc; unadmitted apps stay off. */
+    assert(rdna4x_applies(0, 1, 0, 0, 0, 0) == 1);
+    assert(rdna4x_applies(0, 0, 1, 1, 0, 0) == 1);
+    assert(rdna4x_applies(0, 0, 1, 0, 0, 0) == 0);
+    assert(rdna4x_applies(0, 0, 0, 1, 0, 0) == 0);
+    assert(rdna4x_applies(0, 0, 0, 0, 0, 0) == 0);
+
+    /* Legacy ABI v3 metadata is cleanly rejected; ABI v4 and WMMA metadata accepted. */
+    const char *v3Meta = "{\"stage\":\"Kernel\",\"kernel_dispatch\":\"Workgroups\",\"local_size\":[8,8,1]}";
+    const char *v4Meta = "{\"abi_version\":4,\"bind_plan\":{\"push_window\":256,\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main\"}]}}";
+    const char *wmmaMeta = "{\"stage\":\"Kernel\",\"kernel_dispatch\":\"Workgroups\",\"local_size\":[32,1,1],\"tensor_matrix\":\"f16_f16\",\"wmma\":{\"m\":16}}";
+    assert(rdna4x_v4_meta_is_compatible(v3Meta, strlen(v3Meta), 0) == 0);
+    assert(rdna4x_v4_meta_is_compatible(v3Meta, strlen(v3Meta), 1) == 0);
+    assert(rdna4x_v4_meta_is_compatible(v4Meta, strlen(v4Meta), 0) == 1);
+    assert(rdna4x_v4_meta_is_compatible(v4Meta, strlen(v4Meta), 1) == 1);
+    assert(rdna4x_v4_meta_is_compatible(wmmaMeta, strlen(wmmaMeta), 0) == 0);
+    assert(rdna4x_v4_meta_is_compatible(wmmaMeta, strlen(wmmaMeta), 1) == 1);
+    assert(rdna4x_v4_meta_is_compatible(NULL, 0, 1) == 0);
 }
 
 static void test_cache_key_and_isolation(void) {
@@ -153,7 +172,8 @@ static void test_dynamic_spec_mapping(void) {
 }
 
 static void test_optional_live_cdylib_roundtrip(void) {
-    const char *libPath = getenv("GARNET_XLATE_V4_LIB");
+    const char *libPath = getenv("GARNET_XLATE_LIB");
+    if (!libPath || !libPath[0]) libPath = getenv("GARNET_XLATE_V4_LIB");
     if (!libPath || !libPath[0]) return;
 
     rdna4x_v4_xlib xl;
@@ -351,7 +371,7 @@ static void test_matmul2d_prepass_cache(void) {
 }
 
 int main(void) {
-    test_opt_in_gate();
+    test_unconditional_v4_and_meta_compat();
     test_cache_key_and_isolation();
     test_resource_and_arena_math();
     test_dynamic_spec_mapping();

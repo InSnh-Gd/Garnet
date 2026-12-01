@@ -304,7 +304,7 @@ static BOOL rdna4_dl_append_unique_module(rdna4dl_container_t *container,
         return nil;
     }
 
-    // Enumerate exported symbols via garnetx_list_exported_symbols when the translator is available.
+    // Enumerate exported symbols via ABI v4 garnetx_v4_inspect_air when the translator is available.
     BOOL translatorEnumerated = NO;
     for (uint32_t i = 0; i < _container.module_count; i++) {
         const rdna4dl_module_t *m = &_container.modules[i];
@@ -323,7 +323,7 @@ static BOOL rdna4_dl_append_unique_module(rdna4dl_container_t *container,
                     return nil;
                 }
             }
-        } else if (rdna4x_stage2_symbols_available()) {
+        } else if (rdna4x_v4_ensure_xlib(NULL) != NULL) {
             // Translator is loaded and explicitly refused the module's AIR/IR.
             if (error) *error = rdna4_dl_err(MTLDynamicLibraryErrorCompilationFailure,
                 [NSString stringWithFormat:@"Dynamic library '%@' failed symbol enumeration: %@",
@@ -743,7 +743,7 @@ __attribute__((unused)) GARNET_INTERNAL uint64_t rdna4_vft_next_owner_token(void
 }
 
 __attribute__((unused)) GARNET_INTERNAL BOOL rdna4_dynlib_vft_translator_ready(void) {
-    return rdna4x_active() && rdna4x_stage2_symbols_available();
+    return rdna4x_active() && rdna4x_v4_ensure_xlib(NULL) != NULL;
 }
 
 __attribute__((unused)) GARNET_INTERNAL id<MTLFunctionHandle> rdna4_vft_pipeline_handle(

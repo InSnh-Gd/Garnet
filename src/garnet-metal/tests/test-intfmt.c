@@ -58,10 +58,10 @@ int main(int argc, char **argv) {
     CHECK("pin: exactly one colour clear value site (.float32), one .uint32 site, and one .int32 site", count(m_, ".color = { .float32") == 1 && count(m_, ".color = { .uint32") == 1 && count(m_, ".color = { .int32") == 1, "no other clear site");
     CHECK("pin: rdna4IsUInt is declared and defined once", count(m_, "- (BOOL)rdna4IsUInt;") == 1 && count(m_, "- (BOOL)rdna4IsUInt { return _fmt != NULL && (_fmt->flags & RDNA4F_UINT) != 0; }") == 1, "reads the table flag of the texture (views inherit _fmt)");
     // fallback mask
-    const char *wm0 = at(m_, "VkColorComponentFlags wm = 0; MTLColorWriteMask m = ca.writeMask;"), *wmr = wm0 ? at(wm0, "wm = rdna4if_write_mask(fb, (f->flags & (RDNA4F_UINT | RDNA4F_SINT)) != 0, wm);") : NULL, *wmo = wm0 ? at(wm0, "if (rf && !(rf->outmask") : NULL, *wcb = wm0 ? at(wm0, "_cba[na] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };") : NULL;
-    CHECK("pin: the fallback mask rule sits between the descriptor's mask and the blend-attachment state that consumes it", wm0 && wmr && wmo && wcb && wmr > wm0 && wmr < wmo && wmo < wcb, "wm built < rule < outmask rule < _cba");
+    const char *wm0 = at(m_, "VkColorComponentFlags wm = 0u;\n        MTLColorWriteMask m = ca.writeMask;"), *wmr = wm0 ? at(wm0, "wm = rdna4if_write_mask(fb, (f->flags & (RDNA4F_UINT | RDNA4F_SINT)) != 0, wm);") : NULL, *wcb = wm0 ? at(wm0, "_cba[na] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };") : NULL;
+    CHECK("pin: the fallback mask rule sits between the descriptor's mask and the blend-attachment state that consumes it", wm0 && wmr && wcb && wmr > wm0 && wmr < wcb, "wm built < rule < _cba");
     CHECK("pin: the rule uses the pipeline's own `fb` (fallback) flag and the attachment's table flag", count(m_, "rdna4if_write_mask(fb, (f->flags & (RDNA4F_UINT | RDNA4F_SINT)) != 0, wm)") == 1 && at(m_, "BOOL fb = NO;") != NULL, "same fb that selects rdna4_fb_fs_spv");
-    const char *fbs = at(m_, "_fs = fb ? rdna4_spv_module(rdna4_fb_fs_spv"), *fbd = at(m_, "BOOL fb = NO;");
+    const char *fbs = at(m_, "_fs = rdna4_spv_module(rdna4_fb_fs_spv"), *fbd = at(m_, "BOOL fb = NO;");
     CHECK("pin: `fb` is set (declared) before both the fallback shader choice and the mask rule", fbd && fbs && wmr && fbd < fbs && fbs < wmr, "declared < module < rule");
     CHECK("pin: all four clear channels go through rdna4if_clear_u / rdna4if_clear_s (rgbB and aB handle mixed 10-2 formats)",
           count(m_, "rdna4if_clear_u(c.red, rgbB)") == 1 && count(m_, "rdna4if_clear_u(c.green, rgbB)") == 1 &&

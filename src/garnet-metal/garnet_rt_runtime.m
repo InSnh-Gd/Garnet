@@ -34,8 +34,8 @@
 //      b) In rdna4s_reflect(): map `else if (x->op == 5341) dt = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;`.
 //   3. rdna4_shader_runtime_impl.inc:
 //      a) When MTLLinkedFunctions contains `MTLFunctionTypeIntersection` functions, resolve
-//         `garnetx_translate_stage3` via `rdna4x_ensure_stage3_xlib(...)`, classify each function via
-//         `rdna4rtr_infer_ift_kind_from_ir(...)`, and pass `rdna4x_cift_fn[]` alongside deps/dynlibs/visFns.
+//         ABI v4 `garnetx_v4_translate_stage` via `rdna4x_v4_ensure_xlib(...)`, passing linked AIR
+//         modules alongside deps/dynlibs/visFns.
 //   4. rdna4_stage_bindings_impl.inc & rdna4_encoder_bindings.inc:
 //      a) Add `RDNA4RTStageSlots rt;` to `RDNA4StageState`.
 //      b) Add `RDNA4_RESOURCE_ACCEL = 7` to `rdna4_encoder_bindings.inc`.
@@ -98,12 +98,8 @@ _Static_assert((int)RDNA4RTR_AS_KIND_INSTANCE == (int)RDNA4RT_KIND_TLAS,
                "AS kind INSTANCE mismatch with RDNA4RT_KIND_TLAS");
 
 
-// Exact C ABI match for the metal2vulkan fork's garnetxlate/garnetxlate.h Stage 3 export.
-
 __attribute__((unused)) static BOOL rdna4_rt_runtime_translator_stage3_ready(void) {
-    if (!rdna4x_active()) return NO;
-    rdna4x_translate_stage3_fn fn = NULL;
-    return rdna4x_ensure_stage3_xlib(NULL, &fn, NULL) && fn != NULL;
+    return rdna4x_active() && rdna4x_v4_ensure_xlib(NULL) != NULL;
 }
 
 // Builds honest ray tracing capabilities without opening RADV: pre-open reports RDNA4-guaranteed

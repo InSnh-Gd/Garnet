@@ -1596,10 +1596,11 @@ static void run_simd_wave32_case(
 }
 
 int main(void) {
-    const char *libPath = getenv("GARNET_XLATE_V4_LIB");
+    const char *libPath = getenv("GARNET_XLATE_LIB");
+    if (!libPath || !libPath[0]) libPath = getenv("GARNET_XLATE_V4_LIB");
     const char *compPath = getenv("GARNET_XLATE_V4_COMPUTE_AIR");
     if (!libPath || !libPath[0] || !compPath || !compPath[0]) {
-        puts("test-xlate-v4-vulkan: SKIP (set GARNET_XLATE_V4_LIB and GARNET_XLATE_V4_COMPUTE_AIR)");
+        puts("test-xlate-v4-vulkan: SKIP (set GARNET_XLATE_LIB and GARNET_XLATE_V4_COMPUTE_AIR)");
         return 0;
     }
     rdna4x_v4_xlib xl;

@@ -199,63 +199,6 @@ static uint32_t rdna4_mesh_max_draw_indirect_count(void) {
     return 1u;
 }
 
-typedef struct {
-    const uint8_t *symbol;
-    size_t symbol_len;
-    const uint8_t *ll;
-    size_t ll_len;
-    uint32_t kind;
-} rdna4_mesh_cift_fn;
-
-typedef int (*rdna4_mesh_detect_stage_fn)(
-    const uint8_t *ll, size_t ll_len,
-    uint32_t *out_stage_kind,
-    char *err, size_t err_len);
-
-typedef int (*rdna4_mesh_translate_stage3_fn)(
-    const uint8_t *ll, size_t ll_len,
-    const uint32_t *local_xyz,
-    const rdna4x_cdep *deps, size_t ndeps,
-    const rdna4x_cdynlib *dynlibs, size_t ndynlibs,
-    const rdna4x_cdep *visible_fns, size_t nvisible_fns,
-    const rdna4_mesh_cift_fn *intersection_fns, size_t nintersection_fns,
-    const rdna4x_backend_capabilities *capabilities,
-    uint8_t **spv, size_t *spv_len,
-    uint8_t **meta, size_t *meta_len,
-    char *err, size_t err_len);
-
-static struct {
-    pthread_mutex_t mu;
-    BOOL resolved;
-    rdna4_mesh_detect_stage_fn detectStage;
-    rdna4_mesh_translate_stage3_fn translateStage3;
-} RDNA4MeshXL = { .mu = PTHREAD_MUTEX_INITIALIZER };
-
-static BOOL rdna4_mesh_ensure_stage3_xlib(const rdna4x_xlib **xlibOut,
-                                          rdna4_mesh_detect_stage_fn *detectOut,
-                                          rdna4_mesh_translate_stage3_fn *translateOut,
-                                          NSError **err) {
-    const rdna4x_xlib *xl = rdna4x_ensure_xlib_raw(err);
-    if (!xl || !xl->h) return NO;
-    pthread_mutex_lock(&RDNA4MeshXL.mu);
-    if (!RDNA4MeshXL.resolved) {
-        *(void **)&RDNA4MeshXL.detectStage = dlsym(xl->h, "garnetx_detect_stage");
-        *(void **)&RDNA4MeshXL.translateStage3 = dlsym(xl->h, "garnetx_translate_stage3");
-        RDNA4MeshXL.resolved = YES;
-    }
-    rdna4_mesh_detect_stage_fn detFn = RDNA4MeshXL.detectStage;
-    rdna4_mesh_translate_stage3_fn xlatFn = RDNA4MeshXL.translateStage3;
-    pthread_mutex_unlock(&RDNA4MeshXL.mu);
-    if ((detectOut && !detFn) || (translateOut && !xlatFn)) {
-        if (err) *err = rdna4_err(42, @"libgarnetxlate.dylib lacks Metal 3 Stage 3 mesh/object entry points");
-        return NO;
-    }
-    if (xlibOut) *xlibOut = xl;
-    if (detectOut) *detectOut = detFn;
-    if (translateOut) *translateOut = xlatFn;
-    return YES;
-}
-
 // =================================================================================================
 // 2. Availability-safe descriptor accessors & Footnote 10 classifier
 // =================================================================================================
@@ -352,114 +295,52 @@ static NSString *rdna4_mesh_stage_cache_key(const char *role, NSString *entrySha
 }
 
 typedef struct {
-    const rdna4x_xlib *xlib;
-    rdna4_mesh_translate_stage3_fn translateFn;
+    const rdna4x_v4_xlib *xlib;
     const char *dir;
     const char *sha;
     const uint8_t *entryAir;
     size_t entryAirLen;
-    uint32_t local[3];
-    const rdna4x_stage2_in_t *deps;
-    size_t ndeps;
-    const rdna4x_stage2_in_t *dynlibs;
-    size_t ndynlibs;
-    rdna4x_backend_capabilities caps;
+    const char *entryName;
+    const rdna4x_v4_linked_t *linked;
+    size_t nlinked;
+    rdna4x_v4_device_profile_t profile;
+    rdna4x_v4_compile_options_t opts;
     uint8_t *outSpv;
     size_t outSpvLen;
     uint8_t *outMeta;
     size_t outMetaLen;
     int rc;
     char err[512];
-} rdna4_mesh_s3_work_t;
+} rdna4_mesh_v4_work_t;
 
-static void *rdna4_mesh_s3_worker(void *opaque) {
-    rdna4_mesh_s3_work_t *w = (rdna4_mesh_s3_work_t *)opaque;
+static void *rdna4_mesh_v4_worker(void *opaque) {
+    rdna4_mesh_v4_work_t *w = (rdna4_mesh_v4_work_t *)opaque;
     if (!w->entryAir || !rdna4x_air_size_ok(w->entryAirLen)) {
         snprintf(w->err, sizeof w->err, "mesh/object entry bitcode size outside caps");
         w->rc = RDNA4X_E_CAP;
         return NULL;
     }
-    if (w->ndeps > RDNA4X_MAX_DEPS || w->ndynlibs > RDNA4X_MAX_DEPS) {
-        snprintf(w->err, sizeof w->err, "mesh/object linkage count exceeds cap (%u)", RDNA4X_MAX_DEPS);
-        w->rc = RDNA4X_E_CAP;
-        return NULL;
-    }
-
-    char *entryLl = NULL; size_t entryLlLen = 0;
-    char **depTexts = NULL, **libTexts = NULL;
-    rdna4x_cdep *cdeps = NULL;
-    rdna4x_cdynlib *clibs = NULL;
     uint8_t *spv = NULL, *meta = NULL;
     size_t spvLen = 0, metaLen = 0;
     int rc = RDNA4X_OK;
-    size_t totalLl = 0;
-
-    rc = rdna4x_module_to_llvm_text(w->entryAir, w->entryAirLen, RDNA4DL_PAYLOAD_AIR_BITCODE,
-                                    &entryLl, &entryLlLen, w->err, sizeof w->err);
-    if (rc != RDNA4X_OK) goto done;
-    totalLl = entryLlLen;
-
-    if (w->ndeps) {
-        depTexts = (char **)calloc(w->ndeps, sizeof *depTexts);
-        cdeps = (rdna4x_cdep *)calloc(w->ndeps, sizeof *cdeps);
-        if (!depTexts || !cdeps) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->ndeps; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->deps[i].bytes, w->deps[i].len, w->deps[i].kind,
-                                            &depTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto done;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "mesh/object linked LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto done;
-            }
-            cdeps[i].symbol = (const uint8_t *)w->deps[i].name;
-            cdeps[i].symbol_len = strlen(w->deps[i].name);
-            cdeps[i].ll = (const uint8_t *)depTexts[i];
-            cdeps[i].ll_len = tlen;
-        }
-    }
-    if (w->ndynlibs) {
-        libTexts = (char **)calloc(w->ndynlibs, sizeof *libTexts);
-        clibs = (rdna4x_cdynlib *)calloc(w->ndynlibs, sizeof *clibs);
-        if (!libTexts || !clibs) { snprintf(w->err, sizeof w->err, "out of memory"); rc = RDNA4X_E_IO; goto done; }
-        for (size_t i = 0; i < w->ndynlibs; i++) {
-            size_t tlen = 0;
-            rc = rdna4x_module_to_llvm_text(w->dynlibs[i].bytes, w->dynlibs[i].len, w->dynlibs[i].kind,
-                                            &libTexts[i], &tlen, w->err, sizeof w->err);
-            if (rc != RDNA4X_OK) goto done;
-            totalLl += tlen;
-            if (totalLl > RDNA4X_MAX_LL) {
-                snprintf(w->err, sizeof w->err, "mesh/object dynamic library LLVM IR exceeds cap");
-                rc = RDNA4X_E_CAP;
-                goto done;
-            }
-            clibs[i].name = (const uint8_t *)w->dynlibs[i].name;
-            clibs[i].name_len = strlen(w->dynlibs[i].name);
-            clibs[i].ll = (const uint8_t *)libTexts[i];
-            clibs[i].ll_len = tlen;
-        }
-    }
-
-    {
-        int tr = w->translateFn((const uint8_t *)entryLl, entryLlLen, w->local,
-                                cdeps, w->ndeps, clibs, w->ndynlibs,
-                                NULL, 0u, NULL, 0u,
-                                &w->caps, &spv, &spvLen, &meta, &metaLen,
-                                w->err, sizeof w->err);
-        if (tr != 0) {
-            if (!w->err[0]) snprintf(w->err, sizeof w->err, "garnetx_translate_stage3 returned %d", tr);
-            rc = RDNA4X_E_REFUSED;
-            goto done;
-        }
+    int tr = w->xlib->translate_stage(
+        w->entryAir, w->entryAirLen,
+        w->entryName ? (const uint8_t *)w->entryName : NULL,
+        w->entryName ? strlen(w->entryName) : 0u,
+        w->linked, w->nlinked,
+        &w->profile, &w->opts,
+        &spv, &spvLen, &meta, &metaLen,
+        w->err, sizeof w->err);
+    if (tr != 0) {
+        if (!w->err[0]) snprintf(w->err, sizeof w->err, "garnetx_v4_translate_stage returned %d", tr);
+        rc = RDNA4X_E_REFUSED;
+        goto done;
     }
     if (!spv || !meta || !rdna4x_spv_size_ok(spvLen) || !rdna4x_meta_size_ok(metaLen)) {
         snprintf(w->err, sizeof w->err, "mesh/object SPIR-V (%zu B) / meta (%zu B) outside caps", spvLen, metaLen);
         rc = RDNA4X_E_CAP;
         goto done;
     }
-
     if (w->dir && w->dir[0] && !rdna4x_is_mem_dir(w->dir) && w->sha && rdna4x_sha_ok(w->sha)) {
         char path[RDNA4X_PATH_MAX];
         if (rdna4x_file_path(path, sizeof path, w->dir, w->sha, RDNA4X_EXT_META))
@@ -468,7 +349,6 @@ static void *rdna4_mesh_s3_worker(void *opaque) {
             (void)rdna4x_write_atomic(path, spv, spvLen);
         (void)rdna4x_trim_dir(w->dir, RDNA4X_CACHE_CAP);
     }
-
     w->outSpv = (uint8_t *)malloc(spvLen);
     w->outMeta = (uint8_t *)malloc(metaLen);
     if (w->outSpv && w->outMeta) {
@@ -480,12 +360,7 @@ static void *rdna4_mesh_s3_worker(void *opaque) {
         snprintf(w->err, sizeof w->err, "out of memory copying mesh/object outputs");
         rc = RDNA4X_E_IO;
     }
-
 done:
-    free(entryLl);
-    if (depTexts) { for (size_t i = 0; i < w->ndeps; i++) free(depTexts[i]); free(depTexts); }
-    if (libTexts) { for (size_t i = 0; i < w->ndynlibs; i++) free(libTexts[i]); free(libTexts); }
-    free(cdeps); free(clibs);
     if (spv) w->xlib->freep(spv, spvLen);
     if (meta) w->xlib->freep(meta, metaLen);
     w->rc = rc;
@@ -514,7 +389,7 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
     }
     NSString *entrySha = rdna4_sha256hex(bc);
     NSString *cacheKey = rdna4_mesh_stage_cache_key(role, entrySha, emulatedPayload, local, deps, dynlibs);
-    NSString *userDir = rdna4x_user_dir();
+    NSString *userDir = rdna4x_v4_user_dir();
 
     // 1. Check disk cache (composite key first; plain entrySha only for non-emulated default-local precompiled spvcache).
     NSMutableArray<NSString *> *tryKeys = [NSMutableArray arrayWithObject:cacheKey];
@@ -527,6 +402,9 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
             NSString *spvPath = [dir stringByAppendingPathComponent:[k stringByAppendingString:@".spv"]];
             NSData *cachedSpv = [NSData dataWithContentsOfFile:spvPath];
             if (cachedSpv.length < 20 || (cachedSpv.length & 3)) continue;
+            NSString *metaPath = [dir stringByAppendingPathComponent:[k stringByAppendingString:@".meta.json"]];
+            NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
+            if (!metaData.length || !rdna4x_v4_meta_is_compatible((const char *)metaData.bytes, metaData.length, 0)) continue;
             NSDictionary *cachedMeta = rdna4_meta_for_spv(spvPath);
             if (!cachedMeta) continue;
             rdna4mesh_refl_t parsed = {0};
@@ -539,55 +417,67 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
         }
     }
 
-    // 2. Translate in-process via garnetx_translate_stage3 on a 64 MiB worker stack.
+    // 2. Translate in-process via ABI v4 garnetx_v4_translate_stage on a 64 MiB worker stack.
     if (!rdna4x_active()) {
         if (err) *err = rdna4_err(41, [NSString stringWithFormat:@"spvcache miss for %s '%@' and in-process translation is disabled", role, fname]);
         return NO;
     }
-    const rdna4x_xlib *xl = NULL;
-    rdna4_mesh_translate_stage3_fn xlatFn = NULL;
-    if (!rdna4_mesh_ensure_stage3_xlib(&xl, NULL, &xlatFn, err)) return NO;
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) return NO;
 
-    NSUInteger nd = deps.count, nl = dynlibs.count;
-    rdna4x_stage2_in_t *inDeps = nd ? (rdna4x_stage2_in_t *)calloc(nd, sizeof *inDeps) : NULL;
-    rdna4x_stage2_in_t *inLibs = nl ? (rdna4x_stage2_in_t *)calloc(nl, sizeof *inLibs) : NULL;
-    if ((nd && !inDeps) || (nl && !inLibs)) {
-        free(inDeps); free(inLibs);
+    const NSUInteger totalLinked = deps.count + dynlibs.count;
+    rdna4x_v4_linked_t *linked = totalLinked ? (rdna4x_v4_linked_t *)calloc(totalLinked, sizeof *linked) : NULL;
+    if (totalLinked && !linked) {
         if (err) *err = rdna4_err(42, @"out of memory preparing mesh/object linkage inputs");
         return NO;
     }
-    for (NSUInteger i = 0; i < nd; i++) {
-        NSDictionary *d = deps[i]; NSData *dbc = d[@"bc"];
-        inDeps[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)dbc.bytes, dbc.length, RDNA4DL_PAYLOAD_AIR_BITCODE };
+    size_t nLinked = 0u;
+    for (NSDictionary *d in deps) {
+        NSString *dn = d[@"name"];
+        NSData *dbc = d[@"bc"];
+        if (dbc.length) {
+            linked[nLinked].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+            linked[nLinked].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+            linked[nLinked].air = (const uint8_t *)dbc.bytes;
+            linked[nLinked].air_len = dbc.length;
+            nLinked++;
+        }
     }
-    for (NSUInteger i = 0; i < nl; i++) {
-        NSDictionary *d = dynlibs[i]; NSData *mod = d[@"data"];
-        inLibs[i] = (rdna4x_stage2_in_t){ [d[@"name"] UTF8String], (const uint8_t *)mod.bytes, mod.length, (uint32_t)[d[@"kind"] unsignedIntValue] };
+    for (NSDictionary *d in dynlibs) {
+        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        NSString *dn = d[@"name"];
+        NSData *mod = d[@"data"];
+        if (mod.length) {
+            linked[nLinked].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;
+            linked[nLinked].symbol_len = dn.length ? strlen(dn.UTF8String) : 0u;
+            linked[nLinked].air = (const uint8_t *)mod.bytes;
+            linked[nLinked].air_len = mod.length;
+            nLinked++;
+        }
     }
 
-    rdna4_mesh_s3_work_t work;
+    rdna4_mesh_v4_work_t work;
     memset(&work, 0, sizeof work);
     work.xlib = xl;
-    work.translateFn = xlatFn;
-    work.dir = userDir.fileSystemRepresentation;
+    work.dir = userDir ? userDir.fileSystemRepresentation : NULL;
     work.sha = cacheKey.UTF8String;
     work.entryAir = (const uint8_t *)bc.bytes;
     work.entryAirLen = bc.length;
-    work.local[0] = local[0]; work.local[1] = local[1]; work.local[2] = local[2];
-    work.deps = inDeps; work.ndeps = nd;
-    work.dynlibs = inLibs; work.ndynlibs = nl;
-    work.caps = rdna4_query_caps();
-    if (emulatedPayload) work.caps.flags |= GARNETX_CAP_MESH_EMULATED_PAYLOAD;
-    if (RDNA4R.shaderInt64) work.caps.flags |= GARNETX_CAP_NATIVE_INT64;
+    work.entryName = fname.length ? fname.UTF8String : NULL;
+    work.linked = nLinked ? linked : NULL;
+    work.nlinked = nLinked;
+    work.profile = rdna4_v4_device_profile();
+    work.opts.struct_size = (uint32_t)sizeof work.opts;
+    work.opts.version = RDNA4X_V4_ABI_VERSION;
 
-    int joinRc = rdna4x_run_on_worker_stack(rdna4_mesh_s3_worker, &work);
-    free(inDeps); free(inLibs);
+    int joinRc = rdna4x_run_on_worker_stack(rdna4_mesh_v4_worker, &work);
+    free(linked);
     if (joinRc != 0 || work.rc != RDNA4X_OK || !work.outSpv || work.outSpvLen < 20 || (work.outSpvLen & 3) ||
         !work.outMeta || !work.outMetaLen) {
         free(work.outSpv); free(work.outMeta);
         if (err) {
             *err = rdna4_err(42, [NSString stringWithFormat:@"%s '%@' translation failed: %s",
-                                  role, fname, work.err[0] ? work.err : "stage 3 worker failed"]);
+                                  role, fname, work.err[0] ? work.err : "v4 mesh worker failed"]);
         }
         return NO;
     }
@@ -1204,9 +1094,6 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             return nil;
         }
         preF = mf_;
-        fsd = rdna4_gpu_argument_spv(fsd, &mf_, rdna4_now() + 3000000000ull, err);
-        if (!fsd) return nil;
-        if (mf_ != preF && !rdna4_mesh_parse_meta_dict(mf_, &_fragRefl, err)) return nil;
     }
 
     // Inspect SPIR-V execution models, mesh modes, and Footnote 10 ray-tracing capabilities.

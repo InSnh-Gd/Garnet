@@ -70,13 +70,13 @@ int main(int argc, char **argv) {
     char *src = slurp(path);
     CHECK("source: read garnet_pipelines.m", src != NULL);
     if (src) {
-        const char *fbPos = strstr(src, "fb = YES; _fallback = YES;");
-        const char *dslPos = strstr(src, "rdna4_argument_table_stages_compatible(mv_, mf_)");
-        CHECK("source: render fallback branch present", fbPos != NULL && dslPos != NULL && fbPos < dslPos);
-        if (fbPos && dslPos) {
-            const char *clearPos = strstr(fbPos, "mv_ = nil; mf_ = nil;");
-            CHECK("source: render fallback immediately clears mv_ and mf_ before argument-table checks",
-                  clearPos != NULL && clearPos < dslPos && (size_t)(clearPos - fbPos) < 128u);
+        const char *fbPos = strstr(src, "fb = YES; _fallback = YES; _isV4 = NO;");
+        const char *planPos = strstr(src, "rdna4x_v4_bind_plan_parse(");
+        CHECK("source: render fallback branch present before v4 bind_plan parse", fbPos != NULL && planPos != NULL && fbPos < planPos);
+        if (fbPos && planPos) {
+            const char *clearPos = strstr(fbPos, "memset(&_v4Plan, 0, sizeof _v4Plan);");
+            CHECK("source: render fallback immediately clears _v4Plan and drops partial spv/meta",
+                  clearPos != NULL && clearPos < planPos && (size_t)(clearPos - fbPos) < 128u);
         }
         free(src);
     }

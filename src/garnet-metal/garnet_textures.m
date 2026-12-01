@@ -1455,8 +1455,8 @@ RDNA4_DNR(RDNA4Texture)
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_opts & 0xF); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)((_opts >> 8) & 0x3); }
 // ---- gap census: MTLResource / MTLTexture surface sent by QuartzCore, SkyLight and Metal ----
-// Bridge 1 (Metal 3 Bindless): unify texture uniqueIdentifier & gpuResourceID to the ABI-10 0x5244... token when device-bound (or Set-1 Bindless ID under GARNET_XLATE_V4=1).
-RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4x_v4_active() ? (rdna4_v4_texture_resource_id(self) ?: rdna4_resource_uid(&_uid)) : (rdna4_argument_resource_token_bindless(self, _dev, YES, YES) ?: rdna4_resource_uid(&_uid))) : rdna4_resource_uid(&_uid))
+// Unify texture uniqueIdentifier & gpuResourceID to the ABI v4 Set-1 Bindless Resource ID.
+RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(_dev ? (rdna4_v4_texture_resource_id(self) ?: rdna4_resource_uid(&_uid)) : rdna4_resource_uid(&_uid))
 - (void)rdna4CommitBegin {
     RDNA4Texture *root = [self rdna4ImageRoot];
     garnet_res_begin(&root->_inFlight);

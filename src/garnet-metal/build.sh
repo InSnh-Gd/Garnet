@@ -27,11 +27,6 @@ else
   bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$XL"
   [ "$(lipo -archs "$XL")" = x86_64 ] || dep_fail "$XL is not thin x86_64"
 fi
-XLV4="${GARNET_XLATE_V4_LIB:-}"
-if [ -n "$XLV4" ]; then
-  bash "$repo/tools/rdna4/xlate-guard.sh" verify --abi 4 "$repo" "$XLV4"
-  [ "$(lipo -archs "$XLV4")" = x86_64 ] || dep_fail "$XLV4 is not thin x86_64"
-fi
 if [ -n "${GARNET_MESA_SRC:-}" ] && [ -z "${RDNA4_VK_INC:-}" ]; then
   if [ -n "${GARNET_RADV_LIB:-}" ]; then
     bash -eu -c '. "$1/tools/rdna4/dep-common.sh"; dep_load_lock "$1/deps/deps.lock"; dep_checkout "$2" "$MESA_COMMIT"' \
@@ -50,9 +45,6 @@ rm -rf "$B"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$B/sanity
 cp "$D/Info.plist" "$APP/Contents/Info.plist"
 cp "$RADV" "$APP/Contents/Resources/libvulkan_radeon.dylib"
 cp "$XL" "$APP/Contents/Resources/libgarnetxlate.dylib"
-if [ -n "$XLV4" ]; then
-  cp "$XLV4" "$APP/Contents/Resources/libgarnetxlate-v4.dylib"
-fi
 if [ -n "$VT" ]; then
   install -m 755 "$VT" "$APP/Contents/MacOS/libgarnetvt.dylib"
 fi

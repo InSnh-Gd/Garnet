@@ -747,9 +747,7 @@
         "execution_class": "host-mock",
         "runner_cases": [
           "argument-binding",
-          "argument-tables",
-          "argument-worker",
-          "argument-postpass"
+          "argument-tables"
         ]
       },
       "backend_gap": "These cases never close a GPU execution requirement and must remain labelled gpu_execution=0."

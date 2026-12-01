@@ -651,11 +651,11 @@ static void test_source_pins(const char *src_dir) {
     CHECK(rt != NULL && hdr != NULL, "read garnet_shaders.m and garnet_metal_internal.h");
     if (rt && hdr) {
         CHECK(strstr(hdr, "#include \"garnet_dynlib_vft.h\"") != NULL, "internal header includes garnet_dynlib_vft.h");
-        CHECK(strstr(rt, "\"garnetx_list_exported_symbols\"") != NULL, "runtime dlsym garnetx_list_exported_symbols");
-        CHECK(strstr(rt, "\"garnetx_translate_linked_libraries\"") != NULL, "runtime dlsym garnetx_translate_linked_libraries");
+        CHECK(strstr(rt, "xl->inspect_air") != NULL, "runtime inspects AIR exports via ABI v4 inspect_air");
+        CHECK(strstr(rt, "rdna4x_v4_translate_stage_to_cache") != NULL, "runtime translates linked modules via ABI v4");
         CHECK(strstr(rt, "rdna4x_list_exported_symbols_for_module") != NULL, "runtime symbol enumeration helper");
         CHECK(strstr(rt, "rdna4x_parse_vft_from_meta") != NULL, "runtime VFT reflection helper");
-        CHECK(strstr(rt, "rdna4x_compile_stage_with_linkage") != NULL, "runtime Stage 2 compile helper");
+        CHECK(strstr(rt, "rdna4x_v4_translate_worker") != NULL, "runtime ABI v4 worker compile helper");
         CHECK(strstr(rt, "rdna4dl_stage2_link_sha") != NULL, "runtime uses Stage 2 link SHA");
         CHECK(strstr(rt, "rdna4vft_parse_reflection_json") != NULL, "runtime parses VFT reflection JSON");
         CHECK(strstr(rt, "\"preloadedLibraries\"") != NULL, "runtime inspects compute preloadedLibraries");
@@ -664,8 +664,8 @@ static void test_source_pins(const char *src_dir) {
         CHECK(strstr(rt, "\"binaryFunctions\"") != NULL, "runtime inspects binaryFunctions");
         CHECK(strstr(rt, "binaryFunction modules or total size exceeds limit") != NULL,
               "runtime refuses binaryFunctions cap overflow instead of truncating");
-        CHECK(strstr(rt, "out of memory copying Stage 2 translation outputs") != NULL,
-              "runtime fails cleanly on Stage 2 output copy OOM");
+        CHECK(strstr(rt, "out of memory preparing ABI v4 linked modules") != NULL,
+              "runtime fails cleanly on ABI v4 linked module OOM");
         CHECK(strstr(rt, "const BOOL requireStage2 = (dynlibs.count > 0 || visFns.count > 0 || deps.count > 0 || f || bf || pf || gg || pl || addBin);") != NULL,
               "runtime sets requireStage2 for all linkedFunctions (visible/binary/private/groups) and preloadedLibraries");
         CHECK(strstr(rt, "if (!ctx && why && fn && (f || bf || pf || gg || pl || addBin) && rdna4x_active())") != NULL,

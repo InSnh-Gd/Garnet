@@ -672,6 +672,32 @@ static inline int rdna4x_v4_bind_plan_parse(
     return 0;
 }
 
+/* Returns 1 if json is a valid ABI v4 metadata object (or WMMA matmul2d metadata when allowWmma != 0).
+ * Rejects legacy ABI v3 metadata and malformed JSON cleanly as a cache miss. */
+static inline int rdna4x_v4_meta_is_compatible(const char *json, size_t len, int allowWmma)
+{
+    if (!json || len < 2u) return 0;
+    rdna4x_v4_bind_plan_t plan;
+    if (rdna4x_v4_bind_plan_parse(json, len, &plan, NULL, 0) == 0) return 1;
+    if (!allowWmma) return 0;
+    rdna4x_v4_jcur_t cur = { json, json + len };
+    if (!rdna4x_v4_jch(&cur, '{')) return 0;
+    int sawWmma = 0, sawTm = 0;
+    if (!rdna4x_v4_jch(&cur, '}')) {
+        char key[64];
+        for (;;) {
+            if (!rdna4x_v4_jstr(&cur, key, sizeof key) || !rdna4x_v4_jch(&cur, ':')) return 0;
+            if (strcmp(key, "wmma") == 0) sawWmma = 1;
+            else if (strcmp(key, "tensor_matrix") == 0) sawTm = 1;
+            if (!rdna4x_v4_jskip(&cur, 0)) return 0;
+            if (rdna4x_v4_jch(&cur, ',')) continue;
+            if (!rdna4x_v4_jch(&cur, '}')) return 0;
+            break;
+        }
+    }
+    return (sawWmma && sawTm) ? 1 : 0;
+}
+
 static inline const rdna4x_v4_stage_plan_t *rdna4x_v4_find_stage(
     const rdna4x_v4_bind_plan_t *plan, uint32_t stage)
 {

@@ -966,28 +966,6 @@ static void testLegacyReflectionDoesNotEnableNormalizedPB(void) {
     free(reflection);
 }
 
-static void testPartialTablePostpassSelection(void) {
-    NSDictionary *flat = @{ @"kind": @"EmbeddedArgBufferTexture",
-        @"descriptor": @{ @"set": @0, @"binding": @32, @"count": @1 } };
-    NSDictionary *lowered = @{ @"kind": @"EmbeddedArgBufferTexture",
-        @"descriptor": @{ @"set": @2, @"binding": @0, @"count": @0 } };
-    NSDictionary *table = @{ @"version": @9, @"null_shapes": @[@2] };
-    require(rdna4_argument_needs_postpass(@{ @"bindings": @[flat] }),
-        @"flat field requires token lowering");
-    require(rdna4_argument_needs_postpass(@{ @"bindings": @[flat],
-        @"argument_resource_tables": table }),
-        @"static null table does not suppress flat-field lowering");
-    require(rdna4_argument_needs_postpass(@{ @"bindings": @[lowered, flat],
-        @"argument_resource_tables": table }),
-        @"partial table still lowers remaining flat fields");
-    require(!rdna4_argument_needs_postpass(@{ @"bindings": @[lowered],
-        @"argument_resource_tables": table }),
-        @"completed table does not run twice");
-    require(!rdna4_argument_needs_postpass(@{ @"bindings": @[],
-        @"argument_resource_tables": table }),
-        @"static null-only stage needs no postpass");
-}
-
 int main(void) {
     @autoreleasepool {
         RDNA4R.ok = YES;
@@ -1016,7 +994,6 @@ int main(void) {
         testActualFragmentDirect674();
         testStaticPixelCompileTime();
         testLegacyReflectionDoesNotEnableNormalizedPB();
-        testPartialTablePostpassSelection();
         printf("SAMPLER_COORDINATE_METADATA_PASS table=8 flags_tail=1 "
                "dimensions_offset=1 direct674=1 malformed_reject=1 "
                "legacy7=1 actual_fragment=1 simulated_vulkan=1 "

@@ -1269,20 +1269,6 @@ def main():
                 "argument-tables", [tables], "ARGUMENT_TABLES_PASS",
                 evidence_class="host-mock",
                 required=("simulated_vulkan=1", "gpu_execution=0"))
-            worker = build("test-argument-worker")
-            case(
-                "argument-worker",
-                [worker, str(out / "argument-worker-cache")],
-                "ARGUMENT_WORKER_PASS",
-                evidence_class="host-mock",
-                required=("gpu_execution=0",))
-            postpass = build("test-argument-postpass", ["-I", str(include), "-framework", "IOKit", "-framework", "IOSurface"])
-            case(
-                "argument-postpass",
-                [postpass, str(out / "argument-postpass-cache")],
-                "ARGUMENT_POSTPASS_PASS",
-                evidence_class="host-mock",
-                required=("gpu_execution=0",))
             exe = build("test-argument-arrays")
             for target, label in (("--reference", "reference"), (str(bundle), "bundle")):
                 case("argument-arrays-" + label, [exe, target, str(out / ("argument-arrays-" + label))],

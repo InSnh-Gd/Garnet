@@ -184,14 +184,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_argument_normalized_metadata(NSDictionary *met
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_uses_shape_registry(NSDictionary *metadata);
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_stages_compatible(NSDictionary *a,
                                                     NSDictionary *b);
-GARNET_INTERNAL_EXTERN NSData *rdna4_gpu_argument_spv(NSData *spv, NSDictionary **metadata, uint64_t deadline, NSError **error);
-GARNET_INTERNAL_EXTERN NSData *rdna4_rt_raygen_spv(NSData *spv, uint32_t flags);
-GARNET_INTERNAL_EXTERN NSData *rdna4_rt_stage_spv(id function, uint32_t stageKind);
-GARNET_INTERNAL_EXTERN NSData *rdna4_rt_stage_spv_bytes(NSData *bitcode, NSString *name, uint32_t stageKind);
-GARNET_INTERNAL_EXTERN BOOL rdna4_rt_stage_symbols_available(void);
-GARNET_INTERNAL_EXTERN uint32_t rdna4_rt_pipeline_profile(id function, NSDictionary *metadata);
-GARNET_INTERNAL_EXTERN NSData *rdna4_triangle_trace_spv(NSData *spv);
-GARNET_INTERNAL_EXTERN BOOL rdna4_triangle_trace_eligible(id function, NSDictionary *metadata);
 GARNET_INTERNAL_EXTERN BOOL rdna4_argument_table_metadata(
     const RDNA4sRefl *reflection, int stageSet, NSDictionary *metadata,
     NSError **error);
