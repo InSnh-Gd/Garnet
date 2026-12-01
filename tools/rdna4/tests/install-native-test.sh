@@ -377,11 +377,8 @@ elif mode == "check-plan":
     assert "PREFLIGHT PASS profile=native " in text
     boot = next(line[10:] for line in text.splitlines() if line.startswith("BOOT_ARGS="))
     tokens = boot.split()
-    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1",
-                  "garnet-metal=1", "garnet-metal-disp=1", "garnet-metal-ws=1",
-                  "garnet-multisession=1", "garnet-apps=1", "amfi=0x80"):
-        assert token in tokens, (token, boot)
-    for forbidden in ("garnet-apps-all", "navi48", "rdna4"):
+    assert "amfi=0x80" in tokens, boot
+    for forbidden in ("garnet", "navi48", "rdna4"):
         assert not any(token.startswith(forbidden) for token in tokens), (forbidden, boot)
     assert "KERNEL_REMOVE=Garnet.kext" in text
     assert "AUTOMATIC_ACTIVATION=boot-job" in text
@@ -414,11 +411,9 @@ elif mode == "installed":
     old_accel_entries = by_name(entries, old_accel)
     assert len(old_accel_entries) == 1 and old_accel_entries[0]["Enabled"] is False
     tokens = config["NVRAM"]["Add"][guid]["boot-args"].split()
-    for token in ("garnet=1", "garnet-interrupts=1", "garnet-stage=17", "garnet-native=1",
-                  "garnet-metal=1", "garnet-metal-disp=1", "garnet-metal-ws=1",
-                  "garnet-multisession=1", "garnet-apps=1", "amfi=0x80"):
-        assert token in tokens, (token, tokens)
-    assert "garnet-apps-all=1" not in tokens
+    assert "amfi=0x80" in tokens, tokens
+    for forbidden in ("garnet", "navi48", "rdna4"):
+        assert not any(token.startswith(forbidden) for token in tokens), (forbidden, tokens)
     assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x03\x08\x00\x00"
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for rel in installed_paths:

@@ -65,8 +65,10 @@ static std::string fn_body(const std::string &s, const char *head) {
 
 // ---- T1 -------------------------------------------------------------------------------------------------------------------------------------------------
 static void t1_switch() {
-    expect(g4::latch_value(true, 1) == g4::kLatchOn && g4::latch_value(true, 0) == g4::kLatchOff && g4::latch_value(true, 2) == g4::kLatchOff && g4::latch_value(false, 1) == g4::kLatchOff,
-           "T1: only garnet-apps=1 latches ON");
+    expect(g4::latch_value(false, 0) == g4::kLatchOn && g4::latch_value(true, 0) == g4::kLatchOff && g4::latch_value(true, 1) == g4::kLatchOn && g4::latch_value(true, 2) == g4::kLatchOn,
+           "T1: garnet-apps is default ON (=0 disables)");
+    expect(g4::strict_latch_value(false, 0) == g4::kLatchOff && g4::strict_latch_value(true, 0) == g4::kLatchOff && g4::strict_latch_value(true, 1) == g4::kLatchOn && g4::strict_latch_value(true, 2) == g4::kLatchOff,
+           "T1: garnet-apps-allowlist is opt-in (=1 only)");
     expect(g4::latch_is_on(g4::kLatchOn) && !g4::latch_is_on(g4::kLatchOff) && !g4::latch_is_on(g4::kLatchUnset), "T1: Unset reads as OFF");
     expect(g4::apps_enabled(true, true) && !g4::apps_enabled(true, false) && !g4::apps_enabled(false, true) && !g4::apps_enabled(false, false), "T1: the role needs garnet-apps AND garnet-multisession");
     expect(g4::action_admitted(true, 104) && !g4::action_admitted(false, 104) && !g4::action_admitted(true, 103) && !g4::action_admitted(true, 105) && !g4::action_admitted(true, 0), "T1: action 104 exists only with the role enabled");
@@ -366,7 +368,7 @@ static void t8_pins(const std::string &root) {
     const std::string init = fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(");
     expect(!init.empty(), "T8: initWithTask is found");
     expect(in_order(init, { "clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess", "kauth_cred_getuid(kauth_cred_get())", "amdgpu::n1c_apps_enabled()", "if (appsOn && !admin && uid >= rdna4native::policy::kAppMinUid) {",
-                            "proc_name(proc_selfpid(), comm, (int)sizeof comm);", "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut);", "rdna4native::policy::app_refine(", "rdna4native::policy::open_decision(admin, uid", ", uid, appsOn, onAllow);",
+                            "proc_name(proc_selfpid(), comm, (int)sizeof comm);", "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut, &deniedOut, &strictOut);", "rdna4native::policy::app_refine(", "rdna4native::policy::open_decision(admin, uid", ", uid, appsOn, onAllow);",
                             "if (!d.admit) {", "privileged = true;", "appSession = d.reason == rdna4native::policy::kReasonApp;" }),
            "T8: the privilege query, the uid, the name lookup (only for an ordinary non-root user with the role on), the refinement of open_decision's verdict, the refusal, then the role");
     expect_u("T8: the allow-list is consulted in exactly one place", count_of(cli, "n1c_app_allowed("), 1);
@@ -397,9 +399,9 @@ static void t8_pins(const std::string &root) {
         expect(!b.empty() && in_order(b, { "if (!sess_hello(ref)) return kIOReturnNotReady;", "if (app_refused(ref, rdna4native::g4::", ")) return kIOReturnNotPrivileged;" }), (std::string("T8: ") + f + " refuses an APP session right after the Hello check").c_str());
     }
     expect(in_order(fn_body(eng, "IOReturn n1c_read_regs("), { "kCallReadRegs", "regs_allowed(" }) && fn_body(eng, "IOReturn n1c_scan_acquire(").find("kCallScanout") != std::string::npos, "T8: ReadRegs uses its own call class, the scanout calls theirs");
-    { const std::string aa = fn_body(eng, "bool n1c_app_allowed(const char *comm, bool *struckOut) {");
-      expect(in_order(aa, { "*struckOut = false;", "if (!apps_on()) return false;", "rdna4native::g4::al_contains(gAppAllow, key)", "const bool denied = rdna4native::g4::dl_contains(gAppDeny, key);", "const bool all = apps_all_on();", "*struckOut = !denied && (listed || all) && rdna4native::g4::strike_refused(rdna4native::g4::strike_count(gStrikes, key));", "return rdna4native::g4::app_admit(listed, rdna4native::g4::strike_count(gStrikes, key), all, denied);" }),
-             "T8: admission needs both role gates before the opt-in; denylist overrides allowlist and apps-all; eligible names report and enforce the strike limit"); }
+    { const std::string aa = fn_body(eng, "bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut) {");
+      expect(in_order(aa, { "if (!apps_on()) return false;", "rdna4native::g4::al_contains(gAppAllow, key)", "const bool denied = rdna4native::g4::dl_contains(gAppDeny, key);", "const bool strict = allowlist_strict_on();", "!denied && (listed || !strict) && rdna4native::g4::strike_refused(strikes);", "return rdna4native::g4::app_admit(listed, strikes, strict, denied);" }),
+             "T8: admission needs both role gates; denylist overrides default-allow and strict allow-list; eligible names enforce strikes"); }
     expect(eng.find("static uint64_t gAppAllow[rdna4native::g4::kMaxEntries];") != std::string::npos, "T8: the list is a static array of kMaxEntries (zero at every boot)");
     expect(slurp(K + "src/GarnetAppKey.h").find("return h != 0ull ? h : 1ull;   /* 0 is the empty slot */") != std::string::npos, "T8: a name key is never 0 (0 is the empty slot)");
     expect(fn_body(eng, "IOReturn n1c_g2_stat(").find("v.ws = s->ws; v.app = s->app;") != std::string::npos && cmd.find("(out[5] & 0x800)") != std::string::npos, "T8: sessstat reports the APP role and rdna4test prints it");
@@ -707,7 +709,8 @@ static void t13_strikes(const std::string &root) {
     expect(strike_add(t, a) == 1u && strike_add(t, a) == 2u, "T13: strikes accumulate per name");
     expect(app_admit(true, strike_count(t, a)) && strike_count(t, b) == 0u, "T13: 2 strikes: still admitted; another name is not touched");
     expect(strike_add(t, a) == 3u && strike_refused(strike_count(t, a)) && !app_admit(true, strike_count(t, a)), "T13: the third strike refuses the name");
-    expect(app_admit(true, strike_count(t, b)) && !app_admit(false, 0u), "T13: ... only that name; a name not on the list is never admitted");
+    expect(app_admit(true, strike_count(t, b)) && !app_admit(false, 0u, true) && app_admit(false, 0u, false),
+           "T13: only that name; strict mode refuses unlisted; default mode admits unlisted until struck out");
     expect(strike_add(t, b) == 1u && strike_count(t, a) == 3u, "T13: a second name gets its own slot");
     StrikeTab f {}; for (uint64_t k = 1; k <= kStrikeSlots; k++) (void)strike_add(f, k);
     expect(strike_add(f, 99u) == kStrikeLimit && strike_refused(strike_add(f, 99u)), "T13: a full table fails closed (cannot happen: the per-boot recovery budget is smaller than the table)");
@@ -735,8 +738,9 @@ static void t13_strikes(const std::string &root) {
     expect(in_order(sh, { "if (act == kStallRecover && __atomic_load_n(&gs->app, __ATOMIC_ACQUIRE)) {", "rdna4native::g4::strike_add(gStrikes, gs->appKey)", "N1C_LOG(\"stall: strike %u of %u", "if (act == kStallRecover && g2_recover(g, gs)) {" }),
            "T13: REACHABLE: an automatic recovery blamed on an APP session adds a strike for its name before the recovery runs");
     expect(in_order(fn_body(eng, "IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key) {"), { "s->appKey = key;", "__atomic_store_n(&s->app, true, __ATOMIC_RELEASE);" }), "T13: the session's name key is recorded before the APP flag is published");
-    expect(in_order(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask("), { "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut);", "appKey = rdna4a_comm_key(comm);", "struckOut ? \"REFUSED: 3 strikes", "uid, appsOn, onAllow);" }),
-           "T13: REACHABLE: a struck-out name reaches app_refine as 'not allowed' (kReasonAppNotAllowed) and is logged by name");
+    expect(in_order(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask("), { "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut, &deniedOut, &strictOut);", "appKey = rdna4a_comm_key(comm);", "deniedOut ? \"REFUSED: on the denylist\"", "struckOut ? \"REFUSED: struck out", "REFUSED: not on the strict allow-list", "uid, appsOn, onAllow);" }),
+           "T13: REACHABLE: refused names report denylist / struck out / strict allow-list without default-mode appallow hints");
+    expect(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(").find("appallow add") == std::string::npos, "T13: no appallow hint in default mode");
     expect(eng.find("verb_run(apps_on(), gAppAllow, arg, o, &gStrikes)") != std::string::npos && eng.find("static rdna4native::g4::StrikeTab gStrikes;") != std::string::npos, "T13: the verb shows the kernel's table (zero at every boot)");
     expect(cmd.find("RDNA4A_OP_STRIKES") != std::string::npos && cmd.find("strikes") != std::string::npos, "T13: rdna4test can print the strike table");
 }
@@ -754,33 +758,49 @@ static void t14_wording(const std::string &root) {
     expect(g4p.find("close_vram_return_ok and the close-time unmap sweep are keyed on apps_on()") != std::string::npos && g4p.find("BoFree / close behave as 0.0.629") == std::string::npos, "T14: the header comment says exactly what is gated");
 }
 
-// ---- T15: explicit opt-in for unlisted applications --------------------------------------------------------------------------------------------------------
-static void t15_apps_all(const std::string &root) {
+// ---- T15: default-allow admission and garnet-apps-allowlist=1 strict mode ----------------------------------------------------------------------------------
+static void t15_default_allow_and_strict(const std::string &root) {
     using namespace g4;
     using namespace policy;
     struct BootArg { bool present; uint32_t value; };
     const BootArg args[] = { { false, 0u }, { false, 1u }, { true, 0u }, { true, 1u }, { true, 2u }, { true, 0xFFFFFFFFu } };
     uint64_t list[kMaxEntries] = {};
     const uint64_t listed = rdna4a_comm_key("listed-app"), unlisted = rdna4a_comm_key("unlisted-app");
-    expect(app_admit(al_contains(list, unlisted), 0u, true) && al_count(list) == 0u,
-           "T15: opt-in admits an unlisted name with the boot-empty list and does not populate it");
+    expect(app_admit(al_contains(list, unlisted), 0u, false, false) && al_count(list) == 0u,
+           "T15: default-allow admits an unlisted name with an empty allow-list and seeds nothing");
+    expect(!app_admit(al_contains(list, unlisted), 0u, true, false),
+           "T15: strict mode refuses an unlisted name");
+    expect(!app_admit(al_contains(list, unlisted), 0u, false, true),
+           "T15: denylist beats default-allow");
+    expect(!app_admit(al_contains(list, unlisted), kStrikeLimit, false, false),
+           "T15: 3 strikes beat default-allow");
+    // Seeded seven desktop names for garnet-apps-allowlist=1 strict mode.
+    expect_u("T15: kGarnetDefaultAppAllowCount is 7", kGarnetDefaultAppAllowCount, 7u);
+    {
+        uint64_t seeded[kMaxEntries] = {};
+        for (uint32_t i = 0; i < kGarnetDefaultAppAllowCount; i++)
+            expect_u("T15: seed default allow-list entry", al_add(seeded, rdna4a_comm_key(kGarnetDefaultAppAllow[i])), kAllowOk);
+        expect_u("T15: 7 distinct seeded entries", al_count(seeded), 7u);
+        for (const char *name : { "WallpaperAerialsExtension", "System Information", "system_profiler", "System Settings", "iconservicesagent", "Terminal", "com.apple.WebKit" })
+            expect(app_admit(al_contains(seeded, rdna4a_comm_key(name)), 0u, true, false), "T15: strict mode admits each of the 7 seeded defaults");
+        expect(!app_admit(al_contains(seeded, rdna4a_comm_key("UnlistedTool")), 0u, true, false), "T15: strict mode refuses an unlisted app");
+    }
     (void)al_add(list, listed);
     for (const BootArg &arg : args) for (int apps = 0; apps <= 1; apps++) for (int multi = 0; multi <= 1; multi++)
     for (uint64_t key : { listed, unlisted }) {
         StrikeTab strikes {};
-        const bool all = g4::latch_is_on(g4::latch_value(arg.present, arg.value));
+        const bool strict = g4::latch_is_on(g4::strict_latch_value(arg.present, arg.value));
         const bool on = apps_enabled(apps != 0, multi != 0);
         for (uint32_t n = 0; n <= 4u; n++) {
-            const bool allow = app_admit(al_contains(list, key), strike_count(strikes, key), all);
-            const bool want = (key == listed || (arg.present && arg.value == 1u)) && n < 3u;
-            expect(allow == want, "T15: listed/unlisted names, absent/invalid/exact opt-in, and strikes 0..4");
-            if (!all) expect(allow == app_admit(al_contains(list, key), strike_count(strikes, key)), "T15: absent/invalid opt-in preserves legacy admission");
+            const bool allow = app_admit(al_contains(list, key), strike_count(strikes, key), strict, false);
+            const bool want = (key == listed || !strict) && n < 3u;
+            expect(allow == want, "T15: listed/unlisted names, strict opt-in matrix, and strikes 0..4");
             for (uint32_t uid : { 0u, 88u, 500u, 501u, 1000u }) for (int admin = 0; admin <= 1; admin++)
             for (int ws = 0; ws <= 1; ws++) for (int open = 0; open <= 1; open++) {
                 const OpenDecision base = open_decision(admin != 0, uid, ws != 0, open != 0);
                 const OpenDecision d = app_refine(base, uid, on, allow);
                 if (!admin && uid >= kAppMinUid && apps && multi)
-                    expect(d.admit == want && d.reason == (want ? kReasonApp : kReasonAppNotAllowed), "T15: ordinary applications need BOTH existing gates even with apps-all=1");
+                    expect(d.admit == want && d.reason == (want ? kReasonApp : kReasonAppNotAllowed), "T15: ordinary applications require apps+multi latches");
                 else expect(d.admit == base.admit && d.reason == base.reason, "T15: root, system uid, WindowServer, and disabled-role decisions are unchanged");
             }
             (void)strike_add(strikes, key);
@@ -788,11 +808,11 @@ static void t15_apps_all(const std::string &root) {
         }
     }
     const std::string eng = garnet_test_ver::read_native_engine(root + "/src/garnet/src/amd");
-    expect_u("T15: garnet-apps-all has exactly one boot-arg reader", count_of(eng, "PE_parse_boot_argn(\"garnet-apps-all\""), 1);
-    expect(eng.find("static volatile UInt32 gAppsAllLatch = rdna4native::g4::kLatchUnset;") != std::string::npos &&
-           in_order(fn_body(eng, "static bool apps_all_on() {"), { "UInt32 l = gAppsAllLatch;", "if (l == rdna4native::g4::kLatchUnset)", "uint32_t v = 0;", "PE_parse_boot_argn(\"garnet-apps-all\", &v, sizeof(v))", "OSCompareAndSwap(rdna4native::g4::kLatchUnset, rdna4native::g4::latch_value(present, v), &gAppsAllLatch)", "l = gAppsAllLatch;", "return rdna4native::g4::latch_is_on(l);" }),
-           "T15: the new boot argument uses the exact-value pure latch, once per boot");
-    expect_u("T15: apps_all_on is used only by name admission", count_of(eng, "apps_all_on()"), 2);
+    expect_u("T15: garnet-apps-all is retired (zero readers)", count_of(eng, "\"garnet-apps-all\""), 0);
+    expect_u("T15: garnet-apps-allowlist has exactly one boot-arg reader", count_of(eng, "PE_parse_boot_argn(\"garnet-apps-allowlist\""), 1);
+    expect(eng.find("static volatile UInt32 gAllowlistStrictLatch = rdna4native::g4::kLatchUnset;") != std::string::npos &&
+           in_order(fn_body(eng, "static bool allowlist_strict_on() {"), { "UInt32 l = gAllowlistStrictLatch;", "if (l == rdna4native::g4::kLatchUnset)", "uint32_t v = 0;", "PE_parse_boot_argn(\"garnet-apps-allowlist\", &v, sizeof(v))", "rdna4native::g4::strict_latch_value(present, v)", "if (rdna4native::g4::latch_is_on(next)) seed_default_app_allow();", "OSCompareAndSwap(rdna4native::g4::kLatchUnset, next, &gAllowlistStrictLatch)", "return rdna4native::g4::latch_is_on(l);" }),
+           "T15: strict mode uses exact-value latch once per boot and seeds defaults only when latched ON");
 }
 
 // ---- T16: lock-free persistent-reloaded application denylist (action 110 `appdeny`) ----------------------------------------------------------------------
@@ -834,15 +854,16 @@ static void t16_app_denylist(const std::string &root) {
     expect_u("T16: count after clear is 0", o[1], 0ull);
     expect_u("T16: add works after clear", dl_add(deny, 555), kAllowOk);
 
-    // Denial beats BOTH allow-list and garnet-apps-all=1 while strikes remain enforced and appallow stays intact.
+    // Denial beats BOTH default-allow and strict allow-list while strikes remain enforced.
     for (int onAllow = 0; onAllow <= 1; onAllow++)
-        for (int appsAll = 0; appsAll <= 1; appsAll++)
+        for (int strict = 0; strict <= 1; strict++)
             for (int onDeny = 0; onDeny <= 1; onDeny++)
                 for (uint32_t strikes = 0; strikes <= 3; strikes++) {
-                    const bool want = !onDeny && (onAllow || appsAll) && strikes < kStrikeLimit;
-                    expect(app_admit(onAllow != 0, strikes, appsAll != 0, onDeny != 0) == want, "T16: deny precedence over allowlist and apps-all with strike check");
+                    const bool want = !onDeny && (onAllow || !strict) && strikes < kStrikeLimit;
+                    expect(app_admit(onAllow != 0, strikes, strict != 0, onDeny != 0) == want, "T16: deny precedence over default-allow and strict allow-list with strike check");
                 }
-    expect(app_admit(true, 0, false, false) && !app_admit(false, 0, false, false), "T16: appallow-only mode without apps-all unchanged");
+    expect(app_admit(true, 0, true, false) && !app_admit(false, 0, true, false), "T16: strict allow-list mode requires listing");
+    expect(app_admit(false, 0, false, false) && !app_admit(false, 0, false, true), "T16: default-allow admits unlisted unless denied");
 
     // Threaded denylist concurrency (2 threads add 40 keys with 16 overlap = 64 distinct keys).
     dl_clear(deny);
@@ -873,7 +894,7 @@ static void t16_app_denylist(const std::string &root) {
 
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
-    t1_switch(); t2_open_policy(); t3_selectors(); t4_allowlist(); t5_budget(); t6_close_path(); t7_defence(); t8_pins(root); t9_close_path(root); t10_log_gate(root); t11_visible_pool(root); t12_slots(root); t13_strikes(root); t14_wording(root); t15_apps_all(root); t16_app_denylist(root);
+    t1_switch(); t2_open_policy(); t3_selectors(); t4_allowlist(); t5_budget(); t6_close_path(); t7_defence(); t8_pins(root); t9_close_path(root); t10_log_gate(root); t11_visible_pool(root); t12_slots(root); t13_strikes(root); t14_wording(root); t15_default_allow_and_strict(root); t16_app_denylist(root);
     std::printf("native_g4: %d checks, %d failed\n", gRun, gFail);
     return gFail == 0 ? 0 : 1;
 }

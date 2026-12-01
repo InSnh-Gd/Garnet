@@ -823,7 +823,7 @@ struct GarnetCoreTestsRunner {
         increasePciBar: Bool = false,
         secureBoot: String = "Disabled",
         csrHex: String? = "03080000",
-        bootArgs: String = "-v keepsyms=1 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1",
+        bootArgs: String = "-v keepsyms=1 amfi=0x80",
         deleteKeys: [String] = ["csr-active-config", "boot-args"]
     ) -> [String: Any] {
         let kEntries: [[String: Any]] = exts.map { item in
@@ -1113,8 +1113,17 @@ struct GarnetCoreTestsRunner {
         """
         let amfiArrRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
         let amfiArrCheck = amfiArrRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
-        check("Preflight detects live AMFIAnchor (array shape) without amfi=0x80",
-              amfiArrRep.amfi.garnetAnchorLoaded && !amfiArrRep.amfi.amfiDisabledByBootArg && (amfiArrCheck?.passed == true))
+        let bootArgReadyCheck = amfiArrRep.checks.first(where: { $0.name == "Boot-Arg Readiness" })
+        check("Preflight detects live AMFIAnchor (array shape) without amfi=0x80 and passes Boot-Arg Readiness",
+              amfiArrRep.amfi.garnetAnchorLoaded && !amfiArrRep.amfi.amfiDisabledByBootArg
+              && (amfiArrCheck?.passed == true) && (bootArgReadyCheck?.passed == true))
+
+        mock.optionsIoreg = "\"csr-active-config\" = <03080000>\n\"boot-args\" = \"garnet-metal=0\""
+        let killSwitchPreflight = PreflightChecker.run(env: env, payloadURL: anchorPayload)
+        let killSwitchBootCheck = killSwitchPreflight.checks.first(where: { $0.name == "Boot-Arg Readiness" })
+        check("Preflight warns in Boot-Arg Readiness when a production kill-switch is active",
+              killSwitchBootCheck?.passed == false && killSwitchBootCheck?.level == "WARN")
+        mock.optionsIoreg = "\"csr-active-config\" = <03080000>\n\"boot-args\" = \"\""
 
         mock.amfiAnchorIoreg = """
         +-o AMFIAnchor  <class AMFIAnchor>
@@ -1238,7 +1247,7 @@ struct GarnetCoreTestsRunner {
         check("BARRecommendation accepts 'full-bar'", BARRecommendation(rawValue: "full-bar") == .fullBar)
 
         try verifyCase("valid-full", makeOCPlist(), mode: .full, expectValid: true, expectWarn: false)
-        let videoBootArgs = "garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1"
+        let videoBootArgs = "-v keepsyms=1 amfi=0x80"
         let vcnOff = try verifyCase("vcn-off", makeOCPlist(bootArgs: videoBootArgs + " garnet-vcn=0 garnet-vcn-dpg=0"), mode: .full, expectValid: true, expectWarn: true)
         check("OC reports the VCN master switch without reporting static gating", vcnOff.findings.filter { $0.keyPath.contains("[garnet-vcn") }.map(\.keyPath) == ["NVRAM.boot-args[garnet-vcn]"])
         let dpgOff = try verifyCase("vcn-static", makeOCPlist(bootArgs: videoBootArgs + " garnet-vcn-dpg=0"), mode: .full, expectValid: true, expectWarn: true)
@@ -1246,10 +1255,21 @@ struct GarnetCoreTestsRunner {
         try verifyCase("valid-small", makeOCPlist(
             exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
             resizeApple: 0, resizeUefi: 0,
-            bootArgs: "-v keepsyms=1 npci=0x2000 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80"
-        ), mode: .modeSmall, expectValid: true)
+            bootArgs: "-v keepsyms=1 npci=0x2000 amfi=0x80"
+        ), mode: .modeSmall, expectValid: true, expectWarn: false)
+        try verifyCase("valid-small-explicit-zero", makeOCPlist(
+            exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
+            resizeApple: 0, resizeUefi: 0,
+            bootArgs: "-v keepsyms=1 npci=0x2000 amfi=0x80 garnet-full-bar=0"
+        ), mode: .modeSmall, expectValid: true, expectWarn: false)
+        let redundantRep = try verifyCase("info-redundant-ones", makeOCPlist(bootArgs: "-v keepsyms=1 garnet=1 garnet-stage=17 garnet-full-bar=1 amfi=0x80"), mode: .full, expectValid: true, expectWarn: false)
+        check("OC reports redundant default-ON tokens as INFO", redundantRep.findings.contains { $0.severity == .info && $0.message.contains("redundant (default ON)") })
+        let killSwitchRep = try verifyCase("warn-kill-switch", makeOCPlist(bootArgs: "-v keepsyms=1 garnet-metal=0 amfi=0x80"), mode: .full, expectValid: true, expectWarn: true)
+        check("OC warns on production kill-switch", killSwitchRep.findings.contains { $0.severity == .warn && $0.message.contains("disabled") })
+        let retiredAppsAllRep = try verifyCase("warn-retired-apps-all", makeOCPlist(bootArgs: "-v keepsyms=1 garnet-apps-all=1 amfi=0x80"), mode: .full, expectValid: true, expectWarn: true)
+        check("OC warns on retired garnet-apps-all", retiredAppsAllRep.findings.contains { $0.severity == .warn && $0.message.contains("garnet-apps-allowlist=1") })
 
-        // 10+ invalid config cases
+        // Invalid config cases
         try verifyCase("bad-garnet-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Garnet.kext", true)]), mode: .full, expectValid: false)
         try verifyCase("bad-accel-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("GarnetAccel.kext", true)]), mode: .full, expectValid: false)
         try verifyCase("bad-legacy-kext", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("RDNA4FB.kext", true)]), mode: .full, expectValid: false)
@@ -1257,19 +1277,18 @@ struct GarnetCoreTestsRunner {
         try verifyCase("bad-pcibar-enabled-small", makeOCPlist(
             exts: [("GarnetPCIBarCompat.kext", true)],
             resizeApple: 0, resizeUefi: 0,
-            bootArgs: "-v npci=0x2000 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80"
+            bootArgs: "-v npci=0x2000 amfi=0x80"
         ), mode: .modeSmall, expectValid: false)
         try verifyCase("bad-secureboot", makeOCPlist(secureBoot: "Default"), mode: .full, expectValid: false)
         try verifyCase("bad-csr-config", makeOCPlist(csrHex: "00000000"), mode: .full, expectValid: false)
         try verifyCase("bad-missing-delete", makeOCPlist(deleteKeys: ["boot-args"]), mode: .full, expectValid: false)
-        try verifyCase("warn-missing-apps-all", makeOCPlist(bootArgs: "garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 amfi=0x80 garnet-full-bar=1"), mode: .full, expectValid: true, expectWarn: true)
-        try verifyCase("bad-missing-required-boot-arg", makeOCPlist(bootArgs: "garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1"), mode: .full, expectValid: false)
-        try verifyCase("bad-npci-with-16g", makeOCPlist(bootArgs: "npci=0x2000 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 amfi=0x80 garnet-full-bar=1"), mode: .full, expectValid: false)
+        try verifyCase("bad-missing-legacy-amfi", makeOCPlist(bootArgs: "-v keepsyms=1"), mode: .full, amfiMode: .legacy, expectValid: false)
+        try verifyCase("bad-npci-with-16g", makeOCPlist(bootArgs: "npci=0x2000 amfi=0x80"), mode: .full, expectValid: false)
         try verifyCase("bad-resize-apple-16g", makeOCPlist(resizeApple: 0), mode: .full, expectValid: false)
         try verifyCase("bad-increase-pci-bar", makeOCPlist(increasePciBar: true), mode: .full, expectValid: false)
 
-        // AMFIAnchor validation & load-order cases + Misc.Tools GarnetRecover.efi
-        let anchorBootArgs = "-v keepsyms=1 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1 garnet-full-bar=1"
+        // AMFIAnchor validation & load-order cases + Misc.Tools GarnetRecover.efi (zero Garnet tokens)
+        let anchorBootArgs = "-v keepsyms=1"
         let validAnchorExts: [(String, Bool)] = [
             ("Lilu.kext", true),
             ("AMFIAnchor.kext", true),
@@ -1395,9 +1414,10 @@ struct GarnetCoreTestsRunner {
         let nvramAdd = (((configuredRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]) ?? [:]
         let argsTokens = ((nvramAdd["boot-args"] as? String) ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
         check(
-            "OC configure 16g preserves user flags/kexts and disables Garnet.kext",
+            "OC configure 16g preserves user flags/kexts, disables Garnet.kext, and writes zero Garnet boot-args",
             compatEntries.count == 1 && liluEnabled && smcEnabled && ((garnetEntry?["Enabled"] as? Bool) == false)
-                && argsTokens.contains("-v") && argsTokens.contains("alcid=11")
+                && argsTokens.contains("-v") && argsTokens.contains("alcid=11") && argsTokens.contains("amfi=0x80")
+                && !argsTokens.contains(where: { $0.hasPrefix("garnet") })
                 && !argsTokens.contains("-radvesa") && !argsTokens.contains("npci=0x2000") && !argsTokens.contains("rdna4-foo=1")
         )
 

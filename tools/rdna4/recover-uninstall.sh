@@ -11,7 +11,9 @@ STATUS_KEY="${GARNET_VENDOR_GUID}:GarnetRecoverEspStatus"
 
 NVRAM_BIN=${GARNET_NVRAM_BIN:-/usr/sbin/nvram}
 KMUTIL_BIN=${GARNET_KMUTIL_BIN:-/usr/bin/kmutil}
-CTL_SELF=${GARNET_GARNETCTL_BIN:-/Library/Application Support/Garnet/native/garnetctl}
+SUPPORT_DIR=${GARNET_SUPPORT_DIR:-/Library/Application Support/Garnet/native}
+GARNETTEST_BIN=${GARNET_GARNETTEST_BIN:-$SUPPORT_DIR/garnettest}
+CTL_SELF=${GARNET_GARNETCTL_BIN:-$SUPPORT_DIR/garnetctl}
 CTL_APP=${GARNET_APP_CTL_BIN:-/Applications/Garnet.app/Contents/Resources/garnetctl}
 LOGS_DIR=${GARNET_LOGS_DIR:-/Library/Logs/Garnet}
 SYSROOT=${GARNET_SYSROOT:-/}
@@ -83,6 +85,42 @@ healthy_accelerated_desktop() {
     if printf '%s\n' "$ioreg_out" | grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")'; then
         return 1
     fi
+    return 0
+}
+
+run_denylist_sync_phase() {
+    driver_attached || return 0
+    [ -x "$GARNETTEST_BIN" ] && [ ! -L "$GARNETTEST_BIN" ] || return 0
+    local deny_file="" raw_deny deny_line deny_proc
+    if [ -L "$SUPPORT_DIR/app-denylist.txt" ]; then
+        printf 'Refusing symbolic-link denylist: %s/app-denylist.txt\n' "$SUPPORT_DIR" >&2
+        return 1
+    elif [ -f "$SUPPORT_DIR/app-denylist.txt" ]; then
+        deny_file="$SUPPORT_DIR/app-denylist.txt"
+    elif [ -L "$SUPPORT_DIR/default-app-denylist.txt" ]; then
+        printf 'Refusing symbolic-link denylist: %s/default-app-denylist.txt\n' "$SUPPORT_DIR" >&2
+        return 1
+    elif [ -f "$SUPPORT_DIR/default-app-denylist.txt" ]; then
+        deny_file="$SUPPORT_DIR/default-app-denylist.txt"
+    else
+        return 0
+    fi
+    "$GARNETTEST_BIN" accel appdeny clear >/dev/null 2>&1 || return 0
+    while IFS= read -r raw_deny || [ -n "$raw_deny" ]; do
+        deny_line=${raw_deny%$'\r'}
+        deny_line=${deny_line#"${deny_line%%[!$' \t']*}"}
+        deny_line=${deny_line%"${deny_line##*[!$' \t']}"}
+        case "$deny_line" in
+            ''|\#*) continue;;
+            proc:*)
+                deny_proc=${deny_line#proc:}
+                deny_proc=${deny_proc#"${deny_proc%%[!$' \t']*}"}
+                [ -n "$deny_proc" ] || continue
+                "$GARNETTEST_BIN" accel appdeny add "$deny_proc" >/dev/null 2>&1 || true
+                ;;
+            bundle:*) ;;
+        esac
+    done < "$deny_file"
     return 0
 }
 
@@ -192,6 +230,7 @@ run_watchdog_phase() {
     exit 0
 }
 
+run_denylist_sync_phase || true
 action=$(nvram_value "$ACTION_KEY")
 if [ "$action" = "uninstall" ]; then
     run_uninstall_phase

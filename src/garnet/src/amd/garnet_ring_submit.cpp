@@ -1489,7 +1489,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     return kIOReturnSuccess;
 }
 
-// ==== 0.0.627: GPU-apps stage G2, several sessions (boot-arg garnet-multisession=1; default OFF) =================================================
+// ==== Multi-session support (boot-arg garnet-multisession; default ON, =0 disables) =================================================
 // The pure half is garnet_multisession_pure.h (host-tested by tests/native_g2_test.cpp). The latch and the stat verb (accel action 103 `sessstat <0..8>`).
 static volatile UInt32 gMultiLatch = rdna4native::g2::kLatchUnset;
 bool multi_on() {
@@ -1498,7 +1498,7 @@ bool multi_on() {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-multisession", &v, sizeof(v));
         if (OSCompareAndSwap(rdna4native::g2::kLatchUnset, rdna4native::g2::latch_value(present, v), &gMultiLatch))
-            N1C_LOG("boot-arg garnet-multisession %s: native sessions are %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
+            N1C_LOG("boot-arg garnet-multisession %s: native sessions are %s for this boot", present ? (v == 0u ? "=0" : "present (nonzero)") : "absent (default ON)",
 					 rdna4native::g2::latch_is_on(gMultiLatch) ? "MULTIPLE (up to 64 sessions, VMID 8 pinned + 9..15 pooled)" : "SINGLE (VMID 8, one open at a time)");
         l = gMultiLatch;
     }
@@ -1506,7 +1506,7 @@ bool multi_on() {
 }
 bool n1c_multi_latched_on() { return multi_on(); }
 
-// ==== 0.0.640: GPU-apps stage G4, ordinary user applications (boot-arg garnet-apps=1 AND garnet-multisession=1; default OFF) ====================================
+// ==== Ordinary user applications (boot-args garnet-apps and garnet-multisession; default ON, =0 disables) ====================================
 // The pure half is garnet_app_policy_pure.h (host-tested by tests/native_g4_test.cpp). The latch, the allow-list, the role mark and the verb (accel action 104 `appallow`).
 static volatile UInt32 gAppsLatch = rdna4native::g4::kLatchUnset;
 bool apps_on() {
@@ -1515,27 +1515,33 @@ bool apps_on() {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-apps", &v, sizeof(v));
         if (OSCompareAndSwap(rdna4native::g4::kLatchUnset, rdna4native::g4::latch_value(present, v), &gAppsLatch))
-            N1C_LOG("boot-arg garnet-apps %s: user applications are %s for this boot (they also need garnet-multisession=1, which is %s)", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
-                    rdna4native::g4::latch_is_on(gAppsLatch) ? "ADMITTED when allow-listed" : "NOT admitted", multi_on() ? "ON" : "OFF");
+            N1C_LOG("boot-arg garnet-apps %s: user applications are %s for this boot (garnet-multisession is %s)", present ? (v == 0u ? "=0" : "present (nonzero)") : "absent (default ON)",
+                    rdna4native::g4::latch_is_on(gAppsLatch) ? "ADMITTED (default allow; denylist + 3-strike quarantine)" : "NOT admitted (WindowServer-only Metal)", multi_on() ? "ON" : "OFF");
         l = gAppsLatch;
     }
     return rdna4native::g4::apps_enabled(rdna4native::g4::latch_is_on(l), multi_on());
 }
 bool n1c_apps_enabled() { return apps_on(); }
-static volatile UInt32 gAppsAllLatch = rdna4native::g4::kLatchUnset;
-static bool apps_all_on() {
-    UInt32 l = gAppsAllLatch;
+static volatile UInt32 gAllowlistStrictLatch = rdna4native::g4::kLatchUnset;
+static void seed_default_app_allow() {
+    for (uint32_t i = 0; i < kGarnetDefaultAppAllowCount; i++)
+        (void)rdna4native::g4::al_add(gAppAllow, rdna4a_comm_key(kGarnetDefaultAppAllow[i]));
+}
+static bool allowlist_strict_on() {
+    UInt32 l = gAllowlistStrictLatch;
     if (l == rdna4native::g4::kLatchUnset) {
         uint32_t v = 0;
-        const bool present = PE_parse_boot_argn("garnet-apps-all", &v, sizeof(v));
-        if (OSCompareAndSwap(rdna4native::g4::kLatchUnset, rdna4native::g4::latch_value(present, v), &gAppsAllLatch))
-            N1C_LOG("boot-arg garnet-apps-all %s: application allow-list bypass %s (requires garnet-apps=1 AND garnet-multisession=1; strike limit still applies)", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
-                    rdna4native::g4::latch_is_on(gAppsAllLatch) ? "ON" : "OFF");
-        l = gAppsAllLatch;
+        const bool present = PE_parse_boot_argn("garnet-apps-allowlist", &v, sizeof(v));
+        const uint32_t next = rdna4native::g4::strict_latch_value(present, v);
+        if (rdna4native::g4::latch_is_on(next)) seed_default_app_allow();
+        if (OSCompareAndSwap(rdna4native::g4::kLatchUnset, next, &gAllowlistStrictLatch))
+            N1C_LOG("boot-arg garnet-apps-allowlist %s: application admission is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
+                    rdna4native::g4::latch_is_on(gAllowlistStrictLatch) ? "STRICT ALLOW-LIST (default desktop apps seeded)" : "DEFAULT ALLOW (denylist + 3-strike quarantine)");
+        l = gAllowlistStrictLatch;
     }
     return rdna4native::g4::latch_is_on(l);
 }
-// ==== 0.0.650: GPU-apps stage G5 Stage 1, the application credit (boot-arg rdna4-g5=1 AND garnet-multisession=1; default OFF) ====================================
+// ==== Application credit (boot-arg garnet-g5=1 AND garnet-multisession; default OFF) ====================================
 // The pure half is garnet_app_credit_pure.h (host-tested by tests/native_g5_test.cpp). The latches and the stat page (accel 103 `sessstat 9`).
 static volatile UInt32 gG5Latch = rdna4native::g2::kLatchUnset;
 static bool g5_on() {
@@ -1543,8 +1549,8 @@ static bool g5_on() {
     if (l == rdna4native::g2::kLatchUnset) {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-g5", &v, sizeof(v));
-        if (OSCompareAndSwap(rdna4native::g2::kLatchUnset, rdna4native::g2::latch_value(present, v), &gG5Latch))
-            N1C_LOG("boot-arg garnet-g5 %s: the application credit is %s for this boot (it also needs garnet-multisession=1, which is %s)", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
+        if (OSCompareAndSwap(rdna4native::g2::kLatchUnset, rdna4native::g5::latch_value(present, v), &gG5Latch))
+            N1C_LOG("boot-arg garnet-g5 %s: the application credit is %s for this boot (garnet-multisession is %s)", present ? (v == 1u ? "=1" : "present but not 1") : "absent",
                     rdna4native::g2::latch_is_on(gG5Latch) ? "ARMED" : "OFF", multi_on() ? "ON" : "OFF");
         l = gG5Latch;
     }
@@ -1601,17 +1607,21 @@ uint64_t appvis_cap() {
     }
     return gAppVisCap;
 }
-// Is this process name listed (or garnet-apps-all=1) AND not struck out? (false at once with the role disabled.) *struckOut: the name is eligible but has
-// rdna4native::g4::kStrikeLimit strikes (automatic recoveries blamed on an APP session of that name this boot): refused at open, with kReasonAppNotAllowed, like an unlisted name.
-bool n1c_app_allowed(const char *comm, bool *struckOut) {
-    *struckOut = false;
+// Default admission allows any non-denied, non-struck-out app; garnet-apps-allowlist=1 restricts to the kernel allow-list (seeded with kGarnetDefaultAppAllow).
+bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut) {
+    if (struckOut != nullptr) *struckOut = false;
+    if (deniedOut != nullptr) *deniedOut = false;
+    if (strictOut != nullptr) *strictOut = false;
     if (!apps_on()) return false;
     const uint64_t key = rdna4a_comm_key(comm);
     const bool listed = rdna4native::g4::al_contains(gAppAllow, key);
     const bool denied = rdna4native::g4::dl_contains(gAppDeny, key);
-    const bool all = apps_all_on();
-    *struckOut = !denied && (listed || all) && rdna4native::g4::strike_refused(rdna4native::g4::strike_count(gStrikes, key));
-    return rdna4native::g4::app_admit(listed, rdna4native::g4::strike_count(gStrikes, key), all, denied);
+    const bool strict = allowlist_strict_on();
+    const uint32_t strikes = rdna4native::g4::strike_count(gStrikes, key);
+    if (deniedOut != nullptr) *deniedOut = denied;
+    if (strictOut != nullptr) *strictOut = strict;
+    if (struckOut != nullptr) *struckOut = !denied && (listed || !strict) && rdna4native::g4::strike_refused(strikes);
+    return rdna4native::g4::app_admit(listed, strikes, strict, denied);
 }
 // Mark the session the client was just opened with as an APP. Called by create() right after n1c_open, before the client is returned (so no selector can have run). A stale reference
 // or a disabled role is refused; the client then closes the session again. 0.0.641: `key` = the opener's executable-name key (for the strike count).
@@ -1639,11 +1649,12 @@ bool n1c_log_gate(uint32_t *suppressed) {
 // accel 104 `appallow`. The caller (accelExperiment) checked the role and the argument; this runs the pure verb on the kernel's list and logs the change.
 IOReturn n1c_app_verb(uint64_t arg, uint64_t *o) {
     using namespace rdna4native::g4;
+    if (apps_on()) (void)allowlist_strict_on();
     const uint32_t rc = verb_run(apps_on(), gAppAllow, arg, o, &gStrikes);
     if (rc == kAllowOk && o[2] != RDNA4A_OP_LIST) N1C_LOG("appallow: %s key %#llx -> %u entr%s on the allow-list", o[2] == RDNA4A_OP_ADD ? "ADDED" : "REMOVED", (unsigned long long)o[4], (unsigned)o[1], o[1] == 1ull ? "y" : "ies");
     return rc == kAllowOk || rc == kAllowExists || rc == kAllowNotFound ? kIOReturnSuccess : rc == kAllowFull ? kIOReturnNoSpace : rc == kAllowOff ? kIOReturnNotPermitted : kIOReturnBadArgument;
 }
-// accel 110 `appdeny`. Lock-free 64-entry denylist overriding garnet-apps-all=1 and appallow.
+// accel 110 `appdeny`. Lock-free 64-entry denylist overriding default-allow and appallow.
 IOReturn n1c_app_deny_verb(uint64_t arg, uint64_t *o) {
     using namespace rdna4native::g4;
     const uint32_t rc = deny_verb_run(apps_on(), gAppDeny, arg, o);

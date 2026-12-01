@@ -49,7 +49,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
         │                │ IOConnectCallMethod ('GRNT' ABI)
         ▼                │
   GarnetAccel.kext (org.garnet.accel, Auxiliary Kernel Collection in /Library/Extensions)
-        │  GarnetAccelerator / GarnetFramebuffer over GarnetMetalNub
+        │  GarnetAccelerator attached directly to IOPCIDevice (Garnet,AccelLink)
         ▼
   Garnet.kext (org.garnet.driver, Auxiliary Kernel Collection in /Library/Extensions)
         ▲
@@ -102,7 +102,7 @@ Driver bundles, boot arguments, and CLI tools use `Garnet` (`garnet-*`) names, w
   - `[2] Safe Boot & Uninstall Garnet` sets the same safe-boot flags, clears the watchdog, and restores the validated `config.plist.garnet-pre-garnet` baseline on the exact booted ESP after saving `config.plist.garnet-before-recover`; the restored file is verified byte-for-byte. On the next macOS boot, `com.garnet.recovery` clears the flags, runs self-contained `garnetctl uninstall`, writes `/Library/Logs/Garnet/recovery-complete.txt`, and stays on the safe desktop without auto-rebooting. If no valid baseline exists, the ESP is untouched and the daemon reports `esp_modified=no`.
 - **Restore OpenCore**: After uninstalling (normal or recovery), mount your EFI partition and click **Garnet.app -> OpenCore Assistant -> Restore OpenCore…** or run `/Applications/Garnet.app/Contents/Resources/garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist` (pass `--strip-only` if no `config.plist.garnet-pre-garnet` baseline exists). This restores your pre-Garnet `config.plist`, removes verified Garnet EFI files, and never deletes `Lilu.kext` or `AMFIAnchor.kext`.
 - Manual uninstall: click **Garnet.app -> Install / Uninstall -> Uninstall Garnet…** (or run `sudo garnetctl uninstall`), then run `restore-oc` on your mounted EFI and reboot.
-- Emergency OpenCore boot-arg kill-switches: `garnet=0` disables `Garnet.kext`, `garnet-aux=0` disables `GarnetAccel.kext`, `garnet-rebar-compat=0` disables the Full-BAR hook, `garnet-watchdog=0` bypasses boot-failure auto-park, and `garnet-apps-all=0` restricts desktop app Metal acceleration.
+- Emergency OpenCore boot-arg overrides (normal boot requires no `garnet-*` boot arguments): `garnet=0` disables `Garnet.kext`, `garnet-aux=0` disables `GarnetAccel.kext`, `garnet-rebar-compat=0` disables the Full-BAR hook, `garnet-watchdog=0` bypasses boot-failure auto-park, `garnet-apps-allowlist=1` switches desktop app Metal admission to a strict allow-list, and `garnet-apps=0` restricts Metal acceleration to `WindowServer` only.
 
 ## Repository layout
 

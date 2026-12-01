@@ -32,4 +32,19 @@ static inline uint64_t rdna4a_comm_key(const char *comm) {
 }
 static inline uint64_t rdna4a_arg(uint32_t op, uint64_t keyOrPage) { return ((uint64_t)op << RDNA4A_OP_SHIFT) | (keyOrPage & RDNA4A_KEY_MASK); }
 
+#ifdef __cplusplus
+/* Seeded into gAppAllow only when garnet-apps-allowlist=1 strict mode latches ON. */
+static constexpr const char *const kGarnetDefaultAppAllow[] = {
+    "WallpaperAerialsExtension",
+    "System Information",
+    "system_profiler",
+    "System Settings",
+    "iconservicesagent",
+    "Terminal",
+    "com.apple.WebKit",
+};
+static constexpr uint32_t kGarnetDefaultAppAllowCount =
+    (uint32_t)(sizeof(kGarnetDefaultAppAllow) / sizeof(kGarnetDefaultAppAllow[0]));
+#endif
+
 #endif /* GARNET_APP_KEY_H */

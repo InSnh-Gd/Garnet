@@ -68,7 +68,7 @@ static void t1_switch() {
     expect(on_effective(true, true), "T1: G5 ON needs both latches");
     expect(!on_effective(true, false), "T1: garnet-g5=1 without garnet-multisession=1 is OFF");
     expect(!on_effective(false, true) && !on_effective(false, false), "T1: no garnet-g5 = OFF");
-    expect(g2::latch_value(true, 1u) == g2::kLatchOn && g2::latch_value(true, 2u) == g2::kLatchOff && g2::latch_value(false, 1u) == g2::kLatchOff, "T1: the latch value rule is G2's (=1 only)");
+    expect(g5::latch_value(true, 1u) == g2::kLatchOn && g5::latch_value(true, 0u) == g2::kLatchOff && g5::latch_value(true, 2u) == g2::kLatchOff && g5::latch_value(false, 1u) == g2::kLatchOff, "T1: garnet-g5 stays opt-in (=1 only)");
     expect_u("T1: K absent = 1", credit_value(false, 3u), 1u);
     expect_u("T1: K 1", credit_value(true, 1u), 1u);
     expect_u("T1: K 2", credit_value(true, 2u), 2u);
@@ -508,7 +508,7 @@ static void t10_pins(const std::string &root) {
            "T10: admit's order: OFF / WindowServer, the reserve, the credit, the older waiter");
     // the latch, K, the stat page
     const std::string g5on = fn_body(eng, "static bool g5_on() {");
-    expect(in_order(g5on, { "PE_parse_boot_argn(\"garnet-g5\"", "latch_value(present, v)", "return rdna4native::g5::on_effective(rdna4native::g2::latch_is_on(l), multi_on());" }), "T10: g5_on(): latched once from garnet-g5, effective only with multisession");
+    expect(in_order(g5on, { "PE_parse_boot_argn(\"garnet-g5\"", "rdna4native::g5::latch_value(present, v)", "return rdna4native::g5::on_effective(rdna4native::g2::latch_is_on(l), multi_on());" }), "T10: g5_on(): latched once from garnet-g5 (=1 opt-in), effective only with multisession");
     expect(in_order(fn_body(eng, "static uint32_t g5_credit() {"), { "PE_parse_boot_argn(\"garnet-g5credit\"", "rdna4native::g5::credit_value(present, v)" }), "T10: g5_credit(): garnet-g5credit through the clamp");
     const std::string st = fn_body(eng, "IOReturn n1c_g5_stat(");
     expect(in_order(st, { "if (!g5_on())", "IOLockLock(gRingLock);", "app_in_flight(gOwners, re, em, wsId, rdna4native::g2::kOwnerN)", "ws_outstanding(gOwners, re, em, wsId)", "v.st = gG5;", "IOLockUnlock(gRingLock);", "stat_out(v, o);" }) && st.find("gCliLock") == std::string::npos,

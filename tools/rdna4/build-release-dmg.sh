@@ -135,7 +135,8 @@ ${QUICKSTART_HEADER}
        garnet-aux=0           Disable GarnetAccel / framebuffer integration
        garnet-rebar-compat=0  Disable GarnetPCIBarCompat Full-BAR hook without removing the kext
        garnet-watchdog=0      Bypass automatic boot-failure watchdog auto-park
-       garnet-apps-all=0      Disable global app Metal acceleration while keeping core desktop & allowlisted tools
+       garnet-apps-allowlist=1 Restrict app Metal acceleration to the strict allow-list (7 desktop defaults seeded)
+       garnet-apps=0          Restrict Metal acceleration to WindowServer only
        garnet-vcn=0           Disable VCN hardware video initialization while keeping graphics enabled
        garnet-vcn-dpg=0       Use static VCN power gating (diagnose dynamic power gating)
    - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
@@ -151,7 +152,7 @@ ${SUPPORTED_GPU_ZH}
 - 手动挂载 EFI 分区后，可在“OpenCore Assistant”点击“Configure OpenCore...”自动保存首次基线备份并配置 config.plist（含恢复菜单项与可选无 amfi=0x80 信任锚模式），程序绝不自动挂载 ESP。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
-- 启动参数开关含 garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-all=0、garnet-vcn=0、garnet-vcn-dpg=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 启动参数开关含 garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
 EOF
 
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete

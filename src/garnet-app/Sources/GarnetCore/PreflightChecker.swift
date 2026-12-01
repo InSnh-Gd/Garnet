@@ -252,6 +252,25 @@ public enum PreflightChecker {
             detail: amfiDetail
         ))
 
+        let currentBootTokens = Set((sip.bootArgs ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        let activeKillSwitches = OpenCoreValidator.productionKillSwitches.filter { currentBootTokens.contains($0.token) }
+        let bootArgsReady = activeKillSwitches.isEmpty && amfiReady
+        let bootArgsDetail: String
+        if !activeKillSwitches.isEmpty {
+            let names = activeKillSwitches.map(\.token).joined(separator: ", ")
+            bootArgsDetail = "Production kill-switch active in current boot-args: \(names)"
+        } else if amfiReady {
+            bootArgsDetail = "No production kill-switches active; AMFI mode ready (no Garnet boot-args required)"
+        } else {
+            bootArgsDetail = "No production kill-switches active, but AMFI mode is not configured yet"
+        }
+        checks.append(PreflightCheckItem(
+            name: "Boot-Arg Readiness",
+            passed: bootArgsReady,
+            level: bootArgsReady ? "PASS" : "WARN",
+            detail: bootArgsDetail
+        ))
+
         let overall: PreflightStatus
         if hardFailed || !sysKCOk {
             overall = .blocked

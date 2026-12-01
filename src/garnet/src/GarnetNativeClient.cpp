@@ -81,16 +81,21 @@ bool IOAccelGarnetNativeClient::initWithTask(task_t owningTask, void *securityID
 	// 0.0.640 (G4): the third role. Only an ordinary user (uid >= 501, not root) with BOTH boot-args set is ever looked up: proc_name(proc_selfpid()) (the opener's executable name,
 	// GarnetAppKey.h) against the kernel allow-list. With the boot-args off nothing here runs and app_refine hands back open_decision's verdict unchanged.
 	const bool appsOn = amdgpu::n1c_apps_enabled();
-	bool onAllow = false, struckOut = false;
+	bool onAllow = false, struckOut = false, deniedOut = false, strictOut = false;
 	if (appsOn && !admin && uid >= rdna4native::policy::kAppMinUid) {
 		char comm[RDNA4A_COMM_MAX + 1] = { 0 };
 		proc_name(proc_selfpid(), comm, (int)sizeof comm);   // the p_comm of the opening process (IOServiceOpen runs on its thread); the same pair GarnetDriver.cpp already uses
 		comm[RDNA4A_COMM_MAX] = 0;
-		onAllow = amdgpu::n1c_app_allowed(comm, &struckOut);   // 0.0.641: also false for a listed name with 3 strikes (struckOut)
+		onAllow = amdgpu::n1c_app_allowed(comm, &struckOut, &deniedOut, &strictOut);
 		videoHelper = rdna4native::policy::video_helper_name(comm);
 		appKey = rdna4a_comm_key(comm);
 		static volatile UInt32 gAppOpenLogged = 0;   // the first 64 lines: every Metal-enumerating process probes the bundle's gate once, so a refusal must not flood the log
-		if (gAppOpenLogged < 64u && OSIncrementAtomic((volatile SInt32 *)&gAppOpenLogged) < 64) NCLOG("app open: uid %u process \"%s\" key %#llx: %s", uid, comm, (unsigned long long)rdna4a_comm_key(comm), onAllow ? "on the allow-list" : struckOut ? "REFUSED: 3 strikes (automatic recoveries blamed on this name this boot)" : "NOT on the allow-list (add it with: rdna4test accel appallow add <name>)");
+		if (gAppOpenLogged < 64u && OSIncrementAtomic((volatile SInt32 *)&gAppOpenLogged) < 64)
+			NCLOG("app open: uid %u process \"%s\" key %#llx: %s", uid, comm, (unsigned long long)rdna4a_comm_key(comm),
+			      onAllow ? (strictOut ? "admitted (strict allow-list)" : "admitted")
+			      : deniedOut ? "REFUSED: on the denylist"
+			      : struckOut ? "REFUSED: struck out (3 automatic recoveries blamed on this name this boot)"
+			      : "REFUSED: not on the strict allow-list");
 	}
 	const rdna4native::policy::OpenDecision d = rdna4native::policy::app_refine(
 	    rdna4native::policy::open_decision(admin, uid, rdna4native::policy::latch_is_on(gMetalWsLatch),

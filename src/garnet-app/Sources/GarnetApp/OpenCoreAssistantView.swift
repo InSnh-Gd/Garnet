@@ -373,7 +373,7 @@ struct OpenCoreAssistantView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Text("[\(f.severity.rawValue)]")
                         .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(f.severity == .pass ? .green : (f.severity == .warn ? .orange : .red))
+                        .foregroundColor(f.severity == .pass ? .green : (f.severity == .info ? .blue : (f.severity == .warn ? .orange : .red)))
                     Text(f.keyPath).font(.system(.caption2, design: .monospaced)).bold()
                     Text(f.message).font(.caption2).foregroundColor(.secondary)
                 }

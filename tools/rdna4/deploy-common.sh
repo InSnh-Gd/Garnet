@@ -39,10 +39,10 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 
-# Boot-args the native profile sets. garnet-apps-all is deliberately NOT here (it bypasses the application
-# allow-list); add it by hand only for a diagnostic boot.
-RDNA4_ARGS_BASE='garnet=1 garnet-interrupts=1'
-RDNA4_ARGS_NATIVE='garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 amfi=0x80'
+# Boot-args the native profile sets: production Garnet features default ON in the kext;
+# legacy ad-hoc signing still adds amfi=0x80 (omitted in AMFIAnchor mode).
+RDNA4_ARGS_BASE=''
+RDNA4_ARGS_NATIVE='amfi=0x80'
 RDNA4_ARGS_VM='garnet-stage=0'
 
 # Drop every token this project owns, in current or retired spellings, plus the ones the installer adds (amfi, -radvesa).
@@ -54,12 +54,15 @@ strip_args() {  # $1 boot-args -> stdout
     printf '%s\n' "${kept# }"
 }
 profile_args() {  # $1 old boot-args, $2 profile -> stdout
-    local base; base=$(strip_args "$1")
+    local base extra out= tok
+    base=$(strip_args "$1")
     case "$2" in
-        native) printf '%s\n' "${base:+$base }$RDNA4_ARGS_BASE $RDNA4_ARGS_NATIVE";;
-        vm-load-only) printf '%s\n' "${base:+$base }$RDNA4_ARGS_BASE $RDNA4_ARGS_VM";;
+        native) extra="$RDNA4_ARGS_BASE $RDNA4_ARGS_NATIVE";;
+        vm-load-only) extra="$RDNA4_ARGS_BASE $RDNA4_ARGS_VM";;
         *) return 1;;
     esac
+    for tok in $base $extra; do out="$out $tok"; done
+    printf '%s\n' "${out# }"
 }
 legacy_args() {  # $1 boot-args -> pre-Garnet tokens still present (GarnetBootArgs.h honours rdna4-* with a log line)
     local out= flag
@@ -68,12 +71,12 @@ legacy_args() {  # $1 boot-args -> pre-Garnet tokens still present (GarnetBootAr
 }
 
 # Rename legacy tokens in place (navi48bringup/rdna4bringup -> garnet, navi48-X/rdna4-X -> garnet-X); a token whose
-# current spelling is already set is dropped. *-apps-all is dropped (allow-list bypass is per-boot diagnostic only).
+# current spelling is already set is dropped. *-apps-all is retired and dropped.
 migrate_args() {  # $1 boot-args -> stdout
     local out= flag name new
     for flag in $1; do
         case "$flag" in
-            navi48-apps-all*|rdna4-apps-all*) continue;;
+            garnet-apps-all*|navi48-apps-all*|rdna4-apps-all*) continue;;
             navi48bringup*) new="garnet${flag#navi48bringup}";;
             rdna4bringup*) new="garnet${flag#rdna4bringup}";;
             navi48-*) new="garnet-${flag#navi48-}";;

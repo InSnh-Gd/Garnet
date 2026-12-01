@@ -3,8 +3,8 @@
 //  and section 4, G2). No kernel header is included: tests/native_g2_test.cpp compiles this file and drives the very decision functions the kext calls
 //  (amd/native_s1c.cpp, GarnetNativeClient.cpp).
 //
-//  DEFAULT OFF: boot-arg garnet-multisession=1, latched once (latch_value). With it absent EVERY decision below collapses to the 0.0.626 behaviour:
-//  one session (slot 0, VMID 8), a second open refused with ExclusiveAccess, no VRAM budget, a stall always latches HUNG, the stat verb (103) does not exist.
+//  DEFAULT ON: boot-arg garnet-multisession (latched once via latch_value; garnet-multisession=0 disables). With it OFF EVERY decision below collapses to
+//  one session (slot 0, VMID 8), a second open refused with ExclusiveAccess, no VRAM budget, a stall always latches HUNG, and the stat verb (103) disabled.
 //
 //  With it ON:
 //    * up to kMaxSessions sessions; slot i runs on VMID 8 + i (8 for the first / WindowServer, 9..15 for the others). uid-88 (WindowServer) opens exactly as
@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "garnet_submit_pure.h"   // the return codes, would_exceed, kNativeVmid / vmid_ok (via garnet_native_boot_pure.h)
+#include "garnet_boot_default_pure.h"
 
 namespace rdna4native {
 namespace g2 {
@@ -30,7 +31,7 @@ using s1c::kOk; using s1c::kExclusive; using s1c::kAborted; using s1c::kBadArg; 
 
 // ---- the switch ---------------------------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
-constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
+constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
 // ---- slots and VMIDs ------------------------------------------------------------------------------------------------------------------------------

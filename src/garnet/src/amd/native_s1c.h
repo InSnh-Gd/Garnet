@@ -133,15 +133,15 @@ bool n1c_g1_latched_on();
 // accel actions 100 hangtest / 101 hangrecover / 102 hangstat. `o` receives rdna4native::g1::kOutN (13) scalars; o[0] is the verdict code.
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);
 
-// ---- 0.0.627: GPU-apps stage G2, several sessions (garnet_multisession_pure.h). DEFAULT OFF: boot-arg garnet-multisession=1, latched once. -------------------
+// ---- Multi-session support (garnet_multisession_pure.h). DEFAULT ON: garnet-multisession=0 disables. -------------------
 bool n1c_multi_latched_on();
 // accel action 103 `sessstat <page>`: page 0..7 one session slot (VMID 8..15), 8 the global page. `o` receives rdna4native::g2::kOutN (13) scalars; read-only.
 IOReturn n1c_g2_stat(uint64_t page, uint64_t *o);
 
-// ---- 0.0.640: GPU-apps stage G4, ordinary user applications (garnet_app_policy_pure.h). DEFAULT OFF: boot-args garnet-apps=1 AND garnet-multisession=1, each latched once. -----------------
+// ---- Ordinary user applications (garnet_app_policy_pure.h). DEFAULT ON: garnet-apps=0 or garnet-multisession=0 disables. -----------------
 bool n1c_apps_enabled();                       // both latches ON
-// Is the process called `comm` (proc_selfname of the opener) on the kernel allow-list? false whenever the role is disabled. The list is empty at every boot and changes only through accel 104.
-bool n1c_app_allowed(const char *comm, bool *struckOut);   // 0.0.641: *struckOut = listed but out of strikes (3 recoveries blamed on that name this boot)
+// Default admission allows any non-denied, non-struck-out app; garnet-apps-allowlist=1 restricts to the kernel allow-list (seeded with kGarnetDefaultAppAllow).
+bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut = nullptr, bool *strictOut = nullptr);
 // Mark the session `ref` (just returned by n1c_open) as an APP session: it then refuses ReadRegs and the scanout / mode / DAL calls by itself. NotPermitted when the role is disabled.
 // 0.0.641: `key` = the opener's executable-name key (the strike count's key).
 IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key);

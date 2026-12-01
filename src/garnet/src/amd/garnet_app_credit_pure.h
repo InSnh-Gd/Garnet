@@ -39,7 +39,8 @@ constexpr uint64_t kSinceStaleNs = kG5WaitBoundNs + 1000000000ull;
 static_assert(kReserveDw + 16u + s1c::submit_dwords(64u, true) < 4096u, "the reserve plus one largest submit fit the 4096-dword ring");
 
 // ---- the switch and K ----------------------------------------------------------------------------------------------------------------------------
-// rdna4-g5=1 latches ON (g2::latch_value); it is effective only when garnet-multisession=1 is latched ON as well.
+// garnet-g5=1 latches ON (explicit opt-in); it is effective only when garnet-multisession is latched ON as well.
+constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? g2::kLatchOn : g2::kLatchOff; }
 constexpr bool on_effective(bool g5LatchOn, bool multiLatchOn) { return g5LatchOn && multiLatchOn; }
 // rdna4-g5credit=<1..4>; absent or out of range = 1.
 constexpr uint32_t credit_value(bool present, uint32_t v) { return (present && v >= 1u && v <= kCreditMax) ? v : kCreditDefault; }

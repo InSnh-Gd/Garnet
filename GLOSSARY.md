@@ -26,11 +26,11 @@ _Avoid_: test PC, rig
 The [Cobalt64](https://github.com/Almosst-DEV/Cobalt64) project this repository originated from.
 
 **Garnet kext**:
-Standalone primary kernel extension built from `src/garnet/` (`Garnet.kext`, `org.garnet.driver`). Brings the GPU up from PCIe enumeration through IP discovery, firmware load, VMID and page-table management, DCN 4.01 modesetting and primary framebuffer (`AMDGarnetPrimaryFramebuffer`, using the `AMD*` prefix for CoreDisplay vendor classification; `GarnetDisplayNub`), the `'GRNT'` user client (`IOAccelGarnetNativeClient`), and `GarnetMetalNub`. Requires no `Lilu.kext` or external display plugin.
+Standalone primary kernel extension built from `src/garnet/` (`Garnet.kext`, `org.garnet.driver`). Brings the GPU up from PCIe enumeration through IP discovery, firmware load, VMID and page-table management, DCN 4.01 modesetting and primary framebuffer (`AMDGarnetPrimaryFramebuffer`, using the `AMD*` prefix for CoreDisplay vendor classification; `GarnetDisplayNub`), the `'GRNT'` user client (`IOAccelGarnetNativeClient`), and the boot sequencer that links `GarnetAccelerator` on the GPU's `IOPCIDevice`. Requires no `Lilu.kext` or external display plugin.
 _Avoid_: driver (ambiguous)
 
 **Accelerator kext**:
-Auxiliary Kernel Collection extension built from `src/garnet-accel/` (`GarnetAccel.kext`, `org.garnet.accel`), publishing `GarnetFramebuffer` and `GarnetAccelerator` over `GarnetMetalNub` and verified against target `IOAcceleratorFamily2` vtable layouts via `tools/ioaccel-layout/`.
+Auxiliary Kernel Collection extension built from `src/garnet-accel/` (`GarnetAccel.kext`, `org.garnet.accel`), attaching `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`) and verified against target `IOAcceleratorFamily2` vtable layouts via `tools/ioaccel-layout/`.
 
 **PCI BAR compat kext**:
 Optional early OpenCore kernel extension built from `src/garnet-pci-compat/` (`GarnetPCIBarCompat.kext`, `org.garnet.pcibarcompat`) that enables 64-bit Full-BAR (`8 GiB` / `16 GiB`) allocation after verifying `IOPCIFamily`.

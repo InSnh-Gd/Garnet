@@ -3,16 +3,16 @@
 //  and the G1 / G2 reviews). No kernel header is included: tests/native_g4_test.cpp compiles this file and drives the very functions the kext calls
 //  (amd/native_s1c.cpp, GarnetNativeClient.cpp, GarnetDriver.cpp, GarnetUserClient.cpp).
 //
-//  DEFAULT OFF. Two boot-args, both latched once: garnet-multisession=1 (G2, the session array) AND garnet-apps=1 (this file). With either absent nothing here is reachable:
+//  DEFAULT ON. Two boot-args, both latched once: garnet-multisession (G2, the session array; =0 disables) AND garnet-apps (this file; =0 disables, WindowServer-only Metal).
+//  With either set to =0 nothing here is reachable:
 //  the open policy is today's (app_refine passes every caller through), accel action 104 is BadArgument, QueryInfo reports no budget, the close path frees every BO as 0.0.632 did
-//  (close_vram_return_ok and the close-time unmap sweep are keyed on apps_on(), i.e. on BOTH latches - garnet-multisession=1 alone does not reach them), and the 0.0.641 rules below
+//  (close_vram_return_ok and the close-time unmap sweep are keyed on apps_on(), i.e. on BOTH latches - garnet-multisession alone does not reach them), and the 0.0.641 rules below
 //  (visible-pool cap, WindowServer slot reserve, strike count) are all gated the same way. The one 0.0.641 change that is NOT gated is the rate limit on the "open refused" log line
 //  (log_gate_step): it only drops repeated lines of that one message.
 //
 //  With both ON:
-//    * a process with uid >= 501 that is not root (euid != 0: kIOClientPrivilegeAdministrator is "root") is admitted as an APP when its name is on the kernel allow-list (default deny; max 32 entries; empty at every boot;
-//      managed only by accel 104 `appallow`, which the root-only legacy user client carries). See RDNA4AppKey.h for what the name is worth.
-//      With garnet-apps-all=1 as well, the name need not be listed; the same per-name three-strike refusal still applies.
+//    * a process with uid >= 501 that is not root (euid != 0: kIOClientPrivilegeAdministrator is "root") is admitted as an APP by default unless on the denylist or struck out (3 strikes).
+//      With garnet-apps-allowlist=1 (strict opt-in), the process name must also be on the kernel allow-list (max 32 entries; seeded with kGarnetDefaultAppAllow at latch; managed via accel 104 `appallow`).
 //    * an APP session is an ordinary non-WindowServer session: the shared VRAM allowance (G2), the system-memory cap (R4), poisoning and recovery (R2/R3) all apply unchanged. Besides
 //      that it never reaches ReadRegs, the scanout set or selectors 15..20 (native_open_policy_pure.h selector_allowed_for_app), and the engine refuses them again by itself
 //      (app_call_allowed: defence in depth, so a future dispatch mistake in the client class does not open them).
@@ -29,6 +29,7 @@
 
 #include "garnet_multisession_pure.h"
 #include "native_open_policy_pure.h"
+#include "garnet_boot_default_pure.h"
 #include "../GarnetAppKey.h"
 
 namespace rdna4native {
@@ -36,7 +37,8 @@ namespace g4 {
 
 // ---- the switch -----------------------------------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
-constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
+constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
+constexpr uint32_t strict_latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 // The APP role exists only with BOTH latches: the G2 session array is what gives an app its own VMID.
 constexpr bool apps_enabled(bool appsLatchOn, bool multiLatchOn) { return appsLatchOn && multiLatchOn; }
@@ -142,8 +144,9 @@ inline uint32_t strike_add(StrikeTab &t, uint64_t key) {
     return kStrikeLimit;
 }
 constexpr bool strike_refused(uint32_t count) { return count >= kStrikeLimit; }
-// Called only with the APP role enabled. The denylist overrides both allow-list and apps-all; strikes always still apply.
-constexpr bool app_admit(bool onAllowList, uint32_t strikes, bool appsAll = false, bool onDenyList = false) { return !onDenyList && (onAllowList || appsAll) && !strike_refused(strikes); }
+// Called only with the APP role enabled. Default admission allows any non-denied, non-struck-out app;
+// strictAllowList (garnet-apps-allowlist=1) also requires membership on the kernel allow-list.
+constexpr bool app_admit(bool onAllowList, uint32_t strikes, bool strictAllowList = false, bool onDenyList = false) { return !onDenyList && (onAllowList || !strictAllowList) && !strike_refused(strikes); }
 
 // ---- the verbs (104 appallow, 110 appdeny) -----------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kActAppAllow = 104u;

@@ -313,4 +313,103 @@ GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
     bash "$SCRIPT"
 [ "$(cat "$STATE10/$WATCHDOG_KEY")" = '2' ] || fail "Case 10 bypassed boot lost the watchdog counter"
 
-printf 'PASS recover-uninstall-test (10/10 cases)\n'
+# Case 11: Denylist sync runs before watchdog phase, clears and pushes proc: entries only, never signals WindowServer.
+STATE11="$WORK/state11"
+LOGS11="$WORK/logs11"
+SUP11="$WORK/sup11"
+mkdir -p "$SUP11"
+cat > "$SUP11/app-denylist.txt" <<'EOF'
+# comment line
+  bundle:com.example.IgnoredBundle
+  proc:BadAppOne
+proc:   BadApp Two
+EOF
+cat > "$WORK/mock-garnettest" <<'EOF'
+#!/usr/bin/env bash
+printf 'garnettest %s\n' "$*" >> "$MOCK_GT_LOG"
+printf 'garnettest %s\n' "$*" >> "$MOCK_ORDER_LOG"
+EOF
+chmod 755 "$WORK/mock-garnettest"
+cat > "$WORK/mock-nvram-order" <<'EOF'
+#!/usr/bin/env bash
+printf 'nvram %s\n' "$*" >> "$MOCK_ORDER_LOG"
+exec "$MOCK_NVRAM_REAL" "$@"
+EOF
+chmod 755 "$WORK/mock-nvram-order"
+seed "$STATE11" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram11.log"
+: > "$WORK/ctl11.log"
+: > "$WORK/gt11.log"
+: > "$WORK/order11.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km11.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg11.out"
+MOCK_NVRAM_REAL="$WORK/mock-nvram" MOCK_NVRAM_STATE="$STATE11" MOCK_NVRAM_LOG="$WORK/nvram11.log" \
+MOCK_KMUTIL_OUT="$WORK/km11.out" MOCK_IOREG_OUT="$WORK/ioreg11.out" MOCK_CTL_LOG="$WORK/ctl11.log" \
+MOCK_GT_LOG="$WORK/gt11.log" MOCK_ORDER_LOG="$WORK/order11.log" MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram-order" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SUPPORT_DIR="$SUP11" GARNET_GARNETTEST_BIN="$WORK/mock-garnettest" \
+GARNET_LOGS_DIR="$LOGS11" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+grep -Fqx 'garnettest accel appdeny clear' "$WORK/gt11.log" || fail "Case 11 did not run appdeny clear"
+grep -Fqx 'garnettest accel appdeny add BadAppOne' "$WORK/gt11.log" || fail "Case 11 missing BadAppOne"
+grep -Fqx 'garnettest accel appdeny add BadApp Two' "$WORK/gt11.log" || fail "Case 11 missing BadApp Two"
+! grep -Fq 'IgnoredBundle' "$WORK/gt11.log" || fail "Case 11 unexpectedly synced bundle: entry to kernel"
+[ "$(head -n 1 "$WORK/order11.log")" = 'garnettest accel appdeny clear' ] || fail "Case 11 denylist sync did not run before nvram/watchdog phase"
+assert_absent "$STATE11/$WATCHDOG_KEY"
+! grep -Eq '(killall|pkill|kill[[:space:]]+-)' "$SCRIPT" || fail "Case 11 recover-uninstall.sh must never signal WindowServer"
+
+# Case 12: Symlinked app-denylist.txt is refused (never read, never falls back to default-app-denylist.txt).
+STATE12="$WORK/state12"
+LOGS12="$WORK/logs12"
+SUP12="$WORK/sup12"
+mkdir -p "$SUP12"
+printf 'proc:TargetSecret\n' > "$WORK/secret-deny.txt"
+ln -s "$WORK/secret-deny.txt" "$SUP12/app-denylist.txt"
+printf 'proc:DefaultFallbackApp\n' > "$SUP12/default-app-denylist.txt"
+seed "$STATE12"
+: > "$WORK/nvram12.log"
+: > "$WORK/gt12.log"
+: > "$WORK/order12.log"
+printf 'org.garnet.driver\n' > "$WORK/km12.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n' > "$WORK/ioreg12.out"
+MOCK_NVRAM_STATE="$STATE12" MOCK_NVRAM_LOG="$WORK/nvram12.log" \
+MOCK_KMUTIL_OUT="$WORK/km12.out" MOCK_IOREG_OUT="$WORK/ioreg12.out" MOCK_CTL_LOG="$WORK/ctl12.log" \
+MOCK_GT_LOG="$WORK/gt12.log" MOCK_ORDER_LOG="$WORK/order12.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SUPPORT_DIR="$SUP12" GARNET_GARNETTEST_BIN="$WORK/mock-garnettest" \
+GARNET_LOGS_DIR="$LOGS12" \
+    bash "$SCRIPT" 2>"$WORK/err12.log"
+grep -Fq 'Refusing symbolic-link denylist' "$WORK/err12.log" || fail "Case 12 missing symlink refusal message"
+[ ! -s "$WORK/gt12.log" ] || fail "Case 12 must not invoke garnettest when app-denylist.txt is a symlink"
+
+# Case 13: Absent app-denylist.txt falls back cleanly to default-app-denylist.txt.
+STATE13="$WORK/state13"
+LOGS13="$WORK/logs13"
+SUP13="$WORK/sup13"
+mkdir -p "$SUP13"
+printf 'proc:FallbackProc\nbundle:com.example.Skip\n' > "$SUP13/default-app-denylist.txt"
+seed "$STATE13"
+: > "$WORK/nvram13.log"
+: > "$WORK/gt13.log"
+: > "$WORK/order13.log"
+printf 'org.garnet.driver\n' > "$WORK/km13.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n' > "$WORK/ioreg13.out"
+MOCK_NVRAM_STATE="$STATE13" MOCK_NVRAM_LOG="$WORK/nvram13.log" \
+MOCK_KMUTIL_OUT="$WORK/km13.out" MOCK_IOREG_OUT="$WORK/ioreg13.out" MOCK_CTL_LOG="$WORK/ctl13.log" \
+MOCK_GT_LOG="$WORK/gt13.log" MOCK_ORDER_LOG="$WORK/order13.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SUPPORT_DIR="$SUP13" GARNET_GARNETTEST_BIN="$WORK/mock-garnettest" \
+GARNET_LOGS_DIR="$LOGS13" \
+    bash "$SCRIPT"
+grep -Fqx 'garnettest accel appdeny clear' "$WORK/gt13.log" || fail "Case 13 missing clear"
+grep -Fqx 'garnettest accel appdeny add FallbackProc' "$WORK/gt13.log" || fail "Case 13 missing fallback entry"
+! grep -Fq 'Skip' "$WORK/gt13.log" || fail "Case 13 unexpectedly synced bundle entry"
+
+printf 'PASS recover-uninstall-test (13/13 cases)\n'

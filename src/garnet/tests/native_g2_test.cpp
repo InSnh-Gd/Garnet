@@ -135,9 +135,10 @@ struct Model {
 
 // ---- T1 ----------------------------------------------------------------------------------------------------------------------------------------------------
 static void t1_switch() {
-    expect_u("latch absent -> OFF", latch_value(false, 0), kLatchOff);
+    expect_u("latch absent -> ON (default)", latch_value(false, 0), kLatchOn);
+    expect_u("latch =0 -> OFF (kill switch)", latch_value(true, 0), kLatchOff);
     expect_u("latch =1 -> ON", latch_value(true, 1), kLatchOn);
-    expect_u("latch =2 -> OFF (only 1 turns it on)", latch_value(true, 2), kLatchOff);
+    expect_u("latch =2 -> ON (non-zero)", latch_value(true, 2), kLatchOn);
     expect(!latch_is_on(kLatchUnset) && !latch_is_on(kLatchOff) && latch_is_on(kLatchOn), "only the ON latch is on");
     expect(!action_admitted(false, kActSessStat) && action_admitted(true, kActSessStat) && !action_admitted(true, 102u) && !action_admitted(true, 104u), "103 exists only with the latch ON, and only 103");
     expect_u("G2 has 64 software session slots", kMaxSessions, 64);

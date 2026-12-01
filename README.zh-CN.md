@@ -49,7 +49,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
         │                │ IOConnectCallMethod（'GRNT' ABI）
         ▼                │
   GarnetAccel.kext（org.garnet.accel，系统盘 /Library/Extensions AuxKC）
-        │  通过 GarnetMetalNub 发布 GarnetAccelerator 与 GarnetFramebuffer
+        │  直接挂载在 IOPCIDevice 上（通过 Garnet,AccelLink 关联 Garnet.kext）
         ▼
   Garnet.kext（org.garnet.driver，系统盘 /Library/Extensions AuxKC）
         ▲
@@ -102,7 +102,7 @@ Garnet 是面向 x86_64 OpenCore macOS 的开源 AMD RDNA 4 显卡与显示驱�
   - `[2] Safe Boot & Uninstall Garnet`：写入安全启动参数并清除看门狗，在自身启动的 ESP 上先把当前配置保存为 `config.plist.garnet-before-recover`，再恢复并逐字节校验 `config.plist.garnet-pre-garnet`。随后选入 macOS 后由 `com.garnet.recovery` 清除标记、执行 `garnetctl uninstall`、写入 `/Library/Logs/Garnet/recovery-complete.txt`，并停留在安全桌面（不自动重启）。无有效基线时 ESP 保持原样，日志标记 `esp_modified=no`。
 - **一键恢复 OpenCore 配置（`restore-oc`）**：正常卸载或自动恢复卸载后，手动挂载 EFI 分区，在 **Garnet.app -> OpenCore Assistant** 点击 **Restore OpenCore…**，或执行 `/Applications/Garnet.app/Contents/Resources/garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`（无基线备份时可加 `--strip-only`）。该操作会恢复 `config.plist.garnet-pre-garnet`、删除已校验的 Garnet EFI 文件，且绝不删除 `Lilu.kext` 或 `AMFIAnchor.kext`。
 - **手动完整卸载**：在 **Garnet.app -> Install / Uninstall** 点击 **Uninstall Garnet…**（或执行 `sudo garnetctl uninstall`），再挂载 EFI 执行 `restore-oc` 后重启。
-- **应急启动参数**（可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-watchdog=0` 绕过启动失败自动停用，`garnet-apps-all=0` 关闭普通桌面应用 Metal 加速。
+- **应急启动参数**（正常启动无需任何 `garnet-*` 参数，需要排障时可在 OpenCore 启动菜单临时追加）：`garnet=0` 禁用 `Garnet.kext`，`garnet-aux=0` 禁用 `GarnetAccel.kext`，`garnet-rebar-compat=0` 禁用 Full-BAR 补丁，`garnet-watchdog=0` 绕过启动失败自动停用，`garnet-apps-allowlist=1` 将桌面应用 Metal 准入切换为严格白名单，`garnet-apps=0` 仅允许 `WindowServer` 使用 Metal 加速。
 
 ## 目录结构
 

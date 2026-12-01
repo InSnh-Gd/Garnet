@@ -997,10 +997,80 @@ static void p15_multi_sku_vram() {
     }
 }
 
+// ---- P16: Full-BAR default ON Small-BAR fallback equivalence matrix ------------------------------------------------------------------------
+static void p16_default_fullbar_smallbar_matrix() {
+    expect(full_bar_enabled(false, 0u), "P16: garnet-full-bar absent defaults ON");
+    expect(!full_bar_enabled(true, 0u), "P16: garnet-full-bar=0 explicitly selects Small-BAR");
+    expect(full_bar_enabled(true, 1u) && full_bar_enabled(true, 2u), "P16: nonzero garnet-full-bar stays ON");
+
+    const uint64_t vramSizes[] = { 8112 * MiB, 8 * GiB, 12208 * MiB, 16304 * MiB, 16 * GiB };
+    const struct { uint64_t off; uint64_t len; } consoles[] = {
+        { kNoConsole, 0ull },
+        { 0ull, 14745600ull },
+        { 255 * MiB, 14 * MiB },
+    };
+    const uint64_t barLens[] = { 256 * MiB, 512 * MiB, GiB };
+
+    unsigned checked = 0;
+    for (uint64_t vram : vramSizes) {
+        for (uint64_t barLen : barLens) {
+            for (int rebarPresent = 0; rebarPresent <= 1; rebarPresent++) {
+                // ReBAR absent on >256 MiB fails closed in both modes; test both rebarPresent=0 and 1.
+                for (int overlap = 0; overlap <= 1; overlap++) {
+                    for (const auto &cons : consoles) {
+                        PlanIn base {};
+                        base.ioLen = barLen;
+                        base.ioAddr = 0xC0000000ull;
+                        if ((base.ioAddr & (barLen - 1ull)) != 0ull) base.ioAddr = 0x80000000ull;
+                        base.cfgAddr = base.ioAddr;
+                        base.rebarPresent = rebarPresent != 0;
+                        base.rebarBytes = barLen;
+                        base.vramBytes = vram;
+                        base.hiReserve = kReserve;
+                        base.consoleOff = cons.off;
+                        base.consoleLen = cons.len;
+                        base.barOverlap = overlap != 0;
+
+                        PlanIn defPin = base;
+                        defPin.mapCap = map_cap_for(full_bar_enabled(false, 0u));
+                        defPin.requireFullBar = full_bar_enabled(false, 0u);
+                        bool fellBack = false;
+                        uint32_t fullRefusal = kOk;
+                        const PlanOut defOut = plan_bar0_with_fallback(defPin, &fellBack, &fullRefusal);
+
+                        PlanIn smallPin = base;
+                        smallPin.mapCap = map_cap_for(full_bar_enabled(true, 0u));
+                        smallPin.requireFullBar = full_bar_enabled(true, 0u);
+                        const PlanOut smallOut = plan_bar0(smallPin);
+
+                        expect(defOut.ok == smallOut.ok && defOut.reason == smallOut.reason &&
+                               defOut.mapLen == smallOut.mapLen && defOut.vramLimit == smallOut.vramLimit,
+                               "P16: Full-BAR default + fallback produces the exact same PlanOut as explicit Small-BAR");
+                        if (defOut.ok) {
+                            expect(fellBack && fullRefusal == kFullBarNotAssigned,
+                                   "P16: valid Small-BAR profile fell back cleanly from kFullBarNotAssigned");
+                            const Pools dp = pool_sizes(kBase, kVisAllocOffset, defOut.vramLimit, vram, kReserve);
+                            const Pools sp = pool_sizes(kBase, kVisAllocOffset, smallOut.vramLimit, vram, kReserve);
+                            expect(dp.visBase == sp.visBase && dp.visSize == sp.visSize &&
+                                   dp.hi == sp.hi && dp.hiBase == sp.hiBase && dp.hiSize == sp.hiSize,
+                                   "P16: Full-BAR default fallback yields identical visible and high VRAM pools");
+                        } else if (overlap) {
+                            expect_u("P16: overlapping BAR fails closed before fallback", defOut.reason, kBarOverlap);
+                            expect(!fellBack, "P16: overlapping BAR does not fall back");
+                        }
+                        checked++;
+                    }
+                }
+            }
+        }
+    }
+    expect(checked == 5u * 3u * 2u * 2u * 3u, "P16: full Small-BAR matrix covered all 180 profiles");
+}
+
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     p1_plan(); p2_census(); p3_pure(); p4_high(); p8_identity(); p3b_layout(); p10_pins664(root); p5_pins(root); p6_vramstat(root); p7_mesa(root);
-    p11_fullbar_policy(); p12_cpumap_bounds(); p13_bartest(root); p14_smallbar_fallback(root); p15_multi_sku_vram();
+    p11_fullbar_policy(); p12_cpumap_bounds(); p13_bartest(root); p14_smallbar_fallback(root); p15_multi_sku_vram(); p16_default_fullbar_smallbar_matrix();
     std::printf("native_rebar_test: %d checks, %d failed\n", gRun, gFail);
     return gFail == 0 ? 0 : 1;
 }

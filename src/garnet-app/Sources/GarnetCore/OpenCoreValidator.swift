@@ -26,6 +26,7 @@ public enum OpenCoreAMFIMode: String, Codable, CaseIterable, Sendable {
 
 public enum FindingSeverity: String, Codable, Equatable, Sendable {
     case pass = "PASS"
+    case info = "INFO"
     case warn = "WARN"
     case error = "ERROR"
 }
@@ -164,16 +165,31 @@ public enum OpenCoreValidator {
         ("Navi48Bringup.kext", "Retired Navi 48 bringup kext; must be disabled/removed")
     ]
 
-    private static let baseRequiredBootArgs: [String] = [
-        "garnet=1",
-        "garnet-interrupts=1",
-        "garnet-stage=17",
-        "garnet-native=1",
-        "garnet-metal=1",
-        "garnet-metal-disp=1",
-        "garnet-metal-ws=1",
-        "garnet-multisession=1",
-        "garnet-apps=1"
+    private static let baseRequiredBootArgs: [String] = []
+
+    /// Production Garnet switches that default ON in the kexts; =1 is redundant and =0 is a kill switch.
+    private static let defaultOnBootArgs: [(key: String, label: String, onToken: String)] = [
+        ("garnet", "Garnet primary driver", "garnet=1"),
+        ("garnet-interrupts", "MSI interrupts", "garnet-interrupts=1"),
+        ("garnet-stage", "full bring-up ladder", "garnet-stage=17"),
+        ("garnet-native", "native client path", "garnet-native=1"),
+        ("garnet-metal", "Metal accelerator link", "garnet-metal=1"),
+        ("garnet-metal-disp", "Metal display adoption", "garnet-metal-disp=1"),
+        ("garnet-metal-ws", "WindowServer Metal admission", "garnet-metal-ws=1"),
+        ("garnet-multisession", "multi-session support", "garnet-multisession=1"),
+        ("garnet-apps", "user application Metal admission", "garnet-apps=1")
+    ]
+
+    public static let productionKillSwitches: [(token: String, label: String)] = [
+        ("garnet=0", "Garnet primary driver"),
+        ("garnet-stage=0", "full bring-up ladder"),
+        ("garnet-native=0", "native client path"),
+        ("garnet-metal=0", "Metal accelerator link"),
+        ("garnet-metal-disp=0", "Metal display adoption"),
+        ("garnet-metal-ws=0", "WindowServer Metal admission"),
+        ("garnet-multisession=0", "multi-session support"),
+        ("garnet-apps=0", "user application Metal admission"),
+        ("garnet-aux=0", "GarnetAccel auxiliary driver")
     ]
 
     public static func validate(
@@ -379,7 +395,9 @@ public enum OpenCoreValidator {
             findings.append(OpenCoreFinding(
                 severity: .pass,
                 keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args",
-                message: "All required base Garnet boot-args present"
+                message: amfiMode == .legacy
+                    ? "amfi=0x80 present (no Garnet boot-args required)"
+                    : "Boot-args valid with zero Garnet boot-args required"
             ))
         } else {
             findings.append(OpenCoreFinding(
@@ -413,26 +431,53 @@ public enum OpenCoreValidator {
             ))
         }
 
-        if argSet.contains("garnet-apps-all=1") {
+        for item in defaultOnBootArgs {
+            if argSet.contains(item.onToken) {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[\(item.key)]",
+                    message: "\(item.onToken) is redundant (default ON)"
+                ))
+            }
+            if argSet.contains("\(item.key)=0") {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[\(item.key)]",
+                    message: "\(item.label) disabled (\(item.key)=0)"
+                ))
+            }
+        }
+        if argSet.contains("garnet-aux=0") {
             findings.append(OpenCoreFinding(
-                severity: .pass,
-                keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[garnet-apps-all]",
-                message: "garnet-apps-all=1 enabled (desktop apps receive Metal acceleration with 3-strike + appdeny guard)"
+                severity: .warn,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[garnet-aux]",
+                message: "GarnetAccel auxiliary driver disabled (garnet-aux=0)"
             ))
-        } else {
+        }
+        for tok in argTokens where tok.hasPrefix("garnet-stage=") && tok != "garnet-stage=17" && tok != "garnet-stage=0" {
+            findings.append(OpenCoreFinding(
+                severity: .warn,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[garnet-stage]",
+                message: "full bring-up ladder capped (\(tok))"
+            ))
+        }
+
+        if let retiredAppsAll = argTokens.first(where: { $0 == "garnet-apps-all" || $0.hasPrefix("garnet-apps-all=") }) {
             findings.append(OpenCoreFinding(
                 severity: .warn,
                 keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[garnet-apps-all]",
-                message: "Recommend adding garnet-apps-all=1 for default desktop app Metal acceleration (otherwise only allowlisted apps get Metal)"
+                message: "\(retiredAppsAll) is retired (desktop apps are admitted by default); use garnet-apps-allowlist=1 for strict allow-list mode"
             ))
         }
 
         switch mode {
         case .full:
             if argSet.contains("garnet-full-bar=1") {
-                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar=1 present"))
+                findings.append(OpenCoreFinding(severity: .info, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar=1 is redundant (default ON)"))
+            } else if argSet.contains("garnet-full-bar=0") {
+                findings.append(OpenCoreFinding(severity: .warn, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "Full-BAR mapping disabled (garnet-full-bar=0)"))
             } else {
-                findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "Full-BAR (8/16 GiB) requires garnet-full-bar=1"))
+                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "Full-BAR defaults ON without garnet-full-bar boot-arg"))
             }
             if argSet.contains("npci=0x2000") || argSet.contains("npci=0x3000") {
                 findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[npci]", message: "Remove npci=0x2000/0x3000 in Full-BAR (8/16 GiB) mode (forces PCI resources below 4 GiB)"))
@@ -444,7 +489,7 @@ public enum OpenCoreValidator {
             if argSet.contains("garnet-full-bar=1") {
                 findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "256 MiB Small-BAR mode must NOT carry garnet-full-bar=1"))
             } else {
-                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar=1 absent (correct for Small-BAR)"))
+                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar absent or =0 (valid for Small-BAR; driver falls back automatically)"))
             }
         }
 
@@ -795,9 +840,17 @@ public enum OpenCoreValidator {
     }
 
     private static func looksAlreadyGarnetConfigured(_ root: [String: Any]) -> Bool {
-        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
-        let args = Set(((nvramAdd["boot-args"] as? String) ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        return args.contains("garnet=1") && args.contains("garnet-stage=17")
+        let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        if kernelAdd.contains(where: { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "GarnetPCIBarCompat.kext" || base == "GarnetAnchorInjector.kext"
+        }) {
+            return true
+        }
+        let miscTools = ((root["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
+        return miscTools.contains(where: { entry in
+            (((entry["Path"] as? String) ?? "") as NSString).lastPathComponent == recoverToolFilename
+        })
     }
 
     private static func removeVerifiedKextIfPresent(at kextURL: URL, expectedBundleID: String) throws -> Bool {
@@ -1040,7 +1093,7 @@ public enum OpenCoreValidator {
             let stripPrefixes = [
                 "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
                 "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
-                "garnet-apps=", "garnet-apps-all=", "garnet-full-bar=", "garnet-aux=",
+                "garnet-apps=", "garnet-apps-all=", "garnet-apps-allowlist=", "garnet-full-bar=", "garnet-aux=",
                 "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-watchdog=",
                 "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=",
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
@@ -1142,13 +1195,12 @@ public enum OpenCoreValidator {
         }
 
         kept.append(contentsOf: baseRequiredBootArgs)
-        kept.append("garnet-apps-all=1")
         if amfiMode == .legacy {
             kept.append("amfi=0x80")
         }
         switch mode {
         case .full:
-            kept.append("garnet-full-bar=1")
+            break
         case .modeSmall:
             if !kept.contains("npci=0x2000") && !kept.contains("npci=0x3000") {
                 kept.append("npci=0x2000")
@@ -1187,8 +1239,8 @@ public enum OpenCoreValidator {
             5. `Misc -> Security -> SecureBootModel` = "Disabled"
             6. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
                csr-active-config = <03080000>  (0x0803)
-               boot-args = -v keepsyms=1 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1\(amfiArg) garnet-full-bar=1
-               (DO NOT include npci=0x2000 or -radvesa)
+               boot-args = -v keepsyms=1\(amfiArg)
+               (No Garnet boot-args required; DO NOT include npci=0x2000 or -radvesa)
             7. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
             """
         case .modeSmall:
@@ -1203,8 +1255,8 @@ public enum OpenCoreValidator {
             4. `Misc -> Security -> SecureBootModel` = "Disabled"
             5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
                csr-active-config = <03080000>  (0x0803)
-               boot-args = -v keepsyms=1 npci=0x2000 garnet=1 garnet-interrupts=1 garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1 garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 garnet-apps-all=1\(amfiArg)
-               (DO NOT include garnet-full-bar=1 or -radvesa)
+               boot-args = -v keepsyms=1 npci=0x2000\(amfiArg)
+               (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa)
             6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
             """
         }
@@ -1226,7 +1278,8 @@ public enum OpenCoreValidator {
           - `garnet-aux=0`          Disables GarnetAccel.kext / GarnetFramebuffer while keeping bringup diagnostics accessible.
           - `garnet-rebar-compat=0` Disables GarnetPCIBarCompat.kext Full-BAR hook without removing it from EFI/OC/Kexts/.
           - `garnet-watchdog=0`     Bypasses boot-failure counting and auto-park (developer/CI escape hatch).
-          - `garnet-apps-all=0`     Disables global desktop app Metal access while preserving core compositor & allowlisted tools.
+          - `garnet-apps-allowlist=1` Restricts desktop app Metal access to the strict allow-list (7 desktop defaults seeded).
+          - `garnet-apps=0`         Restricts Metal acceleration to WindowServer only.
           - `garnet-irq-wait=0`     Reverts kernel fence waits to legacy polling without disabling MSI interrupts.
           - `garnet-vbl-irq=0`      Reverts primary framebuffer VBLANK delivery to software timer without disabling MSI.
           - `garnet-dpms=0`         Disables hardware DisplayPort DPMS sleep/wake stream blanking and PHY power-down.
