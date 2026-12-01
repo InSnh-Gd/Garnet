@@ -265,54 +265,24 @@ static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *devi
 }
 #endif
 
-VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_video_device_fn share,
-                                  PFN_vkGetInstanceProcAddr proc, VkQueueFlagBits direction, bool needTransfer) {
-    *device = (struct garnet_vt_device){0};
-    if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR && direction != VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!share) share = atomic_load_explicit(&metal_device, memory_order_acquire);
-    if (share) {
-        struct garnet_video_device shared = {0};
-        if (!share(direction, &shared) || !shared.device || !shared.videoQueue || !shared.submit ||
-            (needTransfer && !shared.graphicsQueue)) return VK_ERROR_FEATURE_NOT_PRESENT;
-        device->handles = shared;
-        return VK_SUCCESS;
-    }
-#ifdef __APPLE__
-    if (!proc) proc = open_bundled_radv(device);
-#endif
-    if (!proc) return VK_ERROR_INITIALIZATION_FAILED;
-    PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)proc(VK_NULL_HANDLE, "vkCreateInstance");
-    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "Garnet Video", .apiVersion = VK_API_VERSION_1_3 };
-    const VkInstanceCreateInfo instanceInfo = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+static VkResult create_video_device_on_physical(struct garnet_vt_device *device, VkQueueFlagBits direction,
+                                                bool needTransfer) {
     struct garnet_video_device *handles = &device->handles;
-    VkResult result = createInstance ? createInstance(&instanceInfo, NULL, &handles->instance) : VK_ERROR_INITIALIZATION_FAILED;
-    if (result != VK_SUCCESS) {
-        garnet_vt_close_device(device);
-        return result;
-    }
-
+    PFN_vkGetInstanceProcAddr proc = handles->getInstanceProcAddr;
 #define InstanceProc(name) (PFN_##name)proc(handles->instance, #name)
-    device->destroyInstance = InstanceProc(vkDestroyInstance);
     device->destroyDevice = InstanceProc(vkDestroyDevice);
-    PFN_vkEnumeratePhysicalDevices enumerateDevices = InstanceProc(vkEnumeratePhysicalDevices);
     PFN_vkEnumerateDeviceExtensionProperties enumerateExtensions = InstanceProc(vkEnumerateDeviceExtensionProperties);
     PFN_vkGetPhysicalDeviceQueueFamilyProperties queryFamilies = InstanceProc(vkGetPhysicalDeviceQueueFamilyProperties);
     PFN_vkGetPhysicalDeviceFeatures2 queryFeatures = InstanceProc(vkGetPhysicalDeviceFeatures2);
     PFN_vkCreateDevice createDevice = InstanceProc(vkCreateDevice);
     handles->getDeviceProcAddr = InstanceProc(vkGetDeviceProcAddr);
 #undef InstanceProc
-    handles->getInstanceProcAddr = proc;
     VkQueueFamilyProperties *families = NULL;
     VkExtensionProperties *extensions = NULL;
-    result = VK_ERROR_INITIALIZATION_FAILED;
-    if (!device->destroyDevice || !enumerateDevices || !enumerateExtensions || !queryFamilies || !queryFeatures ||
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    if (!device->destroyDevice || !enumerateExtensions || !queryFamilies || !queryFeatures ||
         !createDevice || !handles->getDeviceProcAddr) goto done;
 
-    uint32_t physicalCount = 1;
-    if (enumerateDevices(handles->instance, &physicalCount, &handles->physicalDevice) != VK_SUCCESS || !physicalCount)
-        goto done;
     const VkPhysicalDevice physical = handles->physicalDevice;
     uint32_t extensionCount = 0, familyCount = 0;
     if (enumerateExtensions(physical, NULL, &extensionCount, NULL) != VK_SUCCESS || !extensionCount) goto done;
@@ -343,6 +313,16 @@ VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_
                 !(flags & VK_QUEUE_GRAPHICS_BIT) && (flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))) {
                 handles->graphicsFamily = family;
                 break;
+            }
+        }
+        if (handles->graphicsFamily == UINT32_MAX) {
+            for (uint32_t family = 0; family < familyCount; ++family) {
+                const VkQueueFlags flags = families[family].queueFlags;
+                if (family != handles->videoFamily && families[family].queueCount &&
+                    (flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))) {
+                    handles->graphicsFamily = family;
+                    break;
+                }
             }
         }
         if (handles->graphicsFamily == UINT32_MAX) goto done;
@@ -392,4 +372,54 @@ done:
     free(extensions);
     if (result != VK_SUCCESS) garnet_vt_close_device(device);
     return result;
+}
+
+VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_video_device_fn share,
+                                  PFN_vkGetInstanceProcAddr proc, VkQueueFlagBits direction, bool needTransfer) {
+    *device = (struct garnet_vt_device){0};
+    if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR && direction != VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!share) share = atomic_load_explicit(&metal_device, memory_order_acquire);
+    if (share) {
+        struct garnet_video_device shared = {0};
+        if (!share(direction, &shared) || !shared.device || !shared.videoQueue || !shared.submit ||
+            (needTransfer && !shared.graphicsQueue)) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!shared.instance || !shared.physicalDevice || !shared.getInstanceProcAddr) {
+            device->handles = shared;
+            return VK_SUCCESS;
+        }
+        /* Isolate VideoToolbox onto a dedicated VkDevice on GarnetMetal's VkInstance /
+         * VkPhysicalDevice so a VCN submit error cannot trigger radv_queue_set_lost()
+         * on GarnetMetal's rendering VkDevice and quarantine the host process. */
+        device->handles.instance = shared.instance;
+        device->handles.physicalDevice = shared.physicalDevice;
+        device->handles.getInstanceProcAddr = shared.getInstanceProcAddr;
+        return create_video_device_on_physical(device, direction, needTransfer);
+    }
+#ifdef __APPLE__
+    if (!proc) proc = open_bundled_radv(device);
+#endif
+    if (!proc) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkCreateInstance createInstance = (PFN_vkCreateInstance)proc(VK_NULL_HANDLE, "vkCreateInstance");
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "Garnet Video", .apiVersion = VK_API_VERSION_1_3 };
+    const VkInstanceCreateInfo instanceInfo = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    struct garnet_video_device *handles = &device->handles;
+    VkResult result = createInstance ? createInstance(&instanceInfo, NULL, &handles->instance) : VK_ERROR_INITIALIZATION_FAILED;
+    if (result != VK_SUCCESS) {
+        garnet_vt_close_device(device);
+        return result;
+    }
+
+    device->destroyInstance = (PFN_vkDestroyInstance)proc(handles->instance, "vkDestroyInstance");
+    PFN_vkEnumeratePhysicalDevices enumerateDevices =
+        (PFN_vkEnumeratePhysicalDevices)proc(handles->instance, "vkEnumeratePhysicalDevices");
+    handles->getInstanceProcAddr = proc;
+    uint32_t physicalCount = 1;
+    if (!enumerateDevices ||
+        enumerateDevices(handles->instance, &physicalCount, &handles->physicalDevice) != VK_SUCCESS || !physicalCount) {
+        garnet_vt_close_device(device);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return create_video_device_on_physical(device, direction, needTransfer);
 }

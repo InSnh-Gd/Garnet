@@ -967,16 +967,28 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
     constexpr uint32_t maxReferences = 16;
     const bool tenBit = (hevc && codec[9] == 2) || (vp9 && codec[98] == 2);
     const uint32_t sampleBytes = tenBit || (av1 && codec[658]) ? 2 : 1;
-    const uint32_t referenceCount = probability ? 8 : hevc ? uint32_t{codec[12]} + 1 : codecWords[468 / 4];
+    // Mesa ac_vcn_dec.c sets dynamic_dpb_t2.dpbArraySize (dpb[7]) to the codec's DPB array bound:
+    //   VP9 / AV1 Tier-2: 8
+    //   HEVC:             min(sps_max_dec_pic_buffering_minus1 + 1, 15)  (H265_MAX_NUM_REF_PICS)
+    //   AVC:              min(max_num_ref_frames, 16)                    (codec[22] = num_ref_frames)
+    // For AVC, curr_pic_ref_frame_num (codecWords[468/4]) is the current frame's active reference count
+    // (0 on IDR frames, or < num_ref_frames while the DPB fills), not dpbArraySize.
+    const uint32_t hevcSlots = uint32_t{codec[12]} + 1;
+    const uint32_t dpbArraySize = probability ? 8u
+                                : hevc ? (hevcSlots < 15u ? hevcSlots : 15u)
+                                       : uint32_t{codec[22]};
+    const uint32_t referenceCount = probability || hevc ? dpbArraySize : codecWords[468 / 4];
     const uint32_t currentSlot = av1 ? codec[16] : vp9 ? codec[6] : hevc ? codec[118] : codecWords[464 / 4];
-    if ((!tier3 && referenceCount != dpb[7]) || referenceCount > maxReferences ||
+    if ((!tier3 && dpb[7] != dpbArraySize) || dpbArraySize > maxReferences ||
+        (hevc && hevcSlots > maxReferences) || referenceCount > dpbArraySize ||
         currentSlot > (probability ? 8u : maxReferences)) {
-        VCN_STAGE_LOG("decode: refs %u dpb7 %u current %u rejected", referenceCount, dpb[7], currentSlot);
+        VCN_STAGE_LOG("decode: refs %u dpb7 %u expect %u current %u rejected",
+                      referenceCount, dpb[7], dpbArraySize, currentSlot);
         return false;
     }
     const uint8_t *referenceSlots = codec + (av1 ? 602 : vp9 ? 83 : hevc ? 124 : 472);
 
-    uint32_t slots = probability || hevc ? referenceCount : uint32_t{codec[22]} + 1;
+    uint32_t slots = probability ? referenceCount : hevc ? hevcSlots : uint32_t{codec[22]} + 1;
     uint32_t mappedSlots = 0;
     if (vp9) {
         const uint32_t frameOffset = codecWords[104 / 4], compressed = codecWords[108 / 4], uncompressed = codecWords[112 / 4];
@@ -1014,8 +1026,17 @@ static bool stage_decode_frame(uint32_t *frame, size_t frameWords, uint32_t *mes
             const uint32_t ref = codec[entry];
             if (ref != 0xff && (ref >= referenceCount || referenceSlots[ref] == 0x7f)) return false;
         }
-    } else if (codec[16] != 1 || codec[17] || codec[18] || codec[22] > maxReferences || referenceCount > codec[22]) {
-        return false;
+    } else {
+        if (codec[16] != 1 || codec[17] || codec[18] || codec[22] > maxReferences || referenceCount > codec[22])
+            return false;
+        // Inactive AVC DPB entries inside [referenceCount, dpbArraySize) must carry the invalid-slot
+        // sentinel (0xff) and cleared reference/non-existing flags so firmware never aliases a NULL VA.
+        for (uint32_t index = referenceCount; index < dpbArraySize; ++index)
+            if (referenceSlots[index] != 0xff) return false;
+        if (referenceCount < maxReferences &&
+            ((codecWords[1120 / 4] >> (2 * referenceCount)) != 0 ||
+             ((codecWords[1116 / 4] & 0xffffu) >> referenceCount) != 0))
+            return false;
     }
     if (slots <= currentSlot) slots = currentSlot + 1;
     for (uint32_t index = 0; index < referenceCount; ++index) {

@@ -920,6 +920,7 @@ static void test_surface_layout(void) {
 static unsigned instancesDestroyed, devicesDestroyed;
 static unsigned queuesCreated;
 static bool offerVideo;
+static bool hideComputeFamily;
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkInstance *instance) {
@@ -957,12 +958,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_extensions(VkPhysicalDevice phys
 static VKAPI_ATTR void VKAPI_CALL query_families(VkPhysicalDevice physical, uint32_t *count, VkQueueFamilyProperties *families) {
     assert(physical);
     const VkQueueFamilyProperties available[] = {
-        { .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, .queueCount = 1 },
+        { .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1 },
         { .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR, .queueCount = 1 },
         { .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, .queueCount = 1 },
     };
-    *count = sizeof(available) / sizeof(available[0]);
-    if (families) memcpy(families, available, sizeof(available));
+    *count = hideComputeFamily ? 2u : (uint32_t)(sizeof(available) / sizeof(available[0]));
+    if (families) memcpy(families, available, *count * sizeof(*available));
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
@@ -970,7 +971,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, c
     (void)allocator;
     assert(physical && info->enabledExtensionCount == 4);
     assert(info->pQueueCreateInfos[0].queueFamilyIndex == 1);
-    if (info->queueCreateInfoCount == 2) assert(info->pQueueCreateInfos[1].queueFamilyIndex == 2);
+    if (info->queueCreateInfoCount == 2)
+        assert(info->pQueueCreateInfos[1].queueFamilyIndex == (hideComputeFamily ? 0u : 2u));
     const VkPhysicalDeviceVulkan12Features *features = info->pNext;
     assert(features->timelineSemaphore && ((const VkPhysicalDeviceVulkan13Features *)features->pNext)->synchronization2);
     queuesCreated = info->queueCreateInfoCount;
@@ -985,7 +987,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAlloca
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_queue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue) {
-    assert(device && !index && (family == 1 || family == 2));
+    assert(device && !index && (family == 0 || family == 1 || family == 2));
     *queue = (VkQueue)(uintptr_t)(family + 1);
 }
 
@@ -1045,6 +1047,23 @@ static int share_video_device(VkQueueFlagBits direction, struct garnet_video_dev
     return 1;
 }
 
+static int share_metal_video_device(VkQueueFlagBits direction, struct garnet_video_device *out) {
+    if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR) return 0;
+    *out = (struct garnet_video_device){
+        .instance = (VkInstance)(uintptr_t)1,
+        .physicalDevice = (VkPhysicalDevice)(uintptr_t)2,
+        .device = (VkDevice)(uintptr_t)99,
+        .graphicsQueue = (VkQueue)(uintptr_t)98,
+        .videoQueue = (VkQueue)(uintptr_t)97,
+        .graphicsFamily = 0,
+        .videoFamily = 1,
+        .getInstanceProcAddr = &instance_proc,
+        .getDeviceProcAddr = &device_proc,
+        .submit = &queue_submit,
+    };
+    return 1;
+}
+
 static void test_shared_device(void) {
     struct garnet_vt_device device;
     assert(garnet_vt_acquire_device(&device, &share_video_device, &instance_proc,
@@ -1062,6 +1081,29 @@ static void test_shared_device(void) {
     assert(device.handles.videoQueue == (VkQueue)(uintptr_t)2);
     garnet_vt_close_device(&device);
     assert(instancesDestroyed == 3 && devicesDestroyed == 2);
+
+    /* When Metal provides instance + physicalDevice + GIPA, VT must isolate onto a dedicated
+     * VkDevice so a VCN submit failure cannot call radv_queue_set_lost() on Metal's VkDevice. */
+    assert(garnet_vt_acquire_device(&device, &share_metal_video_device, NULL,
+                                    VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    assert(device.handles.instance == (VkInstance)(uintptr_t)1 &&
+           device.handles.physicalDevice == (VkPhysicalDevice)(uintptr_t)2 &&
+           device.handles.device == (VkDevice)(uintptr_t)3 &&
+           device.handles.videoFamily == 1 && device.handles.graphicsFamily == 2 &&
+           device.destroyDevice == &destroy_device && !device.destroyInstance);
+    garnet_vt_close_device(&device);
+    assert(instancesDestroyed == 3 && devicesDestroyed == 3);
+
+    /* Verify transfer-queue fallback to graphics+compute+transfer family 0 when async compute is off. */
+    hideComputeFamily = true;
+    assert(garnet_vt_acquire_device(&device, &share_metal_video_device, NULL,
+                                    VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    assert(device.handles.device == (VkDevice)(uintptr_t)3 &&
+           device.handles.videoFamily == 1 && device.handles.graphicsFamily == 0 &&
+           device.handles.graphicsQueue == (VkQueue)(uintptr_t)1);
+    garnet_vt_close_device(&device);
+    hideComputeFamily = false;
+    assert(instancesDestroyed == 3 && devicesDestroyed == 4);
 }
 
 static unsigned sessionAllocations, freedSessionMemory;

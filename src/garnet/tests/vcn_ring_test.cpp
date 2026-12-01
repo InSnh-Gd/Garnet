@@ -131,8 +131,70 @@ static bool test_decode_frame() {
     ok &= check(!stage() && !usage.engines, "decode rejects a mapped AVC context too small for the coded extent and DPB");
     decode[9] = 0x3000;
     avc[468 / 4] = 2;
-    ok &= check(!stage() && !usage.engines, "decode rejects AVC and DPB reference counts that disagree");
+    ok &= check(!stage() && !usage.engines, "decode rejects AVC active reference count exceeding DPB array size");
     avc[468 / 4] = 1;
+    // Live Safari 1080p H.264 IDR case: SPS max_num_ref_frames = 4 (codec[22] = 4, dpb[7] = 4)
+    // while the IDR frame itself has curr_pic_ref_frame_num = 0 and all ref_frame_list entries = 0xff.
+    auto *avcBytes = reinterpret_cast<uint8_t *>(avc);
+    decode[9] = 0x7800;
+    avcBytes[22] = 4;
+    input.descriptor[65 + 7] = 4;
+    input.descriptor[65 + 10] = 0;
+    avc[464 / 4] = 0;
+    avc[468 / 4] = 0;
+    std::memset(avcBytes + 472, 0xff, 16);
+    avc[1116 / 4] = 0;
+    avc[1120 / 4] = 0;
+    ok &= check(stage() == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC,
+                "decode accepts AVC IDR frame with refs=0 and dpb7=num_ref_frames=4");
+    input.descriptor[65 + 10] = referenceVa;
+    ok &= check(!stage() && !usage.engines, "decode rejects stray DPB VA on AVC IDR with refs=0");
+    input.descriptor[65 + 10] = 0;
+    avcBytes[472] = 0;
+    ok &= check(!stage() && !usage.engines, "decode rejects non-0xff inactive AVC ref_frame_list entry on IDR");
+    avcBytes[472] = 0xff;
+    avc[1120 / 4] = 0x3u;
+    ok &= check(!stage() && !usage.engines, "decode rejects stray AVC used_for_reference_flags bit on IDR");
+    avc[1120 / 4] = 0;
+    avc[1116 / 4] = 0x1u;
+    ok &= check(!stage() && !usage.engines, "decode rejects stray AVC non_existing_frame_flags bit on IDR");
+    avc[1116 / 4] = 0;
+    input.descriptor[65 + 7] = 3;
+    ok &= check(!stage() && !usage.engines, "decode rejects AVC dpb7 disagreeing with SPS num_ref_frames");
+    input.descriptor[65 + 7] = 4;
+    // P-frame warming up a 4-ref DPB: 1 active reference (slot 0), slots 1..3 inactive (0xff + VA 0).
+    avc[464 / 4] = 1;
+    avc[468 / 4] = 1;
+    avcBytes[472] = 0;
+    avc[1120 / 4] = 0x3u;
+    input.descriptor[65 + 10] = referenceVa;
+    ok &= check(stage() == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC,
+                "decode accepts AVC P-frame warming up DPB with refs=1 and dpb7=num_ref_frames=4");
+    input.descriptor[65 + 11] = referenceVa;
+    ok &= check(!stage() && !usage.engines, "decode rejects stray VA in inactive AVC DPB slot >= refs");
+    input.descriptor[65 + 11] = 0;
+    avcBytes[473] = 2;
+    ok &= check(!stage() && !usage.engines, "decode rejects non-0xff inactive AVC ref_frame_list entry >= refs");
+    avcBytes[473] = 0xff;
+    avc[1120 / 4] = 0x7u;
+    ok &= check(!stage() && !usage.engines, "decode rejects stray AVC used_for_reference_flags bit >= 2*refs");
+    avc[1120 / 4] = 0;
+    // Intra-only AVC stream: num_ref_frames = 0, dpb7 = 0, refs = 0.
+    avcBytes[22] = 0;
+    input.descriptor[65 + 7] = 0;
+    input.descriptor[65 + 10] = 0;
+    avc[464 / 4] = 0;
+    avc[468 / 4] = 0;
+    std::memset(avcBytes + 472, 0xff, 16);
+    ok &= check(stage() == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_AVC,
+                "decode accepts intra-only AVC frame with num_ref_frames=0 and dpb7=0");
+    // Restore baseline 1-ref AVC fixture before continuing.
+    decode[9] = 0x3000;
+    avcBytes[22] = 1;
+    input.descriptor[65 + 7] = 1;
+    input.descriptor[65 + 10] = referenceVa;
+    avc[468 / 4] = 1;
+    avc[472 / 4] = 0xffffff00u;
     input.descriptor[11] = 264;
     ok &= check(!stage() && !usage.engines, "decode rejects an overlapping indexed payload");
 
@@ -165,6 +227,21 @@ static bool test_decode_frame() {
     decode[36] = 8192;
     hevc[204] = 1;
     ok &= check(!stage() && !usage.engines, "HEVC rejects a reference index outside the sealed DPB");
+    hevc[204] = 0xff;
+    hevc[12] = 15;
+    input.descriptor[65 + 7] = 15;
+    input.descriptor[65 + 10] = 0;
+    hevc[124] = 0x7f;
+    decode[9] = 0xc7ff;
+    ok &= check(!stage() && !usage.engines, "HEVC 16-slot DPB still enforces 16 context slots when dpb7 clamps to 15");
+    decode[9] = 0xc800;
+    ok &= check(stage() == 39 && usage.engines == (1u << 3) && usage.codecs == RDNA4N_VIDEO_DISABLE_HEVC,
+                "HEVC accepts sps_max_dec_pic_buffering_minus1=15 with Mesa-clamped dpb7=15");
+    hevc[12] = 16;
+    ok &= check(!stage() && !usage.engines, "HEVC rejects sps_max_dec_pic_buffering_minus1 > 15");
+    hevc[12] = 0;
+    input.descriptor[65 + 7] = 1;
+    decode[9] = 0x9000;
 
     input.frame[6] = 0x10180d;
     input.frame[24] = input.frame[28];
