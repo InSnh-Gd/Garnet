@@ -60,10 +60,35 @@ const FwBlob *fw_get(FwId id);
 // Also nullptr when no chip is selected.
 const FwBlob *fw_find_by_name(const char *name);
 
-// True when the graphics bring-up blobs for `asic` are embedded with non-zero
-// sizes. False for a chip the kext was built
-// without (its blobs are the Makefile's zero-length stubs), for nullptr,
-// and for unknown chip ids.
+// True when the graphics bring-up blobs for `asic` are available in this build:
+// - GARNET_EMBED_FW=1: all required blobs are embedded with non-zero sizes.
+// - GARNET_EMBED_FW=0: all required blobs have non-zero sizes and valid names in
+//   the compile-time SHA-256 manifest (safe to call pre-root in probe() with zero VFS).
+// False for a chip the kext was built without, for nullptr, and for unknown chip ids.
 bool fw_chip_complete(const AsicInfo *asic);
+
+// Ensures the selected ASIC's firmware blobs are resident in wired kernel memory.
+// - GARNET_EMBED_FW=1: immediate no-op (zero VFS), returns fw_chip_complete(asic).
+// - GARNET_EMBED_FW=0: waits boundedly for /Library/Application Support/Garnet/firmware,
+//   verifies root ownership, non-group/world-writable mode, O_NOFOLLOW/regular-file,
+//   exact byte length, and constant-time SHA-256 against the compiled manifest, and
+//   retains the active ASIC's verified blobs in wired memory across S3 / Mode-1 reset
+//   (subsequent calls perform zero VFS operations).
+// Fails closed on any mismatch and populates optional status/source strings.
+bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus = nullptr,
+                      const char **outSource = nullptr);
+
+// Releases dynamically allocated externalized firmware buffers (no-op when embedded).
+// Called from GarnetDriver::free() so buffers stay wired across S3 / Mode-1 reset.
+void fw_release_runtime();
+
+// True when compiled with GARNET_EMBED_FW=0 (external SHA-256-verified loading).
+bool fw_is_externalized();
+
+// Current firmware loader status token (for Garnet,FirmwareStatus IORegistry telemetry).
+const char *fw_status_name();
+
+// Current firmware source string ("embedded", "external-sha256-verified", or "unavailable").
+const char *fw_source_name();
 
 } // namespace amdgpu

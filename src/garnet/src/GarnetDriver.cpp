@@ -2175,6 +2175,7 @@ void GarnetDriver::free() {
 	// mmIndexLock is a borrowed process-lifetime global (gMmIndexWindowLock);
 	// local indexed callers can still be inside it at service stop, so the
 	// service never frees it. The kext unload contract retires those threads.
+	amdgpu::fw_release_runtime();
 	if (sleepLock) { IOLockFree(sleepLock); sleepLock = nullptr; }
 	if (displayPrimaryService) { displayPrimaryService->release(); displayPrimaryService = nullptr; }
 	if (vfctRom) { IOFree(vfctRom, vfctRomSize); vfctRom = nullptr; vfctRomSize = 0; }

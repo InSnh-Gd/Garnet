@@ -57,6 +57,7 @@ TESTS += $(BUILD)/atom_exec_test
 TESTS += $(BUILD)/garnet_timestamp_test
 TESTS += $(BUILD)/dcn_audio_test
 TESTS += $(BUILD)/dcn_vrr_test
+TESTS += $(BUILD)/fw_vfs_loader_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -92,9 +93,11 @@ TLB83_PINNED_SOURCES := $(TLB83_ARGS) $(addprefix $(SRC)/amd/,psp_v14_0.cpp smu_
 SCANOUT_FULL_ARGS := $(SRC)/dcn/garnet_sdma_fastcopy.cpp $(SRC)/dcn/dcn.cpp $(SRC)/GarnetUserClient.cpp
 
 all: $(TESTS) $(PRT_SPARSE_TEST) $(EXTENDED_NOARG_TESTS) $(EXTENDED_ROOT_TESTS) $(LIVERASTER_TEST)
-	@set -e; for test in $(filter-out $(TLB83_TEST) $(SCANOUT_FULL_TEST) $(NATIVE_S2_DAL_TEST) $(BUILD)/garnet_gfxoff_guard_test $(BUILD)/dcn41_dmub_boot_test,$(TESTS)) $(EXTENDED_NOARG_TESTS); do "$$test"; done
+	@set -e; for test in $(filter-out $(TLB83_TEST) $(SCANOUT_FULL_TEST) $(NATIVE_S2_DAL_TEST) $(BUILD)/garnet_gfxoff_guard_test $(BUILD)/dcn41_dmub_boot_test $(BUILD)/fw_vfs_loader_test,$(TESTS)) $(EXTENDED_NOARG_TESTS); do "$$test"; done
 	$(NATIVE_S2_DAL_TEST) --behavior
 	$(BUILD)/dcn41_dmub_boot_test $(wildcard ../firmware/dcn_4_0_1_dmcub.bin)
+	$(BUILD)/fw_vfs_loader_test $(wildcard ../firmware)
+	CC="$(CC)" CXX="$(CXX)" python3 test-fw-manifest.py $(wildcard ../firmware)
 	$(BUILD)/garnet_gfxoff_guard_test "$(abspath ..)"
 	$(TLB83_TEST) $(TLB83_ARGS)
 	$(SCANOUT_FULL_TEST) $(SCANOUT_FULL_ARGS)
@@ -125,8 +128,11 @@ $(BUILD)/vbios_rom_test: vbios_rom_test.cpp $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/
 $(BUILD)/atom_exec_test: atom_exec_test.cpp $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/asic_rdna4_test: asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/fw/fw_table.h | $(BUILD)
+$(BUILD)/asic_rdna4_test: asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/amd/garnet_fw_loader_pure.h $(SRC)/fw/fw_table.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) asic_rdna4_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/fw_table.cpp -o $@
+
+$(BUILD)/fw_vfs_loader_test: fw_vfs_loader_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/amd/garnet_fw_loader_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) fw_vfs_loader_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/fw_loader_test: fw_loader_test.cpp $(SRC)/amd/fw_loader.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp $(SRC)/psp.cpp $(SRC)/psp.hpp $(wildcard $(SRC)/amd/*.h ../hosttest/shim/IOKit/*.h) $(SRC)/fw/fw_table.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@

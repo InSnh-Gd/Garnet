@@ -1,13 +1,24 @@
 // Firmware tables for the explicitly selected ASIC (see ../fw/fw_table.h).
-// Generated $(BUILD)/firmware/fw_<blob>.c files provide each payload and size;
-// absent blobs are zero-length stubs. Unknown or unselected chips have no table.
+// Supports two compile-time modes selected by GARNET_EMBED_FW (default 1):
+//   - GARNET_EMBED_FW=1 (embedded): generated $(BUILD)/firmware/fw_<blob>.c files
+//     provide each payload and size; absent blobs are zero-length stubs.
+//   - GARNET_EMBED_FW=0 (externalized): generated $(BUILD)/firmware/fw_manifest.c
+//     pins exact byte sizes and 32-byte SHA-256 digests in read-only __TEXT,__const;
+//     fw_vfs_loader.cpp authenticates and loads the active ASIC's blobs from
+//     /Library/Application Support/Garnet/firmware/ into wired kernel memory.
 // The tables are filled lazily because external size values are not constant
 // expressions and a kext must not depend on C++ global-constructor ordering.
 #include "../fw/fw_table.h"
 #include "amdgpu_asic.h"
+#include "garnet_fw_loader_pure.h"
+
+#ifndef GARNET_EMBED_FW
+#define GARNET_EMBED_FW 1
+#endif
 
 namespace amdgpu {
 
+#if GARNET_EMBED_FW
 // ---- symbols from generated $(BUILD)/firmware/fw_*.c files ----
 //
 // Names/format match tools/embed-firmware.py's output and the existing
@@ -28,15 +39,31 @@ FW_DECL(smu_14_0_2) FW_DECL(sdma_7_0_0)
 FW_DECL(dcn_4_0_1_dmcub) FW_DECL(vcn_5_0_0)
 } // extern "C"
 #undef FW_DECL
+#else
+// ---- compile-time SHA-256 manifest from $(BUILD)/firmware/fw_manifest.c ----
+extern "C" {
+extern const uint32_t              g_garnet_fw_manifest_chips;
+extern const uint32_t              g_garnet_fw_manifest_count;
+extern const GarnetFwManifestEntry g_garnet_fw_manifest[garnet_fw::kFwChips][garnet_fw::kFwIdCount];
+} // extern "C"
+#endif
 
 namespace {
 
 constexpr uint32_t kCount = static_cast<uint32_t>(FwId::Count);
 constexpr uint32_t kChips = 2;   // 0 = Navi 48, 1 = Navi 44
 
+static_assert(kCount == garnet_fw::kFwIdCount, "FwId::Count must match garnet_fw::kFwIdCount");
+static_assert(kChips == garnet_fw::kFwChips, "kChips must match garnet_fw::kFwChips");
+
 // Plain zero-initialized statics — no constructor, lands in .bss.
 FwBlob g_table[kChips][kCount];
 bool   g_built = false;
+#if GARNET_EMBED_FW
+garnet_fw::FwLoadStatus g_embeddedStatus = garnet_fw::FwLoadStatus::NotLoaded;
+#else
+volatile uint32_t g_externalReady = 0u;
+#endif
 
 // Explicit chip slot: Navi 48 -> 0, Navi 44 -> 1. Any other id (including
 // Unknown and nullptr) has no slot and fails instead of aliasing a chip.
@@ -51,20 +78,10 @@ void set(uint32_t chip, FwId id, const uint8_t *data, size_t size, const char *n
     g_table[chip][static_cast<uint32_t>(id)] = FwBlob{ data, size, name, id };
 }
 
-// Fills g_table[][] with ordinary runtime assignments (reads each extern
-// fw_<blob>_size's actual value — valid the moment this kext's segments
-// are mapped, well before any bring-up code could call fw_get()). Safe
-// to call repeatedly; only the first call does anything. Bring-up is
-// single-threaded through this point, so no guard/lock is used — see
-// the file header.
-//
-// GC_MES, GC_MES1 and GC_TOC have no embedded blob on either chip's
-// non-kicker bring-up ladder (uni_mes supersedes the legacy split MES
-// pair; TOC is only loaded for psp_14_0_5), so those rows keep
-// data=nullptr, size=0 — see fw_table.h.
 void build_table() {
     if (g_built) return;
     const AsicInfo *chips[kChips] = { asic_by_id(AsicId::Navi48), asic_by_id(AsicId::Navi44) };
+#if GARNET_EMBED_FW
     const uint8_t *data[kChips][kCount] = {
         { fw_psp_14_0_3_sos, fw_psp_14_0_3_ta, fw_gc_12_0_1_imu, fw_gc_12_0_1_pfp, fw_gc_12_0_1_me,
           fw_gc_12_0_1_mec, nullptr, nullptr, fw_gc_12_0_1_uni_mes, fw_gc_12_0_1_rlc, nullptr,
@@ -90,28 +107,34 @@ void build_table() {
         for (uint32_t i = 0; i < kCount; i++)
             set(c, static_cast<FwId>(i), size[c][i] ? data[c][i] : nullptr, size[c][i], names[i]);
     }
+#else
+    for (uint32_t c = 0; c < kChips; c++) {
+        const AsicFwNames &n = chips[c]->fw;
+        const char *names[kCount] = { n.psp_sos, n.psp_ta, n.gc_imu, n.gc_pfp, n.gc_me, n.gc_mec, n.gc_mes,
+                                      n.gc_mes1, n.gc_uni_mes, n.gc_rlc, n.gc_toc, n.smu, n.sdma, n.dcn_dmcub, n.vcn };
+        for (uint32_t i = 0; i < kCount; i++)
+            set(c, static_cast<FwId>(i), nullptr, 0u, names[i]);
+    }
+#endif
     g_built = true;
 }
 
-// Manual equality check — deliberately not strcmp/strncmp. kernel freestanding environment// the task brief only guarantee memcpy/memset/strlen/strncmp out of
-// <string.h> in this kernel; strcmp isn't in that guaranteed set, and a
-// bounded strncmp would need an arbitrary length cap for what is really
-// an unbounded exact-match. Blob names are short, static, NUL-terminated
-// C strings on both sides, so a plain loop is simplest and dependency-free.
 bool str_eq(const char *a, const char *b) {
     while (*a != '\0' && *b != '\0') {
         if (*a != *b) return false;
         ++a;
         ++b;
     }
-    return *a == *b; // both must be at NUL simultaneously
+    return *a == *b;
 }
 
+#if GARNET_EMBED_FW
 bool is_optional(uint32_t i) {
     const FwId id = static_cast<FwId>(i);
     return id == FwId::GC_MES || id == FwId::GC_MES1 || id == FwId::GC_TOC ||
            id == FwId::DCN_DMUB || id == FwId::VCN;
 }
+#endif
 
 } // anonymous namespace
 
@@ -121,6 +144,9 @@ const FwBlob *fw_get(FwId id) {
     if (idx >= kCount) return nullptr;
     uint32_t c = 0;
     if (!chip_index_for(asic_current(), c)) return nullptr;
+#if !GARNET_EMBED_FW
+    (void)__atomic_load_n(&g_externalReady, __ATOMIC_ACQUIRE);
+#endif
     return &g_table[c][idx];
 }
 
@@ -129,6 +155,9 @@ const FwBlob *fw_find_by_name(const char *name) {
     build_table();
     uint32_t c = 0;
     if (!chip_index_for(asic_current(), c)) return nullptr;
+#if !GARNET_EMBED_FW
+    (void)__atomic_load_n(&g_externalReady, __ATOMIC_ACQUIRE);
+#endif
     for (uint32_t i = 0; i < kCount; ++i) {
         if (str_eq(g_table[c][i].name, name)) return &g_table[c][i];
     }
@@ -140,9 +169,80 @@ bool fw_chip_complete(const AsicInfo *asic) {
     build_table();
     uint32_t c = 0;
     if (!chip_index_for(asic, c)) return false;
+#if GARNET_EMBED_FW
     for (uint32_t i = 0; i < kCount; ++i)
         if (!is_optional(i) && g_table[c][i].size == 0) return false;
     return true;
+#else
+    return garnet_fw::manifest_chip_complete(g_garnet_fw_manifest[c]);
+#endif
 }
+
+bool fw_is_externalized() {
+#if GARNET_EMBED_FW
+    return false;
+#else
+    return true;
+#endif
+}
+
+#if GARNET_EMBED_FW
+
+bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource) {
+    if (!asic) {
+        g_embeddedStatus = garnet_fw::FwLoadStatus::NoChipSelected;
+        if (outStatus) *outStatus = garnet_fw::status_name(g_embeddedStatus);
+        if (outSource) *outSource = "unavailable";
+        return false;
+    }
+    if (!fw_chip_complete(asic)) {
+        g_embeddedStatus = garnet_fw::FwLoadStatus::ManifestIncomplete;
+        if (outStatus) *outStatus = garnet_fw::status_name(g_embeddedStatus);
+        if (outSource) *outSource = "unavailable";
+        return false;
+    }
+    g_embeddedStatus = garnet_fw::FwLoadStatus::ReadyEmbedded;
+    if (outStatus) *outStatus = garnet_fw::status_name(g_embeddedStatus);
+    if (outSource) *outSource = "embedded";
+    return true;
+}
+
+void fw_release_runtime() {
+    // Embedded firmware lives in read-only __TEXT,__const; nothing to free.
+}
+
+const char *fw_status_name() {
+    return garnet_fw::status_name(g_embeddedStatus);
+}
+
+const char *fw_source_name() {
+    return g_embeddedStatus == garnet_fw::FwLoadStatus::ReadyEmbedded ? "embedded" : "embedded";
+}
+
+#else
+
+// Internal bridge called by fw_vfs_loader.cpp once externalized blobs pass SHA-256 verification.
+void fw_table_publish_external(uint32_t chip, const garnet_fw::ExternalCache &cache) {
+    build_table();
+    if (chip >= kChips) return;
+    for (uint32_t i = 0u; i < kCount; ++i) {
+        g_table[chip][i].data = cache.slots[i].data;
+        g_table[chip][i].size = cache.slots[i].size;
+    }
+    __atomic_store_n(&g_externalReady, 1u, __ATOMIC_RELEASE);
+}
+
+void fw_table_clear_external() {
+    __atomic_store_n(&g_externalReady, 0u, __ATOMIC_RELEASE);
+    if (!g_built) return;
+    for (uint32_t c = 0u; c < kChips; ++c) {
+        for (uint32_t i = 0u; i < kCount; ++i) {
+            g_table[c][i].data = nullptr;
+            g_table[c][i].size = 0u;
+        }
+    }
+}
+
+#endif
 
 } // namespace amdgpu

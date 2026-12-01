@@ -124,13 +124,17 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 			modelData->release();
 		}
 	}
+	const bool fwComplete = amdgpu::fw_chip_complete(a);
+	const bool fwExternal = amdgpu::fw_is_externalized();
 	RDNA4LOG("asic: %s (%s, 0x%04x rev 0x%02x), GC %u.%u.%u, MP0 %u.%u.%u, firmware %s",
 	       a->family, amdgpu::asic_pci_name_rev(a, device, pciRev),
 	       device, pciRev, a->gcMajor, a->gcMinor, a->gcRev, a->mp0Major, a->mp0Minor, a->mp0Rev,
-	       amdgpu::fw_chip_complete(a) ? "embedded" : "NOT embedded");
+	       fwComplete ? (fwExternal ? "external-manifest" : "embedded") : "NOT available");
 	setProperty("ASIC,Family", a->family);
 	setProperty("PCI,RevisionID", static_cast<uint64_t>(pciRev), 8);
-	setProperty("ASIC,FirmwareEmbedded", amdgpu::fw_chip_complete(a));
+	setProperty("ASIC,FirmwareEmbedded", fwComplete && !fwExternal);
+	setProperty("ASIC,FirmwareSource", amdgpu::fw_source_name());
+	setProperty("Garnet,FirmwareStatus", amdgpu::fw_status_name());
 
 	amdgpu::GcGeometry g;
 	if (haveDiscovery && amdgpu::gc_info_parse(ipDiscovery.binary(), ipDiscovery.binaryLength(), g)) {
@@ -367,9 +371,20 @@ void GarnetDriver::stagePSP() {
 		RDNA4LOG("psp-stage: no chip selected; aborting");
 		setProperty("PSP,Stage", "no-asic"); return;
 	}
+	const char *fwStatus = nullptr;
+	const char *fwSource = nullptr;
+	if (!amdgpu::fw_ensure_loaded(chip, &fwStatus, &fwSource)) {
+		setProperty("Garnet,FirmwareStatus", fwStatus ? fwStatus : "failed");
+		setProperty("ASIC,FirmwareSource", fwSource ? fwSource : "unavailable");
+		RDNA4LOG("psp-stage: %s firmware load failed (%s); aborting before PSP/VRAM writes",
+		         chip->family, fwStatus ? fwStatus : "unknown");
+		setProperty("PSP,Stage", "no-firmware"); return;
+	}
+	setProperty("Garnet,FirmwareStatus", fwStatus ? fwStatus : amdgpu::fw_status_name());
+	setProperty("ASIC,FirmwareSource", fwSource ? fwSource : amdgpu::fw_source_name());
 	const amdgpu::FwBlob *sos = amdgpu::fw_get(amdgpu::FwId::PSP_SOS);
 	if (!amdgpu::fw_chip_complete(chip) || !sos || !sos->data) {
-		RDNA4LOG("psp-stage: %s firmware not embedded in this build (make CHIPS=...); aborting", chip->family);
+		RDNA4LOG("psp-stage: %s firmware unavailable in this build (make CHIPS=...); aborting", chip->family);
 		setProperty("PSP,Stage", "no-firmware"); return;
 	}
 	RDNA4LOG("psp-stage: SOS container %s (%lu bytes)", sos->name, static_cast<unsigned long>(sos->size));
