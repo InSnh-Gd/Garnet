@@ -742,7 +742,10 @@ static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> 
 }
 
 @protocol RDNA4MTL4TexturedDrawable <MTLDrawable>
+@optional
 @property (readonly, nonatomic, nullable) id<MTLTexture> texture;
+- (void)waitOnCommandQueue:(id)queue;
+- (void)signalOnCommandQueue:(id)queue;
 @end
 
 static pthread_mutex_t rdna4_mtl4_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -786,14 +789,13 @@ static VkResult rdna4_mtl4_wait_surface(uint32_t surfaceID, uint64_t targetSeq, 
     return result;
 }
 
-// Presentation-sync seam: returns YES when an async drawable signal hook handles
-// synchronization; the baseline drains retirement synchronously in signalDrawable:.
-static BOOL rdna4_mtl4_try_async_drawable_signal(id<MTLDrawable> drawable,
-                                                 dispatch_queue_t workQueue,
-                                                 dispatch_queue_t retirementQueue,
-                                                 _Atomic int *fault) {
-    (void)drawable; (void)workQueue; (void)retirementQueue; (void)fault;
-    return NO;
+// QuartzCore's CAMetalDrawable exposes signalOnCommandQueue: (which invokes
+// [queue signalEvent:sharedEvent value:1]), but [drawable present] does not wait
+// on CPU-signaled shared events alone; arm QuartzCore's event bookkeeping here and
+// still drain retirement synchronously in signalDrawable: to guarantee zero tearing.
+static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id<MTL4CommandQueue> queue) {
+    if ([drawable respondsToSelector:@selector(signalOnCommandQueue:)])
+        [(id<RDNA4MTL4TexturedDrawable>)drawable signalOnCommandQueue:queue];
 }
 
 @implementation RDNA4MTL4CommandQueue {
@@ -1157,7 +1159,7 @@ static BOOL rdna4_mtl4_try_async_drawable_signal(id<MTLDrawable> drawable,
 - (void)signalDrawable:(id<MTLDrawable>)drawable {
     (void)rdna4_mtl4_validate_drawable(drawable, _device);
     if (atomic_load(&_fault) != VK_SUCCESS) return;
-    if (rdna4_mtl4_try_async_drawable_signal(drawable, _work, _retirement, &_fault)) return;
+    rdna4_mtl4_arm_drawable_signal(drawable, self);
     // Avoid self-deadlock if invoked from this queue's own worker or retirement queue.
     if (dispatch_get_specific(rdna4_mtl4_retire_key) == (__bridge void *)self ||
         dispatch_get_specific(rdna4_mtl4_work_key) == (__bridge void *)self)
@@ -1176,6 +1178,8 @@ static BOOL rdna4_mtl4_try_async_drawable_signal(id<MTLDrawable> drawable,
 
 - (void)waitForDrawable:(id<MTLDrawable>)drawable {
     const uint32_t surfaceID = rdna4_mtl4_validate_drawable(drawable, _device);
+    if ([drawable respondsToSelector:@selector(waitOnCommandQueue:)])
+        [(id<RDNA4MTL4TexturedDrawable>)drawable waitOnCommandQueue:self];
     uint64_t waitSeq = 0;
     if (surfaceID) {
         pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
