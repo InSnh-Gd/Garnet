@@ -6,6 +6,7 @@ struct garnet_vt_h264_encoder {
     VkVideoEncodeH264SessionParametersCreateInfoKHR info;
     VkVideoEncodeH264SessionParametersAddInfoKHR add;
     StdVideoH264SequenceParameterSet sps;
+    StdVideoH264SequenceParameterSetVui vui;
     StdVideoH264PictureParameterSet pps;
 };
 
@@ -18,6 +19,9 @@ struct garnet_vt_h264_encode_state {
 
 VkResult garnet_vt_h264_encode_parameters(struct garnet_vt_h264_encoder *encoder, VkExtent2D extent,
                                           StdVideoH264ProfileIdc profile, StdVideoH264LevelIdc level);
+VkResult garnet_vt_h264_encode_parameters_ex(struct garnet_vt_h264_encoder *encoder, VkExtent2D extent,
+                                             StdVideoH264ProfileIdc profile, StdVideoH264LevelIdc level,
+                                             bool cabac, const struct garnet_vt_encode_color *color);
 VkResult garnet_vt_record_h264_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                      VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
                                      const VkVideoPictureResourceInfoKHR *source, const VkVideoPictureResourceInfoKHR slots[2],

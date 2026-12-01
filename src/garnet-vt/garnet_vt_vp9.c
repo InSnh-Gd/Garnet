@@ -291,26 +291,52 @@ static uint32_t vp9_select_slot(const struct garnet_vt_vp9_dpb *dpb, bool keyFra
     return (uint32_t)__builtin_ctz(~used);
 }
 
+static bool vp9_find_slot_extent(const struct garnet_vt_vp9_dpb *dpb, int32_t slot, VkExtent2D *extentOut) {
+    if (!dpb) return false;
+    for (size_t name = 0; name < STD_VIDEO_VP9_NUM_REF_FRAMES; ++name) {
+        if (dpb->references[name].slot == slot && dpb->references[name].extent.width &&
+            dpb->references[name].extent.height) {
+            *extentOut = dpb->references[name].extent;
+            return true;
+        }
+    }
+    return false;
+}
+
 static VkResult vp9_record_picture_step(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                         VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
                                         size_t bytes, VkDeviceSize padding, const VkVideoPictureResourceInfoKHR *output,
                                         const VkVideoPictureResourceInfoKHR slots[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
-                                        uint32_t slot, bool reset, struct garnet_vt_vp9_frame *pending) {
-    if (!slots[slot].imageViewBinding || slots[slot].codedExtent.width != pending->extent.width ||
-        slots[slot].codedExtent.height != pending->extent.height)
+                                        const struct garnet_vt_vp9_dpb *dpb, uint32_t slot, bool reset,
+                                        struct garnet_vt_vp9_frame *pending) {
+    if (!slots[slot].imageViewBinding || slots[slot].codedExtent.width < pending->extent.width ||
+        slots[slot].codedExtent.height < pending->extent.height || !output->imageViewBinding ||
+        output->codedExtent.width < pending->extent.width || output->codedExtent.height < pending->extent.height)
         return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    VkVideoPictureResourceInfoKHR refResources[VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR];
     VkVideoReferenceSlotInfoKHR references[VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR + 1];
     uint32_t count = 0, active = 0;
     for (size_t name = 0; name < VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR; ++name) {
         const int32_t ref = pending->picture.referenceNameSlotIndices[name];
         if (ref < 0 || (active & (1u << ref))) continue;
         if (!slots[ref].imageViewBinding) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        VkExtent2D refExtent = {0};
+        if (!vp9_find_slot_extent(dpb, ref, &refExtent) ||
+            refExtent.width > slots[ref].codedExtent.width || refExtent.height > slots[ref].codedExtent.height)
+            return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
         active |= 1u << ref;
-        references[count++] = (VkVideoReferenceSlotInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
-            .slotIndex = ref, .pPictureResource = &slots[ref] };
+        refResources[count] = slots[ref];
+        refResources[count].codedExtent = refExtent;
+        references[count] = (VkVideoReferenceSlotInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+            .slotIndex = ref, .pPictureResource = &refResources[count] };
+        ++count;
     }
+    VkVideoPictureResourceInfoKHR setupResource = slots[slot];
+    setupResource.codedExtent = pending->extent;
+    VkVideoPictureResourceInfoKHR dstResource = *output;
+    dstResource.codedExtent = pending->extent;
     const VkVideoReferenceSlotInfoKHR setup = { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
-        .slotIndex = (int32_t)slot, .pPictureResource = &slots[slot] };
+        .slotIndex = (int32_t)slot, .pPictureResource = &setupResource };
     references[count] = setup;
     references[count].slotIndex = -1;
     const VkVideoBeginCodingInfoKHR begin = { .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
@@ -318,7 +344,7 @@ static VkResult vp9_record_picture_step(const struct garnet_video_device *device
     const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
         .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR };
     const VkVideoDecodeInfoKHR picture = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &pending->picture,
-        .srcBuffer = bitstream->buffer, .srcBufferRange = bytes + padding, .dstPictureResource = *output,
+        .srcBuffer = bitstream->buffer, .srcBufferRange = bytes + padding, .dstPictureResource = dstResource,
         .pSetupReferenceSlot = &setup, .referenceSlotCount = count, .pReferenceSlots = count ? references : NULL };
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
     const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, reset ? &control : NULL, &picture, VK_NULL_HANDLE);
@@ -334,7 +360,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
                             const VkVideoPictureResourceInfoKHR dpbSlots[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
                             const struct garnet_vt_vp9_dpb *dpb, struct garnet_vt_vp9_dpb *pending,
                             garnet_vt_vp9_flush_fn flushVideo, void *flushContext,
-                            struct garnet_vt_vp9_tu_result *summary, bool record) {
+                            struct garnet_vt_vp9_tu_result *summary, bool record, bool allowResize) {
     *summary = (struct garnet_vt_vp9_tu_result){ .outputSlot = -1 };
     struct garnet_vt_vp9_slice slices[GARNET_VT_VP9_MAX_SUPERFRAME_FRAMES];
     uint32_t sliceCount = 0;
@@ -343,6 +369,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
 
     struct garnet_vt_vp9_dpb working;
     garnet_vt_vp9_dpb_copy(&working, dpb);
+    bool keyReset = false;
 
     for (uint32_t i = 0; i < sliceCount; ++i) {
         const uint8_t *sub = sample + slices[i].offset;
@@ -350,7 +377,14 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
         struct garnet_vt_vp9_frame frame;
         result = garnet_vt_vp9_frame_init(&frame, sub, subBytes, &working.previous, working.references);
         if (result != VK_SUCCESS) return result;
-        if (frame.extent.width != codedExtent.width || frame.extent.height != codedExtent.height)
+        if (!frame.extent.width || !frame.extent.height || frame.extent.width > 8192 || frame.extent.height > 4352)
+            return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        if (i == 0 && !frame.showExisting && frame.std.frame_type == STD_VIDEO_VP9_FRAME_TYPE_KEY)
+            keyReset = true;
+        if (frame.extent.width > summary->maxFrameExtent.width) summary->maxFrameExtent.width = frame.extent.width;
+        if (frame.extent.height > summary->maxFrameExtent.height) summary->maxFrameExtent.height = frame.extent.height;
+        if ((!keyReset || !allowResize) &&
+            (frame.extent.width > codedExtent.width || frame.extent.height > codedExtent.height))
             return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
 
         if (frame.showExisting) {
@@ -359,6 +393,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
                 return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
             summary->hasOutput = true;
             summary->outputSlot = (int8_t)frame.slot;
+            summary->outputExtent = frame.extent;
             ++summary->frameCount;
             continue;
         }
@@ -377,6 +412,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
             if (summary->hasOutput) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             summary->hasOutput = true;
             summary->outputSlot = isRef ? (int8_t)slot : -1;
+            summary->outputExtent = frame.extent;
         }
 
         if (record) {
@@ -400,7 +436,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
             if (result != VK_SUCCESS) return result;
             dstImg->layout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
             result = vp9_record_picture_step(device, session, commands, bitstream, subBytes, padding,
-                                             &dstImg->resource, dpbSlots, slot, reset, &frame);
+                                             &dstImg->resource, dpbSlots, &working, slot, reset, &frame);
             if (result != VK_SUCCESS) return result;
         } else {
             frame.slot = (int32_t)slot;
@@ -411,6 +447,11 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
         ++summary->decodeCount;
     }
 
+    summary->keyReset = keyReset;
+    if (allowResize && keyReset &&
+        (summary->maxFrameExtent.width != codedExtent.width || summary->maxFrameExtent.height != codedExtent.height))
+        summary->requiresSessionResize = true;
+
     if (pending) garnet_vt_vp9_dpb_copy(pending, &working);
     return VK_SUCCESS;
 }
@@ -420,7 +461,57 @@ VkResult garnet_vt_inspect_vp9_tu(const uint8_t *sample, size_t bytes, VkExtent2
                                   struct garnet_vt_vp9_tu_result *summary) {
     if (!sample || !bytes || !dpb || !summary) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     return walk_vp9_tu(NULL, NULL, VK_NULL_HANDLE, NULL, sample, bytes, codedExtent, bitDepth, fullRange,
-                       NULL, NULL, NULL, dpb, NULL, NULL, NULL, summary, false);
+                       NULL, NULL, NULL, dpb, NULL, NULL, NULL, summary, false, true);
+}
+
+VkResult garnet_vt_vp9_resize_session(const struct garnet_video_device *device, const struct garnet_vt_profile *profile,
+                                      VkExtent2D newExtent, VkFormat pixelFormat, struct garnet_vt_session *session,
+                                      struct garnet_vt_dpb_image *dpb,
+                                      struct garnet_vt_optimal_image slotImages[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
+                                      struct garnet_vt_output_pool *outputPool, struct garnet_vt_vp9_dpb *vp9Dpb,
+                                      VkExtent2D *codedOut, bool *initializedDpb) {
+    if (!device || !profile || !session || !dpb || !slotImages || !outputPool || !vp9Dpb || !codedOut ||
+        !initializedDpb || pixelFormat == VK_FORMAT_UNDEFINED)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!newExtent.width || !newExtent.height || newExtent.width > 8192 || newExtent.height > 4352)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+
+    const uint32_t layers = STD_VIDEO_VP9_NUM_REF_FRAMES + 1u;
+    const VkVideoSessionCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
+        .queueFamilyIndex = device->videoFamily,
+        .pVideoProfile = &profile->info,
+        .maxCodedExtent = newExtent,
+        .pictureFormat = pixelFormat,
+        .referencePictureFormat = pixelFormat,
+        .maxDpbSlots = layers,
+        .maxActiveReferencePictures = VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR,
+    };
+    struct garnet_vt_session nextSession = {0};
+    VkResult result = garnet_vt_create_session(device, &info, NULL, &nextSession);
+    if (result != VK_SUCCESS) return result;
+    nextSession.bitDepth = session->bitDepth;
+    nextSession.fullRange = session->fullRange;
+
+    struct garnet_vt_dpb_image nextDpb = {0};
+    result = garnet_vt_create_dpb(device, &profile->info, newExtent, pixelFormat, layers, false, &nextDpb);
+    if (result != VK_SUCCESS) {
+        garnet_vt_destroy_session(device, &nextSession);
+        return result;
+    }
+
+    for (unsigned s = 0; s < STD_VIDEO_VP9_NUM_REF_FRAMES + 1u; ++s)
+        garnet_vt_destroy_optimal_image(device, &slotImages[s]);
+    garnet_vt_destroy_output_pool(device, outputPool);
+    garnet_vt_destroy_dpb(device, dpb);
+    garnet_vt_destroy_session(device, session);
+
+    *dpb = nextDpb;
+    *session = nextSession;
+    *vp9Dpb = (struct garnet_vt_vp9_dpb){0};
+    *codedOut = newExtent;
+    *initializedDpb = false;
+    return VK_SUCCESS;
 }
 
 VkResult garnet_vt_record_vp9_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,
@@ -441,13 +532,13 @@ VkResult garnet_vt_record_vp9_tu(const struct garnet_video_device *device, const
     struct garnet_vt_vp9_tu_result summary;
     const VkResult valid = walk_vp9_tu(NULL, NULL, VK_NULL_HANDLE, NULL, sample, bytes, codedExtent,
                                        session->bitDepth, session->fullRange, NULL, NULL, NULL,
-                                       dpb, NULL, NULL, NULL, &summary, false);
+                                       dpb, NULL, NULL, NULL, &summary, false, false);
     if (valid != VK_SUCCESS) return valid;
 
     struct garnet_vt_vp9_tu_result recorded;
     const VkResult result = walk_vp9_tu(device, session, commands, bitstream, sample, bytes, codedExtent,
                                         session->bitDepth, session->fullRange, scratchOutput, slotImages, dpbSlots,
-                                        dpb, pending, flushVideo, flushContext, &recorded, true);
+                                        dpb, pending, flushVideo, flushContext, &recorded, true, false);
     if (result == VK_SUCCESS && resultOut) *resultOut = recorded;
     return result;
 }
@@ -470,13 +561,13 @@ VkResult garnet_vt_record_vp9(const struct garnet_video_device *device, const st
     if (pending->showExisting) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
     result = vp9_check_format(pending, session->bitDepth, session->fullRange);
     if (result != VK_SUCCESS) return result;
-    if (!output->imageViewBinding || output->codedExtent.width != pending->extent.width ||
-        output->codedExtent.height != pending->extent.height) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    if (!output->imageViewBinding || output->codedExtent.width < pending->extent.width ||
+        output->codedExtent.height < pending->extent.height) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
 
     const bool keyFrame = pending->std.frame_type == STD_VIDEO_VP9_FRAME_TYPE_KEY;
     const bool reset = !dpb->initialized || keyFrame;
     const uint32_t slot = vp9_select_slot(dpb, keyFrame);
-    return vp9_record_picture_step(device, session, commands, bitstream, bytes, padding, output, slots, slot, reset, pending);
+    return vp9_record_picture_step(device, session, commands, bitstream, bytes, padding, output, slots, dpb, slot, reset, pending);
 }
 
 void garnet_vt_vp9_dpb_copy(struct garnet_vt_vp9_dpb *dst, const struct garnet_vt_vp9_dpb *src) {

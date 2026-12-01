@@ -3,13 +3,29 @@
 #include <stddef.h>
 #include "garnet_vt_session.h"
 
+#define GARNET_VT_H264_MAX_SPS 16u
+#define GARNET_VT_H264_MAX_PPS 32u
+#define GARNET_VT_H264_MAX_SCALING 32u
+#define GARNET_VT_H264_MAX_REF_OFFSETS 512u
+
 struct garnet_vt_h264_parameters {
     VkVideoDecodeH264SessionParametersCreateInfoKHR info;
     VkVideoDecodeH264SessionParametersAddInfoKHR add;
-    StdVideoH264SequenceParameterSet sps;
-    StdVideoH264PictureParameterSet pps;
-    StdVideoH264SequenceParameterSetVui vui;
-    int32_t refOffsets[UINT8_MAX];
+    union {
+        StdVideoH264SequenceParameterSet sps;
+        StdVideoH264SequenceParameterSet spsList[GARNET_VT_H264_MAX_SPS];
+    };
+    union {
+        StdVideoH264PictureParameterSet pps;
+        StdVideoH264PictureParameterSet ppsList[GARNET_VT_H264_MAX_PPS];
+    };
+    union {
+        StdVideoH264SequenceParameterSetVui vui;
+        StdVideoH264SequenceParameterSetVui vuiList[GARNET_VT_H264_MAX_SPS];
+    };
+    StdVideoH264ScalingLists scalingLists[GARNET_VT_H264_MAX_SCALING];
+    int32_t refOffsets[GARNET_VT_H264_MAX_REF_OFFSETS];
+    uint32_t spsCount, ppsCount, scalingListCount, refOffsetCount;
 };
 
 struct garnet_vt_h264_order {
@@ -39,6 +55,13 @@ struct garnet_vt_h264_dpb {
 
 VkResult garnet_vt_h264_parameters_init(struct garnet_vt_h264_parameters *parameters,
                                       const uint8_t *sps, size_t spsBytes, const uint8_t *pps, size_t ppsBytes);
+VkResult garnet_vt_h264_parameters_init_many(struct garnet_vt_h264_parameters *parameters,
+                                             const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                             const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount);
+const StdVideoH264SequenceParameterSet *garnet_vt_h264_find_sps(
+    const struct garnet_vt_h264_parameters *parameters, uint8_t spsId);
+const StdVideoH264PictureParameterSet *garnet_vt_h264_find_pps(
+    const struct garnet_vt_h264_parameters *parameters, uint8_t ppsId);
 VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
                                        const struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session);
 VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *parameters, const uint8_t *bitstream,

@@ -4,8 +4,95 @@
 #include <stdbool.h>
 #include <string.h>
 
-static VkResult read_vui(struct rbsp *reader, struct garnet_vt_h264_parameters *parameters) {
-    StdVideoH264SequenceParameterSetVui *vui = &parameters->vui;
+/* ITU-T H.264 Tables 7-3 / 7-4 default scaling lists in zig-zag scan order. */
+static const uint8_t h264Default4x4Intra[16] = {
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+};
+static const uint8_t h264Default4x4Inter[16] = {
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+};
+static const uint8_t h264Default8x8Intra[64] = {
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+};
+static const uint8_t h264Default8x8Inter[64] = {
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+};
+
+static bool read_h264_scaling_list(struct rbsp *reader, uint8_t *dst, unsigned size, bool *useDefault) {
+    int32_t lastScale = 8, nextScale = 8;
+    *useDefault = false;
+    for (unsigned j = 0; j < size; ++j) {
+        if (nextScale != 0) {
+            const int32_t delta = read_se(reader, -128, 127);
+            if (reader->invalid) return false;
+            nextScale = (lastScale + delta + 256) % 256;
+            if (j == 0 && nextScale == 0) *useDefault = true;
+        }
+        dst[j] = (uint8_t)(nextScale == 0 ? lastScale : nextScale);
+        lastScale = dst[j];
+    }
+    return !reader->invalid;
+}
+
+static bool read_h264_scaling_lists(struct rbsp *reader, unsigned count,
+                                    const StdVideoH264ScalingLists *spsFallback,
+                                    StdVideoH264ScalingLists *out) {
+    *out = (StdVideoH264ScalingLists){0};
+    for (unsigned i = 0; i < count; ++i) {
+        const bool is8x8 = i >= 6;
+        uint8_t *dst = is8x8 ? out->ScalingList8x8[i - 6] : out->ScalingList4x4[i];
+        const unsigned size = is8x8 ? 64u : 16u;
+        const uint8_t *def = is8x8 ? (i == 6 ? h264Default8x8Intra : h264Default8x8Inter)
+                                   : (i < 3 ? h264Default4x4Intra : h264Default4x4Inter);
+        if (read_bits(reader, 1)) {
+            bool useDefault = false;
+            if (!read_h264_scaling_list(reader, dst, size, &useDefault)) return false;
+            out->scaling_list_present_mask |= (uint16_t)(1u << i);
+            if (useDefault) {
+                memcpy(dst, def, size);
+                out->use_default_scaling_matrix_mask |= (uint16_t)(1u << i);
+            }
+        } else if (i == 0 || i == 3 || i == 6 || i == 7) {
+            /* Table 7-2 fallback rule A (default) or B (inherit SPS list). */
+            const uint8_t *src = def;
+            if (spsFallback)
+                src = is8x8 ? spsFallback->ScalingList8x8[i - 6] : spsFallback->ScalingList4x4[i];
+            memcpy(dst, src, size);
+        } else {
+            memcpy(dst, out->ScalingList4x4[i - 1], size);
+        }
+    }
+    if (count == 6) {
+        memcpy(out->ScalingList8x8[0], spsFallback ? spsFallback->ScalingList8x8[0] : h264Default8x8Intra, 64);
+        memcpy(out->ScalingList8x8[1], spsFallback ? spsFallback->ScalingList8x8[1] : h264Default8x8Inter, 64);
+    }
+    return !reader->invalid;
+}
+
+static bool skip_h264_hrd(struct rbsp *reader) {
+    const uint32_t cpbCntMinus1 = read_ue(reader, STD_VIDEO_H264_CPB_CNT_LIST_SIZE - 1u);
+    read_bits(reader, 4); /* bit_rate_scale */
+    read_bits(reader, 4); /* cpb_size_scale */
+    for (uint32_t i = 0; i <= cpbCntMinus1 && !reader->invalid; ++i) {
+        read_ue(reader, UINT32_MAX - 1u); /* bit_rate_value_minus1[i] */
+        read_ue(reader, UINT32_MAX - 1u); /* cpb_size_value_minus1[i] */
+        read_bits(reader, 1);             /* cbr_flag[i] */
+    }
+    read_bits(reader, 5); /* initial_cpb_removal_delay_length_minus1 */
+    read_bits(reader, 5); /* cpb_removal_delay_length_minus1 */
+    read_bits(reader, 5); /* dpb_output_delay_length_minus1 */
+    read_bits(reader, 5); /* time_offset_length */
+    return !reader->invalid;
+}
+
+static VkResult read_vui(struct rbsp *reader, StdVideoH264SequenceParameterSet *sps,
+                         StdVideoH264SequenceParameterSetVui *vui) {
     if ((vui->flags.aspect_ratio_info_present_flag = read_bits(reader, 1))) {
         const uint32_t aspect = read_bits(reader, 8);
         if (aspect > STD_VIDEO_H264_ASPECT_RATIO_IDC_2_1 && aspect != STD_VIDEO_H264_ASPECT_RATIO_IDC_EXTENDED_SAR)
@@ -37,44 +124,81 @@ static VkResult read_vui(struct rbsp *reader, struct garnet_vt_h264_parameters *
         vui->flags.fixed_frame_rate_flag = read_bits(reader, 1);
         if (!vui->num_units_in_tick || !vui->time_scale) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
-    if (read_bits(reader, 1) || read_bits(reader, 1)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-    read_bits(reader, 1);
+    const bool nalHrd = read_bits(reader, 1) != 0;
+    if (nalHrd && !skip_h264_hrd(reader)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const bool vclHrd = read_bits(reader, 1) != 0;
+    if (vclHrd && !skip_h264_hrd(reader)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (nalHrd || vclHrd) (void)read_bits(reader, 1); /* low_delay_hrd_flag */
+    (void)read_bits(reader, 1); /* pic_struct_present_flag */
     if ((vui->flags.bitstream_restriction_flag = read_bits(reader, 1))) {
         read_bits(reader, 1);
         for (unsigned limit = 0; limit < 4; ++limit) read_ue(reader, 16);
         vui->max_num_reorder_frames = read_ue(reader, 16);
         vui->max_dec_frame_buffering = read_ue(reader, 16);
         if (vui->max_num_reorder_frames > vui->max_dec_frame_buffering ||
-            vui->max_dec_frame_buffering < parameters->sps.max_num_ref_frames)
+            vui->max_dec_frame_buffering < sps->max_num_ref_frames)
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
-    parameters->sps.pSequenceParameterSetVui = vui;
+    if (reader->invalid) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    sps->pSequenceParameterSetVui = vui;
     return VK_SUCCESS;
+}
+
+const StdVideoH264SequenceParameterSet *garnet_vt_h264_find_sps(
+    const struct garnet_vt_h264_parameters *parameters, uint8_t spsId) {
+    const uint32_t count = parameters->spsCount ? parameters->spsCount : 1u;
+    for (uint32_t i = 0; i < count && i < GARNET_VT_H264_MAX_SPS; ++i)
+        if (parameters->spsList[i].seq_parameter_set_id == spsId)
+            return &parameters->spsList[i];
+    return NULL;
+}
+
+const StdVideoH264PictureParameterSet *garnet_vt_h264_find_pps(
+    const struct garnet_vt_h264_parameters *parameters, uint8_t ppsId) {
+    const uint32_t count = parameters->ppsCount ? parameters->ppsCount : 1u;
+    for (uint32_t i = 0; i < count && i < GARNET_VT_H264_MAX_PPS; ++i)
+        if (parameters->ppsList[i].pic_parameter_set_id == ppsId)
+            return &parameters->ppsList[i];
+    return NULL;
 }
 
 VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
                                        const struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session) {
+    const uint32_t spsCount = parameters->spsCount ? parameters->spsCount : 1u;
+    if (spsCount > GARNET_VT_H264_MAX_SPS) {
+        *session = (struct garnet_vt_session){0};
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    }
+    StdVideoH264ProfileIdc profileIdc = parameters->spsList[0].profile_idc;
+    uint32_t maxWidth = 0, maxHeight = 0, references = 0;
+    for (uint32_t i = 0; i < spsCount; ++i) {
+        const StdVideoH264SequenceParameterSet *sps = &parameters->spsList[i];
+        if (sps->profile_idc > profileIdc) profileIdc = sps->profile_idc;
+        const uint32_t width = (sps->pic_width_in_mbs_minus1 + 1u) * 16u;
+        const uint32_t height = (sps->pic_height_in_map_units_minus1 + 1u) * 16u;
+        if (width > maxWidth) maxWidth = width;
+        if (height > maxHeight) maxHeight = height;
+        if (sps->max_num_ref_frames > references) references = sps->max_num_ref_frames;
+    }
     struct garnet_vt_profile profile;
     VkResult result = garnet_vt_init_profile(&profile, 'avc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
-                                             VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8, parameters->sps.profile_idc, false);
+                                             VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8, profileIdc, false);
     if (result != VK_SUCCESS) {
         *session = (struct garnet_vt_session){0};
         return result;
     }
-    const uint32_t references = parameters->sps.max_num_ref_frames;
     const VkVideoSessionCreateInfoKHR info = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, .queueFamilyIndex = device->videoFamily,
         .pVideoProfile = &profile.info, .pictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-        .maxCodedExtent = { (parameters->sps.pic_width_in_mbs_minus1 + 1) * 16,
-                            (parameters->sps.pic_height_in_map_units_minus1 + 1) * 16 },
+        .maxCodedExtent = { maxWidth, maxHeight },
         .referencePictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
         .maxDpbSlots = references + 1, .maxActiveReferencePictures = references ? references : 1,
     };
     return garnet_vt_create_session(device, &info, &parameters->info, session);
 }
 
-static VkResult read_sps(struct rbsp *reader, struct garnet_vt_h264_parameters *parameters) {
-    StdVideoH264SequenceParameterSet *sps = &parameters->sps;
+static VkResult read_sps(struct rbsp *reader, struct garnet_vt_h264_parameters *parameters, uint32_t slot) {
+    StdVideoH264SequenceParameterSet *sps = &parameters->spsList[slot];
     sps->profile_idc = read_bits(reader, 8);
     if (sps->profile_idc != STD_VIDEO_H264_PROFILE_IDC_BASELINE && sps->profile_idc != STD_VIDEO_H264_PROFILE_IDC_MAIN &&
         sps->profile_idc != STD_VIDEO_H264_PROFILE_IDC_HIGH) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
@@ -93,10 +217,21 @@ static VkResult read_sps(struct rbsp *reader, struct garnet_vt_h264_parameters *
     if (sps->level_idc == STD_VIDEO_H264_LEVEL_IDC_INVALID || (level == 11 && sps->flags.constraint_set3_flag))
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     sps->seq_parameter_set_id = read_ue(reader, 31);
+    for (uint32_t prev = 0; prev < slot; ++prev)
+        if (parameters->spsList[prev].seq_parameter_set_id == sps->seq_parameter_set_id)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     sps->chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
     if (sps->profile_idc == STD_VIDEO_H264_PROFILE_IDC_HIGH) {
         if (read_ue(reader, 3) != STD_VIDEO_H264_CHROMA_FORMAT_IDC_420 || read_ue(reader, 6) || read_ue(reader, 6) ||
-            read_bits(reader, 1) || read_bits(reader, 1)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+            read_bits(reader, 1)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        if ((sps->flags.seq_scaling_matrix_present_flag = read_bits(reader, 1))) {
+            if (parameters->scalingListCount >= GARNET_VT_H264_MAX_SCALING)
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            StdVideoH264ScalingLists *lists = &parameters->scalingLists[parameters->scalingListCount++];
+            if (!read_h264_scaling_lists(reader, 8, NULL, lists))
+                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            sps->pScalingLists = lists;
+        }
     }
     sps->log2_max_frame_num_minus4 = read_ue(reader, 12);
     sps->pic_order_cnt_type = read_ue(reader, 2);
@@ -107,9 +242,15 @@ static VkResult read_sps(struct rbsp *reader, struct garnet_vt_h264_parameters *
         sps->offset_for_non_ref_pic = read_se(reader, INT32_MIN, INT32_MAX);
         sps->offset_for_top_to_bottom_field = read_se(reader, INT32_MIN, INT32_MAX);
         sps->num_ref_frames_in_pic_order_cnt_cycle = read_ue(reader, UINT8_MAX);
+        if (sps->num_ref_frames_in_pic_order_cnt_cycle > GARNET_VT_H264_MAX_REF_OFFSETS - parameters->refOffsetCount)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        int32_t *dst = &parameters->refOffsets[parameters->refOffsetCount];
         for (unsigned index = 0; index < sps->num_ref_frames_in_pic_order_cnt_cycle; ++index)
-            parameters->refOffsets[index] = read_se(reader, INT32_MIN, INT32_MAX);
-        if (sps->num_ref_frames_in_pic_order_cnt_cycle) sps->pOffsetForRefFrame = parameters->refOffsets;
+            dst[index] = read_se(reader, INT32_MIN, INT32_MAX);
+        if (sps->num_ref_frames_in_pic_order_cnt_cycle) {
+            sps->pOffsetForRefFrame = dst;
+            parameters->refOffsetCount += sps->num_ref_frames_in_pic_order_cnt_cycle;
+        }
     }
     sps->max_num_ref_frames = read_ue(reader, 16);
     sps->flags.gaps_in_frame_num_value_allowed_flag = read_bits(reader, 1);
@@ -127,17 +268,21 @@ static VkResult read_sps(struct rbsp *reader, struct garnet_vt_h264_parameters *
         sps->frame_crop_bottom_offset = read_ue(reader, halfHeight - 1 - sps->frame_crop_top_offset);
     }
     if ((sps->flags.vui_parameters_present_flag = read_bits(reader, 1))) {
-        const VkResult result = read_vui(reader, parameters);
+        const VkResult result = read_vui(reader, sps, &parameters->vuiList[slot]);
         if (result != VK_SUCCESS) return result;
     }
     return rbsp_finished(*reader) ? VK_SUCCESS : VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 }
 
-static VkResult read_pps(struct rbsp *reader, struct garnet_vt_h264_parameters *parameters) {
-    StdVideoH264PictureParameterSet *pps = &parameters->pps;
+static VkResult read_pps(struct rbsp *reader, struct garnet_vt_h264_parameters *parameters, uint32_t slot) {
+    StdVideoH264PictureParameterSet *pps = &parameters->ppsList[slot];
     pps->pic_parameter_set_id = read_ue(reader, UINT8_MAX);
+    for (uint32_t prev = 0; prev < slot; ++prev)
+        if (parameters->ppsList[prev].pic_parameter_set_id == pps->pic_parameter_set_id)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     pps->seq_parameter_set_id = read_ue(reader, 31);
-    if (pps->seq_parameter_set_id != parameters->sps.seq_parameter_set_id) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const StdVideoH264SequenceParameterSet *sps = garnet_vt_h264_find_sps(parameters, pps->seq_parameter_set_id);
+    if (!sps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     pps->flags.entropy_coding_mode_flag = read_bits(reader, 1);
     pps->flags.bottom_field_pic_order_in_frame_present_flag = read_bits(reader, 1);
     if (read_ue(reader, 7)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
@@ -155,35 +300,68 @@ static VkResult read_pps(struct rbsp *reader, struct garnet_vt_h264_parameters *
     pps->flags.redundant_pic_cnt_present_flag = read_bits(reader, 1);
     pps->second_chroma_qp_index_offset = pps->chroma_qp_index_offset;
     if (!rbsp_finished(*reader) && !reader->invalid) {
-        if (parameters->sps.profile_idc != STD_VIDEO_H264_PROFILE_IDC_HIGH)
+        if (sps->profile_idc != STD_VIDEO_H264_PROFILE_IDC_HIGH)
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         pps->flags.transform_8x8_mode_flag = read_bits(reader, 1);
-        if (read_bits(reader, 1)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        if ((pps->flags.pic_scaling_matrix_present_flag = read_bits(reader, 1))) {
+            if (parameters->scalingListCount >= GARNET_VT_H264_MAX_SCALING)
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            StdVideoH264ScalingLists *lists = &parameters->scalingLists[parameters->scalingListCount++];
+            const unsigned listCount = pps->flags.transform_8x8_mode_flag ? 8u : 6u;
+            const StdVideoH264ScalingLists *spsFallback =
+                sps->flags.seq_scaling_matrix_present_flag ? sps->pScalingLists : NULL;
+            if (!read_h264_scaling_lists(reader, listCount, spsFallback, lists))
+                return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            pps->pScalingLists = lists;
+        }
         pps->second_chroma_qp_index_offset = read_se(reader, -12, 12);
     }
     return rbsp_finished(*reader) ? VK_SUCCESS : VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 }
 
-VkResult garnet_vt_h264_parameters_init(struct garnet_vt_h264_parameters *parameters,
-                                      const uint8_t *sps, size_t spsBytes, const uint8_t *pps, size_t ppsBytes) {
+VkResult garnet_vt_h264_parameters_init_many(struct garnet_vt_h264_parameters *parameters,
+                                             const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                             const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount) {
     *parameters = (struct garnet_vt_h264_parameters){0};
-    if (!sps || !pps || spsBytes < 2 || ppsBytes < 2 || (sps[0] & 0x9fu) != 7u || (pps[0] & 0x9fu) != 8u ||
-        !(sps[0] & 0x60u) || !(pps[0] & 0x60u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    struct rbsp spsReader = { .next = sps + 1, .remaining = spsBytes - 1 };
-    struct rbsp ppsReader = { .next = pps + 1, .remaining = ppsBytes - 1 };
-    VkResult result = read_sps(&spsReader, parameters);
-    if (result != VK_SUCCESS) return result;
-    result = read_pps(&ppsReader, parameters);
-    if (result != VK_SUCCESS) return result;
+    if (!spsNals || !spsSizes || !ppsNals || !ppsSizes || !spsCount || !ppsCount ||
+        spsCount > GARNET_VT_H264_MAX_SPS || ppsCount > GARNET_VT_H264_MAX_PPS)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    for (size_t i = 0; i < spsCount; ++i) {
+        const uint8_t *sps = spsNals[i];
+        const size_t spsBytes = spsSizes[i];
+        if (!sps || spsBytes < 2 || (sps[0] & 0x9fu) != 7u || !(sps[0] & 0x60u))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct rbsp spsReader = { .next = sps + 1, .remaining = spsBytes - 1 };
+        const VkResult result = read_sps(&spsReader, parameters, (uint32_t)i);
+        if (result != VK_SUCCESS) return result;
+        parameters->spsCount = (uint32_t)(i + 1u);
+    }
+    for (size_t i = 0; i < ppsCount; ++i) {
+        const uint8_t *pps = ppsNals[i];
+        const size_t ppsBytes = ppsSizes[i];
+        if (!pps || ppsBytes < 2 || (pps[0] & 0x9fu) != 8u || !(pps[0] & 0x60u))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct rbsp ppsReader = { .next = pps + 1, .remaining = ppsBytes - 1 };
+        const VkResult result = read_pps(&ppsReader, parameters, (uint32_t)i);
+        if (result != VK_SUCCESS) return result;
+        parameters->ppsCount = (uint32_t)(i + 1u);
+    }
     parameters->add = (VkVideoDecodeH264SessionParametersAddInfoKHR){
         .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR,
-        .stdSPSCount = 1, .pStdSPSs = &parameters->sps, .stdPPSCount = 1, .pStdPPSs = &parameters->pps,
+        .stdSPSCount = parameters->spsCount, .pStdSPSs = parameters->spsList,
+        .stdPPSCount = parameters->ppsCount, .pStdPPSs = parameters->ppsList,
     };
     parameters->info = (VkVideoDecodeH264SessionParametersCreateInfoKHR){
         .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
-        .maxStdSPSCount = 1, .maxStdPPSCount = 1, .pParametersAddInfo = &parameters->add,
+        .maxStdSPSCount = parameters->spsCount, .maxStdPPSCount = parameters->ppsCount,
+        .pParametersAddInfo = &parameters->add,
     };
     return VK_SUCCESS;
+}
+
+VkResult garnet_vt_h264_parameters_init(struct garnet_vt_h264_parameters *parameters,
+                                      const uint8_t *sps, size_t spsBytes, const uint8_t *pps, size_t ppsBytes) {
+    return garnet_vt_h264_parameters_init_many(parameters, &sps, &spsBytes, 1, &pps, &ppsBytes, 1);
 }
 
 static void read_ref_list(struct rbsp *reader, uint32_t count) {
@@ -211,10 +389,10 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
                                     size_t bytes, const uint32_t *offsets, uint32_t slices,
                                     const struct garnet_vt_h264_order *previous, struct garnet_vt_h264_picture *picture) {
     *picture = (struct garnet_vt_h264_picture){0};
-    if (!bitstream || !offsets || !slices || offsets[0]) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const StdVideoH264SequenceParameterSet *sps = &parameters->sps;
-    const StdVideoH264PictureParameterSet *pps = &parameters->pps;
-    const uint64_t macroblocks = (uint64_t)(sps->pic_width_in_mbs_minus1 + 1) * (sps->pic_height_in_map_units_minus1 + 1);
+    if (!parameters || !bitstream || !offsets || !slices || offsets[0]) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const StdVideoH264SequenceParameterSet *sps = NULL;
+    const StdVideoH264PictureParameterSet *pps = NULL;
+    uint64_t macroblocks = 0;
     uint32_t previousMb = 0;
     for (uint32_t index = 0; index < slices; ++index) {
         const size_t start = offsets[index];
@@ -230,10 +408,19 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
         const uint32_t firstMb = read_ue(&reader, UINT32_MAX);
         const uint32_t type = read_ue(&reader, 9) % 5;
         const uint32_t ppsId = read_ue(&reader, UINT8_MAX);
+        if (reader.invalid) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        if (!index) {
+            pps = garnet_vt_h264_find_pps(parameters, (uint8_t)ppsId);
+            sps = pps ? garnet_vt_h264_find_sps(parameters, pps->seq_parameter_set_id) : NULL;
+            if (!pps || !sps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            macroblocks = (uint64_t)(sps->pic_width_in_mbs_minus1 + 1) * (sps->pic_height_in_map_units_minus1 + 1);
+        } else if (ppsId != pps->pic_parameter_set_id) {
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        }
         const uint32_t frameNum = read_bits(&reader, sps->log2_max_frame_num_minus4 + 4);
         const uint32_t idrId = idr ? read_ue(&reader, UINT16_MAX) : 0;
         if ((index ? firstMb <= previousMb : firstMb != 0) || firstMb >= macroblocks || type > 2 ||
-            ppsId != pps->pic_parameter_set_id || (idr && (type != 2 || frameNum))) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            (idr && (type != 2 || frameNum))) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         previousMb = firstMb;
 
         struct garnet_vt_h264_order order = idr ? (struct garnet_vt_h264_order){0} : *previous;
@@ -265,6 +452,7 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
             if (pps->flags.bottom_field_pic_order_in_frame_present_flag) bottom += read_se(&reader, INT32_MIN, INT32_MAX);
         } else if (sps->pic_order_cnt_type == STD_VIDEO_H264_POC_TYPE_1) {
             const uint32_t cycle = sps->num_ref_frames_in_pic_order_cnt_cycle;
+            if (cycle && !sps->pOffsetForRefFrame) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             uint32_t absoluteFrame = cycle ? order.frameNumOffset + frameNum : 0;
             if (absoluteFrame && !reference) --absoluteFrame;
             if (absoluteFrame) {
@@ -272,7 +460,7 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
                 const uint32_t within = (absoluteFrame - 1) % cycle;
                 for (uint32_t position = 0; position < cycle; ++position) {
                     const int64_t occurrences = repeat + (position <= within);
-                    top += occurrences * parameters->refOffsets[position];
+                    top += occurrences * sps->pOffsetForRefFrame[position];
                 }
             }
             if (!reference) top += sps->offset_for_non_ref_pic;
@@ -354,7 +542,6 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     if (session->operation != VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     const VkDeviceSize alignment = session->bitstreamSizeAlignment;
-    const uint32_t maxRefs = parameters->sps.max_num_ref_frames;
     if (!alignment || !bitstream->buffer || !bytes || bytes > bitstream->bytes || !bitstream->mapping ||
         !destination || !destination->imageViewBinding || !slots || state == pending)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -364,6 +551,9 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     struct garnet_vt_h264_picture frame;
     const VkResult parsed = garnet_vt_h264_picture_init(parameters, bitstream->mapping, bytes, offsets, slices, &state->order, &frame);
     if (parsed != VK_SUCCESS) return parsed;
+    const StdVideoH264SequenceParameterSet *activeSps = garnet_vt_h264_find_sps(parameters, frame.std.seq_parameter_set_id);
+    if (!activeSps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const uint32_t maxRefs = activeSps->max_num_ref_frames;
     const bool reset = frame.std.flags.IdrPicFlag;
     const uint32_t active = reset ? 0 : state->active;
     if (active >> (maxRefs + 1) || (uint32_t)__builtin_popcount(active) > maxRefs || (!frame.std.flags.is_intra && !active))
@@ -374,7 +564,7 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     next.order = frame.order;
     next.active = active;
     if (maxRefs && frame.std.flags.is_reference) {
-        const uint32_t maxFrameNum = 1u << (parameters->sps.log2_max_frame_num_minus4 + 4);
+        const uint32_t maxFrameNum = 1u << (activeSps->log2_max_frame_num_minus4 + 4);
         const uint32_t frameNum = frame.std.frame_num;
         if (!reset && frameNum != (state->lastReference + 1u) % maxFrameNum)
             return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;

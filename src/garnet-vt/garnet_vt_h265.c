@@ -49,20 +49,166 @@ static void hevc_ordering(struct rbsp *reader, StdVideoH265DecPicBufMgr *manager
     }
 }
 
-static bool hevc_vps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters) {
-    StdVideoH265VideoParameterSet *vps = &parameters->vps;
+/* ITU-T H.265 Table 7-6 default 8x8/16x16/32x32 scaling lists in up-right diagonal scan order. */
+static const uint8_t hevcDefaultIntra8x8[64] = {
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18,
+    17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+    24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+    29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+};
+static const uint8_t hevcDefaultInter8x8[64] = {
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18,
+    18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+    28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+};
+
+static uint8_t *hevc_scaling_row(StdVideoH265ScalingLists *sl, unsigned sizeId, unsigned idx) {
+    switch (sizeId) {
+    case 0: return sl->ScalingList4x4[idx];
+    case 1: return sl->ScalingList8x8[idx];
+    case 2: return sl->ScalingList16x16[idx];
+    default: return sl->ScalingList32x32[idx];
+    }
+}
+
+static bool hevc_scaling_list_data(struct rbsp *reader, StdVideoH265ScalingLists *sl) {
+    *sl = (StdVideoH265ScalingLists){0};
+    for (unsigned sizeId = 0; sizeId < 4; ++sizeId) {
+        const unsigned step = sizeId == 3 ? 3u : 1u;
+        const unsigned coefNum = sizeId == 0 ? 16u : 64u;
+        for (unsigned matrixId = 0; matrixId < 6; matrixId += step) {
+            const unsigned idx = sizeId == 3 ? matrixId / 3u : matrixId;
+            uint8_t *dst = hevc_scaling_row(sl, sizeId, idx);
+            if (!read_bits(reader, 1)) {
+                const uint32_t delta = read_ue(reader, idx);
+                if (reader->invalid) return false;
+                if (!delta) {
+                    if (sizeId == 0) memset(dst, 16, 16);
+                    else memcpy(dst, matrixId < 3 ? hevcDefaultIntra8x8 : hevcDefaultInter8x8, 64);
+                    if (sizeId == 2) sl->ScalingListDCCoef16x16[idx] = 16;
+                    else if (sizeId == 3) sl->ScalingListDCCoef32x32[idx] = 16;
+                } else {
+                    const unsigned refIdx = idx - delta;
+                    memcpy(dst, hevc_scaling_row(sl, sizeId, refIdx), coefNum);
+                    if (sizeId == 2) sl->ScalingListDCCoef16x16[idx] = sl->ScalingListDCCoef16x16[refIdx];
+                    else if (sizeId == 3) sl->ScalingListDCCoef32x32[idx] = sl->ScalingListDCCoef32x32[refIdx];
+                }
+            } else {
+                int32_t nextCoef = 8;
+                if (sizeId >= 2) {
+                    const int32_t dcMinus8 = read_se(reader, -7, 247);
+                    if (reader->invalid) return false;
+                    nextCoef = dcMinus8 + 8;
+                    if (sizeId == 2) sl->ScalingListDCCoef16x16[idx] = (uint8_t)nextCoef;
+                    else sl->ScalingListDCCoef32x32[idx] = (uint8_t)nextCoef;
+                }
+                for (unsigned i = 0; i < coefNum; ++i) {
+                    const int32_t deltaCoef = read_se(reader, -128, 127);
+                    nextCoef = (nextCoef + deltaCoef + 256) % 256;
+                    if (reader->invalid || !nextCoef) return false;
+                    dst[i] = (uint8_t)nextCoef;
+                }
+            }
+        }
+    }
+    return !reader->invalid;
+}
+
+static bool skip_hevc_sub_layer_hrd(struct rbsp *reader, unsigned cpbCntMinus1, bool subPicHrd) {
+    for (unsigned i = 0; i <= cpbCntMinus1 && !reader->invalid; ++i) {
+        read_ue(reader, UINT32_MAX - 1u); /* bit_rate_value_minus1[i] */
+        read_ue(reader, UINT32_MAX - 1u); /* cpb_size_value_minus1[i] */
+        if (subPicHrd) {
+            read_ue(reader, UINT32_MAX - 1u); /* cpb_size_du_value_minus1[i] */
+            read_ue(reader, UINT32_MAX - 1u); /* bit_rate_du_value_minus1[i] */
+        }
+        read_bits(reader, 1); /* cbr_flag[i] */
+    }
+    return !reader->invalid;
+}
+
+static bool skip_hevc_hrd(struct rbsp *reader, bool commonInfPresent, unsigned maxSubLayersMinus1) {
+    bool nalHrd = false, vclHrd = false, subPicHrd = false;
+    if (commonInfPresent) {
+        nalHrd = read_bits(reader, 1) != 0;
+        vclHrd = read_bits(reader, 1) != 0;
+        if (nalHrd || vclHrd) {
+            subPicHrd = read_bits(reader, 1) != 0;
+            if (subPicHrd) {
+                read_bits(reader, 8); /* tick_divisor_minus2 */
+                read_bits(reader, 5); /* du_cpb_removal_delay_increment_length_minus1 */
+                read_bits(reader, 1); /* sub_pic_cpb_params_in_pic_timing_sei_flag */
+                read_bits(reader, 5); /* dpb_output_delay_du_length_minus1 */
+            }
+            read_bits(reader, 4); /* bit_rate_scale */
+            read_bits(reader, 4); /* cpb_size_scale */
+            if (subPicHrd) read_bits(reader, 4); /* cpb_size_du_scale */
+            read_bits(reader, 5); /* initial_cpb_removal_delay_length_minus1 */
+            read_bits(reader, 5); /* au_cpb_removal_delay_length_minus1 */
+            read_bits(reader, 5); /* dpb_output_delay_length_minus1 */
+        }
+    }
+    for (unsigned i = 0; i <= maxSubLayersMinus1 && !reader->invalid; ++i) {
+        const bool fixedGeneral = read_bits(reader, 1) != 0;
+        const bool fixedCvs = fixedGeneral ? true : (read_bits(reader, 1) != 0);
+        bool lowDelay = false;
+        unsigned cpbCntMinus1 = 0;
+        if (fixedCvs) {
+            read_ue(reader, 2047); /* elemental_duration_in_tc_minus1[i] */
+        } else {
+            lowDelay = read_bits(reader, 1) != 0;
+        }
+        if (!lowDelay) cpbCntMinus1 = read_ue(reader, STD_VIDEO_H265_CPB_CNT_LIST_SIZE - 1u);
+        if (nalHrd && !skip_hevc_sub_layer_hrd(reader, cpbCntMinus1, subPicHrd)) return false;
+        if (vclHrd && !skip_hevc_sub_layer_hrd(reader, cpbCntMinus1, subPicHrd)) return false;
+    }
+    return !reader->invalid;
+}
+
+const StdVideoH265VideoParameterSet *garnet_vt_h265_find_vps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t vpsId) {
+    const uint32_t count = parameters->vpsCount ? parameters->vpsCount : 1u;
+    for (uint32_t i = 0; i < count && i < GARNET_VT_H265_MAX_VPS; ++i)
+        if (parameters->vpsList[i].vps_video_parameter_set_id == vpsId)
+            return &parameters->vpsList[i];
+    return NULL;
+}
+
+const StdVideoH265SequenceParameterSet *garnet_vt_h265_find_sps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t spsId) {
+    const uint32_t count = parameters->spsCount ? parameters->spsCount : 1u;
+    for (uint32_t i = 0; i < count && i < GARNET_VT_H265_MAX_SPS; ++i)
+        if (parameters->spsList[i].sps_seq_parameter_set_id == spsId)
+            return &parameters->spsList[i];
+    return NULL;
+}
+
+const StdVideoH265PictureParameterSet *garnet_vt_h265_find_pps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t ppsId) {
+    const uint32_t count = parameters->ppsCount ? parameters->ppsCount : 1u;
+    for (uint32_t i = 0; i < count && i < GARNET_VT_H265_MAX_PPS; ++i)
+        if (parameters->ppsList[i].pps_pic_parameter_set_id == ppsId)
+            return &parameters->ppsList[i];
+    return NULL;
+}
+
+static bool hevc_vps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters, uint32_t slot) {
+    StdVideoH265VideoParameterSet *vps = &parameters->vpsList[slot];
     vps->vps_video_parameter_set_id = read_bits(reader, 4);
+    for (uint32_t prev = 0; prev < slot; ++prev)
+        if (parameters->vpsList[prev].vps_video_parameter_set_id == vps->vps_video_parameter_set_id) return false;
     read_bits(reader, 2);
     if (read_bits(reader, 6)) return false;
     const unsigned layers = read_bits(reader, 3);
     vps->vps_max_sub_layers_minus1 = layers;
     vps->flags.vps_temporal_id_nesting_flag = read_bits(reader, 1);
     if (layers >= STD_VIDEO_H265_SUBLAYERS_LIST_SIZE || read_bits(reader, 16) != UINT16_MAX ||
-        !hevc_profile(reader, &parameters->vpsProfile, layers)) return false;
-    vps->pProfileTierLevel = &parameters->vpsProfile;
-    vps->pDecPicBufMgr = &parameters->vpsBuffering;
+        !hevc_profile(reader, &parameters->vpsProfiles[slot], layers)) return false;
+    vps->pProfileTierLevel = &parameters->vpsProfiles[slot];
+    vps->pDecPicBufMgr = &parameters->vpsBufferings[slot];
     vps->flags.vps_sub_layer_ordering_info_present_flag = read_bits(reader, 1);
-    hevc_ordering(reader, &parameters->vpsBuffering, layers, vps->flags.vps_sub_layer_ordering_info_present_flag);
+    hevc_ordering(reader, &parameters->vpsBufferings[slot], layers, vps->flags.vps_sub_layer_ordering_info_present_flag);
     if (read_bits(reader, 6) || read_ue(reader, 0)) return false;
     if ((vps->flags.vps_timing_info_present_flag = read_bits(reader, 1))) {
         vps->vps_num_units_in_tick = read_bits(reader, 32);
@@ -70,12 +216,17 @@ static bool hevc_vps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
         if (!vps->vps_num_units_in_tick || !vps->vps_time_scale) return false;
         if ((vps->flags.vps_poc_proportional_to_timing_flag = read_bits(reader, 1)))
             vps->vps_num_ticks_poc_diff_one_minus1 = read_ue(reader, UINT32_MAX - 1);
-        read_ue(reader, 0);
+        const uint32_t numHrd = read_ue(reader, 1);
+        for (uint32_t i = 0; i < numHrd; ++i) {
+            if (read_ue(reader, 0)) return false;
+            const bool cprms = i ? (read_bits(reader, 1) != 0) : true;
+            if (!skip_hevc_hrd(reader, cprms, layers)) return false;
+        }
     }
     return !read_bits(reader, 1) && rbsp_finished(*reader);
 }
 
-static bool hevc_vui(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters) {
+static bool hevc_vui(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters, unsigned maxSubLayersMinus1) {
     if (read_bits(reader, 1) && read_bits(reader, 8) == 255) read_bits(reader, 32);
     if (read_bits(reader, 1)) read_bits(reader, 1);
     if (read_bits(reader, 1)) {
@@ -94,7 +245,7 @@ static bool hevc_vui(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     if (read_bits(reader, 1)) {
         if (!read_bits(reader, 32) || !read_bits(reader, 32)) return false;
         if (read_bits(reader, 1)) read_ue(reader, UINT32_MAX - 1);
-        if (read_bits(reader, 1)) return false;
+        if (read_bits(reader, 1) && !skip_hevc_hrd(reader, true, maxSubLayersMinus1)) return false;
     }
     if (read_bits(reader, 1)) {
         read_bits(reader, 3);
@@ -177,16 +328,19 @@ static bool hevc_st_rps(struct rbsp *reader, StdVideoH265ShortTermRefPicSet *set
     return !reader->invalid;
 }
 
-static bool hevc_sps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters) {
-    StdVideoH265SequenceParameterSet *sps = &parameters->sps;
+static bool hevc_sps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters, uint32_t slot) {
+    StdVideoH265SequenceParameterSet *sps = &parameters->spsList[slot];
     sps->sps_video_parameter_set_id = read_bits(reader, 4);
+    const StdVideoH265VideoParameterSet *vps = garnet_vt_h265_find_vps(parameters, sps->sps_video_parameter_set_id);
     const unsigned layers = read_bits(reader, 3);
     sps->sps_max_sub_layers_minus1 = layers;
     sps->flags.sps_temporal_id_nesting_flag = read_bits(reader, 1);
-    if (sps->sps_video_parameter_set_id != parameters->vps.vps_video_parameter_set_id ||
-        layers > parameters->vps.vps_max_sub_layers_minus1 || !hevc_profile(reader, &parameters->spsProfile, layers)) return false;
-    sps->pProfileTierLevel = &parameters->spsProfile;
+    if (!vps || layers > vps->vps_max_sub_layers_minus1 ||
+        !hevc_profile(reader, &parameters->spsProfiles[slot], layers)) return false;
+    sps->pProfileTierLevel = &parameters->spsProfiles[slot];
     sps->sps_seq_parameter_set_id = read_ue(reader, 15);
+    for (uint32_t prev = 0; prev < slot; ++prev)
+        if (parameters->spsList[prev].sps_seq_parameter_set_id == sps->sps_seq_parameter_set_id) return false;
     sps->chroma_format_idc = read_ue(reader, 3);
     if (sps->chroma_format_idc != STD_VIDEO_H265_CHROMA_FORMAT_IDC_420) return false;
     sps->pic_width_in_luma_samples = read_ue(reader, 8192);
@@ -203,40 +357,75 @@ static bool hevc_sps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     sps->bit_depth_chroma_minus8 = read_ue(reader, 2);
     if (sps->bit_depth_luma_minus8 != sps->bit_depth_chroma_minus8 ||
         (sps->bit_depth_luma_minus8 != 0 && (sps->bit_depth_luma_minus8 != 2 ||
-         parameters->spsProfile.general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN_10))) return false;
+         parameters->spsProfiles[slot].general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN_10))) return false;
+    if (slot && (sps->bit_depth_luma_minus8 != parameters->spsList[0].bit_depth_luma_minus8 ||
+                 parameters->spsProfiles[slot].general_profile_idc != parameters->spsProfiles[0].general_profile_idc))
+        return false;
+    if (slot && (sps->bit_depth_luma_minus8 != parameters->spsList[0].bit_depth_luma_minus8 ||
+                 parameters->spsProfiles[slot].general_profile_idc != parameters->spsProfiles[0].general_profile_idc))
+        return false;
     sps->log2_max_pic_order_cnt_lsb_minus4 = read_ue(reader, 12);
     sps->flags.sps_sub_layer_ordering_info_present_flag = read_bits(reader, 1);
-    sps->pDecPicBufMgr = &parameters->spsBuffering;
-    hevc_ordering(reader, &parameters->spsBuffering, layers, sps->flags.sps_sub_layer_ordering_info_present_flag);
+    sps->pDecPicBufMgr = &parameters->spsBufferings[slot];
+    hevc_ordering(reader, &parameters->spsBufferings[slot], layers, sps->flags.sps_sub_layer_ordering_info_present_flag);
     sps->log2_min_luma_coding_block_size_minus3 = read_ue(reader, 3);
     sps->log2_diff_max_min_luma_coding_block_size = read_ue(reader, 3 - sps->log2_min_luma_coding_block_size_minus3);
     sps->log2_min_luma_transform_block_size_minus2 = read_ue(reader, 3);
     sps->log2_diff_max_min_luma_transform_block_size = read_ue(reader, 3 - sps->log2_min_luma_transform_block_size_minus2);
     sps->max_transform_hierarchy_depth_inter = read_ue(reader, 4);
     sps->max_transform_hierarchy_depth_intra = read_ue(reader, 4);
-    if ((sps->flags.scaling_list_enabled_flag = read_bits(reader, 1)) && read_bits(reader, 1)) return false;
+    sps->flags.scaling_list_enabled_flag = read_bits(reader, 1);
+    if (sps->flags.scaling_list_enabled_flag) {
+        sps->flags.sps_scaling_list_data_present_flag = read_bits(reader, 1);
+        if (sps->flags.sps_scaling_list_data_present_flag) {
+            if (parameters->scalingListCount >= GARNET_VT_H265_MAX_SCALING) return false;
+            StdVideoH265ScalingLists *sl = &parameters->scalingLists[parameters->scalingListCount++];
+            if (!hevc_scaling_list_data(reader, sl)) return false;
+            sps->pScalingLists = sl;
+        }
+    }
     sps->flags.amp_enabled_flag = read_bits(reader, 1);
     sps->flags.sample_adaptive_offset_enabled_flag = read_bits(reader, 1);
     if (read_bits(reader, 1)) return false;
     sps->num_short_term_ref_pic_sets = read_ue(reader, STD_VIDEO_H265_MAX_SHORT_TERM_REF_PIC_SETS);
+    if (sps->num_short_term_ref_pic_sets > GARNET_VT_H265_MAX_SHORT_TERM_POOL - parameters->shortTermCount)
+        return false;
+    StdVideoH265ShortTermRefPicSet *stBase = &parameters->shortTermPool[parameters->shortTermCount];
     for (unsigned index = 0; index < sps->num_short_term_ref_pic_sets; ++index) {
-        if (!hevc_st_rps(reader, &parameters->shortTerm[index], parameters->shortTerm, index, NULL)) return false;
+        if (!hevc_st_rps(reader, &stBase[index], stBase, index, NULL)) return false;
     }
-    if (sps->num_short_term_ref_pic_sets) sps->pShortTermRefPicSet = parameters->shortTerm;
-    if (read_bits(reader, 1)) return false;
+    if (sps->num_short_term_ref_pic_sets) {
+        sps->pShortTermRefPicSet = stBase;
+        parameters->shortTermCount += sps->num_short_term_ref_pic_sets;
+    }
+    sps->flags.long_term_ref_pics_present_flag = read_bits(reader, 1);
+    if (sps->flags.long_term_ref_pics_present_flag) {
+        sps->num_long_term_ref_pics_sps = read_ue(reader, STD_VIDEO_H265_MAX_LONG_TERM_REF_PICS_SPS);
+        StdVideoH265LongTermRefPicsSps *ltr = &parameters->longTerm[slot];
+        *ltr = (StdVideoH265LongTermRefPicsSps){0};
+        const unsigned pocBits = sps->log2_max_pic_order_cnt_lsb_minus4 + 4u;
+        for (unsigned i = 0; i < sps->num_long_term_ref_pics_sps; ++i) {
+            ltr->lt_ref_pic_poc_lsb_sps[i] = read_bits(reader, pocBits);
+            if (read_bits(reader, 1)) ltr->used_by_curr_pic_lt_sps_flag |= 1u << i;
+        }
+        sps->pLongTermRefPicsSps = ltr;
+    }
     sps->flags.sps_temporal_mvp_enabled_flag = read_bits(reader, 1);
     sps->flags.strong_intra_smoothing_enabled_flag = read_bits(reader, 1);
-    if ((sps->flags.vui_parameters_present_flag = read_bits(reader, 1)) && !hevc_vui(reader, parameters)) return false;
+    if ((sps->flags.vui_parameters_present_flag = read_bits(reader, 1)) && !hevc_vui(reader, parameters, layers)) return false;
     sps->flags.vui_parameters_present_flag = 0;
     return !read_bits(reader, 1) && rbsp_finished(*reader);
 }
 
-static bool hevc_pps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters) {
-    StdVideoH265PictureParameterSet *pps = &parameters->pps;
+static bool hevc_pps(struct rbsp *reader, struct garnet_vt_h265_parameters *parameters, uint32_t slot) {
+    StdVideoH265PictureParameterSet *pps = &parameters->ppsList[slot];
     pps->pps_pic_parameter_set_id = read_ue(reader, 63);
+    for (uint32_t prev = 0; prev < slot; ++prev)
+        if (parameters->ppsList[prev].pps_pic_parameter_set_id == pps->pps_pic_parameter_set_id) return false;
     pps->pps_seq_parameter_set_id = read_ue(reader, 15);
-    if (pps->pps_seq_parameter_set_id != parameters->sps.sps_seq_parameter_set_id) return false;
-    pps->sps_video_parameter_set_id = parameters->sps.sps_video_parameter_set_id;
+    const StdVideoH265SequenceParameterSet *sps = garnet_vt_h265_find_sps(parameters, pps->pps_seq_parameter_set_id);
+    if (!sps) return false;
+    pps->sps_video_parameter_set_id = sps->sps_video_parameter_set_id;
     pps->flags.dependent_slice_segments_enabled_flag = read_bits(reader, 1);
     pps->flags.output_flag_present_flag = read_bits(reader, 1);
     pps->num_extra_slice_header_bits = read_bits(reader, 3);
@@ -244,11 +433,11 @@ static bool hevc_pps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     pps->flags.cabac_init_present_flag = read_bits(reader, 1);
     pps->num_ref_idx_l0_default_active_minus1 = read_ue(reader, 14);
     pps->num_ref_idx_l1_default_active_minus1 = read_ue(reader, 14);
-    pps->init_qp_minus26 = read_se(reader, -26 - 6 * parameters->sps.bit_depth_luma_minus8, 25);
+    pps->init_qp_minus26 = read_se(reader, -26 - 6 * sps->bit_depth_luma_minus8, 25);
     pps->flags.constrained_intra_pred_flag = read_bits(reader, 1);
     pps->flags.transform_skip_enabled_flag = read_bits(reader, 1);
     if ((pps->flags.cu_qp_delta_enabled_flag = read_bits(reader, 1)))
-        pps->diff_cu_qp_delta_depth = read_ue(reader, parameters->sps.log2_diff_max_min_luma_coding_block_size);
+        pps->diff_cu_qp_delta_depth = read_ue(reader, sps->log2_diff_max_min_luma_coding_block_size);
     pps->pps_cb_qp_offset = read_se(reader, -12, 12);
     pps->pps_cr_qp_offset = read_se(reader, -12, 12);
     pps->flags.pps_slice_chroma_qp_offsets_present_flag = read_bits(reader, 1);
@@ -258,7 +447,6 @@ static bool hevc_pps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     pps->flags.tiles_enabled_flag = read_bits(reader, 1);
     pps->flags.entropy_coding_sync_enabled_flag = read_bits(reader, 1);
     if (pps->flags.tiles_enabled_flag) {
-        const StdVideoH265SequenceParameterSet *sps = &parameters->sps;
         const uint32_t ctb = 8u << (sps->log2_min_luma_coding_block_size_minus3 + sps->log2_diff_max_min_luma_coding_block_size);
         uint32_t width = (sps->pic_width_in_luma_samples + ctb - 1) / ctb;
         uint32_t height = (sps->pic_height_in_luma_samples + ctb - 1) / ctb;
@@ -287,49 +475,96 @@ static bool hevc_pps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
             pps->pps_tc_offset_div2 = read_se(reader, -6, 6);
         }
     }
-    if (read_bits(reader, 1)) return false;
+    pps->flags.pps_scaling_list_data_present_flag = read_bits(reader, 1);
+    if (pps->flags.pps_scaling_list_data_present_flag) {
+        if (!sps->flags.scaling_list_enabled_flag || parameters->scalingListCount >= GARNET_VT_H265_MAX_SCALING)
+            return false;
+        StdVideoH265ScalingLists *sl = &parameters->scalingLists[parameters->scalingListCount++];
+        if (!hevc_scaling_list_data(reader, sl)) return false;
+        pps->pScalingLists = sl;
+    }
     pps->flags.lists_modification_present_flag = read_bits(reader, 1);
     pps->log2_parallel_merge_level_minus2 = read_ue(reader, 4);
     pps->flags.slice_segment_header_extension_present_flag = read_bits(reader, 1);
     return !read_bits(reader, 1) && rbsp_finished(*reader);
 }
 
-VkResult garnet_vt_h265_parameters_init(struct garnet_vt_h265_parameters *parameters, const uint8_t *const nals[3],
-                                       const size_t bytes[3]) {
+VkResult garnet_vt_h265_parameters_init_many(struct garnet_vt_h265_parameters *parameters,
+                                             const uint8_t *const *vpsNals, const size_t *vpsSizes, size_t vpsCount,
+                                             const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                             const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount) {
     *parameters = (struct garnet_vt_h265_parameters){0};
-    bool (*const parse[])(struct rbsp *, struct garnet_vt_h265_parameters *) = {hevc_vps, hevc_sps, hevc_pps};
-    for (size_t index = 0; index < 3; ++index) {
-        if (!nals[index] || bytes[index] < 3 || bytes[index] > UINT16_MAX ||
-            nals[index][0] != ((32 + index) << 1) || nals[index][1] != 1) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        struct rbsp reader = { .next = nals[index] + 2, .remaining = bytes[index] - 2 };
-        if (!parse[index](&reader, parameters)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (!vpsNals || !vpsSizes || !spsNals || !spsSizes || !ppsNals || !ppsSizes ||
+        !vpsCount || !spsCount || !ppsCount ||
+        vpsCount > GARNET_VT_H265_MAX_VPS || spsCount > GARNET_VT_H265_MAX_SPS || ppsCount > GARNET_VT_H265_MAX_PPS)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    for (size_t i = 0; i < vpsCount; ++i) {
+        if (!vpsNals[i] || vpsSizes[i] < 3 || vpsSizes[i] > UINT16_MAX ||
+            vpsNals[i][0] != (32u << 1) || vpsNals[i][1] != 1)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct rbsp reader = { .next = vpsNals[i] + 2, .remaining = vpsSizes[i] - 2 };
+        if (!hevc_vps(&reader, parameters, (uint32_t)i)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        parameters->vpsCount = (uint32_t)(i + 1u);
+    }
+    for (size_t i = 0; i < spsCount; ++i) {
+        if (!spsNals[i] || spsSizes[i] < 3 || spsSizes[i] > UINT16_MAX ||
+            spsNals[i][0] != (33u << 1) || spsNals[i][1] != 1)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct rbsp reader = { .next = spsNals[i] + 2, .remaining = spsSizes[i] - 2 };
+        if (!hevc_sps(&reader, parameters, (uint32_t)i)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        parameters->spsCount = (uint32_t)(i + 1u);
+    }
+    for (size_t i = 0; i < ppsCount; ++i) {
+        if (!ppsNals[i] || ppsSizes[i] < 3 || ppsSizes[i] > UINT16_MAX ||
+            ppsNals[i][0] != (34u << 1) || ppsNals[i][1] != 1)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        struct rbsp reader = { .next = ppsNals[i] + 2, .remaining = ppsSizes[i] - 2 };
+        if (!hevc_pps(&reader, parameters, (uint32_t)i)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        parameters->ppsCount = (uint32_t)(i + 1u);
     }
     parameters->add = (VkVideoDecodeH265SessionParametersAddInfoKHR){
         .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_SESSION_PARAMETERS_ADD_INFO_KHR,
-        .stdVPSCount = 1, .pStdVPSs = &parameters->vps, .stdSPSCount = 1, .pStdSPSs = &parameters->sps,
-        .stdPPSCount = 1, .pStdPPSs = &parameters->pps };
+        .stdVPSCount = parameters->vpsCount, .pStdVPSs = parameters->vpsList,
+        .stdSPSCount = parameters->spsCount, .pStdSPSs = parameters->spsList,
+        .stdPPSCount = parameters->ppsCount, .pStdPPSs = parameters->ppsList };
     parameters->info = (VkVideoDecodeH265SessionParametersCreateInfoKHR){
         .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR,
-        .maxStdVPSCount = 1, .maxStdSPSCount = 1, .maxStdPPSCount = 1, .pParametersAddInfo = &parameters->add };
+        .maxStdVPSCount = parameters->vpsCount, .maxStdSPSCount = parameters->spsCount,
+        .maxStdPPSCount = parameters->ppsCount, .pParametersAddInfo = &parameters->add };
     return VK_SUCCESS;
+}
+
+VkResult garnet_vt_h265_parameters_init(struct garnet_vt_h265_parameters *parameters, const uint8_t *const nals[3],
+                                       const size_t bytes[3]) {
+    return garnet_vt_h265_parameters_init_many(parameters, &nals[0], &bytes[0], 1,
+                                               &nals[1], &bytes[1], 1, &nals[2], &bytes[2], 1);
 }
 
 VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
                                       const struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session) {
-    const StdVideoH265SequenceParameterSet *sps = &parameters->sps;
-    const uint32_t depth = 8u + sps->bit_depth_luma_minus8;
+    const uint32_t spsCount = parameters->spsCount ? parameters->spsCount : 1u;
+    if (spsCount > GARNET_VT_H265_MAX_SPS) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const StdVideoH265SequenceParameterSet *firstSps = &parameters->spsList[0];
+    const uint32_t depth = 8u + firstSps->bit_depth_luma_minus8;
     struct garnet_vt_profile profile;
     VkResult result = garnet_vt_init_profile(&profile, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
         depth, STD_VIDEO_H264_PROFILE_IDC_INVALID, false);
     if (result != VK_SUCCESS) return result;
-    if (parameters->spsProfile.general_profile_idc != profile.codec.decodeH265.stdProfileIdc)
+    if (parameters->spsProfiles[0].general_profile_idc != profile.codec.decodeH265.stdProfileIdc)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    uint32_t maxWidth = 0, maxHeight = 0, maxRefs = 1;
+    for (uint32_t i = 0; i < spsCount; ++i) {
+        const StdVideoH265SequenceParameterSet *sps = &parameters->spsList[i];
+        if (sps->pic_width_in_luma_samples > maxWidth) maxWidth = sps->pic_width_in_luma_samples;
+        if (sps->pic_height_in_luma_samples > maxHeight) maxHeight = sps->pic_height_in_luma_samples;
+        const StdVideoH265DecPicBufMgr *mgr = sps->pDecPicBufMgr ? sps->pDecPicBufMgr : &parameters->spsBufferings[i];
+        const uint32_t refs = mgr->max_dec_pic_buffering_minus1[sps->sps_max_sub_layers_minus1];
+        if (refs > maxRefs) maxRefs = refs;
+    }
     const VkFormat pixel = depth == 10 ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-    uint32_t maxRefs = parameters->spsBuffering.max_dec_pic_buffering_minus1[sps->sps_max_sub_layers_minus1];
-    if (!maxRefs) maxRefs = 1;
     const VkVideoSessionCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
         .queueFamilyIndex = device->videoFamily, .pVideoProfile = &profile.info,
-        .maxCodedExtent = {sps->pic_width_in_luma_samples, sps->pic_height_in_luma_samples},
+        .maxCodedExtent = {maxWidth, maxHeight},
         .pictureFormat = pixel, .referencePictureFormat = pixel,
         .maxDpbSlots = maxRefs + 1, .maxActiveReferencePictures = maxRefs };
     result = garnet_vt_create_session(device, &info, &parameters->info, session);
@@ -340,10 +575,19 @@ VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
     return result;
 }
 
+struct hevc_lt_ref {
+    uint32_t pocLsb;
+    uint32_t deltaPocMsbCycle;
+    bool deltaPocMsbPresent;
+    bool usedByCurr;
+};
+
 struct hevc_slice {
     StdVideoDecodeH265PictureInfo picture;
     StdVideoH265ShortTermRefPicSet inlineRefs;
     const StdVideoH265ShortTermRefPicSet *refs;
+    struct hevc_lt_ref ltRefs[STD_VIDEO_H265_MAX_LONG_TERM_PICS];
+    uint8_t ltCount;
     bool updatePoc, dependent;
     unsigned address;
 };
@@ -352,13 +596,15 @@ static bool hevc_slice(struct hevc_slice *slice, const struct garnet_vt_h265_par
                        const struct garnet_vt_h265_dpb *state, const uint8_t *data, size_t bytes) {
     if (bytes < 7 || data[0] || data[1] || data[2] || data[3] != 1 || (data[4] & 0x81u) || (data[5] & 0xf8u)) return false;
     const uint8_t type = data[4] >> 1, temporal = data[5] & 7u;
-    const StdVideoH265SequenceParameterSet *sps = &parameters->sps;
-    const StdVideoH265PictureParameterSet *pps = &parameters->pps;
-    if (!temporal || temporal > 1u + sps->sps_max_sub_layers_minus1 || (type > 9 && (type < 19 || type > 21))) return false;
+    if (!temporal || (type > 9 && (type < 19 || type > 21))) return false;
     struct rbsp reader = { .next = data + 6, .remaining = bytes - 6 };
     const bool first = read_bits(&reader, 1), irap = type >= 19;
     if (irap) read_bits(&reader, 1);
-    if (read_ue(&reader, 63) != pps->pps_pic_parameter_set_id) return false;
+    const uint32_t ppsId = read_ue(&reader, 63);
+    if (reader.invalid) return false;
+    const StdVideoH265PictureParameterSet *pps = garnet_vt_h265_find_pps(parameters, (uint8_t)ppsId);
+    const StdVideoH265SequenceParameterSet *sps = pps ? garnet_vt_h265_find_sps(parameters, pps->pps_seq_parameter_set_id) : NULL;
+    if (!pps || !sps || temporal > 1u + sps->sps_max_sub_layers_minus1) return false;
     if (!first) {
         const uint32_t block = 8u << (sps->log2_min_luma_coding_block_size_minus3 + sps->log2_diff_max_min_luma_coding_block_size);
         const uint32_t blocks = ((sps->pic_width_in_luma_samples + block - 1) / block) *
@@ -393,20 +639,59 @@ static bool hevc_slice(struct hevc_slice *slice, const struct garnet_vt_h265_par
         picture->PicOrderCntVal = (int32_t)(base + current);
         picture->flags.short_term_ref_pic_set_sps_flag = read_bits(&reader, 1);
         const uint32_t sets = sps->num_short_term_ref_pic_sets;
+        const StdVideoH265ShortTermRefPicSet *spsShortTerm =
+            sps->pShortTermRefPicSet ? sps->pShortTermRefPicSet : parameters->shortTerm;
         if (picture->flags.short_term_ref_pic_set_sps_flag) {
             if (!sets) return false;
             const uint32_t index = sets == 1 ? 0 : read_bits(&reader, 32u - __builtin_clz(sets - 1));
             if (index >= sets) return false;
-            slice->refs = &parameters->shortTerm[index];
+            slice->refs = &spsShortTerm[index];
         } else {
             const size_t start = reader.consumed;
-            if (!hevc_st_rps(&reader, &slice->inlineRefs, parameters->shortTerm, sets,
+            if (!hevc_st_rps(&reader, &slice->inlineRefs, spsShortTerm, sets,
                              &picture->NumDeltaPocsOfRefRpsIdx)) return false;
             picture->NumBitsForSTRefPicSetInSlice = (uint16_t)(reader.consumed - start);
             slice->refs = &slice->inlineRefs;
         }
+        bool hasUsedLt = false;
+        if (sps->flags.long_term_ref_pics_present_flag) {
+            const uint32_t spsLtCount = sps->num_long_term_ref_pics_sps;
+            if (spsLtCount > STD_VIDEO_H265_MAX_LONG_TERM_REF_PICS_SPS ||
+                (spsLtCount && !sps->pLongTermRefPicsSps)) return false;
+            const uint32_t numLtSps = spsLtCount ? read_ue(&reader, STD_VIDEO_H265_MAX_LONG_TERM_PICS) : 0;
+            if (numLtSps > spsLtCount) return false;
+            const uint32_t numLtPics = read_ue(&reader, STD_VIDEO_H265_MAX_LONG_TERM_PICS - numLtSps);
+            const uint32_t totalLt = numLtSps + numLtPics;
+            if (reader.invalid || totalLt > STD_VIDEO_H265_MAX_LONG_TERM_PICS) return false;
+            uint32_t prevCycle = 0;
+            for (uint32_t i = 0; i < totalLt; ++i) {
+                struct hevc_lt_ref *lt = &slice->ltRefs[i];
+                if (i < numLtSps) {
+                    const uint32_t idx = spsLtCount > 1 ? read_bits(&reader, 32u - (unsigned)__builtin_clz(spsLtCount - 1u)) : 0;
+                    if (reader.invalid || idx >= spsLtCount) return false;
+                    lt->pocLsb = sps->pLongTermRefPicsSps->lt_ref_pic_poc_lsb_sps[idx];
+                    lt->usedByCurr = ((sps->pLongTermRefPicsSps->used_by_curr_pic_lt_sps_flag >> idx) & 1u) != 0;
+                } else {
+                    lt->pocLsb = read_bits(&reader, width);
+                    lt->usedByCurr = read_bits(&reader, 1) != 0;
+                }
+                lt->deltaPocMsbPresent = read_bits(&reader, 1) != 0;
+                const uint32_t baseCycle = (i == 0 || i == numLtSps) ? 0u : prevCycle;
+                if (lt->deltaPocMsbPresent) {
+                    const uint32_t maxCycle = (uint32_t)(INT32_MAX / limit);
+                    const uint32_t delta = read_ue(&reader, maxCycle);
+                    if (reader.invalid || delta > maxCycle - baseCycle) return false;
+                    lt->deltaPocMsbCycle = baseCycle + delta;
+                    prevCycle = lt->deltaPocMsbCycle;
+                } else {
+                    prevCycle = baseCycle;
+                }
+                hasUsedLt |= lt->usedByCurr;
+            }
+            slice->ltCount = (uint8_t)totalLt;
+        }
         if (sliceType != STD_VIDEO_H265_SLICE_TYPE_I &&
-            !(slice->refs->used_by_curr_pic_s0_flag | slice->refs->used_by_curr_pic_s1_flag)) return false;
+            !(slice->refs->used_by_curr_pic_s0_flag | slice->refs->used_by_curr_pic_s1_flag) && !hasUsedLt) return false;
     }
     return !reader.invalid;
 }
@@ -433,20 +718,27 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
         if (!hevc_slice(slice, parameters, state, (const uint8_t *)bitstream->mapping + start, end - start) ||
             (index ? slice->address <= address : slice->address != 0)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         if (index && !slice->dependent && (memcmp(&first.picture, &slice->picture, sizeof(first.picture)) ||
+            first.ltCount != slice->ltCount ||
+            (first.ltCount && memcmp(first.ltRefs, slice->ltRefs, first.ltCount * sizeof(first.ltRefs[0]))) ||
             (first.refs != slice->refs && (!first.refs || !slice->refs || memcmp(first.refs, slice->refs, sizeof(*first.refs))))))
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         address = slice->address;
     }
+    const StdVideoH265SequenceParameterSet *activeSps =
+        garnet_vt_h265_find_sps(parameters, first.picture.pps_seq_parameter_set_id);
+    if (!activeSps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     if (!state->initialized && !first.picture.flags.IrapPicFlag) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const bool reset = !state->initialized || first.picture.flags.IdrPicFlag;
-    uint32_t maxRefs = parameters->spsBuffering.max_dec_pic_buffering_minus1[parameters->sps.sps_max_sub_layers_minus1];
+    const StdVideoH265DecPicBufMgr *activeBuffering =
+        activeSps->pDecPicBufMgr ? activeSps->pDecPicBufMgr : &parameters->spsBuffering;
+    uint32_t maxRefs = activeBuffering->max_dec_pic_buffering_minus1[activeSps->sps_max_sub_layers_minus1];
     if (!maxRefs) maxRefs = 1;
     const uint32_t available = reset ? 0 : state->active;
     if (available >> (maxRefs + 1)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     memset(first.picture.RefPicSetStCurrBefore, 255, sizeof(first.picture.RefPicSetStCurrBefore));
     memset(first.picture.RefPicSetStCurrAfter, 255, sizeof(first.picture.RefPicSetStCurrAfter));
     memset(first.picture.RefPicSetLtCurr, 255, sizeof(first.picture.RefPicSetLtCurr));
-    uint32_t retained = 0, used = 0;
+    uint32_t retained = 0, used = 0, ltMask = 0;
     if (first.refs) {
         for (size_t direction = 0; direction < 2; ++direction) {
             const uint8_t entries = direction ? first.refs->num_positive_pics : first.refs->num_negative_pics;
@@ -473,6 +765,45 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
             }
         }
     }
+    if (first.ltCount) {
+        const uint32_t pocLimit = 1u << (activeSps->log2_max_pic_order_cnt_lsb_minus4 + 4u);
+        const int64_t picPocMsb = (int64_t)first.picture.PicOrderCntVal -
+                                  (int64_t)((uint32_t)first.picture.PicOrderCntVal & (pocLimit - 1u));
+        unsigned ltCurrCount = 0;
+        for (uint32_t i = 0; i < first.ltCount; ++i) {
+            const struct hevc_lt_ref *lt = &first.ltRefs[i];
+            int64_t targetPoc = 0;
+            if (lt->deltaPocMsbPresent) {
+                targetPoc = picPocMsb - (int64_t)lt->deltaPocMsbCycle * (int64_t)pocLimit + (int64_t)lt->pocLsb;
+                if (targetPoc < INT32_MIN || targetPoc > INT32_MAX)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            }
+            uint32_t ltSlot = 0;
+            while (ltSlot <= maxRefs) {
+                if (available & (1u << ltSlot)) {
+                    const int32_t refPoc = state->references[ltSlot].PicOrderCntVal;
+                    const bool match = lt->deltaPocMsbPresent
+                        ? (refPoc == (int32_t)targetPoc)
+                        : (((uint32_t)refPoc & (pocLimit - 1u)) == lt->pocLsb);
+                    if (match) break;
+                }
+                ++ltSlot;
+            }
+            if (ltSlot > maxRefs) {
+                if (lt->usedByCurr) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                continue;
+            }
+            if (retained & (1u << ltSlot)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            retained |= 1u << ltSlot;
+            ltMask |= 1u << ltSlot;
+            if (lt->usedByCurr) {
+                if (ltCurrCount == STD_VIDEO_DECODE_H265_REF_PIC_SET_LIST_SIZE)
+                    return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                first.picture.RefPicSetLtCurr[ltCurrCount++] = (uint8_t)ltSlot;
+                used |= 1u << ltSlot;
+            }
+        }
+    }
     if ((uint32_t)__builtin_popcount(retained) > maxRefs ||
         (first.picture.flags.IsReference && (uint32_t)__builtin_popcount(retained) == maxRefs + 1))
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -485,7 +816,8 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
     next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
     if (first.picture.flags.IsReference) next.active |= 1u << slot;
 
-    VkVideoDecodeH265DpbSlotInfoKHR codecSlots[16];
+    StdVideoDecodeH265ReferenceInfo refInfos[16];
+    VkVideoDecodeH265DpbSlotInfoKHR codecSlots[17];
     VkVideoReferenceSlotInfoKHR referenceSlots[17];
     uint32_t boundCount = 0;
     for (size_t includeUsed = 0; includeUsed < 2; ++includeUsed) {
@@ -494,8 +826,14 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
             const uint32_t index = (uint32_t)__builtin_ctz(selected);
             selected &= selected - 1;
             if (!slots[index].imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            const bool isLt = (ltMask & (1u << index)) != 0;
+            refInfos[boundCount] = (StdVideoDecodeH265ReferenceInfo){
+                .flags = { .used_for_long_term_reference = isLt },
+                .PicOrderCntVal = state->references[index].PicOrderCntVal,
+            };
+            next.references[index].flags.used_for_long_term_reference = isLt;
             codecSlots[boundCount] = (VkVideoDecodeH265DpbSlotInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_DPB_SLOT_INFO_KHR,
-                .pStdReferenceInfo = &state->references[index] };
+                .pStdReferenceInfo = &refInfos[boundCount] };
             referenceSlots[boundCount] = (VkVideoReferenceSlotInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
                 .pNext = &codecSlots[boundCount], .slotIndex = (int32_t)index, .pPictureResource = &slots[index] };
             ++boundCount;

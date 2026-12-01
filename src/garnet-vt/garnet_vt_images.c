@@ -188,6 +188,8 @@ VkResult garnet_vt_prepare_optimal_download(const struct garnet_video_device *de
     *picture = (struct garnet_vt_surface_image){0};
     if (!optimal || !optimal->image || !transferCommands || !device->graphicsQueue)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (surface->layout.width > optimal->extent.width || surface->layout.height > optimal->extent.height)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
     PFN_vkCmdPipelineBarrier2 barrier = DeviceProc(vkCmdPipelineBarrier2);
     if (!barrier) return VK_ERROR_FEATURE_NOT_PRESENT;
     if (sourceLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {

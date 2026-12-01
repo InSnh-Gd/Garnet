@@ -1,6 +1,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #include "../garnet/src/GarnetNativeABI.h"
@@ -39,6 +41,45 @@ static inline VkFormat garnet_vt_encode_surface_format(uint32_t pixelFormat, uin
         *depth = 0;
         return VK_FORMAT_UNDEFINED;
     }
+}
+
+static inline VkFormat garnet_vt_encode_surface_format_range(uint32_t pixelFormat, uint32_t *depth, bool *fullRange) {
+    if (fullRange) *fullRange = false;
+    switch (pixelFormat) {
+    case '420v':
+    case 'BGRA':
+    case 'RGBA':
+        if (depth) *depth = 8;
+        return garnet_vt_surface_format(pixelFormat);
+    case '420f':
+        if (depth) *depth = 8;
+        if (fullRange) *fullRange = true;
+        return garnet_vt_surface_format(pixelFormat);
+    case 'x420':
+    case 'l10r':
+        if (depth) *depth = 10;
+        return garnet_vt_surface_format(pixelFormat);
+    case 'xf20':
+        if (depth) *depth = 10;
+        if (fullRange) *fullRange = true;
+        return garnet_vt_surface_format(pixelFormat);
+    default:
+        if (depth) *depth = 0;
+        return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static inline bool garnet_vt_copy_plane_rows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
+                                             size_t rowBytes, uint32_t height) {
+    if (!dst || !src || !rowBytes || !height || dstPitch < rowBytes || srcPitch < rowBytes) return false;
+    if (dstPitch == rowBytes && srcPitch == rowBytes) {
+        if (height > SIZE_MAX / rowBytes) return false;
+        memcpy(dst, src, rowBytes * height);
+        return true;
+    }
+    for (uint32_t row = 0; row < height; ++row)
+        memcpy(dst + (size_t)row * dstPitch, src + (size_t)row * srcPitch, rowBytes);
+    return true;
 }
 
 struct garnet_vt_layout {

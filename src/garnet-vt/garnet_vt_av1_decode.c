@@ -710,7 +710,13 @@ static bool av1_frame_header(struct av1_bits *reader, struct av1_frame *frame, c
         frame->height = (standard->flags.frame_size_override_flag ? av1_read(reader, sequence->frame_height_bits_minus_1 + 1u) :
             sequence->max_frame_height_minus_1) + 1;
     }
-    if (upscaledWidth != extent.width || frame->height != extent.height || upscaledWidth > 8192 || frame->height > 4352) return false;
+    const unsigned seqMaxW = sequence->max_frame_width_minus_1 + 1u;
+    const unsigned seqMaxH = sequence->max_frame_height_minus_1 + 1u;
+    const unsigned maxW = seqMaxW < extent.width ? seqMaxW : extent.width;
+    const unsigned maxH = seqMaxH < extent.height ? seqMaxH : extent.height;
+    if (!upscaledWidth || !frame->height || upscaledWidth > maxW || frame->height > maxH ||
+        upscaledWidth > 8192 || frame->height > 4352)
+        return false;
     frame->reference.upscaledWidth = upscaledWidth;
     frame->reference.height = frame->height;
     standard->flags.use_superres = sequence->flags.enable_superres && av1_read(reader, 1);
@@ -860,6 +866,9 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         summary->outputWasWritten = isMirror
             ? (summary->mirrorWrittenMask & (1u << mirrorIdx)) != 0
             : (summary->dpbWrittenMask & (1u << refSlot)) != 0;
+        summary->outputExtent = (VkExtent2D){
+            working->slots[refSlot].upscaledWidth, working->slots[refSlot].height
+        };
         ++summary->frameCount;
         return VK_SUCCESS;
     }
@@ -927,6 +936,7 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         summary->outputMirrorIndex = useMirror ? (int8_t)mirrorIdx : -1;
         summary->outputDpbSlot = (isRef && !applyGrain) ? (int8_t)slot : -1;
         summary->outputWasWritten = true;
+        summary->outputExtent = (VkExtent2D){ frame->reference.upscaledWidth, frame->reference.height };
     }
 
     if (record) {
@@ -1007,7 +1017,16 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         }
         if (!dstResource || !dstResource->imageViewBinding || !setupResource || !setupResource->imageViewBinding)
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        const VkExtent2D frameExtent = { frame->reference.upscaledWidth, frame->reference.height };
+        if (dstResource->codedExtent.width < frameExtent.width || dstResource->codedExtent.height < frameExtent.height ||
+            setupResource->codedExtent.width < frameExtent.width || setupResource->codedExtent.height < frameExtent.height)
+            return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        VkVideoPictureResourceInfoKHR dstRes = *dstResource;
+        dstRes.codedExtent = frameExtent;
+        VkVideoPictureResourceInfoKHR setupRes = *setupResource;
+        setupRes.codedExtent = frameExtent;
 
+        VkVideoPictureResourceInfoKHR refResources[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
         VkVideoDecodeAV1DpbSlotInfoKHR codecSlots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
         VkVideoReferenceSlotInfoKHR referenceSlots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1];
         unsigned boundCount = 0, activeCount = 0;
@@ -1018,6 +1037,14 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
                 selected &= selected - 1;
                 const VkVideoPictureResourceInfoKHR *refRes = dpbImages ? &dpbImages[index].resource : &legacySlots[index];
                 if (!refRes->imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                if (!working->slots[index].upscaledWidth || !working->slots[index].height ||
+                    working->slots[index].upscaledWidth > refRes->codedExtent.width ||
+                    working->slots[index].height > refRes->codedExtent.height)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                refResources[boundCount] = *refRes;
+                refResources[boundCount].codedExtent = (VkExtent2D){
+                    working->slots[index].upscaledWidth, working->slots[index].height
+                };
                 codecSlots[boundCount] = (VkVideoDecodeAV1DpbSlotInfoKHR){
                     .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
                     .pStdReferenceInfo = &working->slots[index].info,
@@ -1026,7 +1053,7 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
                     .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
                     .pNext = &codecSlots[boundCount],
                     .slotIndex = (int32_t)index,
-                    .pPictureResource = refRes,
+                    .pPictureResource = &refResources[boundCount],
                 };
                 ++boundCount;
             }
@@ -1040,12 +1067,12 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
             .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
             .pNext = &codecSlots[boundCount],
             .slotIndex = (int32_t)slot,
-            .pPictureResource = setupResource,
+            .pPictureResource = &setupRes,
         };
         referenceSlots[boundCount] = (VkVideoReferenceSlotInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
             .slotIndex = -1,
-            .pPictureResource = setupResource,
+            .pPictureResource = &setupRes,
         };
         const VkVideoBeginCodingInfoKHR begin = {
             .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
@@ -1061,7 +1088,7 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
             .pNext = &frame->info,
             .srcBuffer = bitstream->buffer,
             .srcBufferRange = paddedRange,
-            .dstPictureResource = *dstResource,
+            .dstPictureResource = dstRes,
             .pSetupReferenceSlot = &setup,
             .referenceSlotCount = activeCount,
             .pReferenceSlots = activeCount ? referenceSlots : NULL,
@@ -1089,10 +1116,18 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
                             garnet_vt_av1_flush_fn flushVideo, void *flushContext,
                             const struct garnet_vt_av1_dpb *state, struct garnet_vt_av1_dpb *pending,
                             struct garnet_vt_av1_tu_result *summary, bool record, bool allowSequenceUpdate) {
-    *summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    *summary = (struct garnet_vt_av1_tu_result){
+        .outputMirrorIndex = -1,
+        .outputDpbSlot = -1,
+        .sequenceExtent = {
+            parameters->sequence.max_frame_width_minus_1 + 1u,
+            parameters->sequence.max_frame_height_minus_1 + 1u,
+        },
+    };
     struct garnet_vt_av1_parameters active = *parameters;
     garnet_vt_av1_rebind_parameters(&active);
     struct garnet_vt_av1_dpb working = *state;
+    VkExtent2D activeCodedExtent = codedExtent;
     struct av1_frame current = {0};
     bool openFrame = false;
 
@@ -1126,16 +1161,27 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
                 struct garnet_vt_av1_parameters candidate;
                 const VkResult parsed = garnet_vt_av1_parse_sequence(&candidate, sample + cursor, (size_t)size);
                 if (parsed != VK_SUCCESS) return parsed;
+                const VkExtent2D seqExtent = {
+                    candidate.sequence.max_frame_width_minus_1 + 1u,
+                    candidate.sequence.max_frame_height_minus_1 + 1u,
+                };
+                if (!seqExtent.width || !seqExtent.height || seqExtent.width > 8192 || seqExtent.height > 4352)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
                 if (candidate.color.BitDepth != parameters->color.BitDepth ||
                     candidate.color.flags.color_range != parameters->color.flags.color_range ||
-                    candidate.sequence.max_frame_width_minus_1 + 1u > codedExtent.width ||
-                    candidate.sequence.max_frame_height_minus_1 + 1u > codedExtent.height ||
                     (candidate.sequence.flags.film_grain_params_present && !parameters->sequence.flags.film_grain_params_present))
                     return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
                 active = candidate;
                 garnet_vt_av1_rebind_parameters(&active);
                 summary->sequencePayload = sample + cursor;
                 summary->sequenceBytes = (uint16_t)size;
+                summary->sequenceExtent = seqExtent;
+                if (seqExtent.width != codedExtent.width || seqExtent.height != codedExtent.height) {
+                    summary->requiresSessionResize = true;
+                    activeCodedExtent = seqExtent;
+                    /* A session-resizing CVS change wipes DPB slots, so frame 0 must be a keyframe. */
+                    working = (struct garnet_vt_av1_dpb){0};
+                }
             }
         } else if (type == 3 || type == 6) {
             if (openFrame) {
@@ -1149,8 +1195,10 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
             if (!size) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             current = (struct av1_frame){0};
             struct av1_bits reader = { .data = sample + cursor, .bits = (size_t)size * 8 };
-            if (!av1_frame_header(&reader, &current, &active, &working, codedExtent, temporalId, spatialId))
+            if (!av1_frame_header(&reader, &current, &active, &working, activeCodedExtent, temporalId, spatialId))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (!summary->frameCount && !current.showExisting && current.key)
+                summary->keyReset = true;
             current.info.frameHeaderOffset = (uint32_t)start;
             if (type == 3 || current.showExisting) {
                 if (av1_read(&reader, 1) != 1) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1203,6 +1251,69 @@ VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *paramet
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     return walk_av1_tu(NULL, NULL, parameters, VK_NULL_HANDLE, NULL, sample, bytes, 0, codedExtent,
                        NULL, NULL, NULL, NULL, NULL, NULL, NULL, state, NULL, summary, false, true);
+}
+
+VkResult garnet_vt_av1_resize_session(const struct garnet_video_device *device, struct garnet_vt_profile *profile,
+                                      const uint8_t *sequencePayload, size_t sequenceBytes, VkFormat pixelFormat,
+                                      struct garnet_vt_av1_parameters *parameters, struct garnet_vt_session *session,
+                                      struct garnet_vt_optimal_image slotImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
+                                      struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                                      struct garnet_vt_output_pool *outputPool, struct garnet_vt_av1_dpb *dpb,
+                                      VkExtent2D *codedOut, bool *initializedDpb) {
+    if (!device || !profile || !sequencePayload || !sequenceBytes || pixelFormat == VK_FORMAT_UNDEFINED ||
+        !parameters || !session || !slotImages || !mirrors || !outputPool || !dpb || !codedOut || !initializedDpb)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    struct garnet_vt_av1_parameters nextParams;
+    VkResult result = garnet_vt_av1_parse_sequence(&nextParams, sequencePayload, sequenceBytes);
+    if (result != VK_SUCCESS) return result;
+    const VkExtent2D newExtent = {
+        nextParams.sequence.max_frame_width_minus_1 + 1u,
+        nextParams.sequence.max_frame_height_minus_1 + 1u,
+    };
+    if (!newExtent.width || !newExtent.height || newExtent.width > 8192 || newExtent.height > 4352)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    if (nextParams.color.BitDepth != parameters->color.BitDepth ||
+        nextParams.color.flags.color_range != parameters->color.flags.color_range ||
+        (nextParams.sequence.flags.film_grain_params_present && !parameters->sequence.flags.film_grain_params_present))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    struct garnet_vt_profile nextProfile = *profile;
+    nextProfile.info.pNext = &nextProfile.codec;
+    nextProfile.codec.decodeAV1.filmGrainSupport = nextParams.sequence.flags.film_grain_params_present;
+
+    struct garnet_vt_session nextSession = {0};
+    result = garnet_vt_av1_decode_session(device, &nextParams, &nextSession);
+    if (result != VK_SUCCESS) return result;
+
+    struct garnet_vt_optimal_image nextSlots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1] = {0};
+    for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u; ++s) {
+        result = garnet_vt_create_optimal_image(device, &nextProfile.info, newExtent, pixelFormat, true, &nextSlots[s]);
+        if (result != VK_SUCCESS) {
+            for (unsigned j = 0; j < s; ++j) garnet_vt_destroy_optimal_image(device, &nextSlots[j]);
+            garnet_vt_destroy_session(device, &nextSession);
+            return result;
+        }
+    }
+
+    for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u; ++s) {
+        garnet_vt_destroy_optimal_image(device, &slotImages[s]);
+        slotImages[s] = nextSlots[s];
+    }
+    for (unsigned m = 0; m < STD_VIDEO_AV1_NUM_REF_FRAMES; ++m)
+        garnet_vt_destroy_optimal_image(device, &mirrors[m]);
+    garnet_vt_destroy_output_pool(device, outputPool);
+    garnet_vt_destroy_session(device, session);
+
+    *session = nextSession;
+    *parameters = nextParams;
+    garnet_vt_av1_rebind_parameters(parameters);
+    profile->codec.decodeAV1.filmGrainSupport = nextParams.sequence.flags.film_grain_params_present;
+    profile->info.pNext = &profile->codec;
+    *dpb = (struct garnet_vt_av1_dpb){0};
+    *codedOut = newExtent;
+    *initializedDpb = false;
+    return VK_SUCCESS;
 }
 
 VkResult garnet_vt_record_av1_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,

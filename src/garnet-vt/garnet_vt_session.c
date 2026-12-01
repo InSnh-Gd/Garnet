@@ -1,6 +1,7 @@
 #include "garnet_vt_session.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define DeviceProc(name) ((PFN_##name)device->getDeviceProcAddr(device->device, #name))
 
@@ -145,11 +146,161 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
     return VK_SUCCESS;
 }
 
+static bool match_prefix(const char *str, const char *prefix, const char **rest) {
+    const size_t len = strlen(prefix);
+    if (strncmp(str, prefix, len) != 0) return false;
+    *rest = str + len;
+    return true;
+}
+
+bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const char *value,
+                                   struct garnet_vt_profile_level *out) {
+    if (!value || !out) return false;
+    *out = (struct garnet_vt_profile_level){
+        .h264Profile = STD_VIDEO_H264_PROFILE_IDC_INVALID,
+        .h264Level = STD_VIDEO_H264_LEVEL_IDC_INVALID,
+        .h265Profile = STD_VIDEO_H265_PROFILE_IDC_INVALID,
+        .h265Level = STD_VIDEO_H265_LEVEL_IDC_INVALID,
+        .av1Profile = STD_VIDEO_AV1_PROFILE_INVALID,
+        .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
+    };
+    const char *levelStr = NULL;
+    if (fourcc == 'avc1') {
+        if (bitDepth != 8) return false;
+        if (match_prefix(value, "H264_Baseline_", &levelStr) ||
+            match_prefix(value, "H264_ConstrainedBaseline_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_BASELINE;
+        } else if (match_prefix(value, "H264_Main_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        } else if (match_prefix(value, "H264_High_", &levelStr) ||
+                   match_prefix(value, "H264_ConstrainedHigh_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
+        } else {
+            return false;
+        }
+        if (strcmp(levelStr, "AutoLevel") == 0) {
+            out->autoLevel = true;
+            return true;
+        }
+        static const struct { const char *name; StdVideoH264LevelIdc idc; } levels[] = {
+            {"1_0", STD_VIDEO_H264_LEVEL_IDC_1_0}, {"1_1", STD_VIDEO_H264_LEVEL_IDC_1_1},
+            {"1_2", STD_VIDEO_H264_LEVEL_IDC_1_2}, {"1_3", STD_VIDEO_H264_LEVEL_IDC_1_3},
+            {"2_0", STD_VIDEO_H264_LEVEL_IDC_2_0}, {"2_1", STD_VIDEO_H264_LEVEL_IDC_2_1},
+            {"2_2", STD_VIDEO_H264_LEVEL_IDC_2_2}, {"3_0", STD_VIDEO_H264_LEVEL_IDC_3_0},
+            {"3_1", STD_VIDEO_H264_LEVEL_IDC_3_1}, {"3_2", STD_VIDEO_H264_LEVEL_IDC_3_2},
+            {"4_0", STD_VIDEO_H264_LEVEL_IDC_4_0}, {"4_1", STD_VIDEO_H264_LEVEL_IDC_4_1},
+            {"4_2", STD_VIDEO_H264_LEVEL_IDC_4_2}, {"5_0", STD_VIDEO_H264_LEVEL_IDC_5_0},
+            {"5_1", STD_VIDEO_H264_LEVEL_IDC_5_1}, {"5_2", STD_VIDEO_H264_LEVEL_IDC_5_2},
+            {"6_0", STD_VIDEO_H264_LEVEL_IDC_6_0}, {"6_1", STD_VIDEO_H264_LEVEL_IDC_6_1},
+            {"6_2", STD_VIDEO_H264_LEVEL_IDC_6_2},
+        };
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i) {
+            if (strcmp(levelStr, levels[i].name) == 0) {
+                out->h264Level = levels[i].idc;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (fourcc == 'hvc1') {
+        if (match_prefix(value, "HEVC_Main_", &levelStr)) {
+            if (bitDepth != 8) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_MAIN;
+        } else if (match_prefix(value, "HEVC_Main10_", &levelStr)) {
+            if (bitDepth != 10) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_MAIN_10;
+        } else {
+            return false;
+        }
+        if (strcmp(levelStr, "AutoLevel") == 0) {
+            out->autoLevel = true;
+            return true;
+        }
+        static const struct { const char *name; StdVideoH265LevelIdc idc; } levels[] = {
+            {"1_0", STD_VIDEO_H265_LEVEL_IDC_1_0}, {"2_0", STD_VIDEO_H265_LEVEL_IDC_2_0},
+            {"2_1", STD_VIDEO_H265_LEVEL_IDC_2_1}, {"3_0", STD_VIDEO_H265_LEVEL_IDC_3_0},
+            {"3_1", STD_VIDEO_H265_LEVEL_IDC_3_1}, {"4_0", STD_VIDEO_H265_LEVEL_IDC_4_0},
+            {"4_1", STD_VIDEO_H265_LEVEL_IDC_4_1}, {"5_0", STD_VIDEO_H265_LEVEL_IDC_5_0},
+            {"5_1", STD_VIDEO_H265_LEVEL_IDC_5_1}, {"5_2", STD_VIDEO_H265_LEVEL_IDC_5_2},
+            {"6_0", STD_VIDEO_H265_LEVEL_IDC_6_0}, {"6_1", STD_VIDEO_H265_LEVEL_IDC_6_1},
+            {"6_2", STD_VIDEO_H265_LEVEL_IDC_6_2},
+        };
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i) {
+            const char *suffix = NULL;
+            if (match_prefix(levelStr, levels[i].name, &suffix) &&
+                (*suffix == '\0' || strcmp(suffix, "_MainTier") == 0)) {
+                out->h265Level = levels[i].idc;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (fourcc == 'av01') {
+        if (bitDepth != 8 && bitDepth != 10) return false;
+        if (match_prefix(value, "AV1_Main_", &levelStr)) {
+            out->av1Profile = STD_VIDEO_AV1_PROFILE_MAIN;
+        } else if (match_prefix(value, "AV1_Main8_", &levelStr)) {
+            if (bitDepth != 8) return false;
+            out->av1Profile = STD_VIDEO_AV1_PROFILE_MAIN;
+        } else if (match_prefix(value, "AV1_Main10_", &levelStr)) {
+            if (bitDepth != 10) return false;
+            out->av1Profile = STD_VIDEO_AV1_PROFILE_MAIN;
+        } else {
+            return false;
+        }
+        if (strcmp(levelStr, "AutoLevel") == 0) {
+            out->autoLevel = true;
+            return true;
+        }
+        static const struct { const char *name; StdVideoAV1Level idc; } levels[] = {
+            {"2_0", STD_VIDEO_AV1_LEVEL_2_0}, {"2_1", STD_VIDEO_AV1_LEVEL_2_1},
+            {"2_2", STD_VIDEO_AV1_LEVEL_2_2}, {"2_3", STD_VIDEO_AV1_LEVEL_2_3},
+            {"3_0", STD_VIDEO_AV1_LEVEL_3_0}, {"3_1", STD_VIDEO_AV1_LEVEL_3_1},
+            {"3_2", STD_VIDEO_AV1_LEVEL_3_2}, {"3_3", STD_VIDEO_AV1_LEVEL_3_3},
+            {"4_0", STD_VIDEO_AV1_LEVEL_4_0}, {"4_1", STD_VIDEO_AV1_LEVEL_4_1},
+            {"4_2", STD_VIDEO_AV1_LEVEL_4_2}, {"4_3", STD_VIDEO_AV1_LEVEL_4_3},
+            {"5_0", STD_VIDEO_AV1_LEVEL_5_0}, {"5_1", STD_VIDEO_AV1_LEVEL_5_1},
+            {"5_2", STD_VIDEO_AV1_LEVEL_5_2}, {"5_3", STD_VIDEO_AV1_LEVEL_5_3},
+            {"6_0", STD_VIDEO_AV1_LEVEL_6_0}, {"6_1", STD_VIDEO_AV1_LEVEL_6_1},
+            {"6_2", STD_VIDEO_AV1_LEVEL_6_2}, {"6_3", STD_VIDEO_AV1_LEVEL_6_3},
+            {"7_0", STD_VIDEO_AV1_LEVEL_7_0}, {"7_1", STD_VIDEO_AV1_LEVEL_7_1},
+            {"7_2", STD_VIDEO_AV1_LEVEL_7_2}, {"7_3", STD_VIDEO_AV1_LEVEL_7_3},
+        };
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i) {
+            if (strcmp(levelStr, levels[i].name) == 0) {
+                out->av1Level = levels[i].idc;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp) {
+    if (!(quality >= 0.0 && quality <= 1.0) || minQp < 0 || minQp > maxQp) return -1;
+    const double scaled = (double)maxQp - quality * (double)(maxQp - minQp);
+    int32_t qp = (int32_t)(scaled + 0.5);
+    if (qp < minQp) qp = minQp;
+    if (qp > maxQp) qp = maxQp;
+    return qp;
+}
+
+bool garnet_vt_encode_should_keyframe(bool forceKey, bool hasPriorKey, uint32_t framesSinceKey,
+                                      double elapsedSec, uint32_t maxKeyInterval, double maxKeyDurationSec) {
+    if (forceKey || !hasPriorKey) return true;
+    if (maxKeyInterval && framesSinceKey >= maxKeyInterval) return true;
+    if (maxKeyDurationSec > 0.0 && elapsedSec >= maxKeyDurationSec) return true;
+    return false;
+}
+
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities) {
     *control = (struct garnet_vt_rate_control){0};
     const uint64_t average = request->averageBitrate;
-    const uint64_t peak = request->maximumBitrate ? request->maximumBitrate : average;
+    if (request->constantBitrate && !average) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const uint64_t peak = request->constantBitrate ? average :
+                          (request->maximumBitrate ? request->maximumBitrate : average);
     const uint32_t fpsNumerator = request->frameRate.numerator, fpsDenominator = request->frameRate.denominator;
     if (peak && (!average || !fpsNumerator || !fpsDenominator || average > peak || peak > capabilities->maxBitrate ||
                  !capabilities->maxRateControlLayers)) return VK_ERROR_FEATURE_NOT_PRESENT;

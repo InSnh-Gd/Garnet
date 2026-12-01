@@ -25,13 +25,43 @@ struct garnet_vt_rate_request {
     uint64_t averageBitrate, maximumBitrate;
     uint32_t peakWindowMs;
     struct { uint32_t numerator, denominator; } frameRate;
-    bool realTime, lowLatency;
+    bool realTime, lowLatency, constantBitrate;
 };
 
 struct garnet_vt_rate_control {
     VkVideoEncodeRateControlInfoKHR info;
     VkVideoEncodeRateControlLayerInfoKHR layer;
+    bool pendingUpdate;
+    const VkVideoEncodeRateControlInfoKHR *previousInfo;
 };
+
+static inline void garnet_vt_rate_control_rebind(struct garnet_vt_rate_control *control) {
+    control->info.pLayers = control->info.layerCount ? &control->layer : NULL;
+}
+
+struct garnet_vt_encode_color {
+    bool fullRange;
+    bool hasColorDescription;
+    uint8_t colorPrimaries;
+    uint8_t transferCharacteristics;
+    uint8_t matrixCoefficients;
+};
+
+struct garnet_vt_profile_level {
+    StdVideoH264ProfileIdc h264Profile;
+    StdVideoH264LevelIdc h264Level;
+    StdVideoH265ProfileIdc h265Profile;
+    StdVideoH265LevelIdc h265Level;
+    StdVideoAV1Profile av1Profile;
+    StdVideoAV1Level av1Level;
+    bool autoLevel;
+};
+
+bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const char *value,
+                                   struct garnet_vt_profile_level *out);
+int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp);
+bool garnet_vt_encode_should_keyframe(bool forceKey, bool hasPriorKey, uint32_t framesSinceKey,
+                                      double elapsedSec, uint32_t maxKeyInterval, double maxKeyDurationSec);
 
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities);

@@ -41,6 +41,87 @@ bool garnet_vt_describe_iosurface(IOSurfaceRef surface, struct garnet_vt_surface
     return true;
 }
 
+bool garnet_vt_stage_pixel_buffer(CVPixelBufferRef source, CVPixelBufferRef *stagingSlot,
+                                  uint32_t width, uint32_t height, OSType pixelFormat,
+                                  struct garnet_vt_surface *out) {
+    *out = (struct garnet_vt_surface){0};
+    if (!source || !stagingSlot || !width || !height || width > INT32_MAX || height > INT32_MAX) return false;
+    if (CVPixelBufferGetWidth(source) != width || CVPixelBufferGetHeight(source) != height ||
+        CVPixelBufferGetPixelFormatType(source) != pixelFormat) return false;
+
+    const VkFormat format = garnet_vt_surface_format(pixelFormat);
+    if (format == VK_FORMAT_UNDEFINED) return false;
+    const bool planar = format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+                        format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    if ((bool)CVPixelBufferIsPlanar(source) != planar || (planar && CVPixelBufferGetPlaneCount(source) != 2u))
+        return false;
+
+    CVPixelBufferRef staging = *stagingSlot;
+    if (!staging || CVPixelBufferGetWidth(staging) != width || CVPixelBufferGetHeight(staging) != height ||
+        CVPixelBufferGetPixelFormatType(staging) != pixelFormat || !CVPixelBufferGetIOSurface(staging)) {
+        const int32_t align = 256;
+        CFNumberRef pitch = CFNumberCreate(NULL, kCFNumberSInt32Type, &align);
+        CFDictionaryRef ioProps = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+        const void *keys[] = { kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferIOSurfacePropertiesKey };
+        const void *values[] = { pitch, ioProps };
+        CFDictionaryRef attrs = pitch && ioProps ? CFDictionaryCreate(NULL, keys, values, 2,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+        CVPixelBufferRef next = NULL;
+        const CVReturn created = attrs ? CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixelFormat, attrs, &next)
+                                       : kCVReturnAllocationFailed;
+        if (attrs) CFRelease(attrs);
+        if (ioProps) CFRelease(ioProps);
+        if (pitch) CFRelease(pitch);
+        if (created != kCVReturnSuccess || !next || !CVPixelBufferGetIOSurface(next)) {
+            if (next) CVPixelBufferRelease(next);
+            return false;
+        }
+        if (staging) CVPixelBufferRelease(staging);
+        *stagingSlot = staging = next;
+    }
+
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
+    if (CVPixelBufferLockBaseAddress(staging, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+        return false;
+    }
+
+    bool copied = false;
+    if (!planar) {
+        const size_t rowBytes = (size_t)width * 4u;
+        copied = garnet_vt_copy_plane_rows(
+            CVPixelBufferGetBaseAddress(staging), CVPixelBufferGetBytesPerRow(staging),
+            CVPixelBufferGetBaseAddress(source), CVPixelBufferGetBytesPerRow(source),
+            rowBytes, height);
+    } else if (CVPixelBufferGetPlaneCount(staging) == 2u) {
+        const size_t sampleBytes = format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 ? 2u : 1u;
+        const uint32_t expW[2] = { width, (width + 1u) / 2u };
+        const uint32_t expH[2] = { height, (height + 1u) / 2u };
+        const size_t rowBytes[2] = { (size_t)expW[0] * sampleBytes, (size_t)expW[1] * sampleBytes * 2u };
+        copied = true;
+        for (size_t p = 0; copied && p < 2u; ++p) {
+            if (CVPixelBufferGetWidthOfPlane(source, p) != expW[p] ||
+                CVPixelBufferGetHeightOfPlane(source, p) != expH[p] ||
+                CVPixelBufferGetWidthOfPlane(staging, p) != expW[p] ||
+                CVPixelBufferGetHeightOfPlane(staging, p) != expH[p]) {
+                copied = false;
+                break;
+            }
+            copied = garnet_vt_copy_plane_rows(
+                CVPixelBufferGetBaseAddressOfPlane(staging, p), CVPixelBufferGetBytesPerRowOfPlane(staging, p),
+                CVPixelBufferGetBaseAddressOfPlane(source, p), CVPixelBufferGetBytesPerRowOfPlane(source, p),
+                rowBytes[p], expH[p]);
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(staging, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    if (!copied) return false;
+    return garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(staging), out) &&
+           out->layout.width == width && out->layout.height == height && out->layout.format == format;
+}
+
 void garnet_vt_retain_iosurface(const void *surface) {
     CFRetain(surface);
 }

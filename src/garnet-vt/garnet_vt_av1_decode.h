@@ -35,6 +35,10 @@ struct garnet_vt_av1_tu_result {
     int8_t outputMirrorIndex;
     int8_t outputDpbSlot;
     bool outputWasWritten;
+    VkExtent2D sequenceExtent;
+    VkExtent2D outputExtent;
+    bool requiresSessionResize;
+    bool keyReset;
 };
 
 typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
@@ -42,6 +46,14 @@ typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_tu_result *summary);
+
+VkResult garnet_vt_av1_resize_session(const struct garnet_video_device *device, struct garnet_vt_profile *profile,
+                                      const uint8_t *sequencePayload, size_t sequenceBytes, VkFormat pixelFormat,
+                                      struct garnet_vt_av1_parameters *parameters, struct garnet_vt_session *session,
+                                      struct garnet_vt_optimal_image slotImages[STD_VIDEO_AV1_NUM_REF_FRAMES + 1],
+                                      struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES],
+                                      struct garnet_vt_output_pool *outputPool, struct garnet_vt_av1_dpb *dpb,
+                                      VkExtent2D *codedOut, bool *initializedDpb);
 
 VkResult garnet_vt_record_av1_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                  const struct garnet_vt_av1_parameters *parameters, VkCommandBuffer commands,

@@ -2,15 +2,50 @@
 
 #include "garnet_vt_session.h"
 
+#define GARNET_VT_H265_MAX_VPS 8u
+#define GARNET_VT_H265_MAX_SPS 8u
+#define GARNET_VT_H265_MAX_PPS 16u
+#define GARNET_VT_H265_MAX_SCALING 16u
+#define GARNET_VT_H265_MAX_SHORT_TERM_POOL 128u
+
 struct garnet_vt_h265_parameters {
     VkVideoDecodeH265SessionParametersCreateInfoKHR info;
     VkVideoDecodeH265SessionParametersAddInfoKHR add;
-    StdVideoH265VideoParameterSet vps;
-    StdVideoH265SequenceParameterSet sps;
-    StdVideoH265PictureParameterSet pps;
-    StdVideoH265ProfileTierLevel vpsProfile, spsProfile;
-    StdVideoH265DecPicBufMgr vpsBuffering, spsBuffering;
-    StdVideoH265ShortTermRefPicSet shortTerm[64];
+    union {
+        StdVideoH265VideoParameterSet vps;
+        StdVideoH265VideoParameterSet vpsList[GARNET_VT_H265_MAX_VPS];
+    };
+    union {
+        StdVideoH265SequenceParameterSet sps;
+        StdVideoH265SequenceParameterSet spsList[GARNET_VT_H265_MAX_SPS];
+    };
+    union {
+        StdVideoH265PictureParameterSet pps;
+        StdVideoH265PictureParameterSet ppsList[GARNET_VT_H265_MAX_PPS];
+    };
+    union {
+        StdVideoH265ProfileTierLevel vpsProfile;
+        StdVideoH265ProfileTierLevel vpsProfiles[GARNET_VT_H265_MAX_VPS];
+    };
+    union {
+        StdVideoH265ProfileTierLevel spsProfile;
+        StdVideoH265ProfileTierLevel spsProfiles[GARNET_VT_H265_MAX_SPS];
+    };
+    union {
+        StdVideoH265DecPicBufMgr vpsBuffering;
+        StdVideoH265DecPicBufMgr vpsBufferings[GARNET_VT_H265_MAX_VPS];
+    };
+    union {
+        StdVideoH265DecPicBufMgr spsBuffering;
+        StdVideoH265DecPicBufMgr spsBufferings[GARNET_VT_H265_MAX_SPS];
+    };
+    union {
+        StdVideoH265ShortTermRefPicSet shortTerm[64];
+        StdVideoH265ShortTermRefPicSet shortTermPool[GARNET_VT_H265_MAX_SHORT_TERM_POOL];
+    };
+    StdVideoH265LongTermRefPicsSps longTerm[GARNET_VT_H265_MAX_SPS];
+    StdVideoH265ScalingLists scalingLists[GARNET_VT_H265_MAX_SCALING];
+    uint32_t vpsCount, spsCount, ppsCount, shortTermCount, scalingListCount;
     bool fullRange;
 };
 
@@ -23,6 +58,16 @@ struct garnet_vt_h265_dpb {
 
 VkResult garnet_vt_h265_parameters_init(struct garnet_vt_h265_parameters *parameters, const uint8_t *const nals[3],
                                        const size_t bytes[3]);
+VkResult garnet_vt_h265_parameters_init_many(struct garnet_vt_h265_parameters *parameters,
+                                             const uint8_t *const *vpsNals, const size_t *vpsSizes, size_t vpsCount,
+                                             const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                             const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount);
+const StdVideoH265VideoParameterSet *garnet_vt_h265_find_vps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t vpsId);
+const StdVideoH265SequenceParameterSet *garnet_vt_h265_find_sps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t spsId);
+const StdVideoH265PictureParameterSet *garnet_vt_h265_find_pps(
+    const struct garnet_vt_h265_parameters *parameters, uint8_t ppsId);
 VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
                                       const struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session);
 VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const struct garnet_vt_session *session,

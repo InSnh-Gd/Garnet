@@ -40,6 +40,10 @@ struct garnet_vt_vp9_tu_result {
     int8_t outputSlot;
     bool hasOutput;
     bool needsScratchOutput;
+    VkExtent2D maxFrameExtent;
+    VkExtent2D outputExtent;
+    bool requiresSessionResize;
+    bool keyReset;
 };
 
 typedef VkResult (*garnet_vt_vp9_flush_fn)(void *context);
@@ -52,6 +56,12 @@ VkResult garnet_vt_vp9_frame_init(struct garnet_vt_vp9_frame *frame, const uint8
 VkResult garnet_vt_inspect_vp9_tu(const uint8_t *sample, size_t bytes, VkExtent2D codedExtent, uint32_t bitDepth,
                                   bool fullRange, const struct garnet_vt_vp9_dpb *dpb,
                                   struct garnet_vt_vp9_tu_result *summary);
+VkResult garnet_vt_vp9_resize_session(const struct garnet_video_device *device, const struct garnet_vt_profile *profile,
+                                      VkExtent2D newExtent, VkFormat pixelFormat, struct garnet_vt_session *session,
+                                      struct garnet_vt_dpb_image *dpb,
+                                      struct garnet_vt_optimal_image slotImages[STD_VIDEO_VP9_NUM_REF_FRAMES + 1],
+                                      struct garnet_vt_output_pool *outputPool, struct garnet_vt_vp9_dpb *vp9Dpb,
+                                      VkExtent2D *codedOut, bool *initializedDpb);
 VkResult garnet_vt_record_vp9_tu(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                  VkCommandBuffer commands, const struct garnet_vt_bitstream *bitstream,
                                  const uint8_t *sample, size_t bytes, VkExtent2D codedExtent,

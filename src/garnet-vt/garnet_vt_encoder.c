@@ -10,7 +10,9 @@
 
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct OpaqueVTEncoderSession *encoder_session;
 typedef struct OpaqueVTEncoderFrame *encoder_frame;
@@ -25,7 +27,9 @@ struct encoder {
     struct garnet_vt_profile profile;
     VkVideoEncodeUsageInfoKHR usage;
     VkVideoEncodeProfileRgbConversionInfoVALVE rgbProfile;
+    VkVideoEncodeCapabilitiesKHR encodeCaps;
     struct garnet_vt_rate_control rate;
+    struct garnet_vt_rate_control appliedRate;
     struct garnet_vt_h264_encode_state reference;
     struct garnet_vt_h265_encode_state hevcReference;
     struct garnet_vt_av1_encode_state av1Reference;
@@ -38,13 +42,24 @@ struct encoder {
     VkQueryPool feedback;
     VkExtent2D extent;
     VkFormat inputFormat;
+    CMTime frameDuration;
+    CMTime lastKeyPts;
+    uint32_t framesSinceKey;
+    uint32_t maxKeyInterval;
+    double maxKeyDurationSec;
+    double quality;
+    int32_t minQp, maxQp;
     int32_t qp;
     FourCharCode codec;
+    bool hasQuality;
+    bool hasLastKeyPts;
+    bool fullRange;
     bool emitting;
     bool padded;
     encoder_session output;
     CMVideoFormatDescriptionRef format;
     CFMutableDictionaryRef properties;
+    CVPixelBufferRef stagingPixel;
     CVPixelBufferRef quarantinedPixel;
     pthread_mutex_t lock;
     bool poisoned;
@@ -55,8 +70,44 @@ static struct encoder **encoder_storage(CMBaseObjectRef object) {
 }
 
 static CFStringRef encoder_identifier(FourCharCode codec) {
-    if (codec == kCMVideoCodecType_AV1) return CFSTR("org.garnet.video.av1");
-    return codec == kCMVideoCodecType_HEVC ? CFSTR("org.garnet.video.hevc") : CFSTR("org.garnet.video.h264");
+    if (codec == kCMVideoCodecType_AV1) return CFSTR("org.garnet.vt.encoder.av1");
+    return codec == kCMVideoCodecType_HEVC ? CFSTR("org.garnet.vt.encoder.hevc") : CFSTR("org.garnet.vt.encoder.avc");
+}
+
+static bool parse_expected_fps(CFTypeRef value, CMTime *out) {
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return false;
+    double fps = 0.0;
+    if (!CFNumberGetValue(value, kCFNumberDoubleType, &fps) || !isfinite(fps) || fps <= 0.0 || fps > 1000.0)
+        return false;
+    const int32_t rounded = (int32_t)(fps + 0.5);
+    if (fabs(fps - (double)rounded) < 1e-6 && rounded > 0) *out = CMTimeMake(1, rounded);
+    else *out = CMTimeMake(1000, (int32_t)(fps * 1000.0 + 0.5));
+    return true;
+}
+
+static bool parse_cf_profile_level(FourCharCode codec, uint32_t depth, CFTypeRef value,
+                                   struct garnet_vt_profile_level *out) {
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return false;
+    char text[64];
+    if (!CFStringGetCString((CFStringRef)value, text, sizeof(text), kCFStringEncodingASCII)) return false;
+    return garnet_vt_parse_profile_level(codec, depth, text, out);
+}
+
+static bool read_color_code_point(CFStringRef key, CFTypeRef value, uint8_t *codeOut) {
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return false;
+    int32_t code = 0;
+    if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries))
+        code = CVColorPrimariesGetIntegerCodePointForString((CFStringRef)value);
+    else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction))
+        code = CVTransferFunctionGetIntegerCodePointForString((CFStringRef)value);
+    else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix))
+        code = CVYCbCrMatrixGetIntegerCodePointForString((CFStringRef)value);
+    else
+        return false;
+    /* CoreVideo maps unrecognized strings to 2 (Unspecified); reject bogus tags fail-closed. */
+    if (code <= 0 || code == 2 || code > 255) return false;
+    if (codeOut) *codeOut = (uint8_t)code;
+    return true;
 }
 
 static void destroy_encode_resources(struct encoder *state) {
@@ -83,6 +134,7 @@ static void finalize_encoder(CMBaseObjectRef object) {
     destroy_encode_resources(state);
     garnet_vt_import_purge(&state->imports);
     garnet_vt_close_device(&state->owner);
+    if (state->stagingPixel) CVPixelBufferRelease(state->stagingPixel);
     if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
     CFRelease(state->properties);
     pthread_mutex_destroy(&state->imports.lock);
@@ -112,18 +164,140 @@ static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CM
     return noErr;
 }
 
+static void store_rate_property(CFMutableDictionaryRef dict, CFStringRef key, CFTypeRef value) {
+    if (CFEqual(key, CFSTR("ConstantBitRate"))) {
+        CFDictionaryRemoveValue(dict, kVTCompressionPropertyKey_AverageBitRate);
+        CFDictionaryRemoveValue(dict, kVTCompressionPropertyKey_DataRateLimits);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) ||
+               CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+        CFDictionaryRemoveValue(dict, CFSTR("ConstantBitRate"));
+    }
+    CFDictionarySetValue(dict, key, value);
+}
+
 static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
     struct encoder *state = *encoder_storage(object);
     if (!key || !value) return kVTParameterErr;
-    if (!CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && !CFEqual(key, kVTCompressionPropertyKey_DataRateLimits) &&
-        !CFEqual(key, kVTCompressionPropertyKey_RealTime) && !CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering) &&
-        !CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) && !CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) &&
-        !CFEqual(key, kVTVideoEncoderSpecification_EnableLowLatencyRateControl)) return kVTPropertyNotSupportedErr;
-    if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering) && !CFEqual(value, kCFBooleanFalse))
-        return kVTParameterErr;
+
+    const bool isAvg = CFEqual(key, kVTCompressionPropertyKey_AverageBitRate);
+    const bool isLimits = CFEqual(key, kVTCompressionPropertyKey_DataRateLimits);
+    const bool isCbr = CFEqual(key, CFSTR("ConstantBitRate"));
+    const bool isFps = CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate);
+    const bool isMaxKey = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval);
+    const bool isMaxKeyDur = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration);
+    const bool isQuality = CFEqual(key, kVTCompressionPropertyKey_Quality);
+    const bool isRealTime = CFEqual(key, kVTCompressionPropertyKey_RealTime);
+    const bool isReorder = CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering);
+    const bool isProfile = CFEqual(key, kVTCompressionPropertyKey_ProfileLevel);
+    const bool isLowLat = CFEqual(key, kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+    const bool isEntropy = CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode);
+    const bool isColor = CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) ||
+                         CFEqual(key, kVTCompressionPropertyKey_TransferFunction) ||
+                         CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix);
+
+    if (isEntropy && state->codec != kCMVideoCodecType_H264) return kVTPropertyNotSupportedErr;
+    if (!isAvg && !isLimits && !isCbr && !isFps && !isMaxKey && !isMaxKeyDur && !isQuality &&
+        !isRealTime && !isReorder && !isProfile && !isLowLat && !isEntropy && !isColor)
+        return kVTPropertyNotSupportedErr;
+
+    /* VCN 5.0 HEVC exposes zero B-picture references and this bridge is a 1-in-1-out 2-slot pipeline without a reorder queue. */
+    if (isReorder && !CFEqual(value, kCFBooleanFalse)) return kVTParameterErr;
+    if ((isRealTime || isLowLat) && CFGetTypeID(value) != CFBooleanGetTypeID()) return kVTParameterErr;
+
+    uint32_t maxKeyVal = 0;
+    double maxKeyDurVal = 0.0, qualityVal = 0.0;
+    CMTime fpsDuration = kCMTimeInvalid;
+    if (isAvg || isCbr) {
+        int64_t bitrate = 0;
+        if (CFGetTypeID(value) != CFNumberGetTypeID() || CFNumberIsFloatType(value) ||
+            !CFNumberGetValue(value, kCFNumberSInt64Type, &bitrate) || bitrate <= 0)
+            return kVTParameterErr;
+    } else if (isLimits) {
+        if (CFGetTypeID(value) != CFArrayGetTypeID()) return kVTParameterErr;
+    } else if (isFps) {
+        if (!parse_expected_fps(value, &fpsDuration)) return kVTParameterErr;
+    } else if (isMaxKey) {
+        int64_t interval = 0;
+        if (CFGetTypeID(value) != CFNumberGetTypeID() || CFNumberIsFloatType(value) ||
+            !CFNumberGetValue(value, kCFNumberSInt64Type, &interval) || interval < 0 || interval > UINT32_MAX)
+            return kVTParameterErr;
+        maxKeyVal = (uint32_t)interval;
+    } else if (isMaxKeyDur) {
+        if (CFGetTypeID(value) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(value, kCFNumberDoubleType, &maxKeyDurVal) ||
+            !isfinite(maxKeyDurVal) || maxKeyDurVal < 0.0)
+            return kVTParameterErr;
+    } else if (isQuality) {
+        if (CFGetTypeID(value) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(value, kCFNumberDoubleType, &qualityVal) ||
+            !isfinite(qualityVal) || qualityVal < 0.0 || qualityVal > 1.0)
+            return kVTParameterErr;
+    } else if (isEntropy) {
+        if (CFGetTypeID(value) != CFStringGetTypeID() ||
+            (!CFEqual(value, kVTH264EntropyMode_CABAC) && !CFEqual(value, kVTH264EntropyMode_CAVLC)))
+            return kVTParameterErr;
+    } else if (isProfile) {
+        struct garnet_vt_profile_level parsed;
+        const bool ok8 = parse_cf_profile_level(state->codec, 8, value, &parsed);
+        const bool ok10 = state->codec != kCMVideoCodecType_H264 &&
+                          parse_cf_profile_level(state->codec, 10, value, &parsed);
+        if (!ok8 && !ok10) return kVTParameterErr;
+    } else if (isColor) {
+        if (!read_color_code_point(key, value, NULL)) return kVTParameterErr;
+    }
+
     pthread_mutex_lock(&state->lock);
-    const OSStatus status = state->video.handle ? kVTPropertyReadOnlyErr : noErr;
-    if (!status) CFDictionarySetValue(state->properties, key, value);
+    OSStatus status = noErr;
+    if (!state->video.handle) {
+        store_rate_property(state->properties, key, value);
+        if (isMaxKey) state->maxKeyInterval = maxKeyVal;
+        else if (isMaxKeyDur) state->maxKeyDurationSec = maxKeyDurVal;
+        else if (isQuality) {
+            state->hasQuality = true;
+            state->quality = qualityVal;
+        }
+    } else if (isMaxKey) {
+        CFDictionarySetValue(state->properties, key, value);
+        state->maxKeyInterval = maxKeyVal;
+    } else if (isMaxKeyDur) {
+        CFDictionarySetValue(state->properties, key, value);
+        state->maxKeyDurationSec = maxKeyDurVal;
+    } else if (isQuality) {
+        const int32_t nextQp = garnet_vt_quality_to_qp(qualityVal, state->minQp, state->maxQp);
+        if (nextQp < 0) {
+            status = kVTParameterErr;
+        } else {
+            CFDictionarySetValue(state->properties, key, value);
+            state->hasQuality = true;
+            state->quality = qualityVal;
+            state->qp = nextQp;
+        }
+    } else if (isAvg || isLimits || isCbr || isFps) {
+        CFMutableDictionaryRef candidate = CFDictionaryCreateMutableCopy(NULL, 0, state->properties);
+        if (!candidate) {
+            status = kVTAllocationFailedErr;
+        } else {
+            store_rate_property(candidate, key, value);
+            const CMTime duration = isFps ? fpsDuration : state->frameDuration;
+            struct garnet_vt_rate_control nextRate;
+            bool reordering = false;
+            if (garnet_vt_rate_from_properties(candidate, candidate, duration, &state->encodeCaps,
+                                               &nextRate, &reordering) != VK_SUCCESS) {
+                CFRelease(candidate);
+                status = kVTParameterErr;
+            } else {
+                CFRelease(state->properties);
+                state->properties = candidate;
+                state->frameDuration = duration;
+                state->rate = nextRate;
+                garnet_vt_rate_control_rebind(&state->rate);
+                state->rate.pendingUpdate = true;
+                state->rate.previousInfo = &state->appliedRate.info;
+            }
+        }
+    } else {
+        status = kVTPropertyReadOnlyErr;
+    }
     pthread_mutex_unlock(&state->lock);
     return status;
 }
@@ -140,7 +314,7 @@ static OSStatus copy_encoder_property(CMBaseObjectRef object, CFStringRef key, C
     return value ? noErr : kVTPropertyNotSupportedErr;
 }
 
-static VkResult create_encode_session(struct encoder *state, VkFormat input, uint32_t depth, CMTime duration) {
+static VkResult create_encode_session(struct encoder *state, VkFormat input, uint32_t depth, bool fullRange, CMTime duration) {
     const VkFormat nv12 = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
     const VkFormat p010 = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
     const bool hevc = state->codec == kCMVideoCodecType_HEVC;
@@ -149,17 +323,18 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     const struct garnet_video_device *device = &state->owner.handles;
     if ((rgb && !device->encodeRgb) || (depth == 10 && !hevc && !av1)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const CFTypeRef profileLevel = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ProfileLevel);
-    StdVideoH264ProfileIdc profileId = STD_VIDEO_H264_PROFILE_IDC_HIGH;
-    if (av1) {
-        if (profileLevel) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-    } else if (hevc && profileLevel) {
-        if (!CFEqual(profileLevel, depth == 10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel))
-            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-    } else if (profileLevel) {
-        if (CFEqual(profileLevel, kVTProfileLevel_H264_Baseline_AutoLevel)) profileId = STD_VIDEO_H264_PROFILE_IDC_BASELINE;
-        else if (CFEqual(profileLevel, kVTProfileLevel_H264_Main_AutoLevel)) profileId = STD_VIDEO_H264_PROFILE_IDC_MAIN;
-        else if (!CFEqual(profileLevel, kVTProfileLevel_H264_High_AutoLevel)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-    }
+    struct garnet_vt_profile_level parsedLevel = {
+        .h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH,
+        .h264Level = STD_VIDEO_H264_LEVEL_IDC_INVALID,
+        .h265Profile = depth == 10 ? STD_VIDEO_H265_PROFILE_IDC_MAIN_10 : STD_VIDEO_H265_PROFILE_IDC_MAIN,
+        .h265Level = STD_VIDEO_H265_LEVEL_IDC_INVALID,
+        .av1Profile = STD_VIDEO_AV1_PROFILE_MAIN,
+        .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
+        .autoLevel = true,
+    };
+    if (profileLevel && !parse_cf_profile_level(state->codec, depth, profileLevel, &parsedLevel))
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    const StdVideoH264ProfileIdc profileId = av1 || hevc ? STD_VIDEO_H264_PROFILE_IDC_HIGH : parsedLevel.h264Profile;
     VkResult result = garnet_vt_init_profile(&state->profile, state->codec, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
                                             VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, profileId, false);
     if (result != VK_SUCCESS) return result;
@@ -170,9 +345,40 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         .tuningMode = lowLatency == kCFBooleanTrue ? VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR :
                       realTime == kCFBooleanTrue ? VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR : VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR };
     state->profile.info.pNext = &state->usage;
+
+    struct garnet_vt_encode_color color = {
+        .fullRange = fullRange,
+        .colorPrimaries = 2,
+        .transferCharacteristics = 2,
+        .matrixCoefficients = 2,
+    };
+    const CFTypeRef primariesVal = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ColorPrimaries);
+    const CFTypeRef transferVal = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_TransferFunction);
+    const CFTypeRef matrixVal = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_YCbCrMatrix);
+    if (primariesVal) {
+        if (!read_color_code_point(kVTCompressionPropertyKey_ColorPrimaries, primariesVal, &color.colorPrimaries))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        color.hasColorDescription = true;
+    }
+    if (transferVal) {
+        if (!read_color_code_point(kVTCompressionPropertyKey_TransferFunction, transferVal, &color.transferCharacteristics))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        color.hasColorDescription = true;
+    }
+    if (matrixVal) {
+        if (!read_color_code_point(kVTCompressionPropertyKey_YCbCrMatrix, matrixVal, &color.matrixCoefficients))
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        color.hasColorDescription = true;
+    }
+
+    VkVideoEncodeRgbModelConversionFlagBitsVALVE rgbModel = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE;
+    if (color.matrixCoefficients == 5 || color.matrixCoefficients == 6)
+        rgbModel = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_601_BIT_VALVE;
+    else if (color.matrixCoefficients == 9 || color.matrixCoefficients == 10)
+        rgbModel = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_2020_BIT_VALVE;
     const VkVideoEncodeSessionRgbConversionCreateInfoVALVE conversion = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE_INFO_VALVE,
-        .rgbModel = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE,
+        .rgbModel = rgbModel,
         .rgbRange = VK_VIDEO_ENCODE_RGB_RANGE_COMPRESSION_NARROW_RANGE_BIT_VALVE,
         .xChromaOffset = VK_VIDEO_ENCODE_RGB_CHROMA_OFFSET_COSITED_EVEN_BIT_VALVE,
         .yChromaOffset = VK_VIDEO_ENCODE_RGB_CHROMA_OFFSET_COSITED_EVEN_BIT_VALVE };
@@ -201,35 +407,69 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             av1Caps.requiresGopRemainingFrames || av1Caps.maxQIndex > 255 || av1Caps.minQIndex > av1Caps.maxQIndex ||
             !align.width || !align.height) return VK_ERROR_FEATURE_NOT_PRESENT;
         state->padded = state->extent.width % align.width || state->extent.height % align.height;
-        state->qp = av1Caps.minQIndex > 128 ? av1Caps.minQIndex : av1Caps.maxQIndex < 128 ? av1Caps.maxQIndex : 128;
+        state->minQp = (int32_t)av1Caps.minQIndex;
+        state->maxQp = (int32_t)av1Caps.maxQIndex;
+        state->qp = state->hasQuality ? garnet_vt_quality_to_qp(state->quality, state->minQp, state->maxQp)
+                                      : (state->minQp > 128 ? state->minQp : state->maxQp < 128 ? state->maxQp : 128);
     } else {
         const int minQp = hevc ? h265.minQp : avc.minQp, maxQp = hevc ? h265.maxQp : avc.maxQp;
         if (!(hevc ? h265.maxPPictureL0ReferenceCount && h265.maxSliceSegmentCount : avc.maxPPictureL0ReferenceCount && avc.maxSliceCount) ||
             minQp < 0 || maxQp > 51 || minQp > maxQp) return VK_ERROR_FEATURE_NOT_PRESENT;
-        state->qp = minQp > 24 ? minQp : maxQp < 24 ? maxQp : 24;
+        state->minQp = minQp;
+        state->maxQp = maxQp;
+        state->qp = state->hasQuality ? garnet_vt_quality_to_qp(state->quality, state->minQp, state->maxQp)
+                                      : (minQp > 24 ? minQp : maxQp < 24 ? maxQp : 24);
     }
+    if (state->qp < 0) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
     const CFTypeRef frameRate = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ExpectedFrameRate);
     if (!CMTIME_IS_NUMERIC(duration) || duration.value <= 0) {
-        int32_t fps = 30;
-        if (frameRate && (CFGetTypeID(frameRate) != CFNumberGetTypeID() ||
-            !CFNumberGetValue(frameRate, kCFNumberSInt32Type, &fps) || fps <= 0)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-        duration = CMTimeMake(1, fps);
+        if (frameRate) {
+            if (!parse_expected_fps(frameRate, &duration)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        } else {
+            duration = CMTimeMake(1, 30);
+        }
     }
     bool reordering;
     result = garnet_vt_rate_from_properties(state->properties, state->properties, duration, &encode, &state->rate, &reordering);
     if (result != VK_SUCCESS) return result;
+    garnet_vt_rate_control_rebind(&state->rate);
+    state->appliedRate = state->rate;
+    garnet_vt_rate_control_rebind(&state->appliedRate);
+    state->encodeCaps = encode;
+    state->encodeCaps.pNext = NULL;
+    state->frameDuration = duration;
+
     struct garnet_vt_h264_encoder parameters;
     struct garnet_vt_h265_encoder hevcParameters;
     struct garnet_vt_av1_encoder av1Parameters;
     const void *codecParameters;
+    StdVideoAV1Level av1Level = av1Caps.maxLevel;
     if (av1) {
-        result = garnet_vt_av1_encode_parameters(&av1Parameters, state->extent, depth, av1Caps.maxLevel);
+        if (!parsedLevel.autoLevel) {
+            if (parsedLevel.av1Level > av1Caps.maxLevel) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+            av1Level = parsedLevel.av1Level;
+        }
+        result = garnet_vt_av1_encode_parameters_ex(&av1Parameters, state->extent, depth, av1Level, &color);
         codecParameters = &av1Parameters.info;
     } else if (hevc) {
-        result = garnet_vt_h265_encode_parameters(&hevcParameters, state->extent, depth, h265.maxLevelIdc);
+        StdVideoH265LevelIdc hevcLevel = h265.maxLevelIdc;
+        if (!parsedLevel.autoLevel) {
+            if (parsedLevel.h265Level > h265.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+            hevcLevel = parsedLevel.h265Level;
+        }
+        result = garnet_vt_h265_encode_parameters_ex(&hevcParameters, state->extent, depth, hevcLevel, &color);
         codecParameters = &hevcParameters.info;
     } else {
-        result = garnet_vt_h264_encode_parameters(&parameters, state->extent, profileId, avc.maxLevelIdc);
+        StdVideoH264LevelIdc h264Level = avc.maxLevelIdc;
+        if (!parsedLevel.autoLevel) {
+            if (parsedLevel.h264Level > avc.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+            h264Level = parsedLevel.h264Level;
+        }
+        const CFTypeRef entropy = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_H264EntropyMode);
+        const bool cabac = entropy ? CFEqual(entropy, kVTH264EntropyMode_CABAC)
+                                   : (profileId != STD_VIDEO_H264_PROFILE_IDC_BASELINE);
+        result = garnet_vt_h264_encode_parameters_ex(&parameters, state->extent, profileId, h264Level, cabac, &color);
         codecParameters = &parameters.info;
     }
     if (result != VK_SUCCESS) return result;
@@ -240,7 +480,7 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         .maxDpbSlots = 2, .maxActiveReferencePictures = 1 };
     result = garnet_vt_create_session(device, &session, codecParameters, &state->video);
     if (result == VK_SUCCESS) {
-        if (av1) result = garnet_vt_create_av1_encode_format(device, &state->video, state->extent, depth, av1Caps.maxLevel, &state->format);
+        if (av1) result = garnet_vt_create_av1_encode_format(device, &state->video, state->extent, depth, av1Level, &state->format);
         else result = garnet_vt_create_h26x_encode_format(device, &state->video, 0, 0, 0, &state->format);
     }
     if (result == VK_SUCCESS) result = garnet_vt_create_commands(device, &state->commands);
@@ -248,8 +488,12 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     if (result == VK_SUCCESS)
         result = garnet_vt_create_bitstream(device, &state->video, &state->profile.info, 32u << 20, &state->bitstream);
     if (result == VK_SUCCESS) result = garnet_vt_create_encode_feedback(device, &state->profile.info, &state->feedback);
-    if (result == VK_SUCCESS) state->inputFormat = input;
-    else destroy_encode_resources(state);
+    if (result == VK_SUCCESS) {
+        state->inputFormat = input;
+        state->fullRange = fullRange;
+    } else {
+        destroy_encode_resources(state);
+    }
     return result;
 }
 
@@ -259,23 +503,39 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     if (!state->output || !frame || !image || !CMTIME_IS_NUMERIC(pts)) return kVTParameterErr;
     if (!garnet_vt_video_allowed()) return kVTVideoEncoderNotAvailableNowErr;
     const OSType pixel = CVPixelBufferGetPixelFormatType(image);
-    uint32_t depth;
-    const VkFormat input = garnet_vt_encode_surface_format(pixel, &depth);
+    uint32_t depth = 0;
+    bool fullRange = false;
+    const VkFormat input = garnet_vt_encode_surface_format_range(pixel, &depth, &fullRange);
     if (input == VK_FORMAT_UNDEFINED) return kVTParameterErr;
-    struct garnet_vt_surface surface;
-    if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(image), &surface) || surface.layout.width != state->extent.width ||
-        surface.layout.height != state->extent.height || surface.layout.format != input) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
     if (state->poisoned || state->emitting) {
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }
+    struct garnet_vt_surface surface;
+    CVPixelBufferRef activePixel = image;
+    IOSurfaceRef io = CVPixelBufferGetIOSurface(image);
+    bool described = false;
+    if (io) {
+        described = garnet_vt_describe_iosurface(io, &surface) &&
+                    surface.layout.width == state->extent.width &&
+                    surface.layout.height == state->extent.height &&
+                    surface.layout.format == input;
+    } else {
+        described = garnet_vt_stage_pixel_buffer(image, &state->stagingPixel, state->extent.width,
+                                                 state->extent.height, pixel, &surface);
+        activePixel = state->stagingPixel;
+    }
+    if (!described) {
+        pthread_mutex_unlock(&state->lock);
+        return kVTParameterErr;
+    }
     const struct garnet_video_device *device = &state->owner.handles;
     const bool hevc = state->codec == kCMVideoCodecType_HEVC;
     const bool av1 = state->codec == kCMVideoCodecType_AV1;
     VkResult result = VK_SUCCESS;
-    if (!state->video.handle) result = create_encode_session(state, input, depth, duration);
-    else if (state->inputFormat != surface.layout.format) result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!state->video.handle) result = create_encode_session(state, input, depth, fullRange, duration);
+    else if (state->inputFormat != surface.layout.format || state->fullRange != fullRange) result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (result == VK_SUCCESS) result = garnet_vt_begin_commands(device, &state->commands);
     if (result == VK_SUCCESS && !state->av1Reference.valid && !state->hevcReference.valid && !state->reference.valid)
         result = garnet_vt_record_dpb(device, &state->dpb, state->commands.video);
@@ -288,20 +548,25 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     struct garnet_vt_h265_encode_state hevcPending;
     struct garnet_vt_av1_encode_state av1Pending;
     const void *forceKey = properties ? CFDictionaryGetValue(properties, kVTEncodeFrameOptionKey_ForceKeyFrame) : NULL;
+    const bool hasPrior = av1 ? state->av1Reference.valid : hevc ? state->hevcReference.valid : state->reference.valid;
+    const double elapsedSec = state->hasLastKeyPts ? CMTimeGetSeconds(CMTimeSubtract(pts, state->lastKeyPts)) : 0.0;
+    const bool keyframe = garnet_vt_encode_should_keyframe(
+        forceKey == kCFBooleanTrue, hasPrior, state->framesSinceKey,
+        elapsedSec, state->maxKeyInterval, state->maxKeyDurationSec);
     if (result == VK_SUCCESS) {
         PFN_vkResetQueryPool reset = (PFN_vkResetQueryPool)device->getDeviceProcAddr(device->device, "vkResetQueryPool");
         reset(device->device, state->feedback, 0, 1);
         if (av1)
             result = garnet_vt_record_av1_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->av1Reference, forceKey == kCFBooleanTrue,
+                &state->picture.resource, state->dpb.pictures, &state->av1Reference, keyframe,
                 state->padded, state->qp, &state->rate, state->feedback, &av1Pending);
         else if (hevc)
             result = garnet_vt_record_h265_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->hevcReference, forceKey == kCFBooleanTrue,
+                &state->picture.resource, state->dpb.pictures, &state->hevcReference, keyframe,
                 state->qp, &state->rate, state->feedback, &hevcPending);
         else
             result = garnet_vt_record_h264_encode(device, &state->video, state->commands.video, &state->bitstream,
-                &state->picture.resource, state->dpb.pictures, &state->reference, forceKey == kCFBooleanTrue,
+                &state->picture.resource, state->dpb.pictures, &state->reference, keyframe,
                 state->qp, &state->rate, state->feedback, &pending);
     }
     if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
@@ -313,16 +578,30 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         submitted = true;
     }
     const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->picture, 2000000000ull);
-    if (retired != VK_SUCCESS) state->quarantinedPixel = CVPixelBufferRetain(image);
+    if (retired != VK_SUCCESS) {
+        state->quarantinedPixel = CVPixelBufferRetain(activePixel);
+        if (activePixel == state->stagingPixel) {
+            CVPixelBufferRelease(state->stagingPixel);
+            state->stagingPixel = NULL;
+        }
+    }
     CMSampleBufferRef sample = NULL;
+    bool sync = false;
     if (result == VK_SUCCESS && retired == VK_SUCCESS) {
+        /* GPU command buffer retired: commit applied rate before unlocking for emit_encoded re-entrancy. */
+        state->appliedRate = state->rate;
+        state->appliedRate.pendingUpdate = false;
+        state->appliedRate.previousInfo = NULL;
+        garnet_vt_rate_control_rebind(&state->appliedRate);
+        state->rate.pendingUpdate = false;
+        state->rate.previousInfo = NULL;
         const VkVideoEncodeInfoKHR region = { .dstBuffer = state->bitstream.buffer, .dstBufferRange = state->bitstream.bytes };
         const uint8_t *payload;
         size_t bytes;
         result = garnet_vt_read_encode_feedback(device, state->feedback, &region, &state->bitstream, &payload, &bytes);
         if (result == VK_SUCCESS) {
             const CMSampleTimingInfo timing = { .duration = duration, .presentationTimeStamp = pts, .decodeTimeStamp = kCMTimeInvalid };
-            const bool sync = av1 ? av1Pending.reference.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY :
+            sync = av1 ? av1Pending.reference.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY :
                 hevc ? hevcPending.reference.PicOrderCntVal == 0 : pending.reference.FrameNum == 0;
             result = garnet_vt_create_encoded_sample(state->format, payload, bytes, &timing, sync, &sample);
         }
@@ -337,10 +616,20 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     const OSStatus status = emit_encoded(output, frame, noErr, 0, sample);
     CFRelease(sample);
     pthread_mutex_lock(&state->lock);
-    if (status) state->poisoned = true;
-    else if (av1) state->av1Reference = av1Pending;
-    else if (hevc) state->hevcReference = hevcPending;
-    else state->reference = pending;
+    if (status) {
+        state->poisoned = true;
+    } else {
+        if (av1) state->av1Reference = av1Pending;
+        else if (hevc) state->hevcReference = hevcPending;
+        else state->reference = pending;
+        if (sync) {
+            state->framesSinceKey = 1;
+            state->lastKeyPts = pts;
+            state->hasLastKeyPts = true;
+        } else {
+            ++state->framesSinceKey;
+        }
+    }
     state->emitting = false;
     pthread_mutex_unlock(&state->lock);
     CFRelease((CFTypeRef)object);
@@ -357,17 +646,34 @@ static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
 }
 
 static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *properties) {
-    (void)object;
-    const void *keys[] = { kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits,
-        kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_ExpectedFrameRate,
-        kVTCompressionPropertyKey_ProfileLevel, kVTVideoEncoderSpecification_EnableLowLatencyRateControl };
+    struct encoder *state = *encoder_storage(object);
+    const void *keys[] = {
+        kVTCompressionPropertyKey_AverageBitRate,
+        kVTCompressionPropertyKey_DataRateLimits,
+        CFSTR("ConstantBitRate"),
+        kVTCompressionPropertyKey_RealTime,
+        kVTCompressionPropertyKey_AllowFrameReordering,
+        kVTCompressionPropertyKey_ExpectedFrameRate,
+        kVTCompressionPropertyKey_ProfileLevel,
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+        kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+        kVTCompressionPropertyKey_Quality,
+        kVTCompressionPropertyKey_ColorPrimaries,
+        kVTCompressionPropertyKey_TransferFunction,
+        kVTCompressionPropertyKey_YCbCrMatrix,
+        kVTCompressionPropertyKey_H264EntropyMode,
+    };
+    const size_t total = sizeof(keys) / sizeof(keys[0]);
+    const size_t count = (state && state->codec == kCMVideoCodecType_H264) ? total : total - 1u;
     const void *entryKeys[] = { kVTPropertyReadWriteStatusKey };
     const void *entryValues[] = { kVTPropertyReadWriteStatus_ReadWrite };
     CFDictionaryRef entry = CFDictionaryCreate(NULL, entryKeys, entryValues, 1, &kCFTypeDictionaryKeyCallBacks,
                                                &kCFTypeDictionaryValueCallBacks);
     if (!entry) return kVTAllocationFailedErr;
-    const void *values[] = { entry, entry, entry, entry, entry, entry, entry };
-    *properties = CFDictionaryCreate(NULL, keys, values, sizeof(keys) / sizeof(keys[0]), &kCFTypeDictionaryKeyCallBacks,
+    const void *values[sizeof(keys) / sizeof(keys[0])];
+    for (size_t i = 0; i < count; ++i) values[i] = entry;
+    *properties = CFDictionaryCreate(NULL, keys, values, (CFIndex)count, &kCFTypeDictionaryKeyCallBacks,
                                      &kCFTypeDictionaryValueCallBacks);
     CFRelease(entry);
     return *properties ? noErr : kVTAllocationFailedErr;
@@ -482,10 +788,13 @@ OSStatus garnet_vt_register_encoders_v1(void) {
         if (!set_pixel_attributes)
             set_pixel_attributes = (OSStatus (*)(encoder_session, CFDictionaryRef))dlsym(RTLD_DEFAULT, "VTEncoderSessionSetPixelBufferAttributes");
         const CFStringRef *hardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_IsHardwareAccelerated");
+        const CFStringRef hardwareKey = (hardware && *hardware) ? *hardware : CFSTR("VTIsHardwareAccelerated");
+        const CFStringRef *ratingSym = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_Rating");
+        const CFStringRef ratingKey = (ratingSym && *ratingSym) ? *ratingSym : CFSTR("VTRating");
         status = kVTVideoEncoderNotAvailableNowErr;
-        if (registerEncoder && encoder_class_id && emit_encoded && set_pixel_attributes && hardware && *hardware) {
+        if (registerEncoder && encoder_class_id && emit_encoded && set_pixel_attributes) {
             const int score = 1000;
-            const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"), CFSTR("VTRating"), *hardware };
+            const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"), ratingKey, hardwareKey };
             CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &score);
             const FourCharCode codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_AV1 };
             const CFStringRef names[] = { CFSTR("Garnet H.264"), CFSTR("Garnet HEVC"), CFSTR("Garnet AV1") };

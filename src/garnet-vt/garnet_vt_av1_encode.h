@@ -17,6 +17,9 @@ struct garnet_vt_av1_encode_state {
 
 VkResult garnet_vt_av1_encode_parameters(struct garnet_vt_av1_encoder *encoder, VkExtent2D extent,
                                          uint32_t depth, StdVideoAV1Level level);
+VkResult garnet_vt_av1_encode_parameters_ex(struct garnet_vt_av1_encoder *encoder, VkExtent2D extent,
+                                            uint32_t depth, StdVideoAV1Level level,
+                                            const struct garnet_vt_encode_color *color);
 VkResult garnet_vt_record_av1_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                     VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
                                     const VkVideoPictureResourceInfoKHR *source, const VkVideoPictureResourceInfoKHR slots[2],
