@@ -345,7 +345,19 @@ void boot_thread_main(void *arg, wait_result_t) {
                 break;
             }
             uint64_t agdcOut[13] = { 0 };
-            const uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+            uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+            // On single-GPU boots IOAcceleratorFamily2 is not yet resident until demanded;
+            // load it (or GarnetAccel as dependency carrier, still gated by Garnet,AccelLink) before publishing AGDC.
+            if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
+                const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
+                BTLOG("KPI family load for AGDC slide anchor -> %#x", (unsigned)frc);
+                agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+                if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
+                    const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
+                    BTLOG("KPI accel load for AGDC slide anchor -> %#x", (unsigned)arc);
+                    agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+                }
+            }
             IOLockLock(gSeq.lock);
             gSeq.msAgdc = elapsed_ms_since(tAgdc);
             IOLockUnlock(gSeq.lock);
