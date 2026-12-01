@@ -484,7 +484,7 @@ OSStatus garnet_vt_register_encoders_v1(void) {
         const CFStringRef *hardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoder_IsHardwareAccelerated");
         status = kVTVideoEncoderNotAvailableNowErr;
         if (registerEncoder && encoder_class_id && emit_encoded && set_pixel_attributes && hardware && *hardware) {
-            const int score = 0;
+            const int score = 1000;
             const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"), CFSTR("VTRating"), *hardware };
             CFNumberRef rating = CFNumberCreate(NULL, kCFNumberIntType, &score);
             const FourCharCode codecs[] = { kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_AV1 };
