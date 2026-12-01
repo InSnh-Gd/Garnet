@@ -136,21 +136,6 @@ existing stable name and memory-snapshot cases. The PCI rate is a theoretical
 host-to-VRAM link bound, not a measured copy rate. It cannot verify the live
 System Information report or kext-provider label.
 
-On macOS, the system report fixture runs the real `SPDisplaysReporter` with
-mocked PCI and accelerator registry entries, without creating GPU resources:
-
-```sh
-clang -fobjc-arc -Wall -Wextra -Werror \
-  -framework Foundation -framework Metal -framework IOKit \
-  src/garnet-metal/tests/test-system-report.m -o "$TMPDIR/test-system-report"
-"$TMPDIR/test-system-report"
-"$TMPDIR/test-system-report" --late-load
-```
-
-It checks both reporter load orders, the RX 9060 XT model, Metal family and
-accelerator owner for the Garnet framebuffer, and that unrelated devices are
-left alone. It does not validate live registry enumeration or Metal execution.
-
 The resource creation fixture measures production CPU paths and captures
 their log volume with simulated Vulkan:
 

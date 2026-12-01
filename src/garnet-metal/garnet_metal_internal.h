@@ -184,8 +184,6 @@ enum {
 #endif
 #define RDNA4_STARTS_FILE        "/private/tmp/garnet-starts"
 #define RDNA4_OK_FILE            "/private/tmp/garnet-ok"
-#define RDNA4_HEADLESS_NO        "/private/tmp/garnet-headless-no"
-#define RDNA4_LEGACY_HEADLESS_NO "/private/tmp/rdna4m-headless-no"
 #define RDNA4_NOPLANES_FILE      "/private/tmp/garnet-noplanes"
 GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char *legacyName);
 #define RDNA4_CBLOG_INV_LOGGED 20
@@ -1832,9 +1830,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_fallback_ok(void);
 GARNET_INTERNAL_EXTERN void rdna4_mark_clean(void);
 GARNET_INTERNAL_EXTERN NSString *rdna4_model_name(uint32_t port);
 GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef field, uint64_t *out);
-GARNET_INTERNAL_EXTERN rdna4dc_native_memory rdna4_nub_memory(uint32_t port);
+GARNET_INTERNAL_EXTERN rdna4dc_native_memory rdna4_accel_memory(uint32_t port);
 GARNET_INTERNAL_EXTERN const char *rdna4_admit(uint32_t port);
-GARNET_INTERNAL_EXTERN BOOL rdna4_headless(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_headless(uint32_t port);
 GARNET_INTERNAL_EXTERN void rdna4_argument_limit_prepare(const rdna4dc_native_memory *nativeMemory);
 GARNET_INTERNAL_EXTERN rdna4x_backend_capabilities rdna4_query_caps(void);
 GARNET_INTERNAL_EXTERN rdna4x_v4_device_profile_t rdna4_v4_device_profile(void);
@@ -2050,7 +2048,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture
 GARNET_INTERNAL_EXTERN void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL needContents, BOOL write, uint32_t kind);
 GARNET_INTERNAL_EXTERN int rdna4_fence_wait_slice(void *ctx, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN void rdna4_fence_wait_pending(void *ctx, int slices);
-GARNET_INTERNAL_EXTERN void rdna4sp_register(id<MTLDevice> device, io_service_t accelerator);
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id function);
 
 GARNET_INTERNAL_EXTERN void rdna4_gpl_prewarm_start(void);

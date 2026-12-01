@@ -10,10 +10,10 @@
 //         euid < 501 (root, daemons) is not probed at all (rdna4g_declined_by_class).
 //
 // FAIL CLOSED outside WindowServer. The G2 review found the three safety gates fail OPEN in a sandbox: stat("/private/tmp/garnet-off") is denied (EPERM, not ENOENT) and was read as
-// "no kill file"; the nub properties Garnet,Ready / Garnet,AutoDisarmed are filtered by the sandbox's iokit-get-properties allow-list, so a denied read came back as "absent" and was
+// "no kill file"; the accelerator properties Garnet,Ready / Garnet,AutoDisarmed are filtered by the sandbox's iokit-get-properties allow-list, so a denied read came back as "absent" and was
 // read as "proceed". Outside WindowServer an answer that is not a positive "all clear" now declines:
 //   * kill file: only ENOENT / ENOTDIR (a real "no such file") means absent; any other stat failure is UNREADABLE and declines.
-//   * Garnet,Ready must be PRESENT and 1 (the kext publishes it on every nub since 0.0.612). Absent / unreadable / 0 declines.
+//   * Garnet,Ready must be PRESENT and 1 (published on the accelerator). Absent / unreadable / 0 declines.
 //   * Garnet,AutoDisarmed: 1 declines. (The kext does not publish this property today, so an absent or denied read cannot be told apart from "not published": it cannot fail closed.
 //     The display-pipe state is WindowServer's concern; an APP session never reaches the scanout selectors. Recorded as an open doubt.)
 //   * the probe's QueryInfo: unreadable, RDNA4N_INFO_HUNG set, or the APP role not reported, declines.
@@ -184,7 +184,7 @@ static inline int rdna4g_kill_declines_for_class(int cls, int state, int ignored
     return cls == RDNA4G_CLASS_ROOT ? 1 : 0;
 }
 
-// ---- the nub flags: -1 = property absent (or filtered: the registry cannot tell), -2 = the nub (parent entry) could not be reached, 0 / 1 = the value ----
+// ---- the accelerator flags: -1 = property absent (or filtered: the registry cannot tell), -2 = legacy unavailable sentinel, 0 / 1 = the value ----
 #define RDNA4G_FLAG_ABSENT   (-1)
 #define RDNA4G_FLAG_NONUB    (-2)
 static inline int rdna4g_ready_declines(int isWs, int flag) { return isWs ? (flag == 0) : (flag != 1); }
@@ -214,7 +214,7 @@ static inline const char *rdna4g_mesa_service_for_class(int cls) { return cls ==
 #define RDNA4G_INFO_FLAGS_OFF   8u            // rdna4n_info.flags
 #define RDNA4G_INFO_HUNG        1u
 #define RDNA4G_INFO_VIDEO      (1u << 7)
-#define RDNA4G_INFO_READY          (1u << 8)  // ABI 1.14: GarnetMetalNub published and Garnet,Ready == 1
+#define RDNA4G_INFO_READY          (1u << 8)  // ABI 1.14: accelerator linked and Garnet,Ready == 1
 #define RDNA4G_INFO_DISPLAY_ACTIVE (1u << 9)  // ABI 1.14: primary display pipe armed (isHeadless == NO)
 #define RDNA4G_INFO_KILL_SWITCH    (1u << 10) // ABI 1.14: kernel kill switch latched
 #define RDNA4G_INFO_VT_ENABLED     (1u << 12) // kernel runtime VT enable switch
@@ -291,12 +291,14 @@ static inline int rdna4g_probe_verdict_v2(int haveSvc, uint32_t openRc, uint32_t
     if (readyDeferred) return RDNA4G_PROBE_NOTREADY;
     return RDNA4G_PROBE_OK;
 }
-// ABI 1.14 sandbox-aware headless check: if /private/tmp/garnet-headless-no exists -> NO (0).
-// If stat was denied by Seatbelt (EPERM/EACCES) and an ABI >= 1.14 kernel probe succeeded, trust RDNA4N_INFO_DISPLAY_ACTIVE.
-static inline int rdna4g_headless_from_probe(int markerRc, int markerErr, int haveProbe, uint32_t probeAbiMinor, uint32_t probeInfoFlags) {
-    if (markerRc == 0) return 0;
-    if ((markerErr == EPERM || markerErr == EACCES) && haveProbe && probeAbiMinor >= RDNA4G_ABI_MINOR_KERNEL_GATES)
-        return (probeInfoFlags & RDNA4G_INFO_DISPLAY_ACTIVE) != 0u ? 0 : 1;
+// Registry-first headless check: Garnet,DisplayActive on the accelerator port is authoritative
+// when readable (1 -> display active / not headless, 0 -> headless). When absent or filtered by
+// Seatbelt (< 0), fall back to the kernel probe's DISPLAY_ACTIVE flag on ABI >= 1.14, else fail closed (headless).
+static inline int rdna4g_headless_decide(int regDisplayActive /* -1 absent, 0, 1 */, int haveProbe, uint32_t abiMinor, uint32_t infoFlags) {
+    if (regDisplayActive == 1) return 0;
+    if (regDisplayActive == 0) return 1;
+    if (regDisplayActive < 0 && haveProbe && abiMinor >= RDNA4G_ABI_MINOR_KERNEL_GATES)
+        return (infoFlags & RDNA4G_INFO_DISPLAY_ACTIVE) != 0u ? 0 : 1;
     return 1;
 }
 static inline const char *rdna4g_probe_text(int v) {

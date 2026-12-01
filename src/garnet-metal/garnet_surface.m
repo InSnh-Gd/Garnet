@@ -183,17 +183,14 @@ static void rdna4x_off_locked(int inst, int reason, const char *why) {
     if (rel) { x->sm.released = 0; rdna4x_do_release_locked(inst); }
 }
 
-GARNET_INTERNAL uint32_t rdna4_acc_port;   // bundle 11: the accelerator port WindowServer's admitted device was created with (the table is a property of its parent, the Metal nub); set once, never released here
+GARNET_INTERNAL uint32_t rdna4_acc_port;   // accelerator port WindowServer's admitted device was created with; set once, never released here
 
-// ---- bundle 11 (M6 Stage 1a): the kernel's IOSurface ID -> display table (decisions: garnet_m6route.h) --------------------------------------------------------------------------------------------------
-// The table is the registry property "Garnet,M6Surf" of the Metal nub (the accelerator's parent: the channel Garnet,Ready already uses in WindowServer). Read OUTSIDE RDNA4S.mu (a registry read is an IPC), stored under it.
+// Kernel IOSurface ID -> display table (garnet_m6route.h), published as "Garnet,M6Surf" on the accelerator port.
+// Read OUTSIDE RDNA4S.mu (a registry read is an IPC), stored under it.
 static int rdna4s_m6_read(rdna4m6_t *tmp) {
     const uint32_t port = rdna4_acc_port;
     if (!port) return -1;
-    io_registry_entry_t parent = 0;
-    if (IORegistryEntryGetParentEntry((io_registry_entry_t)port, kIOServicePlane, &parent) != KERN_SUCCESS || !parent) return -1;
-    CFTypeRef v = IORegistryEntryCreateCFProperty(parent, CFSTR(RDNA4M6_PROP_SURF), kCFAllocatorDefault, 0);
-    IOObjectRelease(parent);
+    CFTypeRef v = IORegistryEntryCreateCFProperty((io_registry_entry_t)port, CFSTR(RDNA4M6_PROP_SURF), kCFAllocatorDefault, 0);
     if (!v) return -2;
     int rc = -2;
     if (CFGetTypeID(v) == CFDataGetTypeID()) rc = rdna4m6_parse(tmp, CFDataGetBytePtr((CFDataRef)v), (size_t)CFDataGetLength((CFDataRef)v));
@@ -319,7 +316,7 @@ static void rdna4s_bind_locked(void) {
     int rc = RDNA4S.fq(RDNA4R.dev, &q);
     if (rc) { char m[96]; snprintf(m, sizeof m, "scanout_query rc %d (-ENOSYS %d = not a native kext / ABI minor < 1)", rc, -ENOSYS); rdna4s_off_locked(rc == -ENOSYS ? RDNA4DF_R_NOSYS : RDNA4DF_R_ERROR, m); return; }
     RDNA4S.m6.latch = (q.flags & RDNA4N_SCANQ_M6) != 0;
-    if (RDNA4S.m6.latch) RDNA4LOG("scanout: the kernel latch garnet-m6 is ON (scan_query flag RDNA4N_SCANQ_M6): only surfaces the kernel maps to instance 0 are presented; the table is the Metal nub's property %s (accelerator port 0x%x)", RDNA4M6_PROP_SURF, rdna4_acc_port);
+    if (RDNA4S.m6.latch) RDNA4LOG("scanout: the kernel latch garnet-m6 is ON (scan_query flag RDNA4N_SCANQ_M6): only surfaces the kernel maps to instance 0 are presented; the table is the accelerator's property %s (accelerator port 0x%x)", RDNA4M6_PROP_SURF, rdna4_acc_port);
     RDNA4LOG("scanout: query: %ux%u plane, pitch %u px, hubp_format %u sw_mode %u, refresh %u mHz, flags 0x%x (LIT %d NATIVE %d ACQUIRED %d GEOM_OK %d), console MC 0x%llx",
            q.plane_w, q.plane_h, q.pitch_px, q.hubp_format, q.sw_mode, q.refresh_mhz, q.flags, !!(q.flags & RDNA4N_SCANQ_LIT), !!(q.flags & RDNA4N_SCANQ_NATIVE), !!(q.flags & RDNA4N_SCANQ_ACQUIRED),
            !!(q.flags & RDNA4N_SCANQ_GEOM_OK), (unsigned long long)q.console_mc);

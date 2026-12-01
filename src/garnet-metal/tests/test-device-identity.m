@@ -17,13 +17,19 @@ static io_registry_entry_t identityRegistryEntryID(io_registry_entry_t entry, ui
     return KERN_SUCCESS;
 }
 static uid_t identityUid(void) { return 0; }
-static CFTypeRef __attribute__((unused)) identityProperty(io_registry_entry_t entry, const io_name_t plane,
+static CFTypeRef __attribute__((unused)) identityCreateProperty(io_registry_entry_t entry,
                                  CFStringRef key, CFAllocatorRef allocator, IOOptionBits options) {
-    (void)entry; (void)plane; (void)allocator; (void)options;
+    (void)allocator; (void)options;
+    if (entry != 0x42) abort();
     if (CFEqual(key, CFSTR("Garnet,MemoryCaps"))) {
         memoryReads++;
         return identityMemory ? CFRetain(identityMemory) : NULL;
     }
+    abort();
+}
+static CFTypeRef __attribute__((unused)) identityProperty(io_registry_entry_t entry, const io_name_t plane,
+                                 CFStringRef key, CFAllocatorRef allocator, IOOptionBits options) {
+    (void)entry; (void)plane; (void)allocator; (void)options;
     if (CFEqual(key, CFSTR("IOPCIExpressLinkCapabilities"))) {
         profileReads++;
         int64_t value = (int64_t)identityPcieCapabilities;
@@ -39,9 +45,11 @@ static CFTypeRef __attribute__((unused)) identityProperty(io_registry_entry_t en
 }
 
 #define geteuid identityUid
+#define IORegistryEntryCreateCFProperty identityCreateProperty
 #define IORegistryEntrySearchCFProperty identityProperty
 #define IORegistryEntryGetRegistryEntryID identityRegistryEntryID
 #include "GarnetDevice.m"
+#undef IORegistryEntryCreateCFProperty
 #undef IORegistryEntrySearchCFProperty
 #undef IORegistryEntryGetRegistryEntryID
 #undef geteuid

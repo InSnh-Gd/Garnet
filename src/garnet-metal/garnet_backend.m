@@ -171,9 +171,9 @@ GARNET_INTERNAL const char *garnet_getenv(const char *newName, const char *legac
 // Outside WindowServer the safety gates below FAIL CLOSED (a gate that cannot be read declines): see garnet_gate.h.
 //   /private/tmp/garnet-off              exists -> decline (L1 kill file; legacy /private/tmp/rdna4m-off also checked); outside WindowServer also when stat is denied
 //   /private/tmp/garnet-starts           one epoch-seconds line per WindowServer init; >= 3 within 300 s -> decline (L2)
-//   nub property "Garnet,Ready" = 0    -> decline (L3); WindowServer: absent (old kexts) -> proceed; elsewhere it must be present and 1
-//   nub property "Garnet,AutoDisarmed" = 1 -> decline (#12); absent -> ignored (the kext does not publish it today)
-//   /private/tmp/garnet-headless-no      exists -> isHeadless NO (default YES); read once per process (legacy /private/tmp/rdna4m-headless-no fallback)
+//   accelerator property "Garnet,Ready" = 0        -> decline (L3); WindowServer: absent -> proceed; elsewhere it must be present and 1
+//   accelerator property "Garnet,AutoDisarmed" = 1 -> decline (#12); absent -> ignored (the kext does not publish it today)
+//   accelerator property "Garnet,DisplayActive"    -> 1 -> isHeadless NO, 0 -> YES; absent -> ABI >= 1.14 probe DISPLAY_ACTIVE, else YES (read once per process)
 //   /private/tmp/garnet-noplanes         exists -> P2: multi-plane IOSurfaces refused as before (default: plane p of a 2/3-plane surface is accepted); read once per process
 //   /private/tmp/garnet-noflip           exists -> S5.2a D-copy present OFF for the process (the kernel v1 copy continues); read once per process
 //   GARNET_TEST_IGNORE_KILL=1            (root + GARNET_ALLOW=1, NOT WindowServer) -> garnet-off is IGNORED in that process only (S5.2b test bypass)
@@ -252,16 +252,14 @@ GARNET_INTERNAL void rdna4_mark_clean(void) {
     RDNA4LOG("clean marker written to %s (first completed command buffer)", rdna4_ok_path);
 }
 
-// RDNA4G_FLAG_ABSENT (-1) = property absent (or filtered by a sandbox: the registry cannot tell), RDNA4G_FLAG_NONUB (-2) = the nub could not be reached, 0 = false/zero, 1 = true.
-// Reads a numeric/boolean property from the accelerator's parent (the nub). WindowServer treats -1 and -2 alike (proceed); everything else declines on them (garnet_gate.h).
-static int rdna4_nub_flag(uint32_t port, CFStringRef name) {
-    io_registry_entry_t parent = 0;
-    if (IORegistryEntryGetParentEntry((io_registry_entry_t)port, kIOServicePlane, &parent) != KERN_SUCCESS || !parent) return RDNA4G_FLAG_NONUB;
-    CFTypeRef v = IORegistryEntryCreateCFProperty(parent, name, kCFAllocatorDefault, 0);
-    IOObjectRelease(parent);
+// RDNA4G_FLAG_ABSENT (-1) = property absent (or filtered by a sandbox: the registry cannot tell), 0 = false/zero, 1 = true.
+// Reads a numeric/boolean property directly from the accelerator port.
+static int rdna4_accel_flag(uint32_t port, CFStringRef name) {
+    if (!port) return RDNA4G_FLAG_ABSENT;
+    CFTypeRef v = IORegistryEntryCreateCFProperty((io_registry_entry_t)port, name, kCFAllocatorDefault, 0);
     if (!v) return RDNA4G_FLAG_ABSENT;
     int r = RDNA4G_FLAG_ABSENT;
-    if (CFGetTypeID(v) == CFNumberGetTypeID()) { int x = 0; CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &x); r = x ? 1 : 0; }
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) { int64_t x = 0; if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &x)) r = x ? 1 : 0; }
     else if (CFGetTypeID(v) == CFBooleanGetTypeID()) r = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
     CFRelease(v);
     return r;
@@ -289,10 +287,11 @@ GARNET_INTERNAL BOOL rdna4_number_u64(CFTypeRef field, uint64_t *out) {
     *out = (uint64_t)number;
     return YES;
 }
-GARNET_INTERNAL rdna4dc_native_memory rdna4_nub_memory(uint32_t port) {
+GARNET_INTERNAL rdna4dc_native_memory rdna4_accel_memory(uint32_t port) {
     rdna4dc_native_memory m = {0};
-    CFTypeRef value = IORegistryEntrySearchCFProperty(port, kIOServicePlane, CFSTR(RDNA4DC_MEMORY_CAPS_PROPERTY),
-        kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (!port) return m;
+    CFTypeRef value = IORegistryEntryCreateCFProperty((io_registry_entry_t)port, CFSTR(RDNA4DC_MEMORY_CAPS_PROPERTY),
+        kCFAllocatorDefault, 0);
     if (!value) return m;
     if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
         const CFStringRef keys[] = {CFSTR("version"), CFSTR("physical"), CFSTR("pool"),
@@ -316,16 +315,16 @@ GARNET_INTERNAL rdna4dc_native_memory rdna4_nub_memory(uint32_t port) {
     return m;
 }
 // "Garnet,Ready": absent (old kexts) -> proceed. GARNET_TEST_READY overrides.
-static int rdna4_nub_ready(uint32_t port) {
+static int rdna4_accel_ready(uint32_t port) {
     const char *th = garnet_getenv("GARNET_TEST_READY", "RDNA4M_TEST_READY");
     if (rdna4_allow() && th && th[0]) return atoi(th) ? 1 : 0;
-    return rdna4_nub_flag(port, CFSTR("Garnet,Ready"));
+    return rdna4_accel_flag(port, CFSTR("Garnet,Ready"));
 }
-// #12 R3: "Garnet,AutoDisarmed" = 1 (kernel disarmed the display pipe after a fault) -> decline; absent -> ignore. GARNET_TEST_AUTODISARMED overrides.
-static int rdna4_nub_autodisarmed(uint32_t port) {
+// "Garnet,AutoDisarmed" = 1 (kernel disarmed the display pipe after a fault) -> decline; absent -> ignore. GARNET_TEST_AUTODISARMED overrides.
+static int rdna4_accel_autodisarmed(uint32_t port) {
     const char *th = garnet_getenv("GARNET_TEST_AUTODISARMED", "RDNA4M_TEST_AUTODISARMED");
     if (rdna4_allow() && th && th[0]) return atoi(th) ? 1 : 0;
-    return rdna4_nub_flag(port, CFSTR("Garnet,AutoDisarmed"));
+    return rdna4_accel_flag(port, CFSTR("Garnet,AutoDisarmed"));
 }
 
 // The kernel probe (GPU-apps G4): for a process that is neither WindowServer nor an RDNA4M_ALLOW root tool the ONLY way in is the kernel's own decision. Open an RDNA4N connection exactly
@@ -464,10 +463,10 @@ GARNET_INTERNAL const char *rdna4_admit(uint32_t port) {
         return "kill file " RDNA4_KILL_FILE " could not be read (fail closed outside WindowServer)";
     }
     const int killDeferred = (cls == RDNA4G_CLASS_OTHER && ks == RDNA4G_KILL_UNREADABLE);
-    const int rdy = rdna4_nub_ready(port);
-    if (rdna4g_ready_declines_for_class(cls, rdy)) return rdy == 0 ? "nub property Garnet,Ready is 0" : "nub property Garnet,Ready is absent or unreadable (fail closed outside WindowServer)";
+    const int rdy = rdna4_accel_ready(port);
+    if (rdna4g_ready_declines_for_class(cls, rdy)) return rdy == 0 ? "accelerator property Garnet,Ready is 0" : "accelerator property Garnet,Ready is absent or unreadable (fail closed outside WindowServer)";
     const int readyDeferred = (cls == RDNA4G_CLASS_OTHER && rdy != 1);
-    if (rdna4g_autodisarm_declines(isWs, rdna4_nub_autodisarmed(port))) return "nub property Garnet,AutoDisarmed is 1";
+    if (rdna4g_autodisarm_declines(isWs, rdna4_accel_autodisarmed(port))) return "accelerator property Garnet,AutoDisarmed is 1";
     int count = 0;
     if (rdna4_counter_tripped(&count)) return "crash counter: >= 3 starts within 300 s";
     if (cls == RDNA4G_CLASS_OTHER) {   // not WindowServer, not a GARNET_ALLOW root tool: only the kernel can admit it
@@ -479,26 +478,16 @@ GARNET_INTERNAL const char *rdna4_admit(uint32_t port) {
     }
     return NULL;
 }
-GARNET_INTERNAL BOOL rdna4_headless(void) {
+GARNET_INTERNAL BOOL rdna4_headless(uint32_t port) {
     static BOOL v; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        struct stat st;
-        int result = rdna4_sb_stat(RDNA4_HEADLESS_NO, &st);
-        int error = result ? errno : 0;
-        if (result != 0 && (error == ENOENT || error == ENOTDIR)) {
-            int leg = rdna4_sb_stat(RDNA4_LEGACY_HEADLESS_NO, &st);
-            if (leg == 0) {
-                result = 0;
-                error = 0;
-                RDNA4_ONCE_WARN("DEPRECATED marker %s used; migrate to %s", RDNA4_LEGACY_HEADLESS_NO, RDNA4_HEADLESS_NO);
-            }
-        }
+        const int regDisplayActive = rdna4_accel_flag(port, CFSTR("Garnet,DisplayActive"));
         const int haveProbe = atomic_load_explicit(&rdna4_probe_have, memory_order_acquire);
         const uint32_t pMinor = atomic_load_explicit(&rdna4_probe_abi_minor, memory_order_relaxed);
         const uint32_t pFlags = atomic_load_explicit(&rdna4_probe_info_flags, memory_order_relaxed);
-        v = rdna4g_headless_from_probe(result, error, haveProbe, pMinor, pFlags) != 0;
-        RDNA4LOG("isHeadless=%d markerResult=%d errno=%d probe=%d minor=%u dispActive=%d process=%s",
-                 v, result, error, haveProbe, pMinor, (pFlags & RDNA4G_INFO_DISPLAY_ACTIVE) != 0u, getprogname());
+        v = rdna4g_headless_decide(regDisplayActive, haveProbe, pMinor, pFlags) != 0;
+        RDNA4LOG("isHeadless=%d regDisplayActive=%d probe=%d minor=%u dispActive=%d process=%s",
+                 v, regDisplayActive, haveProbe, pMinor, (pFlags & RDNA4G_INFO_DISPLAY_ACTIVE) != 0u, getprogname());
     });
     return v;
 }

@@ -594,13 +594,38 @@ int main(int argc, char **argv) {
               rdna4g_probe_verdict_v2(1, 0, 0, 0, 0u, RDNA4G_BUDGET_APP, 13u, 1, 0) == RDNA4G_PROBE_KILLED &&
               rdna4g_probe_verdict_v2(1, 0, 0, 0, 0u, RDNA4G_BUDGET_APP, 13u, 0, 1) == RDNA4G_PROBE_NOTREADY &&
               rdna4g_probe_verdict_v2(1, 0, 0, 0, 0u, RDNA4G_BUDGET_APP, 13u, 0, 0) == RDNA4G_PROBE_OK);
-        CHECK("G18: headless uses DISPLAY_ACTIVE when marker stat gets EPERM/EACCES on ABI >= 1.14",
-              rdna4g_headless_from_probe(0, 0, 0, 0u, 0u) == 0 &&
-              rdna4g_headless_from_probe(-1, EPERM, 1, 14u, RDNA4G_INFO_DISPLAY_ACTIVE) == 0 &&
-              rdna4g_headless_from_probe(-1, EACCES, 1, 14u, RDNA4G_INFO_DISPLAY_ACTIVE) == 0 &&
-              rdna4g_headless_from_probe(-1, EPERM, 1, 14u, 0u) == 1 &&
-              rdna4g_headless_from_probe(-1, ENOENT, 1, 14u, RDNA4G_INFO_DISPLAY_ACTIVE) == 1 &&
-              rdna4g_headless_from_probe(-1, EPERM, 1, 13u, RDNA4G_INFO_DISPLAY_ACTIVE) == 1);
+        {
+            static const int regVals[] = { -1, 0, 1 };
+            static const uint32_t minors[] = { 13u, 14u };
+            static const uint32_t flagsVals[] = { 0u, RDNA4N_INFO_DISPLAY_ACTIVE };
+            int matrixOk = 1;
+            int casesChecked = 0;
+            for (unsigned ri = 0; ri < 3u; ri++) {
+                const int reg = regVals[ri];
+                for (int haveProbe = 0; haveProbe <= 1; haveProbe++) {
+                    for (unsigned mi = 0; mi < 2u; mi++) {
+                        const uint32_t minor = minors[mi];
+                        for (unsigned fi = 0; fi < 2u; fi++) {
+                            const uint32_t flags = flagsVals[fi];
+                            int want;
+                            if (reg == 1) want = 0;
+                            else if (reg == 0) want = 1;
+                            else want = (haveProbe && minor >= 14u && (flags & RDNA4N_INFO_DISPLAY_ACTIVE) != 0u) ? 0 : 1;
+                            if (rdna4g_headless_decide(reg, haveProbe, minor, flags) != want) matrixOk = 0;
+                            casesChecked++;
+                        }
+                    }
+                }
+            }
+            CHECK("G18: rdna4g_headless_decide full truth table (-1/0/1 x probe x ABI 13/14 x DISPLAY_ACTIVE)",
+                  matrixOk && casesChecked == 24);
+            CHECK("G18: rdna4g_headless_decide boundary inputs (negative sentinel, ABI 1.15, extra flags, out-of-range)",
+                  rdna4g_headless_decide(RDNA4G_FLAG_NONUB, 1, 14u, RDNA4N_INFO_DISPLAY_ACTIVE) == 0 &&
+                  rdna4g_headless_decide(RDNA4G_FLAG_NONUB, 1, 13u, RDNA4N_INFO_DISPLAY_ACTIVE) == 1 &&
+                  rdna4g_headless_decide(-1, 1, 15u, RDNA4N_INFO_READY | RDNA4N_INFO_DISPLAY_ACTIVE) == 0 &&
+                  rdna4g_headless_decide(-1, 1, 15u, RDNA4N_INFO_READY) == 1 &&
+                  rdna4g_headless_decide(2, 1, 14u, RDNA4N_INFO_DISPLAY_ACTIVE) == 1);
+        }
         CHECK("G18: all probe verdicts 0..8 have descriptive text",
               strcmp(rdna4g_probe_text(RDNA4G_PROBE_NOTREADY), "?") != 0 &&
               strcmp(rdna4g_probe_text(RDNA4G_PROBE_KILLED), "?") != 0);
@@ -608,7 +633,7 @@ int main(int argc, char **argv) {
               bk && strstr(bk, "rdna4g_kill_declines_for_class(") != NULL &&
               strstr(bk, "rdna4g_ready_declines_for_class(") != NULL &&
               strstr(bk, "rdna4g_probe_verdict_v2(") != NULL &&
-              strstr(bk, "rdna4g_headless_from_probe(") != NULL);
+              strstr(bk, "rdna4g_headless_decide(") != NULL);
         char *devSrc = slurp(dir, "garnet_device.m");
         CHECK("G19: garnet_device.m triggers video bridge attach lazily after admission without opening RADV",
               devSrc && strstr(devSrc, "if (self && !rdna4_is_ws()) rdna4_maybe_attach_video_bridge();") != NULL);
