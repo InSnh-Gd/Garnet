@@ -414,6 +414,25 @@ RDNA4_ENCODER_SHARED
         _pendingSerialBarrier = NO;
         vkCmdDispatchIndirect(cmd, [indirect vkBuffer], [indirect rdna4VkOffset] + offset);
     } else {
+        uint32_t traceExtent[3] = { 0u, 0u, 0u };
+        if ([_pso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
+            const uint32_t z3[3] = { 0u, 0u, 0u };
+            const uint32_t one3[3] = { 1u, 1u, 1u };
+            rdna4x_v4_pack_dispatch_region(sin.dispatch_region, z3, one3, traceExtent, 0u);
+            memset(pushBuf, 0, sizeof pushBuf);
+            if (rdna4x_v4_pack_stage_push(sp, &sin, pushBuf, sizeof pushBuf,
+                                          argBuf ? (uint8_t *)[argBuf contents] : NULL,
+                                          sp->argument_table_size) == 0) {
+                if (garnet_comp_needs_pre_barrier((unsigned)_dispatchType, _pendingSerialBarrier ? 1 : 0, 0))
+                    [self rdna4ICBComputeBarrier];
+                if ([_pso rdna4V4TraceCommand:cmd cb:_cb dev:dev stageState:&_st pushBuf:pushBuf extent:traceExtent]) {
+                    _boundPipe = VK_NULL_HANDLE;
+                    _boundPCValid = NO;
+                    _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
+                    return;
+                }
+            }
+        }
         uint32_t threads[3];
         for (int d = 0; d < 3; d++) threads[d] = exact ? g[d] : g[d] * nom[d];
         RDNA4Region reg[8];

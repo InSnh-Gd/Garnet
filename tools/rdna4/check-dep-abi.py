@@ -21,6 +21,9 @@ PARAM_TYPES = {**TYPES, "rdna4_mesh_cift_fn": "rdna4x_cift_fn"}
 V4_TYPES = {
     "GarnetxV4LinkedModule": "rdna4x_v4_linked_t",
     "GarnetxV4DeviceProfile": "rdna4x_v4_device_profile_t",
+    "GarnetxV4VertexBufferLayout": "rdna4x_v4_vertex_buffer_layout_t",
+    "GarnetxV4VertexAttribute": "rdna4x_v4_vertex_attribute_t",
+    "GarnetxV4VertexDescriptor": "rdna4x_v4_vertex_descriptor_t",
     "GarnetxV4CompileOptions": "rdna4x_v4_compile_options_t",
 }
 V4_RUST_TYPES = {
@@ -29,6 +32,9 @@ V4_RUST_TYPES = {
     "usize": ("size_t", ""),
     "*constu8": ("const uint8_t", "*"),
     "[u32;8]": ("uint32_t", "[8]"),
+    "*constGarnetxV4VertexBufferLayout": ("const rdna4x_v4_vertex_buffer_layout_t", "*"),
+    "*constGarnetxV4VertexAttribute": ("const rdna4x_v4_vertex_attribute_t", "*"),
+    "*constGarnetxV4VertexDescriptor": ("const rdna4x_v4_vertex_descriptor_t", "*"),
 }
 
 
@@ -84,7 +90,7 @@ def signature(result, params, type_map=PARAM_TYPES):
     return tokens(result), tuple(parameter(decl) for decl in params.split(","))
 
 
-def fields(body):
+def fields(body, type_map=None):
     out = []
     for decl in body.split(";"):
         decl = decl.strip()
@@ -93,7 +99,10 @@ def fields(body):
         match = re.fullmatch(r"((?:const\s+)?\w+)\s+(.+)", decl)
         if not match:
             raise ValueError(f"unsupported ABI struct field: {decl}")
-        field_type, names = " ".join(match[1].split()), match[2]
+        parts = match[1].split()
+        if type_map:
+            parts = [type_map.get(tok, tok) for tok in parts]
+        field_type, names = " ".join(parts), match[2]
         for field in names.split(","):
             out.append((field_type, tokens(field)))
     return tuple(out)
@@ -206,7 +215,7 @@ def check_xlate_v4(root):
         compare("translator v4 feature bit", {k: local_feats.get(k) for k in remote_feats}, remote_feats)
 
     layouts = re.compile(r"\btypedef\s+struct(?:\s+\w+)?\s*\{([^{}]+)\}\s*(\w+)\s*;")
-    remote = {name: fields(body.strip()) for body, name in layouts.findall(header) if name in V4_TYPES}
+    remote = {name: fields(body.strip(), V4_TYPES) for body, name in layouts.findall(header) if name in V4_TYPES}
     local = {name: fields(body.strip()) for body, name in layouts.findall(xlate_v4) if name in V4_TYPES.values()}
     compare("translator v4 layout", local, {local_name: remote.get(name) for name, local_name in V4_TYPES.items()})
 

@@ -220,6 +220,23 @@ GARNET_INTERNAL void rdna4_v4_fill_stage_inputs(
         RDNA4SamplerStorage *storage = [st->smp[i] rdna4Storage];
         if (storage) out->samp_res_id[i] = rdna4_v4_sampler_storage_resource_id(storage);
     }
+    for (uint32_t i = 0; i < RDNA4RTR_MAX_BUFFER_SLOTS && i < 31u; i++) {
+        id asObj = st->rt.as[i];
+        if (!asObj) continue;
+        GarnetASPrimData *pd = [(id<GarnetASInternal>)asObj rdna4CurrentPrimData];
+        if (!pd) continue;
+        if (pd->_kind != RDNA4RT_PRIM_KIND_BLAS) {
+            out->as_instance_count[i] = pd->_count;
+            /* shortcut: multi-BLAS TLAS curve/motion sidecars require prim-registry BDA lookup per instance;
+             * unwrap single-BLAS TLAS directly until multi-BLAS sidecar dispatch table lands. */
+            if (pd->_referencedPrimData.count == 1u) pd = pd->_referencedPrimData[0];
+        }
+        if (pd->_kind == RDNA4RT_PRIM_KIND_BLAS && pd->_bda != 0ull) {
+            out->rt_sidecar_bda[i] = (uint64_t)pd->_bda;
+            out->rt_sidecar_curve_off[i] = pd->_entryStride;
+            out->rt_sidecar_motion_off[i] = pd->_refOffset;
+        }
+    }
 }
 
 GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
@@ -482,26 +499,10 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             const rdna4x_v4_vtx_binding_t *vb = &_v4Plan.vtx_bindings[i];
             _vib[_nvib++] = (VkVertexInputBindingDescription){
                 vb->binding, vb->stride, vb->per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
-            if (_nneed < 32u) _need[_nneed++] = vb->buffer_index;
         }
         for (uint32_t i = 0; i < _v4Plan.nvtx_attrs && _nvia < 32u; i++) {
             const rdna4x_v4_vtx_attr_t *va = &_v4Plan.vtx_attrs[i];
             _via[_nvia++] = (VkVertexInputAttributeDescription){ va->location, va->binding, (VkFormat)va->vk_format, va->offset };
-        }
-    } else if (d.vertexDescriptor) {
-        MTLVertexDescriptor *vd = d.vertexDescriptor;
-        for (uint32_t loc = 0; loc < 31u && _nvia < 32u; loc++) {
-            MTLVertexAttributeDescriptor *a = vd.attributes[loc];
-            if (!a || a.format == MTLVertexFormatInvalid) continue;
-            VkFormat vf = rdna4_vkvfmt(a.format);
-            NSUInteger bi = a.bufferIndex;
-            if (vf == VK_FORMAT_UNDEFINED || bi >= 31u || a.offset > 2047u) continue;
-            MTLVertexBufferLayoutDescriptor *l = vd.layouts[bi];
-            VkVertexInputRate rate = (l.stepFunction == MTLVertexStepFunctionPerInstance) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
-            uint32_t stride = (l.stepFunction == MTLVertexStepFunctionConstant) ? 0u : (uint32_t)l.stride;
-            uint32_t k = 0u; for (; k < _nvib; k++) if (_vib[k].binding == (uint32_t)bi) break;
-            if (k == _nvib && _nvib < 32u) { _vib[_nvib++] = (VkVertexInputBindingDescription){ (uint32_t)bi, stride, rate }; _need[_nneed++] = (uint32_t)bi; }
-            _via[_nvia++] = (VkVertexInputAttributeDescription){ loc, (uint32_t)bi, vf, (uint32_t)a.offset };
         }
     }
     _isV4 = YES;

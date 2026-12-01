@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../garnet_xlate_v4_bind.h"
+#include "../garnet_spvrefl.h"
 
 static void test_bind_plan_parse_and_pack_compute(void) {
     static const char json[] =
@@ -189,10 +190,125 @@ static void test_fail_closed_bad_json(void) {
     assert(rdna4x_v4_bind_plan_parse(truncated, strlen(truncated), &plan, err, sizeof err) != 0);
 }
 
+static void test_subgroup_mlas_rt_sidecar_and_vertex_cache(void) {
+    /* 1. bind_plan parsing for Wave32 subgroup flags, MLAS metadata, and 16B RT sidecar push field. */
+    static const char json[] =
+        "{"
+        "\"abi_version\":4,"
+        "\"bind_plan\":{"
+        "  \"push_window\":256,"
+        "  \"push_range_offset\":0,"
+        "  \"push_range_size\":32,"
+        "  \"push_stage_mask\":32,"
+        "  \"uses_bindless_heap\":0,"
+        "  \"binds_kernel_buffers\":0,"
+        "  \"private_arena_slot_bytes\":0,"
+        "  \"needs_zero_address\":0,"
+        "  \"uses_multi_level_rt\":1,"
+        "  \"max_rt_levels\":3,"
+        "  \"set0\":[],"
+        "  \"constexpr_samplers\":[],"
+        "  \"stages\":[{"
+        "    \"stage\":2,\"vk_stage\":32,\"entry\":\"rt_mlas_k\","
+        "    \"required_subgroup_size\":32,\"require_full_subgroups\":1,\"allow_varying_subgroup_size\":0,"
+        "    \"argument_table_size\":0,\"has_tail_word\":0,\"tail_word\":0,\"push_offset\":0,\"push_size\":16,"
+        "    \"spec\":[],"
+        "    \"push\":["
+        "      {\"kind\":32,\"slot_stage\":2,\"slot_class\":0,\"slot_index\":2,\"in_arg_table\":0,\"offset\":0,\"size\":16}"
+        "    ]"
+        "  }],"
+        "  \"vertex_bindings\":[],"
+        "  \"vertex_attributes\":[]"
+        "}"
+        "}";
+    rdna4x_v4_bind_plan_t plan;
+    char err[128] = "";
+    assert(rdna4x_v4_bind_plan_parse(json, sizeof(json) - 1u, &plan, err, sizeof err) == 0);
+    assert(plan.uses_multi_level_rt == 1u && plan.max_rt_levels == 3u);
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&plan, RDNA4X_V4_STAGE_KERNEL);
+    assert(sp != NULL && sp->required_subgroup_size == 32u &&
+           sp->require_full_subgroups == 1u && sp->allow_varying_subgroup_size == 0u);
+
+    rdna4x_v4_stage_inputs_t in;
+    memset(&in, 0, sizeof in);
+    in.rt_sidecar_bda[2] = UINT64_C(0x1122334455667788);
+    in.rt_sidecar_curve_off[2] = 0x100u;
+    in.rt_sidecar_motion_off[2] = 0x240u;
+    uint8_t pushBuf[32];
+    memset(pushBuf, 0, sizeof pushBuf);
+    assert(rdna4x_v4_pack_stage_push(sp, &in, pushBuf, sizeof pushBuf, NULL, 0u) == 0);
+    uint32_t w[4];
+    memcpy(w, pushBuf, 16u);
+    assert(w[0] == 0x55667788u && w[1] == 0x11223344u && w[2] == 0x100u && w[3] == 0x240u);
+
+    /* 2. RADV Rev 1 RT-MLAS VkPipelineCreateFlags2CreateInfo chain helper. */
+    rdna4x_v4_pipeline_flags2_t f2;
+    int sentinel = 42;
+    assert(rdna4x_v4_fill_mlas_create_flags2(&f2, &sentinel, 0) == &sentinel);
+    assert(rdna4x_v4_fill_mlas_create_flags2(&f2, &sentinel, 1) == &f2);
+    assert((uint32_t)f2.sType == 1000470001u && f2.pNext == &sentinel && f2.flags == (UINT64_C(1) << 47));
+
+    /* 3. Vulkan Subgroup Size Control VUID-02755 / VUID-02756 / VUID-02758 enforcement. */
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi;
+    VkPipelineShaderStageCreateFlags sFlags = 0u;
+    int chain = 0;
+    const uint32_t l64[3] = { 64u, 1u, 1u };
+    const uint32_t l8x8[3] = { 8u, 8u, 1u };
+    rdna4x_v4_compute_subgroup_config(32u, 1, 1, 1, 1, 32u, 64u, l64, &sgCi, &sFlags, &chain);
+    assert(chain == 1 && sgCi.requiredSubgroupSize == 32u);
+    assert((sFlags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0u);
+    assert((sFlags & VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) == 0u);
+
+    rdna4x_v4_compute_subgroup_config(32u, 1, 0, 1, 1, 32u, 64u, l8x8, &sgCi, &sFlags, &chain);
+    assert(chain == 1 && sgCi.requiredSubgroupSize == 32u);
+    assert((sFlags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) == 0u); /* VUID-02758 */
+
+    rdna4x_v4_compute_subgroup_config(32u, 1, 0, 0, 1, 32u, 64u, l64, &sgCi, &sFlags, &chain);
+    assert(chain == 0 && sFlags == 0u); /* VUID-02756: subgroupSizeControl disabled */
+
+    rdna4x_v4_compute_subgroup_config(0u, 0, 1, 1, 1, 32u, 64u, l64, &sgCi, &sFlags, &chain);
+    assert(chain == 0 && sFlags == VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT);
+
+    /* 4. garnet_spvrefl.h GroupNonUniform (v3 Wave32) and MLAS (5192) capability detection. */
+    const uint32_t spvSubgroup[] = {
+        0x07230203u, 0x00010500u, 0u, 4u, 0u,
+        (2u << 16) | 17u, 1u,          /* OpCapability Shader */
+        (2u << 16) | 17u, 63u,         /* OpCapability GroupNonUniformArithmetic */
+        (2u << 16) | 17u, 5192u,       /* OpCapability RayQueryMultiLevelAccelerationStructureAMDX */
+        (3u << 16) | 14u, 0u, 1u,      /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 5u, 1u, 0x0000006bu, 0u, /* OpEntryPoint GLCompute %1 "k" */
+    };
+    RDNA4sMod mod = {0};
+    RDNA4sRefl refl = {0};
+    assert(rdna4s_parse(spvSubgroup, sizeof(spvSubgroup) / 4u, &mod, err, sizeof err) == 0);
+    assert(mod.uses_subgroup == 1 && mod.uses_mlas == 1);
+    assert(rdna4s_reflect(&mod, 2, &refl) == 0);
+    assert(refl.uses_subgroup == 1 && refl.uses_mlas == 1);
+    rdna4s_free(&mod);
+
+    /* 5. Render cache SHA v2 folds MTLVertexDescriptor cleanly. */
+    const uint32_t fmts[1] = { 70u };
+    const char *vsha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *fsha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    char shaLegacy[65], shaNull[65], shaVd1[65], shaVd2[65];
+    assert(rdna4x_v4_render_cache_sha(shaLegacy, vsha, fsha, fmts, 1u, 0u, 0u, 1u) == 0);
+    assert(rdna4x_v4_render_cache_sha_v2(shaNull, vsha, fsha, fmts, 1u, 0u, 0u, 1u, NULL) == 0);
+    assert(strcmp(shaLegacy, shaNull) == 0);
+    rdna4x_v4_vertex_buffer_layout_t lay1 = { 0u, 20u, 1u, 1u };
+    rdna4x_v4_vertex_buffer_layout_t lay2 = { 0u, 24u, 1u, 1u };
+    rdna4x_v4_vertex_attribute_t attr1 = { 0u, 31u, 0u, 0u };
+    rdna4x_v4_vertex_descriptor_t vd1 = { (uint32_t)sizeof vd1, 1u, 1u, 0u, &lay1, &attr1 };
+    rdna4x_v4_vertex_descriptor_t vd2 = { (uint32_t)sizeof vd2, 1u, 1u, 0u, &lay2, &attr1 };
+    assert(rdna4x_v4_render_cache_sha_v2(shaVd1, vsha, fsha, fmts, 1u, 0u, 0u, 1u, &vd1) == 0);
+    assert(rdna4x_v4_render_cache_sha_v2(shaVd2, vsha, fsha, fmts, 1u, 0u, 0u, 1u, &vd2) == 0);
+    assert(strcmp(shaNull, shaVd1) != 0 && strcmp(shaVd1, shaVd2) != 0);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
     test_fail_closed_bad_json();
+    test_subgroup_mlas_rt_sidecar_and_vertex_cache();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

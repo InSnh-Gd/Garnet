@@ -41,6 +41,7 @@ typedef struct {
     const char *const *callable_entries;
     uint32_t callable_count;
     uint32_t max_recursion_depth;
+    bool allow_multi_level;
 } rdna4rtr_rt_pipeline_desc;
 
 /* General multi-group VK_KHR_ray_tracing_pipeline builder:
@@ -170,8 +171,18 @@ static inline VkResult rdna4rtr_rt_pipeline_create(PFN_vkCreateRayTracingPipelin
         };
     }
 
+    const struct {
+        VkStructureType sType;
+        const void *pNext;
+        uint64_t flags;
+    } mlas_flags2 = {
+        .sType = (VkStructureType)1000470001u,
+        .pNext = NULL,
+        .flags = UINT64_C(1) << 47,
+    };
     const VkRayTracingPipelineCreateInfoKHR info = {
         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+        .pNext = desc->allow_multi_level ? &mlas_flags2 : NULL,
         .stageCount = stage_count,
         .pStages = stages,
         .groupCount = group_count,

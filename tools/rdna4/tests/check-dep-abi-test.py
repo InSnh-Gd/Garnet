@@ -108,6 +108,26 @@ typedef struct GarnetxV4DeviceProfile {
     uint64_t feature_flags;
     uint64_t reserved;
 } GarnetxV4DeviceProfile;
+typedef struct GarnetxV4VertexBufferLayout {
+    uint32_t buffer_index;
+    uint32_t stride;
+    uint32_t step_function;
+    uint32_t step_rate;
+} GarnetxV4VertexBufferLayout;
+typedef struct GarnetxV4VertexAttribute {
+    uint32_t attribute_index;
+    uint32_t format;
+    uint32_t offset;
+    uint32_t buffer_index;
+} GarnetxV4VertexAttribute;
+typedef struct GarnetxV4VertexDescriptor {
+    uint32_t struct_size;
+    uint32_t layout_count;
+    uint32_t attribute_count;
+    uint32_t reserved;
+    const GarnetxV4VertexBufferLayout *layouts;
+    const GarnetxV4VertexAttribute *attributes;
+} GarnetxV4VertexDescriptor;
 typedef struct GarnetxV4CompileOptions {
     uint32_t struct_size;
     uint32_t version;
@@ -118,8 +138,7 @@ typedef struct GarnetxV4CompileOptions {
     uint32_t color_formats[8];
     uint32_t depth_format;
     uint32_t stencil_format;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    const GarnetxV4VertexDescriptor *vertex_descriptor;
 } GarnetxV4CompileOptions;
 uint32_t garnetx_abi_version(void);
 void garnetx_free(uint8_t *ptr, size_t len);

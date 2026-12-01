@@ -1794,6 +1794,11 @@ static BOOL rdna4x_v4_translate_fn_with_samples(id fn, const char *role, uint32_
     work.opts.flags = (!role || strcmp(role, "kernel") != 0) ? RDNA4X_V4_OPT_STANDALONE_STAGE : 0u;
     const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
     if (wideEnv && strcmp(wideEnv, "1") == 0) work.opts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    if (RDNA4R.rayQuery && RDNA4R.bufferAddress) {
+        if (rdna4_rt_curves_enabled()) work.opts.flags |= RDNA4X_V4_OPT_RT_CURVES;
+        if (rdna4_rt_motion_enabled()) work.opts.flags |= RDNA4X_V4_OPT_RT_MOTION;
+        work.opts.flags |= RDNA4X_V4_OPT_RT_IFT;
+    }
     work.opts.raster_samples = rasterSamples;
     work.rc = -1;
 
@@ -1880,6 +1885,11 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     opts.version = RDNA4X_V4_ABI_VERSION;
     const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS", NULL);
     if (wideEnv && strcmp(wideEnv, "1") == 0) opts.flags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
+    if (RDNA4R.rayQuery && RDNA4R.bufferAddress) {
+        if (rdna4_rt_curves_enabled()) opts.flags |= RDNA4X_V4_OPT_RT_CURVES;
+        if (rdna4_rt_motion_enabled()) opts.flags |= RDNA4X_V4_OPT_RT_MOTION;
+        opts.flags |= RDNA4X_V4_OPT_RT_IFT;
+    }
     opts.raster_samples = d.rasterSampleCount ? (uint32_t)d.rasterSampleCount : 1u;
     uint32_t maxColor = 0u;
     for (uint32_t i = 0; i < 8u; i++) {
@@ -1891,13 +1901,59 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     opts.depth_format = (uint32_t)d.depthAttachmentPixelFormat;
     opts.stencil_format = (uint32_t)d.stencilAttachmentPixelFormat;
 
+    rdna4x_v4_vertex_buffer_layout_t vlayouts[31];
+    rdna4x_v4_vertex_attribute_t vattrs[31];
+    rdna4x_v4_vertex_descriptor_t vdesc;
+    memset(&vdesc, 0, sizeof vdesc);
+    const rdna4x_v4_vertex_descriptor_t *vdescPtr = NULL;
+    if (d.vertexDescriptor) {
+        MTLVertexDescriptor *mvd = d.vertexDescriptor;
+        uint32_t usedBufMask = 0u;
+        uint32_t nAttrs = 0u;
+        for (uint32_t loc = 0u; loc < 31u; loc++) {
+            MTLVertexAttributeDescriptor *a = mvd.attributes[loc];
+            if (!a || a.format == MTLVertexFormatInvalid) continue;
+            if (a.bufferIndex >= 31u) continue;
+            vattrs[nAttrs++] = (rdna4x_v4_vertex_attribute_t){
+                .attribute_index = loc,
+                .format = (uint32_t)a.format,
+                .offset = (uint32_t)(a.offset > UINT32_MAX ? UINT32_MAX : a.offset),
+                .buffer_index = (uint32_t)a.bufferIndex,
+            };
+            usedBufMask |= (1u << (uint32_t)a.bufferIndex);
+        }
+        uint32_t nLayouts = 0u;
+        for (uint32_t bi = 0u; bi < 31u; bi++) {
+            MTLVertexBufferLayoutDescriptor *l = mvd.layouts[bi];
+            if (!l) continue;
+            const BOOL needed = ((usedBufMask >> bi) & 1u) != 0u;
+            if (!needed && l.stride == 0u && l.stepFunction == MTLVertexStepFunctionPerVertex && l.stepRate == 1u)
+                continue;
+            vlayouts[nLayouts++] = (rdna4x_v4_vertex_buffer_layout_t){
+                .buffer_index = bi,
+                .stride = (l.stride >= (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)l.stride,
+                .step_function = (uint32_t)l.stepFunction,
+                .step_rate = (l.stepRate > (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)l.stepRate,
+            };
+        }
+        if (nAttrs > 0u || nLayouts > 0u) {
+            vdesc.struct_size = (uint32_t)sizeof vdesc;
+            vdesc.layouts = nLayouts ? vlayouts : NULL;
+            vdesc.layout_count = nLayouts;
+            vdesc.attributes = nAttrs ? vattrs : NULL;
+            vdesc.attribute_count = nAttrs;
+            vdescPtr = &vdesc;
+            opts.vertex_descriptor = vdescPtr;
+        }
+    }
+
     NSString *vsha = rdna4_sha256hex(vbc);
     NSString *fsha = fbc ? rdna4_sha256hex(fbc) : @"";
     char rsha[65];
-    if (rdna4x_v4_render_cache_sha(rsha, vsha.UTF8String, fsha.UTF8String,
-                                   opts.color_formats, opts.color_format_count,
-                                   opts.depth_format, opts.stencil_format,
-                                   opts.raster_samples) != 0) {
+    if (rdna4x_v4_render_cache_sha_v2(rsha, vsha.UTF8String, fsha.UTF8String,
+                                      opts.color_formats, opts.color_format_count,
+                                      opts.depth_format, opts.stencil_format,
+                                      opts.raster_samples, vdescPtr) != 0) {
         if (err) *err = rdna4_err(42, @"failed to compute ABI v4 render cache key");
         return NO;
     }

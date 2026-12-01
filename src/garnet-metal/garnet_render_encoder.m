@@ -1285,6 +1285,20 @@ RDNA4_ENCODER_SHARED
         if (!heapSet) { [_cb rdna4Fail:@"v4 Set-1 Bindless heap unavailable"]; return NO; }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _psoFast.layout, 1u, 1u, &heapSet, 0u, NULL);
     }
+    for (uint32_t i = 0; i < plan->nvtx_bindings; i++) {
+        const rdna4x_v4_vtx_binding_t *vb = &plan->vtx_bindings[i];
+        if (vb->buffer_index >= 31u || !sc->sv.buf[vb->buffer_index].b) {
+            [_cb rdna4Fail:[NSString stringWithFormat:@"v4 vertex buffer at index %u is unbound", vb->buffer_index]];
+            return NO;
+        }
+        const RDNA4BufSlot sl = sc->sv.buf[vb->buffer_index];
+        uint64_t vo = 0ull, viewSize = 0ull;
+        if (sl.dev != dev || !rdna4_buffer_view(sl.len, sl.off, sl.vkOff, 1, UINT32_MAX, &vo, &viewSize)) {
+            [_cb rdna4Fail:@"v4 vertex buffer window is outside the logical resource"];
+            return NO;
+        }
+        vkCmdBindVertexBuffers(cmd, vb->binding, 1u, &sl.vkBuf, &vo);
+    }
     uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
     memset(pushBuf, 0, sizeof pushBuf);
     const uint32_t pushEnd = plan->push_range_offset + plan->push_range_size;

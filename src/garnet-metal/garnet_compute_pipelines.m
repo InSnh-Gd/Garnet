@@ -208,10 +208,143 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     _pcOff = _v4Plan.push_range_offset;
     _pcSize = _v4Plan.push_range_size;
     strlcpy(_ep, sp->entry[0] ? sp->entry : "main", sizeof _ep);
-    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u",
+    const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
+        rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE", NULL));
+    if (RDNA4R.tracePipeline && !_v4Plan.uses_multi_level_rt && rtMode != RDNA4RTR_PIPELINE_OFF) {
+        const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(NULL);
+        SEL sel = NSSelectorFromString(@"bitcodeData");
+        NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
+        if (xlib && xlib->rt_pipeline_profile && xlib->lower_rt_raygen && bc.length) {
+            uint32_t profile = 0u;
+            char xerr[256] = "";
+            if (xlib->rt_pipeline_profile((const uint8_t *)bc.bytes, bc.length, &profile, xerr, sizeof xerr) == 0 &&
+                rdna4rtr_pipeline_profile_enabled(rtMode, profile) &&
+                (profile & RDNA4RTR_PROFILE_TRIANGLE_MASK) &&
+                !(profile & RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT)) {
+                uint8_t *rgSpv = NULL; size_t rgLen = 0u;
+                if (xlib->lower_rt_raygen((const uint8_t *)spv.bytes, spv.length, 0u,
+                                          &rgSpv, &rgLen, xerr, sizeof xerr) == 0 &&
+                    rgSpv && rgLen >= 20u && !(rgLen & 3u)) {
+                    NSData *trace = [NSData dataWithBytes:rgSpv length:rgLen];
+                    xlib->freep(rgSpv, rgLen);
+                    [self rdna4BuildV4TriangleTrace:trace profile:profile];
+                } else if (rgSpv) {
+                    xlib->freep(rgSpv, rgLen);
+                }
+            }
+        }
+    }
+    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s",
              (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
-             _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec);
+             _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec,
+             sp->required_subgroup_size, _v4Plan.uses_multi_level_rt,
+             _tracePipeline ? " [rt-pipeline:v4-triangle]" : "");
     return self;
+}
+- (void)rdna4BuildV4TriangleTrace:(NSData *)trace profile:(uint32_t)profile {
+    VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_MAX_SET0];
+    for (uint32_t i = 0; i < _v4Plan.nset0 && i < RDNA4X_V4_MAX_SET0; i++) {
+        const rdna4x_v4_set0_binding_t *b = &_v4Plan.set0[i];
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = b->binding,
+            .descriptorType = (VkDescriptorType)b->vk_type,
+            .descriptorCount = b->count ? b->count : 1u,
+            .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = _v4Plan.nset0,
+        .pBindings = _v4Plan.nset0 ? bindings : NULL,
+    };
+    if (vkCreateDescriptorSetLayout(RDNA4R.dev, &dci, NULL, &_traceDsl) != VK_SUCCESS) return;
+    VkDescriptorSetLayout sets[2] = { _traceDsl, rdna4_v4_bindless_layout() };
+    const uint32_t nsets = _v4Plan.uses_bindless_heap ? 2u : (_v4Plan.nset0 ? 1u : 0u);
+    VkPushConstantRange pcr = {
+        .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+        .offset = _v4Plan.push_range_offset,
+        .size = _v4Plan.push_range_size,
+    };
+    VkPipelineLayoutCreateInfo lci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = nsets,
+        .pSetLayouts = nsets ? sets : NULL,
+        .pushConstantRangeCount = _v4Plan.push_range_size ? 1u : 0u,
+        .pPushConstantRanges = _v4Plan.push_range_size ? &pcr : NULL,
+    };
+    if (vkCreatePipelineLayout(RDNA4R.dev, &lci, NULL, &_traceLayout) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
+        _traceDsl = VK_NULL_HANDLE;
+        return;
+    }
+    VkShaderModule raygen = rdna4_spv_module(trace.bytes, trace.length, "v4 triangle raygen", NULL);
+    VkShaderModule miss = rdna4_spv_module(rdna4_triangle_miss_spv, sizeof(rdna4_triangle_miss_spv), "v4 triangle miss", NULL);
+    VkShaderModule hit = rdna4_spv_module(rdna4_triangle_hit_spv, sizeof(rdna4_triangle_hit_spv), "v4 triangle hit", NULL);
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint64_t compileStart = rdna4_now();
+    if (raygen && miss && hit) {
+        const rdna4rtr_rt_hit_group_desc hg = {
+            .procedural = false, .closest_hit = hit, .closest_hit_entry = "main",
+        };
+        const rdna4rtr_rt_pipeline_desc desc = {
+            .raygen = raygen, .raygen_entry = _ep,
+            .miss = miss, .miss_entry = "main",
+            .hit_groups = &hg, .hit_group_count = 1u,
+            .max_recursion_depth = 1u,
+            .allow_multi_level = (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? true : false,
+        };
+        result = rdna4rtr_rt_pipeline_create(RDNA4R.createTracePipeline, RDNA4R.dev, RDNA4R.pc,
+                                             _traceLayout, &desc, &pipeline);
+    }
+    uint64_t compileNs = rdna4_now() - compileStart;
+    if (raygen) vkDestroyShaderModule(RDNA4R.dev, raygen, NULL);
+    if (miss) vkDestroyShaderModule(RDNA4R.dev, miss, NULL);
+    if (hit) vkDestroyShaderModule(RDNA4R.dev, hit, NULL);
+    if (result == VK_SUCCESS) {
+        const VkPhysicalDeviceRayTracingPipelinePropertiesKHR props = RDNA4R.traceProperties;
+        const rdna4rtr_sbt_limits limits = {
+            props.shaderGroupHandleSize, props.shaderGroupHandleAlignment,
+            props.shaderGroupBaseAlignment, props.maxShaderGroupStride
+        };
+        const VkDeviceSize cap = rdna4rtr_sbt_capacity(&limits, 1u, 0u);
+        _traceSBT = cap ? [[RDNA4Buffer alloc] initWithDevice:_dev length:cap options:MTLResourceStorageModeShared error:NULL] : nil;
+        result = _traceSBT ? rdna4rtr_triangle_sbt(RDNA4R.traceGroupHandles, RDNA4R.dev, pipeline, &limits,
+            [_traceSBT gpuAddress], cap, [_traceSBT contents], _traceRegions) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (result == VK_SUCCESS) {
+        _tracePipeline = pipeline;
+        _traceProfile = profile;
+        _traceHitGroupCount = 1u;
+        rdna4_pc_maybe_save_after_compile(compileNs, "v4-triangle-trace-compile");
+    } else {
+        if (pipeline) vkDestroyPipeline(RDNA4R.dev, pipeline, NULL);
+        _traceSBT = nil;
+        vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL); _traceLayout = VK_NULL_HANDLE;
+        vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL); _traceDsl = VK_NULL_HANDLE;
+        RDNA4LOG("v4 triangle tracing unavailable (%d); using ray query", result);
+    }
+}
+- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent {
+    if (!_isV4 || !_tracePipeline || !_traceLayout || !RDNA4R.cmdTraceRays || !extent) return NO;
+    if (_v4Plan.nset0 > 0u) {
+        if (!rdna4_v4_bind_set0(cb, dev, cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, _traceDsl, &_v4Plan, NULL, NULL, st))
+            return NO;
+    }
+    if (_v4Plan.uses_bindless_heap) {
+        VkDescriptorSet heapSet = rdna4_v4_bindless_set();
+        if (!heapSet) return NO;
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, 1u, 1u, &heapSet, 0u, NULL);
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _tracePipeline);
+    if (_v4Plan.push_range_size > 0u && pushBuf) {
+        vkCmdPushConstants(cmd, _traceLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                           _v4Plan.push_range_offset, _v4Plan.push_range_size,
+                           pushBuf + _v4Plan.push_range_offset);
+    }
+    RDNA4R.cmdTraceRays(cmd, &_traceRegions[0], &_traceRegions[1], &_traceRegions[2], &_traceRegions[3],
+                        extent[0], extent[1], extent[2]);
+    return YES;
 }
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
@@ -249,20 +382,28 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             [_lock unlock];
             return VK_NULL_HANDLE;
         }
-        const uint32_t reqSg = sp->required_subgroup_size;
-        const BOOL useSg = (reqSg != 0u && RDNA4R.minSubgroupSize != 0u &&
-                            reqSg >= RDNA4R.minSubgroupSize && reqSg <= RDNA4R.maxSubgroupSize);
-        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-            .requiredSubgroupSize = reqSg,
-        };
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi;
+        VkPipelineShaderStageCreateFlags stageFlags = 0u;
+        int chainSg = 0;
+        rdna4x_v4_compute_subgroup_config(
+            sp->required_subgroup_size,
+            sp->require_full_subgroups != 0u ? 1 : 0,
+            sp->allow_varying_subgroup_size != 0u ? 1 : 0,
+            RDNA4R.subgroupSizeControl ? 1 : 0,
+            RDNA4R.computeFullSubgroups ? 1 : 0,
+            RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
+            l, &sgCi, &stageFlags, &chainSg);
+        rdna4x_v4_pipeline_flags2_t mlasFlags2;
+        const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
+            &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .pNext = pipeNext,
             .layout = _pl,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = useSg ? &sgCi : NULL,
-                .flags = 0u,
+                .pNext = chainSg ? &sgCi : NULL,
+                .flags = stageFlags,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = _sm,
                 .pName = _ep,
@@ -391,6 +532,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
     rdna4s_free(&m);
     _pcSize = r->pc_size;
+    _usesSubgroup = (r->uses_subgroup != 0);
     NSData *trace = nil;
     uint32_t traceProfile = 0u;
     BOOL traceUsesIFT = NO, traceHasProc = NO, traceHasAnyHit = NO;
@@ -846,12 +988,25 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             }
         }
         VkSpecializationInfo si = { nme, me, nme * sizeof(*data), data };
-        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo matrixWave = {
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo waveCi = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+        VkPipelineShaderStageCreateFlags stageFlags = 0u;
+        int chainWave = 0;
+        if (_tensorMatrix) {
+            chainWave = 1;
+            stageFlags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        } else if (_usesSubgroup) {
+            rdna4x_v4_compute_subgroup_config(
+                32u, 1, 0,
+                RDNA4R.subgroupSizeControl ? 1 : 0,
+                RDNA4R.computeFullSubgroups ? 1 : 0,
+                RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
+                l, &waveCi, &stageFlags, &chainWave);
+        }
         VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = _pl,
             .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = _tensorMatrix ? &matrixWave : NULL,
-                .flags = _tensorMatrix ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                .pNext = chainWave ? &waveCi : NULL,
+                .flags = stageFlags,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = _ep, .pSpecializationInfo = nme ? &si : NULL } };
         VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
@@ -1042,6 +1197,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         }
         if (_tracePipeline) vkDestroyPipeline(RDNA4R.dev, _tracePipeline, NULL);
         if (_traceLayout) vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL);
+        if (_traceDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
         for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
         if (_dsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl, NULL);
@@ -1092,7 +1248,20 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return rdna4_device_caps().invocations; }
 - (NSUInteger)threadExecutionWidth {
+    if (_isV4) {
+        const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+        if (sp && sp->required_subgroup_size != 0u && RDNA4R.subgroupSizeControl &&
+            RDNA4R.minSubgroupSize != 0u &&
+            sp->required_subgroup_size >= RDNA4R.minSubgroupSize &&
+            sp->required_subgroup_size <= RDNA4R.maxSubgroupSize) {
+            return (NSUInteger)sp->required_subgroup_size;
+        }
+    }
     if (_tensorMatrix) return 32;
+    if (_usesSubgroup && RDNA4R.subgroupSizeControl &&
+        RDNA4R.minSubgroupSize != 0u && RDNA4R.minSubgroupSize <= 32u && RDNA4R.maxSubgroupSize >= 32u) {
+        return 32;
+    }
     rdna4dc_caps caps = rdna4_device_caps();
     return rdna4dc_thread_execution_width(&caps);
 }

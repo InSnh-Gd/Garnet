@@ -91,8 +91,50 @@
 #define RDNA4X_V4_OPT_OPENCL_MODE       (1u << 0)
 #define RDNA4X_V4_OPT_STANDALONE_STAGE  (1u << 1)
 #define RDNA4X_V4_OPT_WIDE_BUFFERS      (1u << 2)
+#define RDNA4X_V4_OPT_RT_CURVES         (1u << 3)
+#define RDNA4X_V4_OPT_RT_MOTION         (1u << 4)
+#define RDNA4X_V4_OPT_RT_IFT            (1u << 5)
+
+#define RDNA4X_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
+#define RDNA4X_V4_RT_PROFILE_TRIANGLE_MULTI     (1u << 1)
+#define RDNA4X_V4_RT_PROFILE_PROCEDURAL_ANY_HIT (1u << 2)
+
+#define RDNA4X_V4_RT_RAYGEN_ALLOW_PROCEDURAL    (1u << 0)
+#define RDNA4X_V4_RT_RAYGEN_PER_GEOM_SBT        (1u << 1)
+#define RDNA4X_V4_RT_RAYGEN_ALLOW_ANY_HIT       (1u << 2)
+
+#define RDNA4X_V4_RT_STAGE_INTERSECTION         0u
+#define RDNA4X_V4_RT_STAGE_ANY_HIT              1u
+#define RDNA4X_V4_RT_STAGE_CALLABLE             2u
+
+#define RDNA4X_V4_MAX_VERTEX_LAYOUTS            31u
+#define RDNA4X_V4_MAX_VERTEX_ATTRIBUTES         31u
+#define RDNA4X_V4_STRIDE_DYNAMIC                0xFFFFFFFFu
 
 /* Exact C ABI mirror of crates/garnetxlate/garnetxlate.h (verified by check-dep-abi.py). */
+typedef struct {
+    uint32_t buffer_index;
+    uint32_t stride;
+    uint32_t step_function;
+    uint32_t step_rate;
+} rdna4x_v4_vertex_buffer_layout_t;
+
+typedef struct {
+    uint32_t attribute_index;
+    uint32_t format;
+    uint32_t offset;
+    uint32_t buffer_index;
+} rdna4x_v4_vertex_attribute_t;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t layout_count;
+    uint32_t attribute_count;
+    uint32_t reserved;
+    const rdna4x_v4_vertex_buffer_layout_t *layouts;
+    const rdna4x_v4_vertex_attribute_t *attributes;
+} rdna4x_v4_vertex_descriptor_t;
+
 typedef struct {
     const uint8_t *symbol;
     size_t symbol_len;
@@ -129,13 +171,15 @@ typedef struct {
     uint32_t color_formats[8];
     uint32_t depth_format;
     uint32_t stencil_format;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    const rdna4x_v4_vertex_descriptor_t *vertex_descriptor;
 } rdna4x_v4_compile_options_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(rdna4x_v4_device_profile_t) == 72, "rdna4x_v4_device_profile_t ABI size");
 _Static_assert(sizeof(rdna4x_v4_compile_options_t) == 72, "rdna4x_v4_compile_options_t ABI size");
+_Static_assert(sizeof(rdna4x_v4_vertex_buffer_layout_t) == 16, "rdna4x_v4_vertex_buffer_layout_t ABI size");
+_Static_assert(sizeof(rdna4x_v4_vertex_attribute_t) == 16, "rdna4x_v4_vertex_attribute_t ABI size");
+_Static_assert(sizeof(rdna4x_v4_vertex_descriptor_t) == 32, "rdna4x_v4_vertex_descriptor_t ABI size");
 #endif
 
 typedef struct {
@@ -150,6 +194,9 @@ typedef struct {
     int (*texture_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
     int (*sampler_word)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, uint32_t, uint32_t, uint32_t *);
     int (*translate_matmul2d)(const uint8_t *, size_t, const uint8_t *, size_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, uint8_t **, size_t *, char *, size_t);
+    uint32_t (*rt_pipeline_profile)(const uint8_t *, size_t);
+    int (*lower_rt_raygen)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, char *, size_t);
+    int (*lower_rt_stage)(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, const rdna4x_v4_device_profile_t *, uint8_t **, size_t *, char *, size_t);
 } rdna4x_v4_xlib;
 
 /* Strictly opt-in: active only outside WindowServer when GARNET_XLATE_V4 == "1". */
@@ -186,6 +233,9 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
     *(void **)&x->texture_word = dlsym(h, "garnetx_v4_texture_word");
     *(void **)&x->sampler_word = dlsym(h, "garnetx_v4_sampler_word");
     *(void **)&x->translate_matmul2d = dlsym(h, "garnetx_v4_translate_matmul2d");
+    *(void **)&x->rt_pipeline_profile = dlsym(h, "garnetx_v4_rt_pipeline_profile");
+    *(void **)&x->lower_rt_raygen = dlsym(h, "garnetx_v4_lower_rt_raygen");
+    *(void **)&x->lower_rt_stage = dlsym(h, "garnetx_v4_lower_rt_stage");
     if (!x->abi_version || !x->freep || !x->profile_fingerprint || !x->inspect_air ||
         !x->translate_stage || !x->translate_render || !x->specialize_spirv ||
         !x->texture_word || !x->sampler_word) {
@@ -532,22 +582,22 @@ static inline int rdna4x_v4_translate_matmul2d_to_cache(
     return rc;
 }
 
-/* Render-pair cache key: SHA-256 over domain + vertex/fragment SHAs + attachment formats + samples. */
-static inline int rdna4x_v4_render_cache_sha(
+/* Render-pair cache key: SHA-256 over domain + vertex/fragment SHAs + formats + samples + optional vertex descriptor. */
+static inline int rdna4x_v4_render_cache_sha_v2(
     char outSha[65],
     const char *vsha, const char *fsha,
     const uint32_t colorFormats[8], uint32_t colorCount,
-    uint32_t depthFormat, uint32_t stencilFormat, uint32_t rasterSamples)
+    uint32_t depthFormat, uint32_t stencilFormat, uint32_t rasterSamples,
+    const rdna4x_v4_vertex_descriptor_t *vd)
 {
-    if (!outSha || colorCount > 8u) return -1;
+    if (!outSha || !vsha || colorCount > 8u) return -1;
     static const char hex[] = "0123456789abcdef";
     rdna4dl_sha256_ctx ctx;
     rdna4dl_sha256_init(&ctx);
     const char tag[] = "rdna4x-v4-render-pair\0";
     rdna4dl_sha256_update(&ctx, tag, sizeof tag);
-    const char *vs = vsha ? vsha : "";
     const char *fs = fsha ? fsha : "";
-    rdna4dl_sha256_update(&ctx, vs, strlen(vs) + 1u);
+    rdna4dl_sha256_update(&ctx, vsha, strlen(vsha) + 1u);
     rdna4dl_sha256_update(&ctx, fs, strlen(fs) + 1u);
     uint32_t hdr[12];
     hdr[0] = colorCount;
@@ -556,6 +606,14 @@ static inline int rdna4x_v4_render_cache_sha(
     hdr[10] = stencilFormat;
     hdr[11] = rasterSamples;
     rdna4dl_sha256_update(&ctx, hdr, sizeof hdr);
+    if (vd && (vd->layout_count > 0u || vd->attribute_count > 0u)) {
+        const uint32_t vhdr[2] = { vd->layout_count, vd->attribute_count };
+        rdna4dl_sha256_update(&ctx, vhdr, sizeof vhdr);
+        if (vd->layout_count > 0u && vd->layouts)
+            rdna4dl_sha256_update(&ctx, vd->layouts, (size_t)vd->layout_count * sizeof(rdna4x_v4_vertex_buffer_layout_t));
+        if (vd->attribute_count > 0u && vd->attributes)
+            rdna4dl_sha256_update(&ctx, vd->attributes, (size_t)vd->attribute_count * sizeof(rdna4x_v4_vertex_attribute_t));
+    }
     uint8_t digest[32];
     rdna4dl_sha256_final(&ctx, digest);
     for (size_t i = 0; i < 32u; i++) {
@@ -564,6 +622,16 @@ static inline int rdna4x_v4_render_cache_sha(
     }
     outSha[64] = 0;
     return 0;
+}
+
+static inline int rdna4x_v4_render_cache_sha(
+    char outSha[65],
+    const char *vsha, const char *fsha,
+    const uint32_t colorFormats[8], uint32_t colorCount,
+    uint32_t depthFormat, uint32_t stencilFormat, uint32_t rasterSamples)
+{
+    return rdna4x_v4_render_cache_sha_v2(outSha, vsha, fsha, colorFormats, colorCount,
+                                         depthFormat, stencilFormat, rasterSamples, NULL);
 }
 
 #endif /* GARNET_XLATE_V4_H */

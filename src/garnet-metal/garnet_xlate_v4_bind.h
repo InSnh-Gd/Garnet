@@ -70,6 +70,12 @@
 #define RDNA4X_V4_PF_DEPTH_CLAMP_RANGE  29u
 #define RDNA4X_V4_PF_HALF_BLEND_COLOR   30u
 #define RDNA4X_V4_PF_TAIL_WORD          31u
+#define RDNA4X_V4_PF_RT_SIDECAR_ADDR    32u
+
+/* RADV Rev 1 VK_AMDX_multi_level_acceleration_structure pipeline create flags2 constants. */
+#define RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO 1000470001u
+#define RDNA4X_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS_AMDX               (UINT64_C(1) << 47)
+#define RDNA4X_VK_STYPE_PD_MLAS_FEATURES_AMDX                        1000648000u
 
 /* Extended SpecKey kind IDs (0..9 match rdna4x_v4_spec_key_kind_t in garnet_xlate_v4.h). */
 #define RDNA4X_V4_SPEC_SAMPLE_COUNT      10u
@@ -130,6 +136,8 @@ typedef struct {
     uint32_t vk_stage;
     char entry[128];
     uint32_t required_subgroup_size;
+    uint32_t require_full_subgroups;
+    uint32_t allow_varying_subgroup_size;
     uint32_t argument_table_size;
     uint32_t has_tail_word;
     uint32_t tail_word;
@@ -166,6 +174,8 @@ typedef struct {
     uint32_t binds_kernel_buffers;
     uint32_t private_arena_slot_bytes;
     uint32_t needs_zero_address;
+    uint32_t uses_multi_level_rt;
+    uint32_t max_rt_levels;
     rdna4x_v4_set0_binding_t set0[RDNA4X_V4_MAX_SET0];
     uint32_t nset0;
     rdna4x_v4_constexpr_sampler_t constexpr_samplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -425,6 +435,8 @@ static inline int rdna4x_v4_parse_stage_item(rdna4x_v4_jcur_t *c, rdna4x_v4_stag
         else if (strcmp(k, "vk_stage") == 0) { if (!rdna4x_v4_ju32(c, &o->vk_stage)) return 0; }
         else if (strcmp(k, "entry") == 0) { if (!rdna4x_v4_jstr(c, o->entry, sizeof o->entry)) return 0; }
         else if (strcmp(k, "required_subgroup_size") == 0) { if (!rdna4x_v4_ju32(c, &o->required_subgroup_size)) return 0; }
+        else if (strcmp(k, "require_full_subgroups") == 0) { if (!rdna4x_v4_ju32(c, &o->require_full_subgroups)) return 0; }
+        else if (strcmp(k, "allow_varying_subgroup_size") == 0) { if (!rdna4x_v4_ju32(c, &o->allow_varying_subgroup_size)) return 0; }
         else if (strcmp(k, "argument_table_size") == 0) { if (!rdna4x_v4_ju32(c, &o->argument_table_size)) return 0; }
         else if (strcmp(k, "has_tail_word") == 0) { if (!rdna4x_v4_ju32(c, &o->has_tail_word)) return 0; }
         else if (strcmp(k, "tail_word") == 0) { if (!rdna4x_v4_ju32(c, &o->tail_word)) return 0; }
@@ -507,6 +519,8 @@ static inline int rdna4x_v4_parse_bind_plan_obj(rdna4x_v4_jcur_t *c, rdna4x_v4_b
         else if (strcmp(k, "binds_kernel_buffers") == 0) { if (!rdna4x_v4_ju32(c, &out->binds_kernel_buffers)) return 0; }
         else if (strcmp(k, "private_arena_slot_bytes") == 0) { if (!rdna4x_v4_ju32(c, &out->private_arena_slot_bytes)) return 0; }
         else if (strcmp(k, "needs_zero_address") == 0) { if (!rdna4x_v4_ju32(c, &out->needs_zero_address)) return 0; }
+        else if (strcmp(k, "uses_multi_level_rt") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_multi_level_rt)) return 0; }
+        else if (strcmp(k, "max_rt_levels") == 0) { if (!rdna4x_v4_ju32(c, &out->max_rt_levels)) return 0; }
         else if (strcmp(k, "set0") == 0) {
             if (!rdna4x_v4_jch(c, '[')) return 0;
             if (!rdna4x_v4_jch(c, ']')) {
@@ -677,6 +691,9 @@ typedef struct {
     uint32_t constexpr_samp_idx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t vbuf_stride[31];
     uint32_t as_instance_count[31];
+    uint64_t rt_sidecar_bda[31];
+    uint32_t rt_sidecar_curve_off[31];
+    uint32_t rt_sidecar_motion_off[31];
     uint32_t fetched_color[8];
     uint64_t zero_addr;            /* 16-byte aligned immutable zero BDA */
     uint64_t private_arena_addr;   /* 16-byte aligned PrivateArena scratch BDA */
@@ -883,6 +900,22 @@ static inline int rdna4x_v4_pack_stage_push(
         case RDNA4X_V4_PF_TAIL_WORD: {
             uint32_t z = 0u;
             memcpy(tmp, &z, 4u);
+            break;
+        }
+        case RDNA4X_V4_PF_RT_SIDECAR_ADDR: {
+            const uint64_t bda = (f->slot_index < 31u) ? in->rt_sidecar_bda[f->slot_index] : 0ull;
+            if (f->size == 16u) {
+                uint32_t w[4];
+                w[0] = (uint32_t)(bda & 0xffffffffull);
+                w[1] = (uint32_t)(bda >> 32);
+                w[2] = (f->slot_index < 31u) ? in->rt_sidecar_curve_off[f->slot_index] : 0u;
+                w[3] = (f->slot_index < 31u) ? in->rt_sidecar_motion_off[f->slot_index] : 0u;
+                memcpy(tmp, w, 16u);
+            } else if (f->size == 8u) {
+                memcpy(tmp, &bda, 8u);
+            } else {
+                return -1;
+            }
             break;
         }
         default:
@@ -1111,6 +1144,62 @@ static inline VkSamplerCreateInfo rdna4x_v4_constexpr_sampler_ci(
         ci.pNext = outRed;
     }
     return ci;
+}
+
+/* ---- RADV Rev 1 RT-MLAS pipeline create flags2 & Subgroup Size Control helpers ---- */
+
+typedef struct {
+    VkStructureType sType;
+    const void *pNext;
+    uint64_t flags;
+} rdna4x_v4_pipeline_flags2_t;
+
+static inline const void *rdna4x_v4_fill_mlas_create_flags2(
+    rdna4x_v4_pipeline_flags2_t *out, const void *next, int allowMlas)
+{
+    if (!out || !allowMlas) return next;
+    out->sType = (VkStructureType)RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+    out->pNext = next;
+    out->flags = RDNA4X_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS_AMDX;
+    return out;
+}
+
+/* Compute VUID-compliant VkPipelineShaderStageCreateInfo subgroup size control settings:
+ *  - VUID-02755: ALLOW_VARYING_SUBGROUP_SIZE_BIT is never combined with requiredSubgroupSize.
+ *  - VUID-02756: requiredSubgroupSize is only chained when subgroupSizeControl is enabled and
+ *                minSg <= reqSg <= maxSg.
+ *  - VUID-02758: REQUIRE_FULL_SUBGROUPS_BIT is only set when computeFullSubgroups is enabled and
+ *                local[0] is a non-zero multiple of requiredSubgroupSize. */
+static inline void rdna4x_v4_compute_subgroup_config(
+    uint32_t reqSg,
+    int reqFull,
+    int allowVarying,
+    int hasSgControl,
+    int hasFullSg,
+    uint32_t minSg,
+    uint32_t maxSg,
+    const uint32_t local[3],
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *outSgCi,
+    VkPipelineShaderStageCreateFlags *outFlags,
+    int *outChainSg)
+{
+    if (outSgCi) memset(outSgCi, 0, sizeof *outSgCi);
+    if (outFlags) *outFlags = 0u;
+    if (outChainSg) *outChainSg = 0;
+    if (!hasSgControl) return;
+    if (reqSg != 0u && minSg != 0u && reqSg >= minSg && reqSg <= maxSg) {
+        if (outSgCi) {
+            outSgCi->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+            outSgCi->pNext = NULL;
+            outSgCi->requiredSubgroupSize = reqSg;
+        }
+        if (outChainSg) *outChainSg = 1;
+        if (reqFull && hasFullSg && local && local[0] > 0u && (local[0] % reqSg) == 0u) {
+            if (outFlags) *outFlags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        }
+    } else if (allowVarying) {
+        if (outFlags) *outFlags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    }
 }
 
 #endif /* GARNET_XLATE_V4_BIND_H */

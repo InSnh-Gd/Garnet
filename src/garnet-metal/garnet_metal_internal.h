@@ -678,6 +678,7 @@ typedef struct {
     // Opt-in ABI v4 DeviceDescription capability snapshot (populated from live RADV device).
     BOOL zeroInitWorkgroupMemory, maintenance4, pipelineRobustness, robustImageAccess2, robustBufferAccessUAB;
     BOOL scalarBlockLayout, shaderFloat16, shaderInt16, shaderInt8, multiLevelRayTracing;
+    BOOL subgroupSizeControl, computeFullSubgroups;
     BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
 } RDNA4BackendState;

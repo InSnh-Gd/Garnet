@@ -43,6 +43,8 @@ typedef struct {
    uint32_t ep_model, ep_id; char ep_name[128]; int has_ep;
    uint32_t tess_domain;
    uint32_t descriptor_features;
+   uint8_t uses_subgroup;
+   uint8_t uses_mlas;
 } RDNA4sMod;
 
 
@@ -70,6 +72,9 @@ static inline int rdna4s_parse(const uint32_t *w, size_t nw, RDNA4sMod *m, char 
          if (wc != 2) { snprintf(why, whyn, "invalid capability instruction"); return 1; }
          switch (a[0]) {
          case 25: m->descriptor_features |= RDNA4S_IMAGE_GATHER_EXTENDED; break;
+         case 61: case 62: case 63: case 64: case 65: case 66: case 67: case 68:
+            m->uses_subgroup = 1; break;
+         case 5191: case 5192: m->uses_mlas = 1; break;
          case 5302: m->descriptor_features |= RDNA4S_RUNTIME_ARRAY; break;
          case 5307: m->descriptor_features |= RDNA4S_NONUNIFORM_SAMPLED; break;
          case 5309: m->descriptor_features |= RDNA4S_NONUNIFORM_STORAGE; break;
@@ -170,6 +175,8 @@ typedef struct {
    uint32_t argumentNullShapes[RDNA4NS_MAX_SHAPES];
    uint16_t argumentNullShapeCount;
    uint8_t argumentNullShapesInvalid;
+   uint8_t uses_subgroup;
+   uint8_t uses_mlas;
    VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDescription vb[32]; int nva;
    int nout; int frag_depth; uint32_t outmask;   /* outmask: bit n set = the fragment stage writes output Location n (11e-2: an unwritten attachment keeps its contents, Metal semantics) */
    char why[256];
@@ -260,6 +267,8 @@ static inline int rdna4s_reflect(RDNA4sMod *m, int stage /* 0 v, 1 f, 2 k */, RD
 {
    memset(r, 0, sizeof *r);
    r->descriptor_features = m->descriptor_features;
+   r->uses_subgroup = m->uses_subgroup;
+   r->uses_mlas = m->uses_mlas;
    r->maxset = -1;
    for (uint32_t i = 1; i <= m->bound; i++) {
       RDNA4sId *v = &m->id[i];
