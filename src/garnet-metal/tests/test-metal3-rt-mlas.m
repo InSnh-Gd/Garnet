@@ -231,10 +231,14 @@ int main(int argc, char **argv) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         require(q != nil, @"command queue unavailable");
 
-        // Compile ray-query shaders (Depth 1, 2, 3).
+        // Compile ray-query shaders (Depth 1, 2, 3; max_levels<N> requires MSL 3.2+).
         NSError *err = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.languageVersion = MTLLanguageVersion3_0;
+        if (@available(macOS 15.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_0;
+        }
         id<MTLLibrary> lib = [dev newLibraryWithSource:kMlasTraceMSL options:opts error:&err];
         require(lib != nil, [NSString stringWithFormat:@"MSL compile failed: %@", err]);
         id<MTLComputePipelineState> pso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"trace_d1"] error:&err];

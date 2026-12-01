@@ -193,6 +193,35 @@ static NSString *const kTraceShaderSource = @
     "    }\n"
     "}\n";
 
+static NSString *const kTraceMlasShaderSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "using namespace metal::raytracing;\n"
+    "struct TraceParams { uint width; uint height; uint reserved0; uint reserved1; };\n"
+    "kernel void trace_tet_cage_d2(\n"
+    "    constant TraceParams &p [[buffer(0)]],\n"
+    "    device float4 *out      [[buffer(1)]],\n"
+    "    instance_acceleration_structure scene [[buffer(2)]],\n"
+    "    uint2 gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    "    float u = ((float)gid.x + 0.5f) / (float)p.width * 2.0f - 1.0f;\n"
+    "    float v = 1.0f - ((float)gid.y + 0.5f) / (float)p.height * 2.0f;\n"
+    "    ray r;\n"
+    "    r.origin = float3(0.0f, 0.25f, 3.2f);\n"
+    "    r.direction = normalize(float3(u * 0.72f, v * 0.72f - 0.06f, -1.0f));\n"
+    "    r.min_distance = 0.001f;\n"
+    "    r.max_distance = 50.0f;\n"
+    "    intersector<triangle_data, instancing, max_levels<2>> it;\n"
+    "    auto res = it.intersect(r, scene, 0xFF);\n"
+    "    uint idx = gid.y * p.width + gid.x;\n"
+    "    if (res.type == intersection_type::triangle) {\n"
+    "        out[idx] = float4(1.0f, res.distance, res.triangle_barycentric_coord.x, res.triangle_barycentric_coord.y);\n"
+    "    } else {\n"
+    "        out[idx] = float4(0.0f, -1.0f, 0.0f, 0.0f);\n"
+    "    }\n"
+    "}\n";
+
 static void makeRippledTorus(uint32_t segU, uint32_t segV,
                              garnet_tet_vertex_t **vertsOut, uint32_t *vcountOut,
                              uint32_t **idxOut, uint32_t *tcountOut) {
@@ -707,7 +736,19 @@ int main(int argc, char **argv) {
             finishOK(cb, "restore_test_phase_tlas");
         }
 
-        /* 7. Optional Depth-2 nested MDLAS probe (root TLAS -> per-character instance AS -> micro-BLASes). */
+        /* 7. Optional Depth-2 nested MDLAS probe (requires MSL 3.2 max_levels<2> + ABI v4 on Garnet). */
+        const char *xlateV4Env = getenv("GARNET_XLATE_V4");
+        BOOL allowMlasTrace = useReference || (xlateV4Env && strcmp(xlateV4Env, "1") == 0);
+        id<MTLComputePipelineState> traceMlasPso = nil;
+        if (allowMlasTrace) {
+            if (@available(macOS 15.0, *)) {
+                MTLCompileOptions *mopts = [MTLCompileOptions new];
+                mopts.languageVersion = MTLLanguageVersion3_2;
+                id<MTLLibrary> mlib = [dev newLibraryWithSource:kTraceMlasShaderSource options:mopts error:&err];
+                id<MTLFunction> mfn = mlib ? [mlib newFunctionWithName:@"trace_tet_cage_d2"] : nil;
+                if (mfn) traceMlasPso = [dev newComputePipelineStateWithFunction:mfn error:&err];
+            }
+        }
         MTLInstanceAccelerationStructureDescriptor *rootDesc =
             [MTLInstanceAccelerationStructureDescriptor descriptor];
         rootDesc.instancedAccelerationStructures = @[ cageFlatTlas ];
@@ -717,7 +758,9 @@ int main(int argc, char **argv) {
         rootDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
 
         MTLAccelerationStructureSizes rootSizes = [dev accelerationStructureSizesWithDescriptor:rootDesc];
-        if (rootSizes.accelerationStructureSize > 0 && rootSizes.buildScratchBufferSize > 0) {
+        if (!traceMlasPso) {
+            printf("DEPTH2_MDLAS_SKIP multi-level ray query requires GARNET_XLATE_V4=1 and MSL 3.2\n");
+        } else if (rootSizes.accelerationStructureSize > 0 && rootSizes.buildScratchBufferSize > 0) {
             id<MTLAccelerationStructure> rootMlas =
                 [dev newAccelerationStructureWithSize:rootSizes.accelerationStructureSize];
             id<MTLBuffer> rootScratch =
@@ -736,7 +779,7 @@ int main(int argc, char **argv) {
                 require(mlasOutBuf != nil, "mlas output buffer alloc");
                 id<MTLCommandBuffer> tcb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> tce = [tcb computeCommandEncoder];
-                [tce setComputePipelineState:tracePso];
+                [tce setComputePipelineState:traceMlasPso];
                 [tce useResource:cageFlatTlas usage:MTLResourceUsageRead];
                 for (id<MTLAccelerationStructure> b in microBlases)
                     [tce useResource:b usage:MTLResourceUsageRead];
