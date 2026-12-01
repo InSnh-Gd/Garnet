@@ -252,6 +252,7 @@ struct MmioAccess {
 	uint32_t seg1Base;
 	uint32_t seg2Base;
 	uint32_t seg3Base;
+	uint32_t mp1Seg1Base;
 	IOMemoryMap *tempMap;
 };
 
@@ -261,17 +262,26 @@ bool acquire_mmio(IOPCIDevice *pci, GarnetDriver *driver, MmioAccess *out) {
 	out->seg1Base = 0x00c0u;
 	out->seg2Base = rdna4aux::kDefaultDmuSeg2Base;
 	out->seg3Base = 0x9000u;
+	out->mp1Seg1Base = 0u;
 	if (driver) {
 		const amdgpu::DeviceContext *dc = driver->deviceContext();
 		if (dc && dc->rmmio && dc->rmmioSize >= 0x40000u) {
 			out->rmmio = dc->rmmio;
 			out->rmmioDwords = dc->rmmioSize / 4u;
+			if (dc->ip.isResolved(amdgpu::IPBlock::MP1, 1)) {
+				out->mp1Seg1Base = dc->ip.getBase(amdgpu::IPBlock::MP1, 1);
+			}
 		}
 		IpDiscovery::IpEntry e {};
 		if (driver->ipDisc().isValid() && driver->ipDisc().findIp(IpDiscovery::HwDmu, 0, e) && e.numBases >= 3u) {
 			out->seg1Base = e.bases[1];
 			out->seg2Base = e.bases[2];
 			if (e.numBases >= 4u) out->seg3Base = e.bases[3];
+		}
+		IpDiscovery::IpEntry mp1 {};
+		if (out->mp1Seg1Base == 0u && driver->ipDisc().isValid() &&
+		    driver->ipDisc().findIp(IpDiscovery::HwMp1, 0, mp1) && mp1.numBases >= 2u) {
+			out->mp1Seg1Base = mp1.bases[1];
 		}
 	}
 	if (!out->rmmio && pci) {
@@ -366,21 +376,24 @@ struct HdmiDdcEnv {
 };
 
 __attribute__((noinline))
-bool read_hdmi_edid_i2c(const MmioAccess &m, uint32_t hpdHint, uint8_t *outBuf, size_t *outLen,
+bool read_hdmi_edid_i2c(const MmioAccess &m, const rdna4ddcpad::DdcPadHw &padHw,
+                        uint32_t hpdHint, uint32_t linkHint, uint8_t *outBuf, size_t *outLen,
                         int32_t exactLine = -1) {
 	if (!outBuf || !outLen) return false;
 	*outLen = 0u;
-	// Try exactLine for passive DP++ adapters on AUX pins, or HDMI DDC lines 2/3 (+ hpdHint).
-	const uint32_t exactArr[4] = { static_cast<uint32_t>(exactLine >= 0 ? exactLine : 0), 0u, 0u, 0u };
-	const uint32_t defaultArr[4] = { (hpdHint < 4u ? hpdHint : 2u), 2u, 3u, 0u };
-	const uint32_t *lines = (exactLine >= 0 && exactLine < 4) ? exactArr : defaultArr;
-	const uint32_t lineCount = (exactLine >= 0 && exactLine < 4) ? 1u : 4u;
+	uint32_t lines[rdna4ddcpad::kMaxDdcLines] {};
+	const uint32_t lineCount = rdna4ddcpad::build_ddc_probe_order(hpdHint, linkHint, exactLine, lines);
 	for (uint32_t li = 0u; li < lineCount; ++li) {
 		const uint32_t line = lines[li];
-		if (exactLine < 0 && line != 2u && line != 3u) continue;
+		bool wasAux = false;
+		const bool havePad = rdna4ddcpad::is_ddc_pad_aux(padHw, static_cast<uint8_t>(line), &wasAux);
+		if (havePad) (void)rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(line), true);
 		HdmiDdcEnv env { &m, false };
 		const rdna4dr::DdcResult b0 = rdna4dr::ddc_read(env, line, 0u);
-		if (b0.status != RDNA4DR_OK || !rdna4edidmodes::baseBlockValid(b0.data)) continue;
+		if (b0.status != RDNA4DR_OK || !rdna4edidmodes::baseBlockValid(b0.data)) {
+			if (havePad && wasAux) (void)rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(line), false);
+			continue;
+		}
 		memcpy(outBuf, b0.data, rdna4edidmodes::BlockSize);
 		size_t totalBlocks = 1u;
 		size_t declared = outBuf[126];
@@ -401,21 +414,23 @@ bool read_hdmi_edid_i2c(const MmioAccess &m, uint32_t hpdHint, uint8_t *outBuf, 
 
 // ---- SMU DAL mailbox helpers (disjoint from PPSMC; serialized via shared SmuSeq lock) ----
 bool dal_send_msg(const MmioAccess &m, uint32_t msg, uint32_t param, uint32_t *outArg) {
-	if (!m.rmmio || rdna4dal::kRegMsg >= m.rmmioDwords ||
-	    rdna4dal::kRegArg >= m.rmmioDwords || rdna4dal::kRegResp >= m.rmmioDwords)
+	const uint32_t regMsg = rdna4dal::resolve_reg(m.mp1Seg1Base, rdna4dal::kMp1DalMsgOff, rdna4dal::kRegMsg);
+	const uint32_t regArg = rdna4dal::resolve_reg(m.mp1Seg1Base, rdna4dal::kMp1DalArgOff, rdna4dal::kRegArg);
+	const uint32_t regResp = rdna4dal::resolve_reg(m.mp1Seg1Base, rdna4dal::kMp1DalRespOff, rdna4dal::kRegResp);
+	if (!m.rmmio || regMsg >= m.rmmioDwords || regArg >= m.rmmioDwords || regResp >= m.rmmioDwords)
 		return false;
 	amdgpu::SmuSeq seq;
 	if (!seq.held) return false;
-	const uint32_t pre = m.rmmio[rdna4dal::kRegResp];
+	const uint32_t pre = m.rmmio[regResp];
 	if (pre == 0u || pre == 0xffffffffu) return false;
-	m.rmmio[rdna4dal::kRegResp] = 0u;
-	m.rmmio[rdna4dal::kRegArg] = param;
-	m.rmmio[rdna4dal::kRegMsg] = msg;
-	(void)m.rmmio[rdna4dal::kRegMsg];
+	m.rmmio[regResp] = 0u;
+	m.rmmio[regArg] = param;
+	m.rmmio[regMsg] = msg;
+	(void)m.rmmio[regMsg];
 	for (uint32_t i = 0u; i < 500u; ++i) {
-		const uint32_t resp = m.rmmio[rdna4dal::kRegResp];
+		const uint32_t resp = m.rmmio[regResp];
 		if (resp != 0u) {
-			if (outArg) *outArg = m.rmmio[rdna4dal::kRegArg];
+			if (outArg) *outArg = m.rmmio[regArg];
 			return resp == rdna4dal::kRespOk;
 		}
 		IOSleep(1u);
@@ -466,7 +481,8 @@ bool dal_raise_clocks(const MmioAccess &m, uint32_t dispClkKhz, uint32_t dppClkK
 		const uint32_t pll = m.rmmio[rdna4dal::kRegPllReq];
 		const uint32_t d0 = m.rmmio[rdna4dal::kRegDfs0];
 		const uint32_t d1 = m.rmmio[rdna4dal::kRegDfs1];
-		const uint32_t dent = m.rmmio[rdna4dal::kRegDentist];
+		const uint32_t regDentist = rdna4dal::resolve_reg(m.seg1Base, rdna4dal::kDmuDentistOff, rdna4dal::kRegDentist);
+		const uint32_t dent = regDentist < m.rmmioDwords ? m.rmmio[regDentist] : 0xffffffffu;
 		const uint32_t vco = rdna4dal::vco_khz(pll);
 		const uint32_t curDisp = rdna4dal::dfs_did_ok(d0) ? rdna4dal::did_khz(vco, d0) : 0u;
 		const uint32_t curDpp  = rdna4dal::dfs_did_ok(d1) ? rdna4dal::did_khz(vco, d1) : 0u;
@@ -759,7 +775,17 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 
 	const rdna4aux::Io io { &m, aux_mmio_read, aux_mmio_write, aux_now_us, aux_delay_us };
 	const rdna4ddcpad::DdcPadHw padHw { &m, cursor_rd_seg2, cursor_wr_seg2, ddcpad_sleep_ms };
-	const rdna4aux::ActiveOutput out = rdna4aux::detectActiveOutput(io);
+	uint64_t consoleVramOff = rdna4aux::kNoConsoleVramOff;
+	if (fConsolePhys != 0u && fBar0Phys != 0u && fConsolePhys >= fBar0Phys) {
+		consoleVramOff = fConsolePhys - fBar0Phys;
+	} else {
+		uint64_t bar0Phys = 0u, consolePhys = 0u;
+		if (read_console_and_bar0(pci, &bar0Phys, nullptr, &consolePhys, nullptr, nullptr) &&
+		    consolePhys >= bar0Phys) {
+			consoleVramOff = consolePhys - bar0Phys;
+		}
+	}
+	const rdna4aux::ActiveOutput out = rdna4aux::detectActiveOutput(io, consoleVramOff);
 	fActiveOutput = out;
 	__atomic_store_n(&gPrimaryActiveOtg, out.found ? out.otg : 4u, __ATOMIC_RELEASE);
 	bool gotEdid = false;
@@ -796,8 +822,7 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 				gotEdid = true;
 				log_edid_and_dpcd(out, fEdid, fEdidLen, extWrapped, fDpcdCaps);
 			} else if (out.aux < rdna4ddcpad::kMaxDdcLines &&
-			           rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(out.aux), true) &&
-			           read_hdmi_edid_i2c(m, out.hpd, tmpEdid, &tmpLen, static_cast<int32_t>(out.aux)) &&
+			           read_hdmi_edid_i2c(m, padHw, out.hpd, out.link, tmpEdid, &tmpLen, static_cast<int32_t>(out.aux)) &&
 			           tmpLen >= rdna4edidmodes::BlockSize) {
 				memcpy(fEdid, tmpEdid, tmpLen);
 				fEdidLen = tmpLen;
@@ -812,11 +837,9 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 				         out.otg, out.dig, m.seg2Base);
 			}
 		} else if (out.found && !out.isDp) {
-			if (out.hpd < rdna4ddcpad::kMaxDdcLines) {
-				(void)rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(out.hpd), true);
-			}
 			size_t tmpLen = 0u;
-			if (read_hdmi_edid_i2c(m, out.hpd, tmpEdid, &tmpLen) && tmpLen >= rdna4edidmodes::BlockSize) {
+			if (read_hdmi_edid_i2c(m, padHw, out.hpd, out.link, tmpEdid, &tmpLen) &&
+			    tmpLen >= rdna4edidmodes::BlockSize) {
 				memcpy(fEdid, tmpEdid, tmpLen);
 				fEdidLen = tmpLen;
 				gotEdid = true;

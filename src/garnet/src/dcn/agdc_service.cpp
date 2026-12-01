@@ -307,6 +307,7 @@ bool agdc_have_wrangler() {
         AGDCLOG("REFUSED - no AppleGPUWrangler");
         return false;
     }
+    w->release();
     return true;
 }
 

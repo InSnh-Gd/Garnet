@@ -126,6 +126,22 @@ static void fixtures() {
     write(malformed, 0x161, 255, 1);
     checksum(malformed, malformed.size() - 1);
     expect(!rdna4atom::parse_rom(malformed.data(), malformed.size(), kBoard, board), "reject invalid width encoding before shift");
+
+    // Multi-image AIB UEFI GOP ROM: PCIR image length covers trailing GOP image (romSize < pciImageBytes <= length).
+    Bytes multiRom = rom;
+    write(multiRom, 0xb0, 4, 2); // PCIR ImageLength = 4 * 512 = 2048 bytes (legacy ROM size = 1024 bytes)
+    checksum(multiRom, 1023);
+    multiRom.resize(2048, 0);
+    expect(rdna4atom::parse_rom(multiRom.data(), multiRom.size(), kBoard, board) &&
+           board.channels == 6 && board.crystalKhz == 40000,
+           "accept multi-image AIB UEFI GOP ROM where romSize <= pciImageBytes <= length");
+    expect(!rdna4atom::parse_rom(multiRom.data(), 1536, kBoard, board),
+           "reject multi-image ROM whose PCIR image length exceeds buffer length");
+    Bytes shortPci = rom;
+    write(shortPci, 0xb0, 1, 2); // PCIR ImageLength = 512 < romSize (1024)
+    checksum(shortPci, shortPci.size() - 1);
+    expect(!rdna4atom::parse_rom(shortPci.data(), shortPci.size(), kBoard, board),
+           "reject ROM whose PCIR image length is smaller than legacy ROM size");
 }
 
 int main(int argc, char **argv) {

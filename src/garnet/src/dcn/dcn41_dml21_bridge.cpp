@@ -35,14 +35,16 @@ bool validStream(const Stream &stream) {
 	if (stream.link == Link::HdmiTmds)
 		return !stream.lanes && !stream.dscBppX16 && !stream.dscSlices &&
 		       stream.pixelKHz * stream.bpc <= 600000u * 8u;
-	constexpr uint32_t laneKbps[] = {0, 2700000u, 5400000u, 8100000u, 10000000u, 13500000u, 20000000u};
-	static_assert(sizeof(laneKbps) / sizeof(laneKbps[0]) == static_cast<unsigned>(Link::DpUhbr20) + 1u);
+	constexpr uint32_t laneKbps[] = {0, 2700000u, 5400000u, 8100000u, 10000000u, 13500000u, 20000000u, 1620000u};
+	static_assert(sizeof(laneKbps) / sizeof(laneKbps[0]) == static_cast<unsigned>(Link::DpRbr) + 1u);
 	const unsigned link = static_cast<unsigned>(stream.link);
-	if (link > static_cast<unsigned>(Link::DpUhbr20) ||
+	if (link > static_cast<unsigned>(Link::DpRbr) ||
 	    (stream.lanes != 1 && stream.lanes != 2 && stream.lanes != 4))
 		return false;
 	const uint64_t rawKbps = uint64_t{laneKbps[link]} * stream.lanes;
-	const uint64_t payloadKbps = stream.link >= Link::DpUhbr10 ? rawKbps * 128u / 132u : rawKbps * 8u / 10u;
+	const bool isUhbr = stream.link == Link::DpUhbr10 || stream.link == Link::DpUhbr13_5 ||
+	                    stream.link == Link::DpUhbr20;
+	const uint64_t payloadKbps = isUhbr ? rawKbps * 128u / 132u : rawKbps * 8u / 10u;
 	const uint32_t bitsPerPixelX16 = stream.dscBppX16 ? stream.dscBppX16 : stream.bpc * 48u;
 	if (uint64_t{stream.pixelKHz} * bitsPerPixelX16 > payloadKbps * 16u) return false;
 	if (!stream.dscBppX16) return stream.dscSlices == 0;

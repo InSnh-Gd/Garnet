@@ -25,6 +25,35 @@ constexpr uint32_t ddc_mask_reg(uint8_t line) { return kSeg2GpioDdc1Mask + 4u * 
 constexpr uint32_t ddc_i2c_mode_bit(uint8_t line) { return 1u << (12u + line); }
 constexpr uint32_t aux_rxsel_shift(uint8_t line) { return 10u + 2u * line; }
 
+inline bool is_ddc_pad_aux(const DdcPadHw &hw, uint8_t line, bool *outIsAux) {
+    if (line >= kMaxDdcLines || !hw.rdSeg2 || !outIsAux) return false;
+    const uint32_t mask = hw.rdSeg2(hw.cookie, ddc_mask_reg(line));
+    if (mask == UINT32_MAX) return false;
+    *outIsAux = (mask & kGpioDdcAuxPadMode) != 0u;
+    return true;
+}
+
+// Build unique DDC line probe order: exactLine alone if 0..3, else hpdHint, linkHint, then remaining 0..3.
+inline uint32_t build_ddc_probe_order(uint32_t hpdHint, uint32_t linkHint, int32_t exactLine,
+                                      uint32_t out[kMaxDdcLines]) {
+    if (exactLine >= 0 && exactLine < static_cast<int32_t>(kMaxDdcLines)) {
+        out[0] = static_cast<uint32_t>(exactLine);
+        return 1u;
+    }
+    uint32_t count = 0u;
+    auto push = [&](uint32_t line) {
+        if (line >= kMaxDdcLines) return;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (out[i] == line) return;
+        }
+        out[count++] = line;
+    };
+    push(hpdHint);
+    push(linkHint);
+    for (uint32_t line = 0u; line < kMaxDdcLines; ++line) push(line);
+    return count;
+}
+
 inline bool set_ddc_pad_mode(const DdcPadHw &hw, uint8_t line, bool i2cMode) {
     if (line >= kMaxDdcLines || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t maskReg = ddc_mask_reg(line);

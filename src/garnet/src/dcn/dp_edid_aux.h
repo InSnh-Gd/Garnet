@@ -14,8 +14,15 @@ namespace rdna4aux {
 
 // DCN 4.1 DMU segment 2 (BASE_IDX 2, typically 0x34c0) relative dword offsets.
 constexpr uint32_t kDefaultDmuSeg2Base = 0x34c0u;
+constexpr uint32_t kDcnVmFbLocationBase = 0x0475u;
+constexpr uint32_t kHubpReq0PriAddrLo  = 0x060au; // stride 0xdc
+constexpr uint32_t kHubpReq0PriAddrHi  = 0x060bu;
+constexpr uint32_t kHubpStride         = 0x00dcu;
+constexpr uint32_t kOptcDataSrcSel0    = 0x1acbu; // stride 0x10
+constexpr uint32_t kOdmStride          = 0x0010u;
 constexpr uint32_t kOtgControl0        = 0x1b43u; // stride 0x80
 constexpr uint32_t kOtgStride          = 0x0080u;
+constexpr uint64_t kNoConsoleVramOff   = ~0ULL;
 constexpr uint32_t kDigFeCntl0         = 0x2093u; // stride 0x124
 constexpr uint32_t kDigFeEnCntl0       = 0x2095u;
 constexpr uint32_t kDigBeClkCntl0      = 0x20bbu;
@@ -291,15 +298,42 @@ inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 	return out;
 }
 
-inline ActiveOutput detectActiveOutput(const Io &io) {
+inline bool otgMatchesConsoleSurface(const Io &io, uint32_t otg, uint64_t consoleVramOff) {
+	if (!io.read || otg >= 4u || consoleVramOff == kNoConsoleVramOff) return false;
+	const uint32_t fbBaseReg = io.read(io.cookie, kDcnVmFbLocationBase);
+	if (fbBaseReg == 0u || fbBaseReg == 0xffffffffu) return false;
+	const uint64_t fbMc = static_cast<uint64_t>(fbBaseReg & 0x00ffffffu) << 24;
+	const uint64_t wantMc = fbMc + consoleVramOff;
+	if (wantMc < fbMc) return false;
+
+	uint32_t hubp = otg;
+	const uint32_t srcSel = io.read(io.cookie, kOptcDataSrcSel0 + otg * kOdmStride);
+	if (srcSel != 0u && srcSel != 0xffffffffu) {
+		const uint32_t seg0 = (srcSel >> 16) & 0x0fu;
+		if (seg0 == 0x0fu) return false;
+		if (seg0 < 4u) hubp = seg0;
+	}
+	const uint32_t priLo = io.read(io.cookie, kHubpReq0PriAddrLo + hubp * kHubpStride);
+	const uint32_t priHi = io.read(io.cookie, kHubpReq0PriAddrHi + hubp * kHubpStride);
+	if (priLo == 0xffffffffu || priHi == 0xffffffffu) return false;
+	const uint64_t priMc = (static_cast<uint64_t>(priHi & 0x0000ffffu) << 32) | priLo;
+	return priMc == wantMc;
+}
+
+inline ActiveOutput detectActiveOutput(const Io &io, uint64_t consoleVramOff = kNoConsoleVramOff) {
 	if (!io.read) return ActiveOutput {};
+	ActiveOutput firstFound {};
 	for (uint32_t i = 0u; i < 4u; ++i) {
 		const uint32_t v = io.read(io.cookie, kOtgControl0 + i * kOtgStride);
-		if (v != 0xffffffffu && (v & 1u) != 0u) {
-			return detectOutputForOtg(io, i);
+		if (v == 0xffffffffu || (v & 1u) == 0u) continue;
+		const ActiveOutput cand = detectOutputForOtg(io, i);
+		if (!cand.found) continue;
+		if (consoleVramOff != kNoConsoleVramOff && otgMatchesConsoleSurface(io, i, consoleVramOff)) {
+			return cand;
 		}
+		if (!firstFound.found) firstFound = cand;
 	}
-	return ActiveOutput {};
+	return firstFound;
 }
 
 struct Session {

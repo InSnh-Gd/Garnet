@@ -137,7 +137,7 @@ static void replay(const char *vfctPath, const char *observationPath) {
 		uint32_t link, bpc, lanes, slices, compressedBpp, cursor;
 		require(static_cast<bool>(observation >> stream.hActive >> stream.hTotal >> stream.hFront >> stream.hSync
 		    >> stream.vActive >> stream.vTotal >> stream.vFront >> stream.vSync >> stream.pixelKHz >> stream.pitchPixels
-		    >> link >> bpc >> lanes >> slices >> compressedBpp >> cursor) && link <= static_cast<unsigned>(Link::DpUhbr20) &&
+		    >> link >> bpc >> lanes >> slices >> compressedBpp >> cursor) && link <= static_cast<unsigned>(Link::DpRbr) &&
 		    bpc <= UINT8_MAX && lanes <= UINT8_MAX && slices <= UINT8_MAX && compressedBpp <= UINT16_MAX &&
 		    cursor <= UINT16_MAX, "stream geometry, link and pixel format");
 		stream.link = static_cast<Link>(link);

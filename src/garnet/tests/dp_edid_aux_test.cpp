@@ -37,6 +37,9 @@ void fixChecksum(uint8_t blk[128]) {
 
 struct FakeAuxHw {
 	// Simulated DCN41 seg2 registers we care about.
+	uint32_t fbBaseReg = 0u;
+	uint32_t optcDataSrc[4] {};
+	uint32_t hubpPriLo[4] {}, hubpPriHi[4] {};
 	uint32_t otgCtrl[4] {};
 	uint32_t digFeCntl[4] {}, digFeEn[4] {}, digBeCntl[4] {}, digBeEn[4] {};
 	uint32_t hpdStatus[4] {};
@@ -144,7 +147,11 @@ struct FakeAuxHw {
 
 uint32_t fakeRead(void *cookie, uint32_t off) {
 	auto *hw = static_cast<FakeAuxHw *>(cookie);
+	if (off == rdna4aux::kDcnVmFbLocationBase) return hw->fbBaseReg;
 	for (uint32_t i = 0u; i < 4u; ++i) {
+		if (off == rdna4aux::kOptcDataSrcSel0 + i * rdna4aux::kOdmStride) return hw->optcDataSrc[i];
+		if (off == rdna4aux::kHubpReq0PriAddrLo + i * rdna4aux::kHubpStride) return hw->hubpPriLo[i];
+		if (off == rdna4aux::kHubpReq0PriAddrHi + i * rdna4aux::kHubpStride) return hw->hubpPriHi[i];
 		if (off == rdna4aux::kOtgControl0 + i * rdna4aux::kOtgStride) return hw->otgCtrl[i];
 		if (off == rdna4aux::kDigFeCntl0 + i * rdna4aux::kDigStride) return hw->digFeCntl[i];
 		if (off == rdna4aux::kDigFeEnCntl0 + i * rdna4aux::kDigStride) return hw->digFeEn[i];
@@ -469,6 +476,38 @@ int main() {
 		if (hz == 160u) has160 = true;
 	}
 	expect(all4k && has75 && has144 && has160, "sameSizeOnly+synthesize exposes 4K@60/75/100/120/144/160Hz");
+
+	// 11. Multi-monitor OTG selection: skip dead OTG0 (no bound DIG), prefer OTG matching HUBP console surface.
+	{
+		FakeAuxHw multi {};
+		multi.otgCtrl[0] = 1u; // enabled OTG0 with NO bound DIG -> must be skipped!
+		multi.otgCtrl[1] = 1u; // valid OTG1 -> DIG0 (DP), scanning offset 0x02000000
+		multi.digFeEn[0] = 1u; multi.digFeCntl[0] = 1u;
+		multi.digBeEn[0] = 1u; multi.digBeCntl[0] = 0x00000100u; // HPD0, DP
+		multi.auxCtrl[0] = 0x00000001u;
+		multi.otgCtrl[2] = 1u; // valid OTG2 -> DIG2 (HDMI), scanning console at VRAM offset 0
+		multi.digFeEn[2] = 1u; multi.digFeCntl[2] = 2u;
+		multi.digBeEn[2] = 1u; multi.digBeCntl[2] = 0x20000402u; // HPD2, HDMI (mode 2)
+		multi.fbBaseReg = 0x00008000u; // FB_MC = 0x80_0000_0000
+		multi.optcDataSrc[1] = 0xfff10000u; // HUBP1
+		multi.optcDataSrc[2] = 0xfff20000u; // HUBP2
+		multi.hubpPriLo[1] = 0x02000000u; multi.hubpPriHi[1] = 0x00000080u;
+		multi.hubpPriLo[2] = 0x00000000u; multi.hubpPriHi[2] = 0x00000080u;
+		const rdna4aux::Io mio { &multi, fakeRead, fakeWrite, fakeNowUs, fakeDelayUs };
+
+		// Without console hint, skips dead OTG0 and returns first valid OTG1.
+		const rdna4aux::ActiveOutput noHint = rdna4aux::detectActiveOutput(mio);
+		expect(noHint.found && noHint.otg == 1u && noHint.isDp,
+		       "detectActiveOutput skips dead enabled OTG0 and finds valid OTG1");
+		// With console VRAM offset 0, selects OTG2 whose HUBP primary surface matches 0x80_0000_0000.
+		const rdna4aux::ActiveOutput match0 = rdna4aux::detectActiveOutput(mio, 0ULL);
+		expect(match0.found && match0.otg == 2u && !match0.isDp && match0.hpd == 2u,
+		       "detectActiveOutput matches HUBP console surface at VRAM offset 0 (OTG2)");
+		// With console VRAM offset 0x02000000, selects OTG1.
+		const rdna4aux::ActiveOutput match1 = rdna4aux::detectActiveOutput(mio, 0x02000000ULL);
+		expect(match1.found && match1.otg == 1u && match1.isDp,
+		       "detectActiveOutput matches HUBP console surface at non-zero VRAM offset (OTG1)");
+	}
 
 	std::printf("dp_edid_aux_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;

@@ -184,6 +184,7 @@ struct PrimaryModeInput {
 
 inline bool map_dp_link_rate(uint8_t rateCode, rdna4dml::Link &out) {
 	switch (rateCode) {
+	case 0x06u: out = rdna4dml::Link::DpRbr; return true;
 	case 0x0au: out = rdna4dml::Link::DpHbr; return true;
 	case 0x14u: out = rdna4dml::Link::DpHbr2; return true;
 	case 0x1eu: out = rdna4dml::Link::DpHbr3; return true;

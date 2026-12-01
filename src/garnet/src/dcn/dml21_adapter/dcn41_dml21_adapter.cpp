@@ -84,6 +84,7 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 	output.validate_output = true;
 	switch (source.link) {
 	case Link::HdmiTmds: output.output_encoder = dml2_hdmi; output.output_dp_link_rate = dml2_dp_rate_na; return;
+	case Link::DpRbr: output.output_dp_link_rate = dml2_dp_rate_hbr; break;
 	case Link::DpHbr: output.output_dp_link_rate = dml2_dp_rate_hbr; break;
 	case Link::DpHbr2: output.output_dp_link_rate = dml2_dp_rate_hbr2; break;
 	case Link::DpHbr3: output.output_dp_link_rate = dml2_dp_rate_hbr3; break;
@@ -91,7 +92,9 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 	case Link::DpUhbr13_5: output.output_dp_link_rate = dml2_dp_rate_uhbr13p5; break;
 	case Link::DpUhbr20: output.output_dp_link_rate = dml2_dp_rate_uhbr20; break;
 	}
-	output.output_encoder = source.link >= Link::DpUhbr10 ? dml2_dp2p0 : dml2_dp;
+	const bool isUhbr = source.link == Link::DpUhbr10 || source.link == Link::DpUhbr13_5 ||
+	                    source.link == Link::DpUhbr20;
+	output.output_encoder = isUhbr ? dml2_dp2p0 : dml2_dp;
 }
 
 void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &source,

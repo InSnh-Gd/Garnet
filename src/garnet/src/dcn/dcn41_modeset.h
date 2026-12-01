@@ -380,6 +380,59 @@ inline bool validateDscSinkCaps(const rdna4edidmodes::DetailedTiming &t,
 	return true;
 }
 
+inline uint8_t clamp8b10bRate(uint8_t rate) {
+	if (rate >= 0x1eu) return 0x1eu;
+	if (rate >= 0x14u) return 0x14u;
+	if (rate >= 0x0au) return 0x0au;
+	if (rate >= 0x06u) return 0x06u;
+	return 0u;
+}
+
+inline uint8_t clampDpLanes(uint8_t lanes) {
+	if (lanes >= 4u) return 4u;
+	if (lanes >= 2u) return 2u;
+	if (lanes >= 1u) return 1u;
+	return 0u;
+}
+
+inline uint8_t nextLowerDpRate(uint8_t rate) {
+	if (rate >= 0x1eu) return 0x14u;
+	if (rate >= 0x14u) return 0x0au;
+	if (rate >= 0x0au) return 0x06u;
+	return 0u;
+}
+
+inline bool linkFitsBandwidth(uint8_t rateCode, uint8_t lanes, uint64_t requiredKbps,
+                              uint64_t marginNum, uint64_t marginDen, bool fecOverhead) {
+	uint64_t cap = rdna4aux::payloadKbps8b10b(rateCode, lanes);
+	if (cap == 0ULL) return false;
+	if (fecOverhead) cap = (cap * 97ULL) / 100ULL;
+	return requiredKbps * marginNum <= cap * marginDen;
+}
+
+// Select the minimum link rate (and fewest lanes at that rate) within sink DPCD caps that carries requiredKbps.
+inline bool selectMinDpLink(uint64_t requiredKbps, uint64_t marginNum, uint64_t marginDen,
+                            bool fecOverhead, uint8_t maxRate, uint8_t maxLanes,
+                            uint8_t *outRate, uint8_t *outLanes) {
+	const uint8_t capRate = clamp8b10bRate(maxRate);
+	const uint8_t capLanes = clampDpLanes(maxLanes);
+	if (!capRate || !capLanes) return false;
+	static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
+	static constexpr uint8_t kLanes[3] = { 1u, 2u, 4u };
+	for (uint8_t rate : kRates) {
+		if (rate > capRate) break;
+		for (uint8_t lanes : kLanes) {
+			if (lanes > capLanes) break;
+			if (linkFitsBandwidth(rate, lanes, requiredKbps, marginNum, marginDen, fecOverhead)) {
+				if (outRate) *outRate = rate;
+				if (outLanes) *outLanes = lanes;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // Plan the exact hardware link, clock, and compression tier for a target timing.
 // ponytail: single-pipe 1-pixel/clock envelope and 12.0 bpp fixed DSC target (visually lossless 2:1);
 // upgrade path for >maxDppClkKhz (e.g. 5K/8K@160+) is 2:1 ODM combine.
@@ -414,37 +467,33 @@ inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
 		return p;
 	}
 
-	// Tier 2: Uncompressed 8 bpc RGB over 4-lane HBR3 (25.92 Gbps payload -> up to ~1075 MHz = 4K@120Hz).
-	if (allowRetrain && maxRate >= 0x1eu && maxLanes >= 4u) {
-		const uint64_t hbr3CapKbps = rdna4aux::payloadKbps8b10b(0x1eu, 4u);
-		if (rawRgbKbps * 1003ULL <= hbr3CapKbps * 1000ULL) {
-			p.tier = LinkTier::Hbr3_8bpc;
-			p.targetLinkRate = 0x1eu;
-			p.targetLanes = 4u;
-			return p;
-		}
+	// Tier 2: Uncompressed 8 bpc RGB at the minimum (rate, lanes) within sink DPCD caps.
+	uint8_t rate = 0u, lanes = 0u;
+	if (allowRetrain && selectMinDpLink(rawRgbKbps, 1003ULL, 1000ULL, false, maxRate, maxLanes, &rate, &lanes)) {
+		p.tier = LinkTier::Hbr3_8bpc;
+		p.targetLinkRate = rate;
+		p.targetLanes = lanes;
+		return p;
 	}
 
-	// Tier 3: 4-lane HBR3 + FEC (97% net = 25.14 Gbps) + DSC 1.2a @ 12.0 bpp, gated by DPCD 0x0060..0x006F.
+	// Tier 3: Minimum (rate, lanes) + FEC (97% net) + DSC 1.2a @ 12.0 bpp, gated by DPCD 0x0060..0x006F.
 	DscValidatedConfig dscCfg {};
-	if (allowRetrain && allowDsc && maxRate >= 0x1eu && maxLanes >= 4u &&
-	    validateDscSinkCaps(t, dpcd, 8u, 12u * 16u, &dscCfg)) {
-		const uint64_t hbr3FecCapKbps = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 97ULL) / 100ULL;
-		const uint64_t dsc12Kbps = (t.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
-		if (dsc12Kbps * 102ULL <= hbr3FecCapKbps * 100ULL) {
-			p.tier = LinkTier::Hbr3_Dsc12;
-			p.targetLinkRate = 0x1eu;
-			p.targetLanes = 4u;
-			p.useDsc = true;
-			p.useFec = (dpcd.fecCap & 1u) != 0u;
-			p.dscBlockPred = dscCfg.blockPredEnable;
-			p.dscVersionMinor = dscCfg.dscVersionMinor;
-			p.dscSlicesH = dscCfg.slicesH;
-			p.dscSliceHeight = dscCfg.sliceHeight;
-			p.dscBppX16 = dscCfg.bppX16;
-			p.dscLineBufDepth = dscCfg.lineBufDepth;
-			return p;
-		}
+	const uint64_t dsc12Kbps = (t.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
+	if (allowRetrain && allowDsc &&
+	    validateDscSinkCaps(t, dpcd, 8u, 12u * 16u, &dscCfg) &&
+	    selectMinDpLink(dsc12Kbps, 102ULL, 100ULL, true, maxRate, maxLanes, &rate, &lanes)) {
+		p.tier = LinkTier::Hbr3_Dsc12;
+		p.targetLinkRate = rate;
+		p.targetLanes = lanes;
+		p.useDsc = true;
+		p.useFec = (dpcd.fecCap & 1u) != 0u;
+		p.dscBlockPred = dscCfg.blockPredEnable;
+		p.dscVersionMinor = dscCfg.dscVersionMinor;
+		p.dscSlicesH = dscCfg.slicesH;
+		p.dscSliceHeight = dscCfg.sliceHeight;
+		p.dscBppX16 = dscCfg.bppX16;
+		p.dscLineBufDepth = dscCfg.lineBufDepth;
+		return p;
 	}
 
 	return p;
@@ -473,13 +522,15 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 	const uint8_t maxLanes = (dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes) ? dpcd.extMaxLaneCount : baseMaxLanes;
 
 	uint64_t linkCapHz = (rdna4aux::payloadKbps8b10b(curRate, curLanes) * 1000ULL * 1000ULL) / (24ULL * 1005ULL);
-	if (allowRetrain && maxRate >= 0x1eu && maxLanes >= 4u) {
-		const uint64_t hbr3Hz = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 1000ULL * 1000ULL) / (24ULL * 1003ULL);
-		if (hbr3Hz > linkCapHz) linkCapHz = hbr3Hz;
+	const uint8_t bestRate = clamp8b10bRate(maxRate);
+	const uint8_t bestLanes = clampDpLanes(maxLanes);
+	if (allowRetrain && bestRate && bestLanes) {
+		const uint64_t retrainHz = (rdna4aux::payloadKbps8b10b(bestRate, bestLanes) * 1000ULL * 1000ULL) / (24ULL * 1003ULL);
+		if (retrainHz > linkCapHz) linkCapHz = retrainHz;
 		DscSinkStatic dscStat {};
 		if (allowDsc && validateDscSinkStatic(dpcd, 8u, 12u * 16u, &dscStat)) {
-			const uint64_t hbr3FecKbps = (rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 97ULL) / 100ULL;
-			uint64_t dscHz = (hbr3FecKbps * 1000ULL * 100ULL) / (12ULL * 102ULL);
+			const uint64_t fecKbps = (rdna4aux::payloadKbps8b10b(bestRate, bestLanes) * 97ULL) / 100ULL;
+			uint64_t dscHz = (fecKbps * 1000ULL * 100ULL) / (12ULL * 102ULL);
 			const uint64_t sinkPeakHz = static_cast<uint64_t>(dscStat.peakThroughputMps) * 1000000ULL *
 			                            static_cast<uint64_t>(dscStat.maxSlicesSingleEngine);
 			if (sinkPeakHz < dscHz) dscHz = sinkPeakHz;
@@ -954,6 +1005,28 @@ inline bool trainDpLink(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	return false;
 }
 
+// Train DP link starting at startRate with HBR3 -> HBR2 -> HBR1 downgrade fallback on training failure,
+// only stepping down to rates that still satisfy requiredKbps.
+inline bool trainDpLinkWithFallback(const Hw &hw, const rdna4aux::ActiveOutput &out,
+                                    const rdna4aux::DpcdCaps &dpcd,
+                                    uint8_t startRate, uint8_t lanes, bool enableFec,
+                                    uint64_t requiredKbps, uint64_t marginNum, uint64_t marginDen,
+                                    uint8_t *trainedRateOut = nullptr) {
+	const uint8_t minFloorRate = (startRate <= 0x06u) ? 0x06u : 0x0au;
+	for (uint8_t rate = clamp8b10bRate(startRate); rate >= minFloorRate; rate = nextLowerDpRate(rate)) {
+		if (requiredKbps > 0ULL &&
+		    !linkFitsBandwidth(rate, lanes, requiredKbps, marginNum, marginDen, enableFec)) {
+			break;
+		}
+		if (trainDpLink(hw, out, dpcd, rate, lanes, enableFec)) {
+			if (trainedRateOut) *trainedRateOut = rate;
+			return true;
+		}
+		if (rate <= minFloorRate) break;
+	}
+	return false;
+}
+
 // ---- Program OPTC DSC framing (must be called under OTG_MASTER_UPDATE_LOCK) ----
 inline void configureOptcDsc(const Hw &hw, uint32_t otg, bool enable, const DscParams *d) {
 	const uint32_t optcBase = otg * kSeg2OdmStride;
@@ -1247,6 +1320,8 @@ struct ApplyResult {
 	LinkTier tierUsed;
 	bool rolledBack;
 	uint32_t blankIdleUs { 0u };
+	uint8_t trainedLinkRate { 0u };
+	uint8_t trainedLanes { 0u };
 };
 
 // Apply a target timing to the live DCN 4.1 pipe (OTG -> DIG -> DP) with automatic rollback on failure.
@@ -1491,12 +1566,19 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t forwardBlankIdleUs = blank_idle_us(sameLinkNoDsc);
 	res.blankIdleUs = forwardBlankIdleUs;
 
+	uint8_t activeLinkRate = plan.targetLinkRate;
+	uint8_t activeLanes = plan.targetLanes;
+	bool activeUseDsc = plan.useDsc;
+	bool activeUseFec = plan.useFec;
+	bool linkRetrained = false;
+
 	auto rollback = [&]() {
 		res.rolledBack = true;
 		(void)blankStream(kBlankIdleFullUs);
 		stopOtg();
-		if (plan.useDsc && !snap.dscWasOn) (void)configureDscHardware(hw, out, false, nullptr);
-		if (plan.targetLinkRate != snap.linkRate || plan.useFec != snap.fecWasOn) {
+		if (activeUseDsc && !snap.dscWasOn) (void)configureDscHardware(hw, out, false, nullptr);
+		if (linkRetrained || activeLinkRate != snap.linkRate || activeLanes != snap.lanes ||
+		    activeUseFec != snap.fecWasOn) {
 			(void)trainDpLink(hw, out, dpcd, snap.linkRate, snap.lanes, snap.fecWasOn);
 			rebindDigStream();
 		}
@@ -1546,21 +1628,53 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 	stopOtg();
 
-	// 3. Retrain DP link if rate or FEC state changed, or when forced (e.g. DPMS wake), then re-bind DIG FE <-> BE.
-	if (forceRetrain || plan.targetLinkRate != snap.linkRate || plan.useFec != snap.fecWasOn) {
-		if (!trainDpLink(hw, out, dpcd, plan.targetLinkRate, plan.targetLanes, plan.useFec)) {
+	// 3. Retrain DP link if rate, lane count, or FEC state changed, or when forced (e.g. DPMS wake),
+	//    with HBR3 -> HBR2 -> HBR1 downgrade fallback on link training failure.
+	if (forceRetrain || activeLinkRate != snap.linkRate || activeLanes != snap.lanes ||
+	    activeUseFec != snap.fecWasOn) {
+		const uint64_t reqKbps = activeUseDsc
+		                             ? ((target.pixelClockHz * 12ULL + 999ULL) / 1000ULL)
+		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, 8u);
+		const uint64_t mNum = activeUseDsc ? 102ULL : 1003ULL;
+		const uint64_t mDen = activeUseDsc ? 100ULL : 1000ULL;
+		uint8_t trainedRate = activeLinkRate;
+		bool trained = trainDpLinkWithFallback(hw, out, dpcd, activeLinkRate, activeLanes,
+		                                       activeUseFec, reqKbps, mNum, mDen, &trainedRate);
+		if (!trained && allowDsc && !activeUseDsc) {
+			const uint8_t lowerRate = nextLowerDpRate(activeLinkRate);
+			DscValidatedConfig fbCfg {};
+			DscParams fbParams {};
+			const uint64_t dsc12Kbps = (target.pixelClockHz * 12ULL + 999ULL) / 1000ULL;
+			const bool fbFec = (dpcd.fecCap & 1u) != 0u;
+			if (lowerRate >= 0x0au &&
+			    validateDscSinkCaps(target, dpcd, 8u, 12u * 16u, &fbCfg) &&
+			    computeDscParams(target.width, target.height, fbCfg.slicesH, fbCfg.sliceHeight,
+			                     fbCfg.lineBufDepth, &fbParams, fbCfg.blockPredEnable,
+			                     fbCfg.dscVersionMinor) &&
+			    trainDpLinkWithFallback(hw, out, dpcd, lowerRate, activeLanes, fbFec,
+			                            dsc12Kbps, 102ULL, 100ULL, &trainedRate)) {
+				trained = true;
+				activeUseDsc = true;
+				activeUseFec = fbFec;
+				dscParams = fbParams;
+				res.tierUsed = LinkTier::Hbr3_Dsc12;
+			}
+		}
+		if (!trained) {
 			res.status = kLinkTrainFailed;
 			// On forced retrain (DPMS wake from disabled PHY), leave the stream cleanly blanked
 			// rather than rolling back and unblanking into an untrained/powered-down PHY.
 			if (!forceRetrain) rollback();
 			return res;
 		}
+		activeLinkRate = trainedRate;
+		linkRetrained = true;
 		rebindDigStream();
 	}
 
 	// 4. Configure or disable DSC pipeline (DOMAIN16 PG + DSCCLK + DSCC + DSCRM + VPG SRAM + PPS + VBID6 + DPCD 0x0160).
-	if (plan.useDsc != snap.dscWasOn || plan.useDsc) {
-		if (!configureDscHardware(hw, out, plan.useDsc, plan.useDsc ? &dscParams : nullptr)) {
+	if (activeUseDsc != snap.dscWasOn || activeUseDsc) {
+		if (!configureDscHardware(hw, out, activeUseDsc, activeUseDsc ? &dscParams : nullptr)) {
 			res.status = kResyncFailed;
 			rollback();
 			return res;
@@ -1575,8 +1689,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	// 6. Re-enable OPTC/OTG clocks, program OTG timing + VTG + OPTC DSC while OTG is stopped, then enable OTG.
 	startOtgClocks();
-	if (plan.useDsc != snap.dscWasOn || plan.useDsc) {
-		configureOptcDsc(hw, out.otg, plan.useDsc, plan.useDsc ? &dscParams : nullptr);
+	if (activeUseDsc != snap.dscWasOn || activeUseDsc) {
+		configureOptcDsc(hw, out.otg, activeUseDsc, activeUseDsc ? &dscParams : nullptr);
 	}
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
@@ -1612,11 +1726,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
 
-	uint32_t pf = (snap.pixelFmt & ~0x00010731u) | (plan.useDsc ? 1u : 0u) | (1u << 8); // 8 bpc RGB, DSC bit 0
+	uint32_t pf = (snap.pixelFmt & ~0x00010731u) | (activeUseDsc ? 1u : 0u) | (1u << 8); // 8 bpc RGB, DSC bit 0
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, pf);
 	uint32_t col = (snap.msaColorim & ~0xff000000u) | (0x20u << 24); // MISC0: 8 bpc RGB
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, col);
-	programVidMN(target.pixelClockHz, plan.targetLinkRate, targetPixCode);
+	programVidMN(target.pixelClockHz, activeLinkRate, targetPixCode);
 
 	// 8. Resync FIFOs (with matching DIG_FIFO_OUTPUT_PIXEL_PER_CYCLE) and unblank DP stream.
 	if (!resyncAndUnblank(targetPixCode)) {
@@ -1678,6 +1792,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		return res;
 	}
 
+	res.trainedLinkRate = activeLinkRate;
+	res.trainedLanes = activeLanes;
 	res.status = kOk;
 	return res;
 }

@@ -57,8 +57,10 @@ inline bool parse_rom(const uint8_t *image, size_t length, const PciIdentity &pc
     const size_t pciOffset = le16(image + 0x18);
     if (pciOffset != le16(image + rom + 0x1c) || !contains(romSize, pciOffset, 0x18) ||
         le32(image + pciOffset) != 0x52494350u || le16(image + pciOffset + 4) != pci.vendor ||
-        le16(image + pciOffset + 6) != pci.device || le16(image + pciOffset + 0x10) * 512u != romSize)
+        le16(image + pciOffset + 6) != pci.device)
         return false;
+    const size_t pciImageBytes = static_cast<size_t>(le16(image + pciOffset + 0x10)) * 512u;
+    if (pciImageBytes < romSize || pciImageBytes > length) return false;
     const size_t master = le16(image + rom + 0x20);
     if (!table(image, romSize, master, 0x4a, 2, 1)) return false;
 

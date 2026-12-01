@@ -57,6 +57,7 @@ struct MockDcn {
 	bool failClocks = false;
 	bool failLinkCr = false;
 	bool failLinkEq = false;
+	uint8_t failEqMinRate = 0u;
 	bool injectUnderflow = false;
 	bool injectFrameStall = false;
 	bool clobberDigOnPhyDisable = true;
@@ -224,9 +225,10 @@ struct MockDcn {
 					dpcd[0x0203u] = failLinkCr ? 0x00u : 0x11u;
 					dpcd[0x0204u] = 0x00u;
 				} else if (pat == 2u || pat == 3u || pat == 7u) { // EQ
-					dpcd[0x0202u] = failLinkEq ? 0x11u : 0x77u;
-					dpcd[0x0203u] = failLinkEq ? 0x11u : 0x77u;
-					dpcd[0x0204u] = failLinkEq ? 0x00u : 0x01u;
+					const bool eqFail = failLinkEq || (failEqMinRate != 0u && dpcd[0x0100u] >= failEqMinRate);
+					dpcd[0x0202u] = eqFail ? 0x11u : 0x77u;
+					dpcd[0x0203u] = eqFail ? 0x11u : 0x77u;
+					dpcd[0x0204u] = eqFail ? 0x00u : 0x01u;
 				}
 			}
 			auxRx[0] = 0x00u; // ACK
@@ -1161,6 +1163,85 @@ void testModesetWaitPureAndBlankIdle() {
 	}
 }
 
+void testParameterizedLinkAndDowngradeFallback() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+	const auto out = makeOut();
+
+	// 1. DP 1.2 sink (max HBR2 0x14, 4 lanes) booted on RBR (0x06): planMode upgrades to HBR2 4-lane for 4K@60Hz.
+	{
+		auto d = makeMiMonitorDpcd(0x06u);
+		d.maxLinkRate = 0x14u;
+		d.extMaxLinkRate = 0x14u;
+		d.dscSupported = false;
+		const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		const auto p = rdna4modeset::planMode(t4k60, d, kDispMax, kDppMax);
+		assert(p.tier == rdna4modeset::LinkTier::Hbr3_8bpc && p.targetLinkRate == 0x14u && p.targetLanes == 4u && !p.useDsc);
+		assert(rdna4modeset::maxSupportedPixelClockHz(d, kDispMax, kDppMax) >= t4k60.pixelClockHz);
+	}
+
+	// 2. 2-lane HBR3 USB-C DP Alt Mode sink booted on 2-lane HBR1: planMode selects 2-lane HBR3 for 1440p@120Hz.
+	{
+		auto d = makeMiMonitorDpcd(0x0au);
+		d.curLaneCountSet = 2u;
+		d.maxLaneCount = 2u;
+		d.extMaxLaneCount = 2u;
+		d.dscSupported = false;
+		const auto t1440p120 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 120u);
+		const auto p = rdna4modeset::planMode(t1440p120, d, kDispMax, kDppMax);
+		assert(p.tier == rdna4modeset::LinkTier::Hbr3_8bpc && p.targetLinkRate == 0x1eu && p.targetLanes == 2u && !p.useDsc);
+	}
+
+	// 3. Direct trainDpLinkWithFallback: HBR3 -> HBR2 -> HBR1 downgrade on marginal cable.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		auto d = makeMiMonitorDpcd(0x1eu);
+		mock.failEqMinRate = 0x1eu; // HBR3 fails, HBR2 succeeds
+		uint8_t trained = 0u;
+		const uint64_t req4k60 = rdna4aux::requiredRgbKbps(533250000ULL, 8u);
+		assert(rdna4modeset::trainDpLinkWithFallback(mock.makeHw(), out, d, 0x1eu, 4u, false,
+		                                             req4k60, 1003ULL, 1000ULL, &trained));
+		assert(trained == 0x14u && mock.dpcd[0x0100u] == 0x14u);
+
+		// HBR3 and HBR2 both fail -> downgrades to HBR1 for 1080p@60Hz (148.5 MHz).
+		mock.failEqMinRate = 0x14u;
+		trained = 0u;
+		const uint64_t req1080p60 = rdna4aux::requiredRgbKbps(148500000ULL, 8u);
+		assert(rdna4modeset::trainDpLinkWithFallback(mock.makeHw(), out, d, 0x1eu, 4u, false,
+		                                             req1080p60, 1003ULL, 1000ULL, &trained));
+		assert(trained == 0x0au && mock.dpcd[0x0100u] == 0x0au);
+	}
+
+	// 4. applyMode: 4K@120Hz planned as uncompressed HBR3 degrades cleanly to HBR2 + FEC + DSC when HBR3 fails EQ.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failEqMinRate = 0x1eu;
+		const auto d = makeMiMonitorDpcd(0x14u);
+		const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, d, t120, kDispMax, kDppMax);
+		assert(r.status == rdna4modeset::kOk && !r.rolledBack);
+		assert(r.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12);
+		assert(r.trainedLinkRate == 0x14u && r.trainedLanes == 4u);
+		assert(mock.dpcd[0x0100u] == 0x14u && mock.dpcd[0x0160u] == 0x01u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 5. applyMode: 4K@120Hz with allowDsc=false fails closed and rolls back when HBR3 fails (HBR2 cannot fit uncompressed).
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failEqMinRate = 0x1eu;
+		const auto d = makeMiMonitorDpcd(0x14u);
+		const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, d, t120, kDispMax, kDppMax, true, false);
+		assert(r.status == rdna4modeset::kLinkTrainFailed && r.rolledBack);
+		assert(mock.dpcd[0x0100u] == 0x14u && mock.dpcd[0x0160u] == 0x00u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1173,6 +1254,7 @@ int main() {
 	testDscRejectBeforeTeardownAndBlockPredHw();
 	testLineBufDepthDecodeAndOverflowFix();
 	testModesetWaitPureAndBlankIdle();
+	testParameterizedLinkAndDowngradeFallback();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

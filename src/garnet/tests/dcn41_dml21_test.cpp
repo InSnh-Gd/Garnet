@@ -369,4 +369,19 @@ int main() {
 	input.soc.fclk = input.soc.dcfclk = {2, {1000, 2000}};
 	rejects(input);
 	puts("DML2.1 rejected a bounding box with no valid fabric clock state");
+
+	// RBR (1.62 Gbps/lane): 4-lane payload is 5.184 Gbps — fits 1080p@60Hz (148.5 MHz), rejects 4K@60Hz.
+	input = makeInput(fixture_socs[0], fixture_modes[0]);
+	auto &s = input.streams[0];
+	s.hActive = 1920u; s.hTotal = 2200u; s.hFront = 88u; s.hSync = 44u;
+	s.vActive = 1080u; s.vTotal = 1125u; s.vFront = 4u; s.vSync = 5u;
+	s.pixelKHz = 148500u; s.pitchPixels = 1920u;
+	s.link = Link::DpRbr; s.lanes = 4u; s.bpc = 8u; s.dscBppX16 = 0u; s.dscSlices = 0u;
+	Result rbrResult {};
+	assert(solve(input, rbrResult));
+	s.hActive = 3840u; s.hTotal = 4000u; s.hFront = 48u; s.hSync = 32u;
+	s.vActive = 2160u; s.vTotal = 2222u; s.vFront = 3u; s.vSync = 5u;
+	s.pixelKHz = 533250u; s.pitchPixels = 3840u;
+	rejects(input);
+	puts("DML2.1 solved 1080p60 over RBR and rejected over-bandwidth 4K60 over RBR");
 }

@@ -10,7 +10,7 @@ constexpr uint32_t kMaxStreams = 4;
 constexpr uint32_t kMaxClocks = 20;
 constexpr uint32_t kMaxWatermarks = 4;
 
-enum class Link : uint8_t { HdmiTmds, DpHbr, DpHbr2, DpHbr3, DpUhbr10, DpUhbr13_5, DpUhbr20 };
+enum class Link : uint8_t { HdmiTmds, DpHbr, DpHbr2, DpHbr3, DpUhbr10, DpUhbr13_5, DpUhbr20, DpRbr };
 
 struct ClockTable {
 	uint32_t count;

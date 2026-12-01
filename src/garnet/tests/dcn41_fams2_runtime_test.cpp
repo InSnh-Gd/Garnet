@@ -1976,6 +1976,9 @@ void test_vm_mirror_compbuf_rsv_and_subvp_status() {
 	       std::strcmp(rdna4fams2rt::subvp_disarm_status_string(rdna4pwr::SubvpStage::kFullUnpin, rdna4fams2rt::DisarmReason::CursorIneligible), "fallback:cursor") == 0 &&
 	       std::strcmp(rdna4fams2rt::subvp_disarm_status_string(rdna4pwr::SubvpStage::kOff, rdna4fams2rt::DisarmReason::Underflow), "off") == 0,
 	       "subvp_status_string matches Garnet.app IORegistry contract");
+	rdna4dml::Link rbrLink = rdna4dml::Link::HdmiTmds;
+	expect(rdna4fams2rt::map_dp_link_rate(0x06u, rbrLink) && rbrLink == rdna4dml::Link::DpRbr,
+	       "map_dp_link_rate maps DPCD 0x06 (RBR 1.62 Gbps) to Link::DpRbr");
 }
 
 } // namespace

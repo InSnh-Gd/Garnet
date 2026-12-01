@@ -128,10 +128,41 @@ void test_sleep_state_machine() {
 	      "HasPoweredOn requests pad recovery");
 }
 
+void test_ddc_probe_order_and_pad_state() {
+	uint32_t order[rdna4ddcpad::kMaxDdcLines] {};
+	// HDMI on DDC0 (AIB board layout) probes DDC0 first and still covers all 0..3.
+	uint32_t n = rdna4ddcpad::build_ddc_probe_order(0u, 1u, -1, order);
+	check(n == 4u && order[0] == 0u && order[1] == 1u && order[2] == 2u && order[3] == 3u,
+	      "build_ddc_probe_order prioritizes hpdHint=0, linkHint=1, then remaining lines");
+	// HDMI on DDC2 with distinct linkHint=0 probes 2, 0, 1, 3 without skipping DDC0/DDC1.
+	n = rdna4ddcpad::build_ddc_probe_order(2u, 0u, -1, order);
+	check(n == 4u && order[0] == 2u && order[1] == 0u && order[2] == 1u && order[3] == 3u,
+	      "build_ddc_probe_order covers DDC0 and DDC1 without duplicates");
+	// Passive DP++ exactLine=1 probes only DDC1.
+	n = rdna4ddcpad::build_ddc_probe_order(3u, 2u, 1, order);
+	check(n == 1u && order[0] == 1u, "build_ddc_probe_order honors exactLine for passive DP++");
+
+	MockDdcHw mmio;
+	mmio.regs[rdna4ddcpad::ddc_mask_reg(0u)] = rdna4ddcpad::kGpioDdcAuxPadMode;
+	mmio.regs[rdna4ddcpad::ddc_mask_reg(1u)] = 0u;
+	mmio.regs[rdna4ddcpad::kSeg2GpioAuxCtrl5] = 0u;
+	mmio.regs[rdna4ddcpad::kSeg2PhyAuxCntl] = 0u;
+	rdna4ddcpad::DdcPadHw hw = mmio.hw();
+	bool isAux = false;
+	check(rdna4ddcpad::is_ddc_pad_aux(hw, 0u, &isAux) && isAux, "is_ddc_pad_aux detects AUX mode on DDC0");
+	check(rdna4ddcpad::is_ddc_pad_aux(hw, 1u, &isAux) && !isAux, "is_ddc_pad_aux detects I2C mode on DDC1");
+	// Switch AUX pad to I2C, simulate miss, restore to AUX.
+	check(rdna4ddcpad::set_ddc_pad_mode(hw, 0u, true) && rdna4ddcpad::is_ddc_pad_aux(hw, 0u, &isAux) && !isAux,
+	      "switching DDC0 to I2C clears AUX pad mode");
+	check(rdna4ddcpad::set_ddc_pad_mode(hw, 0u, false) && rdna4ddcpad::is_ddc_pad_aux(hw, 0u, &isAux) && isAux,
+	      "restoring DDC0 returns pad to AUX mode");
+}
+
 } // namespace
 
 int main() {
 	test_ddc_pad_modes_all_lines();
+	test_ddc_probe_order_and_pad_state();
 	test_sleep_state_machine();
 	std::printf("dcn41_ddc_sleep_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
