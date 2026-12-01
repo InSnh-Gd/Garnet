@@ -257,11 +257,29 @@ static inline void rdna4_rt_top_push(rdna4_rt_res *r, uint64_t start, uint64_t e
     }
 }
 
+static inline int rdna4_rt_map_addr_ok(uint64_t phys, uint64_t bytes)
+{
+    uint64_t end;
+    if (!phys || (phys & (RDNA4_RT_PAGE - 1u)) != 0u) return 0;
+    if (!bytes || bytes > (uint64_t)RDNA4_RT_DESC_MAX * RDNA4_RT_DESC_COUNT_MAX) return 0;
+    end = phys + bytes;
+    if (end <= phys || end > RDNA4_RT_ADDR_MAX) return 0;
+    if (phys < RDNA4_RT_HOLE_HI && end > RDNA4_RT_HOLE_LO) return 0;
+    return 1;
+}
+
+static inline uint64_t rdna4_rt_fallback(const rdna4_rt_map *m)
+{
+    if (m && m->floor) return m->floor;
+    if (m && m->phys_mem && m->phys_mem <= RDNA4_RT_ADDR_MAX) return m->phys_mem;
+    return RDNA4_RT_LEGACY_TOP;
+}
+
 // THE ONE ENTRY POINT. Returns the reason; `r->value` is the bound to use either way and is set on every path.
 static inline uint32_t rdna4_rt_eval(const rdna4_rt_map *m, rdna4_rt_res *r)
 {
     uint64_t prev_end = 0u, count = 0u, i;
-    const uint64_t floor_v = (m && m->floor) ? m->floor : RDNA4_RT_LEGACY_TOP;
+    const uint64_t floor_v = rdna4_rt_fallback(m);
 
     if (!r) return RDNA4_RT_NO_MAP;
     {   /* no <string.h> in this header: the kext and the test both get the same explicit zeroing */
@@ -357,7 +375,7 @@ static inline uint32_t rdna4_rt_eval(const rdna4_rt_map *m, rdna4_rt_res *r)
     }
 
     r->reason = RDNA4_RT_OK;
-    r->value  = (r->derived < floor_v) ? floor_v : r->derived;
+    r->value  = r->derived;
     return r->reason;
 }
 

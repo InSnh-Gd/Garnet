@@ -49,12 +49,14 @@ void sysmem_ramtop_init() {
     const uint64_t bytes = ba->MemoryMapSize;
     const uint32_t dsz   = ba->MemoryMapDescriptorSize;
     gRamTopPhysMem       = ba->PhysicalMemorySize;
+    const uint64_t fallback = (gRamTopPhysMem && gRamTopPhysMem <= RDNA4_RT_ADDR_MAX)
+                                  ? gRamTopPhysMem
+                                  : RDNA4_RT_LEGACY_TOP;
 
-    if (!phys || (phys & 0xfffull) || !bytes ||
-        bytes > (uint64_t)RDNA4_RT_DESC_MAX * RDNA4_RT_DESC_COUNT_MAX ||
-        phys + bytes > RDNA4_RT_HOLE_LO) {
+    if (!rdna4_rt_map_addr_ok(phys, bytes)) {
         gRamTopRes.reason = RDNA4_RT_BAD_HEADER;
-        gRamTopRes.value = RDNA4_RT_LEGACY_TOP;
+        gRamTopRes.value = fallback;
+        gRamTopDerived = fallback;
         log_ramtop_result("boot_args names a map we refuse to map");
         return;
     }
@@ -69,25 +71,27 @@ void sysmem_ramtop_init() {
                 in.bytes     = bytes;
                 in.desc_size = dsz;
                 in.phys_mem  = gRamTopPhysMem;
-                in.floor     = RDNA4_RT_LEGACY_TOP;
+                in.floor     = 0ull;
                 (void)rdna4_rt_eval(&in, &gRamTopRes);
                 map->release();
             } else {
                 how = "IOMemoryMap::map failed";
                 gRamTopRes.reason = RDNA4_RT_NO_MAP;
+                gRamTopRes.value = fallback;
             }
             md->complete(kIODirectionIn);
         } else {
             how = "IOMemoryDescriptor::prepare failed";
             gRamTopRes.reason = RDNA4_RT_NO_MAP;
+            gRamTopRes.value = fallback;
         }
         md->release();
     } else {
         how = "IOMemoryDescriptor::withPhysicalAddress failed";
         gRamTopRes.reason = RDNA4_RT_NO_MAP;
+        gRamTopRes.value = fallback;
     }
 
-    if (gRamTopRes.value < RDNA4_RT_LEGACY_TOP) gRamTopRes.value = RDNA4_RT_LEGACY_TOP;
     gRamTopDerived = gRamTopRes.value;
     log_ramtop_result(how);
 }

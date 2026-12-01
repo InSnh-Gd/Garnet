@@ -125,7 +125,7 @@ static const uint64_t kArm12B = 0x809c47000ull;
 
 static void map_in(rdna4_rt_map &m, uint64_t bytes, uint32_t dsz, uint64_t phys)
 {
-    m.desc = gBuf; m.bytes = bytes; m.desc_size = dsz; m.phys_mem = phys; m.floor = RDNA4_RT_LEGACY_TOP;
+    m.desc = gBuf; m.bytes = bytes; m.desc_size = dsz; m.phys_mem = phys; m.floor = 0ull;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -133,7 +133,7 @@ static void map_in(rdna4_rt_map &m, uint64_t bytes, uint32_t dsz, uint64_t phys)
 // asserts it agrees with the real header on every fixture, so a drift between the two is itself caught.
 // ---------------------------------------------------------------------------------------------------------------------
 enum {
-    MD_NONE = 0, MD_MMIO_IS_RAM, MD_NO_DEVICE, MD_NO_FLOOR, MD_VALUE_ON_FAIL, MD_NO_TOTAL,
+    MD_NONE = 0, MD_MMIO_IS_RAM, MD_NO_DEVICE, MD_CLAMP_LEGACY_FLOOR, MD_VALUE_ON_FAIL, MD_NO_TOTAL,
     MD_STRIDE_40, MD_NO_ALIGN, MD_NO_TYPE_BAND, MD_APERTURE_FIRST_ONLY, MD_TOP_OVER_ALL
 };
 
@@ -143,7 +143,7 @@ static int md_is_dev(uint32_t t, int d) { if (d == MD_NO_DEVICE) return 0; retur
 static uint32_t mut_eval(const rdna4_rt_map *m, rdna4_rt_res *r, int d)
 {
     uint64_t prev_end = 0u, count = 0u, i;
-    const uint64_t floor_v = (m && m->floor) ? m->floor : RDNA4_RT_LEGACY_TOP;
+    const uint64_t floor_v = rdna4_rt_fallback(m);
     const uint64_t stride  = (d == MD_STRIDE_40) ? 40ull : (m ? (uint64_t)m->desc_size : 0ull);
 
     if (!r) return RDNA4_RT_NO_MAP;
@@ -223,7 +223,7 @@ bad:
         }
     }
     r->reason = RDNA4_RT_OK;
-    r->value  = (d == MD_NO_FLOOR) ? r->derived : ((r->derived < floor_v) ? floor_v : r->derived);
+    r->value  = (d == MD_CLAMP_LEGACY_FLOOR && r->derived < RDNA4_RT_LEGACY_TOP) ? RDNA4_RT_LEGACY_TOP : r->derived;
     return r->reason;
 }
 
@@ -232,7 +232,7 @@ bad:
 MUT_EVAL(e_faithful,      MD_NONE)
 MUT_EVAL(e_mmio_is_ram,   MD_MMIO_IS_RAM)
 MUT_EVAL(e_no_device,     MD_NO_DEVICE)
-MUT_EVAL(e_no_floor,      MD_NO_FLOOR)
+MUT_EVAL(e_clamp_floor,   MD_CLAMP_LEGACY_FLOOR)
 MUT_EVAL(e_value_on_fail, MD_VALUE_ON_FAIL)
 MUT_EVAL(e_no_total,      MD_NO_TOTAL)
 MUT_EVAL(e_stride_40,     MD_STRIDE_40)
@@ -376,7 +376,7 @@ static void all_checks()
         ck("recycled bytes: never derived a bound", (uint64_t)okSeen, 0u);
     }
 
-    // ---- 4. MONOTONE: a smaller machine's derived top is floored at the legacy constant ----
+    // ---- 4. EXACT DERIVED TOP ON 4/16/64/128 GiB HOSTS (NO 32 GiB FLOOR LEAK) & HIGH MemoryMap ----
     {
         const Desc small[] = {
             { RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, PAGES(640 * KB) },
@@ -389,8 +389,61 @@ static void all_checks()
         map_in(m, bytes, 48u, 4ull * GB);
         ck("4 GiB machine: reason OK", gEval(&m, &r), RDNA4_RT_OK);
         ck("4 GiB machine: derived",   r.derived, 0x138000000ull);
-        ck("4 GiB machine: value is FLOORED at the legacy constant", r.value, RDNA4_RT_LEGACY_TOP);
-        ck("4 GiB machine: a page 0.0.385 accepted is still accepted", gRefuse(0x400000000ull, r.value), RDNA4_RT_ACCEPT);
+        ck("4 GiB machine: value is exact derived top (not clamped to 32 GiB)", r.value, 0x138000000ull);
+        ck("4 GiB machine: page above 4 GiB top is refused", gRefuse(0x400000000ull, r.value), RDNA4_RT_REFUSE_TOP);
+
+        // 16 GiB host: exact derived top (~16.75 GiB), never clamped up to 32 GiB; failed map falls back to 16 GiB.
+        const Desc map16[] = {
+            { RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, PAGES(640 * KB) },
+            { RDNA4_RT_EFI_CONVENTIONAL, 0x00100000ull, PAGES(0xBFF00000ull) },
+            { RDNA4_RT_EFI_BS_DATA,      0xC0000000ull, PAGES(128 * MB) },
+            { RDNA4_RT_EFI_MMIO,         0xD0000000ull, PAGES(768 * MB) },
+            { RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, PAGES(0x330000000ull) },  /* .. 0x430000000 */
+        };
+        const uint64_t b16 = build(map16, 5u, 48u);
+        map_in(m, b16, 48u, 16ull * GB);
+        ck("16 GiB host: reason OK", gEval(&m, &r), RDNA4_RT_OK);
+        ck("16 GiB host: exact derived value", r.value, 0x430000000ull);
+        ck("16 GiB host: remapped RAM accepted", gRefuse(0x42FFFF000ull, r.value), RDNA4_RT_ACCEPT);
+        ck("16 GiB host: above derived top refused (no 32 GiB leak)", gRefuse(0x430000000ull, r.value), RDNA4_RT_REFUSE_TOP);
+        ck("16 GiB host: 24 GiB PCI aperture refused", gRefuse(0x600000000ull, r.value), RDNA4_RT_REFUSE_TOP);
+        m.desc = nullptr;
+        ck("16 GiB host: failed map falls back to 16 GiB (not 32 GiB)", gEval(&m, &r), RDNA4_RT_NO_MAP);
+        ck("16 GiB host: fallback value is phys_mem", r.value, 16ull * GB);
+
+        // 64 GiB and 128 GiB hosts derive full RAM top cleanly.
+        const uint64_t hiHosts[] = { 64ull, 128ull };
+        for (uint64_t hostGb : hiHosts) {
+            const uint64_t hiBytes = (hostGb - 4ull) * GB + 0x30000000ull;
+            const uint64_t wantTop = 0x100000000ull + hiBytes;
+            const Desc mapHi[] = {
+                { RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, PAGES(640 * KB) },
+                { RDNA4_RT_EFI_CONVENTIONAL, 0x00100000ull, PAGES(0xBFF00000ull) },
+                { RDNA4_RT_EFI_BS_DATA,      0xC0000000ull, PAGES(128 * MB) },
+                { RDNA4_RT_EFI_MMIO,         0xD0000000ull, PAGES(768 * MB) },
+                { RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, PAGES(hiBytes) },
+            };
+            const uint64_t bHi = build(mapHi, 5u, 48u);
+            map_in(m, bHi, 48u, hostGb * GB);
+            ck("64/128 GiB host: reason OK", gEval(&m, &r), RDNA4_RT_OK);
+            ck("64/128 GiB host: exact derived top", r.value, wantTop);
+            ck("64/128 GiB host: high RAM page accepted", gRefuse(wantTop - 4096ull, r.value), RDNA4_RT_ACCEPT);
+            ck("64/128 GiB host: above top refused", gRefuse(wantTop, r.value), RDNA4_RT_REFUSE_TOP);
+        }
+
+        // boot_args.MemoryMap physical address validation: accepts >= 4 GiB (64/128 GiB hosts), refuses PCI hole.
+        ck("MemoryMap low RAM ok",            (uint64_t)rdna4_rt_map_addr_ok(0x10000000ull, 48u * 64u), 1u);
+        ck("MemoryMap ending at hole lo ok",  (uint64_t)rdna4_rt_map_addr_ok(0x9FFC0000ull, 0x40000ull), 1u);
+        ck("MemoryMap at 4 GiB ok",           (uint64_t)rdna4_rt_map_addr_ok(0x100000000ull, 48u * 128u), 1u);
+        ck("MemoryMap at 64 GiB ok",          (uint64_t)rdna4_rt_map_addr_ok(0x1000000000ull, 48u * 128u), 1u);
+        ck("MemoryMap at 128 GiB ok",         (uint64_t)rdna4_rt_map_addr_ok(0x1FF0000000ull, 48u * 128u), 1u);
+        ck("MemoryMap zero refused",          (uint64_t)rdna4_rt_map_addr_ok(0ull, 4096u), 0u);
+        ck("MemoryMap unaligned refused",     (uint64_t)rdna4_rt_map_addr_ok(0x10000100ull, 4096u), 0u);
+        ck("MemoryMap inside PCI hole refused", (uint64_t)rdna4_rt_map_addr_ok(0xA0000000ull, 4096u), 0u);
+        ck("MemoryMap straddling hole lo refused", (uint64_t)rdna4_rt_map_addr_ok(0x9FFFF000ull, 8192u), 0u);
+        ck("MemoryMap straddling hole hi refused", (uint64_t)rdna4_rt_map_addr_ok(0xFFFFF000ull, 8192u), 0u);
+        ck("MemoryMap wrap refused",          (uint64_t)rdna4_rt_map_addr_ok(0xFFFFFFFFFFFFF000ull, 8192u), 0u);
+        ck("MemoryMap oversize refused",      (uint64_t)rdna4_rt_map_addr_ok(0x100000000ull, (uint64_t)RDNA4_RT_DESC_MAX * RDNA4_RT_DESC_COUNT_MAX + 1u), 0u);
     }
 
     // ---- 6. THE REMAP CEILING: the sum cross-check alone cannot bound `derived` ----
@@ -565,7 +618,7 @@ int main()
     const Mut mut[] = {
         { "D1  a device window is counted as RAM (the brief's defect)", &e_mmio_is_ram,   nullptr },
         { "D2  device windows are never recognised at all",             &e_no_device,     nullptr },
-        { "D3  the result is not floored at the legacy constant",       &e_no_floor,      nullptr },
+        { "D3  derived top is wrongly clamped up to 32 GiB legacy floor", &e_clamp_floor,   nullptr },
         { "D4  a failure path still returns the derived bound",         &e_value_on_fail, nullptr },
         { "D5  the RAM total is not cross-checked",                     &e_no_total,      nullptr },
         { "D6  the walk strides by sizeof(EfiMemoryRange), not the map's", &e_stride_40,  nullptr },

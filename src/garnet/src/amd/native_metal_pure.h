@@ -136,4 +136,15 @@ constexpr uint32_t native_open_verdict(bool typeIsRDNA4N, bool deviceLive, bool 
     return !typeIsRDNA4N ? kUnsupported : !deviceLive ? kNotReady : !accelIsRegistered ? kBadArg : !linkLive ? kNotReady : kOk;
 }
 
+// Single-descriptor (~4 GiB) and composite buffer ceilings derived from the live VRAM pool and app budget.
+constexpr uint64_t kMaxSingleBuffer = 0xFFFFFFFCull;
+constexpr uint64_t max_buffer_bytes(uint64_t largestPool) {
+    return largestPool < kMaxSingleBuffer ? largestPool : kMaxSingleBuffer;
+}
+constexpr uint64_t composite_max_buffer_bytes(uint64_t largestPool, uint64_t appBudget) {
+    const uint64_t single = max_buffer_bytes(largestPool);
+    const uint64_t capped = largestPool < appBudget ? largestPool : appBudget;
+    return capped > single ? capped : single;
+}
+
 } // namespace garnetmetal

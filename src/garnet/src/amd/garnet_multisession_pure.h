@@ -238,10 +238,14 @@ constexpr uint64_t kSysGlobalCap = 6ull << 30;
 constexpr bool sys_budget_ok(bool multi, bool isWs, uint64_t allHeld, uint64_t add) { return !multi || isWs || !s1c::would_exceed(allHeld, add, kSysGlobalCap); }
 
 // ---- 3.5: dynamic host-system cap --------------------------------------------------------------------------------------------------------------------------
-// Independent of VRAM: host_sys_cap is saturating physMemBytes - 2 GiB; unknown phys falls back to the legacy kSysGlobalCap.
+// Independent of VRAM: host_sys_cap is min(sat_sub(physMemBytes, 2 GiB), physMemBytes * 3 / 4); unknown phys falls back to kSysGlobalCap.
 // Non-WS multi-session work admits against held+pending; WindowServer/OFF keep legacy rules. Normal frees decrement; HUNG stays counted.
 constexpr uint64_t kHostSysReserve = 2ull << 30;   // 2 GiB stays free for the OS / WindowServer growth; never allocated to GTT+imports
-constexpr uint64_t host_sys_cap(uint64_t physMemBytes) { return sat_sub(physMemBytes, kHostSysReserve); }
+constexpr uint64_t host_sys_cap(uint64_t physMemBytes) {
+    const uint64_t minusReserve = sat_sub(physMemBytes, kHostSysReserve);
+    const uint64_t threeQuarters = (physMemBytes / 4ull) * 3ull + ((physMemBytes % 4ull) * 3ull) / 4ull;
+    return minusReserve < threeQuarters ? minusReserve : threeQuarters;
+}
 // heldPlusPending = gSysHeld + gSysPending under gCliLock; add is this request's bytes.
 constexpr bool host_sys_budget_ok(bool multi, bool isWs, uint64_t heldPlusPending, uint64_t add, uint64_t cap) {
     return !multi || isWs || !s1c::would_exceed(heldPlusPending, add, cap);

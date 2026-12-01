@@ -77,11 +77,19 @@ static void p1_plan() {
         expect_u("P1: 1 GiB visible pool is 985 MiB", pl.visSize, 985 * MiB); expect_u("P1: 1 GiB hi pool is 14512 MiB", pl.hiSize, 14512 * MiB);
         expect_u("P1: the hi pool ends exactly where the reserve begins (hiBase + hiSize + reserve == VRAM)", pl.hiBase + pl.hiSize + kReserve, kVram);
     }
-    {   // 16 GiB: capped at 1 GiB
+    {   // ReBAR-ON (> 1 GiB, <= 32 GiB) without garnet-full-bar=1 clamps mapLen to 1 GiB; > 32 GiB refuses kLenTooBig
         const PlanOut o = plan_bar0(mk(16 * GiB, 0x400000000ull));
-        expect(!o.ok && o.reason == kLenTooBig, "P1 (0.0.664 F3): a 16 GiB BAR is REFUSED (above the 1 GiB cap IOPCIFamily mis-sized it), no longer capped");
-        for (uint64_t big : { 2 * GiB, 4 * GiB, 32 * GiB }) expect_u("P1 (F3): every length above 1 GiB refuses", plan_bar0(mk(big, big)).reason, kLenTooBig);
-        expect(plan_bar0(mk(GiB, GiB)).ok && plan_bar0(mk(GiB, 0x80000000ull)).ok, "P1 (F3): exactly 1 GiB still plans");
+        expect(o.ok && o.mapLen == GiB && o.vramLimit == GiB,
+               "P1: 16 GiB BAR0 without full-BAR opt-in clamps cleanly to 1 GiB");
+        for (uint64_t big : { 2 * GiB, 4 * GiB, 8 * GiB, 16 * GiB, 32 * GiB }) {
+            PlanIn bp = mk(big, big);
+            if (big > bp.vramBytes) bp.vramBytes = big;
+            const PlanOut bo = plan_bar0(bp);
+            expect(bo.ok && bo.mapLen == GiB && bo.vramLimit == GiB,
+                   "P1: ReBAR 2..32 GiB without full-BAR opt-in clamps to 1 GiB");
+        }
+        expect_u("P1: > 32 GiB BAR0 refuses kLenTooBig", plan_bar0(mk(64 * GiB, 64 * GiB)).reason, kLenTooBig);
+        expect(plan_bar0(mk(GiB, GiB)).ok && plan_bar0(mk(GiB, 0x80000000ull)).ok, "P1: exactly 1 GiB still plans");
     }
     {   // refusals
         PlanIn p = mk(256 * MiB, 0xD0000000ull); p.ioLen = 0; p.rebarBytes = 0;
@@ -98,8 +106,8 @@ static void p1_plan() {
         expect_u("P1: a non power of two refuses", plan_bar0(p).reason, kLenNotPow2);
         p = mk(256 * MiB, 0); p.cfgAddr = 0;
         expect_u("P1: address 0 refuses", plan_bar0(p).reason, kAddrZero);
-        p = mk(1ull << 63, 1ull << 63); p.mapCap = 1ull << 63;
-        expect_u("P1: a 2^63 BAR at 2^63 wraps and refuses", plan_bar0(p).reason, kAddrWrap);
+        p = mk(32 * GiB, 0xFFFFFFF800000000ull); p.mapCap = kMaxBar0Full;
+        expect_u("P1: a 32 GiB BAR at top of 64-bit space wraps and refuses", plan_bar0(p).reason, kAddrWrap);
         p = mk(GiB, 0xFFFFFFFFC0000000ull);
         expect_u("P1: address + length wrapping refuses", plan_bar0(p).reason, kAddrWrap);
         p = mk(GiB, 0x80000000ull); p.rebarPresent = false;
@@ -135,7 +143,7 @@ static void p1_plan() {
         expect(gre.ok && gre.mapLen == 16 * GiB && gre.vramLimit == 12 * GiB - kReserve - kLimitSlack,
                "P1: a 16 GiB RX 9070 GRE aperture never exposes the tail beyond its 12 GiB VRAM");
     }
-    expect_u("F3: the reason is named", plan_bar0(mk(16 * GiB, 0x400000000ull)).reason, kLenTooBig);
+    expect_u("F3: >32 GiB reason is kLenTooBig", plan_bar0(mk(64 * GiB, 64 * GiB)).reason, kLenTooBig);
     expect_u("visible_size keeps the old rule with no vramLimit (bar0Size)", visible_size(0, 256 * MiB, kVram, 123), 256 * MiB);
     expect_u("visible_size falls back with neither", visible_size(0, 0, kVram, 123), 123);
     expect_u("visible_size: a BAR bigger than VRAM with no vramLimit gives the fallback (the 0.0.662 behaviour the plan replaces)", visible_size(0, 32 * GiB, kVram, 123), 123);
@@ -422,12 +430,12 @@ static void p10_pins664(const std::string &root) {
 
 // P11 (Task 3.1): explicit opt-in 16 GiB full-BAR policy, 64-bit aperture/VRAM/pool separation, BAR overlap, boundary checks.
 static void p11_fullbar_policy() {
-    expect_u("P11: kMaxBar0Full is 16 GiB (ReBAR code 14)", kMaxBar0Full, 16 * GiB);
-    expect_u("P11: ReBAR code 14 == kMaxBar0Full", entry_bytes(kFullBarRebarCode << 8), kMaxBar0Full);
+    expect_u("P11: kMaxBar0Full is 32 GiB (ReBAR code 15)", kMaxBar0Full, 32 * GiB);
+    expect_u("P11: ReBAR code 15 == kMaxBar0Full", entry_bytes(kFullBarRebarCode << 8), kMaxBar0Full);
     expect(full_bar_enabled(false, 0u) && full_bar_enabled(false, 1u) && !full_bar_enabled(true, 0u) && full_bar_enabled(true, 2u) && full_bar_enabled(true, 1u),
            "P11: garnet-full-bar defaults ON unless explicit =0");
     expect_u("P11: default cap is 1 GiB", map_cap_for(false), kMaxBar0Map);
-    expect_u("P11: full-BAR opt-in cap is 16 GiB", map_cap_for(true), kMaxBar0Full);
+    expect_u("P11: full-BAR opt-in cap is 32 GiB", map_cap_for(true), kMaxBar0Full);
     expect(!is_full_bar_aperture(256 * MiB, 256 * MiB), "P11: 256 MiB BAR0 is not full-BAR aperture");
     expect(!is_full_bar_aperture(GiB, GiB), "P11: 1 GiB BAR0 is not full-BAR aperture");
     expect(is_full_bar_aperture(16 * GiB, 15472 * MiB), "P11: 16 GiB BAR0 with 15472 MiB limit is full-BAR aperture");
@@ -866,10 +874,23 @@ static void p14_smallbar_fallback(const std::string &root) {
         expect(!o.ok && !fb && o.reason == kNoRebarCap && p.requireFullBar, "P14: kNoRebarCap on 16 GiB fails closed");
     }
     {
-        PlanIn p = mk(4 * GiB, 4 * GiB); p.mapCap = kMaxBar0Full; p.requireFullBar = true;
-        bool fb = true;
-        const PlanOut o = plan_bar0_with_fallback(p, &fb);
-        expect(!o.ok && !fb && o.reason == kLenTooBig && p.requireFullBar, "P14: partial 4 GiB BAR0 on 16 GiB VRAM refuses cleanly");
+        for (uint64_t partialBar : { 2 * GiB, 4 * GiB, 8 * GiB }) {
+            PlanIn p = mk(partialBar, partialBar); p.mapCap = kMaxBar0Full; p.requireFullBar = true;
+            bool fb = false; uint32_t fullReason = 0u;
+            const PlanOut o = plan_bar0_with_fallback(p, &fb, &fullReason);
+            expect(o.ok && fb && fullReason == kFullBarNotAssigned && o.mapLen == GiB && o.vramLimit == GiB && !p.requireFullBar,
+                   "P14: partial 2/4/8 GiB ReBAR on 16 GiB VRAM falls back cleanly to 1 GiB map cap");
+        }
+        PlanIn p16 = mk(16 * GiB, 16 * GiB); p16.vramBytes = 32688 * MiB; p16.mapCap = kMaxBar0Full; p16.requireFullBar = true;
+        bool fb16 = false; uint32_t fr16 = 0u;
+        const PlanOut o16 = plan_bar0_with_fallback(p16, &fb16, &fr16);
+        expect(o16.ok && fb16 && fr16 == kFullBarNotAssigned && o16.mapLen == GiB && o16.vramLimit == GiB,
+               "P14: partial 16 GiB ReBAR on 32 GiB VRAM falls back cleanly to 1 GiB map cap");
+        PlanIn p64 = mk(64 * GiB, 64 * GiB); p64.vramBytes = 32688 * MiB; p64.mapCap = kMaxBar0Full; p64.requireFullBar = true;
+        bool fb64 = true;
+        const PlanOut o64 = plan_bar0_with_fallback(p64, &fb64);
+        expect(!o64.ok && !fb64 && o64.reason == kLenTooBig && p64.requireFullBar,
+               "P14: >32 GiB BAR0 fails closed without fallback");
     }
 
     // 5) Source pin: GarnetDriver::mapVramAperture calls plan_bar0_with_fallback and publishes BAR0,FullFallback.
@@ -994,6 +1015,44 @@ static void p15_multi_sku_vram() {
                xp.visBase == visFloor && xp.visBase + xp.visSize == xo.vramLimit &&
                xp.hi && xp.hiBase + xp.hiSize == kVram - kReserve,
                "P15: RX 9070 XT 16 GB Full-BAR maps 16 GiB with pools bounded below 16304 MiB - reserve");
+    }
+
+    // 4) Radeon AI PRO R9700 32 GB (32688 MiB & 32768 MiB VRAM inside 32 GiB BAR0).
+    for (uint64_t vram32 : { 32688 * MiB, 32768 * MiB }) {
+        PlanIn r97 = mk(32 * GiB, 0x8000000000ull);
+        r97.vramBytes = vram32;
+        r97.mapCap = kMaxBar0Full;
+        r97.requireFullBar = true;
+        bool fellBack = true;
+        const PlanOut ro = plan_bar0_with_fallback(r97, &fellBack);
+        expect(ro.ok && !fellBack && ro.mapLen == 32 * GiB && ro.vramLimit == vram32 - kReserve - kLimitSlack &&
+               is_full_bar_aperture(ro.mapLen, ro.vramLimit),
+               "P15: R9700 32 GB Full-BAR maps 32 GiB with vramLimit below VRAM - reserve - slack");
+
+        const Pools rp = pool_sizes(kBase, kVisAllocOffset, ro.vramLimit, vram32, kReserve);
+        expect(rp.visBase == visFloor && rp.visBase + rp.visSize == ro.vramLimit &&
+               rp.hi && rp.hiBase == ro.vramLimit && rp.hiBase + rp.hiSize == vram32 - kReserve,
+               "P15: R9700 32 GB Full-BAR pools cover all usable VRAM without double-counting");
+
+        uint64_t ex[kMaxExtraAperturePoints] = {};
+        const uint32_t n = aperture_boundary_points(kBase, ro.vramLimit, 32 * GiB, vram32, ex);
+        expect_u("P15: R9700 32 GB emits 14 boundary points (4..28 GiB straddles)", n, 14u);
+        expect(ex[0] == 4 * GiB - 64 * 1024 && ex[1] == 4 * GiB &&
+               ex[12] == 28 * GiB - 64 * 1024 && ex[13] == 28 * GiB,
+               "P15: R9700 boundary points span 4 GiB through 28 GiB");
+        expect(cpu_map_vram_ok(vramStart + 28 * GiB, 65536ull, vramStart, kBase, kVisAllocOffset, ro.vramLimit, 32 * GiB, bar0Phys, vram32, &phys) &&
+               phys == bar0Phys + 28 * GiB, "P15: R9700 CPU map accepts 28 GiB offset");
+        expect(!cpu_map_vram_ok(vramStart + ro.vramLimit, 65536ull, vramStart, kBase, kVisAllocOffset, ro.vramLimit, 32 * GiB, bar0Phys, vram32, &phys),
+               "P15: R9700 CPU map refuses offset at vramLimit");
+
+        uint64_t bt[kMaxBarTestTargets] = {};
+        uint32_t btCount = 0u;
+        expect_u("P15: R9700 bartest plans targets cleanly",
+                 bartest_plan_targets(true, 0ull, visFloor, ro.vramLimit, 32 * GiB, vram32, 0ull, 14745600ull, bt, &btCount),
+                 kBtOk);
+        expect_u("P15: R9700 bartest plans 8 targets (4..28 GiB straddles + top)", btCount, 8u);
+        for (uint32_t i = 0; i < btCount; i++)
+            expect(bt[i] + kBarTestBlockBytes <= ro.vramLimit, "P15: R9700 bartest target stays below vramLimit");
     }
 }
 

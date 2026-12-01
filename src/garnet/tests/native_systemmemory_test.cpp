@@ -65,14 +65,16 @@ constexpr uint64_t GPU_VA = 0x0000000000200000ull;
 
 // ---- S1: physical host caps ---------------------------------------------------------------------------------------------------------
 static void s1_host_caps() {
-    expect_u("16 GiB host: cap is physical minus the 2 GiB reserve", g2::host_effective_cap(16 * GiB), 14 * GiB);
-    expect_u("32 GiB host: cap is physical minus the 2 GiB reserve", g2::host_effective_cap(32 * GiB), 30 * GiB);
+    expect_u("8 GiB host: cap is min(6 GiB, 6 GiB) = 6 GiB", g2::host_effective_cap(8 * GiB), 6 * GiB);
+    expect_u("16 GiB host: cap is min(phys - 2 GiB, 3/4 phys) = 12 GiB", g2::host_effective_cap(16 * GiB), 12 * GiB);
+    expect_u("32 GiB host: cap is min(phys - 2 GiB, 3/4 phys) = 24 GiB", g2::host_effective_cap(32 * GiB), 24 * GiB);
+    expect_u("64 GiB host: cap is min(phys - 2 GiB, 3/4 phys) = 48 GiB", g2::host_effective_cap(64 * GiB), 48 * GiB);
     expect_u("a 16 GiB cap admits more than 4 GiB", (g2::host_effective_cap(16 * GiB) > (4 * GiB)) ? 1u : 0u, 1u);
     expect_u("low memory: 1.5 GiB cannot cover the reserve", g2::host_effective_cap(1536 * MiB), 0u);
     expect_u("low memory: exactly the reserve leaves no import cap", g2::host_effective_cap(2 * GiB), 0u);
     expect_u("unknown physical memory falls back to the bounded legacy cap", g2::host_effective_cap(0), g2::kSysGlobalCap);
-    expect_u("the reserve cannot underflow a huge physical value", g2::host_sys_cap(~0ull), ~0ull - (2 * GiB));
-    expect_u("a 4 GiB host has a 2 GiB cap, not a VRAM-derived 4 GiB cap", g2::host_effective_cap(4 * GiB), 2 * GiB);
+    expect_u("the cap cannot overflow or underflow a huge physical value", g2::host_sys_cap(~0ull), 0xBFFFFFFFFFFFFFFFull);
+    expect_u("a 4 GiB host has a 2 GiB cap (reserve dominates 3/4), not VRAM-derived", g2::host_effective_cap(4 * GiB), 2 * GiB);
 }
 
 // ---- S2: one validation path, two total caps -------------------------------------------------------------------------------------
@@ -195,8 +197,8 @@ static void s3_reservations() {
     expect_u("commit drains only the committed pending", c.pending, 6 * GiB);
     expect_u("a normal rollback returns the charge", g2::host_pending_release(6 * GiB, 1 * GiB), 5 * GiB);
 
-    race_one(16 * GiB, 14u);
-    race_one(32 * GiB, 30u);
+    race_one(16 * GiB, 12u);
+    race_one(32 * GiB, 24u);
 
     ExactOnceModel m(g2::host_effective_cap(16 * GiB));
     ArmedReservation r = m.reserve(8 * GiB);

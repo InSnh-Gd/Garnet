@@ -26,7 +26,7 @@ constexpr uint32_t kBarTestPayloadDwords = kBarTestPayloadBytes / 4u;
 constexpr uint32_t kBarTestGuardDwords   = kBarTestGuardBytes / 4u;
 constexpr uint32_t kBarTestCanaryBytes   = 64ull << 10;               // 64 KiB low canary / GPU scratch BO
 constexpr uint32_t kBarTestCanaryDwords  = 64u;
-constexpr uint32_t kMaxBarTestTargets    = 4u;
+constexpr uint32_t kMaxBarTestTargets    = 8u;
 
 constexpr bool bartest_is_action(uint32_t action) { return action == kActBarTest; }
 constexpr bool bartest_arg_ok(uint64_t arg) { return arg <= 1ull; }   // 0 = full-BAR 4/8/12 GiB + top; 1 = top valid point of current BAR
@@ -113,18 +113,15 @@ constexpr uint32_t bartest_plan_targets(bool fullBarMode, uint64_t arg, uint64_t
     if (arg == 0ull) {
         if (bar0Size <= kMaxBar0Map || (vramBytes != 0ull && bar0Size < vramBytes))
             return kBtBeyondLimit;
-        const uint64_t boundaries[3] = {
-            4ull * kGiB - kBarTestHalfBlock,
-            8ull * kGiB - kBarTestHalfBlock,
-            12ull * kGiB - kBarTestHalfBlock,
-        };
-        for (uint32_t i = 0; i < 3u; i++) {
-            if (vramBytes != 0ull && boundaries[i] + kBarTestBlockBytes > vramBytes)
+        const uint64_t ceiling = (vramBytes != 0ull) ? vramBytes : bar0Size;
+        for (uint64_t g = 4ull; g <= 28ull; g += 4ull) {
+            const uint64_t boundary = g * kGiB - kBarTestHalfBlock;
+            if (boundary + kBarTestBlockBytes > ceiling)
                 continue;
-            const uint32_t st = bartest_range_ok(boundaries[i], kBarTestBlockBytes, visBase,
+            const uint32_t st = bartest_range_ok(boundary, kBarTestBlockBytes, visBase,
                                                  vramLimit, bar0Size, vramBytes, consoleOff, consoleLen);
             if (st != kBtOk) return st;   // fail closed: full-BAR mode must cover every 4 GiB boundary within VRAM
-            out[n++] = boundaries[i];
+            if (n < kMaxBarTestTargets) out[n++] = boundary;
         }
         if (n == 0u) return kBtBeyondLimit;
     }

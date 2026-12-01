@@ -263,6 +263,17 @@ static void m6_config_atomic_and_vhook() {
           expect_u("a NULL args is refused", (uint64_t)vhook_handle(all, GARNET_VC_VIDMEMORY, 61, nullptr, 0, &ret, P), 0);
           expect_u("the default mask 0 handles nothing in any class", (uint64_t)vhook_handle(0, GARNET_VC_RESOURCE, 60, a, 3, &ret, P) + (uint64_t)vhook_handle(0, GARNET_VC_VIDMEMORY, 61, a, 0, &ret, P), 0); }
     }
+    // (4) VRAM-derived buffer caps across 8/12/16/32 GiB SKUs (no hardcoded 8 GiB / 12 GiB clamp)
+    {
+        constexpr uint64_t GiB = 1ull << 30;
+        expect_u("2 GiB pool maxBuffer", max_buffer_bytes(2 * GiB), 2 * GiB);
+        expect_u("2 GiB pool compositeMaxBuffer", composite_max_buffer_bytes(2 * GiB, 1 * GiB), 2 * GiB);
+        expect_u("8 GiB SKU maxBuffer", max_buffer_bytes(7 * GiB), kMaxSingleBuffer);
+        expect_u("8 GiB SKU compositeMaxBuffer scales to budget", composite_max_buffer_bytes(7 * GiB, 6 * GiB), 6 * GiB);
+        expect_u("12 GiB SKU compositeMaxBuffer > 8 GiB", composite_max_buffer_bytes(11 * GiB, 10 * GiB), 10 * GiB);
+        expect_u("16 GiB SKU compositeMaxBuffer scales to 14 GiB", composite_max_buffer_bytes(15 * GiB, 14 * GiB), 14 * GiB);
+        expect_u("32 GiB R9700 compositeMaxBuffer scales to 30 GiB", composite_max_buffer_bytes(31 * GiB, 30 * GiB), 30 * GiB);
+    }
 }
 
 static void m5_pins(const std::string &root, const std::string &auxroot) {

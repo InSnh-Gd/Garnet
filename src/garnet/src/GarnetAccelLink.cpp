@@ -98,10 +98,11 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
 	const uint64_t high = ctx && ctx->gmc.vram_alloc_hi.is_inited() ? ctx->gmc.vram_alloc_hi.size() : 0ull;
 	const uint64_t pool = visible + high;
 	const uint64_t largest = visible > high ? visible : high;
+	const uint64_t appBudget = rdna4native::g2::app_budget_ceiling(pool, 0ull);
 	const char *memoryKeys[] = {"version", "physical", "pool", "visible", "applicationBudget", "maxBuffer", "compositeMaxBuffer"};
 	const uint64_t memoryValues[] = {1ull, ctx ? ctx->gmc.real_vram_size : 0ull, pool, visible,
-	    rdna4native::g2::app_budget_ceiling(pool, 0ull), largest < 0xFFFFFFFCull ? largest : 0xFFFFFFFCull,
-	    largest < (8ull << 30) ? largest : (8ull << 30)};
+	    appBudget, garnetmetal::max_buffer_bytes(largest),
+	    garnetmetal::composite_max_buffer_bytes(largest, appBudget)};
 	OSDictionary *memory = OSDictionary::withCapacity(7);
 	bool memoryOk = memory != nullptr;
 	for (uint32_t i = 0; memoryOk && i < 7; i++) {

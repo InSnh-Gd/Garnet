@@ -54,6 +54,7 @@
 
 static IOService *gBringupSelf { nullptr };     // our GarnetDriver service
 static IOLock    *gBringupLifecycleLock { nullptr };
+static uint32_t   gDriverClaimed { 0u };        // atomic single-instance guard across multi-GPU PCI matches
 
 OSDefineMetaClassAndStructors(GarnetDriver, IOService)
 
@@ -408,7 +409,7 @@ bool GarnetDriver::mapVramAperture() {
 	setProperty("BAR0,MapCapMB", static_cast<uint64_t>(pin.mapCap >> 20), 64);
 	if (!pl.ok) { RDNA4LOG("vram: BAR0 refused (%s): nothing is mapped, the native ladder will not run", rdna4rebar::reason_name(pl.reason)); return false; }
 	bar0Plan = pin;
-	// Map the planned length: up to 1 GiB by default, or up to 16 GiB with explicit garnet-full-bar=1 opt-in.
+	// Map the planned length: up to 1 GiB by default, or up to 32 GiB with explicit garnet-full-bar=1 opt-in.
 	const uint64_t winLen  = pl.mapLen;
 	IODeviceMemory *win = IODeviceMemory::withSubRange(bar, 0, winLen);
 	if (!win) { RDNA4LOG("vram: BAR0 sub-range failed"); return false; }
@@ -1256,6 +1257,20 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 
 bool GarnetDriver::start(IOService *provider) {
 	if (provider->getProperty("Garnet,TeardownQuarantined")) return false;
+	if (__atomic_exchange_n(&gDriverClaimed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		RDNA4LOG("start: another RDNA 4 GPU is already claimed — refusing secondary instance");
+		return false;
+	}
+	struct ClaimGuard {
+		IOService **pciSlot;
+		IOService *mine;
+		bool armed;
+		~ClaimGuard() {
+			if (!armed) return;
+			if (mine && *pciSlot == mine) *pciSlot = nullptr;
+			__atomic_store_n(&gDriverClaimed, 0u, __ATOMIC_RELEASE);
+		}
+	} claimGuard { &gBringupPci, nullptr, true };
 	if (!super::start(provider)) return false;
 	if (!gVramMmLock) gVramMmLock = IOLockAlloc();   // never freed: a verb may hold it at stop
 	rdna4_scanout_sdma_init_locks();
@@ -1285,6 +1300,7 @@ bool GarnetDriver::start(IOService *provider) {
 	}
 	dev.mmIndexLock = gMmIndexWindowLock;   // borrowed, never owned by the service
 	pciDevice = OSDynamicCast(IOPCIDevice, provider);
+	claimGuard.mine = pciDevice;
 	gBringupPci = pciDevice;
 	// Derive host RAM top once from the EFI memory map before sysmem import checks run.
 	amdgpu::sysmem_ramtop_init();
@@ -1365,6 +1381,7 @@ bool GarnetDriver::start(IOService *provider) {
 	garnet_boot_hold(this);
 	registerService();
 	garnet_primary_fb_notify_driver_ready(this);
+	claimGuard.armed = false;
 	RDNA4LOG("start: ready");
 	garnet_boot_run(this);
 	return true;
@@ -1823,13 +1840,20 @@ void GarnetDriver::stop(IOService *provider) {
 	}
 	publishDisplayPeer(rdna4peer::kStateStopped);
 	IOService *service = nullptr;
+	bool wasOwner = false;
 	if (gBringupLifecycleLock) {
 		IOLockLock(gBringupLifecycleLock);
 		if (gBringupSelf == this) {
 			service = gBringupSelf;
 			gBringupSelf = nullptr;
+			wasOwner = true;
 		}
 		IOLockUnlock(gBringupLifecycleLock);
+	}
+	if (wasOwner) {
+		if (gBringupPci == pciDevice) gBringupPci = nullptr;
+		if (drained && result == kIOReturnSuccess)
+			__atomic_store_n(&gDriverClaimed, 0u, __ATOMIC_RELEASE);
 	}
 	if (service) service->release();
 	super::stop(provider);

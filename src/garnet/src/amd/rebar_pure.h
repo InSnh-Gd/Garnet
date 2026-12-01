@@ -18,9 +18,9 @@ namespace rdna4rebar {
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMaxBar0Map  = kGiB;            // 0.0.663 (item 1): default boot cap (1 GiB); full 16 GiB BAR requires explicit garnet-full-bar=1 opt-in
-constexpr uint64_t kMaxBar0Full = 16ull * kGiB;    // explicit opt-in full-BAR cap (16 GiB, ReBAR code 14)
-constexpr uint32_t kFullBarRebarCode = 14u;
+constexpr uint64_t kMaxBar0Map  = kGiB;            // default boot cap (1 GiB); full BAR requires explicit garnet-full-bar=1 opt-in
+constexpr uint64_t kMaxBar0Full = 32ull * kGiB;    // explicit opt-in full-BAR cap (32 GiB, ReBAR code 15)
+constexpr uint32_t kFullBarRebarCode = 15u;
 constexpr uint64_t kLimitAlign  = 64ull << 10;     // vramLimit is rounded DOWN to this
 constexpr uint64_t kLimitSlack  = 64ull << 20;     // vramLimit <= VRAM size - hi reserve - this
 constexpr uint64_t kLegacyBar   = 256ull << 20;    // today's BAR0; above it a ReBAR capability read is REQUIRED (no capability read = no cross-check = refuse)
@@ -50,7 +50,7 @@ enum Reason : uint32_t {
     kMapCapZero = 11,
     kRebarSizeBad = 12,      // the capability's size code is not a power of two we can hold (code >= 40)
     kConsoleOverlap = 13,    // 0.0.664 (F5): vramBase, a check point or the visible pool overlaps the console or its 64 KiB cursor
-    kLenTooBig = 14,         // 0.0.664 (F3): the length exceeds the map cap: IOPCIFamily mis-sized the BAR or full BAR was not opted in
+    kLenTooBig = 14,         // BAR0 length exceeds the 32 GiB physical maximum (IOPCIFamily mis-sized the BAR)
     kFullBarNotAssigned = 15,// garnet-full-bar=1 requested, but BAR0 is not a full-VRAM ReBAR aperture
     kBarOverlap = 16         // BAR0 overlaps another PCI BAR or expansion ROM of this device
 };
@@ -67,7 +67,7 @@ inline const char *reason_name(uint32_t r) {
     case kConsoleBeyond: return "the console lies above vramLimit"; case kMapCapZero: return "map cap is 0";
     case kRebarSizeBad: return "the ReBAR size code is out of range";
     case kConsoleOverlap: return "the bring-up region, a check point or the visible pool overlaps the console or its cursor";
-    case kLenTooBig: return "BAR0 length is above the map cap (IOPCIFamily mis-sized the BAR)";
+    case kLenTooBig: return "BAR0 length exceeds 32 GiB maximum (IOPCIFamily mis-sized the BAR)";
     case kFullBarNotAssigned: return "full BAR requested (garnet-full-bar=1) but BAR0 does not cover VRAM";
     case kBarOverlap: return "BAR0 overlaps another PCI BAR of this device";
     default: return "?";
@@ -113,7 +113,7 @@ constexpr PlanOut plan_bar0(const PlanIn &in) {
     if (in.mapCap == 0ull) { r.reason = kMapCapZero; return r; }
     if (in.ioLen == 0ull) { r.reason = kLenZero; return r; }
     if (!is_pow2(in.ioLen)) { r.reason = kLenNotPow2; return r; }
-    if (in.ioLen > in.mapCap) { r.reason = kLenTooBig; return r; }          // 0.0.664 (F3): above the cap (1 GiB) IOPCIFamily's figure cannot be right (IOPCIConfigurator MAX_BAR_SIZE)
+    if (in.ioLen > kMaxBar0Full) { r.reason = kLenTooBig; return r; }      // physical sanity ceiling (> 32 GiB)
     if (in.ioAddr == 0ull) { r.reason = kAddrZero; return r; }
     if ((in.ioAddr & (in.ioLen - 1ull)) != 0ull) { r.reason = kAddrMisaligned; return r; }
     if (in.ioAddr + in.ioLen < in.ioAddr) { r.reason = kAddrWrap; return r; }
@@ -134,8 +134,8 @@ constexpr PlanOut plan_bar0(const PlanIn &in) {
     return r;
 }
 
-// Re-plans with Small-BAR defaults (<= 1 GiB) ONLY when Full-BAR was requested on a valid
-// <= 1 GiB BAR0 (kFullBarNotAssigned). All hardware/firmware hazards still fail closed.
+// Re-plans with Small-BAR defaults (<= 1 GiB map cap) when Full-BAR was requested on a valid
+// small or partial-ReBAR aperture (kFullBarNotAssigned). All hardware/firmware hazards still fail closed.
 constexpr PlanOut plan_bar0_with_fallback(PlanIn &pin,
                                           bool *fellBack = nullptr,
                                           uint32_t *fullRefusalReason = nullptr) {
@@ -275,25 +275,23 @@ constexpr bool aperture_points(uint64_t vramBase, uint64_t vramLimit, uint64_t b
     return true;
 }
 
-// Full-BAR multi-point aperture check boundaries (4/8/12 GiB straddle points strictly inside (vramBase, top)
+// Full-BAR multi-point aperture check boundaries (4..28 GiB straddle points strictly inside (vramBase, top)
 // and below both vramLimit and valid VRAM vramBytes). Returns 0 for small BARs (<= 1 GiB).
-constexpr uint32_t kMaxExtraAperturePoints = 8u;
+constexpr uint32_t kMaxExtraAperturePoints = 16u;
 constexpr uint32_t aperture_boundary_points(uint64_t vramBase, uint64_t vramLimit, uint64_t bar0Size,
                                             uint64_t vramBytes, uint64_t out[kMaxExtraAperturePoints]) {
     if (!out || vramLimit <= kMaxBar0Map || vramLimit > bar0Size) return 0u;
     if (vramBytes != 0ull && vramLimit > vramBytes) return 0u;
     if (vramLimit < kApertureTail + 16ull || vramBase > vramLimit - 16ull) return 0u;
     const uint64_t topPt = vramLimit - kApertureTail;
-    const uint64_t candidates[6] = {
-        4ull * kGiB - kApertureTail, 4ull * kGiB,
-        8ull * kGiB - kApertureTail, 8ull * kGiB,
-        12ull * kGiB - kApertureTail, 12ull * kGiB,
-    };
     uint32_t n = 0u;
-    for (uint32_t i = 0; i < 6u && n < kMaxExtraAperturePoints; i++) {
-        const uint64_t p = candidates[i];
-        if (p > vramBase && p < topPt && p <= vramLimit - 16ull && (vramBytes == 0ull || p <= vramBytes - 16ull))
-            out[n++] = p;
+    for (uint64_t g = 4ull; g <= 28ull && n < kMaxExtraAperturePoints; g += 4ull) {
+        const uint64_t pair[2] = { g * kGiB - kApertureTail, g * kGiB };
+        for (uint32_t j = 0; j < 2u && n < kMaxExtraAperturePoints; j++) {
+            const uint64_t p = pair[j];
+            if (p > vramBase && p < topPt && p <= vramLimit - 16ull && (vramBytes == 0ull || p <= vramBytes - 16ull))
+                out[n++] = p;
+        }
     }
     return n;
 }
