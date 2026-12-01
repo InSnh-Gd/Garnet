@@ -1449,7 +1449,7 @@ struct GarnetCoreTestsRunner {
             resizeApple: 0, resizeUefi: 0,
             bootArgs: "-v npci=0x2000 amfi=0x80"
         ), mode: .modeSmall, expectValid: false)
-        try verifyCase("bad-secureboot", makeOCPlist(secureBoot: "Default"), mode: .full, expectValid: false)
+        try verifyCase("valid-secureboot-default", makeOCPlist(secureBoot: "Default"), mode: .full, expectValid: true)
         try verifyCase("bad-csr-config", makeOCPlist(csrHex: "00000000"), mode: .full, expectValid: false)
         try verifyCase("bad-missing-delete", makeOCPlist(deleteKeys: ["boot-args"]), mode: .full, expectValid: false)
         try verifyCase("bad-missing-legacy-amfi", makeOCPlist(bootArgs: "-v keepsyms=1"), mode: .full, amfiMode: .legacy, expectValid: false)
@@ -1572,6 +1572,8 @@ struct GarnetCoreTestsRunner {
 
         let configuredData = try Data(contentsOf: cfgURL)
         let configuredRoot = try PropertyListSerialization.propertyList(from: configuredData, options: [], format: nil) as? [String: Any] ?? [:]
+        let preservedSecModel = ((configuredRoot["Misc"] as? [String: Any])?["Security"] as? [String: Any])?["SecureBootModel"] as? String
+        check("OC configure preserves existing SecureBootModel without forcing Disabled", preservedSecModel == "Default")
         let miscTools = ((configuredRoot["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
         let recEntry = miscTools.first { (($0["Path"] as? String) ?? "") == OpenCoreValidator.recoverToolFilename }
         check("OC configure registers GarnetRecover.efi in Misc.Tools",

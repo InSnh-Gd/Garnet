@@ -156,7 +156,7 @@ ${QUICKSTART_HEADER}
    b) Mount your EFI partition, then open Garnet.app -> "OpenCore Assistant": select the recommended BAR & AMFI mode and click
       "Configure OpenCore..." (or use read-only Validate / Export). It preserves a one-time config.plist.garnet-pre-garnet baseline,
       copies GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (anchor mode),
-      sets SecureBootModel = Disabled and csr-active-config = <03080000>, and validates the result.
+      sets csr-active-config = <03080000> (preserving SecureBootModel), and validates the result.
    c) If Preflight showed "SIP SETUP NEEDED", reboot once so the updated csr-active-config takes effect.
    d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
    e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in

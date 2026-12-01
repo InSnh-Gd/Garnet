@@ -368,7 +368,7 @@ public struct HostEnvironment: Sendable {
         if ready {
             detail = "Kext Signing & Filesystem Protections disabled (csr-active-config \(csrHex ?? "custom"))"
         } else {
-            detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03080000 and SecureBootModel = Disabled)"
+            detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03080000)"
         }
         return SIPStatusInfo(
             csrActiveConfigHex: csrHex,

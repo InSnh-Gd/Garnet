@@ -793,14 +793,14 @@ public enum OpenCoreValidator {
             findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.Delete.\(nvramBootGUID)", message: "NVRAM.Delete.\(nvramBootGUID) must contain both 'boot-args' and 'csr-active-config'"))
         }
 
-        // 3. Misc -> Security -> SecureBootModel & Misc -> Tools (GarnetRecover.efi if present)
+        // 3. Misc -> Security -> SecureBootModel (preserved as configured) & Misc -> Tools (GarnetRecover.efi if present)
         let miscDict = (root["Misc"] as? [String: Any]) ?? [:]
         let secModel = ((miscDict["Security"] as? [String: Any])?["SecureBootModel"] as? String) ?? ""
-        if secModel == "Disabled" {
-            findings.append(OpenCoreFinding(severity: .pass, keyPath: "Misc.Security.SecureBootModel", message: "SecureBootModel = Disabled"))
-        } else {
-            findings.append(OpenCoreFinding(severity: .error, keyPath: "Misc.Security.SecureBootModel", message: "SecureBootModel must be 'Disabled' (got '\(secModel)')"))
-        }
+        findings.append(OpenCoreFinding(
+            severity: .pass,
+            keyPath: "Misc.Security.SecureBootModel",
+            message: secModel.isEmpty ? "SecureBootModel unset (preserved)" : "SecureBootModel = '\(secModel)' (preserved)"
+        ))
 
         let miscTools = (miscDict["Tools"] as? [[String: Any]]) ?? []
         if let recTool = miscTools.first(where: { ((($0["Path"] as? String) ?? "") as NSString).lastPathComponent == recoverToolFilename }) {
@@ -1464,12 +1464,6 @@ public enum OpenCoreValidator {
         amfiMode: OpenCoreAMFIMode,
         powerOptions: PowerFeatureOptions = PowerFeatureOptions()
     ) {
-        var misc = (root["Misc"] as? [String: Any]) ?? [:]
-        var security = (misc["Security"] as? [String: Any]) ?? [:]
-        security["SecureBootModel"] = "Disabled"
-        misc["Security"] = security
-        root["Misc"] = misc
-
         var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
@@ -1552,12 +1546,11 @@ public enum OpenCoreValidator {
             4. `Booter -> Quirks -> ResizeAppleGpuBars` = -1
                `UEFI -> Quirks -> ResizeGpuBars` = -1
                `Kernel -> Quirks -> IncreasePciBarSize` = False
-            5. `Misc -> Security -> SecureBootModel` = "Disabled"
-            6. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
+            5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
                csr-active-config = <03080000>  (0x0803)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include npci=0x2000 or -radvesa)
-            7. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
+            6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
             """
         case .modeSmall:
             return """
@@ -1568,12 +1561,11 @@ public enum OpenCoreValidator {
             3. `Booter -> Quirks -> ResizeAppleGpuBars` = 0
                `UEFI -> Quirks -> ResizeGpuBars` = -1 (leave untouched to preserve Windows/Linux ReBAR)
                `Kernel -> Quirks -> IncreasePciBarSize` = False
-            4. `Misc -> Security -> SecureBootModel` = "Disabled"
-            5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
+            4. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
                csr-active-config = <03080000>  (0x0803, or bitwise-OR 0x0803 with existing SIP bits)
                boot-args = -v keepsyms=1\(amfiArg)
                (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa; only add npci=0x2000 if BIOS Above 4G Decoding is unavailable)
-            6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
+            5. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
             """
         }
     }

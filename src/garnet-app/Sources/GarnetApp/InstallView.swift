@@ -199,10 +199,10 @@ struct InstallView: View {
 
     private var sipSetupGuide: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("SIP / SecureBoot Setup Required Before AuxKC Install", systemImage: "lock.shield")
+            Label("SIP Setup Required Before AuxKC Install", systemImage: "lock.shield")
                 .fontWeight(.semibold)
                 .foregroundColor(.orange)
-            Text("In OpenCore config.plist set Misc -> Security -> SecureBootModel = Disabled, NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03080000> (0x0803), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app.")
+            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03080000> (0x0803), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app.")
                 .font(.caption)
         }
         .padding(8)
