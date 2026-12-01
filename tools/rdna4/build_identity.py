@@ -686,7 +686,8 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
     expect_classes = fp.get("expectClasses")
     expect_slots = fp.get("expectSlots")
     if (
-        expect_classes != 13
+        expect_classes not in (13, 14)
+        or isinstance(expect_classes, bool)
         or not isinstance(expect_slots, int)
         or isinstance(expect_slots, bool)
         or expect_slots <= 0
@@ -702,8 +703,10 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
             "layoutId mismatch in {}: got {}, want {}".format(fp_path, lid, expected_layout_id)
         )
     classes = fp.get("classes")
-    if not isinstance(classes, list) or len(classes) != 13:
-        raise IdentityError("fingerprint classes must hold 13 entries in {}".format(fp_path))
+    if not isinstance(classes, list) or len(classes) != expect_classes:
+        raise IdentityError(
+            "fingerprint classes must hold {} entries in {}".format(expect_classes, fp_path)
+        )
     slot_sum = 0
     for cls in classes:
         if not isinstance(cls, dict):
@@ -725,7 +728,7 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
     canonical_core = {
         "schema": FP_SCHEMA,
         "arch": "x86_64",
-        "expectClasses": 13,
+        "expectClasses": expect_classes,
         "expectSlots": expect_slots,
         "classes": classes,
     }

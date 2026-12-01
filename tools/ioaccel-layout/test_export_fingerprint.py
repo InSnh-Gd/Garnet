@@ -34,6 +34,7 @@ def make_synthetic_layout(tmp: Path, slot_overrides: dict[str, int] | None = Non
         "IOAccelSharedUserClient2": (360, 308),
         "IOAccelCommandQueue": (1704, 337),
         "IOAccelDisplayPipe": (792, 306),
+        "IOAccelStatistics2": (240, 48),
         "IOFramebuffer": (464, 350),
     }
     if slot_overrides:
@@ -103,11 +104,11 @@ class ExportFingerprintTest(unittest.TestCase):
             fp = json.loads(out1.read_text(encoding="utf-8"))
             self.assertEqual(fp["schema"], "garnet-layout-fingerprint-v1")
             self.assertEqual(fp["arch"], "x86_64")
-            self.assertEqual(fp["expectClasses"], 13)
-            self.assertEqual(fp["expectSlots"], 2720)
+            self.assertEqual(fp["expectClasses"], 14)
+            self.assertEqual(fp["expectSlots"], 2768)
             self.assertEqual(len(fp["layoutId"]), 64)
             self.assertEqual(fp["shortId"], fp["layoutId"][:16])
-            self.assertEqual(len(fp["classes"]), 13)
+            self.assertEqual(len(fp["classes"]), 14)
 
             for cls in fp["classes"]:
                 ovr = set(cls["overrideSlots"])
@@ -182,17 +183,17 @@ class ExportFingerprintTest(unittest.TestCase):
             )
             fp_base = ef.build_fingerprint(base_dir, self.gates_dir)
             fp_alt = ef.build_fingerprint(alt_dir, self.gates_dir)
-            self.assertEqual(fp_alt["expectClasses"], 13)
-            self.assertEqual(fp_alt["expectSlots"], 2730)
-            self.assertEqual(sum(c["nslots"] for c in fp_alt["classes"]), 2730)
+            self.assertEqual(fp_alt["expectClasses"], 14)
+            self.assertEqual(fp_alt["expectSlots"], 2778)
+            self.assertEqual(sum(c["nslots"] for c in fp_alt["classes"]), 2778)
             self.assertNotEqual(fp_alt["layoutId"], fp_base["layoutId"])
 
             prev = os.environ.get("GARNET_EXPECT_SLOTS")
             try:
-                os.environ["GARNET_EXPECT_SLOTS"] = "2720"
+                os.environ["GARNET_EXPECT_SLOTS"] = "2768"
                 with self.assertRaises(ValueError):
                     ef.build_fingerprint(alt_dir, self.gates_dir)
-                os.environ["GARNET_EXPECT_SLOTS"] = "2730"
+                os.environ["GARNET_EXPECT_SLOTS"] = "2778"
                 fp_pinned = ef.build_fingerprint(alt_dir, self.gates_dir)
                 self.assertEqual(fp_pinned["layoutId"], fp_alt["layoutId"])
             finally:
@@ -209,8 +210,8 @@ class ExportFingerprintTest(unittest.TestCase):
         if not (real_layout / "model.json").is_file():
             return
         fp = ef.build_fingerprint(real_layout, self.gates_dir)
-        self.assertEqual(fp["expectClasses"], 13)
-        self.assertEqual(len(fp["classes"]), 13)
+        self.assertEqual(fp["expectClasses"], 14)
+        self.assertEqual(len(fp["classes"]), 14)
         self.assertGreater(fp["expectSlots"], 0)
         self.assertEqual(sum(c["nslots"] for c in fp["classes"]), fp["expectSlots"])
 
