@@ -555,7 +555,9 @@ record_input OUTPUT_METAL_EXECUTABLE "$bundle/Contents/MacOS/GarnetMetal"
 record_input OUTPUT_METAL_INFO "$bundle/Contents/Info.plist"
 record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
 record_input OUTPUT_METAL_XLATE "$bundle/Contents/Resources/libgarnetxlate.dylib"
-record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
+if [ -d "$bundle/Contents/Resources/spvcache" ]; then
+    record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
+fi
 mkdir -p "$work/unsigned"
 cp "$bundle/Contents/MacOS/GarnetMetal" "$work/unsigned/GarnetMetal"
 codesign --remove-signature "$work/unsigned/GarnetMetal" \
