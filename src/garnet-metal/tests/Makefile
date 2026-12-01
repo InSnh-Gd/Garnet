@@ -34,6 +34,7 @@ NOARG_TESTS := \
   test-impcache \
   test-io-residency \
   test-mesh-runtime \
+  test-mps-wmma \
   test-mtl4-pure \
   test-mtl4-tensor \
   test-null-remap \

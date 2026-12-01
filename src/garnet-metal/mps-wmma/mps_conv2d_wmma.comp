@@ -1,0 +1,373 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_bfloat16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SPLIT_BF16 = 1u;
+layout(constant_id = 1) const uint SPEC_CONV_PATH  = 0u; // 0: 1x1, 1: KxK (IC%16==0), 2: KxK general
+layout(constant_id = 2) const uint SPEC_EPILOGUE   = 1u; // 0: none, 1: bias, 2: relu, 3: relu6, 4: res, 5: relu+res, 6: tanh-sigmoid
+
+layout(set = 0, binding = 0) readonly  buffer SrcBuf  { float data[]; } srcBuf;
+layout(set = 0, binding = 1) readonly  buffer WtBuf   { float data[]; } wtBuf;
+layout(set = 0, binding = 2) writeonly buffer OutBuf  { float data[]; } outBuf;
+layout(set = 0, binding = 3) readonly  buffer BiasBuf { float data[]; } biasBuf;
+layout(set = 0, binding = 4) readonly  buffer ResBuf  { float data[]; } resBuf;
+
+layout(push_constant) uniform Params {
+    uint ic;
+    uint oc;
+    uint src_stride_x;
+    uint wt_stride_ic;
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint kw;
+    uint kh;
+    uint wt_stride_k;
+    uint stride_x;
+    uint stride_y;
+    int  pad_off_x;
+    int  pad_off_y;
+    uint flags;
+    uint src_base_el;
+    uint wt_base_el;
+    uint out_base_el;
+    uint bias_base_el;
+    uint res_base_el;
+    uint bias_stride_c;
+    uint out_stride_c;
+    uint out_stride_x;
+    uint out_stride_y;
+    uint res_stride_c;
+    uint res_stride_x;
+    uint res_stride_y;
+    uint k_total;
+    uint m_total;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+const uint LDS_A_STRIDE = 24u; // 16 + 8 bf16 pad (48 B/row)
+const uint LDS_B_STRIDE = 72u; // 64 + 8 bf16 pad (144 B/row)
+
+shared bfloat16_t shA_hi[64u * LDS_A_STRIDE];
+shared bfloat16_t shA_lo[64u * LDS_A_STRIDE];
+shared bfloat16_t shB_hi[16u * LDS_B_STRIDE];
+shared bfloat16_t shB_lo[16u * LDS_B_STRIDE];
+shared float      shOut[4u * 256u];
+
+void store_a(uint idx, float v) {
+    bfloat16_t hi = bfloat16_t(v);
+    shA_hi[idx] = hi;
+    if (SPEC_SPLIT_BF16 != 0u) {
+        shA_lo[idx] = bfloat16_t(v - float(hi));
+    }
+}
+
+void store_b(uint idx, float v) {
+    bfloat16_t hi = bfloat16_t(v);
+    shB_hi[idx] = hi;
+    if (SPEC_SPLIT_BF16 != 0u) {
+        shB_lo[idx] = bfloat16_t(v - float(hi));
+    }
+}
+
+void mma_tile(
+    uint sg_m,
+    uint sg_n,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11
+) {
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah0, ah1;
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bh0, bh1;
+    coopMatLoad(ah0, shA_hi, sg_m * LDS_A_STRIDE,         LDS_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ah1, shA_hi, (sg_m + 16u) * LDS_A_STRIDE, LDS_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(bh0, shB_hi, sg_n,                        LDS_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(bh1, shB_hi, sg_n + 16u,                  LDS_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+    acc00 = coopMatMulAdd(ah0, bh0, acc00);
+    acc01 = coopMatMulAdd(ah0, bh1, acc01);
+    acc10 = coopMatMulAdd(ah1, bh0, acc10);
+    acc11 = coopMatMulAdd(ah1, bh1, acc11);
+
+    if (SPEC_SPLIT_BF16 != 0u) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bl0, bl1;
+        coopMatLoad(bl0, shB_lo, sg_n,       LDS_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bl1, shB_lo, sg_n + 16u, LDS_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+        acc00 = coopMatMulAdd(ah0, bl0, acc00);
+        acc01 = coopMatMulAdd(ah0, bl1, acc01);
+        acc10 = coopMatMulAdd(ah1, bl0, acc10);
+        acc11 = coopMatMulAdd(ah1, bl1, acc11);
+
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> al0, al1;
+        coopMatLoad(al0, shA_lo, sg_m * LDS_A_STRIDE,         LDS_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(al1, shA_lo, (sg_m + 16u) * LDS_A_STRIDE, LDS_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+        acc00 = coopMatMulAdd(al0, bh0, acc00);
+        acc01 = coopMatMulAdd(al0, bh1, acc01);
+        acc10 = coopMatMulAdd(al1, bh0, acc10);
+        acc11 = coopMatMulAdd(al1, bh1, acc11);
+    }
+
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void write_tile(
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
+    uint sg_out_base,
+    uint lane,
+    uint base_m,
+    uint base_n
+) {
+    coopMatStore(acc, shOut, sg_out_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = lane + i * 32u;
+        uint lr = e >> 4u;
+        uint lc = e & 15u;
+        uint m = base_m + lr;
+        uint n = base_n + lc;
+        if (m < pc.m_total && n < pc.oc) {
+            uint oy = m / pc.out_w;
+            uint ox = m - oy * pc.out_w;
+            float val = shOut[sg_out_base + e];
+
+            if (SPEC_EPILOGUE == 1u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                val = b + val;
+            } else if (SPEC_EPILOGUE == 2u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                val = max(b + val, 0.0);
+            } else if (SPEC_EPILOGUE == 3u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                val = clamp(b + val, 0.0, 6.0);
+            } else if (SPEC_EPILOGUE == 4u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                float r = resBuf.data[pc.res_base_el + n * pc.res_stride_c + ox * pc.res_stride_x + oy * pc.res_stride_y];
+                val = (b + val) + r;
+            } else if (SPEC_EPILOGUE == 5u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                float r = resBuf.data[pc.res_base_el + n * pc.res_stride_c + ox * pc.res_stride_x + oy * pc.res_stride_y];
+                val = r + max(b + val, 0.0);
+            } else if (SPEC_EPILOGUE == 6u) {
+                float b = biasBuf.data[pc.bias_base_el + n * pc.bias_stride_c];
+                float y = min((b + val) * 0.5, 10.0);
+                val = tanh(y) * 0.5 + 0.5;
+            }
+
+            uint dst_idx = pc.out_base_el + n * pc.out_stride_c + ox * pc.out_stride_x + oy * pc.out_stride_y;
+            outBuf.data[dst_idx] = val;
+        }
+    }
+
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint sg_m = (sg >> 1u) * 32u;
+    uint sg_n = (sg & 1u) * 32u;
+    uint wg_m = gl_WorkGroupID.x * 64u;
+    uint wg_n = gl_WorkGroupID.y * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // Thread cooperative load coordinates for A (64x16) and B (16x64).
+    uint am_r0 = tid >> 2u;         // 0..31
+    uint am_r1 = am_r0 + 32u;       // 32..63
+    uint ak_c  = (tid & 3u) * 4u;   // 0, 4, 8, 12
+
+    uint bk_r0 = tid >> 4u;         // 0..7
+    uint bk_r1 = bk_r0 + 8u;        // 8..15
+    uint bn_c  = (tid & 15u) * 4u;  // 0, 4, ..., 60
+
+    uint m0 = wg_m + am_r0;
+    uint m1 = wg_m + am_r1;
+    bool m0_ok = m0 < pc.m_total;
+    bool m1_ok = m1 < pc.m_total;
+
+    if (SPEC_CONV_PATH == 0u) {
+        // Fast path 0: 1x1 convolution (pure NHWC GEMM).
+        uint src_row0 = pc.src_base_el + m0 * pc.src_stride_x;
+        uint src_row1 = pc.src_base_el + m1 * pc.src_stride_x;
+
+        for (uint k0 = 0u; k0 < pc.ic; k0 += 16u) {
+            uint a_dst0 = am_r0 * LDS_A_STRIDE + ak_c;
+            uint a_dst1 = am_r1 * LDS_A_STRIDE + ak_c;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint kk = k0 + ak_c + j;
+                float v0 = (m0_ok && kk < pc.ic) ? srcBuf.data[src_row0 + kk] : 0.0;
+                float v1 = (m1_ok && kk < pc.ic) ? srcBuf.data[src_row1 + kk] : 0.0;
+                store_a(a_dst0 + j, v0);
+                store_a(a_dst1 + j, v1);
+            }
+
+            uint k_b0 = k0 + bk_r0;
+            uint k_b1 = k0 + bk_r1;
+            uint b_dst0 = bk_r0 * LDS_B_STRIDE + bn_c;
+            uint b_dst1 = bk_r1 * LDS_B_STRIDE + bn_c;
+            uint wt_row0 = pc.wt_base_el + k_b0 * pc.wt_stride_ic + wg_n + bn_c;
+            uint wt_row1 = pc.wt_base_el + k_b1 * pc.wt_stride_ic + wg_n + bn_c;
+            for (uint j = 0u; j < 4u; ++j) {
+                bool n_ok = (wg_n + bn_c + j) < pc.oc;
+                float w0 = (n_ok && k_b0 < pc.ic) ? wtBuf.data[wt_row0 + j] : 0.0;
+                float w1 = (n_ok && k_b1 < pc.ic) ? wtBuf.data[wt_row1 + j] : 0.0;
+                store_b(b_dst0 + j, w0);
+                store_b(b_dst1 + j, w1);
+            }
+
+            mma_tile(sg_m, sg_n, acc00, acc01, acc10, acc11);
+        }
+    } else if (SPEC_CONV_PATH == 1u) {
+        // Fast path 1: KxK convolution with IC % 16 == 0 (zero div/mod inside K loop).
+        uint oy0 = m0 / pc.out_w;
+        uint ox0 = m0 - oy0 * pc.out_w;
+        int in_x0_base = int(ox0 * pc.stride_x) + pc.pad_off_x;
+        int in_y0_base = int(oy0 * pc.stride_y) + pc.pad_off_y;
+
+        uint oy1 = m1 / pc.out_w;
+        uint ox1 = m1 - oy1 * pc.out_w;
+        int in_x1_base = int(ox1 * pc.stride_x) + pc.pad_off_x;
+        int in_y1_base = int(oy1 * pc.stride_y) + pc.pad_off_y;
+
+        int i_in_w = int(pc.in_w);
+        int i_in_h = int(pc.in_h);
+
+        for (uint ky = 0u; ky < pc.kh; ++ky) {
+            int iy0 = in_y0_base + int(ky);
+            int iy1 = in_y1_base + int(ky);
+            bool y0_ok = m0_ok && iy0 >= 0 && iy0 < i_in_h;
+            bool y1_ok = m1_ok && iy1 >= 0 && iy1 < i_in_h;
+            for (uint kx = 0u; kx < pc.kw; ++kx) {
+                int ix0 = in_x0_base + int(kx);
+                int ix1 = in_x1_base + int(kx);
+                bool p0_ok = y0_ok && ix0 >= 0 && ix0 < i_in_w;
+                bool p1_ok = y1_ok && ix1 >= 0 && ix1 < i_in_w;
+                uint pix0 = pc.src_base_el + (uint(iy0) * pc.in_w + uint(ix0)) * pc.src_stride_x;
+                uint pix1 = pc.src_base_el + (uint(iy1) * pc.in_w + uint(ix1)) * pc.src_stride_x;
+                uint wt_tap = pc.wt_base_el + (ky * pc.kw + kx) * pc.wt_stride_k;
+
+                for (uint c0 = 0u; c0 < pc.ic; c0 += 16u) {
+                    uint a_dst0 = am_r0 * LDS_A_STRIDE + ak_c;
+                    uint a_dst1 = am_r1 * LDS_A_STRIDE + ak_c;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint cc = c0 + ak_c + j;
+                        float v0 = p0_ok ? srcBuf.data[pix0 + cc] : 0.0;
+                        float v1 = p1_ok ? srcBuf.data[pix1 + cc] : 0.0;
+                        store_a(a_dst0 + j, v0);
+                        store_a(a_dst1 + j, v1);
+                    }
+
+                    uint wt_row0 = wt_tap + (c0 + bk_r0) * pc.wt_stride_ic + wg_n + bn_c;
+                    uint wt_row1 = wt_tap + (c0 + bk_r1) * pc.wt_stride_ic + wg_n + bn_c;
+                    uint b_dst0 = bk_r0 * LDS_B_STRIDE + bn_c;
+                    uint b_dst1 = bk_r1 * LDS_B_STRIDE + bn_c;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        bool n_ok = (wg_n + bn_c + j) < pc.oc;
+                        float w0 = n_ok ? wtBuf.data[wt_row0 + j] : 0.0;
+                        float w1 = n_ok ? wtBuf.data[wt_row1 + j] : 0.0;
+                        store_b(b_dst0 + j, w0);
+                        store_b(b_dst1 + j, w1);
+                    }
+
+                    mma_tile(sg_m, sg_n, acc00, acc01, acc10, acc11);
+                }
+            }
+        }
+    } else {
+        // Path 2: General KxK convolution for arbitrary IC (e.g. IC = 3, 24) with flattened K.
+        uint oy0 = m0 / pc.out_w;
+        uint ox0 = m0 - oy0 * pc.out_w;
+        int in_x0_base = int(ox0 * pc.stride_x) + pc.pad_off_x;
+        int in_y0_base = int(oy0 * pc.stride_y) + pc.pad_off_y;
+
+        uint oy1 = m1 / pc.out_w;
+        uint ox1 = m1 - oy1 * pc.out_w;
+        int in_x1_base = int(ox1 * pc.stride_x) + pc.pad_off_x;
+        int in_y1_base = int(oy1 * pc.stride_y) + pc.pad_off_y;
+
+        int i_in_w = int(pc.in_w);
+        int i_in_h = int(pc.in_h);
+
+        for (uint k0 = 0u; k0 < pc.k_total; k0 += 16u) {
+            uint a_dst0 = am_r0 * LDS_A_STRIDE + ak_c;
+            uint a_dst1 = am_r1 * LDS_A_STRIDE + ak_c;
+            for (uint j = 0u; j < 4u; ++j) {
+                uint kk = k0 + ak_c + j;
+                float v0 = 0.0;
+                float v1 = 0.0;
+                if (kk < pc.k_total) {
+                    uint tap = kk / pc.ic;
+                    uint cc  = kk - tap * pc.ic;
+                    uint ky  = tap / pc.kw;
+                    uint kx  = tap - ky * pc.kw;
+
+                    int iy0 = in_y0_base + int(ky);
+                    int ix0 = in_x0_base + int(kx);
+                    if (m0_ok && iy0 >= 0 && iy0 < i_in_h && ix0 >= 0 && ix0 < i_in_w) {
+                        v0 = srcBuf.data[pc.src_base_el + (uint(iy0) * pc.in_w + uint(ix0)) * pc.src_stride_x + cc];
+                    }
+
+                    int iy1 = in_y1_base + int(ky);
+                    int ix1 = in_x1_base + int(kx);
+                    if (m1_ok && iy1 >= 0 && iy1 < i_in_h && ix1 >= 0 && ix1 < i_in_w) {
+                        v1 = srcBuf.data[pc.src_base_el + (uint(iy1) * pc.in_w + uint(ix1)) * pc.src_stride_x + cc];
+                    }
+                }
+                store_a(a_dst0 + j, v0);
+                store_a(a_dst1 + j, v1);
+            }
+
+            uint k_b0 = k0 + bk_r0;
+            uint k_b1 = k0 + bk_r1;
+            uint b_dst0 = bk_r0 * LDS_B_STRIDE + bn_c;
+            uint b_dst1 = bk_r1 * LDS_B_STRIDE + bn_c;
+
+            bool kb0_ok = k_b0 < pc.k_total;
+            uint tap0 = kb0_ok ? (k_b0 / pc.ic) : 0u;
+            uint c_b0 = kb0_ok ? (k_b0 - tap0 * pc.ic) : 0u;
+            uint wt_row0 = pc.wt_base_el + tap0 * pc.wt_stride_k + c_b0 * pc.wt_stride_ic + wg_n + bn_c;
+
+            bool kb1_ok = k_b1 < pc.k_total;
+            uint tap1 = kb1_ok ? (k_b1 / pc.ic) : 0u;
+            uint c_b1 = kb1_ok ? (k_b1 - tap1 * pc.ic) : 0u;
+            uint wt_row1 = pc.wt_base_el + tap1 * pc.wt_stride_k + c_b1 * pc.wt_stride_ic + wg_n + bn_c;
+
+            for (uint j = 0u; j < 4u; ++j) {
+                bool n_ok = (wg_n + bn_c + j) < pc.oc;
+                float w0 = (n_ok && kb0_ok) ? wtBuf.data[wt_row0 + j] : 0.0;
+                float w1 = (n_ok && kb1_ok) ? wtBuf.data[wt_row1 + j] : 0.0;
+                store_b(b_dst0 + j, w0);
+                store_b(b_dst1 + j, w1);
+            }
+
+            mma_tile(sg_m, sg_n, acc00, acc01, acc10, acc11);
+        }
+    }
+
+    uint sg_out_base = sg * 256u;
+    write_tile(acc00, sg_out_base, lane, wg_m + sg_m,       wg_n + sg_n);
+    write_tile(acc01, sg_out_base, lane, wg_m + sg_m,       wg_n + sg_n + 16u);
+    write_tile(acc10, sg_out_base, lane, wg_m + sg_m + 16u, wg_n + sg_n);
+    write_tile(acc11, sg_out_base, lane, wg_m + sg_m + 16u, wg_n + sg_n + 16u);
+}

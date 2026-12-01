@@ -448,12 +448,17 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             }
         }
     }
-    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s",
+    if (!isWmma && spv.length >= 20u && (spv.length & 3u) == 0u) {
+        (void)garnet_mps_wmma_match_spv(fname.UTF8String, &_v4Plan,
+                                        (const uint32_t *)spv.bytes, spv.length / 4u, &_mpsWmma);
+    }
+    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s",
              (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
              _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec,
              sp->required_subgroup_size, _v4Plan.uses_multi_level_rt,
              _wmmaFastPath ? " [wmma]" : "",
-             _tracePipeline ? " [rt-pipeline:v4-triangle]" : "");
+             _tracePipeline ? " [rt-pipeline:v4-triangle]" : "",
+             _mpsWmma.eligible ? " [mps-wmma]" : "");
     return self;
 }
 - (void)rdna4BuildV4TriangleTrace:(NSData *)trace profile:(uint32_t)profile {
@@ -787,6 +792,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (NSString *)rdna4MatmulPath { return _wmmaFastPath ? @"wmma" : (_tensorMatrix ? @"v010" : @"canon"); }
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan { return &_v4Plan; }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
+- (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo { return &_mpsWmma; }
 - (const uint32_t *)nominalLocal { return _local; } - (int)mode { return _mode; } - (uint32_t)pcOffset { return _pcOff; } - (uint32_t)pcSize { return _pcSize; }
 - (id)reflection { return _reflection; }
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection { _reflection = reflection; }

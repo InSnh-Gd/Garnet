@@ -13,6 +13,7 @@
 #include "garnet_icb_abi.h"
 #include "garnet_intfmt.h"
 #include "garnet_workgroup_spec.h"
+#include "garnet_mps_wmma.h"
 
 @interface RDNA4RenderPipelineState : _MTLRenderPipelineState {
     id _dev; NSString *_lbl; VkShaderModule _vs, _tcs, _tes, _fs; VkPipelineLayout _pl; VkRenderPass _rp; VkDescriptorSetLayout _dsl[2], _tessDsl;
@@ -155,6 +156,7 @@
     rdna4x_v4_bind_plan_t _v4Plan;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    garnet_mps_wmma_kernel_info_t _mpsWmma;
 }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -196,6 +198,7 @@
 - (BOOL)rdna4IsV4;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
+- (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi;
 - (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent;

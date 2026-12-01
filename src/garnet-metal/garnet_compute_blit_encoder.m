@@ -10,6 +10,7 @@
 #include "garnet_texture_transfer.h"
 #include "garnet_commands_internal.h"
 #include "garnet_luma_workgroup.h"
+#include "garnet_mps_wmma_vk.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputeEncoder (11e R2)
@@ -743,6 +744,21 @@ RDNA4_ENCODER_SHARED
         }
     }
     if (![_pso rdna4ValidateTensorMatrixBindings:&_st cb:_cb dev:dev]) return;
+    if (!indirect && !exact) {
+        const garnet_mps_wmma_kernel_info_t *wmmaInfo = [_pso rdna4MpsWmmaInfo];
+        if (wmmaInfo && wmmaInfo->eligible) {
+            const BOOL isConcurrent = (_dispatchType == GARNET_COMP_DISPATCH_CONCURRENT);
+            if (rdna4_mps_wmma_try_dispatch(wmmaInfo, &_st, _cb, cmd, dev, g, exact,
+                                            isConcurrent, &_pendingSerialBarrier)) {
+                [self rdna4ResetComputeCache];
+                _hasDispatched = YES;
+                _pendingSerialBarrier = (_dispatchType == GARNET_COMP_DISPATCH_SERIAL);
+                [_cb rdna4NotePendingBarrier:_pendingSerialBarrier ? GARNET_SEG_DIRTY_COMPUTE : GARNET_SEG_DIRTY_CONCURRENT_COMPUTE];
+                if ([_cb rdna4HasArgumentWrites]) [_cb rdna4ArgumentCheckpoint];
+                return;
+            }
+        }
+    }
     NSError *e = nil;
     const uint64_t zeroAddr = rdna4_v4_zero_address(dev, &e);
     if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return; }
