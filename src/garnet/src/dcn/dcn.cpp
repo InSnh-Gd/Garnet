@@ -19,6 +19,7 @@
 //  OTG_GLOBAL_SYNC_STATUS's interrupt enable/ack bits on the lit OTG.
 //
 #include "dcn_internal.hpp"
+#include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_regs.h"
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
@@ -49,6 +50,25 @@ uint64_t now_ns() {
 	return ns;
 }
 
+// Unified experimental boot-arg garnet-dual-display=1 (default OFF): implies the secondary HDMI pipeline.
+volatile uint32_t gDualDisplayLatch = rdna4hdmiauto::kLatchUnset;
+bool dualDisplayLatchedOn() {
+	uint32_t l = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
+	if (l == rdna4hdmiauto::kLatchUnset) {
+		uint32_t v = 0;
+		const bool present = PE_parse_boot_argn("garnet-dual-display", &v, sizeof(v));
+		uint32_t unset = rdna4hdmiauto::kLatchUnset;
+		__atomic_compare_exchange_n(&gDualDisplayLatch, &unset,
+		                            rdna4hdmiauto::dual_display_latch_value(present, v),
+		                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		l = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
+		if (rdna4hdmiauto::dual_display_latch_is_on(l)) {
+			RDNA4LOG("dual-display: boot-arg garnet-dual-display=1: experimental automatic DP + HDMI dual display is ENABLED for this boot");
+		}
+	}
+	return rdna4hdmiauto::dual_display_latch_is_on(l);
+}
+
 // build 0.0.625: boot-arg garnet-dmubcmd=1 (default OFF) latches the three DMUB command verbs (95 / 96 / 97). Read and latched ONCE (attach() at start() reads it; the first verb call reads it if attach did not); first writer wins.
 volatile uint32_t gDmLatch = RDNA4DM_LATCH_UNSET;
 bool dm_latched_on() {
@@ -61,7 +81,7 @@ bool dm_latched_on() {
 		l = __atomic_load_n(&gDmLatch, __ATOMIC_ACQUIRE);
 		RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s: the DMUB command verbs (95 dmubsend, 96 dmubmode, 97 dmubctx) are %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4dm_latch_is_on(l) ? "ENABLED" : "OFF");
 	}
-	return rdna4dm_latch_is_on(l);
+	return rdna4dm_latch_is_on(l) || dualDisplayLatchedOn();
 }
 
 // build 0.0.631: boot-arg garnet-disp2=1 (default OFF) latches verb 98 `disp2` (the second-display test pattern, stage M4d). Same shape as the dmubcmd latch: read once, first writer wins.
@@ -76,7 +96,7 @@ bool d2_latched_on() {
 		l = __atomic_load_n(&gD2Latch, __ATOMIC_ACQUIRE);
 		RDNA4LOG("disp2: boot-arg garnet-disp2 %s: verb 98 (disp2 timing|connect|off|status: OTG1 -> DIG2 test pattern) is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4d2_latch_is_on(l) ? "ENABLED" : "OFF");
 	}
-	return rdna4d2_latch_is_on(l);
+	return rdna4d2_latch_is_on(l) || dualDisplayLatchedOn();
 }
 
 // ---- the dcn41 device callbacks -------------------------------------------------------
@@ -432,6 +452,7 @@ void publishDalClockSnapshot(GarnetDriver *owner) {
 void attach(GarnetDriver *owner) {
 	(void)dm_latched_on();                                   // 0.0.625: latch garnet-dmubcmd at start (no register, no memory touched)
 	(void)d2_latched_on();                                   // 0.0.631: latch garnet-disp2 at start (no register, no memory touched)
+	(void)dualDisplayLatchedOn();                            // latch garnet-dual-display at start (default OFF, zero hw access)
 	if (!owner || gLr.state != RDNA4LR_NONE) return;
 	amdgpu::DeviceContext *dev = owner->deviceContext();
 	if (!dev || !dev->rmmio || dev->rmmioSize == 0) {

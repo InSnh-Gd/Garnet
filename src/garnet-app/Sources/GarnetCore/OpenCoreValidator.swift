@@ -79,6 +79,15 @@ public struct OpenCoreRestoreResult: Codable, Equatable, Sendable {
     public let removedArtifacts: [String]
 }
 
+public struct DualDisplayToggleResult: Codable, Equatable, Sendable {
+    public let configPath: String
+    public let backupPath: String
+    public let enabled: Bool
+    public let removedLegacyTokens: [String]
+    public let bootArgs: String
+    public let report: OpenCoreReport
+}
+
 public enum OpenCoreValidator {
     public static let nvramBootGUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
     public static let garnetVendorGUID = "6E727447-6172-4E65-9452-65636F766572"
@@ -174,6 +183,121 @@ public enum OpenCoreValidator {
     static let powerManagedPrefixes = [
         "garnet-gfxoff=", "garnet-dmcub-fw=", "garnet-subvp=", "garnet-subvp-stage=",
     ]
+
+    // MARK: - Experimental Dual Display (DP + HDMI)
+
+    public static let dualDisplayBootArgPrefix = "garnet-dual-display="
+    public static let dualDisplayEnabledToken = "garnet-dual-display=1"
+    static let legacyManualDualDisplayPrefixes = [
+        "garnet-disp2=", "garnet-fb2=", "garnet-m6=",
+        "garnet-m6flip=", "garnet-m6flip1=", "garnet-dmubcmd=",
+    ]
+
+    public static func experimentalDualDisplayEnabled(in bootArgs: String) -> Bool {
+        let tokens = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return tokens.contains(dualDisplayEnabledToken)
+    }
+
+    public static func readExperimentalDualDisplay(configURL: URL) throws -> Bool {
+        let resolvedURL = try resolveConfigURL(from: configURL)
+        let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard let root = plistAny as? [String: Any] else { return false }
+        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
+        return experimentalDualDisplayEnabled(in: bootArgs)
+    }
+
+    public static func applyDualDisplayBootArgs(
+        to existing: String,
+        enabled: Bool
+    ) -> (bootArgs: String, removedLegacy: [String]) {
+        var kept: [String] = []
+        var removedLegacy: [String] = []
+        for raw in existing.split(whereSeparator: { $0.isWhitespace }) {
+            let tok = String(raw)
+            if tok == "garnet-dual-display" || tok.hasPrefix(dualDisplayBootArgPrefix) {
+                continue
+            }
+            if legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) }) {
+                removedLegacy.append(tok)
+                continue
+            }
+            kept.append(tok)
+        }
+        if enabled {
+            kept.append(dualDisplayEnabledToken)
+        }
+        return (kept.joined(separator: " "), removedLegacy)
+    }
+
+    /// One-click toggle for experimental automatic DP + HDMI dual display (`garnet-dual-display=1`).
+    /// Backs up config.plist, toggles `garnet-dual-display=1`, strips redundant/conflicting legacy manual
+    /// dual-display boot-args, ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
+    public static func setExperimentalDualDisplay(
+        targetURL: URL,
+        enabled: Bool
+    ) throws -> DualDisplayToggleResult {
+        let configURL = try resolveConfigURL(from: targetURL)
+        let rawData = try Data(contentsOf: configURL)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard var root = plistAny as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
+        }
+
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+
+        var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
+        var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
+        var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
+        let existingArgs = (bootDict["boot-args"] as? String) ?? ""
+        let updated = applyDualDisplayBootArgs(to: existingArgs, enabled: enabled)
+        bootDict["boot-args"] = updated.bootArgs
+        nvramAdd[nvramBootGUID] = bootDict
+        nvram["Add"] = nvramAdd
+
+        var nvramDelete = (nvram["Delete"] as? [String: Any]) ?? [:]
+        var deleteKeys = (nvramDelete[nvramBootGUID] as? [String]) ?? []
+        if !deleteKeys.contains("boot-args") {
+            deleteKeys.append("boot-args")
+        }
+        nvramDelete[nvramBootGUID] = deleteKeys
+        nvram["Delete"] = nvramDelete
+        root["NVRAM"] = nvram
+
+        let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        try newData.write(to: configURL, options: .atomic)
+
+        // Infer mode/AMFI for advisory validation report without rejecting unrelated user setups.
+        let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let hasCompatEnabled = kernelAdd.contains {
+            let base = ((($0["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "GarnetPCIBarCompat.kext" && (($0["Enabled"] as? Bool) ?? false)
+        }
+        let hasAnchorEnabled = kernelAdd.contains {
+            let base = ((($0["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "GarnetAnchorInjector.kext" && (($0["Enabled"] as? Bool) ?? false)
+        }
+        let report = try validate(
+            configURL: configURL,
+            mode: hasCompatEnabled ? .full : .modeSmall,
+            amfiMode: hasAnchorEnabled ? .anchor : .legacy
+        )
+        let verifiedEnabled = try readExperimentalDualDisplay(configURL: configURL)
+        guard verifiedEnabled == enabled else {
+            try? rawData.write(to: configURL, options: .atomic)
+            throw OpenCoreConfigureError.failed("Post-write verification failed for garnet-dual-display (restored original config.plist)")
+        }
+
+        return DualDisplayToggleResult(
+            configPath: configURL.path,
+            backupPath: backupURL.path,
+            enabled: enabled,
+            removedLegacyTokens: updated.removedLegacy,
+            bootArgs: updated.bootArgs,
+            report: report
+        )
+    }
 
     private static let forbiddenSystemKexts: [(pattern: String, why: String)] = [
         ("Garnet.kext", "Must live in /Library/Extensions (AuxKC), never in OpenCore EFI/OC/Kexts/ (requires SystemKC IOGraphicsFamily)"),
@@ -428,6 +552,33 @@ public enum OpenCoreValidator {
                 keyPath: "NVRAM.boot-args[garnet-pat-wc]",
                 message: "garnet-pat-wc=1 enables opt-in all-core IA32_PAT PA6=WC write-combining (remove or set garnet-pat-wc=0 to revert)."
             ))
+        }
+        if argSet.contains(dualDisplayEnabledToken) {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-dual-display]",
+                message: "garnet-dual-display=1 enables experimental automatic DP + HDMI dual display (primary DP stays isolated if HDMI is absent or unsupported; disable or remove to revert)."
+            ))
+            let redundantLegacy = argTokens.filter { tok in
+                legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) })
+            }
+            if !redundantLegacy.isEmpty {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[garnet-dual-display-legacy]",
+                    message: "Redundant legacy dual-display boot-args present alongside garnet-dual-display=1: \(redundantLegacy.joined(separator: " ")) (re-apply the one-click Dual Display toggle to clean them)."
+                ))
+            }
+        }
+        for tok in argTokens where tok.hasPrefix(dualDisplayBootArgPrefix) {
+            let val = String(tok.dropFirst(dualDisplayBootArgPrefix.count))
+            if val != "0" && val != "1" {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[garnet-dual-display]",
+                    message: "Unexpected \(tok) value for experimental dual display; expected 0 or 1."
+                ))
+            }
         }
         for tok in argTokens where tok.hasPrefix("garnet-linkbpc=") {
             let val = String(tok.dropFirst("garnet-linkbpc=".count))
@@ -1206,8 +1357,9 @@ public enum OpenCoreValidator {
                 "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=", "garnet-uclk-pin=", "garnet-synth-modes=",
                 "garnet-s3=", "garnet-runpm=", "garnet-pat-wc=",
                 "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
+                dualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
-            ] + powerManagedPrefixes
+            ] + powerManagedPrefixes + legacyManualDualDisplayPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
                 !stripPrefixes.contains(where: { tok.hasPrefix($0) })
             }
@@ -1408,6 +1560,7 @@ public enum OpenCoreValidator {
           - `garnet-fb30=<0|1>`     Controls 10-bit RGB30 framebuffer mode (`=0` forces 8-bit).
           - `garnet-hdradv=<0|1>`   Controls HDR capability advertisement (`=0` disables HDR advertisement).
           - `garnet-hdr10=<0|1>`    Controls HDR10 ST2084/BT.2020 signaling (`=0` disables HDR10 output).
+          - `garnet-dual-display=1` / `=0` Experimental automatic DP + HDMI simultaneous dual display (default OFF; `=0` or removing reverts cleanly; primary DP stays isolated if HDMI is absent or unsupported).
         """
     }
 }

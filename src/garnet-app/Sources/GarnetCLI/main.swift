@@ -36,6 +36,8 @@ struct GarnetCLI {
                 return try cmdConfigureOC(rest)
             case "restore-oc":
                 return try cmdRestoreOC(rest)
+            case "dual-display":
+                return try cmdDualDisplay(rest)
             case "install":
                 return try cmdInstall(rest)
             case "uninstall":
@@ -296,6 +298,67 @@ struct GarnetCLI {
         return 0
     }
 
+    private static func cmdDualDisplay(_ args: [String]) throws -> Int32 {
+        guard let sub = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "dual-display requires a subcommand: status, enable, or disable"
+            ])
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--config", "--sysroot"], boolFlags: ["--json"])
+        switch sub {
+        case "status":
+            let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+            let rep = DiagnosticsManager.collectStatus(env: env)
+            var configPath: String?
+            var configEnabled: Bool?
+            if let cfg = parsed.options["--config"] ?? parsed.positional.first {
+                let resolved = try OpenCoreValidator.resolveConfigURL(from: URL(fileURLWithPath: cfg))
+                configPath = resolved.path
+                configEnabled = try OpenCoreValidator.readExperimentalDualDisplay(configURL: resolved)
+            }
+            if parsed.flags.contains("--json") {
+                struct DualDisplayStatusJSON: Encodable {
+                    let runtime: DualDisplayStatus
+                    let configPath: String?
+                    let configEnabled: Bool?
+                }
+                try emitJSON(DualDisplayStatusJSON(runtime: rep.dualDisplay, configPath: configPath, configEnabled: configEnabled))
+            } else {
+                print("Dual Display (DP + HDMI, Experimental): \(rep.dualDisplay.summary)")
+                if let configPath, let configEnabled {
+                    print("OpenCore config (\(configPath)): garnet-dual-display=\(configEnabled ? "1 (enabled)" : "0 (disabled)")")
+                }
+            }
+            return 0
+        case "enable", "disable":
+            let wantEnabled = (sub == "enable")
+            guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "dual-display \(sub) requires --config <EFI-or-config.plist>"
+                ])
+            }
+            let res = try OpenCoreValidator.setExperimentalDualDisplay(
+                targetURL: URL(fileURLWithPath: targetPath),
+                enabled: wantEnabled
+            )
+            if parsed.flags.contains("--json") {
+                try emitJSON(res)
+            } else {
+                print("Experimental Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (`garnet-dual-display=1`)" : "DISABLED"): \(res.configPath)")
+                print("  Backup: \(res.backupPath)")
+                if !res.removedLegacyTokens.isEmpty {
+                    print("  Cleaned legacy boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
+                }
+                print("  Reboot required for changes to take effect. Primary DP remains isolated if HDMI is absent or unsupported.")
+            }
+            return 0
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown dual-display subcommand '\(sub)' (expected status, enable, or disable)"
+            ])
+        }
+    }
+
     private static func cmdInstall(_ args: [String]) throws -> Int32 {
         let parsed = try parse(
             args,
@@ -372,6 +435,7 @@ struct GarnetCLI {
                 print("Boot State: \(bs)\(br)\(bt)")
             }
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
+            print("Dual Display (DP + HDMI): \(rep.dualDisplay.summary)")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
             print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             print("MediaExtension: \(rep.mediaExtension.summary)")
@@ -643,6 +707,8 @@ struct GarnetCLI {
           validate-oc --config <config.plist> [--mode full|small] [--amfi anchor|legacy] [--json]
           configure-oc --config <EFI-or-config.plist> [--mode full|small] [--amfi anchor|legacy] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
+          dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
+            One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
           install [--payload <dir>] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --experimental-navi48 to install on PCI 1002:7550 / 1002:7551.
           uninstall [--remove-denylist] [--dry-run] [--json]

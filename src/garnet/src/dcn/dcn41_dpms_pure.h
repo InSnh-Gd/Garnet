@@ -676,4 +676,28 @@ inline SecondaryDpmsPlan plan_secondary_dpms(bool dpmsAllowed, uint32_t otg, boo
 	              : SecondaryDpmsPlan { SecondaryDpmsAction::Off, "off" };
 }
 
+// Parameterized admission check for automatic secondary HDMI TMDS DPMS off/on.
+// Refuses unproven HDMI 2.1 FRL (>600 MHz) and never admits the active primary OTG.
+inline SecondaryDpmsPlan plan_hdmi_auto_dpms(bool dpmsAllowed,
+                                             const rdna4aux::ActiveOutput &out,
+                                             uint32_t otgControlReg,
+                                             uint32_t pixelClockKhz,
+                                             bool held,
+                                             bool pinned,
+                                             bool scanXGpuHeld,
+                                             bool wantOn,
+                                             bool currentlyOff,
+                                             uint32_t primaryOtg = 0u) {
+	const OutputKind kind = classify_output(out, otgControlReg, pixelClockKhz);
+	if (kind == OutputKind::HdmiFrl) {
+		return { SecondaryDpmsAction::Refuse, "hdmi-frl-unproven" };
+	}
+	if (kind != OutputKind::HdmiTmds || pixelClockKhz == 0u ||
+	    pixelClockKhz > kHdmiTmdsMaxPixelClockKhz) {
+		return { SecondaryDpmsAction::Refuse, "not-hdmi-tmds" };
+	}
+	return plan_secondary_dpms(dpmsAllowed, out.otg, /*snapValid=*/true, /*devOk=*/true,
+	                           held, pinned, scanXGpuHeld, wantOn, currentlyOff, primaryOtg);
+}
+
 }  // namespace rdna4dpms

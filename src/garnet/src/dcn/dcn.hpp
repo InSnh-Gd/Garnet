@@ -196,7 +196,14 @@ uint32_t dmubCtx(uint64_t arg, uint64_t *out, unsigned outCount);
 // build 0.0.631 (stage M4d; dcn/disp2.h): verb 98 `disp2 timing|connect|off|status` - the OTG1 -> DIG2 test pattern. Behind boot-arg garnet-disp2=1 (default OFF: RDNA4D2_OFF, nothing touched).
 // Same 13-scalar contract. Needs bind() (every write: the instance guard, then the DCN write allowlist).
 bool disp2LatchedOn();     // the garnet-disp2 latch; the dispatcher asks it before bind()
+bool dualDisplayLatchedOn(); // unified experimental garnet-dual-display=1 latch (default OFF)
 uint32_t disp2(uint64_t arg, uint64_t *out, unsigned outCount, amdgpu::BringupContext *ctx = nullptr);   // 0.0.635: ctx = the bring-up context (the plane op's buffers come from its VRAM allocator, through amdgpu::n1c_d2_alloc / n1c_d2_free)
+// Bounded non-blocking automatic DP + HDMI secondary bringup / HPD / S3 lifecycle (inert when garnet-dual-display != 1).
+void autoBringupSecondary(GarnetDriver *owner);
+void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh);
+void autoSecondarySuspendForS3(GarnetDriver *owner);
+void autoSecondaryResumeFromS3(GarnetDriver *owner);
+void autoSecondaryShutdown();
 // build 0.0.652 (M5): what `fbpublish 2` (GarnetDisplayNub.cpp) reads from the display layer. disp2Held: the plane is HELD (stage HELD or the pair pinned): atomic loads only. fbView: the software facts (NO register is read).
 // fbLive: the plane's live gates, READS ONLY (the busy flag of disp2): returns RDNA4D2_OK / RDNA4D2_BUSY / RDNA4D2_NO_DEVICE; *holdBad = rdna4d2_hold_verdict over them (0 = buffer A is the front buffer and the plane is healthy), gates = the RDNA4D2_GATES dwords.
 // fbEdid: a display's EDID blocks 0 and 1 (256 bytes) over its DDC line (the monitor B: 3; 0.0.658: the monitor A: 2) through the same engine sequence as `accel ddcread` (the DC_I2C engine's registers only, via the DCN allowlist); returns an RDNA4DR_ status.

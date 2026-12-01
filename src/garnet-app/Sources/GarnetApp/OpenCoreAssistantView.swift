@@ -205,6 +205,75 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
+                Section("Experimental Dual Display (DP + HDMI)") {
+                    Toggle(isOn: Binding(
+                        get: { model.experimentalDualDisplayEnabled },
+                        set: { newValue in
+                            toggleDualDisplayOneClick(enabled: newValue)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("Automatic DP + HDMI Dual Display")
+                                Text("Experimental")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.18))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
+                            Text("Automatically discovers and brings up a secondary HDMI monitor alongside primary DisplayPort (`garnet-dual-display=1`), while cleaning up legacy manual dual-display boot-args. Primary DP stays isolated if HDMI is absent or unsupported.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    if let st = model.runtimeStatus {
+                        HStack(spacing: 8) {
+                            Text("Live Status:")
+                                .font(.caption).bold()
+                            Text(st.dualDisplay.summary)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(dualDisplayBadgeColor(st.dualDisplay.badge))
+                        }
+                    }
+
+                    if let res = model.dualDisplayToggleResult {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(
+                                "Reboot required — Dual Display \(res.enabled ? "enabled (`garnet-dual-display=1`)" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            Text("Backup: \(res.backupPath)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            if !res.removedLegacyTokens.isEmpty {
+                                Text("Cleaned legacy tokens: \(res.removedLegacyTokens.joined(separator: " "))")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.10))
+                        .cornerRadius(6)
+                    }
+
+                    if let err = model.dualDisplayToggleError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+
+                    Text(model.activeOpenCoreConfigURL != nil
+                         ? "One click updates your mounted config.plist immediately (with a timestamped backup). Reboot to apply; toggle off anytime to revert cleanly."
+                         : "Mount your EFI partition above first, or flip the switch to pick your config.plist directly. Reboot required after toggling.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 Section("Power Saving Features (Optional)") {
                     Toggle(isOn: Binding(
                         get: { model.powerOptions.idleGpuSleep },
@@ -377,6 +446,32 @@ struct OpenCoreAssistantView: View {
                     Text(f.keyPath).font(.system(.caption2, design: .monospaced)).bold()
                     Text(f.message).font(.caption2).foregroundColor(.secondary)
                 }
+            }
+        }
+    }
+
+    private func dualDisplayBadgeColor(_ badge: String) -> Color {
+        switch badge {
+        case "Active": return .green
+        case "Probing", "Sleep", "Unplugged": return .blue
+        case "Faulted": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func toggleDualDisplayOneClick(enabled: Bool) {
+        if let active = model.activeOpenCoreConfigURL,
+           FileManager.default.fileExists(atPath: active.path) {
+            model.setExperimentalDualDisplay(enabled, at: active)
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = true
+            panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
+            panel.prompt = enabled ? "Enable Dual Display" : "Disable Dual Display"
+            panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
+            if panel.runModal() == .OK, let u = panel.url {
+                model.setExperimentalDualDisplay(enabled, at: u)
             }
         }
     }

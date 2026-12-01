@@ -59,6 +59,51 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct DualDisplayStatus: Codable, Equatable, Sendable {
+    public let enabled: Bool?
+    public let state: String?
+    public let mode: String?
+    public let reason: String?
+
+    public init(
+        enabled: Bool? = nil,
+        state: String? = nil,
+        mode: String? = nil,
+        reason: String? = nil
+    ) {
+        self.enabled = enabled
+        self.state = state
+        self.mode = mode
+        self.reason = reason
+    }
+
+    public var badge: String {
+        switch state {
+        case "active": return "Active"
+        case "probing": return "Probing"
+        case "dpms-off": return "Sleep"
+        case "unplugged": return "Unplugged"
+        case "faulted": return "Faulted"
+        case "off", nil: return (enabled == true) ? "Enabled" : "Off"
+        default: return state ?? "Off"
+        }
+    }
+
+    public var summary: String {
+        guard enabled != nil || state != nil || mode != nil || reason != nil else {
+            return "Off (default)"
+        }
+        var parts: [String] = [badge]
+        if let mode, !mode.isEmpty, mode != "none" {
+            parts.append(mode)
+        }
+        if let reason, !reason.isEmpty, reason != "ok", reason != "disabled" {
+            parts.append("reason=\(reason)")
+        }
+        return parts.joined(separator: " — ")
+    }
+}
+
 public enum BootWatchdogState: String, Codable, Equatable, Sendable {
     case healthy
     case armed
@@ -230,6 +275,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let amfiDisabledByBootArg: Bool
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
+    public let dualDisplay: DualDisplayStatus
     public let s3Status: String?
     public let runPmStatus: String?
     public let patStatus: String?
@@ -269,6 +315,10 @@ public enum DiagnosticsManager {
         var runPmStatus: String?
         var patStatus: String?
         var thermalStatus: String?
+        var dualDisplayEnabled: Bool?
+        var dualDisplayState: String?
+        var dualDisplayMode: String?
+        var dualDisplayReason: String?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -312,6 +362,14 @@ public enum DiagnosticsManager {
                 patStatus = s
             } else if line.contains("\"Garnet,Thermal\""), let s = stringValue(from: line) {
                 thermalStatus = s
+            } else if line.contains("\"Garnet,DualDisplayEnabled\""), let b = boolValue(from: line) {
+                dualDisplayEnabled = b
+            } else if line.contains("\"Garnet,DualDisplayState\""), let s = stringValue(from: line) {
+                dualDisplayState = s
+            } else if line.contains("\"Garnet,DualDisplayMode\""), let s = stringValue(from: line) {
+                dualDisplayMode = s
+            } else if line.contains("\"Garnet,DualDisplayReason\""), let s = stringValue(from: line) {
+                dualDisplayReason = s
             }
         }
 
@@ -481,6 +539,12 @@ public enum DiagnosticsManager {
             amfiDisabledByBootArg: amfiStatus.amfiDisabledByBootArg,
             recoveryCompleteNotice: recoveryNotice,
             powerFeatures: powerStatus,
+            dualDisplay: DualDisplayStatus(
+                enabled: dualDisplayEnabled,
+                state: dualDisplayState,
+                mode: dualDisplayMode,
+                reason: dualDisplayReason
+            ),
             s3Status: s3Status,
             runPmStatus: runPmStatus,
             patStatus: patStatus,
@@ -717,6 +781,8 @@ public enum DiagnosticsManager {
         let accelDispParts = [
             ("ioreg -rc GarnetAccelerator -d 3", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3"])),
             ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
+            ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
+            ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))

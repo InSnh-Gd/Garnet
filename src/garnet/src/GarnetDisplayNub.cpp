@@ -32,6 +32,7 @@
 
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -58,6 +59,7 @@ volatile UInt32      gDpmsLatch = 0;   // 0 unread, 1 off, 2 on (boot-arg garnet
 
 struct SecondaryDpmsSlot {
 	bool dpmsOff { false };
+	bool s3WasActive { false };
 	rdna4dpms::OutputKind kind { rdna4dpms::OutputKind::Unknown };
 	rdna4aux::ActiveOutput out {};
 	rdna4dpms::HdmiSavedState hdmiSaved {};
@@ -236,7 +238,7 @@ bool sec_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t la
 	return sec_dmub_submit(cookie, pkt.dw);
 }
 
-// boot-arg garnet-fb2 == 1, read and latched ONCE (first writer wins; never re-read)
+// boot-arg garnet-fb2 == 1 (or unified garnet-dual-display == 1), read and latched ONCE.
 bool fb2_latched_on() {
 	UInt32 l = gFb2Latch;
 	if (l == 0u) {
@@ -246,7 +248,7 @@ bool fb2_latched_on() {
 		l = gFb2Latch;
 		FBLOG("boot-arg garnet-fb2 %s: fbpublish is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", l == 2u ? "ENABLED" : "OFF");
 	}
-	return l == 2u;
+	return l == 2u || rdna4dcn::dualDisplayLatchedOn();
 }
 
 // ---- the ops table's hooks (GarnetDisplayOps.h) -------------------------------------------------------------------------------------------------------------------------------------------
@@ -676,7 +678,7 @@ uint32_t GarnetDisplayNub::publishVerb(GarnetDriver *owner, uint64_t arg, uint64
 		pre.pipeAdopted = rdna4disp_pipe_adopted();
 		pre.wsOpen = amdgpu::n1c_ws_is_open();
 		pre.metalNub = garnet_accel_link::ever_linked();                   // accelerator was linked earlier this boot
-		pre.m6 = rdna4m6_latched_on();                                     // 0.0.659 (M6 Stage 1a, R2): under garnet-m6 the three interlocks above are lifted (the routing guard replaces them)
+		pre.m6 = rdna4m6_latched_on() || rdna4dcn::dualDisplayLatchedOn(); // under garnet-m6 or garnet-dual-display the routing guard lifts these interlocks
 		st = rdna4fb::pre_verdict(pre);
 		FBLOG("fbpublish %llu (instance %u -> display index %u, OTG%u, DDC line %u): arg %d latched %d nub %d held %d pinned %d dev %d pipe-adopted %d ws-open %d metal-nub %d -> %u (%s)", (unsigned long long)arg, inst, index, geom.otg, geom.ddcLine,
 		      (int)pre.argOk, (int)pre.latched, (int)pre.nubExists, (int)pre.held, (int)pre.pinned, (int)pre.devOk, (int)pre.pipeAdopted, (int)pre.wsOpen, (int)pre.metalNub, st, rdna4fb::status_name(st));
@@ -765,6 +767,148 @@ uint32_t GarnetDisplayNub::publishVerb(GarnetDriver *owner, uint64_t arg, uint64
 	nub->release();                                                                   // the extra reference taken above
 	out[0] = rdna4fb::kOk;
 	return rdna4fb::kOk;
+}
+
+uint32_t GarnetDisplayNub::autoPublishSecondary(GarnetDriver *owner, uint32_t inst, const uint8_t edid[256]) {
+	(void)owner;
+	if (!rdna4dcn::dualDisplayLatchedOn()) return rdna4fb::kOff;
+	if (!edid) return rdna4fb::kBadArg;
+	const uint32_t index = garnetdisp_index_for_inst(inst);
+	GarnetDispGeom geom {};
+	if (index == 0u || !garnetdisp_geom_for_index(index, &geom)) return rdna4fb::kBadArg;
+	ensure_lock();
+	if (!gLock) return rdna4fb::kPublishFailed;
+
+	IOLockLock(gLock);
+	if (rdna4fb_nub_exists_idx(index)) {
+		IOLockUnlock(gLock);
+		return rdna4fb::kOk;
+	}
+
+	uint32_t st = rdna4fb::kPublishFailed;
+	GarnetDisplayNub *nub = nullptr;
+	do {
+		rdna4dcn::FbView v {};
+		rdna4dcn::fbView(&v, inst);
+		if (!v.devOk) { st = rdna4fb::kNoDevice; break; }
+		if (!v.held || !v.pinned) { st = rdna4fb::kNotHeld; break; }
+
+		uint32_t holdBad = 0xFFFFFFFFu;
+		uint32_t gates[RDNA4D2_GATES] {};
+		const uint32_t ls = rdna4dcn::fbLive(inst, &holdBad, gates);
+		if (ls == RDNA4D2_BUSY) { st = rdna4fb::kBusy; break; }
+		if (ls != RDNA4D2_OK) { st = rdna4fb::kNoDevice; break; }
+		st = rdna4fb::live_verdict(holdBad);
+		if (st != rdna4fb::kOk) break;
+
+		if (!garnetdisp_edid_header_ok(edid) || !garnetdisp_edid_sum_ok(edid) ||
+		    !garnetdisp_edid_sum_ok(edid + 128)) {
+			st = rdna4fb::kEdidBad;
+			break;
+		}
+		if (!rdna4fb::aperture_ok_len(v.bar0Phys, v.bar0Size, v.offA, geom.aperLen) ||
+		    !rdna4fb::len_in_alloc(geom.aperLen, v.bufBytes)) {
+			st = rdna4fb::kAperture;
+			break;
+		}
+
+		GarnetDispSnap snap {};
+		rdna4fb::snap_build_idx(&snap, index, v.bar0Phys, v.offA, v.mc[0], v.mc[1], edid);
+		if (garnetdisp_snap_valid(&snap) != GARNET_DSV_OK) {
+			st = rdna4fb::kSnapshot;
+			break;
+		}
+
+		const unsigned slot = index - 1u;
+		IOService *pci = garnet_driver_pci();
+		OSDictionary *props = OSDictionary::withCapacity(3);
+		nub = OSTypeAlloc(GarnetDisplayNub);
+		st = rdna4fb::kPublishFailed;
+		if (pci && props && nub && nub->init(props)) {
+			OSNumber *idx = OSNumber::withNumber(static_cast<uint64_t>(index), 32);
+			OSNumber *abi = OSNumber::withNumber(static_cast<uint64_t>(GARNET_DISP_ABI), 32);
+			if (idx && abi) {
+				nub->setProperty(GARNET_DISP_INDEX_KEY, idx);
+				nub->setProperty("Garnet,DisplayABI", abi);
+				gSnap[slot] = snap;
+				__atomic_store_n(&gHaveSnap[slot], 1u, __ATOMIC_RELEASE);
+				if (nub->attach(pci)) {
+					__atomic_store_n(&gNub[slot], nub, __ATOMIC_RELEASE);
+					__atomic_store_n(&gExists[slot], 1u, __ATOMIC_RELEASE);
+					st = rdna4fb::kOk;
+				} else {
+					__atomic_store_n(&gHaveSnap[slot], 0u, __ATOMIC_RELEASE);
+				}
+			}
+			if (idx) idx->release();
+			if (abi) abi->release();
+		}
+		if (props) props->release();
+		if (st == rdna4fb::kOk) nub->retain();
+	} while (false);
+
+	if (st != rdna4fb::kOk) {
+		IOLockUnlock(gLock);
+		if (nub && !rdna4fb_nub_exists_idx(index)) nub->release();
+		FBLOG("auto-dual: nub publish failed (inst %u index %u): %s",
+		      inst, index, rdna4fb::status_name(st));
+		return st;
+	}
+	IOLockUnlock(gLock);
+	FBLOG("auto-dual: published secondary GarnetDisplayNub (GarnetDisplayIndex %u, inst %u, OTG%u, %ux%u)",
+	      index, inst, geom.otg, geom.w, geom.h);
+	nub->registerService();
+	nub->release();
+	return rdna4fb::kOk;
+}
+
+void GarnetDisplayNub::publishDualDisplayProperties(GarnetDriver *owner, bool enabled,
+                                                    const char *state, const char *mode, const char *reason) {
+	if (!owner) return;
+	owner->setProperty("Garnet,DualDisplayEnabled", enabled ? kOSBooleanTrue : kOSBooleanFalse);
+	owner->setProperty("Garnet,DualDisplayState", state ? state : "unknown");
+	owner->setProperty("Garnet,DualDisplayMode", mode ? mode : "none");
+	owner->setProperty("Garnet,DualDisplayReason", reason ? reason : "unknown");
+}
+
+bool GarnetDisplayNub::setSecondaryPower(uint32_t inst, bool on) {
+	const uint32_t index = garnetdisp_index_for_inst(inst);
+	if (index < 1u || index > kNubs) return false;
+	GarnetDisplayNub *nub = __atomic_load_n(&gNub[index - 1u], __ATOMIC_ACQUIRE);
+	if (!nub) return false;
+	return op_power(nub, on ? 2u : 0u) == 0;
+}
+
+void GarnetDisplayNub::suspendSecondaryForS3() {
+	ensure_power_lock();
+	for (unsigned i = 0u; i < kNubs; ++i) {
+		GarnetDisplayNub *nub = __atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE);
+		if (!nub) continue;
+		bool needOff = false;
+		if (gPowerLock) {
+			IOLockLock(gPowerLock);
+			needOff = !gDpmsSlot[i].dpmsOff;
+			gDpmsSlot[i].s3WasActive = needOff;
+			IOLockUnlock(gPowerLock);
+		}
+		if (needOff) (void)op_power(nub, 0u);
+	}
+}
+
+void GarnetDisplayNub::resumeSecondaryAfterS3() {
+	ensure_power_lock();
+	for (unsigned i = 0u; i < kNubs; ++i) {
+		GarnetDisplayNub *nub = __atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE);
+		if (!nub) continue;
+		bool shouldWake = false;
+		if (gPowerLock) {
+			IOLockLock(gPowerLock);
+			shouldWake = gDpmsSlot[i].s3WasActive;
+			gDpmsSlot[i].s3WasActive = false;
+			IOLockUnlock(gPowerLock);
+		}
+		if (shouldWake) (void)op_power(nub, 2u);
+	}
 }
 
 IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {

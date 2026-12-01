@@ -219,6 +219,33 @@ inline CrbPlan plan_crb_distribution(uint32_t activePipeMask, uint32_t compbufSe
 	return plan;
 }
 
+// Verify live hardware CRB/DET state can safely host a secondary pipe alongside an active
+// primary pipe without starving primary below `primaryMinSegs` or exceeding 21 CRB segments.
+inline bool can_coexist_with_secondary(const Hw &hw,
+                                       uint32_t primaryPipe,
+                                       uint32_t secondaryPipe,
+                                       uint32_t secondaryMinSegs = kDisp2DetSegs,
+                                       uint32_t primaryMinSegs = kDisp2DetSegs) {
+	if (!hw.rdSeg2 || primaryPipe >= kNumPipes || secondaryPipe >= kNumPipes ||
+	    primaryPipe == secondaryPipe || secondaryMinSegs == 0u || primaryMinSegs == 0u) {
+		return false;
+	}
+	const uint32_t compRaw = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
+	const uint32_t priRaw  = hw.rdSeg2(hw.cookie, kSeg2Det0Ctrl + primaryPipe);
+	const uint32_t secRaw  = hw.rdSeg2(hw.cookie, kSeg2Det0Ctrl + secondaryPipe);
+	if (compRaw == 0xffffffffu || (compRaw & kCompbufCfgErrMask) != 0u ||
+	    priRaw == 0xffffffffu || secRaw == 0xffffffffu) {
+		return false;
+	}
+	const uint32_t compProg = compRaw & kDetSizeMask;
+	const uint32_t compCur  = (compRaw & kDetCurMask) >> kDetCurShift;
+	const uint32_t compEff  = (compProg > compCur) ? compProg : compCur;
+	const uint32_t priProg  = priRaw & kDetSizeMask;
+	const uint32_t priCur   = (priRaw & kDetCurMask) >> kDetCurShift;
+	if (priProg != priCur || priCur < primaryMinSegs) return false;
+	return (compEff + priCur + secondaryMinSegs) <= kHardwareCrbBudgetSegs;
+}
+
 // Caller owns the pipe state and must validate the target allocation against the mode.
 // COMPBUF_RESERVED_SPACE is set at CRB initialization from the pixel chunk size, not here.
 inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan) {

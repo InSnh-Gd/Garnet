@@ -25,6 +25,16 @@ class GarnetDisplayNub : public IOService {
 public:
 	// The verb `fbpublish 2` (the monitor B) / `fbpublish 1` (the monitor A, 0.0.658) (accel action 105): out[0..12] = the rdna4fb::Status and the published values; returns the status. All gating is rdna4fb::pre_verdict / live_verdict / data_verdict.
 	static uint32_t publishVerb(GarnetDriver *owner, uint64_t arg, uint64_t *out, unsigned count);
+	// Automatic secondary HDMI nub publication under garnet-dual-display=1 (default OFF).
+	// Validates the live HELD plane + DDC EDID directly and registers the matching GarnetDisplayNub.
+	static uint32_t autoPublishSecondary(GarnetDriver *owner, uint32_t inst, const uint8_t edid[256]);
+	// Publish read-only dual-display status properties on GarnetDriver for Garnet.app / garnetctl.
+	static void publishDualDisplayProperties(GarnetDriver *owner, bool enabled,
+	                                         const char *state, const char *mode, const char *reason);
+	// Parameterized secondary HDMI DPMS off/on and S3 suspend/resume helpers.
+	static bool setSecondaryPower(uint32_t inst, bool on);
+	static void suspendSecondaryForS3();
+	static void resumeSecondaryAfterS3();
 	// GarnetDriver::stop: terminate the nub if it is published (no-op otherwise).
 	static void shutdown();
 	// Drain any in-flight secondary op_power() hardware DPMS transition before sleep/shutdown/stop.

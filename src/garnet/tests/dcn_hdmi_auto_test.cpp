@@ -1,0 +1,629 @@
+// Host unit tests for automatic DP + HDMI dual-display policy, EDID/CTA/SCDC
+// mode negotiation, dynamic CRB/DET dual-pipe arbitration, parameterized HDMI
+// DPMS/HPD/S3 state machine, and primary-DP isolation on every failure path.
+#include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn41_allow_ranges.h"
+
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+int gRun = 0;
+int gFail = 0;
+
+void expect(bool cond, const char *msg) {
+	++gRun;
+	if (!cond) {
+		++gFail;
+		std::printf("FAIL: %s\n", msg);
+	}
+}
+
+void fixChecksum(uint8_t block[128]) {
+	uint32_t sum = 0u;
+	for (size_t i = 0u; i < 127u; ++i) sum += block[i];
+	block[127] = static_cast<uint8_t>((256u - (sum & 0xFFu)) & 0xFFu);
+}
+
+void writeDtd(uint8_t *d, uint32_t pclk10k, uint32_t w, uint32_t hb,
+              uint32_t h, uint32_t vb, uint32_t hso, uint32_t hsw,
+              uint32_t vso, uint32_t vsw, bool hPos, bool vPos, bool interlaced = false) {
+	std::memset(d, 0, 18u);
+	d[0] = static_cast<uint8_t>(pclk10k & 0xFFu);
+	d[1] = static_cast<uint8_t>((pclk10k >> 8) & 0xFFu);
+	d[2] = static_cast<uint8_t>(w & 0xFFu);
+	d[3] = static_cast<uint8_t>(hb & 0xFFu);
+	d[4] = static_cast<uint8_t>((((w >> 8) & 0x0Fu) << 4) | ((hb >> 8) & 0x0Fu));
+	d[5] = static_cast<uint8_t>(h & 0xFFu);
+	d[6] = static_cast<uint8_t>(vb & 0xFFu);
+	d[7] = static_cast<uint8_t>((((h >> 8) & 0x0Fu) << 4) | ((vb >> 8) & 0x0Fu));
+	d[8] = static_cast<uint8_t>(hso & 0xFFu);
+	d[9] = static_cast<uint8_t>(hsw & 0xFFu);
+	d[10] = static_cast<uint8_t>(((vso & 0x0Fu) << 4) | (vsw & 0x0Fu));
+	d[11] = static_cast<uint8_t>((((hso >> 8) & 0x03u) << 6) |
+	                             (((hsw >> 8) & 0x03u) << 4) |
+	                             (((vso >> 4) & 0x03u) << 2) |
+	                             ((vsw >> 4) & 0x03u));
+	d[17] = static_cast<uint8_t>(0x18u | (vPos ? 0x04u : 0u) | (hPos ? 0x02u : 0u) |
+	                             (interlaced ? 0x80u : 0u));
+}
+
+void initBaseEdid(uint8_t edid[256], uint8_t extCount) {
+	std::memset(edid, 0, 256u);
+	static constexpr uint8_t kHdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+	std::memcpy(edid, kHdr, 8u);
+	edid[18] = 1u;
+	edid[19] = 4u;
+	edid[20] = 0xA5u; // digital, 10 bpc panel (secondary HDMI must still cap to 8 bpc SDR)
+	edid[126] = extCount;
+}
+
+void initCtaExt(uint8_t ext[128], const std::vector<uint8_t> &dataBlocks,
+                const uint8_t *extraDtd = nullptr) {
+	std::memset(ext, 0, 128u);
+	ext[0] = 0x02u;
+	ext[1] = 0x03u;
+	const size_t dtdStart = 4u + dataBlocks.size();
+	ext[2] = static_cast<uint8_t>(dtdStart);
+	ext[3] = 0x01u;
+	if (!dataBlocks.empty()) {
+		std::memcpy(ext + 4u, dataBlocks.data(), dataBlocks.size());
+	}
+	if (extraDtd && dtdStart + 18u <= 127u) {
+		std::memcpy(ext + dtdStart, extraDtd, 18u);
+	}
+	fixChecksum(ext);
+}
+
+void appendHdmi14Vsdb(std::vector<uint8_t> &db, uint8_t maxTmdsDiv5Mhz) {
+	const uint8_t len = (maxTmdsDiv5Mhz != 0u) ? 7u : 5u;
+	db.push_back(static_cast<uint8_t>((3u << 5) | len));
+	db.push_back(0x03u);
+	db.push_back(0x0Cu);
+	db.push_back(0x00u);
+	db.push_back(0x10u);
+	db.push_back(0x00u);
+	if (maxTmdsDiv5Mhz != 0u) {
+		db.push_back(0x00u);
+		db.push_back(maxTmdsDiv5Mhz);
+	}
+}
+
+void appendHfVsdb(std::vector<uint8_t> &db, uint8_t maxTmdsDiv5Mhz, bool scdc, uint8_t frlCode) {
+	db.push_back(static_cast<uint8_t>((3u << 5) | 7u));
+	db.push_back(0xD8u);
+	db.push_back(0x5Du);
+	db.push_back(0xC4u);
+	db.push_back(0x01u); // version 1
+	db.push_back(maxTmdsDiv5Mhz);
+	db.push_back(scdc ? 0x80u : 0x00u);
+	db.push_back(static_cast<uint8_t>((frlCode & 0x0Fu) << 4));
+}
+
+void appendCtaVics(std::vector<uint8_t> &db, const std::vector<uint8_t> &vics) {
+	db.push_back(static_cast<uint8_t>((2u << 5) | static_cast<uint8_t>(vics.size())));
+	for (uint8_t v : vics) db.push_back(v);
+}
+
+struct MockCrbHw {
+	std::unordered_map<uint32_t, uint32_t> regs;
+	uint32_t maxLiveSum = 0u;
+	uint32_t deniedWrites = 0u;
+	static constexpr uint32_t kSeg2 = 0x34c0u;
+
+	void init(uint32_t compSegs, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+		regs.clear();
+		maxLiveSum = 0u;
+		deniedWrites = 0u;
+		regs[rdna4det::kSeg2CompbufCtrl] = 0x00040000u | (compSegs << 8) | compSegs;
+		regs[rdna4det::kSeg2Det0Ctrl + 0u] = (d0 << 8) | d0;
+		regs[rdna4det::kSeg2Det0Ctrl + 1u] = (d1 << 8) | d1;
+		regs[rdna4det::kSeg2Det0Ctrl + 2u] = (d2 << 8) | d2;
+		regs[rdna4det::kSeg2Det0Ctrl + 3u] = (d3 << 8) | d3;
+	}
+
+	uint32_t liveSum() const {
+		uint32_t s = (regs.at(rdna4det::kSeg2CompbufCtrl) >> 8) & 0x1Fu;
+		for (uint32_t p = 0u; p < 4u; ++p) s += regs.at(rdna4det::kSeg2Det0Ctrl + p) & 0x1Fu;
+		return s;
+	}
+
+	static bool allowed(uint32_t absDw) {
+		for (uint32_t i = 0u; i < DCN41_HARD_DENY_COUNT; ++i)
+			if (absDw >= dcn41_hard_deny[i].abs_lo && absDw <= dcn41_hard_deny[i].abs_hi) return false;
+		for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i)
+			if (absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi) return false;
+		for (uint32_t i = 0u; i < DCN41_ALLOW_RANGE_COUNT; ++i)
+			if (absDw >= dcn41_allow_ranges[i].abs_lo && absDw <= dcn41_allow_ranges[i].abs_hi) return true;
+		return false;
+	}
+
+	rdna4det::Hw hw() {
+		return rdna4det::Hw {
+			this,
+			[](void *c, uint32_t off) -> uint32_t {
+				auto *m = static_cast<MockCrbHw *>(c);
+				auto it = m->regs.find(off);
+				return (it != m->regs.end()) ? it->second : 0u;
+			},
+			[](void *c, uint32_t off, uint32_t val) -> bool {
+				auto *m = static_cast<MockCrbHw *>(c);
+				if (!allowed(kSeg2 + off)) {
+					++m->deniedWrites;
+					return false;
+				}
+				const bool isComp = (off == rdna4det::kSeg2CompbufCtrl);
+				const uint32_t req = val & rdna4det::kDetSizeMask;
+				const uint32_t hi = isComp ? (m->regs[off] & 0x80040000u) : 0u;
+				m->regs[off] = hi | (val & 0x0001001Fu) | (req << rdna4det::kDetCurShift);
+				const uint32_t sum = m->liveSum();
+				if (sum > m->maxLiveSum) m->maxLiveSum = sum;
+				return true;
+			},
+			[](void *, uint32_t) {},
+		};
+	}
+};
+
+void test_unified_policy() {
+	using namespace rdna4hdmiauto;
+
+	// Default OFF on absent, 0, or non-1 values.
+	expect(!dual_display_boot_enabled(false, 0u), "absent garnet-dual-display is OFF");
+	expect(!dual_display_boot_enabled(false, 1u), "absent with stale value 1 is OFF");
+	expect(!dual_display_boot_enabled(true, 0u), "garnet-dual-display=0 is OFF");
+	expect(!dual_display_boot_enabled(true, 2u), "garnet-dual-display=2 is OFF");
+	expect(!dual_display_boot_enabled(true, 0xFFFFFFFFu), "garnet-dual-display=0xFFFFFFFF is OFF");
+	expect(dual_display_boot_enabled(true, 1u), "garnet-dual-display=1 is ON");
+
+	expect(dual_display_latch_value(false, 1u) == kLatchOff &&
+	       dual_display_latch_value(true, 0u) == kLatchOff &&
+	       dual_display_latch_value(true, 1u) == kLatchOn &&
+	       dual_display_latch_is_on(kLatchOn) &&
+	       !dual_display_latch_is_on(kLatchOff) &&
+	       !dual_display_latch_is_on(kLatchUnset),
+	       "dual-display latch transitions strictly match boot-arg policy");
+
+	// Single-display default (all OFF): zero legacy flags implied, DET0/FAMS2 untouched.
+	const auto offFlags = effective_dual_flags(false, false, false, false, false, false, false);
+	expect(!offFlags.dualDisplay && !offFlags.disp2 && !offFlags.fb2 && !offFlags.m6 &&
+	       !offFlags.m6Flip && !offFlags.m6Flip1 && !offFlags.dmubCmd &&
+	       !offFlags.suppressSinglePipeDet0 && !offFlags.suppressSinglePipeFams2,
+	       "default OFF keeps all secondary pipelines off and leaves primary DET0/FAMS2 untouched");
+
+	// Legacy manual flags still pass through unchanged when garnet-dual-display is OFF.
+	const auto legacyFlags = effective_dual_flags(false, true, false, true, false, true, false);
+	expect(!legacyFlags.dualDisplay && legacyFlags.disp2 && !legacyFlags.fb2 &&
+	       legacyFlags.m6 && !legacyFlags.m6Flip && legacyFlags.m6Flip1 && !legacyFlags.dmubCmd &&
+	       legacyFlags.suppressSinglePipeDet0 && legacyFlags.suppressSinglePipeFams2,
+	       "legacy manual boot-args preserve exact per-arg behavior when unified flag is OFF");
+
+	// Unified garnet-dual-display=1 implies full secondary pipeline in one boot-arg.
+	const auto onFlags = effective_dual_flags(true, false, false, false, false, false, false);
+	expect(onFlags.dualDisplay && onFlags.disp2 && onFlags.fb2 && onFlags.m6 &&
+	       onFlags.m6Flip && onFlags.m6Flip1 && onFlags.dmubCmd &&
+	       onFlags.suppressSinglePipeDet0 && onFlags.suppressSinglePipeFams2,
+	       "garnet-dual-display=1 implies disp2+fb2+m6+m6flip+m6flip1+dmubcmd and suppresses single-pipe DET0/FAMS2");
+}
+
+void test_edid_scdc_mode_negotiation() {
+	using namespace rdna4hdmiauto;
+
+	// 1. 1080p60 HDMI 1.4 sink (no SCDC): negotiates 1920x1080@60 8-bit SDR TMDS.
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 1u);
+		writeDtd(edid + 54u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(edid);
+		std::vector<uint8_t> db;
+		appendCtaVics(db, { 16u, 4u });
+		appendHdmi14Vsdb(db, 60u); // 300 MHz
+		initCtaExt(edid + 128u, db);
+
+		ScdcProbe scdc {};
+		scdc.attempted = true;
+		scdc.readable = false;
+		const auto m = probe_and_select_hdmi_mode(edid, sizeof(edid), scdc, true);
+		expect(m.ok && m.reason == Reason::Ok && m.timing.width == 1920u && m.timing.height == 1080u &&
+		       m.pixelClockKhz == 148500u && m.bpc == 8u && !m.hdrEnabled && !m.dscEnabled &&
+		       m.isHdmiMode && !m.needsTmdsScrambling && !m.frlDowngraded && m.matchedAbi2Index == 2u,
+		       "1080p60 HDMI 1.4 sink negotiates 8bpc SDR RGB 4:4:4 TMDS (ABI2 index 2)");
+	}
+
+	// 2. 1440p60 HDMI sink (241.5 MHz DTD + 1080p VIC): selects 1440p60 & verifies OTG register math.
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 1u);
+		writeDtd(edid + 54u, 24150u, 2560u, 160u, 1440u, 41u, 48u, 32u, 3u, 5u, true, false);
+		fixChecksum(edid);
+		std::vector<uint8_t> db;
+		appendCtaVics(db, { 16u });
+		appendHdmi14Vsdb(db, 68u); // 340 MHz
+		initCtaExt(edid + 128u, db);
+
+		ScdcProbe scdc {};
+		const auto m = probe_and_select_hdmi_mode(edid, sizeof(edid), scdc, true);
+		expect(m.ok && m.timing.width == 2560u && m.timing.height == 1440u &&
+		       m.pixelClockKhz == 241500u && m.bpc == 8u && !m.hdrEnabled && m.matchedAbi2Index == 1u,
+		       "1440p60 HDMI sink negotiates 2560x1440@60 8bpc SDR TMDS (ABI2 index 1)");
+
+		OtgTimingWords otg {};
+		expect(otg_timing_from_mode(m.timing, &otg) &&
+		       otg.hTotal == 2719u && otg.vTotal == 1480u &&
+		       otg.hSyncA == (32u << 16) && otg.vSyncA == (5u << 16) &&
+		       otg.hBlankStartEnd == ((112u << 16) | 2672u) &&
+		       otg.vBlankStartEnd == ((38u << 16) | 1478u) &&
+		       otg.hSyncPol == 0u && otg.vSyncPol == 1u && otg.hDiv2 == 1u,
+		       "otg_timing_from_mode matches exact DCN 4.1 1440p60 register arithmetic");
+	}
+
+	// 3. 4K60 TMDS (594 MHz) + 4K120 FRL (1188 MHz) + 1080p60:
+	//    - With SCDC version >= 1 -> allows 4K60 TMDS (594 MHz, scrambling=true), refuses 4K120 FRL.
+	//    - Without readable SCDC -> caps at 340 MHz and falls back cleanly to 1080p60!
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 1u);
+		writeDtd(edid + 54u, 59400u, 3840u, 560u, 2160u, 90u, 176u, 88u, 8u, 10u, true, true);
+		fixChecksum(edid);
+		std::vector<uint8_t> db;
+		appendCtaVics(db, { 118u, 97u, 16u }); // 4K120 (1188 MHz), 4K60 (594 MHz), 1080p60 (148.5 MHz)
+		appendHdmi14Vsdb(db, 60u);             // 300 MHz
+		appendHfVsdb(db, 120u, true, 6u);      // 600 MHz TMDS + SCDC + 48G FRL
+		initCtaExt(edid + 128u, db);
+
+		ScdcProbe scdcOk { true, true, 1u, 0u, 0u };
+		const auto m4k = probe_and_select_hdmi_mode(edid, sizeof(edid), scdcOk, /*preferAbi2Profile=*/false);
+		expect(m4k.ok && m4k.timing.width == 3840u && m4k.timing.height == 2160u &&
+		       m4k.pixelClockKhz == 594000u && m4k.needsTmdsScrambling && m4k.frlDowngraded &&
+		       m4k.bpc == 8u && !m4k.hdrEnabled && !m4k.dscEnabled,
+		       "HDMI 2.0/2.1 sink with live SCDC selects 4K60 TMDS (594 MHz, scrambling) and rejects 4K120 FRL");
+
+		// With preferAbi2Profile=true, same 4K monitor selects its ABI2-compatible 1080p60 CTA VIC cleanly.
+		const auto mAbi = probe_and_select_hdmi_mode(edid, sizeof(edid), scdcOk, /*preferAbi2Profile=*/true);
+		expect(mAbi.ok && mAbi.timing.width == 1920u && mAbi.timing.height == 1080u &&
+		       mAbi.matchedAbi2Index == 2u && mAbi.frlDowngraded,
+		       "4K monitor with CTA VIC 16 cleanly selects ABI2-compatible 1080p60 when requested");
+
+		// SCDC unreadable -> ceiling drops to 340 MHz -> 4K60 refused -> falls back to 1080p60.
+		ScdcProbe scdcFail { true, false, 0u, 0u, 0u };
+		const auto mFallback = probe_and_select_hdmi_mode(edid, sizeof(edid), scdcFail, false);
+		expect(mFallback.ok && mFallback.tmdsCeilingKhz == kHdmi14TmdsCeilingKhz &&
+		       mFallback.timing.width == 1920u && mFallback.timing.height == 1080u &&
+		       !mFallback.needsTmdsScrambling,
+		       "unreadable SCDC drops ceiling to 340 MHz and falls back cleanly from 4K60 to 1080p60");
+	}
+
+	// 4. FRL-only sink (only 4K120 VIC 118, no TMDS fallback) -> fails closed with FrlUnsupported.
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 1u);
+		fixChecksum(edid);
+		std::vector<uint8_t> db;
+		appendCtaVics(db, { 118u }); // 1188 MHz only
+		appendHfVsdb(db, 120u, true, 6u);
+		initCtaExt(edid + 128u, db);
+
+		ScdcProbe scdcOk { true, true, 1u, 0u, 0u };
+		const auto m = probe_and_select_hdmi_mode(edid, sizeof(edid), scdcOk, false);
+		expect(!m.ok && m.reason == Reason::FrlUnsupported,
+		       "FRL-only sink with no <=600 MHz TMDS mode fails closed with FrlUnsupported");
+	}
+
+	// 5. DVI sink (no CTA block -> 165 MHz baseline): accepts 1080p60 (148.5 MHz), refuses 1440p60 (241.5 MHz).
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 0u);
+		writeDtd(edid + 54u, 24150u, 2560u, 160u, 1440u, 41u, 48u, 32u, 3u, 5u, true, false);
+		writeDtd(edid + 72u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(edid);
+
+		ScdcProbe scdc {};
+		const auto m = probe_and_select_hdmi_mode(edid, 128u, scdc, false);
+		expect(m.ok && !m.isHdmiMode && m.tmdsCeilingKhz == kDviBaselineTmdsKhz &&
+		       m.timing.width == 1920u && m.timing.height == 1080u,
+		       "DVI sink caps at 165 MHz, skips 241.5 MHz 1440p, and selects 1080p60 DVI-TMDS");
+	}
+
+	// 6. Bad EDID (bad header, bad checksum, null, interlaced-only) fails closed cleanly.
+	{
+		uint8_t bad[256] {};
+		ScdcProbe scdc {};
+		expect(probe_and_select_hdmi_mode(nullptr, 256u, scdc).reason == Reason::BadEdid, "null EDID -> BadEdid");
+		expect(probe_and_select_hdmi_mode(bad, 64u, scdc).reason == Reason::BadEdid, "truncated EDID -> BadEdid");
+
+		initBaseEdid(bad, 0u);
+		writeDtd(bad + 54u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(bad);
+		bad[127] ^= 0x01u; // corrupt checksum
+		expect(probe_and_select_hdmi_mode(bad, 128u, scdc).reason == Reason::BadEdid, "bad checksum -> BadEdid");
+
+		// Interlaced-only EDID -> rejected -> NoSafeMode.
+		initBaseEdid(bad, 0u);
+		writeDtd(bad + 54u, 7425u, 1920u, 280u, 540u, 22u, 88u, 44u, 2u, 5u, true, true, /*interlaced=*/true);
+		fixChecksum(bad);
+		expect(probe_and_select_hdmi_mode(bad, 128u, scdc).reason == Reason::NoSafeMode,
+		       "interlaced-only EDID fails closed with NoSafeMode");
+	}
+}
+
+void test_route_isolation_and_dmub_builders() {
+	using namespace rdna4hdmiauto;
+
+	// Non-colliding route builds exact parameterized DMUB packets; colliding routes refused.
+	SecondaryRoute sec { 2u, 3u, 3u, 3u, 3u, 3u, 2u };
+	expect(!route_conflicts_primary(sec, /*priOtg=*/0u, /*priDig=*/1u, /*priLink=*/1u, /*priHpd=*/1u),
+	       "OTG2/DIG3/PHYD/HPD3 does not collide with primary OTG0/DIG1/PHYB/HPD1");
+	expect(route_conflicts_primary(sec, 2u, 1u, 1u, 1u), "shared OTG detected as primary collision");
+	expect(route_conflicts_primary(sec, 0u, 3u, 1u, 1u), "shared DIG detected as primary collision");
+	expect(route_conflicts_primary(sec, 0u, 1u, 3u, 1u), "shared link detected as primary collision");
+	expect(route_conflicts_primary(sec, 0u, 1u, 1u, 3u), "shared HPD detected as primary collision");
+
+	// Non-default topology: primary on OTG1/DIG0/PHY0/HPD0, secondary on OTG0/DIG2/PHY2/HPD2.
+	SecondaryRoute altSec { 0u, 2u, 2u, 2u, 2u, 2u, 0u };
+	expect(!route_conflicts_primary(altSec, 1u, 0u, 0u, 0u),
+	       "arbitrary non-OTG0 primary topology allows secondary on OTG0");
+
+	HdmiNegotiatedMode mode {};
+	mode.ok = true;
+	mode.pixelClockKhz = 241500u;
+	mode.isHdmiMode = false; // DVI TMDS (mode 2)
+	rdna4dpms::DmubCmd pclk {}, enc {}, xmit {};
+	expect(build_hdmi_auto_dmub_bringup(sec, mode, &pclk, &enc, &xmit) &&
+	       pclk.dw[0] == 0x10000280u && pclk.dw[1] == 0x0024D998u &&
+	       pclk.dw[2] == 0x00022017u && pclk.dw[3] == 0x00000002u &&
+	       enc.dw[0] == 0x0C000080u && enc.dw[1] == 0x04020F03u && enc.dw[2] == 0x00005E56u &&
+	       xmit.dw[0] == 0x3C000180u && xmit.dw[1] == 0x04020103u &&
+	       xmit.dw[2] == 0x00005E56u && xmit.dw[3] == 0x000C0004u,
+	       "build_hdmi_auto_dmub_bringup generates exact hardware-verified 1440p60 DMUB commands");
+
+	// Refuses >600 MHz FRL pixel clock.
+	mode.pixelClockKhz = 1188000u;
+	expect(!build_hdmi_auto_dmub_bringup(sec, mode, &pclk, &enc, &xmit),
+	       "DMUB builder refuses unproven >600 MHz FRL clock");
+}
+
+void test_dynamic_crb_det_arbitration() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Relaxed DET0 coexistence check accepts 0x303 AND expanded 0x909 within 21-seg budget.
+	expect(det0_compatible_for_secondary(0x00000303u, 0x00040101u, 3u, 3u),
+	       "UEFI DET0=3 + compbuf=1 + sec=3 fits 21-seg budget");
+	expect(det0_compatible_for_secondary(0x00000909u, 0x00040101u, 3u, 3u),
+	       "expanded DET0=9 + compbuf=1 + sec=3 (13 <= 21) accepted safely");
+	expect(det0_compatible_for_secondary(0x00000D0Du, 0x00040505u, 3u, 3u),
+	       "exact 21-seg boundary (5 + 13 + 3 = 21) accepted");
+	expect(!det0_compatible_for_secondary(0x00000E0Eu, 0x00040505u, 3u, 3u),
+	       "over-budget (5 + 14 + 3 = 22 > 21) rejected");
+	expect(!det0_compatible_for_secondary(0x00000309u, 0x00040101u, 3u, 3u),
+	       "in-flight DET transition (req != cur) rejected");
+	expect(!det0_compatible_for_secondary(0x00000909u, 0x80040101u, 3u, 3u),
+	       "COMPBUF CONFIG_ERROR bit 31 rejected");
+	expect(!det0_compatible_for_secondary(0x00000202u, 0x00040101u, 3u, 3u),
+	       "under-minimum primary DET (< 3 segs) rejected");
+
+	// 2. Arbitrate dual-pipe CRB on non-OTG0 topology (primary=1, secondary=3) and program live mock HW.
+	{
+		DualCrbRequest req {};
+		req.primaryPipe = 1u;
+		req.secondaryPipe = 3u;
+		req.compbufSegs = 5u;
+		req.primaryMinSegs = 6u;
+		req.primaryPreferredSegs = 10u;
+		req.secondaryMinSegs = 3u;
+		req.secondaryPreferredSegs = 6u;
+		const auto alloc = arbitrate_dual_display_crb(req);
+		expect(alloc.ok && alloc.reason == Reason::Ok &&
+		       alloc.plan.compbufSegs == 5u &&
+		       alloc.plan.detSegs[0] == 0u && alloc.plan.detSegs[1] == 10u &&
+		       alloc.plan.detSegs[2] == 0u && alloc.plan.detSegs[3] == 6u &&
+		       alloc.suppressSinglePipeDet0 && alloc.suppressFams2,
+		       "dynamic CRB arbitration partitions 21 segments across arbitrary primary=1 + secondary=3");
+
+		MockCrbHw hw;
+		hw.init(1u, 3u, 9u, 3u, 3u);
+		expect(rdna4det::can_coexist_with_secondary(hw.hw(), 1u, 3u, 3u, 6u),
+		       "dcn41_det_pure::can_coexist_with_secondary validates live non-OTG0 primary");
+		expect(rdna4det::program_multi_pipe_det(hw.hw(), alloc.plan) == rdna4det::kOk &&
+		       hw.maxLiveSum <= rdna4det::kHardwareCrbBudgetSegs && hw.deniedWrites == 0u &&
+		       hw.regs[rdna4det::kSeg2Det0Ctrl + 1u] == 0x00000A0Au &&
+		       hw.regs[rdna4det::kSeg2Det0Ctrl + 3u] == 0x00000606u &&
+		       hw.regs[rdna4det::kSeg2Det0Ctrl + 0u] == 0u &&
+		       hw.regs[rdna4det::kSeg2Det0Ctrl + 2u] == 0u,
+		       "program_multi_pipe_det commits dual-pipe plan without exceeding 21 segs or allowlist");
+	}
+
+	// 3. Primary starvation prevention: primaryMin=14 + compbuf=5 + secMin=3 = 22 > 21 -> fails closed!
+	{
+		DualCrbRequest starve {};
+		starve.primaryPipe = 0u;
+		starve.secondaryPipe = 2u;
+		starve.compbufSegs = 5u;
+		starve.primaryMinSegs = 14u;
+		starve.primaryPreferredSegs = 16u;
+		starve.secondaryMinSegs = 3u;
+		starve.secondaryPreferredSegs = 3u;
+		const auto alloc = arbitrate_dual_display_crb(starve);
+		expect(!alloc.ok && alloc.reason == Reason::CrbBudgetInsufficient,
+		       "CRB arbitration fails closed instead of starving primary DP below primaryMinSegs");
+	}
+
+	// 4. Primary/secondary pipe collision rejected.
+	{
+		DualCrbRequest col {};
+		col.primaryPipe = 2u;
+		col.secondaryPipe = 2u;
+		expect(!arbitrate_dual_display_crb(col).ok &&
+		       arbitrate_dual_display_crb(col).reason == Reason::PrimaryCollision,
+		       "same primary and secondary pipe rejected as PrimaryCollision");
+	}
+}
+
+void test_dpms_hpd_s3_state_machine_and_isolation() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Default OFF: completely inert across boot, HPD, DPMS, S3.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(false);
+		expect(sm.state == DualDisplayState::Off && sm.reason == Reason::Disabled, "init(false) -> Off");
+		expect(!sm.begin_boot_probe(true, true) && sm.state == DualDisplayState::Off, "boot probe inert when OFF");
+		expect(sm.on_hpd_event(true, 1000u) == HpdAction::None && sm.state == DualDisplayState::Off, "HPD inert when OFF");
+		expect(!sm.on_s3_suspend() && sm.on_s3_resume(true, 2000u) == HpdAction::None && sm.state == DualDisplayState::Off,
+		       "S3 suspend/resume inert when OFF");
+	}
+
+	// 2. Parameterized HDMI auto DPMS admission policy.
+	{
+		SecondaryRoute sec { 2u, 3u, 3u, 3u, 3u, 3u, 2u };
+		const auto hdmiOut = active_output_for_route(sec, true);
+		const auto pOff = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
+		                                                 true, true, false, /*wantOn=*/false, /*currentlyOff=*/false, 0u);
+		expect(pOff.action == rdna4dpms::SecondaryDpmsAction::Off, "HDMI TMDS off admitted on non-primary OTG2");
+		const auto pWake = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
+		                                                  true, true, false, /*wantOn=*/true, /*currentlyOff=*/true, 0u);
+		expect(pWake.action == rdna4dpms::SecondaryDpmsAction::Wake, "HDMI TMDS wake admitted on non-primary OTG2");
+		const auto pFrl = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 1188000u,
+		                                                 true, true, false, false, false, 0u);
+		expect(pFrl.action == rdna4dpms::SecondaryDpmsAction::Refuse, "unproven >600 MHz HDMI FRL refused by DPMS planner");
+		const auto pPri = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
+		                                                 true, true, false, false, false, /*primaryOtg=*/2u);
+		expect(pPri.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses touching active primary OTG");
+		const auto pGpu = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
+		                                                 true, true, /*scanXGpuHeld=*/true, false, false, 0u);
+		expect(pGpu.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses blanking while scanX holds GPU flips");
+	}
+
+	// 3. Full lifecycle: boot unplugged -> debounced HPD plug -> Active -> DPMS off/on ->
+	//    HPD unplug teardown -> replug recovery -> S3 suspend/resume.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		expect(!sm.begin_boot_probe(true, /*hpdHigh=*/false) &&
+		       sm.state == DualDisplayState::Unplugged && sm.reason == Reason::Unplugged,
+		       "boot with HDMI unplugged stays Unplugged without faulting primary DP");
+
+		// Hotplug in at t=1000 ms -> debounced 150 ms.
+		expect(sm.on_hpd_event(true, 1000u) == HpdAction::ScheduleReprobe, "HPD high schedules debounced reprobe");
+		expect(!sm.poll_reprobe_due(1149u), "reprobe does not fire before debounce deadline");
+		expect(sm.poll_reprobe_due(1150u) && sm.state == DualDisplayState::Probing, "reprobe fires at debounce deadline");
+
+		SecondaryRoute sec { 2u, 3u, 3u, 3u, 3u, 3u, 2u };
+		HdmiNegotiatedMode okMode {};
+		okMode.ok = true;
+		okMode.reason = Reason::Ok;
+		okMode.pixelClockKhz = 241500u;
+		sm.complete_probe(sec, okMode, true, true);
+		expect(sm.state == DualDisplayState::Active && sm.reason == Reason::Ok, "probe completes -> Active");
+
+		// Redundant HPD high while already Active is a no-op (no glitch).
+		expect(sm.on_hpd_event(true, 2000u) == HpdAction::None && sm.state == DualDisplayState::Active,
+		       "spurious HPD high while Active is ignored cleanly");
+
+		// Parameterized DPMS off -> on cycle.
+		expect(sm.on_dpms_off() && sm.state == DualDisplayState::DpmsOff && sm.reason == Reason::DpmsOff,
+		       "DPMS off transitions Active -> DpmsOff");
+		expect(sm.on_dpms_on(true) && sm.state == DualDisplayState::Active && sm.reason == Reason::Ok,
+		       "DPMS on transitions DpmsOff -> Active");
+
+		// HPD unplug tears down cleanly -> Unplugged; replug recovers -> Active.
+		expect(sm.on_hpd_event(false, 3000u) == HpdAction::Teardown &&
+		       sm.state == DualDisplayState::Unplugged && sm.reason == Reason::Unplugged,
+		       "HPD unplug from Active requests Teardown and transitions to Unplugged");
+		expect(sm.on_hpd_event(true, 4000u) == HpdAction::ScheduleReprobe &&
+		       sm.poll_reprobe_due(4150u),
+		       "HPD replug triggers fresh debounced probe");
+		sm.complete_probe(sec, okMode, true, true);
+		expect(sm.state == DualDisplayState::Active, "HPD replug recovers cleanly to Active");
+
+		// S3 suspend while Active -> returns true, blocks HPD/DPMS while asleep.
+		expect(sm.on_s3_suspend() && sm.state == DualDisplayState::DpmsOff &&
+		       sm.reason == Reason::S3Suspended && sm.s3Suspended,
+		       "S3 suspend from Active requests HDMI teardown and enters S3Suspended");
+		expect(sm.on_hpd_event(false, 5000u) == HpdAction::None && !sm.on_dpms_on(true),
+		       "HPD and DPMS wake blocked while S3 suspended");
+
+		// S3 resume with monitor still connected -> schedules reprobe -> re-arms Active.
+		expect(sm.on_s3_resume(/*hpdHigh=*/true, 6000u) == HpdAction::ScheduleReprobe &&
+		       !sm.s3Suspended && sm.poll_reprobe_due(6150u),
+		       "S3 resume with HPD high schedules bounded re-probe");
+		sm.complete_probe(sec, okMode, true, true);
+		expect(sm.state == DualDisplayState::Active, "S3 resume re-arms HDMI cleanly");
+
+		// S3 suspend -> resume with monitor unplugged during sleep -> Unplugged (no fault).
+		expect(sm.on_s3_suspend(), "second S3 suspend succeeds");
+		expect(sm.on_s3_resume(/*hpdHigh=*/false, 7000u) == HpdAction::None &&
+		       sm.state == DualDisplayState::Unplugged && sm.reason == Reason::Unplugged,
+		       "S3 resume with HDMI unplugged transitions cleanly to Unplugged");
+	}
+
+	// 4. Primary DP isolation across EVERY secondary failure path + bounded failure cap.
+	{
+		const Reason failures[] = {
+			Reason::BadEdid, Reason::NoSafeMode, Reason::FrlUnsupported,
+			Reason::CrbBudgetInsufficient, Reason::PrimaryCollision,
+			Reason::DmubFailed, Reason::PipeBringupFailed, Reason::NubPublishFailed,
+		};
+		for (Reason r : failures) {
+			DualDisplayStateMachine sm {};
+			sm.init(true);
+			expect(sm.begin_boot_probe(true, true), "boot probe enters Probing");
+			HdmiNegotiatedMode badMode {};
+			badMode.ok = false;
+			badMode.reason = r;
+			sm.complete_probe({}, badMode, false, false, r);
+			expect(sm.state == DualDisplayState::Faulted && sm.reason == r,
+			       "secondary failure isolates cleanly in Faulted with exact reason");
+		}
+
+		// Failure storm cap: after maxConsecutiveFailures (3), HPD high stops retrying until unplug.
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		for (uint32_t i = 0u; i < kDefaultMaxFailures; ++i) {
+			expect(sm.on_hpd_event(true, 1000u * (i + 1u)) == HpdAction::ScheduleReprobe, "retry under cap");
+			expect(sm.poll_reprobe_due(1000u * (i + 1u) + 200u), "reprobe due");
+			sm.complete_probe({}, {}, false, false, Reason::DmubFailed);
+		}
+		expect(sm.consecutiveFailures == kDefaultMaxFailures &&
+		       sm.on_hpd_event(true, 9000u) == HpdAction::None,
+		       "consecutive failure cap suppresses infinite retry storm");
+		expect(sm.on_hpd_event(false, 9500u) == HpdAction::None && sm.consecutiveFailures == 0u &&
+		       sm.on_hpd_event(true, 10000u) == HpdAction::ScheduleReprobe,
+		       "physical unplug resets failure counter so new monitor can probe cleanly");
+	}
+
+	// 5. Distinct state and reason tokens for IORegistry telemetry.
+	{
+		std::set<std::string> states;
+		for (uint8_t s = 0u; s <= static_cast<uint8_t>(DualDisplayState::Faulted); ++s) {
+			const char *n = state_name(static_cast<DualDisplayState>(s));
+			expect(n && n[0] != '\0' && std::strcmp(n, "unknown") != 0, "valid state name");
+			states.insert(n);
+		}
+		expect(states.size() == 6u, "all 6 DualDisplayState names are distinct");
+
+		std::set<std::string> reasons;
+		for (uint8_t r = 0u; r <= static_cast<uint8_t>(Reason::Busy); ++r) {
+			const char *n = reason_name(static_cast<Reason>(r));
+			expect(n && n[0] != '\0' && std::strcmp(n, "unknown") != 0, "valid reason name");
+			reasons.insert(n);
+		}
+		expect(reasons.size() == 15u, "all 15 Reason names are distinct");
+	}
+}
+
+} // namespace
+
+int main() {
+	test_unified_policy();
+	test_edid_scdc_mode_negotiation();
+	test_route_isolation_and_dmub_builders();
+	test_dynamic_crb_det_arbitration();
+	test_dpms_hpd_s3_state_machine_and_isolation();
+	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
+	return gFail ? 1 : 0;
+}

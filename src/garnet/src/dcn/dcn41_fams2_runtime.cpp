@@ -160,7 +160,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
-	const bool disp2Active = rdna4dcn::disp2LatchedOn();
+	const bool disp2Active = rdna4dcn::disp2LatchedOn() || rdna4dcn::dualDisplayLatchedOn();
 	if (disp2Active || !params.det0Allowed) {
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;

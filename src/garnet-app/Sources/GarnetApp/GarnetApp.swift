@@ -218,6 +218,9 @@ final class GarnetAppModel: ObservableObject {
     @Published var powerOptions: OpenCoreValidator.PowerFeatureOptions = .init()
     private var powerOptionsInitializedFromConfig: Bool = false
     @Published var powerOptionsEditedByUser: Bool = false
+    @Published var experimentalDualDisplayEnabled: Bool = false
+    @Published var dualDisplayToggleResult: DualDisplayToggleResult?
+    @Published var dualDisplayToggleError: String?
 
     private let env = HostEnvironment()
 
@@ -336,6 +339,7 @@ final class GarnetAppModel: ObservableObject {
                         self.powerOptionsInitializedFromConfig = true
                     }
                 }
+                self.experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
             }
         }
     }
@@ -394,6 +398,7 @@ final class GarnetAppModel: ObservableObject {
                             self.powerOptionsInitializedFromConfig = true
                         }
                     }
+                    self.experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
                     self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") — detected \(ocPath)"
                 } else {
                     self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") (no EFI/OC/config.plist found)"
@@ -474,6 +479,8 @@ final class GarnetAppModel: ObservableObject {
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
+            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
+            dualDisplayToggleError = nil
             ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode)
         } catch {
             ocReport = nil
@@ -504,6 +511,7 @@ final class GarnetAppModel: ObservableObject {
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
+            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
             ocConfigureResult = result
             ocReport = result.report
         } catch {
@@ -524,8 +532,26 @@ final class GarnetAppModel: ObservableObject {
                 powerOptionsInitializedFromConfig = true
                 powerOptionsEditedByUser = false
             }
+            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: URL(fileURLWithPath: res.configPath))) ?? false
+            dualDisplayToggleResult = nil
+            dualDisplayToggleError = nil
         } catch {
             ocError = "Failed to restore OpenCore: \(error)"
+        }
+    }
+
+    func setExperimentalDualDisplay(_ enabled: Bool, at url: URL) {
+        dualDisplayToggleError = nil
+        do {
+            let res = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: url, enabled: enabled)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            experimentalDualDisplayEnabled = res.enabled
+            dualDisplayToggleResult = res
+            ocReport = res.report
+            appendLog("Dual Display (DP + HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+        } catch {
+            dualDisplayToggleError = "Failed to update experimental dual-display setting: \(error)"
+            appendLog("ERROR [Dual Display]: \(error)")
         }
     }
 

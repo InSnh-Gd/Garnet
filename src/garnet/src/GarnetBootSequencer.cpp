@@ -15,6 +15,7 @@
 #include "amd/native_s1c.h"
 #include "amd/amdgpu_log.h"
 #include "dcn/agdc_service.hpp"
+#include "dcn/dcn.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -294,7 +295,7 @@ garnetboot::Pre read_precheck(GarnetDriver *d) {
     p.hung      = amdgpu::n1c_hung();
     p.auxOn     = garnetboot::on_unless_zero(ap, av);
     p.dispNub   = rdna4fb_nub_exists();
-    p.m6        = rdna4m6_latched_on();
+    p.m6        = rdna4m6_latched_on() || rdna4dcn::dualDisplayLatchedOn();
     return p;
 }
 
@@ -435,6 +436,13 @@ void boot_thread_main(void *arg, wait_result_t) {
     finish_hold(d, finalState, finalReason);
     disarm_cap();
 
+    // After primary DP + AGDC + GarnetAccel arm cleanly and the boot hold is released,
+    // trigger bounded non-blocking automatic HDMI secondary bringup (inert unless garnet-dual-display=1).
+    if (d && finalState == garnetboot::State::Armed &&
+        __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) {
+        rdna4dcn::autoBringupSecondary(d);
+    }
+
     IOLockLock(gSeq.lock);
     gSeq.threadRunning = 0u;
     IOLockWakeup(gSeq.lock, &gSeq.doneEvent, false);
@@ -545,6 +553,7 @@ void garnet_boot_cancel(GarnetDriver *d) {
         finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped);
     }
     disarm_cap();
+    rdna4dcn::autoSecondaryShutdown();
 }
 
 bool garnet_boot_linking(void) {

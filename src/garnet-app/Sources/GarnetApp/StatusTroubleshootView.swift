@@ -91,6 +91,13 @@ struct StatusTroubleshootView: View {
                                 Text(st.displayPrimaryStatus ?? "unknown")
                             }
                             GridRow {
+                                Text("Dual Display (DP + HDMI):").bold()
+                                Text(st.dualDisplay.summary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundColor(dualDisplayColor(st.dualDisplay.badge))
+                                    .gridCellColumns(3)
+                            }
+                            GridRow {
                                 Text("Installed Payload:").bold()
                                 Text(st.installedVersion ?? "none")
                                 Text("Vulkan ICD:").bold()
@@ -418,6 +425,15 @@ struct StatusTroubleshootView: View {
         if status.enabled { return .green }
         if status.registered || status.embedded { return .orange }
         return .secondary
+    }
+
+    private func dualDisplayColor(_ badge: String) -> Color {
+        switch badge {
+        case "Active": return .green
+        case "Probing", "Sleep", "Unplugged": return .blue
+        case "Faulted": return .orange
+        default: return .secondary
+        }
     }
 
     private func powerBadgeColor(_ badge: String) -> Color {
