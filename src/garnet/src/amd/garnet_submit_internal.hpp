@@ -61,6 +61,7 @@ static_assert(PTEFlags::PRT_GFX12 == kPtePrt && PTEFlags::PRT_LEAF == kPtePrtLea
               "GFX12 PRT PTE encoding matches Linux amdgpu_vm.h/gmc_v12_0.c");
 static_assert(PTEFlags::DCC_GFX12 == kPteDcc, "GFX12 DCC PTE bit 58 matches Linux amdgpu_vm.h");
 static_assert(PTEFlags::FRAG_MASK == kPteFragMask && PTEFlags::FRAG_2M == kPteFrag2M, "GFX12 FRAG(9) huge-page bits match Linux amdgpu_vm.h");
+static_assert(kGttHostReserve == rdna4native::g2::kHostSysReserve, "GTT host reserve matches host_effective_cap reserve");
 
 // ---- state --------------------------------------------------------------------------------------------------------------------
 enum : uint8_t { kBoNone = 0, kBoVis = 1, kBoHi = 2, kBoGtt = 3, kBoHost = 4 };   // kBoHost: 0.0.612, an import of the caller's memory (hmd / hpages)
@@ -119,6 +120,9 @@ struct Session {
     bool      videoProbDirty;
     bool      bufferSubmitting; // session lock held; ring_put_locked records this operation before publishing its sequence
     uint64_t  gttUsed;
+    uint64_t  gttCap;
+    uint64_t  gttMaxBo;
+    uint32_t  execHint;        // last VaEnt slot that covered an IB (guarded by Session::lock)
     uint64_t  vramBytes;       // vis + hi bytes held
     uint64_t  importedBytes;   // 0.0.612: host-import bytes held (cap kImportCap, separate from the GTT cap)
     uint32_t  nBos;
@@ -206,6 +210,7 @@ bool dcc_on();
 bool hugepage_on();
 bool async_compute_on();
 uint64_t appvis_cap();
+uint64_t host_physmem_bytes();
 bool g1_holds();
 Session *sess_lock(const N1cRef &r, bool needHello);
 void session_sync_prt(Session *s);

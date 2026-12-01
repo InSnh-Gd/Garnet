@@ -1249,7 +1249,7 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
         for (uint32_t i = 0; i < v.nIbs; i++) {
             cs_ib(in, i, &va[i], &by[i]);
             const uint64_t st = va_strip(va[i]);
-            if (st < kVaFirst || (st >> 47) != ((st + by[i] - 1ull) >> 47) || !va_exec_covered(s->maps, kMaxMaps, st, by[i])) { bad = true; break; }
+            if (st < kVaFirst || (st >> 47) != ((st + by[i] - 1ull) >> 47) || !va_exec_covered_hint(s->maps, kMaxMaps, st, by[i], &s->execHint)) { bad = true; break; }
         }
         if (bad) { rc = kIOReturnBadArgument; break; }
         uint64_t fenceAddr = 0;

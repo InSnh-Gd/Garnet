@@ -57,7 +57,13 @@ constexpr uint64_t MiB = 1ull << 20;
 static void h1_check() {
     expect_u("limits: 64 MiB per BO", kImportMaxBo, 64 * MiB); expect_u("limits: 4 GiB per client (0.0.621)", kImportCap, 4096 * MiB);
     expect_u("the ABI macros agree (per BO)", RDNA4N_IMPORT_MAX_BO, kImportMaxBo); expect_u("the ABI macros agree (cap)", RDNA4N_IMPORT_CAP, kImportCap);
-    expect(kImportCap != kGttCap && kGttCap == 512 * MiB, "the import cap is separate from the 512 MiB GTT cap");
+    expect(kImportCap != kGttCapLegacy && kGttCapLegacy == 512 * MiB, "the import cap is separate from the 512 MiB legacy GTT cap");
+    {
+        const GttLimits app16 = gtt_limits(16ull << 30, false);
+        const GttLimits ws16  = gtt_limits(16ull << 30, true);
+        expect(app16.cap == 3584 * MiB && app16.maxBo == 1024 * MiB, "non-WS 16 GiB host gets 3.5 GiB GTT cap / 1 GiB max BO");
+        expect(ws16.cap == kGttCapLegacy && ws16.maxBo == kGttMaxBoLegacy, "WS 16 GiB host keeps legacy GTT cap / max BO");
+    }
     { const ImportChk c = import_check(HV, 0x1000, 0, 0, 0);            expect(c.rc == kOk && c.pages == 1 && c.gpuStripped == 0, "one page, no map: OK"); }
     { const ImportChk c = import_check(HV, 64 * MiB, 0, 0, 0);          expect(c.rc == kOk && c.pages == 16384, "exactly 64 MiB: OK"); }
     { const ImportChk c = import_check(HV, 64 * MiB + 0x1000, 0, 0, 0); expect_u("64 MiB + 4 KiB: refused (BadArg)", c.rc, kBadArg); }

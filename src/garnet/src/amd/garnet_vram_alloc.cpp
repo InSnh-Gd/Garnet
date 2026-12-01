@@ -14,7 +14,7 @@ static volatile UInt32 gHostPhysLatch;
 
 // ---- 3.5: dynamic host-system cap --------------------------------------------------------------------------------------------------------------------------
 // Latch boot_args.PhysicalMemorySize once via PE_state; 0 falls back to kSysGlobalCap. The cap is never VRAM-derived.
-static uint64_t host_physmem_bytes() {
+uint64_t host_physmem_bytes() {
     if (__atomic_load_n(&gHostPhysLatch, __ATOMIC_ACQUIRE) != 0u) return __atomic_load_n(&gHostPhysMem, __ATOMIC_ACQUIRE);
     uint64_t phys = 0ull;
     const boot_args *ba = reinterpret_cast<const boot_args *>(PE_state.bootArgs);
@@ -43,10 +43,10 @@ static void gtt_release(Bo &b) {
     if (b.hpages != nullptr) { IOFree(b.hpages, (vm_size_t)b.hpageCount * sizeof(uint64_t)); b.hpages = nullptr; b.hpageCount = 0; }
 }
 // Fix A: allocate non-contiguous 4 KiB system pages OUTSIDE gCliLock and Session::lock (avoids vm_page_find_contiguous stalls).
-static IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **mdOut, uint64_t **pagesOut, uint32_t *countOut) {
+static IOReturn gtt_alloc_pages(uint64_t size, uint64_t maxBo, IOBufferMemoryDescriptor **mdOut, uint64_t **pagesOut, uint32_t *countOut) {
     *mdOut = nullptr; *pagesOut = nullptr; *countOut = 0;
     const uint64_t nPages = size / kPage;
-    if (nPages == 0 || nPages > (kGttMaxBo / kPage)) return kIOReturnNoMemory;
+    if (nPages == 0 || nPages > (maxBo / kPage)) return kIOReturnNoMemory;
     IOBufferMemoryDescriptor *gmd = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryMapperNone, (vm_size_t)size, (vm_offset_t)kPage);
     if (gmd == nullptr) return kIOReturnNoMemory;
@@ -65,7 +65,7 @@ static IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **mdOut,
             return (uint64_t)pa;
         }
     } seg { gmd };
-    const uint32_t crc = collect_pages(seg, size, pages, kGttMaxBo / kPage);
+    const uint32_t crc = collect_pages(seg, size, pages, maxBo / kPage);
     if (crc != kOk) {
         IOFree(pages, (vm_size_t)(nPages * sizeof(uint64_t)));
         gmd->complete(); gmd->release();
@@ -165,13 +165,15 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     uint64_t *gpages = nullptr;
     uint32_t gpageCount = 0u;
     if (p.kind != kPlaceVis) {
-        if (p.size > kGttMaxBo) return kIOReturnNoMemory;
         Session *s0 = sess_peek(ref);
         if (s0 == nullptr || !__atomic_load_n(&s0->hello, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
         seq0 = __atomic_load_n(&s0->id, __ATOMIC_ACQUIRE);
         multi0 = multi_on();
         ws0 = s0->ws;
-        if (would_exceed(__atomic_load_n(&s0->gttUsed, __ATOMIC_RELAXED), p.size, kGttCap)) return kIOReturnNoMemory;
+        const uint64_t gttCap0 = s0->gttCap ? s0->gttCap : kGttCapLegacy;
+        const uint64_t gttMaxBo0 = s0->gttMaxBo ? s0->gttMaxBo : kGttMaxBoLegacy;
+        if (p.size > gttMaxBo0) return kIOReturnNoMemory;
+        if (would_exceed(__atomic_load_n(&s0->gttUsed, __ATOMIC_RELAXED), p.size, gttCap0)) return kIOReturnNoMemory;
         if (multi0 && !ws0) {
             IOLockLock(gCliLock);
             const uint64_t hcap = host_cap_now();
@@ -187,7 +189,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             gttReserved = true;
             IOLockUnlock(gCliLock);
         }
-        const IOReturn grc = gtt_alloc_pages(p.size, &gmd, &gpages, &gpageCount);
+        const IOReturn grc = gtt_alloc_pages(p.size, gttMaxBo0, &gmd, &gpages, &gpageCount);
         if (grc != kIOReturnSuccess) {
             sys_pending_rollback(gttReserved, p.size);
             return grc;
@@ -273,7 +275,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             if (multi && !s->ws) { b.budgeted = 1u; gVramOthers += p.size; }
         } else {
             if (!session_unchanged(seq0, s->id) || multi != multi0 || s->ws != ws0) { rc = kIOReturnNotReady; break; }
-            if (p.size > kGttMaxBo || would_exceed(s->gttUsed, p.size, kGttCap)) { rc = kIOReturnNoMemory; break; }
+            if (p.size > s->gttMaxBo || would_exceed(s->gttUsed, p.size, s->gttCap)) { rc = kIOReturnNoMemory; break; }
             b.kind = kBoGtt; b.gmd = gmd; b.hpages = gpages; b.hpageCount = gpageCount;
             s->gttUsed += p.size;
             if (multi) {

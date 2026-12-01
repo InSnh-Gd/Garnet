@@ -663,7 +663,7 @@ static void u12_pins(const std::string &root) {
     expect_u("ONE builder call and ONE put of a built Submit in each of the two submit paths: ring_submit and (0.0.650, G5) ring_submit_app_g5 (0.0.627: G1's hang IB and probe IB go through ring_submit too)", count_of(eng, "build_submit(gSubmitBuf") + count_of(eng, "ring_put_locked(gSubmitBuf, n, seq,"), 4);
     expect_u("ring_submit callers: Submit (0.0.650: the OFF branch and WindowServer's branch) + G1's hang IB + G1's probe IB", count_of(eng, "ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)") + count_of(eng, "ring_submit(&gSess, &va, &by, 1u, false, 0ull, &seq)"), 4);
     expect(eng.find("resolve_fence(s, v.fenceHandle") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the fence target is resolved BEFORE the ring is touched");
-    expect(eng.find("va_exec_covered(s->maps") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the IB coverage check is BEFORE the ring is touched");
+    expect(eng.find("va_exec_covered_hint(s->maps") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the IB coverage check is BEFORE the ring is touched");
     expect(eng.find("const uint32_t gate = gpu_gate(s);", eng.find("IOReturn n1c_submit(")) < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "Submit takes the HUNG gate first");
     expect(eng.find("cs_parse(in, size, &v,") < eng.find("IOLockLock(gCliLock);", eng.find("IOReturn n1c_submit(")), "the chunk is parsed before the lock");
     expect(eng.find("wb_bus + kWbOffsetNativeSeq") != std::string::npos, "the seqno slot address is the WB page + the slot offset");
@@ -1012,9 +1012,103 @@ static void u16_async_compute() {
     expect_u("too-small buffer rejected", build_compute_submit(o, 23u, va, by, 2u, 11u, true, fAddr, tagSeq, sAddr, rawSeq), 0u);
 }
 
+static void u17_gtt_limits_and_exec_hint() {
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t GiB = 1ull << 30;
+
+    // Legacy caps for WindowServer and unknown physMemBytes == 0.
+    for (uint64_t phys : { 0 * GiB, 4 * GiB, 8 * GiB, 16 * GiB, 32 * GiB, 64 * GiB }) {
+        const GttLimits wsLim = gtt_limits(phys, true);
+        expect(wsLim.cap == kGttCapLegacy && wsLim.maxBo == kGttMaxBoLegacy,
+               "WS session always keeps legacy GTT limits (512 MiB / 64 MiB)");
+    }
+    const GttLimits z = gtt_limits(0ull, false);
+    expect(z.cap == kGttCapLegacy && z.maxBo == kGttMaxBoLegacy, "physMem == 0 keeps legacy GTT limits");
+
+    // Non-WS table bounded from physMemBytes.
+    const GttLimits g4  = gtt_limits(4 * GiB, false);
+    const GttLimits g8  = gtt_limits(8 * GiB, false);
+    const GttLimits g16 = gtt_limits(16 * GiB, false);
+    const GttLimits g32 = gtt_limits(32 * GiB, false);
+    const GttLimits g64 = gtt_limits(64 * GiB, false);
+    expect(g4.cap == kGttCapLegacy && g4.maxBo == 256 * MiB, "4 GiB host caps GTT at 512 MiB");
+    expect(g8.cap == 1536 * MiB && g8.maxBo == 768 * MiB, "8 GiB host -> 1.5 GiB / 768 MiB");
+    expect(g16.cap == 3584 * MiB && g16.maxBo == 1024 * MiB, "16 GiB host -> 3.5 GiB / 1 GiB");
+    expect(g32.cap == 4 * GiB && g32.maxBo == 1024 * MiB, "32 GiB host -> 4 GiB / 1 GiB");
+    expect(g64.cap == 4 * GiB && g64.maxBo == 1024 * MiB, "64 GiB host stays clamped at 4 GiB / 1 GiB");
+
+    // Monotonicity and cap <= host_effective_cap across 4 GiB..128 GiB.
+    GttLimits prev = gtt_limits(4 * GiB, false);
+    for (uint64_t phys = 4 * GiB; phys <= 128 * GiB; phys += 256 * MiB) {
+        const GttLimits cur = gtt_limits(phys, false);
+        const uint64_t eff = phys - kGttHostReserve;
+        expect(cur.cap >= prev.cap && cur.maxBo >= prev.maxBo, "gtt_limits monotonic in physMem");
+        expect(cur.cap <= eff && cur.maxBo <= cur.cap, "gtt_limits cap <= host_effective_cap and maxBo <= cap");
+        expect((cur.cap & ((2 * MiB) - 1ull)) == 0ull && (cur.maxBo & ((2 * MiB) - 1ull)) == 0ull,
+               "gtt_limits values stay 2 MiB aligned");
+        prev = cur;
+    }
+
+    // Randomized equivalence of va_exec_covered_hint vs va_exec_covered, including stale hints after unmap.
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ull;
+    };
+    constexpr uint32_t kN = 32u;
+    bool allMatch = true;
+    uint32_t hintHitsVerified = 0u;
+    for (int trial = 0; trial < 200; ++trial) {
+        VaEnt maps[kN] {};
+        uint64_t cursor = kVaFirst;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            if ((next_u64() & 3u) == 0u) cursor += ((next_u64() % 4u) + 1u) * kPage; // gap
+            const uint64_t sz = ((next_u64() % 6u) + 1u) * kPage;
+            const uint32_t kind = static_cast<uint32_t>(next_u64() % 5u);
+            uint32_t fl = kIbNeedFlags;
+            uint32_t h  = i + 1u;
+            if (kind == 1u) fl = RDNA4N_VM_PAGE_READABLE;
+            else if (kind == 2u) fl = RDNA4N_VM_PAGE_EXECUTABLE;
+            else if (kind == 3u) { fl = RDNA4N_VM_PAGE_PRT; h = 0u; }
+            const uint32_t slot = static_cast<uint32_t>(next_u64() % kN);
+            if (!va_ent_used(maps[slot])) {
+                maps[slot] = VaEnt{ cursor, sz, 0ull, h, fl };
+            }
+            cursor += sz;
+        }
+        uint32_t hint = (trial % 3 == 0) ? 0u : (trial % 3 == 1 ? kN + 7u : kN - 1u);
+        for (int q = 0; q < 60; ++q) {
+            if (q == 20 || q == 40) {
+                // Force stale hint by unmapping the hinted slot or replacing it with non-EXEC/PRT.
+                if (hint < kN && va_ent_used(maps[hint])) {
+                    if (q == 20) maps[hint] = VaEnt{};
+                    else maps[hint].flags = RDNA4N_VM_PAGE_READABLE;
+                }
+            }
+            uint64_t st = kVaFirst + (next_u64() % 64u) * 512ull;
+            uint32_t by = static_cast<uint32_t>((next_u64() % 12u) * 1024u);
+            if (q == 55) { st = ~0ull - 16ull; by = 64u; } // overflow edge
+            const bool ref = va_exec_covered(maps, kN, st, by);
+            const bool got = va_exec_covered_hint(maps, kN, st, by, (q == 56) ? nullptr : &hint);
+            if (ref != got) { allMatch = false; break; }
+            if (got && q != 56) {
+                // Immediate repeat query must hit with the cached hint and still agree.
+                const uint32_t savedHint = hint;
+                if (va_exec_covered_hint(maps, kN, st, by, &hint) != ref) { allMatch = false; break; }
+                if (savedHint < kN && maps[savedHint].start <= st &&
+                    (uint64_t)by <= maps[savedHint].size - (st - maps[savedHint].start)) {
+                    ++hintHitsVerified;
+                }
+            }
+        }
+    }
+    expect(allMatch, "va_exec_covered_hint matches va_exec_covered across randomized maps and stale hints");
+    expect(hintHitsVerified > 100u, "va_exec_covered_hint caches hit index on repeated single-entry queries");
+}
+
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
-    u1_abi(); u2_place(); u3_gemva(); u4_tables(); u5_vamap(); u6_pt(); u7_cs(); u8_ring(); u9_hang(); u10_wait(); u11_submit(); u13_review(); u14_gfx12_dcc(); u15_huge_2m(); u16_async_compute(); u12_pins(root);
+    u1_abi(); u2_place(); u3_gemva(); u4_tables(); u5_vamap(); u6_pt(); u7_cs(); u8_ring(); u9_hang(); u10_wait(); u11_submit(); u13_review(); u14_gfx12_dcc(); u15_huge_2m(); u16_async_compute(); u17_gtt_limits_and_exec_hint(); u12_pins(root);
     std::printf("native_s1c_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

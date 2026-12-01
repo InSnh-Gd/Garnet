@@ -250,7 +250,7 @@ static void s5_source_pins(const std::string &root) {
     const std::string abi = slurp(K + "src/GarnetNativeABI.h");
     expect(!eng.empty() && !g2h.empty() && !hi.empty() && !abi.empty(), "the kernel sources are readable from the root given");
 
-    const std::string phys = fn_body(eng, "static uint64_t host_physmem_bytes() {");
+    const std::string phys = fn_body(eng, "uint64_t host_physmem_bytes() {");
     expect(!phys.empty() && phys.find("PE_state.bootArgs") != std::string::npos && phys.find("PhysicalMemorySize") != std::string::npos,
            "host memory comes from the current MacKernelSDK boot record");
     expect(phys.find("vram_alloc") == std::string::npos && phys.find("vram_total") == std::string::npos && phys.find("gmc.") == std::string::npos,
@@ -340,7 +340,7 @@ static void s5_source_pins(const std::string &root) {
     const std::string gttAlloc = fn_body(eng, "static IOReturn gtt_alloc_pages(");
     expect(create.find("const uint64_t hcap = host_cap_now();") != std::string::npos &&
            create.find("host_reserve_ok(gSysHeld, gSysPending, p.size, hcap)") != std::string::npos &&
-           create.find("gtt_alloc_pages(p.size, &gmd, &gpages, &gpageCount)") != std::string::npos &&
+           create.find("gtt_alloc_pages(p.size, gttMaxBo0, &gmd, &gpages, &gpageCount)") != std::string::npos &&
            create.find("host_commit(gSysHeld, gSysPending, p.size)") != std::string::npos &&
            create.find("sys_pending_rollback(gttReserved, p.size)") != std::string::npos &&
            create.find("kIOMemoryPhysicallyContiguous") == std::string::npos &&

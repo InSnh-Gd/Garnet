@@ -769,7 +769,7 @@ static void t12_pins(const std::string &root) {
     expect(in_order(fn_body(eng, "static bool g2_recover("), { "const bool ok = recovery_ok(r == kIOReturnSuccess, put, ret);", "gG2.recoveries++;", "else gG2.failed++;" }), "R3: every attempt is counted");
     // R4
     const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
-    expect(in_order(bc, { "host_reserve_ok(gSysHeld, gSysPending, p.size, hcap)", "gtt_alloc_pages(p.size, &gmd, &gpages, &gpageCount)", "would_exceed(s->gttUsed, p.size, kGttCap)", "host_commit(gSysHeld, gSysPending, p.size)" }),
+    expect(in_order(bc, { "host_reserve_ok(gSysHeld, gSysPending, p.size, hcap)", "gtt_alloc_pages(p.size, gttMaxBo0, &gmd, &gpages, &gpageCount)", "would_exceed(s->gttUsed, p.size, s->gttCap)", "host_commit(gSysHeld, gSysPending, p.size)" }),
            "R4: BoCreate (GTT): pre-lock reservation (held+pending), non-contiguous page allocation outside locks, authoritative commit (dynamic host cap, never VRAM-derived)");
     expect(bc.find("host_cap_now()") != std::string::npos && bc.find("sat_add(gSysHeld, gSysPending)") != std::string::npos, "R4: BoCreate includes in-flight import reservations (held+pending) in the host-budget gate");
     expect(bc.find("kIOMemoryPhysicallyContiguous") == std::string::npos, "Fix A: n1c_bo_create never allocates physically contiguous GTT pages");

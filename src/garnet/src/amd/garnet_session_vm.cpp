@@ -307,6 +307,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         }
         rdna4native::g2::sess_wipe_keep_lock(s);
         s->slot = slot; s->vmid = vmid; s->ws = ws; s->pinnedVmid = pinnedVmid; s->tlbSeq = 1ull;
+        const GttLimits gl = gtt_limits(host_physmem_bytes(), ws);
+        s->gttCap = gl.cap; s->gttMaxBo = gl.maxBo;
         s->faultAtOpen = fault_snap("open", slot);   // R5: read only
         s->pagesInBlk = 4u;   // forces the first block
         PtMem mem{ s };
@@ -615,7 +617,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     IOLockUnlock(gCliLock);
     o->vram_vis_total = visTotal; o->vram_vis_free = visFree;
     o->vram_hi_total = hiTotal; o->vram_hi_free = hiFree;
-    o->gtt_cap = kGttCap; o->gtt_used = s->gttUsed; o->gtt_max_bo = kGttMaxBo;
+    o->gtt_cap = s->gttCap; o->gtt_used = s->gttUsed; o->gtt_max_bo = s->gttMaxBo;
     o->pt_cap = kPtCap; o->pt_used = (uint64_t)s->nblk * kArenaBlockBytes;
     o->reserved[0] = (uint32_t)(gWc & 0xFFFFFFFFu); o->reserved[1] = (uint32_t)(gWc >> 32);   // the native write counter (a diagnostic; the contract leaves reserved[] unused)
     o->reserved[2] = RDNA4N_ABI_MINOR;                                                          // ABI 1.1 (0.0.603): the minor

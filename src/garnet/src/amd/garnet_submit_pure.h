@@ -30,8 +30,22 @@ constexpr uint32_t kNotPermitted = 0xe00002e2u, kTimeout = 0xe00002d6u, kAborted
 constexpr uint64_t kPage       = 4096ull;
 constexpr uint64_t kMaxAlign   = 2ull << 20;
 constexpr uint64_t kMaxBoBytes = 1ull << 40;        // overflow guard only; real limits are the pools
-constexpr uint64_t kGttCap     = 512ull << 20;      // per client
-constexpr uint64_t kGttMaxBo   = 64ull << 20;
+constexpr uint64_t kGttCapLegacy   = 512ull << 20;      // legacy / WindowServer per-client GTT cap
+constexpr uint64_t kGttMaxBoLegacy = 64ull << 20;
+constexpr uint64_t kGttCap         = kGttCapLegacy;
+constexpr uint64_t kGttMaxBo       = kGttMaxBoLegacy;
+constexpr uint64_t kGttHostReserve = 2ull << 30;        // matches rdna4native::g2::kHostSysReserve
+
+struct GttLimits { uint64_t cap, maxBo; };
+constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
+    if (ws || physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
+    const uint64_t eff = physMemBytes > kGttHostReserve ? (physMemBytes - kGttHostReserve) : 0ull;
+    const uint64_t q   = (eff / 4ull) & ~((2ull << 20) - 1ull);
+    const uint64_t cap = q < kGttCapLegacy ? kGttCapLegacy : (q > (4ull << 30) ? (4ull << 30) : q);
+    const uint64_t boQ = (cap / 2ull) & ~((2ull << 20) - 1ull);
+    const uint64_t bo  = boQ < kGttMaxBoLegacy ? kGttMaxBoLegacy : (boQ > (1ull << 30) ? (1ull << 30) : boQ);
+    return GttLimits{ cap, bo };
+}
 constexpr uint64_t kPtCap      = 32ull << 20;       // page-table bytes per client
 constexpr uint32_t kMaxMaps    = 4096u;
 constexpr uint64_t kVaFirst    = 0x10000ull;
@@ -226,6 +240,35 @@ inline bool va_exec_covered(const VaEnt *t, uint32_t n, uint64_t start, uint64_t
         cur = t[hit].start + t[hit].size;
     }
     return cur >= end;
+}
+inline bool va_exec_covered_hint(const VaEnt *t, uint32_t n, uint64_t start, uint32_t bytes, uint32_t *hint) {
+    if (bytes == 0u) return false;
+    const uint64_t end = start + (uint64_t)bytes;
+    if (end < start) return false;
+    if (hint != nullptr && *hint < n) {
+        const VaEnt &e = t[*hint];
+        if (va_ent_used(e) && e.handle != 0u && (e.flags & RDNA4N_VM_PAGE_PRT) == 0u &&
+            (e.flags & kIbNeedFlags) == kIbNeedFlags && e.start <= start) {
+            const uint64_t off = start - e.start;
+            if (off <= e.size && (uint64_t)bytes <= e.size - off) return true;
+        }
+    }
+    uint64_t cur = start;
+    int firstHit = -1;
+    for (uint32_t guard = 0; cur < end && guard <= n; guard++) {
+        int hit = -1;
+        for (uint32_t i = 0; i < n; i++)
+            if (va_ent_used(t[i]) && t[i].start <= cur && cur < t[i].start + t[i].size) { hit = (int)i; break; }
+        if (hit < 0 || t[hit].handle == 0u || (t[hit].flags & RDNA4N_VM_PAGE_PRT) != 0u ||
+            (t[hit].flags & kIbNeedFlags) != kIbNeedFlags) return false;
+        if (firstHit < 0) firstHit = hit;
+        cur = t[hit].start + t[hit].size;
+    }
+    if (cur >= end) {
+        if (hint != nullptr && firstHit >= 0) *hint = (uint32_t)firstHit;
+        return true;
+    }
+    return false;
 }
 
 // ---- PRT tracking and partial-overlap interval splitting (ABI 1.13) -----------------------------------------------------------
