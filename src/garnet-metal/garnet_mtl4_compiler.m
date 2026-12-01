@@ -940,7 +940,7 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
                         offset:(NSUInteger *)offsetOut
                           rank:(size_t *)rankOut
                      elemBytes:(unsigned *)elemBytesOut
-                       extents:(int64_t[RDNA4_TENSOR_MAX_RANK])extentsOut
+                       extents:(int64_t *)extentsOut
                         layout:(rdna4_tensor_layout *)layoutOut {
     if ([_backing device] != device || [_backing isAliasable]) return NO;
     const NSUInteger rank = _descriptor.dimensions.rank;
@@ -960,7 +960,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_tensor_copy_info(
     id<MTLTensor> tensor, id<MTLDevice> device,
     RDNA4Buffer * _Nullable * _Nonnull backingOut, NSUInteger *offsetOut,
     size_t *rankOut, unsigned *elemBytesOut,
-    int64_t extentsOut[RDNA4_TENSOR_MAX_RANK], rdna4_tensor_layout *layoutOut) API_AVAILABLE(macos(26.0)) {
+    int64_t *extentsOut, rdna4_tensor_layout *layoutOut) API_AVAILABLE(macos(26.0)) {
     if (![tensor isKindOfClass:RDNA4Tensor.class]) return NO;
     return [(RDNA4Tensor *)tensor rdna4CopyInfoForDevice:device backing:backingOut offset:offsetOut
                                                     rank:rankOut elemBytes:elemBytesOut
