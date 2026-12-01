@@ -46,9 +46,10 @@ static uint32_t garnet_provider_index(IOService *nub) {
 
 bool GarnetFramebuffer::start(IOService *provider) {
 	GARNET_AUX_ENTER(false);
-	uint32_t wsv = 0, m6v = 0;
+	uint32_t wsv = 0, m6v = 0, ddv = 0;
 	const bool metalWsArg = metal_ws_on(PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv)), wsv);
-	const bool m6On = m6_on(PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v)), m6v);
+	const bool m6On = m6_on(PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v)), m6v) ||
+	                  m6_on(PE_parse_boot_argn("garnet-dual-display", &ddv, sizeof(ddv)), ddv);
 	const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);
 	const bool isNub = garnet_is_class(provider, GARNET_DISP_NUB_CLASS);
 	const bool layoutOk = !metalWs && isNub && garnet_layout_gate();         // the runtime layout gate runs HERE too: on an fb2 boot no accelerator is probed (the gate's other caller), and the framebuffer must never start unproven

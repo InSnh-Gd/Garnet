@@ -2401,6 +2401,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 	}
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
 		__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+		rdna4dcn::autoSecondarySuspendForS3(self);
 		garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
 		garnet_primary_fb_disarm_fams2_for_sleep(self);
 		rdna4dcn::dmubHandoffSuspend();
@@ -2431,6 +2432,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		garnet_primary_fb_notify_sleep(self, true);
 	} else if (recoverDisplay) {
 		garnet_primary_fb_notify_wake(self);
+		rdna4dcn::autoSecondaryResumeFromS3(self);
 		if (self->thmBaseDword != 0u && !self->dev.graphicsPowerQuarantined()) {
 			__atomic_store_n(&self->thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 		}
@@ -2489,6 +2491,7 @@ bool GarnetDriver::registerFramebufferPowerChild(IOService *fb) {
 
 void GarnetDriver::s3QuiesceDisplayHook() {
 	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+	rdna4dcn::autoSecondarySuspendForS3(this);
 	garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
 	garnet_primary_fb_disarm_fams2_for_sleep(this);
 	rdna4dcn::dmubHandoffSuspend();
@@ -2499,6 +2502,7 @@ void GarnetDriver::s3RestoreDisplayHook() {
 	garnet_primary_fb_resume_system_transitions();
 	rdna4dcn::handoffDalDmub(this);
 	garnet_primary_fb_notify_wake(this);
+	rdna4dcn::autoSecondaryResumeFromS3(this);
 	if (thmBaseDword != 0u && !s3WakeQuarantined && !dev.graphicsPowerQuarantined()) {
 		__atomic_store_n(&thmTelemetryReady, 1u, __ATOMIC_RELEASE);
 	}

@@ -577,32 +577,35 @@ bool rdna4disp_latched_on(void) {
 
 // 0.0.659 (M6 Stage 1a): boot-arg garnet-m6 == 1, read and latched ONCE (first writer wins, never re-read). Default OFF: with it absent every M6 branch of the flows is skipped and the code is 0.0.658's.
 bool rdna4m6_latched_on(void) {
-    return rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6Latch, []() -> uint32_t {
+    const bool on = rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6Latch, []() -> uint32_t {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-m6", &v, sizeof(v));
         DLOG("boot-arg garnet-m6 %s: the multi-display routing (R1-R5 lifted, the routing guard) is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4m6::latch_is_on(rdna4m6::latch_value(present, v)) ? "ENABLED" : "OFF");
         return rdna4m6::latch_value(present, v);
     }));
+    return on || rdna4dcn::dualDisplayLatchedOn();
 }
 
 // 0.0.661 (M6 Stage 1b): boot-arg garnet-m6flip == 1, read and latched ONCE (first writer wins, never re-read). Default OFF. Every Stage-1b path (selectors 22..26, the flip-side notes, the Stage-1b CLI report) asks this AND garnet-m6.
 bool rdna4m6flip_latched_on(void) {
-    return rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6FlipLatch, []() -> uint32_t {
+    const bool on = rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6FlipLatch, []() -> uint32_t {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-m6flip", &v, sizeof(v));
         DLOG("boot-arg garnet-m6flip %s: instance 2's GPU-composited scanout (ABI 1.11 selectors 22..26) is %s for this boot (it also needs garnet-m6=1)", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4m6::latch_is_on(rdna4m6::latch_value(present, v)) ? "ENABLED" : "OFF");
         return rdna4m6::latch_value(present, v);
     }));
+    return on || rdna4dcn::dualDisplayLatchedOn();
 }
 // 0.0.662 (M6 Stage 2): boot-arg garnet-m6flip1 == 1, read and latched ONCE (first writer wins, never re-read). Default OFF. INSTANCE 1 (the monitor A's HUBP1 / OTG1 scanout) needs ALL THREE latches (garnet-m6, garnet-m6flip, garnet-m6flip1); with this one OFF a request
 // for instance 1 is answered exactly as 0.0.661 answered it (kIOReturnBadArgument) and nothing of instance 1 exists.
 bool rdna4m6flip1_latched_on(void) {
-    return rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6Flip1Latch, []() -> uint32_t {
+    const bool on = rdna4m6::latch_is_on(rdna4m6::latch_get(&gM6Flip1Latch, []() -> uint32_t {
         uint32_t v = 0;
         const bool present = PE_parse_boot_argn("garnet-m6flip1", &v, sizeof(v));
         DLOG("boot-arg garnet-m6flip1 %s: instance 1's (the monitor A's) GPU-composited scanout (ABI 1.12) is %s for this boot (it also needs garnet-m6=1 and garnet-m6flip=1)", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4m6::latch_is_on(rdna4m6::latch_value(present, v)) ? "ENABLED" : "OFF");
         return rdna4m6::latch_value(present, v);
     }));
+    return on || rdna4dcn::dualDisplayLatchedOn();
 }
 // 0.0.661 (R2): the generation of the LAST PUBLISHED table (PubGate::pubGen), never the request count: Status2 reports it, the bundle compares it with the generation inside the blob it read.
 uint32_t rdna4disp_m6_gen(void) { return (rdna4m6_latched_on() && rdna4m6flip_latched_on()) ? __atomic_load_n(&gD.m6Pub.pubGen, __ATOMIC_ACQUIRE) : 0u; }

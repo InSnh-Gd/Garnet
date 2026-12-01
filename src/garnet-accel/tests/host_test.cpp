@@ -108,12 +108,14 @@ static void a1_source(const std::string &root) {
         expect(sfam < spr && spr < ssp && ssp < sunw && sunw < sreg, "ORDER in start: family start < pre_register < start_plan < unwind stop < registerService");
         expect(s.find("if (p.unwind)") != std::string::npos && s.find("if (p.unwind)") < sunw, "start unwinds via IOGraphicsAccelerator2::stop when start_plan requests unwind");
     }
-    {   // the kill switch reads garnet-aux; GarnetFramebuffer reads garnet-metal-ws, garnet-m6, and garnet-s3 (initForPM only)
-        expect_u("the aux kext reads exactly four boot-args (garnet-aux, garnet-metal-ws, garnet-m6, garnet-s3)", count_of(src, "PE_parse_boot_argn("), 4);
+    {   // the kill switch reads garnet-aux; GarnetFramebuffer reads garnet-metal-ws, garnet-m6, garnet-dual-display, and garnet-s3 (initForPM only)
+        expect_u("the aux kext reads exactly five boot-args (garnet-aux, garnet-metal-ws, garnet-m6, garnet-dual-display, garnet-s3)", count_of(src, "PE_parse_boot_argn("), 5);
         expect(src.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-s3\"") == 1, "garnet-s3 is read at ONE site");
         { const std::string b = body_of(src, "void GarnetFramebuffer::initForPM() {"); expect(b.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos, "garnet-s3 is read by GarnetFramebuffer::initForPM only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-m6\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-m6\"") == 1, "the third is garnet-m6, read at ONE site");
         { const std::string b = body_of(src, "bool GarnetFramebuffer::start("); expect(b.find("PE_parse_boot_argn(\"garnet-m6\"") != std::string::npos, "garnet-m6 is read by GarnetFramebuffer::start only"); }
+        expect(src.find("PE_parse_boot_argn(\"garnet-dual-display\"") != std::string::npos && count_of(src, "PE_parse_boot_argn(\"garnet-dual-display\"") == 1, "garnet-dual-display is read at ONE site");
+        { const std::string b = body_of(src, "bool GarnetFramebuffer::start("); expect(b.find("PE_parse_boot_argn(\"garnet-dual-display\"") != std::string::npos, "garnet-dual-display is read by GarnetFramebuffer::start only"); }
         expect(src.find("PE_parse_boot_argn(\"garnet-aux\"") != std::string::npos, "one is garnet-aux");
         expect(src.find("PE_parse_boot_argn(\"garnet-metal-ws\"") != std::string::npos, "the other is garnet-metal-ws");
         { const std::string b = body_of(src, "bool GarnetFramebuffer::start("); expect(b.find("PE_parse_boot_argn(\"garnet-metal-ws\"") != std::string::npos, "garnet-metal-ws is read by GarnetFramebuffer::start"); }
@@ -595,10 +597,10 @@ static void a8_framebuffer(const std::string &root) {
       expect(ks < ws && ws < nb && nb < lg && lg < go && go < oc && oc < sn && sn < sv && sv < vd && vd < rf && rf < sup, "ORDER in GarnetFramebuffer::start: kill switch < metal-ws < nub class < RUNTIME LAYOUT GATE < ops < snapshot < validation < verdict < refuse < IOFramebuffer::start");
       expect(b.find("layoutOk ? garnet_get_dops(provider) : nullptr") != std::string::npos && b.find("layoutOk ? garnetdisp_ops_check_for(o, pidx)") != std::string::npos && b.find("ov == GARNET_DOV_OK ? o->snapshot(") != std::string::npos, "the ops are fetched only after the layout gate passed (from the nub), the snapshot only from a good table");
       expect(b.find("snap = s; dops = o;") > rf, "the snapshot is stored only after the verdict");
-      // 0.0.7: the M6 latch is read right after metal-ws and BEFORE the layout gate; `metalWs` (the name every later line uses) is the pure fb_metal_ws_blocks of the two
-      const size_t m6 = b.find("PE_parse_boot_argn(\"garnet-m6\""), mw = b.find("const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);");
+      // 0.0.7: the M6 / dual-display latch is read right after metal-ws and BEFORE the layout gate; `metalWs` (the name every later line uses) is the pure fb_metal_ws_blocks of the two
+      const size_t m6 = b.find("PE_parse_boot_argn(\"garnet-m6\""), dd = b.find("PE_parse_boot_argn(\"garnet-dual-display\""), mw = b.find("const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);");
       expect(b.find("const bool metalWsArg = metal_ws_on(PE_parse_boot_argn(\"garnet-metal-ws\", &wsv, sizeof(wsv)), wsv);") != std::string::npos, "GarnetFramebuffer::start evaluates garnet-metal-ws through metal_ws_on (default ON, =0 disables)");
-      expect(m6 != std::string::npos && mw != std::string::npos && ws < m6 && m6 < mw && mw < nb && b.find("const bool m6On = m6_on(PE_parse_boot_argn(\"garnet-m6\", &m6v, sizeof(m6v)), m6v);") != std::string::npos, "0.0.7: ORDER: metal-ws read < garnet-m6 read < metalWs = fb_metal_ws_blocks(...) < the nub class check, and the latch goes through the pure m6_on"); }
+      expect(m6 != std::string::npos && dd != std::string::npos && mw != std::string::npos && ws < m6 && m6 < dd && dd < mw && mw < nb && b.find("m6_on(PE_parse_boot_argn(\"garnet-m6\", &m6v, sizeof(m6v)), m6v)") != std::string::npos && b.find("m6_on(PE_parse_boot_argn(\"garnet-dual-display\", &ddv, sizeof(ddv)), ddv)") != std::string::npos, "0.0.7: ORDER: metal-ws read < garnet-m6 read < garnet-dual-display read < metalWs = fb_metal_ws_blocks(...) < the nub class check, and both go through the pure m6_on"); }
     { const std::string b = body_of(src, "IODeviceMemory *GarnetFramebuffer::getApertureRange(");
       expect(b.find("fb_aperture(&snap, aperture == kIOFBSystemAperture, &phys, &len)") != std::string::npos && b.find("IODeviceMemory::withRange(") != std::string::npos && b.find("return nullptr;") != std::string::npos, "getApertureRange: system aperture only, from the snapshot"); }
     { const std::string b = body_of(src, "IODeviceMemory *GarnetFramebuffer::getVRAMRange("); expect(b.find("fb_aperture(&snap, true, &phys, &len)") != std::string::npos, "getVRAMRange is the same range"); }
