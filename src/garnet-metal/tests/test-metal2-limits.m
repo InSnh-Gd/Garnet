@@ -81,6 +81,10 @@ static NSUInteger callUInt1(id obj, SEL sel, MTLPixelFormat pf) {
     return [obj respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL, MTLPixelFormat))objc_msgSend)(obj, sel, pf) : 0;
 }
 
+static uint64_t callUInt64(id obj, SEL sel) {
+    return [obj respondsToSelector:sel] ? ((uint64_t (*)(id, SEL))objc_msgSend)(obj, sel) : 0;
+}
+
 static void testCapabilityQueries(id<MTLDevice> dev) {
     // Family & FeatureSet queries (numeric IDs avoid SDK availability errors on -Werror)
     check(callBoolInt(dev, @selector(supportsFamily:), 2001 /* Mac1 */) &&
@@ -96,9 +100,9 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
     check(callBoolInt(dev, @selector(supportsFamily:), 5001 /* Metal3 */),
           @"query supportsFamily:Metal3 == YES");
     const char *metal4Env = getenv("GARNET_METAL4");
-    const BOOL expectMetal4 = (!metal4Env || !metal4Env[0] || strcmp(metal4Env, "1") == 0);
+    const BOOL expectMetal4 = (metal4Env && strcmp(metal4Env, "1") == 0);
     check(callBoolInt(dev, @selector(supportsFamily:), 5002 /* Metal4 */) == expectMetal4,
-          @"query supportsFamily:Metal4 matches default-ON / GARNET_METAL4=0");
+          @"query supportsFamily:Metal4 matches Metal 3 default / GARNET_METAL4=1");
     BOOL badFam = NO;
     for (NSInteger af = 1001; af <= 1010; af++) badFam |= callBoolInt(dev, @selector(supportsFamily:), af);
     check(!badFam &&
@@ -137,6 +141,9 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
           @"query isDepth24Stencil8PixelFormatSupported == NO");
     check(callBool0(dev, @selector(supportsQueryTextureLOD)), @"query supportsQueryTextureLOD == YES");
     check(callBool0(dev, @selector(supportsUnalignedVertexFetch)), @"query supportsUnalignedVertexFetch == YES");
+    check(callUInt64(dev, @selector(singleFPConfig)) == 0x3Full &&
+          callUInt64(dev, @selector(doubleFPConfig)) == 0x3Full,
+          @"query singleFPConfig/doubleFPConfig == 0x3F");
     check([dev supportsTextureSampleCount:1] && [dev supportsTextureSampleCount:2] &&
           [dev supportsTextureSampleCount:4] && [dev supportsTextureSampleCount:8] &&
           ![dev supportsTextureSampleCount:0] && ![dev supportsTextureSampleCount:3] &&

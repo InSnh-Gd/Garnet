@@ -1499,6 +1499,8 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (NSUInteger)maxArgumentBufferSamplerCount;
 - (NSUInteger)featureProfile;
 - (int)llvmVersion;
+- (uint64_t)singleFPConfig;
+- (uint64_t)doubleFPConfig;
 - (BOOL)supportsFamily:(NSInteger)family;
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet;
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet;

@@ -1759,8 +1759,10 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         }
         rdna4_vkCreateInstance = (PFN_vkCreateInstance)rdna4_gipa(NULL, "vkCreateInstance");
         if (!rdna4_vkCreateInstance) { RDNA4R.err = rdna4_err(3, @"no vkCreateInstance"); goto fail; }
-        const unsigned requested14 = rdna4g_vulkan14_requests(rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"),
-                                                             getenv("GARNET_METALFX_FRAMEGEN"), getenv("GARNET_METAL4"));
+        const unsigned requested14 = rdna4g_vulkan14_requests_for_proc(rdna4_is_ws(), getprogname(),
+                                                                       getenv("GARNET_METALFX_BACKEND"),
+                                                                       getenv("GARNET_METALFX_FRAMEGEN"),
+                                                                       getenv("GARNET_METAL4"));
         VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "garnetmetal", .apiVersion = VK_API_VERSION_1_3 };
         uint32_t instanceVersion = 0;
         if (requested14) {

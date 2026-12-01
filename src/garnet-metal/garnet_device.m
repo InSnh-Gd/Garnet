@@ -1304,11 +1304,15 @@ GARNET_INTERNAL_EXTERN void rdna4_maybe_attach_video_bridge(void);
 - (NSUInteger)featureProfile { return 10000; }
 // llvmVersion: pvm.x86 0xb04f `mov eax,0x7d17` = 32023 (CONFIRMED).
 - (int)llvmVersion { return 0x7d17; }
+// OpenCL / AppleMetalOpenGLRenderer FP capability masks:
+// CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA.
+- (uint64_t)singleFPConfig { return 0x3Full; }
+- (uint64_t)doubleFPConfig { return 0x3Full; }
 
 #if RDNA4_9D
 GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError **error);
 - (BOOL)supportsFamily:(NSInteger)family {
-    // Mac1..2, Common1..3, MacCatalyst1..2, and Metal3 -> YES; Metal4 -> YES by default for non-WindowServer with live Vulkan 1.4 (GARNET_METAL4=0 disables); Apple1..10 stay NO.
+    // Mac1..2, Common1..3, MacCatalyst1..2, and Metal3 -> YES; Metal4 -> YES by default only for System Information processes with live Vulkan 1.4 (GARNET_METAL4=1 enables for non-WS, GARNET_METAL4=0 disables everywhere); Apple1..10 stay NO.
     const int ws = rdna4_is_ws() ? 1 : 0;
     const int metal4 = (family == RDNA4G_FAMILY_METAL4 && !ws && rdna4_mtl4_commands_available(NULL)) ? 1 : 0;
     return rdna4g_supports_family_ex((long)family, ws, metal4) ? YES : NO;

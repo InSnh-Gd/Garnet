@@ -471,6 +471,7 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
 - (void)updateFence:(id)f;
 - (void)waitForFence:(id)f;
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier;
+- (void)enableNullBufferBinds:(BOOL)enable;
 - (void)pushDebugGroup:(NSString *)s;
 - (void)popDebugGroup;
 - (void)insertDebugSignpost:(NSString *)s;
@@ -532,6 +533,20 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
 - (void)setStencilStoreActionOptions:(NSUInteger)a;
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b;
 - (void)setLineWidth:(float)w;
+- (void)enableNullBufferBinds:(BOOL)enable;
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode;
+- (void)setDepthCleared;
+- (void)setStencilCleared;
+- (void)setPointSize:(float)size;
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index;
+- (void)setProvokingVertexMode:(NSUInteger)mode;
+- (void)setViewportTransformEnabled:(BOOL)enabled;
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level atIndex:(NSUInteger)idx;
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)idx;
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level;
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert;
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level;
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert;
 - (void)pushDebugGroup:(NSString *)s;
 - (void)popDebugGroup;
 - (void)insertDebugSignpost:(NSString *)s;

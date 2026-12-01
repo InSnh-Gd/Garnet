@@ -412,13 +412,28 @@ static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *met
 }
 
 enum { RDNA4G_VK14_FSR3 = 1u << 0, RDNA4G_VK14_METAL4 = 1u << 1 };
-static inline unsigned rdna4g_vulkan14_requests(int isWs, const char *metalfx,
-                                               const char *framegen, const char *metal4) {
+static inline int rdna4g_is_sysinfo_proc(const char *procName) {
+    return (procName && (!strcmp(procName, "SPDisplaysReporter") ||
+                         !strcmp(procName, "system_profiler"))) ? 1 : 0;
+}
+static inline int rdna4g_metal4_enabled(int isWs, const char *procName, const char *metal4) {
     if (isWs) return 0;
-    unsigned paths = (!metal4 || !metal4[0] || !strcmp(metal4, "1")) ? RDNA4G_VK14_METAL4 : 0;
+    if (metal4 && metal4[0]) return !strcmp(metal4, "1") ? 1 : 0;
+    return rdna4g_is_sysinfo_proc(procName);
+}
+static inline unsigned rdna4g_vulkan14_requests_for_proc(int isWs, const char *procName,
+                                                         const char *metalfx,
+                                                         const char *framegen,
+                                                         const char *metal4) {
+    if (isWs) return 0;
+    unsigned paths = rdna4g_metal4_enabled(isWs, procName, metal4) ? RDNA4G_VK14_METAL4 : 0;
     if (rdna4g_metalfx_route(isWs, metalfx, framegen) != RDNA4G_METALFX_OFF)
         paths |= RDNA4G_VK14_FSR3;
     return paths;
+}
+static inline unsigned rdna4g_vulkan14_requests(int isWs, const char *metalfx,
+                                               const char *framegen, const char *metal4) {
+    return rdna4g_vulkan14_requests_for_proc(isWs, NULL, metalfx, framegen, metal4);
 }
 
 static inline int rdna4g_vulkan14_version(unsigned variant, unsigned major, unsigned minor) {
@@ -436,10 +451,12 @@ static inline unsigned rdna4g_fsr3_search_wave(unsigned minSize, unsigned maxSiz
 // ---- the GPU family claim ----
 // Advertise Mac1..2, Common1..3, MacCatalyst1..2 (deprecated aliases of Mac2 in
 // MTLDevice.h), and Metal3 for both applications and WindowServer; Metal4 (5002)
-// is advertised via rdna4g_supports_family_ex by default for non-WindowServer
-// processes with live Vulkan 1.4 (GARNET_METAL4=0 disables; WindowServer stays on
-// Metal3). Apple Silicon families (Apple1..10, including Apple6 despite GFX12
-// Sparse/PRT) and unknown values stay strictly 0.
+// is advertised via rdna4g_supports_family_ex by default only for System
+// Information processes (SPDisplaysReporter, system_profiler) with live Vulkan
+// 1.4, while WindowServer and ordinary apps stay on Metal3 unless GARNET_METAL4=1
+// is set (GARNET_METAL4=0 disables everywhere). Apple Silicon families
+// (Apple1..10, including Apple6 despite GFX12 Sparse/PRT) and unknown values
+// stay strictly 0.
 #define RDNA4G_FAMILY_MAC1         2001
 #define RDNA4G_FAMILY_MAC2         2002
 #define RDNA4G_FAMILY_COMMON1      3001

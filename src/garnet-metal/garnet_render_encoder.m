@@ -959,6 +959,55 @@ RDNA4_DNR(RDNA4RenderEncoder)
 - (void)setStencilStoreActionOptions:(NSUInteger)a { (void)a; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { _sref[0] = f; _sref[1] = b; _dynDirty |= GARNET_DYN_STENCIL_R; }
 - (void)setLineWidth:(float)w { (void)w; }
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
+- (void)setPointSize:(float)size { (void)size; RDNA4_ONCE("setPointSize: GL SPI ignored"); }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index { (void)enabled; (void)index; RDNA4_ONCE("setPrimitiveRestartEnabled:index: GL SPI ignored"); }
+- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; RDNA4_ONCE("setProvokingVertexMode: GL SPI ignored"); }
+- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; RDNA4_ONCE("setViewportTransformEnabled: GL SPI ignored"); }
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)idx {
+    if (_ended || idx >= _na) { RDNA4_ONCE("setColorResolveTexture: invalid state or index; ignored"); return; }
+    if (slice > UINT32_MAX || level > UINT32_MAX) { RDNA4_ONCE("setColorResolveTexture: slice/level exceeds 32-bit range; ignored"); return; }
+    if (plane) RDNA4_ONCE("setColorResolveTexture: non-zero depthPlane ignored");
+    if (yInvert) RDNA4_ONCE("setColorResolveTexture: yInvert=YES is not supported; resolving uninverted");
+    RDNA4RenderScratch *sc = _sc ?: [self rdna4EnsureScratch];
+    if (!sc) return;
+    _rtex[idx] = tex;
+    sc->rlvl[idx] = (uint32_t)level;
+    sc->rslice[idx] = (uint32_t)slice;
+    [self rdna4OwnResource:tex kind:RDNA4_RESOURCE_RESOLVE fragment:NO index:idx];
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level atIndex:(NSUInteger)idx {
+    [self setColorResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO atIndex:idx];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    if (_ended || !_nd) { RDNA4_ONCE("setDepthResolveTexture: invalid state or no depth/stencil attachment; ignored"); return; }
+    if (slice > UINT32_MAX || level > UINT32_MAX) { RDNA4_ONCE("setDepthResolveTexture: slice/level exceeds 32-bit range; ignored"); return; }
+    if (plane) RDNA4_ONCE("setDepthResolveTexture: non-zero depthPlane ignored");
+    if (yInvert) RDNA4_ONCE("setDepthResolveTexture: yInvert=YES is not supported; resolving uninverted");
+    _drtex = tex;
+    _drlvl = (uint32_t)level;
+    _drslice = (uint32_t)slice;
+    [self rdna4OwnResource:tex kind:RDNA4_RESOURCE_RESOLVE fragment:NO index:8];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level {
+    [self setDepthResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    if (_ended || !_nd) { RDNA4_ONCE("setStencilResolveTexture: invalid state or no depth/stencil attachment; ignored"); return; }
+    if (slice > UINT32_MAX || level > UINT32_MAX) { RDNA4_ONCE("setStencilResolveTexture: slice/level exceeds 32-bit range; ignored"); return; }
+    if (plane) RDNA4_ONCE("setStencilResolveTexture: non-zero depthPlane ignored");
+    if (yInvert) RDNA4_ONCE("setStencilResolveTexture: yInvert=YES is not supported; resolving uninverted");
+    _srtex = tex;
+    _srlvl = (uint32_t)level;
+    _srslice = (uint32_t)slice;
+    [self rdna4OwnResource:tex kind:RDNA4_RESOURCE_RESOLVE fragment:NO index:9];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level {
+    [self setStencilResolveTexture:tex slice:slice depthPlane:plane level:level yInvert:NO];
+}
 RDNA4_ENCODER_SHARED
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup {}

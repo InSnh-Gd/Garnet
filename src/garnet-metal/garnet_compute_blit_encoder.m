@@ -401,6 +401,7 @@ RDNA4_DNR(RDNA4ComputeEncoder)
                          stageFlags:(barrier ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
                                 who:"compute"];
 }
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
 RDNA4_ENCODER_SHARED
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup {}
