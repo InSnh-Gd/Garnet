@@ -12,8 +12,8 @@
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>5</integer>
-    <key>ProcessType</key><string>Background</string>
-    <key>Nice</key><integer>5</integer>
+    <key>ProcessType</key><string>Standard</string>
+    <key>Nice</key><integer>0</integer>
     <key>Umask</key><integer>18</integer>
     <key>SoftResourceLimits</key>
     <dict><key>NumberOfFiles</key><integer>256</integer><key>Core</key><integer>0</integer></dict>

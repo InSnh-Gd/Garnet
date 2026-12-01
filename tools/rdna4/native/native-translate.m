@@ -1,9 +1,10 @@
 // Build from the repository root on macOS (development tools are build-time only):
-// xcrun clang -arch x86_64 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -lproc -I src/garnet-metal tools/rdna4/native/native-translate.m -o native-translate  (tools/rdna4/build-native-tools.sh)
+// xcrun clang -arch x86_64 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -lproc -I src/garnet-metal tools/rdna4/native/native-translate.m tools/rdna4/native/native-translate-pool.m -o native-translate  (tools/rdna4/build-native-tools.sh)
 // Runtime: Foundation, libSystem/libproc, packaged libgarnetxlate, OS GPUCompiler LLVM.
 // No external validator is invoked; structural checks below are not spirv-val.
 #import <Foundation/Foundation.h>
 #include "garnet_xlate.h"
+#include "native-translate-pool.h"
 #include <libproc.h>
 #include <spawn.h>
 #include <sys/event.h>
@@ -270,6 +271,102 @@ static BOOL publish(const char *dir, const char *sha, const char *key) {
     return rdna4x_write_atomic(receipt, key, 16) == 0;
 }
 
+// Sweep every inherited fd >= 4 in a persistent worker so only socket fd 3 remains open.
+static void closeInheritedFDs(void) {
+    int needed = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+    if (needed > 0) {
+        int cap = needed + 16 * (int)sizeof(struct proc_fdinfo);
+        struct proc_fdinfo *fds = malloc((size_t)cap);
+        if (fds) {
+            int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, cap);
+            int count = got > 0 ? got / (int)sizeof(struct proc_fdinfo) : 0;
+            for (int i = 0; i < count; i++) {
+                if (fds[i].proc_fd >= 4) (void)close(fds[i].proc_fd);
+            }
+            free(fds);
+            return;
+        }
+    }
+    struct rlimit nofile;
+    int maxfd = (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur < 4096)
+        ? (int)nofile.rlim_cur : 256;
+    for (int fd = 4; fd < maxfd; fd++) (void)close(fd);
+}
+
+// Persistent worker mode: fd 3 is an AF_UNIX SOCK_DGRAM socketpair carrying requests + SCM_RIGHTS airFD.
+static int workerMain(int argc, char **argv) {
+    if (argc != 5 || !rdna4x_key_ok(argv[2])) return 64;
+    int defaultSeconds = atoi(argv[4]);
+    if (defaultSeconds < 1 || defaultSeconds > 120) return 64;
+    signal(SIGALRM, SIG_DFL);
+    signal(SIGXCPU, SIG_DFL);
+    signal(SIGPIPE, SIG_IGN);
+    struct rlimit core = { 0, 0 };
+    if (setrlimit(RLIMIT_CORE, &core) != 0) _exit(RDNA4X_E_IO);
+    // Advisory cap; parent enforces 1 GiB RSS via PROC_PIDTASKINFO.
+    struct rlimit aslim = { 2ull * 1024ull * 1024ull * 1024ull, 2ull * 1024ull * 1024ull * 1024ull };
+    (void)setrlimit(RLIMIT_AS, &aslim);
+    closeInheritedFDs();
+
+    char actualKey[17];
+    if (!translationKey(argv[3], actualKey) || strcmp(actualKey, argv[2]) != 0)
+        _exit(RDNA4X_E_UNAVAILABLE);
+    char dir[RDNA4X_PATH_MAX];
+    cachePath(dir, argv[2]);
+    if (!privateDirectory(STATE) || !privateDirectory(dir))
+        _exit(RDNA4X_E_IO);
+
+    rdna4x_engine engine;
+    rdna4x_engine_init(&engine, NULL, RDNA4X_GPUC_BASE, NULL, argv[3], RDNA4X_WORKER_STACK);
+
+    for (uint32_t served = 0; served < XL_POOL_MAX_REQS_PER_WORKER; ) {
+        @autoreleasepool {
+            XlProtoReq req;
+            int airFD = -1;
+            int rr = xl_proto_recv_req(3, &req, &airFD);
+            if (rr == XL_RECV_EOF) break;
+            if (rr == XL_RECV_NO_FD) {
+                if (xl_proto_send_rep(3, REQUEST_INVALID, 0u) != 0) break;
+                continue;
+            }
+            if (rr < 0) break;
+
+            int vrc = xl_proto_validate_req(&req);
+            if (vrc != XL_RC_OK) {
+                (void)close(airFD);
+                if (xl_proto_send_rep(3, vrc, 0u) != 0) break;
+                continue;
+            }
+            NSData *air = readFD(airFD, (uid_t)req.uid, RDNA4X_MAX_AIR);
+            (void)close(airFD);
+            if (!airIdentity(air, req.sha)) {
+                if (xl_proto_send_rep(3, REQUEST_INVALID, 0u) != 0) break;
+                continue;
+            }
+
+            int secs = req.seconds > 0 ? req.seconds : defaultSeconds;
+            alarm((unsigned)secs + 1u);
+            char why[512] = { 0 };
+            int rc = rdna4x_engine_run(&engine, dir, req.sha, req.name, air.bytes, air.length,
+                                       secs * 1000, why, sizeof why);
+            alarm(0);
+            if (rc == RDNA4X_OK && !usablePair(dir, req.sha, NULL, NULL)) rc = RDNA4X_E_REFUSED;
+            if (rc != RDNA4X_OK) fprintf(stderr, "%s rc=%d %s\n", req.sha, rc, why);
+            served++;
+            uint32_t flags = (rc == RDNA4X_E_TIMEOUT || served >= XL_POOL_MAX_REQS_PER_WORKER)
+                ? XL_REP_FLAG_EXITING : 0u;
+            if (xl_proto_send_rep(3, rc, flags) != 0) break;
+            if (flags & XL_REP_FLAG_EXITING) {
+                // Recycle after timeout (detached engine thread) or request cap.
+                fflush(NULL);
+                _exit(0);
+            }
+        }
+    }
+    fflush(NULL);
+    _exit(0);
+}
+
 // Private re-exec mode: fd 3 is an already-open, owner-checked AIR inode.
 static int request(int argc, char **argv) {
     uid_t uid;
@@ -336,8 +433,42 @@ static int runRequest(const char *executable, const char *library, int airFD, co
 typedef struct {
     DIR *root, *sub;
     uid_t uid;
+    XlUidPriority prio;
     int kq, watches[WATCH_LIMIT]; size_t nw;
 } Scan;
+typedef struct {
+    const char *dir;
+    const char *key;
+    int *errors;
+} ResultCtx;
+static uint32_t poolWorkerCount(void) {
+    uint32_t ncpu = 0;
+    size_t len = sizeof ncpu;
+    if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) != 0 || ncpu == 0) ncpu = 8u;
+    return xl_pool_default_workers(ncpu);
+}
+static void finishResult(const char *dir, const char *key, const char *sha, uid_t uid, int rc, int *errors) {
+    if (rc == RDNA4X_OK && !publish(dir, sha, key)) rc = RDNA4X_E_IO;
+    if (rc == RDNA4X_OK) {
+        printf("OK %s uid=%u key=%s\n", sha, uid, key);
+    } else {
+        if (rc != REQUEST_INVALID && rc != REQUEST_CANCELLED) dropPublished(sha);
+        char marker[RDNA4X_PATH_MAX];
+        const char *ext = rc == RDNA4X_E_TIMEOUT ? RDNA4X_EXT_CRASH : RDNA4X_EXT_FAIL;
+        rdna4x_file_path(marker, sizeof marker, dir, sha, ext);
+        char why[96]; int n = snprintf(why, sizeof why, "native worker rc=%d\n", rc);
+        if (rc != RDNA4X_E_IO && rc != RDNA4X_E_SKIP_LIVE && rc != REQUEST_INVALID && rc != REQUEST_CANCELLED)
+            (void)rdna4x_write_atomic(marker, why, (size_t)n);
+        rdna4x_marker_remove(dir, sha);
+        fprintf(stderr, "FAIL %s uid=%u key=%s rc=%d\n", sha, uid, key, rc);
+        (*errors)++;
+    }
+    fflush(NULL);
+}
+static void poolDone(const char *sha, uid_t uid, int rc, void *ctx) {
+    ResultCtx *r = (ResultCtx *)ctx;
+    finishResult(r->dir, r->key, sha, uid, rc, r->errors);
+}
 static void watchDirectory(Scan *s, int fd) {
     if (s->nw == WATCH_LIMIT || s->kq < 0) return;
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, 10);
@@ -347,9 +478,24 @@ static void watchDirectory(Scan *s, int fd) {
     if (kevent(s->kq, &event, 1, NULL, 0, NULL) == 0) s->watches[s->nw++] = copy;
     else close(copy);
 }
+static BOOL openUidSubdir(Scan *s, const char *entryName, uid_t uid) {
+    int fd = openat(dirfd(s->root), entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return NO;
+    if (fstat(fd, &st) != 0 || !rdna4g_dumpdir_ok(0, S_ISDIR(st.st_mode), 0, st.st_uid, uid) || (st.st_mode & 0022)) {
+        close(fd);
+        return NO;
+    }
+    watchDirectory(s, fd);
+    s->uid = uid;
+    s->sub = fdopendir(fd);
+    if (!s->sub) { close(fd); return NO; }
+    return YES;
+}
 static BOOL beginScan(Scan *s, const char *source) {
     for (size_t i = 0; i < s->nw; i++) close(s->watches[i]);
     s->nw = 0;
+    xl_uid_priority_reset(&s->prio);
     int fd = openDirectory(source, 01777);
     struct stat st;
     if (fd < 0) return NO;
@@ -361,24 +507,28 @@ static BOOL beginScan(Scan *s, const char *source) {
     if (!s->root) close(fd);
     return s->root != NULL;
 }
-static BOOL scanSlice(Scan *s, const char *executable, const char *library, const char *key, int seconds, int *errors) {
+static BOOL scanSlice(Scan *s, XlPool *pool, BOOL poolReady, const char *executable,
+                      const char *library, const char *key, int seconds, int *errors) {
     unsigned budget = SCAN_BUDGET;
     size_t bytesRead = 0;
+    char dir[RDNA4X_PATH_MAX]; cachePath(dir, key);
+    ResultCtx doneCtx = { .dir = dir, .key = key, .errors = errors };
     while (budget-- && bytesRead < 16u * 1024u * 1024u && !stopping) {
       @autoreleasepool {
+        if (poolReady) (void)xl_pool_reap(pool, poolDone, &doneCtx, 0.0);
         if (!s->sub) {
+            if (xl_uid_try_priority(&s->prio)) {
+                if (openUidSubdir(s, "88", 88u)) {
+                    xl_uid_mark_priority_visited(&s->prio);
+                    continue;
+                }
+            }
             struct dirent *e = readdir(s->root);
             if (!e) { closedir(s->root); s->root = NULL; return NO; }
-            if (!uidNumber(e->d_name, &s->uid)) continue;
-            int fd = openat(dirfd(s->root), e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            struct stat st;
-            if (fd < 0) continue;
-            if (fstat(fd, &st) != 0 || !rdna4g_dumpdir_ok(0, S_ISDIR(st.st_mode), 0, st.st_uid, s->uid) || (st.st_mode & 0022)) {
-                close(fd); continue;
-            }
-            watchDirectory(s, fd);
-            s->sub = fdopendir(fd);
-            if (!s->sub) close(fd);
+            uid_t uid = 0;
+            if (!uidNumber(e->d_name, &uid)) continue;
+            if (xl_uid_skip_in_readdir(&s->prio, (uint32_t)uid)) continue;
+            (void)openUidSubdir(s, e->d_name, uid);
             continue;
         }
         struct dirent *e = readdir(s->sub);
@@ -386,6 +536,7 @@ static BOOL scanSlice(Scan *s, const char *executable, const char *library, cons
         if (strlen(e->d_name) != 68 || strcmp(e->d_name + 64, ".air")) continue;
         char sha[65]; memcpy(sha, e->d_name, 64); sha[64] = 0;
         if (!rdna4x_sha_ok(sha)) continue;
+        if (poolReady && xl_pool_has_inflight(pool, sha)) continue;
         int fd = openat(dirfd(s->sub), e->d_name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         struct stat st;
         if (fd < 0) continue;
@@ -396,7 +547,6 @@ static BOOL scanSlice(Scan *s, const char *executable, const char *library, cons
             // Invalid bytes cannot poison the shared SHA's translator decisions.
             close(fd); (*errors)++; continue;
         }
-        char dir[RDNA4X_PATH_MAX]; cachePath(dir, key);
         int plan = rdna4x_probe(dir, sha);
         if (plan != RDNA4X_PL_TRANSLATE) {
             if (plan != RDNA4X_PL_SKIP_LIVE) dropPublished(sha);
@@ -408,25 +558,19 @@ static BOOL scanSlice(Scan *s, const char *executable, const char *library, cons
         }
         NSString *name = shaderName(dirfd(s->sub), sha, s->uid, air.length);
         if (!name) { close(fd); (*errors)++; continue; }
+        if (poolReady) {
+            while (!stopping && !xl_pool_has_free(pool))
+                (void)xl_pool_reap(pool, poolDone, &doneCtx, 0.05);
+            if (stopping) { close(fd); return YES; }
+            if (xl_pool_submit(pool, fd, sha, name, s->uid)) {
+                if (!xl_pool_has_free(pool)) return YES; // All workers busy; yield to main loop.
+                continue;
+            }
+        }
         int rc = runRequest(executable, library, fd, sha, key, name, s->uid, seconds);
         close(fd);
-        if (rc == RDNA4X_OK && !publish(dir, sha, key)) rc = RDNA4X_E_IO;
-        if (rc == RDNA4X_OK) {
-            printf("OK %s uid=%u key=%s\n", sha, s->uid, key);
-        } else {
-            if (rc != REQUEST_INVALID && rc != REQUEST_CANCELLED) dropPublished(sha);
-            char marker[RDNA4X_PATH_MAX];
-            const char *ext = rc == RDNA4X_E_TIMEOUT ? RDNA4X_EXT_CRASH : RDNA4X_EXT_FAIL;
-            rdna4x_file_path(marker, sizeof marker, dir, sha, ext);
-            char why[96]; int n = snprintf(why, sizeof why, "native worker rc=%d\n", rc);
-            if (rc != RDNA4X_E_IO && rc != RDNA4X_E_SKIP_LIVE && rc != REQUEST_INVALID && rc != REQUEST_CANCELLED)
-                (void)rdna4x_write_atomic(marker, why, (size_t)n);
-            rdna4x_marker_remove(dir, sha);
-            fprintf(stderr, "FAIL %s uid=%u key=%s rc=%d\n", sha, s->uid, key, rc);
-            (*errors)++;
-        }
-        fflush(NULL);
-        return YES; // At most one subprocess and 512 directory entries per slice.
+        finishResult(dir, key, sha, s->uid, rc, errors);
+        return YES; // Fallback path runs at most one subprocess per slice.
       }
     }
     return YES;
@@ -449,6 +593,7 @@ static void usage(void) {
 }
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[1], "--worker")) return workerMain(argc, argv);
         if (argc > 1 && !strcmp(argv[1], "--request")) return request(argc, argv);
         const char *source = "/private/tmp/garnet-xlate", *output = "/private/var/tmp/garnet-spv", *library = libraryDefault;
         BOOL once = NO; int seconds = 20, waitSeconds = 0;
@@ -494,25 +639,49 @@ int main(int argc, char **argv) {
         if (scan.kq >= 0) (void)fcntl(scan.kq, F_SETFD, FD_CLOEXEC);
         int listener = once ? -1 : readyListener(scan.kq);
         if (!once && listener < 0) { perror("readiness socket"); close(lock); return 1; }
-        char key[17] = {0}; double nextKey = 0; BOOL ready = NO, rescan = NO;
+        char key[17] = {0}; double nextKey = 0; BOOL ready = NO, rescan = NO, seenScan = NO;
+        XlPool pool; memset(&pool, 0, sizeof pool); pool.kq = -1;
+        BOOL poolReady = NO;
+        uint32_t workers = poolWorkerCount();
         do {
             @autoreleasepool {
                 if (now() >= nextKey || !key[0]) {
-                    if (!translationKey(library, key)) { fprintf(stderr, "cannot identify translator/OS reader\n"); return 1; }
+                    char nextK[17] = {0};
+                    if (!translationKey(library, nextK)) {
+                        fprintf(stderr, "cannot identify translator/OS reader\n");
+                        if (poolReady) xl_pool_stop(&pool);
+                        return 1;
+                    }
+                    BOOL keyChanged = strcmp(key, nextK) != 0;
+                    memcpy(key, nextK, sizeof key);
                     char dir[RDNA4X_PATH_MAX]; cachePath(dir, key);
-                    if (!privateDirectory(dir)) return 1;
+                    if (!privateDirectory(dir)) {
+                        if (poolReady) xl_pool_stop(&pool);
+                        return 1;
+                    }
+                    if (keyChanged || !poolReady) {
+                        if (poolReady) { xl_pool_stop(&pool); poolReady = NO; }
+                        poolReady = xl_pool_start(&pool, absolute, library, key, seconds, workers);
+                    }
                     nextKey = now() + 5;
                 }
-                if (!scan.root) {
+                if (!scan.root && (!poolReady || xl_pool_idle(&pool))) {
                     rescan = NO;
-                    if (!beginScan(&scan, source) && once) {
+                    if (beginScan(&scan, source)) seenScan = YES;
+                    else if (once) {
                         fprintf(stderr, "cannot scan source: %s\n", source); errors++; break;
                     }
                 }
-                BOOL scanning = scan.root != NULL;
+                BOOL scanning = scan.root != NULL || (poolReady && !xl_pool_idle(&pool));
                 if (scanning && listener >= 0) readyReply(listener);
-                BOOL more = scanning && scanSlice(&scan, absolute, library, key, seconds, &errors);
-                if (!ready && scanning && !more) {
+                BOOL more = scan.root != NULL && scanSlice(&scan, &pool, poolReady, absolute, library, key, seconds, &errors);
+                if (poolReady && !xl_pool_idle(&pool)) {
+                    char dir[RDNA4X_PATH_MAX]; cachePath(dir, key);
+                    ResultCtx doneCtx = { .dir = dir, .key = key, .errors = &errors };
+                    (void)xl_pool_reap(&pool, poolDone, &doneCtx, more ? 0.0 : 0.05);
+                    if (!xl_pool_idle(&pool)) more = YES;
+                }
+                if (!ready && seenScan && !more) {
                     printf("READY uid=%u key=%s source=%s output=%s\n", geteuid(), key, source, output);
                     fflush(stdout);
                     ready = YES;
@@ -530,6 +699,7 @@ int main(int argc, char **argv) {
                 } else if (!pace) pauseUntil(now() + 0.25);
             }
         } while (!stopping);
+        if (poolReady) xl_pool_stop(&pool);
         if (scan.sub) closedir(scan.sub);
         if (scan.root) closedir(scan.root);
         for (size_t i = 0; i < scan.nw; i++) close(scan.watches[i]);

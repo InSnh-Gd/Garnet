@@ -425,6 +425,12 @@ elif mode == "installed":
         assert (root / rel).exists(), ("missing installed path", rel)
     assert (root / "Library/LaunchDaemons/com.garnet.native.plist").stat().st_mode & 0o777 == 0o644
     assert (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").stat().st_mode & 0o777 == 0o644
+    xl_plist = plistlib.loads(
+        (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").read_bytes()
+    )
+    assert xl_plist["ProcessType"] == "Standard", xl_plist
+    assert xl_plist["Nice"] == 0, xl_plist
+    assert xl_plist["UserName"] == "nobody" and xl_plist["GroupName"] == "nobody", xl_plist
     assert support.stat().st_mode & 0o777 == 0o755
     assert support.parent.stat().st_mode & 0o777 == 0o755, "nobody cannot traverse the support parent"
     assert (root / "Library/Logs/Garnet").stat().st_mode & 0o777 == 0o755

@@ -54,6 +54,7 @@ build_tool() {
 }
 
 build_tool native-translate "$repo/tools/rdna4/native/native-translate.m" \
+    "$repo/tools/rdna4/native/native-translate-pool.m" \
     -fobjc-arc -I "$repo/src/garnet-metal" -lproc -framework Foundation
 build_tool native-bundle-check "$repo/tools/rdna4/native/native-bundle-check.m" \
     -fobjc-arc -framework Foundation

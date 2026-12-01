@@ -91,11 +91,15 @@ mkdir -p "$root/private/var/tmp"
 export SHADER_KEY=3b5c3b282f057ab872028db2598f50cfa633280af773ccc7d2dc65351b9cb0da
 export SYMLINK_KEY=1111111111111111111111111111111111111111111111111111111111111111
 export AIR_ONLY_KEY=8934b558f252a86f23a970a823e6adec543346c3c1486580f149a5e803476432
+export XLATE_OK_KEY=4444444444444444444444444444444444444444444444444444444444444444
+export XLATE_UID501_KEY=5555555555555555555555555555555555555555555555555555555555555555
 extra_key=2222222222222222222222222222222222222222222222222222222222222222
 shader_cache="$root/private/var/tmp/garnet-spv"
 mkdir -p "$shader_cache"
 printf 'compiled-fragment\n' > "$shader_cache/$SHADER_KEY.spv"
 printf '{"stage":"fragment"}\n' > "$shader_cache/$SHADER_KEY.meta.json"
+printf 'translated-uid88-spv\n' > "$shader_cache/$XLATE_OK_KEY.spv"
+printf '{"stage":"fragment"}\n' > "$shader_cache/$XLATE_OK_KEY.meta.json"
 printf 'unreferenced\n' > "$shader_cache/$extra_key.spv"
 printf '{}\n' > "$shader_cache/$extra_key.meta.json"
 ln -s "$shader_cache/$SHADER_KEY.spv" "$shader_cache/$SYMLINK_KEY.spv"
@@ -105,10 +109,18 @@ ln -s "$root/private/var/tmp/garnet-cblog.123.txt" "$root/private/var/tmp/garnet
 mkdir -p "$root/private/tmp/garnet-xlate/88"
 printf 'untranslated-fragment\n' > "$root/private/tmp/garnet-xlate/88/$AIR_ONLY_KEY.air"
 printf '{"function":"fixture-fragment"}\n' > "$root/private/tmp/garnet-xlate/88/$AIR_ONLY_KEY.fragment.json"
+printf 'translated-uid88-air\n' > "$root/private/tmp/garnet-xlate/88/$XLATE_OK_KEY.air"
 ln -s "$AIR_ONLY_KEY.air" "$root/private/tmp/garnet-xlate/88/$SYMLINK_KEY.air"
 printf 'unreferenced-fragment\n' > "$root/private/tmp/garnet-xlate/88/$extra_key.air"
 mkdir -p "$root/Library/Logs/GarnetTranslate"
-printf 'translator-worker-start\n' > "$root/Library/Logs/GarnetTranslate/translate.stdout"
+{
+    printf 'translator-worker-start\n'
+    for idx in $(seq 1 20); do
+        printf 'OK %064x uid=88 key=0123456789abcdef\n' "$((0x9000 + idx))"
+    done
+    printf 'OK %s uid=501 key=0123456789abcdef\n' "$XLATE_UID501_KEY"
+    printf 'OK %s uid=88 key=0123456789abcdef\n' "$XLATE_OK_KEY"
+} > "$root/Library/Logs/GarnetTranslate/translate.stdout"
 ln -s translate.stdout "$root/Library/Logs/GarnetTranslate/translate.stderr"
 printf 'present-metadata-sentinel\n' > "$root/private/tmp/garnet-xlate/88/present-10-1-100.json"
 printf 'present-pixels-sentinel\n' > "$root/private/tmp/garnet-xlate/88/present-10-1-100.raw"
@@ -206,16 +218,20 @@ for SCENARIO in recent-boot old-boot boot-failure no-service native-probe missin
             grep -q '<--start> <epoch-1900>' "$CALLS"
             grep -Fq 'eventMessage CONTAINS "GarnetMetal:"' "$CALLS"
             tar -tf "$saved/cold-shaders.tar" > "$evidence/cold-shaders-list"
-            printf '%s\n' "$SHADER_KEY.spv" "$SHADER_KEY.meta.json" > "$evidence/expected-cold-shaders"
+            printf '%s\n' "$SHADER_KEY.spv" "$SHADER_KEY.meta.json" \
+                "$XLATE_OK_KEY.spv" "$XLATE_OK_KEY.meta.json" > "$evidence/expected-cold-shaders"
             cmp "$evidence/expected-cold-shaders" "$evidence/cold-shaders-list"
             tar -xOf "$saved/cold-shaders.tar" "$SHADER_KEY.spv" | grep -qx 'compiled-fragment'
             tar -xOf "$saved/cold-shaders.tar" "$SHADER_KEY.meta.json" | grep -Fxq '{"stage":"fragment"}'
+            tar -xOf "$saved/cold-shaders.tar" "$XLATE_OK_KEY.spv" | grep -qx 'translated-uid88-spv'
             grep -qx "$(printf 'cold-shaders\t0')" "$saved/status.tsv"
             [ -s "$saved/cold-air-88.tar" ] || { printf 'FAIL collector omitted the untranslated fallback AIR\n' >&2; exit 1; }
             tar -tf "$saved/cold-air-88.tar" > "$evidence/cold-air-list"
-            printf '%s\n' "$AIR_ONLY_KEY.air" "$AIR_ONLY_KEY.fragment.json" > "$evidence/expected-cold-air"
+            printf '%s\n' "$AIR_ONLY_KEY.air" "$AIR_ONLY_KEY.fragment.json" \
+                "$XLATE_OK_KEY.air" > "$evidence/expected-cold-air"
             cmp "$evidence/expected-cold-air" "$evidence/cold-air-list"
             tar -xOf "$saved/cold-air-88.tar" "$AIR_ONLY_KEY.air" | grep -qx 'untranslated-fragment'
+            tar -xOf "$saved/cold-air-88.tar" "$XLATE_OK_KEY.air" | grep -qx 'translated-uid88-air'
             grep -qx "$(printf 'cold-air-88\t0')" "$saved/status.tsv"
             grep -qx 'translator-worker-start' "$saved/translate-stdout.txt"
             [ ! -e "$saved/translate-stderr.txt" ];;

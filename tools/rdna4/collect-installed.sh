@@ -60,16 +60,28 @@ capture() {
     return "$rc"
 }
 cold_shader_keys() {
+    local files=("$bundle/log.txt")
+    if [ -f "$bundle/translate-stdout.txt" ]; then
+        files[${#files[@]}]="$bundle/translate-stdout.txt"
+    fi
     mac /usr/bin/awk '
         /WindowServer\[.*GarnetMetal: FALLBACK .*spvcache miss/ {
             if (!match($0, /\/spvcache\/[0-9a-f]+\.spv\)/)) next
             key = substr($0, RSTART + 10, RLENGTH - 15)
             if (length(key) == 64 && !seen[key]++) {
                 print key
-                if (++count == 16) exit
+                if (++count == 64) exit
+            }
+            next
+        }
+        $1 == "OK" && $2 ~ /^[0-9a-f]+$/ && length($2) == 64 && $3 == "uid=88" {
+            key = $2
+            if (!seen[key]++) {
+                print key
+                if (++count == 64) exit
             }
         }
-    ' "$bundle/log.txt"
+    ' "${files[@]}"
 }
 cold_shader_file() {
     [ -f "$1" ] && [ ! -L "$1" ] &&

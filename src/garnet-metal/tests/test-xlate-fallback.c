@@ -7,13 +7,222 @@
 //   - Tier-2 bounded 64 MiB LRU in-memory cache: hit, miss, negative refusal cache, LRU eviction,
 //     MRU promotion on hit, oversized-item refusal without evicting live entries, overwrite accounting
 //   - Production source pins across garnet_shaders.m, garnet_pipelines.m, garnet_arguments.m
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "garnet_xlate_fallback.h"
+#include "garnet_xlate_v4.h"
+
+#ifdef __linux__
+#include <poll.h>
+#include <sys/wait.h>
+#define XL_POOL_PLATFORM_SHIM 1
+#define PROC_PIDTASKINFO 4
+struct proc_taskinfo {
+    uint64_t pti_resident_size;
+};
+static uint64_t g_fake_rss_bytes = 0;
+static int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) {
+    (void)pid; (void)arg;
+    if (flavor == PROC_PIDTASKINFO && buffer && buffersize >= (int)sizeof(struct proc_taskinfo)) {
+        struct proc_taskinfo *t = (struct proc_taskinfo *)buffer;
+        t->pti_resident_size = g_fake_rss_bytes;
+        return (int)sizeof(struct proc_taskinfo);
+    }
+    return 0;
+}
+#define EVFILT_READ   (-1)
+#define EVFILT_PROC   (-5)
+#define EV_ADD        0x0001u
+#define EV_ENABLE     0x0004u
+#define EV_ONESHOT    0x0010u
+#define EV_EOF        0x8000u
+#define NOTE_EXIT     0x80000000u
+struct kevent {
+    uintptr_t ident;
+    int16_t   filter;
+    uint16_t  flags;
+    uint32_t  fflags;
+    intptr_t  data;
+    void     *udata;
+};
+#define EV_SET(kevp, a, b, c, d, e, f) do { \
+    (kevp)->ident = (a); (kevp)->filter = (int16_t)(b); (kevp)->flags = (uint16_t)(c); \
+    (kevp)->fflags = (uint32_t)(d); (kevp)->data = (e); (kevp)->udata = (f); \
+} while (0)
+typedef struct {
+    int       active;
+    uintptr_t ident;
+    int16_t   filter;
+    uint16_t  flags;
+    void     *udata;
+} LinuxKqEntry;
+static LinuxKqEntry g_kq_entries[32];
+static int g_kq_fd = -1;
+static int kqueue(void) {
+    memset(g_kq_entries, 0, sizeof g_kq_entries);
+    g_kq_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    return g_kq_fd;
+}
+static int kevent(int kq, const struct kevent *changelist, int nchanges,
+                  struct kevent *eventlist, int nevents, const struct timespec *timeout) {
+    if (kq < 0) { errno = EBADF; return -1; }
+    for (int c = 0; c < nchanges; c++) {
+        const struct kevent *ch = &changelist[c];
+        if (!(ch->flags & EV_ADD)) continue;
+        int slot = -1;
+        for (int i = 0; i < 32; i++) {
+            if (g_kq_entries[i].active && g_kq_entries[i].filter == ch->filter &&
+                g_kq_entries[i].udata == ch->udata) { slot = i; break; }
+            if (!g_kq_entries[i].active && slot < 0) slot = i;
+        }
+        if (slot >= 0) {
+            g_kq_entries[slot].active = 1;
+            g_kq_entries[slot].ident = ch->ident;
+            g_kq_entries[slot].filter = ch->filter;
+            g_kq_entries[slot].flags = ch->flags;
+            g_kq_entries[slot].udata = ch->udata;
+        }
+    }
+    if (!eventlist || nevents <= 0) return 0;
+    struct pollfd pfds[32];
+    int pmap[32];
+    nfds_t np = 0;
+    int hasProc = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!g_kq_entries[i].active) continue;
+        if (g_kq_entries[i].filter == EVFILT_READ) {
+            pfds[np].fd = (int)g_kq_entries[i].ident;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            pmap[np] = i;
+            np++;
+        } else if (g_kq_entries[i].filter == EVFILT_PROC) {
+            hasProc = 1;
+        }
+    }
+    int ms = 0;
+    if (timeout) {
+        ms = (int)(timeout->tv_sec * 1000 + (timeout->tv_nsec + 999999L) / 1000000L);
+        if (ms < 0) ms = 0;
+    }
+    if (hasProc && ms > 20) ms = 20;
+    int pr = np > 0 ? poll(pfds, np, ms) : 0;
+    int out = 0;
+    if (pr > 0) {
+        for (nfds_t j = 0; j < np && out < nevents; j++) {
+            if (!pfds[j].revents) continue;
+            if (pfds[j].revents & POLLNVAL) {
+                g_kq_entries[pmap[j]].active = 0;
+                continue;
+            }
+            LinuxKqEntry *e = &g_kq_entries[pmap[j]];
+            uint16_t fl = 0;
+            if ((pfds[j].revents & (POLLHUP | POLLERR)) && !(pfds[j].revents & POLLIN))
+                fl |= EV_EOF;
+            EV_SET(&eventlist[out], e->ident, EVFILT_READ, fl, 0, 0, e->udata);
+            out++;
+        }
+    }
+    for (int i = 0; i < 32 && out < nevents; i++) {
+        if (!g_kq_entries[i].active || g_kq_entries[i].filter != EVFILT_PROC) continue;
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        if (waitid(P_PID, (id_t)g_kq_entries[i].ident, &si, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+            si.si_pid == (pid_t)g_kq_entries[i].ident) {
+            EV_SET(&eventlist[out], g_kq_entries[i].ident, EVFILT_PROC, 0, NOTE_EXIT, 0, g_kq_entries[i].udata);
+            out++;
+            if (g_kq_entries[i].flags & EV_ONESHOT) g_kq_entries[i].active = 0;
+        }
+    }
+    return out;
+}
+#endif
+
+#include "../../../tools/rdna4/native/native-translate-pool.m"
+
+static int fake_worker_main(void) {
+    uint32_t served = 0;
+    for (;;) {
+        XlProtoReq req;
+        int airFD = -1;
+        int rr = xl_proto_recv_req(3, &req, &airFD);
+        if (rr == XL_RECV_EOF) _exit(0);
+        if (rr == XL_RECV_NO_FD) {
+            if (xl_proto_send_rep(3, XL_RC_INVALID, 0u) != 0) _exit(0);
+            continue;
+        }
+        if (rr < 0) _exit(1);
+        int vrc = xl_proto_validate_req(&req);
+        if (vrc != XL_RC_OK) {
+            (void)close(airFD);
+            if (xl_proto_send_rep(3, vrc, 0u) != 0) _exit(0);
+            continue;
+        }
+        char cmd[64];
+        memset(cmd, 0, sizeof cmd);
+        ssize_t n = pread(airFD, cmd, sizeof(cmd) - 1, 0);
+        (void)close(airFD);
+        if (n < 0) n = 0;
+        cmd[n] = '\0';
+        if (strncmp(cmd, "CRASH_ALWAYS", 12) == 0) {
+            _exit(139);
+        }
+        if (strncmp(cmd, "CRASH_ONCE:", 11) == 0) {
+            const char *flagPath = cmd + 11;
+            int fd = open(flagPath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd >= 0) {
+                (void)close(fd);
+                _exit(139);
+            }
+            served++;
+            uint32_t fl = served >= XL_POOL_MAX_REQS_PER_WORKER ? XL_REP_FLAG_EXITING : 0u;
+            (void)xl_proto_send_rep(3, XL_RC_OK, fl);
+            if (fl) _exit(0);
+            continue;
+        }
+        if (strncmp(cmd, "HANG", 4) == 0) {
+            for (;;) sleep(10);
+        }
+        served++;
+        uint32_t fl = served >= XL_POOL_MAX_REQS_PER_WORKER ? XL_REP_FLAG_EXITING : 0u;
+        if (xl_proto_send_rep(3, XL_RC_OK, fl) != 0) _exit(0);
+        if (fl) _exit(0);
+    }
+}
+
+typedef struct {
+    int   count;
+    int   lastRc;
+    uid_t lastUid;
+    char  lastSha[65];
+} TestDoneRec;
+
+static void on_test_pool_done(const char *sha, uid_t uid, int rc, void *ctx) {
+    TestDoneRec *r = (TestDoneRec *)ctx;
+    r->count++;
+    r->lastRc = rc;
+    r->lastUid = uid;
+    memcpy(r->lastSha, sha, 65);
+}
+
+static int make_air_file(const char *dir, const char *tag, const char *payload) {
+    char p[700];
+    snprintf(p, sizeof p, "%s/%s.air", dir, tag);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    size_t len = strlen(payload);
+    if (write(fd, payload, len) != (ssize_t)len) {
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 static int g_runs = 0, g_fails = 0;
 #define CHECK(name, cond) do { g_runs++; if (!(cond)) { g_fails++; printf("FAIL: %s\n", name); } } while (0)
@@ -32,6 +241,9 @@ static char *slurp(const char *dir, const char *name) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--worker") == 0) {
+        return fake_worker_main();
+    }
     const char *srcDir = argc > 1 ? argv[1] : ".";
     const char *tmpRoot = argc > 2 ? argv[2] : "/tmp";
 
@@ -156,6 +368,7 @@ int main(int argc, char **argv) {
     char *sh = slurp(srcDir, "garnet_shaders.m");
     char *pl = slurp(srcDir, "garnet_pipelines.m");
     char *ag = slurp(srcDir, "garnet_arguments.m");
+    char *sc = slurp(srcDir, "garnet_spvcache.m");
     CHECK("P1: garnet_shaders.m wires sandbox kill check, two-tier select, one-way sandbox latch, and memory cache",
           sh && strstr(sh, "rdna4x_killed_from_stat_for_app(") != NULL &&
           strstr(sh, "rdna4x_select_disk_cache(") != NULL &&
@@ -167,7 +380,254 @@ int main(int argc, char **argv) {
     CHECK("P3: garnet_arguments.m supports Tier-2 memory cache in rdna4_gpu_argument_spv",
           ag && strstr(ag, "rdna4x_memcache_active()") != NULL &&
           strstr(ag, "rdna4x_memcache_lookup(") != NULL);
-    free(sh); free(pl); free(ag);
+    {
+        const char *v4Guard = sc ? strstr(sc, "if (rdna4x_v4_active())") : NULL;
+        const char *v4Dir = v4Guard ? strstr(v4Guard, "rdna4x_v4_user_dir()") : NULL;
+        const char *bundleSpv = sc ? strstr(sc, "@\"spvcache\"") : NULL;
+        CHECK("P4: GARNET_XLATE_V4=1 skips bundled spvcache in rdna4_spv_dirs and stays disabled for WS",
+              rdna4x_v4_enabled(0, "1") == 1 && rdna4x_v4_enabled(1, "1") == 0 &&
+              v4Guard && v4Dir && bundleSpv && v4Guard < bundleSpv && v4Dir < bundleSpv);
+    }
+    free(sh); free(pl); free(ag); free(sc);
+
+    // 5. Persistent translator worker protocol and pool tests
+    {
+        CHECK("W0: worker count clamps ncpu/4 to [2, 4]",
+              xl_pool_default_workers(1) == 2u &&
+              xl_pool_default_workers(4) == 2u &&
+              xl_pool_default_workers(8) == 2u &&
+              xl_pool_default_workers(12) == 3u &&
+              xl_pool_default_workers(16) == 4u &&
+              xl_pool_default_workers(64) == 4u);
+
+        char shaValid[65];
+        make_sha(shaValid, 0x101);
+        XlProtoReq req;
+        CHECK("W1: valid ABI v3 request validates cleanly",
+              xl_proto_make_req(&req, XL_ENGINE_ABI_V3, shaValid, "main0", 88u, 20) == 1 &&
+              xl_proto_validate_req(&req) == XL_RC_OK);
+
+        // Engine byte 2 (reserved for ABI v4) and 0 refused with XL_RC_UNAVAILABLE.
+        XlProtoReq reqV4 = req;
+        reqV4.engine = 2u;
+        XlProtoReq reqZero = req;
+        reqZero.engine = 0u;
+        CHECK("W2: engine byte 2 and 0 refused with XL_RC_UNAVAILABLE",
+              xl_proto_validate_req(&reqV4) == XL_RC_UNAVAILABLE &&
+              xl_proto_validate_req(&reqZero) == XL_RC_UNAVAILABLE);
+
+        // Oversize name, embedded NUL, invalid SHA, bad timeout refused.
+        char overName[XL_POOL_NAME_MAX + 8];
+        memset(overName, 'a', sizeof(overName) - 1);
+        overName[sizeof(overName) - 1] = '\0';
+        CHECK("W3a: oversize name refused by make_req",
+              xl_proto_make_req(&req, XL_ENGINE_ABI_V3, shaValid, overName, 88u, 20) == 0);
+        XlProtoReq badLen = req;
+        badLen.name_len = XL_POOL_NAME_MAX + 1u;
+        XlProtoReq badNul = req;
+        badNul.name_len = 5u;
+        memcpy(badNul.name, "ab\0de", 6);
+        XlProtoReq badSha = req;
+        badSha.sha[0] = 'Z';
+        XlProtoReq badSec = req;
+        badSec.seconds = 0;
+        CHECK("W3b: oversize name_len, embedded NUL, invalid SHA, bad seconds refused",
+              xl_proto_validate_req(&badLen) == XL_RC_INVALID &&
+              xl_proto_validate_req(&badNul) == XL_RC_INVALID &&
+              xl_proto_validate_req(&badSha) == XL_RC_INVALID &&
+              xl_proto_validate_req(&badSec) == XL_RC_INVALID);
+
+        // Direct socketpair test: absent SCM_RIGHTS fd refused with XL_RECV_NO_FD.
+        int sp[2] = { -1, -1 };
+        CHECK("W4a: socketpair(AF_UNIX, SOCK_DGRAM) succeeds",
+              socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+        if (sp[0] >= 0 && sp[1] >= 0) {
+            ssize_t sent = send(sp[0], &req, sizeof req, 0);
+            XlProtoReq got;
+            int gotFD = -1;
+            int rr = xl_proto_recv_req(sp[1], &got, &gotFD);
+            CHECK("W4b: datagram without SCM_RIGHTS refused with XL_RECV_NO_FD",
+                  sent == (ssize_t)sizeof(req) && rr == XL_RECV_NO_FD && gotFD == -1);
+            // Send with SCM_RIGHTS and verify exact round-trip + CLOEXEC.
+            int airFD = make_air_file(base, "proto-ok", "OK");
+            CHECK("W4c: SCM_RIGHTS request round-trips with FD_CLOEXEC",
+                  airFD >= 0 && xl_proto_send_req(sp[0], &req, airFD) == 0 &&
+                  xl_proto_recv_req(sp[1], &got, &gotFD) == XL_RECV_OK &&
+                  gotFD >= 0 && (fcntl(gotFD, F_GETFD, 0) & FD_CLOEXEC) != 0 &&
+                  strcmp(got.sha, req.sha) == 0 && strcmp(got.name, "main0") == 0);
+            if (airFD >= 0) close(airFD);
+            if (gotFD >= 0) close(gotFD);
+            close(sp[0]); close(sp[1]);
+        }
+
+        // uid=88-first ordering on a real directory containing 0/, 501/, 88/.
+        char uidRoot[600], d0[620], d88[620], d501[620];
+        snprintf(uidRoot, sizeof uidRoot, "%s/uids", base);
+        snprintf(d0, sizeof d0, "%s/0", uidRoot);
+        snprintf(d88, sizeof d88, "%s/88", uidRoot);
+        snprintf(d501, sizeof d501, "%s/501", uidRoot);
+        mkdir(uidRoot, 0700); mkdir(d0, 0700); mkdir(d501, 0700); mkdir(d88, 0700);
+        DIR *ud = opendir(uidRoot);
+        XlUidPriority prio;
+        xl_uid_priority_reset(&prio);
+        uint32_t order[8] = { 0 };
+        size_t nOrder = 0;
+        if (ud) {
+            if (xl_uid_try_priority(&prio)) {
+                int pfd = openat(dirfd(ud), "88", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (pfd >= 0) {
+                    close(pfd);
+                    xl_uid_mark_priority_visited(&prio);
+                    order[nOrder++] = 88u;
+                }
+            }
+            struct dirent *de;
+            while ((de = readdir(ud)) != NULL && nOrder < 8) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                uint32_t u = (uint32_t)strtoul(de->d_name, NULL, 10);
+                if (xl_uid_skip_in_readdir(&prio, u)) continue;
+                order[nOrder++] = u;
+            }
+            closedir(ud);
+        }
+        CHECK("W5: uid=88 is scanned first and never duplicated during readdir",
+              nOrder == 3 && order[0] == 88u && order[1] != 88u && order[2] != 88u &&
+              order[1] != order[2]);
+
+        // Real worker-pool lifecycle over socketpair + posix_spawn against fake_worker_main.
+        XlPool pool;
+        const char *poolKey = "0123456789abcdef";
+        CHECK("W6: xl_pool_start spawns persistent worker",
+              xl_pool_start_c(&pool, argv[0], "/dev/null", poolKey, 1, 1) == 1 &&
+              pool.n == 1 && pool.w[0].pid > 0 && xl_pool_idle_c(&pool) == 1);
+
+        if (pool.n == 1) {
+            pid_t firstPid = pool.w[0].pid;
+            TestDoneRec rec;
+            memset(&rec, 0, sizeof rec);
+
+            // (a) Normal request reuses same worker PID.
+            char shaA[65]; make_sha(shaA, 0x201);
+            int fdA = make_air_file(base, "req-ok", "OK");
+            CHECK("W7a: submit normal request succeeds",
+                  fdA >= 0 && xl_pool_submit_c(&pool, fdA, shaA, "fragA", 88u) == 1 &&
+                  xl_pool_has_inflight_c(&pool, shaA) == 1);
+            for (int i = 0; i < 40 && !xl_pool_idle_c(&pool); i++)
+                (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+            CHECK("W7b: normal request completes OK and keeps persistent worker alive",
+                  rec.count == 1 && rec.lastRc == XL_RC_OK && rec.lastUid == 88u &&
+                  strcmp(rec.lastSha, shaA) == 0 && pool.w[0].pid == firstPid &&
+                  pool.w[0].served == 1u);
+
+            // (b) Live worker rejects engine=2 and missing SCM_RIGHTS without dying.
+            {
+                XlProtoReq v4r;
+                xl_proto_make_req(&v4r, 2u, shaA, "fragA", 88u, 1);
+                int fdV4 = make_air_file(base, "req-v4", "OK");
+                int sent = (fdV4 >= 0) ? xl_proto_send_req(pool.w[0].sock, &v4r, fdV4) : -1;
+                if (fdV4 >= 0) close(fdV4);
+                XlProtoRep rep = { -1, 0 };
+                int rr = -2;
+                for (int i = 0; i < 40 && rr == -2; i++) {
+                    rr = xl_proto_recv_rep(pool.w[0].sock, &rep);
+                    if (rr == -2) usleep(5000);
+                }
+                CHECK("W7c: live worker refuses engine=2 with XL_RC_UNAVAILABLE and stays alive",
+                      sent == 0 && rr == 1 && rep.rc == XL_RC_UNAVAILABLE);
+
+                ssize_t rawSent = send(pool.w[0].sock, &req, sizeof req, 0);
+                rr = -2;
+                for (int i = 0; i < 40 && rr == -2; i++) {
+                    rr = xl_proto_recv_rep(pool.w[0].sock, &rep);
+                    if (rr == -2) usleep(5000);
+                }
+                CHECK("W7d: live worker refuses absent SCM_RIGHTS with XL_RC_INVALID",
+                      rawSent == (ssize_t)sizeof(req) && rr == 1 && rep.rc == XL_RC_INVALID &&
+                      pool.w[0].pid == firstPid);
+            }
+
+            // (c) Worker death mid-request -> respawn -> requeued ONCE -> succeeds on retry.
+            char flagPath[640], payloadOnce[700];
+            snprintf(flagPath, sizeof flagPath, "%s/crash-once.flag", base);
+            snprintf(payloadOnce, sizeof payloadOnce, "CRASH_ONCE:%s", flagPath);
+            char shaB[65]; make_sha(shaB, 0x202);
+            int fdB = make_air_file(base, "req-crash-once", payloadOnce);
+            memset(&rec, 0, sizeof rec);
+            CHECK("W8a: submit crash-once request",
+                  fdB >= 0 && xl_pool_submit_c(&pool, fdB, shaB, "fragB", 88u) == 1);
+            for (int i = 0; i < 80 && !xl_pool_idle_c(&pool); i++)
+                (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+            CHECK("W8b: single worker crash respawns and succeeds on one requeue",
+                  rec.count == 1 && rec.lastRc == XL_RC_OK && strcmp(rec.lastSha, shaB) == 0 &&
+                  pool.w[0].pid > 0 && pool.w[0].pid != firstPid);
+            (void)unlink(flagPath);
+
+            // (d) Persistent crash -> requeued once -> second death reports XL_RC_TIMEOUT (.crash).
+            pid_t beforePoison = pool.w[0].pid;
+            char shaC[65]; make_sha(shaC, 0x203);
+            int fdC = make_air_file(base, "req-crash-always", "CRASH_ALWAYS");
+            memset(&rec, 0, sizeof rec);
+            CHECK("W9a: submit poison crash-always request",
+                  fdC >= 0 && xl_pool_submit_c(&pool, fdC, shaC, "fragC", 501u) == 1);
+            for (int i = 0; i < 80 && !xl_pool_idle_c(&pool); i++)
+                (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+            CHECK("W9b: second crash terminates retry loop with XL_RC_TIMEOUT (.crash) and respawns",
+                  rec.count == 1 && rec.lastRc == XL_RC_TIMEOUT && rec.lastUid == 501u &&
+                  strcmp(rec.lastSha, shaC) == 0 &&
+                  pool.w[0].pid > 0 && pool.w[0].pid != beforePoison);
+
+            // (e) Timeout -> SIGKILL + respawn + XL_RC_TIMEOUT.
+            pid_t beforeHang = pool.w[0].pid;
+            char shaD[65]; make_sha(shaD, 0x204);
+            int fdD = make_air_file(base, "req-hang", "HANG");
+            memset(&rec, 0, sizeof rec);
+            CHECK("W10a: submit hanging request (1s timeout)",
+                  fdD >= 0 && xl_pool_submit_c(&pool, fdD, shaD, "fragD", 88u) == 1);
+            for (int i = 0; i < 60 && !xl_pool_idle_c(&pool); i++)
+                (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+            CHECK("W10b: hanging worker is SIGKILLed on deadline, respawned, and reported XL_RC_TIMEOUT",
+                  rec.count == 1 && rec.lastRc == XL_RC_TIMEOUT &&
+                  pool.w[0].pid > 0 && pool.w[0].pid != beforeHang);
+
+            // (f) 64-request recycle replaces worker PID cleanly.
+            pid_t before64 = pool.w[0].pid;
+            int ok64 = 1;
+            for (int r = 0; r < (int)XL_POOL_MAX_REQS_PER_WORKER; r++) {
+                char shaR[65]; make_sha(shaR, 0x300 + r);
+                int fdR = make_air_file(base, "req-64", "OK");
+                memset(&rec, 0, sizeof rec);
+                if (fdR < 0 || !xl_pool_submit_c(&pool, fdR, shaR, "fragR", 88u)) {
+                    if (fdR >= 0) close(fdR);
+                    ok64 = 0; break;
+                }
+                for (int i = 0; i < 40 && !xl_pool_idle_c(&pool); i++)
+                    (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+                if (rec.count != 1 || rec.lastRc != XL_RC_OK) { ok64 = 0; break; }
+            }
+            CHECK("W11: 64 requests complete OK and recycle worker to a fresh PID",
+                  ok64 && pool.w[0].pid > 0 && pool.w[0].pid != before64 && pool.w[0].served == 0u);
+
+#ifdef __linux__
+            // (g) RSS > 1 GiB triggers worker recycle after reply.
+            pid_t beforeRss = pool.w[0].pid;
+            g_fake_rss_bytes = XL_POOL_RSS_LIMIT_BYTES + 4096ull;
+            char shaE[65]; make_sha(shaE, 0x400);
+            int fdE = make_air_file(base, "req-rss", "OK");
+            memset(&rec, 0, sizeof rec);
+            CHECK("W12a: submit request with simulated RSS > 1 GiB",
+                  fdE >= 0 && xl_pool_submit_c(&pool, fdE, shaE, "fragE", 88u) == 1);
+            for (int i = 0; i < 40 && !xl_pool_idle_c(&pool); i++)
+                (void)xl_pool_reap(&pool, on_test_pool_done, &rec, 0.05);
+            g_fake_rss_bytes = 0;
+            CHECK("W12b: RSS > 1 GiB recycles worker PID cleanly",
+                  rec.count == 1 && rec.lastRc == XL_RC_OK &&
+                  pool.w[0].pid > 0 && pool.w[0].pid != beforeRss);
+#endif
+            xl_pool_stop(&pool);
+            CHECK("W13: xl_pool_stop cleans up all workers", pool.n == 0 && pool.kq == -1);
+        }
+        (void)rmdir(d0); (void)rmdir(d88); (void)rmdir(d501); (void)rmdir(uidRoot);
+    }
 
     // Cleanup temp fixture
     unlink(symtmp); unlink(blocker);
