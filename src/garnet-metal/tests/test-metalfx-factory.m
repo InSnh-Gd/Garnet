@@ -279,7 +279,7 @@ int main(int argc, const char **argv) {
         if (@available(macOS 26.0, *)) {
             if (!strcmp(argv[2], "auto")) unsetenv("GARNET_METALFX_BACKEND");
             else setenv("GARNET_METALFX_BACKEND", argv[2], 1);
-            if (metal4) setenv("GARNET_METAL4", "1", 1);
+            if (metal4) unsetenv("GARNET_METAL4");
             else setenv("GARNET_METAL4", "0", 1);
             NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
             NSError *error = nil;

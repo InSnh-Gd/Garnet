@@ -100,9 +100,9 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
     check(callBoolInt(dev, @selector(supportsFamily:), 5001 /* Metal3 */),
           @"query supportsFamily:Metal3 == YES");
     const char *metal4Env = getenv("GARNET_METAL4");
-    const BOOL expectMetal4 = (metal4Env && strcmp(metal4Env, "1") == 0);
+    const BOOL expectMetal4 = (!metal4Env || !metal4Env[0] || strcmp(metal4Env, "1") == 0);
     check(callBoolInt(dev, @selector(supportsFamily:), 5002 /* Metal4 */) == expectMetal4,
-          @"query supportsFamily:Metal4 matches Metal 3 default / GARNET_METAL4=1");
+          @"query supportsFamily:Metal4 matches default-ON / GARNET_METAL4=0");
     BOOL badFam = NO;
     for (NSInteger af = 1001; af <= 1010; af++) badFam |= callBoolInt(dev, @selector(supportsFamily:), af);
     check(!badFam &&

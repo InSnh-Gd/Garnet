@@ -88,46 +88,20 @@ int main(int argc, char **argv) {
     CHECK("Vulkan 1.4: WindowServer never opts in regardless of process name, MetalFX, or Metal 4 env",
           rdna4g_metalfx_route(1, NULL, NULL) == RDNA4G_METALFX_OFF &&
           rdna4g_metalfx_route(1, "auto", "fsr3") == RDNA4G_METALFX_OFF &&
-          rdna4g_metal4_enabled(1, NULL, NULL) == 0 &&
-          rdna4g_metal4_enabled(1, "SPDisplaysReporter", NULL) == 0 &&
-          rdna4g_metal4_enabled(1, "system_profiler", "1") == 0 &&
           rdna4g_vulkan14_requests(1, NULL, NULL, NULL) == 0 &&
           rdna4g_vulkan14_requests(1, "auto", "fsr3", "1") == 0 &&
-          rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0 &&
-          rdna4g_vulkan14_requests_for_proc(1, "SPDisplaysReporter", "auto", "fsr3", "1") == 0);
-    CHECK("Vulkan 1.4: ordinary apps default to auto MetalFX + Metal 3 and honor explicit GARNET_METAL4=1/0",
+          rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0);
+    CHECK("Vulkan 1.4: applications default to auto MetalFX + Metal 4, and GARNET_METAL4=0 disables Metal 4",
           rdna4g_metalfx_route(0, NULL, NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "", NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "auto", NULL) == RDNA4G_METALFX_AUTO &&
           rdna4g_metalfx_route(0, "apple", NULL) == RDNA4G_METALFX_OFF &&
-          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "", NULL, "") == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "auto", NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "", NULL, "") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "auto", NULL, NULL) == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, NULL, NULL, "0") == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests(0, "apple", NULL, NULL) == 0 &&
-          rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0 &&
-          rdna4g_vulkan14_requests_for_proc(0, "Safari", NULL, NULL, NULL) == RDNA4G_VK14_FSR3 &&
-          rdna4g_vulkan14_requests_for_proc(0, "Safari", "apple", NULL, NULL) == 0 &&
-          rdna4g_vulkan14_requests_for_proc(0, "Safari", "apple", NULL, "1") == RDNA4G_VK14_METAL4 &&
-          rdna4g_vulkan14_requests_for_proc(0, "Geekbench", NULL, NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4));
-    CHECK("Vulkan 1.4: System Information processes default to Metal 4 and still honor GARNET_METAL4=0",
-          rdna4g_is_sysinfo_proc("SPDisplaysReporter") == 1 &&
-          rdna4g_is_sysinfo_proc("system_profiler") == 1 &&
-          rdna4g_is_sysinfo_proc("Safari") == 0 &&
-          rdna4g_is_sysinfo_proc("SPDisplaysReporterExtra") == 0 &&
-          rdna4g_is_sysinfo_proc("") == 0 &&
-          rdna4g_is_sysinfo_proc(NULL) == 0 &&
-          rdna4g_metal4_enabled(0, "SPDisplaysReporter", NULL) == 1 &&
-          rdna4g_metal4_enabled(0, "SPDisplaysReporter", "") == 1 &&
-          rdna4g_metal4_enabled(0, "system_profiler", NULL) == 1 &&
-          rdna4g_metal4_enabled(0, "system_profiler", "") == 1 &&
-          rdna4g_metal4_enabled(0, "SPDisplaysReporter", "0") == 0 &&
-          rdna4g_metal4_enabled(0, "system_profiler", "0") == 0 &&
-          rdna4g_metal4_enabled(0, "SPDisplaysReporter", "10") == 0 &&
-          rdna4g_vulkan14_requests_for_proc(0, "SPDisplaysReporter", "apple", NULL, NULL) == RDNA4G_VK14_METAL4 &&
-          rdna4g_vulkan14_requests_for_proc(0, "system_profiler", NULL, NULL, NULL) == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
-          rdna4g_vulkan14_requests_for_proc(0, "SPDisplaysReporter", "apple", NULL, "0") == 0 &&
-          rdna4g_vulkan14_requests_for_proc(0, "system_profiler", "apple", NULL, "0") == 0);
+          rdna4g_vulkan14_requests(0, "apple", NULL, NULL) == RDNA4G_VK14_METAL4 &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0);
     CHECK("Vulkan 1.4: explicit fsr3, fsr4, and apple framegen opt in",
           rdna4g_metalfx_route(0, "fsr3", NULL) == RDNA4G_METALFX_FSR3 &&
           rdna4g_metalfx_route(0, "fsr4", NULL) == RDNA4G_METALFX_FSR4 &&
@@ -135,10 +109,10 @@ int main(int argc, char **argv) {
           rdna4g_vulkan14_requests(0, "fsr3", NULL, "0") == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "fsr4", NULL, "0") == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "apple", "fsr3", "0") == RDNA4G_VK14_FSR3);
-    CHECK("Vulkan 1.4: explicit GARNET_METAL4=1 enables Metal 4, empty/0/invalid fail closed for ordinary apps",
+    CHECK("Vulkan 1.4: Metal 4 enables by default/1, disables on 0, and invalid values fail closed",
           rdna4g_metalfx_route(0, "fsr30", "fsr3") == RDNA4G_METALFX_OFF &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "1") == RDNA4G_VK14_METAL4 &&
-          rdna4g_vulkan14_requests(0, "apple", NULL, "") == 0 &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, "") == RDNA4G_VK14_METAL4 &&
           rdna4g_vulkan14_requests(0, NULL, NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "auto", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "fsr3", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&

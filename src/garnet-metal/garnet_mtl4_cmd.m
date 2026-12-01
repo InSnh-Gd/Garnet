@@ -1275,8 +1275,7 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
 @end
 
 GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error) {
-    unsigned paths = rdna4g_vulkan14_requests_for_proc(rdna4_is_ws(), getprogname(), NULL, NULL,
-                                                       getenv("GARNET_METAL4"));
+    unsigned paths = rdna4g_vulkan14_requests(rdna4_is_ws(), NULL, NULL, getenv("GARNET_METAL4"));
     if (!(paths & RDNA4G_VK14_METAL4)) {
         if (error) *error = rdna4_err(1, @"Metal 4 is disabled");
         return NO;
