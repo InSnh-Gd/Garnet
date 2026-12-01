@@ -793,7 +793,7 @@ static VkResult rdna4_mtl4_wait_surface(uint32_t surfaceID, uint64_t targetSeq, 
 // [queue signalEvent:sharedEvent value:1]), but [drawable present] does not wait
 // on CPU-signaled shared events alone; arm QuartzCore's event bookkeeping here and
 // still drain retirement synchronously in signalDrawable: to guarantee zero tearing.
-static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id<MTL4CommandQueue> queue) {
+static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
     if ([drawable respondsToSelector:@selector(signalOnCommandQueue:)])
         [(id<RDNA4MTL4TexturedDrawable>)drawable signalOnCommandQueue:queue];
 }
