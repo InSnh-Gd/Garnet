@@ -1193,6 +1193,230 @@ static void test_wave5_geom_ift_offset_and_spv(void) {
           "compact preserves rt_sbt_safe, rt_sbt_has_aabb, and rt_sbt_max_slot");
 }
 
+typedef struct {
+    uint64_t node;
+    uint64_t kids[4];
+    uint32_t count;
+} test_dag_adj_t;
+
+typedef struct {
+    const test_dag_adj_t *nodes;
+    uint32_t count;
+} test_dag_graph_t;
+
+static uint32_t test_dag_get_children(uint64_t node_id, void *ctx, uint32_t offset,
+                                      uint64_t *out_ids, uint32_t cap) {
+    const test_dag_graph_t *g = (const test_dag_graph_t *)ctx;
+    if (!g) return 0u;
+    for (uint32_t i = 0u; i < g->count; i++) {
+        if (g->nodes[i].node != node_id) continue;
+        if (offset >= g->nodes[i].count) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t k = offset; k < g->nodes[i].count && n < cap; k++)
+            out_ids[n++] = g->nodes[i].kids[k];
+        return n;
+    }
+    return 0u;
+}
+
+static void test_mlas_nesting_promotion_and_indirect(void) {
+    /* 1. Kind -> Vulkan AS type mapping and Depth-1 single-level invariance. */
+    CHECK(rdna4rt_kind_to_vk_as_type(RDNA4RT_KIND_BLAS) == RDNA4RT_VK_AS_TYPE_BOTTOM_LEVEL_KHR &&
+          rdna4rt_kind_to_vk_as_type(RDNA4RT_KIND_TLAS) == RDNA4RT_VK_AS_TYPE_TOP_LEVEL_KHR &&
+          rdna4rt_kind_to_vk_as_type(RDNA4RT_KIND_MDLAS) == RDNA4RT_VK_AS_TYPE_MID_LEVEL_AMDX &&
+          rdna4rt_kind_is_instance(RDNA4RT_KIND_TLAS) &&
+          rdna4rt_kind_is_instance(RDNA4RT_KIND_MDLAS) &&
+          !rdna4rt_kind_is_instance(RDNA4RT_KIND_BLAS),
+          "AS kind helpers map BLAS/TLAS/MDLAS to exact Vulkan types");
+
+    rdna4rt_inst_child_info_t blas_child = {
+        .object_id = 0x10u, .kind = RDNA4RT_KIND_BLAS, .state = RDNA4RT_STATE_BUILT,
+        .device_address = 0x10000u, .nesting_depth = 0u
+    };
+    rdna4rt_nesting_plan_t nplan;
+    CHECK(rdna4rt_validate_instance_children(0x20u, &blas_child, 1u, 0, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 1u && nplan.uses_mlas == 0 && nplan.promote_count == 0u,
+          "Depth-1 BLAS-only TLAS succeeds even with MLAS disabled and requires zero promotion");
+
+    rdna4rt_accel_meta_t mid2;
+    rdna4rt_meta_init(&mid2, 8192u, RDNA4RT_KIND_UNKNOWN);
+    CHECK(rdna4rt_state_apply_build_mlas(&mid2, RDNA4RT_KIND_TLAS, 4096u, RDNA4RT_USAGE_REFIT,
+                                         1u, 0x1111u, 0u, 1u) == RDNA4RT_OK &&
+          mid2.kind == RDNA4RT_KIND_TLAS && mid2.nesting_depth == 1u && mid2.promoted_mdlas == 0u &&
+          rdna4rt_effective_instance_build_kind(&mid2) == RDNA4RT_KIND_TLAS,
+          "Depth-1 instance AS builds as TOP_LEVEL_KHR with zero MLAS promotion");
+
+    /* 2. MLAS disabled (GARNET_RT_MLAS=0) fails closed on nested TLAS child. */
+    rdna4rt_inst_child_info_t mid2_child = {
+        .object_id = 0x20u, .kind = mid2.kind, .state = mid2.state,
+        .device_address = 0x20000u, .nesting_depth = mid2.nesting_depth
+    };
+    CHECK(rdna4rt_validate_instance_children(0x30u, &mid2_child, 1u, 0, &nplan) == RDNA4RT_ERR_MLAS_UNSUPPORTED,
+          "nested TLAS child rejected when multiLevelRayTracing is disabled");
+    CHECK(rdna4rt_state_promote_mdlas(&mid2, 0) == RDNA4RT_ERR_MLAS_UNSUPPORTED &&
+          mid2.kind == RDNA4RT_KIND_TLAS && mid2.promoted_mdlas == 0u,
+          "lazy promotion fails closed without mutating metadata when MLAS is disabled");
+
+    /* 3. Depth-2 lazy promotion (duplicate child deduplicated) + subsequent MDLAS build/refit/copy/compact. */
+    rdna4rt_inst_child_info_t dup_mid2[2] = { mid2_child, mid2_child };
+    CHECK(rdna4rt_validate_instance_children(0x30u, dup_mid2, 2u, 1, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 2u && nplan.uses_mlas == 1 && nplan.promote_count == 1u,
+          "Depth-2 validates nested TLAS child and deduplicates promote_count");
+    CHECK(rdna4rt_state_promote_mdlas(&mid2, 1) == RDNA4RT_OK &&
+          mid2.kind == RDNA4RT_KIND_MDLAS && mid2.promoted_mdlas == 1u && mid2.nesting_depth == 1u &&
+          rdna4rt_effective_instance_build_kind(&mid2) == RDNA4RT_KIND_MDLAS,
+          "lazy promotion transitions Mid2 to MDLAS and pins subsequent builds to MID_LEVEL_AMDX");
+
+    /* Subsequent build/refit/copy/compact of promoted MDLAS preserves MDLAS state. */
+    CHECK(rdna4rt_state_apply_build_mlas(&mid2, RDNA4RT_KIND_MDLAS, 4096u, RDNA4RT_USAGE_REFIT,
+                                         1u, 0x1111u, 0u, 1u) == RDNA4RT_OK &&
+          mid2.kind == RDNA4RT_KIND_MDLAS && mid2.promoted_mdlas == 1u,
+          "subsequent build on promoted Mid2 targets MDLAS directly");
+    rdna4rt_accel_meta_t mid2_refit;
+    rdna4rt_meta_init(&mid2_refit, 8192u, RDNA4RT_KIND_UNKNOWN);
+    CHECK(rdna4rt_state_apply_refit_mlas(&mid2, &mid2_refit, RDNA4RT_KIND_MDLAS, 4096u,
+                                         1u, 0x1111u, RDNA4RT_REFIT_OPT_VERTEX_DATA, 0u, 1u) == RDNA4RT_OK &&
+          mid2_refit.kind == RDNA4RT_KIND_MDLAS && mid2_refit.nesting_depth == 1u && mid2_refit.promoted_mdlas == 1u,
+          "out-of-place refit on MDLAS preserves MDLAS kind and nesting_depth");
+    CHECK(rdna4rt_state_apply_refit_mlas(&mid2, &mid2, RDNA4RT_KIND_MDLAS, 0u,
+                                         1u, 0u, RDNA4RT_REFIT_OPT_PER_PRIMITIVE_DATA, 0u, 0u) == RDNA4RT_OK &&
+          mid2.kind == RDNA4RT_KIND_MDLAS && mid2.nesting_depth == 1u,
+          "per-primitive-only refit on MDLAS preserves kind and depth");
+
+    rdna4rt_accel_meta_t mid2_copy, mid2_cmp;
+    rdna4rt_meta_init(&mid2_copy, 8192u, RDNA4RT_KIND_UNKNOWN);
+    rdna4rt_meta_init(&mid2_cmp, 4096u, RDNA4RT_KIND_UNKNOWN);
+    CHECK(rdna4rt_state_apply_copy(&mid2, &mid2_copy, 0) == RDNA4RT_OK &&
+          mid2_copy.kind == RDNA4RT_KIND_MDLAS && mid2_copy.nesting_depth == 1u && mid2_copy.promoted_mdlas == 1u,
+          "copy preserves MDLAS kind, nesting_depth, and promoted_mdlas");
+    CHECK(rdna4rt_state_apply_compact(&mid2, &mid2_cmp, 0, 2048u) == RDNA4RT_OK &&
+          mid2_cmp.kind == RDNA4RT_KIND_MDLAS && mid2_cmp.state == RDNA4RT_STATE_COMPACTED &&
+          mid2_cmp.nesting_depth == 1u && mid2_cmp.promoted_mdlas == 1u && mid2_cmp.allow_refit == 0u,
+          "compact preserves MDLAS kind, nesting_depth, and promoted_mdlas while disabling refit");
+
+    /* Compacted-before-promotion TLAS can be promoted to compacted MDLAS cleanly. */
+    rdna4rt_accel_meta_t pre_tlas, pre_cmp;
+    rdna4rt_meta_init(&pre_tlas, 8192u, RDNA4RT_KIND_TLAS);
+    rdna4rt_meta_init(&pre_cmp, 2048u, RDNA4RT_KIND_UNKNOWN);
+    CHECK(rdna4rt_state_apply_build_mlas(&pre_tlas, RDNA4RT_KIND_TLAS, 4096u, RDNA4RT_USAGE_NONE,
+                                         1u, 0x2222u, 0u, 1u) == RDNA4RT_OK &&
+          rdna4rt_state_apply_compact(&pre_tlas, &pre_cmp, 0, 1536u) == RDNA4RT_OK &&
+          pre_cmp.kind == RDNA4RT_KIND_TLAS && pre_cmp.state == RDNA4RT_STATE_COMPACTED &&
+          rdna4rt_state_promote_mdlas(&pre_cmp, 1) == RDNA4RT_OK &&
+          pre_cmp.kind == RDNA4RT_KIND_MDLAS && pre_cmp.state == RDNA4RT_STATE_COMPACTED &&
+          pre_cmp.promoted_mdlas == 1u,
+          "compacted-before-promotion TLAS promotes cleanly to compacted MDLAS");
+
+    /* 4. Depth-3 hierarchy (Root -> Mid1 -> Mid2 -> BLAS) and Depth-4 rejection. */
+    rdna4rt_accel_meta_t mid1, root3;
+    rdna4rt_meta_init(&mid1, 8192u, RDNA4RT_KIND_TLAS);
+    CHECK(rdna4rt_state_apply_build_mlas(&mid1, RDNA4RT_KIND_TLAS, 4096u, RDNA4RT_USAGE_REFIT,
+                                         1u, 0x3333u, 0u, 2u) == RDNA4RT_OK,
+          "Mid1 builds at Depth 2");
+    rdna4rt_inst_child_info_t mid1_child = {
+        .object_id = 0x30u, .kind = mid1.kind, .state = mid1.state,
+        .device_address = 0x30000u, .nesting_depth = mid1.nesting_depth
+    };
+    CHECK(rdna4rt_validate_instance_children(0x40u, &mid1_child, 1u, 1, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 3u && nplan.uses_mlas == 1 && nplan.promote_count == 1u,
+          "Depth-3 Root validates Depth-2 Mid1 child and requests lazy promotion");
+    CHECK(rdna4rt_state_promote_mdlas(&mid1, 1) == RDNA4RT_OK &&
+          mid1.kind == RDNA4RT_KIND_MDLAS && mid1.nesting_depth == 2u,
+          "Mid1 promotes to Depth-2 MDLAS");
+    /* Already-promoted MDLAS needs zero re-promotion on subsequent parent builds. */
+    mid1_child.kind = mid1.kind;
+    CHECK(rdna4rt_validate_instance_children(0x40u, &mid1_child, 1u, 1, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 3u && nplan.uses_mlas == 1 && nplan.promote_count == 0u,
+          "already-promoted Depth-2 MDLAS child requires zero re-promotion");
+
+    rdna4rt_meta_init(&root3, 8192u, RDNA4RT_KIND_TLAS);
+    CHECK(rdna4rt_state_apply_build_mlas(&root3, RDNA4RT_KIND_MDLAS, 4096u, RDNA4RT_USAGE_NONE,
+                                         1u, 0x4444u, 0u, 3u) == RDNA4RT_ERR_DEPTH_EXCEEDED,
+          "Depth-3 AS cannot be built as MDLAS");
+    CHECK(rdna4rt_state_apply_build_mlas(&root3, RDNA4RT_KIND_TLAS, 4096u, RDNA4RT_USAGE_NONE,
+                                         1u, 0x4444u, 0u, 3u) == RDNA4RT_OK &&
+          root3.kind == RDNA4RT_KIND_TLAS && root3.nesting_depth == 3u && root3.promoted_mdlas == 0u,
+          "Depth-3 Root builds cleanly as TOP_LEVEL_KHR");
+    CHECK(rdna4rt_state_promote_mdlas(&root3, 1) == RDNA4RT_ERR_DEPTH_EXCEEDED,
+          "Depth-3 Root cannot be promoted to MDLAS (would create Depth-4)");
+
+    rdna4rt_inst_child_info_t root3_child = {
+        .object_id = 0x40u, .kind = root3.kind, .state = root3.state,
+        .device_address = 0x40000u, .nesting_depth = root3.nesting_depth
+    };
+    CHECK(rdna4rt_validate_instance_children(0x50u, &root3_child, 1u, 1, &nplan) == RDNA4RT_ERR_DEPTH_EXCEEDED,
+          "Depth-4 nesting rejected fail-closed");
+    CHECK(rdna4rt_state_apply_build_mlas(&root3, RDNA4RT_KIND_TLAS, 4096u, RDNA4RT_USAGE_NONE,
+                                         1u, 0x4444u, 0u, 4u) == RDNA4RT_ERR_DEPTH_EXCEEDED,
+          "state_apply_build_mlas rejects nesting_depth > 3");
+
+    /* 5. Self-reference, 2-hop cycle, 3-hop cycle rejected; shared DAG diamond allowed. */
+    CHECK(rdna4rt_validate_instance_children(0x30u, &mid1_child, 1u, 1, &nplan) == RDNA4RT_ERR_CYCLE,
+          "direct self-reference rejected in validate_instance_children");
+    rdna4rt_inst_child_info_t unbuilt_child = mid1_child;
+    unbuilt_child.state = RDNA4RT_STATE_UNBUILT;
+    CHECK(rdna4rt_validate_instance_children(0x50u, &unbuilt_child, 1u, 1, &nplan) == RDNA4RT_ERR_STATE,
+          "unbuilt child rejected in validate_instance_children");
+
+    const test_dag_adj_t dag_nodes[4] = {
+        { 0x100u, { 0x200u, 0x300u }, 2u },
+        { 0x200u, { 0x400u },         1u },
+        { 0x300u, { 0x400u },         1u },
+        { 0x400u, { 0u },             0u },
+    };
+    const test_dag_graph_t g = { dag_nodes, 4u };
+    const uint64_t self_ref[1] = { 0x200u };
+    CHECK(rdna4rt_check_acyclic(0x200u, self_ref, 1u, test_dag_get_children, (void *)&g) == RDNA4RT_ERR_CYCLE,
+          "check_acyclic rejects direct self-reference");
+    const uint64_t cycle2[1] = { 0x100u };
+    CHECK(rdna4rt_check_acyclic(0x200u, cycle2, 1u, test_dag_get_children, (void *)&g) == RDNA4RT_ERR_CYCLE,
+          "check_acyclic rejects 2-hop cycle (0x200 -> 0x100 -> 0x200)");
+    const uint64_t cycle3[1] = { 0x100u };
+    CHECK(rdna4rt_check_acyclic(0x400u, cycle3, 1u, test_dag_get_children, (void *)&g) == RDNA4RT_ERR_CYCLE,
+          "check_acyclic rejects 3-hop cycle (0x400 -> 0x100 -> 0x200 -> 0x400)");
+    const uint64_t diamond_kids[2] = { 0x200u, 0x300u };
+    CHECK(rdna4rt_check_acyclic(0x500u, diamond_kids, 2u, test_dag_get_children, (void *)&g) == RDNA4RT_OK,
+          "check_acyclic permits shared-child DAG diamond");
+
+    /* 6. Indirect & IndirectMotion descriptor BDA scanning for MLAS resolution. */
+    uint8_t ind_buf[16 + 3 * 80];
+    memset(ind_buf, 0, sizeof(ind_buf));
+    rdna4rt_mtl_instance_indirect_t i0 = { .accel_struct_id = 0xAAA000u };
+    rdna4rt_mtl_instance_indirect_t i1 = { .accel_struct_id = 0u };
+    rdna4rt_mtl_instance_indirect_t i2 = { .accel_struct_id = 0xBBB000u };
+    memcpy(ind_buf + 16 + 0 * 80, &i0, sizeof(i0));
+    memcpy(ind_buf + 16 + 1 * 80, &i1, sizeof(i1));
+    memcpy(ind_buf + 16 + 2 * 80, &i2, sizeof(i2));
+    uint64_t found[4] = {0};
+    uint32_t nfound = 0u;
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_INDIRECT, ind_buf, sizeof(ind_buf),
+                                       16u, 80u, 3u, found, 4u, &nfound) == RDNA4RT_OK &&
+          nfound == 2u && found[0] == 0xAAA000u && found[1] == 0xBBB000u,
+          "scan_indirect_as_ids extracts non-zero BDAs from strided Indirect descriptors");
+
+    rdna4rt_mtl_instance_indirect_motion_t im[3] = {
+        { .accel_struct_id = 0xCCC000u },
+        { .accel_struct_id = 0xCCC000u },
+        { .accel_struct_id = 0xDDD000u },
+    };
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_INDIRECT_MOTION, (const uint8_t *)im, sizeof(im),
+                                       0u, 0u, 3u, found, 4u, &nfound) == RDNA4RT_OK &&
+          nfound == 2u && found[0] == 0xCCC000u && found[1] == 0xDDD000u,
+          "scan_indirect_as_ids deduplicates IndirectMotion BDAs");
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_INDIRECT_MOTION, (const uint8_t *)im, sizeof(im),
+                                       0u, 0u, 3u, found, 1u, &nfound) == RDNA4RT_ERR_LIMIT,
+          "scan_indirect_as_ids reports LIMIT when unique IDs exceed output capacity");
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_INDIRECT, ind_buf, 64u,
+                                       0u, 0u, 1u, found, 4u, &nfound) == RDNA4RT_ERR_BOUNDS,
+          "scan_indirect_as_ids rejects truncated buffer");
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_INDIRECT, ind_buf, sizeof(ind_buf),
+                                       2u, 0u, 1u, found, 4u, &nfound) == RDNA4RT_ERR_ALIGNMENT,
+          "scan_indirect_as_ids rejects misaligned offset");
+    CHECK(rdna4rt_scan_indirect_as_ids(RDNA4RT_INST_DESC_DEFAULT, ind_buf, sizeof(ind_buf),
+                                       0u, 0u, 1u, found, 4u, &nfound) == RDNA4RT_ERR_INVALID_ARG,
+          "scan_indirect_as_ids rejects non-indirect descriptor type");
+}
+
 int main(void) {
     test_caps_and_alignment();
     test_usage_sizes_and_scratch();
@@ -1206,6 +1430,7 @@ int main(void) {
     test_wave4_heap_as_sizing_and_validation();
     test_wave4_prim_and_query_pools();
     test_wave5_geom_ift_offset_and_spv();
+    test_mlas_nesting_promotion_and_indirect();
     printf("test-rt-accel: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

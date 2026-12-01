@@ -865,6 +865,8 @@ GARNET_INTERNAL __attribute__((unused)) BOOL rdna4_rt_fill_stage_prim_table(
             if (canRetain) ((void (*)(id, SEL, id))objc_msgSend)(cb, retainSel, raw);
             id handle = [as rdna4CurrentHandle];
             if (handle && canRetain) ((void (*)(id, SEL, id))objc_msgSend)(cb, retainSel, handle);
+            id midHandle = [as rdna4MidLevelHandle];
+            if (midHandle && canRetain) ((void (*)(id, SEL, id))objc_msgSend)(cb, retainSel, midHandle);
             id primData = [as rdna4CurrentPrimData];
             if (primData && canRetain) ((void (*)(id, SEL, id))objc_msgSend)(cb, retainSel, primData);
         }
@@ -936,13 +938,16 @@ static BOOL rdna4_rt_prim_pool_push(const rdna4rt_buf_pool_entry_t *entry) {
         }
         allocTarget = bucket;
     }
+    VkBufferUsageFlags bufUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (RDNA4R.accelStruct)
+        bufUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = allocTarget,
-        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+        .usage = bufUsage
     };
     VkResult r = vkCreateBuffer(RDNA4R.dev, &bci, NULL, &_buf);
     if (r != VK_SUCCESS || !_buf) {
@@ -1241,8 +1246,12 @@ static BOOL rdna4_rt_prim_pool_push(const rdna4rt_buf_pool_entry_t *entry) {
 - (instancetype)initWithStorage:(GarnetASStorage *)storage kind:(rdna4rt_kind_t)kind error:(NSError **)err {
     self = [super init];
     if (!self) return nil;
-    if (!storage || !storage->_buf || (kind != RDNA4RT_KIND_BLAS && kind != RDNA4RT_KIND_TLAS)) {
+    if (!storage || !storage->_buf || !rdna4rt_kind_is_valid(kind)) {
         if (err) *err = rdna4_err(143, @"accel handle: invalid storage or AS kind");
+        return nil;
+    }
+    if (kind == RDNA4RT_KIND_MDLAS && !RDNA4R.multiLevelRayTracing) {
+        if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
         return nil;
     }
     if (!rdna4_rt_resolve_funcs()) {
@@ -1256,9 +1265,7 @@ static BOOL rdna4_rt_prim_pool_push(const rdna4rt_buf_pool_entry_t *entry) {
         .buffer = storage->_buf,
         .offset = 0,
         .size = storage->_backingSize,
-        .type = (kind == RDNA4RT_KIND_TLAS)
-            ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
-            : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        .type = (VkAccelerationStructureTypeKHR)rdna4rt_kind_to_vk_as_type(kind)
     };
     VkResult r = RDNA4RTFn.createAS(RDNA4R.dev, &ci, NULL, &_vkAS);
     if (r != VK_SUCCESS || _vkAS == VK_NULL_HANDLE) {
@@ -1392,6 +1399,39 @@ GARNET_INTERNAL VkDeviceAddress rdna4_rt_ensure_unit_box_blas(NSError **err) {
     return bda;
 }
 
+// Weak live-AS BDA registry so indirect instance descriptors can resolve accel_struct_id BDAs
+// back to GarnetAccelerationStructure instances for MLAS depth/cycle/promotion checks.
+static pthread_mutex_t g_rtAsRegMu = PTHREAD_MUTEX_INITIALIZER;
+static NSMapTable<NSNumber *, GarnetAccelerationStructure *> *g_rtAsReg = nil;
+
+static void rdna4_rt_as_registry_register(uint64_t bda, GarnetAccelerationStructure *as) {
+    if (!bda || !as) return;
+    pthread_mutex_lock(&g_rtAsRegMu);
+    if (!g_rtAsReg) g_rtAsReg = [NSMapTable strongToWeakObjectsMapTable];
+    [g_rtAsReg setObject:as forKey:@(bda)];
+    pthread_mutex_unlock(&g_rtAsRegMu);
+}
+
+static void rdna4_rt_as_registry_unregister(uint64_t bda, const void *expectedPtr) {
+    if (!bda) return;
+    pthread_mutex_lock(&g_rtAsRegMu);
+    if (g_rtAsReg) {
+        GarnetAccelerationStructure *cur = [g_rtAsReg objectForKey:@(bda)];
+        if (!cur || (__bridge const void *)cur == expectedPtr)
+            [g_rtAsReg removeObjectForKey:@(bda)];
+    }
+    pthread_mutex_unlock(&g_rtAsRegMu);
+}
+
+GARNET_INTERNAL GarnetAccelerationStructure *rdna4_rt_as_registry_lookup(id dev, uint64_t bda) {
+    if (!bda) return nil;
+    pthread_mutex_lock(&g_rtAsRegMu);
+    GarnetAccelerationStructure *as = g_rtAsReg ? [g_rtAsReg objectForKey:@(bda)] : nil;
+    pthread_mutex_unlock(&g_rtAsRegMu);
+    if (as && dev && [as device] != dev) return nil;
+    return as;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // GarnetAccelerationStructure (MTLAccelerationStructure + MTLResource)
 // ---------------------------------------------------------------------------------------------------------------
@@ -1455,16 +1495,25 @@ RDNA4_DNR(GarnetAccelerationStructure)
         _hpDedicated = storage->_hpDedicated;
     }
     GarnetASHandle *handle = nil;
+    GarnetASHandle *midHandle = nil;
     if (kind == RDNA4RT_KIND_BLAS || kind == RDNA4RT_KIND_TLAS) {
         handle = [[GarnetASHandle alloc] initWithStorage:storage kind:kind error:err];
         if (!handle) return nil;
+    } else if (kind == RDNA4RT_KIND_MDLAS) {
+        handle = [[GarnetASHandle alloc] initWithStorage:storage kind:RDNA4RT_KIND_TLAS error:err];
+        if (!handle) return nil;
+        midHandle = [[GarnetASHandle alloc] initWithStorage:storage kind:RDNA4RT_KIND_MDLAS error:err];
+        if (!midHandle) return nil;
     }
     pthread_mutex_init(&_mu, NULL);
     _muInit = YES;
     _dev = dev;
     _size = size;
     _handle = handle;
+    _midLevelHandle = midHandle;
     rdna4rt_meta_init(&_meta, (uint64_t)size, kind);
+    _registryBda = (uint64_t)(handle ? handle->_deviceAddress : storage->_deviceAddress);
+    if (_registryBda) rdna4_rt_as_registry_register(_registryBda, self);
     RDNA4LOGR("GarnetAccelerationStructure %p: size %lu (backing %llu, alloc %llu, kind %u, heap %p off %lu)",
               (__bridge void *)self, (unsigned long)size,
               (unsigned long long)backingSize, (unsigned long long)storage->_allocatedSize,
@@ -1473,12 +1522,17 @@ RDNA4_DNR(GarnetAccelerationStructure)
 }
 
 - (void)dealloc {
+    uint64_t regBda = _registryBda;
+    _registryBda = 0u;
+    if (regBda) rdna4_rt_as_registry_unregister(regBda, (__bridge const void *)self);
     uint64_t regAs = _registeredAsBda;
     uint64_t regPayload = _registeredPayloadBda;
     _registeredAsBda = 0u;
     _registeredPayloadBda = 0u;
     if (regAs) rdna4_rt_prim_table_unregister_cpu(regAs, regPayload);
+    _childAccelStructs = nil;
     _primData = nil;
+    _midLevelHandle = nil;
     _handle = nil;
     RDNA4_HEAP_RETIRE;
     _storage = nil;
@@ -1486,12 +1540,39 @@ RDNA4_DNR(GarnetAccelerationStructure)
 }
 
 - (GarnetASHandle *)rdna4EnsureHandleForKind:(rdna4rt_kind_t)kind error:(NSError **)err {
-    if (kind != RDNA4RT_KIND_BLAS && kind != RDNA4RT_KIND_TLAS) {
+    if (!rdna4rt_kind_is_valid(kind)) {
         if (err) *err = rdna4_err(144, @"invalid acceleration structure kind");
         return nil;
     }
+    if (kind == RDNA4RT_KIND_MDLAS) {
+        if (!RDNA4R.multiLevelRayTracing) {
+            if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
+            return nil;
+        }
+        // Preserve a TOP_LEVEL_KHR alias in _handle so direct ray tracing continues to work unchanged.
+        if (![self rdna4EnsureHandleForKind:RDNA4RT_KIND_TLAS error:err]) return nil;
+        pthread_mutex_lock(&_mu);
+        if (_midLevelHandle && _midLevelHandle->_kind == RDNA4RT_KIND_MDLAS) {
+            GarnetASHandle *existing = _midLevelHandle;
+            pthread_mutex_unlock(&_mu);
+            return existing;
+        }
+        GarnetASStorage *storage = _storage;
+        pthread_mutex_unlock(&_mu);
+        GarnetASHandle *created = [[GarnetASHandle alloc] initWithStorage:storage kind:RDNA4RT_KIND_MDLAS error:err];
+        if (!created) return nil;
+        pthread_mutex_lock(&_mu);
+        if (!_midLevelHandle || _midLevelHandle->_kind != RDNA4RT_KIND_MDLAS) _midLevelHandle = created;
+        GarnetASHandle *result = _midLevelHandle;
+        pthread_mutex_unlock(&_mu);
+        return result;
+    }
     pthread_mutex_lock(&_mu);
     if (_handle && _handle->_kind == kind) {
+        if (kind == RDNA4RT_KIND_BLAS) {
+            _midLevelHandle = nil;
+            _childAccelStructs = nil;
+        }
         GarnetASHandle *existing = _handle;
         pthread_mutex_unlock(&_mu);
         return existing;
@@ -1500,10 +1581,22 @@ RDNA4_DNR(GarnetAccelerationStructure)
     pthread_mutex_unlock(&_mu);
     GarnetASHandle *created = [[GarnetASHandle alloc] initWithStorage:storage kind:kind error:err];
     if (!created) return nil;
+    uint64_t newRegBda = 0u, oldRegBda = 0u;
     pthread_mutex_lock(&_mu);
     if (!_handle || _handle->_kind != kind) _handle = created;
+    if (kind == RDNA4RT_KIND_BLAS) {
+        _midLevelHandle = nil;
+        _childAccelStructs = nil;
+    }
     GarnetASHandle *result = _handle;
+    if (result && result->_deviceAddress && (uint64_t)result->_deviceAddress != _registryBda) {
+        oldRegBda = _registryBda;
+        _registryBda = (uint64_t)result->_deviceAddress;
+        newRegBda = _registryBda;
+    }
     pthread_mutex_unlock(&_mu);
+    if (oldRegBda) rdna4_rt_as_registry_unregister(oldRegBda, (__bridge const void *)self);
+    if (newRegBda) rdna4_rt_as_registry_register(newRegBda, self);
     return result;
 }
 
@@ -1512,6 +1605,56 @@ RDNA4_DNR(GarnetAccelerationStructure)
     GarnetASHandle *h = _handle;
     pthread_mutex_unlock(&_mu);
     return h;
+}
+
+- (GarnetASHandle *)rdna4MidLevelHandle {
+    pthread_mutex_lock(&_mu);
+    GarnetASHandle *h = _midLevelHandle;
+    pthread_mutex_unlock(&_mu);
+    return h;
+}
+
+- (GarnetASHandle *)rdna4EnsureMidLevelHandle:(NSError **)err {
+    return [self rdna4EnsureHandleForKind:RDNA4RT_KIND_MDLAS error:err];
+}
+
+- (GarnetASHandle *)rdna4BuildHandleForKind:(rdna4rt_kind_t)kind {
+    pthread_mutex_lock(&_mu);
+    GarnetASHandle *h = (kind == RDNA4RT_KIND_MDLAS && _midLevelHandle) ? _midLevelHandle : _handle;
+    pthread_mutex_unlock(&_mu);
+    return h;
+}
+
+- (void)rdna4ClearMidLevelHandle {
+    pthread_mutex_lock(&_mu);
+    _midLevelHandle = nil;
+    pthread_mutex_unlock(&_mu);
+}
+
+- (NSArray<GarnetAccelerationStructure *> *)rdna4ChildAccelStructs {
+    pthread_mutex_lock(&_mu);
+    NSArray<GarnetAccelerationStructure *> *arr = _childAccelStructs ? [_childAccelStructs allObjects] : @[];
+    pthread_mutex_unlock(&_mu);
+    return arr;
+}
+
+- (void)rdna4SetChildAccelStructs:(NSArray<GarnetAccelerationStructure *> *)children {
+    pthread_mutex_lock(&_mu);
+    if (!children || children.count == 0) {
+        _childAccelStructs = nil;
+    } else {
+        NSHashTable<GarnetAccelerationStructure *> *tbl =
+            [NSHashTable hashTableWithOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)];
+        for (GarnetAccelerationStructure *c in children) {
+            if (c) [tbl addObject:c];
+        }
+        _childAccelStructs = tbl.count ? tbl : nil;
+    }
+    pthread_mutex_unlock(&_mu);
+}
+
+- (uint64_t)rdna4StorageBackingSize {
+    return _storage ? _storage->_backingSize : 0u;
 }
 
 - (GarnetASPrimData *)rdna4CurrentPrimData {

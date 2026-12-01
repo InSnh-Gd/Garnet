@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "garnet_devcaps.h"
 
@@ -31,6 +32,10 @@
 #define RDNA4RT_QUERY_POOL_MAX_FREE         8u
 #define RDNA4RT_INSTANCE_CUSTOM_INDEX_MAX   UINT32_C(0x00FFFFFF)
 #define RDNA4RT_INSTANCE_SBT_OFFSET_MAX     UINT32_C(0x00FFFFFF)
+#define RDNA4RT_MAX_MLAS_DEPTH              UINT32_C(3)
+#define RDNA4RT_VK_AS_TYPE_TOP_LEVEL_KHR    UINT32_C(0)
+#define RDNA4RT_VK_AS_TYPE_BOTTOM_LEVEL_KHR UINT32_C(1)
+#define RDNA4RT_VK_AS_TYPE_MID_LEVEL_AMDX   UINT32_C(1000648000)
 
 /* Metal MTLAccelerationStructureUsage bit values (macOS 11..15). */
 enum {
@@ -150,7 +155,22 @@ typedef enum {
     RDNA4RT_KIND_UNKNOWN = 0u,
     RDNA4RT_KIND_BLAS    = 1u,
     RDNA4RT_KIND_TLAS    = 2u,
+    RDNA4RT_KIND_MDLAS   = 3u,
 } rdna4rt_kind_t;
+
+static inline int rdna4rt_kind_is_instance(rdna4rt_kind_t kind) {
+    return kind == RDNA4RT_KIND_TLAS || kind == RDNA4RT_KIND_MDLAS;
+}
+
+static inline int rdna4rt_kind_is_valid(rdna4rt_kind_t kind) {
+    return kind == RDNA4RT_KIND_BLAS || rdna4rt_kind_is_instance(kind);
+}
+
+static inline uint32_t rdna4rt_kind_to_vk_as_type(rdna4rt_kind_t kind) {
+    if (kind == RDNA4RT_KIND_MDLAS) return RDNA4RT_VK_AS_TYPE_MID_LEVEL_AMDX;
+    if (kind == RDNA4RT_KIND_TLAS)  return RDNA4RT_VK_AS_TYPE_TOP_LEVEL_KHR;
+    return RDNA4RT_VK_AS_TYPE_BOTTOM_LEVEL_KHR;
+}
 
 typedef enum {
     RDNA4RT_STATE_UNBUILT   = 0u,
@@ -171,6 +191,9 @@ typedef enum {
     RDNA4RT_ERR_STATE,
     RDNA4RT_ERR_NAN_TRANSFORM,
     RDNA4RT_ERR_OUT_OF_RANGE_INDEX,
+    RDNA4RT_ERR_MLAS_UNSUPPORTED,
+    RDNA4RT_ERR_DEPTH_EXCEEDED,
+    RDNA4RT_ERR_CYCLE,
 } rdna4rt_err_t;
 
 static inline const char *rdna4rt_err_str(rdna4rt_err_t e) {
@@ -187,6 +210,9 @@ static inline const char *rdna4rt_err_str(rdna4rt_err_t e) {
     case RDNA4RT_ERR_STATE:              return "invalid acceleration structure lifecycle transition";
     case RDNA4RT_ERR_NAN_TRANSFORM:      return "non-finite (NaN/Inf) transform matrix";
     case RDNA4RT_ERR_OUT_OF_RANGE_INDEX: return "instance accelerationStructureIndex or bitfield out of range";
+    case RDNA4RT_ERR_MLAS_UNSUPPORTED:   return "multi-level acceleration structures require VK_AMDX_multi_level_acceleration_structure";
+    case RDNA4RT_ERR_DEPTH_EXCEEDED:     return "multi-level acceleration structure nesting depth exceeds limit (3)";
+    case RDNA4RT_ERR_CYCLE:              return "multi-level acceleration structure cycle or self-reference detected";
     default:                             return "unknown acceleration structure error";
     }
 }
@@ -345,6 +371,11 @@ _Static_assert(RDNA4RT_VK_BUILD_ALLOW_DATA_ACCESS == (uint32_t)VK_BUILD_ACCELERA
 #endif
 _Static_assert(RDNA4RT_VK_COPY_CLONE == (uint32_t)VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR, "COPY_CLONE");
 _Static_assert(RDNA4RT_VK_COPY_COMPACT == (uint32_t)VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR, "COPY_COMPACT");
+_Static_assert(RDNA4RT_VK_AS_TYPE_TOP_LEVEL_KHR == (uint32_t)VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, "TOP_LEVEL_KHR");
+_Static_assert(RDNA4RT_VK_AS_TYPE_BOTTOM_LEVEL_KHR == (uint32_t)VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, "BOTTOM_LEVEL_KHR");
+#if defined(VK_AMDX_multi_level_acceleration_structure) && defined(VK_ENABLE_BETA_EXTENSIONS)
+_Static_assert(RDNA4RT_VK_AS_TYPE_MID_LEVEL_AMDX == (uint32_t)VK_ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX, "MID_LEVEL_AMDX");
+#endif
 #endif
 
 /* Overflow-safe arithmetic and alignment helpers. */
@@ -1353,7 +1384,15 @@ typedef struct {
     uint32_t rt_sbt_safe;
     uint32_t rt_sbt_has_aabb;
     uint32_t rt_sbt_max_slot;
+    uint32_t nesting_depth;   /* 0=BLAS, 1=single-level TLAS, 2..3=multi-level Root/Mid */
+    uint32_t promoted_mdlas;  /* 1 once lazily promoted to MID_LEVEL_AMDX */
 } rdna4rt_accel_meta_t;
+
+static inline rdna4rt_kind_t rdna4rt_effective_instance_build_kind(const rdna4rt_accel_meta_t *m) {
+    if (m && (m->kind == RDNA4RT_KIND_MDLAS || m->promoted_mdlas != 0u))
+        return RDNA4RT_KIND_MDLAS;
+    return RDNA4RT_KIND_TLAS;
+}
 
 static inline void rdna4rt_meta_init(
     rdna4rt_accel_meta_t *m, uint64_t capacity_bytes, rdna4rt_kind_t initial_kind) {
@@ -1362,6 +1401,7 @@ static inline void rdna4rt_meta_init(
     m->kind = initial_kind;
     m->state = RDNA4RT_STATE_UNBUILT;
     m->capacity_bytes = capacity_bytes;
+    if (initial_kind == RDNA4RT_KIND_MDLAS) m->promoted_mdlas = 1u;
 }
 
 static inline uint64_t rdna4rt_fnv_mix_u64(uint64_t h, uint64_t v) {
@@ -1402,7 +1442,7 @@ static inline rdna4rt_err_t rdna4rt_state_can_build(
 static inline rdna4rt_err_t rdna4rt_state_apply_build(
     rdna4rt_accel_meta_t *dst, rdna4rt_kind_t kind, uint64_t required_as_size,
     uint64_t usage, uint32_t geom_count, uint64_t topology_hash) {
-    if (kind != RDNA4RT_KIND_BLAS && kind != RDNA4RT_KIND_TLAS) return RDNA4RT_ERR_INVALID_ARG;
+    if (!rdna4rt_kind_is_valid(kind)) return RDNA4RT_ERR_INVALID_ARG;
     rdna4rt_err_t e = rdna4rt_state_can_build(dst, required_as_size);
     if (e != RDNA4RT_OK) return e;
     uint32_t vk_flags = 0;
@@ -1422,6 +1462,8 @@ static inline rdna4rt_err_t rdna4rt_state_apply_build(
     dst->rt_sbt_safe = 0u;
     dst->rt_sbt_has_aabb = 0u;
     dst->rt_sbt_max_slot = 0u;
+    dst->nesting_depth = (kind == RDNA4RT_KIND_BLAS) ? 0u : 1u;
+    dst->promoted_mdlas = (kind == RDNA4RT_KIND_MDLAS) ? 1u : 0u;
     return RDNA4RT_OK;
 }
 
@@ -1435,6 +1477,42 @@ static inline rdna4rt_err_t rdna4rt_state_apply_build_ex(
         dst, kind, required_as_size, usage, geom_count, topology_hash);
     if (e != RDNA4RT_OK) return e;
     dst->geom_ift_base = (kind == RDNA4RT_KIND_BLAS) ? geom_ift_base : 0u;
+    return RDNA4RT_OK;
+}
+
+static inline rdna4rt_err_t rdna4rt_state_apply_build_mlas(
+    rdna4rt_accel_meta_t *dst, rdna4rt_kind_t kind, uint64_t required_as_size,
+    uint64_t usage, uint32_t geom_count, uint64_t topology_hash,
+    uint32_t geom_ift_base, uint32_t nesting_depth) {
+    if (kind == RDNA4RT_KIND_BLAS) {
+        if (nesting_depth != 0u) return RDNA4RT_ERR_INVALID_ARG;
+    } else if (kind == RDNA4RT_KIND_MDLAS) {
+        if (nesting_depth == 0u) return RDNA4RT_ERR_INVALID_ARG;
+        if (nesting_depth >= RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+    } else if (kind == RDNA4RT_KIND_TLAS) {
+        if (nesting_depth == 0u) return RDNA4RT_ERR_INVALID_ARG;
+        if (nesting_depth > RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+    } else {
+        return RDNA4RT_ERR_INVALID_ARG;
+    }
+    rdna4rt_err_t e = rdna4rt_state_apply_build_ex(
+        dst, kind, required_as_size, usage, geom_count, topology_hash, geom_ift_base);
+    if (e != RDNA4RT_OK) return e;
+    dst->nesting_depth = nesting_depth;
+    return RDNA4RT_OK;
+}
+
+static inline rdna4rt_err_t rdna4rt_state_promote_mdlas(
+    rdna4rt_accel_meta_t *m, int mlas_supported) {
+    if (!m) return RDNA4RT_ERR_INVALID_ARG;
+    if (!mlas_supported) return RDNA4RT_ERR_MLAS_UNSUPPORTED;
+    if (m->state == RDNA4RT_STATE_UNBUILT || !rdna4rt_kind_is_instance(m->kind))
+        return RDNA4RT_ERR_STATE;
+    const uint32_t depth = m->nesting_depth ? m->nesting_depth : 1u;
+    if (depth >= RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+    m->kind = RDNA4RT_KIND_MDLAS;
+    m->nesting_depth = depth;
+    m->promoted_mdlas = 1u;
     return RDNA4RT_OK;
 }
 
@@ -1506,6 +1584,8 @@ static inline rdna4rt_err_t rdna4rt_state_apply_compact(
     dst->rt_sbt_safe = src->rt_sbt_safe;
     dst->rt_sbt_has_aabb = src->rt_sbt_has_aabb;
     dst->rt_sbt_max_slot = src->rt_sbt_max_slot;
+    dst->nesting_depth = src->nesting_depth;
+    dst->promoted_mdlas = src->promoted_mdlas;
     return RDNA4RT_OK;
 }
 
@@ -1525,7 +1605,7 @@ static inline rdna4rt_err_t rdna4rt_state_can_refit(
     const rdna4rt_accel_meta_t *src, const rdna4rt_accel_meta_t *dst,
     rdna4rt_kind_t kind, uint64_t required_as_size, uint32_t geom_count,
     uint64_t topology_hash, uint64_t refit_options) {
-    if (!src || !dst) return RDNA4RT_ERR_INVALID_ARG;
+    if (!src || !dst || !rdna4rt_kind_is_valid(kind)) return RDNA4RT_ERR_INVALID_ARG;
     if (refit_options == 0u || (refit_options & ~(uint64_t)RDNA4RT_REFIT_OPT_KNOWN_MASK) != 0u)
         return RDNA4RT_ERR_INVALID_ARG;
     const int prim_only = rdna4rt_refit_is_prim_data_only(refit_options);
@@ -1572,6 +1652,236 @@ static inline rdna4rt_err_t rdna4rt_state_apply_refit_ex(
         src, dst, kind, required_as_size, geom_count, topology_hash, refit_options);
     if (e != RDNA4RT_OK) return e;
     if (kind == RDNA4RT_KIND_BLAS) dst->geom_ift_base = geom_ift_base;
+    return RDNA4RT_OK;
+}
+
+static inline rdna4rt_err_t rdna4rt_state_apply_refit_mlas(
+    const rdna4rt_accel_meta_t *src, rdna4rt_accel_meta_t *dst,
+    rdna4rt_kind_t kind, uint64_t required_as_size, uint32_t geom_count,
+    uint64_t topology_hash, uint64_t refit_options, uint32_t geom_ift_base,
+    uint32_t nesting_depth) {
+    const int prim_only = rdna4rt_refit_is_prim_data_only(refit_options);
+    if (!prim_only) {
+        if (kind == RDNA4RT_KIND_BLAS) {
+            if (nesting_depth != 0u) return RDNA4RT_ERR_INVALID_ARG;
+        } else if (kind == RDNA4RT_KIND_MDLAS) {
+            if (nesting_depth == 0u) return RDNA4RT_ERR_INVALID_ARG;
+            if (nesting_depth >= RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+        } else if (kind == RDNA4RT_KIND_TLAS) {
+            if (nesting_depth == 0u) return RDNA4RT_ERR_INVALID_ARG;
+            if (nesting_depth > RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+        }
+    }
+    rdna4rt_err_t e = rdna4rt_state_apply_refit_ex(
+        src, dst, kind, required_as_size, geom_count, topology_hash, refit_options, geom_ift_base);
+    if (e != RDNA4RT_OK) return e;
+    if (!prim_only) dst->nesting_depth = nesting_depth;
+    return RDNA4RT_OK;
+}
+
+/* Multi-level instancing (VK_AMDX_multi_level_acceleration_structure) nesting, cycle,
+ * lazy-promotion, and indirect-descriptor address scan helpers. */
+typedef struct {
+    uint64_t object_id;
+    rdna4rt_kind_t kind;
+    rdna4rt_state_t state;
+    uint64_t device_address;
+    uint32_t nesting_depth;
+} rdna4rt_inst_child_info_t;
+
+typedef struct {
+    uint32_t parent_depth;   /* 1=single-level, 2=Root->Mid1->BLAS, 3=Root->Mid1->Mid2->BLAS */
+    int uses_mlas;           /* 1 if any child is TLAS/MDLAS */
+    uint32_t promote_count;  /* number of unique/listed KIND_TLAS children needing MDLAS promotion */
+} rdna4rt_nesting_plan_t;
+
+static inline rdna4rt_err_t rdna4rt_validate_instance_children(
+    uint64_t parent_id,
+    const rdna4rt_inst_child_info_t *children, uint32_t child_count,
+    int mlas_supported, rdna4rt_nesting_plan_t *out) {
+    if (!out || (child_count > 0u && !children)) return RDNA4RT_ERR_INVALID_ARG;
+    out->parent_depth = 1u;
+    out->uses_mlas = 0;
+    out->promote_count = 0u;
+
+    uint32_t max_child_depth = 0u;
+    uint32_t promo = 0u;
+    int any_nested = 0;
+    for (uint32_t i = 0u; i < child_count; i++) {
+        const rdna4rt_inst_child_info_t *c = &children[i];
+        if (!rdna4rt_kind_is_valid(c->kind) || c->state == RDNA4RT_STATE_UNBUILT || c->device_address == 0u)
+            return RDNA4RT_ERR_STATE;
+        if (parent_id != 0u && c->object_id == parent_id)
+            return RDNA4RT_ERR_CYCLE;
+        if (rdna4rt_kind_is_instance(c->kind)) {
+            if (!mlas_supported) return RDNA4RT_ERR_MLAS_UNSUPPORTED;
+            any_nested = 1;
+            const uint32_t cd = c->nesting_depth ? c->nesting_depth : 1u;
+            if (cd >= RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+            if (cd > max_child_depth) max_child_depth = cd;
+            if (c->kind == RDNA4RT_KIND_TLAS) {
+                int dup = 0;
+                if (c->object_id != 0u) {
+                    for (uint32_t j = 0u; j < i; j++) {
+                        if (children[j].object_id == c->object_id &&
+                            children[j].kind == RDNA4RT_KIND_TLAS) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) promo++;
+            }
+        }
+    }
+    const uint32_t pdepth = 1u + max_child_depth;
+    if (pdepth > RDNA4RT_MAX_MLAS_DEPTH) return RDNA4RT_ERR_DEPTH_EXCEEDED;
+    out->parent_depth = pdepth;
+    out->uses_mlas = any_nested;
+    out->promote_count = promo;
+    return RDNA4RT_OK;
+}
+
+/* Callback returning child IDs for `node_id` starting at `offset` (returns number written into
+ * `out_ids[0..cap-1]`; 0 when no more children remain). */
+typedef uint32_t (*rdna4rt_child_ids_fn)(
+    uint64_t node_id, void *ctx, uint32_t offset, uint64_t *out_ids, uint32_t cap);
+
+static inline rdna4rt_err_t rdna4rt_check_acyclic(
+    uint64_t parent_id,
+    const uint64_t *direct_child_ids, uint32_t direct_child_count,
+    rdna4rt_child_ids_fn get_children, void *ctx) {
+    if (parent_id == 0u || direct_child_count == 0u) return RDNA4RT_OK;
+    if (!direct_child_ids) return RDNA4RT_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < direct_child_count; i++) {
+        if (direct_child_ids[i] == parent_id) return RDNA4RT_ERR_CYCLE;
+    }
+    if (!get_children) return RDNA4RT_OK;
+
+    uint32_t stack_cap = direct_child_count > 64u ? direct_child_count : 64u;
+    uint32_t visited_cap = stack_cap;
+    uint64_t *stack = (uint64_t *)malloc((size_t)stack_cap * sizeof(*stack));
+    uint64_t *visited = (uint64_t *)malloc((size_t)visited_cap * sizeof(*visited));
+    if (!stack || !visited) {
+        free(stack);
+        free(visited);
+        return RDNA4RT_ERR_OVERFLOW;
+    }
+    uint32_t sp = 0u, nvis = 0u;
+    rdna4rt_err_t res = RDNA4RT_OK;
+
+    for (uint32_t i = 0u; i < direct_child_count; i++) {
+        uint64_t cid = direct_child_ids[i];
+        if (cid == 0u) continue;
+        int seen = 0;
+        for (uint32_t v = 0u; v < nvis; v++) {
+            if (visited[v] == cid) { seen = 1; break; }
+        }
+        if (seen) continue;
+        visited[nvis++] = cid;
+        stack[sp++] = cid;
+    }
+
+    uint64_t batch[32];
+    while (sp > 0u) {
+        uint64_t cur = stack[--sp];
+        uint32_t off = 0u;
+        for (;;) {
+            uint32_t got = get_children(cur, ctx, off, batch, 32u);
+            if (got == 0u) break;
+            if (got > 32u) got = 32u;
+            for (uint32_t k = 0u; k < got; k++) {
+                uint64_t nxt = batch[k];
+                if (nxt == 0u) continue;
+                if (nxt == parent_id) {
+                    res = RDNA4RT_ERR_CYCLE;
+                    goto done;
+                }
+                int seen = 0;
+                for (uint32_t v = 0u; v < nvis; v++) {
+                    if (visited[v] == nxt) { seen = 1; break; }
+                }
+                if (seen) continue;
+                if (nvis == visited_cap) {
+                    if (visited_cap > UINT32_MAX / 2u) { res = RDNA4RT_ERR_OVERFLOW; goto done; }
+                    uint32_t ncap = visited_cap * 2u;
+                    uint64_t *nv = (uint64_t *)realloc(visited, (size_t)ncap * sizeof(*nv));
+                    if (!nv) { res = RDNA4RT_ERR_OVERFLOW; goto done; }
+                    visited = nv;
+                    visited_cap = ncap;
+                }
+                if (sp == stack_cap) {
+                    if (stack_cap > UINT32_MAX / 2u) { res = RDNA4RT_ERR_OVERFLOW; goto done; }
+                    uint32_t ncap = stack_cap * 2u;
+                    uint64_t *ns = (uint64_t *)realloc(stack, (size_t)ncap * sizeof(*ns));
+                    if (!ns) { res = RDNA4RT_ERR_OVERFLOW; goto done; }
+                    stack = ns;
+                    stack_cap = ncap;
+                }
+                visited[nvis++] = nxt;
+                stack[sp++] = nxt;
+            }
+            if (got < 32u) break;
+            if (off > UINT32_MAX - got) { res = RDNA4RT_ERR_OVERFLOW; goto done; }
+            off += got;
+        }
+    }
+
+done:
+    free(stack);
+    free(visited);
+    return res;
+}
+
+/* Scan host-visible Indirect (72B) or IndirectMotion (48B) instance descriptors to extract
+ * unique non-zero 64-bit `accel_struct_id` device addresses for MLAS depth/cycle/promotion checks. */
+static inline rdna4rt_err_t rdna4rt_scan_indirect_as_ids(
+    rdna4rt_inst_desc_type_t type,
+    const uint8_t *src_bytes, size_t src_len,
+    uint64_t src_offset, uint64_t stride, uint32_t count,
+    uint64_t *out_ids, uint32_t out_cap, uint32_t *out_unique_count) {
+    if (!out_unique_count) return RDNA4RT_ERR_INVALID_ARG;
+    *out_unique_count = 0u;
+    if (count == 0u) return RDNA4RT_OK;
+    if (!src_bytes || (out_cap > 0u && !out_ids)) return RDNA4RT_ERR_INVALID_ARG;
+
+    uint64_t min_size = 0u;
+    size_t id_field_off = 0u;
+    if (type == RDNA4RT_INST_DESC_INDIRECT) {
+        min_size = RDNA4RT_MTL_INSTANCE_INDIRECT_SIZE;
+        id_field_off = offsetof(rdna4rt_mtl_instance_indirect_t, accel_struct_id);
+    } else if (type == RDNA4RT_INST_DESC_INDIRECT_MOTION) {
+        min_size = RDNA4RT_MTL_INSTANCE_INDIRECT_MOTION_SIZE;
+        id_field_off = offsetof(rdna4rt_mtl_instance_indirect_motion_t, accel_struct_id);
+    } else {
+        return RDNA4RT_ERR_INVALID_ARG;
+    }
+
+    if (stride == 0u) stride = min_size;
+    if (stride < min_size || (stride % 4u) != 0u || (src_offset % 4u) != 0u)
+        return RDNA4RT_ERR_ALIGNMENT;
+    uint64_t span = 0u, need = 0u;
+    if (!rdna4rt_mul_u64((uint64_t)(count - 1u), stride, &span) ||
+        !rdna4rt_add_u64(span, min_size, &need))
+        return RDNA4RT_ERR_OVERFLOW;
+    if (src_offset > (uint64_t)src_len || need > (uint64_t)src_len - src_offset)
+        return RDNA4RT_ERR_BOUNDS;
+
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        const uint8_t *p = src_bytes + (size_t)(src_offset + (uint64_t)i * stride);
+        uint64_t as_id = 0u;
+        memcpy(&as_id, p + id_field_off, sizeof(as_id));
+        if (as_id == 0u) continue;
+        int dup = 0;
+        for (uint32_t j = 0u; j < n; j++) {
+            if (out_ids[j] == as_id) { dup = 1; break; }
+        }
+        if (dup) continue;
+        if (n >= out_cap) return RDNA4RT_ERR_LIMIT;
+        out_ids[n++] = as_id;
+    }
+    *out_unique_count = n;
     return RDNA4RT_OK;
 }
 

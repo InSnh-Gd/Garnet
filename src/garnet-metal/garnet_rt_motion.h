@@ -700,5 +700,125 @@ static inline int rdna4rt_cpu_intersect_motion_inst_tri(
         cw_winding, cull_mode, t_out, u_out, v_out, front_out);
 }
 
+/* Compose two row-major 3x4 affine transforms: out = parent * child (aliasing-safe). */
+static inline rdna4rt_err_t rdna4rt_transform_3x4_mul(
+    const rdna4rt_vk_transform_t *parent,
+    const rdna4rt_vk_transform_t *child,
+    rdna4rt_vk_transform_t *out) {
+    if (!parent || !child || !out) return RDNA4RT_ERR_INVALID_ARG;
+    for (int rw = 0; rw < 3; rw++) {
+        for (int cl = 0; cl < 4; cl++) {
+            if (!isfinite(parent->matrix[rw][cl]) || !isfinite(child->matrix[rw][cl]))
+                return RDNA4RT_ERR_NAN_TRANSFORM;
+        }
+    }
+    rdna4rt_vk_transform_t tmp;
+    for (int rw = 0; rw < 3; rw++) {
+        for (int cl = 0; cl < 3; cl++) {
+            tmp.matrix[rw][cl] =
+                parent->matrix[rw][0] * child->matrix[0][cl] +
+                parent->matrix[rw][1] * child->matrix[1][cl] +
+                parent->matrix[rw][2] * child->matrix[2][cl];
+        }
+        tmp.matrix[rw][3] =
+            parent->matrix[rw][0] * child->matrix[0][3] +
+            parent->matrix[rw][1] * child->matrix[1][3] +
+            parent->matrix[rw][2] * child->matrix[2][3] +
+            parent->matrix[rw][3];
+        for (int cl = 0; cl < 4; cl++) {
+            if (!isfinite(tmp.matrix[rw][cl])) return RDNA4RT_ERR_NAN_TRANSFORM;
+        }
+    }
+    *out = tmp;
+    return RDNA4RT_OK;
+}
+
+static inline rdna4rt_err_t rdna4rt_motion_tlas_validate_nested(
+    uint64_t parent_id,
+    const rdna4rt_inst_child_info_t *children, uint32_t child_count,
+    int allow_motion_blur, int mlas_supported,
+    rdna4rt_nesting_plan_t *out) {
+    if (!out) return RDNA4RT_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    if (!allow_motion_blur) return RDNA4RT_ERR_MOTION_UNSUPPORTED;
+    return rdna4rt_validate_instance_children(
+        parent_id, children, child_count, mlas_supported, out);
+}
+
+typedef struct {
+    int is_motion;                     /* 0: static_xform; 1: xform_keys[0..kf_count-1] */
+    rdna4rt_vk_transform_t static_xform;
+    rdna4rt_xform_type_t xform_type;
+    const void *xform_keys;
+    uint32_t kf_count;
+    float start_time;
+    float end_time;
+    uint32_t start_border;
+    uint32_t end_border;
+} rdna4rt_mlas_motion_level_t;
+
+/* CPU oracle for Depth-1..3 nested instance hierarchy (static or motion at any level)
+ * down to a BLAS motion/static triangle. Levels are ordered outer-to-inner (Root..Mid2). */
+static inline int rdna4rt_cpu_intersect_mlas_motion_tri(
+    const float ro[3], const float rd[3], float tmin, float tmax, float ray_time,
+    const rdna4rt_mlas_motion_level_t *levels, uint32_t level_count,
+    const rdna4rt_tri_verts_t *prim_kf_tris, uint32_t prim_kf_count,
+    float prim_start_time, float prim_end_time,
+    uint32_t prim_start_border, uint32_t prim_end_border,
+    int cw_winding, uint32_t cull_mode,
+    float *t_out, float *u_out, float *v_out, int *front_out) {
+    if (!levels || level_count == 0u || level_count > RDNA4RT_MAX_MLAS_DEPTH) return 0;
+
+    rdna4rt_vk_transform_t world_from_obj = {{
+        { 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f },
+    }};
+
+    for (uint32_t lv = 0u; lv < level_count; lv++) {
+        const rdna4rt_mlas_motion_level_t *L = &levels[lv];
+        rdna4rt_vk_transform_t local_m;
+        if (!L->is_motion) {
+            local_m = L->static_xform;
+        } else {
+            if (!L->xform_keys || L->kf_count == 0u) return 0;
+            uint32_t k0 = 0u, k1 = 0u;
+            float alpha = 0.0f;
+            if (rdna4rt_motion_time_eval(ray_time, L->start_time, L->end_time,
+                                         L->start_border, L->end_border, L->kf_count,
+                                         &k0, &k1, &alpha) != 1)
+                return 0;
+            if (L->xform_type == RDNA4RT_XFORM_COMPONENT) {
+                const rdna4rt_component_transform_t *keys =
+                    (const rdna4rt_component_transform_t *)L->xform_keys;
+                if (rdna4rt_component_transform_interp(&keys[k0], &keys[k1], alpha, &local_m) != RDNA4RT_OK)
+                    return 0;
+            } else if (L->xform_type == RDNA4RT_XFORM_PACKED_FLOAT4X3) {
+                const rdna4rt_packed_float4x3_t *keys =
+                    (const rdna4rt_packed_float4x3_t *)L->xform_keys;
+                rdna4rt_vk_transform_t m0, m1;
+                if (rdna4rt_transpose_4x3_to_3x4(&keys[k0], &m0) != RDNA4RT_OK ||
+                    rdna4rt_transpose_4x3_to_3x4(&keys[k1], &m1) != RDNA4RT_OK ||
+                    rdna4rt_transform_3x4_lerp(&m0, &m1, alpha, &local_m) != RDNA4RT_OK)
+                    return 0;
+            } else {
+                return 0;
+            }
+        }
+        if (rdna4rt_transform_3x4_mul(&world_from_obj, &local_m, &world_from_obj) != RDNA4RT_OK)
+            return 0;
+    }
+
+    rdna4rt_vk_transform_t obj_from_world;
+    if (!rdna4rt_transform_3x4_invert(&world_from_obj, &obj_from_world)) return 0;
+    float obj_ro[3], obj_rd[3];
+    rdna4rt_transform_3x4_point_vec(&obj_from_world, ro, rd, obj_ro, obj_rd);
+    return rdna4rt_cpu_intersect_motion_tri(
+        obj_ro, obj_rd, tmin, tmax, ray_time,
+        prim_kf_tris, prim_kf_count, prim_start_time, prim_end_time,
+        prim_start_border, prim_end_border,
+        cw_winding, cull_mode, t_out, u_out, v_out, front_out);
+}
+
 
 #endif /* GARNET_RT_MOTION_H */

@@ -161,7 +161,10 @@
     NSUInteger _size;
     GarnetASStorage *_storage;
     GarnetASHandle *_handle;
+    GarnetASHandle *_midLevelHandle;
     GarnetASPrimData *_primData;
+    NSHashTable<GarnetAccelerationStructure *> *_childAccelStructs;
+    uint64_t _registryBda;
     uint64_t _registeredAsBda;
     uint64_t _registeredPayloadBda;
     rdna4rt_accel_meta_t _meta;
@@ -175,6 +178,13 @@
                          error:(NSError **)err;
 - (GarnetASHandle *)rdna4EnsureHandleForKind:(rdna4rt_kind_t)kind error:(NSError **)err;
 - (GarnetASHandle *)rdna4CurrentHandle;
+- (GarnetASHandle *)rdna4MidLevelHandle;
+- (GarnetASHandle *)rdna4EnsureMidLevelHandle:(NSError **)err;
+- (GarnetASHandle *)rdna4BuildHandleForKind:(rdna4rt_kind_t)kind;
+- (void)rdna4ClearMidLevelHandle;
+- (NSArray<GarnetAccelerationStructure *> *)rdna4ChildAccelStructs;
+- (void)rdna4SetChildAccelStructs:(NSArray<GarnetAccelerationStructure *> *)children;
+- (uint64_t)rdna4StorageBackingSize;
 - (GarnetASPrimData *)rdna4CurrentPrimData;
 - (BOOL)rdna4SetPrimData:(GarnetASPrimData *)primData forAsAddress:(uint64_t)asBda
            commandBuffer:(RDNA4CommandBuffer *)cb vkCmdBuffer:(VkCommandBuffer)cmd error:(NSError **)err;
@@ -205,6 +215,7 @@
     id _csbEnd[4];
     NSUInteger _csbEndIdx[4];
     uint32_t _nCsbEnd;
+    NSMutableArray<GarnetAccelerationStructure *> *_usedReadAccelStructs;
 }
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(id)d;
 @end
@@ -507,6 +518,8 @@ typedef struct {
     BOOL hasCurves;
     BOOL hasMotionGeoms;
     BOOL hasMotionTlas;
+    BOOL hasNestedMlas;
+    uint32_t nestingDepth;
     BOOL geomIftNonConsecutive;
     BOOL triangleTraceSafe;
     BOOL rtSbtSafe;
@@ -534,6 +547,23 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_rt_dispatch_pre_build(
     VkCommandBuffer cmd, const RDNA4RTBuildPlan *plan, BOOL isComputeQueue, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_rt_check_buffer(
     id obj, id dev, BOOL writable, RDNA4Buffer **outBuf, NSString **why);
+GARNET_INTERNAL_EXTERN GarnetAccelerationStructure *rdna4_rt_as_registry_lookup(id dev, uint64_t bda);
+GARNET_INTERNAL_EXTERN BOOL rdna4_rt_build_plan_make_mlas(
+    id dev, MTLAccelerationStructureDescriptor *desc,
+    GarnetAccelerationStructure *dstAS,
+    rdna4rt_kind_t forceInstanceKind,
+    NSArray<GarnetAccelerationStructure *> *usedReadAS,
+    BOOL requireBuffers, BOOL validatePrimData, BOOL collectPrimBuffers,
+    BOOL useOverrideUsage, uint64_t overrideUsage,
+    NSMutableArray *retainedObjects,
+    NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas,
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets,
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs,
+    RDNA4RTBuildPlan *plan, NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4_rt_promote_children_cmd(
+    VkCommandBuffer cmd, RDNA4CommandBuffer *cb,
+    NSArray<GarnetAccelerationStructure *> *promoteTargets,
+    BOOL isComputeQueue, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_rt_build_plan_make_ex(
     id dev, MTLAccelerationStructureDescriptor *desc,
     BOOL requireBuffers, BOOL validatePrimData, BOOL collectPrimBuffers,

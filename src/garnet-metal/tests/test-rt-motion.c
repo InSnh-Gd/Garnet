@@ -324,9 +324,136 @@ static void test_wave3_motion_blur_math_layout_and_oracles(void) {
           "embedded motion_tlas_build SPIR-V 1.6 magic & size match");
 }
 
+static void test_mlas_nested_motion(void) {
+    /* 1. Nested motion TLAS validation (Depth-2, Depth-3, Depth-4, cycle, MLAS-off, motion-off). */
+    rdna4rt_inst_child_info_t mid_d1 = {
+        .object_id = 0x200u, .kind = RDNA4RT_KIND_TLAS, .state = RDNA4RT_STATE_BUILT,
+        .device_address = 0x20000u, .nesting_depth = 1u
+    };
+    rdna4rt_inst_child_info_t mid_d2 = {
+        .object_id = 0x300u, .kind = RDNA4RT_KIND_MDLAS, .state = RDNA4RT_STATE_BUILT,
+        .device_address = 0x30000u, .nesting_depth = 2u
+    };
+    rdna4rt_inst_child_info_t root_d3 = {
+        .object_id = 0x400u, .kind = RDNA4RT_KIND_TLAS, .state = RDNA4RT_STATE_BUILT,
+        .device_address = 0x40000u, .nesting_depth = 3u
+    };
+    rdna4rt_nesting_plan_t nplan;
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x500u, &mid_d1, 1u, 0, 1, &nplan) == RDNA4RT_ERR_MOTION_UNSUPPORTED,
+          "nested motion TLAS rejected when motion blur is disabled");
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x500u, &mid_d1, 1u, 1, 0, &nplan) == RDNA4RT_ERR_MLAS_UNSUPPORTED,
+          "nested motion TLAS rejected when MLAS is disabled");
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x500u, &mid_d1, 1u, 1, 1, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 2u && nplan.uses_mlas == 1 && nplan.promote_count == 1u,
+          "Depth-2 nested motion TLAS validates child and requests promotion");
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x500u, &mid_d2, 1u, 1, 1, &nplan) == RDNA4RT_OK &&
+          nplan.parent_depth == 3u && nplan.uses_mlas == 1 && nplan.promote_count == 0u,
+          "Depth-3 nested motion TLAS accepts already-promoted Depth-2 MDLAS");
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x500u, &root_d3, 1u, 1, 1, &nplan) == RDNA4RT_ERR_DEPTH_EXCEEDED,
+          "Depth-4 nested motion TLAS rejected fail-closed");
+    CHECK(rdna4rt_motion_tlas_validate_nested(0x200u, &mid_d1, 1u, 1, 1, &nplan) == RDNA4RT_ERR_CYCLE,
+          "self-referencing nested motion TLAS rejected fail-closed");
+
+    /* 2. 3x4 affine composition (aliasing-safe + NaN rejection). */
+    rdna4rt_vk_transform_t parent = {{
+        { 2.0f, 0.0f, 0.0f, 10.0f },
+        { 0.0f, 1.0f, 0.0f,  5.0f },
+        { 0.0f, 0.0f, 1.0f,  0.0f },
+    }};
+    rdna4rt_vk_transform_t child = {{
+        { 1.0f, 0.0f, 0.0f, 3.0f },
+        { 0.0f, 1.0f, 0.0f, 4.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f },
+    }};
+    rdna4rt_vk_transform_t comp = parent;
+    CHECK(rdna4rt_transform_3x4_mul(&comp, &child, &comp) == RDNA4RT_OK &&
+          feq(comp.matrix[0][0], 2.0f, 1e-6f) &&
+          feq(comp.matrix[0][3], 16.0f, 1e-6f) &&
+          feq(comp.matrix[1][3], 9.0f, 1e-6f),
+          "transform_3x4_mul composes scale+translation safely with in-place aliasing");
+    rdna4rt_vk_transform_t bad_m = child;
+    bad_m.matrix[0][3] = NAN;
+    CHECK(rdna4rt_transform_3x4_mul(&parent, &bad_m, &comp) == RDNA4RT_ERR_NAN_TRANSFORM,
+          "transform_3x4_mul rejects NaN entries");
+
+    /* 3. Depth-2 & Depth-3 nested motion CPU intersection oracle. */
+    rdna4rt_tri_verts_t base_tri = {{
+        { -0.5f, -0.5f, 0.0f }, { 0.5f, -0.5f, 0.0f }, { 0.0f, 0.5f, 0.0f }
+    }};
+    /* Root translates X from 0 -> 4 over [0,1]; Mid1 translates Y from 0 -> 2 over [0,1] (Vanish > 1);
+     * Mid2 statically translates X by +1.0. At t=0.5, center is at (2+1, 1, 0) = (3, 1, 0). */
+    rdna4rt_packed_float4x3_t root_keys[2] = {
+        {{ {1,0,0}, {0,1,0}, {0,0,1}, {0,0,0} }},
+        {{ {1,0,0}, {0,1,0}, {0,0,1}, {4,0,0} }},
+    };
+    rdna4rt_component_transform_t mid1_keys[2] = {
+        { {1,1,1}, {0,0,0}, {0,0,0}, {0,0,0,1}, {0,0,0} },
+        { {1,1,1}, {0,0,0}, {0,0,0}, {0,0,0,1}, {0,2,0} },
+    };
+    rdna4rt_vk_transform_t mid2_static = {{
+        { 1.0f, 0.0f, 0.0f, 1.0f },
+        { 0.0f, 1.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f },
+    }};
+    rdna4rt_mlas_motion_level_t levels[3] = {
+        {
+            .is_motion = 1, .xform_type = RDNA4RT_XFORM_PACKED_FLOAT4X3,
+            .xform_keys = root_keys, .kf_count = 2u,
+            .start_time = 0.0f, .end_time = 1.0f,
+            .start_border = RDNA4RT_MOTION_BORDER_CLAMP, .end_border = RDNA4RT_MOTION_BORDER_CLAMP,
+        },
+        {
+            .is_motion = 1, .xform_type = RDNA4RT_XFORM_COMPONENT,
+            .xform_keys = mid1_keys, .kf_count = 2u,
+            .start_time = 0.0f, .end_time = 1.0f,
+            .start_border = RDNA4RT_MOTION_BORDER_CLAMP, .end_border = RDNA4RT_MOTION_BORDER_VANISH,
+        },
+        {
+            .is_motion = 0, .static_xform = mid2_static,
+        },
+    };
+    const float rd[3] = { 0.0f, 0.0f, -1.0f };
+    float th = 0.0f, uh = 0.0f, vh = 0.0f;
+    int ff = 0;
+
+    /* Depth-2 (Root + Mid1 only): at t=0.5 center is (2.0, 1.0, 0). */
+    const float ro_d2[3] = { 2.0f, 1.0f, 5.0f };
+    CHECK(rdna4rt_cpu_intersect_mlas_motion_tri(
+              ro_d2, rd, 0.01f, 100.0f, 0.5f, levels, 2u,
+              &base_tri, 1u, 0.0f, 1.0f, 0u, 0u, 0, 0u, &th, &uh, &vh, &ff) == 1 &&
+          feq(th, 5.0f, 1e-5f) && ff == 1,
+          "Depth-2 nested motion oracle hits composed transform at t=0.5");
+
+    /* Depth-3 (Root + Mid1 + Mid2): at t=0.5 center is (3.0, 1.0, 0). */
+    const float ro_d3[3] = { 3.0f, 1.0f, 5.0f };
+    CHECK(rdna4rt_cpu_intersect_mlas_motion_tri(
+              ro_d3, rd, 0.01f, 100.0f, 0.5f, levels, 3u,
+              &base_tri, 1u, 0.0f, 1.0f, 0u, 0u, 0, 0u, &th, &uh, &vh, &ff) == 1 &&
+          feq(th, 5.0f, 1e-5f) && ff == 1,
+          "Depth-3 nested motion oracle hits composed 3-level transform at t=0.5");
+    CHECK(rdna4rt_cpu_intersect_mlas_motion_tri(
+              ro_d3, rd, 0.01f, 100.0f, 1.25f, levels, 3u,
+              &base_tri, 1u, 0.0f, 1.0f, 0u, 0u, 0, 0u, &th, &uh, &vh, &ff) == 0,
+          "Depth-3 nested motion oracle vanishes when Mid1 exceeds end_time Vanish border");
+    const float ro_d3_clamp[3] = { 1.0f, 0.0f, 5.0f };
+    CHECK(rdna4rt_cpu_intersect_mlas_motion_tri(
+              ro_d3_clamp, rd, 0.01f, 100.0f, -0.5f, levels, 3u,
+              &base_tri, 1u, 0.0f, 1.0f, 0u, 0u, 0, 0u, &th, &uh, &vh, &ff) == 1 &&
+          feq(th, 5.0f, 1e-5f),
+          "Depth-3 nested motion oracle clamps to keyframe 0 below start_time");
+
+    /* Depth-4 rejected by oracle. */
+    rdna4rt_mlas_motion_level_t levels4[4] = { levels[0], levels[1], levels[2], levels[2] };
+    CHECK(rdna4rt_cpu_intersect_mlas_motion_tri(
+              ro_d3, rd, 0.01f, 100.0f, 0.5f, levels4, 4u,
+              &base_tri, 1u, 0.0f, 1.0f, 0u, 0u, 0, 0u, &th, &uh, &vh, &ff) == 0,
+          "nested motion oracle rejects Depth-4 (> RDNA4RT_MAX_MLAS_DEPTH)");
+}
+
 
 int main(void) {
     test_wave3_motion_blur_math_layout_and_oracles();
+    test_mlas_nested_motion();
     printf("test-rt-motion: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

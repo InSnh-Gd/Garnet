@@ -210,7 +210,9 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     strlcpy(_ep, sp->entry[0] ? sp->entry : "main", sizeof _ep);
     const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
         rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE", NULL));
-    if (RDNA4R.tracePipeline && !_v4Plan.uses_multi_level_rt && rtMode != RDNA4RTR_PIPELINE_OFF) {
+    if (RDNA4R.tracePipeline &&
+        rdna4rtr_rt_pipeline_mlas_allowed(_v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) &&
+        rtMode != RDNA4RTR_PIPELINE_OFF) {
         const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(NULL);
         SEL sel = NSSelectorFromString(@"bitcodeData");
         NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
@@ -292,7 +294,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             .miss = miss, .miss_entry = "main",
             .hit_groups = &hg, .hit_group_count = 1u,
             .max_recursion_depth = 1u,
-            .allow_multi_level = (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? true : false,
+            .allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(
+                _v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) != 0,
         };
         result = rdna4rtr_rt_pipeline_create(RDNA4R.createTracePipeline, RDNA4R.dev, RDNA4R.pc,
                                              _traceLayout, &desc, &pipeline);

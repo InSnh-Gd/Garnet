@@ -10,6 +10,10 @@
 
 #include "garnet_rt_runtime.h"
 #include "garnet_rt_sbt.h"
+#if defined(__has_include) && __has_include(<vulkan/vulkan.h>)
+#define TEST_HAVE_VULKAN_RT_PIPELINE 1
+#include "garnet_rt_triangle_pipeline.h"
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1463,6 +1467,129 @@ static void test_sbt_size_and_absolute_alignment(void) {
           "RT pipeline profile gate enables FORCE on valid profiles and keeps AUTO conservative");
 }
 
+#ifdef TEST_HAVE_VULKAN_RT_PIPELINE
+typedef struct {
+    int calls;
+    const void *pnext;
+    VkStructureType pnext_stype;
+    uint64_t pnext_flags;
+} mock_rt_pipe_capture_t;
+
+static mock_rt_pipe_capture_t g_mock_rt_pipe_cap;
+
+static VkResult VKAPI_CALL mock_create_rt_pipelines(
+    VkDevice device, VkDeferredOperationKHR deferred, VkPipelineCache cache,
+    uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+    const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines) {
+    (void)device; (void)deferred; (void)cache; (void)pAllocator;
+    if (createInfoCount != 1u || !pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
+    g_mock_rt_pipe_cap.calls++;
+    g_mock_rt_pipe_cap.pnext = pCreateInfos[0].pNext;
+    g_mock_rt_pipe_cap.pnext_stype = (VkStructureType)0;
+    g_mock_rt_pipe_cap.pnext_flags = 0u;
+    if (pCreateInfos[0].pNext) {
+        const struct {
+            VkStructureType sType;
+            const void *pNext;
+            uint64_t flags;
+        } *f2 = pCreateInfos[0].pNext;
+        g_mock_rt_pipe_cap.pnext_stype = f2->sType;
+        g_mock_rt_pipe_cap.pnext_flags = f2->flags;
+    }
+    pPipelines[0] = (VkPipeline)(uintptr_t)0x1234u;
+    return VK_SUCCESS;
+}
+#endif
+
+static void test_mlas_runtime_and_rt_pipeline_gate(void) {
+    /* 1. Multi-level RT hardware capability gating. */
+    rdna4rtr_hw_caps_t c = make_full_gfx12_caps();
+    CHECK(rdna4rtr_supports_multi_level_rt(&c) == 0,
+          "multi_level_rt_supported=0 reports MLAS unavailable");
+    c.multi_level_rt_supported = 1u;
+    CHECK(rdna4rtr_supports_multi_level_rt(&c) == 1,
+          "full RT caps + multi_level_rt_supported=1 reports MLAS available");
+    c.ray_query_supported = 0u;
+    CHECK(rdna4rtr_supports_multi_level_rt(&c) == 0,
+          "missing base RT cap disables multi-level RT even if bit is set");
+
+    /* 2. Promoted MID_LEVEL AS still binds cleanly as direct Instance AS and argument BDA. */
+    rdna4rtr_as_desc_plan_t dplan;
+    CHECK(rdna4rtr_plan_as_descriptor_bind(0u, RDNA4RTR_STAGE_COMPUTE, 0xCAFEu,
+                                           RDNA4RTR_AS_KIND_MID_LEVEL, 1,
+                                           RDNA4RTR_AS_KIND_INSTANCE, &dplan) == RDNA4RTR_OK &&
+          dplan.vk_accel_handle == 0xCAFEu && dplan.kind == RDNA4RTR_AS_KIND_MID_LEVEL,
+          "direct descriptor bind accepts promoted MID_LEVEL AS in Instance slot");
+    CHECK(rdna4rtr_plan_as_descriptor_bind(0u, RDNA4RTR_STAGE_COMPUTE, 0xCAFEu,
+                                           RDNA4RTR_AS_KIND_MID_LEVEL, 1,
+                                           RDNA4RTR_AS_KIND_PRIMITIVE, &dplan) == RDNA4RTR_ERR_KIND_MISMATCH,
+          "direct descriptor bind rejects MID_LEVEL AS in Primitive slot");
+    CHECK(rdna4rtr_plan_as_descriptor_bind(0u, RDNA4RTR_STAGE_COMPUTE, 0xCAFEu,
+                                           RDNA4RTR_AS_KIND_PRIMITIVE, 1,
+                                           RDNA4RTR_AS_KIND_MID_LEVEL, &dplan) == RDNA4RTR_ERR_KIND_MISMATCH,
+          "direct descriptor bind rejects Primitive AS in MID_LEVEL slot");
+
+    rdna4rtr_arg_bda_plan_t bplan;
+    CHECK(rdna4rtr_plan_as_bda_encode(RDNA4RTR_ARG_KIND_INSTANCE_AS, 8u, 8u, 64u,
+                                      0, 0xBEEF0000u, RDNA4RTR_AS_KIND_MID_LEVEL, &bplan) == RDNA4RTR_OK &&
+          bplan.encoded_u64 == 0xBEEF0000u && bplan.is_null == 0u,
+          "argument-buffer BDA encode accepts MID_LEVEL AS");
+    CHECK(rdna4rtr_plan_as_bda_encode(RDNA4RTR_ARG_KIND_INSTANCE_AS, 8u, 8u, 64u,
+                                      0, 0xBEEF0000u, (rdna4rtr_as_kind_t)99, &bplan) == RDNA4RTR_ERR_KIND_MISMATCH,
+          "argument-buffer BDA encode still rejects unknown enum values");
+
+    /* 3. RT-Pipeline SBT MLAS gate truth table (single-level NEVER receives ALLOW_MULTI_LEVEL). */
+    CHECK(rdna4rtr_rt_pipeline_mlas_allowed(0, 0) == 1 &&
+          rdna4rtr_rt_pipeline_allow_multi_level(0, 0) == 0,
+          "single-level shader without MLAS: RT pipeline allowed, allow_multi_level=0");
+    CHECK(rdna4rtr_rt_pipeline_mlas_allowed(0, 1) == 1 &&
+          rdna4rtr_rt_pipeline_allow_multi_level(0, 1) == 0,
+          "single-level shader with MLAS device: RT pipeline allowed, allow_multi_level MUST stay 0");
+    CHECK(rdna4rtr_rt_pipeline_mlas_allowed(1, 0) == 0 &&
+          rdna4rtr_rt_pipeline_allow_multi_level(1, 0) == 0,
+          "multi-level shader with GARNET_RT_MLAS=0: RT pipeline blocked fail-closed");
+    CHECK(rdna4rtr_rt_pipeline_mlas_allowed(1, 1) == 1 &&
+          rdna4rtr_rt_pipeline_allow_multi_level(1, 1) == 1,
+          "multi-level shader with MLAS device: RT pipeline allowed with allow_multi_level=1");
+
+#ifdef TEST_HAVE_VULKAN_RT_PIPELINE
+    {
+        const rdna4rtr_rt_hit_group_desc hg = {
+            .procedural = false,
+            .closest_hit = (VkShaderModule)(uintptr_t)3u,
+            .closest_hit_entry = "main",
+        };
+        rdna4rtr_rt_pipeline_desc desc = {
+            .raygen = (VkShaderModule)(uintptr_t)1u,
+            .raygen_entry = "main",
+            .miss = (VkShaderModule)(uintptr_t)2u,
+            .miss_entry = "main",
+            .hit_groups = &hg,
+            .hit_group_count = 1u,
+            .max_recursion_depth = 1u,
+            .allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(0, 1) != 0,
+        };
+        VkPipeline pipe = VK_NULL_HANDLE;
+        memset(&g_mock_rt_pipe_cap, 0, sizeof(g_mock_rt_pipe_cap));
+        CHECK(rdna4rtr_rt_pipeline_create(mock_create_rt_pipelines, (VkDevice)(uintptr_t)1u,
+                                          VK_NULL_HANDLE, (VkPipelineLayout)(uintptr_t)1u,
+                                          &desc, &pipe) == VK_SUCCESS &&
+              g_mock_rt_pipe_cap.calls == 1 && g_mock_rt_pipe_cap.pnext == NULL,
+              "single-level RT pipeline chains pNext=NULL (no ALLOW_MULTI_LEVEL VGPR tax)");
+
+        desc.allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(1, 1) != 0;
+        memset(&g_mock_rt_pipe_cap, 0, sizeof(g_mock_rt_pipe_cap));
+        CHECK(rdna4rtr_rt_pipeline_create(mock_create_rt_pipelines, (VkDevice)(uintptr_t)1u,
+                                          VK_NULL_HANDLE, (VkPipelineLayout)(uintptr_t)1u,
+                                          &desc, &pipe) == VK_SUCCESS &&
+              g_mock_rt_pipe_cap.calls == 1 && g_mock_rt_pipe_cap.pnext != NULL &&
+              g_mock_rt_pipe_cap.pnext_stype == (VkStructureType)RDNA4RTR_VK_STYPE_PIPELINE_CREATE_FLAGS2 &&
+              g_mock_rt_pipe_cap.pnext_flags == RDNA4RTR_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS,
+              "multi-level RT pipeline chains FLAGS2 with ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX");
+    }
+#endif
+}
+
 int main(void) {
     test_capabilities_and_footnote10();
     test_as_reflection_json();
@@ -1474,6 +1601,7 @@ int main(void) {
     test_wave2_curve_caps_and_ift();
     test_wave3_motion_runtime_table_and_ift();
     test_sbt_size_and_absolute_alignment();
+    test_mlas_runtime_and_rt_pipeline_gate();
     test_source_pins();
     printf("test-rt-runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

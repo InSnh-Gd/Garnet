@@ -129,12 +129,17 @@ typedef enum {
     RDNA4RTR_STAGE_FRAGMENT = 2,
 } rdna4rtr_stage_t;
 
-// Mirrors rdna4rt_kind_t (0=unknown, 1=primitive/BLAS, 2=instance/TLAS).
+// Mirrors rdna4rt_kind_t (0=unknown, 1=primitive/BLAS, 2=instance/TLAS, 3=mid-level/MDLAS).
 typedef enum {
     RDNA4RTR_AS_KIND_UNKNOWN   = 0,
     RDNA4RTR_AS_KIND_PRIMITIVE = 1,
     RDNA4RTR_AS_KIND_INSTANCE  = 2,
+    RDNA4RTR_AS_KIND_MID_LEVEL = 3,
 } rdna4rtr_as_kind_t;
+
+static inline int rdna4rtr_as_kind_is_instance(rdna4rtr_as_kind_t k) {
+    return k == RDNA4RTR_AS_KIND_INSTANCE || k == RDNA4RTR_AS_KIND_MID_LEVEL;
+}
 
 typedef enum {
     RDNA4RTR_AS_BIND_UNKNOWN    = 0,
@@ -196,6 +201,7 @@ typedef struct {
     uint8_t translator_stage3_ready;  // in-process garnetx_translate_stage3 available
     uint8_t motion_blur_ext_supported;// VK_NV_ray_tracing_motion_blur (0 on RADV GFX12)
     uint8_t curve_geometry_supported; // Metal 3.1 curve RT (0 on RADV GFX12)
+    uint8_t multi_level_rt_supported; // VK_AMDX_multi_level_acceleration_structure
 } rdna4rtr_hw_caps_t;
 
 static inline int rdna4rtr_supports_raytracing(const rdna4rtr_hw_caps_t *c) {
@@ -221,6 +227,25 @@ static inline int rdna4rtr_supports_curve_intersections(const rdna4rtr_hw_caps_t
     if (!rdna4rtr_supports_raytracing(c)) return 0;
     return c->curve_geometry_supported != 0u;
 }
+
+static inline int rdna4rtr_supports_multi_level_rt(const rdna4rtr_hw_caps_t *c) {
+    if (!rdna4rtr_supports_raytracing(c)) return 0;
+    return c->multi_level_rt_supported != 0u;
+}
+
+#ifndef RDNA4RTR_MLAS_PIPELINE_GATE_DEFINED
+#define RDNA4RTR_MLAS_PIPELINE_GATE_DEFINED 1
+// Single-level RT pipelines must never set ALLOW_MULTI_LEVEL (48 vs 96 VGPR occupancy tax on GFX12).
+static inline int rdna4rtr_rt_pipeline_mlas_allowed(int uses_multi_level_rt,
+                                                    int device_mlas_supported) {
+    return !uses_multi_level_rt || (device_mlas_supported != 0);
+}
+
+static inline int rdna4rtr_rt_pipeline_allow_multi_level(int uses_multi_level_rt,
+                                                         int device_mlas_supported) {
+    return (uses_multi_level_rt != 0) && (device_mlas_supported != 0);
+}
+#endif
 
 static inline rdna4rtr_status_t rdna4rtr_mesh_raytracing_conflict(int has_mesh_or_object,
                                                                   int uses_render_rt) {
@@ -1591,9 +1616,14 @@ static inline rdna4rtr_status_t rdna4rtr_plan_as_descriptor_bind(
     if (vk_accel_handle == 0u) return RDNA4RTR_ERR_NULL_HANDLE;
     if (!as_is_built) return RDNA4RTR_ERR_UNBUILT;
     if (expected_kind != RDNA4RTR_AS_KIND_UNKNOWN &&
-        as_kind != RDNA4RTR_AS_KIND_UNKNOWN &&
-        as_kind != expected_kind)
-        return RDNA4RTR_ERR_KIND_MISMATCH;
+        as_kind != RDNA4RTR_AS_KIND_UNKNOWN) {
+        if (rdna4rtr_as_kind_is_instance(expected_kind)) {
+            if (!rdna4rtr_as_kind_is_instance(as_kind))
+                return RDNA4RTR_ERR_KIND_MISMATCH;
+        } else if (as_kind != expected_kind) {
+            return RDNA4RTR_ERR_KIND_MISMATCH;
+        }
+    }
     out->dst_set = rdna4rtr_stage_descriptor_set(stage);
     out->dst_binding = RDNA4RTR_BUFFER_BINDING_BASE + metal_buffer_index;
     out->descriptor_type = RDNA4RTR_VK_DESC_TYPE_AS;
@@ -1637,7 +1667,7 @@ static inline rdna4rtr_status_t rdna4rtr_plan_as_bda_encode(
     // argument-buffer slots; both encode as opaque 64-bit GPU acceleration structure addresses.
     if (as_kind != RDNA4RTR_AS_KIND_UNKNOWN &&
         as_kind != RDNA4RTR_AS_KIND_PRIMITIVE &&
-        as_kind != RDNA4RTR_AS_KIND_INSTANCE)
+        !rdna4rtr_as_kind_is_instance(as_kind))
         return RDNA4RTR_ERR_KIND_MISMATCH;
     if (as_device_address == 0u) return RDNA4RTR_ERR_NULL_HANDLE;
     out->encoded_u64 = as_device_address;

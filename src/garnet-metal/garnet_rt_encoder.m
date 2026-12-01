@@ -119,16 +119,21 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         return;
     }
 
+    GarnetAccelerationStructure *dstAS = (GarnetAccelerationStructure *)accelerationStructure;
     NSMutableArray *retained = [NSMutableArray array];
     NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas = [NSMutableArray array];
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets = [NSMutableArray array];
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs = [NSMutableArray array];
     RDNA4RTBuildPlan plan;
     NSError *err = nil;
-    if (!rdna4_rt_build_plan_make_ex(dev, descriptor, YES, YES, YES, NO, 0u, retained, tlasBlasPrimDatas, &plan, &err)) {
+    if (!rdna4_rt_build_plan_make_mlas(dev, descriptor, dstAS, RDNA4RT_KIND_UNKNOWN,
+                                       _usedReadAccelStructs, YES, YES, YES, NO, 0u,
+                                       retained, tlasBlasPrimDatas, promoteTargets, childAccelStructs,
+                                       &plan, &err)) {
         [_cb rdna4Fail:err.localizedDescription ?: @"buildAccelerationStructure: invalid descriptor"];
         return;
     }
 
-    GarnetAccelerationStructure *dstAS = (GarnetAccelerationStructure *)accelerationStructure;
     rdna4rt_accel_meta_t dstMeta = [dstAS rdna4MetaSnapshot];
     rdna4rt_err_t ce = rdna4rt_state_can_build(&dstMeta, plan.metalSizes.acceleration_structure_size);
     if (ce != RDNA4RT_OK) {
@@ -160,17 +165,22 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         [_cb rdna4Fail:err.localizedDescription ?: @"buildAccelerationStructure: failed to create Vulkan AS handle"];
         return;
     }
+    if (plan.kind == RDNA4RT_KIND_TLAS) {
+        GarnetASHandle *oldMid = [dstAS rdna4MidLevelHandle];
+        if (oldMid) [_cb rdna4RetainEncoded:oldMid];
+        [dstAS rdna4ClearMidLevelHandle];
+    }
 
     [_cb rdna4RetainEncoded:dstAS];
     [_cb rdna4RetainEncoded:dstHandle];
+    GarnetASHandle *dstTopAlias = [dstAS rdna4CurrentHandle];
+    if (dstTopAlias && dstTopAlias != dstHandle) [_cb rdna4RetainEncoded:dstTopAlias];
     if (scratch) [_cb rdna4RetainEncoded:scratch];
     for (id obj in retained) [_cb rdna4RetainEncoded:obj];
 
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-        .type = (plan.kind == RDNA4RT_KIND_TLAS)
-            ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
-            : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        .type = (VkAccelerationStructureTypeKHR)rdna4rt_kind_to_vk_as_type(plan.kind),
         .flags = plan.vkBuildFlags,
         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .srcAccelerationStructure = VK_NULL_HANDLE,
@@ -184,6 +194,13 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     VkCommandBuffer cmd = [_cb vk];
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
+    if (promoteTargets.count > 0u) {
+        if (!rdna4_rt_promote_children_cmd(cmd, _cb, promoteTargets, isCompQ, &err)) {
+            rdna4_rt_plan_free(&plan);
+            [_cb rdna4Fail:err.localizedDescription ?: @"buildAccelerationStructure: MLAS child promotion failed"];
+            return;
+        }
+    }
     if (plan.kind == RDNA4RT_KIND_BLAS && plan.motionBlasDispatchCount > 0u) {
         VkDeviceAddress laAddr = [dstHandle rdna4EnsureLocalAabbAddress:&err];
         if (!laAddr || !dstHandle->_localAabbBuf) {
@@ -207,7 +224,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         }
     }
     GarnetASPrimData *preparedMotionTlasPd = nil;
-    if (plan.kind == RDNA4RT_KIND_TLAS && plan.hasMotionTlas && plan.tlasInstanceCount > 0u) {
+    if (rdna4rt_kind_is_instance(plan.kind) && plan.hasMotionTlas && plan.tlasInstanceCount > 0u) {
         if (!rdna4_rt_prepare_motion_tlas_sidecar(cmd, _cb, &plan, tlasBlasPrimDatas, &preparedMotionTlasPd, &err)) {
             rdna4_rt_plan_free(&plan);
             [_cb rdna4Fail:err.localizedDescription ?: @"buildAccelerationStructure: motion TLAS sidecar preparation failed"];
@@ -223,7 +240,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     BOOL primOk = YES;
     if (needsBlasSidecar) {
         primOk = [dstAS rdna4SetPrimData:preparedCurvePd forAsAddress:(uint64_t)dstHandle->_deviceAddress commandBuffer:_cb vkCmdBuffer:cmd error:&err];
-    } else if (plan.kind == RDNA4RT_KIND_TLAS && plan.hasMotionTlas) {
+    } else if (rdna4rt_kind_is_instance(plan.kind) && plan.hasMotionTlas) {
         if (preparedMotionTlasPd && plan.tlasInstStgBuf && plan.tlasInstanceCount > 0u) {
             VkBufferCopy instSnapCopy = {
                 .srcOffset = 0u,
@@ -247,8 +264,14 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     }
     rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_POST_BUILD, isCompQ);
 
-    (void)rdna4rt_state_apply_build_ex(&dstMeta, plan.kind, plan.metalSizes.acceleration_structure_size,
-                                       plan.usage, plan.geomCount, plan.topologyHash, plan.geomIftBase);
+    if (plan.kind == RDNA4RT_KIND_BLAS) {
+        (void)rdna4rt_state_apply_build_ex(&dstMeta, plan.kind, plan.metalSizes.acceleration_structure_size,
+                                           plan.usage, plan.geomCount, plan.topologyHash, plan.geomIftBase);
+    } else {
+        (void)rdna4rt_state_apply_build_mlas(&dstMeta, plan.kind, plan.metalSizes.acceleration_structure_size,
+                                             plan.usage, plan.geomCount, plan.topologyHash, plan.geomIftBase,
+                                             plan.nestingDepth);
+    }
     if (RDNA4R.tracePipeline && plan.kind == RDNA4RT_KIND_BLAS &&
         !plan.hasMotionGeoms && !plan.hasCurves && !plan.geomIftNonConsecutive && plan.geomCount > 0u) {
         BOOL allTri = YES;
@@ -269,6 +292,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     dstMeta.rt_sbt_has_aabb = plan.rtSbtHasAabb;
     dstMeta.rt_sbt_max_slot = plan.rtSbtMaxSlot;
     [dstAS rdna4SetMeta:dstMeta];
+    [dstAS rdna4SetChildAccelStructs:childAccelStructs];
     rdna4_rt_plan_free(&plan);
 }
 
@@ -326,10 +350,14 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     NSMutableArray *retained = [NSMutableArray array];
     NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas = [NSMutableArray array];
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets = [NSMutableArray array];
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs = [NSMutableArray array];
     RDNA4RTBuildPlan plan;
     NSError *err = nil;
-    if (!rdna4_rt_build_plan_make_ex(dev, descriptor, updVerts, updPrim, updPrim,
-                                     YES, srcMeta.usage, retained, tlasBlasPrimDatas, &plan, &err)) {
+    if (!rdna4_rt_build_plan_make_mlas(dev, descriptor, dstAS, srcMeta.kind,
+                                       _usedReadAccelStructs, updVerts, updPrim, updPrim,
+                                       YES, srcMeta.usage, retained, tlasBlasPrimDatas,
+                                       promoteTargets, childAccelStructs, &plan, &err)) {
         [_cb rdna4Fail:err.localizedDescription ?: @"refitAccelerationStructure: invalid descriptor"];
         return;
     }
@@ -346,7 +374,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         return;
     }
 
-    GarnetASHandle *srcHandle = [srcAS rdna4CurrentHandle];
+    GarnetASHandle *srcHandle = [srcAS rdna4BuildHandleForKind:srcMeta.kind];
     if (!srcHandle || srcHandle->_vkAS == VK_NULL_HANDLE) {
         rdna4_rt_plan_free(&plan);
         [_cb rdna4Fail:@"refitAccelerationStructure: source acceleration structure has no Vulkan handle"];
@@ -376,12 +404,19 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         [_cb rdna4Fail:err.localizedDescription ?: @"refitAccelerationStructure: failed to create destination Vulkan AS handle"];
         return;
     }
+    if (dstAS != srcAS && plan.kind == RDNA4RT_KIND_TLAS) {
+        GarnetASHandle *oldMid = [dstAS rdna4MidLevelHandle];
+        if (oldMid) [_cb rdna4RetainEncoded:oldMid];
+        [dstAS rdna4ClearMidLevelHandle];
+    }
 
     [_cb rdna4RetainEncoded:srcAS];
     [_cb rdna4RetainEncoded:srcHandle];
     if (dstAS != srcAS) {
         [_cb rdna4RetainEncoded:dstAS];
         [_cb rdna4RetainEncoded:dstHandle];
+        GarnetASHandle *dstTopAlias = [dstAS rdna4CurrentHandle];
+        if (dstTopAlias && dstTopAlias != dstHandle) [_cb rdna4RetainEncoded:dstTopAlias];
     }
     if (scratch) [_cb rdna4RetainEncoded:scratch];
     for (id obj in retained) [_cb rdna4RetainEncoded:obj];
@@ -422,11 +457,16 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         }
         rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_POST_BUILD, isCompQ);
     } else {
+        if (promoteTargets.count > 0u) {
+            if (!rdna4_rt_promote_children_cmd(cmd, _cb, promoteTargets, isCompQ, &err)) {
+                rdna4_rt_plan_free(&plan);
+                [_cb rdna4Fail:err.localizedDescription ?: @"refitAccelerationStructure: MLAS child promotion failed"];
+                return;
+            }
+        }
         VkAccelerationStructureBuildGeometryInfoKHR buildInfo = {
             .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-            .type = (plan.kind == RDNA4RT_KIND_TLAS)
-                ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
-                : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            .type = (VkAccelerationStructureTypeKHR)rdna4rt_kind_to_vk_as_type(plan.kind),
             .flags = plan.vkBuildFlags,
             .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
             .srcAccelerationStructure = srcHandle->_vkAS,
@@ -461,7 +501,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
             }
         }
         GarnetASPrimData *preparedMotionTlasPd = nil;
-        if (plan.kind == RDNA4RT_KIND_TLAS && plan.hasMotionTlas && plan.tlasInstanceCount > 0u) {
+        if (rdna4rt_kind_is_instance(plan.kind) && plan.hasMotionTlas && plan.tlasInstanceCount > 0u) {
             if (!rdna4_rt_prepare_motion_tlas_sidecar(cmd, _cb, &plan, tlasBlasPrimDatas, &preparedMotionTlasPd, &err)) {
                 rdna4_rt_plan_free(&plan);
                 [_cb rdna4Fail:err.localizedDescription ?: @"refitAccelerationStructure: motion TLAS sidecar preparation failed"];
@@ -478,7 +518,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         BOOL primOk = YES;
         if (needsBlasSidecar) {
             primOk = [dstAS rdna4SetPrimData:preparedCurvePd forAsAddress:(uint64_t)dstHandle->_deviceAddress commandBuffer:_cb vkCmdBuffer:cmd error:&err];
-        } else if (plan.kind == RDNA4RT_KIND_TLAS && plan.hasMotionTlas) {
+        } else if (rdna4rt_kind_is_instance(plan.kind) && plan.hasMotionTlas) {
             if (preparedMotionTlasPd && plan.tlasInstStgBuf && plan.tlasInstanceCount > 0u) {
                 VkBufferCopy instSnapCopy = {
                     .srcOffset = 0u,
@@ -490,7 +530,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
             } else {
                 primOk = [dstAS rdna4SetPrimData:nil forAsAddress:(uint64_t)dstHandle->_deviceAddress commandBuffer:_cb vkCmdBuffer:cmd error:&err];
             }
-        } else if (plan.kind == RDNA4RT_KIND_TLAS) {
+        } else if (rdna4rt_kind_is_instance(plan.kind)) {
             primOk = rdna4_rt_record_tlas_prim_snapshot(cmd, _cb, dstAS, (uint64_t)dstHandle->_deviceAddress, &plan, tlasBlasPrimDatas, &err);
         } else if (updPrim) {
             primOk = rdna4_rt_record_blas_prim_snapshot(cmd, _cb, dstAS, (uint64_t)dstHandle->_deviceAddress, &plan, &err);
@@ -508,16 +548,24 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_POST_BUILD, isCompQ);
     }
 
-    (void)rdna4rt_state_apply_refit_ex(
-        &srcMeta, &dstMeta, plan.kind, reqAsSize,
-        plan.geomCount, checkTopo, (uint64_t)options, plan.geomIftBase);
-    if (!rdna4rt_refit_is_prim_data_only((uint64_t)options) && plan.kind == RDNA4RT_KIND_TLAS) {
+    if (plan.kind == RDNA4RT_KIND_BLAS) {
+        (void)rdna4rt_state_apply_refit_ex(
+            &srcMeta, &dstMeta, plan.kind, reqAsSize,
+            plan.geomCount, checkTopo, (uint64_t)options, plan.geomIftBase);
+    } else {
+        (void)rdna4rt_state_apply_refit_mlas(
+            &srcMeta, &dstMeta, plan.kind, reqAsSize,
+            plan.geomCount, checkTopo, (uint64_t)options, plan.geomIftBase,
+            plan.nestingDepth);
+    }
+    if (!rdna4rt_refit_is_prim_data_only((uint64_t)options) && rdna4rt_kind_is_instance(plan.kind)) {
         dstMeta.triangle_trace_safe = plan.triangleTraceSafe;
         dstMeta.rt_sbt_safe = plan.rtSbtSafe;
         dstMeta.rt_sbt_has_aabb = plan.rtSbtHasAabb;
         dstMeta.rt_sbt_max_slot = plan.rtSbtMaxSlot;
     }
     [dstAS rdna4SetMeta:dstMeta];
+    [dstAS rdna4SetChildAccelStructs:primOnly ? [srcAS rdna4ChildAccelStructs] : childAccelStructs];
     rdna4_rt_plan_free(&plan);
 }
 
@@ -541,18 +589,25 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         [_cb rdna4Fail:[NSString stringWithFormat:@"copyAccelerationStructure: %s", rdna4rt_err_str(ce)]];
         return;
     }
-    GarnetASHandle *srcHandle = [srcAS rdna4CurrentHandle];
+    GarnetASHandle *srcHandle = [srcAS rdna4BuildHandleForKind:srcMeta.kind];
     NSError *err = nil;
     GarnetASHandle *dstHandle = [dstAS rdna4EnsureHandleForKind:srcMeta.kind error:&err];
     if (!srcHandle || !srcHandle->_vkAS || !dstHandle) {
         [_cb rdna4Fail:err.localizedDescription ?: @"copyAccelerationStructure: missing Vulkan AS handle"];
         return;
     }
+    if (srcMeta.kind == RDNA4RT_KIND_TLAS) {
+        GarnetASHandle *oldMid = [dstAS rdna4MidLevelHandle];
+        if (oldMid) [_cb rdna4RetainEncoded:oldMid];
+        [dstAS rdna4ClearMidLevelHandle];
+    }
 
     [_cb rdna4RetainEncoded:srcAS];
     [_cb rdna4RetainEncoded:srcHandle];
     [_cb rdna4RetainEncoded:dstAS];
     [_cb rdna4RetainEncoded:dstHandle];
+    GarnetASHandle *dstTopAlias = [dstAS rdna4CurrentHandle];
+    if (dstTopAlias && dstTopAlias != dstHandle) [_cb rdna4RetainEncoded:dstTopAlias];
 
     VkCopyAccelerationStructureInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
@@ -572,6 +627,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     (void)rdna4rt_state_apply_copy(&srcMeta, &dstMeta, 0);
     [dstAS rdna4SetMeta:dstMeta];
+    [dstAS rdna4SetChildAccelStructs:[srcAS rdna4ChildAccelStructs]];
 }
 
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
@@ -613,7 +669,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         [_cb rdna4Fail:[NSString stringWithFormat:@"writeCompactedAccelerationStructureSize: %s", rdna4rt_err_str(se)]];
         return;
     }
-    GarnetASHandle *srcHandle = [srcAS rdna4CurrentHandle];
+    GarnetASHandle *srcHandle = [srcAS rdna4BuildHandleForKind:srcMeta.kind];
     if (!srcHandle || !srcHandle->_vkAS) {
         [_cb rdna4Fail:@"writeCompactedAccelerationStructureSize: acceleration structure has no Vulkan handle"];
         return;
@@ -699,18 +755,25 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
         [_cb rdna4Fail:[NSString stringWithFormat:@"copyAndCompactAccelerationStructure: %s", rdna4rt_err_str(ce)]];
         return;
     }
-    GarnetASHandle *srcHandle = [srcAS rdna4CurrentHandle];
+    GarnetASHandle *srcHandle = [srcAS rdna4BuildHandleForKind:srcMeta.kind];
     NSError *err = nil;
     GarnetASHandle *dstHandle = [dstAS rdna4EnsureHandleForKind:srcMeta.kind error:&err];
     if (!srcHandle || !srcHandle->_vkAS || !dstHandle) {
         [_cb rdna4Fail:err.localizedDescription ?: @"copyAndCompactAccelerationStructure: missing Vulkan AS handle"];
         return;
     }
+    if (srcMeta.kind == RDNA4RT_KIND_TLAS) {
+        GarnetASHandle *oldMid = [dstAS rdna4MidLevelHandle];
+        if (oldMid) [_cb rdna4RetainEncoded:oldMid];
+        [dstAS rdna4ClearMidLevelHandle];
+    }
 
     [_cb rdna4RetainEncoded:srcAS];
     [_cb rdna4RetainEncoded:srcHandle];
     [_cb rdna4RetainEncoded:dstAS];
     [_cb rdna4RetainEncoded:dstHandle];
+    GarnetASHandle *dstTopAlias = [dstAS rdna4CurrentHandle];
+    if (dstTopAlias && dstTopAlias != dstHandle) [_cb rdna4RetainEncoded:dstTopAlias];
 
     VkCopyAccelerationStructureInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
@@ -730,6 +793,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
 
     (void)rdna4rt_state_apply_compact(&srcMeta, &dstMeta, 0, 0u);
     [dstAS rdna4SetMeta:dstMeta];
+    [dstAS rdna4SetChildAccelStructs:[srcAS rdna4ChildAccelStructs]];
 }
 
 - (void)updateFence:(id)fence {
@@ -748,16 +812,24 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     if (_ended) { [_cb rdna4Fail:@"accel useResource after endEncoding"]; return; }
     if ([_cb rdna4Error]) return;
     if ([resource isKindOfClass:[GarnetAccelerationStructure class]]) {
-        if ([(GarnetAccelerationStructure *)resource device] != [_cb device] ||
+        GarnetAccelerationStructure *as = (GarnetAccelerationStructure *)resource;
+        if ([as device] != [_cb device] ||
             !usage || ((NSUInteger)usage & ~(NSUInteger)7)) {
             [_cb rdna4Fail:@"accel useResource: invalid acceleration structure device or usage"];
             return;
         }
-        [_cb rdna4RetainEncoded:resource];
-        GarnetASHandle *h = [(GarnetAccelerationStructure *)resource rdna4CurrentHandle];
+        [_cb rdna4RetainEncoded:as];
+        GarnetASHandle *h = [as rdna4CurrentHandle];
         if (h) [_cb rdna4RetainEncoded:h];
-        GarnetASPrimData *pd = [(GarnetAccelerationStructure *)resource rdna4CurrentPrimData];
+        GarnetASHandle *mh = [as rdna4MidLevelHandle];
+        if (mh) [_cb rdna4RetainEncoded:mh];
+        GarnetASPrimData *pd = [as rdna4CurrentPrimData];
         if (pd) [_cb rdna4RetainEncoded:pd];
+        if ((usage & MTLResourceUsageRead) && !(usage & MTLResourceUsageWrite)) {
+            if (!_usedReadAccelStructs) _usedReadAccelStructs = [NSMutableArray array];
+            if ([_usedReadAccelStructs indexOfObjectIdenticalTo:as] == NSNotFound)
+                [_usedReadAccelStructs addObject:as];
+        }
         return;
     }
     [_cb rdna4UseResource:resource usage:(NSUInteger)usage];
@@ -818,6 +890,7 @@ RDNA4_DNR(GarnetAccelerationStructureCommandEncoder)
     } else if (![_cb rdna4Error]) {
         rdna4_rt_emit_barrier([_cb vk], RDNA4RT_BARRIER_POST_BUILD, isCompQ);
     }
+    _usedReadAccelStructs = nil;
     RDNA4LOGR("GarnetAccelerationStructureCommandEncoder endEncoding");
     [super endEncoding];
 }

@@ -358,6 +358,8 @@ GARNET_INTERNAL void rdna4_rt_plan_free(RDNA4RTBuildPlan *p) {
     p->hasCurves = NO;
     p->hasMotionGeoms = NO;
     p->hasMotionTlas = NO;
+    p->hasNestedMlas = NO;
+    p->nestingDepth = 0u;
     p->motionTlasXformVkBuf = VK_NULL_HANDLE;
     p->motionTlasXformVkOff = 0u;
     p->motionTlasXformCount = 0u;
@@ -558,12 +560,219 @@ static BOOL rdna4_rt_extract_prim_data_geom(
     return YES;
 }
 
-GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
+static uint32_t rdna4_rt_objc_child_ids_cb(
+    uint64_t nodeId, void *ctx, uint32_t offset, uint64_t *outIds, uint32_t cap) {
+    if (!nodeId || !outIds || cap == 0u) return 0u;
+    GarnetAccelerationStructure *as = (__bridge GarnetAccelerationStructure *)(void *)(uintptr_t)nodeId;
+    NSArray<GarnetAccelerationStructure *> *kids = [as rdna4ChildAccelStructs];
+    if (ctx && kids.count > 0) {
+        NSMutableArray *keepAlive = (__bridge NSMutableArray *)ctx;
+        [keepAlive addObjectsFromArray:kids];
+    }
+    const NSUInteger count = kids.count;
+    if (offset >= count) return 0u;
+    uint32_t written = 0u;
+    for (NSUInteger i = offset; i < count && written < cap; i++) {
+        outIds[written++] = (uint64_t)(uintptr_t)(__bridge void *)kids[i];
+    }
+    return written;
+}
+
+static BOOL rdna4_rt_validate_and_collect_mlas_children(
+    GarnetAccelerationStructure *dstAS,
+    NSArray<GarnetAccelerationStructure *> *children,
+    BOOL mlasSupported,
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets,
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs,
+    rdna4rt_nesting_plan_t *outNestPlan,
+    NSError **err)
+{
+    if (!outNestPlan) return NO;
+    outNestPlan->parent_depth = 1u;
+    outNestPlan->uses_mlas = 0;
+    outNestPlan->promote_count = 0u;
+    const NSUInteger count = children.count;
+    if (count == 0u) return YES;
+    if (count > UINT32_MAX) {
+        if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_LIMIT)]);
+        return NO;
+    }
+
+    rdna4rt_inst_child_info_t stackInfos[32];
+    uint64_t stackIds[32];
+    rdna4rt_inst_child_info_t *infos = stackInfos;
+    uint64_t *directIds = stackIds;
+    if (count > 32u) {
+        infos = (rdna4rt_inst_child_info_t *)calloc(count, sizeof(*infos));
+        directIds = (uint64_t *)calloc(count, sizeof(*directIds));
+        if (!infos || !directIds) {
+            free(infos);
+            free(directIds);
+            if (err) *err = rdna4_err(145, @"out of host memory validating nested acceleration structures");
+            return NO;
+        }
+    }
+
+    for (NSUInteger i = 0; i < count; i++) {
+        GarnetAccelerationStructure *c = children[i];
+        rdna4rt_accel_meta_t cm = [c rdna4MetaSnapshot];
+        GarnetASHandle *ch = [c rdna4CurrentHandle];
+        const uint64_t cid = (uint64_t)(uintptr_t)(__bridge void *)c;
+        directIds[i] = cid;
+        infos[i] = (rdna4rt_inst_child_info_t){
+            .object_id = cid,
+            .kind = cm.kind,
+            .state = cm.state,
+            .device_address = (uint64_t)(ch ? ch->_deviceAddress : 0u),
+            .nesting_depth = cm.nesting_depth
+        };
+    }
+
+    const uint64_t parentId = dstAS ? (uint64_t)(uintptr_t)(__bridge void *)dstAS : 0u;
+    rdna4rt_err_t ve = rdna4rt_validate_instance_children(
+        parentId, infos, (uint32_t)count, mlasSupported ? 1 : 0, outNestPlan);
+    if (ve != RDNA4RT_OK) {
+        if (infos != stackInfos) { free(infos); free(directIds); }
+        if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(ve)]);
+        return NO;
+    }
+
+    if (parentId != 0u && outNestPlan->uses_mlas) {
+        NSMutableArray *keepAlive = [NSMutableArray array];
+        rdna4rt_err_t ce = rdna4rt_check_acyclic(
+            parentId, directIds, (uint32_t)count,
+            rdna4_rt_objc_child_ids_cb, (__bridge void *)keepAlive);
+        if (ce != RDNA4RT_OK) {
+            if (infos != stackInfos) { free(infos); free(directIds); }
+            if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(ce)]);
+            return NO;
+        }
+    }
+
+    for (NSUInteger i = 0; i < count; i++) {
+        GarnetAccelerationStructure *c = children[i];
+        if (infos[i].kind == RDNA4RT_KIND_TLAS && promoteTargets &&
+            [promoteTargets indexOfObjectIdenticalTo:c] == NSNotFound) {
+            [promoteTargets addObject:c];
+        }
+        if (rdna4rt_kind_is_instance(infos[i].kind) && childAccelStructs &&
+            [childAccelStructs indexOfObjectIdenticalTo:c] == NSNotFound) {
+            [childAccelStructs addObject:c];
+        }
+    }
+
+    if (infos != stackInfos) { free(infos); free(directIds); }
+    return YES;
+}
+
+static BOOL rdna4_rt_plan_indirect_mlas(
+    id dev,
+    GarnetAccelerationStructure *dstAS,
+    NSArray<GarnetAccelerationStructure *> *usedReadAS,
+    rdna4rt_inst_desc_type_t descType,
+    RDNA4Buffer *instBuf, uint64_t instOff, uint64_t instStride, uint32_t maxCount,
+    RDNA4Buffer *countBuf, uint64_t countOff,
+    NSMutableArray *retainedObjects,
+    NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas,
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets,
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs,
+    RDNA4RTBuildPlan *plan,
+    NSError **err)
+{
+    plan->nestingDepth = 1u;
+    plan->hasNestedMlas = NO;
+    NSMutableArray<GarnetAccelerationStructure *> *resolved = [NSMutableArray array];
+
+    const uint8_t *instBytes = instBuf ? (const uint8_t *)[instBuf contents] : NULL;
+    const BOOL canScanHost = (instBytes != NULL) && (!countBuf || [countBuf contents] != NULL);
+    if (canScanHost && maxCount > 0u) {
+        uint32_t scanCount = maxCount;
+        if (countBuf) {
+            uint32_t cval = 0u;
+            memcpy(&cval, (const uint8_t *)[countBuf contents] + (size_t)countOff, sizeof(cval));
+            if (cval < scanCount) scanCount = cval;
+        }
+        if (scanCount > 0u) {
+            uint64_t stackIds[64];
+            uint64_t *ids = stackIds;
+            uint32_t cap = 64u;
+            uint32_t nIds = 0u;
+            rdna4rt_err_t se = rdna4rt_scan_indirect_as_ids(
+                descType, instBytes, (size_t)[instBuf length], instOff, instStride,
+                scanCount, ids, cap, &nIds);
+            if (se == RDNA4RT_ERR_LIMIT && scanCount > cap) {
+                ids = (uint64_t *)calloc(scanCount, sizeof(*ids));
+                if (!ids) {
+                    if (err) *err = rdna4_err(145, @"out of host memory scanning indirect instance addresses");
+                    return NO;
+                }
+                cap = scanCount;
+                se = rdna4rt_scan_indirect_as_ids(
+                    descType, instBytes, (size_t)[instBuf length], instOff, instStride,
+                    scanCount, ids, cap, &nIds);
+            }
+            if (se != RDNA4RT_OK) {
+                if (ids != stackIds) free(ids);
+                if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"indirect instance scan: %s",
+                                                rdna4rt_err_str(se)]);
+                return NO;
+            }
+            for (uint32_t k = 0u; k < nIds; k++) {
+                GarnetAccelerationStructure *child = rdna4_rt_as_registry_lookup(dev, ids[k]);
+                if (child && [resolved indexOfObjectIdenticalTo:child] == NSNotFound)
+                    [resolved addObject:child];
+            }
+            if (ids != stackIds) free(ids);
+        }
+    }
+
+    for (GarnetAccelerationStructure *u in usedReadAS) {
+        if (!u || [u device] != dev) continue;
+        if ([resolved indexOfObjectIdenticalTo:u] == NSNotFound)
+            [resolved addObject:u];
+    }
+
+    if (resolved.count == 0u) return YES;
+
+    rdna4rt_nesting_plan_t nestPlan;
+    if (!rdna4_rt_validate_and_collect_mlas_children(
+            dstAS, resolved, RDNA4R.multiLevelRayTracing,
+            promoteTargets, childAccelStructs, &nestPlan, err)) {
+        return NO;
+    }
+
+    plan->nestingDepth = nestPlan.parent_depth;
+    plan->hasNestedMlas = nestPlan.uses_mlas ? YES : NO;
+
+    for (GarnetAccelerationStructure *c in resolved) {
+        if (retainedObjects) {
+            [retainedObjects addObject:c];
+            GarnetASHandle *ch = [c rdna4CurrentHandle];
+            if (ch) [retainedObjects addObject:ch];
+            GarnetASHandle *mh = [c rdna4MidLevelHandle];
+            if (mh) [retainedObjects addObject:mh];
+        }
+        GarnetASPrimData *cprim = [c rdna4CurrentPrimData];
+        if (cprim) {
+            if (retainedObjects) [retainedObjects addObject:cprim];
+            if (tlasBlasPrimDatas && [tlasBlasPrimDatas indexOfObjectIdenticalTo:cprim] == NSNotFound)
+                [tlasBlasPrimDatas addObject:cprim];
+        }
+    }
+    return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_mlas(
     id dev, MTLAccelerationStructureDescriptor *desc,
+    GarnetAccelerationStructure *dstAS,
+    rdna4rt_kind_t forceInstanceKind,
+    NSArray<GarnetAccelerationStructure *> *usedReadAS,
     BOOL requireBuffers, BOOL validatePrimData, BOOL collectPrimBuffers,
     BOOL useOverrideUsage, uint64_t overrideUsage,
     NSMutableArray *retainedObjects,
     NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas,
+    NSMutableArray<GarnetAccelerationStructure *> *promoteTargets,
+    NSMutableArray<GarnetAccelerationStructure *> *childAccelStructs,
     RDNA4RTBuildPlan *plan, NSError **err) {
     memset(plan, 0, sizeof(*plan));
     if (!dev || !desc) {
@@ -1647,13 +1856,42 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         plan->vkGeoms = plan->small.vkGeoms;
         plan->vkRanges = plan->small.vkRanges;
         plan->maxPrimCounts = plan->small.maxPrimCounts;
+        plan->nestingDepth = 1u;
+        plan->hasNestedMlas = NO;
+
+        if (!requireBuffers && descType != RDNA4RT_INST_DESC_INDIRECT &&
+            descType != RDNA4RT_INST_DESC_INDIRECT_MOTION && blasList.count > 0u) {
+            uint32_t maxChildDepth = 0u;
+            for (NSUInteger bi = 0; bi < blasList.count; bi++) {
+                id obj = blasList[bi];
+                if (![obj isKindOfClass:[GarnetAccelerationStructure class]] ||
+                    [(GarnetAccelerationStructure *)obj device] != dev) continue;
+                rdna4rt_accel_meta_t bmeta = [(GarnetAccelerationStructure *)obj rdna4MetaSnapshot];
+                if (bmeta.state == RDNA4RT_STATE_UNBUILT || !rdna4rt_kind_is_instance(bmeta.kind)) continue;
+                if (!RDNA4R.multiLevelRayTracing) {
+                    rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
+                    return NO;
+                }
+                const uint32_t cd = bmeta.nesting_depth ? bmeta.nesting_depth : 1u;
+                if (cd >= RDNA4RT_MAX_MLAS_DEPTH) {
+                    rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_DEPTH_EXCEEDED)]);
+                    return NO;
+                }
+                if (cd > maxChildDepth) maxChildDepth = cd;
+                plan->hasNestedMlas = YES;
+            }
+            plan->nestingDepth = 1u + maxChildDepth;
+        }
 
         VkDeviceAddress vkInstAddr = 0;
         if (requireBuffers && tplan.instance_count > 0u) {
             const BOOL isMotionTlas = (descType == RDNA4RT_INST_DESC_MOTION ||
                                        descType == RDNA4RT_INST_DESC_INDIRECT_MOTION);
-            NSUInteger blasCount = (descType == RDNA4RT_INST_DESC_INDIRECT ||
-                                    descType == RDNA4RT_INST_DESC_INDIRECT_MOTION) ? 0u : blasList.count;
+            const BOOL isIndirectDesc = (descType == RDNA4RT_INST_DESC_INDIRECT ||
+                                         descType == RDNA4RT_INST_DESC_INDIRECT_MOTION);
+            NSUInteger blasCount = isIndirectDesc ? 0u : blasList.count;
             BOOL triangleTraceSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
             BOOL rtSbtSafe = RDNA4R.tracePipeline && blasCount && !isMotionTlas;
             BOOL rtSbtHasAabb = NO;
@@ -1666,36 +1904,62 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
                 if (err) *err = rdna4_err(145, @"out of host memory collecting BLAS addresses");
                 return NO;
             }
-            for (NSUInteger bi = 0; bi < blasCount; bi++) {
-                id obj = blasList[bi];
-                if (![obj isKindOfClass:[GarnetAccelerationStructure class]] || [(GarnetAccelerationStructure *)obj device] != dev) {
+            if (isIndirectDesc) {
+                if (!rdna4_rt_plan_indirect_mlas(
+                        dev, dstAS, usedReadAS, (rdna4rt_inst_desc_type_t)descType,
+                        instBuf, tdesc.inst_buf_offset, tplan.stride, tplan.instance_count,
+                        nil, 0u, retainedObjects, tlasBlasPrimDatas,
+                        promoteTargets, childAccelStructs, plan, err)) {
                     free(blasAddrs); free(blasIftOffsets); free(blasLocalAabbs); rdna4_rt_plan_free(plan);
-                    if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"instancedAccelerationStructures[%lu] is not an GarnetAccelerationStructure on this device", (unsigned long)bi]);
                     return NO;
                 }
-                GarnetAccelerationStructure *blas = (GarnetAccelerationStructure *)obj;
-                rdna4rt_accel_meta_t bmeta = [blas rdna4MetaSnapshot];
-                GarnetASHandle *bhandle = [blas rdna4CurrentHandle];
-                if (bmeta.kind != RDNA4RT_KIND_BLAS || bmeta.state == RDNA4RT_STATE_UNBUILT ||
-                    !bhandle || !bhandle->_deviceAddress) {
+            } else if (blasCount > 0u) {
+                NSMutableArray<GarnetAccelerationStructure *> *resolvedChildren =
+                    [NSMutableArray arrayWithCapacity:blasCount];
+                for (NSUInteger bi = 0; bi < blasCount; bi++) {
+                    id obj = blasList[bi];
+                    if (![obj isKindOfClass:[GarnetAccelerationStructure class]] || [(GarnetAccelerationStructure *)obj device] != dev) {
+                        free(blasAddrs); free(blasIftOffsets); free(blasLocalAabbs); rdna4_rt_plan_free(plan);
+                        if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"instancedAccelerationStructures[%lu] is not a GarnetAccelerationStructure on this device", (unsigned long)bi]);
+                        return NO;
+                    }
+                    [resolvedChildren addObject:(GarnetAccelerationStructure *)obj];
+                }
+                rdna4rt_nesting_plan_t nestPlan;
+                if (!rdna4_rt_validate_and_collect_mlas_children(
+                        dstAS, resolvedChildren, RDNA4R.multiLevelRayTracing,
+                        promoteTargets, childAccelStructs, &nestPlan, err)) {
                     free(blasAddrs); free(blasIftOffsets); free(blasLocalAabbs); rdna4_rt_plan_free(plan);
-                    if (err) *err = rdna4_err(145, [NSString stringWithFormat:@"instancedAccelerationStructures[%lu] is not a built BLAS", (unsigned long)bi]);
                     return NO;
                 }
-                blasAddrs[bi] = bhandle->_deviceAddress;
-                blasIftOffsets[bi] = bmeta.geom_ift_base;
-                triangleTraceSafe &= bmeta.triangle_trace_safe != 0;
-                rtSbtSafe &= bmeta.rt_sbt_safe != 0;
-                rtSbtHasAabb |= bmeta.rt_sbt_has_aabb != 0;
-                if (bmeta.geometry_count > maxBlasGeoms) maxBlasGeoms = bmeta.geometry_count;
-                blasLocalAabbs[bi] = bhandle->_localAabbBuf ? (uint64_t)bhandle->_localAabbBuf->_addr : 0u;
-                [retainedObjects addObject:blas];
-                [retainedObjects addObject:bhandle];
-                if (bhandle->_localAabbBuf) [retainedObjects addObject:bhandle->_localAabbBuf];
-                GarnetASPrimData *bprim = [blas rdna4CurrentPrimData];
-                if (bprim) {
-                    [retainedObjects addObject:bprim];
-                    if (tlasBlasPrimDatas) [tlasBlasPrimDatas addObject:bprim];
+                plan->nestingDepth = nestPlan.parent_depth;
+                plan->hasNestedMlas = nestPlan.uses_mlas ? YES : NO;
+                if (nestPlan.uses_mlas) {
+                    triangleTraceSafe = NO;
+                    rtSbtSafe = NO;
+                }
+                for (NSUInteger bi = 0; bi < blasCount; bi++) {
+                    GarnetAccelerationStructure *child = resolvedChildren[bi];
+                    rdna4rt_accel_meta_t bmeta = [child rdna4MetaSnapshot];
+                    GarnetASHandle *bhandle = [child rdna4CurrentHandle];
+                    blasAddrs[bi] = bhandle->_deviceAddress;
+                    blasIftOffsets[bi] = (bmeta.kind == RDNA4RT_KIND_BLAS) ? bmeta.geom_ift_base : 0u;
+                    triangleTraceSafe &= bmeta.triangle_trace_safe != 0;
+                    rtSbtSafe &= bmeta.rt_sbt_safe != 0;
+                    rtSbtHasAabb |= bmeta.rt_sbt_has_aabb != 0;
+                    if (bmeta.kind == RDNA4RT_KIND_BLAS && bmeta.geometry_count > maxBlasGeoms)
+                        maxBlasGeoms = bmeta.geometry_count;
+                    blasLocalAabbs[bi] = bhandle->_localAabbBuf ? (uint64_t)bhandle->_localAabbBuf->_addr : 0u;
+                    [retainedObjects addObject:child];
+                    [retainedObjects addObject:bhandle];
+                    GarnetASHandle *mhandle = [child rdna4MidLevelHandle];
+                    if (mhandle) [retainedObjects addObject:mhandle];
+                    if (bhandle->_localAabbBuf) [retainedObjects addObject:bhandle->_localAabbBuf];
+                    GarnetASPrimData *bprim = [child rdna4CurrentPrimData];
+                    if (bprim) {
+                        [retainedObjects addObject:bprim];
+                        if (tlasBlasPrimDatas) [tlasBlasPrimDatas addObject:bprim];
+                    }
                 }
             }
 
@@ -1952,9 +2216,19 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         plan->vkGeoms = plan->small.vkGeoms;
         plan->vkRanges = plan->small.vkRanges;
         plan->maxPrimCounts = plan->small.maxPrimCounts;
+        plan->nestingDepth = 1u;
+        plan->hasNestedMlas = NO;
 
         VkDeviceAddress vkInstAddr = 0;
         if (requireBuffers && tplan.instance_count > 0u) {
+            if (!rdna4_rt_plan_indirect_mlas(
+                    dev, dstAS, usedReadAS, (rdna4rt_inst_desc_type_t)descType,
+                    instBuf, idesc.inst_buf_offset, tplan.stride, tplan.instance_count,
+                    countBuf, idesc.count_buf_offset, retainedObjects, tlasBlasPrimDatas,
+                    promoteTargets, childAccelStructs, plan, err)) {
+                rdna4_rt_plan_free(plan);
+                return NO;
+            }
             uint64_t stageBytes = 0;
             if (!rdna4rt_mul_u64((uint64_t)tplan.instance_count, RDNA4RT_VK_INSTANCE_SIZE, &stageBytes)) {
                 rdna4_rt_plan_free(plan);
@@ -2052,6 +2326,34 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
         return NO;
     }
 
+    if (rdna4rt_kind_is_instance(plan->kind)) {
+        if (plan->nestingDepth == 0u) plan->nestingDepth = 1u;
+        if (forceInstanceKind == RDNA4RT_KIND_MDLAS) {
+            if (!RDNA4R.multiLevelRayTracing) {
+                rdna4_rt_plan_free(plan);
+                if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
+                return NO;
+            }
+            if (plan->nestingDepth >= RDNA4RT_MAX_MLAS_DEPTH) {
+                rdna4_rt_plan_free(plan);
+                if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_DEPTH_EXCEEDED)]);
+                return NO;
+            }
+            plan->kind = RDNA4RT_KIND_MDLAS;
+        } else if (forceInstanceKind == RDNA4RT_KIND_UNKNOWN && dstAS != nil) {
+            rdna4rt_accel_meta_t dmeta = [dstAS rdna4MetaSnapshot];
+            if (rdna4rt_effective_instance_build_kind(&dmeta) == RDNA4RT_KIND_MDLAS &&
+                plan->nestingDepth < RDNA4RT_MAX_MLAS_DEPTH) {
+                if (!RDNA4R.multiLevelRayTracing) {
+                    rdna4_rt_plan_free(plan);
+                    if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
+                    return NO;
+                }
+                plan->kind = RDNA4RT_KIND_MDLAS;
+            }
+        }
+    }
+
     if (!requireBuffers && collectPrimBuffers) {
         /* PerPrimitiveData-only refit skips vkCmdBuildAccelerationStructuresKHR and needs no scratch sizing. */
         return YES;
@@ -2059,9 +2361,7 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
 
     VkAccelerationStructureBuildGeometryInfoKHR sizeInfoReq = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-        .type = (plan->kind == RDNA4RT_KIND_TLAS)
-            ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
-            : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        .type = (VkAccelerationStructureTypeKHR)rdna4rt_kind_to_vk_as_type(plan->kind),
         .flags = plan->vkBuildFlags,
         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = plan->geomCount,
@@ -2088,6 +2388,20 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
     return YES;
 }
 
+GARNET_INTERNAL BOOL rdna4_rt_build_plan_make_ex(
+    id dev, MTLAccelerationStructureDescriptor *desc,
+    BOOL requireBuffers, BOOL validatePrimData, BOOL collectPrimBuffers,
+    BOOL useOverrideUsage, uint64_t overrideUsage,
+    NSMutableArray *retainedObjects,
+    NSMutableArray<GarnetASPrimData *> *tlasBlasPrimDatas,
+    RDNA4RTBuildPlan *plan, NSError **err) {
+    return rdna4_rt_build_plan_make_mlas(
+        dev, desc, nil, RDNA4RT_KIND_UNKNOWN, nil,
+        requireBuffers, validatePrimData, collectPrimBuffers,
+        useOverrideUsage, overrideUsage, retainedObjects, tlasBlasPrimDatas,
+        nil, nil, plan, err);
+}
+
 GARNET_INTERNAL BOOL rdna4_rt_build_plan_make(
     id dev, MTLAccelerationStructureDescriptor *desc, BOOL requireBuffers,
     BOOL useOverrideUsage, uint64_t overrideUsage,
@@ -2095,6 +2409,175 @@ GARNET_INTERNAL BOOL rdna4_rt_build_plan_make(
     RDNA4RTBuildPlan *plan, NSError **err) {
     return rdna4_rt_build_plan_make_ex(dev, desc, requireBuffers, YES, requireBuffers,
                                        useOverrideUsage, overrideUsage, retainedObjects, nil, plan, err);
+}
+
+// Lazily promote already-built TOP_LEVEL_KHR instance AS children to MID_LEVEL_AMDX using
+// standard Vulkan vkCmdBuildAccelerationStructuresKHR over each child's existing instance snapshot
+// (and temp-build + MODE_COMPACT_KHR if the child was compacted before being nested).
+GARNET_INTERNAL BOOL rdna4_rt_promote_children_cmd(
+    VkCommandBuffer cmd, RDNA4CommandBuffer *cb,
+    NSArray<GarnetAccelerationStructure *> *promoteTargets,
+    BOOL isComputeQueue, NSError **err)
+{
+    if (!promoteTargets || promoteTargets.count == 0u) return YES;
+    if (!RDNA4R.multiLevelRayTracing) {
+        if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(RDNA4RT_ERR_MLAS_UNSUPPORTED)]);
+        return NO;
+    }
+    if (!rdna4_rt_resolve_funcs()) {
+        if (err) *err = rdna4_err(145, @"VK_KHR_acceleration_structure unavailable for MLAS promotion");
+        return NO;
+    }
+
+    const rdna4dc_metal3_caps m3 = rdna4_metal3_caps();
+    uint32_t scratchAlign = rdna4rt_scratch_align(&m3);
+    if (!scratchAlign) scratchAlign = (uint32_t)RDNA4RT_AS_SIZE_ALIGN;
+
+    BOOL anyPromoted = NO;
+    BOOL emittedLeadBarrier = NO;
+
+    for (GarnetAccelerationStructure *child in promoteTargets) {
+        rdna4rt_accel_meta_t cmeta = [child rdna4MetaSnapshot];
+        if (cmeta.kind == RDNA4RT_KIND_MDLAS) continue;
+
+        rdna4rt_accel_meta_t nextMeta = cmeta;
+        rdna4rt_err_t pe = rdna4rt_state_promote_mdlas(&nextMeta, RDNA4R.multiLevelRayTracing ? 1 : 0);
+        if (pe != RDNA4RT_OK) {
+            if (err) *err = rdna4_err(145, [NSString stringWithUTF8String:rdna4rt_err_str(pe)]);
+            return NO;
+        }
+
+        GarnetASHandle *midHandle = [child rdna4EnsureMidLevelHandle:err];
+        if (!midHandle || midHandle->_vkAS == VK_NULL_HANDLE) return NO;
+        GarnetASHandle *topHandle = [child rdna4CurrentHandle];
+
+        GarnetASPrimData *cprim = [child rdna4CurrentPrimData];
+        uint32_t instCount = 0u;
+        VkDeviceAddress instBda = 0u;
+        if (cprim) {
+            if (cprim->_kind != RDNA4RT_PRIM_KIND_TLAS && cprim->_kind != RDNA4RT_PRIM_KIND_TLAS_MOTION) {
+                if (err) *err = rdna4_err(145, @"MLAS promotion: child AS snapshot is not an instance AS");
+                return NO;
+            }
+            instCount = cprim->_count;
+            if (instCount > 0u) {
+                uint64_t needBytes = 0u;
+                if (!cprim->_bda ||
+                    !rdna4rt_mul_u64((uint64_t)instCount, RDNA4RT_VK_INSTANCE_SIZE, &needBytes) ||
+                    cprim->_totalBytes < needBytes) {
+                    if (err) *err = rdna4_err(145, @"MLAS promotion: child instance snapshot buffer is invalid");
+                    return NO;
+                }
+                instBda = cprim->_bda;
+            }
+        }
+
+        uint32_t vkFlags = 0u;
+        if (rdna4rt_usage_to_vk_build_flags(cmeta.usage, &vkFlags) != RDNA4RT_OK)
+            vkFlags = RDNA4RT_VK_BUILD_ALLOW_COMPACTION | RDNA4RT_VK_BUILD_PREFER_FAST_TRACE;
+        vkFlags |= RDNA4RT_VK_BUILD_ALLOW_COMPACTION;
+
+        VkAccelerationStructureGeometryKHR geom = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+            .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+            .flags = 0u,
+            .geometry.instances = {
+                .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                .arrayOfPointers = VK_FALSE,
+                .data.deviceAddress = instBda
+            }
+        };
+        VkAccelerationStructureBuildGeometryInfoKHR binfo = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+            .type = (VkAccelerationStructureTypeKHR)RDNA4RT_VK_AS_TYPE_MID_LEVEL_AMDX,
+            .flags = vkFlags,
+            .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+            .srcAccelerationStructure = VK_NULL_HANDLE,
+            .dstAccelerationStructure = midHandle->_vkAS,
+            .geometryCount = 1u,
+            .pGeometries = &geom
+        };
+        VkAccelerationStructureBuildSizesInfoKHR vkSizes = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
+        };
+        RDNA4RTFn.getBuildSizes(RDNA4R.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                &binfo, &instCount, &vkSizes);
+
+        RDNA4RTStagingBuffer *scrStg = nil;
+        uint64_t scrAddr = 0u;
+        if (vkSizes.buildScratchSize > 0u) {
+            uint64_t scrAlloc = 0u;
+            if (!rdna4rt_add_u64(vkSizes.buildScratchSize, (uint64_t)(scratchAlign - 1u), &scrAlloc)) {
+                if (err) *err = rdna4_err(145, @"MLAS promotion: scratch buffer size overflow");
+                return NO;
+            }
+            scrStg = [[RDNA4RTStagingBuffer alloc] initWithSize:scrAlloc error:err];
+            if (!scrStg) return NO;
+            if (!rdna4rt_align_up_u64((uint64_t)scrStg->_addr, (uint64_t)scratchAlign, &scrAddr)) {
+                if (err) *err = rdna4_err(145, @"MLAS promotion: scratch address overflow");
+                return NO;
+            }
+            [cb rdna4RetainEncoded:scrStg];
+        }
+        binfo.scratchData.deviceAddress = scrAddr;
+
+        [cb rdna4RetainEncoded:child];
+        [cb rdna4RetainEncoded:midHandle];
+        if (topHandle && topHandle != midHandle) [cb rdna4RetainEncoded:topHandle];
+        if (cprim) [cb rdna4RetainEncoded:cprim];
+
+        if (!emittedLeadBarrier) {
+            rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_PRE_BUILD, isComputeQueue);
+            emittedLeadBarrier = YES;
+        }
+
+        VkAccelerationStructureBuildRangeInfoKHR brng = {
+            .primitiveCount = instCount,
+            .primitiveOffset = 0u,
+            .firstVertex = 0u,
+            .transformOffset = 0u
+        };
+        const VkAccelerationStructureBuildRangeInfoKHR *pBrng = &brng;
+
+        const uint64_t childBacking = [child rdna4StorageBackingSize];
+        const BOOL needsCompactPromote =
+            (cmeta.state == RDNA4RT_STATE_COMPACTED) || (childBacking < vkSizes.accelerationStructureSize);
+        if (needsCompactPromote) {
+            uint64_t tmpSize = 0u;
+            uint64_t rawSize = vkSizes.accelerationStructureSize ? vkSizes.accelerationStructureSize : RDNA4RT_AS_SIZE_ALIGN;
+            if (!rdna4rt_align_up_u64(rawSize, RDNA4RT_AS_SIZE_ALIGN, &tmpSize)) {
+                if (err) *err = rdna4_err(145, @"MLAS compacted promotion: temp size overflow");
+                return NO;
+            }
+            GarnetASStorage *tmpStg = [[GarnetASStorage alloc] initWithBackingSize:tmpSize error:err];
+            GarnetASHandle *tmpHdl = tmpStg ? [[GarnetASHandle alloc] initWithStorage:tmpStg kind:RDNA4RT_KIND_MDLAS error:err] : nil;
+            if (!tmpHdl) return NO;
+            [cb rdna4RetainEncoded:tmpStg];
+            [cb rdna4RetainEncoded:tmpHdl];
+
+            binfo.dstAccelerationStructure = tmpHdl->_vkAS;
+            RDNA4RTFn.cmdBuildAS(cmd, 1u, &binfo, &pBrng);
+            rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_PRE_BUILD, isComputeQueue);
+
+            VkCopyAccelerationStructureInfoKHR ci = {
+                .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+                .src = tmpHdl->_vkAS,
+                .dst = midHandle->_vkAS,
+                .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+            };
+            RDNA4RTFn.cmdCopyAS(cmd, &ci);
+        } else {
+            RDNA4RTFn.cmdBuildAS(cmd, 1u, &binfo, &pBrng);
+        }
+
+        [child rdna4SetMeta:nextMeta];
+        anyPromoted = YES;
+    }
+
+    if (anyPromoted) {
+        rdna4_rt_emit_barrier(cmd, RDNA4RT_BARRIER_PRE_BUILD, isComputeQueue);
+    }
+    return YES;
 }
 
 static BOOL rdna4_rt_upload_prim_header(

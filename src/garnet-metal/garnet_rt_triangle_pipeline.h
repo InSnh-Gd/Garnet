@@ -6,6 +6,34 @@
 #include <string.h>
 #include "garnet_rt_sbt.h"
 
+#define RDNA4RTR_VK_STYPE_PIPELINE_CREATE_FLAGS2    UINT32_C(1000470005)
+#define RDNA4RTR_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS (UINT64_C(1) << 47)
+
+#ifdef VK_KHR_maintenance5
+_Static_assert(RDNA4RTR_VK_STYPE_PIPELINE_CREATE_FLAGS2 ==
+               (uint32_t)VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+               "VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR mismatch");
+#endif
+#if defined(VK_AMDX_multi_level_acceleration_structure) && defined(VK_ENABLE_BETA_EXTENSIONS)
+_Static_assert(RDNA4RTR_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS ==
+               (uint64_t)VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX,
+               "VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX mismatch");
+#endif
+
+#ifndef RDNA4RTR_MLAS_PIPELINE_GATE_DEFINED
+#define RDNA4RTR_MLAS_PIPELINE_GATE_DEFINED 1
+// Single-level RT pipelines must never set ALLOW_MULTI_LEVEL (48 vs 96 VGPR occupancy tax on GFX12).
+static inline int rdna4rtr_rt_pipeline_mlas_allowed(int uses_multi_level_rt,
+                                                    int device_mlas_supported) {
+    return !uses_multi_level_rt || (device_mlas_supported != 0);
+}
+
+static inline int rdna4rtr_rt_pipeline_allow_multi_level(int uses_multi_level_rt,
+                                                         int device_mlas_supported) {
+    return (uses_multi_level_rt != 0) && (device_mlas_supported != 0);
+}
+#endif
+
 static inline bool rdna4rtr_trace_extent(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *properties,
     const VkPhysicalDeviceLimits *limits, const uint32_t grid[3], const uint32_t local[3],
     bool exact, uint32_t extent[3]) {
@@ -176,9 +204,9 @@ static inline VkResult rdna4rtr_rt_pipeline_create(PFN_vkCreateRayTracingPipelin
         const void *pNext;
         uint64_t flags;
     } mlas_flags2 = {
-        .sType = (VkStructureType)1000470001u,
+        .sType = (VkStructureType)RDNA4RTR_VK_STYPE_PIPELINE_CREATE_FLAGS2,
         .pNext = NULL,
-        .flags = UINT64_C(1) << 47,
+        .flags = RDNA4RTR_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS,
     };
     const VkRayTracingPipelineCreateInfoKHR info = {
         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
