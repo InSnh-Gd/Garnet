@@ -679,6 +679,98 @@ static void test_source_pins(void) {
     free(spv);
 }
 
+static void test_warm_slab_retention_and_linear_eviction(void) {
+    rdna4hb_heap hb;
+    rdna4hb_init(&hb, 16 * MIB, RDNA4HB_MAX_NORMAL);
+
+    // 1. Non-dedicated 4 MiB slab stays cached when keep_slabs=1 and is reclaimed when keep_slabs=0.
+    rdna4hb_res res = {0};
+    CHECK("warm slab alloc needs 4 MiB block",
+          rdna4hb_alloc_ex(&hb, 256 * KIB, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_NEED_BLOCK &&
+              res.block_size == 4 * MIB,
+          "block_size=%llu", (unsigned long long)res.block_size);
+    uint64_t slabId = 0;
+    CHECK("warm slab add block",
+          rdna4hb_add_block(&hb, res.block_size, 0, 0, 0, 0, 0, (void *)0x501, NULL, &slabId),
+          "add_block");
+    CHECK("warm slab first suballoc ok",
+          rdna4hb_alloc_ex(&hb, 256 * KIB, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+              res.block == slabId,
+          "blk=%llu", (unsigned long long)res.block);
+    rdna4hb_release(&hb, res.lease, 1);
+    CHECK("warm slab reap returns newly retired count", rdna4hb_reap(&hb, 1) == 1, "reap");
+    rdna4hb_reclaim rec = {0};
+    CHECK("keep_slabs=1 retains warm empty non-dedicated slab",
+          !rdna4hb_take_reclaimable_ex(&hb, 1, &rec) && hb.nblk == 1 && hb.backing == 4 * MIB,
+          "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
+    CHECK("next alloc reuses retained warm slab with zero new Vulkan allocation",
+          rdna4hb_alloc_ex(&hb, 512 * KIB, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+              res.block == slabId && res.offset == 0 && hb.nblk == 1,
+          "blk=%llu off=%llu", (unsigned long long)res.block, (unsigned long long)res.offset);
+    rdna4hb_release(&hb, res.lease, 2);
+    CHECK("reap second lease", rdna4hb_reap(&hb, 2) == 1, "reap2");
+    CHECK("keep_slabs=0 reclaims empty slab under pressure",
+          rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == slabId && hb.nblk == 0 && hb.backing == 0,
+          "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
+
+    // 2. Dedicated empty block is reclaimed even when keep_slabs=1.
+    CHECK("dedicated alloc needs block",
+          rdna4hb_alloc_ex(&hb, 1 * MIB, 65536, 4096, 1, 0, 0, 1, 0, NULL, &res) == RDNA4HB_R_NEED_BLOCK,
+          "ded");
+    uint64_t dedId = 0;
+    CHECK("dedicated add block",
+          rdna4hb_add_block(&hb, res.block_size, 0, 0, 1, 0, 0, (void *)0x502, NULL, &dedId),
+          "ded add");
+    CHECK("dedicated lease ok",
+          rdna4hb_alloc_ex(&hb, 1 * MIB, 65536, 4096, 1, 0, 0, 1, 0, (void *)0x901, &res) == RDNA4HB_R_OK,
+          "ded lease");
+    CHECK("dedicated handle open", rdna4hb_handle_open(&hb, dedId), "ded open");
+    rdna4hb_release(&hb, res.lease, 3);
+    CHECK("dedicated reap", rdna4hb_reap(&hb, 3) == 1, "ded reap");
+    uint64_t fl = 0, fb = 0; void *fo = NULL;
+    CHECK("dedicated finalize candidate", rdna4hb_finalize_candidate(&hb, &fl, &fb, &fo) && fo == (void *)0x901, "fin");
+    rdna4hb_handle_close(&hb, fb);
+    rdna4hb_finalized(&hb, fl);
+    CHECK("keep_slabs=1 still reclaims empty dedicated block",
+          rdna4hb_take_reclaimable_ex(&hb, 1, &rec) && rec.id == dedId && hb.nblk == 0 && hb.backing == 0,
+          "ded reclaim");
+
+    // 3. Linear cursor eviction visits mixed live/detached retired leases in one O(N) pass
+    //    and maintains per-block lease_count / retired_owners accurately.
+    uint64_t blkA = 0, blkB = 0;
+    CHECK("cursor add 2 blocks",
+          rdna4hb_add_block(&hb, 2 * MIB, 0, 0, 0, 0, 0, (void *)0x601, NULL, &blkA) &&
+              rdna4hb_add_block(&hb, 2 * MIB, 0, 0, 0, 0, 0, (void *)0x602, NULL, &blkB),
+          "cursor blocks");
+    mock_backing liveOwner = { .handle_open = 1 }, detOwner = { .handle_open = 1 };
+    uint64_t lA = 0, lB = 0;
+    CHECK("cursor alloc on A and B",
+          rdna4hb_alloc_ex(&hb, 1 * MIB, 65536, 4096, 1, 0, 0, 0, 0, &liveOwner, &res) == RDNA4HB_R_OK &&
+              (lA = res.lease, rdna4hb_handle_open(&hb, res.block)) &&
+              rdna4hb_alloc_ex(&hb, 2 * MIB, 65536, 4096, 1, 0, 0, 0, 0, &detOwner, &res) == RDNA4HB_R_OK &&
+              (lB = res.lease, rdna4hb_handle_open(&hb, res.block)),
+          "cursor allocs");
+    rdna4hb_release(&hb, lA, 4);
+    rdna4hb_release(&hb, lB, 4);
+    CHECK("cursor reap retires both", rdna4hb_reap(&hb, 4) == 2, "cursor reap");
+    size_t cursor = 0, seen = 0, evicted = 0;
+    for (;;) {
+        uint64_t lease = 0, blk = 0; void *own = NULL;
+        if (!rdna4hb_evict_candidate_from(&hb, &cursor, &lease, &blk, &own)) break;
+        seen++;
+        if (own == &liveOwner) continue;
+        rdna4hb_handle_close(&hb, blk);
+        rdna4hb_finalized_retired(&hb, lease);
+        if (cursor > 0) cursor--;
+        evicted++;
+    }
+    for (size_t i = 0; i < hb.nlease; i++) if (hb.lease[i].finalizing) hb.lease[i].finalizing = 0;
+    CHECK("cursor pass saw both once and evicted only detached block B",
+          seen == 2 && evicted == 1 && rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == blkB && hb.nblk == 1,
+          "seen=%zu evicted=%zu nblk=%zu", seen, evicted, hb.nblk);
+    rdna4hb_destroy(&hb);
+}
+
 int main(void) {
     test_pf115_query_extent_and_alignment_parity();
     test_mediaanalysisd_shattered_2mib_and_3_to_7mib_heaps();
@@ -686,6 +778,7 @@ int main(void) {
     test_live_retired_oversized_reuse_and_convergence();
     test_inflight_aliasable_min_pending_stamp();
     test_mixed_heap_usage_and_inflight_recovery_policy();
+    test_warm_slab_retention_and_linear_eviction();
     test_source_pins();
     printf(fails ? "FAIL test-heap-alloc (%d of %d failed)\n"
                  : "PASS test-heap-alloc (%d checks)\n",

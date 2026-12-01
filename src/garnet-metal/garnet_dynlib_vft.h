@@ -103,6 +103,11 @@ static inline int rdna4dl_payload_kind_ok(uint32_t kind) {
            kind == RDNA4DL_PAYLOAD_METALLIB;
 }
 
+static inline int rdna4dl_v4_payload_supported(uint32_t kind) {
+    return kind == RDNA4DL_PAYLOAD_AIR_BITCODE ||
+           kind == RDNA4DL_PAYLOAD_METALLIB;
+}
+
 static inline int rdna4dl_is_bitcode_magic(const void *data, size_t len) {
     if (!data || len < 4u) return 0;
     const uint8_t *b = (const uint8_t *)data;

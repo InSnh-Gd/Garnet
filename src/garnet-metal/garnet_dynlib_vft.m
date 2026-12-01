@@ -308,11 +308,11 @@ static BOOL rdna4_dl_append_unique_module(rdna4dl_container_t *container,
     BOOL translatorEnumerated = NO;
     for (uint32_t i = 0; i < _container.module_count; i++) {
         const rdna4dl_module_t *m = &_container.modules[i];
-        if (m->kind != RDNA4DL_PAYLOAD_AIR_BITCODE && m->kind != RDNA4DL_PAYLOAD_LLVM_IR) continue;
+        if (!rdna4dl_v4_payload_supported(m->kind)) continue;
         NSArray<NSString *> *syms = nil;
         NSError *symErr = nil;
         if (rdna4x_list_exported_symbols_for_module(m->data, m->size, m->kind, &syms, &symErr)) {
-            translatorEnumerated = YES;
+            if (syms.count > 0) translatorEnumerated = YES;
             for (NSString *s in syms) {
                 const char *u = s.UTF8String;
                 if (!u || !u[0]) continue;

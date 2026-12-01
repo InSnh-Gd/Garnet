@@ -444,7 +444,7 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
         }
     }
     for (NSDictionary *d in dynlibs) {
-        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        if (!rdna4dl_v4_payload_supported([d[@"kind"] unsignedIntValue])) continue;
         NSString *dn = d[@"name"];
         NSData *mod = d[@"data"];
         if (mod.length) {

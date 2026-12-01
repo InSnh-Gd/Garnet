@@ -712,6 +712,7 @@ typedef struct {
 - (void)rdna4AbandonBacking:(uint64_t)lease;
 - (void)rdna4CloseBackingHandle:(uint64_t)block;
 - (void)rdna4DetachBacking:(RDNA4HeapBacking *)backing block:(uint64_t)block lease:(uint64_t)lease;
+- (void)rdna4NoteBackingDetached;
 - (void)rdna4RetireResource:(id)resource logical:(uint64_t)bid lease:(uint64_t)lease;
 - (BOOL)rdna4ReserveRequirements:(VkMemoryRequirements)mr offset:(NSUInteger *)offset id:(uint64_t *)bid;
 - (VkDeviceMemory)rdna4BackingMemory:(uint64_t)block;

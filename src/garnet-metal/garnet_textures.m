@@ -877,6 +877,7 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL al
     _size = (NSUInteger)mr.size; _acct = mr.size; atomic_fetch_add(&rdna4_alloc_total, _acct);
     _layout = VK_IMAGE_LAYOUT_UNDEFINED;
     [_hpBacking rdna4MarkDetached];
+    [_hpHeap rdna4NoteBackingDetached];
     _hpBacking = nil;
     _hpBlk = _hpLease = _hpBindOff = _hpPhysSize = _hpId = 0;
     _hpOff = _hpSize = 0; _hpDedicated = NO;

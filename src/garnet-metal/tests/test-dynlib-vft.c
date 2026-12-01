@@ -79,6 +79,11 @@ static void test_grdl_roundtrip(void) {
     const uint8_t bc_wrap[] = { 0xde, 0xc0, 0x17, 0x0b, 0xaa, 0xbb };
     CHECK(rdna4dl_is_metallib_magic(mtlb_mod, sizeof(mtlb_mod)) == 1, "MTLB magic detect");
     CHECK(rdna4dl_is_bitcode_magic(bc_wrap, sizeof(bc_wrap)) == 1, "bitcode wrapper magic detect");
+    CHECK(rdna4dl_v4_payload_supported(RDNA4DL_PAYLOAD_AIR_BITCODE) == 1 &&
+          rdna4dl_v4_payload_supported(RDNA4DL_PAYLOAD_METALLIB) == 1 &&
+          rdna4dl_v4_payload_supported(RDNA4DL_PAYLOAD_LLVM_IR) == 0 &&
+          rdna4dl_v4_payload_supported(0u) == 0,
+          "ABI v4 dynamic library payload support accepts AIR bitcode and MTLB");
 
     rdna4dl_init(&c);
     CHECK(rdna4dl_set_install_name(&c, "@rpath/libmixed.grdl", 20) == RDNA4DL_OK, "set mixed install name");

@@ -442,8 +442,46 @@ static inline int rdna4x_v4_write_atomic(const char *path, const void *data, siz
     return 0;
 }
 
+static inline int rdna4x_v4_store_cache_entry(
+    const char *dir,
+    rdna4x_memcache_t *mc,
+    const char *sha,
+    const uint8_t *spv, size_t spvLen,
+    const uint8_t *meta, size_t metaLen,
+    const char *label,
+    char *err, size_t errn)
+{
+    if (rdna4x_is_mem_dir(dir)) {
+        if (!mc || rdna4x_memcache_put(mc, sha, spv, spvLen, meta, metaLen) != 0) {
+            if (err && errn) snprintf(err, errn, "%s output exceeds memory cache cap", label);
+            return -1;
+        }
+        return 0;
+    }
+    char metaPath[RDNA4X_PATH_MAX], spvPath[RDNA4X_PATH_MAX];
+    const int pathOk =
+        snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) < (int)sizeof metaPath &&
+        snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) < (int)sizeof spvPath;
+    if (pathOk) {
+        if (rdna4x_v4_write_atomic(metaPath, meta, metaLen) == 0 &&
+            rdna4x_v4_write_atomic(spvPath, spv, spvLen) == 0)
+            return 0;
+        // Self-heal if the cache directory was externally removed mid-run.
+        if (rdna4x_mkdir_p(dir) == 0 &&
+            rdna4x_v4_write_atomic(metaPath, meta, metaLen) == 0 &&
+            rdna4x_v4_write_atomic(spvPath, spv, spvLen) == 0)
+            return 0;
+    }
+    // Never discard valid translated SPIR-V when disk caching fails if a memory cache is available.
+    if (mc && rdna4x_memcache_put(mc, sha, spv, spvLen, meta, metaLen) == 0)
+        return 0;
+    if (err && errn) snprintf(err, errn, "failed to write %s cache files into %s", label, dir);
+    return -1;
+}
+
 /* Pure-Rust ABI v4 stage translation directly from raw AIR/metallib bytes (zero libLLVM).
- * When dir is a disk directory, writes <sha>.meta.json first then <sha>.spv atomically.
+ * When dir is a disk directory, writes <sha>.meta.json first then <sha>.spv atomically
+ * (re-creating dir or falling back to mc if disk persistence fails).
  * When dir is RDNA4X_MEMCACHE_DIR (":memory:"), inserts into mc instead. */
 static inline int rdna4x_v4_translate_stage_to_cache(
     const rdna4x_v4_xlib *xlib,
@@ -499,22 +537,7 @@ static inline int rdna4x_v4_translate_stage_to_cache(
         return tr ? tr : -1;
     }
 
-    int rc = 0;
-    if (memOnly) {
-        if (rdna4x_memcache_put(mc, sha, spv, spvLen, meta, metaLen) != 0) {
-            if (err && errn) snprintf(err, errn, "ABI v4 output exceeds memory cache cap");
-            rc = -1;
-        }
-    } else {
-        char metaPath[RDNA4X_PATH_MAX], spvPath[RDNA4X_PATH_MAX];
-        if (snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) >= (int)sizeof metaPath ||
-            snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) >= (int)sizeof spvPath ||
-            rdna4x_v4_write_atomic(metaPath, meta, metaLen) != 0 ||
-            rdna4x_v4_write_atomic(spvPath, spv, spvLen) != 0) {
-            if (err && errn) snprintf(err, errn, "failed to write ABI v4 cache files into %s", dir);
-            rc = -1;
-        }
-    }
+    const int rc = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spvLen, meta, metaLen, "ABI v4", err, errn);
     xlib->freep(spv, spvLen);
     xlib->freep(meta, metaLen);
     return rc;
@@ -568,22 +591,7 @@ static inline int rdna4x_v4_translate_matmul2d_to_cache(
         return tr ? tr : 1;
     }
 
-    int rc = 0;
-    if (memOnly) {
-        if (rdna4x_memcache_put(mc, sha, spv, spvLen, meta, metaLen) != 0) {
-            if (err && errn) snprintf(err, errn, "WMMA matmul2d output exceeds memory cache cap");
-            rc = -1;
-        }
-    } else {
-        char metaPath[RDNA4X_PATH_MAX], spvPath[RDNA4X_PATH_MAX];
-        if (snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", dir, sha) >= (int)sizeof metaPath ||
-            snprintf(spvPath, sizeof spvPath, "%s/%s.spv", dir, sha) >= (int)sizeof spvPath ||
-            rdna4x_v4_write_atomic(metaPath, meta, metaLen) != 0 ||
-            rdna4x_v4_write_atomic(spvPath, spv, spvLen) != 0) {
-            if (err && errn) snprintf(err, errn, "failed to write WMMA matmul2d cache files into %s", dir);
-            rc = -1;
-        }
-    }
+    const int rc = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spvLen, meta, metaLen, "WMMA matmul2d", err, errn);
     xlib->freep(spv, spvLen);
     xlib->freep(meta, metaLen);
     return rc;

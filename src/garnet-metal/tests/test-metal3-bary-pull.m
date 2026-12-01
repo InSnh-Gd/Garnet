@@ -500,8 +500,8 @@ int main(int argc, char **argv) {
                                         [NSString stringWithFormat:@"pull npCenter (%d,%d) s=%d", x, y, s]);
                             checkFloat2(ps->npCentroid, (float)x + 0.5f, (float)y + 0.5f, 2e-3f,
                                         [NSString stringWithFormat:@"pull npCentroid interior (%d,%d) s=%d", x, y, s]);
-                            checkFloat2(ps->npSample, ps->pos[0], ps->pos[1], 2e-3f,
-                                        [NSString stringWithFormat:@"pull npSample vs pos (%d,%d) s=%d", x, y, s]);
+                            checkFloat2(ps->pos, (float)x + 0.5f, (float)y + 0.5f, 2e-3f,
+                                        [NSString stringWithFormat:@"pull pos center (%d,%d) s=%d", x, y, s]);
                             checkFloat2(ps->npOffA, (float)x + 0.25f, (float)y + 0.75f, 5e-3f,
                                         [NSString stringWithFormat:@"pull npOffA (%d,%d) s=%d", x, y, s]);
                             checkFloat2(ps->npOffB, (float)x + 0.75f, (float)y + 0.25f, 5e-3f,
@@ -515,7 +515,7 @@ int main(int argc, char **argv) {
                             checkFloat2(ps->pOffA, expOffP[2], expOffP[1], 5e-3f,
                                         [NSString stringWithFormat:@"pull pOffA (%d,%d) s=%d", x, y, s]);
                             float expSmpNP[3] = {0}, expSmpP[3] = {0};
-                            analyticalBary(ps->pos[0], ps->pos[1], expSmpNP, expSmpP);
+                            analyticalBary(ps->npSample[0], ps->npSample[1], expSmpNP, expSmpP);
                             // RADV GFX12 lowers GLSL.std.450 InterpolateAtSample via coarse-quad
                             // derivatives (persp_center + ddx_coarse*dx + ddy_coarse*dy); on this
                             // 12px 4:1 w-ratio triangle, curvature error is ~0.0022 at (3,3) s=0

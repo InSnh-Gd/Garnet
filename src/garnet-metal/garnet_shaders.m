@@ -277,6 +277,10 @@ static void rdna4x_v4_setup_locked(void) {
     const char *tt = rdna4_allow() ? garnet_getenv("GARNET_TEST_USERTEMP", "RDNA4M_TEST_USERTEMP") : NULL;
     if (tt && tt[0]) snprintf(utd, sizeof utd, "%s", tt);
     else { const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd); if (tn == 0 || tn > sizeof utd) utd[0] = 0; }
+    if (!RDNA4XL.v4MemcacheInit) {
+        rdna4x_memcache_init(&RDNA4XL.v4Memcache, RDNA4X_MEMCACHE_CAP);
+        RDNA4XL.v4MemcacheInit = 1;
+    }
     const int tier = rdna4x_v4_select_disk_cache(ucd, utd, key, RDNA4XL.v4Dir, sizeof RDNA4XL.v4Dir);
     if (tier == 1 || tier == 2) {
         RDNA4XL.v4DirNS = [NSString stringWithUTF8String:RDNA4XL.v4Dir];
@@ -284,10 +288,6 @@ static void rdna4x_v4_setup_locked(void) {
         RDNA4LOG("inproc v4: enabled for %s; cache %s (key %s); pure-Rust AIR ingestion (no libLLVM)",
                  getprogname(), RDNA4XL.v4Dir, key);
         return;
-    }
-    if (!RDNA4XL.v4MemcacheInit) {
-        rdna4x_memcache_init(&RDNA4XL.v4Memcache, RDNA4X_MEMCACHE_CAP);
-        RDNA4XL.v4MemcacheInit = 1;
     }
     strlcpy(RDNA4XL.v4Dir, RDNA4X_MEMCACHE_DIR, sizeof RDNA4XL.v4Dir);
     RDNA4XL.v4DirNS = nil;
@@ -318,7 +318,15 @@ GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
     return r;
 }
 GARNET_INTERNAL BOOL rdna4x_v4_memcache_active(void) {
-    return rdna4x_v4_ensure_setup() == 2 ? YES : NO;
+    const int st = rdna4x_v4_ensure_setup();
+    if (st == 2) return YES;
+    if (st == 1 && RDNA4XL.v4MemcacheInit) {
+        pthread_mutex_lock(&RDNA4XL.v4Memcache.mu);
+        const BOOL hasEntries = RDNA4XL.v4Memcache.count > 0;
+        pthread_mutex_unlock(&RDNA4XL.v4Memcache.mu);
+        return hasEntries;
+    }
+    return NO;
 }
 GARNET_INTERNAL BOOL rdna4x_v4_memcache_lookup(NSString *sha, NSData **outSpv, NSDictionary **outMeta, NSString **outRefusal) {
     if (outSpv) *outSpv = nil;
@@ -480,8 +488,8 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(const uint8_t *byte
                                                     NSArray<NSString *> **outSymbols, NSError **err) {
     if (outSymbols) *outSymbols = nil;
     if (err) *err = nil;
-    if (!bytes || !rdna4x_air_size_ok(len) || payloadKind != RDNA4DL_PAYLOAD_AIR_BITCODE) {
-        if (err) *err = rdna4_err(42, @"ABI v4 symbol inspection requires AIR bitcode payload");
+    if (!bytes || !rdna4x_air_size_ok(len) || !rdna4dl_v4_payload_supported(payloadKind)) {
+        if (err) *err = rdna4_err(42, @"ABI v4 symbol inspection requires AIR bitcode or metallib payload");
         return NO;
     }
     const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
@@ -683,10 +691,12 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
             if (mdata.length && rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 0))
                 return YES;
         }
-    } else if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
+    }
+    if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
         return YES;
     }
-    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, useMem ? &RDNA4XL.v4Memcache : NULL)) {
+    rdna4x_memcache_t *mc = RDNA4XL.v4MemcacheInit ? &RDNA4XL.v4Memcache : NULL;
+    if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, mc)) {
         if (!useMem) (void)rdna4x_trim_dir(dir.fileSystemRepresentation, RDNA4X_CACHE_CAP);
         return YES;
     }
@@ -713,7 +723,7 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
     }
     for (NSUInteger i = 0; i < nl; i++) {
         NSDictionary *d = lk->dynlibs[i];
-        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        if (!rdna4dl_v4_payload_supported([d[@"kind"] unsignedIntValue])) continue;
         NSString *dn = d[@"name"];
         NSData *dbc = d[@"data"];
         if (!dbc.length) continue;
@@ -738,7 +748,7 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
     memset(&work, 0, sizeof work);
     work.xlib = xlib;
     work.dir = dir.fileSystemRepresentation;
-    work.mc = useMem ? &RDNA4XL.v4Memcache : NULL;
+    work.mc = mc;
     work.sha = sha.UTF8String;
     work.air = (const uint8_t *)bc.bytes;
     work.airLen = bc.length;
@@ -806,7 +816,7 @@ static BOOL rdna4x_v4_collect_linked(RDNA4LinkCtx *lk, rdna4x_v4_linked_t **outA
     }
     for (NSUInteger i = 0; i < nl; i++) {
         NSDictionary *d = lk->dynlibs[i];
-        if ([d[@"kind"] unsignedIntValue] != RDNA4DL_PAYLOAD_AIR_BITCODE) continue;
+        if (!rdna4dl_v4_payload_supported([d[@"kind"] unsignedIntValue])) continue;
         NSString *dn = d[@"name"]; NSData *dbc = d[@"data"];
         if (!dbc.length) continue;
         arr[li].symbol = dn.length ? (const uint8_t *)dn.UTF8String : NULL;

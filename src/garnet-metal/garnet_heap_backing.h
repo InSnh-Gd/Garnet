@@ -24,7 +24,7 @@ typedef struct {
 } rdna4hb_rng;
 
 typedef struct {
-    uint64_t id, size, handles;
+    uint64_t id, size, handles, lease_count, retired_owners;
     uint32_t memory_type;
     unsigned host_mapped : 1;
     unsigned dedicated : 1;
@@ -111,13 +111,15 @@ static inline const rdna4hb_lease *rdna4hb_find_lease_const(const rdna4hb_heap *
 }
 
 static inline int rdna4hb_block_has_lease(const rdna4hb_heap *h, uint64_t block_id) {
+    const rdna4hb_block *b = rdna4hb_find_block_const(h, block_id);
+    if (b) return b->lease_count != 0;
     for (size_t i = 0; i < h->nlease; i++) if (h->lease[i].block == block_id) return 1;
     return 0;
 }
 
 static inline int rdna4hb_has_reclaimable(const rdna4hb_heap *h) {
     for (size_t i = 0; i < h->nblk; i++)
-        if (!h->blk[i].placement && !h->blk[i].nrng && !h->blk[i].handles && !rdna4hb_block_has_lease(h, h->blk[i].id)) return 1;
+        if (!h->blk[i].placement && !h->blk[i].nrng && !h->blk[i].handles && !h->blk[i].lease_count) return 1;
     return 0;
 }
 
@@ -126,15 +128,8 @@ static inline int rdna4hb_has_reclaimable(const rdna4hb_heap *h) {
 // whose handle owner can be destroyed to reclaim the block under space pressure.
 static inline int rdna4hb_block_evictable_retired(const rdna4hb_heap *h, const rdna4hb_block *b) {
     if (!h || !b || b->placement || b->nrng) return 0;
-    if (!b->handles) return !rdna4hb_block_has_lease(h, b->id);
-    uint64_t retired_owners = 0;
-    for (size_t i = 0; i < h->nlease; i++) {
-        const rdna4hb_lease *l = &h->lease[i];
-        if (l->block != b->id) continue;
-        if (!l->retired || !l->owner) return 0;
-        retired_owners++;
-    }
-    return retired_owners == b->handles;
+    if (!b->handles) return b->lease_count == 0;
+    return b->retired_owners == b->handles && b->lease_count == b->retired_owners;
 }
 
 static inline int rdna4hb_has_evictable_retired(const rdna4hb_heap *h) {
@@ -291,6 +286,7 @@ static inline int rdna4hb_lease_add(rdna4hb_heap *h, rdna4hb_block *b, uint64_t 
         .id = id, .block = b->id, .off = off, .size = size,
         .owner = owner, .dedicated = dedicated != 0,
     };
+    b->lease_count++;
     if (lease_id) *lease_id = id;
     return 1;
 }
@@ -378,25 +374,32 @@ static inline int rdna4hb_release(rdna4hb_heap *h, uint64_t lease_id, uint64_t s
 
 // Progresses retirement to `completed`. Dedicated leases remain until their owner has
 // destroyed the VkBuffer/VkImage that was dedicated to the block.
-static inline void rdna4hb_reap(rdna4hb_heap *h, uint64_t completed) {
-    if (!h) return;
+// Returns the number of leases transitioned to retired in this call.
+static inline size_t rdna4hb_reap(rdna4hb_heap *h, uint64_t completed) {
+    if (!h) return 0;
+    size_t newly_retired = 0;
     for (size_t i = 0; i < h->nlease;) {
         rdna4hb_lease *l = &h->lease[i];
         if (!l->pending || l->stamp > completed || l->retired) { i++; continue; }
         rdna4hb_block *b = rdna4hb_find_block(h, l->block);
         if (!b) {
             l->retired = 1;
+            newly_retired++;
             i++;
             continue;
         }
         rdna4hb_range_remove(b, l->id);
         l->retired = 1;
+        newly_retired++;
         if (!l->dedicated && !l->owner) {
+            if (b->lease_count) b->lease_count--;
             h->lease[i] = h->lease[--h->nlease];
             continue;
         }
+        if (l->owner) b->retired_owners++;
         i++;
     }
+    return newly_retired;
 }
 
 // Returns the oldest GPU serial among pending (unretired) leases, or 0 if none.
@@ -429,11 +432,12 @@ static inline uint64_t rdna4hb_recovery_soft_cap(uint64_t heap_size, uint64_t bu
 }
 
 // Finds one retired non-dedicated lease on an empty block whose handles can all be
-// finalized so the block can be reclaimed under space pressure.
-static inline int rdna4hb_evict_candidate(rdna4hb_heap *h, uint64_t *lease_id,
-                                          uint64_t *block_id, void **owner) {
+// finalized so the block can be reclaimed under space pressure, resuming from *cursor.
+static inline int rdna4hb_evict_candidate_from(rdna4hb_heap *h, size_t *cursor,
+                                               uint64_t *lease_id, uint64_t *block_id, void **owner) {
     if (!h) return 0;
-    for (size_t i = 0; i < h->nlease; i++) {
+    size_t i = cursor ? *cursor : 0;
+    for (; i < h->nlease; i++) {
         rdna4hb_lease *l = &h->lease[i];
         if (l->dedicated || !l->retired || l->finalizing || !l->owner) continue;
         const rdna4hb_block *b = rdna4hb_find_block_const(h, l->block);
@@ -442,15 +446,27 @@ static inline int rdna4hb_evict_candidate(rdna4hb_heap *h, uint64_t *lease_id,
         if (lease_id) *lease_id = l->id;
         if (block_id) *block_id = l->block;
         if (owner) *owner = l->owner;
+        if (cursor) *cursor = i + 1;
         return 1;
     }
+    if (cursor) *cursor = h->nlease;
     return 0;
+}
+
+static inline int rdna4hb_evict_candidate(rdna4hb_heap *h, uint64_t *lease_id,
+                                          uint64_t *block_id, void **owner) {
+    return rdna4hb_evict_candidate_from(h, NULL, lease_id, block_id, owner);
 }
 
 // Removes any retired lease (dedicated or non-dedicated) whose owner handle has been closed.
 static inline void rdna4hb_finalized_retired(rdna4hb_heap *h, uint64_t lease_id) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l || !l->retired) return;
+    rdna4hb_block *b = rdna4hb_find_block(h, l->block);
+    if (b) {
+        if (b->lease_count) b->lease_count--;
+        if (l->owner && b->retired_owners) b->retired_owners--;
+    }
     size_t i = (size_t)(l - h->lease);
     h->lease[i] = h->lease[--h->nlease];
 }
@@ -476,6 +492,13 @@ static inline int rdna4hb_finalize_candidate(rdna4hb_heap *h, uint64_t *lease_id
 static inline int rdna4hb_lease_owner(rdna4hb_heap *h, uint64_t lease_id, void *owner) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l) return 0;
+    if (l->retired) {
+        rdna4hb_block *b = rdna4hb_find_block(h, l->block);
+        if (b) {
+            if (!l->owner && owner) b->retired_owners++;
+            else if (l->owner && !owner && b->retired_owners) b->retired_owners--;
+        }
+    }
     l->owner = owner;
     return 1;
 }
@@ -487,6 +510,10 @@ static inline int rdna4hb_lease_owner(rdna4hb_heap *h, uint64_t lease_id, void *
 static inline int rdna4hb_lease_owner_clear(rdna4hb_heap *h, uint64_t lease_id, void *owner) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l || l->owner != owner) return 0;
+    if (l->retired) {
+        rdna4hb_block *b = rdna4hb_find_block(h, l->block);
+        if (b && b->retired_owners) b->retired_owners--;
+    }
     l->owner = NULL;
     return 1;
 }
@@ -497,21 +524,24 @@ static inline void rdna4hb_finalized(rdna4hb_heap *h, uint64_t lease_id) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l || !l->dedicated || !l->retired) return;
     rdna4hb_block *b = rdna4hb_find_block(h, l->block);
-    if (b && !b->handles && !b->nrng) {
-        // The caller may reclaim it in the same pass.
+    if (b) {
+        if (b->lease_count) b->lease_count--;
+        if (l->owner && b->retired_owners) b->retired_owners--;
     }
     size_t i = (size_t)(l - h->lease);
     h->lease[i] = h->lease[--h->nlease];
 }
 
 // Removes the first empty block whose resource handles and leases are all gone.
+// When keep_slabs is non-zero, warm non-dedicated reusable slabs are retained in the
+// heap for fast suballocation and only reclaimed under space pressure or teardown.
 // The caller must vkFreeMemory(out.mem) before unmapping an owned host range.
-static inline int rdna4hb_take_reclaimable(rdna4hb_heap *h, rdna4hb_reclaim *out) {
+static inline int rdna4hb_take_reclaimable_ex(rdna4hb_heap *h, int keep_slabs, rdna4hb_reclaim *out) {
     if (!h || !out) return 0;
     for (size_t i = 0; i < h->nblk; i++) {
         rdna4hb_block *b = &h->blk[i];
-        if (b->placement || b->nrng || b->handles) continue;
-        if (rdna4hb_block_has_lease(h, b->id)) continue;
+        if (b->placement || b->nrng || b->handles || b->lease_count) continue;
+        if (keep_slabs && !b->dedicated && !b->exclusive && !b->owned_host) continue;
         *out = (rdna4hb_reclaim){ b->id, b->size, b->mem, b->map, b->host_mapped, b->owned_host };
         free(b->rng);
         h->backing -= b->size;
@@ -519,6 +549,10 @@ static inline int rdna4hb_take_reclaimable(rdna4hb_heap *h, rdna4hb_reclaim *out
         return 1;
     }
     return 0;
+}
+
+static inline int rdna4hb_take_reclaimable(rdna4hb_heap *h, rdna4hb_reclaim *out) {
+    return rdna4hb_take_reclaimable_ex(h, 0, out);
 }
 
 // Heap destruction: no resources retain the heap at this point, so every block can go.
@@ -568,6 +602,7 @@ static inline int rdna4hb_lease_add_placement(rdna4hb_heap *h, rdna4hb_block *b,
     h->lease[h->nlease++] = (rdna4hb_lease){
         .id = id, .block = b->id, .off = off, .size = extent, .charge = charge, .placement = 1,
     };
+    b->lease_count++;
     if (lease_id) *lease_id = id;
     return 1;
 }

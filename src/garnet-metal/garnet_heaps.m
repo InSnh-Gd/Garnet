@@ -55,6 +55,7 @@ static uint64_t rdna4_heap_completed_serial(void) {
 @implementation RDNA4Heap {
     id _dev; NSString *_lbl; NSUInteger _size, _purge; MTLHeapType _type; unsigned _st, _cc, _hz; RDNA4HeapAlloc _ha; rdna4hb_heap _hb;
     NSHashTable *_members;
+    BOOL _hasDetachedRetired;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)d {
     self = [super init]; if (!self) return nil;
@@ -133,40 +134,60 @@ static uint64_t rdna4_heap_completed_serial(void) {
     }
 }
 - (void)rdna4CollectLocked {
-    rdna4hb_reap(&_hb, rdna4_heap_completed_serial());
-    for (;;) {
-        uint64_t lease = 0, block = 0; void *owner = NULL;
-        if (!rdna4hb_finalize_candidate(&_hb, &lease, &block, &owner)) break;
-        id backing = (__bridge_transfer id)owner;
-        if ([backing respondsToSelector:@selector(destroyHandles)]) [backing destroyHandles];
-        if (![backing isKindOfClass:[RDNA4HeapBacking class]] ||
-            [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
-            rdna4hb_handle_close(&_hb, block);
-        rdna4hb_finalized(&_hb, lease);
-    }
-    // A lease abandoned before bind has no owner, and an object that already destroyed
-    // its handle may have been collected before the central reaper ran.
-    for (size_t i = 0; i < _hb.nlease;) {
-        rdna4hb_lease *lease = &_hb.lease[i];
-        if (!lease->retired || lease->owner) { i++; continue; }
-        const rdna4hb_block *block = rdna4hb_find_block_const(&_hb, lease->block);
-        if (block && !block->handles) {
-            uint64_t lease_id = lease->id;
-            rdna4hb_finalized_retired(&_hb, lease_id);
-        } else i++;
+    if (_hb.nlease) {
+        if (rdna4hb_reap(&_hb, rdna4_heap_completed_serial()) > 0)
+            _hasDetachedRetired = YES;
+        for (;;) {
+            uint64_t lease = 0, block = 0; void *owner = NULL;
+            if (!rdna4hb_finalize_candidate(&_hb, &lease, &block, &owner)) break;
+            id backing = (__bridge_transfer id)owner;
+            if ([backing respondsToSelector:@selector(destroyHandles)]) [backing destroyHandles];
+            if (![backing isKindOfClass:[RDNA4HeapBacking class]] ||
+                [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
+                rdna4hb_handle_close(&_hb, block);
+            rdna4hb_finalized(&_hb, lease);
+        }
+        // A lease abandoned before bind has no owner, and an object that already destroyed
+        // its handle may have been collected before the central reaper ran.
+        for (size_t i = 0; i < _hb.nlease;) {
+            rdna4hb_lease *lease = &_hb.lease[i];
+            if (!lease->retired || lease->owner) { i++; continue; }
+            const rdna4hb_block *block = rdna4hb_find_block_const(&_hb, lease->block);
+            if (block && !block->handles) {
+                uint64_t lease_id = lease->id;
+                rdna4hb_finalized_retired(&_hb, lease_id);
+            } else i++;
+        }
     }
     rdna4hb_reclaim block;
-    while (rdna4hb_take_reclaimable(&_hb, &block)) [self rdna4FreeBlockLocked:block];
+    // Free empty dedicated/exclusive/imported blocks immediately; keep warm
+    // non-dedicated slabs cached inside the heap while backing <= _size so
+    // repeated temp-buffer suballocations avoid vkAllocateMemory/vkFreeMemory churn.
+    while (rdna4hb_take_reclaimable_ex(&_hb, 1, &block)) [self rdna4FreeBlockLocked:block];
+    while (_hb.backing > (uint64_t)_size && rdna4hb_take_reclaimable_ex(&_hb, 0, &block))
+        [self rdna4FreeBlockLocked:block];
     if (_hb.size > (uint64_t)_size)
         _hb.size = _hb.backing > (uint64_t)_size ? _hb.backing : (uint64_t)_size;
 }
 - (BOOL)rdna4EvictRetiredBlocksLocked {
     [self rdna4CollectLocked];
     BOOL evicted = NO;
+    rdna4hb_reclaim emptyBlock;
+    while (rdna4hb_take_reclaimable_ex(&_hb, 0, &emptyBlock)) {
+        [self rdna4FreeBlockLocked:emptyBlock];
+        evicted = YES;
+    }
+    if (evicted) {
+        if (_hb.size > (uint64_t)_size)
+            _hb.size = _hb.backing > (uint64_t)_size ? _hb.backing : (uint64_t)_size;
+        return YES;
+    }
+    if (!_hasDetachedRetired) return NO;
     BOOL hadSkipped = NO;
+    size_t cursor = 0;
     for (;;) {
         uint64_t lease = 0, block = 0; void *owner = NULL;
-        if (!rdna4hb_evict_candidate(&_hb, &lease, &block, &owner)) break;
+        if (!rdna4hb_evict_candidate_from(&_hb, &cursor, &lease, &block, &owner)) break;
         id peek = (__bridge id)owner;
         if ([peek isKindOfClass:[RDNA4HeapBacking class]] && ![(RDNA4HeapBacking *)peek rdna4Detached]) {
             hadSkipped = YES;
@@ -178,8 +199,10 @@ static uint64_t rdna4_heap_completed_serial(void) {
             [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
             rdna4hb_handle_close(&_hb, block);
         rdna4hb_finalized_retired(&_hb, lease);
+        if (cursor > 0) cursor--;
         evicted = YES;
     }
+    _hasDetachedRetired = NO;
     if (hadSkipped) {
         for (size_t i = 0; i < _hb.nlease; i++) {
             if (_hb.lease[i].retired && _hb.lease[i].finalizing)
@@ -187,6 +210,12 @@ static uint64_t rdna4_heap_completed_serial(void) {
         }
     }
     [self rdna4CollectLocked];
+    while (rdna4hb_take_reclaimable_ex(&_hb, 0, &emptyBlock)) {
+        [self rdna4FreeBlockLocked:emptyBlock];
+        evicted = YES;
+    }
+    if (_hb.size > (uint64_t)_size)
+        _hb.size = _hb.backing > (uint64_t)_size ? _hb.backing : (uint64_t)_size;
     return evicted;
 }
 - (BOOL)rdna4AcquireBackingForBuffer:(VkBuffer)buffer image:(VkImage)image requirements:(VkMemoryRequirements)mr
@@ -592,9 +621,13 @@ static uint64_t rdna4_heap_completed_serial(void) {
         [self rdna4CollectLocked];
     }
 }
+- (void)rdna4NoteBackingDetached {
+    @synchronized (self) { _hasDetachedRetired = YES; }
+}
 - (void)rdna4DetachBacking:(RDNA4HeapBacking *)backing block:(uint64_t)block lease:(uint64_t)lease {
     [backing rdna4MarkDetached];
     @synchronized (self) {
+        _hasDetachedRetired = YES;
         rdna4hb_lease *found = rdna4hb_find_lease(&_hb, lease);
         BOOL deferred = found && found->dedicated && found->owner == (__bridge void *)backing;
         if (deferred) {

@@ -130,7 +130,13 @@ static inline int rdna4x_mkdir_p(const char *path) {
     }
     return 0;
 }
-static inline int rdna4x_remove_old_keys(const char *parent, const char *keep) {
+#define RDNA4X_STALE_KEY_AGE_SEC (7LL * 24LL * 60LL * 60LL)
+
+// Prune sibling cache key directories only when older than maxAgeSec so concurrent
+// processes running with distinct profile keys (e.g. GARNET_METAL4=0 vs 1) never
+// delete each other's active cache directories.
+static inline int rdna4x_remove_old_keys_older_than(const char *parent, const char *keep,
+                                                    time_t now, int64_t maxAgeSec) {
     DIR *d = opendir(parent);
     if (!d) return 0;
     int removed = 0; struct dirent *e;
@@ -140,9 +146,23 @@ static inline int rdna4x_remove_old_keys(const char *parent, const char *keep) {
         char sub[RDNA4X_PATH_MAX]; struct stat st;
         if (snprintf(sub, sizeof sub, "%s/%s", parent, nm) >= (int)sizeof sub) continue;
         if (lstat(sub, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) || st.st_uid != geteuid()) continue;
+        time_t newest = st.st_mtime;
         DIR *sd = opendir(sub);
         if (!sd) continue;
+        int hasNonReg = 0;
         struct dirent *f;
+        while ((f = readdir(sd)) != NULL) {
+            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
+            char fp[RDNA4X_PATH_MAX + 300]; struct stat fs;
+            if (snprintf(fp, sizeof fp, "%s/%s", sub, f->d_name) >= (int)sizeof fp) { hasNonReg = 1; break; }
+            if (lstat(fp, &fs) != 0 || !S_ISREG(fs.st_mode)) { hasNonReg = 1; break; }
+            if (fs.st_mtime > newest) newest = fs.st_mtime;
+        }
+        closedir(sd);
+        if (hasNonReg) continue;
+        if (maxAgeSec > 0 && (now <= newest || (int64_t)(now - newest) < maxAgeSec)) continue;
+        sd = opendir(sub);
+        if (!sd) continue;
         while ((f = readdir(sd)) != NULL) {
             if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
             char fp[RDNA4X_PATH_MAX + 300]; struct stat fs;
@@ -154,6 +174,9 @@ static inline int rdna4x_remove_old_keys(const char *parent, const char *keep) {
     }
     closedir(d);
     return removed;
+}
+static inline int rdna4x_remove_old_keys(const char *parent, const char *keep) {
+    return rdna4x_remove_old_keys_older_than(parent, keep, time(NULL), RDNA4X_STALE_KEY_AGE_SEC);
 }
 // Probe full atomic install (open + write + rename + unlink) inside dir so Seatbelt sandboxes
 // that allow stat/EEXIST or create but deny write/rename fall through cleanly to Tier-1 or Tier-2 memory.

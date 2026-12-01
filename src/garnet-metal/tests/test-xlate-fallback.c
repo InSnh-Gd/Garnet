@@ -274,6 +274,24 @@ int main(int argc, char **argv) {
     int tier = rdna4x_select_disk_cache(cdir, tdir, key, outDir, sizeof outDir);
     CHECK("D1: primary cache dir returns tier 1", tier == 1 && strstr(outDir, "/cache/org.garnet.xlate/0123456789abcdef") != NULL);
 
+    // Concurrent sibling key preservation + age-gated stale key pruning
+    {
+        char sibFile[768], out2[RDNA4X_PATH_MAX], parentDir[640];
+        snprintf(parentDir, sizeof parentDir, "%s/%s", cdir, RDNA4X_CACHE_SUB);
+        snprintf(sibFile, sizeof sibFile, "%s/live.spv", outDir);
+        FILE *sf = fopen(sibFile, "wb");
+        if (sf) { fwrite("SPV1", 1, 4, sf); fclose(sf); }
+        const char *key2 = "fedcba9876543210";
+        int tier2 = rdna4x_select_disk_cache(cdir, tdir, key2, out2, sizeof out2);
+        struct stat sibSt;
+        CHECK("D1b: selecting a second active key preserves recent sibling key dir",
+              tier2 == 1 && lstat(sibFile, &sibSt) == 0 && sibSt.st_size == 4);
+        // Simulate time advancing past RDNA4X_STALE_KEY_AGE_SEC -> stale sibling pruned.
+        int pruned = rdna4x_remove_old_keys_older_than(parentDir, key2, time(NULL) + RDNA4X_STALE_KEY_AGE_SEC + 60, RDNA4X_STALE_KEY_AGE_SEC);
+        CHECK("D1c: age-gated pruning removes sibling key older than retention window",
+              pruned == 1 && lstat(sibFile, &sibSt) != 0 && lstat(out2, &sibSt) == 0);
+    }
+
     // Tier-1 fallback when primary is unwritable (skip chmod-ro check if running as root, use non-dir file blocker instead)
     char blocker[640];
     snprintf(blocker, sizeof blocker, "%s/blocker", base);

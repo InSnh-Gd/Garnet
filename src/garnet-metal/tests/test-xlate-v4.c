@@ -371,12 +371,68 @@ static void test_matmul2d_prepass_cache(void) {
     rm_tree(dir);
 }
 
+static void test_v4_store_self_heal_and_memcache_fallback(void) {
+    char rootTmpl[] = "/tmp/garnet-v4-heal-XXXXXX";
+    char *root = mkdtemp(rootTmpl);
+    assert(root != NULL);
+
+    const char *sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    static const uint32_t spvWords[5] = { 0x07230203u, 0x00010500u, 0u, 1u, 0u };
+    const char *meta = "{\"entry\":\"heal\"}";
+    char err[256] = "";
+
+    /* 1. Missing cache directory (e.g. externally pruned mid-run) is recreated on demand. */
+    char vanishedDir[RDNA4X_PATH_MAX];
+    assert(snprintf(vanishedDir, sizeof vanishedDir, "%s/sub/497cd9b139076db1", root) < (int)sizeof vanishedDir);
+    rdna4x_memcache_t mc;
+    rdna4x_memcache_init(&mc, RDNA4X_MEMCACHE_CAP);
+    assert(rdna4x_v4_store_cache_entry(vanishedDir, &mc, sha,
+                                       (const uint8_t *)spvWords, sizeof spvWords,
+                                       (const uint8_t *)meta, strlen(meta),
+                                       "ABI v4", err, sizeof err) == 0);
+    char spvPath[RDNA4X_PATH_MAX], metaPath[RDNA4X_PATH_MAX];
+    assert(snprintf(spvPath, sizeof spvPath, "%s/%s.spv", vanishedDir, sha) < (int)sizeof spvPath);
+    assert(snprintf(metaPath, sizeof metaPath, "%s/%s.meta.json", vanishedDir, sha) < (int)sizeof metaPath);
+    struct stat st;
+    assert(lstat(spvPath, &st) == 0 && st.st_size == (off_t)sizeof spvWords);
+    assert(lstat(metaPath, &st) == 0 && st.st_size == (off_t)strlen(meta));
+
+    /* 2. Uncreatable disk path (regular file blocking dir) falls back to memcache instead of failing. */
+    char blocker[RDNA4X_PATH_MAX], blockedDir[RDNA4X_PATH_MAX];
+    assert(snprintf(blocker, sizeof blocker, "%s/blocker", root) < (int)sizeof blocker);
+    assert(snprintf(blockedDir, sizeof blockedDir, "%s/leaf", blocker) < (int)sizeof blockedDir);
+    FILE *bf = fopen(blocker, "wb");
+    assert(bf != NULL);
+    fclose(bf);
+    assert(rdna4x_v4_store_cache_entry(blockedDir, &mc, sha,
+                                       (const uint8_t *)spvWords, sizeof spvWords,
+                                       (const uint8_t *)meta, strlen(meta),
+                                       "ABI v4", err, sizeof err) == 0);
+    uint8_t *gotSpv = NULL, *gotMeta = NULL;
+    size_t gotSpvLen = 0, gotMetaLen = 0;
+    assert(rdna4x_memcache_get(&mc, sha, &gotSpv, &gotSpvLen, &gotMeta, &gotMetaLen, NULL, 0u) > 0);
+    assert(gotSpvLen == sizeof spvWords && memcmp(gotSpv, spvWords, sizeof spvWords) == 0);
+    assert(gotMetaLen == strlen(meta) && memcmp(gotMeta, meta, strlen(meta)) == 0);
+    free(gotSpv);
+    free(gotMeta);
+
+    /* Without memcache fallback, uncreatable disk path still fails cleanly. */
+    assert(rdna4x_v4_store_cache_entry(blockedDir, NULL, sha,
+                                       (const uint8_t *)spvWords, sizeof spvWords,
+                                       (const uint8_t *)meta, strlen(meta),
+                                       "ABI v4", err, sizeof err) == -1);
+
+    rdna4x_memcache_destroy(&mc);
+    rm_tree(root);
+}
+
 int main(void) {
     test_unconditional_v4_and_meta_compat();
     test_cache_key_and_isolation();
     test_resource_and_arena_math();
     test_dynamic_spec_mapping();
     test_matmul2d_prepass_cache();
+    test_v4_store_self_heal_and_memcache_fallback();
     test_optional_live_cdylib_roundtrip();
     printf("test-xlate-v4: all checks passed\n");
     return 0;
