@@ -35,6 +35,14 @@ __attribute__((visibility("hidden"))) int32_t garnet_vt_register_encoders_v1(voi
 
 extern int NSExtensionMain(int argc, const char * _Nullable argv[]);
 
+/* Keep pure Vulkan status table locked to Vulkan headers at compile time. */
+_Static_assert(GARNET_ME_VK_ERR_LAYOUT_KHR == (int32_t)VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
+               "GARNET_ME_VK_ERR_LAYOUT_KHR must match Vulkan");
+_Static_assert(GARNET_ME_VK_ERR_PROFILE_FMT_KHR == (int32_t)VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR,
+               "GARNET_ME_VK_ERR_PROFILE_FMT_KHR must match Vulkan");
+_Static_assert(GARNET_ME_VK_ERR_INVALID_STD_KHR == (int32_t)VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR,
+               "GARNET_ME_VK_ERR_INVALID_STD_KHR must match Vulkan");
+
 struct garnet_me_state {
     void *radvLib;
     struct garnet_vt_device owner;
@@ -49,6 +57,7 @@ struct garnet_me_state {
     struct garnet_vt_optimal_image av1Mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES];
     struct garnet_vt_import_device imports;
     struct garnet_vt_surface_image picture;
+    struct garnet_vt_surface_image pendingStep;
     struct garnet_vt_bitstream bitstream;
     struct garnet_vt_commands commands;
     uint8_t *vp9Sample;
@@ -57,7 +66,9 @@ struct garnet_me_state {
     CVPixelBufferRef quarantinedPixel;
     struct garnet_me_format_key formatKey;
     VkExtent2D coded;
+    VkExtent2D pixelBufferExtent;
     VkFormat pixelFormat;
+    OSType cvPixelFormat;
     pthread_mutex_t frameLock;
     bool initializedFrameLock;
     bool importLock;
@@ -129,14 +140,13 @@ static PFN_vkGetInstanceProcAddr open_extension_radv(void **libOut) {
         !garnet_me_radv_path(own.dli_fname, path, sizeof(path))) {
         return NULL;
     }
-    void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST);
+    /* Keep RADV mapped for process lifetime so Mesa's atexit handlers never jump into unmapped text. */
+    void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!lib) return NULL;
     PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
     int (*setService)(const char *) = (int (*)(const char *))dlsym(lib, RDNA4G_MESA_SETTER);
-    if (!proc || !setService || setService(RDNA4G_SVC_ACCEL) != 0) {
-        dlclose(lib);
+    if (!proc || !setService || setService(RDNA4G_SVC_ACCEL) != 0)
         return NULL;
-    }
     *libOut = lib;
     return proc;
 }
@@ -145,8 +155,10 @@ static void destroy_me_state(struct garnet_me_state *state) {
     if (!state) return;
     const struct garnet_video_device *device = &state->owner.handles;
     /* Keep in-flight Vulkan memory and quarantined IOSurface alive if GPU retire timed out. */
-    if (state->picture.frame.timeline &&
-        garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS) {
+    if ((state->pendingStep.frame.timeline &&
+         garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 0) != VK_SUCCESS) ||
+        (state->picture.frame.timeline &&
+         garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS)) {
         return;
     }
     if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
@@ -165,7 +177,6 @@ static void destroy_me_state(struct garnet_me_state *state) {
         pthread_mutex_destroy(&state->imports.lock);
     }
     garnet_vt_close_device(&state->owner);
-    if (state->radvLib) dlclose(state->radvLib);
     if (state->format) CFRelease(state->format);
     if (state->initializedFrameLock) pthread_mutex_destroy(&state->frameLock);
     free(state);
@@ -196,20 +207,22 @@ static VkResult flush_video_step(void *context) {
     const struct garnet_video_device *device = &state->owner.handles;
     VkResult result = garnet_vt_end_selected_commands(device, &state->commands, true, false);
     if (result != VK_SUCCESS) return result;
-    struct garnet_vt_surface_image step = {0};
-    result = garnet_vt_submit_frame(device, &step.frame, state->commands.video, state->commands.timeline,
+    state->pendingStep = (struct garnet_vt_surface_image){0};
+    result = garnet_vt_submit_frame(device, &state->pendingStep.frame, state->commands.video, state->commands.timeline,
                                     state->commands.nextSignal);
     state->commands.nextSignal += 1u;
     if (result != VK_SUCCESS) {
         state->poisoned = true;
         return result;
     }
-    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &step, 2000000000ull);
+    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 2000000000ull);
     if (retired != VK_SUCCESS) {
         state->poisoned = true;
         return retired;
     }
-    return garnet_vt_begin_selected_commands(device, &state->commands, true, false);
+    result = garnet_vt_begin_selected_commands(device, &state->commands, true, false);
+    if (result != VK_SUCCESS) state->poisoned = true;
+    return result;
 }
 
 static void apply_color_attachments(const struct garnet_me_state *state, CMFormatDescriptionRef format,
@@ -314,6 +327,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
 
     const struct garnet_video_device *device = &state->owner.handles;
     VkExtent2D extent = {0};
+    VkExtent2D initialVisible = {0};
     VkFormat pixel = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
     uint32_t layers = STD_VIDEO_AV1_NUM_REF_FRAMES + 1;
     bool fullRange = false;
@@ -324,8 +338,10 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
             const StdVideoAV1SequenceHeader *seq = &state->av1Parameters.sequence;
             extent = (VkExtent2D){ seq->max_frame_width_minus_1 + 1u, seq->max_frame_height_minus_1 + 1u };
             if (!garnet_me_dimensions_valid((int32_t)extent.width, (int32_t)extent.height) ||
-                dims.width != (int32_t)extent.width || dims.height != (int32_t)extent.height) {
+                dims.width > (int32_t)extent.width || dims.height > (int32_t)extent.height) {
                 result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            } else {
+                initialVisible = (VkExtent2D){ (uint32_t)dims.width, (uint32_t)dims.height };
             }
         }
         if (result == VK_SUCCESS) {
@@ -343,6 +359,7 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         if (result == VK_SUCCESS && !garnet_me_dimensions_valid((int32_t)extent.width, (int32_t)extent.height))
             result = VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (result == VK_SUCCESS) {
+            initialVisible = extent;
             if (state->profile.info.lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR)
                 pixel = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
             const VkVideoSessionCreateInfoKHR sessionInfo = {
@@ -421,20 +438,22 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     }
 
     state->coded = extent;
+    state->pixelBufferExtent = initialVisible;
     state->pixelFormat = pixel;
+    state->cvPixelFormat = cvPixelFormat;
     state->format = (CMVideoFormatDescriptionRef)CFRetain(formatDescription);
     state->formatKey = (struct garnet_me_format_key){
         .codec = codecType,
-        .width = extent.width,
-        .height = extent.height,
+        .width = (uint32_t)dims.width,
+        .height = (uint32_t)dims.height,
         .bitDepth = state->video.bitDepth,
         .fullRange = fullRange,
     };
 
     pixelBufferManager.pixelBufferAttributes = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(cvPixelFormat),
-        (__bridge NSString *)kCVPixelBufferWidthKey: @(extent.width),
-        (__bridge NSString *)kCVPixelBufferHeightKey: @(extent.height),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(initialVisible.width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(initialVisible.height),
         (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @(GARNET_ME_ROW_ALIGNMENT),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
@@ -442,6 +461,23 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     _pixelBufferManager = pixelBufferManager;
     _state = state;
     return self;
+}
+
+- (BOOL)ensurePixelBufferExtent:(VkExtent2D)extent {
+    if (!garnet_me_dimensions_valid((int32_t)extent.width, (int32_t)extent.height))
+        return NO;
+    if (_state->pixelBufferExtent.width == extent.width &&
+        _state->pixelBufferExtent.height == extent.height)
+        return YES;
+    self.pixelBufferManager.pixelBufferAttributes = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(_state->cvPixelFormat),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(extent.width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(extent.height),
+        (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @(GARNET_ME_ROW_ALIGNMENT),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    _state->pixelBufferExtent = extent;
+    return YES;
 }
 
 - (void)dealloc {
@@ -493,7 +529,18 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->bitstream.mapping, sampleBytes,
                                           state->coded, &state->av1, &summary);
     }
-    if (result == VK_SUCCESS && summary.sequenceBytes) {
+    if (result == VK_SUCCESS && summary.requiresSessionResize) {
+        if (!garnet_me_dimensions_valid((int32_t)summary.sequenceExtent.width,
+                                        (int32_t)summary.sequenceExtent.height)) {
+            result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else {
+            result = garnet_vt_av1_resize_session(device, &state->profile, summary.sequencePayload,
+                                                  summary.sequenceBytes, state->pixelFormat,
+                                                  &state->av1Parameters, &state->video, state->slotImages,
+                                                  state->av1Mirrors, &state->outputPool, &state->av1,
+                                                  &state->coded, &state->initializedDpb);
+        }
+    } else if (result == VK_SUCCESS && summary.sequenceBytes) {
         result = garnet_vt_av1_replace_parameters(device, &state->video, &state->av1Parameters,
                                                   summary.sequencePayload, summary.sequenceBytes);
     }
@@ -513,16 +560,25 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     CVPixelBufferRef buffer = NULL;
     struct garnet_vt_surface surface = {0};
     if (result == VK_SUCCESS && needOutputBuffer) {
-        NSError *allocErr = nil;
-        buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
-        if (!buffer) {
-            pthread_mutex_unlock(&state->frameLock);
-            completionHandler(NULL, MEDecodeFrameNoStatus,
-                              allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
-            return;
+        VkExtent2D outExtent = {0};
+        if (!garnet_me_resolve_output_extent(summary.outputExtent.width, summary.outputExtent.height,
+                                             state->coded.width, state->coded.height,
+                                             &outExtent.width, &outExtent.height) ||
+            ![self ensurePixelBufferExtent:outExtent]) {
+            result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else {
+            NSError *allocErr = nil;
+            buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
+            if (!buffer) {
+                pthread_mutex_unlock(&state->frameLock);
+                completionHandler(NULL, MEDecodeFrameNoStatus,
+                                  allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
+                return;
+            }
+            if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface) ||
+                surface.layout.width != outExtent.width || surface.layout.height != outExtent.height)
+                result = VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface))
-            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
     struct garnet_vt_av1_dpb pendingAv1 = {0};
@@ -540,11 +596,19 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
                                              &pendingAv1, flush_video_step, state, &tuResult);
         }
         if (result == VK_SUCCESS && needOutputBuffer && tuResult.hasOutput) {
-            downloadImg = tuResult.outputIsMirror ? &state->av1Mirrors[tuResult.outputMirrorIndex]
-                        : tuResult.outputDpbSlot >= 0 ? &state->slotImages[tuResult.outputDpbSlot]
-                        : scratchOutput;
-            result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
-                                                        state->commands.transfer, downloadImg->layout, &state->picture);
+            VkExtent2D recordedExtent = {0};
+            if (!garnet_me_resolve_output_extent(tuResult.outputExtent.width, tuResult.outputExtent.height,
+                                                 state->coded.width, state->coded.height,
+                                                 &recordedExtent.width, &recordedExtent.height) ||
+                surface.layout.width != recordedExtent.width || surface.layout.height != recordedExtent.height) {
+                result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            } else {
+                downloadImg = tuResult.outputIsMirror ? &state->av1Mirrors[tuResult.outputMirrorIndex]
+                            : tuResult.outputDpbSlot >= 0 ? &state->slotImages[tuResult.outputDpbSlot]
+                            : scratchOutput;
+                result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
+                                                            state->commands.transfer, downloadImg->layout, &state->picture);
+            }
         }
         if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
         if (result == VK_SUCCESS && (tuResult.decodeCount || state->picture.frame.transfers.count)) {
@@ -604,6 +668,17 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
         result = garnet_vt_inspect_vp9_tu(state->vp9Sample, sampleBytes, state->coded, state->video.bitDepth,
                                           state->video.fullRange, &state->vp9, &summary);
     }
+    if (result == VK_SUCCESS && summary.requiresSessionResize) {
+        if (!garnet_me_dimensions_valid((int32_t)summary.maxFrameExtent.width,
+                                        (int32_t)summary.maxFrameExtent.height)) {
+            result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else {
+            result = garnet_vt_vp9_resize_session(device, &state->profile, summary.maxFrameExtent,
+                                                  state->pixelFormat, &state->video, &state->dpb,
+                                                  state->slotImages, &state->outputPool, &state->vp9,
+                                                  &state->coded, &state->initializedDpb);
+        }
+    }
     if (result == VK_SUCCESS && summary.decodeCount)
         result = ensure_bitstream(state, sampleBytes + state->video.bitstreamSizeAlignment);
     for (unsigned s = 0; result == VK_SUCCESS && s < STD_VIDEO_VP9_NUM_REF_FRAMES + 1; ++s) {
@@ -622,16 +697,25 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
     CVPixelBufferRef buffer = NULL;
     struct garnet_vt_surface surface = {0};
     if (result == VK_SUCCESS && needOutputBuffer) {
-        NSError *allocErr = nil;
-        buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
-        if (!buffer) {
-            pthread_mutex_unlock(&state->frameLock);
-            completionHandler(NULL, MEDecodeFrameNoStatus,
-                              allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
-            return;
+        VkExtent2D outExtent = {0};
+        if (!garnet_me_resolve_output_extent(summary.outputExtent.width, summary.outputExtent.height,
+                                             state->coded.width, state->coded.height,
+                                             &outExtent.width, &outExtent.height) ||
+            ![self ensurePixelBufferExtent:outExtent]) {
+            result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else {
+            NSError *allocErr = nil;
+            buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
+            if (!buffer) {
+                pthread_mutex_unlock(&state->frameLock);
+                completionHandler(NULL, MEDecodeFrameNoStatus,
+                                  allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
+                return;
+            }
+            if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface) ||
+                surface.layout.width != outExtent.width || surface.layout.height != outExtent.height)
+                result = VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (!garnet_vt_describe_iosurface(CVPixelBufferGetIOSurface(buffer), &surface))
-            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
     struct garnet_vt_vp9_dpb pendingVp9 = {0};
@@ -651,9 +735,17 @@ static void apply_color_attachments(const struct garnet_me_state *state, CMForma
                                              &tuResult);
         }
         if (result == VK_SUCCESS && needOutputBuffer && tuResult.hasOutput) {
-            downloadImg = tuResult.outputSlot >= 0 ? &state->slotImages[tuResult.outputSlot] : scratchOutput;
-            result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
-                                                        state->commands.transfer, downloadImg->layout, &state->picture);
+            VkExtent2D recordedExtent = {0};
+            if (!garnet_me_resolve_output_extent(tuResult.outputExtent.width, tuResult.outputExtent.height,
+                                                 state->coded.width, state->coded.height,
+                                                 &recordedExtent.width, &recordedExtent.height) ||
+                surface.layout.width != recordedExtent.width || surface.layout.height != recordedExtent.height) {
+                result = VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            } else {
+                downloadImg = tuResult.outputSlot >= 0 ? &state->slotImages[tuResult.outputSlot] : scratchOutput;
+                result = garnet_vt_prepare_optimal_download(device, &state->imports, downloadImg, &surface,
+                                                            state->commands.transfer, downloadImg->layout, &state->picture);
+            }
         }
         if (result == VK_SUCCESS) result = garnet_vt_end_commands(device, &state->commands);
         if (result == VK_SUCCESS && (tuResult.decodeCount || state->picture.frame.transfers.count)) {

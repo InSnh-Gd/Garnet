@@ -115,6 +115,7 @@ static void test_me_frame_outcomes(void) {
     assert(!o.emitBuffer && o.dropped && o.meError == GARNET_ME_OK);
 
     /* Malformed bitstream -> MEErrorParsingFailure (session remains healthy). */
+    assert(GARNET_ME_VK_ERR_INVALID_STD_KHR == -1000299000);
     o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_INVALID_STD_KHR, 0, true, false, false);
     assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_PARSING);
 
@@ -125,9 +126,33 @@ static void test_me_frame_outcomes(void) {
     o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_DEVICE_OOM, 0, true, false, false);
     assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_ALLOCATION);
 
-    /* Unsupported format -> MEErrorUnsupportedFeature. */
+    /* Unsupported format/layout/profile -> MEErrorUnsupportedFeature. */
     o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_FORMAT, 0, true, false, false);
     assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_UNSUPPORTED);
+    assert(GARNET_ME_VK_ERR_LAYOUT_KHR == -1000023001);
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_LAYOUT_KHR, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_UNSUPPORTED);
+    assert(GARNET_ME_VK_ERR_PROFILE_FMT_KHR == -1000023003);
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_PROFILE_FMT_KHR, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_UNSUPPORTED);
+
+    /* Dynamic resolution output extent resolution & bounds */
+    uint32_t outW = 0, outH = 0;
+    assert(garnet_me_resolve_output_extent(1920u, 1080u, 1920u, 1080u, &outW, &outH) &&
+           outW == 1920u && outH == 1080u);
+    assert(garnet_me_resolve_output_extent(640u, 360u, 1280u, 720u, &outW, &outH) &&
+           outW == 640u && outH == 360u);
+    assert(garnet_me_resolve_output_extent(0u, 0u, 1280u, 720u, &outW, &outH) &&
+           outW == 1280u && outH == 720u);
+    assert(garnet_me_resolve_output_extent(8192u, 4352u, 8192u, 4352u, &outW, &outH) &&
+           outW == 8192u && outH == 4352u);
+    /* Oversized or > coded extent fails closed */
+    assert(!garnet_me_resolve_output_extent(1920u, 1080u, 1280u, 720u, &outW, &outH));
+    assert(!garnet_me_resolve_output_extent(8193u, 4352u, 8193u, 4352u, &outW, &outH));
+    assert(!garnet_me_resolve_output_extent(8192u, 4353u, 8192u, 4353u, &outW, &outH));
+    assert(!garnet_me_resolve_output_extent(0u, 0u, 0u, 720u, &outW, &outH));
+    assert(!garnet_me_resolve_output_extent(640u, 360u, 1280u, 720u, NULL, &outH));
+    assert(!garnet_me_resolve_output_extent(640u, 360u, 1280u, 720u, &outW, NULL));
 
     /* GPU retire timeout / poisoned session -> MEErrorInternalFailure and never emit buffer. */
     o = garnet_me_decide_frame_outcome(0, -4 /* VK_ERROR_DEVICE_LOST */, true, false, true);

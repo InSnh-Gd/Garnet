@@ -4,7 +4,8 @@
 
 VkResult garnet_vt_h264_encode_parameters_ex(struct garnet_vt_h264_encoder *encoder, VkExtent2D extent,
                                              StdVideoH264ProfileIdc profile, StdVideoH264LevelIdc level,
-                                             bool cabac, const struct garnet_vt_encode_color *color) {
+                                             bool cabac, bool constrained,
+                                             const struct garnet_vt_encode_color *color) {
     *encoder = (struct garnet_vt_h264_encoder){0};
     if (!extent.width || !extent.height || extent.width > 4096 || extent.height > 4096 || ((extent.width | extent.height) & 1u))
         return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
@@ -18,7 +19,11 @@ VkResult garnet_vt_h264_encode_parameters_ex(struct garnet_vt_h264_encoder *enco
     const uint32_t widthMbs = (extent.width + 15) / 16, heightMbs = (extent.height + 15) / 16;
     encoder->sps = (StdVideoH264SequenceParameterSet){ .profile_idc = profile, .level_idc = level,
         .chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
-        .flags = { .frame_mbs_only_flag = 1, .direct_8x8_inference_flag = 1, .constraint_set0_flag = profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+        .flags = { .frame_mbs_only_flag = 1, .direct_8x8_inference_flag = 1,
+                   .constraint_set0_flag = profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+                   .constraint_set1_flag = profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+                   .constraint_set4_flag = profile == STD_VIDEO_H264_PROFILE_IDC_HIGH && constrained,
+                   .constraint_set5_flag = profile == STD_VIDEO_H264_PROFILE_IDC_HIGH && constrained,
                    .frame_cropping_flag = ((extent.width | extent.height) & 15u) != 0 },
         .pic_order_cnt_type = STD_VIDEO_H264_POC_TYPE_0, .log2_max_frame_num_minus4 = 4, .log2_max_pic_order_cnt_lsb_minus4 = 5,
         .max_num_ref_frames = 1, .pic_width_in_mbs_minus1 = widthMbs - 1, .pic_height_in_map_units_minus1 = heightMbs - 1,
@@ -52,7 +57,7 @@ VkResult garnet_vt_h264_encode_parameters_ex(struct garnet_vt_h264_encoder *enco
 VkResult garnet_vt_h264_encode_parameters(struct garnet_vt_h264_encoder *encoder, VkExtent2D extent,
                                           StdVideoH264ProfileIdc profile, StdVideoH264LevelIdc level) {
     return garnet_vt_h264_encode_parameters_ex(encoder, extent, profile, level,
-                                               profile != STD_VIDEO_H264_PROFILE_IDC_BASELINE, NULL);
+                                               profile != STD_VIDEO_H264_PROFILE_IDC_BASELINE, false, NULL);
 }
 
 VkResult garnet_vt_record_h264_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
@@ -64,7 +69,17 @@ VkResult garnet_vt_record_h264_encode(const struct garnet_video_device *device, 
     if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (!source->imageViewBinding || !slots[0].imageViewBinding || !slots[1].imageViewBinding ||
         state->slot > 1 || qp < 0 || qp > 51 || state == pending) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const bool idr = keyframe || !state->valid || state->reference.FrameNum >= 255;
+    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
+    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
+    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
+    const bool modeChanged = rateUpdate &&
+        (!rate->previousInfo || rate->previousInfo->rateControlMode != configuration->rateControlMode);
+    /* Mode transitions and DISABLED rate control require RESET so RADV rebuilds VCN5 RC state cleanly. */
+    const bool resetControl = !state->valid ||
+        (rateUpdate && (modeChanged ||
+                        configuration->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR));
+    const bool idr = keyframe || resetControl || state->reference.FrameNum >= 255;
     const uint8_t slot = state->valid ? state->slot ^ 1u : 0;
     const uint32_t frameNum = idr ? 0 : state->reference.FrameNum + 1u;
     const uint16_t idrId = idr && state->valid ? (uint16_t)(state->idrId + 1) : state->idrId;
@@ -96,10 +111,6 @@ VkResult garnet_vt_record_h264_encode(const struct garnet_video_device *device, 
           .pPictureResource = &slots[state->slot] },
         { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .slotIndex = -1, .pPictureResource = &slots[slot] },
     };
-    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
-        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
-    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
-    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
     const VkVideoEncodeRateControlInfoKHR *beginRate =
         !state->valid ? NULL : (rateUpdate && rate->previousInfo ? rate->previousInfo : configuration);
     const VkVideoBeginCodingInfoKHR begin = { .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
@@ -107,7 +118,7 @@ VkResult garnet_vt_record_h264_encode(const struct garnet_video_device *device, 
         .pReferenceSlots = &references[idr] };
     const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
         .pNext = configuration,
-        .flags = (!state->valid ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
+        .flags = (resetControl ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
                  VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR };
     const VkVideoEncodeInfoKHR picture = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, .pNext = &codec,
         .dstBuffer = output->buffer, .dstBufferRange = output->bytes, .srcPictureResource = *source,

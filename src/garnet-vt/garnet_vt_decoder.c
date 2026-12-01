@@ -33,6 +33,7 @@ struct decoder {
     struct garnet_vt_optimal_image av1Mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES];
     struct garnet_vt_import_device imports;
     struct garnet_vt_surface_image picture;
+    struct garnet_vt_surface_image pendingStep;
     struct garnet_vt_bitstream bitstream;
     struct garnet_vt_commands commands;
     uint8_t *vp9Sample;
@@ -59,7 +60,10 @@ static struct decoder **decoder_storage(VTVideoDecoderRef object) {
 static void close_decoder(struct decoder *state) {
     if (!state) return;
     const struct garnet_video_device *device = &state->owner.handles;
-    if (state->picture.frame.timeline && garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS)
+    if ((state->pendingStep.frame.timeline &&
+         garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 0) != VK_SUCCESS) ||
+        (state->picture.frame.timeline &&
+         garnet_vt_retire_surface_image(&state->imports, &state->picture, 0) != VK_SUCCESS))
         return;
     if (state->quarantinedPixel) CVPixelBufferRelease(state->quarantinedPixel);
     garnet_vt_destroy_commands(device, &state->commands);
@@ -389,20 +393,22 @@ static VkResult flush_video_step(void *context) {
     const struct garnet_video_device *device = &state->owner.handles;
     VkResult result = garnet_vt_end_selected_commands(device, &state->commands, true, false);
     if (result != VK_SUCCESS) return result;
-    struct garnet_vt_surface_image step = {0};
-    result = garnet_vt_submit_frame(device, &step.frame, state->commands.video, state->commands.timeline,
+    state->pendingStep = (struct garnet_vt_surface_image){0};
+    result = garnet_vt_submit_frame(device, &state->pendingStep.frame, state->commands.video, state->commands.timeline,
                                     state->commands.nextSignal);
     state->commands.nextSignal += 1u;
     if (result != VK_SUCCESS) {
         state->poisoned = true;
         return result;
     }
-    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &step, 2000000000ull);
+    const VkResult retired = garnet_vt_retire_surface_image(&state->imports, &state->pendingStep, 2000000000ull);
     if (retired != VK_SUCCESS) {
         state->poisoned = true;
         return retired;
     }
-    return garnet_vt_begin_selected_commands(device, &state->commands, true, false);
+    result = garnet_vt_begin_selected_commands(device, &state->commands, true, false);
+    if (result != VK_SUCCESS) state->poisoned = true;
+    return result;
 }
 
 static VkResult ensure_vp9_sample_buffer(struct decoder *state, size_t bytes) {
@@ -734,16 +740,18 @@ static void finalize_decoder(CMBaseObjectRef object) {
 
 static OSStatus copy_decoder_property(CMBaseObjectRef object, CFStringRef key, CFAllocatorRef allocator, void *value) {
     (void)allocator;
+    if (!key) return kVTParameterErr;
     if (!CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder))
         return kVTPropertyNotSupportedErr;
     struct decoder *state = *decoder_storage((VTVideoDecoderRef)object);
     if (!state) return kVTPropertyNotSupportedErr;
-    *(CFTypeRef *)value = CFRetain(kCFBooleanTrue);
+    if (value) *(CFTypeRef *)value = CFRetain(kCFBooleanTrue);
     return noErr;
 }
 
 static OSStatus decoder_properties(VTVideoDecoderRef object, CFDictionaryRef *properties) {
     (void)object;
+    if (!properties) return kVTParameterErr;
     const void *entryKeys[] = { kVTPropertyTypeKey, kVTPropertyReadWriteStatusKey };
     const void *entryValues[] = { kVTPropertyType_Boolean, kVTPropertyReadWriteStatus_ReadOnly };
     CFDictionaryRef entry = CFDictionaryCreate(NULL, entryKeys, entryValues, 2, &kCFTypeDictionaryKeyCallBacks,

@@ -9,7 +9,8 @@ bool garnet_vt_describe_iosurface(IOSurfaceRef surface, struct garnet_vt_surface
                         format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
     const size_t planeCount = IOSurfaceGetPlaneCount(surface);
     const size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
-    if (planeCount != (planar ? 2u : 0u) || width > INT32_MAX || height > INT32_MAX) return false;
+    const bool usePlaneApi = planar || planeCount == 1u;
+    if ((planar ? planeCount != 2u : planeCount > 1u) || width > INT32_MAX || height > INT32_MAX) return false;
     struct garnet_vt_surface info = { .id = IOSurfaceGetID(surface), .owner = surface,
         .layout = { .format = format, .width = (uint32_t)width, .height = (uint32_t)height,
                     .bytes = IOSurfaceGetAllocSize(surface) } };
@@ -18,8 +19,8 @@ bool garnet_vt_describe_iosurface(IOSurfaceRef surface, struct garnet_vt_surface
     info.base = (uintptr_t)IOSurfaceGetBaseAddress(surface);
     bool valid = info.id && info.base;
     for (size_t index = 0; valid && index < (planar ? 2u : 1u); ++index) {
-        const uintptr_t plane = planar ? (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface, index) : info.base;
-        const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, index) : IOSurfaceGetBytesPerRow(surface);
+        const uintptr_t plane = usePlaneApi ? (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface, index) : info.base;
+        const size_t pitch = usePlaneApi ? IOSurfaceGetBytesPerRowOfPlane(surface, index) : IOSurfaceGetBytesPerRow(surface);
         valid = plane >= info.base && pitch <= UINT32_MAX;
         if (valid) {
             info.layout.offset[index] = plane - info.base;
@@ -32,10 +33,10 @@ bool garnet_vt_describe_iosurface(IOSurfaceRef surface, struct garnet_vt_surface
     const uint32_t expected = garnet_vt_planes(&info.layout, planes);
     if (!expected) return false;
     for (uint32_t index = 0; index < expected; ++index) {
-        const size_t element = planar ? IOSurfaceGetBytesPerElementOfPlane(surface, index) : IOSurfaceGetBytesPerElement(surface);
+        const size_t element = usePlaneApi ? IOSurfaceGetBytesPerElementOfPlane(surface, index) : IOSurfaceGetBytesPerElement(surface);
         if (element != planes[index].element) return false;
-        if (planar && (IOSurfaceGetWidthOfPlane(surface, index) != planes[index].width ||
-                       IOSurfaceGetHeightOfPlane(surface, index) != planes[index].height)) return false;
+        if (usePlaneApi && (IOSurfaceGetWidthOfPlane(surface, index) != planes[index].width ||
+                            IOSurfaceGetHeightOfPlane(surface, index) != planes[index].height)) return false;
     }
     *out = info;
     return true;
@@ -101,8 +102,8 @@ bool garnet_vt_stage_pixel_buffer(CVPixelBufferRef source, CVPixelBufferRef *sta
         const size_t rowBytes[2] = { (size_t)expW[0] * sampleBytes, (size_t)expW[1] * sampleBytes * 2u };
         copied = true;
         for (size_t p = 0; copied && p < 2u; ++p) {
-            if (CVPixelBufferGetWidthOfPlane(source, p) != expW[p] ||
-                CVPixelBufferGetHeightOfPlane(source, p) != expH[p] ||
+            if (CVPixelBufferGetWidthOfPlane(source, p) < expW[p] ||
+                CVPixelBufferGetHeightOfPlane(source, p) < expH[p] ||
                 CVPixelBufferGetWidthOfPlane(staging, p) != expW[p] ||
                 CVPixelBufferGetHeightOfPlane(staging, p) != expH[p]) {
                 copied = false;

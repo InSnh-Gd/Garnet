@@ -40,13 +40,15 @@ enum garnet_me_error {
 
 /* Numeric subset of Vulkan VkResult values mapped at the MediaExtension boundary. */
 enum garnet_me_vk_status {
-    GARNET_ME_VK_SUCCESS             = 0,
-    GARNET_ME_VK_INCOMPLETE          = 5,
-    GARNET_ME_VK_ERR_HOST_OOM        = -1,
-    GARNET_ME_VK_ERR_DEVICE_OOM      = -2,
-    GARNET_ME_VK_ERR_FEATURE         = -8,
-    GARNET_ME_VK_ERR_FORMAT          = -11,
-    GARNET_ME_VK_ERR_INVALID_STD_KHR = -1000299001,
+    GARNET_ME_VK_SUCCESS              = 0,
+    GARNET_ME_VK_INCOMPLETE           = 5,
+    GARNET_ME_VK_ERR_HOST_OOM         = -1,
+    GARNET_ME_VK_ERR_DEVICE_OOM       = -2,
+    GARNET_ME_VK_ERR_FEATURE          = -8,
+    GARNET_ME_VK_ERR_FORMAT           = -11,
+    GARNET_ME_VK_ERR_LAYOUT_KHR       = -1000023001,
+    GARNET_ME_VK_ERR_PROFILE_FMT_KHR  = -1000023003,
+    GARNET_ME_VK_ERR_INVALID_STD_KHR  = -1000299000,
 };
 
 struct garnet_me_format_key {
@@ -73,6 +75,20 @@ static inline bool garnet_me_dimensions_valid(int32_t width, int32_t height) {
     return width > 0 && height > 0 &&
            (uint32_t)width <= GARNET_ME_MAX_WIDTH &&
            (uint32_t)height <= GARNET_ME_MAX_HEIGHT;
+}
+
+static inline bool garnet_me_resolve_output_extent(uint32_t frameWidth, uint32_t frameHeight,
+                                                   uint32_t codedWidth, uint32_t codedHeight,
+                                                   uint32_t *outWidth, uint32_t *outHeight) {
+    if (!outWidth || !outHeight) return false;
+    const uint32_t w = (frameWidth && frameHeight) ? frameWidth : codedWidth;
+    const uint32_t h = (frameWidth && frameHeight) ? frameHeight : codedHeight;
+    if (!w || !h || w > GARNET_ME_MAX_WIDTH || h > GARNET_ME_MAX_HEIGHT ||
+        w > codedWidth || h > codedHeight)
+        return false;
+    *outWidth = w;
+    *outHeight = h;
+    return true;
 }
 
 static inline uint32_t garnet_me_pixel_format(uint8_t bitDepth, bool fullRange) {
@@ -147,6 +163,8 @@ static inline int32_t garnet_me_map_vk_error(int32_t vkResult, bool poisoned) {
         return GARNET_ME_ERR_ALLOCATION;
     case GARNET_ME_VK_ERR_FEATURE:
     case GARNET_ME_VK_ERR_FORMAT:
+    case GARNET_ME_VK_ERR_LAYOUT_KHR:
+    case GARNET_ME_VK_ERR_PROFILE_FMT_KHR:
         return GARNET_ME_ERR_UNSUPPORTED;
     case GARNET_ME_VK_ERR_INVALID_STD_KHR:
     case GARNET_ME_VK_INCOMPLETE:

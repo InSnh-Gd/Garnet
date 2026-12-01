@@ -55,6 +55,7 @@ struct garnet_vt_profile_level {
     StdVideoAV1Profile av1Profile;
     StdVideoAV1Level av1Level;
     bool autoLevel;
+    bool h264Constrained;
 };
 
 bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const char *value,
@@ -62,6 +63,14 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
 int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp);
 bool garnet_vt_encode_should_keyframe(bool forceKey, bool hasPriorKey, uint32_t framesSinceKey,
                                       double elapsedSec, uint32_t maxKeyInterval, double maxKeyDurationSec);
+bool garnet_vt_double_to_exact_int64(double value, int64_t *out);
+bool garnet_vt_fps_to_duration(double fps, int64_t *valueOut, int32_t *timescaleOut);
+bool garnet_vt_frame_rate_from_duration(int64_t value, int32_t timescale, uint32_t *numOut, uint32_t *denOut);
+bool garnet_vt_select_rgb_model(VkVideoEncodeRgbModelConversionFlagsVALVE supportedModels,
+                                uint8_t *matrixCoefficients,
+                                VkVideoEncodeRgbModelConversionFlagBitsVALVE *modelOut);
+bool garnet_vt_encode_extent_supported(uint32_t fourcc, VkExtent2D extent,
+                                       VkExtent2D minCoded, VkExtent2D maxCoded);
 
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities);

@@ -65,7 +65,16 @@ VkResult garnet_vt_record_h265_encode(const struct garnet_video_device *device, 
     if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (!source->imageViewBinding || !slots[0].imageViewBinding || !slots[1].imageViewBinding || state->slot > 1 ||
         qp < 0 || qp > 51 || state == pending) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const bool idr = keyframe || !state->valid || state->reference.PicOrderCntVal >= 255;
+    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
+    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
+    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
+    const bool modeChanged = rateUpdate &&
+        (!rate->previousInfo || rate->previousInfo->rateControlMode != configuration->rateControlMode);
+    const bool resetControl = !state->valid ||
+        (rateUpdate && (modeChanged ||
+                        configuration->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR));
+    const bool idr = keyframe || resetControl || state->reference.PicOrderCntVal >= 255;
     const uint8_t slot = state->valid ? state->slot ^ 1u : 0;
     const int32_t order = idr ? 0 : state->reference.PicOrderCntVal + 1;
     const StdVideoH265PictureType type = idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P;
@@ -94,17 +103,13 @@ VkResult garnet_vt_record_h265_encode(const struct garnet_video_device *device, 
         { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .pNext = &prior, .slotIndex = state->slot,
           .pPictureResource = &slots[state->slot] },
         { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .slotIndex = -1, .pPictureResource = &slots[slot] } };
-    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
-        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
-    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
-    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
     const VkVideoEncodeRateControlInfoKHR *beginRate =
         !state->valid ? NULL : (rateUpdate && rate->previousInfo ? rate->previousInfo : configuration);
     const VkVideoBeginCodingInfoKHR begin = { .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
         .pNext = beginRate, .referenceSlotCount = idr ? 1 : 2, .pReferenceSlots = &references[idr] };
     const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
         .pNext = configuration,
-        .flags = (!state->valid ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
+        .flags = (resetControl ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
                  VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR };
     const VkVideoEncodeInfoKHR picture = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, .pNext = &codec,
         .dstBuffer = output->buffer, .dstBufferRange = output->bytes, .srcPictureResource = *source,

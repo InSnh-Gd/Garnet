@@ -33,7 +33,7 @@ void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share) {
 void garnet_vt_close_device(struct garnet_vt_device *device) {
     if (device->destroyDevice && device->handles.device) device->destroyDevice(device->handles.device, NULL);
     if (device->destroyInstance && device->handles.instance) device->destroyInstance(device->handles.instance, NULL);
-    if (device->library) dlclose(device->library);
+    /* Keep RADV mapped for process lifetime so Mesa's atexit handlers never jump into unmapped text. */
     *device = (struct garnet_vt_device){0};
 }
 
@@ -253,7 +253,7 @@ static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *devi
     char path[PATH_MAX];
     if (!dladdr((const void *)&garnet_vt_attach_metal_v2, &ownImage) ||
         !garnet_vt_radv_path(ownImage.dli_fname, path, sizeof(path))) return NULL;
-    device->library = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST);
+    device->library = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
     if (!device->library) return NULL;
     PFN_vkGetInstanceProcAddr proc = (PFN_vkGetInstanceProcAddr)dlsym(device->library, "vk_icdGetInstanceProcAddr");
     int (*setService)(const char *) = (int (*)(const char *))dlsym(device->library, RDNA4G_MESA_SETTER);

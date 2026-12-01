@@ -1,5 +1,6 @@
 #include "garnet_vt_session.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -167,14 +168,18 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
     const char *levelStr = NULL;
     if (fourcc == 'avc1') {
         if (bitDepth != 8) return false;
-        if (match_prefix(value, "H264_Baseline_", &levelStr) ||
-            match_prefix(value, "H264_ConstrainedBaseline_", &levelStr)) {
+        if (match_prefix(value, "H264_Baseline_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_BASELINE;
+        } else if (match_prefix(value, "H264_ConstrainedBaseline_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_BASELINE;
+            out->h264Constrained = true;
         } else if (match_prefix(value, "H264_Main_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_MAIN;
-        } else if (match_prefix(value, "H264_High_", &levelStr) ||
-                   match_prefix(value, "H264_ConstrainedHigh_", &levelStr)) {
+        } else if (match_prefix(value, "H264_High_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
+        } else if (match_prefix(value, "H264_ConstrainedHigh_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
+            out->h264Constrained = true;
         } else {
             return false;
         }
@@ -294,6 +299,90 @@ bool garnet_vt_encode_should_keyframe(bool forceKey, bool hasPriorKey, uint32_t 
     return false;
 }
 
+bool garnet_vt_double_to_exact_int64(double value, int64_t *out) {
+    if (!out || !isfinite(value) || value < -0x1p63 || value >= 0x1p63 || trunc(value) != value)
+        return false;
+    *out = (int64_t)value;
+    return true;
+}
+
+bool garnet_vt_fps_to_duration(double fps, int64_t *valueOut, int32_t *timescaleOut) {
+    if (!valueOut || !timescaleOut || !isfinite(fps) || fps < 0.001 || fps > 1000.0)
+        return false;
+    const int32_t rounded = (int32_t)(fps + 0.5);
+    if (fabs(fps - (double)rounded) < 1e-6 && rounded > 0) {
+        *valueOut = 1;
+        *timescaleOut = rounded;
+    } else {
+        *valueOut = 1000;
+        *timescaleOut = (int32_t)(fps * 1000.0 + 0.5);
+    }
+    return *timescaleOut > 0;
+}
+
+static uint64_t gcd_u64(uint64_t a, uint64_t b) {
+    while (b) {
+        const uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+bool garnet_vt_frame_rate_from_duration(int64_t value, int32_t timescale, uint32_t *numOut, uint32_t *denOut) {
+    if (!numOut || !denOut || value <= 0 || timescale <= 0) return false;
+    uint64_t num = (uint64_t)timescale;
+    uint64_t den = (uint64_t)value;
+    const uint64_t g = gcd_u64(num, den);
+    num /= g;
+    den /= g;
+    if (den > UINT32_MAX) {
+        const uint64_t scale = (den - 1u) / UINT32_MAX + 1u;
+        num /= scale;
+        den /= scale;
+        if (!num || !den) return false;
+    }
+    if (num > UINT32_MAX || den > UINT32_MAX) return false;
+    *numOut = (uint32_t)num;
+    *denOut = (uint32_t)den;
+    return true;
+}
+
+bool garnet_vt_select_rgb_model(VkVideoEncodeRgbModelConversionFlagsVALVE supportedModels,
+                                uint8_t *matrixCoefficients,
+                                VkVideoEncodeRgbModelConversionFlagBitsVALVE *modelOut) {
+    if (!modelOut) return false;
+    const uint8_t matrix = matrixCoefficients ? *matrixCoefficients : 2u;
+    VkVideoEncodeRgbModelConversionFlagBitsVALVE desired = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE;
+    if (matrix == 5u || matrix == 6u)
+        desired = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_601_BIT_VALVE;
+    else if (matrix == 9u || matrix == 10u)
+        desired = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_2020_BIT_VALVE;
+    if (supportedModels & desired) {
+        *modelOut = desired;
+        return true;
+    }
+    if (supportedModels & VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE) {
+        *modelOut = VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE;
+        if (matrixCoefficients && *matrixCoefficients != 2u) *matrixCoefficients = 1u;
+        return true;
+    }
+    return false;
+}
+
+bool garnet_vt_encode_extent_supported(uint32_t fourcc, VkExtent2D extent,
+                                       VkExtent2D minCoded, VkExtent2D maxCoded) {
+    if (!extent.width || !extent.height || ((extent.width | extent.height) & 1u)) return false;
+    if (extent.width < minCoded.width || extent.height < minCoded.height ||
+        extent.width > maxCoded.width || extent.height > maxCoded.height)
+        return false;
+    if (fourcc == 'avc1') return extent.width <= 4096u && extent.height <= 4096u;
+    if (fourcc == 'hvc1' || fourcc == 'av01')
+        return extent.width >= 64u && extent.height >= 64u &&
+               extent.width <= 8192u && extent.height <= 4352u;
+    return false;
+}
+
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities) {
     *control = (struct garnet_vt_rate_control){0};
@@ -317,7 +406,13 @@ VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, con
             const uint64_t frameMs = (1000ull * fpsDenominator + fpsNumerator - 1) / fpsNumerator;
             if (!request->peakWindowMs || frameMs < bufferMs) bufferMs = frameMs;
         }
-        if (bufferMs > UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+        /* Keep VBV buffer bit budget within VCN 5.0's 32-bit firmware field. */
+        const uint64_t maxBufferMs = ((uint64_t)UINT32_MAX * 1000ull) / average;
+        if (!maxBufferMs) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (bufferMs > maxBufferMs) bufferMs = maxBufferMs;
+        if (bufferMs > UINT32_MAX) bufferMs = UINT32_MAX;
+        if (bufferMs > 1 && ((double)bufferMs / 1000.0) * (double)average > (double)UINT32_MAX)
+            --bufferMs;
         control->layer = (VkVideoEncodeRateControlLayerInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
             .averageBitrate = average, .maxBitrate = peak, .frameRateNumerator = fpsNumerator,
             .frameRateDenominator = fpsDenominator };

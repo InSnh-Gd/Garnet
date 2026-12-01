@@ -72,8 +72,10 @@ static inline VkFormat garnet_vt_encode_surface_format_range(uint32_t pixelForma
 static inline bool garnet_vt_copy_plane_rows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                                              size_t rowBytes, uint32_t height) {
     if (!dst || !src || !rowBytes || !height || dstPitch < rowBytes || srcPitch < rowBytes) return false;
+    if ((size_t)(height - 1u) > (SIZE_MAX - rowBytes) / dstPitch ||
+        (size_t)(height - 1u) > (SIZE_MAX - rowBytes) / srcPitch)
+        return false;
     if (dstPitch == rowBytes && srcPitch == rowBytes) {
-        if (height > SIZE_MAX / rowBytes) return false;
         memcpy(dst, src, rowBytes * height);
         return true;
     }

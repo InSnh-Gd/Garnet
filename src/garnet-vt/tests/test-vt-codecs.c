@@ -94,6 +94,10 @@ static struct {
     StdVideoDecodeH265PictureInfo lastH265Pic;
     StdVideoDecodeH265ReferenceInfo lastH265RefInfos[16];
     bool hasLastH264Pic, hasLastH265Pic;
+    VkResult submitResult;
+    VkResult waitResult;
+    uint64_t lastWaitTimeout;
+    unsigned waitCalls;
 } mock;
 
 static void mock_reset(void) {
@@ -359,6 +363,24 @@ static VKAPI_ATTR void VKAPI_CALL mock_end_query(VkCommandBuffer cmd, VkQueryPoo
     (void)cmd; (void)qp; (void)q;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL mock_wait_semaphores(VkDevice dev, const VkSemaphoreWaitInfo *info,
+                                                            uint64_t timeout) {
+    (void)dev;
+    (void)info;
+    ++mock.waitCalls;
+    mock.lastWaitTimeout = timeout;
+    return mock.waitResult;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
+                                                        VkFence fence) {
+    (void)queue;
+    (void)count;
+    (void)submits;
+    (void)fence;
+    return mock.submitResult;
+}
+
 static VKAPI_ATTR void VKAPI_CALL mock_end_coding(VkCommandBuffer cmd, const VkVideoEndCodingInfoKHR *info) {
     (void)cmd;
     (void)info;
@@ -397,6 +419,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_dev_proc(VkDevice dev, cons
     if (!strcmp(name, "vkCmdBeginQuery")) return (PFN_vkVoidFunction)mock_begin_query;
     if (!strcmp(name, "vkCmdEndQuery")) return (PFN_vkVoidFunction)mock_end_query;
     if (!strcmp(name, "vkCmdEndVideoCodingKHR")) return (PFN_vkVoidFunction)mock_end_coding;
+    if (!strcmp(name, "vkWaitSemaphores")) return (PFN_vkVoidFunction)mock_wait_semaphores;
     return NULL;
 }
 
@@ -405,8 +428,11 @@ static struct garnet_video_device make_mock_device(void) {
         .instance = (VkInstance)(uintptr_t)1,
         .physicalDevice = (VkPhysicalDevice)(uintptr_t)2,
         .device = (VkDevice)(uintptr_t)3,
+        .videoQueue = (VkQueue)(uintptr_t)4,
+        .graphicsQueue = (VkQueue)(uintptr_t)5,
         .videoFamily = 1,
         .graphicsFamily = 0,
+        .submit = mock_queue_submit,
         .getInstanceProcAddr = mock_inst_proc,
         .getDeviceProcAddr = mock_dev_proc,
     };
@@ -1473,18 +1499,18 @@ static void test_encoder_profile_level_and_helpers(void) {
 
     /* H.264 explicit & AutoLevel */
     assert(garnet_vt_parse_profile_level('avc1', 8, "H264_Baseline_3_1", &pl) &&
-           !pl.autoLevel && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
+           !pl.autoLevel && !pl.h264Constrained && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
            pl.h264Level == STD_VIDEO_H264_LEVEL_IDC_3_1);
     assert(garnet_vt_parse_profile_level('avc1', 8, "H264_ConstrainedBaseline_AutoLevel", &pl) &&
-           pl.autoLevel && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE);
+           pl.autoLevel && pl.h264Constrained && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_BASELINE);
     assert(garnet_vt_parse_profile_level('avc1', 8, "H264_Main_4_1", &pl) &&
-           !pl.autoLevel && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_MAIN &&
+           !pl.autoLevel && !pl.h264Constrained && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_MAIN &&
            pl.h264Level == STD_VIDEO_H264_LEVEL_IDC_4_1);
     assert(garnet_vt_parse_profile_level('avc1', 8, "H264_High_5_2", &pl) &&
-           !pl.autoLevel && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH &&
+           !pl.autoLevel && !pl.h264Constrained && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH &&
            pl.h264Level == STD_VIDEO_H264_LEVEL_IDC_5_2);
     assert(garnet_vt_parse_profile_level('avc1', 8, "H264_ConstrainedHigh_5_1", &pl) &&
-           !pl.autoLevel && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH &&
+           !pl.autoLevel && pl.h264Constrained && pl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH &&
            pl.h264Level == STD_VIDEO_H264_LEVEL_IDC_5_1);
     assert(!garnet_vt_parse_profile_level('avc1', 10, "H264_High_4_0", &pl));
     assert(!garnet_vt_parse_profile_level('avc1', 8, "H264_Extended_5_0", &pl));
@@ -1561,6 +1587,80 @@ static void test_encoder_profile_level_and_helpers(void) {
     assert(!garnet_vt_copy_plane_rows(dst, 6, src, 10, 8, 4));
     assert(!garnet_vt_copy_plane_rows(dst, 16, src, 6, 8, 4));
     assert(!garnet_vt_copy_plane_rows(NULL, 16, src, 10, 8, 4));
+    /* Strided offset overflow guard */
+    assert(!garnet_vt_copy_plane_rows(dst, (SIZE_MAX / 2u) + 16u, src, 16, 8, 3));
+    assert(!garnet_vt_copy_plane_rows(dst, 16, src, (SIZE_MAX / 2u) + 16u, 8, 3));
+
+    /* Exact-integer float conversion */
+    int64_t exactInt = 0;
+    assert(garnet_vt_double_to_exact_int64(4000000.0, &exactInt) && exactInt == 4000000);
+    assert(garnet_vt_double_to_exact_int64(0.0, &exactInt) && exactInt == 0);
+    assert(garnet_vt_double_to_exact_int64((double)UINT32_MAX, &exactInt) && exactInt == (int64_t)UINT32_MAX);
+    assert(!garnet_vt_double_to_exact_int64(4000000.5, &exactInt));
+    assert(!garnet_vt_double_to_exact_int64(NAN, &exactInt));
+    assert(!garnet_vt_double_to_exact_int64(INFINITY, &exactInt));
+    assert(!garnet_vt_double_to_exact_int64(-INFINITY, &exactInt));
+    assert(!garnet_vt_double_to_exact_int64(0x1p63, &exactInt));
+
+    /* ExpectedFrameRate bounds (fps >= 0.001) */
+    int64_t durVal = 0;
+    int32_t durScale = 0;
+    assert(!garnet_vt_fps_to_duration(0.0, &durVal, &durScale));
+    assert(!garnet_vt_fps_to_duration(-1.0, &durVal, &durScale));
+    assert(!garnet_vt_fps_to_duration(0.0001, &durVal, &durScale));
+    assert(!garnet_vt_fps_to_duration(0.0009, &durVal, &durScale));
+    assert(!garnet_vt_fps_to_duration(1000.1, &durVal, &durScale));
+    assert(!garnet_vt_fps_to_duration(NAN, &durVal, &durScale));
+    assert(garnet_vt_fps_to_duration(0.001, &durVal, &durScale) && durVal == 1000 && durScale == 1);
+    assert(garnet_vt_fps_to_duration(29.97, &durVal, &durScale) && durVal == 1000 && durScale == 29970);
+    assert(garnet_vt_fps_to_duration(60.0, &durVal, &durScale) && durVal == 1 && durScale == 60);
+    assert(garnet_vt_fps_to_duration(1000.0, &durVal, &durScale) && durVal == 1 && durScale == 1000);
+
+    /* >4.29s NSEC_PER_SEC duration rescaling */
+    uint32_t fpsNum = 0, fpsDen = 0;
+    assert(garnet_vt_frame_rate_from_duration(1001, 60000, &fpsNum, &fpsDen) && fpsNum == 60000 && fpsDen == 1001);
+    assert(garnet_vt_frame_rate_from_duration(5000000000LL, 1000000000, &fpsNum, &fpsDen) &&
+           fpsNum == 1 && fpsDen == 5);
+    assert(garnet_vt_frame_rate_from_duration(5000000001LL, 1000000000, &fpsNum, &fpsDen) &&
+           fpsNum > 0 && fpsDen > 0 && fabs((double)fpsNum / (double)fpsDen - 0.2) < 1e-6);
+    assert(!garnet_vt_frame_rate_from_duration(INT64_MAX, 1, &fpsNum, &fpsDen));
+    assert(!garnet_vt_frame_rate_from_duration(0, 1000, &fpsNum, &fpsDen));
+
+    /* RGB encode YCbCrMatrix capability gate */
+    const VkVideoEncodeRgbModelConversionFlagsVALVE allModels =
+        VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE |
+        VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_601_BIT_VALVE |
+        VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_2020_BIT_VALVE;
+    const VkVideoEncodeRgbModelConversionFlagsVALVE only709 =
+        VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE;
+    VkVideoEncodeRgbModelConversionFlagBitsVALVE chosenModel = 0;
+    uint8_t matrix = 6; /* BT.601 */
+    assert(garnet_vt_select_rgb_model(allModels, &matrix, &chosenModel) &&
+           chosenModel == VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_601_BIT_VALVE && matrix == 6);
+    matrix = 9; /* BT.2020 */
+    assert(garnet_vt_select_rgb_model(allModels, &matrix, &chosenModel) &&
+           chosenModel == VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_2020_BIT_VALVE && matrix == 9);
+    matrix = 6;
+    assert(garnet_vt_select_rgb_model(only709, &matrix, &chosenModel) &&
+           chosenModel == VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE && matrix == 1);
+    matrix = 9;
+    assert(garnet_vt_select_rgb_model(only709, &matrix, &chosenModel) &&
+           chosenModel == VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE && matrix == 1);
+    matrix = 2; /* Unspecified */
+    assert(garnet_vt_select_rgb_model(only709, &matrix, &chosenModel) &&
+           chosenModel == VK_VIDEO_ENCODE_RGB_MODEL_CONVERSION_YCBCR_709_BIT_VALVE && matrix == 2);
+    matrix = 6;
+    assert(!garnet_vt_select_rgb_model(0, &matrix, &chosenModel));
+
+    /* Encoder min/max coded extent capability gate */
+    assert(!garnet_vt_encode_extent_supported('hvc1', (VkExtent2D){320, 180}, (VkExtent2D){384, 128}, (VkExtent2D){8192, 4352}));
+    assert(garnet_vt_encode_extent_supported('hvc1', (VkExtent2D){384, 128}, (VkExtent2D){384, 128}, (VkExtent2D){8192, 4352}));
+    assert(garnet_vt_encode_extent_supported('hvc1', (VkExtent2D){8192, 4352}, (VkExtent2D){384, 128}, (VkExtent2D){8192, 4352}));
+    assert(garnet_vt_encode_extent_supported('av01', (VkExtent2D){8192, 4352}, (VkExtent2D){64, 64}, (VkExtent2D){8192, 4352}));
+    assert(!garnet_vt_encode_extent_supported('avc1', (VkExtent2D){8192, 4352}, (VkExtent2D){16, 16}, (VkExtent2D){8192, 4352}));
+    assert(garnet_vt_encode_extent_supported('avc1', (VkExtent2D){4096, 2160}, (VkExtent2D){16, 16}, (VkExtent2D){4096, 4096}));
+    assert(!garnet_vt_encode_extent_supported('av01', (VkExtent2D){1921, 1080}, (VkExtent2D){64, 64}, (VkExtent2D){8192, 4352}));
+    assert(!garnet_vt_encode_extent_supported('hvc1', (VkExtent2D){1920, 1080}, (VkExtent2D){64, 64}, (VkExtent2D){0, 0}));
 }
 
 static void test_encoder_vui_entropy_and_dynamic_rate(void) {
@@ -1576,10 +1676,24 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
     struct garnet_vt_h264_encoder h264Enc;
     assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
                                                STD_VIDEO_H264_PROFILE_IDC_BASELINE, STD_VIDEO_H264_LEVEL_IDC_4_0,
-                                               true, &full709) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+                                               true, false, &full709) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+    assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
+                                               STD_VIDEO_H264_PROFILE_IDC_BASELINE, STD_VIDEO_H264_LEVEL_IDC_4_0,
+                                               false, false, NULL) == VK_SUCCESS);
+    assert(h264Enc.sps.flags.constraint_set0_flag == 1 && h264Enc.sps.flags.constraint_set1_flag == 1 &&
+           h264Enc.sps.flags.constraint_set4_flag == 0 && h264Enc.sps.flags.constraint_set5_flag == 0);
+    assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
+                                               STD_VIDEO_H264_PROFILE_IDC_HIGH, STD_VIDEO_H264_LEVEL_IDC_5_1,
+                                               true, true, NULL) == VK_SUCCESS);
+    assert(h264Enc.sps.flags.constraint_set0_flag == 0 && h264Enc.sps.flags.constraint_set1_flag == 0 &&
+           h264Enc.sps.flags.constraint_set4_flag == 1 && h264Enc.sps.flags.constraint_set5_flag == 1);
+    assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
+                                               STD_VIDEO_H264_PROFILE_IDC_HIGH, STD_VIDEO_H264_LEVEL_IDC_5_1,
+                                               true, false, NULL) == VK_SUCCESS);
+    assert(h264Enc.sps.flags.constraint_set4_flag == 0 && h264Enc.sps.flags.constraint_set5_flag == 0);
     assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
                                                STD_VIDEO_H264_PROFILE_IDC_MAIN, STD_VIDEO_H264_LEVEL_IDC_4_1,
-                                               false, &full709) == VK_SUCCESS);
+                                               false, false, &full709) == VK_SUCCESS);
     assert(h264Enc.pps.flags.entropy_coding_mode_flag == 0 &&
            h264Enc.sps.flags.vui_parameters_present_flag == 1 &&
            h264Enc.sps.pSequenceParameterSetVui == &h264Enc.vui &&
@@ -1588,7 +1702,7 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
            h264Enc.vui.colour_primaries == 1 && h264Enc.vui.matrix_coefficients == 1);
     assert(garnet_vt_h264_encode_parameters_ex(&h264Enc, (VkExtent2D){1920, 1080},
                                                STD_VIDEO_H264_PROFILE_IDC_HIGH, STD_VIDEO_H264_LEVEL_IDC_4_1,
-                                               true, &badIdentity) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+                                               true, false, &badIdentity) == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
 
     const struct garnet_vt_encode_color hdr2020 = {
         .fullRange = true, .hasColorDescription = true,
@@ -1613,42 +1727,72 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
            av1Enc.color.color_primaries == STD_VIDEO_AV1_COLOR_PRIMARIES_BT_2020 &&
            av1Enc.color.transfer_characteristics == STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SMPTE_2084 &&
            av1Enc.color.matrix_coefficients == STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_2020_NCL);
+    assert(garnet_vt_av1_encode_parameters_ex(&av1Enc, (VkExtent2D){8192, 4352}, 10,
+                                              STD_VIDEO_AV1_LEVEL_6_1, NULL) == VK_SUCCESS);
+    assert(av1Enc.sequence.frame_width_bits_minus_1 == 12 && av1Enc.sequence.max_frame_width_minus_1 == 8191 &&
+           av1Enc.sequence.max_frame_height_minus_1 == 4351);
+    assert(garnet_vt_av1_encode_parameters_ex(&av1Enc, (VkExtent2D){8194, 4352}, 8,
+                                              STD_VIDEO_AV1_LEVEL_6_1, NULL) ==
+           VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
     assert(garnet_vt_av1_encode_parameters_ex(&av1Enc, (VkExtent2D){1920, 1080}, 10,
                                               STD_VIDEO_AV1_LEVEL_5_1, &badIdentity) ==
            VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
 
-    /* ConstantBitRate mode in garnet_vt_init_rate_control */
+    /* ConstantBitRate mode & VBV bufferMs clamp in garnet_vt_init_rate_control */
     const VkVideoEncodeCapabilitiesKHR caps = {
         .rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR |
                             VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
                             VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR,
-        .maxRateControlLayers = 1, .maxBitrate = 50000000,
+        .maxRateControlLayers = 1, .maxBitrate = 100000000,
     };
     struct garnet_vt_rate_request req1 = {
         .averageBitrate = 4000000, .maximumBitrate = 8000000, .frameRate = {30, 1}, .constantBitrate = true,
     };
-    struct garnet_vt_rate_control rate1, rate2;
+    struct garnet_vt_rate_control rate1, rateCbr2, rateVbr, rateDisabled;
     assert(garnet_vt_init_rate_control(&rate1, &req1, &caps) == VK_SUCCESS);
     assert(rate1.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR &&
            rate1.layer.averageBitrate == 4000000 && rate1.layer.maxBitrate == 4000000);
+    struct garnet_vt_rate_request reqClamp = {
+        .averageBitrate = 50000000, .maximumBitrate = 50000000, .peakWindowMs = 600000,
+        .frameRate = {30, 1}, .constantBitrate = true,
+    };
+    assert(garnet_vt_init_rate_control(&rateCbr2, &reqClamp, &caps) == VK_SUCCESS);
+    assert(rateCbr2.info.virtualBufferSizeInMs == 85899u &&
+           ((double)rateCbr2.info.virtualBufferSizeInMs / 1000.0) * (double)reqClamp.averageBitrate <= (double)UINT32_MAX);
     req1.averageBitrate = 0;
     assert(garnet_vt_init_rate_control(&rate1, &req1, &caps) == VK_ERROR_FEATURE_NOT_PRESENT);
 
-    /* Dynamic rate-control update (ENCODE_RATE_CONTROL_BIT without RESET_BIT) across H.264, H.265, AV1 */
+    /* Dynamic rate-control updates across H.264, H.265, AV1:
+     * - Same-mode CBR->CBR emits ENCODE_RATE_CONTROL_BIT without RESET_BIT and preserves P-frame.
+     * - Mode transition CBR->VBR and DISABLED mode OR RESET_BIT_KHR and force IDR/keyframe. */
     req1.averageBitrate = 4000000;
     req1.maximumBitrate = 4000000;
     req1.constantBitrate = true;
     assert(garnet_vt_init_rate_control(&rate1, &req1, &caps) == VK_SUCCESS);
-    struct garnet_vt_rate_request req2 = {
+    struct garnet_vt_rate_request reqCbr2 = {
+        .averageBitrate = 6000000, .maximumBitrate = 6000000, .frameRate = {60, 1}, .constantBitrate = true,
+    };
+    assert(garnet_vt_init_rate_control(&rateCbr2, &reqCbr2, &caps) == VK_SUCCESS);
+    rateCbr2.pendingUpdate = true;
+    rateCbr2.previousInfo = &rate1.info;
+
+    struct garnet_vt_rate_request reqVbr = {
         .averageBitrate = 6000000, .maximumBitrate = 10000000, .frameRate = {60, 1},
     };
-    assert(garnet_vt_init_rate_control(&rate2, &req2, &caps) == VK_SUCCESS);
-    rate2.pendingUpdate = true;
-    rate2.previousInfo = &rate1.info;
+    assert(garnet_vt_init_rate_control(&rateVbr, &reqVbr, &caps) == VK_SUCCESS);
+    rateVbr.pendingUpdate = true;
+    rateVbr.previousInfo = &rateCbr2.info;
+
+    struct garnet_vt_rate_request reqDisabled = { .frameRate = {30, 1} };
+    assert(garnet_vt_init_rate_control(&rateDisabled, &reqDisabled, &caps) == VK_SUCCESS);
+    rateDisabled.pendingUpdate = true;
+    rateDisabled.previousInfo = &rateDisabled.info;
 
     const struct garnet_video_device dev = make_mock_device();
     const VkVideoPictureResourceInfoKHR src = { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
         .codedExtent = {1920, 1080}, .imageViewBinding = (VkImageView)(uintptr_t)1 };
+    const VkVideoPictureResourceInfoKHR src8k = { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+        .codedExtent = {8192, 4352}, .imageViewBinding = (VkImageView)(uintptr_t)1 };
     const VkVideoPictureResourceInfoKHR slots[2] = {
         { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {1920, 1080}, .imageViewBinding = (VkImageView)(uintptr_t)2 },
         { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {1920, 1080}, .imageViewBinding = (VkImageView)(uintptr_t)3 },
@@ -1657,6 +1801,8 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
     const struct garnet_vt_bitstream output = { .buffer = (VkBuffer)(uintptr_t)4, .mapping = outBuf, .bytes = sizeof(outBuf) };
     const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)5;
     const VkQueryPool qp = (VkQueryPool)(uintptr_t)6;
+    const VkVideoCodingControlFlagsKHR resetRc =
+        VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
 
     /* H.264 */
     mock_reset();
@@ -1666,17 +1812,28 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
         .bitstreamOffsetAlignment = 128, .bitstreamSizeAlignment = 256 };
     struct garnet_vt_h264_encode_state s264 = {0}, n264 = {0};
     assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rate1, qp, &n264) == VK_SUCCESS);
-    assert(mock.controlCount == 1 &&
-           mock.lastControlFlags == (VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR));
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc);
     s264 = n264;
     mock.controlCount = 0;
     assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rate1, qp, &n264) == VK_SUCCESS);
-    assert(mock.controlCount == 0 && mock.lastBeginPNext == &rate1.info);
+    assert(mock.controlCount == 0 && mock.lastBeginPNext == &rate1.info && n264.reference.FrameNum == 1);
     s264 = n264;
-    assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rate2, qp, &n264) == VK_SUCCESS);
+    /* Same-mode CBR -> CBR: no RESET_BIT, continues P-frame */
+    assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rateCbr2, qp, &n264) == VK_SUCCESS);
     assert(mock.controlCount == 1 && mock.lastBeginPNext == &rate1.info &&
            mock.lastControlFlags == VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR &&
-           mock.lastControlPNext == &rate2.info);
+           mock.lastControlPNext == &rateCbr2.info && n264.reference.FrameNum == 2);
+    s264 = n264;
+    mock.controlCount = 0;
+    /* Mode change CBR -> VBR: ORs RESET_BIT and forces IDR */
+    assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rateVbr, qp, &n264) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastBeginPNext == &rateCbr2.info &&
+           mock.lastControlFlags == resetRc && mock.lastControlPNext == &rateVbr.info && n264.reference.FrameNum == 0);
+    s264 = n264;
+    mock.controlCount = 0;
+    /* DISABLED with pendingUpdate: always ORs RESET_BIT */
+    assert(garnet_vt_record_h264_encode(&dev, &sess, cmd, &output, &src, slots, &s264, false, 24, &rateDisabled, qp, &n264) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc && n264.reference.FrameNum == 0);
 
     /* H.265 */
     mock_reset();
@@ -1685,22 +1842,63 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
     assert(garnet_vt_record_h265_encode(&dev, &sess, cmd, &output, &src, slots, &s265, false, 24, &rate1, qp, &n265) == VK_SUCCESS);
     s265 = n265;
     mock.controlCount = 0;
-    assert(garnet_vt_record_h265_encode(&dev, &sess, cmd, &output, &src, slots, &s265, false, 24, &rate2, qp, &n265) == VK_SUCCESS);
+    assert(garnet_vt_record_h265_encode(&dev, &sess, cmd, &output, &src, slots, &s265, false, 24, &rateCbr2, qp, &n265) == VK_SUCCESS);
     assert(mock.controlCount == 1 && mock.lastBeginPNext == &rate1.info &&
            mock.lastControlFlags == VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR &&
-           mock.lastControlPNext == &rate2.info);
+           mock.lastControlPNext == &rateCbr2.info && n265.reference.PicOrderCntVal == 1);
+    s265 = n265;
+    mock.controlCount = 0;
+    assert(garnet_vt_record_h265_encode(&dev, &sess, cmd, &output, &src, slots, &s265, false, 24, &rateVbr, qp, &n265) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc && n265.reference.PicOrderCntVal == 0);
+    s265 = n265;
+    mock.controlCount = 0;
+    assert(garnet_vt_record_h265_encode(&dev, &sess, cmd, &output, &src, slots, &s265, false, 24, &rateDisabled, qp, &n265) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc && n265.reference.PicOrderCntVal == 0);
 
-    /* AV1 */
+    /* AV1 (including 8192x4352 encode record) */
     mock_reset();
     sess.operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
     struct garnet_vt_av1_encode_state sAv1 = {0}, nAv1 = {0};
-    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src, slots, &sAv1, false, false, 128, &rate1, qp, &nAv1) == VK_SUCCESS);
+    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src8k, slots, &sAv1, false, false, 128, &rate1, qp, &nAv1) == VK_SUCCESS);
     sAv1 = nAv1;
     mock.controlCount = 0;
-    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src, slots, &sAv1, false, false, 128, &rate2, qp, &nAv1) == VK_SUCCESS);
+    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src, slots, &sAv1, false, false, 128, &rateCbr2, qp, &nAv1) == VK_SUCCESS);
     assert(mock.controlCount == 1 && mock.lastBeginPNext == &rate1.info &&
            mock.lastControlFlags == VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR &&
-           mock.lastControlPNext == &rate2.info);
+           mock.lastControlPNext == &rateCbr2.info && nAv1.reference.OrderHint == 1);
+    sAv1 = nAv1;
+    mock.controlCount = 0;
+    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src, slots, &sAv1, false, false, 128, &rateVbr, qp, &nAv1) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc && nAv1.reference.OrderHint == 0);
+    sAv1 = nAv1;
+    mock.controlCount = 0;
+    assert(garnet_vt_record_av1_encode(&dev, &sess, cmd, &output, &src, slots, &sAv1, false, false, 128, &rateDisabled, qp, &nAv1) == VK_SUCCESS);
+    assert(mock.controlCount == 1 && mock.lastControlFlags == resetRc && nAv1.reference.OrderHint == 0);
+
+    /* Step-level GPU hang quarantine: unretired pendingStep keeps timeline non-NULL across timeout/DEVICE_LOST */
+    mock_reset();
+    struct garnet_vt_import_device imports = { .device = dev.device, .proc = mock_dev_proc };
+    struct garnet_vt_surface_image pendingStep = {0};
+    const VkSemaphore timeline = (VkSemaphore)(uintptr_t)42;
+    mock.submitResult = VK_SUCCESS;
+    mock.waitResult = VK_TIMEOUT;
+    assert(garnet_vt_submit_frame(&dev, &pendingStep.frame, cmd, timeline, 1) == VK_SUCCESS);
+    assert(garnet_vt_retire_surface_image(&imports, &pendingStep, 2000000000ull) == VK_TIMEOUT);
+    assert(pendingStep.frame.timeline == timeline && pendingStep.frame.value == 1);
+    /* Teardown non-blocking poll (timeout=0) must still refuse to free while GPU is hung */
+    assert(garnet_vt_retire_surface_image(&imports, &pendingStep, 0) == VK_TIMEOUT && mock.lastWaitTimeout == 0);
+    assert(pendingStep.frame.timeline == timeline);
+    /* Once GPU completes, retirement clears quarantine */
+    mock.waitResult = VK_SUCCESS;
+    assert(garnet_vt_retire_surface_image(&imports, &pendingStep, 0) == VK_SUCCESS);
+    assert(pendingStep.frame.timeline == VK_NULL_HANDLE);
+    /* DEVICE_LOST on submit also arms quarantine timeline */
+    mock.submitResult = VK_ERROR_DEVICE_LOST;
+    mock.waitResult = VK_ERROR_DEVICE_LOST;
+    assert(garnet_vt_submit_frame(&dev, &pendingStep.frame, cmd, timeline, 2) == VK_ERROR_DEVICE_LOST);
+    assert(pendingStep.frame.timeline == timeline && pendingStep.frame.value == 2);
+    assert(garnet_vt_retire_surface_image(&imports, &pendingStep, 0) == VK_ERROR_DEVICE_LOST);
+    assert(pendingStep.frame.timeline == timeline);
 }
 
 int main(void) {

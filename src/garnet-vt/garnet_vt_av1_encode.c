@@ -4,7 +4,7 @@ VkResult garnet_vt_av1_encode_parameters_ex(struct garnet_vt_av1_encoder *encode
                                             uint32_t depth, StdVideoAV1Level level,
                                             const struct garnet_vt_encode_color *color) {
     *encoder = (struct garnet_vt_av1_encoder){0};
-    if (extent.width < 64 || extent.height < 64 || extent.width > 4096 || extent.height > 4096 ||
+    if (extent.width < 64 || extent.height < 64 || extent.width > 8192 || extent.height > 4352 ||
         ((extent.width | extent.height) & 1u)) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
     if ((depth != 8 && depth != 10) || (unsigned)level > STD_VIDEO_AV1_LEVEL_7_3)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
@@ -53,8 +53,17 @@ VkResult garnet_vt_record_av1_encode(const struct garnet_video_device *device, c
     if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (!source->imageViewBinding || !slots[0].imageViewBinding || !slots[1].imageViewBinding || state->slot > 1 ||
         qindex > 255 || state == pending || !source->codedExtent.width || !source->codedExtent.height ||
-        source->codedExtent.width > 4096 || source->codedExtent.height > 4096) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const bool key = keyframe || !state->valid || state->reference.OrderHint == 255;
+        source->codedExtent.width > 8192 || source->codedExtent.height > 4352) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
+    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
+    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
+    const bool modeChanged = rateUpdate &&
+        (!rate->previousInfo || rate->previousInfo->rateControlMode != configuration->rateControlMode);
+    const bool resetControl = !state->valid ||
+        (rateUpdate && (modeChanged ||
+                        configuration->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR));
+    const bool key = keyframe || resetControl || state->reference.OrderHint == 255;
     const uint8_t slot = state->valid ? state->slot ^ 1u : 0;
     const uint8_t order = key ? 0 : state->reference.OrderHint + 1;
     const StdVideoAV1FrameType type = key ? STD_VIDEO_AV1_FRAME_TYPE_KEY : STD_VIDEO_AV1_FRAME_TYPE_INTER;
@@ -82,17 +91,13 @@ VkResult garnet_vt_record_av1_encode(const struct garnet_video_device *device, c
         { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .pNext = &prior, .slotIndex = state->slot,
           .pPictureResource = &slots[state->slot] },
         { .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .slotIndex = -1, .pPictureResource = &slots[slot] } };
-    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
-        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
-    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
-    const bool rateUpdate = state->valid && rate && rate->pendingUpdate;
     const VkVideoEncodeRateControlInfoKHR *beginRate =
         !state->valid ? NULL : (rateUpdate && rate->previousInfo ? rate->previousInfo : configuration);
     const VkVideoBeginCodingInfoKHR begin = { .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
         .pNext = beginRate, .referenceSlotCount = key ? 1 : 2, .pReferenceSlots = &references[key] };
     const VkVideoCodingControlInfoKHR control = { .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
         .pNext = configuration,
-        .flags = (!state->valid ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
+        .flags = (resetControl ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
                  VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR };
     const VkVideoEncodeInfoKHR picture = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, .pNext = &codec,
         .dstBuffer = output->buffer, .dstBufferRange = output->bytes, .srcPictureResource = *source,
