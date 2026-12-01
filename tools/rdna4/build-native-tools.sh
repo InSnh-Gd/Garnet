@@ -58,8 +58,6 @@ build_tool native-translate "$repo/tools/rdna4/native/native-translate.m" \
     -fobjc-arc -I "$repo/src/garnet-metal" -lproc -framework Foundation
 build_tool native-bundle-check "$repo/tools/rdna4/native/native-bundle-check.m" \
     -fobjc-arc -framework Foundation
-build_tool publish-metal "$repo/tools/rdna4/native/publish-metal.c" \
-    -I "$repo/src/garnet/src" -framework IOKit -framework CoreFoundation
 # Preserve the probe's ARC and framework flags; use the shared deployment/optimization flags.
 build_tool mtlprobe-direct "$repo/tools/native/mtlprobe/mtlprobe-direct.m" \
     -fobjc-arc -framework Metal -framework Foundation -framework IOKit \

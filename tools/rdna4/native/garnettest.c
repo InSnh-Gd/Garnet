@@ -2596,7 +2596,7 @@ static int cmd_accel(const char *what, const char *arg, const char *arg2, const 
     }
     if ((in >= 83 && in <= 87) || in == 89 || in == 90) {
         // 0.0.613: out[3 + i] = v[i] of rdna4disp_verb; v[0] is the status (rdna4disp::Status), the rest is verb specific.
-        static const char *sn[] = { "OK", "bad argument", "display is OFF (boot-arg garnet-metal-disp is not 1)", "no GarnetAccelerator under our nub (publish the nub first)",
+        static const char *sn[] = { "OK", "bad argument", "display is OFF (garnet-metal-disp=0)", "no GarnetAccelerator attached to the GPU",
                                     "the accelerator object failed its positive controls", "the resource fact bits are not on", "the display machine already holds pipes that are not a verified RDNA4DisplayPipe",
                                     "no pipe exists", "the pipe is not a RDNA4DisplayPipe of ours", "the pipe does not belong to this accelerator / display machine / AMDGarnetPrimaryFramebuffer", "requestProbe did not succeed",
                                     "already adopted (verified again)", "the write did not read back", "accel+0x378 is not a RDNA4DisplayMachine", "the capabilities property could not be set",

@@ -130,6 +130,9 @@ public enum SystemDiskInstaller {
     ]
 
     private static let retiredSystemPaths: [String] = [
+        "/Library/LaunchDaemons/com.garnet.native.plist",
+        "\(nativeSupportDir)/activate-native.sh",
+        "\(nativeSupportDir)/publish-metal",
         "/Library/Extensions/RDNA4Accel.kext",
         "/Library/Extensions/RDNA4Bringup.kext",
         "/Library/Extensions/RDNA4FB.kext",
@@ -145,13 +148,11 @@ public enum SystemDiskInstaller {
     ]
 
     private static let nativeSupportFiles: [String] = [
-        "activate-native.sh",
         "recover-uninstall.sh",
         "deploy-common.sh",
         "garnettest",
         "native-translate",
         "native-bundle-check",
-        "publish-metal",
         "mtlprobe-direct",
         "MANIFEST.txt",
         "layout-fingerprint.json",
@@ -303,7 +304,6 @@ public enum SystemDiskInstaller {
             "\(extensionsDir)/Garnet.kext",
             "\(extensionsDir)/GarnetAccel.kext",
             "\(gpuBundlesDir)/GarnetMetal.bundle",
-            "\(launchDaemonsDir)/com.garnet.native.plist",
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
             "\(nativeSupportDir)/MANIFEST.txt",
@@ -509,7 +509,7 @@ public enum SystemDiskInstaller {
             }
 
             // Copy LaunchDaemons (including self-contained com.garnet.recovery)
-            for plistName in ["com.garnet.native.plist", "com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
+            for plistName in ["com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
                 let src = payloadRoot.appendingPathComponent(plistName)
                 let dst = env.url(forSystemPath: "\(launchDaemonsDir)/\(plistName)")
                 try replaceItem(from: src, to: dst)
@@ -538,14 +538,13 @@ public enum SystemDiskInstaller {
             }
 
             // Permissions & ownership on real system root (set permissions AFTER chown so special bits like 01777 stick)
-            let execNames = ["activate-native.sh", "recover-uninstall.sh", "garnettest", "native-translate", "native-bundle-check", "publish-metal", "mtlprobe-direct"]
+            let execNames = ["recover-uninstall.sh", "garnettest", "native-translate", "native-bundle-check", "mtlprobe-direct"]
             for name in execNames {
                 let p = env.url(forSystemPath: "\(nativeSupportDir)/\(name)").path
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p)
             }
             if !isSandbox && env.effectiveUID == 0 {
                 var chownPaths = [garnetDst.path, accelDst.path, metalDst.path,
-                                  env.url(forSystemPath: "\(launchDaemonsDir)/com.garnet.native.plist").path,
                                   env.url(forSystemPath: "\(launchDaemonsDir)/com.garnet.native-translate.plist").path,
                                   env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path,
                                   env.url(forSystemPath: GarnetPaths.supportRoot).path,
@@ -560,7 +559,7 @@ public enum SystemDiskInstaller {
                         throw SystemInstallError.transactionFailed("chown root:wheel \(p) failed: \(ch.stderr)")
                     }
                 }
-                for ld in ["com.garnet.native.plist", "com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
+                for ld in ["com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
                     try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: env.url(forSystemPath: "\(launchDaemonsDir)/\(ld)").path)
                 }
                 let chSpv = env.runner.run("/usr/sbin/chown", ["-hR", "nobody:nobody", GarnetPaths.spvCacheDir])
@@ -666,7 +665,6 @@ public enum SystemDiskInstaller {
             "\(extensionsDir)/Garnet.kext",
             "\(extensionsDir)/GarnetAccel.kext",
             "\(gpuBundlesDir)/GarnetMetal.bundle",
-            "\(launchDaemonsDir)/com.garnet.native.plist",
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.recoveryDaemonPath,
             GarnetPaths.selfContainedCLIPath,

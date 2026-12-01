@@ -55,8 +55,8 @@ trap cleanup_stage EXIT
 
 manifest=$(delivery_manifest "$work")
 required=("$GARNET_BUNDLE" "$ACCEL_BUNDLE" "$METAL_BUNDLE.tar"
-    activate-native.sh com.garnet.native.plist com.garnet.native-translate.plist
-    native-translate native-bundle-check publish-metal mtlprobe-direct garnettest
+    com.garnet.native-translate.plist
+    native-translate native-bundle-check mtlprobe-direct garnettest
     MANIFEST.txt SHA256SUMS "$(basename "$manifest")")
 for file in "${required[@]}"; do
     [ -f "$work/$file" ] || [ -d "$work/$file" ] || fail "Missing payload: $file"
@@ -88,7 +88,6 @@ verify_checksum_coverage "$work" "$stage"
 for kext in "$GARNET_BUNDLE" "$ACCEL_BUNDLE"; do
     codesign --verify --deep --strict "$work/$kext" || fail "Payload signature failed: $kext"
 done
-plutil -lint "$work/com.garnet.native.plist" >/dev/null
 plutil -lint "$work/com.garnet.native-translate.plist" >/dev/null
 codesign --verify --strict "$work/native-translate" || fail 'native-translate signature failed'
 
@@ -202,7 +201,7 @@ if [ "$check" -eq 1 ]; then
         [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
     done
     while IFS= read -r p; do [ -n "$p" ] && printf 'LEGACY_REMOVE=%s\n' "$p"; done < <(legacy_present)
-    printf 'AUTOMATIC_ACTIVATION=boot-job\n'
+    printf 'AUTOMATIC_ACTIVATION=iokit-boot\n'
     printf 'CHANGES_TARGET=no\n'
     trap - EXIT
     rm -rf "$stage"
@@ -210,7 +209,7 @@ if [ "$check" -eq 1 ]; then
 fi
 
 prior_loaded_jobs=()
-for d in $LEGACY_DAEMONS com.garnet.native com.garnet.native-translate; do
+for d in $LEGACY_DAEMONS com.garnet.native-translate; do
     launch_job_loaded "$d" && prior_loaded_jobs+=("$d")
 done
 
@@ -267,10 +266,9 @@ record_path "$oc/Kexts/Navi48Bringup.kext"
 record_path "$R/Library/Extensions/$GARNET_BUNDLE"
 record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
-for name in activate-native.sh native-bundle-check publish-metal mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
+for name in native-bundle-check mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
     record_path "$support/$name"
 done
-record_path "$R/Library/LaunchDaemons/com.garnet.native.plist"
 record_path "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 for path in "$GARNET_XLATE_DUMP_DIR" "$GARNET_SPV_CACHE_DIR" \
     "$GARNET_TRANSLATE_LOGS_DIR/translate.stdout" "$GARNET_TRANSLATE_LOGS_DIR/translate.stderr"; do
@@ -336,7 +334,7 @@ install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
 install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
 install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
 chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
-for name in activate-native.sh native-bundle-check publish-metal mtlprobe-direct garnettest native-translate; do
+for name in native-bundle-check mtlprobe-direct garnettest native-translate; do
     install_item "$work/$name" "$support/$name"
 done
 printf '%s\n' "$profile" > "$stage/profile"
@@ -358,17 +356,15 @@ if [ ! -e "$support/app-denylist.txt" ]; then
 fi
 chmod -R a+rX "$R/Library/GPUBundles/$METAL_BUNDLE"
 chmod 755 "${support%/*}" "$support" "$GARNET_LOGS_DIR" "$GARNET_TRANSLATE_LOGS_DIR" \
-    "$support/activate-native.sh" "$support/native-bundle-check" "$support/publish-metal" \
+    "$support/native-bundle-check" \
     "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate"
 
 rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
     "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
     "$oc/Kexts/$GARNET_BUNDLE"
-install_item "$work/com.garnet.native.plist" "$R/Library/LaunchDaemons/com.garnet.native.plist"
 install_item "$work/com.garnet.native-translate.plist" \
     "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
-chmod 644 "$R/Library/LaunchDaemons/com.garnet.native.plist" \
-    "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
+chmod 644 "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 
 # The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.
 # Retired extensions are excluded; foreign extensions are carried forward.
@@ -401,4 +397,4 @@ committed=1
 trap - EXIT
 rm -rf "$stage"
 printf 'INSTALLED profile=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$backup" "$args"
-printf 'Reboot to apply the EFI, Auxiliary KC and boot activation job.\n'
+printf 'Reboot to apply the EFI and Auxiliary KC.\n'

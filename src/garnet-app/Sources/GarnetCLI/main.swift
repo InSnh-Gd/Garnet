@@ -42,6 +42,8 @@ struct GarnetCLI {
                 return try cmdUninstall(rest)
             case "status":
                 return try cmdStatus(rest)
+            case "verify":
+                return try cmdVerify(rest)
             case "watchdog":
                 return try cmdWatchdog(rest)
             case "vt-run":
@@ -364,6 +366,11 @@ struct GarnetCLI {
         } else {
             print("Kexts Loaded: Garnet=\(rep.driverLoaded), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded)")
             print("Installed Version: \(rep.installedVersion ?? "none")")
+            if let bs = rep.bootState {
+                let br = rep.bootReason.map { " (reason=\($0))" } ?? ""
+                let bt = rep.bootTimings.map { " | Timings: \($0)" } ?? ""
+                print("Boot State: \(bs)\(br)\(bt)")
+            }
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
             print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
@@ -396,6 +403,29 @@ struct GarnetCLI {
             }
         }
         return 0
+    }
+
+    private static func cmdVerify(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(args, valueFlags: ["--sysroot"], boolFlags: ["--vm-load-only", "--json"])
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let rep = VerifyManager.run(vmLoadOnly: parsed.flags.contains("--vm-load-only"), env: env)
+        if parsed.flags.contains("--json") {
+            try emitJSON(rep)
+        } else {
+            print("Garnet Verify (\(rep.mode)): \(rep.passed ? "PASS" : "FAIL")")
+            if let bs = rep.bootState {
+                let br = rep.bootReason.map { " reason=\($0)" } ?? ""
+                let bt = rep.bootTimings.map { " timings=\($0)" } ?? ""
+                print("  BootState: \(bs)\(br)\(bt)")
+            }
+            for c in rep.checks {
+                print("  [\(c.passed ? "PASS" : "FAIL")] \(c.name): \(c.detail)")
+            }
+            for r in rep.remedies {
+                print("  Remedy: \(r)")
+            }
+        }
+        return rep.passed ? 0 : 1
     }
 
     private static func cmdWatchdog(_ args: [String]) throws -> Int32 {
@@ -604,6 +634,7 @@ struct GarnetCLI {
             Use --experimental-navi48 to install on PCI 1002:7550.
           uninstall [--remove-denylist] [--dry-run] [--json]
           status [--json]
+          verify [--vm-load-only] [--sysroot <dir>] [--json]
           watchdog status [--json]
           watchdog reset
           vt-run -- <command> [args...]

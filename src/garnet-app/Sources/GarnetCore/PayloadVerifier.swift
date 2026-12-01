@@ -165,15 +165,12 @@ public enum PayloadVerifier {
             "GarnetMetal.bundle.tar",
             "variants/index.json",
             "layout-fingerprint.json",
-            "activate-native.sh",
             "recover-uninstall.sh",
             "deploy-common.sh",
             "garnettest",
             "native-translate",
             "native-bundle-check",
-            "publish-metal",
             "mtlprobe-direct",
-            "com.garnet.native.plist",
             "com.garnet.native-translate.plist",
             "com.garnet.recovery.plist"
         ]
@@ -232,8 +229,15 @@ public enum PayloadVerifier {
 
         let idxData = try Data(contentsOf: root.appendingPathComponent("variants/index.json"))
         let index = try JSONDecoder().decode(VariantsIndex.self, from: idxData)
-        guard index.schema == "garnet-accel-variants-v1", index.defaultVariant == lid else {
+        guard index.schema == "garnet-accel-variants-v2", index.defaultVariant == lid, !index.variants.isEmpty else {
             throw PayloadVerifyError.failed("variants/index.json schema or defaultVariant mismatch")
+        }
+        for variant in index.variants {
+            guard variant.metalAbi == 4 else {
+                throw PayloadVerifyError.failed("Variant \(variant.shortId) has unsupported metalAbi \(variant.metalAbi) (expected 4)")
+            }
+            let accelPlistURL = root.appendingPathComponent(variant.accelBundleRelPath).appendingPathComponent("Contents/Info.plist")
+            try verifyAccelPCIProviderPlist(at: accelPlistURL, shortId: variant.shortId)
         }
 
         // 5. Strict code signature check when requested (always enforced in real macOS install/preflight).
@@ -288,6 +292,17 @@ public enum PayloadVerifier {
         let subsystem = readUInt16LE(data, offset: optOff + 68)
         guard machine == 0x8664, magic == 0x020B, subsystem == 10 else {
             throw PayloadVerifyError.failed("EFI binary is not x86_64 PE32+ EFI application: \(url.path)")
+        }
+    }
+
+    private static func verifyAccelPCIProviderPlist(at url: URL, shortId: String) throws {
+        let data = try Data(contentsOf: url)
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let info = obj as? [String: Any],
+              let pers = info["IOKitPersonalities"] as? [String: Any],
+              let accel = pers["GarnetAccelerator"] as? [String: Any],
+              (accel["IOProviderClass"] as? String) == "IOPCIDevice" else {
+            throw PayloadVerifyError.failed("Variant \(shortId) GarnetAccel.kext GarnetAccelerator IOProviderClass must be IOPCIDevice")
         }
     }
 

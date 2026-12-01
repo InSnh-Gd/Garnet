@@ -74,9 +74,8 @@ current_paths() {
         "$R/Library/Extensions/$ACCEL_BUNDLE" \
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
-        "$support/activate-native.sh" "$support/native-bundle-check" "$support/publish-metal" \
+        "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate" "$support/profile" \
-        "$R/Library/LaunchDaemons/com.garnet.native.plist" \
         "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" \
         "$oc/Kexts/$GARNET_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
@@ -114,7 +113,7 @@ plutil -lint "$next" >/dev/null
 if [ "$check" -eq 1 ]; then
     printf 'UNINSTALL PLAN legacy_only=%s ESP=%s\nBOOT_ARGS=%s\n' "$legacy_only" "$esp" "$args"
     current_paths | while IFS= read -r p; do [ ! -e "$p" ] || printf 'REMOVE=%s\n' "$p"; done
-    for d in com.garnet.native com.garnet.native-translate; do
+    for d in com.garnet.native-translate; do
         p="$R/Library/LaunchDaemons/$d.plist"
         [ ! -e "$p" ] || printf 'STOP=%s\n' "$d"
     done
@@ -129,7 +128,7 @@ if [ "$check" -eq 1 ]; then
 fi
 
 prior_loaded_jobs=()
-for d in $LEGACY_DAEMONS com.garnet.native com.garnet.native-translate; do
+for d in $LEGACY_DAEMONS com.garnet.native-translate; do
     launch_job_loaded "$d" && prior_loaded_jobs+=("$d")
 done
 
@@ -226,7 +225,7 @@ if [ -f "$aux" ]; then
 fi
 
 if [ "$legacy_only" -eq 0 ]; then
-    for d in com.garnet.native com.garnet.native-translate; do
+    for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
     done
 fi

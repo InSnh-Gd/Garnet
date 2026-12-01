@@ -28,6 +28,7 @@ public struct LayoutFingerprint: Codable, Equatable, Sendable {
 public struct VariantIndexEntry: Codable, Equatable, Sendable {
     public let layoutId: String
     public let shortId: String
+    public let metalAbi: Int
     public let accelBundleRelPath: String
     public let fingerprintRelPath: String
     public let verifiedBuilds: [String]
@@ -406,7 +407,7 @@ public enum MachOKCVerifier {
         let indexURL = variantsDirPayload.appendingPathComponent("variants/index.json")
         let indexData = try Data(contentsOf: indexURL)
         let index = try JSONDecoder().decode(VariantsIndex.self, from: indexData)
-        guard index.schema == "garnet-accel-variants-v1", !index.variants.isEmpty else {
+        guard index.schema == "garnet-accel-variants-v2", !index.variants.isEmpty else {
             return LayoutMatchResult(matched: false, matchedLayoutId: nil, matchedShortId: nil, matchedVariantRelPath: nil, summary: "Invalid variants/index.json schema or empty list", observations: [])
         }
 
@@ -420,6 +421,10 @@ public enum MachOKCVerifier {
         var failureReasons: [String] = []
 
         for entry in index.variants {
+            guard entry.metalAbi == 4 else {
+                failureReasons.append("Variant \(entry.shortId): unsupported metalAbi \(entry.metalAbi) (expected 4)")
+                continue
+            }
             let fpURL = variantsDirPayload.appendingPathComponent(entry.fingerprintRelPath)
             guard let fpData = try? Data(contentsOf: fpURL),
                   let fp = try? JSONDecoder().decode(LayoutFingerprint.self, from: fpData),

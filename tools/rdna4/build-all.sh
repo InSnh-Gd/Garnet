@@ -70,7 +70,7 @@ if [ "$1" = --label-self-check ]; then
         record_input "OUTPUT_${name}_EXECUTABLE" "$work/fixture"
         record_input "OUTPUT_${name}_INFO_PLIST" "$work/fixture"
     done
-    for name in native-translate native-bundle-check publish-metal \
+    for name in native-translate native-bundle-check \
         mtlprobe-direct garnettest; do
         label=${name//-/_}
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
@@ -377,10 +377,10 @@ elif command -v "${LLD_LINK:-lld-link}" >/dev/null 2>&1; then
 fi
 cp "$repo/src/garnet-metal/build/GarnetMetal.bundle.tar" "$payload/"
 cp "$work/LOCAL-SOURCE-MANIFEST.txt" "$payload/"
-tools=(native-translate native-bundle-check publish-metal mtlprobe-direct garnettest)
+tools=(native-translate native-bundle-check mtlprobe-direct garnettest)
 for name in "${tools[@]}"; do cp "$work/tools/$name" "$payload/"; done
-for name in install-native.sh uninstall-native.sh deploy-common.sh activate-native.sh \
-    recover-uninstall.sh collect-installed.sh com.garnet.native.plist \
+for name in install-native.sh uninstall-native.sh deploy-common.sh \
+    recover-uninstall.sh collect-installed.sh \
     com.garnet.native-translate.plist com.garnet.recovery.plist; do
     cp "$repo/tools/rdna4/$name" "$payload/"
 done

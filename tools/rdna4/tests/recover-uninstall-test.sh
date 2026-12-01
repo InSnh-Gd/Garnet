@@ -44,6 +44,14 @@ chmod 755 "$WORK/mock-pgrep"
 
 cat > "$WORK/mock-ioreg" <<'EOF'
 #!/usr/bin/env bash
+case "$*" in
+    *IOPCIDevice*)
+        if [ -n "${MOCK_IOREG_PCI_OUT:-}" ]; then
+            cat "$MOCK_IOREG_PCI_OUT"
+            exit 0
+        fi
+        ;;
+esac
 cat "$MOCK_IOREG_OUT"
 EOF
 chmod 755 "$WORK/mock-ioreg"
@@ -204,9 +212,10 @@ seed "$STATE6" "$WATCHDOG_KEY" '1'
 : > "$WORK/nvram6.log"
 : > "$WORK/ctl6.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km6.out"
-printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg6.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg6.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg6-pci.out"
 MOCK_NVRAM_STATE="$STATE6" MOCK_NVRAM_LOG="$WORK/nvram6.log" \
-MOCK_KMUTIL_OUT="$WORK/km6.out" MOCK_IOREG_OUT="$WORK/ioreg6.out" MOCK_CTL_LOG="$WORK/ctl6.log" \
+MOCK_KMUTIL_OUT="$WORK/km6.out" MOCK_IOREG_OUT="$WORK/ioreg6.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg6-pci.out" MOCK_CTL_LOG="$WORK/ctl6.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
@@ -342,9 +351,10 @@ seed "$STATE11" "$WATCHDOG_KEY" '1'
 : > "$WORK/gt11.log"
 : > "$WORK/order11.log"
 printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km11.out"
-printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n' > "$WORK/ioreg11.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg11.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  | +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg11-pci.out"
 MOCK_NVRAM_REAL="$WORK/mock-nvram" MOCK_NVRAM_STATE="$STATE11" MOCK_NVRAM_LOG="$WORK/nvram11.log" \
-MOCK_KMUTIL_OUT="$WORK/km11.out" MOCK_IOREG_OUT="$WORK/ioreg11.out" MOCK_CTL_LOG="$WORK/ctl11.log" \
+MOCK_KMUTIL_OUT="$WORK/km11.out" MOCK_IOREG_OUT="$WORK/ioreg11.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg11-pci.out" MOCK_CTL_LOG="$WORK/ctl11.log" \
 MOCK_GT_LOG="$WORK/gt11.log" MOCK_ORDER_LOG="$WORK/order11.log" MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram-order" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
@@ -412,4 +422,61 @@ grep -Fqx 'garnettest accel appdeny clear' "$WORK/gt13.log" || fail "Case 13 mis
 grep -Fqx 'garnettest accel appdeny add FallbackProc' "$WORK/gt13.log" || fail "Case 13 missing fallback entry"
 ! grep -Fq 'Skip' "$WORK/gt13.log" || fail "Case 13 unexpectedly synced bundle entry"
 
-printf 'PASS recover-uninstall-test (13/13 cases)\n'
+# Case 14: Garnet,BootState = FAILED preserves the watchdog counter.
+STATE14="$WORK/state14"
+LOGS14="$WORK/logs14"
+seed "$STATE14" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram14.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km14.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "FAILED"\n' > "$WORK/ioreg14.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg14-pci.out"
+MOCK_NVRAM_STATE="$STATE14" MOCK_NVRAM_LOG="$WORK/nvram14.log" \
+MOCK_KMUTIL_OUT="$WORK/km14.out" MOCK_IOREG_OUT="$WORK/ioreg14.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg14-pci.out" MOCK_CTL_LOG="$WORK/ctl14.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS14" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE14/$WATCHDOG_KEY")" = '1' ] || fail "Case 14 FAILED BootState lost the watchdog counter"
+
+# Case 15: GarnetAccelerator not a direct child of IOPCIDevice -> preserves watchdog counter.
+STATE15="$WORK/state15"
+LOGS15="$WORK/logs15"
+seed "$STATE15" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram15.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km15.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg15.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetDriver  <class GarnetDriver, id 0x100000101>\n    +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000102>\n' > "$WORK/ioreg15-pci.out"
+MOCK_NVRAM_STATE="$STATE15" MOCK_NVRAM_LOG="$WORK/nvram15.log" \
+MOCK_KMUTIL_OUT="$WORK/km15.out" MOCK_IOREG_OUT="$WORK/ioreg15.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg15-pci.out" MOCK_CTL_LOG="$WORK/ctl15.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS15" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE15/$WATCHDOG_KEY")" = '1' ] || fail "Case 15 non-PCI parent accelerator lost the watchdog counter"
+
+# Case 16: READY_HEADLESS with direct IOPCIDevice GarnetAccelerator -> disarms watchdog.
+STATE16="$WORK/state16"
+LOGS16="$WORK/logs16"
+seed "$STATE16" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram16.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km16.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "READY_HEADLESS"\n' > "$WORK/ioreg16.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg16-pci.out"
+MOCK_NVRAM_STATE="$STATE16" MOCK_NVRAM_LOG="$WORK/nvram16.log" \
+MOCK_KMUTIL_OUT="$WORK/km16.out" MOCK_IOREG_OUT="$WORK/ioreg16.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg16-pci.out" MOCK_CTL_LOG="$WORK/ctl16.log" \
+MOCK_WINDOWSERVER=1 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS16" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE16/$WATCHDOG_KEY"
+
+printf 'PASS recover-uninstall-test (16/16 cases)\n'

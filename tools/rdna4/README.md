@@ -9,12 +9,12 @@ below matches the scripts directly.
 - `deploy-common.sh`: sourced by both installers (bash 3.2). Defines standalone Garnet bundle identities
   (`GARNET_BUNDLE=Garnet.kext` / `org.garnet.driver`, `ACCEL_BUNDLE=GarnetAccel.kext` /
   `org.garnet.accel`, `METAL_BUNDLE=GarnetMetal.bundle` / `org.garnet.metal`),
-  `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (`garnet=1 garnet-interrupts=1`),
-  `RDNA4_ARGS_NATIVE` (`garnet-stage=17 garnet-native=1 garnet-metal=1 garnet-metal-disp=1
-  garnet-metal-ws=1 garnet-multisession=1 garnet-apps=1 amfi=0x80`), `RDNA4_ARGS_VM`
-  (`garnet-stage=0`); `strip_args` / `profile_args` / `migrate_args` /
-  `legacy_args`; `LEGACY_DAEMONS` (`com.navi44.native com.navi44.translate com.navi48.translate
-  com.navi44.desktop-test com.rdna4.translate com.rdna4.native com.rdna4.native-translate`);
+  `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (empty — production Garnet
+  features default ON in the kexts), `RDNA4_ARGS_NATIVE` (`amfi=0x80` for ad-hoc payloads; omitted
+  under `AMFIAnchor`), `RDNA4_ARGS_VM` (`garnet-stage=0`); `strip_args` / `profile_args` /
+  `migrate_args` / `legacy_args`; `LEGACY_DAEMONS` (`com.garnet.native com.navi44.native
+  com.navi44.translate com.navi48.translate com.navi44.desktop-test com.rdna4.translate
+  com.rdna4.native com.rdna4.native-translate`);
   `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
   managed IDs `com.rdna4.accelprobe com.rdna4.bringup com.hackintosh.RDNA4FB
   com.navi48.accelprobe org.garnet.driver`) and `rebuild_aux`.
@@ -67,7 +67,7 @@ below matches the scripts directly.
   files is mandatory, and the extracted bundle must contain the same counts. Never installs or
   loads anything.
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
-  (`native-translate`, `native-bundle-check`, `publish-metal`, `mtlprobe-direct`,
+  (`native-translate`, `native-bundle-check`, `mtlprobe-direct`,
   `garnettest`) without writing into the repo.
 - `install-native.sh [--check] [--vm-load-only] ESP_MOUNT`: installs a standalone
   `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
@@ -78,10 +78,12 @@ below matches the scripts directly.
   extensions are preserved. The installer copies `/Library/GPUBundles/GarnetMetal.bundle` and
   `garnettest`/tools,
   refuses to overwrite mismatched same-name bundles, backs up and retires legacy
-  `RDNA4*`/`Navi48*` components after verifying their identities, sets
+  `RDNA4*`/`Navi48*` components (plus retired `com.garnet.native`, `activate-native.sh`, and
+  `publish-metal`) after verifying their identities, sets
   `boot-args` and `csr-active-config` (`AwgAAA==` = 0x803), and keeps both in `NVRAM.Delete`.
-  The default `native` profile installs `com.garnet.native` and `com.garnet.native-translate`;
-  `--vm-load-only` is preflight-only in a VM (refuses bare metal).
+  The default `native` profile installs `com.garnet.native-translate`; GPU acceleration comes up
+  directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
+  in a VM (refuses bare metal); use `garnetctl verify --vm-load-only` for VM load verification.
 - `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: removes the install
   (everything into `/Library/Application Support/Garnet/backups/uninstall.*`; removes any
   `/Library/Extensions/Garnet*.kext` and residual ESP `Garnet.kext`). `--legacy-only` removes
@@ -96,9 +98,11 @@ below matches the scripts directly.
   triggered by `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` via UEFI NVRAM. It clears all
   recovery keys first, consumes `GarnetRecoverEspStatus` to report `esp_modified=yes|no`, uninstalls
   Garnet, writes `/Library/Logs/Garnet/recovery-complete.txt`, and leaves the system on the safe
-  desktop without rebooting. On ordinary boots it disarms `GarnetBootWatchdog` only after
-  `org.garnet.driver`, `org.garnet.accel`, and `WindowServer` remain healthy through a 15-second
-  dwell; parked boots and hung desktops keep the counter.
+  desktop without rebooting. Before uninstall or watchdog checks it syncs `proc:` entries from
+  `app-denylist.txt` (or `default-app-denylist.txt`) into the kernel via `garnettest`. On ordinary
+  boots it disarms `GarnetBootWatchdog` only after `org.garnet.driver`, `org.garnet.accel` (attached
+  directly to `IOPCIDevice` with `Garnet,BootState` in `ARMED`/`READY_HEADLESS`), and `WindowServer`
+  remain healthy through a 15-second dwell; parked boots and hung desktops keep the counter.
 - `Garnet.kext` arms `GarnetBootWatchdog` before any GPU hardware touch. Two incomplete boots
   auto-park the third boot without claiming the PCI device. `garnetctl watchdog reset` (or the
   Garnet.app parked banner) clears the counter and requires no ESP access; `garnet-watchdog=0`
@@ -106,11 +110,10 @@ below matches the scripts directly.
   `config.plist.garnet-pre-garnet` on its own booted ESP after saving
   `config.plist.garnet-before-recover`; a missing or invalid baseline leaves the ESP untouched
   and falls back to `garnetctl restore-oc --strip-only`.
-- `activate-native.sh`: runs at boot from `/Library/Application Support/Garnet/native/`.
-  Requires `org.garnet.driver` to be boot-loaded, rejects legacy conflicting kexts, and late-loads
-  `org.garnet.accel`. It checks `garnet-native/metal/metal-disp/metal-ws/apps/multisession` flags,
-  the translator, `GarnetMetal.bundle`, compute/quad/sysdraw probes and `garnettest` steps
-  (`native` and `vm-load-only` profiles only).
+- `garnetctl verify [--vm-load-only]`: runs `native-bundle-check`, verifies IORegistry boot state
+  (`Garnet,BootState`, direct-PCI `GarnetAccelerator`, `GarnetAGDC`, `Garnet,DisplayActive`), and
+  executes `mtlprobe-direct selfcheck` (`compute`, `quad`, `sysdraw`, `windowserver-lut`) in one
+  process.
 - `collect-app-diagnostics.sh [OUT_DIR]`: macOS-only collector that gathers the last 60 minutes of
   unified logs for desktop apps (`Discord`, `Spotlight`, `Weather`, `coreaudiod`, `ReportCrash`,
   `GarnetMetal`, and kernel `Garnet:` entries), recent crash reports, and installed payload metadata
@@ -119,10 +122,10 @@ below matches the scripts directly.
 ## Payload layout (`build-all.sh` output)
 
 `Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle.tar`,
-`native-translate`, `native-bundle-check`, `publish-metal`, `mtlprobe-direct`,
+`native-translate`, `native-bundle-check`, `mtlprobe-direct`,
 `garnettest`, `install-native.sh`, `uninstall-native.sh`, `deploy-common.sh`,
-`activate-native.sh`, `collect-installed.sh`, `recover-uninstall.sh`,
-`com.garnet.native.plist`, `com.garnet.native-translate.plist`, `com.garnet.recovery.plist`,
+`collect-installed.sh`, `recover-uninstall.sh`,
+`com.garnet.native-translate.plist`, `com.garnet.recovery.plist`,
 optional `optional/GarnetRecover.efi` and `optional/GarnetAnchorInjector.kext`,
 `LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, `SHA256SUMS`.
 
@@ -141,7 +144,7 @@ enforces completeness):
 - `GarnetMetal.bundle.tar` (bundles `Contents/MacOS/libgarnetvt.dylib` automatically when Vulkan
   headers are available unless `GARNET_BUILD_VT=0` is set, and optional built-in FSR 3.1 when
   `GARNET_FFX_SDK` and `GARNET_FSR3_SHADERS` are set)
-- `variants/index.json` (`garnet-accel-variants-v1`), top-level `layout-fingerprint.json`, and
+- `variants/index.json` (`garnet-accel-variants-v2`, `metalAbi: 4`), top-level `layout-fingerprint.json`, and
   `variants/<shortId>/{GarnetAccel.kext,layout-fingerprint.json}`
 - `optional/GarnetPCIBarCompat.kext` (users install into OpenCore `EFI/OC/Kexts/` for Full-BAR (8/16 GiB))
 - `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF)

@@ -72,17 +72,17 @@ installed_paths = [
     "Library/Extensions/Garnet.kext",
     "Library/Extensions/GarnetAccel.kext",
     "Library/GPUBundles/GarnetMetal.bundle",
-    "Library/LaunchDaemons/com.garnet.native.plist",
     "Library/LaunchDaemons/com.garnet.native-translate.plist",
-    "Library/Application Support/Garnet/native/activate-native.sh",
     "Library/Application Support/Garnet/native/native-bundle-check",
-    "Library/Application Support/Garnet/native/publish-metal",
     "Library/Application Support/Garnet/native/mtlprobe-direct",
     "Library/Application Support/Garnet/native/garnettest",
     "Library/Application Support/Garnet/native/native-translate",
     "Library/Application Support/Garnet/native/profile",
 ]
 legacy_paths = [
+    "Library/LaunchDaemons/com.garnet.native.plist",
+    "Library/Application Support/Garnet/native/activate-native.sh",
+    "Library/Application Support/Garnet/native/publish-metal",
     "Library/LaunchDaemons/com.navi44.native.plist",
     "Library/LaunchDaemons/com.navi44.translate.plist",
     "Library/LaunchDaemons/com.navi48.translate.plist",
@@ -243,10 +243,9 @@ def fixture():
         (root / rel).mkdir(parents=True, exist_ok=True)
     payload.mkdir(parents=True)
     for name in ("install-native.sh", "uninstall-native.sh", "deploy-common.sh",
-                 "activate-native.sh", "com.garnet.native.plist",
                  "com.garnet.native-translate.plist"):
         shutil.copy2(Path(sys.argv[3]) / name, payload / name)
-    for name in ("native-translate", "native-bundle-check", "publish-metal",
+    for name in ("native-translate", "native-bundle-check",
                  "mtlprobe-direct", "garnettest"):
         path = payload / name
         path.write_text("#!/bin/sh\nexit 0\n")
@@ -320,9 +319,9 @@ def fixture():
             continue
         if rel.endswith(".plist"):
             dump(path, {"Label": path.stem})
-        elif rel.endswith("rdna4test"):
+        elif rel.endswith(("rdna4test", "activate-native.sh", "publish-metal")):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("old rdna4test\n")
+            path.write_text("old userspace fixture\n")
             path.chmod(0o755)
         else:
             path.mkdir(parents=True)
@@ -381,7 +380,7 @@ elif mode == "check-plan":
     for forbidden in ("garnet", "navi48", "rdna4"):
         assert not any(token.startswith(forbidden) for token in tokens), (forbidden, boot)
     assert "KERNEL_REMOVE=Garnet.kext" in text
-    assert "AUTOMATIC_ACTIVATION=boot-job" in text
+    assert "AUTOMATIC_ACTIVATION=iokit-boot" in text
     assert "CHANGES_TARGET=no" in text
     assert "AUX_KEEP=Garnet.kext GarnetAccel.kext" in text
     assert "AUX_REMOVE=" + garnet_id in text
@@ -418,7 +417,9 @@ elif mode == "installed":
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for rel in installed_paths:
         assert (root / rel).exists(), ("missing installed path", rel)
-    assert (root / "Library/LaunchDaemons/com.garnet.native.plist").stat().st_mode & 0o777 == 0o644
+    assert not (root / "Library/LaunchDaemons/com.garnet.native.plist").exists()
+    assert not (root / "Library/Application Support/Garnet/native/activate-native.sh").exists()
+    assert not (root / "Library/Application Support/Garnet/native/publish-metal").exists()
     assert (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").stat().st_mode & 0o777 == 0o644
     xl_plist = plistlib.loads(
         (root / "Library/LaunchDaemons/com.garnet.native-translate.plist").read_bytes()
@@ -447,7 +448,7 @@ elif mode == "installed":
     assert (backup / "AuxiliaryKernelExtensions.kc").read_bytes() == (base_arg / "aux-before.kc").read_bytes()
     assert any(path.name.endswith("-" + old_fb) for path in backup.rglob("*"))
     trace = (base_arg / "trace").read_text()
-    assert "launchctl bootout system/com.garnet.native" not in trace
+    assert "launchctl bootout system/com.garnet.native" in trace
     assert "launchctl bootout system/com.garnet.native-translate" not in trace
 elif mode == "uninstall-plan":
     text = (base_arg / "output").read_text()
@@ -672,14 +673,14 @@ case_loaded_job_rollback() {
     expect_failure 'Installation failed (exit 9)' deploy install
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_LOADED_JOBS
     check rollback 'Library/Application Support/Garnet/backups'
-    ! grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
+    grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
     grep -Fq 'launchctl bootout system/com.rdna4.native' "$base/trace"
     grep -Fq 'launchctl bootout system/com.navi44.native' "$base/trace"
     grep '^launchctl bootstrap ' "$base/trace" > "$base/bootstrap"
-    [ "$(wc -l < "$base/bootstrap" | tr -d ' ')" = 2 ]
+    [ "$(wc -l < "$base/bootstrap" | tr -d ' ')" = 3 ]
+    grep -Fq 'com.garnet.native.plist' "$base/bootstrap"
     grep -Fq 'com.rdna4.native.plist' "$base/bootstrap"
     grep -Fq 'com.navi44.native.plist' "$base/bootstrap"
-    ! grep -F 'com.garnet.native.plist' "$base/bootstrap"
     ! grep -F 'com.garnet.native-translate.plist' "$base/bootstrap"
 }
 case_bad_legacy_identity() {
@@ -767,13 +768,13 @@ case_aux_preservation() {
     fresh aux-drop-foreign-uninstall
     deploy install
     : > "$base/trace"
-    export RDNA4_DEPLOY_TEST_LOADED_JOBS=com.garnet.native
+    export RDNA4_DEPLOY_TEST_LOADED_JOBS=com.garnet.native-translate
     before
     export RDNA4_DEPLOY_STUB_FAIL=kmutil-create-drop-foreign
     expect_failure 'Aux KC rebuild did not preserve the requested extension set' \
         deploy uninstall
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_LOADED_JOBS
-    ! grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
+    ! grep -Fq 'launchctl bootout system/com.garnet.native-translate' "$base/trace"
     check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
     [ -f "$base/root/Library/Extensions/Foreign.kext/Contents/Info.plist" ]
 }
@@ -805,12 +806,12 @@ case_uninstall_preboot_failure() {
     fresh uninstall-preboot
     deploy install
     : > "$base/trace"
-    export RDNA4_DEPLOY_TEST_LOADED_JOBS=com.garnet.native
+    export RDNA4_DEPLOY_TEST_LOADED_JOBS=com.garnet.native-translate
     before
     export RDNA4_DEPLOY_STUB_FAIL=kmutil-create
     expect_failure 'Aux KC rebuild failed (9)' deploy uninstall
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_LOADED_JOBS
-    ! grep -Fq 'launchctl bootout system/com.garnet.native' "$base/trace"
+    ! grep -Fq 'launchctl bootout system/com.garnet.native-translate' "$base/trace"
     check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
 }
 case_vm_refusal() {

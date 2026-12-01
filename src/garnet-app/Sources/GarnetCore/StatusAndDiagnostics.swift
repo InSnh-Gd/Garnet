@@ -161,6 +161,9 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let pciBarCompatLoaded: Bool
     public let bar0CurrentMB: Int?
     public let displayPrimaryStatus: String?
+    public let bootState: String?
+    public let bootReason: String?
+    public let bootTimings: String?
     public let installedManifestPath: String?
     public let installedVersion: String?
     public let vulkanInstalled: Bool
@@ -198,6 +201,9 @@ public enum DiagnosticsManager {
         let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
         var bar0MB: Int?
         var dispStatus: String?
+        var bootState: String?
+        var bootReason: String?
+        var bootTimings: String?
         var matchMode: String?
         var matchUUID: String?
         var smuIfVer: String?
@@ -216,6 +222,12 @@ public enum DiagnosticsManager {
                 bar0MB = v
             } else if line.contains("\"Garnet,DisplayPrimaryStatus\""), let s = stringValue(from: line) {
                 dispStatus = s
+            } else if line.contains("\"Garnet,BootState\""), let s = stringValue(from: line) {
+                bootState = s
+            } else if line.contains("\"Garnet,BootReason\""), let s = stringValue(from: line) {
+                bootReason = s
+            } else if line.contains("\"Garnet,BootTimings\""), let s = stringValue(from: line) {
+                bootTimings = s
             } else if line.contains("\"GarnetPCIBarCompat,MatchMode\""), let s = stringValue(from: line) {
                 matchMode = s
             } else if line.contains("\"GarnetPCIBarCompat,IOPCIFamilyUUID\""), let s = stringValue(from: line) {
@@ -357,6 +369,9 @@ public enum DiagnosticsManager {
             pciBarCompatLoaded: barCompatLoaded,
             bar0CurrentMB: bar0MB,
             displayPrimaryStatus: dispStatus,
+            bootState: bootState,
+            bootReason: bootReason,
+            bootTimings: bootTimings,
             installedManifestPath: manifestPath,
             installedVersion: instVer,
             vulkanInstalled: vulkanInstalled,
@@ -607,7 +622,6 @@ public enum DiagnosticsManager {
         writeText("ioreg-pci.txt", pciRaw)
 
         let accelDispParts = [
-            ("ioreg -rc GarnetMetalNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetMetalNub", "-d", "2"])),
             ("ioreg -rc GarnetAccelerator -d 3", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3"])),
             ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
@@ -647,7 +661,6 @@ public enum DiagnosticsManager {
             "\(GarnetPaths.extensionsDir)/GarnetAccel.kext",
             "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.videoToolboxBridgePath,
-            "\(GarnetPaths.launchDaemonsDir)/com.garnet.native.plist",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
             GarnetPaths.nativeSupportDir,
             GarnetPaths.legacyNativeSupportDir,
@@ -656,12 +669,8 @@ public enum DiagnosticsManager {
         writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env) }.joined(separator: "\n") + "\n")
 
         let logFiles: [(name: String, path: String)] = [
-            ("native-activation.stdout", "\(GarnetPaths.logsDir)/native-activation.stdout"),
-            ("native-activation.stderr", "\(GarnetPaths.logsDir)/native-activation.stderr"),
             ("translate.stdout", "\(GarnetPaths.translateLogsDir)/translate.stdout"),
             ("translate.stderr", "\(GarnetPaths.translateLogsDir)/translate.stderr"),
-            ("legacy-native-activation.stdout", "\(GarnetPaths.legacyLogsDir)/native-activation.stdout"),
-            ("legacy-native-activation.stderr", "\(GarnetPaths.legacyLogsDir)/native-activation.stderr"),
             ("legacy-translate.stdout", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stdout"),
             ("legacy-translate.stderr", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stderr")
         ]
@@ -675,8 +684,6 @@ public enum DiagnosticsManager {
             }
         }
 
-        let launchNative = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native"])
-        writeText("launchctl-com.garnet.native.txt", formatCommandDump(title: "launchctl print system/com.garnet.native", result: launchNative))
         let launchXlate = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native-translate"])
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
 
@@ -694,7 +701,6 @@ public enum DiagnosticsManager {
             let lower = line.lowercased()
             if lower.contains("windowserver")
                 || lower.contains("native-translate")
-                || lower.contains("activate-native")
                 || lower.contains("garnet")
                 || lower.contains("loginwindow") {
                 filteredPS.append(line)
@@ -788,5 +794,281 @@ public enum DiagnosticsManager {
             rhs = String(rhs.dropFirst().dropLast())
         }
         return rhs
+    }
+}
+
+public struct VerifyCheckItem: Codable, Equatable, Sendable {
+    public let name: String
+    public let passed: Bool
+    public let detail: String
+    public let remedy: String?
+
+    public init(name: String, passed: Bool, detail: String, remedy: String? = nil) {
+        self.name = name
+        self.passed = passed
+        self.detail = detail
+        self.remedy = remedy
+    }
+}
+
+public struct VerifyReport: Codable, Equatable, Sendable {
+    public let mode: String
+    public let passed: Bool
+    public let bootState: String?
+    public let bootReason: String?
+    public let bootTimings: String?
+    public let checks: [VerifyCheckItem]
+    public let remedies: [String]
+}
+
+public enum VerifyManager {
+    public static func remedy(forBootState state: String?, reason: String?) -> String? {
+        guard let state else {
+            return "GarnetDriver is not publishing Garnet,BootState; confirm Garnet.kext is installed in the Auxiliary Kernel Collection and not disabled by garnet=0 or an armed boot watchdog."
+        }
+        let r = reason ?? "unknown"
+        if state == "FAILED" {
+            switch r {
+            case "accel":
+                return "GarnetAccel.kext did not match this macOS build's IOAcceleratorFamily2 layout; install a matching variant and rebuild the Auxiliary Kernel Collection."
+            case "hold-timeout":
+                return "Boot sequencer timed out waiting for GarnetAccelerator to finish linking and birth-arming; inspect kernel logs and run garnetctl export-diag."
+            default:
+                return "Boot sequencer failed (\(r)); inspect kernel logs and run garnetctl export-diag."
+            }
+        }
+        if state == "SKIPPED" {
+            return "Boot sequencer skipped acceleration (\(r)); remove any garnet-stage=0 / garnet-metal=0 / garnet-native=0 boot-arg or reset the boot watchdog (sudo garnetctl watchdog reset) and reboot."
+        }
+        return nil
+    }
+
+    public static func hasDirectPCIAccelerator(pciIoreg: String) -> Bool {
+        var inPCI = false
+        for rawLine in pciIoreg.components(separatedBy: .newlines) {
+            if rawLine.hasPrefix("+-o ") {
+                inPCI = rawLine.contains("<class IOPCIDevice,") || rawLine.contains("<class IOPCIDevice>")
+                continue
+            }
+            guard inPCI else { continue }
+            let isDirectChild = rawLine.hasPrefix("  +-o ") || rawLine.hasPrefix("  | +-o ")
+            if isDirectChild && (rawLine.contains("<class GarnetAccelerator,") || rawLine.contains("<class GarnetAccelerator>")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func parseSelfcheckOutput(_ stdout: String) -> (allPassed: Bool, summary: String) {
+        let required = ["compute", "quad", "sysdraw", "windowserver-lut"]
+        var passedSet: Set<String> = []
+        var failedList: [String] = []
+        var totalLine: String?
+        for rawLine in stdout.components(separatedBy: .newlines) {
+            let parts = rawLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard parts.count >= 2 else { continue }
+            if parts[0] == "PASS" && required.contains(parts[1]) {
+                passedSet.insert(parts[1])
+            } else if parts[0] == "FAIL" && required.contains(parts[1]) {
+                failedList.append(parts[1])
+            } else if parts[0] == "TOTAL" {
+                totalLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let missing = required.filter { !passedSet.contains($0) && !failedList.contains($0) }
+        let ok = failedList.isEmpty && missing.isEmpty && totalLine != nil
+        if ok {
+            return (true, "all 4 checks passed (\(totalLine ?? "TOTAL"))")
+        }
+        var details: [String] = []
+        if !failedList.isEmpty { details.append("failed: \(failedList.joined(separator: ", "))") }
+        if !missing.isEmpty { details.append("missing: \(missing.joined(separator: ", "))") }
+        if totalLine == nil { details.append("missing TOTAL summary") }
+        return (false, details.joined(separator: "; "))
+    }
+
+    public static func run(vmLoadOnly: Bool = false, env: HostEnvironment) -> VerifyReport {
+        var checks: [VerifyCheckItem] = []
+        var remedies: [String] = []
+        func add(_ item: VerifyCheckItem) {
+            checks.append(item)
+            if let r = item.remedy, !remedies.contains(r) {
+                remedies.append(r)
+            }
+        }
+
+        let bundleURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
+        let bundleCheckURL = env.url(forSystemPath: "\(GarnetPaths.nativeSupportDir)/native-bundle-check")
+
+        if vmLoadOnly {
+            let isVM = env.readIsVM()
+            add(VerifyCheckItem(
+                name: "VM CPU Feature",
+                passed: isVM,
+                detail: isVM ? "VMM CPU feature present" : "VMM CPU feature absent (--vm-load-only requires a VM)",
+                remedy: isVM ? nil : "Run garnetctl verify without --vm-load-only on physical hardware."
+            ))
+
+            let kmRes = env.runner.run("/usr/bin/kmutil", ["load", "-b", "org.garnet.accel", "--load-style", "start-only"])
+            let kmDetail = kmRes.exitCode == 0
+                ? "kmutil start-only load succeeded for org.garnet.accel"
+                : "kmutil load exited \(kmRes.exitCode): \(kmRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+            add(VerifyCheckItem(
+                name: "Accelerator Load-Only",
+                passed: kmRes.exitCode == 0,
+                detail: kmDetail,
+                remedy: kmRes.exitCode == 0 ? nil : "Verify GarnetAccel.kext is built for this macOS build's IOAcceleratorFamily2 layout."
+            ))
+
+            let bcRes = env.runner.run(bundleCheckURL.path, [bundleURL.path])
+            add(VerifyCheckItem(
+                name: "Metal Bundle Check",
+                passed: bcRes.exitCode == 0,
+                detail: bcRes.exitCode == 0 ? "native-bundle-check passed on \(bundleURL.path)" : "native-bundle-check exited \(bcRes.exitCode): \(bcRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
+                remedy: bcRes.exitCode == 0 ? nil : "Reinstall GarnetMetal.bundle and verify code signatures."
+            ))
+
+            return VerifyReport(
+                mode: "vm-load-only",
+                passed: checks.allSatisfy(\.passed),
+                bootState: nil,
+                bootReason: nil,
+                bootTimings: nil,
+                checks: checks,
+                remedies: remedies
+            )
+        }
+
+        // 1. native-bundle-check on installed GarnetMetal.bundle
+        let bcRes = env.runner.run(bundleCheckURL.path, [bundleURL.path])
+        add(VerifyCheckItem(
+            name: "Metal Bundle Check",
+            passed: bcRes.exitCode == 0,
+            detail: bcRes.exitCode == 0 ? "native-bundle-check passed on \(bundleURL.path)" : "native-bundle-check exited \(bcRes.exitCode): \(bcRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
+            remedy: bcRes.exitCode == 0 ? nil : "Reinstall GarnetMetal.bundle and check AMFIAnchor or amfi=0x80 configuration."
+        ))
+
+        // 2. IORegistry checks: GarnetDriver BootState, health flags, direct-PCI GarnetAccelerator, GarnetAGDC, DisplayActive
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
+        let bootState = parseStringProp("Garnet,BootState", in: drvIoreg)
+        let bootReason = parseStringProp("Garnet,BootReason", in: drvIoreg)
+        let bootTimings = parseStringProp("Garnet,BootTimings", in: drvIoreg)
+        let bootArgsOut = env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"]).stdout
+        let bootArgTokens = Set(bootArgsOut.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        let headlessAllowed = bootArgTokens.contains("garnet-metal-disp=0")
+        let bootStateOk = (bootState == "ARMED") || (headlessAllowed && bootState == "READY_HEADLESS")
+        let stateRemedy = bootStateOk ? nil : remedy(forBootState: bootState, reason: bootReason)
+        let stateDetail = bootState.map { s in
+            let rPart = bootReason.map { " reason=\($0)" } ?? ""
+            let tPart = bootTimings.map { " timings=\($0)" } ?? ""
+            return "Garnet,BootState=\(s)\(rPart)\(tPart)"
+        } ?? "Garnet,BootState missing from GarnetDriver"
+        add(VerifyCheckItem(
+            name: "Boot Sequencer State",
+            passed: bootStateOk,
+            detail: stateDetail,
+            remedy: stateRemedy
+        ))
+
+        let hasFault = drvIoreg.contains("STOP LATCHED")
+            || drvIoreg.contains("Garnet,TeardownQuarantined")
+            || drvIoreg.contains("\"Garnet,Hung\" = Yes")
+            || drvIoreg.contains("\"Garnet,Hung\"=Yes")
+        add(VerifyCheckItem(
+            name: "Driver Health",
+            passed: !drvIoreg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasFault,
+            detail: hasFault ? "Driver reported HUNG, STOP LATCHED, or TeardownQuarantined" : (drvIoreg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "GarnetDriver absent" : "No HUNG, STOP LATCHED, or quarantine flags"),
+            remedy: hasFault ? "Cold reboot and export diagnostics with garnetctl export-diag." : nil
+        ))
+
+        let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "2"]).stdout
+        let directPCI = hasDirectPCIAccelerator(pciIoreg: pciIoreg)
+        add(VerifyCheckItem(
+            name: "Accelerator PCI Parent",
+            passed: directPCI,
+            detail: directPCI ? "GarnetAccelerator attached directly to IOPCIDevice" : "GarnetAccelerator not found as direct child of IOPCIDevice",
+            remedy: directPCI ? nil : (stateRemedy ?? "Verify GarnetAccel.kext (ABI 4, IOPCIDevice provider) is built into the Auxiliary Kernel Collection.")
+        ))
+
+        let agdcIoreg = env.runner.run("/usr/sbin/ioreg", ["-rn", "GarnetAGDC", "-d", "1"]).stdout
+        let agdcPresent = agdcIoreg.contains("GarnetAGDC")
+        let agdcOk = agdcPresent || (headlessAllowed && bootState == "READY_HEADLESS")
+        add(VerifyCheckItem(
+            name: "GarnetAGDC Service",
+            passed: agdcOk,
+            detail: agdcPresent ? "GarnetAGDC published" : (headlessAllowed ? "GarnetAGDC omitted (garnet-metal-disp=0 headless mode)" : "GarnetAGDC not found in IORegistry"),
+            remedy: agdcOk ? nil : "Inspect display adoption and AGDC logs via garnetctl export-diag."
+        ))
+
+        let accelIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"]).stdout
+        let dispActiveVal = parseIntProp("Garnet,DisplayActive", in: accelIoreg)
+        let dispActiveOk: Bool
+        if bootState == "ARMED" {
+            dispActiveOk = (dispActiveVal == 1)
+        } else if headlessAllowed && bootState == "READY_HEADLESS" {
+            dispActiveOk = (dispActiveVal != nil)
+        } else {
+            dispActiveOk = false
+        }
+        add(VerifyCheckItem(
+            name: "Accelerator DisplayActive",
+            passed: dispActiveOk,
+            detail: dispActiveVal.map { "Garnet,DisplayActive=\($0)" } ?? "Garnet,DisplayActive absent on GarnetAccelerator",
+            remedy: dispActiveOk ? nil : "Ensure GarnetAccelerator birth-armed the display pipe before registration."
+        ))
+
+        // 3. mtlprobe-direct selfcheck
+        let probeURL = env.url(forSystemPath: "\(GarnetPaths.nativeSupportDir)/mtlprobe-direct")
+        let probeRes = env.runner.run(
+            probeURL.path,
+            arguments: ["selfcheck"],
+            environment: [
+                "RDNA4_METAL_BUNDLE": bundleURL.path,
+                "GARNET_ALLOW": "1",
+                "GARNET_TEST_INPROC": "1"
+            ]
+        )
+        let scParsed = parseSelfcheckOutput(probeRes.stdout)
+        let probeOk = probeRes.exitCode == 0 && scParsed.allPassed
+        add(VerifyCheckItem(
+            name: "Metal Selfcheck",
+            passed: probeOk,
+            detail: probeOk ? scParsed.summary : "mtlprobe-direct selfcheck failed (exit=\(probeRes.exitCode)): \(scParsed.summary)",
+            remedy: probeOk ? nil : "Run mtlprobe-direct selfcheck directly and inspect shader translation / RADV logs."
+        ))
+
+        return VerifyReport(
+            mode: "native",
+            passed: checks.allSatisfy(\.passed),
+            bootState: bootState,
+            bootReason: bootReason,
+            bootTimings: bootTimings,
+            checks: checks,
+            remedies: remedies
+        )
+    }
+
+    private static func parseStringProp(_ key: String, in ioreg: String) -> String? {
+        let needle = "\"\(key)\""
+        for rawLine in ioreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains(needle), let eq = line.range(of: "=") else { continue }
+            var rhs = String(line[eq.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rhs.hasPrefix("\"") && rhs.hasSuffix("\"") && rhs.count >= 2 {
+                rhs = String(rhs.dropFirst().dropLast())
+            }
+            return rhs
+        }
+        return nil
+    }
+
+    private static func parseIntProp(_ key: String, in ioreg: String) -> Int? {
+        let needle = "\"\(key)\""
+        for rawLine in ioreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains(needle), let eq = line.range(of: "=") else { continue }
+            return Int(line[eq.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
     }
 }

@@ -522,12 +522,13 @@ struct GarnetCoreTestsRunner {
         try fpData.write(to: payload.appendingPathComponent(variantFP))
 
         let idx = VariantsIndex(
-            schema: "garnet-accel-variants-v1",
+            schema: "garnet-accel-variants-v2",
             defaultVariant: fingerprint.layoutId,
             variants: [
                 VariantIndexEntry(
                     layoutId: fingerprint.layoutId,
                     shortId: fingerprint.shortId,
+                    metalAbi: 4,
                     accelBundleRelPath: variantRel,
                     fingerprintRelPath: variantFP,
                     verifiedBuilds: ["25G332"]
@@ -536,7 +537,7 @@ struct GarnetCoreTestsRunner {
         )
         try enc.encode(idx).write(to: payload.appendingPathComponent("variants/index.json"))
 
-        func writeDummyBundle(at dir: URL, bid: String, exec: String, ver: String) throws {
+        func writeDummyBundle(at dir: URL, bid: String, exec: String, ver: String, extraDictXML: String = "") throws {
             try fm.createDirectory(at: dir.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
             let plist = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -545,14 +546,22 @@ struct GarnetCoreTestsRunner {
             <key>CFBundleIdentifier</key><string>\(bid)</string>
             <key>CFBundleExecutable</key><string>\(exec)</string>
             <key>CFBundleVersion</key><string>\(ver)</string>
+            \(extraDictXML)
             </dict></plist>
             """
             try plist.write(to: dir.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
             try Data("dummy-macho-\(exec)".utf8).write(to: dir.appendingPathComponent("Contents/MacOS/\(exec)"))
         }
 
+        let accelPersonalities = """
+        <key>IOKitPersonalities</key><dict>
+          <key>GarnetAccelerator</key><dict>
+            <key>IOProviderClass</key><string>IOPCIDevice</string>
+          </dict>
+        </dict>
+        """
         try writeDummyBundle(at: payload.appendingPathComponent("Garnet.kext"), bid: "org.garnet.driver", exec: "Garnet", ver: "0.1.2")
-        try writeDummyBundle(at: vDir.appendingPathComponent("GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", ver: "0.1.2")
+        try writeDummyBundle(at: vDir.appendingPathComponent("GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", ver: "0.1.2", extraDictXML: accelPersonalities)
         try writeDummyBundle(at: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext"), bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat", ver: "1.0.0")
 
         // Create real GarnetMetal.bundle.tar using system tar so SystemDiskInstaller extraction works
@@ -589,9 +598,9 @@ struct GarnetCoreTestsRunner {
         try Data("# default denylist\nproc:DefaultBlockedApp\n".utf8).write(to: payload.appendingPathComponent("default-app-denylist.txt"))
 
         for rel in [
-            "activate-native.sh", "recover-uninstall.sh", "deploy-common.sh", "garnettest", "native-translate",
-            "native-bundle-check", "publish-metal", "mtlprobe-direct",
-            "com.garnet.native.plist", "com.garnet.native-translate.plist", "com.garnet.recovery.plist"
+            "recover-uninstall.sh", "deploy-common.sh", "garnettest", "native-translate",
+            "native-bundle-check", "mtlprobe-direct",
+            "com.garnet.native-translate.plist", "com.garnet.recovery.plist"
         ] {
             try Data("fixture-\(rel)\n".utf8).write(to: payload.appendingPathComponent(rel))
         }
@@ -674,7 +683,15 @@ struct GarnetCoreTestsRunner {
             "model" = "AMD Radeon RX 9060 XT"
             "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
         """
-        var garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes\n\"Garnet,GfxOff\" = \"armed\"\n\"Garnet,DalDmub\" = \"active\"\n\"Garnet,DalDmubFams2Ver\" = 65\n\"Garnet,SubVP\" = \"active\""
+        var garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,BootReason\" = \"ok\"\n\"Garnet,BootTimings\" = \"hold=45ms\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes\n\"Garnet,GfxOff\" = \"armed\"\n\"Garnet,DalDmub\" = \"active\"\n\"Garnet,DalDmubFams2Ver\" = 65\n\"Garnet,SubVP\" = \"active\""
+        var pciTreeIoreg = "+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n"
+        var agdcIoreg = "+-o GarnetAGDC  <class AppleGraphicsDeviceControl, id 0x100000102>\n"
+        var accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 1\n"
+        var bootArgsSysctl = "amfi=0x80\n"
+        var bundleCheckExit: Int32 = 0
+        var kmutilLoadExit: Int32 = 0
+        var selfcheckExit: Int32 = 0
+        var selfcheckStdout = "PASS compute 12\nPASS quad 14\nPASS sysdraw 11\nPASS windowserver-lut 15\nTOTAL 52\n"
         var garnetTestMetricsStdout = "clocks  gfx 3200 MHz  soc 1200 MHz  mem 1250 MHz  fclk 1800 MHz\n"
         var pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,IOPCIFamilyUUID\" = \"227771C6-ADC2-30C7-8408-263F723CF81C\""
         var amfiAnchorIoreg = ""
@@ -719,7 +736,7 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/sbin/sysctl" {
                 if arguments.contains("kern.bootargs") {
-                    return CommandResult(exitCode: 0, stdout: "garnet=1 garnet-metal=1\n", stderr: "")
+                    return CommandResult(exitCode: 0, stdout: bootArgsSysctl, stderr: "")
                 }
                 if arguments.contains("kern.osversion") {
                     return CommandResult(exitCode: 0, stdout: "25G332\n", stderr: "")
@@ -734,16 +751,24 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/sbin/ioreg" {
                 if arguments.contains("options") { return CommandResult(exitCode: 0, stdout: optionsIoreg, stderr: "") }
-                if arguments.contains("IOPCIDevice") { return CommandResult(exitCode: 0, stdout: pciGPUsIoreg, stderr: "") }
+                if arguments.contains("IOPCIDevice") {
+                    return CommandResult(exitCode: 0, stdout: arguments.contains("-l") ? pciGPUsIoreg : pciTreeIoreg, stderr: "")
+                }
                 if arguments.contains("GarnetDriver") { return CommandResult(exitCode: 0, stdout: garnetDriverIoreg, stderr: "") }
                 if arguments.contains("GarnetPCIBarCompat") { return CommandResult(exitCode: 0, stdout: pciCompatIoreg, stderr: "") }
-                if arguments.contains("GarnetMetalNub") { return CommandResult(exitCode: 0, stdout: "+-o GarnetMetalNub <class GarnetMetalNub>\n", stderr: "") }
-                if arguments.contains("GarnetAccelerator") { return CommandResult(exitCode: 0, stdout: "+-o GarnetAccelerator <class GarnetAccelerator>\n", stderr: "") }
+                if arguments.contains("GarnetAGDC") { return CommandResult(exitCode: 0, stdout: agdcIoreg, stderr: "") }
+                if arguments.contains("GarnetAccelerator") { return CommandResult(exitCode: 0, stdout: accelIoreg, stderr: "") }
                 if arguments.contains("AMDGarnetPrimaryFramebuffer") { return CommandResult(exitCode: 0, stdout: "+-o AMDGarnetPrimaryFramebuffer\n", stderr: "") }
                 if arguments.contains("AMFIAnchor") { return CommandResult(exitCode: 0, stdout: amfiAnchorIoreg, stderr: "") }
             }
+            if executable.hasSuffix("native-bundle-check") {
+                return CommandResult(exitCode: bundleCheckExit, stdout: bundleCheckExit == 0 ? "ok\n" : "", stderr: bundleCheckExit == 0 ? "" : "bundle check failed")
+            }
+            if executable.hasSuffix("mtlprobe-direct") {
+                return CommandResult(exitCode: selfcheckExit, stdout: selfcheckStdout, stderr: selfcheckExit == 0 ? "" : "selfcheck failed")
+            }
             if executable == "/bin/launchctl" {
-                return CommandResult(exitCode: 0, stdout: "system/com.garnet.native = {\n\tstate = running\n}\n", stderr: "")
+                return CommandResult(exitCode: 0, stdout: "system/com.garnet.native-translate = {\n\tstate = running\n}\n", stderr: "")
             }
             if executable == "/usr/sbin/system_profiler" {
                 return CommandResult(exitCode: 0, stdout: "Graphics/Displays:\n  AMD Radeon RX 9060 XT:\n    Metal Support: Metal 3\n    Hardware UUID: 11111111-2222-3333-4444-555555555555\n", stderr: "")
@@ -763,6 +788,9 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 0, stdout: "ok\n", stderr: "")
             }
             if executable == "/usr/bin/kmutil" {
+                if arguments.first == "load" {
+                    return CommandResult(exitCode: kmutilLoadExit, stdout: "", stderr: kmutilLoadExit == 0 ? "" : "mock kmutil load failed")
+                }
                 if arguments.first == "showloaded" {
                     return CommandResult(exitCode: 0, stdout: kmutilLoaded, stderr: "")
                 }
@@ -1046,10 +1074,32 @@ struct GarnetCoreTestsRunner {
         check("Preflight recommends 256M fallback on PFM64Insufficient", smallRec.barRecommendation == .small256M)
         mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\""
 
-        // PayloadVerifier tests (valid, tamper, extra file, symlink, missing license, navi48 manifest, EFI & trust anchor)
+        // PayloadVerifier tests (valid, tamper, extra file, symlink, missing license, navi48 manifest, EFI, variants v2 & trust anchor)
         let pv = try PayloadVerifier.verify(payloadURL: fix.payloadDir, runner: mock, verifyCodeSignatures: false)
         check("PayloadVerifier passes valid release payload with GarnetRecover.efi",
               pv.targetSilicon == "navi44" && pv.targetPCIIDs == "1002:7590" && pv.recoverEFIPresent && !pv.trustAnchorEnabled)
+
+        // Reject pre-v2 variants schema, wrong metalAbi, and non-IOPCIDevice GarnetAccelerator provider
+        let badAbiDir = tempRoot.appendingPathComponent("pv-badabi")
+        try FileManager.default.copyItem(at: fix.payloadDir, to: badAbiDir)
+        let badAbiIdx = try String(contentsOf: badAbiDir.appendingPathComponent("variants/index.json"), encoding: .utf8)
+            .replacingOccurrences(of: "\"metalAbi\" : 4", with: "\"metalAbi\" : 3")
+        try badAbiIdx.write(to: badAbiDir.appendingPathComponent("variants/index.json"), atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: badAbiDir)
+        var threwAbi = false
+        do { _ = try PayloadVerifier.verify(payloadURL: badAbiDir, runner: mock, verifyCodeSignatures: false) } catch { threwAbi = true }
+        check("PayloadVerifier rejects variant with metalAbi != 4", threwAbi)
+
+        let badProvDir = tempRoot.appendingPathComponent("pv-badprov")
+        try FileManager.default.copyItem(at: fix.payloadDir, to: badProvDir)
+        let badProvPlist = badProvDir.appendingPathComponent("variants/\(fix.shortId)/GarnetAccel.kext/Contents/Info.plist")
+        let badProvText = try String(contentsOf: badProvPlist, encoding: .utf8)
+            .replacingOccurrences(of: "IOPCIDevice", with: "IOService")
+        try badProvText.write(to: badProvPlist, atomically: true, encoding: .utf8)
+        try regenerateSHA256SUMS(at: badProvDir)
+        var threwProv = false
+        do { _ = try PayloadVerifier.verify(payloadURL: badProvDir, runner: mock, verifyCodeSignatures: false) } catch { threwProv = true }
+        check("PayloadVerifier rejects GarnetAccel.kext with non-IOPCIDevice provider", threwProv)
 
         // Corrupt GarnetRecover.efi subsystem -> rejected
         let badEFIDir = tempRoot.appendingPathComponent("pv-badefi")
@@ -1625,6 +1675,13 @@ struct GarnetCoreTestsRunner {
         check("Installer dryRun preserves foreign kext list", dryPlan.preservedForeignAuxKexts.count == 1)
         check("Installer dryRun leaves icon caches intact", fm.fileExists(atPath: iconStoreURL.path) && fm.fileExists(atPath: iconSvcURL.path) && fm.fileExists(atPath: dockCacheURL.path))
 
+        // Seed retired com.garnet.native / activate-native.sh / publish-metal to confirm upgrade cleanup
+        try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/LaunchDaemons"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native"), withIntermediateDirectories: true)
+        try Data("retired-plist\n".utf8).write(to: sysRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native.plist"))
+        try Data("retired-act\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh"))
+        try Data("retired-pub\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/publish-metal"))
+
         // Real sandbox install (Vulkan OFF by default, with self-contained garnetctl binary)
         let mockSelfCLI = tempRoot.appendingPathComponent("garnetctl")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockSelfCLI)
@@ -1635,6 +1692,10 @@ struct GarnetCoreTestsRunner {
             env: env
         )
         check("Installer executed", instRes.executed && !instRes.vulkanICDInstalled)
+        check("Installer removes retired com.garnet.native.plist, activate-native.sh, and publish-metal on upgrade",
+              !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native.plist").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/publish-metal").path))
         check("Installer stages com.garnet.recovery.plist, recover-uninstall.sh, and self-contained garnetctl",
               fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.recovery.plist").path)
               && fm.isExecutableFile(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/recover-uninstall.sh").path)
@@ -1730,8 +1791,9 @@ struct GarnetCoreTestsRunner {
         let recNoticeURL = sysRoot.appendingPathComponent("Library/Logs/Garnet/recovery-complete.txt")
         try Data("Recovery uninstall succeeded at 2026-11-26T17:00:00Z\n".utf8).write(to: recNoticeURL)
         let st = DiagnosticsManager.collectStatus(env: env)
-        check("Status parses driver/BAR/compat/denylist/SMU verified + AMFIAnchor + recovery notice",
+        check("Status parses driver/BAR/compat/denylist/BootState/SMU verified + AMFIAnchor + recovery notice",
               st.driverLoaded && st.accelLoaded && st.pciBarCompatLoaded && st.bar0CurrentMB == 16384
+              && st.bootState == "ARMED" && st.bootReason == "ok" && st.bootTimings == "hold=45ms"
               && st.iopciCompatMatchMode == "exact-uuid" && st.vulkanInstalled && !st.videoToolboxBridgeInstalled && st.denylistCount >= 2
               && st.smuDriverIfVersion == "0x33" && st.smuTelemetryState == .verified
               && st.amfiAnchorLoaded && st.amfiAnchorInstallStatus == 1 && st.amfiAnchorReady && st.garnetAnchorLoaded
@@ -1768,22 +1830,59 @@ struct GarnetCoreTestsRunner {
         mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 8192\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\""
         let st8g = DiagnosticsManager.collectStatus(env: env)
         check("Status parses 8 GiB BAR0 CurrentMB and unavailable SMU", st8g.bar0CurrentMB == 8192 && st8g.smuTelemetryState == .unavailable && st8g.smuDriverIfVersion == nil)
-        mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes"
+        mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,BootReason\" = \"ok\"\n\"Garnet,BootTimings\" = \"hold=45ms\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes"
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Logs/Garnet"), withIntermediateDirectories: true)
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Logs/GarnetTranslate"), withIntermediateDirectories: true)
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Logs/RDNA4"), withIntermediateDirectories: true)
         try fm.createDirectory(at: sysRoot.appendingPathComponent("Library/Logs/RDNA4Translate"), withIntermediateDirectories: true)
         try Data("native\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/profile"))
-        try Data("activation stdout ok\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Logs/Garnet/native-activation.stdout"))
-        try Data("activation stderr ok\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Logs/Garnet/native-activation.stderr"))
         try Data("translate stderr ok\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Logs/GarnetTranslate/translate.stderr"))
-        try Data("cat: profile: No such file or directory\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Logs/RDNA4/native-activation.stderr"))
         let diagSecretTarget = tempRoot.appendingPathComponent("diag-secret.txt")
         try Data("DO_NOT_LEAK_SYMLINK\n".utf8).write(to: diagSecretTarget)
         try fm.createSymbolicLink(at: sysRoot.appendingPathComponent("Library/Logs/RDNA4Translate/translate.stderr"), withDestinationURL: diagSecretTarget)
         let vtBridgeSysURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib")
         try Data("dummy-vt-dylib".utf8).write(to: vtBridgeSysURL)
         check("Status detects installed VideoToolbox bridge regular file", DiagnosticsManager.collectStatus(env: env).videoToolboxBridgeInstalled)
+
+        // VerifyManager checks: native ARMED pass, headless pass/fail, FAILED/SKIPPED remedies, --vm-load-only
+        let verOk = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager passes on healthy ARMED direct-PCI desktop", verOk.passed && verOk.bootState == "ARMED" && verOk.remedies.isEmpty)
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"READY_HEADLESS\"\n\"Garnet,BootReason\" = \"disp-off\""
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 0\n"
+        mock.agdcIoreg = ""
+        mock.bootArgsSysctl = "amfi=0x80 garnet-metal-disp=0\n"
+        let verHeadlessOk = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager passes READY_HEADLESS when garnet-metal-disp=0 is set", verHeadlessOk.passed)
+        mock.bootArgsSysctl = "amfi=0x80\n"
+        let verHeadlessFail = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager fails READY_HEADLESS without garnet-metal-disp=0", !verHeadlessFail.passed)
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"FAILED\"\n\"Garnet,BootReason\" = \"accel\""
+        let verFailAccel = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager emits layout-variant remedy for FAILED:accel", !verFailAccel.passed && verFailAccel.remedies.contains(where: { $0.contains("IOAcceleratorFamily2") }))
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"FAILED\"\n\"Garnet,BootReason\" = \"hold-timeout\""
+        let verFailHold = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager emits hold-timeout remedy", !verFailHold.passed && verFailHold.remedies.contains(where: { $0.contains("timed out") }))
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"SKIPPED\"\n\"Garnet,BootReason\" = \"metal\""
+        let verSkipped = VerifyManager.run(vmLoadOnly: false, env: env)
+        check("VerifyManager emits boot-arg/watchdog remedy for SKIPPED", !verSkipped.passed && verSkipped.remedies.contains(where: { $0.contains("watchdog") }))
+
+        check("VerifyManager rejects nested non-direct-PCI GarnetAccelerator", !VerifyManager.hasDirectPCIAccelerator(pciIoreg: "+-o GFX0@0 <class IOPCIDevice>\n  +-o GarnetDriver <class GarnetDriver>\n    +-o GarnetAccelerator <class GarnetAccelerator>\n"))
+
+        mock.cpuFeatures = "FPU VME VMM"
+        let verVmOk = VerifyManager.run(vmLoadOnly: true, env: env)
+        check("VerifyManager --vm-load-only passes in VM with kmutil + bundle-check", verVmOk.passed && verVmOk.mode == "vm-load-only")
+        mock.cpuFeatures = "FPU VME SSE"
+        let verVmBare = VerifyManager.run(vmLoadOnly: true, env: env)
+        check("VerifyManager --vm-load-only fails on bare metal", !verVmBare.passed)
+
+        // Restore healthy mock state before diagnostics capture
+        mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384\n\"Garnet,DisplayPrimaryStatus\" = \"enabled\"\n\"Garnet,BootState\" = \"ARMED\"\n\"SMU,DriverIfVersion\" = 51\n\"SMU,MetricsLayoutVerified\" = Yes"
+        mock.accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 1\n"
+        mock.agdcIoreg = "+-o GarnetAGDC  <class AppleGraphicsDeviceControl, id 0x100000102>\n"
 
         let diagOut = tempRoot.appendingPathComponent("diag.tar.gz")
         _ = try DiagnosticsManager.exportSanitizedDiagnostics(
@@ -1798,19 +1897,20 @@ struct GarnetCoreTestsRunner {
         let untarDiag = ProcessCommandRunner().run("/usr/bin/tar", ["-xzf", diagOut.path, "-C", diagExtract.path])
         let expectedDiagFiles = [
             "capture-summary.txt", "system-info.txt", "activation-state.txt",
-            "native-activation.stdout", "native-activation.stderr", "translate.stderr",
-            "legacy-native-activation.stderr", "launchctl-com.garnet.native.txt",
+            "translate.stderr", "launchctl-com.garnet.native-translate.txt",
             "ioreg-accel-display.txt", "displays.txt", "processes.txt",
             "unified-logs-30m.txt", "app-action-log.txt"
         ]
         let allDiagFilesPresent = expectedDiagFiles.allSatisfy { fm.fileExists(atPath: diagExtract.appendingPathComponent($0).path) }
+        let noRetiredDiagFiles = !fm.fileExists(atPath: diagExtract.appendingPathComponent("native-activation.stdout").path)
+            && !fm.fileExists(atPath: diagExtract.appendingPathComponent("launchctl-com.garnet.native.txt").path)
         let noSymlinkLog = !fm.fileExists(atPath: diagExtract.appendingPathComponent("legacy-translate.stderr").path)
         let activationText = (try? String(contentsOf: diagExtract.appendingPathComponent("activation-state.txt"), encoding: .utf8)) ?? ""
         let actionLogText = (try? String(contentsOf: diagExtract.appendingPathComponent("app-action-log.txt"), encoding: .utf8)) ?? ""
         let displaysText = (try? String(contentsOf: diagExtract.appendingPathComponent("displays.txt"), encoding: .utf8)) ?? ""
         let psText = (try? String(contentsOf: diagExtract.appendingPathComponent("processes.txt"), encoding: .utf8)) ?? ""
-        check("Diagnostics bundle captures expanded logs and skips symlinked logs",
-              untarDiag.exitCode == 0 && allDiagFilesPresent && noSymlinkLog
+        check("Diagnostics bundle captures expanded logs, omits retired activation artifacts, and skips symlinked logs",
+              untarDiag.exitCode == 0 && allDiagFilesPresent && noRetiredDiagFiles && noSymlinkLog
               && activationText.contains("\(GarnetPaths.videoToolboxBridgePath): file")
               && !actionLogText.contains("/Users/\(NSUserName())/")
               && !displaysText.contains("11111111-2222-3333-4444-555555555555")

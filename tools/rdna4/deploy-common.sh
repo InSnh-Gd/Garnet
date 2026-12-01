@@ -90,12 +90,14 @@ migrate_args() {  # $1 boot-args -> stdout
     printf '%s\n' "${out# }"
 }
 
-# Retired pre-Garnet artefacts. Code, plists and kexts are moved into the backup; caches and dump dirs are moved/deleted.
-LEGACY_DAEMONS='com.navi44.native com.navi44.translate com.navi48.translate com.navi44.desktop-test com.rdna4.translate com.rdna4.native com.rdna4.native-translate'
+# Retired pre-Garnet and boot-activation artefacts. Code, plists and kexts are moved into the backup; caches and dump dirs are moved/deleted.
+LEGACY_DAEMONS='com.garnet.native com.navi44.native com.navi44.translate com.navi48.translate com.navi44.desktop-test com.rdna4.translate com.rdna4.native com.rdna4.native-translate'
 legacy_moves() {
     local d
     for d in $LEGACY_DAEMONS; do printf '%s\n' "$R/Library/LaunchDaemons/$d.plist"; done
     printf '%s\n' \
+        "$support/activate-native.sh" \
+        "$support/publish-metal" \
         "$R/Library/Extensions/Navi48Accel.kext" \
         "$R/Library/Extensions/Navi48Bringup.kext" \
         "$R/Library/Extensions/Navi48FB.kext" \

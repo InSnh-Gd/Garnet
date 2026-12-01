@@ -23,8 +23,8 @@ affects new admission, not the validity of existing resources.
 
 ## Discovery before opening RADV
 
-`GarnetMetalNub` publishes an immutable `RDNA4,MemoryCaps` dictionary (and
-`Garnet,MemoryCaps`) before registering its accelerator. Schema version 1 holds
+`GarnetAccelLink` publishes an immutable `Garnet,MemoryCaps` dictionary directly on
+`GarnetAccelerator` before registration. Schema version 1 holds
 unsigned integer fields: `version`, `physical`, `pool`, `visible`,
 `applicationBudget`, `maxBuffer`, and additive `compositeMaxBuffer` (ignored by
 older bundles). `applicationBudget` is a static upper bound reflecting the same

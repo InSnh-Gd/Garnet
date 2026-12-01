@@ -75,7 +75,7 @@ driver_attached() {
 }
 
 healthy_accelerated_desktop() {
-    local loaded ioreg_out
+    local loaded ioreg_out pci_out
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' || return 1
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' || return 1
@@ -85,6 +85,16 @@ healthy_accelerated_desktop() {
     if printf '%s\n' "$ioreg_out" | grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")'; then
         return 1
     fi
+    if ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"(ARMED|READY_HEADLESS)"'; then
+        return 1
+    fi
+    pci_out=$("$IOREG_BIN" -rc IOPCIDevice -d 2 2>/dev/null || true)
+    printf '%s\n' "$pci_out" | awk '
+        /^\+-o .*<class IOPCIDevice[,>]/ { in_pci = 1; next }
+        /^\+-o / { in_pci = 0; next }
+        in_pci && /^  (\| )?\+-o .*<class GarnetAccelerator[,>]/ { ok = 1 }
+        END { exit !ok }
+    ' || return 1
     return 0
 }
 
