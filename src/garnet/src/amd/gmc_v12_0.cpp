@@ -716,7 +716,8 @@ gmc_alloc_resources(DeviceContext &dev, GMCContext &gmc)
 void
 gmc_release_resources(GMCContext &gmc)
 {
-    gmc.vram_alloc_hi.init(0, 0, nullptr);   // drop every hi-pool node
+    gmc.vram_alloc_hi.destroy();
+    gmc.vram_alloc.destroy();
     sysmem_free(gmc.dummy_page);
     gmc.gart_pt_bus = 0; gmc.gart_pt_cpu = nullptr; gmc.gart_pt_size = 0;
     gmc.gart_pt_vram_offset = 0;

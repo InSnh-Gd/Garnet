@@ -659,11 +659,11 @@ static void u12_pins(const std::string &root) {
       expect(!rs.empty() && in_order(rs, { "IOLockLock(gRingLock);", "const uint64_t seq = emitted_now() + 1ull;", "build_submit(gSubmitBuf,", "ring_put_locked(gSubmitBuf, n, seq,", "IOLockUnlock(gRingLock);", "if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }" }),
              "ring_submit: the ring lock is held over the seqno, the build and the put (incl. the space check); a 2 s space wait goes to the stall path AFTER the lock is dropped"); }
     expect(eng.find("return kTimeout;", sp) < wr, "a space wait that reaches 2 s returns before anything is written");
-    expect_u("ring_put_locked is called by ring_submit, the recovery probe and (0.0.650, G5, ON only) ring_submit_app_g5 only", count_of(eng, "ring_put_locked("), 4);
-    expect_u("ONE builder call and ONE put of a built Submit in each of the two submit paths: ring_submit and (0.0.650, G5) ring_submit_app_g5 (0.0.627: G1's hang IB and probe IB go through ring_submit too)", count_of(eng, "build_submit(gSubmitBuf") + count_of(eng, "ring_put_locked(gSubmitBuf, n, seq,"), 4);
+    expect_u("ring_put_locked is defined once and called by ring_submit, ring_submit_app_g5, recovery probe, bo_gpu_gl2_inv_async, and bo_zero_gfx_pt_unlocked only", count_of(eng, "ring_put_locked("), 6);
+    expect_u("builder + put calls across ring_submit, ring_submit_app_g5, and kernel clear PT submit", count_of(eng, "build_submit(gSubmitBuf") + count_of(eng, "ring_put_locked(gSubmitBuf, n, seq,"), 5);
     expect_u("ring_submit callers: Submit (0.0.650: the OFF branch and WindowServer's branch) + G1's hang IB + G1's probe IB", count_of(eng, "ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)") + count_of(eng, "ring_submit(&gSess, &va, &by, 1u, false, 0ull, &seq)"), 4);
     expect(eng.find("resolve_fence(s, v.fenceHandle") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the fence target is resolved BEFORE the ring is touched");
-    expect(eng.find("va_exec_covered_hint(s->maps") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the IB coverage check is BEFORE the ring is touched");
+    expect(eng.find("va_idx_exec_covered_hint(s->maps") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the IB coverage check is BEFORE the ring is touched");
     expect(eng.find("const uint32_t gate = gpu_gate(s);", eng.find("IOReturn n1c_submit(")) < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "Submit takes the HUNG gate first");
     expect(eng.find("cs_parse(in, size, &v,") < eng.find("IOLockLock(gCliLock);", eng.find("IOReturn n1c_submit(")), "the chunk is parsed before the lock");
     expect(eng.find("wb_bus + kWbOffsetNativeSeq") != std::string::npos, "the seqno slot address is the WB page + the slot offset");
@@ -678,7 +678,7 @@ static void u12_pins(const std::string &root) {
                "this selector takes the caller's SESSION lock (0.0.627: the per-session successor of the one client lock)");
     }
     const std::string import = fn_body(eng, "IOReturn n1c_bo_import_host(");
-    expect_u("25 selector bodies use the direct Hello guard", count_of(eng, "if (!sess_hello(ref)) return kIOReturnNotReady;"), 25);
+    expect_u("24 selector bodies use the direct Hello guard (QueryInfo enforces hello under sess_lock)", count_of(eng, "if (!sess_hello(ref)) return kIOReturnNotReady;"), 24);
     expect(in_order(import, { "if (!sess_hello(ref)) {", "return kIOReturnNotReady;" }), "BoImportHost also checks Hello using its multiline error path");
     expect_u("every locked selector re-checks the session under the lock (6 + ScanoutAcquire / Register / Release, 0.0.603 + BoImportHost, 0.0.612)", count_of(eng, "closed while we waited for the lock"), 10);
     expect(eng.find("static Session gSess;") != std::string::npos && eng.find("IOFree(ns") == std::string::npos && count_of(eng, "IOMalloc(sizeof(Session))") == 1 && eng.find("IOMallocAligned") == std::string::npos && eng.find("IOFreeAligned") == std::string::npos,
@@ -691,9 +691,9 @@ static void u12_pins(const std::string &root) {
            eng.find("IOFree(mapsFree, sizeof(VaEnt) * kMaxMaps)") != std::string::npos,
            "SESSION TABLES: boUsed, bo, and maps are heap-allocated on open and freed on close/error");
     { const std::string query = fn_body(eng, "IOReturn n1c_query_info(");
-      expect(query.find("sess_lock(") == std::string::npos && query.find("Session *s = sess_peek(ref);") != std::string::npos &&
-             in_order(query, { "IOLockLock(gCliLock);", "c.gmc.vram_alloc.bytes_free()", "IOLockUnlock(gCliLock);" }),
-             "QueryInfo takes a shared allocator snapshot without a session lock"); }
+      expect(query.find("Session *s = sess_lock(ref, true);") != std::string::npos &&
+             in_order(query, { "Session *s = sess_lock(ref, true);", "sess_unlock(s);", "IOLockLock(gCliLock);", "c.gmc.vram_alloc.bytes_free()", "IOLockUnlock(gCliLock);" }),
+             "QueryInfo snapshots session state under sess_lock before taking gCliLock"); }
     expect(eng.find("vram_alloc.free(s->blk") == std::string::npos && eng.find("gPtFree[gPtFreeN++] = s->blk[i]") != std::string::npos &&
            count_of(eng, "vram_alloc.alloc(kArenaBlockBytes") == 2, "PAGE TABLES: blocks return to the per-boot reserve, never to vram_alloc (the two allocs are the reserve's growth and the park root)");
     expect(eng.find("if (!regs_allowed(off, count)") != std::string::npos, "ReadRegs is allowlisted");
@@ -711,7 +711,7 @@ static void u12_pins(const std::string &root) {
     expect_u("the client dispatches 33 selectors including QueryVideo, bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 33);
     expect(cli.find("return kIOReturnBadArgument;   // an unknown selector") != std::string::npos && cli.find("super::externalMethod") == std::string::npos, "an unknown selector never falls through to IOUserClient");
     expect(cli.find("kIOClientPrivilegeAdministrator") != std::string::npos, "root only");
-    expect(cli.find("if (opened) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\")") != std::string::npos && cli.find("amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\")") != std::string::npos, "close runs from clientClose and stop, with this client's session");
+    expect(cli.find("if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\")") != std::string::npos && cli.find("amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\")") != std::string::npos, "close runs atomically from clientClose and stop, with this client's session");
     // the bringup switch, and the default path unchanged
     expect(boot.find("if (type == GARNETN_UC_TYPE) return IOAccelGarnetNativeClient::create(") != std::string::npos, "newUserClient switches on the type");
     expect(boot.find("if (type == GARNETN_UC_TYPE)") < boot.find("auto *uc = OSTypeAlloc(GarnetUserClient);"), "the switch precedes the legacy allocation");
@@ -753,6 +753,31 @@ static void u12_pins(const std::string &root) {
     expect(eng.find("PE_parse_boot_argn(\"garnet-hugepage\"") != std::string::npos, "garnet-hugepage boot-arg kill-switch exists");
     expect(eng.find("bo_alloc_align(p.size, p.align, hugepage_on())") != std::string::npos, "n1c_bo_create uses opportunistic 2 MiB alignment");
     expect_u("CLEAR uses transactional pt_unmap_tx under gCliLock", count_of(eng, "pt_unmap_tx(s->rootPa, vaCanon, pages, mem)"), 1);
+    // VRAM zeroing at BoCreate (unlocked), dedicated clear PT, no lazy GemVa clear, no SDMA_OP_CONST_FILL
+    {
+        const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
+        const std::string gv = fn_body(eng, "IOReturn n1c_gem_va(");
+        expect(in_order(bc, { "IOLockUnlock(gCliLock);", "sess_unlock(s);", "bo_zero_kind(isVis, isDcc)", "bo_zero_sdma_unlocked(", "bo_zero_gfx_pt_unlocked(", "s = sess_lock(ref, true);", "s->bo[h] = b;" }),
+               "n1c_bo_create drops gCliLock and s->lock before zeroing and publishes s->bo[h] only after zero completes");
+        expect(eng.find("bo_gpu_clear_va") == std::string::npos && eng.find("needsGpuClear") == std::string::npos &&
+               gv.find("bo_zero_gfx_pt_unlocked") == std::string::npos,
+               "lazy GemVa GPU clearing is deleted");
+        expect(eng.find("SDMA_OP_CONST_FILL") == std::string::npos, "never uses SDMA_OP_CONST_FILL");
+        const std::string sub = fn_body(eng, "IOReturn n1c_submit(");
+        expect(in_order(sub, { "ScopedPmAccess pm;", "compute_power_note_kcq_submit();", "Session *s = sess_lock(ref, true);" }),
+               "n1c_submit notes compute-power boost for non-WS GFX/compute after ScopedPmAccess and before sess_lock");
+        const std::string initSrc = slurp(root + "/src/garnet/src/amd/amdgpu_init.cpp");
+        expect(count_of(initSrc, "&idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr") == 4u &&
+               initSrc.find("idle_dpm_kcq_busy") == std::string::npos,
+               "compute-power polling uses n1c_rings_busy (GFX + KCQ) so long GFX jobs keep COMPUTE_BIT active");
+        const std::string gfxOffH = slurp(root + "/src/garnet/src/amd/garnet_gfxoff_pure.h");
+        expect(gfxOffH.find("kGfxOffIdleDelayMs = 1000u") != std::string::npos, "kGfxOffIdleDelayMs remains 1000 ms");
+        const std::string regsH = slurp(root + "/src/garnet/src/amd/amdgpu_regs.h");
+        const std::string nbifC = slurp(root + "/src/garnet/src/amd/nbif_v6_3_1.cpp");
+        expect(regsH.find("hdpFlushRemapOff") != std::string::npos &&
+               nbifC.find("amdgpu_hdp_flush_invalidate_cache(dev)") != std::string::npos,
+               "HDP flush offset is cached on DeviceContext and invalidated on NBIF remap");
+    }
     // banned strings in the new files
     const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";   // built at run time: this file must not contain the tokens
     for (const std::string *f : { &eng, &cli, &pure, &abi }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");
@@ -764,26 +789,62 @@ static void u14_gfx12_dcc() {
     expect(dcc_boot_enabled(true, 1u), "garnet-dcc=1 enables DCC");
     expect(!dcc_boot_enabled(true, 0u), "garnet-dcc=0 disables DCC");
 
-    // Scheme B + reverse-reuse policy: BAR0 zero only for visible non-DCC BOs; GPU CP_DMA clear for DCC BOs and hi-pool BOs;
-    // ReBAR visible DCC BOs run GL2 WB/INV before recycling into vram_alloc.
-    expect(bo_needs_bar0_zero(true, false) && !bo_needs_gpu_clear(true, false) && !bo_needs_free_gl2_inv(true, false),
+    // VRAM zero-on-create policy: BAR0 zero for visible non-DCC BOs; SDMA0 linear copy for hi-pool non-DCC BOs;
+    // dedicated kernel clear PT (PTE.DCC=1) for DCC BOs (both ReBAR visible and hi-pool).
+    // ReBAR visible DCC BOs run async GL2 WB/INV before recycling into vram_alloc.
+    expect(bo_zero_kind(true, false) == kBoZeroBar0 && bo_needs_bar0_zero(true, false) && !bo_needs_free_gl2_inv(true, false),
            "visible non-DCC BO uses BAR0 zero only");
-    expect(!bo_needs_bar0_zero(true, true) && bo_needs_gpu_clear(true, true) && bo_needs_free_gl2_inv(true, true),
-           "visible DCC BO (ReBAR) skips BAR0 zero, uses GPU CP_DMA clear, and runs GL2 inv on free");
-    expect(!bo_needs_bar0_zero(false, true) && bo_needs_gpu_clear(false, true) && !bo_needs_free_gl2_inv(false, true),
-           "hi-pool DCC BO uses GPU CP_DMA clear");
-    expect(!bo_needs_bar0_zero(false, false) && bo_needs_gpu_clear(false, false) && !bo_needs_free_gl2_inv(false, false),
-           "hi-pool non-DCC BO uses GPU CP_DMA clear for DCC->non-DCC reverse reuse");
+    expect(bo_zero_kind(true, true) == kBoZeroGfxPt && !bo_needs_bar0_zero(true, true) && bo_needs_free_gl2_inv(true, true),
+           "visible DCC BO (ReBAR) skips BAR0 zero, uses kernel clear PT with PTE.DCC=1, and runs GL2 inv on free");
+    expect(bo_zero_kind(false, true) == kBoZeroGfxPt && !bo_needs_bar0_zero(false, true) && !bo_needs_free_gl2_inv(false, true),
+           "hi-pool DCC BO uses kernel clear PT with PTE.DCC=1");
+    expect(bo_zero_kind(false, false) == kBoZeroSdma && !bo_needs_bar0_zero(false, false) && !bo_needs_free_gl2_inv(false, false),
+           "hi-pool non-DCC BO uses SDMA0 COPY_LINEAR from zero source (with clear-PT fallback)");
 
-    uint8_t needs = 1u; uint64_t cleared = 0ull;
-    bo_gpu_clear_advance(needs, cleared, 0x20000ull, 0x10000ull, 0x10000ull);
-    expect(needs == 1u && cleared == 0ull, "non-zero-start partial map keeps needsGpuClear=1");
-    bo_gpu_clear_advance(needs, cleared, 0x20000ull, 0ull, 0x10000ull);
-    expect(needs == 1u && cleared == 0x10000ull, "first half map advances clearedBytes prefix");
-    bo_gpu_clear_advance(needs, cleared, 0x20000ull, 0x10000ull, 0x10000ull);
-    expect(needs == 0u && cleared == 0x20000ull, "full coverage clears needsGpuClear");
-    bo_gpu_clear_advance(needs, cleared, 0x20000ull, 0ull, 0x10000ull);
-    expect(needs == 0u && cleared == 0x20000ull, "already cleared BO is idempotent");
+    // Sorted VA index parity against brute-force scans across insert/overlap/carve/replace/erase.
+    {
+        static VaEnt maps[512];
+        static uint16_t vaOrder[512];
+        std::memset(maps, 0, sizeof(maps));
+        uint32_t vaCount = 0u, freeHint = 0u, highWater = 0u;
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            const uint64_t va = kVaFirst + static_cast<uint64_t>((i * 37u) % 200u) * 0x20000ull;
+            const uint32_t slot = va_idx_alloc_slot(maps, 512u, freeHint);
+            expect(slot < 512u, "va_idx_alloc_slot finds free slot");
+            expect(va_idx_overlap(maps, vaOrder, vaCount, va, 0x10000ull) < 0, "va_idx_overlap detects disjoint range");
+            va_idx_insert_at(maps, vaOrder, vaCount, highWater, slot, VaEnt{ va, 0x10000ull, 0ull, i + 1u, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE });
+        }
+        expect_u("va_idx holds 200 disjoint intervals in sorted order", vaCount, 200u);
+        for (uint32_t k = 1u; k < vaCount; ++k) {
+            expect(maps[vaOrder[k - 1u]].start + maps[vaOrder[k - 1u]].size <= maps[vaOrder[k]].start,
+                   "vaOrder remains strictly sorted and non-overlapping");
+        }
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            const uint64_t va = kVaFirst + static_cast<uint64_t>((i * 37u) % 200u) * 0x20000ull;
+            const int got = va_idx_find_exact(maps, vaOrder, vaCount, i + 1u, va, 0x10000ull);
+            const int ref = va_find_exact(maps, 512u, i + 1u, va, 0x10000ull);
+            expect(got == ref && got >= 0, "va_idx_find_exact matches brute-force va_find_exact");
+            expect(va_idx_find_covering(maps, vaOrder, vaCount, va + 0x4000ull) == got, "va_idx_find_covering hits interior VA");
+            uint32_t hint = 0u;
+            expect(va_idx_exec_covered_hint(maps, 512u, vaOrder, vaCount, va + 0x1000ull, 0x2000u, &hint), "va_idx_exec_covered_hint passes");
+        }
+        // Middle split via va_idx_carve and replace via va_idx_replace_apply.
+        const uint64_t splitVa = kVaFirst + 0x4000ull;
+        int delta = 0;
+        expect(va_idx_carve(maps, 512u, vaOrder, vaCount, freeHint, highWater, splitVa, 0x4000ull,
+                            [&](uint32_t, int d) { delta += d; }),
+               "va_idx_carve middle-splits interval");
+        expect_u("middle split increases map count by 1 (net +1 handle ref)", vaCount, 201u);
+        expect(delta == 1, "middle split callback notes +1 map reference");
+        expect(va_idx_overlap(maps, vaOrder, vaCount, splitVa, 0x4000ull) < 0, "carved hole has no overlap");
+        expect(va_idx_replace_apply(maps, 512u, vaOrder, vaCount, freeHint, highWater,
+                                    VaEnt{ kVaFirst, 0x40000ull, 0ull, 0u, RDNA4N_VM_PAGE_PRT },
+                                    [&](uint32_t, int d) { delta += d; }),
+               "va_idx_replace_apply replaces spanning range with PRT entry");
+        expect_u("va_idx_prt_stats counts 1 PRT range", va_idx_prt_stats(maps, vaOrder, vaCount).maps, 1u);
+        va_idx_remove_prt(maps, vaOrder, vaCount, freeHint, highWater);
+        expect_u("va_idx_remove_prt clears PRT range", va_idx_prt_stats(maps, vaOrder, vaCount).maps, 0u);
+    }
 
     const Place pDcc = place_decide(0x10000, 0x1000, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS | RDNA4N_GEM_GFX12_DCC);
     expect(pDcc.rc == kOk && pDcc.kind == kPlaceVis && pDcc.hiOk && pDcc.dcc, "VRAM NO_CPU_ACCESS + GFX12_DCC enables Place::dcc");

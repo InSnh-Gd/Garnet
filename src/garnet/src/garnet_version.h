@@ -5,6 +5,6 @@
 #define GARNET_VERSION_H
 
 #define GARNET_KEXT_VERSION_STR "0.1.2"
-#define GARNET_KEXT_BUILD       102u
+#define GARNET_KEXT_BUILD       103u
 
 #endif /* GARNET_VERSION_H */

@@ -68,6 +68,7 @@ struct DeviceContext {
     bool gfxoffPowerQuarantined { false };
     uint32_t smuDriverIfVersion { 0 };
     bool gmcReady  { false };
+    mutable uint32_t hdpFlushRemapOff { 0u }; // cached BAR5 byte offset (0 = unprobed, 0xFFFFFFFF = unavailable)
     DoorbellState doorbell {};   // BAR2 doorbell map (amdgpu_ip.h), filled by the doorbell module
 
     uint64_t vramMC(uint64_t vramByteOffset) const { return vramMcBase + vramByteOffset; }
@@ -226,24 +227,40 @@ static inline void vram_memcpy(const DeviceContext &ctx, uint64_t vram_byte_offs
 
 // ---- HDP flush (host data path coherency) — same registers the reference uses ----
 // Linux flushes through the NBIO-remapped HDP_MEM_COHERENCY_FLUSH_CNTL window
-// (rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL). The reference
-// blind-writes BAR5+0x44000; we read the remap register and only write where
-// the hardware actually points (nothing if the remap is unprogrammed).
+// (rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL). The BAR5 byte
+// offset is probed once and cached on DeviceContext (invalidated whenever NBIO
+// programs/reprograms the remap window, e.g. at bringup or S3 resume).
+static inline void amdgpu_hdp_flush_invalidate_cache(DeviceContext &ctx) {
+    __atomic_store_n(&ctx.hdpFlushRemapOff, 0u, __ATOMIC_RELEASE);
+}
+
 static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
     static bool logged = false;
-    // The remap register's BASE_IDX differs between NBIO generations (2 on most
-    // nbio_v7_x, 0 in the reference's table): read both, use the first plausible.
-    uint32_t remap = 0xFFFFFFFFu, r2 = 0xFFFFFFFFu, r0 = 0xFFFFFFFFu;
-    // NBIO base[0] is legitimately 0 on this card (isResolved() treats 0 as unresolved), so key on idx 2.
-    if (ctx.ip.isResolved(IPBlock::NBIO, 2))
-        r2 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
-    if (ctx.ip.isResolved(IPBlock::NBIO, 0))
-        r0 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
-    auto plausible = [&](uint32_t v) { return v != 0 && v != 0xFFFFFFFFu && (v & 3) == 0 && (size_t)v + 4 <= ctx.rmmioSize; };
-    remap = plausible(r2) ? r2 : (plausible(r0) ? r0 : 0);
-    const bool usable = remap != 0;
-    if (!logged) { logged = true; IOLog("Garnet: hdp: REMAP_HDP_MEM_FLUSH_CNTL idx2=0x%08x idx0=0x%08x -> %s (0x%x)\n", r2, r0, usable ? "flush via remap window" : "no flush window; HDP flush writes skipped", remap); }
-    if (usable) ctx.rmmio[remap / 4] = 0;
+    uint32_t cached = __atomic_load_n(&ctx.hdpFlushRemapOff, __ATOMIC_ACQUIRE);
+    if (cached == 0u) {
+        // The remap register's BASE_IDX differs between NBIO generations (2 on most
+        // nbio_v7_x, 0 in the reference's table): read both once, use the first plausible.
+        uint32_t r2 = 0xFFFFFFFFu, r0 = 0xFFFFFFFFu;
+        // NBIO base[0] is legitimately 0 on this card (isResolved() treats 0 as unresolved), so key on idx 2.
+        if (ctx.ip.isResolved(IPBlock::NBIO, 2))
+            r2 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
+        if (ctx.ip.isResolved(IPBlock::NBIO, 0))
+            r0 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
+        auto plausible = [&](uint32_t v) { return v != 0 && v != 0xFFFFFFFFu && (v & 3) == 0 && (size_t)v + 4 <= ctx.rmmioSize; };
+        const uint32_t remap = plausible(r2) ? r2 : (plausible(r0) ? r0 : 0u);
+        cached = (remap != 0u) ? remap : 0xFFFFFFFFu;
+        __atomic_store_n(&ctx.hdpFlushRemapOff, cached, __ATOMIC_RELEASE);
+        if (!logged || remap != 0u) {
+            if (!logged) {
+                logged = true;
+                IOLog("Garnet: hdp: REMAP_HDP_MEM_FLUSH_CNTL idx2=0x%08x idx0=0x%08x -> %s (0x%x)\n",
+                      r2, r0, remap != 0u ? "flush via remap window" : "no flush window; HDP flush writes skipped", remap);
+            }
+        }
+    }
+    if (cached != 0xFFFFFFFFu && ctx.rmmio && (size_t)cached + 4 <= ctx.rmmioSize) {
+        ctx.rmmio[cached / 4] = 0;
+    }
     (void)RREG32(ctx, 0x0DE3);   // read-back barrier the reference relies on
 }
 

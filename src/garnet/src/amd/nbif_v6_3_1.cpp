@@ -503,6 +503,7 @@ kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev) {
     kern_return_t k = nbif_commit(dev, kRegRemapHdpMem, aMem, beforeMem, memVal,
                                   BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL__ADDRESS_MASK);
     if (k != kIOReturnSuccess) kr = k;
+    amdgpu_hdp_flush_invalidate_cache(dev);
 
     NbifAddr aReg;
     uint32_t beforeReg = 0;

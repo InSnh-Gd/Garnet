@@ -232,6 +232,11 @@ struct GarnetDriver : OSObject {
 	rdna4sleep::State sleepState;
 	uint32_t thmTelemetryReady = 0u;
 	uint32_t thmBaseDword = 0u;
+	uint32_t thmQuiesceCalls = 0u;
+	void quiesceThermalTelemetry() {
+		__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_SEQ_CST);
+		++thmQuiesceCalls;
+	}
 	void logPciSleepState(const char *) {}
 	static IOReturn sleepWakeCallback(void *, void *, UInt32, IOService *, void *, vm_size_t);
 	amdgpu::DeviceContext *deviceContext() { return &dev; }
@@ -573,6 +578,8 @@ static void dmubHandoffSuspend() {
 	++dmubSuspendCalls;
 	dmubSuspendedBeforeSmu = gBringup.smu.postWake && (!wakeTransition || wakeTransition->systemAck == 0);
 }
+static void autoSecondarySuspendForS3(GarnetDriver *) {}
+static void autoSecondaryResumeFromS3(GarnetDriver *) {}
 }
 
 #include "primary_vbl_actual.inc"

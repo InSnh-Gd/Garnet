@@ -78,10 +78,10 @@ inline bool video_helper_name(const char *name) {
 constexpr bool selector_allowed_for_app(uint32_t sel, bool videoHelper = false) {
     return sel == (uint32_t)RDNA4N_SEL_HELLO || sel == (uint32_t)RDNA4N_SEL_QUERYINFO ||
            (sel >= (uint32_t)RDNA4N_SEL_BOCREATE && sel <= (uint32_t)RDNA4N_SEL_WAITSEQ) || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST ||
-           (!videoHelper && (sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL)) ||
+           (!videoHelper && (sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY || sel == (uint32_t)RDNA4N_SEL_BUFFER_FILL ||
+                             sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP)) ||
            sel == (uint32_t)RDNA4N_SEL_QUERY_VIDEO ||
-           sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP ||
-           sel == (uint32_t)RDNA4N_SEL_BUFFER_COPY_APP;
+           sel == (uint32_t)RDNA4N_SEL_BOCREATE_APP || sel == (uint32_t)RDNA4N_SEL_BO_IMPORT_HOST_APP;
 }
 
 // ---- who may call what (0.0.612 review items B and E) -------------------------------------------------------------------------------------

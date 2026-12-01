@@ -14,6 +14,128 @@ static uint64_t gHostPhysMem;
 static volatile UInt32 gHostPhysLatch;
 static volatile uint32_t gLiveUserBar0MmapCount;
 
+// Deferred VRAM reclaim queue for ReBAR visible-pool DCC BOs awaiting async GL2 WB/INV retirement.
+// All fields guarded by gCliLock.
+constexpr uint32_t kMaxDeferVram = 256u;
+struct DeferVram {
+    VRAMAllocation a;
+    uint64_t       retireSeq;
+    uint8_t        budgeted;
+    uint8_t        visCounted;
+    bool           hi;
+};
+static DeferVram gDeferVram[kMaxDeferVram];
+static uint32_t  gDeferVramN = 0u;
+
+// Kernel-owned zeroed visible VRAM source page for SDMA0 COPY_LINEAR zeroing of non-DCC hi-pool BOs.
+constexpr uint64_t kZeroSrcBytes = 1ull << 20;   // 1 MiB (<= 4 MiB SDMA linear copy packet limit)
+static VRAMAllocation gZeroSrc {};
+static bool           gZeroSrcHave = false;
+static uint32_t       gZeroSdmaFenceSeq = 0x5A300001u;
+
+void n1c_drain_deferred_vram_locked(bool waitAll) {
+    if (gDeferVramN == 0u || gCtx == nullptr) return;
+    const uint64_t em = emitted_now();
+    const uint64_t reNow = retired_now(em);
+    const uint64_t re = (waitAll && !hung_now() && reNow >= em) ? ~0ull : reNow;
+    uint32_t wr = 0u;
+    for (uint32_t i = 0u; i < gDeferVramN; i++) {
+        const DeferVram &d = gDeferVram[i];
+        if (d.retireSeq <= re) {
+            if (d.hi) {
+                if (gCtx->gmc.vram_alloc_hi.is_inited()) gCtx->gmc.vram_alloc_hi.free(d.a);
+            } else {
+                if (gCtx->gmc.vram_alloc.is_inited()) gCtx->gmc.vram_alloc.free(d.a);
+            }
+            if (d.budgeted != 0u) gVramOthers = gVramOthers >= d.a.size ? gVramOthers - d.a.size : 0ull;
+            if (d.visCounted != 0u) gVisOthers = gVisOthers >= d.a.size ? gVisOthers - d.a.size : 0ull;
+        } else {
+            if (wr != i) gDeferVram[wr] = d;
+            wr++;
+        }
+    }
+    gDeferVramN = wr;
+}
+
+static bool defer_vram_push_locked(const VRAMAllocation &a, uint64_t retireSeq,
+                                   uint8_t budgeted, uint8_t visCounted, bool hi) {
+    n1c_drain_deferred_vram_locked(false);
+    if (gDeferVramN >= kMaxDeferVram) return false;
+    gDeferVram[gDeferVramN++] = DeferVram{ a, retireSeq, budgeted, visCounted, hi };
+    return true;
+}
+
+static bool ensure_zero_src(uint64_t *mcOut, uint64_t *sizeOut) {
+    if (gCtx == nullptr || gCtx->dev == nullptr) return false;
+    IOLockLock(gCliLock);
+    if (!gZeroSrcHave) {
+        VRAMAllocation a {};
+        if (gCtx->gmc.vram_alloc.is_inited() && gCtx->gmc.vram_alloc.alloc(kZeroSrcBytes, 65536ull, &a)) {
+            if (rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, gCtx->dev->vramLimit,
+                                              gCtx->dev->bar0Size, gCtx->dev->vramSizeBytes)) {
+                bar0_memset_vram(*gCtx->dev, a.gpu_va - gCtx->gmc.vram_start, 0, a.size);
+                amdgpu_hdp_flush(*gCtx->dev);
+                gZeroSrc = a;
+                gZeroSrcHave = true;
+            } else {
+                gCtx->gmc.vram_alloc.free(a);
+            }
+        }
+    }
+    const bool ok = gZeroSrcHave;
+    if (ok) { *mcOut = gZeroSrc.gpu_va; *sizeOut = gZeroSrc.size; }
+    IOLockUnlock(gCliLock);
+    return ok;
+}
+
+void n1c_s3_rezero_sdma_src(BringupContext &ctx) {
+    if (!gZeroSrcHave || ctx.dev == nullptr) return;
+    bar0_memset_vram(*ctx.dev, gZeroSrc.gpu_va - ctx.gmc.vram_start, 0, gZeroSrc.size);
+    amdgpu_hdp_flush(*ctx.dev);
+}
+
+// Zero a non-DCC hi-pool BO via SDMA0 COPY_LINEAR from gZeroSrc (never constant-fill).
+// Caller holds ScopedPmAccess and NO Session::lock / gCliLock.
+static bool bo_zero_sdma_unlocked(uint64_t dstMc, uint64_t bytes) {
+    if (gCtx == nullptr || gCtx->dev == nullptr || bytes == 0ull) return false;
+    const SDMAInstance &s0 = gCtx->sdma.instance[0];
+    if (!s0.inited || !s0.enabled || s0.dma_unconfirmed) return false;
+    uint64_t srcMc = 0ull, srcSize = 0ull;
+    if (!ensure_zero_src(&srcMc, &srcSize) || srcSize == 0ull) return false;
+    if (srcSize > garnets3::kSdmaCopyPacketBytes) srcSize = garnets3::kSdmaCopyPacketBytes;
+    for (uint64_t off = 0ull; off < bytes;) {
+        const uint64_t rem = bytes - off;
+        const uint32_t chunk = static_cast<uint32_t>(rem > srcSize ? srcSize : rem);
+        uint32_t seq = __atomic_add_fetch(&gZeroSdmaFenceSeq, 1u, __ATOMIC_RELAXED);
+        if (seq == 0u) seq = __atomic_add_fetch(&gZeroSdmaFenceSeq, 1u, __ATOMIC_RELAXED);
+        if (rdna4_sdma_copy_linear_sync(srcMc, dstMc + off, chunk, seq, 2000u) != 0u) return false;
+        off += chunk;
+    }
+    return true;
+}
+
+static inline uint32_t bo_find_free_handle(const Session *s) {
+    const uint32_t start = (s->boFreeHint >= 1u && s->boFreeHint < RDNA4N_MAX_BOS) ? s->boFreeHint : 1u;
+    const uint32_t h = lowest_free(s->boUsed, start, RDNA4N_MAX_BOS - 1);
+    if (h != 0u || start == 1u) return h;
+    return lowest_free(s->boUsed, 1u, start - 1u);
+}
+
+static inline void bo_note_allocated(Session *s, uint32_t h) {
+    s->boUsed[h] = 1;
+    s->nBos++;
+    if (h > s->boHighWater) s->boHighWater = h;
+    if (h == s->boFreeHint) s->boFreeHint = (h + 1u < RDNA4N_MAX_BOS) ? (h + 1u) : 1u;
+}
+
+static inline bool bo_has_live_gpu_ref(const Session *s, uint32_t h) {
+    if (s->bo[h].mapCount != 0u) return true;
+    for (uint32_t i = 0; i < RDNA4N_FENCE_SLOTS; i++) {
+        if (s->fslot[i].used && s->fslot[i].handle == h) return true;
+    }
+    return false;
+}
+
 // ---- 3.5: dynamic host-system cap --------------------------------------------------------------------------------------------------------------------------
 // Latch boot_args.PhysicalMemorySize once via PE_state; 0 falls back to kSysGlobalCap. The cap is never VRAM-derived.
 uint64_t host_physmem_bytes() {
@@ -76,10 +198,11 @@ static IOReturn gtt_alloc_pages(uint64_t size, uint64_t maxBo, IOBufferMemoryDes
     *mdOut = gmd; *pagesOut = pages; *countOut = (uint32_t)nPages;
     return kIOReturnSuccess;
 }
-// The VRAM a BO held goes back to its pool: take it off the budget too (0.0.627). Caller holds gCliLock.
+// The VRAM a BO held goes back to its pool: take it off the budget too (charge/release actual a.size). Caller holds gCliLock.
 static inline void budget_release(Bo &b) {
-    if (b.budgeted != 0u) { gVramOthers = gVramOthers >= b.size ? gVramOthers - b.size : 0ull; b.budgeted = 0u; }
-    if (b.visCounted != 0u) { gVisOthers = gVisOthers >= b.size ? gVisOthers - b.size : 0ull; b.visCounted = 0u; }   // 0.0.641
+    const uint64_t charged = b.a.size != 0ull ? b.a.size : b.size;
+    if (b.budgeted != 0u) { gVramOthers = gVramOthers >= charged ? gVramOthers - charged : 0ull; b.budgeted = 0u; }
+    if (b.visCounted != 0u) { gVisOthers = gVisOthers >= charged ? gVisOthers - charged : 0ull; b.visCounted = 0u; }   // 0.0.641
 }
 // 0.0.629 (R4): the GTT pages / host import of a BO were really freed (released, never leaked): off the global total. Caller holds gCliLock.
 static inline void sys_release(Bo &b) { if (b.sysCounted != 0u) { gSysHeld = gSysHeld >= b.size ? gSysHeld - b.size : 0ull; b.sysCounted = 0u; } }
@@ -121,9 +244,11 @@ void bo_release(Session *s, uint32_t h, RelMode mode) {
     } else if (mode == kRelNormal) {
         bool touched = false;
         PtMem mem{ s };
-        for (uint32_t i = 0; i < kMaxMaps; i++) {
-            const VaEnt &e = s->maps[i];
-            if (va_ent_used(e) && e.handle == h) { pt_unmap(s->rootPa, e.start, e.size / kPage, mem); touched = true; }
+        if (b.mapCount != 0u) {
+            for (uint32_t i = 0u; i < s->vaCount; i++) {
+                const VaEnt &e = s->maps[s->vaOrder[i]];
+                if (va_ent_used(e) && e.handle == h) { pt_unmap(s->rootPa, e.start, e.size / kPage, mem); touched = true; }
+            }
         }
         bool memOk = true;   // review item D: false once a TLB flush did not acknowledge (HUNG): the memory of this BO is then leaked, like the HUNG leak
         if (touched) { amdgpu_hdp_flush(*gCtx->dev); memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s)) && memOk; }
@@ -149,12 +274,14 @@ void bo_release(Session *s, uint32_t h, RelMode mode) {
         for (uint32_t i = 0; i < RDNA4N_FENCE_SLOTS; i++) if (s->fslot[i].used && s->fslot[i].handle == h) s->fslot[i].used = 0;
     }
     if (b.kind == kBoVis && mode != kRelLeak) n1c_note_bar0_mmap_changed();
-    va_remove_handle(s->maps, kMaxMaps, h);
+    if (b.mapCount != 0u) (void)va_idx_remove_handle(s->maps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater, h);
     if (b.kind == kBoGtt) s->gttUsed -= b.size;
     else if (b.kind == kBoHost) s->importedBytes = import_after_free(s->importedBytes, b.size);   // 0.0.612 (a leaked host BO: its pages stay wired, only the software record goes)
     else s->vramBytes -= b.size;
     s->nBos--;
     s->boUsed[h] = 0;
+    if (h < s->boFreeHint || s->boFreeHint == 0u) s->boFreeHint = h;
+    while (s->boHighWater > 0u && s->boUsed[s->boHighWater] == 0u) s->boHighWater--;
     memset(&b, 0, sizeof(b));
 }
 
@@ -210,94 +337,186 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     DeviceContext &dev = *gCtx->dev;
     IOReturn rc = (IOReturn)gpu_gate(s);
     const bool multi = multi_on();
-    IOLockLock(gCliLock);   // the VRAM pools and the budget are shared
-    do {
-        if (rc != kIOReturnSuccess) break;
-        const uint32_t h = lowest_free(s->boUsed, 1, RDNA4N_MAX_BOS - 1);
-        if (h == 0) { rc = kIOReturnNoResources; break; }
-        Bo b {};
-        b.uc = p.uc; b.dcc = p.dcc && dcc_on(); b.size = p.size;
-        uint32_t placed = RDNA4N_GEM_DOMAIN_GTT, bits = 0;
-        if (p.kind == kPlaceVis) {
-            // 0.0.627 (G2): non-WindowServer sessions together stay within the shared allowance (switch ON; always true with it OFF).
-            // 2.1: pools, free bytes and page-table blocks from the same snapshot (gCliLock is already held here).
-            const uint64_t poolTotal = rdna4native::g2::sat_add(gCtx->gmc.vram_alloc.size(), gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.size() : 0ull);
-            const uint64_t poolFree = rdna4native::g2::sat_add(gCtx->gmc.vram_alloc.bytes_free(), gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull);
-            const uint64_t ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);
-            if (!rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)) {
-                N1C_LOG("BoCreate refused (NoMemory): slot %u is over the shared VRAM allowance for non-WindowServer sessions (%llu MiB held of %llu MiB, %llu KiB asked)", s->slot,
-                        (unsigned long long)(gVramOthers >> 20), (unsigned long long)(rdna4native::g2::app_vram_cap(poolTotal, poolFree, gVramOthers, ptHeld) >> 20), (unsigned long long)(p.size >> 10));
-                rc = kIOReturnNoMemory; break;
-            }
-            VRAMAllocation a {};
-            // 0.0.641 (G4 review) + small-BAR WS fix: on small BAR (!fullBar), ALL NO_CPU_ACCESS BOs (WindowServer and apps alike) go to the hi pool FIRST so ~200 MiB visible VRAM
-            // stays free for scanout, CPU-mapped BOs, descriptor pools and GPU page tables (PtMem); with apps ON, non-WindowServer CPU-visible placements stay under appvis_cap() (default 64 MiB).
-            // On a full-BAR (> 1 GiB) boot, visible pool is nearly all usable VRAM (hi pool is tiny), so hi_first and appvis_active both stay OFF while g2::app_vram_budget_ok still binds.
-            const bool fullBar = rdna4rebar::is_full_bar_aperture(dev.bar0Size, dev.vramLimit);
-            const bool appsNow = rdna4native::g4::appvis_active(apps_on(), fullBar);
-            // Opportunistic 2 MiB alignment only for exact 2 MiB multiples (zero rounding waste in VRAMBumpAllocator); falls back to p.align on fragmentation.
-            const uint64_t hugeAlign = rdna4native::s1c::bo_alloc_align(p.size, p.align, hugepage_on());
-            bool got = false;
-            bool hiDone = rdna4native::g4::hi_first(fullBar, p.hiOk) && gCtx->gmc.vram_alloc_hi.is_inited() &&
-                          ((hugeAlign > p.align && gCtx->gmc.vram_alloc_hi.alloc(p.size, hugeAlign, &a)) ||
-                           gCtx->gmc.vram_alloc_hi.alloc(p.size, p.align, &a));
-            if (!hiDone) {
-                if (!rdna4native::g4::appvis_ok(appsNow, s->ws, gVisOthers, p.size, appsNow ? appvis_cap() : 0ull)) {
-                    N1C_LOG("BoCreate refused (NoMemory): slot %u is over the visible-VRAM cap for non-WindowServer sessions (%llu KiB held of %llu MiB, %llu KiB asked)", s->slot,
-                            (unsigned long long)(gVisOthers >> 10), (unsigned long long)(appvis_cap() >> 20), (unsigned long long)(p.size >> 10));
+    if (p.kind == kPlaceVis) {
+        // Reserve physical VRAM + budget under locks, drop BOTH gCliLock and s->lock to zero
+        // without blocking other sessions, then re-lock to publish the handle only after zeroing completes.
+        VRAMAllocation a {};
+        const bool isDcc = p.dcc && dcc_on();
+        bool isVis = false, budgeted = false, visCounted = false, allocated = false;
+        const uint32_t vramSeq0 = s->id;
+        for (uint32_t attempt = 0u; attempt < 2u && !allocated; attempt++) {
+            uint64_t waitDeferSeq = 0ull;
+            rc = (IOReturn)gpu_gate(s);
+            IOLockLock(gCliLock);
+            do {
+                if (rc != kIOReturnSuccess) break;
+                n1c_drain_deferred_vram_locked(false);
+                if (bo_find_free_handle(s) == 0u) { rc = kIOReturnNoResources; break; }
+                const uint64_t poolTotal = rdna4native::g2::sat_add(gCtx->gmc.vram_alloc.size(), gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.size() : 0ull);
+                const uint64_t poolFree = rdna4native::g2::sat_add(gCtx->gmc.vram_alloc.bytes_free(), gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull);
+                const uint64_t ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);
+                if (!rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)) {
+                    N1C_LOG("BoCreate refused (NoMemory): slot %u is over the shared VRAM allowance for non-WindowServer sessions (%llu MiB held of %llu MiB, %llu KiB asked)", s->slot,
+                            (unsigned long long)(gVramOthers >> 20), (unsigned long long)(rdna4native::g2::app_vram_cap(poolTotal, poolFree, gVramOthers, ptHeld) >> 20), (unsigned long long)(p.size >> 10));
                     rc = kIOReturnNoMemory; break;
                 }
-                if (hugeAlign > p.align && gCtx->gmc.vram_alloc.alloc(p.size, hugeAlign, &a)) {
-                    if (rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, dev.vramLimit, dev.bar0Size, dev.vramSizeBytes))
-                        got = true;
-                    else
-                        gCtx->gmc.vram_alloc.free(a);
-                }
-                if (!got) {
-                    got = gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a);
-                    if (got) {
-                        if (!rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, dev.vramLimit, dev.bar0Size, dev.vramSizeBytes)) { gCtx->gmc.vram_alloc.free(a); got = false; }
+                const bool fullBar = rdna4rebar::is_full_bar_aperture(dev.bar0Size, dev.vramLimit);
+                const bool appsNow = rdna4native::g4::appvis_active(apps_on(), fullBar);
+                const uint64_t hugeAlign = rdna4native::s1c::bo_alloc_align(p.size, p.align, hugepage_on());
+                bool got = false;
+                bool hiDone = rdna4native::g4::hi_first(fullBar, p.hiOk) && gCtx->gmc.vram_alloc_hi.is_inited() &&
+                              ((hugeAlign > p.align && gCtx->gmc.vram_alloc_hi.alloc(p.size, hugeAlign, &a)) ||
+                               gCtx->gmc.vram_alloc_hi.alloc(p.size, p.align, &a));
+                if (!hiDone) {
+                    if (!rdna4native::g4::appvis_ok(appsNow, s->ws, gVisOthers, p.size, appsNow ? appvis_cap() : 0ull)) {
+                        N1C_LOG("BoCreate refused (NoMemory): slot %u is over the visible-VRAM cap for non-WindowServer sessions (%llu KiB held of %llu MiB, %llu KiB asked)", s->slot,
+                                (unsigned long long)(gVisOthers >> 10), (unsigned long long)(appvis_cap() >> 20), (unsigned long long)(p.size >> 10));
+                        rc = kIOReturnNoMemory; break;
+                    }
+                    if (hugeAlign > p.align && gCtx->gmc.vram_alloc.alloc(p.size, hugeAlign, &a)) {
+                        if (rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, dev.vramLimit, dev.bar0Size, dev.vramSizeBytes))
+                            got = true;
+                        else
+                            gCtx->gmc.vram_alloc.free(a);
+                    }
+                    if (!got) {
+                        got = gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a);
+                        if (got && !rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, dev.vramLimit, dev.bar0Size, dev.vramSizeBytes)) {
+                            gCtx->gmc.vram_alloc.free(a); got = false;
+                        }
+                    }
+                    if (got && a.size > p.size && !rdna4native::g4::appvis_ok(appsNow, s->ws, gVisOthers, a.size, appsNow ? appvis_cap() : 0ull)) {
+                        gCtx->gmc.vram_alloc.free(a); got = false;
+                        if (!p.hiOk) { rc = kIOReturnNoMemory; break; }
                     }
                 }
-            }
-            if (got) {
-                b.kind = kBoVis; b.a = a; b.mc = a.gpu_va;
-                const bool bar0Zero = rdna4native::s1c::bo_needs_bar0_zero(true, b.dcc);
-                if (bar0Zero) {
-                    bar0_memset_vram(dev, a.gpu_va - gCtx->gmc.vram_start, 0, a.size);
-                    amdgpu_hdp_flush(dev);
+                if (got) {
+                    isVis = true;
+                } else if (hiDone || (p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited() &&
+                                      ((hugeAlign > p.align && gCtx->gmc.vram_alloc_hi.alloc(p.size, hugeAlign, &a)) ||
+                                       gCtx->gmc.vram_alloc_hi.alloc(p.size, p.align, &a)))) {
+                    isVis = false;
+                } else {
+                    rc = kIOReturnNoMemory; break;
                 }
-                b.needsGpuClear = rdna4native::s1c::bo_needs_gpu_clear(true, b.dcc) ? 1u : 0u;
-                placed = RDNA4N_GEM_DOMAIN_VRAM; bits = (b.dcc ? 0u : RDNA4N_PLACED_CPU_MAPPABLE) | (bar0Zero ? RDNA4N_PLACED_ZEROED : 0u);
-                if (rdna4native::g4::appvis_counts(appsNow, s->ws, true)) { b.visCounted = 1u; gVisOthers += p.size; }
-            } else if (hiDone || (p.hiOk && gCtx->gmc.vram_alloc_hi.is_inited() &&
-                                  ((hugeAlign > p.align && gCtx->gmc.vram_alloc_hi.alloc(p.size, hugeAlign, &a)) ||
-                                   gCtx->gmc.vram_alloc_hi.alloc(p.size, p.align, &a)))) {
-                b.kind = kBoHi; b.a = a; b.mc = a.gpu_va;
-                b.needsGpuClear = rdna4native::s1c::bo_needs_gpu_clear(false, b.dcc) ? 1u : 0u;
-                placed = RDNA4N_GEM_DOMAIN_VRAM; bits = RDNA4N_PLACED_HI_POOL;
-            } else { rc = kIOReturnNoMemory; break; }
-            if (multi && !s->ws) { b.budgeted = 1u; gVramOthers += p.size; }
-        } else {
-            if (!session_unchanged(seq0, s->id) || multi != multi0 || s->ws != ws0) { rc = kIOReturnNotReady; break; }
-            if (p.size > s->gttMaxBo || would_exceed(s->gttUsed, p.size, s->gttCap)) { rc = kIOReturnNoMemory; break; }
-            b.kind = kBoGtt; b.gmd = gmd; b.hpages = gpages; b.hpageCount = gpageCount;
-            s->gttUsed += p.size;
-            if (multi) {
-                if (s->ws) { b.sysCounted = 1u; gSysHeld = rdna4native::g2::sat_add(gSysHeld, p.size); }
-                else {
-                    const rdna4native::g2::HostCommit hc = rdna4native::g2::host_commit(gSysHeld, gSysPending, p.size);
-                    gSysHeld = hc.held; gSysPending = hc.pending;
-                    gttReserved = false;
-                    b.sysCounted = 1u;
+                // Charge actual allocator span a.size (matches VRAMBumpAllocator rounding) and verify budget.
+                if (a.size > p.size && !rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, a.size, poolTotal, poolFree, ptHeld)) {
+                    if (isVis) gCtx->gmc.vram_alloc.free(a); else gCtx->gmc.vram_alloc_hi.free(a);
+                    rc = kIOReturnNoMemory; break;
+                }
+                if (isVis && rdna4native::g4::appvis_counts(appsNow, s->ws, true)) { visCounted = true; gVisOthers += a.size; }
+                if (multi && !s->ws) { budgeted = true; gVramOthers += a.size; }
+                allocated = true;
+            } while (false);
+            if (!allocated && attempt == 0u && rc == kIOReturnNoMemory && gDeferVramN > 0u) {
+                for (uint32_t i = 0u; i < gDeferVramN; i++) {
+                    if (gDeferVram[i].retireSeq > waitDeferSeq) waitDeferSeq = gDeferVram[i].retireSeq;
                 }
             }
-            gttTaken = true;
-            bits = RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED;
+            IOLockUnlock(gCliLock);
+            sess_unlock(s);
+            if (!allocated && waitDeferSeq != 0ull) {
+                if (wait_kernel_seq(waitDeferSeq) != kOk) return kIOReturnNoMemory;
+                s = sess_lock(ref, true);
+                if (s == nullptr || !session_unchanged(vramSeq0, s->id)) {
+                    if (s != nullptr) sess_unlock(s);
+                    return kIOReturnNotReady;
+                }
+                continue;
+            }
+            break;
         }
-        if (b.kind != kBoGtt) s->vramBytes += p.size;
-        s->bo[h] = b; s->boUsed[h] = 1; s->nBos++;
-        out[0] = h; out[1] = p.size; out[2] = placed; out[3] = bits;
+        if (!allocated) return rc;
+
+        // Zero VRAM UNLOCKED (neither gCliLock nor s->lock held; ScopedPmAccess still held).
+        uint32_t zeroRc = kOk;
+        const BoZeroKind zk = bo_zero_kind(isVis, isDcc);
+        if (zk == kBoZeroBar0) {
+            bar0_memset_vram(dev, a.gpu_va - gCtx->gmc.vram_start, 0, a.size);
+            amdgpu_hdp_flush(dev);
+        } else if (zk == kBoZeroSdma) {
+            if (!bo_zero_sdma_unlocked(a.gpu_va, a.size)) {
+                zeroRc = bo_zero_gfx_pt_unlocked(a.gpu_va, a.size, false);
+            }
+        } else {
+            zeroRc = bo_zero_gfx_pt_unlocked(a.gpu_va, a.size, true);
+        }
+
+        auto rollbackVramLocked = [&]() {
+            if (isVis) gCtx->gmc.vram_alloc.free(a); else gCtx->gmc.vram_alloc_hi.free(a);
+            if (budgeted) gVramOthers = gVramOthers >= a.size ? gVramOthers - a.size : 0ull;
+            if (visCounted) gVisOthers = gVisOthers >= a.size ? gVisOthers - a.size : 0ull;
+        };
+
+        if (zeroRc != kOk) {
+            IOLockLock(gCliLock);
+            rollbackVramLocked();
+            IOLockUnlock(gCliLock);
+            return (IOReturn)zeroRc;
+        }
+
+        s = sess_lock(ref, true);
+        if (s == nullptr || !session_unchanged(vramSeq0, s->id)) {
+            if (s != nullptr) sess_unlock(s);
+            IOLockLock(gCliLock);
+            rollbackVramLocked();
+            IOLockUnlock(gCliLock);
+            return kIOReturnNotReady;
+        }
+        const uint32_t gate2 = gpu_gate(s);
+        IOLockLock(gCliLock);
+        uint32_t h = 0u;
+        if (gate2 != kOk) {
+            rc = (IOReturn)gate2;
+            rollbackVramLocked();
+        } else if ((h = bo_find_free_handle(s)) == 0u) {
+            rc = kIOReturnNoResources;
+            rollbackVramLocked();
+        } else {
+            Bo b {};
+            b.kind = isVis ? kBoVis : kBoHi;
+            b.uc = p.uc;
+            b.dcc = isDcc;
+            b.size = p.size;
+            b.mc = a.gpu_va;
+            b.a = a;
+            b.budgeted = budgeted ? 1u : 0u;
+            b.visCounted = visCounted ? 1u : 0u;
+            s->vramBytes += p.size;
+            s->bo[h] = b;
+            bo_note_allocated(s, h);
+            const uint32_t bits = (isVis ? (isDcc ? 0u : RDNA4N_PLACED_CPU_MAPPABLE) : RDNA4N_PLACED_HI_POOL) | RDNA4N_PLACED_ZEROED;
+            out[0] = h; out[1] = p.size; out[2] = RDNA4N_GEM_DOMAIN_VRAM; out[3] = bits;
+            rc = kIOReturnSuccess;
+        }
+        IOLockUnlock(gCliLock);
+        sess_unlock(s);
+        return rc;
+    }
+    IOLockLock(gCliLock);   // the GTT budget is shared
+    do {
+        if (rc != kIOReturnSuccess) break;
+        const uint32_t h = bo_find_free_handle(s);
+        if (h == 0) { rc = kIOReturnNoResources; break; }
+        Bo b {};
+        b.uc = p.uc; b.dcc = false; b.size = p.size;
+        if (!session_unchanged(seq0, s->id) || multi != multi0 || s->ws != ws0) { rc = kIOReturnNotReady; break; }
+        if (p.size > s->gttMaxBo || would_exceed(s->gttUsed, p.size, s->gttCap)) { rc = kIOReturnNoMemory; break; }
+        b.kind = kBoGtt; b.gmd = gmd; b.hpages = gpages; b.hpageCount = gpageCount;
+        s->gttUsed += p.size;
+        if (multi) {
+            if (s->ws) { b.sysCounted = 1u; gSysHeld = rdna4native::g2::sat_add(gSysHeld, p.size); }
+            else {
+                const rdna4native::g2::HostCommit hc = rdna4native::g2::host_commit(gSysHeld, gSysPending, p.size);
+                gSysHeld = hc.held; gSysPending = hc.pending;
+                gttReserved = false;
+                b.sysCounted = 1u;
+            }
+        }
+        gttTaken = true;
+        s->bo[h] = b;
+        bo_note_allocated(s, h);
+        out[0] = h; out[1] = p.size; out[2] = RDNA4N_GEM_DOMAIN_GTT; out[3] = RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED;
     } while (false);
     IOLockUnlock(gCliLock);
     sess_unlock(s);
@@ -369,9 +588,25 @@ bool n1c_vram_alloc_excl_at(BringupContext &ctx, uint64_t gpuVa, uint64_t bytes,
     return ok;
 }
 void n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a) {
-    if (a.size == 0 || gCliLock == nullptr) return;
+    if (a.size == 0 || lazy_lock(&gCliLock) == nullptr) return;
     IOLockLock(gCliLock);
     if (ctx.gmc.vram_alloc.is_inited()) ctx.gmc.vram_alloc.free(a);
+    IOLockUnlock(gCliLock);
+}
+bool n1c_vram_alloc_hi_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out) {
+    if (!out || bytes == 0 || !ctx.dev || lazy_lock(&gCliLock) == nullptr) return false;
+    bool ok = false;
+    IOLockLock(gCliLock);
+    if (ctx.gmc.vram_alloc_hi.is_inited() && ctx.gmc.vram_alloc_hi.alloc(bytes, align, out)) {
+        ok = true;
+    }
+    IOLockUnlock(gCliLock);
+    return ok;
+}
+void n1c_vram_free_hi_excl(BringupContext &ctx, const VRAMAllocation &a) {
+    if (a.size == 0 || lazy_lock(&gCliLock) == nullptr) return;
+    IOLockLock(gCliLock);
+    if (ctx.gmc.vram_alloc_hi.is_inited()) ctx.gmc.vram_alloc_hi.free(a);
     IOLockUnlock(gCliLock);
 }
 
@@ -427,18 +662,36 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {
                     (unsigned long long)(b0.size >> 10), b0.vmd->getRetainCount());
             rc = (IOReturn)mrc;
         } else {
+            const bool needWait = bo_has_live_gpu_ref(s, h);
             if (hung_now()) m = kRelLeak;                                    // HUNG: drop the handle, leak the memory and the PTEs, succeed
-            else if (!own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }  // 0.0.627: THIS session's work only. Not retired: the handle is dropped and leaked
+            else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }  // 0.0.627: THIS session's work only. Not retired: the handle is dropped and leaked
             if (noBlame) {
                 // 0.0.629 (R2), switch ON: the 2 s ran out while the GPU was still making progress. Nobody was blamed; the BO is KEPT (handle valid, memory and PTEs
                 // as they were) and the caller gets Timeout. Its close frees it after its own work retired.
                 N1C_LOG("BoFree: slot %u BO %u: own work not retired within 2 s while the GPU is progressing: Timeout, the BO is kept (no blame)", s->slot, h);
             } else {
-                if (m == kRelNormal && rdna4native::s1c::bo_needs_free_gl2_inv(b0.kind == kBoVis, b0.dcc)) {
-                    const uint32_t irc = bo_gpu_gl2_inv(s);
-                    if (irc != kOk) { m = kRelLeak; rc = (IOReturn)irc; }
+                uint64_t deferInvSeq = 0ull;
+                const bool deferGl2 = (m == kRelNormal && b0.everMapped != 0u &&
+                                       b0.pinMask == 0u && b0.pinMask1 == 0u && b0.pinMask2 == 0u &&
+                                       rdna4native::s1c::bo_needs_free_gl2_inv(b0.kind == kBoVis, b0.dcc));
+                if (deferGl2) {
+                    const uint32_t irc = bo_gpu_gl2_inv_async(&deferInvSeq);
+                    if (irc != kOk) { m = kRelLeak; rc = (IOReturn)irc; deferInvSeq = 0ull; }
                 }
                 IOLockLock(gCliLock);
+                n1c_drain_deferred_vram_locked(false);
+                if (deferInvSeq != 0ull && m == kRelNormal) {
+                    if (defer_vram_push_locked(s->bo[h].a, deferInvSeq, s->bo[h].budgeted, s->bo[h].visCounted, false)) {
+                        s->bo[h].a.size = 0ull;
+                        s->bo[h].budgeted = 0u;
+                        s->bo[h].visCounted = 0u;
+                    } else {
+                        IOLockUnlock(gCliLock);
+                        const uint32_t irc = bo_gpu_gl2_inv(s);
+                        if (irc != kOk) { m = kRelLeak; rc = (IOReturn)irc; }
+                        IOLockLock(gCliLock);
+                    }
+                }
                 bo_release(s, h, m);
                 IOLockUnlock(gCliLock);
             }
@@ -653,7 +906,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
             // No second system-cap check here: reservation (pending) IS the charge. Re-checking held+pending+size would double-count
             // our own reservation. Commit below converts pending -> held exactly once.
         }
-        const uint32_t h = lowest_free(s->boUsed, 1, RDNA4N_MAX_BOS - 1);
+        const uint32_t h = bo_find_free_handle(s);
         if (h == 0) {
             N1C_LOG("BoImportHost refused: no free BO handle (slot %u, va %#llx, size %llu KiB)", s->slot, (unsigned long long)hostVa, (unsigned long long)(size >> 10));
             rc = kIOReturnNoResources; break;
@@ -661,11 +914,11 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
         uint32_t slot = 0xFFFFFFFFu;
         bool mapped = false;
         if (c.gpuStripped != 0ull) {
-            if (va_overlap(s->maps, kMaxMaps, c.gpuStripped, size) >= 0) {
+            if (va_idx_overlap(s->maps, s->vaOrder, s->vaCount, c.gpuStripped, size) >= 0) {
                 N1C_LOG("BoImportHost refused: GPU VA overlaps an existing map (slot %u, gpuVa %#llx, size %llu KiB)", s->slot, (unsigned long long)c.gpuStripped, (unsigned long long)(size >> 10));
                 rc = kIOReturnBadArgument; break;
             }
-            for (uint32_t i = 0; i < kMaxMaps; i++) if (!va_ent_used(s->maps[i])) { slot = i; break; }
+            slot = va_idx_alloc_slot(s->maps, kMaxMaps, s->mapFreeHint);
             if (slot == 0xFFFFFFFFu) {
                 N1C_LOG("BoImportHost refused: no free GPU map slot (slot %u, gpuVa %#llx, size %llu KiB)", s->slot, (unsigned long long)c.gpuStripped, (unsigned long long)(size >> 10));
                 rc = kIOReturnNoResources; break;
@@ -693,6 +946,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
         }
         Bo b {};
         b.kind = kBoHost; b.size = size; b.hmd = md; b.hpages = pages; b.hpageCount = (uint32_t)c.pages; b.hro = hro;
+        if (mapped) { b.everMapped = 1u; b.mapCount = 1u; }
         if (multiNow) {   // 3.5: commit the BEFORE-pinning reservation (pending -> held, exactly once, no double account)
             if (s->ws) { b.sysCounted = 1u; gSysHeld = rdna4native::g2::sat_add(gSysHeld, size); }   // WS never reserves; direct held (still counts)
             else {
@@ -702,11 +956,12 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uin
                 b.sysCounted = 1u;
             }
         }
-        s->bo[h] = b; s->boUsed[h] = 1; s->nBos++;
+        s->bo[h] = b;
+        bo_note_allocated(s, h);
         s->importedBytes += size;
         taken = true;                                             // md and pages now belong to the BO record
         if (mapped) {
-            s->maps[slot] = VaEnt{ c.gpuStripped, size, 0, h, (uint32_t)flags };
+            va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->mapHighWater, slot, VaEnt{ c.gpuStripped, size, 0, h, (uint32_t)flags });
             amdgpu_hdp_flush(*gCtx->dev);
             const uint32_t f = session_flush_if_bound_locked(s);   // synchronous: the mapping is complete on return
             if (f != kOk) rc = (IOReturn)f;                        // a hang was latched: the BO stays recorded (leaked at close)
@@ -732,16 +987,28 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
     IOReturn rc = kIOReturnSuccess;
+    auto onMapCountDelta = [s](uint32_t handle, int32_t delta) {
+        if (id_live(s->boUsed, RDNA4N_MAX_BOS - 1, handle)) {
+            if (delta > 0) s->bo[handle].mapCount += (uint32_t)delta;
+            else if (delta < 0 && s->bo[handle].mapCount >= (uint32_t)(-delta)) s->bo[handle].mapCount -= (uint32_t)(-delta);
+        }
+    };
     do {
         const bool prt = (in->flags & RDNA4N_VM_PAGE_PRT) != 0u;
         if (in->operation == RDNA4N_VA_OP_UNMAP && hung_now()) {
             // HUNG: skip the wait and the tables; forget the software mapping (its PTEs are leaked with the BO).
-            const int hit = va_find_exact(s->maps, kMaxMaps, in->handle, q.stripped, in->map_size);
-            if (hit >= 0) { s->maps[hit] = VaEnt{ 0, 0, 0, 0, 0 }; session_sync_prt(s); }
+            const int hit = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, in->handle, q.stripped, in->map_size);
+            if (hit >= 0) {
+                const uint32_t hitHandle = s->maps[hit].handle;
+                va_idx_erase_slot(s->maps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater, (uint32_t)hit);
+                if (hitHandle != 0u) onMapCountDelta(hitHandle, -1);
+                session_sync_prt(s);
+            }
             break;
         }
         if (in->operation == RDNA4N_VA_OP_CLEAR && hung_now()) {
-            if (!va_carve(s->maps, kMaxMaps, q.stripped, in->map_size)) { rc = kIOReturnNoResources; break; }
+            if (!va_idx_carve(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater,
+                              q.stripped, in->map_size, onMapCountDelta)) { rc = kIOReturnNoResources; break; }
             session_sync_prt(s);
             break;
         }
@@ -757,18 +1024,13 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         const uint64_t pages = in->map_size / kPage;
         const uint64_t vaCanon = va_canonicalize(q.stripped);
         if (in->operation == RDNA4N_VA_OP_MAP) {
-            if (va_overlap(s->maps, kMaxMaps, q.stripped, in->map_size) >= 0) { rc = kIOReturnBadArgument; break; }
-            uint32_t slot = 0xFFFFFFFFu;
-            for (uint32_t i = 0; i < kMaxMaps; i++) if (!va_ent_used(s->maps[i])) { slot = i; break; }
+            if (va_idx_overlap(s->maps, s->vaOrder, s->vaCount, q.stripped, in->map_size) >= 0) { rc = kIOReturnBadArgument; break; }
+            const uint32_t slot = va_idx_alloc_slot(s->maps, kMaxMaps, s->mapFreeHint);
             if (slot == 0xFFFFFFFFu) { rc = kIOReturnNoResources; break; }
             if (!prt && (bp->kind == kBoHost || bp->kind == kBoGtt) &&
                 (bp->hpages == nullptr || (in->offset_in_bo / kPage) + pages > bp->hpageCount)) { rc = kIOReturnBadArgument; break; }
             IOLockLock(gCliLock);   // 0.0.627: the page-table reserve is shared
-            // 3.1: transactional maps at the canonical form of q.stripped (48-bit high for the
-            // high half would otherwise fail pt_va_precheck's strict canonical check; the
-            // public gemva_check stays strict). s->maps keeps q.stripped. Quota gates only in
-            // alloc_page per new block; upper-bound helpers never gate reuse. Failure returns
-            // blocks to the pt reserve, never to vram_alloc.
+            const PtSnap mapSnap = mem.snapshot();
             uint32_t r = kOk;
             if (prt) {
                 r = pt_fill_tx(s->rootPa, vaCanon, pages, gmc_vm_pte_flags(0ull, true), mem);
@@ -786,21 +1048,25 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 amdgpu_hdp_flush(*gCtx->dev);
                 const uint32_t f = session_flush_if_bound_locked(s);   // gCliLock prevents reserve reuse until the directory invalidation completes
                 if (f != kOk) { mem.quarantine_rollback(); r = f; }
+            } else if (r == kOk) {
+                amdgpu_hdp_flush(*gCtx->dev);
+                const uint32_t f = session_flush_if_bound_locked(s);
+                if (f != kOk) {
+                    // Roll back PTEs + newly allocated tables and quarantine rollback blocks; leave s->maps[slot] untouched.
+                    pt_unmap(s->rootPa, vaCanon, pages, mem);
+                    mem.rollback(mapSnap, s->rootPa, vaCanon, pages);
+                    mem.quarantine_rollback();
+                    r = f;
+                }
             }
             IOLockUnlock(gCliLock);
             if (r != kOk) { rc = (IOReturn)r; break; }
-            s->maps[slot] = VaEnt{ q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, prt ? RDNA4N_VM_PAGE_PRT : in->flags };
+            va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->mapHighWater, slot,
+                             VaEnt{ q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, prt ? RDNA4N_VM_PAGE_PRT : in->flags });
+            if (!prt) { bp->everMapped = 1u; bp->mapCount++; }
             if (prt) session_sync_prt(s);
-            amdgpu_hdp_flush(*gCtx->dev);
-            const uint32_t f = session_pt_flush(s);      // synchronous when bound; otherwise recorded in tlbSeq
-            if (f != kOk) rc = (IOReturn)f;
-            else if (!prt && bp->needsGpuClear != 0u && (in->flags & RDNA4N_VM_PAGE_WRITEABLE) != 0u) {
-                const uint32_t c = bo_gpu_clear_va(s, vaCanon, in->map_size);
-                if (c != kOk) rc = (IOReturn)c;
-                else rdna4native::s1c::bo_gpu_clear_advance(bp->needsGpuClear, bp->clearedBytes, bp->size, in->offset_in_bo, in->map_size);
-            }
         } else if (in->operation == RDNA4N_VA_OP_REPLACE) {
-            const VaRangePlan plan = va_range_plan(s->maps, kMaxMaps, q.stripped, in->map_size);
+            const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
             if (!va_replace_fits(plan)) { rc = kIOReturnNoResources; break; }
             if (!prt && (bp->kind == kBoHost || bp->kind == kBoGtt) &&
                 (bp->hpages == nullptr || (in->offset_in_bo / kPage) + pages > bp->hpageCount)) { rc = kIOReturnBadArgument; break; }
@@ -827,18 +1093,14 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             IOLockUnlock(gCliLock);
             if (r != kOk) { rc = (IOReturn)r; break; }
             const VaEnt newEnt{ q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, prt ? RDNA4N_VM_PAGE_PRT : in->flags };
-            (void)va_replace_apply(s->maps, kMaxMaps, newEnt);
+            (void)va_idx_replace_apply(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater, newEnt, onMapCountDelta);
+            if (!prt) bp->everMapped = 1u;
             session_sync_prt(s);
             amdgpu_hdp_flush(*gCtx->dev);
             const uint32_t f = session_pt_flush(s);
             if (f != kOk) rc = (IOReturn)f;
-            else if (!prt && bp->needsGpuClear != 0u && (in->flags & RDNA4N_VM_PAGE_WRITEABLE) != 0u) {
-                const uint32_t c = bo_gpu_clear_va(s, vaCanon, in->map_size);
-                if (c != kOk) rc = (IOReturn)c;
-                else rdna4native::s1c::bo_gpu_clear_advance(bp->needsGpuClear, bp->clearedBytes, bp->size, in->offset_in_bo, in->map_size);
-            }
         } else if (in->operation == RDNA4N_VA_OP_CLEAR) {
-            const VaRangePlan plan = va_range_plan(s->maps, kMaxMaps, q.stripped, in->map_size);
+            const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
             if (!va_clear_fits(plan)) { rc = kIOReturnNoResources; break; }
             if (plan.overlapping > 0u && !own_wait(s)) { rc = kIOReturnTimeout; break; }
             if (plan.overlapping > 0u) {
@@ -851,14 +1113,15 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 }
                 IOLockUnlock(gCliLock);
                 if (r != kOk) { rc = (IOReturn)r; break; }
-                (void)va_carve(s->maps, kMaxMaps, q.stripped, in->map_size);
+                (void)va_idx_carve(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater,
+                                   q.stripped, in->map_size, onMapCountDelta);
                 session_sync_prt(s);
             }
             amdgpu_hdp_flush(*gCtx->dev);
             const uint32_t f = session_pt_flush(s);
             if (f != kOk) rc = (IOReturn)f;
         } else {
-            const int hit = va_find_exact(s->maps, kMaxMaps, in->handle, q.stripped, in->map_size);
+            const int hit = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, in->handle, q.stripped, in->map_size);
             if (hit < 0) { rc = kIOReturnBadArgument; break; }
             if (!own_wait(s)) {
                 // Not idle: leave the tables alone. This call's wait latched the hang, so it returns Timeout.
@@ -868,7 +1131,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             // Exact UNMAP matches a whole VaEnt (any partial CLEAR/REPLACE already split boundary 2 MiB leaves),
             // so pt_unmap clears full 2 MiB huge leaves and 4 KiB PTEs with zero PT allocations (no gCliLock).
             pt_unmap(s->rootPa, q.stripped, in->map_size / kPage, mem);
-            s->maps[hit] = VaEnt{ 0, 0, 0, 0, 0 };
+            const uint32_t hitHandle = s->maps[hit].handle;
+            va_idx_erase_slot(s->maps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater, (uint32_t)hit);
+            if (hitHandle != 0u) onMapCountDelta(hitHandle, -1);
             session_sync_prt(s);
             amdgpu_hdp_flush(*gCtx->dev);
             const uint32_t f = session_pt_flush(s);

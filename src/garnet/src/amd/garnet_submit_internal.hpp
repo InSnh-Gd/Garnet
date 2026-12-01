@@ -70,8 +70,8 @@ struct Bo {
     uint8_t   kind;
     bool      uc;          // created UNCACHED
     bool      dcc;         // GFX12 AMDGPU_PTE_DCC (NO_CPU_ACCESS VRAM BO with RDNA4N_GEM_GFX12_DCC when dcc_on())
-    uint8_t   needsGpuClear; // 1 = clear via GPU CP_DMA on first writable GemVa map (DCC BOs + non-DCC hi-pool BOs)
-    uint64_t  clearedBytes;  // contiguous prefix [0, clearedBytes) already GPU-cleared
+    uint8_t   everMapped;  // 1 once mapped into any GPU VA (tracks whether GL2 may hold dirty DCC lines)
+    uint32_t  mapCount;    // active VaEnt slots referencing this handle (O(1) check on BoFree)
     uint64_t  size;        // 4 KiB rounded (what the caller asked for)
     uint64_t  mc;          // VRAM MC address (vis / hi)
     VRAMAllocation a;      // vis / hi
@@ -105,6 +105,12 @@ struct Session {
     uint8_t  *boUsed;           // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
     Bo       *bo;               // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
     VaEnt    *maps;             // heap-allocated on n1c_open (kMaxMaps entries), freed on n1c_close
+    uint16_t *vaOrder;          // heap-allocated on n1c_open (kMaxMaps entries), sorted slot indices for O(log N) VA lookup
+    uint32_t  vaCount;          // active entries in vaOrder[0..vaCount)
+    uint32_t  mapFreeHint;      // next candidate free slot in maps[]
+    uint32_t  mapHighWater;     // one past highest active slot in maps[]
+    uint32_t  boFreeHint;       // next candidate free BO handle in 1..RDNA4N_MAX_BOS-1
+    uint32_t  boHighWater;      // highest active BO handle in 1..RDNA4N_MAX_BOS-1
     uint8_t   ctxUsed[RDNA4N_MAX_CTX + 1];
     FenceSlot fslot[RDNA4N_FENCE_SLOTS];
     uint16_t  blk[kArenaBlocks];   // indices into gPt (the per-boot page-table reserve)
@@ -219,8 +225,14 @@ void hang_from_wait();
 uint32_t stall_from_wait();
 uint32_t gpu_gate(const Session *s);
 bool own_wait(Session *s, bool *noBlame = nullptr);
-uint32_t bo_gpu_clear_va(Session *s, uint64_t vaCanon, uint64_t bytes);
+uint32_t bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc);
 uint32_t bo_gpu_gl2_inv(Session *s);
+uint32_t bo_gpu_gl2_inv_async(uint64_t *seqOut);
+uint32_t wait_kernel_seq(uint64_t targetSeq);
+void n1c_drain_deferred_vram_locked(bool waitAll = false);
+void n1c_s3_reinit_clear_helpers(BringupContext &ctx);
+void n1c_s3_rezero_sdma_src(BringupContext &ctx);
+uintptr_t clear_pt_owner();
 uint32_t flush_vmid(uint32_t vmid);
 uint32_t program_root(uint32_t vmid, uint64_t rootPa);
 uint32_t ctx_prepare_vmid(uint32_t vmid, bool *ok);

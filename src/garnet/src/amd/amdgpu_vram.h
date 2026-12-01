@@ -41,7 +41,15 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include <IOKit/IOLib.h>
+#include <string.h>
+#else
+#include <cstdlib>
+#include <cstring>
+#endif
 
 namespace amdgpu {
 
@@ -54,36 +62,65 @@ struct VRAMAllocation {
 
 //
 // First-fit free-list allocator over a [base, base+size) range.
-// Init signature kept compatible with the pre-v0.1.27 bump allocator
-// (init(base, size, cpu_base = nullptr)) so existing callers (RLC
-// clear-state, GMCContext::vram_alloc) keep linking unchanged.
+// Backed by a dynamically grown heap node table with an O(1) intrusive free-slot
+// stack so fragmented workloads with 16384+ BOs never exhaust the pool or leak
+// ranges on free(), while keeping sizeof(VRAMBumpAllocator) compact for stack
+// and embedded contexts.
 //
 class VRAMBumpAllocator {
 public:
     VRAMBumpAllocator() = default;
+    ~VRAMBumpAllocator() { destroy(); }
+    VRAMBumpAllocator(const VRAMBumpAllocator &) = delete;
+    VRAMBumpAllocator &operator=(const VRAMBumpAllocator &) = delete;
+
+    void destroy() {
+        if (m_pool != nullptr && m_capacity > 0u) {
+            free_nodes(m_pool, static_cast<size_t>(m_capacity) * sizeof(FreeNode));
+        }
+        m_pool        = nullptr;
+        m_capacity    = 0u;
+        m_head        = kInvalid;
+        m_freeHead    = kInvalid;
+        m_inited      = false;
+        m_base        = 0;
+        m_size        = 0;
+        m_bytes_used  = 0;
+        m_alloc_count = 0;
+        m_cpu_base    = nullptr;
+    }
+
+    void reset() { destroy(); }
 
     void init(uint64_t base, uint64_t size, void *cpu_base = nullptr) {
-        m_base       = base;
-        m_size       = size;
-        m_cpu_base   = static_cast<uint8_t *>(cpu_base);
-        m_bytes_used = 0;
-        m_alloc_count = 0;
-        // Reset node pool — every node is on the freelist of pool slots
-        // except node 0 which we use as the head of the in-range free
-        // list. (Using indices instead of pointers keeps this header-only
-        // and trivially copy-safe inside other structs.)
-        for (uint32_t i = 0; i < kMaxNodes; i++) {
-            m_pool[i].next     = kInvalid;
-            m_pool[i].in_use   = false;
-            m_pool[i].offset   = 0;
-            m_pool[i].length   = 0;
+        if (size == 0) {
+            destroy();
+            m_base     = base;
+            m_cpu_base = static_cast<uint8_t *>(cpu_base);
+            return;
         }
+        m_base        = base;
+        m_size        = size;
+        m_cpu_base    = static_cast<uint8_t *>(cpu_base);
+        m_bytes_used  = 0;
+        m_alloc_count = 0;
+        m_head        = kInvalid;
+        m_inited      = false;
+        if (m_pool == nullptr && !grow_pool()) return;
+        for (uint32_t i = 0; i < m_capacity; i++) {
+            m_pool[i].offset = 0;
+            m_pool[i].length = 0;
+            m_pool[i].next   = (i + 1u < m_capacity) ? (i + 1u) : kInvalid;
+            m_pool[i]._pad   = 0;
+        }
+        m_freeHead = 0u;
         // Single initial free range covering the whole allocator.
-        uint16_t root = pool_take();
+        const uint32_t root = pool_take();
+        if (root == kInvalid) return;
         m_pool[root].offset = 0;
         m_pool[root].length = size;
         m_pool[root].next   = kInvalid;
-        m_head = root;
+        m_head   = root;
         m_inited = true;
     }
 
@@ -93,55 +130,49 @@ public:
     uint64_t bytes_used() const { return m_bytes_used; }
     uint64_t bytes_free() const { return m_size - m_bytes_used; }
     uint32_t alloc_count() const { return m_alloc_count; }
+    uint32_t node_capacity() const { return m_capacity; }
 
     // Allocate. alignment must be a power of two (we coerce up to
-    // amdgpu::kASPageSize = 16 KB to keep DART happy on any future
-    // re-export of these allocations).
+    // 16 KiB to keep page granularity consistent across exports).
     bool alloc(uint64_t bytes, uint64_t alignment, VRAMAllocation *out) {
         if (!m_inited || bytes == 0 || out == nullptr) return false;
         if (alignment < 16384) alignment = 16384;
         // Round size up to alignment to keep neighbouring allocs aligned
         // too. Free coalesce will eat the slop on release.
         if (bytes > ~0ull - (alignment - 1)) return false;
-        uint64_t rounded = (bytes + alignment - 1) & ~(alignment - 1);
+        const uint64_t rounded = (bytes + alignment - 1) & ~(alignment - 1);
 
-        // First-fit walk.
-        uint16_t prev = kInvalid;
-        uint16_t cur  = m_head;
+        // First-fit walk (re-index m_pool after pool_take in case grow_pool reallocates).
+        uint32_t prev = kInvalid;
+        uint32_t cur  = m_head;
         while (cur != kInvalid) {
-            FreeNode &n = m_pool[cur];
-            // Compute aligned start within this node.
-            uint64_t start_abs = m_base + n.offset;
+            const uint64_t nOffset = m_pool[cur].offset;
+            const uint64_t nLength = m_pool[cur].length;
+            const uint32_t nNext   = m_pool[cur].next;
+            const uint64_t start_abs = m_base + nOffset;
             if (start_abs > ~0ull - (alignment - 1)) return false;
-            uint64_t aligned_abs = (start_abs + alignment - 1) &
-                                  ~(alignment - 1);
-            uint64_t pad = aligned_abs - start_abs;
-            if (n.length >= pad && n.length - pad >= rounded) {
-                // Carve.
-                uint64_t alloc_offset = n.offset + pad;
-                // 3 cases: exact, head-trim, tail-trim, middle-split.
-                if (pad == 0 && n.length == rounded) {
-                    // Whole node consumed → unlink.
-                    if (prev == kInvalid) m_head = n.next;
-                    else m_pool[prev].next = n.next;
+            const uint64_t aligned_abs = (start_abs + alignment - 1) &
+                                         ~(alignment - 1);
+            const uint64_t pad = aligned_abs - start_abs;
+            if (nLength >= pad && nLength - pad >= rounded) {
+                const uint64_t alloc_offset = nOffset + pad;
+                if (pad == 0 && nLength == rounded) {
+                    if (prev == kInvalid) m_head = nNext;
+                    else m_pool[prev].next = nNext;
                     pool_release(cur);
                 } else if (pad == 0) {
-                    // Head-trim: shrink node from the start.
-                    n.offset += rounded;
-                    n.length -= rounded;
-                } else if (n.length == pad + rounded) {
-                    // Tail-trim: shrink node from the end.
-                    n.length = pad;
+                    m_pool[cur].offset = nOffset + rounded;
+                    m_pool[cur].length = nLength - rounded;
+                } else if (nLength == pad + rounded) {
+                    m_pool[cur].length = pad;
                 } else {
-                    // Middle: split — keep [n.offset, n.offset+pad) as the
-                    // existing node, insert a new node for the tail.
-                    uint16_t tail = pool_take();
-                    if (tail == kInvalid) return false;  // pool exhausted
+                    const uint32_t tail = pool_take();
+                    if (tail == kInvalid) return false;
                     m_pool[tail].offset = alloc_offset + rounded;
-                    m_pool[tail].length = n.length - pad - rounded;
-                    m_pool[tail].next   = n.next;
-                    n.length = pad;
-                    n.next   = tail;
+                    m_pool[tail].length = nLength - pad - rounded;
+                    m_pool[tail].next   = nNext;
+                    m_pool[cur].length  = pad;
+                    m_pool[cur].next    = tail;
                 }
                 m_bytes_used += rounded;
                 m_alloc_count++;
@@ -155,7 +186,7 @@ public:
                 return true;
             }
             prev = cur;
-            cur  = n.next;
+            cur  = nNext;
         }
         return false;  // OOM
     }
@@ -169,29 +200,31 @@ public:
         const uint64_t off = gpu_va - m_base;
         if (off > m_size || bytes > m_size - off) return false;
 
-        uint16_t prev = kInvalid;
-        uint16_t cur  = m_head;
+        uint32_t prev = kInvalid;
+        uint32_t cur  = m_head;
         while (cur != kInvalid) {
-            FreeNode &n = m_pool[cur];
-            if (off >= n.offset && (off - n.offset) <= n.length && bytes <= n.length - (off - n.offset)) {
-                const uint64_t pad = off - n.offset;
-                if (pad == 0 && n.length == bytes) {
-                    if (prev == kInvalid) m_head = n.next;
-                    else m_pool[prev].next = n.next;
+            const uint64_t nOffset = m_pool[cur].offset;
+            const uint64_t nLength = m_pool[cur].length;
+            const uint32_t nNext   = m_pool[cur].next;
+            if (off >= nOffset && (off - nOffset) <= nLength && bytes <= nLength - (off - nOffset)) {
+                const uint64_t pad = off - nOffset;
+                if (pad == 0 && nLength == bytes) {
+                    if (prev == kInvalid) m_head = nNext;
+                    else m_pool[prev].next = nNext;
                     pool_release(cur);
                 } else if (pad == 0) {
-                    n.offset += bytes;
-                    n.length -= bytes;
-                } else if (n.length - pad == bytes) {
-                    n.length = pad;
+                    m_pool[cur].offset = nOffset + bytes;
+                    m_pool[cur].length = nLength - bytes;
+                } else if (nLength - pad == bytes) {
+                    m_pool[cur].length = pad;
                 } else {
-                    uint16_t tail = pool_take();
+                    const uint32_t tail = pool_take();
                     if (tail == kInvalid) return false;
                     m_pool[tail].offset = off + bytes;
-                    m_pool[tail].length = n.length - pad - bytes;
-                    m_pool[tail].next   = n.next;
-                    n.length = pad;
-                    n.next   = tail;
+                    m_pool[tail].length = nLength - pad - bytes;
+                    m_pool[tail].next   = nNext;
+                    m_pool[cur].length  = pad;
+                    m_pool[cur].next    = tail;
                 }
                 m_bytes_used += bytes;
                 m_alloc_count++;
@@ -201,41 +234,36 @@ public:
                 out->cpu_ptr   = (m_cpu_base != nullptr) ? (m_cpu_base + off) : nullptr;
                 return true;
             }
-            if (n.offset > off) break;
+            if (nOffset > off) break;
             prev = cur;
-            cur  = n.next;
+            cur  = nNext;
         }
         return false;
     }
 
-    // Free. Returns the bytes released to the pool, or 0 if the
-    // allocation didn't match this allocator's range.
+    // Free and coalesce with adjacent free ranges; dynamically grows the node pool if needed.
     void free(const VRAMAllocation &a) {
         if (!m_inited || a.size == 0) return;
         if (a.gpu_va < m_base || a.gpu_va - m_base > m_size || a.size > m_size - (a.gpu_va - m_base)) {
             return;  // not ours
         }
-        uint64_t offset = a.gpu_va - m_base;
-        uint64_t length = a.size;
-        // Insert sorted, coalescing with adjacent free ranges.
-        uint16_t prev = kInvalid;
-        uint16_t cur  = m_head;
+        const uint64_t offset = a.gpu_va - m_base;
+        const uint64_t length = a.size;
+        uint32_t prev = kInvalid;
+        uint32_t cur  = m_head;
         while (cur != kInvalid && m_pool[cur].offset < offset) {
             prev = cur;
             cur  = m_pool[cur].next;
         }
-        // Try merge with prev.
         bool merged_prev = false;
         if (prev != kInvalid &&
             m_pool[prev].offset + m_pool[prev].length == offset) {
             m_pool[prev].length += length;
             merged_prev = true;
         }
-        // Try merge with cur.
         if (cur != kInvalid &&
             offset + length == m_pool[cur].offset) {
             if (merged_prev) {
-                // prev ate the freed range; now extend prev to cover cur.
                 m_pool[prev].length += m_pool[cur].length;
                 m_pool[prev].next    = m_pool[cur].next;
                 pool_release(cur);
@@ -244,55 +272,108 @@ public:
                 m_pool[cur].length += length;
             }
         } else if (!merged_prev) {
-            // Allocate a new node.
-            uint16_t fresh = pool_take();
-            if (fresh == kInvalid) return;  // pool full — leak the range
+            const uint32_t fresh = pool_take();
+            if (fresh == kInvalid) return;
             m_pool[fresh].offset = offset;
             m_pool[fresh].length = length;
             m_pool[fresh].next   = cur;
             if (prev == kInvalid) m_head = fresh;
             else                  m_pool[prev].next = fresh;
         }
-        m_bytes_used -= length;
+        m_bytes_used = (m_bytes_used >= length) ? (m_bytes_used - length) : 0ull;
         if (m_alloc_count > 0) m_alloc_count--;
     }
 
 private:
-    static constexpr uint16_t kMaxNodes = 256;  // up to 256 free ranges
-    static constexpr uint16_t kInvalid  = 0xFFFF;
+    static constexpr uint32_t kInitialCapacity = 256u;
+    static constexpr uint32_t kMaxCapacity     = 65536u;
+    static constexpr uint32_t kInvalid         = 0xFFFFFFFFu;
 
     struct FreeNode {
         uint64_t offset;
         uint64_t length;
-        uint16_t next;
-        bool     in_use;
+        uint32_t next;
+        uint32_t _pad;
     };
 
-    uint16_t pool_take() {
-        for (uint16_t i = 0; i < kMaxNodes; i++) {
-            if (!m_pool[i].in_use) {
-                m_pool[i].in_use = true;
-                return i;
-            }
-        }
-        return kInvalid;
+    static FreeNode *alloc_nodes(size_t bytes) {
+#ifdef KERNEL
+        return static_cast<FreeNode *>(IOMalloc(static_cast<vm_size_t>(bytes)));
+#else
+        return static_cast<FreeNode *>(std::malloc(bytes));
+#endif
     }
-    void pool_release(uint16_t idx) {
-        if (idx >= kMaxNodes) return;
-        m_pool[idx].in_use = false;
+
+    static void free_nodes(FreeNode *p, size_t bytes) {
+#ifdef KERNEL
+        IOFree(p, static_cast<vm_size_t>(bytes));
+#else
+        (void)bytes;
+        std::free(p);
+#endif
+    }
+
+    bool grow_pool() {
+        const uint32_t newCap = (m_capacity == 0u) ? kInitialCapacity
+                              : (m_capacity < kMaxCapacity ? m_capacity * 2u : 0u);
+        if (newCap == 0u || newCap > kMaxCapacity) return false;
+        const size_t newBytes = static_cast<size_t>(newCap) * sizeof(FreeNode);
+        FreeNode *nextPool = alloc_nodes(newBytes);
+        if (nextPool == nullptr) return false;
+        if (m_pool != nullptr && m_capacity > 0u) {
+#ifdef KERNEL
+            memcpy(nextPool, m_pool, static_cast<size_t>(m_capacity) * sizeof(FreeNode));
+#else
+            std::memcpy(nextPool, m_pool, static_cast<size_t>(m_capacity) * sizeof(FreeNode));
+#endif
+            free_nodes(m_pool, static_cast<size_t>(m_capacity) * sizeof(FreeNode));
+        }
+        for (uint32_t i = m_capacity; i + 1u < newCap; i++) {
+            nextPool[i].offset = 0;
+            nextPool[i].length = 0;
+            nextPool[i].next   = i + 1u;
+            nextPool[i]._pad   = 0;
+        }
+        nextPool[newCap - 1u].offset = 0;
+        nextPool[newCap - 1u].length = 0;
+        nextPool[newCap - 1u].next   = m_freeHead;
+        nextPool[newCap - 1u]._pad   = 0;
+        m_freeHead = m_capacity;
+        m_pool     = nextPool;
+        m_capacity = newCap;
+        return true;
+    }
+
+    uint32_t pool_take() {
+        if (m_freeHead == kInvalid && !grow_pool()) return kInvalid;
+        const uint32_t idx = m_freeHead;
+        m_freeHead = m_pool[idx].next;
         m_pool[idx].next   = kInvalid;
         m_pool[idx].offset = 0;
         m_pool[idx].length = 0;
+        return idx;
     }
 
-    bool      m_inited      = false;
+    void pool_release(uint32_t idx) {
+        if (idx >= m_capacity) return;
+        m_pool[idx].offset = 0;
+        m_pool[idx].length = 0;
+        m_pool[idx].next   = m_freeHead;
+        m_freeHead = idx;
+    }
+
     uint64_t  m_base        = 0;
     uint64_t  m_size        = 0;
     uint64_t  m_bytes_used  = 0;
-    uint32_t  m_alloc_count = 0;
     uint8_t  *m_cpu_base    = nullptr;
-    uint16_t  m_head        = kInvalid;
-    FreeNode  m_pool[kMaxNodes];
+    FreeNode *m_pool        = nullptr;
+    uint32_t  m_alloc_count = 0;
+    uint32_t  m_head        = kInvalid;
+    uint32_t  m_freeHead    = kInvalid;
+    uint32_t  m_capacity    = 0u;
+    bool      m_inited      = false;
 };
+
+static_assert(sizeof(VRAMBumpAllocator) < 128, "VRAMBumpAllocator must stay compact for stack and embedded use");
 
 } // namespace amdgpu

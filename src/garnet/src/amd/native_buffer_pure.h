@@ -6,6 +6,15 @@ namespace rdna4native { namespace s1c {
 // Below the first user-mappable VA: users cannot overwrite the kernel-built IB.
 constexpr uint64_t kBufferIbVa = 0x1000;
 constexpr uint32_t kBufferChunk = 32736; // RADV GFX11+ CP DMA limit, rounded to 32 bytes.
+constexpr uint32_t kCpDmaCpSync   = 0x80000000u; // bit 31: CP_SYNC (final packet only)
+constexpr uint32_t kCpDmaFillBase = 0x40300000u; // SRC_SEL=DATA (2<<29) | DST_SEL=TC_L2 (3<<20)
+constexpr uint32_t kCpDmaCopyBase = 0x60300000u; // SRC_SEL=TC_L2 (3<<29) | DST_SEL=TC_L2 (3<<20)
+constexpr uint32_t kCpDmaRawWait  = (1u << 30);  // RAW_WAIT on DW6
+// Dedicated kernel clear-PT IB geometry: 64 MiB window fits in 2050 x 32736 B packets
+// (14368 dwords = 57472 B <= 64 KiB IB) while aligning to 32 x 2 MiB huge pages.
+constexpr uint64_t kClearWindowBytes = 64ull << 20;
+constexpr uint32_t kClearIbBytes     = 64u * 1024u;
+constexpr uint32_t kClearIbMaxDwords = kClearIbBytes / 4u;
 
 inline bool buffer_address(const VaEnt *maps, uint32_t n, uint32_t handle,
                            uint64_t off, uint64_t len, uint32_t access, uint64_t *va) {
@@ -57,16 +66,53 @@ inline uint32_t buffer_build(uint32_t *out, uint32_t cap, uint64_t src, uint64_t
     acquire();
     for (uint64_t off = 0; off < length;) {
         const uint32_t bytes = length - off > kBufferChunk ? kBufferChunk : (uint32_t)(length - off);
+        const bool last = (off + bytes >= length);
         const uint64_t source = fill ? pattern : src + off;
         const uint64_t dest = dst + off;
         out[k++] = 0xc0055000;
-        out[k++] = fill ? 0xc0300000 : 0xe0300000; // CP_SYNC, GFX12 MALL source/destination.
+        // CP_SYNC only on the final packet; omit RAW_WAIT between disjoint chunks
+        // (copies keep RAW_WAIT on the first chunk to guard against prior DMA writes).
+        out[k++] = (fill ? kCpDmaFillBase : kCpDmaCopyBase) | (last ? kCpDmaCpSync : 0u);
         out[k++] = (uint32_t)source; out[k++] = (uint32_t)(source >> 32);
         out[k++] = (uint32_t)dest; out[k++] = (uint32_t)(dest >> 32);
-        out[k++] = bytes | (1u << 30); // RAW_WAIT for earlier DMA writes.
+        out[k++] = bytes | ((!fill && off == 0) ? kCpDmaRawWait : 0u);
         off += bytes;
     }
     out[k++] = 0xc0004200; out[k++] = 0; // PFP_SYNC_ME after the final CP_SYNC.
+    acquire();
+    while (k < padded) out[k++] = amdgpu::cp_p3_nop1();
+    return k;
+}
+
+// Build a large CP_DMA zero-fill IB for up to kClearWindowBytes (64 MiB) in one submit:
+// keeps <= 32736 B per packet (GFX11/GFX12 erratum), CP_SYNC on final packet only,
+// no RAW_WAIT between non-overlapping fills, followed by PFP_SYNC_ME + GL2 WB/INV.
+inline uint32_t buffer_build_zero_ib(uint32_t *out, uint32_t cap, uint64_t dst, uint64_t length) {
+    if (!length || length > kClearWindowBytes || ((dst | length) & 3)) return 0;
+    const uint32_t packets = (uint32_t)((length + kBufferChunk - 1) / kBufferChunk);
+    const uint32_t need = 18u + 7u * packets;
+    const uint32_t padded = (need + 7u) & ~7u;
+    if (cap < padded || padded > kClearIbMaxDwords) return 0;
+    uint32_t k = 0;
+    auto acquire = [&]() {
+        out[k++] = 0xc0065800u; out[k++] = 0u;
+        out[k++] = 0xffffffffu; out[k++] = 0x00ffffffu;
+        out[k++] = 0u; out[k++] = 0u; out[k++] = 10u;
+        out[k++] = 0x1c3f1u;
+    };
+    acquire();
+    for (uint64_t off = 0; off < length;) {
+        const uint32_t bytes = length - off > kBufferChunk ? kBufferChunk : (uint32_t)(length - off);
+        const bool last = (off + bytes >= length);
+        const uint64_t dest = dst + off;
+        out[k++] = 0xc0055000u;
+        out[k++] = kCpDmaFillBase | (last ? kCpDmaCpSync : 0u);
+        out[k++] = 0u; out[k++] = 0u;
+        out[k++] = (uint32_t)dest; out[k++] = (uint32_t)(dest >> 32);
+        out[k++] = bytes;
+        off += bytes;
+    }
+    out[k++] = 0xc0004200u; out[k++] = 0u;
     acquire();
     while (k < padded) out[k++] = amdgpu::cp_p3_nop1();
     return k;

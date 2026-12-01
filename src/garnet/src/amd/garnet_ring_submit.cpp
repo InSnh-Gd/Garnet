@@ -228,13 +228,13 @@ Session *sess_lock(const N1cRef &r, bool needHello) {
     if (l == nullptr) return nullptr;
     IOLockLock(l);
     if (!s->open || r.id == 0u || s->id != r.id || (needHello && !s->hello) ||
-        s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr) { IOLockUnlock(l); return nullptr; }
+        s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr || s->vaOrder == nullptr) { IOLockUnlock(l); return nullptr; }
     return s;
 }
 // Sync session PRT refcount (maps + pages) and global atomic PRT count from s->maps. Caller holds s->lock.
 void session_sync_prt(Session *s) {
-    if (s == nullptr || s->maps == nullptr) return;
-    const PrtStats st = va_prt_stats(s->maps, kMaxMaps);
+    if (s == nullptr || s->maps == nullptr || s->vaOrder == nullptr) return;
+    const PrtStats st = va_idx_prt_stats(s->maps, s->vaOrder, s->vaCount);
     const int64_t delta = (int64_t)st.maps - (int64_t)s->prtMaps;
     s->prtMaps = st.maps;
     s->prtPages = st.pages;
@@ -542,7 +542,7 @@ static uint32_t submit_pooled(Session *s, const uint64_t *va, const uint32_t *by
             return kNoResources;
         }
         if (pr == rdna4vmid::Result::Ok) {
-            if (grant.stolen && grant.prevOwner != 0u) {
+            if (grant.stolen && grant.prevOwner != 0u && grant.prevOwner != clear_pt_owner()) {
                 Session *prev = reinterpret_cast<Session *>(grant.prevOwner);
                 if (__atomic_load_n(&prev->vmid, __ATOMIC_ACQUIRE) == grant.vmid) __atomic_store_n(&prev->vmid, 0u, __ATOMIC_RELEASE);
             }
@@ -1046,16 +1046,15 @@ bool n1c_rings_busy() {
 }
 
 static const VaEnt *video_mapping(const Session &session, uint64_t va, uint32_t bytes, uint32_t flags) {
-    if (!va_canonical(va) || !bytes || session.maps == nullptr || session.boUsed == nullptr || session.bo == nullptr) return nullptr;
+    if (!va_canonical(va) || !bytes || session.maps == nullptr || session.vaOrder == nullptr ||
+        session.boUsed == nullptr || session.bo == nullptr) return nullptr;
     const uint64_t start = va_strip(va);
-    for (uint32_t i = 0; i < kMaxMaps; ++i) {
-        const VaEnt &map = session.maps[i];
-        if (!map.size || !id_live(session.boUsed, RDNA4N_MAX_BOS - 1, map.handle) ||
-            (map.flags & flags) != flags || start < map.start) continue;
-        const uint64_t offset = start - map.start;
-        if (offset <= map.size && bytes <= map.size - offset) return &map;
-    }
-    return nullptr;
+    const int slot = va_idx_find_covering(session.maps, session.vaOrder, session.vaCount, start);
+    if (slot < 0) return nullptr;
+    const VaEnt &map = session.maps[slot];
+    if (!id_live(session.boUsed, RDNA4N_MAX_BOS - 1, map.handle) || (map.flags & flags) != flags) return nullptr;
+    const uint64_t offset = start - map.start;
+    return (offset <= map.size && bytes <= map.size - offset) ? &map : nullptr;
 }
 
 // RADV marks every device-local VRAM BO with PTE.DCC and disables write compression for non-image
@@ -1195,9 +1194,17 @@ static IOReturn submit_video(Session &session, const uint8_t *input, uint32_t ib
         }
         if (mapped == kOk) {
             amdgpu_hdp_flush(*gCtx->dev);
-            (void)session_flush_if_bound_locked(&session);
-        } else {
+            const uint32_t flushRc = session_flush_if_bound_locked(&session);
+            if (flushRc != kOk) mapped = flushRc;
+        }
+        if (mapped != kOk) {
             memory.rollback(snap, session.rootPa, ibVa, kVideoArenaPages);
+            if (mapped == kNoMemory) {
+                amdgpu_hdp_flush(*gCtx->dev);
+                if (session_flush_if_bound_locked(&session) != kOk) memory.quarantine_rollback();
+            } else {
+                memory.quarantine_rollback();
+            }
             for (auto &pa : session.videoIbPa) pa = 0;
             session.videoProbPa = 0;
         }
@@ -1246,7 +1253,7 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
     const Session *peek = slot_ptr(ref.slot); // ws is fixed at n1c_open; a racing reopen only changes a clock hint
     const bool ws = peek != nullptr && __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
     smu_idle_dpm_note_activity(true, rdna4pwr::idle_dpm_submit_heavy(v.ipType, ws));
-    if (v.ipType == RDNA4N_HW_IP_COMPUTE) compute_power_note_kcq_submit();
+    if (v.ipType == RDNA4N_HW_IP_COMPUTE || (v.ipType == RDNA4N_HW_IP_GFX && !ws)) compute_power_note_kcq_submit();
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
     IOReturn rc = kIOReturnSuccess;
@@ -1271,7 +1278,8 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
         for (uint32_t i = 0; i < v.nIbs; i++) {
             cs_ib(in, i, &va[i], &by[i]);
             const uint64_t st = va_strip(va[i]);
-            if (st < kVaFirst || (st >> 47) != ((st + by[i] - 1ull) >> 47) || !va_exec_covered_hint(s->maps, kMaxMaps, st, by[i], &s->execHint)) { bad = true; break; }
+            if (st < kVaFirst || (st >> 47) != ((st + by[i] - 1ull) >> 47) ||
+                !va_idx_exec_covered_hint(s->maps, kMaxMaps, s->vaOrder, s->vaCount, st, by[i], &s->execHint)) { bad = true; break; }
         }
         if (bad) { rc = kIOReturnBadArgument; break; }
         uint64_t fenceAddr = 0;
@@ -1307,7 +1315,7 @@ struct BufferEnv {
         return BufferBo{s->bo[h].size, true, s->bo[h].kind == kBoHost};
     }
     const VaEnt *maps() { return s->maps; }
-    uint32_t map_count() { return kMaxMaps; }
+    uint32_t map_count() { return s->mapHighWater; }
     uint32_t idle() {
         if (own_wait(s)) return kOk;
         return sess_poisoned(s) || hung_now() ? kAborted : kTimeout;
@@ -1361,50 +1369,336 @@ struct BufferEnv {
     }
 };
 
-// Synchronously zero-clear [vaCanon, vaCanon + bytes) through the session's live PTEs (PTE.DCC=1 for DCC BOs,
-// PTE.DCC=0 for non-DCC hi-pool BOs) via CP_DMA + GL2 WB/INV. Caller holds ONLY s->lock.
-uint32_t bo_gpu_clear_va(Session *s, uint64_t vaCanon, uint64_t bytes) {
-    if (bytes == 0ull || (bytes & 3ull) != 0ull) return kBadArg;
-    BufferEnv env{s};
-    uint32_t rc = env.gate();
-    if (rc != kOk) return rc;
-    rc = env.prepare();
-    if (rc != kOk) return rc;
-    uint32_t packet[256];
-    uint64_t done = 0ull;
-    while (done < bytes) {
-        const uint64_t chunk = (bytes - done) > RDNA4N_BUFFER_MAX_BYTES ? RDNA4N_BUFFER_MAX_BYTES : (bytes - done);
-        const uint32_t n = rdna4native::s1c::buffer_build(packet, 256u, 0ull, vaCanon + done, chunk, true, 0u);
-        if (n == 0u) return kBadArg;
-        rc = env.idle();
-        if (rc != kOk) return rc;
-        rc = env.gate();
-        if (rc != kOk) return rc;
-        uint64_t seq = 0ull;
-        rc = env.submit(packet, n, &seq);
-        if (rc != kOk) return rc;
-        done += chunk;
+// Wait ONLY for a kernel-submitted KGQ seqno to retire (never own_wait(s)).
+// Caller must hold neither gCliLock nor gRingLock.
+uint32_t wait_kernel_seq(uint64_t targetSeq) {
+    if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
+    const uint64_t start = now_ns();
+    bool stalled = false;
+    for (;;) {
+        const uint64_t ep = n1c_irq_epoch();
+        if (retired_now(emitted_now()) >= targetSeq) return kOk;
+        if (hung_now()) return kAborted;
+        const uint64_t el = now_ns() - start;
+        if (!stalled && el >= kWaitCapNs) {
+            if (!multi_on()) { hang_from_wait(); return kTimeout; }
+            (void)stall_from_wait();
+            stalled = true;
+            continue;
+        }
+        const uint64_t lim = stalled ? (kWaitCapNs + kRecoverWaitNs) : kWaitCapNs;
+        if (stalled && el >= lim) return kTimeout;
+        n1c_wait_relax(el, el < lim ? (lim - el) : 0ull, ep);
     }
-    return env.idle();
 }
 
-// Flush and invalidate GL2/TC before recycling a ReBAR visible-pool DCC BO back to vram_alloc. Caller holds ONLY s->lock.
+// Non-blocking global GL2/TC WB+INV emitted directly on KGQ under kOwnerKernel.
+// Caller holds at most s->lock (never gCliLock or gRingLock).
+uint32_t bo_gpu_gl2_inv_async(uint64_t *seqOut) {
+    if (seqOut == nullptr || gCtx == nullptr || gCtx->dev == nullptr) return kNotReady;
+    *seqOut = 0ull;
+    if (hung_now()) return hang_rc(true, false);
+    uint32_t dw[16];
+    uint32_t k = rdna4native::s1c::buffer_build_gl2_inv(dw, 8u);
+    if (k != 8u) return kBadArg;
+    IOLockLock(gRingLock);
+    const uint64_t seq = emitted_now() + 1ull;
+    k += emit_release_mem(dw + k, gCtx->cp.wb_bus + kWbOffsetNativeSeq, seq);
+    const uint32_t er = ring_put_locked(dw, k, seq, rdna4native::g2::kOwnerKernel, 0u, nullptr);
+    IOLockUnlock(gRingLock);
+    if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }
+    if (er != kOk) return er;
+    *seqOut = seq;
+    return kOk;
+}
+
+// Synchronous global GL2/TC WB+INV before recycling a ReBAR visible-pool DCC BO on close.
+// Caller holds at most s->lock (never gCliLock or gRingLock).
 uint32_t bo_gpu_gl2_inv(Session *s) {
-    if (s->bufferIbPa == 0ull) return kOk;
-    BufferEnv env{s};
-    uint32_t rc = env.gate();
-    if (rc != kOk) return rc;
-    rc = env.idle();
-    if (rc != kOk) return rc;
-    rc = env.gate();
-    if (rc != kOk) return rc;
-    uint32_t packet[16];
-    const uint32_t n = rdna4native::s1c::buffer_build_gl2_inv(packet, 16u);
-    if (n == 0u) return kBadArg;
+    const uint32_t gate = gpu_gate(s);
+    if (gate != kOk) return gate;
     uint64_t seq = 0ull;
-    rc = env.submit(packet, n, &seq);
-    if (rc != kOk) return rc;
-    return env.idle();
+    const uint32_t er = bo_gpu_gl2_inv_async(&seq);
+    if (er != kOk) return er;
+    return wait_kernel_seq(seq);
+}
+
+// Dedicated kernel-owned clear PT for zeroing DCC BOs (PTE.DCC=1) and SDMA0 fallback
+// at BoCreate outside Session::lock and gCliLock. Serialized by gClearPtLock only.
+// Lock order: ScopedPmAccess -> gClearPtLock -> gCliLock -> gRingLock -> gHangLock.
+namespace {
+constexpr uint32_t kClearArenaPages = 64u;
+constexpr uint64_t kClearArenaBytes = static_cast<uint64_t>(kClearArenaPages) * kPage;
+constexpr uint32_t kClearIbPages    = rdna4native::s1c::kClearIbBytes / static_cast<uint32_t>(kPage);
+constexpr uint64_t kClearIbVa       = 0x1000ull;      // PDB1[0] -> ibPdb0[0] -> ibPtb[1..16]
+constexpr uint64_t kClearDstBase    = 0x40000000ull;  // 1 GiB: PDB1[1] -> dstPdb0[0..32]
+
+struct ClearPtState {
+    bool           have;
+    VRAMAllocation arena;
+    uint32_t      *ibStaging;
+    uint64_t       ibPa;
+    uint64_t       rootPa;
+    uint64_t       pdb1Pa;
+    uint64_t       ibPdb0Pa;
+    uint64_t       ibPtbPa;
+    uint64_t       dstPdb0Pa;
+    uint64_t       scratchBasePa;
+    uint64_t       tlbSeq;
+};
+
+ClearPtState gClearPt {};
+IOLock      *gClearPtLock = nullptr;
+
+struct ClearPtMem {
+    uint64_t scratchBasePa;
+    uint32_t scratchUsed;
+    uint32_t scratchCap;
+    uint64_t rd(uint64_t pa, uint32_t idx) { return RBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u); }
+    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
+    uint64_t alloc_page() {
+        if (scratchUsed >= scratchCap) return 0ull;
+        const uint64_t pa = scratchBasePa + (uint64_t)scratchUsed * kPage;
+        bar0_memset_vram(*gCtx->dev, pa - gCtx->gmc.vram_base_offset, 0, kPage);
+        scratchUsed++;
+        return pa;
+    }
+};
+
+void clear_pt_write_static_tables(DeviceContext &dev) {
+    // Zero pages 16..20 (root, PDB1, IB PDB0, IB PTB, DST PDB0) and wire permanent IB mapping.
+    bar0_memset_vram(dev, gClearPt.rootPa - gCtx->gmc.vram_base_offset, 0, 5ull * kPage);
+    ClearPtMem m { gClearPt.scratchBasePa, 0u, 0u };
+    m.wr(gClearPt.rootPa,   0u, pde_encode(gClearPt.pdb1Pa));
+    m.wr(gClearPt.pdb1Pa,   0u, pde_encode(gClearPt.ibPdb0Pa));
+    m.wr(gClearPt.pdb1Pa,   1u, pde_encode(gClearPt.dstPdb0Pa));
+    m.wr(gClearPt.ibPdb0Pa, 0u, pde_encode(gClearPt.ibPtbPa));
+    const uint64_t ibFlags = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE, true, false);
+    for (uint32_t i = 0u; i < kClearIbPages; i++) {
+        m.wr(gClearPt.ibPtbPa, 1u + i, pte_encode(gClearPt.ibPa + (uint64_t)i * kPage, ibFlags));
+    }
+    amdgpu_hdp_flush(dev);
+}
+
+bool clear_pt_ensure_locked() {
+    if (gClearPt.have) return true;
+    if (gCtx == nullptr || gCtx->dev == nullptr) return false;
+    uint32_t *staging = static_cast<uint32_t *>(IOMalloc(rdna4native::s1c::kClearIbBytes));
+    if (staging == nullptr) return false;
+    VRAMAllocation a {};
+    bool ok = false;
+    IOLockLock(gCliLock);
+    if (gCtx->gmc.vram_alloc.is_inited() && gCtx->gmc.vram_alloc.alloc(kClearArenaBytes, kArenaBlockBytes, &a)) {
+        if (a.size >= kClearArenaBytes &&
+            rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, gCtx->dev->vramLimit,
+                                          gCtx->dev->bar0Size, gCtx->dev->vramSizeBytes)) {
+            ok = true;
+        } else {
+            gCtx->gmc.vram_alloc.free(a);
+        }
+    }
+    IOLockUnlock(gCliLock);
+    if (!ok) {
+        IOFree(staging, rdna4native::s1c::kClearIbBytes);
+        return false;
+    }
+    const uint64_t basePa = pa_of_mc(a.gpu_va);
+    gClearPt.arena         = a;
+    gClearPt.ibStaging     = staging;
+    gClearPt.ibPa          = basePa;
+    gClearPt.rootPa        = basePa + 16ull * kPage;
+    gClearPt.pdb1Pa        = basePa + 17ull * kPage;
+    gClearPt.ibPdb0Pa      = basePa + 18ull * kPage;
+    gClearPt.ibPtbPa       = basePa + 19ull * kPage;
+    gClearPt.dstPdb0Pa     = basePa + 20ull * kPage;
+    gClearPt.scratchBasePa = basePa + 21ull * kPage;
+    gClearPt.tlbSeq        = 0ull;
+    clear_pt_write_static_tables(*gCtx->dev);
+    gClearPt.have = true;
+    return true;
+}
+
+} // namespace
+
+uintptr_t clear_pt_owner() {
+    return reinterpret_cast<uintptr_t>(&gClearPt);
+}
+
+void n1c_s3_reinit_clear_helpers(BringupContext &ctx) {
+    n1c_s3_rezero_sdma_src(ctx);
+    if (gClearPt.have && ctx.dev != nullptr) {
+        clear_pt_write_static_tables(*ctx.dev);
+    }
+}
+
+// Zero [mc, mc + bytes) through the dedicated kernel clear PT (PTE.DCC = dcc) using
+// one large <= 64 KiB CP_DMA IB per 64 MiB window (<= 32736 B per packet, CP_SYNC on
+// final packet only, no RAW_WAIT, followed by PFP_SYNC_ME + GL2 WB/INV).
+// Caller MUST hold ScopedPmAccess and MUST NOT hold Session::lock or gCliLock.
+uint32_t bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
+    if (bytes == 0ull || (bytes & (kPage - 1ull)) != 0ull) return kBadArg;
+    if (gCtx == nullptr || gCtx->dev == nullptr) return kNotReady;
+    if (lazy_lock(&gClearPtLock) == nullptr) return kNoMemory;
+    if (hung_now()) return hang_rc(true, false);
+
+    DeviceContext &dev = *gCtx->dev;
+    const uint64_t leafFlags = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, false, false, dcc);
+    const uintptr_t owner = clear_pt_owner();
+    const bool allowHuge = hugepage_on();
+
+    smu_idle_dpm_note_activity(true, true);
+    IOLockLock(gClearPtLock);
+    if (!clear_pt_ensure_locked()) {
+        IOLockUnlock(gClearPtLock);
+        return kNoMemory;
+    }
+
+    uint32_t rc = kOk;
+    for (uint64_t off = 0ull; off < bytes;) {
+        if (hung_now()) { rc = hang_rc(true, false); break; }
+        const uint64_t winBytes = (bytes - off) > rdna4native::s1c::kClearWindowBytes
+                                ? rdna4native::s1c::kClearWindowBytes : (bytes - off);
+        const uint64_t pa = pa_of_mc(mc) + off;
+        // Preserve lower 21 bits so interior 2 MiB blocks align for PDB0 huge-page leaves.
+        const uint64_t dstVa = kClearDstBase + (pa & kHuge2mMask);
+
+        ClearPtMem cmem { gClearPt.scratchBasePa, 0u, kClearArenaPages - 21u };
+        const uint32_t mapRc = pt_map(gClearPt.rootPa, dstVa, winBytes / kPage, pa, leafFlags, cmem, allowHuge);
+        if (mapRc != kOk) {
+            bar0_memset_vram(dev, gClearPt.dstPdb0Pa - gCtx->gmc.vram_base_offset, 0, 34ull * 8u);
+            amdgpu_hdp_flush(dev);
+            rc = mapRc;
+            break;
+        }
+        const uint32_t ibDwords = rdna4native::s1c::buffer_build_zero_ib(
+            gClearPt.ibStaging, rdna4native::s1c::kClearIbMaxDwords, dstVa, winBytes);
+        if (ibDwords == 0u) {
+            bar0_memset_vram(dev, gClearPt.dstPdb0Pa - gCtx->gmc.vram_base_offset, 0, 34ull * 8u);
+            amdgpu_hdp_flush(dev);
+            rc = kBadArg;
+            break;
+        }
+        bar0_memcpy_to_vram(dev, gClearPt.arena.gpu_va - gCtx->gmc.vram_start, gClearPt.ibStaging, (size_t)ibDwords * 4u);
+        amdgpu_hdp_flush(dev);
+
+        // Acquire a pooled VMID (9..15) for this clear pass.
+        uint32_t clearVmid = 0u;
+        uint64_t busyStart = 0ull;
+        bool stallDone = false;
+        if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
+        for (;;) {
+            const uint64_t ep = n1c_irq_epoch();
+            if (hung_now()) { rc = hang_rc(true, false); break; }
+            rdna4vmid::Grant grant {};
+            IOLockLock(gCliLock);
+            ensure_vmid_pool_locked();
+            const uint64_t nextSeq = ++gClearPt.tlbSeq;
+            const rdna4vmid::Result pr = gVmidPool.grab(owner, gClearPt.rootPa, nextSeq, grant);
+            if (pr == rdna4vmid::Result::Exhausted) {
+                IOLockUnlock(gCliLock);
+                rc = kNoResources;
+                break;
+            }
+            if (pr == rdna4vmid::Result::Ok) {
+                if (grant.stolen && grant.prevOwner != 0u && grant.prevOwner != owner) {
+                    Session *prev = reinterpret_cast<Session *>(grant.prevOwner);
+                    if (__atomic_load_n(&prev->vmid, __ATOMIC_ACQUIRE) == grant.vmid) {
+                        __atomic_store_n(&prev->vmid, 0u, __ATOMIC_RELEASE);
+                    }
+                }
+                if (!gVmidCtxReady[grant.vmid]) {
+                    bool ctxOk = false;
+                    (void)ctx_prepare_vmid(grant.vmid, &ctxOk);
+                    if (!ctxOk) {
+                        (void)gVmidPool.quarantine(owner, grant.vmid);
+                        IOLockUnlock(gCliLock);
+                        rc = kNotReady;
+                        break;
+                    }
+                    gVmidCtxReady[grant.vmid] = true;
+                }
+                if (program_root(grant.vmid, gClearPt.rootPa) != kOk) {
+                    (void)gVmidPool.quarantine(owner, grant.vmid);
+                    IOLockUnlock(gCliLock);
+                    rc = kTimeout;
+                    break;
+                }
+                (void)gVmidPool.flushComplete(owner, grant.vmid, grant.flushSeq);
+                clearVmid = grant.vmid;
+                gVmidPool.beginSubmit(clearVmid);
+                IOLockUnlock(gCliLock);
+                break;
+            }
+            IOLockUnlock(gCliLock);
+            const uint64_t now = now_ns();
+            if (busyStart == 0ull) busyStart = now;
+            const uint64_t el = now - busyStart;
+            if (el >= kWaitCapNs + kRecoverWaitNs) { rc = kTimeout; break; }
+            if (!stallDone && el >= kWaitCapNs) {
+                stallDone = true;
+                (void)stall_from_wait();
+                (void)kcq_hang_poll();
+                continue;
+            }
+            n1c_wait_relax(el, (kWaitCapNs + kRecoverWaitNs) - el, ep);
+        }
+        if (rc != kOk || clearVmid == 0u) {
+            bar0_memset_vram(dev, gClearPt.dstPdb0Pa - gCtx->gmc.vram_base_offset, 0, 34ull * 8u);
+            amdgpu_hdp_flush(dev);
+            break;
+        }
+
+        IOLockLock(gRingLock);
+        const uint64_t clearSeq = emitted_now() + 1ull;
+        const uint64_t ibVa = kClearIbVa;
+        const uint32_t ibBytes = ibDwords * 4u;
+        const uint32_t pktN = build_submit(gSubmitBuf, (uint32_t)(sizeof(gSubmitBuf) / sizeof(gSubmitBuf[0])),
+                                           &ibVa, &ibBytes, 1u, clearVmid, false, 0ull,
+                                           gCtx->cp.wb_bus + kWbOffsetNativeSeq, clearSeq);
+        const uint32_t er = (pktN == 0u) ? (uint32_t)kIOReturnInternalError
+                                         : ring_put_locked(gSubmitBuf, pktN, clearSeq, rdna4native::g2::kOwnerKernel, 0u, nullptr);
+        IOLockUnlock(gRingLock);
+
+        uint32_t waitRc = er;
+        if (er == kOk) {
+            IOLockLock(gCliLock);
+            if (gVmidPool.ownerOf(clearVmid) == owner) {
+                gVmidPool.noteSubmit(clearVmid, rdna4vmid::kDomainGfx, clearSeq);
+            }
+            IOLockUnlock(gCliLock);
+            waitRc = wait_kernel_seq(clearSeq);
+        } else if (er == kTimeout) {
+            (void)stall_from_wait();
+        }
+
+        IOLockLock(gCliLock);
+        if (er == kOk && waitRc == kOk) {
+            bar0_memset_vram(dev, gClearPt.dstPdb0Pa - gCtx->gmc.vram_base_offset, 0, 34ull * 8u);
+            amdgpu_hdp_flush(dev);
+            const uint32_t parkRc = gPark.have ? program_root(clearVmid, gPark.pa) : flush_vmid(clearVmid);
+            gVmidPool.endSubmit(clearVmid);
+            if (parkRc == kOk) {
+                uint32_t rv = 0u;
+                (void)gVmidPool.forget(owner, true, rv);
+            } else {
+                (void)gVmidPool.quarantine(owner, clearVmid);
+                waitRc = parkRc;
+            }
+        } else {
+            gVmidPool.endSubmit(clearVmid);
+            (void)gVmidPool.quarantine(owner, clearVmid);
+            if (er != kOk) {
+                bar0_memset_vram(dev, gClearPt.dstPdb0Pa - gCtx->gmc.vram_base_offset, 0, 34ull * 8u);
+                amdgpu_hdp_flush(dev);
+            }
+        }
+        IOLockUnlock(gCliLock);
+
+        if (waitRc != kOk) { rc = waitRc; break; }
+        off += winBytes;
+    }
+    IOLockUnlock(gClearPtLock);
+    return rc;
 }
 
 IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill, uint64_t *seqOut) {
@@ -1423,7 +1717,7 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
     return (IOReturn)rc;
 }
 
-static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, uint64_t out[3]) {
+static IOReturn n1c_wait_kcq(const N1cRef &ref, Session *s, uint64_t target, uint64_t timeoutNs, uint64_t out[3]) {
     if (!async_compute_on()) return kIOReturnBadArgument;
     const uint64_t rawTarget = seq_raw(target);
     uint64_t em = kcq_emitted_now();
@@ -1433,6 +1727,7 @@ static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, ui
     uint64_t re = 0;
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
+        if (sess_peek(ref) != s) return kIOReturnNotReady;
         const uint64_t ep = n1c_irq_epoch();
         em = kcq_emitted_now();
         re = kcq_retired_now(em);
@@ -1449,6 +1744,7 @@ static IOReturn n1c_wait_kcq(Session *s, uint64_t target, uint64_t timeoutNs, ui
         n1c_wait_relax(el, to - el, ep);
     }
     if (kcq_hang_poll()) return kIOReturnTimeout;
+    if (sess_peek(ref) != s) return kIOReturnNotReady;
     if (sess_poisoned(s)) return kIOReturnAborted;
     em = kcq_emitted_now();
     re = kcq_retired_now(em);
@@ -1475,9 +1771,15 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     if (seq_is_vcn(target)) {
         const uint64_t raw = seq_raw(target);
         if (raw > __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE)) return kIOReturnBadArgument;
-        return vcn5::wait_user(*gCtx, raw, s->failedVcn, wait_timeout_ns(timeoutNs), out);
+        struct VcnWaitCtx { N1cRef ref; Session *s; };
+        VcnWaitCtx wctx { ref, s };
+        auto alive = [](void *p) -> bool {
+            const auto *c = static_cast<const VcnWaitCtx *>(p);
+            return sess_peek(c->ref) == c->s;
+        };
+        return vcn5::wait_user(*gCtx, raw, s->failedVcn, wait_timeout_ns(timeoutNs), out, alive, &wctx);
     }
-    if (seq_is_compute(target)) return n1c_wait_kcq(s, target, timeoutNs, out);
+    if (seq_is_compute(target)) return n1c_wait_kcq(ref, s, target, timeoutNs, out);
     uint64_t res = 0;
     uint64_t em = emitted_now();
     const uint32_t rrc = rdna4native::g2::own_wait_resolve(target, em, __atomic_load_n(&s->emitted, __ATOMIC_ACQUIRE), &res);   // 0.0.627: LAST = this session's own last seqno
@@ -1487,6 +1789,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
     uint64_t re = 0;
     if (n1c_irq_wait_enabled()) (void)lazy_lock(&gWaitLock);
     for (;;) {
+        if (sess_peek(ref) != s) return kIOReturnNotReady;
         const uint64_t ep = n1c_irq_epoch();
         em = emitted_now();
         re = retired_now(em);
@@ -1498,6 +1801,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t target, uint64_t timeoutNs, uint64
         n1c_wait_relax(el, to - el, ep);
     }
     if (hang_poll()) return kIOReturnTimeout;                // this call's wait detected the hang
+    if (sess_peek(ref) != s) return kIOReturnNotReady;
     if (sess_poisoned(s)) return kIOReturnAborted;           // 0.0.627: this call's stall named the caller guilty
     out[0] = 1; out[1] = re; out[2] = em;
     return kIOReturnSuccess;
@@ -1626,6 +1930,11 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint64_t drainTimeoutMs) {
         gPmBarrier.abort_drain();
         return drc;
     }
+    if (gCliLock != nullptr) {
+        IOLockLock(gCliLock);
+        n1c_drain_deferred_vram_locked(true);
+        IOLockUnlock(gCliLock);
+    }
     return kIOReturnSuccess;
 }
 
@@ -1723,6 +2032,7 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     IOLockUnlock(gCliLock);
 
     if (rc == kIOReturnSuccess) {
+        n1c_s3_reinit_clear_helpers(ctx);
         amdgpu_hdp_flush(*ctx.dev);
         (void)flush_vmid(0u);
         if (ctx.gmc.mmhub.gart_enabled) {
@@ -2042,21 +2352,21 @@ struct G1Env {
         uint32_t rc = kOk;
         do {
             if (!s->open || s->id != gG1.ref.id || gG1.ref.slot != 0u || s->hello || s->nBos != 0u ||
-                s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr) { rc = kNotReady; break; }   // the context is ours: fresh, no client, no BO
+                s->bo == nullptr || s->boUsed == nullptr || s->maps == nullptr || s->vaOrder == nullptr) { rc = kNotReady; break; }   // the context is ours: fresh, no client, no BO
             VRAMAllocation a {};
             if (!gCtx->gmc.vram_alloc.alloc(kTestBytes, kArenaBlockBytes, &a)) { rc = kNoMemory; break; }
             const uint64_t off = a.gpu_va - gCtx->gmc.vram_start;
             if (a.size < kTestBytes || !rdna4rebar::vis_vram_range_ok(a.gpu_va, a.size, gCtx->gmc.vram_start, dev.vramLimit, dev.bar0Size, dev.vramSizeBytes)) { gCtx->gmc.vram_alloc.free(a); rc = kNoMemory; break; }
             bar0_memset_vram(dev, off, 0, kTestBytes);
             Bo b {};
-            b.kind = kBoVis; b.uc = true; b.size = kTestBytes; b.mc = a.gpu_va; b.a = a;
-            s->bo[1] = b; s->boUsed[1] = 1; s->nBos = 1; s->vramBytes += kTestBytes;   // an ordinary BO of the session: close frees it, HUNG leaks it
+            b.kind = kBoVis; b.uc = true; b.everMapped = 1u; b.mapCount = 1u; b.size = kTestBytes; b.mc = a.gpu_va; b.a = a;
+            s->bo[1] = b; s->boUsed[1] = 1; s->nBos = 1; s->boHighWater = 1u; s->boFreeHint = 2u; s->vramBytes += kTestBytes;   // an ordinary BO of the session: close frees it, HUNG leaks it
             gG1.boOff = off;
             const uint32_t vmf = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE | RDNA4N_VM_MTYPE_UC;
             PtMem mem{ s };
             rc = pt_map(s->rootPa, kTestVa, kTestBytes / kPage, pa_of_mc(a.gpu_va), leaf_flags(vmf, true, false), mem);
             if (rc != kOk) break;
-            s->maps[0] = VaEnt{ kTestVa, kTestBytes, 0, 1u, vmf };
+            va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->mapHighWater, 0u, VaEnt{ kTestVa, kTestBytes, 0, 1u, vmf });
             amdgpu_hdp_flush(dev);
             rc = flush_vmid(kNativeVmid);
         } while (false);

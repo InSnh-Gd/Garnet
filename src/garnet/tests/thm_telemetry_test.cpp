@@ -101,13 +101,30 @@ int main(int argc, char **argv) {
     expect(!cache_fresh(true, 1000ull, 1000ull + kCacheIntervalNs), "exactly 2 s -> stale (refresh)");
     expect(!cache_fresh(true, 5000ull, 4000ull), "backward timestamp -> stale");
 
+    // Atomic seqlock cache read/write consistency
+    {
+        Cache c {};
+        bool has = true; uint64_t ts = 1u; int32_t t = 1; uint32_t f = 1u, v = 1u;
+        expect(cache_read(c, &has, &ts, &t, &f, &v) && !has && ts == 0u && t == 0 && f == 0u && v == 0u,
+               "empty seqlock cache reads cleanly as hasCache=false");
+        cache_write(c, 123456789ull, 61, 1850u, GARNET_TELEM_TEMP | GARNET_TELEM_FAN);
+        expect(cache_read(c, &has, &ts, &t, &f, &v) && has && ts == 123456789ull && t == 61 &&
+               f == 1850u && v == (GARNET_TELEM_TEMP | GARNET_TELEM_FAN),
+               "seqlock cache_write publishes consistent atomic snapshot");
+        // Odd sequence (writer active) fails closed rather than returning torn fields.
+        __atomic_store_n(&c.seq, 3u, __ATOMIC_RELAXED);
+        expect(!cache_read(c, &has, &ts, &t, &f, &v), "odd seqlock sequence refuses torn read");
+    }
+
     // Source pins: fail-closed IP discovery, no hardcoded THM base, zero SMU mailbox in telemetry, zero MMIO in GarnetAccel
     if (argc > 1) {
         const std::string root(argv[1]);
         const std::string drv = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
         const std::string stg = slurp(root + "/src/garnet/src/GarnetDriverStages.cpp");
         const std::string acc = slurp(root + "/src/garnet-accel/src/GarnetAccel.cpp");
-        expect(!drv.empty() && !stg.empty() && !acc.empty(), "kernel sources readable");
+        const std::string lnk = slurp(root + "/src/garnet/src/GarnetAccelLink.cpp");
+        const std::string ucp = slurp(root + "/src/garnet/src/GarnetUserClient.cpp");
+        expect(!drv.empty() && !stg.empty() && !acc.empty() && !lnk.empty() && !ucp.empty(), "kernel sources readable");
         expect(stg.find("IPBlock::THM") != std::string::npos, "buildDeviceContext resolves THM from IP discovery");
         expect(stg.find("0x16600") == std::string::npos && drv.find("0x16600") == std::string::npos &&
                stg.find("0x59800") == std::string::npos && drv.find("0x59800") == std::string::npos,
@@ -119,6 +136,23 @@ int main(int argc, char **argv) {
         expect(body.find("smu_") == std::string::npos && body.find("C2PMSG") == std::string::npos &&
                body.find("IOLockLock") == std::string::npos && body.find("ScopedGfxOffGuard") == std::string::npos,
                "readThermalTelemetry is lockless and never touches SMU mailbox or GfxOffGuard");
+        expect(body.find("__ATOMIC_SEQ_CST") != std::string::npos &&
+               body.find("garnetthm::cache_read(") != std::string::npos &&
+               body.find("garnetthm::cache_write(") != std::string::npos,
+               "readThermalTelemetry uses Dekker SEQ_CST guard and atomic seqlock cache");
+        // All 4 teardown/sleep paths call quiesceThermalTelemetry() (no bare thmTelemetryReady = 0 stores left)
+        size_t qCalls = 0, qPos = 0;
+        while ((qPos = drv.find("quiesceThermalTelemetry()", qPos)) != std::string::npos) { ++qCalls; qPos += 25; }
+        expect(qCalls >= 7u, "quiesceThermalTelemetry defined and invoked across stop, sleepWakeCallback, s3QuiesceDisplayHook, and s3SleepInterestCallback");
+        expect(drv.find("thmTelemetryReady, 0u, __ATOMIC_RELEASE") == std::string::npos,
+               "no un-drained thmTelemetryReady=0 release store remains");
+        // GarnetAccelLink static singleton (no IOFree UAF) and GarnetUserClient lock + smuSeq.held guards
+        expect(lnk.find("gStaticDev") != std::string::npos && lnk.find("IOFree(") == std::string::npos,
+               "GarnetAccelLink uses static singleton Dev instead of lockless IOFree");
+        expect(ucp.find("IOLockLock(clientLock)") != std::string::npos &&
+               ucp.find("if (!smuSeq.held)") != std::string::npos &&
+               ucp.find("n1c_vram_alloc_excl(") != std::string::npos,
+               "GarnetUserClient synchronizes slots with clientLock, guards smuSeq.held, and locks VRAM allocator");
         expect(acc.find("\"Temperature(C)\"") != std::string::npos &&
                acc.find("\"Fan Speed(RPM)\"") != std::string::npos &&
                acc.find("gOps->get_telemetry(") != std::string::npos,

@@ -36,6 +36,7 @@
 #include "dcn/display_state_pure.h"   // in-kext display state & primary hand-off (pure)
 #include "amd/amdgpu_init.h"
 #include "amd/garnet_s3_lifecycle.hpp"
+#include "amd/thm_telemetry_pure.h"
 struct RDNA4Counters;
 
 #define RDNA4LOG(fmt, ...) ::amdgpu::rdna4_logf("Garnet: " fmt "\n", ##__VA_ARGS__)
@@ -127,6 +128,7 @@ public:
 	int32_t  readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uint32_t *validMask);
 
 private:
+	void     quiesceThermalTelemetry();
 	// --- register harness (BAR5) ---
 	bool     mapRegisters();
 	void     unmapRegisters();
@@ -239,13 +241,8 @@ private:
 	uint32_t           bootPciIdentity { UINT32_MAX };
 	uint32_t           thmTelemetryReady { 0u };
 	uint32_t           thmTelemetryBusy  { 0u };
-	uint32_t           thmTelemetrySeq   { 0u };
 	uint32_t           thmBaseDword      { 0u };
-	uint64_t           thmLastReadNs     { 0u };
-	int32_t            thmCachedTempC    { 0 };
-	uint32_t           thmCachedFanRpm   { 0u };
-	uint32_t           thmCachedValid    { 0u };
-	uint8_t            thmHasCache       { 0u };
+	garnetthm::Cache   thmCache          {};
 	uint8_t            pcieAtomicCapOff { 0 };
 	uint16_t           pcieAtomicSavedDevCtl2 { 0 };
 	bool               pcieAtomicModified { false };

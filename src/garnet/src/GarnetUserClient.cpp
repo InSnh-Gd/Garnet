@@ -69,8 +69,14 @@ bool GarnetUserClient::initWithTask(task_t owningTask, void *securityID,
 bool GarnetUserClient::start(IOService *provider) {
 	owner = OSDynamicCast(GarnetDriver, provider);
 	if (!owner) return false;
-	if (!super::start(provider)) return false;
-	opened = true;
+	clientLock = IOLockAlloc();
+	if (!clientLock) return false;
+	if (!super::start(provider)) {
+		IOLockFree(clientLock);
+		clientLock = nullptr;
+		return false;
+	}
+	__atomic_store_n(&opened, true, __ATOMIC_RELEASE);
 	UCLOG("client opened (ABI %u)", RDNA4_UC_ABI_VERSION);
 	return true;
 }
@@ -78,23 +84,36 @@ bool GarnetUserClient::start(IOService *provider) {
 void GarnetUserClient::stop(IOService *provider) {
 	// Release anything the client left behind — a crashed test tool must not
 	// leak VRAM for the life of the boot.
+	__atomic_store_n(&opened, false, __ATOMIC_RELEASE);
 	auto *ctx = owner ? owner->bringupContext() : nullptr;
-	uint32_t leaked = 0;
+	Slot drained[kMaxAllocs] {};
+	uint32_t drainedCount = 0;
+	if (clientLock) IOLockLock(clientLock);
 	for (uint32_t i = 0; i < kMaxAllocs; i++) {
 		if (!slots[i].inUse) continue;
-		if (!ctx) { slots[i].inUse = false; leaked++; continue; }
-		auto &pool = slots[i].hi ? ctx->gmc.vram_alloc_hi : ctx->gmc.vram_alloc;
-		if (pool.is_inited()) pool.free(slots[i].a);
+		drained[drainedCount++] = slots[i];
 		slots[i].inUse = false;
-		leaked++;
 	}
-	if (leaked) UCLOG("client closed with %u allocation(s) still held — freed", leaked);
-	opened = false;
+	if (clientLock) IOLockUnlock(clientLock);
+	for (uint32_t i = 0; i < drainedCount; i++) {
+		if (!ctx) continue;
+		if (drained[i].hi) amdgpu::n1c_vram_free_hi_excl(*ctx, drained[i].a);
+		else amdgpu::n1c_vram_free_excl(*ctx, drained[i].a);
+	}
+	if (drainedCount) UCLOG("client closed with %u allocation(s) still held — freed", drainedCount);
 	super::stop(provider);
 }
 
+void GarnetUserClient::free() {
+	if (clientLock) {
+		IOLockFree(clientLock);
+		clientLock = nullptr;
+	}
+	super::free();
+}
+
 IOReturn GarnetUserClient::clientClose() {
-	if (opened) terminate();
+	if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) terminate();
 	return kIOReturnSuccess;
 }
 
@@ -147,7 +166,7 @@ IOReturn GarnetUserClient::doAllocVRAM(IOExternalMethodArguments *args) {
 	if (amdgpu::n1c_refuse_legacy(amdgpu::kN1cSiteAllocVRAM)) return kIOReturnNotPermitted;   // NATIVE S1c (0.0.601): refused once the native VM self-test ran
 	if (args->scalarInputCount < 2 || args->scalarOutputCount < 2) return kIOReturnBadArgument;
 	auto *ctx = owner->bringupContext();
-	if (!ctx || !ctx->gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
+	if (!ctx || !ctx->gmc.vram_alloc.is_inited() || !clientLock) return kIOReturnNotReady;
 
 	const uint64_t size  = args->scalarInput[0];
 	uint64_t       align = args->scalarInput[1];
@@ -163,15 +182,25 @@ IOReturn GarnetUserClient::doAllocVRAM(IOExternalMethodArguments *args) {
 	auto &pool = hi ? ctx->gmc.vram_alloc_hi : ctx->gmc.vram_alloc;
 	if (!pool.is_inited()) return kIOReturnNotReady;
 
+	IOLockLock(clientLock);
 	uint32_t slot = 0;
 	for (uint32_t i = 1; i < kMaxAllocs; i++) if (!slots[i].inUse) { slot = i; break; }
-	if (slot == 0) return kIOReturnNoResources;
+	if (slot == 0) {
+		IOLockUnlock(clientLock);
+		return kIOReturnNoResources;
+	}
 
 	amdgpu::VRAMAllocation a {};
-	if (!pool.alloc(size, align, &a)) return kIOReturnNoMemory;
+	const bool ok = hi ? amdgpu::n1c_vram_alloc_hi_excl(*ctx, size, align, &a)
+	                   : amdgpu::n1c_vram_alloc_excl(*ctx, size, align, &a);
+	if (!ok) {
+		IOLockUnlock(clientLock);
+		return kIOReturnNoMemory;
+	}
 	slots[slot].inUse = true;
 	slots[slot].hi    = hi;
 	slots[slot].a     = a;
+	IOLockUnlock(clientLock);
 	args->scalarOutput[0] = a.gpu_va;
 	args->scalarOutput[1] = slot;
 	return kIOReturnSuccess;
@@ -180,14 +209,23 @@ IOReturn GarnetUserClient::doAllocVRAM(IOExternalMethodArguments *args) {
 IOReturn GarnetUserClient::doFreeVRAM(IOExternalMethodArguments *args) {
 	if (amdgpu::n1c_refuse_legacy(amdgpu::kN1cSiteFreeVRAM)) return kIOReturnNotPermitted;   // NATIVE S1c (0.0.601): refused once the native VM self-test ran
 	if (args->scalarInputCount < 1) return kIOReturnBadArgument;
+	if (!clientLock) return kIOReturnNotReady;
 	const uint64_t h = args->scalarInput[0];
-	if (h == 0 || h >= kMaxAllocs || !slots[h].inUse) return kIOReturnBadArgument;
+	if (h == 0 || h >= kMaxAllocs) return kIOReturnBadArgument;
+	IOLockLock(clientLock);
+	if (!slots[h].inUse) {
+		IOLockUnlock(clientLock);
+		return kIOReturnBadArgument;
+	}
+	const bool hi = slots[h].hi;
+	const amdgpu::VRAMAllocation a = slots[h].a;
+	slots[h].inUse = false;
+	IOLockUnlock(clientLock);
 	auto *ctx = owner->bringupContext();
 	if (ctx) {
-		auto &pool = slots[h].hi ? ctx->gmc.vram_alloc_hi : ctx->gmc.vram_alloc;
-		if (pool.is_inited()) pool.free(slots[h].a);
+		if (hi) amdgpu::n1c_vram_free_hi_excl(*ctx, a);
+		else amdgpu::n1c_vram_free_excl(*ctx, a);
 	}
-	slots[h].inUse = false;
 	return kIOReturnSuccess;
 }
 
@@ -197,13 +235,18 @@ IOReturn GarnetUserClient::doWriteVRAM(IOExternalMethodArguments *args) {
 	const uint64_t gpu_va = args->scalarInput[0];
 	const uint32_t len    = args->structureInputSize;
 	if (len == 0 || len > RDNA4_UC_MAX_XFER) return kIOReturnBadArgument;
-	if (!rangeIsOurs(gpu_va, len)) return kIOReturnNotPermitted;
 	auto *ctx = owner->bringupContext();
 	auto *dev = owner->deviceContext();
-	if (!ctx || !dev) return kIOReturnNotReady;
+	if (!ctx || !dev || !clientLock) return kIOReturnNotReady;
 
+	IOLockLock(clientLock);
+	if (!rangeIsOurs(gpu_va, len)) {
+		IOLockUnlock(clientLock);
+		return kIOReturnNotPermitted;
+	}
 	amdgpu::vram_memcpy(*dev, gpu_va - ctx->gmc.vram_start, args->structureInput, len);
 	amdgpu::gmc_hdp_flush(*dev);
+	IOLockUnlock(clientLock);
 	return kIOReturnSuccess;
 }
 
@@ -214,17 +257,22 @@ IOReturn GarnetUserClient::doReadVRAM(IOExternalMethodArguments *args) {
 	if (len == 0 || len > RDNA4_UC_MAX_XFER || len > args->structureOutputSize)
 		return kIOReturnBadArgument;
 	if ((len & 3) != 0) return kIOReturnBadArgument;
-	if (!rangeIsOurs(gpu_va, len)) return kIOReturnNotPermitted;
 	auto *ctx = owner->bringupContext();
 	auto *dev = owner->deviceContext();
-	if (!ctx || !dev) return kIOReturnNotReady;
+	if (!ctx || !dev || !clientLock) return kIOReturnNotReady;
 
+	IOLockLock(clientLock);
+	if (!rangeIsOurs(gpu_va, len)) {
+		IOLockUnlock(clientLock);
+		return kIOReturnNotPermitted;
+	}
 	// Read through the MM_INDEX window: that is the GPU's own view of VRAM,
 	// so what comes back is what a shader would see, not a stale CPU copy.
 	const uint64_t off = gpu_va - ctx->gmc.vram_start;
 	auto *out = static_cast<uint32_t *>(args->structureOutput);
 	for (uint64_t i = 0; i < len / 4; i++)
 		out[i] = amdgpu::RVRAM32_via_mm(*dev, off + i * 4);
+	IOLockUnlock(clientLock);
 	args->structureOutputSize = (uint32_t)len;
 	return kIOReturnSuccess;
 }
@@ -236,14 +284,19 @@ IOReturn GarnetUserClient::doSubmitIB(IOExternalMethodArguments *args) {
 	const uint32_t len_dw  = (uint32_t)args->scalarInput[1];
 	const uint32_t vmid    = (uint32_t)args->scalarInput[2];
 	if (len_dw == 0 || len_dw > 0x10000u) return kIOReturnBadArgument;
-	if (!rangeIsOurs(gpu_va, (uint64_t)len_dw * 4)) return kIOReturnNotPermitted;
 	auto *ctx = owner->bringupContext();
 	auto *dev = owner->deviceContext();
-	if (!ctx || !dev || !ctx->cp.inited) return kIOReturnNotReady;
+	if (!ctx || !dev || !ctx->cp.inited || !clientLock) return kIOReturnNotReady;
 
 	amdgpu::smu_idle_dpm_note_activity(true, true);
+	IOLockLock(clientLock);
+	if (!rangeIsOurs(gpu_va, (uint64_t)len_dw * 4)) {
+		IOLockUnlock(clientLock);
+		return kIOReturnNotPermitted;
+	}
 	uint32_t fence = 0;
 	kern_return_t r = amdgpu::cp_submit_ib(*dev, ctx->cp, gpu_va, len_dw, vmid, &fence);
+	IOLockUnlock(clientLock);
 	if (r == kIOReturnSuccess) owner->noteSubmit();
 	args->scalarOutput[0] = fence;
 	return r;
@@ -323,9 +376,9 @@ IOReturn GarnetUserClient::doSelfTest(IOExternalMethodArguments *args) {
 
 	// One scratch page + one IB page for the whole run.
 	amdgpu::VRAMAllocation ib {}, target {};
-	if (!ctx->gmc.vram_alloc.alloc(4096, 4096, &ib)) return kIOReturnNoMemory;
-	if (!ctx->gmc.vram_alloc.alloc(4096, 4096, &target)) {
-		ctx->gmc.vram_alloc.free(ib);
+	if (!amdgpu::n1c_vram_alloc_excl(*ctx, 4096, 4096, &ib)) return kIOReturnNoMemory;
+	if (!amdgpu::n1c_vram_alloc_excl(*ctx, 4096, 4096, &target)) {
+		amdgpu::n1c_vram_free_excl(*ctx, ib);
 		return kIOReturnNoMemory;
 	}
 	const uint64_t ib_off  = ib.gpu_va - ctx->gmc.vram_start;
@@ -352,7 +405,7 @@ IOReturn GarnetUserClient::doSelfTest(IOExternalMethodArguments *args) {
 			dw[n++] = magic;
 			break;
 		default:
-			ctx->gmc.vram_alloc.free(target); ctx->gmc.vram_alloc.free(ib);
+			amdgpu::n1c_vram_free_excl(*ctx, target); amdgpu::n1c_vram_free_excl(*ctx, ib);
 			return kIOReturnUnsupported;
 		}
 
@@ -396,8 +449,8 @@ IOReturn GarnetUserClient::doSelfTest(IOExternalMethodArguments *args) {
 	}
 	out.elapsed_us = elapsed_total;
 
-	ctx->gmc.vram_alloc.free(target);
-	ctx->gmc.vram_alloc.free(ib);
+	amdgpu::n1c_vram_free_excl(*ctx, target);
+	amdgpu::n1c_vram_free_excl(*ctx, ib);
 
 	UCLOG("selftest %u: %u/%u iterations, %u failures (first at %u), kr=%#x, %llu us",
 	      out.test_id, out.iterations_run, in.iterations, out.failures,
@@ -487,8 +540,12 @@ IOReturn GarnetUserClient::doMetrics(IOExternalMethodArguments *args) {
 	if (!dev) return kIOReturnNotReady;
 
 	amdgpu::SmuMetricsResult res {};
-	amdgpu::SmuSeq smuSeq;   // 0.0.604: the whole table-transfer sequence under the shared mailbox lock (PPSMC and DAL)
-	kern_return_t r = amdgpu::smu_read_metrics(*dev, &res);
+	kern_return_t r = kIOReturnNoResources;
+	{
+		amdgpu::SmuSeq smuSeq;
+		if (!smuSeq.held) return kIOReturnNoResources;
+		r = amdgpu::smu_read_metrics(*dev, &res);
+	}
 	if (r != kIOReturnSuccess) return r;
 	amdgpu::smu_log_metrics(res);
 	if (res.if_version != 0u) {
@@ -531,8 +588,12 @@ IOReturn GarnetUserClient::doPowerState(IOExternalMethodArguments *args) {
 	if (state > 4) return kIOReturnBadArgument;
 	auto *dev = owner->deviceContext();
 	if (!dev) return kIOReturnNotReady;
-	amdgpu::SmuSeq smuSeq;   // 0.0.604: both clock messages of the power state under the shared mailbox lock
-	const IOReturn kr = amdgpu::smu_set_power_state(*dev, state);
+	IOReturn kr = kIOReturnNoResources;
+	{
+		amdgpu::SmuSeq smuSeq;
+		if (!smuSeq.held) return kIOReturnNoResources;
+		kr = amdgpu::smu_set_power_state(*dev, state);
+	}
 	if (kr == kIOReturnSuccess) amdgpu::smu_idle_dpm_manual_override(state);
 	return kr;
 }
@@ -678,7 +739,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector,
                                           IOExternalMethodArguments *args,
                                           IOExternalMethodDispatch *dispatch,
                                           OSObject *target, void *reference) {
-	if (!owner || !args) return kIOReturnNotReady;
+	if (!owner || !args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
 	switch (selector) {
 	case kRDNA4SelGetInfo:     return doGetInfo(args);
 	case kRDNA4SelAllocVRAM:   return doAllocVRAM(args);

@@ -17,6 +17,7 @@
 #ifndef GarnetUserClient_hpp
 #define GarnetUserClient_hpp
 
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include "GarnetUserClientABI.h"
 #include "amd/amdgpu_vram.h"
@@ -32,6 +33,7 @@ public:
 	                      OSDictionary *properties) override;
 	bool     start(IOService *provider) override;
 	void     stop(IOService *provider) override;
+	void     free() override;
 	IOReturn clientClose() override;
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	                        IOExternalMethodDispatch *dispatch, OSObject *target,
@@ -75,12 +77,13 @@ private:
 	IOReturn doComputeProfile(IOExternalMethodArguments *args);
 	IOReturn doAccelExperiment(IOExternalMethodArguments *args);
 
-	// True if `gpu_va .. gpu_va+len` lies inside a live allocation of ours.
+	// True if `gpu_va .. gpu_va+len` lies inside a live allocation of ours (caller holds clientLock).
 	bool rangeIsOurs(uint64_t gpu_va, uint64_t len) const;
 
-	GarnetDriver *owner { nullptr };
-	task_t         task  { nullptr };
-	bool           opened { false };
+	GarnetDriver *owner      { nullptr };
+	task_t        task       { nullptr };
+	IOLock       *clientLock { nullptr };
+	bool          opened     { false };
 };
 
 #endif /* GarnetUserClient_hpp */

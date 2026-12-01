@@ -299,7 +299,7 @@ static void o5_reach(const std::string &root) {
     const std::string cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp");
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
     expect(!ext.empty(), "externalMethod is found");
-    const size_t pOpen = ext.find("if (!args || !opened) return kIOReturnNotReady;"), pGate = ext.find("if (!rdna4native::policy::selector_allowed(adminClient, selector)) {"), pSw = ext.find("switch (selector) {");
+    const size_t pOpen = ext.find("if (!args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;"), pGate = ext.find("if (!rdna4native::policy::selector_allowed(adminClient, selector)) {"), pSw = ext.find("switch (selector) {");
     expect(pOpen != std::string::npos && pGate != std::string::npos && pSw != std::string::npos && pOpen < pGate && pGate < pSw, "E: the selector gate sits after the opened check and BEFORE the switch (reachable for every selector)");
     if (pGate != std::string::npos && pSw != std::string::npos) {
         const size_t pAppGate = ext.find("// 0.0.640 (G4): an APP client reaches only");   // 0.0.640: the APP gate follows the uid-88 gate; this block is the uid-88 gate alone

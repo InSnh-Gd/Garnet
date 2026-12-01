@@ -192,8 +192,13 @@ public:
             Slot &slot = slots_[vmid];
             if (!usable(vmid) || slot.owner != owner || slot.pd != pd || slot.quarantined) continue;
             out.vmid = vmid;
-            out.flushSeq = slot.flushSeq;
-            if (tlbSeq > slot.boundSeq && (!slot.flushPending || tlbSeq > slot.flushSeq)) {
+            // If a prior grant never completed its initial bind/flush (boundSeq == 0),
+            // force a full rebind + TLB flush so hardware CONTEXTn is never left stale.
+            if (slot.boundSeq == 0u) {
+                out.rebind = true;
+                slot.flushPending = true;
+                if (tlbSeq > slot.flushSeq) slot.flushSeq = tlbSeq;
+            } else if (tlbSeq > slot.boundSeq && (!slot.flushPending || tlbSeq > slot.flushSeq)) {
                 slot.flushSeq = tlbSeq;
                 slot.flushPending = true;
                 ++stats_.flushes;

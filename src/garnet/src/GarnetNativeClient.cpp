@@ -50,9 +50,9 @@ IOReturn IOAccelGarnetNativeClient::create(GarnetDriver *owner, IOService *attac
 		const IOReturn mrc = amdgpu::n1c_mark_app(ref, uc->appKey);
 		if (mrc != kIOReturnSuccess) { amdgpu::n1c_close(ref, "app mark refused"); uc->release(); return mrc; }
 	}
-	uc->opened = true;
-	if (!uc->attach(attachTo)) { amdgpu::n1c_close(ref, "attach failed"); uc->opened = false; uc->release(); return kIOReturnInternalError; }
-	if (!uc->start(attachTo))  { uc->detach(attachTo); amdgpu::n1c_close(ref, "start failed"); uc->opened = false; uc->release(); return kIOReturnInternalError; }
+	__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);
+	if (!uc->attach(attachTo)) { __atomic_store_n(&uc->opened, false, __ATOMIC_RELEASE); amdgpu::n1c_close(ref, "attach failed"); uc->release(); return kIOReturnInternalError; }
+	if (!uc->start(attachTo))  { __atomic_store_n(&uc->opened, false, __ATOMIC_RELEASE); uc->detach(attachTo); amdgpu::n1c_close(ref, "start failed"); uc->release(); return kIOReturnInternalError; }
 	const int pid = proc_selfpid();
 	char comm[32] {};
 	proc_name(pid, comm, (int)sizeof(comm));
@@ -129,19 +129,19 @@ bool IOAccelGarnetNativeClient::start(IOService *provider) {
 
 // Cleanup is idempotent (n1c_close), and runs from every path the contract names: clientClose, clientDied (which calls clientClose) and stop.
 void IOAccelGarnetNativeClient::stop(IOService *provider) {
-	if (opened) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, "stop"); opened = false; }   // 0.0.617 (K1); 0.0.627: keyed on THIS session being WindowServer's
+	if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, "stop"); }
 	super::stop(provider);
 }
 
 IOReturn IOAccelGarnetNativeClient::clientClose() {
-	if (opened) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, "clientClose"); opened = false; terminate(); }   // 0.0.617 (K1): the WindowServer client's close disarms an armed display pipe FIRST, with no lock held (0.0.627: keyed on THIS session being WindowServer's)
+	if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, "clientClose"); terminate(); }
 	return kIOReturnSuccess;
 }
 
 IOReturn IOAccelGarnetNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
 	if (!memory) return kIOReturnBadArgument;
 	*memory = nullptr;
-	if (!opened) return kIOReturnNotReady;
+	if (!__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
 	return amdgpu::n1c_memory_for_handle(amdgpu::N1cRef{ sessSlot, sessId }, (uint32_t)type, options, memory);
 }
 
@@ -149,7 +149,7 @@ IOReturn IOAccelGarnetNativeClient::clientMemoryForType(UInt32 type, IOOptionBit
 IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
                                             OSObject *target, void *reference) {
 	(void)dispatch; (void)target; (void)reference;
-	if (!args || !opened) return kIOReturnNotReady;
+	if (!args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
 	if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) return kIOReturnBadArgument;
 	const uint32_t sic = args->scalarInputCount, soc = args->scalarOutputCount, sis = args->structureInputSize, sos = args->structureOutputSize;
 	const uint64_t *si = args->scalarInput;

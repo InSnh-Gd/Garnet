@@ -73,4 +73,52 @@ constexpr bool cache_fresh(bool hasSample, uint64_t lastNs, uint64_t nowNs,
     return hasSample && nowNs >= lastNs && (nowNs - lastNs) < minIntervalNs;
 }
 
+// Lockless seqlock cache using atomic relaxed accesses on every payload field
+// so concurrent readers never incur data-race UB while a writer updates fields.
+struct Cache {
+    uint32_t seq        { 0u };
+    uint64_t lastReadNs { 0u };
+    int32_t  tempC      { 0 };
+    uint32_t fanRpm     { 0u };
+    uint32_t validMask  { 0u };
+    uint8_t  hasSample  { 0u };
+};
+
+inline void cache_write(Cache &c, uint64_t nowNs, int32_t tempC, uint32_t fanRpm, uint32_t validMask) {
+    const uint32_t s = __atomic_load_n(&c.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c.tempC, tempC, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.fanRpm, fanRpm, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.validMask, validMask, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.lastReadNs, nowNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.hasSample, static_cast<uint8_t>(1u), __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+inline bool cache_read(const Cache &c, bool *outHas, uint64_t *outTs,
+                       int32_t *outT, uint32_t *outF, uint32_t *outV) {
+    for (uint32_t tries = 0; tries < 8u; ++tries) {
+        const uint32_t s1 = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1u) != 0u) continue;
+        const bool has = __atomic_load_n(&c.hasSample, __ATOMIC_RELAXED) != 0u;
+        const uint64_t ts = __atomic_load_n(&c.lastReadNs, __ATOMIC_RELAXED);
+        const int32_t t = __atomic_load_n(&c.tempC, __ATOMIC_RELAXED);
+        const uint32_t f = __atomic_load_n(&c.fanRpm, __ATOMIC_RELAXED);
+        const uint32_t v = __atomic_load_n(&c.validMask, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *outHas = has;
+            *outTs = ts;
+            *outT = t;
+            *outF = f;
+            *outV = v;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace garnetthm

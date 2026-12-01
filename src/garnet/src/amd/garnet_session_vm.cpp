@@ -320,7 +320,9 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         uint8_t *boUsed = static_cast<uint8_t *>(IOMalloc(sizeof(uint8_t) * RDNA4N_MAX_BOS));
         Bo *bo = static_cast<Bo *>(IOMalloc(sizeof(Bo) * RDNA4N_MAX_BOS));
         VaEnt *maps = static_cast<VaEnt *>(IOMalloc(sizeof(VaEnt) * kMaxMaps));
-        if (boUsed == nullptr || bo == nullptr || maps == nullptr) {
+        uint16_t *vaOrder = static_cast<uint16_t *>(IOMalloc(sizeof(uint16_t) * kMaxMaps));
+        if (boUsed == nullptr || bo == nullptr || maps == nullptr || vaOrder == nullptr) {
+            if (vaOrder != nullptr) IOFree(vaOrder, sizeof(uint16_t) * kMaxMaps);
             if (maps != nullptr) IOFree(maps, sizeof(VaEnt) * kMaxMaps);
             if (bo != nullptr) IOFree(bo, sizeof(Bo) * RDNA4N_MAX_BOS);
             if (boUsed != nullptr) IOFree(boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS);
@@ -331,9 +333,16 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
         bzero(boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS);
         bzero(bo, sizeof(Bo) * RDNA4N_MAX_BOS);
         bzero(maps, sizeof(VaEnt) * kMaxMaps);
+        bzero(vaOrder, sizeof(uint16_t) * kMaxMaps);
         s->boUsed = boUsed;
         s->bo = bo;
         s->maps = maps;
+        s->vaOrder = vaOrder;
+        s->vaCount = 0u;
+        s->mapFreeHint = 0u;
+        s->mapHighWater = 0u;
+        s->boFreeHint = 1u;
+        s->boHighWater = 0u;
         s->pagesInBlk = 4u;   // forces the first block
         PtMem mem{ s };
         s->rootPa = mem.alloc_page();
@@ -364,6 +373,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     if (rc != kIOReturnSuccess) {
         if (s != nullptr) {
             pt_release_blocks(s);
+            if (s->vaOrder != nullptr) { IOFree(s->vaOrder, sizeof(uint16_t) * kMaxMaps); s->vaOrder = nullptr; }
             if (s->maps != nullptr) { IOFree(s->maps, sizeof(VaEnt) * kMaxMaps); s->maps = nullptr; }
             if (s->bo != nullptr) { IOFree(s->bo, sizeof(Bo) * RDNA4N_MAX_BOS); s->bo = nullptr; }
             if (s->boUsed != nullptr) { IOFree(s->boUsed, sizeof(uint8_t) * RDNA4N_MAX_BOS); s->boUsed = nullptr; }
@@ -462,20 +472,21 @@ void n1c_close(const N1cRef &ref, const char *how) {
     const bool ownIdle = !leak;
     uint32_t nBos = 0, nHost = 0; uint64_t vramB = 0, gttB = 0, hostB = 0;
     bool hadVisDcc = false;
-    for (uint32_t h = 1; h < RDNA4N_MAX_BOS; h++) {
+    for (uint32_t h = 1; h <= s->boHighWater && h < RDNA4N_MAX_BOS; h++) {
         if (!s->boUsed[h]) continue;
         nBos++;
         if (s->bo[h].kind == kBoGtt) gttB += s->bo[h].size;
         else if (s->bo[h].kind == kBoHost) { hostB += s->bo[h].size; nHost++; }   // 0.0.612
         else {
             vramB += s->bo[h].size;
-            if (rdna4native::s1c::bo_needs_free_gl2_inv(s->bo[h].kind == kBoVis, s->bo[h].dcc)) hadVisDcc = true;
+            if (s->bo[h].everMapped != 0u && rdna4native::s1c::bo_needs_free_gl2_inv(s->bo[h].kind == kBoVis, s->bo[h].dcc)) hadVisDcc = true;
         }
     }
     if (!leak && hadVisDcc && bo_gpu_gl2_inv(s) != kOk) leak = true;
     const uint64_t seqs = s->emitted;
     const uint32_t ptPages = s->ptPages;
     IOLockLock(gCliLock);
+    n1c_drain_deferred_vram_locked();
     bool parked = false;
     const uint32_t closeVmid = s->pinnedVmid ? kNativeVmid : gVmidPool.vmidOf(reinterpret_cast<uintptr_t>(s));
     if (s->pinnedVmid) __atomic_store_n(&s->vmid, closeVmid, __ATOMIC_RELAXED);
@@ -486,7 +497,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
     if (!leak) {
         for (uint32_t h = 1; h < RDNA4N_MAX_BOS; h++) if (s->boUsed[h]) bo_release(s, h, kRelClosing);
-        (void)va_remove_prt(s->maps, kMaxMaps);
+        (void)va_idx_remove_prt(s->maps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater);
         session_sync_prt(s);
         bool slots = false;
         const FenceWindow &win = gWin[s->slot];
@@ -505,7 +516,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
         if (nHost != 0u) N1C_LOG("client closed (%s): %u host imports (%llu KiB) unmapped, then completed and released", how, nHost, (unsigned long long)(hostB >> 10));   // 0.0.612
     } else {
         // HUNG (or this slot's own work not proven retired): nothing the GPU might still read is freed; the context stays as it is, and the slot is DEAD.
-        (void)va_remove_prt(s->maps, kMaxMaps);
+        (void)va_idx_remove_prt(s->maps, s->vaOrder, s->vaCount, s->mapFreeHint, s->mapHighWater);
         session_sync_prt(s);
         N1C_LOG("client closed (%s): slot %u VMID %u: %u BOs (%llu MiB VRAM, %llu MiB GTT), %u PT pages, %llu seqs, LEAKED (HUNG)", how, s->slot, closeVmid, nBos,
                 (unsigned long long)(vramB >> 20), (unsigned long long)(gttB >> 20), ptPages, (unsigned long long)seqs);
@@ -519,12 +530,19 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
     // Detach CPU bookkeeping tables before publishing open=false; free outside both locks.
     // On HUNG leak, GPU VRAM/GTT/host backing descriptors remain leaked, while these CPU arrays are safe to free.
+    uint16_t *const vaOrderFree = s->vaOrder;
     VaEnt *const mapsFree = s->maps;
     Bo *const boFree = s->bo;
     uint8_t *const boUsedFree = s->boUsed;
+    s->vaOrder = nullptr;
     s->maps = nullptr;
     s->bo = nullptr;
     s->boUsed = nullptr;
+    s->vaCount = 0u;
+    s->mapFreeHint = 0u;
+    s->mapHighWater = 0u;
+    s->boFreeHint = 1u;
+    s->boHighWater = 0u;
     __atomic_store_n(&s->vmid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->hello, false, __ATOMIC_RELEASE);
     __atomic_store_n(&s->open, false, __ATOMIC_RELEASE);          // the Session itself is static (slot 0) or never freed (slots 1..63)
@@ -535,6 +553,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
     else __atomic_sub_fetch(&gOpenFlag, 1u, __ATOMIC_SEQ_CST);
     IOLockUnlock(gCliLock);
     IOLockUnlock(sl);   // R1: through the local, never the record: a racing n1c_open may already be re-initialising it (it never writes the lock field)
+    if (vaOrderFree != nullptr) IOFree(vaOrderFree, sizeof(uint16_t) * kMaxMaps);
     if (mapsFree != nullptr) IOFree(mapsFree, sizeof(VaEnt) * kMaxMaps);
     if (boFree != nullptr) IOFree(boFree, sizeof(Bo) * RDNA4N_MAX_BOS);
     if (boUsedFree != nullptr) IOFree(boUsedFree, sizeof(uint8_t) * RDNA4N_MAX_BOS);
@@ -628,9 +647,18 @@ IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out) {
 }
 
 IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
-    if (!sess_hello(ref)) return kIOReturnNotReady;
-    Session *s = sess_peek(ref);
+    ScopedPmAccess pm;
+    if (!pm.ok()) return kIOReturnNotReady;
+    Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;
+    const bool ws = s->ws;
+    const bool app = __atomic_load_n(&s->app, __ATOMIC_ACQUIRE);
+    const uint32_t vmid = __atomic_load_n(&s->vmid, __ATOMIC_ACQUIRE);
+    const uint64_t gttCap = s->gttCap;
+    const uint64_t gttUsed = s->gttUsed;
+    const uint64_t gttMaxBo = s->gttMaxBo;
+    const uint64_t ptUsed = (uint64_t)s->nblk * kArenaBlockBytes;
+    sess_unlock(s);
     BringupContext &c = *gCtx;
     memset(o, 0, sizeof(*o));
     const IPVersion v = c.dev->ip.getVersion(IPBlock::GC);
@@ -638,7 +666,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     char callerName[GARNET_VT_PROC_NAME_MAX + 1] = {};
     garnet_webkit::current_proc_name(callerName, sizeof(callerName));
     const bool vtEnabled = vcn5::vt_enabled();
-    const bool vtDenied = vcn5::vt_proc_denied(callerName, s->ws);
+    const bool vtDenied = vcn5::vt_proc_denied(callerName, ws);
     o->abi_version = RDNA4N_ABI_VERSION; o->kext_build = kN1cKextBuild;
     o->flags = RDNA4N_INFO_BUFFER_OPS | RDNA4N_CAP_VM_PRT | RDNA4N_CAP_CHIP_INFO |
                (dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u) | (async_compute_on() ? RDNA4N_CAP_ASYNC_COMPUTE : 0u) |
@@ -650,7 +678,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
                (n1c_kill_switch() ? RDNA4N_INFO_KILL_SWITCH : 0u) |
                (vtEnabled ? RDNA4N_INFO_VT_ENABLED : 0u) |
                (vtDenied ? RDNA4N_INFO_VT_DENIED : 0u);
-    o->vmid = __atomic_load_n(&s->vmid, __ATOMIC_ACQUIRE);
+    o->vmid = vmid;
     {
         ScopedGfxOffGuard gfxOffGuard(*c.dev);
         if (!gfxOffGuard.ok()) return gfxOffGuard.status();
@@ -660,6 +688,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->ring_size_dw = c.cp.ring_size_dwords; o->max_ibs = RDNA4N_MAX_IBS;
     uint64_t visTotal, visFree, hiTotal, hiFree, othersHeld, ptHeld;
     IOLockLock(gCliLock);   // one snapshot for the pool numbers and the budget below (no session lock is held here, never across a GPU wait)
+    n1c_drain_deferred_vram_locked();
     visTotal = c.gmc.vram_alloc.size(); visFree = c.gmc.vram_alloc.bytes_free();
     hiTotal = c.gmc.vram_alloc_hi.is_inited() ? c.gmc.vram_alloc_hi.size() : 0;
     hiFree = c.gmc.vram_alloc_hi.is_inited() ? c.gmc.vram_alloc_hi.bytes_free() : 0;
@@ -667,15 +696,15 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     IOLockUnlock(gCliLock);
     o->vram_vis_total = visTotal; o->vram_vis_free = visFree;
     o->vram_hi_total = hiTotal; o->vram_hi_free = hiFree;
-    o->gtt_cap = s->gttCap; o->gtt_used = s->gttUsed; o->gtt_max_bo = s->gttMaxBo;
-    o->pt_cap = kPtCap; o->pt_used = (uint64_t)s->nblk * kArenaBlockBytes;
+    o->gtt_cap = gttCap; o->gtt_used = gttUsed; o->gtt_max_bo = gttMaxBo;
+    o->pt_cap = kPtCap; o->pt_used = ptUsed;
     o->reserved[0] = (uint32_t)(gWc & 0xFFFFFFFFu); o->reserved[1] = (uint32_t)(gWc >> 32);   // the native write counter (a diagnostic; the contract leaves reserved[] unused)
     o->reserved[2] = RDNA4N_ABI_MINOR;                                                          // ABI 1.1 (0.0.603): the minor
     o->seq_emitted = em; o->seq_retired = retired_now(em);
     {   // 0.0.640 (G4), ABI 1.10: the session's VRAM budget (reserved[3..7]); all zero for a WindowServer session and with the switch OFF.
         const uint64_t poolTotal = rdna4native::g2::sat_add(visTotal, hiTotal);
         const uint64_t poolFree = rdna4native::g2::sat_add(visFree, hiFree);
-        rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), s->ws, __atomic_load_n(&s->app, __ATOMIC_ACQUIRE), othersHeld, poolTotal, poolFree, ptHeld), o->reserved);
+        rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), ws, app, othersHeld, poolTotal, poolFree, ptHeld), o->reserved);
     }
     o->va_low_first = kVaFirst; o->va_low_last = 0x00007FFFFFFFFFFFull;
     o->va_high_first = 0xFFFF800000000000ull; o->va_high_last = 0xFFFFFFFFFFFFFFFFull;

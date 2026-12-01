@@ -68,19 +68,17 @@ constexpr bool would_exceed(uint64_t used, uint64_t add, uint64_t cap) { return 
 // ---- BoCreate placement -----------------------------------------------------------------------------------------------------
 enum PlaceKind : uint32_t { kPlaceNone = 0, kPlaceVis = 1, kPlaceGtt = 2 };
 struct Place { uint32_t rc; uint32_t kind; uint64_t size; uint64_t align; bool uc; bool hiOk; bool dcc; };
-// Kill-switch boot-arg `garnet-dcc=0`: default ON (DCC and hi-pool BOs are GPU CP_DMA cleared on first GemVa map).
+// Kill-switch boot-arg `garnet-dcc=0`: default ON (all VRAM BOs are zeroed once at BoCreate).
 constexpr bool dcc_boot_enabled(bool present, uint32_t val) { return !present || val != 0u; }
-// Visible non-DCC BOs zero via BAR0 at BoCreate so CPU maps see clean zeros before GemVa; DCC BOs and hi-pool BOs
-// (including non-DCC hi-pool BOs for DCC->non-DCC reverse-reuse protection) zero via GPU CP_DMA through their own PTEs.
-constexpr bool bo_needs_bar0_zero(bool isVis, bool dcc) { return isVis && !dcc; }
-constexpr bool bo_needs_gpu_clear(bool isVis, bool dcc) { return dcc || !isVis; }
+// VRAM zeroing strategy at BoCreate (always runs before publishing the handle):
+//   - Visible non-DCC: unlocked BAR0 memset + HDP flush
+//   - Hi-pool non-DCC: unlocked SDMA0 COPY_LINEAR from kernel zero VRAM buffer (fallback: clear PT DCC=0)
+//   - DCC (visible ReBAR or hi-pool): dedicated kernel clear PT (PTE.DCC=1) + large CP_DMA IB + GL2 WB/INV
+enum BoZeroKind : uint32_t { kBoZeroBar0 = 0u, kBoZeroSdma = 1u, kBoZeroGfxPt = 2u };
+constexpr BoZeroKind bo_zero_kind(bool isVis, bool dcc) { return dcc ? kBoZeroGfxPt : (isVis ? kBoZeroBar0 : kBoZeroSdma); }
+constexpr bool bo_needs_bar0_zero(bool isVis, bool dcc) { return bo_zero_kind(isVis, dcc) == kBoZeroBar0; }
 // Visible-pool DCC BOs (ReBAR) flush/invalidate GL2 before recycling back to vram_alloc for non-DCC BAR0 reuse.
 constexpr bool bo_needs_free_gl2_inv(bool isVis, bool dcc) { return isVis && dcc; }
-inline void bo_gpu_clear_advance(uint8_t &needsGpuClear, uint64_t &clearedBytes, uint64_t boSize, uint64_t mapOff, uint64_t mapSize) {
-    if (needsGpuClear == 0u) return;
-    if (mapOff <= clearedBytes && mapSize > clearedBytes - mapOff) clearedBytes = mapOff + mapSize;
-    if (clearedBytes >= boSize) needsGpuClear = 0u;
-}
 // Kill-switch boot-arg `garnet-hugepage=0`: default ON when absent or nonzero.
 constexpr bool hugepage_boot_enabled(bool present, uint32_t val) { return !present || val != 0u; }
 // Kill-switch boot-arg `garnet-async-compute=0`: default ON when absent or nonzero.
@@ -352,6 +350,225 @@ inline uint32_t va_remove_prt(VaEnt *t, uint32_t n) {
     uint32_t r = 0;
     for (uint32_t i = 0; i < n; i++) if (va_ent_is_prt(t[i])) { t[i] = VaEnt{ 0, 0, 0, 0, 0 }; r++; }
     return r;
+}
+
+// ---- O(log N) sorted VA index over pairwise-disjoint live slots in `maps[0..cap)` ------------------------------------------
+// `order[0..count)` stores indices into `maps[]` sorted ascending by `maps[slot].start`.
+// Because live entries are pairwise disjoint, `start + size <= next.start`, so binary search
+// on `end > addr` locates overlap, exact match, EXEC coverage, and range plans in O(log N).
+inline uint32_t va_idx_lower_bound(const VaEnt *t, const uint16_t *order, uint32_t count, uint64_t addr) {
+    uint32_t lo = 0u, hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        const VaEnt &e = t[order[mid]];
+        if (e.start + e.size <= addr) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+inline int va_idx_overlap(const VaEnt *t, const uint16_t *order, uint32_t count, uint64_t start, uint64_t size) {
+    if (size == 0ull) return -1;
+    const uint32_t pos = va_idx_lower_bound(t, order, count, start);
+    if (pos < count && t[order[pos]].start < start + size) return (int)order[pos];
+    return -1;
+}
+inline int va_idx_find_exact(const VaEnt *t, const uint16_t *order, uint32_t count, uint32_t handle, uint64_t start, uint64_t size) {
+    const uint32_t pos = va_idx_lower_bound(t, order, count, start);
+    if (pos < count) {
+        const uint32_t slot = order[pos];
+        const VaEnt &e = t[slot];
+        if (e.handle == handle && e.start == start && e.size == size) return (int)slot;
+    }
+    return -1;
+}
+inline int va_idx_find_covering(const VaEnt *t, const uint16_t *order, uint32_t count, uint64_t addr) {
+    const uint32_t pos = va_idx_lower_bound(t, order, count, addr);
+    if (pos < count) {
+        const uint32_t slot = order[pos];
+        if (t[slot].start <= addr && addr < t[slot].start + t[slot].size) return (int)slot;
+    }
+    return -1;
+}
+inline bool va_idx_exec_covered_hint(const VaEnt *t, uint32_t cap, const uint16_t *order, uint32_t count,
+                                     uint64_t start, uint32_t bytes, uint32_t *hint) {
+    if (bytes == 0u) return false;
+    const uint64_t end = start + (uint64_t)bytes;
+    if (end < start) return false;
+    if (hint != nullptr && *hint < cap) {
+        const VaEnt &e = t[*hint];
+        if (va_ent_used(e) && e.handle != 0u && (e.flags & RDNA4N_VM_PAGE_PRT) == 0u &&
+            (e.flags & kIbNeedFlags) == kIbNeedFlags && e.start <= start) {
+            const uint64_t off = start - e.start;
+            if (off <= e.size && (uint64_t)bytes <= e.size - off) return true;
+        }
+    }
+    uint32_t pos = va_idx_lower_bound(t, order, count, start);
+    uint64_t cur = start;
+    int firstHit = -1;
+    while (cur < end && pos < count) {
+        const uint32_t slot = order[pos];
+        const VaEnt &e = t[slot];
+        if (e.start > cur || cur >= e.start + e.size) return false;
+        if (e.handle == 0u || (e.flags & RDNA4N_VM_PAGE_PRT) != 0u || (e.flags & kIbNeedFlags) != kIbNeedFlags) return false;
+        if (firstHit < 0) firstHit = (int)slot;
+        cur = e.start + e.size;
+        pos++;
+    }
+    if (cur >= end) {
+        if (hint != nullptr && firstHit >= 0) *hint = (uint32_t)firstHit;
+        return true;
+    }
+    return false;
+}
+inline uint32_t va_idx_alloc_slot(const VaEnt *t, uint32_t cap, uint32_t &freeHint) {
+    if (cap == 0u) return 0xFFFFFFFFu;
+    const uint32_t start = freeHint < cap ? freeHint : 0u;
+    for (uint32_t i = start; i < cap; i++) {
+        if (!va_ent_used(t[i])) { freeHint = (i + 1u < cap) ? (i + 1u) : 0u; return i; }
+    }
+    for (uint32_t i = 0u; i < start; i++) {
+        if (!va_ent_used(t[i])) { freeHint = (i + 1u < cap) ? (i + 1u) : 0u; return i; }
+    }
+    return 0xFFFFFFFFu;
+}
+inline void va_idx_insert_at(VaEnt *t, uint16_t *order, uint32_t &count, uint32_t &highWater, uint32_t slot, const VaEnt &e) {
+    t[slot] = e;
+    const uint32_t pos = va_idx_lower_bound(t, order, count, e.start);
+    for (uint32_t i = count; i > pos; i--) order[i] = order[i - 1u];
+    order[pos] = (uint16_t)slot;
+    count++;
+    if (slot + 1u > highWater) highWater = slot + 1u;
+}
+inline void va_idx_erase_slot(VaEnt *t, uint16_t *order, uint32_t &count, uint32_t &freeHint, uint32_t &highWater, uint32_t slot) {
+    if (!va_ent_used(t[slot])) return;
+    const uint32_t pos = va_idx_lower_bound(t, order, count, t[slot].start);
+    if (pos < count && order[pos] == (uint16_t)slot) {
+        for (uint32_t i = pos; i + 1u < count; i++) order[i] = order[i + 1u];
+        count--;
+    }
+    t[slot] = VaEnt{ 0, 0, 0, 0, 0 };
+    if (slot < freeHint) freeHint = slot;
+    while (highWater > 0u && !va_ent_used(t[highWater - 1u])) highWater--;
+}
+inline VaRangePlan va_idx_range_plan(const VaEnt *t, uint32_t cap, const uint16_t *order, uint32_t count,
+                                     uint64_t start, uint64_t size) {
+    VaRangePlan p{ cap >= count ? (cap - count) : 0u, 0u, 0u, 0u, false };
+    const uint64_t end = start + size;
+    for (uint32_t pos = va_idx_lower_bound(t, order, count, start); pos < count; pos++) {
+        const VaEnt &e = t[order[pos]];
+        const uint64_t es = e.start, ee = es + e.size;
+        if (es >= end) break;
+        if (ee <= start) continue;
+        p.overlapping++;
+        if (va_ent_is_prt(e)) p.hasPrtOverlap = true;
+        if (es >= start && ee <= end) p.covered++;
+        else if (es < start && ee > end) p.splits++;
+    }
+    return p;
+}
+template <class OnDelta>
+inline bool va_idx_carve(VaEnt *t, uint32_t cap, uint16_t *order, uint32_t &count, uint32_t &freeHint, uint32_t &highWater,
+                         uint64_t start, uint64_t size, OnDelta &&onDelta) {
+    const VaRangePlan plan = va_idx_range_plan(t, cap, order, count, start, size);
+    if (!va_clear_fits(plan)) return false;
+    const uint64_t end = start + size;
+    VaEnt splitRight{ 0, 0, 0, 0, 0 };
+    bool haveSplit = false;
+    const uint32_t first = va_idx_lower_bound(t, order, count, start);
+    uint32_t rd = first, wr = first;
+    while (rd < count) {
+        const uint32_t slot = order[rd];
+        VaEnt &e = t[slot];
+        const uint64_t es = e.start, ee = es + e.size;
+        if (es >= end) break;
+        rd++;
+        if (ee <= start) { order[wr++] = (uint16_t)slot; continue; }
+        if (es >= start && ee <= end) {
+            if (e.handle != 0u) onDelta(e.handle, -1);
+            e = VaEnt{ 0, 0, 0, 0, 0 };
+            if (slot < freeHint) freeHint = slot;
+        } else if (es < start && ee > end) {
+            const uint64_t rightOff = (e.handle != 0u) ? (e.off + (end - es)) : 0ull;
+            splitRight = VaEnt{ end, ee - end, rightOff, e.handle, e.flags };
+            haveSplit = true;
+            e.size = start - es;
+            order[wr++] = (uint16_t)slot;
+        } else if (es < start) {
+            e.size = start - es;
+            order[wr++] = (uint16_t)slot;
+        } else {
+            const uint64_t trim = end - es;
+            e.start = end;
+            e.size = ee - end;
+            if (e.handle != 0u) e.off += trim;
+            order[wr++] = (uint16_t)slot;
+        }
+    }
+    if (wr < rd) {
+        while (rd < count) order[wr++] = order[rd++];
+        count = wr;
+    }
+    while (highWater > 0u && !va_ent_used(t[highWater - 1u])) highWater--;
+    if (haveSplit) {
+        const uint32_t newSlot = va_idx_alloc_slot(t, cap, freeHint);
+        if (newSlot == 0xFFFFFFFFu) return false;
+        va_idx_insert_at(t, order, count, highWater, newSlot, splitRight);
+        if (splitRight.handle != 0u) onDelta(splitRight.handle, +1);
+    }
+    return true;
+}
+template <class OnDelta>
+inline bool va_idx_replace_apply(VaEnt *t, uint32_t cap, uint16_t *order, uint32_t &count, uint32_t &freeHint, uint32_t &highWater,
+                                 const VaEnt &e, OnDelta &&onDelta) {
+    if (!va_ent_used(e)) return false;
+    const VaRangePlan plan = va_idx_range_plan(t, cap, order, count, e.start, e.size);
+    if (!va_replace_fits(plan)) return false;
+    if (!va_idx_carve(t, cap, order, count, freeHint, highWater, e.start, e.size, onDelta)) return false;
+    const uint32_t slot = va_idx_alloc_slot(t, cap, freeHint);
+    if (slot == 0xFFFFFFFFu) return false;
+    va_idx_insert_at(t, order, count, highWater, slot, e);
+    if (e.handle != 0u) onDelta(e.handle, +1);
+    return true;
+}
+inline uint32_t va_idx_remove_handle(VaEnt *t, uint16_t *order, uint32_t &count, uint32_t &freeHint, uint32_t &highWater, uint32_t handle) {
+    uint32_t wr = 0u, removed = 0u;
+    for (uint32_t rd = 0u; rd < count; rd++) {
+        const uint32_t slot = order[rd];
+        if (t[slot].handle == handle) {
+            t[slot] = VaEnt{ 0, 0, 0, 0, 0 };
+            if (slot < freeHint) freeHint = slot;
+            removed++;
+        } else {
+            order[wr++] = (uint16_t)slot;
+        }
+    }
+    count = wr;
+    if (removed != 0u) while (highWater > 0u && !va_ent_used(t[highWater - 1u])) highWater--;
+    return removed;
+}
+inline uint32_t va_idx_remove_prt(VaEnt *t, uint16_t *order, uint32_t &count, uint32_t &freeHint, uint32_t &highWater) {
+    uint32_t wr = 0u, removed = 0u;
+    for (uint32_t rd = 0u; rd < count; rd++) {
+        const uint32_t slot = order[rd];
+        if (va_ent_is_prt(t[slot])) {
+            t[slot] = VaEnt{ 0, 0, 0, 0, 0 };
+            if (slot < freeHint) freeHint = slot;
+            removed++;
+        } else {
+            order[wr++] = (uint16_t)slot;
+        }
+    }
+    count = wr;
+    if (removed != 0u) while (highWater > 0u && !va_ent_used(t[highWater - 1u])) highWater--;
+    return removed;
+}
+inline PrtStats va_idx_prt_stats(const VaEnt *t, const uint16_t *order, uint32_t count) {
+    PrtStats st{ 0u, 0ull };
+    for (uint32_t i = 0u; i < count; i++) {
+        const VaEnt &e = t[order[i]];
+        if (va_ent_is_prt(e)) { st.maps++; st.pages += e.size / kPage; }
+    }
+    return st;
 }
 
 // ---- the page-table tree over an abstract memory ------------------------------------------------------------------------------

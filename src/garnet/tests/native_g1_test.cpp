@@ -438,7 +438,7 @@ static void g9_pins(const std::string &root) {
     expect_u("every G1 wait is the pure bounded wait (the kernel has none of its own)", count_of(g1, "wait_until("), 0);
     // the WindowServer note
     // 0.0.627 (G2): the note is set by the open itself, from the client's WindowServer-session flag, under gCliLock with the open; the close clears it before the open count drops
-    expect(ncl.find("wsSession = d.reason == rdna4native::policy::kReasonWindowServer;") != std::string::npos && in_order(ncl, { "amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);", "uc->opened = true;", "if (!uc->attach(attachTo))" }) &&
+    expect(ncl.find("wsSession = d.reason == rdna4native::policy::kReasonWindowServer;") != std::string::npos && in_order(ncl, { "amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);", "__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);", "if (!uc->attach(attachTo))" }) &&
            ncl.find("n1c_note_ws_session") == std::string::npos, "the native client opens with its WindowServer flag (the note is part of the open)");
     { const std::string op = between(eng, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {", "\n}\n");
       expect(in_order(op, { "IOLockLock(gCliLock);", "__atomic_store_n(&s->open, true, __ATOMIC_RELEASE);", "if (ws) __atomic_store_n(&gSessWs, 1u, __ATOMIC_SEQ_CST);", "IOLockUnlock(gCliLock);" }), "n1c_open sets the note for a WindowServer open, under the client lock"); }

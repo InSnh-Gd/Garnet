@@ -136,19 +136,61 @@ int main() {
     for (unsigned i = 0; i < 262144; ++i) source[i] = i ^ 0x5a5a5a5a;
     std::memset(target, 0, sizeof target);
     unsigned copied = 0;
-    for (unsigned i = 8; i + 7 <= n && dw[i] == 0xc0055000; i += 7) {
-        assert(dw[i + 1] == 0xe0300000);
+    unsigned pktIdx = 0;
+    for (unsigned i = 8; i + 7 <= n && dw[i] == 0xc0055000; i += 7, ++pktIdx) {
         const uint32_t bytes = dw[i + 6] & ~(1u << 30);
-        assert(bytes <= 32736 && !(bytes & 3) && (dw[i + 6] & (1u << 30)));
+        const bool last = (copied + bytes == q.length);
+        assert(dw[i + 1] == (last ? 0xe0300000u : 0x60300000u));
+        assert(bytes <= 32736 && !(bytes & 3));
+        assert(((dw[i + 6] & (1u << 30)) != 0u) == (pktIdx == 0u));
         assert(dw[i + 2] == src + copied && dw[i + 4] == dst + copied);
         std::memcpy(reinterpret_cast<char *>(target) + copied,
                     reinterpret_cast<char *>(source) + copied, bytes);
         copied += bytes;
     }
-    assert(copied == q.length && std::memcmp(source, target, sizeof target) == 0);
+    assert(copied == q.length && pktIdx == 33u && std::memcmp(source, target, sizeof target) == 0);
     assert(dw[8 + 33 * 7] == 0xc0004200 && dw[10 + 33 * 7] == 0xc0065800);
+    // Multi-chunk 1 MiB fill: CP_SYNC on final packet only, zero RAW_WAIT, all chunks <= 32736.
+    const uint32_t nf = buffer_build(dw, 1024, 0, dst, q.length, true, 0x12345678);
+    assert(nf == n);
+    unsigned filled = 0, fillPkts = 0;
+    for (unsigned i = 8; i + 7 <= nf && dw[i] == 0xc0055000; i += 7, ++fillPkts) {
+        const uint32_t bytes = dw[i + 6] & ~(1u << 30);
+        const bool last = (filled + bytes == q.length);
+        assert(dw[i + 1] == (last ? 0xc0300000u : 0x40300000u));
+        assert((dw[i + 6] & (1u << 30)) == 0u && bytes <= 32736 && !(bytes & 3));
+        assert(dw[i + 2] == 0x12345678u && dw[i + 3] == 0u && dw[i + 4] == dst + filled);
+        filled += bytes;
+    }
+    assert(filled == q.length && fillPkts == 33u);
     assert(buffer_build(dw, 1024, 0, dst, 64, true, 0x12345678) == 32);
-    assert(dw[9] == 0xc0300000 && dw[10] == 0x12345678 && dw[11] == 0);
+    assert(dw[9] == 0xc0300000 && dw[10] == 0x12345678 && dw[11] == 0 && (dw[14] & (1u << 30)) == 0u);
+    // Large kernel clear IB (64 MiB window -> 2050 CP_DMA packets <= 32736 B each, fits in 64 KiB IB).
+    {
+        static uint32_t clearIb[kClearIbMaxDwords];
+        assert(buffer_build_zero_ib(clearIb, kClearIbMaxDwords, 0x40000000ull, 0ull) == 0u);
+        assert(buffer_build_zero_ib(clearIb, kClearIbMaxDwords, 0x40000000ull, kClearWindowBytes + 4096ull) == 0u);
+        assert(buffer_build_zero_ib(clearIb, kClearIbMaxDwords, 0x40000002ull, 4096ull) == 0u);
+        const uint32_t cn = buffer_build_zero_ib(clearIb, kClearIbMaxDwords, 0x40000000ull, kClearWindowBytes);
+        assert(cn > 18u && cn <= kClearIbMaxDwords);
+        assert(clearIb[0] == 0xc0065800u && clearIb[7] == 0x1c3f1u);
+        uint64_t zeroed = 0ull;
+        uint32_t cpkts = 0u;
+        uint32_t ci = 8u;
+        for (; ci + 7u <= cn && clearIb[ci] == 0xc0055000u; ci += 7u, ++cpkts) {
+            const uint32_t bytes = clearIb[ci + 6u] & ~(1u << 30);
+            const bool last = (zeroed + bytes == kClearWindowBytes);
+            assert(bytes > 0u && bytes <= 32736u && (bytes & 3u) == 0u);
+            assert((clearIb[ci + 6u] & (1u << 30)) == 0u);
+            assert(clearIb[ci + 1u] == (last ? 0xc0300000u : 0x40300000u));
+            assert(clearIb[ci + 2u] == 0u && clearIb[ci + 3u] == 0u);
+            const uint64_t pktDst = static_cast<uint64_t>(clearIb[ci + 4u]) | (static_cast<uint64_t>(clearIb[ci + 5u]) << 32);
+            assert(pktDst == 0x40000000ull + zeroed);
+            zeroed += bytes;
+        }
+        assert(zeroed == kClearWindowBytes && cpkts == 2051u);
+        assert(ci + 10u <= cn && clearIb[ci] == 0xc0004200u && clearIb[ci + 2u] == 0xc0065800u && clearIb[ci + 9u] == 0x1c3f1u);
+    }
     assert(buffer_build_gl2_inv(dw, 7) == 0);
     assert(buffer_build_gl2_inv(dw, 8) == 8 && dw[0] == 0xc0065800u && dw[7] == 0x1c3f1u);
     uint32_t untouched[1024];

@@ -344,6 +344,21 @@ void GarnetDriver::publishPatDiagnostics() {
 #endif
 }
 
+void GarnetDriver::quiesceThermalTelemetry() {
+	// Dekker protocol paired with readThermalTelemetry(): clear Ready with SEQ_CST
+	// then wait unconditionally until any active BAR5 THM reader clears Busy.
+	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_SEQ_CST);
+	uint32_t spins = 0u;
+	while (__atomic_load_n(&thmTelemetryBusy, __ATOMIC_SEQ_CST) != 0u) {
+		if (spins < 100u) {
+			IODelay(10);
+			++spins;
+		} else {
+			IOSleep(1);
+		}
+	}
+}
+
 int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uint32_t *validMask) {
 	if (!tempC || !fanRpm || !validMask) return static_cast<int32_t>(kIOReturnBadArgument);
 	*tempC = 0;
@@ -354,30 +369,11 @@ int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uin
 	}
 	const uint64_t nowNs = driverUptimeNs();
 
-	auto readCached = [&](bool *outHas, uint64_t *outTs, int32_t *outT, uint32_t *outF, uint32_t *outV) -> bool {
-		for (uint32_t tries = 0; tries < 8u; ++tries) {
-			const uint32_t s1 = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_ACQUIRE);
-			if ((s1 & 1u) != 0u) continue;
-			const bool has = thmHasCache != 0u;
-			const uint64_t ts = thmLastReadNs;
-			const int32_t t = thmCachedTempC;
-			const uint32_t f = thmCachedFanRpm;
-			const uint32_t v = thmCachedValid;
-			__atomic_thread_fence(__ATOMIC_ACQUIRE);
-			const uint32_t s2 = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_ACQUIRE);
-			if (s1 == s2) {
-				*outHas = has; *outTs = ts; *outT = t; *outF = f; *outV = v;
-				return true;
-			}
-		}
-		return false;
-	};
-
 	bool hasCache = false;
 	uint64_t lastNs = 0u;
 	int32_t cachedT = 0;
 	uint32_t cachedF = 0u, cachedV = 0u;
-	if (readCached(&hasCache, &lastNs, &cachedT, &cachedF, &cachedV) &&
+	if (garnetthm::cache_read(thmCache, &hasCache, &lastNs, &cachedT, &cachedF, &cachedV) &&
 	    garnetthm::cache_fresh(hasCache, lastNs, nowNs)) {
 		*tempC = cachedT;
 		*fanRpm = cachedF;
@@ -386,7 +382,7 @@ int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uin
 	}
 
 	uint32_t expected = 0u;
-	if (!__atomic_compare_exchange_n(&thmTelemetryBusy, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+	if (!__atomic_compare_exchange_n(&thmTelemetryBusy, &expected, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
 		if (hasCache) {
 			*tempC = cachedT;
 			*fanRpm = cachedF;
@@ -397,7 +393,7 @@ int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uin
 	}
 
 	int32_t rc = static_cast<int32_t>(kIOReturnNotReady);
-	if (__atomic_load_n(&thmTelemetryReady, __ATOMIC_ACQUIRE) != 0u && !amdgpu::n1c_hung()) {
+	if (__atomic_load_n(&thmTelemetryReady, __ATOMIC_SEQ_CST) != 0u && !amdgpu::n1c_hung()) {
 		const uint32_t base = thmBaseDword;
 		uint32_t tempByteOff = 0u, tachByteOff = 0u;
 		if (rmmio &&
@@ -411,15 +407,7 @@ int32_t GarnetDriver::readThermalTelemetry(int32_t *tempC, uint32_t *fanRpm, uin
 			if (garnetthm::decode_temp_c(rawTemp, &t)) v |= GARNET_TELEM_TEMP;
 			if (garnetthm::decode_fan_rpm(rawTach, &f)) v |= GARNET_TELEM_FAN;
 
-			const uint32_t s = __atomic_load_n(&thmTelemetrySeq, __ATOMIC_RELAXED);
-			__atomic_store_n(&thmTelemetrySeq, s + 1u, __ATOMIC_RELEASE);
-			__atomic_thread_fence(__ATOMIC_RELEASE);
-			thmCachedTempC = t;
-			thmCachedFanRpm = f;
-			thmCachedValid = v;
-			thmLastReadNs = nowNs;
-			thmHasCache = 1u;
-			__atomic_store_n(&thmTelemetrySeq, s + 2u, __ATOMIC_RELEASE);
+			garnetthm::cache_write(thmCache, nowNs, t, f, v);
 
 			*tempC = t;
 			*fanRpm = f;
@@ -2103,7 +2091,7 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 }
 
 void GarnetDriver::stop(IOService *provider) {
-	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+	quiesceThermalTelemetry();
 	garnet_boot_cancel(this);
 	garnet_accel_link::shutdown(this);
 	garnet_webkit::uninstall();
@@ -2144,9 +2132,7 @@ void GarnetDriver::stop(IOService *provider) {
 				dev.bar2Size = 0;
 			}
 			unmapVramAperture();
-			for (uint32_t wait = 0; wait < 1000u && __atomic_load_n(&thmTelemetryBusy, __ATOMIC_ACQUIRE) != 0u; ++wait) {
-				IODelay(10);
-			}
+			quiesceThermalTelemetry();
 			unmapRegisters();
 		} else {
 			provider->setProperty("Garnet,TeardownQuarantined", true);
@@ -2385,7 +2371,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		tag = "woken";
 	} else {
 		if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
-			__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+			self->quiesceThermalTelemetry();
 			garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 			garnet_primary_fb_disarm_fams2_for_sleep(self);
 			rdna4dcn::dmubHandoffSuspend();
@@ -2400,7 +2386,7 @@ IOReturn GarnetDriver::sleepWakeCallback(void *target, void *, UInt32 messageTyp
 		return kIOReturnSuccess;
 	}
 	if (powerEvent == amdgpu::GfxOffPowerEvent::WillSleep) {
-		__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+		self->quiesceThermalTelemetry();
 		rdna4dcn::autoSecondarySuspendForS3(self);
 		garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
 		garnet_primary_fb_disarm_fams2_for_sleep(self);
@@ -2490,7 +2476,7 @@ bool GarnetDriver::registerFramebufferPowerChild(IOService *fb) {
 }
 
 void GarnetDriver::s3QuiesceDisplayHook() {
-	__atomic_store_n(&thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+	quiesceThermalTelemetry();
 	rdna4dcn::autoSecondarySuspendForS3(this);
 	garnet_primary_fb_block_system_transitions(/*shutdown=*/false);
 	garnet_primary_fb_disarm_fams2_for_sleep(this);
@@ -2542,7 +2528,7 @@ IOReturn GarnetDriver::s3SleepInterestCallback(void *target, void *, UInt32 mess
 	}
 
 	if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
-		__atomic_store_n(&self->thmTelemetryReady, 0u, __ATOMIC_RELEASE);
+		self->quiesceThermalTelemetry();
 		garnet_primary_fb_block_system_transitions(/*shutdown=*/true);
 		garnet_primary_fb_disarm_fams2_for_sleep(self);
 		rdna4dcn::dmubHandoffSuspend();

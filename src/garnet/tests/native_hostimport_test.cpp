@@ -402,8 +402,8 @@ static void h5_pins(const std::string &root) {
     expect_u("close releases BOs in exactly one place", count_of(cl, "bo_release(s, h, kRelClosing)"), 1);
     // free
     const std::string fr = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(fr.find("RelMode m = kRelNormal;") != std::string::npos && fr.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fr.find("else if (!own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }") != std::string::npos && in_order(fr, { "own_wait(s, &noBlame)", "IOLockLock(gCliLock);", "bo_release(s, h, m);", "IOLockUnlock(gCliLock);" }),
-           "BoFree: HUNG and a timed-out own wait leak; otherwise Normal (after THIS session's work retired, 0.0.627); the release runs under gCliLock AFTER the wait");
+    expect(fr.find("RelMode m = kRelNormal;") != std::string::npos && fr.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fr.find("else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }") != std::string::npos && in_order(fr, { "own_wait(s, &noBlame)", "IOLockLock(gCliLock);", "bo_release(s, h, m);", "IOLockUnlock(gCliLock);" }),
+           "BoFree: HUNG and a timed-out own wait leak; otherwise Normal (after THIS session's work retired when still GPU-referenced); the release runs under gCliLock AFTER the wait");
     // the other consumers of a BO refuse a host BO
     expect(fn_body(eng, "static uint32_t resolve_fence(").find("if (b.kind == kBoHost) return kNotPermitted;") != std::string::npos, "a host BO is never a user-fence target");
     expect(fn_body(eng, "IOReturn n1c_scan_register(").find("if (b.kind == kBoHost) { rc = kIOReturnNotPermitted; break; }") != std::string::npos, "a host BO is never a scanout slot");

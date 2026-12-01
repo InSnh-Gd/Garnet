@@ -112,12 +112,14 @@ static void t3_selectors() {
     using namespace policy;
     uint32_t nAllowed = 0;
     for (uint32_t sel = 0; sel < 64; sel++) {
-        const bool helper = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 29 || sel == 30 || sel == 31 || sel == 39;
-        const bool want = helper || sel == 27 || sel == 28;
-        expect(selector_allowed_for_app(sel) == want, "T3: an APP retains copy/fill and can query video metadata");
-        expect(selector_allowed_for_app(sel, true) == helper, "T3: a video helper may call only its unprivileged selector set");
+        const bool helper = sel == 0 || sel == 1 || (sel >= 3 && sel <= 8) || sel == 21 || sel == 29 || sel == 30 || sel == 31;
+        const bool want = helper || sel == 27 || sel == 28 || sel == 39;
+        expect(selector_allowed_for_app(sel) == want, "T3: an APP retains copy/fill/copy_app and can query video metadata");
+        expect(selector_allowed_for_app(sel, true) == helper, "T3: a video helper may call only its unprivileged selector set (never selector 39 GFX CP_DMA copy)");
         if (selector_allowed_for_app(sel)) { nAllowed++; expect(selector_allowed_for_windowserver(sel) && selector_allowed(true, sel), "T3: the APP set is inside WindowServer's set"); }
     }
+    expect(!selector_allowed_for_app(RDNA4N_SEL_BUFFER_COPY_APP, true) && selector_allowed_for_app(RDNA4N_SEL_BUFFER_COPY_APP, false),
+           "T3: video helper is refused RDNA4N_SEL_BUFFER_COPY_APP (39) while ordinary APP keeps it");
     expect_u("T3: fifteen APP selectors including QueryVideo", nAllowed, 15);
     expect_u("T3: canonical alias 30 -> 3", canonical_app_selector(RDNA4N_SEL_BOCREATE_APP), RDNA4N_SEL_BOCREATE);
     expect_u("T3: canonical alias 31 -> 21", canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP), RDNA4N_SEL_BO_IMPORT_HOST);
@@ -382,11 +384,11 @@ static void t8_pins(const std::string &root) {
     // create(): the mark
     const std::string cr = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::create(");
     expect(in_order(cr, { "amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);", "uc->sessSlot = ref.slot; uc->sessId = ref.id;", "if (uc->appSession) {", "amdgpu::n1c_mark_app(ref, uc->appKey);",
-                          "amdgpu::n1c_close(ref, \"app mark refused\"); uc->release(); return mrc;", "uc->opened = true;", "if (!uc->attach(attachTo))" }),
+                          "amdgpu::n1c_close(ref, \"app mark refused\"); uc->release(); return mrc;", "__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);", "if (!uc->attach(attachTo))" }),
            "T8: an APP session is marked right after the open, before the client is returned; a refused mark closes it again");
     // the selector gate
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
-    expect(in_order(ext, { "if (!args || !opened) return kIOReturnNotReady;", "if (!rdna4native::policy::selector_allowed(adminClient, selector)) {", "if (appSession && !rdna4native::policy::selector_allowed_for_app(selector, videoHelper)) {",
+    expect(in_order(ext, { "if (!args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;", "if (!rdna4native::policy::selector_allowed(adminClient, selector)) {", "if (appSession && !rdna4native::policy::selector_allowed_for_app(selector, videoHelper)) {",
                            "return kIOReturnNotPrivileged;", "switch (selector) {" }),
            "T8: the APP gate sits after the opened check and the WindowServer gate and BEFORE the switch (reachable for every selector)");
     { const size_t a = ext.find("if (appSession && "), b = ext.find("switch (selector) {");
@@ -411,8 +413,8 @@ static void t8_pins(const std::string &root) {
     expect(g2p.find("sess_wipe_keep_lock") != std::string::npos && fn_body(eng, "IOReturn n1c_open(").find("rdna4native::g2::sess_wipe_keep_lock(s);") != std::string::npos, "T8: every open wipes the record (the APP mark of a previous client cannot survive)");
     // QueryInfo
     const std::string qi = fn_body(eng, "IOReturn n1c_query_info(");
-    expect(in_order(qi, { "IOLockLock(gCliLock);", "othersHeld = gVramOthers; ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);", "IOLockUnlock(gCliLock);",
-                          "rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), s->ws, __atomic_load_n(&s->app, __ATOMIC_ACQUIRE), othersHeld, poolTotal, poolFree, ptHeld), o->reserved);",
+    expect(in_order(qi, { "Session *s = sess_lock(ref, true);", "IOLockLock(gCliLock);", "othersHeld = gVramOthers; ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);", "IOLockUnlock(gCliLock);",
+                          "rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), ws, app, othersHeld, poolTotal, poolFree, ptHeld), o->reserved);",
                           "o->va_low_first" }), "T8: QueryInfo reports the session's budget from one snapshot under gCliLock (before the VA range)");
     expect(qi.find("o->reserved[2] = RDNA4N_ABI_MINOR;") != std::string::npos, "T8: the minor is still reserved[2]");
     // R6 on close
@@ -507,10 +509,10 @@ static void t9_close_path(const std::string &root) {
            "T9: the close rule is keyed on apps_on(); multi_on() no longer reaches it");
     // REACHABILITY: the sweep is called from both client close paths, strictly before n1c_close, with this client and its own session
     const std::string cc = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::clientClose() {"), st = fn_body(cli, "void IOAccelGarnetNativeClient::stop(IOService *provider) {");
-    expect(in_order(cc, { "if (opened) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\");", "opened = false;" }),
-           "T9: clientClose sweeps this session's mappings first, then closes it");
-    expect(in_order(st, { "if (opened) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\");", "opened = false;" }),
-           "T9: stop() (a client that never saw clientClose) sweeps too");
+    expect(in_order(cc, { "if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\");" }),
+           "T9: clientClose clears opened atomically, sweeps this session's mappings first, then closes it");
+    expect(in_order(st, { "if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\");" }),
+           "T9: stop() (a client that never saw clientClose) clears opened atomically and sweeps too");
     expect(engh.find("void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc);") != std::string::npos && engh.find("class IOUserClient;") != std::string::npos, "T9: the engine declares the sweep");
     // the descriptor is the one the user client's mappings were made from: created once, retained per clientMemoryForType call
     expect(in_order(fn_body(eng, "IOReturn n1c_memory_for_handle("), { "if (b.vmd == nullptr) {", "IODeviceMemory::withRange(", "md->retain(); *memory = md;" }), "T9: the BO's ONE descriptor is created once and retained for each mapping caller (refs = 1 + live maps)");
@@ -605,8 +607,8 @@ static void t11_visible_pool(const std::string &root) {
     const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64_t out[4]) {");
     expect(in_order(bc, { "app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)", "const bool fullBar = rdna4rebar::is_full_bar_aperture(dev.bar0Size, dev.vramLimit);", "const bool appsNow = rdna4native::g4::appvis_active(apps_on(), fullBar);", "rdna4native::g4::hi_first(fullBar, p.hiOk)", "vram_alloc_hi.alloc(p.size, p.align, &a)", "if (!hiDone) {",
                           "rdna4native::g4::appvis_ok(appsNow, s->ws, gVisOthers, p.size, appsNow ? appvis_cap() : 0ull)", "rc = kIOReturnNoMemory; break;", "got = gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a);",
-                          "rdna4native::g4::appvis_counts(appsNow, s->ws, true)) { b.visCounted = 1u; gVisOthers += p.size; }", "} else if (hiDone || (p.hiOk &&", "b.kind = kBoHi;" }),
-           "T11: REACHABLE, in this order: the shared allowance, hi first on small BAR for any NO_CPU_ACCESS BO, the visible cap (the existing NoMemory), the visible pool, the count, the hi fallback");
+                          "} else if (hiDone || (p.hiOk &&", "if (isVis && rdna4native::g4::appvis_counts(appsNow, s->ws, true)) { visCounted = true; gVisOthers += a.size; }", "b.kind = isVis ? kBoVis : kBoHi;" }),
+           "T11: REACHABLE, in this order: the shared allowance, hi first on small BAR for any NO_CPU_ACCESS BO, the visible cap (the existing NoMemory), the visible pool, the hi fallback, the actual a.size count");
     expect(in_order(eng, { "static inline void budget_release(Bo &b) {", "if (b.visCounted != 0u) { gVisOthers =", "b.visCounted = 0u;" }), "T11: freeing a visible BO takes it off the visible counter (a leaked one is never released, so it stays counted)");
     expect_u("T11: garnet-appvis is read in exactly one place", count_of(eng, "PE_parse_boot_argn(\"garnet-appvis\""), 1);
     expect(in_order(fn_body(eng, "uint64_t appvis_cap() {"), { "PE_parse_boot_argn(\"garnet-appvis\"", "rdna4native::g4::appvis_cap_bytes(present, v)", "__atomic_store_n(&gAppVisLatch, 1u" }), "T11: the cap comes from the pure function, latched once");

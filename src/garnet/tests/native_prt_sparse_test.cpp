@@ -830,13 +830,13 @@ static void p8_source_pins(const std::string &root) {
            gv.find("pt_fill_tx(") != std::string::npos &&
            gv.find("pt_replace_tx(") != std::string::npos &&
            gv.find("pt_replace_pages_tx(") != std::string::npos &&
-           gv.find("va_carve(") != std::string::npos &&
-           gv.find("va_replace_apply(") != std::string::npos &&
+           gv.find("va_idx_carve(") != std::string::npos &&
+           gv.find("va_idx_replace_apply(") != std::string::npos &&
            gv.find("session_sync_prt(s);") != std::string::npos,
            "n1c_gem_va wires MAP/REPLACE/CLEAR/UNMAP, PRT PTEs, interval splitting, and PRT refcount");
 
     const std::string cl = fn_body(eng, "void n1c_close(");
-    expect(cl.find("va_remove_prt(s->maps, kMaxMaps);") != std::string::npos &&
+    expect(cl.find("va_idx_remove_prt(") != std::string::npos &&
            cl.find("session_sync_prt(s);") != std::string::npos,
            "n1c_close cleans up PRT entries and decrements PRT refcounts on teardown");
 }

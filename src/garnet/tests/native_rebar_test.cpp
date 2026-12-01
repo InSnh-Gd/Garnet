@@ -676,6 +676,43 @@ static void p13_bartest(const std::string &root) {
         expect_u("P13: full visible pool restored", alloc.bytes_free(), vramLimit - visBase);
     }
 
+    // 2b) VRAMBumpAllocator heavy fragmentation stress (>1000 disjoint free nodes, dynamic growth, zero leak)
+    {
+        static_assert(sizeof(amdgpu::VRAMBumpAllocator) < 128, "VRAMBumpAllocator stays small on stack");
+        amdgpu::VRAMBumpAllocator stress;
+        const uint64_t poolBytes = 512ull * MiB;
+        stress.init(vramStart + visBase, poolBytes);
+        constexpr uint32_t kStressN = 2400u;
+        amdgpu::VRAMAllocation blocks[kStressN] {};
+        bool allOk = true;
+        for (uint32_t i = 0u; i < kStressN; ++i) {
+            if (!stress.alloc(65536ull, 65536ull, &blocks[i])) { allOk = false; break; }
+        }
+        expect(allOk, "P13-stress: 2400 contiguous 64 KiB allocations succeed");
+        // Free every odd block -> 1200 disjoint free regions simultaneously (exceeds legacy 256-node cap).
+        for (uint32_t i = 1u; i < kStressN; i += 2u) stress.free(blocks[i]);
+        expect(stress.node_capacity() >= 1200u, "P13-stress: allocator grows dynamically past 1200 disjoint free regions");
+        expect_u("P13-stress: used bytes exact after half freed", stress.bytes_used(), (kStressN / 2u) * 65536ull);
+        // Re-allocate alternating 16 KiB + 32 KiB chunks into the 1200 holes and free everything out of order.
+        amdgpu::VRAMAllocation re[1200] {};
+        bool reOk = true;
+        for (uint32_t i = 0u; i < 1200u; ++i) {
+            const uint64_t sz = (i & 1u) ? 32768ull : 16384ull;
+            if (!stress.alloc(sz, 16384ull, &re[i])) { reOk = false; break; }
+        }
+        expect(reOk, "P13-stress: 1200 sub-allocations into fragmented holes succeed");
+        for (uint32_t i = 0u; i < kStressN; i += 2u) stress.free(blocks[i]);
+        for (uint32_t i = 1200u; i > 0u; --i) stress.free(re[i - 1u]);
+        expect_u("P13-stress: zero leaked VRAM after 3600 fragmented alloc/free ops", stress.bytes_used(), 0ull);
+        expect_u("P13-stress: full pool restored", stress.bytes_free(), poolBytes);
+        expect_u("P13-stress: alloc_count returned to 0", stress.alloc_count(), 0u);
+        amdgpu::VRAMAllocation whole {};
+        expect(stress.alloc(poolBytes, 65536ull, &whole) && whole.size == poolBytes,
+               "P13-stress: full pool coalesced into one contiguous span");
+        stress.free(whole);
+        expect_u("P13-stress: bytes_used == 0 after freeing coalesced span", stress.bytes_used(), 0ull);
+    }
+
     // 3) Direct CPU BAR <-> GPU bidirectional execution on all 4 targets
     expect_u("P13: re-plan 4 full-BAR targets", bartest_plan_targets(true, 0ull, visBase, vramLimit, bar0Size, kVram, 0ull, consLen, targets, &nTargets), kBtOk);
     for (uint32_t i = 0; i < nTargets; i++) {

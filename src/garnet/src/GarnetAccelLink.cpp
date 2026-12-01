@@ -62,6 +62,8 @@ struct Dev {
 	void                       *accel;   // identity only (NOT retained)
 };
 constexpr uint32_t kDevMagic = 0x4D44564Eu;
+// Static singleton storage so concurrent lock-free readers never observe freed memory.
+Dev  gStaticDev {};
 Dev *gDev = nullptr;
 
 const char kAccelName[] = "Garnet Accelerator";
@@ -129,6 +131,8 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
 void *op_device_open(void *accel, void *provider) {
 	if (!provider || !accel || gDev || !garnet_boot_linking()) return nullptr;
 	if (provider != garnet_driver_pci()) return nullptr;
+	ensure_lock();
+	if (!gLock) return nullptr;
 	const mach_vm_address_t mask = garnetmetal::kStampPhysMask;
 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone, garnetmetal::kStampBytes, mask);
@@ -142,10 +146,17 @@ void *op_device_open(void *accel, void *provider) {
 		md->complete(); md->release(); return nullptr;
 	}
 	bzero(cpu, garnetmetal::kStampBytes);
-	Dev *d = (Dev *)IOMalloc(sizeof(Dev));
-	if (!d) { md->complete(); md->release(); return nullptr; }
-	d->magic = kDevMagic; d->md = md; d->va = (volatile uint32_t *)cpu; d->accel = accel;
+	IOLockLock(gLock);
+	if (__atomic_load_n(&gDev, __ATOMIC_ACQUIRE) != nullptr || !garnet_boot_linking()) {
+		IOLockUnlock(gLock);
+		md->complete(); md->release();
+		return nullptr;
+	}
+	Dev *d = &gStaticDev;
+	d->md = md; d->va = (volatile uint32_t *)cpu; d->accel = accel;
+	__atomic_store_n(&d->magic, kDevMagic, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDev, d, __ATOMIC_RELEASE);
+	IOLockUnlock(gLock);
 	MNLOG("device_open: stamp page phys %#llx kva %p", (unsigned long long)phys, cpu);
 	return d;
 }
@@ -153,20 +164,34 @@ void *op_device_open(void *accel, void *provider) {
 void op_device_close(void *ctx) {
 	Dev *d = (Dev *)ctx;
 	if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) return;
-	__atomic_store_n(&gDev, static_cast<Dev *>(nullptr), __ATOMIC_RELEASE);
-	__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+	ensure_lock();
 	IOService *acc = nullptr;
+	IOBufferMemoryDescriptor *md = nullptr;
 	if (gLock) {
 		IOLockLock(gLock);
-		acc = gAccel;
-		gAccel = nullptr;
+		if (d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) {
+			IOLockUnlock(gLock);
+			return;
+		}
+		__atomic_store_n(&gDev, static_cast<Dev *>(nullptr), __ATOMIC_RELEASE);
+		__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&d->magic, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&d->accel, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+		__atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
+		md = d->md; d->md = nullptr;
+		acc = gAccel; gAccel = nullptr;
 		IOLockUnlock(gLock);
+	} else {
+		__atomic_store_n(&gDev, static_cast<Dev *>(nullptr), __ATOMIC_RELEASE);
+		__atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&d->magic, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&d->accel, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+		__atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
+		md = d->md; d->md = nullptr;
 	}
 	rdna4disp_on_unlink();
 	if (acc) acc->release();
-	d->magic = 0; d->accel = nullptr;
-	if (d->md) { d->md->complete(); d->md->release(); d->md = nullptr; }
-	IOFree(d, sizeof(Dev));
+	if (md) { md->complete(); md->release(); }
 	MNLOG("device_close");
 }
 
@@ -187,12 +212,20 @@ int op_populate_config(uint8_t *cfg, uint32_t bytes) {
 void *op_stamp_memory(void *ctx, uint32_t *n) {
 	Dev *d = (Dev *)ctx;
 	if (n) *n = 0;
-	return (d && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? (void *)d->md : nullptr;
+	if (!d || !gLock) return nullptr;
+	IOLockLock(gLock);
+	void *md = (d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? (void *)d->md : nullptr;
+	IOLockUnlock(gLock);
+	return md;
 }
 
 volatile uint32_t *op_stamp_va(void *ctx) {
 	Dev *d = (Dev *)ctx;
-	return (d && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? d->va : nullptr;
+	if (!d || !gLock) return nullptr;
+	IOLockLock(gLock);
+	volatile uint32_t *va = (d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic) ? d->va : nullptr;
+	IOLockUnlock(gLock);
+	return va;
 }
 
 int op_task_window(void *ctx, uint32_t kind, uint64_t *size, uint64_t *reserve) {
@@ -235,12 +268,15 @@ int op_vhook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint64_t 
 int32_t op_native_open(void *ctx, void *accel, void *task, void *securityID, uint32_t type, void **handler) {
 	if (!handler) return (int32_t)kIOReturnBadArgument;
 	Dev *d = (Dev *)ctx;
-	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
-	const bool isAccel = live && accel != nullptr && accel == d->accel;
+	bool live = false;
+	bool isAccel = false;
 	GarnetDriver *owner = nullptr;
-	const bool linkLive = __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u;
+	bool linkLive = false;
 	if (gLock) {
 		IOLockLock(gLock);
+		live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
+		isAccel = live && accel != nullptr && accel == d->accel;
+		linkLive = __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u;
 		owner = gOwner;
 		if (owner) owner->retain();
 		IOLockUnlock(gLock);
@@ -268,10 +304,11 @@ int32_t op_get_telemetry(void *ctx, int32_t *temp_c, uint32_t *fan_rpm, uint32_t
 	if (!temp_c || !fan_rpm || !valid_mask) return (int32_t)kIOReturnBadArgument;
 	*temp_c = 0; *fan_rpm = 0u; *valid_mask = 0u;
 	Dev *d = (Dev *)ctx;
-	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
-	if (!live || __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u || !gLock) return (int32_t)kIOReturnNotReady;
+	if (!d || !gLock) return (int32_t)kIOReturnNotReady;
 	if (!IOLockTryLock(gLock)) return (int32_t)kIOReturnBusy;
-	GarnetDriver *owner = gOwner;
+	const bool live = d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic &&
+	                  __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) != 0u;
+	GarnetDriver *owner = live ? gOwner : nullptr;
 	if (owner) owner->retain();
 	IOLockUnlock(gLock);
 	if (!owner) return (int32_t)kIOReturnNotReady;
@@ -284,18 +321,21 @@ int32_t op_get_telemetry(void *ctx, int32_t *temp_c, uint32_t *fan_rpm, uint32_t
 // Non-zero causes the aux kext to unwind family start and never register the accelerator.
 int32_t op_pre_register(void *ctx, void *accelPtr) {
 	Dev *d = (Dev *)ctx;
-	const bool live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic;
-	if (!live || !accelPtr || accelPtr != d->accel || !garnet_boot_linking()) {
-		if (!garnet_boot_linking()) garnet_boot_note_pre_register(garnetboot::Reason::HoldTimeout, 0, 0);
-		return (int32_t)kIOReturnNotReady;
-	}
 	ensure_lock();
 	GarnetDriver *owner = nullptr;
+	bool live = false;
 	if (gLock) {
 		IOLockLock(gLock);
-		owner = gOwner;
+		live = d != nullptr && d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic &&
+		       accelPtr != nullptr && accelPtr == d->accel;
+		owner = live ? gOwner : nullptr;
 		if (owner) owner->retain();
 		IOLockUnlock(gLock);
+	}
+	if (!live || !garnet_boot_linking()) {
+		if (owner) owner->release();
+		if (!garnet_boot_linking()) garnet_boot_note_pre_register(garnetboot::Reason::HoldTimeout, 0, 0);
+		return (int32_t)kIOReturnNotReady;
 	}
 	if (!owner) return (int32_t)kIOReturnNotReady;
 
@@ -418,8 +458,12 @@ void withdraw_offer(GarnetDriver *d) {
 }
 
 IOService *accelerator() {
+	if (!gLock) return nullptr;
+	IOLockLock(gLock);
 	Dev *d = __atomic_load_n(&gDev, __ATOMIC_ACQUIRE);
-	return (d && d->magic == kDevMagic) ? static_cast<IOService *>(d->accel) : nullptr;
+	IOService *acc = (d && d->magic == kDevMagic) ? static_cast<IOService *>(d->accel) : nullptr;
+	IOLockUnlock(gLock);
+	return acc;
 }
 
 void hung_latched() {

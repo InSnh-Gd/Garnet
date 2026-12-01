@@ -177,9 +177,13 @@ kern_return_t prepare_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     const uint64_t doorbellBytes = uint64_t{nbif_vcn_doorbell(index)} * 4 + 4;
     if (!dev.rmmio || !instance.base || (uint64_t{instance.base} + LmiStatus + 1) * 4 > dev.rmmioSize ||
         !dev.bar2 || doorbellBytes > dev.bar2Size || !ctx.gfx.gb_addr_config_raw) return kIOReturnUnsupported;
-    if (!ctx.gmc.vram_alloc.alloc(kVramBytes, kFwSharedBytes, &instance.backing)) return kIOReturnNoMemory;
+    if (!n1c_vram_alloc_excl(ctx, kVramBytes, kFwSharedBytes, &instance.backing)) return kIOReturnNoMemory;
     if (!make_vram_layout(instance.backing.gpu_va, instance.backing.size, instance.memory) ||
-        !bar0_range_ok(dev, vram_offset(ctx, instance.backing.gpu_va), instance.backing.size)) return kIOReturnNoSpace;
+        !bar0_range_ok(dev, vram_offset(ctx, instance.backing.gpu_va), instance.backing.size)) {
+        n1c_vram_free_excl(ctx, instance.backing);
+        instance.backing = {};
+        return kIOReturnNoSpace;
+    }
 
     const auto header = make_fw_shared();
     bar0_memset_vram(dev, vram_offset(ctx, instance.backing.gpu_va), 0, kVramBytes);
@@ -188,7 +192,11 @@ kern_return_t prepare_instance(BringupContext &ctx, uint32_t index, bool dpg) {
         uint32_t image[kDpgSramBytes / sizeof(uint32_t)] {};
         const size_t dwords = build_dpg_image(instance.base, instance.backing.gpu_va, instance.memory.shared,
                                               ctx.gfx.gb_addr_config_raw, image);
-        if (!dwords) return kIOReturnUnsupported;
+        if (!dwords) {
+            n1c_vram_free_excl(ctx, instance.backing);
+            instance.backing = {};
+            return kIOReturnUnsupported;
+        }
         instance.sramBytes = static_cast<uint32_t>(dwords * sizeof(uint32_t));
         bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.sram), image, sizeof(image));
     }
@@ -691,13 +699,15 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
     return result;
 }
 
-kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3]) {
+kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
+                        bool (*aliveFn)(void *), void *aliveCtx) {
     auto &video = ctx.vcn;
     if (!video.lock) return kIOReturnNotReady;
     const bool irqOn = n1c_irq_wait_enabled(&ctx);
     uint64_t start = 0;
     clock_get_uptime(&start);
     for (;;) {
+        if (aliveFn && !aliveFn(aliveCtx)) return kIOReturnNotReady;
         const uint64_t epoch = n1c_irq_epoch();
         uint64_t now = 0, elapsedNs = 0;
         clock_get_uptime(&now);
@@ -709,19 +719,36 @@ kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault
         }
         const uint64_t retired = video.userRetired;
         const uint64_t emitted = video.userEmitted;
+        const uint64_t jobDeadline = (!video.suspended && emitted != retired) ? video.jobDeadline : 0ull;
         const uint64_t failed = __atomic_load_n(&fault, __ATOMIC_ACQUIRE);
         IOLockUnlock(video.lock);
+        if (aliveFn && !aliveFn(aliveCtx)) return kIOReturnNotReady;
         if (seq > emitted) return kIOReturnBadArgument;
         out[1] = retired | RDNA4N_SEQ_RING_VCN;
         out[2] = emitted | RDNA4N_SEQ_RING_VCN;
         if (seq && seq == failed) return kIOReturnAborted;
         absolutetime_to_nanoseconds(now - start, &elapsedNs);
         const bool busy = seq > retired;
-        if (!busy || elapsedNs >= timeoutNs) {
-            out[0] = busy;
+        if (!busy) {
+            out[0] = 0;
             return kIOReturnSuccess;
         }
-        n1c_irq_relax(irqOn, elapsedNs, timeoutNs - elapsedNs, epoch);
+        uint64_t remainingNs = (elapsedNs < timeoutNs) ? (timeoutNs - elapsedNs) : 0ull;
+        // Align full-timeout waits (e.g. close/own_wait) with jobDeadline so poll_user
+        // gets to observe retirement or complete the clean deadline reset without skew.
+        if (remainingNs == 0ull && timeoutNs >= kJobTimeoutNs && jobDeadline != 0ull && now < jobDeadline) {
+            uint64_t toDeadlineNs = 0ull;
+            absolutetime_to_nanoseconds(jobDeadline - now, &toDeadlineNs);
+            if (elapsedNs < kJobTimeoutNs + kJobTimeoutNs) {
+                remainingNs = toDeadlineNs < kJobTimeoutNs ? toDeadlineNs : kJobTimeoutNs;
+                if (remainingNs == 0ull) remainingNs = 1000000ull;
+            }
+        }
+        if (remainingNs == 0ull) {
+            out[0] = 1;
+            return kIOReturnSuccess;
+        }
+        n1c_irq_relax(irqOn, elapsedNs, remainingNs, epoch);
     }
 }
 
@@ -729,6 +756,13 @@ kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner) {
     auto &video = ctx.vcn;
     if (!video.lock) return kIOReturnSuccess;
     IOLockLock(video.lock);
+    if (!video.suspended) {
+        uint64_t now = 0;
+        clock_get_uptime(&now);
+        const uint64_t previous = video.userRetired;
+        poll_user(ctx, now);
+        if (video.userRetired != previous) arm_next_timer(video);
+    }
     const uint32_t vmid = video.vmids.vmidOf(owner);
     const auto result = vmid && video.suspended ? kIOReturnNotReady : release_vmid(ctx, owner, vmid);
     if (result != kIOReturnSuccess) (void)video.vmids.quarantine(owner, vmid);
@@ -869,7 +903,7 @@ kern_return_t teardown(BringupContext &ctx) {
                 if (stopped == kIOReturnSuccess) instance.routed = false;
             }
             if (stopped == kIOReturnSuccess && instance.backing.size) {
-                ctx.gmc.vram_alloc.free(instance.backing);
+                n1c_vram_free_excl(ctx, instance.backing);
                 instance = {};
             }
             if (stopped != kIOReturnSuccess) stoppedResult = stopped;

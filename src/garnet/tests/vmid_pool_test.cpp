@@ -50,23 +50,30 @@ void test_vmid_pool_exact_ack_and_quarantine() {
 	check(!pool.flushComplete(clientA, vmidA, 11u), "future seq flushComplete rejected");
 	check(!pool.flushComplete(clientA, 0u, 10u), "VMID 0 flushComplete rejected");
 
-	// Client removes a PTE while first flush was still in flight -> tlbSeq jumps to 11.
+	// Client removes a PTE while first bind/flush was still unacknowledged (boundSeq == 0) -> must force rebind!
 	rdna4vmid::Grant g2 {};
 	check(pool.grab(clientA, 0xaaaa0000u, 11u, g2) == rdna4vmid::Result::Ok, "clientA reuse with newer tlbSeq");
-	check(g2.vmid == vmidA && !g2.rebind && g2.flush && g2.flushSeq == 11u,
-	      "reuse preserves VMID and updates pending flushSeq to 11");
+	check(g2.vmid == vmidA && g2.rebind && g2.flush && g2.flushSeq == 11u,
+	      "reuse while boundSeq == 0 preserves VMID, forces rebind, and updates pending flushSeq to 11");
 	// Completion of the older seq=10 must NOT mark seq=11 flushed!
 	check(!pool.flushComplete(clientA, vmidA, 10u), "stale in-flight ack (10) rejected against flushSeq=11");
 	check(pool.flushComplete(clientA, vmidA, 11u), "exact ack (11) accepted");
 	check(!pool.flushComplete(clientA, vmidA, 11u), "duplicate ack rejected when nothing pending");
 
+	// Once boundSeq > 0 (11), a newer tlbSeq (12) requests flush WITHOUT rebind.
+	rdna4vmid::Grant g2b {};
+	check(pool.grab(clientA, 0xaaaa0000u, 12u, g2b) == rdna4vmid::Result::Ok, "clientA reuse after boundSeq>0");
+	check(g2b.vmid == vmidA && !g2b.rebind && g2b.flush && g2b.flushSeq == 12u,
+	      "reuse after initial bind committed skips rebind and requests flush");
+	check(pool.flushComplete(clientA, vmidA, 12u), "ack (12) accepted");
+
 	// Reuse at same tlbSeq requires no flush.
-	check(pool.grab(clientA, 0xaaaa0000u, 11u, g2) == rdna4vmid::Result::Ok, "clean reuse");
+	check(pool.grab(clientA, 0xaaaa0000u, 12u, g2) == rdna4vmid::Result::Ok, "clean reuse");
 	check(!g2.flush && !g2.rebind && g2.vmid == vmidA, "clean reuse skips flush and rebind");
 
 	// Synchronous PT mutation flushed via noteFlushed advances boundSeq without re-flushing on grab.
-	pool.noteFlushed(clientA, vmidA, 12u);
-	check(pool.grab(clientA, 0xaaaa0000u, 12u, g2) == rdna4vmid::Result::Ok && !g2.flush && !g2.rebind,
+	pool.noteFlushed(clientA, vmidA, 13u);
+	check(pool.grab(clientA, 0xaaaa0000u, 13u, g2) == rdna4vmid::Result::Ok && !g2.flush && !g2.rebind,
 	      "noteFlushed keeps clean reuse without extra flush");
 
 	// Quarantine on uncertain hardware state permanently blocks VMID until unbindAll().
@@ -328,12 +335,11 @@ void test_vcn_post_retire_flush_and_powerdown_invalidation() {
 	      "VCN initial submit requests rebind + flush at session.tlbSeq=1");
 	video.noteSubmit(g.vmid, kDomainVcn0, 1u);
 
-	// Before retirement (do NOT call flushComplete at emit time): a subsequent grab
-	// at the same tlbSeq MUST still require flush!
+	// Before retirement (boundSeq == 0): a subsequent grab MUST still force rebind + flush!
 	Grant gPreRetire {};
 	check(video.grab(sess, rootPa, 1u, gPreRetire) == Result::Ok &&
-	      gPreRetire.vmid == 8u && !gPreRetire.rebind && gPreRetire.flush,
-	      "unretired flush is not acknowledged prematurely at emit time");
+	      gPreRetire.vmid == 8u && gPreRetire.rebind && gPreRetire.flush,
+	      "unretired initial bind (boundSeq == 0) forces rebind + flush until flushComplete");
 
 	// Fence retires in poll_user() -> flushComplete() advances boundSeq -> next grab is clean (0-dw eligible).
 	fence.completed[kDomainVcn0] = 1u;

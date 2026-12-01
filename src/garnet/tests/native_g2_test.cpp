@@ -545,7 +545,7 @@ static void t11_pins(const std::string &root) {
     expect(eng.find("idle_wait") == std::string::npos, "no whole-GPU idle wait is left");
     { const std::string b = fn_body(eng, "IOReturn n1c_bo_free(");
       expect(b.find("own_wait(s, &noBlame)") != std::string::npos && b.find("own_wait(s, &noBlame)") < b.find("IOLockLock(gCliLock);"), "BoFree waits for its own session only, before gCliLock");
-      const std::string g = fn_body(eng, "IOReturn n1c_gem_va("), un = g.substr(g.find("const int hit = va_find_exact(s->maps, kMaxMaps, in->handle, q.stripped, in->map_size);\n            if (hit < 0)"));
+      const std::string g = fn_body(eng, "IOReturn n1c_gem_va("), un = g.substr(g.find("const int hit = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, in->handle, q.stripped, in->map_size);\n            if (hit < 0)"));
       expect(un.find("if (!own_wait(s)) {") != std::string::npos && un.find("IOLockLock(gCliLock)") == std::string::npos && un.find("pt_unmap(") > un.find("own_wait(s)"), "unmap waits for its own session only (no gCliLock in that branch), THEN clears the PTEs"); }
     // the ring: one seqno assignment under the ring lock, the owner recorded before the seqno is published, the session's VMID in the packet
     const std::string rs = fn_body(eng, "static uint32_t ring_submit(");
@@ -582,8 +582,8 @@ static void t11_pins(const std::string &root) {
     expect(fn_body(eng, "IOReturn n1c_ctx(").find("rdna4native::g2::ctx_state2(hung_now(), sess_poisoned(s))") != std::string::npos, "QUERY_STATE2 reports the poison");
     // the budget
     const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
-    expect(in_order(bc, { "IOReturn rc = (IOReturn)gpu_gate(s);", "IOLockLock(gCliLock);", "if (!rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)) {", "gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a)", "if (multi && !s->ws) { b.budgeted = 1u; gVramOthers += p.size; }" }),
-           "BoCreate: the gate before gCliLock, the budget before the pools, the charge after a successful placement");
+    expect(in_order(bc, { "IOReturn rc = (IOReturn)gpu_gate(s);", "IOLockLock(gCliLock);", "if (!rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)) {", "gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a)", "if (multi && !s->ws) { budgeted = true; gVramOthers += a.size; }" }),
+           "BoCreate: the gate before gCliLock, the budget before the pools, the actual a.size charge after a successful placement");
     expect(count_of(eng, "budget_release(b)") == 4, "every VRAM free (Closing and Normal, vis and hi) takes the BO off the budget");
     // gCliLock is never held across a stall check
     for (const char *fn : { "IOReturn n1c_bo_create(", "IOReturn n1c_gem_va(", "IOReturn n1c_submit(", "IOReturn n1c_bo_import_host(" }) {
@@ -760,7 +760,7 @@ static void t12_pins(const std::string &root) {
            "R2: own_wait returns Timeout (not idle, no blame) when the bound blamed nobody");
     expect(fn_body(eng, "static uint32_t ring_submit(").find("if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }") != std::string::npos, "R2: the ring-space wait goes through the same check");
     const std::string bf = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(in_order(bf, { "else if (!own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }", "if (noBlame) {", "} else {", "IOLockLock(gCliLock);", "bo_release(s, h, m);" }),
+    expect(in_order(bf, { "else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }", "if (noBlame) {", "} else {", "IOLockLock(gCliLock);", "bo_release(s, h, m);" }),
            "R2: BoFree after a no-blame Timeout keeps the BO (no release, no leak)");
     // R3
     const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");

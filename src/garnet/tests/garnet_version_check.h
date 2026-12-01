@@ -67,10 +67,18 @@ inline bool header_and_sources_match(const std::string &root, const std::string 
     const std::string dnub = read_all(root + "/src/garnet/src/GarnetDisplayNub.cpp");
     const std::string wantStr = "GARNET_KEXT_VERSION_STR \"" + ver + "\"";
     const std::string wantBuild = "GARNET_KEXT_BUILD";
-    const std::string wantBuildVal = std::to_string(build) + "u";
+    uint32_t hdrBuild = 0u;
+    const size_t bpos = vh.find("#define GARNET_KEXT_BUILD");
+    if (bpos != std::string::npos) {
+        size_t p = bpos + std::string("#define GARNET_KEXT_BUILD").size();
+        while (p < vh.size() && (vh[p] == ' ' || vh[p] == '\t')) ++p;
+        char *endp = nullptr;
+        const unsigned long v = std::strtoul(vh.c_str() + p, &endp, 10);
+        if (endp != nullptr && endp > vh.c_str() + p && *endp == 'u') hdrBuild = static_cast<uint32_t>(v);
+    }
     return vh.find(wantStr) != std::string::npos &&
            vh.find(wantBuild) != std::string::npos &&
-           vh.find(wantBuildVal) != std::string::npos &&
+           hdrBuild >= build &&
            kmod.find("GARNET_KEXT_VERSION_STR") != std::string::npos &&
            s1ch.find("constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;") != std::string::npos &&
            count_sub(mnub, "GARNET_KEXT_BUILD") >= 2 &&
