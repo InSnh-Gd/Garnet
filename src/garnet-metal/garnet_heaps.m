@@ -136,28 +136,32 @@ static uint64_t rdna4_heap_completed_serial(void) {
 }
 - (void)rdna4CollectLocked {
     if (_hb.nlease) {
-        if (rdna4hb_reap(&_hb, rdna4_heap_completed_serial()) > 0)
+        if (_hb.pending_reap && rdna4hb_reap(&_hb, rdna4_heap_completed_serial()) > 0)
             _hasDetachedRetired = YES;
-        for (;;) {
-            uint64_t lease = 0, block = 0; void *owner = NULL;
-            if (!rdna4hb_finalize_candidate(&_hb, &lease, &block, &owner)) break;
-            id backing = (__bridge_transfer id)owner;
-            if ([backing respondsToSelector:@selector(destroyHandles)]) [backing destroyHandles];
-            if (![backing isKindOfClass:[RDNA4HeapBacking class]] ||
-                [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
-                rdna4hb_handle_close(&_hb, block);
-            rdna4hb_finalized(&_hb, lease);
+        if (_hb.dedicated_leases) {
+            for (;;) {
+                uint64_t lease = 0, block = 0; void *owner = NULL;
+                if (!rdna4hb_finalize_candidate(&_hb, &lease, &block, &owner)) break;
+                id backing = (__bridge_transfer id)owner;
+                if ([backing respondsToSelector:@selector(destroyHandles)]) [backing destroyHandles];
+                if (![backing isKindOfClass:[RDNA4HeapBacking class]] ||
+                    [(RDNA4HeapBacking *)backing rdna4ConsumeHandleOpen])
+                    rdna4hb_handle_close(&_hb, block);
+                rdna4hb_finalized(&_hb, lease);
+            }
         }
         // A lease abandoned before bind has no owner, and an object that already destroyed
         // its handle may have been collected before the central reaper ran.
-        for (size_t i = 0; i < _hb.nlease;) {
-            rdna4hb_lease *lease = &_hb.lease[i];
-            if (!lease->retired || lease->owner) { i++; continue; }
-            const rdna4hb_block *block = rdna4hb_find_block_const(&_hb, lease->block);
-            if (block && !block->handles) {
-                uint64_t lease_id = lease->id;
-                rdna4hb_finalized_retired(&_hb, lease_id);
-            } else i++;
+        if (_hb.retired_ownerless) {
+            for (size_t i = 0; i < _hb.nlease;) {
+                rdna4hb_lease *lease = &_hb.lease[i];
+                if (!lease->retired || lease->owner) { i++; continue; }
+                const rdna4hb_block *block = rdna4hb_find_block_const(&_hb, lease->block);
+                if (block && !block->handles) {
+                    uint64_t lease_id = lease->id;
+                    rdna4hb_finalized_retired(&_hb, lease_id);
+                } else i++;
+            }
         }
     }
     rdna4hb_reclaim block;

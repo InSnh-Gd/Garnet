@@ -608,6 +608,52 @@ static void suite_queue_pipe(void) {
     }
     CHECK("qp 1000 FIFO completions", order_ok && next_deliver == 1000 && sim.inflight_count == 0u && sim.max_observed_depth == 4u);
 
+    CHECK("qp choose max inflight (WS=4, compute=16, serial=1)",
+          garnet_qp_choose_max_inflight(0, 1) == GARNET_QP_DEFAULT_MAX_INFLIGHT &&
+          garnet_qp_choose_max_inflight(0, 0) == GARNET_QP_COMPUTE_MAX_INFLIGHT &&
+          garnet_qp_choose_max_inflight(1, 0) == GARNET_QP_SERIAL_MAX_INFLIGHT &&
+          garnet_qp_choose_max_inflight(1, 1) == GARNET_QP_SERIAL_MAX_INFLIGHT);
+    {
+        garnet_qp_t csim;
+        garnet_qp_init(&csim, garnet_qp_choose_max_inflight(0, 0));
+        unsigned launched = 0u;
+        while (garnet_qp_can_launch(&csim, 1)) {
+            garnet_qp_on_launch(&csim, 1);
+            launched++;
+        }
+        CHECK("qp compute queue launches 16 deep in flight",
+              launched == 16u && csim.inflight_count == 16u && csim.max_observed_depth == 16u);
+    }
+    CHECK("qp coalesced timeline waiter gate",
+          garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ULL, 0) == 1 &&
+          garnet_qp_can_use_timeline_waiter(0, 1, 1, 0, 0, 1ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 0, 1, 0, 0, 1ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 1, 0, 0, 0, 1ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 1, 1, 1, 0, 1ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 1, 1ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 0ULL, 0) == 0 &&
+          garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ULL, 1) == 0);
+    // Timeline waiter drain policy: success batching, out-of-order late arrival on timeout,
+    // no cascading timeouts across queued entries, and immediate full drain on device-lost.
+    CHECK("qp timeline drain: normal success batches <= completed_seq only",
+          garnet_qp_tl_entry_action(0, 0, 2ULL, 4ULL, 1ULL) == 1 &&
+          garnet_qp_tl_entry_action(0, 0, 2ULL, 4ULL, 2ULL) == 1 &&
+          garnet_qp_tl_entry_action(0, 0, 2ULL, 4ULL, 4ULL) == 1 &&
+          garnet_qp_tl_entry_action(0, 0, 2ULL, 4ULL, 5ULL) == 0);
+    CHECK("qp timeline drain: timeout completes late completed seq=1 and fails head_seq..16 in one batch",
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 1ULL, 1ULL) == 1 &&
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 1ULL, 2ULL) == 2 &&
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 1ULL, 16ULL) == 2);
+    CHECK("qp timeline drain: timeout never fails an earlier uncompleted out-of-order seq < head_seq",
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 0ULL, 1ULL) == 0 &&
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 0ULL, 2ULL) == 2 &&
+          garnet_qp_tl_entry_action(VK_TIMEOUT, 1, 2ULL, 0ULL, 8ULL) == 2);
+    CHECK("qp timeline drain: device-lost drains all remaining queued entries immediately",
+          garnet_qp_tl_entry_action(VK_ERROR_DEVICE_LOST, 0, 2ULL, 0ULL, 1ULL) == 2 &&
+          garnet_qp_tl_entry_action(VK_ERROR_DEVICE_LOST, 0, 2ULL, 0ULL, 2ULL) == 2 &&
+          garnet_qp_tl_entry_action(VK_ERROR_DEVICE_LOST, 0, 2ULL, 0ULL, 16ULL) == 2 &&
+          garnet_qp_tl_entry_action(VK_ERROR_DEVICE_LOST, 0, 2ULL, 1ULL, 1ULL) == 1);
+
     CHECK("qp final defer default", garnet_qp_final_defer_ns(1, 1, 1, 0, 1, 0, 0, 0, 0, 1000000ULL, 1050000ULL) == 200000ULL);
     CHECK("qp final defer adaptive",
           garnet_qp_final_defer_ns(1, 1, 1, 0, 1, 0, 0, 0, 60000ULL, 1000000ULL, 1010000ULL) == 200000ULL &&

@@ -288,7 +288,7 @@ _Static_assert((int)VK_TIMEOUT == RDNA4FW_TIMEOUT, "VK_TIMEOUT == RDNA4FW_TIMEOU
 @class GarnetASHandle;
 
 
-static dispatch_queue_t rdna4_fence_wait_queue(void) {
+GARNET_INTERNAL dispatch_queue_t rdna4_fence_wait_queue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -846,7 +846,7 @@ static inline void rdna4_emit_seg_barrier_plan(VkCommandBuffer cmd, const garnet
     free(_native.ops);
     for (uint32_t j = 0; j < _noj; j++) free(_oj[j].o); free(_oj);   // build 18 (P2): bookkeeping of passes that never resolved
     if (RDNA4R.ok) {
-        if (_pser && !_fence) rdna4_fence_close(_pser);   // P1: never submitted (a submitted one is closed by its completion block; a hung one stays open)
+        if (_pser && !_fence && !_submitAttempted) rdna4_fence_close(_pser);   // P1: never submitted (a submitted one is closed by its completion block; a hung one stays open)
         for (RDNA4CommandSegment *segment in _segments)
             for (NSValue *v in segment->descriptorPools) {
                 VkDescriptorPool dp_ = (VkDescriptorPool)v.pointerValue;
@@ -1982,6 +1982,7 @@ static BOOL rdna4_record_managed_buf_upload(VkCommandBuffer cmd, RDNA4Buffer *bu
 - (id)device { return _mtl4Device ?: [_nq device]; }
 - (VkFence)fence { return _fence; }
 - (void)setFence:(VkFence)f { _fence = f; }
+- (uint64_t)rdna4CBId { return _cbid; }
 - (void)rdna4Retain:(id)o {
     if (!o) return;
     [_refs addObject:o];
@@ -2850,14 +2851,37 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         }
     }
 
+    static int tlBatchDisabled = -1;
+    if (tlBatchDisabled < 0) {
+        const char *e = getenv("GARNET_NO_TIMELINE_BATCH");
+        tlBatchDisabled = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    static long tlTestMs = -1;
+    if (tlTestMs < 0) {
+        const char *e = garnet_getenv("GARNET_TEST_TIMEOUT_MS", "RDNA4M_TEST_TIMEOUT_MS");
+        tlTestMs = e ? atol(e) : 0;
+    }
+    const BOOL useTimelineWaiter =
+        garnet_qp_can_use_timeline_waiter(
+            orderSem != VK_NULL_HANDLE ? 1 : 0,
+            RDNA4R.waitSemaphores != NULL ? 1 : 0,
+            RDNA4R.getSemaphoreCounterValue != NULL ? 1 : 0,
+            rdna4_is_ws() ? 1 : 0,
+            tlTestMs > 0 ? 1 : 0,
+            1ULL,
+            tlBatchDisabled) &&
+        [queue respondsToSelector:@selector(rdna4EnqueueTimelineWait:segment:targetSeq:t1:)];
     VkFence fence = VK_NULL_HANDLE;
-    VkResult r = rdna4_fence_take(&fence);
-    if (r != VK_SUCCESS) {
-        error = rdna4_err(52, [NSString stringWithFormat:@"vkCreateFence = %d", r]);
-        BOOL claimed = [self rdna4ClaimTerminal];
-        pthread_mutex_unlock(&_smu);
-        if (claimed) [self rdna4DeliverTerminalFailure:error queue:queue unresolved:NO fault:r];
-        return NO;
+    VkResult r = VK_SUCCESS;
+    if (!useTimelineWaiter) {
+        r = rdna4_fence_take(&fence);
+        if (r != VK_SUCCESS) {
+            error = rdna4_err(52, [NSString stringWithFormat:@"vkCreateFence = %d", r]);
+            BOOL claimed = [self rdna4ClaimTerminal];
+            pthread_mutex_unlock(&_smu);
+            if (claimed) [self rdna4DeliverTerminalFailure:error queue:queue unresolved:NO fault:r];
+            return NO;
+        }
     }
     segment->fence = fence;
     _fence = fence;
@@ -2866,6 +2890,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         ? [queue rdna4PendingHasNewerSid:_dsid after:self] : NO;
     BOOL submitAttempted = NO, nativeDone = NO, elidedDispCopy = NO;
     uint64_t argumentSubmissionEpoch = 0;
+    uint64_t submittedOrderSeq = 0;
     if (submitCompute) {
         // Dedicated MEC compute queue: only touch RDNA4R.qlock when a Managed dual-copy upload
         // is pending or in-flight so steady-state compute submits stay lock-free with GFX.
@@ -2929,6 +2954,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
                 garnet_async_submit_order_t ord = { 0u, 0u };
                 if (orderSem != VK_NULL_HANDLE) {
                     ord = [queue rdna4NextOrderForCompute:YES];
+                    submittedOrderSeq = ord.signal_value;
                     tsi.signalSemaphoreValueCount = 1u;
                     tsi.pSignalSemaphoreValues = &ord.signal_value;
                     si.pNext = &tsi;
@@ -3097,6 +3123,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             garnet_async_submit_order_t ord = { 0u, 0u };
             if (orderSem != VK_NULL_HANDLE) {
                 ord = [queue rdna4NextOrderForCompute:NO];
+                submittedOrderSeq = ord.signal_value;
                 sigSems[sigCount] = orderSem;
                 sigVals[sigCount] = ord.signal_value;
                 sigCount++;
@@ -3187,7 +3214,11 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             }
         });
     } else {
-        [self rdna4FenceWait:segment queue:queue];
+        if (useTimelineWaiter && submittedOrderSeq > 0) {
+            [queue rdna4EnqueueTimelineWait:self segment:segment targetSeq:submittedOrderSeq t1:_readyTime];
+        } else {
+            [self rdna4FenceWait:segment queue:queue];
+        }
     }
     return NO;
 }

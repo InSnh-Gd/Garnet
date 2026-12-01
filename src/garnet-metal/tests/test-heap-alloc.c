@@ -823,7 +823,19 @@ static void test_private_single_slab_and_fast_buffer_query(void) {
                   res.block == blk && res.offset == 0 && hb.nblk == 1,
               "blk=%llu off=%llu", (unsigned long long)res.block, (unsigned long long)res.offset);
         rdna4hb_release(&hb, res.lease, 2);
-        rdna4hb_reap(&hb, 2);
+        CHECK("single-slab pending_reap tracks active release before reap",
+              hb.pending_reap == 1 && hb.dedicated_leases == 0 && hb.retired_ownerless == 0,
+              "pending=%llu ded=%llu ownerless=%llu",
+              (unsigned long long)hb.pending_reap, (unsigned long long)hb.dedicated_leases,
+              (unsigned long long)hb.retired_ownerless);
+        CHECK("single-slab reap at earlier serial leaves pending intact and caches serial",
+              rdna4hb_reap(&hb, 1) == 0 && hb.pending_reap == 1 && hb.last_reap_completed == 1,
+              "pending=%llu last=%llu", (unsigned long long)hb.pending_reap,
+              (unsigned long long)hb.last_reap_completed);
+        CHECK("single-slab reap at serial 2 drains pending_reap to 0",
+              rdna4hb_reap(&hb, 2) == 1 && hb.pending_reap == 0 && hb.last_reap_completed == 2,
+              "pending=%llu last=%llu", (unsigned long long)hb.pending_reap,
+              (unsigned long long)hb.last_reap_completed);
         // Purgeable Empty reclaim still frees the empty slab cleanly (backing -> 0).
         rdna4hb_reclaim rec;
         CHECK("single-slab empty purge reclaims slab cleanly",

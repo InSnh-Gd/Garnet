@@ -6,6 +6,46 @@
 #include "garnet_metal_internal.h"
 #endif
 #include "garnet_commands_internal.h"
+#include "garnet_fencewait.h"
+
+@interface RDNA4TimelineWaitEntry : NSObject {
+@public
+    RDNA4CommandBuffer *cb;
+    RDNA4CommandSegment *segment;
+    uint64_t targetSeq;
+    uint64_t t1;
+    uint64_t enqTime;
+}
+@end
+@implementation RDNA4TimelineWaitEntry
+@end
+
+typedef struct {
+    VkSemaphore sem;
+    uint64_t target;
+    uint64_t cbid;
+    uint64_t t1;
+} rdna4_tl_wait_ctx;
+
+static int rdna4_tl_wait_slice(void *ctx, uint64_t timeoutNs) {
+    const rdna4_tl_wait_ctx *w = (const rdna4_tl_wait_ctx *)ctx;
+    VkSemaphoreWaitInfo wi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1u,
+        .pSemaphores = &w->sem,
+        .pValues = &w->target,
+    };
+    return (int)RDNA4R.waitSemaphores(RDNA4R.dev, &wi, timeoutNs);
+}
+
+static void rdna4_tl_wait_pending(void *ctx, int slices) {
+    const rdna4_tl_wait_ctx *w = (const rdna4_tl_wait_ctx *)ctx;
+    const uint64_t now = rdna4_now();
+    const uint64_t elapsedMs = now > w->t1 ? (now - w->t1) / 1000000ULL : 0ULL;
+    RDNA4LOG_WARN("FENCE PENDING: command buffer %llu: GPU timeline %llu still busy after %llu ms (%d slice(s))",
+                  (unsigned long long)w->cbid, (unsigned long long)w->target,
+                  (unsigned long long)elapsedMs, slices);
+}
 
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -379,13 +419,16 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
     _order = (garnet_async_qorder_t){ 0, 0 };
     atomic_init(&_orderLastWasCompute, 0);
     atomic_init(&_gfxSticky, 0);
-    const unsigned maxInFlight = rdna4_sb_access_exists(GARNET_SERIAL_QUEUE_FILE)
-        ? GARNET_QP_SERIAL_MAX_INFLIGHT : GARNET_QP_DEFAULT_MAX_INFLIGHT;
+    const unsigned maxInFlight = garnet_qp_choose_max_inflight(
+        rdna4_sb_access_exists(GARNET_SERIAL_QUEUE_FILE) ? 1 : 0,
+        rdna4_is_ws() ? 1 : 0);
     garnet_qp_init(&_qp, maxInFlight);
     _launchedCount = 0;
     _pending = [NSMutableArray array];
     _residencySets = [NSMutableArray array];
     _ringPool = [NSMutableArray array];
+    _tlWaiters = [NSMutableArray array];
+    _tlWaiterActive = NO;
     // The base deallocator needs its dispatch objects even when RADV is unavailable.
     if (!rdna4_radv_open(err)) return nil;
     VkCommandPoolCreateInfo cpc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = RDNA4R.qfi,
@@ -639,6 +682,99 @@ RDNA4_DNR(RDNA4CommandQueue)
         cb->_fifoDoneBlock = copied;
         cb->_fifoDoneFailed = failed;
         [self rdna4DrainOrderedCompletionsOnCQ];
+    });
+}
+- (void)rdna4EnqueueTimelineWait:(RDNA4CommandBuffer *)cb segment:(RDNA4CommandSegment *)segment targetSeq:(uint64_t)targetSeq t1:(uint64_t)t1 {
+    RDNA4TimelineWaitEntry *entry = [RDNA4TimelineWaitEntry new];
+    entry->cb = cb;
+    entry->segment = segment;
+    entry->targetSeq = targetSeq;
+    entry->t1 = t1;
+    entry->enqTime = rdna4_now();
+    BOOL startWaiter = NO;
+    VkSemaphore orderSem = VK_NULL_HANDLE;
+    dispatch_queue_t completionQueue = nil;
+    pthread_mutex_lock(&_qmu);
+    NSUInteger pos = _tlWaiters.count;
+    while (pos > 0 && ((RDNA4TimelineWaitEntry *)_tlWaiters[pos - 1])->targetSeq > targetSeq) pos--;
+    [_tlWaiters insertObject:entry atIndex:pos];
+    if (!_tlWaiterActive) {
+        _tlWaiterActive = YES;
+        startWaiter = YES;
+        orderSem = _orderSem;
+        completionQueue = _cq;
+    }
+    pthread_mutex_unlock(&_qmu);
+    if (!startWaiter) return;
+    dispatch_async(rdna4_fence_wait_queue(), ^{
+        for (;;) {
+            @autoreleasepool {
+                uint64_t headSeq = 0, headCbid = 0, headT1 = 0, headEnq = 0;
+                pthread_mutex_lock(&self->_qmu);
+                if (!self->_tlWaiters.count) {
+                    self->_tlWaiterActive = NO;
+                    pthread_mutex_unlock(&self->_qmu);
+                    break;
+                }
+                RDNA4TimelineWaitEntry *head = self->_tlWaiters[0];
+                headSeq = head->targetSeq;
+                headCbid = [head->cb rdna4CBId];
+                headT1 = head->t1;
+                headEnq = head->enqTime;
+                pthread_mutex_unlock(&self->_qmu);
+                if (headEnq) rdna4t_add(&T1.wake, rdna4_now() - headEnq);
+
+                rdna4_tl_wait_ctx ctx = { .sem = orderSem, .target = headSeq, .cbid = headCbid, .t1 = headT1 };
+                int slices = 0;
+                const VkResult r = (VkResult)rdna4fw_wait_bounded(
+                    rdna4_tl_wait_slice, &ctx, 0, RDNA4FW_MAX_SLICES, RDNA4FW_SLICE_NS,
+                    rdna4_tl_wait_pending, &slices);
+                uint64_t completedSeq = (r == VK_SUCCESS) ? headSeq : 0ull;
+                if (r == VK_SUCCESS || r == VK_TIMEOUT) {
+                    uint64_t curVal = 0ull;
+                    if (RDNA4R.getSemaphoreCounterValue(RDNA4R.dev, orderSem, &curVal) == VK_SUCCESS && curVal > completedSeq)
+                        completedSeq = curVal;
+                }
+                if (r == VK_TIMEOUT) {
+                    const uint64_t now = rdna4_now();
+                    const uint64_t elapsedMs = now > headT1 ? (now - headT1) / 1000000ULL : 0ULL;
+                    RDNA4LOG_ERR("FENCE STALL: command buffer %llu: the GPU timeline did not reach %llu within %llu ms (%d slice(s)); failing this submission",
+                                 (unsigned long long)headCbid, (unsigned long long)headSeq,
+                                 (unsigned long long)elapsedMs, slices);
+                }
+
+                NSMutableArray<RDNA4TimelineWaitEntry *> *readyOk = [NSMutableArray array];
+                NSMutableArray<RDNA4TimelineWaitEntry *> *readyFail = [NSMutableArray array];
+                const int waitInt = (r == VK_SUCCESS) ? 0 : (int)r;
+                const int isTimeout = (r == VK_TIMEOUT) ? 1 : 0;
+                pthread_mutex_lock(&self->_qmu);
+                for (NSUInteger i = 0; i < self->_tlWaiters.count;) {
+                    RDNA4TimelineWaitEntry *e = self->_tlWaiters[i];
+                    const int act = garnet_qp_tl_entry_action(waitInt, isTimeout, headSeq, completedSeq, e->targetSeq);
+                    if (act == 1) {
+                        [readyOk addObject:e];
+                        [self->_tlWaiters removeObjectAtIndex:i];
+                    } else if (act == 2) {
+                        [readyFail addObject:e];
+                        [self->_tlWaiters removeObjectAtIndex:i];
+                    } else {
+                        i++;
+                    }
+                }
+                pthread_mutex_unlock(&self->_qmu);
+
+                if (readyOk.count || readyFail.count) {
+                    dispatch_async(completionQueue, ^{
+                        for (RDNA4TimelineWaitEntry *e in readyOk) {
+                            [e->cb rdna4FenceDone:e->segment queue:self r:VK_SUCCESS t1:e->t1 slices:slices delivered:NO werr:nil];
+                        }
+                        for (RDNA4TimelineWaitEntry *e in readyFail) {
+                            [e->cb rdna4FenceDone:e->segment queue:self r:r t1:e->t1 slices:slices delivered:NO werr:nil];
+                        }
+                    });
+                }
+            }
+        }
     });
 }
 - (void)rdna4NoteElidedDCopy {

@@ -8,9 +8,45 @@
 #include <string.h>
 
 #define GARNET_QP_DEFAULT_MAX_INFLIGHT 4u
+#define GARNET_QP_COMPUTE_MAX_INFLIGHT 16u
 #define GARNET_QP_SERIAL_MAX_INFLIGHT  1u
-#define GARNET_QP_CAP                  8u
+#define GARNET_QP_CAP                  32u
 #define GARNET_SERIAL_QUEUE_FILE       "/private/tmp/garnet-serial-queue"
+
+static inline unsigned garnet_qp_choose_max_inflight(int serial_kill_switch, int is_windowserver) {
+    if (serial_kill_switch) return GARNET_QP_SERIAL_MAX_INFLIGHT;
+    return is_windowserver ? GARNET_QP_DEFAULT_MAX_INFLIGHT : GARNET_QP_COMPUTE_MAX_INFLIGHT;
+}
+
+// Per-queue coalesced timeline completion waiter gate: enabled for non-WindowServer
+// queues with an active orderSem timeline semaphore unless timeout testing or the
+// kill switch (GARNET_NO_TIMELINE_BATCH=1) forces per-fence waiters.
+static inline int garnet_qp_can_use_timeline_waiter(int has_order_sem,
+                                                    int has_wait_semaphores,
+                                                    int has_get_counter,
+                                                    int is_windowserver,
+                                                    int test_timeout_active,
+                                                    uint64_t order_signal_value,
+                                                    int kill_switch_disabled) {
+    return (has_order_sem && has_wait_semaphores && has_get_counter &&
+            !is_windowserver && !test_timeout_active &&
+            order_signal_value > 0ULL && !kill_switch_disabled) ? 1 : 0;
+}
+
+// Per-entry completion/failure disposition for the coalesced queue timeline waiter:
+//   0 = keep queued (still pending and not covered by the failed head_seq)
+//   1 = complete with VK_SUCCESS (entry_seq <= completed_seq)
+//   2 = fail with wait_result (timeout covers entry_seq >= head_seq; fatal error drains all)
+static inline int garnet_qp_tl_entry_action(int wait_result,
+                                            int is_timeout,
+                                            uint64_t head_seq,
+                                            uint64_t completed_seq,
+                                            uint64_t entry_seq) {
+    if (entry_seq <= completed_seq) return 1;
+    if (wait_result == 0) return 0;
+    if (is_timeout) return (entry_seq >= head_seq) ? 2 : 0;
+    return 2;
+}
 
 typedef struct {
     unsigned max_inflight;

@@ -1143,6 +1143,8 @@ typedef struct {
     NSMutableArray<RDNA4CommandBuffer *> *_pending;
     NSMutableArray *_residencySets;
     NSMutableArray<RDNA4Buffer *> *_ringPool;
+    NSMutableArray *_tlWaiters;
+    BOOL _tlWaiterActive;
     pthread_mutex_t _qmu;
     garnet_vkpool_t _cmdPool;
     VkCommandPool _computePool;
@@ -1179,6 +1181,7 @@ typedef struct {
 - (void)rdna4DidComplete:(RDNA4CommandBuffer *)cb;
 - (void)rdna4DidComplete:(RDNA4CommandBuffer *)cb failed:(BOOL)failed;
 - (void)rdna4EnqueueOrderedCompletion:(RDNA4CommandBuffer *)cb failed:(BOOL)failed block:(void (^)(void))block;
+- (void)rdna4EnqueueTimelineWait:(RDNA4CommandBuffer *)cb segment:(RDNA4CommandSegment *)segment targetSeq:(uint64_t)targetSeq t1:(uint64_t)t1;
 - (void)rdna4NoteElidedDCopy;
 - (BOOL)rdna4PendingHasNewerSid:(uint32_t)sid after:(RDNA4CommandBuffer *)cb;
 - (BOOL)rdna4AdvanceHead;
@@ -1282,6 +1285,9 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (BOOL)rdna4ClaimTerminal;
 - (void)rdna4DeliverTerminalSuccessWithQueue:(RDNA4CommandQueue *)queue;
 - (void)rdna4DeliverTerminalFailure:(NSError *)err queue:(RDNA4CommandQueue *)queue unresolved:(BOOL)unresolved fault:(VkResult)fault;
+- (uint64_t)rdna4CBId;
+- (void)rdna4FenceDone:(RDNA4CommandSegment *)segment queue:(RDNA4CommandQueue *)queue r:(VkResult)r t1:(uint64_t)t1 slices:(int)slices
+             delivered:(BOOL)delivered werr:(NSError *)werr;
 - (void)rdna4TerminalSuccessWithQueue:(RDNA4CommandQueue *)queue;
 - (void)rdna4TerminalFailure:(NSError *)err queue:(RDNA4CommandQueue *)queue unresolved:(BOOL)unresolved fault:(VkResult)fault;
 - (void)rdna4FenceWait:(RDNA4CommandSegment *)segment queue:(RDNA4CommandQueue *)queue;
@@ -2061,6 +2067,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id event, uint64_t value);
 GARNET_INTERNAL_EXTERN void rdna4_schedule_kick(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL need, BOOL write, void (^endPass)(void));
 GARNET_INTERNAL_EXTERN void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t, BOOL needContents, BOOL write, uint32_t kind);
+GARNET_INTERNAL_EXTERN dispatch_queue_t rdna4_fence_wait_queue(void);
 GARNET_INTERNAL_EXTERN int rdna4_fence_wait_slice(void *ctx, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN void rdna4_fence_wait_pending(void *ctx, int slices);
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id function);

@@ -49,7 +49,9 @@ typedef struct {
 
 typedef struct {
     uint64_t size, backing, ctr, block_ctr, max_normal;
+    uint64_t pending_reap, dedicated_leases, retired_ownerless, last_reap_completed;
     unsigned single_slab : 1;
+    unsigned reap_dirty : 1;
     rdna4hb_block *blk;
     size_t nblk, cblk;
     rdna4hb_lease *lease;
@@ -112,6 +114,11 @@ static inline void rdna4hb_destroy(rdna4hb_heap *h) {
     h->lease = NULL;
     h->nblk = h->cblk = h->nlease = h->clease = 0;
     h->backing = 0;
+    h->pending_reap = 0;
+    h->dedicated_leases = 0;
+    h->retired_ownerless = 0;
+    h->last_reap_completed = 0;
+    h->reap_dirty = 0;
 }
 
 static inline rdna4hb_block *rdna4hb_find_block(rdna4hb_heap *h, uint64_t id) {
@@ -311,6 +318,7 @@ static inline int rdna4hb_lease_add(rdna4hb_heap *h, rdna4hb_block *b, uint64_t 
         .owner = owner, .dedicated = dedicated != 0,
     };
     b->lease_count++;
+    if (dedicated) h->dedicated_leases++;
     if (lease_id) *lease_id = id;
     return 1;
 }
@@ -393,8 +401,15 @@ static inline int rdna4hb_alloc(rdna4hb_heap *h, uint64_t size, uint64_t alignme
 static inline int rdna4hb_release(rdna4hb_heap *h, uint64_t lease_id, uint64_t stamp) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l || l->retired) return 0;
-    l->pending = 1;
-    if (!l->stamp || stamp < l->stamp) l->stamp = stamp;
+    if (!l->pending) {
+        l->pending = 1;
+        h->pending_reap++;
+        h->reap_dirty = 1;
+    }
+    if (!l->stamp || stamp < l->stamp) {
+        l->stamp = stamp;
+        h->reap_dirty = 1;
+    }
     return 1;
 }
 
@@ -402,14 +417,17 @@ static inline int rdna4hb_release(rdna4hb_heap *h, uint64_t lease_id, uint64_t s
 // destroyed the VkBuffer/VkImage that was dedicated to the block.
 // Returns the number of leases transitioned to retired in this call.
 static inline size_t rdna4hb_reap(rdna4hb_heap *h, uint64_t completed) {
-    if (!h) return 0;
+    if (!h || !h->pending_reap) return 0;
+    if (!h->reap_dirty && completed <= h->last_reap_completed) return 0;
     size_t newly_retired = 0;
     for (size_t i = 0; i < h->nlease;) {
         rdna4hb_lease *l = &h->lease[i];
         if (!l->pending || l->stamp > completed || l->retired) { i++; continue; }
         rdna4hb_block *b = rdna4hb_find_block(h, l->block);
+        if (h->pending_reap) h->pending_reap--;
         if (!b) {
             l->retired = 1;
+            if (!l->owner) h->retired_ownerless++;
             newly_retired++;
             i++;
             continue;
@@ -423,8 +441,11 @@ static inline size_t rdna4hb_reap(rdna4hb_heap *h, uint64_t completed) {
             continue;
         }
         if (l->owner) b->retired_owners++;
+        else h->retired_ownerless++;
         i++;
     }
+    if (completed > h->last_reap_completed) h->last_reap_completed = completed;
+    h->reap_dirty = 0;
     return newly_retired;
 }
 
@@ -493,6 +514,8 @@ static inline void rdna4hb_finalized_retired(rdna4hb_heap *h, uint64_t lease_id)
         if (b->lease_count) b->lease_count--;
         if (l->owner && b->retired_owners) b->retired_owners--;
     }
+    if (l->dedicated && h->dedicated_leases) h->dedicated_leases--;
+    if (!l->owner && h->retired_ownerless) h->retired_ownerless--;
     size_t i = (size_t)(l - h->lease);
     h->lease[i] = h->lease[--h->nlease];
 }
@@ -501,7 +524,7 @@ static inline void rdna4hb_finalized_retired(rdna4hb_heap *h, uint64_t lease_id)
 // -makeAliasable; the owner destroys its handle first. Returns 1 when a lease is ready.
 static inline int rdna4hb_finalize_candidate(rdna4hb_heap *h, uint64_t *lease_id, uint64_t *block_id,
                                              void **owner) {
-    if (!h) return 0;
+    if (!h || !h->dedicated_leases) return 0;
     for (size_t i = 0; i < h->nlease; i++) {
         rdna4hb_lease *l = &h->lease[i];
         if (l->dedicated && l->retired && !l->finalizing && l->owner) {
@@ -520,9 +543,12 @@ static inline int rdna4hb_lease_owner(rdna4hb_heap *h, uint64_t lease_id, void *
     if (!l) return 0;
     if (l->retired) {
         rdna4hb_block *b = rdna4hb_find_block(h, l->block);
-        if (b) {
-            if (!l->owner && owner) b->retired_owners++;
-            else if (l->owner && !owner && b->retired_owners) b->retired_owners--;
+        if (!l->owner && owner) {
+            if (b) b->retired_owners++;
+            if (h->retired_ownerless) h->retired_ownerless--;
+        } else if (l->owner && !owner) {
+            if (b && b->retired_owners) b->retired_owners--;
+            h->retired_ownerless++;
         }
     }
     l->owner = owner;
@@ -536,9 +562,10 @@ static inline int rdna4hb_lease_owner(rdna4hb_heap *h, uint64_t lease_id, void *
 static inline int rdna4hb_lease_owner_clear(rdna4hb_heap *h, uint64_t lease_id, void *owner) {
     rdna4hb_lease *l = rdna4hb_find_lease(h, lease_id);
     if (!l || l->owner != owner) return 0;
-    if (l->retired) {
+    if (l->retired && l->owner) {
         rdna4hb_block *b = rdna4hb_find_block(h, l->block);
         if (b && b->retired_owners) b->retired_owners--;
+        h->retired_ownerless++;
     }
     l->owner = NULL;
     return 1;
@@ -554,6 +581,8 @@ static inline void rdna4hb_finalized(rdna4hb_heap *h, uint64_t lease_id) {
         if (b->lease_count) b->lease_count--;
         if (l->owner && b->retired_owners) b->retired_owners--;
     }
+    if (h->dedicated_leases) h->dedicated_leases--;
+    if (!l->owner && h->retired_ownerless) h->retired_ownerless--;
     size_t i = (size_t)(l - h->lease);
     h->lease[i] = h->lease[--h->nlease];
 }
