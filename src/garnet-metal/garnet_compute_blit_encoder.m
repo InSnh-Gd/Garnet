@@ -1187,6 +1187,9 @@ static void rdna4_blit_note_overwrite(RDNA4CommandBuffer *cb, RDNA4Texture *text
         for (NSUInteger k = 0; sbas && k < RDNA4CNT_MAX_PASS_ATTACHMENTS; k++) {
             MTLBlitPassSampleBufferAttachmentDescriptor *att = sbas[k];
             if (!att || !att.sampleBuffer) continue;
+            if (att.startOfEncoderSampleIndex != MTLCounterDontSample ||
+                att.endOfEncoderSampleIndex != MTLCounterDontSample)
+                [_cb rdna4EnsureGfxSegment];
             id<RDNA4CounterSampleBufferInternal> csb = (id<RDNA4CounterSampleBufferInternal>)att.sampleBuffer;
             if (att.startOfEncoderSampleIndex != MTLCounterDontSample)
                 [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:[_cb vk]
@@ -1214,6 +1217,10 @@ RDNA4_DNR(RDNA4BlitEncoder)
     if (![src isKindOfClass:[RDNA4Texture class]] || ![dst isKindOfClass:[RDNA4Buffer class]]) { [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: bad classes"]; return; }
     if (rdna4nc_drop_write(dst, RDNA4NC_TEXTURE_BUFFER, "copyFromTexture:toBuffer:", "BlitCommandEncoder")) { [_cb rdna4Fail:@"copyFromTexture:toBuffer: destination is read-only"]; return; }
     RDNA4Texture *t = src; RDNA4Buffer *b = dst;
+    if (![t rdna4IsTexel]) {
+        [_cb rdna4EnsureGfxSegment];
+        if ([_cb rdna4Error]) return;
+    }
     [_cb rdna4RetainArgument:t]; [_cb rdna4RetainArgument:b];
     if (![t rdna4CopyAspect] || [t rdna4Samples] > 1) { [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: a combined depth/stencil texture or a multisample texture cannot be copied to a buffer here"]; return; }   // bundle 10
     if (!rdna4_blit_region_ok(t, so, sz, sl, ss, "blit copyFromTexture:toBuffer:")) { [_cb rdna4Fail:@"blit copyFromTexture:toBuffer: region outside the texture level"]; return; }
@@ -1274,7 +1281,12 @@ RDNA4_DNR(RDNA4BlitEncoder)
     if ([_cb rdna4Error]) return;
     if (![src isKindOfClass:[RDNA4Buffer class]] || ![dst isKindOfClass:[RDNA4Texture class]]) { [_cb rdna4Fail:@"blit copyFromBuffer:toTexture: bad classes"]; return; }
     if (rdna4nc_drop_write(dst, RDNA4NC_BUFFER_TEXTURE, "copyFromBuffer:toTexture:", "BlitCommandEncoder")) { [_cb rdna4Fail:@"copyFromBuffer:toTexture: destination is read-only"]; return; }
-    RDNA4Texture *t = dst; [_cb rdna4RetainArgument:src]; [_cb rdna4RetainArgument:t];
+    RDNA4Texture *t = dst;
+    if (![t rdna4IsTexel]) {
+        [_cb rdna4EnsureGfxSegment];
+        if ([_cb rdna4Error]) return;
+    }
+    [_cb rdna4RetainArgument:src]; [_cb rdna4RetainArgument:t];
     if (![t rdna4CopyAspect] || [t rdna4Samples] > 1) { [_cb rdna4Fail:@"blit copyFromBuffer:toTexture: a combined depth/stencil texture or a multisample texture cannot be filled from a buffer here"]; return; }   // bundle 10
     if (!rdna4_blit_region_ok(t, dorg, sz, dl, ds, "blit copyFromBuffer:toTexture:")) { [_cb rdna4Fail:@"blit copyFromBuffer:toTexture: region outside the texture level"]; return; }
     VkDeviceSize vkoff;
@@ -1314,7 +1326,12 @@ RDNA4_DNR(RDNA4BlitEncoder)
     if ([_cb rdna4Error]) return;
     if (![src isKindOfClass:[RDNA4Texture class]] || ![dst isKindOfClass:[RDNA4Texture class]]) { [_cb rdna4Fail:@"blit copyFromTexture:toTexture: bad classes"]; return; }
     if (rdna4nc_drop_write(dst, RDNA4NC_COPY_TEXTURE, "copyFromTexture:toTexture:", "BlitCommandEncoder")) { [_cb rdna4Fail:@"copyFromTexture:toTexture: destination is read-only"]; return; }
-    RDNA4Texture *a = src, *b = dst; [_cb rdna4RetainArgument:a]; [_cb rdna4RetainArgument:b];
+    RDNA4Texture *a = src, *b = dst;
+    if (![a rdna4IsTexel] && ![b rdna4IsTexel]) {
+        [_cb rdna4EnsureGfxSegment];
+        if ([_cb rdna4Error]) return;
+    }
+    [_cb rdna4RetainArgument:a]; [_cb rdna4RetainArgument:b];
     if ([a rdna4Aspects] != [b rdna4Aspects] || [a rdna4Samples] != [b rdna4Samples] ||
         [a bytesPerPixel] != [b bytesPerPixel] || [a isCompressed] != [b isCompressed]) {
         [_cb rdna4Fail:@"blit copyFromTexture:toTexture: incompatible aspects, sample count, or texel size"];
@@ -1491,6 +1508,8 @@ RDNA4_DNR(RDNA4BlitEncoder)
         return;
     }
     // Use [_cb vk] (not rdna4BlitVK) so the native blit fast path cannot bypass timestamp writes.
+    [_cb rdna4EnsureGfxSegment];
+    if ([_cb rdna4Error]) return;
     [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:[_cb vk] sampleIndex:sampleIndex barrier:barrier
                          stageFlags:(barrier ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
                                 who:"blit"];
@@ -1584,6 +1603,8 @@ RDNA4_ENCODER_SHARED
     if ((fp.optimalTilingFeatures & (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) != (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         [_cb rdna4Fail:[NSString stringWithFormat:@"generateMipmapsForTexture: vk format %d cannot be blitted on RADV (features 0x%x)", [t vkFormat], fp.optimalTilingFeatures]]; return; }
     VkFilter fl = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    [_cb rdna4EnsureGfxSegment];
+    if ([_cb rdna4Error]) return;
     [_cb rdna4RetainArgument:t];
     VkCommandBuffer cmd = [_cb rdna4TrackedVK];
     [_cb rdna4FlushPendingBarrierForTransferPreserveNative:NO];
@@ -1672,6 +1693,8 @@ RDNA4_ENCODER_SHARED
 - (void)synchronizeResource:(id)r {
     if (_ended || [_cb rdna4Error]) return;
     if ([r isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)r rdna4VramSurfCached]) {
+        [_cb rdna4EnsureGfxSegment];
+        if ([_cb rdna4Error]) return;
         RDNA4Texture *t = [(RDNA4Texture *)r rootResource];
         (void)[_cb rdna4IOFirstTouch:t];
         if ([t layout] != VK_IMAGE_LAYOUT_UNDEFINED) {

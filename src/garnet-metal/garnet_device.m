@@ -349,12 +349,12 @@ RDNA4_DNR(GarnetGLDrawable)
     return [self rdna4TrackFXEncoder:[[RDNA4RenderEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
 - (id)blitCommandEncoder {
-    [self rdna4EnsureGfxSegment];
+    [self rdna4PrepareBlitSegment];
     RDNA4LOGR("cb blitCommandEncoder");
     return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self blit:0]];
 }
 - (id)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
-    [self rdna4EnsureGfxSegment];
+    [self rdna4PrepareBlitSegment];
     RDNA4LOGR("cb blitCommandEncoderWithDescriptor:");
     return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:d]];
 }
@@ -866,6 +866,20 @@ static BOOL rdna4_heap_buffer_size_align(NSUInteger len, NSUInteger opts,
         RDNA4LOG_WARN("heapBufferSizeAndAlignWithLength: vkGetBufferMemoryRequirements2 is unavailable; size 0");
         return NO;
     }
+    static _Atomic uint64_t cachedBufAlign;
+    if (!hostImport) {
+        const uint64_t alignCache = atomic_load_explicit(&cachedBufAlign, memory_order_acquire);
+        if (__builtin_expect(alignCache != 0ull, 1)) {
+            uint64_t extent = 0, a = 0;
+            if (rdna4ha_buffer_query_fast((uint64_t)len, alignCache, RDNA4R.lim.bufferImageGranularity, &extent, &a) &&
+                extent <= NSUIntegerMax && a <= NSUIntegerMax) {
+                *size = (NSUInteger)extent;
+                *align = (NSUInteger)a;
+                return YES;
+            }
+            return NO;
+        }
+    }
     VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
     VkBufferCreateInfo create = rdna4_heap_buffer_create_info(len, hostImport ? &external : NULL);
@@ -882,6 +896,10 @@ static BOOL rdna4_heap_buffer_size_align(NSUInteger len, NSUInteger opts,
     if (!queried) {
         RDNA4LOG_ERR("heapBufferSizeAndAlignWithLength: buffer requirements2 query failed; size 0");
         return NO;
+    }
+    if (!hostImport && mr.alignment && !(mr.alignment & (mr.alignment - 1)) &&
+        mr.size == rdna4ha_alup((uint64_t)len, (uint64_t)mr.alignment)) {
+        atomic_store_explicit(&cachedBufAlign, (uint64_t)mr.alignment, memory_order_release);
     }
     if (!rdna4_heap_query_extent(mr, hostImport, size, align)) {
         RDNA4LOG_ERR("heapBufferSizeAndAlignWithLength: invalid buffer requirement (size %llu alignment %llu); size 0",

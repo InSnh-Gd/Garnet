@@ -10,6 +10,7 @@
 
 #define RDNA4HB_MAX_NORMAL (64ULL << 20)
 #define RDNA4HB_TARGET_BLOCK (4ULL << 20)
+#define RDNA4HB_HUGE_PAGE (2ULL << 20)
 
 enum {
     RDNA4HB_R_OK = 1,
@@ -48,6 +49,7 @@ typedef struct {
 
 typedef struct {
     uint64_t size, backing, ctr, block_ctr, max_normal;
+    unsigned single_slab : 1;
     rdna4hb_block *blk;
     size_t nblk, cblk;
     rdna4hb_lease *lease;
@@ -78,6 +80,28 @@ static inline void rdna4hb_init(rdna4hb_heap *h, uint64_t size, uint64_t max_nor
     memset(h, 0, sizeof *h);
     h->size = size;
     h->max_normal = max_normal ? max_normal : RDNA4HB_MAX_NORMAL;
+}
+
+static inline void rdna4hb_enable_single_slab(rdna4hb_heap *h) {
+    if (h) h->single_slab = 1u;
+}
+
+// Compute the single-slab block size for Private automatic heaps: min(heap_size, max_normal, remaining),
+// preserving 2 MiB PDB0 huge-page alignment when capping to remaining on large heaps.
+static inline uint64_t rdna4hb_single_slab_target(uint64_t heap_size, uint64_t max_normal,
+                                                  uint64_t need, uint64_t remaining) {
+    if (remaining < need) return 0;
+    uint64_t cap = max_normal ? max_normal : RDNA4HB_MAX_NORMAL;
+    uint64_t target = heap_size < cap ? heap_size : cap;
+    if (target > remaining) {
+        target = remaining;
+        if (target >= RDNA4HB_HUGE_PAGE) {
+            const uint64_t aligned = target & ~(RDNA4HB_HUGE_PAGE - 1ULL);
+            if (aligned >= need) target = aligned;
+        }
+    }
+    if (target < need) target = need;
+    return target;
 }
 
 static inline void rdna4hb_destroy(rdna4hb_heap *h) {
@@ -316,7 +340,7 @@ static inline int rdna4hb_alloc_ex(rdna4hb_heap *h, uint64_t size, uint64_t alig
         if (host_import ? !(b->host_mapped && b->owned_host)
                         : (b->host_mapped != (host_mapped != 0) || (host_mapped && b->owned_host))) continue;
         if (!(memory_type_bits & (1u << b->memory_type))) continue;
-        if (!allow_oversized_reuse && !b->nrng && b->handles && b->size > need && b->size < RDNA4HB_TARGET_BLOCK &&
+        if (!allow_oversized_reuse && !h->single_slab && !b->nrng && b->handles && b->size > need && b->size < RDNA4HB_TARGET_BLOCK &&
             (b->size - need) > (b->size >> 2) && rdna4hb_block_evictable_retired(h, b))
             continue;
         uint64_t off;
@@ -331,26 +355,28 @@ static inline int rdna4hb_alloc_ex(rdna4hb_heap *h, uint64_t size, uint64_t alig
         return RDNA4HB_R_OK;
     }
 
+    uint64_t remaining = h->backing < h->size ? h->size - h->backing : 0;
+    if (remaining < need)
+        return (rdna4hb_has_reclaimable(h) || rdna4hb_has_evictable_retired(h))
+            ? RDNA4HB_R_RETRY : RDNA4HB_R_NO_SPACE;
     if (dedicated || need > h->max_normal) {
         out->block_size = need;
         out->dedicated = dedicated != 0;
         out->exclusive = !dedicated;
+    } else if (h->single_slab && !host_mapped && !host_import) {
+        out->block_size = rdna4hb_single_slab_target(h->size, h->max_normal, need, remaining);
     } else {
         uint64_t target = need > RDNA4HB_TARGET_BLOCK ? need : RDNA4HB_TARGET_BLOCK;
         if (target > h->max_normal) target = h->max_normal;
         if (target < need) target = need;
         out->block_size = target;
+        // A speculative slab may consume at most half the unbacked remainder;
+        // otherwise allocate the exact extent so tight heaps never strand a
+        // sub-slab tail or starve larger allocations / other memory classes.
+        if (out->block_size > need &&
+            (out->block_size > remaining || remaining - out->block_size < out->block_size))
+            out->block_size = need;
     }
-    uint64_t remaining = h->backing < h->size ? h->size - h->backing : 0;
-    if (remaining < need)
-        return (rdna4hb_has_reclaimable(h) || rdna4hb_has_evictable_retired(h))
-            ? RDNA4HB_R_RETRY : RDNA4HB_R_NO_SPACE;
-    // A speculative slab may consume at most half the unbacked remainder;
-    // otherwise allocate the exact extent so tight heaps never strand a
-    // sub-slab tail or starve larger allocations / other memory classes.
-    if (out->block_size > need &&
-        (out->block_size > remaining || remaining - out->block_size < out->block_size))
-        out->block_size = need;
     out->range_size = need;
     return RDNA4HB_R_NEED_BLOCK;
 }

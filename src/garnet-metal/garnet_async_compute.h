@@ -98,3 +98,14 @@ static inline int garnet_async_compute_use_concurrent_image(int async_on,
                                                             int is_depth_or_stencil) {
     return (async_on && gfx_qfi != compute_qfi && !is_depth_or_stencil) ? 1 : 0;
 }
+
+// Whether a blitCommandEncoder should keep/route onto the dedicated compute queue (MEC)
+// instead of staying on GFX: stay/switch to MEC when the CB is already on compute OR
+// when the command queue's last submission was on compute (avoiding cross-ring orderSem
+// flips while preserving GFX native-blit routing on pure-blit queues).
+static inline int garnet_async_compute_blit_try_compute(int cur_is_compute,
+                                                        int queue_last_was_compute,
+                                                        int queue_prefers_gfx) {
+    if (queue_prefers_gfx) return 0;
+    return (cur_is_compute || queue_last_was_compute) ? 1 : 0;
+}

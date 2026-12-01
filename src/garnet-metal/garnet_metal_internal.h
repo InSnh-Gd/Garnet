@@ -1142,6 +1142,7 @@ typedef struct {
     NSUInteger _gprio, _bprio; id _compQ;   // gap census: SkyLight's priority / completion-queue setters (recorded only)
     NSMutableArray<RDNA4CommandBuffer *> *_pending;
     NSMutableArray *_residencySets;
+    NSMutableArray<RDNA4Buffer *> *_ringPool;
     pthread_mutex_t _qmu;
     garnet_vkpool_t _cmdPool;
     VkCommandPool _computePool;
@@ -1163,6 +1164,8 @@ typedef struct {
 - (void)rdna4GiveCmdBuf:(VkCommandBuffer)cmd;
 - (VkCommandBuffer)rdna4TakeComputeCmdBuf:(NSError **)err;
 - (void)rdna4GiveComputeCmdBuf:(VkCommandBuffer)cmd;
+- (RDNA4Buffer *)rdna4TakeRingBuffer;
+- (void)rdna4GiveRingBuffer:(RDNA4Buffer *)buf;
 - (VkSemaphore)rdna4OrderSemaphore;
 - (BOOL)rdna4OrderLastWasCompute;
 - (void)rdna4MarkQueueUsedGfx;
@@ -1262,6 +1265,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (BOOL)rdna4EndCurrentSegment:(NSError **)err;
 - (BOOL)rdna4CurrentSegmentIsCompute;
 - (BOOL)rdna4TrySwitchToComputeQueue;
+- (void)rdna4PrepareBlitSegment;
 - (void)rdna4EnsureGfxSegment;
 - (void)rdna4NoteEndBarrier;
 - (BOOL)rdna4HasArgumentWrites;

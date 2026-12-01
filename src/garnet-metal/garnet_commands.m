@@ -385,6 +385,7 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
     _launchedCount = 0;
     _pending = [NSMutableArray array];
     _residencySets = [NSMutableArray array];
+    _ringPool = [NSMutableArray array];
     // The base deallocator needs its dispatch objects even when RADV is unavailable.
     if (!rdna4_radv_open(err)) return nil;
     VkCommandPoolCreateInfo cpc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = RDNA4R.qfi,
@@ -410,6 +411,7 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
 }
 - (void)dealloc {
     rdna4_schedule_unregister(self);
+    [_ringPool removeAllObjects];
     garnet_vkpool_drain(&_cmdPool, NULL, GARNET_VKPOOL_CMD_CAP);
     garnet_vkpool_drain(&_computeCmdPool, NULL, GARNET_VKPOOL_CMD_CAP);
     if (RDNA4R.ok && _computePool) vkDestroyCommandPool(RDNA4R.dev, _computePool, NULL);
@@ -420,6 +422,22 @@ GARNET_INTERNAL void rdna4_schedule_kick(void) {
 RDNA4_DNR(RDNA4CommandQueue)
 - (VkCommandPool)pool { return _pool; }
 - (VkCommandPool)computePool { return _computePool; }
+- (RDNA4Buffer *)rdna4TakeRingBuffer {
+    RDNA4Buffer *buf = nil;
+    pthread_mutex_lock(&_qmu);
+    if (_ringPool.count) {
+        buf = _ringPool.lastObject;
+        [_ringPool removeLastObject];
+    }
+    pthread_mutex_unlock(&_qmu);
+    return buf;
+}
+- (void)rdna4GiveRingBuffer:(RDNA4Buffer *)buf {
+    if (!buf) return;
+    pthread_mutex_lock(&_qmu);
+    if (_ringPool.count < 8u) [_ringPool addObject:buf];
+    pthread_mutex_unlock(&_qmu);
+}
 - (VkSemaphore)rdna4OrderSemaphore { return _orderSem; }
 - (BOOL)rdna4OrderLastWasCompute {
     // Lock-free: called from rdna4NativeEligible -> rdna4PipelineEligible while caller already holds _qmu.

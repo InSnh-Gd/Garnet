@@ -786,6 +786,90 @@ static void test_warm_slab_retention_and_linear_eviction(void) {
     rdna4hb_destroy(&hb);
 }
 
+static void test_private_single_slab_and_fast_buffer_query(void) {
+    // 1. Face Tracking 38 MiB Private automatic heap: single 2 MiB-aligned slab absorbs
+    //    heterogeneous multi-scale tensors (>4 MiB and <4 MiB) with 1 alloc, 0 evictions.
+    {
+        rdna4hb_heap hb;
+        rdna4hb_init(&hb, 38 * MIB, RDNA4HB_MAX_NORMAL);
+        rdna4hb_enable_single_slab(&hb);
+        rdna4hb_res res = {0};
+        CHECK("single-slab 38 MiB first alloc requests single 38 MiB 2 MiB-aligned block",
+              rdna4hb_alloc_ex(&hb, 6 * MIB, 256, 1, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_NEED_BLOCK &&
+                  res.block_size == 38 * MIB && (res.block_size % RDNA4HB_HUGE_PAGE) == 0,
+              "block_size=%llu", (unsigned long long)res.block_size);
+        uint64_t blk = 0;
+        CHECK("single-slab add 38 MiB block",
+              rdna4hb_add_block(&hb, res.block_size, 0, 0, 0, 0, 0, (void *)0x701, NULL, &blk),
+              "add_block");
+        // Suballocate heterogeneous tensors (6 MiB, 10 MiB, 14 MiB, 512 KiB), retire, and reuse
+        // with 0 new blocks and 0 retries.
+        const uint64_t sizes[] = { 6 * MIB, 10 * MIB, 14 * MIB, 512 * KIB };
+        uint64_t leases[4] = {0};
+        int ok = 1;
+        for (int i = 0; i < 4; i++) {
+            ok &= rdna4hb_alloc_ex(&hb, sizes[i], 256, 1, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+                  res.block == blk;
+            leases[i] = res.lease;
+        }
+        CHECK("single-slab 38 MiB fits all 4 heterogeneous tensors in 1 block",
+              ok && hb.nblk == 1 && hb.backing == 38 * MIB,
+              "ok=%d nblk=%zu backing=%llu", ok, hb.nblk, (unsigned long long)hb.backing);
+        for (int i = 0; i < 4; i++) rdna4hb_release(&hb, leases[i], 1);
+        rdna4hb_reap(&hb, 1);
+        // Immediate reuse by a 20 MiB tensor succeeds in the same slab (no RDNA4HB_R_RETRY).
+        CHECK("single-slab 38 MiB reuses slab for 20 MiB tensor without eviction",
+              rdna4hb_alloc_ex(&hb, 20 * MIB, 256, 1, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+                  res.block == blk && res.offset == 0 && hb.nblk == 1,
+              "blk=%llu off=%llu", (unsigned long long)res.block, (unsigned long long)res.offset);
+        rdna4hb_release(&hb, res.lease, 2);
+        rdna4hb_reap(&hb, 2);
+        // Purgeable Empty reclaim still frees the empty slab cleanly (backing -> 0).
+        rdna4hb_reclaim rec;
+        CHECK("single-slab empty purge reclaims slab cleanly",
+              rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == blk && hb.backing == 0 && hb.nblk == 0,
+              "backing=%llu nblk=%zu", (unsigned long long)hb.backing, hb.nblk);
+        rdna4hb_destroy(&hb);
+    }
+
+    // 2. Large (>64 MiB) single-slab Private heap caps each slab at 64 MiB (2 MiB-aligned)
+    //    and handles remaining capacity without stranding.
+    {
+        CHECK("single-slab target caps at 64 MiB and preserves 2 MiB alignment",
+              rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 128 * MIB) == 64 * MIB &&
+                  rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 64 * MIB) == 64 * MIB &&
+                  rdna4hb_single_slab_target(10 * MIB, RDNA4HB_MAX_NORMAL, 256 * KIB, 10 * MIB) == 10 * MIB &&
+                  rdna4hb_single_slab_target(2 * MIB, RDNA4HB_MAX_NORMAL, 64 * KIB, 2 * MIB) == 2 * MIB &&
+                  rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 5 * MIB) == 4 * MIB &&
+                  rdna4hb_single_slab_target(2 * MIB, RDNA4HB_MAX_NORMAL, 4 * MIB, 2 * MIB) == 0,
+              "single_slab_target");
+    }
+
+    // 3. O(1) buffer heap size/align fast path matches rdna4ha_query_extent exactly.
+    {
+        const uint64_t lens[] = { 1, 15, 16, 17, 255, 256, 4096, 65536, 10 * MIB + 3 };
+        int match = 1;
+        for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+            uint64_t fs = 0, fa = 0, rs = 0, ra = 0;
+            const uint64_t mr_size = rdna4ha_alup(lens[i], 16);
+            match &= rdna4ha_buffer_query_fast(lens[i], 16, 1, &fs, &fa) == 1 &&
+                     rdna4ha_query_extent(mr_size, 16, 1, 0, 1, &rs, &ra) == 1 &&
+                     fs == rs && fa == ra;
+            match &= rdna4ha_buffer_query_fast(lens[i], 64, 4096, &fs, &fa) == 1 &&
+                     rdna4ha_query_extent(rdna4ha_alup(lens[i], 64), 64, 4096, 0, 1, &rs, &ra) == 1 &&
+                     fs == rs && fa == ra;
+        }
+        uint64_t bs = 0, ba = 0;
+        CHECK("fast buffer query matches rdna4ha_query_extent and rejects invalid args",
+              match &&
+                  rdna4ha_buffer_query_fast(0, 16, 1, &bs, &ba) == 0 &&
+                  rdna4ha_buffer_query_fast(64, 0, 1, &bs, &ba) == 0 &&
+                  rdna4ha_buffer_query_fast(64, 24, 1, &bs, &ba) == 0 &&
+                  rdna4ha_buffer_query_fast(UINT64_MAX, 16, 1, &bs, &ba) == 0,
+              "match=%d", match);
+    }
+}
+
 int main(void) {
     test_pf115_query_extent_and_alignment_parity();
     test_mediaanalysisd_shattered_2mib_and_3_to_7mib_heaps();
@@ -794,6 +878,7 @@ int main(void) {
     test_inflight_aliasable_min_pending_stamp();
     test_mixed_heap_usage_and_inflight_recovery_policy();
     test_warm_slab_retention_and_linear_eviction();
+    test_private_single_slab_and_fast_buffer_query();
     test_source_pins();
     printf(fails ? "FAIL test-heap-alloc (%d of %d failed)\n"
                  : "PASS test-heap-alloc (%d checks)\n",

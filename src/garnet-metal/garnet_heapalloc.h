@@ -79,4 +79,14 @@ static inline int rdna4ha_query_extent(uint64_t mr_size, uint64_t mr_align,
     *align_out = a;
     return 1;
 }
+// O(1) non-hostImport buffer heap size/align calculation using the device's
+// verified linear buffer alignment (avoids vkCreateBuffer/vkDestroyBuffer churn).
+static inline int rdna4ha_buffer_query_fast(uint64_t len, uint64_t cached_align,
+                                            uint64_t granularity,
+                                            uint64_t *size_out, uint64_t *align_out) {
+    if (!len || !cached_align || (cached_align & (cached_align - 1))) return 0;
+    const uint64_t mr_size = rdna4ha_alup(len, cached_align);
+    if (mr_size == UINT64_MAX || mr_size < len) return 0;
+    return rdna4ha_query_extent(mr_size, cached_align, granularity, 0, 1, size_out, align_out);
+}
 #endif

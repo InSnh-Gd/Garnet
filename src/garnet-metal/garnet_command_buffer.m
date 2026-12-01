@@ -1044,6 +1044,16 @@ RDNA4_DNR(RDNA4CommandBuffer)
     if (!_segmentSerial) ++_segmentSerial;
     return YES;
 }
+- (void)rdna4PrepareBlitSegment {
+    const int curComp = [self rdna4CurrentSegmentIsCompute] ? 1 : 0;
+    const int lastComp = (_nq && [_nq respondsToSelector:@selector(rdna4OrderLastWasCompute)] &&
+                          [_nq rdna4OrderLastWasCompute]) ? 1 : 0;
+    const int prefGfx = (_nq && [_nq respondsToSelector:@selector(rdna4QueuePrefersGfx)] &&
+                         [_nq rdna4QueuePrefersGfx]) ? 1 : 0;
+    if (garnet_async_compute_blit_try_compute(curComp, lastComp, prefGfx)) {
+        (void)[self rdna4TrySwitchToComputeQueue];
+    }
+}
 - (void)rdna4EnsureGfxSegment {
     if (_nq && [_nq respondsToSelector:@selector(rdna4MarkQueueUsedGfx)]) [_nq rdna4MarkQueueUsedGfx];
     if (!_curSegment || !_curSegment->isComputeQueue || _curSegment->ended || _ended || _encErr) return;
@@ -1582,9 +1592,10 @@ RDNA4_DNR(RDNA4CommandBuffer)
 }
 - (void)rdna4FlushPendingBarrierForSegmentEnd:(RDNA4CommandSegment *)segment {
     if (!segment || !segment->vk) return;
+    const int useCompScope = garnet_managed_barrier_use_compute_scope(
+        segment->isComputeQueue ? 1 : 0, rdna4_gfx_or_rt_ever_encoded_load());
     const garnet_seg_barrier_plan_t plan = garnet_seg_barrier_consume(
-        &segment->barrierState, GARNET_SEG_CONSUME_SEGMENT_END,
-        segment->isComputeQueue ? 1 : 0, 0);
+        &segment->barrierState, GARNET_SEG_CONSUME_SEGMENT_END, useCompScope, 0);
     if (plan.emit) {
         rdna4_emit_seg_barrier_plan(segment->vk, &plan);
     } else if (!segment->barrierClean && segment->hasWork) {
@@ -3370,6 +3381,17 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             rdna4_fence_give(f);
         }
     }
+    BOOL ringSafe = (_ring != nil && _nq != nil && [_ring length] == RDNA4X_V4_ARG_INLINE_CHUNK &&
+                     rdna4_argument_sampler_owners(_ring, NO) == nil);
+    if (ringSafe) {
+        for (RDNA4CommandSegment *segment in _segments) {
+            if (segment->retirementUnknown || (segment->submitted && !segment->done)) {
+                ringSafe = NO;
+                break;
+            }
+        }
+    }
+    if (ringSafe) [_nq rdna4GiveRingBuffer:_ring];
     _ring = nil;
     _argumentTable = nil;
     _ringUsed = 0;
@@ -3387,8 +3409,11 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     // Align _ringUsed up to 256 in case 16-byte v4 ArgumentTable sub-allocations interleaved on _ring.
     NSUInteger off = (_ringUsed <= NSUIntegerMax - 255) ? ((_ringUsed + 255) & ~(NSUInteger)255) : NSUIntegerMax;
     if (!_ring || off > [_ring length] || need > [_ring length] - off) {
-        NSError *e = nil; NSUInteger sz = need > 262144 ? need : 262144;
-        RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
+        NSError *e = nil; NSUInteger sz = need > RDNA4X_V4_ARG_INLINE_CHUNK ? need : RDNA4X_V4_ARG_INLINE_CHUNK;
+        RDNA4Buffer *nb = (sz == RDNA4X_V4_ARG_INLINE_CHUNK && _nq) ? [_nq rdna4TakeRingBuffer] : nil;
+        if (!nb) {
+            nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
+        }
         if (!nb) { [self rdna4Fail:[NSString stringWithFormat:@"upload ring: %@", e.localizedDescription]]; return NO; }
         _ring = nb; _ringUsed = 0; off = 0;
     }
@@ -3411,8 +3436,11 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             !rdna4x_v4_arg_bump_alloc(&used, (size_t)[_ring length], (size_t)size,
                                       RDNA4X_V4_ARG_TABLE_ALIGN, [_ring gpuAddress], &off, &gpu)) {
             NSError *e = nil;
-            RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:RDNA4X_V4_ARG_INLINE_CHUNK
-                                                          options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+            RDNA4Buffer *nb = _nq ? [_nq rdna4TakeRingBuffer] : nil;
+            if (!nb) {
+                nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:RDNA4X_V4_ARG_INLINE_CHUNK
+                                                 options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+            }
             if (!nb || ![nb contents]) {
                 [self rdna4Fail:[NSString stringWithFormat:@"v4 ArgumentTable ring: %@", e.localizedDescription ?: @"allocation failed"]];
                 return NO;

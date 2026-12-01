@@ -240,6 +240,13 @@ static void suite_async_compute(void) {
           garnet_async_compute_use_concurrent_image(1, 0, 0, 0) == 0 &&
           garnet_async_compute_use_concurrent_image(1, 0, 1, 0) == 1 &&
           garnet_async_compute_use_concurrent_image(1, 0, 1, 1) == 0);
+    CHECK("async blit try-compute policy",
+          garnet_async_compute_blit_try_compute(0, 0, 0) == 0 &&
+          garnet_async_compute_blit_try_compute(1, 0, 0) == 1 &&
+          garnet_async_compute_blit_try_compute(0, 1, 0) == 1 &&
+          garnet_async_compute_blit_try_compute(1, 1, 0) == 1 &&
+          garnet_async_compute_blit_try_compute(1, 1, 1) == 0 &&
+          garnet_async_compute_blit_try_compute(0, 1, 1) == 0);
 
     const char *res_paths[2][2] = {
         { "src/garnet-metal/garnet_resources.m", "garnet_resources.m" },

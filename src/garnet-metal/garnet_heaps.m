@@ -71,6 +71,7 @@ static uint64_t rdna4_heap_completed_serial(void) {
     if (!rdna4_heap_reserve_capacity(sz, caps.allocation_budget)) HFAIL("size %lu exceeds the capacity not already promised to live heaps (budget %llu)", (unsigned long)sz, (unsigned long long)caps.allocation_budget);
     #undef HFAIL
     _dev = dev; _size = sz; _type = d.type; _st = st; _cc = cc; _hz = hz ? hz : 1; _purge = 2; rdna4ha_init(&_ha, sz); rdna4hb_init(&_hb, sz, RDNA4HB_MAX_NORMAL);
+    if (_type == MTLHeapTypeAutomatic && _st == 2) rdna4hb_enable_single_slab(&_hb);
     _members = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
     atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_size);
     RDNA4LOG("RDNA4Heap %p: %lu bytes type %lu storage %u cache %u hazard %u (reserved capacity; VkDeviceMemory created on demand)", (__bridge void *)self, (unsigned long)_size, (unsigned long)_type, _st, _cc, _hz);

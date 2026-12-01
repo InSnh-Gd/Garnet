@@ -412,13 +412,19 @@ static const char *rdna4_denylist_decline(int cls) {
     return NULL;
 }
 
+static _Atomic int rdna4_video_allowed_cache = -1;
+
 static BOOL rdna4_video_allowed(void) {
+    const int cached = atomic_load_explicit(&rdna4_video_allowed_cache, memory_order_acquire);
+    if (__builtin_expect(cached >= 0, 1)) return cached != 0;
     if (!atomic_load_explicit(&rdna4_probe_have, memory_order_acquire)) return NO;
     const int cls = rdna4g_class(rdna4_is_ws(), rdna4_allow());
-    return rdna4g_video_sharing(cls, getenv("GARNET_VT"), getenv("GARNET_NO_VT"),
+    const int allowed = (rdna4g_video_sharing(cls, getenv("GARNET_VT"), getenv("GARNET_NO_VT"),
                                atomic_load_explicit(&rdna4_probe_abi_minor, memory_order_relaxed),
                                atomic_load_explicit(&rdna4_probe_info_flags, memory_order_relaxed)) &&
-           !rdna4_denylist_decline(cls);
+                         !rdna4_denylist_decline(cls)) ? 1 : 0;
+    atomic_store_explicit(&rdna4_video_allowed_cache, allowed, memory_order_release);
+    return allowed != 0;
 }
 
 static VkQueue rdna4_video_queues[2];
@@ -2900,9 +2906,15 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 // (0.1, 0.2, 0.4, 0.8, 1.5 s, bounded to 3 s from the first attempt) before giving up, logging every attempt; after that, a later request retries ONCE if the
 // last failure is >= 2 s old (so a lazy open that lost a race with a closing client is not lost for the life of the process).
 // Any other failure (no dylib, vkCreateDevice, ...) is permanent for the process, as before.
+static _Atomic int rdna4_radv_ready;
+
 static BOOL rdna4_radv_open_device(NSError **err) {
+    if (__builtin_expect(atomic_load_explicit(&rdna4_radv_ready, memory_order_acquire) != 0, 1)) return YES;
     @synchronized ([GarnetDevice class]) {
-        if (RDNA4R.ok) return YES;
+        if (RDNA4R.ok) {
+            atomic_store_explicit(&rdna4_radv_ready, 1, memory_order_release);
+            return YES;
+        }
         static uint64_t lastFail;
         BOOL transient = RDNA4R.tried && RDNA4R.err.code == 5;
         if (RDNA4R.tried && !(transient && rdna4_now() - lastFail >= 2000000000ULL)) { if (err) *err = RDNA4R.err; return NO; }
@@ -2919,7 +2931,11 @@ static BOOL rdna4_radv_open_device(NSError **err) {
             }
             RDNA4LOG("radv open: attempt %d%s", a + 1, first ? "" : " (retry after an earlier refusal)");
             if (rdna4_test_refuse()) { RDNA4R.err = rdna4_err(5, @"vkEnumeratePhysicalDevices = -3 count 0 (RDNA4M_TEST_OPEN_REFUSE: simulated refusal)"); continue; }
-            if (rdna4_radv_open_once(err)) { if (a || !first) RDNA4LOG("radv open: succeeded on attempt %d", a + 1); return YES; }
+            if (rdna4_radv_open_once(err)) {
+                if (a || !first) RDNA4LOG("radv open: succeeded on attempt %d", a + 1);
+                atomic_store_explicit(&rdna4_radv_ready, 1, memory_order_release);
+                return YES;
+            }
             if (RDNA4R.err.code != 5) break;
         }
         lastFail = rdna4_now();
@@ -2929,6 +2945,7 @@ static BOOL rdna4_radv_open_device(NSError **err) {
 }
 
 static pthread_once_t rdna4_video_bridge_once = PTHREAD_ONCE_INIT;
+static _Atomic int rdna4_video_bridge_done;
 
 static void rdna4_attach_video_bridge(void) {
     NSString *binary = [NSBundle bundleForClass:[GarnetDevice class]].executablePath;
@@ -2947,13 +2964,16 @@ static void rdna4_attach_video_bridge(void) {
 }
 
 GARNET_INTERNAL void rdna4_maybe_attach_video_bridge(void) {
+    if (__builtin_expect(atomic_load_explicit(&rdna4_video_bridge_done, memory_order_acquire) != 0, 1)) return;
     if (!rdna4_video_allowed()) return;
     pthread_once(&rdna4_video_bridge_once, rdna4_attach_video_bridge);
+    atomic_store_explicit(&rdna4_video_bridge_done, 1, memory_order_release);
 }
 
 GARNET_INTERNAL BOOL rdna4_radv_open(NSError **err) {
     if (!rdna4_radv_open_device(err)) return NO;
-    if (rdna4_video_queues[0] || rdna4_video_queues[1])
+    if (__builtin_expect(atomic_load_explicit(&rdna4_video_bridge_done, memory_order_acquire) == 0, 0) &&
+        (rdna4_video_queues[0] || rdna4_video_queues[1]))
         rdna4_maybe_attach_video_bridge();
     return YES;
 }
