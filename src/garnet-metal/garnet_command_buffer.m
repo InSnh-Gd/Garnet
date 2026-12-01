@@ -469,9 +469,51 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     if (!_curSegment->displaySourceReads) _curSegment->displaySourceReads = [NSMutableIndexSet indexSet];
     [_curSegment->displaySourceReads addIndex:sid];
 }
+- (void)rdna4CommitStampResources {
+    NSHashTable *stamped = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
+    void (^track)(id) = ^(id o) {
+        if (!o || [stamped containsObject:o] || ![o respondsToSelector:@selector(rdna4CommitBegin)]) return;
+        [stamped addObject:o];
+        [o rdna4CommitBegin];
+    };
+    for (id o in _refs) track(o);
+    for (id o in _iot) track(o);
+    for (id o in _residencyHeapResources) track(o);
+    for (RDNA4CommandSegment *seg in _segments) {
+        for (id o in seg->commandRefs) track(o);
+        for (id o in seg->argumentRefs) track(o);
+    }
+    os_unfair_lock_lock(&_commitLock);
+    const int prev = atomic_load_explicit(&_commitState, memory_order_relaxed);
+    if (prev == 0) {
+        _commitStamped = stamped;
+        atomic_store_explicit(&_commitState, 1, memory_order_release);
+        stamped = nil;
+    }
+    os_unfair_lock_unlock(&_commitLock);
+    for (id o in stamped) [o rdna4CommitEnd];
+}
+- (void)rdna4CommitTrackLate:(id)o {
+    if (!o || ![o respondsToSelector:@selector(rdna4CommitBegin)]) return;
+    os_unfair_lock_lock(&_commitLock);
+    if (atomic_load_explicit(&_commitState, memory_order_relaxed) == 1 && _commitStamped && ![_commitStamped containsObject:o]) {
+        [_commitStamped addObject:o];
+        [o rdna4CommitBegin];
+    }
+    os_unfair_lock_unlock(&_commitLock);
+}
+- (void)rdna4CommitComplete {
+    os_unfair_lock_lock(&_commitLock);
+    NSHashTable *stamped = _commitStamped;
+    _commitStamped = nil;
+    atomic_store_explicit(&_commitState, 2, memory_order_release);
+    os_unfair_lock_unlock(&_commitLock);
+    for (id o in stamped) [o rdna4CommitEnd];
+}
 // Stage 0b. -commit is stamped, logged, then handed to Metal's own implementation unchanged.
 - (void)commit {
     [self rdna4AttachQueueResidencySnapshots];
+    [self rdna4CommitStampResources];
     _tcommit = rdna4_now();
     [self rdna4DisplayCommit];
     if (rdna4cbl_on()) {
@@ -641,6 +683,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     self = [super initWithQueue:q retainedReferences:r];
     if (!self) return nil;
     pthread_mutex_init(&_smu, NULL);
+    _commitLock = OS_UNFAIR_LOCK_INIT;
     _cbid = atomic_fetch_add(&rdna4cb_ids, 1) + 1; rdna4cbl_start();
     _dslot = -1; _nq = q; _refs = [NSMutableArray array];
     _residencySnapshots = [NSMutableArray array];
@@ -665,6 +708,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     id superQueue = [[RDNA4MTL4SuperQueue alloc] initWithMetal4Device:device];
     if (!superQueue || !(self = [super initWithQueue:superQueue retainedReferences:YES])) return nil;
     pthread_mutex_init(&_smu, NULL);
+    _commitLock = OS_UNFAIR_LOCK_INIT;
     _cbid = atomic_fetch_add(&rdna4cb_ids, 1) + 1;
     _dslot = -1;
     _mtl4Device = device;
@@ -718,6 +762,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     }
 }
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
+    [self rdna4CommitStampResources];
     _submitAttempted = YES;
     _curSegment->submitted = YES;
     _curSegment->argumentSubmissionEpoch = epoch;
@@ -744,6 +789,7 @@ static RDNA4CBKillFlags rdna4_cb_kill_flags(void) {
     [self rdna4FailPendingFenceUpdates:fault];
 }
 - (void)dealloc {
+    [self rdna4CommitComplete];
     [self rdna4DisplayUncommit];
     [self rdna4ClearHostActions];
     if (!_submitAttempted) [self rdna4CancelUnsubmittedArgumentIntents];
@@ -1465,7 +1511,11 @@ RDNA4_DNR(RDNA4CommandBuffer)
 - (id)device { return _mtl4Device ?: [_nq device]; }
 - (VkFence)fence { return _fence; }
 - (void)setFence:(VkFence)f { _fence = f; }
-- (void)rdna4Retain:(id)o { if (o) [_refs addObject:o]; }
+- (void)rdna4Retain:(id)o {
+    if (!o) return;
+    [_refs addObject:o];
+    if (atomic_load_explicit(&_commitState, memory_order_acquire) == 1) [self rdna4CommitTrackLate:o];
+}
 - (void)rdna4RetainArgument:(id)object {
     if (!object) return;
     RDNA4CommandSegment *seg = _curSegment;
@@ -1477,6 +1527,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     for (uint32_t i = 0; i < 8u; i++) if (seg->recentArgRefs[i] == ptr) return;
     [seg->argumentRefs addObject:object];
     seg->recentArgRefs[seg->recentArgPos++ & 7u] = ptr;
+    if (atomic_load_explicit(&_commitState, memory_order_acquire) == 1) [self rdna4CommitTrackLate:object];
 }
 - (void)rdna4RetainEncoded:(id)object {
     if (!object) return;
@@ -1489,6 +1540,7 @@ RDNA4_DNR(RDNA4CommandBuffer)
     for (uint32_t i = 0; i < 8u; i++) if (seg->recentCmdRefs[i] == ptr) return;
     [seg->commandRefs addObject:object];
     seg->recentCmdRefs[seg->recentCmdPos++ & 7u] = ptr;
+    if (atomic_load_explicit(&_commitState, memory_order_acquire) == 1) [self rdna4CommitTrackLate:object];
 }
 - (uint64_t)rdna4SegmentSerial { return _segmentSerial; }
 - (rdna4dc_cbcache *)rdna4DrawCache { return &_dcCache; }
@@ -1987,6 +2039,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             else [self rdna4CBDropWithError:err fault:(fault == VK_SUCCESS ? VK_ERROR_UNKNOWN : fault)];
             [self rdna4DispDone:VK_ERROR_UNKNOWN];
         } else {
+            [self rdna4CommitComplete];
             [self rdna4CBFence:(int)fault];
         }
         [queue commandBufferDidComplete:self startTime:self->_startTime completionTime:rdna4_now() error:err];
@@ -2042,6 +2095,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         return;
     }
     if (delivered) {
+        [self rdna4CommitComplete];
         [self rdna4FailPendingFenceUpdates:r];
         rdna4_quarantine(self, r);
         if ([queue respondsToSelector:@selector(rdna4DidComplete:failed:)]) [queue rdna4DidComplete:self failed:YES];
@@ -2709,6 +2763,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
 }
 - (void)rdna4PoolDone {
     [self rdna4UCRelease]; [self rdna4OccResolve]; if (_pser) { rdna4_fence_close(_pser); _pser = 0; }
+    [self rdna4CommitComplete];
     for (RDNA4CommandSegment *segment in _segments) {
         if (segment->fence && segment->done && !segment->retirementUnknown) {
             VkFence f = segment->fence;

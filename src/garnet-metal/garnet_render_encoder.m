@@ -222,7 +222,14 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         _encSamples = (unsigned)tsm;
         // m11h9: a mip level of a 2D texture can be the attachment (the compositor renders into the base level of mipmapped textures and generates the rest)
         NSUInteger lvl = ca.level;
-        if (lvl >= [t mipmapLevelCount] || ca.slice >= [t rdna4Layers] || _layers > [t rdna4Layers] - ca.slice || ca.depthPlane != 0) { RDNA4LOG_WARN("render pass: attachment %lu level %lu slice %lu+%u depthPlane %lu outside the texture (%lu level(s), %u slice(s)); refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.slice, _layers, (unsigned long)ca.depthPlane, (unsigned long)[t mipmapLevelCount], [t rdna4Layers]); RFAIL(); }
+        const BOOL is3D = [t textureType] == MTLTextureType3D;
+        if (is3D) {
+            if (!([t usage] & MTLTextureUsageRenderTarget) ||
+                !rdna4td_att_bounds_ok(1, [t mipmapLevelCount], [t rdna4Layers], [t depth], lvl, ca.slice, ca.depthPlane, _layers)) {
+                RDNA4LOG_WARN("render pass: 3D attachment %lu level %lu slice %lu depthPlane %lu+%u outside the texture (%lu level(s), depth %lu) or missing RenderTarget usage; refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.slice, (unsigned long)ca.depthPlane, _layers, (unsigned long)[t mipmapLevelCount], (unsigned long)[t depth]);
+                RFAIL();
+            }
+        } else if (lvl >= [t mipmapLevelCount] || ca.slice >= [t rdna4Layers] || _layers > [t rdna4Layers] - ca.slice || ca.depthPlane != 0) { RDNA4LOG_WARN("render pass: attachment %lu level %lu slice %lu+%u depthPlane %lu outside the texture (%lu level(s), %u slice(s)); refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.slice, _layers, (unsigned long)ca.depthPlane, (unsigned long)[t mipmapLevelCount], [t rdna4Layers]); RFAIL(); }
         const NSUInteger attachmentWidth = MAX((NSUInteger)1, t.width >> lvl);
         const NSUInteger attachmentHeight = MAX((NSUInteger)1, t.height >> lvl);
         if (na == 0) { _w = (uint32_t)attachmentWidth; _h = (uint32_t)attachmentHeight; }
@@ -240,6 +247,7 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         // The layout of a texture is tracked for the WHOLE image. A render pass only transitions its attachment's level, so a multi-level texture is moved to the attachment layout
         // explicitly (outside any pass: the previous encoder has ended) and the pass then starts from that layout.
         BOOL wholeImg = [t rdna4Levels] > 1 || [t rdna4ImageLayers] > 1;   // bundle 9: a layered texture is moved as a whole too (the pass only transitions its one layer)
+        if (is3D) wholeImg = YES;
         VkImageLayout attachmentLayout = rdna4_use_layout(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (wholeImg) rdna4_tex_to([_cb vk], t, attachmentLayout);
         // storeOp is always STORE: a pass may be split (a texture bound mid-encoder needs a layout change outside the pass) and the
@@ -252,9 +260,14 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
                 (load || preserveOutsideClear ? [t layout] : VK_IMAGE_LAYOUT_UNDEFINED),
             .finalLayout = attachmentLayout };
         if (ca.loadAction == MTLLoadActionClear) _clrm |= 1u << na;
-        views[na] = _layers > 1
-            ? [t rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)ca.slice layerCount:_layers]
-            : [t rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)ca.slice];
+        if (is3D) {
+            views[na] = [t rdna4AttView3DLevel:(uint32_t)lvl depthPlane:(uint32_t)ca.depthPlane layerCount:_layers];
+            if (!views[na]) { RDNA4LOG_WARN("render pass: 3D attachment %lu level %lu depthPlane %lu+%u view unavailable; refused", (unsigned long)i, (unsigned long)lvl, (unsigned long)ca.depthPlane, _layers); RFAIL(); }
+        } else {
+            views[na] = _layers > 1
+                ? [t rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)ca.slice layerCount:_layers]
+                : [t rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)ca.slice];
+        }
         _sc->views[na] = views[na]; _tex[na] = t; rdna4_stage_set_att(&_sc->sf, na, t);
         if ([t rdna4IsDisp]) _hasDispAtt = YES;
         [self rdna4OwnResource:t kind:RDNA4_RESOURCE_ATTACHMENT
@@ -289,9 +302,10 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         if (![dt rdna4IsDS]) { RDNA4LOG_WARN("render pass: the depth/stencil attachment texture has a colour pixel format; refused"); RFAIL(); }
         if ((dtI && !(asp & RDNA4DP_ASP_DEPTH)) || (stI && !(asp & RDNA4DP_ASP_STENCIL))) { RDNA4LOG_WARN("render pass: the %s attachment texture (pixel format %lu) has no %s aspect; refused", dtI ? "depth" : "stencil", (unsigned long)dt.pixelFormat, dtI ? "depth" : "stencil"); RFAIL(); }
         if ([dt rdna4IsView] && ([dt pixelFormat] == MTLPixelFormatX32_Stencil8 || asp != rdna4dp_view_aspect(asp))) { RDNA4LOG_WARN("render pass: a view of a combined depth/stencil texture cannot be an attachment; refused"); RFAIL(); }
-        if (dtI && stI && (da.level != sa.level || da.slice != sa.slice)) { RDNA4LOG_WARN("render pass: the depth and stencil attachments name different levels / slices; refused"); RFAIL(); }
+        if (dtI && stI && (da.level != sa.level || da.slice != sa.slice || da.depthPlane != sa.depthPlane)) { RDNA4LOG_WARN("render pass: the depth and stencil attachments name different levels / slices / depthPlanes; refused"); RFAIL(); }
         NSUInteger lvl = dtI ? da.level : sa.level, slc = dtI ? da.slice : sa.slice, dpl = dtI ? da.depthPlane : sa.depthPlane;
-        if (lvl >= [dt mipmapLevelCount] || slc >= [dt rdna4Layers] || _layers > [dt rdna4Layers] - slc || dpl != 0) { RDNA4LOG_WARN("render pass: the depth/stencil attachment level %lu slice %lu+%u depthPlane %lu is outside the texture; refused", (unsigned long)lvl, (unsigned long)slc, _layers, (unsigned long)dpl); RFAIL(); }
+        const BOOL ds3D = [dt textureType] == MTLTextureType3D;
+        if (!rdna4td_att_bounds_ok(ds3D ? 1 : 0, [dt mipmapLevelCount], [dt rdna4Layers], [dt depth], lvl, slc, dpl, _layers)) { RDNA4LOG_WARN("render pass: the depth/stencil attachment level %lu slice %lu+%u depthPlane %lu is outside the texture; refused", (unsigned long)lvl, (unsigned long)slc, _layers, (unsigned long)dpl); RFAIL(); }
         NSUInteger tsm = [dt rdna4Samples];
         if (_encSamples && tsm != _encSamples) { RDNA4LOG_WARN("render pass: the depth/stencil attachment has %lu samples, the colour attachments %u; refused", (unsigned long)tsm, _encSamples); RFAIL(); }
         _encSamples = (unsigned)tsm;
@@ -299,15 +313,20 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
         if (na == 0) { _w = dw; _h = dh; }
         else if (dw < _w || dh < _h) { RDNA4LOG_WARN("render pass: the depth/stencil attachment (%ux%u) is smaller than the colour attachments (%ux%u); refused", dw, dh, _w, _h); RFAIL(); }
         rdna4rp_ds_t ops; rdna4rp_ds(asp, dtI != nil, (unsigned)da.loadAction, stI != nil, (unsigned)sa.loadAction, [dt layout] == VK_IMAGE_LAYOUT_UNDEFINED, &ops);
-        BOOL wholeImg = [dt rdna4Levels] > 1 || [dt rdna4ImageLayers] > 1;
+        BOOL wholeImg = [dt rdna4Levels] > 1 || [dt rdna4ImageLayers] > 1 || ds3D;
         if (wholeImg) rdna4_tex_to([_cb vk], dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         _sc->ads[na] = (VkAttachmentDescription){ .format = [dt vkFormat], .samples = (VkSampleCountFlagBits)tsm,
             .loadOp = (VkAttachmentLoadOp)ops.depthLoad, .storeOp = (VkAttachmentStoreOp)ops.depthStore, .stencilLoadOp = (VkAttachmentLoadOp)ops.stencilLoad, .stencilStoreOp = (VkAttachmentStoreOp)ops.stencilStore,
             .initialLayout = wholeImg ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : ops.undefinedInitial ? VK_IMAGE_LAYOUT_UNDEFINED : [dt layout], .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         _sc->cvs[na] = (VkClearValue){ .depthStencil = { (float)da.clearDepth, (uint32_t)sa.clearStencil } };
-        views[na] = _layers > 1
-            ? [dt rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)slc layerCount:_layers]
-            : [dt rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)slc];
+        if (ds3D) {
+            views[na] = [dt rdna4AttView3DLevel:(uint32_t)lvl depthPlane:(uint32_t)dpl layerCount:_layers];
+            if (!views[na]) { RDNA4LOG_WARN("render pass: 3D depth/stencil attachment level %lu depthPlane %lu+%u view unavailable; refused", (unsigned long)lvl, (unsigned long)dpl, _layers); RFAIL(); }
+        } else {
+            views[na] = _layers > 1
+                ? [dt rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)slc layerCount:_layers]
+                : [dt rdna4AttViewLevel:(uint32_t)lvl layer:(uint32_t)slc];
+        }
         _sc->views[na] = views[na]; _tex[na] = dt; _dsVkFmt = [dt vkFormat]; _nd = 1;
         _dlvl = (uint32_t)lvl; _dslice = (uint32_t)slc;
         if (dtI) {

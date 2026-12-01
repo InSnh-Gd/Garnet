@@ -116,7 +116,14 @@ GARNET_INTERNAL BOOL rdna4_is_identity_map(const VkComponentMapping *m) {
     if (!m) return YES;
     return rdna4swz_vk_is_identity((rdna4swz_vk_t){ (uint32_t)m->r, (uint32_t)m->g, (uint32_t)m->b, (uint32_t)m->a }) ? YES : NO;
 }
+#ifdef VK_FORMAT_A8_UNORM_KHR
+static const RDNA4Fmt rdna4_fmt_a8_native = { MTLPixelFormatA8Unorm, VK_FORMAT_A8_UNORM_KHR, 1, 0 };
+#endif
+
 GARNET_INTERNAL const RDNA4Fmt *rdna4_fmt(MTLPixelFormat f) {
+#ifdef VK_FORMAT_A8_UNORM_KHR
+    if (f == MTLPixelFormatA8Unorm && RDNA4R.ok && RDNA4R.a8UnormNative) return &rdna4_fmt_a8_native;
+#endif
     for (size_t i = 0; i < sizeof rdna4_fmts / sizeof *rdna4_fmts; i++) if (rdna4_fmts[i].mtl == f) return ((rdna4_fmts[i].flags & (RDNA4F_UINT | RDNA4F_SINT)) && rdna4_nouint()) ? NULL : &rdna4_fmts[i];
     return NULL;
 }

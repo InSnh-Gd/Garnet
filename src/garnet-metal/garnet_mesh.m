@@ -1596,6 +1596,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 __attribute__((unused)) GARNET_INTERNAL id rdna4_mesh_device_new_pipeline(
     id dev, id desc, NSUInteger options, MTLRenderPipelineReflection **refl, NSError **error)
 {
+    if (error) *error = nil;
     if (refl) *refl = nil;
     NSError *e = nil;
     RDNA4MeshRenderPipelineState *p = [[RDNA4MeshRenderPipelineState alloc]

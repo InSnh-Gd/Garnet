@@ -629,6 +629,85 @@ int main(int argc, char **argv) {
         (void)rmdir(d0); (void)rmdir(d88); (void)rmdir(d501); (void)rmdir(uidRoot);
     }
 
+    // 7. Single-retry grace state machine (.inflight -> .retry -> .crash)
+    {
+        int bad = 0;
+        for (int m = 0; m < 32; m++) {
+            const int crash = m & 1, fail = (m >> 1) & 1, infl = (m >> 2) & 1, alive = (m >> 3) & 1, retry = (m >> 4) & 1;
+            int want;
+            if (crash) want = RDNA4X_PL_SKIP_CRASH;
+            else if (infl && alive) want = RDNA4X_PL_SKIP_LIVE;
+            else if (infl && !alive && !retry) want = RDNA4X_PL_RETRY_ONCE;
+            else if (infl && !alive && retry) want = RDNA4X_PL_PROMOTE_THEN_SKIP;
+            else if (fail) want = RDNA4X_PL_SKIP_FAIL;
+            else want = RDNA4X_PL_TRANSLATE;
+            if (rdna4x_plan(crash, fail, infl, alive, retry) != want) bad++;
+        }
+        CHECK("R1: rdna4x_plan matches all 32 state combinations", bad == 0);
+
+        char rdir[640];
+        snprintf(rdir, sizeof rdir, "%s/retry-sm", base);
+        mkdir(rdir, 0700);
+        char sha1[65], sha2[65], sha3[65];
+        make_sha(sha1, 0x501); make_sha(sha2, 0x502); make_sha(sha3, 0x503);
+
+        // Obtain a guaranteed-dead PID by forking and reaping a child.
+        pid_t dead = fork();
+        if (dead == 0) _exit(0);
+        int stt = 0;
+        waitpid(dead, &stt, 0);
+        char pInfl[RDNA4X_PATH_MAX], pRetry[RDNA4X_PATH_MAX], pCrash[RDNA4X_PATH_MAX];
+        char pidTxt[32];
+        snprintf(pidTxt, sizeof pidTxt, "%d\n", (int)dead);
+
+        // 1st dead .inflight without .retry -> RDNA4X_PL_RETRY_ONCE (moves to .retry, no .crash).
+        rdna4x_file_path(pInfl, sizeof pInfl, rdir, sha1, RDNA4X_EXT_INFLIGHT);
+        rdna4x_file_path(pRetry, sizeof pRetry, rdir, sha1, RDNA4X_EXT_RETRY);
+        rdna4x_file_path(pCrash, sizeof pCrash, rdir, sha1, RDNA4X_EXT_CRASH);
+        FILE *mf = fopen(pInfl, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        CHECK("R2: 1st dead .inflight without .retry returns RETRY_ONCE and moves to .retry",
+              rdna4x_probe(rdir, sha1) == RDNA4X_PL_RETRY_ONCE &&
+              !rdna4x_exists(pInfl) && rdna4x_exists(pRetry) && !rdna4x_exists(pCrash));
+        // Clean retry removes .retry and returns to TRANSLATE.
+        CHECK("R3: clean retry creates/removes .inflight and clears .retry",
+              rdna4x_marker_create(rdir, sha1) == 0 &&
+              (rdna4x_marker_remove(rdir, sha1), rdna4x_retry_remove(rdir, sha1), 1) &&
+              !rdna4x_exists(pInfl) && !rdna4x_exists(pRetry) && rdna4x_probe(rdir, sha1) == RDNA4X_PL_TRANSLATE);
+
+        // 2nd dead .inflight WITH .retry -> RDNA4X_PL_PROMOTE_THEN_SKIP (.crash created, .retry + .inflight removed).
+        mf = fopen(pRetry, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        mf = fopen(pInfl, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        CHECK("R4: dead .inflight with .retry promotes to .crash and removes .retry",
+              rdna4x_probe(rdir, sha1) == RDNA4X_PL_PROMOTE_THEN_SKIP &&
+              rdna4x_exists(pCrash) && !rdna4x_exists(pInfl) && !rdna4x_exists(pRetry));
+        CHECK("R5: subsequent probe with .crash stays SKIP_CRASH",
+              rdna4x_probe(rdir, sha1) == RDNA4X_PL_SKIP_CRASH);
+
+        // Sweep: sha2 (1st death -> .retry, not counted), sha3 (live -> kept), plus sha1_b (2nd death -> .crash, counted).
+        char sha4[65]; make_sha(sha4, 0x504);
+        char p2i[RDNA4X_PATH_MAX], p2r[RDNA4X_PATH_MAX], p2c[RDNA4X_PATH_MAX];
+        char p4i[RDNA4X_PATH_MAX], p4r[RDNA4X_PATH_MAX], p4c[RDNA4X_PATH_MAX];
+        char p3i[RDNA4X_PATH_MAX];
+        rdna4x_file_path(p2i, sizeof p2i, rdir, sha2, RDNA4X_EXT_INFLIGHT);
+        rdna4x_file_path(p2r, sizeof p2r, rdir, sha2, RDNA4X_EXT_RETRY);
+        rdna4x_file_path(p2c, sizeof p2c, rdir, sha2, RDNA4X_EXT_CRASH);
+        rdna4x_file_path(p4i, sizeof p4i, rdir, sha4, RDNA4X_EXT_INFLIGHT);
+        rdna4x_file_path(p4r, sizeof p4r, rdir, sha4, RDNA4X_EXT_RETRY);
+        rdna4x_file_path(p4c, sizeof p4c, rdir, sha4, RDNA4X_EXT_CRASH);
+        rdna4x_file_path(p3i, sizeof p3i, rdir, sha3, RDNA4X_EXT_INFLIGHT);
+        mf = fopen(p2i, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        mf = fopen(p4r, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        mf = fopen(p4i, "wb"); if (mf) { fputs(pidTxt, mf); fclose(mf); }
+        CHECK("R6a: create live marker for sweep", rdna4x_marker_create(rdir, sha3) == 0);
+        CHECK("R6b: sweep moves 1st-death to .retry, promotes 2nd-death to .crash, preserves live marker",
+              rdna4x_sweep(rdir) == 1 &&
+              rdna4x_exists(p2r) && !rdna4x_exists(p2i) && !rdna4x_exists(p2c) &&
+              rdna4x_exists(p4c) && !rdna4x_exists(p4i) && !rdna4x_exists(p4r) &&
+              rdna4x_exists(p3i));
+        rdna4x_marker_remove(rdir, sha3);
+        (void)unlink(pCrash); (void)unlink(p2r); (void)unlink(p4c); (void)rmdir(rdir);
+    }
+
     // Cleanup temp fixture
     unlink(symtmp); unlink(blocker);
     printf("test-xlate-fallback: %d checks, %d failed\n", g_runs, g_fails);

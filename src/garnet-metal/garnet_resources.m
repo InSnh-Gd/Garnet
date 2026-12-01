@@ -86,6 +86,7 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_mtl4_lookup_buffer(id device, VkDeviceAddress
 // its own switch.
 GARNET_INTERNAL RDNA4HeapTimelineState RDNA4HT;
 GARNET_INTERNAL RDNA4PoolState RDNA4P = { .mu = PTHREAD_MUTEX_INITIALIZER };
+GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL void rdna4_pool_latch(void) {
     static int done; if (done) return; done = 1;
     RDNA4P.on = rdna4_sb_access_exists(RDNA4_POOL_FILE) || !rdna4_sb_access_exists(RDNA4_POOL_FILE "-off");   //: DEFAULT ON; /private/tmp/garnet-pool-off disables
@@ -208,12 +209,12 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, B
         }
         pthread_mutex_unlock(&RDNA4P.mu);
         if (k == RDNA4P_R_SUB) {
-            *m = (RDNA4Mem){ 1, (VkDeviceMemory)r.mem, r.map ? (uint8_t *)r.map + r.off : NULL, r.slab, r.off, sub, key };
+            *m = (RDNA4Mem){ 1, (VkDeviceMemory)r.mem, r.map ? (uint8_t *)r.map + r.off : NULL, r.slab, r.off, sub, key, r.fresh ? YES : NO };
             if (zero && m->map) memset(m->map, 0, mr.size);
             return VK_SUCCESS;
         }
         if (k == RDNA4P_R_REC) {
-            *m = (RDNA4Mem){ 2, (VkDeviceMemory)r.mem, (uint8_t *)r.map, 0, 0, r.size, key };
+            *m = (RDNA4Mem){ 2, (VkDeviceMemory)r.mem, (uint8_t *)r.map, 0, 0, r.size, key, NO };
             if (zero && m->map) memset(m->map, 0, mr.size);
             return VK_SUCCESS;
         }
@@ -247,14 +248,14 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, B
         if (k == RDNA4P_R_NEED_WHOLE) {
             VkDeviceMemory wm; uint8_t *wmap; VkResult vr = rdna4_pool_vkalloc(mt, sz, map, &wm, &wmap);
             if (vr != VK_SUCCESS) return vr;
-            *m = (RDNA4Mem){ 2, wm, wmap, 0, 0, sz, key };   // fresh from the kernel: already zero; size matches rdna4p_alloc's granularity-rounded sz
+            *m = (RDNA4Mem){ 2, wm, wmap, 0, 0, sz, key, YES };   // fresh from the kernel: already zero; size matches rdna4p_alloc's granularity-rounded sz
             return VK_SUCCESS;
         }
         break;   // DIRECT
     }
     VkDeviceMemory dm; uint8_t *dmap; VkResult vr = rdna4_pool_vkalloc(mt, mr.size, map, &dm, &dmap);
     if (vr != VK_SUCCESS) return vr;
-    *m = (RDNA4Mem){ 0, dm, dmap, 0, 0, mr.size, key };
+    *m = (RDNA4Mem){ 0, dm, dmap, 0, 0, mr.size, key, YES };
     return VK_SUCCESS;
 }
 GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
@@ -1593,7 +1594,10 @@ GARNET_INTERNAL void *rdna4nc_owned_allocate(uint64_t len, uint64_t hostAlign, u
         _gpuAddress = rdna4_vkGetBufferAddress(RDNA4R.dev, &address);
         if (!_gpuAddress) { if (err) *err = rdna4_err(26, @"Vulkan returned a zero GPU address for the bound buffer"); return nil; }
     }
-    if (sm == 2 && len > RDNA4_BUFFER_LEGACY_MAX && !nozero &&
+    // Zero large Private buffers (high-pool BOs) and recycled pooled Private buffers; fresh-from-kernel BOs are already zeroed.
+    const BOOL needsPrivateZero = sm == 2 && !nozero &&
+        (len > RDNA4_BUFFER_LEGACY_MAX || (_pooled && !_pm.fresh));
+    if (needsPrivateZero &&
         ![self rdna4ZeroLargePrivate:len unresolved:NULL error:err]) return nil;
     if (rdna4_buftrace_enabled()) {
         _traceGen = atomic_fetch_add_explicit(&rdna4_buftrace_gen_seq, 1u, memory_order_relaxed) + 1u;
@@ -1709,7 +1713,9 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
     uint64_t base, span, delta;
     if (rdna4nc_import_range((uint64_t)(uintptr_t)p, len, RDNA4R.hostAlign, &base, &span, &delta)) NCFAIL(113, @"client range overflows or host import alignment is invalid");
     if (!rdna4dc_buffer_ok(&caps, span)) NCFAIL(114, @"import span exceeds the Vulkan storage/allocation limit");
-    if (!ownedSpan && span > 64u << 20) NCFAIL(114, @"import span %llu > 64 MiB (the NoCopy single-import limit)", (unsigned long long)span);
+    if (!ownedSpan && span > RDNA4N_IMPORT_MAX_BO)
+        NCFAIL(114, @"import span %llu > %llu MiB (the NoCopy single-import limit)",
+               (unsigned long long)span, (unsigned long long)(RDNA4N_IMPORT_MAX_BO >> 20));
     if (ownedSpan && (base != (uint64_t)(uintptr_t)p || span > ownedSpan)) NCFAIL(113, @"owned CPU range does not cover the aligned import");
     void *hostBase = (void *)(uintptr_t)base;
     VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,

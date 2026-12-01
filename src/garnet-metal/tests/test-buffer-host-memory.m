@@ -191,7 +191,7 @@ int main(int argc, const char *argv[]) {
             require(callbacks == oldCallbacks + (failure == failNone) && !liveMemory && !mappedBytes && !unmappedBytes && RDNA4R.impTotal == 0, "NoCopy changed ownership or failure accounting");
         }
         reset(failNone);
-        require(![[RDNA4Buffer alloc] initWithDevice:nil bytesNoCopy:caller length:(64ull << 20) + 1 options:0 deallocator:nil error:NULL] && !creates,
+        require(![[RDNA4Buffer alloc] initWithDevice:nil bytesNoCopy:caller length:RDNA4N_IMPORT_MAX_BO + 1 options:0 deallocator:nil error:NULL] && !creates,
                 "NoCopy single-import limit was enlarged");
         munmap(caller, 65536);
         puts("BUFFER_HOST_MEMORY_PASS failures=create/properties/allocate/bind/address/mmap callbacks=exactly-once simulated_vulkan=1 gpu_execution=0");

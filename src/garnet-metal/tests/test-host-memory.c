@@ -464,6 +464,33 @@ static void suite_pool(void) {
       CHECK("pool 40k fence property", viol == 0 && reused > 100 && wreused > 20);
       rdna4p_destroy(&p); }
 
+    // Virgin vs recycled freshness tracking (drives Private pooled buffer zero-fill skip).
+    {
+        rdna4p_init(&p, 1);
+        uint64_t sid = rdna4p_add_slab(&p, 7, RDNA4P_SLAB_SIZE, (void *)0x9000, NULL, 10);
+        rdna4p_res r1, r2, r3, r4, r5;
+        CHECK("pool virgin slab 1st alloc is fresh",
+              rdna4p_alloc(&p, 7, 4096, 256, 10, &r1) == RDNA4P_R_SUB && r1.slab == sid && r1.off == 0 && r1.fresh == 1);
+        CHECK("pool virgin slab 2nd alloc is fresh",
+              rdna4p_alloc(&p, 7, 4096, 256, 10, &r2) == RDNA4P_R_SUB && r2.slab == sid && r2.off == 4096 && r2.fresh == 1);
+        rdna4p_free_sub(&p, r1.slab, r1.off, r1.size, 20);
+        CHECK("pool reused freed slab slot is NOT fresh",
+              rdna4p_alloc(&p, 7, 4096, 256, 20, &r3) == RDNA4P_R_SUB && r3.off == 0 && r3.fresh == 0);
+        CHECK("pool untouched tail past virginOff is still fresh",
+              rdna4p_alloc(&p, 7, 4096, 256, 20, &r4) == RDNA4P_R_SUB && r4.off == 8192 && r4.fresh == 1);
+        // Emptied slab (not yet trimmed) remains dirty for previously touched bytes.
+        rdna4p_free_sub(&p, r2.slab, r2.off, r2.size, 30);
+        rdna4p_free_sub(&p, r3.slab, r3.off, r3.size, 30);
+        rdna4p_free_sub(&p, r4.slab, r4.off, r4.size, 30);
+        CHECK("pool re-allocated range in emptied slab is NOT fresh",
+              rdna4p_alloc(&p, 7, 16384, 256, 30, &r5) == RDNA4P_R_SUB && r5.off == 0 && r5.fresh == 0);
+        // Recycled whole allocation is always NOT fresh.
+        CHECK("pool recycled whole block is NOT fresh",
+              rdna4p_free_whole(&p, 7, 1 * MIB, (void *)0xA000, NULL, 40) == 1 &&
+              rdna4p_alloc(&p, 7, 1 * MIB, 4096, 40, &r5) == RDNA4P_R_REC && r5.fresh == 0);
+        rdna4p_destroy(&p);
+    }
+
     rdna4p_init(&p, 1);
     CHECK("pool slab adaptive target",
           rdna4p_slab_target(&p, 0, 1, 16 * KIB, 1000) == RDNA4P_SLAB_SIZE &&

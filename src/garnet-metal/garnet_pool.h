@@ -31,7 +31,7 @@
 
 typedef struct { uint64_t off, size; } rdna4p_rng;
 typedef struct {
-    uint64_t id, size, nlive, emptySince; uint32_t key; int empty;
+    uint64_t id, size, nlive, emptySince, virginOff; uint32_t key; int empty;
     void *mem, *map; rdna4p_rng *fr; size_t nfr, cfr;
 } rdna4p_slab;
 typedef struct { uint32_t key; uint64_t size, lastUse; void *mem, *map; } rdna4p_rec;
@@ -111,8 +111,8 @@ static inline uint64_t rdna4p_add_slab(rdna4p_pool *p, uint32_t key, uint64_t si
     s->empty = 1; s->emptySince = now;
     RDNA4P_GROW(p->sl, p->nsl, p->csl, rdna4p_slab *); p->sl[p->nsl++] = s; p->slabNew++; return s->id;
 }
-// First fit inside one slab. Returns 1 and the offset, or 0.
-static inline int rdna4p_slab_take(rdna4p_slab *s, uint64_t size, uint64_t align, uint64_t *off) {
+// First fit inside one slab. Returns 1 and the offset, or 0. *fresh is 1 iff [c, c+size) has never been allocated before.
+static inline int rdna4p_slab_take(rdna4p_slab *s, uint64_t size, uint64_t align, uint64_t *off, int *fresh) {
     for (size_t i = 0; i < s->nfr; i++) {
         uint64_t b = s->fr[i].off, e = b + s->fr[i].size, c = rdna4p_alup(b, align);
         if (c + size > e) continue;
@@ -124,6 +124,8 @@ static inline int rdna4p_slab_take(rdna4p_slab *s, uint64_t size, uint64_t align
         } else if (front) s->fr[i].size = c - b;
         else if (back) s->fr[i] = (rdna4p_rng){ c + size, e - (c + size) };
         else { memmove(&s->fr[i], &s->fr[i + 1], (s->nfr - i - 1) * sizeof *s->fr); s->nfr--; }
+        if (fresh) *fresh = (c >= s->virginOff) ? 1 : 0;
+        if (c + size > s->virginOff) s->virginOff = c + size;
         s->nlive++; s->empty = 0; *off = c; return 1;
     }
     return 0;
@@ -180,7 +182,7 @@ static inline void rdna4p_defer(rdna4p_pool *p, rdna4p_def d) {
 
 // ---- allocation ----------------------------------------------------------------------------------------------------------------
 enum { RDNA4P_R_SUB = 1, RDNA4P_R_REC, RDNA4P_R_NEED_SLAB, RDNA4P_R_NEED_WHOLE, RDNA4P_R_DIRECT };
-typedef struct { int kind; uint64_t slab, off, size; void *mem, *map; } rdna4p_res;
+typedef struct { int kind, fresh; uint64_t slab, off, size; void *mem, *map; } rdna4p_res;
 // SUB: *off in slab r->slab (mem/map are the slab's: bind at off, contents = map + off). REC: a recycled whole allocation (r->size is its actual backing size >= size).
 // NEED_SLAB: the caller allocates a slab (RDNA4P_SLAB_SIZE, key), calls rdna4p_add_slab and asks again. NEED_WHOLE: the caller allocates `size`; give it back with rdna4p_free_whole.
 // DIRECT: too large / over-aligned: the caller allocates and frees it itself, as before.
@@ -191,8 +193,8 @@ static inline int rdna4p_alloc(rdna4p_pool *p, uint32_t key, uint64_t size, uint
     if (!size) { r->kind = RDNA4P_R_DIRECT; p->directAlloc++; return r->kind; }
     if (size <= RDNA4P_SUB_MAX && align <= RDNA4P_SLAB_SIZE) {
         for (size_t i = 0; i < p->nsl; i++) {
-            rdna4p_slab *s = p->sl[i]; uint64_t off;
-            if (s->key == key && rdna4p_slab_take(s, size, align, &off)) { r->kind = RDNA4P_R_SUB; r->slab = s->id; r->off = off; r->size = size; r->mem = s->mem; r->map = s->map; p->subAlloc++; p->subHit++; p->avoided++; return r->kind; }
+            rdna4p_slab *s = p->sl[i]; uint64_t off; int fresh = 0;
+            if (s->key == key && rdna4p_slab_take(s, size, align, &off, &fresh)) { r->kind = RDNA4P_R_SUB; r->fresh = fresh; r->slab = s->id; r->off = off; r->size = size; r->mem = s->mem; r->map = s->map; p->subAlloc++; p->subHit++; p->avoided++; return r->kind; }
         }
         r->kind = RDNA4P_R_NEED_SLAB; return r->kind;
     }

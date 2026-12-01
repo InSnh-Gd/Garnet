@@ -2096,6 +2096,11 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         VkPhysicalDevicePipelineRobustnessFeaturesEXT pipeRobustFeat = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT };
 #endif
+#ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
+        BOOL hasMaint5 = NO;
+        VkPhysicalDeviceMaintenance5FeaturesKHR maint5Feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
+#endif
         const rdna4rtr_pipeline_mode_t traceMode =
             rdna4rtr_parse_pipeline_mode(rdna4_is_ws(), getenv("GARNET_RT_PIPELINE"));
         const BOOL requestTrace = (traceMode == RDNA4RTR_PIPELINE_FORCE);
@@ -2141,6 +2146,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
                 hasMultiLevelRt |= !strcmp(ex[i].extensionName, "VK_AMDX_multi_level_acceleration_structure");
 #ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
                 hasPipeRobust |= wantV4 && !strcmp(ex[i].extensionName, VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+#endif
+#ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
+                hasMaint5 |= !strcmp(ex[i].extensionName, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 #endif
                 if (probeMatrixExtensions) {
                     hasMatrix |= !strcmp(ex[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -2189,6 +2197,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
 #ifdef VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME
             if (hasPipeRobust) { pipeRobustFeat.pNext = f2Next; f2Next = &pipeRobustFeat; }
 #endif
+#ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
+            if (hasMaint5) { maint5Feat.pNext = f2Next; f2Next = &maint5Feat; }
+#endif
             VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = f2Next };
             if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(RDNA4R.pd, &f2);
             RDNA4LOG("radv: framebuffer-fetch support: rasterization_order_attachment_access ext %d (color feature %d, depth %d, stencil %d); dynamic_rendering_local_read ext %d (feature %d); attachment_feedback_loop_layout ext %d; dynamic_rendering ext %d; classic render-pass input attachments: core 1.0",
@@ -2207,6 +2218,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             gplFeat.pNext = NULL;
             eds3Feat.pNext = NULL;
             vdivFeat.pNext = NULL;
+#ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
+            maint5Feat.pNext = NULL;
+#endif
             if (vkGetPhysicalDeviceProperties2 && pp.apiVersion >= VK_API_VERSION_1_2) {
                 VkPhysicalDeviceSampleLocationsPropertiesEXT slp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
                 VkPhysicalDeviceDepthStencilResolveProperties dsr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES };
@@ -2442,6 +2456,18 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             devExts[devExtCount++] = VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME;
         }
 #endif
+        BOOL enableMaint5 = NO;
+#ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
+        VkPhysicalDeviceMaintenance5FeaturesKHR enabledMaint5 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+            .maintenance5 = (hasMaint5 && maint5Feat.maintenance5) ? VK_TRUE : VK_FALSE };
+        if (enabledMaint5.maintenance5) {
+            enableMaint5 = YES;
+            enabledMaint5.pNext = enabled13.pNext;
+            enabled13.pNext = &enabledMaint5;
+            devExts[devExtCount++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+        }
+#endif
         BOOL enableCalibratedTimestamps = (eligible14 & RDNA4G_VK14_METAL4) && hasCalibratedTimestamps;
         if (enableCalibratedTimestamps) devExts[devExtCount++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
         struct {
@@ -2522,7 +2548,7 @@ static BOOL rdna4_radv_open_once(NSError **err) {
         r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
         if ((fsr3Compute || enabled13.subgroupSizeControl || enabled13.synchronization2 || matrixCaps.count ||
              enabledTrace.rayTracingPipeline || enabledMlas.multiLevelAccelerationStructure ||
-             enableCalibratedTimestamps || enablePipeRobust) &&
+             enableCalibratedTimestamps || enablePipeRobust || enableMaint5) &&
             (r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)) {
             RDNA4LOG_WARN("radv: device rejected opt-in Vulkan features (%d); keeping the existing Metal paths", r);
             dci.enabledExtensionCount = baseExtensionCount;
@@ -2535,11 +2561,25 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             enabledMlas.multiLevelAccelerationStructure = VK_FALSE;
             enableCalibratedTimestamps = NO;
             enablePipeRobust = NO;
+            enableMaint5 = NO;
             fsr3Compute = NO;
             matrixCaps = (rdna4dc_matrix_caps){0};
             r = vkCreateDevice(RDNA4R.pd, &dci, NULL, &RDNA4R.dev);
         }
         if (r != VK_SUCCESS) { RDNA4R.err = rdna4_err(7, [NSString stringWithFormat:@"vkCreateDevice = %d", r]); goto fail; }
+#ifdef VK_FORMAT_A8_UNORM_KHR
+        if (vkGetPhysicalDeviceFormatProperties &&
+            (enableMaint5 || (ai.apiVersion >= VK_API_VERSION_1_4 && pp.apiVersion >= VK_API_VERSION_1_4))) {
+            VkFormatProperties a8fp = {0};
+            vkGetPhysicalDeviceFormatProperties(RDNA4R.pd, VK_FORMAT_A8_UNORM_KHR, &a8fp);
+            const VkFormatFeatureFlags a8Need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+            RDNA4R.a8UnormNative = (a8fp.optimalTilingFeatures & a8Need) == a8Need;
+            RDNA4LOG("radv: VK_FORMAT_A8_UNORM_KHR optimal features 0x%x -> native A8Unorm RT %s",
+                     a8fp.optimalTilingFeatures, RDNA4R.a8UnormNative ? "enabled" : "unavailable (R8 swizzle fallback)");
+        }
+#endif
         if (enableCalibratedTimestamps && vkGetDeviceProcAddr)
             RDNA4R.calibratedTimestamps = (PFN_vkGetCalibratedTimestampsKHR)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetCalibratedTimestampsKHR");
         if (enabled13.synchronization2 && vkGetDeviceProcAddr)

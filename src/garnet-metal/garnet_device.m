@@ -565,6 +565,7 @@ static void rdna4_census_log(void) {
 // Compute misses use bounded waits then temporary placeholders for WS/admitted
 // apps. The existing hot-swap registration replaces them when translation arrives.
 - (id)rdna4NewComputePipeline:(id)fn descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)opts error:(NSError **)error {
+    if (error) *error = nil;
     NSError *e = nil;
     NSError *inprocFailure = nil;
     RDNA4_LK_SCOPE;   // build 18 (P3): the descriptor variants install the kernel's link context inside this scope; a plain function-based call must never see an old one
@@ -648,6 +649,7 @@ static void rdna4_census_log(void) {
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)error { RDNA4LOG("newComputePipelineStateWithFunction:error:"); return [self rdna4NewComputePipeline:fn error:error]; }
 - (id)rdna4NewComputePipeline:(id)fn descriptor:(MTLComputePipelineDescriptor *)desc stageInputDescriptor:(MTLStageInputOutputDescriptor *)descriptor options:(NSUInteger)o reflection:(MTLComputePipelineReflection **)r error:(NSError **)error {
+    if (error) *error = nil;
     if (r) *r = nil;
     RDNA4ComputePipelineState *pipeline = [self rdna4NewComputePipeline:fn descriptor:desc options:o error:error];
     if (!pipeline || !(o & 3u)) return pipeline;   // BindingInfo | BufferTypeInfo
@@ -1082,6 +1084,7 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
 // ---- 10d: pipeline creation from the SPIR-V cache; a miss dumps the AIR and returns an NSError (all four forms;
 // MTLCompiler is nil on _MTLDevice, F1) ----
 - (id)rdna4NewPipeline:(MTLRenderPipelineDescriptor *)d options:(NSUInteger)opts error:(NSError **)error {
+    if (error) *error = nil;
     NSError *e = nil;
     RDNA4_LK_SCOPE;   // build 18 (P3): the link contexts live for this creation only
     rdna4x_linkage_render(d);   // bundle 14 (section 3): one LINKAGE IGNORED line per pipeline whose descriptor links functions
@@ -1100,6 +1103,7 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
     return [self rdna4NewPipeline:d error:error];
 }
 - (id)rdna4NewPipeline:(MTLRenderPipelineDescriptor *)d options:(NSUInteger)opts reflection:(MTLRenderPipelineReflection **)refl error:(NSError **)error {
+    if (error) *error = nil;
     if (refl) *refl = nil;
     RDNA4RenderPipelineState *pipeline = [self rdna4NewPipeline:d options:opts error:error];
     if (!pipeline || !(opts & 3u)) return pipeline;   // BindingInfo | BufferTypeInfo
@@ -1278,6 +1282,10 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError **error);
     return (NSUInteger)RDNA4G_ARGBUF_TIER2; }
 - (NSUInteger)maxBufferLength                { return (NSUInteger)[self rdna4MemoryCaps].buffer_length; }
 - (uint64_t)recommendedMaxWorkingSetSize     { return [self rdna4MemoryCaps].working_set; }
+- (uint64_t)dedicatedMemorySize {
+    rdna4dc_caps caps = [self rdna4MemoryCaps];
+    return rdna4dc_dedicated_memory_size(&_rdna4NativeMemory, &caps);
+}
 - (BOOL)hasUnifiedMemory { return NO; }
 - (BOOL)isHeadless       { return rdna4_headless(_rdna4AcceleratorPort); }
 - (BOOL)isLowPower       { return NO; }

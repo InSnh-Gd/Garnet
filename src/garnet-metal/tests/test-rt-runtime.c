@@ -1223,8 +1223,8 @@ static void test_source_pins(void) {
     if (xl) {
         CHECK(strstr(xl, "#define RDNA4X_MAX_SPV       (64u * 1024u * 1024u)") != NULL,
               "R3: RDNA4X_MAX_SPV bumped to 64 MiB for Cycles uber-shaders");
-        CHECK(strstr(xl, "#define RDNA4X_CACHE_CAP     (512ull * 1024ull * 1024ull)") != NULL,
-              "R4: RDNA4X_CACHE_CAP bumped to 512 MiB for 66 Cycles shaders + lowered copies");
+        CHECK(strstr(xl, "#define RDNA4X_CACHE_CAP     (2048ull * 1024ull * 1024ull)") != NULL,
+              "R4: RDNA4X_CACHE_CAP bumped to 2 GiB for large app shader caches");
         CHECK(strstr(xl, "if (waitMs < 0) {\n        while (!j->done) pthread_cond_wait(&e->cvDone, &e->mu);") != NULL,
               "R4: rdna4x_engine_submit waits synchronously on pthread_cond_wait when waitMs < 0");
         free(xl);

@@ -685,9 +685,29 @@ tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
     return previous;
 }
 - (BOOL)isPurgeable { return _purge != MTLPurgeableStateNonVolatile && _purge != MTLPurgeableStateKeepCurrent; }
+#ifdef GARNET_METAL_INTERNAL_H
+- (void)rdna4CommitBegin { garnet_res_begin(&_inFlight); }
+- (void)rdna4CommitEnd { garnet_res_end(&RDNA4ResWait, &_inFlight); }
+- (BOOL)isComplete {
+    if (!garnet_res_is_complete(&_inFlight)) return NO;
+    pthread_mutex_lock(&_mu);
+    RDNA4Buffer *backing = _gpuBacking;
+    pthread_mutex_unlock(&_mu);
+    return !backing || [backing isComplete];
+}
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (void)waitUntilComplete {
+    garnet_res_wait(&RDNA4ResWait, &_inFlight);
+    pthread_mutex_lock(&_mu);
+    RDNA4Buffer *backing = _gpuBacking;
+    pthread_mutex_unlock(&_mu);
+    if (backing) [backing waitUntilComplete];
+}
+#else
 - (BOOL)isComplete { return YES; }
 - (BOOL)isWriteComplete { return YES; }
 - (void)waitUntilComplete {}
+#endif
 - (NSUInteger)protectionOptions { return 0; }
 - (uint64_t)uniqueIdentifier { return rdna4_resource_uid(&_uid); }
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000

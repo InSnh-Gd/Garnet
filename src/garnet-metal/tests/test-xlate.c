@@ -233,23 +233,24 @@ int main(int argc, char **argv) {
     CHECK("caps: bitcode 4 bytes .. 4 MiB", !rdna4x_air_size_ok(0) && !rdna4x_air_size_ok(3) && rdna4x_air_size_ok(4) && rdna4x_air_size_ok(4u << 20) && !rdna4x_air_size_ok((4u << 20) + 1));
     CHECK("caps: LLVM text 1 .. 64 MiB", !rdna4x_ll_size_ok(0) && rdna4x_ll_size_ok(1) && rdna4x_ll_size_ok(64u << 20) && !rdna4x_ll_size_ok((64u << 20) + 1));
     CHECK("caps: SPIR-V >= 20 bytes, word aligned, <= 64 MiB (Cycles uber-shaders 17.4-26.7 MB)", !rdna4x_spv_size_ok(16) && !rdna4x_spv_size_ok(22) && rdna4x_spv_size_ok(20) && rdna4x_spv_size_ok(18u << 20) && rdna4x_spv_size_ok(28u << 20) && rdna4x_spv_size_ok(64u << 20) && !rdna4x_spv_size_ok((64u << 20) + 4));
-    CHECK("caps: the documented sizes", RDNA4X_MAX_AIR == 4u << 20 && RDNA4X_MAX_LL == 64u << 20 && RDNA4X_MAX_SPV == 64u << 20 && RDNA4X_CACHE_CAP == 512ull << 20 && RDNA4X_WORKER_STACK == (size_t)64u << 20);
+    CHECK("caps: the documented sizes", RDNA4X_MAX_AIR == 4u << 20 && RDNA4X_MAX_LL == 64u << 20 && RDNA4X_MAX_SPV == 64u << 20 && RDNA4X_CACHE_CAP == 2048ull << 20 && RDNA4X_WORKER_STACK == (size_t)64u << 20);
 
     // ===== T1.5 the plan table =====
     {
         int bad = 0;
-        for (int m = 0; m < 16; m++) {
-            const int crash = m & 1, fail = (m >> 1) & 1, infl = (m >> 2) & 1, alive = (m >> 3) & 1;
+        for (int m = 0; m < 32; m++) {
+            const int crash = m & 1, fail = (m >> 1) & 1, infl = (m >> 2) & 1, alive = (m >> 3) & 1, retry = (m >> 4) & 1;
             int want;   // the order of precedence, written out
             if (crash) want = RDNA4X_PL_SKIP_CRASH;
             else if (infl && alive) want = RDNA4X_PL_SKIP_LIVE;
-            else if (infl && !alive) want = RDNA4X_PL_PROMOTE_THEN_SKIP;
+            else if (infl && !alive && !retry) want = RDNA4X_PL_RETRY_ONCE;
+            else if (infl && !alive && retry) want = RDNA4X_PL_PROMOTE_THEN_SKIP;
             else if (fail) want = RDNA4X_PL_SKIP_FAIL;
             else want = RDNA4X_PL_TRANSLATE;
-            if (rdna4x_plan(crash, fail, infl, alive) != want) bad++;
+            if (rdna4x_plan(crash, fail, infl, alive, retry) != want) bad++;
         }
-        CHECK("plan: all 16 combinations match the table (crash beats everything; a dead marker is promoted; a live one is skipped)", bad == 0);
-        CHECK("plan: a .crash is never translated again", rdna4x_plan(1, 0, 0, 0) == RDNA4X_PL_SKIP_CRASH && rdna4x_plan(1, 1, 1, 1) == RDNA4X_PL_SKIP_CRASH);
+        CHECK("plan: all 32 combinations match the table (crash beats everything; dead marker gets one .retry grace then promotes to .crash)", bad == 0);
+        CHECK("plan: a .crash is never translated again", rdna4x_plan(1, 0, 0, 0, 0) == RDNA4X_PL_SKIP_CRASH && rdna4x_plan(1, 1, 1, 1, 1) == RDNA4X_PL_SKIP_CRASH);
     }
 
     // ===== T1.6 real marker files =====
@@ -263,16 +264,21 @@ int main(int argc, char **argv) {
         CHECK("probe: a marker of a live process (this one) -> skip, left in place", rdna4x_probe(D, SHA_A) == RDNA4X_PL_SKIP_LIVE && rdna4x_exists(p));
         rdna4x_marker_remove(D, SHA_A);
         CHECK("marker: remove", !rdna4x_exists(p) && rdna4x_probe(D, SHA_A) == RDNA4X_PL_TRANSLATE);
-        // a dead process's marker
+        // a dead process's marker: first death gets .retry grace, second death promotes to .crash
         pid_t c = fork(); if (c == 0) _exit(0);
         int stt = 0; waitpid(c, &stt, 0);
         char pid[32]; snprintf(pid, sizeof pid, "%d\n", (int)c); touch_file(p, pid);
         CHECK("pid_alive: a reaped child is dead, this process is alive, junk is dead", !rdna4x_pid_alive((long)c) && rdna4x_pid_alive((long)getpid()) && !rdna4x_pid_alive(-1) && !rdna4x_pid_alive(0));
-        CHECK("probe: a marker of a DEAD process is promoted to .crash and the sha is skipped", rdna4x_probe(D, SHA_A) == RDNA4X_PL_PROMOTE_THEN_SKIP && file_exists(D, SHA_A, RDNA4X_EXT_CRASH) && !file_exists(D, SHA_A, RDNA4X_EXT_INFLIGHT));
+        CHECK("probe: first dead marker moves to .retry and permits one retry", rdna4x_probe(D, SHA_A) == RDNA4X_PL_RETRY_ONCE && file_exists(D, SHA_A, RDNA4X_EXT_RETRY) && !file_exists(D, SHA_A, RDNA4X_EXT_INFLIGHT) && !file_exists(D, SHA_A, RDNA4X_EXT_CRASH));
+        touch_file(p, pid);
+        CHECK("probe: second dead marker with .retry promotes to .crash and skips", rdna4x_probe(D, SHA_A) == RDNA4X_PL_PROMOTE_THEN_SKIP && file_exists(D, SHA_A, RDNA4X_EXT_CRASH) && !file_exists(D, SHA_A, RDNA4X_EXT_INFLIGHT) && !file_exists(D, SHA_A, RDNA4X_EXT_RETRY));
         CHECK("probe: afterwards the sha stays skipped (the .crash)", rdna4x_probe(D, SHA_A) == RDNA4X_PL_SKIP_CRASH);
-        touch_file(p, "not a number");   // reuse: an unreadable marker counts as dead
         rdna4x_file_path(p, sizeof p, D, SHA_B, RDNA4X_EXT_INFLIGHT); touch_file(p, "junk\n");
-        CHECK("probe: a marker with no pid counts as dead -> promoted", rdna4x_probe(D, SHA_B) == RDNA4X_PL_PROMOTE_THEN_SKIP && file_exists(D, SHA_B, RDNA4X_EXT_CRASH));
+        CHECK("probe: unreadable marker counts as dead -> .retry first, then .crash on repeat",
+              rdna4x_probe(D, SHA_B) == RDNA4X_PL_RETRY_ONCE && file_exists(D, SHA_B, RDNA4X_EXT_RETRY));
+        touch_file(p, "junk\n");
+        CHECK("probe: second unreadable marker promotes to .crash",
+              rdna4x_probe(D, SHA_B) == RDNA4X_PL_PROMOTE_THEN_SKIP && file_exists(D, SHA_B, RDNA4X_EXT_CRASH));
         rdna4x_file_path(p, sizeof p, D, SHA_C, RDNA4X_EXT_FAIL); touch_file(p, "refused");
         CHECK("probe: a .fail is skipped", rdna4x_probe(D, SHA_C) == RDNA4X_PL_SKIP_FAIL);
         CHECK("probe: an unusable sha is never translated", rdna4x_probe(D, "zz") == RDNA4X_PL_SKIP_CRASH);
@@ -282,9 +288,15 @@ int main(int argc, char **argv) {
         pid_t c = fork(); if (c == 0) _exit(0);
         int stt = 0; waitpid(c, &stt, 0);
         char p[1100], pid[32]; snprintf(pid, sizeof pid, "%d\n", (int)c);
-        rdna4x_file_path(p, sizeof p, sd, SHA_A, RDNA4X_EXT_INFLIGHT); touch_file(p, pid);          // dead
+        rdna4x_file_path(p, sizeof p, sd, SHA_A, RDNA4X_EXT_INFLIGHT); touch_file(p, pid);          // dead (1st)
+        rdna4x_file_path(p, sizeof p, sd, SHA_C, RDNA4X_EXT_RETRY);    touch_file(p, pid);
+        rdna4x_file_path(p, sizeof p, sd, SHA_C, RDNA4X_EXT_INFLIGHT); touch_file(p, pid);          // dead (2nd, with .retry)
         rdna4x_marker_create(sd, SHA_B);                                                          // live (this process)
-        CHECK("sweep: dead markers become .crash, live ones stay, the count is right", rdna4x_sweep(sd) == 1 && file_exists(sd, SHA_A, RDNA4X_EXT_CRASH) && !file_exists(sd, SHA_A, RDNA4X_EXT_INFLIGHT) && file_exists(sd, SHA_B, RDNA4X_EXT_INFLIGHT));
+        CHECK("sweep: 1st dead becomes .retry, 2nd dead becomes .crash, live stays",
+              rdna4x_sweep(sd) == 1 &&
+              file_exists(sd, SHA_A, RDNA4X_EXT_RETRY) && !file_exists(sd, SHA_A, RDNA4X_EXT_INFLIGHT) && !file_exists(sd, SHA_A, RDNA4X_EXT_CRASH) &&
+              file_exists(sd, SHA_C, RDNA4X_EXT_CRASH) && !file_exists(sd, SHA_C, RDNA4X_EXT_INFLIGHT) && !file_exists(sd, SHA_C, RDNA4X_EXT_RETRY) &&
+              file_exists(sd, SHA_B, RDNA4X_EXT_INFLIGHT));
         rdna4x_marker_remove(sd, SHA_B);
     }
 
@@ -413,10 +425,19 @@ int main(int argc, char **argv) {
         int stt = 0; waitpid(c, &stt, 0);
         CHECK("T4: the child died mid-translation (the test hook's exit code)", WIFEXITED(stt) && WEXITSTATUS(stt) == 77);
         CHECK("T4: it left its marker behind", file_exists(cd, SHA_A, RDNA4X_EXT_INFLIGHT) && !file_exists(cd, SHA_A, RDNA4X_EXT_SPV) && !file_exists(cd, SHA_A, RDNA4X_EXT_META));
+        // Second crash on the grace retry promotes to permanent .crash
+        c = fork();
+        if (c == 0) {
+            setenv("RDNA4X_TEST_EXIT_AFTER_MARKER", "1", 1);
+            char err[100]; (void)fk_job(cd, SHA_A, "k", err, sizeof err);
+            _exit(0);
+        }
+        waitpid(c, &stt, 0);
+        CHECK("T4: grace retry ran (left .retry + second dead .inflight)", WIFEXITED(stt) && WEXITSTATUS(stt) == 77 && file_exists(cd, SHA_A, RDNA4X_EXT_RETRY) && file_exists(cd, SHA_A, RDNA4X_EXT_INFLIGHT));
         char err[256]; fk_reset();
         int rc = fk_job(cd, SHA_A, "k", err, sizeof err);
-        CHECK("T4: the next run skips that sha (E_SKIP_CRASH) and never calls the reader or the translator", rc == RDNA4X_E_SKIP_CRASH && FK.airCalls == 0 && FK.xlCalls == 0);
-        CHECK("T4: the dead marker became .crash", file_exists(cd, SHA_A, RDNA4X_EXT_CRASH) && !file_exists(cd, SHA_A, RDNA4X_EXT_INFLIGHT));
+        CHECK("T4: after second crash the next run skips that sha (E_SKIP_CRASH) without calling reader/translator", rc == RDNA4X_E_SKIP_CRASH && FK.airCalls == 0 && FK.xlCalls == 0);
+        CHECK("T4: the second dead marker became .crash and removed .retry", file_exists(cd, SHA_A, RDNA4X_EXT_CRASH) && !file_exists(cd, SHA_A, RDNA4X_EXT_INFLIGHT) && !file_exists(cd, SHA_A, RDNA4X_EXT_RETRY));
         fk_reset(); rc = fk_job(cd, SHA_A, "k", err, sizeof err);
         CHECK("T4: and again on the run after that", rc == RDNA4X_E_SKIP_CRASH && FK.xlCalls == 0);
         fk_reset(); rc = fk_job(cd, SHA_B, "k", err, sizeof err);
@@ -424,13 +445,14 @@ int main(int argc, char **argv) {
         char cd2[1024]; snprintf(cd2, sizeof cd2, "%s/k5", TMP); mkd(cd2);   // a new key is a new directory: the sha is tried again
         fk_reset(); rc = fk_job(cd2, SHA_A, "k", err, sizeof err);
         CHECK("T4: under a new key the sha is retried", rc == RDNA4X_OK && FK.xlCalls == 1);
-        // a crash in a child that was killed by a signal rather than a clean exit is the same thing
+        // A single transient SIGKILL mid-translation gets one grace retry and succeeds cleanly (clearing .retry).
         char cd3[1024]; snprintf(cd3, sizeof cd3, "%s/k6", TMP); mkd(cd3);
         c = fork();
         if (c == 0) { rdna4x_marker_create(cd3, SHA_C); raise(SIGKILL); _exit(0); }
         waitpid(c, &stt, 0);
         fk_reset(); rc = fk_job(cd3, SHA_C, "k", err, sizeof err);
-        CHECK("T4: a process killed by a signal mid-translation is handled the same way", WIFSIGNALED(stt) && rc == RDNA4X_E_SKIP_CRASH && FK.xlCalls == 0);
+        CHECK("T4: single SIGKILL mid-translation retries once, succeeds, and clears .retry",
+              WIFSIGNALED(stt) && rc == RDNA4X_OK && FK.xlCalls == 1 && !file_exists(cd3, SHA_C, RDNA4X_EXT_RETRY) && !file_exists(cd3, SHA_C, RDNA4X_EXT_CRASH));
     }
 
     // ===== T1.12 one job's order of operations =====

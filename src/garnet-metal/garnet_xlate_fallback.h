@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "garnet_gate.h"
@@ -406,6 +407,123 @@ static inline int rdna4x_memcache_put_refusal(rdna4x_memcache_t *mc, const char 
     mc->count++;
     pthread_mutex_unlock(&mc->mu);
     return 0;
+}
+
+// ---- cache file extensions & crash-marker state machine (pure POSIX, shared with garnet_xlate.h) ----
+// <dir>/<sha><ext>  with ext one of .spv .meta.json .fail .inflight .retry .crash
+#define RDNA4X_EXT_SPV      ".spv"
+#define RDNA4X_EXT_META     ".meta.json"
+#define RDNA4X_EXT_FAIL     ".fail"
+#define RDNA4X_EXT_INFLIGHT ".inflight"
+#define RDNA4X_EXT_RETRY    ".retry"
+#define RDNA4X_EXT_CRASH    ".crash"
+
+static inline size_t rdna4x_file_path(char *out, size_t n, const char *dir, const char *sha, const char *ext) {
+    if (!out || n == 0) return 0;
+    out[0] = 0;
+    if (!dir || !rdna4x_sha_ok(sha) || !ext) return 0;
+    const int w = snprintf(out, n, "%s/%s%s", dir, sha, ext);
+    if (w <= 0 || (size_t)w >= n) { out[0] = 0; return 0; }
+    return (size_t)w;
+}
+
+#define RDNA4X_PL_TRANSLATE          0   // nothing blocks this sha: write .inflight and translate
+#define RDNA4X_PL_SKIP_CRASH         1   // <sha>.crash: repeated crash under this key; never retry
+#define RDNA4X_PL_SKIP_FAIL          2   // <sha>.fail: the translator refused it before
+#define RDNA4X_PL_SKIP_LIVE          3   // <sha>.inflight belongs to a live process
+#define RDNA4X_PL_PROMOTE_THEN_SKIP  4   // dead <sha>.inflight WITH <sha>.retry: promote to <sha>.crash and skip
+#define RDNA4X_PL_RETRY_ONCE         5   // dead <sha>.inflight WITHOUT <sha>.retry: move to <sha>.retry and allow one retry
+
+// Dead .inflight without .retry gets one grace retry (guards against SIGKILL/force-quit mid-compile);
+// a second dead .inflight while .retry exists promotes permanently to .crash under this cache key.
+static inline int rdna4x_plan(int hasCrash, int hasFail, int hasInflight, int inflightAlive, int hasRetry) {
+    if (hasCrash) return RDNA4X_PL_SKIP_CRASH;
+    if (hasInflight) {
+        if (inflightAlive) return RDNA4X_PL_SKIP_LIVE;
+        return hasRetry ? RDNA4X_PL_PROMOTE_THEN_SKIP : RDNA4X_PL_RETRY_ONCE;
+    }
+    if (hasFail) return RDNA4X_PL_SKIP_FAIL;
+    return RDNA4X_PL_TRANSLATE;
+}
+static inline int rdna4x_pid_alive(long pid) {
+    if (pid <= 0) return 0;
+    if (kill((pid_t)pid, 0) == 0) return 1;
+    return errno == EPERM;   // exists, not ours
+}
+static inline int rdna4x_exists(const char *path) { struct stat st; return lstat(path, &st) == 0; }
+// Reads the pid out of a marker; -1 when unreadable or non-numeric (unvouched marker counts as dead).
+static inline long rdna4x_marker_pid(const char *path) {
+    char b[32]; const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    const ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    char *e = NULL; const long v = strtol(b, &e, 10);
+    return (e && e != b) ? v : -1;
+}
+// One sha's state in dir -> plan. First dead .inflight becomes .retry; second promotes to .crash.
+static inline int rdna4x_probe(const char *dir, const char *sha) {
+    char crash[RDNA4X_PATH_MAX], fail[RDNA4X_PATH_MAX], infl[RDNA4X_PATH_MAX], retry[RDNA4X_PATH_MAX];
+    if (!rdna4x_file_path(crash, sizeof crash, dir, sha, RDNA4X_EXT_CRASH) ||
+        !rdna4x_file_path(fail, sizeof fail, dir, sha, RDNA4X_EXT_FAIL) ||
+        !rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT) ||
+        !rdna4x_file_path(retry, sizeof retry, dir, sha, RDNA4X_EXT_RETRY))
+        return RDNA4X_PL_SKIP_CRASH;   // unusable names: never translate
+    const int hasInfl = rdna4x_exists(infl);
+    const int alive = hasInfl ? rdna4x_pid_alive(rdna4x_marker_pid(infl)) : 0;
+    const int hasRetry = rdna4x_exists(retry);
+    const int plan = rdna4x_plan(rdna4x_exists(crash), rdna4x_exists(fail), hasInfl, alive, hasRetry);
+    if (plan == RDNA4X_PL_RETRY_ONCE) {
+        if (rename(infl, retry) != 0) {
+            if (errno == ENOENT && rdna4x_exists(retry)) return RDNA4X_PL_RETRY_ONCE;
+            // Fail closed if we cannot record the grace marker.
+            if (rename(infl, crash) != 0) (void)unlink(infl);
+            return RDNA4X_PL_PROMOTE_THEN_SKIP;
+        }
+    } else if (plan == RDNA4X_PL_PROMOTE_THEN_SKIP) {
+        if (rename(infl, crash) != 0) (void)unlink(infl);
+        (void)unlink(retry);
+    }
+    return plan;
+}
+// Creates <sha>.inflight with O_EXCL (mode 0600) holding the pid.
+// 0 = marker written, 1 = another live process holds it, negative = -errno.
+static inline int rdna4x_marker_create(const char *dir, const char *sha) {
+    char infl[RDNA4X_PATH_MAX];
+    if (!rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) return -EINVAL;
+    const int fd = open(infl, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return errno == EEXIST ? 1 : -errno;
+    char b[32]; const int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
+    const ssize_t w = write(fd, b, (size_t)n);
+    const int c = close(fd);
+    if (w != n || c != 0) { const int er = errno ? errno : EIO; (void)unlink(infl); return -er; }
+    return 0;
+}
+static inline void rdna4x_marker_remove(const char *dir, const char *sha) {
+    char infl[RDNA4X_PATH_MAX];
+    if (rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) (void)unlink(infl);
+}
+static inline void rdna4x_retry_remove(const char *dir, const char *sha) {
+    char retry[RDNA4X_PATH_MAX];
+    if (rdna4x_file_path(retry, sizeof retry, dir, sha, RDNA4X_EXT_RETRY)) (void)unlink(retry);
+}
+// First miss in a process: dead .inflight without .retry moves to .retry; dead .inflight with .retry promotes to .crash.
+// Returns how many were promoted to .crash.
+static inline int rdna4x_sweep(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0; struct dirent *e;
+    const size_t el = sizeof RDNA4X_EXT_INFLIGHT - 1;
+    while ((e = readdir(d)) != NULL) {
+        const size_t l = strlen(e->d_name);
+        if (l != 64 + el || strcmp(e->d_name + 64, RDNA4X_EXT_INFLIGHT) != 0) continue;
+        char sha[65]; memcpy(sha, e->d_name, 64); sha[64] = 0;
+        if (!rdna4x_sha_ok(sha)) continue;
+        if (rdna4x_probe(dir, sha) == RDNA4X_PL_PROMOTE_THEN_SKIP) n++;
+    }
+    closedir(d);
+    return n;
 }
 
 #endif /* RDNA4_XLATE_FALLBACK_H */

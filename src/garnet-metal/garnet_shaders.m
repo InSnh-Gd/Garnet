@@ -1413,7 +1413,10 @@ done:
     if (meta) w->xlib->freep(meta, metaLen);
     if (!memOnly) {
         rdna4x_marker_remove(w->dir, w->sha);
-        if (rc == RDNA4X_OK) (void)rdna4x_trim_dir(w->dir, RDNA4X_CACHE_CAP);
+        if (rc == RDNA4X_OK) {
+            rdna4x_retry_remove(w->dir, w->sha);
+            (void)rdna4x_trim_dir(w->dir, RDNA4X_CACHE_CAP);
+        }
     }
     w->rc = rc;
     return NULL;

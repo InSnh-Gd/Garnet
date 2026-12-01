@@ -150,7 +150,8 @@ int main(int argc, char **argv) {
             if (acc) newAcc++;
             if (o.accepted) {
                 oldAcc++;
-                int ok = acc && n.samples == 1 && (int)n.imageType == o.imageType && (int)n.layers == o.arrayLayers && (int)n.viewType == o.viewType && (int)n.layersIvar == o.layersIvar && (int)n.flags == 0 &&
+                unsigned wantFlags = (tt == 7 && (us & RDNA4TD_USE_RENDERTARGET)) ? RDNA4TD_VK_CREATE_2D_ARRAY_COMPATIBLE : 0u;
+                int ok = acc && n.samples == 1 && (int)n.imageType == o.imageType && (int)n.layers == o.arrayLayers && (int)n.viewType == o.viewType && (int)n.layersIvar == o.layersIvar && n.flags == wantFlags &&
                          (int)rdna4td_mtl_type(n.kind) == o.mtlType && rdna4td_array_length(n.kind, n.layersIvar) == o.arrayLengthReported && rdna4td_heap_layers(tt, al) == o.heapLayers &&
                          rdna4td_nlayers(n.layersIvar) == (o.layersIvar ? (unsigned)o.layersIvar : 1u) && n.levels == (mp ? mp : 1) && n.depth == (dd ? dd : 1) && n.is1D == (tt == 0 || tt == 1) && n.is3D == (tt == 7);
                 { rdna4td_att_t av; ok = ok && rdna4td_att_view(n.kind, n.layersIvar, 0, &av) && (int)av.viewType == o.viewType && av.baseLayer == 0 && (int)av.layerCount == (o.imageType == 0 ? o.arrayLayers : 1); }
@@ -165,8 +166,74 @@ int main(int argc, char **argv) {
     CHECK(rdna4td_map(2, 100, 50, 1, 1, 1, 3, 7, &t) && t.viewType == 1 && t.imageType == 1 && t.layers == 1 && t.layersIvar == 0 && t.flags == 0, "2D 100x50 mips 3: VkImageType 2D, view 2D, 1 layer, _layers 0, no flags");
     CHECK(rdna4td_map(1, 16384, 1, 1, 3, 1, 1, 1, &t) && t.viewType == 4 && t.imageType == 0 && t.layers == 3 && t.layersIvar == 3, "1DArray 16384 x3 (the WindowServer LUT): VkImageType 1D, view 1D_ARRAY, 3 layers");
     CHECK(rdna4td_map(0, 100, 1, 1, 1, 1, 1, 1, &t) && t.viewType == 0 && t.imageType == 0 && t.layers == 1 && t.layersIvar == 1, "1D 100: VkImageType 1D, view 1D, 1 layer, _layers 1");
-    CHECK(rdna4td_map(7, 8, 8, 4, 1, 1, 2, 1, &t) && t.viewType == 2 && t.imageType == 2 && t.layers == 1 && t.layersIvar == 0 && t.depth == 4, "3D 8x8x4 mips 2: VkImageType 3D, view 3D, 1 layer");
+    CHECK(rdna4td_map(7, 8, 8, 4, 1, 1, 2, 1, &t) && t.viewType == 2 && t.imageType == 2 && t.layers == 1 && t.layersIvar == 0 && t.depth == 4 && t.flags == 0, "3D 8x8x4 mips 2 sampled: VkImageType 3D, view 3D, 1 layer, no flags");
+    CHECK(rdna4td_map(7, 8, 8, 4, 1, 1, 2, RDNA4TD_USE_RENDERTARGET, &t) && t.flags == RDNA4TD_VK_CREATE_2D_ARRAY_COMPATIBLE, "3D render target sets VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT");
     CHECK(!rdna4td_map(0, 100, 1, 1, 1, 1, 2, 1, &t) && !rdna4td_map(2, 8, 8, 1, 2, 1, 1, 1, &t) && !rdna4td_map(2, 8, 8, 2, 1, 1, 1, 1, &t) && !rdna4td_map(2, 8, 8, 1, 1, 4, 1, 1, &t), "still refused: 1D with mips, 2D with arrayLength 2, 2D with depth 2, 2D with MSAA");
+
+    // ---- sRGB<->UNORM view policy, MSAA view map, and 3D depthPlane bounds/views ----
+    {
+        static const unsigned long twins[6][2] = {
+            { RDNA4TD_PF_RGBA8_UNORM, RDNA4TD_PF_RGBA8_SRGB },
+            { RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_BGRA8_SRGB },
+            { RDNA4TD_PF_BC1_RGBA, RDNA4TD_PF_BC1_RGBA_SRGB },
+            { RDNA4TD_PF_BC2_RGBA, RDNA4TD_PF_BC2_RGBA_SRGB },
+            { RDNA4TD_PF_BC3_RGBA, RDNA4TD_PF_BC3_RGBA_SRGB },
+            { RDNA4TD_PF_BC7_UNORM, RDNA4TD_PF_BC7_SRGB },
+        };
+        int twinOk = 1;
+        for (size_t i = 0; i < 6; i++) {
+            unsigned long a = twins[i][0], b = twins[i][1];
+            twinOk &= rdna4td_has_srgb_twin(a) && rdna4td_has_srgb_twin(b);
+            twinOk &= rdna4td_same_srgb_family(a, b) && rdna4td_same_srgb_family(b, a);
+            // Allowed without PixelFormatView when mutable; refused when not mutable.
+            twinOk &= rdna4td_view_format_allowed(a, b, RDNA4TD_USE_SHADERREAD, 1);
+            twinOk &= rdna4td_view_format_allowed(b, a, RDNA4TD_USE_RENDERTARGET, 1);
+            twinOk &= !rdna4td_view_format_allowed(a, b, RDNA4TD_USE_SHADERREAD, 0);
+            twinOk &= !rdna4td_view_format_allowed(a, b, RDNA4TD_USE_PFV, 0);
+        }
+        CHECK(twinOk, "all 6 sRGB/UNORM twin pairs permit bidirectional views on mutable images without PixelFormatView and fail closed when immutable");
+        CHECK(!rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_RGBA8_UNORM, RDNA4TD_USE_SHADERREAD, 1) &&
+              !rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_RGBA8_SRGB, RDNA4TD_USE_RENDERTARGET, 1) &&
+              rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_RGBA8_UNORM, RDNA4TD_USE_PFV, 1) &&
+              rdna4td_view_format_allowed(RDNA4TD_PF_BGRA8_UNORM, RDNA4TD_PF_BGRA8_UNORM, 0, 0),
+              "cross-family format reinterpretation stays fail-closed without PixelFormatView");
+    }
+    {
+        rdna4td_view_t v;
+        CHECK(rdna4td_view_map(RDNA4TD_K_2DMS, 1, RDNA4TD_MTL_2DMS, 0, 1, &v) && v.kind == RDNA4TD_K_2DMS && v.viewType == RDNA4TD_VK_VIEW_2D && v.layersIvar == 0,
+              "MSAA view: 2DMS -> 2DMS accepted");
+        CHECK(rdna4td_view_map(RDNA4TD_K_2DMS, 1, RDNA4TD_MTL_2DMSARRAY, 0, 1, &v) && v.kind == RDNA4TD_K_2DMSARRAY && v.viewType == RDNA4TD_VK_VIEW_2D_ARRAY && v.layersIvar == 1,
+              "MSAA view: 2DMS -> 2DMSArray(1) accepted");
+        CHECK(rdna4td_view_map(RDNA4TD_K_2DMSARRAY, 4, RDNA4TD_MTL_2DMS, 2, 1, &v) && v.kind == RDNA4TD_K_2DMS && v.viewType == RDNA4TD_VK_VIEW_2D,
+              "MSAA view: 2DMSArray slice -> 2DMS accepted");
+        CHECK(rdna4td_view_map(RDNA4TD_K_2DMSARRAY, 4, RDNA4TD_MTL_2DMSARRAY, 1, 2, &v) && v.kind == RDNA4TD_K_2DMSARRAY && v.layersIvar == 2,
+              "MSAA view: 2DMSArray subrange -> 2DMSArray accepted");
+        CHECK(!rdna4td_view_map(RDNA4TD_K_2DMS, 1, RDNA4TD_MTL_2D, 0, 1, &v) &&
+              !rdna4td_view_map(RDNA4TD_K_2DMSARRAY, 4, RDNA4TD_MTL_2DARRAY, 0, 2, &v) &&
+              !rdna4td_view_map(RDNA4TD_K_2DMSARRAY, 4, RDNA4TD_MTL_2DMS, 4, 1, &v) &&
+              !rdna4td_view_map(RDNA4TD_K_2D, 1, RDNA4TD_MTL_2DMS, 0, 1, &v) &&
+              !rdna4td_view_map(RDNA4TD_K_2DARRAY, 4, RDNA4TD_MTL_2DMSARRAY, 0, 2, &v),
+              "MSAA view map refuses sample-count mismatches and out-of-range slices");
+    }
+    {
+        rdna4td_att_t a;
+        CHECK(rdna4td_mip_depth(8, 0) == 8 && rdna4td_mip_depth(8, 1) == 4 && rdna4td_mip_depth(8, 3) == 1 && rdna4td_mip_depth(8, 5) == 1,
+              "3D mip depth halves per level and clamps to 1");
+        CHECK(rdna4td_att_bounds_ok(1, 4, 1, 8, 0, 0, 7, 1) &&
+              !rdna4td_att_bounds_ok(1, 4, 1, 8, 0, 0, 8, 1) &&
+              rdna4td_att_bounds_ok(1, 4, 1, 8, 1, 0, 3, 1) &&
+              !rdna4td_att_bounds_ok(1, 4, 1, 8, 1, 0, 4, 1) &&
+              rdna4td_att_bounds_ok(1, 4, 1, 8, 0, 0, 5, 3) &&
+              !rdna4td_att_bounds_ok(1, 4, 1, 8, 0, 0, 6, 3) &&
+              !rdna4td_att_bounds_ok(1, 4, 1, 8, 0, 1, 0, 1) &&
+              !rdna4td_att_bounds_ok(0, 4, 4, 1, 0, 0, 1, 1) &&
+              rdna4td_att_bounds_ok(0, 4, 4, 1, 0, 3, 0, 1),
+              "3D attachment bounds validate depthPlane against mip depth and refuse non-zero 3D slice or 2D depthPlane");
+        CHECK(rdna4td_3d_att_view(8, 0, 5, 1, &a) && a.viewType == RDNA4TD_VK_VIEW_2D && a.baseLayer == 5 && a.layerCount == 1 &&
+              rdna4td_3d_att_view(8, 1, 1, 3, &a) && a.viewType == RDNA4TD_VK_VIEW_2D_ARRAY && a.baseLayer == 1 && a.layerCount == 3 &&
+              !rdna4td_3d_att_view(8, 1, 2, 3, &a) && !rdna4td_3d_att_view(8, 0, 0, 0, &a),
+              "3D attachment view builds 2D / 2D_ARRAY slice views and fails closed out-of-bounds");
+    }
 
     // ---- source pins on the REAL GarnetDevice.m ----
     char *m = slurp(dir, "GarnetDevice.m");

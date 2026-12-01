@@ -65,7 +65,9 @@
 #include "garnet_queue_pipe.h"
 #include "garnet_bar_policy.h"
 #include "garnet_async_compute.h"
+#include "../garnet/src/GarnetNativeABI.h"
 #include "garnet_scanabi.h"
+#include "garnet_res_complete.h"
 #include "garnet_dispflip.h"
 #include "garnet_display_commits.h"
 #include "garnet_m6x.h"
@@ -189,7 +191,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
 #define RDNA4_CBLOG_INV_LOGGED 20
 #define RDNA4S_FOURCC_BGRA 0x42475241u   // 'BGRA'
 #define RDNA4_OPT_NOZERO (1ULL << 40)   // internal marker in RDNA4Buffer's options: the contents need not be zeroed (the upload ring)
-#define RDNA4_RES_IVARS NSUInteger _prot; int _respPid; BOOL _respSet; _Atomic uint64_t _uid; RDNA4Heap *_hpHeap; NSUInteger _hpOff, _hpSize; uint64_t _hpId; BOOL _hpAl; \
+#define RDNA4_RES_IVARS NSUInteger _prot; int _respPid; BOOL _respSet; _Atomic uint64_t _uid; _Atomic uint32_t _inFlight; RDNA4Heap *_hpHeap; NSUInteger _hpOff, _hpSize; uint64_t _hpId; BOOL _hpAl; \
     uint64_t _hpBlk, _hpLease, _hpBindOff, _hpPhysSize; BOOL _hpDedicated; RDNA4HeapBacking *_hpBacking;
 #define RDNA4_HEAP_RETIRE do { if (_hpHeap && (_hpId || _hpLease) && !_hpAl) { _hpAl = YES; [_hpHeap rdna4RetireResource:self logical:_hpId lease:_hpLease]; } } while (0)
 #define RDNA4_HEAP_DEALLOC do { \
@@ -201,7 +203,7 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
         _hpBlk = _hpLease = _hpBindOff = _hpPhysSize = 0; _hpDedicated = NO; \
     } \
 } while (0)
-#define RDNA4_RESOURCE_SPI_CUSTOM_UID(uidExpr) \
+#define RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(uidExpr) \
     - (id)heap { return [self rdna4ResourceHeap]; } \
     - (NSUInteger)heapOffset { return [self rdna4ResourceHeapOffset]; } \
     - (BOOL)isAliasable { return [self rdna4ResourceAliasable]; } \
@@ -214,15 +216,19 @@ GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *newName, const char
         if (!o) return NO; for (NSUInteger i_ = 0; i_ < n; i_++) if ([self doesAliasResource:o[i_]]) return YES; return NO; } \
     - (BOOL)doesAliasAllResources:(const id __unsafe_unretained *)o count:(NSUInteger)n { \
         if (!o || !n) return NO; for (NSUInteger i_ = 0; i_ < n; i_++) if (![self doesAliasResource:o[i_]]) return NO; return YES; } \
-    - (BOOL)isComplete { return YES; } \
-    - (BOOL)isWriteComplete { return YES; } \
-    - (void)waitUntilComplete {} \
     - (NSUInteger)protectionOptions { return _prot; } \
     - (int)responsibleProcess { return _respSet ? _respPid : (int)getpid(); } \
     - (void)setResponsibleProcess:(int)p { _respPid = p; _respSet = YES; } \
     - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; } \
     - (uint64_t)uniqueIdentifier { return (uidExpr); } \
     - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) { MTLResourceID identifier; identifier._impl = self.uniqueIdentifier; return identifier; }
+#define RDNA4_RESOURCE_SPI_CUSTOM_UID(uidExpr) \
+    RDNA4_RESOURCE_SPI_CUSTOM_UID_NO_COMPLETE(uidExpr) \
+    - (void)rdna4CommitBegin { garnet_res_begin(&_inFlight); } \
+    - (void)rdna4CommitEnd { garnet_res_end(&RDNA4ResWait, &_inFlight); } \
+    - (BOOL)isComplete { return garnet_res_is_complete(&_inFlight) ? YES : NO; } \
+    - (BOOL)isWriteComplete { return [self isComplete]; } \
+    - (void)waitUntilComplete { garnet_res_wait(&RDNA4ResWait, &_inFlight); }
 #define RDNA4_RESOURCE_SPI RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_resource_uid(&_uid))
 #define RDNA4_ENCODER_SHARED \
     - (void)useResource:(id)r usage:(NSUInteger)u { if (_ended) { [_cb rdna4Fail:@"useResource after endEncoding"]; return; } [_cb rdna4UseResource:r usage:u]; if (r && ![_cb rdna4Error]) { if (u & MTLResourceUsageWrite) { if (!_argumentWritable) _argumentWritable = [NSMutableSet set]; [_argumentWritable addObject:r]; } if (!_argumentResources) _argumentResources = [NSMutableSet set]; [_argumentResources addObject:r]; } } \
@@ -442,7 +448,7 @@ typedef struct {
     RDNA4ArgumentScanStage stages[2];
     size_t count;
 } RDNA4ArgumentScanPrepared;
-typedef struct { int kind; VkDeviceMemory mem; uint8_t *map; uint64_t slab, off, size; uint32_t key; } RDNA4Mem;   // kind 0 = own allocation, 1 = slab range, 2 = whole (recycled / recyclable)
+typedef struct { int kind; VkDeviceMemory mem; uint8_t *map; uint64_t slab, off, size; uint32_t key; BOOL fresh; } RDNA4Mem;   // kind 0 = own allocation, 1 = slab range, 2 = whole (recycled / recyclable)
 typedef struct {
     const RDNA4Fmt *fmt;
     rdna4td_t td;
@@ -679,6 +685,7 @@ typedef struct {
     BOOL scalarBlockLayout, shaderFloat16, shaderInt16, shaderInt8, multiLevelRayTracing;
     BOOL subgroupSizeControl, computeFullSubgroups;
     BOOL storageImageReadWithoutFormat, storageImageWriteWithoutFormat, fragmentStoresAndAtomics, vertexStoresAndAtomics;
+    BOOL a8UnormNative;   // VK_FORMAT_A8_UNORM_KHR supports color attachment + sampled + transfer on this RADV device
     uint32_t vkApiVersion, subgroupSize, minSubgroupSize, maxSubgroupSize;
 } RDNA4BackendState;
 typedef struct { rdna4t_hist spv, shm, gfx, cmp, imp, enc, gpu, wake, qlk, fgap, fgpu; } RDNA4T1State;
@@ -1030,6 +1037,7 @@ typedef struct {
 - (VkImageView)rdna4AttViewLevel:(uint32_t)lv;
 - (VkImageView)rdna4AttViewLevel:(uint32_t)lv layer:(uint32_t)ly;   // bundle 9: cube / 2D array render targets and attachments are per-layer 2D views
 - (VkImageView)rdna4AttViewLevel:(uint32_t)lv layer:(uint32_t)ly layerCount:(uint32_t)lc;
+- (VkImageView)rdna4AttView3DLevel:(uint32_t)lv depthPlane:(uint32_t)dp layerCount:(uint32_t)lc;
 - (VkImageView)rdna4StorageView;
 - (BOOL)rdna4FXImage:(garnet_fx_image_t *)image writable:(BOOL)writable;
 - (VkFormat)vkFormat;
@@ -1231,6 +1239,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
     uint64_t _cbid, _tcommit; uint32_t _cbw[RDNA4CB_MAXW], _cbr[RDNA4CB_MAXR], _ncbw, _ncbr; int _cbcls; uint32_t _cbdsid;   // Stage 0b: log id, commit time, IOSurface ids written / read (sampled or loaded), display write class+1 and sid
     NSUInteger _prot;   // gap census: protection options
     uint64_t _pser;   // P1: fence serial taken when this command buffer was created (0 = pool OFF); closed when its fence completed / it failed to submit / it was dropped unsubmitted
+    os_unfair_lock _commitLock; _Atomic int _commitState; NSHashTable *_commitStamped;   // committed resources tracked for -isComplete / -waitUntilComplete
     struct rdna4ojob { rdna4occ *o; VkQueryPool qp; uint32_t base; } *_oj; uint32_t _noj, _coj; NSMutableArray *_ojb; NSMutableArray *_qpools; uint32_t _qpUsed; VkQueryPool _qpCur;   // build 18 (P2): per-pass occlusion jobs (+ their visibility buffers), the query pools of this command buffer, the chunk cursor of the newest one
     rdna4uc_list _uc; BOOL _ucLive; rdna4ia _ia;   // build 16: F3 the surfaces this command buffer use-counts while in flight (rdna4UCRelease gives them back, exactly once); P1 the per-range aliasing state
     NSMutableArray<NSNumber *> *_vsActive;   // Phase B: active RDNA4VS entry IDs held by this CB until completion/dealloc
@@ -1520,6 +1529,7 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (NSUInteger)argumentBuffersSupport;
 - (NSUInteger)maxBufferLength;
 - (uint64_t)recommendedMaxWorkingSetSize;
+- (uint64_t)dedicatedMemorySize;
 - (BOOL)hasUnifiedMemory;
 - (BOOL)isHeadless;
 - (BOOL)isLowPower;
@@ -1770,6 +1780,11 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 - (instancetype)initViewOf:(RDNA4Texture *)root pixelFormat:(MTLPixelFormat)pf type:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swz error:(NSError **)err;
 @end
 
+@interface NSObject (RDNA4ResourceCompletion)
+- (void)rdna4CommitBegin;
+- (void)rdna4CommitEnd;
+@end
+
 // ---- Shared Vulkan function pointers ----
 #define X(n) GARNET_INTERNAL_EXTERN PFN_##n n;
 RDNA4_VK_FUNCS(X)
@@ -1779,6 +1794,7 @@ RDNA4_VK_FUNCS(X)
 GARNET_INTERNAL_EXTERN RDNA4BackendState RDNA4R;
 GARNET_INTERNAL_EXTERN RDNA4T1State T1;
 GARNET_INTERNAL_EXTERN RDNA4PoolState RDNA4P;
+GARNET_INTERNAL_EXTERN garnet_res_waiter_t RDNA4ResWait;
 GARNET_INTERNAL_EXTERN RDNA4DrawOptState RDNA4DO;
 GARNET_INTERNAL_EXTERN RDNA4LedgerState RDNA4LED;
 GARNET_INTERNAL_EXTERN RDNA4ScanoutState RDNA4S;

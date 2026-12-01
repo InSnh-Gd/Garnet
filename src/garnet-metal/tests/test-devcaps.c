@@ -472,6 +472,27 @@ int main(void) {
         p.metal3 = NULL;
     }
 
+    // dedicatedMemorySize helper: uses validated physical VRAM, falls back to working_set on invalid/absent snapshot.
+    {
+        rdna4dc_native_memory validMem = {
+            .version = RDNA4DC_MEMORY_CAPS_VERSION,
+            .physical = 16 * GIB, .pool = 15 * GIB, .visible = 15 * GIB,
+            .application_budget = 14 * GIB, .max_buffer = UINT64_C(0xfffffffc)
+        };
+        rdna4dc_caps caps = rdna4dc_from_native_memory(&validMem, 0);
+        CHECK("dedicatedMemorySize returns validated physical VRAM over working_set",
+              rdna4dc_dedicated_memory_size(&validMem, &caps) == 16 * GIB);
+        rdna4dc_native_memory badVersion = validMem; badVersion.version = 2;
+        rdna4dc_native_memory badOrder = validMem; badOrder.physical = 8 * GIB;
+        rdna4dc_native_memory badBudget = validMem; badBudget.application_budget = 16 * GIB;
+        CHECK("dedicatedMemorySize rejects unvalidated native snapshots and falls back to working_set",
+              rdna4dc_dedicated_memory_size(&badVersion, &caps) == caps.working_set &&
+              rdna4dc_dedicated_memory_size(&badOrder, &caps) == caps.working_set &&
+              rdna4dc_dedicated_memory_size(&badBudget, &caps) == caps.working_set &&
+              rdna4dc_dedicated_memory_size(NULL, &caps) == caps.working_set &&
+              rdna4dc_dedicated_memory_size(NULL, NULL) == rdna4dc_fallback().working_set);
+    }
+
     printf("%u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

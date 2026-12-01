@@ -58,7 +58,7 @@ static inline int rdna4x_needs_raster_sample_count(const char *reason) {
 #define RDNA4X_MAX_LL        (64u * 1024u * 1024u)       // LLVM text
 #define RDNA4X_MAX_SPV       (64u * 1024u * 1024u)       // SPIR-V (aligned with garnetxlate 64 MiB cap for Cycles uber-shaders)
 #define RDNA4X_MAX_META      (8u * 1024u * 1024u)        // trimmed meta JSON
-#define RDNA4X_CACHE_CAP     (512ull * 1024ull * 1024ull)   // per application; trimmed to 80% when exceeded (fits 66 Cycles shaders + lowered copies)
+#define RDNA4X_CACHE_CAP     (2048ull * 1024ull * 1024ull)   // per application (2 GiB); trimmed to 80% when exceeded
 #define RDNA4X_WORKER_STACK  ((size_t)64u * 1024u * 1024u)   // a default secondary thread has 512 KiB; the command-line tool's 8 MiB main stack is the only depth anyone has measured
 #define RDNA4X_KILL_FILE     "/private/tmp/garnet-noinproc"
 #define RDNA4X_CACHE_SUB     "org.garnet.xlate"
@@ -211,21 +211,6 @@ static inline int rdna4x_msaa_sha(char out[65], const char *baseSha, uint32_t sa
     rdna4x_hex(out, d, 32);
     return 0;
 }
-// <dir>/<sha><ext>  with ext one of .spv .meta.json .fail .inflight .crash
-#define RDNA4X_EXT_SPV      ".spv"
-#define RDNA4X_EXT_META     ".meta.json"
-#define RDNA4X_EXT_FAIL     ".fail"
-#define RDNA4X_EXT_INFLIGHT ".inflight"
-#define RDNA4X_EXT_CRASH    ".crash"
-static inline size_t rdna4x_file_path(char *out, size_t n, const char *dir, const char *sha, const char *ext) {
-    if (!out || n == 0) return 0;
-    out[0] = 0;
-    if (!dir || !rdna4x_sha_ok(sha) || !ext) return 0;
-    const int w = snprintf(out, n, "%s/%s%s", dir, sha, ext);
-    if (w <= 0 || (size_t)w >= n) { out[0] = 0; return 0; }
-    return (size_t)w;
-}
-
 // ======================================================================================================================================================================
 // 4. Size caps (section 1.5)
 // ======================================================================================================================================================================
@@ -234,80 +219,7 @@ static inline int rdna4x_ll_size_ok(size_t n)  { return n >= 1 && n <= RDNA4X_MA
 static inline int rdna4x_spv_size_ok(size_t n) { return n >= 20 && (n & 3u) == 0 && n <= RDNA4X_MAX_SPV; }
 static inline int rdna4x_meta_size_ok(size_t n) { return n >= 2 && n <= RDNA4X_MAX_META; }
 
-// ======================================================================================================================================================================
-// 5. The crash-marker state machine (section 1.7)
-// ======================================================================================================================================================================
-#define RDNA4X_PL_TRANSLATE          0   // nothing is known against this sha: write the marker and translate
-#define RDNA4X_PL_SKIP_CRASH         1   // <sha>.crash: a translation of this sha killed a process before; never again under this key
-#define RDNA4X_PL_SKIP_FAIL          2   // <sha>.fail: the translator refused it before
-#define RDNA4X_PL_SKIP_LIVE          3   // <sha>.inflight of a live process
-#define RDNA4X_PL_PROMOTE_THEN_SKIP  4   // <sha>.inflight of a DEAD process: it becomes <sha>.crash, and the sha is skipped
-static inline int rdna4x_plan(int hasCrash, int hasFail, int hasInflight, int inflightAlive) {
-    if (hasCrash) return RDNA4X_PL_SKIP_CRASH;
-    if (hasInflight) return inflightAlive ? RDNA4X_PL_SKIP_LIVE : RDNA4X_PL_PROMOTE_THEN_SKIP;
-    if (hasFail) return RDNA4X_PL_SKIP_FAIL;
-    return RDNA4X_PL_TRANSLATE;
-}
-static inline int rdna4x_pid_alive(long pid) {
-    if (pid <= 0) return 0;
-    if (kill((pid_t)pid, 0) == 0) return 1;
-    return errno == EPERM;   // exists, not ours
-}
-static inline int rdna4x_exists(const char *path) { struct stat st; return lstat(path, &st) == 0; }
-// Reads the pid out of a marker; -1 when the file is unreadable or holds no number (a marker nobody can vouch for counts as DEAD: the translation that wrote it cannot be known to be running).
-static inline long rdna4x_marker_pid(const char *path) {
-    char b[32]; const int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    const ssize_t n = read(fd, b, sizeof b - 1);
-    close(fd);
-    if (n <= 0) return -1;
-    b[n] = 0;
-    char *e = NULL; const long v = strtol(b, &e, 10);
-    return (e && e != b) ? v : -1;
-}
-// One sha's state in dir -> plan. Promotes a dead marker to .crash (rename, no link followed: both names are ours in a directory we own).
-static inline int rdna4x_probe(const char *dir, const char *sha) {
-    char crash[RDNA4X_PATH_MAX], fail[RDNA4X_PATH_MAX], infl[RDNA4X_PATH_MAX];
-    if (!rdna4x_file_path(crash, sizeof crash, dir, sha, RDNA4X_EXT_CRASH) || !rdna4x_file_path(fail, sizeof fail, dir, sha, RDNA4X_EXT_FAIL) || !rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) return RDNA4X_PL_SKIP_CRASH;   // unusable names: never translate
-    const int hasInfl = rdna4x_exists(infl);
-    const int alive = hasInfl ? rdna4x_pid_alive(rdna4x_marker_pid(infl)) : 0;
-    const int plan = rdna4x_plan(rdna4x_exists(crash), rdna4x_exists(fail), hasInfl, alive);
-    if (plan == RDNA4X_PL_PROMOTE_THEN_SKIP) { if (rename(infl, crash) != 0) (void)unlink(infl); }
-    return plan;
-}
-// Creates <sha>.inflight with O_EXCL (mode 0600) holding the pid. 0 = created, 1 = already exists, -1 = error.
-// 0 = marker written, 1 = another live process holds it, negative = -errno.
-static inline int rdna4x_marker_create(const char *dir, const char *sha) {
-    char infl[RDNA4X_PATH_MAX];
-    if (!rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) return -EINVAL;
-    const int fd = open(infl, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) return errno == EEXIST ? 1 : -errno;
-    char b[32]; const int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
-    const ssize_t w = write(fd, b, (size_t)n);
-    const int c = close(fd);
-    if (w != n || c != 0) { const int er = errno ? errno : EIO; (void)unlink(infl); return -er; }
-    return 0;
-}
-static inline void rdna4x_marker_remove(const char *dir, const char *sha) {
-    char infl[RDNA4X_PATH_MAX];
-    if (rdna4x_file_path(infl, sizeof infl, dir, sha, RDNA4X_EXT_INFLIGHT)) (void)unlink(infl);
-}
-// The first miss in a process: every leftover marker in dir whose process is dead becomes <sha>.crash. Returns how many were promoted.
-static inline int rdna4x_sweep(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    int n = 0; struct dirent *e;
-    const size_t el = sizeof RDNA4X_EXT_INFLIGHT - 1;
-    while ((e = readdir(d)) != NULL) {
-        const size_t l = strlen(e->d_name);
-        if (l != 64 + el || strcmp(e->d_name + 64, RDNA4X_EXT_INFLIGHT) != 0) continue;
-        char sha[65]; memcpy(sha, e->d_name, 64); sha[64] = 0;
-        if (!rdna4x_sha_ok(sha)) continue;
-        if (rdna4x_probe(dir, sha) == RDNA4X_PL_PROMOTE_THEN_SKIP) n++;
-    }
-    closedir(d);
-    return n;
-}
+// Section 5 (file extensions and .inflight / .retry / .crash state machine) lives in garnet_xlate_fallback.h.
 
 // ======================================================================================================================================================================
 // 6. The size cap and the least-recently-used trim (section 1.4)
@@ -334,7 +246,7 @@ static inline size_t rdna4x_trim_select(const rdna4x_ent *e, size_t n, uint64_t 
     free(o);
     return k;
 }
-// Executes the trim on one cache directory. Plain files only (lstat); .crash / .inflight markers are never counted and never removed. Returns the number of shas removed.
+// Executes the trim on one cache directory. Plain files only (lstat); .crash / .inflight / .retry markers are never counted and never removed. Returns the number of shas removed.
 static inline size_t rdna4x_trim_dir(const char *dir, uint64_t capBytes) {
     DIR *d = opendir(dir);
     if (!d) return 0;
@@ -575,7 +487,10 @@ done:
     if (spv) dp->release(dp->ctx, spv, sl);
     if (meta) dp->release(dp->ctx, meta, ml);
     rdna4x_marker_remove(dir, sha);
-    if (rc == RDNA4X_OK) (void)rdna4x_trim_dir(dir, RDNA4X_CACHE_CAP);
+    if (rc == RDNA4X_OK) {
+        rdna4x_retry_remove(dir, sha);
+        (void)rdna4x_trim_dir(dir, RDNA4X_CACHE_CAP);
+    }
     if (err && errn && why[0]) snprintf(err, errn, "%s", why);
     return rc;
 }

@@ -33,6 +33,10 @@ static void suite_pitch(void) {
     CHECK("pitch smaller than row bytes", rdna4p_explicit_pitch_reason(383, 96, 4, 512, 0, 1, 1, 1, 1) == RDNA4P_EXPLICIT_PITCH);
     CHECK("pitch missing extension", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 0, 1, 1, 1, 0) == RDNA4P_EXPLICIT_NO_EXTENSION);
     CHECK("pitch image flags refuse", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 1, 1, 1, 1, 1) == RDNA4P_EXPLICIT_FLAGS);
+    CHECK("pitch mutable format flag allowed for explicit pitch", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, RDNA4P_VK_CREATE_MUTABLE_FORMAT, 1, 1, 1, 1) == RDNA4P_EXPLICIT_TRY);
+    CHECK("pitch cube or combined unknown flags refuse",
+          rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 0x10u, 1, 1, 1, 1) == RDNA4P_EXPLICIT_FLAGS &&
+          rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, RDNA4P_VK_CREATE_MUTABLE_FORMAT | 0x10u, 1, 1, 1, 1) == RDNA4P_EXPLICIT_FLAGS);
     CHECK("pitch multiple mip levels refuse", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 0, 2, 1, 1, 1) == RDNA4P_EXPLICIT_SHAPE);
     CHECK("pitch multiple array layers refuse", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 0, 1, 2, 1, 1) == RDNA4P_EXPLICIT_SHAPE);
     CHECK("pitch multiple samples refuse", rdna4p_explicit_pitch_reason(4096, 960, 4, 3840, 0, 1, 1, 4, 1) == RDNA4P_EXPLICIT_SHAPE);

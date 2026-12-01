@@ -3,6 +3,7 @@
  * so the Metal bundle build needs no Mesa or kernel include path. */
 #ifndef RDNA4_SCANABI_H
 #define RDNA4_SCANABI_H
+#ifndef GARNET_NATIVE_ABI_H
 #include <stdint.h>
 #define RDNA4N_SCAN_MAX_SLOTS   3u
 #define RDNA4N_SCAN_NO_SLOT     0xFFFFFFFFu
@@ -67,4 +68,5 @@ struct rdna4n_scan_status {          /* 256 B, ScanoutStatus out */
 _Static_assert(sizeof(struct rdna4n_scan_query) == 96, "rdna4n_scan_query is 96 B");
 _Static_assert(sizeof(struct rdna4n_scan_status) == 256, "rdna4n_scan_status is 256 B");
 _Static_assert(sizeof(struct rdna4n_scan_reg) == 32, "rdna4n_scan_reg is 32 B");
+#endif
 #endif

@@ -290,6 +290,11 @@ static inline rdna4dc_caps rdna4dc_from_native_memory(const rdna4dc_native_memor
     return c;
 }
 
+static inline uint64_t rdna4dc_dedicated_memory_size(const rdna4dc_native_memory *m, const rdna4dc_caps *caps) {
+    if (rdna4dc_native_memory_valid(m) && m->physical) return m->physical;
+    return caps ? caps->working_set : rdna4dc_fallback().working_set;
+}
+
 static inline rdna4dc_caps rdna4dc_from_properties(const rdna4dc_properties *p) {
     rdna4dc_caps c = rdna4dc_fallback();
     if (p->name && p->name[0]) {

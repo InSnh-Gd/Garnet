@@ -483,6 +483,15 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"v4 unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]);
             return nil;
         }
+        {
+            const VkFormatFeatureFlags ff = rdna4_fmt_feats(f);
+            const VkFormatFeatureFlags nd = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                (ca.isBlendingEnabled ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0);
+            if ((ff & nd) != nd) {
+                if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"v4 colour attachment format %lu lacks RADV attachment%s support", (unsigned long)ca.pixelFormat, ca.isBlendingEnabled ? "/blend" : ""]);
+                return nil;
+            }
+        }
         ads[na] = (VkAttachmentDescription){
             .format = f->vk, .samples = (VkSampleCountFlagBits)_pc.samples,
             .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -884,12 +893,12 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
+        if (!rdna4_radv_open(err)) { free(rv); free(rf); return nil; }
         const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
         if (!f) { RDNA4LOG_WARN("pipeline: colour attachment %lu pixel format %lu has no Vulkan mapping in the format table", (unsigned long)i, (unsigned long)ca.pixelFormat);
                   if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]); free(rv); free(rf); return nil; }
         if (f->flags & (RDNA4F_A8 | RDNA4F_BC)) { RDNA4LOG_WARN("pipeline: colour attachment %lu format %lu cannot be a render target", (unsigned long)i, (unsigned long)ca.pixelFormat);
                   if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]); free(rv); free(rf); return nil; }
-        if (!rdna4_radv_open(err)) { free(rv); free(rf); return nil; }
         { VkFormatFeatureFlags ff = rdna4_fmt_feats(f), nd = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | (ca.isBlendingEnabled ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0);
           if ((ff & nd) != nd) { RDNA4LOG_WARN("pipeline: colour attachment %lu pixel format %lu (vk %d): RADV features 0x%x lack 0x%x", (unsigned long)i, (unsigned long)ca.pixelFormat, f->vk, ff, nd & ~ff);
               if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu (RADV lacks attachment%s support)", (unsigned long)ca.pixelFormat, ca.isBlendingEnabled ? "/blend" : ""]); free(rv); free(rf); return nil; } }

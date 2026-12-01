@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include "garnet_queue_pipe.h"
 #include "garnet_hotswap.h"
 #include "garnet_devcaps.h"
+#include "garnet_res_complete.h"
 
 static unsigned g_checks, g_fails;
 
@@ -998,6 +1000,74 @@ static void suite_devcaps(void) {
       p.metal3 = NULL; }
 }
 
+typedef struct {
+    garnet_res_waiter_t *w;
+    _Atomic uint32_t *in_flight;
+    int rounds;
+    _Atomic int *woken;
+} res_complete_ctx_t;
+
+static void *res_complete_finisher(void *arg) {
+    res_complete_ctx_t *c = (res_complete_ctx_t *)arg;
+    for (int i = 0; i < c->rounds; i++) {
+        while (atomic_load_explicit(c->in_flight, memory_order_acquire) == 0u) sched_yield();
+        garnet_res_end(c->w, c->in_flight);
+    }
+    return NULL;
+}
+
+static void *res_complete_waiter(void *arg) {
+    res_complete_ctx_t *c = (res_complete_ctx_t *)arg;
+    garnet_res_wait(c->w, c->in_flight);
+    atomic_fetch_add_explicit(c->woken, 1, memory_order_release);
+    return NULL;
+}
+
+static void suite_res_complete(void) {
+    garnet_res_waiter_t w;
+    garnet_res_waiter_init(&w);
+    _Atomic uint32_t r1 = 0u, r2 = 0u;
+    CHECK("res_complete idle is complete", garnet_res_is_complete(&r1) == 1);
+    garnet_res_wait(&w, &r1);
+    garnet_res_end(&w, &r1); // underflow guard
+    CHECK("res_complete underflow guard keeps zero", garnet_res_is_complete(&r1) == 1);
+
+    // Out-of-order 2 CBs on same resource + independent resource R2.
+    garnet_res_begin(&r1);
+    garnet_res_begin(&r1);
+    garnet_res_begin(&r2);
+    CHECK("res_complete both in flight", !garnet_res_is_complete(&r1) && !garnet_res_is_complete(&r2));
+    garnet_res_end(&w, &r2);
+    CHECK("res_complete R2 completes independently of R1", garnet_res_is_complete(&r2) && !garnet_res_is_complete(&r1));
+    garnet_res_wait(&w, &r2);
+    garnet_res_end(&w, &r1);
+    CHECK("res_complete R1 still incomplete with 1 CB left", !garnet_res_is_complete(&r1));
+
+    // Blocking waiter wakes cleanly when final CB finishes.
+    _Atomic int woken = 0;
+    res_complete_ctx_t wctx = { &w, &r1, 0, &woken };
+    pthread_t wt;
+    pthread_create(&wt, NULL, res_complete_waiter, &wctx);
+    while (atomic_load_explicit(&w.waiters, memory_order_acquire) == 0u) sched_yield();
+    CHECK("res_complete waiter blocked while in flight", atomic_load_explicit(&woken, memory_order_acquire) == 0);
+    garnet_res_end(&w, &r1);
+    pthread_join(wt, NULL);
+    CHECK("res_complete waiter woke on final end", atomic_load_explicit(&woken, memory_order_acquire) == 1 && garnet_res_is_complete(&r1));
+
+    // Stress Dekker wakeup across 500 begin/wait/end cycles.
+    _Atomic uint32_t rs = 0u;
+    res_complete_ctx_t fctx = { &w, &rs, 500, NULL };
+    pthread_t ft;
+    pthread_create(&ft, NULL, res_complete_finisher, &fctx);
+    for (int i = 0; i < 500; i++) {
+        garnet_res_begin(&rs);
+        garnet_res_wait(&w, &rs);
+    }
+    pthread_join(ft, NULL);
+    CHECK("res_complete 500-round Dekker wakeup stress", garnet_res_is_complete(&rs) == 1);
+    garnet_res_waiter_destroy(&w);
+}
+
 int main(void) {
     suite_query_caps();
     suite_t1();
@@ -1007,6 +1077,7 @@ int main(void) {
     suite_queue_pipe();
     suite_hotswap();
     suite_devcaps();
+    suite_res_complete();
     printf("test-host-runtime: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

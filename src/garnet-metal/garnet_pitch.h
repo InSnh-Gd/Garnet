@@ -18,12 +18,15 @@ enum {
     RDNA4P_EXPLICIT_OFFSET = 10
 };
 
+// Matches VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT (asserted in garnet_textures.m).
+#define RDNA4P_VK_CREATE_MUTABLE_FORMAT 0x8u
+
 static inline int rdna4p_explicit_pitch_reason(size_t bpr, size_t width, size_t bpp,
         size_t natural_row_pitch, uint32_t flags, uint32_t mip_levels,
         uint32_t array_layers, uint32_t samples, int has_modifier_extension) {
     if (natural_row_pitch == bpr) return RDNA4P_EXPLICIT_MATCH;
     if (!has_modifier_extension) return RDNA4P_EXPLICIT_NO_EXTENSION;
-    if (flags != 0) return RDNA4P_EXPLICIT_FLAGS;
+    if ((flags & ~RDNA4P_VK_CREATE_MUTABLE_FORMAT) != 0) return RDNA4P_EXPLICIT_FLAGS;
     if (mip_levels != 1 || array_layers != 1 || samples != 1 || !width || !bpp || width > SIZE_MAX / bpp)
         return RDNA4P_EXPLICIT_SHAPE;
     if (bpr < width * bpp || bpr % 128u != 0) return RDNA4P_EXPLICIT_PITCH;

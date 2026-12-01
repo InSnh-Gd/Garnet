@@ -11,11 +11,12 @@
 // MTLTextureType values (asserted in GarnetDevice.m)
 enum { RDNA4TD_MTL_1D = 0, RDNA4TD_MTL_1DARRAY = 1, RDNA4TD_MTL_2D = 2, RDNA4TD_MTL_2DARRAY = 3, RDNA4TD_MTL_2DMS = 4, RDNA4TD_MTL_CUBE = 5, RDNA4TD_MTL_CUBEARRAY = 6, RDNA4TD_MTL_3D = 7, RDNA4TD_MTL_2DMSARRAY = 8, RDNA4TD_MTL_BUFFER = 9 };
 // MTLTextureUsage bits
-enum { RDNA4TD_USE_SHADERREAD = 1, RDNA4TD_USE_SHADERWRITE = 2, RDNA4TD_USE_RENDERTARGET = 4 };
-// VkImageType / VkImageViewType values and the create flag (asserted in GarnetDevice.m)
+enum { RDNA4TD_USE_SHADERREAD = 1, RDNA4TD_USE_SHADERWRITE = 2, RDNA4TD_USE_RENDERTARGET = 4, RDNA4TD_USE_PFV = 16 };
+// VkImageType / VkImageViewType values and create flags (asserted in garnet_textures.m)
 enum { RDNA4TD_VK_IMAGE_1D = 0, RDNA4TD_VK_IMAGE_2D = 1, RDNA4TD_VK_IMAGE_3D = 2 };
 enum { RDNA4TD_VK_VIEW_1D = 0, RDNA4TD_VK_VIEW_2D = 1, RDNA4TD_VK_VIEW_3D = 2, RDNA4TD_VK_VIEW_CUBE = 3, RDNA4TD_VK_VIEW_1D_ARRAY = 4, RDNA4TD_VK_VIEW_2D_ARRAY = 5, RDNA4TD_VK_VIEW_CUBE_ARRAY = 6 };
-#define RDNA4TD_VK_CREATE_CUBE_COMPATIBLE 0x10u
+#define RDNA4TD_VK_CREATE_CUBE_COMPATIBLE     0x10u
+#define RDNA4TD_VK_CREATE_2D_ARRAY_COMPATIBLE 0x20u
 // texture kind stored by the texture object; 0 is the plain 2D texture so a zero-initialised object (IOSurface-, buffer-backed and view textures) stays 2D
 enum { RDNA4TD_K_2D = 0, RDNA4TD_K_1D = 1, RDNA4TD_K_1DARRAY = 2, RDNA4TD_K_3D = 3, RDNA4TD_K_CUBE = 4, RDNA4TD_K_2DARRAY = 5, RDNA4TD_K_2DMS = 6, RDNA4TD_K_CUBEARRAY = 7, RDNA4TD_K_2DMSARRAY = 8 };
 #define RDNA4TD_CUBE_FACES 6u
@@ -91,7 +92,8 @@ static inline int rdna4td_map(unsigned long tt, unsigned long w, unsigned long h
     o->kind = tt == RDNA4TD_MTL_1DARRAY ? RDNA4TD_K_1DARRAY : tt == RDNA4TD_MTL_1D ? RDNA4TD_K_1D : is3D ? RDNA4TD_K_3D : RDNA4TD_K_2D;
     o->imageType = is1D ? RDNA4TD_VK_IMAGE_1D : is3D ? RDNA4TD_VK_IMAGE_3D : RDNA4TD_VK_IMAGE_2D;
     o->viewType = is1D ? (tt == RDNA4TD_MTL_1DARRAY ? RDNA4TD_VK_VIEW_1D_ARRAY : RDNA4TD_VK_VIEW_1D) : is3D ? RDNA4TD_VK_VIEW_3D : RDNA4TD_VK_VIEW_2D;
-    o->layers = is1D ? (unsigned)arrayLength : 1; o->layersIvar = is1D ? (unsigned)arrayLength : 0; o->flags = 0;
+    o->layers = is1D ? (unsigned)arrayLength : 1; o->layersIvar = is1D ? (unsigned)arrayLength : 0;
+    o->flags = (is3D && (usage & RDNA4TD_USE_RENDERTARGET)) ? RDNA4TD_VK_CREATE_2D_ARRAY_COMPATIBLE : 0;
     o->ok = 1; return 1;
 }
 
@@ -106,12 +108,22 @@ static inline unsigned long rdna4td_array_length(unsigned kind, unsigned layersI
 }
 // Texture types that are an array of 2D images in Vulkan (cube and 2D arrays): their attachment views are per-layer 2D views.
 static inline int rdna4td_is_layered2d(unsigned kind) { return kind == RDNA4TD_K_CUBE || kind == RDNA4TD_K_CUBEARRAY || kind == RDNA4TD_K_2DARRAY || kind == RDNA4TD_K_2DMSARRAY; }
+static inline int rdna4td_is_msaa(unsigned kind) { return kind == RDNA4TD_K_2DMS || kind == RDNA4TD_K_2DMSARRAY; }
 typedef struct { unsigned kind, layersIvar, viewType; } rdna4td_view_t;
 static inline int rdna4td_view_map(unsigned parentKind, unsigned parentLayers, unsigned long type,
                                   unsigned long baseSlice, unsigned long sliceCount, rdna4td_view_t *v) {
-    if ((parentKind != RDNA4TD_K_2D && !rdna4td_is_layered2d(parentKind)) || !sliceCount ||
-        baseSlice > parentLayers || sliceCount > parentLayers - baseSlice || sliceCount > UINT32_MAX) return 0;
+    if (!sliceCount || baseSlice > parentLayers || sliceCount > parentLayers - baseSlice || sliceCount > UINT32_MAX) return 0;
     v->layersIvar = 0;
+    if (rdna4td_is_msaa(parentKind)) {
+        if (type == RDNA4TD_MTL_2DMS && sliceCount == 1) {
+            v->kind = RDNA4TD_K_2DMS; v->viewType = RDNA4TD_VK_VIEW_2D; return 1;
+        }
+        if (type == RDNA4TD_MTL_2DMSARRAY) {
+            v->kind = RDNA4TD_K_2DMSARRAY; v->layersIvar = (unsigned)sliceCount; v->viewType = RDNA4TD_VK_VIEW_2D_ARRAY; return 1;
+        }
+        return 0;
+    }
+    if (parentKind != RDNA4TD_K_2D && !rdna4td_is_layered2d(parentKind)) return 0;
     if (type == RDNA4TD_MTL_2D && sliceCount == 1) {
         v->kind = RDNA4TD_K_2D; v->viewType = RDNA4TD_VK_VIEW_2D; return 1;
     }
@@ -126,6 +138,47 @@ static inline int rdna4td_view_map(unsigned parentKind, unsigned parentLayers, u
     }
     return 0;
 }
+
+// MTLPixelFormat values for sRGB/UNORM twin pairs (asserted in garnet_textures.m).
+enum {
+    RDNA4TD_PF_RGBA8_UNORM = 70, RDNA4TD_PF_RGBA8_SRGB = 71,
+    RDNA4TD_PF_BGRA8_UNORM = 80, RDNA4TD_PF_BGRA8_SRGB = 81,
+    RDNA4TD_PF_BC1_RGBA = 130, RDNA4TD_PF_BC1_RGBA_SRGB = 131,
+    RDNA4TD_PF_BC2_RGBA = 132, RDNA4TD_PF_BC2_RGBA_SRGB = 133,
+    RDNA4TD_PF_BC3_RGBA = 134, RDNA4TD_PF_BC3_RGBA_SRGB = 135,
+    RDNA4TD_PF_BC7_UNORM = 152, RDNA4TD_PF_BC7_SRGB = 153
+};
+static inline unsigned long rdna4td_srgb_twin(unsigned long pf) {
+    switch (pf) {
+    case RDNA4TD_PF_RGBA8_UNORM: return RDNA4TD_PF_RGBA8_SRGB;
+    case RDNA4TD_PF_RGBA8_SRGB:  return RDNA4TD_PF_RGBA8_UNORM;
+    case RDNA4TD_PF_BGRA8_UNORM: return RDNA4TD_PF_BGRA8_SRGB;
+    case RDNA4TD_PF_BGRA8_SRGB:  return RDNA4TD_PF_BGRA8_UNORM;
+    case RDNA4TD_PF_BC1_RGBA:      return RDNA4TD_PF_BC1_RGBA_SRGB;
+    case RDNA4TD_PF_BC1_RGBA_SRGB: return RDNA4TD_PF_BC1_RGBA;
+    case RDNA4TD_PF_BC2_RGBA:      return RDNA4TD_PF_BC2_RGBA_SRGB;
+    case RDNA4TD_PF_BC2_RGBA_SRGB: return RDNA4TD_PF_BC2_RGBA;
+    case RDNA4TD_PF_BC3_RGBA:      return RDNA4TD_PF_BC3_RGBA_SRGB;
+    case RDNA4TD_PF_BC3_RGBA_SRGB: return RDNA4TD_PF_BC3_RGBA;
+    case RDNA4TD_PF_BC7_UNORM: return RDNA4TD_PF_BC7_SRGB;
+    case RDNA4TD_PF_BC7_SRGB:  return RDNA4TD_PF_BC7_UNORM;
+    default: return 0;
+    }
+}
+static inline int rdna4td_has_srgb_twin(unsigned long pf) { return rdna4td_srgb_twin(pf) != 0; }
+static inline int rdna4td_same_srgb_family(unsigned long a, unsigned long b) {
+    return a == b || (a != 0 && rdna4td_srgb_twin(a) == b);
+}
+// Permits same-format views, PixelFormatView views on mutable images, and same-family
+// sRGB<->UNORM views on mutable images (IOSurface/interop textures often omit PixelFormatView);
+// all other format reinterpretation fails closed.
+static inline int rdna4td_view_format_allowed(unsigned long rootPf, unsigned long viewPf,
+                                              unsigned long rootUsage, int imageMutable) {
+    if (rootPf == viewPf) return 1;
+    if (!imageMutable) return 0;
+    if (rootUsage & RDNA4TD_USE_PFV) return 1;
+    return rdna4td_same_srgb_family(rootPf, viewPf);
+}
 // VkImageSubresourceLayers.baseArrayLayer for a Metal slice (3D textures put the depth in the extent: layer 0).
 static inline uint32_t rdna4td_base_layer(int is3D, unsigned long slice) { return is3D ? 0u : (uint32_t)slice; }
 
@@ -138,6 +191,33 @@ static inline int rdna4td_att_view(unsigned kind, unsigned layersIvar, unsigned 
     if (rdna4td_is_layered2d(kind)) { a->viewType = RDNA4TD_VK_VIEW_2D; a->baseLayer = (unsigned)layer; a->layerCount = 1; return 1; }
     a->viewType = kind == RDNA4TD_K_1DARRAY ? RDNA4TD_VK_VIEW_1D_ARRAY : kind == RDNA4TD_K_1D ? RDNA4TD_VK_VIEW_1D : kind == RDNA4TD_K_3D ? RDNA4TD_VK_VIEW_3D : RDNA4TD_VK_VIEW_2D;
     a->baseLayer = 0; a->layerCount = (kind == RDNA4TD_K_1D || kind == RDNA4TD_K_1DARRAY) ? layersIvar : 1; return 1;
+}
+static inline unsigned rdna4td_mip_depth(unsigned depth, unsigned level) {
+    if (!depth || level >= 32u) return 1u;
+    unsigned d = depth >> level;
+    return d ? d : 1u;
+}
+static inline int rdna4td_att_bounds_ok(int is3D, unsigned long levels, unsigned long layers, unsigned long depth,
+                                        unsigned long level, unsigned long slice, unsigned long depthPlane, unsigned long renderLayers) {
+    if (!renderLayers || level >= levels) return 0;
+    if (is3D) {
+        if (slice != 0) return 0;
+        unsigned md = rdna4td_mip_depth((unsigned)depth, (unsigned)level);
+        if (depthPlane >= md || renderLayers > md - depthPlane) return 0;
+        return 1;
+    }
+    if (depthPlane != 0) return 0;
+    if (slice >= layers || renderLayers > layers - slice) return 0;
+    return 1;
+}
+static inline int rdna4td_3d_att_view(unsigned depth, unsigned level, unsigned depthPlane, unsigned layerCount, rdna4td_att_t *a) {
+    if (!a || !layerCount) return 0;
+    unsigned md = rdna4td_mip_depth(depth, level);
+    if (depthPlane >= md || layerCount > md - depthPlane) return 0;
+    a->viewType = layerCount > 1u ? RDNA4TD_VK_VIEW_2D_ARRAY : RDNA4TD_VK_VIEW_2D;
+    a->baseLayer = depthPlane;
+    a->layerCount = layerCount;
+    return 1;
 }
 // Heap sizing: the layer count the pixel bytes are multiplied by.  (The old code: 1DArray = arrayLength, everything else 1.)
 static inline unsigned long rdna4td_heap_layers(unsigned long tt, unsigned long arrayLength) {

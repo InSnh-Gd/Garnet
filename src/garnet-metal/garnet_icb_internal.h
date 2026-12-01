@@ -171,6 +171,7 @@ typedef NS_ENUM(NSUInteger, RDNA4ICBCommandKind) {
     NSUInteger _commandCount;
     NSUInteger _encodedSize;
     _Atomic uint64_t _uid;
+    _Atomic uint32_t _inFlight;
     MTLIndirectCommandBufferDescriptor *_descriptor;
     MTLIndirectCommandType _commandTypes;
     BOOL _isCompute;
