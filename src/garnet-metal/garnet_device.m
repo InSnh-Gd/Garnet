@@ -456,6 +456,11 @@ GARNET_INTERNAL NSData *rdna4_function_reflection_data(id function) {
     return (id<MTLDynamicLibrary>)[[RDNA4DynamicLibrary alloc] initWithDevice:self library:library error:error];
 }
 - (id)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
+#if __has_include(<Metal/MTL4Archive.h>)
+    if (@available(macOS 26.0, *)) {
+        return rdna4_mtl4_archive_new(self, url, error);
+    }
+#endif
     if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorInvalidFile
         userInfo:@{ NSLocalizedDescriptionKey: @"Native Metal 4 archives are unavailable on this device." }];
     RDNA4_ONCE("native MTL4 archive declined");

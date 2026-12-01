@@ -148,6 +148,8 @@
 @interface RDNA4BinaryArchive (GarnetInternalMethods)
 - (BOOL)rdna4StoreEntry:(const rdna4ba_entry_view_t *)view error:(NSError **)error;
 - (BOOL)rdna4LookupKind:(uint32_t)kind keyU64:(uint64_t)keyU64 keySha:(const uint8_t[32])keySha spv0:(NSData **)spv0 meta0:(NSData **)meta0 spv1:(NSData **)spv1 meta1:(NSData **)meta1 vkCache:(NSData **)vkCache;
+- (BOOL)rdna4AddBinaryFunctionWithName:(NSString *)name function:(id<MTLFunction>)function error:(NSError **)error;
+- (NSData *)rdna4SerializePipelinesScriptWithError:(NSError **)error;
 @end
 
 @interface RDNA4DynamicLibrary (GarnetInternalMethods)

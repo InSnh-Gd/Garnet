@@ -90,7 +90,11 @@ static void test_execution_barrier_and_unavailable_stages(void) {
     const VkPipelineStageFlags2 mesh = VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
     const VkPipelineStageFlags2 task = VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
     const VkPipelineStageFlags2 accel = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-    assert(!rdna4mtl4_barrier(1ull << 26, 1ull << 27, 1, 0, &barrier));
+    // MTLStageResourceState (1<<26) is now supported; MTLStageTile (1<<2, M4EX01) and ML (1<<30) stay rejected.
+    assert(rdna4mtl4_barrier(RDNA4MTL4_STAGE_RESOURCE_STATE, RDNA4MTL4_STAGE_DISPATCH, 1, 0, &barrier));
+    assert(barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    assert(!rdna4mtl4_barrier(1ull << 2, 1ull << 27, 1, 0, &barrier));
+    assert(!rdna4mtl4_barrier(1ull << 30, 1ull << 27, 1, 0, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, 1ull << 29, 1, mesh | task, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, (1ull << 3) | (1ull << 4), 1, mesh, &barrier));
     assert(!rdna4mtl4_barrier(1ull << 27, 1ull << 28, 4, 0, &barrier));
@@ -400,6 +404,209 @@ static void test_surface_inflight_tracker(void) {
     assert(tracker.count == 0 && tracker.overflow_count == 0 && tracker.overflow_seq == 0);
 }
 
+static void test_suspending_resuming_render_pass_chains(void) {
+    assert(rdna4mtl4_render_options_valid(0u));
+    assert(rdna4mtl4_render_options_valid(RDNA4MTL4_RENDER_OPT_SUSPENDING));
+    assert(rdna4mtl4_render_options_valid(RDNA4MTL4_RENDER_OPT_RESUMING));
+    assert(rdna4mtl4_render_options_valid(RDNA4MTL4_RENDER_OPT_SUSPENDING | RDNA4MTL4_RENDER_OPT_RESUMING));
+    assert(!rdna4mtl4_render_options_valid(1u << 2));
+
+    // Load/store action preservation across chained render encoders.
+    assert(rdna4mtl4_render_load_action_adjust(RDNA4MTL4_LOAD_CLEAR, RDNA4MTL4_RENDER_OPT_SUSPENDING) == RDNA4MTL4_LOAD_CLEAR);
+    assert(rdna4mtl4_render_load_action_adjust(RDNA4MTL4_LOAD_CLEAR, RDNA4MTL4_RENDER_OPT_RESUMING) == RDNA4MTL4_LOAD_LOAD);
+    assert(rdna4mtl4_render_load_action_adjust(RDNA4MTL4_LOAD_DONT_CARE, RDNA4MTL4_RENDER_OPT_RESUMING) == RDNA4MTL4_LOAD_LOAD);
+    assert(rdna4mtl4_render_load_action_adjust(RDNA4MTL4_LOAD_LOAD, RDNA4MTL4_RENDER_OPT_RESUMING) == RDNA4MTL4_LOAD_LOAD);
+    assert(rdna4mtl4_render_store_action_adjust(RDNA4MTL4_STORE_MULTISAMPLE_RESOLVE, RDNA4MTL4_RENDER_OPT_SUSPENDING) == RDNA4MTL4_STORE_STORE);
+    assert(rdna4mtl4_render_store_action_adjust(RDNA4MTL4_STORE_STORE_AND_RESOLVE, RDNA4MTL4_RENDER_OPT_SUSPENDING) == RDNA4MTL4_STORE_STORE);
+    assert(rdna4mtl4_render_store_action_adjust(RDNA4MTL4_STORE_DONT_CARE, RDNA4MTL4_RENDER_OPT_SUSPENDING) == RDNA4MTL4_STORE_STORE);
+    assert(rdna4mtl4_render_store_action_adjust(RDNA4MTL4_STORE_MULTISAMPLE_RESOLVE, RDNA4MTL4_RENDER_OPT_RESUMING) == RDNA4MTL4_STORE_MULTISAMPLE_RESOLVE);
+
+    // Valid 3-CB chain: Suspending -> (Resuming | Suspending) -> Resuming.
+    rdna4mtl4_render_chain_entry chain3[3] = {{0}, {0}, {0}};
+    assert(rdna4mtl4_render_chain_record_encoder(&chain3[0], false, 0u, 0u)); // compute before suspending is legal
+    assert(rdna4mtl4_render_chain_record_encoder(&chain3[0], true, RDNA4MTL4_RENDER_OPT_SUSPENDING, 0xA11u));
+    assert(rdna4mtl4_render_chain_record_encoder(&chain3[1], true,
+        RDNA4MTL4_RENDER_OPT_RESUMING | RDNA4MTL4_RENDER_OPT_SUSPENDING, 0xA11u));
+    assert(rdna4mtl4_render_chain_record_encoder(&chain3[2], true, RDNA4MTL4_RENDER_OPT_RESUMING, 0xA11u));
+    assert(rdna4mtl4_render_chain_record_encoder(&chain3[2], false, 0u, 0u)); // compute after final resuming is legal
+    assert(rdna4mtl4_render_chain_validate_batch(chain3, 3));
+
+    // Orphan Resuming or trailing unclosed Suspending fails closed.
+    assert(!rdna4mtl4_render_chain_validate_batch(chain3, 2));
+    assert(!rdna4mtl4_render_chain_validate_batch(&chain3[2], 1));
+
+    // Mismatched pass signature between Suspending and Resuming fails closed.
+    rdna4mtl4_render_chain_entry mismatch[2] = {{0}, {0}};
+    assert(rdna4mtl4_render_chain_record_encoder(&mismatch[0], true, RDNA4MTL4_RENDER_OPT_SUSPENDING, 0x111u));
+    assert(rdna4mtl4_render_chain_record_encoder(&mismatch[1], true, RDNA4MTL4_RENDER_OPT_RESUMING, 0x222u));
+    assert(!rdna4mtl4_render_chain_validate_batch(mismatch, 2));
+
+    // Non-render CB interleaved inside suspended render pass fails closed.
+    rdna4mtl4_render_chain_entry interleaved[3] = {{0}, {0}, {0}};
+    assert(rdna4mtl4_render_chain_record_encoder(&interleaved[0], true, RDNA4MTL4_RENDER_OPT_SUSPENDING, 0x555u));
+    assert(rdna4mtl4_render_chain_record_encoder(&interleaved[1], false, 0u, 0u));
+    assert(rdna4mtl4_render_chain_record_encoder(&interleaved[2], true, RDNA4MTL4_RENDER_OPT_RESUMING, 0x555u));
+    assert(!rdna4mtl4_render_chain_validate_batch(interleaved, 3));
+
+    // Per-CB ordering violations fail closed.
+    rdna4mtl4_render_chain_entry bad = {0};
+    assert(rdna4mtl4_render_chain_record_encoder(&bad, true, RDNA4MTL4_RENDER_OPT_SUSPENDING, 0x777u));
+    assert(!rdna4mtl4_render_chain_record_encoder(&bad, false, 0u, 0u));
+    bad = (rdna4mtl4_render_chain_entry){0};
+    assert(rdna4mtl4_render_chain_record_encoder(&bad, false, 0u, 0u));
+    assert(!rdna4mtl4_render_chain_record_encoder(&bad, true, RDNA4MTL4_RENDER_OPT_RESUMING, 0x777u));
+    bad = (rdna4mtl4_render_chain_entry){0};
+    assert(rdna4mtl4_render_chain_record_encoder(&bad, true, RDNA4MTL4_RENDER_OPT_RESUMING, 0x777u));
+    assert(!rdna4mtl4_render_chain_record_encoder(&bad, true, RDNA4MTL4_RENDER_OPT_SUSPENDING, 0x888u));
+}
+
+typedef struct {
+    VkSparseMemoryBind binds[16];
+    size_t count;
+} test_sparse_bind_log;
+
+static bool test_sparse_bind_collect(const VkSparseMemoryBind *b, void *ctx) {
+    test_sparse_bind_log *log = (test_sparse_bind_log *)ctx;
+    if (log->count >= 16u) return false;
+    log->binds[log->count++] = *b;
+    return true;
+}
+
+static void test_placement_sparse_buffer_and_page_rules(void) {
+    // 64 KiB native = 1, 256 KiB = 4 contiguous 64 KiB pages, 16 KiB cleanly rejected.
+    assert(rdna4mtl4_sparse_page_multiplier(RDNA4MTL4_SPARSE_PAGE_DEFAULT) == 1u);
+    assert(rdna4mtl4_sparse_page_multiplier(RDNA4MTL4_SPARSE_PAGE_64) == 1u);
+    assert(rdna4mtl4_sparse_page_multiplier(RDNA4MTL4_SPARSE_PAGE_256) == 4u);
+    assert(rdna4mtl4_sparse_page_multiplier(RDNA4MTL4_SPARSE_PAGE_16) == 0u);
+    assert(rdna4mtl4_sparse_page_multiplier(999) == 0u);
+
+    // Texture op validation: heap required on MAP, optional on UNMAP, bounds/overflow checked.
+    assert(rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, 4u, 2u, 6u, true, 1u));
+    assert(!rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, 4u, 3u, 6u, true, 1u));
+    assert(!rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, 1u, 0u, 6u, false, 1u));
+    assert(rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_UNMAP, 4u, 99u, 0u, false, 1u));
+    assert(rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, 2u, 1u, 12u, true, 4u));
+    assert(!rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, 2u, 2u, 11u, true, 4u));
+
+    // Sparse buffer init rejects 16 KiB page size and zero length.
+    rdna4mtl4_sparse_buf_state b1 = {0}, b2 = {0}, b256 = {0};
+    assert(!rdna4mtl4_sparse_buf_init(&b1, 65536u, RDNA4MTL4_SPARSE_PAGE_16));
+    assert(!rdna4mtl4_sparse_buf_init(&b1, 0u, RDNA4MTL4_SPARSE_PAGE_64));
+    assert(rdna4mtl4_sparse_buf_init(&b1, 8u * 65536u, RDNA4MTL4_SPARSE_PAGE_64));
+    assert(rdna4mtl4_sparse_buf_init(&b2, 8u * 65536u, RDNA4MTL4_SPARSE_PAGE_64));
+    assert(rdna4mtl4_sparse_buf_init(&b256, 512u * 1024u, RDNA4MTL4_SPARSE_PAGE_256));
+    assert(b1.page_count == 8u && b1.page_mult == 1u);
+    assert(b256.page_count == 8u && b256.page_mult == 4u);
+
+    // Map tiles [1..4) contiguously -> coalesces into 1 VkSparseMemoryBind of 3 * 64 KiB.
+    test_sparse_bind_log log = {0};
+    assert(rdna4mtl4_sparse_buf_apply_update(&b1, RDNA4MTL4_SPARSE_MODE_MAP, 1u, 3u, 2u, 16u,
+                                             0x1111u, 0u, 1u, test_sparse_bind_collect, &log));
+    assert(b1.mapped_pages == 3u && log.count == 1u);
+    assert(log.binds[0].resourceOffset == 65536u && log.binds[0].size == 3u * 65536u);
+    assert((uint64_t)(uintptr_t)log.binds[0].memory == 0x1111u && log.binds[0].memoryOffset == 2u * 65536u);
+
+    // Copy [0..5) from b1 to b2 at offset 2 -> produces 3 runs: [unmapped 1], [mapped 3], [unmapped 1].
+    log.count = 0;
+    assert(rdna4mtl4_sparse_buf_apply_copy(&b1, &b2, 0u, 5u, 2u, test_sparse_bind_collect, &log));
+    assert(b2.mapped_pages == 3u && log.count == 3u);
+    assert(log.binds[0].memory == VK_NULL_HANDLE && log.binds[0].size == 65536u);
+    assert((uint64_t)(uintptr_t)log.binds[1].memory == 0x1111u && log.binds[1].resourceOffset == 3u * 65536u &&
+           log.binds[1].size == 3u * 65536u && log.binds[1].memoryOffset == 2u * 65536u);
+    assert(log.binds[2].memory == VK_NULL_HANDLE && log.binds[2].size == 65536u);
+
+    // Overlapping self-copy b1[1..4) -> b1[2..5) preserves original offsets without clobbering.
+    log.count = 0;
+    assert(rdna4mtl4_sparse_buf_apply_copy(&b1, &b1, 1u, 3u, 2u, test_sparse_bind_collect, &log));
+    assert(b1.mapped_pages == 4u && log.count == 1u);
+    assert(b1.pages[2].mem_offset == 2u * 65536u && b1.pages[3].mem_offset == 3u * 65536u &&
+           b1.pages[4].mem_offset == 4u * 65536u);
+
+    // Unmap [2..4) decrements mapped_pages and emits VK_NULL_HANDLE.
+    log.count = 0;
+    assert(rdna4mtl4_sparse_buf_apply_update(&b1, RDNA4MTL4_SPARSE_MODE_UNMAP, 2u, 2u, 0u, 0u,
+                                             0u, 0u, 0u, test_sparse_bind_collect, &log));
+    assert(b1.mapped_pages == 2u && log.count == 1u && log.binds[0].memory == VK_NULL_HANDLE);
+
+    // Mismatched page-size copy (64 KiB vs 256 KiB) fails closed.
+    assert(!rdna4mtl4_sparse_buf_apply_copy(&b1, &b256, 0u, 1u, 0u, test_sparse_bind_collect, &log));
+
+    // 256 KiB logical tile maps 4 contiguous 64 KiB physical pages.
+    log.count = 0;
+    assert(rdna4mtl4_sparse_buf_apply_update(&b256, RDNA4MTL4_SPARSE_MODE_MAP, 1u, 1u, 1u, 8u,
+                                             0x2222u, 0u, 2u, test_sparse_bind_collect, &log));
+    assert(b256.mapped_pages == 4u && log.count == 1u);
+    assert(log.binds[0].resourceOffset == 256u * 1024u && log.binds[0].size == 256u * 1024u &&
+           log.binds[0].memoryOffset == 256u * 1024u);
+
+    // Rollback snapshot restores shadow state identically on simulated vkQueueBindSparse failure.
+    rdna4mtl4_sparse_buf_snapshot snap = {0};
+    const uint64_t prev_mapped = b1.mapped_pages;
+    const rdna4mtl4_sparse_buf_binding prev_p1 = b1.pages[1], prev_p2 = b1.pages[2];
+    assert(rdna4mtl4_sparse_buf_snapshot_take(&b1, 1u, 2u, &snap));
+    log.count = 0;
+    assert(rdna4mtl4_sparse_buf_apply_update(&b1, RDNA4MTL4_SPARSE_MODE_MAP, 1u, 2u, 5u, 16u,
+                                             0x9999u, 0u, 9u, test_sparse_bind_collect, &log));
+    assert(b1.pages[1].mem_handle == 0x9999u && b1.pages[2].mem_handle == 0x9999u);
+    rdna4mtl4_sparse_buf_snapshot_restore(&b1, &snap);
+    rdna4mtl4_sparse_buf_snapshot_free(&snap);
+    assert(b1.mapped_pages == prev_mapped);
+    assert(memcmp(&b1.pages[1], &prev_p1, sizeof(prev_p1)) == 0);
+    assert(memcmp(&b1.pages[2], &prev_p2, sizeof(prev_p2)) == 0);
+
+    // Placement-sparse texture map supports arbitrary heaps and chained A -> B -> C copies + unmap.
+    rdna4mtl4_sparse_tex_placement texA = {0}, texB = {0}, texC = {0};
+    assert(rdna4mtl4_sparse_tex_placement_init(&texA, 8u));
+    assert(rdna4mtl4_sparse_tex_placement_init(&texB, 8u));
+    assert(rdna4mtl4_sparse_tex_placement_init(&texC, 8u));
+    const rdna4mtl4_sparse_buf_binding h1 = {.mem_handle = 0xAAA1u, .mem_offset = 65536u, .heap_tag = 1u, .mapped = 1u};
+    const rdna4mtl4_sparse_buf_binding h2 = {.mem_handle = 0xBBB2u, .mem_offset = 131072u, .heap_tag = 2u, .mapped = 1u};
+    assert(rdna4mtl4_sparse_tex_placement_set(&texA, 0u, h1));
+    assert(rdna4mtl4_sparse_tex_placement_set(&texA, 1u, h2));
+    assert(texA.mapped_count == 2u);
+    // Copy A[0..2) -> B[2..4) -> C[4..6) across distinct backing heaps.
+    for (uint64_t i = 0; i < 2u; ++i) {
+        rdna4mtl4_sparse_buf_binding b = {0};
+        assert(rdna4mtl4_sparse_tex_placement_get(&texA, i, &b));
+        assert(rdna4mtl4_sparse_tex_placement_set(&texB, 2u + i, b));
+    }
+    assert(texB.mapped_count == 2u);
+    for (uint64_t i = 0; i < 2u; ++i) {
+        rdna4mtl4_sparse_buf_binding b = {0};
+        assert(rdna4mtl4_sparse_tex_placement_get(&texB, 2u + i, &b));
+        assert(rdna4mtl4_sparse_tex_placement_set(&texC, 4u + i, b));
+    }
+    assert(texC.mapped_count == 2u);
+    rdna4mtl4_sparse_buf_binding outC = {0};
+    assert(rdna4mtl4_sparse_tex_placement_get(&texC, 4u, &outC) && outC.mem_handle == 0xAAA1u && outC.mem_offset == 65536u);
+    assert(rdna4mtl4_sparse_tex_placement_get(&texC, 5u, &outC) && outC.mem_handle == 0xBBB2u && outC.mem_offset == 131072u);
+    // Unmap clears binding and decrements mapped_count cleanly.
+    assert(rdna4mtl4_sparse_tex_placement_set(&texC, 4u, (rdna4mtl4_sparse_buf_binding){0}));
+    assert(texC.mapped_count == 1u && !rdna4mtl4_sparse_tex_placement_get(&texC, 4u, &outC));
+    assert(!rdna4mtl4_sparse_tex_placement_set(&texC, 8u, h1));
+    rdna4mtl4_sparse_tex_placement_destroy(&texA);
+    rdna4mtl4_sparse_tex_placement_destroy(&texB);
+    rdna4mtl4_sparse_tex_placement_destroy(&texC);
+
+    rdna4mtl4_sparse_buf_destroy(&b1);
+    rdna4mtl4_sparse_buf_destroy(&b2);
+    rdna4mtl4_sparse_buf_destroy(&b256);
+}
+
+static void test_indirect_threads_dispatch_helper(void) {
+    uint32_t groups[3] = {0};
+    const rdna4mtl4_dispatch_threads_indirect_args aligned = {{64, 32, 8}, {16, 8, 4}};
+    assert(rdna4mtl4_indirect_threads_to_groups(&aligned, groups));
+    assert(groups[0] == 4u && groups[1] == 4u && groups[2] == 2u);
+
+    const rdna4mtl4_dispatch_threads_indirect_args unaligned = {{65, 1, 0}, {16, 8, 1}};
+    assert(rdna4mtl4_indirect_threads_to_groups(&unaligned, groups));
+    assert(groups[0] == 5u && groups[1] == 1u && groups[2] == 0u);
+
+    const rdna4mtl4_dispatch_threads_indirect_args zero_local = {{64, 32, 1}, {16, 0, 1}};
+    assert(!rdna4mtl4_indirect_threads_to_groups(&zero_local, groups));
+}
+
 int main(void) {
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
@@ -412,6 +619,9 @@ int main(void) {
     test_encoder_family_and_segment_routing();
     test_fence_batch_dependency_plan();
     test_surface_inflight_tracker();
-    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, batch fences, and surface tracking passed");
+    test_suspending_resuming_render_pass_chains();
+    test_placement_sparse_buffer_and_page_rules();
+    test_indirect_threads_dispatch_helper();
+    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, batch fences, surface tracking, Suspending/Resuming chains, placement-sparse, and indirect dispatch passed");
     return 0;
 }

@@ -14,6 +14,7 @@
 #include "garnet_mtl4_counter.h"
 #include "garnet_mtl4_enc.h"
 #include "garnet_arguments_internal.h"
+#include "garnet_sparse_internal.h"
 #include <math.h>
 
 static VkResult rdna4_mtl4_arena_begin(rdna4mtl4_pool * _Nonnull pool, VkDevice _Nonnull device,
@@ -261,6 +262,7 @@ API_AVAILABLE(macos(26.0))
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits;
 - (void)rdna4FailFences:(VkResult)fault;
+- (rdna4mtl4_render_chain_entry)rdna4RenderChain;
 - (rdna4mtl4_family)rdna4CurrentFamily;
 - (nullable RDNA4CommandBuffer *)rdna4SwitchActiveEncoderToGfx:(id<MTL4CommandEncoder>)encoder;
 - (NSString *)rdna4LastQueueFamily;
@@ -270,6 +272,7 @@ API_AVAILABLE(macos(26.0))
 @implementation RDNA4MTL4CommandBuffer {
     RDNA4MTL4CommandAllocator *_allocator;
     rdna4mtl4_command _recording;
+    rdna4mtl4_render_chain_entry _renderChain;
     NSMutableArray<RDNA4ResidencySet *> *_residency;
     NSMutableArray<NSString *> *_debugGroups;
     NSMutableArray *_resources;
@@ -389,6 +392,7 @@ API_AVAILABLE(macos(26.0))
         if (result != VK_SUCCESS)
             [NSException raise:NSInternalInconsistencyException format:@"Cannot begin Metal 4 command buffer (%d)", result];
         _allocator = owner;
+        _renderChain = (rdna4mtl4_render_chain_entry){0};
         [_residency removeAllObjects];
         [_debugGroups removeAllObjects];
         _resources = [NSMutableArray array];
@@ -479,6 +483,10 @@ API_AVAILABLE(macos(26.0))
     }
 }
 
+- (rdna4mtl4_render_chain_entry)rdna4RenderChain {
+    @synchronized (self) { return _renderChain; }
+}
+
 - (void)rdna4Retire:(BOOL)submitted {
     @synchronized (self) {
         if (submitted) {
@@ -537,20 +545,57 @@ API_AVAILABLE(macos(26.0))
     }
 }
 
+API_AVAILABLE(macos(26.0))
+static uint64_t rdna4_mtl4_render_pass_sig(MTL4RenderPassDescriptor *descriptor) {
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    #define RDNA4_FNV_MIX(val) do { h ^= (uint64_t)(val); h *= UINT64_C(0x100000001b3); } while (0)
+    RDNA4_FNV_MIX(descriptor.defaultRasterSampleCount);
+    RDNA4_FNV_MIX(descriptor.renderTargetWidth);
+    RDNA4_FNV_MIX(descriptor.renderTargetHeight);
+    RDNA4_FNV_MIX(descriptor.renderTargetArrayLength);
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+        id<MTLTexture> tex = att.texture;
+        RDNA4_FNV_MIX((uintptr_t)(__bridge void *)tex);
+        RDNA4_FNV_MIX(tex ? (uint64_t)tex.pixelFormat : 0u);
+        RDNA4_FNV_MIX(att.level);
+        RDNA4_FNV_MIX(att.slice);
+        RDNA4_FNV_MIX(att.depthPlane);
+    }
+    MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
+    RDNA4_FNV_MIX((uintptr_t)(__bridge void *)depth.texture);
+    RDNA4_FNV_MIX(depth.texture ? (uint64_t)depth.texture.pixelFormat : 0u);
+    RDNA4_FNV_MIX(depth.level);
+    RDNA4_FNV_MIX(depth.slice);
+    MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
+    RDNA4_FNV_MIX((uintptr_t)(__bridge void *)stencil.texture);
+    RDNA4_FNV_MIX(stencil.texture ? (uint64_t)stencil.texture.pixelFormat : 0u);
+    RDNA4_FNV_MIX(stencil.level);
+    RDNA4_FNV_MIX(stencil.slice);
+    #undef RDNA4_FNV_MIX
+    return h ? h : 1u;
+}
+
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor {
     return [self renderCommandEncoderWithDescriptor:descriptor options:0];
 }
 
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor
                                                            options:(MTL4RenderEncoderOptions)options {
-    if (options) return nil;
+    if (!descriptor || !rdna4mtl4_render_options_valid((uint64_t)options)) return nil;
     @synchronized (self) {
         if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+        const uint64_t passSig = rdna4_mtl4_render_pass_sig(descriptor);
+        rdna4mtl4_render_chain_entry nextChain = _renderChain;
+        if (!rdna4mtl4_render_chain_record_encoder(&nextChain, true, (uint64_t)options, passSig))
+            return nil;
         const rdna4mtl4_family want = rdna4mtl4_encoder_family(
             rdna4_is_ws() ? 1 : 0, [_allocator rdna4HasComputePool] ? 1 : 0, 1, 0, 0, 0, 0);
         if (![self rdna4EnsureSegmentForFamily:want withRecording:YES]) return nil;
-        id<MTL4RenderCommandEncoder> encoder = rdna4_mtl4_render_encoder(self, _activeRecording, descriptor);
+        id<MTL4RenderCommandEncoder> encoder = rdna4_mtl4_render_encoder(self, _activeRecording, descriptor, options);
+        if (!encoder) return nil;
+        _renderChain = nextChain;
         _encoder = encoder;
         return encoder;
     }
@@ -560,11 +605,16 @@ API_AVAILABLE(macos(26.0))
     @synchronized (self) {
         if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
             [NSException raise:NSInternalInconsistencyException format:@"Metal 4 requires an active recording with no open encoder"];
+        rdna4mtl4_render_chain_entry nextChain = _renderChain;
+        if (!rdna4mtl4_render_chain_record_encoder(&nextChain, false, 0u, 0u))
+            [NSException raise:NSInternalInconsistencyException format:@"Cannot encode compute after a Suspending render pass in the same command buffer"];
         const rdna4mtl4_family want = rdna4mtl4_encoder_family(
             rdna4_is_ws() ? 1 : 0, [_allocator rdna4HasComputePool] ? 1 : 0, 0, 0,
             _residency.count != 0 ? 1 : 0, 0, 0);
         if (![self rdna4EnsureSegmentForFamily:want withRecording:YES]) return nil;
         id<MTL4ComputeCommandEncoder> encoder = rdna4_mtl4_compute_encoder(self, _activeRecording);
+        if (!encoder) return nil;
+        _renderChain = nextChain;
         _encoder = encoder;
         return encoder;
     }
@@ -910,6 +960,17 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
             totalSegments += segCount;
             [batch addObject:(RDNA4MTL4CommandBuffer *)buffer];
         }
+        {
+            NSMutableData *chainData = [NSMutableData dataWithLength:count * sizeof(rdna4mtl4_render_chain_entry)];
+            rdna4mtl4_render_chain_entry *chains = chainData.mutableBytes;
+            for (NSUInteger index = 0; index < count; ++index)
+                chains[index] = [batch[index] rdna4RenderChain];
+            if (!rdna4mtl4_render_chain_validate_batch(chains, count)) {
+                for (RDNA4MTL4CommandBuffer *prepared in batch) [prepared rdna4Unsubmit];
+                [NSException raise:NSInvalidArgumentException
+                            format:@"Metal 4 commit has an unbalanced or mismatched Suspending/Resuming render pass chain"];
+            }
+        }
         size_t totalWaits = 0, totalUpdates = 0;
         NSMutableArray<NSArray<RDNA4FenceCheckpoint *> *> *waitLists = [NSMutableArray arrayWithCapacity:count];
         NSMutableArray<NSArray<RDNA4FenceCheckpoint *> *> *updateLists = [NSMutableArray arrayWithCapacity:count];
@@ -1194,21 +1255,183 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
         if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
     });
 }
+- (void)rdna4DrainRetirementForSparse {
+    // Runs on _work; ensures all prior submitted command buffers on this queue have retired
+    // before vkQueueBindSparse mutates PRT mappings, maintaining strict Metal 4 queue order.
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(_retirement, ^{ dispatch_semaphore_signal(done); });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) != 0)
+        atomic_store(&_fault, VK_TIMEOUT);
+}
+
 - (void)updateTextureMappings:(id<MTLTexture>)texture heap:(nullable id<MTLHeap>)heap
     operations:(const MTL4UpdateSparseTextureMappingOperation[_Nonnull])operations count:(NSUInteger)count {
-    (void)texture; (void)heap; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];
+    if (!count) return;
+    if (!operations || ![texture isKindOfClass:RDNA4SparseTexture.class] || texture.device != _device || !texture.isSparse)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 updateTextureMappings requires a sparse texture on this device"];
+    if (count > RDNA4SP_MAX_BATCH_REGIONS)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 updateTextureMappings count exceeds limit"];
+    uint64_t heapPages = 0u;
+    if (heap && !rdna4_sparse_heap_valid_for_device(heap, _device, &heapPages))
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 updateTextureMappings requires a Private sparse or placement heap on this device"];
+    RDNA4SparseTexture *stex = (RDNA4SparseTexture *)texture;
+    NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
+    for (NSUInteger i = 0; i < count; ++i) {
+        const MTL4UpdateSparseTextureMappingOperation op = operations[i];
+        const rdna4sp_region reg = {
+            .origin = { (uint64_t)op.textureRegion.origin.x, (uint64_t)op.textureRegion.origin.y, (uint64_t)op.textureRegion.origin.z },
+            .size   = { (uint64_t)op.textureRegion.size.width, (uint64_t)op.textureRegion.size.height, (uint64_t)op.textureRegion.size.depth },
+        };
+        const uint64_t mip = (uint64_t)op.textureLevel, slice = (uint64_t)op.textureSlice;
+        if (op.mode != MTLSparseTextureMappingModeMap && op.mode != MTLSparseTextureMappingModeUnmap)
+            [NSException raise:NSInvalidArgumentException format:@"Invalid MTLSparseTextureMappingMode in updateTextureMappings"];
+        if (reg.size.width && reg.size.height && reg.size.depth) {
+            NSError *valErr = nil;
+            if (![stex rdna4ValidateRegions:&reg mipLevels:&mip slices:&slice count:1u mode:op.mode error:&valErr])
+                [NSException raise:NSInvalidArgumentException format:@"Invalid sparse texture region: %@", valErr.localizedDescription];
+            if (heap && op.mode == MTLSparseTextureMappingModeMap) {
+                const uint64_t tiles = reg.size.width * reg.size.height * reg.size.depth;
+                if (!rdna4mtl4_sparse_tex_op_validate(RDNA4MTL4_SPARSE_MODE_MAP, tiles, (uint64_t)op.heapOffset, heapPages, true, 1u))
+                    [NSException raise:NSInvalidArgumentException format:@"Sparse texture heapOffset exceeds heap capacity"];
+            }
+        }
+    }
+    dispatch_async(_work, ^{
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        [self rdna4DrainRetirementForSparse];
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        const MTL4UpdateSparseTextureMappingOperation *ops = opsCopy.bytes;
+        for (NSUInteger i = 0; i < count; ++i) {
+            const MTL4UpdateSparseTextureMappingOperation op = ops[i];
+            const rdna4sp_region reg = {
+                .origin = { (uint64_t)op.textureRegion.origin.x, (uint64_t)op.textureRegion.origin.y, (uint64_t)op.textureRegion.origin.z },
+                .size   = { (uint64_t)op.textureRegion.size.width, (uint64_t)op.textureRegion.size.height, (uint64_t)op.textureRegion.size.depth },
+            };
+            NSError *bindErr = nil;
+            if (![stex rdna4ExecutePlacementTextureUpdate:op.mode region:reg mipLevel:(uint64_t)op.textureLevel
+                                                    slice:(uint64_t)op.textureSlice heap:heap
+                                               heapOffset:(uint64_t)op.heapOffset error:&bindErr]) {
+                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                RDNA4LOG_ERR("Metal 4 updateTextureMappings failed: %s", bindErr.localizedDescription.UTF8String ?: "unknown");
+                break;
+            }
+        }
+    });
 }
+
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination
     operations:(const MTL4CopySparseTextureMappingOperation[_Nonnull])operations count:(NSUInteger)count {
-    (void)source; (void)destination; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];
+    if (!count) return;
+    if (!operations ||
+        ![source isKindOfClass:RDNA4SparseTexture.class] || source.device != _device || !source.isSparse ||
+        ![destination isKindOfClass:RDNA4SparseTexture.class] || destination.device != _device || !destination.isSparse)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyTextureMappings requires sparse textures on this device"];
+    if (count > RDNA4SP_MAX_BATCH_REGIONS)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyTextureMappings count exceeds limit"];
+    RDNA4SparseTexture *srcTex = (RDNA4SparseTexture *)source;
+    RDNA4SparseTexture *dstTex = (RDNA4SparseTexture *)destination;
+    NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
+    dispatch_async(_work, ^{
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        [self rdna4DrainRetirementForSparse];
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        const MTL4CopySparseTextureMappingOperation *ops = opsCopy.bytes;
+        rdna4sp_region *sRegs = (rdna4sp_region *)calloc(count, sizeof(*sRegs));
+        uint64_t *sLvls = (uint64_t *)calloc(count, sizeof(*sLvls));
+        uint64_t *sSls  = (uint64_t *)calloc(count, sizeof(*sSls));
+        rdna4sp_origin *dOrigs = (rdna4sp_origin *)calloc(count, sizeof(*dOrigs));
+        uint64_t *dLvls = (uint64_t *)calloc(count, sizeof(*dLvls));
+        uint64_t *dSls  = (uint64_t *)calloc(count, sizeof(*dSls));
+        if (!sRegs || !sLvls || !sSls || !dOrigs || !dLvls || !dSls) {
+            atomic_store(&self->_fault, VK_ERROR_OUT_OF_HOST_MEMORY);
+        } else {
+            for (NSUInteger i = 0; i < count; ++i) {
+                sRegs[i] = (rdna4sp_region){
+                    .origin = { (uint64_t)ops[i].sourceRegion.origin.x, (uint64_t)ops[i].sourceRegion.origin.y, (uint64_t)ops[i].sourceRegion.origin.z },
+                    .size   = { (uint64_t)ops[i].sourceRegion.size.width, (uint64_t)ops[i].sourceRegion.size.height, (uint64_t)ops[i].sourceRegion.size.depth },
+                };
+                sLvls[i] = (uint64_t)ops[i].sourceLevel;
+                sSls[i]  = (uint64_t)ops[i].sourceSlice;
+                dOrigs[i] = (rdna4sp_origin){ (uint64_t)ops[i].destinationOrigin.x, (uint64_t)ops[i].destinationOrigin.y, (uint64_t)ops[i].destinationOrigin.z };
+                dLvls[i] = (uint64_t)ops[i].destinationLevel;
+                dSls[i]  = (uint64_t)ops[i].destinationSlice;
+            }
+            NSError *copyErr = nil;
+            if (![dstTex rdna4CopySparseMappingsFrom:srcTex srcRegions:sRegs srcLevels:sLvls srcSlices:sSls
+                                          dstOrigins:dOrigs dstLevels:dLvls dstSlices:dSls count:count error:&copyErr]) {
+                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                RDNA4LOG_ERR("Metal 4 copyTextureMappings failed: %s", copyErr.localizedDescription.UTF8String ?: "unknown");
+            }
+        }
+        free(sRegs); free(sLvls); free(sSls); free(dOrigs); free(dLvls); free(dSls);
+    });
 }
+
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer heap:(nullable id<MTLHeap>)heap
     operations:(const MTL4UpdateSparseBufferMappingOperation[_Nonnull])operations count:(NSUInteger)count {
-    (void)buffer; (void)heap; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];
+    if (!count) return;
+    if (!operations || ![buffer isKindOfClass:RDNA4SparseBuffer.class] || buffer.device != _device)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 updateBufferMappings requires a sparse buffer on this device"];
+    if (count > RDNA4SP_MAX_BATCH_REGIONS)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 updateBufferMappings count exceeds limit"];
+    RDNA4SparseBuffer *sbuf = (RDNA4SparseBuffer *)buffer;
+    for (NSUInteger i = 0; i < count; ++i) {
+        NSError *valErr = nil;
+        if (![sbuf rdna4ValidateSparseUpdateMode:operations[i].mode range:operations[i].bufferRange
+                                            heap:heap heapOffset:operations[i].heapOffset error:&valErr])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid sparse buffer mapping: %@", valErr.localizedDescription];
+    }
+    NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
+    dispatch_async(_work, ^{
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        [self rdna4DrainRetirementForSparse];
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        const MTL4UpdateSparseBufferMappingOperation *ops = opsCopy.bytes;
+        for (NSUInteger i = 0; i < count; ++i) {
+            NSError *bindErr = nil;
+            if (![sbuf rdna4UpdateSparseRange:ops[i].bufferRange mode:ops[i].mode
+                                         heap:heap heapOffset:ops[i].heapOffset error:&bindErr]) {
+                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                RDNA4LOG_ERR("Metal 4 updateBufferMappings failed: %s", bindErr.localizedDescription.UTF8String ?: "unknown");
+                break;
+            }
+        }
+    });
 }
+
 - (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)source toBuffer:(id<MTLBuffer>)destination
     operations:(const MTL4CopySparseBufferMappingOperation[_Nonnull])operations count:(NSUInteger)count {
-    (void)source; (void)destination; (void)operations; (void)count; [self doesNotRecognizeSelector:_cmd];
+    if (!count) return;
+    if (!operations ||
+        ![source isKindOfClass:RDNA4SparseBuffer.class] || source.device != _device ||
+        ![destination isKindOfClass:RDNA4SparseBuffer.class] || destination.device != _device)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyBufferMappings requires sparse buffers on this device"];
+    if (count > RDNA4SP_MAX_BATCH_REGIONS)
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyBufferMappings count exceeds limit"];
+    RDNA4SparseBuffer *srcBuf = (RDNA4SparseBuffer *)source;
+    RDNA4SparseBuffer *dstBuf = (RDNA4SparseBuffer *)destination;
+    for (NSUInteger i = 0; i < count; ++i) {
+        NSError *valErr = nil;
+        if (![dstBuf rdna4ValidateSparseCopyFrom:srcBuf sourceRange:operations[i].sourceRange
+                               destinationOffset:operations[i].destinationOffset error:&valErr])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid sparse buffer copy: %@", valErr.localizedDescription];
+    }
+    NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
+    dispatch_async(_work, ^{
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        [self rdna4DrainRetirementForSparse];
+        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        const MTL4CopySparseBufferMappingOperation *ops = opsCopy.bytes;
+        for (NSUInteger i = 0; i < count; ++i) {
+            NSError *copyErr = nil;
+            if (![dstBuf rdna4CopySparseRange:ops[i].sourceRange fromBuffer:srcBuf
+                                     toOffset:ops[i].destinationOffset error:&copyErr]) {
+                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                RDNA4LOG_ERR("Metal 4 copyBufferMappings failed: %s", copyErr.localizedDescription.UTF8String ?: "unknown");
+                break;
+            }
+        }
+    });
 }
 @end
 
@@ -1346,6 +1569,16 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
                                                          error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
     if (!rdna4_mtl4_commands_available(error)) return nil;
     return [[RDNA4MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor error:error];
+}
+
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                                      options:(MTLResourceOptions)options
+                      placementSparsePageSize:(MTLSparsePageSize)placementSparsePageSize API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(NULL)) return nil;
+    NSError *err = nil;
+    id buf = rdna4_sparse_buffer_new(self, length, options, (NSInteger)placementSparsePageSize, &err);
+    if (!buf && err) RDNA4LOG_WARN("newBufferWithLength:placementSparsePageSize: failed: %s", err.localizedDescription.UTF8String ?: "?");
+    return buf;
 }
 
 @end

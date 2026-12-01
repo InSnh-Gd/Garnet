@@ -4,6 +4,12 @@
 
 #if __has_include(<Metal/MTL4Compiler.h>)
 #import <Metal/MTL4Compiler.h>
+#if __has_include(<Metal/MTL4Archive.h>)
+#import <Metal/MTL4Archive.h>
+#endif
+#if __has_include(<Metal/MTL4PipelineDataSetSerializer.h>)
+#import <Metal/MTL4PipelineDataSetSerializer.h>
+#endif
 #import <Metal/MTL4BinaryFunction.h>
 #import <Metal/MTL4BinaryFunctionDescriptor.h>
 #import <Metal/MTL4ComputePipeline.h>
@@ -14,6 +20,8 @@
 
 #include "garnet_tensor_pure.h"
 #include "garnet_pipelines_internal.h"
+#include "garnet_shaders_internal.h"
+#include "garnet_mtl4_enc.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -73,11 +81,40 @@ API_AVAILABLE(macos(26.0))
 @end
 
 API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4Archive : NSObject
+#if __has_include(<Metal/MTL4Archive.h>)
+<MTL4Archive>
+#endif
+@property (copy, atomic, nullable) NSString *label;
+@property (readonly) id<MTLDevice> device;
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device url:(NSURL *)url error:(NSError **)error;
+- (RDNA4BinaryArchive *)rdna4BinaryArchive;
+@end
+
+API_AVAILABLE(macos(26.0))
+@interface RDNA4MTL4PipelineDataSetSerializer : NSObject
+#if __has_include(<Metal/MTL4PipelineDataSetSerializer.h>)
+<MTL4PipelineDataSetSerializer>
+#endif
+@property (copy, atomic, nullable) NSString *label;
+@property (readonly) id<MTLDevice> device;
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                             descriptor:(nullable MTL4PipelineDataSetSerializerDescriptor *)descriptor
+                                  error:(NSError **)error;
+- (void)rdna4RecordComputeDescriptor:(MTLComputePipelineDescriptor *)descriptor;
+- (void)rdna4RecordRenderDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
+- (void)rdna4RecordBinaryFunctionName:(NSString *)name function:(id<MTLFunction>)function;
+- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error;
+- (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error;
+@end
+
+API_AVAILABLE(macos(26.0))
 @interface RDNA4MTL4Compiler : NSObject <MTL4Compiler>
 @property (readonly) id<MTLDevice> device;
 @property (readonly, nullable) NSString *label;
 @property (readonly, nullable) id<MTL4PipelineDataSetSerializer> pipelineDataSetSerializer;
-- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label;
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label
+                    serializer:(nullable RDNA4MTL4PipelineDataSetSerializer *)serializer;
 @end
 
 static id _Nullable rdna4_mtl4_compile_error(NSError **error, NSString *message) {
@@ -141,15 +178,138 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     }
 }
 
+API_AVAILABLE(macos(26.0))
+static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
+    NSArray<id<MTL4Archive>> * _Nullable archives, id<MTLDevice> device, NSError **error) {
+    if (!archives.count) return nil;
+    NSMutableArray<id<MTLBinaryArchive>> *resolved = [NSMutableArray arrayWithCapacity:archives.count];
+    for (id obj in archives) {
+        if (![obj isKindOfClass:RDNA4MTL4Archive.class]) {
+            if (error) *error = rdna4_err(1, @"Metal 4 lookupArchives contains an incompatible archive");
+            return nil;
+        }
+        RDNA4MTL4Archive *arch = (RDNA4MTL4Archive *)obj;
+        if (arch.device != device) {
+            if (error) *error = rdna4_err(1, @"Metal 4 lookupArchives contains an archive from another device");
+            return nil;
+        }
+        [resolved addObject:(id<MTLBinaryArchive>)[arch rdna4BinaryArchive]];
+    }
+    return resolved;
+}
+
+@implementation RDNA4MTL4Archive {
+    RDNA4BinaryArchive *_archive;
+}
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device url:(NSURL *)url error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    if (!device || !url || !url.isFileURL || !url.path.length) {
+        if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorInvalidFile
+            userInfo:@{ NSLocalizedDescriptionKey: @"Metal 4 archive requires a valid local GRBA file URL" }];
+        return nil;
+    }
+    MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
+    desc.url = url;
+    _archive = [[RDNA4BinaryArchive alloc] initWithDevice:device descriptor:desc error:error];
+    if (!_archive) return nil;
+    _device = device;
+    return self;
+}
+- (RDNA4BinaryArchive *)rdna4BinaryArchive { return _archive; }
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                                        error:(NSError **)error {
+    return [self newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
+                                                                        error:(NSError **)error {
+    RDNA4MTL4Compiler *compiler = [[RDNA4MTL4Compiler alloc] initWithDevice:_device label:nil serializer:nil];
+    MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+    opts.lookupArchives = @[(id<MTL4Archive>)self];
+    return [compiler newComputePipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link
+                                       compilerTaskOptions:opts error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                                      error:(NSError **)error {
+    return [self newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:nil error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
+                                                                      error:(NSError **)error {
+    RDNA4MTL4Compiler *compiler = [[RDNA4MTL4Compiler alloc] initWithDevice:_device label:nil serializer:nil];
+    MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+    opts.lookupArchives = @[(id<MTL4Archive>)self];
+    return [compiler newRenderPipelineStateWithDescriptor:descriptor dynamicLinkingDescriptor:link
+                                      compilerTaskOptions:opts error:error];
+}
+- (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
+                                                             error:(NSError **)error {
+    RDNA4MTL4Compiler *compiler = [[RDNA4MTL4Compiler alloc] initWithDevice:_device label:nil serializer:nil];
+    MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+    opts.lookupArchives = @[(id<MTL4Archive>)self];
+    return [compiler newBinaryFunctionWithDescriptor:descriptor compilerTaskOptions:opts error:error];
+}
+@end
+
+@implementation RDNA4MTL4PipelineDataSetSerializer {
+    RDNA4BinaryArchive *_archive;
+    NSUInteger _configuration;
+}
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                             descriptor:(nullable MTL4PipelineDataSetSerializerDescriptor *)descriptor
+                                  error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    if (!device) {
+        if (error) *error = rdna4_err(1, @"Metal 4 pipeline dataset serializer requires a device");
+        return nil;
+    }
+    MTLBinaryArchiveDescriptor *baDesc = [MTLBinaryArchiveDescriptor new];
+    _archive = [[RDNA4BinaryArchive alloc] initWithDevice:device descriptor:baDesc error:error];
+    if (!_archive) return nil;
+    _device = device;
+    _configuration = (descriptor && [descriptor respondsToSelector:@selector(configuration)])
+        ? (NSUInteger)[(id)descriptor configuration] : 0u;
+    return self;
+}
+- (NSUInteger)rdna4Configuration { return _configuration; }
+- (void)rdna4RecordComputeDescriptor:(MTLComputePipelineDescriptor *)descriptor {
+    if (!descriptor) return;
+    NSError *ignored = nil;
+    (void)[_archive addComputePipelineFunctionsWithDescriptor:descriptor error:&ignored];
+}
+- (void)rdna4RecordRenderDescriptor:(MTLRenderPipelineDescriptor *)descriptor {
+    if (!descriptor) return;
+    NSError *ignored = nil;
+    (void)[_archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&ignored];
+}
+- (void)rdna4RecordBinaryFunctionName:(NSString *)name function:(id<MTLFunction>)function {
+    if (!name.length || !function) return;
+    NSError *ignored = nil;
+    (void)[_archive rdna4AddBinaryFunctionWithName:name function:function error:&ignored];
+}
+- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error {
+    return [_archive serializeToURL:url error:error];
+}
+- (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
+    return [_archive rdna4SerializePipelinesScriptWithError:error];
+}
+@end
+
 @implementation RDNA4MTL4Compiler {
     dispatch_queue_t _work;
+    RDNA4MTL4PipelineDataSetSerializer *_serializer;
 }
-- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label {
+- (instancetype)initWithDevice:(id<MTLDevice>)device label:(nullable NSString *)label
+                    serializer:(nullable RDNA4MTL4PipelineDataSetSerializer *)serializer {
     if (!(self = [super init])) return nil;
     _device = device;
     _label = [label copy];
+    _serializer = serializer;
     _work = dispatch_queue_create("garnet.metal4.compiler", DISPATCH_QUEUE_SERIAL);
     return self;
+}
+- (nullable id<MTL4PipelineDataSetSerializer>)pipelineDataSetSerializer {
+    return (id<MTL4PipelineDataSetSerializer>)_serializer;
 }
 
 - (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
@@ -174,9 +334,14 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
     NSUInteger legacyOpts = 0;
-    if (link || options.lookupArchives.count || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts) ||
+    if (link || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts) ||
         descriptor.supportBinaryLinking || rdna4_mtl4_has_static_links(descriptor.staticLinkingDescriptor))
-        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking, archive lookup and shader validation are unavailable");
+        return rdna4_mtl4_compile_error(error, @"Metal 4 compute linking and shader validation are unavailable");
+    NSArray<id<MTLBinaryArchive>> *archives = nil;
+    if (options.lookupArchives.count) {
+        archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
+        if (!archives) return nil;
+    }
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.computeFunctionDescriptor, _device, error);
     if (!function) return nil;
     MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
@@ -186,7 +351,10 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     legacy.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
     legacy.requiredThreadsPerThreadgroup = descriptor.requiredThreadsPerThreadgroup;
     legacy.supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
-    return [_device newComputePipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error];
+    if (archives.count) legacy.binaryArchives = archives;
+    id<MTLComputePipelineState> pso = [_device newComputePipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error];
+    if (pso && _serializer) [_serializer rdna4RecordComputeDescriptor:legacy];
+    return pso;
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
@@ -197,8 +365,13 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
     dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
     NSUInteger legacyOpts = 0;
-    if (link || options.lookupArchives.count || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
-        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking, archive lookup and shader validation are unavailable");
+    if (link || !rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
+        return rdna4_mtl4_compile_error(error, @"Metal 4 render linking and shader validation are unavailable");
+    NSArray<id<MTLBinaryArchive>> *archives = nil;
+    if (options.lookupArchives.count) {
+        archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
+        if (!archives) return nil;
+    }
     if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         MTL4RenderPipelineDescriptor *render = (MTL4RenderPipelineDescriptor *)descriptor;
         if (render.supportVertexBinaryLinking || render.supportFragmentBinaryLinking || render.colorAttachmentMappingState ||
@@ -220,10 +393,13 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
         legacy.maxVertexAmplificationCount = render.maxVertexAmplificationCount ?: 1;
         legacy.inputPrimitiveTopology = render.inputPrimitiveTopology;
         legacy.supportIndirectCommandBuffers = render.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
+        if (archives.count) legacy.binaryArchives = archives;
         rdna4_mtl4_color_attachments(render.colorAttachments, legacy.colorAttachments);
-        return legacyOpts
+        id<MTLRenderPipelineState> pso = legacyOpts
             ? [_device newRenderPipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error]
             : [_device newRenderPipelineStateWithDescriptor:legacy error:error];
+        if (pso && _serializer) [_serializer rdna4RecordRenderDescriptor:legacy];
+        return pso;
     }
     if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         MTL4MeshRenderPipelineDescriptor *mesh = (MTL4MeshRenderPipelineDescriptor *)descriptor;
@@ -270,15 +446,24 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
 }
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
-    if (!descriptor.name.length || options.lookupArchives.count || descriptor.options != MTL4BinaryFunctionOptionNone)
+    if (!descriptor.name.length || descriptor.options != MTL4BinaryFunctionOptionNone)
         return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and standalone kernel options");
+    NSArray<id<MTLBinaryArchive>> *archives = nil;
+    if (options.lookupArchives.count) {
+        archives = rdna4_mtl4_lookup_archives(options.lookupArchives, _device, error);
+        if (!archives) return nil;
+    }
     id<MTLFunction> function = rdna4_mtl4_function(descriptor.functionDescriptor, _device, error);
     if (!function) return nil;
     if (function.functionType != MTLFunctionTypeKernel)
         return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation supports standalone kernels only");
-    id<MTLComputePipelineState> pipeline = [_device newComputePipelineStateWithFunction:function error:error];
+    MTLComputePipelineDescriptor *legacy = [MTLComputePipelineDescriptor new];
+    legacy.computeFunction = function;
+    if (archives.count) legacy.binaryArchives = archives;
+    id<MTLComputePipelineState> pipeline = [_device newComputePipelineStateWithDescriptor:legacy options:0 reflection:NULL error:error];
     if (![pipeline isKindOfClass:RDNA4ComputePipelineState.class] || [(RDNA4ComputePipelineState *)pipeline noop])
         return rdna4_mtl4_compile_error(error, @"Metal 4 binary kernel could not be compiled");
+    if (_serializer) [_serializer rdna4RecordBinaryFunctionName:descriptor.name function:function];
     return [[RDNA4MTL4BinaryFunction alloc] initWithName:descriptor.name pipeline:pipeline];
 }
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
@@ -339,12 +524,34 @@ static void rdna4_mtl4_color_attachments(MTL4RenderPipelineColorAttachmentDescri
 #undef RDNA4_MTL4_BUILD
 @end
 
+#if __has_include(<Metal/MTL4Archive.h>)
+GARNET_INTERNAL id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _Nullable url, NSError * _Nullable * _Nullable error) API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    return [[RDNA4MTL4Archive alloc] initWithDevice:(id<MTLDevice>)device url:url error:error];
+}
+#endif
+
 @implementation GarnetDevice (GarnetMetal4Compiler)
 - (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(26.0)) {
     if (!rdna4_mtl4_commands_available(error)) return nil;
-    if (descriptor.pipelineDataSetSerializer) return rdna4_mtl4_compile_error(error, @"Metal 4 pipeline serialization is unavailable");
-    return [[RDNA4MTL4Compiler alloc] initWithDevice:(id<MTLDevice>)self label:descriptor.label];
+    RDNA4MTL4PipelineDataSetSerializer *serializer = nil;
+    if (descriptor.pipelineDataSetSerializer) {
+        if (![descriptor.pipelineDataSetSerializer isKindOfClass:RDNA4MTL4PipelineDataSetSerializer.class] ||
+            [(RDNA4MTL4PipelineDataSetSerializer *)descriptor.pipelineDataSetSerializer device] != (id<MTLDevice>)self)
+            return rdna4_mtl4_compile_error(error, @"Incompatible Metal 4 pipeline dataset serializer");
+        serializer = (RDNA4MTL4PipelineDataSetSerializer *)descriptor.pipelineDataSetSerializer;
+    }
+    return [[RDNA4MTL4Compiler alloc] initWithDevice:(id<MTLDevice>)self label:descriptor.label serializer:serializer];
 }
+#if __has_include(<Metal/MTL4PipelineDataSetSerializer.h>)
+- (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor
+                                                                                   error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (!rdna4_mtl4_commands_available(error)) return nil;
+    return (id<MTL4PipelineDataSetSerializer>)[[RDNA4MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self
+                                                                                             descriptor:descriptor
+                                                                                                  error:error];
+}
+#endif
 @end
 
 API_AVAILABLE(macos(26.0))
@@ -504,7 +711,37 @@ GARNET_INTERNAL RDNA4Buffer * _Nullable rdna4_mtl4_lookup_tensor(id device, uint
     if (![_backing isAliasable]) [buffers addObject:_backing];
     if (_gpuDescriptor && ![_gpuDescriptor isAliasable]) [buffers addObject:_gpuDescriptor];
 }
+- (BOOL)rdna4CopyInfoForDevice:(id<MTLDevice>)device
+                       backing:(RDNA4Buffer * _Nullable * _Nonnull)backingOut
+                        offset:(NSUInteger *)offsetOut
+                          rank:(size_t *)rankOut
+                     elemBytes:(unsigned *)elemBytesOut
+                       extents:(int64_t[RDNA4_TENSOR_MAX_RANK])extentsOut
+                        layout:(rdna4_tensor_layout *)layoutOut {
+    if ([_backing device] != device || [_backing isAliasable]) return NO;
+    const NSUInteger rank = _descriptor.dimensions.rank;
+    if (rank > RDNA4_TENSOR_MAX_RANK) return NO;
+    for (NSUInteger d = 0; d < rank; ++d)
+        extentsOut[d] = [_descriptor.dimensions extentAtDimensionIndex:d];
+    *backingOut = _backing;
+    *offsetOut = _offset;
+    *rankOut = (size_t)rank;
+    *elemBytesOut = _layout.alignment;
+    *layoutOut = _layout;
+    return YES;
+}
 @end
+
+GARNET_INTERNAL BOOL rdna4_mtl4_tensor_copy_info(
+    id<MTLTensor> tensor, id<MTLDevice> device,
+    RDNA4Buffer * _Nullable * _Nonnull backingOut, NSUInteger *offsetOut,
+    size_t *rankOut, unsigned *elemBytesOut,
+    int64_t extentsOut[RDNA4_TENSOR_MAX_RANK], rdna4_tensor_layout *layoutOut) API_AVAILABLE(macos(26.0)) {
+    if (![tensor isKindOfClass:RDNA4Tensor.class]) return NO;
+    return [(RDNA4Tensor *)tensor rdna4CopyInfoForDevice:device backing:backingOut offset:offsetOut
+                                                    rank:rankOut elemBytes:elemBytesOut
+                                                 extents:extentsOut layout:layoutOut];
+}
 
 API_AVAILABLE(macos(26.0))
 static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSString *message) {

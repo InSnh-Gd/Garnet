@@ -111,4 +111,87 @@ static inline bool rdna4_tensor_copy_slice(size_t rank, const int64_t *shape,
     }
 }
 
+typedef bool (*rdna4_tensor_copy_span_fn)(uint64_t src_offset, uint64_t dst_offset, uint64_t size, void *ctx);
+
+// Plan GPU buffer copy spans for MTL4ComputeCommandEncoder copyFromTensor:toTensor:.
+// Coalesces innermost contiguous dimensions where both source and destination strides are unit-packed,
+// validates rank/type/extents/bounds/overflow, and rejects overlapping ranges on the same backing buffer.
+static inline bool rdna4_tensor_copy_plan(
+    size_t rank, unsigned src_element_bytes, unsigned dst_element_bytes,
+    const int64_t *src_shape, const rdna4_tensor_layout *src_layout, uint64_t src_base_offset,
+    const int64_t *src_origin, const int64_t *src_extent,
+    const int64_t *dst_shape, const rdna4_tensor_layout *dst_layout, uint64_t dst_base_offset,
+    const int64_t *dst_origin, const int64_t *dst_extent,
+    bool same_backing, rdna4_tensor_copy_span_fn emit, void *ctx) {
+    if (rank > RDNA4_TENSOR_MAX_RANK || !src_layout || !dst_layout || !emit) return false;
+    if (src_element_bytes != dst_element_bytes ||
+        (src_element_bytes != 1u && src_element_bytes != 2u && src_element_bytes != 4u))
+        return false;
+    if (src_layout->alignment != src_element_bytes || dst_layout->alignment != dst_element_bytes)
+        return false;
+    if (rank && (!src_shape || !src_origin || !src_extent || !dst_shape || !dst_origin || !dst_extent))
+        return false;
+
+    uint64_t src_off = src_base_offset;
+    uint64_t dst_off = dst_base_offset;
+    uint64_t src_span = src_element_bytes;
+    uint64_t dst_span = dst_element_bytes;
+    for (size_t d = 0; d < rank; ++d) {
+        if (src_extent[d] <= 0 || dst_extent[d] != src_extent[d]) return false;
+        if (src_origin[d] < 0 || src_origin[d] >= src_shape[d] ||
+            src_extent[d] > src_shape[d] - src_origin[d])
+            return false;
+        if (dst_origin[d] < 0 || dst_origin[d] >= dst_shape[d] ||
+            dst_extent[d] > dst_shape[d] - dst_origin[d])
+            return false;
+        const uint64_t s_stride = src_layout->byte_strides[d];
+        const uint64_t d_stride = dst_layout->byte_strides[d];
+        if (!s_stride || !d_stride) return false;
+        if ((uint64_t)src_origin[d] > (UINT64_MAX - src_off) / s_stride) return false;
+        src_off += (uint64_t)src_origin[d] * s_stride;
+        if ((uint64_t)dst_origin[d] > (UINT64_MAX - dst_off) / d_stride) return false;
+        dst_off += (uint64_t)dst_origin[d] * d_stride;
+        const uint64_t steps = (uint64_t)src_extent[d] - 1u;
+        if (steps > (UINT64_MAX - src_span) / s_stride) return false;
+        src_span += steps * s_stride;
+        if (steps > (UINT64_MAX - dst_span) / d_stride) return false;
+        dst_span += steps * d_stride;
+    }
+    if (src_span - 1u > UINT64_MAX - src_off || dst_span - 1u > UINT64_MAX - dst_off)
+        return false;
+    if (same_backing && rdna4_tensor_ranges_overlap(src_off, src_span, dst_off, dst_span))
+        return false;
+
+    // Coalesce innermost dimensions whose byte strides form a single contiguous run on both sides.
+    size_t first_loop_dim = 0;
+    uint64_t run_bytes = src_element_bytes;
+    while (first_loop_dim < rank) {
+        if (src_layout->byte_strides[first_loop_dim] != run_bytes ||
+            dst_layout->byte_strides[first_loop_dim] != run_bytes)
+            break;
+        if ((uint64_t)src_extent[first_loop_dim] > UINT64_MAX / run_bytes) return false;
+        run_bytes *= (uint64_t)src_extent[first_loop_dim];
+        ++first_loop_dim;
+    }
+
+    int64_t index[RDNA4_TENSOR_MAX_RANK] = {0};
+    uint64_t cur_src = src_off;
+    uint64_t cur_dst = dst_off;
+    for (;;) {
+        if (!emit(cur_src, cur_dst, run_bytes, ctx)) return false;
+        size_t d = first_loop_dim;
+        for (; d < rank; ++d) {
+            if (++index[d] < src_extent[d]) {
+                cur_src += src_layout->byte_strides[d];
+                cur_dst += dst_layout->byte_strides[d];
+                break;
+            }
+            index[d] = 0;
+            cur_src -= (uint64_t)(src_extent[d] - 1) * src_layout->byte_strides[d];
+            cur_dst -= (uint64_t)(dst_extent[d] - 1) * dst_layout->byte_strides[d];
+        }
+        if (d == rank) return true;
+    }
+}
+
 #endif

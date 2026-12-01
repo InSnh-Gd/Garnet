@@ -317,7 +317,7 @@ static void test_corruption_and_rejection(const char *tmp_dir) {
     // 3. Version mismatch
     memcpy(mut, orig, olen);
     rdna4ba_put_u32(mut + 4, RDNA4BA_FORMAT_VERSION + 1u);
-    CHECK("reject version 2", rdna4ba_deserialize(mut, olen, &fp, &out) == RDNA4BA_ERR_VERSION, "v2");
+    CHECK("reject unsupported future version", rdna4ba_deserialize(mut, olen, &fp, &out) == RDNA4BA_ERR_VERSION, "v+1");
     rdna4ba_put_u32(mut + 4, 0u);
     CHECK("reject version 0", rdna4ba_deserialize(mut, olen, &fp, &out) == RDNA4BA_ERR_VERSION, "v0");
 
@@ -488,6 +488,143 @@ static void test_large_payload_and_bounds(void) {
     rdna4ba_destroy(&a);
 }
 
+static void test_grba_v2_and_v1_compat(const char *tmp_dir) {
+    (void)tmp_dir;
+    rdna4ba_fingerprint_t fp = make_fp();
+    rdna4ba_archive_t a;
+    rdna4ba_init(&a, &fp);
+
+    uint8_t obj_spv[32], mesh_spv[40], frag_spv[28], bf_spv[24];
+    fill_spv(obj_spv, sizeof obj_spv, 0x11u);
+    fill_spv(mesh_spv, sizeof mesh_spv, 0x22u);
+    fill_spv(frag_spv, sizeof frag_spv, 0x33u);
+    fill_spv(bf_spv, sizeof bf_spv, 0x44u);
+    const char *obj_meta = "{\"stage\":\"object\"}";
+    const char *mesh_meta = "{\"stage\":\"mesh\"}";
+    const char *frag_meta = "{\"stage\":\"fragment\"}";
+    const char *bf_meta = "{\"stage\":\"kernel\",\"binary_fn\":true}";
+
+    // Pack 3-stage mesh primary (object + mesh) and store as RDNA4BA_KIND_MESH with fragment secondary.
+    uint8_t *packed_mesh = NULL;
+    uint32_t packed_mesh_sz = 0u;
+    CHECK("pack 3-stage mesh primary",
+          rdna4ba_mesh_pack_primary(obj_spv, sizeof obj_spv, obj_meta, (uint32_t)strlen(obj_meta),
+                                    mesh_spv, sizeof mesh_spv, mesh_meta, (uint32_t)strlen(mesh_meta),
+                                    &packed_mesh, &packed_mesh_sz) == RDNA4BA_OK && packed_mesh != NULL,
+          "packed %u B", packed_mesh_sz);
+
+    uint8_t k_mesh[32], k_bf[32];
+    rdna4ba_sha256("mesh-v2-key", 11, k_mesh);
+    rdna4ba_sha256("bf-v2-key", 9, k_bf);
+
+    rdna4ba_entry_view_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = RDNA4BA_KIND_MESH;
+    ev.flags = RDNA4BA_ENTRY_F_MESH_OBJECT;
+    ev.key_u64 = rdna4ba_key_u64_from_sha(k_mesh);
+    memcpy(ev.key_sha, k_mesh, 32);
+    ev.spv0 = packed_mesh; ev.spv0_size = packed_mesh_sz;
+    ev.spv1 = frag_spv; ev.spv1_size = sizeof frag_spv;
+    ev.meta1 = frag_meta; ev.meta1_size = (uint32_t)strlen(frag_meta);
+    CHECK("put GRBA v2 mesh entry", rdna4ba_put(&a, &ev) == RDNA4BA_OK, "mesh put");
+
+    // Non-mesh entry with RDNA4BA_ENTRY_F_MESH_OBJECT rejected fail-closed.
+    memset(&ev, 0, sizeof ev);
+    ev.kind = RDNA4BA_KIND_BINARY_FUNCTION;
+    ev.flags = RDNA4BA_ENTRY_F_MESH_OBJECT;
+    ev.key_u64 = rdna4ba_key_u64_from_sha(k_bf);
+    memcpy(ev.key_sha, k_bf, 32);
+    ev.spv0 = bf_spv; ev.spv0_size = sizeof bf_spv;
+    CHECK("reject mesh-object flag on binary function", rdna4ba_put(&a, &ev) == RDNA4BA_ERR_INVALID, "invalid flag");
+
+    // Store valid RDNA4BA_KIND_BINARY_FUNCTION entry.
+    ev.flags = 0u;
+    ev.meta0 = bf_meta; ev.meta0_size = (uint32_t)strlen(bf_meta);
+    CHECK("put GRBA v2 binary_function entry", rdna4ba_put(&a, &ev) == RDNA4BA_OK, "bf put");
+
+    // Serialize GRBA v2 wire and round-trip.
+    uint8_t *wire = NULL;
+    size_t wlen = 0u;
+    CHECK("serialize GRBA v2", rdna4ba_serialize(&a, &wire, &wlen) == RDNA4BA_OK, "len=%zu", wlen);
+    CHECK("wire header version is 2", rdna4ba_get_u32(wire + 4) == RDNA4BA_FORMAT_VERSION_V2, "v2");
+
+    rdna4ba_archive_t r;
+    CHECK("deserialize GRBA v2", rdna4ba_deserialize(wire, wlen, &fp, &r) == RDNA4BA_OK, "ok");
+    const rdna4ba_entry_t *em = rdna4ba_find_by_sha(&r, RDNA4BA_KIND_MESH, k_mesh);
+    CHECK("find mesh entry", em != NULL && (em->flags & RDNA4BA_ENTRY_F_MESH_OBJECT) != 0u, "mesh found");
+    if (em) {
+        rdna4ba_entry_view_t mv = rdna4ba_entry_view(em);
+        rdna4ba_mesh_primary_view_t mp;
+        CHECK("unpack 3-stage mesh primary",
+              rdna4ba_mesh_unpack_primary(mv.spv0, mv.spv0_size, &mp) == RDNA4BA_OK, "unpacked");
+        CHECK("mesh object/mesh/frag bytes match",
+              mp.obj_spv_size == sizeof obj_spv && memcmp(mp.obj_spv, obj_spv, sizeof obj_spv) == 0 &&
+              mp.mesh_spv_size == sizeof mesh_spv && memcmp(mp.mesh_spv, mesh_spv, sizeof mesh_spv) == 0 &&
+              mv.spv1_size == sizeof frag_spv && memcmp(mv.spv1, frag_spv, sizeof frag_spv) == 0,
+              "all 3 stages exact");
+    }
+    const rdna4ba_entry_t *ebf = rdna4ba_find_by_sha(&r, RDNA4BA_KIND_BINARY_FUNCTION, k_bf);
+    CHECK("find binary_function entry", ebf != NULL && ebf->spv0_size == sizeof bf_spv, "bf found");
+
+    // Foreign Apple GPU archive magic ('MTLB') fails closed with RDNA4BA_ERR_MAGIC.
+    uint8_t foreign[sizeof(rdna4ba_header_t)] = {'M', 'T', 'L', 'B'};
+    rdna4ba_archive_t bad;
+    CHECK("reject foreign Apple MTLB archive",
+          rdna4ba_deserialize(foreign, sizeof foreign, &fp, &bad) == RDNA4BA_ERR_MAGIC, "magic rejected");
+
+    // Backward-compatible v1 read: downgrade a v1-compatible compute archive header to version 1 + recompute CRC.
+    rdna4ba_archive_t v1src;
+    rdna4ba_init(&v1src, &fp);
+    uint8_t k_c[32];
+    rdna4ba_sha256("v1-compute", 10, k_c);
+    memset(&ev, 0, sizeof ev);
+    ev.kind = RDNA4BA_KIND_COMPUTE;
+    ev.key_u64 = rdna4ba_key_u64_from_sha(k_c);
+    memcpy(ev.key_sha, k_c, 32);
+    ev.spv0 = bf_spv; ev.spv0_size = sizeof bf_spv;
+    CHECK("put compute for v1 compat", rdna4ba_put(&v1src, &ev) == RDNA4BA_OK, "ok");
+    uint8_t *v1wire = NULL;
+    size_t v1len = 0u;
+    CHECK("serialize for v1 compat", rdna4ba_serialize(&v1src, &v1wire, &v1len) == RDNA4BA_OK, "ok");
+    rdna4ba_put_u32(v1wire + 4, RDNA4BA_FORMAT_VERSION_V1);
+    rdna4ba_put_u32(v1wire + offsetof(rdna4ba_header_t, archive_crc32), rdna4ba_compute_archive_crc(v1wire, v1len));
+    rdna4ba_archive_t v1out;
+    CHECK("deserialize legacy GRBA v1 archive", rdna4ba_deserialize(v1wire, v1len, &fp, &v1out) == RDNA4BA_OK, "v1 ok");
+    CHECK("legacy v1 entry readable", rdna4ba_find_by_sha(&v1out, RDNA4BA_KIND_COMPUTE, k_c) != NULL, "v1 found");
+    rdna4ba_destroy(&v1out);
+    free(v1wire);
+    rdna4ba_destroy(&v1src);
+
+    // v1 archive header carrying v2-only mesh kind MUST be rejected.
+    uint8_t *badv1 = (uint8_t *)malloc(wlen);
+    memcpy(badv1, wire, wlen);
+    rdna4ba_put_u32(badv1 + 4, RDNA4BA_FORMAT_VERSION_V1);
+    rdna4ba_put_u32(badv1 + offsetof(rdna4ba_header_t, archive_crc32), rdna4ba_compute_archive_crc(badv1, wlen));
+    CHECK("reject v1 header containing v2-only mesh kind",
+          rdna4ba_deserialize(badv1, wlen, &fp, &bad) == RDNA4BA_ERR_HEADER, "v1 strict");
+    free(badv1);
+
+    // Deterministic JSON pipeline script export.
+    char *script1 = NULL, *script2 = NULL;
+    size_t slen1 = 0u, slen2 = 0u;
+    CHECK("serialize pipelines script", rdna4ba_serialize_pipelines_script(&r, &script1, &slen1) == RDNA4BA_OK, "len=%zu", slen1);
+    CHECK("serialize pipelines script deterministic",
+          rdna4ba_serialize_pipelines_script(&r, &script2, &slen2) == RDNA4BA_OK &&
+          slen1 == slen2 && memcmp(script1, script2, slen1) == 0, "byte-identical");
+    CHECK("script contains GRBA v2 JSON and both kinds",
+          script1 && slen1 > 32u && script1[0] == '{' && script1[slen1 - 1u] == '}' &&
+          strstr(script1, "\"format\":\"GRBA\"") != NULL &&
+          strstr(script1, "\"version\":2") != NULL &&
+          strstr(script1, "\"kind\":\"mesh\"") != NULL &&
+          strstr(script1, "\"kind\":\"binary_function\"") != NULL, "valid JSON");
+    free(script1);
+    free(script2);
+    free(packed_mesh);
+    free(wire);
+    rdna4ba_destroy(&r);
+    rdna4ba_destroy(&a);
+}
+
 int main(void) {
     const char *env_tmp = getenv("TMPDIR");
     char dir_tmpl[512];
@@ -501,6 +638,7 @@ int main(void) {
     test_roundtrip_lookup_update_and_collision(tmp_dir);
     test_corruption_and_rejection(tmp_dir);
     test_large_payload_and_bounds();
+    test_grba_v2_and_v1_compat(tmp_dir);
 
     (void)rmdir(tmp_dir);
     printf("SUMMARY: %d checks, %d failed\n", checks, fails);

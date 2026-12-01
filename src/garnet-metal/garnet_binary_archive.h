@@ -18,7 +18,9 @@
 #include "garnet_crc.h"
 
 #define RDNA4BA_MAGIC             "GRBA"
-#define RDNA4BA_FORMAT_VERSION    UINT32_C(1)
+#define RDNA4BA_FORMAT_VERSION_V1 UINT32_C(1)
+#define RDNA4BA_FORMAT_VERSION_V2 UINT32_C(2)
+#define RDNA4BA_FORMAT_VERSION    RDNA4BA_FORMAT_VERSION_V2
 #define RDNA4BA_ABI_VERSION       UINT32_C(1)
 #define RDNA4BA_SPV_MAGIC         UINT32_C(0x07230203)
 #define RDNA4BA_MAX_ENTRIES       UINT32_C(4096)
@@ -26,14 +28,17 @@
 #define RDNA4BA_MAX_ARCHIVE_BYTES (UINT64_C(256) << 20)
 
 enum {
-    RDNA4BA_KIND_COMPUTE  = 1u,
-    RDNA4BA_KIND_RENDER   = 2u,
-    RDNA4BA_KIND_FUNCTION = 3u,
+    RDNA4BA_KIND_COMPUTE         = 1u,
+    RDNA4BA_KIND_RENDER          = 2u,
+    RDNA4BA_KIND_FUNCTION        = 3u,
+    RDNA4BA_KIND_MESH            = 4u,
+    RDNA4BA_KIND_BINARY_FUNCTION = 5u,
 };
 
-#define RDNA4BA_ENTRY_F_SECONDARY (UINT32_C(1) << 0)
-#define RDNA4BA_ENTRY_F_VK_CACHE  (UINT32_C(1) << 1)
-#define RDNA4BA_ENTRY_F_MASK      (RDNA4BA_ENTRY_F_SECONDARY | RDNA4BA_ENTRY_F_VK_CACHE)
+#define RDNA4BA_ENTRY_F_SECONDARY   (UINT32_C(1) << 0)
+#define RDNA4BA_ENTRY_F_VK_CACHE    (UINT32_C(1) << 1)
+#define RDNA4BA_ENTRY_F_MESH_OBJECT (UINT32_C(1) << 2)
+#define RDNA4BA_ENTRY_F_MASK        (RDNA4BA_ENTRY_F_SECONDARY | RDNA4BA_ENTRY_F_VK_CACHE | RDNA4BA_ENTRY_F_MESH_OBJECT)
 
 typedef enum {
     RDNA4BA_OK = 0,
@@ -284,7 +289,93 @@ typedef struct {
 } rdna4ba_archive_t;
 
 static inline int rdna4ba_kind_ok(uint32_t kind) {
-    return kind == RDNA4BA_KIND_COMPUTE || kind == RDNA4BA_KIND_RENDER || kind == RDNA4BA_KIND_FUNCTION;
+    return kind == RDNA4BA_KIND_COMPUTE || kind == RDNA4BA_KIND_RENDER ||
+           kind == RDNA4BA_KIND_FUNCTION || kind == RDNA4BA_KIND_MESH ||
+           kind == RDNA4BA_KIND_BINARY_FUNCTION;
+}
+
+static inline int rdna4ba_kind_ok_for_version(uint32_t kind, uint32_t format_version) {
+    if (format_version == RDNA4BA_FORMAT_VERSION_V1)
+        return kind == RDNA4BA_KIND_COMPUTE || kind == RDNA4BA_KIND_RENDER || kind == RDNA4BA_KIND_FUNCTION;
+    if (format_version == RDNA4BA_FORMAT_VERSION_V2)
+        return rdna4ba_kind_ok(kind);
+    return 0;
+}
+
+static inline int rdna4ba_kind_supports_secondary(uint32_t kind) {
+    return kind == RDNA4BA_KIND_RENDER || kind == RDNA4BA_KIND_MESH;
+}
+
+static inline const char *rdna4ba_kind_name(uint32_t kind) {
+    switch (kind) {
+    case RDNA4BA_KIND_COMPUTE:         return "compute";
+    case RDNA4BA_KIND_RENDER:          return "render";
+    case RDNA4BA_KIND_FUNCTION:        return "function";
+    case RDNA4BA_KIND_MESH:            return "mesh";
+    case RDNA4BA_KIND_BINARY_FUNCTION: return "binary_function";
+    default:                           return "unknown";
+    }
+}
+
+// Pack optional object+mesh primary payload for RDNA4BA_KIND_MESH (when RDNA4BA_ENTRY_F_MESH_OBJECT is set):
+// [u32 obj_spv_len][u32 obj_meta_len][u32 mesh_spv_len][u32 mesh_meta_len][obj_spv][obj_meta][mesh_spv][mesh_meta].
+static inline rdna4ba_status_t rdna4ba_mesh_pack_primary(
+    const void *obj_spv, uint32_t obj_spv_size,
+    const void *obj_meta, uint32_t obj_meta_size,
+    const void *mesh_spv, uint32_t mesh_spv_size,
+    const void *mesh_meta, uint32_t mesh_meta_size,
+    uint8_t **out_buf, uint32_t *out_size) {
+    if (!out_buf || !out_size) return RDNA4BA_ERR_INVALID;
+    *out_buf = NULL; *out_size = 0u;
+    if (!mesh_spv || !rdna4ba_spv_header_ok(mesh_spv, mesh_spv_size)) return RDNA4BA_ERR_INVALID;
+    if (obj_spv_size && (!obj_spv || !rdna4ba_spv_header_ok(obj_spv, obj_spv_size))) return RDNA4BA_ERR_INVALID;
+    if ((obj_meta_size && !obj_meta) || (mesh_meta_size && !mesh_meta)) return RDNA4BA_ERR_INVALID;
+    const uint64_t total = UINT64_C(16) + obj_spv_size + obj_meta_size + mesh_spv_size + mesh_meta_size;
+    if (total > RDNA4BA_MAX_ENTRY_PAYLOAD || total > UINT32_MAX) return RDNA4BA_ERR_BOUNDS;
+    uint8_t *buf = (uint8_t *)malloc((size_t)total);
+    if (!buf) return RDNA4BA_ERR_OOM;
+    rdna4ba_put_u32(buf + 0, obj_spv_size);
+    rdna4ba_put_u32(buf + 4, obj_meta_size);
+    rdna4ba_put_u32(buf + 8, mesh_spv_size);
+    rdna4ba_put_u32(buf + 12, mesh_meta_size);
+    size_t off = 16u;
+    if (obj_spv_size)   { memcpy(buf + off, obj_spv, obj_spv_size);     off += obj_spv_size; }
+    if (obj_meta_size)  { memcpy(buf + off, obj_meta, obj_meta_size);   off += obj_meta_size; }
+    if (mesh_spv_size)  { memcpy(buf + off, mesh_spv, mesh_spv_size);   off += mesh_spv_size; }
+    if (mesh_meta_size) { memcpy(buf + off, mesh_meta, mesh_meta_size); }
+    *out_buf = buf;
+    *out_size = (uint32_t)total;
+    return RDNA4BA_OK;
+}
+
+typedef struct {
+    const void *obj_spv;   uint32_t obj_spv_size;
+    const void *obj_meta;  uint32_t obj_meta_size;
+    const void *mesh_spv;  uint32_t mesh_spv_size;
+    const void *mesh_meta; uint32_t mesh_meta_size;
+} rdna4ba_mesh_primary_view_t;
+
+static inline rdna4ba_status_t rdna4ba_mesh_unpack_primary(
+    const void *packed, uint32_t packed_size, rdna4ba_mesh_primary_view_t *out) {
+    if (!packed || !out || packed_size < 16u) return RDNA4BA_ERR_TRUNCATED;
+    memset(out, 0, sizeof *out);
+    const uint8_t *p = (const uint8_t *)packed;
+    const uint32_t os = rdna4ba_get_u32(p + 0);
+    const uint32_t om = rdna4ba_get_u32(p + 4);
+    const uint32_t ms = rdna4ba_get_u32(p + 8);
+    const uint32_t mm = rdna4ba_get_u32(p + 12);
+    const uint64_t need = UINT64_C(16) + os + om + ms + mm;
+    if (need != (uint64_t)packed_size) return RDNA4BA_ERR_BOUNDS;
+    size_t off = 16u;
+    if (os) {
+        if (!rdna4ba_spv_header_ok(p + off, os)) return RDNA4BA_ERR_HEADER;
+        out->obj_spv = p + off; out->obj_spv_size = os; off += os;
+    }
+    if (om) { out->obj_meta = p + off; out->obj_meta_size = om; off += om; }
+    if (!ms || !rdna4ba_spv_header_ok(p + off, ms)) return RDNA4BA_ERR_HEADER;
+    out->mesh_spv = p + off; out->mesh_spv_size = ms; off += ms;
+    if (mm) { out->mesh_meta = p + off; out->mesh_meta_size = mm; }
+    return RDNA4BA_OK;
 }
 
 static inline void rdna4ba_init(rdna4ba_archive_t *a, const rdna4ba_fingerprint_t *fp) {
@@ -390,7 +481,9 @@ static inline rdna4ba_status_t rdna4ba_put(rdna4ba_archive_t *a, const rdna4ba_e
         (in->spv1_size && !in->spv1) || (in->meta1_size && !in->meta1) ||
         (in->vk_cache_size && !in->vk_cache))
         return RDNA4BA_ERR_INVALID;
-    if (in->kind != RDNA4BA_KIND_RENDER && (in->spv1_size || in->meta1_size))
+    if (!rdna4ba_kind_supports_secondary(in->kind) && (in->spv1_size || in->meta1_size))
+        return RDNA4BA_ERR_INVALID;
+    if (in->kind != RDNA4BA_KIND_MESH && (in->flags & RDNA4BA_ENTRY_F_MESH_OBJECT))
         return RDNA4BA_ERR_INVALID;
 
     uint64_t psize = (uint64_t)in->spv0_size + (uint64_t)in->meta0_size +
@@ -615,7 +708,9 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
     rdna4ba_decode_header(buf, &h);
 
     if (memcmp(h.magic, RDNA4BA_MAGIC, 4) != 0) return RDNA4BA_ERR_MAGIC;
-    if (h.format_version != RDNA4BA_FORMAT_VERSION) return RDNA4BA_ERR_VERSION;
+    if (h.format_version != RDNA4BA_FORMAT_VERSION_V1 &&
+        h.format_version != RDNA4BA_FORMAT_VERSION_V2)
+        return RDNA4BA_ERR_VERSION;
     if (h.header_size != sizeof(rdna4ba_header_t) ||
         h.entry_size != sizeof(rdna4ba_entry_disk_t) ||
         h.flags != 0u)
@@ -653,13 +748,19 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
         if (st != RDNA4BA_OK) { rdna4ba_destroy(&tmp); return st; }
     }
 
+    const uint32_t allowed_flags = (h.format_version == RDNA4BA_FORMAT_VERSION_V1)
+        ? (RDNA4BA_ENTRY_F_SECONDARY | RDNA4BA_ENTRY_F_VK_CACHE)
+        : RDNA4BA_ENTRY_F_MASK;
     for (uint32_t i = 0; i < h.entry_count; i++) {
         rdna4ba_entry_disk_t d;
         rdna4ba_decode_entry_disk(buf + sizeof(rdna4ba_header_t) + (size_t)i * sizeof(rdna4ba_entry_disk_t), &d);
-        if (!rdna4ba_kind_ok(d.kind) || (d.flags & ~RDNA4BA_ENTRY_F_MASK)) {
+        if (!rdna4ba_kind_ok_for_version(d.kind, h.format_version) || (d.flags & ~allowed_flags)) {
             rdna4ba_destroy(&tmp); return RDNA4BA_ERR_HEADER;
         }
-        if (d.kind != RDNA4BA_KIND_RENDER && (d.spv1_size || d.meta1_size)) {
+        if (!rdna4ba_kind_supports_secondary(d.kind) && (d.spv1_size || d.meta1_size)) {
+            rdna4ba_destroy(&tmp); return RDNA4BA_ERR_HEADER;
+        }
+        if (d.kind != RDNA4BA_KIND_MESH && (d.flags & RDNA4BA_ENTRY_F_MESH_OBJECT)) {
             rdna4ba_destroy(&tmp); return RDNA4BA_ERR_HEADER;
         }
         uint64_t sum = (uint64_t)d.spv0_size + (uint64_t)d.meta0_size +
@@ -788,6 +889,49 @@ static inline rdna4ba_status_t rdna4ba_read_file(const char *path, const rdna4ba
     rdna4ba_status_t st = rdna4ba_deserialize(buf, len, expected_fp, out);
     free(buf);
     return st;
+}
+
+// ---- Deterministic JSON pipeline script export (MTL4PipelineDataSetSerializer) ----
+static inline rdna4ba_status_t rdna4ba_serialize_pipelines_script(const rdna4ba_archive_t *a,
+                                                                  char **out_json, size_t *out_len) {
+    if (!a || !out_json || !out_len) return RDNA4BA_ERR_INVALID;
+    *out_json = NULL; *out_len = 0;
+    // Upper bound per entry: ~220 bytes + header ~256 bytes.
+    const size_t cap = 512u + (size_t)a->count * 256u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return RDNA4BA_ERR_OOM;
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos,
+                     "{\"format\":\"GRBA\",\"version\":%u,\"vendor_id\":%u,\"device_id\":%u,"
+                     "\"driver_version\":%u,\"translator_abi\":%u,\"pipelines\":[",
+                     RDNA4BA_FORMAT_VERSION,
+                     a->fingerprint.vendor_id, a->fingerprint.device_id,
+                     a->fingerprint.driver_version, a->fingerprint.translator_abi_version);
+    if (w < 0 || (size_t)w >= cap - pos) { free(buf); return RDNA4BA_ERR_BOUNDS; }
+    pos += (size_t)w;
+    for (uint32_t i = 0; i < a->count; ++i) {
+        const rdna4ba_entry_t *e = &a->entries[i];
+        char hex[65];
+        static const char kHex[] = "0123456789abcdef";
+        for (int b = 0; b < 32; ++b) {
+            hex[b * 2] = kHex[e->key_sha[b] >> 4];
+            hex[b * 2 + 1] = kHex[e->key_sha[b] & 0xFu];
+        }
+        hex[64] = '\0';
+        w = snprintf(buf + pos, cap - pos,
+                     "%s{\"kind\":\"%s\",\"key_sha256\":\"%s\",\"flags\":%u,"
+                     "\"spv0_bytes\":%u,\"spv1_bytes\":%u,\"vk_cache_bytes\":%u}",
+                     i ? "," : "", rdna4ba_kind_name(e->kind), hex, e->flags,
+                     e->spv0_size, e->spv1_size, e->vk_cache_size);
+        if (w < 0 || (size_t)w >= cap - pos) { free(buf); return RDNA4BA_ERR_BOUNDS; }
+        pos += (size_t)w;
+    }
+    w = snprintf(buf + pos, cap - pos, "]}");
+    if (w < 0 || (size_t)w >= cap - pos) { free(buf); return RDNA4BA_ERR_BOUNDS; }
+    pos += (size_t)w;
+    *out_json = buf;
+    *out_len = pos;
+    return RDNA4BA_OK;
 }
 
 #endif // RDNA4_BINARY_ARCHIVE_H

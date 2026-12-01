@@ -817,6 +817,58 @@ RDNA4_DNR(RDNA4BinaryArchive)
              (__bridge void *)self, count, url.fileSystemRepresentation);
     return YES;
 }
+
+- (BOOL)rdna4AddBinaryFunctionWithName:(NSString *)name function:(id<MTLFunction>)function error:(NSError **)error {
+    if (!name.length || !function) {
+        if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorUnexpectedElement,
+            @"rdna4AddBinaryFunctionWithName: requires a non-empty name and MTLFunction", nil);
+        return NO;
+    }
+    const char *role = function.functionType == MTLFunctionTypeVertex ? "vertex" :
+                       function.functionType == MTLFunctionTypeFragment ? "fragment" :
+                       function.functionType == MTLFunctionTypeKernel ? "kernel" : "function";
+    NSData *spv = nil; NSDictionary *meta = nil; NSString *fname = nil;
+    if (!rdna4_ba_resolve_stage(function, role, &spv, &meta, &fname, error)) return NO;
+    NSData *metaData = nil;
+    if (!rdna4_ba_encode_meta(meta, NO, &metaData, error)) return NO;
+    if (spv.length > RDNA4BA_MAX_ENTRY_PAYLOAD || metaData.length > RDNA4BA_MAX_ENTRY_PAYLOAD) {
+        if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorCompilationFailure,
+            @"Binary function archive payload exceeds entry size limit", nil);
+        return NO;
+    }
+    uint8_t keySha[32];
+    rdna4ba_sha256_ctx sc;
+    rdna4ba_sha256_init(&sc);
+    rdna4ba_sha256_update(&sc, "MTL4BF", 6u);
+    const char *utf8 = name.UTF8String ?: "";
+    rdna4ba_sha256_update_u32(&sc, (uint32_t)strlen(utf8));
+    rdna4ba_sha256_update(&sc, utf8, strlen(utf8));
+    rdna4ba_sha256_update_u32(&sc, (uint32_t)function.functionType);
+    rdna4ba_sha256_final(&sc, keySha);
+    rdna4ba_entry_view_t view;
+    memset(&view, 0, sizeof view);
+    view.kind = RDNA4BA_KIND_BINARY_FUNCTION;
+    view.key_u64 = rdna4ba_key_u64_from_sha(keySha);
+    memcpy(view.key_sha, keySha, 32);
+    view.spv0 = spv.bytes; view.spv0_size = (uint32_t)spv.length;
+    if (metaData.length) { view.meta0 = metaData.bytes; view.meta0_size = (uint32_t)metaData.length; }
+    return [self rdna4StoreEntry:&view error:error];
+}
+
+- (NSData *)rdna4SerializePipelinesScriptWithError:(NSError **)error {
+    char *json = NULL;
+    size_t len = 0u;
+    [_lock lock];
+    rdna4ba_status_t st = rdna4ba_serialize_pipelines_script(&_archive, &json, &len);
+    [_lock unlock];
+    if (st != RDNA4BA_OK || !json) {
+        free(json);
+        if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorCompilationFailure,
+            [NSString stringWithFormat:@"Failed to serialize pipeline script: %s", rdna4ba_status_str(st)], nil);
+        return nil;
+    }
+    return [NSData dataWithBytesNoCopy:json length:len freeWhenDone:YES];
+}
 @end
 
 // ---- Pipeline lookup helpers (compute + render + standalone function) ----

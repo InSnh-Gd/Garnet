@@ -1392,6 +1392,10 @@ typedef VkResult (^GarnetFXRecord)(VkCommandBuffer, const garnet_fx_image_t *, g
 
 // ---- Auto-declared cross-TU ObjC methods for internal classes ----
 
+#if __has_include(<Metal/MTL4Archive.h>)
+GARNET_INTERNAL_EXTERN id _Nullable rdna4_mtl4_archive_new(id _Nonnull device, NSURL * _Nullable url, NSError * _Nullable * _Nullable error);
+#endif
+
 @interface GarnetDevice (GarnetInternalMethods)
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor maxCommandCount:(NSUInteger)maxCommandCount options:(MTLResourceOptions)options;
 - (id)compiler;

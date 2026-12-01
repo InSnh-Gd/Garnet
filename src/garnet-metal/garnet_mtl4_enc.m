@@ -307,6 +307,86 @@ API_AVAILABLE(macos(26.0))
     [(id<MTLComputeCommandEncoder>)_legacy dispatchThreadgroupsWithIndirectBuffer:buffer
         indirectBufferOffset:offset threadsPerThreadgroup:local];
 }
+- (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)address {
+    [self rdna4CheckEncoding];
+    [self rdna4PrepareComputeQueueForDispatch:NO];
+    [self rdna4Bind];
+    VkDeviceSize offset = 0;
+    RDNA4Buffer *buffer = (RDNA4Buffer *)rdna4_mtl4_indirect_buffer(_recording.device, address,
+        sizeof(rdna4mtl4_dispatch_threads_indirect_args), &offset);
+    const uint8_t *mapped = [buffer contents];
+    if (!mapped) {
+        [NSException raise:NSInvalidArgumentException
+                    format:@"Metal 4 dispatchThreadsWithIndirectBuffer requires a CPU-visible indirect arguments buffer"];
+    }
+    rdna4mtl4_dispatch_threads_indirect_args args;
+    memcpy(&args, mapped + offset, sizeof(args));
+    uint32_t groups[3] = {0, 0, 0};
+    if (!rdna4mtl4_indirect_threads_to_groups(&args, groups))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 indirect thread dispatch dimensions"];
+    const MTLSize grid = MTLSizeMake(args.threads_per_grid[0], args.threads_per_grid[1], args.threads_per_grid[2]);
+    const MTLSize local = MTLSizeMake(args.threads_per_threadgroup[0], args.threads_per_threadgroup[1], args.threads_per_threadgroup[2]);
+    [(id<MTLComputeCommandEncoder>)_legacy dispatchThreads:grid threadsPerThreadgroup:local];
+}
+typedef struct {
+    VkCommandBuffer cmd;
+    VkBuffer src;
+    VkBuffer dst;
+} RDNA4MTL4TensorCopyCtx;
+
+static bool rdna4_mtl4_tensor_copy_emit(uint64_t src_off, uint64_t dst_off, uint64_t size, void *vctx) {
+    RDNA4MTL4TensorCopyCtx *ctx = (RDNA4MTL4TensorCopyCtx *)vctx;
+    const VkBufferCopy region = { .srcOffset = (VkDeviceSize)src_off, .dstOffset = (VkDeviceSize)dst_off, .size = (VkDeviceSize)size };
+    vkCmdCopyBuffer(ctx->cmd, ctx->src, ctx->dst, 1u, &region);
+    return true;
+}
+
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions {
+    [self rdna4CheckEncoding];
+    RDNA4Buffer *srcBuf = nil, *dstBuf = nil;
+    NSUInteger srcBase = 0, dstBase = 0;
+    size_t srcRank = 0, dstRank = 0;
+    unsigned srcElem = 0, dstElem = 0;
+    int64_t srcShape[RDNA4_TENSOR_MAX_RANK] = {0}, dstShape[RDNA4_TENSOR_MAX_RANK] = {0};
+    rdna4_tensor_layout srcLay = {0}, dstLay = {0};
+    if (!rdna4_mtl4_tensor_copy_info(sourceTensor, _recording.device, &srcBuf, &srcBase, &srcRank, &srcElem, srcShape, &srcLay) ||
+        !rdna4_mtl4_tensor_copy_info(destinationTensor, _recording.device, &dstBuf, &dstBase, &dstRank, &dstElem, dstShape, &dstLay) ||
+        srcRank != dstRank || [dstBuf rdna4HostReadOnly])
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 copyFromTensor source or destination tensor"];
+    if (srcRank && (!sourceOrigin || !sourceDimensions || !destinationOrigin || !destinationDimensions ||
+        sourceOrigin.rank != srcRank || sourceDimensions.rank != srcRank ||
+        destinationOrigin.rank != srcRank || destinationDimensions.rank != srcRank))
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyFromTensor extents rank mismatch"];
+    int64_t sOrig[RDNA4_TENSOR_MAX_RANK] = {0}, sExt[RDNA4_TENSOR_MAX_RANK] = {0};
+    int64_t dOrig[RDNA4_TENSOR_MAX_RANK] = {0}, dExt[RDNA4_TENSOR_MAX_RANK] = {0};
+    for (size_t d = 0; d < srcRank; ++d) {
+        sOrig[d] = [sourceOrigin extentAtDimensionIndex:d];
+        sExt[d]  = [sourceDimensions extentAtDimensionIndex:d];
+        dOrig[d] = [destinationOrigin extentAtDimensionIndex:d];
+        dExt[d]  = [destinationDimensions extentAtDimensionIndex:d];
+    }
+    const uint64_t vkSrcBase = (uint64_t)[srcBuf rdna4VkOffset] + (uint64_t)srcBase;
+    const uint64_t vkDstBase = (uint64_t)[dstBuf rdna4VkOffset] + (uint64_t)dstBase;
+    const bool sameVk = ([srcBuf vkBuffer] == [dstBuf vkBuffer]);
+    if ([srcBuf rdna4ManagedHasDirty]) (void)[_recording rdna4FlushManagedBuffer:srcBuf endPass:nil];
+    if ([dstBuf rdna4ManagedHasDirty]) (void)[_recording rdna4FlushManagedBuffer:dstBuf endPass:nil];
+    if ([_recording rdna4Error]) return;
+    [_recording rdna4FlushPendingBarrierForTransferPreserveNative:YES];
+    RDNA4MTL4TensorCopyCtx ctx = { .cmd = [_recording vk], .src = [srcBuf vkBuffer], .dst = [dstBuf vkBuffer] };
+    if (!rdna4_tensor_copy_plan(srcRank, srcElem, dstElem,
+                                srcShape, &srcLay, vkSrcBase, sOrig, sExt,
+                                dstShape, &dstLay, vkDstBase, dOrig, dExt,
+                                sameVk, rdna4_mtl4_tensor_copy_emit, &ctx))
+        [NSException raise:NSInvalidArgumentException format:@"Metal 4 copyFromTensor slice out of bounds, mismatched, or overlapping"];
+    [_recording rdna4NotePendingBarrier:GARNET_SEG_DIRTY_TRANSFER];
+    [_recording rdna4RetainEncoded:srcBuf];
+    [_recording rdna4RetainEncoded:dstBuf];
+}
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     [self rdna4CheckEncoding];
     [self rdna4PrepareComputeQueueForDispatch:YES];
@@ -543,13 +623,35 @@ GARNET_INTERNAL id<MTL4ComputeCommandEncoder> _Nullable rdna4_mtl4_compute_encod
 }
 
 GARNET_INTERNAL id<MTL4RenderCommandEncoder> _Nullable rdna4_mtl4_render_encoder(id<RDNA4MTL4EncoderOwner> owner,
-    RDNA4CommandBuffer *recording, MTL4RenderPassDescriptor *descriptor) {
-    if (descriptor.supportColorAttachmentMapping || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
+    RDNA4CommandBuffer *recording, MTL4RenderPassDescriptor *descriptor, MTL4RenderEncoderOptions options) {
+    if (!rdna4mtl4_render_options_valid((uint64_t)options) ||
+        descriptor.supportColorAttachmentMapping || descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
         descriptor.tileWidth || descriptor.tileHeight || descriptor.rasterizationRateMap) return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    for (NSUInteger index = 0; index < 8; ++index) pass.colorAttachments[index] = descriptor.colorAttachments[index];
-    pass.depthAttachment = descriptor.depthAttachment;
-    pass.stencilAttachment = descriptor.stencilAttachment;
+    for (NSUInteger index = 0; index < 8; ++index) {
+        MTLRenderPassColorAttachmentDescriptor *srcAtt = descriptor.colorAttachments[index];
+        MTLRenderPassColorAttachmentDescriptor *dstAtt = [srcAtt copy];
+        if (options && dstAtt.texture) {
+            dstAtt.loadAction = (MTLLoadAction)rdna4mtl4_render_load_action_adjust((uint64_t)dstAtt.loadAction, (uint64_t)options);
+            dstAtt.storeAction = (MTLStoreAction)rdna4mtl4_render_store_action_adjust((uint64_t)dstAtt.storeAction, (uint64_t)options);
+            if (options & RDNA4MTL4_RENDER_OPT_SUSPENDING) dstAtt.resolveTexture = nil;
+        }
+        pass.colorAttachments[index] = dstAtt;
+    }
+    MTLRenderPassDepthAttachmentDescriptor *depthAtt = [descriptor.depthAttachment copy];
+    if (options && depthAtt.texture) {
+        depthAtt.loadAction = (MTLLoadAction)rdna4mtl4_render_load_action_adjust((uint64_t)depthAtt.loadAction, (uint64_t)options);
+        depthAtt.storeAction = (MTLStoreAction)rdna4mtl4_render_store_action_adjust((uint64_t)depthAtt.storeAction, (uint64_t)options);
+        if (options & RDNA4MTL4_RENDER_OPT_SUSPENDING) depthAtt.resolveTexture = nil;
+    }
+    pass.depthAttachment = depthAtt;
+    MTLRenderPassStencilAttachmentDescriptor *stencilAtt = [descriptor.stencilAttachment copy];
+    if (options && stencilAtt.texture) {
+        stencilAtt.loadAction = (MTLLoadAction)rdna4mtl4_render_load_action_adjust((uint64_t)stencilAtt.loadAction, (uint64_t)options);
+        stencilAtt.storeAction = (MTLStoreAction)rdna4mtl4_render_store_action_adjust((uint64_t)stencilAtt.storeAction, (uint64_t)options);
+        if (options & RDNA4MTL4_RENDER_OPT_SUSPENDING) stencilAtt.resolveTexture = nil;
+    }
+    pass.stencilAttachment = stencilAtt;
     pass.defaultRasterSampleCount = descriptor.defaultRasterSampleCount;
     pass.renderTargetWidth = descriptor.renderTargetWidth;
     pass.renderTargetHeight = descriptor.renderTargetHeight;

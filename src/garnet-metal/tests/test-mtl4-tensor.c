@@ -64,6 +64,80 @@ static void test_3d_and_wider_matrix_descriptors(void) {
     }
 }
 
+typedef struct {
+    const uint8_t *src_mem;
+    uint8_t *dst_mem;
+    size_t span_count;
+    uint64_t total_bytes;
+} test_tensor_copy_ctx;
+
+static bool test_tensor_copy_apply(uint64_t src_off, uint64_t dst_off, uint64_t size, void *vctx) {
+    test_tensor_copy_ctx *ctx = (test_tensor_copy_ctx *)vctx;
+    if (ctx->src_mem && ctx->dst_mem) memcpy(ctx->dst_mem + dst_off, ctx->src_mem + src_off, (size_t)size);
+    ++ctx->span_count;
+    ctx->total_bytes += size;
+    return true;
+}
+
+static void test_tensor_gpu_copy_plan(void) {
+    // Rank 0 scalar copy emits one exact element-sized span.
+    rdna4_tensor_layout scalar;
+    assert(rdna4_tensor_plan(0, NULL, NULL, 4, &scalar));
+    uint32_t s0 = 0x12345678u, d0 = 0u;
+    test_tensor_copy_ctx ctx = {(const uint8_t *)&s0, (uint8_t *)&d0, 0, 0};
+    assert(rdna4_tensor_copy_plan(0, 4, 4, NULL, &scalar, 0, NULL, NULL, NULL, &scalar, 0, NULL, NULL,
+                                  false, test_tensor_copy_apply, &ctx));
+    assert(ctx.span_count == 1u && ctx.total_bytes == 4u && d0 == s0);
+
+    // Contiguous 3D tensor copy coalesces into a single vkCmdCopyBuffer span.
+    const int64_t shape3[] = {4, 3, 2};
+    const int64_t zero3[] = {0, 0, 0};
+    rdna4_tensor_layout pack3;
+    assert(rdna4_tensor_plan(3, shape3, NULL, 2, &pack3));
+    uint16_t src3[24], dst3[24] = {0};
+    for (uint16_t i = 0; i < 24; ++i) src3[i] = (uint16_t)(1000u + i);
+    ctx = (test_tensor_copy_ctx){(const uint8_t *)src3, (uint8_t *)dst3, 0, 0};
+    assert(rdna4_tensor_copy_plan(3, 2, 2, shape3, &pack3, 0, zero3, shape3, shape3, &pack3, 0, zero3, shape3,
+                                  false, test_tensor_copy_apply, &ctx));
+    assert(ctx.span_count == 1u && ctx.total_bytes == 48u && !memcmp(src3, dst3, sizeof(src3)));
+
+    // Strided 3D subslice -> packed 3D subslice matches exact element coordinates.
+    const int64_t strided3[] = {1, 6, 24};
+    rdna4_tensor_layout lay_s;
+    assert(rdna4_tensor_plan(3, shape3, strided3, 2, &lay_s));
+    uint16_t sbuf[64] = {0}, dbuf[64] = {0};
+    for (int64_t z = 0; z < 2; ++z)
+        for (int64_t y = 0; y < 3; ++y)
+            for (int64_t x = 0; x < 4; ++x)
+                sbuf[z * 24 + y * 6 + x] = (uint16_t)(z * 100 + y * 10 + x);
+    const int64_t sorig[] = {1, 1, 0}, dorig[] = {0, 0, 0}, ext[] = {2, 2, 2};
+    ctx = (test_tensor_copy_ctx){(const uint8_t *)sbuf, (uint8_t *)dbuf, 0, 0};
+    assert(rdna4_tensor_copy_plan(3, 2, 2, shape3, &lay_s, 0, sorig, ext, shape3, &pack3, 0, dorig, ext,
+                                  false, test_tensor_copy_apply, &ctx));
+    assert(ctx.span_count == 4u && ctx.total_bytes == 16u);
+    for (int64_t z = 0; z < 2; ++z)
+        for (int64_t y = 0; y < 2; ++y)
+            for (int64_t x = 0; x < 2; ++x)
+                assert(dbuf[z * 12 + y * 4 + x] == (uint16_t)(z * 100 + (y + 1) * 10 + (x + 1)));
+
+    // Fail-closed checks: mismatched element size, mismatched extent, OOB, overlap on same backing.
+    const int64_t bad_ext[] = {2, 3, 2};
+    const int64_t oob_orig[] = {3, 1, 0};
+    assert(!rdna4_tensor_copy_plan(3, 2, 4, shape3, &pack3, 0, zero3, shape3, shape3, &pack3, 0, zero3, shape3,
+                                   false, test_tensor_copy_apply, &ctx));
+    assert(!rdna4_tensor_copy_plan(3, 2, 2, shape3, &pack3, 0, zero3, ext, shape3, &pack3, 0, zero3, bad_ext,
+                                   false, test_tensor_copy_apply, &ctx));
+    assert(!rdna4_tensor_copy_plan(3, 2, 2, shape3, &pack3, 0, oob_orig, ext, shape3, &pack3, 0, zero3, ext,
+                                   false, test_tensor_copy_apply, &ctx));
+    assert(!rdna4_tensor_copy_plan(3, 2, 2, shape3, &pack3, 0, zero3, shape3, shape3, &pack3, 16, zero3, shape3,
+                                   true, test_tensor_copy_apply, &ctx));
+    // Non-overlapping regions in the same backing buffer succeed.
+    ctx = (test_tensor_copy_ctx){NULL, NULL, 0, 0};
+    assert(rdna4_tensor_copy_plan(3, 2, 2, shape3, &pack3, 0, zero3, shape3, shape3, &pack3, 48, zero3, shape3,
+                                  true, test_tensor_copy_apply, &ctx));
+    assert(ctx.span_count == 1u && ctx.total_bytes == 48u);
+}
+
 int main(void) {
     rdna4_tensor_layout layout;
     assert(rdna4_tensor_plan(0, NULL, NULL, 4, &layout));
@@ -95,5 +169,6 @@ int main(void) {
     assert(!rdna4_tensor_plan(17, shape, NULL, 1, &layout));
     test_strided_slice();
     test_3d_and_wider_matrix_descriptors();
-    puts("Tensor layout, 3D descriptors, wider matrices, and strided slice copies passed");
+    test_tensor_gpu_copy_plan();
+    puts("Tensor layout, 3D descriptors, wider matrices, strided slices, and GPU tensor copy spans passed");
 }

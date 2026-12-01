@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan_core.h>
 
@@ -190,6 +191,7 @@ enum {
     RDNA4MTL4_STAGE_FRAGMENT = 1u << 1,
     RDNA4MTL4_STAGE_OBJECT = 1u << 3,
     RDNA4MTL4_STAGE_MESH = 1u << 4,
+    RDNA4MTL4_STAGE_RESOURCE_STATE = 1u << 26,
     RDNA4MTL4_STAGE_DISPATCH = 1u << 27,
     RDNA4MTL4_STAGE_BLIT = 1u << 28,
     RDNA4MTL4_STAGE_ACCELERATION_STRUCTURE = 1u << 29,
@@ -211,6 +213,7 @@ static inline VkPipelineStageFlags2 rdna4mtl4_stage_mask(uint64_t stages, VkPipe
             VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT},
         {RDNA4MTL4_STAGE_MESH, VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
             VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT},
+        {RDNA4MTL4_STAGE_RESOURCE_STATE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
         {RDNA4MTL4_STAGE_DISPATCH, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0},
         {RDNA4MTL4_STAGE_BLIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0},
         {RDNA4MTL4_STAGE_ACCELERATION_STRUCTURE, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -451,6 +454,441 @@ static inline bool rdna4mtl4_surface_is_done(const rdna4mtl4_surface_tracker *tr
             return false;
     }
     return true;
+}
+
+// ---- Suspending / Resuming multi-CB render pass chain validation ----
+
+enum {
+    RDNA4MTL4_RENDER_OPT_SUSPENDING = 1u << 0,
+    RDNA4MTL4_RENDER_OPT_RESUMING   = 1u << 1,
+    RDNA4MTL4_RENDER_OPT_VALID_MASK = RDNA4MTL4_RENDER_OPT_SUSPENDING | RDNA4MTL4_RENDER_OPT_RESUMING,
+};
+
+enum {
+    RDNA4MTL4_LOAD_DONT_CARE = 0u,
+    RDNA4MTL4_LOAD_LOAD      = 1u,
+    RDNA4MTL4_LOAD_CLEAR     = 2u,
+};
+
+enum {
+    RDNA4MTL4_STORE_DONT_CARE                  = 0u,
+    RDNA4MTL4_STORE_STORE                      = 1u,
+    RDNA4MTL4_STORE_MULTISAMPLE_RESOLVE        = 2u,
+    RDNA4MTL4_STORE_STORE_AND_RESOLVE          = 3u,
+    RDNA4MTL4_STORE_UNKNOWN                    = 4u,
+};
+
+static inline bool rdna4mtl4_render_options_valid(uint64_t options) {
+    return (options & ~(uint64_t)RDNA4MTL4_RENDER_OPT_VALID_MASK) == 0u;
+}
+
+static inline uint64_t rdna4mtl4_render_load_action_adjust(uint64_t load_action, uint64_t options) {
+    if ((options & RDNA4MTL4_RENDER_OPT_RESUMING) &&
+        (load_action == RDNA4MTL4_LOAD_CLEAR || load_action == RDNA4MTL4_LOAD_DONT_CARE))
+        return RDNA4MTL4_LOAD_LOAD;
+    return load_action;
+}
+
+static inline uint64_t rdna4mtl4_render_store_action_adjust(uint64_t store_action, uint64_t options) {
+    if ((options & RDNA4MTL4_RENDER_OPT_SUSPENDING) &&
+        (store_action == RDNA4MTL4_STORE_DONT_CARE ||
+         store_action == RDNA4MTL4_STORE_MULTISAMPLE_RESOLVE ||
+         store_action == RDNA4MTL4_STORE_STORE_AND_RESOLVE))
+        return RDNA4MTL4_STORE_STORE;
+    return store_action;
+}
+
+typedef struct {
+    uint32_t encoder_count;
+    uint32_t first_options;
+    uint32_t last_options;
+    uint64_t first_pass_sig;
+    uint64_t last_pass_sig;
+    bool has_non_render;
+    bool invalid;
+} rdna4mtl4_render_chain_entry;
+
+static inline bool rdna4mtl4_render_chain_record_encoder(rdna4mtl4_render_chain_entry *entry,
+                                                         bool is_render, uint64_t options,
+                                                         uint64_t pass_sig) {
+    if (!entry) return false;
+    if (!is_render) {
+        if (entry->encoder_count > 0 && (entry->last_options & RDNA4MTL4_RENDER_OPT_SUSPENDING)) {
+            entry->invalid = true;
+            return false;
+        }
+        entry->has_non_render = true;
+        ++entry->encoder_count;
+        entry->last_options = 0u;
+        entry->last_pass_sig = 0u;
+        return true;
+    }
+    if (!rdna4mtl4_render_options_valid(options)) {
+        entry->invalid = true;
+        return false;
+    }
+    const bool resuming = (options & RDNA4MTL4_RENDER_OPT_RESUMING) != 0u;
+    const bool suspending = (options & RDNA4MTL4_RENDER_OPT_SUSPENDING) != 0u;
+    // A Resuming render pass must be the very first encoder in its command buffer.
+    if (resuming && entry->encoder_count > 0) {
+        entry->invalid = true;
+        return false;
+    }
+    // No encoder may follow a Suspending render pass inside the same command buffer.
+    if (entry->encoder_count > 0 && (entry->last_options & RDNA4MTL4_RENDER_OPT_SUSPENDING)) {
+        entry->invalid = true;
+        return false;
+    }
+    // Metal 4 forbids mixing a Resuming-only pass and a later Suspending-only pass in one CB
+    // (a middle pass uses Suspending | Resuming on a single encoder).
+    if (suspending && !resuming && (entry->first_options & RDNA4MTL4_RENDER_OPT_RESUMING)) {
+        entry->invalid = true;
+        return false;
+    }
+    if (entry->encoder_count == 0) {
+        entry->first_options = (uint32_t)options;
+        entry->first_pass_sig = pass_sig;
+    }
+    entry->last_options = (uint32_t)options;
+    entry->last_pass_sig = pass_sig;
+    ++entry->encoder_count;
+    return true;
+}
+
+static inline bool rdna4mtl4_render_chain_validate_batch(const rdna4mtl4_render_chain_entry *entries,
+                                                         size_t count) {
+    bool open_pass = false;
+    uint64_t open_sig = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const rdna4mtl4_render_chain_entry *e = &entries[i];
+        if (e->invalid) return false;
+        const bool starts_resuming = e->encoder_count > 0 &&
+            (e->first_options & RDNA4MTL4_RENDER_OPT_RESUMING) != 0u;
+        const bool ends_suspending = e->encoder_count > 0 &&
+            (e->last_options & RDNA4MTL4_RENDER_OPT_SUSPENDING) != 0u;
+        if (open_pass) {
+            // While suspended, the next CB MUST resume the exact same render pass without
+            // intervening empty or non-render CBs.
+            if (!starts_resuming || e->first_pass_sig != open_sig) return false;
+            if (e->encoder_count == 1 && ends_suspending) {
+                // Middle CB: Suspending | Resuming continues the suspended pass.
+                if (e->last_pass_sig != open_sig) return false;
+                continue;
+            }
+            // Resumed pass closes here (possibly opening a new Suspending pass later if valid).
+            open_pass = ends_suspending;
+            open_sig = ends_suspending ? e->last_pass_sig : 0u;
+        } else {
+            if (starts_resuming) return false;
+            if (ends_suspending) {
+                open_pass = true;
+                open_sig = e->last_pass_sig;
+            }
+        }
+    }
+    return !open_pass;
+}
+
+// ---- Indirect thread dispatch helper (MTLDispatchThreadsIndirectArguments) ----
+
+typedef struct {
+    uint32_t threads_per_grid[3];
+    uint32_t threads_per_threadgroup[3];
+} rdna4mtl4_dispatch_threads_indirect_args;
+
+_Static_assert(sizeof(rdna4mtl4_dispatch_threads_indirect_args) == 24u,
+               "MTLDispatchThreadsIndirectArguments size");
+
+static inline bool rdna4mtl4_indirect_threads_to_groups(
+    const rdna4mtl4_dispatch_threads_indirect_args *args, uint32_t out_groups[3]) {
+    if (!args || !out_groups) return false;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t g = args->threads_per_grid[i];
+        const uint32_t l = args->threads_per_threadgroup[i];
+        if (l == 0u) return false;
+        if (g == 0u) {
+            out_groups[i] = 0u;
+        } else {
+            const uint64_t groups = ((uint64_t)g + (uint64_t)l - 1u) / (uint64_t)l;
+            if (groups > UINT32_MAX) return false;
+            out_groups[i] = (uint32_t)groups;
+        }
+    }
+    return true;
+}
+
+// ---- Placement-sparse queue mapping helpers (64 KiB native PRT / 256 KiB = 4x64 KiB) ----
+
+enum {
+    RDNA4MTL4_SPARSE_TILE_BYTES        = 65536u,
+    RDNA4MTL4_SPARSE_MODE_MAP          = 0u,
+    RDNA4MTL4_SPARSE_MODE_UNMAP        = 1u,
+    RDNA4MTL4_SPARSE_PAGE_DEFAULT      = 0,
+    RDNA4MTL4_SPARSE_PAGE_16           = 101,
+    RDNA4MTL4_SPARSE_PAGE_64           = 102,
+    RDNA4MTL4_SPARSE_PAGE_256          = 103,
+    RDNA4MTL4_SPARSE_BUF_MAX_PAGES     = 1048576u, // 64 GiB @ 64 KiB
+};
+
+static inline uint32_t rdna4mtl4_sparse_page_multiplier(int64_t sparse_page_size) {
+    switch (sparse_page_size) {
+    case RDNA4MTL4_SPARSE_PAGE_DEFAULT:
+    case RDNA4MTL4_SPARSE_PAGE_64:
+        return 1u;
+    case RDNA4MTL4_SPARSE_PAGE_256:
+        return 4u;
+    case RDNA4MTL4_SPARSE_PAGE_16:
+    default:
+        return 0u; // 16 KiB and unknown page sizes cleanly rejected on GFX12 PRT
+    }
+}
+
+static inline bool rdna4mtl4_sparse_tex_op_validate(uint32_t mode, uint64_t tile_count,
+                                                    uint64_t heap_offset_tiles,
+                                                    uint64_t heap_total_tiles,
+                                                    bool has_heap, uint32_t page_mult) {
+    if (mode != RDNA4MTL4_SPARSE_MODE_MAP && mode != RDNA4MTL4_SPARSE_MODE_UNMAP) return false;
+    if (!page_mult) return false;
+    if (tile_count == 0u) return true;
+    if (mode == RDNA4MTL4_SPARSE_MODE_UNMAP) return true;
+    if (!has_heap) return false;
+    if (heap_offset_tiles > UINT64_MAX / page_mult || tile_count > UINT64_MAX / page_mult) return false;
+    const uint64_t start_p = heap_offset_tiles * page_mult;
+    const uint64_t count_p = tile_count * page_mult;
+    if (start_p > heap_total_tiles || count_p > heap_total_tiles - start_p) return false;
+    return true;
+}
+
+typedef struct {
+    uint64_t mem_handle;
+    uint64_t mem_offset;
+    uint32_t heap_tag;
+    uint32_t mapped;
+} rdna4mtl4_sparse_buf_binding;
+
+typedef struct {
+    uint64_t page_count;      // total 64 KiB physical pages in buffer
+    uint32_t page_mult;       // 1 for 64 KiB, 4 for 256 KiB logical tiles
+    uint64_t mapped_pages;
+    rdna4mtl4_sparse_buf_binding *pages;
+} rdna4mtl4_sparse_buf_state;
+
+static inline bool rdna4mtl4_sparse_buf_init(rdna4mtl4_sparse_buf_state *state,
+                                             uint64_t byte_length, int64_t sparse_page_size) {
+    if (!state) return false;
+    memset(state, 0, sizeof *state);
+    const uint32_t mult = rdna4mtl4_sparse_page_multiplier(sparse_page_size);
+    if (!mult || !byte_length) return false;
+    const uint64_t tile_bytes = (uint64_t)RDNA4MTL4_SPARSE_TILE_BYTES * mult;
+    if (byte_length > UINT64_MAX - (tile_bytes - 1u)) return false;
+    const uint64_t logical_tiles = (byte_length + tile_bytes - 1u) / tile_bytes;
+    if (!logical_tiles || logical_tiles > RDNA4MTL4_SPARSE_BUF_MAX_PAGES / mult) return false;
+    const uint64_t pages = logical_tiles * mult;
+    state->pages = (rdna4mtl4_sparse_buf_binding *)calloc((size_t)pages, sizeof(*state->pages));
+    if (!state->pages) return false;
+    state->page_count = pages;
+    state->page_mult = mult;
+    return true;
+}
+
+static inline void rdna4mtl4_sparse_buf_destroy(rdna4mtl4_sparse_buf_state *state) {
+    if (!state) return;
+    free(state->pages);
+    memset(state, 0, sizeof *state);
+}
+
+static inline bool rdna4mtl4_sparse_buf_validate_update(const rdna4mtl4_sparse_buf_state *state,
+                                                        uint32_t mode, uint64_t tile_loc,
+                                                        uint64_t tile_len, uint64_t heap_offset_tiles,
+                                                        uint64_t heap_total_64k_pages, bool has_heap) {
+    if (!state || !state->pages || !state->page_mult) return false;
+    if (mode != RDNA4MTL4_SPARSE_MODE_MAP && mode != RDNA4MTL4_SPARSE_MODE_UNMAP) return false;
+    const uint64_t total_logical = state->page_count / state->page_mult;
+    if (tile_loc > total_logical || tile_len > total_logical - tile_loc) return false;
+    return rdna4mtl4_sparse_tex_op_validate(mode, tile_len, heap_offset_tiles,
+                                            heap_total_64k_pages, has_heap, state->page_mult);
+}
+
+static inline bool rdna4mtl4_sparse_buf_validate_copy(const rdna4mtl4_sparse_buf_state *src,
+                                                      const rdna4mtl4_sparse_buf_state *dst,
+                                                      uint64_t src_loc, uint64_t tile_len,
+                                                      uint64_t dst_loc) {
+    if (!src || !dst || !src->pages || !dst->pages || !src->page_mult || src->page_mult != dst->page_mult)
+        return false;
+    const uint64_t src_tiles = src->page_count / src->page_mult;
+    const uint64_t dst_tiles = dst->page_count / dst->page_mult;
+    if (src_loc > src_tiles || tile_len > src_tiles - src_loc) return false;
+    if (dst_loc > dst_tiles || tile_len > dst_tiles - dst_loc) return false;
+    return true;
+}
+
+typedef bool (*rdna4mtl4_sparse_buf_emit_fn)(const VkSparseMemoryBind *bind, void *ctx);
+
+static inline bool rdna4mtl4_sparse_buf_emit_range(const rdna4mtl4_sparse_buf_state *state,
+                                                   uint64_t first_page, uint64_t num_pages,
+                                                   rdna4mtl4_sparse_buf_emit_fn emit, void *ctx) {
+    if (!num_pages) return true;
+    uint64_t run_start = first_page;
+    while (run_start < first_page + num_pages) {
+        const rdna4mtl4_sparse_buf_binding b0 = state->pages[run_start];
+        uint64_t run_len = 1u;
+        while (run_start + run_len < first_page + num_pages) {
+            const rdna4mtl4_sparse_buf_binding bn = state->pages[run_start + run_len];
+            if (bn.mapped != b0.mapped) break;
+            if (b0.mapped && (bn.mem_handle != b0.mem_handle ||
+                bn.mem_offset != b0.mem_offset + run_len * RDNA4MTL4_SPARSE_TILE_BYTES))
+                break;
+            ++run_len;
+        }
+        VkSparseMemoryBind vk = {
+            .resourceOffset = run_start * RDNA4MTL4_SPARSE_TILE_BYTES,
+            .size = run_len * RDNA4MTL4_SPARSE_TILE_BYTES,
+            .memory = b0.mapped ? (VkDeviceMemory)(uintptr_t)b0.mem_handle : VK_NULL_HANDLE,
+            .memoryOffset = b0.mapped ? b0.mem_offset : 0u,
+            .flags = 0u,
+        };
+        if (!emit(&vk, ctx)) return false;
+        run_start += run_len;
+    }
+    return true;
+}
+
+static inline bool rdna4mtl4_sparse_buf_apply_update(rdna4mtl4_sparse_buf_state *state,
+                                                     uint32_t mode, uint64_t tile_loc,
+                                                     uint64_t tile_len, uint64_t heap_offset_tiles,
+                                                     uint64_t heap_total_64k_pages,
+                                                     uint64_t mem_handle, uint64_t heap_base_offset,
+                                                     uint32_t heap_tag,
+                                                     rdna4mtl4_sparse_buf_emit_fn emit, void *ctx) {
+    if (!rdna4mtl4_sparse_buf_validate_update(state, mode, tile_loc, tile_len, heap_offset_tiles,
+                                              heap_total_64k_pages, mem_handle != 0u))
+        return false;
+    if (!tile_len) return true;
+    const uint64_t first_page = tile_loc * state->page_mult;
+    const uint64_t num_pages = tile_len * state->page_mult;
+    const uint64_t heap_first = heap_offset_tiles * state->page_mult;
+    for (uint64_t i = 0; i < num_pages; ++i) {
+        rdna4mtl4_sparse_buf_binding *slot = &state->pages[first_page + i];
+        if (mode == RDNA4MTL4_SPARSE_MODE_MAP) {
+            if (!slot->mapped) ++state->mapped_pages;
+            slot->mem_handle = mem_handle;
+            slot->mem_offset = heap_base_offset + (heap_first + i) * RDNA4MTL4_SPARSE_TILE_BYTES;
+            slot->heap_tag = heap_tag;
+            slot->mapped = 1u;
+        } else {
+            if (slot->mapped && state->mapped_pages > 0u) --state->mapped_pages;
+            *slot = (rdna4mtl4_sparse_buf_binding){0};
+        }
+    }
+    return emit ? rdna4mtl4_sparse_buf_emit_range(state, first_page, num_pages, emit, ctx) : true;
+}
+
+static inline bool rdna4mtl4_sparse_buf_apply_copy(const rdna4mtl4_sparse_buf_state *src,
+                                                   rdna4mtl4_sparse_buf_state *dst,
+                                                   uint64_t src_loc, uint64_t tile_len,
+                                                   uint64_t dst_loc,
+                                                   rdna4mtl4_sparse_buf_emit_fn emit, void *ctx) {
+    if (!rdna4mtl4_sparse_buf_validate_copy(src, dst, src_loc, tile_len, dst_loc)) return false;
+    if (!tile_len) return true;
+    const uint64_t src_first = src_loc * src->page_mult;
+    const uint64_t dst_first = dst_loc * dst->page_mult;
+    const uint64_t num_pages = tile_len * src->page_mult;
+    rdna4mtl4_sparse_buf_binding *snap = (rdna4mtl4_sparse_buf_binding *)malloc((size_t)num_pages * sizeof(*snap));
+    if (!snap) return false;
+    memcpy(snap, src->pages + src_first, (size_t)num_pages * sizeof(*snap));
+    for (uint64_t i = 0; i < num_pages; ++i) {
+        const bool was_mapped = dst->pages[dst_first + i].mapped != 0u;
+        const bool now_mapped = snap[i].mapped != 0u;
+        if (!was_mapped && now_mapped) ++dst->mapped_pages;
+        else if (was_mapped && !now_mapped && dst->mapped_pages > 0u) --dst->mapped_pages;
+        dst->pages[dst_first + i] = snap[i];
+    }
+    free(snap);
+    return emit ? rdna4mtl4_sparse_buf_emit_range(dst, dst_first, num_pages, emit, ctx) : true;
+}
+
+typedef struct {
+    uint64_t first_page;
+    uint64_t num_pages;
+    uint64_t prev_mapped_pages;
+    rdna4mtl4_sparse_buf_binding *saved;
+} rdna4mtl4_sparse_buf_snapshot;
+
+static inline bool rdna4mtl4_sparse_buf_snapshot_take(const rdna4mtl4_sparse_buf_state *state,
+                                                      uint64_t tile_loc, uint64_t tile_len,
+                                                      rdna4mtl4_sparse_buf_snapshot *out) {
+    if (!state || !state->pages || !out) return false;
+    memset(out, 0, sizeof *out);
+    if (!tile_len) {
+        out->prev_mapped_pages = state->mapped_pages;
+        return true;
+    }
+    const uint64_t first = tile_loc * state->page_mult;
+    const uint64_t num = tile_len * state->page_mult;
+    if (first > state->page_count || num > state->page_count - first) return false;
+    out->saved = (rdna4mtl4_sparse_buf_binding *)malloc((size_t)num * sizeof(*out->saved));
+    if (!out->saved) return false;
+    memcpy(out->saved, state->pages + first, (size_t)num * sizeof(*out->saved));
+    out->first_page = first;
+    out->num_pages = num;
+    out->prev_mapped_pages = state->mapped_pages;
+    return true;
+}
+
+static inline void rdna4mtl4_sparse_buf_snapshot_restore(rdna4mtl4_sparse_buf_state *state,
+                                                         rdna4mtl4_sparse_buf_snapshot *snap) {
+    if (!state || !snap) return;
+    if (snap->saved && snap->num_pages && snap->first_page + snap->num_pages <= state->page_count)
+        memcpy(state->pages + snap->first_page, snap->saved, (size_t)snap->num_pages * sizeof(*snap->saved));
+    state->mapped_pages = snap->prev_mapped_pages;
+}
+
+static inline void rdna4mtl4_sparse_buf_snapshot_free(rdna4mtl4_sparse_buf_snapshot *snap) {
+    if (!snap) return;
+    free(snap->saved);
+    memset(snap, 0, sizeof *snap);
+}
+
+// Per-tile placement-sparse binding map for sparse textures mapped against arbitrary heaps
+// (and chained A -> B -> C copyTextureMappingsFromTexture:toTexture:).
+typedef struct {
+    uint64_t tile_count;
+    uint64_t mapped_count;
+    rdna4mtl4_sparse_buf_binding *tiles;
+} rdna4mtl4_sparse_tex_placement;
+
+static inline bool rdna4mtl4_sparse_tex_placement_init(rdna4mtl4_sparse_tex_placement *map, uint64_t tile_count) {
+    if (!map) return false;
+    memset(map, 0, sizeof *map);
+    if (!tile_count) return true;
+    map->tiles = (rdna4mtl4_sparse_buf_binding *)calloc((size_t)tile_count, sizeof(*map->tiles));
+    if (!map->tiles) return false;
+    map->tile_count = tile_count;
+    return true;
+}
+
+static inline void rdna4mtl4_sparse_tex_placement_destroy(rdna4mtl4_sparse_tex_placement *map) {
+    if (!map) return;
+    free(map->tiles);
+    memset(map, 0, sizeof *map);
+}
+
+static inline bool rdna4mtl4_sparse_tex_placement_set(rdna4mtl4_sparse_tex_placement *map, uint64_t idx,
+                                                      rdna4mtl4_sparse_buf_binding binding) {
+    if (!map || !map->tiles || idx >= map->tile_count) return false;
+    const bool was = map->tiles[idx].mapped != 0u;
+    const bool now = binding.mapped != 0u;
+    if (!was && now) ++map->mapped_count;
+    else if (was && !now && map->mapped_count > 0u) --map->mapped_count;
+    map->tiles[idx] = now ? binding : (rdna4mtl4_sparse_buf_binding){0};
+    return true;
+}
+
+static inline bool rdna4mtl4_sparse_tex_placement_get(const rdna4mtl4_sparse_tex_placement *map, uint64_t idx,
+                                                      rdna4mtl4_sparse_buf_binding *out) {
+    if (!map || !map->tiles || idx >= map->tile_count || !out) return false;
+    *out = map->tiles[idx];
+    return out->mapped != 0u;
 }
 
 #endif

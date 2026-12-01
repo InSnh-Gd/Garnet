@@ -31,6 +31,7 @@
 
 @interface RDNA4SparseBackingPool (GarnetInternalMethods)
 - (BOOL)ensureFreeTilesLocked:(uint64_t)need memoryTypeBits:(uint32_t)mtBits error:(NSError **)err;
+- (BOOL)ensureBackedCountLocked:(uint64_t)minBackedTiles memoryTypeBits:(uint32_t)mtBits error:(NSError **)err;
 @end
 
 @interface RDNA4Heap (RDNA4SparseBacking)
@@ -78,7 +79,9 @@
 @interface RDNA4SparseTexture () {
     id _spHeap;
     RDNA4SparseBackingPool *_spPool;
+    NSMutableSet<RDNA4SparseBackingPool *> *_spExtraPools;
     rdna4sp_texture_state _spState;
+    rdna4mtl4_sparse_tex_placement _spPlacement;
     uint32_t _spMemTypeBits;
     pthread_mutex_t _spMu;
     BOOL _spMuInit;
@@ -538,6 +541,19 @@ static BOOL rdna4_sparse_submit_bind(const VkBindSparseInfo *baseInfo, NSError *
     pthread_mutex_unlock(&_mu);
     return ok;
 }
+
+// Caller MUST hold _mu. Ensures physical chunks cover [0, minBackedTiles) for explicit placement heapOffset binds.
+- (BOOL)ensureBackedCountLocked:(uint64_t)minBackedTiles memoryTypeBits:(uint32_t)mtBits error:(NSError **)err {
+    if (minBackedTiles <= _pool.backed_tiles) return YES;
+    if (minBackedTiles > _pool.capacity_tiles) {
+        if (err) *err = rdna4_err(144, [NSString stringWithFormat:@"placement sparse heap offset exceeds capacity (%llu > %u tiles)",
+                                        (unsigned long long)minBackedTiles, _pool.capacity_tiles]);
+        return NO;
+    }
+    const uint64_t needMore = minBackedTiles - _pool.backed_tiles;
+    return [self ensureFreeTilesLocked:(uint64_t)rdna4sp_pool_free_backed(&_pool) + needMore
+                        memoryTypeBits:mtBits error:err];
+}
 @end
 
 @class RDNA4SparseTexture;
@@ -713,6 +729,24 @@ static RDNA4SparseBackingPool *rdna4_heap_sparse_pool(id heap, NSError **err) {
         return [(RDNA4Heap *)heap rdna4SparseBackingPoolWithError:err];
     if (err) *err = rdna4_err(145, @"unsupported heap class for sparse tile backing");
     return nil;
+}
+
+GARNET_INTERNAL BOOL rdna4_sparse_heap_valid_for_device(id heap, id device, uint64_t *total64kPagesOut) {
+    if (total64kPagesOut) *total64kPagesOut = 0u;
+    if (!heap || !device) return NO;
+    if ([heap isKindOfClass:[RDNA4SparseHeap class]]) {
+        RDNA4SparseHeap *sh = (RDNA4SparseHeap *)heap;
+        if ([sh device] != device) return NO;
+        if (total64kPagesOut) *total64kPagesOut = (uint64_t)[sh size] / RDNA4SP_TILE_BYTES;
+        return YES;
+    }
+    if ([heap isKindOfClass:[RDNA4Heap class]]) {
+        RDNA4Heap *rh = (RDNA4Heap *)heap;
+        if ([rh device] != device || [rh storageMode] != MTLStorageModePrivate) return NO;
+        if (total64kPagesOut) *total64kPagesOut = (uint64_t)[rh size] / RDNA4SP_TILE_BYTES;
+        return YES;
+    }
+    return NO;
 }
 
 GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeapDescriptor *d, NSError **err) {
@@ -925,6 +959,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
         rdna4sp_tex_release_all_slots(&_spState, NULL);
     }
     rdna4sp_tex_destroy(&_spState);
+    rdna4mtl4_sparse_tex_placement_destroy(&_spPlacement);
     if (_spMuInit) {
         pthread_mutex_unlock(&_spMu);
         pthread_mutex_destroy(&_spMu);
@@ -937,7 +972,7 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
 - (NSUInteger)allocatedSize {
     if (!_spMuInit) return 0;
     pthread_mutex_lock(&_spMu);
-    uint64_t bytes = _spState.mapped_tile_count * RDNA4SP_TILE_BYTES;
+    uint64_t bytes = (_spState.mapped_tile_count + _spPlacement.mapped_count) * RDNA4SP_TILE_BYTES;
     pthread_mutex_unlock(&_spMu);
     return (NSUInteger)bytes;
 }
@@ -1071,6 +1106,25 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
     pthread_mutex_lock(pmu);
     if (ok) {
         rdna4sp_plan_commit(&plan, [_spPool pool]);
+        if (_spPlacement.tiles) {
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t ml = (uint32_t)mips[i], sl = (uint32_t)slices[i];
+                if (ml >= _spState.layout.mip_tail_first_lod) continue;
+                const rdna4sp_region r = regions[i];
+                for (uint64_t dz = 0; dz < r.size.depth; ++dz) {
+                    for (uint64_t dy = 0; dy < r.size.height; ++dy) {
+                        for (uint64_t dx = 0; dx < r.size.width; ++dx) {
+                            uint64_t idx = 0u;
+                            if (rdna4sp_tex_tile_index(&_spState, sl, ml,
+                                                       (uint32_t)(r.origin.x + dx),
+                                                       (uint32_t)(r.origin.y + dy),
+                                                       (uint32_t)(r.origin.z + dz), &idx))
+                                (void)rdna4mtl4_sparse_tex_placement_set(&_spPlacement, idx, (rdna4mtl4_sparse_buf_binding){0});
+                        }
+                    }
+                }
+            }
+        }
     } else if (!unresolved) {
         rdna4sp_plan_rollback(&plan, &_spState, [_spPool pool]);
     } else {
@@ -1085,7 +1139,744 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
     rdna4sp_plan_destroy(&plan);
     return ok;
 }
+
+- (BOOL)rdna4ExecutePlacementTextureUpdate:(MTLSparseTextureMappingMode)mode
+                                    region:(rdna4sp_region)region
+                                  mipLevel:(uint64_t)mipLevel
+                                     slice:(uint64_t)slice
+                                      heap:(id)heap
+                                heapOffset:(uint64_t)heapOffset
+                                     error:(NSError **)err {
+    if (!region.size.width || !region.size.height || !region.size.depth) return YES;
+    if (_img == VK_NULL_HANDLE) {
+        if (err) *err = rdna4_err(149, @"sparse texture has no live Vulkan image");
+        return NO;
+    }
+    if (mode == MTLSparseTextureMappingModeUnmap) {
+        const char *why = NULL;
+        pthread_mutex_lock(&_spMu);
+        uint64_t needed = 0u;
+        int rc = rdna4sp_count_needed_tiles(&_spState, RDNA4SP_MODE_UNMAP, &region, &mipLevel, &slice, 1u, &needed, &why);
+        if (rc != RDNA4SP_OK) {
+            pthread_mutex_unlock(&_spMu);
+            if (err) *err = rdna4_err(149, [NSString stringWithUTF8String:why ?: "invalid placement sparse unmap region"]);
+            return NO;
+        }
+        const uint32_t ml = (uint32_t)mipLevel, sl = (uint32_t)slice;
+        const BOOL inTail = ml >= _spState.layout.mip_tail_first_lod;
+        BOOL hasPlacement = NO;
+        if (!inTail && _spPlacement.tiles) {
+            for (uint64_t dz = 0; !hasPlacement && dz < region.size.depth; ++dz) {
+                for (uint64_t dy = 0; !hasPlacement && dy < region.size.height; ++dy) {
+                    for (uint64_t dx = 0; dx < region.size.width; ++dx) {
+                        uint64_t idx = 0u;
+                        rdna4mtl4_sparse_buf_binding cur = {0};
+                        if (rdna4sp_tex_tile_index(&_spState, sl, ml,
+                                                   (uint32_t)(region.origin.x + dx),
+                                                   (uint32_t)(region.origin.y + dy),
+                                                   (uint32_t)(region.origin.z + dz), &idx) &&
+                            rdna4mtl4_sparse_tex_placement_get(&_spPlacement, idx, &cur)) {
+                            hasPlacement = YES;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!hasPlacement) {
+            pthread_mutex_unlock(&_spMu);
+            return [self rdna4ExecuteSparseMode:mode regions:&region mipLevels:&mipLevel slices:&slice count:1u error:err];
+        }
+        const uint32_t gw = (uint32_t)_spState.layout.granularity.width;
+        const uint32_t gh = (uint32_t)_spState.layout.granularity.height;
+        const uint32_t gd = (uint32_t)_spState.layout.granularity.depth;
+        const uint32_t mw = rdna4sp_mip_dim(_spState.layout.width, ml);
+        const uint32_t mhDim = rdna4sp_mip_dim(_spState.layout.height, ml);
+        const uint32_t mdDim = _spState.layout.is_3d ? rdna4sp_mip_dim(_spState.layout.depth, ml) : 1u;
+        const uint32_t ox = (uint32_t)region.origin.x * gw;
+        const uint32_t oy = (uint32_t)region.origin.y * gh;
+        const uint32_t oz = (uint32_t)region.origin.z * gd;
+        const uint64_t rawW = region.size.width * (uint64_t)gw;
+        const uint64_t rawH = region.size.height * (uint64_t)gh;
+        const uint64_t rawD = region.size.depth * (uint64_t)gd;
+        VkSparseImageMemoryBind unmapBind = {
+            .subresource = { (VkImageAspectFlags)_spState.layout.aspect_mask, ml, sl },
+            .offset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+            .extent = {
+                rawW > (uint64_t)(mw - ox) ? (mw - ox) : (uint32_t)rawW,
+                rawH > (uint64_t)(mhDim - oy) ? (mhDim - oy) : (uint32_t)rawH,
+                rawD > (uint64_t)(mdDim - oz) ? (mdDim - oz) : (uint32_t)rawD,
+            },
+            .memory = VK_NULL_HANDLE, .memoryOffset = 0u, .flags = 0u,
+        };
+        VkSparseImageMemoryBindInfo imgInfo = { .image = _img, .bindCount = 1u, .pBinds = &unmapBind };
+        VkBindSparseInfo bi = rdna4sp_make_bind_sparse_info(&imgInfo, NULL, 0u, NULL, 0u, NULL);
+        BOOL unresolved = NO;
+        BOOL ok = rdna4_sparse_submit_bind(&bi, err, &unresolved);
+        if (ok) {
+            if (_spPool) pthread_mutex_lock([_spPool mutex]);
+            for (uint64_t dz = 0; dz < region.size.depth; ++dz) {
+                for (uint64_t dy = 0; dy < region.size.height; ++dy) {
+                    for (uint64_t dx = 0; dx < region.size.width; ++dx) {
+                        uint64_t idx = 0u;
+                        if (rdna4sp_tex_tile_index(&_spState, sl, ml,
+                                                   (uint32_t)(region.origin.x + dx),
+                                                   (uint32_t)(region.origin.y + dy),
+                                                   (uint32_t)(region.origin.z + dz), &idx)) {
+                            (void)rdna4mtl4_sparse_tex_placement_set(&_spPlacement, idx, (rdna4mtl4_sparse_buf_binding){0});
+                            if (_spState.tile_slots && _spState.tile_slots[idx] != RDNA4SP_SLOT_UNMAPPED) {
+                                if (_spPool) (void)rdna4sp_pool_free_slot([_spPool pool], _spState.tile_slots[idx]);
+                                _spState.tile_slots[idx] = RDNA4SP_SLOT_UNMAPPED;
+                                if (_spState.mapped_tile_count > 0u) --_spState.mapped_tile_count;
+                            }
+                        }
+                    }
+                }
+            }
+            if (_spPool) pthread_mutex_unlock([_spPool mutex]);
+        } else if (unresolved) {
+            (void)CFBridgingRetain(self);
+        }
+        pthread_mutex_unlock(&_spMu);
+        return ok;
+    }
+    if (!heap) {
+        return [self rdna4ExecuteSparseMode:mode regions:&region mipLevels:&mipLevel slices:&slice count:1u error:err];
+    }
+    RDNA4SparseBackingPool *targetPool = rdna4_heap_sparse_pool(heap, err);
+    if (!targetPool) return NO;
+    const char *why = NULL;
+    pthread_mutex_lock(&_spMu);
+    uint64_t needed = 0u;
+    int rc = rdna4sp_count_needed_tiles(&_spState, RDNA4SP_MODE_MAP, &region, &mipLevel, &slice, 1u, &needed, &why);
+    if (rc != RDNA4SP_OK) {
+        pthread_mutex_unlock(&_spMu);
+        if (err) *err = rdna4_err(149, [NSString stringWithUTF8String:why ?: "invalid placement sparse texture region"]);
+        return NO;
+    }
+    const uint32_t ml = (uint32_t)mipLevel;
+    const uint32_t sl = (uint32_t)slice;
+    const BOOL inTail = ml >= _spState.layout.mip_tail_first_lod;
+    const uint64_t tileCount = inTail
+        ? (uint64_t)_spState.tail_pages_each
+        : (region.size.width * region.size.height * region.size.depth);
+    if (heapOffset > UINT64_MAX - tileCount) {
+        pthread_mutex_unlock(&_spMu);
+        if (err) *err = rdna4_err(149, @"placement sparse heapOffset overflow");
+        return NO;
+    }
+    if (!inTail && _spState.total_non_tail_tiles > 0u && !_spPlacement.tiles &&
+        !rdna4mtl4_sparse_tex_placement_init(&_spPlacement, _spState.total_non_tail_tiles)) {
+        pthread_mutex_unlock(&_spMu);
+        if (err) *err = rdna4_err(149, @"out of host memory allocating sparse texture placement map");
+        return NO;
+    }
+    pthread_mutex_t *pmu = [targetPool mutex];
+    pthread_mutex_lock(pmu);
+    if (![targetPool ensureBackedCountLocked:(heapOffset + tileCount) memoryTypeBits:_spMemTypeBits error:err]) {
+        pthread_mutex_unlock(pmu);
+        pthread_mutex_unlock(&_spMu);
+        return NO;
+    }
+    rdna4sp_tile_pool *tp = [targetPool pool];
+    VkSparseImageMemoryBind *imgBinds = NULL;
+    VkSparseMemoryBind *opaqueBinds = NULL;
+    rdna4mtl4_sparse_buf_binding *pendingBindings = NULL;
+    uint32_t nImg = 0u, nOpaque = 0u;
+    BOOL ok = YES;
+    const uint32_t poolTag = (uint32_t)(uintptr_t)(__bridge void *)targetPool;
+    if (inTail) {
+        opaqueBinds = (VkSparseMemoryBind *)calloc((size_t)tileCount, sizeof(*opaqueBinds));
+        if (!opaqueBinds) ok = NO;
+        const uint64_t baseOff = _spState.layout.mip_tail_offset +
+            (_spState.layout.single_miptail ? 0u : (uint64_t)sl * _spState.layout.mip_tail_stride);
+        for (uint64_t i = 0; ok && i < tileCount; ++i) {
+            uint64_t mh = 0u, mo = 0u;
+            if (!rdna4sp_pool_resolve_slot(tp, (uint32_t)(heapOffset + i), &mh, &mo)) { ok = NO; break; }
+            opaqueBinds[nOpaque++] = (VkSparseMemoryBind){
+                .resourceOffset = baseOff + i * RDNA4SP_TILE_BYTES,
+                .size = RDNA4SP_TILE_BYTES,
+                .memory = (VkDeviceMemory)(uintptr_t)mh,
+                .memoryOffset = mo,
+                .flags = 0u,
+            };
+        }
+    } else {
+        imgBinds = (VkSparseImageMemoryBind *)calloc((size_t)tileCount, sizeof(*imgBinds));
+        pendingBindings = (rdna4mtl4_sparse_buf_binding *)calloc((size_t)tileCount, sizeof(*pendingBindings));
+        if (!imgBinds || !pendingBindings) ok = NO;
+        const uint32_t gw = (uint32_t)_spState.layout.granularity.width;
+        const uint32_t gh = (uint32_t)_spState.layout.granularity.height;
+        const uint32_t gd = (uint32_t)_spState.layout.granularity.depth;
+        const uint32_t mw = rdna4sp_mip_dim(_spState.layout.width, ml);
+        const uint32_t mhDim = rdna4sp_mip_dim(_spState.layout.height, ml);
+        const uint32_t mdDim = _spState.layout.is_3d ? rdna4sp_mip_dim(_spState.layout.depth, ml) : 1u;
+        uint64_t cursor = 0u;
+        for (uint64_t dz = 0; ok && dz < region.size.depth; ++dz) {
+            for (uint64_t dy = 0; ok && dy < region.size.height; ++dy) {
+                for (uint64_t dx = 0; ok && dx < region.size.width; ++dx) {
+                    uint64_t mh = 0u, mo = 0u;
+                    if (!rdna4sp_pool_resolve_slot(tp, (uint32_t)(heapOffset + cursor), &mh, &mo)) { ok = NO; break; }
+                    pendingBindings[cursor] = (rdna4mtl4_sparse_buf_binding){
+                        .mem_handle = mh, .mem_offset = mo, .heap_tag = poolTag, .mapped = 1u,
+                    };
+                    const uint32_t ox = (uint32_t)(region.origin.x + dx) * gw;
+                    const uint32_t oy = (uint32_t)(region.origin.y + dy) * gh;
+                    const uint32_t oz = (uint32_t)(region.origin.z + dz) * gd;
+                    imgBinds[nImg++] = (VkSparseImageMemoryBind){
+                        .subresource = { (VkImageAspectFlags)_spState.layout.aspect_mask, ml, sl },
+                        .offset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+                        .extent = {
+                            gw > mw - ox ? mw - ox : gw,
+                            gh > mhDim - oy ? mhDim - oy : gh,
+                            gd > mdDim - oz ? mdDim - oz : gd,
+                        },
+                        .memory = (VkDeviceMemory)(uintptr_t)mh,
+                        .memoryOffset = mo,
+                        .flags = 0u,
+                    };
+                    ++cursor;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(pmu);
+    BOOL unresolved = NO;
+    if (!ok) {
+        if (err) *err = rdna4_err(149, @"failed to resolve placement sparse heap tile memory");
+    } else {
+        VkSparseImageMemoryBindInfo imgInfo = { .image = _img, .bindCount = nImg, .pBinds = imgBinds };
+        VkSparseImageOpaqueMemoryBindInfo opqInfo = { .image = _img, .bindCount = nOpaque, .pBinds = opaqueBinds };
+        VkBindSparseInfo bi = rdna4sp_make_bind_sparse_info(nImg ? &imgInfo : NULL, nOpaque ? &opqInfo : NULL,
+                                                            0u, NULL, 0u, NULL);
+        ok = rdna4_sparse_submit_bind(&bi, err, &unresolved);
+    }
+    if (ok) {
+        if (!inTail && _spState.total_non_tail_tiles > 0u) {
+            if (!_spPlacement.tiles)
+                (void)rdna4mtl4_sparse_tex_placement_init(&_spPlacement, _spState.total_non_tail_tiles);
+            if (_spPlacement.tiles) {
+                if (_spPool) pthread_mutex_lock([_spPool mutex]);
+                uint64_t cursor = 0u;
+                for (uint64_t dz = 0; dz < region.size.depth; ++dz) {
+                    for (uint64_t dy = 0; dy < region.size.height; ++dy) {
+                        for (uint64_t dx = 0; dx < region.size.width; ++dx) {
+                            uint64_t idx = 0u;
+                            if (rdna4sp_tex_tile_index(&_spState, sl, ml,
+                                                       (uint32_t)(region.origin.x + dx),
+                                                       (uint32_t)(region.origin.y + dy),
+                                                       (uint32_t)(region.origin.z + dz), &idx)) {
+                                if (_spState.tile_slots && _spState.tile_slots[idx] != RDNA4SP_SLOT_UNMAPPED) {
+                                    if (_spPool) (void)rdna4sp_pool_free_slot([_spPool pool], _spState.tile_slots[idx]);
+                                    _spState.tile_slots[idx] = RDNA4SP_SLOT_UNMAPPED;
+                                    if (_spState.mapped_tile_count > 0u) --_spState.mapped_tile_count;
+                                }
+                                (void)rdna4mtl4_sparse_tex_placement_set(&_spPlacement, idx, pendingBindings[cursor]);
+                            }
+                            ++cursor;
+                        }
+                    }
+                }
+                if (_spPool) pthread_mutex_unlock([_spPool mutex]);
+            }
+        }
+        if (targetPool != _spPool) {
+            if (!_spExtraPools) _spExtraPools = [NSMutableSet set];
+            [_spExtraPools addObject:targetPool];
+        }
+    } else if (unresolved) {
+        (void)CFBridgingRetain(self);
+        (void)CFBridgingRetain(targetPool);
+    }
+    free(pendingBindings);
+    free(imgBinds);
+    free(opaqueBinds);
+    pthread_mutex_unlock(&_spMu);
+    return ok;
+}
+
+- (BOOL)rdna4CopySparseMappingsFrom:(RDNA4SparseTexture *)source
+                         srcRegions:(const rdna4sp_region *)srcRegions
+                          srcLevels:(const uint64_t *)srcLevels
+                          srcSlices:(const uint64_t *)srcSlices
+                         dstOrigins:(const rdna4sp_origin *)dstOrigins
+                          dstLevels:(const uint64_t *)dstLevels
+                          dstSlices:(const uint64_t *)dstSlices
+                              count:(size_t)count
+                              error:(NSError **)err {
+    if (!count) return YES;
+    if (!source || !srcRegions || !srcLevels || !srcSlices || !dstOrigins || !dstLevels || !dstSlices) {
+        if (err) *err = rdna4_err(149, @"invalid sparse texture mapping copy arguments");
+        return NO;
+    }
+    if (_img == VK_NULL_HANDLE || source->_img == VK_NULL_HANDLE) {
+        if (err) *err = rdna4_err(149, @"sparse texture mapping copy requires live sparse images");
+        return NO;
+    }
+    const BOOL sameTex = (source == self);
+    // Lock in deterministic pointer order to prevent ABBA deadlocks.
+    RDNA4SparseTexture *firstLock = sameTex ? self : ((uintptr_t)source < (uintptr_t)self ? source : self);
+    RDNA4SparseTexture *secondLock = sameTex ? nil : (firstLock == source ? self : source);
+    pthread_mutex_lock(&firstLock->_spMu);
+    if (secondLock) pthread_mutex_lock(&secondLock->_spMu);
+
+    if (source->_spState.layout.granularity.width != _spState.layout.granularity.width ||
+        source->_spState.layout.granularity.height != _spState.layout.granularity.height ||
+        source->_spState.layout.granularity.depth != _spState.layout.granularity.depth) {
+        if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+        pthread_mutex_unlock(&firstLock->_spMu);
+        if (err) *err = rdna4_err(149, @"sparse texture copy requires matching tile granularity");
+        return NO;
+    }
+
+    size_t totalTiles = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const rdna4sp_region sr = srcRegions[i];
+        if (!sr.size.width || !sr.size.height || !sr.size.depth) continue;
+        if (srcLevels[i] >= source->_spState.layout.mip_tail_first_lod ||
+            dstLevels[i] >= _spState.layout.mip_tail_first_lod ||
+            srcSlices[i] >= source->_spState.layout.array_layers ||
+            dstSlices[i] >= _spState.layout.array_layers) {
+            if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+            pthread_mutex_unlock(&firstLock->_spMu);
+            if (err) *err = rdna4_err(149, @"sparse texture copy level or slice out of non-tail bounds");
+            return NO;
+        }
+        const uint32_t sml = (uint32_t)srcLevels[i], dml = (uint32_t)dstLevels[i];
+        if (sr.origin.x + sr.size.width > source->_spState.mip_tx[sml] ||
+            sr.origin.y + sr.size.height > source->_spState.mip_ty[sml] ||
+            sr.origin.z + sr.size.depth > source->_spState.mip_tz[sml] ||
+            dstOrigins[i].x + sr.size.width > _spState.mip_tx[dml] ||
+            dstOrigins[i].y + sr.size.height > _spState.mip_ty[dml] ||
+            dstOrigins[i].z + sr.size.depth > _spState.mip_tz[dml]) {
+            if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+            pthread_mutex_unlock(&firstLock->_spMu);
+            if (err) *err = rdna4_err(149, @"sparse texture copy region exceeds mip tile dimensions");
+            return NO;
+        }
+        totalTiles += (size_t)(sr.size.width * sr.size.height * sr.size.depth);
+    }
+    if (!totalTiles) {
+        if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+        pthread_mutex_unlock(&firstLock->_spMu);
+        return YES;
+    }
+    if (_spState.total_non_tail_tiles > 0u && !_spPlacement.tiles &&
+        !rdna4mtl4_sparse_tex_placement_init(&_spPlacement, _spState.total_non_tail_tiles)) {
+        if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+        pthread_mutex_unlock(&firstLock->_spMu);
+        if (err) *err = rdna4_err(149, @"out of host memory allocating sparse texture placement map");
+        return NO;
+    }
+
+    VkSparseImageMemoryBind *binds = (VkSparseImageMemoryBind *)calloc(totalTiles, sizeof(*binds));
+    rdna4mtl4_sparse_buf_binding *copiedBindings = (rdna4mtl4_sparse_buf_binding *)calloc(totalTiles, sizeof(*copiedBindings));
+    uint64_t *dstIndices = (uint64_t *)calloc(totalTiles, sizeof(*dstIndices));
+    if (!binds || !copiedBindings || !dstIndices) {
+        free(binds); free(copiedBindings); free(dstIndices);
+        if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+        pthread_mutex_unlock(&firstLock->_spMu);
+        if (err) *err = rdna4_err(149, @"out of host memory for sparse texture copy binds");
+        return NO;
+    }
+    const uint32_t gw = (uint32_t)_spState.layout.granularity.width;
+    const uint32_t gh = (uint32_t)_spState.layout.granularity.height;
+    const uint32_t gd = (uint32_t)_spState.layout.granularity.depth;
+    uint32_t bindCount = 0u;
+    if (source->_spPool) pthread_mutex_lock([source->_spPool mutex]);
+    const rdna4sp_tile_pool *srcPool = source->_spPool ? [source->_spPool pool] : NULL;
+    const uint32_t srcPoolTag = source->_spPool ? (uint32_t)(uintptr_t)(__bridge void *)source->_spPool : 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const rdna4sp_region sr = srcRegions[i];
+        const uint32_t sml = (uint32_t)srcLevels[i], ssl = (uint32_t)srcSlices[i];
+        const uint32_t dml = (uint32_t)dstLevels[i], dsl = (uint32_t)dstSlices[i];
+        const uint32_t dmw = rdna4sp_mip_dim(_spState.layout.width, dml);
+        const uint32_t dmh = rdna4sp_mip_dim(_spState.layout.height, dml);
+        const uint32_t dmd = _spState.layout.is_3d ? rdna4sp_mip_dim(_spState.layout.depth, dml) : 1u;
+        for (uint64_t dz = 0; dz < sr.size.depth; ++dz) {
+            for (uint64_t dy = 0; dy < sr.size.height; ++dy) {
+                for (uint64_t dx = 0; dx < sr.size.width; ++dx) {
+                    uint64_t sIdx = 0u, dIdx = 0u;
+                    (void)rdna4sp_tex_tile_index(&source->_spState, ssl, sml,
+                                                 (uint32_t)(sr.origin.x + dx),
+                                                 (uint32_t)(sr.origin.y + dy),
+                                                 (uint32_t)(sr.origin.z + dz), &sIdx);
+                    (void)rdna4sp_tex_tile_index(&_spState, dsl, dml,
+                                                 (uint32_t)(dstOrigins[i].x + dx),
+                                                 (uint32_t)(dstOrigins[i].y + dy),
+                                                 (uint32_t)(dstOrigins[i].z + dz), &dIdx);
+                    rdna4mtl4_sparse_buf_binding resolved = {0};
+                    if (!rdna4mtl4_sparse_tex_placement_get(&source->_spPlacement, sIdx, &resolved)) {
+                        if (srcPool && source->_spState.tile_slots &&
+                            source->_spState.tile_slots[sIdx] != RDNA4SP_SLOT_UNMAPPED) {
+                            uint64_t mh = 0u, mo = 0u;
+                            if (rdna4sp_pool_resolve_slot(srcPool, source->_spState.tile_slots[sIdx], &mh, &mo)) {
+                                resolved = (rdna4mtl4_sparse_buf_binding){
+                                    .mem_handle = mh, .mem_offset = mo, .heap_tag = srcPoolTag, .mapped = 1u,
+                                };
+                            }
+                        }
+                    }
+                    copiedBindings[bindCount] = resolved;
+                    dstIndices[bindCount] = dIdx;
+                    const uint32_t ox = (uint32_t)(dstOrigins[i].x + dx) * gw;
+                    const uint32_t oy = (uint32_t)(dstOrigins[i].y + dy) * gh;
+                    const uint32_t oz = (uint32_t)(dstOrigins[i].z + dz) * gd;
+                    binds[bindCount++] = (VkSparseImageMemoryBind){
+                        .subresource = { (VkImageAspectFlags)_spState.layout.aspect_mask, dml, dsl },
+                        .offset = { (int32_t)ox, (int32_t)oy, (int32_t)oz },
+                        .extent = {
+                            gw > dmw - ox ? dmw - ox : gw,
+                            gh > dmh - oy ? dmh - oy : gh,
+                            gd > dmd - oz ? dmd - oz : gd,
+                        },
+                        .memory = resolved.mapped ? (VkDeviceMemory)(uintptr_t)resolved.mem_handle : VK_NULL_HANDLE,
+                        .memoryOffset = resolved.mapped ? resolved.mem_offset : 0u,
+                        .flags = 0u,
+                    };
+                }
+            }
+        }
+    }
+    if (source->_spPool) pthread_mutex_unlock([source->_spPool mutex]);
+
+    VkSparseImageMemoryBindInfo imgInfo = { .image = _img, .bindCount = bindCount, .pBinds = binds };
+    VkBindSparseInfo bi = rdna4sp_make_bind_sparse_info(&imgInfo, NULL, 0u, NULL, 0u, NULL);
+    BOOL unresolved = NO;
+    BOOL ok = rdna4_sparse_submit_bind(&bi, err, &unresolved);
+    if (ok) {
+        if (!_spPlacement.tiles && _spState.total_non_tail_tiles > 0u)
+            (void)rdna4mtl4_sparse_tex_placement_init(&_spPlacement, _spState.total_non_tail_tiles);
+        if (_spPlacement.tiles) {
+            if (_spPool) pthread_mutex_lock([_spPool mutex]);
+            for (uint32_t k = 0; k < bindCount; ++k) {
+                const uint64_t dIdx = dstIndices[k];
+                if (_spState.tile_slots && _spState.tile_slots[dIdx] != RDNA4SP_SLOT_UNMAPPED) {
+                    if (_spPool) (void)rdna4sp_pool_free_slot([_spPool pool], _spState.tile_slots[dIdx]);
+                    _spState.tile_slots[dIdx] = RDNA4SP_SLOT_UNMAPPED;
+                    if (_spState.mapped_tile_count > 0u) --_spState.mapped_tile_count;
+                }
+                (void)rdna4mtl4_sparse_tex_placement_set(&_spPlacement, dIdx, copiedBindings[k]);
+            }
+            if (_spPool) pthread_mutex_unlock([_spPool mutex]);
+        }
+        if (source->_spPool && source->_spPool != _spPool) {
+            if (!_spExtraPools) _spExtraPools = [NSMutableSet set];
+            [_spExtraPools addObject:source->_spPool];
+        }
+        if (source->_spExtraPools.count) {
+            if (!_spExtraPools) _spExtraPools = [NSMutableSet set];
+            [_spExtraPools unionSet:source->_spExtraPools];
+        }
+    } else if (unresolved) {
+        (void)CFBridgingRetain(self);
+        if (source->_spPool) (void)CFBridgingRetain(source->_spPool);
+        if (source->_spExtraPools.count) (void)CFBridgingRetain(source->_spExtraPools);
+    }
+    free(binds);
+    free(copiedBindings);
+    free(dstIndices);
+    if (secondLock) pthread_mutex_unlock(&secondLock->_spMu);
+    pthread_mutex_unlock(&firstLock->_spMu);
+    return ok;
+}
 @end
+
+// ---------------------------------------------------------------------------------------------------------------
+// RDNA4SparseBuffer: Metal 4 placement-sparse buffer over Vulkan VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT.
+// ---------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    VkSparseMemoryBind *binds;
+    size_t count, cap;
+} rdna4_sparse_buf_bind_vec_t;
+
+static bool rdna4_sparse_buf_bind_push(const VkSparseMemoryBind *bind, void *ctx) {
+    rdna4_sparse_buf_bind_vec_t *v = (rdna4_sparse_buf_bind_vec_t *)ctx;
+    if (v->count == v->cap) {
+        size_t ncap = v->cap ? v->cap * 2u : 8u;
+        VkSparseMemoryBind *nb = (VkSparseMemoryBind *)realloc(v->binds, ncap * sizeof(*nb));
+        if (!nb) return false;
+        v->binds = nb;
+        v->cap = ncap;
+    }
+    v->binds[v->count++] = *bind;
+    return true;
+}
+
+@implementation RDNA4SparseBuffer {
+    rdna4mtl4_sparse_buf_state _spBufState;
+    uint32_t _spBufMemTypeBits;
+    pthread_mutex_t _spBufMu;
+    BOOL _spBufMuInit;
+    NSMutableSet<RDNA4SparseBackingPool *> *_spPools;
+}
+
+- (instancetype)initSparseWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
+                      sparsePageSize:(NSInteger)sparsePageSize error:(NSError **)err {
+    self = [super init];
+    if (!self) return nil;
+    if (!dev || !len || ((opts >> 4) & 0xFu) != MTLStorageModePrivate) {
+        if (err) *err = rdna4_err(146, @"placement sparse buffers require non-zero length and MTLStorageModePrivate");
+        return nil;
+    }
+    if (!rdna4_radv_open(err)) return nil;
+    const rdna4dc_metal3_caps m3 = rdna4_metal3_caps();
+    if (!m3.sparse_binding || !m3.sparse_residency_buffer) {
+        if (err) *err = rdna4_err(146, @"RADV sparse buffer residency is unavailable");
+        return nil;
+    }
+    if (!rdna4mtl4_sparse_buf_init(&_spBufState, (uint64_t)len, (int64_t)sparsePageSize)) {
+        if (err) *err = rdna4_err(146, @"unsupported placement sparse page size or length");
+        return nil;
+    }
+    VkBufferCreateInfo bc = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                 (m3.sparse_residency_aliased ? VK_BUFFER_CREATE_SPARSE_ALIASED_BIT : 0u),
+        .size = (VkDeviceSize)(_spBufState.page_count * RDNA4MTL4_SPARSE_TILE_BYTES),
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                 (RDNA4R.bufferAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u),
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkResult vr = vkCreateBuffer(RDNA4R.dev, &bc, NULL, &_vkbuf);
+    if (vr != VK_SUCCESS || _vkbuf == VK_NULL_HANDLE) {
+        _vkbuf = VK_NULL_HANDLE;
+        rdna4mtl4_sparse_buf_destroy(&_spBufState);
+        if (err) *err = rdna4_err(147, [NSString stringWithFormat:@"vkCreateBuffer(sparse) = %d", vr]);
+        return nil;
+    }
+    VkMemoryRequirements mr = {0};
+    vkGetBufferMemoryRequirements(RDNA4R.dev, _vkbuf, &mr);
+    _spBufMemTypeBits = mr.memoryTypeBits;
+    if (RDNA4R.bufferAddress) {
+        VkBufferDeviceAddressInfo address = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = _vkbuf };
+        _gpuAddress = rdna4_vkGetBufferAddress(RDNA4R.dev, &address);
+        if (!_gpuAddress) {
+            vkDestroyBuffer(RDNA4R.dev, _vkbuf, NULL);
+            _vkbuf = VK_NULL_HANDLE;
+            rdna4mtl4_sparse_buf_destroy(&_spBufState);
+            if (err) *err = rdna4_err(147, @"Vulkan returned a zero GPU address for sparse buffer");
+            return nil;
+        }
+    }
+    _dev = dev;
+    _len = len;
+    _opts = opts;
+    _noacct = YES;
+    _spPools = [NSMutableSet set];
+    pthread_mutex_init(&_spBufMu, NULL);
+    _spBufMuInit = YES;
+    return self;
+}
+
+- (void)dealloc {
+    if (_spBufMuInit) pthread_mutex_lock(&_spBufMu);
+    rdna4mtl4_sparse_buf_destroy(&_spBufState);
+    if (_spBufMuInit) {
+        pthread_mutex_unlock(&_spBufMu);
+        pthread_mutex_destroy(&_spBufMu);
+    }
+}
+
+- (NSUInteger)rdna4SparsePageMultiplier { return (NSUInteger)_spBufState.page_mult; }
+
+- (NSUInteger)allocatedSize {
+    if (!_spBufMuInit) return 0;
+    pthread_mutex_lock(&_spBufMu);
+    uint64_t bytes = _spBufState.mapped_pages * RDNA4MTL4_SPARSE_TILE_BYTES;
+    pthread_mutex_unlock(&_spBufMu);
+    return (NSUInteger)bytes;
+}
+
+- (BOOL)rdna4ValidateSparseUpdateMode:(MTLSparseTextureMappingMode)mode
+                                range:(NSRange)tileRange
+                                 heap:(id)heap
+                           heapOffset:(NSUInteger)heapOffset
+                                error:(NSError **)err {
+    uint64_t heapPages = 0u;
+    BOOL hasHeap = NO;
+    if (heap) {
+        if (!rdna4_sparse_heap_valid_for_device(heap, _dev, &heapPages)) {
+            if (err) *err = rdna4_err(149, @"sparse buffer update requires a Private sparse/placement heap on the same device");
+            return NO;
+        }
+        hasHeap = YES;
+    }
+    pthread_mutex_lock(&_spBufMu);
+    bool ok = rdna4mtl4_sparse_buf_validate_update(&_spBufState, (uint32_t)mode,
+                                                   (uint64_t)tileRange.location, (uint64_t)tileRange.length,
+                                                   (uint64_t)heapOffset, heapPages, hasHeap);
+    pthread_mutex_unlock(&_spBufMu);
+    if (!ok && err) *err = rdna4_err(149, @"invalid sparse buffer mapping update range or heap offset");
+    return ok ? YES : NO;
+}
+
+- (BOOL)rdna4UpdateSparseRange:(NSRange)tileRange
+                          mode:(MTLSparseTextureMappingMode)mode
+                          heap:(id)heap
+                    heapOffset:(NSUInteger)heapOffset
+                         error:(NSError **)err {
+    if (!tileRange.length) return YES;
+    if (_vkbuf == VK_NULL_HANDLE) {
+        if (err) *err = rdna4_err(149, @"sparse buffer has no live Vulkan buffer");
+        return NO;
+    }
+    uint64_t heapPages = 0u;
+    RDNA4SparseBackingPool *pool = nil;
+    if (mode == MTLSparseTextureMappingModeMap) {
+        if (!rdna4_sparse_heap_valid_for_device(heap, _dev, &heapPages)) {
+            if (err) *err = rdna4_err(149, @"sparse buffer map requires a valid heap on the same device");
+            return NO;
+        }
+        pool = rdna4_heap_sparse_pool(heap, err);
+        if (!pool) return NO;
+    }
+    pthread_mutex_lock(&_spBufMu);
+    if (!rdna4mtl4_sparse_buf_validate_update(&_spBufState, (uint32_t)mode,
+                                              (uint64_t)tileRange.location, (uint64_t)tileRange.length,
+                                              (uint64_t)heapOffset, heapPages, pool != nil)) {
+        pthread_mutex_unlock(&_spBufMu);
+        if (err) *err = rdna4_err(149, @"sparse buffer mapping update out of bounds");
+        return NO;
+    }
+    rdna4mtl4_sparse_buf_snapshot snap = {0};
+    if (!rdna4mtl4_sparse_buf_snapshot_take(&_spBufState, (uint64_t)tileRange.location, (uint64_t)tileRange.length, &snap)) {
+        pthread_mutex_unlock(&_spBufMu);
+        if (err) *err = rdna4_err(149, @"out of host memory snapshotting sparse buffer state");
+        return NO;
+    }
+    const uint64_t mult = _spBufState.page_mult;
+    const uint64_t totalPages = (uint64_t)tileRange.length * mult;
+    const uint64_t heapStart = (uint64_t)heapOffset * mult;
+    rdna4_sparse_buf_bind_vec_t vec = {0};
+    BOOL ok = YES;
+    if (mode == MTLSparseTextureMappingModeUnmap) {
+        ok = rdna4mtl4_sparse_buf_apply_update(&_spBufState, RDNA4MTL4_SPARSE_MODE_UNMAP,
+                                               (uint64_t)tileRange.location, (uint64_t)tileRange.length,
+                                               0u, 0u, 0u, 0u, 0u,
+                                               rdna4_sparse_buf_bind_push, &vec);
+    } else {
+        pthread_mutex_t *pmu = [pool mutex];
+        pthread_mutex_lock(pmu);
+        ok = [pool ensureBackedCountLocked:(heapStart + totalPages) memoryTypeBits:_spBufMemTypeBits error:err];
+        rdna4sp_tile_pool *tp = [pool pool];
+        const uint64_t bufFirst = (uint64_t)tileRange.location * mult;
+        for (uint64_t i = 0; ok && i < totalPages; ++i) {
+            uint64_t mh = 0u, mo = 0u;
+            if (!rdna4sp_pool_resolve_slot(tp, (uint32_t)(heapStart + i), &mh, &mo)) { ok = NO; break; }
+            rdna4mtl4_sparse_buf_binding *slot = &_spBufState.pages[bufFirst + i];
+            if (!slot->mapped) ++_spBufState.mapped_pages;
+            slot->mem_handle = mh;
+            slot->mem_offset = mo;
+            slot->heap_tag = (uint32_t)(uintptr_t)(__bridge void *)pool;
+            slot->mapped = 1u;
+        }
+        pthread_mutex_unlock(pmu);
+        if (ok) ok = rdna4mtl4_sparse_buf_emit_range(&_spBufState, bufFirst, totalPages,
+                                                     rdna4_sparse_buf_bind_push, &vec);
+    }
+    BOOL unresolved = NO;
+    if (ok && vec.count) {
+        VkSparseBufferMemoryBindInfo bufInfo = { .buffer = _vkbuf, .bindCount = (uint32_t)vec.count, .pBinds = vec.binds };
+        VkBindSparseInfo bi = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1u, .pBufferBinds = &bufInfo };
+        ok = rdna4_sparse_submit_bind(&bi, err, &unresolved);
+    }
+    free(vec.binds);
+    if (ok) {
+        if (pool) [_spPools addObject:pool];
+    } else if (!unresolved) {
+        rdna4mtl4_sparse_buf_snapshot_restore(&_spBufState, &snap);
+    } else {
+        (void)CFBridgingRetain(self);
+        if (pool) (void)CFBridgingRetain(pool);
+    }
+    rdna4mtl4_sparse_buf_snapshot_free(&snap);
+    pthread_mutex_unlock(&_spBufMu);
+    return ok;
+}
+
+- (BOOL)rdna4ValidateSparseCopyFrom:(RDNA4SparseBuffer *)source
+                        sourceRange:(NSRange)sourceRange
+                  destinationOffset:(NSUInteger)dstOffset
+                              error:(NSError **)err {
+    if (!source || source->_dev != _dev) {
+        if (err) *err = rdna4_err(149, @"sparse buffer copy requires buffers on the same device");
+        return NO;
+    }
+    const BOOL same = (source == self);
+    RDNA4SparseBuffer *firstLock = same ? self : ((uintptr_t)source < (uintptr_t)self ? source : self);
+    RDNA4SparseBuffer *secondLock = same ? nil : (firstLock == source ? self : source);
+    pthread_mutex_lock(&firstLock->_spBufMu);
+    if (secondLock) pthread_mutex_lock(&secondLock->_spBufMu);
+    bool ok = rdna4mtl4_sparse_buf_validate_copy(&source->_spBufState, &_spBufState,
+                                                 (uint64_t)sourceRange.location, (uint64_t)sourceRange.length,
+                                                 (uint64_t)dstOffset);
+    if (secondLock) pthread_mutex_unlock(&secondLock->_spBufMu);
+    pthread_mutex_unlock(&firstLock->_spBufMu);
+    if (!ok && err) *err = rdna4_err(149, @"invalid sparse buffer mapping copy range");
+    return ok ? YES : NO;
+}
+
+- (BOOL)rdna4CopySparseRange:(NSRange)sourceRange
+                  fromBuffer:(RDNA4SparseBuffer *)source
+                    toOffset:(NSUInteger)dstOffset
+                       error:(NSError **)err {
+    if (!sourceRange.length) return YES;
+    if (!source || _vkbuf == VK_NULL_HANDLE || source->_vkbuf == VK_NULL_HANDLE) {
+        if (err) *err = rdna4_err(149, @"sparse buffer copy requires live sparse buffers");
+        return NO;
+    }
+    const BOOL same = (source == self);
+    RDNA4SparseBuffer *firstLock = same ? self : ((uintptr_t)source < (uintptr_t)self ? source : self);
+    RDNA4SparseBuffer *secondLock = same ? nil : (firstLock == source ? self : source);
+    pthread_mutex_lock(&firstLock->_spBufMu);
+    if (secondLock) pthread_mutex_lock(&secondLock->_spBufMu);
+    rdna4mtl4_sparse_buf_snapshot snap = {0};
+    if (!rdna4mtl4_sparse_buf_validate_copy(&source->_spBufState, &_spBufState,
+                                            (uint64_t)sourceRange.location, (uint64_t)sourceRange.length,
+                                            (uint64_t)dstOffset) ||
+        !rdna4mtl4_sparse_buf_snapshot_take(&_spBufState, (uint64_t)dstOffset, (uint64_t)sourceRange.length, &snap)) {
+        if (secondLock) pthread_mutex_unlock(&secondLock->_spBufMu);
+        pthread_mutex_unlock(&firstLock->_spBufMu);
+        if (err) *err = rdna4_err(149, @"sparse buffer mapping copy validation or snapshot failed");
+        return NO;
+    }
+    rdna4_sparse_buf_bind_vec_t vec = {0};
+    BOOL ok = rdna4mtl4_sparse_buf_apply_copy(&source->_spBufState, &_spBufState,
+                                              (uint64_t)sourceRange.location, (uint64_t)sourceRange.length,
+                                              (uint64_t)dstOffset, rdna4_sparse_buf_bind_push, &vec);
+    BOOL unresolved = NO;
+    if (ok && vec.count) {
+        VkSparseBufferMemoryBindInfo bufInfo = { .buffer = _vkbuf, .bindCount = (uint32_t)vec.count, .pBinds = vec.binds };
+        VkBindSparseInfo bi = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1u, .pBufferBinds = &bufInfo };
+        ok = rdna4_sparse_submit_bind(&bi, err, &unresolved);
+    } else if (!ok && err) {
+        *err = rdna4_err(149, @"sparse buffer mapping copy validation failed");
+    }
+    free(vec.binds);
+    if (ok) {
+        if (!same) [_spPools unionSet:source->_spPools];
+    } else if (!unresolved) {
+        rdna4mtl4_sparse_buf_snapshot_restore(&_spBufState, &snap);
+    } else {
+        (void)CFBridgingRetain(self);
+        (void)CFBridgingRetain(source);
+    }
+    rdna4mtl4_sparse_buf_snapshot_free(&snap);
+    if (secondLock) pthread_mutex_unlock(&secondLock->_spBufMu);
+    pthread_mutex_unlock(&firstLock->_spBufMu);
+    return ok;
+}
+@end
+
+GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_buffer_new(id dev, NSUInteger len, MTLResourceOptions opts,
+                                                                   NSInteger sparsePageSize, NSError **err) {
+    return [[RDNA4SparseBuffer alloc] initSparseWithDevice:dev length:len options:opts sparsePageSize:sparsePageSize error:err];
+}
 
 static RDNA4SparseTexture *rdna4_sparse_texture_new(id dev, MTLTextureDescriptor *d, id heap, NSError **err) {
     return [[RDNA4SparseTexture alloc] initSparseWithDevice:dev descriptor:d heap:heap error:err];
