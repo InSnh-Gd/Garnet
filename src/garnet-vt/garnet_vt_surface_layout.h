@@ -69,6 +69,13 @@ static inline VkFormat garnet_vt_encode_surface_format_range(uint32_t pixelForma
     }
 }
 
+static inline uint32_t garnet_vt_packed_surface_pitch(uint32_t width, uint32_t bytesPerElement, uint32_t alignment) {
+    if (!width || !bytesPerElement || !alignment || (alignment & (alignment - 1u)) != 0u) return 0;
+    const uint64_t row = (uint64_t)width * bytesPerElement;
+    if (row > UINT32_MAX - (alignment - 1u)) return 0;
+    return (uint32_t)((row + alignment - 1u) & ~((uint64_t)alignment - 1u));
+}
+
 static inline bool garnet_vt_copy_plane_rows(uint8_t *dst, size_t dstPitch, const uint8_t *src, size_t srcPitch,
                                              size_t rowBytes, uint32_t height) {
     if (!dst || !src || !rowBytes || !height || dstPitch < rowBytes || srcPitch < rowBytes) return false;

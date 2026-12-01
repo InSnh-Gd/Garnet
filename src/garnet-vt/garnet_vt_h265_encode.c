@@ -2,12 +2,17 @@
 
 #include <string.h>
 
-VkResult garnet_vt_h265_encode_parameters_ex(struct garnet_vt_h265_encoder *encoder, VkExtent2D extent,
-                                             uint32_t depth, StdVideoH265LevelIdc level,
-                                             const struct garnet_vt_encode_color *color) {
+VkResult garnet_vt_h265_encode_parameters_cropped(struct garnet_vt_h265_encoder *encoder,
+                                                  VkExtent2D codedExtent, VkExtent2D displayExtent,
+                                                  uint32_t depth, StdVideoH265LevelIdc level,
+                                                  const struct garnet_vt_encode_color *color) {
     *encoder = (struct garnet_vt_h265_encoder){0};
-    if (extent.width < 64 || extent.height < 64 || extent.width > 8192 || extent.height > 4352 ||
-        ((extent.width | extent.height) & 1u)) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    if (codedExtent.width < 64 || codedExtent.height < 64 || codedExtent.width > 8192 || codedExtent.height > 4352 ||
+        ((codedExtent.width | codedExtent.height) & 1u) ||
+        displayExtent.width < 64 || displayExtent.height < 64 ||
+        displayExtent.width > codedExtent.width || displayExtent.height > codedExtent.height ||
+        ((displayExtent.width | displayExtent.height) & 1u))
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
     if ((depth != 8 && depth != 10) || (unsigned)level > STD_VIDEO_H265_LEVEL_IDC_6_2)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     if (color && color->hasColorDescription && color->matrixCoefficients == 0)
@@ -19,9 +24,14 @@ VkResult garnet_vt_h265_encode_parameters_ex(struct garnet_vt_h265_encoder *enco
     encoder->manager.max_dec_pic_buffering_minus1[0] = 1;
     encoder->vps = (StdVideoH265VideoParameterSet){ .flags.vps_temporal_id_nesting_flag = 1,
         .pDecPicBufMgr = &encoder->manager, .pProfileTierLevel = &encoder->profile };
+    const uint32_t cropRight = (codedExtent.width - displayExtent.width) / 2u;
+    const uint32_t cropBottom = (codedExtent.height - displayExtent.height) / 2u;
     encoder->sps = (StdVideoH265SequenceParameterSet){ .flags = { .sps_temporal_id_nesting_flag = 1, .amp_enabled_flag = 1,
-        .strong_intra_smoothing_enabled_flag = 1 }, .chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420,
-        .pic_width_in_luma_samples = extent.width, .pic_height_in_luma_samples = extent.height,
+        .strong_intra_smoothing_enabled_flag = 1,
+        .conformance_window_flag = (cropRight || cropBottom) ? 1u : 0u },
+        .chroma_format_idc = STD_VIDEO_H265_CHROMA_FORMAT_IDC_420,
+        .pic_width_in_luma_samples = codedExtent.width, .pic_height_in_luma_samples = codedExtent.height,
+        .conf_win_right_offset = cropRight, .conf_win_bottom_offset = cropBottom,
         .bit_depth_luma_minus8 = depth - 8, .bit_depth_chroma_minus8 = depth - 8, .log2_max_pic_order_cnt_lsb_minus4 = 4,
         .log2_diff_max_min_luma_coding_block_size = 3, .log2_diff_max_min_luma_transform_block_size = 3,
         .max_transform_hierarchy_depth_inter = 3, .max_transform_hierarchy_depth_intra = 3,
@@ -49,6 +59,12 @@ VkResult garnet_vt_h265_encode_parameters_ex(struct garnet_vt_h265_encoder *enco
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR,
         .maxStdVPSCount = 1, .maxStdSPSCount = 1, .maxStdPPSCount = 1, .pParametersAddInfo = &encoder->add };
     return VK_SUCCESS;
+}
+
+VkResult garnet_vt_h265_encode_parameters_ex(struct garnet_vt_h265_encoder *encoder, VkExtent2D extent,
+                                             uint32_t depth, StdVideoH265LevelIdc level,
+                                             const struct garnet_vt_encode_color *color) {
+    return garnet_vt_h265_encode_parameters_cropped(encoder, extent, extent, depth, level, color);
 }
 
 VkResult garnet_vt_h265_encode_parameters(struct garnet_vt_h265_encoder *encoder, VkExtent2D extent,

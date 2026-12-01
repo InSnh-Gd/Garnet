@@ -24,6 +24,10 @@ VkResult garnet_vt_h265_encode_parameters(struct garnet_vt_h265_encoder *encoder
 VkResult garnet_vt_h265_encode_parameters_ex(struct garnet_vt_h265_encoder *encoder, VkExtent2D extent,
                                              uint32_t depth, StdVideoH265LevelIdc level,
                                              const struct garnet_vt_encode_color *color);
+VkResult garnet_vt_h265_encode_parameters_cropped(struct garnet_vt_h265_encoder *encoder,
+                                                  VkExtent2D codedExtent, VkExtent2D displayExtent,
+                                                  uint32_t depth, StdVideoH265LevelIdc level,
+                                                  const struct garnet_vt_encode_color *color);
 VkResult garnet_vt_record_h265_encode(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                      VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
                                      const VkVideoPictureResourceInfoKHR *source, const VkVideoPictureResourceInfoKHR slots[2],

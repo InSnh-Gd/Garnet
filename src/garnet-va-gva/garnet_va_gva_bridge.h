@@ -21,6 +21,9 @@ struct garnet_va_gva_submit_desc {
     const void *chainedOutput;
     const void *bitstreamData;
     uint32_t bitstreamBytes;
+    uint32_t poolType;
+    uint32_t poolIndex;
+    bool hasPoolRef;
 };
 
 /*

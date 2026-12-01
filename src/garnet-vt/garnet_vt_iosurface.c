@@ -69,11 +69,51 @@ bool garnet_vt_stage_pixel_buffer(CVPixelBufferRef source, CVPixelBufferRef *sta
         CFDictionaryRef attrs = pitch && ioProps ? CFDictionaryCreate(NULL, keys, values, 2,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
         CVPixelBufferRef next = NULL;
-        const CVReturn created = attrs ? CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixelFormat, attrs, &next)
-                                       : kCVReturnAllocationFailed;
+        CVReturn created = attrs ? CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixelFormat, attrs, &next)
+                                 : kCVReturnAllocationFailed;
         if (attrs) CFRelease(attrs);
         if (ioProps) CFRelease(ioProps);
         if (pitch) CFRelease(pitch);
+        /* CoreVideo CVPixelBufferCreate returns -6680 for packed 32RGBA on macOS; back it via IOSurfaceCreate. */
+        if ((created != kCVReturnSuccess || !next || !CVPixelBufferGetIOSurface(next)) && !planar) {
+            if (next) {
+                CVPixelBufferRelease(next);
+                next = NULL;
+            }
+            const uint32_t rowBytes = garnet_vt_packed_surface_pitch(width, 4u, 256u);
+            if (rowBytes && (uint64_t)rowBytes * height <= INT32_MAX) {
+                const int32_t wVal = (int32_t)width;
+                const int32_t hVal = (int32_t)height;
+                const int32_t bpeVal = 4;
+                const int32_t bprVal = (int32_t)rowBytes;
+                const int32_t fmtVal = (int32_t)pixelFormat;
+                CFNumberRef nW = CFNumberCreate(NULL, kCFNumberSInt32Type, &wVal);
+                CFNumberRef nH = CFNumberCreate(NULL, kCFNumberSInt32Type, &hVal);
+                CFNumberRef nBpe = CFNumberCreate(NULL, kCFNumberSInt32Type, &bpeVal);
+                CFNumberRef nBpr = CFNumberCreate(NULL, kCFNumberSInt32Type, &bprVal);
+                CFNumberRef nFmt = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmtVal);
+                const void *ioKeys[] = {
+                    kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
+                    kIOSurfaceBytesPerRow, kIOSurfacePixelFormat,
+                };
+                const void *ioVals[] = { nW, nH, nBpe, nBpr, nFmt };
+                CFDictionaryRef surfDict = (nW && nH && nBpe && nBpr && nFmt)
+                    ? CFDictionaryCreate(NULL, ioKeys, ioVals, 5, &kCFTypeDictionaryKeyCallBacks,
+                                         &kCFTypeDictionaryValueCallBacks)
+                    : NULL;
+                IOSurfaceRef surf = surfDict ? IOSurfaceCreate(surfDict) : NULL;
+                if (surf) {
+                    created = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surf, NULL, &next);
+                    CFRelease(surf);
+                }
+                if (surfDict) CFRelease(surfDict);
+                if (nFmt) CFRelease(nFmt);
+                if (nBpr) CFRelease(nBpr);
+                if (nBpe) CFRelease(nBpe);
+                if (nH) CFRelease(nH);
+                if (nW) CFRelease(nW);
+            }
+        }
         if (created != kCVReturnSuccess || !next || !CVPixelBufferGetIOSurface(next)) {
             if (next) CVPixelBufferRelease(next);
             return false;

@@ -107,3 +107,175 @@ VkResult garnet_vt_record_av1_encode(const struct garnet_video_device *device, c
     if (result == VK_SUCCESS) *pending = (struct garnet_vt_av1_encode_state){ .reference = reconstructed, .slot = slot, .valid = true };
     return result;
 }
+
+VkResult garnet_vt_record_av1_encode_pic(const struct garnet_video_device *device,
+                                        const struct garnet_vt_session *session,
+                                        VkCommandBuffer commands, const struct garnet_vt_bitstream *output,
+                                        const VkVideoPictureResourceInfoKHR *source,
+                                        const VkVideoPictureResourceInfoKHR *slots,
+                                        const struct garnet_vt_av1_encode_pic *pic, uint32_t qindex,
+                                        const struct garnet_vt_rate_control *rate, VkQueryPool feedback,
+                                        StdVideoEncodeAV1ReferenceInfo *outRef) {
+    if (!session || !source || !slots || !pic || !pic->dpbRefs || !outRef)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    if (!source->imageViewBinding || pic->dpbSlotCount < 2 || pic->dpbSlotCount > 3 ||
+        pic->setupSlot >= pic->dpbSlotCount || qindex > 255 ||
+        !source->codedExtent.width || !source->codedExtent.height ||
+        source->codedExtent.width > 8192 || source->codedExtent.height > 4352)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    for (uint32_t i = 0; i < pic->dpbSlotCount; ++i) {
+        if (!slots[i].imageViewBinding) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    }
+
+    const bool key = pic->keyframe;
+    const bool isB = !key && pic->l1Slot >= 0;
+    if (key && (pic->l0Slot >= 0 || pic->l1Slot >= 0))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (!key && (pic->l0Slot < 0 || (uint32_t)pic->l0Slot >= pic->dpbSlotCount ||
+                 (uint8_t)pic->l0Slot == pic->setupSlot))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (isB && (pic->dpbSlotCount < 3 ||
+                (uint32_t)pic->l1Slot >= pic->dpbSlotCount ||
+                (uint8_t)pic->l1Slot == pic->setupSlot ||
+                pic->l0Slot == pic->l1Slot))
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    const VkVideoEncodeRateControlInfoKHR cqp = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+        .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR };
+    const VkVideoEncodeRateControlInfoKHR *configuration = rate ? &rate->info : &cqp;
+    const bool rateUpdate = pic->initialized && rate && rate->pendingUpdate;
+    const bool modeChanged = rateUpdate &&
+        (!rate->previousInfo || rate->previousInfo->rateControlMode != configuration->rateControlMode);
+    const bool resetControl = !pic->initialized ||
+        (rateUpdate && (modeChanged ||
+                        configuration->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR));
+
+    const VkExtent2D renderExtent = (pic->displayExtent.width && pic->displayExtent.height)
+        ? pic->displayExtent : source->codedExtent;
+    const bool renderDifferent = pic->padded ||
+        renderExtent.width != source->codedExtent.width ||
+        renderExtent.height != source->codedExtent.height;
+    const StdVideoAV1FrameType type = key ? STD_VIDEO_AV1_FRAME_TYPE_KEY : STD_VIDEO_AV1_FRAME_TYPE_INTER;
+    const StdVideoEncodeAV1ReferenceInfo reconstructed = { .frame_type = type, .OrderHint = pic->orderHint };
+
+    StdVideoEncodeAV1PictureInfo standard = {
+        .flags = {
+            .show_frame = pic->showFrame ? 1u : 0u,
+            .showable_frame = (!pic->showFrame && pic->showableFrame) ? 1u : 0u,
+            .error_resilient_mode = key ? 1u : 0u,
+            .render_and_frame_size_different = renderDifferent ? 1u : 0u,
+            .is_filter_switchable = 1u,
+        },
+        .frame_type = type,
+        .order_hint = pic->orderHint,
+        .primary_ref_frame = key ? STD_VIDEO_AV1_PRIMARY_REF_NONE : 0u,
+        .refresh_frame_flags = key ? 255u : (pic->isReference ? (uint8_t)(1u << pic->setupSlot) : 0u),
+        .render_width_minus_1 = renderExtent.width - 1u,
+        .render_height_minus_1 = renderExtent.height - 1u,
+        .interpolation_filter = STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE,
+        .TxMode = STD_VIDEO_AV1_TX_MODE_SELECT,
+    };
+    if (!key) {
+        for (size_t i = 0; i < STD_VIDEO_AV1_REFS_PER_FRAME; ++i)
+            standard.ref_frame_idx[i] = (uint8_t)pic->l0Slot;
+        standard.ref_order_hint[pic->l0Slot] = pic->dpbRefs[pic->l0Slot].OrderHint;
+        if (isB) {
+            standard.ref_frame_idx[6] = (uint8_t)pic->l1Slot;
+            standard.ref_order_hint[pic->l1Slot] = pic->dpbRefs[pic->l1Slot].OrderHint;
+        }
+    }
+
+    const bool constantQ = !rate || rate->info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+    VkVideoEncodeAV1PictureInfoKHR codec = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR,
+        .predictionMode = key ? VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_INTRA_ONLY_KHR :
+            (isB ? VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_BIDIRECTIONAL_COMPOUND_KHR :
+                   VK_VIDEO_ENCODE_AV1_PREDICTION_MODE_SINGLE_REFERENCE_KHR),
+        .rateControlGroup = key ? VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_INTRA_KHR :
+            (isB ? VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_BIPREDICTIVE_KHR :
+                   VK_VIDEO_ENCODE_AV1_RATE_CONTROL_GROUP_PREDICTIVE_KHR),
+        .constantQIndex = constantQ ? qindex : 0u,
+        .pStdPictureInfo = &standard,
+    };
+    for (size_t index = 0; index < VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR; ++index)
+        codec.referenceNameSlotIndices[index] = -1;
+    if (!key) codec.referenceNameSlotIndices[0] = pic->l0Slot;
+    if (isB) codec.referenceNameSlotIndices[6] = pic->l1Slot;
+
+    VkVideoEncodeAV1DpbSlotInfoKHR dpbInfos[2];
+    VkVideoReferenceSlotInfoKHR references[3];
+    uint32_t refCount = 0;
+    if (!key) {
+        dpbInfos[refCount] = (VkVideoEncodeAV1DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &pic->dpbRefs[pic->l0Slot],
+        };
+        references[refCount] = (VkVideoReferenceSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+            .pNext = &dpbInfos[refCount],
+            .slotIndex = pic->l0Slot,
+            .pPictureResource = &slots[pic->l0Slot],
+        };
+        refCount++;
+    }
+    if (isB) {
+        dpbInfos[refCount] = (VkVideoEncodeAV1DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &pic->dpbRefs[pic->l1Slot],
+        };
+        references[refCount] = (VkVideoReferenceSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+            .pNext = &dpbInfos[refCount],
+            .slotIndex = pic->l1Slot,
+            .pPictureResource = &slots[pic->l1Slot],
+        };
+        refCount++;
+    }
+    references[refCount] = (VkVideoReferenceSlotInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+        .slotIndex = -1,
+        .pPictureResource = &slots[pic->setupSlot],
+    };
+
+    const VkVideoEncodeAV1DpbSlotInfoKHR current = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+        .pStdReferenceInfo = &reconstructed,
+    };
+    const VkVideoReferenceSlotInfoKHR setup = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+        .pNext = &current,
+        .slotIndex = pic->setupSlot,
+        .pPictureResource = &slots[pic->setupSlot],
+    };
+    const VkVideoEncodeRateControlInfoKHR *beginRate =
+        !pic->initialized ? NULL : (rateUpdate && rate->previousInfo ? rate->previousInfo : configuration);
+    const VkVideoBeginCodingInfoKHR begin = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+        .pNext = beginRate,
+        .referenceSlotCount = refCount + 1u,
+        .pReferenceSlots = references,
+    };
+    const VkVideoCodingControlInfoKHR control = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
+        .pNext = configuration,
+        .flags = (resetControl ? VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR : 0u) |
+                 VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR,
+    };
+    const VkVideoEncodeInfoKHR picture = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR,
+        .pNext = &codec,
+        .dstBuffer = output->buffer,
+        .dstBufferRange = output->bytes,
+        .srcPictureResource = *source,
+        .pSetupReferenceSlot = &setup,
+        .referenceSlotCount = refCount,
+        .pReferenceSlots = refCount ? references : NULL,
+    };
+    const VkResult result = garnet_vt_record_picture(device, session, commands, &begin,
+                                                     (!pic->initialized || rateUpdate) ? &control : NULL,
+                                                     &picture, feedback);
+    if (result == VK_SUCCESS) *outRef = reconstructed;
+    return result;
+}

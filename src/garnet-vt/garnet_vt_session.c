@@ -383,6 +383,31 @@ bool garnet_vt_encode_extent_supported(uint32_t fourcc, VkExtent2D extent,
     return false;
 }
 
+bool garnet_vt_encode_coded_extent(uint32_t fourcc, VkExtent2D displayExtent,
+                                   VkExtent2D minCoded, VkExtent2D maxCoded,
+                                   VkExtent2D *codedOut) {
+    if (!codedOut || !displayExtent.width || !displayExtent.height ||
+        ((displayExtent.width | displayExtent.height) & 1u))
+        return false;
+    const uint32_t minDisplay = fourcc == 'avc1' ? 16u : 64u;
+    if (displayExtent.width < minDisplay || displayExtent.height < minDisplay) return false;
+    VkExtent2D coded = {
+        .width = displayExtent.width < minCoded.width ? minCoded.width : displayExtent.width,
+        .height = displayExtent.height < minCoded.height ? minCoded.height : displayExtent.height,
+    };
+    if (coded.width & 1u) {
+        if (coded.width == UINT32_MAX) return false;
+        ++coded.width;
+    }
+    if (coded.height & 1u) {
+        if (coded.height == UINT32_MAX) return false;
+        ++coded.height;
+    }
+    if (!garnet_vt_encode_extent_supported(fourcc, coded, minCoded, maxCoded)) return false;
+    *codedOut = coded;
+    return true;
+}
+
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities) {
     *control = (struct garnet_vt_rate_control){0};

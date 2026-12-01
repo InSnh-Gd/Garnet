@@ -43,13 +43,14 @@ enum garnet_avd_status {
 
 /* Media domains (AVD_MediaFunctionCap.domain / AVD_ContextConfig.domain). */
 enum garnet_avd_domain {
-    GARNET_AVD_DOMAIN_DECODE   = 0x01u,
-    GARNET_AVD_DOMAIN_ENCODE   = 0x02u,
-    GARNET_AVD_DOMAIN_POSTPROC = 0x10u,
-    GARNET_AVD_DOMAIN_STATS    = 0x20u,
-    GARNET_AVD_DOMAIN_DRM      = 0x80u,
-    GARNET_AVD_DOMAIN_AUX_200  = 0x200u,
-    GARNET_AVD_DOMAIN_AUX_400  = 0x400u,
+    GARNET_AVD_DOMAIN_DECODE       = 0x01u,
+    GARNET_AVD_DOMAIN_GFX_POSTPROC = 0x02u,
+    GARNET_AVD_DOMAIN_POSTPROC     = 0x10u,
+    GARNET_AVD_DOMAIN_ENCODE       = 0x20u,
+    GARNET_AVD_DOMAIN_CHAIN        = 0x80u,
+    GARNET_AVD_DOMAIN_DRM          = 0x80u,
+    GARNET_AVD_DOMAIN_AUX_200      = 0x200u,
+    GARNET_AVD_DOMAIN_AUX_400      = 0x400u,
 };
 
 /* Codec / function bitmasks inside each domain. */
@@ -64,22 +65,40 @@ enum garnet_avd_decode_func {
 };
 
 enum garnet_avd_encode_func {
-    GARNET_AVD_ENC_H264_BASE = 0x00000010ull,
-    GARNET_AVD_ENC_H264_VCE  = 0x00000020ull,
-    GARNET_AVD_ENC_H264_ALT  = 0x00000040ull,
-    GARNET_AVD_ENC_HEVC_MAIN = 0x40000000ull,
-    GARNET_AVD_ENC_HEVC_AMD2 = 0x80000000ull,
+    GARNET_AVD_ENC_H264 = 0x00000800ull,
+    GARNET_AVD_ENC_HEVC = 0x00001000ull,
 };
 
 enum garnet_avd_postproc_func {
-    GARNET_AVD_PP_OUTPUT   = 0x00000001ull,
-    GARNET_AVD_PP_CONVERT  = 0x00000020ull,
-    GARNET_AVD_PP_COPY_EXT = 0x80000000ull,
+    GARNET_AVD_PP_OUTPUT      = 0x00000001ull,
+    GARNET_AVD_GFX_PP_CONVERT = 0x00000010ull,
+    GARNET_AVD_PP_CONVERT     = 0x00000020ull,
+    GARNET_AVD_PP_COPY_EXT    = 0x80000000ull,
+};
+
+enum garnet_avd_chain_func {
+    GARNET_AVD_CHAIN_CLEAR = 0x00000001ull,
 };
 
 #define GARNET_AVD_FOURCC_RAWB  0x72617762u /* 'rawb' */
 #define GARNET_AVD_FOURCC_NV12  0x4e563132u /* 'NV12' */
+#define GARNET_AVD_FOURCC_X420  0x78343230u /* 'x420' */
+#define GARNET_AVD_FOURCC_420F  0x34323066u /* '420f' */
+#define GARNET_AVD_FOURCC_XF20  0x78663230u /* 'xf20' */
 #define GARNET_AVD_FOURCC_2VUY  0x32767579u /* '2vuy' */
+
+#define GARNET_AVD_FORMAT_SLOTS 64u
+
+/* Candidate codecParams offsets for buffer pool routing. */
+#define GARNET_AVD_H264_DEC_POOL_TYPE_OFF  0x270u
+#define GARNET_AVD_H264_DEC_POOL_INDEX_OFF 0x274u
+#define GARNET_AVD_ENC_POOL_TYPE_OFF       0x000u
+#define GARNET_AVD_ENC_POOL_INDEX_OFF      0x004u
+
+/* Buffer pool info defaults returned by slot 5 (GetBufferPoolInfo). */
+#define GARNET_AVD_POOL_INFO_DWORD0 0x40u
+#define GARNET_AVD_POOL_INFO_DWORD1 0x80u
+#define GARNET_AVD_POOL_INFO_DWORD5 0x80u
 
 /* Buffer/surface pool types validated by AMDRadeonVADriver2 slots 6/7/9/10. */
 enum garnet_avd_pool_type {
@@ -119,6 +138,7 @@ enum garnet_avd_route {
     GARNET_AVD_ROUTE_H264_ENCODE,
     GARNET_AVD_ROUTE_HEVC_ENCODE,
     GARNET_AVD_ROUTE_NV12_POSTPROC,
+    GARNET_AVD_ROUTE_CLEAR_CHAIN,
 };
 
 struct garnet_avd_accelerator;
@@ -141,6 +161,11 @@ struct garnet_avd_engine_info {
     uint32_t reserved0;
 };
 
+struct garnet_avd_format_entry {
+    uint32_t fourcc;
+    uint32_t flags;
+};
+
 struct garnet_avd_media_function_cap {
     uint32_t domain;
     uint32_t reserved0;
@@ -150,9 +175,9 @@ struct garnet_avd_media_function_cap {
     uint64_t maxBandwidth;
     uint64_t availBandwidth;
     uint32_t inputFormatCount;
-    uint32_t inputFormat0;
-    uint32_t flags;
-    uint8_t formatTable[0x3fc];
+    struct garnet_avd_format_entry inputs[GARNET_AVD_FORMAT_SLOTS];
+    uint32_t outputFormatCount;
+    struct garnet_avd_format_entry outputs[GARNET_AVD_FORMAT_SLOTS];
     const struct garnet_avd_media_function_cap *chainedNext;
 };
 
@@ -380,14 +405,20 @@ _Static_assert(sizeof(struct garnet_avd_engine_info) == GARNET_AVD_ENGINE_INFO_B
 _Static_assert(offsetof(struct garnet_avd_engine_info, bandwidth) == 0x88u,
                "AVD_EngineInfo.bandwidth offset");
 
+_Static_assert(sizeof(struct garnet_avd_format_entry) == 0x08u,
+               "AVD_FormatEntry size must equal 8");
 _Static_assert(sizeof(struct garnet_avd_media_function_cap) == GARNET_AVD_MEDIA_FUNC_CAP_BYTES,
                "AVD_MediaFunctionCap size must equal 0x438");
 _Static_assert(offsetof(struct garnet_avd_media_function_cap, functionBit) == 0x08u,
                "AVD_MediaFunctionCap.functionBit offset");
 _Static_assert(offsetof(struct garnet_avd_media_function_cap, maxBandwidth) == 0x18u,
                "AVD_MediaFunctionCap.maxBandwidth offset");
-_Static_assert(offsetof(struct garnet_avd_media_function_cap, inputFormat0) == 0x2cu,
-               "AVD_MediaFunctionCap.inputFormat0 offset");
+_Static_assert(offsetof(struct garnet_avd_media_function_cap, inputs) == 0x2cu,
+               "AVD_MediaFunctionCap.inputs offset");
+_Static_assert(offsetof(struct garnet_avd_media_function_cap, outputFormatCount) == 0x22cu,
+               "AVD_MediaFunctionCap.outputFormatCount offset");
+_Static_assert(offsetof(struct garnet_avd_media_function_cap, outputs) == 0x230u,
+               "AVD_MediaFunctionCap.outputs offset");
 _Static_assert(offsetof(struct garnet_avd_media_function_cap, chainedNext) == 0x430u,
                "AVD_MediaFunctionCap.chainedNext offset");
 
@@ -434,6 +465,18 @@ _Static_assert(offsetof(struct garnet_avd_context_config, height) == 0x24u,
                "AVD_ContextConfig.height offset");
 _Static_assert(offsetof(struct garnet_avd_context_config, chainedNext) == 0x38u,
                "AVD_ContextConfig.chainedNext offset");
+_Static_assert(sizeof(struct garnet_avd_buffer_pool_info) == 0x34u,
+               "AVD_BufferPoolInfo size must equal 0x34");
+_Static_assert(offsetof(struct garnet_avd_buffer_pool_info, subMode) == 0x0cu,
+               "AVD_BufferPoolInfo.subMode offset");
+_Static_assert(offsetof(struct garnet_avd_buffer_pool_info, minBuffers) == 0x1cu,
+               "AVD_BufferPoolInfo.minBuffers offset");
+_Static_assert(offsetof(struct garnet_avd_buffer_pool_info, maxBuffers) == 0x20u,
+               "AVD_BufferPoolInfo.maxBuffers offset");
+_Static_assert(offsetof(struct garnet_avd_buffer_pool_info, maxBufferBytes) == 0x2cu,
+               "AVD_BufferPoolInfo.maxBufferBytes offset");
+_Static_assert(offsetof(struct garnet_avd_buffer_pool_info, alignment) == 0x30u,
+               "AVD_BufferPoolInfo.alignment offset");
 _Static_assert(offsetof(struct garnet_avd_buffer_pool_alloc, bufferCount) == 0x14u,
                "AVD_BufferPoolAlloc.bufferCount offset");
 _Static_assert(offsetof(struct garnet_avd_buffer_pool_alloc, outBufferPtrs) == 0x18u,
@@ -471,8 +514,9 @@ static inline bool garnet_avd_surface_pool_type_valid(uint32_t poolType) {
 
 /*
  * Route only H.264/HEVC decode (and encode when enabled) plus NV12 postproc.
- * VP9, AV1, DRM (0x80), MPEG-2, VC-1, JPEG, and unknown codes are refused so
- * AV1/VP9 remain on MediaExtension + libgarnetvt and DRM fails closed.
+ * VP9, AV1, DRM (0x80), MPEG-2, VC-1, JPEG, and unknown codes are refused on
+ * command submission so AV1/VP9 remain on MediaExtension + libgarnetvt and
+ * DRM paths fail closed.
  */
 static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
                                                               uint64_t funcBit,
@@ -482,16 +526,9 @@ static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
         if (funcBit == GARNET_AVD_DEC_H264) return GARNET_AVD_ROUTE_H264_DECODE;
         if (funcBit == GARNET_AVD_DEC_HEVC) return GARNET_AVD_ROUTE_HEVC_DECODE;
         return GARNET_AVD_ROUTE_REJECT;
-    case GARNET_AVD_DOMAIN_ENCODE:
-        if (!allowEncode) return GARNET_AVD_ROUTE_REJECT;
-        if (funcBit == GARNET_AVD_ENC_H264_BASE ||
-            funcBit == GARNET_AVD_ENC_H264_VCE ||
-            funcBit == GARNET_AVD_ENC_H264_ALT) {
-            return GARNET_AVD_ROUTE_H264_ENCODE;
-        }
-        if (funcBit == GARNET_AVD_ENC_HEVC_MAIN ||
-            funcBit == GARNET_AVD_ENC_HEVC_AMD2) {
-            return GARNET_AVD_ROUTE_HEVC_ENCODE;
+    case GARNET_AVD_DOMAIN_GFX_POSTPROC:
+        if (funcBit == GARNET_AVD_GFX_PP_CONVERT) {
+            return GARNET_AVD_ROUTE_NV12_POSTPROC;
         }
         return GARNET_AVD_ROUTE_REJECT;
     case GARNET_AVD_DOMAIN_POSTPROC:
@@ -499,9 +536,43 @@ static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
             return GARNET_AVD_ROUTE_NV12_POSTPROC;
         }
         return GARNET_AVD_ROUTE_REJECT;
+    case GARNET_AVD_DOMAIN_ENCODE:
+        if (!allowEncode) return GARNET_AVD_ROUTE_REJECT;
+        if (funcBit == GARNET_AVD_ENC_H264) return GARNET_AVD_ROUTE_H264_ENCODE;
+        if (funcBit == GARNET_AVD_ENC_HEVC) return GARNET_AVD_ROUTE_HEVC_ENCODE;
+        return GARNET_AVD_ROUTE_REJECT;
     default:
         return GARNET_AVD_ROUTE_REJECT;
     }
+}
+
+/*
+ * Context creation additionally admits AppleGVA's clear discovery chain record
+ * (domain=0x80, functionBit=1, param1=0) only when chained directly to clear
+ * H.264 or HEVC decode. Any DRM subtype, non-zero DRM param1, or unchained/
+ * non-decode target fails closed.
+ */
+static inline enum garnet_avd_route garnet_avd_classify_context(const struct garnet_avd_context_config *cfg,
+                                                                bool allowEncode) {
+    if (!cfg) return GARNET_AVD_ROUTE_REJECT;
+    if (cfg->domain == GARNET_AVD_DOMAIN_CHAIN) {
+        if (cfg->functionBit != GARNET_AVD_CHAIN_CLEAR || cfg->param1 != 0u) {
+            return GARNET_AVD_ROUTE_REJECT;
+        }
+        const struct garnet_avd_context_config *next = cfg->chainedNext;
+        if (!next || next->domain != GARNET_AVD_DOMAIN_DECODE ||
+            next->chainedNext != NULL || next->param1 != 0u) {
+            return GARNET_AVD_ROUTE_REJECT;
+        }
+        const enum garnet_avd_route nextRoute =
+            garnet_avd_classify_route(next->domain, next->functionBit, false);
+        if (nextRoute == GARNET_AVD_ROUTE_H264_DECODE ||
+            nextRoute == GARNET_AVD_ROUTE_HEVC_DECODE) {
+            return GARNET_AVD_ROUTE_CLEAR_CHAIN;
+        }
+        return GARNET_AVD_ROUTE_REJECT;
+    }
+    return garnet_avd_classify_route(cfg->domain, cfg->functionBit, allowEncode);
 }
 
 static inline bool garnet_avd_validate_create_input(const struct garnet_avd_create_input *in,

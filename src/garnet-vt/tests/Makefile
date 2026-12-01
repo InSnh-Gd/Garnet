@@ -14,6 +14,7 @@ VT_SOURCES := \
 	../garnet_vt_h264_encode.c \
 	../garnet_vt_h265_encode.c \
 	../garnet_vt_av1_encode.c \
+	../garnet_vt_reorder.c \
 	../garnet_vt_vp9.c \
 	../garnet_vt_images.c \
 	../garnet_vt_av1.c \

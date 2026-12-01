@@ -71,6 +71,9 @@ bool garnet_vt_select_rgb_model(VkVideoEncodeRgbModelConversionFlagsVALVE suppor
                                 VkVideoEncodeRgbModelConversionFlagBitsVALVE *modelOut);
 bool garnet_vt_encode_extent_supported(uint32_t fourcc, VkExtent2D extent,
                                        VkExtent2D minCoded, VkExtent2D maxCoded);
+bool garnet_vt_encode_coded_extent(uint32_t fourcc, VkExtent2D displayExtent,
+                                   VkExtent2D minCoded, VkExtent2D maxCoded,
+                                   VkExtent2D *codedOut);
 
 VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, const struct garnet_vt_rate_request *request,
                                     const VkVideoEncodeCapabilitiesKHR *capabilities);
