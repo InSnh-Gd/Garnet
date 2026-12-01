@@ -8,6 +8,7 @@
 #endif
 #include "garnet_plane.h"
 #include "garnet_binary_archive.h"
+#include "garnet_hdr_pq.h"
 #endif
 
 #if !defined(GARNET_DISPLAY_LATE_ONLY) && !defined(GARNET_PRESENT_CAPTURE_ONLY)
@@ -295,6 +296,291 @@ static void rdna4s_poll_hold_switch(BOOL forceLog) {
     }
 }
 
+// Live DP plane format, HDR10 colorspace classification, deduplicated surface telemetry,
+// and lazy Compute-PQ Vulkan pipeline state. Plane/surface tables live under RDNA4S.mu;
+// pipeline creation uses pipeMu alone (never nested with RDNA4S.mu).
+typedef struct {
+    uint32_t liveFmt;
+    uint32_t hdrActive;
+    float    refWhiteNits;
+    struct {
+        uint32_t sid, spf, bpr;
+        garnet_colorspace_t cs;
+        garnet_scan_action_t action;
+    } surf[64];
+    unsigned surfi;
+    struct {
+        uint32_t srcBpr;
+        garnet_colorspace_t cs;
+        garnet_scan_action_t action;
+    } slotMeta[RDNA4DF_MAX_SLOTS];
+    struct {
+        uint32_t spf, w, h, bpr, liveFmt, hdrActive;
+        garnet_scan_action_t action;
+        char csName[64];
+    } tel[64];
+    unsigned ntel;
+    pthread_mutex_t pipeMu;
+    int compInit;   // 0 untried, 1 ready, -1 failed
+    BOOL usePushDesc;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pipeLayout;
+    VkPipeline pipe;
+    VkDescriptorPool descPool;
+    VkDescriptorSet descSet[RDNA4DF_MAX_SLOTS];
+} RDNA4HdrState;
+
+static RDNA4HdrState RDNA4HDR = {
+    .liveFmt = RDNA4N_SCAN_FMT_ARGB8888,
+    .refWhiteNits = GARNET_HDR_REF_WHITE_DEFAULT_NITS,
+    .pipeMu = PTHREAD_MUTEX_INITIALIZER,
+};
+static _Thread_local uint32_t rdna4s_tls_dp_sid;
+
+static void rdna4s_hdr_fourcc_str(uint32_t spf, char out[5]) {
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)((spf >> (24 - i * 8)) & 0xFFu);
+        out[i] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : '?';
+    }
+    out[4] = '\0';
+}
+
+// Queries kIOSurfaceColorSpace outside RDNA4S.mu (IOSurfaceLookup/CopyValue perform IPC).
+static garnet_colorspace_t rdna4s_hdr_query_iosurface_cs(uint32_t sid, char *nameOut, size_t nameCap) {
+    if (nameCap) snprintf(nameOut, nameCap, "<none>");
+    if (!sid) return GARNET_CS_UNKNOWN;
+    IOSurfaceRef ios = IOSurfaceLookup(sid);
+    if (!ios) return GARNET_CS_UNKNOWN;
+    garnet_colorspace_t cs = GARNET_CS_UNKNOWN;
+    CFTypeRef val = IOSurfaceCopyValue(ios, kIOSurfaceColorSpace);
+    if (val) {
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            char buf[128] = { 0 };
+            if (CFStringGetCString((CFStringRef)val, buf, (CFIndex)sizeof buf, kCFStringEncodingUTF8)) {
+                if (nameCap) snprintf(nameOut, nameCap, "%s", buf);
+                cs = garnet_hdr_parse_colorspace_name(buf);
+            }
+        } else if (CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef dict = (CFDictionaryRef)val;
+            const void *nv = CFDictionaryGetValue(dict, CFSTR("Name"));
+            if (!nv) nv = CFDictionaryGetValue(dict, CFSTR("kCGColorSpaceName"));
+            if (nv && CFGetTypeID((CFTypeRef)nv) == CFStringGetTypeID()) {
+                char buf[128] = { 0 };
+                if (CFStringGetCString((CFStringRef)nv, buf, (CFIndex)sizeof buf, kCFStringEncodingUTF8)) {
+                    if (nameCap) snprintf(nameOut, nameCap, "%s", buf);
+                    cs = garnet_hdr_parse_colorspace_name(buf);
+                }
+            } else if (nameCap) {
+                snprintf(nameOut, nameCap, "<dict:%ld>", (long)CFDictionaryGetCount(dict));
+            }
+        } else if (CFGetTypeID(val) == CFDataGetTypeID()) {
+            if (nameCap) snprintf(nameOut, nameCap, "<icc:%ldB>", (long)CFDataGetLength((CFDataRef)val));
+        } else if (nameCap) {
+            snprintf(nameOut, nameCap, "<cf:%lu>", (unsigned long)CFGetTypeID(val));
+        }
+        CFRelease(val);
+    }
+    CFRelease(ios);
+    return cs;
+}
+
+static void rdna4s_hdr_telemetry_log_locked(uint32_t spf, const char *csName, uint32_t w, uint32_t h,
+                                            uint32_t bpr, uint32_t liveFmt, uint32_t hdrActive,
+                                            garnet_scan_action_t action) {
+    const char *cs = (csName && csName[0]) ? csName : "<none>";
+    for (unsigned i = 0; i < RDNA4HDR.ntel; i++) {
+        if (RDNA4HDR.tel[i].spf == spf && RDNA4HDR.tel[i].w == w && RDNA4HDR.tel[i].h == h &&
+            RDNA4HDR.tel[i].bpr == bpr && RDNA4HDR.tel[i].liveFmt == liveFmt &&
+            RDNA4HDR.tel[i].hdrActive == hdrActive && RDNA4HDR.tel[i].action == action &&
+            !strncmp(RDNA4HDR.tel[i].csName, cs, sizeof RDNA4HDR.tel[i].csName - 1))
+            return;
+    }
+    if (RDNA4HDR.ntel >= 64u) return;
+    unsigned idx = RDNA4HDR.ntel++;
+    RDNA4HDR.tel[idx].spf = spf; RDNA4HDR.tel[idx].w = w; RDNA4HDR.tel[idx].h = h;
+    RDNA4HDR.tel[idx].bpr = bpr; RDNA4HDR.tel[idx].liveFmt = liveFmt;
+    RDNA4HDR.tel[idx].hdrActive = hdrActive; RDNA4HDR.tel[idx].action = action;
+    snprintf(RDNA4HDR.tel[idx].csName, sizeof RDNA4HDR.tel[idx].csName, "%s", cs);
+    char fc[5]; rdna4s_hdr_fourcc_str(spf, fc);
+    if (action == GARNET_SCAN_REJECT) {
+        RDNA4LOG_WARN("scanout: surface telemetry (rejected): fourcc='%s' (0x%08x) cs=%s mtl=%s %ux%u bpr=%u live_fmt=%u hdr=%u -> %s",
+                      fc, spf, cs, garnet_hdr_mtl_fmt_name(spf), w, h, bpr, liveFmt, hdrActive, garnet_hdr_action_name(action));
+    } else {
+        RDNA4LOG("scanout: surface telemetry: fourcc='%s' (0x%08x) cs=%s mtl=%s %ux%u bpr=%u live_fmt=%u hdr=%u -> %s",
+                 fc, spf, cs, garnet_hdr_mtl_fmt_name(spf), w, h, bpr, liveFmt, hdrActive, garnet_hdr_action_name(action));
+    }
+}
+
+static void rdna4s_hdr_surf_put_locked(uint32_t sid, uint32_t spf, uint32_t bpr,
+                                       garnet_colorspace_t cs, garnet_scan_action_t action) {
+    if (!sid) return;
+    unsigned k = 0;
+    for (; k < 64u; k++) if (RDNA4HDR.surf[k].sid == sid) break;
+    if (k == 64u) k = RDNA4HDR.surfi++ % 64u;
+    RDNA4HDR.surf[k].sid = sid; RDNA4HDR.surf[k].spf = spf; RDNA4HDR.surf[k].bpr = bpr;
+    RDNA4HDR.surf[k].cs = cs; RDNA4HDR.surf[k].action = action;
+}
+
+static BOOL rdna4s_hdr_surf_find_locked(uint32_t sid, uint32_t *bpr, garnet_colorspace_t *cs,
+                                        garnet_scan_action_t *action) {
+    if (!sid) return NO;
+    for (unsigned k = 0; k < 64u; k++) {
+        if (RDNA4HDR.surf[k].sid == sid) {
+            if (bpr) *bpr = RDNA4HDR.surf[k].bpr;
+            if (cs) *cs = RDNA4HDR.surf[k].cs;
+            if (action) *action = RDNA4HDR.surf[k].action;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Generic DP primary scanout slot registration supporting both fmt 8 (ARGB8888) and
+// fmt 10 (ARGB2101010) via radv_darwin_rdna4n_call + bohandle without Mesa changes.
+static int rdna4s_k_register(VkDeviceMemory mem, uint32_t pitch, uint32_t w, uint32_t h,
+                             uint32_t fmt, uint32_t *slot, uint64_t *mc) {
+    if (RDNA4X.call && RDNA4X.bohandle) {
+        uint32_t handle = 0;
+        int rc = RDNA4X.bohandle(RDNA4R.dev, mem, &handle);
+        if (rc) return rc;
+        const struct rdna4n_scan_reg reg = {
+            .handle = handle, .reserved0 = 0, .offset = 0,
+            .pitch_bytes = pitch, .height = h, .width = w, .format = fmt,
+        };
+        uint64_t o[2] = { 0, 0 };
+        uint32_t no = 2;
+        rc = RDNA4X.call(RDNA4R.dev, RDNA4N_SEL_SCAN_REGISTER, NULL, 0, &reg, sizeof reg, o, &no, NULL, NULL);
+        if (rc) return rc;
+        if (no != 2) return -EIO;
+        *slot = (uint32_t)o[0];
+        *mc = o[1];
+        return 0;
+    }
+    if (fmt != RDNA4N_SCAN_FMT_ARGB8888) return -ENOSYS;
+    return RDNA4S.fg(RDNA4R.dev, mem, 0, pitch, w, h, slot, mc);
+}
+
+static BOOL rdna4s_hdr_ensure_pipeline(void) {
+    pthread_mutex_lock(&RDNA4HDR.pipeMu);
+    if (RDNA4HDR.compInit != 0) {
+        BOOL ok = RDNA4HDR.compInit > 0;
+        pthread_mutex_unlock(&RDNA4HDR.pipeMu);
+        return ok;
+    }
+    const BOOL push = RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet != NULL;
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    };
+    VkDescriptorSetLayoutCreateInfo dslCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
+        .bindingCount = 2, .pBindings = bindings,
+    };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet sets[RDNA4DF_MAX_SLOTS] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkResult r = vkCreateDescriptorSetLayout(RDNA4R.dev, &dslCi, NULL, &dsl);
+    if (r == VK_SUCCESS) {
+        VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = (uint32_t)sizeof(garnet_hdr_pq_pc_t) };
+        VkPipelineLayoutCreateInfo plCi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &dsl,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
+        };
+        r = vkCreatePipelineLayout(RDNA4R.dev, &plCi, NULL, &pl);
+    }
+    if (r == VK_SUCCESS) {
+        VkShaderModuleCreateInfo smCi = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof garnet_hdr_pq_comp_spv, .pCode = garnet_hdr_pq_comp_spv,
+        };
+        r = vkCreateShaderModule(RDNA4R.dev, &smCi, NULL, &sm);
+    }
+    if (r == VK_SUCCESS) {
+        VkComputePipelineCreateInfo cpCi = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+            .layout = pl,
+        };
+        r = vkCreateComputePipelines(RDNA4R.dev, RDNA4R.pc, 1, &cpCi, NULL, &pipe);
+    }
+    if (sm) vkDestroyShaderModule(RDNA4R.dev, sm, NULL);
+    if (r == VK_SUCCESS && !push) {
+        VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2u * RDNA4DF_MAX_SLOTS };
+        VkDescriptorPoolCreateInfo dpCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = RDNA4DF_MAX_SLOTS, .poolSizeCount = 1, .pPoolSizes = &ps,
+        };
+        r = vkCreateDescriptorPool(RDNA4R.dev, &dpCi, NULL, &pool);
+        if (r == VK_SUCCESS) {
+            VkDescriptorSetLayout layouts[RDNA4DF_MAX_SLOTS] = { dsl, dsl, dsl };
+            VkDescriptorSetAllocateInfo da = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = pool, .descriptorSetCount = RDNA4DF_MAX_SLOTS, .pSetLayouts = layouts,
+            };
+            r = vkAllocateDescriptorSets(RDNA4R.dev, &da, sets);
+        }
+    }
+    if (r != VK_SUCCESS) {
+        if (pool) vkDestroyDescriptorPool(RDNA4R.dev, pool, NULL);
+        if (pipe) vkDestroyPipeline(RDNA4R.dev, pipe, NULL);
+        if (pl) vkDestroyPipelineLayout(RDNA4R.dev, pl, NULL);
+        if (dsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, dsl, NULL);
+        RDNA4HDR.compInit = -1;
+        pthread_mutex_unlock(&RDNA4HDR.pipeMu);
+        RDNA4LOG_ERR("scanout: HDR10 Compute-PQ pipeline creation failed (vk %d); failing closed", r);
+        return NO;
+    }
+    RDNA4HDR.usePushDesc = push;
+    RDNA4HDR.dsl = dsl;
+    RDNA4HDR.pipeLayout = pl;
+    RDNA4HDR.pipe = pipe;
+    RDNA4HDR.descPool = pool;
+    for (int i = 0; i < RDNA4DF_MAX_SLOTS; i++) RDNA4HDR.descSet[i] = sets[i];
+    RDNA4HDR.compInit = 1;
+    pthread_mutex_unlock(&RDNA4HDR.pipeMu);
+    RDNA4LOG("scanout: HDR10 Compute-PQ pipeline ready (%s)", push ? "push-descriptor" : "slot-descriptor");
+    return YES;
+}
+
+static BOOL rdna4s_hdr_record_compute_pq(VkCommandBuffer cmd, VkBuffer src, VkDeviceSize srcOffset,
+                                         int slot, uint32_t w, uint32_t h, uint32_t dstPitch,
+                                         uint32_t srcBpr, garnet_colorspace_t cs,
+                                         garnet_scan_action_t action, float refWhiteNits) {
+    if (slot < 0 || slot >= RDNA4DF_MAX_SLOTS || !src || !RDNA4S.buf[slot] || srcOffset > UINT32_MAX)
+        return NO;
+    garnet_hdr_pq_pc_t pc;
+    if (!garnet_hdr_pq_fill_pc(&pc, action, cs, w, h, srcBpr, dstPitch, (uint32_t)srcOffset, refWhiteNits))
+        return NO;
+    if (!rdna4s_hdr_ensure_pipeline())
+        return NO;
+    VkDescriptorBufferInfo bi[2] = {
+        { .buffer = src, .offset = 0, .range = VK_WHOLE_SIZE },
+        { .buffer = RDNA4S.buf[slot], .offset = 0, .range = VK_WHOLE_SIZE },
+    };
+    VkWriteDescriptorSet ws[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1] },
+    };
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, RDNA4HDR.pipe);
+    if (RDNA4HDR.usePushDesc) {
+        RDNA4R.cmdPushDescSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, RDNA4HDR.pipeLayout, 0, 2, ws);
+    } else {
+        ws[0].dstSet = ws[1].dstSet = RDNA4HDR.descSet[slot];
+        vkUpdateDescriptorSets(RDNA4R.dev, 2, ws, 0, NULL);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, RDNA4HDR.pipeLayout, 0, 1, &RDNA4HDR.descSet[slot], 0, NULL);
+    }
+    vkCmdPushConstants(cmd, RDNA4HDR.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof pc, &pc);
+    uint32_t gx = 0, gy = 0;
+    garnet_hdr_pq_dispatch_groups(w, h, &gx, &gy);
+    vkCmdDispatch(cmd, gx, gy, 1u);
+    return YES;
+}
+
 // First display-surface candidate: kill switch, dlsym of the six exports, query, visible-pool memory type. Never retried.
 static void rdna4s_bind_locked(void) {
     if (RDNA4S.bound) return;
@@ -317,11 +603,17 @@ static void rdna4s_bind_locked(void) {
     if (rc) { char m[96]; snprintf(m, sizeof m, "scanout_query rc %d (-ENOSYS %d = not a native kext / ABI minor < 1)", rc, -ENOSYS); rdna4s_off_locked(rc == -ENOSYS ? RDNA4DF_R_NOSYS : RDNA4DF_R_ERROR, m); return; }
     RDNA4S.m6.latch = (q.flags & RDNA4N_SCANQ_M6) != 0;
     if (RDNA4S.m6.latch) RDNA4LOG("scanout: the kernel latch garnet-m6 is ON (scan_query flag RDNA4N_SCANQ_M6): only surfaces the kernel maps to instance 0 are presented; the table is the accelerator's property %s (accelerator port 0x%x)", RDNA4M6_PROP_SURF, rdna4_acc_port);
-    RDNA4LOG("scanout: query: %ux%u plane, pitch %u px, hubp_format %u sw_mode %u, refresh %u mHz, flags 0x%x (LIT %d NATIVE %d ACQUIRED %d GEOM_OK %d), console MC 0x%llx",
+    RDNA4LOG("scanout: query: %ux%u plane, pitch %u px, hubp_format %u sw_mode %u, refresh %u mHz, flags 0x%x (LIT %d NATIVE %d ACQUIRED %d GEOM_OK %d HDR10 %d), console MC 0x%llx",
            q.plane_w, q.plane_h, q.pitch_px, q.hubp_format, q.sw_mode, q.refresh_mhz, q.flags, !!(q.flags & RDNA4N_SCANQ_LIT), !!(q.flags & RDNA4N_SCANQ_NATIVE), !!(q.flags & RDNA4N_SCANQ_ACQUIRED),
-           !!(q.flags & RDNA4N_SCANQ_GEOM_OK), (unsigned long long)q.console_mc);
-    if (!(q.flags & RDNA4N_SCANQ_GEOM_OK) || !q.plane_w || !q.plane_h || q.pitch_px < q.plane_w) { rdna4s_off_locked(RDNA4DF_R_GEOM, "the live plane is not linear ARGB8888 with a plausible pitch (GEOM_OK clear)"); return; }
+           !!(q.flags & RDNA4N_SCANQ_GEOM_OK), !!(q.flags & RDNA4N_SCANQ_HDR10), (unsigned long long)q.console_mc);
+    if (!(q.flags & RDNA4N_SCANQ_GEOM_OK) || !q.plane_w || !q.plane_h || q.pitch_px < q.plane_w ||
+        (q.hubp_format != RDNA4N_SCAN_FMT_ARGB8888 && q.hubp_format != RDNA4N_SCAN_FMT_ARGB2101010)) {
+        rdna4s_off_locked(RDNA4DF_R_GEOM, "the live plane is not linear ARGB8888/ARGB2101010 with a plausible pitch (GEOM_OK clear)");
+        return;
+    }
     RDNA4S.pw = q.plane_w; RDNA4S.ph = q.plane_h; RDNA4S.pitch = q.pitch_px * 4;
+    RDNA4HDR.liveFmt = q.hubp_format;
+    RDNA4HDR.hdrActive = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
     RDNA4S.sm.refresh_mhz = q.refresh_mhz;
     RDNA4S.slotBytes = ((uint64_t)RDNA4S.pitch * RDNA4S.ph + 65535) & ~(uint64_t)65535;
     {   // bundle 13/15 (M6 Stage 1b/2): is HDMI instance 1 (the monitor A) / 2 (the monitor B) enabled? ALL of: the kernel latches (both Stage-1b ones; the monitor A also garnet-m6flip1), both Mesa exports, THAT instance's kill file absent. The plane geometry is the
@@ -368,31 +660,75 @@ GARNET_INTERNAL void rdna4_scan_cc_counters(uint64_t *h, uint64_t *m, uint64_t *
 }
 GARNET_INTERNAL BOOL rdna4s_classify(size_t w, size_t h, uint32_t spf, NSUInteger usage, size_t bpr, size_t alloc, unsigned sid, const void *base) {
     if (!rdna4_is_ws() && !rdna4s_testmode()) return NO;   // only WindowServer (or explicit test mode) owns scanout; avoids non-WS selector-9 refusals
-    if (spf != RDNA4S_FOURCC_BGRA || !(usage & MTLTextureUsageRenderTarget) || w < 1024 || h < 600) return NO;   // cheap prefilter: no lock, no log
+    if (!(usage & MTLTextureUsageRenderTarget) || w < 1024 || h < 600) return NO;   // cheap prefilter: no lock, no log
     BOOL ok = NO;
+    garnet_scan_action_t okAction = GARNET_SCAN_RAW_COPY;
     pthread_mutex_lock(&RDNA4S.mu);
     rdna4s_bind_locked();
     if (RDNA4S.sm.state != RDNA4DF_OFF) {
         int cv = 0;
-        if (rdna4cc_lookup(&RDNA4S.cc, sid, (uint64_t)(uintptr_t)base, w, h, bpr, alloc, &cv)) ok = cv != 0;
-        else {
-            // bundle 15: the surface is a candidate when its size is the DP's plane OR an ENABLED HDMI instance's own geometry (the monitor A's 1920x1080 never matches the DP's plane)
-            const uint32_t cmask = rdna4x_classify_mask(RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch, rdna4x_onmask_locked(), (uint32_t)w, (uint32_t)h, (uint32_t)bpr);
-            BOOL size = cmask != 0u, pitch = size && alloc >= (size_t)bpr * h;
-            // Reviewer: the backtrace only when the geometry can match, and only POSITIVE verdicts are cached: a display surface whose first texture came from
-            // another caller must still be found when CoreDisplay's GetMTLTexture asks for it later (a cached NO would freeze the screen on that surface).
-            BOOL bt = (size && pitch) ? rdna4s_bt_signal(RDNA4S.ncand++ < 3) : NO, test = rdna4s_testmode();
-            if (size && pitch) RDNA4LOG("scanout: display-surface candidate: IOSurface id %u %zux%zu bpr %zu, signals: format_BGRA=1 size_eq_plane=%d usage_RenderTarget=1 pitch_eq_plane=%d caller_DisplaySurface_GetMTLTexture=%d%s",
-                   sid, w, h, bpr, size, pitch, bt, test ? " (RDNA4M_TEST_DISPFLIP: backtrace signal waived)" : "");
-            ok = size && pitch && (bt || test);
-            if (ok) rdna4cc_put(&RDNA4S.cc, sid, (uint64_t)(uintptr_t)base, w, h, bpr, alloc, 1);
-            if (ok) { RDNA4S.ndisp++; RDNA4LOG("scanout: display surface #%d identified: IOSurface id %u (expect 3 per WindowServer; counted once per surface id, later textures of the same surface hit the classify cache)", RDNA4S.ndisp, sid); }
+        if (rdna4cc_lookup(&RDNA4S.cc, sid, (uint64_t)(uintptr_t)base, w, h, bpr, alloc, &cv)) {
+            ok = cv != 0;
+            if (ok) (void)rdna4s_hdr_surf_find_locked(sid, NULL, NULL, &okAction);
+        } else {
+            // Refresh live hubp_format/HDR10 state on display-sized misses so depth or HDR toggles take effect without restarting WindowServer.
+            if (RDNA4S.fq && w == RDNA4S.pw && h == RDNA4S.ph) {
+                struct rdna4n_scan_query q; memset(&q, 0, sizeof q);
+                if (RDNA4S.fq(RDNA4R.dev, &q) == 0 && (q.flags & RDNA4N_SCANQ_GEOM_OK) &&
+                    (q.hubp_format == RDNA4N_SCAN_FMT_ARGB8888 || q.hubp_format == RDNA4N_SCAN_FMT_ARGB2101010)) {
+                    if (RDNA4S.sm.state == RDNA4DF_UNBOUND && q.plane_w && q.plane_h && q.pitch_px >= q.plane_w) {
+                        RDNA4S.pw = q.plane_w; RDNA4S.ph = q.plane_h; RDNA4S.pitch = q.pitch_px * 4;
+                        RDNA4S.slotBytes = ((uint64_t)RDNA4S.pitch * RDNA4S.ph + 65535) & ~(uint64_t)65535;
+                        RDNA4HDR.liveFmt = q.hubp_format;
+                        RDNA4HDR.hdrActive = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+                    } else if (RDNA4S.sm.state == RDNA4DF_ACTIVE && q.hubp_format == RDNA4HDR.liveFmt) {
+                        RDNA4HDR.hdrActive = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+                    }
+                }
+            }
+            const uint32_t xon0 = rdna4x_onmask_locked();
+            const uint32_t cmask0 = rdna4x_classify_mask(RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch, xon0, (uint32_t)w, (uint32_t)h, (uint32_t)bpr);
+            const BOOL dpDim = (w == RDNA4S.pw && h == RDNA4S.ph);
+            if (dpDim || cmask0 != 0u) {
+                char csName[64] = "<none>";
+                pthread_mutex_unlock(&RDNA4S.mu);
+                const garnet_colorspace_t cs = rdna4s_hdr_query_iosurface_cs(sid, csName, sizeof csName);
+                pthread_mutex_lock(&RDNA4S.mu);
+                if (RDNA4S.sm.state != RDNA4DF_OFF) {
+                    const garnet_scan_action_t action = garnet_scan_classify(RDNA4HDR.liveFmt, RDNA4HDR.hdrActive, spf, cs);
+                    rdna4s_hdr_telemetry_log_locked(spf, csName, (uint32_t)w, (uint32_t)h, (uint32_t)bpr, RDNA4HDR.liveFmt, RDNA4HDR.hdrActive, action);
+                    const uint32_t cmask = rdna4x_classify_mask(RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch, rdna4x_onmask_locked(), (uint32_t)w, (uint32_t)h, (uint32_t)bpr);
+                    const BOOL dpOk = (w == RDNA4S.pw && h == RDNA4S.ph && action != GARNET_SCAN_REJECT) &&
+                        (action == GARNET_SCAN_RAW_COPY
+                            ? ((cmask & 1u) != 0u)
+                            : (garnet_hdr_src_geom_ok(action, (uint32_t)w, (uint32_t)h, (uint32_t)bpr, (uint64_t)alloc, RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch) != 0));
+                    const BOOL hdmiOk = ((cmask & ~1u) != 0u && spf == RDNA4S_FOURCC_BGRA);
+                    BOOL size = dpOk || hdmiOk, pitch = size && alloc >= (size_t)bpr * h;
+                    // Reviewer: the backtrace only when the geometry can match, and only POSITIVE verdicts are cached: a display surface whose first texture came from
+                    // another caller must still be found when CoreDisplay's GetMTLTexture asks for it later (a cached NO would freeze the screen on that surface).
+                    BOOL bt = (size && pitch) ? rdna4s_bt_signal(RDNA4S.ncand++ < 3) : NO, test = rdna4s_testmode();
+                    if (size && pitch) {
+                        char fc[5]; rdna4s_hdr_fourcc_str(spf, fc);
+                        RDNA4LOG("scanout: display-surface candidate: IOSurface id %u %zux%zu bpr %zu fourcc '%s' cs %s action %s, signals: size_eq_plane=%d usage_RenderTarget=1 pitch_eq_plane=%d caller_DisplaySurface_GetMTLTexture=%d%s",
+                               sid, w, h, bpr, fc, csName, garnet_hdr_action_name(action), size, pitch, bt, test ? " (RDNA4M_TEST_DISPFLIP: backtrace signal waived)" : "");
+                    }
+                    ok = size && pitch && (bt || test);
+                    if (ok) {
+                        okAction = dpOk ? action : GARNET_SCAN_RAW_COPY;
+                        rdna4cc_put(&RDNA4S.cc, sid, (uint64_t)(uintptr_t)base, w, h, bpr, alloc, 1);
+                        rdna4s_hdr_surf_put_locked(sid, spf, (uint32_t)bpr, cs, okAction);
+                        RDNA4S.ndisp++;
+                        RDNA4LOG("scanout: display surface #%d identified: IOSurface id %u (action %s, live_fmt %u, hdr %u)", RDNA4S.ndisp, sid, garnet_hdr_action_name(okAction), RDNA4HDR.liveFmt, RDNA4HDR.hdrActive);
+                    }
+                }
+            }
         }
     }
     if (ok) {   // bundle 15: remember the surface's geometry for the size gate (a cache hit records it too)
         unsigned k = 0; for (; k < 64u; k++) if (RDNA4S.sg[k].sid == sid) break;
         if (k == 64u) { k = RDNA4S.sgi++ % 64u; }
-        RDNA4S.sg[k].sid = sid; RDNA4S.sg[k].w = (uint32_t)w; RDNA4S.sg[k].h = (uint32_t)h; RDNA4S.sg[k].bpr = (uint32_t)bpr;
+        RDNA4S.sg[k].sid = sid; RDNA4S.sg[k].w = (uint32_t)w; RDNA4S.sg[k].h = (uint32_t)h;
+        RDNA4S.sg[k].bpr = (okAction == GARNET_SCAN_COMPUTE_PQ_FP16 || okAction == GARNET_SCAN_COMPUTE_PQ_W30R) ? RDNA4S.pitch : (uint32_t)bpr;
     }
     pthread_mutex_unlock(&RDNA4S.mu);
     return ok;
@@ -463,6 +799,8 @@ GARNET_INTERNAL BOOL rdna4s_disp_account(uint32_t mask, uint32_t sid, const char
             wr->all.full ? " (a clear/blit/compute wrote the whole surface)" : "", kn[kp], rp.x0, rp.y0, rp.x1, rp.y1, wr->vp[0], wr->vp[1], wr->vp[2], wr->vp[3], (long long)wr->sc[0], (long long)wr->sc[1], (long long)wr->sc[2], (long long)wr->sc[3],
             wr->src_kind == 0 ? "none" : wr->src_kind == 1 ? "other IOSurface (not a display surface)" : wr->src_kind == 2 ? "ANOTHER display surface" : "THE TARGET ITSELF", "", wr->src_sid, wr->src_w, wr->src_h);
     }
+    if (ok && pi == RDNA4X_PLAN_DP) rdna4s_tls_dp_sid = sid;
+    else rdna4s_tls_dp_sid = 0u;
     pthread_mutex_unlock(&RDNA4S.mu);
     return ok != 0;
 }
@@ -584,7 +922,7 @@ static void rdna4s_free_slots(void) {
 static BOOL rdna4s_alloc_slots_locked(char *why, size_t whylen) {
     int i = 0;
     for (; i < RDNA4DF_MAX_SLOTS; i++) {
-        VkBufferCreateInfo bc = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = RDNA4S.slotBytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+        VkBufferCreateInfo bc = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = RDNA4S.slotBytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
         VkResult r = vkCreateBuffer(RDNA4R.dev, &bc, NULL, &RDNA4S.buf[i]);
         if (r != VK_SUCCESS) { RDNA4S.buf[i] = VK_NULL_HANDLE; snprintf(why, whylen, "slot %d vkCreateBuffer = %d", i, r); break; }
         VkMemoryRequirements mr; vkGetBufferMemoryRequirements(RDNA4R.dev, RDNA4S.buf[i], &mr);
@@ -650,12 +988,12 @@ static BOOL rdna4s_acquire_locked(void) {
     }
     for (; i < RDNA4DF_MAX_SLOTS; i++) {
         uint64_t mc = 0; uint32_t sl = 0;
-        rc = RDNA4S.fg(RDNA4R.dev, RDNA4S.mem[i], 0, RDNA4S.pitch, RDNA4S.pw, RDNA4S.ph, &sl, &mc);
-        if (rc) { snprintf(why, sizeof why, "slot %d scanout_register rc %d", i, rc); break; }
+        rc = rdna4s_k_register(RDNA4S.mem[i], RDNA4S.pitch, RDNA4S.pw, RDNA4S.ph, RDNA4HDR.liveFmt, &sl, &mc);
+        if (rc) { snprintf(why, sizeof why, "slot %d scanout_register (fmt %u) rc %d", i, RDNA4HDR.liveFmt, rc); break; }
         if (sl >= RDNA4N_SCAN_MAX_SLOTS) { snprintf(why, sizeof why, "slot %d: kernel slot id %u out of range", i, sl); break; }
         RDNA4S.sid[i] = sl;
-        RDNA4LOG("scanout: slot %d: memory type %d, %llu B (buffer req %llu align %llu), kernel slot id %u, MC 0x%llx (64 KiB aligned: %d)", i, RDNA4S.memType[i], (unsigned long long)RDNA4S.allocBytes[i],
-               (unsigned long long)RDNA4S.reqBytes[i], (unsigned long long)RDNA4S.alignBytes[i], sl, (unsigned long long)mc, (mc & 0xFFFF) == 0);
+        RDNA4LOG("scanout: slot %d: memory type %d, %llu B (buffer req %llu align %llu), kernel slot id %u, fmt %u, MC 0x%llx (64 KiB aligned: %d)", i, RDNA4S.memType[i], (unsigned long long)RDNA4S.allocBytes[i],
+               (unsigned long long)RDNA4S.reqBytes[i], (unsigned long long)RDNA4S.alignBytes[i], sl, RDNA4HDR.liveFmt, (unsigned long long)mc, (mc & 0xFFFF) == 0);
     }
     if (i < RDNA4DF_MAX_SLOTS) { rdna4s_off_locked(RDNA4DF_R_ALLOC, why); rdna4s_free_slots(); return NO; }   // released first: nothing was submitted, so freeing is safe
     rdna4df_activate(&RDNA4S.sm, RDNA4DF_MAX_SLOTS);
@@ -665,7 +1003,7 @@ static BOOL rdna4s_acquire_locked(void) {
     dispatch_source_set_event_handler(t, ^{ rdna4s_tick(); });
     RDNA4S.timer = t; dispatch_resume(t);
     if (!RDNA4S.exitSet) { RDNA4S.exitSet = 1; atexit(rdna4s_atexit); }
-    RDNA4LOG("scanout ACQUIRED, %d slots (console MC 0x%llx, frame count %llu, %ux%u pitch %u)", RDNA4DF_MAX_SLOTS, (unsigned long long)cmc, (unsigned long long)fc, RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch);
+    RDNA4LOG("scanout ACQUIRED, %d slots (console MC 0x%llx, frame count %llu, %ux%u pitch %u fmt %u hdr %u)", RDNA4DF_MAX_SLOTS, (unsigned long long)cmc, (unsigned long long)fc, RDNA4S.pw, RDNA4S.ph, RDNA4S.pitch, RDNA4HDR.liveFmt, RDNA4HDR.hdrActive);
     return YES;
 }
 // bundle 13/15: Status of HDMI instance `inst` (the keep-alive: a call counts as activity for the kernel's 5 s idle watchdog). RDNA4S.mu held. Stores the table generation (what the cached table is compared with).
@@ -780,7 +1118,22 @@ GARNET_INTERNAL int rdna4s_plan(const rdna4df_wr_t *wr, int inst, int tent, rdna
         slot = rdna4df_plan_ex(&RDNA4S.sm, fl, k, r, tent, pl);   // ... and never becomes the chain head
         pl->inst = 0;
         if (slot >= 0 && pl->base >= 0) { RDNA4S.sm.dm_copy_px += (uint64_t)rdna4df_rect_area(pl->rect); }
+        if (slot >= 0 && slot < RDNA4DF_MAX_SLOTS) {
+            uint32_t sbpr = RDNA4S.pitch;
+            garnet_colorspace_t scs = GARNET_CS_UNKNOWN;
+            garnet_scan_action_t sact = GARNET_SCAN_RAW_COPY;
+            if (rdna4s_hdr_surf_find_locked(rdna4s_tls_dp_sid, &sbpr, &scs, &sact)) {
+                RDNA4HDR.slotMeta[slot].srcBpr = sbpr;
+                RDNA4HDR.slotMeta[slot].cs = scs;
+                RDNA4HDR.slotMeta[slot].action = sact;
+            } else {
+                RDNA4HDR.slotMeta[slot].srcBpr = RDNA4S.pitch;
+                RDNA4HDR.slotMeta[slot].cs = GARNET_CS_UNKNOWN;
+                RDNA4HDR.slotMeta[slot].action = GARNET_SCAN_RAW_COPY;
+            }
+        }
     }
+    rdna4s_tls_dp_sid = 0u;
     pthread_mutex_unlock(&RDNA4S.mu);
     return slot;
 }
@@ -789,6 +1142,23 @@ GARNET_INTERNAL void rdna4s_record_copy(VkCommandBuffer cmd, VkBuffer src, VkDev
     const rdna4x_desc_t *const xd = rdna4x_desc((uint32_t)pl->inst);   // bundle 15: an HDMI plan copies the INSTANCE'S rectangle (its pitch x height), never the DP's
     VkDeviceSize all = xd ? (VkDeviceSize)rdna4x_frame_bytes(xd) : (VkDeviceSize)RDNA4S.pitch * RDNA4S.ph;
     VkBuffer *const dstv = xd ? RDNA4XI(pl->inst).buf : RDNA4S.buf;   // the planned instance's slot buffers
+    if (!xd && slot >= 0 && slot < RDNA4DF_MAX_SLOTS) {
+        pthread_mutex_lock(&RDNA4S.mu);
+        const garnet_scan_action_t act = RDNA4HDR.slotMeta[slot].action;
+        const garnet_colorspace_t cs = RDNA4HDR.slotMeta[slot].cs;
+        const uint32_t srcBpr = RDNA4HDR.slotMeta[slot].srcBpr;
+        const float rw = RDNA4HDR.refWhiteNits;
+        const uint32_t w = RDNA4S.pw, h = RDNA4S.ph, dstPitch = RDNA4S.pitch;
+        pthread_mutex_unlock(&RDNA4S.mu);
+        if (act == GARNET_SCAN_COMPUTE_PQ_FP16 || act == GARNET_SCAN_COMPUTE_PQ_W30R) {
+            if (!rdna4s_hdr_record_compute_pq(cmd, src, srcOffset, slot, w, h, dstPitch, srcBpr, cs, act, rw)) {
+                pthread_mutex_lock(&RDNA4S.mu);
+                rdna4s_off_locked(RDNA4DF_R_ERROR, "HDR10 Compute-PQ dispatch failed; refusing mismatched raw copy");
+                pthread_mutex_unlock(&RDNA4S.mu);
+            }
+            return;
+        }
+    }
     if (pl->base < 0) { VkBufferCopy bc = { .srcOffset = srcOffset, .dstOffset = 0, .size = all }; vkCmdCopyBuffer(cmd, src, dstv[slot], 1, &bc); return; }
     // D2: the slot first gets the previous frame (VRAM -> VRAM), then the dirty rows of the surface on top of it.
     VkBufferCopy bc = { .srcOffset = 0, .dstOffset = 0, .size = all }; vkCmdCopyBuffer(cmd, RDNA4S.buf[pl->base], RDNA4S.buf[slot], 1, &bc);
@@ -1194,6 +1564,9 @@ static void rdna4s_late_run(RDNA4LateFrame *frame) {
 
     rdna4df_plan_t plan;
     // A deferred source contains the complete current surface; never chain it onto an older slot.
+#ifndef GARNET_DISPLAY_LATE_ONLY
+    rdna4s_tls_dp_sid = frame->inst == 0 ? frame->sid : 0u;
+#endif
     int slot = rdna4s_plan(NULL, frame->inst, 1, &plan);
     if (slot < 0) {
         if (++frame->tries < RDNA4DF_RETRY_MAX_ATTEMPTS) {
@@ -1208,11 +1581,21 @@ static void rdna4s_late_run(RDNA4LateFrame *frame) {
     pthread_mutex_lock(&RDNA4S.mu);
     const rdna4x_desc_t *xd = rdna4x_desc((uint32_t)frame->inst);
     const uint32_t w = xd ? xd->w : RDNA4S.pw, h = xd ? xd->h : RDNA4S.ph, pitch = xd ? xd->pitch_bytes : RDNA4S.pitch;
+#ifndef GARNET_DISPLAY_LATE_ONLY
+    const garnet_scan_action_t lateAct = (!xd && slot >= 0 && slot < RDNA4DF_MAX_SLOTS) ? RDNA4HDR.slotMeta[slot].action : GARNET_SCAN_RAW_COPY;
+    const BOOL lateComputePq = (lateAct == GARNET_SCAN_COMPUTE_PQ_FP16 || lateAct == GARNET_SCAN_COMPUTE_PQ_W30R);
+    const NSUInteger needBpp = lateAct == GARNET_SCAN_COMPUTE_PQ_FP16 ? 8u : 4u;
+    const size_t srcBpr = [frame->texture rdna4IOSBytesPerRow];
+    const BOOL geomMatch = [frame->texture width] == w && [frame->texture height] == h &&
+        [frame->texture bytesPerPixel] == needBpp &&
+        (lateComputePq ? ((srcBpr & 3u) == 0u && srcBpr >= (size_t)w * needBpp) : (srcBpr == pitch));
+#else
+    const BOOL geomMatch = [frame->texture width] == w && [frame->texture height] == h &&
+        [frame->texture bytesPerPixel] == 4 && [frame->texture rdna4IOSBytesPerRow] == pitch;
+#endif
     const BOOL valid = rdna4df_late_current(sm, frame->seq) &&
         !rdna4dc_commit_newer(RDNA4S.commits, frame->sid, frame->commit) &&
-        [frame->texture width] == w && [frame->texture height] == h &&
-        [frame->texture bytesPerPixel] == 4 && [frame->texture rdna4IOSBytesPerRow] == pitch &&
-        [frame->texture rdna4DispBuf] != VK_NULL_HANDLE;
+        geomMatch && [frame->texture rdna4DispBuf] != VK_NULL_HANDLE;
     if (valid) {
         rdna4df_submit(sm, slot, frame->sid, frame->seq);
         sm->sub_commit[slot] = frame->commit;
@@ -1222,7 +1605,7 @@ static void rdna4s_late_run(RDNA4LateFrame *frame) {
     if (!valid) return;
 
 #ifndef GARNET_DISPLAY_LATE_ONLY
-    const BOOL vramLate = [frame->texture rdna4VramSurfCached];
+    const BOOL vramLate = !lateComputePq && [frame->texture rdna4VramSurfCached];
     const uint64_t vramLateId = vramLate ? [frame->texture rdna4VramSurfId] : 0;
     if (vramLate && vramLateId) rdna4_vs_cb_begin(vramLateId);
     const VkImageLayout vramLateLayout = (vramLate && vramLateId) ? [frame->texture layout] : VK_IMAGE_LAYOUT_UNDEFINED;

@@ -1,0 +1,483 @@
+/* garnet_hdr_pq.h: HDR10/10-bit display classification, ST.2084 PQ reference math,
+ * primaries matrices, push-constant ABI, and pre-assembled Compute-PQ SPIR-V shader.
+ */
+#ifndef GARNET_HDR_PQ_H
+#define GARNET_HDR_PQ_H
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifndef RDNA4S_FOURCC_BGRA
+#define RDNA4S_FOURCC_BGRA 0x42475241u /* 'BGRA' */
+#endif
+#ifndef RDNA4S_FOURCC_L10R
+#define RDNA4S_FOURCC_L10R 0x6C313072u /* 'l10r' kCVPixelFormatType_ARGB2101010LEPacked */
+#endif
+#ifndef RDNA4S_FOURCC_RGHA
+#define RDNA4S_FOURCC_RGHA 0x52476841u /* 'RGhA' kCVPixelFormatType_64RGBAHalf */
+#endif
+#ifndef RDNA4S_FOURCC_W30R
+#define RDNA4S_FOURCC_W30R 0x77333072u /* 'w30r' kCVPixelFormatType_30RGBLEPackedWideGamut */
+#endif
+
+#ifndef RDNA4N_SCAN_FMT_ARGB8888
+#define RDNA4N_SCAN_FMT_ARGB8888 8u
+#endif
+#ifndef RDNA4N_SCAN_FMT_ARGB2101010
+#define RDNA4N_SCAN_FMT_ARGB2101010 10u
+#endif
+#ifndef RDNA4N_SCANQ_HDR10
+#define RDNA4N_SCANQ_HDR10 (1u << 8)
+#endif
+#ifndef RDNA4N_SEL_SCAN_REGISTER
+#define RDNA4N_SEL_SCAN_REGISTER 11u
+#endif
+
+#define GARNET_HDR_REF_WHITE_DEFAULT_NITS 203.0f
+#define GARNET_HDR_REF_WHITE_MIN_NITS     80.0f
+#define GARNET_HDR_REF_WHITE_MAX_NITS     1000.0f
+#define GARNET_HDR_PQ_MAX_NITS            10000.0f
+
+#define GARNET_HDR_PQ_MODE_FP16 0u
+#define GARNET_HDR_PQ_MODE_W30R 1u
+
+#define GARNET_HDR_PQ_LOCAL_SIZE_X 8u
+#define GARNET_HDR_PQ_LOCAL_SIZE_Y 8u
+
+typedef enum {
+    GARNET_CS_UNKNOWN = 0,
+    GARNET_CS_SDR = 1,
+    GARNET_CS_ITUR_2100_PQ = 2,
+    GARNET_CS_EXT_LINEAR_SRGB = 3,
+    GARNET_CS_EXT_LINEAR_DISPLAY_P3 = 4,
+    GARNET_CS_EXT_LINEAR_ITUR_2020 = 5,
+} garnet_colorspace_t;
+
+typedef enum {
+    GARNET_SCAN_REJECT = 0,
+    GARNET_SCAN_RAW_COPY = 1,
+    GARNET_SCAN_COMPUTE_PQ_FP16 = 2,
+    GARNET_SCAN_COMPUTE_PQ_W30R = 3,
+} garnet_scan_action_t;
+
+/* Matches std430 push-constant layout in garnet_hdr_pq_comp_spv (80 bytes). */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t srcPitchBytes;
+    uint32_t dstPitchBytes;
+    uint32_t mode;
+    float    refWhiteNits;
+    uint32_t srcOffsetBytes;
+    uint32_t reserved;
+    float    matRow0[4];
+    float    matRow1[4];
+    float    matRow2[4];
+} garnet_hdr_pq_pc_t;
+
+_Static_assert(sizeof(garnet_hdr_pq_pc_t) == 80u, "garnet_hdr_pq_pc_t size");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, width) == 0u, "pc.width");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, height) == 4u, "pc.height");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, srcPitchBytes) == 8u, "pc.srcPitchBytes");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, dstPitchBytes) == 12u, "pc.dstPitchBytes");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, mode) == 16u, "pc.mode");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, refWhiteNits) == 20u, "pc.refWhiteNits");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, srcOffsetBytes) == 24u, "pc.srcOffsetBytes");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, matRow0) == 32u, "pc.matRow0");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, matRow1) == 48u, "pc.matRow1");
+_Static_assert(offsetof(garnet_hdr_pq_pc_t, matRow2) == 64u, "pc.matRow2");
+
+static inline uint32_t garnet_fourcc_bpp(uint32_t fourcc) {
+    if (fourcc == RDNA4S_FOURCC_BGRA || fourcc == RDNA4S_FOURCC_L10R || fourcc == RDNA4S_FOURCC_W30R)
+        return 4u;
+    if (fourcc == RDNA4S_FOURCC_RGHA)
+        return 8u;
+    return 0u;
+}
+
+static inline const char *garnet_hdr_action_name(garnet_scan_action_t action) {
+    switch (action) {
+    case GARNET_SCAN_RAW_COPY:        return "raw-copy";
+    case GARNET_SCAN_COMPUTE_PQ_FP16: return "compute-pq-fp16";
+    case GARNET_SCAN_COMPUTE_PQ_W30R: return "compute-pq-w30r";
+    case GARNET_SCAN_REJECT:
+    default:                          return "reject";
+    }
+}
+
+static inline const char *garnet_hdr_mtl_fmt_name(uint32_t fourcc) {
+    switch (fourcc) {
+    case RDNA4S_FOURCC_BGRA: return "BGRA8Unorm";
+    case RDNA4S_FOURCC_L10R: return "BGR10A2Unorm";
+    case RDNA4S_FOURCC_RGHA: return "RGBA16Float";
+    case RDNA4S_FOURCC_W30R: return "BGR10_XR";
+    default:                 return "unknown";
+    }
+}
+
+static inline garnet_colorspace_t garnet_hdr_parse_colorspace_name(const char *name) {
+    if (!name || !name[0]) return GARNET_CS_UNKNOWN;
+    if (!strcmp(name, "kCGColorSpaceITUR_2100_PQ") ||
+        !strcmp(name, "kCGColorSpaceITUR_2020_PQ") ||
+        !strcmp(name, "kCGColorSpaceITUR_2020_PQ_EOTF"))
+        return GARNET_CS_ITUR_2100_PQ;
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearSRGB"))
+        return GARNET_CS_EXT_LINEAR_SRGB;
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearDisplayP3"))
+        return GARNET_CS_EXT_LINEAR_DISPLAY_P3;
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearITUR_2020"))
+        return GARNET_CS_EXT_LINEAR_ITUR_2020;
+    if (!strcmp(name, "kCGColorSpaceSRGB") ||
+        !strcmp(name, "kCGColorSpaceDisplayP3") ||
+        !strcmp(name, "kCGColorSpaceITUR_2020") ||
+        !strcmp(name, "kCGColorSpaceITUR_709") ||
+        !strcmp(name, "kCGColorSpaceGenericRGB"))
+        return GARNET_CS_SDR;
+    return GARNET_CS_UNKNOWN;
+}
+
+static inline int garnet_hdr_cs_is_ext_linear(garnet_colorspace_t cs) {
+    return cs == GARNET_CS_EXT_LINEAR_SRGB ||
+           cs == GARNET_CS_EXT_LINEAR_DISPLAY_P3 ||
+           cs == GARNET_CS_EXT_LINEAR_ITUR_2020;
+}
+
+/* Fail-closed scanout classification against live HUBP format and HDR10 signaling state. */
+static inline garnet_scan_action_t garnet_scan_classify(uint32_t live_fmt, uint32_t hdr_active,
+                                                        uint32_t fourcc, garnet_colorspace_t cs) {
+    if (live_fmt == RDNA4N_SCAN_FMT_ARGB8888)
+        return fourcc == RDNA4S_FOURCC_BGRA ? GARNET_SCAN_RAW_COPY : GARNET_SCAN_REJECT;
+    if (live_fmt != RDNA4N_SCAN_FMT_ARGB2101010)
+        return GARNET_SCAN_REJECT;
+    if (!hdr_active)
+        return fourcc == RDNA4S_FOURCC_L10R ? GARNET_SCAN_RAW_COPY : GARNET_SCAN_REJECT;
+    if (fourcc == RDNA4S_FOURCC_L10R)
+        return cs == GARNET_CS_ITUR_2100_PQ ? GARNET_SCAN_RAW_COPY : GARNET_SCAN_REJECT;
+    if (fourcc == RDNA4S_FOURCC_RGHA)
+        return garnet_hdr_cs_is_ext_linear(cs) ? GARNET_SCAN_COMPUTE_PQ_FP16 : GARNET_SCAN_REJECT;
+    if (fourcc == RDNA4S_FOURCC_W30R)
+        return garnet_hdr_cs_is_ext_linear(cs) ? GARNET_SCAN_COMPUTE_PQ_W30R : GARNET_SCAN_REJECT;
+    return GARNET_SCAN_REJECT;
+}
+
+static inline int garnet_hdr_src_geom_ok(garnet_scan_action_t action, uint32_t w, uint32_t h,
+                                         uint32_t src_bpr, uint64_t alloc,
+                                         uint32_t plane_w, uint32_t plane_h, uint32_t dst_pitch) {
+    if (action == GARNET_SCAN_REJECT || !w || !h || w != plane_w || h != plane_h) return 0;
+    if ((dst_pitch & 3u) != 0u || (uint64_t)dst_pitch < (uint64_t)w * 4u) return 0;
+    if (action == GARNET_SCAN_RAW_COPY)
+        return src_bpr == dst_pitch && alloc >= (uint64_t)src_bpr * (uint64_t)h;
+    const uint64_t bpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
+    if ((src_bpr & 3u) != 0u || (uint64_t)src_bpr < (uint64_t)w * bpp) return 0;
+    return alloc >= (uint64_t)src_bpr * (uint64_t)h;
+}
+
+static inline int garnet_hdr_ref_white_valid(float nits) {
+    return nits >= GARNET_HDR_REF_WHITE_MIN_NITS && nits <= GARNET_HDR_REF_WHITE_MAX_NITS;
+}
+
+static inline float garnet_hdr_sanitize_ref_white(float nits) {
+    return garnet_hdr_ref_white_valid(nits) ? nits : GARNET_HDR_REF_WHITE_DEFAULT_NITS;
+}
+
+/* Linear RGB primaries conversion to ITU-R BT.2020 (all D65 white point: row sums = 1.0). */
+static inline int garnet_hdr_primaries_matrix(garnet_colorspace_t cs, float m[3][4]) {
+    memset(m, 0, sizeof(float) * 12u);
+    if (cs == GARNET_CS_EXT_LINEAR_SRGB) {
+        m[0][0] = 0.627403896f; m[0][1] = 0.329283038f; m[0][2] = 0.043313066f;
+        m[1][0] = 0.069097289f; m[1][1] = 0.919540395f; m[1][2] = 0.011362316f;
+        m[2][0] = 0.016391439f; m[2][1] = 0.088013308f; m[2][2] = 0.895595253f;
+        return 1;
+    }
+    if (cs == GARNET_CS_EXT_LINEAR_DISPLAY_P3) {
+        m[0][0] =  0.753833034f; m[0][1] = 0.198597369f; m[0][2] = 0.047569597f;
+        m[1][0] =  0.045743849f; m[1][1] = 0.941777220f; m[1][2] = 0.012478931f;
+        m[2][0] = -0.001210340f; m[2][1] = 0.017601717f; m[2][2] = 0.983608623f;
+        return 1;
+    }
+    if (cs == GARNET_CS_EXT_LINEAR_ITUR_2020) {
+        m[0][0] = 1.0f;
+        m[1][1] = 1.0f;
+        m[2][2] = 1.0f;
+        return 1;
+    }
+    return 0;
+}
+
+/* SMPTE ST.2084 inverse EOTF (nits -> [0, 1]), clamping [0, 10000] nits with no tone-mapping. */
+static inline float garnet_pq_encode_nits(float nits) {
+    if (!(nits > 0.0f)) return 0.0f;
+    if (nits >= GARNET_HDR_PQ_MAX_NITS) return 1.0f;
+    const double m1 = 2610.0 / 16384.0;
+    const double m2 = (2523.0 / 4096.0) * 128.0;
+    const double c1 = 3424.0 / 4096.0;
+    const double c2 = (2413.0 / 4096.0) * 32.0;
+    const double c3 = (2392.0 / 4096.0) * 32.0;
+    const double y = (double)nits / 10000.0;
+    const double ym1 = pow(y, m1);
+    const double e = pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
+    if (e <= 0.0) return 0.0f;
+    if (e >= 1.0) return 1.0f;
+    return (float)e;
+}
+
+static inline uint32_t garnet_pq_quant10(float pq) {
+    if (!(pq > 0.0f)) return 0u;
+    if (pq >= 1.0f) return 1023u;
+    const uint32_t q = (uint32_t)(pq * 1023.0f + 0.5f);
+    return q > 1023u ? 1023u : q;
+}
+
+/* 'w30r' (kCVPixelFormatType_30RGBLEPackedWideGamut): range [384..895] -> [0.0..1.0], divisor 511. */
+static inline void garnet_hdr_decode_w30r(uint32_t px, float rgb[3]) {
+    const uint32_t r10 = (px >> 20) & 0x3FFu;
+    const uint32_t g10 = (px >> 10) & 0x3FFu;
+    const uint32_t b10 =  px        & 0x3FFu;
+    rgb[0] = ((float)r10 - 384.0f) / 511.0f;
+    rgb[1] = ((float)g10 - 384.0f) / 511.0f;
+    rgb[2] = ((float)b10 - 384.0f) / 511.0f;
+}
+
+static inline float garnet_hdr_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15) << 31;
+    const uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
+    const uint32_t mant = (uint32_t)(h & 0x3FFu);
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | (0xFFu << 23) | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof out);
+    return out;
+}
+
+static inline uint16_t garnet_hdr_f32_to_f16(float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, sizeof bits);
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 128)
+        return (uint16_t)(sign | 0x7C00u | (mant ? (uint16_t)((mant >> 13) | 1u) : 0u));
+    if (exp > 15)
+        return (uint16_t)(sign | 0x7C00u);
+    if (exp < -14) {
+        if (exp < -24) return sign;
+        const uint32_t m = mant | 0x800000u;
+        const uint32_t shift = (uint32_t)(-14 - exp) + 13u;
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = m & ((1u << shift) - 1u);
+        uint32_t res = m >> shift;
+        if (rem > half || (rem == half && (res & 1u))) res++;
+        return (uint16_t)(sign | res);
+    }
+    uint32_t res = ((uint32_t)(exp + 15) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) res++;
+    return (uint16_t)(sign | res);
+}
+
+static inline uint32_t garnet_hdr_encode_argb2101010_pixel(float r, float g, float b,
+                                                           garnet_colorspace_t cs,
+                                                           float ref_white_nits) {
+    float mat[3][4];
+    if (!garnet_hdr_primaries_matrix(cs, mat)) return 0xC0000000u;
+    const float rw = garnet_hdr_sanitize_ref_white(ref_white_nits);
+    const float r2020 = mat[0][0] * r + mat[0][1] * g + mat[0][2] * b;
+    const float g2020 = mat[1][0] * r + mat[1][1] * g + mat[1][2] * b;
+    const float b2020 = mat[2][0] * r + mat[2][1] * g + mat[2][2] * b;
+    const uint32_t r10 = garnet_pq_quant10(garnet_pq_encode_nits(r2020 * rw));
+    const uint32_t g10 = garnet_pq_quant10(garnet_pq_encode_nits(g2020 * rw));
+    const uint32_t b10 = garnet_pq_quant10(garnet_pq_encode_nits(b2020 * rw));
+    return (3u << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
+static inline int garnet_hdr_pq_fill_pc(garnet_hdr_pq_pc_t *pc, garnet_scan_action_t action,
+                                        garnet_colorspace_t cs, uint32_t width, uint32_t height,
+                                        uint32_t src_pitch_bytes, uint32_t dst_pitch_bytes,
+                                        uint32_t src_offset_bytes, float ref_white_nits) {
+    memset(pc, 0, sizeof *pc);
+    if ((action != GARNET_SCAN_COMPUTE_PQ_FP16 && action != GARNET_SCAN_COMPUTE_PQ_W30R) ||
+        !width || !height)
+        return 0;
+    const uint64_t src_bpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
+    if ((src_pitch_bytes & 3u) != 0u || (dst_pitch_bytes & 3u) != 0u || (src_offset_bytes & 3u) != 0u)
+        return 0;
+    if ((uint64_t)src_pitch_bytes < (uint64_t)width * src_bpp ||
+        (uint64_t)dst_pitch_bytes < (uint64_t)width * 4u)
+        return 0;
+    float mat[3][4];
+    if (!garnet_hdr_primaries_matrix(cs, mat)) return 0;
+    pc->width = width;
+    pc->height = height;
+    pc->srcPitchBytes = src_pitch_bytes;
+    pc->dstPitchBytes = dst_pitch_bytes;
+    pc->mode = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? GARNET_HDR_PQ_MODE_FP16 : GARNET_HDR_PQ_MODE_W30R;
+    pc->refWhiteNits = garnet_hdr_sanitize_ref_white(ref_white_nits);
+    pc->srcOffsetBytes = src_offset_bytes;
+    pc->reserved = 0u;
+    memcpy(pc->matRow0, mat[0], sizeof pc->matRow0);
+    memcpy(pc->matRow1, mat[1], sizeof pc->matRow1);
+    memcpy(pc->matRow2, mat[2], sizeof pc->matRow2);
+    return 1;
+}
+
+static inline void garnet_hdr_pq_dispatch_groups(uint32_t width, uint32_t height,
+                                                 uint32_t *gx, uint32_t *gy) {
+    *gx = width ? ((width + GARNET_HDR_PQ_LOCAL_SIZE_X - 1u) / GARNET_HDR_PQ_LOCAL_SIZE_X) : 0u;
+    *gy = height ? ((height + GARNET_HDR_PQ_LOCAL_SIZE_Y - 1u) / GARNET_HDR_PQ_LOCAL_SIZE_Y) : 0u;
+}
+
+/* Pre-assembled SPIR-V 1.5 compute shader (validated with spirv-val --target-env vulkan1.3).
+ * Bindings: set 0 binding 0 = readonly uint[] source IOSurface (RGhA or w30r),
+ *           set 0 binding 1 = writeonly uint[] destination ARGB2101010 VRAM scanout slot.
+ * Push constants: garnet_hdr_pq_pc_t (80 B). Local workgroup size: 8x8x1.
+ */
+static const uint32_t garnet_hdr_pq_comp_spv[] = {
+    0x07230203u, 0x00010500u, 0x0008000bu, 0x00000103u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0009000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x0000001au, 0x0000004bu,
+    0x000000e0u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00040047u,
+    0x0000000bu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000018u, 0x00000002u, 0x00050048u, 0x00000018u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000018u, 0x00000001u, 0x00000023u, 0x00000004u,
+    0x00050048u, 0x00000018u, 0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x00000018u, 0x00000003u,
+    0x00000023u, 0x0000000cu, 0x00050048u, 0x00000018u, 0x00000004u, 0x00000023u, 0x00000010u, 0x00050048u,
+    0x00000018u, 0x00000005u, 0x00000023u, 0x00000014u, 0x00050048u, 0x00000018u, 0x00000006u, 0x00000023u,
+    0x00000018u, 0x00050048u, 0x00000018u, 0x00000007u, 0x00000023u, 0x00000020u, 0x00050048u, 0x00000018u,
+    0x00000008u, 0x00000023u, 0x00000030u, 0x00050048u, 0x00000018u, 0x00000009u, 0x00000023u, 0x00000040u,
+    0x00040047u, 0x00000048u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000049u, 0x00000002u, 0x00040048u,
+    0x00000049u, 0x00000000u, 0x00000018u, 0x00050048u, 0x00000049u, 0x00000000u, 0x00000023u, 0x00000000u,
+    0x00030047u, 0x0000004bu, 0x00000018u, 0x00040047u, 0x0000004bu, 0x00000021u, 0x00000000u, 0x00040047u,
+    0x0000004bu, 0x00000022u, 0x00000000u, 0x00040047u, 0x000000ddu, 0x00000006u, 0x00000004u, 0x00030047u,
+    0x000000deu, 0x00000002u, 0x00040048u, 0x000000deu, 0x00000000u, 0x00000019u, 0x00050048u, 0x000000deu,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x000000e0u, 0x00000019u, 0x00040047u, 0x000000e0u,
+    0x00000021u, 0x00000001u, 0x00040047u, 0x000000e0u, 0x00000022u, 0x00000000u, 0x00040047u, 0x000000ecu,
+    0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
+    0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000003u, 0x00040020u,
+    0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x0004002bu,
+    0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u, 0x0000000du, 0x00000001u, 0x00000006u, 0x0004002bu,
+    0x00000006u, 0x00000011u, 0x00000001u, 0x00020014u, 0x00000014u, 0x00030016u, 0x00000016u, 0x00000020u,
+    0x00040017u, 0x00000017u, 0x00000016u, 0x00000004u, 0x000c001eu, 0x00000018u, 0x00000006u, 0x00000006u,
+    0x00000006u, 0x00000006u, 0x00000006u, 0x00000016u, 0x00000006u, 0x00000017u, 0x00000017u, 0x00000017u,
+    0x00040020u, 0x00000019u, 0x00000009u, 0x00000018u, 0x0004003bu, 0x00000019u, 0x0000001au, 0x00000009u,
+    0x00040015u, 0x0000001bu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000001bu, 0x0000001cu, 0x00000000u,
+    0x00040020u, 0x0000001du, 0x00000009u, 0x00000006u, 0x0004002bu, 0x0000001bu, 0x00000025u, 0x00000001u,
+    0x0004002bu, 0x0000001bu, 0x0000002eu, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000031u, 0x00000002u,
+    0x0004002bu, 0x0000001bu, 0x00000034u, 0x00000002u, 0x0004002bu, 0x0000001bu, 0x0000003au, 0x00000004u,
+    0x00040017u, 0x00000045u, 0x00000016u, 0x00000002u, 0x0003001du, 0x00000048u, 0x00000006u, 0x0003001eu,
+    0x00000049u, 0x00000048u, 0x00040020u, 0x0000004au, 0x0000000cu, 0x00000049u, 0x0004003bu, 0x0000004au,
+    0x0000004bu, 0x0000000cu, 0x00040020u, 0x0000004du, 0x0000000cu, 0x00000006u, 0x00040017u, 0x00000057u,
+    0x00000016u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000006au, 0x00000014u, 0x0004002bu, 0x00000006u,
+    0x0000006cu, 0x000003ffu, 0x0004002bu, 0x00000006u, 0x00000070u, 0x0000000au, 0x0004002bu, 0x00000016u,
+    0x00000078u, 0x43c00000u, 0x0006002cu, 0x00000057u, 0x00000079u, 0x00000078u, 0x00000078u, 0x00000078u,
+    0x00040020u, 0x00000080u, 0x00000009u, 0x00000017u, 0x0004002bu, 0x0000001bu, 0x00000095u, 0x00000005u,
+    0x00040020u, 0x00000096u, 0x00000009u, 0x00000016u, 0x0004002bu, 0x00000016u, 0x0000009cu, 0x38d1b717u,
+    0x0004002bu, 0x00000016u, 0x0000009eu, 0x0da24260u, 0x0006002cu, 0x00000057u, 0x0000009fu, 0x0000009eu,
+    0x0000009eu, 0x0000009eu, 0x0004002bu, 0x00000016u, 0x000000a0u, 0x3f800000u, 0x0006002cu, 0x00000057u,
+    0x000000a1u, 0x000000a0u, 0x000000a0u, 0x000000a0u, 0x0004002bu, 0x00000016u, 0x000000a5u, 0x3e232000u,
+    0x0006002cu, 0x00000057u, 0x000000a6u, 0x000000a5u, 0x000000a5u, 0x000000a5u, 0x0004002bu, 0x00000016u,
+    0x000000a9u, 0x3f560000u, 0x0006002cu, 0x00000057u, 0x000000aau, 0x000000a9u, 0x000000a9u, 0x000000a9u,
+    0x0004002bu, 0x00000016u, 0x000000abu, 0x4196d000u, 0x0004002bu, 0x00000016u, 0x000000afu, 0x41958000u,
+    0x0004002bu, 0x00000016u, 0x000000b4u, 0x429db000u, 0x0006002cu, 0x00000057u, 0x000000b5u, 0x000000b4u,
+    0x000000b4u, 0x000000b4u, 0x0004002bu, 0x00000016u, 0x000000b7u, 0x00000000u, 0x0006002cu, 0x00000057u,
+    0x000000b8u, 0x000000b7u, 0x000000b7u, 0x000000b7u, 0x0004002bu, 0x00000016u, 0x000000bcu, 0x461c4000u,
+    0x0006002cu, 0x00000057u, 0x000000bdu, 0x000000bcu, 0x000000bcu, 0x000000bcu, 0x00040017u, 0x000000beu,
+    0x00000014u, 0x00000003u, 0x0004002bu, 0x00000016u, 0x000000c8u, 0x447fc000u, 0x0004002bu, 0x00000016u,
+    0x000000cau, 0x3f000000u, 0x0006002cu, 0x00000009u, 0x000000ceu, 0x0000006cu, 0x0000006cu, 0x0000006cu,
+    0x0004002bu, 0x00000006u, 0x000000d1u, 0xc0000000u, 0x0003001du, 0x000000ddu, 0x00000006u, 0x0003001eu,
+    0x000000deu, 0x000000ddu, 0x00040020u, 0x000000dfu, 0x0000000cu, 0x000000deu, 0x0004003bu, 0x000000dfu,
+    0x000000e0u, 0x0000000cu, 0x0004002bu, 0x0000001bu, 0x000000e2u, 0x00000003u, 0x0004002bu, 0x00000006u,
+    0x000000ebu, 0x00000008u, 0x0006002cu, 0x00000009u, 0x000000ecu, 0x000000ebu, 0x000000ebu, 0x00000011u,
+    0x0006002cu, 0x00000057u, 0x000000f8u, 0x000000cau, 0x000000cau, 0x000000cau, 0x0004002bu, 0x00000016u,
+    0x000000f9u, 0x3b004020u, 0x0006002cu, 0x00000057u, 0x000000fau, 0x000000f9u, 0x000000f9u, 0x000000f9u,
+    0x0004002bu, 0x00000006u, 0x00000101u, 0x00000007u, 0x0004002bu, 0x00000006u, 0x00000102u, 0x00000009u,
+    0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x000300f7u,
+    0x000000edu, 0x00000000u, 0x000300fbu, 0x0000000cu, 0x000000eeu, 0x000200f8u, 0x000000eeu, 0x00050041u,
+    0x0000000du, 0x0000000eu, 0x0000000bu, 0x0000000cu, 0x0004003du, 0x00000006u, 0x0000000fu, 0x0000000eu,
+    0x00050041u, 0x0000000du, 0x00000012u, 0x0000000bu, 0x00000011u, 0x0004003du, 0x00000006u, 0x00000013u,
+    0x00000012u, 0x00050041u, 0x0000001du, 0x0000001eu, 0x0000001au, 0x0000001cu, 0x0004003du, 0x00000006u,
+    0x0000001fu, 0x0000001eu, 0x000500aeu, 0x00000014u, 0x00000020u, 0x0000000fu, 0x0000001fu, 0x000400a8u,
+    0x00000014u, 0x00000021u, 0x00000020u, 0x000300f7u, 0x00000023u, 0x00000000u, 0x000400fau, 0x00000021u,
+    0x00000022u, 0x00000023u, 0x000200f8u, 0x00000022u, 0x00050041u, 0x0000001du, 0x00000026u, 0x0000001au,
+    0x00000025u, 0x0004003du, 0x00000006u, 0x00000027u, 0x00000026u, 0x000500aeu, 0x00000014u, 0x00000028u,
+    0x00000013u, 0x00000027u, 0x000200f9u, 0x00000023u, 0x000200f8u, 0x00000023u, 0x000700f5u, 0x00000014u,
+    0x00000029u, 0x00000020u, 0x000000eeu, 0x00000028u, 0x00000022u, 0x000300f7u, 0x0000002bu, 0x00000000u,
+    0x000400fau, 0x00000029u, 0x0000002au, 0x0000002bu, 0x000200f8u, 0x0000002au, 0x000200f9u, 0x000000edu,
+    0x000200f8u, 0x0000002bu, 0x00050041u, 0x0000001du, 0x0000002fu, 0x0000001au, 0x0000002eu, 0x0004003du,
+    0x00000006u, 0x00000030u, 0x0000002fu, 0x000500c2u, 0x00000006u, 0x00000032u, 0x00000030u, 0x00000031u,
+    0x00050041u, 0x0000001du, 0x00000035u, 0x0000001au, 0x00000034u, 0x0004003du, 0x00000006u, 0x00000036u,
+    0x00000035u, 0x000500c2u, 0x00000006u, 0x00000037u, 0x00000036u, 0x00000031u, 0x00050084u, 0x00000006u,
+    0x00000038u, 0x00000013u, 0x00000037u, 0x00050080u, 0x00000006u, 0x00000039u, 0x00000032u, 0x00000038u,
+    0x00050041u, 0x0000001du, 0x0000003bu, 0x0000001au, 0x0000003au, 0x0004003du, 0x00000006u, 0x0000003cu,
+    0x0000003bu, 0x000500aau, 0x00000014u, 0x0000003du, 0x0000003cu, 0x0000000cu, 0x000300f7u, 0x0000003fu,
+    0x00000000u, 0x000400fau, 0x0000003du, 0x0000003eu, 0x00000062u, 0x000200f8u, 0x0000003eu, 0x000500c4u,
+    0x00000006u, 0x00000043u, 0x0000000fu, 0x00000011u, 0x00050080u, 0x00000006u, 0x00000044u, 0x00000039u,
+    0x00000043u, 0x00060041u, 0x0000004du, 0x0000004eu, 0x0000004bu, 0x0000001cu, 0x00000044u, 0x0004003du,
+    0x00000006u, 0x0000004fu, 0x0000004eu, 0x0006000cu, 0x00000045u, 0x00000050u, 0x00000001u, 0x0000003eu,
+    0x0000004fu, 0x00050080u, 0x00000006u, 0x00000053u, 0x00000044u, 0x00000011u, 0x00060041u, 0x0000004du,
+    0x00000054u, 0x0000004bu, 0x0000001cu, 0x00000053u, 0x0004003du, 0x00000006u, 0x00000055u, 0x00000054u,
+    0x0006000cu, 0x00000045u, 0x00000056u, 0x00000001u, 0x0000003eu, 0x00000055u, 0x00050051u, 0x00000016u,
+    0x0000005cu, 0x00000050u, 0x00000000u, 0x00050051u, 0x00000016u, 0x0000005eu, 0x00000050u, 0x00000001u,
+    0x00050051u, 0x00000016u, 0x00000060u, 0x00000056u, 0x00000000u, 0x00060050u, 0x00000057u, 0x00000061u,
+    0x0000005cu, 0x0000005eu, 0x00000060u, 0x000200f9u, 0x0000003fu, 0x000200f8u, 0x00000062u, 0x00050080u,
+    0x00000006u, 0x00000066u, 0x00000039u, 0x0000000fu, 0x00060041u, 0x0000004du, 0x00000067u, 0x0000004bu,
+    0x0000001cu, 0x00000066u, 0x0004003du, 0x00000006u, 0x00000068u, 0x00000067u, 0x000500c2u, 0x00000006u,
+    0x0000006bu, 0x00000068u, 0x0000006au, 0x000500c7u, 0x00000006u, 0x0000006du, 0x0000006bu, 0x0000006cu,
+    0x00040070u, 0x00000016u, 0x0000006eu, 0x0000006du, 0x000500c2u, 0x00000006u, 0x00000071u, 0x00000068u,
+    0x00000070u, 0x000500c7u, 0x00000006u, 0x00000072u, 0x00000071u, 0x0000006cu, 0x00040070u, 0x00000016u,
+    0x00000073u, 0x00000072u, 0x000500c7u, 0x00000006u, 0x00000075u, 0x00000068u, 0x0000006cu, 0x00040070u,
+    0x00000016u, 0x00000076u, 0x00000075u, 0x00060050u, 0x00000057u, 0x00000077u, 0x0000006eu, 0x00000073u,
+    0x00000076u, 0x00050083u, 0x00000057u, 0x0000007au, 0x00000077u, 0x00000079u, 0x00050085u, 0x00000057u,
+    0x0000007du, 0x0000007au, 0x000000fau, 0x000200f9u, 0x0000003fu, 0x000200f8u, 0x0000003fu, 0x000700f5u,
+    0x00000057u, 0x000000f5u, 0x00000061u, 0x0000003eu, 0x0000007du, 0x00000062u, 0x00050041u, 0x00000080u,
+    0x00000081u, 0x0000001au, 0x00000101u, 0x0004003du, 0x00000017u, 0x00000082u, 0x00000081u, 0x0008004fu,
+    0x00000057u, 0x00000083u, 0x00000082u, 0x00000082u, 0x00000000u, 0x00000001u, 0x00000002u, 0x00050094u,
+    0x00000016u, 0x00000085u, 0x00000083u, 0x000000f5u, 0x00050041u, 0x00000080u, 0x00000087u, 0x0000001au,
+    0x000000ebu, 0x0004003du, 0x00000017u, 0x00000088u, 0x00000087u, 0x0008004fu, 0x00000057u, 0x00000089u,
+    0x00000088u, 0x00000088u, 0x00000000u, 0x00000001u, 0x00000002u, 0x00050094u, 0x00000016u, 0x0000008bu,
+    0x00000089u, 0x000000f5u, 0x00050041u, 0x00000080u, 0x0000008du, 0x0000001au, 0x00000102u, 0x0004003du,
+    0x00000017u, 0x0000008eu, 0x0000008du, 0x0008004fu, 0x00000057u, 0x0000008fu, 0x0000008eu, 0x0000008eu,
+    0x00000000u, 0x00000001u, 0x00000002u, 0x00050094u, 0x00000016u, 0x00000091u, 0x0000008fu, 0x000000f5u,
+    0x00060050u, 0x00000057u, 0x00000092u, 0x00000085u, 0x0000008bu, 0x00000091u, 0x00050041u, 0x00000096u,
+    0x00000097u, 0x0000001au, 0x00000095u, 0x0004003du, 0x00000016u, 0x00000098u, 0x00000097u, 0x0005008eu,
+    0x00000057u, 0x00000099u, 0x00000092u, 0x00000098u, 0x0005008eu, 0x00000057u, 0x0000009du, 0x00000099u,
+    0x0000009cu, 0x0008000cu, 0x00000057u, 0x000000a2u, 0x00000001u, 0x0000002bu, 0x0000009du, 0x0000009fu,
+    0x000000a1u, 0x0007000cu, 0x00000057u, 0x000000a7u, 0x00000001u, 0x0000001au, 0x000000a2u, 0x000000a6u,
+    0x0005008eu, 0x00000057u, 0x000000adu, 0x000000a7u, 0x000000abu, 0x00050081u, 0x00000057u, 0x000000aeu,
+    0x000000aau, 0x000000adu, 0x0005008eu, 0x00000057u, 0x000000b1u, 0x000000a7u, 0x000000afu, 0x00050081u,
+    0x00000057u, 0x000000b2u, 0x000000a1u, 0x000000b1u, 0x00050088u, 0x00000057u, 0x000000b3u, 0x000000aeu,
+    0x000000b2u, 0x0007000cu, 0x00000057u, 0x000000b6u, 0x00000001u, 0x0000001au, 0x000000b3u, 0x000000b5u,
+    0x0008000cu, 0x00000057u, 0x000000b9u, 0x00000001u, 0x0000002bu, 0x000000b6u, 0x000000b8u, 0x000000a1u,
+    0x000500beu, 0x000000beu, 0x000000bfu, 0x00000099u, 0x000000bdu, 0x000600a9u, 0x00000057u, 0x000000c0u,
+    0x000000bfu, 0x000000a1u, 0x000000b9u, 0x000500bau, 0x000000beu, 0x000000c3u, 0x00000099u, 0x000000b8u,
+    0x000600a9u, 0x00000057u, 0x000000c4u, 0x000000c3u, 0x000000c0u, 0x000000b8u, 0x0005008eu, 0x00000057u,
+    0x000000c9u, 0x000000c4u, 0x000000c8u, 0x00050081u, 0x00000057u, 0x000000ccu, 0x000000c9u, 0x000000f8u,
+    0x0004006du, 0x00000009u, 0x000000cdu, 0x000000ccu, 0x0007000cu, 0x00000009u, 0x000000cfu, 0x00000001u,
+    0x00000026u, 0x000000cdu, 0x000000ceu, 0x00050051u, 0x00000006u, 0x000000d3u, 0x000000cfu, 0x00000000u,
+    0x000500c4u, 0x00000006u, 0x000000d4u, 0x000000d3u, 0x0000006au, 0x000500c5u, 0x00000006u, 0x000000d5u,
+    0x000000d1u, 0x000000d4u, 0x00050051u, 0x00000006u, 0x000000d7u, 0x000000cfu, 0x00000001u, 0x000500c4u,
+    0x00000006u, 0x000000d8u, 0x000000d7u, 0x00000070u, 0x000500c5u, 0x00000006u, 0x000000d9u, 0x000000d5u,
+    0x000000d8u, 0x00050051u, 0x00000006u, 0x000000dbu, 0x000000cfu, 0x00000002u, 0x000500c5u, 0x00000006u,
+    0x000000dcu, 0x000000d9u, 0x000000dbu, 0x00050041u, 0x0000001du, 0x000000e3u, 0x0000001au, 0x000000e2u,
+    0x0004003du, 0x00000006u, 0x000000e4u, 0x000000e3u, 0x000500c2u, 0x00000006u, 0x000000e5u, 0x000000e4u,
+    0x00000031u, 0x00050084u, 0x00000006u, 0x000000e6u, 0x00000013u, 0x000000e5u, 0x00050080u, 0x00000006u,
+    0x000000e8u, 0x000000e6u, 0x0000000fu, 0x00060041u, 0x0000004du, 0x000000eau, 0x000000e0u, 0x0000001cu,
+    0x000000e8u, 0x0003003eu, 0x000000eau, 0x000000dcu, 0x000200f9u, 0x000000edu, 0x000200f8u, 0x000000edu,
+    0x000100fdu, 0x00010038u,
+};
+
+#endif
