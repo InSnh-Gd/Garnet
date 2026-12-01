@@ -1569,8 +1569,14 @@ GARNET_INTERNAL void rdna4_pc_save(const char *why) {
                 char tmp[sizeof RDNA4PC.path + 24]; snprintf(tmp, sizeof tmp, "%s.tmp.%d", RDNA4PC.path, (int)getpid());
                 int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644); BOOL ok = NO; int en = 0;
                 if (fd >= 0) {
-                    size_t put = 0, tot = sizeof hd + sz; while (put < tot) { ssize_t n = write(fd, buf + put, tot - put); if (n <= 0) break; put += (size_t)n; }
-                    ok = put == tot && fsync(fd) == 0; en = errno; close(fd);
+                    size_t put = 0, tot = sizeof hd + sz;
+                    while (put < tot) { ssize_t n = write(fd, buf + put, tot - put); if (n <= 0) break; put += (size_t)n; }
+                    int writeErr = (put < tot) ? errno : 0;
+                    int syncRc = (put == tot) ? fsync(fd) : -1;
+                    int syncErr = (syncRc != 0) ? errno : 0;
+                    ok = (put == tot) && rdna4pc_fsync_ok(syncRc, syncErr);
+                    en = (put < tot) ? writeErr : syncErr;
+                    if (close(fd) != 0 && ok) { ok = NO; en = errno; }
                     if (ok && rename(tmp, RDNA4PC.path) != 0) { ok = NO; en = errno; }
                     if (!ok) unlink(tmp);
                 } else en = errno;

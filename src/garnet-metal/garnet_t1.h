@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdatomic.h>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
@@ -170,6 +171,13 @@ static inline int rdna4pc_should_incremental_save(uint64_t compile_ns, uint64_t 
     if (last_save_ns != 0 && now_ns >= last_save_ns && (now_ns - last_save_ns) < RDNA4PC_SAVE_DEBOUNCE_NS) return 0;
     if (compile_ns >= RDNA4PC_SLOW_COMPILE_NS || (pipes_new - pipes_saved) >= RDNA4PC_BATCH_PIPES) return 1;
     return 0;
+}
+// Seatbelt sandboxes (e.g. WebKit GPU process) deny fsync(2) with EPERM/EACCES, and some
+// filesystems return ENOTSUP. Atomic rename() + header FNV-1a verification already protect
+// against torn reads, so tolerate sandbox/FS fsync denials while failing closed on real I/O errors.
+static inline int rdna4pc_fsync_ok(int fsync_rc, int err_no) {
+    if (fsync_rc == 0) return 1;
+    return (err_no == EPERM || err_no == EACCES || err_no == ENOTSUP) ? 1 : 0;
 }
 static inline int rdna4pc_check_bounded(const void *file, size_t flen, const uint8_t key[32], const uint8_t uuid[16], uint32_t vendor, uint32_t device, uint64_t max_payload, const void **payload, size_t *plen) {
     rdna4pc_hdr h; if (flen < sizeof h) return RDNA4PC_SHORT;

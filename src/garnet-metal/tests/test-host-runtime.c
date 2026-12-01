@@ -180,6 +180,17 @@ static void suite_t1(void) {
     CHECK("t1 inc save debounce >=5s", rdna4pc_should_incremental_save(500 * 1000000ULL, 6, 5, 15 * sec, 10 * sec) == 1);
     CHECK("t1 inc save fast <8", rdna4pc_should_incremental_save(10 * 1000000ULL, 12, 5, 20 * sec, 10 * sec) == 0);
     CHECK("t1 inc save batch >=8", rdna4pc_should_incremental_save(10 * 1000000ULL, 13, 5, 20 * sec, 10 * sec) == 1);
+    CHECK("t1 fsync ok on 0 and Seatbelt/FS denials",
+          rdna4pc_fsync_ok(0, 0) == 1 &&
+          rdna4pc_fsync_ok(0, EIO) == 1 &&
+          rdna4pc_fsync_ok(-1, EPERM) == 1 &&
+          rdna4pc_fsync_ok(-1, EACCES) == 1 &&
+          rdna4pc_fsync_ok(-1, ENOTSUP) == 1);
+    CHECK("t1 fsync fails closed on real I/O errors",
+          rdna4pc_fsync_ok(-1, EIO) == 0 &&
+          rdna4pc_fsync_ok(-1, ENOSPC) == 0 &&
+          rdna4pc_fsync_ok(-1, EBADF) == 0 &&
+          rdna4pc_fsync_ok(-1, EROFS) == 0);
 }
 
 static void suite_async_compute(void) {

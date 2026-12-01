@@ -1,7 +1,9 @@
 #!/bin/bash
-# Build a self-contained, ad-hoc signed macOS ULFO .dmg + companion .zip installer for Garnet.
+# Build a self-contained, ad-hoc signed macOS compressed .dmg + companion .zip installer for Garnet.
 # Usage:
 #   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]
+# Optional env:
+#   GARNET_DMG_FORMAT  hdiutil read-only image format: ULMO (default, LZMA), ULFO (LZFSE), or UDZO (zlib)
 set -euo pipefail
 umask 022
 
@@ -219,11 +221,20 @@ ZIP_NAME="Garnet-${VERSION}-${SILICON_TAG}-macOS26.zip"
 ZIP_PATH="$OUT_DIR/$ZIP_NAME"
 rm -f "$DMG_PATH" "$DMG_PATH.sha256" "$ZIP_PATH" "$ZIP_PATH.sha256"
 
-echo "build-release-dmg: creating compressed ULFO (LZFSE) image $DMG_PATH..."
+DMG_FORMAT=${GARNET_DMG_FORMAT:-ULMO}
+case "$DMG_FORMAT" in
+    ULMO|ULFO|UDZO) ;;
+    *)
+        echo "build-release-dmg.sh: unsupported GARNET_DMG_FORMAT: $DMG_FORMAT (expected ULMO, ULFO, or UDZO)" >&2
+        exit 2
+        ;;
+esac
+
+echo "build-release-dmg: creating compressed ${DMG_FORMAT} image $DMG_PATH..."
 hdiutil create \
     -volname "Garnet-${VERSION}-${SILICON_TAG}" \
     -srcfolder "$DMG_ROOT" \
-    -ov -format ULFO \
+    -ov -format "$DMG_FORMAT" \
     "$DMG_PATH"
 
 echo "build-release-dmg: verifying DMG..."
