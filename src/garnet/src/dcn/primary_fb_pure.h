@@ -111,9 +111,31 @@ constexpr bool hdr10_enabled(bool present, uint32_t value) {
 	return present && value != 0u;
 }
 
-// Expose depth index 1 (ARGB2101010) only when gated on and both sink and live link carry >=10 bpc.
+// Expose depth index 1 (ARGB2101010) only when gated on and both sink and live/upgradable link carry >=10 bpc.
 constexpr bool fb30_allowed(bool gateOn, uint8_t sinkMaxBpc, uint8_t linkBpc) {
 	return gateOn && sinkMaxBpc >= 10u && linkBpc >= 10u;
+}
+
+// On DP outputs where modeset can upgrade the link from GOP 8 bpc up to linkBpcCap,
+// use linkBpcCap so 30-bit depth is advertised before the first 10-bit modeset.
+constexpr uint8_t effective30BitLinkBpc(bool canUpgradeDpLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {
+	if (canUpgradeDpLink) return linkBpcCap;
+	return (activeLinkBpc < linkBpcCap) ? activeLinkBpc : linkBpcCap;
+}
+
+// Exact-size validation for privileged OSData HDR static metadata ("Garnet,HdrMetaV1", 64-byte IOFBHDRMetaDataV1).
+enum class HdrMetaPayloadAction : uint8_t {
+	Invalid = 0,
+	Clear   = 1,
+	Apply   = 2,
+};
+
+constexpr HdrMetaPayloadAction classifyHdrMetaPayload(bool isData, size_t dataLen, bool isBoolFalse) {
+	if (isBoolFalse) return HdrMetaPayloadAction::Clear;
+	if (!isData) return HdrMetaPayloadAction::Invalid;
+	if (dataLen == 0u) return HdrMetaPayloadAction::Clear;
+	if (dataLen == 64u) return HdrMetaPayloadAction::Apply;
+	return HdrMetaPayloadAction::Invalid;
 }
 
 // All preconditions required to drive live DP 1.4 HDR10 signaling (PQ + optional VSC BT.2020).
@@ -216,7 +238,6 @@ struct FbTelemetryState {
 	FbAttrRecord attrs[kMaxAttrs];
 	size_t attrCount;
 	size_t attrNext;
-	uint8_t hdrmBytes[64];
 	uint32_t hdrmCount;
 	bool hdrmValid;
 	FbTimingColorRecord timings[kMaxTimings];
@@ -238,12 +259,9 @@ inline void fbTelemetryRecordAttr(FbTelemetryState &s, uint8_t op, uint32_t sele
 	s.attrNext = (idx + 1u) % FbTelemetryState::kMaxAttrs;
 }
 
-inline void fbTelemetryRecordHdrm(FbTelemetryState &s, const uint8_t raw64[64]) {
+inline void fbTelemetryRecordHdrm(FbTelemetryState &s, bool validatedV1) {
 	++s.hdrmCount;
-	if (raw64) {
-		memcpy(s.hdrmBytes, raw64, 64u);
-		s.hdrmValid = true;
-	}
+	if (validatedV1) s.hdrmValid = true;
 }
 
 inline void fbTelemetryRecordTiming(FbTelemetryState &s, uint8_t op, uint32_t w, uint32_t h,
@@ -408,8 +426,7 @@ inline size_t formatFbAttrSeen(const FbTelemetryState &s, char *buf, size_t cap)
 		detail::appendStr(buf, cap, pos, " hdrm=");
 		detail::appendDec(buf, cap, pos, s.hdrmCount);
 		if (s.hdrmValid) {
-			detail::appendChar(buf, cap, pos, ':');
-			for (size_t i = 0u; i < 24u; ++i) detail::appendHex(buf, cap, pos, s.hdrmBytes[i], 2u);
+			detail::appendStr(buf, cap, pos, ":v1");
 		}
 	}
 	buf[pos] = '\0';

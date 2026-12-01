@@ -354,7 +354,28 @@ int main() {
 			}
 		}
 
-		// Deduplicated FB telemetry ring + overflow wrap + formatting.
+		// Effective 30-bit link bpc: DP modeset can upgrade from GOP 8 bpc up to linkBpcCap;
+		// non-DP stays clamped to min(activeLinkBpc, linkBpcCap).
+		expect_u("DP GOP 8 bpc allows 10 bpc upgrade cap", effective30BitLinkBpc(true, 8u, 10u), 10u);
+		expect_u("DP 12 bpc cap preserved", effective30BitLinkBpc(true, 8u, 12u), 12u);
+		expect_u("non-DP GOP 8 bpc stays 8 bpc", effective30BitLinkBpc(false, 8u, 10u), 8u);
+		expect_u("non-DP 10 bpc active clamped by cap", effective30BitLinkBpc(false, 10u, 8u), 8u);
+
+		// Privileged OSData HDR metadata payload classification (exact 64B apply, 0B/false clear, reject others).
+		expect(classifyHdrMetaPayload(true, 64u, false) == HdrMetaPayloadAction::Apply,
+		       "exact 64-byte OSData applies HDR metadata");
+		expect(classifyHdrMetaPayload(true, 0u, false) == HdrMetaPayloadAction::Clear,
+		       "0-byte OSData clears HDR metadata");
+		expect(classifyHdrMetaPayload(false, 0u, true) == HdrMetaPayloadAction::Clear,
+		       "kOSBooleanFalse clears HDR metadata");
+		expect(classifyHdrMetaPayload(true, 63u, false) == HdrMetaPayloadAction::Invalid,
+		       "short 63-byte OSData rejected");
+		expect(classifyHdrMetaPayload(true, 65u, false) == HdrMetaPayloadAction::Invalid,
+		       "oversized 65-byte OSData rejected");
+		expect(classifyHdrMetaPayload(false, 64u, false) == HdrMetaPayloadAction::Invalid,
+		       "non-OSData object rejected");
+
+		// Deduplicated FB telemetry ring + overflow wrap + formatting (zero raw kernel byte dump).
 		FbTelemetryState tel {};
 		fbTelemetryRecordAttr(tel, 'G', 0x6864726du, 0u);
 		fbTelemetryRecordAttr(tel, 'G', 0x6864726du, 1u);
@@ -362,17 +383,16 @@ int main() {
 		expect_u("attr dedup increments count", tel.attrs[0].count, 2u);
 		for (uint32_t i = 0u; i < 40u; ++i) fbTelemetryRecordAttr(tel, 'S', 0x41414100u + i, i);
 		expect_u("attr ring bounds count at kMaxAttrs", tel.attrCount, FbTelemetryState::kMaxAttrs);
-		uint8_t hdrm[64] {};
-		hdrm[0] = 0x34u; hdrm[1] = 0x12u;
-		fbTelemetryRecordHdrm(tel, hdrm);
+		fbTelemetryRecordHdrm(tel, false);
+		fbTelemetryRecordHdrm(tel, true);
 		fbTelemetryRecordTiming(tel, 'D', 3840u, 2160u, 533250u, 1u, 4u, 0x0100u, 2u);
 		fbTelemetryRecordGamma(tel, 3u, 256u, 16u, true, 0x0000u, 0xffffu);
 		char fbBuf[768] {};
 		const size_t fbLen = formatFbAttrSeen(tel, fbBuf, sizeof(fbBuf));
 		expect(fbLen > 0u && std::strstr(fbBuf, "timings=D:3840x2160") != nullptr &&
 		       std::strstr(fbBuf, "gamma=1:3x256x16[0000..ffff]") != nullptr &&
-		       std::strstr(fbBuf, "hdrm=1:3412") != nullptr,
-		       "formatFbAttrSeen renders attr/timing/gamma/hdrm telemetry");
+		       std::strstr(fbBuf, "hdrm=2:v1") != nullptr,
+		       "formatFbAttrSeen renders attr/timing/gamma/hdrm telemetry without raw bytes");
 
 		// Deduplicated AGDC unknown command ring + 16 B input head capture.
 		AgdcUnknownRing ag {};

@@ -50,6 +50,7 @@ public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	IOReturn setProperties(OSObject *properties) override;
 
 	bool isConsoleDevice() override;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
@@ -116,7 +117,7 @@ private:
 	void queryClockCaps(IOPCIDevice *pci, GarnetDriver *driver);
 	void rebuildModeTable(uint32_t w, uint32_t h, uint32_t rb);
 	void publishTimingRangeProperty();
-	void recordAttrTelemetry(uint8_t op, IOSelect attribute, uintptr_t value, bool copyHdrm);
+	void recordAttrTelemetry(uint8_t op, IOSelect attribute, uintptr_t value);
 	void publishAttrTelemetry();
 	void recordGammaTelemetry(UInt32 channelCount, UInt32 dataCount,
 	                          UInt32 dataWidth, void *data, bool syncToVBL);

@@ -28,6 +28,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -35,8 +36,10 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSBoolean.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/kauth.h>
 
 static_assert(sizeof(IOFramebuffer) == 464,
               "IOFramebuffer size must match macOS 26.x SDK layout (464)");
@@ -64,7 +67,6 @@ AMDGarnetPrimaryFramebuffer *gPrimaryFbInstance = nullptr;
 volatile uint32_t gPrimaryActiveOtg = 4u;
 volatile uint32_t gPrimaryHdrActive = 0u;
 volatile uint32_t gPrimaryHdrRefWhiteNits = 0u;
-bool is_kernel_ptr(uintptr_t v) { return v >= 0xffffff7000000000ULL; }
 bool gSystemDisplayTransitionsBlocked = false;
 bool gSystemDisplayShutdown = false;
 
@@ -879,16 +881,13 @@ void AMDGarnetPrimaryFramebuffer::publishAttrTelemetry() {
 
 __attribute__((noinline))
 void AMDGarnetPrimaryFramebuffer::recordAttrTelemetry(uint8_t op, IOSelect attribute,
-                                                      uintptr_t value, bool copyHdrm) {
+                                                      uintptr_t value) {
 	if (!fTelemetryLock || !fTelemetry) return;
-	uint8_t hdrmCopy[64] {};
-	const bool haveHdrm = copyHdrm && is_kernel_ptr(value);
-	if (haveHdrm) memcpy(hdrmCopy, reinterpret_cast<const void *>(value), sizeof(hdrmCopy));
 	IOLockLock(fTelemetryLock);
 	rdna4fbprimary::fbTelemetryRecordAttr(*fTelemetry, op, static_cast<uint32_t>(attribute),
 	                                      static_cast<uint64_t>(value));
 	if (attribute == kIOFBHDRMetaDataAttribute) {
-		rdna4fbprimary::fbTelemetryRecordHdrm(*fTelemetry, haveHdrm ? hdrmCopy : nullptr);
+		rdna4fbprimary::fbTelemetryRecordHdrm(*fTelemetry, /*validatedV1=*/false);
 	}
 	IOLockUnlock(fTelemetryLock);
 	publishAttrTelemetry();
@@ -1107,7 +1106,8 @@ bool AMDGarnetPrimaryFramebuffer::readLiveHardwareEdid(IOPCIDevice *pci, GarnetD
 
 bool AMDGarnetPrimaryFramebuffer::allow30Bit() const {
 	const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
-	const uint8_t effLinkBpc = (fActiveLinkBpc < fLinkBpcCap) ? fActiveLinkBpc : fLinkBpcCap;
+	const bool canUpgradeDp = fActiveOutput.found && fActiveOutput.isDp;
+	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(canUpgradeDp, fActiveLinkBpc, fLinkBpcCap);
 	return rdna4fbprimary::fb30_allowed(fFb30Gate, sinkBpc, effLinkBpc);
 }
 
@@ -1473,6 +1473,10 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 		}
 		if (ok) {
 			__atomic_store_n(&fDpmsOff, true, __ATOMIC_RELEASE);
+			if (driver) {
+				(void)driver->dpmsReleaseUclkPin(true);
+				driver->noteDisplayActiveCount(0u);
+			}
 		} else {
 			if (fHpdLock) {
 				IOLockLock(fHpdLock);
@@ -1561,6 +1565,10 @@ bool AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool wantOn, GarnetDriver *kno
 
 	if (woke) {
 		__atomic_store_n(&fDpmsOff, false, __ATOMIC_RELEASE);
+		if (driver) {
+			driver->noteDisplayActiveCount(1u);
+			(void)driver->dpmsReleaseUclkPin(false);
+		}
 		if (fHpdLock) {
 			IOLockLock(fHpdLock);
 			(void)fHpdState.setDpmsOff(false, hpdNowMs());
@@ -3392,7 +3400,16 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
 		{ 1, kIOPMPreventSystemSleep,                  0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 		{ 1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 	};
-	registerPowerDriver(this, powerStates, 3);
+	static IOPMPowerState s3PowerStates[3] = {
+		{ 1, 0,                  0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, 0,                  0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, kIOPMDeviceUsable,  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	GarnetDriver *drv = retain_driver();
+	const bool allowS3 = drv && drv->s3OptInEnabled();
+	if (allowS3) (void)drv->registerFramebufferPowerChild(this);
+	registerPowerDriver(this, allowS3 ? s3PowerStates : powerStates, 3);
+	if (drv) drv->release();
 	temporaryPowerClampOn();
 	// Mirror IONDRVFramebuffer: hold at Doze (1) so AppleDisplay sleep/wake drives state 2 <-> 1
 	// (DPMS off/on) without dropping to system-sleep state 0; garnet-dpms=0 clamps at state 2.
@@ -3515,7 +3532,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnSuccess;
 	}
-	const bool depthOnly = (displayMode == fCurrentMode && depth != fCurrentDepth);
+	const bool needDpLinkUpgrade = (depth == 1 && fActiveOutput.found && fActiveOutput.isDp && fActiveLinkBpc < 10u);
+	const bool depthOnly = (displayMode == fCurrentMode && depth != fCurrentDepth && !needDpLinkUpgrade);
 	const bool depthChanged = (depth != fCurrentDepth);
 	rdna4edidmodes::DetailedTiming target {};
 	if (!rdna4fbprimary::modeForId(fModeTable, displayMode, &target)) {
@@ -3604,8 +3622,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnError;
 	}
+	const IOIndex appliedDepth = (depth == 1 && fActiveLinkBpc < 10u) ? 0 : depth;
+	if (appliedDepth != depth) {
+		// Modeset fell back to 8 bpc; keep plane format and fCurrentDepth consistent.
+		(void)applyPlaneDepthOnlyLocked(appliedDepth, driver);
+	}
 	fCurrentMode = displayMode;
-	fCurrentDepth = depth;
+	fCurrentDepth = appliedDepth;
 	if (depthChanged) {
 		clearConsoleVram(px.bytesPerPlane);
 	}
@@ -3670,25 +3693,74 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 		return kIOReturnSuccess;
 	}
 	if (attribute == kIOFBHDRMetaDataAttribute) {
-		recordAttrTelemetry('S', attribute, value, /*copyHdrm=*/true);
+		recordAttrTelemetry('S', attribute, value);
 		if (!fHdrAdvGate) return super::setAttribute(attribute, value);
-		if (value != 0u && !is_kernel_ptr(value)) return kIOReturnBadArgument;
+		// Never dereference a scalar uintptr_t from setAttribute; use setProperties("Garnet,HdrMetaV1") OSData.
+		if (value != 0u) return kIOReturnUnsupported;
 		if (fDpmsLock) IOLockLock(fDpmsLock);
-		if (value == 0u) {
-			fHdrMetaValid = false;
-			fHdrRequested = false;
-			bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
-		} else {
-			memcpy(fHdrMetaV1Raw, reinterpret_cast<const void *>(value), sizeof(fHdrMetaV1Raw));
-			fHdrMetaValid = true;
-			fHdrRequested = true;
-		}
+		fHdrMetaValid = false;
+		fHdrRequested = false;
+		bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
 		syncHdr10SignalingLocked(nullptr, fCurrentDepth);
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnSuccess;
 	}
-	recordAttrTelemetry('S', attribute, value, /*copyHdrm=*/false);
+	recordAttrTelemetry('S', attribute, value);
 	return super::setAttribute(attribute, value);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
+	if (!hdrObj) return super::setProperties(properties);
+
+	const bool isAdmin = (kauth_cred_getuid(kauth_cred_get()) == 0u) &&
+	                     (IOUserClient::clientHasPrivilege(current_task(),
+	                                                       kIOClientPrivilegeAdministrator) ==
+	                      kIOReturnSuccess);
+	if (!isAdmin) return kIOReturnNotPrivileged;
+	if (!fHdrAdvGate) return kIOReturnUnsupported;
+
+	OSData *hdrData = OSDynamicCast(OSData, hdrObj);
+	OSBoolean *hdrBool = OSDynamicCast(OSBoolean, hdrObj);
+	const auto action = rdna4fbprimary::classifyHdrMetaPayload(
+	    hdrData != nullptr,
+	    hdrData ? static_cast<size_t>(hdrData->getLength()) : 0u,
+	    hdrBool == kOSBooleanFalse);
+	if (action == rdna4fbprimary::HdrMetaPayloadAction::Invalid) {
+		return kIOReturnBadArgument;
+	}
+
+	if (fDpmsLock) IOLockLock(fDpmsLock);
+	if (fStopping) {
+		if (fDpmsLock) IOLockUnlock(fDpmsLock);
+		return kIOReturnNotReady;
+	}
+	if (action == rdna4fbprimary::HdrMetaPayloadAction::Clear) {
+		fHdrMetaValid = false;
+		fHdrRequested = false;
+		bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
+	} else {
+		const void *bytes = hdrData->getBytesNoCopy();
+		if (!bytes) {
+			if (fDpmsLock) IOLockUnlock(fDpmsLock);
+			return kIOReturnBadArgument;
+		}
+		memcpy(fHdrMetaV1Raw, bytes, sizeof(fHdrMetaV1Raw));
+		fHdrMetaValid = true;
+		fHdrRequested = true;
+	}
+	syncHdr10SignalingLocked(nullptr, fCurrentDepth);
+	if (fDpmsLock) IOLockUnlock(fDpmsLock);
+
+	if (fTelemetryLock && fTelemetry) {
+		IOLockLock(fTelemetryLock);
+		rdna4fbprimary::fbTelemetryRecordHdrm(*fTelemetry,
+		                                      action == rdna4fbprimary::HdrMetaPayloadAction::Apply);
+		IOLockUnlock(fTelemetryLock);
+		publishAttrTelemetry();
+	}
+	return kIOReturnSuccess;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
@@ -3700,7 +3772,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
 		if (value) *value = fCursorHwAvailable ? 1u : 0u;
 		return kIOReturnSuccess;
 	}
-	recordAttrTelemetry('G', attribute, 0u, /*copyHdrm=*/false);
+	recordAttrTelemetry('G', attribute, 0u);
 	return super::getAttribute(attribute, value);
 }
 
@@ -3821,24 +3893,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
 		return kIOReturnSuccess;
 	}
 	if (attribute == kIOFBHDRMetaDataAttribute) {
-		recordAttrTelemetry('s', attribute, value, /*copyHdrm=*/true);
+		recordAttrTelemetry('s', attribute, value);
 		if (!fHdrAdvGate) return super::setAttributeForConnection(connectIndex, attribute, value);
-		if (value != 0u && !is_kernel_ptr(value)) return kIOReturnBadArgument;
+		if (value != 0u) return kIOReturnUnsupported;
 		if (fDpmsLock) IOLockLock(fDpmsLock);
-		if (value == 0u) {
-			fHdrMetaValid = false;
-			fHdrRequested = false;
-			bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
-		} else {
-			memcpy(fHdrMetaV1Raw, reinterpret_cast<const void *>(value), sizeof(fHdrMetaV1Raw));
-			fHdrMetaValid = true;
-			fHdrRequested = true;
-		}
+		fHdrMetaValid = false;
+		fHdrRequested = false;
+		bzero(fHdrMetaV1Raw, sizeof(fHdrMetaV1Raw));
 		syncHdr10SignalingLocked(nullptr, fCurrentDepth);
 		if (fDpmsLock) IOLockUnlock(fDpmsLock);
 		return kIOReturnSuccess;
 	}
-	recordAttrTelemetry('s', attribute, value, /*copyHdrm=*/false);
+	recordAttrTelemetry('s', attribute, value);
 	return super::setAttributeForConnection(connectIndex, attribute, value);
 }
 
@@ -3869,7 +3935,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
 		case kConnectionSupportsLLDDCSense:
 			return kIOReturnUnsupported;
 		default:
-			recordAttrTelemetry('g', attribute, 0u, /*copyHdrm=*/false);
+			recordAttrTelemetry('g', attribute, 0u);
 			return super::getAttributeForConnection(connectIndex, attribute, value);
 	}
 }
