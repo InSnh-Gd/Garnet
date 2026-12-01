@@ -35,7 +35,7 @@ static inline garnet_mps_wmma_mode_t rdna4_mps_wmma_mode_latched(void) {
         rdna4_is_ws() ? 1 : 0, garnet_getenv("GARNET_MPS_WMMA", NULL));
     atomic_store_explicit(&latched, (int)m, memory_order_release);
     if (m != GARNET_MPS_WMMA_OFF) {
-        RDNA4LOG("mps-wmma: enabled mode=%s (GARNET_MPS_WMMA=0 disables)",
+        RDNA4LOG("mps-wmma: enabled mode=%s (opt-in via GARNET_MPS_WMMA)",
                  m == GARNET_MPS_WMMA_FP32_SPLIT ? "fp32-split" : "bf16-fast");
     }
     return m;

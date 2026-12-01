@@ -235,9 +235,9 @@ static void build_synth_conv_spv(spv_buf_t *b, const synth_spv_cfg_t *cfg) {
 }
 
 static void test_env_mode_and_caps(void) {
-    /* Kill-switch and mode parsing */
-    assert(garnet_mps_wmma_parse_mode(0, NULL) == GARNET_MPS_WMMA_FP32_SPLIT);
-    assert(garnet_mps_wmma_parse_mode(0, "") == GARNET_MPS_WMMA_FP32_SPLIT);
+    /* Opt-in and mode parsing */
+    assert(garnet_mps_wmma_parse_mode(0, NULL) == GARNET_MPS_WMMA_OFF);
+    assert(garnet_mps_wmma_parse_mode(0, "") == GARNET_MPS_WMMA_OFF);
     assert(garnet_mps_wmma_parse_mode(0, "0") == GARNET_MPS_WMMA_OFF);
     assert(garnet_mps_wmma_parse_mode(0, "off") == GARNET_MPS_WMMA_OFF);
     assert(garnet_mps_wmma_parse_mode(0, "false") == GARNET_MPS_WMMA_OFF);

@@ -10,8 +10,8 @@
  * Linux ASan/UBSan.
  *
  * Fail-closed contract:
- *  - Kill-switch: `GARNET_MPS_WMMA=0` disables completely.
- *  - Default ON (`1`): 3-term BF16-split FP32-accurate WMMA (`A_hi*B_hi + A_hi*B_lo + A_lo*B_hi`).
+ *  - Default OFF (`0`): opt-in via `GARNET_MPS_WMMA=1` or `GARNET_MPS_WMMA=2`.
+ *  - Opt-in (`1`): 3-term BF16-split FP32-accurate WMMA (`A_hi*B_hi + A_hi*B_lo + A_lo*B_hi`).
  *  - Opt-in (`2`): 1-pass BF16 WMMA.
  *  - Never active in WindowServer.
  *  - Matches ONLY exact verified `AMDConvolution::ndArrayConvolution2DAMD_NHWC`
@@ -153,7 +153,7 @@ typedef struct {
 
 static inline garnet_mps_wmma_mode_t garnet_mps_wmma_parse_mode(int is_ws, const char *env_val) {
     if (is_ws) return GARNET_MPS_WMMA_OFF;
-    if (!env_val || !env_val[0]) return GARNET_MPS_WMMA_FP32_SPLIT;
+    if (!env_val || !env_val[0]) return GARNET_MPS_WMMA_OFF;
     if (strcmp(env_val, "0") == 0 || strcmp(env_val, "off") == 0 || strcmp(env_val, "false") == 0)
         return GARNET_MPS_WMMA_OFF;
     if (strcmp(env_val, "1") == 0 || strcmp(env_val, "split") == 0 ||

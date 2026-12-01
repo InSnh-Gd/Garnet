@@ -1369,8 +1369,9 @@ RDNA4_DNR(RDNA4Texture)
     #undef IOSFAIL
     return self;
 }
-static BOOL rdna4_buf_tex_linear_disabled(void) {
-    const char *env = getenv("GARNET_NO_BUF_TEX_LINEAR");
+// shortcut: opt-in until multi-alias Managed buffer linear-image cache/layout coherency is fixed
+static BOOL rdna4_buf_tex_linear_enabled(void) {
+    const char *env = getenv("GARNET_BUF_TEX_LINEAR");
     return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
 }
 // A texture over a buffer (Metal's linear texture; QuartzCore's client-memory backing stores). Single-level 2D, formats of the table, Shared/Managed buffer.
@@ -1408,7 +1409,7 @@ static BOOL rdna4_buf_tex_linear_disabled(void) {
     VkDeviceMemory bMem = VK_NULL_HANDLE;
     uint64_t bMemOff = 0ull, bMemCap = 0ull;
     int bVramMt = -1;
-    if (!plan.isDS && [b rdna4ManagedDual] && !rdna4_buf_tex_linear_disabled() &&
+    if (!plan.isDS && [b rdna4ManagedDual] && rdna4_buf_tex_linear_enabled() &&
         [b rdna4BackingVkMemory:&bMem offset:&bMemOff size:&bMemCap memType:&bVramMt]) {
         VkImageCreateInfo lic = ic;
         lic.pNext = NULL;

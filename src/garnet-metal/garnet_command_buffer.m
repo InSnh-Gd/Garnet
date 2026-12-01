@@ -3442,7 +3442,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
         NSError *e = nil; NSUInteger sz = need > RDNA4X_V4_ARG_INLINE_CHUNK ? need : RDNA4X_V4_ARG_INLINE_CHUNK;
         RDNA4Buffer *nb = (sz == RDNA4X_V4_ARG_INLINE_CHUNK && _nq) ? [_nq rdna4TakeRingBuffer] : nil;
         if (!nb) {
-            nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
+            nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:sz options:MTLResourceStorageModeShared | RDNA4_OPT_NOACCT | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];   // P1: slab range / recycled, not a kernel BO per command buffer; every byte is written before use
         }
         if (!nb) { [self rdna4Fail:[NSString stringWithFormat:@"upload ring: %@", e.localizedDescription]]; return NO; }
         _ring = nb; _ringUsed = 0; off = 0;
@@ -3469,7 +3469,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
             RDNA4Buffer *nb = _nq ? [_nq rdna4TakeRingBuffer] : nil;
             if (!nb) {
                 nb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:RDNA4X_V4_ARG_INLINE_CHUNK
-                                                 options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+                                                 options:MTLResourceStorageModeShared | RDNA4_OPT_NOACCT | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
             }
             if (!nb || ![nb contents]) {
                 [self rdna4Fail:[NSString stringWithFormat:@"v4 ArgumentTable ring: %@", e.localizedDescription ?: @"allocation failed"]];
@@ -3491,7 +3491,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     }
     NSError *e = nil;
     RDNA4Buffer *fb = [[RDNA4Buffer alloc] initWithDevice:[self device] length:size
-                                                  options:MTLResourceStorageModeShared | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
+                                                  options:MTLResourceStorageModeShared | RDNA4_OPT_NOACCT | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0) error:&e];
     const uint64_t gpu = fb ? [fb gpuAddress] : 0ull;
     if (!fb || ![fb contents] || !gpu || (gpu & (RDNA4X_V4_ARG_TABLE_ALIGN - 1u)) != 0ull) {
         [self rdna4Fail:[NSString stringWithFormat:@"v4 ArgumentTable buffer: %@", e.localizedDescription ?: @"allocation failed"]];

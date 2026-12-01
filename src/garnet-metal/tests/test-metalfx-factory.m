@@ -10,7 +10,6 @@
 #import <MetalFX/MTL4FXTemporalScaler.h>
 #import <MetalFX/MTL4FXFrameInterpolator.h>
 #import <QuartzCore/QuartzCore.h>
-#import <simd/simd.h>
 #include <assert.h>
 #include <string.h>
 #include "../../garnet-fx/garnet_fx_pacing.h"
@@ -207,8 +206,6 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     interpolator.farPlane = 500.0f;
     interpolator.fieldOfView = 60.0f;
     interpolator.aspectRatio = 1.0f;
-    interpolator.viewToClipMatrix = matrix_identity_float4x4;
-    interpolator.worldToViewMatrix = matrix_identity_float4x4;
     interpolator.shouldResetHistory = YES;
 
     id<MTL4CommandQueue> m4Queue = [device newMTL4CommandQueue];
