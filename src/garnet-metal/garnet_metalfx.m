@@ -3,6 +3,19 @@
 
 #import <MetalFX/MTLFXTemporalScaler.h>
 #import <MetalFX/MTLFXFrameInterpolator.h>
+#if __has_include(<Metal/MTL4ArgumentTable.h>) && __has_include(<Metal/MTL4CommandBuffer.h>)
+#include "garnet_mtl4_enc.h"
+#endif
+#if __has_include(<MetalFX/MTL4FXTemporalScaler.h>) && __has_include(<MetalFX/MTL4FXFrameInterpolator.h>) && \
+    __has_include(<Metal/MTL4ArgumentTable.h>) && __has_include(<Metal/MTL4CommandBuffer.h>) && \
+    __has_include(<Metal/MTL4Compiler.h>)
+#import <Metal/MTL4Compiler.h>
+#import <MetalFX/MTL4FXTemporalScaler.h>
+#import <MetalFX/MTL4FXFrameInterpolator.h>
+#define GARNET_HAS_MTL4FX 1
+#else
+#define GARNET_HAS_MTL4FX 0
+#endif
 
 @interface GarnetFSR3Base : NSObject
 @property (nonatomic, strong) GarnetFSR3Context *context;
@@ -14,7 +27,7 @@
 @property (nonatomic) float motionVectorScaleX, motionVectorScaleY, jitterOffsetX, jitterOffsetY;
 @property (nonatomic, getter=isDepthReversed) BOOL depthReversed;
 - (BOOL)rdna4TexturesMatch;
-- (RDNA4CommandBuffer *)rdna4Command:(id<MTLCommandBuffer>)commandBuffer;
+- (RDNA4CommandBuffer *)rdna4Command:(id)commandBuffer;
 - (MTLTextureUsage)colorTextureUsage;
 - (MTLTextureUsage)depthTextureUsage;
 - (MTLTextureUsage)motionTextureUsage;
@@ -35,10 +48,27 @@ static BOOL garnet_fx_texture_matches(id<MTLTexture> texture, MTLPixelFormat for
         garnet_fx_texture_matches(self.motionTexture, self.motionTextureFormat, self.inputWidth, self.inputHeight) &&
         garnet_fx_texture_matches(self.outputTexture, self.outputTextureFormat, self.outputWidth, self.outputHeight);
 }
-- (RDNA4CommandBuffer *)rdna4Command:(id<MTLCommandBuffer>)commandBuffer {
-    if (![commandBuffer isKindOfClass:RDNA4CommandBuffer.class] || commandBuffer.device != self.device)
-        [NSException raise:NSInvalidArgumentException format:@"FSR requires a Garnet command buffer from the same device"];
-    return (RDNA4CommandBuffer *)commandBuffer;
+- (RDNA4CommandBuffer *)rdna4Command:(id)commandBuffer {
+    if ([commandBuffer isKindOfClass:RDNA4CommandBuffer.class]) {
+        if ([(id<MTLCommandBuffer>)commandBuffer device] != self.device)
+            [NSException raise:NSInvalidArgumentException format:@"FSR requires a Garnet command buffer from the same device"];
+        return (RDNA4CommandBuffer *)commandBuffer;
+    }
+#if __has_include(<Metal/MTL4ArgumentTable.h>) && __has_include(<Metal/MTL4CommandBuffer.h>)
+    if (@available(macOS 26.0, *)) {
+        if ([commandBuffer conformsToProtocol:@protocol(RDNA4MTL4EncoderOwner)]) {
+            id<RDNA4MTL4EncoderOwner> mtl4 = (id<RDNA4MTL4EncoderOwner>)commandBuffer;
+            if (mtl4.device != self.device)
+                [NSException raise:NSInvalidArgumentException format:@"FSR requires a Garnet command buffer from the same device"];
+            RDNA4CommandBuffer *recording = [mtl4 rdna4ActiveFXRecording];
+            if (!recording)
+                [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize Metal 4 recording for FSR"];
+            return recording;
+        }
+    }
+#endif
+    [NSException raise:NSInvalidArgumentException format:@"FSR requires a Garnet command buffer from the same device"];
+    return nil;
 }
 @end
 
@@ -56,14 +86,19 @@ static void garnet_fx_record_result(RDNA4CommandBuffer *command, VkResult result
 }
 
 API_AVAILABLE(macos(14.4))
-@interface GarnetFSR3TemporalScaler : GarnetFSR3Base <MTLFXTemporalScaler>
+@interface GarnetFSR3TemporalScalerCore : GarnetFSR3Base
 @property (nonatomic) NSUInteger inputContentWidth, inputContentHeight;
 @property (nonatomic, strong, nullable) id<MTLTexture> reactiveMaskTexture, exposureTexture;
 @property (nonatomic) float preExposure;
 @property (nonatomic) BOOL reset;
+@property (nonatomic, readonly) float inputContentMinScale, inputContentMaxScale;
+@property (nonatomic, readonly) MTLPixelFormat reactiveMaskTextureFormat;
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLFXTemporalScalerDescriptor *)desc;
+- (MTLTextureUsage)reactiveTextureUsage;
+- (void)rdna4EncodeCommand:(id)commandBuffer;
 @end
 
-@implementation GarnetFSR3TemporalScaler {
+@implementation GarnetFSR3TemporalScalerCore {
     BOOL _dynamicInput, _autoExposure;
     float _inputContentMinScale, _inputContentMaxScale;
     MTLPixelFormat _reactiveMaskTextureFormat;
@@ -107,7 +142,7 @@ API_AVAILABLE(macos(14.4))
     return self.context ? self : nil;
 }
 - (MTLTextureUsage)reactiveTextureUsage { return MTLTextureUsageShaderRead; }
-- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+- (void)rdna4EncodeCommand:(id)commandBuffer {
     RDNA4CommandBuffer *command = [self rdna4Command:commandBuffer];
     id<MTLTexture> exposure = _autoExposure ? nil : self.exposureTexture;
     if (![self rdna4TexturesMatch] || !garnet_fx_texture_matches(self.colorTexture, self.colorTextureFormat, self.inputWidth, self.inputHeight) ||
@@ -128,16 +163,44 @@ API_AVAILABLE(macos(14.4))
 }
 @end
 
+API_AVAILABLE(macos(14.4))
+@interface GarnetFSR3TemporalScaler : GarnetFSR3TemporalScalerCore <MTLFXTemporalScaler>
+@end
+
+@implementation GarnetFSR3TemporalScaler
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+
+#if GARNET_HAS_MTL4FX
 API_AVAILABLE(macos(26.0))
-@interface GarnetFSR3FrameInterpolator : GarnetFSR3Base <MTLFXFrameInterpolator>
+@interface GarnetFSR3MTL4TemporalScaler : GarnetFSR3TemporalScalerCore <MTL4FXTemporalScaler>
+@end
+
+@implementation GarnetFSR3MTL4TemporalScaler
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+#endif
+
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3FrameInterpolatorCore : GarnetFSR3Base
 @property (nonatomic, strong, nullable) id<MTLTexture> prevColorTexture;
 @property (nonatomic, strong, nullable, setter=setUITexture:) id<MTLTexture> uiTexture;
 @property (nonatomic, getter=isUITextureComposited, setter=setIsUITextureComposited:) BOOL uiTextureComposited;
 @property (nonatomic) float deltaTime, nearPlane, farPlane, fieldOfView, aspectRatio;
 @property (nonatomic) BOOL shouldResetHistory;
+@property (nonatomic, readonly) MTLPixelFormat uiTextureFormat;
+- (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLFXFrameInterpolatorDescriptor *)desc;
+- (MTLTextureUsage)uiTextureUsage;
+- (void)rdna4EncodeCommand:(id)commandBuffer;
 @end
 
-@implementation GarnetFSR3FrameInterpolator
+@implementation GarnetFSR3FrameInterpolatorCore {
+    MTLPixelFormat _uiTextureFormat;
+}
 @synthesize uiTextureFormat = _uiTextureFormat;
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLFXFrameInterpolatorDescriptor *)desc {
     if (!garnet_fx_dimensions(desc.inputWidth, desc.inputHeight, desc.outputWidth, desc.outputHeight) ||
@@ -173,7 +236,7 @@ API_AVAILABLE(macos(26.0))
     return self.context ? self : nil;
 }
 - (MTLTextureUsage)uiTextureUsage { return MTLTextureUsageShaderRead; }
-- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+- (void)rdna4EncodeCommand:(id)commandBuffer {
     RDNA4CommandBuffer *command = [self rdna4Command:commandBuffer];
     id<MTLTexture> previous = self.prevColorTexture ?: (self.shouldResetHistory ? self.colorTexture : nil);
     if (![self rdna4TexturesMatch] || (self.isUITextureComposited && !self.uiTexture) ||
@@ -194,6 +257,28 @@ API_AVAILABLE(macos(26.0))
                                             reversedDepth:self.isDepthReversed preExposure:1.0f]);
 }
 @end
+
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3FrameInterpolator : GarnetFSR3FrameInterpolatorCore <MTLFXFrameInterpolator>
+@end
+
+@implementation GarnetFSR3FrameInterpolator
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+
+#if GARNET_HAS_MTL4FX
+API_AVAILABLE(macos(26.0))
+@interface GarnetFSR3MTL4FrameInterpolator : GarnetFSR3FrameInterpolatorCore <MTL4FXFrameInterpolator>
+@end
+
+@implementation GarnetFSR3MTL4FrameInterpolator
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer {
+    [self rdna4EncodeCommand:commandBuffer];
+}
+@end
+#endif
 
 typedef BOOL (*GarnetFXSupports)(id, SEL, id<MTLDevice>);
 typedef id (*GarnetFXFactory)(id, SEL, id<MTLDevice>) __attribute__((ns_returns_retained));
@@ -230,6 +315,66 @@ static id garnet_fx_denoised_create(id descriptor, SEL selector, id<MTLDevice> d
     return [device isKindOfClass:GarnetDevice.class] ? nil : garnet_fx_denoised_factory(descriptor, selector, device);
 }
 
+#if GARNET_HAS_MTL4FX
+typedef id (*GarnetFXMTL4Factory)(id, SEL, id<MTLDevice>, id) __attribute__((ns_returns_retained));
+static GarnetFXSupports garnet_fx_mtl4_temporal_supports, garnet_fx_mtl4_interpolation_supports, garnet_fx_mtl4_denoised_supports;
+static GarnetFXMTL4Factory garnet_fx_mtl4_temporal_factory, garnet_fx_mtl4_interpolation_factory, garnet_fx_mtl4_denoised_factory;
+
+static BOOL garnet_fx_mtl4_ready(id<MTLDevice> device, BOOL interpolation) {
+    return [device supportsFamily:(MTLGPUFamily)RDNA4G_FAMILY_METAL4] && garnet_fx_available(interpolation);
+}
+static BOOL garnet_fx_compiler_valid(id<MTLDevice> device, id compiler) API_AVAILABLE(macos(26.0)) {
+    return compiler && [compiler respondsToSelector:@selector(device)] &&
+        [(id<MTL4Compiler>)compiler device] == device;
+}
+static BOOL garnet_fx_mtl4_temporal_support(id descriptor, SEL selector, id<MTLDevice> device) {
+    return [device isKindOfClass:GarnetDevice.class] ? garnet_fx_mtl4_ready(device, NO) :
+        garnet_fx_mtl4_temporal_supports(descriptor, selector, device);
+}
+static id garnet_fx_mtl4_temporal_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) __attribute__((ns_returns_retained));
+static id garnet_fx_mtl4_temporal_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) {
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_mtl4_temporal_factory(descriptor, selector, device, compiler);
+    if (@available(macOS 26.0, *)) {
+        if (garnet_fx_mtl4_ready(device, NO) && garnet_fx_compiler_valid(device, compiler))
+            return [[GarnetFSR3MTL4TemporalScaler alloc] initWithDevice:device descriptor:descriptor];
+    }
+    return nil;
+}
+static BOOL garnet_fx_mtl4_interpolation_support(id descriptor, SEL selector, id<MTLDevice> device) {
+    return [device isKindOfClass:GarnetDevice.class] ? garnet_fx_mtl4_ready(device, YES) :
+        garnet_fx_mtl4_interpolation_supports(descriptor, selector, device);
+}
+static id garnet_fx_mtl4_interpolation_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) __attribute__((ns_returns_retained));
+static id garnet_fx_mtl4_interpolation_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) {
+    if (![device isKindOfClass:GarnetDevice.class]) return garnet_fx_mtl4_interpolation_factory(descriptor, selector, device, compiler);
+    if (@available(macOS 26.0, *)) {
+        if (garnet_fx_mtl4_ready(device, YES) && garnet_fx_compiler_valid(device, compiler))
+            return [[GarnetFSR3MTL4FrameInterpolator alloc] initWithDevice:device descriptor:descriptor];
+    }
+    return nil;
+}
+static BOOL garnet_fx_mtl4_denoised_support(id descriptor, SEL selector, id<MTLDevice> device) {
+    return [device isKindOfClass:GarnetDevice.class] ? NO : garnet_fx_mtl4_denoised_supports(descriptor, selector, device);
+}
+static id garnet_fx_mtl4_denoised_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) __attribute__((ns_returns_retained));
+static id garnet_fx_mtl4_denoised_create(id descriptor, SEL selector, id<MTLDevice> device, id compiler) {
+    return [device isKindOfClass:GarnetDevice.class] ? nil : garnet_fx_mtl4_denoised_factory(descriptor, selector, device, compiler);
+}
+static void garnet_fx_hook_mtl4(const char *name, const char *factory, GarnetFXSupports support_hook, GarnetFXMTL4Factory factory_hook,
+                                GarnetFXSupports *support_original, GarnetFXMTL4Factory *factory_original) {
+    Class descriptor = objc_lookUpClass(name);
+    Method support_method = class_getClassMethod(descriptor, sel_registerName("supportsMetal4FX:"));
+    Method factory_method = class_getInstanceMethod(descriptor, sel_registerName(factory));
+    if (!support_method || !factory_method) return;
+    SEL support_selector = method_getName(support_method);
+    SEL factory_selector = method_getName(factory_method);
+    *support_original = (GarnetFXSupports)method_getImplementation(support_method);
+    *factory_original = (GarnetFXMTL4Factory)method_getImplementation(factory_method);
+    class_replaceMethod(object_getClass(descriptor), support_selector, (IMP)support_hook, method_getTypeEncoding(support_method));
+    class_replaceMethod(descriptor, factory_selector, (IMP)factory_hook, method_getTypeEncoding(factory_method));
+}
+#endif
+
 static void garnet_fx_hook(const char *name, const char *factory, GarnetFXSupports support_hook, GarnetFXFactory factory_hook,
                            GarnetFXSupports *support_original, GarnetFXFactory *factory_original) {
     Class descriptor = objc_lookUpClass(name);
@@ -245,23 +390,37 @@ static void garnet_fx_hook(const char *name, const char *factory, GarnetFXSuppor
 }
 
 GARNET_INTERNAL void garnet_metalfx_install(void) {
-    const char *backend = getenv("GARNET_METALFX_BACKEND");
-    if (!(rdna4g_vulkan14_requests(rdna4_is_ws(), backend, getenv("GARNET_METALFX_FRAMEGEN"), NULL) & RDNA4G_VK14_FSR3)) return;
-    const BOOL temporalOptIn = backend && (!strcmp(backend, "fsr3") || !strcmp(backend, "fsr4"));
+    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
+        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
+    if (mode == RDNA4G_METALFX_OFF) return;
+    const BOOL hookTemporal = mode == RDNA4G_METALFX_AUTO || mode == RDNA4G_METALFX_FSR3 || mode == RDNA4G_METALFX_FSR4;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LOCAL | RTLD_NOW)) return;
         if (@available(macOS 14.4, *)) {
-            if (temporalOptIn)
+            if (hookTemporal)
                 garnet_fx_hook("MTLFXTemporalScalerDescriptor", "newTemporalScalerWithDevice:", garnet_fx_temporal_support,
                     garnet_fx_temporal_create, &garnet_fx_temporal_supports, &garnet_fx_temporal_factory);
         }
         if (@available(macOS 26.0, *)) {
             garnet_fx_hook("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:", garnet_fx_interpolation_support,
                 garnet_fx_interpolation_create, &garnet_fx_interpolation_supports, &garnet_fx_interpolation_factory);
-            if (temporalOptIn)
+            if (hookTemporal)
                 garnet_fx_hook("MTLFXTemporalDenoisedScalerDescriptor", "newTemporalDenoisedScalerWithDevice:", garnet_fx_denoised_support,
                     garnet_fx_denoised_create, &garnet_fx_denoised_supports, &garnet_fx_denoised_factory);
+#if GARNET_HAS_MTL4FX
+            if (hookTemporal)
+                garnet_fx_hook_mtl4("MTLFXTemporalScalerDescriptor", "newTemporalScalerWithDevice:compiler:",
+                    garnet_fx_mtl4_temporal_support, garnet_fx_mtl4_temporal_create,
+                    &garnet_fx_mtl4_temporal_supports, &garnet_fx_mtl4_temporal_factory);
+            garnet_fx_hook_mtl4("MTLFXFrameInterpolatorDescriptor", "newFrameInterpolatorWithDevice:compiler:",
+                garnet_fx_mtl4_interpolation_support, garnet_fx_mtl4_interpolation_create,
+                &garnet_fx_mtl4_interpolation_supports, &garnet_fx_mtl4_interpolation_factory);
+            if (hookTemporal)
+                garnet_fx_hook_mtl4("MTLFXTemporalDenoisedScalerDescriptor", "newTemporalDenoisedScalerWithDevice:compiler:",
+                    garnet_fx_mtl4_denoised_support, garnet_fx_mtl4_denoised_create,
+                    &garnet_fx_mtl4_denoised_supports, &garnet_fx_mtl4_denoised_factory);
+#endif
         }
     });
 }

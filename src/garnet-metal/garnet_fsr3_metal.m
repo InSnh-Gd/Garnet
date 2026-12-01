@@ -87,8 +87,11 @@ static BOOL garnet_fsr3_available(BOOL interpolation) {
 static garnet_fx_vk_host_t garnet_fsr4_host;
 
 static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
-    const char *backend = getenv("GARNET_METALFX_BACKEND");
-    if (rdna4_is_ws() || !backend || strcmp(backend, "fsr4") || !rdna4_radv_open(NULL)) return NULL;
+    const rdna4g_metalfx_mode mode = rdna4g_metalfx_route(
+        rdna4_is_ws(), getenv("GARNET_METALFX_BACKEND"), getenv("GARNET_METALFX_FRAMEGEN"));
+    if (mode != RDNA4G_METALFX_AUTO && mode != RDNA4G_METALFX_FSR4) return NULL;
+    const char *path = getenv("GARNET_FSR4_PROVIDER_PATH");
+    if (!path || !path[0] || !rdna4_radv_open(NULL)) return NULL;
     const rdna4dc_matrix_caps *matrix = rdna4_metal3_caps().matrix;
     if (!matrix || !(matrix->types & RDNA4DC_MATRIX_FP8)) return NULL;
     static garnet_fx_loaded_provider_t loaded;

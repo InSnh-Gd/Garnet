@@ -1,7 +1,14 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <Metal/MTL4CommandAllocator.h>
+#import <Metal/MTL4CommandBuffer.h>
+#import <Metal/MTL4CommandQueue.h>
+#import <Metal/MTL4CommitFeedback.h>
+#import <Metal/MTL4Compiler.h>
 #import <MetalFX/MetalFX.h>
+#import <MetalFX/MTL4FXTemporalScaler.h>
+#import <MetalFX/MTL4FXFrameInterpolator.h>
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
 #include <string.h>
@@ -127,12 +134,99 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     [window orderOut:nil];
 }
 
-static void verify_factories(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
-    assert(![device supportsFamily:MTLGPUFamilyMetal4]);
+static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
+    enum { input = 128, output = 256 };
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    assert(compiler && !error);
+    assert(![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
+    assert(![[MTLFXTemporalDenoisedScalerDescriptor new] newTemporalDenoisedScalerWithDevice:device compiler:compiler]);
+
+    id<MTL4Compiler> nilCompiler = nil;
+    MTLFXTemporalScalerDescriptor *temporal = [MTLFXTemporalScalerDescriptor new];
+    temporal.inputWidth = temporal.inputHeight = input;
+    temporal.outputWidth = temporal.outputHeight = output;
+    temporal.colorTextureFormat = temporal.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    temporal.depthTextureFormat = MTLPixelFormatR32Float;
+    temporal.motionTextureFormat = MTLPixelFormatRG16Float;
+    assert([MTLFXTemporalScalerDescriptor supportsMetal4FX:device]);
+    assert(![temporal newTemporalScalerWithDevice:device compiler:nilCompiler]);
+    id<MTL4FXTemporalScaler> scaler = [temporal newTemporalScalerWithDevice:device compiler:compiler];
+    assert(scaler && [scaler conformsToProtocol:@protocol(MTL4FXTemporalScaler)] && scaler.outputWidth == output);
+    temporal.outputTextureFormat = MTLPixelFormatR8Uint;
+    assert(![temporal newTemporalScalerWithDevice:device compiler:compiler]);
+
+    MTLFXFrameInterpolatorDescriptor *interpolation = [MTLFXFrameInterpolatorDescriptor new];
+    interpolation.inputWidth = interpolation.inputHeight = input;
+    interpolation.outputWidth = interpolation.outputHeight = output;
+    interpolation.colorTextureFormat = interpolation.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    interpolation.depthTextureFormat = MTLPixelFormatR32Float;
+    interpolation.motionTextureFormat = MTLPixelFormatRG16Float;
+    assert([MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]);
+    assert(![interpolation newFrameInterpolatorWithDevice:device compiler:nilCompiler]);
+    id<MTL4FXFrameInterpolator> interpolator = [interpolation newFrameInterpolatorWithDevice:device compiler:compiler];
+    assert(interpolator && [interpolator conformsToProtocol:@protocol(MTL4FXFrameInterpolator)] && interpolator.outputHeight == output);
+    interpolation.depthTextureFormat = MTLPixelFormatR8Uint;
+    assert(![interpolation newFrameInterpolatorWithDevice:device compiler:compiler]);
+
+    const MTLTextureUsage srcUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> inColor = fx_texture(device, MTLPixelFormatRGBA16Float, input, srcUsage);
+    id<MTLTexture> depth = fx_texture(device, MTLPixelFormatR32Float, input, srcUsage);
+    id<MTLTexture> motion = fx_texture(device, MTLPixelFormatRG16Float, input, srcUsage);
+    id<MTLTexture> upscaled = fx_texture(device, MTLPixelFormatRGBA16Float, output, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> prevColor = fx_texture(device, MTLPixelFormatRGBA16Float, output, srcUsage);
+    id<MTLTexture> interpOut = fx_texture(device, MTLPixelFormatRGBA16Float, output, MTLTextureUsageShaderWrite);
+
+    id<MTLCommandQueue> initQueue = [device newCommandQueue];
+    id<MTLCommandBuffer> initCmd = [initQueue commandBuffer];
+    fx_clear(initCmd, inColor, 0.3, 0.5, 0.7);
+    fx_clear(initCmd, depth, 0.5, 0, 0);
+    fx_clear(initCmd, motion, 0, 0, 0);
+    fx_clear(initCmd, prevColor, 0.3, 0.5, 0.7);
+    fx_finish(initCmd);
+
+    scaler.colorTexture = inColor;
+    scaler.depthTexture = depth;
+    scaler.motionTexture = motion;
+    scaler.outputTexture = upscaled;
+    scaler.reset = YES;
+
+    interpolator.colorTexture = upscaled;
+    interpolator.prevColorTexture = prevColor;
+    interpolator.depthTexture = depth;
+    interpolator.motionTexture = motion;
+    interpolator.outputTexture = interpOut;
+    interpolator.shouldResetHistory = YES;
+
+    id<MTL4CommandQueue> m4Queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> m4Cmd = [device newCommandBuffer];
+    assert(m4Queue && allocator && m4Cmd);
+    [m4Cmd beginCommandBufferWithAllocator:allocator];
+    [scaler encodeToCommandBuffer:m4Cmd];
+    [interpolator encodeToCommandBuffer:m4Cmd];
+    [m4Cmd endCommandBuffer];
+
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *fbErr = nil;
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        fbErr = feedback.error;
+        dispatch_semaphore_signal(done);
+    }];
+    id<MTL4CommandBuffer> batch[1] = {m4Cmd};
+    [m4Queue commit:batch count:1 options:opts];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    assert(!fbErr);
+}
+
+static void verify_factories(id<MTLDevice> device, BOOL metal4) API_AVAILABLE(macos(26.0)) {
+    assert([device supportsFamily:MTLGPUFamilyMetal4] == metal4);
     for (NSInteger family = 1001; family <= 1010; ++family)
         assert(![device supportsFamily:(MTLGPUFamily)family]);
     assert(![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]);
     assert(![[MTLFXTemporalDenoisedScalerDescriptor new] newTemporalDenoisedScalerWithDevice:device]);
+    assert(![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]);
 
     MTLFXTemporalScalerDescriptor *temporal = [MTLFXTemporalScalerDescriptor new];
     temporal.inputWidth = temporal.inputHeight = 128;
@@ -141,6 +235,7 @@ static void verify_factories(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     temporal.depthTextureFormat = MTLPixelFormatDepth32Float;
     temporal.motionTextureFormat = MTLPixelFormatRG16Float;
     assert([MTLFXTemporalScalerDescriptor supportsDevice:device]);
+    if (!metal4) assert(![MTLFXTemporalScalerDescriptor supportsMetal4FX:device]);
     id<MTLFXTemporalScaler> scaler = [temporal newTemporalScalerWithDevice:device];
     assert([scaler conformsToProtocol:@protocol(MTLFXTemporalScaler)] && scaler.outputWidth == 256);
     assert(scaler.colorTextureUsage == MTLTextureUsageShaderRead && scaler.outputTextureUsage == MTLTextureUsageShaderWrite);
@@ -155,23 +250,37 @@ static void verify_factories(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     interpolation.motionTextureFormat = MTLPixelFormatRG16Float;
     interpolation.uiTextureFormat = MTLPixelFormatRGBA16Float;
     assert([MTLFXFrameInterpolatorDescriptor supportsDevice:device]);
+    if (!metal4) assert(![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]);
     id<MTLFXFrameInterpolator> interpolator = [interpolation newFrameInterpolatorWithDevice:device];
     assert([interpolator conformsToProtocol:@protocol(MTLFXFrameInterpolator)] && interpolator.outputHeight == 256);
     interpolator.uiTextureComposited = YES;
     assert(interpolator.isUITextureComposited && interpolator.uiTextureUsage == MTLTextureUsageShaderRead);
     interpolation.depthTextureFormat = MTLPixelFormatR8Uint;
     assert(![interpolation newFrameInterpolatorWithDevice:device]);
+
+    if (metal4) verify_metal4_fx(device);
 }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc < 3 || argc > 4 || (strcmp(argv[2], "fsr3") && strcmp(argv[2], "fsr4")) ||
-            (argc == 4 && strcmp(argv[3], "--present"))) {
-            fputs("Usage: test-metalfx-factory GARNET_BUNDLE fsr3|fsr4 [--present]\n", stderr);
+        BOOL present = NO, metal4 = NO;
+        if (argc < 3 || argc > 5 || (strcmp(argv[2], "auto") && strcmp(argv[2], "fsr3") && strcmp(argv[2], "fsr4"))) {
+            fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4]\n", stderr);
             return 2;
         }
+        for (int i = 3; i < argc; ++i) {
+            if (!strcmp(argv[i], "--present")) present = YES;
+            else if (!strcmp(argv[i], "--metal4")) metal4 = YES;
+            else {
+                fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4]\n", stderr);
+                return 2;
+            }
+        }
         if (@available(macOS 26.0, *)) {
-            setenv("GARNET_METALFX_BACKEND", argv[2], 1);
+            if (!strcmp(argv[2], "auto")) unsetenv("GARNET_METALFX_BACKEND");
+            else setenv("GARNET_METALFX_BACKEND", argv[2], 1);
+            if (metal4) setenv("GARNET_METAL4", "1", 1);
+            else unsetenv("GARNET_METAL4");
             NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
             NSError *error = nil;
             if (![bundle loadAndReturnError:&error]) {
@@ -180,8 +289,8 @@ int main(int argc, const char **argv) {
             }
             id<MTLDevice> device = [[[bundle classNamed:@"GarnetDevice"] alloc] init];
             assert(device);
-            verify_factories(device);
-            if (argc == 4) verify_presentation(device);
+            verify_factories(device, metal4);
+            if (present) verify_presentation(device);
             puts("MetalFX public factory contract passed");
             return 0;
         }

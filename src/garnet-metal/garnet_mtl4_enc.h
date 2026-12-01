@@ -20,6 +20,7 @@ API_AVAILABLE(macos(26.0))
 API_AVAILABLE(macos(26.0))
 @protocol RDNA4MTL4EncoderOwner <MTL4CommandBuffer>
 - (void)rdna4EncoderEnded:(id<MTL4CommandEncoder>)encoder;
+- (nullable RDNA4CommandBuffer *)rdna4ActiveFXRecording;
 @end
 
 GARNET_INTERNAL_EXTERN id<MTL4ComputeCommandEncoder> _Nullable rdna4_mtl4_compute_encoder(

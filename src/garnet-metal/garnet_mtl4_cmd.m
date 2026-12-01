@@ -525,6 +525,16 @@ API_AVAILABLE(macos(26.0))
     if (_encoder == encoder) _encoder = nil;
 }
 
+- (nullable RDNA4CommandBuffer *)rdna4ActiveFXRecording {
+    @synchronized (self) {
+        if (_recording.state != RDNA4MTL4_RECORDING || _encoder)
+            [NSException raise:NSInternalInconsistencyException
+                        format:@"Metal 4 MetalFX encoding requires an active recording with no open encoder"];
+        if (![self rdna4EnsureSegmentForFamily:RDNA4MTL4_FAM_GFX withRecording:YES]) return nil;
+        return _activeRecording;
+    }
+}
+
 - (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor {
     return [self renderCommandEncoderWithDescriptor:descriptor options:0];
 }

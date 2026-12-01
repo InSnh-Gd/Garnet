@@ -85,16 +85,33 @@ int main(int argc, char **argv) {
     CHECK("G1: WindowServer is class WS even with RDNA4M_ALLOW", rdna4g_class(1, 0) == RDNA4G_CLASS_WS && rdna4g_class(1, 1) == RDNA4G_CLASS_WS);
     CHECK("G1: a root tool with RDNA4M_ALLOW=1 is ROOT", rdna4g_class(0, 1) == RDNA4G_CLASS_ROOT);
     CHECK("G1: anything else is OTHER", rdna4g_class(0, 0) == RDNA4G_CLASS_OTHER);
-    CHECK("Vulkan 1.4: desktop and stock Metal do not opt in",
-          rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0 &&
-          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == 0 &&
+    CHECK("Vulkan 1.4: WindowServer never opts in regardless of MetalFX or Metal 4 env",
+          rdna4g_metalfx_route(1, NULL, NULL) == RDNA4G_METALFX_OFF &&
+          rdna4g_metalfx_route(1, "auto", "fsr3") == RDNA4G_METALFX_OFF &&
+          rdna4g_vulkan14_requests(1, NULL, NULL, NULL) == 0 &&
+          rdna4g_vulkan14_requests(1, "auto", "fsr3", "1") == 0 &&
+          rdna4g_vulkan14_requests(1, "fsr3", "fsr3", "1") == 0);
+    CHECK("Vulkan 1.4: non-WS defaults to auto MetalFX routing and honors apple rollback",
+          rdna4g_metalfx_route(0, NULL, NULL) == RDNA4G_METALFX_AUTO &&
+          rdna4g_metalfx_route(0, "", NULL) == RDNA4G_METALFX_AUTO &&
+          rdna4g_metalfx_route(0, "auto", NULL) == RDNA4G_METALFX_AUTO &&
+          rdna4g_metalfx_route(0, "apple", NULL) == RDNA4G_METALFX_OFF &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "", NULL, NULL) == RDNA4G_VK14_FSR3 &&
+          rdna4g_vulkan14_requests(0, "auto", NULL, NULL) == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "apple", NULL, "0") == 0);
-    CHECK("Vulkan 1.4: FSR selection, provider fallback and Apple frame generation opt in",
+    CHECK("Vulkan 1.4: explicit fsr3, fsr4, and apple framegen opt in",
+          rdna4g_metalfx_route(0, "fsr3", NULL) == RDNA4G_METALFX_FSR3 &&
+          rdna4g_metalfx_route(0, "fsr4", NULL) == RDNA4G_METALFX_FSR4 &&
+          rdna4g_metalfx_route(0, "apple", "fsr3") == RDNA4G_METALFX_APPLE_FG &&
           rdna4g_vulkan14_requests(0, "fsr3", NULL, NULL) == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "fsr4", NULL, NULL) == RDNA4G_VK14_FSR3 &&
           rdna4g_vulkan14_requests(0, "apple", "fsr3", NULL) == RDNA4G_VK14_FSR3);
-    CHECK("Vulkan 1.4: Metal 4 opts in independently and invalid values stay off",
-          rdna4g_vulkan14_requests(0, NULL, NULL, "1") == RDNA4G_VK14_METAL4 &&
+    CHECK("Vulkan 1.4: Metal 4 opts in independently and invalid values fail closed",
+          rdna4g_metalfx_route(0, "fsr30", "fsr3") == RDNA4G_METALFX_OFF &&
+          rdna4g_vulkan14_requests(0, "apple", NULL, "1") == RDNA4G_VK14_METAL4 &&
+          rdna4g_vulkan14_requests(0, NULL, NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
+          rdna4g_vulkan14_requests(0, "auto", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "fsr3", NULL, "1") == (RDNA4G_VK14_FSR3 | RDNA4G_VK14_METAL4) &&
           rdna4g_vulkan14_requests(0, "fsr30", "fsr3", "10") == 0);
     CHECK("Vulkan 1.4: version checks reject an older, unknown, or non-Vulkan API",

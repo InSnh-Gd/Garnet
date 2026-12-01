@@ -392,13 +392,30 @@ static inline void rdna4g_sync_result(rdna4g_sync *s, int found) {
     else if (s->strikes < RDNA4G_SYNC_STRIKES) s->strikes++;
 }
 
+typedef enum {
+    RDNA4G_METALFX_OFF = 0,     // WindowServer, "apple" (without framegen=fsr3), or unknown value
+    RDNA4G_METALFX_AUTO,        // unset, "", or "auto": FSR 4 provider when configured, else MIT FSR 3.1.4
+    RDNA4G_METALFX_FSR3,        // "fsr3": built-in MIT FSR 3.1.4 only
+    RDNA4G_METALFX_FSR4,        // "fsr4": prefer FSR 4 provider, fallback to MIT FSR 3.1.4
+    RDNA4G_METALFX_APPLE_FG,    // "apple" + framegen="fsr3": Apple temporal, FSR 3.1.4 frame interpolation
+} rdna4g_metalfx_mode;
+
+static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *metalfx, const char *framegen) {
+    if (isWs) return RDNA4G_METALFX_OFF;
+    if (!metalfx || !metalfx[0] || !strcmp(metalfx, "auto")) return RDNA4G_METALFX_AUTO;
+    if (!strcmp(metalfx, "fsr3")) return RDNA4G_METALFX_FSR3;
+    if (!strcmp(metalfx, "fsr4")) return RDNA4G_METALFX_FSR4;
+    if (!strcmp(metalfx, "apple"))
+        return (framegen && !strcmp(framegen, "fsr3")) ? RDNA4G_METALFX_APPLE_FG : RDNA4G_METALFX_OFF;
+    return RDNA4G_METALFX_OFF;
+}
+
 enum { RDNA4G_VK14_FSR3 = 1u << 0, RDNA4G_VK14_METAL4 = 1u << 1 };
 static inline unsigned rdna4g_vulkan14_requests(int isWs, const char *metalfx,
                                                const char *framegen, const char *metal4) {
     if (isWs) return 0;
     unsigned paths = metal4 && !strcmp(metal4, "1") ? RDNA4G_VK14_METAL4 : 0;
-    if ((metalfx && (!strcmp(metalfx, "fsr3") || !strcmp(metalfx, "fsr4"))) ||
-        ((!metalfx || !strcmp(metalfx, "apple")) && framegen && !strcmp(framegen, "fsr3")))
+    if (rdna4g_metalfx_route(isWs, metalfx, framegen) != RDNA4G_METALFX_OFF)
         paths |= RDNA4G_VK14_FSR3;
     return paths;
 }

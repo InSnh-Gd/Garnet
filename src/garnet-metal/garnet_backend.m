@@ -1943,7 +1943,9 @@ static BOOL rdna4_radv_open_once(NSError **err) {
             .shaderDrawParameters = supported11.shaderDrawParameters,
             .storageBuffer16BitAccess = supported11.storageBuffer16BitAccess,
             .uniformAndStorageBuffer16BitAccess = supported11.uniformAndStorageBuffer16BitAccess,
-            .storageInputOutput16 = supported11.storageInputOutput16 };
+            .storageInputOutput16 = supported11.storageInputOutput16,
+            .variablePointersStorageBuffer = supported11.variablePointersStorageBuffer,
+            .variablePointers = supported11.variablePointersStorageBuffer && supported11.variablePointers };
         // translated AIR uses Int64 (10a); 11e: storage images are translated with format Unknown + Read/WriteWithoutFormat (add-air.py)
         VkPhysicalDeviceFeatures ef = { .tessellationShader = pf.tessellationShader,
                                         .shaderInt64 = pf.shaderInt64, .shaderInt16 = pf.shaderInt16, .fragmentStoresAndAtomics = pf.fragmentStoresAndAtomics, .shaderStorageImageReadWithoutFormat = pf.shaderStorageImageReadWithoutFormat,
