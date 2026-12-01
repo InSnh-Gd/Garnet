@@ -259,7 +259,7 @@ public enum SystemDiskInstaller {
         }
         if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
             throw SystemInstallError.preflightFailed(
-                "For PCI 1002:7550, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
+                "For PCI 1002:7550 / 1002:7551, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
             )
         }
         guard let layoutMatch = preflight.layoutMatch,

@@ -80,9 +80,11 @@ public enum PreflightChecker {
         ))
 
         let gpus = env.readPCIGPUs()
+        let rdna4GPUs = gpus.filter { $0.isRDNA4 }
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
-        let hasNavi48RX9070 = gpus.contains(where: { $0.isNavi48RX9070 })
-        let hasNavi48R9700 = gpus.contains(where: { $0.isNavi48R9700 })
+        let hasNavi48 = gpus.contains(where: { $0.isNavi48 })
+        let hasNavi48Kicker = gpus.contains(where: { $0.isNavi48Kicker })
+        let hasSupportedNavi48 = gpus.contains(where: { $0.isSupportedNavi48 })
         let detectedStr = gpus.isEmpty ? "none" : gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
 
         let gpuOk: Bool
@@ -91,15 +93,15 @@ public enum PreflightChecker {
         var requiresExperimentalNavi48Ack = targetSilicon == "navi48"
         switch targetSilicon {
         case "rdna4":
-            if hasNavi48R9700 {
+            if hasNavi48Kicker {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Radeon AI PRO R9700 (1002:7551) is unsupported (\(detectedStr))"
-            } else if hasNavi44 && hasNavi48RX9070 {
+                gpuDetail = "Radeon AI PRO R9600D kicker GPU (1002:7551 rev 0xC8) is unsupported (\(detectedStr))"
+            } else if rdna4GPUs.count > 1 {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Mixed Navi 44 and Navi 48 GPUs are unsupported (\(detectedStr))"
-            } else if hasNavi48RX9070 {
+                gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
+            } else if hasSupportedNavi48 {
                 gpuOk = true
                 gpuLevel = "WARN"
                 gpuDetail = "Experimental Navi 48 (\(detectedStr)). Physical testing is pending."
@@ -111,39 +113,47 @@ public enum PreflightChecker {
             } else {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "No supported GPU found. Requires PCI 1002:7590 or 1002:7550."
+                gpuDetail = "No supported GPU found. Requires PCI 1002:7590, 1002:7550, or non-kicker 1002:7551."
             }
         case "navi44":
-            if hasNavi44 && !hasNavi48RX9070 && !hasNavi48R9700 {
+            if hasNavi48 && !hasNavi44 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Payload target is Navi 44 (1002:7590), but host has Navi 48 GPU (\(detectedStr)); use the Navi 48 or unified RDNA 4 package"
+            } else if rdna4GPUs.count > 1 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
+            } else if hasNavi44 {
                 gpuOk = true
                 gpuLevel = "PASS"
                 gpuDetail = "Verified Navi 44 (1002:7590) present (\(detectedStr))"
-            } else if hasNavi48RX9070 || hasNavi48R9700 {
-                gpuOk = false
-                gpuLevel = "ERROR"
-                gpuDetail = "Payload target is Navi 44 (1002:7590), but host has Navi 48 GPU (\(detectedStr)); use the Navi 48 package for 1002:7550"
             } else {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "No AMD Radeon RX 9060 XT (1002:7590) found (detected: \(detectedStr))"
             }
         case "navi48":
-            if hasNavi48R9700 {
+            if hasNavi48Kicker {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Unsupported Radeon AI PRO R9700 (1002:7551) detected (\(detectedStr)); Navi 48 experimental target supports 1002:7550 (RX 9070 XT / RX 9070 / RX 9070 GRE) only"
-            } else if hasNavi48RX9070 && !hasNavi44 {
+                gpuDetail = "Unsupported Radeon AI PRO R9600D kicker GPU (1002:7551 rev 0xC8) detected (\(detectedStr)); kicker firmware is not supported"
+            } else if rdna4GPUs.count > 1 {
+                gpuOk = false
+                gpuLevel = "ERROR"
+                gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
+            } else if hasSupportedNavi48 && !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "WARN"
-                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); 1002:7550 physical hardware validation is pending — explicit confirmation required before install"
+                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); 1002:7550 / 1002:7551 physical hardware validation is pending — explicit confirmation required before install"
             } else if hasNavi44 {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "Payload target is Navi 48 (1002:7550), but host has Navi 44 (1002:7590) GPU (\(detectedStr)); use Garnet Navi 44 package instead"
+                gpuDetail = "Payload target is Navi 48 (1002:7550, 1002:7551), but host has Navi 44 (1002:7590) GPU (\(detectedStr)); use Garnet Navi 44 package instead"
             } else {
                 gpuOk = false
                 gpuLevel = "ERROR"
-                gpuDetail = "No AMD Radeon RX 9070 XT / RX 9070 / RX 9070 GRE (1002:7550) found (detected: \(detectedStr))"
+                gpuDetail = "No AMD Radeon RX 9070 / AI PRO R9700 (1002:7550, non-kicker 1002:7551) found (detected: \(detectedStr))"
             }
         default:
             gpuOk = false
@@ -199,10 +209,10 @@ public enum PreflightChecker {
                 : "Not compatible for Full-BAR hook (\(compat.status), UUID \(compat.iopciFamilyUUID ?? "?")); recommend 256 MiB Small-BAR fallback"
         ))
 
-        // Check if current running session has GarnetDriver/PFM64 hints or small-BAR fallback indicator
-        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
+        // Check if current running session recorded GarnetPCIBarCompat bridge PFM64 refusals
         let compatIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]).stdout
-        let pfm64Insufficient = compatIoreg.contains("PFM64Insufficient") || drvIoreg.contains("PFM64Insufficient")
+        let refusedBridges = parseRefusedBridgeCount(from: compatIoreg)
+        let pfm64Insufficient = refusedBridges > 0
 
         let barRec: BARRecommendation
         let barReason: String
@@ -212,7 +222,7 @@ public enum PreflightChecker {
         } else {
             barRec = .small256M
             if pfm64Insufficient {
-                barReason = "Fallback to 256 MiB Small-BAR recommended: host bridge 64-bit PFM64 window insufficient for Full-BAR aperture."
+                barReason = "Fallback to 256 MiB Small-BAR recommended: host bridge 64-bit PFM64 window insufficient for Full-BAR aperture (GarnetPCIBarCompat,RefusedBridgeCount = \(refusedBridges))."
             } else {
                 barReason = "Fallback to 256 MiB Small-BAR recommended: IOPCIFamily (\(compat.status)) did not match structural/exact-uuid gates."
             }
@@ -298,5 +308,18 @@ public enum PreflightChecker {
             biosReminder: "Enable 'Above 4G Decoding' and 'Re-Size BAR Support' in motherboard BIOS, and disable CSM.",
             checks: checks
         )
+    }
+
+    static func parseRefusedBridgeCount(from ioregOutput: String) -> UInt64 {
+        for rawLine in ioregOutput.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains("\"GarnetPCIBarCompat,RefusedBridgeCount\""),
+                  let eq = line.range(of: "=") else { continue }
+            let rhs = line[eq.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let value = UInt64(rhs) {
+                return value
+            }
+        }
+        return 0
     }
 }

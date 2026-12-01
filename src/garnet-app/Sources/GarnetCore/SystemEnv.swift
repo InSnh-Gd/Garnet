@@ -58,10 +58,29 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
 public struct PCIGPUInfo: Codable, Equatable, Sendable {
     public let vendorID: UInt32
     public let deviceID: UInt32
+    public let revisionID: UInt32?
     public let classCode: UInt32
     public let model: String
     public let hasAssignedAddresses: Bool
     public let maxAssignedBarSizeBytes: UInt64
+
+    public init(
+        vendorID: UInt32,
+        deviceID: UInt32,
+        revisionID: UInt32? = nil,
+        classCode: UInt32,
+        model: String,
+        hasAssignedAddresses: Bool,
+        maxAssignedBarSizeBytes: UInt64
+    ) {
+        self.vendorID = vendorID
+        self.deviceID = deviceID
+        self.revisionID = revisionID
+        self.classCode = classCode
+        self.model = model
+        self.hasAssignedAddresses = hasAssignedAddresses
+        self.maxAssignedBarSizeBytes = maxAssignedBarSizeBytes
+    }
 
     public var pciIDString: String {
         String(format: "%04x:%04x", vendorID & 0xFFFF, deviceID & 0xFFFF)
@@ -79,8 +98,21 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
         vendorID == 0x1002 && deviceID == 0x7551
     }
 
+    public var isNavi48Kicker: Bool {
+        guard isNavi48R9700, let rev = revisionID else { return false }
+        return (rev & 0xFF) == 0xC8
+    }
+
+    public var isSupportedNavi48: Bool {
+        isNavi48RX9070 || (isNavi48R9700 && !isNavi48Kicker)
+    }
+
     public var isNavi48: Bool {
         isNavi48RX9070 || isNavi48R9700
+    }
+
+    public var isRDNA4: Bool {
+        isNavi44 || isNavi48
     }
 }
 
@@ -295,6 +327,7 @@ public struct HostEnvironment: Sendable {
 
         var curVendor: UInt32?
         var curDevice: UInt32?
+        var curRevision: UInt32?
         var curClass: UInt32?
         var curModel: String = ""
         var curMaxBar: UInt64 = 0
@@ -307,6 +340,7 @@ public struct HostEnvironment: Sendable {
                     gpus.append(PCIGPUInfo(
                         vendorID: v,
                         deviceID: d,
+                        revisionID: curRevision,
                         classCode: c,
                         model: curModel.isEmpty ? "Unknown GPU" : curModel,
                         hasAssignedAddresses: curHasAssigned,
@@ -316,6 +350,7 @@ public struct HostEnvironment: Sendable {
             }
             curVendor = nil
             curDevice = nil
+            curRevision = nil
             curClass = nil
             curModel = ""
             curMaxBar = 0
@@ -332,6 +367,8 @@ public struct HostEnvironment: Sendable {
                 curVendor = val
             } else if trimmed.contains("\"device-id\""), let val = parseLEDWord(from: trimmed) {
                 curDevice = val
+            } else if trimmed.contains("\"revision-id\""), let val = parseLEDWord(from: trimmed) {
+                curRevision = val & 0xFF
             } else if trimmed.contains("\"class-code\""), let val = parseLEDWord(from: trimmed) {
                 curClass = val
             } else if trimmed.contains("\"model\""), let eq = trimmed.range(of: "=") {

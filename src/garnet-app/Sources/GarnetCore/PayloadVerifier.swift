@@ -137,8 +137,8 @@ public enum PayloadVerifier {
         let manifest = try parseKVFile(at: manifestURL)
         let supportedTargets = [
             "navi44": "1002:7590",
-            "navi48": "1002:7550",
-            "rdna4": "1002:7590,1002:7550"
+            "navi48": "1002:7550,1002:7551",
+            "rdna4": "1002:7590,1002:7550,1002:7551"
         ]
         guard manifest["FORMAT"] == "garnet-delivery-v1",
               manifest["RELEASE_MODE"] == "1",

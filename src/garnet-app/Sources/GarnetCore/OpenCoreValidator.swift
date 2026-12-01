@@ -85,6 +85,25 @@ public enum OpenCoreValidator {
     public static let baselineBackupFilename = "config.plist.garnet-pre-garnet"
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
+    private static let requiredCSRMask: UInt32 = 0x0803
+
+    private static func decodeCSRConfig(_ data: Data?) -> UInt32? {
+        guard let data, data.count == 4 else { return nil }
+        let bytes = Array(data)
+        return UInt32(bytes[0])
+            | (UInt32(bytes[1]) << 8)
+            | (UInt32(bytes[2]) << 16)
+            | (UInt32(bytes[3]) << 24)
+    }
+
+    private static func encodeCSRConfig(_ value: UInt32) -> Data {
+        Data([
+            UInt8(value & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 24) & 0xFF)
+        ])
+    }
 
     // MARK: - Power Feature Options
 
@@ -489,15 +508,27 @@ public enum OpenCoreValidator {
             if argSet.contains("garnet-full-bar=1") {
                 findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "256 MiB Small-BAR mode must NOT carry garnet-full-bar=1"))
             } else {
-                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar absent or =0 (valid for Small-BAR; driver falls back automatically)"))
+                findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.boot-args[garnet-full-bar]", message: "garnet-full-bar absent or =0 (valid for Small-BAR; only add npci=0x2000 if BIOS Above 4G Decoding is unavailable)"))
+            }
+            if argSet.contains("npci=0x2000") || argSet.contains("npci=0x3000") {
+                findings.append(OpenCoreFinding(severity: .warn, keyPath: "NVRAM.boot-args[npci]", message: "npci=0x2000/0x3000 is set; keep only on boards without BIOS Above 4G Decoding (it can hang modern Above 4G boards)"))
             }
         }
 
-        // csr-active-config == 03080000 (0x0803 LE) + NVRAM.Delete
-        if let csrData = nvramAdd["csr-active-config"] as? Data, csrData == Data([0x03, 0x08, 0x00, 0x00]) {
-            findings.append(OpenCoreFinding(severity: .pass, keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config", message: "csr-active-config = 03080000 (0x0803)"))
+        // csr-active-config must have bits 0x0803 set (LE <03080000>); preserve any extra user SIP bits.
+        if let csrVal = decodeCSRConfig(nvramAdd["csr-active-config"] as? Data),
+           (csrVal & requiredCSRMask) == requiredCSRMask {
+            findings.append(OpenCoreFinding(
+                severity: .pass,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config",
+                message: String(format: "csr-active-config = 0x%04X (includes required 0x0803 bits)", csrVal)
+            ))
         } else {
-            findings.append(OpenCoreFinding(severity: .error, keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config", message: "csr-active-config must be Data <03080000> (0x0803)"))
+            findings.append(OpenCoreFinding(
+                severity: .error,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config",
+                message: "csr-active-config must be 4-byte Data with bits 0x0803 set (e.g. <03080000>)"
+            ))
         }
 
         let nvramDelete = (((root["NVRAM"] as? [String: Any])?["Delete"] as? [String: Any])?[nvramBootGUID] as? [String]) ?? []
@@ -538,11 +569,12 @@ public enum OpenCoreValidator {
 
         // 4. Booter / UEFI / Kernel BAR Quirks
         let booterQuirks = ((root["Booter"] as? [String: Any])?["Quirks"] as? [String: Any]) ?? [:]
-        let uefiQuirks = ((root["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any]) ?? [:]
+        let uefiDict = (root["UEFI"] as? [String: Any]) ?? [:]
+        let uefiQuirks = (uefiDict["Quirks"] as? [String: Any]) ?? [:]
         let kernelQuirks = ((root["Kernel"] as? [String: Any])?["Quirks"] as? [String: Any]) ?? [:]
 
         let resizeApple = (booterQuirks["ResizeAppleGpuBars"] as? Int) ?? 0
-        let resizeUefi = (uefiQuirks["ResizeGpuBars"] as? Int) ?? 0
+        let resizeUefi = uefiQuirks["ResizeGpuBars"] as? Int
         let incPciBar = (kernelQuirks["IncreasePciBarSize"] as? Bool) ?? false
 
         let wantResize = (mode == .full) ? -1 : 0
@@ -552,16 +584,38 @@ public enum OpenCoreValidator {
             findings.append(OpenCoreFinding(severity: .error, keyPath: "Booter.Quirks.ResizeAppleGpuBars", message: "Expected ResizeAppleGpuBars = \(wantResize), found \(resizeApple)"))
         }
 
-        if resizeUefi == wantResize {
-            findings.append(OpenCoreFinding(severity: .pass, keyPath: "UEFI.Quirks.ResizeGpuBars", message: "ResizeGpuBars = \(wantResize)"))
-        } else {
-            findings.append(OpenCoreFinding(severity: .error, keyPath: "UEFI.Quirks.ResizeGpuBars", message: "Expected ResizeGpuBars = \(wantResize), found \(resizeUefi)"))
+        switch mode {
+        case .full:
+            let effectiveUefi = resizeUefi ?? 0
+            if effectiveUefi == -1 {
+                findings.append(OpenCoreFinding(severity: .pass, keyPath: "UEFI.Quirks.ResizeGpuBars", message: "ResizeGpuBars = -1"))
+            } else {
+                findings.append(OpenCoreFinding(severity: .error, keyPath: "UEFI.Quirks.ResizeGpuBars", message: "Expected ResizeGpuBars = -1, found \(effectiveUefi)"))
+            }
+        case .modeSmall:
+            let desc = resizeUefi.map(String.init) ?? "unset"
+            findings.append(OpenCoreFinding(severity: .pass, keyPath: "UEFI.Quirks.ResizeGpuBars", message: "ResizeGpuBars = \(desc) (left untouched to preserve Windows/Linux dual-boot ReBAR; macOS uses ResizeAppleGpuBars = 0)"))
         }
 
         if incPciBar {
             findings.append(OpenCoreFinding(severity: .error, keyPath: "Kernel.Quirks.IncreasePciBarSize", message: "IncreasePciBarSize must be false (1 GiB cap bug if true)"))
         } else {
             findings.append(OpenCoreFinding(severity: .pass, keyPath: "Kernel.Quirks.IncreasePciBarSize", message: "IncreasePciBarSize = false"))
+        }
+
+        // 5. UEFI -> Output -> Resolution (GOP boot resolution lock warning)
+        let uefiOutput = (uefiDict["Output"] as? [String: Any]) ?? [:]
+        if let rawResolution = uefiOutput["Resolution"] as? String {
+            let resolution = rawResolution.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolution.caseInsensitiveCompare("Max") == .orderedSame {
+                findings.append(OpenCoreFinding(severity: .pass, keyPath: "UEFI.Output.Resolution", message: "UEFI.Output.Resolution = Max"))
+            } else {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "UEFI.Output.Resolution",
+                    message: "UEFI.Output.Resolution is '\(resolution)' instead of 'Max'; Garnet locks primary display size to the UEFI GOP boot mode — set Resolution = 'Max' for native panel resolution"
+                ))
+            }
         }
 
         let errCnt = findings.filter { $0.severity == .error }.count
@@ -1108,20 +1162,13 @@ public enum OpenCoreValidator {
         }
 
         // Removing GarnetPCIBarCompat.kext while ResizeAppleGpuBars=-1 hangs macOS on Re-Size BAR hosts;
-        // clamp back to 256 MiB (0) so the stripped config stays bootable with BIOS Re-Size BAR enabled.
+        // clamp macOS back to 256 MiB (0) while leaving UEFI.Quirks.ResizeGpuBars untouched for Windows/Linux dual-boot.
         if var booter = root["Booter"] as? [String: Any],
            var booterQuirks = booter["Quirks"] as? [String: Any],
            (booterQuirks["ResizeAppleGpuBars"] as? Int) == -1 {
             booterQuirks["ResizeAppleGpuBars"] = 0
             booter["Quirks"] = booterQuirks
             root["Booter"] = booter
-        }
-        if var uefi = root["UEFI"] as? [String: Any],
-           var uefiQuirks = uefi["Quirks"] as? [String: Any],
-           (uefiQuirks["ResizeGpuBars"] as? Int) == -1 {
-            uefiQuirks["ResizeGpuBars"] = 0
-            uefi["Quirks"] = uefiQuirks
-            root["UEFI"] = uefi
         }
     }
 
@@ -1134,11 +1181,15 @@ public enum OpenCoreValidator {
         booter["Quirks"] = booterQuirks
         root["Booter"] = booter
 
-        var uefi = (root["UEFI"] as? [String: Any]) ?? [:]
-        var uefiQuirks = (uefi["Quirks"] as? [String: Any]) ?? [:]
-        uefiQuirks["ResizeGpuBars"] = wantResize
-        uefi["Quirks"] = uefiQuirks
-        root["UEFI"] = uefi
+        // Only write UEFI.Quirks.ResizeGpuBars = -1 for Full-BAR; in Small-BAR leave it untouched
+        // so Windows/Linux dual-boot keeps BIOS Re-Size BAR while macOS is clamped via ResizeAppleGpuBars = 0.
+        if mode == .full {
+            var uefi = (root["UEFI"] as? [String: Any]) ?? [:]
+            var uefiQuirks = (uefi["Quirks"] as? [String: Any]) ?? [:]
+            uefiQuirks["ResizeGpuBars"] = -1
+            uefi["Quirks"] = uefiQuirks
+            root["UEFI"] = uefi
+        }
     }
 
     private static func applySecurityAndNVRAM(
@@ -1157,7 +1208,8 @@ public enum OpenCoreValidator {
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
 
-        bootDict["csr-active-config"] = Data([0x03, 0x08, 0x00, 0x00])
+        let existingCSR = decodeCSRConfig(bootDict["csr-active-config"] as? Data) ?? 0
+        bootDict["csr-active-config"] = encodeCSRConfig(existingCSR | requiredCSRMask)
         let existingArgs = (bootDict["boot-args"] as? String) ?? ""
         bootDict["boot-args"] = updatedBootArgs(from: existingArgs, mode: mode, amfiMode: amfiMode, powerOptions: powerOptions)
         nvramAdd[nvramBootGUID] = bootDict
@@ -1202,9 +1254,7 @@ public enum OpenCoreValidator {
         case .full:
             break
         case .modeSmall:
-            if !kept.contains("npci=0x2000") && !kept.contains("npci=0x3000") {
-                kept.append("npci=0x2000")
-            }
+            break
         }
         kept.append(contentsOf: powerOptions.resolved().bootArgTokens)
         return kept.joined(separator: " ")
@@ -1250,13 +1300,13 @@ public enum OpenCoreValidator {
             \(anchorNote)
             2. Optional Recovery Tool: copy `GarnetRecover.efi` to `EFI/OC/Tools/` and enable in `Misc -> Tools` (`FullNvramAccess = true`, `RealPath = true`, `TextMode = true`).
             3. `Booter -> Quirks -> ResizeAppleGpuBars` = 0
-               `UEFI -> Quirks -> ResizeGpuBars` = 0
+               `UEFI -> Quirks -> ResizeGpuBars` = -1 (leave untouched to preserve Windows/Linux ReBAR)
                `Kernel -> Quirks -> IncreasePciBarSize` = False
             4. `Misc -> Security -> SecureBootModel` = "Disabled"
             5. `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
-               csr-active-config = <03080000>  (0x0803)
-               boot-args = -v keepsyms=1 npci=0x2000\(amfiArg)
-               (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa)
+               csr-active-config = <03080000>  (0x0803, or bitwise-OR 0x0803 with existing SIP bits)
+               boot-args = -v keepsyms=1\(amfiArg)
+               (No Garnet boot-args required; DO NOT include garnet-full-bar=1 or -radvesa; only add npci=0x2000 if BIOS Above 4G Decoding is unavailable)
             6. `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`: add `boot-args` and `csr-active-config`.
             """
         }

@@ -420,7 +420,7 @@ final class GarnetAppModel: ObservableObject {
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
-            appendLog("ERROR: Experimental Navi 48 (1002:7550) confirmation required before running install.")
+            appendLog("ERROR: Experimental Navi 48 (1002:7550 / 1002:7551) confirmation required before running install.")
             return
         }
         var args = ["install", "--payload", pURL.path]

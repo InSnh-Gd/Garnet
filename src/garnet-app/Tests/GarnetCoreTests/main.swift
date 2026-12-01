@@ -849,6 +849,7 @@ struct GarnetCoreTestsRunner {
         resizeApple: Int = -1,
         resizeUefi: Int = -1,
         increasePciBar: Bool = false,
+        uefiResolution: String? = nil,
         secureBoot: String = "Disabled",
         csrHex: String? = "03080000",
         bootArgs: String = "-v keepsyms=1 amfi=0x80",
@@ -873,13 +874,17 @@ struct GarnetCoreTestsRunner {
         if !tools.isEmpty {
             miscDict["Tools"] = tools
         }
+        var uefiDict: [String: Any] = ["Quirks": ["ResizeGpuBars": resizeUefi]]
+        if let uefiResolution {
+            uefiDict["Output"] = ["Resolution": uefiResolution]
+        }
         return [
             "Kernel": [
                 "Add": kEntries,
                 "Quirks": ["IncreasePciBarSize": increasePciBar]
             ],
             "Booter": ["Quirks": ["ResizeAppleGpuBars": resizeApple]],
-            "UEFI": ["Quirks": ["ResizeGpuBars": resizeUefi]],
+            "UEFI": uefiDict,
             "Misc": miscDict,
             "NVRAM": [
                 "Add": [OpenCoreValidator.nvramBootGUID: nvramAddDict],
@@ -1068,10 +1073,19 @@ struct GarnetCoreTestsRunner {
         check("Preflight blocks VM", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
         mock.cpuFeatures = "FPU VME SSE"
 
-        // Small-BAR fallback when PFM64Insufficient
+        // Small-BAR fallback when GarnetPCIBarCompat,RefusedBridgeCount > 0 (and not when 0 or legacy dead string)
+        mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,RefusedBridgeCount\" = 0"
+        let fullRecZero = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight keeps full-bar when RefusedBridgeCount == 0", fullRecZero.barRecommendation == .fullBar)
+
         mock.pciCompatIoreg = "\"PFM64Insufficient\" = Yes"
+        let fullRecDead = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight ignores dead PFM64Insufficient string", fullRecDead.barRecommendation == .fullBar)
+
+        mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,RefusedBridgeCount\" = 2"
         let smallRec = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
-        check("Preflight recommends 256M fallback on PFM64Insufficient", smallRec.barRecommendation == .small256M)
+        check("Preflight recommends 256M fallback when RefusedBridgeCount > 0",
+              smallRec.barRecommendation == .small256M && smallRec.barReason.contains("RefusedBridgeCount = 2"))
         mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\""
 
         // PayloadVerifier tests (valid, tamper, extra file, symlink, missing license, navi48 manifest, EFI, variants v2 & trust anchor)
@@ -1240,21 +1254,62 @@ struct GarnetCoreTestsRunner {
         try FileManager.default.copyItem(at: fix.payloadDir, to: n48FullDir)
         let n48Manifest = try String(contentsOf: n48FullDir.appendingPathComponent("MANIFEST.txt"), encoding: .utf8)
             .replacingOccurrences(of: "TARGET_SILICON=navi44", with: "TARGET_SILICON=navi48")
-            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550,1002:7551")
             .replacingOccurrences(of: "CHIPS=navi44", with: "CHIPS=navi48")
         try n48Manifest.write(to: n48FullDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
         try regenerateSHA256SUMS(at: n48FullDir)
         let pv48 = try PayloadVerifier.verify(payloadURL: n48FullDir, runner: mock, verifyCodeSignatures: false)
-        check("PayloadVerifier passes valid Navi 48 payload", pv48.targetSilicon == "navi48" && pv48.targetPCIIDs == "1002:7550")
+        check("PayloadVerifier passes valid Navi 48 payload", pv48.targetSilicon == "navi48" && pv48.targetPCIIDs == "1002:7550,1002:7551")
 
         // Navi 48 payload against Navi 44 (0x7590) GPU -> blocked
         let n48On44 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
         check("Preflight blocks Navi 48 payload on Navi 44 GPU", n48On44.overallStatus == .blocked && !n48On44.canInstall)
 
-        // Navi 48 payload against R9700 (0x7551) -> blocked
-        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <51750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon AI PRO R9700\""
+        // Navi 48 payload against non-kicker R9700 (0x7551 rev 0xC0) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <51750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon AI PRO R9700\""
         let n48OnR9700 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
-        check("Preflight blocks Navi 48 payload on 1002:7551 (R9700)", n48OnR9700.overallStatus == .blocked && !n48OnR9700.canInstall)
+        let r9700GpuCheck = n48OnR9700.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on non-kicker 1002:7551 (R9700) with WARN and ack flag",
+              n48OnR9700.overallStatus == .ready && n48OnR9700.canInstall && n48OnR9700.requiresExperimentalNavi48Ack
+              && r9700GpuCheck?.passed == true && r9700GpuCheck?.level == "WARN")
+
+        // Navi 48 payload against kicker R9600D (0x7551 rev 0xC8) -> blocked
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <51750000>\n\"revision-id\" = <c8000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon AI PRO R9600D\""
+        let n48OnR9600D = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        check("Preflight blocks Navi 48 payload on kicker 1002:7551 rev 0xC8 (R9600D)",
+              n48OnR9600D.overallStatus == .blocked && !n48OnR9600D.canInstall)
+
+        // Dual Navi 44 (2x RX 9060 XT) -> blocked; single Navi 44 + Intel iGPU -> ready
+        mock.pciGPUsIoreg = """
+        +-o PEG0@1  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "class-code" = <00000300>
+            "model" = "AMD Radeon RX 9060 XT"
+        +-o PEG1@1  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "class-code" = <00000300>
+            "model" = "AMD Radeon RX 9060 XT"
+        """
+        let dualN44 = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight blocks dual RDNA 4 GPUs (2x RX 9060 XT)", dualN44.overallStatus == .blocked && !dualN44.canInstall)
+
+        mock.pciGPUsIoreg = """
+        +-o PEG0@1  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "class-code" = <00000300>
+            "model" = "AMD Radeon RX 9060 XT"
+        +-o IGPU@2  <class IOPCIDevice>
+            "vendor-id" = <86800000>
+            "device-id" = <80460000>
+            "class-code" = <00000300>
+            "model" = "Intel UHD Graphics 770"
+        """
+        let n44WithIntelIGPU = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        check("Preflight allows single RDNA 4 GPU alongside Intel iGPU",
+              n44WithIntelIGPU.overallStatus == .ready && n44WithIntelIGPU.canInstall)
 
         // Navi 48 payload against RX 9070 XT (0x7550) -> ready + GPU WARN + requiresExperimentalNavi48Ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
@@ -1304,20 +1359,37 @@ struct GarnetCoreTestsRunner {
         check("OC reports static gating with VCN enabled", dpgOff.findings.contains { $0.keyPath == "NVRAM.boot-args[garnet-vcn-dpg]" && $0.severity == .warn })
         try verifyCase("valid-small", makeOCPlist(
             exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
-            resizeApple: 0, resizeUefi: 0,
-            bootArgs: "-v keepsyms=1 npci=0x2000 amfi=0x80"
+            resizeApple: 0, resizeUefi: -1,
+            bootArgs: "-v keepsyms=1 amfi=0x80"
         ), mode: .modeSmall, expectValid: true, expectWarn: false)
         try verifyCase("valid-small-explicit-zero", makeOCPlist(
             exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
-            resizeApple: 0, resizeUefi: 0,
-            bootArgs: "-v keepsyms=1 npci=0x2000 amfi=0x80 garnet-full-bar=0"
+            resizeApple: 0, resizeUefi: -1,
+            bootArgs: "-v keepsyms=1 amfi=0x80 garnet-full-bar=0"
         ), mode: .modeSmall, expectValid: true, expectWarn: false)
+        let warnSmallNpci = try verifyCase("warn-small-npci", makeOCPlist(
+            exts: [("Lilu.kext", true), ("GarnetPCIBarCompat.kext", false)],
+            resizeApple: 0, resizeUefi: 0,
+            bootArgs: "-v keepsyms=1 npci=0x2000 amfi=0x80"
+        ), mode: .modeSmall, expectValid: true, expectWarn: true)
+        check("OC warns on npci=0x2000 in Small-BAR mode",
+              warnSmallNpci.findings.contains { $0.keyPath == "NVRAM.boot-args[npci]" && $0.severity == .warn })
         let redundantRep = try verifyCase("info-redundant-ones", makeOCPlist(bootArgs: "-v keepsyms=1 garnet=1 garnet-stage=17 garnet-full-bar=1 amfi=0x80"), mode: .full, expectValid: true, expectWarn: false)
         check("OC reports redundant default-ON tokens as INFO", redundantRep.findings.contains { $0.severity == .info && $0.message.contains("redundant (default ON)") })
         let killSwitchRep = try verifyCase("warn-kill-switch", makeOCPlist(bootArgs: "-v keepsyms=1 garnet-metal=0 amfi=0x80"), mode: .full, expectValid: true, expectWarn: true)
         check("OC warns on production kill-switch", killSwitchRep.findings.contains { $0.severity == .warn && $0.message.contains("disabled") })
         let retiredAppsAllRep = try verifyCase("warn-retired-apps-all", makeOCPlist(bootArgs: "-v keepsyms=1 garnet-apps-all=1 amfi=0x80"), mode: .full, expectValid: true, expectWarn: true)
         check("OC warns on retired garnet-apps-all", retiredAppsAllRep.findings.contains { $0.severity == .warn && $0.message.contains("garnet-apps-allowlist=1") })
+        try verifyCase("valid-csr-0807", makeOCPlist(csrHex: "07080000"), mode: .full, expectValid: true, expectWarn: false)
+        try verifyCase("valid-csr-087f", makeOCPlist(csrHex: "7f080000"), mode: .full, expectValid: true, expectWarn: false)
+        try verifyCase("bad-csr-missing-0800", makeOCPlist(csrHex: "03000000"), mode: .full, expectValid: false)
+        try verifyCase("valid-uefi-resolution-max", makeOCPlist(uefiResolution: "Max"), mode: .full, expectValid: true, expectWarn: false)
+        let warnRes = try verifyCase("warn-uefi-resolution-1080p", makeOCPlist(uefiResolution: "1920x1080"), mode: .full, expectValid: true, expectWarn: true)
+        check("OC warns when UEFI.Output.Resolution is not Max",
+              warnRes.findings.contains { $0.keyPath == "UEFI.Output.Resolution" && $0.severity == .warn })
+        let warnResEmpty = try verifyCase("warn-uefi-resolution-empty", makeOCPlist(uefiResolution: ""), mode: .full, expectValid: true, expectWarn: true)
+        check("OC warns when UEFI.Output.Resolution is empty string",
+              warnResEmpty.findings.contains { $0.keyPath == "UEFI.Output.Resolution" && $0.severity == .warn })
 
         // Invalid config cases
         try verifyCase("bad-garnet-in-oc", makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Garnet.kext", true)]), mode: .full, expectValid: false)
@@ -1481,7 +1553,7 @@ struct GarnetCoreTestsRunner {
         check("OC configure 16g is idempotent and preserves pre-Garnet baseline",
               res16Again.report.valid && againCompatCount == 1 && Set(againArgs).count == againArgs.count && baselineSHAAfter == origSHA)
 
-        // 3. Switch to 256 MiB Small-BAR
+        // 3. Switch to 256 MiB Small-BAR (does not auto-inject npci=0x2000; leaves UEFI.Quirks.ResizeGpuBars untouched)
         let resSmall = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .modeSmall, payloadURL: nil)
         let smallRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let smallAdd = ((smallRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -1490,10 +1562,21 @@ struct GarnetCoreTestsRunner {
         let smallResizeApple = ((smallRoot["Booter"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeAppleGpuBars"] as? Int
         let smallResizeUefi = ((smallRoot["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeGpuBars"] as? Int
         check(
-            "OC configure switches cleanly to small-bar",
-            resSmall.report.valid && !smallCompatEnabled && !smallArgs.contains("garnet-full-bar=1")
-                && smallArgs.contains("npci=0x2000") && smallResizeApple == 0 && smallResizeUefi == 0
+            "OC configure switches cleanly to small-bar without injecting npci or clobbering UEFI ResizeGpuBars",
+            resSmall.report.valid && resSmall.report.warnCount == 0 && !smallCompatEnabled && !smallArgs.contains("garnet-full-bar=1")
+                && !smallArgs.contains("npci=0x2000") && smallResizeApple == 0 && smallResizeUefi == -1
         )
+
+        // 3b. Configure bitwise-ORs 0x0803 into csr-active-config, preserving extra user SIP bits
+        let csrDir = tempRoot.appendingPathComponent("efi-csr/EFI/OC")
+        try fm.createDirectory(at: csrDir, withIntermediateDirectories: true)
+        let csrCfgURL = csrDir.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(resizeApple: 0, resizeUefi: -1, csrHex: "67000000"), to: csrCfgURL)
+        let csrRes = try OpenCoreValidator.configure(targetURL: csrCfgURL, mode: .modeSmall, payloadURL: nil)
+        let csrRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: csrCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let csrOut = ((((csrRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
+        check("OC configure preserves existing user CSR bits via bitwise OR 0x0803",
+              csrRes.report.valid && csrOut == Data([0x67, 0x08, 0x00, 0x00]))
 
         // 4. Symlink refusal
         let symTarget = tempRoot.appendingPathComponent("real-target.plist")
@@ -1554,7 +1637,7 @@ struct GarnetCoreTestsRunner {
         let strippedTokens = Set(strippedArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let strippedResizeApple = ((strippedRoot["Booter"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeAppleGpuBars"] as? Int
         let strippedResizeUefi = ((strippedRoot["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any])?["ResizeGpuBars"] as? Int
-        check("OC restore --strip-only removes Garnet kexts/tool/boot-args while keeping user flags and clamping BAR to 256M",
+        check("OC restore --strip-only removes Garnet kexts/tool/boot-args while keeping user flags, clamping Apple BAR to 256M, and leaving UEFI ResizeGpuBars untouched",
               stripRes.stripOnly
               && !strippedAdd.contains(where: {
                   let b = (($0["BundlePath"] as? String) ?? "")
@@ -1563,7 +1646,7 @@ struct GarnetCoreTestsRunner {
               && !strippedTools.contains(where: { (($0["Path"] as? String) ?? "").contains("GarnetRecover.efi") })
               && strippedTokens.contains("alcid=11") && !strippedTokens.contains("garnet=1")
               && extraGarnetTokens.allSatisfy { !strippedTokens.contains($0) }
-              && strippedResizeApple == 0 && strippedResizeUefi == 0)
+              && strippedResizeApple == 0 && strippedResizeUefi == -1)
 
         var refusedRestoreSym = false
         do { _ = try OpenCoreValidator.restore(targetURL: symLink) } catch { refusedRestoreSym = true }
@@ -2131,7 +2214,7 @@ struct GarnetCoreTestsRunner {
         let n48InstFix = try buildSyntheticKCsAndPayload(root: n48InstRoot, iopciData: iopci)
         let n48ManifestInst = try String(contentsOf: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), encoding: .utf8)
             .replacingOccurrences(of: "TARGET_SILICON=navi44", with: "TARGET_SILICON=navi48")
-            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7590", with: "TARGET_PCI_IDS=1002:7550,1002:7551")
             .replacingOccurrences(of: "CHIPS=navi44", with: "CHIPS=navi48")
         try n48ManifestInst.write(to: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
         try regenerateSHA256SUMS(at: n48InstFix.payloadDir)
@@ -2178,47 +2261,60 @@ struct GarnetCoreTestsRunner {
 
         let unifiedManifest = n48ManifestInst
             .replacingOccurrences(of: "TARGET_SILICON=navi48", with: "TARGET_SILICON=rdna4")
-            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550", with: "TARGET_PCI_IDS=1002:7590,1002:7550")
+            .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550,1002:7551", with: "TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551")
             .replacingOccurrences(of: "CHIPS=navi48", with: "CHIPS=navi48 navi44")
         try unifiedManifest.write(to: n48InstFix.payloadDir.appendingPathComponent("MANIFEST.txt"), atomically: true, encoding: .utf8)
         try regenerateSHA256SUMS(at: n48InstFix.payloadDir)
         let unifiedPayload = try PayloadVerifier.verify(payloadURL: n48InstFix.payloadDir, runner: n48Mock, verifyCodeSignatures: false)
-        check("PayloadVerifier accepts unified RDNA 4 targets", unifiedPayload.targetSilicon == "rdna4" && unifiedPayload.targetPCIIDs == "1002:7590,1002:7550")
+        check("PayloadVerifier accepts unified RDNA 4 targets", unifiedPayload.targetSilicon == "rdna4" && unifiedPayload.targetPCIIDs == "1002:7590,1002:7550,1002:7551")
 
-        func gpu(_ device: String) -> String {
-            "+-o GPU <class IOPCIDevice>\n\"vendor-id\" = <02100000>\n\"device-id\" = <\(device)>\n\"class-code\" = <00000300>"
+        func gpu(_ device: String, vendor: String = "02100000", rev: String? = nil) -> String {
+            let revLine = rev.map { "\n\"revision-id\" = <\($0)>" } ?? ""
+            return "+-o GPU <class IOPCIDevice>\n\"vendor-id\" = <\(vendor)>\n\"device-id\" = <\(device)>\(revLine)\n\"class-code\" = <00000300>"
         }
-        for (devices, level, needsAck) in [
-            (["90750000"], "PASS", false),
-            (["90750000", "4e160000"], "PASS", false),
-            (["50750000"], "WARN", true),
-            (["50750000", "4e160000"], "WARN", true),
-            (["51750000"], "ERROR", false),
-            (["90750000", "50750000"], "ERROR", false),
-            (["90750000", "51750000"], "ERROR", false),
-            (["80740000"], "ERROR", false),
-        ] {
-            n48Mock.pciGPUsIoreg = devices.map(gpu).joined(separator: "\n")
+        let unifiedCases: [(label: String, ioreg: String, level: String, needsAck: Bool)] = [
+            ("single-n44", gpu("90750000"), "PASS", false),
+            ("n44+amd-igpu", [gpu("90750000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
+            ("n44+intel-igpu", [gpu("90750000"), gpu("80460000", vendor: "86800000")].joined(separator: "\n"), "PASS", false),
+            ("single-n48-9070", gpu("50750000"), "WARN", true),
+            ("n48-9070+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
+            ("single-n48-r9700-c0", gpu("51750000", rev: "c0000000"), "WARN", true),
+            ("single-n48-r9600d-kicker-c8", gpu("51750000", rev: "c8000000"), "ERROR", false),
+            ("dual-n44", [gpu("90750000"), gpu("90750000")].joined(separator: "\n"), "ERROR", false),
+            ("dual-n48", [gpu("50750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-n48", [gpu("90750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-r9700", [gpu("90750000"), gpu("51750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
+            ("non-rdna4-only", gpu("80740000"), "ERROR", false),
+        ]
+        for tc in unifiedCases {
+            n48Mock.pciGPUsIoreg = tc.ioreg
             let report = PreflightChecker.run(env: n48Env, payloadURL: n48InstFix.payloadDir)
-            check("Unified GPU preflight \(devices) reports \(level)",
-                  report.checks.first(where: { $0.name == "GPU Hardware" })?.level == level
-                  && report.canInstall == (level != "ERROR") && report.requiresExperimentalNavi48Ack == needsAck)
+            check("Unified GPU preflight \(tc.label) reports \(tc.level)",
+                  report.checks.first(where: { $0.name == "GPU Hardware" })?.level == tc.level
+                  && report.canInstall == (tc.level != "ERROR") && report.requiresExperimentalNavi48Ack == tc.needsAck)
         }
 
-        for (device, ack, allowed) in [("90750000", false, true), ("50750000", false, false),
-                                       ("50750000", true, true), ("51750000", true, false)] {
-            n48Mock.pciGPUsIoreg = gpu(device)
+        let installCases: [(label: String, ioreg: String, ack: Bool, allowed: Bool)] = [
+            ("90750000", gpu("90750000"), false, true),
+            ("50750000", gpu("50750000"), false, false),
+            ("50750000", gpu("50750000"), true, true),
+            ("51750000-c0", gpu("51750000", rev: "c0000000"), false, false),
+            ("51750000-c0", gpu("51750000", rev: "c0000000"), true, true),
+            ("51750000-c8-kicker", gpu("51750000", rev: "c8000000"), true, false),
+        ]
+        for ic in installCases {
+            n48Mock.pciGPUsIoreg = ic.ioreg
             for dryRun in [true, false] {
                 do {
                     let result = try SystemDiskInstaller.install(
                         payloadURL: n48InstFix.payloadDir,
                         options: InstallOptions(installVulkanICD: false, dryRun: dryRun, verifyCodeSignatures: false,
-                                                allowNonRootSandbox: true, allowExperimentalNavi48: ack),
+                                                allowNonRootSandbox: true, allowExperimentalNavi48: ic.ack),
                         env: n48Env
                     )
-                    check("Unified install \(device) ack=\(ack) dryRun=\(dryRun)", allowed && result.executed == !dryRun)
+                    check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun)", ic.allowed && result.executed == !dryRun)
                 } catch SystemInstallError.preflightFailed {
-                    check("Unified install \(device) ack=\(ack) dryRun=\(dryRun) blocked", !allowed)
+                    check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun) blocked", !ic.allowed)
                 }
             }
         }
