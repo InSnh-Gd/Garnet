@@ -43,6 +43,12 @@ static void u1_selector()
     expect_u("U1 every other M (3..255) is refused", bad, 0u);
     expect_u("U1 the verb numbers: 339 ON / 595 OFF", (83u | 1u << 8) == 339u && (83u | 2u << 8) == 595u, 1u);
     expect_u("U1 OFF is 0 (a zero-initialised mode is OFF)", RDNA4_TLB83_OFF, 0u);
+    expect_u("U1 boot default helper: ON iff leaf lock present and boot-arg nonzero",
+             rdna4_tlb83_boot_mode(false, 0u) == RDNA4_TLB83_OFF &&
+             rdna4_tlb83_boot_mode(false, 1u) == RDNA4_TLB83_OFF &&
+             rdna4_tlb83_boot_mode(true, 0u) == RDNA4_TLB83_OFF &&
+             rdna4_tlb83_boot_mode(true, 1u) == RDNA4_TLB83_ON &&
+             rdna4_tlb83_boot_mode(true, 2u) == RDNA4_TLB83_ON, 1u);
     expect_u("U1 the constants: spin 2000 us / 2000 delays, timeout 100000 us (gmc_flush_gpu_tlb's), step 1000, 32 lines",
              RDNA4_TLB83_SPIN_US == 2000u && RDNA4_TLB83_SPIN_MAX_ITERS == 2000u && RDNA4_TLB83_TIMEOUT_US == 100000u &&
              RDNA4_TLB83_SLEEP_STEP_US == 1000u && RDNA4_TLB83_ACK_LINES == 32u, 1u);
@@ -376,13 +382,19 @@ static void u5_pins(const char *gmcP, const char *regsP, const char *brP, const 
     std::printf("      %d: %s\n", width, timedLine);
     expect_u("U5 timed ACK <= 491 bytes with full-width timestamps and identifiers",
              width > 0 && width <= 491 && std::strstr(timedLine, "call_start_us=18446744073709551615 elapsed_us=18446744073709551615"), 1u);
-    // the switch: OFF at boot; one writer; mid-arm guarded
-    expect_u("U5 gTlb83On is OFF at boot (defined once, RDNA4_TLB83_OFF)", pin_count(gmc, "volatile uint32_t gTlb83On { RDNA4_TLB83_OFF };") == 1u, 1u);
+    // the switch: static init OFF before gTlb83Lock exists; two writers (start() boot default + rdna4_tlb83_switch)
+    expect_u("U5 gTlb83On static init is RDNA4_TLB83_OFF (safe before gTlb83Lock)", pin_count(gmc, "volatile uint32_t gTlb83On { RDNA4_TLB83_OFF };") == 1u, 1u);
     const uint32_t writers = pin_count(br, "__atomic_store_n(&amdgpu::gTlb83On,") + pin_count(gmc, "__atomic_store_n(&gTlb83On") +
                              pin_count(br, "gTlb83On =") + pin_count(gmc, "gTlb83On =");
-    expect_u("U5 gTlb83On is written in ONE place (rdna4_tlb83_switch)", writers == 1u &&
+    const std::string startFn = body_of(br, "bool GarnetDriver::start(IOService *provider) {");
+    expect_u("U5 gTlb83On is written only in GarnetDriver::start (after gTlb83Lock) and rdna4_tlb83_switch",
+             writers == 2u &&
              pin_count(body_of(br, "uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {"),
-                       "__atomic_store_n(&amdgpu::gTlb83On, want, __ATOMIC_RELEASE);") == 1u, 1u);
+                       "__atomic_store_n(&amdgpu::gTlb83On, want, __ATOMIC_RELEASE);") == 1u &&
+             in_order(startFn, { "if (!amdgpu::gTlb83Lock) amdgpu::gTlb83Lock = IOLockAlloc();",
+                                 "PE_parse_boot_argn(\"garnet-tlb83\", &tlb83Arg, sizeof(tlb83Arg));",
+                                 "__atomic_store_n(&amdgpu::gTlb83On,",
+                                 "rdna4_tlb83_boot_mode(amdgpu::gTlb83Lock != nullptr, tlb83Arg)," }), 1u);
     expect_u("U5 the switch refuses a change under a continuous arm and ON without the lock, before the write",
              in_order(body_of(br, "uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {"),
                       { "if (contRefused) { *st = 5u;", "else if (want == RDNA4_TLB83_M_BAD) { *st = 11u;",

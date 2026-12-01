@@ -1658,7 +1658,7 @@ gmc_hdp_flush(DeviceContext &dev)
 // so it closes no cycle whatever the caller holds (gWsLock, gXdLock, gDrainLock or none): every edge into it ends there. Blocking
 // is already allowed at every caller (poll_reg sleeps). OFF takes no lock (0.0.527's behaviour).
 // ============================================================
-volatile uint32_t gTlb83On { RDNA4_TLB83_OFF };   // switch 83; OFF at boot
+volatile uint32_t gTlb83On { RDNA4_TLB83_OFF };   // starts OFF until GarnetDriver::start() allocates gTlb83Lock and enables default-ON (garnet-tlb83=0 disables)
 IOLock *gTlb83Lock { nullptr };
 IOLock *gMmhubInvalidateLock { nullptr };
 rdna4_tlb83_stats gTlb83S {};

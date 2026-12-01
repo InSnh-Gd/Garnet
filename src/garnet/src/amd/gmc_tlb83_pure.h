@@ -28,6 +28,7 @@
 #ifndef RDNA4_GFX_TLB83_H
 #define RDNA4_GFX_TLB83_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -55,9 +56,13 @@ static inline uint32_t rdna4_tlb83_mode_of_m(uint32_t m)
     default: return RDNA4_TLB83_M_BAD;
     }
 }
+static inline uint32_t rdna4_tlb83_boot_mode(bool lockPresent, uint32_t arg)
+{
+    return (lockPresent && arg != 0u) ? RDNA4_TLB83_ON : RDNA4_TLB83_OFF;
+}
 static inline const char *rdna4_tlb83_mode_name(uint32_t mode)
 {
-    return mode == RDNA4_TLB83_ON ? "ON (spin, then sleep)" : mode == RDNA4_TLB83_OFF ? "OFF (poll_reg, default)" : "?";
+    return mode == RDNA4_TLB83_ON ? "ON (spin, then sleep, default)" : mode == RDNA4_TLB83_OFF ? "OFF (poll_reg)" : "?";
 }
 
 /* ---- the poll (item 1) ------------------------------------------------------------------------------------------------------- */

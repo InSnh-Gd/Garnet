@@ -728,9 +728,9 @@ IOLock *gVramMmLock { nullptr };
 // service stops, exactly like gVramMmLock.
 static IOLock *gMmIndexWindowLock { nullptr };
 
-// build 0.0.528 (; amd/gmc_tlb83_pure.h) — `gfxneuter 83 | M << 8`. M 1 ON (339), M 2 OFF (595, the default and the
-// boot value), bare 83 reads, any other M refused unchanged (st 11), a continuous arm refuses a change (st 5), ON without the leaf lock
-// refuses (st 12, stays OFF). The ONLY writer of amdgpu::gTlb83On. It writes no register, no page table and nothing of Apple's.
+// Switch 83 (`gfxneuter 83 | M << 8`, amd/gmc_tlb83_pure.h): M 1 ON (339, boot default once gTlb83Lock is allocated;
+// garnet-tlb83=0 keeps OFF), M 2 OFF (595), bare 83 reads, any other M refused unchanged (st 11), a continuous arm
+// refuses a change (st 5), ON without the leaf lock refuses (st 12, stays OFF). Writes no register or page table.
 uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {
 	const uint32_t want = rdna4_tlb83_mode_of_m(m);
 	const char *how = " - read only";
@@ -1256,7 +1256,14 @@ bool GarnetDriver::start(IOService *provider) {
 	if (!super::start(provider)) return false;
 	if (!gVramMmLock) gVramMmLock = IOLockAlloc();   // never freed: a verb may hold it at stop
 	rdna4_scanout_sdma_init_locks();
-	if (!amdgpu::gTlb83Lock) amdgpu::gTlb83Lock = IOLockAlloc();   // build 0.0.528 (switch 83's leaf lock): never freed, same reason
+	if (!amdgpu::gTlb83Lock) amdgpu::gTlb83Lock = IOLockAlloc();   // switch 83's leaf lock: never freed
+	{
+		uint32_t tlb83Arg = 1u;
+		PE_parse_boot_argn("garnet-tlb83", &tlb83Arg, sizeof(tlb83Arg));
+		__atomic_store_n(&amdgpu::gTlb83On,
+		                 rdna4_tlb83_boot_mode(amdgpu::gTlb83Lock != nullptr, tlb83Arg),
+		                 __ATOMIC_RELEASE);
+	}
 	if (!amdgpu::gMmhubInvalidateLock) amdgpu::gMmhubInvalidateLock = IOLockAlloc();
 	if (!gBringupLifecycleLock) gBringupLifecycleLock = IOLockAlloc();
 	if (!displayPeerLock) displayPeerLock = IOLockAlloc();
