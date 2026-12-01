@@ -797,6 +797,42 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
             matrixWrites += writable;
         }
     }
+    uint32_t declaredBufferSlots = tensorDescriptorSlots;
+    for (NSDictionary *bd in bindingMetadata) {
+        if (![bd isKindOfClass:[NSDictionary class]]) continue;
+        NSString *kind = bd[@"kind"];
+        if ([kind isEqual:@"Buffer"] || [kind isEqual:@"ArgumentBuffer"] ||
+            [kind isEqual:@"AccelerationStructure"] || [kind isEqual:@"VisibleFunctionTable"] ||
+            [kind isEqual:@"IntersectionFunctionTable"]) {
+            uint64_t slot = 0, count = 1;
+            if (rdna4_number_u64((__bridge CFTypeRef)bd[@"metal_index"], &slot) && slot < 31) {
+                NSDictionary *desc = [bd[@"descriptor"] isKindOfClass:[NSDictionary class]] ? bd[@"descriptor"] : nil;
+                if (desc) {
+                    uint64_t descCount = 0;
+                    if (rdna4_number_u64((__bridge CFTypeRef)desc[@"count"], &descCount) && descCount > 0)
+                        count = descCount;
+                }
+                for (uint64_t e = 0; e < count && slot + e < 31; ++e)
+                    declaredBufferSlots |= UINT32_C(1) << (slot + e);
+            }
+        }
+        NSDictionary *source = [bd[@"embedded_source"] isKindOfClass:[NSDictionary class]] ? bd[@"embedded_source"] : nil;
+        uint64_t embeddedRoot = 0;
+        if (source && rdna4_number_u64((__bridge CFTypeRef)source[@"buffer_index"], &embeddedRoot) && embeddedRoot < 31)
+            declaredBufferSlots |= UINT32_C(1) << embeddedRoot;
+    }
+    for (uint32_t i = 0; i < nb; ++i) {
+        if (pb[i].embedded && pb[i].embeddedBuffer < 31)
+            declaredBufferSlots |= UINT32_C(1) << pb[i].embeddedBuffer;
+        else if (pb[i].argumentRoot && pb[i].embeddedBuffer < 31)
+            declaredBufferSlots |= UINT32_C(1) << pb[i].embeddedBuffer;
+        else if (!pb[i].addressTable && !pb[i].argumentTable && !pb[i].samplerCoordinateFlags &&
+                 !pb[i].rtPrimDataTable &&
+                 (pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || pb[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+            for (uint32_t e = 0; pb[i].binding < 31 && e < pb[i].count && e < 31 - pb[i].binding; ++e)
+                declaredBufferSlots |= UINT32_C(1) << (pb[i].binding + e);
+        }
+    }
     BOOL foundTensorRegistry = NO;
     for (NSDictionary *bd in bindingMetadata) {
         if (![bd[@"kind"] isEqual:@"BufferAddressTable"]) continue;
@@ -810,6 +846,8 @@ GARNET_INTERNAL BOOL rdna4_stage_dsl_ex(const RDNA4sRefl *r, int set, VkShaderSt
                 if (pb[i].binding == binding && !pb[i].addressTable && pb[i].count == 1 &&
                     pb[i].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                     pb[i].addressTable = YES;
+                    pb[i].hasDeclaredBufferSlots = YES;
+                    pb[i].declaredBufferSlots = declaredBufferSlots;
                     id version = meta[@"buffer_address_table_version"], bytes = meta[@"buffer_address_table_bytes"];
                     uint64_t versionNumber = 0, tableBytes = 0;
                     id stride = meta[@"buffer_address_table_row_stride_bytes"];

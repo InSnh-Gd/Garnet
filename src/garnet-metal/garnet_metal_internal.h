@@ -524,6 +524,8 @@ typedef struct {
     VkSampler stat;
     BOOL addressTable;
     uint32_t addressTableVersion;
+    BOOL hasDeclaredBufferSlots;
+    uint32_t declaredBufferSlots;
     uint32_t tensorDescriptorSlots;
     NSUInteger tensorMatrixType;
     BOOL tensorMatrixWritable;

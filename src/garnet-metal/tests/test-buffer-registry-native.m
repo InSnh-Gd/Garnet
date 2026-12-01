@@ -86,11 +86,16 @@ static void prepare(RegistryCommandBuffer *command, NSSet *resources) {
             (void)texture; (void)layout; (void)writable;
         }], "inactive image tables lost buffer declarations");
 }
-static BOOL fill(RegistryCommandBuffer *command, const RDNA4StageState *state, const char *stage) {
+static BOOL fillDeclared(RegistryCommandBuffer *command, const RDNA4StageState *state,
+        const char *stage, BOOL hasDeclared, uint32_t declaredSlots) {
     RDNA4PB binding = {.binding = 651, .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .count = 1, .addressTable = YES, .addressTableVersion = 3};
+        .count = 1, .addressTable = YES, .addressTableVersion = 3,
+        .hasDeclaredBufferSlots = hasDeclared, .declaredBufferSlots = declaredSlots};
     return [command rdna4FillSet:(VkDescriptorSet)(uintptr_t)1 bindings:&binding count:1
                           state:state stage:stage];
+}
+static BOOL fill(RegistryCommandBuffer *command, const RDNA4StageState *state, const char *stage) {
+    return fillDeclared(command, state, stage, NO, 0);
 }
 static rdna4_buffer_registry_header header(NSData *data) {
     rdna4_buffer_registry_header value;
@@ -203,6 +208,41 @@ int main(void) {
                 "aliasable bound or explicitly declared buffer entered the registry");
             rdna4_stage_set_buf(&bound, 7, direct, 0);
             require(bound.aliasableAtBindMask == 0, "rebinding retained a retired slot's bit");
+        }
+
+        {
+            RegistryCommandBuffer *staleCmd = [RegistryCommandBuffer alloc];
+            staleCmd->testDevice = device; [staleCmd configure];
+            RegistryBuffer *stale = makeBuffer(device, UINT64_C(0x2600000000), 256, NO);
+            RDNA4StageState staleState = {0};
+            rdna4_stage_set_buf(&staleState, 0, direct, 0);
+            rdna4_stage_set_buf(&staleState, 4, stale, 0);
+            stale->aliasable = YES;
+            prepare(staleCmd, [NSSet set]);
+            require(fillDeclared(staleCmd, &staleState, "compute", YES, 1u << 0) &&
+                header(staleCmd->captured).row_count == 1 &&
+                contains(staleCmd->captured, direct->base, direct->extent, RDNA4_BUFFER_READ) &&
+                !contains(staleCmd->captured, stale->base, stale->extent, 3),
+                "stale aliasable buffer in undeclared slot was not omitted cleanly");
+            rdna4_buffer_table stalePrefix;
+            memcpy(&stalePrefix, staleCmd->captured.bytes, sizeof stalePrefix);
+            require(stalePrefix.address[4] == 0 && stalePrefix.address[0] == direct->base,
+                "omitted stale slot still leaked into address table prefix");
+
+            RegistryCommandBuffer *declaredAlias = [RegistryCommandBuffer alloc];
+            declaredAlias->testDevice = device; [declaredAlias configure];
+            prepare(declaredAlias, [NSSet set]);
+            unsigned beforeDecl = updates;
+            require(!fillDeclared(declaredAlias, &staleState, "compute", YES, (1u << 0) | (1u << 4)) &&
+                [declaredAlias rdna4Error] && updates == beforeDecl && declaredAlias->captured == nil,
+                "aliasable buffer in a declared slot escaped fail-closed rejection");
+
+            RegistryCommandBuffer *explicitUse = [RegistryCommandBuffer alloc];
+            explicitUse->testDevice = device; [explicitUse configure];
+            prepare(explicitUse, [NSSet setWithObject:stale]);
+            require(!fillDeclared(explicitUse, &staleState, "compute", YES, 1u << 0) &&
+                [explicitUse rdna4Error] && updates == beforeDecl && explicitUse->captured == nil,
+                "explicitly used aliasable buffer escaped fail-closed rejection");
         }
 
         prepare(command, [NSSet setWithObject:overlap]);

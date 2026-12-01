@@ -2914,9 +2914,15 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
             }
             if (p->addressTable) {
                 rdna4_buffer_table addresses = {0};
+                uint32_t omitStaleAliasable = 0;
                 for (uint32_t j = 0; j < 31; ++j) {
                     RDNA4BufSlot slot = st->buf[j];
                     if (!slot.b) continue;
+                    // Omit stale retired buffers in slots the translator proved this shader does not declare (e.g. MPS temp reuse).
+                    if (p->hasDeclaredBufferSlots && !(p->declaredBufferSlots & (1u << j)) && [slot.b isAliasable]) {
+                        omitStaleAliasable |= 1u << j;
+                        continue;
+                    }
                     uint64_t base = [slot.b gpuAddress];
                     if ([slot.b device] != dev || !rdna4_buffer_table_set(&addresses, j, base, slot.b.length, slot.off, [slot.b rdna4HostReadOnly])) {
                         [self rdna4Fail:@"buffer-address table contains an invalid bound resource"];
@@ -2931,7 +2937,7 @@ static NSUInteger rdna4_linear_image_span(RDNA4Texture *texture) {
                     [self rdna4AttachQueueResidencySnapshots];
                     NSMutableSet *resources = [_bufferAddressResources mutableCopy] ?: [NSMutableSet set];
                     for (uint32_t j = 0; j < 31; ++j)
-                        if (st->buf[j].b) [resources addObject:st->buf[j].b];
+                        if (st->buf[j].b && !(omitStaleAliasable & (1u << j))) [resources addObject:st->buf[j].b];
                     for (uint32_t tensors = p->tensorDescriptorSlots; tensors; tensors &= tensors - 1) {
                         const RDNA4BufSlot slot = st->buf[__builtin_ctz(tensors)];
                         RDNA4Buffer *backing = nil;
