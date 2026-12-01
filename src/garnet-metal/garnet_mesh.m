@@ -380,8 +380,7 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
         if (err) *err = rdna4_err(40, [NSString stringWithFormat:@"%s function is nil", role]);
         return NO;
     }
-    SEL bcSel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = [fn respondsToSelector:bcSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, bcSel) : nil;
+    NSData *bc = rdna4_fn_bitcode_data(fn);
     NSString *fname = [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
     if (!bc.length) {
         if (err) *err = rdna4_err(40, [NSString stringWithFormat:@"%s function '%@' has no bitcodeData", role, fname]);

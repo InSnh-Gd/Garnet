@@ -29,6 +29,207 @@ GARNET_INTERNAL NSString *rdna4_sha256hex(NSData *d) {
     return [[NSString alloc] initWithBytes:buf length:sizeof buf encoding:NSASCIIStringEncoding];
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Function AIR extraction with lazy, thread-safe OpenGL GLCoreIR / GLESIR -> LLVM AIR bridge.
+// Normal Metal functions (standard LLVM BC / wrapper / MTLB magic, or bitcodeType == 0) take a
+// lock-free fast path with zero dlopen and zero associated-object overhead.
+// ---------------------------------------------------------------------------------------------------------------
+typedef struct {
+    int attempted;
+    int ready;
+    uint32_t llvm_ver;
+    void *llvm_h;
+    void *plugin_h;
+    garnet_glir_ops_t ops;
+} rdna4_glir_slot_t;
+
+static pthread_mutex_t rdna4_glir_mu = PTHREAD_MUTEX_INITIALIZER;
+static rdna4_glir_slot_t rdna4_glir_slots[2];   // [0] = GLCoreIR (type 1), [1] = GLESIR (type 2)
+static char rdna4_glir_air_assoc_key;
+
+static uint32_t rdna4_fn_bitcode_type(id fn) {
+    if (!fn) return GARNET_BITCODE_TYPE_AIR;
+    SEL sel = sel_registerName("bitcodeType");
+    if (![fn respondsToSelector:sel]) return GARNET_BITCODE_TYPE_AIR;
+    Method m = class_getInstanceMethod(object_getClass(fn), sel);
+    if (!m) return GARNET_BITCODE_TYPE_AIR;
+    char enc[16] = "";
+    method_getReturnType(m, enc, sizeof enc);
+    const char *e = enc;
+    while (*e == 'r' || *e == 'n' || *e == 'N' || *e == 'o' || *e == 'O' || *e == 'R' || *e == 'V') e++;
+    switch (*e) {
+        case 'C': return (uint32_t)((unsigned char (*)(id, SEL))objc_msgSend)(fn, sel);
+        case 'c': {
+            signed char v = ((signed char (*)(id, SEL))objc_msgSend)(fn, sel);
+            return v >= 0 ? (uint32_t)v : UINT32_MAX;
+        }
+        case 'B': return ((BOOL (*)(id, SEL))objc_msgSend)(fn, sel) ? 1u : 0u;
+        case 'S': return (uint32_t)((unsigned short (*)(id, SEL))objc_msgSend)(fn, sel);
+        case 's': {
+            short v = ((short (*)(id, SEL))objc_msgSend)(fn, sel);
+            return v >= 0 ? (uint32_t)v : UINT32_MAX;
+        }
+        case 'I': return ((unsigned int (*)(id, SEL))objc_msgSend)(fn, sel);
+        case 'i': {
+            int v = ((int (*)(id, SEL))objc_msgSend)(fn, sel);
+            return v >= 0 ? (uint32_t)v : UINT32_MAX;
+        }
+        case 'Q': case 'L': {
+            unsigned long long v = ((unsigned long long (*)(id, SEL))objc_msgSend)(fn, sel);
+            return v <= UINT32_MAX ? (uint32_t)v : UINT32_MAX;
+        }
+        case 'q': case 'l': {
+            long long v = ((long long (*)(id, SEL))objc_msgSend)(fn, sel);
+            return (v >= 0 && v <= (long long)UINT32_MAX) ? (uint32_t)v : UINT32_MAX;
+        }
+        default:
+            return UINT32_MAX;
+    }
+}
+
+GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id fn) {
+    if (!fn) return nil;
+    SEL bcSel = sel_registerName("bitcodeData");
+    if (![fn respondsToSelector:bcSel]) return nil;
+    __attribute__((objc_precise_lifetime)) NSData *raw = nil;
+    id rawObj = ((id (*)(id, SEL))objc_msgSend)(fn, bcSel);
+    if (![rawObj isKindOfClass:[NSData class]]) return nil;
+    raw = (NSData *)rawObj;
+    const size_t rawLen = raw.length;
+    if (!rawLen) return raw;
+    const void *rawBytes = raw.bytes;
+
+    // Fast path: standard Metal AIR / LLVM bitcode / MTLB needs zero bridging or locking.
+    if (garnet_glir_has_standard_air_magic(rawBytes, rawLen)) return raw;
+
+    id cached = objc_getAssociatedObject(fn, &rdna4_glir_air_assoc_key);
+    if (cached) {
+        return [cached isKindOfClass:[NSData class]] ? (NSData *)cached : raw;
+    }
+
+    const uint32_t bcType = rdna4_fn_bitcode_type(fn);
+    if (bcType == GARNET_BITCODE_TYPE_AIR) return raw;
+
+    __attribute__((objc_precise_lifetime)) NSData *plugin = nil;
+    SEL plugSel = sel_registerName("pluginData");
+    if ([fn respondsToSelector:plugSel]) {
+        id pObj = ((id (*)(id, SEL))objc_msgSend)(fn, plugSel);
+        if ([pObj isKindOfClass:[NSData class]]) plugin = (NSData *)pObj;
+    }
+    const void *plugBytes = plugin.length ? plugin.bytes : NULL;
+    const size_t plugLen = plugin.length;
+    const int disabled = garnet_glir_is_disabled(garnet_getenv("GARNET_NO_GLIR_BRIDGE", NULL));
+
+    const garnet_glir_action_t action =
+        garnet_glir_classify(rawBytes, rawLen, bcType, plugBytes, plugLen, disabled);
+    switch (action) {
+        case GARNET_GLIR_ACTION_PASSTHROUGH:
+            return raw;
+        case GARNET_GLIR_ACTION_DISABLED:
+            RDNA4_ONCE_WARN("glir-bridge: disabled via GARNET_NO_GLIR_BRIDGE; passing raw bitcodeType=%u (%lu B)",
+                            bcType, (unsigned long)rawLen);
+            objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+            return raw;
+        case GARNET_GLIR_ACTION_REJECT_NO_PLUGIN:
+            RDNA4_ONCE_WARN("glir-bridge: refusing GLIR bitcodeType=%u without pluginData (%lu B); failing closed",
+                            bcType, (unsigned long)rawLen);
+            objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+            return raw;
+        case GARNET_GLIR_ACTION_REJECT_OVERSIZED:
+            RDNA4_ONCE_WARN("glir-bridge: refusing oversized GLIR bitcodeType=%u (%lu B, plugin %lu B); failing closed",
+                            bcType, (unsigned long)rawLen, (unsigned long)plugLen);
+            objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+            return raw;
+        case GARNET_GLIR_ACTION_REJECT_UNKNOWN_TYPE:
+            RDNA4_ONCE_WARN("glir-bridge: unrecognized bitcodeType=%u (%lu B); failing closed",
+                            bcType, (unsigned long)rawLen);
+            objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+            return raw;
+        case GARNET_GLIR_ACTION_BRIDGE_GLCORE:
+        case GARNET_GLIR_ACTION_BRIDGE_GLES:
+            break;
+    }
+
+    int devVer = 0;
+    SEL devSel = sel_registerName("device");
+    id dev = [fn respondsToSelector:devSel] ? ((id (*)(id, SEL))objc_msgSend)(fn, devSel) : nil;
+    SEL verSel = sel_registerName("llvmVersion");
+    if (dev && [dev respondsToSelector:verSel]) {
+        devVer = ((int (*)(id, SEL))objc_msgSend)(dev, verSel);
+    }
+    __attribute__((objc_precise_lifetime)) NSString *fnNameNS =
+        [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+    const char *fnName = fnNameNS.UTF8String ?: "?";
+    const size_t slotIdx = (action == GARNET_GLIR_ACTION_BRIDGE_GLES) ? 1u : 0u;
+
+    pthread_mutex_lock(&rdna4_glir_mu);
+    cached = objc_getAssociatedObject(fn, &rdna4_glir_air_assoc_key);
+    if (cached) {
+        pthread_mutex_unlock(&rdna4_glir_mu);
+        return [cached isKindOfClass:[NSData class]] ? (NSData *)cached : raw;
+    }
+
+    rdna4_glir_slot_t *slot = &rdna4_glir_slots[slotIdx];
+    if (!slot->attempted) {
+        slot->attempted = 1;
+        uint32_t vers[2] = { 0u, 0u };
+        const size_t nvers = garnet_glir_candidate_versions(devVer, vers);
+        char lastErr[256] = "no candidate LLVM version";
+        for (size_t i = 0; i < nvers; i++) {
+            char llvmPath[GARNET_GLIR_PATH_MAX];
+            char plugPath[GARNET_GLIR_PATH_MAX];
+            if (garnet_glir_format_paths(vers[i], bcType, llvmPath, sizeof llvmPath,
+                                         plugPath, sizeof plugPath) != 0)
+                continue;
+            void *lh = NULL, *ph = NULL;
+            garnet_glir_ops_t ops;
+            if (garnet_glir_load_pair(llvmPath, plugPath, &lh, &ph, &ops, lastErr, sizeof lastErr) == 0) {
+                ops.ogl_init();
+                slot->llvm_ver = vers[i];
+                slot->llvm_h = lh;
+                slot->plugin_h = ph;
+                slot->ops = ops;
+                slot->ready = 1;
+                RDNA4LOG_KEY("glir-bridge: loaded %s + %s (LLVM %u)", llvmPath, plugPath, vers[i]);
+                break;
+            }
+        }
+        if (!slot->ready) {
+            RDNA4_ONCE_WARN("glir-bridge: unavailable for bitcodeType=%u (%s); failing closed",
+                            bcType, lastErr);
+        }
+    }
+
+    if (!slot->ready) {
+        objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+        pthread_mutex_unlock(&rdna4_glir_mu);
+        return raw;
+    }
+
+    uint8_t *outBuf = NULL;
+    size_t outLen = 0u;
+    const garnet_glir_lower_rc_t rc = garnet_glir_lower_with_ops(
+        &slot->ops, rawBytes, rawLen, plugBytes, plugLen, &outBuf, &outLen);
+    if (rc == GARNET_GLIR_LOWER_OK && outBuf && outLen) {
+        NSData *air = [NSData dataWithBytesNoCopy:outBuf length:outLen freeWhenDone:YES];
+        if (air) {
+            objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, air, OBJC_ASSOCIATION_RETAIN);
+            pthread_mutex_unlock(&rdna4_glir_mu);
+            RDNA4LOG("glir-bridge: lowered '%s' (type=%u, %lu B + %lu B plugin -> %lu B AIR)",
+                     fnName, bcType, (unsigned long)rawLen, (unsigned long)plugLen, (unsigned long)outLen);
+            return air;
+        }
+        free(outBuf);
+    }
+
+    objc_setAssociatedObject(fn, &rdna4_glir_air_assoc_key, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+    pthread_mutex_unlock(&rdna4_glir_mu);
+    RDNA4_ONCE_WARN("glir-bridge: lowering failed for '%s' (type=%u, %lu B + %lu B plugin): %s; failing closed",
+                    fnName, bcType, (unsigned long)rawLen, (unsigned long)plugLen,
+                    garnet_glir_lower_rc_name(rc));
+    return raw;
+}
+
 // RDNA4_ONCE: one log line per call site per process (no-op stubs are called thousands of times a second by the compositor; moved up in build 6 for the dump helpers)
 // Bundle 9 (app crash study item 1): runs when Metal loads this bundle.  Core Image reflects a CIKL string kernel through [device newLibraryWithSource:] and asks the stitchable function
 // for its arguments; that goes to -[_MTLDevice compiler] (nil here), the argument list stays empty and CIKernelReflection::consolidate faults (Preview, Adjust Color).  With the variable
@@ -114,9 +315,7 @@ GARNET_INTERNAL int rdna4_dump_write(const char *path, NSData *data) {
 // Dumps one function's bitcodeData; appends the .air path to paths, or a problem note to notes.
 GARNET_INTERNAL void rdna4_dump_function(id fn, const char *role, NSMutableArray *paths, NSMutableArray *notes) {
     if (!fn) { [notes addObject:[NSString stringWithFormat:@"%s function is nil", role]]; return; }
-    SEL sel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = nil;
-    if ([fn respondsToSelector:sel]) bc = ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel);
+    NSData *bc = rdna4_fn_bitcode_data(fn);
     NSString *name = [fn respondsToSelector:@selector(name)] ? [fn name] : @"?";
     NSInteger stage = [fn respondsToSelector:@selector(functionType)] ? (NSInteger)[fn functionType] : -1;
     RDNA4LOG("dump %s function '%s' class %s stage %ld bitcodeData %lu bytes", role,
@@ -694,8 +893,7 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
                                  @"ABI v4 translation cache is unavailable");
         return NO;
     }
-    SEL sel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
+    NSData *bc = rdna4_fn_bitcode_data(fn);
     if (!bc.length) {
         rdna4x_translation_error(error, role, name, nil, RDNA4X_E_CAP, @"function has no bitcodeData");
         return NO;
@@ -959,7 +1157,6 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         return NO;
     }
     if (!rdna4_radv_open(err)) return NO;
-    SEL sel = NSSelectorFromString(@"bitcodeData");
     id vfn = d.vertexFunction, ffn = d.fragmentFunction;
     NSError *vLkErr = rdna4_lk_error(vfn);
     NSError *fLkErr = ffn ? rdna4_lk_error(ffn) : nil;
@@ -971,8 +1168,8 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     RDNA4LinkCtx *flk = ffn ? rdna4_lk_for(ffn) : nil;
     const BOOL hasRenderLinks = (vlk && (vlk->deps.count || vlk->dynlibs.count || vlk->intersectionFns.count)) ||
                                 (flk && (flk->deps.count || flk->dynlibs.count || flk->intersectionFns.count));
-    NSData *vbc = [vfn respondsToSelector:sel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, sel) : nil;
-    NSData *fbc = (ffn && [ffn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, sel) : nil;
+    NSData *vbc = rdna4_fn_bitcode_data(vfn);
+    NSData *fbc = ffn ? rdna4_fn_bitcode_data(ffn) : nil;
     if (!vbc.length) {
         if (err) *err = rdna4_err(40, @"ABI v4 vertex function has no bitcodeData");
         return NO;
@@ -1261,10 +1458,9 @@ GARNET_INTERNAL BOOL rdna4x_bool_prop(id obj, const char *prop) {
 static BOOL rdna4x_collect_fn_list(NSArray *fns, NSMutableArray<NSDictionary *> *out,
                                    NSMutableDictionary<NSString *, NSString *> *byName,
                                    NSUInteger *totalBytes, NSString **why) {
-    SEL bcSel = NSSelectorFromString(@"bitcodeData");
     for (id f in fns) {
         NSString *nm = [rdna4x_prop(f, "name") isKindOfClass:[NSString class]] ? rdna4x_prop(f, "name") : nil;
-        NSData *bc = (f && [f respondsToSelector:bcSel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(f, bcSel) : nil;
+        NSData *bc = rdna4_fn_bitcode_data(f);
         if (!nm.length || !bc.length) {
             if (why) *why = [NSString stringWithFormat:@"a linked function ('%@') has no name or no bitcodeData", nm ? nm : @"?"];
             return NO;
@@ -1464,10 +1660,9 @@ static BOOL rdna4x_stage3_link_collect(id linked, id preloaded,
     }
     // Expose binaryFunctions to direct external symbol linking alongside preloadedLibraries.
     if (binFns.count) {
-        SEL bcSel = NSSelectorFromString(@"bitcodeData");
         for (id bf in binFns) {
             NSString *nm = [rdna4x_prop(bf, "name") isKindOfClass:[NSString class]] ? rdna4x_prop(bf, "name") : nil;
-            NSData *bc = (bf && [bf respondsToSelector:bcSel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(bf, bcSel) : nil;
+            NSData *bc = rdna4_fn_bitcode_data(bf);
             if (!nm.length || !bc.length) continue;
             NSString *sha = rdna4_sha256hex(bc);
             NSString *dedup = [NSString stringWithFormat:@"binfn:%@|%@", nm, sha];
@@ -1528,7 +1723,7 @@ static void rdna4x_linkage_check(id desc, const char *role, const char *linkedPr
         why = @"nothing to link";
     }
     if (!why && fn) {
-        NSData *ebc = ((NSData *(*)(id, SEL))objc_msgSend)(fn, NSSelectorFromString(@"bitcodeData"));
+        NSData *ebc = rdna4_fn_bitcode_data(fn);
         NSString *esha = ebc.length ? rdna4_sha256hex(ebc) : nil;
         if (!esha) why = @"the entry function has no bitcodeData";
         else {

@@ -43,8 +43,7 @@ _Static_assert((uint32_t)VK_SHADER_STAGE_VERTEX_BIT == GARNET_VK_STAGE_VERTEX_BI
 // *fname gets the function name for logs; *meta the <sha>.meta.json sidecar when present. Reflection reads the entry-point name out of the SPIR-V itself.
 static NSData *rdna4_spv_lookup_impl(id fn, const char *role, uint32_t rasterSamples, NSError **err, NSString **fname, NSDictionary **meta) {
     (void)rasterSamples;
-    SEL sel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
+    NSData *bc = rdna4_fn_bitcode_data(fn);
     if (fname) *fname = (fn && [fn respondsToSelector:@selector(name)]) ? [fn name] : @"?";
     if (!bc.length) {
         RDNA4_ONCE("function '%s' (class %s) has no bitcodeData: a Core Image / stitched library function (or a binary archive function) the translator cannot see; no pipeline is built for it", (fn && [fn respondsToSelector:@selector(name)]) ? [[fn name] UTF8String] : "?", fn ? class_getName(object_getClass(fn)) : "nil");
@@ -470,11 +469,10 @@ static BOOL rdna4_render_pso_build_key(id dev, MTLRenderPipelineDescriptor *d,
         (flk && (flk->visibleFns.count || flk->intersectionFns.count)))
         return NO;
 
-    SEL bcSel = NSSelectorFromString(@"bitcodeData");
     id vfn = d.vertexFunction, ffn = d.fragmentFunction;
-    NSData *vbc = [vfn respondsToSelector:bcSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, bcSel) : nil;
+    NSData *vbc = rdna4_fn_bitcode_data(vfn);
     if (!vbc.length) return NO;
-    NSData *fbc = (ffn && [ffn respondsToSelector:bcSel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, bcSel) : nil;
+    NSData *fbc = ffn ? rdna4_fn_bitcode_data(ffn) : nil;
     if (ffn && !fbc.length) return NO;
 
     NSString *vsha = rdna4_sha256hex(vbc);

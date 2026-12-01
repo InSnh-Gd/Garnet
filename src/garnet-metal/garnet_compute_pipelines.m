@@ -425,8 +425,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             rdna4rtr_rt_pipeline_mlas_allowed(_v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) &&
             rtMode != RDNA4RTR_PIPELINE_OFF) {
             const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(NULL);
-            SEL sel = NSSelectorFromString(@"bitcodeData");
-            NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
+            NSData *bc = rdna4_fn_bitcode_data(fn);
             if (xlib && xlib->rt_pipeline_profile && xlib->lower_rt_raygen && bc.length) {
                 const uint32_t profile = xlib->rt_pipeline_profile((const uint8_t *)bc.bytes, bc.length);
                 char xerr[256] = "";

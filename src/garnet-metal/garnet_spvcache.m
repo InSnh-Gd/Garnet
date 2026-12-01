@@ -1025,8 +1025,7 @@ static NSMutableArray<RDNA4HSEntry *> *rdna4hs_reg; static NSLock *rdna4hs_lock;
 
 GARNET_INTERNAL NSString *rdna4_fn_sha(id fn) {   // sha256(bitcodeData) of a function, nil when it has none; build 18 (P3): the linked key when the function is a linked stage of the pipeline being created
     RDNA4LinkCtx *lk_ = rdna4_lk_for(fn); if (lk_) return lk_->lsha;
-    SEL sel = NSSelectorFromString(@"bitcodeData");
-    NSData *bc = (fn && [fn respondsToSelector:sel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, sel) : nil;
+    NSData *bc = rdna4_fn_bitcode_data(fn);
     return bc.length ? rdna4_sha256hex(bc) : nil;
 }
 static int64_t rdna4hs_wall_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }

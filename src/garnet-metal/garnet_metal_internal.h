@@ -81,6 +81,7 @@
 #include "garnet_crc.h"
 #include "garnet_xlate_v4.h"
 #include "garnet_xlate_v4_bind.h"
+#include "garnet_glir_bridge.h"
 #include "garnet_cblog.h"
 #include "garnet_t1.h"
 #include "garnet_impcache.h"
@@ -1974,6 +1975,7 @@ GARNET_INTERNAL_EXTERN void rdna4s_late_complete(RDNA4Texture *texture, int inst
 GARNET_INTERNAL_EXTERN BOOL rdna4s_hdr_surf_is_compute_pq(uint32_t sid);
 GARNET_INTERNAL_EXTERN void rdna4_capture_surfaces(NSArray *textures, uint64_t cbid);
 GARNET_INTERNAL_EXTERN NSString *rdna4_sha256hex(NSData *d);
+GARNET_INTERNAL_EXTERN NSData *rdna4_fn_bitcode_data(id fn);
 GARNET_INTERNAL_EXTERN int rdna4_dump_dir_ready(char *sub, size_t subn);
 GARNET_INTERNAL_EXTERN int rdna4_dump_write(const char *path, NSData *data);
 GARNET_INTERNAL_EXTERN void rdna4_dump_function(id fn, const char *role, NSMutableArray *paths, NSMutableArray *notes);
