@@ -1,0 +1,231 @@
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "garnet_me_pure.h"
+#include "garnet_gva_guard_pure.h"
+
+static void test_me_codecs_and_formats(void) {
+    assert(garnet_me_codec_supported(GARNET_ME_CODEC_AV1));
+    assert(garnet_me_codec_supported(GARNET_ME_CODEC_VP9));
+    assert(!garnet_me_codec_supported(GARNET_ME_FOURCC('a', 'v', 'c', '1')));
+    assert(!garnet_me_codec_supported(GARNET_ME_FOURCC('h', 'v', 'c', '1')));
+    assert(!garnet_me_codec_supported(0u));
+
+    assert(garnet_me_dimensions_valid(1, 1));
+    assert(garnet_me_dimensions_valid(1280, 720));
+    assert(garnet_me_dimensions_valid(1920, 1080));
+    assert(garnet_me_dimensions_valid(3840, 2160));
+    assert(garnet_me_dimensions_valid(8192, 4352));
+    assert(!garnet_me_dimensions_valid(0, 1080));
+    assert(!garnet_me_dimensions_valid(1920, 0));
+    assert(!garnet_me_dimensions_valid(-16, 1080));
+    assert(!garnet_me_dimensions_valid(8193, 4352));
+    assert(!garnet_me_dimensions_valid(8192, 4353));
+
+    assert(garnet_me_pixel_format(8u, false) == GARNET_ME_PIXEL_NV12_VIDEO);
+    assert(garnet_me_pixel_format(8u, true) == GARNET_ME_PIXEL_NV12_FULL);
+    assert(garnet_me_pixel_format(10u, false) == GARNET_ME_PIXEL_P010_VIDEO);
+    assert(garnet_me_pixel_format(10u, true) == GARNET_ME_PIXEL_P010_FULL);
+    assert(garnet_me_pixel_format(12u, false) == 0u);
+    assert(garnet_me_pixel_format(0u, false) == 0u);
+
+    const struct garnet_me_format_key base = {
+        .codec = GARNET_ME_CODEC_AV1, .width = 3840u, .height = 2160u, .bitDepth = 10u, .fullRange = false,
+    };
+    assert(garnet_me_can_accept_format(&base, &base));
+
+    struct garnet_me_format_key diff = base;
+    diff.codec = GARNET_ME_CODEC_VP9;
+    assert(!garnet_me_can_accept_format(&base, &diff));
+
+    diff = base;
+    diff.width = 1920u;
+    assert(!garnet_me_can_accept_format(&base, &diff));
+
+    diff = base;
+    diff.bitDepth = 8u;
+    assert(!garnet_me_can_accept_format(&base, &diff));
+
+    diff = base;
+    diff.fullRange = true;
+    assert(!garnet_me_can_accept_format(&base, &diff));
+    assert(!garnet_me_can_accept_format(NULL, &base));
+    assert(!garnet_me_can_accept_format(&base, NULL));
+}
+
+static void test_me_radv_path(void) {
+    char out[256];
+    const char *valid = "/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex/Contents/MacOS/GarnetVideoDec";
+    const char *expected = "/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex/Contents/Resources/libvulkan_radeon.dylib";
+    assert(garnet_me_radv_path(valid, out, sizeof(out)));
+    assert(strcmp(out, expected) == 0);
+
+    /* Exact-fit buffer vs 1-byte-short overflow guard. */
+    const size_t exact = strlen(expected) + 1u;
+    assert(garnet_me_radv_path(valid, out, exact));
+    assert(!garnet_me_radv_path(valid, out, exact - 1u));
+
+    /* Fail closed on relative paths, traversal, and wrong executable suffix. */
+    assert(!garnet_me_radv_path("GarnetVideoDecoder.appex/Contents/MacOS/GarnetVideoDec", out, sizeof(out)));
+    assert(!garnet_me_radv_path("/Applications/Garnet.app/../Evil.appex/Contents/MacOS/GarnetVideoDec", out, sizeof(out)));
+    assert(!garnet_me_radv_path("/Applications/Garnet.app/Contents/MacOS/Garnet", out, sizeof(out)));
+    assert(!garnet_me_radv_path("/Contents/MacOS/GarnetVideoDec", out, sizeof(out)));
+    assert(!garnet_me_radv_path(NULL, out, sizeof(out)));
+    assert(!garnet_me_radv_path(valid, NULL, sizeof(out)));
+    assert(!garnet_me_radv_path(valid, out, 0u));
+}
+
+static void test_me_sandbox_gate(void) {
+    const uint32_t okFlags = RDNA4G_INFO_VIDEO | RDNA4G_INFO_READY;
+
+    /* Normal user-elected extension works even when passive S_vt_enable (RDNA4G_INFO_VT_ENABLED) is 0. */
+    assert(garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    /* AppSandbox EPERM/EACCES on /private/tmp/garnet-off defers cleanly to ABI 1.15 kernel flags. */
+    assert(garnet_me_gate_allows(501u, "0", RDNA4G_KILL_UNREADABLE, EPERM, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_UNREADABLE, EACCES, true, 16u, okFlags, RDNA4G_BUDGET_APP));
+
+    /* Every safety boundary must fail closed. */
+    assert(!garnet_me_gate_allows(0u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(88u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, "1", RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_PRESENT, 0, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_UNREADABLE, EIO, true, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, false, 15u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 14u, okFlags, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, RDNA4G_INFO_READY, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_HUNG, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_KILL_SWITCH, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags | RDNA4G_INFO_VT_DENIED, RDNA4G_BUDGET_APP));
+    assert(!garnet_me_gate_allows(501u, NULL, RDNA4G_KILL_ABSENT, ENOENT, true, 15u, okFlags, 0u));
+}
+
+static void test_me_frame_outcomes(void) {
+    /* Normal visible frame. */
+    struct garnet_me_frame_outcome o = garnet_me_decide_frame_outcome(0, 0, true, false, false);
+    assert(o.emitBuffer && !o.dropped && o.meError == GARNET_ME_OK);
+
+    /* AV1/VP9 alt-ref hidden TU (no displayable frame) -> dropped cleanly without error. */
+    o = garnet_me_decide_frame_outcome(0, 0, false, false, false);
+    assert(!o.emitBuffer && o.dropped && o.meError == GARNET_ME_OK);
+
+    /* Seek / reference-only frame requested with options.doNotOutputFrame. */
+    o = garnet_me_decide_frame_outcome(0, 0, true, true, false);
+    assert(!o.emitBuffer && o.dropped && o.meError == GARNET_ME_OK);
+
+    /* Malformed bitstream -> MEErrorParsingFailure (session remains healthy). */
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_INVALID_STD_KHR, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_PARSING);
+
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_INCOMPLETE, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_PARSING);
+
+    /* Allocation failure -> MEErrorAllocationFailure. */
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_DEVICE_OOM, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_ALLOCATION);
+
+    /* Unsupported format -> MEErrorUnsupportedFeature. */
+    o = garnet_me_decide_frame_outcome(GARNET_ME_VK_ERR_FORMAT, 0, true, false, false);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_UNSUPPORTED);
+
+    /* GPU retire timeout / poisoned session -> MEErrorInternalFailure and never emit buffer. */
+    o = garnet_me_decide_frame_outcome(0, -4 /* VK_ERROR_DEVICE_LOST */, true, false, true);
+    assert(!o.emitBuffer && !o.dropped && o.meError == GARNET_ME_ERR_INTERNAL);
+}
+
+static void test_gva_version_and_abi_guard(void) {
+    struct garnet_gva_os_version v = garnet_gva_parse_os_version("26.7.2");
+    assert(v.valid && v.major == 26u && v.minor == 7u && v.patch == 2u);
+    assert(garnet_gva_os_version_ok(v, 7u));
+    /* OS upgrade beyond verified minor or major fails closed (downgrade/drift guard). */
+    assert(!garnet_gva_os_version_ok(v, 6u));
+    assert(!garnet_gva_os_version_ok(garnet_gva_parse_os_version("27.0.0"), 99u));
+    assert(!garnet_gva_os_version_ok(garnet_gva_parse_os_version("15.5"), 99u));
+    assert(!garnet_gva_os_version_ok(garnet_gva_parse_os_version("26.7.2-beta"), 99u));
+    assert(!garnet_gva_os_version_ok(garnet_gva_parse_os_version(""), 99u));
+    assert(!garnet_gva_os_version_ok(garnet_gva_parse_os_version(NULL), 99u));
+
+    struct garnet_gva_probe_state st = {
+        .os = v,
+        .abiMinor = 15u,
+        .infoFlags = RDNA4G_INFO_VIDEO | RDNA4G_INFO_READY,
+        .budgetFlags = RDNA4G_BUDGET_APP,
+        .resolvedSymbols = GARNET_GVA_SYM_REQUIRED_DECODE,
+        .expectedStructBytes = 128u,
+        .observedStructBytes = 128u,
+        .bundleVerified = true,
+        .gvaOptIn = true,
+        .vtDisabled = false,
+    };
+    assert(garnet_gva_abi_ready(&st, 7u));
+
+    /* Fail closed on any missing symbol, struct-size drift, kill-switch, hang, or unverified bundle. */
+    struct garnet_gva_probe_state bad = st;
+    bad.resolvedSymbols &= ~GARNET_GVA_SYM_SURFACE_BIND;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.observedStructBytes = 136u;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.bundleVerified = false;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.gvaOptIn = false;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.vtDisabled = true;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.infoFlags |= RDNA4G_INFO_KILL_SWITCH;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+
+    bad = st;
+    bad.abiMinor = 14u;
+    assert(!garnet_gva_abi_ready(&bad, 7u));
+}
+
+static void test_gva_registry_boundary(void) {
+    /* Never advertise IOGVA* keys unless VCN, garnet-gva=1 boot-arg, AND bundle ABI probe are all green. */
+    struct garnet_gva_registry_plan p = garnet_gva_registry_policy(
+        false, true, true, GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC, false);
+    assert(!p.publishRendererId && !p.publishCodecTable && !p.publishXDecode && p.codecMask == 0u);
+
+    p = garnet_gva_registry_policy(true, false, true, GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC, false);
+    assert(!p.publishRendererId && !p.publishCodecTable && p.codecMask == 0u);
+
+    p = garnet_gva_registry_policy(true, true, false, GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC, false);
+    assert(!p.publishRendererId && !p.publishCodecTable && p.codecMask == 0u);
+
+    /* Verified H.264 + HEVC keeps IOGVAXDecode (VP9) OFF by default and strips unknown/AV1 bits. */
+    p = garnet_gva_registry_policy(
+        true, true, true, GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC | GARNET_GVA_CODEC_VP9 | 0x80u, false);
+    assert(p.publishRendererId && p.publishCodecTable && !p.publishXDecode);
+    assert(p.codecMask == (GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC));
+
+    /* Explicit opt-in for VP9 XDecode requires base H.264/HEVC plus explicit flag. */
+    p = garnet_gva_registry_policy(
+        true, true, true, GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC | GARNET_GVA_CODEC_VP9, true);
+    assert(p.publishRendererId && p.publishCodecTable && p.publishXDecode);
+    assert(p.codecMask == (GARNET_GVA_CODEC_H264 | GARNET_GVA_CODEC_HEVC | GARNET_GVA_CODEC_VP9));
+
+    /* VP9-only request without H.264/HEVC stays off (MediaExtension owns standalone VP9/AV1). */
+    p = garnet_gva_registry_policy(true, true, true, GARNET_GVA_CODEC_VP9, true);
+    assert(!p.publishRendererId && !p.publishCodecTable && !p.publishXDecode && p.codecMask == 0u);
+}
+
+int main(void) {
+    test_me_codecs_and_formats();
+    test_me_radv_path();
+    test_me_sandbox_gate();
+    test_me_frame_outcomes();
+    test_gva_version_and_abi_guard();
+    test_gva_registry_boundary();
+    puts("PASS: test-media-ext (all 6 suites)");
+    return 0;
+}

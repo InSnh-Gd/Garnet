@@ -1,0 +1,182 @@
+#pragma once
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "../garnet-metal/garnet_gate.h"
+
+#define GARNET_ME_FOURCC(a, b, c, d) \
+    (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
+     ((uint32_t)(uint8_t)(c) << 8)  |  (uint32_t)(uint8_t)(d))
+
+#define GARNET_ME_CODEC_AV1 GARNET_ME_FOURCC('a', 'v', '0', '1')
+#define GARNET_ME_CODEC_VP9 GARNET_ME_FOURCC('v', 'p', '0', '9')
+
+#define GARNET_ME_PIXEL_NV12_VIDEO GARNET_ME_FOURCC('4', '2', '0', 'v')
+#define GARNET_ME_PIXEL_NV12_FULL  GARNET_ME_FOURCC('4', '2', '0', 'f')
+#define GARNET_ME_PIXEL_P010_VIDEO GARNET_ME_FOURCC('x', '4', '2', '0')
+#define GARNET_ME_PIXEL_P010_FULL  GARNET_ME_FOURCC('x', 'f', '2', '0')
+
+/* VCN 5.0 linear surface alignment (matches RADV VID_DEFAULT_ALIGNMENT) and decode bounds. */
+#define GARNET_ME_ROW_ALIGNMENT    256u
+#define GARNET_ME_MAX_WIDTH        8192u
+#define GARNET_ME_MAX_HEIGHT       4352u
+#define GARNET_ME_MAX_SAMPLE_BYTES (32u << 20)
+#define GARNET_ME_ABI_MINOR_MIN    15u
+
+/* Numeric values match Apple MediaExtension MEError.h (MediaExtensionErrorDomain). */
+enum garnet_me_error {
+    GARNET_ME_OK                  = 0,
+    GARNET_ME_ERR_UNSUPPORTED     = -19320,
+    GARNET_ME_ERR_ALLOCATION      = -19321,
+    GARNET_ME_ERR_INVALID_PARAM   = -19322,
+    GARNET_ME_ERR_PARSING         = -19323,
+    GARNET_ME_ERR_INTERNAL        = -19324,
+    GARNET_ME_ERR_REF_MISSING     = -19331,
+};
+
+/* Numeric subset of Vulkan VkResult values mapped at the MediaExtension boundary. */
+enum garnet_me_vk_status {
+    GARNET_ME_VK_SUCCESS             = 0,
+    GARNET_ME_VK_INCOMPLETE          = 5,
+    GARNET_ME_VK_ERR_HOST_OOM        = -1,
+    GARNET_ME_VK_ERR_DEVICE_OOM      = -2,
+    GARNET_ME_VK_ERR_FEATURE         = -8,
+    GARNET_ME_VK_ERR_FORMAT          = -11,
+    GARNET_ME_VK_ERR_INVALID_STD_KHR = -1000299001,
+};
+
+struct garnet_me_format_key {
+    uint32_t codec;
+    uint32_t width;
+    uint32_t height;
+    uint8_t bitDepth;
+    bool fullRange;
+};
+
+struct garnet_me_frame_outcome {
+    bool emitBuffer;
+    bool dropped;
+    int32_t meError;
+};
+
+/* MediaExtension video decoders handle supplemental formats (AV1/VP9) only.
+ * Built-in H.264/HEVC decoders outrank MediaExtension on macOS and are rejected here. */
+static inline bool garnet_me_codec_supported(uint32_t fourcc) {
+    return fourcc == GARNET_ME_CODEC_AV1 || fourcc == GARNET_ME_CODEC_VP9;
+}
+
+static inline bool garnet_me_dimensions_valid(int32_t width, int32_t height) {
+    return width > 0 && height > 0 &&
+           (uint32_t)width <= GARNET_ME_MAX_WIDTH &&
+           (uint32_t)height <= GARNET_ME_MAX_HEIGHT;
+}
+
+static inline uint32_t garnet_me_pixel_format(uint8_t bitDepth, bool fullRange) {
+    if (bitDepth == 8u) return fullRange ? GARNET_ME_PIXEL_NV12_FULL : GARNET_ME_PIXEL_NV12_VIDEO;
+    if (bitDepth == 10u) return fullRange ? GARNET_ME_PIXEL_P010_FULL : GARNET_ME_PIXEL_P010_VIDEO;
+    return 0u;
+}
+
+static inline bool garnet_me_can_accept_format(const struct garnet_me_format_key *current,
+                                               const struct garnet_me_format_key *incoming) {
+    if (!current || !incoming) return false;
+    return garnet_me_codec_supported(incoming->codec) &&
+           current->codec == incoming->codec &&
+           current->width == incoming->width &&
+           current->height == incoming->height &&
+           current->bitDepth == incoming->bitDepth &&
+           current->fullRange == incoming->fullRange;
+}
+
+static inline bool garnet_me_path_has_dotdot(const char *path, size_t len) {
+    for (size_t i = 0; i < len; ) {
+        while (i < len && path[i] == '/') ++i;
+        size_t start = i;
+        while (i < len && path[i] != '/') ++i;
+        if (i - start == 2u && path[start] == '.' && path[start + 1u] == '.') return true;
+    }
+    return false;
+}
+
+/* Resolve <bundle>/Contents/MacOS/GarnetVideoDec -> <bundle>/Contents/Resources/libvulkan_radeon.dylib.
+ * Keeps RADV inside the extension's own bundle so media-extension-video-decoder.sb allows mapping it. */
+static inline bool garnet_me_radv_path(const char *execPath, char *outPath, size_t capacity) {
+    static const char execSuffix[] = "/Contents/MacOS/GarnetVideoDec";
+    static const char radvSuffix[] = "/Contents/Resources/libvulkan_radeon.dylib";
+    if (!execPath || !outPath || capacity == 0u || execPath[0] != '/') return false;
+    const size_t bytes = strlen(execPath);
+    const size_t suffixBytes = sizeof(execSuffix) - 1u;
+    if (bytes <= suffixBytes || garnet_me_path_has_dotdot(execPath, bytes)) return false;
+    const size_t prefix = bytes - suffixBytes;
+    if (strcmp(execPath + prefix, execSuffix) != 0) return false;
+    if (prefix >= capacity || sizeof(radvSuffix) > capacity - prefix) return false;
+    memcpy(outPath, execPath, prefix);
+    memcpy(outPath + prefix, radvSuffix, sizeof(radvSuffix));
+    return true;
+}
+
+/* Sandbox-safe kernel gate for the user-elected MediaExtension process.
+ * Unlike passive in-process Metal hooking, user election in System Settings already expresses opt-in,
+ * so RDNA4G_INFO_VT_ENABLED is not required, while every kill-switch, hang, VCN capability,
+ * kernel VT denylist, and APP budget boundary still fails closed. */
+static inline bool garnet_me_gate_allows(uint32_t euid, const char *disabledEnv,
+                                         int killState, int killErr,
+                                         bool haveProbe, uint32_t abiMinor,
+                                         uint32_t infoFlags, uint32_t budgetFlags) {
+    if (euid < RDNA4G_APP_MIN_EUID) return false;
+    if (disabledEnv && strcmp(disabledEnv, "1") == 0) return false;
+    if (killState == RDNA4G_KILL_PRESENT) return false;
+    if (killState == RDNA4G_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
+    if (!haveProbe || abiMinor < GARNET_ME_ABI_MINOR_MIN) return false;
+    if ((infoFlags & RDNA4G_INFO_VIDEO) == 0u) return false;
+    if ((infoFlags & (RDNA4G_INFO_HUNG | RDNA4G_INFO_KILL_SWITCH | RDNA4G_INFO_VT_DENIED)) != 0u) return false;
+    if ((budgetFlags & RDNA4G_BUDGET_APP) == 0u) return false;
+    return true;
+}
+
+static inline int32_t garnet_me_map_vk_error(int32_t vkResult, bool poisoned) {
+    if (vkResult == GARNET_ME_VK_SUCCESS && !poisoned) return GARNET_ME_OK;
+    if (poisoned) return GARNET_ME_ERR_INTERNAL;
+    switch (vkResult) {
+    case GARNET_ME_VK_ERR_HOST_OOM:
+    case GARNET_ME_VK_ERR_DEVICE_OOM:
+        return GARNET_ME_ERR_ALLOCATION;
+    case GARNET_ME_VK_ERR_FEATURE:
+    case GARNET_ME_VK_ERR_FORMAT:
+        return GARNET_ME_ERR_UNSUPPORTED;
+    case GARNET_ME_VK_ERR_INVALID_STD_KHR:
+    case GARNET_ME_VK_INCOMPLETE:
+        return GARNET_ME_ERR_PARSING;
+    default:
+        return GARNET_ME_ERR_INTERNAL;
+    }
+}
+
+static inline struct garnet_me_frame_outcome garnet_me_decide_frame_outcome(
+    int32_t vkDecodeResult, int32_t vkRetireResult,
+    bool hasOutput, bool doNotOutputFrame, bool poisoned) {
+    if (vkDecodeResult != GARNET_ME_VK_SUCCESS || vkRetireResult != GARNET_ME_VK_SUCCESS || poisoned) {
+        const int32_t primary = vkDecodeResult != GARNET_ME_VK_SUCCESS ? vkDecodeResult : vkRetireResult;
+        return (struct garnet_me_frame_outcome){
+            .emitBuffer = false,
+            .dropped = false,
+            .meError = garnet_me_map_vk_error(primary, poisoned || vkRetireResult != GARNET_ME_VK_SUCCESS),
+        };
+    }
+    if (!hasOutput || doNotOutputFrame) {
+        return (struct garnet_me_frame_outcome){
+            .emitBuffer = false,
+            .dropped = true,
+            .meError = GARNET_ME_OK,
+        };
+    }
+    return (struct garnet_me_frame_outcome){
+        .emitBuffer = true,
+        .dropped = false,
+        .meError = GARNET_ME_OK,
+    };
+}

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Garnet Video Decoder</string>
+	<key>CFBundleExecutable</key>
+	<string>GarnetVideoDec</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.garnet.app.videodecoder</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>GarnetVideoDecoder</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.2</string>
+	<key>CFBundleVersion</key>
+	<string>3</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>EXAppExtensionAttributes</key>
+	<dict>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.mediaextension.videodecoder</string>
+		<key>EXPrincipalClass</key>
+		<string>GarnetMediaExtFactory</string>
+		<key>ClassImplementationID</key>
+		<string>org.garnet.mediaext.videodecoder</string>
+		<key>ObjectName</key>
+		<string>Garnet RDNA 4 Video Decoder</string>
+		<key>CodecInfo</key>
+		<array>
+			<dict>
+				<key>CodecType</key>
+				<string>av01</string>
+				<key>CodecName</key>
+				<string>AV1 (Garnet VCN5)</string>
+			</dict>
+			<dict>
+				<key>CodecType</key>
+				<string>vp09</string>
+				<key>CodecName</key>
+				<string>VP9 (Garnet VCN5)</string>
+			</dict>
+		</array>
+	</dict>
+</dict>
+</plist>
