@@ -713,6 +713,8 @@ kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
             if (r != kIOReturnSuccess) { INIT_LOG("PM4Test: compute queue alloc failed %#x", r); return kIOReturnSuccess; }
             r = cp_compute_mqd_init(dev, ctx.kcq);
             if (r != kIOReturnSuccess) { INIT_LOG("PM4Test: compute MQD init failed %#x", r); return kIOReturnSuccess; }
+            r = cp_compute_mqd_publish(dev, ctx.kcq);
+            if (r != kIOReturnSuccess) { INIT_LOG("PM4Test: compute MQD publish failed %#x", r); return kIOReturnSuccess; }
             cp_dump_compute_hqd(dev, ctx.kcq, "before MES ADD_QUEUE(COMPUTE)");
             r = cp_compute_queue_map_mes(dev, ctx.kcq, ctx.mes);
             ctx.kcqMapped = (r == kIOReturnSuccess);

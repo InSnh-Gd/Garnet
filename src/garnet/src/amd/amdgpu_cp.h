@@ -926,6 +926,9 @@ struct ComputeQueue {
 
     SysMem    ring_sys {};  uint64_t ring_bus { 0 };  void *ring_cpu { nullptr };
     SysMem    mqd_sys  {};  uint64_t mqd_bus  { 0 };  void *mqd_cpu  { nullptr };
+    VRAMAllocation mqd_vram {};
+    uint64_t  mqd_vram_off { 0 };
+    uint64_t  mqd_mc       { 0 };
     SysMem    eop_sys  {};  uint64_t eop_bus  { 0 };
     SysMem    wb_sys   {};  uint64_t wb_bus   { 0 };  void *wb_cpu   { nullptr };
 
@@ -952,10 +955,17 @@ struct ComputeQueue {
 kern_return_t cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc,
                                      ComputeQueue &cq, uint32_t pipe, uint32_t queue);
 
+inline uint64_t cp_compute_mqd_mc(const ComputeQueue &cq) {
+    return cq.mqd_mc ? cq.mqd_mc : cq.mqd_bus;
+}
+
 // gfx_v12_0_compute_mqd_init: fill the v12_compute_mqd in cq.mqd_cpu.
 // hqd_active stays 0 — for a MES-mapped queue upstream sets it only for KIQ
 // (amdgpu_ring_to_mqd_prop: prop->hqd_active = type == KIQ).
 kern_return_t cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq);
+
+// Copy the built MQD shadow into BAR0 VRAM and flush HDP (no-op on GART fallback).
+kern_return_t cp_compute_mqd_publish(const DeviceContext &dev, ComputeQueue &cq);
 
 // amdgpu_mes_map_legacy_queue with queue_type COMPUTE. Sets cq.mapped.
 kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq,

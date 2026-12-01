@@ -2672,6 +2672,23 @@ cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc, ComputeQueue &cq,
     if (r != kIOReturnSuccess) return r;
     cq.mqd_cpu = cpu;
 
+    VRAMAllocation vramMqd {};
+    if (gmc.vram_alloc.alloc(kGFX_MQDPageBytes, kASPageSize, &vramMqd)) {
+        if (vramMqd.gpu_va >= gmc.vram_start &&
+            bar0_range_ok(dev, vramMqd.gpu_va - gmc.vram_start, kGFX_MQDPageBytes)) {
+            cq.mqd_vram     = vramMqd;
+            cq.mqd_vram_off = vramMqd.gpu_va - gmc.vram_start;
+            cq.mqd_mc       = vramMqd.gpu_va;
+        } else {
+            gmc.vram_alloc.free(vramMqd);
+            cq.mqd_mc = cq.mqd_bus;
+            CP_LOG("kcq mqd: GART (VRAM unavailable)");
+        }
+    } else {
+        cq.mqd_mc = cq.mqd_bus;
+        CP_LOG("kcq mqd: GART (VRAM unavailable)");
+    }
+
     r = cp_alloc_dma_block(dev, gmc, ComputeMqdOff::kMecHpdBytes, "kcq eop", &cq.eop_sys, &cq.eop_bus, &cpu);
     if (r != kIOReturnSuccess) return r;
 
@@ -2696,10 +2713,11 @@ cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc, ComputeQueue &cq,
     cq.inited = true;
 
     CP_LOG("compute queue: me=%u pipe=%u queue=%u doorbell=%#x | ring_mc=%#llx (%u dw) "
-           "mqd_mc=%#llx eop_mc=%#llx wb_mc=%#llx",
+           "mqd_mc=%#llx (%s) eop_mc=%#llx wb_mc=%#llx",
            cq.me, cq.pipe, cq.queue, cq.doorbell_index,
            (unsigned long long)cq.ring_bus, cq.ring_size_dwords,
-           (unsigned long long)cq.mqd_bus, (unsigned long long)cq.eop_bus,
+           (unsigned long long)cq.mqd_mc, cq.mqd_vram.size != 0 ? "vram" : "gart",
+           (unsigned long long)cq.eop_bus,
            (unsigned long long)cq.wb_bus);
     return kIOReturnSuccess;
 }
@@ -2707,7 +2725,7 @@ cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc, ComputeQueue &cq,
 void
 cp_compute_queue_release(GMCContext &gmc, ComputeQueue &cq)
 {
-    (void)gmc;
+    if (cq.mqd_vram.size != 0) gmc.vram_alloc.free(cq.mqd_vram);
     sysmem_free(cq.ring_sys); sysmem_free(cq.mqd_sys);
     sysmem_free(cq.eop_sys);  sysmem_free(cq.wb_sys);
     cq = ComputeQueue{};
@@ -2750,8 +2768,9 @@ cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq)
     m[M::cp_hqd_pq_wptr_lo]      = 0;
     m[M::cp_hqd_pq_wptr_hi]      = 0;
 
-    m[M::cp_mqd_base_addr_lo] = (uint32_t)(cq.mqd_bus & 0xfffffffcull);
-    m[M::cp_mqd_base_addr_hi] = (uint32_t)(cq.mqd_bus >> 32);
+    const uint64_t mqdMc = cp_compute_mqd_mc(cq);
+    m[M::cp_mqd_base_addr_lo] = (uint32_t)(mqdMc & 0xfffffffcull);
+    m[M::cp_mqd_base_addr_hi] = (uint32_t)(mqdMc >> 32);
     tmp = M::kDefault_CP_MQD_CONTROL;
     tmp = REG_SET_FIELD(tmp, CP_MQD_CONTROL, VMID, 0);
     m[M::cp_mqd_control] = tmp;
@@ -2808,13 +2827,24 @@ cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq)
     CP_LOG("compute_mqd_init: mqd_mc=%#llx pq_base=%08x_%08x (ring %#llx >> 8) "
            "pq_control=%#010x (qsize=%u rptr_blk=9) doorbell_ctrl=%#010x (idx %#x) "
            "eop=%08x_%08x eop_control=%#010x persistent=%#010x ib_control=%#010x quantum=%#010x",
-           (unsigned long long)cq.mqd_bus,
+           (unsigned long long)mqdMc,
            m[M::cp_hqd_pq_base_hi], m[M::cp_hqd_pq_base_lo],
            (unsigned long long)cq.ring_bus, m[M::cp_hqd_pq_control], log2dw - 1u,
            m[M::cp_hqd_pq_doorbell_control], cq.doorbell_index,
            m[M::cp_hqd_eop_base_addr_hi], m[M::cp_hqd_eop_base_addr_lo],
            m[M::cp_hqd_eop_control], m[M::cp_hqd_persistent_state],
            m[M::cp_hqd_ib_control], m[M::cp_hqd_quantum]);
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+cp_compute_mqd_publish(const DeviceContext &dev, ComputeQueue &cq)
+{
+    if (!cq.inited || cq.mqd_cpu == nullptr) return kIOReturnNotReady;
+    if (cq.mqd_vram.size == 0) return kIOReturnSuccess;
+    if (!bar0_range_ok(dev, cq.mqd_vram_off, kGFX_MQDPageBytes)) return kIOReturnBadArgument;
+    bar0_memcpy_to_vram(dev, cq.mqd_vram_off, cq.mqd_cpu, kGFX_MQDPageBytes);
+    amdgpu_hdp_flush(dev);
     return kIOReturnSuccess;
 }
 
@@ -2829,19 +2859,20 @@ cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext 
     sysmem_wmb();
     amdgpu_hdp_flush(dev);
 
+    const uint64_t mqdMc = cp_compute_mqd_mc(cq);
     MESAddQueueInput in;
     memset(&in, 0, sizeof(in));
     in.queue_type      = kMESQueueType_COMPUTE;
     in.pipe_id         = cq.pipe;
     in.queue_id        = cq.queue;
     in.doorbell_offset = cq.doorbell_index;
-    in.mqd_addr        = cq.mqd_bus;
+    in.mqd_addr        = mqdMc;
     in.wptr_addr       = cq.wptr_gpu_addr;
     in.flags           = kAddQueueFlag_map_legacy_kq;
 
     CP_LOG("compute_queue_map: MES ADD_QUEUE type=COMPUTE pipe=%u queue=%u doorbell=%#x "
            "mqd_mc=%#llx wptr_mc=%#llx", cq.pipe, cq.queue, cq.doorbell_index,
-           (unsigned long long)cq.mqd_bus, (unsigned long long)cq.wptr_gpu_addr);
+           (unsigned long long)mqdMc, (unsigned long long)cq.wptr_gpu_addr);
 
     kern_return_t r = mes_add_hw_queue(dev, mes, in);
     if (r != kIOReturnSuccess) {
@@ -2850,11 +2881,16 @@ cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext 
     }
     cq.mapped = true;
     sysmem_rmb();
-    const volatile uint32_t *m = static_cast<const volatile uint32_t *>(cq.mqd_cpu);
+    auto mqdWord = [&](uint32_t dw) -> uint32_t {
+        if (cq.mqd_vram.size != 0 && bar0_range_ok(dev, cq.mqd_vram_off, kGFX_MQDPageBytes)) {
+            return RBAR0_32(dev, cq.mqd_vram_off + static_cast<uint64_t>(dw) * 4u);
+        }
+        return static_cast<const volatile uint32_t *>(cq.mqd_cpu)[dw];
+    };
     CP_LOG("compute_queue_map: ACKED. MQD now: active=%u rptr=%u wptr=%u/%u dequeue_req=%u",
-           m[ComputeMqdOff::cp_hqd_active], m[ComputeMqdOff::cp_hqd_pq_rptr],
-           m[ComputeMqdOff::cp_hqd_pq_wptr_lo], m[ComputeMqdOff::cp_hqd_pq_wptr_hi],
-           m[ComputeMqdOff::cp_hqd_dequeue_request]);
+           mqdWord(ComputeMqdOff::cp_hqd_active), mqdWord(ComputeMqdOff::cp_hqd_pq_rptr),
+           mqdWord(ComputeMqdOff::cp_hqd_pq_wptr_lo), mqdWord(ComputeMqdOff::cp_hqd_pq_wptr_hi),
+           mqdWord(ComputeMqdOff::cp_hqd_dequeue_request));
     return kIOReturnSuccess;
 }
 

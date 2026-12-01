@@ -1,11 +1,30 @@
+#include "amdgpu_cp.h"
 #include "amdgpu_mes.h"
+#include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 
+namespace {
+amdgpu::MESAddQueueInput gLastAddQueue {};
+unsigned gAddQueueCalls = 0u;
+}
+
 namespace amdgpu {
+void rdna4_logf(const char *, ...) {}
+void sysmem_free(SysMem &) {}
+kern_return_t sysmem_alloc(SysMem &, uint64_t, uint64_t) { return kIOReturnUnsupported; }
+kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t, uint64_t, uint64_t *) {
+    return kIOReturnUnsupported;
+}
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &in) {
+    gLastAddQueue = in;
+    ++gAddQueueCalls;
+    return kIOReturnSuccess;
+}
 #define MES_LOG(...) ((void)0)
 #include "mes_resources_actual.inc"
 #undef MES_LOG
@@ -103,9 +122,70 @@ static unsigned verify_mes_init_order() {
     return fail;
 }
 
+static unsigned verify_kcq_add_queue_mqd_mc() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+    std::array<uint32_t, 0x2000> regs {};
+    std::array<uint8_t, kGFX_MQDPageBytes * 2u> bar0 {};
+    std::array<uint32_t, kGFX_MQDPageBytes / 4u> shadow {};
+
+    DeviceContext dev {};
+    dev.ip.setBase(IPBlock::NBIO, 2, 0x100u);
+    dev.ip.version[static_cast<int>(IPBlock::NBIO)] = {6, 3, 1};
+    regs[0x100u + NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL] = 0x0FE0u * 4u;
+    dev.rmmio = regs.data();
+    dev.rmmioSize = regs.size() * sizeof(uint32_t);
+    dev.bar0 = bar0.data();
+    dev.bar0Size = bar0.size();
+
+    MESContext mes {};
+    mes.pipe[0].inited = true;
+    mes.pipe[0].enabled = true;
+
+    // VRAM MQD: ADD_QUEUE must carry cq.mqd_mc (VRAM), not cq.mqd_bus (GART).
+    ComputeQueue cq {};
+    cq.inited = true;
+    cq.pipe = 0u;
+    cq.queue = 0u;
+    cq.doorbell_index = 0x0006u;
+    cq.mqd_cpu = shadow.data();
+    cq.mqd_bus = 0x00400000ull;
+    cq.mqd_vram = VRAMAllocation{};
+    cq.mqd_vram.gpu_va = 0x8002000000ull;
+    cq.mqd_vram.size = kGFX_MQDPageBytes;
+    cq.mqd_vram_off = 0u;
+    cq.mqd_mc = cq.mqd_vram.gpu_va;
+    cq.wptr_gpu_addr = 0x00500000ull;
+
+    gLastAddQueue = MESAddQueueInput{};
+    gAddQueueCalls = 0u;
+    if (cp_compute_queue_map_mes(dev, cq, mes) != kIOReturnSuccess || gAddQueueCalls != 1u ||
+        gLastAddQueue.mqd_addr != cq.mqd_mc || gLastAddQueue.mqd_addr == cq.mqd_bus ||
+        gLastAddQueue.queue_type != kMESQueueType_COMPUTE) {
+        ++fail;
+        std::printf("FAIL: KCQ ADD_QUEUE must pass mqd_mc=%#llx (got %#llx, bus=%#llx)\n",
+                    (unsigned long long)cq.mqd_mc, (unsigned long long)gLastAddQueue.mqd_addr,
+                    (unsigned long long)cq.mqd_bus);
+    }
+
+    // GART fallback: mqd_vram empty, mqd_mc == mqd_bus.
+    cq.mqd_vram = VRAMAllocation{};
+    cq.mqd_vram_off = 0u;
+    cq.mqd_mc = cq.mqd_bus;
+    gLastAddQueue = MESAddQueueInput{};
+    gAddQueueCalls = 0u;
+    if (cp_compute_queue_map_mes(dev, cq, mes) != kIOReturnSuccess || gAddQueueCalls != 1u ||
+        gLastAddQueue.mqd_addr != cq.mqd_bus) {
+        ++fail;
+        std::printf("FAIL: KCQ GART fallback ADD_QUEUE must pass mqd_bus=%#llx (got %#llx)\n",
+                    (unsigned long long)cq.mqd_bus, (unsigned long long)gLastAddQueue.mqd_addr);
+    }
+    return fail;
+}
+
 int main() {
     const auto resources = amdgpu::queue_resources();
-    unsigned failures = verify_wire_layouts() + verify_mes_init_order();
+    unsigned failures = verify_wire_layouts() + verify_mes_init_order() + verify_kcq_add_queue_mqd_mc();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
     // Reserve queues 0/1 for kernel queues, including our pipe0/queue0.
     for (unsigned pipe = 0; pipe < 8; ++pipe) {

@@ -1,3 +1,5 @@
+#include <array>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -5,9 +7,57 @@
 #include <string>
 #include <vector>
 
+#include "amdgpu_cp.h"
+#include "amdgpu_gmc.h"
 #include "amdgpu_mes.h"
 #include "garnet_hang_recovery_pure.h"
 #include "garnet_multisession_pure.h"
+
+namespace {
+std::vector<std::string> gKcqLogs;
+std::vector<std::vector<uint8_t>> gSysAllocs;
+uint64_t gNextGartMc = 0x10000000ull;
+uint32_t gSysFreeCount = 0u;
+bool gVramFreedBeforeSysFree = false;
+amdgpu::VRAMBumpAllocator *gWatchVramAlloc = nullptr;
+uint64_t gWatchVramFreeBaseline = 0ull;
+}
+
+namespace amdgpu {
+void rdna4_logf(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    gKcqLogs.emplace_back(buf);
+}
+kern_return_t sysmem_alloc(SysMem &out, uint64_t size, uint64_t) {
+    gSysAllocs.emplace_back(static_cast<size_t>(size), 0u);
+    out.cpu = gSysAllocs.back().data();
+    out.md = reinterpret_cast<IOBufferMemoryDescriptor *>(out.cpu);
+    out.bus = 0x20000000ull + static_cast<uint64_t>(gSysAllocs.size()) * 0x10000ull;
+    out.size = size;
+    return kIOReturnSuccess;
+}
+void sysmem_free(SysMem &m) {
+    if (m.cpu != nullptr) {
+        if (gSysFreeCount == 0u && gWatchVramAlloc != nullptr) {
+            gVramFreedBeforeSysFree = (gWatchVramAlloc->bytes_free() == gWatchVramFreeBaseline);
+        }
+        ++gSysFreeCount;
+    }
+    m = SysMem{};
+}
+kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t, uint64_t size, uint64_t *outMc) {
+    *outMc = gNextGartMc;
+    gNextGartMc += ((size + 0xFFFFull) & ~0xFFFFull);
+    return kIOReturnSuccess;
+}
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &) {
+    return kIOReturnSuccess;
+}
+}
 
 namespace {
 
@@ -335,6 +385,102 @@ void test_kcq_isolation_and_budget() {
     }
 }
 
+void test_kcq_vram_mqd_publish_and_reset() {
+    using namespace amdgpu;
+    constexpr uint32_t kFlushReg = 0x0FE0u;
+    std::array<uint32_t, 0x2000> regs {};
+    std::vector<uint8_t> bar0(64u * 1024u, 0xA5u);
+
+    DeviceContext dev {};
+    dev.ip.setBase(IPBlock::NBIO, 2, 0x100u);
+    dev.ip.version[static_cast<int>(IPBlock::NBIO)] = {6, 3, 1};
+    regs[0x100u + NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL] = kFlushReg * 4u;
+    dev.rmmio = regs.data();
+    dev.rmmioSize = regs.size() * sizeof(uint32_t);
+    dev.bar0 = bar0.data();
+    dev.bar0Size = bar0.size();
+
+    // Case 1: VRAM available and inside BAR0 -> alloc places MQD in VRAM, init writes shadow with mqd_mc,
+    // publish copies shadow into BAR0 + flushes HDP, release frees VRAM before sysmem.
+    {
+        GMCContext gmc {};
+        gmc.vram_start = 0x8000000000ull;
+        gmc.vram_alloc.init(gmc.vram_start, bar0.size());
+        const uint64_t freeBefore = gmc.vram_alloc.bytes_free();
+        gKcqLogs.clear();
+
+        ComputeQueue cq {};
+        expect(cp_compute_queue_alloc(dev, gmc, cq, 0u, 0u) == kIOReturnSuccess,
+               "kcq alloc succeeds with BAR0 VRAM");
+        expect(cq.mqd_vram.size >= kGFX_MQDPageBytes, "kcq alloc allocates VRAM MQD");
+        expect(cq.mqd_mc == cq.mqd_vram.gpu_va && cq.mqd_mc != cq.mqd_bus,
+               "kcq mqd_mc points to VRAM allocation, not GART shadow");
+        expect(gmc.vram_alloc.bytes_free() < freeBefore, "VRAM allocator accounts for MQD");
+
+        // Reset -> re-init -> publish ordering: before publish, BAR0 stays poisoned.
+        expect(cp_compute_mqd_init(dev, cq) == kIOReturnSuccess, "kcq mqd_init succeeds");
+        const auto *shadow = static_cast<const uint32_t *>(cq.mqd_cpu);
+        const uint64_t shadowBase =
+            static_cast<uint64_t>(shadow[ComputeMqdOff::cp_mqd_base_addr_lo]) |
+            (static_cast<uint64_t>(shadow[ComputeMqdOff::cp_mqd_base_addr_hi]) << 32);
+        expect_u("shadow MQD base addr encodes mqd_mc", shadowBase, cq.mqd_mc);
+        const uint64_t vramOff = cq.mqd_vram.gpu_va - gmc.vram_start;
+        expect(bar0[vramOff] == 0xA5u, "BAR0 VRAM untouched before cp_compute_mqd_publish");
+
+        regs[kFlushReg] = 0xDEADBEEFu;
+        expect(cp_compute_mqd_publish(dev, cq) == kIOReturnSuccess, "kcq mqd_publish succeeds");
+        expect(std::memcmp(bar0.data() + vramOff, cq.mqd_cpu, kGFX_MQDPageBytes) == 0,
+               "BAR0 VRAM matches shadow MQD byte-for-byte after publish");
+        expect(regs[kFlushReg] == 0u, "cp_compute_mqd_publish issues HDP flush");
+
+        // Release frees VRAM MQD before sysmem.
+        gSysFreeCount = 0u;
+        gVramFreedBeforeSysFree = false;
+        gWatchVramAlloc = &gmc.vram_alloc;
+        gWatchVramFreeBaseline = freeBefore;
+        cp_compute_queue_release(gmc, cq);
+        gWatchVramAlloc = nullptr;
+        expect(gVramFreedBeforeSysFree, "release frees VRAM MQD before sysmem frees");
+        expect_u("VRAM allocator fully restored on release", gmc.vram_alloc.bytes_free(), freeBefore);
+    }
+
+    // Case 2: VRAM unavailable -> GART fallback with visible log; reset/re-init/publish keeps GART MC.
+    {
+        GMCContext gmc {};
+        gmc.vram_start = 0x8000000000ull;
+        gmc.vram_alloc.init(gmc.vram_start, 0u); // empty pool -> VRAM unavailable
+        gKcqLogs.clear();
+        std::fill(bar0.begin(), bar0.end(), 0x5Au);
+
+        ComputeQueue cq {};
+        expect(cp_compute_queue_alloc(dev, gmc, cq, 0u, 0u) == kIOReturnSuccess,
+               "kcq alloc falls back to GART when VRAM unavailable");
+        expect(cq.mqd_vram.size == 0u, "fallback leaves mqd_vram empty");
+        expect_u("fallback sets mqd_mc == mqd_bus", cq.mqd_mc, cq.mqd_bus);
+        bool sawFallbackLog = false;
+        for (const auto &line : gKcqLogs) {
+            if (line.find("kcq mqd: GART (VRAM unavailable)") != std::string::npos) {
+                sawFallbackLog = true;
+                break;
+            }
+        }
+        expect(sawFallbackLog, "VRAM unavailable fallback emits visible CP_LOG");
+
+        expect(cp_compute_mqd_init(dev, cq) == kIOReturnSuccess, "fallback mqd_init succeeds");
+        const auto *shadow = static_cast<const uint32_t *>(cq.mqd_cpu);
+        const uint64_t shadowBase =
+            static_cast<uint64_t>(shadow[ComputeMqdOff::cp_mqd_base_addr_lo]) |
+            (static_cast<uint64_t>(shadow[ComputeMqdOff::cp_mqd_base_addr_hi]) << 32);
+        expect_u("fallback shadow MQD base addr keeps GART MC", shadowBase, cq.mqd_bus);
+
+        regs[kFlushReg] = 0xCAFEBABEu;
+        expect(cp_compute_mqd_publish(dev, cq) == kIOReturnSuccess, "fallback mqd_publish is a no-op");
+        expect(regs[kFlushReg] == 0xCAFEBABEu && bar0[0] == 0x5Au,
+               "fallback mqd_publish touches neither BAR0 nor HDP flush");
+        cp_compute_queue_release(gmc, cq);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +488,7 @@ int main() {
     test_kcq_stall_decision();
     test_kcq_recover_state_machine();
     test_kcq_isolation_and_budget();
+    test_kcq_vram_mqd_publish_and_reset();
     std::printf("garnet_kcq_reset: %d checks, %d failed\n", gRun, gFail);
     return gFail == 0 ? 0 : 1;
 }

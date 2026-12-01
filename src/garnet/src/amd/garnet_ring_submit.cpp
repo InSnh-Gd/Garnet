@@ -860,6 +860,7 @@ static bool kcq_recover(const rdna4native::g2::Guilty &g, Session *gs) {
         }
         bool init_mqd() {
             mqdRc = cp_compute_mqd_init(dev, cq);
+            if (mqdRc == kIOReturnSuccess) mqdRc = cp_compute_mqd_publish(dev, cq);
             return mqdRc == kIOReturnSuccess;
         }
         bool remap_queue() {
