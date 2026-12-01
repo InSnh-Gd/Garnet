@@ -1,3 +1,18 @@
+Scope notice:
+
+New Garnet kernel extension code in src/garnet/ is licensed under the MIT
+License in the top-level LICENSE file.
+
+Surviving files under src/garnet/ derived from the predecessor Navi48 /
+Cobalt64 kernel extension remain subject to the BSD 3-Clause License below,
+and src/garnet/src/ipdiscovery.{hpp,cpp} (derived from RDNA4FB) remain under
+the RDNA4FB BSD 3-Clause License in src/garnet/NOTICE and
+third-party/THIRD-PARTY-LICENSES.txt. Other third-party components under
+src/garnet/ (mac-amdgpu, AMD DML2.1, and LLVM compiler-rt softfloat) retain
+their own licenses as listed in third-party/THIRD-PARTY-LICENSES.txt.
+
+==========================================================================
+
 BSD 3-Clause License
 
 Copyright (c) 2026 the Navi48 project

@@ -1,11 +1,13 @@
-Third-party licence texts for code this project adapts or links against.
-The project's own licence is in the top-level LICENSE file.
+Third-party and predecessor licence texts for code this project adapts,
+vendors, or links against. The project's own licence is in the top-level
+LICENSE file.
 
 ==========================================================================
 RDNA4FB (BSD 3-Clause)  https://github.com/somestupidgirl/RDNA4FB
-src/rdna4-bringup/src/ipdiscovery.{hpp,cpp} are used from it with their
-headers retained; the kext reuses its approach to BAR5 mapping, indirect
-VRAM access and on-die IP discovery.
+src/garnet/src/ipdiscovery.{hpp,cpp} are derived from RDNA4FB (including
+the historical 7aa397b522e335ed5607f601a64e4a3a401dfa9a reference); the kext
+reuses its approach to BAR5 mapping, indirect VRAM access, and on-die IP
+discovery.
 ==========================================================================
 BSD 3-Clause License
 
@@ -36,46 +38,11 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-==========================================================================
-The historical `7aa397b522e335ed5607f601a64e4a3a401dfa9a` reference in RDNA4FB
-remains covered by the same BSD 3-Clause terms:
-
-BSD 3-Clause License
-
-Copyright (c) 2026 Sunneva N. Mariu <sunnevanattsol@gmail.com>
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-==========================================================================
 
 ==========================================================================
 mac-amdgpu (MIT)  https://github.com/lemonade-sdk/mac-amdgpu
-The GPU IP-block bring-up sequences in src/rdna4-bringup/src/amd are
-derived from it.
+The GPU IP-block bring-up sequences in src/garnet/src/amd are derived from
+it.
 ==========================================================================
 MIT License
 
@@ -101,11 +68,11 @@ SOFTWARE.
 
 ==========================================================================
 Linux amdgpu register headers (MIT, Copyright Advanced Micro Devices, Inc.)
-src/dcn41/dcn41_regs.h and the register tables under src/rdna4-bringup/
-src/amd are generated from or cross-checked against the register headers
-of the Linux kernel's drivers/gpu/drm/amd (the asic_reg headers carry the
-MIT licence below). The Linux driver sources themselves (GPL-2.0) are used
-as documentation only and are not copied.
+src/dcn41/dcn41_regs.h and the register tables under src/garnet/src/amd
+are generated from or cross-checked against the register headers of the
+Linux kernel's drivers/gpu/drm/amd (the asic_reg headers carry the MIT
+licence below). The Linux driver sources themselves (GPL-2.0) are used as
+documentation only and are not copied.
 ==========================================================================
 Copyright (c) Advanced Micro Devices, Inc.
 
@@ -126,6 +93,100 @@ THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
 OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
+
+==========================================================================
+AMD DML2.1 display mode library (MIT)
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+Reference upstream commit: 9437ee8b6cf607e883b36e44bd755968daaebd48
+(`drivers/gpu/drm/amd/display/dc/dml2_0/dml21` and
+`drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h`)
+
+src/garnet/src/dcn/dml21/ vendors AMD's MIT-licensed DCN 4.01 DML2.1 solver
+sources, bounding-box headers, and selected FAMS2 DMUB declarations with
+minimal kernel/host portability adjustments (noted in
+src/garnet/src/dcn/dml21/README.md).
+==========================================================================
+Copyright 2019, 2024, 2025 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+==========================================================================
+Apple WebKit VideoToolbox SPI headers (BSD 2-Clause)
+https://github.com/WebKit/WebKit
+src/garnet-vt/spi/CMBaseObjectSPI.h and src/garnet-vt/spi/VTVideoDecoderSPI.h
+carry Apple's BSD 2-Clause declarations for CoreMedia / VideoToolbox decoder
+SPI registration.
+==========================================================================
+Copyright (C) 2020 Apple Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.
+
+==========================================================================
+AMD FidelityFX SDK v1.1.4 (FSR 3.1.4) (MIT)
+https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+Pinned upstream commit: c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
+
+third-party/fidelityfx-fsr3/ pins hashes, build/staging scripts, patches,
+and upstream notices for external FidelityFX SDK builds (SDK sources and
+compiled shaders are not committed to this tree; SPIRV-Reflect is pinned
+separately in REFLECT-SHA256SUMS and staged with its own license).
+==========================================================================
+This file is part of the FidelityFX SDK.
+
+Copyright (C) 2024 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files(the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions :
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ==========================================================================
 Mesa RADV Darwin (MIT)  https://github.com/InSnh-Gd/mesa
@@ -220,4 +281,96 @@ conflicts with the conditions of the GPLv2, you may retroactively and
 prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
+==========================================================================
+
+==========================================================================
+Cobalt64 / Navi48-MacOS (MIT and BSD 3-Clause)
+https://github.com/Almosst-DEV/Cobalt64
+Predecessor attribution for surviving derived files across src/garnet/,
+src/garnet-accel/, src/garnet-metal/, src/dcn41/, and tools/ during Garnet's
+transition to a standalone implementation. Repository-wide derived files
+carry the MIT notice below; surviving predecessor files in src/garnet/ also
+retain the BSD 3-Clause notice below (matching src/garnet/LICENSE).
+==========================================================================
+MIT License
+
+Copyright (c) 2026 Navi48-MacOS contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+BSD 3-Clause License
+
+Copyright (c) 2026 the Navi48 project
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+==========================================================================
+
+==========================================================================
+H-Sami Navi 44 fork (MIT)
+Predecessor MIT attribution for surviving Navi 44 per-chip ASIC-table and
+glossary files (src/garnet/src/amd/amdgpu_asic.{h,cpp},
+src/garnet/tests/asic_rdna4_test.cpp, and GLOSSARY.md) contributed via
+H-Sami's Navi 44 fork of Cobalt64.
+==========================================================================
+MIT License
+
+Copyright (c) 2026 H-Sami
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ==========================================================================
