@@ -11,6 +11,7 @@
 #include "garnet_dumpacl.h"
 #include "garnet_cienv.h"
 #endif
+#include "garnet_xlate_inflight.h"
 #endif
 
 #if !defined(GARNET_SHADER_REQUEST_CAPTURE_ONLY)
@@ -19,9 +20,13 @@
 // ---------------------------------------------------------------------------------------------------------------
 GARNET_INTERNAL NSString *rdna4_sha256hex(NSData *d) {
     unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h);
-    NSMutableString *s = [NSMutableString string];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", h[i]];
-    return s;
+    static const char hex[] = "0123456789abcdef";
+    char buf[CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        buf[i * 2] = hex[h[i] >> 4];
+        buf[i * 2 + 1] = hex[h[i] & 0x0Fu];
+    }
+    return [[NSString alloc] initWithBytes:buf length:sizeof buf encoding:NSASCIIStringEncoding];
 }
 
 // RDNA4_ONCE: one log line per call site per process (no-op stubs are called thousands of times a second by the compositor; moved up in build 6 for the dump helpers)
@@ -195,18 +200,34 @@ static int rdna4x_capture_request(NSString *directory, NSString *sha, NSString *
 
 extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 GARNET_INTERNAL RDNA4XlateState RDNA4XL = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static garnet_xlate_inflight_t rdna4x_inflight = GARNET_XLATE_INFLIGHT_INIT;
 static NSMutableSet<NSString *> *rdna4x_logged, *rdna4x_touched;   // guarded by RDNA4XL.mu
+
+// Throttle full-directory cache scans during shader warmup storms (every 16 writes or 5 s).
+static void rdna4x_maybe_trim_dir(const char *dir) {
+    if (!dir || !dir[0]) return;
+    static _Atomic uint32_t trimWrites;
+    static _Atomic uint64_t lastTrimNs;
+    const uint32_t n = atomic_fetch_add_explicit(&trimWrites, 1u, memory_order_relaxed) + 1u;
+    const uint64_t now = rdna4_now();
+    const uint64_t prev = atomic_load_explicit(&lastTrimNs, memory_order_relaxed);
+    if ((n & 15u) != 0u && prev != 0ull && (now - prev) < 5000000000ULL) return;
+    atomic_store_explicit(&lastTrimNs, now, memory_order_relaxed);
+    (void)rdna4x_trim_dir(dir, RDNA4X_CACHE_CAP);
+}
+
 static BOOL rdna4x_test_inproc(void) { const char *e = garnet_getenv("GARNET_TEST_INPROC", "RDNA4M_TEST_INPROC"); return rdna4_allow() && e && !strcmp(e, "1"); }
 static void rdna4x_gate_read(void) {
+    if (__builtin_expect(__atomic_load_n(&RDNA4XL.gateDone, __ATOMIC_ACQUIRE) != 0, 1)) return;
     pthread_mutex_lock(&RDNA4XL.mu);
     if (!RDNA4XL.gateDone) {
-        RDNA4XL.gateDone = 1;
         struct stat st; const int rc = rdna4_sb_stat(RDNA4X_KILL_FILE, &st), er = errno;
         const int allowSandboxEperm = rdna4_is_ws() || atomic_load(&rdna4_app_admitted);
         RDNA4XL.killed = rdna4x_killed_from_stat_for_app(rc, er, allowSandboxEperm);
         RDNA4XL.envDirty = rdna4x_env_dirty(*_NSGetEnviron());
         if (RDNA4XL.killed) RDNA4LOG_WARN("inproc: kill file " RDNA4X_KILL_FILE " %s: in-process translation is OFF for this process", rc == 0 ? "exists" : "could not be read (fail closed)");
         if (RDNA4XL.envDirty) RDNA4LOG("inproc: a " RDNA4X_ENV_PREFIX "* variable is set: in-process translation is OFF for this process");
+        __atomic_store_n(&RDNA4XL.gateDone, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&RDNA4XL.mu);
 }
@@ -224,6 +245,13 @@ static NSString *rdna4x_v4_xlib_path(void) {
     return rdna4x_xlib_path();
 }
 GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
+    if (__builtin_expect(__atomic_load_n(&RDNA4XL.v4XlibTried, __ATOMIC_ACQUIRE) != 0, 1)) {
+        const rdna4x_v4_xlib *out = RDNA4XL.v4Xlib.h ? &RDNA4XL.v4Xlib : NULL;
+        if (!out && err) {
+            *err = rdna4_err(42, [NSString stringWithUTF8String:RDNA4XL.v4XlibErr[0] ? RDNA4XL.v4XlibErr : "ABI v4 translator unavailable"]);
+        }
+        return out;
+    }
     pthread_mutex_lock(&RDNA4XL.mu);
     if (!RDNA4XL.v4Xlib.h && !RDNA4XL.v4XlibTried) {
         char ebuf[256] = "";
@@ -232,7 +260,7 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
             strlcpy(RDNA4XL.v4XlibErr, ebuf[0] ? ebuf : "failed to load ABI v4 libgarnetxlate", sizeof RDNA4XL.v4XlibErr);
             memset(&RDNA4XL.v4Xlib, 0, sizeof RDNA4XL.v4Xlib);
         }
-        RDNA4XL.v4XlibTried = 1;
+        __atomic_store_n(&RDNA4XL.v4XlibTried, 1, __ATOMIC_RELEASE);
     }
     const rdna4x_v4_xlib *out = RDNA4XL.v4Xlib.h ? &RDNA4XL.v4Xlib : NULL;
     if (!out && err) {
@@ -284,18 +312,20 @@ static void rdna4x_v4_setup_locked(void) {
     const int tier = rdna4x_v4_select_disk_cache(ucd, utd, key, RDNA4XL.v4Dir, sizeof RDNA4XL.v4Dir);
     if (tier == 1 || tier == 2) {
         RDNA4XL.v4DirNS = [NSString stringWithUTF8String:RDNA4XL.v4Dir];
-        RDNA4XL.v4DirState = 1;
+        __atomic_store_n(&RDNA4XL.v4DirState, 1, __ATOMIC_RELEASE);
         RDNA4LOG("inproc v4: enabled for %s; cache %s (key %s); pure-Rust AIR ingestion (no libLLVM)",
                  getprogname(), RDNA4XL.v4Dir, key);
         return;
     }
     strlcpy(RDNA4XL.v4Dir, RDNA4X_MEMCACHE_DIR, sizeof RDNA4XL.v4Dir);
     RDNA4XL.v4DirNS = nil;
-    RDNA4XL.v4DirState = 2;
+    __atomic_store_n(&RDNA4XL.v4DirState, 2, __ATOMIC_RELEASE);
     RDNA4LOG("inproc v4: enabled for %s (disk cache denied; bounded %u MiB v4 memory cache, key %s)",
              getprogname(), (unsigned)(RDNA4X_MEMCACHE_CAP >> 20), key);
 }
 static int rdna4x_v4_ensure_setup(void) {
+    const int fastSt = __atomic_load_n(&RDNA4XL.v4DirState, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fastSt > 0, 1)) return fastSt;
     if (!rdna4x_active()) return -1;
     if (!rdna4_radv_open(NULL)) return -1;
     if (!rdna4x_v4_ensure_xlib(NULL)) return -1;
@@ -312,10 +342,7 @@ static int rdna4x_v4_ensure_setup(void) {
 }
 GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
     if (rdna4x_v4_ensure_setup() != 1) return nil;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    NSString *r = RDNA4XL.v4DirState == 1 ? RDNA4XL.v4DirNS : nil;
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    return r;
+    return RDNA4XL.v4DirNS;
 }
 GARNET_INTERNAL BOOL rdna4x_v4_memcache_active(void) {
     const int st = rdna4x_v4_ensure_setup();
@@ -362,10 +389,12 @@ static int rdna4x_sb_probe_fn(void *ctx) {
     return sandbox_check(getpid(), NULL, 0);
 }
 GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
+    if (__builtin_expect(__atomic_load_n(&RDNA4XL.sandboxedLatched, __ATOMIC_ACQUIRE) != 0, 1))
+        return YES;
     pthread_mutex_lock(&RDNA4XL.mu);
     int next = 0;
     const int sb = rdna4g_sb_check_latch(RDNA4XL.sandboxedLatched, rdna4x_sb_probe_fn, NULL, &next);
-    if (next) RDNA4XL.sandboxedLatched = 1;
+    if (next) __atomic_store_n(&RDNA4XL.sandboxedLatched, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&RDNA4XL.mu);
     return sb != 0;
 }
@@ -695,9 +724,39 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
     if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
         return YES;
     }
+
+    uint32_t inflightSlot = UINT32_MAX;
+    char peerErr[GARNET_XLATE_ERR_MAX] = "";
+    const int inflightRole = garnet_xlate_inflight_begin(&rdna4x_inflight, 'S', sha.UTF8String,
+                                                         peerErr, sizeof peerErr, &inflightSlot);
+    if (inflightRole == GARNET_XLATE_FOLLOWER_OK) return YES;
+    if (inflightRole == GARNET_XLATE_FOLLOWER_FAIL) {
+        NSString *reason = peerErr[0] ? [NSString stringWithUTF8String:peerErr] : @"ABI v4 translation failed";
+        rdna4x_translation_error(error, role, name, sha, RDNA4X_E_REFUSED, reason);
+        return NO;
+    }
+    const BOOL isLeader = (inflightRole == GARNET_XLATE_LEADER);
+    if (!useMem) {
+        char spvp[RDNA4X_PATH_MAX], metap[RDNA4X_PATH_MAX]; struct stat sb;
+        if (rdna4x_file_path(spvp, sizeof spvp, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_SPV) &&
+            stat(spvp, &sb) == 0 && S_ISREG(sb.st_mode) &&
+            rdna4x_file_path(metap, sizeof metap, dir.fileSystemRepresentation, sha.UTF8String, RDNA4X_EXT_META)) {
+            NSData *mdata = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metap]];
+            if (mdata.length && rdna4x_v4_meta_is_compatible((const char *)mdata.bytes, mdata.length, 0)) {
+                if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
+                return YES;
+            }
+        }
+    }
+    if (rdna4x_v4_memcache_lookup(sha, NULL, NULL, NULL)) {
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
+        return YES;
+    }
+
     rdna4x_memcache_t *mc = RDNA4XL.v4MemcacheInit ? &RDNA4XL.v4Memcache : NULL;
     if (rdna4x_try_matmul2d_prepass(role, name, sha, bc, lk, rasterSamples, dir, mc)) {
-        if (!useMem) (void)rdna4x_trim_dir(dir.fileSystemRepresentation, RDNA4X_CACHE_CAP);
+        if (!useMem) rdna4x_maybe_trim_dir(dir.fileSystemRepresentation);
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
         return YES;
     }
 
@@ -707,6 +766,7 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
     NSUInteger ntot = nd + nl + ni;
     rdna4x_v4_linked_t *linked = ntot ? (rdna4x_v4_linked_t *)calloc(ntot, sizeof *linked) : NULL;
     if (ntot && !linked) {
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, "out of memory preparing ABI v4 linked modules");
         rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"out of memory preparing ABI v4 linked modules");
         return NO;
     }
@@ -774,16 +834,19 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples(id fn, const char *role, u
     free(linked);
     const double ms = (double)(rdna4_now() - t0) / 1e6;
     if (spawnRc != 0) {
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, "failed to spawn ABI v4 worker thread");
         rdna4x_translation_error(error, role, name, sha, RDNA4X_E_IO, @"failed to spawn ABI v4 worker thread");
         return NO;
     }
     if (work.rc == 0) {
-        if (!useMem) (void)rdna4x_trim_dir(dir.fileSystemRepresentation, RDNA4X_CACHE_CAP);
+        if (!useMem) rdna4x_maybe_trim_dir(dir.fileSystemRepresentation);
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
         RDNA4LOG("inproc v4 OK %s '%s' %s: translated in %.0f ms (linked=%lu)",
                  role, name.UTF8String, sha.UTF8String, ms, (unsigned long)li);
         return YES;
     }
     NSString *reason = [NSString stringWithUTF8String:work.err[0] ? work.err : "ABI v4 translation failed"];
+    if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, reason.UTF8String);
     pthread_mutex_lock(&RDNA4XL.mu);
     if (!rdna4x_logged) rdna4x_logged = [NSMutableSet set];
     const BOOL firstLog = ![rdna4x_logged containsObject:sha]; if (firstLog) [rdna4x_logged addObject:sha];
@@ -1006,6 +1069,18 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         return NO;
     }
 
+    static NSMutableDictionary<NSString *, NSArray<NSData *> *> *v4RenderMem = nil;
+    static os_unfair_lock v4RenderMemLock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&v4RenderMemLock);
+    NSArray<NSData *> *memHit = v4RenderMem[rshaNS];
+    os_unfair_lock_unlock(&v4RenderMemLock);
+    if (memHit && memHit.count >= 2) {
+        if (outVSpv) *outVSpv = memHit[0];
+        if (outMetaData) *outMetaData = memHit[1];
+        if (outFSpv) *outFSpv = memHit.count > 2 ? memHit[2] : nil;
+        return YES;
+    }
+
     // Check bundled spvcache, user v4 cache, and side dir; cleanly ignore legacy v3 or corrupt entries.
     for (NSString *candDir in rdna4_spv_dirs()) {
         NSString *vp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".v.spv"]];
@@ -1018,23 +1093,17 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
             (!ffn || (cf.length >= 20 && !(cf.length & 3))) &&
             rdna4x_v4_meta_is_compatible((const char *)cm.bytes, cm.length, 0)) {
             rdna4x_touch_hit(vp, rshaNS);
+            NSArray<NSData *> *entry = cf ? @[ cv, cm, cf ] : @[ cv, cm ];
+            os_unfair_lock_lock(&v4RenderMemLock);
+            if (!v4RenderMem) v4RenderMem = [NSMutableDictionary dictionary];
+            if (v4RenderMem.count < 256u && !v4RenderMem[rshaNS]) v4RenderMem[rshaNS] = entry;
+            os_unfair_lock_unlock(&v4RenderMemLock);
             if (outVSpv) *outVSpv = cv;
             if (outFSpv) *outFSpv = cf;
             if (outMetaData) *outMetaData = cm;
             RDNA4LOG("v4 render cache hit %s (%lu/%lu B)", rsha, (unsigned long)cv.length, (unsigned long)cf.length);
             return YES;
         }
-    }
-
-    static NSMutableDictionary<NSString *, NSArray<NSData *> *> *v4RenderMem = nil;
-    pthread_mutex_lock(&RDNA4XL.mu);
-    NSArray<NSData *> *memHit = v4RenderMem[rshaNS];
-    pthread_mutex_unlock(&RDNA4XL.mu);
-    if (memHit && memHit.count >= 2) {
-        if (outVSpv) *outVSpv = memHit[0];
-        if (outMetaData) *outMetaData = memHit[1];
-        if (outFSpv) *outFSpv = memHit.count > 2 ? memHit[2] : nil;
-        return YES;
     }
 
     if (!rdna4x_active()) {
@@ -1047,6 +1116,53 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         if (err) *err = rdna4_err(42, @"render pipeline linked/binary functions require garnetx_v4_translate_render_linked");
         return NO;
     }
+
+    uint32_t inflightSlot = UINT32_MAX;
+    char peerErr[GARNET_XLATE_ERR_MAX] = "";
+    const int inflightRole = garnet_xlate_inflight_begin(&rdna4x_inflight, 'R', rsha,
+                                                         peerErr, sizeof peerErr, &inflightSlot);
+    if (inflightRole == GARNET_XLATE_FOLLOWER_OK) {
+        os_unfair_lock_lock(&v4RenderMemLock);
+        NSArray<NSData *> *hit = v4RenderMem[rshaNS];
+        os_unfair_lock_unlock(&v4RenderMemLock);
+        if (hit && hit.count >= 2) {
+            if (outVSpv) *outVSpv = hit[0];
+            if (outMetaData) *outMetaData = hit[1];
+            if (outFSpv) *outFSpv = hit.count > 2 ? hit[2] : nil;
+            return YES;
+        }
+        for (NSString *candDir in rdna4_spv_dirs()) {
+            NSString *vp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".v.spv"]];
+            NSString *fp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".f.spv"]];
+            NSString *mp = [candDir stringByAppendingPathComponent:[rshaNS stringByAppendingString:@".meta.json"]];
+            NSData *cv = [NSData dataWithContentsOfFile:vp];
+            NSData *cm = [NSData dataWithContentsOfFile:mp];
+            NSData *cf = ffn ? [NSData dataWithContentsOfFile:fp] : nil;
+            if (cv.length >= 20 && !(cv.length & 3) && cm.length > 0 &&
+                (!ffn || (cf.length >= 20 && !(cf.length & 3))) &&
+                rdna4x_v4_meta_is_compatible((const char *)cm.bytes, cm.length, 0)) {
+                if (outVSpv) *outVSpv = cv;
+                if (outFSpv) *outFSpv = cf;
+                if (outMetaData) *outMetaData = cm;
+                return YES;
+            }
+        }
+    } else if (inflightRole == GARNET_XLATE_FOLLOWER_FAIL) {
+        if (err) *err = rdna4_err(42, [NSString stringWithUTF8String:peerErr[0] ? peerErr : "ABI v4 render translation failed"]);
+        return NO;
+    }
+    const BOOL isLeader = (inflightRole == GARNET_XLATE_LEADER);
+    os_unfair_lock_lock(&v4RenderMemLock);
+    memHit = v4RenderMem[rshaNS];
+    os_unfair_lock_unlock(&v4RenderMemLock);
+    if (memHit && memHit.count >= 2) {
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
+        if (outVSpv) *outVSpv = memHit[0];
+        if (outMetaData) *outMetaData = memHit[1];
+        if (outFSpv) *outFSpv = memHit.count > 2 ? memHit[2] : nil;
+        return YES;
+    }
+
     RDNA4LOG("render pipeline: not in the bundle's spvcache (%s); trying the in-process translation", rsha);
 
     rdna4x_v4_linked_t *vLinked = NULL, *fLinked = NULL;
@@ -1054,6 +1170,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     if (!rdna4x_v4_collect_linked(vlk, &vLinked, &nVLinked) ||
         !rdna4x_v4_collect_linked(flk, &fLinked, &nFLinked)) {
         free(vLinked); free(fLinked);
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, "out of memory preparing ABI v4 render linked modules");
         if (err) *err = rdna4_err(42, @"out of memory preparing ABI v4 render linked modules");
         return NO;
     }
@@ -1076,6 +1193,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     free(vLinked); free(fLinked);
     const double ms = (double)(rdna4_now() - t0) / 1e6;
     if (spawnRc != 0) {
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, "failed to spawn ABI v4 render worker thread");
         if (err) *err = rdna4_err(42, @"failed to spawn ABI v4 render worker thread");
         return NO;
     }
@@ -1085,6 +1203,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
         if (work.vSpv) xlib->freep(work.vSpv, work.vSpvLen);
         if (work.fSpv) xlib->freep(work.fSpv, work.fSpvLen);
         if (work.meta) xlib->freep(work.meta, work.metaLen);
+        if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 0, why.UTF8String);
         RDNA4LOG_ERR("inproc v4 render FAIL '%s'/'%s' %s: code %d: %s",
                      vname.UTF8String ?: "?", fname.UTF8String ?: "(none)", rsha, work.rc, why.UTF8String);
         if (err) *err = rdna4_err(42, why);
@@ -1097,6 +1216,12 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
     if (work.fSpv) xlib->freep(work.fSpv, work.fSpvLen);
     xlib->freep(work.meta, work.metaLen);
 
+    NSArray<NSData *> *memEntry = fData ? @[ vData, mData, fData ] : @[ vData, mData ];
+    os_unfair_lock_lock(&v4RenderMemLock);
+    if (!v4RenderMem) v4RenderMem = [NSMutableDictionary dictionary];
+    if (v4RenderMem.count < 256u && !v4RenderMem[rshaNS]) v4RenderMem[rshaNS] = memEntry;
+    os_unfair_lock_unlock(&v4RenderMemLock);
+
     NSString *dir = rdna4x_v4_user_dir();
     if (dir) {
         char pbuf[RDNA4X_PATH_MAX];
@@ -1107,15 +1232,9 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(
             (void)rdna4x_write_atomic(pbuf, fData.bytes, fData.length);
         if (snprintf(pbuf, sizeof pbuf, "%s/%s.v.spv", ds, rsha) < (int)sizeof pbuf)
             (void)rdna4x_write_atomic(pbuf, vData.bytes, vData.length);
-        (void)rdna4x_trim_dir(ds, RDNA4X_CACHE_CAP);
-    } else {
-        pthread_mutex_lock(&RDNA4XL.mu);
-        if (!v4RenderMem) v4RenderMem = [NSMutableDictionary dictionary];
-        if (v4RenderMem.count < 256u) {
-            v4RenderMem[rshaNS] = fData ? @[ vData, mData, fData ] : @[ vData, mData ];
-        }
-        pthread_mutex_unlock(&RDNA4XL.mu);
+        rdna4x_maybe_trim_dir(ds);
     }
+    if (isLeader) garnet_xlate_inflight_finish(&rdna4x_inflight, inflightSlot, 1, NULL);
     RDNA4LOG("inproc v4 render OK '%s'/'%s' %s: translated in %.0f ms (%lu/%lu B)",
              vname.UTF8String ?: "?", fname.UTF8String ?: "(none)", rsha, ms,
              (unsigned long)vData.length, (unsigned long)fData.length);

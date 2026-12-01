@@ -371,12 +371,19 @@ static inline garnet_seg_barrier_plan_t garnet_managed_post_transfer_barrier_pla
     BOOL _hasDispAtt, _cleanFastOk, _resClean;
     VkPrimitiveTopology _lastTopo;
     uint32_t _vbDirtyMask;
+    uint32_t _vSet0DirtyMask, _fSet0DirtyMask;
+    __unsafe_unretained id _lastDSS;
     VkBuffer _boundIBuf;
     VkDeviceSize _boundIOff;
     VkIndexType _boundIType;
     uint64_t _handlesSnapCBId, _handlesSnapSegSer;
     __unsafe_unretained id _snapBaseHandles, _snapFetchHandles;
     VkPipelineLayout _v4BindlessLayout, _v4Set0Layout;
+    BOOL _boundPushValid;
+    VkPipelineLayout _boundPushLayout;
+    VkShaderStageFlags _boundPushStageMask;
+    uint32_t _boundPushOff, _boundPushSize;
+    uint8_t _boundPush[RDNA4X_V4_MAX_PUSH_BYTES];
 }
 - (instancetype)initWithCommandBuffer:(id)cb descriptor:(MTLRenderPassDescriptor *)d;
 - (RDNA4RenderScratch *)rdna4EnsureScratch;

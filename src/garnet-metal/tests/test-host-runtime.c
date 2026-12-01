@@ -20,6 +20,8 @@
 #include "garnet_res_complete.h"
 #include "garnet_ioalias.h"
 #include "garnet_managed_dirty.h"
+#include "garnet_render_pso_cache.h"
+#include "garnet_xlate_inflight.h"
 #define GARNET_COMMANDS_BARRIER_PURE_ONLY 1
 #include "garnet_commands_internal.h"
 
@@ -1560,6 +1562,248 @@ static void suite_managed_dualcopy(void) {
           out[0].offset == 100ULL && out[0].length == 425ULL && d.count == 0u);
 }
 
+static void rpso_make_base_key(garnet_render_pso_key_t *k, uint32_t seed) {
+    garnet_render_pso_key_init(k, 0x1000ULL + (uint64_t)seed);
+    memset(k->vsha, 'a', 64u);
+    k->vsha[0] = (char)('a' + (seed % 16u));
+    memset(k->fsha, 'b', 64u);
+    k->fsha[0] = (char)('a' + ((seed + 3u) % 16u));
+    k->has_frag = 1u;
+    garnet_render_pso_copy_str(k->vname, sizeof k->vname, "vs_main");
+    garnet_render_pso_copy_str(k->fname, sizeof k->fname, "fs_main");
+    k->raster_enabled = 1u;
+    k->sample_count = 1u;
+    k->max_amp = 1u;
+    k->depth_pf = 252u;
+    k->stencil_pf = 0u;
+    garnet_render_pso_set_color(k, 0u, 80u, 0xFu, 1u, 4u, 5u, 0u, 1u, 5u, 0u);
+    k->nattrs = 1u;
+    k->attrs[0] = (garnet_rpso_vattr_t){ .format = 30u, .offset = 0u, .attribute_index = 0u, .buffer_index = 0u };
+    k->nlayouts = 1u;
+    k->layouts[0] = (garnet_rpso_vlayout_t){ .stride = 32u, .step_rate = 1u, .buffer_index = 0u, .step_function = 1u };
+    garnet_render_pso_key_finalize(k);
+}
+
+static void suite_render_pso_cache(void) {
+    garnet_render_pso_cache_t *c = calloc(1, sizeof *c);
+    CHECK("rpso cache alloc", c != NULL);
+    if (!c) return;
+
+    garnet_render_pso_key_t base;
+    rpso_make_base_key(&base, 0u);
+    void *evicted = (void *)0x1;
+    CHECK("rpso miss on empty", garnet_render_pso_cache_get(c, &base) == NULL);
+    garnet_render_pso_cache_put(c, &base, (void *)(uintptr_t)0xA001u, &evicted);
+    CHECK("rpso hit after put and no eviction",
+          evicted == NULL && garnet_render_pso_cache_get(c, &base) == (void *)(uintptr_t)0xA001u);
+
+    // Every pipeline-affecting field must produce a miss when mutated.
+    garnet_render_pso_key_t mod;
+    mod = base; mod.dev_ptr ^= 1ULL; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso dev_ptr sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.vsha[63] ^= 1; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso vsha sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.fsha[63] ^= 1; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso fsha sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.vlsha[0] = '9'; mod.vlink_flags = 1u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso vlink sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.flsha[0] = '9'; mod.flink_flags = 1u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso flink sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.vname[0] = 'V'; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso vname sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.fname[0] = 'F'; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso fname sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.has_label = 1u; garnet_render_pso_copy_str(mod.label, sizeof mod.label, "ui"); garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso label sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.raster_enabled = 0u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso raster_enabled sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.alpha_to_coverage = 1u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso alpha_to_coverage sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.alpha_to_one = 1u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso alpha_to_one sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.sample_count = 4u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso sample_count sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.max_amp = 2u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso max_amp sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.input_topology = 3u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso input_topology sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.depth_pf = 260u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso depth_pf sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.stencil_pf = 253u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso stencil_pf sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; garnet_render_pso_set_color(&mod, 0u, 80u, 0x7u, 1u, 4u, 5u, 0u, 1u, 5u, 0u); garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso write_mask sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; garnet_render_pso_set_color(&mod, 0u, 80u, 0xFu, 1u, 1u, 5u, 0u, 1u, 5u, 0u); garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso blend factor sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.attrs[0].offset = 16u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso vattr sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+    mod = base; mod.layouts[0].stride = 64u; garnet_render_pso_key_finalize(&mod);
+    CHECK("rpso vlayout sensitive", garnet_render_pso_cache_get(c, &mod) == NULL);
+
+    // Hash-collision safety: distinct keys forced to identical hash must never false-hit.
+    mod = base; mod.sample_count = 8u; mod.hash = base.hash;
+    CHECK("rpso hash collision rejected by exact compare", garnet_render_pso_cache_get(c, &mod) == NULL);
+
+    // Disabled blend normalizes blend factors so irrelevant blend factor fields do not miss.
+    garnet_render_pso_key_t nb1 = base, nb2 = base;
+    garnet_render_pso_set_color(&nb1, 0u, 80u, 0xFu, 0u, 1u, 2u, 3u, 4u, 5u, 6u);
+    garnet_render_pso_set_color(&nb2, 0u, 80u, 0xFu, 0u, 9u, 8u, 7u, 6u, 5u, 4u);
+    garnet_render_pso_key_finalize(&nb1);
+    garnet_render_pso_key_finalize(&nb2);
+    garnet_render_pso_cache_put(c, &nb1, (void *)(uintptr_t)0xB002u, &evicted);
+    CHECK("rpso disabled blend normalizes factors",
+          garnet_render_pso_cache_get(c, &nb2) == (void *)(uintptr_t)0xB002u);
+
+    // Overwrite same key returns displaced handle for safe release outside lock.
+    garnet_render_pso_cache_put(c, &base, (void *)(uintptr_t)0xA002u, &evicted);
+    CHECK("rpso overwrite returns old handle",
+          evicted == (void *)(uintptr_t)0xA001u &&
+          garnet_render_pso_cache_get(c, &base) == (void *)(uintptr_t)0xA002u);
+
+    // Fill cache beyond GARNET_RPSO_CACHE_CAP and verify LRU eviction.
+    memset(c, 0, sizeof *c);
+    for (uint32_t i = 0; i < GARNET_RPSO_CACHE_CAP; i++) {
+        garnet_render_pso_key_t k;
+        rpso_make_base_key(&k, i + 100u);
+        garnet_render_pso_cache_put(c, &k, (void *)(uintptr_t)(0x10000u + i), &evicted);
+        CHECK("rpso fill no premature eviction", evicted == NULL);
+    }
+    // Touch entry 0 so entry 1 becomes the LRU victim.
+    garnet_render_pso_key_t k0, k1, kNew;
+    rpso_make_base_key(&k0, 100u);
+    rpso_make_base_key(&k1, 101u);
+    rpso_make_base_key(&kNew, 999u);
+    CHECK("rpso touch entry 0 hits", garnet_render_pso_cache_get(c, &k0) == (void *)(uintptr_t)0x10000u);
+    garnet_render_pso_cache_put(c, &kNew, (void *)(uintptr_t)0x20000u, &evicted);
+    CHECK("rpso evicts LRU victim entry 1 and keeps touched entry 0",
+          evicted == (void *)(uintptr_t)0x10001u &&
+          garnet_render_pso_cache_get(c, &k1) == NULL &&
+          garnet_render_pso_cache_get(c, &k0) == (void *)(uintptr_t)0x10000u &&
+          garnet_render_pso_cache_get(c, &kNew) == (void *)(uintptr_t)0x20000u);
+
+    // Set-0 dirty-mask and push-constant dedupe helpers in garnet_drawcache.h.
+    CHECK("dc v4 set0 skips when only BDA-only slot changed",
+          rdna4dc_v4_set0_needs_bind(1, 0x10u, 0x10u, GARNET_DRAW_DIRTY_VSTAGE,
+                                     (1u << 2), 0u, (1u << 0), (1u << 1), 0) == 0);
+    CHECK("dc v4 set0 binds when set0 slot changed or layout/pipe/pass dirty",
+          rdna4dc_v4_set0_needs_bind(1, 0x10u, 0x10u, GARNET_DRAW_DIRTY_VSTAGE,
+                                     (1u << 0), 0u, (1u << 0), (1u << 1), 0) == 1 &&
+          rdna4dc_v4_set0_needs_bind(1, 0x10u, 0x20u, 0u, 0u, 0u, (1u << 0), 0u, 0) == 1 &&
+          rdna4dc_v4_set0_needs_bind(1, 0x10u, 0x10u, GARNET_DRAW_DIRTY_PIPE, 0u, 0u, (1u << 0), 0u, 0) == 1 &&
+          rdna4dc_v4_set0_needs_bind(1, 0x10u, 0x10u, GARNET_DRAW_DIRTY_PASS, 0u, 0u, 0u, 0u, 1) == 1);
+    const uint8_t pb1[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const uint8_t pb2[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,99 };
+    CHECK("dc push_same matches identical and rejects diffs",
+          rdna4dc_push_same(1, 0x10u, 0x10u, 3u, 3u, 0u, 0u, 16u, 16u, pb1, pb1) == 1 &&
+          rdna4dc_push_same(0, 0x10u, 0x10u, 3u, 3u, 0u, 0u, 16u, 16u, pb1, pb1) == 0 &&
+          rdna4dc_push_same(1, 0x10u, 0x11u, 3u, 3u, 0u, 0u, 16u, 16u, pb1, pb1) == 0 &&
+          rdna4dc_push_same(1, 0x10u, 0x10u, 3u, 3u, 0u, 0u, 16u, 16u, pb1, pb2) == 0);
+    free(c);
+}
+
+typedef struct {
+    garnet_xlate_inflight_t *tbl;
+    const char *sha;
+    int role;
+    char err[GARNET_XLATE_ERR_MAX];
+} xlate_follower_arg_t;
+
+static void *xlate_follower_worker(void *opaque) {
+    xlate_follower_arg_t *a = (xlate_follower_arg_t *)opaque;
+    uint32_t slot = UINT32_MAX;
+    a->role = garnet_xlate_inflight_begin(a->tbl, 'S', a->sha, a->err, sizeof a->err, &slot);
+    if (a->role == GARNET_XLATE_LEADER) {
+        garnet_xlate_inflight_finish(a->tbl, slot, 1, NULL);
+    }
+    return NULL;
+}
+
+static void suite_xlate_inflight(void) {
+    garnet_xlate_inflight_t tbl;
+    garnet_xlate_inflight_init(&tbl);
+    const char *shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *shaBad = "short";
+    uint32_t slot = UINT32_MAX, slotR = UINT32_MAX;
+    char err[GARNET_XLATE_ERR_MAX];
+
+    // Invalid/short key bypasses cleanly.
+    CHECK("inflight short key bypass",
+          garnet_xlate_inflight_begin(&tbl, 'S', shaBad, err, sizeof err, &slot) == GARNET_XLATE_BYPASS);
+
+    // Stage ('S') and render ('R') keys with identical SHA do not coalesce.
+    CHECK("inflight S and R tags isolated",
+          garnet_xlate_inflight_begin(&tbl, 'S', shaA, err, sizeof err, &slot) == GARNET_XLATE_LEADER &&
+          garnet_xlate_inflight_begin(&tbl, 'R', shaA, err, sizeof err, &slotR) == GARNET_XLATE_LEADER &&
+          slot != slotR);
+    garnet_xlate_inflight_finish(&tbl, slot, 1, NULL);
+    garnet_xlate_inflight_finish(&tbl, slotR, 1, NULL);
+
+    // Fill all 64 slots -> 65th fails open as GARNET_XLATE_BYPASS (no deadlock).
+    uint32_t held[GARNET_XLATE_INFLIGHT_CAP];
+    char shas[GARNET_XLATE_INFLIGHT_CAP + 1u][65];
+    for (uint32_t i = 0; i <= GARNET_XLATE_INFLIGHT_CAP; i++) {
+        memset(shas[i], '0', 64u);
+        shas[i][0] = (char)('a' + (i / 16u));
+        shas[i][1] = (char)('a' + (i % 16u));
+        shas[i][64] = '\0';
+    }
+    int allLeaders = 1;
+    for (uint32_t i = 0; i < GARNET_XLATE_INFLIGHT_CAP; i++) {
+        if (garnet_xlate_inflight_begin(&tbl, 'S', shas[i], err, sizeof err, &held[i]) != GARNET_XLATE_LEADER)
+            allLeaders = 0;
+    }
+    uint32_t overflowSlot = UINT32_MAX;
+    CHECK("inflight 64 active leaders + 65th bypass",
+          allLeaders &&
+          garnet_xlate_inflight_begin(&tbl, 'S', shas[GARNET_XLATE_INFLIGHT_CAP], err, sizeof err, &overflowSlot) == GARNET_XLATE_BYPASS);
+    for (uint32_t i = 0; i < GARNET_XLATE_INFLIGHT_CAP; i++)
+        garnet_xlate_inflight_finish(&tbl, held[i], 1, NULL);
+
+    // Deterministic multi-threaded coalescing: 1 leader + 7 concurrent followers (both OK and FAIL).
+    for (int mode = 0; mode < 2; mode++) {
+        uint32_t lslot = UINT32_MAX;
+        CHECK("inflight wave leader acquired",
+              garnet_xlate_inflight_begin(&tbl, 'S', shaA, err, sizeof err, &lslot) == GARNET_XLATE_LEADER);
+        pthread_t th[7];
+        xlate_follower_arg_t args[7];
+        for (int i = 0; i < 7; i++) {
+            args[i] = (xlate_follower_arg_t){ &tbl, shaA, -1, "" };
+            pthread_create(&th[i], NULL, xlate_follower_worker, &args[i]);
+        }
+        // Wait until all 7 followers have registered on the leader's slot.
+        for (;;) {
+            pthread_mutex_lock(&tbl.mu);
+            const uint32_t w = tbl.slots[lslot].waiters;
+            pthread_mutex_unlock(&tbl.mu);
+            if (w == 7u) break;
+            sched_yield();
+        }
+        garnet_xlate_inflight_finish(&tbl, lslot, mode == 0 ? 1 : 0,
+                                     mode == 0 ? NULL : "synthetic translate fail");
+        for (int i = 0; i < 7; i++) pthread_join(th[i], NULL);
+        int followersOk = 0, followersFail = 0, errMatch = 1;
+        for (int i = 0; i < 7; i++) {
+            if (args[i].role == GARNET_XLATE_FOLLOWER_OK) followersOk++;
+            else if (args[i].role == GARNET_XLATE_FOLLOWER_FAIL) {
+                followersFail++;
+                if (strcmp(args[i].err, "synthetic translate fail") != 0) errMatch = 0;
+            }
+        }
+        if (mode == 0) {
+            CHECK("inflight 7 followers coalesce on leader success", followersOk == 7 && followersFail == 0);
+        } else {
+            CHECK("inflight 7 followers receive leader error", followersFail == 7 && followersOk == 0 && errMatch);
+        }
+    }
+
+    // Verify all slots reclaimed cleanly after waves.
+    int anyActive = 0;
+    for (uint32_t i = 0; i < GARNET_XLATE_INFLIGHT_CAP; i++)
+        if (tbl.slots[i].active) anyActive = 1;
+    CHECK("inflight all slots reclaimed after drain", !anyActive);
+    garnet_xlate_inflight_destroy(&tbl);
+}
+
 int main(void) {
     suite_query_caps();
     suite_t1();
@@ -1572,6 +1816,8 @@ int main(void) {
     suite_res_complete();
     suite_seg_barrier();
     suite_managed_dualcopy();
+    suite_render_pso_cache();
+    suite_xlate_inflight();
     printf("test-host-runtime: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

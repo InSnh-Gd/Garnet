@@ -37,15 +37,23 @@ GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
     NSString *u = rdna4x_v4_user_dir();
     const BOOL skipSide = !sideReadable || (u && rdna4x_skip_side_dir(rdna4_is_ws(), rdna4x_sandboxed()));
     const int idx = (u ? 1 : 0) | (skipSide ? 2 : 0);
-    @synchronized ([GarnetDevice class]) {
-        if (!a[idx] || (u && ![userFor isEqualToString:u])) {
-            NSMutableArray *m = [bundleOnly mutableCopy];
-            if (u) { [m addObject:u]; userFor = u; }
-            if (!skipSide) [m addObject:rdna4_side_dir()];
-            a[idx] = m;
-        }
-        return a[idx];
+    static os_unfair_lock spvDirsLock = OS_UNFAIR_LOCK_INIT;
+    NSArray<NSString *> *res = nil;
+    NSArray<NSString *> *oldRes = nil;
+    NSString *oldUser = nil;
+    os_unfair_lock_lock(&spvDirsLock);
+    res = a[idx];
+    if (!res || (u && ![userFor isEqualToString:u])) {
+        NSMutableArray *m = [bundleOnly mutableCopy];
+        if (u) { [m addObject:u]; oldUser = userFor; userFor = u; }
+        if (!skipSide) [m addObject:rdna4_side_dir()];
+        oldRes = a[idx];
+        res = [m copy];
+        a[idx] = res;
     }
+    os_unfair_lock_unlock(&spvDirsLock);
+    (void)oldRes; (void)oldUser;
+    return res;
 }
 GARNET_INTERNAL NSDictionary *rdna4_meta_for_spv(NSString *path) {
     NSString *metadataPath = [[path stringByDeletingPathExtension] stringByAppendingString:@".meta.json"];

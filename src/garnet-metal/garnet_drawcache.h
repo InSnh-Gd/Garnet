@@ -40,6 +40,27 @@ static inline int rdna4dc_clean_draw_ready(int clean_fast_ok, uint32_t draw_dirt
     return clean_fast_ok && draw_dirty == 0u && dyn_dirty == 0u && topo_same &&
            in_pass && !has_err && !has_arg_writes && !has_arg_res && seg_same;
 }
+// Decide whether ABI v4 Set-0 descriptors need rebinding for the current render draw.
+// When only push-constant/BDA buffer slots changed (not referenced by Set-0), skip
+// vkCmdPushDescriptorSetKHR / descriptor-set updates completely.
+static inline int rdna4dc_v4_set0_needs_bind(int dc_on, uint64_t bound_layout, uint64_t layout,
+                                             uint32_t draw_dirty, uint32_t v_buf_dirty, uint32_t f_buf_dirty,
+                                             uint32_t v_set0_mask, uint32_t f_set0_mask, int has_input_att) {
+    if (!dc_on || bound_layout != layout) return 1;
+    if (draw_dirty & (GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_PASS)) return 1;
+    if (has_input_att && (draw_dirty & GARNET_DRAW_DIRTY_PASS)) return 1;
+    if ((v_buf_dirty & v_set0_mask) != 0u || (f_buf_dirty & f_set0_mask) != 0u) return 1;
+    return 0;
+}
+static inline int rdna4dc_push_same(int valid, uint64_t cur_layout, uint64_t layout,
+                                    uint32_t cur_stages, uint32_t stages,
+                                    uint32_t cur_off, uint32_t off,
+                                    uint32_t cur_size, uint32_t size,
+                                    const void *cur_bytes, const void *bytes) {
+    return valid && cur_layout == layout && cur_stages == stages &&
+           cur_off == off && cur_size == size &&
+           (size == 0u || memcmp(cur_bytes, bytes, size) == 0);
+}
 
 typedef struct { uint32_t n; int over; uint64_t hash; uint64_t w[RDNA4DC_MAXW]; } rdna4dc_sig;
 static inline void rdna4dc_sig_begin(rdna4dc_sig *s, uint64_t layout, uint64_t dsl) {

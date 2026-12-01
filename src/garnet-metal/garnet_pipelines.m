@@ -15,6 +15,7 @@
 #include "garnet_fragment_output.h"
 #include "garnet_fallback_spv.h"
 #include "garnet_vertex_divisor.h"
+#include "garnet_render_pso_cache.h"
 #include "garnet_pipelines_internal.h"
 
 
@@ -321,10 +322,7 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
         set0 = [cb rdna4AllocSet:dsl];
         if (!set0) { [cb rdna4Fail:@"v4 failed to allocate Set-0 descriptor set"]; return NO; }
     }
-    NSError *e = nil;
-    RDNA4Buffer *zbuf = rdna4_v4_zero_buffer(dev, &e);
-    if (!zbuf) { [cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer unavailable"]; return NO; }
-    [cb rdna4RetainEncoded:zbuf];
+    RDNA4Buffer *zbuf = nil;
     VkWriteDescriptorSet writes[RDNA4X_V4_MAX_SET0];
     VkDescriptorBufferInfo bufInfos[RDNA4X_V4_MAX_SET0];
     VkDescriptorImageInfo imgInfos[RDNA4X_V4_MAX_SET0];
@@ -336,9 +334,10 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
         const RDNA4StageState *st = (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) ? vSt
                                   : (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) ? fSt : cSt;
         if (b->source_kind == RDNA4X_V4_SET0_SRC_BUFFER) {
-            VkBuffer vb = [zbuf vkBuffer];
-            VkDeviceSize voff = [zbuf rdna4VkOffset];
-            VkDeviceSize vlen = [zbuf length];
+            VkBuffer vb = VK_NULL_HANDLE;
+            VkDeviceSize voff = 0u;
+            VkDeviceSize vlen = 0u;
+            BOOL bound = NO;
             if (st && b->slot_index < 31u && ((st->bufMask >> b->slot_index) & 1u) && st->buf[b->slot_index].b) {
                 const RDNA4BufSlot sl = st->buf[b->slot_index];
                 if (sl.dev != dev) {
@@ -361,7 +360,19 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
                     vb = sl.vkBuf;
                     voff = (VkDeviceSize)wo;
                     vlen = (VkDeviceSize)wr;
+                    bound = YES;
                 }
+            }
+            if (!bound) {
+                if (!zbuf) {
+                    NSError *e = nil;
+                    zbuf = rdna4_v4_zero_buffer(dev, &e);
+                    if (!zbuf) { [cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer unavailable"]; return NO; }
+                    [cb rdna4RetainEncoded:zbuf];
+                }
+                vb = [zbuf vkBuffer];
+                voff = [zbuf rdna4VkOffset];
+                vlen = [zbuf length];
             }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vb, .offset = voff, .range = vlen };
             writes[nw] = (VkWriteDescriptorSet){
@@ -439,6 +450,137 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(
     return YES;
 }
 
+static os_unfair_lock rdna4_render_pso_cache_lock = OS_UNFAIR_LOCK_INIT;
+static garnet_render_pso_cache_t rdna4_render_pso_cache;
+
+static BOOL rdna4_render_pso_cache_disabled(void) {
+    const char *env = getenv("GARNET_NO_RENDER_PSO_CACHE");
+    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+}
+
+static BOOL rdna4_render_pso_build_key(id dev, MTLRenderPipelineDescriptor *d,
+                                       RDNA4LinkCtx *vlk, RDNA4LinkCtx *flk,
+                                       garnet_render_pso_key_t *out) {
+    if (!dev || !d || !d.vertexFunction || !out) return NO;
+    if ([d respondsToSelector:@selector(binaryArchives)] && d.binaryArchives.count > 0u) return NO;
+    if ([d.vertexFunction respondsToSelector:@selector(patchType)] &&
+        [(id<MTLFunction>)d.vertexFunction patchType] != MTLPatchTypeNone)
+        return NO;
+    if ((vlk && (vlk->visibleFns.count || vlk->intersectionFns.count)) ||
+        (flk && (flk->visibleFns.count || flk->intersectionFns.count)))
+        return NO;
+
+    SEL bcSel = NSSelectorFromString(@"bitcodeData");
+    id vfn = d.vertexFunction, ffn = d.fragmentFunction;
+    NSData *vbc = [vfn respondsToSelector:bcSel] ? ((NSData *(*)(id, SEL))objc_msgSend)(vfn, bcSel) : nil;
+    if (!vbc.length) return NO;
+    NSData *fbc = (ffn && [ffn respondsToSelector:bcSel]) ? ((NSData *(*)(id, SEL))objc_msgSend)(ffn, bcSel) : nil;
+    if (ffn && !fbc.length) return NO;
+
+    NSString *vsha = rdna4_sha256hex(vbc);
+    if (vsha.length != 64u) return NO;
+    NSString *fsha = fbc ? rdna4_sha256hex(fbc) : nil;
+    if (ffn && fsha.length != 64u) return NO;
+
+    garnet_render_pso_key_init(out, (uint64_t)(uintptr_t)(__bridge const void *)dev);
+    memcpy(out->vsha, vsha.UTF8String, 64u);
+    if (vlk && vlk->lsha.length == 64u) {
+        memcpy(out->vlsha, vlk->lsha.UTF8String, 64u);
+        out->vlink_flags = 1u | (vlk->useStage2 ? 2u : 0u) | (vlk->requireStage2 ? 4u : 0u);
+    }
+    if (ffn) {
+        out->has_frag = 1u;
+        memcpy(out->fsha, fsha.UTF8String, 64u);
+        if (flk && flk->lsha.length == 64u) {
+            memcpy(out->flsha, flk->lsha.UTF8String, 64u);
+            out->flink_flags = 1u | (flk->useStage2 ? 2u : 0u) | (flk->requireStage2 ? 4u : 0u);
+        }
+    }
+
+    NSString *vname = [vfn respondsToSelector:@selector(name)] ? [vfn name] : @"?";
+    NSString *fname = (ffn && [ffn respondsToSelector:@selector(name)]) ? [ffn name] : @"(none)";
+    if (!garnet_render_pso_copy_str(out->vname, sizeof out->vname, vname.UTF8String ?: "?")) return NO;
+    if (!garnet_render_pso_copy_str(out->fname, sizeof out->fname, fname.UTF8String ?: "(none)")) return NO;
+    if (d.label) {
+        out->has_label = 1u;
+        if (!garnet_render_pso_copy_str(out->label, sizeof out->label, d.label.UTF8String ?: "")) return NO;
+    }
+
+    out->raster_enabled = d.isRasterizationEnabled ? 1u : 0u;
+    out->alpha_to_coverage = d.isAlphaToCoverageEnabled ? 1u : 0u;
+    out->alpha_to_one = ([d respondsToSelector:@selector(isAlphaToOneEnabled)] && d.isAlphaToOneEnabled) ? 1u : 0u;
+    out->sample_count = (uint32_t)(d.rasterSampleCount ?: 1u);
+    out->max_amp = (uint32_t)([d respondsToSelector:@selector(maxVertexAmplificationCount)] ? d.maxVertexAmplificationCount : 1u);
+    out->input_topology = [d respondsToSelector:@selector(inputPrimitiveTopology)] ? (uint32_t)d.inputPrimitiveTopology : 0u;
+    out->depth_pf = (uint32_t)d.depthAttachmentPixelFormat;
+    out->stencil_pf = (uint32_t)d.stencilAttachmentPixelFormat;
+
+    for (uint32_t i = 0; i < GARNET_RPSO_MAX_COLORS; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+        garnet_render_pso_set_color(
+            out, i, (uint32_t)ca.pixelFormat, (uint8_t)ca.writeMask,
+            ca.isBlendingEnabled ? 1u : 0u,
+            (uint8_t)ca.sourceRGBBlendFactor, (uint8_t)ca.destinationRGBBlendFactor,
+            (uint8_t)ca.rgbBlendOperation,
+            (uint8_t)ca.sourceAlphaBlendFactor, (uint8_t)ca.destinationAlphaBlendFactor,
+            (uint8_t)ca.alphaBlendOperation);
+    }
+
+    MTLVertexDescriptor *mvd = d.vertexDescriptor;
+    if (mvd) {
+        uint32_t usedBufMask = 0u;
+        for (uint32_t loc = 0u; loc < GARNET_RPSO_MAX_VSLOTS; loc++) {
+            MTLVertexAttributeDescriptor *a = mvd.attributes[loc];
+            if (!a || a.format == MTLVertexFormatInvalid || a.bufferIndex >= GARNET_RPSO_MAX_VSLOTS) continue;
+            out->attrs[out->nattrs++] = (garnet_rpso_vattr_t){
+                .format = (uint32_t)a.format,
+                .offset = (uint32_t)(a.offset > UINT32_MAX ? UINT32_MAX : a.offset),
+                .attribute_index = (uint8_t)loc,
+                .buffer_index = (uint8_t)a.bufferIndex,
+            };
+            usedBufMask |= (1u << (uint32_t)a.bufferIndex);
+        }
+        for (uint32_t bi = 0u; bi < GARNET_RPSO_MAX_VSLOTS; bi++) {
+            MTLVertexBufferLayoutDescriptor *l = mvd.layouts[bi];
+            if (!l) continue;
+            const BOOL needed = ((usedBufMask >> bi) & 1u) != 0u;
+            if (!needed && l.stride == 0u && l.stepFunction == MTLVertexStepFunctionPerVertex && l.stepRate == 1u)
+                continue;
+            out->layouts[out->nlayouts++] = (garnet_rpso_vlayout_t){
+                .stride = (l.stride >= (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)l.stride,
+                .step_rate = (l.stepRate > (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)l.stepRate,
+                .buffer_index = (uint8_t)bi,
+                .step_function = (uint8_t)l.stepFunction,
+            };
+        }
+    }
+
+    garnet_render_pso_key_finalize(out);
+    return YES;
+}
+
+static RDNA4RenderPipelineState *rdna4_render_pso_cache_get(id dev, const garnet_render_pso_key_t *key) {
+    CFTypeRef hitRef = NULL;
+    os_unfair_lock_lock(&rdna4_render_pso_cache_lock);
+    void *raw = garnet_render_pso_cache_get(&rdna4_render_pso_cache, key);
+    if (raw) hitRef = CFRetain((CFTypeRef)raw);
+    os_unfair_lock_unlock(&rdna4_render_pso_cache_lock);
+    if (!hitRef) return nil;
+    RDNA4RenderPipelineState *hit = (__bridge_transfer RDNA4RenderPipelineState *)hitRef;
+    return [hit device] == dev ? hit : nil;
+}
+
+static void rdna4_render_pso_cache_put(const garnet_render_pso_key_t *key, RDNA4RenderPipelineState *pso) {
+    if (!key || !pso) return;
+    CFTypeRef retained = CFBridgingRetain(pso);
+    void *evicted = NULL;
+    os_unfair_lock_lock(&rdna4_render_pso_cache_lock);
+    garnet_render_pso_cache_put(&rdna4_render_pso_cache, key, (void *)retained, &evicted);
+    os_unfair_lock_unlock(&rdna4_render_pso_cache_lock);
+    if (evicted) CFRelease((CFTypeRef)evicted);
+}
+
 @implementation RDNA4RenderPipelineState
 static _Atomic uint64_t rdna4_icb_pso_seq;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err { return [self initWithDevice:dev descriptor:d options:0 noFallback:NO error:err]; }
@@ -491,10 +633,32 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     if (!rdna4hs_install(&_realp, v)) { CFRelease((CFTypeRef)v); return NO; }   // lost a race (cannot happen: one watcher): keep the first
     return YES;
 }
+- (BOOL)rdna4IsRenderCacheable {
+    return !_fallback && !_icb && !_isTess && ![self rdna4IsMeshPipeline] &&
+           !_vftV.present && !_vftF.present && !_vftV.table_count && !_vftF.table_count &&
+           !rdna4rtr_refl_uses_raytracing(&_rtV) && !rdna4rtr_refl_uses_raytracing(&_rtF) &&
+           !_reflection;
+}
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err {
     self = [super init];
     if (!self) return nil;
     const uint64_t tInit = rdna4_now();
+    NSError *vlkErr = rdna4_lk_error(d.vertexFunction);
+    if (vlkErr) { if (err) *err = vlkErr; return nil; }
+    NSError *flkErr = d.fragmentFunction ? rdna4_lk_error(d.fragmentFunction) : nil;
+    if (flkErr) { if (err) *err = flkErr; return nil; }
+    garnet_render_pso_key_t cacheKey;
+    BOOL cacheEligible = NO;
+    if (!nofb && options == 0 && !d.supportIndirectCommandBuffers &&
+        !rdna4_force_fallback() && !rdna4_render_pso_cache_disabled()) {
+        RDNA4LinkCtx *vlk = rdna4_lk_for(d.vertexFunction);
+        RDNA4LinkCtx *flk = d.fragmentFunction ? rdna4_lk_for(d.fragmentFunction) : nil;
+        cacheEligible = rdna4_render_pso_build_key(dev, d, vlk, flk, &cacheKey);
+        if (cacheEligible) {
+            RDNA4RenderPipelineState *hit = rdna4_render_pso_cache_get(dev, &cacheKey);
+            if (hit) return hit;
+        }
+    }
     _dev = dev; _lock = [NSLock new]; _variants = [NSMutableDictionary dictionary]; _icbVariants = [NSMutableDictionary dictionary]; _gplVsLibs = [NSMutableDictionary dictionary]; _owned = [NSMutableArray array];
     if (d.label) _lbl = [d.label copy];
     _icb = d.supportIndirectCommandBuffers;
@@ -509,10 +673,6 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     }
     _maxAmp = (uint32_t)reqMaxAmp;
     if (!rdna4_vft_validate_render_footnote10(d, NO, NO, NO, err)) return nil;
-    NSError *vlkErr = rdna4_lk_error(d.vertexFunction);
-    if (vlkErr) { if (err) *err = vlkErr; return nil; }
-    NSError *flkErr = d.fragmentFunction ? rdna4_lk_error(d.fragmentFunction) : nil;
-    if (flkErr) { if (err) *err = flkErr; return nil; }
     const BOOL hasFrag = d.fragmentFunction != nil;
     _hasFrag = hasFrag;
     _rastOff = !d.isRasterizationEnabled;
@@ -843,6 +1003,8 @@ static _Atomic uint64_t rdna4_icb_pso_seq;
     if (fb && renderSha) {
         _hsDesc = [d copy];
         rdna4hs_register(self, @[ renderSha ], YES, [NSString stringWithFormat:@"%@ / %@", vname, fname], ^BOOL(id o) { return [(RDNA4RenderPipelineState *)o rdna4HotRebuild]; });
+    } else if (cacheEligible && !fb && !baHit && [self rdna4IsRenderCacheable]) {
+        rdna4_render_pso_cache_put(&cacheKey, self);
     }
     return self;
 }

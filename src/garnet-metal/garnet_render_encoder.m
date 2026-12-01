@@ -180,6 +180,10 @@ static VkRenderPass rdna4_mk_rp_c(const VkAttachmentDescription *ads, uint32_t n
     _fillMode = MTLTriangleFillModeFill; _depthClipMode = MTLDepthClipModeClip;
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
     _vbDirtyMask = ~0u;
+    _vSet0DirtyMask = ~0u;
+    _fSet0DirtyMask = ~0u;
+    _boundPushValid = NO;
+    _lastDSS = nil;
     _resClean = NO;
     _ampCount = 1u; _ampHasMappings = NO; _ampLayerOff = 0u; _activeLayerOff = 0u;
     _resourceBindings = [_cb rdna4AcquireResourceBindings:&_rbBorrowed];
@@ -479,6 +483,9 @@ RDNA4_DNR(RDNA4RenderEncoder)
     _cleanFastOk = NO;
     _resClean = NO;
     _vbDirtyMask = ~0u;
+    _vSet0DirtyMask = ~0u;
+    _fSet0DirtyMask = ~0u;
+    _boundPushValid = NO;
     _boundIBuf = VK_NULL_HANDLE;
     if (_dcOn) {
         if (_sc) rdna4dc_enc_reset_bound(&_sc->dc);
@@ -542,6 +549,9 @@ RDNA4_DNR(RDNA4RenderEncoder)
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
+    _vSet0DirtyMask = ~0u;
+    _fSet0DirtyMask = ~0u;
+    _boundPushValid = NO;
     _boundIBuf = VK_NULL_HANDLE;
 }
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset {
@@ -700,6 +710,9 @@ RDNA4_DNR(RDNA4RenderEncoder)
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
+    _vSet0DirtyMask = ~0u;
+    _fSet0DirtyMask = ~0u;
+    _boundPushValid = NO;
     _boundIBuf = VK_NULL_HANDLE;
     VkRenderPass rp = _rp1; VkFramebuffer fb = _fb; uint32_t ncv = _begun ? 0 : _na + _nd;
     BOOL rpc = _rp1c;
@@ -713,7 +726,10 @@ RDNA4_DNR(RDNA4RenderEncoder)
         }
         if (_nd) {   // bundle 10: the depth/stencil attachment continues with what the first part stored
             a2[_na] = sc->ads[_na]; a2[_na].initialLayout = sc->curLay[_na]; a2[_na].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            if (_begun) { a2[_na].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a2[_na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD; }
+            if (_begun) {
+                if (a2[_na].storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) a2[_na].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                if (a2[_na].stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) a2[_na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            }
         }
         rp = rdna4_mk_rp_c(a2, _na, _nd, _fetch, &rpc);
         if (!rp) { [_cb rdna4Fail:@"cannot create the continuation / framebuffer-fetch render pass"]; return; }
@@ -801,6 +817,7 @@ RDNA4_DNR(RDNA4RenderEncoder)
 // ---- state ----
 - (void)setRenderPipelineState:(id)pso {
     if (![pso isKindOfClass:[RDNA4RenderPipelineState class]]) { RDNA4LOG("setRenderPipelineState: not an RDNA4RenderPipelineState"); return; }
+    if (_pso == pso && !_psoFast.isFallback) return;
     RDNA4RenderScratch *sc = [self rdna4EnsureScratch];
     _pso = pso;
     [_pso rdna4FillFast:&_psoFast];
@@ -811,13 +828,20 @@ RDNA4_DNR(RDNA4RenderEncoder)
     sc->sf.rtAsRefl = [_pso rdna4RtAsReflF];
     _drawDirty |= GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_FSTAGE |
                   GARNET_DRAW_DIRTY_VB | GARNET_DRAW_DIRTY_VTEX | GARNET_DRAW_DIRTY_FTEX;
+    _vSet0DirtyMask = ~0u;
+    _fSet0DirtyMask = ~0u;
     _cleanFastOk = NO;
     [self rdna4OwnResource:pso kind:RDNA4_RESOURCE_PIPELINE
                   fragment:NO index:0];
 }
-- (void)setCullMode:(MTLCullMode)m { _cull = m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
-- (void)setFrontFacingWinding:(MTLWinding)w { _wind = w; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
-- (void)setViewport:(MTLViewport)v { _vp = v; _nvp = 1; _dynDirty |= GARNET_DYN_VIEWPORT; }
+- (void)setCullMode:(MTLCullMode)m { if (_cull == m) return; _cull = m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
+- (void)setFrontFacingWinding:(MTLWinding)w { if (_wind == w) return; _wind = w; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
+- (void)setViewport:(MTLViewport)v {
+    if (_nvp == 1u && _vp.originX == v.originX && _vp.originY == v.originY &&
+        _vp.width == v.width && _vp.height == v.height && _vp.znear == v.znear && _vp.zfar == v.zfar)
+        return;
+    _vp = v; _nvp = 1; _dynDirty |= GARNET_DYN_VIEWPORT;
+}
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n {
     if (!n || !v) return;
     const uint32_t maxV = RDNA4R.maxViewports ?: 1u;
@@ -833,7 +857,10 @@ RDNA4_DNR(RDNA4RenderEncoder)
     }
     _nvp = (uint32_t)n; _dynDirty |= GARNET_DYN_VIEWPORT; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO;
 }
-- (void)setScissorRect:(MTLScissorRect)r { _sr = r; _nsr = 1; _dynDirty |= GARNET_DYN_SCISSOR; }
+- (void)setScissorRect:(MTLScissorRect)r {
+    if (_nsr == 1u && _sr.x == r.x && _sr.y == r.y && _sr.width == r.width && _sr.height == r.height) return;
+    _sr = r; _nsr = 1; _dynDirty |= GARNET_DYN_SCISSOR;
+}
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n {
     if (!n || !r) return;
     const uint32_t maxV = RDNA4R.maxViewports ?: 1u;
@@ -897,14 +924,28 @@ RDNA4_DNR(RDNA4RenderEncoder)
                          stageFlags:(barrier ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
                                 who:"render"];
 }
-- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { _blend[0] = r; _blend[1] = g; _blend[2] = b; _blend[3] = a; _dynDirty |= GARNET_DYN_BLEND; }
-- (void)setTriangleFillMode:(MTLTriangleFillMode)m { _fillMode = m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
-- (void)setDepthClipMode:(NSUInteger)m { _depthClipMode = (MTLDepthClipMode)m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
-- (void)setDepthBias:(float)a slopeScale:(float)b clamp:(float)c { _bias[0] = a; _bias[1] = RDNA4R.dbClamp ? c : 0.0f; _bias[2] = b; _dynDirty |= GARNET_DYN_DEPTHBIAS; if (c != 0.0f && !RDNA4R.dbClamp) RDNA4_ONCE("setDepthBias: a non-zero clamp is ignored (the device lacks depthBiasClamp)"); }   // bundle 10
-- (void)setStencilReferenceValue:(uint32_t)v { _sref[0] = _sref[1] = v; _dynDirty |= GARNET_DYN_STENCIL_R; }
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    if (_blend[0] == r && _blend[1] == g && _blend[2] == b && _blend[3] == a) return;
+    _blend[0] = r; _blend[1] = g; _blend[2] = b; _blend[3] = a; _dynDirty |= GARNET_DYN_BLEND;
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m { if (_fillMode == m) return; _fillMode = m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
+- (void)setDepthClipMode:(NSUInteger)m { if (_depthClipMode == (MTLDepthClipMode)m) return; _depthClipMode = (MTLDepthClipMode)m; _dynDirty |= GARNET_DYN_RAST; _drawDirty |= GARNET_DRAW_DIRTY_PIPE; _cleanFastOk = NO; }
+- (void)setDepthBias:(float)a slopeScale:(float)b clamp:(float)c {
+    const float cl = RDNA4R.dbClamp ? c : 0.0f;
+    if (c != 0.0f && !RDNA4R.dbClamp) RDNA4_ONCE("setDepthBias: a non-zero clamp is ignored (the device lacks depthBiasClamp)");
+    if (_bias[0] == a && _bias[1] == cl && _bias[2] == b) return;
+    _bias[0] = a; _bias[1] = cl; _bias[2] = b; _dynDirty |= GARNET_DYN_DEPTHBIAS;
+}   // bundle 10
+- (void)setStencilReferenceValue:(uint32_t)v {
+    if (_sref[0] == v && _sref[1] == v) return;
+    _sref[0] = _sref[1] = v; _dynDirty |= GARNET_DYN_STENCIL_R;
+}
 - (void)setDepthStencilState:(id)s {   // bundle 10: recorded; read at every draw of a pipeline that has a depth/stencil attachment (a colour-only pipeline never looks at it)
     if (!s) {
-        _dsi = rdna4_dsinfo_default();
+        const RDNA4DSInfo def = rdna4_dsinfo_default();
+        if (_lastDSS == nil && memcmp(&_dsi, &def, sizeof def) == 0) return;
+        _dsi = def;
+        _lastDSS = nil;
         _dynDirty |= GARNET_DYN_STENCIL_M | GARNET_DYN_DS_OP;
         _drawDirty |= GARNET_DRAW_DIRTY_PIPE;
         _cleanFastOk = NO;
@@ -913,12 +954,18 @@ RDNA4_DNR(RDNA4RenderEncoder)
         return;
     }
     if (![s isKindOfClass:[RDNA4DepthStencilState class]]) { RDNA4LOG("setDepthStencilState: not an RDNA4DepthStencilState"); return; }
-    _dsi = [(RDNA4DepthStencilState *)s rdna4Info];
+    const RDNA4DSInfo next = [(RDNA4DepthStencilState *)s rdna4Info];
+    if (_lastDSS == s && memcmp(&_dsi, &next, sizeof next) == 0) return;
+    const BOOL sameObj = (_lastDSS == s);
+    _dsi = next;
+    _lastDSS = s;
     _dynDirty |= GARNET_DYN_STENCIL_M | GARNET_DYN_DS_OP;
     _drawDirty |= GARNET_DRAW_DIRTY_PIPE;
     _cleanFastOk = NO;
-    [self rdna4OwnResource:s kind:RDNA4_RESOURCE_DEPTH_STENCIL
-                  fragment:NO index:0];
+    if (!sameObj) {
+        [self rdna4OwnResource:s kind:RDNA4_RESOURCE_DEPTH_STENCIL
+                      fragment:NO index:0];
+    }
 }
 // ---- gap census: barriers, fences, residency, store actions (QuartzCore sends -memoryBarrierWithScope:afterStages:beforeStages: 6369 times in 45 s) ----
 // A barrier between draws of one encoder = end the Vulkan render pass (the next draw starts a LOADing continuation pass; the pass-split machinery already
@@ -958,7 +1005,10 @@ RDNA4_DNR(RDNA4RenderEncoder)
 - (void)setDepthStoreActionOptions:(NSUInteger)a { (void)a; }
 - (void)setStencilStoreAction:(NSUInteger)a { if (_nd) _ssact = a; }
 - (void)setStencilStoreActionOptions:(NSUInteger)a { (void)a; }
-- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { _sref[0] = f; _sref[1] = b; _dynDirty |= GARNET_DYN_STENCIL_R; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+    if (_sref[0] == f && _sref[1] == b) return;
+    _sref[0] = f; _sref[1] = b; _dynDirty |= GARNET_DYN_STENCIL_R;
+}
 - (void)setLineWidth:(float)w { (void)w; }
 - (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
@@ -1021,16 +1071,36 @@ RDNA4_ENCODER_SHARED
 - (void)rdna4SetBuffer:(id)buf offset:(NSUInteger)off index:(NSUInteger)i frag:(BOOL)f {
     if (i >= 31) { [_cb rdna4Fail:[NSString stringWithFormat:@"buffer index %lu >= 31", (unsigned long)i]]; return; }
     if (buf && ![buf isKindOfClass:[RDNA4Buffer class]]) { [_cb rdna4Fail:@"setBuffer: not an RDNA4Buffer"]; return; }
-    RDNA4StageState *s = [self rdna4Stage:f]; rdna4_stage_set_buf(s, i, buf, off);
-    s->rt.as[i] = nil;
-    s->rt.ift[i] = nil;
-    s->rt.iftMask &= ~(1u << i);
-    s->asMask &= ~(1u << i);
+    RDNA4StageState *s = [self rdna4Stage:f];
+    const uint32_t bit = 1u << (uint32_t)i;
+    const BOOL hadAS = (s->asMask & bit) != 0u;
+    const BOOL hadIft = (s->rt.iftMask & bit) != 0u;
+    const BOOL wasBound = (s->bufMask & bit) != 0u;
+    RDNA4Buffer *prevBuf = wasBound ? s->buf[i].b : nil;
+    if (!hadAS && !hadIft && wasBound == (buf != nil) && prevBuf == buf &&
+        (!buf || (s->buf[i].off == off && s->buf[i].attrStride == 0u)))
+        return;
+    rdna4_stage_set_buf(s, i, buf, off);
+    if (hadAS) {
+        s->rt.as[i] = nil;
+        s->asMask &= ~bit;
+        [self rdna4OwnResource:nil kind:RDNA4_RESOURCE_ACCEL fragment:f index:i];
+    }
+    if (hadIft) {
+        s->rt.ift[i] = nil;
+        s->rt.iftMask &= ~bit;
+    }
     _drawDirty |= f ? GARNET_DRAW_DIRTY_FSTAGE : (GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB);
-    if (!f) _vbDirtyMask |= (1u << i);
+    if (f) {
+        _fSet0DirtyMask |= bit;
+    } else {
+        _vbDirtyMask |= bit;
+        _vSet0DirtyMask |= bit;
+    }
     _cleanFastOk = NO;
-    [self rdna4OwnResource:nil kind:RDNA4_RESOURCE_ACCEL fragment:f index:i];
-    [self rdna4OwnResource:buf kind:RDNA4_RESOURCE_BUFFER fragment:f index:i];
+    if (prevBuf != buf) {
+        [self rdna4OwnResource:buf kind:RDNA4_RESOURCE_BUFFER fragment:f index:i];
+    }
 }
 - (void)rdna4SetBytes:(const void *)p length:(NSUInteger)n index:(NSUInteger)i frag:(BOOL)f {
     if (i >= 31 || !p) { [_cb rdna4Fail:[NSString stringWithFormat:@"setBytes: index %lu / bytes %p", (unsigned long)i, p]]; return; }
@@ -1040,7 +1110,9 @@ RDNA4_ENCODER_SHARED
 - (void)rdna4SetTexture:(id)t index:(NSUInteger)i frag:(BOOL)f {
     if (i >= 128) { [_cb rdna4Fail:@"texture index >= 128"]; return; }
     if (t && ![t isKindOfClass:[RDNA4Texture class]]) { [_cb rdna4Fail:@"setTexture: not an RDNA4Texture"]; return; }
-    rdna4_stage_set_tex([self rdna4Stage:f], i, t);
+    RDNA4StageState *s = [self rdna4Stage:f];
+    if (s->tex[i] == t) return;
+    rdna4_stage_set_tex(s, i, t);
     _drawDirty |= f ? (GARNET_DRAW_DIRTY_FSTAGE | GARNET_DRAW_DIRTY_FTEX)
                     : (GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VTEX);
     _cleanFastOk = NO;
@@ -1088,21 +1160,53 @@ RDNA4_ENCODER_SHARED
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self rdna4SetBuffer:b offset:o index:i frag:NO]; }
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
     [self rdna4SetBuffer:b offset:o index:i frag:NO];
-    if (i < 31) [self rdna4Stage:NO]->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
-}
-- (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self rdna4SetBuffer:b offset:o index:i frag:YES]; }
-- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < 31) { [self rdna4Stage:NO]->buf[i].off = o; _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB; _vbDirtyMask |= (1u << i); _cleanFastOk = NO; } }
-- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
     if (i < 31) {
         RDNA4StageState *st = [self rdna4Stage:NO];
+        const uint32_t ns = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        if (st->buf[i].attrStride != ns) {
+            st->buf[i].attrStride = ns;
+            _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB;
+            _cleanFastOk = NO;
+        }
+    }
+}
+- (void)setFragmentBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self rdna4SetBuffer:b offset:o index:i frag:YES]; }
+- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+    if (i < 31) {
+        RDNA4StageState *st = [self rdna4Stage:NO];
+        if (st->buf[i].off == o) return;
         st->buf[i].off = o;
-        st->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        const uint32_t bit = 1u << (uint32_t)i;
         _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB;
-        _vbDirtyMask |= (1u << i);
+        _vbDirtyMask |= bit;
+        _vSet0DirtyMask |= bit;
         _cleanFastOk = NO;
     }
 }
-- (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < 31) { [self rdna4Stage:YES]->buf[i].off = o; _drawDirty |= GARNET_DRAW_DIRTY_FSTAGE; _cleanFastOk = NO; } }
+- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    if (i < 31) {
+        RDNA4StageState *st = [self rdna4Stage:NO];
+        const uint32_t ns = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        if (st->buf[i].off == o && st->buf[i].attrStride == ns) return;
+        st->buf[i].off = o;
+        st->buf[i].attrStride = ns;
+        const uint32_t bit = 1u << (uint32_t)i;
+        _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB;
+        _vbDirtyMask |= bit;
+        _vSet0DirtyMask |= bit;
+        _cleanFastOk = NO;
+    }
+}
+- (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+    if (i < 31) {
+        RDNA4StageState *st = [self rdna4Stage:YES];
+        if (st->buf[i].off == o) return;
+        st->buf[i].off = o;
+        _drawDirty |= GARNET_DRAW_DIRTY_FSTAGE;
+        _fSet0DirtyMask |= (1u << (uint32_t)i);
+        _cleanFastOk = NO;
+    }
+}
 - (void)setVertexBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self rdna4SetBuffer:b[k] offset:o[k] index:r.location + k frag:NO]; }
 - (void)setVertexBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)strides withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++)
@@ -1110,7 +1214,15 @@ RDNA4_ENCODER_SHARED
 }
 - (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
     [self rdna4SetBytes:p length:n index:i frag:NO];
-    if (i < 31) [self rdna4Stage:NO]->buf[i].attrStride = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+    if (i < 31) {
+        RDNA4StageState *st = [self rdna4Stage:NO];
+        const uint32_t ns = (stride == NSUIntegerMax) ? 0u : (uint32_t)MIN(stride, (NSUInteger)UINT32_MAX);
+        if (st->buf[i].attrStride != ns) {
+            st->buf[i].attrStride = ns;
+            _drawDirty |= GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB;
+            _cleanFastOk = NO;
+        }
+    }
 }
 - (void)setFragmentBuffers:(const id __unsafe_unretained *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self rdna4SetBuffer:b[k] offset:o[k] index:r.location + k frag:YES]; }
 - (void)rdna4SetVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i frag:(BOOL)f {
@@ -1162,7 +1274,11 @@ RDNA4_ENCODER_SHARED
     }
     rdna4_stage_set_buf(s, i, nil, 0);
     _drawDirty |= f ? GARNET_DRAW_DIRTY_FSTAGE : (GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_VB);
-    if (!f && i < 31) _vbDirtyMask |= (1u << i);
+    if (i < 31) {
+        const uint32_t bit = 1u << (uint32_t)i;
+        if (f) _fSet0DirtyMask |= bit;
+        else { _vbDirtyMask |= bit; _vSet0DirtyMask |= bit; }
+    }
     _cleanFastOk = NO;
     [self rdna4OwnResource:nil kind:RDNA4_RESOURCE_BUFFER fragment:f index:i];
     [self rdna4OwnResource:accel kind:RDNA4_RESOURCE_ACCEL fragment:f index:i];
@@ -1283,19 +1399,38 @@ RDNA4_ENCODER_SHARED
     if (_drawDirty & GARNET_DRAW_DIRTY_PASS) {
         _v4BindlessLayout = VK_NULL_HANDLE;
         _v4Set0Layout = VK_NULL_HANDLE;
+        _vSet0DirtyMask = ~0u;
+        _fSet0DirtyMask = ~0u;
+        _boundPushValid = NO;
     }
     id dev = [_cb device];
     NSError *e = nil;
     const uint64_t zeroAddr = rdna4_v4_zero_address(dev, &e);
     if (!zeroAddr) { [_cb rdna4Fail:e.localizedDescription ?: @"v4 zero buffer allocation failed"]; return NO; }
-    if (plan->nset0 > 0u &&
-        (!_dcOn || _v4Set0Layout != _psoFast.layout ||
-         (_drawDirty & (GARNET_DRAW_DIRTY_PIPE | GARNET_DRAW_DIRTY_VSTAGE | GARNET_DRAW_DIRTY_FSTAGE | GARNET_DRAW_DIRTY_PASS)))) {
-        if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                _psoFast.layout, _psoFast.dsl[0], _psoFast.pushStage[0] != 0, plan,
-                                &sc->sv, fsp ? &sc->sf : NULL, NULL))
-            return NO;
-        _v4Set0Layout = _psoFast.layout;
+    if (plan->nset0 > 0u) {
+        uint32_t vSet0Mask = 0u, fSet0Mask = 0u;
+        int hasInputAtt = 0;
+        for (uint32_t i = 0; i < plan->nset0 && i < RDNA4X_V4_MAX_SET0; i++) {
+            const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+            if (b->source_kind == RDNA4X_V4_SET0_SRC_INPUT) {
+                hasInputAtt = 1;
+            } else if (b->slot_index < 31u) {
+                if (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) vSet0Mask |= (1u << b->slot_index);
+                else if (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) fSet0Mask |= (1u << b->slot_index);
+            }
+        }
+        if (rdna4dc_v4_set0_needs_bind(_dcOn ? 1 : 0, (uint64_t)(uintptr_t)_v4Set0Layout,
+                                       (uint64_t)(uintptr_t)_psoFast.layout, _drawDirty,
+                                       _vSet0DirtyMask, _fSet0DirtyMask,
+                                       vSet0Mask, fSet0Mask, hasInputAtt)) {
+            if (!rdna4_v4_bind_set0(_cb, dev, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    _psoFast.layout, _psoFast.dsl[0], _psoFast.pushStage[0] != 0, plan,
+                                    &sc->sv, fsp ? &sc->sf : NULL, NULL))
+                return NO;
+            _v4Set0Layout = _psoFast.layout;
+            _vSet0DirtyMask &= ~vSet0Mask;
+            _fSet0DirtyMask &= ~fSet0Mask;
+        }
     }
     if (plan->uses_bindless_heap && (!_dcOn || _v4BindlessLayout != _psoFast.layout)) {
         VkDescriptorSet heapSet = rdna4_v4_bindless_set();
@@ -1375,9 +1510,23 @@ RDNA4_ENCODER_SHARED
         if (useStack) memcpy(fArgPtr, stackArg, fsp->argument_table_size);
     }
     if (plan->push_range_size > 0u) {
-        vkCmdPushConstants(cmd, _psoFast.layout,
-                           plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_ALL_GRAPHICS,
-                           plan->push_range_offset, plan->push_range_size, pushBuf + plan->push_range_offset);
+        const VkShaderStageFlags pushStages = plan->push_stage_mask ? plan->push_stage_mask : VK_SHADER_STAGE_ALL_GRAPHICS;
+        const uint8_t *pushSrc = pushBuf + plan->push_range_offset;
+        if (!rdna4dc_push_same(_dcOn && _boundPushValid,
+                               (uint64_t)(uintptr_t)_boundPushLayout, (uint64_t)(uintptr_t)_psoFast.layout,
+                               (uint32_t)_boundPushStageMask, (uint32_t)pushStages,
+                               _boundPushOff, plan->push_range_offset,
+                               _boundPushSize, plan->push_range_size,
+                               _boundPush, pushSrc)) {
+            vkCmdPushConstants(cmd, _psoFast.layout, pushStages,
+                               plan->push_range_offset, plan->push_range_size, pushSrc);
+            _boundPushValid = YES;
+            _boundPushLayout = _psoFast.layout;
+            _boundPushStageMask = pushStages;
+            _boundPushOff = plan->push_range_offset;
+            _boundPushSize = plan->push_range_size;
+            memcpy(_boundPush, pushSrc, plan->push_range_size);
+        }
     }
     return YES;
 }
@@ -1809,6 +1958,7 @@ RDNA4_ENCODER_SHARED
     }
     _v4BindlessLayout = VK_NULL_HANDLE;
     _v4Set0Layout = VK_NULL_HANDLE;
+    _boundPushValid = NO;
     _lastTopo = topo;
     if (_dcOn) rdna4dc_enc_layout(&sc->dc, 0);
     _drawDirty = GARNET_DRAW_DIRTY_ALL;
