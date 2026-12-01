@@ -50,11 +50,35 @@ static bool test_pixel_buffer(OSType fourcc, VkFormat format, uint32_t sampleByt
     return valid;
 }
 
+static bool test_rgba_pixel_buffer(void) {
+    garnet_vt_ensure_rgba_pixel_format_description();
+    const uint32_t width = 320, height = 180;
+    const CFDictionaryRef attributes = (__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @256,
+    };
+    CVPixelBufferRef buffer = NULL;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32RGBA, attributes, &buffer) !=
+        kCVReturnSuccess)
+        return false;
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+    struct garnet_vt_surface described;
+    bool valid = surface && IOSurfaceGetPixelFormat(surface) == kCVPixelFormatType_32RGBA &&
+                 garnet_vt_describe_iosurface(surface, &described) &&
+                 described.layout.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                 described.layout.width == width && described.layout.height == height &&
+                 (described.layout.pitch[0] % 256u) == 0u;
+    CVPixelBufferRelease(buffer);
+    return valid;
+}
+
 int main(void) {
     @autoreleasepool {
         if (!test_surface(kCVPixelFormatType_32BGRA, VK_FORMAT_B8G8R8A8_UNORM, 256) ||
+            !test_surface(kCVPixelFormatType_32RGBA, VK_FORMAT_R8G8B8A8_UNORM, 256) ||
             !test_surface(kCVPixelFormatType_ARGB2101010LEPacked, VK_FORMAT_A2R10G10B10_UNORM_PACK32, 320) ||
             !test_surface(kCVPixelFormatType_422YpCbCr10, VK_FORMAT_UNDEFINED, 256) ||
+            !test_rgba_pixel_buffer() ||
             !test_pixel_buffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1) ||
             !test_pixel_buffer(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,

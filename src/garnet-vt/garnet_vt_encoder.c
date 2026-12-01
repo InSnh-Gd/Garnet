@@ -1278,6 +1278,7 @@ __attribute__((visibility("default")))
 OSStatus garnet_vt_register_encoders_v1(void) {
     if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
     if (!garnet_vt_videotoolbox_loaded()) return noErr;
+    garnet_vt_ensure_rgba_pixel_format_description();
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static bool registered[3];
     pthread_mutex_lock(&lock);

@@ -1,5 +1,43 @@
 #include "garnet_vt_iosurface.h"
 
+#include <pthread.h>
+
+static void register_rgba_pixel_format_once(void) {
+    CFDictionaryRef existing = CVPixelFormatDescriptionCreateWithPixelFormatType(
+        kCFAllocatorDefault, kCVPixelFormatType_32RGBA);
+    if (existing) {
+        CFRelease(existing);
+        return;
+    }
+    CFDictionaryRef bgra = CVPixelFormatDescriptionCreateWithPixelFormatType(
+        kCFAllocatorDefault, kCVPixelFormatType_32BGRA);
+    if (!bgra) return;
+    CFMutableDictionaryRef rgba = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, bgra);
+    CFRelease(bgra);
+    if (!rgba) return;
+    const int32_t fourcc = (int32_t)kCVPixelFormatType_32RGBA;
+    CFNumberRef formatNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fourcc);
+    if (formatNumber) {
+        CFDictionarySetValue(rgba, kCVPixelFormatConstant, formatNumber);
+        CFRelease(formatNumber);
+        CFDictionaryRemoveValue(rgba, kCVPixelFormatCGBitmapInfo);
+        CFDictionaryRemoveValue(rgba, kCVPixelFormatCGBitmapContextCompatibility);
+        CFDictionaryRemoveValue(rgba, kCVPixelFormatCGImageCompatibility);
+        CFDictionaryRemoveValue(rgba, CFSTR("OpenGLCompatibility"));
+        CFDictionaryRemoveValue(rgba, CFSTR("OpenGLFormat"));
+        CFDictionaryRemoveValue(rgba, CFSTR("OpenGLInternalFormat"));
+        CFDictionaryRemoveValue(rgba, CFSTR("OpenGLTextureCacheCompatibility"));
+        CFDictionaryRemoveValue(rgba, CFSTR("OpenGLType"));
+        CVPixelFormatDescriptionRegisterDescriptionWithPixelFormatType(rgba, kCVPixelFormatType_32RGBA);
+    }
+    CFRelease(rgba);
+}
+
+void garnet_vt_ensure_rgba_pixel_format_description(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, register_rgba_pixel_format_once);
+}
+
 bool garnet_vt_describe_iosurface(IOSurfaceRef surface, struct garnet_vt_surface *out) {
     *out = (struct garnet_vt_surface){0};
     if (!surface) return false;
@@ -60,6 +98,8 @@ bool garnet_vt_stage_pixel_buffer(CVPixelBufferRef source, CVPixelBufferRef *sta
     CVPixelBufferRef staging = *stagingSlot;
     if (!staging || CVPixelBufferGetWidth(staging) != width || CVPixelBufferGetHeight(staging) != height ||
         CVPixelBufferGetPixelFormatType(staging) != pixelFormat || !CVPixelBufferGetIOSurface(staging)) {
+        if (pixelFormat == kCVPixelFormatType_32RGBA)
+            garnet_vt_ensure_rgba_pixel_format_description();
         const int32_t align = 256;
         CFNumberRef pitch = CFNumberCreate(NULL, kCFNumberSInt32Type, &align);
         CFDictionaryRef ioProps = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
@@ -74,7 +114,7 @@ bool garnet_vt_stage_pixel_buffer(CVPixelBufferRef source, CVPixelBufferRef *sta
         if (attrs) CFRelease(attrs);
         if (ioProps) CFRelease(ioProps);
         if (pitch) CFRelease(pitch);
-        /* CoreVideo CVPixelBufferCreate returns -6680 for packed 32RGBA on macOS; back it via IOSurfaceCreate. */
+        /* Fallback to explicit IOSurfaceCreate if CoreVideo refuses direct allocation for a packed 32-bit format. */
         if ((created != kCVReturnSuccess || !next || !CVPixelBufferGetIOSurface(next)) && !planar) {
             if (next) {
                 CVPixelBufferRelease(next);

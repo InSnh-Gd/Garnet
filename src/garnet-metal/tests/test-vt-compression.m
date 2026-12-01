@@ -66,16 +66,10 @@ static CVReturn create_packed_iosurface_input(OSType fourcc, size_t bytesPerRow,
 
 static CVReturn create_input(OSType fourcc, bool misaligned, CVPixelBufferRef *buffer) {
     if (misaligned) return create_packed_iosurface_input(fourcc, misalignedPitch, buffer);
-    const CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, fourcc, (__bridge CFDictionaryRef)@{
+    return CVPixelBufferCreate(kCFAllocatorDefault, width, height, fourcc, (__bridge CFDictionaryRef)@{
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @256,
     }, buffer);
-    // CoreVideo returns -6680 (kCVReturnInvalidPixelFormat) for 32RGBA on macOS; back it via IOSurfaceCreate.
-    if (status == kCVReturnInvalidPixelFormat && fourcc == kCVPixelFormatType_32RGBA) {
-        const size_t alignedPitch = ((size_t)width * 4u + 255u) & ~(size_t)255u;
-        return create_packed_iosurface_input(fourcc, alignedPitch, buffer);
-    }
-    return status;
 }
 
 static OSStatus configure(VTCompressionSessionRef session, CFStringRef profile, bool lowLatency, bool rateLimit) {
@@ -85,6 +79,7 @@ static OSStatus configure(VTCompressionSessionRef session, CFStringRef profile, 
         (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @(lowLatency),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @1000000,
     } mutableCopy];
+    if (lowLatency) properties[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     if (profile) properties[(__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel] = (__bridge NSString *)profile;
     if (rateLimit) properties[(__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits] = @[@250000, @1];
     return VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);
@@ -101,7 +96,9 @@ static bool compress(const char *name, NSString *encoderID, CMVideoCodecType cod
     struct output output = { .codec = codec, .bitDepth = tenBit ? 10 : 8 };
     VTCompressionSessionRef session = NULL;
     CVPixelBufferRef input = NULL;
+    IOSurfaceRef inputSurface = NULL;
     CFTypeRef selected = NULL;
+    CFTypeRef lowLatencyProp = NULL;
     const char *step = "create session";
     bool passed = false;
     const bool pooled = codec == kCMVideoCodecType_H264 && fourcc == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -112,6 +109,18 @@ static bool compress(const char *name, NSString *encoderID, CMVideoCodecType cod
     } : nil;
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, width, height, codec,
         (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, compressed, &output, &session);
+    // On macOS x86_64, VideoToolbox rejects EnableLowLatencyRateControl in encoderSpecification (-12902)
+    // before invoking dynamically registered encoders; create the session and apply it as a session property.
+    if (lowLatency && status == kVTParameterErr) {
+        if (session) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+            session = NULL;
+        }
+        [specification removeObjectForKey:(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl];
+        status = VTCompressionSessionCreate(kCFAllocatorDefault, width, height, codec,
+            (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, compressed, &output, &session);
+    }
     if (status) goto done;
     step = "verify encoder ID";
     status = VTSessionCopyProperty(session, kVTCompressionPropertyKey_EncoderID, kCFAllocatorDefault, &selected);
@@ -119,6 +128,12 @@ static bool compress(const char *name, NSString *encoderID, CMVideoCodecType cod
     step = "configure encoder";
     status = configure(session, profile, lowLatency, rateLimit);
     if (status) goto done;
+    if (lowLatency) {
+        step = "verify low latency";
+        status = VTSessionCopyProperty(session, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                                       kCFAllocatorDefault, &lowLatencyProp);
+        if (status || !lowLatencyProp || !CFEqual(lowLatencyProp, kCFBooleanTrue)) goto done;
+    }
     step = "prepare encoder";
     status = VTCompressionSessionPrepareToEncodeFrames(session);
     if (status) goto done;
@@ -130,7 +145,9 @@ static bool compress(const char *name, NSString *encoderID, CMVideoCodecType cod
     } else {
         status = create_input(fourcc, misaligned, &input);
     }
-    if (status || !input || !CVPixelBufferGetIOSurface(input)) goto done;
+    inputSurface = input ? CVPixelBufferGetIOSurface(input) : NULL;
+    if (status || !input || !inputSurface || CVPixelBufferGetPixelFormatType(input) != fourcc ||
+        IOSurfaceGetPixelFormat(inputSurface) != fourcc) goto done;
     step = "verify input pitch";
     if (CVPixelBufferIsPlanar(input)) {
         if (CVPixelBufferGetPlaneCount(input) != 2 || CVPixelBufferGetBytesPerRowOfPlane(input, 0) % 256 ||
@@ -153,6 +170,7 @@ done:
     if (session) VTCompressionSessionInvalidate(session);
     if (session) CFRelease(session);
     if (selected) CFRelease(selected);
+    if (lowLatencyProp) CFRelease(lowLatencyProp);
     if (input) CVPixelBufferRelease(input);
     if (passed) printf("PASS %s\n", name);
     else fprintf(stderr, "FAIL %s (%s, status %d)\n", name, step, (int)status);
