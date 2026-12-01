@@ -115,8 +115,10 @@ enum class IdleDpmAction : uint8_t {
 };
 
 struct IdleDpmGovernor {
-	static constexpr uint32_t kStateAuto = 0u; // matches SMUPowerState::Auto
-	static constexpr uint32_t kStateLow  = 1u; // matches SMUPowerState::Low
+	static constexpr uint32_t kStateAuto   = 0u; // matches SMUPowerState::Auto
+	static constexpr uint32_t kStateLow    = 1u; // matches SMUPowerState::Low
+	// Hold Auto during early boot and resume so desktop bring-up does not stall at 200 MHz.
+	static constexpr uint64_t kBootGraceNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
 
 	bool     enabled         { false };
 	bool     idleClamp       { false };
@@ -126,11 +128,13 @@ struct IdleDpmGovernor {
 	uint32_t inFlight        { 0u };
 	uint64_t lastActiveNs    { 0ull };
 	uint64_t idleTimeoutNs   { kIdleDpmTimeoutNs };
+	uint64_t graceUntilNs    { 0ull };
 	uint32_t boostCount      { 0u };
 	uint32_t idleDropCount   { 0u };
 
 	void init(bool dpmEnabled, bool clampEnabled, uint64_t nowNs,
-	          uint64_t timeoutNs = kIdleDpmTimeoutNs) {
+	          uint64_t timeoutNs = kIdleDpmTimeoutNs,
+	          uint64_t graceNs = kBootGraceNs) {
 		enabled         = dpmEnabled;
 		idleClamp       = clampEnabled;
 		manualOverride  = false;
@@ -139,6 +143,7 @@ struct IdleDpmGovernor {
 		inFlight        = 0u;
 		lastActiveNs    = nowNs;
 		idleTimeoutNs   = timeoutNs;
+		graceUntilNs    = (graceNs > (UINT64_MAX - nowNs)) ? UINT64_MAX : (nowNs + graceNs);
 		boostCount      = 0u;
 		idleDropCount   = 0u;
 	}
@@ -219,6 +224,7 @@ struct IdleDpmGovernor {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 			return IdleDpmAction::None;
 		}
+		if (nowNs < graceUntilNs) return IdleDpmAction::None;
 		if (nowNs >= lastActiveNs && (nowNs - lastActiveNs) >= idleTimeoutNs) {
 			return IdleDpmAction::SetLow;
 		}

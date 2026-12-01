@@ -87,7 +87,8 @@ int main() {
 	{
 		constexpr uint64_t kMs = 1000ULL * 1000ULL;
 		IdleDpmGovernor gov {};
-		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, /*nowNs=*/1000ULL * kMs);
+		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, /*nowNs=*/1000ULL * kMs,
+		         kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
 		expect(gov.active() && !gov.is_low(), "governor starts active in SMUPowerState::Auto");
 
 		// Not idle long enough yet (999 ms < 1000 ms).
@@ -176,7 +177,8 @@ int main() {
 		// Light desktop compositing hysteresis: 1..5 submits/250 ms (4..20 Hz) drops
 		// Auto -> Low and stays in Low; >= 8 submits/250 ms (32 Hz) or 50 ms hwBusy boosts.
 		IdleDpmGovernor deskGov {};
-		deskGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs);
+		deskGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		             kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
 		// Sustained 24+ Hz (6 submits / 250 ms) keeps Auto alive indefinitely.
 		expect(deskGov.on_tick(1500ULL * kMs, false, kIdleDpmKeepAutoSubmits) == IdleDpmAction::None,
 		       "6 submits/250ms keeps Auto alive");
@@ -453,7 +455,8 @@ int main() {
 
 		constexpr uint64_t kMs = 1000ULL * 1000ULL;
 		IdleDpmGovernor gov {};
-		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs);
+		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		         kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
 		expect(gov.on_tick(2000ULL * kMs, false) == IdleDpmAction::SetLow, "idle enters Low");
 		gov.commit(IdleDpmAction::SetLow, true);
 
@@ -586,6 +589,71 @@ int main() {
 			on_resume(sFail);
 			expect(sFail.dirty && sFail.ds == DsState::CtlFailed, "on_resume preserves CtlFailed");
 		}
+	}
+
+	// Idle-DPM 15 s boot/resume grace window.
+	{
+		constexpr uint64_t kMs = 1000ULL * 1000ULL;
+		const uint64_t tStart = 2000ULL * kMs;
+		static_assert(IdleDpmGovernor::kBootGraceNs == 15000ULL * kMs, "default boot grace is 15 s");
+
+		// Pure idle holds Auto through start + 14.999 s and allows SetLow at exact start + 15.000 s.
+		IdleDpmGovernor gov {};
+		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart);
+		expect(gov.active() && !gov.is_low() && gov.graceUntilNs == tStart + IdleDpmGovernor::kBootGraceNs,
+		       "default init arms 15 s boot grace in Auto");
+		expect(gov.on_tick(tStart + 1000ULL * kMs, false) == IdleDpmAction::None,
+		       "1 s idle during boot grace stays Auto");
+		expect(gov.on_tick(tStart + 14999ULL * kMs, false, 4u) == IdleDpmAction::None,
+		       "14.999 s idle during boot grace stays Auto");
+		expect(gov.on_tick(tStart + 15000ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "exact 15 s mark allows SetLow when idle >= 1 s");
+		gov.commit(IdleDpmAction::SetLow, true);
+		expect(gov.is_low() && gov.idleDropCount == 1u, "post-grace SetLow commits normally");
+
+		// Activity near grace end delays SetLow to max(start + 15 s, lastActive + 1 s).
+		IdleDpmGovernor lateAct {};
+		lateAct.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart);
+		expect(lateAct.on_activity(tStart + 14500ULL * kMs) == IdleDpmAction::None,
+		       "activity during grace refreshes lastActive without SMU traffic");
+		expect(lateAct.on_tick(tStart + 15000ULL * kMs, false) == IdleDpmAction::None,
+		       "at start + 15 s, recent activity still holds Auto");
+		expect(lateAct.on_tick(tStart + 15499ULL * kMs, false) == IdleDpmAction::None,
+		       "at lastActive + 999 ms, Auto still held");
+		expect(lateAct.on_tick(tStart + 15500ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "at max(start + 15 s, lastActive + 1 s), SetLow fires");
+
+		// idleClamp starts in Low regardless of grace.
+		IdleDpmGovernor clampGov {};
+		clampGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/true, tStart);
+		expect(!clampGov.active() && clampGov.is_low(),
+		       "idleClamp starts in Low regardless of default 15 s grace");
+		expect(clampGov.on_tick(tStart + 1000ULL * kMs, true) == IdleDpmAction::None,
+		       "idleClamp stays clamped during grace window");
+
+		// manualOverride stays authoritative during and after grace.
+		IdleDpmGovernor manGov {};
+		manGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart);
+		manGov.on_manual_override(IdleDpmGovernor::kStateLow);
+		expect(!manGov.active() && manGov.is_low(), "manual Low override takes effect during grace");
+		expect(manGov.on_activity(tStart + 5000ULL * kMs) == IdleDpmAction::None,
+		       "manual Low override blocks boosts during grace");
+		manGov.on_manual_override(IdleDpmGovernor::kStateAuto);
+		expect(manGov.on_tick(tStart + 30000ULL * kMs, false) == IdleDpmAction::None,
+		       "manual Auto override blocks SetLow past grace");
+
+		// graceNs = 0 reproduces pre-grace steady-state drop at start + 1 s.
+		IdleDpmGovernor zeroGrace {};
+		zeroGrace.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, tStart, kIdleDpmTimeoutNs, 0ULL);
+		expect(zeroGrace.on_tick(tStart + 999ULL * kMs, false) == IdleDpmAction::None,
+		       "grace=0 holds Auto at 999 ms");
+		expect(zeroGrace.on_tick(tStart + 1000ULL * kMs, false) == IdleDpmAction::SetLow,
+		       "grace=0 allows SetLow at 1000 ms");
+
+		// Saturating addition avoids wrap-around near UINT64_MAX.
+		IdleDpmGovernor satGov {};
+		satGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, UINT64_MAX - 100ULL);
+		expect(satGov.graceUntilNs == UINT64_MAX, "graceUntilNs saturates on uint64_t overflow");
 	}
 
 	std::printf("garnet_power_policy_test: %d checks, %d failed\n", gChecks, gFail);
