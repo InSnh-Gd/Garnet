@@ -1904,6 +1904,7 @@ GARNET_INTERNAL_EXTERN void rdna4_vs_latch(void);
 GARNET_INTERNAL_EXTERN void rdna4_vs_tick(void);
 GARNET_INTERNAL_EXTERN void rdna4_vs_report(unsigned tick);
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_enabled(void);
+GARNET_INTERNAL_EXTERN void rdna4_vs_note_submit(uint64_t nowNs);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_pathb(BOOL skipped);
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_sync_wb_on(void);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_vs_get_layout(uint64_t vsId);

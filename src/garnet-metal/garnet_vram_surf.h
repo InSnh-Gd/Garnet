@@ -15,6 +15,8 @@
 #define GARNET_VS_CLASS2_WRITES_NEEDED 2u
 #define GARNET_VS_CLASS2_WINDOW_NS     1000000000ULL   // 1 s sliding window
 #define GARNET_VS_OBS_CAP              128u
+#define GARNET_IOS_OPT_RT_MIN_PIXELS   65536ULL        // >= 256x256 px (covers tiles and wide bars)
+#define GARNET_IOS_OPT_RT_VRAM_RESERVE (512ULL << 20)
 
 // Vulkan VkFormat numeric values (verified via _Static_assert in garnet_resources.m).
 #define GARNET_VS_VK_RGBA8_UNORM       37u
@@ -569,6 +571,82 @@ static inline void garnet_vs_invalidate_cpu_write(garnet_vs_cache_t *c, uint64_t
 }
 
 // ---- Idle & Sync Flush Scheduling ----
+
+// Defer background idle writeback while WindowServer has recently submitted frames so
+// rdna4.vs-flush does not contend with ws_main_thread on RDNA4R.qlock during active
+// resize or compositing bursts. Synchronous flushes (getBytes, synchronizeResource,
+// eviction, capture, incompatible probe) bypass this check.
+static inline int garnet_vs_should_defer_idle_flush(uint64_t now_ns, uint64_t last_submit_ns) {
+    if (!last_submit_ns) return 0;
+    if (now_ns < last_submit_ns) return 1;
+    return (now_ns - last_submit_ns) < GARNET_VS_IDLE_FLUSH_NS ? 1 : 0;
+}
+
+// Route non-WindowServer RenderTarget IOSurfaces onto pooled OPTIMAL VRAM + GFX12 DCC
+// (copy Path (b)) instead of LINEAR GTT over PCIe when geometry and VRAM headroom qualify,
+// keeping WindowServer, read-only/sampled-only surfaces, multi-plane YUV, tiny surfaces,
+// and explicit GARNET_IOS_PATH=a overrides untouched.
+static inline int garnet_ios_prefer_optimal_rt(int is_ws, int is_disp, int vram_surf_cached,
+                                               int host_read_only, int force_path_a,
+                                               int has_render_target, int att_ok,
+                                               size_t plane_count, uint64_t width, uint64_t height,
+                                               uint64_t est_bytes, uint64_t working_set,
+                                               uint64_t alloc_total) {
+    if (is_ws || is_disp || vram_surf_cached || host_read_only || force_path_a) return 0;
+    if (!has_render_target || !att_ok || plane_count > 1u) return 0;
+    if (!width || !height || width > UINT32_MAX || height > UINT32_MAX) return 0;
+    if (width * height < GARNET_IOS_OPT_RT_MIN_PIXELS) return 0;
+    if (!working_set || !est_bytes) return 0;
+    const uint64_t quarter = working_set >> 2;
+    const uint64_t reserve = quarter > GARNET_IOS_OPT_RT_VRAM_RESERVE
+                                 ? quarter : GARNET_IOS_OPT_RT_VRAM_RESERVE;
+    if (working_set <= reserve) return 0;
+    const uint64_t budget = working_set - reserve;
+    if (alloc_total >= budget || est_bytes > budget - alloc_total) return 0;
+    return 1;
+}
+
+// Decide VkImageCreateFlags and optional 2-entry UNORM/sRGB VkImageFormatListCreateInfo
+// for OPTIMAL copy-path images so RADV keeps GFX12 DCC whenever arbitrary cross-family
+// PixelFormatView or storage-image usage is not requested. Returns viewFormatCount (0 or 2).
+static inline uint32_t garnet_ios_opt_image_format_list(uint32_t vk_fmt,
+                                                        int has_pixel_format_view,
+                                                        int has_storage_usage,
+                                                        int srgb_ext_storage,
+                                                        uint32_t list_out[2],
+                                                        int *mutable_out,
+                                                        int *ext_usage_out) {
+    if (srgb_ext_storage && has_storage_usage) {
+        if (mutable_out) *mutable_out = 1;
+        if (ext_usage_out) *ext_usage_out = 1;
+        return 0u;
+    }
+    if (has_pixel_format_view || has_storage_usage) {
+        if (mutable_out) *mutable_out = 1;
+        if (ext_usage_out) *ext_usage_out = 0;
+        return 0u;
+    }
+    uint32_t cnt = 0u;
+    (void)garnet_vs_format_family(vk_fmt, NULL, list_out, &cnt);
+    if (mutable_out) *mutable_out = (cnt == 2u) ? 1 : 0;
+    if (ext_usage_out) *ext_usage_out = 0;
+    return cnt == 2u ? 2u : 0u;
+}
+
+// Returns 1 iff a 2D blit completely overwrites every texel of a single-level, single-layer
+// root texture so copy-path IOSurface upload before the blit can be safely elided.
+static inline int garnet_ios_blit_full_overwrite(int same_image, int is_root, int is_3d,
+                                                 uint32_t levels, uint32_t layers,
+                                                 uint64_t tex_w, uint64_t tex_h,
+                                                 uint64_t dst_level, uint64_t dst_slice,
+                                                 uint64_t ox, uint64_t oy, uint64_t oz,
+                                                 uint64_t sw, uint64_t sh, uint64_t sd) {
+    if (same_image || !is_root || is_3d) return 0;
+    if (levels != 1u || layers != 1u) return 0;
+    if (dst_level != 0ULL || dst_slice != 0ULL) return 0;
+    if (ox != 0ULL || oy != 0ULL || oz != 0ULL) return 0;
+    return (tex_w > 0ULL && tex_h > 0ULL && sw == tex_w && sh == tex_h && sd == 1ULL) ? 1 : 0;
+}
 
 static inline int garnet_vs_pick_idle_flush(garnet_vs_cache_t *c, uint64_t now_ns,
                                             uint64_t *out_id, uint64_t *out_gen) {

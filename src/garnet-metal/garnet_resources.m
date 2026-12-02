@@ -989,6 +989,10 @@ GARNET_INTERNAL BOOL rdna4_vs_enabled(void) {
     return RDNA4VS.on;
 }
 
+GARNET_INTERNAL void rdna4_vs_note_submit(uint64_t nowNs) {
+    if (RDNA4VS.on) atomic_store_explicit(&RDNA4VS.lastSubmitNs, nowNs, memory_order_relaxed);
+}
+
 GARNET_INTERNAL void rdna4_vs_note_pathb(BOOL skipped) {
     if (skipped) atomic_fetch_add_explicit(&RDNA4VS.pathbSkipped, 1, memory_order_relaxed);
     else atomic_fetch_add_explicit(&RDNA4VS.pathbUploads, 1, memory_order_relaxed);
@@ -1151,11 +1155,16 @@ static void rdna4_vs_idle_timer_fire(void) {
         pthread_mutex_unlock(&RDNA4VS.mu);
         return;
     }
+    if (garnet_vs_should_defer_idle_flush(rdna4_now(), atomic_load_explicit(&RDNA4VS.lastSubmitNs, memory_order_relaxed)))
+        return;
     pthread_mutex_lock(&RDNA4VS.mu);
     const size_t maxIter = RDNA4VS.c.n < 256 ? RDNA4VS.c.n + 1 : 256;
     pthread_mutex_unlock(&RDNA4VS.mu);
     for (size_t iter = 0; iter < maxIter; iter++) {
         if (atomic_load(&rdna4_submit_fault) != VK_SUCCESS) break;
+        const uint64_t now = rdna4_now();
+        if (garnet_vs_should_defer_idle_flush(now, atomic_load_explicit(&RDNA4VS.lastSubmitNs, memory_order_relaxed)))
+            break;
         uint64_t fid = 0, fgen = 0;
         VkImage optImg = VK_NULL_HANDLE;
         VkBuffer ibuf = VK_NULL_HANDLE;
@@ -1163,7 +1172,7 @@ static void rdna4_vs_idle_timer_fire(void) {
         uint32_t w = 0, h = 0, bpp = 4;
         uint64_t poff = 0, bpr = 0;
         pthread_mutex_lock(&RDNA4VS.mu);
-        int picked = garnet_vs_pick_idle_flush(&RDNA4VS.c, rdna4_now(), &fid, &fgen);
+        int picked = garnet_vs_pick_idle_flush(&RDNA4VS.c, now, &fid, &fgen);
         if (picked) {
             garnet_vs_ent_t *e = garnet_vs_find(&RDNA4VS.c, fid);
             if (e) {

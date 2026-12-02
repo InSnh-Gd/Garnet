@@ -11,6 +11,7 @@
 #include "garnet_commands_internal.h"
 #include "garnet_luma_workgroup.h"
 #include "garnet_mps_wmma_vk.h"
+#include "garnet_vram_surf.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputeEncoder (11e R2)
@@ -1348,7 +1349,12 @@ RDNA4_DNR(RDNA4BlitEncoder)
         [_cb rdna4BufferTouch:(RDNA4Buffer *)src write:NO endPass:nil];
         if ([_cb rdna4Error]) return;
     }
-    rdna4_ios_usek(_cb, t, YES, YES, RDNA4DF_W_BLIT);
+    const BOOL fullOverwrite = garnet_ios_blit_full_overwrite(
+        0, [t rootResource] == t ? 1 : 0, [t textureType] == MTLTextureType3D ? 1 : 0,
+        [t rdna4Levels], [t rdna4ImageLayers], (uint64_t)[t width], (uint64_t)[t height],
+        (uint64_t)dl, (uint64_t)ds, (uint64_t)dorg.x, (uint64_t)dorg.y, (uint64_t)dorg.z,
+        (uint64_t)sz.width, (uint64_t)sz.height, (uint64_t)sz.depth) != 0;
+    rdna4_ios_usek(_cb, t, !fullOverwrite, YES, RDNA4DF_W_BLIT);
     if ([t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]] &&
         [(RDNA4Buffer *)[t buffer] rdna4ManagedHasDirty]) {
         (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[t buffer] endPass:nil];
@@ -1418,7 +1424,12 @@ RDNA4_DNR(RDNA4BlitEncoder)
     if (!sameImage && destinationSurface && (sourceSurface ? IOSurfaceGetID(sourceSurface) != IOSurfaceGetID(destinationSurface)
                                                           : ![a rdna4IsIOS]))
         rdna4_blit_note_overwrite(_cb, b, dorg, sz, dl, ds);
-    rdna4_ios_usek(_cb, b, YES, YES, RDNA4DF_W_BLIT);
+    const BOOL fullOverwrite = garnet_ios_blit_full_overwrite(
+        sameImage ? 1 : 0, [b rootResource] == b ? 1 : 0, b3 ? 1 : 0,
+        [b rdna4Levels], [b rdna4ImageLayers], (uint64_t)[b width], (uint64_t)[b height],
+        (uint64_t)dl, (uint64_t)ds, (uint64_t)dorg.x, (uint64_t)dorg.y, (uint64_t)dorg.z,
+        (uint64_t)sz.width, (uint64_t)sz.height, (uint64_t)sz.depth) != 0;
+    rdna4_ios_usek(_cb, b, !fullOverwrite, YES, RDNA4DF_W_BLIT);
     if ([b rdna4BufLinear] && [[b buffer] isKindOfClass:[RDNA4Buffer class]] &&
         [(RDNA4Buffer *)[b buffer] rdna4ManagedHasDirty]) {
         (void)[_cb rdna4FlushManagedBuffer:(RDNA4Buffer *)[b buffer] endPass:nil];

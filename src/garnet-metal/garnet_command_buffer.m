@@ -2934,6 +2934,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     BOOL submitAttempted = NO, nativeDone = NO, elidedDispCopy = NO;
     uint64_t argumentSubmissionEpoch = 0;
     uint64_t submittedOrderSeq = 0;
+    if (rdna4_vs_enabled()) rdna4_vs_note_submit(rdna4_now());
     if (submitCompute) {
         // Dedicated compute queue: when dirty Managed dual-copy buffers exist and no GFX
         // ordering dependency or in-flight GFX work requires cross-queue serialization,
@@ -3389,6 +3390,7 @@ GARNET_INTERNAL void rdna4s_record_copy_img_preserve(VkCommandBuffer cmd, RDNA4T
     _nextSegment++;
     _inFlight = YES;
     _readyTime = rdna4_now();
+    rdna4_vs_note_submit(_readyTime);
     pthread_mutex_unlock(&_smu);
     // Buffer owner publication may wait for a setter or refinement. Never do
     // that while holding the command-buffer submit lock.

@@ -1171,7 +1171,16 @@ RDNA4_DNR(RDNA4Texture)
         use |= VK_IMAGE_USAGE_STORAGE_BIT;
     // The first submitted segment restores the first-use snapshot with vkCmdCopyBufferToImage into the
     // LINEAR image bound to these host pages, even for a sampled-only use. RO imports need path (b).
-    BOOL tryA = !_vramSurfCached && !_hostReadOnly && !(force && force[0] == 'b');
+    // Route non-WindowServer RenderTarget IOSurfaces onto pooled OPTIMAL VRAM + GFX12 DCC (path (b))
+    // so multi-pass compositing runs at VRAM bandwidth instead of PCIe LINEAR read-modify-write.
+    const BOOL preferOptRt = garnet_ios_prefer_optimal_rt(
+        rdna4_is_ws() ? 1 : 0, _disp ? 1 : 0, _vramSurfCached ? 1 : 0,
+        _hostReadOnly ? 1 : 0, (force && force[0] == 'a') ? 1 : 0,
+        (d.usage & MTLTextureUsageRenderTarget) ? 1 : 0, attOK ? 1 : 0,
+        pc, (uint64_t)_w, (uint64_t)_h, (uint64_t)ialloc,
+        rdna4_device_caps().working_set,
+        atomic_load_explicit(&rdna4_alloc_total, memory_order_relaxed)) != 0;
+    BOOL tryA = !_vramSurfCached && !_hostReadOnly && !(force && force[0] == 'b') && !preferOptRt;
     VkImageUsageFlags linUse = use;
     const BOOL linSrgbExtSt = iosSrgbExtSt && (linUse & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     if (tryA) {   // path (a) needs the LINEAR-tiling features for every usage asked for (RADV does not check at vkCreateImage); otherwise the copy path (b)
@@ -1305,8 +1314,23 @@ RDNA4_DNR(RDNA4Texture)
     }
     if (!_vramSurfCached && !_iosLinear) {   // path (b): optimal device-local image + a VkBuffer over the import
         const BOOL optExtSt = iosSrgbExtSt && (use & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+        uint32_t optFmtListU32[2] = { 0, 0 };
+        int optMut = 0, optExt = 0;
+        const uint32_t optFmtListCnt = garnet_ios_opt_image_format_list(
+            (uint32_t)_fmt->vk,
+            (_usage & MTLTextureUsagePixelFormatView) ? 1 : 0,
+            (use & VK_IMAGE_USAGE_STORAGE_BIT) ? 1 : 0,
+            optExtSt ? 1 : 0,
+            optFmtListU32, &optMut, &optExt);
+        const VkFormat optVkFmtList[2] = { (VkFormat)optFmtListU32[0], (VkFormat)optFmtListU32[1] };
+        VkImageFormatListCreateInfo optFlci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = optFmtListCnt,
+            .pViewFormats = optVkFmtList,
+        };
         VkImageCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (optExtSt ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0),
+            .pNext = optFmtListCnt == 2u ? &optFlci : NULL,
+            .flags = (optMut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) | (optExt ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0),
             .imageType = VK_IMAGE_TYPE_2D, .format = _fmt->vk, .extent = { (uint32_t)_w, (uint32_t)_h, 1 },
             .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
         if (garnet_async_compute_use_concurrent_image(RDNA4R.asyncComputeOn ? 1 : 0, RDNA4R.qfi, RDNA4R.computeQfi, 0)) {
@@ -1316,6 +1340,7 @@ RDNA4_DNR(RDNA4Texture)
         }
         r = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
         if (r != VK_SUCCESS && !optExtSt && !(_usage & MTLTextureUsagePixelFormatView)) {
+            ic.pNext = NULL;
             ic.flags = 0;
             r = vkCreateImage(RDNA4R.dev, &ic, NULL, &_img);
         }
@@ -1374,10 +1399,16 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
     const char *env = getenv("GARNET_NO_BUF_TEX_LINEAR");
     return (env && env[0] == '1' && env[1] == '\0') ? NO : YES;
 }
+static BOOL rdna4_buf_tex_linear_imported_enabled(void) {
+    const char *env = getenv("GARNET_BUF_TEX_LINEAR_IMPORTED");
+    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+}
 // A texture over a buffer (Metal's linear texture; QuartzCore's client-memory backing stores). Single-level 2D, formats of the table, Shared/Managed buffer.
-// For non-DCC HOST_VISIBLE Managed dual-copy VRAM and imported host-memory buffers (PTE.D=0), binds a zero-copy
-// VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR VkImage directly onto the buffer's backing memory
-// (initialLayout PREINITIALIZED) when layout, alignment, and format support match; otherwise falls back fail-closed to copy path (b).
+// For non-DCC HOST_VISIBLE Managed dual-copy VRAM (and opt-in imported host-memory buffers via
+// GARNET_BUF_TEX_LINEAR_IMPORTED=1), binds a zero-copy VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR
+// VkImage directly onto the buffer's backing memory (initialLayout PREINITIALIZED) when layout,
+// alignment, and format support match; imported host buffers default to copy path (b) into pooled
+// OPTIMAL VRAM + DCC so client backing-store teardown never stalls on synchronous GPU fence waits.
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d buffer:(RDNA4Buffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr error:(NSError **)err {
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         self = [self initTextureBufferWithDevice:dev descriptor:d buffer:b offset:off error:err];
@@ -1412,7 +1443,10 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
     int bBackingMt = -1;
     const BOOL isManagedDual = [b rdna4ManagedDual];
     const BOOL isImported = [b rdna4Imported];
-    if (!plan.isDS && (isManagedDual || isImported) && ![b rdna4HostReadOnly] &&
+    if (!plan.isDS &&
+        garnet_buf_tex_linear_backing_ok(isManagedDual ? 1 : 0, isImported ? 1 : 0,
+                                         [b rdna4HostReadOnly] ? 1 : 0,
+                                         rdna4_buf_tex_linear_imported_enabled() ? 1 : 0) &&
         rdna4_buf_tex_linear_enabled() &&
         [b rdna4BackingVkMemory:&bMem offset:&bMemOff size:&bMemCap memType:&bBackingMt]) {
         const int noCpuAccess = (bBackingMt < 0 || (uint32_t)bBackingMt >= RDNA4R.mp.memoryTypeCount ||
@@ -1517,6 +1551,22 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
         }
     }
     if (!_bufLinear) {
+        uint32_t bufFmtListU32[2] = { 0, 0 };
+        const uint32_t bufFmtListCnt = (!plan.isDS && !ic.pNext &&
+            (ic.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+            !(ic.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+            ? garnet_ios_opt_image_format_list((uint32_t)ic.format,
+                                               (_usage & MTLTextureUsagePixelFormatView) ? 1 : 0,
+                                               (ic.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1 : 0,
+                                               0, bufFmtListU32, NULL, NULL)
+            : 0u;
+        const VkFormat bufVkFmtList[2] = { (VkFormat)bufFmtListU32[0], (VkFormat)bufFmtListU32[1] };
+        VkImageFormatListCreateInfo bufFlci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = bufFmtListCnt,
+            .pViewFormats = bufVkFmtList,
+        };
+        if (bufFmtListCnt == 2u) ic.pNext = &bufFlci;
         _imageFlags = ic.flags;
         _vkUsage = ic.usage;
         _hasStorageUsage = (ic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;

@@ -21,6 +21,7 @@ typedef struct {
     dispatch_source_t timer;
     BOOL timerArmed;
     _Atomic int syncWb;
+    _Atomic uint64_t lastSubmitNs;
     _Atomic uint64_t pathbUploads;
     _Atomic uint64_t pathbSkipped;
     garnet_vs_cache_t c;

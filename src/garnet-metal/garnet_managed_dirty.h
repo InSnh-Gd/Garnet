@@ -181,8 +181,21 @@ static inline int garnet_ios_writeback_needs_host_sync(int is_managed_dual) {
     return is_managed_dual ? 0 : 1;
 }
 
+// Backing eligibility for zero-copy linear image aliasing on -[MTLBuffer newTextureWithDescriptor:...].
+// Default ON for writable Managed dual-copy VRAM buffers; imported host-memory buffers
+// (newBufferWithBytesNoCopy:) default OFF so they render into pooled OPTIMAL VRAM + DCC via
+// copy path (b) and never stall -[RDNA4Buffer dealloc] on a synchronous GPU fence wait.
+static inline int garnet_buf_tex_linear_backing_ok(int is_managed_dual,
+                                                   int is_imported,
+                                                   int host_read_only,
+                                                   int allow_imported) {
+    if (host_read_only) return 0;
+    if (is_managed_dual) return 1;
+    return (is_imported && allow_imported) ? 1 : 0;
+}
+
 // Zero-copy linear image alias eligibility for -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:].
-// Supports non-DCC HOST_VISIBLE DEVICE_LOCAL Managed dual-copy buffers and imported host-memory
+// Supports non-DCC HOST_VISIBLE DEVICE_LOCAL Managed dual-copy buffers and opt-in imported host-memory
 // buffers (GTT, PTE.D=0). Fail-closed: rejects NO_CPU_ACCESS BOs (GFX12 PTE.D=1 DCC) and any
 // format, layout, memory type, alignment, granularity, or bounds mismatch.
 static inline int garnet_buf_tex_linear_eligible_ex(int backing_eligible,

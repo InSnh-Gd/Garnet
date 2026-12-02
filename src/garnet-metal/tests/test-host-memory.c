@@ -813,6 +813,74 @@ static void suite_vram_surf(void) {
     CHECK("vs clean disp re-uploads", garnet_vs_peek_needs_upload(&c, idDisp, 52) == 1 && garnet_vs_begin_access(&c, idDisp, 52, 1, 0, 0) == 1);
     garnet_vs_note_gpu_write(&c, idDisp, 52, 8000, 0); garnet_vs_invalidate_cpu_write(&c, idDisp);
     CHECK("vs disp cpu inv", garnet_vs_peek_needs_upload(&c, idDisp, 52) == 1);
+
+    // Idle flush deferral during active WindowServer submissions (avoids RDNA4R.qlock contention).
+    CHECK("vs idle flush defers during active submissions and runs after 50 ms quiescence",
+          garnet_vs_should_defer_idle_flush(1000000000ULL, 0ULL) == 0 &&
+          garnet_vs_should_defer_idle_flush(1000000000ULL, 1000000500ULL) == 1 &&
+          garnet_vs_should_defer_idle_flush(1000000000ULL, 1000000000ULL) == 1 &&
+          garnet_vs_should_defer_idle_flush(1016000000ULL, 1000000000ULL) == 1 &&
+          garnet_vs_should_defer_idle_flush(1000000000ULL + GARNET_VS_IDLE_FLUSH_NS - 1ULL, 1000000000ULL) == 1 &&
+          garnet_vs_should_defer_idle_flush(1000000000ULL + GARNET_VS_IDLE_FLUSH_NS, 1000000000ULL) == 0 &&
+          garnet_vs_should_defer_idle_flush(1100000000ULL, 1000000000ULL) == 0);
+
+    // Non-WindowServer RenderTarget IOSurface OPTIMAL VRAM routing across representative
+    // geometries (tile, wide bar, 1080p, 4K) and GPU working sets (4/8/16/24 GiB).
+    CHECK("ios opt-rt routes non-WS RenderTarget IOSurfaces across sizes and GPU profiles",
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 256u, 256u, 256 * KIB, 3 * GIB, 0ULL) == 1 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 3840u, 64u, 1 * MIB, 6 * GIB, 256 * MIB) == 1 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 512 * MIB) == 1 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 3840u, 2160u, 33 * MIB, 18 * GIB, 1 * GIB) == 1);
+    CHECK("ios opt-rt rejects WS, disp, cached, RO, force-a, non-RT, multi-plane, tiny, and tight VRAM",
+          garnet_ios_prefer_optimal_rt(1, 0, 0, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 1, 0, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 1, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 1, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 1, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 0, 1, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 0, 1u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 2u, 1920u, 1080u, 8 * MIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 128u, 128u, 64 * KIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 256u, 255u, 256 * KIB, 12 * GIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 0ULL, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 1920u, 1080u, 8 * MIB, 512 * MIB, 0ULL) == 0 &&
+          garnet_ios_prefer_optimal_rt(0, 0, 0, 0, 0, 1, 1, 1u, 3840u, 2160u, 33 * MIB, 8 * GIB, 6 * GIB) == 0);
+
+    // Copy-path OPTIMAL image format-list selection for GFX12 DCC preservation.
+    {
+        uint32_t fl[2] = { 0, 0 };
+        int mut = -1, ext = -1;
+        CHECK("ios opt format list pairs UNORM/sRGB for BGRA8/RGBA8 DCC preservation",
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_BGRA8_UNORM, 0, 0, 0, fl, &mut, &ext) == 2u &&
+              fl[0] == GARNET_VS_VK_BGRA8_UNORM && fl[1] == GARNET_VS_VK_BGRA8_SRGB && mut == 1 && ext == 0 &&
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_RGBA8_SRGB, 0, 0, 0, fl, &mut, &ext) == 2u &&
+              fl[0] == GARNET_VS_VK_RGBA8_UNORM && fl[1] == GARNET_VS_VK_RGBA8_SRGB && mut == 1 && ext == 0);
+        CHECK("ios opt format list drops MUTABLE_FORMAT for non-sRGB formats without PFV/storage",
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_A2B10G10R10_UNORM, 0, 0, 0, fl, &mut, &ext) == 0u &&
+              mut == 0 && ext == 0 &&
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_RGBA16_SFLOAT, 0, 0, 0, fl, &mut, &ext) == 0u &&
+              mut == 0 && ext == 0);
+        CHECK("ios opt format list keeps unrestricted mutable on PFV/storage and ext usage on sRGB storage",
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_BGRA8_UNORM, 1, 0, 0, fl, &mut, &ext) == 0u &&
+              mut == 1 && ext == 0 &&
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_BGRA8_UNORM, 0, 1, 0, fl, &mut, &ext) == 0u &&
+              mut == 1 && ext == 0 &&
+              garnet_ios_opt_image_format_list(GARNET_VS_VK_BGRA8_SRGB, 0, 1, 1, fl, &mut, &ext) == 0u &&
+              mut == 1 && ext == 1);
+    }
+
+    // Full-surface 2D blit upload elision predicate.
+    CHECK("ios blit full overwrite matches only complete single-level root 2D writes",
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 1 &&
+          garnet_ios_blit_full_overwrite(1, 1, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 0, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 1, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 2u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 2u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 1u, 1920u, 1080u, 1u, 0u, 0u, 0u, 0u, 1920u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 1u, 0u, 0u, 1919u, 1080u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1079u, 1u) == 0 &&
+          garnet_ios_blit_full_overwrite(0, 1, 0, 1u, 1u, 1920u, 1080u, 0u, 0u, 0u, 0u, 0u, 1920u, 1080u, 2u) == 0);
     garnet_vs_destroy(&c);
 }
 
@@ -1022,7 +1090,14 @@ static void suite_managed_and_linear_policy(void) {
         CHECK("managed small-bar refuses visible-only VRAM", pri == -1 && fb == -1);
     }
 
-    // 3. Fail-closed GFX12 DCC guard (!no_cpu_access) and imported host-memory linear aliasing.
+    // 3. Default linear buffer-texture backing gate + fail-closed GFX12 DCC guard (!no_cpu_access).
+    CHECK("buf_tex_linear backing defaults ON for Managed VRAM and OFF for imported host buffers",
+          garnet_buf_tex_linear_backing_ok(1, 0, 0, 0) == 1 &&
+          garnet_buf_tex_linear_backing_ok(0, 1, 0, 0) == 0 &&
+          garnet_buf_tex_linear_backing_ok(0, 1, 0, 1) == 1 &&
+          garnet_buf_tex_linear_backing_ok(1, 0, 1, 1) == 0 &&
+          garnet_buf_tex_linear_backing_ok(0, 1, 1, 1) == 0 &&
+          garnet_buf_tex_linear_backing_ok(0, 0, 0, 1) == 0);
     CHECK("buf_tex_linear_ex rejects NO_CPU_ACCESS BO (PTE.D=1 DCC) fail-closed",
           garnet_buf_tex_linear_eligible_ex(1, 1, 0, 0, 0, 1, 1u, 1u, 1u,
                                             16896ULL, 16896ULL, 0ULL, 0, 0x1u,
