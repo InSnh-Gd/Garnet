@@ -8,14 +8,15 @@ import GarnetCore
 struct VulkanRoutingView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualDenyTarget: String = ""
+    @State private var manualOpenGLDenyTarget: String = ""
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Native Vulkan Routing")
+                    Text("Native Vulkan & OpenGL 4.6 Routing")
                         .font(.title2).bold()
-                    Text("Zero-modification RADV routing for Steam, emulators, and Wine/CrossOver")
+                    Text("Zero-modification RADV Vulkan 1.4 and Mesa 27 Zink OpenGL 4.6 routing for macOS apps, Minecraft/LWJGL 3, and Wine/CrossOver")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -244,8 +245,162 @@ struct VulkanRoutingView: View {
                     }
                 }
 
+                Section("OpenGL 4.6 (Mesa 27 Zink)") {
+                    let glEnabled = model.openglStatus?.enabled ?? false
+                    let lwjglEnabled = model.openglStatus?.globalLWJGLEnabled ?? true
+
+                    Toggle(
+                        "Enable OpenGL 4.6 Zink Runtime (/Library/Vulkan/gl)",
+                        isOn: Binding(
+                            get: { glEnabled },
+                            set: { model.setOpenGLEnabled($0) }
+                        )
+                    )
+                    .disabled(model.isBusy)
+
+                    Toggle(
+                        "Global LWJGL 3 Auto-Routing (JAVA_TOOL_OPTIONS, Default ON)",
+                        isOn: Binding(
+                            get: { lwjglEnabled },
+                            set: { model.setOpenGLGlobalLWJGLEnabled($0) }
+                        )
+                    )
+                    .disabled(model.isBusy)
+
+                    Text("Merges only inert -Dorg.lwjgl.* properties into JAVA_TOOL_OPTIONS while preserving all existing user JVM options. Unlocks OpenGL 4.6 (Sodium, Iris, Distant Horizons) without modifying any launcher.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    if let gl = model.openglStatus {
+                        HStack(spacing: 8) {
+                            statusPill("libEGL.1", ok: gl.eglInstalled)
+                            statusPill("Gallium Zink", ok: gl.galliumInstalled)
+                            statusPill("libGLESv2.2", ok: gl.glesv2Installed)
+                            statusPill("libGLzink", ok: gl.glZinkShimInstalled)
+                            statusPill("GLFW 3.4", ok: gl.glfwInstalled)
+                            statusPill("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
+                        }
+                        Text("LaunchAgent: \(gl.launchAgentInstalled ? "installed" : "not installed") | Session GARNET_GL_ZINK: \(gl.sessionEnv.garnetGLZink ?? "unset") | LWJGL Tokens Active: \(gl.sessionEnv.hasGarnetLWJGLTokens ? "yes" : "no")")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.copyMinecraftJVMArgs()
+                        } label: {
+                            Label("Copy Minecraft JVM Args", systemImage: "doc.on.doc")
+                        }
+                        .disabled(model.isBusy)
+
+                        Button {
+                            model.runOpenGLSelfTest(onscreen: false)
+                        } label: {
+                            Label("Run GL 4.6 Self-Test", systemImage: "checkmark.shield")
+                        }
+                        .disabled(model.isBusy || model.isRunningOpenGLSelfTest)
+
+                        if model.isRunningOpenGLSelfTest {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    Text(OpenGLRoutingManager.minecraftArgs())
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+
+                    if let testRes = model.openglSelfTestResult {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(testRes.summary)
+                                .font(.caption)
+                                .foregroundColor(testRes.passed ? .green : .red)
+                                .textSelection(.enabled)
+                            if let ver = testRes.glVersion {
+                                Text("GL_VERSION: \(ver)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            if let rend = testRes.glRenderer {
+                                Text("GL_RENDERER: \(rend)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Text("Compute Shader: \(testRes.computePassed ? "PASS" : "FAIL") | SSBO Readback: \(testRes.ssboPassed ? "PASS" : "FAIL")")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    if !model.openglActionMessage.isEmpty {
+                        Text(model.openglActionMessage)
+                            .font(.caption)
+                            .foregroundColor(model.openglActionFailed ? .red : .green)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                Section("Per-App Apple OpenGL 4.1 Fallback (OpenGL Denylist)") {
+                    Text("Listed apps bypass Zink OpenGL 4.6 in libglfw.3.dylib and libGLzink.dylib and fall back to native Apple OpenGL 4.1 without modifying the .app bundle.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    FileDropRow(
+                        systemImage: "hand.raised.circle",
+                        message: "Drop an .app bundle here, or choose one to fall back to Apple OpenGL 4.1",
+                        buttonTitle: "Choose .app…",
+                        disabled: model.isBusy,
+                        onPick: pickAppForOpenGLDenylist,
+                        onDropURL: { model.addOpenGLDenylistTarget($0.path) }
+                    )
+
+                    HStack {
+                        TextField("Bundle ID, app path, or executable name", text: $manualOpenGLDenyTarget)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Add Fallback") {
+                            let value = manualOpenGLDenyTarget
+                            manualOpenGLDenyTarget = ""
+                            model.addOpenGLDenylistTarget(value)
+                        }
+                        .disabled(model.isBusy || manualOpenGLDenyTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    let glEntries = model.openglStatus?.denylistEntries ?? []
+                    if glEntries.isEmpty {
+                        Text("No apps in the OpenGL fallback denylist. LWJGL 3 and GLFW Zink apps use OpenGL 4.6.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(glEntries) { entry in
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.displayLabel)
+                                        .fontWeight(.medium)
+                                    if !entry.executablePath.isEmpty {
+                                        Text(entry.executablePath)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer()
+                                Button("Remove Fallback", role: .destructive) {
+                                    model.removeOpenGLDenylistEntry(entry)
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                                .disabled(model.isBusy)
+                            }
+                        }
+                    }
+                }
+
                 Section("CrossOver & Wine Bottles (Zero CrossOver.app Mutation)") {
                     let bottles = model.vulkanStatus?.bottles ?? []
+                    let win64Ready = (model.openglStatus?.win64WGLInstalled == true) && (model.openglStatus?.win64ManifestValid == true)
                     if bottles.isEmpty {
                         Text("No CrossOver, Sikarugir, Kegworks, or Whisky bottles detected.")
                             .font(.caption)
@@ -263,6 +418,15 @@ struct VulkanRoutingView: View {
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
+                                    if bottle.opengl46Enabled {
+                                        Text("OpenGL 4.6")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.16))
+                                            .foregroundColor(.blue)
+                                            .cornerRadius(4)
+                                    }
                                     if bottle.enabled {
                                         Text("Active")
                                             .font(.caption2.weight(.semibold))
@@ -285,6 +449,15 @@ struct VulkanRoutingView: View {
                                         .disabled(model.isBusy)
                                     }
                                 }
+                                Toggle(
+                                    "Windows OpenGL 4.6 (WGL Zink opengl32.dll)",
+                                    isOn: Binding(
+                                        get: { bottle.opengl46Enabled },
+                                        set: { model.setVulkanBottleOpenGL46(bottle, enabled: $0) }
+                                    )
+                                )
+                                .font(.caption)
+                                .disabled(model.isBusy || (!bottle.opengl46Enabled && !win64Ready))
                                 Text(bottle.detail)
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
@@ -295,6 +468,18 @@ struct VulkanRoutingView: View {
                 }
             }
             .formStyle(.grouped)
+        }
+    }
+
+    private func pickAppForOpenGLDenylist() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowedContentTypes = [UTType.applicationBundle, UTType.unixExecutable]
+        panel.prompt = "Add Fallback"
+        if panel.runModal() == .OK, let url = panel.url {
+            model.addOpenGLDenylistTarget(url.path)
         }
     }
 

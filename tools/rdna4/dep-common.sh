@@ -12,7 +12,7 @@ dep_reject_retired() {
 }
 
 dep_load_lock() {
-    local LC_ALL=C lock=$1 line key value seen=' ' req_count=0 vk_count=0
+    local LC_ALL=C lock=$1 line key value seen=' ' req_count=0 vk_count=0 glfw_count=0
     [ -f "$lock" ] || dep_fail "missing lockfile: $lock"
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in *=*) ;; *) dep_fail "expected KEY=VALUE in $lock" ;; esac
@@ -42,6 +42,15 @@ dep_load_lock() {
             VULKAN_LOADER_COMMIT)
                 [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
                 vk_count=$((vk_count + 1)) ;;
+            GLFW_REPO)
+                [ "$value" = https://github.com/glfw/glfw.git ] || dep_fail "invalid lockfile URL: $key"
+                glfw_count=$((glfw_count + 1)) ;;
+            GLFW_TAG)
+                git check-ref-format "refs/tags/$value" || dep_fail "invalid lockfile tag: $key"
+                glfw_count=$((glfw_count + 1)) ;;
+            GLFW_COMMIT)
+                [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
+                glfw_count=$((glfw_count + 1)) ;;
             *) dep_fail "unknown lockfile key: $key" ;;
         esac
         case "$seen" in *" $key "*) dep_fail "duplicate lockfile key: $key" ;; esac
@@ -50,6 +59,7 @@ dep_load_lock() {
     done < "$lock"
     [ "$req_count" -eq 9 ] || dep_fail "missing lockfile keys: $lock"
     [ "$vk_count" -eq 0 ] || [ "$vk_count" -eq 3 ] || dep_fail "incomplete Vulkan-Loader lockfile keys: $lock"
+    [ "$glfw_count" -eq 0 ] || [ "$glfw_count" -eq 3 ] || dep_fail "incomplete GLFW lockfile keys: $lock"
 }
 
 dep_checkout() {

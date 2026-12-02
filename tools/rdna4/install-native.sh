@@ -435,6 +435,81 @@ elif [ -x "$R/Applications/Garnet.app/Contents/Resources/garnetctl" ] && [ ! -L 
     vulkan_agent_garnetctl='/Applications/Garnet.app/Contents/Resources/garnetctl'
 fi
 
+has_opengl_gl=0
+has_opengl_test=0
+has_opengl_win64=0
+opengl_gallium_lib=
+opengl_gl_src="$work/optional/gl"
+if [ -e "$opengl_gl_src" ] || [ -L "$opengl_gl_src" ]; then
+    [ -d "$opengl_gl_src" ] && [ ! -L "$opengl_gl_src" ] \
+        || fail "Refusing non-directory or symbolic-link optional/gl payload: $opengl_gl_src"
+    gl_links=$(find "$opengl_gl_src" -type l -print)
+    [ -z "$gl_links" ] || fail "Refusing symbolic link inside optional/gl payload: $gl_links"
+    for gl_lib in libEGL.1.dylib libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+        [ -f "$opengl_gl_src/$gl_lib" ] && [ ! -L "$opengl_gl_src/$gl_lib" ] \
+            || fail "Missing required OpenGL 4.6 payload library: optional/gl/$gl_lib"
+        codesign --verify --strict "$opengl_gl_src/$gl_lib" \
+            || fail "optional/gl/$gl_lib signature failed"
+    done
+    gl_gallium_matches=()
+    for gl_cand in "$opengl_gl_src"/libgallium-*.dylib; do
+        [ -e "$gl_cand" ] || continue
+        gl_gallium_matches+=("${gl_cand##*/}")
+    done
+    [ "${#gl_gallium_matches[@]}" -eq 1 ] \
+        || fail "Expected exactly 1 optional/gl/libgallium-*.dylib library, found ${#gl_gallium_matches[@]}"
+    opengl_gallium_lib=${gl_gallium_matches[0]}
+    [ -f "$opengl_gl_src/$opengl_gallium_lib" ] && [ ! -L "$opengl_gl_src/$opengl_gallium_lib" ] \
+        || fail "Invalid OpenGL 4.6 payload library: optional/gl/$opengl_gallium_lib"
+    codesign --verify --strict "$opengl_gl_src/$opengl_gallium_lib" \
+        || fail "optional/gl/$opengl_gallium_lib signature failed"
+    if [ -e "$opengl_gl_src/garnet-gl-test" ]; then
+        [ -f "$opengl_gl_src/garnet-gl-test" ] && [ ! -L "$opengl_gl_src/garnet-gl-test" ] \
+            || fail 'Invalid optional/gl/garnet-gl-test payload entry'
+        codesign --verify --strict "$opengl_gl_src/garnet-gl-test" \
+            || fail 'optional/gl/garnet-gl-test signature failed'
+        has_opengl_test=1
+    fi
+    if [ -e "$opengl_gl_src/win64" ]; then
+        [ -d "$opengl_gl_src/win64" ] && [ ! -L "$opengl_gl_src/win64" ] \
+            || fail 'Invalid optional/gl/win64 directory'
+        for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
+            [ -f "$opengl_gl_src/win64/$wfile" ] && [ ! -L "$opengl_gl_src/win64/$wfile" ] \
+                || fail "Missing required Win64 WGL Zink payload file: optional/gl/win64/$wfile"
+        done
+        (cd "$opengl_gl_src/win64" && shasum -a 256 -c MANIFEST.sha256 >/dev/null 2>&1) \
+            || fail 'optional/gl/win64/MANIFEST.sha256 verification failed'
+        has_opengl_win64=1
+    fi
+    has_opengl_gl=1
+fi
+
+write_opengl_env_agent_plist() {  # dest_path [garnetctl_path]
+    local dest=$1
+    local ctl=${2:-/Library/Application Support/Garnet/native/garnetctl}
+    cat > "$dest" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.garnet.opengl-env</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>${ctl}</string>
+		<string>opengl</string>
+		<string>apply-session-env</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+    plutil -lint "$dest" >/dev/null
+}
+
 write_vulkan_env_agent_plist() {  # dest_path [garnetctl_path]
     local dest=$1
     local ctl=${2:-/Library/Application Support/Garnet/native/garnetctl}
@@ -498,6 +573,10 @@ if [ "$check" -eq 1 ]; then
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
     [ "$has_vulkan_loader" -eq 0 ] || printf 'VULKAN_LOADER_INSTALL=%s\n' "$R/Library/Vulkan/lib/libvulkan.1.dylib"
     [ "$has_vulkan_bridge" -eq 0 ] || printf 'VULKAN_BRIDGE_INSTALL=%s\n' "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+    [ "$has_opengl_gl" -eq 0 ] || printf 'OPENGL_GL_INSTALL=%s\nOPENGL_AGENT_INSTALL=%s\n' \
+        "$R/Library/Vulkan/gl" \
+        "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
+    [ "$has_opengl_win64" -eq 0 ] || printf 'OPENGL_WIN64_INSTALL=%s\n' "$R/Library/Vulkan/gl/win64"
     [ -z "$aux_residual" ] || printf '%s' "$aux_residual" | while IFS= read -r line; do
         [ -z "$line" ] || printf 'AUX_REMOVE=%s\n' "$line"
     done
@@ -626,6 +705,11 @@ if [ "$has_vulkan_loader" -eq 1 ]; then
 fi
 if [ "$has_vulkan_bridge" -eq 1 ]; then
     record_path "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+fi
+if [ "$has_opengl_gl" -eq 1 ]; then
+    record_path "$R/Library/Vulkan/gl"
+    record_path "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
+    record_path "$GARNET_SUPPORT_ROOT/opengl-routing.json"
 fi
 for path in "$GARNET_XLATE_DUMP_DIR" "$GARNET_SPV_CACHE_DIR" \
     "$GARNET_TRANSLATE_LOGS_DIR/translate.stdout" "$GARNET_TRANSLATE_LOGS_DIR/translate.stderr"; do
@@ -812,6 +896,41 @@ if [ "$has_vulkan_bridge" -eq 1 ]; then
     chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/garnet-mvk-bridge"
     install_item "$vulkan_bridge_src" "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
     chmod 755 "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+fi
+if [ "$has_opengl_gl" -eq 1 ]; then
+    ensure_dir "$R/Library/Vulkan/gl"
+    ensure_dir "$R/Library/LaunchAgents"
+    chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/gl" "$R/Library/LaunchAgents"
+    for gl_lib in libEGL.1.dylib "$opengl_gallium_lib" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+        install_item "$opengl_gl_src/$gl_lib" "$R/Library/Vulkan/gl/$gl_lib"
+        chmod 755 "$R/Library/Vulkan/gl/$gl_lib"
+    done
+    rm -f "$R/Library/Vulkan/gl/libEGL.dylib" "$R/Library/Vulkan/gl/libGLESv2.dylib" "$R/Library/Vulkan/gl/libglfw.dylib"
+    ln -s libEGL.1.dylib "$R/Library/Vulkan/gl/libEGL.dylib"
+    ln -s libGLESv2.2.dylib "$R/Library/Vulkan/gl/libGLESv2.dylib"
+    ln -s libglfw.3.dylib "$R/Library/Vulkan/gl/libglfw.dylib"
+    if [ "$has_opengl_test" -eq 1 ]; then
+        install_item "$opengl_gl_src/garnet-gl-test" "$R/Library/Vulkan/gl/garnet-gl-test"
+        chmod 755 "$R/Library/Vulkan/gl/garnet-gl-test"
+    fi
+    if [ "$has_opengl_win64" -eq 1 ]; then
+        ensure_dir "$R/Library/Vulkan/gl/win64"
+        chmod 755 "$R/Library/Vulkan/gl/win64"
+        for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
+            install_item "$opengl_gl_src/win64/$wfile" "$R/Library/Vulkan/gl/win64/$wfile"
+            chmod 644 "$R/Library/Vulkan/gl/win64/$wfile"
+        done
+    fi
+    write_opengl_env_agent_plist "$stage/com.garnet.opengl-env.plist" "$vulkan_agent_garnetctl"
+    install_item "$stage/com.garnet.opengl-env.plist" \
+        "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
+    chmod 644 "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
+    if [ ! -e "$GARNET_SUPPORT_ROOT/opengl-routing.json" ]; then
+        printf '{\n  "enabled": true,\n  "globalLWJGLEnabled": false,\n  "version": 1\n}\n' \
+            > "$stage/opengl-routing.json"
+        install_item "$stage/opengl-routing.json" "$GARNET_SUPPORT_ROOT/opengl-routing.json"
+        chmod 644 "$GARNET_SUPPORT_ROOT/opengl-routing.json"
+    fi
 fi
 
 if [ "$install_mode" = auxkc ]; then

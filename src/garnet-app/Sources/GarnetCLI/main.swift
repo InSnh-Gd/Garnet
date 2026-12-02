@@ -60,6 +60,8 @@ struct GarnetCLI {
                 return try cmdDenylist(rest)
             case "vulkan":
                 return try cmdVulkan(rest)
+            case "opengl":
+                return try cmdOpenGL(rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -977,7 +979,15 @@ struct GarnetCLI {
           vulkan deny <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
           vulkan scan [--sysroot <dir>] [--json]
           vulkan steam <override|clear> <appid> [--vdf <path>] [--wsi-mode auto|metal|iosurface|vram-shadow] [--sysroot <dir>] [--json]
-          vulkan bottle <list|enable|undo|run> [name] [--crossover-app <path>] [--dry-run] [--sysroot <dir>] [--json] [-- args...]
+          vulkan bottle <list|enable|undo|run> [name] [--opengl46] [--crossover-app <path>] [--dry-run] [--sysroot <dir>] [--json] [-- args...]
+          opengl status [--sysroot <dir>] [--json]
+          opengl enable [--sysroot <dir>] [--json]
+          opengl disable [--sysroot <dir>] [--json]
+          opengl apply-session-env [--sysroot <dir>] [--json]
+          opengl global-lwjgl <on|off> [--sysroot <dir>] [--json]
+          opengl deny <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
+          opengl minecraft-args [--json]
+          opengl test [--onscreen] [--sysroot <dir>] [--json]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

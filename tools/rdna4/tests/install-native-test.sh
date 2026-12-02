@@ -745,6 +745,79 @@ elif mode == "check-bootkc-uninstalled":
     assert "kmutil create" not in trace, trace
     for vvar in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVULKAN_PATH", "GARNET_WSI_PRESENT_MODE"):
         assert f"launchctl asuser 501 /bin/launchctl unsetenv {vvar}" in trace, (vvar, trace)
+elif mode == "add-opengl-payload":
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    gl_dir = payload / "optional/gl"
+    win64_dir = gl_dir / "win64"
+    shutil.rmtree(gl_dir, ignore_errors=True)
+    win64_dir.mkdir(parents=True, exist_ok=True)
+    gallium_name = "libgallium-27.1.0-devel.dylib" if variant == "alt-gallium-version" else "libgallium-27.0.0-devel.dylib"
+    for lib in (
+        "libEGL.1.dylib",
+        gallium_name,
+        "libGLESv2.2.dylib",
+        "libGLzink.dylib",
+        "libglfw.3.dylib",
+    ):
+        (gl_dir / lib).write_bytes(f"{lib}-fixture\n".encode())
+    test_bin = gl_dir / "garnet-gl-test"
+    test_bin.write_text("#!/bin/sh\nexit 0\n")
+    test_bin.chmod(0o755)
+    gl32 = win64_dir / "opengl32.dll"
+    wgl = win64_dir / "libgallium_wgl.dll"
+    gl32.write_bytes(b"win64-opengl32-fixture\n")
+    wgl.write_bytes(b"win64-libgallium-wgl-fixture\n")
+    if variant == "bad-win64-sha":
+        (win64_dir / "MANIFEST.sha256").write_text(
+            f"{'0' * 64}  opengl32.dll\n{sha(wgl)}  libgallium_wgl.dll\n"
+        )
+    else:
+        (win64_dir / "MANIFEST.sha256").write_text(
+            f"{sha(gl32)}  opengl32.dll\n{sha(wgl)}  libgallium_wgl.dll\n"
+        )
+    write_checksums(payload)
+elif mode == "check-opengl-installed":
+    gallium_name = sys.argv[3] if len(sys.argv) > 3 else "libgallium-27.0.0-devel.dylib"
+    gl_dir = root / "Library/Vulkan/gl"
+    for lib in (
+        "libEGL.1.dylib",
+        gallium_name,
+        "libGLESv2.2.dylib",
+        "libGLzink.dylib",
+        "libglfw.3.dylib",
+        "garnet-gl-test",
+    ):
+        p = gl_dir / lib
+        assert p.is_file() and not p.is_symlink(), ("missing gl file", lib)
+    assert (gl_dir / "libEGL.dylib").is_symlink() and os.readlink(gl_dir / "libEGL.dylib") == "libEGL.1.dylib"
+    assert (gl_dir / "libGLESv2.dylib").is_symlink() and os.readlink(gl_dir / "libGLESv2.dylib") == "libGLESv2.2.dylib"
+    assert (gl_dir / "libglfw.dylib").is_symlink() and os.readlink(gl_dir / "libglfw.dylib") == "libglfw.3.dylib"
+    for wf in ("opengl32.dll", "libgallium_wgl.dll", "MANIFEST.sha256"):
+        assert (gl_dir / "win64" / wf).is_file(), ("missing win64 file", wf)
+    agent = root / "Library/LaunchAgents/com.garnet.opengl-env.plist"
+    assert agent.is_file()
+    agent_plist = load(agent)
+    assert agent_plist["Label"] == "com.garnet.opengl-env", agent_plist
+    assert agent_plist["ProgramArguments"] == [
+        "/Library/Application Support/Garnet/native/garnetctl",
+        "opengl",
+        "apply-session-env",
+    ], agent_plist
+    cfg = root / "Library/Application Support/Garnet/opengl-routing.json"
+    assert cfg.is_file(), "missing opengl-routing.json"
+    import json
+    cfg_obj = json.loads(cfg.read_text())
+    assert cfg_obj["enabled"] is True and cfg_obj["globalLWJGLEnabled"] is False, cfg_obj
+elif mode == "check-opengl-uninstalled":
+    for rel in (
+        "Library/Vulkan/gl",
+        "Library/LaunchAgents/com.garnet.opengl-env.plist",
+        "Library/Application Support/Garnet/opengl-routing.json",
+    ):
+        p = root / rel
+        assert not p.exists() and not p.is_symlink(), ("still present after uninstall", rel)
+    trace = (base_arg / "trace").read_text()
+    assert "launchctl unsetenv GARNET_GL_ZINK" in trace, trace
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1339,6 +1412,150 @@ case_vulkan_rollback() {
     check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
     check check-vulkan-installed all-owned
 }
+case_opengl_install_and_uninstall() {
+    fresh opengl-install-uninstall
+    check add-opengl-payload valid
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq "OPENGL_GL_INSTALL=$base/root/Library/Vulkan/gl" "$base/output"
+    grep -Fq "OPENGL_AGENT_INSTALL=$base/root/Library/LaunchAgents/com.garnet.opengl-env.plist" "$base/output"
+    grep -Fq "OPENGL_WIN64_INSTALL=$base/root/Library/Vulkan/gl/win64" "$base/output"
+
+    deploy install
+    check check-opengl-installed
+
+    # Seed a managed CrossOver bottle with backed-up opengl32.dll + libgallium_wgl.dll to verify uninstall restores it.
+    local bottle="$base/root/Users/tester/Library/Application Support/CrossOver/Bottles/TestGL"
+    mkdir -p "$bottle/drive_c/windows/system32"
+    printf '{"version":1,"opengl46Enabled":true}\n' > "$bottle/.garnet-vulkan-state.json"
+    printf 'ORIG_OPENGL32\n' > "$bottle/drive_c/windows/system32/opengl32.dll.garnet-orig"
+    printf 'ZINK_OPENGL32\n' > "$bottle/drive_c/windows/system32/opengl32.dll"
+    printf 'ZINK_WGL\n' > "$bottle/drive_c/windows/system32/libgallium_wgl.dll"
+
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq 'STOP_AGENT=com.garnet.opengl-env' "$base/output"
+    grep -Fq "REMOVE=$base/root/Library/Vulkan/gl" "$base/output"
+
+    : > "$base/trace"
+    deploy uninstall
+    check check-opengl-uninstalled
+    [ "$(cat "$bottle/drive_c/windows/system32/opengl32.dll")" = ORIG_OPENGL32 ]
+    [ ! -e "$bottle/drive_c/windows/system32/opengl32.dll.garnet-orig" ]
+    [ ! -e "$bottle/drive_c/windows/system32/libgallium_wgl.dll" ]
+}
+case_opengl_java_tool_options_preservation() {
+    fresh opengl-jto-preserve
+    check add-opengl-payload valid
+    deploy install
+
+    # Wrap launchctl stub locally in this test subshell to emulate getenv/setenv/unsetenv persistence.
+    local env_bin="$base/jto-bin"
+    local jto_file="$base/jto-value"
+    mkdir -p "$env_bin"
+    cat > "$env_bin/launchctl" <<WRAP
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'launchctl %s\n' "\$*" >> "\$RDNA4_DEPLOY_TEST_TRACE"
+case "\${1:-}" in
+    getenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ] && [ -f "$jto_file" ]; then
+            cat "$jto_file"
+        fi
+        exit 0 ;;
+    setenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ]; then
+            printf '%s\n' "\${3:-}" > "$jto_file"
+        fi
+        exit 0 ;;
+    unsetenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ]; then
+            rm -f "$jto_file"
+        fi
+        exit 0 ;;
+    *)
+        exec "$work/bin/launchctl" "\$@" ;;
+esac
+WRAP
+    chmod 700 "$env_bin/launchctl"
+
+    # Case A: User JVM flags + Garnet's 4 LWJGL tokens -> uninstall preserves ONLY user JVM flags verbatim!
+    local garnet_tokens='-Dorg.lwjgl.opengl.contextAPI=EGL -Dorg.lwjgl.egl.libname=/Library/Vulkan/gl/libEGL.1.dylib -Dorg.lwjgl.opengl.libname=/Library/Vulkan/gl/libGLzink.dylib -Dorg.lwjgl.glfw.libname=/Library/Vulkan/gl/libglfw.3.dylib'
+    local user_tokens='-Xmx8G -Duser.greeting="hello world" -Dfile.encoding=UTF-8'
+    printf '%s %s\n' "$user_tokens" "$garnet_tokens" > "$jto_file"
+    : > "$base/trace"
+    PATH="$env_bin:$PATH" deploy uninstall
+    [ -f "$jto_file" ]
+    [ "$(cat "$jto_file")" = "$user_tokens" ]
+    grep -Fq 'launchctl unsetenv GARNET_GL_ZINK' "$base/trace"
+
+    # Case B: ONLY Garnet's 4 LWJGL tokens -> uninstall calls unsetenv JAVA_TOOL_OPTIONS completely!
+    fresh opengl-jto-unset
+    check add-opengl-payload valid
+    deploy install
+    env_bin="$base/jto-bin"
+    jto_file="$base/jto-value"
+    mkdir -p "$env_bin"
+    cat > "$env_bin/launchctl" <<WRAP
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'launchctl %s\n' "\$*" >> "\$RDNA4_DEPLOY_TEST_TRACE"
+case "\${1:-}" in
+    getenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ] && [ -f "$jto_file" ]; then
+            cat "$jto_file"
+        fi
+        exit 0 ;;
+    setenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ]; then
+            printf '%s\n' "\${3:-}" > "$jto_file"
+        fi
+        exit 0 ;;
+    unsetenv)
+        if [ "\${2:-}" = JAVA_TOOL_OPTIONS ]; then
+            rm -f "$jto_file"
+        fi
+        exit 0 ;;
+    *)
+        exec "$work/bin/launchctl" "\$@" ;;
+esac
+WRAP
+    chmod 700 "$env_bin/launchctl"
+    printf '%s\n' "$garnet_tokens" > "$jto_file"
+    : > "$base/trace"
+    PATH="$env_bin:$PATH" deploy uninstall
+    [ ! -e "$jto_file" ]
+    grep -Fq 'launchctl unsetenv JAVA_TOOL_OPTIONS' "$base/trace"
+}
+case_opengl_rejections_and_rollback() {
+    fresh opengl-bad-win64-sha
+    check add-opengl-payload bad-win64-sha
+    before_check
+    expect_failure 'optional/gl/win64/MANIFEST.sha256 verification failed' deploy install --check
+    assert_check_unchanged
+
+    fresh opengl-install-rollback
+    check add-opengl-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ ! -e "$base/root/Library/Vulkan/gl" ]
+    [ ! -e "$base/root/Library/LaunchAgents/com.garnet.opengl-env.plist" ]
+
+    fresh opengl-uninstall-rollback
+    check add-opengl-payload valid
+    deploy install
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
+    check check-opengl-installed
+}
 
 case_kmod_abi_gate() {
     fresh kmod-abi-gate
@@ -1448,5 +1665,8 @@ run_case y3-vulkan-install-uninstall-rollback case_vulkan_rollback
 run_case z1-kmod-abi-gate-rejects-broken-kext case_kmod_abi_gate
 run_case z2-dortania-missing-boot-args-and-garnetctl case_dortania_missing_boot_args_and_garnetctl
 run_case z3-bootkc-uninstall-full-sip-and-tmp-symlink case_bootkc_uninstall_full_sip_and_tmp_symlink
-printf 'DEPLOY_SUITE cases=38 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z4-opengl-install-and-uninstall case_opengl_install_and_uninstall
+run_case z5-opengl-java-tool-options-preservation case_opengl_java_tool_options_preservation
+run_case z6-opengl-rejections-and-rollback case_opengl_rejections_and_rollback
+printf 'DEPLOY_SUITE cases=41 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]
