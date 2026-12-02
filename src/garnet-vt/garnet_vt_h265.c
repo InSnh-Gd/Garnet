@@ -232,7 +232,12 @@ static bool hevc_vui(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     if (read_bits(reader, 1)) {
         read_bits(reader, 3);
         parameters->fullRange = read_bits(reader, 1);
-        if (read_bits(reader, 1)) read_bits(reader, 24);
+        if (read_bits(reader, 1)) {
+            parameters->colorDescriptionPresent = true;
+            parameters->colourPrimaries = (uint8_t)read_bits(reader, 8);
+            parameters->transferCharacteristics = (uint8_t)read_bits(reader, 8);
+            parameters->matrixCoeffs = (uint8_t)read_bits(reader, 8);
+        }
     }
     if (read_bits(reader, 1)) {
         read_ue(reader, 5);
@@ -243,7 +248,11 @@ static bool hevc_vui(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     read_bits(reader, 1);
     if (read_bits(reader, 1)) for (unsigned side = 0; side < 4; ++side) read_ue(reader, UINT16_MAX);
     if (read_bits(reader, 1)) {
-        if (!read_bits(reader, 32) || !read_bits(reader, 32)) return false;
+        const uint32_t numUnits = read_bits(reader, 32);
+        const uint32_t timeScale = read_bits(reader, 32);
+        if (!numUnits || !timeScale) return false;
+        parameters->vuiNumUnitsInTick = numUnits;
+        parameters->vuiTimeScale = timeScale;
         if (read_bits(reader, 1)) read_ue(reader, UINT32_MAX - 1);
         if (read_bits(reader, 1) && !skip_hevc_hrd(reader, true, maxSubLayersMinus1)) return false;
     }
@@ -855,7 +864,17 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
         .pSetupReferenceSlot = &setup, .referenceSlotCount = boundCount,
         .pReferenceSlots = boundCount ? referenceSlots : NULL };
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
+    next.hasLastSetupSlot = true;
+    next.lastSetupSlot = (uint8_t)slot;
     const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, reset ? &control : NULL, &decode, VK_NULL_HANDLE);
     if (result == VK_SUCCESS) *pending = next;
     return result;
+}
+
+void garnet_vt_h265_dpb_clear_slot(struct garnet_vt_h265_dpb *dpb, int32_t slot) {
+    if (!dpb || slot < 0 || slot >= 16) return;
+    dpb->active &= (uint16_t)~(1u << (unsigned)slot);
+    dpb->references[slot] = (StdVideoDecodeH265ReferenceInfo){0};
+    if (dpb->hasLastSetupSlot && dpb->lastSetupSlot == (uint8_t)slot)
+        dpb->hasLastSetupSlot = false;
 }

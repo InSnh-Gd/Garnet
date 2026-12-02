@@ -47,6 +47,12 @@ struct garnet_vt_h265_parameters {
     StdVideoH265ScalingLists scalingLists[GARNET_VT_H265_MAX_SCALING];
     uint32_t vpsCount, spsCount, ppsCount, shortTermCount, scalingListCount;
     bool fullRange;
+    bool colorDescriptionPresent;
+    uint8_t colourPrimaries;
+    uint8_t transferCharacteristics;
+    uint8_t matrixCoeffs;
+    uint32_t vuiNumUnitsInTick;
+    uint32_t vuiTimeScale;
 };
 
 struct garnet_vt_h265_dpb {
@@ -54,7 +60,11 @@ struct garnet_vt_h265_dpb {
     int32_t previousPoc;
     uint16_t active;
     bool initialized;
+    bool hasLastSetupSlot;
+    uint8_t lastSetupSlot;
 };
+
+void garnet_vt_h265_dpb_clear_slot(struct garnet_vt_h265_dpb *dpb, int32_t slot);
 
 VkResult garnet_vt_h265_parameters_init(struct garnet_vt_h265_parameters *parameters, const uint8_t *const nals[3],
                                        const size_t bytes[3]);

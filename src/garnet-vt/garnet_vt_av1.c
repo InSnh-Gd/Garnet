@@ -21,7 +21,9 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
     StdVideoAV1ColorConfig *color = &parameters->color;
     StdVideoAV1TimingInfo *timing = &parameters->timing;
     seq->seq_profile = av1_read(&reader, 3);
-    if (seq->seq_profile != STD_VIDEO_AV1_PROFILE_MAIN) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    if (seq->seq_profile != STD_VIDEO_AV1_PROFILE_MAIN &&
+        seq->seq_profile != STD_VIDEO_AV1_PROFILE_PROFESSIONAL)
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     seq->flags.still_picture = av1_read(&reader, 1);
     seq->flags.reduced_still_picture_header = av1_read(&reader, 1);
     const bool reduced = seq->flags.reduced_still_picture_header;
@@ -99,7 +101,13 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
     seq->flags.enable_superres = av1_read(&reader, 1);
     seq->flags.enable_cdef = av1_read(&reader, 1);
     seq->flags.enable_restoration = av1_read(&reader, 1);
-    color->BitDepth = av1_read(&reader, 1) ? 10 : 8;
+    const unsigned highBitdepth = av1_read(&reader, 1);
+    if (seq->seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL) {
+        if (!highBitdepth) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        color->BitDepth = av1_read(&reader, 1) ? 12 : 10;
+    } else {
+        color->BitDepth = highBitdepth ? 10 : 8;
+    }
     if (av1_read(&reader, 1)) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     color->flags.color_description_present_flag = av1_read(&reader, 1);
     if (color->flags.color_description_present_flag) {
@@ -114,12 +122,23 @@ static VkResult read_sequence(struct garnet_vt_av1_parameters *parameters, const
     if (color->matrix_coefficients == STD_VIDEO_AV1_MATRIX_COEFFICIENTS_IDENTITY)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     color->flags.color_range = av1_read(&reader, 1);
-    color->subsampling_x = color->subsampling_y = 1;
+    if (seq->seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL) {
+        if (color->BitDepth != 12) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        color->subsampling_x = av1_read(&reader, 1);
+        color->subsampling_y = color->subsampling_x ? av1_read(&reader, 1) : 0;
+        if (!color->subsampling_x || !color->subsampling_y)
+            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    } else {
+        color->subsampling_x = color->subsampling_y = 1;
+    }
     color->chroma_sample_position = av1_read(&reader, 2);
     color->flags.separate_uv_delta_q = av1_read(&reader, 1);
     seq->flags.film_grain_params_present = av1_read(&reader, 1);
     if (color->chroma_sample_position == STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_RESERVED ||
-        (config && (color->chroma_sample_position != (config[2] & 3u) || (color->BitDepth == 10) != !!(config[2] & 0x40u))) ||
+        (config && ((seq->seq_profile != (config[1] >> 5)) ||
+                    color->chroma_sample_position != (config[2] & 3u) ||
+                    (color->BitDepth >= 10) != !!(config[2] & 0x40u) ||
+                    (color->BitDepth == 12) != !!(config[2] & 0x20u))) ||
         av1_read(&reader, 1) != 1 || reader.bits - reader.index > 7 || av1_read(&reader, reader.bits - reader.index) || reader.invalid)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     seq->pColorConfig = color;
@@ -179,7 +198,10 @@ VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const
     *parameters = (struct garnet_vt_av1_parameters){0};
     if (!configuration || bytes < 6 || bytes > UINT32_MAX || configuration[0] != 0x81 || (configuration[3] & 0xe0u))
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    if ((configuration[1] >> 5) || (configuration[2] & 0x3cu) != 0x0c)
+    const unsigned cfgProfile = configuration[1] >> 5;
+    const bool validMain420 = cfgProfile == STD_VIDEO_AV1_PROFILE_MAIN && (configuration[2] & 0x3cu) == 0x0c;
+    const bool validProf12 = cfgProfile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL && (configuration[2] & 0x7cu) == 0x6c;
+    if (!validMain420 && !validProf12)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     size_t cursor = 4;
     bool haveSequence = false;
@@ -226,15 +248,22 @@ VkResult garnet_vt_av1_decode_session(const struct garnet_video_device *device,
         VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, parameters->color.BitDepth, STD_VIDEO_H264_PROFILE_IDC_INVALID, false);
     if (result != VK_SUCCESS) return result;
     profile.codec.decodeAV1.filmGrainSupport = parameters->sequence.flags.film_grain_params_present;
-    const VkFormat pixel = parameters->color.BitDepth == 10 ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 :
-                                                            VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-    const VkVideoSessionCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
+    const VkFormat primaryPixel =
+        parameters->color.BitDepth == 12 ? VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16 :
+        parameters->color.BitDepth == 10 ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 :
+                                           VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    VkVideoSessionCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
         .queueFamilyIndex = device->videoFamily, .pVideoProfile = &profile.info,
-        .pictureFormat = pixel, .referencePictureFormat = pixel,
+        .pictureFormat = primaryPixel, .referencePictureFormat = primaryPixel,
         .maxCodedExtent = {parameters->sequence.max_frame_width_minus_1 + 1u, parameters->sequence.max_frame_height_minus_1 + 1u},
         .maxDpbSlots = STD_VIDEO_AV1_NUM_REF_FRAMES + 1, .maxActiveReferencePictures = STD_VIDEO_AV1_REFS_PER_FRAME,
     };
     result = garnet_vt_create_session(device, &info, &parameters->info, session);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED && parameters->color.BitDepth == 12) {
+        info.pictureFormat = VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
+        info.referencePictureFormat = VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
+        result = garnet_vt_create_session(device, &info, &parameters->info, session);
+    }
     if (result == VK_SUCCESS) {
         session->bitDepth = parameters->color.BitDepth;
         session->fullRange = parameters->color.flags.color_range;

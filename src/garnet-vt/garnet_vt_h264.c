@@ -623,7 +623,17 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
         .referenceSlotCount = count, .pReferenceSlots = count ? references : NULL,
     };
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
+    next.hasLastSetupSlot = true;
+    next.lastSetupSlot = (uint8_t)slot;
     const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, reset ? &control : NULL, &picture, VK_NULL_HANDLE);
     if (result == VK_SUCCESS) *pending = next;
     return result;
+}
+
+void garnet_vt_h264_dpb_clear_slot(struct garnet_vt_h264_dpb *dpb, int32_t slot) {
+    if (!dpb || slot < 0 || slot >= 17) return;
+    dpb->active &= ~(1u << (unsigned)slot);
+    dpb->references[slot] = (StdVideoDecodeH264ReferenceInfo){0};
+    if (dpb->hasLastSetupSlot && dpb->lastSetupSlot == (uint8_t)slot)
+        dpb->hasLastSetupSlot = false;
 }

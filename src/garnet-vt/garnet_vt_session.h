@@ -84,6 +84,7 @@ struct garnet_vt_session {
     VkBindVideoSessionMemoryInfoKHR *bindings;
     uint32_t bindingCount;
     VkVideoCodecOperationFlagBitsKHR operation;
+    VkFormat pictureFormat;
     uint8_t bitDepth;
     bool fullRange;
     VkDeviceSize bitstreamOffsetAlignment, bitstreamSizeAlignment;

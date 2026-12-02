@@ -37,6 +37,7 @@ struct garnet_vt_vp9_tu_result {
     uint32_t frameCount;
     uint32_t decodeCount;
     uint16_t slotAllocMask;
+    uint16_t dpbWrittenMask;
     int8_t outputSlot;
     bool hasOutput;
     bool needsScratchOutput;
@@ -78,3 +79,5 @@ VkResult garnet_vt_record_vp9(const struct garnet_video_device *device, const st
                               const struct garnet_vt_vp9_dpb *dpb, struct garnet_vt_vp9_frame *pending);
 void garnet_vt_vp9_dpb_copy(struct garnet_vt_vp9_dpb *dst, const struct garnet_vt_vp9_dpb *src);
 void garnet_vt_commit_vp9(struct garnet_vt_vp9_dpb *dpb, const struct garnet_vt_vp9_frame *decoded);
+void garnet_vt_vp9_dpb_clear_slot(struct garnet_vt_vp9_dpb *dpb, int32_t slot);
+void garnet_vt_vp9_dpb_clear_mask(struct garnet_vt_vp9_dpb *dpb, uint16_t slotMask);

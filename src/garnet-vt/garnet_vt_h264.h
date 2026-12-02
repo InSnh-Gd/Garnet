@@ -51,7 +51,11 @@ struct garnet_vt_h264_dpb {
     StdVideoDecodeH264ReferenceInfo references[17];
     uint32_t active;
     uint16_t lastReference;
+    bool hasLastSetupSlot;
+    uint8_t lastSetupSlot;
 };
+
+void garnet_vt_h264_dpb_clear_slot(struct garnet_vt_h264_dpb *dpb, int32_t slot);
 
 VkResult garnet_vt_h264_parameters_init(struct garnet_vt_h264_parameters *parameters,
                                       const uint8_t *sps, size_t spsBytes, const uint8_t *pps, size_t ppsBytes);

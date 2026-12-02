@@ -84,10 +84,12 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
     *profile = (struct garnet_vt_profile){0};
     if (direction != VK_QUEUE_VIDEO_DECODE_BIT_KHR && direction != VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-    if (protectedContent || chroma != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR || (bitDepth != 8 && bitDepth != 10))
+    const bool encode = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+    const bool allow12Bit = (fourcc == 'av01' && !encode);
+    if (protectedContent || chroma != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR ||
+        (bitDepth != 8 && bitDepth != 10 && (!allow12Bit || bitDepth != 12)))
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
-    const bool encode = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
     VkVideoCodecOperationFlagBitsKHR operation;
     switch (fourcc) {
     case 'avc1':
@@ -126,7 +128,8 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         } else {
             operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
             profile->codec.decodeAV1 = (VkVideoDecodeAV1ProfileInfoKHR){
-                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+                .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
+                .stdProfile = bitDepth == 12 ? STD_VIDEO_AV1_PROFILE_PROFESSIONAL : STD_VIDEO_AV1_PROFILE_MAIN };
         }
         break;
     case 'vp09':
@@ -140,8 +143,10 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     }
 
-    const VkVideoComponentBitDepthFlagsKHR depth = bitDepth == 8 ? VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR :
-                                                                 VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+    const VkVideoComponentBitDepthFlagsKHR depth =
+        bitDepth == 8  ? VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR  :
+        bitDepth == 10 ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR :
+                         VK_VIDEO_COMPONENT_BIT_DEPTH_12_BIT_KHR;
     profile->info = (VkVideoProfileInfoKHR){ .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, .pNext = &profile->codec,
         .videoCodecOperation = operation, .chromaSubsampling = chroma, .lumaBitDepth = depth, .chromaBitDepth = depth };
     return VK_SUCCESS;
@@ -641,6 +646,7 @@ VkResult garnet_vt_create_session(const struct garnet_video_device *device, cons
     if (result != VK_SUCCESS) return result;
     session->handle = handle;
     session->operation = info->pVideoProfile->videoCodecOperation;
+    session->pictureFormat = info->pictureFormat;
     session->bitstreamOffsetAlignment = videoCapabilities.minBitstreamBufferOffsetAlignment;
     session->bitstreamSizeAlignment = videoCapabilities.minBitstreamBufferSizeAlignment;
 

@@ -224,6 +224,16 @@ VkResult garnet_vt_vp9_frame_init(struct garnet_vt_vp9_frame *frame, const uint8
                 break;
             }
             if (!frame->extent.width) frame->extent = vp9_extent(&reader);
+            for (unsigned index = 0; index < VK_MAX_VIDEO_VP9_REFERENCES_PER_FRAME_KHR; ++index) {
+                const VkExtent2D refExt = references[indices[index]].extent;
+                /* VCN 5.0 fails closed on >2x VP9 spatial SVC reference scaling (upscale or downscale)
+                 * so VideoToolbox / MediaExtension triggers clean software decode fallback. */
+                if ((uint64_t)frame->extent.width > (uint64_t)refExt.width * 2ull ||
+                    (uint64_t)frame->extent.height > (uint64_t)refExt.height * 2ull ||
+                    (uint64_t)refExt.width > (uint64_t)frame->extent.width * 2ull ||
+                    (uint64_t)refExt.height > (uint64_t)frame->extent.height * 2ull)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            }
             std->flags.UsePrevFrameMvs = !std->flags.error_resilient_mode && previous->std.flags.show_frame &&
                 previous->std.frame_type == STD_VIDEO_VP9_FRAME_TYPE_NON_KEY && !previous->std.flags.intra_only &&
                 frame->extent.width == previous->extent.width && frame->extent.height == previous->extent.height;
@@ -405,6 +415,7 @@ static VkResult walk_vp9_tu(const struct garnet_video_device *device, const stru
         const bool reset = !working.initialized || keyFrame;
         const uint32_t slot = vp9_select_slot(&working, keyFrame);
         const bool isRef = frame.std.refresh_frame_flags != 0;
+        summary->dpbWrittenMask |= (uint16_t)(1u << slot);
         if (isRef) summary->slotAllocMask |= (uint16_t)(1u << slot);
         else summary->needsScratchOutput = true;
 
@@ -584,4 +595,22 @@ void garnet_vt_commit_vp9(struct garnet_vt_vp9_dpb *dpb, const struct garnet_vt_
     dpb->initialized = true;
     dpb->previous = *decoded;
     vp9_rebind_frame(&dpb->previous);
+}
+
+void garnet_vt_vp9_dpb_clear_slot(struct garnet_vt_vp9_dpb *dpb, int32_t slot) {
+    if (!dpb || slot < 0 || (uint32_t)slot > STD_VIDEO_VP9_NUM_REF_FRAMES) return;
+    for (size_t name = 0; name < STD_VIDEO_VP9_NUM_REF_FRAMES; ++name) {
+        if (dpb->references[name].slot == slot) {
+            dpb->references[name] = (struct garnet_vt_vp9_reference){ .slot = -1 };
+        }
+    }
+    if (dpb->previous.slot == slot) dpb->previous.slot = -1;
+}
+
+void garnet_vt_vp9_dpb_clear_mask(struct garnet_vt_vp9_dpb *dpb, uint16_t slotMask) {
+    if (!dpb || !slotMask) return;
+    for (uint32_t slot = 0; slot <= STD_VIDEO_VP9_NUM_REF_FRAMES; ++slot) {
+        if (slotMask & (1u << slot))
+            garnet_vt_vp9_dpb_clear_slot(dpb, (int32_t)slot);
+    }
 }

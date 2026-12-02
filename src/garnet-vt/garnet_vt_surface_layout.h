@@ -118,6 +118,8 @@ static inline uint32_t garnet_vt_planes(const struct garnet_vt_layout *layout, s
         element = 1;
         break;
     case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+    case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
+    case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
         count = 2;
         element = 2;
         break;

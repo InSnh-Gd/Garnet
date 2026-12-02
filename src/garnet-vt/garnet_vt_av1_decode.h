@@ -43,6 +43,9 @@ struct garnet_vt_av1_tu_result {
 
 typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
 
+void garnet_vt_av1_dpb_clear_slot(struct garnet_vt_av1_dpb *dpb, int32_t slot);
+void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMask);
+
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_tu_result *summary);

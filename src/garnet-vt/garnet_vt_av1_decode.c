@@ -1244,6 +1244,25 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
     return VK_SUCCESS;
 }
 
+void garnet_vt_av1_dpb_clear_slot(struct garnet_vt_av1_dpb *dpb, int32_t slot) {
+    if (!dpb || slot < 0 || (uint32_t)slot > STD_VIDEO_AV1_NUM_REF_FRAMES) return;
+    dpb->slots[slot] = (struct garnet_vt_av1_reference){0};
+    for (unsigned idx = 0; idx < STD_VIDEO_AV1_NUM_REF_FRAMES; ++idx) {
+        if (dpb->map[idx] == (uint8_t)slot) {
+            dpb->map[idx] = UINT8_MAX;
+            dpb->mirrorMap[idx] = UINT8_MAX;
+        }
+    }
+}
+
+void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMask) {
+    if (!dpb || !slotMask) return;
+    for (uint32_t slot = 0; slot <= STD_VIDEO_AV1_NUM_REF_FRAMES; ++slot) {
+        if (slotMask & (1u << slot))
+            garnet_vt_av1_dpb_clear_slot(dpb, (int32_t)slot);
+    }
+}
+
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_tu_result *summary) {
