@@ -838,6 +838,17 @@ void SdmaUserRingManager::quarantineOnHang(const DeviceContext &dev) {
     IOLockUnlock(lock_);
 }
 
+void SdmaUserRingManager::rebindSessionVmid(uint64_t sessionToken, uint32_t newVmid) {
+    if (!inited_ || !lock_ || sessionToken == 0ull || !garnet_sdma_vmid_valid_user(newVmid)) return;
+    IOLockLock(lock_);
+    for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
+        if (pool_.slots[i].leased && pool_.slots[i].session_token == sessionToken) {
+            pool_.slots[i].vmid = newVmid;
+        }
+    }
+    IOLockUnlock(lock_);
+}
+
 kern_return_t SdmaUserRingManager::s3QuiesceAndDrain(const DeviceContext &dev, uint64_t timeoutUs) {
     if (!inited_) return kIOReturnSuccess;
 

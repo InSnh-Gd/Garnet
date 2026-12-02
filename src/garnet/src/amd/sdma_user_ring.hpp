@@ -128,6 +128,7 @@ public:
     void quarantineOnHang(const DeviceContext &dev);
 
     // S3 Dekker quiesce/drain and post-resume hardware re-programming.
+    void rebindSessionVmid(uint64_t sessionToken, uint32_t newVmid);
     kern_return_t s3QuiesceAndDrain(const DeviceContext &dev, uint64_t timeoutUs);
     kern_return_t s3ResumeReprogram(DeviceContext &dev);
 

@@ -1677,12 +1677,40 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
                     }
                 }
             }
+            const uint64_t sessTok = (static_cast<uint64_t>(s->slot) << 32) | static_cast<uint64_t>(s->id);
             if (s->ws && s->rootPa != 0ull) {
                 uint32_t vmid = 0u;
                 const IOReturn rc = vmid_bind_for_submit(s, &vmid);
                 if (rc != kIOReturnSuccess) {
                     IOLockUnlock(s->lock);
                     return rc;
+                }
+                if (s->sdmaDirectSlotMask != 0u) {
+                    s->sdmaDirectVmid = vmid;
+                    gSdmaUserRings.rebindSessionVmid(sessTok, vmid);
+                }
+            } else if (!s->ws && s->sdmaDirectSlotMask != 0u) {
+                uint32_t vmid = 0u;
+                const IOReturn brc = (s->rootPa != 0ull)
+                                         ? vmid_bind_for_submit(s, &vmid)
+                                         : kIOReturnNotReady;
+                if (brc == kIOReturnSuccess) {
+                    {
+                        ScopedLock vl(gVmidLock);
+                        uint32_t mask = s->sdmaDirectSlotMask;
+                        while (mask != 0u) {
+                            if ((mask & 1u) != 0u) gVmidPool.beginSubmit(vmid);
+                            mask >>= 1u;
+                        }
+                    }
+                    s->sdmaDirectVmid = vmid;
+                    gSdmaUserRings.rebindSessionVmid(sessTok, vmid);
+                } else {
+                    // Fail-closed: drop stale DIRECT_USER slots before s3ResumeReprogram
+                    // rather than reprogramming an unpinned/stale pre-S3 VMID.
+                    (void)gSdmaUserRings.releaseSession(*ctx.dev, ctx.gmc, sessTok);
+                    s->sdmaDirectSlotMask = 0u;
+                    s->sdmaDirectVmid = 0u;
                 }
             }
         }
