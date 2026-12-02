@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet contributors
+
+CC := clang
+TARGET ?= x86_64-apple-macos14.0
+BUILD ?= $(or $(TMPDIR),/tmp)/garnet-display-audio
+SIGN_ID ?= -
+
+HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -I.
+ASAN_FLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all
+
+MACOS_CFLAGS := -target $(TARGET) $(CPPFLAGS) -I. $(CFLAGS) \
+	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
+
+CORE_SRCS := garnet_display_audio_core.c
+CORE_HDRS := garnet_display_audio_core.h
+PLUGIN_SRCS := GarnetDisplayAudioPlugIn.c $(CORE_SRCS)
+
+DRIVER := $(BUILD)/GarnetDisplayAudio.driver
+EXEC := $(DRIVER)/Contents/MacOS/GarnetDisplayAudio
+
+UNAME_S := $(shell uname -s)
+
+.PHONY: all host-test test bundle driver clean
+
+all: host-test
+
+$(BUILD):
+	mkdir -p "$(BUILD)"
+
+$(BUILD)/test_display_audio_core: tests/test_display_audio_core.c $(CORE_SRCS) $(CORE_HDRS) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) $(ASAN_FLAGS) tests/test_display_audio_core.c $(CORE_SRCS) -lm -o "$@"
+
+$(BUILD)/test_display_audio_zero_alloc: tests/test_display_audio_core.c $(CORE_SRCS) $(CORE_HDRS) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -DGARNET_TEST_WRAP_ALLOC \
+		-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
+		tests/test_display_audio_core.c $(CORE_SRCS) -lm -o "$@"
+
+ifeq ($(UNAME_S),Linux)
+host-test: $(BUILD)/test_display_audio_core $(BUILD)/test_display_audio_zero_alloc
+	"$(BUILD)/test_display_audio_core"
+	"$(BUILD)/test_display_audio_zero_alloc"
+else
+host-test: $(BUILD)/test_display_audio_core
+	"$(BUILD)/test_display_audio_core"
+endif
+
+test: host-test
+
+driver: bundle
+
+bundle: $(DRIVER)
+
+$(DRIVER): $(PLUGIN_SRCS) $(CORE_HDRS) Info.plist Makefile
+	rm -rf "$(DRIVER)"
+	mkdir -p "$(DRIVER)/Contents/MacOS" "$(DRIVER)/Contents/Resources"
+	cp Info.plist "$(DRIVER)/Contents/Info.plist"
+	$(CC) $(MACOS_CFLAGS) $(LDFLAGS) -bundle -Wl,-dead_strip \
+		$(PLUGIN_SRCS) \
+		-framework CoreFoundation -framework CoreAudio -framework IOKit -lm \
+		-o "$(EXEC)"
+	chmod 755 "$(EXEC)"
+	xattr -cr "$(DRIVER)" 2>/dev/null || true
+	codesign --force --sign "$(SIGN_ID)" "$(DRIVER)"
+	codesign --verify --deep --strict "$(DRIVER)"
+
+clean:
+	rm -rf "$(BUILD)"

@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+
+#ifndef GARNET_DISPLAY_AUDIO_CORE_H
+#define GARNET_DISPLAY_AUDIO_CORE_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+	GARNET_AUDIO_MAX_DISPLAYS = 8u,
+	GARNET_AUDIO_NAME_MAX = 64u,
+	GARNET_AUDIO_UID_MAX = 64u,
+
+	GARNET_AUDIO_VCP_SPEAKER_VOLUME = 0x62u,
+	GARNET_AUDIO_VCP_MUTE = 0x8Du,
+	GARNET_AUDIO_VCP_MUTE_ON = 0x01u,
+	GARNET_AUDIO_VCP_MUTE_OFF = 0x02u,
+
+	GARNET_AUDIO_DEFAULT_COALESCE_MS = 16u,
+	GARNET_AUDIO_DEFAULT_MIN_INTERVAL_MS = 50u,
+	GARNET_AUDIO_NAK_BREAKER_LIMIT = 3u,
+	GARNET_AUDIO_NAK_BACKOFF_BASE_MS = 5000u,
+	GARNET_AUDIO_NAK_BACKOFF_MAX_MS = 120000u,
+
+	/* Deterministic CoreAudio AudioObjectID stride per active display slot. */
+	GARNET_AUDIO_OBJ_BASE = 0x100u,
+	GARNET_AUDIO_OBJ_STRIDE = 0x10u,
+	GARNET_AUDIO_OBJ_OFF_DEVICE = 0u,
+	GARNET_AUDIO_OBJ_OFF_STREAM = 1u,
+	GARNET_AUDIO_OBJ_OFF_VOLUME = 2u,
+	GARNET_AUDIO_OBJ_OFF_MUTE = 3u,
+
+	GARNET_AUDIO_MIN_CHANNELS = 2u,
+	GARNET_AUDIO_MAX_CHANNELS = 8u,
+	GARNET_AUDIO_DEFAULT_RATE_HZ = 48000u,
+};
+
+#define GARNET_AUDIO_DEFAULT_MIN_DB (-60.0f)
+#define GARNET_AUDIO_DEFAULT_MAX_DB (0.0f)
+
+enum garnet_audio_rate_bits {
+	GARNET_AUDIO_RATE_32000 = (1u << 0),
+	GARNET_AUDIO_RATE_44100 = (1u << 1),
+	GARNET_AUDIO_RATE_48000 = (1u << 2),
+	GARNET_AUDIO_RATE_88200 = (1u << 3),
+	GARNET_AUDIO_RATE_96000 = (1u << 4),
+	GARNET_AUDIO_RATE_176400 = (1u << 5),
+	GARNET_AUDIO_RATE_192000 = (1u << 6),
+	GARNET_AUDIO_RATE_DEFAULT_MASK = GARNET_AUDIO_RATE_44100 | GARNET_AUDIO_RATE_48000 |
+	                                 GARNET_AUDIO_RATE_96000 | GARNET_AUDIO_RATE_192000,
+};
+
+enum garnet_audio_transport_kind {
+	GARNET_AUDIO_TRANSPORT_VIRTUAL = 0u,
+	GARNET_AUDIO_TRANSPORT_DISPLAYPORT = 1u,
+	GARNET_AUDIO_TRANSPORT_HDMI = 2u,
+};
+
+enum garnet_audio_obj_kind {
+	GARNET_AUDIO_OBJ_NONE = 0u,
+	GARNET_AUDIO_OBJ_DEVICE = 1u,
+	GARNET_AUDIO_OBJ_STREAM = 2u,
+	GARNET_AUDIO_OBJ_VOLUME = 3u,
+	GARNET_AUDIO_OBJ_MUTE = 4u,
+};
+
+struct garnet_audio_policy {
+	bool ddc_disabled;
+	bool opt_out;
+	uint32_t coalesce_window_ms;
+	uint32_t min_interval_ms;
+	float min_db;
+	float max_db;
+};
+
+struct garnet_audio_display_desc {
+	uint64_t registry_id;
+	uint32_t display_id;
+	uint32_t hda_endpoint_id;
+	uint32_t transport;
+	char name[GARNET_AUDIO_NAME_MAX];
+	bool supports_speaker_volume;
+	bool supports_mute_vcp;
+	uint32_t vcp_min;
+	uint32_t vcp_max;
+	uint32_t vcp_current;
+	bool initial_muted;
+	uint32_t sample_rate_mask;
+	uint32_t nominal_sample_rate;
+	uint32_t max_channels;
+};
+
+struct garnet_audio_hw_cmd {
+	uint32_t slot;
+	uint64_t registry_id;
+	bool write_mute;
+	uint32_t mute_vcp_value;
+	bool write_volume;
+	uint32_t volume_vcp_value;
+	bool used_volume_mute_fallback;
+};
+
+struct garnet_audio_reconcile_result {
+	bool topology_changed;
+	uint32_t active_count;
+	uint32_t added_mask;
+	uint32_t removed_mask;
+	uint32_t controls_changed_mask;
+};
+
+struct garnet_audio_device_state {
+	bool active;
+	uint32_t slot;
+	uint32_t device_object_id;
+	uint32_t stream_object_id;
+	uint32_t volume_object_id;
+	uint32_t mute_object_id;
+
+	uint64_t registry_id;
+	uint32_t display_id;
+	uint32_t hda_endpoint_id;
+	uint32_t transport;
+	char name[GARNET_AUDIO_NAME_MAX];
+	char uid[GARNET_AUDIO_UID_MAX];
+
+	bool supports_mute_vcp;
+	uint32_t vcp_min;
+	uint32_t vcp_max;
+	uint32_t sample_rate_mask;
+	uint32_t nominal_sample_rate;
+	uint32_t max_channels;
+
+	float volume_scalar;
+	uint32_t target_vcp;
+	uint32_t restore_vcp;
+	bool muted;
+
+	uint32_t hw_vcp_committed;
+	bool hw_mute_committed;
+	bool hw_state_known;
+
+	bool dirty;
+	bool in_flight;
+	uint64_t due_ms;
+	uint64_t last_dispatch_ms;
+	uint64_t last_complete_ms;
+
+	uint32_t pending_vcp_sent;
+	bool pending_mute_sent;
+	bool pending_wrote_volume;
+	bool pending_wrote_mute;
+
+	uint32_t consecutive_failures;
+	uint64_t backoff_until_ms;
+	uint64_t coalesced_events;
+	uint64_t hw_writes_dispatched;
+};
+
+struct garnet_audio_core {
+	struct garnet_audio_policy policy;
+	struct garnet_audio_device_state devices[GARNET_AUDIO_MAX_DISPLAYS];
+	uint32_t active_count;
+};
+
+/* Lock-free SPSC PCM ring buffer for real-time DoIOOperation passthrough. */
+struct garnet_audio_rt_ring {
+	float *samples;
+	uint32_t capacity_frames;
+	uint32_t frame_mask;
+	uint32_t channels;
+	_Atomic uint32_t write_pos;
+	_Atomic uint32_t read_pos;
+	_Atomic uint64_t overruns;
+	_Atomic uint64_t underruns;
+	_Atomic uint64_t frames_written;
+	_Atomic uint64_t frames_read;
+};
+
+void garnet_audio_policy_default(struct garnet_audio_policy *policy);
+bool garnet_audio_parse_boot_args_disabled(const char *boot_args);
+bool garnet_audio_parse_env_opt_out(const char *env_val);
+
+float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db);
+float garnet_audio_db_to_scalar(float db, float min_db, float max_db);
+uint32_t garnet_audio_scalar_to_vcp(float scalar, uint32_t vcp_min, uint32_t vcp_max);
+float garnet_audio_vcp_to_scalar(uint32_t vcp_val, uint32_t vcp_min, uint32_t vcp_max);
+
+bool garnet_audio_decode_object_id(uint32_t obj_id, uint32_t *out_slot,
+                                   enum garnet_audio_obj_kind *out_kind);
+
+bool garnet_audio_is_rate_supported(uint32_t rate_mask, uint32_t sample_rate_hz);
+uint32_t garnet_audio_enumerate_rates(uint32_t rate_mask, uint32_t *out_rates, uint32_t max_rates);
+
+void garnet_audio_core_init(struct garnet_audio_core *core,
+                            const struct garnet_audio_policy *policy);
+bool garnet_audio_core_set_policy(struct garnet_audio_core *core,
+                                  const struct garnet_audio_policy *policy);
+
+struct garnet_audio_reconcile_result
+garnet_audio_reconcile_displays(struct garnet_audio_core *core,
+                                const struct garnet_audio_display_desc *descs, size_t count);
+
+uint32_t garnet_audio_active_device_ids(const struct garnet_audio_core *core, uint32_t *out_ids,
+                                        uint32_t max_ids);
+const struct garnet_audio_device_state *
+garnet_audio_find_device_by_slot(const struct garnet_audio_core *core, uint32_t slot);
+const struct garnet_audio_device_state *
+garnet_audio_find_device_by_uid(const struct garnet_audio_core *core, const char *uid);
+
+bool garnet_audio_set_volume_scalar(struct garnet_audio_core *core, uint32_t slot, float scalar,
+                                    uint64_t now_ms, bool *out_mute_changed);
+bool garnet_audio_set_volume_db(struct garnet_audio_core *core, uint32_t slot, float db,
+                                uint64_t now_ms, bool *out_mute_changed);
+bool garnet_audio_set_mute(struct garnet_audio_core *core, uint32_t slot, bool mute,
+                           uint64_t now_ms, bool *out_volume_changed);
+bool garnet_audio_set_nominal_sample_rate(struct garnet_audio_core *core, uint32_t slot,
+                                          uint32_t sample_rate_hz);
+
+bool garnet_audio_sync_external_vcp(struct garnet_audio_core *core, uint32_t slot, uint32_t vcp_val,
+                                    bool has_mute_val, bool muted);
+
+bool garnet_audio_poll_flush(struct garnet_audio_core *core, uint32_t slot, uint64_t now_ms,
+                             struct garnet_audio_hw_cmd *out_cmd);
+uint64_t garnet_audio_next_due_ms(const struct garnet_audio_core *core, uint64_t now_ms,
+                                  bool *out_has_pending);
+void garnet_audio_complete_flush(struct garnet_audio_core *core, uint32_t slot, uint64_t now_ms,
+                                 bool success);
+
+bool garnet_audio_rt_ring_init(struct garnet_audio_rt_ring *ring, float *storage,
+                               uint32_t capacity_frames, uint32_t channels);
+void garnet_audio_rt_ring_reset(struct garnet_audio_rt_ring *ring);
+uint32_t garnet_audio_rt_ring_available_read(const struct garnet_audio_rt_ring *ring);
+uint32_t garnet_audio_rt_ring_available_write(const struct garnet_audio_rt_ring *ring);
+uint32_t garnet_audio_rt_ring_write(struct garnet_audio_rt_ring *ring, const float *interleaved_pcm,
+                                    uint32_t frame_count);
+uint32_t garnet_audio_rt_ring_read(struct garnet_audio_rt_ring *ring, float *out_interleaved_pcm,
+                                   uint32_t frame_count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_DISPLAY_AUDIO_CORE_H */

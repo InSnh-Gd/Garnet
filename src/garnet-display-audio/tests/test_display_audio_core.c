@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+
+#include "../garnet_display_audio_core.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef GARNET_TEST_WRAP_ALLOC
+static _Atomic uint64_t g_alloc_trap_active = 0u;
+static _Atomic uint64_t g_alloc_trap_hits = 0u;
+
+extern void *__real_malloc(size_t size);
+extern void *__real_calloc(size_t nmemb, size_t size);
+extern void *__real_realloc(void *ptr, size_t size);
+extern void __real_free(void *ptr);
+
+void *__wrap_malloc(size_t size) {
+	if (atomic_load_explicit(&g_alloc_trap_active, memory_order_relaxed) != 0u) {
+		atomic_fetch_add_explicit(&g_alloc_trap_hits, 1u, memory_order_relaxed);
+	}
+	return __real_malloc(size);
+}
+
+void *__wrap_calloc(size_t nmemb, size_t size) {
+	if (atomic_load_explicit(&g_alloc_trap_active, memory_order_relaxed) != 0u) {
+		atomic_fetch_add_explicit(&g_alloc_trap_hits, 1u, memory_order_relaxed);
+	}
+	return __real_calloc(nmemb, size);
+}
+
+void *__wrap_realloc(void *ptr, size_t size) {
+	if (atomic_load_explicit(&g_alloc_trap_active, memory_order_relaxed) != 0u) {
+		atomic_fetch_add_explicit(&g_alloc_trap_hits, 1u, memory_order_relaxed);
+	}
+	return __real_realloc(ptr, size);
+}
+
+void __wrap_free(void *ptr) {
+	if (atomic_load_explicit(&g_alloc_trap_active, memory_order_relaxed) != 0u && ptr != NULL) {
+		atomic_fetch_add_explicit(&g_alloc_trap_hits, 1u, memory_order_relaxed);
+	}
+	__real_free(ptr);
+}
+
+static void alloc_trap_begin(void) {
+	atomic_store_explicit(&g_alloc_trap_hits, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_alloc_trap_active, 1u, memory_order_seq_cst);
+}
+
+static uint64_t alloc_trap_end(void) {
+	atomic_store_explicit(&g_alloc_trap_active, 0u, memory_order_seq_cst);
+	return atomic_load_explicit(&g_alloc_trap_hits, memory_order_relaxed);
+}
+#else
+static void alloc_trap_begin(void) {}
+static uint64_t alloc_trap_end(void) { return 0u; }
+#endif
+
+static int g_tests_passed = 0;
+
+static struct garnet_audio_display_desc make_desc(uint64_t reg_id, const char *name,
+                                                  bool supports_vol, bool supports_mute,
+                                                  uint32_t vcp_max, uint32_t vcp_cur) {
+	struct garnet_audio_display_desc d;
+	memset(&d, 0, sizeof(d));
+	d.registry_id = reg_id;
+	d.display_id = (uint32_t)(reg_id & 0xFFFFFFFFu);
+	d.hda_endpoint_id = 1u;
+	d.transport = GARNET_AUDIO_TRANSPORT_DISPLAYPORT;
+	if (name != NULL) {
+		snprintf(d.name, sizeof(d.name), "%s", name);
+	}
+	d.supports_speaker_volume = supports_vol;
+	d.supports_mute_vcp = supports_mute;
+	d.vcp_min = 0u;
+	d.vcp_max = vcp_max;
+	d.vcp_current = vcp_cur;
+	d.initial_muted = false;
+	d.sample_rate_mask = GARNET_AUDIO_RATE_44100 | GARNET_AUDIO_RATE_48000 | GARNET_AUDIO_RATE_96000;
+	d.nominal_sample_rate = 48000u;
+	d.max_channels = 2u;
+	return d;
+}
+
+static void test_scalar_db_vcp_roundtrip(void) {
+	const uint32_t max_profiles[] = { 100u, 63u, 255u };
+	for (size_t p = 0u; p < sizeof(max_profiles) / sizeof(max_profiles[0]); ++p) {
+		const uint32_t vmax = max_profiles[p];
+		for (uint32_t v = 0u; v <= vmax; ++v) {
+			const float s = garnet_audio_vcp_to_scalar(v, 0u, vmax);
+			assert(s >= 0.0f && s <= 1.0f);
+			const float db =
+			    garnet_audio_scalar_to_db(s, GARNET_AUDIO_DEFAULT_MIN_DB, GARNET_AUDIO_DEFAULT_MAX_DB);
+			assert(db >= GARNET_AUDIO_DEFAULT_MIN_DB - 1e-4f &&
+			       db <= GARNET_AUDIO_DEFAULT_MAX_DB + 1e-4f);
+			const float s2 =
+			    garnet_audio_db_to_scalar(db, GARNET_AUDIO_DEFAULT_MIN_DB, GARNET_AUDIO_DEFAULT_MAX_DB);
+			assert(fabsf(s - s2) < 1e-5f);
+			const uint32_t v2 = garnet_audio_scalar_to_vcp(s2, 0u, vmax);
+			assert(v2 == v);
+		}
+	}
+
+	/* Non-zero VCP minimum offset round-trip. */
+	for (uint32_t v = 10u; v <= 110u; ++v) {
+		const float s = garnet_audio_vcp_to_scalar(v, 10u, 110u);
+		const uint32_t v2 = garnet_audio_scalar_to_vcp(s, 10u, 110u);
+		assert(v2 == v);
+	}
+
+	/* Boundary clamping and NaN/Inf sanitization. */
+	assert(garnet_audio_scalar_to_db(-1.5f, -60.0f, 0.0f) == -60.0f);
+	assert(garnet_audio_scalar_to_db(2.5f, -60.0f, 0.0f) == 0.0f);
+	assert(garnet_audio_scalar_to_db(NAN, -60.0f, 0.0f) == -60.0f);
+	assert(garnet_audio_db_to_scalar(-120.0f, -60.0f, 0.0f) == 0.0f);
+	assert(garnet_audio_db_to_scalar(12.0f, -60.0f, 0.0f) == 1.0f);
+	assert(garnet_audio_db_to_scalar(NAN, -60.0f, 0.0f) == 0.0f);
+	assert(garnet_audio_scalar_to_vcp(NAN, 0u, 100u) == 0u);
+	assert(garnet_audio_scalar_to_vcp(-INFINITY, 0u, 100u) == 0u);
+	assert(garnet_audio_scalar_to_vcp(INFINITY, 0u, 100u) == 100u);
+	assert(garnet_audio_scalar_to_vcp(0.5f, 100u, 100u) == 100u);
+	assert(garnet_audio_vcp_to_scalar(50u, 100u, 100u) == 0.0f);
+
+	g_tests_passed++;
+}
+
+static void test_vcp_8d_mute_and_volume_up_unmute(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc desc = make_desc(0x1001u, "Display DP-1", true, true, 100u, 50u);
+	struct garnet_audio_reconcile_result r = garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(r.topology_changed && r.active_count == 1u);
+
+	/* Mute via VCP 0x8D: only mute VCP should be written, not 0x62. */
+	bool vol_changed = false;
+	assert(garnet_audio_set_mute(&core, 0u, true, 100u, &vol_changed));
+	assert(!vol_changed);
+
+	struct garnet_audio_hw_cmd cmd;
+	assert(!garnet_audio_poll_flush(&core, 0u, 110u, &cmd));
+	assert(garnet_audio_poll_flush(&core, 0u, 116u, &cmd));
+	assert(cmd.write_mute);
+	assert(cmd.mute_vcp_value == GARNET_AUDIO_VCP_MUTE_ON);
+	assert(!cmd.write_volume);
+	assert(!cmd.used_volume_mute_fallback);
+	garnet_audio_complete_flush(&core, 0u, 120u, true);
+
+	/* Volume Down while muted updates logical target without sending 0x62 while muted. */
+	bool mute_changed = false;
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.40f, 130u, &mute_changed));
+	assert(!mute_changed);
+	assert(core.devices[0].muted);
+	assert(core.devices[0].target_vcp == 40u);
+	assert(core.devices[0].restore_vcp == 40u);
+	assert(!garnet_audio_poll_flush(&core, 0u, 250u, &cmd));
+
+	/* Volume Up while muted unmutes cleanly and emits both unmute (0x8D=2) and volume (0x62=46). */
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.46f, 260u, &mute_changed));
+	assert(mute_changed);
+	assert(!core.devices[0].muted);
+	assert(garnet_audio_poll_flush(&core, 0u, 276u, &cmd));
+	assert(cmd.write_mute);
+	assert(cmd.mute_vcp_value == GARNET_AUDIO_VCP_MUTE_OFF);
+	assert(cmd.write_volume);
+	assert(cmd.volume_vcp_value == 46u);
+	garnet_audio_complete_flush(&core, 0u, 280u, true);
+
+	g_tests_passed++;
+}
+
+static void test_vcp_62_zero_mute_fallback(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc desc =
+	    make_desc(0x2002u, "Display HDMI-1", true, false, 63u, 32u);
+	desc.transport = GARNET_AUDIO_TRANSPORT_HDMI;
+	struct garnet_audio_reconcile_result r = garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(r.topology_changed && r.active_count == 1u);
+
+	/* Mute falls back to VCP 0x62 = 0 while preserving logical volume and restore target. */
+	bool vol_changed = false;
+	assert(garnet_audio_set_mute(&core, 0u, true, 1000u, &vol_changed));
+	assert(!vol_changed);
+	assert(core.devices[0].target_vcp == 32u);
+	assert(core.devices[0].restore_vcp == 32u);
+
+	struct garnet_audio_hw_cmd cmd;
+	assert(garnet_audio_poll_flush(&core, 0u, 1016u, &cmd));
+	assert(!cmd.write_mute);
+	assert(cmd.write_volume);
+	assert(cmd.volume_vcp_value == 0u);
+	assert(cmd.used_volume_mute_fallback);
+	garnet_audio_complete_flush(&core, 0u, 1020u, true);
+
+	/* Unmute restores VCP 0x62 = 32 without ever emitting VCP 0x8D. */
+	assert(garnet_audio_set_mute(&core, 0u, false, 1050u, &vol_changed));
+	assert(!vol_changed);
+	assert(!garnet_audio_poll_flush(&core, 0u, 1069u, &cmd));
+	assert(garnet_audio_poll_flush(&core, 0u, 1070u, &cmd));
+	assert(!cmd.write_mute);
+	assert(cmd.write_volume);
+	assert(cmd.volume_vcp_value == 32u);
+	assert(!cmd.used_volume_mute_fallback);
+	garnet_audio_complete_flush(&core, 0u, 1075u, true);
+
+	/* Mute again, then Volume Up via dB setter unmutes cleanly in fallback mode. */
+	assert(garnet_audio_set_mute(&core, 0u, true, 1130u, &vol_changed));
+	assert(garnet_audio_poll_flush(&core, 0u, 1146u, &cmd));
+	assert(cmd.volume_vcp_value == 0u);
+	garnet_audio_complete_flush(&core, 0u, 1150u, true);
+
+	bool mute_changed = false;
+	assert(garnet_audio_set_volume_db(&core, 0u, -12.0f, 1210u, &mute_changed));
+	assert(mute_changed);
+	assert(!core.devices[0].muted);
+	assert(garnet_audio_poll_flush(&core, 0u, 1226u, &cmd));
+	assert(!cmd.write_mute);
+	assert(cmd.write_volume);
+	assert(cmd.volume_vcp_value == garnet_audio_scalar_to_vcp(0.8f, 0u, 63u));
+	garnet_audio_complete_flush(&core, 0u, 1230u, true);
+
+	g_tests_passed++;
+}
+
+static void test_drag_to_zero_preserves_restore_target(void) {
+	for (int mode = 0; mode < 2; ++mode) {
+		const bool has_8d = (mode == 0);
+		struct garnet_audio_core core;
+		garnet_audio_core_init(&core, NULL);
+
+		struct garnet_audio_display_desc desc =
+		    make_desc(0x3000u + (uint64_t)mode, "Display ZeroEdge", true, has_8d, 100u, 65u);
+		garnet_audio_reconcile_displays(&core, &desc, 1u);
+
+		/* Dragging slider to 0.0 writes VCP 0 cleanly without losing restore_vcp (65). */
+		bool mute_changed = false;
+		assert(garnet_audio_set_volume_scalar(&core, 0u, 0.0f, 100u, &mute_changed));
+		assert(!mute_changed);
+		assert(core.devices[0].target_vcp == 0u);
+		assert(core.devices[0].restore_vcp == 65u);
+
+		struct garnet_audio_hw_cmd cmd;
+		assert(garnet_audio_poll_flush(&core, 0u, 116u, &cmd));
+		assert(cmd.write_volume && cmd.volume_vcp_value == 0u);
+		garnet_audio_complete_flush(&core, 0u, 120u, true);
+
+		/* Calling set_mute(false) while already unmuted must NOT jump back to 65. */
+		bool vol_changed = false;
+		assert(garnet_audio_set_mute(&core, 0u, false, 180u, &vol_changed));
+		assert(!vol_changed);
+		assert(core.devices[0].target_vcp == 0u);
+		assert(core.devices[0].restore_vcp == 65u);
+
+		/* Explicit mute then unmute from 0.0 restores saved target 65. */
+		assert(garnet_audio_set_mute(&core, 0u, true, 200u, &vol_changed));
+		assert(core.devices[0].restore_vcp == 65u);
+		if (garnet_audio_poll_flush(&core, 0u, 220u, &cmd)) {
+			garnet_audio_complete_flush(&core, 0u, 225u, true);
+		}
+
+		assert(garnet_audio_set_mute(&core, 0u, false, 300u, &vol_changed));
+		assert(vol_changed);
+		assert(core.devices[0].target_vcp == 65u);
+		assert(fabsf(core.devices[0].volume_scalar - 0.65f) < 1e-5f);
+		assert(garnet_audio_poll_flush(&core, 0u, 320u, &cmd));
+		assert(cmd.write_volume && cmd.volume_vcp_value == 65u);
+		if (has_8d) {
+			assert(cmd.write_mute && cmd.mute_vcp_value == GARNET_AUDIO_VCP_MUTE_OFF);
+		} else {
+			assert(!cmd.write_mute);
+		}
+		garnet_audio_complete_flush(&core, 0u, 325u, true);
+	}
+
+	g_tests_passed++;
+}
+
+static void test_rapid_coalescing_and_settle_pacing(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc desc = make_desc(0x4004u, "Display Fast", true, true, 100u, 20u);
+	garnet_audio_reconcile_displays(&core, &desc, 1u);
+
+	/* Idle state must report no pending timer wakeups (0 Hz idle). */
+	bool has_pending = true;
+	assert(garnet_audio_next_due_ms(&core, 100u, &has_pending) == 0u);
+	assert(!has_pending);
+
+	/* 50 rapid slider ticks within 15 ms collapse into a single write of the latest value (70). */
+	for (uint32_t i = 1u; i <= 50u; ++i) {
+		const float s = (float)(20u + i) / 100.0f;
+		assert(garnet_audio_set_volume_scalar(&core, 0u, s, 100u + ((i - 1u) % 15u), NULL));
+	}
+	assert(core.devices[0].coalesced_events == 49u);
+
+	const uint64_t next_due = garnet_audio_next_due_ms(&core, 110u, &has_pending);
+	assert(has_pending && next_due == 116u);
+
+	struct garnet_audio_hw_cmd cmd;
+	assert(!garnet_audio_poll_flush(&core, 0u, 115u, &cmd));
+	assert(garnet_audio_poll_flush(&core, 0u, 116u, &cmd));
+	assert(cmd.write_volume && cmd.volume_vcp_value == 70u);
+	assert(core.devices[0].hw_writes_dispatched == 1u);
+
+	/* Rapid changes while first write is in flight coalesce into one follow-up after settle delay. */
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.75f, 120u, NULL));
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.80f, 125u, NULL));
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.88f, 130u, NULL));
+	assert(!garnet_audio_poll_flush(&core, 0u, 135u, &cmd));
+
+	garnet_audio_complete_flush(&core, 0u, 140u, true);
+	assert(core.devices[0].dirty);
+	assert(!garnet_audio_poll_flush(&core, 0u, 189u, &cmd));
+	assert(garnet_audio_poll_flush(&core, 0u, 190u, &cmd));
+	assert(cmd.write_volume && cmd.volume_vcp_value == 88u);
+	garnet_audio_complete_flush(&core, 0u, 195u, true);
+
+	/* Round-trip back to committed value before flush fires skips redundant I2C write. */
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.50f, 300u, NULL));
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.88f, 305u, NULL));
+	assert(!core.devices[0].dirty);
+	assert(!garnet_audio_poll_flush(&core, 0u, 400u, &cmd));
+	assert(core.devices[0].hw_writes_dispatched == 2u);
+
+	g_tests_passed++;
+}
+
+static void test_nak_circuit_breaker_and_recovery(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc desc = make_desc(0x5005u, "Display Flaky", true, true, 100u, 30u);
+	garnet_audio_reconcile_displays(&core, &desc, 1u);
+
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.60f, 100u, NULL));
+	struct garnet_audio_hw_cmd cmd;
+
+	/* Failure 1 & 2 retry after min_interval_ms (50 ms). */
+	assert(garnet_audio_poll_flush(&core, 0u, 116u, &cmd));
+	garnet_audio_complete_flush(&core, 0u, 120u, false);
+	assert(core.devices[0].consecutive_failures == 1u);
+	assert(core.devices[0].backoff_until_ms == 0u);
+
+	assert(garnet_audio_poll_flush(&core, 0u, 170u, &cmd));
+	garnet_audio_complete_flush(&core, 0u, 175u, false);
+	assert(core.devices[0].consecutive_failures == 2u);
+	assert(core.devices[0].backoff_until_ms == 0u);
+
+	/* Failure 3 trips NAK circuit breaker for 5000 ms. */
+	assert(garnet_audio_poll_flush(&core, 0u, 225u, &cmd));
+	garnet_audio_complete_flush(&core, 0u, 230u, false);
+	assert(core.devices[0].consecutive_failures == 3u);
+	assert(core.devices[0].backoff_until_ms == 5230u);
+	assert(!garnet_audio_poll_flush(&core, 0u, 5229u, &cmd));
+
+	/* After backoff expires, a successful write resets breaker cleanly. */
+	assert(garnet_audio_poll_flush(&core, 0u, 5230u, &cmd));
+	garnet_audio_complete_flush(&core, 0u, 5235u, true);
+	assert(core.devices[0].consecutive_failures == 0u);
+	assert(core.devices[0].backoff_until_ms == 0u);
+	assert(!core.devices[0].dirty);
+
+	g_tests_passed++;
+}
+
+static void test_hpd_fail_closed_and_opt_out_policy(void) {
+	/* Boot-arg and env opt-out token parsers. */
+	assert(garnet_audio_parse_boot_args_disabled("debug=0x100 garnet-ddc=0 keepsyms=1"));
+	assert(garnet_audio_parse_boot_args_disabled("garnet-i2c=0"));
+	assert(!garnet_audio_parse_boot_args_disabled("garnet-ddc=1 garnet-ddc=01 xgarnet-ddc=0"));
+	assert(!garnet_audio_parse_boot_args_disabled(NULL));
+
+	assert(garnet_audio_parse_env_opt_out("0"));
+	assert(garnet_audio_parse_env_opt_out("FALSE"));
+	assert(garnet_audio_parse_env_opt_out("off"));
+	assert(garnet_audio_parse_env_opt_out("No"));
+	assert(!garnet_audio_parse_env_opt_out("1"));
+	assert(!garnet_audio_parse_env_opt_out("true"));
+	assert(!garnet_audio_parse_env_opt_out(NULL));
+
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc snap[4];
+	snap[0] = make_desc(0xA001u, "External DP Monitor", true, true, 100u, 50u);
+	snap[1] = make_desc(0xA002u, "Non-DDC TV", false, false, 100u, 50u);
+	snap[2] = make_desc(0xA003u, "Invalid VCP Range", true, false, 0u, 0u);
+	snap[3] = make_desc(0xA004u, "External HDMI Monitor", true, false, 255u, 128u);
+	snap[3].transport = GARNET_AUDIO_TRANSPORT_HDMI;
+
+	struct garnet_audio_reconcile_result r = garnet_audio_reconcile_displays(&core, snap, 4u);
+	assert(r.topology_changed);
+	assert(r.active_count == 2u);
+
+	uint32_t ids[GARNET_AUDIO_MAX_DISPLAYS];
+	assert(garnet_audio_active_device_ids(&core, ids, GARNET_AUDIO_MAX_DISPLAYS) == 2u);
+
+	/* Verify deterministic AudioObjectID decode round-trip for every child object. */
+	uint32_t slot = 99u;
+	enum garnet_audio_obj_kind kind = GARNET_AUDIO_OBJ_NONE;
+	assert(garnet_audio_decode_object_id(core.devices[0].device_object_id, &slot, &kind));
+	assert(slot == 0u && kind == GARNET_AUDIO_OBJ_DEVICE);
+	assert(garnet_audio_decode_object_id(core.devices[0].stream_object_id, &slot, &kind));
+	assert(slot == 0u && kind == GARNET_AUDIO_OBJ_STREAM);
+	assert(garnet_audio_decode_object_id(core.devices[0].volume_object_id, &slot, &kind));
+	assert(slot == 0u && kind == GARNET_AUDIO_OBJ_VOLUME);
+	assert(garnet_audio_decode_object_id(core.devices[0].mute_object_id, &slot, &kind));
+	assert(slot == 0u && kind == GARNET_AUDIO_OBJ_MUTE);
+	assert(!garnet_audio_decode_object_id(1u, &slot, &kind));
+	assert(!garnet_audio_decode_object_id(0x105u, &slot, &kind));
+
+	/* UID lookup & sample-rate validation. */
+	const struct garnet_audio_device_state *found =
+	    garnet_audio_find_device_by_uid(&core, core.devices[1].uid);
+	assert(found != NULL && found->registry_id == 0xA004u);
+	assert(garnet_audio_set_nominal_sample_rate(&core, 1u, 96000u));
+	assert(!garnet_audio_set_nominal_sample_rate(&core, 1u, 192000u));
+
+	/* External VCP sync updates cached state without marking dirty. */
+	snap[3].vcp_current = 200u;
+	r = garnet_audio_reconcile_displays(&core, snap, 4u);
+	assert(!r.topology_changed);
+	assert((r.controls_changed_mask & (1u << 1)) != 0u);
+	assert(core.devices[1].target_vcp == 200u);
+	assert(!core.devices[1].dirty);
+
+	/* HPD unplug first display while second stays active and untouched. */
+	r = garnet_audio_reconcile_displays(&core, &snap[3], 1u);
+	assert(r.topology_changed);
+	assert(r.active_count == 1u);
+	assert((r.removed_mask & (1u << 0)) != 0u);
+	assert(!core.devices[0].active);
+	assert(core.devices[1].active && core.devices[1].target_vcp == 200u);
+
+	/* Policy opt-out (garnet-ddc=0) immediately hides all proxy devices fail-closed. */
+	struct garnet_audio_policy opt_out;
+	garnet_audio_policy_default(&opt_out);
+	opt_out.ddc_disabled = true;
+	assert(garnet_audio_core_set_policy(&core, &opt_out));
+	assert(core.active_count == 0u);
+	r = garnet_audio_reconcile_displays(&core, snap, 4u);
+	assert(!r.topology_changed && r.active_count == 0u);
+
+	g_tests_passed++;
+}
+
+static void test_rt_ring_and_zero_alloc_invariants(void) {
+	float bad_buf[64];
+	struct garnet_audio_rt_ring ring;
+	/* Non-power-of-two capacity and out-of-range channels must fail closed. */
+	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 30u, 2u));
+	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 1u));
+	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 9u));
+	assert(!garnet_audio_rt_ring_init(&ring, NULL, 16u, 2u));
+
+	/* Valid 64-frame stereo ring buffer with pre-allocated stack storage. */
+	float storage[64u * 2u];
+	assert(garnet_audio_rt_ring_init(&ring, storage, 64u, 2u));
+
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+	struct garnet_audio_display_desc desc = make_desc(0x7007u, "RT Monitor", true, true, 100u, 45u);
+	garnet_audio_reconcile_displays(&core, &desc, 1u);
+
+	float src[48u * 2u];
+	float dst[64u * 2u];
+	for (uint32_t i = 0u; i < 48u * 2u; ++i) {
+		src[i] = (float)(i + 1u) * 0.0025f;
+	}
+
+	/* Enforce zero heap allocations across RT audio I/O and HAL control callbacks. */
+	alloc_trap_begin();
+
+	/* Write 48 frames, read 32, write 48 again to force ring wraparound. */
+	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
+	assert(garnet_audio_rt_ring_available_read(&ring) == 48u);
+	assert(garnet_audio_rt_ring_read(&ring, dst, 32u) == 32u);
+	assert(memcmp(dst, src, 32u * 2u * sizeof(float)) == 0);
+
+	/* Second 48-frame write wraps across the 64-frame boundary with bit-exact preservation. */
+	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
+	assert(garnet_audio_rt_ring_available_read(&ring) == 64u);
+
+	/* Overrun when ring is full accounts dropped frames without corrupting unread PCM. */
+	assert(garnet_audio_rt_ring_write(&ring, src, 10u) == 0u);
+	assert(atomic_load_explicit(&ring.overruns, memory_order_relaxed) == 10u);
+
+	/* Drain remaining 16 frames from first write + 48 frames from second write. */
+	assert(garnet_audio_rt_ring_read(&ring, dst, 16u) == 16u);
+	assert(memcmp(dst, src + 32u * 2u, 16u * 2u * sizeof(float)) == 0);
+	assert(garnet_audio_rt_ring_read(&ring, dst, 48u) == 48u);
+	assert(memcmp(dst, src, 48u * 2u * sizeof(float)) == 0);
+
+	/* Underrun fills missing frames cleanly with silence (0.0f). */
+	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
+		dst[i] = 1.0f;
+	}
+	assert(garnet_audio_rt_ring_read(&ring, dst, 8u) == 0u);
+	assert(atomic_load_explicit(&ring.underruns, memory_order_relaxed) == 8u);
+	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
+		assert(dst[i] == 0.0f);
+	}
+
+	/* HAL property set/get/poll/complete must also perform zero heap allocations. */
+	struct garnet_audio_hw_cmd cmd;
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.72f, 500u, NULL));
+	assert(garnet_audio_set_mute(&core, 0u, true, 505u, NULL));
+	assert(garnet_audio_set_mute(&core, 0u, false, 510u, NULL));
+	assert(garnet_audio_poll_flush(&core, 0u, 520u, &cmd));
+	garnet_audio_complete_flush(&core, 0u, 525u, true);
+
+	const uint64_t alloc_hits = alloc_trap_end();
+	assert(alloc_hits == 0u);
+
+	g_tests_passed++;
+}
+
+int main(void) {
+	test_scalar_db_vcp_roundtrip();
+	test_vcp_8d_mute_and_volume_up_unmute();
+	test_vcp_62_zero_mute_fallback();
+	test_drag_to_zero_preserves_restore_target();
+	test_rapid_coalescing_and_settle_pacing();
+	test_nak_circuit_breaker_and_recovery();
+	test_hpd_fail_closed_and_opt_out_policy();
+	test_rt_ring_and_zero_alloc_invariants();
+
+	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);
+	return 0;
+}
