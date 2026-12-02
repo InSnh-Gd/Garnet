@@ -153,7 +153,8 @@ rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
     }
 
     if (!rlc.csb_populated) {
-        constexpr uint32_t kMaxCsbDwords = 1024u;
+        /* Keep staging buffer well below macOS 4 KiB kernel stack probe (___chkstk_darwin). */
+        constexpr uint32_t kMaxCsbDwords = 256u;
         if (rlc.clear_state_dwords > kMaxCsbDwords) return kIOReturnNoMemory;
         uint32_t cpu[kMaxCsbDwords];
         memset(cpu, 0, sizeof(cpu));
