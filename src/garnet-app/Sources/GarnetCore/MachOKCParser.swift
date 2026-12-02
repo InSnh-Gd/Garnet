@@ -4,6 +4,11 @@ import CryptoKit
 public struct FPInheritedBinding: Codable, Equatable, Sendable {
     public let slot: Int
     public let syms: [String]
+
+    public init(slot: Int, syms: [String]) {
+        self.slot = slot
+        self.syms = syms
+    }
 }
 
 public struct FPClassEntry: Codable, Equatable, Sendable {
@@ -13,6 +18,22 @@ public struct FPClassEntry: Codable, Equatable, Sendable {
     public let nslots: Int
     public let overrideSlots: [Int]
     public let inheritedBindings: [FPInheritedBinding]
+
+    public init(
+        leaf: String,
+        parent: String,
+        instanceSize: Int,
+        nslots: Int,
+        overrideSlots: [Int],
+        inheritedBindings: [FPInheritedBinding]
+    ) {
+        self.leaf = leaf
+        self.parent = parent
+        self.instanceSize = instanceSize
+        self.nslots = nslots
+        self.overrideSlots = overrideSlots
+        self.inheritedBindings = inheritedBindings
+    }
 }
 
 public struct LayoutFingerprint: Codable, Equatable, Sendable {
@@ -23,6 +44,24 @@ public struct LayoutFingerprint: Codable, Equatable, Sendable {
     public let layoutId: String
     public let shortId: String
     public let classes: [FPClassEntry]
+
+    public init(
+        schema: String,
+        arch: String,
+        expectClasses: Int,
+        expectSlots: Int,
+        layoutId: String,
+        shortId: String,
+        classes: [FPClassEntry]
+    ) {
+        self.schema = schema
+        self.arch = arch
+        self.expectClasses = expectClasses
+        self.expectSlots = expectSlots
+        self.layoutId = layoutId
+        self.shortId = shortId
+        self.classes = classes
+    }
 }
 
 public struct VariantIndexEntry: Codable, Equatable, Sendable {
@@ -32,12 +71,34 @@ public struct VariantIndexEntry: Codable, Equatable, Sendable {
     public let accelBundleRelPath: String
     public let fingerprintRelPath: String
     public let verifiedBuilds: [String]
+
+    public init(
+        layoutId: String,
+        shortId: String,
+        metalAbi: Int,
+        accelBundleRelPath: String,
+        fingerprintRelPath: String,
+        verifiedBuilds: [String]
+    ) {
+        self.layoutId = layoutId
+        self.shortId = shortId
+        self.metalAbi = metalAbi
+        self.accelBundleRelPath = accelBundleRelPath
+        self.fingerprintRelPath = fingerprintRelPath
+        self.verifiedBuilds = verifiedBuilds
+    }
 }
 
 public struct VariantsIndex: Codable, Equatable, Sendable {
     public let schema: String
     public let defaultVariant: String
     public let variants: [VariantIndexEntry]
+
+    public init(schema: String, defaultVariant: String, variants: [VariantIndexEntry]) {
+        self.schema = schema
+        self.defaultVariant = defaultVariant
+        self.variants = variants
+    }
 }
 
 public struct LocalClassObservation: Codable, Equatable, Sendable {

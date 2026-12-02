@@ -66,6 +66,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let vaDriverInstalled: Bool
     public let denylistPreservedOnUpgrade: Bool
     public let firmwareStagedCount: Int
+    public let legacyAuxKCKextsDetected: Bool
     public let backupDirectory: String?
     public let message: String
 
@@ -83,6 +84,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         vaDriverInstalled: Bool = false,
         denylistPreservedOnUpgrade: Bool,
         firmwareStagedCount: Int = 0,
+        legacyAuxKCKextsDetected: Bool = false,
         backupDirectory: String?,
         message: String
     ) {
@@ -99,6 +101,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         self.vaDriverInstalled = vaDriverInstalled
         self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
         self.firmwareStagedCount = firmwareStagedCount
+        self.legacyAuxKCKextsDetected = legacyAuxKCKextsDetected
         self.backupDirectory = backupDirectory
         self.message = message
     }
@@ -343,7 +346,7 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.payloadInvalid("\(error)")
         }
 
-        let isBootKC = (options.installMode == .bootkcExperimental)
+        let isBootKC = (options.installMode == .bootkc)
         let preflight = PreflightChecker.run(env: env, payloadURL: payloadURL, targetSilicon: verified.targetSilicon)
         let preflightReady = isBootKC ? (preflight.overallStatus != .blocked) : preflight.canInstall
         if !preflightReady {
@@ -400,11 +403,21 @@ public enum SystemDiskInstaller {
                 }
             }
         }
-        if isBootKC && payloadFwFiles.isEmpty {
+        let hasFwBlob = payloadFwFiles.contains(where: { $0.hasSuffix(".bin") })
+        let hasFwManifest = payloadFwFiles.contains("manifest.sha256")
+        if isBootKC && (!hasFwBlob || !hasFwManifest) {
             throw SystemInstallError.payloadInvalid(
-                "Full SIP BootKC mode requires externalized firmware blobs and manifest.sha256 under payload/firmware/"
+                "Full SIP BootKC mode requires externalized firmware .bin blobs and manifest.sha256 under payload/firmware/"
             )
         }
+
+        let legacyAuxKCKextsDetected = isBootKC && (
+            FileManager.default.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/Garnet.kext").path)
+            || FileManager.default.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext").path)
+        )
+        let legacyAuxAdvisory = legacyAuxKCKextsDetected
+            ? " Advisory: legacy /Library/Extensions/Garnet*.kext detected; remove old AuxKC install (garnetctl uninstall) while SIP 0x0003 is active before flipping csr-active-config to 0x00000000."
+            : ""
 
         let resolvedSelfCLIURL: URL? = {
             if let explicit = options.selfContainedCLIURL {
@@ -479,9 +492,10 @@ public enum SystemDiskInstaller {
                 vaDriverInstalled: hasVADriver,
                 denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
                 firmwareStagedCount: payloadFwFiles.count,
+                legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
                 backupDirectory: nil,
                 message: isBootKC
-                    ? "Dry-run verified BootKC experimental payload \(verified.garnetVersion) (layout \(matchedShortId), \(payloadFwFiles.count) firmware file(s)); AuxKC and ESP untouched"
+                    ? "Dry-run verified Full SIP BootKC payload \(verified.garnetVersion) (layout \(matchedShortId), \(payloadFwFiles.count) firmware file(s)); /Library/Extensions, AuxKC, and ESP untouched.\(legacyAuxAdvisory)"
                     : "Dry-run verified payload \(verified.garnetVersion) and layout \(matchedShortId); ESP untouched; \(foreignKexts.count) foreign AuxKC kext(s) preserved"
             )
         }
@@ -831,10 +845,6 @@ public enum SystemDiskInstaller {
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
-        let legacyAuxWarning = isBootKC && (fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/Garnet.kext").path)
-            || fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext").path))
-            ? " Note: legacy /Library/Extensions/Garnet*.kext detected; remove old AuxKC install while 0x0003 is active before flipping to 0x00000000."
-            : ""
 
         return InstallPlanResult(
             executed: true,
@@ -850,9 +860,10 @@ public enum SystemDiskInstaller {
             vaDriverInstalled: hasVADriver,
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
             firmwareStagedCount: payloadFwFiles.count,
+            legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
             backupDirectory: backupDir.path,
             message: isBootKC
-                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC experimental mode; AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with --install-mode bootkc-experimental and reboot.\(legacyAuxWarning)"
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
                 : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote); reboot required to activate. ESP was not modified."
         )
     }

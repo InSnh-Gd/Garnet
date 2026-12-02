@@ -26,12 +26,31 @@ public enum OpenCoreAMFIMode: String, Codable, CaseIterable, Sendable {
 
 public enum OpenCoreInstallMode: String, Codable, CaseIterable, Sendable {
     case auxkc = "auxkc"
-    case bootkcExperimental = "bootkc-experimental"
+    case bootkc = "bootkc"
+
+    public static let bootkcExperimental: OpenCoreInstallMode = .bootkc
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = Self.parseCLI(raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid OpenCoreInstallMode '\(raw)'")
+        }
+        self = parsed
+    }
+
+    public static func parseCLI(_ raw: String) -> OpenCoreInstallMode? {
+        switch raw {
+        case "auxkc": return .auxkc
+        case "bootkc", "bootkc-experimental": return .bootkc
+        default: return nil
+        }
+    }
 
     public var displayName: String {
         switch self {
-        case .auxkc: return "AuxKC (Default, SIP 0x0003)"
-        case .bootkcExperimental: return "Full SIP BootKC Mode (Experimental, 0x00000000)"
+        case .auxkc: return "AuxKC (SSV-Sealed, SIP 0x0003)"
+        case .bootkc: return "Full SIP BootKC (0x00000000)"
         }
     }
 }
@@ -156,6 +175,13 @@ public struct DualDisplayToggleResult: Codable, Equatable, Sendable {
     public let report: OpenCoreReport
 }
 
+public struct PowerOptionsUpdateResult: Codable, Equatable, Sendable {
+    public let configPath: String
+    public let backupPath: String
+    public let powerOptions: OpenCoreValidator.PowerFeatureOptions
+    public let bootArgs: String
+}
+
 public enum OpenCoreValidator {
     public static let nvramBootGUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
     public static let garnetVendorGUID = "6E727447-6172-4E65-9452-65636F766572"
@@ -205,16 +231,6 @@ public enum OpenCoreValidator {
             hasLilu = isRegularDir(at: kextsDir.appendingPathComponent("Lilu.kext"))
             hasAmfiInEFI = isRegularDir(at: kextsDir.appendingPathComponent("AMFIAnchor.kext"))
             hasInjectorInEFI = isRegularDir(at: kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
-
-            if !hasLilu,
-               let data = try? Data(contentsOf: resolvedConfig, options: .mappedIfSafe),
-               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-               let kernelAdd = (root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]] {
-                hasLilu = kernelAdd.contains { entry in
-                    let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
-                    return base == "Lilu.kext" && ((entry["Enabled"] as? Bool) ?? false)
-                }
-            }
         }
 
         if hasLilu && (hasAmfiInPayload || hasAmfiInEFI) && (hasInjectorInPayload || hasInjectorInEFI) {
@@ -340,6 +356,69 @@ public enum OpenCoreValidator {
         "garnet-s3=", "garnet-runpm=",
     ]
 
+    public static func applyPowerBootArgs(
+        to existing: String,
+        powerOptions: PowerFeatureOptions
+    ) -> String {
+        var kept = existing
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { tok in !powerManagedPrefixes.contains(where: { tok.hasPrefix($0) }) }
+        kept.append(contentsOf: powerOptions.resolved().bootArgTokens)
+        return kept.joined(separator: " ")
+    }
+
+    /// Update only power-saving boot-args in config.plist (with backup and post-write verification)
+    /// without altering Kernel.Add, Quirks, csr-active-config, or AMFI mode.
+    public static func setPowerOptions(
+        targetURL: URL,
+        powerOptions: PowerFeatureOptions
+    ) throws -> PowerOptionsUpdateResult {
+        let configURL = try resolveConfigURL(from: targetURL)
+        let rawData = try Data(contentsOf: configURL)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard var root = plistAny as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
+        }
+
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+        let resolved = powerOptions.resolved()
+
+        var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
+        var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
+        var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
+        let existingArgs = (bootDict["boot-args"] as? String) ?? ""
+        let updatedArgs = applyPowerBootArgs(to: existingArgs, powerOptions: resolved)
+        bootDict["boot-args"] = updatedArgs
+        nvramAdd[nvramBootGUID] = bootDict
+        nvram["Add"] = nvramAdd
+
+        var nvramDelete = (nvram["Delete"] as? [String: Any]) ?? [:]
+        var deleteKeys = (nvramDelete[nvramBootGUID] as? [String]) ?? []
+        if !deleteKeys.contains("boot-args") {
+            deleteKeys.append("boot-args")
+        }
+        nvramDelete[nvramBootGUID] = deleteKeys
+        nvram["Delete"] = nvramDelete
+        root["NVRAM"] = nvram
+
+        let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        try newData.write(to: configURL, options: .atomic)
+
+        let verified = try readPowerOptions(configURL: configURL)
+        guard verified == resolved else {
+            try? rawData.write(to: configURL, options: .atomic)
+            throw OpenCoreConfigureError.failed("Post-write verification failed for power options (restored original config.plist)")
+        }
+
+        return PowerOptionsUpdateResult(
+            configPath: configURL.path,
+            backupPath: backupURL.path,
+            powerOptions: resolved,
+            bootArgs: updatedArgs
+        )
+    }
+
     // MARK: - Experimental Dual Display (DP + HDMI)
 
     public static let dualDisplayBootArgPrefix = "garnet-dual-display="
@@ -434,10 +513,18 @@ public enum OpenCoreValidator {
             let base = ((($0["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
             return base == "GarnetAnchorInjector.kext" && (($0["Enabled"] as? Bool) ?? false)
         }
+        let hasBootKCEnabled = kernelAdd.contains {
+            let base = ((($0["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "Garnet.kext" && (($0["Enabled"] as? Bool) ?? false)
+        } && kernelAdd.contains {
+            let base = ((($0["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "GarnetAccel.kext" && (($0["Enabled"] as? Bool) ?? false)
+        }
         let report = try validate(
             configURL: configURL,
             mode: hasCompatEnabled ? .full : .modeSmall,
-            amfiMode: hasAnchorEnabled ? .anchor : .legacy
+            amfiMode: hasAnchorEnabled ? .anchor : .legacy,
+            installMode: hasBootKCEnabled ? .bootkc : .auxkc
         )
         let verifiedEnabled = try readExperimentalDualDisplay(configURL: configURL)
         guard verifiedEnabled == enabled else {
@@ -493,8 +580,12 @@ public enum OpenCoreValidator {
 
     /// Verify that a kext bundle is a valid BootKC late-binding build before staging into EFI/OC/Kexts/.
     /// Refuses symlinks, AuxKC builds missing GarnetBootKCLateBind=true, and any bundle still declaring
-    /// static SystemKC OSBundleLibraries (IOGraphicsFamily / IOAcceleratorFamily2).
-    public static func verifyBootKCLateBindKext(at kextURL: URL, expectedBundleID: String) throws {
+    /// static SystemKC OSBundleLibraries (IOGraphicsFamily / IOAcceleratorFamily2) or Lilu.
+    public static func verifyBootKCLateBindKext(
+        at kextURL: URL,
+        expectedBundleID: String,
+        expectedExecutable: String? = nil
+    ) throws {
         try rejectSymlink(at: kextURL)
         guard isRegularDir(at: kextURL) else {
             throw OpenCoreConfigureError.failed("BootKC kext bundle missing or not a directory: \(kextURL.path)")
@@ -508,13 +599,24 @@ public enum OpenCoreValidator {
         guard (dict["CFBundleIdentifier"] as? String) == expectedBundleID else {
             throw OpenCoreConfigureError.failed("BootKC kext CFBundleIdentifier mismatch at \(kextURL.path) (expected \(expectedBundleID))")
         }
+        if let expectedExecutable {
+            if let declaredExec = dict["CFBundleExecutable"] as? String, declaredExec != expectedExecutable {
+                throw OpenCoreConfigureError.failed("BootKC kext CFBundleExecutable mismatch at \(kextURL.path) (expected \(expectedExecutable))")
+            }
+            let execURL = kextURL.appendingPathComponent("Contents/MacOS/\(expectedExecutable)")
+            try rejectSymlink(at: execURL)
+            var st = stat()
+            guard lstat(execURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                throw OpenCoreConfigureError.failed("BootKC kext executable missing or not a regular file: \(execURL.path)")
+            }
+        }
         guard (dict["GarnetBootKCLateBind"] as? Bool) == true else {
             throw OpenCoreConfigureError.failed("Refusing non-BootKC AuxKC kext in EFI/OC/Kexts/: \(kextURL.lastPathComponent) lacks GarnetBootKCLateBind = true")
         }
         if let libs = dict["OSBundleLibraries"] as? [String: Any] {
-            for forbiddenLib in ["com.apple.iokit.IOGraphicsFamily", "com.apple.iokit.IOAcceleratorFamily2"] {
+            for forbiddenLib in ["com.apple.iokit.IOGraphicsFamily", "com.apple.iokit.IOAcceleratorFamily2", "as.vit9696.Lilu"] {
                 if libs[forbiddenLib] != nil {
-                    throw OpenCoreConfigureError.failed("Refusing BootKC kext \(kextURL.lastPathComponent) that still links SystemKC library \(forbiddenLib)")
+                    throw OpenCoreConfigureError.failed("Refusing BootKC kext \(kextURL.lastPathComponent) that links forbidden library \(forbiddenLib)")
                 }
             }
         }
@@ -555,7 +657,9 @@ public enum OpenCoreValidator {
         var garnetInjectorEntry: [String: Any]?
         var amfiPassIdx: Int?
         var bootKCGarnetIdx: Int?
+        var bootKCGarnetEntry: [String: Any]?
         var bootKCAccelIdx: Int?
+        var bootKCAccelEntry: [String: Any]?
 
         for (idx, entry) in kernelAdd.enumerated() {
             let bundlePath = (entry["BundlePath"] as? String) ?? ""
@@ -574,11 +678,17 @@ public enum OpenCoreValidator {
                     garnetInjectorEntry = entry
                 }
                 if baseName == "AMFIPass.kext" && amfiPassIdx == nil { amfiPassIdx = idx }
-                if baseName == "Garnet.kext" && bootKCGarnetIdx == nil { bootKCGarnetIdx = idx }
-                if baseName == "GarnetAccel.kext" && bootKCAccelIdx == nil { bootKCAccelIdx = idx }
+                if baseName == "Garnet.kext" && bootKCGarnetIdx == nil {
+                    bootKCGarnetIdx = idx
+                    bootKCGarnetEntry = entry
+                }
+                if baseName == "GarnetAccel.kext" && bootKCAccelIdx == nil {
+                    bootKCAccelIdx = idx
+                    bootKCAccelEntry = entry
+                }
             }
             for rule in forbiddenSystemKexts {
-                if installMode == .bootkcExperimental && (rule.pattern == "Garnet.kext" || rule.pattern == "GarnetAccel.kext") {
+                if installMode == .bootkc && (rule.pattern == "Garnet.kext" || rule.pattern == "GarnetAccel.kext") {
                     continue
                 }
                 if (baseName == rule.pattern || baseName.hasPrefix("Navi48")) && enabled {
@@ -594,21 +704,59 @@ public enum OpenCoreValidator {
             findings.append(OpenCoreFinding(
                 severity: .pass,
                 keyPath: "Kernel.Add",
-                message: installMode == .bootkcExperimental
-                    ? "No retired RDNA4/Navi48 kext enabled in OpenCore (BootKC experimental mode allows late-binding Garnet.kext & GarnetAccel.kext)"
+                message: installMode == .bootkc
+                    ? "No retired RDNA4/Navi48 kext enabled in OpenCore (Full SIP BootKC mode allows late-binding Garnet.kext & GarnetAccel.kext)"
                     : "No Garnet system kext or retired RDNA4/Navi48 kext enabled in OpenCore (Lilu/WEG unrelated entries preserved if needed)"
             ))
         }
 
-        if installMode == .bootkcExperimental {
-            if bootKCGarnetIdx == nil {
+        if installMode == .bootkc {
+            if let gEntry = bootKCGarnetEntry {
+                let execPath = (gEntry["ExecutablePath"] as? String) ?? ""
+                let plistPath = (gEntry["PlistPath"] as? String) ?? ""
+                let minK = (gEntry["MinKernel"] as? String) ?? ""
+                let maxK = (gEntry["MaxKernel"] as? String) ?? ""
+                if execPath != "Contents/MacOS/Garnet" || plistPath != "Contents/Info.plist" {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[Garnet.kext]",
+                        message: "BootKC Garnet.kext has invalid ExecutablePath ('\(execPath)') or PlistPath ('\(plistPath)')"
+                    ))
+                }
+                if minK != "25.0.0" || maxK != "25.99.99" {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[Garnet.kext]",
+                        message: "BootKC Garnet.kext must use MinKernel='25.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
+                    ))
+                }
+            } else {
                 findings.append(OpenCoreFinding(
                     severity: .error,
                     keyPath: "Kernel.Add[Garnet.kext]",
                     message: "Full SIP BootKC mode requires late-binding Garnet.kext enabled in Kernel.Add"
                 ))
             }
-            if bootKCAccelIdx == nil {
+            if let aEntry = bootKCAccelEntry {
+                let execPath = (aEntry["ExecutablePath"] as? String) ?? ""
+                let plistPath = (aEntry["PlistPath"] as? String) ?? ""
+                let minK = (aEntry["MinKernel"] as? String) ?? ""
+                let maxK = (aEntry["MaxKernel"] as? String) ?? ""
+                if execPath != "Contents/MacOS/GarnetAccel" || plistPath != "Contents/Info.plist" {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[GarnetAccel.kext]",
+                        message: "BootKC GarnetAccel.kext has invalid ExecutablePath ('\(execPath)') or PlistPath ('\(plistPath)')"
+                    ))
+                }
+                if minK != "25.0.0" || maxK != "25.99.99" {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[GarnetAccel.kext]",
+                        message: "BootKC GarnetAccel.kext must use MinKernel='25.0.0' and MaxKernel='25.99.99' (found '\(minK)'..'\(maxK)')"
+                    ))
+                }
+            } else {
                 findings.append(OpenCoreFinding(
                     severity: .error,
                     keyPath: "Kernel.Add[GarnetAccel.kext]",
@@ -616,19 +764,32 @@ public enum OpenCoreValidator {
                 ))
             }
             if let gi = bootKCGarnetIdx, let ai = bootKCAccelIdx {
+                var bootOrderOK = true
                 if !(gi < ai) {
+                    bootOrderOK = false
                     findings.append(OpenCoreFinding(
                         severity: .error,
                         keyPath: "Kernel.Add[GarnetAccel.kext]",
                         message: "Load order error: GarnetAccel.kext (index \(ai)) must load AFTER Garnet.kext (index \(gi))"
                     ))
-                } else if let pi = pciCompatIdx, !(pi < gi) {
+                }
+                if let pi = pciCompatIdx, !(pi < gi) {
+                    bootOrderOK = false
                     findings.append(OpenCoreFinding(
                         severity: .error,
                         keyPath: "Kernel.Add[Garnet.kext]",
                         message: "Load order error: Garnet.kext (index \(gi)) must load AFTER GarnetPCIBarCompat.kext (index \(pi))"
                     ))
-                } else {
+                }
+                if amfiMode == .anchor, let injIdx = garnetInjectorIdx, !(injIdx < gi) {
+                    bootOrderOK = false
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[Garnet.kext]",
+                        message: "Load order error: Garnet.kext (index \(gi)) must load AFTER GarnetAnchorInjector.kext (index \(injIdx))"
+                    ))
+                }
+                if bootOrderOK {
                     findings.append(OpenCoreFinding(
                         severity: .pass,
                         keyPath: "Kernel.Add[BootKC]",
@@ -998,14 +1159,14 @@ public enum OpenCoreValidator {
 
         // csr-active-config policy depends on installMode:
         //  - auxkc: requires 0x0003 (LE <03000000>, SSV sealed); extra user bits preserved.
-        //  - bootkcExperimental: allows full SIP 0x0000 (LE <00000000>) with zero relaxed bits!
-        if installMode == .bootkcExperimental {
+        //  - bootkc: allows full SIP 0x0000 (LE <00000000>) with zero relaxed bits.
+        if installMode == .bootkc {
             if let csrVal = decodeCSRConfig(nvramAdd["csr-active-config"] as? Data) {
                 if csrVal == 0 {
                     findings.append(OpenCoreFinding(
                         severity: .pass,
                         keyPath: "NVRAM.Add.\(nvramBootGUID).csr-active-config",
-                        message: "csr-active-config = 0x0000 (Full SIP ON, SSV sealed — BootKC experimental mode)"
+                        message: "csr-active-config = 0x0000 (Full SIP ON, SSV sealed — BootKC mode)"
                     ))
                 } else {
                     findings.append(OpenCoreFinding(
@@ -1219,14 +1380,14 @@ public enum OpenCoreValidator {
         if mode == .full && payloadURL == nil {
             throw OpenCoreConfigureError.failed("Full-BAR (8/16/32 GiB) mode requires a valid payload to copy GarnetPCIBarCompat.kext")
         }
-        if installMode == .bootkcExperimental && payloadURL == nil {
-            throw OpenCoreConfigureError.failed("Full SIP BootKC experimental mode requires a valid payload containing late-binding Garnet.kext and GarnetAccel.kext")
+        if installMode == .bootkc && payloadURL == nil {
+            throw OpenCoreConfigureError.failed("Full SIP BootKC mode requires a valid payload containing late-binding Garnet.kext and GarnetAccel.kext")
         }
 
-        // In BootKC experimental mode, verify both late-binding kexts BEFORE mutating config.plist or EFI.
+        // In BootKC mode, verify both late-binding kexts BEFORE mutating config.plist or EFI.
         var bootKCGarnetSrc: URL?
         var bootKCAccelSrc: URL?
-        if installMode == .bootkcExperimental, let payloadURL {
+        if installMode == .bootkc, let payloadURL {
             let optBootKC = payloadURL.appendingPathComponent("optional/bootkc")
             let candGarnet = isRegularDir(at: optBootKC.appendingPathComponent("Garnet.kext"))
                 ? optBootKC.appendingPathComponent("Garnet.kext")
@@ -1234,8 +1395,8 @@ public enum OpenCoreValidator {
             let candAccel = isRegularDir(at: optBootKC.appendingPathComponent("GarnetAccel.kext"))
                 ? optBootKC.appendingPathComponent("GarnetAccel.kext")
                 : payloadURL.appendingPathComponent("GarnetAccel.kext")
-            try verifyBootKCLateBindKext(at: candGarnet, expectedBundleID: SystemDiskInstaller.garnetBundleID)
-            try verifyBootKCLateBindKext(at: candAccel, expectedBundleID: SystemDiskInstaller.accelBundleID)
+            try verifyBootKCLateBindKext(at: candGarnet, expectedBundleID: SystemDiskInstaller.garnetBundleID, expectedExecutable: "Garnet")
+            try verifyBootKCLateBindKext(at: candAccel, expectedBundleID: SystemDiskInstaller.accelBundleID, expectedExecutable: "GarnetAccel")
             bootKCGarnetSrc = candGarnet
             bootKCAccelSrc = candAccel
         }
@@ -1256,7 +1417,7 @@ public enum OpenCoreValidator {
         let resolvedAmfiMode: OpenCoreAMFIMode
         if let explicit = amfiMode {
             resolvedAmfiMode = explicit
-        } else if hasInjectorInPayload && hasLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
+        } else if (hasInjectorInPayload || hasInjectorInEFI) && hasLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
             resolvedAmfiMode = .anchor
         } else {
             resolvedAmfiMode = .legacy
@@ -1325,7 +1486,7 @@ public enum OpenCoreValidator {
 
         var bootKCGarnetInstalledPath: String?
         var bootKCAccelInstalledPath: String?
-        if installMode == .bootkcExperimental, let gSrc = bootKCGarnetSrc, let aSrc = bootKCAccelSrc {
+        if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let aSrc = bootKCAccelSrc {
             try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
             let gDst = kextsDir.appendingPathComponent("Garnet.kext")
             let aDst = kextsDir.appendingPathComponent("GarnetAccel.kext")
@@ -1477,6 +1638,21 @@ public enum OpenCoreValidator {
         }) {
             return true
         }
+        let hasBootKCGarnet = kernelAdd.contains { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "Garnet.kext"
+                && (entry["Enabled"] as? Bool) == true
+                && (entry["MaxKernel"] as? String) == "25.99.99"
+        }
+        let hasBootKCAccel = kernelAdd.contains { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "GarnetAccel.kext"
+                && (entry["Enabled"] as? Bool) == true
+                && (entry["MaxKernel"] as? String) == "25.99.99"
+        }
+        if hasBootKCGarnet && hasBootKCAccel {
+            return true
+        }
         let miscTools = ((root["Misc"] as? [String: Any])?["Tools"] as? [[String: Any]]) ?? []
         return miscTools.contains(where: { entry in
             (((entry["Path"] as? String) ?? "") as NSString).lastPathComponent == recoverToolFilename
@@ -1617,17 +1793,34 @@ public enum OpenCoreValidator {
             kernelAdd = arrangeAMFIAnchorEntries(in: kernelAdd)
         }
 
-        if installMode == .bootkcExperimental {
-            // Remove any prior Garnet.kext / GarnetAccel.kext entries and append in strict order
-            // AFTER Lilu -> AMFIAnchor -> GarnetAnchorInjector -> GarnetPCIBarCompat.
+        if installMode == .bootkc {
+            // Enforce exact BootKC order:
+            // Lilu -> AMFIAnchor -> GarnetAnchorInjector -> (preserved user kexts)
+            // -> GarnetPCIBarCompat (Full-BAR only) -> Garnet -> GarnetAccel.
+            var compatEntryForBootKC: [String: Any]?
+            if mode == .full {
+                for entry in kernelAdd {
+                    let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                    if base == "GarnetPCIBarCompat.kext" && ((entry["Enabled"] as? Bool) == true) && compatEntryForBootKC == nil {
+                        compatEntryForBootKC = entry
+                    }
+                }
+                kernelAdd.removeAll { entry in
+                    let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                    return base == "GarnetPCIBarCompat.kext"
+                }
+            }
             kernelAdd.removeAll { entry in
                 let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
                 return base == "Garnet.kext" || base == "GarnetAccel.kext"
             }
+            if let compat = compatEntryForBootKC {
+                kernelAdd.append(compat)
+            }
             kernelAdd.append([
                 "Arch": "x86_64",
                 "BundlePath": "Garnet.kext",
-                "Comment": "Garnet RDNA 4 driver (experimental BootKC late-binding)",
+                "Comment": "Garnet RDNA 4 driver (BootKC late-binding)",
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/Garnet",
                 "MaxKernel": "25.99.99",
@@ -1637,7 +1830,7 @@ public enum OpenCoreValidator {
             kernelAdd.append([
                 "Arch": "x86_64",
                 "BundlePath": "GarnetAccel.kext",
-                "Comment": "GarnetAccel trampoline (experimental BootKC late-binding)",
+                "Comment": "GarnetAccel trampoline (BootKC late-binding)",
                 "Enabled": true,
                 "ExecutablePath": "Contents/MacOS/GarnetAccel",
                 "MaxKernel": "25.99.99",
@@ -1821,8 +2014,8 @@ public enum OpenCoreValidator {
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
 
-        if installMode == .bootkcExperimental {
-            // Full SIP ON (<00000000>): BootKC late-binding requires zero AuxKC SIP bits!
+        if installMode == .bootkc {
+            // Full SIP ON (<00000000>): BootKC late-binding requires zero AuxKC SIP bits.
             bootDict["csr-active-config"] = encodeCSRConfig(0x00000000)
         } else {
             let existingCSR = decodeCSRConfig(bootDict["csr-active-config"] as? Data) ?? 0
@@ -1904,8 +2097,8 @@ public enum OpenCoreValidator {
         let csrLineFull: String
         let csrLineSmall: String
         switch installMode {
-        case .bootkcExperimental:
-            kextPlacementStep = "Copy verified late-binding Garnet.kext and GarnetAccel.kext (GarnetBootKCLateBind=true) to EFI/OC/Kexts/ and Enable in Kernel -> Add in order: Garnet.kext -> GarnetAccel.kext (zero AuxKC)."
+        case .bootkc:
+            kextPlacementStep = "Copy verified late-binding Garnet.kext and GarnetAccel.kext (GarnetBootKCLateBind=true) to EFI/OC/Kexts/ and Enable in Kernel -> Add after user kexts and GarnetPCIBarCompat in order: Garnet.kext -> GarnetAccel.kext (MinKernel=25.0.0 MaxKernel=25.99.99, zero AuxKC)."
             csrLineFull = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
             csrLineSmall = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
         case .auxkc:

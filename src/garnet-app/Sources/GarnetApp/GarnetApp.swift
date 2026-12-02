@@ -204,7 +204,11 @@ final class GarnetAppModel: ObservableObject {
     @Published var appProfileFailed: Bool = false
 
     @Published var installVulkanICD: Bool = false
-    @Published var useBootKCExperimental: Bool = false
+    @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
+    var useBootKCExperimental: Bool {
+        get { selectedInstallMode == .bootkc }
+        set { selectedInstallMode = newValue ? .bootkc : .auxkc }
+    }
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false
@@ -231,6 +235,8 @@ final class GarnetAppModel: ObservableObject {
     @Published var powerOptions: OpenCoreValidator.PowerFeatureOptions = .init()
     private var powerOptionsInitializedFromConfig: Bool = false
     @Published var powerOptionsEditedByUser: Bool = false
+    @Published var powerOptionsUpdateResult: PowerOptionsUpdateResult?
+    @Published var powerOptionsUpdateError: String?
     @Published var experimentalDualDisplayEnabled: Bool = false
     @Published var dualDisplayToggleResult: DualDisplayToggleResult?
     @Published var dualDisplayToggleError: String?
@@ -447,7 +453,7 @@ final class GarnetAppModel: ObservableObject {
             return
         }
         var args = ["install", "--payload", pURL.path]
-        if useBootKCExperimental { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkcExperimental.rawValue]) }
+        if selectedInstallMode == .bootkc { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkc.rawValue]) }
         if installVulkanICD { args.append("--with-vulkan") }
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
@@ -664,13 +670,13 @@ final class GarnetAppModel: ObservableObject {
         do {
             let configURL = try OpenCoreValidator.resolveConfigURL(from: url)
             activeOpenCoreConfigURL = configURL
+            updateRecommendedAMFIMode(configURL: configURL, trustAnchorEnabled: verifiedPayload?.trustAnchorEnabled ?? false)
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
             experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
             dualDisplayToggleError = nil
-            let installMode: OpenCoreInstallMode = useBootKCExperimental ? .bootkcExperimental : .auxkc
-            ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: installMode)
+            ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: selectedInstallMode)
         } catch {
             ocReport = nil
             ocError = "Failed to inspect plist read-only: \(error)"
@@ -690,14 +696,13 @@ final class GarnetAppModel: ObservableObject {
                 powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? powerOptions
             }
             let effectivePower = powerOptions.resolved()
-            let installMode: OpenCoreInstallMode = useBootKCExperimental ? .bootkcExperimental : .auxkc
             let result = try OpenCoreValidator.configure(
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
                 payloadURL: payloadURL,
                 powerOptions: effectivePower,
-                installMode: installMode
+                installMode: selectedInstallMode
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
@@ -707,6 +712,23 @@ final class GarnetAppModel: ObservableObject {
             ocReport = result.report
         } catch {
             ocError = "Failed to configure OpenCore: \(error)"
+        }
+    }
+
+    func applyPowerOptionsOnly(at url: URL) {
+        powerOptionsUpdateError = nil
+        do {
+            let effectivePower = powerOptions.resolved()
+            let res = try OpenCoreValidator.setPowerOptions(targetURL: url, powerOptions: effectivePower)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            powerOptions = res.powerOptions
+            powerOptionsInitializedFromConfig = true
+            powerOptionsEditedByUser = false
+            powerOptionsUpdateResult = res
+            appendLog("Updated power-saving boot-args in \(res.configPath) (backup: \(res.backupPath); reboot required)")
+        } catch {
+            powerOptionsUpdateError = "Failed to save power settings: \(error)"
+            appendLog("ERROR [Power Settings]: \(error)")
         }
     }
 

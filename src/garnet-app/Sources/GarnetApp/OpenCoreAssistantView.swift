@@ -122,14 +122,25 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
                     }
 
-                    Text("Security Posture: \(model.useBootKCExperimental ? "Full SIP (0x00000000), SSV Sealed" : "SSV Sealed (SIP 0x0003 clears 0x0800)") · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
+                    Picker("Install Mode", selection: $model.selectedInstallMode) {
+                        Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
+                        Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(
+                        model.selectedInstallMode == .bootkc
+                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON, zero AuxKC)."
+                            : "Keeps Garnet.kext + GarnetAccel.kext in /Library/Extensions/ (AuxKC) and sets csr-active-config = <03000000> (SSV sealed, preserving custom user SIP bits)."
+                    )
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Toggle(OpenCoreInstallMode.bootkcExperimental.displayName, isOn: $model.useBootKCExperimental)
-                    Text("Default OFF: stages verified late-binding Garnet.kext + GarnetAccel.kext into EFI/OC/Kexts/ and sets csr-active-config = <00000000> (zero AuxKC). Refuses AuxKC kexts lacking GarnetBootKCLateBind=true.")
+                    Text("Security Posture: \(model.selectedInstallMode == .bootkc ? "Full SIP (0x00000000), SSV Sealed" : "SSV Sealed (SIP 0x0003)") · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+
+                    let needsPayloadForConfigure = (model.selectedOCMode == .full || model.selectedInstallMode == .bootkc) && model.payloadURL == nil
 
                     HStack(spacing: 10) {
                         Button {
@@ -141,7 +152,7 @@ struct OpenCoreAssistantView: View {
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
+                        .disabled(needsPayloadForConfigure)
 
                         if model.activeOpenCoreConfigURL != nil {
                             Button {
@@ -149,7 +160,7 @@ struct OpenCoreAssistantView: View {
                             } label: {
                                 Label("Choose Other…", systemImage: "doc")
                             }
-                            .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
+                            .disabled(needsPayloadForConfigure)
                         }
 
                         Spacer()
@@ -161,7 +172,11 @@ struct OpenCoreAssistantView: View {
                         }
                     }
 
-                    Text("Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries.")
+                    Text(
+                        model.selectedInstallMode == .bootkc
+                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
+                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
+                    )
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -175,7 +190,7 @@ struct OpenCoreAssistantView: View {
 
                     if let res = model.ocConfigureResult {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Updated: \(res.configPath) [\(res.mode.displayName), \(res.amfiMode.displayName)]")
+                            Text("Updated: \(res.configPath) [\(res.mode.displayName), \(res.amfiMode.displayName), \(res.installMode.displayName)]")
                                 .font(.caption).foregroundColor(.green)
                             Text("Backup: \(res.backupPath)")
                                 .font(.caption2).foregroundColor(.secondary)
@@ -185,6 +200,14 @@ struct OpenCoreAssistantView: View {
                             }
                             if let kextPath = res.kextInstalledPath {
                                 Text("Installed kext: \(kextPath)")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            if let gPath = res.bootKCGarnetInstalledPath {
+                                Text("Installed BootKC Garnet.kext: \(gPath)")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            if let aPath = res.bootKCAccelInstalledPath {
+                                Text("Installed BootKC GarnetAccel.kext: \(aPath)")
                                     .font(.caption2).foregroundColor(.secondary)
                             }
                             if let recPath = res.recoverToolInstalledPath {
@@ -379,29 +402,34 @@ struct OpenCoreAssistantView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            applyConfigurationToActiveOrPick()
+                            applyPowerOptionsToActiveOrPick()
                         } label: {
                             Label(
-                                model.activeOpenCoreConfigURL != nil ? "Apply OpenCore & Power Settings" : "Apply OpenCore & Power Settings…",
+                                model.activeOpenCoreConfigURL != nil ? "Save Power Settings" : "Save Power Settings…",
                                 systemImage: "checkmark.circle.fill"
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.selectedOCMode == .full && model.payloadURL == nil)
 
                         if model.powerOptionsEditedByUser {
-                            Text("Unsaved changes — click Apply, then reboot.")
+                            Text("Unsaved changes — click Save Power Settings, then reboot.")
                                 .font(.caption)
                                 .foregroundColor(.orange)
-                        } else if let res = model.ocConfigureResult {
-                            Text("Saved to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
+                        } else if let res = model.powerOptionsUpdateResult {
+                            Text("Saved power boot-args to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
                                 .font(.caption)
                                 .foregroundColor(.green)
                         }
                         Spacer()
                     }
 
-                    Text("All power features are off by default. Mount your EFI above (or pick config.plist), toggle the options here, click Apply OpenCore & Power Settings, and reboot. If anything behaves unexpectedly, uncheck and re-apply, or use GarnetRecover.efi from the OpenCore Picker.")
+                    if let powerErr = model.powerOptionsUpdateError {
+                        Text(powerErr)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+
+                    Text("All power features are off by default. Save Power Settings updates only power-saving boot-args in config.plist (with a timestamped backup) without changing kexts, quirks, or SIP policy. Reboot to apply; uncheck and save again to revert.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -480,14 +508,14 @@ struct OpenCoreAssistantView: View {
             .onChange(of: model.selectedAMFIMode) {
                 copiedBanner = nil
             }
-            .onChange(of: model.useBootKCExperimental) {
+            .onChange(of: model.selectedInstallMode) {
                 copiedBanner = nil
             }
         }
     }
 
     private var selectedInstallMode: OpenCoreInstallMode {
-        model.useBootKCExperimental ? .bootkcExperimental : .auxkc
+        model.selectedInstallMode
     }
 
     @ViewBuilder
@@ -495,7 +523,7 @@ struct OpenCoreAssistantView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label(
-                    rep.valid ? "PASS: Config matches \(rep.mode.displayName) rules" : "INVALID: \(rep.errorCount) error(s), \(rep.warnCount) warning(s)",
+                    rep.valid ? "PASS: Config matches \(rep.mode.displayName) (\(rep.installMode.displayName)) rules" : "INVALID: \(rep.errorCount) error(s), \(rep.warnCount) warning(s)",
                     systemImage: rep.valid ? "checkmark.seal.fill" : "xmark.octagon.fill"
                 )
                 .foregroundColor(rep.valid ? .green : .red)
@@ -548,6 +576,23 @@ struct OpenCoreAssistantView: View {
             model.configureOpenCore(at: active)
         } else {
             pickAndConfigureOpenCore()
+        }
+    }
+
+    private func applyPowerOptionsToActiveOrPick() {
+        if let active = model.activeOpenCoreConfigURL,
+           FileManager.default.fileExists(atPath: active.path) {
+            model.applyPowerOptionsOnly(at: active)
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = true
+            panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
+            panel.prompt = "Save Power Settings"
+            panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
+            if panel.runModal() == .OK, let u = panel.url {
+                model.applyPowerOptionsOnly(at: u)
+            }
         }
     }
 

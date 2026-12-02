@@ -308,6 +308,24 @@ public struct AMFIAnchorStatusInfo: Codable, Equatable, Sendable {
     public let garnetAnchorLoaded: Bool
     public let amfiDisabledByBootArg: Bool
     public let detail: String
+
+    public init(
+        servicePresent: Bool,
+        installStatus: Int?,
+        anchorReady: Bool,
+        loadedAnchors: [String],
+        garnetAnchorLoaded: Bool,
+        amfiDisabledByBootArg: Bool,
+        detail: String
+    ) {
+        self.servicePresent = servicePresent
+        self.installStatus = installStatus
+        self.anchorReady = anchorReady
+        self.loadedAnchors = loadedAnchors
+        self.garnetAnchorLoaded = garnetAnchorLoaded
+        self.amfiDisabledByBootArg = amfiDisabledByBootArg
+        self.detail = detail
+    }
 }
 
 public struct HostEnvironment: Sendable {

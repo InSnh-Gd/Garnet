@@ -1,22 +1,32 @@
 #!/bin/bash
 # Install one matched Garnet payload on x86_64 macOS 26.x.
-#   sudo bash install-native.sh [--check] [--vm-load-only] ESP_MOUNT
+#   sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] ESP_MOUNT
 # --check validates and prints the plan without writing anywhere under the target.
-# Garnet.kext is standalone (no Lilu dependency) and goes to /Library/Extensions
-# (Aux KC) because AMDGarnetPrimaryFramebuffer inherits IOFramebuffer (SysKC).
+# Default --mode auxkc places Garnet.kext and GarnetAccel.kext in /Library/Extensions
+# (Aux KC) with SSV-sealed SIP (0x0003). Optional --mode bootkc stages verified
+# late-binding BootKC kexts into EFI/OC/Kexts/ with Full SIP (0x00000000), externalized
+# firmware under /Library/Application Support/Garnet/firmware/, and zero AuxKC writes.
 # Retired RDNA4*/Navi48* components are backup-and-remove only when
 # their exact managed identities match. User-installed Lilu, WhateverGreen and
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
 umask 077
-usage() { printf 'Usage: sudo bash install-native.sh [--check] [--vm-load-only] ESP_MOUNT\n'; }
+usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] ESP_MOUNT\n'; }
 check=0
 profile=native
+install_mode=auxkc
 vm_load_only=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
         --check) check=1; shift;;
+        --mode)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            case "$2" in
+                auxkc|bootkc) install_mode=$2;;
+                *) usage >&2; exit 2;;
+            esac
+            shift 2;;
         --vm-load-only) vm_load_only=1; profile=vm-load-only; shift;;
         --*) usage >&2; exit 2;;
         *) break;;
@@ -93,6 +103,146 @@ codesign --verify --strict "$work/native-translate" || fail 'native-translate si
 
 verify_delivery_manifest "$work" "$manifest"
 
+verify_bootkc_kext() {  # $1 bundle, $2 expected_id, $3 expected_exec, $4 label
+    local bundle=$1 expected_id=$2 expected_exec=$3 label=$4 latebind lib val
+    verify_bundle_identity "$bundle" "$expected_id" "$expected_exec" "$label"
+    latebind=$(bundle_value "$bundle" GarnetBootKCLateBind 2>/dev/null || :)
+    [ "$latebind" = true ] || [ "$latebind" = 1 ] \
+        || fail "Refusing non-BootKC kext in EFI/OC/Kexts/: $label lacks GarnetBootKCLateBind=true"
+    for lib in com.apple.iokit.IOGraphicsFamily com.apple.iokit.IOAcceleratorFamily2 as.vit9696.Lilu; do
+        if val=$(bundle_value "$bundle" "OSBundleLibraries:$lib" 2>/dev/null) && [ -n "$val" ]; then
+            fail "Refusing BootKC kext $label that declares forbidden library $lib"
+        fi
+    done
+    codesign --verify --deep --strict "$bundle" || fail "BootKC kext signature failed: $label"
+}
+
+kernel_add_count() {  # $1 config -> integer count
+    local list
+    list=$(kernel_add_list "$1") || return 1
+    if [ -z "$list" ]; then
+        printf '0\n'
+    else
+        printf '%s\n' "$list" | wc -l | tr -d ' '
+    fi
+}
+
+kernel_insert_entry() {  # $1 config, $2 index (empty=append), $3 bundle, $4 exec, $5 minK, $6 maxK, $7 comment
+    local cfg=$1 idx=$2 bundle=$3 exec_path=$4 min_k=$5 max_k=$6 comment=$7 target_idx
+    if [ -z "$idx" ]; then
+        target_idx=$(kernel_add_count "$cfg")
+        $buddy -c "Add :Kernel:Add: dict" "$cfg"
+    else
+        target_idx=$idx
+        $buddy -c "Add :Kernel:Add:$target_idx dict" "$cfg"
+    fi
+    $buddy -c "Add :Kernel:Add:$target_idx:Arch string x86_64" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:BundlePath string $bundle" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:Comment string $comment" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:Enabled bool true" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:ExecutablePath string $exec_path" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:MaxKernel string $max_k" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:MinKernel string $min_k" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:PlistPath string Contents/Info.plist" "$cfg"
+}
+
+validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
+    local cfg=$1 use_anchor=$2 i b e list
+    local lilu_i=-1 amfi_i=-1 inj_i=-1 compat_i=-1 garnet_i=-1 accel_i=-1
+    local g_min g_max a_min a_max
+    list=$(kernel_add_list "$cfg") || fail 'Cannot read prepared BootKC OpenCore Kernel.Add list'
+    while IFS=$'\t' read -r i b e; do
+        [ -n "$i" ] || continue
+        case "$b" in
+            RDNA4Bringup.kext|RDNA4FB.kext|Navi48FB.kext|Navi48Bringup.kext|RDNA4Accel.kext|Navi48Accel.kext)
+                [ "$e" != true ] || fail "Retired kext remains enabled in Kernel.Add: $b";;
+            Lilu.kext) [ "$e" != true ] || [ "$lilu_i" -ge 0 ] || lilu_i=$i;;
+            AMFIAnchor.kext) [ "$e" != true ] || [ "$amfi_i" -ge 0 ] || amfi_i=$i;;
+            GarnetAnchorInjector.kext) [ "$e" != true ] || [ "$inj_i" -ge 0 ] || inj_i=$i;;
+            GarnetPCIBarCompat.kext) [ "$e" != true ] || [ "$compat_i" -ge 0 ] || compat_i=$i;;
+            "$GARNET_BUNDLE") [ "$e" != true ] || [ "$garnet_i" -ge 0 ] || garnet_i=$i;;
+            "$ACCEL_BUNDLE") [ "$e" != true ] || [ "$accel_i" -ge 0 ] || accel_i=$i;;
+        esac
+    done <<< "$list"
+    [ "$garnet_i" -ge 0 ] || fail "BootKC mode requires enabled $GARNET_BUNDLE in Kernel.Add"
+    [ "$accel_i" -ge 0 ] || fail "BootKC mode requires enabled $ACCEL_BUNDLE in Kernel.Add"
+    [ "$garnet_i" -lt "$accel_i" ] || fail "BootKC order error: $GARNET_BUNDLE must precede $ACCEL_BUNDLE"
+    if [ "$compat_i" -ge 0 ]; then
+        [ "$compat_i" -lt "$garnet_i" ] || fail "BootKC order error: GarnetPCIBarCompat.kext must precede $GARNET_BUNDLE"
+    fi
+    if [ "$use_anchor" -eq 1 ]; then
+        [ "$lilu_i" -ge 0 ] && [ "$amfi_i" -ge 0 ] && [ "$inj_i" -ge 0 ] \
+            || fail 'BootKC AMFIAnchor mode requires enabled Lilu -> AMFIAnchor -> GarnetAnchorInjector'
+        [ "$lilu_i" -lt "$amfi_i" ] && [ "$amfi_i" -lt "$inj_i" ] && [ "$inj_i" -lt "$garnet_i" ] \
+            || fail 'BootKC AMFIAnchor load order violation'
+    fi
+    g_min=$(kernel_get "$cfg" "$garnet_i" MinKernel 2>/dev/null || :)
+    g_max=$(kernel_get "$cfg" "$garnet_i" MaxKernel 2>/dev/null || :)
+    a_min=$(kernel_get "$cfg" "$accel_i" MinKernel 2>/dev/null || :)
+    a_max=$(kernel_get "$cfg" "$accel_i" MaxKernel 2>/dev/null || :)
+    [ "$g_min" = 25.0.0 ] && [ "$g_max" = 25.99.99 ] \
+        || fail "BootKC $GARNET_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
+    [ "$a_min" = 25.0.0 ] && [ "$a_max" = 25.99.99 ] \
+        || fail "BootKC $ACCEL_BUNDLE must use MinKernel=25.0.0 MaxKernel=25.99.99"
+}
+
+bootkc_garnet_src=
+bootkc_accel_src=
+bootkc_use_anchor=0
+bootkc_stage_amfi_src=
+bootkc_stage_inj_src=
+bootkc_fw_dir="$work/firmware"
+bootkc_fw_count=0
+legacy_aux_advisory=0
+
+if [ "$install_mode" = bootkc ]; then
+    if [ -d "$work/optional/bootkc/$GARNET_BUNDLE" ] || [ -L "$work/optional/bootkc/$GARNET_BUNDLE" ]; then
+        bootkc_garnet_src="$work/optional/bootkc/$GARNET_BUNDLE"
+    else
+        bootkc_garnet_src="$work/$GARNET_BUNDLE"
+    fi
+    if [ -d "$work/optional/bootkc/$ACCEL_BUNDLE" ] || [ -L "$work/optional/bootkc/$ACCEL_BUNDLE" ]; then
+        bootkc_accel_src="$work/optional/bootkc/$ACCEL_BUNDLE"
+    else
+        bootkc_accel_src="$work/$ACCEL_BUNDLE"
+    fi
+    verify_bootkc_kext "$bootkc_garnet_src" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "BootKC $GARNET_BUNDLE"
+    verify_bootkc_kext "$bootkc_accel_src" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "BootKC $ACCEL_BUNDLE"
+
+    [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
+        || fail "Full SIP BootKC mode requires externalized firmware directory: $bootkc_fw_dir"
+    fw_links=$(find "$bootkc_fw_dir" -type l -print)
+    [ -z "$fw_links" ] || fail "Refusing symbolic link inside firmware payload: $fw_links"
+    [ -f "$bootkc_fw_dir/manifest.sha256" ] \
+        || fail "Full SIP BootKC mode requires firmware/manifest.sha256 in payload"
+    bootkc_fw_count=$(find "$bootkc_fw_dir" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')
+    [ "$bootkc_fw_count" -ge 1 ] \
+        || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
+
+    has_lilu_efi=0
+    [ -d "$oc/Kexts/Lilu.kext" ] && [ ! -L "$oc/Kexts/Lilu.kext" ] && has_lilu_efi=1
+    has_amfi=0
+    if [ -d "$work/optional/AMFIAnchor.kext" ] && [ ! -L "$work/optional/AMFIAnchor.kext" ]; then
+        has_amfi=1
+        bootkc_stage_amfi_src="$work/optional/AMFIAnchor.kext"
+    elif [ -d "$oc/Kexts/AMFIAnchor.kext" ] && [ ! -L "$oc/Kexts/AMFIAnchor.kext" ]; then
+        has_amfi=1
+    fi
+    has_inj=0
+    if [ -d "$work/optional/GarnetAnchorInjector.kext" ] && [ ! -L "$work/optional/GarnetAnchorInjector.kext" ]; then
+        has_inj=1
+        bootkc_stage_inj_src="$work/optional/GarnetAnchorInjector.kext"
+    elif [ -d "$oc/Kexts/GarnetAnchorInjector.kext" ] && [ ! -L "$oc/Kexts/GarnetAnchorInjector.kext" ]; then
+        has_inj=1
+    fi
+    if [ "$has_lilu_efi" -eq 1 ] && [ "$has_amfi" -eq 1 ] && [ "$has_inj" -eq 1 ]; then
+        bootkc_use_anchor=1
+    fi
+    if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
+        legacy_aux_advisory=1
+    fi
+fi
+
 garnet_entries=$(kernel_indices_bundle "$config" "$GARNET_BUNDLE") \
     || fail 'Cannot read the OpenCore Kernel.Add list'
 garnet_count=0
@@ -107,10 +257,15 @@ managed_bundle() {  # path, id, executable, label
 }
 managed_bundle "$oc/Kexts/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'residual ESP Garnet'
-managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
-    'existing Library Garnet'
-managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
-    'existing Library GarnetAccel'
+if [ "$install_mode" = bootkc ]; then
+    managed_bundle "$oc/Kexts/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
+        'existing ESP GarnetAccel'
+else
+    managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
+        'existing Library Garnet'
+    managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
+        'existing Library GarnetAccel'
+fi
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
     'existing Library GarnetMetal'
 managed_bundle "$R/Library/GPUBundles/$VADRIVER_BUNDLE" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" \
@@ -123,43 +278,78 @@ managed_bundle "$oc/Kexts/Navi48Bringup.kext" com.navi48.bringup Navi48Bringup \
     'legacy ESP Navi48Bringup'
 verify_legacy_bundles
 
-# Inspect the current Aux KC without changing it. Core/retired plugins in this KC
-# are stale by definition; GarnetAccel is the only extension that belongs here.
-aux_before="$stage/aux-before.tsv"
-aux_list "$aux" "$stage/aux-before.plist" > "$aux_before" \
-    || fail 'Aux KC inspect failed during preflight; nothing was changed'
+# Inspect the current Aux KC without changing it (AuxKC mode only; BootKC mode never touches AuxKC).
 aux_residual=
-while IFS=$'\t' read -r id path; do
-    [ -n "$id" ] || continue
-    case " $AUX_OURS " in
-        *" $id "*) aux_residual="$aux_residual$id:$path"$'\n';;
-        *)
-            [ -d "$path" ] && [ ! -L "$path" ] \
-                || fail "Cannot preserve foreign Aux KC extension: $id ($path)";;
-    esac
-done < "$aux_before"
+if [ "$install_mode" = auxkc ]; then
+    aux_before="$stage/aux-before.tsv"
+    aux_list "$aux" "$stage/aux-before.plist" > "$aux_before" \
+        || fail 'Aux KC inspect failed during preflight; nothing was changed'
+    while IFS=$'\t' read -r id path; do
+        [ -n "$id" ] || continue
+        case " $AUX_OURS " in
+            *" $id "*) aux_residual="$aux_residual$id:$path"$'\n';;
+            *)
+                [ -d "$path" ] && [ ! -L "$path" ] \
+                    || fail "Cannot preserve foreign Aux KC extension: $id ($path)";;
+        esac
+    done < "$aux_before"
+fi
 
 next="$stage/config-next.plist"
 cp "$config" "$next"
 
-# Remove/disable retired RDNA4/Navi48 entries and Aux-KC Garnet/GarnetAccel
-# entries from OpenCore Kernel.Add. User Lilu, WhateverGreen and other external
+# Remove/disable retired RDNA4/Navi48 entries. User Lilu, WhateverGreen and other external
 # entries stay untouched.
 kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
 kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
 kernel_delete_bundle "$next" Navi48Accel.kext || fail 'Cannot remove Navi48Accel.kext'
-kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE from Kernel.Add"
 kernel_disable_bundle "$next" RDNA4Bringup.kext || fail 'Cannot disable RDNA4Bringup.kext in Kernel.Add'
 kernel_disable_bundle "$next" Navi48Bringup.kext || fail 'Cannot disable Navi48Bringup.kext in Kernel.Add'
 kernel_disable_bundle "$next" RDNA4Accel.kext || fail 'Cannot disable RDNA4Accel.kext in Kernel.Add'
-kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE in Kernel.Add"
-note "config: $GARNET_BUNDLE managed via Aux KC (excluded from Kernel.Add)"
+
+if [ "$install_mode" = bootkc ]; then
+    had_compat_enabled=0
+    compat_list=$(kernel_add_list "$next") || fail 'Cannot read Kernel.Add for BootKC ordering'
+    while IFS=$'\t' read -r ci cb ce; do
+        if [ "$cb" = GarnetPCIBarCompat.kext ] && [ "$ce" = true ]; then
+            had_compat_enabled=1
+        fi
+    done <<< "$compat_list"
+    kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot reset $GARNET_BUNDLE in Kernel.Add"
+    kernel_delete_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot reset $ACCEL_BUNDLE in Kernel.Add"
+    if [ "$bootkc_use_anchor" -eq 1 ]; then
+        kernel_delete_bundle "$next" Lilu.kext || fail 'Cannot reorder Lilu.kext'
+        kernel_delete_bundle "$next" AMFIAnchor.kext || fail 'Cannot reorder AMFIAnchor.kext'
+        kernel_delete_bundle "$next" GarnetAnchorInjector.kext || fail 'Cannot reorder GarnetAnchorInjector.kext'
+        kernel_insert_entry "$next" 0 Lilu.kext Contents/MacOS/Lilu "" "" "Lilu (required for AMFIAnchor)"
+        kernel_insert_entry "$next" 1 AMFIAnchor.kext Contents/MacOS/AMFIAnchor 20.0.0 25.99.99 "AMFIAnchor trust-anchor engine"
+        kernel_insert_entry "$next" 2 GarnetAnchorInjector.kext "" 25.0.0 25.99.99 "Garnet Root CA trust anchor (codeless)"
+    fi
+    if [ "$had_compat_enabled" -eq 1 ]; then
+        kernel_delete_bundle "$next" GarnetPCIBarCompat.kext || fail 'Cannot reorder GarnetPCIBarCompat.kext'
+        kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 25.0.0 "" "Garnet Full-BAR compatibility"
+    fi
+    kernel_insert_entry "$next" "" "$GARNET_BUNDLE" "Contents/MacOS/$GARNET_EXECUTABLE" 25.0.0 25.99.99 "Garnet RDNA 4 driver (BootKC late-binding)"
+    kernel_insert_entry "$next" "" "$ACCEL_BUNDLE" "Contents/MacOS/$ACCEL_EXECUTABLE" 25.0.0 25.99.99 "GarnetAccel trampoline (BootKC late-binding)"
+    note "config: BootKC Full SIP mode ($GARNET_BUNDLE -> $ACCEL_BUNDLE staged in Kernel.Add)"
+else
+    kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE from Kernel.Add"
+    kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE in Kernel.Add"
+    note "config: $GARNET_BUNDLE managed via Aux KC (excluded from Kernel.Add)"
+fi
 
 old_args=$($buddy -c "Print :NVRAM:Add:$guid:boot-args" "$next" 2>/dev/null) || old_args=
 args=$(profile_args "$old_args" "$profile")
+if [ "$install_mode" = bootkc ] && [ "$bootkc_use_anchor" -eq 1 ]; then
+    args=$(strip_args "$args")
+fi
 $buddy -c "Set :NVRAM:Add:$guid:boot-args $args" "$next"
 $buddy -c "Delete :NVRAM:Add:$guid:csr-active-config" "$next" 2>/dev/null || :
-plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AwAAAA== "$next"
+if [ "$install_mode" = bootkc ]; then
+    plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AAAAAA== "$next"
+else
+    plutil -insert "NVRAM.Add.$guid.csr-active-config" -data AwAAAA== "$next"
+fi
 $buddy -c 'Print :NVRAM:Delete' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM:Delete dict' "$next"
 $buddy -c "Print :NVRAM:Delete:$guid" "$next" >/dev/null 2>&1 || $buddy -c "Add :NVRAM:Delete:$guid array" "$next"
 for key in boot-args csr-active-config; do
@@ -171,7 +361,11 @@ for key in boot-args csr-active-config; do
     [ "$found" -eq 1 ] || $buddy -c "Add :NVRAM:Delete:$guid: string $key" "$next"
 done
 plutil -lint "$next" >/dev/null
-validate_kernel_config "$next" "$GARNET_BUNDLE"
+if [ "$install_mode" = bootkc ]; then
+    validate_bootkc_kernel_config "$next" "$bootkc_use_anchor"
+else
+    validate_kernel_config "$next" "$GARNET_BUNDLE"
+fi
 
 extracted="$stage/bundle"
 mkdir "$extracted"
@@ -194,24 +388,41 @@ fi
 
 if [ "$check" -eq 1 ]; then
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
+    printf 'INSTALL_MODE=%s\n' "$install_mode"
     printf 'MANIFEST=%s\n' "$manifest"
     printf 'GARNET_BUNDLE_ID=%s VERSION=%s EXE_SHA256=%s\n' \
         "$MF_GARNET_BUNDLE_ID" "$MF_GARNET_VERSION" "$MF_GARNET_EXECUTABLE_SHA256"
     printf 'ACCEL_BUNDLE_ID=%s VERSION=%s EXE_SHA256=%s\n' \
         "$MF_ACCEL_BUNDLE_ID" "$MF_ACCEL_VERSION" "$MF_ACCEL_EXECUTABLE_SHA256"
     printf 'BOOT_ARGS=%s\n' "$args"
-    printf 'KERNEL_REMOVE=%s\n' "$GARNET_BUNDLE"
-    printf 'AUX_KEEP=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
-    printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+    if [ "$install_mode" = bootkc ]; then
+        printf 'CSR_ACTIVE_CONFIG=0x00000000\n'
+        printf 'BOOTKC_KERNEL_ADD=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
+        printf 'AUX_REBUILD=skipped-bootkc\n'
+        [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'
+    else
+        printf 'CSR_ACTIVE_CONFIG=0x0003\n'
+        printf 'KERNEL_REMOVE=%s\n' "$GARNET_BUNDLE"
+        printf 'AUX_KEEP=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+    fi
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
     [ -z "$aux_residual" ] || printf '%s' "$aux_residual" | while IFS= read -r line; do
         [ -z "$line" ] || printf 'AUX_REMOVE=%s\n' "$line"
     done
-    for p in "$oc/Kexts/RDNA4Bringup.kext" \
-        "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
-        "$oc/Kexts/$GARNET_BUNDLE"; do
-        [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
-    done
+    if [ "$install_mode" = bootkc ]; then
+        for p in "$oc/Kexts/RDNA4Bringup.kext" \
+            "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"; do
+            [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
+        done
+    else
+        for p in "$oc/Kexts/RDNA4Bringup.kext" \
+            "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
+            "$oc/Kexts/$GARNET_BUNDLE"; do
+            [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
+        done
+    fi
     while IFS= read -r p; do [ -n "$p" ] && printf 'LEGACY_REMOVE=%s\n' "$p"; done < <(legacy_present)
     printf 'AUTOMATIC_ACTIVATION=iokit-boot\n'
     printf 'CHANGES_TARGET=no\n'
@@ -275,8 +486,15 @@ record_path "$oc/Kexts/$GARNET_BUNDLE"
 record_path "$oc/Kexts/RDNA4Bringup.kext"
 record_path "$oc/Kexts/RDNA4FB.kext"
 record_path "$oc/Kexts/Navi48Bringup.kext"
-record_path "$R/Library/Extensions/$GARNET_BUNDLE"
-record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
+if [ "$install_mode" = bootkc ]; then
+    record_path "$oc/Kexts/$ACCEL_BUNDLE"
+    [ -z "$bootkc_stage_amfi_src" ] || record_path "$oc/Kexts/AMFIAnchor.kext"
+    [ -z "$bootkc_stage_inj_src" ] || record_path "$oc/Kexts/GarnetAnchorInjector.kext"
+    record_path "$GARNET_SUPPORT_ROOT/firmware"
+else
+    record_path "$R/Library/Extensions/$GARNET_BUNDLE"
+    record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
+fi
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
 record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 for name in native-bundle-check mtlprobe-direct garnettest native-translate profile app-denylist.txt; do
@@ -307,10 +525,12 @@ rollback() {
             done < "$backup/legacy-map.tsv"
         fi
         cp -p "$backup/config-before.plist" "$config"
-        if [ -f "$backup/AuxiliaryKernelExtensions.kc" ]; then
-            cp -p "$backup/AuxiliaryKernelExtensions.kc" "$aux"
-        else
-            rm -f "$aux"
+        if [ "$install_mode" = auxkc ]; then
+            if [ -f "$backup/AuxiliaryKernelExtensions.kc" ]; then
+                cp -p "$backup/AuxiliaryKernelExtensions.kc" "$aux"
+            else
+                rm -f "$aux"
+            fi
         fi
         if [ "${#prior_loaded_jobs[@]}" -gt 0 ]; then
             for d in "${prior_loaded_jobs[@]}"; do
@@ -339,12 +559,34 @@ ensure_dir "$GARNET_LOGS_DIR"
 ensure_dir "$GARNET_TRANSLATE_LOGS_DIR"
 ensure_dir "$R/Library/GPUBundles"
 ensure_dir "$R/Library/LaunchDaemons"
-ensure_dir "$R/Library/Extensions"
-ensure_dir "$R/Library/KernelCollections"
 ensure_dir "$oc/Kexts"
+if [ "$install_mode" = bootkc ]; then
+    ensure_dir "$GARNET_SUPPORT_ROOT/firmware"
+else
+    ensure_dir "$R/Library/Extensions"
+    ensure_dir "$R/Library/KernelCollections"
+fi
 
-install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
-install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+if [ "$install_mode" = bootkc ]; then
+    install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
+    install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
+    [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
+    [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
+    fw_dst="$GARNET_SUPPORT_ROOT/firmware"
+    [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
+    rm -rf "$fw_dst"
+    mkdir -p "$fw_dst"
+    for fw_file in "$bootkc_fw_dir"/*.bin "$bootkc_fw_dir/manifest.sha256"; do
+        [ -f "$fw_file" ] || continue
+        cp "$fw_file" "$fw_dst/$(basename "$fw_file")"
+        chmod 644 "$fw_dst/$(basename "$fw_file")"
+    done
+    chown -R root:wheel "$fw_dst"
+    chmod 755 "$fw_dst"
+else
+    install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
+    install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+fi
 install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
 chmod 755 "$R/Library/GPUBundles"
 if [ "$has_vadriver" -eq 1 ]; then
@@ -358,7 +600,9 @@ if [ "$has_vadriver" -eq 1 ]; then
 elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
     rm -rf "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 fi
-chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+if [ "$install_mode" = auxkc ]; then
+    chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+fi
 for name in native-bundle-check mtlprobe-direct garnettest native-translate; do
     install_item "$work/$name" "$support/$name"
 done
@@ -384,31 +628,46 @@ chmod 755 "${support%/*}" "$support" "$GARNET_LOGS_DIR" "$GARNET_TRANSLATE_LOGS_
     "$support/native-bundle-check" \
     "$support/mtlprobe-direct" "$support/garnettest" "$support/native-translate"
 
-rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
-    "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
-    "$oc/Kexts/$GARNET_BUNDLE"
+if [ "$install_mode" = bootkc ]; then
+    rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
+        "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
+else
+    rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
+        "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
+        "$oc/Kexts/$GARNET_BUNDLE"
+fi
 install_item "$work/com.garnet.native-translate.plist" \
     "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 chmod 644 "$R/Library/LaunchDaemons/com.garnet.native-translate.plist"
 
-# The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.
-# Retired extensions are excluded; foreign extensions are carried forward.
-[ ! -L "$aux" ] || fail 'Aux KC must not be a symbolic link'
-rebuild_aux "$stage" "$stage/AuxiliaryKernelExtensions.kc" \
-    "/Library/Extensions/$GARNET_BUNDLE" "/Library/Extensions/$ACCEL_BUNDLE"
-validate_aux "$stage/AuxiliaryKernelExtensions.kc" "$stage"
-chown root:wheel "$stage/AuxiliaryKernelExtensions.kc"
-chmod 644 "$stage/AuxiliaryKernelExtensions.kc"
-[ ! -L "$aux.rdna4-next" ] || fail 'Aux KC staging path must not be a symbolic link'
-cp "$stage/AuxiliaryKernelExtensions.kc" "$aux.rdna4-next"
-mv "$aux.rdna4-next" "$aux"
-note "aux: rebuilt with $GARNET_BUNDLE and $ACCEL_BUNDLE; retired extensions excluded; foreign extensions preserved"
+if [ "$install_mode" = auxkc ]; then
+    # The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.
+    # Retired extensions are excluded; foreign extensions are carried forward.
+    [ ! -L "$aux" ] || fail 'Aux KC must not be a symbolic link'
+    rebuild_aux "$stage" "$stage/AuxiliaryKernelExtensions.kc" \
+        "/Library/Extensions/$GARNET_BUNDLE" "/Library/Extensions/$ACCEL_BUNDLE"
+    validate_aux "$stage/AuxiliaryKernelExtensions.kc" "$stage"
+    chown root:wheel "$stage/AuxiliaryKernelExtensions.kc"
+    chmod 644 "$stage/AuxiliaryKernelExtensions.kc"
+    [ ! -L "$aux.rdna4-next" ] || fail 'Aux KC staging path must not be a symbolic link'
+    cp "$stage/AuxiliaryKernelExtensions.kc" "$aux.rdna4-next"
+    mv "$aux.rdna4-next" "$aux"
+    note "aux: rebuilt with $GARNET_BUNDLE and $ACCEL_BUNDLE; retired extensions excluded; foreign extensions preserved"
+else
+    note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ and $bootkc_fw_count firmware blob(s); Aux KC untouched"
+fi
 
 cp "$next" "$oc/config-native-next.plist"
 mv "$oc/config-native-next.plist" "$config"
-validate_kernel_config "$config" "$GARNET_BUNDLE"
+if [ "$install_mode" = bootkc ]; then
+    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor"
+else
+    validate_kernel_config "$config" "$GARNET_BUNDLE"
+fi
 
-remove_legacy "$backup"
+if [ "$install_mode" = auxkc ]; then
+    remove_legacy "$backup"
+fi
 ensure_dir "$GARNET_XLATE_DUMP_DIR"
 ensure_dir "$GARNET_SPV_CACHE_DIR"
 chown root:wheel "$GARNET_XLATE_DUMP_DIR"; chmod 1777 "$GARNET_XLATE_DUMP_DIR"
@@ -421,5 +680,10 @@ sync
 committed=1
 trap - EXIT
 rm -rf "$stage"
-printf 'INSTALLED profile=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$backup" "$args"
-printf 'Reboot to apply the EFI and Auxiliary KC.\n'
+printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
+if [ "$install_mode" = bootkc ]; then
+    [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'
+    printf 'Reboot to apply Full SIP (0x00000000) BootKC OpenCore configuration.\n'
+else
+    printf 'Reboot to apply the EFI and Auxiliary KC.\n'
+fi

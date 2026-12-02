@@ -29,7 +29,8 @@ let package = Package(
         .executableTarget(
             name: "GarnetCoreTests",
             dependencies: ["GarnetCore"],
-            path: "Tests/GarnetCoreTests"
+            path: "Tests/GarnetCoreTests",
+            swiftSettings: [.unsafeFlags(["-parse-as-library"])]
         ),
     ]
 )

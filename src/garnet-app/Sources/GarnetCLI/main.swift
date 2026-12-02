@@ -203,28 +203,46 @@ struct GarnetCLI {
         }
     }
 
-    private static func cmdValidateOC(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--amfi", "--install-mode"], boolFlags: ["--json"])
-        guard let cfgPath = parsed.options["--config"] ?? parsed.positional.first else {
-            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "validate-oc requires --config <path>"])
-        }
+    private static func parseOCModes(_ parsed: ParsedArgs) throws -> (mode: OpenCoreMode, installMode: OpenCoreInstallMode) {
         var installMode: OpenCoreInstallMode = .auxkc
-        let rawMode = parsed.options["--mode"] ?? "full"
-        let mode: OpenCoreMode
-        if rawMode == OpenCoreInstallMode.bootkcExperimental.rawValue {
-            installMode = .bootkcExperimental
-            mode = .full
-        } else if let m = OpenCoreMode(rawValue: rawMode) {
+        var mode: OpenCoreMode = .full
+
+        if let rawMode = parsed.options["--mode"] {
+            if let im = OpenCoreInstallMode.parseCLI(rawMode) {
+                installMode = im
+            } else if let m = OpenCoreMode(rawValue: rawMode) {
+                mode = m
+            } else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --mode '\(rawMode)' (expected full, small, auxkc, or bootkc)"
+                ])
+            }
+        }
+        if let rawBar = parsed.options["--bar"] {
+            guard let m = OpenCoreMode(rawValue: rawBar) else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --bar '\(rawBar)' (expected full or small)"
+                ])
+            }
             mode = m
-        } else {
-            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(rawMode)' (expected full, small, or bootkc-experimental)"])
         }
         if let imStr = parsed.options["--install-mode"] {
-            guard let im = OpenCoreInstallMode(rawValue: imStr) else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --install-mode '\(imStr)' (expected auxkc or bootkc-experimental)"])
+            guard let im = OpenCoreInstallMode.parseCLI(imStr) else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --install-mode '\(imStr)' (expected auxkc or bootkc)"
+                ])
             }
             installMode = im
         }
+        return (mode, installMode)
+    }
+
+    private static func cmdValidateOC(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode"], boolFlags: ["--json"])
+        guard let cfgPath = parsed.options["--config"] ?? parsed.positional.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "validate-oc requires --config <path>"])
+        }
+        let (mode, installMode) = try parseOCModes(parsed)
         let amfiStr = parsed.options["--amfi"] ?? "legacy"
         guard let amfiMode = OpenCoreAMFIMode(rawValue: amfiStr) else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --amfi '\(amfiStr)' (expected anchor or legacy)"])
@@ -242,27 +260,11 @@ struct GarnetCLI {
     }
 
     private static func cmdConfigureOC(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--amfi", "--install-mode", "--payload"], boolFlags: ["--seal-ssv", "--json"])
+        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--payload"], boolFlags: ["--seal-ssv", "--json"])
         guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "configure-oc requires --config <EFI-or-config.plist>"])
         }
-        var installMode: OpenCoreInstallMode = .auxkc
-        let rawMode = parsed.options["--mode"] ?? "full"
-        let mode: OpenCoreMode
-        if rawMode == OpenCoreInstallMode.bootkcExperimental.rawValue {
-            installMode = .bootkcExperimental
-            mode = .full
-        } else if let m = OpenCoreMode(rawValue: rawMode) {
-            mode = m
-        } else {
-            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(rawMode)' (expected full, small, or bootkc-experimental)"])
-        }
-        if let imStr = parsed.options["--install-mode"] {
-            guard let im = OpenCoreInstallMode(rawValue: imStr) else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --install-mode '\(imStr)' (expected auxkc or bootkc-experimental)"])
-            }
-            installMode = im
-        }
+        let (mode, installMode) = try parseOCModes(parsed)
         var amfiMode: OpenCoreAMFIMode? = nil
         if let amfiStr = parsed.options["--amfi"] {
             guard let parsedAmfi = OpenCoreAMFIMode(rawValue: amfiStr) else {
@@ -271,7 +273,7 @@ struct GarnetCLI {
             amfiMode = parsedAmfi
         }
         let payloadURL: URL? = try? resolvePayloadURL(explicit: parsed.options["--payload"])
-        if (mode == .full || installMode == .bootkcExperimental) && payloadURL == nil {
+        if (mode == .full || installMode == .bootkc) && payloadURL == nil {
             _ = try resolvePayloadURL(explicit: parsed.options["--payload"])
         }
         let result = try OpenCoreValidator.configure(
@@ -407,8 +409,8 @@ struct GarnetCLI {
             boolFlags: ["--with-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         let modeStr = parsed.options["--mode"] ?? OpenCoreInstallMode.auxkc.rawValue
-        guard let installMode = OpenCoreInstallMode(rawValue: modeStr) else {
-            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc-experimental)"])
+        guard let installMode = OpenCoreInstallMode.parseCLI(modeStr) else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
         }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
@@ -432,6 +434,9 @@ struct GarnetCLI {
             print("  Layout: \(res.matchedShortId) (\(res.matchedLayoutId))")
             if res.firmwareStagedCount > 0 {
                 print("  Externalized Firmware Files: \(res.firmwareStagedCount) (\(GarnetPaths.firmwareDir))")
+            }
+            if res.legacyAuxKCKextsDetected {
+                print("  Legacy AuxKC Advisory: /Library/Extensions/Garnet*.kext present; remove old AuxKC install while SIP 0x0003 is active before flipping to 0x00000000.")
             }
             print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
             print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled" : "disabled (default)")")
@@ -941,13 +946,13 @@ struct GarnetCLI {
         print("""
         Usage: garnetctl <command> [options]
           preflight [--payload <dir>] [--sysroot <dir>] [--json]
-          validate-oc --config <config.plist> [--mode full|small|bootkc-experimental] [--install-mode auxkc|bootkc-experimental] [--amfi anchor|legacy] [--json]
-          configure-oc --config <EFI-or-config.plist> [--mode full|small|bootkc-experimental] [--install-mode auxkc|bootkc-experimental] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
+          validate-oc --config <config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--json]
+          configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
-          install [--payload <dir>] [--mode auxkc|bootkc-experimental] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
-            Use --mode bootkc-experimental for opt-in Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
+          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
+            Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
           uninstall [--remove-denylist] [--dry-run] [--json]

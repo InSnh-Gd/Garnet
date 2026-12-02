@@ -59,7 +59,11 @@ struct InstallView: View {
                         }
 
                         if pf.overallStatus == .sipSetupRequired {
-                            sipSetupGuide
+                            if model.selectedInstallMode == .bootkc {
+                                bootKCSIPReadyGuide
+                            } else {
+                                sipSetupGuide
+                            }
                         }
                     } else {
                         Text("Running preflight checks...")
@@ -90,10 +94,16 @@ struct InstallView: View {
                 }
 
                 Section("Install & Upgrade") {
+                    Picker("Install Mode", selection: $model.selectedInstallMode) {
+                        Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
+                        Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
+                    }
+                    .pickerStyle(.segmented)
+
                     Text(
-                        model.useBootKCExperimental
-                            ? "Stages GarnetMetal.bundle, translation services, and externalized firmware into \(GarnetPaths.firmwareDir) on the Data volume without modifying /Library/Extensions or rebuilding AuxKC. Requires late-binding Garnet.kext and GarnetAccel.kext in EFI/OC/Kexts/."
-                            : "Installs Garnet kexts into /Library/Extensions (rebuilding AuxKC), GarnetMetal.bundle, and translation services. Preserves third-party kexts and migrates v0.1.0 app-denylist.txt into \(GarnetPaths.nativeSupportDir)."
+                        model.selectedInstallMode == .bootkc
+                            ? "Full SIP BootKC mode stages only Data-volume artifacts (GarnetMetal.bundle, translation services, and externalized firmware under \(GarnetPaths.firmwareDir)) without modifying /Library/Extensions or rebuilding AuxKC. Configure OpenCore Assistant in Full SIP BootKC mode to stage late-binding Garnet.kext and GarnetAccel.kext into EFI/OC/Kexts/ with csr-active-config = <00000000>."
+                            : "AuxKC mode installs Garnet kexts into /Library/Extensions (rebuilding AuxKC with SIP 0x0003 and SSV sealed), GarnetMetal.bundle, and translation services. Preserves third-party kexts and migrates v0.1.0 app-denylist.txt into \(GarnetPaths.nativeSupportDir)."
                     )
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -102,7 +112,11 @@ struct InstallView: View {
                         Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption).bold()
                             .foregroundColor(.orange)
-                        Text(PreflightChecker.macOSUpdateWarning)
+                        Text(
+                            model.selectedInstallMode == .bootkc
+                                ? "BootKC late-binding dynamically verifies SystemKernelExtensions.kc after macOS 26.x point updates and fails closed to safe VESA if Apple shifts an ABI slot. Keep GarnetRecover.efi installed and test updates with garnet=0 fallback ready."
+                                : PreflightChecker.macOSUpdateWarning
+                        )
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -115,17 +129,12 @@ struct InstallView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Toggle(OpenCoreInstallMode.bootkcExperimental.displayName, isOn: $model.useBootKCExperimental)
-                    Text("Default OFF: stages only Data-volume bundles and externalized firmware (\(GarnetPaths.firmwareDir)) without touching AuxKC or /Library/Extensions/. Requires BootKC late-binding kexts in EFI/OC/Kexts/.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-
                     let needsNavi48Ack = model.requiresExperimentalNavi48Ack && !model.allowExperimentalNavi48
                     if model.requiresExperimentalNavi48Ack {
                         Toggle("Enable experimental Navi 48 support", isOn: $model.allowExperimentalNavi48)
                     }
 
-                    let installReady = model.useBootKCExperimental
+                    let installReady = model.selectedInstallMode == .bootkc
                         ? (model.preflight?.overallStatus != .blocked && model.preflight != nil)
                         : (model.preflight?.canInstall == true)
 
@@ -221,7 +230,7 @@ struct InstallView: View {
             Label("SIP Setup Required Before AuxKC Install", systemImage: "lock.shield")
                 .fontWeight(.semibold)
                 .foregroundColor(.orange)
-            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03000000> (0x0003, SSV sealed), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app.")
+            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03000000> (0x0003, SSV sealed), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app. Or switch Install Mode below to Full SIP BootKC (0x00000000).")
                 .font(.caption)
         }
         .padding(8)
@@ -229,11 +238,27 @@ struct InstallView: View {
         .cornerRadius(6)
     }
 
+    private var bootKCSIPReadyGuide: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Full SIP Compatible (BootKC Mode)", systemImage: "checkmark.shield.fill")
+                .fontWeight(.semibold)
+                .foregroundColor(.green)
+            Text("Full SIP BootKC installs only Data-volume bundles and externalized firmware without modifying /Library/Extensions or AuxiliaryKernelExtensions.kc. Proceed to install, then configure OpenCore Assistant in Full SIP BootKC mode.")
+                .font(.caption)
+        }
+        .padding(8)
+        .background(Color.green.opacity(0.1))
+        .cornerRadius(6)
+    }
+
     private func statusBadge(_ s: PreflightStatus) -> some View {
         let (label, col): (String, Color) = {
             switch s {
             case .ready: return ("READY", .green)
-            case .sipSetupRequired: return ("SIP SETUP NEEDED", .orange)
+            case .sipSetupRequired:
+                return model.selectedInstallMode == .bootkc
+                    ? ("READY (BOOTKC)", .green)
+                    : ("SIP SETUP NEEDED", .orange)
             case .blocked: return ("BLOCKED", .red)
             }
         }()

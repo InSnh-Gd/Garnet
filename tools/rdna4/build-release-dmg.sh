@@ -144,20 +144,33 @@ ${QUICKSTART_HEADER}
        xattr -dr com.apple.quarantine /Applications/Garnet.app
    - Or right-click Garnet.app -> Open.
 
-3. Strict Kext Separation (DO NOT mix these paths!)
-   - OpenCore EFI/OC/Kexts/:  GarnetPCIBarCompat.kext (enabled for Full-BAR (8/16 GiB) default; disable/omit in 256 MiB Small-BAR fallback),
-     and in AMFI trust-anchor mode (no amfi=0x80): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext (all before AMFIPass.kext if used).
-   - OpenCore EFI/OC/Tools/:  GarnetRecover.efi (registered in Misc -> Tools with FullNvramAccess=true, RealPath=true, TextMode=true; [1] writes zero ESP files, [2] restores validated pre-Garnet baseline on the booted ESP before uninstall).
-   - macOS /Library/Extensions/ (AuxKC): ONLY Garnet.kext + GarnetAccel.kext (installed & managed by Garnet.app / garnetctl).
+3. Install Modes & Strict Kext Separation (DO NOT mix AuxKC and BootKC kexts!)
+   - Default Mode — AuxKC (SSV-Sealed, SIP 0x0003 / <03000000>):
+       * OpenCore EFI/OC/Kexts/: GarnetPCIBarCompat.kext (enabled for Full-BAR 8/16/32 GiB; disable/omit in 256 MiB Small-BAR),
+         and in AMFIAnchor mode (auto-selected when CA-signed payload + Lilu.kext are present, no amfi=0x80):
+         Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext (all before AMFIPass.kext if used).
+       * macOS /Library/Extensions/ (AuxKC): ONLY Garnet.kext + GarnetAccel.kext (NEVER place AuxKC builds in EFI/OC/Kexts/).
+       * Post-update AuxKC recovery: run sudo garnetctl rebuild-aux (or "Rebuild AuxKC..." in Garnet.app) after macOS 26.x point updates.
+   - Full SIP Mode — BootKC (SIP 0x00000000 / <00000000>, SSV Sealed, zero AuxKC):
+       * OpenCore EFI/OC/Kexts/ (exact load order): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext -> (user kexts) ->
+         GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetAccel.kext (MinKernel=25.0.0, MaxKernel=25.99.99).
+         Requires late-binding kext bundles carrying GarnetBootKCLateBind=true (no IOGraphicsFamily / IOAcceleratorFamily2 links).
+       * macOS Data volume only: GarnetMetal.bundle, externalized firmware under /Library/Application Support/Garnet/firmware/,
+         native tools/LaunchDaemons, and optional Vulkan ICD. Never modifies /Library/Extensions/ or AuxiliaryKernelExtensions.kc.
+   - OpenCore EFI/OC/Tools/: GarnetRecover.efi (registered in Misc -> Tools with FullNvramAccess=true, RealPath=true, TextMode=true; [1] writes zero ESP files, [2] restores validated pre-Garnet baseline on the booted ESP before uninstall).
    - Garnet never auto-mounts your EFI System Partition; OpenCore Assistant only updates or restores a config.plist you explicitly pick (with automatic backup).
 
 4. Quick Install Steps
-   a) Open Garnet.app -> "Install / Uninstall" -> check Preflight (and Full-BAR vs 256M Small-BAR recommendation).
-   b) Mount your EFI partition, then open Garnet.app -> "OpenCore Assistant": select the recommended BAR & AMFI mode and click
-      "Configure OpenCore..." (or use read-only Validate / Export). It preserves a one-time config.plist.garnet-pre-garnet baseline,
-      copies GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (anchor mode),
-      sets csr-active-config = <03000000> (0x0003, SSV sealed, preserving SecureBootModel), and validates the result.
-   c) If Preflight showed "SIP SETUP NEEDED", reboot once so the updated csr-active-config takes effect.
+   a) Open Garnet.app -> "Install / Uninstall" -> check Preflight (and Full-BAR vs 256M Small-BAR recommendation) and select Install Mode
+      ("AuxKC (SSV-Sealed, SIP 0x0003)" or "Full SIP BootKC (0x00000000)").
+   b) Mount your EFI partition, then open Garnet.app -> "OpenCore Assistant": select the matching Install, BAR, and AMFI mode
+      (AMFIAnchor is selected automatically when Lilu.kext is detected; Legacy amfi=0x80 remains available as a zero-Lilu fallback)
+      and click "Configure OpenCore..." (or use read-only Validate / Export). It preserves a one-time config.plist.garnet-pre-garnet
+      baseline, stages the required EFI kexts and GarnetRecover.efi, sets csr-active-config = <03000000> (AuxKC) or <00000000>
+      (Full SIP BootKC) while preserving SecureBootModel, and validates the result.
+   c) In AuxKC mode, if Preflight showed "SIP SETUP NEEDED", reboot once so csr-active-config = <03000000> takes effect.
+      (In Full SIP BootKC mode, Data-volume install runs directly under 0x00000000; if upgrading from an older AuxKC install,
+      remove /Library/Extensions/Garnet*.kext while 0x0003 is still active before switching to 0x00000000.)
    d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
    e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in
       System Settings -> General -> Login Items & Extensions -> Media Extensions for system-wide AV1/VP9 hardware decode.
@@ -202,9 +215,11 @@ ${SUPPORTED_GPU_ZH}
 - 在主板 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，关闭 CSM。
 - 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 14 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
-- 严格区分路径：GarnetPCIBarCompat.kext（Full-BAR 默认启用）与信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext 仅放 EFI/OC/Kexts/；
-  GarnetRecover.efi 放 EFI/OC/Tools/；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入系统盘 /Library/Extensions/ 并重建 AuxKC，严禁放入 OpenCore EFI。
-- 手动挂载 EFI 分区后，可在“OpenCore Assistant”点击“Configure OpenCore...”自动保存首次基线备份并配置 config.plist（含恢复菜单项与可选无 amfi=0x80 信任锚模式），程序绝不自动挂载 ESP。
+- 安装模式与严格路径区分：
+  * 默认 AuxKC 模式（SIP 0x0003 / <03000000>，保持 SSV 密封）：EFI/OC/Kexts/ 仅放 GarnetPCIBarCompat.kext（Full-BAR 启用）及信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入 /Library/Extensions/ 并重建 AuxKC，切勿将 AuxKC 版 kext 放入 EFI。小版本更新后可用 sudo garnetctl rebuild-aux 一键重建 AuxKC。
+  * 完整 SIP BootKC 模式（SIP 0x00000000 / <00000000>，零 AuxKC）：使用带 GarnetBootKCLateBind=true 的延迟绑定 Garnet.kext 与 GarnetAccel.kext，按 Lilu -> AMFIAnchor -> GarnetAnchorInjector -> 用户 kext -> GarnetPCIBarCompat -> Garnet -> GarnetAccel 顺序放入 EFI/OC/Kexts/，数据卷仅写入 GarnetMetal.bundle、外置固件（/Library/Application Support/Garnet/firmware/）与工具，不修改 /Library/Extensions/。
+  * GarnetRecover.efi 放 EFI/OC/Tools/。
+- 手动挂载 EFI 分区后，在“OpenCore Assistant”选择对应模式点击“Configure OpenCore...”即可自动保存首次基线备份并更新 config.plist（检测到 Lilu.kext 且载荷带 CA 签名时默认启用无 amfi=0x80 的 AMFIAnchor 模式，保留 Legacy amfi=0x80 回退），程序绝不自动挂载 ESP。
 - 若镜像内的 Garnet.app 已内嵌 GarnetVideoDecoder.appex，拖入 /Applications 后打开一次应用，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用即可获得系统级 AV1/VP9 硬件解码。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。

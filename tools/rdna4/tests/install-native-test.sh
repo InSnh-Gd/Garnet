@@ -578,6 +578,78 @@ elif mode == "uncommitted-exit":
     assert text.count("trap rollback EXIT\n") == 1
     script.write_text(text.replace("trap rollback EXIT\n", "trap rollback EXIT\nexit 0\n"))
     write_checksums(payload)
+elif mode == "add-bootkc-payload":
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    bk = payload / "optional/bootkc"
+    shutil.rmtree(bk, ignore_errors=True)
+    g_libs = {"com.apple.iokit.IOPCIFamily": "2.9"}
+    a_libs = {"com.apple.kpi.iokit": "20.0.0"}
+    if variant == "link-iographics":
+        g_libs["com.apple.iokit.IOGraphicsFamily"] = "1.0"
+    elif variant == "link-ioaccel":
+        a_libs["com.apple.iokit.IOAcceleratorFamily2"] = "1.0"
+    kext(bk / garnet, garnet_id, "Garnet", "0.2.1", g_libs)
+    kext(bk / accel, accel_id, "GarnetAccel", "0.2.1", a_libs)
+    if variant != "missing-latebind":
+        for kb in (bk / garnet, bk / accel):
+            p = kb / "Contents/Info.plist"
+            info = load(p)
+            info["GarnetBootKCLateBind"] = True
+            dump(p, info)
+    kext(payload / "optional/AMFIAnchor.kext", "org.b00t0x.AMFIAnchor", "AMFIAnchor", "0.1.0")
+    inj_plist = payload / "optional/GarnetAnchorInjector.kext/Contents/Info.plist"
+    dump(inj_plist, {
+        "CFBundleIdentifier": "org.garnet.anchor-injector",
+        "OSBundleRequired": "Root",
+    })
+    fw = payload / "firmware"
+    shutil.rmtree(fw, ignore_errors=True)
+    if variant != "missing-fw":
+        fw.mkdir(parents=True, exist_ok=True)
+        blob = fw / "psp_14_0_2_sos.bin"
+        blob.write_bytes(b"firmware-blob-fixture")
+        (fw / "manifest.sha256").write_text(f"{sha(blob)}  psp_14_0_2_sos.bin\n")
+    cfg = load(config_path)
+    cfg["Kernel"]["Add"].insert(0, entry("GarnetPCIBarCompat.kext", True))
+    dump(config_path, cfg)
+    shutil.copy2(config_path, base_arg / "config-before.plist")
+    write_checksums(payload)
+elif mode == "check-bootkc-installed":
+    config = load(config_path)
+    entries = config["Kernel"]["Add"]
+    enabled = [item for item in entries if item.get("Enabled") is True]
+    enabled_names = [item["BundlePath"] for item in enabled]
+    assert enabled_names == [
+        "Lilu.kext",
+        "AMFIAnchor.kext",
+        "GarnetAnchorInjector.kext",
+        "WhateverGreen.kext",
+        "GarnetPCIBarCompat.kext",
+        "Garnet.kext",
+        "GarnetAccel.kext",
+    ], enabled_names
+    g_ent = by_name(enabled, garnet)[0]
+    a_ent = by_name(enabled, accel)[0]
+    assert g_ent["MinKernel"] == "25.0.0" and g_ent["MaxKernel"] == "25.99.99", g_ent
+    assert a_ent["MinKernel"] == "25.0.0" and a_ent["MaxKernel"] == "25.99.99", a_ent
+    assert config["NVRAM"]["Add"][guid]["csr-active-config"] == b"\x00\x00\x00\x00"
+    tokens = config["NVRAM"]["Add"][guid]["boot-args"].split()
+    assert "amfi=0x80" not in tokens, tokens
+    assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
+    for name in (garnet, accel, "AMFIAnchor.kext", "GarnetAnchorInjector.kext"):
+        assert (esp / "Kexts" / name).is_dir(), ("missing EFI bootkc kext", name)
+    fw_dir = root / "Library/Application Support/Garnet/firmware"
+    assert (fw_dir.lstat().st_mode & 0o777) == 0o755
+    for fname in ("psp_14_0_2_sos.bin", "manifest.sha256"):
+        fpath = fw_dir / fname
+        assert fpath.is_file() and (fpath.lstat().st_mode & 0o777) == 0o644, fpath
+    assert (root / "Library/GPUBundles/GarnetMetal.bundle").is_dir()
+    assert not (root / "Library/Extensions" / garnet).exists()
+    assert not (root / "Library/Extensions" / accel).exists()
+    assert aux.read_bytes() == (base_arg / "aux-before.kc").read_bytes(), "AuxKC modified in BootKC mode"
+    assert protected_signature() == (base_arg / "protected-before").read_text()
+    trace = (base_arg / "trace").read_text()
+    assert "kmutil " not in trace, trace
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1039,6 +1111,69 @@ case_vadriver_rollback() {
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
 }
+case_bootkc_check() {
+    fresh bootkc-check
+    check add-bootkc-payload valid
+    mkdir -p "$base/root/Library/Extensions/Garnet.kext"
+    before_check
+    deploy install --check --mode bootkc
+    assert_check_unchanged
+    grep -Fq 'INSTALL_MODE=bootkc' "$base/output"
+    grep -Fq 'CSR_ACTIVE_CONFIG=0x00000000' "$base/output"
+    grep -Fq 'AUX_REBUILD=skipped-bootkc' "$base/output"
+    grep -Fq 'BOOTKC_KERNEL_ADD=Garnet.kext GarnetAccel.kext' "$base/output"
+    grep -Fq 'LEGACY_AUXKC_ADVISORY=' "$base/output"
+    ! grep -Fq 'kmutil ' "$base/trace"
+}
+case_bootkc_install_full_sip() {
+    fresh bootkc-install
+    check add-bootkc-payload valid
+    deploy install --mode bootkc
+    ! grep -Fq 'Installation failed' "$base/output"
+    grep -Fq 'mode=bootkc' "$base/output"
+    check check-bootkc-installed
+}
+case_bootkc_rejections() {
+    fresh bootkc-missing-latebind
+    check add-bootkc-payload missing-latebind
+    before_check
+    expect_failure 'lacks GarnetBootKCLateBind=true' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-link-iographics
+    check add-bootkc-payload link-iographics
+    before_check
+    expect_failure 'com.apple.iokit.IOGraphicsFamily' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-link-ioaccel
+    check add-bootkc-payload link-ioaccel
+    before_check
+    expect_failure 'com.apple.iokit.IOAcceleratorFamily2' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-missing-fw
+    check add-bootkc-payload missing-fw
+    before_check
+    expect_failure 'requires externalized firmware directory' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-invalid-mode
+    before_check
+    local rc=0
+    deploy install --check --mode invalid || rc=$?
+    [ "$rc" -eq 2 ]
+    assert_check_unchanged
+}
+case_bootkc_rollback() {
+    fresh bootkc-rollback
+    check add-bootkc-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install --mode bootkc
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+}
 
 base=
 failures=0
@@ -1088,5 +1223,9 @@ run_case v-macos-version-gate case_macos_version_gate
 run_case w-vadriver-install-uninstall case_vadriver_install_uninstall
 run_case w2-vadriver-rejections case_vadriver_rejections
 run_case w3-vadriver-rollback case_vadriver_rollback
-printf 'DEPLOY_SUITE cases=28 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case x1-bootkc-check case_bootkc_check
+run_case x2-bootkc-install-full-sip case_bootkc_install_full_sip
+run_case x3-bootkc-rejections case_bootkc_rejections
+run_case x4-bootkc-rollback case_bootkc_rollback
+printf 'DEPLOY_SUITE cases=32 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]
