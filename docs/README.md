@@ -19,7 +19,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [tools/rdna4/README.md](../tools/rdna4/README.md) | Payload build, verification, installation, activation, and removal scripts |
 | [tools/ioaccel-layout/README.md](../tools/ioaccel-layout/README.md) | Kernel-collection vtable extraction, header generation, and layout verification |
 | [full-bar-aperture.md](rdna4/full-bar-aperture.md) | Pre-PCI Full-BAR compatibility (`GarnetPCIBarCompat.kext`), VRAM ownership, and 8 GB checklist |
-| [memory-reports.md](rdna4/memory-reports.md) | Native VRAM/GART reporting, large-memory budgets, and `RDNA4,MemoryCaps` |
+| [memory-reports.md](rdna4/memory-reports.md) | Native VRAM/GART reporting, large-memory budgets, and `Garnet,MemoryCaps` |
 | [large-buffer-backing.md](rdna4/large-buffer-backing.md) | Multi-gigabyte buffers, composite backing, and 64-bit BDA addressing |
 | [automatic-heaps.md](rdna4/automatic-heaps.md) | `MTLHeapTypeAutomatic` and `MTLHeapTypePlacement` backing and aliasing rules |
 | [command-events.md](rdna4/command-events.md) | `MTLEvent`, `MTLSharedEvent`, and `MTLFence` command-buffer segmentation |

@@ -585,7 +585,7 @@ desktop pixels or prove panel appearance. Retain interaction and
 submission/write-back/presentation evidence separately.
 
 The installed collector archives up to 32 regular capture files per live
-WindowServer PID from `rdna4m/88` or `rdna4m/0`, excluding symlinks and other PIDs.
+WindowServer PID from `/private/tmp/garnet-xlate/88` or `/private/tmp/garnet-xlate/0` (with legacy `rdna4m/` fallback), excluding symlinks and other PIDs.
 
 ## Broader VM comparisons, automatic heaps and live target mode
 

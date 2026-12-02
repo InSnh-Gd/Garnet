@@ -15,7 +15,7 @@ static discovery stays fail-closed:
 | Area | Baseline behavior |
 | --- | --- |
 | Non-WS VRAM cap | Pool capacity minus internal/PT reserves, active WindowServer occupancy, and WS growth reserve |
-| Pre-open buffer limit | Read-only negotiated device snapshot (`RDNA4,MemoryCaps`) without opening RADV |
+| Pre-open buffer limit | Read-only negotiated device snapshot (`Garnet,MemoryCaps`) without opening RADV |
 | Multi-gigabyte buffers | 64-bit BDA (`buffer_address_table_version = 2`) with explicit bounded descriptor windows (see [large-buffer-backing.md](large-buffer-backing.md)) |
 | Host-system imports | Independent bounded system-RAM ledger (installed RAM minus 2 GiB reserve), preserving 64 MiB per-import NoCopy rules (see [memory-reports.md](memory-reports.md)) |
 | Argument buffers | Tier 2 layout/reflection, all-stage dynamic arrays, and GPU-produced resource references |

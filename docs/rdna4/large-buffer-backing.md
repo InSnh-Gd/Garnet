@@ -1,7 +1,7 @@
 # Large buffer backing
 
-The `'GRNT'` native user client uses a 48-bit GPU address space with 4095 usable
-handles and 4096 map records per session. Multi-gigabyte Metal buffers work in
+The `'GRNT'` native user client uses a 48-bit GPU address space with 16,383 usable
+handles and 16,384 map records per session. Multi-gigabyte Metal buffers work in
 both 256 MiB Small-BAR and Full-BAR configurations without changing numeric
 selectors or wire layouts.
 

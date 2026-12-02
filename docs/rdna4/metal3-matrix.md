@@ -18,7 +18,7 @@ intermediate layers only.
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
 | Standalone boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
-| Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `WindowServer` stays on Metal 3 (`Metal4` is `NO`), `EX01..EX08` (`Apple1..10` incl. `Apple6`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO`, and non-`WindowServer` applications enable `Metal4` by default per [metal4-matrix.md](metal4-matrix.md) (`GARNET_METAL4=0` disables) |
+| Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `WindowServer` stays on Metal 3 (`EX02`: `Metal4` is `NO`), `EX01` and `EX03..EX08` (`Apple1..10` incl. `Apple6`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO`, and non-`WindowServer` applications enable `Metal4` by default per [metal4-matrix.md](metal4-matrix.md) (`GARNET_METAL4=0` disables) |
 
 ## Capability matrix
 
@@ -142,7 +142,7 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
 | Exclusion ID | Excluded feature / family | Required device behavior | Rationale |
 | --- | --- | --- | --- |
 | EX01 | `MTLGPUFamilyApple1..10` (`1001..1010`), explicitly including **`MTLGPUFamilyApple6` (`1006`)** | `supportsFamily:` returns `NO` | Discrete AMD RDNA 4 IMR GPU; GFX12 Sparse/PRT (`S01..S03`) does not advertise `Apple6` |
-| EX02 | `MTLGPUFamilyMetal4` (`5002`) and Metal 4 archives/APIs | `supportsFamily:(Metal4)` returns `NO`; `newArchiveWithURL:error:` declines cleanly | Outside Metal 3 parity scope (Metal 4 foundation is planned separately) |
+| EX02 | `MTLGPUFamilyMetal4` (`5002`) on `WindowServer` (Metal 3 baseline boundary) | `WindowServer` always returns `NO` for `supportsFamily:(Metal4)` and declines Metal 4 archives; non-`WindowServer` apps follow [metal4-matrix.md](metal4-matrix.md) (Metal 4 default ON, `GARNET_METAL4=0` disables) | Keeps the compositor on the Metal 3 baseline while apps use Metal 4 |
 | EX03 | Unknown or unsupported `MTLGPUFamily` enum values (outside `Mac1..2`, `Common1..3`, `MacCatalyst1..2`, and `Metal3`) | `supportsFamily:` returns `NO` | Preserves `garnet_gate.h` fail-closed family table; `MacCatalyst1..2` (`4001..4002`) map to `Mac2` per `MTLDevice.h` |
 | EX04 | Tile shaders (`MTLTileRenderPipelineDescriptor`, `dispatchThreadsPerTile:`, tile render pipeline binary archive entries) | Refused / `NSError` | Apple Silicon TBDR-only |
 | EX05 | Imageblocks and explicit imageblock layouts (`imageblock_data`, `imageblock_slice`, `threadgroup_imageblock`) | Unsupported / rejected | Apple Silicon TBDR-only |
@@ -163,6 +163,6 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
   `supportsPrimitiveMotionBlur == NO`, and `GARNET_RT_MOTION=0` acts as a
   kill-switch; curve geometry remains opt-in via `GARNET_ALLOW=1` +
   `GARNET_RT_CURVES=1`).
-- `EX01..EX08` remain strictly `NO`.
+- `EX01` and `EX03..EX08` remain strictly `NO` for all processes; `EX02` keeps `WindowServer` on Metal 3 while non-`WindowServer` apps follow [metal4-matrix.md](metal4-matrix.md).
 - WindowServer keeps `supportsFamily:(MTLGPUFamilyMetal3) == YES` and
   `supportsBinaryArchives == NO`.

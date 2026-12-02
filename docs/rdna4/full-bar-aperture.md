@@ -32,20 +32,20 @@ PCI device BAR ranges, upstream PCIe switch windows, and host-bridge PFM64 decod
 ### OpenCore `config.plist` Requirements
 
 1. **`Kernel -> Add` Load Order**:
-   - Place `GarnetPCIBarCompat.kext` enabled **after** `IOPCIFamily` and **before** `Garnet.kext` and `GarnetAccel.kext` so OpenCore prelinks it into `BootKernelExtensions` and `kmod_start` runs before `[ PCI configuration begin ]`.
+   - In the default `/Library/Extensions` AuxKC installation, `Garnet.kext` and `GarnetAccel.kext` load from the Auxiliary Kernel Collection rather than OpenCore, so only `GarnetPCIBarCompat.kext` needs an enabled `Kernel -> Add` entry (prelinked into `BootKernelExtensions` so `kmod_start` runs before `[ PCI configuration begin ]`). When using experimental BootKC injection, keep `GarnetPCIBarCompat.kext` ordered before `Garnet.kext` and `GarnetAccel.kext`.
 2. **`Booter -> Quirks`**:
    - `ResizeAppleGpuBars = -1` (preserve firmware-sized BAR0; do not clamp to 256 MiB / 1 GiB).
    - `ResizeGpuBars = -1`.
    - `IncreasePciBarSize = False`.
 3. **`NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> boot-args`**:
    - Remove `npci=0x2000`.
-   - Add `garnet-full-bar=1` to enable Full-BAR ownership in `Garnet.kext`.
+   - `garnet-full-bar` defaults ON in `Garnet.kext` (no boot-arg is required; pass `garnet-full-bar=0` as a kill-switch to force 256 MiB Small-BAR).
 
 ### Independent Disable & Recovery
 
 - **Boot-arg bypass**: Pass `garnet-rebar-compat=0` in `boot-args`. `GarnetPCIBarCompat` exits in `kmod_start` with zero writes (`GarnetPCIBarCompat,Status = disabled-by-boot-arg`).
 - **OpenCore toggle**: Set `Enabled = False` on the `Kernel -> Add` entry for `GarnetPCIBarCompat.kext`.
-- **Small-BAR recovery**: Set `ResizeAppleGpuBars = 0` / `ResizeGpuBars = 0` and omit `garnet-full-bar=1`. Standard 256 MiB Small-BAR mode in `Garnet.kext` remains unaffected, and any `<= 1 GiB` BAR falls through to unmodified Apple `probeBaseAddressRegister`.
+- **Small-BAR recovery**: Set `ResizeAppleGpuBars = 0` / `ResizeGpuBars = 0` (or pass `garnet-full-bar=0`). Standard 256 MiB Small-BAR mode in `Garnet.kext` remains unaffected, and any `<= 1 GiB` BAR falls through to unmodified Apple `probeBaseAddressRegister`.
 
 ---
 

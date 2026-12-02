@@ -14,7 +14,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 - **OpenGL 4.1 与 Vulkan 1.4 硬件加速**：同时提供硬件 OpenGL 与可选 RADV Vulkan 支持，已在 Minecraft 的 OpenGL、Vulkan、MoltenVK 三种渲染模式下实机验证。
 - **全格式硬件视频编解码**：支持 H.264、HEVC、AV1、VP9 硬件解码与 H.264、HEVC、AV1 硬件编码，内置系统级 AV1/VP9 媒体扩展与 VideoToolbox 加速。
 - **高分高刷、10 位色、HDR10 与双屏**：支持 10 位色彩与高分高刷 DSC 显示器，提供可选 DisplayPort HDR10、实验性 DP + HDMI 双屏、显卡温度/风扇读取及防休眠黑屏保护。
-- **开箱即用与一键恢复**：无需 `Lilu.kext`、正常开机无需额外启动参数，图形化 `Garnet.app` 引导安装并保留原有的 OpenCore `SecureBootModel`，提供每应用启动配置（`garnetctl app-profile`）与兼容沙盒的持久化着色器缓存，可选搭配 `AMFIAnchor` 保持 AMFI 开启，附带 `garnetctl verify` 一键自检、自动启动看门狗与 OpenCore 菜单恢复工具 `GarnetRecover.efi`。
+- **开箱即用与一键恢复**：基础安装无需 `Lilu.kext` 或额外启动参数，图形化 `Garnet.app` 引导安装并保留原有的 OpenCore `SecureBootModel`，提供每应用启动配置（`garnetctl app-profile`）与兼容沙盒的持久化着色器缓存，检测到 `Lilu.kext` 与 CA 签名载荷时默认通过 `AMFIAnchor` 保持 AMFI 开启，附带 `garnetctl verify` 一键自检、`garnetctl rebuild-aux`、自动启动看门狗与 OpenCore 菜单恢复工具 `GarnetRecover.efi`。
 
 ## 支持的显卡
 
@@ -29,9 +29,9 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 ## 已知限制
 
-- **部分显卡待实机验证**：RX 9060 XT 8 GB 以及 RX 9070 系列（`1002:7550`）还缺物理机测试。
-- **显示与音频**：DisplayPort / HDMI 音频、VRR / FreeSync、DP MST 菊花链、HDMI 刷新率切换以及三屏及以上输出暂未支持。
-- **其他计算接口**：独立 OpenCL 驱动以及 Apple Silicon 专属 Metal 特性族不在当前版本范围内。
+- **部分显卡待实机验证**：RX 9060 XT 8 GB 以及 RX 9070 系列（`1002:7550`）尚未完成物理机测试。
+- **实验性显示与音频功能**：DisplayPort/HDMI 音频（`garnet-audio=1`）、VRR/FreeSync（`garnet-vrr=1`）、2:1 ODM 合并（`garnet-odm=1`）、DP MST 菊花链（`garnet-mst=1`）和 HDMI 2.1 FRL 模式切换（`garnet-hdmi-frl=1`）均为手动开启项，尚待实机验证；三屏及以上输出仍处于实验阶段。
+- **其他计算接口**：基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD（`src/garnet-opencl`）尚待 macOS 实机验证；Apple Silicon 专属 Metal 特性族（`Apple1` 到 `Apple10`）不在支持范围内。
 
 ## 安装指南
 
@@ -54,10 +54,10 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 ### 第二步：自动配置 OpenCore
 
 1. 手动挂载你的 EFI 分区。
-2. 打开 **Garnet.app -> OpenCore Assistant**，按主界面建议选择 BAR 模式（`Full-BAR (8/16 GiB)` 或 `256 MiB Small-BAR`）和 AMFI 模式：
-   - 如果你使用的是带自建 CA 签名的构建，且 `EFI/OC/Kexts/` 里已有 `Lilu.kext` 和 `AMFIAnchor.kext`，可选 **AMFIAnchor (AMFI Enabled)**；
-   - 其他情况选择 **Legacy (`amfi=0x80`)**。
-3. 点击 **Configure OpenCore…**，选中已挂载的 `EFI` 目录或 `EFI/OC/config.plist`（命令行可用：`/Applications/Garnet.app/Contents/Resources/garnetctl configure-oc --mode full --amfi legacy --config /Volumes/EFI/EFI/OC/config.plist`，启用 AMFIAnchor 时把 `legacy` 改为 `anchor`）。程序会自动留存时间戳备份和首次安装前的原始基线 `config.plist.garnet-pre-garnet`，复制所需辅助文件并校验配置。
+2. 打开 **Garnet.app -> OpenCore Assistant**，按主界面建议选择 BAR 模式（`Full-BAR (8/16 GiB)` 或 `256 MiB Small-BAR`），并确认 AMFI 模式：
+   - 使用 CA 签名载荷且 `EFI/OC/Kexts/` 中存在 `Lilu.kext`（同时 `AMFIAnchor.kext` 位于 `EFI/OC/Kexts/` 或载荷内）时，默认选中 **AMFIAnchor (AMFI Enabled)**；
+   - 其他情况默认选择 **Legacy (`amfi=0x80`)**。
+3. 点击 **Configure OpenCore…**，选中已挂载的 `EFI` 目录或 `EFI/OC/config.plist`（命令行可用：`/Applications/Garnet.app/Contents/Resources/garnetctl configure-oc --mode full --config /Volumes/EFI/EFI/OC/config.plist`；省略 `--amfi` 时会在检测到 `Lilu.kext` 与 CA 签名载荷时自动选择 `anchor`，也可显式传入 `--amfi anchor` 或 `--amfi legacy`）。程序会自动留存时间戳备份和首次安装前的原始基线 `config.plist.garnet-pre-garnet`，复制所需辅助文件并校验配置。
 4. 如果预检提示 `SIP SETUP NEEDED`，先重启一次让新的 `csr-active-config` 生效。
 
 ### 第三步：安装并重启
@@ -70,6 +70,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 - **把单个应用排除出 Metal 加速**：把 `.app` 拖进 **Garnet.app -> Status & Denylist**，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。
 - **导出脱敏诊断包**：在 **Status & Denylist** 点击导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。
+- **重建 AuxKC**：修复 `/Library/Extensions` 或核对内核布局兼容性后，可执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux`（可加 `--dry-run` 预览），以事务方式重建辅助内核集合并在失败时回滚。
 - **自动启动看门狗**：连续两次未能正常进入桌面时，第三次开机会自动暂停 Garnet，让系统回到基础显示桌面。正常开机稳定 15 秒后计数会自动清零。跨重启保存计数依赖硬件 UEFI NVRAM（使用内存模拟 NVRAM 的主板请使用下面的 `GarnetRecover.efi`）。被暂停后，可在 **Status & Denylist** 点击 **Reset Watchdog & Re-enable**（或执行 `sudo garnetctl watchdog reset`）再重启恢复。
 - **OpenCore 引导菜单一键恢复（`GarnetRecover.efi`）**：在 OpenCore 启动菜单选择 **Garnet: Safe Boot & Recovery**：
   - `[1] Safe Boot Once`：仅通过 NVRAM 临时禁用本次启动的 Garnet，不改动 EFI 分区任何文件；
@@ -120,8 +121,11 @@ tools/rdna4/build-release-dmg.sh OUT_DIR
 | `src/garnet-media-ext` | 系统级 AV1/VP9 媒体解码扩展（`GarnetVideoDecoder.appex`） |
 | `src/garnet-va-gva` | 可选传统 AppleGVA H.264/HEVC 桥接包（`GarnetVADriver.bundle`） |
 | `src/garnet-fx` | MetalFX 超分/帧生成桥接与外置提供方接口 |
+| `src/garnet-afmf` | 实验性按需开启的 Vulkan 1.4 光流帧生成隐式层（`VK_LAYER_GARNET_afmf`） |
+| `src/garnet-opencl` | 基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD 运行时 |
 | `src/garnet-app` | `Garnet.app` 图形安装器、`garnetctl` 命令行与单元测试 |
 | `src/dcn41` | DCN 4.01 显示寄存器定义与写入白名单 |
+| `examples/` | 独立 Vulkan 1.4 与 Metal 3/4 图形及神经渲染示例（`dgf-mesh`、`ntbc-decode`、`gi-nrc-shootout`） |
 | `deps/deps.lock` | Mesa RADV Darwin 与 `metal2vulkan` 锁定提交 |
 | `tools/` | 载荷构建、DMG 打包、布局校验、固件抽取及测试脚本 |
 | `docs/` | [文档索引](docs/README.md)与各子系统技术规格 |
@@ -152,11 +156,11 @@ tools/rdna4/build-release-dmg.sh OUT_DIR
 - **用户态图形层**：Mesa RADV Darwin 使用 ACO 后端构建 `libvulkan_radeon.dylib`，提供 `VK_EXT_metal_surface`、校准时间戳（`VK_EXT_calibrated_timestamps`）和 Vulkan Video 编解码。`GarnetMetal.bundle` 基于 RADV 实现 `MTLIOAccelDevice`，将应用渲染目标 `IOSurface` 路由到池化 `OPTIMAL` 显存并异步回收过期导入，动态加载 Rust 编写的 `libgarnetxlate.dylib`（`metal2vulkan`）将 Metal AIR 翻译为 SPIR-V。
 - **Metal 3/4 与光线追踪**：支持 `MTL4CommandQueue`、`MTL4CommandBuffer`、`MTL4CommandAllocator`、统一参数表、placement-sparse 队列映射、跨命令缓冲 Suspending/Resuming 渲染通道、张量拷贝、GPU 侧间接计算派发、`MTL4Compiler` 链接/拼接/特化以及本地二进制归档与管线集序列化；接入 GFX12 硬件 WMMA `matmul2d`（`FP16`、`BF16`、`INT8`、`UINT8`）与可选 MPS Conv2D WMMA（`GARNET_MPS_WMMA=1`），支持多层光追加速结构与默认图元动态模糊、光栅顺序组，以及无反射元数据 `.metallib` 的合成反射回退。
 - **MetalFX 超分与帧生成**：内置 1,485 个 AMD FidelityFX FSR 3.1.6 计算着色器，自动支持 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX` 缩放器（设置 `GARNET_METALFX_BACKEND=apple` 可切回苹果原版），并通过 `GARNET_FSR4_PROVIDER_PATH` 暴露外置原生 FSR 4 插件接口。
-- **OpenGL 与硬件视频**：通过 `AppleMetalOpenGLRenderer`、`GLCoreIR`/`GLESIR` → LLVM AIR 桥接、缺失反射数据时基于 AIR 元数据的合成反射回退及 sRGB `ShaderWrite` 视图，为 `WindowServer` 之外的应用提供硬件 OpenGL 4.1 加速。Vulkan Video 支持 8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1 与 8/10 位 VP9 解码，以及 H.264、HEVC（I/P 帧）与 AV1 编码（含 EFC RGB 转换与 B 帧重排）。`libgarnetvt.dylib` 运行在独立 `VkDevice` 上（`garnetctl vt-run`），`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展解码，可选 `GarnetVADriver.bundle`（`garnet-gva=1`）支持传统 AppleGVA H.264/HEVC 客户端。
+- **OpenGL 与硬件视频**：通过 `AppleMetalOpenGLRenderer`、`GLCoreIR`/`GLESIR` → LLVM AIR 桥接、缺失反射数据时基于 AIR 元数据的合成反射回退及 sRGB `ShaderWrite` 视图，为 `WindowServer` 之外的应用提供硬件 OpenGL 4.1 加速。Vulkan Video 支持 8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1 与 8/10 位 VP9 解码，以及 H.264、HEVC（I/P/B 帧）与 AV1 编码（含 EFC RGB 转换与 B 帧重排）。`libgarnetvt.dylib` 运行在独立 `VkDevice` 上（`garnetctl vt-run`），`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展解码，可选 `GarnetVADriver.bundle`（`garnet-gva=1`）支持传统 AppleGVA H.264/HEVC 客户端。
 - **芯片目标参考**：Navi 44（`1002:7590`，`gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0`）；Navi 48（`1002:7550`，`gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1`）。
 - **可选与应急启动参数**（正常开机无需填写）：
   - 关闭开关：`garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-vcn=0`（硬件视频）、`garnet-vt=0`（VideoToolbox 路由）。
-  - 可选实验开关：`garnet-apps-allowlist=1`（严格应用白名单）、`garnet-hdradv=1` + `garnet-hdr10=1`（DP 1.4 HDR10）、`garnet-dual-display=1`（实验性 DP + HDMI 双屏）、`garnet-gva=1`（传统 AppleGVA）、`garnet-s3=1`（ACPI S3 睡眠，默认 `garnet-s3=0` 阻止 macOS 26 空闲休眠黑屏）、`garnet-runpm=1`（运行时电源管理 BAMACO/BACO）、`garnet-pat-wc=1`（IA32_PAT 写合并）。
+  - 可选实验开关：`garnet-apps-allowlist=1`（严格应用白名单）、`garnet-hdradv=1` + `garnet-hdr10=1`（DP 1.4 HDR10）、`garnet-dual-display=1`（实验性 DP + HDMI 双屏）、`garnet-audio=1`（实验性 DP/HDMI 音频）、`garnet-vrr=1`（实验性 VRR/FreeSync）、`garnet-odm=1`（实验性 2:1 ODM 合并）、`garnet-mst=1`（实验性 DP MST）、`garnet-hdmi-frl=1`（实验性 HDMI 2.1 FRL 模式切换）、`garnet-gva=1`（传统 AppleGVA）、`garnet-s3=1`（ACPI S3 睡眠，默认 `garnet-s3=0` 阻止 macOS 26 空闲休眠黑屏）、`garnet-runpm=1`（运行时电源管理 BAMACO/BACO）、`garnet-pat-wc=1`（IA32_PAT 写合并）。
   - 用户态环境变量：`GARNET_METAL4=0` 关闭 Metal 4；`GARNET_METALFX_BACKEND=apple` 回退苹果原版 MetalFX。
 - **更多文档**：[BUILDING.md](BUILDING.md) · [docs/README.md](docs/README.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGES.md](CHANGES.md) · [tools/rdna4/README.md](tools/rdna4/README.md)。
 

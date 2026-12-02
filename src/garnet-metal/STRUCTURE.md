@@ -1,7 +1,7 @@
 # Native Metal implementation
 
-`GarnetMetal.bundle` builds 32 core Objective-C units and three Metal 4 units.
-Built-in MetalFX adds two more Objective-C units and the FSR 3 backend. The
+`GarnetMetal.bundle` builds 33 core Objective-C units and 4 Metal 4 units (37 units total).
+Built-in MetalFX adds 2 more Objective-C units and the FSR 3.1.6 backend. The
 Objective-C units compile in parallel with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden
 -Wall -Wextra -Werror` (see `build.sh`). Shared internal declarations live in
 `garnet_metal_internal.h`, with subsystem-private declarations in
@@ -38,6 +38,7 @@ core and Metal 4 units in dependency order so mock fixtures that `#include
 | Format table, `RDNA4CommandSegment`, `RDNA4CommandQueue` | `garnet_commands.m` |
 | `RDNA4CommandBuffer`, fence wait, submission, IOSurface write-back, resource tracking | `garnet_command_buffer.m` |
 | `RDNA4Counter`, `RDNA4CounterSet`, `RDNA4CounterSampleBuffer`, timestamp sampling | `garnet_counters.m` |
+| `MTLLogState` host runtime, GPU ring-buffer lease pool, and completion-time log drain | `garnet_logstate.m` |
 | `RDNA4RenderEncoder`, dynamic state emission, render passes and draw paths | `garnet_render_encoder.m` |
 | `RDNA4ComputeEncoder`, `RDNA4BlitEncoder`, dispatch and copy/blit operations | `garnet_compute_blit_encoder.m` |
 | `RDNA4ArgumentPool` and `RDNA4CommandBuffer` argument preparation | `garnet_arguments.m` |
@@ -57,7 +58,8 @@ core and Metal 4 units in dependency order so mock fixtures that `#include
 | Metal 4 allocator, command buffers, queues, argument tables, counter heaps, and commit feedback | `garnet_mtl4_cmd.m` |
 | Metal 4 compute, blit, acceleration structure, and render command adapters | `garnet_mtl4_enc.m` |
 | Metal 4 library and pipeline compiler, tensor storage and buffer views | `garnet_mtl4_compiler.m` |
-| MetalFX routing (default-on FSR 3.1.4 and external provider interface), HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
+| Metal 4 machine learning pipeline and command encoder bridge (`MPSGraph` runtime loader) | `garnet_mtl4_ml.m` |
+| MetalFX routing (default-on FSR 3.1.6 and external provider interface), HLSL asset verification, FSR command recording | `garnet_metalfx.m`, `garnet_fsr3_metal.m` |
 
 Single-TU headers with process-local compatibility state remain included only by
 the compilation unit that owns them (`garnet_ca_sw_compat.h`,

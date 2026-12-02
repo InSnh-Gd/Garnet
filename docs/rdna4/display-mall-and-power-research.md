@@ -1,5 +1,8 @@
 # RDNA 4 Display MALL, FAMS2, DML2.1, GFXOFF, and Multi-Display Power Research
 
+> [!NOTE]
+> Archival research snapshot from 2026-11-27; for the current DML2.1 solver and kernel FPU boundary, see [dml21-offline-prerequisites.md](dml21-offline-prerequisites.md).
+
 - **Date**: 2026-11-27
 - **Targets**: Navi 44 (RX 9060 XT, `gfx1200`, `1002:7590`, 32 MiB MALL) and Navi 48 (RX 9070 XT, `gfx1201`, 64 MiB MALL)
 - **Primary Sources**:
