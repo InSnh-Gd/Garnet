@@ -17,7 +17,7 @@ intermediate layers only.
 | Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `1.14`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` with the Mesa RADV and metal2vulkan forks pinned in [`deps/deps.lock`](../../deps/deps.lock) |
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
-| Clean-room boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
+| Standalone boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
 | Public family gate | Application and WindowServer `supportsFamily:` return `YES` for `Mac1..2`, `Common1..3`, `MacCatalyst1..2` (`4001..4002`, deprecated `Mac2` aliases), and `Metal3` (`5001`); `EX01..EX08` (`Apple1..10` incl. `Apple6`, `Metal4`, unknown family enums, TBDR/`simdgroup_matrix`) remain strictly `NO` |
 
 ## Capability matrix
@@ -148,7 +148,7 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
 | EX05 | Imageblocks and explicit imageblock layouts (`imageblock_data`, `imageblock_slice`, `threadgroup_imageblock`) | Unsupported / rejected | Apple Silicon TBDR-only |
 | EX06 | Memoryless render targets (`MTLStorageModeMemoryless`) and TBDR programmable blending (`[[color(n)]]` tile-memory fetch) | Unsupported / rejected (distinct from Mac2 `areRasterOrderGroupsSupported` via `VK_EXT_fragment_shader_interlock`) | Apple Silicon TBDR-only |
 | EX07 | `simdgroup_matrix` (`simdgroup_float8x8`, `simdgroup_half8x8`, `simdgroup_multiply_accumulate`) | Unsupported / rejected | Apple Silicon `Apple7+`-only |
-| EX08 | Apple-only pixel formats (`F33`), `Depth24Stencil8`, `hasUnifiedMemory`, `isLowPower`, `isRemovable`, closed-source `MetalFX` private protocols | `isDepth24Stencil8PixelFormatSupported == NO`, `hasUnifiedMemory == NO`, `isLowPower == NO`, `isRemovable == NO`; unsupported formats/protocols rejected | Discrete AMD RDNA 4 hardware and clean-room boundary |
+| EX08 | Apple-only pixel formats (`F33`), `Depth24Stencil8`, `hasUnifiedMemory`, `isLowPower`, `isRemovable`, closed-source `MetalFX` private protocols | `isDepth24Stencil8PixelFormatSupported == NO`, `hasUnifiedMemory == NO`, `isLowPower == NO`, `isRemovable == NO`; unsupported formats/protocols rejected | Discrete AMD RDNA 4 hardware and standalone driver boundary |
 
 ## Runtime capability summary
 
