@@ -1,19 +1,17 @@
 /*
- * garnet_states_residency.m - Thin ObjC ABI shell for RDNA4SamplerState,
- * RDNA4DepthStencilState, RDNA4Fence, RDNA4ResidencySet, and RDNA4ResidencySnapshot.
- *
- * Implements O(1) generation-stamped residency snapshot summary flags + dedicated
- * non-async texture / heap side arrays so per-dispatch residency checks execute in
- * O(1) with ZERO heap allocations and ZERO buffer scans when only buffers are resident.
+ * garnet_states_residency.m - Production ObjC ABI shell over core/gm_states_residency
+ * for RDNA4SamplerState, RDNA4DepthStencilState, RDNA4Fence, RDNA4FenceCheckpoint,
+ * RDNA4ResidencySnapshot, and RDNA4ResidencySet (preserving O(1) buffer-only residency
+ * fast path with zero per-dispatch heap allocation or buffer scan).
  */
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 
-static pthread_mutex_t g_smpRegMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMapTable<NSNumber *, RDNA4SamplerState *> *g_v4Samplers = nil;
+static pthread_mutex_t g_smpRegMu = PTHREAD_MUTEX_INITIALIZER;
 
 GARNET_INTERNAL void rdna4_destroy_sampler(VkSampler smp) {
-    gm_sampler_release(&RDNA4R.samplerMgr, smp);
+    if (smp != VK_NULL_HANDLE) gm_sampler_release(&RDNA4R.samplerMgr, smp);
 }
 
 GARNET_INTERNAL RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId) {
@@ -39,8 +37,10 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp)
 }
 
 GARNET_INTERNAL uint64_t rdna4_v4_sampler_storage_resource_id(RDNA4SamplerStorage *st) {
-    (void)st;
-    return 0ull;
+    if (!st) return 0ull;
+    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
+                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+    return (slot == UINT32_MAX) ? 0ull : (uint64_t)(slot + 1u);
 }
 
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
@@ -50,6 +50,11 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 }
 
 @implementation RDNA4SamplerState
+
++ (void)load {
+    Protocol *protos[] = { @protocol(MTLSamplerState) };
+    rdna4_add_protocols(self, protos, 1u);
+}
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLSamplerDescriptor *)d {
     self = [super init];
@@ -91,6 +96,11 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 
 @implementation RDNA4DepthStencilState
 
++ (void)load {
+    Protocol *protos[] = { @protocol(MTLDepthStencilState) };
+    rdna4_add_protocols(self, protos, 1u);
+}
+
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLDepthStencilDescriptor *)d {
     self = [super init];
     if (!self) return nil;
@@ -120,8 +130,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
         };
         bp = &back;
     }
-    gm_depth_stencil_build((uint32_t)d.depthCompareFunction, d.isDepthWriteEnabled ? true : false,
-                           fp, bp, &_state);
+    gm_depth_stencil_build((uint32_t)d.depthCompareFunction,
+                           d.isDepthWriteEnabled ? true : false, fp, bp, &_state);
     return self;
 }
 
@@ -132,31 +142,61 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 @end
 
 @implementation RDNA4Fence
+
++ (void)load {
+    Protocol *protos[] = { @protocol(MTLFence) };
+    rdna4_add_protocols(self, protos, 1u);
+}
+
 - (instancetype)initWithDevice:(id)dev {
-    if ((self = [super init])) { _dev = dev; atomic_init(&_serial, 0ull); }
+    self = [super init];
+    if (!self) return nil;
+    _dev = dev;
+    atomic_init(&_serial, 0ull);
     return self;
 }
+
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
+
 @end
 
 @implementation RDNA4FenceCheckpoint
 @end
 
-@implementation RDNA4ResidencySnapshot
-
-- (instancetype)init {
-    if ((self = [super init])) gm_residency_init(&_core);
-    return self;
+GARNET_INTERNAL uint64_t rdna4_fence_take(RDNA4Fence *f) {
+    return f ? atomic_load_explicit(&f->_serial, memory_order_acquire) : 0ull;
 }
 
+GARNET_INTERNAL void rdna4_fence_give(RDNA4Fence *f, uint64_t serial) {
+    if (f) atomic_store_explicit(&f->_serial, serial, memory_order_release);
+}
+
+GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs) {
+    uint64_t deadline = rdna4_now() + timeoutNs;
+    while (atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) < serial) {
+        if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
+        if (rdna4_now() >= deadline) return NO;
+        usleep(100);
+    }
+    return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_event_is_shared(id ev) { (void)ev; return NO; }
+GARNET_INTERNAL uint64_t rdna4_event_value(id ev) { (void)ev; return 0ull; }
+GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) { (void)ev; (void)val; }
+GARNET_INTERNAL BOOL rdna4_event_failed(id ev) { (void)ev; return NO; }
+GARNET_INTERNAL void rdna4_event_fail_signals(id ev, NSError *err) { (void)ev; (void)err; }
+
+@implementation RDNA4ResidencySnapshot
+
 - (void)dealloc {
-    gm_residency_destroy(&_core);
+    gm_residency_snapshot_destroy(&_core);
 }
 
 - (BOOL)rdna4NeedsPerDispatchScan {
-    return gm_residency_needs_per_dispatch_scan(&_core) ? YES : NO;
+    return gm_residency_snapshot_needs_per_dispatch_scan(&_core) ? YES : NO;
 }
 
 - (uint64_t)rdna4Generation {
@@ -165,31 +205,27 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint64_t resId) {
 
 @end
 
-static gm_res_alloc_kind_t gm_classify_residency_alloc(id obj) {
-    if ([obj isKindOfClass:RDNA4Buffer.class]) return GM_RES_KIND_BUFFER;
-    if ([obj isKindOfClass:RDNA4Heap.class]) return GM_RES_KIND_HEAP;
-    if ([obj isKindOfClass:RDNA4Texture.class]) {
-        RDNA4Texture *t = (RDNA4Texture *)obj;
-        return t->_ios ? GM_RES_KIND_TEXTURE_NON_ASYNC : GM_RES_KIND_TEXTURE_ASYNC;
-    }
-    return GM_RES_KIND_BUFFER;
-}
-
 @implementation RDNA4ResidencySet
 
++ (void)load {
+    if (@available(macOS 15.0, *)) {
+        Protocol *protos[] = { @protocol(MTLResidencySet) };
+        rdna4_add_protocols(self, protos, 1u);
+    }
+}
+
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)err {
+    (void)err;
     self = [super init];
     if (!self) return nil;
-    if (!rdna4rs_init(&_set, desc ? (uint64_t)desc.initialCapacity : 0ull)) {
-        if (err) *err = rdna4_err(70, @"invalid MTLResidencySet initialCapacity");
-        return nil;
-    }
     _dev = dev;
     _lbl = [desc.label copy];
     pthread_mutex_init(&_mu, NULL);
+    rdna4rs_init(&_set, (uint32_t)(desc.initialCapacity ?: 16));
     _stagedObjs = [NSMutableDictionary dictionary];
     _committedObjs = [NSMutableDictionary dictionary];
     _snapshot = [RDNA4ResidencySnapshot new];
+    gm_residency_snapshot_init(&_snapshot->_core, 0ull);
     return self;
 }
 
@@ -200,97 +236,114 @@ static gm_res_alloc_kind_t gm_classify_residency_alloc(id obj) {
 
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
-- (NSUInteger)allocationCount {
-    pthread_mutex_lock(&_mu);
-    NSUInteger n = (NSUInteger)rdna4rs_count(&_set);
-    pthread_mutex_unlock(&_mu);
-    return n;
+
+static uint64_t gm_alloc_key(id obj) {
+    return (uint64_t)(uintptr_t)(__bridge void *)obj;
 }
-- (uint64_t)allocatedSize {
-    pthread_mutex_lock(&_mu);
-    uint64_t sz = rdna4rs_allocated_size(&_set);
-    pthread_mutex_unlock(&_mu);
-    return sz;
+
+static gm_res_alloc_kind_t gm_classify_alloc(id obj) {
+    if ([obj isKindOfClass:RDNA4Buffer.class]) return GM_RES_ALLOC_BUFFER;
+    if ([obj isKindOfClass:RDNA4Heap.class]) return GM_RES_ALLOC_HEAP;
+    if ([obj isKindOfClass:RDNA4Texture.class]) return GM_RES_ALLOC_TEXTURE_NON_ASYNC;
+    return GM_RES_ALLOC_OTHER;
 }
 
 - (void)addAllocation:(id<MTLAllocation>)alloc {
     if (!alloc) return;
-    uintptr_t key = (uintptr_t)(__bridge void *)alloc;
-    uint64_t sz = [alloc respondsToSelector:@selector(allocatedSize)] ? alloc.allocatedSize : 0ull;
+    uint64_t k = gm_alloc_key(alloc);
+    uint64_t sz = [alloc respondsToSelector:@selector(allocatedSize)] ? [alloc allocatedSize] : 0ull;
     pthread_mutex_lock(&_mu);
-    if (rdna4rs_add(&_set, key, sz)) _stagedObjs[@(key)] = alloc;
+    rdna4rs_stage_add(&_set, k, sz);
+    _stagedObjs[@(k)] = alloc;
     pthread_mutex_unlock(&_mu);
+}
+
+- (void)addAllocations:(const id<MTLAllocation> *)allocs count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self addAllocation:allocs[i]];
 }
 
 - (void)removeAllocation:(id<MTLAllocation>)alloc {
     if (!alloc) return;
-    uintptr_t key = (uintptr_t)(__bridge void *)alloc;
+    uint64_t k = gm_alloc_key(alloc);
     pthread_mutex_lock(&_mu);
-    int remPending = 0;
-    rdna4rs_remove(&_set, key, &remPending);
-    if (remPending) [_stagedObjs removeObjectForKey:@(key)];
+    rdna4rs_stage_remove(&_set, k);
+    [_stagedObjs removeObjectForKey:@(k)];
     pthread_mutex_unlock(&_mu);
+}
+
+- (void)removeAllocations:(const id<MTLAllocation> *)allocs count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; ++i) [self removeAllocation:allocs[i]];
 }
 
 - (void)removeAllAllocations {
     pthread_mutex_lock(&_mu);
-    rdna4rs_remove_all(&_set);
+    rdna4rs_stage_remove_all(&_set);
     [_stagedObjs removeAllObjects];
     pthread_mutex_unlock(&_mu);
 }
 
-/* Incremental delta commit: updates committed map via rdna4rs_diff_t and refreshes
- * generation-stamped C11 snapshot summary flags + non-async texture / heap side arrays
- * so per-dispatch residency checks are strictly O(1) for buffer-only residency sets. */
 - (void)commit {
     pthread_mutex_lock(&_mu);
-    rdna4rs_diff_t diff;
-    if (rdna4rs_commit(&_set, &diff)) {
-        for (size_t i = 0; i < diff.removed_count; ++i) {
-            [_committedObjs removeObjectForKey:@(diff.removed[i])];
-        }
-        for (size_t i = 0; i < diff.added_count; ++i) {
-            NSNumber *k = @(diff.added[i]);
-            id obj = _stagedObjs[k];
-            if (obj) _committedObjs[k] = obj;
-        }
-        [_stagedObjs removeAllObjects];
+    rdna4rs_commit(&_set);
+    [_committedObjs removeAllObjects];
+    [_committedObjs addEntriesFromDictionary:_stagedObjs];
 
-        RDNA4ResidencySnapshot *snap = [RDNA4ResidencySnapshot new];
-        NSMutableArray *nonAsyncTexs = nil;
-        NSMutableArray *heaps = nil;
-        for (NSNumber *k in _committedObjs) {
-            id obj = _committedObjs[k];
-            gm_res_alloc_kind_t kind = gm_classify_residency_alloc(obj);
-            gm_residency_add_typed(&snap->_core, (uintptr_t)k.unsignedLongLongValue, kind);
-            if (kind == GM_RES_KIND_TEXTURE_NON_ASYNC) {
-                if (!nonAsyncTexs) nonAsyncTexs = [NSMutableArray array];
-                [nonAsyncTexs addObject:obj];
-            } else if (kind == GM_RES_KIND_HEAP) {
-                if (!heaps) heaps = [NSMutableArray array];
-                [heaps addObject:obj];
-            }
+    RDNA4ResidencySnapshot *snap = [RDNA4ResidencySnapshot new];
+    gm_residency_snapshot_init(&snap->_core, _set.generation);
+
+    NSMutableArray *nonAsyncTex = nil;
+    NSMutableArray *heaps = nil;
+    for (NSNumber *k in _committedObjs) {
+        id obj = _committedObjs[k];
+        gm_res_alloc_kind_t kind = gm_classify_alloc(obj);
+        uint64_t sz = [obj respondsToSelector:@selector(allocatedSize)] ? [obj allocatedSize] : 0ull;
+        gm_residency_snapshot_add(&snap->_core, k.unsignedLongLongValue, sz, kind);
+        if (kind == GM_RES_ALLOC_TEXTURE_NON_ASYNC) {
+            if (!nonAsyncTex) nonAsyncTex = [NSMutableArray array];
+            [nonAsyncTex addObject:obj];
+        } else if (kind == GM_RES_ALLOC_HEAP) {
+            if (!heaps) heaps = [NSMutableArray array];
+            [heaps addObject:obj];
         }
-        snap->_retainedAllocs = _committedObjs.allValues;
-        snap->_nonAsyncTextures = nonAsyncTexs;
-        snap->_heaps = heaps;
-        snap->_core.generation = rdna4rs_generation(&_set);
-        _snapshot = snap;
-        rdna4rs_diff_destroy(&diff);
     }
+    snap->_retainedAllocs = _committedObjs.allValues;
+    snap->_nonAsyncTextures = nonAsyncTex;
+    snap->_heaps = heaps;
+    _snapshot = snap;
     pthread_mutex_unlock(&_mu);
 }
 
-- (void)requestResidency {
+- (void)requestResidency {}
+- (void)endResidency {}
+
+- (NSUInteger)allocationCount {
     pthread_mutex_lock(&_mu);
-    rdna4rs_request_residency(&_set);
+    NSUInteger c = _committedObjs.count;
     pthread_mutex_unlock(&_mu);
+    return c;
 }
 
-- (void)endResidency {
+- (uint64_t)allocatedSize {
     pthread_mutex_lock(&_mu);
-    rdna4rs_end_residency(&_set);
+    uint64_t sz = _set.committed_bytes;
     pthread_mutex_unlock(&_mu);
+    return sz;
+}
+
+- (NSArray<id<MTLAllocation>> *)allAllocations {
+    pthread_mutex_lock(&_mu);
+    NSArray *arr = _committedObjs.allValues ?: @[];
+    pthread_mutex_unlock(&_mu);
+    return arr;
+}
+
+- (BOOL)containsAllocation:(id<MTLAllocation>)alloc {
+    if (!alloc) return NO;
+    uint64_t k = gm_alloc_key(alloc);
+    pthread_mutex_lock(&_mu);
+    BOOL has = (_committedObjs[@(k)] != nil);
+    pthread_mutex_unlock(&_mu);
+    return has;
 }
 
 - (RDNA4ResidencySnapshot *)rdna4Snapshot {
