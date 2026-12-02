@@ -1461,17 +1461,22 @@ GARNET_INTERNAL void rdna4x_linkage_render(id desc) {
     }
 }
 
-/* Thread-local Stage-2 linkage context slots (0=vert, 1=frag, 2=compute). */
-static __thread __unsafe_unretained RDNA4LinkCtx *g_tlsLinkCtx[4] = { nil, nil, nil, nil };
+/* Thread-local Stage-2 linkage context slots (0=vert, 1=frag, 2=compute), retained until cleared by RDNA4_LK_SCOPE. */
+static __thread CFTypeRef g_tlsLinkCtx[4] = { NULL, NULL, NULL, NULL };
 
 GARNET_INTERNAL void rdna4_lk_install(uint32_t stage, RDNA4LinkCtx *ctx) {
-    if (stage < 4u) g_tlsLinkCtx[stage] = ctx;
+    if (stage >= 4u) return;
+    CFTypeRef retained = ctx ? CFBridgingRetain(ctx) : NULL;
+    CFTypeRef old = g_tlsLinkCtx[stage];
+    g_tlsLinkCtx[stage] = retained;
+    if (old) CFRelease(old);
 }
 
 GARNET_INTERNAL RDNA4LinkCtx *rdna4_lk_for(id<MTLFunction> fn) {
     if (!fn) return nil;
     for (uint32_t i = 0u; i < 4u; ++i) {
-        RDNA4LinkCtx *c = g_tlsLinkCtx[i];
+        if (!g_tlsLinkCtx[i]) continue;
+        RDNA4LinkCtx *c = (__bridge RDNA4LinkCtx *)g_tlsLinkCtx[i];
         if (c && c->fn == fn) return c;
     }
     return nil;
