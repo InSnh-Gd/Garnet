@@ -58,7 +58,7 @@
 #define GARNET_R_IOAccelEventMachineFast2_87 void
 #define GARNET_R_IOAccelDisplayMachine_269  bool
 #define GARNET_R_IOAccelDisplayMachine_270  bool
-#define GARNET_R_IOAccelDisplayPipe_267     IOReturn
+#define GARNET_R_IOAccelDisplayPipe_267     void *
 #define GARNET_R_IOAccelDisplayPipe_278     bool
 #define GARNET_R_IOAccelDisplayPipe_279     IOReturn
 #define GARNET_R_IOAccelMemoryMap_46        bool
