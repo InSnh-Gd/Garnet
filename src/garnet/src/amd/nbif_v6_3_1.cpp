@@ -1,641 +1,472 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  nbif_v6_3_1.cpp — port of Linux drivers/gpu/drm/amd/amdgpu/nbif_v6_3_1.c
-//  (AMD, MIT; see the licence excerpt and the full "Deviations from the
-//  reference" list at the top of nbif_v6_3_1.h).
-//
-//  Register offsets, BASE_IDX values and field layouts come from
-//  ref/linux-asic-reg/nbif_6_3_1_offset.h and nbif_6_3_1_sh_mask.h; those
-//  headers are the truth, not the comments in amdgpu_ip.h (two of which are
-//  wrong — see regRCC_DEV0_EPF2_STRAP2 in nbif_v6_3_1.h).
-//
+// NBIF v6.3.1 bring-up logic derived from AMD's MIT-licensed Linux kernel
+// implementation (drivers/gpu/drm/amd/amdgpu/nbif_v6_3_1.c, nbif_6_3_1_offset.h,
+// nbif_6_3_1_sh_mask.h; Copyright Advanced Micro Devices, Inc.).
+
 #include "nbif_v6_3_1.h"
 
 namespace amdgpu {
+
 namespace {
 
-// ---------------------------------------------------------------------------
-// Register plumbing
-// ---------------------------------------------------------------------------
-//
-// An NBIF register is (BASE_IDX, offset). Discovery gives us NBIO's six base
-// segments; the absolute dword index is base[BASE_IDX] + offset. BAR5 on this
-// card is 512 KiB (0x20000 dwords), so anything at or past that index must go
-// through the SMN index/data window instead of a direct MMIO access.
-
-struct NbifReg {
+struct NbifRegDesc {
     const char *name;
-    int         baseIdx;
+    uint32_t    baseIdx;
     uint32_t    offset;
 };
 
-struct NbifAddr {
-    uint32_t abs   { 0 };       // absolute dword index into the register space
-    bool     valid { false };   // discovery resolved this NBIO base segment
-    bool     bar5  { false };   // reachable by direct MMIO through BAR5
+constexpr NbifRegDesc kRegDoorbellAperEn {
+    "RCC_DOORBELL_APER_EN",
+    regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN_BASE_IDX,
+    regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN,
+};
+constexpr NbifRegDesc kRegSelfringBaseHigh {
+    "SELFRING_GPA_BASE_HIGH",
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH_BASE_IDX,
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH,
+};
+constexpr NbifRegDesc kRegSelfringBaseLow {
+    "SELFRING_GPA_BASE_LOW",
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW_BASE_IDX,
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW,
+};
+constexpr NbifRegDesc kRegSelfringCntl {
+    "SELFRING_GPA_CNTL",
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL_BASE_IDX,
+    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
+};
+constexpr NbifRegDesc kRegRemapHdpMem {
+    "REMAP_HDP_MEM_FLUSH_CNTL",
+    regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL_BASE_IDX,
+    regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL,
+};
+constexpr NbifRegDesc kRegRemapHdpReg {
+    "REMAP_HDP_REG_FLUSH_CNTL",
+    regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL_BASE_IDX,
+    regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL,
+};
+constexpr NbifRegDesc kRegStrap2 {
+    "RCC_DEV0_EPF2_STRAP2",
+    regRCC_DEV0_EPF2_STRAP2_BASE_IDX,
+    regRCC_DEV0_EPF2_STRAP2,
 };
 
-NbifAddr nbif_addr(const DeviceContext &dev, const NbifReg &r) {
-    NbifAddr a;
-    if (!dev.ip.isResolved(IPBlock::NBIO, r.baseIdx))
-        return a;
-    a.abs   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, r.baseIdx, r.offset);
-    a.valid = true;
-    a.bar5  = dev.rmmio != nullptr &&
-              ((uint64_t)a.abs * 4ull + 4ull) <= (uint64_t)dev.rmmioSize;
-    return a;
+constexpr NbifRegDesc kRegS2aEntry0 {
+    "S2A_DOORBELL_ENTRY_0",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL,
+};
+constexpr NbifRegDesc kRegS2aEntry2 {
+    "S2A_DOORBELL_ENTRY_2",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+};
+constexpr NbifRegDesc kRegS2aEntry3 {
+    "S2A_DOORBELL_ENTRY_3",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL,
+};
+constexpr NbifRegDesc kRegS2aEntry0Nbif410 {
+    "S2A_DOORBELL_ENTRY_0_nbif_4_10",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10,
+};
+constexpr NbifRegDesc kRegS2aEntry2Nbif410 {
+    "S2A_DOORBELL_ENTRY_2_nbif_4_10",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10,
+};
+constexpr NbifRegDesc kRegS2aEntry3Nbif410 {
+    "S2A_DOORBELL_ENTRY_3_nbif_4_10",
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10_BASE_IDX,
+    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10,
+};
+
+inline bool nbif_use_4_10_s2a(const DeviceContext &dev) {
+    const auto &v = dev.ip.version[static_cast<int>(IPBlock::NBIO)];
+    const uint32_t packed = (static_cast<uint32_t>(v.major) << 16) |
+                            (static_cast<uint32_t>(v.minor) << 8) |
+                            static_cast<uint32_t>(v.rev);
+    return packed >= ((7u << 16) | (11u << 8) | 4u);
 }
 
-uint32_t nbif_rd(const DeviceContext &dev, const NbifAddr &a) {
-    if (!a.valid) return 0xFFFFFFFFu;
-    return a.bar5 ? RREG32(dev, a.abs) : SMN_RREG32(dev, a.abs);
+inline bool nbif_is_6_3_1(const DeviceContext &dev) {
+    const auto &v = dev.ip.version[static_cast<int>(IPBlock::NBIO)];
+    return v.major == 6 && v.minor == 3 && v.rev == 1;
 }
 
-void nbif_wr(const DeviceContext &dev, const NbifAddr &a, uint32_t v) {
-    if (!a.valid) return;
-    if (a.bar5) WREG32(dev, a.abs, v);
-    else        SMN_WREG32(dev, a.abs, v);
-}
-
-// Resolve + log the address + read the pre-write value. false => the NBIO base
-// segment this register needs was never filled in by discovery.
-bool nbif_begin(const DeviceContext &dev, const NbifReg &r,
-                NbifAddr &a, uint32_t &before) {
-    a = nbif_addr(dev, r);
-    if (!a.valid) {
-        before = 0xFFFFFFFFu;
-        NBIF_LOG("%s: NBIO BASE_IDX %d unresolved in discovery -- skipped",
-                 r.name, r.baseIdx);
+inline bool nbif_resolve(const DeviceContext &dev, const NbifRegDesc &reg, uint32_t &absDword) {
+    if (!dev.ip.isResolved(IPBlock::NBIO, reg.baseIdx)) {
         return false;
     }
-    before = nbif_rd(dev, a);
-    NBIF_LOG("%s bidx=%d off=0x%04x abs=0x%08x byte=0x%llx via=%s: before=0x%08x",
-             r.name, r.baseIdx, r.offset, a.abs,
-             (unsigned long long)a.abs * 4ull, a.bar5 ? "BAR5" : "SMN", before);
+    absDword = SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, reg.baseIdx, reg.offset);
     return true;
 }
 
-// Write, read back, log, compare under checkMask.
-kern_return_t nbif_commit(const DeviceContext &dev, const NbifReg &r,
-                          const NbifAddr &a, uint32_t before,
-                          uint32_t value, uint32_t checkMask) {
-    nbif_wr(dev, a, value);
-    const uint32_t after = nbif_rd(dev, a);
-    const bool ok = (((after ^ value) & checkMask) == 0u);
-    NBIF_LOG("%s: 0x%08x -> wrote 0x%08x -> after=0x%08x (check 0x%08x) %s",
-             r.name, before, value, after, checkMask, ok ? "OK" : "MISMATCH");
-    return ok ? kIOReturnSuccess : kIOReturnIOError;
+inline bool nbif_in_bar5(const DeviceContext &dev, uint32_t absDword) {
+    return dev.rmmio != nullptr &&
+           (static_cast<uint64_t>(absDword) * 4ull + 4ull) <= static_cast<uint64_t>(dev.rmmioSize);
 }
 
-// nbif_v6_3_1.c switches to the `_nbif_4_10` register table (BASE_IDX 3) when
-// amdgpu_ip_version(adev, NBIO_HWIP, 0) >= IP_VERSION(7, 11, 4). Navi 48
-// reports NBIF 6.3.1, which is below that, so the direct BASE_IDX 2 table is
-// selected — but the branch is real, not hardcoded.
-bool nbif_use_4_10(const DeviceContext &dev) {
-    const IPVersion v = dev.ip.getVersion(IPBlock::NBIO);
-    const uint32_t pack = ((uint32_t)v.major << 16) |
-                          ((uint32_t)v.minor << 8) | (uint32_t)v.rev;
-    const uint32_t v7_11_4 = (7u << 16) | (11u << 8) | 4u;
-    return pack >= v7_11_4;
+inline uint32_t nbif_read_raw(const DeviceContext &dev, uint32_t absDword) {
+    return nbif_in_bar5(dev, absDword) ? RREG32(dev, absDword) : SMN_RREG32(dev, absDword);
 }
 
-// Decode one S2A_DOORBELL_ENTRY_x_CTRL word. The bit layout is identical for
-// every port, so entry 0's field names stand in for all of them.
-void nbif_log_s2a(const char *what, uint32_t v) {
-    NBIF_LOG("  %s = 0x%08x: ENABLE=%u AWID=0x%x FENCE=%u RANGE_OFFSET=0x%x "
-             "RANGE_SIZE=0x%x 64BIT_DIS=%u DEDUCT=%u DROP=%u AWADDR_31_28=0x%x",
-             what, v,
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_ENABLE),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_AWID),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_FENCE_ENABLE),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_RANGE_OFFSET),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_RANGE_SIZE),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_64BIT_SUPPORT_DIS),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_NEED_DEDUCT_RANGE_OFFSET),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_DROP_EN),
-             REG_GET_FIELD(v, GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, S2A_DOORBELL_PORT0_AWADDR_31_28_VALUE));
+inline void nbif_write_raw(const DeviceContext &dev, uint32_t absDword, uint32_t value) {
+    if (nbif_in_bar5(dev, absDword)) {
+        WREG32(dev, absDword, value);
+    } else {
+        SMN_WREG32(dev, absDword, value);
+    }
 }
 
-NbifReg nbif_s2a_entry0(const DeviceContext &dev) {
-    if (nbif_use_4_10(dev))
-        return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10",
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10_BASE_IDX,
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_nbif_4_10 };
-    return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL",
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL_BASE_IDX,
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL };
-}
-NbifReg nbif_s2a_entry2(const DeviceContext &dev) {
-    if (nbif_use_4_10(dev))
-        return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10",
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10_BASE_IDX,
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10 };
-    return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL",
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_BASE_IDX,
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL };
-}
-NbifReg nbif_s2a_entry3(const DeviceContext &dev) {
-    if (nbif_use_4_10(dev))
-        return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10",
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10_BASE_IDX,
-                        regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10 };
-    return NbifReg{ "GDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL",
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_BASE_IDX,
-                    regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL };
+kern_return_t nbif_commit(const DeviceContext &dev, const NbifRegDesc &reg, uint32_t absDword,
+                          uint32_t before, uint32_t written, uint32_t verifyMask,
+                          uint32_t *afterOut = nullptr) {
+    nbif_write_raw(dev, absDword, written);
+    const uint32_t after = nbif_read_raw(dev, absDword);
+    if (afterOut) {
+        *afterOut = after;
+    }
+    if (((after ^ written) & verifyMask) != 0u) {
+        NBIF_LOG("%s @ %#x verify mismatch: before=%#010x wrote=%#010x read=%#010x mask=%#010x",
+                 reg.name, absDword, before, written, after, verifyMask);
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
 }
 
-constexpr NbifReg kRegDoorbellAperEn = {
-    "RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN",
-    regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN_BASE_IDX,
-    regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN
-};
-constexpr NbifReg kRegSelfringCntl = {
-    "BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL",
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL_BASE_IDX,
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL
-};
-constexpr NbifReg kRegSelfringBaseLow = {
-    "BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW",
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW_BASE_IDX,
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW
-};
-constexpr NbifReg kRegSelfringBaseHigh = {
-    "BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH",
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH_BASE_IDX,
-    regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH
-};
-constexpr NbifReg kRegRemapHdpMem = {
-    "BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL",
-    regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL_BASE_IDX,
-    regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL
-};
-constexpr NbifReg kRegRemapHdpReg = {
-    "BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL",
-    regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL_BASE_IDX,
-    regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL
-};
-constexpr NbifReg kRegStrap2 = {
-    "RCC_DEV0_EPF2_STRAP2",
-    regRCC_DEV0_EPF2_STRAP2_BASE_IDX,
-    regRCC_DEV0_EPF2_STRAP2
-};
+} // namespace
 
-} // anonymous namespace
-
-// ---------------------------------------------------------------------------
-// 1. Doorbell aperture enable
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:309):
-//     WREG32_FIELD15_PREREG(NBIO, 0, RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN,
-//                           BIF_DOORBELL_APER_EN, enable ? 1 : 0);
-// WREG32_FIELD15_PREREG is a read-modify-write of that one bit.
+// 1. Master BAR2 doorbell aperture decode enable
 kern_return_t nbif_v6_3_1_enable_doorbell_aperture(DeviceContext &dev, bool enable) {
-    NbifAddr a;
-    uint32_t before = 0;
-    if (!nbif_begin(dev, kRegDoorbellAperEn, a, before))
+    uint32_t abs = 0;
+    if (!nbif_resolve(dev, kRegDoorbellAperEn, abs)) {
+        NBIF_LOG("enable_doorbell_aperture: NBIO BASE_IDX 2 unresolved");
         return kIOReturnNoDevice;
+    }
+
+    const uint32_t before = nbif_read_raw(dev, abs);
     if (before == 0xFFFFFFFFu) {
-        NBIF_LOG("enable_doorbell_aperture: pre-read is all-ones (no response) "
-                 "-- refusing the read-modify-write");
+        NBIF_LOG("enable_doorbell_aperture: dead-bus pre-read 0xFFFFFFFF");
         return kIOReturnIOError;
     }
 
-    const uint32_t value = REG_SET_FIELD(before,
-                                         RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN,
-                                         BIF_DOORBELL_APER_EN, enable ? 1u : 0u);
-    const kern_return_t kr =
-        nbif_commit(dev, kRegDoorbellAperEn, a, before, value,
-                    RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN__BIF_DOORBELL_APER_EN_MASK);
-    NBIF_LOG("enable_doorbell_aperture(%s): BIF_DOORBELL_APER_EN now %u",
-             enable ? "true" : "false",
-             REG_GET_FIELD(nbif_rd(dev, a), RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN,
-                           BIF_DOORBELL_APER_EN));
+    const uint32_t val = REG_SET_FIELD(before, RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN,
+                                       BIF_DOORBELL_APER_EN, enable ? 1u : 0u);
+    uint32_t after = 0;
+    const kern_return_t kr = nbif_commit(
+        dev, kRegDoorbellAperEn, abs, before, val,
+        RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN__BIF_DOORBELL_APER_EN_MASK, &after);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("doorbell aperture %s (before=%#010x after=%#010x)",
+                 enable ? "enabled" : "disabled", before, after);
+    }
     return kr;
 }
 
-// ---------------------------------------------------------------------------
-// 2. Self-ring doorbell aperture
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:316):
-//     u32 tmp = 0;
-//     if (enable) {
-//         tmp = REG_SET_FIELD(tmp, ..., DOORBELL_SELFRING_GPA_APER_EN,   1) |
-//               REG_SET_FIELD(tmp, ..., DOORBELL_SELFRING_GPA_APER_MODE, 1) |
-//               REG_SET_FIELD(tmp, ..., DOORBELL_SELFRING_GPA_APER_SIZE, 0);
-//         WREG32 ..._BASE_LOW,  lower_32_bits(adev->doorbell.base);
-//         WREG32 ..._BASE_HIGH, upper_32_bits(adev->doorbell.base);
-//     }
-//     WREG32 ..._CNTL, tmp;              // written in both directions
-//
-// Each REG_SET_FIELD folds into tmp == 0, so the enabled CNTL word is
-// 0x1 | 0x2 | 0x0 == 0x3: EN=1, MODE=1 (GPA mode), SIZE=0.
-// adev->doorbell.base is the BAR2 *physical* address; we take it as bar2Phys.
+// 2. Doorbell self-ring GPA aperture
 kern_return_t nbif_v6_3_1_enable_doorbell_selfring_aperture(DeviceContext &dev,
                                                             bool enable,
                                                             uint64_t bar2Phys) {
-    NBIF_LOG("enable_doorbell_selfring_aperture(%s): bar2Phys=0x%llx "
-             "bar2Size=%llu KiB bar2Mapped=%s",
-             enable ? "true" : "false", (unsigned long long)bar2Phys,
-             (unsigned long long)(dev.bar2Size >> 10),
-             dev.bar2 ? "yes" : "no");
-
-    if (enable && bar2Phys == 0) {
-        NBIF_LOG("enable_doorbell_selfring_aperture: bar2Phys is 0 -- refusing "
-                 "to point the self-ring aperture at physical address 0");
+    if (enable && bar2Phys == 0ull) {
+        NBIF_LOG("enable_doorbell_selfring_aperture: refusing enable with bar2Phys=0");
         return kIOReturnBadArgument;
     }
 
-    kern_return_t kr = kIOReturnSuccess;
+    uint32_t aLow = 0, aHigh = 0, aCntl = 0;
+    if (!nbif_resolve(dev, kRegSelfringBaseLow, aLow) ||
+        !nbif_resolve(dev, kRegSelfringBaseHigh, aHigh) ||
+        !nbif_resolve(dev, kRegSelfringCntl, aCntl)) {
+        NBIF_LOG("enable_doorbell_selfring_aperture: NBIO BASE_IDX 2 unresolved");
+        return kIOReturnNoDevice;
+    }
 
+    kern_return_t kr = kIOReturnSuccess;
     if (enable) {
-        // BASE_LOW / BASE_HIGH first, as upstream does, so the aperture is
-        // fully described before CNTL turns it on.
-        NbifAddr aLow;
-        uint32_t beforeLow = 0;
-        if (!nbif_begin(dev, kRegSelfringBaseLow, aLow, beforeLow))
-            return kIOReturnNoDevice;
-        const uint32_t low = (uint32_t)(bar2Phys & 0xFFFFFFFFull);
-        NBIF_LOG("enable_doorbell_selfring_aperture: writing BASE_LOW %#010x (BAR2 phys %#llx; the high half is written next)", low, (unsigned long long)bar2Phys);   // 0.0.663 (ReBAR item 7)
-        kern_return_t k = nbif_commit(dev, kRegSelfringBaseLow, aLow, beforeLow, low,
-                                      0xFFFFFFFFu);
+        const uint32_t low = static_cast<uint32_t>(bar2Phys & 0xFFFFFFFFull);
+        const uint32_t high = static_cast<uint32_t>(bar2Phys >> 32);
+
+        const uint32_t beforeLow = nbif_read_raw(dev, aLow);
+        NBIF_LOG("selfring: writing BASE_LOW %#010x (was %#010x)", low, beforeLow);
+        kern_return_t k = nbif_commit(dev, kRegSelfringBaseLow, aLow, beforeLow, low, 0xFFFFFFFFu);
         if (k != kIOReturnSuccess) kr = k;
 
-        NbifAddr aHigh;
-        uint32_t beforeHigh = 0;
-        if (!nbif_begin(dev, kRegSelfringBaseHigh, aHigh, beforeHigh))
-            return kIOReturnNoDevice;
-        const uint32_t high = (uint32_t)(bar2Phys >> 32);
-        NBIF_LOG("enable_doorbell_selfring_aperture: writing BASE_HIGH %#010x%s", high, high != 0u ? " (NON-ZERO: BAR2 is above 4 GiB; first time this value is written on hardware)" : " (BAR2 is below 4 GiB)");   // 0.0.663 (ReBAR item 7)
-        k = nbif_commit(dev, kRegSelfringBaseHigh, aHigh, beforeHigh, high,
-                        0xFFFFFFFFu);
+        const uint32_t beforeHigh = nbif_read_raw(dev, aHigh);
+        NBIF_LOG("selfring: writing BASE_HIGH %#010x (was %#010x)", high, beforeHigh);
+        k = nbif_commit(dev, kRegSelfringBaseHigh, aHigh, beforeHigh, high, 0xFFFFFFFFu);
         if (k != kIOReturnSuccess) kr = k;
     }
 
-    // 0.0.664 (F2): the aperture is switched ON only when BASE_LOW and BASE_HIGH both read back what was written. A mismatch writes CNTL = 0 (off) and returns the error: an aperture
-    // that points at a half-written address must never be enabled.
+    const uint32_t beforeCntl = nbif_read_raw(dev, aCntl);
+    uint32_t tmp = 0u;
     const bool selfringOn = enable && kr == kIOReturnSuccess;
-    if (enable && !selfringOn)
-        NBIF_LOG("enable_doorbell_selfring_aperture: BASE_LOW / BASE_HIGH did not read back (%#x) -- NOT enabling the self-ring aperture (CNTL = 0)", (unsigned)kr);
-    uint32_t tmp = 0;
     if (selfringOn) {
         tmp = REG_SET_FIELD(tmp, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
-                            DOORBELL_SELFRING_GPA_APER_EN, 1u) |
-              REG_SET_FIELD(tmp, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
-                            DOORBELL_SELFRING_GPA_APER_MODE, 1u) |
-              REG_SET_FIELD(tmp, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
+                            DOORBELL_SELFRING_GPA_APER_EN, 1u);
+        tmp = REG_SET_FIELD(tmp, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
+                            DOORBELL_SELFRING_GPA_APER_MODE, 1u);
+        tmp = REG_SET_FIELD(tmp, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
                             DOORBELL_SELFRING_GPA_APER_SIZE, 0u);
+    } else if (enable) {
+        NBIF_LOG("selfring: base readback failed (%#x), NOT enabling the self-ring aperture (CNTL = 0)",
+                 static_cast<unsigned>(kr));
     }
 
-    NbifAddr aCntl;
-    uint32_t beforeCntl = 0;
-    if (!nbif_begin(dev, kRegSelfringCntl, aCntl, beforeCntl))
-        return kIOReturnNoDevice;
-
-    constexpr uint32_t kCntlDefined =
+    constexpr uint32_t kCntlVerifyMask =
         BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL__DOORBELL_SELFRING_GPA_APER_EN_MASK |
         BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL__DOORBELL_SELFRING_GPA_APER_MODE_MASK |
         BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL__DOORBELL_SELFRING_GPA_APER_SIZE_MASK;
-
-    const kern_return_t kCntl =
-        nbif_commit(dev, kRegSelfringCntl, aCntl, beforeCntl, tmp, kCntlDefined);
-    if (kCntl != kIOReturnSuccess) kr = kCntl;
-
-    const uint32_t rb = nbif_rd(dev, aCntl);
-    NBIF_LOG("  SELFRING_GPA_APER_CNTL = 0x%08x: EN=%u MODE=%u SIZE=0x%x", rb,
-             REG_GET_FIELD(rb, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
-                           DOORBELL_SELFRING_GPA_APER_EN),
-             REG_GET_FIELD(rb, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
-                           DOORBELL_SELFRING_GPA_APER_MODE),
-             REG_GET_FIELD(rb, BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
-                           DOORBELL_SELFRING_GPA_APER_SIZE));
+    uint32_t afterCntl = 0;
+    const kern_return_t cntlKr = nbif_commit(dev, kRegSelfringCntl, aCntl, beforeCntl, tmp,
+                                             kCntlVerifyMask, &afterCntl);
+    if (kr == kIOReturnSuccess) {
+        kr = cntlKr;
+    }
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("selfring aperture %s (bar2=%#llx cntl=%#010x)",
+                 enable ? "enabled" : "disabled",
+                 static_cast<unsigned long long>(bar2Phys), afterCntl);
+    }
     return kr;
 }
 
-// ---------------------------------------------------------------------------
-// 3. GC doorbell routing
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:297) writes two bare literals:
-//     WREG32_SOC15(NBIO, 0, regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL, 0x30000007);
-//     WREG32_SOC15(NBIO, 0, regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL, 0x3000000d);
-// Decoded (see nbif_v6_3_1.h): entry 0 = ENABLE 1 / AWID 0x3 / AWADDR_31_28 0x3
-// (GFX + HQD doorbells), entry 3 = ENABLE 1 / AWID 0x6 / AWADDR_31_28 0x3
-// (MES + compute doorbells). Every other field is 0 in both, including
-// RANGE_OFFSET and RANGE_SIZE — these two ports route by AWID and the per-ring
-// window is enforced engine-side by CP_RB_DOORBELL_RANGE_LOWER/UPPER.
+// 3. GC doorbell routing (S2A entries 0 and 3)
 kern_return_t nbif_v6_3_1_gc_doorbell_init(DeviceContext &dev) {
-    const IPVersion v = dev.ip.getVersion(IPBlock::NBIO);
-    NBIF_LOG("gc_doorbell_init: NBIO/NBIF version %u.%u.%u -> %s register table",
-             (unsigned)v.major, (unsigned)v.minor, (unsigned)v.rev,
-             nbif_use_4_10(dev) ? "_nbif_4_10 (BASE_IDX 3)" : "direct (BASE_IDX 2)");
+    const bool use410 = nbif_use_4_10_s2a(dev);
+    const NbifRegDesc &r0 = use410 ? kRegS2aEntry0Nbif410 : kRegS2aEntry0;
+    const NbifRegDesc &r3 = use410 ? kRegS2aEntry3Nbif410 : kRegS2aEntry3;
 
-    const NbifReg e0 = nbif_s2a_entry0(dev);
-    const NbifReg e3 = nbif_s2a_entry3(dev);
+    uint32_t a0 = 0, a3 = 0;
+    if (!nbif_resolve(dev, r0, a0) || !nbif_resolve(dev, r3, a3)) {
+        NBIF_LOG("gc_doorbell_init: NBIO BASE_IDX %u unresolved", r0.baseIdx);
+        return kIOReturnNoDevice;
+    }
 
-    kern_return_t kr = kIOReturnSuccess;
+    const uint32_t before0 = nbif_read_raw(dev, a0);
+    uint32_t after0 = 0;
+    kern_return_t kr = nbif_commit(dev, r0, a0, before0, NBIF_V6_3_1_GC_DOORBELL_ENTRY_0_VALUE,
+                                   0xFFFFFFFFu, &after0);
+    if (kr != kIOReturnSuccess) {
+        return kr;
+    }
 
-    NbifAddr a0;
-    uint32_t before0 = 0;
-    if (!nbif_begin(dev, e0, a0, before0)) return kIOReturnNoDevice;
-    nbif_log_s2a("ENTRY_0 before", before0);
-    kern_return_t k = nbif_commit(dev, e0, a0, before0,
-                                  NBIF_V6_3_1_GC_DOORBELL_ENTRY_0_VALUE, 0xFFFFFFFFu);
-    nbif_log_s2a("ENTRY_0 after ", nbif_rd(dev, a0));
-    if (k != kIOReturnSuccess) kr = k;
-
-    NbifAddr a3;
-    uint32_t before3 = 0;
-    if (!nbif_begin(dev, e3, a3, before3)) return kIOReturnNoDevice;
-    nbif_log_s2a("ENTRY_3 before", before3);
-    k = nbif_commit(dev, e3, a3, before3,
-                    NBIF_V6_3_1_GC_DOORBELL_ENTRY_3_VALUE, 0xFFFFFFFFu);
-    nbif_log_s2a("ENTRY_3 after ", nbif_rd(dev, a3));
-    if (k != kIOReturnSuccess) kr = k;
-
+    const uint32_t before3 = nbif_read_raw(dev, a3);
+    uint32_t after3 = 0;
+    kr = nbif_commit(dev, r3, a3, before3, NBIF_V6_3_1_GC_DOORBELL_ENTRY_3_VALUE,
+                     0xFFFFFFFFu, &after3);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("gc doorbell init (%s): entry0=%#010x entry3=%#010x",
+                 use410 ? "nbif_4_10" : "nbif_6_3_1", after0, after3);
+    }
     return kr;
 }
 
-// ---------------------------------------------------------------------------
-// 4. SDMA doorbell range
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:153). The entire body is inside `if (instance == 0)`,
-// and sdma_v7_0.c:559 only calls it for i == 0, so there is no SDMA1 entry on
-// NBIF 6.3.1: both SDMA engines are covered by S2A entry 2's
-// [RANGE_OFFSET, RANGE_OFFSET + RANGE_SIZE) window (sdma_v7_0.c passes
-// doorbell_size = doorbell_index.sdma_doorbell_range * sdma.num_instances).
-//
-//     ENABLE            = 1
-//     AWID              = 0xe
-//     RANGE_OFFSET      = doorbell_index
-//     RANGE_SIZE        = doorbell_size
-//     AWADDR_31_28_VALUE= 0x3
-// and when !use_doorbell only RANGE_SIZE is cleared (ENABLE is left alone).
+// 4. SDMA doorbell routing (S2A entry 2 covers all SDMA instances on NBIF 6.3.1)
 kern_return_t nbif_v6_3_1_sdma_doorbell_range(DeviceContext &dev, int instance,
-                                              bool use_doorbell,
-                                              int doorbell_index,
-                                              int doorbell_size) {
+                                              bool useDoorbell, int doorbellIndex,
+                                              int doorbellSize) {
     if (instance != 0) {
-        NBIF_LOG("sdma_doorbell_range: instance %d ignored -- nbif_v6_3_1 "
-                 "programs S2A entry 2 for instance 0 only (upstream); entry 2's "
-                 "RANGE covers every SDMA engine", instance);
         return kIOReturnSuccess;
     }
 
-    const NbifReg e2 = nbif_s2a_entry2(dev);
-    NbifAddr a2;
-    uint32_t before = 0;
-    if (!nbif_begin(dev, e2, a2, before)) return kIOReturnNoDevice;
-    nbif_log_s2a("ENTRY_2 before", before);
+    const bool use410 = nbif_use_4_10_s2a(dev);
+    const NbifRegDesc &r2 = use410 ? kRegS2aEntry2Nbif410 : kRegS2aEntry2;
+    uint32_t a2 = 0;
+    if (!nbif_resolve(dev, r2, a2)) {
+        NBIF_LOG("sdma_doorbell_range: NBIO BASE_IDX %u unresolved", r2.baseIdx);
+        return kIOReturnNoDevice;
+    }
 
+    const uint32_t before = nbif_read_raw(dev, a2);
     if (before == 0xFFFFFFFFu) {
-        NBIF_LOG("sdma_doorbell_range: pre-read is all-ones (no response) -- "
-                 "refusing the read-modify-write");
+        NBIF_LOG("sdma_doorbell_range: dead-bus pre-read 0xFFFFFFFF");
         return kIOReturnIOError;
     }
 
-    uint32_t doorbell_range = before;
-    if (use_doorbell) {
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_ENABLE, 0x1u);
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_AWID,
-                                       NBIF_V6_3_1_SDMA0_AWID);
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_RANGE_OFFSET,
-                                       (uint32_t)doorbell_index);
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_RANGE_SIZE,
-                                       (uint32_t)doorbell_size);
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_AWADDR_31_28_VALUE,
-                                       NBIF_V6_3_1_SDMA0_AWADDR_31_28);
+    uint32_t val = before;
+    if (useDoorbell) {
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_ENABLE, 1u);
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_AWID, NBIF_V6_3_1_SDMA0_AWID);
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_RANGE_OFFSET,
+                            static_cast<uint32_t>(doorbellIndex));
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_RANGE_SIZE,
+                            static_cast<uint32_t>(doorbellSize));
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_AWADDR_31_28_VALUE,
+                            NBIF_V6_3_1_SDMA0_AWADDR_31_28);
     } else {
-        doorbell_range = REG_SET_FIELD(doorbell_range,
-                                       GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
-                                       S2A_DOORBELL_PORT2_RANGE_SIZE, 0u);
+        val = REG_SET_FIELD(val, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+                            S2A_DOORBELL_PORT2_RANGE_SIZE, 0u);
     }
 
-    NBIF_LOG("sdma_doorbell_range: instance 0 use_doorbell=%s index=0x%x size=0x%x",
-             use_doorbell ? "true" : "false", (unsigned)doorbell_index,
-             (unsigned)doorbell_size);
-    const kern_return_t kr =
-        nbif_commit(dev, e2, a2, before, doorbell_range, 0xFFFFFFFFu);
-    nbif_log_s2a("ENTRY_2 after ", nbif_rd(dev, a2));
+    uint32_t after = 0;
+    const kern_return_t kr = nbif_commit(dev, r2, a2, before, val, 0xFFFFFFFFu, &after);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("sdma doorbell range %s (off=%d size=%d entry2=%#010x)",
+                 useDoorbell ? "enabled" : "disabled", doorbellIndex, doorbellSize, after);
+    }
     return kr;
 }
 
-kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance, bool enable) {
-    if (instance > 1) return kIOReturnBadArgument;
-    const auto version = dev.ip.getVersion(IPBlock::NBIO);
-    if (version.major != 6 || version.minor != 3 || version.rev != 1) return kIOReturnUnsupported;
-    const NbifReg entry{instance == 0 ? "S2A_DOORBELL_ENTRY_4" : "S2A_DOORBELL_ENTRY_5", 2, 0x01cfu + instance};
-    NbifAddr address;
-    uint32_t before;
-    if (!nbif_begin(dev, entry, address, before)) return kIOReturnNoDevice;
-    if (before == UINT32_MAX) return kIOReturnIOError;
-
-    constexpr uint32_t sizeMask = 0x01fe0000u;
-    constexpr uint32_t routeMask = 0xf1ffffbfu;
-    const uint32_t aw = instance == 0 ? 4u : 7u;
-    const uint32_t window = nbif_vcn_doorbell(instance) - 2;
-    const uint32_t fields = (aw << 28) | (8u << 17) | (window << 7) | (aw << 1) | 1u;
-    return enable ? nbif_commit(dev, entry, address, before, (before & ~routeMask) | fields, routeMask)
-                  : nbif_commit(dev, entry, address, before, before & ~sizeMask, sizeMask);
-}
-
-// ---------------------------------------------------------------------------
-// 5. HDP flush-register remap
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:135):
-//     WREG32_SOC15(NBIO, 0, regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL,
-//                  adev->rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL);
-//     WREG32_SOC15(NBIO, 0, regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL,
-//                  adev->rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_REG_FLUSH_CNTL);
-// with rmmio_remap.reg_offset = MMIO_REG_HOLE_OFFSET = 0x80000 - PAGE_SIZE
-// (nbif_v6_3_1_set_reg_remap, called from soc24_common_early_init). PAGE_SIZE
-// is 4096 on x86_64 macOS, so the values are 0x0007F000 and 0x0007F004: the
-// last 4 KiB page of the 512 KiB register BAR, which is the architectural MMIO
-// register hole and therefore collides with no real register block.
-//
-// The register's only field is ADDRESS at bits 18:2, i.e. it stores the BAR5
-// byte offset with bits 1:0 implied zero, which is why Linux writes the byte
-// offset directly instead of going through REG_SET_FIELD.
-kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev) {
-    const uint32_t hole    = NBIF_V6_3_1_MMIO_REG_HOLE_OFFSET;
-    const uint32_t memVal  = hole + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL;
-    const uint32_t regVal  = hole + KFD_MMIO_REMAP_HDP_REG_FLUSH_CNTL;
-
-    NBIF_LOG("remap_hdp_registers: MMIO_REG_HOLE_OFFSET=0x%08x (0x80000 - 4096), "
-             "MEM_FLUSH<-0x%08x REG_FLUSH<-0x%08x; rmmio=%s rmmioSize=%llu bytes",
-             hole, memVal, regVal, dev.rmmio ? "mapped" : "null",
-             (unsigned long long)dev.rmmioSize);
-
-    if ((uint64_t)hole + 8ull > (uint64_t)dev.rmmioSize) {
-        // Not fatal: the hardware BAR really is 512 KiB, we just did not map all
-        // of it, so amdgpu_hdp_flush()'s own bounds check would drop the write.
-        NBIF_LOG("remap_hdp_registers: WARNING remap window 0x%08x is outside the "
-                 "mapped register window (%llu bytes) -- later HDP flushes will "
-                 "be dropped by the bounds check in amdgpu_hdp_flush",
-                 hole, (unsigned long long)dev.rmmioSize);
-    } else {
-        // Probe: whatever is in the hole today. A real register block here
-        // would be a reason not to use Linux's offset.
-        NBIF_LOG("remap_hdp_registers: BAR5+0x%08x currently reads 0x%08x, "
-                 "BAR5+0x%08x reads 0x%08x (expect 0/~0 for an unused hole)",
-                 memVal, RREG32(dev, memVal / 4u),
-                 regVal, RREG32(dev, regVal / 4u));
+// 5. VCN 5.0 doorbell routing (S2A entries 4 and 5 on NBIF 6.3.1)
+kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance,
+                                             bool useDoorbell) {
+    if (instance > 1u) {
+        return kIOReturnBadArgument;
+    }
+    if (!nbif_is_6_3_1(dev)) {
+        return kIOReturnUnsupported;
     }
 
-    kern_return_t kr = kIOReturnSuccess;
-
-    NbifAddr aMem;
-    uint32_t beforeMem = 0;
-    if (!nbif_begin(dev, kRegRemapHdpMem, aMem, beforeMem))
+    const NbifRegDesc reg {
+        instance == 0u ? "S2A_DOORBELL_ENTRY_4" : "S2A_DOORBELL_ENTRY_5",
+        2u,
+        regGDC_S2A0_S2A_DOORBELL_ENTRY_4_CTRL + instance,
+    };
+    uint32_t abs = 0;
+    if (!nbif_resolve(dev, reg, abs)) {
+        NBIF_LOG("vcn_doorbell_range: NBIO BASE_IDX 2 unresolved");
         return kIOReturnNoDevice;
-    kern_return_t k = nbif_commit(dev, kRegRemapHdpMem, aMem, beforeMem, memVal,
-                                  BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL__ADDRESS_MASK);
-    if (k != kIOReturnSuccess) kr = k;
+    }
+
+    const uint32_t before = nbif_read_raw(dev, abs);
+    if (before == 0xFFFFFFFFu) {
+        NBIF_LOG("vcn_doorbell_range: dead-bus pre-read 0xFFFFFFFF");
+        return kIOReturnIOError;
+    }
+
+    constexpr uint32_t kVcnEnableMask  = 0xF1FFFFBFu;
+    constexpr uint32_t kVcnDisableMask = 0x01FE0000u;
+
+    uint32_t val = before;
+    uint32_t verifyMask = kVcnDisableMask;
+    if (useDoorbell) {
+        const uint32_t routeId = (instance == 0u) ? 4u : 7u;
+        const uint32_t winStart = nbif_vcn_doorbell(instance) - 2u;
+        constexpr uint32_t kWinSize = 8u;
+        const uint32_t encoded =
+            1u |
+            ((routeId & 0x1Fu) << 1) |
+            ((winStart & 0x3FFu) << 7) |
+            ((kWinSize & 0xFFu) << 17) |
+            ((routeId & 0xFu) << 28);
+        val = (before & ~kVcnEnableMask) | (encoded & kVcnEnableMask);
+        verifyMask = kVcnEnableMask;
+    } else {
+        val = before & ~kVcnDisableMask;
+    }
+
+    uint32_t after = 0;
+    const kern_return_t kr = nbif_commit(dev, reg, abs, before, val, verifyMask, &after);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("vcn%u doorbell range %s (entry%u=%#010x)",
+                 instance, useDoorbell ? "enabled" : "disabled", 4u + instance, after);
+    }
+    return kr;
+}
+
+// 6. HDP flush register remapping into architectural MMIO hole
+kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev) {
+    uint32_t aMem = 0, aReg = 0;
+    if (!nbif_resolve(dev, kRegRemapHdpMem, aMem) ||
+        !nbif_resolve(dev, kRegRemapHdpReg, aReg)) {
+        NBIF_LOG("remap_hdp_registers: NBIO BASE_IDX 2 unresolved");
+        return kIOReturnNoDevice;
+    }
+
+    const uint32_t memVal = NBIF_V6_3_1_MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL;
+    const uint32_t regVal = NBIF_V6_3_1_MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_REG_FLUSH_CNTL;
+
+    const uint32_t beforeMem = nbif_read_raw(dev, aMem);
+    uint32_t afterMem = 0;
+    kern_return_t kr = nbif_commit(dev, kRegRemapHdpMem, aMem, beforeMem, memVal,
+                                   BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL__ADDRESS_MASK, &afterMem);
     amdgpu_hdp_flush_invalidate_cache(dev);
-
-    NbifAddr aReg;
-    uint32_t beforeReg = 0;
-    if (!nbif_begin(dev, kRegRemapHdpReg, aReg, beforeReg))
-        return kIOReturnNoDevice;
-    k = nbif_commit(dev, kRegRemapHdpReg, aReg, beforeReg, regVal,
-                    BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL__ADDRESS_MASK);
-    if (k != kIOReturnSuccess) kr = k;
-
     if (kr != kIOReturnSuccess) {
-        NBIF_LOG("remap_hdp_registers: readback mismatch. 0x012d/BASE_IDX 2 is "
-                 "confirmed against nbif_6_3_1_offset.h:1501 and nbif_v6_3_1.c's "
-                 "IP_VERSION(7,11,5) alias resolves to the same address, so there "
-                 "is no other offset to try -- the register is not responding on "
-                 "this path");
+        return kr;
+    }
+
+    const uint32_t beforeReg = nbif_read_raw(dev, aReg);
+    uint32_t afterReg = 0;
+    kr = nbif_commit(dev, kRegRemapHdpReg, aReg, beforeReg, regVal,
+                     BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL__ADDRESS_MASK, &afterReg);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("hdp remap configured (mem=%#010x reg=%#010x)", afterMem, afterReg);
     }
     return kr;
 }
 
 uint32_t nbif_v6_3_1_read_hdp_remap(DeviceContext &dev) {
-    const NbifAddr a = nbif_addr(dev, kRegRemapHdpMem);
-    const uint32_t v = nbif_rd(dev, a);
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        NBIF_LOG("read_hdp_remap: %s bidx=%d off=0x%04x abs=0x%08x via=%s = 0x%08x",
-                 kRegRemapHdpMem.name, kRegRemapHdpMem.baseIdx,
-                 kRegRemapHdpMem.offset, a.abs,
-                 a.valid ? (a.bar5 ? "BAR5" : "SMN") : "unresolved", v);
+    uint32_t aMem = 0;
+    if (!nbif_resolve(dev, kRegRemapHdpMem, aMem)) {
+        return 0xFFFFFFFFu;
     }
-    return v;
+    const uint32_t val = nbif_read_raw(dev, aMem);
+    static volatile uint32_t sLogged = 0;
+    if (__atomic_exchange_n(&sLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        NBIF_LOG("hdp mem flush remap=%#010x", val);
+    }
+    return val;
 }
 
-// ---------------------------------------------------------------------------
-// 6. init_registers
-// ---------------------------------------------------------------------------
-//
-// Linux (nbif_v6_3_1.c:480):
-//     data  = RREG32_SOC15(NBIO, 0, regRCC_DEV0_EPF2_STRAP2);
-//     data &= ~RCC_DEV0_EPF2_STRAP2__STRAP_NO_SOFT_RESET_DEV0_F2_MASK;
-//     WREG32_SOC15(NBIO, 0, regRCC_DEV0_EPF2_STRAP2, data);
-//
-// The register DOES exist in nbif_6_3_1_offset.h (line 6985) but at 0xd102 /
-// BASE_IDX 5 with the mask at bit 7 — not 0x009A / BASE_IDX 2 / bit 1 as the
-// comment in amdgpu_ip.h says. BASE_IDX 5 puts the absolute dword index far
-// past BAR5's 0x20000 dwords, so the access goes through SMN_RREG32 /
-// SMN_WREG32; nbif_addr() picks that automatically and the log says which.
+// 7. Clear STRAP_NO_SOFT_RESET_DEV0_F2 via SMN
 kern_return_t nbif_v6_3_1_init_registers(DeviceContext &dev) {
-    NbifAddr a;
-    uint32_t before = 0;
-    if (!nbif_begin(dev, kRegStrap2, a, before)) {
-        NBIF_LOG("init_registers: skipped (NBIO BASE_IDX %d unresolved)",
-                 kRegStrap2.baseIdx);
+    uint32_t aStrap = 0;
+    if (!nbif_resolve(dev, kRegStrap2, aStrap)) {
+        NBIF_LOG("init_registers: NBIO BASE_IDX 5 unresolved");
         return kIOReturnNoDevice;
     }
+
+    const uint32_t before = nbif_read_raw(dev, aStrap);
     if (before == 0xFFFFFFFFu) {
-        NBIF_LOG("init_registers: RCC_DEV0_EPF2_STRAP2 pre-read is all-ones "
-                 "(no response via %s) -- skipping the strap clear rather than "
-                 "writing garbage into a strap register", a.bar5 ? "BAR5" : "SMN");
+        NBIF_LOG("init_registers: dead-bus STRAP2 pre-read 0xFFFFFFFF");
         return kIOReturnIOError;
     }
 
-    const uint32_t value =
-        before & ~(uint32_t)RCC_DEV0_EPF2_STRAP2__STRAP_NO_SOFT_RESET_DEV0_F2_MASK;
-    NBIF_LOG("init_registers: clearing STRAP_NO_SOFT_RESET_DEV0_F2 (bit 7, "
-             "mask 0x%08x); was %u",
-             (uint32_t)RCC_DEV0_EPF2_STRAP2__STRAP_NO_SOFT_RESET_DEV0_F2_MASK,
-             REG_GET_FIELD(before, RCC_DEV0_EPF2_STRAP2, STRAP_NO_SOFT_RESET_DEV0_F2));
-    return nbif_commit(dev, kRegStrap2, a, before, value,
-                       RCC_DEV0_EPF2_STRAP2__STRAP_NO_SOFT_RESET_DEV0_F2_MASK);
+    const uint32_t val = REG_SET_FIELD(before, RCC_DEV0_EPF2_STRAP2,
+                                       STRAP_NO_SOFT_RESET_DEV0_F2, 0u);
+    uint32_t after = 0;
+    const kern_return_t kr = nbif_commit(dev, kRegStrap2, aStrap, before, val,
+                                         RCC_DEV0_EPF2_STRAP2__STRAP_NO_SOFT_RESET_DEV0_F2_MASK,
+                                         &after);
+    if (kr == kIOReturnSuccess) {
+        NBIF_LOG("strap2 soft-reset cleared (before=%#010x after=%#010x)", before, after);
+    }
+    return kr;
 }
 
-// ---------------------------------------------------------------------------
-// 7. Full doorbell-path bring-up
-// ---------------------------------------------------------------------------
+// 8. Ordered NBIF bring-up sequence before engine doorbells
 kern_return_t nbif_v6_3_1_doorbell_path_init(DeviceContext &dev, uint64_t bar2Phys) {
-    const IPVersion v = dev.ip.getVersion(IPBlock::NBIO);
-    NBIF_LOG("doorbell_path_init: NBIF %u.%u.%u, bar2Phys=0x%llx bar2Size=%llu KiB, "
-             "rmmioSize=%llu bytes (dword index >= 0x%x needs SMN)",
-             (unsigned)v.major, (unsigned)v.minor, (unsigned)v.rev,
-             (unsigned long long)bar2Phys,
-             (unsigned long long)(dev.bar2Size >> 10),
-             (unsigned long long)dev.rmmioSize,
-             (unsigned)(dev.rmmioSize / 4));
-    for (int i = 0; i < 6; i++) {
-        NBIF_LOG("  NBIO base[%d] = 0x%08x%s", i, dev.ip.getBase(IPBlock::NBIO, i),
-                 dev.ip.isResolved(IPBlock::NBIO, i) ? "" : "  (unresolved)");
+    kern_return_t kr = nbif_v6_3_1_init_registers(dev);
+    if (kr != kIOReturnSuccess) {
+        NBIF_LOG("doorbell_path_init: init_registers non-fatal error %#x",
+                 static_cast<unsigned>(kr));
     }
 
-    // soc24_common_hw_init (soc24.c:436): nbio.funcs->init_registers(adev).
-    // Non-fatal here: nothing in the doorbell path depends on the strap.
-    kern_return_t k = nbif_v6_3_1_init_registers(dev);
-    if (k != kIOReturnSuccess)
-        NBIF_LOG("doorbell_path_init: init_registers failed (0x%x) -- continuing", k);
-
-    // soc24_common_hw_init (soc24.c:441): nbio.funcs->remap_hdp_registers(adev).
-    // Non-fatal: this only arms the HDP flush window, not doorbell routing.
-    k = nbif_v6_3_1_remap_hdp_registers(dev);
-    if (k != kIOReturnSuccess)
-        NBIF_LOG("doorbell_path_init: remap_hdp_registers failed (0x%x) -- "
-                 "continuing; HDP flushes stay disabled", k);
-
-    // soc24_common_hw_init (soc24.c:447): enable_doorbell_aperture(adev, true).
-    k = nbif_v6_3_1_enable_doorbell_aperture(dev, true);
-    if (k != kIOReturnSuccess) {
-        NBIF_LOG("doorbell_path_init: enable_doorbell_aperture failed (0x%x) -- "
-                 "BAR2 doorbell writes will not be decoded", k);
-        return k;
+    kr = nbif_v6_3_1_remap_hdp_registers(dev);
+    if (kr != kIOReturnSuccess) {
+        NBIF_LOG("doorbell_path_init: remap_hdp_registers non-fatal error %#x",
+                 static_cast<unsigned>(kr));
     }
 
-    // soc24_common_late_init (soc24.c:422): enable_doorbell_selfring_aperture.
-    // Upstream comment: done late because the doorbell BAR aperture changes if
-    // the BAR resize in gmc sw_init succeeds.
-    k = nbif_v6_3_1_enable_doorbell_selfring_aperture(dev, true, bar2Phys);
-    if (k != kIOReturnSuccess) {
-        NBIF_LOG("doorbell_path_init: enable_doorbell_selfring_aperture failed "
-                 "(0x%x) -- doorbell writes will be decoded but not routed", k);
-        return k;
+    kr = nbif_v6_3_1_enable_doorbell_aperture(dev, true);
+    if (kr != kIOReturnSuccess) {
+        return kr;
     }
 
-    // gfx_v12_0_hw_init (gfx_v12_0.c:3835), between constants_init and
-    // rlc_resume/cp_resume.
-    k = nbif_v6_3_1_gc_doorbell_init(dev);
-    if (k != kIOReturnSuccess) {
-        NBIF_LOG("doorbell_path_init: gc_doorbell_init failed (0x%x) -- GFX/MES "
-                 "doorbells are not routed to the engines", k);
-        return k;
+    kr = nbif_v6_3_1_enable_doorbell_selfring_aperture(dev, true, bar2Phys);
+    if (kr != kIOReturnSuccess) {
+        return kr;
     }
 
-    NBIF_LOG("doorbell_path_init: complete. SDMA S2A entry 2 is left to the SDMA "
-             "stage (call nbif_v6_3_1_sdma_doorbell_range).");
-    return kIOReturnSuccess;
+    return nbif_v6_3_1_gc_doorbell_init(dev);
 }
 
 } // namespace amdgpu

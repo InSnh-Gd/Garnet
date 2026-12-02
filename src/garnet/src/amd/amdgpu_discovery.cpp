@@ -1,59 +1,102 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+// Portions adapted from lemonade-sdk/mac-amdgpu (dext/amdgpu/amdgpu_discovery.cpp,
+// commit 99f17badeb85d1596ed0487993d09d05fa812fa5):
+//   Copyright (c) 2026 Geramy Loveless (MIT License)
+
 #include "amdgpu_discovery.h"
 #include "amdgpu_log.h"
+
+#define DISC_LOG(fmt, ...) AMDGPU_LOG("disc", fmt, ##__VA_ARGS__)
 
 namespace amdgpu {
 
 namespace {
-// Linux soc15_hw_ip.h hardware ids (same values the reference's HWID enum uses).
-constexpr uint16_t kHwMp1 = 1, kHwSmuio = 4, kHwGc = 11, kHwThm = 15, kHwMmhub = 34, kHwOsssys = 40, kHwHdp = 41,
-                   kHwSdma0 = 42, kHwSdma1 = 43, kHwNbif = 108, kHwMp0 = 255, kHwDmu = 271;
-struct Map { IPBlock block; uint16_t hwId; uint8_t instance; bool required; };
-const Map kMap[] = {
-    { IPBlock::GC,     kHwGc,     0, true  },
-    { IPBlock::HDP,    kHwHdp,    0, true  },
-    { IPBlock::SDMA0,  kHwSdma0,  0, true  },
-    { IPBlock::SDMA1,  kHwSdma1,  0, false },
-    { IPBlock::MP0,    kHwMp0,    0, true  },
-    { IPBlock::MP1,    kHwMp1,    0, true  },
-    { IPBlock::NBIO,   kHwNbif,   0, true  },
-    { IPBlock::OSSSYS, kHwOsssys, 0, true  },
-    { IPBlock::MMHUB,  kHwMmhub,  0, true  },
-    { IPBlock::DMU,    kHwDmu,    0, false },
-    { IPBlock::THM,    kHwThm,    0, false },
-    { IPBlock::SMUIO,  kHwSmuio,  0, false },
+
+void copy_entry(const IpDiscovery::IpEntry &entry, IPBlock block, IPBaseTable &table) {
+    table.setVersion(block, { entry.major, entry.minor, entry.revision });
+    const int limit = entry.numBases < IPBaseTable::kMaxBaseSegments
+                          ? static_cast<int>(entry.numBases)
+                          : IPBaseTable::kMaxBaseSegments;
+    for (int seg = 0; seg < limit; ++seg) {
+        table.setBase(block, seg, entry.bases[seg]);
+    }
+}
+
+struct BlockMapping {
+    uint16_t hwId;
+    uint8_t  instance;
+    IPBlock  block;
+    bool     required;
 };
-}
 
-const char *ip_block_name(IPBlock b) {
-    switch (b) {
-    case IPBlock::GC: return "GC";       case IPBlock::HDP: return "HDP";
-    case IPBlock::SDMA0: return "SDMA0"; case IPBlock::SDMA1: return "SDMA1";
-    case IPBlock::MP0: return "MP0";     case IPBlock::MP1: return "MP1";
-    case IPBlock::NBIO: return "NBIO";   case IPBlock::OSSSYS: return "OSSSYS";
-    case IPBlock::GMC: return "GMC";     case IPBlock::MMHUB: return "MMHUB";
-    case IPBlock::DMU: return "DMU";     case IPBlock::THM: return "THM";
-    case IPBlock::SMUIO: return "SMUIO";
-    default: return "?";
+constexpr BlockMapping kMappings[] = {
+    { IpDiscovery::HwGc,     0, IPBlock::GC,     true  },
+    { IpDiscovery::HwMp0,    0, IPBlock::MP0,    true  },
+    { IpDiscovery::HwMp1,    0, IPBlock::MP1,    true  },
+    { IpDiscovery::HwMmhub,  0, IPBlock::MMHUB,  true  },
+    { IpDiscovery::HwOsssys, 0, IPBlock::OSSSYS, true  },
+    { IpDiscovery::HwHdp,    0, IPBlock::HDP,    true  },
+    { IpDiscovery::HwSdma0,  0, IPBlock::SDMA0,  true  },
+    { IpDiscovery::HwNbif,   0, IPBlock::NBIO,   true  },
+    { IpDiscovery::HwUmc,    0, IPBlock::UMC,    false },
+    { IpDiscovery::HwDmu,    0, IPBlock::DMU,    false },
+    { kDiscoverySmuioHwId,   0, IPBlock::SMUIO,  false },
+    { IpDiscovery::HwThm,    0, IPBlock::THM,    false },
+};
+
+} // namespace
+
+bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &out,
+                        IpDiscovery::VcnInfo &vcnOut) {
+    out = IPBaseTable {};
+    vcnOut = IpDiscovery::VcnInfo {};
+    if (!disc.isValid()) {
+        return false;
     }
-}
 
-bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table, IpDiscovery::VcnInfo &video) {
-    table = IPBaseTable();
-    disc.readVcn5(video);
-    bool ok = true;
-    for (const Map &m : kMap) {
-        IpDiscovery::IpEntry e;
-        bool found = disc.findIp(m.hwId, m.instance, e);
-        if (!found && m.block == IPBlock::SDMA1) found = disc.findIp(kHwSdma0, 1, e);   // second instance under SDMA0's id
-        if (!found) {
-            if (m.required) { UCODE_LOG("discovery: required block %s (hwid %u) missing", ip_block_name(m.block), m.hwId); ok = false; }
-            continue;
+    for (const BlockMapping &m : kMappings) {
+        IpDiscovery::IpEntry entry {};
+        if (disc.findIp(m.hwId, m.instance, entry) && entry.numBases > 0u) {
+            copy_entry(entry, m.block, out);
+        } else if (m.required) {
+            DISC_LOG("missing required IP hwId=%u inst=%u", m.hwId, m.instance);
+            return false;
         }
-        const int n = e.numBases < IPBaseTable::kMaxBaseSegments ? e.numBases : IPBaseTable::kMaxBaseSegments;
-        for (int i = 0; i < n; i++) table.setBase(m.block, i, e.bases[i]);
-        table.version[(int)m.block] = IPVersion{ e.major, e.minor, e.revision };
     }
-    return ok;
+
+    // Mirror GC base into GMC alias for callers addressing GC hub registers.
+    if (out.isResolved(IPBlock::GC, 0)) {
+        out.setVersion(IPBlock::GMC, out.getVersion(IPBlock::GC));
+        for (int seg = 0; seg < IPBaseTable::kMaxBaseSegments; ++seg) {
+            if (out.isResolved(IPBlock::GC, seg)) {
+                out.setBase(IPBlock::GMC, seg, out.getBase(IPBlock::GC, seg));
+            }
+        }
+    }
+
+    // Optional second SDMA instance (hwId 42 inst 1 or hwId 43 inst 0).
+    IpDiscovery::IpEntry sdma1 {};
+    if ((disc.findIp(IpDiscovery::HwSdma0, 1, sdma1) || disc.findIp(43u, 0, sdma1)) &&
+        sdma1.numBases > 0u) {
+        copy_entry(sdma1, IPBlock::SDMA1, out);
+    }
+
+    // VCN 5.0.0 discovery is strictly non-fatal to graphics bring-up.
+    IpDiscovery::VcnInfo parsedVcn {};
+    if (disc.readVcn5(parsedVcn)) {
+        vcnOut = parsedVcn;
+        for (unsigned i = 0; i < IpDiscovery::VcnInfo::MaxInstances; ++i) {
+            if ((parsedVcn.activeMask & (1u << i)) != 0u) {
+                copy_entry(parsedVcn.instances[i].ip, IPBlock::VCN, out);
+                break;
+            }
+        }
+    } else {
+        vcnOut = IpDiscovery::VcnInfo {};
+    }
+
+    return true;
 }
 
 } // namespace amdgpu

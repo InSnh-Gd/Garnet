@@ -1,707 +1,1034 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  smu_dal.cpp - native step S2-DISPCLK (kext 0.0.604). See smu_dal.h for the shape, smu_dal_pure.h for every decision (allowlist, DID -> MHz,
-//  verdict rules, the stop latch; host-tested by tests/native_s2_dal_test.cpp, which drives the same pure functions) and
-//  SMU DAL clock control.
-//
-//  What this file WRITES: the three DAL mailbox dwords (RESP 0x16274, ARG 0x16273, MSG 0x1628A) and nothing else - no clock register, no
-//  display register. Everything it reads (CLK0 PLL_REQ / DFS_CNTL x2, DENTIST_DISPCLK_CNTL, the OTG frame counter through the scanout status
-//  code) is read-only. It never sends a message the allowlist (allow_check) refuses, never sends with RESP == 0, never spins without an IOSleep,
-//  and never runs from the interrupt handler or under a display lock (its only caller is the RDNA4N selector 15 on a user-client thread).
-//
+// SMU DALSMC mailbox sender, guarded DISPCLK/DPPCLK experiment runner,
+// clock-hold driver, read-only clock snapshot, and FAMS2/SubVP CAB control.
+
+#include "smu_dal.h"
+
 #include <string.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOReturn.h>
 #include <kern/clock.h>
-#include <libkern/OSAtomic.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
-#include "smu_dal.h"
-#include "smu_dal_pure.h"
-#include "amdgpu_smu.h"
+#include "GarnetNativeABI.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
+#include "dcn/dcn.hpp"
 #include "native_s1b.h"
-#include "../dcn/dcn.hpp"
 
-#define DAL_LOG(fmt, ...) AMDGPU_LOG("dal", fmt, ##__VA_ARGS__)
+#define DAL_LOG(fmt, ...) ::amdgpu::rdna4_logf("DALSMC: " fmt, ##__VA_ARGS__)
 
 namespace amdgpu {
 
+namespace {
+
 using namespace rdna4dal;
 
-// Per-boot state: what E1b recorded (the DPM maxima the allowlist bounds a hard-min by) and the sticky stop latch. Zero-initialised: nothing recorded, not stopped.
-struct DalState { bool e1bOk; uint32_t max[2]; Latch latch; };
-static DalState gDal;
-// 0.0.607: the mailbox OWNER word (was gBusy). 0 idle, 1 a DAL step runs, 2 the mode trial's clock hold (P4) holds the mailbox. dal_busy() is owner 1 ONLY, so the mode trial that owns a hold
-// is not denied by its own hold (F9: mt_in_use() is true while dal_busy()); a DAL step and a hold refuse each other through the compare-and-swaps below.
-static uint32_t gDalOwner;
-static bool owner_cas(uint32_t from, uint32_t to) { return __atomic_compare_exchange_n(&gDalOwner, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
-static rdna4n_scan_status gSt;             // file-scope: the stack stays small; used only while gDalOwner is 1
-static rdna4n_scan_query gQ;
+volatile uint32_t gOwner    = kOwnerIdle;
+volatile uint32_t gLatched  = 0u;
+bool              gE1bDone  = false;
+uint32_t          gMaxDisp  = 0u;
+uint32_t          gMaxDpp   = 0u;
+HoldCtl           gHold     = { kHsIdle, &gOwner, {}, 0u, 0u };
 
-static uint64_t now_us() {
-    uint64_t t = 0, ns = 0;
-    clock_get_uptime(&t);
-    absolutetime_to_nanoseconds(t, &ns);
+uint64_t now_us() {
+    uint64_t absTime = 0;
+    uint64_t ns = 0;
+    clock_get_uptime(&absTime);
+    absolutetime_to_nanoseconds(absTime, &ns);
     return ns / 1000ull;
 }
-static uint32_t us32(uint64_t v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)v; }
 
-// ---- the gate --------------------------------------------------------------------------------------------------------------------------
-static bool native_gate_ok() {
-    const NativeS1bState &s = native_s1b_state();
-    return s.gate == rdna4native::kGateOn && s.positivePass;
-}
-static uint32_t boot_arg_level() {
-    uint32_t v = 0;
-    if (!PE_parse_boot_argn("garnet-dalsmc", &v, sizeof(v))) return 0u;
-    return v;
-}
-uint32_t dal_gated_level() {
-    if (!native_gate_ok()) return 0u;
-    const uint32_t v = boot_arg_level();
-    return (v >= 1u && v <= kMaxLevel) ? v : 0u;
+bool reg_mapped(const DeviceContext &dev, uint32_t regDword) {
+    if (!dev.rmmio) return false;
+    const uint64_t endByte = static_cast<uint64_t>(regDword) * 4ull + 4ull;
+    return endByte <= dev.rmmioSize;
 }
 
-// ---- the sender ------------------------------------------------------------------------------------------------------------------------
-static kern_return_t resp_to_rc(uint32_t resp) {
+void resolve_mailbox_regs(const DeviceContext &dev, uint32_t &argReg,
+                          uint32_t &respReg, uint32_t &msgReg) {
+    const uint32_t mp1Seg1 = dev.ip.getBase(IPBlock::MP1, 1);
+    argReg  = resolve_reg(mp1Seg1, kMp1DalArgOff,  kRegArg);
+    respReg = resolve_reg(mp1Seg1, kMp1DalRespOff, kRegResp);
+    msgReg  = resolve_reg(mp1Seg1, kMp1DalMsgOff,  kRegMsg);
+}
+
+uint32_t resolve_dentist_reg(const DeviceContext &dev) {
+    return resolve_reg(dev.ip.getBase(IPBlock::DMU, 1), kDmuDentistOff, kRegDentist);
+}
+
+bool read_display_clocks(const DeviceContext &dev, Decoded *out) {
+    if (!out) return false;
+    const uint32_t dentistReg = resolve_dentist_reg(dev);
+    if (!reg_mapped(dev, kRegPllReq) || !reg_mapped(dev, kRegDfs0) ||
+        !reg_mapped(dev, kRegDfs1) || !reg_mapped(dev, dentistReg)) {
+        *out = Decoded {};
+        return false;
+    }
+    const uint32_t pll     = RREG32(dev, kRegPllReq);
+    const uint32_t dfs0    = RREG32(dev, kRegDfs0);
+    const uint32_t dfs1    = RREG32(dev, kRegDfs1);
+    const uint32_t dentist = RREG32(dev, dentistReg);
+    *out = decode_clocks(pll, dfs0, dfs1, dentist);
+    return out->ok;
+}
+
+uint32_t read_boot_level_arg() {
+    uint32_t val = 0u;
+    if (!PE_parse_boot_argn("garnet-dalsmc", &val, sizeof(val))) return 0u;
+    return (val >= 1u && val <= 4u) ? val : 0u;
+}
+
+bool native_gate_ready() {
+    const NativeS1bState &s1b = native_s1b_state();
+    return s1b.gate == rdna4native::kGateOn && s1b.positivePass;
+}
+
+kern_return_t map_dalsmc_resp(uint32_t resp) {
     switch (resp) {
-    case 0u:                  return kIOReturnTimeout;
-    case 0xFFFFFFFFu:         return kIOReturnNoDevice;
     case kRespOk:             return kIOReturnSuccess;
     case kRespFailed:         return kIOReturnError;
     case kRespUnknownCmd:     return kIOReturnUnsupported;
     case kRespRejectedPrereq: return kIOReturnNotReady;
     case kRespRejectedBusy:   return kIOReturnBusy;
+    case 0u:                  return kIOReturnTimeout;
     default:                  return kIOReturnInternalError;
     }
 }
 
-static uint32_t dal_reg_resp(const DeviceContext &dev) {
-    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalRespOff, kRegResp);
-}
-static uint32_t dal_reg_arg(const DeviceContext &dev) {
-    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalArgOff, kRegArg);
-}
-static uint32_t dal_reg_msg(const DeviceContext &dev) {
-    return resolve_reg(dev.ip.getBase(IPBlock::MP1, 1), kMp1DalMsgOff, kRegMsg);
-}
-static uint32_t dal_reg_dentist(const DeviceContext &dev) {
-    return resolve_reg(dev.ip.getBase(IPBlock::DMU, 1), kDmuDentistOff, kRegDentist);
-}
-static uint32_t dal_reg_dchub_timer(const DeviceContext &dev) {
-    return resolve_reg(dev.ip.getBase(IPBlock::DMU, 2), kDchubTimerOffset, kRegDchubTimer);
-}
+kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t param,
+                              uint64_t deadlineUs, DalMsg &m) {
+    m = DalMsg {};
+    m.msg   = msg;
+    m.param = param;
 
-static bool dal_mmio_available(const DeviceContext &dev) {
-    const uint32_t regMsg = dal_reg_msg(dev), regArg = dal_reg_arg(dev), regResp = dal_reg_resp(dev);
-    return dev.rmmio && dev.rmmioSize / 4u > regMsg &&
-        dev.rmmioSize / 4u > regArg && dev.rmmioSize / 4u > regResp;
-}
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        m.refuse = kRefNoDevice;
+        return kIOReturnNoDevice;
+    }
 
-static kern_return_t dal_transfer_locked(const DeviceContext &dev, uint32_t msg, uint32_t param,
-                                         uint64_t deadline, DalMsg &out) {
-    const uint64_t start = now_us();
-    if (start >= deadline) return kIOReturnTimeout;
-    const uint32_t regResp = dal_reg_resp(dev), regArg = dal_reg_arg(dev), regMsg = dal_reg_msg(dev);
-    out.preResp = RREG32(dev, regResp);
-    if (resp_pre_check(out.preResp) != kAllow) {
-        out.refuse = kRefRespZero;
+    m.preResp = RREG32(dev, respReg);
+    if (resp_pre_check(m.preResp) != kAllow) {
+        m.refuse = kRefRespZero;
         return kIOReturnNotReady;
     }
-    WREG32(dev, regResp, 0u);
-    WREG32(dev, regArg, param);
-    WREG32(dev, regMsg, msg);
-    uint32_t resp = 0;
-    do {
-        resp = RREG32(dev, regResp);
-        if (resp != 0u || now_us() >= deadline) break;
-        IOSleep(1);
-    } while (now_us() < deadline);
-    out.us = us32(now_us() - start);
-    out.resp = resp;
-    out.arg = RREG32(dev, regArg);
-    return resp_to_rc(resp);
-}
 
-kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *m) {
-    DalMsg local;
-    DalMsg *o = m != nullptr ? m : &local;
-    memset(o, 0, sizeof(*o));
-    // 1. The allowlist, before anything else. Level 0 (no boot-arg, or not a native boot with S1b POSITIVE PASS) refuses everything.
-    const uint32_t why = allow_check(dal_gated_level(), msg, param, gDal.max[0], gDal.max[1]);
-    if (why != kAllow) {
-        o->refuse = why; o->rc = (uint32_t)kIOReturnNotPermitted;
-        DAL_LOG("send REFUSED msg=0x%02x param=0x%08x reason=%u (nothing sent)", msg, param, why);
-        return (kern_return_t)o->rc;
-    }
-    // 2. The three dwords must be inside the BAR5 mapping (RREG32 answers all-ones outside it and WREG32 silently drops the write).
-    if (!dal_mmio_available(dev)) {
-        o->refuse = kRefNoDevice; o->rc = (uint32_t)kIOReturnNoDevice;
-        DAL_LOG("send REFUSED msg=0x%02x: the DAL mailbox dwords are outside the BAR5 mapping (rmmio %llu bytes)", msg, (unsigned long long)dev.rmmioSize);
-        return (kern_return_t)o->rc;
-    }
-    // 3. The shared mailbox lock (PPSMC and DAL). No lock -> no send.
-    SmuSeq seq;
-    if (!seq.held) {
-        o->refuse = kRefNoLock; o->rc = (uint32_t)kIOReturnNoResources;
-        DAL_LOG("send REFUSED msg=0x%02x: the shared mailbox lock is unavailable", msg);
-        return (kern_return_t)o->rc;
-    }
-    o->rc = (uint32_t)dal_transfer_locked(dev, msg, param, now_us() + kRespWaitUs, *o);
-    if (o->refuse != kAllow) {
-        DAL_LOG("send REFUSED msg=0x%02x param=0x%08x: RESP=0x%x before the send (nothing sent)", msg, param, o->preResp);
-    } else {
-        DAL_LOG("msg=0x%02x param=0x%08x preresp=0x%x resp=0x%x (%s) arg=0x%08x us=%u", msg, param, o->preResp, o->resp, resp_name(o->resp), o->arg, o->us);
-    }
-    return (kern_return_t)o->rc;
-}
-
-constexpr uint32_t kMsgGetNumUmcChannels = 0x1cu;
-constexpr uint64_t kSnapshotTimeoutUs = 500000u;
-
-kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev, uint32_t dchubTimerAddress,
-                                          ClockSnapshot &snapshot) {
-    memset(&snapshot, 0, sizeof(snapshot));
-    uint32_t optIn = 0;
-    if (!PE_parse_boot_argn("garnet-dmcub-fw", &optIn, sizeof(optIn)) || optIn != 1u)
-        return kIOReturnNotPermitted;
-    if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
-    if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
-    if (!dev.ip.isVersionRange(IPBlock::GC, 12, 0, 0, 12, 0, 1) || dchubTimerAddress != dal_reg_dchub_timer(dev))
-        return kIOReturnUnsupported;
-    if (dev.rmmioSize / sizeof(uint32_t) <= kRegDpRefDfs) return kIOReturnNoDevice;
-
-    const auto readReferences = [&]() -> ClockReferenceRegisters {
-        return {RREG32(dev, kRegPllReq), RREG32(dev, kRegDpRefDfs), RREG32(dev, dchubTimerAddress)};
-    };
-
-    uint32_t lastMsg = 0, lastParam = 0;
-    DalMsg lastReply {};
-    uint32_t dcSoftMask = 0u;
-    bool umcFallback = false;
-    const auto optionalRejected = [](const DalMsg &m) {
-        return m.refuse == kAllow &&
-               (m.resp == kRespFailed || m.resp == kRespUnknownCmd || m.resp == kRespRejectedPrereq);
-    };
-    const auto acquire = [&]() -> kern_return_t {
-        SmuSeq seq;
-        if (!seq.held) return kIOReturnNoResources;
-        const auto references = readReferences();
-        if (references.pllRequest == UINT32_MAX || !(references.pllRequest & 0x1ffu) ||
-            !dfs_did_ok(references.dpRefDfs) || references.dchubTimer == UINT32_MAX ||
-            !(references.dchubTimer & kDchubTimerEnable)) return kIOReturnNotReady;
-        const uint64_t deadline = now_us() + kSnapshotTimeoutUs;
-        const auto query = [&](uint32_t msg, uint32_t param, uint32_t &value) {
-            lastMsg = msg;
-            lastParam = param;
-            lastReply = {};
-            const auto rc = dal_transfer_locked(dev, msg, param, deadline, lastReply);
-            if (rc == kIOReturnSuccess) value = lastReply.arg;
-            return rc;
-        };
-        for (const auto &clock : kSnapshotClocks) {
-            auto &row = snapshot.*clock.row;
-            const uint32_t param = clock.id << 16;
-            auto rc = query(kMsgGetDpmFreqByIndex, param | kIndexAll, row.rawCount);
-            if (rc != kIOReturnSuccess) return rc;
-            row.count = level_count(row.rawCount);
-            row.fineGrained = level_fine_grained(row.rawCount);
-            if (row.rawCount == UINT32_MAX || !row.count || row.count > kDpmMaxLevels)
-                return kIOReturnBadArgument;
-            for (uint32_t index = 0; index < row.count; ++index) {
-                uint32_t raw = 0;
-                rc = query(kMsgGetDpmFreqByIndex, param | index, raw);
-                if (rc != kIOReturnSuccess) return rc;
-                const uint32_t mhz = level_mhz(raw);
-                if (!mhz || mhz == 0xffffu) return kIOReturnBadArgument;
-                row.kHz[index] = mhz * 1000u;
-                if (index && row.kHz[index] < row.kHz[index - 1u]) return kIOReturnBadArgument;
-            }
-            if (clock.id == kClkDppclk) continue;
-            rc = query(kMsgGetDcModeMaxDpmFreq, param, row.rawDcMax);
-            if (rc != kIOReturnSuccess) {
-                if (!optionalRejected(lastReply)) return rc;
-                row.rawDcMax = 0u;
-                row.dcMaxKHz = 0u;
-                dcSoftMask |= (1u << clock.id);
-            } else {
-                if (row.rawDcMax > row.kHz[row.count - 1u] / 1000u) return kIOReturnBadArgument;
-                row.dcMaxKHz = row.rawDcMax * 1000u;
-            }
-        }
-        const auto rc = query(kMsgGetNumUmcChannels, 0u, snapshot.umcChannels);
-        if (rc != kIOReturnSuccess) {
-            if (!optionalRejected(lastReply)) return rc;
-            snapshot.umcChannels = 0u;
-            umcFallback = true;
-        } else if (!snapshot.umcChannels || snapshot.umcChannels > 32u) {
-            return kIOReturnBadArgument;
-        }
-        const auto after = readReferences();
-        if (after.pllRequest != references.pllRequest || after.dpRefDfs != references.dpRefDfs ||
-            after.dchubTimer != references.dchubTimer) return kIOReturnBusy;
-        snapshot.references = references;
-        return kIOReturnSuccess;
-    };
-    const auto rc = acquire();
-    if (rc != kIOReturnSuccess) {
-        memset(&snapshot, 0, sizeof(snapshot));
-        DAL_LOG("clock snapshot refused: msg=0x%02x param=%#x pre=%#x resp=%#x arg=%#x rc=%#x",
-                lastMsg, lastParam, lastReply.preResp, lastReply.resp, lastReply.arg, static_cast<unsigned>(rc));
-    } else if (dcSoftMask != 0u || umcFallback) {
-        DAL_LOG("clock snapshot: soft-skipped optional DC cap mask=0x%x umcFallback=%u",
-                dcSoftMask, umcFallback ? 1u : 0u);
-    }
-    return rc;
-}
-
-constexpr uint64_t kFams2DalTimeoutUs = 500000u;
-constexpr uint64_t kFams2DalUnwindTimeoutUs = 250000u;
-
-kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint8_t cabWays) {
-    if (!valid_cab_ways(cabWays)) return kIOReturnBadArgument;
-    if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
-    if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
-
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-
-    const uint64_t deadline = now_us() + kFams2DalTimeoutUs;
-    bool sentWait = false, sentDrr = false, sentCab = false;
-    uint32_t failMsg = 0u, failParam = 0u;
-    DalMsg reply {};
-
-    auto sendOne = [&](uint32_t msg, uint32_t param, uint64_t dl) -> kern_return_t {
-        failMsg = msg;
-        failParam = param;
-        reply = {};
-        return dal_transfer_locked(dev, msg, param, dl, reply);
-    };
-
-    kern_return_t rc = sendOne(kMsgSetAlwaysWaitDmcubResp, 1u, deadline);
-    if (rc == kIOReturnSuccess) {
-        sentWait = true;
-        rc = sendOne(kMsgIndicateDrrStatus, 1u, deadline);
-    }
-    if (rc == kIOReturnSuccess) {
-        sentDrr = true;
-        if (cabWays > 0u) {
-            rc = sendOne(kMsgSetCabForUclkPstate, param_cab_for_uclk(cabWays), deadline);
-            if (rc == kIOReturnSuccess) sentCab = true;
-        }
-    }
-    if (rc == kIOReturnSuccess) {
-        rc = sendOne(kMsgSetUclkPstateAllow, 1u, deadline);
-    }
-    if (rc == kIOReturnSuccess) {
-        DAL_LOG("fams2-subvp arm OK (cabWays=%u cabParam=0x%x)", static_cast<unsigned>(cabWays),
-                param_cab_for_uclk(cabWays));
-        return kIOReturnSuccess;
-    }
-
-    const uint32_t logMsg = failMsg, logParam = failParam;
-    const DalMsg logReply = reply;
-    if (rc != kIOReturnTimeout && rc != kIOReturnNoDevice) {
-        const uint64_t unwindDl = now_us() + kFams2DalUnwindTimeoutUs;
-        DalMsg tmp {};
-        if (sentCab) (void)dal_transfer_locked(dev, kMsgSetCabForUclkPstate, 0u, unwindDl, tmp);
-        if (sentDrr) (void)dal_transfer_locked(dev, kMsgIndicateDrrStatus, 0u, unwindDl, tmp);
-        if (sentWait) (void)dal_transfer_locked(dev, kMsgSetAlwaysWaitDmcubResp, 0u, unwindDl, tmp);
-    }
-    DAL_LOG("fams2-subvp arm FAILED msg=0x%02x param=0x%x pre=0x%x resp=0x%x (%s) rc=0x%x (unwound wait=%u drr=%u cab=%u)",
-            logMsg, logParam, logReply.preResp, logReply.resp, resp_name(logReply.resp),
-            static_cast<unsigned>(rc), sentWait ? 1u : 0u, sentDrr ? 1u : 0u, sentCab ? 1u : 0u);
-    return rc;
-}
-
-kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) {
-    if (ml_at_interrupt_context() || !dev.smuOnline) return kIOReturnNotReady;
-    if (!dal_mmio_available(dev)) return kIOReturnNoDevice;
-
-    SmuSeq seq;
-    if (!seq.held) return kIOReturnNoResources;
-
-    const uint64_t deadline = now_us() + kFams2DalTimeoutUs;
-    kern_return_t firstErr = kIOReturnSuccess;
-    auto sendOne = [&](uint32_t msg, uint32_t param) -> bool {
-        DalMsg m {};
-        const kern_return_t rc = dal_transfer_locked(dev, msg, param, deadline, m);
-        if (rc != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = rc;
-        return rc != kIOReturnTimeout && rc != kIOReturnNoDevice;
-    };
-    if (sendOne(kMsgSetAlwaysWaitDmcubResp, 0u) && sendOne(kMsgIndicateDrrStatus, 0u) && hadCab) {
-        (void)sendOne(kMsgSetCabForUclkPstate, 0u);
-    }
-    DAL_LOG("fams2-subvp disarm hadCab=%u rc=0x%x", hadCab ? 1u : 0u, static_cast<unsigned>(firstErr));
-    return firstErr;
-}
-
-// ---- one experiment run ----------------------------------------------------------------------------------------------------------------
-struct Run {
-    DeviceContext *dev;
-    rdna4n_dal_result *r;
-    uint32_t verdict;        // the verdict so far (kVNone until decided)
-    bool sentAny;            // at least one DAL message went out in THIS step
-    bool timedOut;           // the mailbox stopped answering: no further send, no restore
-    uint32_t raisedMask;     // bit clk: a hard-min raise of that clock was acknowledged (the restore covers exactly these)
-    bool hardMinSent;        // a SetHardMinByFreq went out in this step (a timeout after that leaves the clock state unknown)
-};
-static Run gRun;
-
-static Decoded read_decoded() {
-    const DeviceContext &d = *gRun.dev;
-    return decode_clocks(RREG32(d, kRegPllReq), RREG32(d, kRegDfs0), RREG32(d, kRegDfs1), RREG32(d, dal_reg_dentist(d)));
-}
-
-// Send one message on behalf of the running step. Returns 0 when the reply was OK. Otherwise records the failure (first one only), sets the
-// verdict and returns non-zero.
-static uint32_t dal_msg(uint32_t msg, uint32_t param, uint32_t *arg) {
-    DalMsg m;
-    const kern_return_t rc = smu_dal_send(*gRun.dev, msg, param, &m);
-    rdna4n_dal_result *r = gRun.r;
-    if (m.refuse == 0u) { r->nmsg++; gRun.sentAny = true; r->last_resp = m.resp; r->last_arg = m.arg; r->last_us = m.us; }
-    if (arg != nullptr) *arg = m.arg;
-    if (rc == kIOReturnSuccess) return 0u;
-    if (r->rc == 0u) { r->rc = (uint32_t)rc; r->fail_msg = msg; r->refuse = m.refuse; }
-    if (m.refuse != 0u) {
-        // Nothing was sent. Before the first message of the step that is a plain denial (no latch); after it, the state is uncertain: a stop.
-        gRun.verdict = gRun.sentAny ? kRefused : kDenied;
-    } else if (rc == kIOReturnTimeout) { gRun.verdict = kTimeout; gRun.timedOut = true; }
-    else if (rc == kIOReturnNoDevice) gRun.verdict = kGlitch;
-    else gRun.verdict = kRefused;
-    return 1u;
-}
-
-// A query whose non-OK reply is RECORDED but does not stop the step (E1b's DISPCLK GetDcModeMaxDpmFreq). A mailbox timeout or a refusal still stops it
-// (through dal_msg's rules): only a well-formed non-OK reply from a live mailbox is soft. Returns the raw RESP (0 = not answered).
-static uint32_t dal_msg_soft(uint32_t msg, uint32_t param, uint32_t *arg, uint32_t *resp) {
-    DalMsg m;
-    const kern_return_t rc = smu_dal_send(*gRun.dev, msg, param, &m);
-    rdna4n_dal_result *r = gRun.r;
-    if (m.refuse == 0u) { r->nmsg++; gRun.sentAny = true; r->last_resp = m.resp; r->last_arg = m.arg; r->last_us = m.us; }
-    if (arg != nullptr) *arg = m.arg;
-    if (resp != nullptr) *resp = m.resp;
-    if (rc == kIOReturnSuccess) return 0u;
-    const bool soft = m.refuse == 0u && m.resp != 0u && m.resp != 0xFFFFFFFFu;   // answered, but not OK
-    if (soft) return 0u;
-    if (r->rc == 0u) { r->rc = (uint32_t)rc; r->fail_msg = msg; r->refuse = m.refuse; }
-    if (m.refuse != 0u) gRun.verdict = gRun.sentAny ? kRefused : kDenied;
-    else if (rc == kIOReturnTimeout) { gRun.verdict = kTimeout; gRun.timedOut = true; }
-    else gRun.verdict = kGlitch;
-    return 1u;
-}
-
-// SetHardMinByFreq then ReturnHardMinStatus polled every 1 ms for at most 1 s until bit `clk` is set. Returns 0 = acknowledged and reported done,
-// 1 = a message failed (dal_msg recorded it; a MAILBOX timeout also sets gRun.timedOut), 2 = the poll ran out its 1 s while every message was answered
-// (the mailbox is alive: verdict TIMEOUT, flag POLL_TIMEOUT, gRun.timedOut stays clear so the restore is still attempted).
-static uint32_t hard_min(uint32_t clk, uint32_t mhz, bool isRaise) {
-    uint32_t arg = 0;
-    const uint32_t nBefore = gRun.r->nmsg;
-    const uint32_t rc9 = dal_msg(kMsgSetHardMinByFreq, param_hardmin(clk, mhz), &arg);
-    if (gRun.r->nmsg != nBefore && isRaise) gRun.hardMinSent = true;   // it went out (whatever the reply)
-    if (rc9 != 0u) return 1u;
-    if (isRaise) gRun.raisedMask |= 1u << clk;   // acknowledged: from here the clock may be up, whatever the poll says
-    if (isRaise) gRun.r->grant_reply[clk - kClkDispclk] = arg;   // the raise's reply; the restore's does not overwrite it
     const uint64_t t0 = now_us();
-    for (;;) {
-        if (dal_msg(kMsgReturnHardMinStatus, 0u, &arg) != 0u) return 1u;
-        if ((arg & (1u << clk)) != 0u) break;
-        if (now_us() - t0 >= kHardMinPollUs) {
-            gRun.r->hardmin_poll_us = us32(now_us() - t0);
-            if (gRun.r->rc == 0u) { gRun.r->rc = (uint32_t)kIOReturnTimeout; gRun.r->fail_msg = kMsgReturnHardMinStatus; }
-            gRun.verdict = kTimeout; gRun.r->flags |= RDNA4N_DAL_F_POLL_TIMEOUT;   // NOT gRun.timedOut: the mailbox answered every poll
-            DAL_LOG("hard-min clk %u: ReturnHardMinStatus never reported done in %u us", clk, gRun.r->hardmin_poll_us);
-            return 2u;
-        }
+    WREG32(dev, respReg, 0u);
+    WREG32(dev, argReg,  param);
+    WREG32(dev, msgReg,  msg);
+
+    uint32_t resp = 0u;
+    while (true) {
+        resp = RREG32(dev, respReg);
+        if (resp != 0u) break;
+        const uint64_t now = now_us();
+        if (now - t0 >= kRespWaitUs) break;
+        if (deadlineUs != 0ull && now >= deadlineUs) break;
         IOSleep(1);
     }
-    gRun.r->hardmin_poll_us = us32(now_us() - t0);
-    return 0u;
+
+    m.resp = resp;
+    m.arg  = RREG32(dev, argReg);
+    m.us   = static_cast<uint32_t>(now_us() - t0);
+    return map_dalsmc_resp(resp);
 }
 
-// The OTG frame counter (24 bits) through the S2a scanout status code (a read; needs the display layer bound, which the client did).
-static bool frame_now(uint32_t *fc) {
-    if (rdna4dcn::scanStatus(&gSt) != 0u) return false;
-    *fc = (uint32_t)(gSt.frame_count & 0xFFFFFFull);
+struct HardMinOutcome {
+    uint32_t      status      = kHmFailed;
+    uint32_t      grantArg    = 0u;
+    uint32_t      pollUs      = 0u;
+    uint32_t      failMsg     = 0u;
+    kern_return_t failRc      = kIOReturnSuccess;
+    bool          acked       = false;
+};
+
+HardMinOutcome send_hardmin_and_poll(const DeviceContext &dev, uint32_t clk, uint32_t mhz,
+                                     uint32_t *nmsgOut, DalMsg *lastOut) {
+    HardMinOutcome res {};
+    DalMsg m {};
+    const kern_return_t rc = smu_dal_send(dev, kMsgSetHardMinByFreq, param_hardmin(clk, mhz), &m);
+    if (nmsgOut) (*nmsgOut)++;
+    if (lastOut) *lastOut = m;
+
+    if (rc == kIOReturnTimeout) {
+        res.status  = kHmMailbox;
+        res.failMsg = kMsgSetHardMinByFreq;
+        res.failRc  = rc;
+        return res;
+    }
+    if (rc != kIOReturnSuccess) {
+        res.status  = kHmFailed;
+        res.failMsg = kMsgSetHardMinByFreq;
+        res.failRc  = rc;
+        return res;
+    }
+
+    res.acked    = true;
+    res.grantArg = m.arg;
+
+    const uint32_t clkBit = 1u << clk;
+    const uint64_t tPoll0 = now_us();
+    while (true) {
+        DalMsg pm {};
+        const kern_return_t prc = smu_dal_send(dev, kMsgReturnHardMinStatus, 0u, &pm);
+        if (nmsgOut) (*nmsgOut)++;
+        if (lastOut) *lastOut = pm;
+
+        res.pollUs = static_cast<uint32_t>(now_us() - tPoll0);
+        if (prc == kIOReturnTimeout) {
+            res.status  = kHmMailbox;
+            res.failMsg = kMsgReturnHardMinStatus;
+            res.failRc  = prc;
+            return res;
+        }
+        if (prc != kIOReturnSuccess) {
+            res.status  = kHmFailed;
+            res.failMsg = kMsgReturnHardMinStatus;
+            res.failRc  = prc;
+            return res;
+        }
+        if ((pm.arg & clkBit) != 0u) {
+            res.status = kHmOk;
+            return res;
+        }
+        if (now_us() - tPoll0 >= kHardminPollUs) {
+            res.status  = kHmPollTimeout;
+            res.failMsg = kMsgReturnHardMinStatus;
+            res.failRc  = kIOReturnTimeout;
+            return res;
+        }
+        IOSleep(10);
+    }
+}
+
+void record_baseline(rdna4n_dal_result *out, const Decoded &base) {
+    out->vco_khz        = base.vcoKhz;
+    out->pll_req        = base.pllRaw;
+    out->dentist_before = base.dentRaw;
+    out->dfs_before[0]  = base.dispDid;
+    out->dfs_before[1]  = base.dppDid;
+    out->khz_before[0]  = base.dispKhz;
+    out->khz_before[1]  = base.dppKhz;
+}
+
+void record_after(rdna4n_dal_result *out, const Decoded &after) {
+    out->dentist_after = after.dentRaw;
+    out->dfs_after[0]  = after.dispDid;
+    out->dfs_after[1]  = after.dppDid;
+    out->khz_after[0]  = after.dispKhz;
+    out->khz_after[1]  = after.dppKhz;
+}
+
+void record_last_msg(rdna4n_dal_result *out, const DalMsg &m) {
+    out->last_resp = m.resp;
+    out->last_arg  = m.arg;
+    out->last_us   = m.us;
+}
+
+void apply_latch(rdna4n_dal_result *out, uint32_t verdict) {
+    if (is_stop_verdict(verdict)) {
+        __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
+        out->latched = 1u;
+        out->flags  |= RDNA4N_DAL_F_LATCHED;
+    }
+    out->verdict = verdict;
+}
+
+struct DalOwnerGuard {
+    bool owned = false;
+    bool acquire() {
+        uint32_t expected = kOwnerIdle;
+        if (!__atomic_compare_exchange_n(&gOwner, &expected, kOwnerDal, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        if (rdna4dcn::modeTrialBusy()) {
+            __atomic_store_n(&gOwner, kOwnerIdle, __ATOMIC_RELEASE);
+            return false;
+        }
+        owned = true;
+        return true;
+    }
+    ~DalOwnerGuard() {
+        if (owned) {
+            __atomic_store_n(&gOwner, kOwnerIdle, __ATOMIC_RELEASE);
+        }
+    }
+};
+
+struct HoldBridgeCtx {
+    const DeviceContext *dev = nullptr;
+};
+
+uint32_t hold_cb_hard_min(void *ctx, uint32_t clk, uint32_t mhz, bool *acked) {
+    auto *hc = static_cast<HoldBridgeCtx *>(ctx);
+    const HardMinOutcome r = send_hardmin_and_poll(*hc->dev, clk, mhz, nullptr, nullptr);
+    if (acked) *acked = r.acked;
+    return r.status;
+}
+
+bool hold_cb_decode(void *ctx, Decoded *out) {
+    auto *hc = static_cast<HoldBridgeCtx *>(ctx);
+    return read_display_clocks(*hc->dev, out);
+}
+
+void hold_cb_sleep(void *, uint32_t ms) {
+    IOSleep(ms);
+}
+
+uint64_t hold_cb_now(void *) {
+    return now_us();
+}
+
+void hold_cb_latch(void *) {
+    __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
+}
+
+void hold_cb_log(void *, uint32_t code, uint32_t a, uint32_t b, uint32_t c) {
+    if (code == 1u) {
+        DAL_LOG("hold: HELD disp=%u kHz dpp=%u kHz ms=%u", a, b, c);
+    } else if (code == 2u) {
+        DAL_LOG("hold: RELEASED disp=%u kHz dpp=%u kHz ms=%u", a, b, c);
+    } else {
+        DAL_LOG("hold: STUCK rc=%u disp=%u kHz dpp=%u kHz", a, b, c);
+    }
+}
+
+bool is_optional_rejection(uint32_t resp) {
+    return resp == kRespFailed || resp == kRespUnknownCmd || resp == kRespRejectedPrereq;
+}
+
+bool read_snapshot_refs(const DeviceContext &dev, uint32_t dchubTimerReg,
+                        ClockSnapshotReferences &refs) {
+    refs = ClockSnapshotReferences {};
+    if (dchubTimerReg == 0u || dchubTimerReg == 0xFFFFFFFFu) return false;
+    const uint32_t dmuSeg2 = dev.ip.getBase(IPBlock::DMU, 2);
+    if (dmuSeg2 != 0u && dmuSeg2 != 0xFFFFFFFFu &&
+        dchubTimerReg != dmuSeg2 + kDchubTimerOffset) {
+        return false;
+    }
+    if (!reg_mapped(dev, kRegPllReq) || !reg_mapped(dev, kRegDpRefDfs) ||
+        !reg_mapped(dev, dchubTimerReg)) {
+        return false;
+    }
+    const uint32_t pll   = RREG32(dev, kRegPllReq);
+    const uint32_t dpref = RREG32(dev, kRegDpRefDfs);
+    const uint32_t timer = RREG32(dev, dchubTimerReg);
+    if (pll == 0xFFFFFFFFu || dpref == 0xFFFFFFFFu || timer == 0xFFFFFFFFu) return false;
+    if (vco_khz(pll) == 0u || !dfs_did_ok(dpref)) return false;
+    if ((timer & kDchubTimerEnable) == 0u) return false;
+
+    refs.pllRequest = pll;
+    refs.dpRefDfs   = dpref;
+    refs.dchubTimer = timer;
     return true;
 }
 
-static void fill_before(const Decoded &b) {
-    rdna4n_dal_result *r = gRun.r;
-    r->vco_khz = b.vcoKhz;
-    r->dfs_before[0] = RREG32(*gRun.dev, kRegDfs0); r->dfs_before[1] = RREG32(*gRun.dev, kRegDfs1);
-    r->khz_before[0] = b.dispKhz; r->khz_before[1] = b.dppKhz;
-    r->pll_req = RREG32(*gRun.dev, kRegPllReq);
-    r->dentist_before = RREG32(*gRun.dev, dal_reg_dentist(*gRun.dev));
-}
-static void fill_after(const Decoded &a, uint32_t *khz) {
-    khz[0] = a.dispKhz; khz[1] = a.dppKhz;
+} // namespace
+
+uint32_t dal_gated_level() {
+    if (!native_gate_ready()) return 0u;
+    return read_boot_level_arg();
 }
 
-// E1b: the level-1 queries. Records the DPM tables and the maxima the allowlist will bound a hard-min by.
-static void step_e1b(const Decoded &b0) {
-    rdna4n_dal_result *r = gRun.r;
-    uint32_t arg = 0;
-    uint32_t nlev[2] = { 0, 0 }, mx[2] = { 0, 0 };
-    if (dal_msg(kMsgGetSmuVersion, 0u, &arg) != 0u) return;    r->smu_version = arg;
-    if (dal_msg(kMsgGetDriverIfVersion, 0u, &arg) != 0u) return; r->if_version = arg;
-    if (dal_msg(kMsgGetMsgHeaderVersion, 0u, &arg) != 0u) return; r->header_version = arg;
-    for (uint32_t i = 0; i < 2u; i++) {
-        const uint32_t clk = kClkDispclk + i;
-        if (dal_msg(kMsgGetDpmFreqByIndex, (clk << 16) | kIndexAll, &arg) != 0u) return;
-        // The level count exactly as dcn401_init_single_clock reads it: bit 31 = fine-grained (2 levels: min and max), else the low 8 bits.
-        const uint32_t cnt = level_count(arg);
-        if (level_fine_grained(arg)) r->flags |= RDNA4N_DAL_F_FINE_GRAINED;
-        if (cnt == 0u || cnt > kDpmMaxLevels) {   // the message failed (0), or a table this build cannot hold
-            gRun.verdict = kGlitch; r->rc = r->rc ? r->rc : (uint32_t)kIOReturnBadArgument; r->fail_msg = kMsgGetDpmFreqByIndex;
-            DAL_LOG("E1b: clk %u level-count reply 0x%08x = %u levels (1..%u expected)", clk, arg, cnt, kDpmMaxLevels);
-            return;
-        }
-        nlev[i] = cnt;
-        for (uint32_t l = 0; l < nlev[i]; l++) {
-            if (dal_msg(kMsgGetDpmFreqByIndex, (clk << 16) | l, &arg) != 0u) return;
-            const uint32_t mhz = level_mhz(arg);   // & 0xFFFF, as Linux; no kHz guessing on this message
-            r->dpm_mhz[i][l] = (uint16_t)mhz;
-            if (mhz > mx[i]) mx[i] = mhz;
-        }
-        // GetDcModeMaxDpmFreq: DISPCLK only (Linux never asks DPPCLK); a non-OK reply is recorded and the step goes on.
-        if (clk == kClkDispclk) {
-            uint32_t resp = 0;
-            if (dal_msg_soft(kMsgGetDcModeMaxDpmFreq, clk << 16, &arg, &resp) != 0u) return;
-            r->dc_max_resp = resp;
-            if (resp == kRespOk) {
-                if (arg >= 20000u) r->flags |= RDNA4N_DAL_F_UNIT_KHZ_SEEN;
-                r->dc_max_mhz[i] = norm_mhz(arg);
-            }
-        }
-        r->dpm_count[i] = nlev[i]; r->dpm_max_mhz[i] = mx[i];
-    }
-    // The queries must not have moved a clock.
-    const Decoded a = read_decoded();
-    if (!a.ok || a.dispDid != b0.dispDid || a.dppDid != b0.dppDid) { gRun.verdict = kGlitch; DAL_LOG("E1b: a clock moved during the queries"); return; }
-    gRun.verdict = judge_e1b(nlev[0], mx[0]);
-    if (mx[0] < kE1bPassMaxMhz) r->flags |= RDNA4N_DAL_F_LOW_MAX;
-    if (mx[0] < kE1bOdmMaxMhz) r->flags |= RDNA4N_DAL_F_ODM;
-    if (e1b_enables(nlev[0], mx[0], mx[1])) {
-        gDal.max[0] = mx[0]; gDal.max[1] = mx[1]; gDal.e1bOk = true;
-        r->flags |= RDNA4N_DAL_F_E1B_DONE;
-    }
+bool dal_busy() {
+    return __atomic_load_n(&gOwner, __ATOMIC_ACQUIRE) == kOwnerDal;
 }
 
-// E2 / E3 / E4: raise, settle, dwell, restore.
-static void step_raise(uint32_t step, const Decoded &b0) {
-    rdna4n_dal_result *r = gRun.r;
-    const Plan plan = plan_for(step);
-    // Baseline: a state the experiment may start from.
-    if (!baseline_ok(b0)) { gRun.verdict = kDenied; r->deny = kDenyBaseline; DAL_LOG("%s: baseline refused (disp %u kHz did 0x%x, dpp %u kHz did 0x%x, dentist agree %d chg_done %d)",
-                            step == kE2 ? "E2" : step == kE3 ? "E3" : "E4", b0.dispKhz, b0.dispDid, b0.dppKhz, b0.dppDid, b0.dentAgree ? 1 : 0, b0.chgDone ? 1 : 0); return; }
-    // Pre-flight: the OTG is lit and its frame counter runs; a 2 s window gives the reference rate the dwell is judged against.
-    uint32_t f0 = 0, f1 = 0;
-    if (rdna4dcn::scanQuery(&gQ) == 0u && (gQ.flags & RDNA4N_SCANQ_ACQUIRED) != 0u) { gRun.verdict = kDenied; r->deny = kDenyAcquired; DAL_LOG("dal-step: the scanout plane is acquired (a client is presenting): refused"); return; }
-    if (rdna4dcn::scanQuery(&gQ) != 0u || (gQ.flags & RDNA4N_SCANQ_LIT) == 0u || !frame_now(&f0)) { gRun.verdict = kDenied; r->deny = kDenyFrames; DAL_LOG("dal-step: pre-flight: the OTG is not lit or unreadable"); return; }
-    const uint64_t tr0 = now_us();
-    IOSleep(2000);
-    if (!frame_now(&f1)) { gRun.verdict = kDenied; r->deny = kDenyFrames; return; }
-    const uint32_t refFrames = frame_delta(f0, f1), refMs = us32((now_us() - tr0) / 1000ull);
-    if (refFrames < 20u || refMs == 0u) { gRun.verdict = kDenied; r->deny = kDenyFrames; DAL_LOG("dal-step: pre-flight: %u frames in %u ms: the scanout is not running", refFrames, refMs); return; }
-    r->target_mhz[0] = 0; r->target_mhz[1] = 0;
-    for (uint32_t i = 0; i < plan.nRaise; i++) r->target_mhz[plan.raise[i].clk - kClkDispclk] = plan.raise[i].mhz;
+kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out) {
+    DalMsg m {};
+    m.msg   = msg;
+    m.param = param;
 
-    // ---- raise (E4: DISPCLK first, then DPPCLK, as Linux's block sequence) ----
-    for (uint32_t i = 0; i < plan.nRaise; i++)
-        if (hard_min(plan.raise[i].clk, plan.raise[i].mhz, true) != 0u) break;
-    Decoded a = read_decoded();
-    if (gRun.verdict == kVNone) {
-        // Settle: the DFS may take a moment to follow the granted floor. Up to 300 ms, every 5 ms, until the reading passes.
-        uint32_t j = judge_reading(plan, b0, a);
-        for (uint32_t k = 0; j != kPass && k < 60u; k++) { IOSleep(5); a = read_decoded(); j = judge_reading(plan, b0, a); }
-        if (j != kPass) gRun.verdict = j;
+    const uint32_t level = dal_gated_level();
+    const uint32_t ref = allow_check(level, msg, param, gMaxDisp, gMaxDpp);
+    if (ref != kAllow) {
+        m.refuse = ref;
+        if (out) *out = m;
+        return kIOReturnNotPermitted;
     }
-    r->dentist_after = RREG32(*gRun.dev, dal_reg_dentist(*gRun.dev));
-    r->dfs_after[0] = RREG32(*gRun.dev, kRegDfs0); r->dfs_after[1] = RREG32(*gRun.dev, kRegDfs1);
-    fill_after(a, r->khz_after);
-    // ---- dwell ----
-    if (gRun.verdict == kVNone) {
-        uint32_t fs = 0, fl = 0, fe = 0;
-        if (!frame_now(&fs)) gRun.verdict = kGlitch;
-        else {
-            fl = fs; r->frame_before = fs;
-            const uint64_t ts = now_us();
-            uint64_t tAdv = ts;
-            while (gRun.verdict == kVNone && now_us() - ts < (uint64_t)plan.dwellMs * 1000ull) {
-                IOSleep(100);
-                uint32_t fc = 0;
-                if (!frame_now(&fc)) { gRun.verdict = kGlitch; break; }
-                if (frame_delta(fl, fc) != 0u) tAdv = now_us();
-                fl = fc;
-                if (now_us() - tAdv >= (uint64_t)kStallMs * 1000ull) { gRun.verdict = kGlitch; DAL_LOG("dwell: the OTG frame counter stalled for %u ms", kStallMs); break; }
-                const uint32_t j = judge_dwell(plan, b0, read_decoded());
-                if (j != kPass) { gRun.verdict = j; break; }
-            }
-            fe = fl;
-            const uint32_t dwellMs = us32((now_us() - ts) / 1000ull);
-            r->frame_after = fe; r->dwell_ms = dwellMs;
-            if (gRun.verdict == kVNone && !rate_ok(refFrames, refMs, frame_delta(fs, fe), dwellMs)) {
-                gRun.verdict = kGlitch;
-                DAL_LOG("dwell: %u frames in %u ms against the reference %u in %u ms", frame_delta(fs, fe), dwellMs, refFrames, refMs);
-            }
-            if (gRun.verdict == kVNone) gRun.verdict = kPass;
-        }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        m.refuse = kRefNoDevice;
+        if (out) *out = m;
+        return kIOReturnNoDevice;
     }
-    // ---- restore (never after a MAILBOX timeout: the mailbox is not answering; a poll timeout still restores) ----
-    // The clocks to restore: every acknowledged raise, plus any clock that now reads below its start value (a regression can hit a clock the step never raised).
-    const Decoded zb = read_decoded();
-    const uint32_t mask = restore_mask(gRun.raisedMask, b0, zb);
-    if (gRun.timedOut && gRun.hardMinSent) {
-        // The mailbox stopped answering after a hard-min went out: the clock may be up and no message can restore it.
-        r->flags |= RDNA4N_DAL_F_RESTORE_FAILED;
-        DAL_LOG("RESTORE NOT ATTEMPTED: the DAL mailbox stopped answering; cold power cycle required");
-    } else if (mask != 0u && !gRun.timedOut) {
-        {
-            const uint32_t savedVerdict = gRun.verdict, savedRc = r->rc, savedMsg = r->fail_msg, savedRefuse = r->refuse;
-            bool restoreBad = false;
-            uint32_t restoreVerdict = kVNone, done = 0u;
-            // Reverse of the raise order first, then any clock below its start that the step never raised.
-            uint32_t order[4], n = 0;
-            for (uint32_t i = plan.nRaise; i-- > 0u; ) order[n++] = plan.raise[i].clk;
-            order[n++] = kClkDispclk; order[n++] = kClkDppclk;
-            for (uint32_t k = 0; k < n; k++) {
-                const uint32_t clk = order[k];
-                if ((mask & (1u << clk)) == 0u || (done & (1u << clk)) != 0u) continue;   // only clocks that were raised or are below their start, once each
-                done |= 1u << clk;
-                gRun.verdict = kVNone;
-                const uint32_t hr = hard_min(clk, restore_mhz_for(b0, clk), false);
-                if (hr == 1u) {
-                    restoreBad = true;
-                    if (restoreVerdict == kVNone) restoreVerdict = gRun.verdict;
-                    if (gRun.timedOut) break;
-                }
-                // hr == 2 (a poll timeout): the readback below decides whether the clock came back.
-            }
-            // Keep the first failure's numbers; a restore failure only shows when nothing failed before it.
-            if (savedRc != 0u) { r->rc = savedRc; r->fail_msg = savedMsg; r->refuse = savedRefuse; }
-            gRun.verdict = savedVerdict;
-            Decoded z = read_decoded();
-            for (uint32_t k = 0; !restoreBad && !restored_ok(b0, z) && k < 100u; k++) { IOSleep(5); z = read_decoded(); }
-            fill_after(z, r->khz_restored);
-            if (restoreBad || !restored_ok(b0, z)) {
-                r->flags |= RDNA4N_DAL_F_RESTORE_FAILED;
-                if (gRun.verdict == kPass) gRun.verdict = restoreBad ? (restoreVerdict != kVNone ? restoreVerdict : kRefused) : kRegressed;
-                DAL_LOG("RESTORE DID NOT VERIFY (disp %u kHz, dpp %u kHz, start %u / %u): cold power cycle required", z.dispKhz, z.dppKhz, b0.dispKhz, b0.dppKhz);
-            } else {
-                r->flags |= RDNA4N_DAL_F_RESTORED;
-                r->flags |= at_start(b0, z) ? RDNA4N_DAL_F_AT_START : RDNA4N_DAL_F_ABOVE_START;   // back at the start, or a floor still holding it above
-            }
-        }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        m.refuse = kRefNoLock;
+        if (out) *out = m;
+        return kIOReturnNoResources;
     }
+
+    const kern_return_t rc = raw_send_locked(dev, msg, param, 0ull, m);
+    DAL_LOG("msg=0x%02x param=0x%x preresp=0x%x resp=0x%x (%s) arg=0x%x us=%u",
+            m.msg, m.param, m.preResp, m.resp, resp_name(m.resp), m.arg, m.us);
+    if (out) *out = m;
+    return rc;
 }
 
-bool dal_busy() { return __atomic_load_n(&gDalOwner, __ATOMIC_SEQ_CST) == kOwnerDal; }
+kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_result *out) {
+    if (step < kE1b || step > kE4 || !out) {
+        return kIOReturnBadArgument;
+    }
 
-IOReturn dal_run_step(DeviceContext &dev, uint32_t step, rdna4n_dal_result *out) {
-    if (out == nullptr || step < kE1b || step > kStepLast) return kIOReturnBadArgument;
     memset(out, 0, sizeof(*out));
-    out->step = step;
+    out->step      = step;
     out->underflow = RDNA4N_DAL_UNDERFLOW_NA;
-    out->flags = RDNA4N_DAL_F_UNDERFLOW_UNREAD | RDNA4N_DAL_F_VUPDATE_UNCOUNTED;
-    out->level = boot_arg_level();
-    // 0.0.605: the DAL step and the mode trial refuse each other. Each sets its own flag FIRST (sequentially consistent) and then reads the other's, so at least one of the two sees the other.
-    const bool gotBusy = owner_cas(kOwnerIdle, kOwnerDal);   // (owner 2 = a clock hold is up: the step is DENIED busy)
-    const bool busy = !gotBusy || rdna4dcn::modeTrialBusy();
-    const uint32_t gated = dal_gated_level();
-    const uint32_t deny = pre_gate(native_gate_ok(), gated, step, gDal.e1bOk, gDal.latch.stopped, busy);
+    out->flags     = RDNA4N_DAL_F_UNDERFLOW_UNREAD | RDNA4N_DAL_F_VUPDATE_UNCOUNTED;
+
+    const bool     nativeOk  = native_gate_ready();
+    const uint32_t bootLevel = read_boot_level_arg();
+    const uint32_t effLevel  = nativeOk ? bootLevel : 0u;
+    const bool     latched   = (__atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u);
+    const bool     busyNow   = (__atomic_load_n(&gOwner, __ATOMIC_ACQUIRE) != kOwnerIdle) ||
+                               rdna4dcn::modeTrialBusy();
+
+    out->level = effLevel;
+    if (latched) {
+        out->latched = 1u;
+        out->flags  |= RDNA4N_DAL_F_LATCHED;
+    }
+
+    const uint32_t deny = pre_gate(nativeOk, bootLevel, step, gE1bDone, latched, busyNow);
     if (deny != kDenyNone) {
-        out->verdict = kDenied; out->deny = deny; out->rc = (uint32_t)kIOReturnNotPermitted;
-        out->latched = gDal.latch.stopped ? 1u : 0u;
-        if (gDal.latch.stopped) out->flags |= RDNA4N_DAL_F_LATCHED;
-        if (gDal.e1bOk) out->flags |= RDNA4N_DAL_F_E1B_DONE;
-        DAL_LOG("dal-step %u: DENIED (reason %u; boot-arg level %u, gated level %u, latched %d, e1b %d, busy %d)", step, deny, out->level, gated,
-                gDal.latch.stopped ? 1 : 0, gDal.e1bOk ? 1 : 0, busy ? 1 : 0);
-        if (gotBusy) owner_cas(kOwnerDal, kOwnerIdle);
+        out->verdict = kDenied;
+        out->deny    = deny;
         return kIOReturnSuccess;
     }
-    memset(&gRun, 0, sizeof(gRun));
-    gRun.dev = &dev; gRun.r = out;
-    if (step == kE1b) gDal.e1bOk = false;         // a failed re-run leaves E1b un-done
 
-    const Decoded b0 = read_decoded();
-    fill_before(b0);
-    if (!b0.ok) { gRun.verdict = kDenied; out->deny = kDenyBaseline; DAL_LOG("dal-step %u: the clock registers are unreadable", step); }
-    else if (step == kE1b) step_e1b(b0);
-    else step_raise(step, b0);
+    DalOwnerGuard owner;
+    if (!owner.acquire()) {
+        out->verdict = kDenied;
+        out->deny    = kDenyBusy;
+        return kIOReturnSuccess;
+    }
 
-    if (gRun.verdict == kVNone) gRun.verdict = kGlitch;   // a path that decided nothing is not a pass
-    out->verdict = gRun.verdict;
-    gDal.latch = latch_apply(gDal.latch, step, gRun.verdict);
-    out->latched = gDal.latch.stopped ? 1u : 0u;
-    if (gDal.latch.stopped) out->flags |= RDNA4N_DAL_F_LATCHED;
-    if (gDal.e1bOk) out->flags |= RDNA4N_DAL_F_E1B_DONE;
-    if (out->dentist_after == 0u) out->dentist_after = RREG32(dev, dal_reg_dentist(dev));
-    DAL_LOG("dal-step E%s verdict=%s(%u) rc=0x%x failmsg=0x%x nmsg=%u latched=%u flags=0x%x khz before %u/%u after %u/%u restored %u/%u frames %u..%u dwell %u ms",
-            step == kE1b ? "1b" : step == kE2 ? "2" : step == kE3 ? "3" : "4", verdict_name(out->verdict), out->verdict, out->rc, out->fail_msg, out->nmsg,
-            out->latched, out->flags, out->khz_before[0], out->khz_before[1], out->khz_after[0], out->khz_after[1], out->khz_restored[0], out->khz_restored[1],
-            out->frame_before, out->frame_after, out->dwell_ms);
-    owner_cas(kOwnerDal, kOwnerIdle);
+    // ---- Step E1b: query-only version and DPM table probe ----
+    if (step == kE1b) {
+        Decoded base {};
+        if (!read_display_clocks(dev, &base) || !baseline_ok(base)) {
+            out->verdict = kDenied;
+            out->deny    = kDenyBaseline;
+            return kIOReturnSuccess;
+        }
+        record_baseline(out, base);
+
+        auto query = [&](uint32_t msg, uint32_t param, DalMsg &m) -> kern_return_t {
+            const kern_return_t rc = smu_dal_send(dev, msg, param, &m);
+            out->nmsg++;
+            record_last_msg(out, m);
+            return rc;
+        };
+
+        const uint32_t hdrMsgs[3] = {
+            kMsgGetSmuVersion, kMsgGetDriverIfVersion, kMsgGetMsgHeaderVersion
+        };
+        uint32_t *hdrDst[3] = {
+            &out->smu_version, &out->if_version, &out->header_version
+        };
+        for (int i = 0; i < 3; ++i) {
+            DalMsg m {};
+            const kern_return_t rc = query(hdrMsgs[i], 0u, m);
+            if (rc != kIOReturnSuccess) {
+                out->fail_msg = hdrMsgs[i];
+                out->rc       = static_cast<uint32_t>(rc);
+                apply_latch(out, rc == kIOReturnTimeout ? kTimeout : kRefused);
+                return kIOReturnSuccess;
+            }
+            *hdrDst[i] = m.arg;
+        }
+
+        for (uint32_t ci = 0u; ci < 2u; ++ci) {
+            const uint32_t clk = (ci == 0u) ? kClkDispclk : kClkDppclk;
+            DalMsg cm {};
+            const kern_return_t crc = query(kMsgGetDpmFreqByIndex, (clk << 16) | kIndexAll, cm);
+            if (crc != kIOReturnSuccess) {
+                out->fail_msg = kMsgGetDpmFreqByIndex;
+                out->rc       = static_cast<uint32_t>(crc);
+                apply_latch(out, crc == kIOReturnTimeout ? kTimeout : kRefused);
+                return kIOReturnSuccess;
+            }
+            if (level_fine_grained(cm.arg)) {
+                out->flags |= RDNA4N_DAL_F_FINE_GRAINED;
+            }
+            const uint32_t count = level_count(cm.arg);
+            if (count == 0u || count > kDpmMaxLevels) {
+                out->fail_msg = kMsgGetDpmFreqByIndex;
+                apply_latch(out, kGlitch);
+                return kIOReturnSuccess;
+            }
+            out->dpm_count[ci] = count;
+
+            uint32_t maxMhz = 0u;
+            for (uint32_t idx = 0u; idx < count; ++idx) {
+                DalMsg lm {};
+                const kern_return_t lrc = query(kMsgGetDpmFreqByIndex, (clk << 16) | idx, lm);
+                if (lrc != kIOReturnSuccess) {
+                    out->fail_msg = kMsgGetDpmFreqByIndex;
+                    out->rc       = static_cast<uint32_t>(lrc);
+                    apply_latch(out, lrc == kIOReturnTimeout ? kTimeout : kRefused);
+                    return kIOReturnSuccess;
+                }
+                const uint32_t mhz = level_mhz(lm.arg);
+                out->dpm_mhz[ci][idx] = static_cast<uint16_t>(mhz);
+                if (mhz > maxMhz) maxMhz = mhz;
+            }
+            out->dpm_max_mhz[ci] = maxMhz;
+
+            if (ci == 0u) {
+                DalMsg dcm {};
+                const kern_return_t drc = query(kMsgGetDcModeMaxDpmFreq, clk << 16, dcm);
+                out->dc_max_resp = dcm.resp;
+                if (drc == kIOReturnTimeout) {
+                    out->fail_msg = kMsgGetDcModeMaxDpmFreq;
+                    out->rc       = static_cast<uint32_t>(drc);
+                    apply_latch(out, kTimeout);
+                    return kIOReturnSuccess;
+                }
+                if (drc == kIOReturnSuccess) {
+                    if (dcm.arg >= 20000u) out->flags |= RDNA4N_DAL_F_UNIT_KHZ_SEEN;
+                    out->dc_max_mhz[0] = norm_mhz(dcm.arg);
+                }
+            }
+        }
+
+        Decoded after {};
+        if (!read_display_clocks(dev, &after) ||
+            after.dispDid != base.dispDid || after.dppDid != base.dppDid) {
+            record_after(out, after);
+            apply_latch(out, kGlitch);
+            return kIOReturnSuccess;
+        }
+        record_after(out, after);
+
+        if (out->dpm_max_mhz[0] < 540u) out->flags |= RDNA4N_DAL_F_LOW_MAX;
+        if (out->dpm_max_mhz[0] < 520u) out->flags |= RDNA4N_DAL_F_ODM;
+
+        if (e1b_enables(out->dpm_count[0], out->dpm_max_mhz[0], out->dpm_max_mhz[1])) {
+            gE1bDone = true;
+            gMaxDisp = out->dpm_max_mhz[0];
+            gMaxDpp  = out->dpm_max_mhz[1];
+            out->flags |= RDNA4N_DAL_F_E1B_DONE;
+        }
+
+        out->verdict = judge_e1b(out->dpm_count[0], out->dpm_max_mhz[0]);
+        return kIOReturnSuccess;
+    }
+
+    // ---- Steps E2 / E3 / E4: guarded clock raise, dwell, and restore ----
+    rdna4n_scan_query sq {};
+    if (rdna4dcn::scanQuery(&sq) != 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyFrames;
+        return kIOReturnSuccess;
+    }
+    if ((sq.flags & RDNA4N_SCANQ_ACQUIRED) != 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyAcquired;
+        return kIOReturnSuccess;
+    }
+    if ((sq.flags & RDNA4N_SCANQ_LIT) == 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyFrames;
+        return kIOReturnSuccess;
+    }
+
+    rdna4n_scan_status ref0 {}, ref1 {};
+    const uint64_t tRef0 = now_us();
+    if (rdna4dcn::scanStatus(&ref0) != 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyFrames;
+        return kIOReturnSuccess;
+    }
+    for (int i = 0; i < 10; ++i) IOSleep(200);
+    const uint64_t tRef1 = now_us();
+    if (rdna4dcn::scanStatus(&ref1) != 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyFrames;
+        return kIOReturnSuccess;
+    }
+    const uint32_t refFrames = frame_delta(static_cast<uint32_t>(ref0.frame_count),
+                                           static_cast<uint32_t>(ref1.frame_count));
+    const uint32_t refMs     = static_cast<uint32_t>((tRef1 - tRef0) / 1000ull);
+    if (refFrames == 0u || refMs == 0u) {
+        out->verdict = kDenied;
+        out->deny    = kDenyFrames;
+        return kIOReturnSuccess;
+    }
+
+    Decoded base {};
+    if (!read_display_clocks(dev, &base) || !baseline_ok(base)) {
+        out->verdict = kDenied;
+        out->deny    = kDenyBaseline;
+        return kIOReturnSuccess;
+    }
+    record_baseline(out, base);
+
+    const Plan plan = plan_for(step);
+    for (uint32_t i = 0u; i < plan.nRaise; ++i) {
+        const uint32_t ci = plan.raise[i].clk - kClkDispclk;
+        if (ci < 2u) out->target_mhz[ci] = plan.raise[i].mhz;
+    }
+
+    // Pre-check allowlist for every planned raise and restore before transmitting.
+    for (uint32_t i = 0u; i < plan.nRaise; ++i) {
+        const uint32_t clk = plan.raise[i].clk;
+        const uint32_t rRaise = allow_check(effLevel, kMsgSetHardMinByFreq,
+                                            param_hardmin(clk, plan.raise[i].mhz),
+                                            gMaxDisp, gMaxDpp);
+        if (rRaise != kAllow) {
+            out->verdict = kDenied;
+            out->refuse  = rRaise;
+            return kIOReturnSuccess;
+        }
+        const uint32_t rRest = allow_check(effLevel, kMsgSetHardMinByFreq,
+                                           param_hardmin(clk, restore_mhz_for(base, clk)),
+                                           gMaxDisp, gMaxDpp);
+        if (rRest != kAllow) {
+            out->verdict = kDenied;
+            out->refuse  = rRest;
+            return kIOReturnSuccess;
+        }
+    }
+
+    uint32_t raisedMask  = 0u;
+    bool     mailboxDead = false;
+    uint32_t verdict     = kPass;
+    DalMsg   lastMsg {};
+
+    for (uint32_t i = 0u; i < plan.nRaise; ++i) {
+        const uint32_t clk = plan.raise[i].clk;
+        const uint32_t ci  = clk - kClkDispclk;
+        const HardMinOutcome r = send_hardmin_and_poll(
+            dev, clk, plan.raise[i].mhz, &out->nmsg, &lastMsg);
+        record_last_msg(out, lastMsg);
+        out->hardmin_poll_us = r.pollUs;
+        if (r.acked) {
+            raisedMask |= (1u << clk);
+            if (ci < 2u) out->grant_reply[ci] = r.grantArg;
+        }
+        if (r.status == kHmMailbox) {
+            mailboxDead   = true;
+            out->fail_msg = r.failMsg;
+            out->rc       = static_cast<uint32_t>(r.failRc);
+            verdict       = kTimeout;
+            break;
+        }
+        if (r.status == kHmPollTimeout) {
+            out->fail_msg = r.failMsg;
+            out->rc       = static_cast<uint32_t>(r.failRc);
+            out->flags   |= RDNA4N_DAL_F_POLL_TIMEOUT;
+            verdict       = kTimeout;
+            break;
+        }
+        if (r.status != kHmOk) {
+            out->fail_msg = r.failMsg;
+            out->rc       = static_cast<uint32_t>(r.failRc);
+            verdict       = kRefused;
+            break;
+        }
+    }
+
+    Decoded after {};
+    if (!mailboxDead && verdict == kPass) {
+        if (!read_display_clocks(dev, &after)) {
+            verdict = kGlitch;
+        } else {
+            record_after(out, after);
+            verdict = judge_reading(plan, base, after);
+        }
+    }
+
+    if (verdict == kPass && plan.dwellMs > 0u) {
+        rdna4n_scan_status stStart {}, stEnd {};
+        const uint64_t tDwell0 = now_us();
+        if (rdna4dcn::scanStatus(&stStart) != 0u) {
+            verdict = kGlitch;
+        } else {
+            out->frame_before = static_cast<uint32_t>(stStart.frame_count & 0xFFFFFFu);
+            uint32_t lastFrame = static_cast<uint32_t>(stStart.frame_count);
+            uint64_t lastAdvUs = tDwell0;
+            stEnd = stStart;
+
+            while ((now_us() - tDwell0) / 1000ull < plan.dwellMs) {
+                IOSleep(100);
+                rdna4n_scan_status stCur {};
+                const uint64_t tNow = now_us();
+                if (rdna4dcn::scanStatus(&stCur) != 0u) {
+                    verdict = kGlitch;
+                    break;
+                }
+                stEnd = stCur;
+                const uint32_t curFrame = static_cast<uint32_t>(stCur.frame_count);
+                if (frame_delta(lastFrame, curFrame) > 0u) {
+                    lastFrame = curFrame;
+                    lastAdvUs = tNow;
+                } else if (frames_stalled(lastFrame, curFrame,
+                                          static_cast<uint32_t>((tNow - lastAdvUs) / 1000ull))) {
+                    verdict = kGlitch;
+                    break;
+                }
+
+                Decoded dCur {};
+                if (!read_display_clocks(dev, &dCur)) {
+                    verdict = kGlitch;
+                    break;
+                }
+                const uint32_t dv = judge_dwell(plan, base, dCur);
+                if (dv != kPass) {
+                    verdict = dv;
+                    break;
+                }
+            }
+
+            const uint64_t tDwell1 = now_us();
+            out->frame_after = static_cast<uint32_t>(stEnd.frame_count & 0xFFFFFFu);
+            out->dwell_ms    = static_cast<uint32_t>((tDwell1 - tDwell0) / 1000ull);
+            if (verdict == kPass) {
+                const uint32_t dwellFrames = frame_delta(static_cast<uint32_t>(stStart.frame_count),
+                                                         static_cast<uint32_t>(stEnd.frame_count));
+                if (!rate_ok(refFrames, refMs, dwellFrames, out->dwell_ms)) {
+                    verdict = kGlitch;
+                }
+            }
+        }
+    }
+
+    // Restore: reverse order for clocks raised by this step, then any unraised regressed clocks.
+    Decoded cur {};
+    read_display_clocks(dev, &cur);
+    const uint32_t rMask = restore_mask(raisedMask, base, cur);
+
+    if (mailboxDead) {
+        out->flags |= RDNA4N_DAL_F_RESTORE_FAILED;
+    } else if (rMask != 0u) {
+        uint32_t restoreClks[2] = {};
+        uint32_t restoreCount = 0u;
+        for (int i = static_cast<int>(plan.nRaise) - 1; i >= 0; --i) {
+            const uint32_t clk = plan.raise[i].clk;
+            if ((raisedMask & (1u << clk)) != 0u) {
+                restoreClks[restoreCount++] = clk;
+            }
+        }
+        const uint32_t allClks[2] = { kClkDispclk, kClkDppclk };
+        for (uint32_t clk : allClks) {
+            if ((rMask & (1u << clk)) != 0u && (raisedMask & (1u << clk)) == 0u) {
+                restoreClks[restoreCount++] = clk;
+            }
+        }
+
+        bool restoreMsgOk = true;
+        for (uint32_t k = 0u; k < restoreCount; ++k) {
+            const uint32_t clk = restoreClks[k];
+            const HardMinOutcome rr = send_hardmin_and_poll(
+                dev, clk, restore_mhz_for(base, clk), &out->nmsg, &lastMsg);
+            record_last_msg(out, lastMsg);
+            if (rr.status == kHmMailbox) {
+                restoreMsgOk = false;
+                if (out->fail_msg == 0u) {
+                    out->fail_msg = rr.failMsg;
+                    out->rc       = static_cast<uint32_t>(rr.failRc);
+                }
+                if (verdict == kPass) verdict = kTimeout;
+                break;
+            }
+            if (rr.status == kHmFailed) {
+                restoreMsgOk = false;
+                if (out->fail_msg == 0u) {
+                    out->fail_msg = rr.failMsg;
+                    out->rc       = static_cast<uint32_t>(rr.failRc);
+                }
+                if (verdict == kPass) verdict = kRefused;
+                break;
+            }
+        }
+
+        Decoded rest {};
+        const bool restReadOk = read_display_clocks(dev, &rest);
+        if (restReadOk) {
+            out->khz_restored[0] = rest.dispKhz;
+            out->khz_restored[1] = rest.dppKhz;
+        }
+        if (restoreMsgOk && restReadOk && restored_ok(base, rest)) {
+            out->flags |= RDNA4N_DAL_F_RESTORED;
+            if (at_start(base, rest)) {
+                out->flags |= RDNA4N_DAL_F_AT_START;
+            } else {
+                out->flags |= RDNA4N_DAL_F_ABOVE_START;
+            }
+        } else {
+            out->flags |= RDNA4N_DAL_F_RESTORE_FAILED;
+            if (verdict == kPass) {
+                verdict = (restReadOk && !restored_ok(base, rest)) ? kRegressed : kGlitch;
+            }
+        }
+    }
+
+    apply_latch(out, verdict);
     return kIOReturnSuccess;
 }
 
-// ---- 0.0.607, P4: the clock hold (SMU clock-hold sequence). The orchestration and every decision are in smu_dal_pure.h (hold_raise / hold_release, driven by the host tests); this is the hardware
-// half. Callers: the mode trial's trial thread (raise before the first display write; release after the 60 Hz restore verified), `dcnmode 0` and the kext stop (release after a verified golden restore).
-// NEVER the watchdog, never the interrupt handler, never under gMtLock or the scanout lock: it sleeps and waits on the PMFW.
-static HoldCtl gHold = { kHsIdle, &gDalOwner, Decoded{}, 0u, { 0u, 0u } };
-static DeviceContext *gHoldDev;
-static uint32_t hold_io_hard_min(void *, uint32_t clk, uint32_t mhz, bool *acked) {
-    *acked = false;
-    DalMsg m;
-    kern_return_t rc = smu_dal_send(*gHoldDev, kMsgSetHardMinByFreq, param_hardmin(clk, mhz), &m);
-    if (rc != kIOReturnSuccess) return (m.refuse == 0u && (rc == kIOReturnTimeout || rc == kIOReturnNoDevice)) ? kHmMailbox : kHmFailed;
-    *acked = true;
-    const uint64_t t0 = now_us();
-    for (;;) {
-        rc = smu_dal_send(*gHoldDev, kMsgReturnHardMinStatus, 0u, &m);
-        if (rc != kIOReturnSuccess) return (m.refuse == 0u && (rc == kIOReturnTimeout || rc == kIOReturnNoDevice)) ? kHmMailbox : kHmFailed;
-        if ((m.arg & (1u << clk)) != 0u) return kHmOk;
-        if (now_us() - t0 >= kHardMinPollUs) return kHmPollTimeout;
-        IOSleep(1);
-    }
+uint32_t dal_hold_pre() {
+    gHold.owner = &gOwner;
+    return hold_pre_check(dal_gated_level(),
+                          gE1bDone,
+                          __atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u,
+                          hold_state_now(gHold),
+                          __atomic_load_n(&gOwner, __ATOMIC_ACQUIRE));
 }
-static bool hold_io_decode(void *, Decoded *d) {
-    const DeviceContext &dv = *gHoldDev;
-    *d = decode_clocks(RREG32(dv, kRegPllReq), RREG32(dv, kRegDfs0), RREG32(dv, kRegDfs1), RREG32(dv, dal_reg_dentist(dv)));
-    return true;
-}
-static void hold_io_sleep(void *, uint32_t ms) { IOSleep(ms); }
-static uint64_t hold_io_now(void *) { return now_us(); }
-static void hold_io_latch(void *) { gDal.latch = latch_apply(gDal.latch, kE4, kRegressed); }
-static void hold_io_log(void *, uint32_t code, uint32_t a, uint32_t b, uint32_t c) {
-    switch (code) {
-    case kHlRaiseBegin:   DAL_LOG("hold: raise begins (need %u / %u kHz, target %u MHz)", a, b, kHoldMhz); break;
-    case kHlHardMin:      DAL_LOG("hold: hard-min clk %u -> code %u acked %u", a, b, c); break;
-    case kHlRaised:       DAL_LOG("hold: HELD (DISPCLK %u kHz, DPPCLK %u kHz, %u ms)", a, b, c); break;
-    case kHlUnwind:       DAL_LOG("hold: raise failed: unwinding (acked mask %#x, mailbox lost %u)", a, b); break;
-    case kHlReleaseBegin: DAL_LOG("hold: release begins (single claim)"); break;
-    case kHlReleased:     DAL_LOG("hold: RELEASED (DISPCLK %u kHz, DPPCLK %u kHz, %u ms)", a, b, c); break;
-    case kHlStuck:        DAL_LOG("hold: *** STUCK (%s; rc %u): the clocks may stay raised - harmless at 60 Hz; cold power cycle *** (DAL steps latched)", a == 1u ? "the 60 Hz restore did NOT verify: never released" : a == 2u ? "the release did not verify" : "the raise could not be undone", b); break;
-    case kHlRefused:      DAL_LOG("hold: refused before any message (pre-check %u)", a); break;
-    default: break;
-    }
-}
-static HoldIo hold_io() { return HoldIo{ nullptr, hold_io_hard_min, hold_io_decode, hold_io_sleep, hold_io_now, hold_io_latch, hold_io_log }; }
 
-uint32_t dal_hold_pre() { return hold_pre_check(dal_gated_level(), gDal.e1bOk, gDal.latch.stopped, hold_state_now(gHold), hold_owner_now(gHold)); }
-uint32_t dal_hold_state() { return hold_state_now(gHold); }
-uint32_t dal_hold_raise(DeviceContext &dev, uint32_t needDispKhz, uint32_t needDppKhz, HoldRep *rep, Decoded *after) {
-    HoldRep local;
-    HoldRep *r = rep != nullptr ? rep : &local;
-    gHoldDev = &dev;
-    const HoldIo io = hold_io();
-    return hold_raise(io, gHold, *r, dal_gated_level(), gDal.e1bOk, gDal.latch.stopped, needDispKhz, needDppKhz, after);
+uint32_t dal_hold_state() {
+    return hold_state_now(gHold);
 }
-uint32_t dal_hold_release(DeviceContext &dev, bool restoreBad, HoldRep *rep) {
-    HoldRep local;
-    HoldRep *r = rep != nullptr ? rep : &local;
-    gHoldDev = &dev;
-    const HoldIo io = hold_io();
-    return hold_release(io, gHold, *r, restoreBad);
+
+uint32_t dal_hold_raise(const DeviceContext &dev, uint32_t needDispKhz, uint32_t needDppKhz,
+                        HoldRep *rep, Decoded *after) {
+    gHold.owner = &gOwner;
+    HoldBridgeCtx ctx { &dev };
+    const HoldIo io {
+        &ctx, hold_cb_hard_min, hold_cb_decode, hold_cb_sleep,
+        hold_cb_now, hold_cb_latch, hold_cb_log
+    };
+    HoldRep localRep {};
+    HoldRep &targetRep = rep ? *rep : localRep;
+    return hold_raise(io, gHold, targetRep, dal_gated_level(), gE1bDone,
+                      __atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u,
+                      needDispKhz, needDppKhz, after);
 }
-}  // namespace amdgpu
+
+uint32_t dal_hold_release(const DeviceContext &dev, bool restoreBad, HoldRep *rep) {
+    gHold.owner = &gOwner;
+    HoldBridgeCtx ctx { &dev };
+    const HoldIo io {
+        &ctx, hold_cb_hard_min, hold_cb_decode, hold_cb_sleep,
+        hold_cb_now, hold_cb_latch, hold_cb_log
+    };
+    HoldRep localRep {};
+    HoldRep &targetRep = rep ? *rep : localRep;
+    return hold_release(io, gHold, targetRep, restoreBad);
+}
+
+kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev,
+                                           uint32_t dchubTimerReg,
+                                           ClockSnapshot &out) {
+    out = ClockSnapshot {};
+
+    uint32_t optIn = 0u;
+    if (!PE_parse_boot_argn("garnet-dmcub-fw", &optIn, sizeof(optIn)) || optIn != 1u) {
+        return kIOReturnNotPermitted;
+    }
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+    const IPVersion gcVer = dev.ip.getVersion(IPBlock::GC);
+    if (gcVer.major == 0u) {
+        return kIOReturnUnsupported;
+    }
+
+    ClockSnapshotReferences refStart {};
+    if (!read_snapshot_refs(dev, dchubTimerReg, refStart)) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
+    const uint64_t deadlineUs = now_us() + kSnapshotDeadlineUs;
+    ClockSnapshot work {};
+    work.references = refStart;
+    bool loggedDcSoftSkip = false;
+
+    for (const SnapshotClock &desc : kSnapshotClocks) {
+        ClockSnapshotRow &row = work.*(desc.row);
+        DalMsg cm {};
+        const kern_return_t crc = raw_send_locked(
+            dev, kMsgGetDpmFreqByIndex, (desc.id << 16) | kIndexAll, deadlineUs, cm);
+        if (crc != kIOReturnSuccess) {
+            return crc;
+        }
+
+        const bool fine = level_fine_grained(cm.arg);
+        const uint32_t count = level_count(cm.arg);
+        if (count == 0u || count > kDpmMaxLevels) {
+            return kIOReturnError;
+        }
+        row.rawCount    = cm.arg;
+        row.fineGrained = fine;
+        row.count       = count;
+
+        for (uint32_t idx = 0u; idx < count; ++idx) {
+            DalMsg lm {};
+            const kern_return_t lrc = raw_send_locked(
+                dev, kMsgGetDpmFreqByIndex, (desc.id << 16) | idx, deadlineUs, lm);
+            if (lrc != kIOReturnSuccess) {
+                return lrc;
+            }
+            const uint32_t mhz = level_mhz(lm.arg);
+            if (mhz == 0u || mhz > 10000u) {
+                return kIOReturnError;
+            }
+            row.kHz[idx] = mhz * 1000u;
+        }
+
+        if (desc.id != kClkDppclk) {
+            DalMsg dcm {};
+            const kern_return_t drc = raw_send_locked(
+                dev, kMsgGetDcModeMaxDpmFreq, desc.id << 16, deadlineUs, dcm);
+            if (drc == kIOReturnSuccess) {
+                if (dcm.arg > 10000u) {
+                    return kIOReturnError;
+                }
+                row.rawDcMax = dcm.arg;
+                row.dcMaxKHz = dcm.arg * 1000u;
+            } else if (is_optional_rejection(dcm.resp)) {
+                row.rawDcMax = 0u;
+                row.dcMaxKHz = 0u;
+                if (!loggedDcSoftSkip) {
+                    DAL_LOG("snapshot: soft-skipped optional DC cap (clk=%u resp=0x%x)",
+                            desc.id, dcm.resp);
+                    loggedDcSoftSkip = true;
+                }
+            } else {
+                return drc;
+            }
+        }
+    }
+
+    DalMsg umcMsg {};
+    const kern_return_t urc = raw_send_locked(dev, kMsgGetNumUmcChannels, 0u, deadlineUs, umcMsg);
+    if (urc == kIOReturnSuccess) {
+        if (umcMsg.arg == 0u || umcMsg.arg > 64u) {
+            return kIOReturnError;
+        }
+        work.umcChannels = umcMsg.arg;
+    } else if (is_optional_rejection(umcMsg.resp)) {
+        work.umcChannels = 0u;
+        DAL_LOG("snapshot: soft-skipped optional UMC channel query (resp=0x%x)", umcMsg.resp);
+    } else {
+        return urc;
+    }
+
+    ClockSnapshotReferences refEnd {};
+    if (!read_snapshot_refs(dev, dchubTimerReg, refEnd) ||
+        refEnd.pllRequest != refStart.pllRequest ||
+        refEnd.dpRefDfs   != refStart.dpRefDfs ||
+        refEnd.dchubTimer != refStart.dchubTimer) {
+        return kIOReturnAborted;
+    }
+
+    out = work;
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint32_t cabWays) {
+    if (!valid_cab_ways(cabWays)) {
+        return kIOReturnBadArgument;
+    }
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
+    struct Cmd { uint32_t msg; uint32_t armParam; uint32_t disarmParam; };
+    Cmd cmds[4] {};
+    uint32_t nCmd = 0u;
+    cmds[nCmd++] = { kMsgSetAlwaysWaitDmcubResp, 1u, 0u };
+    cmds[nCmd++] = { kMsgIndicateDrrStatus,      1u, 0u };
+    if (cabWays > 0u) {
+        cmds[nCmd++] = { kMsgSetCabForUclkPstate, param_cab_for_uclk(cabWays), 0u };
+    }
+    cmds[nCmd++] = { kMsgSetUclkPstateAllow, 1u, 0u };
+
+    uint32_t sent = 0u;
+    for (uint32_t i = 0u; i < nCmd; ++i) {
+        DalMsg m {};
+        const kern_return_t rc = raw_send_locked(dev, cmds[i].msg, cmds[i].armParam, 0ull, m);
+        if (rc != kIOReturnSuccess) {
+            if (rc != kIOReturnTimeout) {
+                for (int u = static_cast<int>(sent) - 1; u >= 0; --u) {
+                    DalMsg um {};
+                    const kern_return_t urc = raw_send_locked(
+                        dev, cmds[u].msg, cmds[u].disarmParam, 0ull, um);
+                    if (urc == kIOReturnTimeout) break;
+                }
+            }
+            return rc;
+        }
+        sent++;
+    }
+
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) {
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
+    const uint32_t msgs[3] = {
+        kMsgSetAlwaysWaitDmcubResp,
+        kMsgIndicateDrrStatus,
+        kMsgSetCabForUclkPstate
+    };
+    const uint32_t count = hadCab ? 3u : 2u;
+    kern_return_t firstErr = kIOReturnSuccess;
+    for (uint32_t i = 0u; i < count; ++i) {
+        DalMsg m {};
+        const kern_return_t rc = raw_send_locked(dev, msgs[i], 0u, 0ull, m);
+        if (rc != kIOReturnSuccess) {
+            if (firstErr == kIOReturnSuccess) firstErr = rc;
+            if (rc == kIOReturnTimeout) break;
+        }
+    }
+    return firstErr;
+}
+
+} // namespace amdgpu

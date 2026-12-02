@@ -1,39 +1,45 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  fw_loader.h — FirmwareLoader implementation over the embedded gfx1201 blobs:
-//  decodes each .bin into LOAD_IP_FW payloads (amdgpu_ucode_extract), stages a
-//  payload into the PSP fw_buf on first request (psp_fw_buf_stage) and hands
-//  psp_load_non_psp_fw the MC address. "Not present" -> kIOReturnUnsupported,
-//  which the loader treats as "skip" (reference contract).
-//
+// Per-ASIC firmware loader translating Garnet firmware table blobs into
+// lazily staged PSP LOAD_IP_FW payloads.
+
 #pragma once
-#include "amdgpu_regs.h"
+
+#include <stdint.h>
+
 #include "amdgpu_psp.h"
+#include "amdgpu_regs.h"
 
 namespace amdgpu {
 
-struct FwLoaderState {
-    DeviceContext *dev { nullptr };
-    PSPContext    *psp { nullptr };
-    struct Entry {
-        uint32_t       fw_type;   // psp_gfx_fw_type
-        const uint8_t *src;       // bytes inside the embedded blob
-        uint32_t       size;
-        uint64_t       mc;        // MC address once staged
-        bool           staged;
-        const char    *blob;      // blob name for logging
-    };
-    static constexpr uint32_t kMaxEntries = 64;
-    Entry    entries[kMaxEntries] {};
-    uint32_t count { 0 };
-    bool imuPresent { false }, rlcPresent { false }, cpPresent { false },
-         sdmaPresent { false }, mesPresent { false }, smuPresent { false },
-         dmubPresent { false };
-    uint32_t vcnVersion { 0 };
+struct FwPayloadEntry {
+    uint32_t       fw_type = 0;
+    const uint8_t *src     = nullptr;
+    uint32_t       size    = 0;
+    uint64_t       mc      = 0;
+    bool           staged  = false;
 };
 
-// Decode every embedded blob into payload entries (no hardware access).
-kern_return_t  fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &st);
-FirmwareLoader fw_loader_make(FwLoaderState &st);
-const FwLoaderState::Entry *fw_loader_find(const FwLoaderState &st, uint32_t fw_type);
+constexpr uint32_t kFwLoaderMaxEntries = 48u;
+
+struct FwLoaderState {
+    DeviceContext  *dev         = nullptr;
+    PSPContext     *psp         = nullptr;
+    FwPayloadEntry  entries[kFwLoaderMaxEntries] = {};
+    uint32_t        count       = 0;
+    bool            smuPresent  = false;
+    bool            imuPresent  = false;
+    bool            rlcPresent  = false;
+    bool            cpPresent   = false;
+    bool            mesPresent  = false;
+    bool            sdmaPresent = false;
+    bool            dmubPresent = false;
+    uint32_t        vcnVersion  = 0;
+};
+
+kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &state);
+const FwPayloadEntry *fw_loader_find(const FwLoaderState &state, uint32_t fw_type);
+FirmwareLoader fw_loader_make(FwLoaderState &state);
 
 } // namespace amdgpu

@@ -1,1089 +1,580 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Geramy Loveless (upstream mac-amdgpu MIT base)
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  gfx_v12_0.cpp — GFX12 top-level configuration.
-//
-//  Ported from lemonade-sdk/mac-amdgpu (MIT), commit 3bdeed2,
-//  dext/amdgpu/gfx_v12_0.cpp (arm64 DriverKit dext) onto the
-//  GarnetDriver x86 kernel kext compatibility layer in src/amd/.
-//
-//  Copyright (c) the mac-amdgpu authors. MIT licence — see ../../NOTICE.
-//
-//  Implements the gfx_v12_0_constants_init bringup helpers:
-//      - gpu_early_init            (gfx_v12_0.c:1640)
-//      - get_gb_addr_config        (gfx_v12_0.c:3575)
-//      - setup_rb                  (gfx_v12_0.c:1731)
-//      - get_sa_active_bitmap      (gfx_v12_0.c:1694)
-//      - get_rb_active_bitmap      (gfx_v12_0.c:1712)
-//      - select_se_sh              (gfx_v12_0.c:1667)
-//      - get_cu_info               (gfx_v12_0.c:5737)
-//      - get_wgp_active_bitmap_per_sh (gfx_v12_0.c:5704)
-//      - get_cu_active_bitmap_per_sh  (gfx_v12_0.c:5719)
-//      - init_compute_vmid         (gfx_v12_0.c:1766)
-//      - constants_init            (gfx_v12_0.c:1806)
-//  plus the MQD builders (gfx_v12_0.c:2969 / :3143).
-//
-//  Audit-7 #8 / #9.
-//
-//  ================= Deviations from reference =========================
-//
-//  1. Platform shims: os_log -> IOLog via GFX_LOG (amdgpu_log.h); no
-//     %{public}s (none were present); no DriverKit includes. The
-//     reference's `#include "amdgpu_mes.h"` is dropped — the four
-//     kCP_*_DEFAULT constants it supplied now live in amdgpu_gfx.h.
-//
-//  2. RDNA4 caps: max_sh_per_se is 2, not the reference's 1.
-//     The reference comment claims "4 SEs x 1 SA x 4 RBs/SE x 8 CUs/SA"
-//     for R9700; that is 32 CUs, but the R9700 and the RX 9070 XT are the
-//     same Navi 48 die with 64 CUs (32 WGPs) = 4 SE x 2 SA x 4 WGP.
-//     With max_sh_per_se = 1, get_cu_info only walks shader arrays
-//     0..3 of 8 and under-reports CUs by 2x, and setup_rb builds an
-//     RB bitmap from a 4-entry SA mask instead of 8. Everything else
-//     about the harvest decode is unchanged — the *enabled* counts
-//     still come only from the harvest registers, never assumed.
-//     RDNA4: the caps come from the discovery gc_info table
-//     (DeviceContext::gc), else the selected chip's fallback row
-//     (amdgpu_asic.h: Navi 48 4x2x8, Navi 44 2x2x8). No guess when
-//     neither is available.
-//
-//  3. gpu_early_init split out of constants_init into its own function
-//     (the reference inlines it) and given upstream's IP_VERSION(12,0,1)
-//     sc_* FIFO constants, which the reference omits. No MMIO either way.
-//
-//  4. ADDED gfx_probe_gc_bases(): a read-only diagnostic + safety gate
-//     that runs before the first register WRITE. The reference addressed
-//     every GC register in this file at SOC15 BASE_IDX 0. We now have
-//     gc_12_0_0_offset.h (ref/linux-asic-reg/, documentation only — never
-//     compiled) and every register's BASE_IDX comes from its
-//     reg<NAME>_BASE_IDX line, centralised in GFXRegBaseIdx
-//     (amdgpu_gfx.h). GRBM_GFX_INDEX / GRBM_GFX_CNTL / SH_MEM_* and the
-//     three GC_USER_* harvest registers are BASE_IDX 1, not 0.
-//     The probe now reads GRBM_GFX_INDEX at its own (header) segment and
-//     aborts constants_init — no writes at all — if THAT read returns
-//     0xFFFFFFFF, because on this card the display is scanning out and a
-//     GRBM_GFX_INDEX write landing on an unrelated GC register is not
-//     something to do blind. The other segment is still read and logged
-//     as a cross-check.
-//
-//  5. Logging: every harvest/config register value is logged with its
-//     absolute dword address (on hardware the log
-//     is all we get). The reference logs only summaries.
-//
-//  6. gfx_constants_init(dev) convenience overload uses a file-scope
-//     `static GFXConfig` instead of a function-local static: kexts do
-//     not reliably run C++ static constructors or guard variables, and
-//     a file-scope POD lands in .bss zero-initialised.
-//
-//  7. No GMC/PSP state is referenced. Upstream's constants_init reads
-//     gmc.private_aperture_start / shared_aperture_start for the
-//     VMID >= 1 SH_MEM_BASES write; the reference already substitutes
-//     the fixed RDNA4 default apertures (SHARED=0x1, PRIVATE=0x2) and
-//     we keep that. If GMC code later exposes the real apertures,
-//     they belong in GFXConfig as two new fields, not as an include.
-//  =====================================================================
-//
+// Ported from lemonade-sdk/mac-amdgpu @ 99f17badeb85d1596ed0487993d09d05fa812fa5
+// (dext/amdgpu/gfx_v12_0.cpp) with Garnet Linux v6.17 GC 12.0.0/12.0.1 golden
+// settings, NBIF 6.3.1 strap revision detection, and multi-SKU fallback geometry.
+
+#include "amdgpu_gfx.h"
 
 #include <string.h>
-#include "amdgpu_gfx.h"
+#include <IOKit/IOReturn.h>
+
+#include "amdgpu_asic.h"
+#include "amdgpu_field_defs.h"
 #include "amdgpu_log.h"
 
 namespace amdgpu {
 
-//------------------------------------------------------------------
-// GC register addressing. Unlike the reference (which hardcodes
-// SOC15 BASE_IDX 0 at every call site) each register carries its
-// segment index from GFXRegBaseIdx — see amdgpu_gfx.h.
-//------------------------------------------------------------------
-#define GC_REG(dev, name) \
-    SOC15_REG_OFFSET_BIDX((dev), IPBlock::GC, \
-                          GFXRegBaseIdx::name, GFXRegs::name)
+namespace {
 
-//------------------------------------------------------------------
-// Helpers — bit math.
-//------------------------------------------------------------------
-static inline uint32_t
-gfx_create_bitmask(uint32_t bit_width)
-{
-    // amdgpu_gfx.c:amdgpu_gfx_create_bitmask. Returns (1 << bw) - 1.
-    if (bit_width >= 32) return 0xFFFFFFFFu;
-    return (1u << bit_width) - 1u;
+inline uint32_t gfx_hweight32(uint32_t v) {
+    uint32_t c = 0u;
+    while (v != 0u) {
+        c += v & 1u;
+        v >>= 1;
+    }
+    return c;
 }
 
-static inline uint32_t
-gfx_hweight32(uint32_t v)
-{
-    // Standard popcount.
-    v = v - ((v >> 1) & 0x55555555u);
-    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
-    v = (v + (v >> 4)) & 0x0F0F0F0Fu;
-    return (v * 0x01010101u) >> 24;
+inline uint32_t gfx_create_bitmask(uint32_t width) {
+    if (width == 0u) return 0u;
+    if (width >= 32u) return 0xFFFFFFFFu;
+    return (1u << width) - 1u;
 }
 
-//------------------------------------------------------------------
-// gfx_probe_gc_bases — NOT in the reference. Deviation #4.
-//
-// Read-only. Logs GRBM_GFX_INDEX at both GC segments (and GB_ADDR_CONFIG
-// / GRBM_STATUS at their own header BASE_IDX) with absolute dword
-// addresses, then gates the first write on GRBM_GFX_INDEX reading the
-// reset pattern at ITS OWN header-declared BASE_IDX — which
-// gc_12_0_0_offset.h says is 1, not 0.
-//
-// Expected on a VBIOS-posted, idle GPU:
-//   GRBM_GFX_INDEX @GC[1] == 0xE0000000 (all three broadcast bits set)
-//   GRBM_GFX_INDEX @GC[0] == 0xFFFFFFFF (nothing there — that segment's
-//                            0x2200 is outside the decoded window)
-//   GB_ADDR_CONFIG @GC[0] == 0x08200545, GRBM_STATUS @GC[0] == 0x382c
-//
-// The gate is now the positive test (does GRBM_GFX_INDEX decode where the
-// header says it lives?) rather than the old negative one, which passed
-// vacuously as long as *something* answered at GC[0]+0x2200.
-//------------------------------------------------------------------
-static kern_return_t
-gfx_probe_gc_bases(const DeviceContext &dev, GFXConfig &cfg)
-{
-    // GRBM_GFX_INDEX at its own BASE_IDX (header: 1).
-    const uint32_t idx_own = GC_REG(dev, GRBM_GFX_INDEX);
-    const uint32_t v_idx_own = RREG32(dev, idx_own);
-    // GB_ADDR_CONFIG and GRBM_STATUS at their own BASE_IDX (header: 0).
-    const uint32_t gb_reg  = GC_REG(dev, GB_ADDR_CONFIG);
-    const uint32_t v_gb    = RREG32(dev, gb_reg);
-    const uint32_t st_reg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC,
-                                                   kGFXRegBaseIdx_GRBM_STATUS,
-                                                   GFXRegsRO::GRBM_STATUS);
-    const uint32_t v_st    = RREG32(dev, st_reg);
+inline uint32_t gfx_log2_u32(uint32_t v) {
+    uint32_t r = 0u;
+    while (v >>= 1) r++;
+    return r;
+}
 
-    GFX_LOG("probe: GC bases base[0]=%#x base[1]=%#x",
-            dev.ip.getBase(IPBlock::GC, 0), dev.ip.getBase(IPBlock::GC, 1));
-    GFX_LOG("probe: GRBM_GFX_INDEX (BASE_IDX %d) @%#x=%#010x  "
-            "GB_ADDR_CONFIG (BASE_IDX %d) @%#x=%#010x  "
-            "GRBM_STATUS (BASE_IDX %d) @%#x=%#010x",
-            GFXRegBaseIdx::GRBM_GFX_INDEX, idx_own, v_idx_own,
-            GFXRegBaseIdx::GB_ADDR_CONFIG, gb_reg, v_gb,
-            kGFXRegBaseIdx_GRBM_STATUS, st_reg, v_st);
+inline bool gfx_reg_in_bar5(const DeviceContext &dev, uint32_t regDword) {
+    if (!dev.rmmio) return false;
+    return static_cast<uint64_t>(regDword) * 4ull + 4ull <= dev.rmmioSize;
+}
 
-    // Cross-check read of GRBM_GFX_INDEX at the OTHER segment — pure
-    // diagnostics, kept so the log still shows both (for hardware trace logging).
-    if (dev.ip.isResolved(IPBlock::GC, GFXRegBaseIdx::kProbeAlternate)) {
-        const uint32_t idx_alt = SOC15_REG_OFFSET_BIDX(
-            dev, IPBlock::GC, GFXRegBaseIdx::kProbeAlternate,
-            GFXRegs::GRBM_GFX_INDEX);
-        GFX_LOG("probe: GRBM_GFX_INDEX cross-check at GC[%d] @%#x=%#010x "
-                "(expected garbage — not this register's BASE_IDX)",
-                GFXRegBaseIdx::kProbeAlternate, idx_alt,
-                RREG32(dev, idx_alt));
+void gfx_select_se_sh(const DeviceContext &dev, uint32_t seNum,
+                      uint32_t shNum, uint32_t instance) {
+    uint32_t data = 0u;
+    if (instance == 0xFFFFFFFFu) {
+        data |= GRBM_GFX_INDEX__INSTANCE_BROADCAST_WRITES_MASK;
     } else {
-        GFX_LOG("probe: GC[%d] segment not resolved by discovery — "
-                "no cross-check available", GFXRegBaseIdx::kProbeAlternate);
+        data |= (instance << GRBM_GFX_INDEX__INSTANCE_INDEX__SHIFT) &
+                GRBM_GFX_INDEX__INSTANCE_INDEX_MASK;
+    }
+    if (seNum == 0xFFFFFFFFu) {
+        data |= GRBM_GFX_INDEX__SE_BROADCAST_WRITES_MASK;
+    } else {
+        data |= (seNum << GRBM_GFX_INDEX__SE_INDEX__SHIFT) &
+                GRBM_GFX_INDEX__SE_INDEX_MASK;
+    }
+    if (shNum == 0xFFFFFFFFu) {
+        data |= GRBM_GFX_INDEX__SA_BROADCAST_WRITES_MASK;
+    } else {
+        data |= (shNum << GRBM_GFX_INDEX__SA_INDEX__SHIFT) &
+                GRBM_GFX_INDEX__SA_INDEX_MASK;
+    }
+    WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX,
+                                      GFXRegs::GRBM_GFX_INDEX), data);
+}
+
+void gfx_select_me_pipe_q(const DeviceContext &dev, uint32_t me,
+                          uint32_t pipe, uint32_t queue, uint32_t vmid) {
+    uint32_t v = 0u;
+    v |= (pipe  << GRBM_GFX_CNTL__PIPEID__SHIFT)  & GRBM_GFX_CNTL__PIPEID_MASK;
+    v |= (me    << GRBM_GFX_CNTL__MEID__SHIFT)    & GRBM_GFX_CNTL__MEID_MASK;
+    v |= (vmid  << GRBM_GFX_CNTL__VMID__SHIFT)    & GRBM_GFX_CNTL__VMID_MASK;
+    v |= (queue << GRBM_GFX_CNTL__QUEUEID__SHIFT) & GRBM_GFX_CNTL__QUEUEID_MASK;
+    WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_CNTL,
+                                      GFXRegs::GRBM_GFX_CNTL), v);
+}
+
+uint32_t gfx_get_sa_active_bitmap(const DeviceContext &dev, const GFXConfig &cfg) {
+    uint32_t data = RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GRBM_CC_GC_SA_UNIT_DISABLE,
+        GFXRegs::GRBM_CC_GC_SA_UNIT_DISABLE));
+    data |= RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GC_USER_SA_UNIT_DISABLE,
+        GFXRegs::GRBM_GC_USER_SA_UNIT_DISABLE));
+    data = (data & GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE_MASK) >>
+           GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
+    return (~data) & gfx_create_bitmask(cfg.max_shader_engines * cfg.max_sh_per_se);
+}
+
+uint32_t gfx_get_rb_active_bitmap(const DeviceContext &dev, const GFXConfig &cfg) {
+    uint32_t data = RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::CC_RB_BACKEND_DISABLE,
+        GFXRegs::CC_RB_BACKEND_DISABLE));
+    data |= RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GC_USER_RB_BACKEND_DISABLE,
+        GFXRegs::GC_USER_RB_BACKEND_DISABLE));
+    data = (data & CC_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK) >>
+           CC_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT;
+    return (~data) & gfx_create_bitmask(cfg.max_backends_per_se * cfg.max_shader_engines);
+}
+
+uint32_t gfx_get_wgp_active_bitmap_per_sh(const DeviceContext &dev, const GFXConfig &cfg) {
+    uint32_t data = RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::CC_GC_SHADER_ARRAY_CONFIG,
+        GFXRegs::CC_GC_SHADER_ARRAY_CONFIG));
+    data |= RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GC_USER_SHADER_ARRAY_CONFIG,
+        GFXRegs::GC_USER_SHADER_ARRAY_CONFIG));
+    data = (data & CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS_MASK) >>
+           CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT;
+    return (~data) & gfx_create_bitmask(cfg.max_cu_per_sh >> 1);
+}
+
+uint32_t gfx_get_cu_active_bitmap_per_sh(const DeviceContext &dev, const GFXConfig &cfg) {
+    const uint32_t wgpBitmap = gfx_get_wgp_active_bitmap_per_sh(dev, cfg);
+    uint32_t cuBitmap = 0u;
+    for (uint32_t w = 0u; w < 16u; ++w) {
+        if ((wgpBitmap & (1u << w)) != 0u) {
+            cuBitmap |= (3u << (2u * w));
+        }
+    }
+    return cuBitmap;
+}
+
+struct GoldenReg {
+    int      baseIdx;
+    uint32_t offset;
+    uint32_t mask;
+    uint32_t value;
+};
+
+// Linux v6.17 gfx_v12_0.c golden_settings_gc_12_0 + golden_settings_gc_12_0_rev0.
+constexpr GoldenReg kGoldenCommon[] = {
+    { GFXRegBaseIdx::DB_MEM_CONFIG,   GFXRegs::DB_MEM_CONFIG,   0x00008000u, 0x00008000u },
+};
+
+constexpr GoldenReg kGoldenRev0[] = {
+    { GFXRegBaseIdx::DB_MEM_CONFIG,   GFXRegs::DB_MEM_CONFIG,   0x0000000Fu, 0x0000000Fu },
+    { GFXRegBaseIdx::CB_HW_CONTROL_1, GFXRegs::CB_HW_CONTROL_1, 0x03000000u, 0x03000000u },
+    { GFXRegBaseIdx::GL2C_CTRL5,      GFXRegs::GL2C_CTRL5,      0x00000070u, 0x00000020u },
+};
+
+// NBIF 6.3.1 RCC_DEV0_EPF0_STRAP0 (NBIO BASE_IDX 2, dword offset 0x001C),
+// STRAP_ATI_REV_ID_DEV0_F0 in bits [27:24].
+constexpr uint32_t kNbifStrap0Offset = 0x001Cu;
+constexpr uint32_t kStrapRevShift    = 24u;
+constexpr uint32_t kStrapRevMask     = 0x0Fu;
+
+kern_return_t gfx_apply_golden_settings(const DeviceContext &dev) {
+    const IPVersion gcVer = dev.ip.getVersion(IPBlock::GC);
+    const bool isRdna4Gc = (gcVer.major == 12u && gcVer.minor == 0u &&
+                            (gcVer.rev == 0u || gcVer.rev == 1u));
+    if (!isRdna4Gc) {
+        return kIOReturnSuccess;
     }
 
-    cfg.gc_bases_probed = true;
+    // Preflight all mappings, IP bases, NBIO version, strap read, and live GC probe
+    // before issuing a single register write.
+    if (!dev.rmmio) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+    if (!dev.ip.isResolved(IPBlock::NBIO, 2)) {
+        return kIOReturnNotReady;
+    }
 
-    // Safety gate (deviation #4): do not start writing GRBM state through
-    // an address that does not decode. RREG32 returns 0xFFFFFFFF both for
-    // an offset outside the mapped BAR5 window and for an unclaimed PCIe
-    // read; neither is a legal GRBM_GFX_INDEX.
-    if (v_idx_own == 0xFFFFFFFFu) {
-        GFX_LOG("probe: GRBM_GFX_INDEX@%#x (GC[%d], the header's BASE_IDX) "
-                "reads 0xFFFFFFFF — GC register window does not decode; "
-                "refusing to write GRBM state",
-                idx_own, GFXRegBaseIdx::GRBM_GFX_INDEX);
+    const IPVersion nbioVer = dev.ip.getVersion(IPBlock::NBIO);
+    if (nbioVer.major != 6u || nbioVer.minor != 3u || nbioVer.rev != 1u) {
+        return kIOReturnUnsupported;
+    }
+
+    for (const GoldenReg &g : kGoldenCommon) {
+        const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, g.baseIdx, g.offset);
+        if (!gfx_reg_in_bar5(dev, reg)) return kIOReturnNotReady;
+    }
+    for (const GoldenReg &g : kGoldenRev0) {
+        const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, g.baseIdx, g.offset);
+        if (!gfx_reg_in_bar5(dev, reg)) return kIOReturnNotReady;
+    }
+
+    const uint32_t probeReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX, GFXRegs::GRBM_GFX_INDEX);
+    if (!gfx_reg_in_bar5(dev, probeReg)) return kIOReturnNotReady;
+    if (RREG32(dev, probeReg) == 0xFFFFFFFFu) {
         return kIOReturnNoDevice;
     }
-    if (v_idx_own != kGRBM_GFX_INDEX_BROADCAST_ALL) {
-        // Not fatal — the GPU may legitimately have a non-reset selection
-        // latched — but it is the single most useful line in the log if
-        // the segment ever moves again, so say so loudly.
-        GFX_LOG("probe: WARNING GRBM_GFX_INDEX@%#x=%#010x is not the "
-                "broadcast reset pattern %#010x; continuing",
-                idx_own, v_idx_own, kGRBM_GFX_INDEX_BROADCAST_ALL);
+
+    const uint32_t nbioSeg2 = dev.ip.getBase(IPBlock::NBIO, 2);
+    const uint32_t strapReg = nbioSeg2 + kNbifStrap0Offset;
+    const uint32_t strap = gfx_reg_in_bar5(dev, strapReg)
+        ? RREG32(dev, strapReg)
+        : SMN_RREG32(dev, strapReg);
+    if (strap == 0xFFFFFFFFu) {
+        return kIOReturnNoDevice;
+    }
+
+    const uint32_t revId = (strap >> kStrapRevShift) & kStrapRevMask;
+    auto writeSeq = [&](const GoldenReg *seq, size_t count) {
+        for (size_t i = 0u; i < count; ++i) {
+            const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, seq[i].baseIdx, seq[i].offset);
+            const uint32_t cur = RREG32(dev, reg);
+            const uint32_t nxt = (cur & ~seq[i].mask) | (seq[i].value & seq[i].mask);
+            WREG32(dev, reg, nxt);
+        }
+    };
+
+    writeSeq(kGoldenCommon, sizeof(kGoldenCommon) / sizeof(kGoldenCommon[0]));
+    if (revId == 0u) {
+        writeSeq(kGoldenRev0, sizeof(kGoldenRev0) / sizeof(kGoldenRev0[0]));
     }
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// gfx_select_se_sh — port of gfx_v12_0_select_se_sh (gfx_v12_0.c:1667).
-//
-// Writes GRBM_GFX_INDEX to scope subsequent reads to a particular
-// (SE, SH, instance) tuple. 0xffffffff means broadcast.
-//------------------------------------------------------------------
-static void
-gfx_select_se_sh(const DeviceContext &dev, uint32_t se_num,
-                 uint32_t sh_num, uint32_t instance)
-{
-    uint32_t data = 0;
+} // namespace
 
-    if (instance == 0xFFFFFFFFu) {
-        data = REG_SET_FIELD(0,    GRBM_GFX_INDEX, INSTANCE_BROADCAST_WRITES, 1);
-    } else {
-        data = REG_SET_FIELD(0,    GRBM_GFX_INDEX, INSTANCE_INDEX, instance);
-    }
-    if (se_num == 0xFFFFFFFFu) {
-        data = REG_SET_FIELD(data, GRBM_GFX_INDEX, SE_BROADCAST_WRITES, 1);
-    } else {
-        data = REG_SET_FIELD(data, GRBM_GFX_INDEX, SE_INDEX, se_num);
-    }
-    if (sh_num == 0xFFFFFFFFu) {
-        data = REG_SET_FIELD(data, GRBM_GFX_INDEX, SA_BROADCAST_WRITES, 1);
-    } else {
-        data = REG_SET_FIELD(data, GRBM_GFX_INDEX, SA_INDEX, sh_num);
-    }
-
-    WREG32(dev, GC_REG(dev, GRBM_GFX_INDEX), data);
-}
-
-//------------------------------------------------------------------
-// gfx_get_sa_active_bitmap — port of gfx_v12_0_get_sa_active_bitmap
-// (gfx_v12_0.c:1694). Combines CC + USER SA-disable masks.
-//------------------------------------------------------------------
-static uint32_t
-gfx_get_sa_active_bitmap(const DeviceContext &dev, const GFXConfig &cfg)
-{
-    const uint32_t cc_raw =
-        RREG32(dev, GC_REG(dev, GRBM_CC_GC_SA_UNIT_DISABLE));
-    const uint32_t cc_dis =
-        (cc_raw & GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE_MASK)
-        >> GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
-
-    const uint32_t user_raw =
-        RREG32(dev, GC_REG(dev, GRBM_GC_USER_SA_UNIT_DISABLE));
-    const uint32_t user_dis =
-        (user_raw & GRBM_GC_USER_SA_UNIT_DISABLE__SA_DISABLE_MASK)
-        >> GRBM_GC_USER_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
-
-    const uint32_t sa_mask =
-        gfx_create_bitmask(cfg.max_sh_per_se * cfg.max_shader_engines);
-    const uint32_t active = sa_mask & ~(cc_dis | user_dis);
-
-    GFX_LOG("harvest SA: GRBM_CC_GC_SA_UNIT_DISABLE@%#x=%#010x (dis=%#x) "
-            "GRBM_GC_USER_SA_UNIT_DISABLE@%#x=%#010x (dis=%#x) "
-            "sa_mask=%#x active_sa=%#x",
-            GC_REG(dev, GRBM_CC_GC_SA_UNIT_DISABLE), cc_raw, cc_dis,
-            GC_REG(dev, GRBM_GC_USER_SA_UNIT_DISABLE), user_raw, user_dis,
-            sa_mask, active);
-    return active;
-}
-
-//------------------------------------------------------------------
-// gfx_get_rb_active_bitmap — port of gfx_v12_0_get_rb_active_bitmap
-// (gfx_v12_0.c:1712).
-//------------------------------------------------------------------
-static uint32_t
-gfx_get_rb_active_bitmap(const DeviceContext &dev, const GFXConfig &cfg)
-{
-    const uint32_t cc_raw =
-        RREG32(dev, GC_REG(dev, CC_RB_BACKEND_DISABLE));
-    const uint32_t cc_dis =
-        (cc_raw & CC_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK)
-        >> CC_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT;
-
-    const uint32_t user_raw =
-        RREG32(dev, GC_REG(dev, GC_USER_RB_BACKEND_DISABLE));
-    const uint32_t user_dis =
-        (user_raw & GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK)
-        >> GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT;
-
-    const uint32_t rb_mask =
-        gfx_create_bitmask(cfg.max_backends_per_se * cfg.max_shader_engines);
-    const uint32_t active = rb_mask & ~(cc_dis | user_dis);
-
-    GFX_LOG("harvest RB: CC_RB_BACKEND_DISABLE@%#x=%#010x (dis=%#x) "
-            "GC_USER_RB_BACKEND_DISABLE@%#x=%#010x (dis=%#x) "
-            "rb_mask=%#x active_rb=%#x",
-            GC_REG(dev, CC_RB_BACKEND_DISABLE), cc_raw, cc_dis,
-            GC_REG(dev, GC_USER_RB_BACKEND_DISABLE), user_raw, user_dis,
-            rb_mask, active);
-    return active;
-}
-
-//------------------------------------------------------------------
-// gfx_get_wgp_active_bitmap_per_sh — port of
-// gfx_v12_0_get_wgp_active_bitmap_per_sh (gfx_v12_0.c:5704).
-//
-// Combines CC + USER INACTIVE_WGPS, inverts to active, masks by
-// max_cu_per_sh >> 1 (1 WGP = 2 CUs).
-//
-// NOTE: reads are scoped by whatever GRBM_GFX_INDEX currently selects.
-//------------------------------------------------------------------
-static uint32_t
-gfx_get_wgp_active_bitmap_per_sh(const DeviceContext &dev,
-                                 const GFXConfig &cfg)
-{
-    const uint32_t cc_raw =
-        RREG32(dev, GC_REG(dev, CC_GC_SHADER_ARRAY_CONFIG));
-    const uint32_t user_raw =
-        RREG32(dev, GC_REG(dev, GC_USER_SHADER_ARRAY_CONFIG));
-
-    uint32_t data = cc_raw;
-    data |= user_raw;
-
-    data &= CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS_MASK;
-    data >>= CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT;
-
-    const uint32_t wgp_bitmask = gfx_create_bitmask(cfg.max_cu_per_sh >> 1);
-    const uint32_t active = (~data) & wgp_bitmask;
-
-    GFX_LOG("harvest WGP: CC_GC_SHADER_ARRAY_CONFIG@%#x=%#010x "
-            "GC_USER_SHADER_ARRAY_CONFIG@%#x=%#010x "
-            "inactive_wgps=%#x wgp_mask=%#x active_wgp=%#x",
-            GC_REG(dev, CC_GC_SHADER_ARRAY_CONFIG), cc_raw,
-            GC_REG(dev, GC_USER_SHADER_ARRAY_CONFIG), user_raw,
-            data, wgp_bitmask, active);
-    return active;
-}
-
-//------------------------------------------------------------------
-// gfx_get_cu_active_bitmap_per_sh — port of
-// gfx_v12_0_get_cu_active_bitmap_per_sh (gfx_v12_0.c:5719).
-//
-// Expand each WGP bit into 2 adjacent CU bits.
-//------------------------------------------------------------------
-static uint32_t
-gfx_get_cu_active_bitmap_per_sh(const DeviceContext &dev,
-                                const GFXConfig &cfg)
-{
-    const uint32_t wgp_bitmap = gfx_get_wgp_active_bitmap_per_sh(dev, cfg);
-    uint32_t cu_bitmap = 0;
-    for (uint32_t wgp_idx = 0; wgp_idx < 16; wgp_idx++) {
-        const uint32_t cu_bitmap_per_wgp = 3u << (2u * wgp_idx);
-        if (wgp_bitmap & (1u << wgp_idx)) {
-            cu_bitmap |= cu_bitmap_per_wgp;
-        }
-    }
-    return cu_bitmap;
-}
-
-//==================================================================
-// Public API
-//==================================================================
-
-//------------------------------------------------------------------
-// gfx_gpu_early_init — port of gfx_v12_0_gpu_early_init
-// (gfx_v12_0.c:1640), IP_VERSION(12, 0, 0) / (12, 0, 1) branch. No MMIO.
-//
-// Upstream reads max_shader_engines / max_sh_per_se /
-// max_backends_per_se / max_cu_per_sh from the on-die GC discovery
-// table; only max_hw_contexts and the sc_* FIFO sizes come from the
-// per-IP-version switch. RDNA4 does the same: dev.gc is filled
-// by GarnetDriver::selectAsic from the discovery gc_info table, or
-// from the selected chip's fallback row (amdgpu_asic.h) when that table
-// cannot be read. With neither, this fails instead of guessing a chip.
-// Nothing here assumes how many of those units are *enabled*; that is
-// decoded from the harvest registers by setup_rb / get_cu_info.
-//------------------------------------------------------------------
 kern_return_t
 gfx_gpu_early_init(const DeviceContext &dev, GFXConfig &cfg)
 {
-    const IPVersion gc = dev.ip.getVersion(IPBlock::GC);
-
-    const char *src;
-    if (dev.gc.valid) {
-        cfg.max_shader_engines  = dev.gc.max_shader_engines;
-        cfg.max_sh_per_se       = dev.gc.max_sh_per_se;
-        cfg.max_backends_per_se = dev.gc.max_backends_per_se;
-        cfg.max_cu_per_sh       = dev.gc.max_cu_per_sh;
-        src = dev.gc.fromDiscovery ? "discovery gc_info" : "chip table fallback";
-    } else {
-        const AsicInfo *chip = asic_current();
-        if (!chip || !chip->fallbackGeometry.valid) {
-            GFX_LOG("gpu_early_init: no geometry (dev.gc invalid, no chip selected); refusing to guess");
-            return kIOReturnNotReady;
-        }
-        cfg.max_shader_engines  = chip->fallbackGeometry.max_shader_engines;
-        cfg.max_sh_per_se       = chip->fallbackGeometry.max_sh_per_se;
-        cfg.max_backends_per_se = chip->fallbackGeometry.max_backends_per_se;
-        cfg.max_cu_per_sh       = chip->fallbackGeometry.max_cu_per_sh;
-        src = "chip table fallback";
+    GcGeometry geo {};
+    if (dev.gc.valid && dev.gc.max_shader_engines > 0u && dev.gc.max_sh_per_se > 0u) {
+        geo = dev.gc;
+    } else if (const AsicInfo *asic = asic_current()) {
+        geo = asic->fallbackGeometry;
     }
-    cfg.max_hw_contexts     = 8;
 
-    // gfx_v12_0.c:1643-1647 — IP_VERSION(12, 0, 0) / (12, 0, 1).
-    cfg.sc_prim_fifo_size_frontend = 0x20;
-    cfg.sc_prim_fifo_size_backend  = 0x100;
-    cfg.sc_hiz_tile_fifo_size      = 0;
-    cfg.sc_earlyz_tile_fifo_size   = 0x4C0;
-
-    GFX_LOG("gpu_early_init: GC %u.%u.%u caps max_se=%u max_sh_per_se=%u "
-            "max_be_per_se=%u max_cu_per_sh=%u max_hw_contexts=%u "
-            "(physical CUs=%u, from %s)",
-            gc.major, gc.minor, gc.rev,
-            cfg.max_shader_engines, cfg.max_sh_per_se,
-            cfg.max_backends_per_se, cfg.max_cu_per_sh,
-            cfg.max_hw_contexts,
-            cfg.max_shader_engines * cfg.max_sh_per_se * cfg.max_cu_per_sh,
-            src);
-    GFX_LOG("gpu_early_init: sc_prim_fifo fe=%#x be=%#x hiz_tile=%#x "
-            "earlyz_tile=%#x",
-            cfg.sc_prim_fifo_size_frontend, cfg.sc_prim_fifo_size_backend,
-            cfg.sc_hiz_tile_fifo_size, cfg.sc_earlyz_tile_fifo_size);
-
-    // gfx_v12_0.c handles exactly 12.0.0 (Navi 44) and 12.0.1 (Navi 48)
-    // in this branch; anything else is not a chip this port knows.
-    if (!dev.ip.isVersion(IPBlock::GC, 12, 0, 1) &&
-        !dev.ip.isVersion(IPBlock::GC, 12, 0, 0)) {
-        GFX_LOG("gpu_early_init: WARNING discovery reports GC %u.%u.%u, "
-                "not 12.0.0 / 12.0.1 — the sc_* FIFO sizes may not apply",
-                gc.major, gc.minor, gc.rev);
+    if (!geo.valid || geo.max_shader_engines == 0u || geo.max_sh_per_se == 0u ||
+        geo.max_backends_per_se == 0u || geo.max_cu_per_sh == 0u) {
+        cfg = GFXConfig {};
+        return kIOReturnNotReady;
     }
+
+    cfg.max_shader_engines       = geo.max_shader_engines;
+    cfg.max_sh_per_se            = geo.max_sh_per_se;
+    cfg.max_backends_per_se      = geo.max_backends_per_se;
+    cfg.max_cu_per_sh            = geo.max_cu_per_sh;
+    cfg.max_hw_contexts          = 8u;
+    cfg.wave_front_size          = 32u;
+    cfg.max_waves_per_simd       = 16u;
+    cfg.max_scratch_slots_per_cu = 32u;
+    cfg.max_scratch_waves_per_cu = 64u;
+    cfg.lds_size_bytes           = 65536u;
     return kIOReturnSuccess;
 }
 
 kern_return_t
 gfx_get_gb_addr_config(const DeviceContext &dev, GFXConfig &cfg)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC, 0)) return kIOReturnNotReady;
 
-    // gfx_v12_0.c:3579 — read regGB_ADDR_CONFIG.
-    const uint32_t reg = GC_REG(dev, GB_ADDR_CONFIG);
-    const uint32_t gb  = RREG32(dev, reg);
-    if (gb == 0 || gb == 0xFFFFFFFFu) {
-        GFX_LOG("get_gb_addr_config: GB_ADDR_CONFIG@%#x=%#010x (driver may "
-                "be racing with PSP/RLC autoload)", reg, gb);
+    const uint32_t gb = RREG32(dev, SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GB_ADDR_CONFIG, GFXRegs::GB_ADDR_CONFIG));
+    if (gb == 0u || gb == 0xFFFFFFFFu) {
+        GFX_LOG("get_gb_addr_config: GB_ADDR_CONFIG=%#x", gb);
         return kIOReturnNotReady;
     }
 
     cfg.gb_addr_config_raw   = gb;
-    cfg.num_pipes            = 1u << ((gb & GB_ADDR_CONFIG__NUM_PIPES_MASK)
-                                     >> GB_ADDR_CONFIG__NUM_PIPES__SHIFT);
-    cfg.num_shader_engines   =
-        1u << ((gb & GB_ADDR_CONFIG__NUM_SHADER_ENGINES_MASK)
-              >> GB_ADDR_CONFIG__NUM_SHADER_ENGINES__SHIFT);
-    cfg.num_rb_per_se        =
-        1u << ((gb & GB_ADDR_CONFIG__NUM_RB_PER_SE_MASK)
-              >> GB_ADDR_CONFIG__NUM_RB_PER_SE__SHIFT);
-    cfg.num_pkrs             =
-        1u << ((gb & GB_ADDR_CONFIG__NUM_PKRS_MASK)
-              >> GB_ADDR_CONFIG__NUM_PKRS__SHIFT);
-    cfg.pipe_interleave_size =
-        1u << (8u + ((gb & GB_ADDR_CONFIG__PIPE_INTERLEAVE_SIZE_MASK)
-                    >> GB_ADDR_CONFIG__PIPE_INTERLEAVE_SIZE__SHIFT));
-    cfg.max_compressed_frags =
-        1u << ((gb & GB_ADDR_CONFIG__MAX_COMPRESSED_FRAGS_MASK)
-              >> GB_ADDR_CONFIG__MAX_COMPRESSED_FRAGS__SHIFT);
+    cfg.num_pipes            = 1u << ((gb & GB_ADDR_CONFIG__NUM_PIPES_MASK) >>
+                                      GB_ADDR_CONFIG__NUM_PIPES__SHIFT);
+    cfg.num_shader_engines   = 1u << ((gb & GB_ADDR_CONFIG__NUM_SHADER_ENGINES_MASK) >>
+                                      GB_ADDR_CONFIG__NUM_SHADER_ENGINES__SHIFT);
+    cfg.num_rb_per_se        = 1u << ((gb & GB_ADDR_CONFIG__NUM_RB_PER_SE_MASK) >>
+                                      GB_ADDR_CONFIG__NUM_RB_PER_SE__SHIFT);
+    cfg.num_pkrs             = 1u << ((gb & GB_ADDR_CONFIG__NUM_PKRS_MASK) >>
+                                      GB_ADDR_CONFIG__NUM_PKRS__SHIFT);
+    cfg.pipe_interleave_size = 1u << (8u + ((gb & GB_ADDR_CONFIG__PIPE_INTERLEAVE_SIZE_MASK) >>
+                                            GB_ADDR_CONFIG__PIPE_INTERLEAVE_SIZE__SHIFT));
+    cfg.max_compressed_frags = 1u << ((gb & GB_ADDR_CONFIG__MAX_COMPRESSED_FRAGS_MASK) >>
+                                      GB_ADDR_CONFIG__MAX_COMPRESSED_FRAGS__SHIFT);
 
-    GFX_LOG("gb_addr_config@%#x=%#010x num_pipes=%u address_se=%u "
-            "num_rb_per_se=%u num_pkrs=%u pipe_interleave=%u "
-            "max_compressed_frags=%u",
-            reg, gb, cfg.num_pipes, cfg.num_shader_engines,
-            cfg.num_rb_per_se, cfg.num_pkrs, cfg.pipe_interleave_size,
-            cfg.max_compressed_frags);
-
-    // GB_ADDR_CONFIG describes the address/tiling layout. Physical SE/CU/RB
-    // counts come from discovery and harvest masks, not this encoding.
+    GFX_LOG("gb_addr_config=%#010x pipes=%u se_enc=%u rb_per_se=%u pkrs=%u interleave=%u",
+            gb, cfg.num_pipes, cfg.num_shader_engines,
+            cfg.num_rb_per_se, cfg.num_pkrs, cfg.pipe_interleave_size);
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// gfx_setup_rb — port of gfx_v12_0_setup_rb (gfx_v12_0.c:1731).
-//------------------------------------------------------------------
 kern_return_t
 gfx_setup_rb(const DeviceContext &dev, GFXConfig &cfg)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-    if (cfg.max_shader_engines == 0 || cfg.max_sh_per_se == 0 ||
-        cfg.max_backends_per_se == 0) {
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+    if (cfg.max_shader_engines == 0u || cfg.max_sh_per_se == 0u || cfg.max_backends_per_se == 0u) {
         return kIOReturnNotReady;
     }
 
-    // gfx_v12_0.c:1741-1744 — read SA + RB harvest masks under broadcast.
     gfx_select_se_sh(dev, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
-    const uint32_t active_sa = gfx_get_sa_active_bitmap(dev, cfg);
-    const uint32_t global_active_rb = gfx_get_rb_active_bitmap(dev, cfg);
+    const uint32_t activeSa       = gfx_get_sa_active_bitmap(dev, cfg);
+    const uint32_t globalActiveRb = gfx_get_rb_active_bitmap(dev, cfg);
 
-    // gfx_v12_0.c:1747-1751 — derive active_rb_bitmap from active_sa.
-    const uint32_t max_sa = cfg.max_shader_engines * cfg.max_sh_per_se;
-    const uint32_t rb_bitmap_width_per_sa =
-        cfg.max_backends_per_se / cfg.max_sh_per_se;
-    const uint32_t rb_bitmap_per_sa =
-        gfx_create_bitmask(rb_bitmap_width_per_sa);
+    const uint32_t maxSa          = cfg.max_shader_engines * cfg.max_sh_per_se;
+    const uint32_t rbWidthPerSa   = cfg.max_backends_per_se / cfg.max_sh_per_se;
+    const uint32_t rbMaskPerSa    = gfx_create_bitmask(rbWidthPerSa);
 
-    uint32_t active_rb_bitmap = 0;
-    for (uint32_t i = 0; i < max_sa; i++) {
-        if (active_sa & (1u << i)) {
-            active_rb_bitmap |= rb_bitmap_per_sa << (i * rb_bitmap_width_per_sa);
+    uint32_t activeRb = 0u;
+    for (uint32_t i = 0u; i < maxSa; ++i) {
+        if ((activeSa & (1u << i)) != 0u) {
+            activeRb |= (rbMaskPerSa << (i * rbWidthPerSa));
         }
     }
-    active_rb_bitmap &= global_active_rb;
+    activeRb &= globalActiveRb;
 
-    cfg.active_sa_bitmap        = active_sa;
-    cfg.global_active_rb_bitmap = global_active_rb;
-    cfg.active_rb_bitmap        = active_rb_bitmap;
-    cfg.num_rbs                 = gfx_hweight32(active_rb_bitmap);
-
-    GFX_LOG("setup_rb: max_sa=%u rb_width_per_sa=%u rb_per_sa=%#x "
-            "active_sa=%#x (%u SAs) global_active_rb=%#x "
-            "active_rb_bitmap=%#x num_rbs=%u",
-            max_sa, rb_bitmap_width_per_sa, rb_bitmap_per_sa,
-            active_sa, gfx_hweight32(active_sa), global_active_rb,
-            active_rb_bitmap, cfg.num_rbs);
+    cfg.active_rb_bitmap = activeRb;
+    cfg.num_rbs          = gfx_hweight32(activeRb);
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// gfx_get_cu_info — port of gfx_v12_0_get_cu_info (gfx_v12_0.c:5737).
-//------------------------------------------------------------------
 kern_return_t
 gfx_get_cu_info(const DeviceContext &dev, GFXConfig &cfg)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
 
-    cfg.num_active_cus  = 0;
-    cfg.num_active_wgps = 0;
+    cfg.num_active_cus = 0u;
     memset(cfg.active_cu_bitmap, 0, sizeof(cfg.active_cu_bitmap));
 
-    // gfx_v12_0.c:5750-5790 — for each (SE, SH) tuple that's active
-    // per the SA harvest mask, GRBM-select that (SE, SH), read the
-    // CU active bitmap, popcount it, and stash into cu_info.
-    for (uint32_t i = 0; i < cfg.max_shader_engines; i++) {
-        for (uint32_t j = 0; j < cfg.max_sh_per_se; j++) {
-            const uint32_t sa_idx = i * cfg.max_sh_per_se + j;
-            if (!((gfx_get_sa_active_bitmap(dev, cfg) >> sa_idx) & 1u)) {
-                GFX_LOG("get_cu_info: SE%u SA%u (sa_idx=%u) harvested off",
-                        i, j, sa_idx);
-                continue;
-            }
+    const uint32_t activeSa = gfx_get_sa_active_bitmap(dev, cfg);
+    for (uint32_t se = 0u; se < cfg.max_shader_engines; ++se) {
+        for (uint32_t sh = 0u; sh < cfg.max_sh_per_se; ++sh) {
+            const uint32_t saIdx = se * cfg.max_sh_per_se + sh;
+            if (((activeSa >> saIdx) & 1u) == 0u) continue;
 
-            gfx_select_se_sh(dev, i, j, 0xFFFFFFFFu);
+            gfx_select_se_sh(dev, se, sh, 0xFFFFFFFFu);
             const uint32_t bitmap = gfx_get_cu_active_bitmap_per_sh(dev, cfg);
-
-            // Mirror upstream's "GFX12 can have > 4 SEs but ioctl
-            // table is 4x4" layout (gfx_v12_0.c:5778). Our config
-            // limits the array to 4x2 (Navi 48 has 4 SEs x 2 SAs), so
-            // for i in [0..3] and j in [0..1] this is straightforward.
-            if (i < 4 && j < 2) {
-                cfg.active_cu_bitmap[i % 4][j + (i / 4) * 2] = bitmap;
+            if (se < 4u && sh < 2u) {
+                cfg.active_cu_bitmap[se][sh] = bitmap;
             }
-
-            // popcount up to max_cu_per_sh.
-            uint32_t counter = 0;
-            uint32_t mask = 1u;
-            for (uint32_t k = 0; k < cfg.max_cu_per_sh; k++) {
-                if (bitmap & mask) counter++;
-                mask <<= 1;
+            for (uint32_t k = 0u; k < cfg.max_cu_per_sh; ++k) {
+                if ((bitmap & (1u << k)) != 0u) cfg.num_active_cus++;
             }
-            cfg.num_active_cus  += counter;
-            // Each WGP contributes exactly 2 adjacent CU bits.
-            cfg.num_active_wgps += counter / 2u;
-
-            GFX_LOG("get_cu_info: SE%u SA%u cu_bitmap=%#010x active_cus=%u",
-                    i, j, bitmap, counter);
         }
     }
 
     gfx_select_se_sh(dev, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
-
-    GFX_LOG("get_cu_info: num_active_cus=%u num_active_wgps=%u "
-            "(physical max %u CUs)",
-            cfg.num_active_cus, cfg.num_active_wgps,
-            cfg.max_shader_engines * cfg.max_sh_per_se * cfg.max_cu_per_sh);
-    GFX_LOG("get_cu_info: cu_bitmap SE0=[%#x,%#x] SE1=[%#x,%#x] "
-            "SE2=[%#x,%#x] SE3=[%#x,%#x]",
-            cfg.active_cu_bitmap[0][0], cfg.active_cu_bitmap[0][1],
-            cfg.active_cu_bitmap[1][0], cfg.active_cu_bitmap[1][1],
-            cfg.active_cu_bitmap[2][0], cfg.active_cu_bitmap[2][1],
-            cfg.active_cu_bitmap[3][0], cfg.active_cu_bitmap[3][1]);
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// gfx_init_compute_vmid — port of gfx_v12_0_init_compute_vmid
-// (gfx_v12_0.c:1766).
-//
-// VMIDs first_kfd_vmid..AMDGPU_NUM_VMID-1 get LDS/Scratch aperture
-// bases programmed and SPI_GDBG_PER_VMID_CNTL.TRAP_EN = 1.
-//
-// AMDGPU_NUM_VMID = 16. KFD VMIDs are 8..15 (first_kfd_vmid = 8 on
-// gfx12 with default num_kfd_vmids).
-//------------------------------------------------------------------
 kern_return_t
 gfx_init_compute_vmid(const DeviceContext &dev)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-
-    // gfx_v12_0.c:1763-1764 + 1778-1779.
-    //   LDS_APP_BASE     = 0x1
-    //   SCRATCH_APP_BASE = 0x2
-    //   sh_mem_bases     = (LDS_APP_BASE << SHARED_BASE__SHIFT) | SCRATCH_APP_BASE
-    constexpr uint32_t kLDS_APP_BASE     = 0x1;
-    constexpr uint32_t kSCRATCH_APP_BASE = 0x2;
-    const uint32_t sh_mem_bases =
-        (kLDS_APP_BASE << SH_MEM_BASES__SHARED_BASE__SHIFT)
-        | kSCRATCH_APP_BASE;
-
-    constexpr uint32_t kFirstKFDVmid = 8;
-    constexpr uint32_t kNumVmid      = 16;
-
-    const uint32_t reg_mem_config = GC_REG(dev, SH_MEM_CONFIG);
-    const uint32_t reg_mem_bases  = GC_REG(dev, SH_MEM_BASES);
-    const uint32_t reg_gdbg       = GC_REG(dev, SPI_GDBG_PER_VMID_CNTL);
-    const uint32_t reg_grbm_cntl  = GC_REG(dev, GRBM_GFX_CNTL);
-
-    for (uint32_t i = kFirstKFDVmid; i < kNumVmid; i++) {
-        // Equivalent of soc24_grbm_select(adev, me=0, pipe=0, queue=0, vmid=i).
-        uint32_t sel = 0;
-        sel = REG_SET_FIELD(sel, GRBM_GFX_CNTL, VMID, i);
-        WREG32(dev, reg_grbm_cntl, sel);
-
-        // gfx_v12_0.c:1785-1786 — config + bases.
-        WREG32(dev, reg_mem_config, kDefaultSHMemConfig);
-        WREG32(dev, reg_mem_bases,  sh_mem_bases);
-
-        // gfx_v12_0.c:1789-1791 — TRAP_EN = 1 for each KFD vmid.
-        uint32_t data = RREG32(dev, reg_gdbg);
-        data = REG_SET_FIELD(data, SPI_GDBG_PER_VMID_CNTL, TRAP_EN, 1);
-        WREG32(dev, reg_gdbg, data);
-    }
-    // Deselect.
-    WREG32(dev, reg_grbm_cntl, 0);
-
-    GFX_LOG("init_compute_vmid: programmed VMIDs %u..%u "
-            "(SH_MEM_CONFIG@%#x=%#010x SH_MEM_BASES@%#x=%#010x "
-            "SPI_GDBG_PER_VMID_CNTL@%#x TRAP_EN=1)",
-            kFirstKFDVmid, kNumVmid - 1,
-            reg_mem_config, kDefaultSHMemConfig,
-            reg_mem_bases, sh_mem_bases, reg_gdbg);
-    return kIOReturnSuccess;
-}
-
-static kern_return_t
-gfx_init_golden_registers(const DeviceContext &dev)
-{
-    if (!dev.ip.isVersion(IPBlock::GC, 12, 0, 0) &&
-        !dev.ip.isVersion(IPBlock::GC, 12, 0, 1))
-        return kIOReturnSuccess;
-    // Linux v6.17 nbif_v6_3_1_get_rev_id: silicon revision, not PCI or GC IP revision.
-    if (!dev.ip.isVersion(IPBlock::NBIO, 6, 3, 1)) return kIOReturnUnsupported;
-    if (!dev.rmmio || !dev.ip.isResolved(IPBlock::NBIO, 2) ||
-        !dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1))
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
-
-    // nbif_6_3_1_offset.h / _sh_mask.h: RCC_STRAP0_RCC_DEV0_EPF0_STRAP0.
-    const uint32_t strapReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::NBIO, 2, 0x001c);
-    const uint32_t strap = (uint64_t)strapReg * 4ull + 4ull <= dev.rmmioSize
-        ? RREG32(dev, strapReg) : SMN_RREG32(dev, strapReg);
-    if (strap == 0xFFFFFFFFu) return kIOReturnNoDevice;
-    const uint32_t revision = (strap & 0x0F000000u) >> 24;
-
-    // gfx_v12_0.c v6.17: golden_settings_gc_12_0, then _rev0 in this order (GC 12.0.0 & 12.0.1).
-    struct Golden { const char *name; int baseIdx; uint32_t offset, mask, value; };
-    static const Golden settings[] = {
-        {"DB_MEM_CONFIG", GFXRegBaseIdx::DB_MEM_CONFIG, GFXRegs::DB_MEM_CONFIG, 0x00008000u, 0x00008000u},
-        {"DB_MEM_CONFIG", GFXRegBaseIdx::DB_MEM_CONFIG, GFXRegs::DB_MEM_CONFIG, 0x0000000fu, 0x0000000fu},
-        {"CB_HW_CONTROL_1", GFXRegBaseIdx::CB_HW_CONTROL_1, GFXRegs::CB_HW_CONTROL_1, 0x03000000u, 0x03000000u},
-        {"GL2C_CTRL5", GFXRegBaseIdx::GL2C_CTRL5, GFXRegs::GL2C_CTRL5, 0x00000070u, 0x00000020u},
-    };
-    const unsigned count = revision == 0 ? 4u : 1u;
-    for (unsigned i = 0; i < count; ++i) {
-        const Golden &s = settings[i];
-        const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, s.baseIdx, s.offset);
-        if ((uint64_t)reg * 4ull + 4ull > dev.rmmioSize) return kIOReturnNotReady;
     }
-    const IPVersion gc = dev.ip.getVersion(IPBlock::GC);
-    GFX_LOG("golden: GC%u.%u.%u NBIF strap@%#x=%#010x silicon revision=%u",
-            gc.major, gc.minor, gc.rev, strapReg, strap, revision);
-    for (unsigned i = 0; i < count; ++i) {
-        const Golden &s = settings[i];
-        const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, s.baseIdx, s.offset);
-        const uint32_t before = RREG32(dev, reg);
-        // soc15_program_register_sequence clears only and_mask, then ORs masked or_mask.
-        const uint32_t value = (before & ~s.mask) | (s.value & s.mask);
-        WREG32(dev, reg, value);
-        GFX_LOG("golden: %s GC[%d]+%#x @%#x %#010x -> %#010x mask=%#010x",
-                s.name, s.baseIdx, s.offset, reg, before, value, s.mask);
+
+    const uint32_t shCfgReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG);
+    const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES);
+    const uint32_t spiReg    = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SPI_GDBG_PER_VMID_CNTL, GFXRegs::SPI_GDBG_PER_VMID_CNTL);
+
+    for (uint32_t vmid = 8u; vmid < 16u; ++vmid) {
+        gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
+        WREG32(dev, shCfgReg,  kDefaultSHMemConfig);
+        WREG32(dev, shBaseReg, 0u);
+        WREG32(dev, spiReg,    SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK);
     }
+    gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// gfx_constants_init — port of gfx_v12_0_constants_init plus GC12.0.0
-// golden initialization at the existing GFXInit stage.
-//------------------------------------------------------------------
 kern_return_t
 gfx_constants_init(const DeviceContext &dev, GFXConfig &cfg)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) {
-        GFX_LOG("constants_init: GC IP base not resolved");
-        return kIOReturnNotReady;
-    }
+    kern_return_t r = gfx_gpu_early_init(dev, cfg);
+    if (r != kIOReturnSuccess) return r;
 
-    // RDNA4 early-init caps — upstream's
-    // gfx_v12_0_gpu_early_init IP_VERSION(12, 0, 0)/(12, 0, 1) branch plus the
-    // discovery-sourced die geometry (else the selected chip's fallback). No MMIO.
-    {
-        const kern_return_t er = gfx_gpu_early_init(dev, cfg);
-        if (er != kIOReturnSuccess) {
-            GFX_LOG("constants_init: gpu_early_init refused: %#x", er);
-            return er;
-        }
-    }
+    r = gfx_apply_golden_settings(dev);
+    if (r != kIOReturnSuccess) return r;
 
-    // Deviation #4 — read-only GC BASE_IDX probe + a gate on the first
-    // write. Must run BEFORE the GRBM_CNTL write below.
-    {
-        kern_return_t pr = gfx_probe_gc_bases(dev, cfg);
-        if (pr != kIOReturnSuccess) {
-            GFX_LOG("constants_init: GC register window probe failed: %#x "
-                    "— aborting before any write", pr);
-            return pr;
-        }
-    }
+    const uint32_t grbmCntlReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GRBM_CNTL, GFXRegs::GRBM_CNTL);
+    uint32_t grbm = RREG32(dev, grbmCntlReg);
+    grbm = (grbm & ~kGRBM_CNTL_READ_TIMEOUT_MASK) | kGRBM_CNTL_READ_TIMEOUT_VALUE;
+    WREG32(dev, grbmCntlReg, grbm);
 
-    // GFXInit reaches this after RLC autoload; Linux programs goldens before constants_init.
-    {
-        const kern_return_t r = gfx_init_golden_registers(dev);
-        if (r != kIOReturnSuccess) {
-            GFX_LOG("golden register initialization failed: %#x", r);
-            return r;
-        }
-    }
+    r = gfx_get_gb_addr_config(dev, cfg);
+    if (r != kIOReturnSuccess) return r;
 
-    // gfx_v12_0.c:1812 — GRBM_CNTL.READ_TIMEOUT = 0xFF.
-    {
-        const uint32_t reg = GC_REG(dev, GRBM_CNTL);
-        uint32_t old = RREG32(dev, reg);
-        uint32_t v = (old & ~kGRBM_CNTL_READ_TIMEOUT_MASK)
-                     | kGRBM_CNTL_READ_TIMEOUT_VALUE;
-        WREG32(dev, reg, v);
-        GFX_LOG("constants_init: GRBM_CNTL@%#x %#010x -> %#010x "
-                "(READ_TIMEOUT=%#x)",
-                reg, old, v, kGRBM_CNTL_READ_TIMEOUT_VALUE);
-    }
-
-    // gfx_v12_0.c:1814-1816 — setup_rb + get_cu_info + get_tcc_info.
-    // get_tcc_info is empty upstream on gfx12 (gfx_v12_0.c:1802).
-    //
-    // Both setup_rb and get_cu_info NEED gb_addr_config populated for
-    // some fields, but on RDNA4 the caps we use are hardcoded — the
-    // gb_addr_config read is best-effort and non-fatal.
-    (void)gfx_get_gb_addr_config(dev, cfg);
-    kern_return_t r;
     r = gfx_setup_rb(dev, cfg);
-    if (r != kIOReturnSuccess) {
-        GFX_LOG("setup_rb failed: %#x (continuing)", r);
-    }
+    if (r != kIOReturnSuccess) return r;
+
     r = gfx_get_cu_info(dev, cfg);
-    if (r != kIOReturnSuccess) {
-        GFX_LOG("get_cu_info failed: %#x (continuing)", r);
+    if (r != kIOReturnSuccess) return r;
+
+    const uint32_t shCfgReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG);
+    const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES);
+    for (uint32_t vmid = 0u; vmid < 16u; ++vmid) {
+        gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
+        WREG32(dev, shCfgReg,  kDefaultSHMemConfig);
+        WREG32(dev, shBaseReg, 0u);
     }
+    gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
 
-    // gfx_v12_0.c:1820-1836 — per-VMID SH_MEM_CONFIG + SH_MEM_BASES.
-    // Iterate VMIDs 0..num_ids-1 (typically 8 — the system + gfx VMIDs).
-    {
-        constexpr uint32_t kNumGfxVmids = 8;
-        const uint32_t reg_mem_config = GC_REG(dev, SH_MEM_CONFIG);
-        const uint32_t reg_mem_bases  = GC_REG(dev, SH_MEM_BASES);
-        const uint32_t reg_grbm_cntl  = GC_REG(dev, GRBM_GFX_CNTL);
-
-        uint32_t bases_written = 0;
-        for (uint32_t i = 0; i < kNumGfxVmids; i++) {
-            // grbm-select with vmid = i, others = 0.
-            uint32_t sel = 0;
-            sel = REG_SET_FIELD(sel, GRBM_GFX_CNTL, VMID, i);
-            WREG32(dev, reg_grbm_cntl, sel);
-
-            // gfx_v12_0.c:1825 — SH_MEM_CONFIG = DEFAULT for every VMID.
-            WREG32(dev, reg_mem_config, kDefaultSHMemConfig);
-
-            if (i != 0) {
-                // gfx_v12_0.c:1827-1831 — VMID i >= 1 gets the gmc
-                // private/shared aperture bases. Both apertures are
-                // 48-bit GPU-VA tops; we don't yet track the
-                // private_aperture_start / shared_aperture_start
-                // values in GMCContext, so use the same hardcoded
-                // KFD apertures that gfx_init_compute_vmid uses
-                // (LDS=0x1, SCRATCH=0x2) — RDNA4 default per
-                // gmc_v12_0_init_default_aperture in upstream.
-                uint32_t bases = 0;
-                bases = REG_SET_FIELD(bases, SH_MEM_BASES, PRIVATE_BASE, 0x2);
-                bases = REG_SET_FIELD(bases, SH_MEM_BASES, SHARED_BASE,  0x1);
-                WREG32(dev, reg_mem_bases, bases);
-                bases_written = bases;
-            }
-        }
-        // grbm-deselect.
-        WREG32(dev, reg_grbm_cntl, 0);
-
-        GFX_LOG("constants_init: VMIDs 0..%u SH_MEM_CONFIG@%#x=%#010x, "
-                "VMIDs 1..%u SH_MEM_BASES@%#x=%#010x "
-                "(GRBM_GFX_CNTL@%#x deselected)",
-                kNumGfxVmids - 1, reg_mem_config, kDefaultSHMemConfig,
-                kNumGfxVmids - 1, reg_mem_bases, bases_written,
-                reg_grbm_cntl);
-    }
-
-    // gfx_v12_0.c:1838 — init_compute_vmid.
-    gfx_init_compute_vmid(dev);
+    r = gfx_init_compute_vmid(dev);
+    if (r != kIOReturnSuccess) return r;
 
     cfg.inited = true;
-    GFX_LOG("constants_init complete: max_se=%u max_sh=%u max_be=%u "
-            "max_cu_per_sh=%u (active_rbs=%u active_cus=%u)",
-            cfg.max_shader_engines, cfg.max_sh_per_se,
-            cfg.max_backends_per_se, cfg.max_cu_per_sh,
-            cfg.num_rbs, cfg.num_active_cus);
     return kIOReturnSuccess;
 }
-
-// Convenience overload — uses a shared GFXConfig for callers that
-// don't yet have a real GFXContext. Should be migrated in a follow-up.
-//
-// Deviation #6: file-scope rather than function-local static — kexts do
-// not run C++ static constructors or __cxa_guard_* reliably; a POD at
-// file scope is zero-initialised in .bss with no guard variable.
-static GFXConfig s_cfg;
 
 kern_return_t
 gfx_constants_init(const DeviceContext &dev)
 {
-    return gfx_constants_init(dev, s_cfg);
+    static GFXConfig sCfg {};
+    return gfx_constants_init(dev, sCfg);
 }
 
-//==================================================================
-// MQD builders — port the field math from gfx_v12_0_compute_mqd_init
-// and gfx_v12_0_gfx_mqd_init.  Audit-7 #9.
-//==================================================================
-
-static inline uint32_t
-order_base_2_local(uint32_t x)
+kern_return_t
+gfx_get_spec(const DeviceContext &dev, const GFXConfig &cfg, GFXSpecSnapshot &out)
 {
-    uint32_t r = 0;
-    while ((1u << r) < x) r++;
-    return r;
+    out = GFXSpecSnapshot {};
+    if (!cfg.inited || !dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+
+    out.header                   = 1u;
+    out.max_shader_engines       = cfg.max_shader_engines;
+    out.max_sh_per_se            = cfg.max_sh_per_se;
+    out.max_backends_per_se      = cfg.max_backends_per_se;
+    out.max_cu_per_sh            = cfg.max_cu_per_sh;
+    out.wave_front_size          = cfg.wave_front_size;
+    out.max_waves_per_simd       = cfg.max_waves_per_simd;
+    out.max_scratch_slots_per_cu = cfg.max_scratch_slots_per_cu;
+    out.lds_size_bytes           = cfg.lds_size_bytes;
+    out.num_active_cus           = cfg.num_active_cus;
+    for (uint32_t se = 0u; se < 4u; ++se) {
+        for (uint32_t sh = 0u; sh < 2u; ++sh) {
+            out.active_cu_bitmap[se * 2u + sh] = cfg.active_cu_bitmap[se][sh];
+        }
+    }
+    out.sa_disable_cc  = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_CC_GC_SA_UNIT_DISABLE, GFXRegs::GRBM_CC_GC_SA_UNIT_DISABLE));
+    out.sa_disable_user = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GC_USER_SA_UNIT_DISABLE, GFXRegs::GRBM_GC_USER_SA_UNIT_DISABLE));
+    out.sa_active_bitmap = gfx_get_sa_active_bitmap(dev, cfg);
+    out.rb_active_bitmap = cfg.active_rb_bitmap;
+    out.num_rbs          = cfg.num_rbs;
+    out.sh_mem_config    = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG));
+    out.sh_mem_bases     = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES));
+    out.cc_shader_array_config      = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::CC_GC_SHADER_ARRAY_CONFIG, GFXRegs::CC_GC_SHADER_ARRAY_CONFIG));
+    out.gc_user_shader_array_config = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GC_USER_SHADER_ARRAY_CONFIG, GFXRegs::GC_USER_SHADER_ARRAY_CONFIG));
+    out.grbm_gfx_cntl    = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_CNTL, GFXRegs::GRBM_GFX_CNTL));
+    return kIOReturnSuccess;
+}
+
+void
+gfx_read_sq_busy(const DeviceContext &dev, uint64_t &busy, uint64_t &total)
+{
+    (void)dev;
+    busy  = 0ull;
+    total = 0ull;
 }
 
 kern_return_t
 gfx_build_compute_mqd(uint32_t *mqd_cpu, const GFXMqdProps &p)
 {
-    if (mqd_cpu == nullptr) return kIOReturnBadArgument;
+    if (!mqd_cpu || p.queue_size_bytes < 4096u ||
+        (p.queue_size_bytes & (p.queue_size_bytes - 1u)) != 0u) {
+        return kIOReturnBadArgument;
+    }
 
-    // Zero everything first — gfx_v12_0_kiq_init_queue / kcq_init_queue
-    // do memset((void*)mqd, 0, sizeof(*mqd)) before this. (Caller did
-    // the same; defensive re-zero is harmless.)
     memset(mqd_cpu, 0, kGFX_MQDPageBytes);
-
-    // gfx_v12_0.c:3150-3156 — magic header + per-SE thread-mgmt masks.
     mqd_cpu[ComputeMqdOff::header]                         = 0xC0310800u;
-    mqd_cpu[ComputeMqdOff::compute_pipelinestat_enable]    = 0x00000001u;
+    mqd_cpu[ComputeMqdOff::compute_pipelinestat_enable]    = 1u;
     mqd_cpu[ComputeMqdOff::compute_static_thread_mgmt_se0] = 0xFFFFFFFFu;
     mqd_cpu[ComputeMqdOff::compute_static_thread_mgmt_se1] = 0xFFFFFFFFu;
     mqd_cpu[ComputeMqdOff::compute_static_thread_mgmt_se2] = 0xFFFFFFFFu;
     mqd_cpu[ComputeMqdOff::compute_static_thread_mgmt_se3] = 0xFFFFFFFFu;
     mqd_cpu[ComputeMqdOff::compute_misc_reserved]          = 0x00000007u;
 
-    // gfx_v12_0.c:3158-3167 — EOP base + size.
-    const uint64_t eop_base_addr = p.eop_gpu_addr >> 8;
-    mqd_cpu[ComputeMqdOff::cp_hqd_eop_base_addr_lo] =
-        static_cast<uint32_t>(eop_base_addr);
-    mqd_cpu[ComputeMqdOff::cp_hqd_eop_base_addr_hi] =
-        static_cast<uint32_t>(eop_base_addr >> 32);
-    uint32_t eop_ctrl = kCP_HQD_EOP_CONTROL_DEFAULT;
-    if (p.eop_size_bytes > 0) {
-        const uint32_t eop_log =
-            order_base_2_local(p.eop_size_bytes / 4u) - 1u;
-        eop_ctrl = REG_SET_FIELD(eop_ctrl, CP_HQD_EOP_CONTROL,
-                                 EOP_SIZE, eop_log);
-    }
-    mqd_cpu[ComputeMqdOff::cp_hqd_eop_control] = eop_ctrl;
+    mqd_cpu[ComputeMqdOff::cp_mqd_base_addr_lo] = static_cast<uint32_t>(p.mqd_gpu_addr & 0xFFFFFFFFULL);
+    mqd_cpu[ComputeMqdOff::cp_mqd_base_addr_hi] = static_cast<uint32_t>(p.mqd_gpu_addr >> 32);
 
-    // gfx_v12_0.c:3170-3186 — doorbell control.
-    uint32_t db_ctrl = kRegCP_HQD_PQ_DOORBELL_CONTROL_DEFAULT;
+    uint32_t mqdCtl = 0u;
+    mqdCtl = REG_SET_FIELD(mqdCtl, CP_MQD_CONTROL, VMID, 0);
+    mqd_cpu[ComputeMqdOff::cp_mqd_control] = mqdCtl;
+
+    const uint64_t hqdBase = p.hqd_base_gpu_addr >> 8;
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_base_lo] = static_cast<uint32_t>(hqdBase & 0xFFFFFFFFULL);
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_base_hi] = static_cast<uint32_t>(hqdBase >> 32);
+
+    uint32_t pqCtl = 0u;
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, QUEUE_SIZE, gfx_log2_u32(p.queue_size_bytes / 4u) - 1u);
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, RPTR_BLOCK_SIZE, 5u);
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 0u);
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, TUNNEL_DISPATCH, 0u);
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, PRIV_STATE, p.kernel_queue ? 1u : 0u);
+    pqCtl = REG_SET_FIELD(pqCtl, CP_HQD_PQ_CONTROL, KMD_QUEUE,  p.kernel_queue ? 1u : 0u);
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_control] = pqCtl;
+
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr_report_addr_lo] = static_cast<uint32_t>(p.rptr_gpu_addr & 0xFFFFFFFCULL);
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr_report_addr_hi] = static_cast<uint32_t>(p.rptr_gpu_addr >> 32);
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_poll_addr_lo]   = static_cast<uint32_t>(p.wptr_gpu_addr & 0xFFFFFFFCULL);
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_poll_addr_hi]   = static_cast<uint32_t>(p.wptr_gpu_addr >> 32);
+
+    uint32_t dbCtl = kRegCP_HQD_PQ_DOORBELL_CONTROL_DEFAULT;
     if (p.use_doorbell) {
-        db_ctrl = REG_SET_FIELD(db_ctrl, CP_HQD_PQ_DOORBELL_CONTROL,
-                                DOORBELL_OFFSET, p.doorbell_index);
-        db_ctrl = REG_SET_FIELD(db_ctrl, CP_HQD_PQ_DOORBELL_CONTROL,
-                                DOORBELL_EN, 1);
-        db_ctrl = REG_SET_FIELD(db_ctrl, CP_HQD_PQ_DOORBELL_CONTROL,
-                                DOORBELL_SOURCE, 0);
-        db_ctrl = REG_SET_FIELD(db_ctrl, CP_HQD_PQ_DOORBELL_CONTROL,
-                                DOORBELL_HIT, 0);
-    } else {
-        db_ctrl = REG_SET_FIELD(db_ctrl, CP_HQD_PQ_DOORBELL_CONTROL,
-                                DOORBELL_EN, 0);
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_OFFSET, p.doorbell_index);
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_EN, 1u);
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_SOURCE, 0u);
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_HIT, 0u);
     }
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_doorbell_control] = db_ctrl;
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_doorbell_control] = dbCtl;
 
-    // gfx_v12_0.c:3189-3196 — disable + MQD base pointer.
-    mqd_cpu[ComputeMqdOff::cp_hqd_dequeue_request]     = 0;
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr]             = 0;
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_lo]          = 0;
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_hi]          = 0;
-    mqd_cpu[ComputeMqdOff::cp_mqd_base_addr_lo] =
-        static_cast<uint32_t>(p.mqd_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[ComputeMqdOff::cp_mqd_base_addr_hi] =
-        static_cast<uint32_t>(p.mqd_gpu_addr >> 32);
-
-    // gfx_v12_0.c:3199-3201 — MQD VMID = 0.
-    {
-        uint32_t v = kCP_MQD_CONTROL_DEFAULT;
-        v = REG_SET_FIELD(v, CP_MQD_CONTROL, VMID, 0);
-        mqd_cpu[ComputeMqdOff::cp_mqd_control] = v;
+    if (p.eop_gpu_addr != 0ull && p.eop_size_bytes >= 1024u) {
+        const uint64_t eopBase = p.eop_gpu_addr >> 8;
+        mqd_cpu[ComputeMqdOff::cp_hqd_eop_base_addr_lo] = static_cast<uint32_t>(eopBase & 0xFFFFFFFFULL);
+        mqd_cpu[ComputeMqdOff::cp_hqd_eop_base_addr_hi] = static_cast<uint32_t>(eopBase >> 32);
+        uint32_t eopCtl = 0u;
+        eopCtl = REG_SET_FIELD(eopCtl, CP_HQD_EOP_CONTROL, EOP_SIZE, gfx_log2_u32(p.eop_size_bytes / 4u) - 1u);
+        mqd_cpu[ComputeMqdOff::cp_hqd_eop_control] = eopCtl;
     }
 
-    // gfx_v12_0.c:3203-3206 — HQD PQ base.
-    const uint64_t hqd_gpu_addr = p.hqd_base_gpu_addr >> 8;
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_base_lo] =
-        static_cast<uint32_t>(hqd_gpu_addr);
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_base_hi] =
-        static_cast<uint32_t>(hqd_gpu_addr >> 32);
+    uint32_t ibCtl = kRegCP_HQD_IB_CONTROL_DEFAULT;
+    ibCtl = REG_SET_FIELD(ibCtl, CP_HQD_IB_CONTROL, MIN_IB_AVAIL_SIZE, 3u);
+    mqd_cpu[ComputeMqdOff::cp_hqd_ib_control] = ibCtl;
 
-    // gfx_v12_0.c:3209-3222 — HQD PQ control.
-    {
-        uint32_t v = kCP_HQD_PQ_CONTROL_DEFAULT;
-        v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, QUEUE_SIZE,
-                          order_base_2_local(p.queue_size_bytes / 4u) - 1u);
-        v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, RPTR_BLOCK_SIZE,
-                          order_base_2_local(4096u / 4u) - 1u);
-        v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, UNORD_DISPATCH,  1);
-        v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, TUNNEL_DISPATCH, 0);
-        if (p.kernel_queue) {
-            v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, PRIV_STATE, 1);
-            v = REG_SET_FIELD(v, CP_HQD_PQ_CONTROL, KMD_QUEUE,  1);
-        }
-        mqd_cpu[ComputeMqdOff::cp_hqd_pq_control] = v;
-    }
-
-    // gfx_v12_0.c:3224-3233 — rptr/wptr write-back/poll addresses.
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr_report_addr_lo] =
-        static_cast<uint32_t>(p.rptr_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr_report_addr_hi] =
-        static_cast<uint32_t>(p.rptr_gpu_addr >> 32) & 0xFFFFu;
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_poll_addr_lo] =
-        static_cast<uint32_t>(p.wptr_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_wptr_poll_addr_hi] =
-        static_cast<uint32_t>(p.wptr_gpu_addr >> 32) & 0xFFFFu;
-
-    // gfx_v12_0.c:3253 — initial rptr value (DEFAULT).
-    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr] = kRegCP_HQD_PQ_RPTR_DEFAULT;
-
-    // gfx_v12_0.c:3256 — VMID.
-    mqd_cpu[ComputeMqdOff::cp_hqd_vmid] = 0;
-
-    // gfx_v12_0.c:3258-3260 — persistent state with PRELOAD_SIZE = 0x55.
-    {
-        uint32_t v = kCP_HQD_PERSISTENT_STATE_DEFAULT;
-        v = REG_SET_FIELD(v, CP_HQD_PERSISTENT_STATE, PRELOAD_SIZE, 0x55);
-        mqd_cpu[ComputeMqdOff::cp_hqd_persistent_state] = v;
-    }
-
-    // gfx_v12_0.c:3263-3265 — IB control.
-    {
-        uint32_t v = kRegCP_HQD_IB_CONTROL_DEFAULT;
-        v = REG_SET_FIELD(v, CP_HQD_IB_CONTROL, MIN_IB_AVAIL_SIZE, 3);
-        mqd_cpu[ComputeMqdOff::cp_hqd_ib_control] = v;
-    }
-
-    // gfx_v12_0.c:3268-3271 — pipe/queue priorities + active flag.
-    mqd_cpu[ComputeMqdOff::cp_hqd_pipe_priority]  = 0;
-    mqd_cpu[ComputeMqdOff::cp_hqd_queue_priority] = 0;
-    mqd_cpu[ComputeMqdOff::cp_hqd_active]         = 1;
-
+    uint32_t persist = 0u;
+    persist = REG_SET_FIELD(persist, CP_HQD_PERSISTENT_STATE, PRELOAD_SIZE, 0x55u);
+    mqd_cpu[ComputeMqdOff::cp_hqd_persistent_state] = persist;
+    mqd_cpu[ComputeMqdOff::cp_hqd_vmid]             = 0u;
+    mqd_cpu[ComputeMqdOff::cp_hqd_pq_rptr]          = kRegCP_HQD_PQ_RPTR_DEFAULT;
+    mqd_cpu[ComputeMqdOff::cp_hqd_active]           = 1u;
     return kIOReturnSuccess;
 }
 
 kern_return_t
 gfx_build_gfx_mqd(uint32_t *mqd_cpu, const GFXMqdProps &p)
 {
-    if (mqd_cpu == nullptr) return kIOReturnBadArgument;
+    if (!mqd_cpu || p.queue_size_bytes < 4096u ||
+        (p.queue_size_bytes & (p.queue_size_bytes - 1u)) != 0u) {
+        return kIOReturnBadArgument;
+    }
 
     memset(mqd_cpu, 0, kGFX_MQDPageBytes);
 
-    // gfx_v12_0.c:2978-2979 — wptr starts at 0.
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_wptr]    = 0;
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_wptr_hi] = 0;
+    uint32_t hqdCtl = kRegCP_GFX_HQD_CNTL_DEFAULT;
+    hqdCtl = REG_SET_FIELD(hqdCtl, CP_GFX_HQD_CNTL, RB_BUFSZ, gfx_log2_u32(p.queue_size_bytes / 4u) - 1u);
+    hqdCtl = REG_SET_FIELD(hqdCtl, CP_GFX_HQD_CNTL, RB_BLKSZ, 5u);
+    hqdCtl = REG_SET_FIELD(hqdCtl, CP_GFX_HQD_CNTL, TMZ_MATCH, 0u);
+    hqdCtl = REG_SET_FIELD(hqdCtl, CP_GFX_HQD_CNTL, RB_NON_PRIV, p.kernel_queue ? 0u : 1u);
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_cntl] = hqdCtl;
 
-    // gfx_v12_0.c:2982-2983 — MQD base.
-    mqd_cpu[GfxMqdOff::cp_mqd_base_addr] =
-        static_cast<uint32_t>(p.mqd_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[GfxMqdOff::cp_mqd_base_addr_hi] =
-        static_cast<uint32_t>(p.mqd_gpu_addr >> 32);
+    const uint64_t rbBase = p.hqd_base_gpu_addr >> 8;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_base]    = static_cast<uint32_t>(rbBase & 0xFFFFFFFFULL);
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_base_hi] = static_cast<uint32_t>(rbBase >> 32);
 
-    // gfx_v12_0.c:2986-2990 — MQD control: VMID 0, PRIV_STATE = 1.
-    {
-        uint32_t v = kRegCP_GFX_MQD_CONTROL_DEFAULT;
-        v = REG_SET_FIELD(v, CP_GFX_MQD_CONTROL, VMID, 0);
-        v = REG_SET_FIELD(v, CP_GFX_MQD_CONTROL, PRIV_STATE, 1);
-        v = REG_SET_FIELD(v, CP_GFX_MQD_CONTROL, CACHE_POLICY, 0);
-        mqd_cpu[GfxMqdOff::cp_gfx_mqd_control] = v;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr_addr]    = static_cast<uint32_t>(p.rptr_gpu_addr & 0xFFFFFFFCULL);
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr_addr_hi] = static_cast<uint32_t>(p.rptr_gpu_addr >> 32);
+    mqd_cpu[GfxMqdOff::cp_rb_wptr_poll_addr_lo] = static_cast<uint32_t>(p.wptr_gpu_addr & 0xFFFFFFFCULL);
+    mqd_cpu[GfxMqdOff::cp_rb_wptr_poll_addr_hi] = static_cast<uint32_t>(p.wptr_gpu_addr >> 32);
+
+    mqd_cpu[GfxMqdOff::cp_mqd_base_addr]    = static_cast<uint32_t>(p.mqd_gpu_addr & 0xFFFFFFFFULL);
+    mqd_cpu[GfxMqdOff::cp_mqd_base_addr_hi] = static_cast<uint32_t>(p.mqd_gpu_addr >> 32);
+
+    uint32_t mqdCtl = kRegCP_GFX_MQD_CONTROL_DEFAULT;
+    mqdCtl = REG_SET_FIELD(mqdCtl, CP_GFX_MQD_CONTROL, VMID, 0u);
+    mqdCtl = REG_SET_FIELD(mqdCtl, CP_GFX_MQD_CONTROL, PRIV_STATE, p.kernel_queue ? 1u : 0u);
+    mqdCtl = REG_SET_FIELD(mqdCtl, CP_GFX_MQD_CONTROL, CACHE_POLICY, 0u);
+    mqd_cpu[GfxMqdOff::cp_gfx_mqd_control] = mqdCtl;
+
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_vmid]           = kRegCP_GFX_HQD_VMID_DEFAULT;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_queue_priority] = kRegCP_GFX_HQD_QUEUE_PRIORITY_DEFAULT;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_quantum]        = kRegCP_GFX_HQD_QUANTUM_DEFAULT;
+
+    uint32_t dbCtl = kRegCP_HQD_PQ_DOORBELL_CONTROL_DEFAULT;
+    if (p.use_doorbell) {
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_OFFSET, p.doorbell_index);
+        dbCtl = REG_SET_FIELD(dbCtl, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_EN, 1u);
     }
-
-    // gfx_v12_0.c:2993-2995 — HQD VMID. Note upstream writes 0
-    // directly into mqd->cp_gfx_hqd_vmid (line 2995) despite the
-    // REG_SET_FIELD above; both lines set the same value, just keep
-    // it consistent with upstream's last write wins.
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_vmid] = 0;
-
-    // gfx_v12_0.c:2999-3001 — priority.
-    {
-        uint32_t v = kRegCP_GFX_HQD_QUEUE_PRIORITY_DEFAULT;
-        v = REG_SET_FIELD(v, CP_GFX_HQD_QUEUE_PRIORITY,
-                          PRIORITY_LEVEL, 0);
-        mqd_cpu[GfxMqdOff::cp_gfx_hqd_queue_priority] = v;
-    }
-
-    // gfx_v12_0.c:3004-3006 — quantum.
-    {
-        uint32_t v = kRegCP_GFX_HQD_QUANTUM_DEFAULT;
-        v = REG_SET_FIELD(v, CP_GFX_HQD_QUANTUM, QUANTUM_EN, 1);
-        mqd_cpu[GfxMqdOff::cp_gfx_hqd_quantum] = v;
-    }
-
-    // gfx_v12_0.c:3009-3011 — HQD base.
-    const uint64_t hqd_gpu_addr = p.hqd_base_gpu_addr >> 8;
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_base]    =
-        static_cast<uint32_t>(hqd_gpu_addr);
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_base_hi] =
-        static_cast<uint32_t>(hqd_gpu_addr >> 32);
-
-    // gfx_v12_0.c:3013-3017 — rptr_addr.
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr_addr] =
-        static_cast<uint32_t>(p.rptr_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr_addr_hi] =
-        static_cast<uint32_t>(p.rptr_gpu_addr >> 32) & 0xFFFFu;
-
-    // gfx_v12_0.c:3020-3022 — wptr poll addr.
-    mqd_cpu[GfxMqdOff::cp_rb_wptr_poll_addr_lo] =
-        static_cast<uint32_t>(p.wptr_gpu_addr & 0xFFFFFFFCu);
-    mqd_cpu[GfxMqdOff::cp_rb_wptr_poll_addr_hi] =
-        static_cast<uint32_t>(p.wptr_gpu_addr >> 32) & 0xFFFFu;
-
-    // gfx_v12_0.c:3025-3036 — HQD control.
-    {
-        const uint32_t rb_bufsz =
-            order_base_2_local(p.queue_size_bytes / 4u) - 1u;
-        uint32_t v = kRegCP_GFX_HQD_CNTL_DEFAULT;
-        v = REG_SET_FIELD(v, CP_GFX_HQD_CNTL, RB_BUFSZ, rb_bufsz);
-        v = REG_SET_FIELD(v, CP_GFX_HQD_CNTL, RB_BLKSZ,
-                          (rb_bufsz >= 2) ? (rb_bufsz - 2) : 0);
-        // Upstream 14741c01680a (gfx_v12_0.c:3063): mark kernel GFX queues.
-        v = REG_SET_FIELD(v, CP_GFX_HQD_CNTL, KMD_QUEUE, p.kernel_queue ? 1u : 0u);
-        if (!p.kernel_queue) {
-            v = REG_SET_FIELD(v, CP_GFX_HQD_CNTL, RB_NON_PRIV, 1);
-        }
-        mqd_cpu[GfxMqdOff::cp_gfx_hqd_cntl] = v;
-    }
-
-    // gfx_v12_0.c:3039-3048 — doorbell.
-    {
-        uint32_t v = kRegCP_HQD_PQ_DOORBELL_CONTROL_DEFAULT;
-        if (p.use_doorbell) {
-            v = REG_SET_FIELD(v, CP_HQD_PQ_DOORBELL_CONTROL,
-                              DOORBELL_OFFSET, p.doorbell_index);
-            v = REG_SET_FIELD(v, CP_HQD_PQ_DOORBELL_CONTROL,
-                              DOORBELL_EN, 1);
-        } else {
-            v = REG_SET_FIELD(v, CP_HQD_PQ_DOORBELL_CONTROL,
-                              DOORBELL_EN, 0);
-        }
-        mqd_cpu[GfxMqdOff::cp_rb_doorbell_control] = v;
-    }
-
-    // gfx_v12_0.c:3051 — initial rptr.
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr] = kRegCP_GFX_HQD_RPTR_DEFAULT;
-
-    // gfx_v12_0.c:3054 — activate.
-    mqd_cpu[GfxMqdOff::cp_gfx_hqd_active] = 1;
-
+    mqd_cpu[GfxMqdOff::cp_rb_doorbell_control] = dbCtl;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_rptr]        = kRegCP_GFX_HQD_RPTR_DEFAULT;
+    mqd_cpu[GfxMqdOff::cp_gfx_hqd_active]      = 1u;
     return kIOReturnSuccess;
 }
-
-// (gfx_gfxhub_enable_after_rlc is declared in amdgpu_gfx.h for the
-// stage handler to depend on, but its body lives in amdgpu_init.cpp
-// where BringupContext.gmc is available. Audit-7 #10.)
 
 } // namespace amdgpu

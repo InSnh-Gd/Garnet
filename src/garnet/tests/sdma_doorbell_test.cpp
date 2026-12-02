@@ -235,6 +235,127 @@ int main() {
               "disabling NBIF SDMA doorbell range clears RANGE_SIZE to 0");
     }
 
+    // Expanded NBIF v6.3.1 safety & routing invariants:
+    //   1. BAR5 vs SMN indirect boundary
+    //   2. 0xFFFFFFFF dead-bus pre-read refusal
+    //   3. bar2Phys == 0 self-ring enable refusal
+    //   4. Half-written self-ring base readback mismatch forcing CNTL = 0
+    //   5. NBIO >= 7.11.4 (_nbif_4_10 BASE_IDX 3) vs NBIO 6.3.1 (BASE_IDX 2) S2A selection
+    {
+        registers.fill(0u);
+        dev.ip.version[static_cast<int>(IPBlock::NBIO)] = {6, 3, 1};
+        dev.ip.setBase(IPBlock::NBIO, 2, 0x100u);
+        dev.ip.setBase(IPBlock::NBIO, 3, 0x300u);
+
+        // (1) BAR5 vs SMN boundary: when register absDword is past dev.rmmioSize/4,
+        // nbif_read_raw/nbif_write_raw route through PCIE_INDEX2/DATA2 (SMN).
+        {
+            std::array<uint32_t, 0x400> smallBar5{};
+            DeviceContext smnDev{};
+            smnDev.rmmio = smallBar5.data();
+            smnDev.rmmioSize = sizeof(smallBar5);
+            smnDev.ip.version[static_cast<int>(IPBlock::NBIO)] = {6, 3, 1};
+            smnDev.ip.setBase(IPBlock::NBIO, 2, 0x500u); // past 0x400 -> SMN path
+            const uint32_t targetAbs = 0x500u + regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN;
+            smallBar5[NBIORegs::BIF_BX1_PCIE_DATA2] = 0u;
+            const kern_return_t smnKr = nbif_v6_3_1_enable_doorbell_aperture(smnDev, true);
+            check(smnKr == kIOReturnSuccess &&
+                      smallBar5[NBIORegs::BIF_BX1_PCIE_INDEX2] == (targetAbs * 4u) &&
+                      (smallBar5[NBIORegs::BIF_BX1_PCIE_DATA2] &
+                       RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN__BIF_DOORBELL_APER_EN_MASK) != 0u,
+                  "NBIF register past BAR5 boundary routes through SMN PCIE_INDEX2/DATA2");
+        }
+
+        // (2) 0xFFFFFFFF dead-bus pre-read refusal: writes nothing, returns kIOReturnIOError.
+        {
+            const uint32_t aperReg = 0x100u + regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN;
+            registers[aperReg] = 0xFFFFFFFFu;
+            const kern_return_t deadKr = nbif_v6_3_1_enable_doorbell_aperture(dev, true);
+            check(deadKr == kIOReturnIOError && registers[aperReg] == 0xFFFFFFFFu,
+                  "NBIF dead-bus 0xFFFFFFFF pre-read refuses aperture enable without writing");
+
+            const uint32_t entry2Reg = 0x100u + regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL;
+            registers[entry2Reg] = 0xFFFFFFFFu;
+            const kern_return_t deadSdmaKr = nbif_v6_3_1_sdma_doorbell_range(dev, 0, true, 0x200, 40);
+            check(deadSdmaKr == kIOReturnIOError && registers[entry2Reg] == 0xFFFFFFFFu,
+                  "NBIF dead-bus 0xFFFFFFFF pre-read refuses SDMA S2A programming without writing");
+        }
+
+        // (3) bar2Phys == 0 self-ring refusal: writes nothing, returns kIOReturnBadArgument.
+        {
+            const uint32_t lowReg  = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW;
+            const uint32_t hiReg   = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH;
+            const uint32_t cntlReg = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL;
+            registers[lowReg]  = 0x11111111u;
+            registers[hiReg]   = 0x22222222u;
+            registers[cntlReg] = 0x33333333u;
+            const kern_return_t zeroKr = nbif_v6_3_1_enable_doorbell_selfring_aperture(dev, true, 0ull);
+            check(zeroKr == kIOReturnBadArgument &&
+                      registers[lowReg] == 0x11111111u &&
+                      registers[hiReg] == 0x22222222u &&
+                      registers[cntlReg] == 0x33333333u,
+                  "NBIF self-ring enable refuses bar2Phys==0 without touching registers");
+        }
+
+        // (4) Self-ring enable/disable and base readback failure forcing fail-closed error.
+        {
+            const uint32_t lowReg  = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW;
+            const uint32_t hiReg   = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH;
+            const uint32_t cntlReg = 0x100u + regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL;
+            registers[lowReg] = 0u;
+            registers[hiReg] = 0u;
+            registers[cntlReg] = 0u;
+            const uint64_t phys = 0x0000000180000000ull;
+            const kern_return_t okKr = nbif_v6_3_1_enable_doorbell_selfring_aperture(dev, true, phys);
+            check(okKr == kIOReturnSuccess &&
+                      registers[lowReg] == 0x80000000u &&
+                      registers[hiReg] == 0x00000001u &&
+                      REG_GET_FIELD(registers[cntlReg], BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
+                                    DOORBELL_SELFRING_GPA_APER_EN) == 1u &&
+                      REG_GET_FIELD(registers[cntlReg], BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL,
+                                    DOORBELL_SELFRING_GPA_APER_MODE) == 1u,
+                  "NBIF self-ring enable commits 64-bit bar2Phys and sets EN=1 MODE=1");
+            const kern_return_t offKr = nbif_v6_3_1_enable_doorbell_selfring_aperture(dev, false, 0ull);
+            check(offKr == kIOReturnSuccess && registers[cntlReg] == 0u,
+                  "NBIF self-ring disable clears CNTL to 0");
+
+            // Unmapped rmmio fails readback (reads 0xFFFFFFFF) and forces CNTL = 0 (error).
+            DeviceContext unmappedDev = dev;
+            unmappedDev.rmmio = nullptr;
+            unmappedDev.rmmioSize = 0u;
+            const kern_return_t badKr = nbif_v6_3_1_enable_doorbell_selfring_aperture(unmappedDev, true, phys);
+            check(badKr == kIOReturnIOError,
+                  "NBIF self-ring enable fails closed on base readback mismatch");
+        }
+
+        // (5) NBIO >= 7.11.4 uses _nbif_4_10 S2A offsets at BASE_IDX 3 (routed via SMN
+        // when past BAR5), leaving BASE_IDX 2 NBIF 6.3.1 entries untouched.
+        {
+            registers.fill(0u);
+            dev.ip.version[static_cast<int>(IPBlock::NBIO)] = {7, 11, 4};
+            dev.ip.setBase(IPBlock::NBIO, 2, 0x100u);
+            dev.ip.setBase(IPBlock::NBIO, 3, 0x1000u);
+            const uint32_t oldE0 = 0x100u + regGDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL;
+            const uint32_t oldE3 = 0x100u + regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL;
+            const uint32_t newE3 = 0x1000u + regGDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL_nbif_4_10;
+            const kern_return_t gc410 = nbif_v6_3_1_gc_doorbell_init(dev);
+            check(gc410 == kIOReturnSuccess &&
+                      registers[oldE0] == 0u && registers[oldE3] == 0u &&
+                      registers[NBIORegs::BIF_BX1_PCIE_INDEX2] == (newE3 * 4u) &&
+                      registers[NBIORegs::BIF_BX1_PCIE_DATA2] == NBIF_V6_3_1_GC_DOORBELL_ENTRY_3_VALUE,
+                  "NBIO 7.11.4 selects _nbif_4_10 S2A entries at BASE_IDX 3 without touching BASE_IDX 2");
+
+            const uint32_t oldE2 = 0x100u + regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL;
+            const uint32_t newE2 = 0x1000u + regGDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL_nbif_4_10;
+            registers[NBIORegs::BIF_BX1_PCIE_DATA2] = 0u;
+            const kern_return_t sdma410 = nbif_v6_3_1_sdma_doorbell_range(dev, 0, true, 0x200, 40);
+            check(sdma410 == kIOReturnSuccess && registers[oldE2] == 0u &&
+                      registers[NBIORegs::BIF_BX1_PCIE_INDEX2] == (newE2 * 4u) &&
+                      registers[NBIORegs::BIF_BX1_PCIE_DATA2] != 0u,
+                  "NBIO 7.11.4 routes SDMA S2A entry 2 to BASE_IDX 3 _nbif_4_10 offset");
+        }
+    }
+
     std::printf("sdma_doorbell_test: %d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

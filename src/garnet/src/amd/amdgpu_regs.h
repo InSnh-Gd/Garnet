@@ -1,331 +1,371 @@
-//
-//  amdgpu_regs.h — GarnetDriver's kernel-side implementation of mac-amdgpu's
-//  register/VRAM access API (same names, same semantics), so IP-block modules
-//  ported from lemonade-sdk/mac-amdgpu (MIT) compile with minimal edits.
-//
-//  Differences from the DriverKit original:
-//    * DeviceContext holds direct MMIO pointers (BAR5 registers, BAR0 VRAM
-//      aperture, BAR2 doorbells) instead of IOPCIDevice memory indices.
-//    * bar0_* helpers write through a write-combining mapping and fence.
-//    * All bring-up VRAM lives at ctx.vramBase (above the UEFI console
-//      framebuffer); MC address of VRAM byte offset X is ctx.vramMcBase + X.
-//
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+// Portions ported from lemonade-sdk/mac-amdgpu (dext/amdgpu/amdgpu_regs.h,
+// commit 99f17badeb85d1596ed0487993d09d05fa812fa5):
+//   Copyright (c) 2026 Geramy Loveless (MIT License)
+// Adapted to x86_64 macOS IOKit kernel BAR5/BAR0/BAR2 mappings with
+// lock-serialized MM_INDEX VRAM access and cached HDP flush remapping.
+
 #pragma once
+
+#include <stddef.h>
 #include <stdint.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOReturn.h>
+
 #include "amdgpu_ip.h"
 #include "amdgpu_asic.h"
-#include "../ipdiscovery.hpp"
+#include "ipdiscovery.hpp"
 
-// Cast-clean version of the reference macro (identical arithmetic; avoids
-// -Wsign-conversion noise from int-typed mask/shift constants).
 #define REG_SET_FIELD(value, reg, field, val) \
-    ((((uint32_t)(value)) & ~((uint32_t)(reg##__##field##_MASK))) | \
-     ((((uint32_t)(val)) << ((uint32_t)(reg##__##field##__SHIFT))) & \
-      ((uint32_t)(reg##__##field##_MASK))))
-#define REG_GET_FIELD(value, reg, field) \
-    ((((uint32_t)(value)) & ((uint32_t)(reg##__##field##_MASK))) >> ((uint32_t)(reg##__##field##__SHIFT)))
+    ((((value) & ~(reg##__##field##_MASK))) | \
+     ((((uint32_t)(val)) << (reg##__##field##__SHIFT)) & \
+      (reg##__##field##_MASK)))
 
-extern "C" void *memcpy(void *, const void *, size_t);
+#define REG_GET_FIELD(value, reg, field) \
+    (((value) & (reg##__##field##_MASK)) >> (reg##__##field##__SHIFT))
 
 namespace amdgpu {
 
 struct DeviceContext {
-    // --- MMIO windows (mapped by the kext) ---
-    volatile uint32_t *rmmio     { nullptr };   // BAR5 registers, dword-indexed
-    size_t             rmmioSize { 0 };         // bytes
-    volatile uint8_t  *bar0      { nullptr };   // VRAM aperture (write-combining)
-    size_t             bar0Size  { 0 };         // bytes actually mapped
-    uint64_t           bar0Phys  { 0 };
-    volatile uint8_t  *bar2      { nullptr };   // doorbells (mapped on demand)
-    size_t             bar2Size  { 0 };
-    uint64_t           bar2Phys  { 0 };         // physical base of the doorbell BAR (NBIO selfring aperture)
-    // Borrowed global window lock; outer callers may hold gVramMmLock, never the reverse.
-    IOLock            *mmIndexLock { nullptr };
+    volatile uint32_t   *rmmio         { nullptr };
+    size_t               rmmioSize     { 0 };
+    volatile uint8_t    *bar0          { nullptr };
+    size_t               bar0Size      { 0 };
+    uint64_t             bar0Phys      { 0 };
+    volatile uint8_t    *bar2          { nullptr };
+    size_t               bar2Size      { 0 };
+    uint64_t             bar2Phys      { 0 };
 
-    // --- VRAM geometry ---
-    uint64_t vramSizeBytes { 0 };   // RCC_CONFIG_MEMSIZE
-    uint64_t vramMcBase    { 0 };   // MMHUB FB_LOCATION_BASE << 24 (0x8000000000 here)
-    uint64_t vramBase      { 0 };   // byte offset of the bring-up region (8 MiB here)
-    uint64_t vramLimit     { 0 };   // byte offset one past the usable visible window: rdna4rebar::plan_bar0's vramLimit (<= bar0Size; == bar0Size at a 256 MiB BAR0)
+    uint64_t             vramSizeBytes { 0 };
+    uint64_t             vramBase      { 0 };
+    // rdna4rebar::plan_bar0's vramLimit (caps CPU-visible BAR0 window below FW reserve).
+    uint64_t             vramLimit     { 0 };
+    uint64_t             vramMcBase    { 0 };
 
-    // --- IP register bases from on-die discovery ---
-    IPBaseTable ip;
-    IpDiscovery::VcnInfo vcnDiscovery {};
+    uint16_t             pciDeviceId   { 0 };
+    uint8_t              pciRevId      { 0 };
 
-    // --- die geometry (RDNA4): from the discovery gc_info table, else the chip's
-    //     fallback (amdgpu_asic.h). Filled by GarnetDriver::selectAsic; gfx_gpu_early_init
-    //     uses it when valid. ---
-    GcGeometry gc {};
-    uint16_t pciDeviceId { 0 };
-    uint8_t pciRevId { 0 };
+    IPBaseTable          ip            {};
+    GcGeometry           gc            {};
+    IpDiscovery::VcnInfo vcnDiscovery  {};
 
-    // --- state flags kept for API compatibility with the reference ---
-    bool psoCAlive { false };   // (sic) SOS alive
-    bool smuOnline { false };
-    bool gfxoffPowerQuarantined { false };
-    uint32_t smuDriverIfVersion { 0 };
-    bool gmcReady  { false };
-    mutable uint32_t hdpFlushRemapOff { 0u }; // cached BAR5 byte offset (0 = unprobed, 0xFFFFFFFF = unavailable)
-    DoorbellState doorbell {};   // BAR2 doorbell map (amdgpu_ip.h), filled by the doorbell module
+    bool                 psoCAlive     { false };
+    bool                 smuOnline     { false };
+    mutable bool         smuMessagePending { false };
+    uint32_t             smuDriverIfVersion { 0 };
+    bool                 gmcReady      { false };
+    bool                 doorbell_works { false };
+    bool                 gfxoffPowerQuarantined { false };
 
-    uint64_t vramMC(uint64_t vramByteOffset) const { return vramMcBase + vramByteOffset; }
+    DoorbellState        doorbell      {};
+
+    // Lock ordering: gVramMmLock -> mmIndexLock (leaf lock around MM_INDEX/MM_INDEX_HI/MM_DATA).
+    IOLock              *mmIndexLock   { nullptr };
+
+    // Cached BAR5 dword offset of REMAP_HDP_MEM_FLUSH_CNTL (0 = uncached; invalidated on NBIF remap).
+    mutable uint32_t     hdpFlushRemapOff { 0u };
+
+    uint64_t vramMC(uint64_t vramOffset) const { return vramMcBase + vramOffset; }
+
     bool graphicsPowerQuarantined() const {
         return __atomic_load_n(&gfxoffPowerQuarantined, __ATOMIC_ACQUIRE);
     }
 };
 
-// ---- register addressing (absolute dword index into BAR5) ----------------------
+static inline void storeFence() {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("sfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 static inline uint32_t SOC15_REG_OFFSET(const DeviceContext &ctx, IPBlock block, uint32_t reg) {
     return ctx.ip.get(block) + reg;
 }
-static inline uint32_t SOC15_REG_OFFSET_BIDX(const DeviceContext &ctx, IPBlock block, int baseIdx, uint32_t reg) {
+
+static inline uint32_t SOC15_REG_OFFSET_BIDX(const DeviceContext &ctx, IPBlock block,
+                                             int baseIdx, uint32_t reg) {
     return ctx.ip.getBase(block, baseIdx) + reg;
 }
 
+// ---- BAR5 MMIO (32-bit bounds-checked volatile access) ----
+
 static inline uint32_t RREG32(const DeviceContext &ctx, uint32_t reg) {
-    if (!ctx.rmmio || (size_t)reg * 4 + 4 > ctx.rmmioSize) return 0xFFFFFFFFu;
+    if (!ctx.rmmio) return 0xFFFFFFFFu;
+    const uint64_t byteOff = static_cast<uint64_t>(reg) * 4ull;
+    if (byteOff + 4ull > static_cast<uint64_t>(ctx.rmmioSize)) return 0xFFFFFFFFu;
     return ctx.rmmio[reg];
 }
+
 static inline void WREG32(const DeviceContext &ctx, uint32_t reg, uint32_t value) {
-    if (!ctx.rmmio || (size_t)reg * 4 + 4 > ctx.rmmioSize) return;
+    if (!ctx.rmmio) return;
+    const uint64_t byteOff = static_cast<uint64_t>(reg) * 4ull;
+    if (byteOff + 4ull > static_cast<uint64_t>(ctx.rmmioSize)) return;
     ctx.rmmio[reg] = value;
 }
-static inline uint32_t RREG32_abs(const DeviceContext &ctx, uint32_t reg) { return RREG32(ctx, reg); }
 
-// ---- VRAM aperture (BAR0) ------------------------------------------------------
-static inline void storeFence() { __asm__ __volatile__("sfence" ::: "memory"); }
+static inline uint32_t RREG32_abs(const DeviceContext &ctx, uint32_t regDwordOffset) {
+    return RREG32(ctx, regDwordOffset);
+}
 
-// Effective CPU BAR0 access bound: never exceed mapped bar0Size, planned vramLimit,
-// or valid VRAM (vramSizeBytes) — protects the invalid tail [vramSizeBytes, bar0Size).
+// ---- BAR0 VRAM aperture (bounds-checked WC access) ----
+
 static inline uint64_t bar0_cpu_bound(const DeviceContext &ctx) {
-    uint64_t cap = static_cast<uint64_t>(ctx.bar0Size);
-    if (ctx.vramLimit != 0ull && ctx.vramLimit < cap) cap = ctx.vramLimit;
-    if (ctx.vramSizeBytes != 0ull && ctx.vramSizeBytes < cap) cap = ctx.vramSizeBytes;
-    return cap;
-}
-static inline bool bar0_range_ok(const DeviceContext &ctx, uint64_t byte_offset, uint64_t len) {
-    if (!ctx.bar0) return false;
-    const uint64_t cap = bar0_cpu_bound(ctx);
-    return byte_offset <= cap && len <= cap - byte_offset;
+    uint64_t bound = static_cast<uint64_t>(ctx.bar0Size);
+    if (ctx.vramLimit != 0ull && ctx.vramLimit < bound) bound = ctx.vramLimit;
+    if (ctx.vramSizeBytes != 0ull && ctx.vramSizeBytes < bound) bound = ctx.vramSizeBytes;
+    return bound;
 }
 
-static inline uint32_t RBAR0_32(const DeviceContext &ctx, uint64_t byte_offset) {
-    if (!bar0_range_ok(ctx, byte_offset, 4ull)) return 0xFFFFFFFFu;
-    return *reinterpret_cast<const volatile uint32_t *>(ctx.bar0 + byte_offset);
-}
-// The reference names its VRAM-aperture read RBAR2_32 (on Apple Silicon the
-// aperture is BAR2); keep the name so ported code compiles.
-static inline uint32_t RBAR2_32(const DeviceContext &ctx, uint64_t byte_offset) { return RBAR0_32(ctx, byte_offset); }
-static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byte_offset) {
-    if (!bar0_range_ok(ctx, byte_offset, 8ull)) return ~0ULL;
-    return *reinterpret_cast<const volatile uint64_t *>(ctx.bar0 + byte_offset);
-}
-static inline void WBAR0_32(const DeviceContext &ctx, uint64_t byte_offset, uint32_t value) {
-    if (!bar0_range_ok(ctx, byte_offset, 4ull)) return;
-    *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + byte_offset) = value;
-    storeFence();
-}
-static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
-    if (!bar0_range_ok(ctx, byte_offset, 8ull)) return;
-    *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byte_offset) = value;
-    storeFence();
-}
-// Unfenced write-combining BAR0 store for bulk PTE updates; callers drain with storeFence() / amdgpu_hdp_flush().
-static inline void WBAR0_64_WC(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
-    if (!bar0_range_ok(ctx, byte_offset, 8ull)) return;
-    *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byte_offset) = value;
+static inline bool bar0_range_ok(const DeviceContext &ctx, uint64_t byteOffset, uint64_t sizeBytes) {
+    if (!ctx.bar0 || sizeBytes == 0ull) return false;
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    return byteOffset <= bound && sizeBytes <= (bound - byteOffset);
 }
 
-static inline void bar0_memcpy_to_vram(const DeviceContext &ctx, uint64_t vram_byte_offset,
-                                       const void *src, uint64_t size_bytes) {
-    if (!bar0_range_ok(ctx, vram_byte_offset, size_bytes)) return;
+static inline uint32_t RBAR0_32(const DeviceContext &ctx, uint64_t byteOffset) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (!ctx.bar0 || byteOffset > bound || bound - byteOffset < 4ull) return 0xFFFFFFFFu;
+    return *reinterpret_cast<const volatile uint32_t *>(ctx.bar0 + byteOffset);
+}
+
+static inline uint32_t RBAR2_32(const DeviceContext &ctx, uint64_t byteOffset) {
+    return RBAR0_32(ctx, byteOffset);
+}
+
+static inline uint64_t RBAR0_64(const DeviceContext &ctx, uint64_t byteOffset) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (!ctx.bar0 || byteOffset > bound || bound - byteOffset < 8ull) return 0xFFFFFFFFFFFFFFFFull;
+    return *reinterpret_cast<const volatile uint64_t *>(ctx.bar0 + byteOffset);
+}
+
+static inline void WBAR0_32(const DeviceContext &ctx, uint64_t byteOffset, uint32_t value) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (!ctx.bar0 || byteOffset > bound || bound - byteOffset < 4ull) return;
+    *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + byteOffset) = value;
+    storeFence();
+}
+
+static inline void WBAR0_64(const DeviceContext &ctx, uint64_t byteOffset, uint64_t value) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (!ctx.bar0 || byteOffset > bound || bound - byteOffset < 8ull) return;
+    *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byteOffset) = value;
+    storeFence();
+}
+
+// Unfenced write-combining store for bulk page-table updates; caller issues storeFence().
+static inline void WBAR0_64_WC(const DeviceContext &ctx, uint64_t byteOffset, uint64_t value) {
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (!ctx.bar0 || byteOffset > bound || bound - byteOffset < 8ull) return;
+    *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + byteOffset) = value;
+}
+
+static inline void bar0_memcpy_to_vram(const DeviceContext &ctx, uint64_t vramByteOffset,
+                                       const void *src, uint64_t sizeBytes) {
+    if (!ctx.bar0 || !src || sizeBytes == 0ull) return;
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (vramByteOffset > bound || sizeBytes > bound - vramByteOffset) return;
     const uint8_t *bytes = static_cast<const uint8_t *>(src);
-    volatile uint8_t *dst = ctx.bar0 + vram_byte_offset;
     uint64_t off = 0;
-    while (((vram_byte_offset + off) & 7) && off + 4 <= size_bytes) {
-        uint32_t v; memcpy(&v, bytes + off, 4);
-        *reinterpret_cast<volatile uint32_t *>(dst + off) = v; off += 4;
-    }
-    while (off + 8 <= size_bytes) {
-        uint64_t v; memcpy(&v, bytes + off, 8);
-        *reinterpret_cast<volatile uint64_t *>(dst + off) = v; off += 8;
-    }
-    while (off + 4 <= size_bytes) {
-        uint32_t v; memcpy(&v, bytes + off, 4);
-        *reinterpret_cast<volatile uint32_t *>(dst + off) = v; off += 4;
-    }
-    while (off < size_bytes) {
-        dst[off] = bytes[off];
-        off++;
-    }
-    storeFence();
-}
 
-// NOTE: `pattern` is a 32-bit pattern, as in the reference (not a byte).
-static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vram_byte_offset,
-                                    uint32_t pattern, uint64_t size_bytes) {
-    if (!bar0_range_ok(ctx, vram_byte_offset, size_bytes)) return;
-    volatile uint8_t *dst = ctx.bar0 + vram_byte_offset;
-    const uint64_t pattern64 = ((uint64_t)pattern << 32) | pattern;
-    uint64_t off = 0;
-    while (((vram_byte_offset + off) & 7) && off + 4 <= size_bytes) {
-        *reinterpret_cast<volatile uint32_t *>(dst + off) = pattern; off += 4;
+    while (((vramByteOffset + off) & 7ull) != 0ull && off + 4ull <= sizeBytes) {
+        uint32_t v = 0;
+        memcpy(&v, bytes + off, 4);
+        *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
+        off += 4ull;
     }
-    while (off + 8 <= size_bytes) {
-        *reinterpret_cast<volatile uint64_t *>(dst + off) = pattern64; off += 8;
+    while (off + 8ull <= sizeBytes) {
+        uint64_t v = 0;
+        memcpy(&v, bytes + off, 8);
+        *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + vramByteOffset + off) = v;
+        off += 8ull;
     }
-    while (off + 4 <= size_bytes) {
-        *reinterpret_cast<volatile uint32_t *>(dst + off) = pattern; off += 4;
+    while (off + 4ull <= sizeBytes) {
+        uint32_t v = 0;
+        memcpy(&v, bytes + off, 4);
+        *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
+        off += 4ull;
     }
-    storeFence();
-}
-
-// Read VRAM at any offset through the MM_INDEX/MM_DATA window (slow, whole card).
-static inline uint32_t RVRAM32_via_mm(const DeviceContext &ctx, uint64_t pos) {
-    IOLock *const lock = ctx.mmIndexLock;
-    if (!lock) return 0xFFFFFFFFu;
-    constexpr uint32_t mmMM_INDEX = 0x0, mmMM_DATA = 0x1, mmMM_INDEX_HI = 0x6;
-    IOLockLock(lock);
-    WREG32(ctx, mmMM_INDEX_HI, (uint32_t)(pos >> 31));
-    WREG32(ctx, mmMM_INDEX, ((uint32_t)pos & 0x7ffffffcu) | 0x80000000u);
-    const uint32_t value = RREG32(ctx, mmMM_DATA);
-    IOLockUnlock(lock);
-    return value;
-}
-
-// Write VRAM at any offset through the same window. The BAR0 aperture only
-// covers the first bar0Size bytes (256 MiB here) of a 16 GiB card, so this is
-// the only CPU path to the rest of it. Three MMIO accesses per dword, so it is
-// for staging, not for bulk traffic — use SDMA for that once a queue exists.
-static inline void WVRAM32_via_mm(const DeviceContext &ctx, uint64_t pos, uint32_t value) {
-    IOLock *const lock = ctx.mmIndexLock;
-    if (!lock) return;
-    constexpr uint32_t mmMM_INDEX = 0x0, mmMM_DATA = 0x1, mmMM_INDEX_HI = 0x6;
-    IOLockLock(lock);
-    WREG32(ctx, mmMM_INDEX_HI, (uint32_t)(pos >> 31));
-    WREG32(ctx, mmMM_INDEX, ((uint32_t)pos & 0x7ffffffcu) | 0x80000000u);
-    WREG32(ctx, mmMM_DATA, value);
-    IOLockUnlock(lock);
-}
-
-// Copy into VRAM at any offset, choosing the fast path when it is available:
-// the BAR0 aperture for anything inside it, the MM_INDEX window beyond. `len`
-// is rounded down to a dword; callers stage dword-aligned data.
-static inline void vram_memcpy(const DeviceContext &ctx, uint64_t vram_byte_offset,
-                               const void *src, size_t len) {
-    if (bar0_range_ok(ctx, vram_byte_offset, len)) {
-        bar0_memcpy_to_vram(ctx, vram_byte_offset, src, len);
-        return;
-    }
-    if (ctx.vramSizeBytes != 0ull && (vram_byte_offset > ctx.vramSizeBytes || len > ctx.vramSizeBytes - vram_byte_offset))
-        return;
-    const auto *p = static_cast<const uint8_t *>(src);
-    for (size_t i = 0; i + 4 <= len; i += 4) {
-        uint32_t v = (uint32_t)p[i] | ((uint32_t)p[i+1] << 8) |
-                     ((uint32_t)p[i+2] << 16) | ((uint32_t)p[i+3] << 24);
-        WVRAM32_via_mm(ctx, vram_byte_offset + i, v);
-    }
-}
-
-// ---- HDP flush (host data path coherency) — same registers the reference uses ----
-// Linux flushes through the NBIO-remapped HDP_MEM_COHERENCY_FLUSH_CNTL window
-// (rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL). The BAR5 byte
-// offset is probed once and cached on DeviceContext (invalidated whenever NBIO
-// programs/reprograms the remap window, e.g. at bringup or S3 resume).
-static inline void amdgpu_hdp_flush_invalidate_cache(DeviceContext &ctx) {
-    __atomic_store_n(&ctx.hdpFlushRemapOff, 0u, __ATOMIC_RELEASE);
-}
-
-static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
-    static bool logged = false;
-    uint32_t cached = __atomic_load_n(&ctx.hdpFlushRemapOff, __ATOMIC_ACQUIRE);
-    if (cached == 0u) {
-        // The remap register's BASE_IDX differs between NBIO generations (2 on most
-        // nbio_v7_x, 0 in the reference's table): read both once, use the first plausible.
-        uint32_t r2 = 0xFFFFFFFFu, r0 = 0xFFFFFFFFu;
-        // NBIO base[0] is legitimately 0 on this card (isResolved() treats 0 as unresolved), so key on idx 2.
-        if (ctx.ip.isResolved(IPBlock::NBIO, 2))
-            r2 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
-        if (ctx.ip.isResolved(IPBlock::NBIO, 0))
-            r0 = RREG32(ctx, SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL));
-        auto plausible = [&](uint32_t v) { return v != 0 && v != 0xFFFFFFFFu && (v & 3) == 0 && (size_t)v + 4 <= ctx.rmmioSize; };
-        const uint32_t remap = plausible(r2) ? r2 : (plausible(r0) ? r0 : 0u);
-        cached = (remap != 0u) ? remap : 0xFFFFFFFFu;
-        __atomic_store_n(&ctx.hdpFlushRemapOff, cached, __ATOMIC_RELEASE);
-        if (!logged || remap != 0u) {
-            if (!logged) {
-                logged = true;
-                IOLog("Garnet: hdp: REMAP_HDP_MEM_FLUSH_CNTL idx2=0x%08x idx0=0x%08x -> %s (0x%x)\n",
-                      r2, r0, remap != 0u ? "flush via remap window" : "no flush window; HDP flush writes skipped", remap);
-            }
+    if (off < sizeBytes) {
+        uint32_t v = 0;
+        memcpy(&v, bytes + off, static_cast<size_t>(sizeBytes - off));
+        if (vramByteOffset + off + 4ull <= bound) {
+            *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
         }
     }
     storeFence();
-    if (cached != 0xFFFFFFFFu && ctx.rmmio && (size_t)cached + 4 <= ctx.rmmioSize) {
-        ctx.rmmio[cached / 4] = 0;
+}
+
+static inline void vram_memcpy(const DeviceContext &ctx, uint64_t vramByteOffset,
+                               const void *src, uint64_t sizeBytes) {
+    bar0_memcpy_to_vram(ctx, vramByteOffset, src, sizeBytes);
+}
+
+static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vramByteOffset,
+                                    uint32_t pattern, uint64_t sizeBytes) {
+    if (!ctx.bar0 || sizeBytes == 0ull) return;
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (vramByteOffset > bound || sizeBytes > bound - vramByteOffset) return;
+    const uint64_t pat64 = (static_cast<uint64_t>(pattern) << 32) | pattern;
+    uint64_t off = 0;
+
+    while (((vramByteOffset + off) & 7ull) != 0ull && off + 4ull <= sizeBytes) {
+        *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = pattern;
+        off += 4ull;
     }
-    (void)RREG32(ctx, 0x0DE3);   // read-back barrier the reference relies on
-}
-
-// ---- SMN indirect access (BIF_BX1_PCIE_INDEX2 / DATA2, absolute dwords from amdgpu_ip.h) ----
-static inline uint32_t SMN_RREG32(const DeviceContext &ctx, uint32_t smn_reg_dword) {
-    WREG32(ctx, NBIORegs::BIF_BX1_PCIE_INDEX2, smn_reg_dword << 2);
-    (void)RREG32(ctx, NBIORegs::BIF_BX1_PCIE_INDEX2);
-    return RREG32(ctx, NBIORegs::BIF_BX1_PCIE_DATA2);
-}
-static inline void SMN_WREG32(const DeviceContext &ctx, uint32_t smn_reg_dword, uint32_t value) {
-    WREG32(ctx, NBIORegs::BIF_BX1_PCIE_INDEX2, smn_reg_dword << 2);
-    (void)RREG32(ctx, NBIORegs::BIF_BX1_PCIE_INDEX2);
-    WREG32(ctx, NBIORegs::BIF_BX1_PCIE_DATA2, value);
-    (void)RREG32(ctx, NBIORegs::BIF_BX1_PCIE_DATA2);
-}
-
-// ---- PCIe port registers via NBIO base-idx-1 RSMU index/data ----
-static inline uint32_t PCIE_PORT_RREG32(const DeviceContext &ctx, uint32_t pcie_port_reg_dword) {
-    const uint32_t idx = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_INDEX);
-    const uint32_t dat = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_DATA);
-    WREG32(ctx, idx, pcie_port_reg_dword << 2); (void)RREG32(ctx, idx);
-    return RREG32(ctx, dat);
-}
-static inline void PCIE_PORT_WREG32(const DeviceContext &ctx, uint32_t pcie_port_reg_dword, uint32_t value) {
-    const uint32_t idx = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_INDEX);
-    const uint32_t dat = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_DATA);
-    WREG32(ctx, idx, pcie_port_reg_dword << 2); (void)RREG32(ctx, idx);
-    WREG32(ctx, dat, value); (void)RREG32(ctx, dat);
-}
-
-// ---- BAR2 doorbells (reference: dev.pci->MemoryWrite32/64(bar2MemIndex, byteOff, v)) ----
-static inline void WDOORBELL32(const DeviceContext &ctx, uint64_t byte_offset, uint32_t value) {
-    if (!ctx.bar2 || byte_offset > ctx.bar2Size || 4ull > ctx.bar2Size - byte_offset) return;
-    *reinterpret_cast<volatile uint32_t *>(ctx.bar2 + byte_offset) = value;
+    while (off + 8ull <= sizeBytes) {
+        *reinterpret_cast<volatile uint64_t *>(ctx.bar0 + vramByteOffset + off) = pat64;
+        off += 8ull;
+    }
+    while (off + 4ull <= sizeBytes) {
+        *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = pattern;
+        off += 4ull;
+    }
     storeFence();
 }
-static inline void WDOORBELL64(const DeviceContext &ctx, uint64_t byte_offset, uint64_t value) {
-    if (!ctx.bar2 || byte_offset > ctx.bar2Size || 8ull > ctx.bar2Size - byte_offset) return;
-    *reinterpret_cast<volatile uint64_t *>(ctx.bar2 + byte_offset) = value;
-    storeFence();
-}
-static inline uint32_t RDOORBELL32(const DeviceContext &ctx, uint64_t byte_offset) {
-    if (!ctx.bar2 || byte_offset > ctx.bar2Size || 4ull > ctx.bar2Size - byte_offset) return 0xFFFFFFFFu;
-    return *reinterpret_cast<const volatile uint32_t *>(ctx.bar2 + byte_offset);
+
+// ---- BAR2 Doorbell aperture ----
+
+static inline uint32_t RDOORBELL32(const DeviceContext &ctx, uint64_t byteOffset) {
+    if (!ctx.bar2 || byteOffset > ctx.bar2Size || (ctx.bar2Size - byteOffset) < 4u) return 0xFFFFFFFFu;
+    return *reinterpret_cast<const volatile uint32_t *>(
+        reinterpret_cast<const volatile uint8_t *>(ctx.bar2) + byteOffset);
 }
 
-// ---- polling helpers (identical semantics to the reference) ----
-static inline kern_return_t poll_psp_response(const DeviceContext &ctx, uint32_t reg, uint32_t mask,
-                                              uint32_t expected, uint64_t timeout_us, uint32_t *outValue) {
-    constexpr uint32_t kPSPStatusMask = 0x0000FFFFu;
-    uint64_t elapsed_us = 0; uint32_t v = 0;
-    while (true) {
-        v = RREG32(ctx, reg);
-        if ((v & mask) == expected) { if (outValue) *outValue = v; return kIOReturnSuccess; }
-        if ((v & 0x80000000u) && (v & kPSPStatusMask) != 0) { if (outValue) *outValue = v; return kIOReturnIOError; }
-        if (elapsed_us >= timeout_us) { if (outValue) *outValue = v; return kIOReturnTimeout; }
-        IOSleep(1); elapsed_us += 1000;
-    }
+static inline void WDOORBELL32(const DeviceContext &ctx, uint64_t byteOffset, uint32_t value) {
+    if (!ctx.bar2 || (byteOffset & 3ull) != 0ull) return;
+    if (byteOffset > ctx.bar2Size || (ctx.bar2Size - byteOffset) < 4ull) return;
+    storeFence();
+    *reinterpret_cast<volatile uint32_t *>(ctx.bar2 + byteOffset) = value;
+    storeFence();
 }
+
+static inline void WDOORBELL64(const DeviceContext &ctx, uint64_t byteOffset, uint64_t value) {
+    if (!ctx.bar2 || (byteOffset & 7ull) != 0ull) return;
+    if (byteOffset > ctx.bar2Size || (ctx.bar2Size - byteOffset) < 8ull) return;
+    storeFence();
+    *reinterpret_cast<volatile uint64_t *>(ctx.bar2 + byteOffset) = value;
+    storeFence();
+}
+
+// ---- Indirect VRAM access via MM_INDEX / MM_INDEX_HI / MM_DATA ----
+
+static inline uint32_t RVRAM32_via_mm(const DeviceContext &ctx, uint64_t pos) {
+    if (!ctx.mmIndexLock) return 0xFFFFFFFFu;
+    constexpr uint32_t mmMM_INDEX    = 0x0u;
+    constexpr uint32_t mmMM_DATA     = 0x1u;
+    constexpr uint32_t mmMM_INDEX_HI = 0x6u;
+    IOLockLock(ctx.mmIndexLock);
+    WREG32(ctx, mmMM_INDEX, static_cast<uint32_t>(pos & 0x7FFFFFFCull) | 0x80000000u);
+    WREG32(ctx, mmMM_INDEX_HI, static_cast<uint32_t>(pos >> 31));
+    const uint32_t v = RREG32(ctx, mmMM_DATA);
+    IOLockUnlock(ctx.mmIndexLock);
+    return v;
+}
+
+static inline void WVRAM32_via_mm(const DeviceContext &ctx, uint64_t pos, uint32_t value) {
+    if (!ctx.mmIndexLock) return;
+    constexpr uint32_t mmMM_INDEX    = 0x0u;
+    constexpr uint32_t mmMM_DATA     = 0x1u;
+    constexpr uint32_t mmMM_INDEX_HI = 0x6u;
+    IOLockLock(ctx.mmIndexLock);
+    WREG32(ctx, mmMM_INDEX, static_cast<uint32_t>(pos & 0x7FFFFFFCull) | 0x80000000u);
+    WREG32(ctx, mmMM_INDEX_HI, static_cast<uint32_t>(pos >> 31));
+    WREG32(ctx, mmMM_DATA, value);
+    IOLockUnlock(ctx.mmIndexLock);
+}
+
+// ---- SMN and PCIe-Port indirect register access ----
+
+static inline uint32_t SMN_RREG32(const DeviceContext &ctx, uint32_t smnRegDword) {
+    const uint32_t idxReg = ctx.ip.isResolved(IPBlock::NBIO, 0)
+        ? SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX1_PCIE_INDEX2)
+        : NBIORegs::BIF_BX1_PCIE_INDEX2;
+    const uint32_t datReg = ctx.ip.isResolved(IPBlock::NBIO, 0)
+        ? SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX1_PCIE_DATA2)
+        : NBIORegs::BIF_BX1_PCIE_DATA2;
+    WREG32(ctx, idxReg, smnRegDword << 2);
+    (void)RREG32(ctx, idxReg);
+    return RREG32(ctx, datReg);
+}
+
+static inline void SMN_WREG32(const DeviceContext &ctx, uint32_t smnRegDword, uint32_t value) {
+    const uint32_t idxReg = ctx.ip.isResolved(IPBlock::NBIO, 0)
+        ? SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX1_PCIE_INDEX2)
+        : NBIORegs::BIF_BX1_PCIE_INDEX2;
+    const uint32_t datReg = ctx.ip.isResolved(IPBlock::NBIO, 0)
+        ? SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 0, NBIORegs::BIF_BX1_PCIE_DATA2)
+        : NBIORegs::BIF_BX1_PCIE_DATA2;
+    WREG32(ctx, idxReg, smnRegDword << 2);
+    (void)RREG32(ctx, idxReg);
+    WREG32(ctx, datReg, value);
+    (void)RREG32(ctx, datReg);
+}
+
+static inline uint32_t PCIE_PORT_RREG32(const DeviceContext &ctx, uint32_t portRegDword) {
+    if (!ctx.ip.isResolved(IPBlock::NBIO, 1)) return 0xFFFFFFFFu;
+    const uint32_t idxReg = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_INDEX);
+    const uint32_t datReg = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_DATA);
+    WREG32(ctx, idxReg, portRegDword << 2);
+    (void)RREG32(ctx, idxReg);
+    return RREG32(ctx, datReg);
+}
+
+static inline void PCIE_PORT_WREG32(const DeviceContext &ctx, uint32_t portRegDword, uint32_t value) {
+    if (!ctx.ip.isResolved(IPBlock::NBIO, 1)) return;
+    const uint32_t idxReg = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_INDEX);
+    const uint32_t datReg = SOC15_REG_OFFSET_BIDX(ctx, IPBlock::NBIO, 1, NBIORegs::BIF_BX_PF1_RSMU_DATA);
+    WREG32(ctx, idxReg, portRegDword << 2);
+    (void)RREG32(ctx, idxReg);
+    WREG32(ctx, datReg, value);
+    (void)RREG32(ctx, datReg);
+}
+
+// ---- HDP (Host Data Path) flush with cached BAR5 remap offset ----
+
+static inline void amdgpu_hdp_flush_invalidate_cache(const DeviceContext &ctx) {
+    __atomic_store_n(&ctx.hdpFlushRemapOff, 0u, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t amdgpu_hdp_resolve_flush_dword(const DeviceContext &ctx) {
+    uint32_t cached = __atomic_load_n(&ctx.hdpFlushRemapOff, __ATOMIC_ACQUIRE);
+    if (cached != 0u) return cached;
+
+    uint32_t remapByte = 0u;
+    if (ctx.ip.isResolved(IPBlock::NBIO, 2)) {
+        const uint32_t reg = SOC15_REG_OFFSET_BIDX(
+            ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL);
+        const uint32_t raw = RREG32(ctx, reg);
+        if (raw != 0xFFFFFFFFu) {
+            remapByte = raw & 0x0007FFFCu;
+        }
+    }
+    if (remapByte == 0u && ctx.rmmioSize >= 0x44004u) {
+        remapByte = 0x44000u;
+    }
+    const uint32_t dword = remapByte >> 2;
+    if (dword != 0u && static_cast<uint64_t>(dword) * 4ull + 4ull <= ctx.rmmioSize) {
+        __atomic_store_n(&ctx.hdpFlushRemapOff, dword, __ATOMIC_RELEASE);
+        return dword;
+    }
+    return 0u;
+}
+
+static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
+    storeFence();
+    const uint32_t flushDword = amdgpu_hdp_resolve_flush_dword(ctx);
+    if (flushDword != 0u) {
+        WREG32(ctx, flushDword, 0u);
+    }
+    (void)RREG32(ctx, BootstrapRegs::RCC_CONFIG_MEMSIZE);
+}
+
+// ---- Polling helpers ----
+
+// Canonical sleep-based poll preserved for callers expecting fixed 1 ms step accounting.
 static inline bool poll_reg(const DeviceContext &ctx, uint32_t reg, uint32_t mask, uint32_t expected,
                             uint64_t timeout_us, uint32_t *outValue = nullptr) {
     uint64_t elapsed_us = 0; uint32_t v = 0;
@@ -334,6 +374,51 @@ static inline bool poll_reg(const DeviceContext &ctx, uint32_t reg, uint32_t mas
         if ((v & mask) == expected) { if (outValue) *outValue = v; return true; }
         if (elapsed_us >= timeout_us) { if (outValue) *outValue = v; return false; }
         IOSleep(1); elapsed_us += 1000;
+    }
+}
+
+// Two-tier adaptive wait: spins briefly with IODelay (10 -> 25 -> 50 us) during the
+// first 500 us so sub-millisecond mailbox/HW responses avoid a 1 ms sleep floor, then
+// yields via IOSleep(1) for long operations.
+static inline uint32_t adaptive_wait_step_us(uint64_t elapsed_us) {
+#ifdef KERNEL
+    if (elapsed_us < 100ull) { IODelay(10); return 10u; }
+    if (elapsed_us < 250ull) { IODelay(25); return 25u; }
+    if (elapsed_us < 500ull) { IODelay(50); return 50u; }
+#else
+    (void)elapsed_us;
+#endif
+    IOSleep(1);
+    return 1000u;
+}
+
+static inline bool poll_reg_adaptive(const DeviceContext &ctx, uint32_t reg,
+                                     uint32_t mask, uint32_t expected,
+                                     uint64_t timeout_us, uint32_t *outValue = nullptr) {
+    uint64_t elapsed_us = 0;
+    while (true) {
+        const uint32_t v = RREG32(ctx, reg);
+        if (outValue) *outValue = v;
+        if (v == 0xFFFFFFFFu) return false;
+        if ((v & mask) == expected) return true;
+        if (elapsed_us >= timeout_us) return false;
+        elapsed_us += adaptive_wait_step_us(elapsed_us);
+    }
+}
+
+static inline kern_return_t poll_psp_response(const DeviceContext &ctx, uint32_t reg,
+                                              uint32_t mask, uint32_t expected,
+                                              uint64_t timeout_us, uint32_t *outValue = nullptr) {
+    constexpr uint32_t kPSPStatusMask = 0x0000FFFFu;
+    uint64_t elapsed_us = 0;
+    while (true) {
+        const uint32_t v = RREG32(ctx, reg);
+        if (outValue) *outValue = v;
+        if (v == 0xFFFFFFFFu) return kIOReturnNoDevice;
+        if ((v & 0x80000000u) != 0u && (v & kPSPStatusMask) != 0u) return kIOReturnIOError;
+        if ((v & mask) == expected) return kIOReturnSuccess;
+        if (elapsed_us >= timeout_us) return kIOReturnTimeout;
+        elapsed_us += adaptive_wait_step_us(elapsed_us);
     }
 }
 

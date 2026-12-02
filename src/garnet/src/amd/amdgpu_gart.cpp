@@ -1,298 +1,199 @@
-//
-//  amdgpu_gart.cpp — GART page table binding helpers.
-//
-//  Ported from lemonade-sdk/mac-amdgpu (MIT) @ commit 3bdeed2,
-//  origin file: dext/amdgpu/amdgpu_gart.cpp (arm64 DriverKit dext).
-//
-//  Copyright (c) lemonade-sdk contributors. Licensed MIT — see NOTICE.
-//
-//  Mirrors upstream amdgpu_gart.c (amdgpu_gart_table_vram_alloc,
-//  amdgpu_gart_map / amdgpu_gart_bind). The gart_enable() register
-//  programming lives in gmc_v12_0.cpp (gmc_mmhub_gart_enable).
-//
-// =====================================================================
-//  Deviations from reference
-// =====================================================================
-//  1. Platform: x86 IOKit kext. os_log → IOLog, no `%{public}s`, no
-//     <DriverKit/…> / <PCIDriverKit/…>.
-//  2. IOBufferMemoryDescriptor + IODMACommand (+ PrepareForDMA /
-//     GetAddressRange / CompleteDMA) → amdgpu::SysMem + sysmem_alloc /
-//     sysmem_free. SysMem allocates physically contiguous, zeroed memory
-//     with kIOMemoryMapperNone, so `bus` is the host physical address the
-//     GPU sees (no IOMMU) and a single segment is guaranteed — the
-//     reference's segCount != 1 failure path has no analogue.
-//  3. `gart.reads_supported` defaults TRUE. The reference hard-codes
-//     FALSE because Apple Silicon + Thunderbolt 5 DART silently zeroes
-//     every GPU-initiated read of mapped system memory. That is an
-//     Apple-Silicon platform defect; on an x86 desktop PCIe slot with no
-//     IOMMU in the path, device reads of system memory are the ordinary
-//     path. Higher layers gate GTT allocations on this flag, so leaving
-//     it false here would needlessly disable the whole GTT domain.
-//  4. Alignment: the reference coerces alignment up to kASPageSize
-//     (16 KB, the Apple Silicon CPU page) because DART rejects anything
-//     smaller. Here the floor is kAMDGPUGPUPageSize (4 KB) — the GPU page
-//     size — which is also the host page size on x86.
-//  5. pageTableVRAMOffset is taken from gmc.gart_pt_vram_offset when the
-//     GMC published it. The reference reconstructs it as
-//     (gart_pt_bus - vram_start) because its PT offset constant is
-//     file-local to gmc_v12_0.cpp; that fallback is kept.
-//  6. The reference's unused file-local `kGARTStart` constant (a 4 GB
-//     placeholder superseded by gmc.gart_start) is not ported.
-//
-
-#include <string.h>
-#include <IOKit/IOLib.h>
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+// Portions ported from lemonade-sdk/mac-amdgpu (dext/amdgpu/amdgpu_gart.cpp,
+// commit 99f17badeb85d1596ed0487993d09d05fa812fa5):
+//   Copyright (c) 2026 Geramy Loveless (MIT License)
+// Uses batched write-combining PTE stores (WBAR0_64_WC) followed by a single
+// storeFence() and HDP/TLB invalidation.
 
 #include "amdgpu_gart.h"
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
 
+#define GART_LOG(fmt, ...) AMDGPU_LOG("gart", fmt, ##__VA_ARGS__)
+
 namespace amdgpu {
 
-//============================================================
-// gart_init — populate GARTContext from a just-enabled GMC GART.
-//
-// Run AFTER gmc_mmhub_gart_enable / gmc_gfxhub_gart_enable so that
-// gmc.gart_start / gmc.gart_size are valid. Sets up the bump
-// allocator and the platform-gated `reads_supported` flag.
-//============================================================
-kern_return_t
-gart_init(DeviceContext &dev, const GMCContext &gmc, GARTContext &gart)
-{
-    (void)dev;
-    if (gmc.gart_size == 0) {
-        GART_LOG("init: gmc.gart_size == 0 (gart_enable hasn't run?)");
-        return kIOReturnNotReady;
-    }
-    if (gmc.gart_pt_bus == 0) {
-        GART_LOG("init: gmc.gart_pt_bus == 0 (alloc_resources hasn't run?)");
-        return kIOReturnNotReady;
-    }
+namespace {
 
-    // Absolute VRAM byte offset of the page table, for bar0_memcpy_to_vram.
-    // Prefer the value GMC published; fall back to the reference's
-    // reconstruction (gart_pt_bus - vram_start) — both yield
-    // dev.vramBase + kGMCGartPTVRAMOffset here.
-    gart.enabled = true;
-    if (gmc.gart_pt_vram_offset != 0) {
-        gart.pageTableVRAMOffset = gmc.gart_pt_vram_offset;
-    } else {
-        gart.pageTableVRAMOffset = (gmc.gart_pt_bus > gmc.vram_start)
-            ? (gmc.gart_pt_bus - gmc.vram_start) : 0;
+constexpr uint64_t kGartDmaLimit = (1ull << 44);
+constexpr uint64_t kGpuPageBytes = 4096ull;
+
+inline bool gart_bus_valid(uint64_t addr, uint64_t bytes) {
+    return bytes != 0ull && (addr & 4095ull) == 0ull && (bytes & 4095ull) == 0ull &&
+           addr < kGartDmaLimit && bytes <= kGartDmaLimit - addr;
+}
+
+inline bool gart_pt_span_fits(const DeviceContext &dev, const GARTContext &gart,
+                              uint64_t offset, uint64_t bytes) {
+    if (!gart.enabled || !gart.gmc || bytes == 0ull) return false;
+    if ((offset & 4095ull) != 0ull || (bytes & 4095ull) != 0ull) return false;
+    if (offset > gart.gartSize || bytes > gart.gartSize - offset) return false;
+    const uint64_t startPte = offset / kGpuPageBytes;
+    const uint64_t countPte = bytes / kGpuPageBytes;
+    if (startPte > gart.pageTableSize / 8ull ||
+        countPte > (gart.pageTableSize / 8ull) - startPte) {
+        return false;
     }
-    gart.pageTableSize  = gmc.gart_pt_size;
-    gart.numPTEs        = (uint32_t)(gmc.gart_size / kAMDGPUGPUPageSize);
-    gart.gartStart      = gmc.gart_start;
-    gart.gartEnd        = gmc.gart_start + gmc.gart_size - 1;
-    gart.gartSize       = gmc.gart_size;
-    gart.nextFreeOffset = 0;
+    const uint64_t barBound = bar0_cpu_bound(dev);
+    return gart.pageTableVRAMOffset <= barBound &&
+           gart.pageTableSize <= barBound - gart.pageTableVRAMOffset;
+}
 
-    // **Platform gate — GPU-initiated system-memory reads.**
-    //
-    // GART is fully functional from a software standpoint:
-    //   • Page table is in VRAM and zero-initialised
-    //   • MMHUB / GFXHUB program the PT base, aperture start/end and the
-    //     VMID0 control register exactly per upstream
-    //   • gart_bind_sysmem / gart_bind_existing write PTEs correctly
-    //   • Engine MC resolution returns the right bus address
-    //
-    // The reference keeps this FALSE on every platform it supports,
-    // because Apple Silicon + TB5 DART zeroes every GPU-initiated sysmem
-    // read: the PCIe transaction reaches DART, the data comes back all
-    // zero, so the PTE points at the right host RAM but the engine
-    // receives nothing. Higher layers refuse GTT BO allocations when the
-    // flag is false so clients fail loud.
-    //
-    // GarnetDriver runs on an x86 desktop PCIe slot with no IOMMU in the
-    // path (amdgpu_sysmem.cpp allocates with kIOMemoryMapperNone, so the
-    // bus address is the host physical address). Device-initiated reads of
-    // system memory are the ordinary PC path, so this defaults TRUE — see
-    // Deviation 3. If a hardware run shows PSP reading zeros out of a
-    // GART-bound buffer, flip it back and use the VRAM staging path.
-    gart.reads_supported = true;
-
-    GART_LOG("init: gart aperture [%#llx..%#llx) size=%llu bytes, "
-             "%u PTEs, pt_bus=%#llx pt_vram_off=%#llx (%llu bytes), "
-             "reads_supported=%d (x86, no IOMMU: bus addr == host phys)",
-             (unsigned long long)gart.gartStart,
-             (unsigned long long)(gart.gartEnd + 1),
-             (unsigned long long)gart.gartSize,
-             (unsigned)gart.numPTEs,
-             (unsigned long long)gmc.gart_pt_bus,
-             (unsigned long long)gart.pageTableVRAMOffset,
-             (unsigned long long)gart.pageTableSize,
-             gart.reads_supported ? 1 : 0);
+kern_return_t gart_flush_tlbs(DeviceContext &dev, const GARTContext &gart) {
+    if (!gart.gmc) return kIOReturnNotReady;
+    storeFence();
+    amdgpu_hdp_flush(dev);
+    if (gart.gmc->mmhub.gart_enabled) {
+        const kern_return_t r = gmc_flush_gpu_tlb(dev, *gart.gmc, gart.gmc->mmhub, 0, 0);
+        if (r != kIOReturnSuccess) return r;
+    }
+    if (gart.gmc->gfxhub.gart_enabled) {
+        const kern_return_t r = gmc_flush_gpu_tlb(dev, *gart.gmc, gart.gmc->gfxhub, 0, 0);
+        if (r != kIOReturnSuccess) return r;
+    }
     return kIOReturnSuccess;
 }
 
-//============================================================
-// gart_bind_sysmem — allocate a system-memory buffer, write PTEs,
-// return the GART MC address.
-//
-// Limitations:
-//   - Single contiguous segment only (sysmem_alloc guarantees one).
-//   - Bump allocator: no free path until gart_unbind is called, and
-//     even then the slot stays reserved.
-//============================================================
-kern_return_t
-gart_bind_sysmem(DeviceContext &dev, GARTContext &gart,
-                 uint64_t sizeBytes, uint64_t alignment,
-                 GARTBinding *outBinding)
-{
-    if (outBinding == nullptr) return kIOReturnBadArgument;
-    if (gart.numPTEs == 0) {
-        GART_LOG("bind: GART not initialised");
-        return kIOReturnNotReady;
+kern_return_t gart_bind_internal(DeviceContext &dev, GARTContext &gart,
+                                 uint64_t busAddr, uint64_t sizeBytes,
+                                 uint64_t alignment, GARTBinding *binding) {
+    if (!binding || !gart.enabled || !gart.gmc) return kIOReturnNotReady;
+    if (!gart_bus_valid(busAddr, sizeBytes)) return kIOReturnBadArgument;
+    if (alignment < kGpuPageBytes || (alignment & (alignment - 1ull)) != 0ull) {
+        return kIOReturnBadArgument;
     }
-    if (alignment < kAMDGPUGPUPageSize) alignment = kAMDGPUGPUPageSize;
-    // Round size up to a GPU page boundary so we map whole PTEs.
-    uint64_t roundedSize = (sizeBytes + kAMDGPUGPUPageSize - 1) &
-                           ~((uint64_t)kAMDGPUGPUPageSize - 1);
-    uint32_t numPTEs = (uint32_t)(roundedSize / kAMDGPUGPUPageSize);
-    if (gart.nextFreeOffset + roundedSize > gart.gartSize) {
-        GART_LOG("bind: out of GART space (need %llu, free %llu)",
-                 (unsigned long long)roundedSize,
-                 (unsigned long long)(gart.gartSize - gart.nextFreeOffset));
+
+    uint64_t cursor = gart.gmc->gart_bump_offset;
+    if (cursor < gart.nextOffset) cursor = gart.nextOffset;
+    const uint64_t alignedOff = (cursor + alignment - 1ull) & ~(alignment - 1ull);
+    if (alignedOff < cursor || !gart_pt_span_fits(dev, gart, alignedOff, sizeBytes)) {
         return kIOReturnNoSpace;
     }
 
-    // Allocate the system-memory buffer (replaces the reference's
-    // IOBufferMemoryDescriptor::Create + IODMACommand::PrepareForDMA).
-    SysMem m {};
-    kern_return_t ret = sysmem_alloc(m, roundedSize, alignment);
-    if (ret != kIOReturnSuccess || !m.valid()) {
-        GART_LOG("bind: sysmem_alloc failed: %#x", ret);
-        return ret != kIOReturnSuccess ? ret : kIOReturnNoMemory;
+    const uint32_t pages = static_cast<uint32_t>(sizeBytes / kGpuPageBytes);
+    const uint64_t basePte = alignedOff / kGpuPageBytes;
+    for (uint32_t i = 0; i < pages; ++i) {
+        const uint64_t pte = (busAddr + static_cast<uint64_t>(i) * kGpuPageBytes) |
+                             PTEFlags::SYSMEM_RW;
+        WBAR0_64_WC(dev, gart.pageTableVRAMOffset + (basePte + i) * 8ull, pte);
     }
 
-    // Write PTEs into the VRAM page table.
-    //
-    // Each PTE is 8 bytes: high bits = host physical address, low bits =
-    // flags. PTEFlags::SYSMEM_RW = VALID|SYSTEM|SNOOPED|EXEC|R|W plus
-    // IS_PTE (bit 63, mandatory on GFX12) and MTYPE_GFX12_UC.
-    uint64_t gartOff = gart.nextFreeOffset;
-    uint64_t pteStartIndex = gartOff / kAMDGPUGPUPageSize;
-    for (uint32_t i = 0; i < numPTEs; i++) {
-        uint64_t physAddr = m.bus + (uint64_t)i * kAMDGPUGPUPageSize;
-        uint64_t pte = (physAddr & ~((uint64_t)0xFFFULL)) |
-                       PTEFlags::SYSMEM_RW;
-        uint64_t pteOffsetInPT = (pteStartIndex + i) * 8ULL;
-        bar0_memcpy_to_vram(dev,
-                            gart.pageTableVRAMOffset + pteOffsetInPT,
-                            &pte, sizeof(pte));
+    const kern_return_t flushKr = gart_flush_tlbs(dev, gart);
+    if (flushKr != kIOReturnSuccess) {
+        return flushKr;
     }
 
-    // HDP flush after writing PTEs so GMC sees the new entries before
-    // any GART access. Mirrors upstream amdgpu_gart_invalidate_tlb's
-    // amdgpu_device_flush_hdp call.
-    amdgpu_hdp_flush(dev);
+    gart.nextOffset = alignedOff + sizeBytes;
+    if (gart.gmc->gart_bump_offset < gart.nextOffset) {
+        gart.gmc->gart_bump_offset = gart.nextOffset;
+    }
 
-    outBinding->sysmem      = m;
-    outBinding->busAddr     = m.bus;
-    outBinding->cpuAddr     = m.cpu;
-    outBinding->sizeBytes   = roundedSize;
-    outBinding->gartOffset  = gartOff;
-    outBinding->gartMCAddr  = gart.gartStart + gartOff;
-    outBinding->numGPUPages = numPTEs;
-
-    gart.nextFreeOffset += roundedSize;
-
-    GART_LOG("bind: %llu bytes @ bus=%#llx -> gart_mc=%#llx "
-             "(%u PTEs at PT idx %llu)",
-             (unsigned long long)roundedSize, (unsigned long long)m.bus,
-             (unsigned long long)outBinding->gartMCAddr,
-             (unsigned)numPTEs, (unsigned long long)pteStartIndex);
+    binding->busAddr = busAddr;
+    binding->sizeBytes = sizeBytes;
+    binding->gartOffset = alignedOff;
+    binding->gartMCAddr = gart.gartStart + alignedOff;
+    binding->numGPUPages = pages;
+    binding->ready = true;
     return kIOReturnSuccess;
 }
 
-//============================================================
-// gart_bind_existing — write PTEs for a pre-existing DMA-able bus
-// address range. No buffer alloc. The caller owns the memory; this
-// only programs the page table.
-//
-// Reuse semantics: pass a binding with non-zero gartMCAddr to RE-USE
-// the previously assigned slot (avoids burning bump-allocator space
-// when the host swaps the buffer's contents but the busAddr/size are
-// stable). Pass a zero-initialised binding to allocate fresh.
-//============================================================
-kern_return_t
-gart_bind_existing(DeviceContext &dev, GARTContext &gart,
-                   uint64_t busAddr, uint64_t sizeBytes,
-                   GARTBinding *binding)
-{
-    if (binding == nullptr) return kIOReturnBadArgument;
-    if (gart.numPTEs == 0) {
-        GART_LOG("bind_existing: GART not initialised");
+} // namespace
+
+kern_return_t gart_init(DeviceContext &dev, GMCContext &gmc, GARTContext &gart) {
+    gart = GARTContext {};
+    if (!gmc.inited || gmc.gart_size == 0ull || (gmc.gart_size & 4095ull) != 0ull ||
+        (gmc.gart_start & 4095ull) != 0ull || gmc.gart_pt_bus < gmc.vram_start) {
         return kIOReturnNotReady;
     }
-    if ((busAddr & (kAMDGPUGPUPageSize - 1)) != 0) {
-        GART_LOG("bind_existing: busAddr %#llx not 4 KB aligned",
-                 (unsigned long long)busAddr);
-        return kIOReturnNotAligned;
-    }
-    uint64_t rounded = (sizeBytes + kAMDGPUGPUPageSize - 1) &
-                       ~((uint64_t)kAMDGPUGPUPageSize - 1);
-    uint32_t numPTEs = (uint32_t)(rounded / kAMDGPUGPUPageSize);
 
-    // Choose the GART slot: reuse if the binding already has one, else bump.
-    uint64_t gartOff;
-    if (binding->gartMCAddr != 0 && binding->numGPUPages >= numPTEs) {
-        gartOff = binding->gartOffset;
-    } else {
-        if (gart.nextFreeOffset + rounded > gart.gartSize) {
-            GART_LOG("bind_existing: out of GART (need %llu, free %llu)",
-                     (unsigned long long)rounded,
-                     (unsigned long long)(gart.gartSize - gart.nextFreeOffset));
-            return kIOReturnNoSpace;
-        }
-        gartOff = gart.nextFreeOffset;
-        gart.nextFreeOffset += rounded;
+    const uint64_t ptVramOff = gmc.gart_pt_bus - gmc.vram_start;
+    const uint64_t pages = gmc.gart_size / kGpuPageBytes;
+    if (pages > UINT32_MAX || pages > gmc.gart_pt_size / 8ull) {
+        return kIOReturnNotReady;
+    }
+    const uint64_t barBound = bar0_cpu_bound(dev);
+    if (ptVramOff > barBound || gmc.gart_pt_size > barBound - ptVramOff) {
+        return kIOReturnNotReady;
     }
 
-    uint64_t pteStartIndex = gartOff / kAMDGPUGPUPageSize;
-    for (uint32_t i = 0; i < numPTEs; i++) {
-        uint64_t physAddr = busAddr + (uint64_t)i * kAMDGPUGPUPageSize;
-        uint64_t pte = (physAddr & ~((uint64_t)0xFFFULL)) |
-                       PTEFlags::SYSMEM_RW;
-        uint64_t pteOffsetInPT = (pteStartIndex + i) * 8ULL;
-        bar0_memcpy_to_vram(dev,
-                            gart.pageTableVRAMOffset + pteOffsetInPT,
-                            &pte, sizeof(pte));
-    }
-    amdgpu_hdp_flush(dev);
+    gart.enabled = true;
+    gart.pageTableVRAMOffset = ptVramOff;
+    gart.pageTableSize = gmc.gart_pt_size;
+    gart.numPTEs = static_cast<uint32_t>(pages);
+    gart.gartStart = gmc.gart_start;
+    gart.gartEnd = gmc.gart_start + gmc.gart_size - 1ull;
+    gart.gartSize = gmc.gart_size;
+    gart.nextOffset = gmc.gart_bump_offset;
+    gart.gmc = &gmc;
+    gart.reads_supported = true;
 
-    binding->sysmem      = SysMem{};   // caller owns the memory
-    binding->busAddr     = busAddr;
-    binding->cpuAddr     = nullptr;    // caller has the CPU pointer
-    binding->sizeBytes   = rounded;
-    binding->gartOffset  = gartOff;
-    binding->gartMCAddr  = gart.gartStart + gartOff;
-    binding->numGPUPages = numPTEs;
-
-    GART_LOG("bind_existing: %llu bytes @ bus=%#llx -> gart_mc=%#llx "
-             "(%u PTEs at PT idx %llu)",
-             (unsigned long long)rounded, (unsigned long long)busAddr,
-             (unsigned long long)binding->gartMCAddr,
-             (unsigned)numPTEs, (unsigned long long)pteStartIndex);
+    GART_LOG("ready: [%#llx..%#llx) %u PTEs pt_off=%#llx",
+             static_cast<unsigned long long>(gart.gartStart),
+             static_cast<unsigned long long>(gart.gartEnd + 1ull),
+             gart.numPTEs,
+             static_cast<unsigned long long>(gart.pageTableVRAMOffset));
     return kIOReturnSuccess;
 }
 
-//============================================================
-// gart_unbind — release the buffer this binding owns.
-// (Bump allocator: the GART slot stays "used" until the table is
-// re-zeroed by gmc_alloc_resources.)
-//============================================================
-void
-gart_unbind(GARTContext &gart, GARTBinding *binding)
-{
-    (void)gart;
-    if (binding == nullptr || !binding->sysmem.valid()) return;
-    sysmem_free(binding->sysmem);
-    binding->busAddr = 0;
-    binding->cpuAddr = nullptr;
-    // PTE invalidation is handled by the full-table memset in
-    // gmc_alloc_resources; the bump allocator means a single unbind
-    // doesn't free the slot.
+kern_return_t gart_bind_existing(DeviceContext &dev, GARTContext &gart,
+                                 uint64_t busAddr, uint64_t sizeBytes,
+                                 GARTBinding *binding) {
+    if (!binding) return kIOReturnBadArgument;
+    binding->ownsSysMem = false;
+    return gart_bind_internal(dev, gart, busAddr, sizeBytes, kGpuPageBytes, binding);
+}
+
+kern_return_t gart_bind_sysmem(DeviceContext &dev, GARTContext &gart,
+                               uint64_t sizeBytes, uint64_t alignment,
+                               GARTBinding *outBinding) {
+    if (!outBinding) return kIOReturnBadArgument;
+    *outBinding = GARTBinding {};
+    if (alignment < kGpuPageBytes) alignment = kGpuPageBytes;
+    if ((alignment & (alignment - 1ull)) != 0ull || sizeBytes == 0ull ||
+        sizeBytes > UINT64_MAX - (alignment - 1ull)) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t rounded = (sizeBytes + alignment - 1ull) & ~(alignment - 1ull);
+
+    SysMem mem {};
+    kern_return_t kr = sysmem_alloc(mem, rounded, alignment);
+    if (kr != kIOReturnSuccess) return kr;
+
+    kr = gart_bind_internal(dev, gart, mem.bus, rounded, alignment, outBinding);
+    if (kr != kIOReturnSuccess) {
+        sysmem_free(mem);
+        *outBinding = GARTBinding {};
+        return kr;
+    }
+
+    outBinding->sysmem = mem;
+    outBinding->cpuAddr = mem.cpu;
+    outBinding->ownsSysMem = true;
+    return kIOReturnSuccess;
+}
+
+kern_return_t gart_unbind(DeviceContext &dev, GARTContext &gart,
+                          GARTBinding *binding) {
+    if (!binding) return kIOReturnBadArgument;
+    if (binding->numGPUPages != 0u && gart.enabled && gart.gmc) {
+        if (!gart_pt_span_fits(dev, gart, binding->gartOffset, binding->sizeBytes)) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t basePte = binding->gartOffset / kGpuPageBytes;
+        for (uint32_t i = 0; i < binding->numGPUPages; ++i) {
+            WBAR0_64_WC(dev, gart.pageTableVRAMOffset + (basePte + i) * 8ull, 0ull);
+        }
+        const kern_return_t flushKr = gart_flush_tlbs(dev, gart);
+        if (flushKr != kIOReturnSuccess) {
+            return flushKr;
+        }
+    }
+    if (binding->ownsSysMem) {
+        sysmem_free(binding->sysmem);
+    }
+    *binding = GARTBinding {};
+    return kIOReturnSuccess;
 }
 
 } // namespace amdgpu

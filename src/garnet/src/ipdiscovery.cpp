@@ -1,288 +1,448 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  ipdiscovery.cpp
-//  Garnet
-//
-//  See ipdiscovery.hpp for scope and the ROM this was validated against.
-//
+// On-die AMD IP Discovery binary parser derived from AMD's MIT-licensed
+// Linux kernel headers (drivers/gpu/drm/amd/include/discovery.h and
+// soc15_hw_ip.h; Copyright Advanced Micro Devices, Inc.).
 
 #include "ipdiscovery.hpp"
 
-// binary_header (discovery.h): u32 signature, u16 version_major,
-// u16 version_minor, u16 binary_checksum, u16 binary_size, then the
-// table_info list (v1: at +12; v2: u16 num_tables u16 pad, list at +16).
-static constexpr uint32_t kBinarySignature = 0x28211407;
-// table_info: u16 offset (from binary start), u16 checksum, u16 size, u16 pad.
-// Table index 0 is IP_DISCOVERY.
-// ip_discovery_header: u32 "IPDS", u16 version, u16 size, u32 id,
-// u16 num_dies, then die_info[16] {u16 die_id; u16 die_offset} — offsets
-// relative to the *binary* start, not the table.
-static constexpr uint32_t kIpdsSignature = 0x53445049; // "IPDS" LE
+namespace {
 
-bool IpDiscovery::readU8(size_t off, uint8_t &v) const {
-	if (off >= size) return false;
-	v = data[off];
-	return true;
+constexpr uint32_t kBinarySig    = 0x28211407u;
+constexpr uint32_t kIpdsSig      = 0x53445049u; // "IPDS"
+constexpr uint32_t kHarvSig      = 0x56524148u; // "HARV"
+constexpr uint32_t kVcnSig       = 0x004E4356u; // "VCN\0"
+
+constexpr size_t   kMinScanBytes = 512;
+constexpr uint16_t kMinBinSize   = 20;
+constexpr uint16_t kMinIpdsSize  = 80;
+constexpr uint16_t kMaxDies      = 16;
+
+constexpr uint16_t kTableHarvestInfo = 2;
+constexpr uint16_t kTableVcnInfo     = 3;
+
+constexpr uint16_t kHarvestInfoBytes = 8 + 32 * 4;
+constexpr uint16_t kVcnInfoBytes     = 16 + 4 * 16 + 16;
+
+inline bool spanFits(size_t total, size_t off, size_t width) {
+    return off <= total && (total - off) >= width;
 }
 
-bool IpDiscovery::readU16(size_t off, uint16_t &v) const {
-	if (off > size || size - off < 2) return false;
-	v = static_cast<uint16_t>(data[off] | (data[off + 1] << 8));
-	return true;
+inline uint16_t loadLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
 }
 
-bool IpDiscovery::readU32(size_t off, uint32_t &v) const {
-	if (off > size || size - off < 4) return false;
-	v = static_cast<uint32_t>(data[off]) |
-	    (static_cast<uint32_t>(data[off + 1]) << 8) |
-	    (static_cast<uint32_t>(data[off + 2]) << 16) |
-	    (static_cast<uint32_t>(data[off + 3]) << 24);
-	return true;
+inline uint32_t loadLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
 }
 
-bool IpDiscovery::validateBinary(size_t offset) {
-	uint16_t vmajor, checksum, binSize;
-	if (!readU16(offset + 4, vmajor) || !readU16(offset + 8, checksum) ||
-	    !readU16(offset + 10, binSize))
-		return false;
-	if ((vmajor != 1 && vmajor != 2) || binSize < 20 || binSize > size - offset)
-		return false;
-
-	// Checksum: 16-bit byte sum of everything after the checksum field.
-	uint16_t sum = 0;
-	for (size_t i = offset + 10; i < offset + binSize; i++)
-		sum = static_cast<uint16_t>(sum + data[i]);
-	if (sum != checksum)
-		return false;
-
-	// IP_DISCOVERY is table_list[0]; list position depends on header version.
-	size_t tableList = offset + (vmajor == 2 ? 16 : 12);
-	size_t directoryEnd = tableList + 8;
-	if (vmajor == 2) {
-		uint16_t tables;
-		if (!readU16(offset + 12, tables) || tables == 0 ||
-		    tables > (binSize - 16) / 8) return false;
-		directoryEnd = tableList + static_cast<size_t>(tables) * 8;
-	}
-	uint16_t ipdOffset, ipdSize, ipdChecksum;
-	if (!readU16(tableList, ipdOffset) || !readU16(tableList + 4, ipdSize) ||
-	    !readU16(tableList + 2, ipdChecksum) || ipdOffset < directoryEnd - offset ||
-	    ipdSize < 80 || ipdOffset > binSize || ipdSize > binSize - ipdOffset)
-		return false;
-
-	size_t ipd = offset + ipdOffset;
-	uint32_t sig;
-	uint16_t numDies, version, innerSize;
-	if (!readU32(ipd, sig) || sig != kIpdsSignature || !readU16(ipd + 4, version) ||
-	    version < 1 || version > 4 || !readU16(ipd + 6, innerSize) || innerSize < 80 ||
-	    innerSize > ipdSize || !readU16(ipd + 12, numDies) || numDies == 0 || numDies > 16)
-		return false;
-	sum = 0;
-	for (size_t i = ipd; i < ipd + ipdSize; ++i)
-		sum = static_cast<uint16_t>(sum + data[i]);
-	if (sum != ipdChecksum) return false;
-
-	// Both supported RDNA4 chips use die zero. All record reads stay within its table region.
-	uint16_t dieOffset = 0;
-	for (uint16_t i = 0; i < numDies; ++i) {
-		uint16_t id, pos;
-		if (!readU16(ipd + 14 + 4u * i, id) || !readU16(ipd + 16 + 4u * i, pos)) return false;
-		if (id == 0) {
-			if (dieOffset != 0) return false;
-			dieOffset = pos;
-		}
-	}
-	if (dieOffset < ipdOffset + 80 || dieOffset > ipdOffset + innerSize - 4) return false;
-
-	size_t die = offset + dieOffset;
-	size_t end = ipd + innerSize;
-	for (uint16_t i = 0; i < numDies; ++i) {
-		uint16_t pos;
-		if (!readU16(ipd + 16 + 4u * i, pos)) return false;
-		if (pos > dieOffset && offset + pos < end) end = offset + pos;
-	}
-	uint16_t nips, dieId;
-	if (end - die < 4 || !readU16(die, dieId) || dieId != 0 ||
-	    !readU16(die + 2, nips) || nips == 0 || nips > 256)
-		return false;
-	const bool wide = version == 4 && (data[ipd + 78] & 1u) != 0;
-	size_t p = die + 4;
-	for (uint16_t i = 0; i < nips; ++i) {
-		if (p > end || end - p < 8) return false;
-		const size_t bytes = 8 + static_cast<size_t>(data[p + 3]) * (wide ? 8 : 4);
-		if (bytes > end - p) return false;
-		p += bytes;
-	}
-
-	binBase = offset;
-	binLength = binSize;
-	dieBase = die;
-	dieEnd = end;
-	numIps = nips;
-	wideBases = wide;
-	return true;
+inline uint16_t checksum16(const uint8_t *p, size_t len) {
+    uint16_t acc = 0;
+    for (size_t i = 0; i < len; ++i) {
+        acc = static_cast<uint16_t>(acc + p[i]);
+    }
+    return acc;
 }
 
-bool IpDiscovery::init(const uint8_t *buffer, size_t bufferSize) {
-	data = buffer;
-	size = bufferSize;
-	valid = false;
-	binBase = binLength = dieBase = dieEnd = 0;
-	numIps = 0;
-	wideBases = false;
-	if (!data || size < 512)
-		return false;
+inline bool rangesOverlap(uint32_t aOff, uint32_t aLen, uint32_t bOff, uint32_t bLen) {
+    return aOff < (bOff + bLen) && bOff < (aOff + aLen);
+}
 
-	// The binary is not alignment-guaranteed within a flash dump (this ROM:
-	// 0x34900); scan for the signature on 4-byte steps.
-	for (size_t off = 0; off + 512 <= size; off += 4) {
-		uint32_t sig;
-		if (readU32(off, sig) && sig == kBinarySignature && validateBinary(off)) {
-			valid = true;
-			return true;
-		}
-	}
-	return false;
+} // namespace
+
+void IpDiscovery::reset() {
+    mBuf = nullptr;
+    mBinOffset = 0;
+    mBinLength = 0;
+    mBinVersionMajor = 0;
+    mNumTables = 0;
+    mDirEnd = 0;
+    mIpdsOffset = 0;
+    mIpdsSize = 0;
+    mIpCount = 0;
+    mWideBases = false;
+    mValid = false;
+}
+
+bool IpDiscovery::init(const uint8_t *buffer, size_t length) {
+    reset();
+    if (!buffer || length < kMinScanBytes) {
+        return false;
+    }
+
+    for (size_t off = 0; spanFits(length, off, kMinScanBytes); off += 4) {
+        if (loadLe32(buffer + off) != kBinarySig) {
+            continue;
+        }
+        if (tryCandidate(buffer, length, off)) {
+            return true;
+        }
+        reset();
+    }
+    return false;
+}
+
+bool IpDiscovery::tryCandidate(const uint8_t *buffer, size_t length, size_t base) {
+    const uint8_t *bin = buffer + base;
+    const size_t avail = length - base;
+
+    const uint16_t verMajor = loadLe16(bin + 4);
+    if (verMajor != 1 && verMajor != 2) {
+        return false;
+    }
+
+    const uint16_t declaredCsum = loadLe16(bin + 8);
+    const uint16_t binSize = loadLe16(bin + 10);
+    if (binSize < kMinBinSize || static_cast<size_t>(binSize) > avail) {
+        return false;
+    }
+
+    if (checksum16(bin + 10, static_cast<size_t>(binSize) - 10) != declaredCsum) {
+        return false;
+    }
+
+    uint16_t dirStart = 12;
+    uint16_t numTables = 4;
+    if (verMajor == 2) {
+        dirStart = 16;
+        numTables = loadLe16(bin + 12);
+        if (numTables == 0 || numTables > static_cast<uint16_t>((binSize - 16) / 8)) {
+            return false;
+        }
+    } else {
+        // Legacy v1 carries a fixed 4-entry directory; at minimum entry 0 must fit.
+        if (binSize < 20) {
+            return false;
+        }
+        const uint16_t maxLegacy = static_cast<uint16_t>((binSize - 12) / 8);
+        if (maxLegacy < numTables) {
+            numTables = maxLegacy;
+        }
+    }
+
+    const uint16_t dirEnd = static_cast<uint16_t>(dirStart + numTables * 8);
+
+    const uint16_t ipdOff = loadLe16(bin + dirStart);
+    const uint16_t ipdCsum = loadLe16(bin + dirStart + 2);
+    const uint16_t ipdSize = loadLe16(bin + dirStart + 4);
+    if (ipdOff < dirEnd || ipdSize < kMinIpdsSize ||
+        !spanFits(binSize, ipdOff, ipdSize)) {
+        return false;
+    }
+
+    if (checksum16(bin + ipdOff, ipdSize) != ipdCsum) {
+        return false;
+    }
+
+    const uint8_t *ipd = bin + ipdOff;
+    if (loadLe32(ipd) != kIpdsSig) {
+        return false;
+    }
+
+    const uint16_t ipdVer = loadLe16(ipd + 4);
+    if (ipdVer < 1 || ipdVer > 4) {
+        return false;
+    }
+
+    const uint16_t innerSize = loadLe16(ipd + 6);
+    if (innerSize < kMinIpdsSize || innerSize > ipdSize) {
+        return false;
+    }
+
+    const uint16_t numDies = loadLe16(ipd + 12);
+    if (numDies < 1 || numDies > kMaxDies) {
+        return false;
+    }
+
+    uint16_t die0Off = 0;
+    unsigned die0Count = 0;
+    for (uint16_t i = 0; i < numDies; ++i) {
+        const size_t entryOff = 14 + static_cast<size_t>(i) * 4;
+        const uint16_t dieId = loadLe16(ipd + entryOff);
+        const uint16_t dOff = loadLe16(ipd + entryOff + 2);
+        if (dieId == 0) {
+            die0Off = dOff;
+            ++die0Count;
+        }
+    }
+    if (die0Count != 1) {
+        return false;
+    }
+
+    const uint32_t ipdEnd = static_cast<uint32_t>(ipdOff) + static_cast<uint32_t>(innerSize);
+    if (static_cast<uint32_t>(die0Off) < static_cast<uint32_t>(ipdOff) + kMinIpdsSize ||
+        static_cast<uint32_t>(die0Off) + 4u > ipdEnd) {
+        return false;
+    }
+
+    uint32_t dieLimit = ipdEnd;
+    for (uint16_t i = 0; i < numDies; ++i) {
+        const size_t entryOff = 14 + static_cast<size_t>(i) * 4;
+        const uint16_t otherOff = loadLe16(ipd + entryOff + 2);
+        if (otherOff > die0Off && static_cast<uint32_t>(otherOff) < dieLimit) {
+            dieLimit = otherOff;
+        }
+    }
+
+    const uint16_t hdrDieId = loadLe16(bin + die0Off);
+    const uint16_t numIps = loadLe16(bin + die0Off + 2);
+    if (hdrDieId != 0 || numIps < 1 || numIps > kMaxIps) {
+        return false;
+    }
+
+    const bool wideBases = (ipdVer == 4) && ((ipd[78] & 0x1u) != 0u);
+    const uint32_t baseStride = wideBases ? 8u : 4u;
+
+    uint32_t cursor = static_cast<uint32_t>(die0Off) + 4u;
+    for (uint16_t i = 0; i < numIps; ++i) {
+        if (!spanFits(dieLimit, cursor, 8u)) {
+            return false;
+        }
+        mRecordOffsets[i] = static_cast<uint16_t>(cursor);
+        const uint32_t nBases = bin[cursor + 3];
+        const uint32_t payload = nBases * baseStride;
+        cursor += 8u;
+        if (!spanFits(dieLimit, cursor, payload)) {
+            return false;
+        }
+        cursor += payload;
+    }
+
+    mBuf = buffer;
+    mBinOffset = base;
+    mBinLength = binSize;
+    mBinVersionMajor = verMajor;
+    mNumTables = numTables;
+    mDirEnd = dirEnd;
+    mIpdsOffset = ipdOff;
+    mIpdsSize = ipdSize;
+    mIpCount = numIps;
+    mWideBases = wideBases;
+    mValid = true;
+    return true;
+}
+
+bool IpDiscovery::validateTableSlot(uint16_t tableIndex, uint16_t expectedMinSize,
+                                    bool exactSize, TableSlot &out) const {
+    if (!mValid || tableIndex >= mNumTables) {
+        return false;
+    }
+
+    const uint8_t *bin = mBuf + mBinOffset;
+    const uint16_t dirStart = (mBinVersionMajor == 2) ? 16u : 12u;
+    const size_t entOff = static_cast<size_t>(dirStart) + static_cast<size_t>(tableIndex) * 8u;
+    if (!spanFits(mBinLength, entOff, 8u)) {
+        return false;
+    }
+
+    const uint16_t tOff = loadLe16(bin + entOff);
+    const uint16_t tCsum = loadLe16(bin + entOff + 2);
+    const uint16_t tSize = loadLe16(bin + entOff + 4);
+    if (exactSize ? (tSize != expectedMinSize) : (tSize < expectedMinSize)) {
+        return false;
+    }
+    if (tOff < mDirEnd || !spanFits(mBinLength, tOff, tSize)) {
+        return false;
+    }
+    if (rangesOverlap(tOff, tSize, mIpdsOffset, mIpdsSize)) {
+        return false;
+    }
+    if (checksum16(bin + tOff, tSize) != tCsum) {
+        return false;
+    }
+
+    out.offset = tOff;
+    out.size = tSize;
+    return true;
+}
+
+bool IpDiscovery::decodeRecord(uint16_t recordRelOffset, IpEntry &out,
+                               uint8_t *rawRevision) const {
+    const uint8_t *rec = mBuf + mBinOffset + recordRelOffset;
+    out.hwId = loadLe16(rec);
+    out.instance = rec[2];
+    const uint8_t rawBases = rec[3];
+    out.major = rec[4];
+    out.minor = rec[5];
+    out.revision = rec[6];
+    if (rawRevision) {
+        *rawRevision = rec[6];
+    }
+
+    const uint8_t count = rawBases <= MaxBases ? rawBases : static_cast<uint8_t>(MaxBases);
+    out.numBases = count;
+    const size_t stride = mWideBases ? 8u : 4u;
+    for (size_t b = 0; b < MaxBases; ++b) {
+        if (b < count) {
+            uint32_t addr = loadLe32(rec + 8 + b * stride);
+            if (mWideBases) {
+                addr &= 0x3FFFFFFFu;
+            }
+            out.bases[b] = addr;
+        } else {
+            out.bases[b] = 0;
+        }
+    }
+    return true;
 }
 
 bool IpDiscovery::ipAt(uint16_t index, IpEntry &out) const {
-	if (!valid || index >= numIps)
-		return false;
-
-	// ip_v3/v4 with 32-bit bases: u16 hw_id, u8 instance, u8 num_base,
-	// u8 major, u8 minor, u8 revision, u8 sub/variant, u32 bases[].
-	// Walk the variable-size records to the requested index.
-	size_t p = dieBase + 4;
-	for (uint16_t i = 0; ; i++) {
-		if (p > dieEnd || dieEnd - p < 8) return false;
-		uint16_t hwId;
-		uint8_t inst, nbase, major, minor, rev;
-		if (!readU16(p, hwId) || !readU8(p + 2, inst) || !readU8(p + 3, nbase) ||
-		    !readU8(p + 4, major) || !readU8(p + 5, minor) || !readU8(p + 6, rev))
-			return false;
-
-		if (i == index) {
-			out.hwId = hwId;
-			out.instance = inst;
-			out.major = major;
-			out.minor = minor;
-			out.revision = rev;
-			out.numBases = nbase < MaxBases ? nbase : MaxBases;
-			for (uint8_t b = 0; b < out.numBases; b++)
-				if (!readU32(p + 8 + (wideBases ? 8u : 4u) * b, out.bases[b]))
-					return false;
-			// Linux amdgpu_discovery_reg_base_init discards the ASIC-specific high bits.
-			if (wideBases)
-				for (uint8_t b = 0; b < out.numBases; ++b) out.bases[b] &= 0x3fffffffu;
-			return true;
-		}
-		p += 8 + (wideBases ? 8u : 4u) * nbase;
-	}
+    if (!mValid || index >= mIpCount) {
+        return false;
+    }
+    return decodeRecord(mRecordOffsets[index], out, nullptr);
 }
 
 bool IpDiscovery::findIp(uint16_t hwId, uint8_t instance, IpEntry &out) const {
-	for (uint16_t i = 0; i < numIps; i++) {
-		if (!ipAt(i, out))
-			return false;
-		if (out.hwId == hwId && out.instance == instance)
-			return true;
-	}
-	return false;
-}
-
-bool IpDiscovery::readTable(uint16_t index, uint16_t length, size_t &start) const {
-	uint16_t version, count = 4;
-	if (!readU16(binBase + 4, version)) return false;
-	const size_t directory = binBase + (version == 2 ? 16 : 12);
-	if ((version == 2 && !readU16(binBase + 12, count)) || index >= count)
-		return false;
-	const size_t end = directory + size_t(count) * 8;
-	if (end > binBase + binLength) return false;
-	const size_t entry = directory + size_t(index) * 8;
-	uint16_t offset, expected, declared, ipdOffset, ipdSize;
-	if (!readU16(entry, offset) || !readU16(entry + 2, expected) ||
-	    !readU16(entry + 4, declared) || declared != length ||
-	    offset < end - binBase || offset > binLength || length > binLength - offset ||
-	    !readU16(directory, ipdOffset) || !readU16(directory + 4, ipdSize) ||
-	    (offset < ipdOffset + ipdSize && ipdOffset < offset + length)) return false;
-	start = binBase + offset;
-	uint16_t sum = 0;
-	for (size_t byte = start; byte < start + length; ++byte)
-		sum = static_cast<uint16_t>(sum + data[byte]);
-	return sum == expected;
-}
-
-bool IpDiscovery::readVcn5(VcnInfo &out) const {
-	out = {};
-	if (!valid) return false;
-	VcnInfo video {};
-	uint8_t present = 0;
-	IpEntry ip {};
-	for (uint16_t index = 0; index < numIps; ++index) {
-		if (!ipAt(index, ip)) return false;
-		if (ip.hwId != HwVcn) continue;
-		if (ip.instance >= VcnInfo::MaxInstances || ip.numBases < 2 ||
-		    ip.major != 5 || ip.minor != 0 || (ip.revision & 0x3f) != 0)
-			return false;
-		const uint8_t bit = 1u << ip.instance;
-		if (present & bit) return false;
-		present |= bit;
-		auto &instance = video.instances[ip.instance];
-		instance.ip = ip;
-		instance.ip.revision &= 0x3f;
-		instance.directionDisableMask = ip.revision & 0xc0;
-	}
-	if (!present) return false;
-
-	constexpr uint16_t harvestSize = 8 + 32 * 4;
-	constexpr uint16_t infoSize = 16 + VcnInfo::MaxInstances * 16 + 16;
-	size_t harvest, info;
-	if (!readTable(2, harvestSize, harvest) || !readTable(3, infoSize, info) ||
-	    (harvest < info + infoSize && info < harvest + harvestSize)) return false;
-	uint32_t signature, sizeBytes, count;
-	uint16_t major, minor;
-	if (!readU32(harvest, signature) || signature != 0x56524148 ||
-	    !readU32(info, signature) || signature != 0x004e4356 ||
-	    !readU16(info + 4, major) || major != 1 || !readU16(info + 6, minor) || minor != 0 ||
-	    !readU32(info + 8, sizeBytes) || sizeBytes != infoSize ||
-	    !readU32(info + 12, count) || count > VcnInfo::MaxInstances) return false;
-
-	for (size_t entry = harvest + 8; entry < harvest + harvestSize; entry += 4) {
-		uint16_t id;
-		if (!readU16(entry, id)) return false;
-		if (!id) break;
-		if (id != HwVcn) continue;
-		const uint8_t instance = data[entry + 2];
-		if (instance >= VcnInfo::MaxInstances) return false;
-		const uint8_t bit = 1u << instance;
-		if (!(present & bit) || (video.harvestMask & bit)) return false;
-		video.harvestMask |= bit;
-	}
-	uint8_t fused = 0;
-	for (uint32_t index = 0; index < count; ++index) {
-		const size_t entry = info + 16 + index * 16;
-		uint32_t instance, mask;
-		if (!readU32(entry, instance) || instance >= VcnInfo::MaxInstances ||
-		    !readU32(entry + 4, mask)) return false;
-		const uint8_t bit = 1u << instance;
-		if (!(present & bit) || (fused & bit)) return false;
-		fused |= bit;
-		video.instances[instance].codecDisableMask = mask;
-	}
-	if (fused != present) return false;
-	video.activeMask = present & ~video.harvestMask;
-	for (unsigned instance = 0; instance < VcnInfo::MaxInstances; ++instance)
-		if (video.activeMask & (1u << instance)) ++video.numInstances;
-	out = video;
-	return true;
+    if (!mValid) {
+        return false;
+    }
+    const uint8_t *bin = mBuf + mBinOffset;
+    for (uint16_t i = 0; i < mIpCount; ++i) {
+        const uint8_t *rec = bin + mRecordOffsets[i];
+        if (loadLe16(rec) == hwId && rec[2] == instance) {
+            return decodeRecord(mRecordOffsets[i], out, nullptr);
+        }
+    }
+    return false;
 }
 
 bool IpDiscovery::regByteOffset(uint16_t hwId, uint8_t instance, uint8_t segment,
                                 uint32_t regDwordOffset, uint32_t &byteOffset) const {
-	IpEntry ip;
-	if (!findIp(hwId, instance, ip) || segment >= ip.numBases)
-		return false;
-	const uint64_t dword = static_cast<uint64_t>(ip.bases[segment]) + regDwordOffset;
-	if (dword > UINT32_MAX / 4u) return false;
-	byteOffset = static_cast<uint32_t>(dword * 4);
-	return true;
+    IpEntry ip {};
+    if (!findIp(hwId, instance, ip) || segment >= ip.numBases) {
+        return false;
+    }
+
+    const uint64_t dwordAddr = static_cast<uint64_t>(ip.bases[segment]) +
+                               static_cast<uint64_t>(regDwordOffset);
+    if (dwordAddr > (static_cast<uint64_t>(UINT32_MAX) / 4ull)) {
+        return false;
+    }
+
+    byteOffset = static_cast<uint32_t>(dwordAddr * 4ull);
+    return true;
+}
+
+bool IpDiscovery::readVcn5(VcnInfo &out) const {
+    out = VcnInfo {};
+    if (!mValid) {
+        return false;
+    }
+
+    VcnInfo assembled {};
+    uint8_t presentMask = 0;
+
+    for (uint16_t i = 0; i < mIpCount; ++i) {
+        IpEntry ip {};
+        uint8_t rawRev = 0;
+        decodeRecord(mRecordOffsets[i], ip, &rawRev);
+        if (ip.hwId != HwVcn) {
+            continue;
+        }
+        if (ip.instance >= VcnInfo::MaxInstances || ip.numBases < 2 ||
+            ip.major != 5 || ip.minor != 0 || (rawRev & 0x3Fu) != 0u) {
+            return false;
+        }
+        const uint8_t bit = static_cast<uint8_t>(1u << ip.instance);
+        if ((presentMask & bit) != 0u) {
+            return false;
+        }
+        presentMask |= bit;
+        ip.revision = static_cast<uint8_t>(rawRev & 0x3Fu);
+        assembled.instances[ip.instance].ip = ip;
+        assembled.instances[ip.instance].directionDisableMask =
+            static_cast<uint8_t>(rawRev & 0xC0u);
+    }
+
+    if (presentMask == 0u) {
+        return false;
+    }
+
+    TableSlot harvSlot {};
+    TableSlot vcnSlot {};
+    if (!validateTableSlot(kTableHarvestInfo, kHarvestInfoBytes, true, harvSlot) ||
+        !validateTableSlot(kTableVcnInfo, kVcnInfoBytes, true, vcnSlot)) {
+        return false;
+    }
+    if (rangesOverlap(harvSlot.offset, harvSlot.size, vcnSlot.offset, vcnSlot.size)) {
+        return false;
+    }
+
+    const uint8_t *bin = mBuf + mBinOffset;
+    const uint8_t *harv = bin + harvSlot.offset;
+    if (loadLe32(harv) != kHarvSig) {
+        return false;
+    }
+
+    uint8_t harvestMask = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        const uint8_t *ent = harv + 8 + static_cast<size_t>(i) * 4u;
+        const uint16_t hid = loadLe16(ent);
+        if (hid == 0u) {
+            break;
+        }
+        if (hid != HwVcn) {
+            continue;
+        }
+        const uint8_t inst = ent[2];
+        if (inst >= VcnInfo::MaxInstances) {
+            return false;
+        }
+        const uint8_t bit = static_cast<uint8_t>(1u << inst);
+        if ((presentMask & bit) == 0u || (harvestMask & bit) != 0u) {
+            return false;
+        }
+        harvestMask |= bit;
+    }
+
+    const uint8_t *vcn = bin + vcnSlot.offset;
+    if (loadLe32(vcn) != kVcnSig ||
+        loadLe16(vcn + 4) != 1u ||
+        loadLe16(vcn + 6) != 0u ||
+        loadLe32(vcn + 8) != kVcnInfoBytes) {
+        return false;
+    }
+    const uint32_t fuseCount = loadLe32(vcn + 12);
+    if (fuseCount > VcnInfo::MaxInstances) {
+        return false;
+    }
+
+    uint8_t fusedMask = 0;
+    for (uint32_t i = 0; i < fuseCount; ++i) {
+        const uint8_t *rec = vcn + 16 + static_cast<size_t>(i) * 16u;
+        const uint32_t inst = loadLe32(rec);
+        const uint32_t disableMask = loadLe32(rec + 4);
+        if (inst >= VcnInfo::MaxInstances) {
+            return false;
+        }
+        const uint8_t bit = static_cast<uint8_t>(1u << inst);
+        if ((presentMask & bit) == 0u || (fusedMask & bit) != 0u) {
+            return false;
+        }
+        fusedMask |= bit;
+        assembled.instances[inst].codecDisableMask = disableMask;
+    }
+    if (fusedMask != presentMask) {
+        return false;
+    }
+
+    const uint8_t activeMask = static_cast<uint8_t>(presentMask & ~harvestMask);
+    uint8_t activeCount = 0;
+    for (unsigned i = 0; i < VcnInfo::MaxInstances; ++i) {
+        if ((activeMask & (1u << i)) != 0u) {
+            ++activeCount;
+        }
+    }
+
+    assembled.harvestMask = harvestMask;
+    assembled.activeMask = activeMask;
+    assembled.numInstances = activeCount;
+    out = assembled;
+    return true;
 }

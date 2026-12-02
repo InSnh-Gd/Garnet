@@ -1,10 +1,12 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  amdgpu_sysmem.h — DMA-able system memory for the GPU (kernel IOKit).
-//  Replaces the reference's IOBufferMemoryDescriptor::Create + IODMACommand
-//  pairs: one physically contiguous, zeroed buffer with a CPU pointer and the
-//  bus address the GPU uses (no IOMMU on this platform: bus == physical).
-//
+// Wired contiguous system-memory DMA allocator and EFI RAM-top ceiling
+// accessor for x86_64 macOS kernel builds.
+
 #pragma once
+
+#include <stddef.h>
 #include <stdint.h>
 #include <IOKit/IOReturn.h>
 
@@ -13,25 +15,36 @@ class IOBufferMemoryDescriptor;
 namespace amdgpu {
 
 struct SysMem {
-    IOBufferMemoryDescriptor *md { nullptr };
-    void     *cpu  { nullptr };   // kernel virtual address
-    uint64_t  bus  { 0 };         // GPU-visible address (48-bit)
-    uint64_t  size { 0 };         // bytes (page-rounded)
-    bool valid() const { return md != nullptr && cpu != nullptr && bus != 0; }
+    IOBufferMemoryDescriptor *md   { nullptr };
+    void                     *cpu  { nullptr };
+    uint64_t                  bus  { 0 };
+    uint64_t                  size { 0 };
+
+    bool valid() const { return cpu != nullptr && bus != 0ull && size != 0ull; }
 };
 
-// Allocate `size` bytes, physically contiguous, aligned to `align` (>= 4096,
-// power of two), zero-filled. Returns kIOReturnSuccess or an error.
-kern_return_t sysmem_alloc(SysMem &m, uint64_t size, uint64_t align = 4096);
-void          sysmem_free (SysMem &m);
+kern_return_t sysmem_alloc(SysMem &out, uint64_t bytes, uint64_t alignment = 4096ull);
+void          sysmem_free(SysMem &m);
 
-// EFI memory-map derived host RAM ceiling for DMA guards.
+// Evaluates the EFI memory map once at boot via ramtop_pure.h so DMA/host
+// import guards know the exact upper DRAM ceiling.
 void     sysmem_ramtop_init();
 uint64_t sysmem_ramtop_derived_or_zero();
 
-// Make CPU writes visible to the device / device writes visible to the CPU.
-// Memory is mapped uncached-coherent on x86; these are compiler+store fences.
-static inline void sysmem_wmb() { __asm__ __volatile__("sfence" ::: "memory"); }
-static inline void sysmem_rmb() { __asm__ __volatile__("lfence" ::: "memory"); }
+static inline void sysmem_wmb() {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("sfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+static inline void sysmem_rmb() {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("lfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
 
 } // namespace amdgpu

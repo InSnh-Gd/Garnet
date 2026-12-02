@@ -1,258 +1,111 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Geramy Loveless (upstream mac-amdgpu MIT base)
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  rlc_v12_0.cpp — RLC clear-state alloc + autoload wait for GFX12.
-//
-//  Ported from lemonade-sdk/mac-amdgpu (MIT), commit 3bdeed2,
-//  dext/amdgpu/rlc_v12_0.cpp (arm64 DriverKit dext) onto the
-//  GarnetDriver x86 kernel kext compatibility layer in src/amd/.
-//
-//  Copyright (c) the mac-amdgpu authors. MIT licence — see ../../NOTICE.
-//
-//  Upstream sources (via the reference):
-//    drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c:amdgpu_gfx_rlc_init_csb
-//    drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c:gfx_v12_0_wait_for_rlc_autoload_complete
-//    drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c:gfx_v12_0_get_csb_size
-//    drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c:gfx_v12_0_get_csb_buffer
-//    drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c:gfx_v12_0_init_csb
-//    drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c:gfx_v12_0_rlc_enable_srm
-//    drivers/gpu/drm/amd/amdgpu/clearstate_gfx12.h (vendored below).
-//
-//  RLC firmware is NOT loaded here: on this card the PSP secure OS pulls
-//  the RLC sub-bins in (LOAD_IP_FW) and the IMU/PSP autoload state machine
-//  starts RLC autonomously after GFX_CMD_ID_AUTOLOAD_RLC. This module only
-//  waits for that to finish, then programs CSB + SRM — exactly as the
-//  reference does.
-//
-//  ================= Deviations from reference =========================
-//
-//  1. Platform shims: os_log(OS_LOG_DEFAULT, "mac.amdgpu.rlc: " …) ->
-//     IOLog via RLC_LOG (amdgpu_log.h); <DriverKit/IOLib.h> ->
-//     <IOKit/IOLib.h>. No %{public}s existed in this file. uint64_t log
-//     arguments carry explicit (unsigned long long) casts (kext constraint).
-//
-//  2. CSB staging buffer. The reference builds the CSB in a 4 KB stack
-//     array (`uint32_t cpu[1024]`) inside rlc_setup_csb_buffer. A dext
-//     thread has a userspace-sized stack; an x86_64 kernel stack is
-//     16 KB, so 4 KB of it for a scratch buffer is not acceptable here.
-//     The staging buffer is a file-static fixed array instead (kext constraint
-//     rule 3 allows fixed arrays; no dynamic C++ allocation). Contents,
-//     size math and the bar0_memcpy_to_vram write are unchanged. Bring-up
-//     stages run one at a time from a single thread, so the shared static
-//     has no concurrent user.
-//
-//  3. The reference's `#ifdef __APPLE__` around the VRAM streaming is
-//     dropped — it is unconditionally true in a macOS kext.
-//
-//  4. Two silent-failure paths in the reference are turned into hard
-//     errors, because on THIS machine they would corrupt the live display
-//     instead of just failing:
-//       (a) reference: if clear_state.gpu_va < gmc.vram_start it sets
-//           csb_vram_byte_offset = 0. VRAM byte 0 here is the UEFI console
-//           framebuffer the kernel is still drawing into (relative to VRAM arena base
-//           layout), and RLC would then fetch its clear state from the
-//           console. We refuse instead.
-//       (b) bar0_memcpy_to_vram() drops the write silently when the range
-//           leaves the mapped BAR0 aperture, which would leave RLC
-//           pointed at uninitialised VRAM. We range-check first and fail.
-//
-//  5. Added logging only (no added writes, no registers the reference does
-//     not already touch): before/after read-back for each of the four
-//     registers written, the GC BASE_IDX 0/1 bases, a BAR0 read-back of
-//     the CSB header through RBAR2_32, and the full 2x2 BOOTLOAD_STATUS
-//     address probe (0x4E7C and 0x4C49 at BASE_IDX 0 and 1) so the first
-//     hardware log settles the addressing question by itself.
-//
-//  6. NOT ported, because the reference does not have them: RLC safe-mode
-//     enter/exit (regRLC_SAFE_MODE), the RLC stop/start/reset sequence
-//     (regRLC_CNTL.RLC_ENABLE_F32) and GPM thread enable
-//     (regRLC_GPM_THREAD_ENABLE). Those belong to upstream's *direct*
-//     firmware-load path (gfx_v12_0_rlc_resume without PSP). On this card
-//     RLC comes up through PSP+IMU autoload; the driver's only job is the
-//     poll below. Writing RLC_CNTL / RLC_GPM_* behind a running,
-//     PSP-owned RLC while the display is scanning out is exactly the kind
-//     of un-referenced GC write this port is not allowed to make. The
-//     only GC registers this file touches are CP_STAT and
-//     RLC_RLCS_BOOTLOAD_STATUS (reads), RLC_CSIB_ADDR_HI/_LO/_LENGTH and
-//     RLC_SRM_CNTL (writes) — the same four the reference writes.
-//
-//  7. RLCContext gained default member initializers in amdgpu_rlc.h (see
-//     the banner there).
-//
-//  =====================================================================
-//
-
-#include <stdint.h>
-#include <string.h>
-#include <IOKit/IOLib.h>
+// Ported from lemonade-sdk/mac-amdgpu @ 99f17badeb85d1596ed0487993d09d05fa812fa5
+// (dext/amdgpu/rlc_v12_0.cpp) with Garnet GFX12 CGCG/CGLS/MGCG/FGCG clock gating.
 
 #include "amdgpu_rlc.h"
-#include "amdgpu_gmc.h"   // GMCContext / VRAMBumpAllocator
-#include "amdgpu_log.h"   // RLC_LOG
+
+#include <string.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOReturn.h>
+#include <kern/clock.h>
+
+#include "amdgpu_gmc.h"
+#include "amdgpu_log.h"
 #include "garnet_power_policy_pure.h"
 
 namespace amdgpu {
 
-//------------------------------------------------------------------
-// Vendored gfx12_cs_data — direct port of upstream
-// drivers/gpu/drm/amd/amdgpu/clearstate_gfx12.h:26-119.
-//
-// All initial values are 0 (matching upstream); we keep the named
-// arrays separate so the size + register-index math matches
-// upstream's get_csb_size / get_csb_buffer behaviour exactly.
-//------------------------------------------------------------------
 namespace {
 
-// clearstate_gfx12.h:26-61  — 34 entries (mmPA_SC_VPORT_*).
-const uint32_t kGfx12_SECT_CONTEXT_def_1[] = {
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    0,0
-};
-// clearstate_gfx12.h:63-66  — 2 entries.
-const uint32_t kGfx12_SECT_CONTEXT_def_2[] = { 0, 0 };
-// clearstate_gfx12.h:68-70  — 1 entry.
-const uint32_t kGfx12_SECT_CONTEXT_def_3[] = { 0 };
-// clearstate_gfx12.h:72-79  — 6 entries.
-const uint32_t kGfx12_SECT_CONTEXT_def_4[] = { 0, 0, 0, 0, 0, 0 };
-// clearstate_gfx12.h:81-93  — 11 entries.
-const uint32_t kGfx12_SECT_CONTEXT_def_5[] = { 0,0,0,0,0,0,0,0,0,0,0 };
-// clearstate_gfx12.h:95-104 — 8 entries.
-const uint32_t kGfx12_SECT_CONTEXT_def_6[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+const uint32_t kGfx12_SECT_CONTEXT_def_1[34] = {};
+const uint32_t kGfx12_SECT_CONTEXT_def_2[2]  = {};
+const uint32_t kGfx12_SECT_CONTEXT_def_3[1]  = {};
+const uint32_t kGfx12_SECT_CONTEXT_def_4[6]  = {};
+const uint32_t kGfx12_SECT_CONTEXT_def_5[11] = {};
+const uint32_t kGfx12_SECT_CONTEXT_def_6[8]  = {};
 
-// clearstate_gfx12.h:106-114 — extent table. {extent, reg_index, reg_count}.
 const CSExtentDef kGfx12_SECT_CONTEXT_defs[] = {
-    { kGfx12_SECT_CONTEXT_def_1, 0x0000a03e, 34 },
-    { kGfx12_SECT_CONTEXT_def_2, 0x0000a0cc,  2 },
-    { kGfx12_SECT_CONTEXT_def_3, 0x0000a0d8,  1 },
-    { kGfx12_SECT_CONTEXT_def_4, 0x0000a0db,  6 },
-    { kGfx12_SECT_CONTEXT_def_5, 0x0000a2e5, 11 },
-    { kGfx12_SECT_CONTEXT_def_6, 0x0000a3c0,  8 },
-    { nullptr,                   0,           0 }   // terminator
+    { kGfx12_SECT_CONTEXT_def_1, 0x0000A03Eu, 34u },
+    { kGfx12_SECT_CONTEXT_def_2, 0x0000A0CCu,  2u },
+    { kGfx12_SECT_CONTEXT_def_3, 0x0000A0D8u,  1u },
+    { kGfx12_SECT_CONTEXT_def_4, 0x0000A0DBu,  6u },
+    { kGfx12_SECT_CONTEXT_def_5, 0x0000A2E5u, 11u },
+    { kGfx12_SECT_CONTEXT_def_6, 0x0000A3C0u,  8u },
+    { nullptr,                   0u,           0u },
 };
 
-// clearstate_gfx12.h:116-119 — section table.
 const CSSectionDef kGfx12_cs_data[] = {
     { kGfx12_SECT_CONTEXT_defs, kCSSection_CONTEXT },
-    { nullptr,                  kCSSection_NONE    }
+    { nullptr,                  kCSSection_NONE    },
 };
 
-// Deviation 2: CPU-side staging buffer for the CSB content. The
-// reference keeps this on the stack; a 16 KB kernel stack cannot spare
-// 4 KB. gfx12_cs_data needs 75 dwords (300 B) today.
-constexpr uint32_t kMaxCsbDwords = 1024;   // 4 KB — plenty for gfx12
-uint32_t g_csb_staging[kMaxCsbDwords];
+uint64_t rlc_now_us() {
+    uint64_t t = 0ull, ns = 0ull;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return ns / 1000ull;
+}
 
-} // anonymous namespace
-
-//------------------------------------------------------------------
-// rlc_get_csb_size — port of gfx_v12_0_get_csb_size (gfx_v12_0.c:669).
-//
-// Counts dwords needed to encode the full clear-state buffer:
-//   1 (clustercount header)
-// + per extent: 2 (reg_count + reg_index) + reg_count * dword
-//------------------------------------------------------------------
-static uint32_t
-rlc_get_csb_size(const CSSectionDef *cs_data)
-{
-    uint32_t count = 1;
-    for (const CSSectionDef *sect = cs_data; sect->section != nullptr; ++sect) {
-        if (sect->id == kCSSection_CONTEXT) {
-            for (const CSExtentDef *ext = sect->section;
-                 ext->extent != nullptr; ++ext) {
-                count += 2 + ext->reg_count;
-            }
-        } else {
-            return 0;
+uint32_t rlc_get_csb_size(const CSSectionDef *csData) {
+    uint32_t count = 1u;
+    for (const CSSectionDef *sect = csData; sect->section != nullptr; ++sect) {
+        if (sect->id != kCSSection_CONTEXT) return 0u;
+        for (const CSExtentDef *ext = sect->section; ext->extent != nullptr; ++ext) {
+            count += 2u + ext->reg_count;
         }
     }
     return count;
 }
 
-//------------------------------------------------------------------
-// rlc_get_csb_buffer — port of gfx_v12_0_get_csb_buffer
-// (gfx_v12_0.c:688). Fills `buffer` with the CSB layout RLC expects:
-//
-//     buffer[0]            = clustercount
-//     for each extent:
-//         buffer[count++]  = reg_count
-//         buffer[count++]  = reg_index
-//         buffer[count..]  = extent initial values
-//
-// `buffer` must point to at least rlc_get_csb_size dwords.
-//------------------------------------------------------------------
-static void
-rlc_get_csb_buffer(const CSSectionDef *cs_data, uint32_t *buffer)
-{
-    if (cs_data == nullptr || buffer == nullptr) return;
-
-    uint32_t count = 1;
-    uint32_t clustercount = 0;
-    for (const CSSectionDef *sect = cs_data; sect->section != nullptr; ++sect) {
-        if (sect->id == kCSSection_CONTEXT) {
-            for (const CSExtentDef *ext = sect->section;
-                 ext->extent != nullptr; ++ext) {
-                clustercount++;
-                buffer[count++] = ext->reg_count;
-                buffer[count++] = ext->reg_index;
-                for (uint32_t i = 0; i < ext->reg_count; i++) {
-                    buffer[count++] = ext->extent[i];
-                }
+void rlc_get_csb_buffer(const CSSectionDef *csData, uint32_t *buffer) {
+    if (!csData || !buffer) return;
+    uint32_t count = 1u;
+    uint32_t clusters = 0u;
+    for (const CSSectionDef *sect = csData; sect->section != nullptr; ++sect) {
+        if (sect->id != kCSSection_CONTEXT) continue;
+        for (const CSExtentDef *ext = sect->section; ext->extent != nullptr; ++ext) {
+            clusters++;
+            buffer[count++] = ext->reg_count;
+            buffer[count++] = ext->reg_index;
+            for (uint32_t i = 0u; i < ext->reg_count; ++i) {
+                buffer[count++] = ext->extent[i];
             }
-        } else {
-            return;
         }
     }
-    buffer[0] = clustercount;
+    buffer[0] = clusters;
 }
+
+bool rlc_safe_mode(const DeviceContext &dev, bool enter) {
+    const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_SAFE_MODE);
+    WREG32(dev, reg, enter ? rdna4pwr::kRlcSafeModeEnterVal : rdna4pwr::kRlcSafeModeExitVal);
+    if (!enter) return true;
+    uint32_t val = 0u;
+    return poll_reg_adaptive(dev, reg, rdna4pwr::kRlcSafeModeCmdMask, 0u, 100000u, &val);
+}
+
+} // namespace
 
 kern_return_t
 rlc_alloc_csb(GMCContext &gmc, RLCContext &rlc)
 {
-    if (rlc.inited && rlc.clear_state.gpu_va != 0) return kIOReturnSuccess;
+    if (rlc.inited && rlc.clear_state.gpu_va != 0ull) return kIOReturnSuccess;
     if (!gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
 
-    // Pre-compute the CSB size from the (now-vendored) cs_data table
-    // so we don't over-allocate. Upstream amdgpu_gfx_rlc_init_csb
-    // (amdgpu_rlc.c:128) does the same — it queries
-    // get_csb_size, multiplies by 4, and allocates that many bytes.
-    rlc.clear_state_dwords = rlc_get_csb_size(kGfx12_cs_data);
-    const uint64_t csb_bytes_needed =
-        static_cast<uint64_t>(rlc.clear_state_dwords) * 4u;
-    const uint64_t alloc_bytes =
-        (csb_bytes_needed < kRLCClearStateDefaultBytes)
-            ? kRLCClearStateDefaultBytes  // pad up to page granularity
-            : ((csb_bytes_needed + kASPageSize - 1) & ~(kASPageSize - 1));
+    const uint32_t dwords = rlc_get_csb_size(kGfx12_cs_data);
+    if (dwords == 0u) return kIOReturnInternalError;
+    rlc.clear_state_dwords = dwords;
 
-    if (!gmc.vram_alloc.alloc(alloc_bytes, kASPageSize, &rlc.clear_state)) {
-        RLC_LOG("CSB VRAM alloc failed (need %llu bytes, free=%llu)",
-                static_cast<unsigned long long>(alloc_bytes),
-                static_cast<unsigned long long>(gmc.vram_alloc.bytes_free()));
+    const uint64_t bytes = ((static_cast<uint64_t>(dwords) * 4ull) + 4095ull) & ~4095ull;
+    if (!gmc.vram_alloc.alloc(bytes, 4096u, &rlc.clear_state)) {
+        RLC_LOG("CSB alloc failed (need %llu B, free=%llu B)",
+                (unsigned long long)bytes, (unsigned long long)gmc.vram_alloc.bytes_free());
         return kIOReturnNoMemory;
     }
-
-    // Store the VRAM byte offset (relative to vram_start) so
-    // rlc_setup_csb_buffer can stream dwords via the BAR0 aperture.
-    // Deviation 4(a): the reference falls back to offset 0 here; VRAM
-    // byte 0 on this machine is the live UEFI console framebuffer, so a
-    // gpu_va below vram_start is a hard error instead.
-    if (rlc.clear_state.gpu_va >= gmc.vram_start) {
-        rlc.csb_vram_byte_offset = rlc.clear_state.gpu_va - gmc.vram_start;
-    } else {
-        RLC_LOG("CSB gpu_va %#llx is below vram_start %#llx — refusing "
-                "(the reference's offset-0 fallback would put the CSB in "
-                "the live console framebuffer)",
-                static_cast<unsigned long long>(rlc.clear_state.gpu_va),
-                static_cast<unsigned long long>(gmc.vram_start));
-        gmc.vram_alloc.free(rlc.clear_state);
-        rlc.clear_state = VRAMAllocation{};
-        return kIOReturnInternalError;
-    }
-
-    RLC_LOG("CSB alloc: gpu_va=%#llx size=%llu (csb_dwords=%u) "
-            "vram_byte_offset=%#llx",
-            static_cast<unsigned long long>(rlc.clear_state.gpu_va),
-            static_cast<unsigned long long>(rlc.clear_state.size),
-            rlc.clear_state_dwords,
-            static_cast<unsigned long long>(rlc.csb_vram_byte_offset));
+    rlc.csb_vram_byte_offset = (rlc.clear_state.gpu_va >= gmc.vram_start)
+        ? (rlc.clear_state.gpu_va - gmc.vram_start) : 0ull;
     rlc.inited = true;
     return kIOReturnSuccess;
 }
@@ -260,416 +113,140 @@ rlc_alloc_csb(GMCContext &gmc, RLCContext &rlc)
 kern_return_t
 rlc_wait_for_autoload_complete(const DeviceContext &dev, RLCContext &rlc)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) {
-        RLC_LOG("GC IP base not resolved");
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
 
-    // CP_STAT lives at GC BASE_IDX 0 (gc_12_0_0_offset.h:2131).
-    // RLC_RLCS_BOOTLOAD_STATUS lives at GC BASE_IDX 1 (line 6862).
-    const uint32_t cp_stat_reg =
-        RLC_GC_REG(dev, CP_STAT);
-    const uint32_t bootload_reg =
-        RLC_GC_REG(dev, RLC_RLCS_BOOTLOAD_STATUS);
+    const uint32_t cpStatReg   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, GCRegs::CP_STAT);
+    const uint32_t bootloadReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_RLCS_BOOTLOAD_STATUS);
 
-    // Log initial register state for triage.
-    {
-        uint32_t init_cp = RREG32(dev, cp_stat_reg);
-        uint32_t init_bs = RREG32(dev, bootload_reg);
-        // Cross-checks to verify BAR5 GC base resolution:
-        //   GRBM_STATUS at GC[0] + 0x0DA4
-        //   RLC_CGCG_CGLS_CTRL at GC[1] + 0x4C49
-        //   BOOTLOAD_STATUS read at GC[0] + 0x4E7C (the OLD wrong address)
-        const uint32_t grbm_reg =
-            RLC_GC_REG(dev, GRBM_STATUS);
-        const uint32_t cgcg_reg =
-            RLC_GC_REG(dev, RLC_CGCG_CGLS_CTRL);
-        // Deliberate wrong-segment read (BASE_IDX 0 instead of the
-        // header's 1) — read-only, kept as the regression witness.
-        const uint32_t bootload_b0 =
-            SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0,
-                                  GCRegs::RLC_RLCS_BOOTLOAD_STATUS);
-        uint32_t grbm = RREG32(dev, grbm_reg);
-        uint32_t cgcg = RREG32(dev, cgcg_reg);
-        uint32_t bs_b0 = RREG32(dev, bootload_b0);
-        RLC_LOG("autoload poll start: CP_STAT[GC0]=%#010x(@%#x) "
-                "BOOTLOAD_STATUS[GC1]=%#010x(@%#x) "
-                "BOOTLOAD_STATUS[GC0(wrong)]=%#010x(@%#x) "
-                "GRBM_STATUS[GC0]=%#010x(@%#x) "
-                "CGCG_CGLS_CTRL[GC1]=%#010x(@%#x)",
-                init_cp, cp_stat_reg,
-                init_bs, bootload_reg,
-                bs_b0, bootload_b0,
-                grbm, grbm_reg,
-                cgcg, cgcg_reg);
+    constexpr uint64_t kBudgetUs = 10000000ull; // 10 s cold-boot bound
+    const uint64_t t0 = rlc_now_us();
+    uint32_t cpStat = 0xFFFFFFFFu;
+    uint32_t bs     = 0u;
+    uint64_t elapsed = 0ull;
 
-        // Deviation 5: complete the 2x2 address/segment matrix so the
-        // first hardware log settles which address really is
-        // BOOTLOAD_STATUS. 0x4C49 is regRLC_CGCG_CGLS_CTRL, NOT an
-        // alternative BOOTLOAD_STATUS — it is here only because GC[1]
-        // resolution is the thing under test. Reference values from the
-        // reference's own proven R9700 run (mac-amdgpu README v0.1.22):
-        //   BOOTLOAD_STATUS[GC1]=0x8000003f  GRBM_STATUS[GC0]=0x382c
-        //   CGCG_CGLS_CTRL[GC1]=0x0001003c
-        // Deliberate wrong-segment read, as above.
-        const uint32_t cgcg_b0 =
-            SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0,
-                                  GCRegs::RLC_CGCG_CGLS_CTRL);
-        RLC_LOG("autoload addr probe: GC base[0]=%#x base[1]=%#x | "
-                "0x4E7C@GC0=%#010x 0x4E7C@GC1=%#010x "
-                "0x4C49@GC0=%#010x 0x4C49@GC1=%#010x | "
-                "proven R9700: 0x4E7C@GC1=0x8000003f 0x4C49@GC1=0x0001003c",
-                dev.ip.getBase(IPBlock::GC, 0), dev.ip.getBase(IPBlock::GC, 1),
-                bs_b0, init_bs,
-                RREG32(dev, cgcg_b0), cgcg);
-    }
-
-    // 10-second budget — Apple Silicon cold-boot autoload can be slow.
-    const uint64_t kBudgetUs = 10 * 1000000;
-    uint64_t elapsed = 0;
-    uint32_t cp_stat = 0xFFFFFFFFu, bs = 0;
     while (elapsed < kBudgetUs) {
-        cp_stat = RREG32(dev, cp_stat_reg);
-        bs      = RREG32(dev, bootload_reg);
-        if (cp_stat == 0 &&
-            (bs & kRLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK)) {
+        cpStat = RREG32(dev, cpStatReg);
+        bs     = RREG32(dev, bootloadReg);
+        if (cpStat == 0xFFFFFFFFu || bs == 0xFFFFFFFFu) return kIOReturnNotAttached;
+        if (cpStat == 0u && (bs & kRLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK) != 0u) {
             rlc.bootload_complete = true;
-            RLC_LOG("RLC autoload complete (cp_stat=%#010x bootload=%#010x "
-                    "after %llu us)", cp_stat, bs,
-                    static_cast<unsigned long long>(elapsed));
+            RLC_LOG("RLC autoload complete (cp_stat=%#x bootload=%#x after %llu us)",
+                    cpStat, bs, (unsigned long long)(rlc_now_us() - t0));
             return kIOReturnSuccess;
         }
         IOSleep(1);
-        elapsed += 1000;
+        elapsed = rlc_now_us() - t0;
     }
-    RLC_LOG("RLC autoload timeout (cp_stat=%#010x bootload=%#010x "
-            "after %llu ms) — SRM enabled=%u",
-            cp_stat, bs,
-            static_cast<unsigned long long>(elapsed / 1000),
-            rlc.srm_enabled ? 1 : 0);
+
+    RLC_LOG("RLC autoload timeout (cp_stat=%#x bootload=%#x)", cpStat, bs);
     return kIOReturnTimeout;
 }
 
-//------------------------------------------------------------------
-// rlc_setup_csb_buffer — fill the CSB content from gfx12_cs_data,
-// then program RLC_CSIB_ADDR_HI/_LO + RLC_CSIB_LENGTH.
-//
-// Mirrors:
-//   gfx_v12_0_get_csb_buffer    (gfx_v12_0.c:688) — fills the buffer
-//   gfx_v12_0_init_csb          (gfx_v12_0.c:1905) — writes CSIB regs
-//
-// We can't kmap VRAM to memcpy into it — but the BAR0 aperture maps
-// onto the visible VRAM window, so we stream dwords through it. The CSB
-// lives inside the VRAM allocator's region, which is inside the
-// BAR0-visible aperture.
-//
-// Audit-7 #7.
-//------------------------------------------------------------------
 kern_return_t
-rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc,
-                     RLCContext &rlc)
+rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
 {
-    if (!rlc.inited || rlc.clear_state.gpu_va == 0) return kIOReturnNotReady;
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
     (void)gmc;
-
-    if (!rlc.csb_populated) {
-        // Build the CSB content into a small CPU-side buffer first,
-        // then push it into VRAM via the BAR0 aperture.
-        uint32_t *cpu = g_csb_staging;          // deviation 2
-        memset(cpu, 0, sizeof(g_csb_staging));
-
-        if (rlc.clear_state_dwords > kMaxCsbDwords) {
-            RLC_LOG("CSB size %u exceeds staging buffer %u",
-                    rlc.clear_state_dwords, kMaxCsbDwords);
-            return kIOReturnNoMemory;
-        }
-        rlc_get_csb_buffer(kGfx12_cs_data, cpu);
-
-        const uint64_t csb_bytes =
-            static_cast<uint64_t>(rlc.clear_state_dwords) * 4u;
-
-        // Deviation 4(b): bar0_memcpy_to_vram() silently does nothing if
-        // the range leaves the mapped aperture. Programming CSIB after a
-        // dropped write would point RLC at uninitialised VRAM, so check.
-        if (!bar0_range_ok(dev, rlc.csb_vram_byte_offset, csb_bytes)) {
-            RLC_LOG("CSB at vram+%#llx (+%llu B) is outside the mapped "
-                    "BAR0 aperture (%llu bytes) — refusing; the copy "
-                    "would be dropped and RLC would fetch garbage",
-                    static_cast<unsigned long long>(rlc.csb_vram_byte_offset),
-                    static_cast<unsigned long long>(csb_bytes),
-                    static_cast<unsigned long long>(bar0_cpu_bound(dev)));
-            return kIOReturnNoMemory;
-        }
-
-        // Stream into VRAM via BAR0 aperture writes.
-        bar0_memcpy_to_vram(dev, rlc.csb_vram_byte_offset, cpu, csb_bytes);
-        // Drain the HDP write cache so RLC sees the CSB content.
-        amdgpu_hdp_flush(dev);
-
-        rlc.csb_populated = true;
-
-        // Log first cluster for triage: dword[0] = cluster count.
-        RLC_LOG("CSB filled: clustercount=%u, total_dwords=%u (%llu bytes) "
-                "-> vram+%#llx (MC %#llx)",
-                cpu[0], rlc.clear_state_dwords,
-                static_cast<unsigned long long>(csb_bytes),
-                static_cast<unsigned long long>(rlc.csb_vram_byte_offset),
-                static_cast<unsigned long long>(rlc.clear_state.gpu_va));
-
-        // Deviation 5: read the CSB header back through the aperture.
-        // Expect 6 clusters / first extent reg_count 34 / reg_index
-        // 0xa03e — anything else means the BAR0 write path is wrong and
-        // RLC is about to consume garbage.
-        RLC_LOG("CSB readback: [0]=%u(clusters, want 6) [1]=%u(reg_count, "
-                "want 34) [2]=%#x(reg_index, want 0xa03e) [3]=%#x",
-                RBAR2_32(dev, rlc.csb_vram_byte_offset),
-                RBAR2_32(dev, rlc.csb_vram_byte_offset + 4),
-                RBAR2_32(dev, rlc.csb_vram_byte_offset + 8),
-                RBAR2_32(dev, rlc.csb_vram_byte_offset + 12));
+    if (!rlc.inited || rlc.clear_state.gpu_va == 0ull || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
     }
 
-    // Program RLC_CSIB_ADDR_HI/_LO/_LENGTH per gfx_v12_0_init_csb
-    // (gfx_v12_0.c:1909-1913). All three live at GC BASE_IDX 1
-    // (gc_12_0_0_offset.h:7030/7032/7034).
-    const uint64_t csb_gpu_va = rlc.clear_state.gpu_va;
+    if (!rlc.csb_populated) {
+        constexpr uint32_t kMaxCsbDwords = 1024u;
+        if (rlc.clear_state_dwords > kMaxCsbDwords) return kIOReturnNoMemory;
+        uint32_t cpu[kMaxCsbDwords];
+        memset(cpu, 0, sizeof(cpu));
+        rlc_get_csb_buffer(kGfx12_cs_data, cpu);
+        bar0_memcpy_to_vram(dev, rlc.csb_vram_byte_offset, cpu,
+                            static_cast<uint64_t>(rlc.clear_state_dwords) * 4ull);
+        amdgpu_hdp_flush(dev);
+        rlc.csb_populated = true;
+    }
 
-    const uint32_t reg_csib_hi =
-        RLC_GC_REG(dev, RLC_CSIB_ADDR_HI);
-    const uint32_t val_csib_hi = static_cast<uint32_t>(csb_gpu_va >> 32);
-    const uint32_t pre_csib_hi = RREG32(dev, reg_csib_hi);
-    WREG32(dev, reg_csib_hi, val_csib_hi);
-    RLC_LOG("RLC_CSIB_ADDR_HI @%#x: %#010x -> wrote %#010x -> reads %#010x",
-            reg_csib_hi, pre_csib_hi, val_csib_hi, RREG32(dev, reg_csib_hi));
-
-    const uint32_t reg_csib_lo =
-        RLC_GC_REG(dev, RLC_CSIB_ADDR_LO);
-    const uint32_t val_csib_lo =
-        static_cast<uint32_t>(csb_gpu_va & 0xFFFFFFFCu);
-    const uint32_t pre_csib_lo = RREG32(dev, reg_csib_lo);
-    WREG32(dev, reg_csib_lo, val_csib_lo);
-    RLC_LOG("RLC_CSIB_ADDR_LO @%#x: %#010x -> wrote %#010x -> reads %#010x",
-            reg_csib_lo, pre_csib_lo, val_csib_lo, RREG32(dev, reg_csib_lo));
-
-    const uint32_t reg_csib_len =
-        RLC_GC_REG(dev, RLC_CSIB_LENGTH);
-    const uint32_t val_csib_len = rlc.clear_state_dwords;
-    const uint32_t pre_csib_len = RREG32(dev, reg_csib_len);
-    WREG32(dev, reg_csib_len, val_csib_len);
-    RLC_LOG("RLC_CSIB_LENGTH @%#x: %#010x -> wrote %#010x -> reads %#010x",
-            reg_csib_len, pre_csib_len, val_csib_len,
-            RREG32(dev, reg_csib_len));
-
+    const uint64_t va = rlc.clear_state.gpu_va;
+    WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CSIB_ADDR_HI),
+           static_cast<uint32_t>(va >> 32));
+    WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CSIB_ADDR_LO),
+           static_cast<uint32_t>(va & 0xFFFFFFFCULL));
+    WREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CSIB_LENGTH),
+           rlc.clear_state_dwords);
     rlc.csib_programmed = true;
-    RLC_LOG("CSIB programmed: ADDR=%#llx LENGTH=%u",
-            static_cast<unsigned long long>(csb_gpu_va),
-            rlc.clear_state_dwords);
     return kIOReturnSuccess;
 }
 
-//------------------------------------------------------------------
-// rlc_enable_srm — port of gfx_v12_0_rlc_enable_srm (gfx_v12_0.c:1967).
-//
-// Audit-7 #7.
-//------------------------------------------------------------------
 kern_return_t
 rlc_enable_srm(const DeviceContext &dev, RLCContext &rlc)
 {
-    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-    // regRLC_SRM_CNTL is at GC BASE_IDX 1 (gc_12_0_0_offset.h:6467).
-    const uint32_t reg =
-        RLC_GC_REG(dev, RLC_SRM_CNTL);
-
-    // gfx_v12_0.c:1972-1975 — read, OR-in AUTO_INCR + SRM_ENABLE, write back.
+    if (!dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_SRM_CNTL);
     uint32_t tmp = RREG32(dev, reg);
-    const uint32_t pre = tmp;
-    tmp |= RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK;
-    tmp |= RLC_SRM_CNTL__SRM_ENABLE_MASK;
+    tmp |= RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK | RLC_SRM_CNTL__SRM_ENABLE_MASK;
     WREG32(dev, reg, tmp);
-
     rlc.srm_enabled = true;
-    RLC_LOG("RLC_SRM_CNTL @%#x: %#010x -> wrote %#010x -> reads %#010x "
-            "(SRM enabled, auto-incr addr)",
-            reg, pre, tmp, RREG32(dev, reg));
     return kIOReturnSuccess;
 }
 
 kern_return_t
 rlc_init_full(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
 {
-    kern_return_t r;
-
-    // Guard: if PSP rejected the RLC sub-bin LOAD_IP_FW frames we
-    // CANNOT touch RLC registers — programming RLC_CSIB/RLC_SRM_CNTL
-    // against a firmware-less RLC drops the GPU off the PCIe bus.
     if (!rlc.microcode_loaded) {
-        RLC_LOG("init_full: RLC microcode not loaded into PSP "
-                "(LOAD_IP_FW failed earlier) — refusing to touch "
-                "RLC hardware; the link would drop");
+        RLC_LOG("init_full: RLC microcode not staged — refusing register writes");
         return kIOReturnNotReady;
     }
 
-    RLC_LOG("init_full: GC base[0]=%#x base[1]=%#x vram_start=%#llx "
-            "bar0=%llu MB",
-            dev.ip.getBase(IPBlock::GC, 0), dev.ip.getBase(IPBlock::GC, 1),
-            static_cast<unsigned long long>(gmc.vram_start),
-            static_cast<unsigned long long>(dev.bar0Size >> 20));
+    kern_return_t r = rlc.bootload_complete
+        ? kIOReturnSuccess
+        : rlc_wait_for_autoload_complete(dev, rlc);
+    if (r != kIOReturnSuccess) return r;
 
-    // Match upstream gfx_v12_0_hw_init + gfx_v12_0_rlc_resume(PSP):
-    //   1. wait_for_rlc_autoload_complete    (poll CP_STAT==0 + BOOTLOAD_COMPLETE)
-    //   2. gfx_v12_0_init_csb                (fill CSB + program RLC_CSIB_*)
-    //   3. gfx_v12_0_rlc_enable_srm          (RLC_SRM_CNTL AUTO_INCR + SRM_ENABLE)
-    //
-    // Upstream does NOT touch RLC_CGCG_CGLS_CTRL on the PSP path —
-    // clock-gating is programmed later in set_clockgating_state with
-    // proper field masking. The PSP+IMU autoload runs autonomously
-    // after psp_rlc_autoload_start (GFX_CMD_ID_AUTOLOAD_RLC); the
-    // driver's job is just to wait for completion, then set up CSB+SRM.
-
-    // 1. Wait for PSP+IMU-driven autoload to finish bringing RLC up.
-    r = rlc_wait_for_autoload_complete(dev, rlc);
-    if (r != kIOReturnSuccess) {
-        RLC_LOG("autoload wait failed: %#x", r);
-        return r;
-    }
-
-    // 2. Allocate CSB in VRAM.
     r = rlc_alloc_csb(gmc, rlc);
-    if (r != kIOReturnSuccess) {
-        RLC_LOG("alloc_csb failed: %#x", r);
-        return r;
-    }
+    if (r != kIOReturnSuccess) return r;
 
-    // 3. Fill CSB content + program RLC_CSIB_ADDR_HI/_LO/_LENGTH
-    //    (== upstream gfx_v12_0_init_csb).
     r = rlc_setup_csb_buffer(dev, gmc, rlc);
-    if (r != kIOReturnSuccess) {
-        RLC_LOG("setup_csb_buffer failed: %#x", r);
-        return r;
-    }
+    if (r != kIOReturnSuccess) return r;
 
-    // 4. Enable SRM + AUTO_INCR_ADDR (== upstream gfx_v12_0_rlc_enable_srm).
-    r = rlc_enable_srm(dev, rlc);
-    if (r != kIOReturnSuccess) {
-        RLC_LOG("enable_srm failed: %#x", r);
-        return r;
-    }
-
-    RLC_LOG("init_full: done — bootload_complete=%u csb_populated=%u "
-            "csib_programmed=%u srm_enabled=%u",
-            rlc.bootload_complete ? 1 : 0, rlc.csb_populated ? 1 : 0,
-            rlc.csib_programmed ? 1 : 0, rlc.srm_enabled ? 1 : 0);
-    return kIOReturnSuccess;
-}
-
-static kern_return_t
-rlc_enter_safe_mode(const DeviceContext &dev, const char *caller)
-{
-    const uint32_t regSafe = RLC_GC_REG(dev, RLC_SAFE_MODE);
-    WREG32(dev, regSafe, rdna4pwr::kRlcSafeModeEnterVal);
-    for (uint32_t i = 0u; i < 100000u; ++i) {
-        if ((RREG32(dev, regSafe) & rdna4pwr::kRlcSafeModeCmdMask) == 0u) {
-            return kIOReturnSuccess;
-        }
-        IODelay(1u);
-    }
-    RLC_LOG("%s: RLC_SAFE_MODE enter timeout (reg=%#010x)", caller, RREG32(dev, regSafe));
-    return kIOReturnTimeout;
-}
-
-static void
-rlc_exit_safe_mode(const DeviceContext &dev)
-{
-    WREG32(dev, RLC_GC_REG(dev, RLC_SAFE_MODE), rdna4pwr::kRlcSafeModeExitVal);
+    return rlc_enable_srm(dev, rlc);
 }
 
 kern_return_t
-rlc_set_clock_gating(const DeviceContext &dev, RLCContext &rlc,
-                     bool enable, bool hasSdma1)
+rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1)
 {
-    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1) ||
-        !rlc.bootload_complete) {
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
 
-    const uint32_t regMgcg   = RLC_GC_REG(dev, RLC_CGTT_MGCG_OVERRIDE);
-    const uint32_t regCgcg   = RLC_GC_REG(dev, RLC_CGCG_CGLS_CTRL);
-    const uint32_t regCgcg3d = RLC_GC_REG(dev, RLC_CGCG_CGLS_CTRL_3D);
-    const uint32_t regPoll   = RLC_GC_REG(dev, CP_RB_WPTR_POLL_CNTL);
-    const uint32_t regCpInt  = RLC_GC_REG(dev, CP_INT_CNTL);
-    const uint32_t regCpR0   = RLC_GC_REG(dev, CP_INT_CNTL_RING0);
-    const uint32_t regSdma0  = RLC_GC_REG(dev, SDMA0_RLC_CGCG_CTRL);
-    const uint32_t regSdma1  = RLC_GC_REG(dev, SDMA1_RLC_CGCG_CTRL);
+    if (!rlc_safe_mode(dev, true)) {
+        RLC_LOG("clock_gating: failed to enter RLC safe mode");
+        return kIOReturnTimeout;
+    }
 
-    // 1. Enter RLC safe mode (upstream gfx_v12_0_set_safe_mode).
-    kern_return_t safeKr = rlc_enter_safe_mode(dev, enable ? "clock_gating(on)" : "clock_gating(off)");
-    if (safeKr != kIOReturnSuccess) return safeKr;
+    const uint32_t cgttReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CGTT_MGCG_OVERRIDE);
+    const uint32_t cgcgReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CGCG_CGLS_CTRL);
+    const uint32_t cgcg3d  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_CGCG_CGLS_CTRL_3D);
+    const uint32_t pollReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x0F62u); // CP_RB_WPTR_POLL_CNTL
+    const uint32_t intReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x1DE9u); // CP_INT_CNTL
+    const uint32_t intR0   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, 0x1E0Au); // CP_INT_CNTL_RING0
 
-    const uint32_t preMgcg   = RREG32(dev, regMgcg);
-    const uint32_t preCgcg   = RREG32(dev, regCgcg);
-    const uint32_t preCgcg3d = RREG32(dev, regCgcg3d);
+    WREG32(dev, cgttReg, rdna4pwr::gfx12_cgtt_mgcg_override(RREG32(dev, cgttReg), enable));
+    WREG32(dev, cgcgReg, rdna4pwr::gfx12_cgcg_cgls_ctrl(RREG32(dev, cgcgReg), enable));
+    WREG32(dev, cgcg3d,  rdna4pwr::gfx12_cgcg_cgls_ctrl(RREG32(dev, cgcg3d),  enable));
+    WREG32(dev, pollReg, rdna4pwr::gfx12_cp_rb_wptr_poll_cntl(RREG32(dev, pollReg)));
+    WREG32(dev, intReg,  rdna4pwr::gfx12_cp_int_cntl_idle(RREG32(dev, intReg), enable));
+    WREG32(dev, intR0,   rdna4pwr::gfx12_cp_int_cntl_idle(RREG32(dev, intR0),  enable));
 
-    const uint32_t nextMgcg = rdna4pwr::gfx12_cgtt_mgcg_override(preMgcg, enable);
-    if (nextMgcg != preMgcg) WREG32(dev, regMgcg, nextMgcg);
-
-    const uint32_t nextCgcg = rdna4pwr::gfx12_cgcg_cgls_ctrl(preCgcg, enable);
-    if (nextCgcg != preCgcg) WREG32(dev, regCgcg, nextCgcg);
-
-    const uint32_t nextCgcg3d = rdna4pwr::gfx12_cgcg_cgls_ctrl(preCgcg3d, enable);
-    if (nextCgcg3d != preCgcg3d) WREG32(dev, regCgcg3d, nextCgcg3d);
-
-    // Match upstream gfx_v12_0.c (torvalds/linux commit 851faa888a): CP_RB_WPTR_POLL_CNTL,
-    // CP_INT_CNTL, and SDMA*_RLC_CGCG_CTRL are programmed on enable only (never cleared on disable).
-    if (enable) {
-        const uint32_t prePoll = RREG32(dev, regPoll);
-        const uint32_t nextPoll = rdna4pwr::gfx12_cp_rb_wptr_poll_cntl(prePoll);
-        if (nextPoll != prePoll) WREG32(dev, regPoll, nextPoll);
-
-        const uint32_t preCpInt = RREG32(dev, regCpInt);
-        const uint32_t nextCpInt = rdna4pwr::gfx12_cp_int_cntl_idle(preCpInt, true);
-        if (nextCpInt != preCpInt) WREG32(dev, regCpInt, nextCpInt);
-
-        const uint32_t preSdma0 = RREG32(dev, regSdma0);
-        const uint32_t nextSdma0 = rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(preSdma0, true);
-        if (nextSdma0 != preSdma0) WREG32(dev, regSdma0, nextSdma0);
-
-        if (hasSdma1) {
-            const uint32_t preSdma1 = RREG32(dev, regSdma1);
-            const uint32_t nextSdma1 = rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(preSdma1, true);
-            if (nextSdma1 != preSdma1) WREG32(dev, regSdma1, nextSdma1);
+    if (dev.ip.isResolved(IPBlock::SDMA0, 0)) {
+        const uint32_t s0 = SOC15_REG_OFFSET_BIDX(dev, IPBlock::SDMA0, 0, 0x0055u);
+        WREG32(dev, s0, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(RREG32(dev, s0), enable));
+        if (includeSdma1) {
+            const uint32_t s1 = SOC15_REG_OFFSET_BIDX(dev, IPBlock::SDMA0, 0, 0x0655u);
+            WREG32(dev, s1, rdna4pwr::gfx12_sdma_rlc_cgcg_ctrl(RREG32(dev, s1), enable));
         }
     }
 
-    // gfx_v12_0_enable_gui_idle_interrupt: toggle CP_INT_CNTL_RING0 on both enable & disable.
-    const uint32_t preCpR0 = RREG32(dev, regCpR0);
-    const uint32_t nextCpR0 = rdna4pwr::gfx12_cp_int_cntl_idle(preCpR0, enable);
-    if (nextCpR0 != preCpR0) WREG32(dev, regCpR0, nextCpR0);
-
-    // 2. Exit RLC safe mode (upstream gfx_v12_0_unset_safe_mode).
-    rlc_exit_safe_mode(dev);
-
-    rlc.cg_enabled = enable;
-    RLC_LOG("clock_gating(%s): MGCG_OVERRIDE %#010x->%#010x CGCG_CTRL %#010x->%#010x CGCG_3D %#010x->%#010x (sdma1=%u)",
-            enable ? "on" : "off",
-            preMgcg, RREG32(dev, regMgcg),
-            preCgcg, RREG32(dev, regCgcg),
-            preCgcg3d, RREG32(dev, regCgcg3d),
-            hasSdma1 ? 1u : 0u);
+    (void)rlc_safe_mode(dev, false);
+    RLC_LOG("clock_gating: %s (sdma1=%u)", enable ? "enabled" : "disabled", includeSdma1 ? 1u : 0u);
     return kIOReturnSuccess;
-}
-
-void
-rlc_log_power_status(const DeviceContext &dev, const char *tag)
-{
-    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
-    const uint32_t grbm     = RREG32(dev, RLC_GC_REG(dev, GRBM_STATUS));
-    const uint32_t grbm2    = RREG32(dev, RLC_GC_REG(dev, GRBM_STATUS2));
-    const uint32_t cpf      = RREG32(dev, RLC_GC_REG(dev, CP_CPF_STATUS));
-    const uint32_t pgCntl   = RREG32(dev, RLC_GC_REG(dev, RLC_PG_CNTL));
-    const uint32_t staticPg = RREG32(dev, RLC_GC_REG(dev, RLC_STATIC_PG_STATUS));
-    const uint32_t gpm      = RREG32(dev, RLC_GC_REG(dev, RLC_GPM_STAT));
-    RLC_LOG("power_status[%s]: GRBM=%#010x GRBM2=%#010x CPF=%#010x PG_CNTL=%#010x STATIC_PG=%#010x GPM=%#010x",
-            tag ? tag : "?", grbm, grbm2, cpf, pgCntl, staticPg, gpm);
 }
 
 } // namespace amdgpu

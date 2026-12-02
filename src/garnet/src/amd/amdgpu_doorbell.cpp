@@ -1,18 +1,9 @@
-// Doorbell aperture bookkeeping.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-// Origin: doorbell_init from lemonade-sdk/mac-amdgpu dext/amdgpu/amdgpu_init.cpp
-// (MIT, 3bdeed2). Deviations: BAR2 presence is dev.bar2 != nullptr instead of a
-// DriverKit memory index, and the index map itself is now upstream amdgpu's
-// AMDGPU_NAVI10_DOORBELL_ASSIGNMENT rather than the reference's ad-hoc values
-// (see DoorbellIndex in amdgpu_ip.h for the unit conventions).
-//
-// Why the map changed in 0.0.18: the reference put the GFX ring at DWORD 0 and
-// "compute" at 0x200. DWORD 0 is KIQ's slot in every upstream map, and 0x200 is
-// exactly where SDMA0's doorbell lands once sdma_engine[0] = 0x100 is shifted
-// left by one — so the moment compute queues arrive, two engines share a slot.
-// Nothing collided in the stages 16/17 runs (GFX at 0, MES ring at 0x20, MES
-// aggregated at 0x100, SDMA at 0x200 — all distinct), so this is a correctness
-// fix ahead of compute queues, not a fix for an observed failure.
+// BAR2 doorbell aperture initialization and RDNA4 (soc24) doorbell index map
+// (matching Linux drivers/gpu/drm/amd/amdgpu/soc24.c + amdgpu_doorbell.h).
+
 #include "amdgpu_doorbell.h"
 #include "amdgpu_log.h"
 
@@ -20,46 +11,88 @@ namespace amdgpu {
 
 kern_return_t doorbell_init(DeviceContext &dev, DoorbellState &db) {
     if (!dev.bar2 || dev.bar2Size == 0) {
-        INIT_LOG("doorbell_init: BAR2 not mapped");
+        DOORBELL_LOG("BAR2 doorbell aperture not mapped");
         return kIOReturnNotReady;
     }
-    constexpr uint64_t kRDNA4DoorbellSize = 2 * 1024 * 1024;   // 2 MB
-    db.size = dev.bar2Size < kRDNA4DoorbellSize ? dev.bar2Size : kRDNA4DoorbellSize;
 
-    if (db.index.legacy_map) {
-        // The pre-0.0.18 assignment, verbatim, for A/B only.
-        db.index.gfx_ring0      = 0;
-        db.index.gfx_ring1      = 1;
-        db.index.sdma_engine[0] = 0x100;
-        db.index.sdma_engine[1] = 0x10A;
-        db.index.sdma_engine[2] = 0x114;
-        db.index.sdma_engine[3] = 0x11E;
-        db.index.ih             = 6;
-        db.index.mes_ring0      = 0x20;
-        db.index.mes_ring1      = 0x21;
-        for (uint32_t i = 0; i < 5; i++) db.index.mes_aggregated[i] = 0x100 + i;
-        db.index.max_assignment = 0x200;
+    const bool legacy = db.index.legacy_map;
+
+    db.base = dev.bar2Phys;
+    db.size = dev.bar2Size;
+
+    DoorbellIndex idx {};
+    idx.legacy_map = legacy;
+    if (legacy) {
+        idx.kiq                 = 0x000u;
+        idx.mec_ring0           = 0x008u;
+        for (uint32_t i = 0; i < 8u; ++i) idx.mec_ring[i] = 0x008u + i;
+        idx.gfx_ring0           = 0x000u;
+        idx.gfx_ring1           = 0x001u;
+        idx.sdma_engine[0]      = 0x002u;
+        idx.sdma_engine[1]      = 0x003u;
+        idx.sdma_engine[2]      = 0x004u;
+        idx.sdma_engine[3]      = 0x005u;
+        idx.sdma_doorbell_range = 8u;
+        idx.ih                  = 0x006u;
+        idx.mes_ring0           = 0x007u;
+        idx.mes_ring1           = 0x009u;
+        idx.compute             = 0x008u;
+        idx.userqueue_end       = 0x08Au;
+        idx.gfx_userqueue_start = 0x08Du;
+        idx.gfx_userqueue_end   = 0x0FFu;
+        idx.vcn_ring0_1         = 0x188u;
+        idx.max_assignment      = 0x190u << 1;
+    } else {
+        // soc24_init_doorbell_index (AMDGPU_NAVI10_DOORBELL_ASSIGNMENT):
+        // 64-bit QWORD slot indices; hardware dword index = slot << 1.
+        idx.kiq                 = 0x000u;
+        idx.mec_ring0           = 0x003u;
+        for (uint32_t i = 0; i < 8u; ++i) idx.mec_ring[i] = 0x003u + i;
+        idx.mes_ring0           = 0x00Bu;
+        idx.mes_ring1           = 0x00Cu;
+        idx.compute             = 0x00Du;
+        idx.userqueue_end       = 0x08Au;
+        idx.gfx_ring0           = 0x08Bu;
+        idx.gfx_ring1           = 0x08Cu;
+        idx.gfx_userqueue_start = 0x08Du;
+        idx.gfx_userqueue_end   = 0x0FFu;
+        idx.sdma_engine[0]      = 0x100u;
+        idx.sdma_engine[1]      = 0x10Au;
+        idx.sdma_engine[2]      = 0x114u;
+        idx.sdma_engine[3]      = 0x11Eu;
+        idx.sdma_doorbell_range = 20u;
+        idx.mes_aggregated[0]   = 0x140u;
+        idx.mes_aggregated[1]   = 0x142u;
+        idx.mes_aggregated[2]   = 0x144u;
+        idx.mes_aggregated[3]   = 0x146u;
+        idx.mes_aggregated[4]   = 0x148u;
+        idx.ih                  = 0x178u;
+        idx.vcn_ring0_1         = 0x188u;
+        idx.max_assignment      = 0x190u << 1;
     }
-    // else: the DoorbellIndex defaults are already the Navi10 map.
 
-    const uint32_t max_by_size = static_cast<uint32_t>(db.size / sizeof(uint32_t));
-    const uint32_t max_by_idx  = db.index.max_assignment + 1;
-    db.num_kernel_doorbells = (max_by_size < max_by_idx) ? max_by_size : max_by_idx;
-    db.num_kernel_doorbells += 0x400;
+    const uint64_t requiredBytes = (static_cast<uint64_t>(idx.max_assignment) + 2ull) * 4ull;
+    if (dev.bar2Size < requiredBytes) {
+        DOORBELL_LOG("BAR2 size %#llx too small (need %#llx)",
+                     static_cast<unsigned long long>(dev.bar2Size),
+                     static_cast<unsigned long long>(requiredBytes));
+        return kIOReturnNoSpace;
+    }
 
-    INIT_LOG("doorbell_init: BAR2 %llu KiB, size=%llu num_kernel=%u max_idx=%#x (%s map)",
-             (unsigned long long)(dev.bar2Size >> 10), (unsigned long long)db.size,
-             db.num_kernel_doorbells, db.index.max_assignment,
-             db.index.legacy_map ? "legacy 0.0.17" : "upstream Navi10");
-    INIT_LOG("doorbell_init: kiq=%#x mec0=%#x mes0=%#x uq=[%#x..%#x] | gfx0=%#x gfx_uq_end=%#x | "
-             "sdma0=%#x(dw %#x) ih=%#x | mes_aggregated=%#x,%#x,%#x,%#x,%#x",
-             db.index.kiq, db.index.mec_ring[0], db.index.mes_ring0,
-             db.index.userqueue_start, db.index.userqueue_end,
-             db.index.gfx_ring0, db.index.gfx_userqueue_end,
-             db.index.sdma_engine[0], db.index.sdma_engine[0] << 1, db.index.ih,
-             db.index.mes_aggregated[0], db.index.mes_aggregated[1],
-             db.index.mes_aggregated[2], db.index.mes_aggregated[3],
-             db.index.mes_aggregated[4]);
+    db.index = idx;
+    const uint64_t maxBar2Dwords = dev.bar2Size / 4ull;
+    uint32_t kernelCount = idx.max_assignment + 1u;
+    if (static_cast<uint64_t>(kernelCount) > maxBar2Dwords) {
+        kernelCount = static_cast<uint32_t>(maxBar2Dwords);
+    }
+    db.num_kernel_doorbells = kernelCount;
+    dev.doorbell = db;
+
+    DOORBELL_LOG("ready: bar2Phys=%#llx size=%#llx kernel_doorbells=%u (%s)",
+                 static_cast<unsigned long long>(db.base),
+                 static_cast<unsigned long long>(db.size),
+                 db.num_kernel_doorbells,
+                 legacy ? "legacy" : "soc24");
     return kIOReturnSuccess;
 }
 

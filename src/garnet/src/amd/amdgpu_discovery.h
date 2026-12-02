@@ -1,15 +1,21 @@
-//
-//  amdgpu_discovery.h — fills mac-amdgpu's IPBaseTable from our on-die IP
-//  discovery parser (RDNA4FB's IpDiscovery). Replaces the reference's own
-//  discovery reader (amdgpu_discovery.cpp), which we don't need.
-//
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+// Portions adapted from lemonade-sdk/mac-amdgpu (dext/amdgpu/amdgpu_discovery.h,
+// commit 99f17badeb85d1596ed0487993d09d05fa812fa5):
+//   Copyright (c) 2026 Geramy Loveless (MIT License)
+
 #pragma once
+
 #include "amdgpu_ip.h"
-#include "../ipdiscovery.hpp"
+#include "ipdiscovery.hpp"
 
 namespace amdgpu {
-// Returns true when every block the bring-up needs (GC, MP0, MP1, MMHUB,
-// OSSSYS, HDP, SDMA0, NBIO) resolved. SDMA1 and GMC are optional.
-bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &table, IpDiscovery::VcnInfo &video);
-const char *ip_block_name(IPBlock b);
-}
+
+// Populates IPBaseTable and optional VCN 5.0.0 topology from a validated
+// IpDiscovery instance. Returns false if any required graphics/bring-up IP
+// block is missing. Optional blocks (THM, SMUIO, DMU, UMC, VCN) never fail
+// graphics bring-up when absent or malformed.
+bool fill_ip_base_table(const IpDiscovery &disc, IPBaseTable &out,
+                        IpDiscovery::VcnInfo &vcnOut);
+
+} // namespace amdgpu

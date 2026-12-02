@@ -1,122 +1,200 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Firmware payload validation and lazy PSP staging for active RDNA4 ASICs.
+
 #include "fw_loader.h"
-#include "amdgpu_ucode_extract.h"
 #include "amdgpu_log.h"
+#include "amdgpu_ucode_extract.h"
 #include "../fw/fw_table.h"
+
+#include <string.h>
 
 namespace amdgpu {
 
-kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &st) {
-    st = {};
-    const auto reject = [&st](kern_return_t error) {
-        st = {};
-        return error;
-    };
-    struct Plan { FwId id; uint64_t host; const char *what; uint32_t required[4]; };
-    const Plan plans[] = {
-        { FwId::SMU,        kHostFwIPBase + PSPGfxFwType::SMU, "smu",
-          { PSPGfxFwType::SMU } },
-        { FwId::GC_IMU,     kHostFwFile_IMU, "imu",
-          { PSPGfxFwType::IMU_I, PSPGfxFwType::IMU_D } },
-        // RLC subcomponents with zero sizes are legitimately absent; RLC_G is mandatory.
-        { FwId::GC_RLC,     kHostFwFile_RLC, "rlc", { PSPGfxFwType::RLC_G } },
-        { FwId::GC_PFP,     kHostFwFile_CP_PFP, "pfp",
-          { PSPGfxFwType::RS64_PFP, PSPGfxFwType::RS64_PFP_P0 } },
-        { FwId::GC_ME,      kHostFwFile_CP_ME, "me",
-          { PSPGfxFwType::RS64_ME, PSPGfxFwType::RS64_ME_P0 } },
-        { FwId::GC_MEC,     kHostFwFile_CP_MEC, "mec",
-          { PSPGfxFwType::RS64_MEC, PSPGfxFwType::RS64_MEC_P0, PSPGfxFwType::RS64_MEC_P1 } },
-        { FwId::GC_UNI_MES, kHostFwFile_MES_UNI, "uni_mes",
+namespace {
+
+struct RequiredSpec {
+    FwId        id;
+    uint64_t    hostType;
+    const char *label;
+    uint32_t    reqCount;
+    uint32_t    reqTypes[4];
+};
+
+bool has_type_in(const UcodePayload *arr, uint32_t n, uint32_t fwType) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (arr[i].fw_type == fwType) return true;
+    }
+    return false;
+}
+
+bool append_entry(FwLoaderState &dst, uint32_t fwType, const uint8_t *src, uint32_t size) {
+    if (dst.count >= kFwLoaderMaxEntries || src == nullptr || size == 0u) return false;
+    FwPayloadEntry &e = dst.entries[dst.count++];
+    e.fw_type = fwType;
+    e.src     = src;
+    e.size    = size;
+    e.mc      = 0;
+    e.staged  = false;
+    return true;
+}
+
+} // anonymous namespace
+
+kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &state) {
+    // Always clear state first so a failed re-prepare never leaks prior entries.
+    state = FwLoaderState {};
+
+    const RequiredSpec required[] = {
+        { FwId::SMU,        0x100u + PSPGfxFwType::SMU, "smu", 1u,
+          { PSPGfxFwType::SMU, 0u, 0u, 0u } },
+        { FwId::GC_IMU,     kHostFwFile_IMU,            "imu", 2u,
+          { PSPGfxFwType::IMU_I, PSPGfxFwType::IMU_D, 0u, 0u } },
+        { FwId::GC_RLC,     kHostFwFile_RLC,            "rlc", 1u,
+          { PSPGfxFwType::RLC_G, 0u, 0u, 0u } },
+        { FwId::GC_PFP,     kHostFwFile_CP_PFP,         "pfp", 2u,
+          { PSPGfxFwType::RS64_PFP, PSPGfxFwType::RS64_PFP_P0, 0u, 0u } },
+        { FwId::GC_ME,      kHostFwFile_CP_ME,          "me",  2u,
+          { PSPGfxFwType::RS64_ME, PSPGfxFwType::RS64_ME_P0, 0u, 0u } },
+        { FwId::GC_MEC,     kHostFwFile_CP_MEC,         "mec", 3u,
+          { PSPGfxFwType::RS64_MEC, PSPGfxFwType::RS64_MEC_P0, PSPGfxFwType::RS64_MEC_P1, 0u } },
+        { FwId::GC_UNI_MES, kHostFwFile_MES_UNI,        "mes", 4u,
           { PSPGfxFwType::CP_MES, PSPGfxFwType::CP_MES_DATA,
             PSPGfxFwType::CP_MES_KIQ, PSPGfxFwType::MES_KIQ_STACK } },
-        { FwId::SDMA,       kHostFwFile_SDMA, "sdma", { PSPGfxFwType::SDMA_UCODE_TH0 } },
+        { FwId::SDMA,       kHostFwFile_SDMA,           "sdma", 1u,
+          { PSPGfxFwType::SDMA_UCODE_TH0, 0u, 0u, 0u } },
     };
-    for (const Plan &pl : plans) {
-        const FwBlob *b = fw_get(pl.id);
-        if (!b || !b->data || b->size == 0) {
-            UCODE_LOG("loader: required blob %s missing", pl.what);
-            return reject(kIOReturnNotFound);
+
+    FwLoaderState staged {};
+    staged.dev = &dev;
+    staged.psp = &psp;
+
+    for (const RequiredSpec &spec : required) {
+        const FwBlob *blob = fw_get(spec.id);
+        if (!blob || !blob->data || blob->size == 0u) {
+            UCODE_LOG("fw_loader: missing required blob %s", spec.label);
+            return kIOReturnNotFound;
         }
-        UcodePayload out[kMaxUcodePayloadsPerFile];
-        uint32_t n = amdgpu_ucode_extract(pl.host, b->data, b->size, out);
-        if (n == 0 || n > kMaxUcodePayloadsPerFile || n > FwLoaderState::kMaxEntries - st.count) {
-            UCODE_LOG("loader: %s (%s, %llu B): invalid payload count %u", pl.what, b->name,
-                      (unsigned long long)b->size, n);
-            return reject(kIOReturnBadArgument);
+
+        UcodePayload payloads[kMaxUcodePayloadsPerFile] = {};
+        const uint32_t n = amdgpu_ucode_extract(spec.hostType, blob->data, blob->size, payloads);
+        if (n == 0u || n > kMaxUcodePayloadsPerFile) {
+            UCODE_LOG("fw_loader: %s (%s, %llu B) extract failed",
+                      spec.label, blob->name ? blob->name : "?",
+                      static_cast<unsigned long long>(blob->size));
+            return kIOReturnBadArgument;
         }
-        for (uint32_t i = 0; i < n; i++) {
-            if (out[i].size_bytes == 0 || (uint64_t)out[i].offset_bytes + out[i].size_bytes > b->size) {
-                UCODE_LOG("loader: %s payload type %u empty or out of bounds", pl.what, out[i].fw_type);
-                return reject(kIOReturnBadArgument);
+
+        for (uint32_t r = 0; r < spec.reqCount; ++r) {
+            if (!has_type_in(payloads, n, spec.reqTypes[r])) {
+                UCODE_LOG("fw_loader: %s missing required sub-payload type %u",
+                          spec.label, spec.reqTypes[r]);
+                return kIOReturnBadArgument;
             }
-            FwLoaderState::Entry &e = st.entries[st.count++];
-            e.fw_type = out[i].fw_type; e.src = b->data + out[i].offset_bytes; e.size = out[i].size_bytes;
-            e.mc = 0; e.staged = false; e.blob = b->name;
-            UCODE_LOG("loader: %-8s type %3u  %7u bytes @+%u", pl.what, e.fw_type, e.size, out[i].offset_bytes);
         }
-        for (uint32_t type : pl.required) {
-            if (type && !fw_loader_find(st, type)) {
-                UCODE_LOG("loader: %s missing required payload type %u", pl.what, type);
-                return reject(kIOReturnBadArgument);
+
+        for (uint32_t i = 0; i < n; ++i) {
+            const UcodePayload &p = payloads[i];
+            if (p.size_bytes == 0u || p.offset_bytes > blob->size ||
+                p.size_bytes > blob->size - p.offset_bytes) {
+                UCODE_LOG("fw_loader: %s payload type %u out of bounds", spec.label, p.fw_type);
+                return kIOReturnBadArgument;
             }
-        }
-    }
-    // Optional shared DCN4 DAL DMUB payload (used only when garnet-dmcub-fw=1).
-    if (const FwBlob *dmub = fw_get(FwId::DCN_DMUB); dmub && dmub->data && dmub->size > 0) {
-        UcodePayload out[kMaxUcodePayloadsPerFile];
-        uint32_t n = amdgpu_ucode_extract(kHostFwFile_DCN_DMUB, dmub->data, dmub->size, out);
-        if (n > 0 && st.count < FwLoaderState::kMaxEntries &&
-            out[0].size_bytes > 0 &&
-            (uint64_t)out[0].offset_bytes + out[0].size_bytes <= dmub->size) {
-            FwLoaderState::Entry &e = st.entries[st.count++];
-            e.fw_type = out[0].fw_type; e.src = dmub->data + out[0].offset_bytes; e.size = out[0].size_bytes;
-            e.mc = 0; e.staged = false; e.blob = dmub->name;
-            st.dmubPresent = true;
-            UCODE_LOG("loader: dcn_dmub type %3u  %7u bytes @+%u", e.fw_type, e.size, out[0].offset_bytes);
-        }
-    }
-    constexpr uint32_t vcnTypes[] = {PSPGfxFwType::VCN, PSPGfxFwType::VCN1};
-    const uint32_t activeVcn = dev.vcnDiscovery.activeMask;
-    if (activeVcn && !(activeVcn & ~0x3u)) {
-        const FwBlob *blob = fw_get(FwId::VCN);
-        VcnFirmware firmware {};
-        if (blob && vcn_firmware_parse(blob->data, blob->size, firmware)) {
-            st.vcnVersion = firmware.version;
-            for (uint32_t instance = 0; instance < sizeof(vcnTypes) / sizeof(vcnTypes[0]); ++instance) {
-                if (!(activeVcn & (1u << instance))) continue;
-                if (st.count >= FwLoaderState::kMaxEntries) return reject(kIOReturnNoSpace);
-                st.entries[st.count++] = {vcnTypes[instance], firmware.payload, firmware.size,
-                                          0, false, blob->name};
+            if (!append_entry(staged, p.fw_type, blob->data + p.offset_bytes, p.size_bytes)) {
+                return kIOReturnNoSpace;
             }
         }
     }
-    st.dev = &dev; st.psp = &psp;
-    st.smuPresent = st.imuPresent = st.rlcPresent = st.cpPresent = st.mesPresent = st.sdmaPresent = true;
-    psp.fwBufBumpOffset = 0;    // a successful re-run re-stages everything from the start of fw_buf
-    UCODE_LOG("loader: %u payloads ready (smu %d imu %d rlc %d cp %d mes %d sdma %d dmub %d)", st.count,
-              st.smuPresent, st.imuPresent, st.rlcPresent, st.cpPresent, st.mesPresent, st.sdmaPresent, st.dmubPresent);
+
+    // Optional DCN 4.01 DMCUB firmware: invalid or missing blob is skipped non-fatally.
+    if (const FwBlob *dmub = fw_get(FwId::DCN_DMUB); dmub && dmub->data && dmub->size > 0u) {
+        UcodePayload dmubPayloads[kMaxUcodePayloadsPerFile] = {};
+        const uint32_t n = amdgpu_ucode_extract(kHostFwFile_DCN_DMUB, dmub->data, dmub->size, dmubPayloads);
+        if (n == 1u && dmubPayloads[0].fw_type == PSPGfxFwType::DMUB) {
+            if (append_entry(staged, dmubPayloads[0].fw_type,
+                             dmub->data + dmubPayloads[0].offset_bytes,
+                             dmubPayloads[0].size_bytes)) {
+                staged.dmubPresent = true;
+            }
+        }
+    }
+
+    // Optional VCN 5.0.0 firmware: emit per-instance payload types for discovered active instances.
+    if (const FwBlob *vcn = fw_get(FwId::VCN); vcn && vcn->data && vcn->size > 0u) {
+        VcnFirmware parsed {};
+        if (vcn_firmware_parse(vcn->data, vcn->size, parsed)) {
+            const uint32_t activeMask = dev.vcnDiscovery.activeMask;
+            bool ok = true;
+            if ((activeMask & (1u << 0)) != 0u) {
+                ok = ok && append_entry(staged, PSPGfxFwType::VCN, parsed.payload, parsed.size);
+            }
+            if ((activeMask & (1u << 1)) != 0u) {
+                ok = ok && append_entry(staged, PSPGfxFwType::VCN1, parsed.payload, parsed.size);
+            }
+            if (ok) {
+                staged.vcnVersion = parsed.version;
+            }
+        }
+    }
+
+    staged.smuPresent  = true;
+    staged.imuPresent  = true;
+    staged.rlcPresent  = true;
+    staged.cpPresent   = true;
+    staged.mesPresent  = true;
+    staged.sdmaPresent = true;
+
+    // Reset PSP bump pointer only after all required payloads validate cleanly.
+    psp.fwBufBumpOffset = 0;
+    state = staged;
+
+    UCODE_LOG("fw_loader: %u payloads ready (dmub=%d vcn=%#x)",
+              state.count, state.dmubPresent ? 1 : 0, state.vcnVersion);
     return kIOReturnSuccess;
 }
 
-const FwLoaderState::Entry *fw_loader_find(const FwLoaderState &st, uint32_t fw_type) {
-    for (uint32_t i = 0; i < st.count; i++) if (st.entries[i].fw_type == fw_type) return &st.entries[i];
+const FwPayloadEntry *fw_loader_find(const FwLoaderState &state, uint32_t fw_type) {
+    for (uint32_t i = 0; i < state.count; ++i) {
+        if (state.entries[i].fw_type == fw_type) return &state.entries[i];
+    }
     return nullptr;
 }
 
-static kern_return_t get_payload(void *ctx, uint32_t fw_type, uint64_t &out_bus_addr, uint32_t &out_size) {
-    FwLoaderState &st = *static_cast<FwLoaderState *>(ctx);
-    FwLoaderState::Entry *e = const_cast<FwLoaderState::Entry *>(fw_loader_find(st, fw_type));
-    if (!e) return kIOReturnUnsupported;                       // "not present" -> skipped by the caller
-    if (!e->staged) {
-        kern_return_t r = psp_fw_buf_stage(*st.dev, *st.psp, e->src, e->size, &e->mc);
-        if (r != kIOReturnSuccess) { UCODE_LOG("loader: staging type %u (%u B) failed kr=%#x", fw_type, e->size, r); return r; }
-        e->staged = true;
+static kern_return_t fw_loader_get_payload_cb(void *rawCtx, uint32_t fw_type,
+                                              uint64_t &out_bus, uint32_t &out_size) {
+    auto *state = static_cast<FwLoaderState *>(rawCtx);
+    if (!state || !state->dev || !state->psp) return kIOReturnUnsupported;
+    FwPayloadEntry *found = nullptr;
+    for (uint32_t i = 0; i < state->count; ++i) {
+        if (state->entries[i].fw_type == fw_type) {
+            found = &state->entries[i];
+            break;
+        }
     }
-    out_bus_addr = e->mc; out_size = e->size;
+    if (!found || !found->src || found->size == 0u) return kIOReturnUnsupported;
+
+    if (!found->staged) {
+        uint64_t stagedMc = 0;
+        const kern_return_t r = psp_fw_buf_stage(*state->dev, *state->psp, found->src, found->size, &stagedMc);
+        if (r != kIOReturnSuccess) {
+            UCODE_LOG("fw_loader: staging type %u (%u B) failed kr=%#x",
+                      fw_type, found->size, static_cast<unsigned>(r));
+            return r;
+        }
+        found->mc     = stagedMc;
+        found->staged = true;
+    }
+    out_bus  = found->mc;
+    out_size = found->size;
     return kIOReturnSuccess;
 }
 
-FirmwareLoader fw_loader_make(FwLoaderState &st) {
-    FirmwareLoader l; l.fn = &get_payload; l.ctx = &st; return l;
+FirmwareLoader fw_loader_make(FwLoaderState &state) {
+    FirmwareLoader loader {};
+    loader.ctx = &state;
+    loader.fn  = &fw_loader_get_payload_cb;
+    return loader;
 }
 
 } // namespace amdgpu

@@ -307,7 +307,7 @@ $(SCANOUT_FULL_TEST): scanout_full_test.cpp $(SRC)/dcn/scanout_full.h $(SRC)/dcn
 gfx-golden: $(BUILD)/gfx_golden_test
 	$<
 
-NATIVE_S2_DAL_SRCS := native_s2_dal_test.cpp $(SRC)/amd/smu_dal.cpp $(SRC)/amd/smu_v14_0.cpp $(SRC)/amd/garnet_compute_power.cpp
+NATIVE_S2_DAL_SRCS := native_s2_dal_test.cpp $(SRC)/amd/smu_dal.cpp $(SRC)/amd/smu_v14_0.cpp $(SRC)/amd/smu_v14_0_power.cpp $(SRC)/amd/garnet_compute_power.cpp
 $(NATIVE_S2_DAL_TEST): $(NATIVE_S2_DAL_SRCS) garnet_version_check.h $(SRC)/GarnetNativeABI.h \
   $(SRC)/dcn/dcn.hpp $(wildcard $(SRC)/amd/*.h dalshim/*/*.h) Makefile | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread $(NATIVE_S2_DAL_SRCS) -o $@
