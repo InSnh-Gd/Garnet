@@ -1,48 +1,12 @@
-Third-party and predecessor licence texts for code this project adapts,
-vendors, or links against. The project's own licence is in the top-level
-LICENSE file.
-
-==========================================================================
-RDNA4FB (BSD 3-Clause)  https://github.com/somestupidgirl/RDNA4FB
-src/garnet/src/ipdiscovery.{hpp,cpp} are derived from RDNA4FB (including
-the historical 7aa397b522e335ed5607f601a64e4a3a401dfa9a reference); the kext
-reuses its approach to BAR5 mapping, indirect VRAM access, and on-die IP
-discovery.
-==========================================================================
-BSD 3-Clause License
-
-Copyright (c) 2026 Sunneva N. Mariu <sunnevanattsol@gmail.com>
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+Third-party licence texts and redistribution notices for upstream components
+that Garnet adapts, vendors, builds, or dynamically loads. Garnet's own licence
+is the MIT License in the top-level LICENSE file; upstream and community
+research credits are listed in ACKNOWLEDGMENTS.md.
 
 ==========================================================================
 mac-amdgpu (MIT)  https://github.com/lemonade-sdk/mac-amdgpu
-The GPU IP-block bring-up sequences in src/garnet/src/amd are derived from
-it.
+The RDNA 4 GPU IP-block bring-up sequences in src/garnet/src/amd/ are ported
+from this upstream MIT project to x86_64 IOKit.
 ==========================================================================
 MIT License
 
@@ -68,11 +32,11 @@ SOFTWARE.
 
 ==========================================================================
 Linux amdgpu register headers (MIT, Copyright Advanced Micro Devices, Inc.)
-src/dcn41/dcn41_regs.h and the register tables under src/garnet/src/amd
-are generated from or cross-checked against the register headers of the
-Linux kernel's drivers/gpu/drm/amd (the asic_reg headers carry the MIT
-licence below). The Linux driver sources themselves (GPL-2.0) are used as
-documentation only and are not copied.
+src/dcn41/dcn41_regs.h, src/garnet/src/ipdiscovery.{hpp,cpp}, and the register
+tables under src/garnet/src/amd/ are generated from or cross-checked against
+the MIT-licensed register headers of the Linux kernel's drivers/gpu/drm/amd.
+The Linux driver sources themselves (GPL-2.0) are used as documentation only
+and are not copied.
 ==========================================================================
 Copyright (c) Advanced Micro Devices, Inc.
 
@@ -191,7 +155,8 @@ THE SOFTWARE.
 Mesa RADV Darwin (MIT)  https://github.com/InSnh-Gd/mesa
 Branch: garnet-radv-darwin-v27-hardened. Based on https://gitlab.freedesktop.org/mesa/mesa.
 The build revision is listed in deps/deps.lock. Garnet includes MIT-licensed
-host tests in tests/radv/ and builds RADV from the external checkout.
+host tests in tests/radv/ and builds RADV (with ACO and upstream MIT libdrm /
+DRM UAPI headers) from the external checkout.
 ==========================================================================
 
 ==========================================================================
@@ -218,6 +183,32 @@ LGPL-3.0 Section 4 Compliance and Corresponding-Source Notice:
   GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib with an
   interface-compatible version.
 ==========================================================================
+
+==========================================================================
+Khronos Vulkan-Loader & SPIRV-Tools (Apache-2.0)
+https://github.com/KhronosGroup/Vulkan-Loader
+https://github.com/KhronosGroup/SPIRV-Tools
+
+Release builds optionally package thin x86_64 libvulkan.1.dylib built from
+upstream KhronosGroup/Vulkan-Loader via tools/rdna4/build-vulkan-loader.sh
+(no Khronos source code is vendored in this repository). SPIRV-Tools is used
+for offline shader validation and disassembly.
+==========================================================================
+Copyright (c) The Khronos Group Inc.
+Copyright (c) Valve Corporation
+Copyright (c) LunarG, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 
 ==========================================================================
 AMFIAnchor (BSD 3-Clause)  https://github.com/b00t0x/AMFIAnchor
@@ -297,96 +288,4 @@ conflicts with the conditions of the GPLv2, you may retroactively and
 prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
-==========================================================================
-
-==========================================================================
-Cobalt64 / Navi48-MacOS (MIT and BSD 3-Clause)
-https://github.com/Almosst-DEV/Cobalt64
-Predecessor attribution for surviving derived files across src/garnet/,
-src/garnet-accel/, src/garnet-metal/, src/dcn41/, and tools/ during Garnet's
-transition to a standalone implementation. Repository-wide derived files
-carry the MIT notice below; surviving predecessor files in src/garnet/ also
-retain the BSD 3-Clause notice below (matching src/garnet/LICENSE).
-==========================================================================
-MIT License
-
-Copyright (c) 2026 Navi48-MacOS contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-BSD 3-Clause License
-
-Copyright (c) 2026 the Navi48 project
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-==========================================================================
-
-==========================================================================
-H-Sami Navi 44 fork (MIT)
-Predecessor MIT attribution for surviving Navi 44 per-chip ASIC-table and
-glossary files (src/garnet/src/amd/amdgpu_asic.{h,cpp},
-src/garnet/tests/asic_rdna4_test.cpp, and GLOSSARY.md) contributed via
-H-Sami's Navi 44 fork of Cobalt64.
-==========================================================================
-MIT License
-
-Copyright (c) 2026 H-Sami
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ==========================================================================

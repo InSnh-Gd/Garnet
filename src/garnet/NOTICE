@@ -1,28 +1,28 @@
 Garnet — native macOS GPU and display driver for AMD RDNA 4 (Navi 44 / Navi 48) on x86_64 macOS.
 
-This kernel extension reuses and adapts code from the following upstream and
-predecessor projects, with thanks:
-
-* RDNA4FB (BSD 3-Clause, Copyright (c) 2026 Sunneva N. Mariu / somestupidgirl)
-  https://github.com/somestupidgirl/RDNA4FB
-  - src/ipdiscovery.{hpp,cpp} are derived from RDNA4FB under its BSD 3-Clause
-    license.
-  - The BAR5 register-mapping, indirect-VRAM (MM_INDEX/MM_DATA), on-die IP
-    discovery, and read-only PSP/SMU survey techniques are adapted from it.
+This kernel extension is licensed under the MIT License in the top-level
+LICENSE file and incorporates or ports the following upstream third-party
+components:
 
 * mac-amdgpu (MIT, Copyright (c) 2026 Geramy Loveless / lemonade-sdk)
   https://github.com/lemonade-sdk/mac-amdgpu
-  - The IP-block bring-up sequences under src/amd/ (gfx/gmc/psp/smu/sdma/mes/ih
-    v12/v14/v7) are derived from this project, which proved full Navi 48
-    bring-up on macOS (Apple Silicon / DriverKit).
+  - The RDNA 4 IP-block bring-up sequences under src/amd/ (gfx/gmc/psp/smu/
+    sdma/mes/ih/cp/rlc/imu) are ported to x86_64 IOKit from this upstream
+    MIT project.
 
-* Additional third-party and predecessor components in src/garnet/ — including
-  AMD DML2.1 (src/dcn/dml21/, MIT), LLVM compiler-rt softfloat builtins
-  (src/dcn/softfloat/, Apache-2.0 WITH LLVM-exception), and surviving
-  predecessor files from Cobalt64 (Navi48-MacOS) and H-Sami — are documented
-  with full license texts in ../../third-party/THIRD-PARTY-LICENSES.txt.
+* AMD open-source hardware definitions and DML2.1 (MIT, Advanced Micro Devices, Inc.)
+  - Register definitions under src/amd/ and src/dcn41/dcn41_regs.h follow
+    AMD's MIT-licensed Linux amdgpu asic_reg headers.
+  - src/dcn/dml21/ vendors AMD's MIT-licensed DCN 4.01 DML2.1 solver.
+
+* LLVM compiler-rt builtins (Apache-2.0 WITH LLVM-exception)
+  - src/dcn/softfloat/ vendors minimal single- and double-precision IEEE-754
+    soft-float builtins from llvm-project compiler-rt/lib/builtins.
 
 Register semantics are cross-checked against the Linux amdgpu driver
-(drivers/gpu/drm/amd/amdgpu, GPL-2.0), used as documentation/reference only;
-no GPL code is copied into this permissively licensed kext. Only AMD's
-MIT-licensed register headers and DML2.1 solver files are reused.
+(drivers/gpu/drm/amd/amdgpu, GPL-2.0), used as hardware documentation only;
+no GPL code is copied into this permissively licensed kext.
+
+Full third-party license texts and redistribution notices are in
+../../third-party/THIRD-PARTY-LICENSES.txt. Upstream and community research
+credits are in ../../ACKNOWLEDGMENTS.md.
