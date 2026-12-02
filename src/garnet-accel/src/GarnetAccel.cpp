@@ -32,16 +32,16 @@
 #define GARNET_R_IOGraphicsAccelerator2_273 IOAccelEventMachine2 *
 #define GARNET_R_IOGraphicsAccelerator2_307 IOAccelTask *
 #define GARNET_R_IOGraphicsAccelerator2_310 void
-#define GARNET_R_IOGraphicsAccelerator2_312 IOReturn
+#define GARNET_R_IOGraphicsAccelerator2_312 bool
 #define GARNET_R_IOGraphicsAccelerator2_313 void
 #define GARNET_R_IOGraphicsAccelerator2_314 IOAccelTask *
 #define GARNET_R_IOGraphicsAccelerator2_320 IOAccelDisplayMachine *
 #define GARNET_R_IOGraphicsAccelerator2_322 IOAccelSharedUserClient2 *
-#define GARNET_R_IOGraphicsAccelerator2_324 IOAccelGLContext2 *
-#define GARNET_R_IOGraphicsAccelerator2_325 IOAccelCLContext2 *
-#define GARNET_R_IOGraphicsAccelerator2_326 IOAccelSurface *
+#define GARNET_R_IOGraphicsAccelerator2_324 void *
+#define GARNET_R_IOGraphicsAccelerator2_325 void *
+#define GARNET_R_IOGraphicsAccelerator2_326 void *
 #define GARNET_R_IOGraphicsAccelerator2_327 IOAccel2DContext2 *
-#define GARNET_R_IOGraphicsAccelerator2_328 IOAccelVideoContext2 *
+#define GARNET_R_IOGraphicsAccelerator2_328 void *
 #define GARNET_R_IOGraphicsAccelerator2_329 IOAccelDisplayPipe *
 #define GARNET_R_IOGraphicsAccelerator2_332 IOAccelSysMemory *
 #define GARNET_R_IOGraphicsAccelerator2_333 IOAccelVidMemory *
@@ -50,8 +50,17 @@
 #define GARNET_R_IOGraphicsAccelerator2_348 IOAccelCommandQueue *
 
 #define GARNET_R_IOAccelEventMachine2_35    bool
+#define GARNET_R_IOAccelEventMachine2_72    void
+#define GARNET_R_IOAccelEventMachine2_73    void
+#define GARNET_R_IOAccelEventMachineFast2_84 void
+#define GARNET_R_IOAccelEventMachineFast2_85 void
+#define GARNET_R_IOAccelEventMachineFast2_86 bool
+#define GARNET_R_IOAccelEventMachineFast2_87 void
 #define GARNET_R_IOAccelDisplayMachine_269  bool
 #define GARNET_R_IOAccelDisplayMachine_270  bool
+#define GARNET_R_IOAccelDisplayPipe_267     IOReturn
+#define GARNET_R_IOAccelDisplayPipe_278     bool
+#define GARNET_R_IOAccelDisplayPipe_279     IOReturn
 #define GARNET_R_IOAccelMemoryMap_46        bool
 #define GARNET_R_IOAccelMemoryMap_47        bool
 #define GARNET_R_IOAccelMemoryMap_48        bool
@@ -84,6 +93,9 @@ static inline R garnet_from_u64(uint64_t v) {
         return static_cast<R>(v);
     }
 }
+
+template <>
+inline void garnet_from_u64<void>(uint64_t) {}
 
 static inline bool garnet_aux_killed() {
     uint32_t v = 1u;
@@ -153,16 +165,16 @@ public:
     virtual IOAccelEventMachine2 *newEventMachine() override;
     virtual IOAccelTask *createUserGPUTask() override;
     virtual void populateAccelConfig(IOAccelConfig *cfg) override;
-    virtual IOReturn configureDevice(IOPCIDevice *pci) override;
+    virtual bool configureDevice(IOPCIDevice *pci) override;
     virtual void teardownDevice(IOPCIDevice *pci) override;
     virtual IOAccelTask *createKernelGPUTask() override;
     virtual IOAccelDisplayMachine *newDisplayMachine() override;
     virtual IOAccelSharedUserClient2 *newSharedUserClient() override;
-    virtual IOAccelGLContext2 *newGLContext() override;
-    virtual IOAccelCLContext2 *newCLContext() override;
-    virtual IOAccelSurface *newSurface() override;
+    virtual void *newGLContext() override;
+    virtual void *newCLContext() override;
+    virtual void *newSurface() override;
     virtual IOAccel2DContext2 *new2DContext() override;
-    virtual IOAccelVideoContext2 *newVideoContext() override;
+    virtual void *newVideoContext() override;
     virtual IOAccelDisplayPipe *newDisplayPipe() override;
     virtual IOAccelSysMemory *newSysMemory() override;
     virtual IOAccelVidMemory *newVidMemory() override;
@@ -667,10 +679,12 @@ void GarnetAccelerator::free() {
     IOGraphicsAccelerator2::free();
 }
 
-IOReturn GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
-    if (garnet_aux_killed() || !gOps) return kIOReturnUnsupported;
-    void *ctx = gOps->device_open(this, pci);
-    if (!ctx) return kIOReturnNoDevice;
+bool GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
+    if (garnet_aux_killed() || !gOps) return false;
+    if (fCtx) return true;
+    void *prov = pci ? static_cast<void *>(pci) : static_cast<void *>(getProvider());
+    void *ctx = gOps->device_open(this, prov);
+    if (!ctx) return false;
 
     fCtx = ctx;
     gCtx = ctx;
@@ -679,7 +693,7 @@ IOReturn GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
     fStampVA = gOps->stamp_va(ctx);
     garnet_trace(GARNET_TR_DEVICE_OPEN, reinterpret_cast<uintptr_t>(ctx),
                  reinterpret_cast<uintptr_t>(fStampVA));
-    return kIOReturnSuccess;
+    return true;
 }
 
 void GarnetAccelerator::teardownDevice(IOPCIDevice *pci) {
@@ -831,22 +845,22 @@ IOAccel2DContext2 *GarnetAccelerator::new2DContext() {
                : nullptr;
 }
 
-IOAccelGLContext2 *GarnetAccelerator::newGLContext() {
+void *GarnetAccelerator::newGLContext() {
     garnet_trace(GARNET_TR_STUB, 324u, 0u);
     return nullptr;
 }
 
-IOAccelCLContext2 *GarnetAccelerator::newCLContext() {
+void *GarnetAccelerator::newCLContext() {
     garnet_trace(GARNET_TR_STUB, 325u, 0u);
     return nullptr;
 }
 
-IOAccelSurface *GarnetAccelerator::newSurface() {
+void *GarnetAccelerator::newSurface() {
     garnet_trace(GARNET_TR_STUB, 326u, 0u);
     return nullptr;
 }
 
-IOAccelVideoContext2 *GarnetAccelerator::newVideoContext() {
+void *GarnetAccelerator::newVideoContext() {
     garnet_trace(GARNET_TR_STUB, 328u, 0u);
     return nullptr;
 }

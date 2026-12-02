@@ -50,6 +50,8 @@
 			<string>org.garnet.accel</string>
 			<key>IOClass</key>
 			<string>GarnetFramebuffer</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
 			<key>IOPropertyMatch</key>
 			<dict>
 				<key>GarnetDisplayIndex</key>
@@ -64,6 +66,8 @@
 			<string>org.garnet.accel</string>
 			<key>IOClass</key>
 			<string>GarnetFramebuffer</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
 			<key>IOPropertyMatch</key>
 			<dict>
 				<key>GarnetDisplayIndex</key>
@@ -76,15 +80,17 @@
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOAcceleratorFamily2</key>
-		<string>400.0.0</string>
+		<string>2.0.0</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
-		<string>500.0.0</string>
+		<string>1.0</string>
 		<key>com.apple.kpi.iokit</key>
-		<string>20.0</string>
+		<string>20.0.0</string>
 		<key>com.apple.kpi.libkern</key>
-		<string>20.0</string>
+		<string>20.0.0</string>
 		<key>com.apple.kpi.mach</key>
-		<string>20.0</string>
+		<string>20.0.0</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>20.0.0</string>
 	</dict>
 </dict>
 </plist>

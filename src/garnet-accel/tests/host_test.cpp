@@ -604,6 +604,15 @@ void test_metadata_and_header_parity() {
     check("Info.plist has GarnetFramebuffer + GarnetFramebuffer2",
           plist.find("<key>GarnetFramebuffer</key>") != std::string::npos &&
           plist.find("<key>GarnetFramebuffer2</key>") != std::string::npos);
+    check("Info.plist sets IOMatchCategory IOFramebuffer for framebuffers",
+          plist.find("<string>IOFramebuffer</string>") != std::string::npos);
+    check("Info.plist OSBundleLibraries versions and unsupported KPI",
+          plist.find("<key>com.apple.iokit.IOAcceleratorFamily2</key>") != std::string::npos &&
+          plist.find("<string>2.0.0</string>") != std::string::npos &&
+          plist.find("<key>com.apple.iokit.IOGraphicsFamily</key>") != std::string::npos &&
+          plist.find("<string>1.0</string>") != std::string::npos &&
+          plist.find("<key>com.apple.kpi.unsupported</key>") != std::string::npos &&
+          plist.find("<string>20.0.0</string>") != std::string::npos);
 
     check("read kmod_info.c", read_file_bytes(accelRoot + "/src/kmod_info.c", kmod));
     check("kmod_info.c declares org.garnet.accel 0.2.0",
