@@ -88,7 +88,7 @@ reset(uint32_t gc, uint64_t bytes)
    unsetenv("RADV_DARWIN_MOCK_GC");
    unsetenv("RADV_DARWIN_ALLOW_ADDRCFG");
    live = (struct rdna4n_info) {
-      .abi_version = RDNA4N_ABI_VERSION, .gc_version = gc,
+      .abi_version = RDNA4N_ABI_VERSION, .max_bos = 16384u, .gc_version = gc,
       .gb_addr_config = ACD_GB_ADDR_CONFIG_GFX1201,
       .vram_vis_total = 248 * MiB, .vram_vis_free = 200 * MiB,
       .vram_hi_total = bytes - 256 * MiB, .vram_hi_free = bytes - 512 * MiB,

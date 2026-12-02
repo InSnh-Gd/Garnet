@@ -26,7 +26,8 @@ When Adaptive Guard is enabled (`afmfStrict: true`, default; override with `GARN
 macOS staging paths:
 
 - Library: `/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib`
-- Implicit layer manifest: `/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json`
+- Implicit layer manifest (system): `/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json`
+- Implicit layer manifest (per-user): `~/.local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json`
 
 Build and offline verification:
 

@@ -44,8 +44,9 @@ public enum GarnetPaths {
 
     public static let vulkanICDDir = "/Library/Vulkan/icd.d"
     public static let vulkanICDPath = "/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
-    public static let vulkanImplicitLayerDir = "/Library/Vulkan/implicit_layer.d"
-    public static let vulkanAFMFLayerPath = "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    public static let vulkanImplicitLayerDir = "/usr/local/share/vulkan/implicit_layer.d"
+    public static let vulkanAFMFLayerPath = "/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    public static let userVulkanImplicitLayerRelPath = ".local/share/vulkan/implicit_layer.d"
     public static let radvAppBinPath = "/usr/local/bin/radv-app"
 
     // macOS icon-services & Dock icon cache locations cleared best-effort on install/uninstall.

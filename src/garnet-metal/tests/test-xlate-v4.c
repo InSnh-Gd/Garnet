@@ -34,6 +34,7 @@ static void rm_tree(const char *path) {
 static void test_unconditional_v4_and_meta_compat(void) {
     assert(strcmp(RDNA4X_V4_LIB_NAME, "libgarnetxlate.dylib") == 0);
     assert(RDNA4X_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK == (UINT64_C(1) << 36));
+    assert(RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER == (UINT64_C(1) << 37));
     /* WindowServer now translates in-process under ABI v4 unless killed or envDirty. */
     assert(rdna4x_applies(1, 0, 0, 0, 0, 0) == 1);
     assert(rdna4x_applies(1, 0, 0, 0, 1, 0) == 0);

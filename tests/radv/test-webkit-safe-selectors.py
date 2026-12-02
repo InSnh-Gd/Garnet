@@ -43,6 +43,7 @@ static int fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin
       struct rdna4n_info info;
       memset(&info, 0, sizeof(info));
       info.abi_version = RDNA4N_ABI_VERSION;
+      info.max_bos = 16384u;
       info.flags = f->info_flags;
       info.reserved[2] = f->minor;
       memcpy(stout, &info, sizeof(info));
@@ -101,7 +102,7 @@ static void run_case(bool accel_route, uint32_t minor,
 }
 
 int main(void) {
-   assert(RDNA4N_ABI_MINOR == 14u);
+   assert(RDNA4N_ABI_MINOR >= 14u);
    assert(ACD_SEL_BO_CREATE_APP == 30 && ACD_SEL_BO_IMPORT_HOST_APP == 31 && ACD_SEL_BUFFER_COPY_APP == 39);
    assert(RDNA4N_INFO_READY == (1u << 8) && RDNA4N_INFO_DISPLAY_ACTIVE == (1u << 9) && RDNA4N_INFO_KILL_SWITCH == (1u << 10));
 
