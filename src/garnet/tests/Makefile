@@ -24,6 +24,7 @@ TESTS += $(BUILD)/primary_vbl_test
 TESTS += $(BUILD)/dcn41_cursor_test
 TESTS += $(BUILD)/vmid_pool_test
 TESTS += $(BUILD)/dcn41_ddc_sleep_test
+TESTS += $(BUILD)/dcn41_ddc_ci_test
 TESTS += $(BUILD)/garnet_irq_wait_test
 TESTS += $(BUILD)/dcn41_vbl_irq_test
 TESTS += $(BUILD)/dcn41_dpms_test
@@ -218,6 +219,9 @@ $(BUILD)/vmid_pool_test: vmid_pool_test.cpp $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/
 
 $(BUILD)/dcn41_ddc_sleep_test: dcn41_ddc_sleep_test.cpp $(SRC)/dcn/dcn41_ddc_pad_pure.h $(SRC)/amd/rdna4_sleep_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_ddc_sleep_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
+
+$(BUILD)/dcn41_ddc_ci_test: dcn41_ddc_ci_test.cpp $(SRC)/dcn/dcn41_ddc_ci_pure.h $(SRC)/dcn/dispread.h $(SRC)/dcn/dcn41_hazard_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -pthread dcn41_ddc_ci_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
 
 $(BUILD)/garnet_irq_wait_test: garnet_irq_wait_test.cpp $(SRC)/amd/garnet_irq_wait_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/amdgpu_pm4.h $(SRC)/amd/cp_pm4_gfx12.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_irq_wait_test.cpp -o $@

@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+//
+// dcn41_i2c_aux_xfer.hpp: DCN 4.1 HDMI DC_I2C and DisplayPort DP_AUX0..3
+// transport interface for DDC/CI and general I2C transactions.
+
+#ifndef RDNA4_DCN41_I2C_AUX_XFER_HPP
+#define RDNA4_DCN41_I2C_AUX_XFER_HPP
+
+#include <stdint.h>
+
+#include "dcn41_ddc_ci_pure.h"
+
+namespace rdna4dcn {
+
+struct DdcBusTarget {
+    bool isDp = false;
+    uint8_t ddcLine = 0u;    // 0..3 for HDMI/DVI DC_I2C
+    uint8_t auxInst = 0u;    // 0..3 for DP_AUX0..3
+    uint8_t hpdInst = 0u;    // 0..3 for HPD0..3
+    bool mstActive = false;  // direct AUX DDC/CI is gated to SST
+};
+
+void ddc_transport_init();
+void ddc_transport_shutdown();
+
+// Modeset and HPD paths bracket AUX traffic with active=true/false so in-flight
+// DP AUX DDC/CI yields immediately without delaying link training or hotplug.
+void ddc_aux_set_modeset_active(uint8_t auxInst, bool active);
+bool ddc_aux_is_modeset_active(uint8_t auxInst);
+
+rdna4ddc::TransportResult ddc_execute_xfer(const DdcBusTarget &target,
+                                           const rdna4ddc::TransportReq &req);
+
+rdna4ddc::XferStatus ddc_get_vcp(const DdcBusTarget &target, uint8_t vcp,
+                                 rdna4ddc::VcpReply *outReply);
+rdna4ddc::XferStatus ddc_set_vcp(const DdcBusTarget &target, uint8_t vcp, uint16_t value);
+rdna4ddc::XferStatus ddc_save_settings(const DdcBusTarget &target);
+
+}  // namespace rdna4dcn
+
+#endif  // RDNA4_DCN41_I2C_AUX_XFER_HPP
