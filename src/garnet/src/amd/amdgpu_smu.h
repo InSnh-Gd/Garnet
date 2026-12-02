@@ -415,10 +415,50 @@ void n1c_compute_telemetry_counts(uint64_t *kcqSubmits, uint64_t *gfxSubmits,
 // checks the version first and refuses rather than reporting garbage.
 constexpr uint32_t kSMUTableComboPPTable   = 1;      // TABLE_COMBO_PPTABLE
 constexpr uint32_t kSMUTableMetrics        = 5;      // TABLE_SMU_METRICS
-constexpr uint32_t kSMUDriverIfVersion_14_0_2 = 0x2E;
-// IF 0x33 (RX 9060 XT / Navi44 PMFW) verified empirically against raw[00..31]:
-// all SmuMetrics offsets match 0x2E (dGPU_W_MAX, FCLK, UCLK, temps, power, activity).
+
+enum class SmuVersion : uint8_t {
+    Unknown = 0,
+    V14_0_2 = 1, // Navi 44 (MP1 14.0.2)
+    V14_0_3 = 2, // Navi 48 (MP1 14.0.3: RX 9070 / XT / GRE / AI PRO R9700)
+};
+
+struct SmuDriverIfRange {
+    SmuVersion version;
+    uint32_t   minVerified;
+    uint32_t   maxVerified;
+};
+
+// Per-SMU-version verified SmuMetrics_t (260 B) driver interface ranges.
+constexpr uint32_t kSMUDriverIfVersion_14_0_2             = 0x2E;
 constexpr uint32_t kSMUDriverIfVersion_14_0_2_MaxVerified = 0x33;
+constexpr uint32_t kSMUDriverIfVersion_14_0_3             = 0x2E;
+constexpr uint32_t kSMUDriverIfVersion_14_0_3_MaxVerified = 0x36;
+
+constexpr SmuDriverIfRange kSmuDriverIfRanges[2] = {
+    { SmuVersion::V14_0_2, kSMUDriverIfVersion_14_0_2, kSMUDriverIfVersion_14_0_2_MaxVerified },
+    { SmuVersion::V14_0_3, kSMUDriverIfVersion_14_0_3, kSMUDriverIfVersion_14_0_3_MaxVerified },
+};
+
+constexpr SmuVersion smu_version_from_mp1(uint8_t major, uint8_t minor, uint8_t rev) {
+    if (major == 14u && minor == 0u && rev == 2u) return SmuVersion::V14_0_2;
+    if (major == 14u && minor == 0u && rev == 3u) return SmuVersion::V14_0_3;
+    return SmuVersion::Unknown;
+}
+
+inline SmuVersion smu_version_from_device(const DeviceContext &dev) {
+    const IPVersion mp1 = dev.ip.version[static_cast<int>(IPBlock::MP1)];
+    if (mp1.major != 0u) return smu_version_from_mp1(mp1.major, mp1.minor, mp1.rev);
+    if (dev.pciDeviceId == 0x7550u || dev.pciDeviceId == 0x7551u) return SmuVersion::V14_0_3;
+    if (dev.pciDeviceId == 0x7590u) return SmuVersion::V14_0_2;
+    return SmuVersion::V14_0_2;
+}
+
+constexpr SmuDriverIfRange smu_driver_if_range(SmuVersion ver) {
+    for (const auto &r : kSmuDriverIfRanges) {
+        if (r.version == ver) return r;
+    }
+    return { SmuVersion::Unknown, 0u, 0u };
+}
 constexpr uint32_t kSMUPpClkCount   = 11;   // PPCLK_COUNT
 constexpr uint32_t kSMUSviPlaneCount = 4;   // SVI_PLANE_COUNT
 constexpr uint32_t kSMUTempCount    = 12;   // TEMP_COUNT
@@ -487,11 +527,13 @@ struct SmuMetrics {
 };
 static_assert(sizeof(SmuMetrics) == 260, "SmuMetrics must match SmuMetrics_t");
 
-// Upstream smu_v14_0_2_ppt.c pins 0x2E; RX 9060 XT PMFW reports 0x33 with the
-// exact same 260-byte SmuMetrics layout (verified empirically on hardware).
-constexpr bool smu_driver_if_verified(uint32_t if_ver) {
-    return if_ver >= kSMUDriverIfVersion_14_0_2 &&
-           if_ver <= kSMUDriverIfVersion_14_0_2_MaxVerified;
+// Per-SMU-version IF check: SMU 14.0.2 (0x2E..0x33) vs SMU 14.0.3 (0x2E..0x36).
+// Fails closed on SmuVersion::Unknown or any IF outside the active SMU's verified range.
+constexpr bool smu_driver_if_verified(uint32_t if_ver, SmuVersion ver = SmuVersion::V14_0_2) {
+    const SmuDriverIfRange r = smu_driver_if_range(ver);
+    return r.version != SmuVersion::Unknown &&
+           if_ver >= r.minVerified &&
+           if_ver <= r.maxVerified;
 }
 
 // Effective GFXCLK in MHz, mirroring upstream smu_v14_0_2_ppt.c: PMFW leaves

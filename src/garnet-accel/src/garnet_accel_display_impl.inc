@@ -59,7 +59,7 @@ bool GarnetFramebuffer::start(IOService *provider) {
 	GarnetDispSnap s;
 	bzero(&s, sizeof(s));
 	const int rc = ov == GARNET_DOV_OK ? o->snapshot((void *)provider, &s) : -1;
-	const uint32_t sv = rc == 0 ? fb_snap_for_index(&s, pidx) : (uint32_t)GARNET_DSV_NULL;      // valid for ITS OWN index's geometry and carrying exactly that index
+	const uint32_t sv = rc == 0 ? fb_snap_for_index_ops(o, &s, pidx) : (uint32_t)GARNET_DSV_NULL;      // valid for ITS OWN index's geometry (ABI 2 static or ABI 3 dynamic) and carrying exactly that index
 	const FbStart v = fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv);
 	if (o && ov == GARNET_DOV_OK && o->trace) o->trace(v == kFbStartOk ? GARNET_DTR_START_OK : GARNET_DTR_START_REFUSED, (uint64_t)v, ((uint64_t)ov << 32) | sv);
 	if (v != kFbStartOk) return false;

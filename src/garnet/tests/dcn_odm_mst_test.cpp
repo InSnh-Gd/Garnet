@@ -123,6 +123,24 @@ void test_boot_latches_and_mall_profiles() {
 	expect(n48.displayMallBudgetMiB == 64u, "Navi 48 display MALL budget == 64 MiB");
 	expect(n48.displayMallChannels == 16u, "Navi 48 display MALL channels == 16");
 
+	// Navi 48 RX 9070 GRE (0x7550 rev 0xC2): 24 UMC channels -> 48 MiB physical MALL (never 64 MiB!)
+	const auto n48Gre = rdna4multi::query_mall_profile(amdgpu::AsicId::Navi48, 24u);
+	expect(n48Gre.valid, "RX 9070 GRE 24-ch MALL profile valid");
+	expect(n48Gre.physicalMallMiB == 48u, "RX 9070 GRE physical MALL == 48 MiB (not 64 MiB)");
+	expect(n48Gre.displayMallBudgetMiB == 32u && n48Gre.displayMallBudgetMiB <= n48Gre.physicalMallMiB,
+	       "RX 9070 GRE display MALL budget == 32 MiB (power-of-2 within 48 MiB physical MALL)");
+	expect(n48Gre.displayMallChannels == 8u, "RX 9070 GRE display MALL channels == 8");
+	expect(rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi48, 0x7550u, 0xC2u) == 24u,
+	       "Navi 48 0x7550 rev 0xC2 (RX 9070 GRE) decodes to 24 UMC channels");
+	expect(rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi48, 0x7550u, 0xC0u) == 32u &&
+	       rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi48, 0x7551u, 0xC0u) == 32u &&
+	       rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi44, 0x7590u, 0xC0u) == 16u,
+	       "known Navi 48 (32-ch) and Navi 44 (16-ch) SKUs decode accurately");
+	expect(rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi48, 0x7550u, 0xFFu) == 0u &&
+	       rdna4multi::fallback_umc_channels(amdgpu::AsicId::Navi48, 0u, 0u) == 0u &&
+	       !rdna4multi::query_mall_profile(amdgpu::AsicId::Navi48, 0u).valid,
+	       "unknown/unavailable UMC channel count fails closed instead of fabricating 32-ch/64 MiB");
+
 	// Reduced channel config (8-ch) dynamically scales display MALL budget
 	const auto n44_8ch = rdna4multi::query_mall_profile(amdgpu::AsicId::Navi44, 8u);
 	expect(n44_8ch.valid && n44_8ch.displayMallBudgetMiB == 32u, "Navi 44 8-ch fits within 8-ch limit");

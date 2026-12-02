@@ -1,10 +1,6 @@
 //
-//  garnet_fw_loader_pure.h — Freestanding, pure-integer SHA-256 and fail-closed
-//  externalized firmware verification engine for Garnet.kext.
-//
-//  Freestanding integer-only header (requires only <stdint.h> / <stddef.h>).
-//  Compiles identically inside the macOS x86_64 kernel (-mkernel -mno-sse)
-//  and Linux/macOS host ASan+UBSan unit tests.
+//  garnet_fw_loader_pure.h — SHA-256 and fail-closed externalized firmware
+//  verification engine for Garnet.kext and host unit tests.
 //
 #pragma once
 
@@ -13,9 +9,8 @@
 
 extern "C" {
 
-// Exact ABI layout emitted by tools/gen-fw-manifest.py into __TEXT,__const.
-// Zero pointer fields so the entire table carries zero Mach-O relocations and
-// stays strictly inside read-only __TEXT,__const.
+// Exact ABI layout emitted by tools/gen-fw-manifest.py into __TEXT,__const
+// without pointer fields so the table needs no Mach-O relocations.
 typedef struct GarnetFwManifestEntry {
     uint32_t id;
     uint32_t expectedSize;
@@ -81,7 +76,7 @@ inline const char *status_name(FwLoadStatus s) {
 }
 
 // ---------------------------------------------------------------------------
-// Freestanding FIPS 180-4 SHA-256 (pure 32-bit integer arithmetic, zero FP/SIMD)
+// Freestanding FIPS 180-4 SHA-256 (32-bit integer arithmetic)
 // ---------------------------------------------------------------------------
 
 struct Sha256 {

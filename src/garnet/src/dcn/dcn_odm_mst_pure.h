@@ -1,7 +1,6 @@
 // dcn_odm_mst_pure.h: DCN 4.01 dynamic 4-head SST pipe allocator, 2:1 ODM combine
-// planner and register programmer, dynamic MALL/CRB budgeting (16-ch/32 MiB and
-// 32-ch/64 MiB), and DP 1.4/2.1 MST sideband topology & VCPI timeslot allocator.
-// Pure integer C++17: zero floating-point/SIMD, zero kernel headers.
+// planner and register programmer, dynamic MALL/CRB budgeting (16-ch/32 MiB,
+// 24-ch/48 MiB, and 32-ch/64 MiB), and DP 1.4/2.1 MST sideband topology & VCPI allocator.
 #pragma once
 
 #include <stddef.h>
@@ -9,8 +8,10 @@
 #include <string.h>
 
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_latch_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dml21_bridge.h"
+#include "dcn41_hazard_pure.h"
 #include "dcn41_mall_pure.h"
 #include "dcn41_modeset.h"
 
@@ -52,8 +53,7 @@ constexpr uint32_t kSeg2Otg0Control           = 0x1b43u; // OTG0_OTG_CONTROL
 constexpr uint32_t kSeg2Otg0MasterLock        = 0x1b89u; // OTG0_OTG_MASTER_UPDATE_LOCK
 constexpr uint32_t kSeg2Otg0GlobalCtrl2       = 0x1b90u; // OTG0_OTG_GLOBAL_CONTROL2
 constexpr uint32_t kSeg2OtgStride             = 0x0080u;
-// Navi 44 hardware bus-freeze hazard: NEVER read or write seg2 + 0x1e2f (abs 0x52ef).
-constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = 0x1e2fu;
+constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 
 // Segment 3 (BASE_IDX 3, default 0x9000)
 constexpr uint32_t kSeg3Mpcc0TopSel           = 0x0000u; // MPCC0_MPCC_TOP_SEL (stride 0x15)
@@ -82,9 +82,9 @@ constexpr uint32_t kMpcOutMuxOff              = 0x0000400Fu;
 constexpr uint32_t kOppPipeClockEnBit         = 0x00000001u;
 
 // ---- Opt-in boot-arg latches (garnet-odm=1, garnet-mst=1; both default OFF) ----
-constexpr uint32_t kLatchUnset                = 0u;
-constexpr uint32_t kLatchOff                  = 1u;
-constexpr uint32_t kLatchOn                   = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 
 inline bool odm_boot_enabled(bool present, uint32_t value) { return present && value == 1u; }
 inline uint32_t odm_latch_value(bool present, uint32_t value) {
@@ -111,15 +111,50 @@ struct MallProfile {
 	bool valid { false };
 };
 
+// Decode fallback UMC channel count strictly from verified PCI device/revision IDs
+// when live SMU/DAL UMC channel telemetry is unavailable. Fails closed (returns 0)
+// for unrecognized SKUs rather than guessing 32 channels / 64 MiB.
+inline uint32_t fallback_umc_channels(amdgpu::AsicId asic, uint16_t pciDeviceId, uint8_t pciRevId) {
+	if (asic == amdgpu::AsicId::Navi48) {
+		if (pciDeviceId == 0x7550u) {
+			if (pciRevId == 0xC2u) return 24u; // RX 9070 GRE: 192-bit / 24 UMC ch / 48 MiB MALL
+			if (pciRevId == 0xC0u || pciRevId == 0xC3u) return 32u; // RX 9070 XT / RX 9070
+			return 0u;
+		}
+		if (pciDeviceId == 0x7551u) return 32u; // AI PRO R9700 / R9700S
+		return 0u;
+	}
+	if (asic == amdgpu::AsicId::Navi44 && pciDeviceId == 0x7590u) {
+		return 16u; // RX 9060 / XT / LP: 128-bit / 16 UMC ch / 32 MiB MALL
+	}
+	return 0u;
+}
+
 inline MallProfile query_mall_profile(amdgpu::AsicId asic, uint32_t vramBiosChannels) {
 	MallProfile p {};
 	const auto *info = amdgpu::asic_by_id(asic);
 	if (!info || vramBiosChannels < 2u) return p;
-	const uint64_t budgetBytes = rdna4mall::display_budget(asic, vramBiosChannels);
+
+	uint32_t physicalMiB = info->mallSizeMiB;
+	uint32_t budgetCh = vramBiosChannels;
+	if (asic == amdgpu::AsicId::Navi48 && vramBiosChannels > 16u && vramBiosChannels < 32u) {
+		// Partial-channel Navi 48 SKU (e.g., RX 9070 GRE 24 UMC ch -> 48 MiB physical MALL,
+		// 12 x 16-bit memory channels -> 32 MiB power-of-2 display CAB budget).
+		const uint32_t derivedMiB = vramBiosChannels * 2u;
+		if (derivedMiB < physicalMiB) physicalMiB = derivedMiB;
+		budgetCh = vramBiosChannels / 2u;
+	} else if (asic == amdgpu::AsicId::Navi48 && vramBiosChannels == 12u) {
+		physicalMiB = 48u;
+	}
+
+	uint64_t budgetBytes = rdna4mall::display_budget(asic, budgetCh);
+	const uint64_t physBytes = static_cast<uint64_t>(physicalMiB) << 20;
+	if (budgetBytes > physBytes) budgetBytes = physBytes;
 	if (budgetBytes == 0u) return p;
+
 	p.asic = asic;
 	p.vramChannels = vramBiosChannels;
-	p.physicalMallMiB = info->mallSizeMiB;
+	p.physicalMallMiB = physicalMiB;
 	p.displayMallBudgetBytes = budgetBytes;
 	p.displayMallBudgetMiB = static_cast<uint32_t>(budgetBytes >> 20);
 	p.displayMallChannels = static_cast<uint32_t>(budgetBytes >> 22);

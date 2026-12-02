@@ -2345,15 +2345,16 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(GarnetDriver *dr
 	}
 	if (arm.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
 	    fDet0Allowed && !fDet0Expanded && !rdna4dcn::disp2LatchedOn()) {
-		const rdna4det::ExpandResult er = rdna4det::expand_single_pipe_det0(detHw);
+		const rdna4det::ExpandResult er = rdna4det::expand_single_pipe_det(detHw, fActiveOtg);
 		if (er.status == rdna4det::kOk || er.status == rdna4det::kAlreadyExpanded) {
 			fDet0Expanded = true;
-			RDNA4LOG("primaryfb: DCN41 DET0 CRB %s: %u -> %u segs (%u KiB, compbuf=%u segs)",
+			RDNA4LOG("primaryfb: DCN41 DET%u CRB %s: %u -> %u segs (%u KiB, compbuf=%u segs)",
+			         fActiveOtg,
 			         er.status == rdna4det::kOk ? "expanded" : "already expanded",
 			         er.det0Before, er.det0After, er.det0After * 64u, er.compbufCur);
 		} else {
-			RDNA4LOG("primaryfb: DCN41 DET0 expansion skipped/deferred (status=%u, det0=%u, compbuf=%u)",
-			         static_cast<unsigned>(er.status), er.det0Before, er.compbufCur);
+			RDNA4LOG("primaryfb: DCN41 DET%u expansion skipped/deferred (status=%u, det=%u, compbuf=%u)",
+			         fActiveOtg, static_cast<unsigned>(er.status), er.det0Before, er.compbufCur);
 		}
 	}
 }

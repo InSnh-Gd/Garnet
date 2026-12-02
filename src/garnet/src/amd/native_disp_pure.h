@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "../GarnetMetalOps.h"
 #include "garnet_boot_default_pure.h"
+#include "garnet_latch_pure.h"
 #include "native_metal_pure.h"   // the IOAccelConfig store table (accel_layout_ok reads the SAME constants the populate hook writes)
 #include "../dcn/dispread.h"   // 0.0.622 (M1): verbs 91..93 and their legal arguments (rdna4dr_*_arg_ok)
 #include "../dcn/dmubcmd.h"    // 0.0.625 (M2/M3): verbs 95..97 (the DMUB command verbs; their own latch garnet-dmubcmd)
@@ -48,7 +49,9 @@ constexpr const char *status_name(uint32_t s) {
 }
 
 // ---- the boot-arg latch (default ON; garnet-metal-disp=0 disables) --------------------------------------------------------
-constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 

@@ -349,6 +349,84 @@ void test_edid_scdc_mode_negotiation() {
 		expect(probe_and_select_hdmi_mode(bad, 128u, scdc).reason == Reason::NoSafeMode,
 		       "interlaced-only EDID fails closed with NoSafeMode");
 	}
+
+	// 7. 5K ultrawide (5120x1440@60Hz, 467.7 MHz TMDS w/ SCDC) and 144Hz HDMI (1920x1080@144Hz, 325.1 MHz):
+	//    must NOT be rejected by an artificial 3840x2160 or 125 Hz ceiling.
+	{
+		// 5120x1440@60Hz CVT-RB via DisplayID 1.3 Type I DTD (5280 x 1481 x 59.98 Hz = 469.00 MHz).
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 2u);
+		fixChecksum(edid);
+		// Build a 3-block EDID: block 0 base, block 1 CTA HF-VSDB (600 MHz + SCDC), block 2 DisplayID 5120x1440@60.
+		uint8_t edid3[384] {};
+		std::memcpy(edid3, edid, 128u);
+		std::vector<uint8_t> db;
+		appendHfVsdb(db, 120u, true, 0u); // 600 MHz TMDS + SCDC
+		initCtaExt(edid3 + 128u, db);
+		uint8_t *did = edid3 + 256u;
+		did[0] = 0x70u; // DisplayID ext
+		did[1] = 0x12u; // v1.2
+		did[2] = 23u;   // payload len: 3-byte block hdr + 20-byte Type I timing
+		did[3] = 0x00u;
+		did[4] = 0x00u;
+		did[5] = 0x03u; // Type I detailed timing tag
+		did[6] = 0x00u;
+		did[7] = 20u;
+		uint8_t *t = did + 8u;
+		// pclk in 10 kHz minus 1: 46900 - 1 = 46899 (0x00B733)
+		const uint32_t pclkM1 = 46900u - 1u;
+		t[0] = static_cast<uint8_t>(pclkM1 & 0xFFu);
+		t[1] = static_cast<uint8_t>((pclkM1 >> 8) & 0xFFu);
+		t[2] = static_cast<uint8_t>((pclkM1 >> 16) & 0xFFu);
+		t[3] = 0x80u; // preferred
+		auto put16 = [](uint8_t *p, uint16_t v) { p[0] = static_cast<uint8_t>(v & 0xFFu); p[1] = static_cast<uint8_t>(v >> 8); };
+		put16(t + 4, 5120u - 1u);
+		put16(t + 6, 160u - 1u);
+		put16(t + 8, (48u - 1u) | 0x8000u);
+		put16(t + 10, 32u - 1u);
+		put16(t + 12, 1440u - 1u);
+		put16(t + 14, 41u - 1u);
+		put16(t + 16, 3u - 1u);
+		put16(t + 18, 5u - 1u);
+		uint32_t inner = 0u;
+		for (size_t i = 1u; i < 28u; ++i) inner += did[i];
+		did[28] = static_cast<uint8_t>(0u - inner);
+		fixChecksum(did);
+
+		ScdcProbe scdcOk { true, true, 1u, 0u, 0u };
+		const auto m5k = probe_and_select_hdmi_mode(edid3, sizeof(edid3), scdcOk, false);
+		expect(m5k.ok && m5k.timing.width == 5120u && m5k.timing.height == 1440u &&
+		       m5k.pixelClockKhz == 469000u && m5k.needsTmdsScrambling,
+		       "5K ultrawide (5120x1440@60Hz, 469 MHz TMDS w/ SCDC) is accepted without 3840x2160 cap");
+
+		// 1920x1080@144Hz (325.08 MHz, 2080 x 1085? -> 2080 x 1119 x 144 Hz ~= 335.16 MHz <= 340 MHz)
+		uint8_t edid144[256] {};
+		initBaseEdid(edid144, 1u);
+		// 2080 * 1119 * 144 = 335,162,880 Hz -> 33516 * 10 kHz
+		writeDtd(edid144 + 54u, 33516u, 1920u, 160u, 1080u, 39u, 48u, 32u, 3u, 5u, true, true);
+		fixChecksum(edid144);
+		std::vector<uint8_t> db144;
+		appendHdmi14Vsdb(db144, 68u); // 340 MHz
+		initCtaExt(edid144 + 128u, db144);
+
+		const auto m144 = probe_and_select_hdmi_mode(edid144, sizeof(edid144), ScdcProbe {}, false);
+		expect(m144.ok && m144.timing.width == 1920u && m144.timing.height == 1080u &&
+		       m144.timing.refreshMilliHz() >= 143000u && m144.timing.refreshMilliHz() <= 145000u,
+		       "144Hz HDMI mode (1920x1080@144Hz, 335.16 MHz) is accepted without 125 Hz cap");
+
+		// Generalized secondary candidate builder enumerates all non-primary ports (0..3), not just 2 fixed monitors.
+		SecondaryRoute cands[4] {};
+		const uint32_t nCands = build_secondary_routes(/*primaryOtg=*/1u, /*primaryDig=*/2u,
+		                                               /*primaryLink=*/2u, /*primaryHpd=*/2u, cands);
+		bool hasPort0 = false;
+		for (uint32_t i = 0u; i < nCands; ++i) {
+			expect(!route_conflicts_primary(cands[i], 1u, 2u, 2u, 2u),
+			       "built secondary route never collides with primary");
+			if (cands[i].dig == 0u) hasPort0 = true;
+		}
+		expect(nCands == 3u && hasPort0,
+		       "build_secondary_routes enumerates all 3 non-primary DIG/HPD/DDC routes including DIG0");
+	}
 }
 
 void test_route_isolation_and_dmub_builders() {

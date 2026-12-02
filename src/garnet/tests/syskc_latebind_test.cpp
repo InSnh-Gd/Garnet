@@ -404,6 +404,106 @@ int main() {
     check("planted negative: extra overlapping parent storage fails closed",
           validate_late_instance_layout(464u, 456u, 496u) == LateBindStatus::kLayoutInvalid);
 
+    // 8. Dynamic KC symbol-to-slot resolver + multi-build fallback (25G332, 25G83, shifted-slot 26.x)
+    {
+        // Build a synthetic shifted-slot macOS 26.x IOFramebuffer vtable:
+        // 354 slots (+4 shift in IOService/IOFramebuffer), class size 472 bytes.
+        constexpr uint32_t kShift = 4u;
+        constexpr uint32_t kShiftedNSlots = 354u;
+        constexpr uint32_t kShiftedClassSize = 472u;
+        std::vector<uintptr_t> shiftedVt(kShiftedNSlots + kVtableHeaderPtrs + 1u, 0u);
+        for (uint32_t i = 0u; i < kShiftedNSlots; ++i) {
+            shiftedVt[kVtableHeaderPtrs + i] =
+                static_cast<uintptr_t>(slidTextLo + 0x10000ULL + i * 0x20ULL);
+        }
+        // Place the 8 pure virtual slots at shifted positions: (309+4)=313 and (312+4..318+4)=316..322.
+        const uint16_t shiftedPure[kIOFramebufferPureCount] = {
+            313u, 316u, 317u, 318u, 319u, 320u, 321u, 322u
+        };
+        for (uint32_t i = 0u; i < kIOFramebufferPureCount; ++i) {
+            shiftedVt[kVtableHeaderPtrs + shiftedPure[i]] = kPureAddr;
+        }
+        shiftedVt[kVtableHeaderPtrs + kShiftedNSlots] = 0u;
+
+        // Build LC_SYMTAB mapping IOFramebuffer's concrete virtual methods to their shifted disk addresses.
+        auto diskOf = [&](uint32_t slot) -> uint64_t {
+            return static_cast<uint64_t>(shiftedVt[kVtableHeaderPtrs + slot]) - kSlide;
+        };
+        const SyntheticSubimage shiftedImg = build_subimage(
+            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
+            {
+                { kSymIOFramebufferD1,               diskOf(0u) },
+                { kSymIOFramebufferD0,               diskOf(1u) },
+                { kSymIOFramebufferGetMetaClass,     diskOf(7u) },
+                { kSymIOFramebufferProbe,            diskOf(183u + kShift) },
+                { kSymIOFramebufferStart,            diskOf(184u + kShift) },
+                { kSymIOFramebufferGetVRAMRange,     diskOf(310u + kShift) },
+                { kSymIOFramebufferEnableController, diskOf(311u + kShift) },
+                { kSymIOFramebufferSetDisplayMode,   diskOf(319u + kShift) },
+            });
+
+        PrimaryFbResolvedLayout dynLayout {};
+        const LateBindStatus dynSt = resolve_ioframebuffer_layout(
+            shiftedImg.nlist.data(), static_cast<uint32_t>(shiftedImg.nlist.size() / 16u),
+            shiftedImg.strtab.data(), static_cast<uint32_t>(shiftedImg.strtab.size()),
+            kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, dynLayout);
+        check("dynamic resolver derives shifted macOS 26.x IOFramebuffer slots (354 slots, +4 shift)",
+              dynSt == LateBindStatus::kOk
+              && dynLayout.fromDynamicResolver
+              && dynLayout.nslots == kShiftedNSlots
+              && dynLayout.classSize == kShiftedClassSize
+              && dynLayout.slots.probe == 183u + kShift
+              && dynLayout.slots.start == 184u + kShift
+              && dynLayout.slots.getApertureRange == 309u + kShift
+              && dynLayout.slots.getVRAMRange == 310u + kShift
+              && dynLayout.slots.enableController == 311u + kShift
+              && dynLayout.slots.getPixelFormats == 312u + kShift
+              && dynLayout.slots.getCurrentMode == 318u + kShift
+              && dynLayout.slots.setDisplayMode == 319u + kShift);
+
+        // Synthesize leaf vtable using dynamically resolved shifted slots and verify 0 pure virtuals remain.
+        std::vector<uintptr_t> shiftedLeaf(kShiftedNSlots + kVtableHeaderPtrs + 1u, 0u);
+        const SlotPatch shiftedPatches[13] = {
+            { dynLayout.slots.d1,                  kOwnLo + 0x100u },
+            { dynLayout.slots.d0,                  kOwnLo + 0x140u },
+            { dynLayout.slots.getMetaClass,        kOwnLo + 0x180u },
+            { dynLayout.slots.probe,               kOwnLo + 0x1C0u },
+            { dynLayout.slots.start,               kOwnLo + 0x200u },
+            { dynLayout.slots.getApertureRange,    kOwnLo + 0x240u },
+            { dynLayout.slots.getPixelFormats,     kOwnLo + 0x280u },
+            { dynLayout.slots.getDisplayModeCount, kOwnLo + 0x2C0u },
+            { dynLayout.slots.getDisplayModes,     kOwnLo + 0x300u },
+            { dynLayout.slots.getInfoForMode,      kOwnLo + 0x340u },
+            { dynLayout.slots.getPixelFmtsForMode, kOwnLo + 0x380u },
+            { dynLayout.slots.getPixelInfo,        kOwnLo + 0x3C0u },
+            { dynLayout.slots.getCurrentMode,      kOwnLo + 0x400u },
+        };
+        check("synthesize_vtable succeeds on dynamically resolved 354-slot shifted build",
+              synthesize_vtable(shiftedLeaf.data(), shiftedLeaf.size(), shiftedVt.data(), dynLayout.nslots,
+                                shiftedPatches, 13u, kOwnLo, kOwnHi, &failSlot, kPureAddr) == LateBindStatus::kOk);
+
+        // Multi-build verified layout table fallback when LC_SYMTAB lacks optional method symbols (25G332 & 25G83).
+        PrimaryFbResolvedLayout fb25g332 {};
+        const LateBindStatus st332 = resolve_ioframebuffer_layout(
+            nullptr, 0u, nullptr, 0u, kSlide, parentVt.data(), 464u, kPureAddr, fb25g332);
+        check("multi-build fallback matches verified 25G332 IOFramebuffer layout",
+              st332 == LateBindStatus::kOk && !fb25g332.fromDynamicResolver
+              && fb25g332.nslots == 350u && fb25g332.classSize == 464u
+              && fb25g332.hasMatchedBuild);
+
+        // Verify 25G83 entry exists in multi-build layout table.
+        check("verified IOFramebuffer layout table includes both 25G83 and 25G332",
+              find_verified_ioframebuffer_layout("25G83") != nullptr
+              && find_verified_ioframebuffer_layout("25G332") != nullptr);
+
+        // Unverified shifted layout WITHOUT symtab must fail closed.
+        PrimaryFbResolvedLayout fbUnknown {};
+        const LateBindStatus stUnk = resolve_ioframebuffer_layout(
+            nullptr, 0u, nullptr, 0u, kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, fbUnknown);
+        check("planted negative: unverified shifted layout without symtab fails closed",
+              stUnk != LateBindStatus::kOk);
+    }
+
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

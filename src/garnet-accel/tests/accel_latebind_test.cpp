@@ -212,6 +212,174 @@ int main() {
               && !rep.readyToRegister);
     }
 
+    // 4. Multi-build verified layouts (25G332=2768 slots, 25G83=2744 slots) + synthetic shifted macOS 26.x build
+    {
+        const AccelBuildLayout *lay332 = find_verified_build_layout("25G332");
+        const AccelBuildLayout *lay83  = find_verified_build_layout("25G83");
+        check("multi-build table contains verified 25G332 (2768 slots) and 25G83 (2744 slots)",
+              lay332 != nullptr && lay332->totalSlots == 2768u
+              && lay83 != nullptr && lay83->totalSlots == 2744u);
+
+        // Verify 25G83 layout passes full 14-class gate with 2,744 slots.
+        if (lay83) {
+            std::vector<uintptr_t> fam83[kAccelClassCount];
+            std::vector<uintptr_t> synth83[kAccelClassCount];
+            uint16_t ovrS[kAccelClassCount][3];
+            uintptr_t ovrF[kAccelClassCount][3];
+            ObservedClassBinding b83[kAccelClassCount] {};
+            const uint8_t goodPrologue[4] = { 0x55u, 0x48u, 0x89u, 0xE5u };
+            NonVirtualFnCheck ic { Fixture14::kAccTextLo + 0x1000ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
+            NonVirtualFnCheck ti { Fixture14::kAccTextLo + 0x1800ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
+            for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
+                const uint32_t ns = lay83->classes[c].nSlots;
+                const uint64_t tLo = (kAccel14ClassSpecs[c].owner == kOwnerIOAccel2)
+                                         ? Fixture14::kAccTextLo : Fixture14::kGfxTextLo;
+                fam83[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
+                synth83[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
+                for (uint32_t s = 0u; s < ns; ++s) {
+                    fam83[c][kVtableHeaderPtrs + s] =
+                        static_cast<uintptr_t>(tLo + 0x4000ULL + c * 0x2000ULL + s * 0x10ULL);
+                }
+                ovrS[c][0] = 0u; ovrS[c][1] = 1u; ovrS[c][2] = 7u;
+                ovrF[c][0] = Fixture14::kOwnLo + 0x100u + c * 0x40u;
+                ovrF[c][1] = Fixture14::kOwnLo + 0x110u + c * 0x40u;
+                ovrF[c][2] = Fixture14::kOwnLo + 0x120u + c * 0x40u;
+                b83[c].liveClassSize = lay83->classes[c].parentSize;
+                b83[c].liveVtWithHdr = fam83[c].data();
+                b83[c].c2Addr = tLo + 0x2000ULL + c * 0x40ULL;
+                memcpy(b83[c].c2Prologue, goodPrologue, 4u);
+                b83[c].d2Addr = tLo + 0x2800ULL + c * 0x40ULL;
+                memcpy(b83[c].d2Prologue, goodPrologue, 4u);
+                b83[c].synthVtWithHdr = synth83[c].data();
+                b83[c].synthCapPtrs = synth83[c].size();
+                b83[c].overrideSlots = ovrS[c];
+                b83[c].overrideFns = ovrF[c];
+                b83[c].numOverrides = 3u;
+            }
+            AccelResolvedLayout res83 {};
+            const AccelLateBindVerdict lv = resolve_14_class_layout(b83, /*allowDynamic=*/false, res83);
+            const AccelLateBindReport rep83 = verify_and_synthesize_all_14_classes_for_layout(
+                true, true,
+                Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+                Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+                ic, ti, b83, res83, Fixture14::kOwnLo, Fixture14::kOwnHi);
+            check("25G83 multi-build layout (2,744 slots) resolves and passes 14-class gate",
+                  lv == AccelLateBindVerdict::kOk
+                  && !res83.fromDynamicDiscovery
+                  && res83.totalSlots == 2744u
+                  && rep83.verdict == AccelLateBindVerdict::kOk
+                  && rep83.readyToRegister
+                  && rep83.totalSlotsChecked == 2744u);
+        }
+
+        // Synthetic shifted-slot macOS 26.x build (+2 slots on all 14 classes = 2,796 slots)
+        // resolved dynamically via live vtable measurement + symbol-to-slot resolution.
+        {
+            std::vector<uintptr_t> famDyn[kAccelClassCount];
+            std::vector<uintptr_t> synthDyn[kAccelClassCount];
+            uint16_t ovrS[kAccelClassCount][3];
+            uintptr_t ovrF[kAccelClassCount][3];
+            ObservedClassBinding bDyn[kAccelClassCount] {};
+            const uint8_t goodPrologue[4] = { 0x55u, 0x48u, 0x89u, 0xE5u };
+            NonVirtualFnCheck ic { Fixture14::kAccTextLo + 0x1000ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
+            NonVirtualFnCheck ti { Fixture14::kAccTextLo + 0x1800ULL, { 0x55u, 0x48u, 0x89u, 0xE5u } };
+            uint32_t expectedTotal = 0u;
+            for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
+                const uint32_t ns = kAccel14ClassSpecs[c].expectedNSlots + 2u;
+                expectedTotal += ns;
+                const uint64_t tLo = (kAccel14ClassSpecs[c].owner == kOwnerIOAccel2)
+                                         ? Fixture14::kAccTextLo : Fixture14::kGfxTextLo;
+                famDyn[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
+                synthDyn[c].assign(ns + kVtableHeaderPtrs + 1u, 0u);
+                for (uint32_t s = 0u; s < ns; ++s) {
+                    famDyn[c][kVtableHeaderPtrs + s] =
+                        static_cast<uintptr_t>(tLo + 0x4000ULL + c * 0x2000ULL + s * 0x10ULL);
+                }
+                ovrS[c][0] = 0u; ovrS[c][1] = 1u; ovrS[c][2] = 7u;
+                ovrF[c][0] = Fixture14::kOwnLo + 0x100u + c * 0x40u;
+                ovrF[c][1] = Fixture14::kOwnLo + 0x110u + c * 0x40u;
+                ovrF[c][2] = Fixture14::kOwnLo + 0x120u + c * 0x40u;
+                bDyn[c].liveClassSize = kAccel14ClassSpecs[c].expectedParentSize + 8u;
+                bDyn[c].liveVtWithHdr = famDyn[c].data();
+                bDyn[c].c2Addr = tLo + 0x2000ULL + c * 0x40ULL;
+                memcpy(bDyn[c].c2Prologue, goodPrologue, 4u);
+                bDyn[c].d2Addr = tLo + 0x2800ULL + c * 0x40ULL;
+                memcpy(bDyn[c].d2Prologue, goodPrologue, 4u);
+                bDyn[c].synthVtWithHdr = synthDyn[c].data();
+                bDyn[c].synthCapPtrs = synthDyn[c].size();
+                bDyn[c].overrideSlots = ovrS[c];
+                bDyn[c].overrideFns = ovrF[c];
+                bDyn[c].numOverrides = 3u;
+            }
+            // Without dynamic discovery enabled, unknown shifted build must fail closed.
+            AccelResolvedLayout failRes {};
+            check("planted negative: unknown shifted build fails closed when dynamic discovery disabled",
+                  resolve_14_class_layout(bDyn, /*allowDynamic=*/false, failRes) != AccelLateBindVerdict::kOk);
+
+            // With dynamic KC symbol resolution enabled, shifted 2,796-slot build resolves & passes gate.
+            AccelResolvedLayout dynRes {};
+            const AccelLateBindVerdict dynV = resolve_14_class_layout(bDyn, /*allowDynamic=*/true, dynRes);
+            const AccelLateBindReport repDyn = verify_and_synthesize_all_14_classes_for_layout(
+                true, true,
+                Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+                Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+                ic, ti, bDyn, dynRes, Fixture14::kOwnLo, Fixture14::kOwnHi);
+            check("dynamic resolver handles synthetic shifted macOS 26.x build (2,796 slots)",
+                  dynV == AccelLateBindVerdict::kOk
+                  && dynRes.fromDynamicDiscovery
+                  && dynRes.totalSlots == expectedTotal
+                  && repDyn.verdict == AccelLateBindVerdict::kOk
+                  && repDyn.readyToRegister
+                  && repDyn.totalSlotsChecked == expectedTotal);
+
+            // Arming gate contract: arm_latebind_from_report must NEVER arm unless readyToRegister == true.
+            bool armed = false;
+            AccelLateBindVerdict vOut = AccelLateBindVerdict::kDisabled;
+            AccelLateBindReport badRep = repDyn;
+            badRep.readyToRegister = false;
+            badRep.verdict = AccelLateBindVerdict::kGateCompareFailed;
+            check("arming gate refuses to arm when verify_and_synthesize report is not ready",
+                  !arm_latebind_from_report(badRep, armed, vOut) && !armed
+                  && vOut == AccelLateBindVerdict::kGateCompareFailed);
+            check("arming gate arms only when verify_and_synthesize report passes",
+                  arm_latebind_from_report(repDyn, armed, vOut) && armed
+                  && vOut == AccelLateBindVerdict::kOk);
+
+            // Direct LC_SYMTAB symbol-to-slot resolution on shifted IOAccelDisplayPipe vtable.
+            auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
+                for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+            };
+            auto push64 = [](std::vector<uint8_t> &v, uint64_t x) {
+                for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+            };
+            constexpr uint64_t kSlide = 0x200000ULL;
+            constexpr uint16_t kShiftedPerfTxnSlot = 279u;
+            const char *symName = "__ZN18IOAccelDisplayPipe18performTransactionEPv";
+            std::vector<uint8_t> strtab(1u, 0u);
+            const uint32_t strx = static_cast<uint32_t>(strtab.size());
+            for (size_t i = 0; i <= strlen(symName); ++i) strtab.push_back(static_cast<uint8_t>(symName[i]));
+            std::vector<uint8_t> nlist;
+            push32(nlist, strx);
+            nlist.push_back(0x0Fu); nlist.push_back(1u); nlist.push_back(0u); nlist.push_back(0u);
+            push64(nlist, static_cast<uint64_t>(famDyn[11][kVtableHeaderPtrs + kShiftedPerfTxnSlot]) - kSlide);
+
+            uint16_t foundSlot = 0u;
+            check("resolve_vtable_slot_by_symbol derives shifted slot 279 from LC_SYMTAB",
+                  resolve_vtable_slot_by_symbol(nlist.data(), 1u, strtab.data(),
+                                                static_cast<uint32_t>(strtab.size()),
+                                                kSlide, famDyn[11].data(),
+                                                dynRes.classes[11].nSlots,
+                                                symName, foundSlot)
+                  && foundSlot == kShiftedPerfTxnSlot);
+            check("resolve_vtable_slot_by_symbol fails closed on unknown symbol",
+                  !resolve_vtable_slot_by_symbol(nlist.data(), 1u, strtab.data(),
+                                                 static_cast<uint32_t>(strtab.size()),
+                                                 kSlide, famDyn[11].data(),
+                                                 dynRes.classes[11].nSlots,
+                                                 "__ZN18IOAccelDisplayPipe7missingEv", foundSlot));
+        }
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

@@ -632,8 +632,8 @@ static void t10_glue(const char *dpgP, const char *bupP, const char *ahhP, const
              count(cto, "rdna4_scanout_plan_tiled_to(&g, gFm.bOff, gFm.len, dstOff,") == 1u &&
              count(cto, "rdna4_scanout_flip_dst_check(&g, gFm.bOff, gFm.len, plan.fbOff, &dstLen)") == 1u &&
              count(cto, "if (!rdna4_fm_dst_ok(&gFm, dstOff)) { v[0] = kScanStPlan; goto fin; }") == 1u, 1u);
-    expect_u("T10 the flip is dcn41_hubp_program_flip(HUBP0, mc, vmid 0, tmz 0, immediate false) on the BOUND device",
-             count(n, "	return dcn41_hubp_program_flip(&gDcn.d, 0u, mc, 0u, false, false);") == 1u &&
+    expect_u("T10 the flip is dcn41_hubp_program_flip(active pipe, mc, vmid 0, tmz 0, immediate false) on the BOUND device",
+             count(n, "	return dcn41_hubp_program_flip(&gDcn.d, pipe, mc, 0u, false, false);") == 1u &&
              count(n, "dcn41_dev_set_flip_exact(&gDcn.d, n ? ab : nullptr, n)") == 1u && count(n, "fmFlip") >= 1u &&
              count(fn_body(n, "int fmFlip(uint64_t mc, const char *tag) {"), "gLr") == 0u, 1u);
     // the test verb
@@ -654,8 +654,8 @@ static void t10_glue(const char *dpgP, const char *bupP, const char *ahhP, const
              at(tv, "rdna4dcn::fmCrcRead(2u, &crg, &cb)") > at(tv, "const uint32_t w = rdna4_fm_wait_latch(&o, RDNA4_FM_RESTORE_WAIT_US, &e, &us, &polls);") &&
              at(tv, "if (W.on) rdna4dcn::fmCrcEnd();") < at(tv, "rdna4dcn::fmFlip(gFm.aMc, \"fmtestend\")") &&
              count(tv, "fmtest: CRC WITNESS %s") == 1u, 1u);
-    expect_u("T10 (0.0.519 F5) the DCN CRC helpers are dcnflip's crc_enable/crc_read/crc_disable on OTG0",
-             count(n, "	crc_enable(0u, aw, ah);") == 1u && count(n, "	crc_read(0u, rg, b);") == 1u && count(n, "	crc_disable(0u);") == 1u, 1u);
+    expect_u("T10 (0.0.519 F5) the DCN CRC helpers are dcnflip's crc_enable/crc_read/crc_disable on the active OTG",
+             count(n, "	crc_enable(pipe, aw, ah);") == 1u && count(n, "	crc_read(pipe, rg, b);") == 1u && count(n, "	crc_disable(static_cast<uint32_t>(pIdx));") == 1u, 1u);
     expect_u("T10 (0.0.519 F2) B holds a present only after the engage's seed; the A/B test clears it before its fills",
              count(b, "	gFm.bHoldsPresent = seedB ? 1u : 0u;") == 1u && count(tv, "			gFm.bHoldsPresent = 0u;") == 1u &&
              at(tv, "			gFm.bHoldsPresent = 0u;") < at(tv, "px[k] = fill;"), 1u);

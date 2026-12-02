@@ -1,6 +1,6 @@
 //
-//  cold_post_pure.h — Freestanding pure-integer cold-POST orchestration,
-//  VBIOS integrity checks, and AtomBIOS register-access safety predicates.
+//  cold_post_pure.h — Cold-POST orchestration, VBIOS integrity checks,
+//  and AtomBIOS register-access safety predicates.
 //
 #pragma once
 
@@ -8,12 +8,13 @@
 #include <stdint.h>
 
 #include "atom_exec.h"
+#include "dcn/dcn41_hazard_pure.h"
 #include "vbios_rom.h"
 
 namespace amdgpu {
 
 // DCN41 ODM_MEM_PWR_CTRL2 read/write hazard register — never accessed by cold POST.
-constexpr uint32_t kColdPostHazardRegDword = 0x52EFu;
+constexpr uint32_t kColdPostHazardRegDword = rdna4dcn_hazard::kAbsOdmMemPwrCtrl2;
 // Upper dword bound for direct/indexed AtomBIOS MMIO register accesses (16-bit reg + 16-bit regBlock).
 constexpr uint32_t kColdPostDefaultMaxRegDword = 0x20000u;
 

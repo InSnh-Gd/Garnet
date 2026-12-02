@@ -1,4 +1,5 @@
 #include "dcn_internal.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
 
@@ -315,7 +316,11 @@ struct DmKextEnv {
 	}
 	uint32_t rptr() { return reg(RDNA4DM_REG_INBOX1_RPTR); }
 	uint32_t wptr() { return reg(RDNA4DM_REG_INBOX1_WPTR); }
-	uint32_t frames() { return reg(RDNA4DM_REG_OTG0_FRAMECOUNT); }
+	uint32_t frames() {
+		const uint32_t pri = garnet_primary_fb_active_otg();
+		const uint32_t otg = (pri < DCN41_NUM_PIPES) ? pri : 0u;
+		return reg(RDNA4DM_REG_OTG0_FRAMECOUNT + otg * 0x80u);
+	}
 	bool wrWptr(uint32_t v) {      // THE register write of these verbs, through the DCN write allowlist
 		if (!dcn_display_txn_ok("dmubsend register write")) return false;
 		const uint32_t a = dcn41_abs(&gDcn.d, RDNA4DM_REG_INBOX1_WPTR, RDNA4DM_REG_BASE_IDX);

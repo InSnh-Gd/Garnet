@@ -46,13 +46,14 @@ OSDefineMetaClassAndStructors(GarnetDisplayNub, IOService)
 
 // ---- state (one nub per boot; never withdrawn) ------------------------------------------------------------------------------------------------------------------------------------------
 namespace {
-constexpr unsigned   kNubs = 2;        // 0.0.658: slot 0 = display index 1 (the monitor B), slot 1 = display index 2 (the monitor A): slot = index - 1
+constexpr unsigned   kNubs = GARNET_DISP_INDEX_MAX; // slots 0..3 = display indices 1..4 (ABI 3)
 IOLock              *gLock;            // created on first use; held across a whole fbpublish (serialises two callers, of either instance)
 IOLock              *gPowerLock;       // serialises op_power hardware DPMS transitions independently of fbpublish
 GarnetDisplayNub    *gNub[kNubs];      // our reference while the nub lives
 volatile uint32_t    gExists[kNubs];   // 1 from the moment the nub is attached; NEVER cleared (no re-publish of that index this boot, even if the object is freed)
 volatile uint32_t    gHaveSnap[kNubs]; // 1 once gSnap[slot] holds the published snapshot (set BEFORE the nub is registered, never cleared)
-GarnetDispSnap          gSnap[kNubs];     // the IMMUTABLE snapshots: each written once, under gLock, before its registerService
+volatile uint32_t    gDynamicSnap[kNubs]; // 1 when published with ABI 3 dynamic geometry (GARNET_DISP_F_DYNAMIC_GEOM)
+GarnetDispSnap       gSnap[kNubs];     // the IMMUTABLE snapshots: each written once, under gLock, before its registerService
 uint8_t              gPropScratch[128]; // the accepted registry EDID source's block 0: scratch of the verb, used only under gLock
 volatile UInt32      gFb2Latch = 0;    // 0 unread, 1 off, 2 on (boot-arg garnet-fb2)
 volatile UInt32      gDpmsLatch = 0;   // 0 unread, 1 off, 2 on (boot-arg garnet-dpms)
@@ -290,7 +291,8 @@ int op_power(void *nub, uint32_t state) {
 	const GarnetDispSnap &snap = gSnap[slot];
 	const uint32_t otg = snap.otg;
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
-	const bool snapOk = (garnetdisp_snap_valid(&snap) == GARNET_DSV_OK);
+	const bool isDyn = (__atomic_load_n(&gDynamicSnap[slot], __ATOMIC_ACQUIRE) != 0u);
+	const bool snapOk = ((isDyn ? garnetdisp_snap_valid_dynamic(&snap) : garnetdisp_snap_valid(&snap)) == GARNET_DSV_OK);
 	SecondaryDpmsSlot &st = gDpmsSlot[slot];
 
 	// Pure software fast-path (garnet-dpms=0, invalid/primary OTG, or already in target state)
@@ -457,6 +459,11 @@ void op_trace(uint32_t ev, uint64_t a, uint64_t b) {
 }
 const GarnetDispOps gDispOps = {
 	GARNET_DISP_OPS_MAGIC, GARNET_DISP_ABI, (uint32_t)sizeof(GarnetDispOps), GARNET_KEXT_BUILD, 0u, 0u,
+	op_snapshot, op_power, op_trace,
+	nullptr, nullptr, nullptr,
+};
+const GarnetDispOps gDispOpsDynamic = {
+	GARNET_DISP_OPS_MAGIC, GARNET_DISP_ABI, (uint32_t)sizeof(GarnetDispOps), GARNET_KEXT_BUILD, GARNET_DISP_F_DYNAMIC_GEOM, 0u,
 	op_snapshot, op_power, op_trace,
 	nullptr, nullptr, nullptr,
 };
@@ -862,6 +869,109 @@ uint32_t GarnetDisplayNub::autoPublishSecondary(GarnetDriver *owner, uint32_t in
 	return rdna4fb::kOk;
 }
 
+uint32_t GarnetDisplayNub::autoPublishSecondaryDynamic(GarnetDriver *owner, const GarnetDispGeom &geom,
+                                                       const uint8_t edid[256], uint32_t edidLen) {
+	(void)owner;
+	if (!rdna4dcn::dualDisplayLatchedOn()) return rdna4fb::kOff;
+	if (!edid || geom.index < 1u || geom.index > GARNET_DISP_INDEX_MAX) return rdna4fb::kBadArg;
+	if (edidLen != 128u && edidLen != GARNET_DISP_EDID_BYTES) return rdna4fb::kEdidBad;
+	ensure_lock();
+	if (!gLock) return rdna4fb::kPublishFailed;
+
+	const unsigned slot = geom.index - 1u;
+	IOLockLock(gLock);
+	if (__atomic_load_n(&gExists[slot], __ATOMIC_ACQUIRE) != 0u) {
+		IOLockUnlock(gLock);
+		return rdna4fb::kOk;
+	}
+
+	uint32_t st = rdna4fb::kPublishFailed;
+	GarnetDisplayNub *nub = nullptr;
+	do {
+		rdna4dcn::FbView v {};
+		const uint32_t viewInst = (geom.inst == GARNET_DISP_INST_MONA || geom.inst == GARNET_DISP_INST_MONB)
+		                              ? geom.inst
+		                              : GARNET_DISP_INST_MONB;
+		rdna4dcn::fbView(&v, viewInst);
+		if (!v.devOk) { st = rdna4fb::kNoDevice; break; }
+		if (!v.held || !v.pinned) { st = rdna4fb::kNotHeld; break; }
+
+		if (!garnetdisp_edid_header_ok(edid) || !garnetdisp_edid_sum_ok(edid) ||
+		    (edidLen == GARNET_DISP_EDID_BYTES && !garnetdisp_edid_sum_ok(edid + 128))) {
+			st = rdna4fb::kEdidBad;
+			break;
+		}
+		if (!rdna4fb::aperture_ok_len(v.bar0Phys, v.bar0Size, v.offA, geom.aperLen) ||
+		    !rdna4fb::len_in_alloc(geom.aperLen, v.bufBytes)) {
+			st = rdna4fb::kAperture;
+			break;
+		}
+
+		GarnetDispSnap snap {};
+		snap.index = geom.index;
+		snap.otg = geom.otg;
+		snap.ddcLine = geom.ddcLine;
+		snap.w = geom.w;
+		snap.h = geom.h;
+		snap.pitchBytes = geom.pitchBytes;
+		snap.fmt = geom.fmt;
+		snap.refresh1616 = geom.refresh1616;
+		snap.pixHz = geom.pixHz;
+		snap.aperPhys = v.bar0Phys + v.offA;
+		snap.aperLen = geom.aperLen;
+		snap.mcA = v.mc[0];
+		snap.mcB = v.mc[1];
+		snap.edidLen = edidLen;
+		memcpy(snap.edid, edid, edidLen);
+		if (garnetdisp_snap_valid_dynamic(&snap) != GARNET_DSV_OK) {
+			st = rdna4fb::kSnapshot;
+			break;
+		}
+
+		IOService *pci = garnet_driver_pci();
+		OSDictionary *props = OSDictionary::withCapacity(3);
+		nub = OSTypeAlloc(GarnetDisplayNub);
+		st = rdna4fb::kPublishFailed;
+		if (pci && props && nub && nub->init(props)) {
+			OSNumber *idx = OSNumber::withNumber(static_cast<uint64_t>(geom.index), 32);
+			OSNumber *abi = OSNumber::withNumber(static_cast<uint64_t>(GARNET_DISP_ABI), 32);
+			if (idx && abi) {
+				nub->setProperty(GARNET_DISP_INDEX_KEY, idx);
+				nub->setProperty("Garnet,DisplayABI", abi);
+				gSnap[slot] = snap;
+				__atomic_store_n(&gDynamicSnap[slot], 1u, __ATOMIC_RELEASE);
+				__atomic_store_n(&gHaveSnap[slot], 1u, __ATOMIC_RELEASE);
+				if (nub->attach(pci)) {
+					__atomic_store_n(&gNub[slot], nub, __ATOMIC_RELEASE);
+					__atomic_store_n(&gExists[slot], 1u, __ATOMIC_RELEASE);
+					st = rdna4fb::kOk;
+				} else {
+					__atomic_store_n(&gHaveSnap[slot], 0u, __ATOMIC_RELEASE);
+					__atomic_store_n(&gDynamicSnap[slot], 0u, __ATOMIC_RELEASE);
+				}
+			}
+			if (idx) idx->release();
+			if (abi) abi->release();
+		}
+		if (props) props->release();
+		if (st == rdna4fb::kOk) nub->retain();
+	} while (false);
+
+	if (st != rdna4fb::kOk) {
+		IOLockUnlock(gLock);
+		if (nub && __atomic_load_n(&gExists[slot], __ATOMIC_ACQUIRE) == 0u) nub->release();
+		FBLOG("auto-dual: ABI 3 dynamic nub publish failed (index %u OTG%u %ux%u): %s",
+		      geom.index, geom.otg, geom.w, geom.h, rdna4fb::status_name(st));
+		return st;
+	}
+	IOLockUnlock(gLock);
+	FBLOG("auto-dual: published ABI 3 dynamic GarnetDisplayNub (index %u, OTG%u, DDC%u, %ux%u)",
+	      geom.index, geom.otg, geom.ddcLine, geom.w, geom.h);
+	nub->registerService();
+	nub->release();
+	return rdna4fb::kOk;
+}
+
 void GarnetDisplayNub::publishDualDisplayProperties(GarnetDriver *owner, bool enabled,
                                                     const char *state, const char *mode, const char *reason) {
 	if (!owner) return;
@@ -984,7 +1094,14 @@ void GarnetDisplayNub::shutdown() {
 IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3, void *param4) {
 	if (functionName && functionName->isEqualTo(GARNET_DISP_FN_SYMBOL)) {
 		if (!param1) return kIOReturnBadArgument;
-		*(const GarnetDispOps **)param1 = &gDispOps;
+		bool isDynamic = false;
+		for (unsigned i = 0u; i < kNubs; ++i) {
+			if (__atomic_load_n(&gNub[i], __ATOMIC_ACQUIRE) == this) {
+				isDynamic = (__atomic_load_n(&gDynamicSnap[i], __ATOMIC_ACQUIRE) != 0u);
+				break;
+			}
+		}
+		*(const GarnetDispOps **)param1 = isDynamic ? &gDispOpsDynamic : &gDispOps;
 		return kIOReturnSuccess;
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

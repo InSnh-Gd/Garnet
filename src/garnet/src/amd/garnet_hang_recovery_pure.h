@@ -19,6 +19,7 @@
 //
 #pragma once
 #include <stdint.h>
+#include "garnet_latch_pure.h"
 
 namespace rdna4native {
 namespace g1 {
@@ -27,7 +28,9 @@ namespace g1 {
 constexpr uint32_t kActHangTest = 100u, kActHangRecover = 101u, kActHangStat = 102u;
 constexpr bool is_g1_action(uint32_t a) { return a >= kActHangTest && a <= kActHangStat; }
 // The boot-arg latch (rdna4-g1): 0 unset, 1 latched OFF, 2 latched ON; the first writer wins, it is never re-read.
-constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 // The user client's action bound and accelExperiment's: 100..102 exist only with the latch ON.

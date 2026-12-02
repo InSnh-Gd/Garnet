@@ -216,7 +216,7 @@ plant 83 $D 'GarnetFramebuffer::start has no kill switch' 'bool GarnetFramebuffe
 plant 84 $D 'the framebuffer starts with garnet-metal-ws present' 'fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv)' 'fb_start_verdict(garnet_aux_on(), false, isNub, layoutOk, ov, rc, sv)'
 plant 85 $D 'the framebuffer starts under any provider' 'fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv)' 'fb_start_verdict(garnet_aux_on(), metalWs, true, layoutOk, ov, rc, sv)'
 plant 86 $D 'the framebuffer ignores the ops verdict' 'fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv)' 'fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, (uint32_t)GARNET_DOV_OK, rc, sv)'
-plant 87 $D 'the framebuffer does not validate the snapshot' 'const uint32_t sv = rc == 0 ? fb_snap_for_index(&s, pidx) : (uint32_t)GARNET_DSV_NULL;' 'const uint32_t sv = (uint32_t)GARNET_DSV_OK;'
+plant 87 $D 'the framebuffer does not validate the snapshot' 'const uint32_t sv = rc == 0 ? fb_snap_for_index_ops(o, &s, pidx) : (uint32_t)GARNET_DSV_NULL;' 'const uint32_t sv = (uint32_t)GARNET_DSV_OK;'
 plant 88 $D 'the framebuffer starts even when the verdict refuses' '	if (v != kFbStartOk) return false;
 ' '	if (false) return false;
 '
@@ -226,7 +226,10 @@ plant 90 $S 'isConsoleDevice is overridden (the monitor B would become the conso
 	bool isConsoleDevice() override { return true; }
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;'
 plant 91 $S 'the framebuffer declares a new virtual' '	void initForPM();                 // RDNA4FB' '	virtual void initForPM();                 // RDNA4FB'
-plant 92 $D 'initForPM lacks the system-sleep veto' '	for (auto &state : powerStates) state.capabilityFlags |= kIOPMPreventSystemSleep;
+plant 92 $D 'initForPM lacks the system-sleep veto' '	for (auto &state : powerStates) {
+		if (s3OptIn) state.capabilityFlags &= ~static_cast<IOPMPowerFlags>(kIOPMPreventSystemSleep);
+		else state.capabilityFlags |= kIOPMPreventSystemSleep;
+	}
 ' ''
 plant 93 $D 'setAttribute(power) is left to super' '	if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);
 ' '	return IOFramebuffer::setAttribute(attribute, value);
@@ -325,10 +328,10 @@ plant 149 $S "a NULL handler is dereferenced after the plan said native" '	if (!
 	IOUserClient *uc = nullptr;' '	IOUserClient *uc = nullptr;'
 
 # ---- aux 0.0.6 (Run B): the monitor A as display index 2 (a second personality of the same class; ops ABI 2; the per-index geometry)
-plant 150 $D 'the framebuffer does not read its nub index (the snapshot is judged for any index)' 'const uint32_t sv = rc == 0 ? fb_snap_for_index(&s, pidx) : (uint32_t)GARNET_DSV_NULL;' 'const uint32_t sv = rc == 0 ? garnetdisp_snap_valid(&s) : (uint32_t)GARNET_DSV_NULL;'
+plant 150 $D 'the framebuffer does not read its nub index (the snapshot is judged for any index)' 'const uint32_t sv = rc == 0 ? fb_snap_for_index_ops(o, &s, pidx) : (uint32_t)GARNET_DSV_NULL;' 'const uint32_t sv = rc == 0 ? garnetdisp_snap_valid(&s) : (uint32_t)GARNET_DSV_NULL;'
 plant 151 $D 'the ops check ignores the index (an ABI-1 bring-up kext could serve the monitor A)' 'layoutOk ? garnetdisp_ops_check_for(o, pidx)' 'layoutOk ? garnetdisp_ops_check(o)'
 plant 152 src/garnetaccel_pure.h 'the snapshot may carry another index than its nub' 'return s->index == providerIndex ? (uint32_t)GARNET_DSV_OK : (uint32_t)GARNET_DSV_INDEX;' 'return (uint32_t)GARNET_DSV_OK;'
-plant 153 src/garnetaccel_pure.h 'any provider index is accepted' 'value == GARNET_DISP_INDEX || value == GARNET_DISPA_INDEX' 'value != 0'
+plant 153 src/garnetaccel_pure.h 'any provider index is accepted' 'value >= GARNET_DISP_INDEX && value <= GARNET_DISP_INDEX_MAX' 'value != 0'
 plant 154 src/GarnetDisplayOps.h 'the shared validator accepts any aperture length' 's->pixHz != g.pixHz || s->aperLen != g.aperLen) return GARNET_DSV_GEOMETRY;' 's->pixHz != g.pixHz) return GARNET_DSV_GEOMETRY;'
 plant 155 src/GarnetDisplayOps.h 'the monitor A geometry has another refresh (not exactly 60 Hz)' '#define GARNET_DISPA_REFRESH1616 0x3C0000u' '#define GARNET_DISPA_REFRESH1616 0x3BFFFFu'
 plant 156 src/GarnetDisplayOps.h 'the monitor A geometry keeps the monitor B DDC line' 'g->otg = GARNET_DISPA_OTG; g->ddcLine = GARNET_DISPA_DDC_LINE;' 'g->otg = GARNET_DISPA_OTG; g->ddcLine = GARNET_DISP_DDC_LINE;'
@@ -418,6 +421,8 @@ plant 193 $S "start publishes IOGLBundleName after registerService" '	if (gl_ena
 		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 	else
 		removeProperty("IOGLBundleName");'
+plant 194 src/GarnetDisplayOps.h 'ABI 2 table accepts index 3 without ABI 3' 'if (index >= 3u && index <= GARNET_DISP_INDEX_MAX) return o->abi >= GARNET_DISP_ABI_DYNAMIC ? GARNET_DOV_OK : GARNET_DOV_ABI;' 'if (index >= 3u && index <= GARNET_DISP_INDEX_MAX) return GARNET_DOV_OK;'
+plant 195 src/GarnetDisplayOps.h 'ABI 3 dynamic validator accepts pitch < w * 4' 'if (s->pitchBytes < s->w * 4u || (s->pitchBytes & 3u) != 0u || s->pitchBytes > 65536u) return GARNET_DSV_GEOMETRY;' 'if ((s->pitchBytes & 3u) != 0u || s->pitchBytes > 65536u) return GARNET_DSV_GEOMETRY;'
 
 echo "plants: $total run, $escaped escaped/failed"
 [ "$escaped" -eq 0 ]

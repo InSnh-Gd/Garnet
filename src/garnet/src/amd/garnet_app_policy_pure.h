@@ -30,13 +30,16 @@
 #include "garnet_multisession_pure.h"
 #include "native_open_policy_pure.h"
 #include "garnet_boot_default_pure.h"
+#include "garnet_latch_pure.h"
 #include "../GarnetAppKey.h"
 
 namespace rdna4native {
 namespace g4 {
 
 // ---- the switch -----------------------------------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr uint32_t strict_latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }

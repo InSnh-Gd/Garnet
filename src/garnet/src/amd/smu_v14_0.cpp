@@ -1873,7 +1873,7 @@ smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out)
         SMU_LOG("read_metrics: GetDriverIfVersion failed %#x", r);
         return r;
     }
-    out->layout_verified = smu_driver_if_verified(out->if_version);
+    out->layout_verified = smu_driver_if_verified(out->if_version, smu_version_from_device(dev));
 
     const uint64_t table_mc = smu_driver_table_mc(dev);
     if (table_mc == 0) {
@@ -1904,10 +1904,11 @@ smu_log_metrics(const SmuMetricsResult &res)
 {
     const SmuMetrics &m = res.metrics;
     if (!res.layout_verified) {
-        SMU_LOG("metrics: PMFW driver-IF version %#x is outside verified range %#x..%#x "
+        SMU_LOG("metrics: PMFW driver-IF version %#x is outside verified range (14.0.2: %#x..%#x, 14.0.3: %#x..%#x) "
                 "— treat decode below as UNVERIFIED. Plausibility check: %s.",
-                res.if_version, kSMUDriverIfVersion_14_0_2,
-                kSMUDriverIfVersion_14_0_2_MaxVerified,
+                res.if_version,
+                kSMUDriverIfVersion_14_0_2, kSMUDriverIfVersion_14_0_2_MaxVerified,
+                kSMUDriverIfVersion_14_0_3, kSMUDriverIfVersion_14_0_3_MaxVerified,
                 res.values_plausible ? "passed" : "FAILED");
     }
     SMU_LOG("metrics: gfx %u MHz, soc %u MHz, mem %u MHz, fclk %u MHz (counter %u)",

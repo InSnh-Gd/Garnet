@@ -19,11 +19,13 @@
 #define GARNET_DISP_FN_SYMBOL    "garnet.disp.ops"
 #define GARNET_DISP_NUB_CLASS    "GarnetDisplayNub"
 #define GARNET_DISP_INDEX_KEY    "GarnetDisplayIndex"      /* the nub's OSNumber property; the aux personalities match GarnetDisplayIndex = 1 (the monitor B) and = 2 (the monitor A, ABI 2) */
-#define GARNET_DISP_ABI          2u                        /* 0.0.658: ABI 2 = the per-index geometry table below (the table Garnet.kext builds snapshots from and both sides validate them against); the struct shapes are ABI 1's */
+#define GARNET_DISP_ABI          3u                        /* ABI 3 = append-only dynamic geometry via GARNET_DISP_F_DYNAMIC_GEOM (indices 1..4); full ABI 1/2 backwards compatibility */
 #define GARNET_DISP_ABI_MIN      1u                        /* the oldest table the monitor B's framebuffer (index 1) still accepts: an ABI-1 kext publishes index 1 only */
 #define GARNET_DISP_ABI_MULTI    2u                        /* index 2 (the monitor A) needs a core kext that speaks ABI 2: an ABI-1 table is refused cleanly (GARNET_DOV_ABI) */
+#define GARNET_DISP_ABI_DYNAMIC  3u                        /* ABI 3: dynamic geometry snapshots and display indices 3..4 */
+#define GARNET_DISP_INDEX_MAX    4u                        /* DCN 4.01 4-head display ceiling */
 #define GARNET_DISP_OPS_MAGIC    0x444E5247u               /* 'GRND' little-endian (G = 0x47 is the low byte) */
-#define GARNET_DISP_OPS_MIN      72u                       /* ABI 1 and 2: every consumer requires at least this much */
+#define GARNET_DISP_OPS_MIN      72u                       /* ABI 1, 2, and 3: every consumer requires at least this much */
 
 /* the monitor B SINK-C's mode, the one mode the M5 framebuffer offers (the CTA DTD at EDID block 1 + 0x64: 2560x1440 @ 59.95 Hz, 241.50 MHz, 2720 x 1481 total) */
 #define GARNET_DISP_INDEX        1u
@@ -56,7 +58,8 @@
 #define GARNET_DISP_INST_MONA    1u                        /* the disp2 instances (disp2.h RDNA4D2_INST_*): the monitor A is INSTANCE 1 but display INDEX 2, the monitor B instance 2 but index 1 (correction 6): ONE table maps them */
 #define GARNET_DISP_INST_MONB    2u
 
-/* flags (GarnetDispOps.flags): none defined in ABI 1 (0) */
+/* flags (GarnetDispOps.flags): 0 in ABI 1/2; ABI 3 adds dynamic geometry capability flag */
+#define GARNET_DISP_F_DYNAMIC_GEOM (1u << 0) /* ABI 3: snapshot carries arbitrary negotiated EDID geometry */
 /* trace events (framebuffer -> Garnet; Garnet.kext decides what to log) */
 #define GARNET_DTR_START_OK      1u    /* a = the framebuffer object */
 #define GARNET_DTR_START_REFUSED 2u    /* a = the GARNET_DSV_* / start verdict */
@@ -197,13 +200,14 @@ static inline uint32_t garnetdisp_ops_check(const struct GarnetDispOps *o)
 }
 
 /* 0.0.658: the ops check FOR A DISPLAY INDEX: index 2 (the monitor A) additionally needs ABI >= 2, so an ABI-1 core kext (which knows no monitor A geometry) is refused cleanly with GARNET_DOV_ABI.
-   An unknown index (neither 1 nor 2) is refused with GARNET_DOV_ABI too (the framebuffer was matched to a nub this build does not know). */
+   ABI 3 extends valid display indices to 3..GARNET_DISP_INDEX_MAX (refused with GARNET_DOV_ABI on ABI < 3). */
 static inline uint32_t garnetdisp_ops_check_for(const struct GarnetDispOps *o, uint32_t index)
 {
     const uint32_t v = garnetdisp_ops_check(o);
     if (v != GARNET_DOV_OK) return v;
     if (index == GARNET_DISP_INDEX) return GARNET_DOV_OK;
     if (index == GARNET_DISPA_INDEX) return o->abi >= GARNET_DISP_ABI_MULTI ? GARNET_DOV_OK : GARNET_DOV_ABI;
+    if (index >= 3u && index <= GARNET_DISP_INDEX_MAX) return o->abi >= GARNET_DISP_ABI_DYNAMIC ? GARNET_DOV_OK : GARNET_DOV_ABI;
     return GARNET_DOV_ABI;
 }
 
@@ -242,6 +246,38 @@ static inline uint32_t garnetdisp_snap_valid(const struct GarnetDispSnap *s)
     if (!garnetdisp_edid_header_ok(s->edid)) return GARNET_DSV_EDID_HDR;
     if (!garnetdisp_edid_sum_ok(s->edid) || !garnetdisp_edid_sum_ok(s->edid + 128)) return GARNET_DSV_EDID_SUM;
     return GARNET_DSV_OK;
+}
+
+/* ABI 3 dynamic geometry snapshot validator: accepts any negotiated DCN 4.01 timing/topology
+   within hardware bounds (640x480..7680x4320, 24..360 Hz, OTG 0..3, DDC 0..5, 1..2 EDID blocks). */
+static inline uint32_t garnetdisp_snap_valid_dynamic(const struct GarnetDispSnap *s)
+{
+    uint64_t minBytes;
+    if (!s) return GARNET_DSV_NULL;
+    if (s->index < 1u || s->index > GARNET_DISP_INDEX_MAX) return GARNET_DSV_INDEX;
+    if (s->otg >= 4u || s->ddcLine >= 6u) return GARNET_DSV_GEOMETRY;
+    if (s->w < 640u || s->w > 7680u || s->h < 480u || s->h > 4320u) return GARNET_DSV_GEOMETRY;
+    if (s->fmt != GARNET_DISP_FMT_ARGB8888) return GARNET_DSV_GEOMETRY;
+    if (s->pitchBytes < s->w * 4u || (s->pitchBytes & 3u) != 0u || s->pitchBytes > 65536u) return GARNET_DSV_GEOMETRY;
+    if (s->refresh1616 < (24u << 16) || s->refresh1616 > (360u << 16)) return GARNET_DSV_GEOMETRY;
+    if (s->pixHz < 25000000ull || s->pixHz > 2400000000ull) return GARNET_DSV_GEOMETRY;
+    minBytes = (uint64_t)s->pitchBytes * (uint64_t)s->h;
+    if (s->aperLen < minBytes || s->aperLen > (256ull << 20)) return GARNET_DSV_GEOMETRY;
+    if (s->aperPhys == 0u || (s->aperPhys & 0xFFFFull) != 0u || s->aperPhys + s->aperLen < s->aperPhys) return GARNET_DSV_APERTURE;
+    if (s->mcA == 0u || (s->mcA & 0xFFFFull) != 0u || s->mcB == 0u || (s->mcB & 0xFFFFull) != 0u || s->mcA == s->mcB) return GARNET_DSV_MC;
+    if (s->edidLen != 128u && s->edidLen != GARNET_DISP_EDID_BYTES) return GARNET_DSV_EDID_LEN;
+    if (!garnetdisp_edid_header_ok(s->edid)) return GARNET_DSV_EDID_HDR;
+    if (!garnetdisp_edid_sum_ok(s->edid)) return GARNET_DSV_EDID_SUM;
+    if (s->edidLen == GARNET_DISP_EDID_BYTES && !garnetdisp_edid_sum_ok(s->edid + 128)) return GARNET_DSV_EDID_SUM;
+    return GARNET_DSV_OK;
+}
+
+static inline uint32_t garnetdisp_snap_valid_for_ops(const struct GarnetDispOps *o, const struct GarnetDispSnap *s)
+{
+    if (o && o->abi >= GARNET_DISP_ABI_DYNAMIC && (o->flags & GARNET_DISP_F_DYNAMIC_GEOM) != 0u) {
+        return garnetdisp_snap_valid_dynamic(s);
+    }
+    return garnetdisp_snap_valid(s);
 }
 
 #endif /* GARNET_DISPLAY_OPS_H */

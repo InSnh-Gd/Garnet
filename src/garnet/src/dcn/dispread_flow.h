@@ -20,14 +20,14 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "dcn41_hazard_pure.h"
 #include "dispread.h"
 
 namespace rdna4dr {
 
-// Skip ODM_MEM_PWR_CTRL2 (abs 0x000052ef) in the census because reads freeze the bus on Navi 44.
-constexpr uint32_t kSeg2OdmMemPwrCtrl2 = 0x1e2fu;
+constexpr uint32_t kSeg2OdmMemPwrCtrl2 = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 constexpr bool is_read_hazard(uint32_t baseIdx, uint32_t off) {
-    return baseIdx == 2u && off == kSeg2OdmMemPwrCtrl2;
+    return rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(baseIdx, off);
 }
 
 struct DdcResult {

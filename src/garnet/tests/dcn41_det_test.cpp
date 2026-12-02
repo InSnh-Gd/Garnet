@@ -195,6 +195,46 @@ int main() {
 		       "DET2 shrink timeout aborts before modifying DET0");
 	}
 
+	// 4b. Parameterized single-pipe DET expansion on non-OTG0 active pipes (OTG1, OTG2, OTG3).
+	for (uint32_t activeOtg = 1u; activeOtg < kNumPipes; ++activeOtg) {
+		MockDet m;
+		m.initLiveRx9060Xt();
+		// Light ONLY activeOtg; turn OTG0 off and initialize DET<activeOtg> = 0x303.
+		for (uint32_t p = 0u; p < kNumPipes; ++p) {
+			m.regs[kSeg2 + kSeg2Otg0Control + p * kSeg2OtgStride] = (p == activeOtg) ? 0x00010001u : 0u;
+			m.regs[kSeg2 + kSeg2Det0Ctrl + p] = (p == activeOtg) ? 0x00000303u : 0x00000003u;
+		}
+		const auto r = expand_single_pipe_det(m.makeHw(), activeOtg);
+		expect(r.status == kOk && r.det0Before == 3u && r.det0After == 9u && r.compbufCur == 1u,
+		       "expand_single_pipe_det expands active non-OTG0 pipe 3 -> 9");
+		expect(m.regs[kSeg2 + kSeg2Det0Ctrl + activeOtg] == 0x00000909u,
+		       "DET<activeOtg> commits 0x909");
+		for (uint32_t p = 0u; p < kNumPipes; ++p) {
+			if (p != activeOtg) {
+				expect(m.regs[kSeg2 + kSeg2Det0Ctrl + p] == 0u,
+				       "inactive peer DET pipe zeroed cleanly");
+			}
+		}
+		expect(m.writeOrder.size() == 4u && m.writeOrder[3] == kSeg2Det0Ctrl + activeOtg,
+		       "all 3 inactive DET pipes shrunk BEFORE active DET grows");
+		expect(m.maxLiveCrbSum <= kUefiCrbBudgetSegs && m.deniedWrites == 0u,
+		       "non-OTG0 DET expansion stays within UEFI budget and allowlist");
+
+		// Multi-pipe safety: if OTG0 is also lit alongside activeOtg, skip untouched.
+		m.regs[kSeg2 + kSeg2Otg0Control] = 0x00010001u;
+		m.writeOrder.clear();
+		const auto rMulti = expand_single_pipe_det(m.makeHw(), activeOtg);
+		expect(rMulti.status == kSkippedMultiPipe && m.writeOrder.empty(),
+		       "multi-pipe OTG0 + activeOtg skips expansion untouched");
+	}
+	{
+		MockDet m;
+		m.initLiveRx9060Xt();
+		const auto rBad = expand_single_pipe_det(m.makeHw(), kNumPipes);
+		expect(rBad.status == kIoError && m.writeOrder.empty(),
+		       "out-of-range activeOtg >= 4 fails closed with kIoError");
+	}
+
 	// 5. OPTC0 underflow probe: clean vs underflowed vs soft-reset hazard guard.
 	{
 		MockDet m;

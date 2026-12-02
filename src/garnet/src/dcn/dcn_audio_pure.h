@@ -363,7 +363,7 @@ inline bool isSupportedSampleRate(uint32_t sampleRateHz) {
 	}
 }
 
-// HDMI 1.4b/2.0 Audio Clock Regeneration (N, CTS) integer calculator (zero floating point).
+// HDMI 1.4b/2.0 Audio Clock Regeneration (N, CTS) calculator.
 // Uses CEA-861 / HDMI Table 7-1..7-3 exact N values for standard 1000/1001 and integer clocks,
 // and exact integer N/CTS derivation for arbitrary pixel clocks (1080p, 1440p, 4K120, 4K160, etc.).
 inline AcrParams computeHdmiAcr(uint64_t pixelClockHz, uint32_t sampleRateHz) {

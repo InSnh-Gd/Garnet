@@ -211,8 +211,8 @@ inline bool parseEdidVrrCaps(const uint8_t *edid, size_t len, VrrCaps *out,
 	return true;
 }
 
-// Compute generic OTG_V_TOTAL_MIN / OTG_V_TOTAL_MAX integer bounds for any active display timing
-// and monitor VRR range. Pure 64-bit integer arithmetic (zero floating point).
+// Compute generic OTG_V_TOTAL_MIN / OTG_V_TOTAL_MAX bounds for any active display timing
+// and monitor VRR range.
 inline VrrTimingBounds computeVrrTimingBounds(const rdna4edidmodes::DetailedTiming &timing,
                                               const VrrCaps &caps) {
 	VrrTimingBounds out {};

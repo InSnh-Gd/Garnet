@@ -461,7 +461,7 @@ static void a8_framebuffer(const std::string &root) {
     // ---- the shared header: shapes and constants
     expect_u("GarnetDispSnap is 336 bytes", sizeof(GarnetDispSnap), 336); expect_u("GarnetDispOps ABI 1 is 72 bytes", sizeof(GarnetDispOps), 72);
     expect_u("the ops magic is 'GRND' little-endian", GARNET_DISP_OPS_MAGIC, (uint32_t)'G' | ((uint32_t)'R' << 8) | ((uint32_t)'N' << 16) | ((uint32_t)'D' << 24));
-    expect_u("ABI 2 (0.0.6; ABI 1 is still the monitor B's minimum)", GARNET_DISP_ABI, 2); expect_u("... minimum 1", GARNET_DISP_ABI_MIN, 1); expect_u("the table minimum is 72", GARNET_DISP_OPS_MIN, 72);
+    expect_u("ABI 3 (append-only dynamic geometry; ABI 1/2 stay backwards compatible)", GARNET_DISP_ABI, 3); expect_u("... minimum 1", GARNET_DISP_ABI_MIN, 1); expect_u("the table minimum is 72", GARNET_DISP_OPS_MIN, 72);
     expect_u("the aperture is 2560 x 1440 x 4 = 14,745,600 bytes = 225 x 64 KiB", GARNET_DISP_BYTES, 2560ull * 1440ull * 4ull); expect_u("... = 225 x 64 KiB", GARNET_DISP_BYTES, 225ull * 65536ull);
     expect_u("the pitch is 2560 x 4", GARNET_DISP_PITCH, 2560u * 4u);
     expect_u("refresh = (241500000 << 16) / (2720 * 1481)", GARNET_DISP_REFRESH1616, (uint32_t)((241500000ull << 16) / (2720ull * 1481ull)));
@@ -594,7 +594,7 @@ static void a8_framebuffer(const std::string &root) {
     // the start ORDER: kill switch < metal-ws < nub class < ops < snapshot < snapshot check < verdict < IOFramebuffer::start
     { const std::string b = body_of(src, "bool GarnetFramebuffer::start(IOService *provider) {");
       const size_t ks = b.find("GARNET_AUX_ENTER(false);"), ws = b.find("PE_parse_boot_argn(\"garnet-metal-ws\""), nb = b.find("garnet_is_class(provider, GARNET_DISP_NUB_CLASS)"), lg = b.find("!metalWs && isNub && garnet_layout_gate()"), go = b.find("garnet_get_dops(provider)"), oc = b.find("garnetdisp_ops_check_for(o, pidx)"),
-                   sn = b.find("o->snapshot((void *)provider, &s)"), sv = b.find("fb_snap_for_index(&s, pidx)"), vd = b.find("fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv)"), rf = b.find("if (v != kFbStartOk) return false;"), sup = b.find("IOFramebuffer::start(provider)");
+                   sn = b.find("o->snapshot((void *)provider, &s)"), sv = b.find("fb_snap_for_index_ops(o, &s, pidx)"), vd = b.find("fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv)"), rf = b.find("if (v != kFbStartOk) return false;"), sup = b.find("IOFramebuffer::start(provider)");
       expect(ks != std::string::npos && ws != std::string::npos && nb != std::string::npos && lg != std::string::npos && go != std::string::npos && oc != std::string::npos && sn != std::string::npos && sv != std::string::npos && vd != std::string::npos && rf != std::string::npos && sup != std::string::npos, "start has all its steps");
       expect(ks < ws && ws < nb && nb < lg && lg < go && go < oc && oc < sn && sn < sv && sv < vd && vd < rf && rf < sup, "ORDER in GarnetFramebuffer::start: kill switch < metal-ws < nub class < RUNTIME LAYOUT GATE < ops < snapshot < validation < verdict < refuse < IOFramebuffer::start");
       expect(b.find("layoutOk ? garnet_get_dops(provider) : nullptr") != std::string::npos && b.find("layoutOk ? garnetdisp_ops_check_for(o, pidx)") != std::string::npos && b.find("ov == GARNET_DOV_OK ? o->snapshot(") != std::string::npos, "the ops are fetched only after the layout gate passed (from the nub), the snapshot only from a good table");
@@ -804,7 +804,8 @@ static void a10_mona_framebuffer(const std::string &root) {
     const std::string src = slurp(root + "/src/GarnetAccel.cpp") + "\n" + slurp(root + "/src/garnet_accel_display_impl.inc"), pure = slurp(root + "/src/garnetaccel_pure.h"), plist = slurp(root + "/Info.plist"), inst = slurp(root + "/INSTALL.md"), dops = slurp(root + "/src/GarnetDisplayOps.h");
     // ---- the per-index geometry (the shared table) and the provider index
     expect_u("provider index: the monitor B", fb_provider_index(true, 1), 1); expect_u("provider index: the monitor A", fb_provider_index(true, 2), 2);
-    expect_u("provider index: 0 / 3 / a huge value / no property are unknown", fb_provider_index(true, 0) + fb_provider_index(true, 3) + fb_provider_index(true, 0x100000001ull) + fb_provider_index(false, 1), 0);
+    expect_u("provider index: ABI 3 heads 3 and 4", fb_provider_index(true, 3), 3); expect_u("provider index: head 4", fb_provider_index(true, 4), 4);
+    expect_u("provider index: 0 / 5 / a huge value / no property are unknown", fb_provider_index(true, 0) + fb_provider_index(true, 5) + fb_provider_index(true, 0x100000001ull) + fb_provider_index(false, 1), 0);
     { GarnetDispSnap d = good_snap(), a = mona_snap();
       expect_u("the monitor B's snapshot is valid for index 1", fb_snap_for_index(&d, 1), GARNET_DSV_OK); expect_u("the monitor A's snapshot is valid for index 2", fb_snap_for_index(&a, 2), GARNET_DSV_OK);
       expect_u("the monitor A's snapshot under the monitor B's nub (index 1) is refused", fb_snap_for_index(&a, 1), GARNET_DSV_INDEX); expect_u("the monitor B's snapshot under the monitor A's nub (index 2) is refused", fb_snap_for_index(&d, 2), GARNET_DSV_INDEX);
@@ -832,7 +833,7 @@ static void a10_mona_framebuffer(const std::string &root) {
       o.abi = 1u; const uint32_t ovMonA = garnetdisp_ops_check_for(&o, 2);
       expect_u("start verdict: an ABI-1 table for the monitor A is an ops refusal", fb_start_verdict(true, false, true, true, ovMonA, 0, GARNET_DSV_OK), kFbStartOps); }
     // ---- source pins: start reads the nub's index and uses it for the ops check and the snapshot check; nothing is hard-wired to 2560x1440
-    { const std::string b = body_of(src, "bool GarnetFramebuffer::start(IOService *provider) {"); const size_t pi = b.find("garnet_provider_index(provider)"), oc = b.find("garnetdisp_ops_check_for(o, pidx)"), sv = b.find("fb_snap_for_index(&s, pidx)");
+    { const std::string b = body_of(src, "bool GarnetFramebuffer::start(IOService *provider) {"); const size_t pi = b.find("garnet_provider_index(provider)"), oc = b.find("garnetdisp_ops_check_for(o, pidx)"), sv = b.find("fb_snap_for_index_ops(o, &s, pidx)");
       expect(pi != std::string::npos && oc != std::string::npos && sv != std::string::npos && pi < oc && oc < sv, "start: the nub's index is read BEFORE the ops check and the snapshot check, which both use it");
       expect(src.find("OSDynamicCast(OSNumber, nub->getProperty(GARNET_DISP_INDEX_KEY))") != std::string::npos && src.find("fb_provider_index(n != nullptr,") != std::string::npos, "the index is the nub's GarnetDisplayIndex OSNumber"); }
     { std::string fbcode = src; const size_t a = fbcode.find("// ---- GarnetFramebuffer (aux 0.0.4, M5)"); fbcode = a == std::string::npos ? "" : fbcode.substr(a);
@@ -841,6 +842,50 @@ static void a10_mona_framebuffer(const std::string &root) {
       std::string pcode = pure; const size_t b2 = pcode.find("// ---- the monitor B framebuffer (aux 0.0.4"), e2 = pcode.find("// ---- task window"); pcode = (b2 == std::string::npos || e2 == std::string::npos) ? "" : pcode.substr(b2, e2 - b2);
       expect(!pcode.empty() && pcode.find("GARNET_DISP_W") == std::string::npos && pcode.find("GARNET_DISP_H") == std::string::npos && pcode.find("GARNET_DISP_BYTES") == std::string::npos && pcode.find("GARNET_DISP_PITCH") == std::string::npos && pcode.find("2560") == std::string::npos && pcode.find("1440") == std::string::npos,
              "the pure framebuffer answers use no monitor B constant (only the snapshot and the shared validators)"); }
+    // ---- ABI 3 append-only dynamic geometry (5K ultrawide, 144Hz, indices 1..4) with full ABI 2 backwards compatibility
+    {
+        expect_u("ABI 3 dynamic geometry version constant", GARNET_DISP_ABI_DYNAMIC, 3);
+        expect_u("ABI 3 supports 4 display heads", GARNET_DISP_INDEX_MAX, 4);
+        GarnetDispOps o3 = good_dops();
+        o3.abi = GARNET_DISP_ABI_DYNAMIC;
+        o3.flags = GARNET_DISP_F_DYNAMIC_GEOM;
+        expect_u("ABI 3 table accepts index 3", garnetdisp_ops_check_for(&o3, 3), GARNET_DOV_OK);
+        expect_u("ABI 3 table accepts index 4", garnetdisp_ops_check_for(&o3, 4), GARNET_DOV_OK);
+        expect_u("ABI 3 table rejects index 5", garnetdisp_ops_check_for(&o3, 5), GARNET_DOV_ABI);
+        GarnetDispOps o2 = good_dops();
+        o2.abi = GARNET_DISP_ABI_MULTI;
+        o2.flags = 0u;
+        expect_u("ABI 2 table still refuses index 3 cleanly", garnetdisp_ops_check_for(&o2, 3), GARNET_DOV_ABI);
+
+        // Dynamic 5120x1440@60Hz snapshot on index 3 / OTG3 / DDC0.
+        GarnetDispSnap dyn = good_snap();
+        dyn.index = 3u; dyn.otg = 3u; dyn.ddcLine = 0u;
+        dyn.w = 5120u; dyn.h = 1440u; dyn.pitchBytes = 5120u * 4u;
+        dyn.refresh1616 = 60u << 16; dyn.pixHz = 469000000ull;
+        dyn.aperLen = (uint64_t)dyn.pitchBytes * dyn.h;
+        expect_u("ABI 3 dynamic snapshot (5120x1440@60Hz on index 3/OTG3) passes fb_snap_for_index_ops",
+                 fb_snap_for_index_ops(&o3, &dyn, 3u), GARNET_DSV_OK);
+        expect_u("ABI 3 dynamic snapshot still refuses mismatched provider index",
+                 fb_snap_for_index_ops(&o3, &dyn, 2u), GARNET_DSV_INDEX);
+        expect_u("ABI 2 table rejects dynamic 5K snapshot on index 3 (backwards compatibility)",
+                 fb_snap_for_index_ops(&o2, &dyn, 3u), GARNET_DSV_INDEX);
+        { GarnetDispSnap bad = dyn; bad.pitchBytes = dyn.w * 4u - 4u;
+          expect_u("ABI 3 rejects pitch < w * 4", fb_snap_for_index_ops(&o3, &bad, 3u), GARNET_DSV_GEOMETRY); }
+        { GarnetDispSnap bad = dyn; bad.aperLen = (uint64_t)dyn.pitchBytes * dyn.h - 4096ull;
+          expect_u("ABI 3 rejects aperLen < pitch * h", fb_snap_for_index_ops(&o3, &bad, 3u), GARNET_DSV_GEOMETRY); }
+        { GarnetDispSnap bad = dyn; bad.otg = 4u;
+          expect_u("ABI 3 rejects OTG >= 4", fb_snap_for_index_ops(&o3, &bad, 3u), GARNET_DSV_GEOMETRY); }
+        // Dynamic 1920x1080@144Hz snapshot on index 1 / OTG0 / DDC1.
+        GarnetDispSnap dyn144 = good_snap();
+        dyn144.index = 1u; dyn144.otg = 0u; dyn144.ddcLine = 1u;
+        dyn144.w = 1920u; dyn144.h = 1080u; dyn144.pitchBytes = 1920u * 4u;
+        dyn144.refresh1616 = 144u << 16; dyn144.pixHz = 335160000ull;
+        dyn144.aperLen = (uint64_t)dyn144.pitchBytes * dyn144.h;
+        expect_u("ABI 3 dynamic snapshot (1080p@144Hz on index 1/OTG0) passes",
+                 fb_snap_for_index_ops(&o3, &dyn144, 1u), GARNET_DSV_OK);
+        expect_u("ABI 2 table without dynamic flag still enforces fixed index-1 geometry",
+                 fb_snap_for_index_ops(&o2, &dyn144, 1u), GARNET_DSV_GEOMETRY);
+    }
     // ---- the personalities
     { const size_t a = plist.find("<key>GarnetFramebuffer2</key>"), e = plist.find("<key>GarnetAccelerator</key>"); const std::string p = (a == std::string::npos || e == std::string::npos) ? "" : plist.substr(a, e - a);
       expect(!p.empty() && p.find("<key>IOProviderClass</key>\n\t\t\t<string>GarnetDisplayNub</string>") != std::string::npos && p.find("<key>IOClass</key>\n\t\t\t<string>GarnetFramebuffer</string>") != std::string::npos && p.find("<key>IOMatchCategory</key>\n\t\t\t<string>IOFramebuffer</string>") != std::string::npos &&

@@ -231,11 +231,26 @@ int main() {
         expect(messages.empty(), "all guarded teardown unclamp rejections emit zero SMU traffic");
     }
 
-    // SMU IF 0x2E..0x33 verification and effective GFXCLK decoding.
+    // SMU 14.0.2 vs 14.0.3 per-version verified IF range table.
     expect(!amdgpu::smu_driver_if_verified(0x2Du), "IF 0x2D is below verified range");
     expect(amdgpu::smu_driver_if_verified(0x2Eu), "IF 0x2E is verified");
-    expect(amdgpu::smu_driver_if_verified(0x33u), "IF 0x33 (RX 9060 XT PMFW) is verified");
-    expect(!amdgpu::smu_driver_if_verified(0x34u), "unknown newer IF 0x34 stays unverified");
+    expect(amdgpu::smu_driver_if_verified(0x33u), "IF 0x33 (SMU 14.0.2) is verified");
+    expect(!amdgpu::smu_driver_if_verified(0x34u), "SMU 14.0.2 IF 0x34 stays unverified");
+    expect(amdgpu::smu_version_from_mp1(14u, 0u, 2u) == amdgpu::SmuVersion::V14_0_2 &&
+           amdgpu::smu_version_from_mp1(14u, 0u, 3u) == amdgpu::SmuVersion::V14_0_3 &&
+           amdgpu::smu_version_from_mp1(14u, 0u, 9u) == amdgpu::SmuVersion::Unknown,
+           "smu_version_from_mp1 maps 14.0.2, 14.0.3, and unknown versions");
+    expect(amdgpu::smu_driver_if_verified(0x2Eu, amdgpu::SmuVersion::V14_0_2) &&
+           amdgpu::smu_driver_if_verified(0x33u, amdgpu::SmuVersion::V14_0_2) &&
+           !amdgpu::smu_driver_if_verified(0x34u, amdgpu::SmuVersion::V14_0_2),
+           "SMU 14.0.2 verifies 0x2E..0x33 and rejects 0x34");
+    expect(amdgpu::smu_driver_if_verified(0x2Eu, amdgpu::SmuVersion::V14_0_3) &&
+           amdgpu::smu_driver_if_verified(0x34u, amdgpu::SmuVersion::V14_0_3) &&
+           amdgpu::smu_driver_if_verified(0x36u, amdgpu::SmuVersion::V14_0_3) &&
+           !amdgpu::smu_driver_if_verified(0x37u, amdgpu::SmuVersion::V14_0_3),
+           "SMU 14.0.3 (Navi 48 / R9700) verifies 0x2E..0x36 and rejects 0x37");
+    expect(!amdgpu::smu_driver_if_verified(0x33u, amdgpu::SmuVersion::Unknown),
+           "unknown SMU version fails closed on IF verification");
 
     // Active load (RX 9060 XT live 143 W FP32 snapshot: CurrClock stuck at 1000, PreDs 3088).
     amdgpu::SmuMetrics active {};

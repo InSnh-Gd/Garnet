@@ -23,6 +23,7 @@
 
 #include "garnet_submit_pure.h"   // the return codes, would_exceed, kNativeVmid / vmid_ok (via garnet_native_boot_pure.h)
 #include "garnet_boot_default_pure.h"
+#include "garnet_latch_pure.h"
 
 namespace rdna4native {
 namespace g2 {
@@ -30,7 +31,9 @@ namespace g2 {
 using s1c::kOk; using s1c::kExclusive; using s1c::kAborted; using s1c::kBadArg; using s1c::kNoMemory;
 
 // ---- the switch ---------------------------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 constexpr uint32_t latch_value(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 

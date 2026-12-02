@@ -2,14 +2,15 @@
 // scrambling + 1/40 clock ratio) and HDMI 2.1 FRL (3x3..4x12 Gbps) mode/rate
 // selector, CTA-861 AVI & HDR10 Static Metadata InfoFrame packers, FRL link
 // training state machine, and runtime refresh-rate transition with rollback.
-// Pure integer C++17: zero floating-point/SIMD, zero kernel headers.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+#include "amd/garnet_latch_pure.h"
 #include "dcn41_dpms_pure.h"
+#include "dcn41_hazard_pure.h"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_modeset.h"
 #include "dcn41_modeset_wait_pure.h"
@@ -26,12 +27,12 @@ constexpr uint32_t kMaxFifoPollIters          = 2000u;   // 20 ms at 10 us/step
 constexpr uint32_t kMaxFrlReadyPolls          = 200u;    // 200 ms at 1 ms/step (HDMI 2.1a LTS:2)
 constexpr uint32_t kMaxFrlTrainSteps          = 64u;     // Bounded LTS:3 training iterations
 constexpr uint32_t kMaxFrlStartPolls          = 200u;    // Bounded LTS:P FRL_START poll
-constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = 0x1e2fu; // Navi 44 hard-deny bus hazard (abs 0x52ef)
+constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 
 // Opt-in boot-arg latch helpers for garnet-hdmi-frl=1 (default OFF until live HW sign-off).
-constexpr uint32_t kLatchUnset = 0u;
-constexpr uint32_t kLatchOff   = 1u;
-constexpr uint32_t kLatchOn    = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 
 inline bool hdmi_frl_boot_enabled(bool present, uint32_t value) { return present && value == 1u; }
 inline uint32_t hdmi_frl_latch_value(bool present, uint32_t value) {

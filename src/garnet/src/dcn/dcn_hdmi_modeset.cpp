@@ -1,7 +1,6 @@
 // dcn_hdmi_modeset.cpp: Kernel glue for DCN 4.01 HDMI 2.0 TMDS & HDMI 2.1 FRL
 // runtime refresh-rate switching, DC_I2C SCDC read/write, DMUB clock/PHY setup,
 // VPG CTA-861 AVI/HDR10 InfoFrame updates, and atomic rollback.
-// Pure integer kernel code: zero floating-point/SIMD instructions.
 #include "dcn_hdmi_modeset.h"
 #include "dcn_internal.hpp"
 

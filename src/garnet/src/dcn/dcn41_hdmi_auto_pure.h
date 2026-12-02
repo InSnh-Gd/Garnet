@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "amd/garnet_latch_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dpms_pure.h"
 #include "edid_modes_pure.h"
@@ -32,9 +33,9 @@ constexpr uint32_t kVreadyOffset  = 300u;
 
 // ---- Unified boot-arg policy (garnet-dual-display=1, default OFF) ----
 
-constexpr uint32_t kLatchUnset = 0u;
-constexpr uint32_t kLatchOff   = 1u;
-constexpr uint32_t kLatchOn    = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 
 inline bool dual_display_boot_enabled(bool present, uint32_t value) {
 	return present && value == 1u;
@@ -356,9 +357,9 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 			continue;
 		}
 		if (pclkKhz64 == 0ULL || pclkKhz64 > res.tmdsCeilingKhz) continue;
-		if (t.width < 640u || t.height < 480u || t.width > 3840u || t.height > 2160u) continue;
+		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) continue;
 		const uint32_t mhz = t.refreshMilliHz();
-		if (mhz < 48000u || mhz > 125000u) continue;
+		if (mhz < 24000u || mhz > 360000u) continue;
 
 		const uint64_t score = mode_rank_score(t, preferAbi2Profile);
 		if (!haveBest || score > bestScore) {
@@ -462,6 +463,37 @@ inline bool route_conflicts_primary(const SecondaryRoute &sec,
 	if (!route_valid(sec)) return true;
 	return sec.otg == primaryOtg || sec.dig == primaryDig ||
 	       sec.link == primaryLink || sec.hpd == primaryHpd;
+}
+
+// Enumerate all non-primary candidate DCN 4.01 ports (DIG/PHY/PLL/HPD/DDC 0..3)
+// paired with free non-primary OTG indices, avoiding any fixed 2-monitor lock-in.
+inline uint32_t build_secondary_routes(uint32_t primaryOtg,
+                                       uint32_t primaryDig,
+                                       uint32_t primaryLink,
+                                       uint32_t primaryHpd,
+                                       SecondaryRoute out[rdna4det::kNumPipes]) {
+	if (!out) return 0u;
+	uint8_t freeOtgs[rdna4det::kNumPipes] {};
+	uint32_t nFreeOtgs = 0u;
+	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		if (p != primaryOtg) freeOtgs[nFreeOtgs++] = static_cast<uint8_t>(p);
+	}
+	uint32_t count = 0u;
+	for (uint32_t port = 0u; port < 4u && count < nFreeOtgs; ++port) {
+		if (port == primaryDig || port == primaryLink || port == primaryHpd) continue;
+		SecondaryRoute cand {};
+		cand.otg = freeOtgs[count];
+		cand.dig = static_cast<uint8_t>(port);
+		cand.link = static_cast<uint8_t>(port);
+		cand.pll = static_cast<uint8_t>(port);
+		cand.hpd = static_cast<uint8_t>(port);
+		cand.ddcLine = static_cast<uint8_t>(port);
+		cand.disp2Inst = (port == 3u) ? 2u : ((port == 2u) ? 1u : 0u);
+		if (!route_conflicts_primary(cand, primaryOtg, primaryDig, primaryLink, primaryHpd)) {
+			out[count++] = cand;
+		}
+	}
+	return count;
 }
 
 inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec, bool isHdmiMode) {

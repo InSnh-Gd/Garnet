@@ -174,7 +174,7 @@ int main() {
 		expect(contains_mode(list, 1440u, 900u), "DisplayID Type I detailed timing extracted");
 	}
 
-	// DisplayID 2.0 extension block with Type VII rev 2 (Mi Monitor 3840x2160@160Hz 1408MHz) + zero padding.
+	// DisplayID 2.0 extension block with Type VII rev 2 (3840x2160@160Hz, 1408 MHz high-refresh profile) + zero padding.
 	{
 		uint8_t did[128] {};
 		did[0] = 0x70u; // DisplayID extension tag
@@ -182,7 +182,7 @@ int main() {
 		did[2] = 0x79u; // 121 payload bytes (end = 126, zero-padded to end!)
 		did[3] = 0x05u;
 		did[4] = 0x00u;
-		// Type VII timing (tag=0x22, rev=0x02, len=20) — exact live Mi Monitor bytes
+		// Type VII timing (tag=0x22, rev=0x02, len=20) — 3840x2160@160Hz, 1408 MHz CVT-RB2 descriptor
 		static constexpr uint8_t kType7[23] = {
 			0x22u, 0x02u, 0x14u,
 			0xffu, 0x7bu, 0x15u, 0x04u,

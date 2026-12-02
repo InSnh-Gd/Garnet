@@ -15,6 +15,7 @@
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOReturn.h>
+#include "GarnetDisplayOps.h"
 
 class GarnetDriver;
 
@@ -28,6 +29,9 @@ public:
 	// Automatic secondary HDMI nub publication under garnet-dual-display=1 (default OFF).
 	// Validates the live HELD plane + DDC EDID directly and registers the matching GarnetDisplayNub.
 	static uint32_t autoPublishSecondary(GarnetDriver *owner, uint32_t inst, const uint8_t edid[256]);
+	// ABI 3 dynamic-geometry secondary nub publication for arbitrary EDID modes/ports.
+	static uint32_t autoPublishSecondaryDynamic(GarnetDriver *owner, const GarnetDispGeom &geom,
+	                                            const uint8_t edid[256], uint32_t edidLen);
 	// Publish read-only dual-display status properties on GarnetDriver for Garnet.app / garnetctl.
 	static void publishDualDisplayProperties(GarnetDriver *owner, bool enabled,
 	                                         const char *state, const char *mode, const char *reason);

@@ -169,11 +169,14 @@ inline FbStart fb_start_verdict(bool auxOn, bool metalWsPresent, bool providerIs
 // 0.0.6 (ABI 2, the monitor A): ONE class, TWO personalities (GarnetDisplayIndex 1 = the monitor B, 2 = the monitor A). The provider's index property decides which geometry the snapshot MUST carry: the ops table is checked FOR THAT INDEX
 // (garnetdisp_ops_check_for: index 2 needs an ABI-2 table, so an ABI-1 bring-up kext is refused cleanly) and the snapshot must be valid for its own index (garnetdisp_snap_valid: the per-index geometry table of GarnetDisplayOps.h)
 // AND carry exactly the index of the nub it was fetched from. Nothing is hard-wired to the monitor B's resolution here: the mode, the pixel format, the aperture and the EDID all come from the snapshot.
-inline uint32_t fb_provider_index(bool haveNumber, uint64_t value) { return (haveNumber && (value == GARNET_DISP_INDEX || value == GARNET_DISPA_INDEX)) ? (uint32_t)value : 0u; }
-inline uint32_t fb_snap_for_index(const GarnetDispSnap *s, uint32_t providerIndex) {
-    const uint32_t v = garnetdisp_snap_valid(s);
+inline uint32_t fb_provider_index(bool haveNumber, uint64_t value) { return (haveNumber && (value >= GARNET_DISP_INDEX && value <= GARNET_DISP_INDEX_MAX)) ? (uint32_t)value : 0u; }
+inline uint32_t fb_snap_for_index_ops(const GarnetDispOps *o, const GarnetDispSnap *s, uint32_t providerIndex) {
+    const uint32_t v = garnetdisp_snap_valid_for_ops(o, s);
     if (v != GARNET_DSV_OK) return v;
     return s->index == providerIndex ? (uint32_t)GARNET_DSV_OK : (uint32_t)GARNET_DSV_INDEX;
+}
+inline uint32_t fb_snap_for_index(const GarnetDispSnap *s, uint32_t providerIndex) {
+    return fb_snap_for_index_ops(nullptr, s, providerIndex);
 }
 
 // The one display mode: id 1, depth 0. The display's one mode (the monitor B: its CTA DTD at 59.95 Hz; the monitor A: 1920x1080 @ 60 Hz) comes from the snapshot; maxDepthIndex 0; Valid | Safe | Default.

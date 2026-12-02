@@ -782,8 +782,8 @@ inline Apply apply_120_locked(const Hw &hw, State &st, rdna4n_mode_result *r) {
         if (!a.writeFailed) write_group_locked(hw, st, kGrpMsa, r, a);                                // step 7: MSA
     }
     if (!a.writeFailed && !a.lockFail) {
-        // 0.0.608 (design notes, "blanked transition"): the OPTC underflow the DTO / OTG changes leave behind is recorded (reported only) and CLEARED while the stream is still blanked and nothing is on the glass,
-        // so the judged reads that follow (the settle read after the unblank, the sampler) see only what happens on a visible picture. Linux never judges it (it clears it after disable_crtc).
+        // Blanked transition: record and clear any OPTC underflow left by the DTO/OTG switch while the stream is still blanked,
+        // so the post-unblank settle read and sampler only see events on a visible picture (Linux clears it after disable_crtc).
         { const UfRead ut = uf_read(hw); p.ufOptcApTrans = ut.optc; (void)uf_record(hw, st, ut, kUfTransition); if (uf_is_bad(ut)) (void)uf_clear_locked(hw, st); }
         if (wrap_unblank_locked(hw, st) != RDNA4N_MODE_SEQ_OK) a.resyncFail = true;                     // step 8
         p.dioPostUnblankErrs = err_count(hw.rd(hw.ctx, kRegPixelRateCntl)) - err_count(p.dioHoldBase);   // 0.0.608: DIO errors from the hold's raise to just after the unblank (reported, not judged)

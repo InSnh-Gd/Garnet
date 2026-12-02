@@ -118,7 +118,7 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 	if (byPci) {
 		char model[64];
 		snprintf(model, sizeof(model), "AMD Radeon %s", amdgpu::asic_pci_name_rev(byPci, device, pciRev));
-		// Publish as NUL-terminated OSData (macOS PCI GPU convention; Geekbench calls CFDataGetBytePtr).
+		// Publish as NUL-terminated OSData (macOS PCI GPU convention; compute benchmarks query CFDataGetBytePtr).
 		if (OSData *modelData = OSData::withBytes(model, static_cast<unsigned int>(strlen(model) + 1))) {
 			pciDevice->setProperty("model", modelData);
 			modelData->release();
@@ -873,7 +873,9 @@ void GarnetDriver::runStages(uint32_t target) {
 		setProperty("SMU,FirmwareVersion", static_cast<uint64_t>(ctx.smuVersion), 32);
 		if (ctx.dev && ctx.dev->smuDriverIfVersion != 0u) {
 			setProperty("SMU,DriverIfVersion", static_cast<uint64_t>(ctx.dev->smuDriverIfVersion), 32);
-			setProperty("SMU,MetricsLayoutVerified", amdgpu::smu_driver_if_verified(ctx.dev->smuDriverIfVersion));
+			setProperty("SMU,MetricsLayoutVerified",
+			            amdgpu::smu_driver_if_verified(ctx.dev->smuDriverIfVersion,
+			                                           amdgpu::smu_version_from_device(*ctx.dev)));
 		}
 	}
 	if (ctx.gfx.num_active_cus != 0u)

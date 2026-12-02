@@ -23,13 +23,16 @@
 //
 #pragma once
 #include <stdint.h>
+#include "garnet_latch_pure.h"
 #include "../GarnetDisplayOps.h"
 #include "../dcn/agdc_types.h"               // rdna4_agdc_timing (the 0x921 reply's timing record)
 
 namespace rdna4m6 {
 
 // ---- the boot-arg latch garnet-m6 (same shape as every latch of the kext: present AND == 1) ------------------------------------------------------------------------------------------------
-constexpr uint32_t kLatchUnset = 0u, kLatchOff = 1u, kLatchOn = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 constexpr uint32_t latch_value(bool present, uint32_t value) { return (present && value == 1u) ? kLatchOn : kLatchOff; }
 constexpr bool latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 // The latch is READ ONCE: the first caller runs `read` (which parses the boot-arg and returns kLatchOn / kLatchOff), the winner of the compare-and-swap stores it, and every later call - including the losers of a race -

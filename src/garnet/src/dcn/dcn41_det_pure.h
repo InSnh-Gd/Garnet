@@ -111,33 +111,41 @@ inline bool wait_det_current(const Hw &hw, uint32_t pipe, uint32_t wantSegs) {
 	return wait_crb_current(hw, kSeg2Det0Ctrl + pipe, wantSegs);
 }
 
-// Safely shrink unused DET1..3 to 0 and expand DET0 to `targetSegs` (default 9 = 576 KiB)
-// when ONLY OTG0 is active, following upstream dcn401_hubbub.c shrink-before-grow order.
-inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = kTargetDet0Segs) {
+// Safely shrink all inactive DET pipes to 0 and expand DET<activeOtg> to `targetSegs`
+// (default 9 = 576 KiB) when ONLY `activeOtg` is lit, following upstream
+// dcn401_hubbub.c shrink-before-grow order.
+inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
+                                           uint32_t targetSegs = kTargetDet0Segs) {
 	ExpandResult res {};
-	if (!hw.rdSeg2 || !hw.wrSeg2 || targetSegs == 0u || targetSegs > kDetSizeMask) return res;
-
-	// 1. Confirm OTG0 is lit and OTG1..3 are completely off.
-	const uint32_t otg0 = hw.rdSeg2(hw.cookie, kSeg2Otg0Control);
-	if (otg0 == 0xffffffffu) { res.status = kIoError; return res; }
-	if ((otg0 & kOtgActiveMask) == 0u) { res.status = kSkippedMultiPipe; return res; }
-	for (uint32_t p = 1u; p < kNumPipes; ++p) {
-		const uint32_t otgp = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + p * kSeg2OtgStride);
-		if (otgp == 0xffffffffu) { res.status = kIoError; return res; }
-		if ((otgp & kOtgActiveMask) != 0u) { res.status = kSkippedMultiPipe; return res; }
+	if (!hw.rdSeg2 || !hw.wrSeg2 || activeOtg >= kNumPipes ||
+	    targetSegs == 0u || targetSegs > kDetSizeMask) {
+		return res;
 	}
 
-	// 2. Check CRB budget against max(COMPBUF_SIZE, COMPBUF_SIZE_CURRENT) and DET0_SIZE_CURRENT.
+	// 1. Confirm activeOtg is lit and every other OTG is completely off.
+	for (uint32_t p = 0u; p < kNumPipes; ++p) {
+		const uint32_t otgp = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + p * kSeg2OtgStride);
+		if (otgp == 0xffffffffu) { res.status = kIoError; return res; }
+		const bool isLit = (otgp & kOtgActiveMask) != 0u;
+		if (p == activeOtg) {
+			if (!isLit) { res.status = kSkippedMultiPipe; return res; }
+		} else {
+			if (isLit) { res.status = kSkippedMultiPipe; return res; }
+		}
+	}
+
+	// 2. Check CRB budget against max(COMPBUF_SIZE, COMPBUF_SIZE_CURRENT) and DET<activeOtg>_SIZE_CURRENT.
+	const uint32_t activeDetReg = kSeg2Det0Ctrl + activeOtg;
 	const uint32_t compRaw = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
-	const uint32_t det0Raw = hw.rdSeg2(hw.cookie, kSeg2Det0Ctrl);
-	if (compRaw == 0xffffffffu || (compRaw & kCompbufCfgErrMask) != 0u || det0Raw == 0xffffffffu) {
+	const uint32_t detRaw  = hw.rdSeg2(hw.cookie, activeDetReg);
+	if (compRaw == 0xffffffffu || (compRaw & kCompbufCfgErrMask) != 0u || detRaw == 0xffffffffu) {
 		res.status = kIoError;
 		return res;
 	}
 	const uint32_t compProg = compRaw & kDetSizeMask;
 	const uint32_t compCur = (compRaw & kDetCurMask) >> kDetCurShift;
 	res.compbufCur = (compProg > compCur) ? compProg : compCur;
-	res.det0Before = (det0Raw & kDetCurMask) >> kDetCurShift;
+	res.det0Before = (detRaw & kDetCurMask) >> kDetCurShift;
 	res.det0After = res.det0Before;
 	if (res.det0Before >= targetSegs) {
 		res.status = kAlreadyExpanded;
@@ -148,8 +156,9 @@ inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = 
 		return res;
 	}
 
-	// 3. Shrink inactive pipes DET1..3 to 0 FIRST so total CRB segments never exceed budget.
-	for (uint32_t p = 1u; p < kNumPipes; ++p) {
+	// 3. Shrink all inactive pipes to 0 FIRST so total CRB segments never exceed budget.
+	for (uint32_t p = 0u; p < kNumPipes; ++p) {
+		if (p == activeOtg) continue;
 		const uint32_t reg = kSeg2Det0Ctrl + p;
 		const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
 		if (cur == 0xffffffffu) { res.status = kIoError; return res; }
@@ -165,14 +174,14 @@ inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = 
 		}
 	}
 
-	// 4. Grow DET0 to targetSegs and wait for hardware DET0_SIZE_CURRENT commit.
-	const uint32_t nextDet0 = (det0Raw & ~kDetSizeMask) | (targetSegs & kDetSizeMask);
-	if (!hw.wrSeg2(hw.cookie, kSeg2Det0Ctrl, nextDet0)) {
+	// 4. Grow DET<activeOtg> to targetSegs and wait for hardware DET_SIZE_CURRENT commit.
+	const uint32_t nextDet = (detRaw & ~kDetSizeMask) | (targetSegs & kDetSizeMask);
+	if (!hw.wrSeg2(hw.cookie, activeDetReg, nextDet)) {
 		res.status = kIoError;
 		return res;
 	}
-	if (!wait_det_current(hw, 0u, targetSegs)) {
-		const uint32_t after = hw.rdSeg2(hw.cookie, kSeg2Det0Ctrl);
+	if (!wait_det_current(hw, activeOtg, targetSegs)) {
+		const uint32_t after = hw.rdSeg2(hw.cookie, activeDetReg);
 		if (after != 0xffffffffu) res.det0After = (after & kDetCurMask) >> kDetCurShift;
 		res.status = kPollTimeout;
 		return res;
@@ -185,6 +194,10 @@ inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = 
 	res.det0After = targetSegs;
 	res.status = kOk;
 	return res;
+}
+
+inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = kTargetDet0Segs) {
+	return expand_single_pipe_det(hw, 0u, targetSegs);
 }
 
 struct CrbPlan {

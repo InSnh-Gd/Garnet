@@ -3,13 +3,14 @@
 #pragma once
 
 #include <stdint.h>
+#include "garnet_latch_pure.h"
 
 namespace rdna4native {
 namespace irqwait {
 
-constexpr uint32_t kLatchUnset = 0u;
-constexpr uint32_t kLatchOff   = 1u;
-constexpr uint32_t kLatchOn    = 2u;
+using rdna4latch::kLatchUnset;
+using rdna4latch::kLatchOff;
+using rdna4latch::kLatchOn;
 
 // Boot-arg `garnet-irq-wait`: default ON when absent or non-zero; `=0` disables IRQ wait.
 constexpr uint32_t latch_value(bool present, uint32_t val) {

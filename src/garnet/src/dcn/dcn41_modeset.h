@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dcn41_hazard_pure.h"
 #include "dcn41_modeset_wait_pure.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
@@ -91,10 +92,9 @@ constexpr uint32_t kSeg2Otg0PipeUpd      = 0x1b9eu; // OTG0_OTG_PIPE_UPDATE_STAT
 constexpr uint32_t kSeg2Otg0PstateReg    = 0x1b9fu; // OTG0_OTG_PSTATE_REGISTER (abs 0x505f)
 constexpr uint32_t kSeg2OtgStride        = 0x0080u;
 
-// Accessing ODM_MEM_PWR_CTRL2 (abs 0x000052ef) freezes the bus on Navi 44.
-constexpr uint32_t kSeg2OdmMemPwrCtrl2   = 0x1e2fu;
+constexpr uint32_t kSeg2OdmMemPwrCtrl2 = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 constexpr bool is_read_hazard_seg(uint32_t segIdx, uint32_t off) {
-	return segIdx == 2u && off == kSeg2OdmMemPwrCtrl2;
+	return rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(segIdx, off);
 }
 
 constexpr uint32_t kSeg2Dig0StreamMap    = 0x1f0du; // DIG0_STREAM_MAPPER_CONTROL (stride 1)

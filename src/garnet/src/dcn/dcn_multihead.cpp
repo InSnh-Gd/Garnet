@@ -1,6 +1,5 @@
 // dcn_multihead.cpp: Kernel glue for DCN 4.01 dynamic 4-head SST pipe allocation,
 // 2:1 ODM combine register programming (garnet-odm=1), and DP MST planning (garnet-mst=1).
-// Pure integer kernel code: zero floating-point/SIMD instructions.
 #include "dcn_multihead.h"
 #include "dcn_internal.hpp"
 #include "amd/amdgpu_asic.h"
@@ -104,11 +103,10 @@ rdna4multi::MallProfile activeMallProfile(GarnetDriver *owner) {
 	if (dcn_dal_clock_snapshot(&snap) && snap.umcChannels >= 2u) {
 		channels = snap.umcChannels;
 	} else if (owner && owner->deviceContext()) {
-		// Fall back to chip family channel geometry when DAL clock snapshot has not populated UMC channels yet.
-		channels = (asic->id == amdgpu::AsicId::Navi48) ? 32u : 16u;
-	} else {
-		channels = (asic->id == amdgpu::AsicId::Navi48) ? 32u : 16u;
+		const auto *dev = owner->deviceContext();
+		channels = rdna4multi::fallback_umc_channels(asic->id, dev->pciDeviceId, dev->pciRevId);
 	}
+	if (channels < 2u) return rdna4multi::MallProfile {};
 	return rdna4multi::query_mall_profile(asic->id, channels);
 }
 

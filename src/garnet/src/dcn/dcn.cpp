@@ -19,6 +19,7 @@
 //  OTG_GLOBAL_SYNC_STATUS's interrupt enable/ack bits on the lit OTG.
 //
 #include "dcn_internal.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn_hdmi_modeset.h"
 #include "dcn_multihead.h"
@@ -1876,17 +1877,25 @@ report:
 // dcn41_hubp_program_flip(HUBP0, mc, vmid 0, tmz 0, immediate false), whose writes are the ones dcnflip's 975 allowlisted
 // writes already exercised, and which dcn41 refuses for any address outside the exact set {A, B} while flip mode holds it.
 
+static int fm_active_pipe() {
+	const uint32_t pri = garnet_primary_fb_active_otg();
+	if (pri < DCN41_NUM_PIPES) return static_cast<int>(pri);
+	return lit_otg();
+}
+
 uint32_t fmArmed() { return gDcn.armed ? 1u : 0u; }
 
 uint32_t fmTestFlipHeld() { return gDcn.flipHeld ? 1u : 0u; }
 
 int fmHubpGeom(uint32_t *vpW, uint32_t *vpH, uint32_t *pitchPx, uint32_t *fmt, uint32_t *swMode) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
-	if (lit_otg() != 0) return DCN41_E_INST;
-	const uint32_t dim   = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim,  0u));
-	const uint32_t pitch = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch,    0u));
-	const uint32_t cfg   = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig,   0u));
-	const uint32_t tile  = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, 0u));
+	const int p = fm_active_pipe();
+	if (p < 0 || p >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	const uint32_t pipe = static_cast<uint32_t>(p);
+	const uint32_t dim   = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim,  pipe));
+	const uint32_t pitch = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch,    pipe));
+	const uint32_t cfg   = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig,   pipe));
+	const uint32_t tile  = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, pipe));
 	*vpW = dim & 0xFFFFu; *vpH = (dim >> 16) & 0xFFFFu;
 	*pitchPx = (pitch & 0xFFFFu) + 1u;          /* hubp401 writes surface_pitch - 1 */
 	*fmt = cfg & 0x7Fu; *swMode = tile & 0x1Fu;
@@ -1895,25 +1904,32 @@ int fmHubpGeom(uint32_t *vpW, uint32_t *vpH, uint32_t *pitchPx, uint32_t *fmt, u
 
 int fmReadFront(uint32_t *pending, uint64_t *earliest) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
 	bool p = true;
-	const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, 0u, &p, earliest);
+	const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, static_cast<uint32_t>(pIdx), &p, earliest);
 	*pending = p ? 1u : 0u;
 	return rc;
 }
 
 int fmReadPrimary(uint64_t *mc) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
-	return dcn41_hubp_read_primary_addr(&gDcn.d, 0u, mc);
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	return dcn41_hubp_read_primary_addr(&gDcn.d, static_cast<uint32_t>(pIdx), mc);
 }
 
 int fmFlip(uint64_t mc, const char *tag) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return DCN41_E_UNINIT;
-	const int layout = dcn41_hubp_require_linear(&gDcn.d, 0u);
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	const uint32_t pipe = static_cast<uint32_t>(pIdx);
+	const int layout = dcn41_hubp_require_linear(&gDcn.d, pipe);
 	if (layout != DCN41_OK) return layout;
 	gDcn.tag = tag;
-	return dcn41_hubp_program_flip(&gDcn.d, 0u, mc, 0u, false, false);
+	return dcn41_hubp_program_flip(&gDcn.d, pipe, mc, 0u, false, false);
 }
 
 // The exact flip set {A, B} (n 2) or none (n 0). Also seeds the device's request record from the programmed address when no
@@ -1921,12 +1937,15 @@ int fmFlip(uint64_t mc, const char *tag) {
 // EARLIEST_INUSE against what the hardware was last told, not against 0.
 int fmSetExact(uint64_t a, uint64_t b, uint32_t n) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
-	if (n != 0u && !gDcn.d.hubp_request_valid[0]) {
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	const uint32_t pipe = static_cast<uint32_t>(pIdx);
+	if (n != 0u && !gDcn.d.hubp_request_valid[pipe]) {
 		uint64_t cur = 0;
-		const int r = dcn41_hubp_read_primary_addr(&gDcn.d, 0u, &cur);
+		const int r = dcn41_hubp_read_primary_addr(&gDcn.d, pipe, &cur);
 		if (r != DCN41_OK || cur == 0) return r != DCN41_OK ? r : DCN41_E_ADDR;
-		gDcn.d.hubp_request_addr[0] = cur;
-		gDcn.d.hubp_request_valid[0] = 1;
+		gDcn.d.hubp_request_addr[pipe] = cur;
+		gDcn.d.hubp_request_valid[pipe] = 1;
 	}
 	const uint64_t ab[2] = { a, b };
 	return dcn41_dev_set_flip_exact(&gDcn.d, n ? ab : nullptr, n);
@@ -1934,7 +1953,9 @@ int fmSetExact(uint64_t a, uint64_t b, uint32_t n) {
 
 int fmFrameCount(uint32_t *fc) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
-	return dcn41_otg_get_frame_count(&gDcn.d, 0u, fc);
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	return dcn41_otg_get_frame_count(&gDcn.d, static_cast<uint32_t>(pIdx), fc);
 }
 
 uint64_t fmAllowCounts(uint64_t *refused) {
@@ -1942,25 +1963,29 @@ uint64_t fmAllowCounts(uint64_t *refused) {
 	return gDcn.allow.allowed;
 }
 
-// build 0.0.519: the A/B test's CRC witness. OTG0 only (fmFlip and fmFrameCount are HUBP0/OTG0), the
-// same crc_enable/crc_read/crc_disable dcnflip uses (: the CRC is taken at the timing generator over the active raster).
+// build 0.0.519: the A/B test's CRC witness on the active primary OTG.
 int fmCrcBegin() {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return DCN41_E_UNINIT;
-	if (lit_otg() != 0) return DCN41_E_INST;
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	const uint32_t pipe = static_cast<uint32_t>(pIdx);
 	bool en = false;
 	uint32_t aw = 0, ah = 0;
-	if (dcn41_otg_get_active_size(&gDcn.d, 0u, &en, &aw, &ah) != DCN41_OK || !en || aw == 0 || ah == 0) return DCN41_E_INST;
-	crc_enable(0u, aw, ah);
-	wait_frames(0u, 3u);
+	if (dcn41_otg_get_active_size(&gDcn.d, pipe, &en, &aw, &ah) != DCN41_OK || !en || aw == 0 || ah == 0) return DCN41_E_INST;
+	crc_enable(pipe, aw, ah);
+	wait_frames(pipe, 3u);
 	return DCN41_OK;
 }
 
 int fmCrcRead(uint32_t frames, uint32_t *rg, uint32_t *b) {
 	if (!gDcn.armed) return DCN41_E_UNINIT;
-	if (frames) wait_frames(0u, frames);
-	crc_read(0u, rg, b);
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
+	const uint32_t pipe = static_cast<uint32_t>(pIdx);
+	if (frames) wait_frames(pipe, frames);
+	crc_read(pipe, rg, b);
 	return DCN41_OK;
 }
 
@@ -1968,7 +1993,9 @@ void fmCrcEnd() {
 	if (!gDcn.armed) return;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return;
-	crc_disable(0u);
+	const int pIdx = fm_active_pipe();
+	if (pIdx < 0 || pIdx >= static_cast<int>(DCN41_NUM_PIPES)) return;
+	crc_disable(static_cast<uint32_t>(pIdx));
 }
 
 }  // namespace rdna4dcn
