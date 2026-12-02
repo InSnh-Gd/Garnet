@@ -304,6 +304,28 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
                                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                        stg->_buf, 1u, &bic);
         }
+        VkImageMemoryBarrier toGen = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->opt_img,
+            .subresourceRange = {
+                .aspectMask = f->barrierAspect,
+                .baseMipLevel = 0u, .levelCount = 1u,
+                .baseArrayLayer = 0u, .layerCount = 1u,
+            },
+        };
+        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+            RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0u, 0u, NULL, 0u, NULL, 1u, &toGen);
+        }
         rdna4_host_visibility_barrier(cmd);
     }, NULL);
 

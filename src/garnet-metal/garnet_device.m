@@ -676,7 +676,11 @@ static MTLComputePipelineReflection *gm_build_compute_reflection(id dev,
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
-    return rdna4g_supports_feature_set((unsigned long)featureSet) ? YES : NO;
+    /* Legacy macOS feature sets: macOS_GPUFamily1_v1 (10000) .. macOS_GPUFamily2_v1 (10005),
+     * including macOS_ReadWriteTextureTier2 (10002). */
+    const unsigned long fs = (unsigned long)featureSet;
+    if (fs < 10000ul || fs > 10005ul) return NO;
+    return [self supportsFamily:MTLGPUFamilyMac2];
 }
 
 - (BOOL)deviceSupportsFeatureSet:(MTLFeatureSet)featureSet {

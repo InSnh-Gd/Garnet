@@ -226,7 +226,8 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     tex->_v4ResId = (uint64_t)(slot + 1u);
     if (tex->_view != VK_NULL_HANDLE) {
         VkImageLayout lay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        rdna4_v4_bindless_write_texture(slot, tex->_view, lay);
+        BOOL hasStorage = ((tex->_usage & MTLTextureUsageShaderWrite) != 0 && !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
+        rdna4_v4_bindless_write_texture(slot, tex->_view, lay, hasStorage);
     }
     pthread_mutex_lock(&g_texRegMu);
     if (!g_v4Textures) g_v4Textures = [NSMapTable strongToWeakObjectsMapTable];
@@ -615,8 +616,9 @@ static BOOL gm_upload_buffer_to_2d_image(RDNA4Texture *tex, VkBuffer srcBuf,
     }
 
     /* Allocate coherent staging buffer and upload initial IOSurface pixels for non-linear images
-     * so WindowServer and Metal clients reading an existing IOSurface never observe VRAM garbage. */
-    if (!_iosLinear && stageSz && _dev) {
+     * not owned by the WindowServer VRAM surface cache so clients never observe VRAM garbage,
+     * while preserving live cached VRAM surfaces and Tier-2 RO shadows untouched. */
+    if (!_iosLinear && !_vsOwned && stageSz && _dev) {
         _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev length:stageSz
                                                   options:MTLResourceStorageModeShared
                                                     bytes:NULL noCopy:NO readOnly:NO heap:nil];
