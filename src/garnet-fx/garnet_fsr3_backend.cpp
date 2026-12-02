@@ -1,7 +1,7 @@
 #include "garnet_fsr3_backend.h"
 #include "garnet_fsr3_jobs.h"
 
-#include <FidelityFX/host/ffx_util.h>
+#include <api/internal/ffx_util.h>
 
 #include <algorithm>
 #include <array>
@@ -18,41 +18,41 @@
 namespace {
 
 struct image_format {
-    FfxSurfaceFormat ffx;
+    FfxApiSurfaceFormat ffx;
     VkFormat vk;
     uint32_t bytes;
     bool integer;
 };
 
 constexpr image_format formats[] = {
-    {FFX_SURFACE_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, 1, false},
-    {FFX_SURFACE_FORMAT_R8_UINT, VK_FORMAT_R8_UINT, 1, true},
-    {FFX_SURFACE_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, 2, false},
-    {FFX_SURFACE_FORMAT_R16_FLOAT, VK_FORMAT_R16_SFLOAT, 2, false},
-    {FFX_SURFACE_FORMAT_R16_SNORM, VK_FORMAT_R16_SNORM, 2, false},
-    {FFX_SURFACE_FORMAT_R16_UNORM, VK_FORMAT_R16_UNORM, 2, false},
-    {FFX_SURFACE_FORMAT_R16G16_FLOAT, VK_FORMAT_R16G16_SFLOAT, 4, false},
-    {FFX_SURFACE_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SINT, 4, true},
-    {FFX_SURFACE_FORMAT_R32_FLOAT, VK_FORMAT_R32_SFLOAT, 4, false},
-    {FFX_SURFACE_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, 4, true},
-    {FFX_SURFACE_FORMAT_R32G32_FLOAT, VK_FORMAT_R32G32_SFLOAT, 8, false},
-    {FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 4, false},
-    {FFX_SURFACE_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, 4, false},
-    {FFX_SURFACE_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, 4, false},
-    {FFX_SURFACE_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB, 4, false},
-    {FFX_SURFACE_FORMAT_R11G11B10_FLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, false},
-    {FFX_SURFACE_FORMAT_R10G10B10A2_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, false},
-    {FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 8, false},
-    {FFX_SURFACE_FORMAT_R32G32B32A32_FLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 16, false},
+    {FFX_API_SURFACE_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, 1, false},
+    {FFX_API_SURFACE_FORMAT_R8_UINT, VK_FORMAT_R8_UINT, 1, true},
+    {FFX_API_SURFACE_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, 2, false},
+    {FFX_API_SURFACE_FORMAT_R16_FLOAT, VK_FORMAT_R16_SFLOAT, 2, false},
+    {FFX_API_SURFACE_FORMAT_R16_SNORM, VK_FORMAT_R16_SNORM, 2, false},
+    {FFX_API_SURFACE_FORMAT_R16_UNORM, VK_FORMAT_R16_UNORM, 2, false},
+    {FFX_API_SURFACE_FORMAT_R16G16_FLOAT, VK_FORMAT_R16G16_SFLOAT, 4, false},
+    {FFX_API_SURFACE_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SINT, 4, true},
+    {FFX_API_SURFACE_FORMAT_R32_FLOAT, VK_FORMAT_R32_SFLOAT, 4, false},
+    {FFX_API_SURFACE_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, 4, true},
+    {FFX_API_SURFACE_FORMAT_R32G32_FLOAT, VK_FORMAT_R32G32_SFLOAT, 8, false},
+    {FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 4, false},
+    {FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, 4, false},
+    {FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, 4, false},
+    {FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB, 4, false},
+    {FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, false},
+    {FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, false},
+    {FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 8, false},
+    {FFX_API_SURFACE_FORMAT_R32G32B32A32_FLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 16, false},
 };
 
-const image_format *find_format(FfxSurfaceFormat format) {
-    for (const auto &entry : formats) if (entry.ffx == format) return &entry;
+const image_format *find_format(uint32_t format) {
+    for (const auto &entry : formats) if (static_cast<uint32_t>(entry.ffx) == format) return &entry;
     return nullptr;
 }
 
 struct fsr_resource {
-    FfxResourceDescription description{};
+    FfxApiResourceDescription description{};
     garnet_fx_image_t image{};
     VkBuffer buffer{};
     VkDeviceMemory memory{};
@@ -98,13 +98,13 @@ struct garnet_fsr3_backend {
         const auto index = static_cast<uint32_t>(resource.internalIndex);
         return index < resources.size() ? resources[index].get() : nullptr;
     }
-    FfxResource exported(FfxResourceInternal resource) const {
+    FfxApiResource exported(FfxResourceInternal resource) const {
         auto *found = find(resource);
         if (!found || !found->image.image) return {};
-        FfxResource external{};
+        FfxApiResource external{};
         external.resource = &found->image;
         external.description = found->description;
-        external.state = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+        external.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
         return external;
     }
     size_t free_slot() const {
@@ -157,7 +157,7 @@ VkResult garnet_fsr3_backend::create(const FfxCreateResourceDescription &source,
     if (!resource) return VK_ERROR_OUT_OF_HOST_MEMORY;
     resource->description = desc;
     VkResult result;
-    if (desc.type == FFX_RESOURCE_TYPE_BUFFER) {
+    if (desc.type == FFX_API_RESOURCE_TYPE_BUFFER) {
         if (!desc.size || desc.size % 4) return VK_ERROR_INITIALIZATION_FAILED;
         VkBufferCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -172,9 +172,9 @@ VkResult garnet_fsr3_backend::create(const FfxCreateResourceDescription &source,
         if (result == VK_SUCCESS) result = vkBindBufferMemory(host.device, resource->buffer, resource->memory, 0);
     } else {
         const auto *format = find_format(desc.format);
-        if (!format || desc.type != FFX_RESOURCE_TYPE_TEXTURE2D || !desc.width || !desc.height || desc.depth != 1)
+        if (!format || desc.type != FFX_API_RESOURCE_TYPE_TEXTURE2D || !desc.width || !desc.height || desc.depth != 1)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        const bool writable = desc.usage & FFX_RESOURCE_USAGE_UAV;
+        const bool writable = desc.usage & FFX_API_RESOURCE_USAGE_UAV;
         uint32_t max_levels = 1;
         for (uint32_t extent = desc.width > desc.height ? desc.width : desc.height; extent > 1; extent >>= 1) ++max_levels;
         const uint32_t levels = desc.mipCount ? desc.mipCount : max_levels;
@@ -304,7 +304,7 @@ VkResult garnet_fsr3_backend::run(const FfxGpuJobDescription &job) {
                 auto *resource = backend.find(handle);
                 if (!resource || !resource->image.image) return VK_ERROR_INITIALIZATION_FAILED;
                 const bool write = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                if (write && !(resource->description.usage & FFX_RESOURCE_USAGE_UAV)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                if (write && !(resource->description.usage & FFX_API_RESOURCE_USAGE_UAV)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 if (write && !resource->borrowed) mip = std::min(mip, resource->description.mipCount - 1);
                 if (mip >= resource->description.mipCount) return VK_ERROR_INITIALIZATION_FAILED;
                 VkResult result = backend.prepare(*resource);
@@ -331,9 +331,9 @@ VkResult garnet_fsr3_backend::run(const FfxGpuJobDescription &job) {
         };
         const VkResult result = garnet_fsr3_record_job(encode.command, job.computeJobDescriptor, bindings, encode.allocate_set, encode.context);
         if (result != VK_SUCCESS) return result;
-        if (shaders.recorded) {
+        if (shaders.recorded && job.computeJobDescriptor.pipeline) {
             for (const auto &kernel : kernels) {
-                if (kernel.handle != job.computeJobDescriptor.pipeline.pipeline) continue;
+                if (kernel.handle != job.computeJobDescriptor.pipeline->pipeline) continue;
                 shaders.recorded(shaders.context, kernel.shader.path);
                 break;
             }
@@ -407,21 +407,21 @@ garnet_fsr3_backend *garnet_fsr3_backend_create(const garnet_fx_vk_host_t &host,
 
 void garnet_fsr3_backend_destroy(garnet_fsr3_backend *backend) { delete backend; }
 
-FfxResource garnet_fsr3_import(const garnet_fx_image_t &image, bool writable) {
+FfxApiResource garnet_fsr3_import(const garnet_fx_image_t &image, bool writable) {
     if (!image.image) return {};
-    FfxSurfaceFormat format = FFX_SURFACE_FORMAT_UNKNOWN;
+    FfxApiSurfaceFormat format = FFX_API_SURFACE_FORMAT_UNKNOWN;
     for (const auto &entry : formats) if (entry.vk == image.format) format = entry.ffx;
-    if (image.format == VK_FORMAT_D32_SFLOAT) format = FFX_SURFACE_FORMAT_R32_FLOAT;
-    if (image.format == VK_FORMAT_D16_UNORM) format = FFX_SURFACE_FORMAT_R16_UNORM;
-    FfxResource resource{};
+    if (image.format == VK_FORMAT_D32_SFLOAT) format = FFX_API_SURFACE_FORMAT_R32_FLOAT;
+    if (image.format == VK_FORMAT_D16_UNORM) format = FFX_API_SURFACE_FORMAT_R16_UNORM;
+    FfxApiResource resource{};
     resource.resource = const_cast<garnet_fx_image_t *>(&image);
-    resource.description = {FFX_RESOURCE_TYPE_TEXTURE2D, format, {image.extent.width}, {image.extent.height},
-        {1}, 1, FFX_RESOURCE_FLAGS_NONE, writable ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY};
-    resource.state = writable ? FFX_RESOURCE_STATE_UNORDERED_ACCESS : FFX_RESOURCE_STATE_COMPUTE_READ;
+    resource.description = {FFX_API_RESOURCE_TYPE_TEXTURE2D, static_cast<uint32_t>(format), {image.extent.width}, {image.extent.height},
+        {1}, 1, FFX_API_RESOURCE_FLAGS_NONE, writable ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY};
+    resource.state = writable ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ;
     return resource;
 }
 
-VkResult garnet_fsr3_create_shared(garnet_fsr3_backend *backend, const FfxCreateResourceDescription &desc, FfxResource &out) {
+VkResult garnet_fsr3_create_shared(garnet_fsr3_backend *backend, const FfxCreateResourceDescription &desc, FfxApiResource &out) {
     FfxResourceInternal resource;
     const VkResult result = backend->create(desc, resource);
     if (result == VK_SUCCESS) out = backend->exported(resource);
@@ -450,9 +450,6 @@ FfxInterface garnet_fsr3_backend_interface(garnet_fsr3_backend *backend) {
     FfxInterface interface{};
     interface.device = backend;
     backend->jobs.attach(interface);
-    interface.fpGetSDKVersion = [](FfxInterface *) -> FfxVersionNumber {
-        return FFX_MAKE_VERSION(FFX_SDK_VERSION_MAJOR, FFX_SDK_VERSION_MINOR, FFX_SDK_VERSION_PATCH);
-    };
     interface.fpCreateBackendContext = [](FfxInterface *, FfxEffect, FfxEffectBindlessConfig *, FfxUInt32 *context) -> FfxErrorCode {
         *context = 0;
         return FFX_OK;
@@ -476,7 +473,7 @@ FfxInterface garnet_fsr3_backend_interface(garnet_fsr3_backend *backend) {
         }
         return FFX_OK;
     };
-    interface.fpRegisterResource = [](FfxInterface *interface, const FfxResource *external, FfxUInt32, FfxResourceInternal *out) -> FfxErrorCode {
+    interface.fpRegisterResource = [](FfxInterface *interface, const FfxApiResource *external, FfxUInt32, FfxResourceInternal *out) -> FfxErrorCode {
         *out = {};
         if (!external->resource) return FFX_OK;
         auto &backend = backend_for(interface);
@@ -505,11 +502,16 @@ FfxInterface garnet_fsr3_backend_interface(garnet_fsr3_backend *backend) {
     interface.fpGetResource = [](FfxInterface *interface, FfxResourceInternal handle) { return backend_for(interface).exported(handle); };
     interface.fpGetResourceDescription = [](FfxInterface *interface, FfxResourceInternal handle) {
         const auto *resource = backend_for(interface).find(handle);
-        return resource ? resource->description : FfxResourceDescription{};
+        return resource ? resource->description : FfxApiResourceDescription{};
     };
-    interface.fpCreatePipeline = [](FfxInterface *interface, FfxEffect effect, FfxPass pass, uint32_t permutation,
+    interface.fpCreatePipeline = [](FfxInterface *interface, FfxShaderBlob *blob,
                                     const FfxPipelineDescription *desc, FfxUInt32, FfxPipelineState *out) -> FfxErrorCode {
         auto &backend = backend_for(interface);
+        if (!blob || !blob->entryName || std::strcmp(blob->entryName, "GARNET_FSR3_SHADER_KEY") != 0)
+            return backend.report(VK_ERROR_INITIALIZATION_FAILED);
+        const auto effect = static_cast<FfxEffect>(blob->size);
+        const FfxPass pass = blob->cbvCount;
+        const uint32_t permutation = blob->srvTextureCount;
         garnet_fsr3_pipeline_variant variant;
         if (!garnet_fsr3_pipeline_select(effect, pass, permutation, backend.optical_search_wave, variant))
             return backend.report(VK_ERROR_FEATURE_NOT_PRESENT);
@@ -527,7 +529,6 @@ FfxInterface garnet_fsr3_backend_interface(garnet_fsr3_backend *backend) {
             if (result == VK_SUCCESS) result = garnet_fsr3_pipeline_create(backend.host, variant, code.get(), bytes, *desc, *out);
             if (result == VK_SUCCESS) {
                 entry = {static_cast<garnet_fsr3_kernel *>(out->pipeline), variant.shader};
-                out->passId = pass;
             }
             return backend.report(result);
         }

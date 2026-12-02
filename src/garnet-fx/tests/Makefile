@@ -46,9 +46,7 @@ hlsl-check: $(BUILD)/test-fsr3-shaders
 	"$(BUILD)/test-fsr3-shaders" "$(HLSL_SHADERS)"
 
 FFX_PIN = ../../../third-party/fidelityfx-fsr3
-FFX_REFLECT = $(FFX_SDK)/tools/ffx_shader_compiler/libs/SPIRV-Reflect
-FFX_STAGED = $(BUILD)/ffx-reflect
-FSR3_OBJECTS = $(addprefix $(BUILD)/,garnet_fsr3_dispatch.o garnet_fsr3_reflect.o spirv_reflect.o)
+FSR3_OBJECTS = $(addprefix $(BUILD)/,garnet_fsr3_dispatch.o garnet_fsr3_reflect.o)
 FSR3_RUNTIME = $(BUILD)/libgarnet-fsr3-dispatch.a
 
 hlsl-reflect: $(BUILD)/test-fsr3-reflect
@@ -58,27 +56,10 @@ hlsl-reflect: $(BUILD)/test-fsr3-reflect
 	  "$(HLSL_SHADERS)/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass.half0.000000.spv" \
 	  "$(HLSL_SHADERS)"/*/*.spv
 
-$(FFX_STAGED)/ready: $(FFX_PIN)/spirv-reflect-derivatives.patch $(FFX_PIN)/REFLECT-SHA256SUMS | $(BUILD)
-	@test -n "$(FFX_SDK)" || { printf '%s\n' 'Set FFX_SDK to the pinned FidelityFX SDK sdk directory' >&2; exit 1; }
-	@set -eu; staged=$$(mktemp -d "$(BUILD)/ffx-reflect.XXXXXXXX"); \
-	trap 'rm -rf -- "$${staged}"' EXIT; \
-	while read -r digest relative; do \
-		mkdir -p -- "$${staged}/$$(dirname -- "$${relative}")"; \
-		cp -- "$(FFX_REFLECT)/$${relative}" "$${staged}/$${relative}"; \
-	done < "$(FFX_PIN)/REFLECT-SHA256SUMS"; \
-	(cd "$${staged}" && shasum -a 256 -c "$(abspath $(FFX_PIN)/REFLECT-SHA256SUMS)"); \
-	patch -s -F 0 -o "$${staged}/spirv_reflect.patched.c" "$${staged}/spirv_reflect.c" < "$<"; \
-	touch "$${staged}/ready"; \
-	rm -rf -- "$(FFX_STAGED)"; \
-	mv -- "$${staged}" "$(FFX_STAGED)"
-
 .DELETE_ON_ERROR:
 
-$(BUILD)/garnet_fsr3_reflect.o: ../garnet_fsr3_reflect.c ../garnet_fsr3_reflect.h $(FFX_STAGED)/ready
-	$(CC) $(CPPFLAGS) $(CFLAGS) -I"$(FFX_STAGED)" -c "$<" -o "$@"
-
-$(BUILD)/spirv_reflect.o: $(FFX_STAGED)/ready
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c "$(FFX_STAGED)/spirv_reflect.patched.c" -o "$@"
+$(BUILD)/garnet_fsr3_reflect.o: ../garnet_fsr3_reflect.c ../garnet_fsr3_reflect.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c "$<" -o "$@"
 
 $(BUILD)/garnet_fsr3_dispatch.o: ../garnet_fsr3_dispatch.c ../garnet_fsr3_dispatch.h ../garnet_fsr3_reflect.h ../garnet_fx_provider.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c "$<" -o "$@"
@@ -98,7 +79,7 @@ hlsl-sdk-bindings: $(BUILD)/test-fsr3-pipeline
 $(BUILD)/test-fsr3-pipeline: test-fsr3-pipeline.cpp $(FSR3_RUNTIME) ../garnet_fsr3_pipeline.h ../garnet_fsr3_jobs.h ../garnet_fsr3_shaders.h
 	@test -f "$(FFX_HOST_DIR)/libgarnet-fsr3-host.a" || { printf '%s\n' 'Set FFX_HOST_DIR to the output of build-host.sh' >&2; exit 1; }
 	$(CXX) $(CPPFLAGS) $(filter-out -std=c11,$(CFLAGS)) -std=c++17 -Wno-unknown-pragmas -I.. \
-	  -isystem "$(FFX_HOST_DIR)/include" "$<" "$(FSR3_RUNTIME)" -o "$@"
+	  -include "$(FFX_PIN)/host-compat.h" -isystem "$(FFX_HOST_DIR)" "$<" "$(FSR3_RUNTIME)" -o "$@"
 
 $(BUILD)/test-fsr3-reflect: test-fsr3-reflect.c ../garnet_fsr3_reflect.h $(FSR3_RUNTIME)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. "$<" "$(FSR3_RUNTIME)" -o "$@"
@@ -126,7 +107,7 @@ hlsl-effects: $(BUILD)/test-fsr3-effects
 $(BUILD)/test-fsr3-effects: test-fsr3-effects.cpp $(FSR3_EFFECT_SOURCES) $(wildcard ../garnet_fsr3*.h) ../garnet_fx_pacing.h $(FSR3_RUNTIME)
 	@test -f "$(FFX_HOST_DIR)/libgarnet-fsr3-host.a" || { printf '%s\n' 'Set FFX_HOST_DIR to the output of build-host.sh' >&2; exit 1; }
 	$(CXX) $(CPPFLAGS) $(filter-out -std=c11,$(CFLAGS)) -std=c++17 -Wno-unknown-pragmas -I.. \
-	  -include "$(FFX_PIN)/host-compat.h" -isystem "$(FFX_HOST_DIR)/include" -isystem "$(FFX_HOST_DIR)/src/shared" \
+	  -include "$(FFX_PIN)/host-compat.h" -isystem "$(FFX_HOST_DIR)" \
 	  "$<" $(FSR3_EFFECT_SOURCES) "$(FSR3_RUNTIME)" "$(FFX_HOST_DIR)/libgarnet-fsr3-host.a" $(LDFLAGS) -lvulkan -o "$@"
 
 $(BUILD)/test-wmma: test-wmma.c wmma-provider.h $(SOURCES) | $(BUILD)

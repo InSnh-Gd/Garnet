@@ -1,6 +1,6 @@
 #include "garnet_fsr3_backend.h"
 
-#include <FidelityFX/host/ffx_frameinterpolation.h>
+#include <framegeneration/fsr3/include/ffx_frameinterpolation.h>
 
 #include <cstddef>
 #include <memory>
@@ -15,7 +15,7 @@ struct garnet_fsr3_framegen {
     garnet_fsr3_kernel *overlay = nullptr;
     alignas(std::max_align_t) FfxFrameInterpolationContext interpolation;
     alignas(std::max_align_t) FfxOpticalflowContext flow;
-    FfxResource depth{}, motion{}, reconstructed{}, vectors{}, scene_change{};
+    FfxApiResource depth{}, motion{}, reconstructed{}, vectors{}, scene_change{};
     uint64_t frame_id = 0;
     bool interpolation_created = false, flow_created = false;
 
@@ -58,7 +58,7 @@ garnet_fsr3_framegen *garnet_fsr3_framegen_create(const garnet_fx_vk_host_t *hos
     interpolation.backendInterface = flow.backendInterface;
     interpolation.maxRenderSize = {config.max_render.width, config.max_render.height};
     interpolation.displaySize = flow.resolution;
-    interpolation.backBufferFormat = interpolation.previousInterpolationSourceFormat = FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    interpolation.backBufferFormat = interpolation.previousInterpolationSourceFormat = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
     if (config.reversed_depth) interpolation.flags |= FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
     if (config.hdr) interpolation.flags |= FFX_FRAMEINTERPOLATION_ENABLE_HDR_COLOR_INPUT;
     if (ffxFrameInterpolationContextCreate(&effect->interpolation, &interpolation) != FFX_OK) return nullptr;
@@ -113,7 +113,7 @@ VkResult garnet_fsr3_framegen_encode(garnet_fsr3_framegen *effect, const garnet_
     prepare.dilatedMotionVectors = effect->motion;
     prepare.reconstructedPrevDepth = effect->reconstructed;
 
-    const auto transfer = effect->config.hdr ? FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    const auto transfer = effect->config.hdr ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     FfxOpticalflowDispatchDescription flow{};
     flow.commandList = encode.command;
     flow.color = garnet_fsr3_import(frame.color, false);

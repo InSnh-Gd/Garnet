@@ -118,7 +118,7 @@ compile_modular() {
     for effect in backend upscaler framegen; do
       local obj="$objdir/garnet_fsr3_$effect.o"
       clang++ $VKINC -arch "$arch" ${=minver_flag} -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
-          -Wno-unknown-pragmas -include "$FSR_PIN/host-compat.h" -isystem "$host/include" -isystem "$host/src/shared" \
+          -Wno-unknown-pragmas -include "$FSR_PIN/host-compat.h" -isystem "$host" \
           -c "$D/../garnet-fx/garnet_fsr3_$effect.cpp" -o "$obj"
       objs+=("$obj")
     done

@@ -28,10 +28,13 @@ static void test_depth_and_counter_bindings(const char *path) {
     garnet_fsr3_shader_layout layout;
     assert(garnet_fsr3_reflect(code, bytes, &layout));
     assert(layout.local_size[0] == 8 && layout.local_size[1] == 8 && layout.local_size[2] == 1);
-    assert(layout.binding_count == 8);
-    const garnet_fsr3_binding *depth_bits = find_binding(&layout, 64), *counter = find_binding(&layout, 69);
-    assert(depth_bits && depth_bits->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && depth_bits->storage_format == VK_FORMAT_R32_UINT);
+    assert(layout.binding_count == 4);
+    const garnet_fsr3_binding *disocclusion = find_binding(&layout, 68), *counter = find_binding(&layout, 69);
+    assert(disocclusion && disocclusion->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+           disocclusion->storage_format == VK_FORMAT_R8G8_UNORM);
     assert(counter && counter->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !strcmp(counter->name, "rw_counters"));
+    const garnet_fsr3_binding *fi_constants = find_binding(&layout, 128);
+    assert(fi_constants && fi_constants->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && fi_constants->constant_bytes == 192);
     assert(!garnet_fsr3_reflect(code, bytes - 1, &layout));
     free(code);
 }
@@ -59,6 +62,8 @@ int main(int argc, char **argv) {
     uint32_t *code = read_module(argv[2], &bytes);
     garnet_fsr3_shader_layout layout;
     assert(garnet_fsr3_reflect(code, bytes, &layout));
+    const garnet_fsr3_binding *depth_bits = find_binding(&layout, 66);
+    assert(depth_bits && depth_bits->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && depth_bits->storage_format == VK_FORMAT_R32_UINT);
     const garnet_fsr3_binding *upscale_constants = find_binding(&layout, 128);
     assert(upscale_constants && upscale_constants->constant_bytes == 148);
     free(code);

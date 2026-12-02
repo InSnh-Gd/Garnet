@@ -157,18 +157,17 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
 THE POSSIBILITY OF SUCH DAMAGE.
 
 ==========================================================================
-AMD FidelityFX SDK v1.1.4 (FSR 3.1.4) (MIT)
+AMD FidelityFX SDK v2.4.0 (FSR 3.1.6 / Frame Generation 3.1.6) (MIT)
 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
-Pinned upstream commit: c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
+Pinned upstream commit: 7539ae8b6568ad29ed78a753404351daf3b5cca7
 
 third-party/fidelityfx-fsr3/ pins hashes, build/staging scripts, patches,
-and upstream notices for external FidelityFX SDK builds (SDK sources and
-compiled shaders are not committed to this tree; SPIRV-Reflect is pinned
-separately in REFLECT-SHA256SUMS and staged with its own license).
+and upstream notices for external MIT FidelityFX SDK builds (SDK sources,
+signedbin/ binaries, and compiled shaders are not committed to this tree).
 ==========================================================================
 This file is part of the FidelityFX SDK.
 
-Copyright (C) 2024 Advanced Micro Devices, Inc.
+Copyright (C) 2026 Advanced Micro Devices, Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files(the "Software"), to deal

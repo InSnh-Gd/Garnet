@@ -182,7 +182,7 @@ static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
                 loaded.ops.abi_version, loaded.ops.provider_version_id, loaded.ops.provider_capabilities,
                 (unsigned long long)garnet_fsr4_host.host_features);
         } else {
-            RDNA4LOG("MetalFX external provider unavailable or rejected; falling back to built-in MIT FSR 3.1.4");
+            RDNA4LOG("MetalFX external provider unavailable or rejected; falling back to built-in MIT FSR 3.1.6");
         }
     });
     return loaded.handle ? &loaded.ops : NULL;

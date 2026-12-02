@@ -1,6 +1,6 @@
 #include "garnet_fsr3_backend.h"
 
-#include <FidelityFX/host/ffx_fsr3upscaler.h>
+#include <upscalers/fsr3/include/ffx_fsr3upscaler.h>
 
 #include <cstddef>
 #include <memory>
@@ -9,7 +9,7 @@ struct garnet_fsr3_upscaler {
     garnet_fsr3_effect_config config;
     garnet_fsr3_backend *backend;
     alignas(std::max_align_t) FfxFsr3UpscalerContext sdk;
-    FfxResource depth{}, motion{}, reconstructed{};
+    FfxApiResource depth{}, motion{}, reconstructed{};
     bool created = false;
 
     ~garnet_fsr3_upscaler() {

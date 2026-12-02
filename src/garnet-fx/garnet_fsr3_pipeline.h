@@ -1,8 +1,8 @@
 #ifndef GARNET_FSR3_PIPELINE_H
 #define GARNET_FSR3_PIPELINE_H
 
-#include <FidelityFX/host/ffx_types.h>
-#include <FidelityFX/host/ffx_opticalflow.h>
+#include <api/internal/ffx_internal_types.h>
+#include <framegeneration/fsr3/include/ffx_opticalflow.h>
 
 #include "garnet_fsr3_dispatch.h"
 #include "garnet_fsr3_shaders.h"
@@ -89,7 +89,9 @@ static inline VkResult garnet_fsr3_job_arguments(const garnet_fsr3_shader_layout
                                                 const FfxComputeJobDescription &job,
                                                 const garnet_fsr3_job_resources &resources,
                                                 garnet_fsr3_argument (&arguments)[GARNET_FSR3_MAX_BINDINGS]) {
-    if (job.pipeline.cmdSignature) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!job.pipeline) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto &pipeline = *job.pipeline;
+    if (pipeline.cmdSignature) return VK_ERROR_FEATURE_NOT_PRESENT;
     uint32_t sampled = 0, storage = 0, read_buffers = 0, write_buffers = 0, constants = 0;
     for (uint32_t index = 0; index < layout.binding_count; ++index) {
         const auto &binding = layout.bindings[index];
@@ -98,35 +100,35 @@ static inline VkResult garnet_fsr3_job_arguments(const garnet_fsr3_shader_layout
         VkResult result;
         switch (binding.type) {
         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
-            if (sampled >= FFX_MAX_NUM_SRVS || sampled >= job.pipeline.srvTextureCount ||
-                job.pipeline.srvTextureBindings[sampled].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
+            if (sampled >= FFX_MAX_NUM_SRVS || sampled >= pipeline.srvTextureCount ||
+                pipeline.srvTextureBindings[sampled].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
             const auto &input = job.srvTextures[sampled++];
             result = resources.image(resources.context, binding, input.resource, 0, &argument.image);
             break;
         }
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
-            if (storage >= FFX_MAX_NUM_UAVS || storage >= job.pipeline.uavTextureCount ||
-                job.pipeline.uavTextureBindings[storage].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
+            if (storage >= FFX_MAX_NUM_UAVS || storage >= pipeline.uavTextureCount ||
+                pipeline.uavTextureBindings[storage].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
             const auto &output = job.uavTextures[storage++];
             result = resources.image(resources.context, binding, output.resource, output.mip, &argument.image);
             break;
         }
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
             if (binding.slot < 64) {
-                if (read_buffers >= FFX_MAX_NUM_SRVS || read_buffers >= job.pipeline.srvBufferCount ||
-                    job.pipeline.srvBufferBindings[read_buffers].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
+                if (read_buffers >= FFX_MAX_NUM_SRVS || read_buffers >= pipeline.srvBufferCount ||
+                    pipeline.srvBufferBindings[read_buffers].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
                 const auto &input = job.srvBuffers[read_buffers++];
                 result = resources.buffer(resources.context, binding, input.resource, input.offset, input.size, &argument.buffer);
             } else {
-                if (write_buffers >= FFX_MAX_NUM_UAVS || write_buffers >= job.pipeline.uavBufferCount ||
-                    job.pipeline.uavBufferBindings[write_buffers].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
+                if (write_buffers >= FFX_MAX_NUM_UAVS || write_buffers >= pipeline.uavBufferCount ||
+                    pipeline.uavBufferBindings[write_buffers].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
                 const auto &output = job.uavBuffers[write_buffers++];
                 result = resources.buffer(resources.context, binding, output.resource, output.offset, output.size, &argument.buffer);
             }
             break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
-            if (constants >= FFX_MAX_NUM_CONST_BUFFERS || constants >= job.pipeline.constCount ||
-                job.pipeline.constantBufferBindings[constants].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
+            if (constants >= FFX_MAX_NUM_CONST_BUFFERS || constants >= pipeline.constCount ||
+                pipeline.constantBufferBindings[constants].slotIndex != binding.slot) return VK_ERROR_INITIALIZATION_FAILED;
             const auto &constant = job.cbs[constants++];
             const size_t bytes = static_cast<size_t>(constant.num32BitEntries) * sizeof(uint32_t);
             if (!constant.data || bytes < binding.constant_bytes) return VK_ERROR_INITIALIZATION_FAILED;
@@ -167,7 +169,7 @@ static inline VkResult garnet_fsr3_pipeline_create(const garnet_fx_vk_host_t &ho
 static inline VkResult garnet_fsr3_record_job(VkCommandBuffer command, const FfxComputeJobDescription &job,
                                             const garnet_fsr3_job_resources &resources,
                                             garnet_fsr3_allocate_set_fn allocate, void *allocate_context) {
-    auto *kernel = static_cast<garnet_fsr3_kernel *>(job.pipeline.pipeline);
+    auto *kernel = job.pipeline ? static_cast<garnet_fsr3_kernel *>(job.pipeline->pipeline) : nullptr;
     if (!kernel) return VK_ERROR_INITIALIZATION_FAILED;
     const auto &layout = *garnet_fsr3_kernel_layout(kernel);
     garnet_fsr3_argument arguments[GARNET_FSR3_MAX_BINDINGS] = {};

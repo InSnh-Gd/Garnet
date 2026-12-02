@@ -1,7 +1,7 @@
 #include "garnet_fsr3_pipeline.h"
 #include "garnet_fsr3_jobs.h"
 
-#include <FidelityFX/host/ffx_opticalflow.h>
+#include <framegeneration/fsr3/include/ffx_opticalflow.h>
 
 #include <cassert>
 #include <cstdio>
@@ -21,15 +21,17 @@ static garnet_fsr3_shader_layout read_layout(const char *path) {
 }
 
 static void test_interpolation_job_addresses_counters_and_mips(const garnet_fsr3_shader_layout &layout) {
+    FfxPipelineState pipeline = {};
     FfxComputeJobDescription job = {};
-    assert(garnet_fsr3_pipeline_bindings(layout, job.pipeline));
-    job.uavTextures[2].resource.internalIndex = 72;
-    job.uavTextures[2].mip = 3;
+    assert(garnet_fsr3_pipeline_bindings(layout, pipeline));
+    job.pipeline = &pipeline;
+    job.uavTextures[0].resource.internalIndex = 72;
+    job.uavTextures[0].mip = 3;
     job.uavBuffers[0].resource.internalIndex = 42;
     job.uavBuffers[0].offset = 16;
     job.uavBuffers[0].size = 8;
-    uint32_t constants[44] = {0x1234};
-    job.cbs[0] = {44, constants};
+    uint32_t constants[48] = {0x1234};
+    job.cbs[0] = {48, constants};
     struct Resolved {
         uint32_t mip;
         uint32_t offset, length;
@@ -38,7 +40,7 @@ static void test_interpolation_job_addresses_counters_and_mips(const garnet_fsr3
     const garnet_fsr3_job_resources resources{
         &capture,
         [](void *context, const garnet_fsr3_binding &binding, FfxResourceInternal resource, uint32_t mip, garnet_fx_image_t *image) {
-            if (resource.internalIndex == 72 && binding.slot == 66) static_cast<Resolved *>(context)->mip = mip;
+            if (resource.internalIndex == 72 && binding.slot == 68) static_cast<Resolved *>(context)->mip = mip;
             image->view = reinterpret_cast<VkImageView>(uintptr_t(1 + resource.internalIndex));
             return VK_SUCCESS;
         },
@@ -60,7 +62,7 @@ static void test_interpolation_job_addresses_counters_and_mips(const garnet_fsr3
     };
     garnet_fsr3_argument arguments[GARNET_FSR3_MAX_BINDINGS] = {};
     assert(garnet_fsr3_job_arguments(layout, job, resources, arguments) == VK_SUCCESS);
-    assert(capture.mip == 3 && capture.offset == 16 && capture.length == 8 && capture.constant_length == 176);
+    assert(capture.mip == 3 && capture.offset == 16 && capture.length == 8 && capture.constant_length == 192);
     for (uint32_t index = 0; index < layout.binding_count; ++index) {
         if (layout.bindings[index].slot != 69) continue;
         assert(arguments[index].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -74,9 +76,11 @@ static void test_jobs_keep_staged_constants_and_stop_on_first_error(void) {
     garnet_fsr3_jobs queue;
     FfxInterface backend = {};
     queue.attach(backend);
+    FfxPipelineState pipeline = {};
+    pipeline.constCount = 1;
     FfxGpuJobDescription compute = {};
     compute.jobType = FFX_GPU_JOB_COMPUTE;
-    compute.computeJobDescriptor.pipeline.constCount = 1;
+    compute.computeJobDescriptor.pipeline = &pipeline;
     uint32_t constant = 42;
     auto &staged = compute.computeJobDescriptor.cbs[0];
     assert(backend.fpStageConstantBufferDataFunc(&backend, &constant, sizeof constant, &staged) == FFX_OK);
@@ -124,7 +128,7 @@ int main(int argc, char **argv) {
     assert(pipeline.uavBufferCount == 1 && pipeline.srvBufferCount == 0);
     assert(pipeline.uavBufferBindings[0].slotIndex == 69);
     assert(wcscmp(pipeline.uavBufferBindings[0].name, L"rw_counters") == 0);
-    assert(pipeline.uavTextureCount == 5);
+    assert(pipeline.uavTextureCount == 1 && pipeline.uavTextureBindings[0].slotIndex == 68);
     test_interpolation_job_addresses_counters_and_mips(framegen);
 
     auto upscale = read_layout(argv[2]);

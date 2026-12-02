@@ -1,7 +1,7 @@
 #ifndef GARNET_FSR3_JOBS_H
 #define GARNET_FSR3_JOBS_H
 
-#include <FidelityFX/host/ffx_interface.h>
+#include <api/internal/ffx_interface.h>
 #include <vulkan/vulkan_core.h>
 
 #include <cstring>

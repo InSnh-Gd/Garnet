@@ -1,7 +1,7 @@
 #include "garnet_fsr3_effect.h"
 #include "garnet_fx_pacing.h"
 
-#include <FidelityFX/host/ffx_fsr3upscaler.h>
+#include <upscalers/fsr3/include/ffx_fsr3upscaler.h>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>

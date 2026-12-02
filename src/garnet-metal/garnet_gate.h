@@ -395,10 +395,10 @@ static inline void rdna4g_sync_result(rdna4g_sync *s, int found) {
 
 typedef enum {
     RDNA4G_METALFX_OFF = 0,     // WindowServer, "apple" (without framegen=fsr3), or unknown value
-    RDNA4G_METALFX_AUTO,        // unset, "", or "auto": FSR 4 provider when configured, else MIT FSR 3.1.4
-    RDNA4G_METALFX_FSR3,        // "fsr3": built-in MIT FSR 3.1.4 only
-    RDNA4G_METALFX_FSR4,        // "fsr4": prefer FSR 4 provider, fallback to MIT FSR 3.1.4
-    RDNA4G_METALFX_APPLE_FG,    // "apple" + framegen="fsr3": Apple temporal, FSR 3.1.4 frame interpolation
+    RDNA4G_METALFX_AUTO,        // unset, "", or "auto": FSR 4 provider when configured, else MIT FSR 3.1.6
+    RDNA4G_METALFX_FSR3,        // "fsr3": built-in MIT FSR 3.1.6 only
+    RDNA4G_METALFX_FSR4,        // "fsr4": prefer FSR 4 provider, fallback to MIT FSR 3.1.6
+    RDNA4G_METALFX_APPLE_FG,    // "apple" + framegen="fsr3": Apple temporal, FSR 3.1.6 frame interpolation
 } rdna4g_metalfx_mode;
 
 static inline rdna4g_metalfx_mode rdna4g_metalfx_route(int isWs, const char *metalfx, const char *framegen) {

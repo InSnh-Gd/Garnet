@@ -10,7 +10,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 ## 核心亮点
 
 - **完整 Metal 3 与 Metal 4 加速**：桌面与应用全面硬件加速，普通应用默认开启 Metal 4（`WindowServer` 保持稳妥的 Metal 3），支持硬件光线追踪（含动态模糊）与 RDNA 4 硬件矩阵计算（WMMA）。
-- **内置 AMD FSR 3.1.4 超分与帧生成**：开箱自动接管 macOS MetalFX 空间缩放、时域超分与帧插值，也支持通过外部插件接入 FSR 4。
+- **内置 AMD FSR 3.1.6 超分与帧生成**：开箱自动接管 macOS MetalFX 空间缩放、时域超分与帧插值，也支持通过外部插件接入 FSR 4。
 - **OpenGL 4.1 与 Vulkan 1.4 硬件加速**：同时提供硬件 OpenGL 与可选 RADV Vulkan 支持，已在 Minecraft 的 OpenGL、Vulkan、MoltenVK 三种渲染模式下实机验证。
 - **全格式硬件视频编解码**：支持 H.264、HEVC、AV1、VP9 硬件解码与 H.264、HEVC、AV1 硬件编码，内置系统级 AV1/VP9 媒体扩展与 VideoToolbox 加速。
 - **高分高刷、10 位色、HDR10 与双屏**：支持 10 位色彩与高分高刷 DSC 显示器，提供可选 DisplayPort HDR10、实验性 DP + HDMI 双屏、显卡温度/风扇读取及防休眠黑屏保护。
@@ -151,7 +151,7 @@ tools/rdna4/build-release-dmg.sh OUT_DIR
 - **内核层**：`Garnet.kext` 负责 PCIe BAR 初始化、片上 IP 发现、固件加载、VMID、2 MiB 大页、稀疏页表（含写合并批量页表更新与锁外主机导入解固定）、GFX12 DCC、独立异步计算队列、VCN 5.0 队列、`RLC_REFCLK` GPU 时间戳、异步提交路径 SMU 电源提示与温控/风扇遥测，以及 DCN 4.01 模式设置、HDR10 与 128x128 硬件光标。`GarnetAccel.kext` 直接挂在 `IOPCIDevice` 上，并在 macOS 26.x 上通过布局指纹校验 `IOAcceleratorFamily2` 接口。
 - **用户态图形层**：Mesa RADV Darwin 使用 ACO 后端构建 `libvulkan_radeon.dylib`，提供 `VK_EXT_metal_surface`、校准时间戳（`VK_EXT_calibrated_timestamps`）和 Vulkan Video 编解码。`GarnetMetal.bundle` 基于 RADV 实现 `MTLIOAccelDevice`，将应用渲染目标 `IOSurface` 路由到池化 `OPTIMAL` 显存并异步回收过期导入，动态加载 Rust 编写的 `libgarnetxlate.dylib`（`metal2vulkan`）将 Metal AIR 翻译为 SPIR-V。
 - **Metal 3/4 与光线追踪**：支持 `MTL4CommandQueue`、`MTL4CommandBuffer`、`MTL4CommandAllocator`、统一参数表、placement-sparse 队列映射、跨命令缓冲 Suspending/Resuming 渲染通道、张量拷贝、GPU 侧间接计算派发、`MTL4Compiler` 链接/拼接/特化以及本地二进制归档与管线集序列化；接入 GFX12 硬件 WMMA `matmul2d`（`FP16`、`BF16`、`INT8`、`UINT8`）与可选 MPS Conv2D WMMA（`GARNET_MPS_WMMA=1`），支持多层光追加速结构与默认图元动态模糊、光栅顺序组，以及无反射元数据 `.metallib` 的合成反射回退。
-- **MetalFX 超分与帧生成**：内置 1,485 个 AMD FidelityFX FSR 3.1.4 计算着色器，自动支持 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX` 缩放器（设置 `GARNET_METALFX_BACKEND=apple` 可切回苹果原版），并通过 `GARNET_FSR4_PROVIDER_PATH` 暴露外置原生 FSR 4 插件接口。
+- **MetalFX 超分与帧生成**：内置 1,485 个 AMD FidelityFX FSR 3.1.6 计算着色器，自动支持 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX` 缩放器（设置 `GARNET_METALFX_BACKEND=apple` 可切回苹果原版），并通过 `GARNET_FSR4_PROVIDER_PATH` 暴露外置原生 FSR 4 插件接口。
 - **OpenGL 与硬件视频**：通过 `AppleMetalOpenGLRenderer`、`GLCoreIR`/`GLESIR` → LLVM AIR 桥接、缺失反射数据时基于 AIR 元数据的合成反射回退及 sRGB `ShaderWrite` 视图，为 `WindowServer` 之外的应用提供硬件 OpenGL 4.1 加速。Vulkan Video 支持 8 位 H.264、8/10 位 HEVC、8/10/12 位 AV1 与 8/10 位 VP9 解码，以及 H.264、HEVC（I/P 帧）与 AV1 编码（含 EFC RGB 转换与 B 帧重排）。`libgarnetvt.dylib` 运行在独立 `VkDevice` 上（`garnetctl vt-run`），`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展解码，可选 `GarnetVADriver.bundle`（`garnet-gva=1`）支持传统 AppleGVA H.264/HEVC 客户端。
 - **芯片目标参考**：Navi 44（`1002:7590`，`gfx1200`、`GC 12.0.0`、`MP0 14.0.2`、`SDMA 7.0.0`）；Navi 48（`1002:7550`，`gfx1201`、`GC 12.0.1`、`MP0 14.0.3`、`SDMA 7.0.1`）。
 - **可选与应急启动参数**（正常开机无需填写）：

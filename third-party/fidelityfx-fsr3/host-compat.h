@@ -10,6 +10,14 @@
 #include <iterator>
 #include <locale>
 
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#endif
+using std::abs;
+
+#ifndef _WIN32
+#define __declspec(x)
+#endif
 #define _countof(array) std::size(array)
 #define sprintf_s std::snprintf
 
