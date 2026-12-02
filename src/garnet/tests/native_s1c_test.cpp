@@ -764,8 +764,10 @@ static void u12_pins(const std::string &root) {
                "lazy GemVa GPU clearing is deleted");
         expect(eng.find("SDMA_OP_CONST_FILL") == std::string::npos, "never uses SDMA_OP_CONST_FILL");
         const std::string sub = fn_body(eng, "IOReturn n1c_submit(");
-        expect(in_order(sub, { "ScopedPmAccess pm;", "compute_power_note_kcq_submit();", "Session *s = sess_lock(ref, true);" }),
-               "n1c_submit notes compute-power boost for non-WS GFX/compute after ScopedPmAccess and before sess_lock");
+        expect(in_order(sub, { "ScopedPmAccess pm;", "smu_idle_dpm_note_activity(false,",
+                               "compute_power_note_kcq_submit(v.ipType == RDNA4N_HW_IP_COMPUTE);",
+                               "Session *s = sess_lock(ref, true);" }),
+               "n1c_submit notes idle-dpm and compute-power asynchronously after ScopedPmAccess and before sess_lock");
         const std::string initSrc = slurp(root + "/src/garnet/src/amd/amdgpu_init.cpp");
         expect(count_of(initSrc, "&idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr") == 4u &&
                initSrc.find("idle_dpm_kcq_busy") == std::string::npos,

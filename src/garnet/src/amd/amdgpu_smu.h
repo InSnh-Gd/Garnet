@@ -370,6 +370,7 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
 void smu_idle_dpm_manual_override(uint32_t state);
 bool smu_idle_dpm_is_low();
 void smu_idle_dpm_arm_poll();
+void smu_idle_dpm_kick_async(bool immediate);
 
 // SMU COMPUTE workload (0x20) lease and GFXCLK deep-sleep guard.
 struct ComputePowerSnapshot {
@@ -380,7 +381,7 @@ struct ComputePowerSnapshot {
 };
 void compute_power_init(DeviceContext &dev, SMUContext &smu,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
-void compute_power_note_kcq_submit();
+void compute_power_note_kcq_submit(bool directCompute = true);
 void compute_power_tick(uint64_t nowNs);
 kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask);
 kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mode,
@@ -388,6 +389,7 @@ kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mo
 void compute_power_on_resume();
 void compute_power_stop(bool detach = false);
 bool compute_power_needs_poll();
+bool compute_power_needs_immediate_tick();
 void compute_power_snapshot(ComputePowerSnapshot *out);
 
 // Lock-free KCQ busy probe and telemetry submit/fence counters (garnet_ring_submit.cpp).

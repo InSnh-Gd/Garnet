@@ -495,16 +495,77 @@ int main() {
 		static_assert(compose(0x09u, false) == 0x09u, "video idle mask is 0x09");
 		static_assert(compose(0x09u, true) == 0x29u, "video + compute mask is 0x29");
 
-		// Lease expiry boundary (kLeaseNs - 1 active, kLeaseNs expired) and force modes.
+		// Lease expiry boundary (kLeaseNs = 5 s: kLeaseNs - 1 active, kLeaseNs expired) and force modes.
+		static_assert(kLeaseNs == 5000000000ull, "compute-power anti-thrash lease is 5 s");
 		const uint64_t t0 = 5000000000ull;
-		expect(!want_active(Mode::Auto, t0, 0ull, false), "Auto inactive with no KCQ timestamp and idle ring");
-		expect(want_active(Mode::Auto, t0, 0ull, true), "Auto active when KCQ ring is busy");
-		expect(want_active(Mode::Auto, t0 - 1ull, t0, false), "Auto stays active if concurrent submit stamped newer ts");
-		expect(want_active(Mode::Auto, t0 + kLeaseNs - 1ull, t0, false), "Auto active at kLeaseNs - 1");
-		expect(!want_active(Mode::Auto, t0 + kLeaseNs, t0, false), "Auto expires at exact kLeaseNs");
-		expect(want_active(Mode::Auto, t0 + kLeaseNs, t0, true), "Auto stays active past kLeaseNs while kcqBusy");
-		expect(want_active(Mode::ForceOn, t0 + kLeaseNs * 10ull, 0ull, false), "ForceOn is always active");
-		expect(!want_active(Mode::ForceOff, t0, t0, true), "ForceOff is always inactive");
+		expect(!want_active(Mode::Auto, t0, 0ull, false, false), "Auto inactive with no KCQ timestamp and idle ring");
+		expect(!want_active(Mode::Auto, t0, 0ull, false, true),
+		       "Auto stays inactive on stray ringBusy when not already active");
+		expect(want_active(Mode::Auto, t0, 0ull, true, true),
+		       "Auto holds active lease while ring is busy");
+		expect(want_active(Mode::Auto, t0 - 1ull, t0, false, false),
+		       "Auto stays active if concurrent submit stamped newer ts");
+		expect(want_active(Mode::Auto, t0 + kLeaseNs - 1ull, t0, false, false), "Auto active at kLeaseNs - 1");
+		expect(!want_active(Mode::Auto, t0 + kLeaseNs, t0, false, false), "Auto expires at exact kLeaseNs");
+		expect(want_active(Mode::Auto, t0 + kLeaseNs, t0, true, true),
+		       "Auto stays active past kLeaseNs while already active and ringBusy");
+		expect(want_active(Mode::ForceOn, t0 + kLeaseNs * 10ull, 0ull, false, false), "ForceOn is always active");
+		expect(!want_active(Mode::ForceOff, t0, t0, true, true), "ForceOff is always inactive");
+
+		// Sustained non-WS GFX gating: sporadic UI/resize bursts stay DEFAULT; sustained load enters COMPUTE.
+		{
+			constexpr uint64_t kMs = 1000000ull;
+			State s {};
+			// Sporadic UI submits (< kGfxSustainedSubmits) never enter COMPUTE and clear pending state.
+			observe_gfx(s, 1000ull * kMs + 250ull * kMs, 1000ull * kMs, kGfxSustainedSubmits - 1u, false);
+			expect(s.lastKcqNs == 0ull && s.gfxStreak == 0u && !gfx_pending(s),
+			       "sub-threshold UI submits do not advance streak or enter COMPUTE");
+
+			// Stray WindowServer ringBusy with zero app-GFX submits never seeds a window or streak.
+			observe_gfx(s, 1500ull * kMs, 0ull, 0u, true);
+			expect(s.lastKcqNs == 0ull && s.gfxStreak == 0u && !gfx_pending(s),
+			       "stray ringBusy without app-GFX submits stays idle");
+
+			// Short 2-window resize burst (< kGfxEnterWindows = 3) resets cleanly with zero COMPUTE entry.
+			observe_gfx(s, 2250ull * kMs, 2000ull * kMs, 10u, false);
+			expect(s.gfxStreak == 1u && s.lastKcqNs == 0ull && gfx_pending(s), "window 1 arms streak=1");
+			observe_gfx(s, 2500ull * kMs, 0ull, 10u, false);
+			expect(s.gfxStreak == 2u && s.lastKcqNs == 0ull && gfx_pending(s), "window 2 arms streak=2");
+			observe_gfx(s, 2750ull * kMs, 0ull, 0u, false);
+			expect(s.gfxStreak == 0u && s.lastKcqNs == 0ull && !gfx_pending(s),
+			       "quiet tick after 2-window burst clears streak without entering COMPUTE");
+
+			// Early spurious tick (< kGfxWindowNs) accumulates submits without breaking or double-counting streak.
+			observe_gfx(s, 3250ull * kMs, 3000ull * kMs, kGfxSustainedSubmits, false);
+			expect(s.gfxStreak == 1u && s.lastKcqNs == 0ull, "sustained window 1");
+			observe_gfx(s, 3260ull * kMs, 0ull, 0u, false); // 10 ms early tick with 0 submits
+			expect(s.gfxStreak == 1u && s.lastKcqNs == 0ull, "10 ms early tick preserves streak");
+			observe_gfx(s, 3500ull * kMs, 0ull, kGfxSustainedSubmits, false);
+			expect(s.gfxStreak == 2u && s.lastKcqNs == 0ull, "sustained window 2 after early tick");
+			observe_gfx(s, 3750ull * kMs, 0ull, kGfxSustainedSubmits, false);
+			expect(s.gfxStreak == kGfxEnterWindows && s.lastKcqNs == 3750ull * kMs,
+			       "3 consecutive sustained windows qualify for COMPUTE entry");
+			expect(want_active(s.mode, 3750ull * kMs, s.lastKcqNs, s.active, false),
+			       "want_active becomes true on sustained window 3");
+			s.active = true;
+
+			// While active, 1 Hz sparse UI submit does NOT refresh lease; sustained burst refreshes immediately.
+			observe_gfx(s, 4000ull * kMs, 0ull, 1u, false);
+			expect(s.lastKcqNs == 3750ull * kMs && s.gfxStreak == 0u,
+			       "sparse 1-submit UI tick while active does not extend lease");
+			observe_gfx(s, 6250ull * kMs, 6000ull * kMs, kGfxSustainedSubmits, false);
+			expect(s.lastKcqNs == 6250ull * kMs,
+			       "resumed sustained GFX while active immediately refreshes lease");
+
+			// Single long heavy GFX draw (1 submit + continuous ringBusy across 3 windows) qualifies too.
+			State heavy {};
+			observe_gfx(heavy, 1250ull * kMs, 1000ull * kMs, 1u, true);
+			observe_gfx(heavy, 1500ull * kMs, 0ull, 0u, true);
+			expect(heavy.gfxStreak == 2u && heavy.lastKcqNs == 0ull, "long busy draw builds streak");
+			observe_gfx(heavy, 1750ull * kMs, 0ull, 0u, true);
+			expect(heavy.gfxStreak == kGfxEnterWindows && heavy.lastKcqNs == 1750ull * kMs,
+			       "long busy draw qualifies on window 3");
+		}
 
 		// DS_GFXCLK Unsupported stays completely silent on enter and leave.
 		{

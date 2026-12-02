@@ -1252,8 +1252,9 @@ IOReturn n1c_submit(const N1cRef &ref, const uint8_t *in, uint32_t size, uint64_
     if (prc != kOk) return (IOReturn)prc;
     const Session *peek = slot_ptr(ref.slot); // ws is fixed at n1c_open; a racing reopen only changes a clock hint
     const bool ws = peek != nullptr && __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
-    smu_idle_dpm_note_activity(true, rdna4pwr::idle_dpm_submit_heavy(v.ipType, ws));
-    if (v.ipType == RDNA4N_HW_IP_COMPUTE || (v.ipType == RDNA4N_HW_IP_GFX && !ws)) compute_power_note_kcq_submit();
+    smu_idle_dpm_note_activity(false, rdna4pwr::idle_dpm_submit_heavy(v.ipType, ws));
+    if (v.ipType == RDNA4N_HW_IP_COMPUTE || (v.ipType == RDNA4N_HW_IP_GFX && !ws))
+        compute_power_note_kcq_submit(v.ipType == RDNA4N_HW_IP_COMPUTE);
     Session *s = sess_lock(ref, true);
     if (s == nullptr) return kIOReturnNotReady;   // closed while we waited for the lock
     IOReturn rc = kIOReturnSuccess;

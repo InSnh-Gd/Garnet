@@ -15,12 +15,17 @@ uint32_t       gCpwFailedMask { 0u };
 bool           gCpwMaskLogged { false };
 bool           gCpwDsLogged   { false };
 
-volatile uint64_t gCpwLastKcqNs   { 0ull };
-volatile uint32_t gCpwSnapApplied { rdna4cpw::kWorkloadDefault };
-volatile uint32_t gCpwSnapMode    { static_cast<uint32_t>(rdna4cpw::Mode::Auto) };
-volatile uint32_t gCpwSnapActive  { 0u };
-volatile uint32_t gCpwSnapDs      { static_cast<uint32_t>(rdna4cpw::DsState::Unsupported) };
-volatile uint32_t gCpwMaskBlocked { 0u };
+volatile uint64_t gCpwLastKcqNs     { 0ull };
+volatile uint64_t gCpwSnapLastKcqNs { 0ull };
+volatile uint64_t gCpwGfxFirstNs    { 0ull };
+volatile uint32_t gCpwGfxSubmits    { 0u };
+volatile uint32_t gCpwWantImmediate { 0u };
+volatile uint32_t gCpwSnapApplied   { rdna4cpw::kWorkloadDefault };
+volatile uint32_t gCpwSnapMode      { static_cast<uint32_t>(rdna4cpw::Mode::Auto) };
+volatile uint32_t gCpwSnapActive    { 0u };
+volatile uint32_t gCpwSnapPending   { 0u };
+volatile uint32_t gCpwSnapDs        { static_cast<uint32_t>(rdna4cpw::DsState::Unsupported) };
+volatile uint32_t gCpwMaskBlocked   { 0u };
 
 inline uint64_t cpw_now_ns() {
 	uint64_t t = 0, ns = 0;
@@ -38,6 +43,8 @@ void cpw_publish_locked() {
 	__atomic_store_n(&gCpwSnapApplied, gCpwState.applied, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpwSnapMode, static_cast<uint32_t>(gCpwState.mode), __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpwSnapActive, gCpwState.active ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwSnapPending, rdna4cpw::gfx_pending(gCpwState) ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwSnapLastKcqNs, gCpwState.lastKcqNs, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpwSnapDs, static_cast<uint32_t>(gCpwState.ds), __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpwMaskBlocked, (gCpwFailedMask != 0u && !gCpwState.active) ? 1u : 0u,
 	                 __ATOMIC_RELEASE);
@@ -96,20 +103,36 @@ kern_return_t cpw_apply_locked(const DeviceContext &dev, const rdna4cpw::Plan &p
 	return err;
 }
 
-bool cpw_eval_locked(uint64_t nowNs, bool kcqBusy, kern_return_t *outErr) {
+bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, kern_return_t *outErr) {
 	if (outErr) *outErr = kIOReturnSuccess;
 	if (!cpw_gate_ok(gCpwDev, gCpwSmu)) return false;
 
+	__atomic_store_n(&gCpwWantImmediate, 0u, __ATOMIC_SEQ_CST);
 	const uint64_t atomNs = __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_ACQUIRE);
 	if (atomNs > gCpwState.lastKcqNs) gCpwState.lastKcqNs = atomNs;
 
-	const bool want = rdna4cpw::want_active(gCpwState.mode, nowNs, gCpwState.lastKcqNs, kcqBusy);
+	const uint32_t gfxSubmits = __atomic_exchange_n(&gCpwGfxSubmits, 0u, __ATOMIC_ACQ_REL);
+	const uint64_t firstGfxNs = (gfxSubmits != 0u)
+	    ? __atomic_exchange_n(&gCpwGfxFirstNs, 0ull, __ATOMIC_ACQ_REL)
+	    : 0ull;
+
+	if (gCpwState.mode == rdna4cpw::Mode::ForceOff) {
+		rdna4cpw::reset_gfx_window(gCpwState);
+	} else {
+		rdna4cpw::observe_gfx(gCpwState, nowNs, firstGfxNs, gfxSubmits, ringBusy);
+	}
+
+	const bool want = rdna4cpw::want_active(
+	    gCpwState.mode, nowNs, gCpwState.lastKcqNs, gCpwState.active, ringBusy);
 	const rdna4cpw::Plan p = rdna4cpw::plan(gCpwState, want);
 	if (p.sendMask || p.ds != 0) {
 		const kern_return_t err = cpw_apply_locked(*gCpwDev, p);
 		if (outErr) *outErr = err;
+	} else {
+		cpw_publish_locked();
 	}
-	return gCpwState.mode == rdna4cpw::Mode::Auto && gCpwState.active;
+	return gCpwState.mode == rdna4cpw::Mode::Auto &&
+	       (gCpwState.active || rdna4cpw::gfx_pending(gCpwState));
 }
 
 }  // namespace
@@ -132,6 +155,9 @@ void compute_power_init(DeviceContext &dev, SMUContext &smu,
 	gCpwMaskLogged = false;
 	gCpwDsLogged   = false;
 	__atomic_store_n(&gCpwLastKcqNs, 0ull, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwGfxFirstNs, 0ull, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwGfxSubmits, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwWantImmediate, 0u, __ATOMIC_RELEASE);
 
 	if (cpw_gate_ok(&dev, &smu)) {
 		uint32_t runningLow = 0u;
@@ -146,22 +172,35 @@ void compute_power_init(DeviceContext &dev, SMUContext &smu,
 	cpw_publish_locked();
 }
 
-void compute_power_note_kcq_submit() {
+// Strictly non-blocking: never take SmuSeq or issue SMU mailbox RPCs on n1c_submit().
+void compute_power_note_kcq_submit(bool directCompute) {
 	const uint64_t nowNs = cpw_now_ns();
-	__atomic_store_n(&gCpwLastKcqNs, nowNs, __ATOMIC_RELEASE);
+	if (directCompute) {
+		uint64_t prev = __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_RELAXED);
+		while (nowNs > prev &&
+		       !__atomic_compare_exchange_n(&gCpwLastKcqNs, &prev, nowNs,
+		                                    /*weak=*/true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}
+	} else {
+		uint64_t expected = 0ull;
+		if (__atomic_load_n(&gCpwGfxFirstNs, __ATOMIC_RELAXED) == 0ull) {
+			(void)__atomic_compare_exchange_n(&gCpwGfxFirstNs, &expected, nowNs,
+			                                  false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+		}
+		__atomic_fetch_add(&gCpwGfxSubmits, 1u, __ATOMIC_SEQ_CST);
+	}
 
 	if (__atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE) != 0u) return;
 	if (__atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE) ==
 	    static_cast<uint32_t>(rdna4cpw::Mode::ForceOff)) return;
 	if (__atomic_load_n(&gCpwMaskBlocked, __ATOMIC_ACQUIRE) != 0u) return;
 
-	bool needPoll = false;
-	{
-		SmuSeq seq;
-		if (!seq.held) return;
-		needPoll = cpw_eval_locked(nowNs, /*kcqBusy=*/true, nullptr);
+	if (directCompute) {
+		if (__atomic_exchange_n(&gCpwWantImmediate, 1u, __ATOMIC_SEQ_CST) == 0u) {
+			smu_idle_dpm_kick_async(/*immediate=*/true);
+		}
+	} else {
+		smu_idle_dpm_kick_async(/*immediate=*/false);
 	}
-	if (needPoll) smu_idle_dpm_arm_poll();
 }
 
 void compute_power_tick(uint64_t nowNs) {
@@ -236,21 +275,43 @@ void compute_power_stop(bool detach) {
 			(void)cpw_apply_locked(*gCpwDev, p);
 		}
 	}
+	rdna4cpw::reset_gfx_window(gCpwState);
+	gCpwState.lastKcqNs = 0ull;
+	__atomic_store_n(&gCpwLastKcqNs, 0ull, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwGfxFirstNs, 0ull, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwGfxSubmits, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpwWantImmediate, 0u, __ATOMIC_RELEASE);
 	if (detach) {
 		gCpwDev        = nullptr;
 		gCpwSmu        = nullptr;
 		gCpwKcqBusyFn  = nullptr;
 		gCpwKcqBusyCtx = nullptr;
-		gCpwState.lastKcqNs = 0ull;
-		__atomic_store_n(&gCpwLastKcqNs, 0ull, __ATOMIC_RELEASE);
 	}
 	cpw_publish_locked();
 }
 
+bool compute_power_needs_immediate_tick() {
+	if (__atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE) !=
+	    static_cast<uint32_t>(rdna4cpw::Mode::Auto)) return false;
+	if (__atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE) != 0u) return false;
+	if (__atomic_load_n(&gCpwMaskBlocked, __ATOMIC_ACQUIRE) != 0u) return false;
+	if (__atomic_load_n(&gCpwWantImmediate, __ATOMIC_SEQ_CST) != 0u) return true;
+	return __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_SEQ_CST) >
+	       __atomic_load_n(&gCpwSnapLastKcqNs, __ATOMIC_ACQUIRE);
+}
+
 bool compute_power_needs_poll() {
-	return __atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE) ==
-	           static_cast<uint32_t>(rdna4cpw::Mode::Auto) &&
-	       __atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE) != 0u;
+	if (__atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE) !=
+	    static_cast<uint32_t>(rdna4cpw::Mode::Auto)) return false;
+	if (__atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE) != 0u) return true;
+	if (__atomic_load_n(&gCpwMaskBlocked, __ATOMIC_ACQUIRE) != 0u) return false;
+	if (__atomic_load_n(&gCpwSnapPending, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&gCpwWantImmediate, __ATOMIC_SEQ_CST) != 0u ||
+	    __atomic_load_n(&gCpwGfxSubmits, __ATOMIC_SEQ_CST) != 0u) {
+		return true;
+	}
+	return __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_SEQ_CST) >
+	       __atomic_load_n(&gCpwSnapLastKcqNs, __ATOMIC_ACQUIRE);
 }
 
 void compute_power_snapshot(ComputePowerSnapshot *out) {

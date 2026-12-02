@@ -4,11 +4,14 @@
 
 namespace rdna4cpw {
 
-constexpr uint32_t kWorkloadDefault = 0x01u;     // WORKLOAD_PPLIB_DEFAULT_BIT (bit 0)
-constexpr uint32_t kWorkloadVr      = 0x10u;     // WORKLOAD_PPLIB_VR_BIT (bit 4; never set)
-constexpr uint32_t kWorkloadCompute = 0x20u;     // WORKLOAD_PPLIB_COMPUTE_BIT (bit 5)
-constexpr uint32_t kDsGfxclkMask    = 1u << 10;  // FEATURE_DS_GFXCLK_BIT
-constexpr uint64_t kLeaseNs         = 1000000000ull;
+constexpr uint32_t kWorkloadDefault     = 0x01u;     // WORKLOAD_PPLIB_DEFAULT_BIT (bit 0)
+constexpr uint32_t kWorkloadVr          = 0x10u;     // WORKLOAD_PPLIB_VR_BIT (bit 4; never set)
+constexpr uint32_t kWorkloadCompute     = 0x20u;     // WORKLOAD_PPLIB_COMPUTE_BIT (bit 5)
+constexpr uint32_t kDsGfxclkMask        = 1u << 10;  // FEATURE_DS_GFXCLK_BIT
+constexpr uint64_t kLeaseNs             = 5000000000ull; // 5 s lease avoids thrashing across brief pauses
+constexpr uint64_t kGfxWindowNs         = 200000000ull;  // ~250 ms poll window with timer jitter margin
+constexpr uint32_t kGfxSustainedSubmits = 6u;            // >= 6 app-GFX submits / window (~24 Hz)
+constexpr uint32_t kGfxEnterWindows     = 3u;            // 3 consecutive sustained windows (~750 ms)
 
 enum class Mode : uint32_t {
 	Auto     = 0u,
@@ -24,19 +27,75 @@ enum class DsState : uint32_t {
 };
 
 struct State {
-	Mode     mode      { Mode::Auto };
-	bool     active    { false };
-	bool     dirty     { false };
-	uint32_t videoReq  { 0u };                // last mask VCN asked for (0 = default)
-	uint32_t applied   { kWorkloadDefault };  // last mask PMFW acknowledged
-	DsState  ds        { DsState::Unsupported };
-	uint64_t lastKcqNs { 0ull };
+	Mode     mode          { Mode::Auto };
+	bool     active        { false };
+	bool     dirty         { false };
+	uint32_t videoReq      { 0u };                // last mask VCN asked for (0 = default)
+	uint32_t applied       { kWorkloadDefault };  // last mask PMFW acknowledged
+	DsState  ds            { DsState::Unsupported };
+	uint64_t lastKcqNs     { 0ull };
+	uint64_t gfxWinStartNs { 0ull };
+	uint32_t gfxWinSubmits { 0u };
+	uint32_t gfxStreak     { 0u };
+	bool     gfxWinBusy    { false };
 };
 
-constexpr bool want_active(Mode m, uint64_t now, uint64_t lastKcq, bool kcqBusy) {
+inline void reset_gfx_window(State &s) {
+	s.gfxWinStartNs = 0ull;
+	s.gfxWinSubmits = 0u;
+	s.gfxStreak     = 0u;
+	s.gfxWinBusy    = false;
+}
+
+constexpr bool gfx_pending(const State &s) {
+	return s.gfxWinStartNs != 0ull || s.gfxStreak != 0u;
+}
+
+// Gate non-WindowServer GFX submits so sporadic UI/resize bursts stay on DEFAULT workload
+// while sustained 3D workloads (>= 24 Hz or ring-busy for 3 consecutive windows) enter COMPUTE.
+inline void observe_gfx(State &s, uint64_t nowNs, uint64_t firstGfxNs,
+                        uint32_t newGfxSubmits, bool ringBusy) {
+	if (newGfxSubmits > 0u) {
+		if (s.gfxWinStartNs == 0ull) {
+			s.gfxWinStartNs = (firstGfxNs != 0ull && firstGfxNs <= nowNs) ? firstGfxNs : nowNs;
+		}
+		const uint32_t rem = UINT32_MAX - s.gfxWinSubmits;
+		s.gfxWinSubmits += (newGfxSubmits > rem) ? rem : newGfxSubmits;
+	}
+	if (s.gfxWinStartNs == 0ull) {
+		if (s.gfxStreak == 0u || !ringBusy) {
+			s.gfxStreak = 0u;
+			return;
+		}
+		s.gfxWinStartNs = nowNs;
+	}
+	if (ringBusy && (s.gfxWinSubmits > 0u || s.gfxStreak > 0u)) {
+		s.gfxWinBusy = true;
+	}
+	if (nowNs < s.gfxWinStartNs || (nowNs - s.gfxWinStartNs) < kGfxWindowNs) {
+		return;
+	}
+	const bool sustained = (s.gfxWinSubmits >= kGfxSustainedSubmits) || s.gfxWinBusy;
+	if (sustained) {
+		if (s.gfxStreak < kGfxEnterWindows) ++s.gfxStreak;
+		if (s.gfxStreak >= kGfxEnterWindows || s.active) {
+			if (nowNs > s.lastKcqNs) s.lastKcqNs = nowNs;
+		}
+	} else {
+		s.gfxStreak = 0u;
+	}
+	s.gfxWinSubmits = 0u;
+	s.gfxWinBusy    = false;
+	s.gfxWinStartNs = sustained ? nowNs : 0ull;
+}
+
+// ringBusy only holds an already-active lease so stray WindowServer frames never enter COMPUTE.
+constexpr bool want_active(Mode m, uint64_t now, uint64_t lastKcq,
+                           bool active, bool ringBusy) {
 	if (m == Mode::ForceOn) return true;
 	if (m == Mode::ForceOff) return false;
-	return kcqBusy || (lastKcq != 0ull && (now < lastKcq || (now - lastKcq) < kLeaseNs));
+	return (active && ringBusy) ||
+	       (lastKcq != 0ull && (now < lastKcq || (now - lastKcq) < kLeaseNs));
 }
 
 constexpr uint32_t compose(uint32_t videoReq, bool active) {

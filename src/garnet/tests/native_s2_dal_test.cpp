@@ -73,6 +73,7 @@ struct World {
     uint32_t ppsmcHardReply;
     uint32_t ppsmcRejectMsg;
     uint32_t ppsmcHardParam;
+    uint32_t ppsmcRunningLow;
     bool ppsmcBadEcho;
     uint32_t hardmin[2];
     std::vector<uint32_t> dpm[2];
@@ -215,6 +216,7 @@ static void service() {
             if (msg == amdgpu::PPSMC::TestMessage && !W.ppsmcBadEcho) ++W.reg[0x16292];
             if (msg == amdgpu::PPSMC::GetSmuVersion) W.reg[0x16292] = W.smuVersion;
             if (msg == amdgpu::PPSMC::GetDriverIfVersion) W.reg[0x16292] = W.ifVersion;
+            if (msg == amdgpu::PPSMC::GetRunningSmuFeaturesLow) W.reg[0x16292] = W.ppsmcRunningLow;
             if (msg == amdgpu::PPSMC::GetDpmFreqByIndex)
                 W.reg[0x16292] = (W.reg[0x16292] & 0xffffu) == 0xffu ? 2u : 1258u;
             if (msg == amdgpu::PPSMC::SetHardMinByFreq) {
@@ -1779,6 +1781,193 @@ static void b10_fams2_subvp_dalsmc() {
     }
 }
 
+static void b11_compute_power_async() {
+    using namespace amdgpu;
+    static bool gBusy = false;
+    const auto busyCb = [](void *) -> bool { return gBusy; };
+    const auto setup = [](bool dsEnabled) {
+        world_reset(4);
+        W.ppsmcUclk = true;
+        W.ppsmcHardReply = SMUResp::OK;
+        W.ppsmcRunningLow = dsEnabled ? rdna4cpw::kDsGfxclkMask : 0u;
+        gBusy = false;
+    };
+
+    SCEN("submit path never takes SmuSeq or sends SMU RPCs; async tick enters and expires COMPUTE") {
+        setup(/*dsEnabled=*/true);
+        SMUContext smu;
+        smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
+                           busyCb, nullptr, busyCb, nullptr);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        gDalShimLockCount = 0;
+
+        // Direct compute submit must be strictly non-blocking (0 locks, 0 SMU traffic).
+        const uint64_t tSubmit = gNowNs;
+        compute_power_note_kcq_submit(/*directCompute=*/true);
+        expect(gDalShimLockCount == 0 && W.ppsmcSeen.empty(),
+               "compute_power_note_kcq_submit(true) takes zero locks and emits zero SMU RPCs");
+        expect(compute_power_needs_immediate_tick() && compute_power_needs_poll(),
+               "direct compute submit flags immediate async workloop tick and poll");
+
+        // Also prove smu_idle_dpm_note_activity(false, true) from Low never takes SmuSeq.
+        smu.idleDpm.currentState = rdna4pwr::IdleDpmGovernor::kStateLow;
+        smu_idle_dpm_note_activity(/*canBlock=*/false, /*heavy=*/true);
+        expect(gDalShimLockCount == 0 && W.ppsmcSeen.empty(),
+               "smu_idle_dpm_note_activity(false, true) takes zero locks and emits zero SMU RPCs");
+
+        // Async workloop tick enters COMPUTE (0x21) + disables DS_GFXCLK.
+        ComputePowerSnapshot snap {};
+        compute_power_tick(tSubmit + 5000000ull);
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::SetWorkloadMask, PPSMC::DisableSmuFeaturesLow} &&
+               W.ppsmcParams == std::vector<uint32_t>{0x21u, rdna4cpw::kDsGfxclkMask} &&
+               snap.active == 1u && snap.workloadApplied == 0x21u &&
+               snap.dsState == static_cast<uint32_t>(rdna4cpw::DsState::Suppressed),
+               "async compute_power_tick enters COMPUTE (0x21) and suppresses DS_GFXCLK");
+        expect(!compute_power_needs_immediate_tick() && compute_power_needs_poll(),
+               "steady active COMPUTE clears immediate flag while keeping periodic lease poll");
+
+        // 4.9 s later (within 5 s lease): stays active with zero SMU traffic.
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        compute_power_tick(tSubmit + rdna4cpw::kLeaseNs - 100000000ull);
+        expect(W.ppsmcSeen.empty(), "within 5 s lease emits zero SMU traffic");
+
+        // At >= 5 s while ring is busy: holds COMPUTE lease.
+        gBusy = true;
+        compute_power_tick(tSubmit + rdna4cpw::kLeaseNs + 250000000ull);
+        expect(W.ppsmcSeen.empty(), "busy ring holds active COMPUTE lease past 5 s");
+
+        // Ring idle past 5 s lease: restores DS_GFXCLK + DEFAULT (0x01).
+        gBusy = false;
+        compute_power_tick(tSubmit + rdna4cpw::kLeaseNs + 500000000ull);
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::EnableSmuFeaturesLow, PPSMC::SetWorkloadMask} &&
+               W.ppsmcParams == std::vector<uint32_t>{rdna4cpw::kDsGfxclkMask, 0x01u} &&
+               snap.active == 0u && snap.workloadApplied == 0x01u &&
+               snap.dsState == static_cast<uint32_t>(rdna4cpw::DsState::Enabled) &&
+               !compute_power_needs_poll(),
+               "expired lease re-enables DS_GFXCLK, restores 0x01, and stops polling");
+        smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    }
+
+    SCEN("sporadic app-GFX UI/resize bursts never thrash SMU; sustained app-GFX enters asynchronously") {
+        setup(/*dsEnabled=*/true);
+        SMUContext smu;
+        smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
+                           busyCb, nullptr, busyCb, nullptr);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        gDalShimLockCount = 0;
+
+        // Stray WindowServer ringBusy while inactive emits zero SMU traffic.
+        gBusy = true;
+        compute_power_tick(gNowNs + 250000000ull);
+        gBusy = false;
+        expect(W.ppsmcSeen.empty() && !compute_power_needs_poll(),
+               "stray ringBusy while inactive emits zero SMU traffic");
+
+        // Sporadic UI submits (3 submits/tick across 10 ticks) -> zero locks on submit, zero SMU RPCs.
+        uint64_t t = gNowNs + 1000000000ull;
+        for (int w = 0; w < 10; ++w) {
+            gNowNs = t;
+            gDalShimLockCount = 0;
+            for (int i = 0; i < 3; ++i) compute_power_note_kcq_submit(/*directCompute=*/false);
+            expect(gDalShimLockCount == 0 && !compute_power_needs_immediate_tick(),
+                   "app-GFX submit is lock-free and never requests immediate kick");
+            t += 250000000ull;
+            compute_power_tick(t);
+        }
+        expect(W.ppsmcSeen.empty() && !compute_power_needs_poll(),
+               "sporadic app-GFX UI frames emit zero SetWorkloadMask RPCs");
+
+        // Sustained app-GFX (8 submits/window for 3 windows = 750 ms) enters COMPUTE on window 3.
+        for (int w = 0; w < 3; ++w) {
+            gNowNs = t;
+            for (int i = 0; i < 8; ++i) compute_power_note_kcq_submit(/*directCompute=*/false);
+            t += 250000000ull;
+            compute_power_tick(t);
+            if (w < 2) {
+                expect(W.ppsmcSeen.empty() && compute_power_needs_poll(),
+                       "sustained app-GFX keeps polling through ramp windows 1-2 without early SMU flip");
+            }
+        }
+        ComputePowerSnapshot snap {};
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::SetWorkloadMask, PPSMC::DisableSmuFeaturesLow} &&
+               W.ppsmcParams == std::vector<uint32_t>{0x21u, rdna4cpw::kDsGfxclkMask} &&
+               snap.active == 1u,
+               "sustained app-GFX enters COMPUTE asynchronously on window 3");
+
+        // 3 s pause + sparse 1 Hz UI blinks do not flip off prematurely, then 5 s idle exits cleanly.
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        for (int s = 1; s <= 4; ++s) {
+            gNowNs = t + (uint64_t)s * 1000000000ull - 250000000ull;
+            compute_power_note_kcq_submit(/*directCompute=*/false);
+            compute_power_tick(t + (uint64_t)s * 1000000000ull);
+        }
+        expect(W.ppsmcSeen.empty(), "3-4 s pause stays in COMPUTE with zero thrash");
+        compute_power_tick(t + rdna4cpw::kLeaseNs);
+        compute_power_snapshot(&snap);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::EnableSmuFeaturesLow, PPSMC::SetWorkloadMask} &&
+               snap.active == 0u && snap.workloadApplied == 0x01u,
+               "sparse 1 Hz UI submits do not hold lease past 5 s expiry");
+        smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    }
+
+    SCEN("ForceOn, ForceOff, videoReq composition, and sleep/wake invariants stay intact") {
+        setup(/*dsEnabled=*/true);
+        SMUContext smu;
+        smu_idle_dpm_start(gDev, smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
+                           busyCb, nullptr, busyCb, nullptr);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+
+        // Video mask (0x09) + ForceOn -> 0x29 (never VR bit 0x10).
+        expect(compute_power_send_video_mask(gDev, 0x09u) == 0, "video mask 0x09 accepted");
+        uint32_t applied = 0u;
+        expect(compute_power_set_mode(gDev, rdna4cpw::Mode::ForceOn, &applied) == 0 && applied == 0x29u,
+               "ForceOn composes videoReq 0x09 | COMPUTE 0x20 == 0x29");
+
+        // ForceOff restores videoReq 0x09 and blocks submit kicks.
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        expect(compute_power_set_mode(gDev, rdna4cpw::Mode::ForceOff, &applied) == 0 && applied == 0x09u,
+               "ForceOff restores 0x09 and re-enables DS_GFXCLK");
+        W.ppsmcSeen.clear();
+        compute_power_note_kcq_submit(/*directCompute=*/true);
+        compute_power_tick(gNowNs + 1000000ull);
+        expect(W.ppsmcSeen.empty() && !compute_power_needs_poll() && !compute_power_needs_immediate_tick(),
+               "ForceOff ignores compute submits and stays silent");
+
+        // Auto + sleep/wake: WillSleep stops COMPUTE; quarantined/wakeUnverified blocks ticks.
+        expect(compute_power_set_mode(gDev, rdna4cpw::Mode::Auto, &applied) == 0, "restore Auto mode");
+        compute_power_note_kcq_submit(/*directCompute=*/true);
+        compute_power_tick(gNowNs + 1000000ull);
+        W.ppsmcSeen.clear();
+        W.ppsmcParams.clear();
+        (void)gfx_off_power_event(gDev, smu, GfxOffPowerEvent::WillSleep);
+        expect(W.ppsmcSeen == std::vector<uint32_t>{PPSMC::EnableSmuFeaturesLow, PPSMC::SetWorkloadMask} &&
+               W.ppsmcParams == std::vector<uint32_t>{rdna4cpw::kDsGfxclkMask, 0x09u} && smu.sleepPending,
+               "WillSleep cleanly disarms COMPUTE back to videoReq 0x09");
+
+        // Submits/ticks while sleepPending or wakeUnverified emit zero SMU traffic.
+        W.ppsmcSeen.clear();
+        compute_power_note_kcq_submit(/*directCompute=*/true);
+        compute_power_tick(gNowNs + 1000000ull);
+        expect(W.ppsmcSeen.empty(), "sleepPending blocks compute_power_tick SMU traffic");
+        (void)gfx_off_power_event(gDev, smu, GfxOffPowerEvent::WillPowerOn);
+        (void)gfx_off_power_event(gDev, smu, GfxOffPowerEvent::HasPoweredOn);
+        compute_power_note_kcq_submit(/*directCompute=*/true);
+        compute_power_tick(gNowNs + 2000000ull);
+        expect(W.ppsmcSeen.empty() && smu.wakeUnverified,
+               "wakeUnverified blocks compute_power_tick SMU traffic until S3 reset");
+        smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "--clock-snapshot") == 0) {
         b7_snapshot();
@@ -1786,7 +1975,7 @@ int main(int argc, char **argv) {
         return gFail ? 1 : 0;
     }
     p1_did(); p2_allow(); p3_rules(); h1_state_machine(); h2_raise_release();
-    b1_sender(); b2_e1b(); b3_e2(); b3_failures(); b4_latch_busy(); b6_hold(); b5_lock(); b7_snapshot(); b8_uclk(); b9_display_wake_pmfw(); b10_fams2_subvp_dalsmc();
+    b1_sender(); b2_e1b(); b3_e2(); b3_failures(); b4_latch_busy(); b6_hold(); b5_lock(); b7_snapshot(); b8_uclk(); b9_display_wake_pmfw(); b10_fams2_subvp_dalsmc(); b11_compute_power_async();
     std::printf("native_s2_dal_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }
