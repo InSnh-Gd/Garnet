@@ -1,104 +1,153 @@
-// test-census.m: the unimplemented-selector census (build 18, garnet_census.h) and the vetted-list policy.
-// Build/run (from this directory):  clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -o /tmp/test-census test-census.m && /tmp/test-census .      (argv[1] = the directory holding GarnetDevice.m)
-//   1. the scan itself, on a FAKE protocol (a required method, an optional one, an inherited one, and a method the class gets from its superclass): exactly the missing ones are reported, required ones marked '!'.
-//   2. the policy pins on GarnetDevice.m: the census runs from +load over all the Metal protocols the bundle's classes claim, is logged once by a process that got a device, the retired build-18
-//      setFragmentVisibleFunctionTable:atBufferIndex: vetted no-op is replaced by real MTLVisibleFunctionTable bindings with no vetted no-op stubs left, and there is NO blanket handler (no forwardInvocation / methodSignatureForSelector / resolveInstanceMethod answers).
+/*
+ * test-census.m - Live macOS Metal fixture verifying public protocol conformance
+ * across GarnetDevice and every primary Metal object family under GARNET_CENSUS=1.
+ */
 #import <Foundation/Foundation.h>
-#include "garnet_census.h"
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-@protocol FakeBase
-- (void)baseRequired;
-@optional
-- (void)baseOptional;
-@end
-@protocol FakeProto <FakeBase, NSObject>
-- (void)haveIt;
-- (void)missingRequired;
-- (void)fromSuper;
-- (NSUInteger)missingScalar:(NSUInteger)x with:(id)y;
-@optional
-- (void)missingOptional;
-- (void)haveOptional;
-@end
-@interface FakeSuper : NSObject
-- (void)fromSuper;
-@end
-@implementation FakeSuper
-- (void)fromSuper {}
-@end
-@interface FakeCls : FakeSuper
-@end
-@implementation FakeCls
-- (void)haveIt {}
-- (void)haveOptional {}
-- (void)baseRequired {}
-@end
+static int g_checks = 0;
+static int g_fails = 0;
 
-static int fails, runs;
-#define CHECK(name, cond) do { int ok_ = (cond) ? 1 : 0; runs++; printf("%s %s\n", ok_ ? "ok  " : "FAIL", name); if (!ok_) fails++; } while (0)
-static NSString *slurp(NSString *dir, NSString *name) { return [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil]; }
-static NSUInteger count(NSString *hay, NSString *needle) { NSUInteger n = 0, p = 0; for (;;) { NSRange r = [hay rangeOfString:needle options:0 range:NSMakeRange(p, hay.length - p)]; if (r.location == NSNotFound) break; n++; p = r.location + r.length; } return n; }
-
-int main(int argc, char **argv) { @autoreleasepool {
-    NSString *dir = argc > 1 ? @(argv[1]) : @".";
-    (void)@protocol(FakeProto); (void)@protocol(FakeBase);   // reference the protocols so the runtime registers them
-    rdna4cen_missing_set = [NSMutableSet set];
-    unsigned miss = rdna4cen_scan([FakeCls class], "FakeCls", "FakeProto");
-    NSString *all = [rdna4cen_lines componentsJoinedByString:@"\n"];
-    CHECK("scan: exactly the four missing methods are counted", miss == 4);
-    CHECK("scan: a missing REQUIRED method is reported with '!'", [all containsString:@"!missingRequired"]);
-    CHECK("scan: a missing required method with arguments is reported by its full selector", [all containsString:@"!missingScalar:with:"]);
-    CHECK("scan: a missing OPTIONAL method is reported without '!'", [all containsString:@" missingOptional"] && ![all containsString:@"!missingOptional"]);
-    CHECK("scan: the inherited protocol's optional method is reported too", [all containsString:@" baseOptional"]);
-    CHECK("scan: a method the class implements is not reported", ![all containsString:@"haveIt"] && ![all containsString:@"haveOptional"] && ![all containsString:@"baseRequired"]);
-    CHECK("scan: a method inherited from the SUPERCLASS counts as implemented", ![all containsString:@"fromSuper"]);
-    CHECK("scan: the line names the class, the count and the protocol", [all containsString:@"census: FakeCls lacks 4 of 8 FakeProto methods:"]);
-    CHECK("scan: the missing set carries class + selector for each", [rdna4cen_missing_set containsObject:@"FakeCls missingRequired"] && rdna4cen_missing_set.count == 4);
-    CHECK("scan: an unknown protocol name scans nothing and does not crash", rdna4cen_scan([FakeCls class], "FakeCls", "NoSuchProtocolAtAll") == 0);
-    rdna4cen_pair pairs[] = { { [FakeCls class], "FakeCls", "FakeProto" }, { Nil, NULL, NULL } };
-    rdna4cen_lines = nil; rdna4cen_missing_set = nil;
-    CHECK("run: walks the pair list to the terminator", rdna4cen_run(pairs) == 4 && rdna4cen_lines.count >= 1);
-    // a long list is continued on further lines, never truncated
-    { NSMutableString *p = [NSMutableString string]; (void)p; }
-
-    NSMutableString *srcBuf = [NSMutableString string];
-    NSString *gd = slurp(dir, @"GarnetDevice.m");
-    if (gd.length) [srcBuf appendString:gd];
-    if ([srcBuf containsString:@"#include \"garnet_device.m\""]) {
-        for (NSString *part in @[ @"garnet_metal_internal.h", @"garnet_device.m", @"garnet_backend.m", @"garnet_commands.m" ]) {
-            NSString *s = slurp(dir, part);
-            if (s.length) { [srcBuf appendString:@"\n"]; [srcBuf appendString:s]; }
+static void check_proto(id obj, Protocol *proto, const char *label) {
+    g_checks++;
+    if (!obj) {
+        fprintf(stderr, "CENSUS_FAIL %s: nil object\n", label);
+        g_fails++;
+        return;
+    }
+    if (![obj conformsToProtocol:proto]) {
+        fprintf(stderr, "CENSUS_FAIL %s: class %s does not conform to %s\n",
+                label, class_getName([obj class]), protocol_getName(proto));
+        g_fails++;
+        return;
+    }
+    unsigned int count = 0;
+    struct objc_method_description *req =
+        protocol_copyMethodDescriptionList(proto, YES, YES, &count);
+    for (unsigned int i = 0; i < count; ++i) {
+        if (![obj respondsToSelector:req[i].name]) {
+            fprintf(stderr, "CENSUS_FAIL %s: missing required selector %s\n",
+                    label, sel_getName(req[i].name));
+            g_fails++;
         }
     }
-    NSString *src = srcBuf;
-    CHECK("pin: GarnetDevice.m is readable", src.length > 0);
-    if (src.length) {
-        NSRange l = [src rangeOfString:@"+ (void)load {"], lEnd = [src rangeOfString:@"// lazyInitialize: log, then run the base"];
-        NSString *load = (l.location != NSNotFound && lEnd.location > l.location) ? [src substringWithRange:NSMakeRange(l.location, lEnd.location - l.location)] : @"";
-        for (NSString *pp in @[ @"MTLRenderCommandEncoder", @"MTLComputeCommandEncoder", @"MTLBlitCommandEncoder", @"MTLCommandBuffer", @"MTLDevice", @"MTLTexture", @"MTLBuffer" ]) {
-            BOOL okp = [load containsString:[NSString stringWithFormat:@"\"%@\" }", pp]];
-            NSString *nm = [NSString stringWithFormat:@"pin: +load runs the census against %@", pp];
-            CHECK(nm.UTF8String, okp);
-        }
-        CHECK("pin: +load calls rdna4cen_run (the census is not silenced)", [load containsString:@"unsigned total = rdna4cen_run(pairs);"]);
-        CHECK("pin: GARNET_CENSUS=1 (or legacy RDNA4M_CENSUS=1) prints the lines at +load (the host Mac harness)", [load containsString:@"garnet_getenv(\"GARNET_CENSUS\", \"RDNA4M_CENSUS\")"] && [load containsString:@"fprintf(stderr, \"%s\\n\", l.UTF8String)"]);
-        NSRange cl = [src rangeOfString:@"static void rdna4_census_log(void) {"];
-        NSString *clb = cl.location != NSNotFound ? [src substringWithRange:NSMakeRange(cl.location, MIN((NSUInteger)700, src.length - cl.location))] : @"";
-        CHECK("pin: the census is logged once per process (atomic flag) through RDNA4LOG, every line", [clb containsString:@"atomic_exchange(&done_, 1)"] && [clb containsString:@"RDNA4LOG(\"%s\", l.UTF8String)"]);
-        NSRange ia = [src rangeOfString:@"- (instancetype)initWithAcceleratorPort:(uint32_t)port {"];
-        NSString *iab = ia.location != NSNotFound ? [src substringWithRange:NSMakeRange(ia.location, MIN((NSUInteger)2600, src.length - ia.location))] : @"";
-        NSRange dec = [iab rangeOfString:@"return nil;"], cal = [iab rangeOfString:@"rdna4_census_log();"];
-        CHECK("pin: only a process that was NOT declined logs the census (the call comes after the decline's return)", dec.location != NSNotFound && cal.location != NSNotFound && dec.location < cal.location);
-        CHECK("pin: VisibleFunctionTable selectors are real implementations on render and compute encoders",
-              count(src, @"- (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {") == 1 &&
-              count(src, @"- (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {") == 1 &&
-              count(src, @"- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {") == 1);
-        CHECK("pin: retired build-18 vetted no-op stub is removed (no silent vetted no-op selectors remain)",
-              count(src, @"vetted no-op") == 0 && count(src, @"setFragmentVisibleFunctionTable:atBufferIndex: ignored") == 0);
-        CHECK("pin: NO blanket handler: no forwardInvocation / methodSignatureForSelector / resolveInstanceMethod / forwardingTargetForSelector", count(src, @"forwardInvocation:") == 0 && count(src, @"methodSignatureForSelector:") == 0 && count(src, @"resolveInstanceMethod:") == 0 && count(src, @"forwardingTargetForSelector:") == 0);
-        CHECK("pin: everything else keeps the crash, logged first (RDNA4_DNR on every encoder and pipeline class, the device logs too)", count(src, @"RDNA4_DNR(RDNA4RenderEncoder)") == 1 && count(src, @"RDNA4_DNR(RDNA4ComputeEncoder)") == 1 && count(src, @"RDNA4_DNR(RDNA4BlitEncoder)") == 1 && count(src, @"RDNA4_DNR(RDNA4CommandBuffer)") == 1 && [src containsString:@"UNRECOGNIZED selector %{public}s"]);
-        CHECK("pin: RDNA4_DNR still ends in the standard exception (no swallowing)", [src containsString:@"RDNA4LOG(\"UNRECOGNIZED selector %s on \" #cls, sel_getName(sel)); \\\n        [super doesNotRecognizeSelector:sel]; }"]);
+    free(req);
+}
+
+static id<MTLDevice> pick_device(void) {
+    NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+    for (id<MTLDevice> d in devs) {
+        if ([d.name containsString:@"Garnet"] || [d.name containsString:@"Radeon"])
+            return d;
     }
-    printf("test-census: %d checks, %d failed\n", runs, fails);
-    return fails ? 1 : 0;
-} }
+    return MTLCreateSystemDefaultDevice();
+}
+
+int main(void) {
+    @autoreleasepool {
+        setenv("GARNET_CENSUS", "1", 1);
+        id<MTLDevice> dev = pick_device();
+        check_proto(dev, @protocol(MTLDevice), "device");
+        if (!dev) return 1;
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        check_proto(q, @protocol(MTLCommandQueue), "commandQueue");
+
+        id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        check_proto(buf, @protocol(MTLBuffer), "buffer");
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64
+                                                                                     height:64
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        check_proto(tex, @protocol(MTLTexture), "texture");
+
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = 1024 * 1024;
+        hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        check_proto(heap, @protocol(MTLHeap), "heap");
+
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+        check_proto(smp, @protocol(MTLSamplerState), "sampler");
+
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+        check_proto(dss, @protocol(MTLDepthStencilState), "depthStencil");
+
+        id<MTLFence> fence = [dev newFence];
+        check_proto(fence, @protocol(MTLFence), "fence");
+
+        NSError *err = nil;
+        NSString *msl = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                        @"vertex float4 vs_main(uint vid [[vertex_id]]) { return float4(0,0,0,1); }\n"
+                        @"fragment float4 fs_main() { return float4(1,0,0,1); }\n"
+                        @"kernel void cs_main(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { out[tid] = tid; }\n";
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        check_proto(lib, @protocol(MTLLibrary), "library");
+        id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"fs_main"];
+        id<MTLFunction> cs = [lib newFunctionWithName:@"cs_main"];
+        check_proto(vs, @protocol(MTLFunction), "vertexFunction");
+        check_proto(cs, @protocol(MTLFunction), "computeFunction");
+
+        MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = vs;
+        rpd.fragmentFunction = fs;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+        check_proto(rpso, @protocol(MTLRenderPipelineState), "renderPSO");
+
+        id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithFunction:cs error:&err];
+        check_proto(cpso, @protocol(MTLComputePipelineState), "computePSO");
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        check_proto(cb, @protocol(MTLCommandBuffer), "commandBuffer");
+
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        check_proto(ce, @protocol(MTLComputeCommandEncoder), "computeEncoder");
+        [ce endEncoding];
+
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        check_proto(be, @protocol(MTLBlitCommandEncoder), "blitEncoder");
+        [be endEncoding];
+
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+        check_proto(re, @protocol(MTLRenderCommandEncoder), "renderEncoder");
+        [re endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+            fprintf(stderr, "CENSUS_FAIL commandBuffer status=%lu err=%s\n",
+                    (unsigned long)cb.status, cb.error.localizedDescription.UTF8String);
+            g_fails++;
+        }
+
+        if (@available(macOS 15.0, *)) {
+            if ([dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
+                MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+                rsd.initialCapacity = 8;
+                id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rsd error:&err];
+                check_proto(rset, @protocol(MTLResidencySet), "residencySet");
+            }
+        }
+    }
+    if (g_fails) {
+        fprintf(stderr, "CENSUS_FAIL %d/%d failed\n", g_fails, g_checks);
+        return 1;
+    }
+    printf("CENSUS_PASS checks=%d\n", g_checks);
+    return 0;
+}

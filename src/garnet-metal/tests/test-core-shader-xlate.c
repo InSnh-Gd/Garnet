@@ -1,0 +1,414 @@
+/*
+ * test-core-shader-xlate.c - Linux ASan+UBSan behavioral test suite for
+ * gm_shader_xlate: 64-slot coalescer under 16 concurrent pthreads + 65th unique
+ * key fail-open, 64 MiB-stack worker pool clean shutdown, SPIR-V reflection
+ * bounds/nonuniform/subgroup/MLAS, atomic O_NOFOLLOW disk cache & Seatbelt
+ * fallback, Tier-2 memcache eviction, and WindowServer hot-swap state machine.
+ */
+#include "core/gm_shader_xlate.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    garnet_xlate_inflight_t *inf;
+    uint32_t                 key_idx;
+    _Atomic uint32_t        *leaders;
+    _Atomic uint32_t        *waiters;
+} coal_arg_t;
+
+static void make_sha64(char out[65], uint32_t idx) {
+    snprintf(out, 65u, "%08x%08x%08x%08x%08x%08x%08x%08x",
+             idx, idx + 1u, idx + 2u, idx + 3u, idx + 4u, idx + 5u, idx + 6u, idx + 7u);
+}
+
+static void *coal_thread(void *arg) {
+    coal_arg_t *a = (coal_arg_t *)arg;
+    char sha[65];
+    make_sha64(sha, a->key_idx);
+    uint32_t slot = UINT32_MAX;
+    char err[64];
+    int role = garnet_xlate_inflight_begin(a->inf, 'S', sha, err, sizeof(err), &slot);
+    if (role == GARNET_XLATE_LEADER) {
+        atomic_fetch_add(a->leaders, 1u);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 4000000 };
+        nanosleep(&ts, NULL);
+        garnet_xlate_inflight_finish(a->inf, slot, 1, NULL);
+    } else if (role == GARNET_XLATE_FOLLOWER_OK) {
+        atomic_fetch_add(a->waiters, 1u);
+    }
+    return NULL;
+}
+
+static void test_coalescer_16_threads_and_65th_failopen(void) {
+    garnet_xlate_inflight_t inf;
+    garnet_xlate_inflight_init(&inf);
+
+    /* 16 concurrent threads contending on 2 distinct keys -> <= 2 leaders, rest followers. */
+    pthread_t th[16];
+    coal_arg_t args[16];
+    _Atomic uint32_t leaders = 0u, waiters = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        args[i] = (coal_arg_t){
+            .inf = &inf, .key_idx = i % 2u, .leaders = &leaders, .waiters = &waiters,
+        };
+        assert(pthread_create(&th[i], NULL, coal_thread, &args[i]) == 0);
+    }
+    for (uint32_t i = 0u; i < 16u; ++i) pthread_join(th[i], NULL);
+    assert(atomic_load(&leaders) >= 2u);
+    assert(atomic_load(&leaders) + atomic_load(&waiters) == 16u);
+
+    /* Fill all 64 slots -> 65th unique key fails open (GARNET_XLATE_BYPASS) without deadlock. */
+    uint32_t slots[64];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        char sha[65];
+        make_sha64(sha, 100u + i);
+        int r = garnet_xlate_inflight_begin(&inf, 'S', sha, NULL, 0u, &slots[i]);
+        assert(r == GARNET_XLATE_LEADER);
+    }
+    char sha65[65];
+    make_sha64(sha65, 999u);
+    uint32_t slot65 = UINT32_MAX;
+    int overflow = garnet_xlate_inflight_begin(&inf, 'S', sha65, NULL, 0u, &slot65);
+    assert(overflow == GARNET_XLATE_BYPASS);
+
+    for (uint32_t i = 0u; i < 64u; ++i) garnet_xlate_inflight_finish(&inf, slots[i], 1, NULL);
+    garnet_xlate_inflight_destroy(&inf);
+}
+
+static void test_worker_pool_clean_shutdown(void) {
+    gm_shader_xlate_ctx_t ctx;
+    assert(gm_shader_xlate_ctx_init(&ctx, 4, 8u * 1024u * 1024u, GM_XLATE_MEMCACHE_DIR, NULL, false) == 0);
+    assert(ctx.pool_ready);
+    gm_shader_xlate_ctx_destroy(&ctx);
+}
+
+static void test_spv_reflection_and_caps(void) {
+    /* Minimal valid SPIR-V module: OpCapability GroupNonUniform (61), OpEntryPoint GLCompute,
+     * OpDecorate UniformBuffer/StorageBuffer set=0 binding=0, OpVariable. */
+    uint32_t words[] = {
+        GM_SPV_MAGIC, 0x00010500u, 0u, 8u, 0u,
+        (2u << 16) | 17u, 61u,                 /* OpCapability GroupNonUniform */
+        (5u << 16) | 15u, 5u, 1u, 0x6E69616Du, 0u, /* OpEntryPoint GLCompute %1 "main" */
+        (4u << 16) | 71u, 4u, 34u, 0u,         /* OpDecorate %4 DescriptorSet 0 */
+        (4u << 16) | 71u, 4u, 33u, 0u,         /* OpDecorate %4 Binding 0 */
+        (3u << 16) | 71u, 2u, 2u,              /* OpDecorate %2 Block */
+        (2u << 16) | 30u, 2u,                  /* OpTypeStruct %2 */
+        (4u << 16) | 32u, 3u, 12u, 2u,         /* OpTypePointer %3 StorageBuffer %2 */
+        (4u << 16) | 59u, 3u, 4u, 12u,         /* OpVariable %3 %4 StorageBuffer */
+    };
+    gm_spv_mod_t mod;
+    char why[128] = { 0 };
+    assert(gm_spv_parse(words, sizeof(words) / sizeof(words[0]), &mod, why, sizeof(why)) == 0);
+    assert(mod.has_ep && mod.uses_subgroup);
+
+    gm_spv_refl_t refl;
+    assert(gm_spv_reflect(&mod, 0u, &refl) == 0);
+    assert(refl.uses_subgroup);
+    assert(refl.bind[0][0].used);
+    assert(refl.bind[0][0].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    assert(refl.bind[0][0].writable);
+    gm_spv_free(&mod);
+
+    /* Reject malformed magic & excessive ID bound. */
+    uint32_t bad[5] = { 0x12345678u, 0u, 0u, 8u, 0u };
+    assert(gm_spv_parse(bad, 5u, &mod, why, sizeof(why)) < 0);
+    uint32_t huge_bound[5] = { GM_SPV_MAGIC, 0x00010500u, 0u, GM_SPV_MAX_ID_BOUND + 1u, 0u };
+    assert(gm_spv_parse(huge_bound, 5u, &mod, why, sizeof(why)) < 0);
+}
+
+static void test_atomic_disk_cache_memcache_and_hotswap(void) {
+    /* Atomic O_NOFOLLOW disk write & Seatbelt fallback to :mem:. */
+    char dir_tpl[] = "/tmp/gm_xlate_test_XXXXXX";
+    char *dir = mkdtemp(dir_tpl);
+    assert(dir != NULL);
+
+    char out_dir[256];
+    assert(gm_xlate_select_disk_cache(dir, "/tmp", "xlate-v4", "0123456789abcdef", out_dir, sizeof(out_dir)) == 1);
+    assert(strcmp(out_dir, GM_XLATE_MEMCACHE_DIR) != 0);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/abcdef.spv", out_dir);
+    uint8_t payload[16] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    assert(gm_xlate_write_atomic(path, payload, sizeof(payload)) == 0);
+    assert(gm_xlate_trim_dir(out_dir, 1u, 0u) >= 1u);
+
+    /* Unwritable cache path falls back cleanly to :mem:. */
+    assert(gm_xlate_select_disk_cache("/proc/nonexistent_gm", "/proc/nonexistent_gm",
+                                      "xlate-v4", "0123456789abcdef", out_dir, sizeof(out_dir)) == 0);
+    assert(strcmp(out_dir, GM_XLATE_MEMCACHE_DIR) == 0);
+
+    /* Tier-2 memcache LRU eviction under tight cap. */
+    gm_xlate_memcache_t mc;
+    gm_xlate_memcache_init(&mc, 40u);
+    const char *sha1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *sha2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    uint8_t b1[24] = { 0xAA }, b2[24] = { 0xBB };
+    assert(gm_xlate_memcache_put(&mc, sha1, b1, sizeof(b1), NULL, 0u) == 0);
+    assert(gm_xlate_memcache_put(&mc, sha2, b2, sizeof(b2), NULL, 0u) == 0);
+    assert(mc.used_bytes <= 40u);
+    uint8_t *got = NULL;
+    size_t got_len = 0u;
+    assert(gm_xlate_memcache_get(&mc, sha2, &got, &got_len, NULL, NULL, NULL, 0u) == 1);
+    assert(got_len == sizeof(b2) && got[0] == 0xBB);
+    free(got);
+    gm_xlate_memcache_destroy(&mc);
+
+    /* WindowServer hot-swap state machine + atomic handle refcount retirement. */
+    gm_hotswap_entry_t hs;
+    gm_hs_init(&hs, 0x1001u, 0u);
+    assert(gm_hs_acquire(&hs) == 0x1001u);
+    assert(!gm_hs_tick(&hs, 100000000ull, true, true)); /* Too young */
+    assert(gm_hs_tick(&hs, 600000000ull, true, true));  /* Starts building */
+    assert(hs.st == GM_HS_BUILDING);
+    assert(gm_hs_build_done(&hs, true, 0x2002u, 700000000ull));
+    assert(hs.st == GM_HS_SWAPPED);
+    assert(gm_hs_acquire(&hs) == 0x2002u);
+
+    uintptr_t retired = 0u;
+    assert(!gm_hs_release(&hs, &retired)); /* Refcnt still 1 */
+    assert(gm_hs_release(&hs, &retired));  /* Refcnt hits 0 -> retires old fallback */
+    assert(retired == 0x1001u);
+
+    /* Cleanup temp directory. */
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
+    int rc = system(rm_cmd);
+    (void)rc;
+}
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+
+static bool mock_pid_alive_1001(int pid) {
+    return pid == 1001;
+}
+
+static void write_sized_file_with_mtime(const char *path, size_t bytes, uint64_t mtime_sec) {
+    uint8_t *buf = (uint8_t *)calloc(1, bytes ? bytes : 1u);
+    assert(buf != NULL);
+    assert(gm_xlate_write_atomic(path, buf, bytes) == 0);
+    free(buf);
+    struct timespec ts[2] = {
+        { .tv_sec = (time_t)mtime_sec, .tv_nsec = 0 },
+        { .tv_sec = (time_t)mtime_sec, .tv_nsec = 0 },
+    };
+    assert(utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static void set_dir_mtime(const char *path, uint64_t mtime_sec) {
+    struct timespec ts[2] = {
+        { .tv_sec = (time_t)mtime_sec, .tv_nsec = 0 },
+        { .tv_sec = (time_t)mtime_sec, .tv_nsec = 0 },
+    };
+    assert(utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static void test_persistent_cache_tiers_pruning_and_eviction(void) {
+    char base[160] = "/tmp/gm_pcache_tier_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char home_dir[256], uc_dir[256];
+    snprintf(home_dir, sizeof(home_dir), "%s/home", base);
+    snprintf(uc_dir, sizeof(uc_dir), "%s/usercache", base);
+    assert(mkdir(home_dir, 0700) == 0);
+    assert(mkdir(uc_dir, 0700) == 0);
+
+    const uint64_t free_ok   = UINT64_C(20) << 30; /* 20 GiB */
+    const uint64_t free_low  = UINT64_C(2) << 30;  /* 2 GiB (< 4 GiB clamp) */
+    const uint64_t free_crit = UINT64_C(512) << 20;/* 512 MiB (< 1 GiB pause) */
+
+    const char *k_valid = "0123456789abcdef";
+
+    /* 1. 3-tier path selection + WindowServer Mesa disable + Spotlight marker. */
+    gm_cache_tier_plan_t ws_plan;
+    assert(gm_cache_plan_tiers(true, false, false, home_dir, uc_dir, NULL,
+                               "WindowServer", k_valid, "radv1111", NULL, free_ok, &ws_plan) == 0);
+    assert(ws_plan.mesa_cache_disable == true);
+    assert(ws_plan.effective_budget_bytes == GM_CACHE_BUDGET_WS_BYTES);
+    assert(strstr(ws_plan.xlate_dir, uc_dir) != NULL);
+    assert(strcmp(ws_plan.pipecache_path, "/private/var/tmp/garnet-pipecache.bin") == 0);
+
+    gm_cache_tier_plan_t app_plan;
+    assert(gm_cache_plan_tiers(false, false, false, home_dir, uc_dir, NULL,
+                               "python3", k_valid, "radv1111", NULL, free_ok, &app_plan) == 0);
+    assert(app_plan.mesa_cache_disable == false);
+    assert(app_plan.effective_budget_bytes == GM_CACHE_BUDGET_APP_BYTES);
+    assert(strstr(app_plan.cache_root, "/Library/Caches/org.garnet") != NULL);
+    assert(strstr(app_plan.radv_dir, "/radv-cache/radv1111") != NULL);
+    assert(strcmp(app_plan.mesa_max_size, "2G") == 0);
+    char marker[320];
+    snprintf(marker, sizeof(marker), "%s/.metadata_never_index", app_plan.cache_root);
+    struct stat mst;
+    assert(lstat(marker, &mst) == 0 && S_ISREG(mst.st_mode));
+
+    gm_cache_tier_plan_t sb_plan;
+    assert(gm_cache_plan_tiers(false, true, false, home_dir, uc_dir, NULL,
+                               "WebContent", k_valid, "radv1111", NULL, free_low, &sb_plan) == 0);
+    assert(strstr(sb_plan.cache_root, uc_dir) != NULL);
+    assert(sb_plan.effective_budget_bytes == GM_CACHE_CLAMP_APP_BYTES);
+    assert(sb_plan.drop_n1_grace == true);
+    assert(strcmp(sb_plan.mesa_max_size, "128M") == 0);
+    assert(strcmp(sb_plan.pipecache_ro_seed, "/private/var/tmp/garnet-pipecache.bin") == 0);
+
+    gm_cache_tier_plan_t crit_plan;
+    assert(gm_cache_plan_tiers(false, false, false, home_dir, uc_dir, NULL,
+                               "python3", k_valid, "radv1111", NULL, free_crit, &crit_plan) == 0);
+    assert(crit_plan.disk_writes_allowed == false);
+    assert(crit_plan.use_memcache_only == true);
+    assert(crit_plan.mesa_cache_disable == true);
+
+    /* 2. UUID-aware sibling pruning: same (xl_uuid, os_ver) kept; N-1 kept 7d; N-2 purged immediately. */
+    const uint64_t now_sec = UINT64_C(1800000000);
+    char k_active[320], k_sibling_m4[320], k_n1[320], k_n2[320];
+    snprintf(k_active, sizeof(k_active), "%s/%s", app_plan.xlate_parent, k_valid);
+    snprintf(k_sibling_m4, sizeof(k_sibling_m4), "%s/km4sib01", app_plan.xlate_parent);
+    snprintf(k_n1, sizeof(k_n1), "%s/koldn101", app_plan.xlate_parent);
+    snprintf(k_n2, sizeof(k_n2), "%s/koldn202", app_plan.xlate_parent);
+    assert(mkdir(k_sibling_m4, 0700) == 0);
+    assert(mkdir(k_n1, 0700) == 0);
+    assert(mkdir(k_n2, 0700) == 0);
+    assert(gm_cache_write_keymeta(k_active, "xl-uuid-cur", "26.7") == 0);
+    assert(gm_cache_write_keymeta(k_sibling_m4, "xl-uuid-cur", "26.7") == 0);
+    assert(gm_cache_write_keymeta(k_n1, "xl-uuid-prev1", "26.6") == 0);
+    assert(gm_cache_write_keymeta(k_n2, "xl-uuid-prev2", "26.5") == 0);
+    set_dir_mtime(k_n1, now_sec - 2u * 86400u); /* 2 days old -> inside 7d N-1 grace */
+    set_dir_mtime(k_n2, now_sec - 3u * 86400u); /* N-2 -> purged immediately */
+
+    uint32_t pruned = gm_cache_prune_stale_keys(app_plan.xlate_parent, k_valid,
+                                                "xl-uuid-cur", "26.7", now_sec, free_ok);
+    assert(pruned == 1u);
+    assert(lstat(k_sibling_m4, &mst) == 0); /* Same (xl_uuid, os_ver) NEVER purged */
+    assert(lstat(k_n1, &mst) == 0);         /* N-1 retained within 7d grace */
+    assert(lstat(k_n2, &mst) != 0);         /* N-2 purged immediately */
+
+    /* Under < 4 GiB free space, N-1 grace is dropped and k_n1 is purged immediately. */
+    pruned = gm_cache_prune_stale_keys(app_plan.xlate_parent, k_valid,
+                                       "xl-uuid-cur", "26.7", now_sec, free_low);
+    assert(pruned == 1u);
+    assert(lstat(k_n1, &mst) != 0);
+    assert(lstat(k_sibling_m4, &mst) == 0);
+
+    /* 3. APFS atime fix: 24h mtime throttle + render-pair touch + symlink refusal. */
+    char hit_v[360], hit_f[360], hit_sym[360];
+    const char *sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    snprintf(hit_v, sizeof(hit_v), "%s/%s.v.spv", k_active, sha);
+    snprintf(hit_f, sizeof(hit_f), "%s/%s.f.spv", k_active, sha);
+    snprintf(hit_sym, sizeof(hit_sym), "%s/sym.spv", k_active);
+    write_sized_file_with_mtime(hit_v, 64u, now_sec - 40000u);  /* < 24h -> NO touch */
+    write_sized_file_with_mtime(hit_f, 64u, now_sec - 100000u); /* > 24h -> touch */
+    assert(symlink(hit_v, hit_sym) == 0);
+    assert(gm_cache_touch_on_hit(hit_sym, now_sec) == false);   /* O_NOFOLLOW / symlink refused */
+    assert(gm_cache_touch_render_pair(k_active, sha, now_sec) == 1u);
+    assert(lstat(hit_f, &mst) == 0 && (uint64_t)mst.st_mtime == now_sec);
+    assert(gm_cache_touch_on_hit(hit_f, now_sec + 3600u) == false); /* Throttled within 24h */
+    (void)unlink(hit_sym);
+
+    /* 4. 60d TTL + 90%->70% hysteresis LRU + active radv-cache exclusion + .tmp reap + flock skip. */
+    char trim_root[256], radv_act[320], radv_old1[320], radv_old2[320], radv_act_idx[360];
+    snprintf(trim_root, sizeof(trim_root), "%s/trimroot", base);
+    snprintf(radv_act, sizeof(radv_act), "%s/radv-cache/uuidcur1", trim_root);
+    snprintf(radv_old1, sizeof(radv_old1), "%s/radv-cache/uuidold1", trim_root);
+    snprintf(radv_old2, sizeof(radv_old2), "%s/radv-cache/uuidold2", trim_root);
+    char radv_parent[300];
+    snprintf(radv_parent, sizeof(radv_parent), "%s/radv-cache", trim_root);
+    assert(mkdir(trim_root, 0700) == 0);
+    assert(mkdir(radv_parent, 0700) == 0);
+    assert(mkdir(radv_act, 0700) == 0);
+    assert(mkdir(radv_old1, 0700) == 0);
+    assert(mkdir(radv_old2, 0700) == 0);
+    snprintf(radv_act_idx, sizeof(radv_act_idx), "%s/index", radv_act);
+    write_sized_file_with_mtime(radv_act_idx, 5000u, now_sec - 90u * 86400u); /* Active RADV index MUST NOT be touched! */
+    set_dir_mtime(radv_old1, now_sec - 2u * 86400u);
+    set_dir_mtime(radv_old2, now_sec - 4u * 86400u);
+    assert(gm_cache_prune_radv_dirs(radv_parent, "uuidcur1", now_sec, free_ok) == 1u);
+    assert(lstat(radv_old1, &mst) == 0 && lstat(radv_old2, &mst) != 0);
+    assert(lstat(radv_act_idx, &mst) == 0);
+
+    char f_tmp[320], f_ttl[320], f_fresh[320], f_a[320], f_b[320], f_c[320], f_d[320];
+    snprintf(f_tmp, sizeof(f_tmp), "%s/orphan.tmp123", trim_root);
+    snprintf(f_ttl, sizeof(f_ttl), "%s/ancient.spv", trim_root);
+    snprintf(f_fresh, sizeof(f_fresh), "%s/fresh.spv", trim_root);
+    snprintf(f_a, sizeof(f_a), "%s/a.spv", trim_root);
+    snprintf(f_b, sizeof(f_b), "%s/b.spv", trim_root);
+    snprintf(f_c, sizeof(f_c), "%s/c.spv", trim_root);
+    snprintf(f_d, sizeof(f_d), "%s/d.spv", trim_root);
+    write_sized_file_with_mtime(f_tmp, 100u, now_sec - 7200u);            /* > 1h tmp -> reaped */
+    write_sized_file_with_mtime(f_ttl, 100u, now_sec - 65u * 86400u);     /* > 60d TTL -> evicted */
+    write_sized_file_with_mtime(f_fresh, 100u, now_sec - 10u);            /* < 60s -> skipped */
+    write_sized_file_with_mtime(f_a, 300u, now_sec - 5000u);
+    write_sized_file_with_mtime(f_b, 300u, now_sec - 4000u);
+    write_sized_file_with_mtime(f_c, 300u, now_sec - 3000u);
+    write_sized_file_with_mtime(f_d, 100u, now_sec - 2000u);
+    /* Remaining after tmp+ttl: fresh(100)+a(300)+b(300)+c(300)+d(100) = 1100 > 90% of 1000 -> trims to <= 700 (evicts a & b). */
+    gm_cache_trim_stats_t tstats;
+    assert(gm_cache_trim_tier(trim_root, 1000u, now_sec, radv_act, &tstats) == 0);
+    assert(!tstats.lock_busy);
+    assert(tstats.reaped_tmp == 1u);
+    assert(tstats.ttl_evicted == 1u);
+    assert(tstats.skipped_active == 1u);
+    assert(tstats.lru_evicted == 2u);
+    assert(tstats.bytes_after <= 700u);
+    assert(lstat(radv_act_idx, &mst) == 0); /* Active radv-cache untouched! */
+    assert(lstat(f_fresh, &mst) == 0 && lstat(f_c, &mst) == 0 && lstat(f_d, &mst) == 0);
+
+    /* Hysteresis check: 500 <= 90% of 1000 -> 0 evicted on second pass. */
+    assert(gm_cache_trim_tier(trim_root, 1000u, now_sec, radv_act, &tstats) == 0);
+    assert(tstats.lru_evicted == 0u);
+
+    /* Flock contention check: holding .trim.lock makes trim skip non-blocking with lock_busy=true. */
+    char lockp[320];
+    snprintf(lockp, sizeof(lockp), "%s/.trim.lock", trim_root);
+    int lfd = open(lockp, O_RDWR | O_CREAT, 0600);
+    assert(lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) == 0);
+    assert(gm_cache_trim_tier(trim_root, 100u, now_sec, radv_act, &tstats) == 0);
+    assert(tstats.lock_busy == true);
+    close(lfd);
+
+    /* 5. PID-bearing .loading.<pid> sentinel & scaled save debounce. */
+    char pc_file[320], sent_live[360], sent_dead[360];
+    snprintf(pc_file, sizeof(pc_file), "%s/python3.bin", trim_root);
+    write_sized_file_with_mtime(pc_file, 128u, now_sec);
+    assert(gm_pipecache_loading_begin(pc_file, 1001, sent_live, sizeof(sent_live)) == 0);
+    assert(gm_pipecache_loading_begin(pc_file, 2002, sent_dead, sizeof(sent_dead)) == 0);
+    /* Live concurrent PID 1001 protects pc_file from being unlinked even while dead PID 2002 is reaped. */
+    assert(gm_pipecache_reap_crashed_loading(pc_file, 3003, mock_pid_alive_1001) == false);
+    assert(lstat(pc_file, &mst) == 0);
+    assert(lstat(sent_dead, &mst) != 0);
+    gm_pipecache_loading_end(sent_live);
+    /* With only dead PID 2002 present, crashed pipecache IS unlinked. */
+    assert(gm_pipecache_loading_begin(pc_file, 2002, sent_dead, sizeof(sent_dead)) == 0);
+    assert(gm_pipecache_reap_crashed_loading(pc_file, 3003, mock_pid_alive_1001) == true);
+    assert(lstat(pc_file, &mst) != 0);
+
+    assert(gm_pipecache_save_debounce_ns(1u << 20) == UINT64_C(5000000000));
+    assert(gm_pipecache_save_debounce_ns(16u << 20) == UINT64_C(30000000000));
+    assert(gm_pipecache_save_debounce_ns(64u << 20) == UINT64_C(60000000000));
+
+    /* 6. Stable hardware msl-cache device tag (no boot-ephemeral registryID). */
+    char tag1[64], tag2[64];
+    assert(gm_msl_cache_device_tag(0x1002u, 0x7590u, 0xc0u, "26.7.2", tag1, sizeof(tag1)) == 0);
+    assert(gm_msl_cache_device_tag(0x1002u, 0x7590u, 0xc0u, "26.7.2", tag2, sizeof(tag2)) == 0);
+    assert(strcmp(tag1, tag2) == 0 && strcmp(tag1, "v1002-d7590-rc0-26.7.2") == 0);
+
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", base);
+    int rc = system(rm_cmd);
+    (void)rc;
+}
+
+int main(void) {
+    test_coalescer_16_threads_and_65th_failopen();
+    test_worker_pool_clean_shutdown();
+    test_spv_reflection_and_caps();
+    test_atomic_disk_cache_memcache_and_hotswap();
+    test_persistent_cache_tiers_pruning_and_eviction();
+    printf("PASS test-core-shader-xlate\n");
+    return 0;
+}

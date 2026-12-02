@@ -1,0 +1,270 @@
+/*
+ * test-core-binding-encode.c - Linux ASan+UBSan behavioral test suite for
+ * gm_binding_encode, gm_render_compute_encode, and gm_states_residency:
+ * ABI v4 Set-0 packing, Set-1 fence-gated bindless heap slot recycling,
+ * draw-state & backing_gen cache invalidation, continuation LOAD_OP_LOAD
+ * suppression, read-only NoCopy rejection failing CB, Metal 4 Suspending/Resuming
+ * pass-chain lowering, occlusion query pool, copyFromTensor:, Private indirect
+ * dispatch, and O(1) buffer-only residency snapshot per-dispatch checks.
+ */
+#include "mock_vk_device.h"
+#include "core/gm_render_compute_encode.h"
+#include "core/gm_states_residency.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void test_bindless_fence_gated_recycling(void) {
+    gm_bindless_heap_t h;
+    assert(gm_bindless_heap_init(&h, 16u) == 0);
+
+    uint32_t s0 = gm_bindless_heap_alloc(&h, 0u);
+    uint32_t s1 = gm_bindless_heap_alloc(&h, 0u);
+    assert(s0 != UINT32_MAX && s1 != UINT32_MAX && s0 != s1);
+
+    /* Retire s0 at serial 5: must NOT be reused while completed_serial < 5. */
+    gm_bindless_heap_retire(&h, s0, 5u);
+    assert(gm_bindless_heap_reap(&h, 4u) == 0u);
+    uint32_t s2 = gm_bindless_heap_alloc(&h, 4u);
+    assert(s2 != s0 && s2 != s1);
+
+    /* Once GPU reaches serial 5, s0 is safely recycled with zero Set-1 UAF. */
+    assert(gm_bindless_heap_reap(&h, 5u) == 1u);
+    gm_bindless_heap_destroy(&h);
+}
+
+static void test_draw_cache_backing_gen_and_continuation(void) {
+    gm_draw_cache_t dc;
+    gm_draw_cache_reset(&dc);
+
+    assert(gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100));
+    assert(!gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100)); /* Deduped */
+
+    assert(gm_draw_cache_bind_vb(&dc, 0u, 0xA0, 0u, 1u));
+    assert(!gm_draw_cache_bind_vb(&dc, 0u, 0xA0, 0u, 1u)); /* Deduped */
+    /* Promotion/demotion bumps backing_gen 1 -> 2 -> forces re-bind! */
+    assert(gm_draw_cache_bind_vb(&dc, 0u, 0xA0, 0u, 2u));
+
+    assert(gm_draw_cache_bind_ib(&dc, (VkBuffer)0xB0, 0u, 1u, VK_INDEX_TYPE_UINT32));
+    assert(!gm_draw_cache_bind_ib(&dc, (VkBuffer)0xB0, 0u, 1u, VK_INDEX_TYPE_UINT32));
+    assert(gm_draw_cache_bind_ib(&dc, (VkBuffer)0xB0, 0u, 2u, VK_INDEX_TYPE_UINT32));
+
+    uint32_t push[4] = { 1u, 2u, 3u, 4u };
+    assert(gm_draw_cache_push_constants_changed(&dc, VK_SHADER_STAGE_VERTEX_BIT, push, sizeof(push)));
+    assert(!gm_draw_cache_push_constants_changed(&dc, VK_SHADER_STAGE_VERTEX_BIT, push, sizeof(push)));
+    push[3] = 5u;
+    assert(gm_draw_cache_push_constants_changed(&dc, VK_SHADER_STAGE_VERTEX_BIT, push, sizeof(push)));
+
+    /* Continuation LOAD_OP_LOAD suppression for absent depth/stencil aspects. */
+    assert(gm_continuation_load_op(false, VK_ATTACHMENT_LOAD_OP_LOAD) == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    assert(gm_continuation_load_op(true, VK_ATTACHMENT_LOAD_OP_LOAD) == VK_ATTACHMENT_LOAD_OP_LOAD);
+
+    /* Stage backing_gen sync detects promotion without ObjC messaging. */
+    gm_managed_buf_t mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.vram_buf = (VkBuffer)0x900;
+    mb.vram_va = 0x55550000ull;
+    mb.active_buf = (VkBuffer)0x900;
+    mb.active_va = 0x55550000ull;
+    mb.managed_dual = true;
+    atomic_init(&mb.backing_gen, 2u);
+
+    gm_stage_slots_t st;
+    memset(&st, 0, sizeof(st));
+    st.buf_mask = 1u;
+    st.bufs[0] = (gm_buf_slot_t){
+        .buf_id = 1u, .vk_buf = (VkBuffer)0x100, .gpu_va = 0x11110000ull,
+        .backing_gen = 1u, .managed = &mb,
+    };
+    dc.dirty = 0u;
+    assert(gm_stage_sync_backing_gen(&st, &dc, GM_DIRTY_VSTAGE));
+    assert(st.bufs[0].backing_gen == 2u);
+    assert(st.bufs[0].vk_buf == (VkBuffer)0x900);
+    assert(st.bufs[0].gpu_va == 0x55550000ull);
+    assert((dc.dirty & GM_DIRTY_VSTAGE) != 0u);
+
+    /* ABI v4 Set-0 stage packing uses internal non-pinning VA. */
+    rdna4x_v4_stage_inputs_t v4in;
+    gm_pack_v4_stage_inputs(&st, 0x1000ull, 0x2000ull, 0x3000ull, &v4in);
+    assert(v4in.buf_gpu_addr[0] == 0x55550000ull);
+    assert(v4in.arg_table_addr == 0x2000ull);
+    assert(v4in.private_arena_addr == 0x3000ull);
+    assert(!atomic_load(&mb.bda_pinned));
+}
+
+static void test_readonly_nocopy_rejection_and_m4_features(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 1u, (VkCommandBuffer)1);
+
+    /* Render target read-only rejection fails CB. */
+    bool ro_colors[2] = { false, true };
+    assert(!gm_render_validate_attachments(&cb, ro_colors, 2u, false, false));
+    assert(cb.status == GM_CB_STATUS_ERROR);
+
+    /* Compute writable read-only NoCopy slot fails CB. */
+    gm_cb_state_init(&cb, 2u, (VkCommandBuffer)1);
+    gm_pipeline_mgr_t pmgr;
+    gm_pipeline_mgr_init(&pmgr, &vkd, 4);
+    gm_compute_pso_fast_t cpso;
+    memset(&cpso, 0, sizeof(cpso));
+    cpso.base_pipeline = (VkPipeline)0x200;
+    gm_stage_slots_t cslots;
+    memset(&cslots, 0, sizeof(cslots));
+    cslots.buf_mask = 1u;
+    cslots.bufs[0].read_only = true;
+    uint32_t grid[3] = { 4u, 1u, 1u }, local[3] = { 64u, 1u, 1u };
+    assert(!gm_compute_record_dispatch(&vkd, &pmgr, &cb, &cpso, &cslots, 1u,
+                                       NULL, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                       (VkCommandBuffer)1, grid, local, 0u, NULL));
+    assert(cb.status == GM_CB_STATUS_ERROR);
+
+    /* Blit copy/fill into read-only NoCopy buffer fails CB. */
+    gm_cb_state_init(&cb, 3u, (VkCommandBuffer)1);
+    assert(!gm_blit_record_copy_buffer(&vkd, &cb, (VkCommandBuffer)1,
+                                       (VkBuffer)1, 0u, 64u, (VkBuffer)2, 0u, 64u, true, 64u));
+    assert(cb.status == GM_CB_STATUS_ERROR);
+
+    /* Metal 4 dispatchThreadsWithIndirectBuffer: supports BOTH Shared and Private buffers. */
+    gm_cb_state_init(&cb, 4u, (VkCommandBuffer)1);
+    assert(gm_compute_record_indirect_dispatch(&vkd, &cb, (VkCommandBuffer)1,
+                                               (VkBuffer)0x300, 0u, 64u, true));
+    assert(mock.dispatch_indirect_calls == 1u);
+    assert(cb.status == GM_CB_STATUS_ENQUEUED);
+
+    /* Metal 4 copyFromTensor: emits coalesced vkCmdCopyBuffer regions. */
+    uint64_t ext[2] = { 8u, 4u };
+    uint64_t sstr[2] = { 4u, 32u };
+    uint64_t dstr[2] = { 4u, 64u };
+    uint32_t nreg = 0u;
+    assert(gm_blit_record_tensor_copy(&vkd, &cb, (VkCommandBuffer)1,
+                                      (VkBuffer)1, 0u, 1024u, (VkBuffer)2, 0u, 1024u, false,
+                                      2u, ext, sstr, dstr, 4u, &nreg));
+    assert(nreg == 4u);
+    assert(mock.copy_buf_calls >= 1u);
+
+    /* Metal 4 Suspending / Resuming pass-chain lowering. */
+    gm_m4_pass_node_t chain[3] = {
+        { .pass_signature = 0xAA, .role = GM_M4_PASS_SUSPENDING,
+          .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR, .store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+          .has_msaa_resolve = true },
+        { .pass_signature = 0xAA, .role = GM_M4_PASS_BOTH,
+          .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR, .store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+          .has_msaa_resolve = true },
+        { .pass_signature = 0xAA, .role = GM_M4_PASS_RESUMING,
+          .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR, .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+          .has_msaa_resolve = true },
+    };
+    gm_m4_pass_lowered_t lowered[3];
+    assert(gm_m4_lower_pass_chain(chain, 3u, lowered));
+    assert(lowered[0].eff_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+    assert(lowered[0].eff_store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(!lowered[0].emit_msaa_resolve);
+    assert(lowered[1].eff_load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(lowered[1].eff_store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(!lowered[1].emit_msaa_resolve);
+    assert(lowered[2].eff_load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(lowered[2].eff_store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(lowered[2].emit_msaa_resolve);
+
+    /* Mismatched signature in chain is rejected. */
+    chain[2].pass_signature = 0xBB;
+    assert(!gm_m4_lower_pass_chain(chain, 3u, lowered));
+
+    /* Occlusion query pool Boolean & Counting resolve. */
+    gm_occ_t occ;
+    gm_occ_init(&occ, 64u);
+    assert(gm_occ_set(&occ, GM_VIS_MODE_BOOLEAN, 0u));
+    uint32_t qidx = 99u;
+    assert(gm_occ_on_draw(&occ, &qidx) && qidx == 0u);
+    assert(gm_occ_end(&occ, &qidx) && qidx == 0u);
+    assert(gm_occ_set(&occ, GM_VIS_MODE_COUNTING, 8u));
+    assert(gm_occ_on_draw(&occ, &qidx) && qidx == 1u);
+    assert(gm_occ_end(&occ, &qidx) && qidx == 1u);
+    uint64_t raw[2] = { 42u, 17u };
+    uint64_t out_u64[8] = { 0 };
+    gm_occ_resolve(&occ, raw, out_u64, 8u);
+    assert(out_u64[0] == 1u);
+    assert(out_u64[1] == 17u);
+
+    gm_pipeline_mgr_destroy(&pmgr);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+static void test_residency_o1_buffer_only_fast_path(void) {
+    /* Validates P0 fix: 2,000 resident buffers trigger ZERO per-dispatch scan
+     * until a non-async texture or heap is added, and return to O(1) skip once removed. */
+    gm_residency_snapshot_t rs;
+    gm_residency_init(&rs);
+
+    for (uintptr_t i = 1u; i <= 2000u; ++i) {
+        assert(gm_residency_add_typed(&rs, i, GM_RES_KIND_BUFFER));
+    }
+    assert(rs.count == 2000u);
+    assert(rs.buffer_count == 2000u);
+    assert(!rs.has_non_async_textures);
+    assert(!rs.has_heaps);
+    assert(!gm_residency_needs_per_dispatch_scan(&rs));
+
+    /* Async texture still needs no per-dispatch scan. */
+    assert(gm_residency_add_typed(&rs, 0x10001u, GM_RES_KIND_TEXTURE_ASYNC));
+    assert(!gm_residency_needs_per_dispatch_scan(&rs));
+
+    /* Adding a non-async texture flips has_non_async_textures and populates side array. */
+    uint64_t gen_before = rs.generation;
+    assert(gm_residency_add_typed(&rs, 0x20001u, GM_RES_KIND_TEXTURE_NON_ASYNC));
+    assert(rs.generation > gen_before);
+    assert(rs.has_non_async_textures);
+    assert(rs.non_async_tex_count == 1u);
+    assert(rs.non_async_textures[0] == 0x20001u);
+    assert(gm_residency_needs_per_dispatch_scan(&rs));
+
+    /* Adding a heap sets has_heaps and populates heap side array. */
+    assert(gm_residency_add_typed(&rs, 0x30001u, GM_RES_KIND_HEAP));
+    assert(rs.has_heaps && rs.heap_count == 1u && rs.heaps[0] == 0x30001u);
+
+    const gm_residency_snapshot_t *list[1] = { &rs };
+    assert(gm_residency_list_needs_per_dispatch_scan(list, 1u));
+
+    /* Removing both restores O(1) skip cleanly while keeping all 2,000 buffers resident. */
+    assert(gm_residency_remove(&rs, 0x20001u));
+    assert(!rs.has_non_async_textures && rs.non_async_tex_count == 0u);
+    assert(gm_residency_needs_per_dispatch_scan(&rs)); /* heap still present */
+
+    assert(gm_residency_remove(&rs, 0x30001u));
+    assert(!rs.has_heaps && rs.heap_count == 0u);
+    assert(!gm_residency_needs_per_dispatch_scan(&rs));
+    assert(!gm_residency_list_needs_per_dispatch_scan(list, 1u));
+    assert(rs.buffer_count == 2000u);
+
+    /* Attaching non-empty residency set still marks CB indirect-addressing fail-closed. */
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 9u, (VkCommandBuffer)9);
+    gm_residency_attach_to_cb(&rs, &cb);
+    assert(cb.uses_indirect_addressing);
+
+    gm_residency_destroy(&rs);
+}
+
+int main(void) {
+    test_bindless_fence_gated_recycling();
+    test_draw_cache_backing_gen_and_continuation();
+    test_readonly_nocopy_rejection_and_m4_features();
+    test_residency_o1_buffer_only_fast_path();
+    printf("PASS test-core-binding-encode\n");
+    return 0;
+}

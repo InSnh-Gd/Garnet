@@ -1,0 +1,579 @@
+/*
+ * mock_vk_device.c - Deterministic in-process Mock VkDevice implementation.
+ */
+#include "mock_vk_device.h"
+
+static mock_vk_state_t *g_mock = NULL;
+
+enum {
+    MOCK_OBJ_BUF  = 1u,
+    MOCK_OBJ_MEM  = 2u,
+    MOCK_OBJ_IMG  = 3u,
+    MOCK_OBJ_PIPE = 4u,
+    MOCK_OBJ_SMP  = 5u,
+    MOCK_OBJ_SEM  = 6u,
+    MOCK_OBJ_PC   = 7u,
+};
+
+void mock_vk_bind_current(mock_vk_state_t *st) { g_mock = st; }
+
+void mock_vk_init(mock_vk_state_t *st) {
+    memset(st, 0, sizeof(*st));
+    pthread_mutex_init(&st->mu, NULL);
+    st->next_handle = 0x10000u;
+    st->vram_heap_bytes = 16ull << 30;
+    st->gtt_heap_bytes  = 8ull << 30;
+    st->bar0_bytes      = 16ull << 30;
+    st->enable_all_v14_features = true;
+    st->mock_clock_ns = UINT64_C(10000000000);
+    g_mock = st;
+}
+
+void mock_vk_destroy(mock_vk_state_t *st) {
+    if (!st) return;
+    pthread_mutex_lock(&st->mu);
+    for (uint32_t i = 0u; i < st->obj_count; ++i) {
+        free(st->objs[i].host_backing);
+        st->objs[i].host_backing = NULL;
+    }
+    pthread_mutex_unlock(&st->mu);
+    pthread_mutex_destroy(&st->mu);
+    if (g_mock == st) g_mock = NULL;
+}
+
+void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val) {
+    if (!st || !key) return;
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) {
+            st->env_vals[i] = val;
+            return;
+        }
+    }
+    if (st->env_count < 16u) {
+        st->env_keys[st->env_count] = key;
+        st->env_vals[st->env_count] = val;
+        st->env_count++;
+    }
+}
+
+static uintptr_t mock_alloc_obj(uint32_t kind, uint64_t size, void *backing) {
+    pthread_mutex_lock(&g_mock->mu);
+    uintptr_t h = g_mock->next_handle;
+    g_mock->next_handle += 0x100u;
+    for (uint32_t i = 0u; i < g_mock->obj_count; ++i) {
+        if (!g_mock->objs[i].live) {
+            g_mock->objs[i] = (mock_vk_obj_t){ h, kind, size, backing, true };
+            pthread_mutex_unlock(&g_mock->mu);
+            return h;
+        }
+    }
+    if (g_mock->obj_count < MOCK_VK_MAX_HANDLES) {
+        g_mock->objs[g_mock->obj_count++] = (mock_vk_obj_t){ h, kind, size, backing, true };
+    }
+    pthread_mutex_unlock(&g_mock->mu);
+    return h;
+}
+
+static void mock_free_obj(uintptr_t h, uint32_t kind) {
+    if (!h || !g_mock) return;
+    pthread_mutex_lock(&g_mock->mu);
+    bool found = false;
+    for (uint32_t i = 0u; i < g_mock->obj_count; ++i) {
+        if (g_mock->objs[i].handle == h && g_mock->objs[i].kind == kind) {
+            if (!g_mock->objs[i].live) {
+                g_mock->double_free_errors++;
+            } else {
+                free(g_mock->objs[i].host_backing);
+                g_mock->objs[i].host_backing = NULL;
+                g_mock->objs[i].live = false;
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found) g_mock->double_free_errors++;
+    pthread_mutex_unlock(&g_mock->mu);
+}
+
+static mock_vk_obj_t *mock_find_obj_locked(uintptr_t h, uint32_t kind) {
+    for (uint32_t i = 0u; i < g_mock->obj_count; ++i) {
+        if (g_mock->objs[i].live && g_mock->objs[i].handle == h && g_mock->objs[i].kind == kind)
+            return &g_mock->objs[i];
+    }
+    return NULL;
+}
+
+uint32_t mock_vk_live_count(mock_vk_state_t *st, uint32_t kind) {
+    uint32_t n = 0u;
+    pthread_mutex_lock(&st->mu);
+    for (uint32_t i = 0u; i < st->obj_count; ++i) {
+        if (st->objs[i].live && (kind == 0u || st->objs[i].kind == kind)) n++;
+    }
+    pthread_mutex_unlock(&st->mu);
+    return n;
+}
+
+bool mock_vk_assert_no_leaks(mock_vk_state_t *st) {
+    return mock_vk_live_count(st, 0u) == 0u && st->double_free_errors == 0u;
+}
+
+/* ---- Mock Vulkan entry points ---- */
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_instance(
+    const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *ac, VkInstance *out) {
+    (void)ci; (void)ac;
+    *out = (VkInstance)(uintptr_t)0x1001u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_instance(VkInstance i, const VkAllocationCallbacks *ac) {
+    (void)i; (void)ac;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_pds(VkInstance i, uint32_t *cnt, VkPhysicalDevice *out) {
+    (void)i;
+    if (!out) { *cnt = 1u; return VK_SUCCESS; }
+    if (*cnt >= 1u) { out[0] = (VkPhysicalDevice)(uintptr_t)0x2001u; *cnt = 1u; }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_pd_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) {
+    (void)pd;
+    memset(p, 0, sizeof(*p));
+    p->apiVersion = VK_API_VERSION_1_4;
+    p->vendorID = 0x1002u;
+    p->deviceID = 0x7590u;
+    snprintf(p->deviceName, sizeof(p->deviceName), "Mock RDNA4 GFX12");
+    for (uint32_t i = 0u; i < VK_UUID_SIZE; ++i) p->pipelineCacheUUID[i] = (uint8_t)(0xA0u + i);
+    p->limits.maxImageDimension2D = 16384u;
+    p->limits.maxImageDimension3D = 2048u;
+    p->limits.maxImageArrayLayers = 2048u;
+    p->limits.minStorageBufferOffsetAlignment = 16u;
+    p->limits.maxSamplerAllocationCount = 65536u;
+    p->limits.maxComputeWorkGroupInvocations = 1024u;
+    p->limits.bufferImageGranularity = 1u;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_pd_mem_props(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *mp) {
+    (void)pd;
+    memset(mp, 0, sizeof(*mp));
+    mp->memoryHeapCount = 2u;
+    mp->memoryHeaps[0] = (VkMemoryHeap){ g_mock->vram_heap_bytes, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    mp->memoryHeaps[1] = (VkMemoryHeap){ g_mock->gtt_heap_bytes, 0u };
+    mp->memoryTypeCount = 3u;
+    mp->memoryTypes[0] = (VkMemoryType){ VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u };
+    mp->memoryTypes[1] = (VkMemoryType){
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u
+    };
+    mp->memoryTypes[2] = (VkMemoryType){
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1u
+    };
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_pd_qfs(VkPhysicalDevice pd, uint32_t *cnt, VkQueueFamilyProperties *out) {
+    (void)pd;
+    if (!out) { *cnt = 2u; return; }
+    if (*cnt >= 1u) out[0] = (VkQueueFamilyProperties){ VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
+    if (*cnt >= 2u) out[1] = (VkQueueFamilyProperties){ VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
+    if (*cnt > 2u) *cnt = 2u;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const char *layer, uint32_t *cnt, VkExtensionProperties *out) {
+    (void)pd; (void)layer;
+    static const char *const k_exts[] = {
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+        VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+        VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
+        VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
+        VK_EXT_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
+        VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+        VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+        VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
+        VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
+        VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
+    };
+    uint32_t total = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0]));
+    if (!out) { *cnt = total; return VK_SUCCESS; }
+    uint32_t n = *cnt < total ? *cnt : total;
+    for (uint32_t i = 0u; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        snprintf(out[i].extensionName, sizeof(out[i].extensionName), "%s", k_exts[i]);
+        out[i].specVersion = 1u;
+    }
+    *cnt = n;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f2) {
+    (void)pd;
+    VkBool32 v = g_mock->enable_all_v14_features ? VK_TRUE : VK_FALSE;
+    for (VkBaseOutStructure *n = (VkBaseOutStructure *)f2->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            VkPhysicalDeviceVulkan11Features *f = (VkPhysicalDeviceVulkan11Features *)n;
+            f->storageBuffer16BitAccess = v;
+            f->variablePointers = v;
+            f->variablePointersStorageBuffer = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            VkPhysicalDeviceVulkan12Features *f = (VkPhysicalDeviceVulkan12Features *)n;
+            f->bufferDeviceAddress = v;
+            f->descriptorIndexing = v;
+            f->timelineSemaphore = v;
+            f->scalarBlockLayout = v;
+            f->shaderFloat16 = v;
+            f->shaderInt8 = v;
+            f->storageBuffer8BitAccess = v;
+            f->vulkanMemoryModel = v;
+            f->vulkanMemoryModelDeviceScope = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features *)n;
+            f->pipelineCreationCacheControl = v;
+            f->synchronization2 = v;
+            f->shaderIntegerDotProduct = v;
+            f->maintenance4 = v;
+            f->subgroupSizeControl = v;
+            f->computeFullSubgroups = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR) {
+            VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR *f =
+                (VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR *)n;
+            f->computeDerivativeGroupQuads = v;
+            f->computeDerivativeGroupLinear = v;
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
+                                                    const VkAllocationCallbacks *ac, VkDevice *out) {
+    (void)pd; (void)ci; (void)ac;
+    *out = (VkDevice)(uintptr_t)0x3001u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_dev(VkDevice d, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_get_queue(VkDevice d, uint32_t qfi, uint32_t qi, VkQueue *out) {
+    (void)d;
+    *out = (VkQueue)(uintptr_t)(0x4000u + qfi * 16u + qi + 1u);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_alloc_mem(VkDevice d, const VkMemoryAllocateInfo *ai,
+                                                   const VkAllocationCallbacks *ac, VkDeviceMemory *out) {
+    (void)d; (void)ac;
+    if (g_mock->inject_oom_countdown > 0) {
+        g_mock->inject_oom_countdown--;
+        if (g_mock->inject_oom_countdown == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    void *backing = NULL;
+    if (ai->allocationSize <= (16ull << 20))
+        backing = calloc(1u, (size_t)ai->allocationSize);
+    *out = (VkDeviceMemory)mock_alloc_obj(MOCK_OBJ_MEM, ai->allocationSize, backing);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_free_mem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)m, MOCK_OBJ_MEM);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_map_mem(VkDevice d, VkDeviceMemory m, VkDeviceSize off,
+                                                 VkDeviceSize sz, VkMemoryMapFlags fl, void **pp) {
+    (void)d; (void)sz; (void)fl;
+    pthread_mutex_lock(&g_mock->mu);
+    mock_vk_obj_t *o = mock_find_obj_locked((uintptr_t)m, MOCK_OBJ_MEM);
+    *pp = (o && o->host_backing) ? ((uint8_t *)o->host_backing + off) : NULL;
+    pthread_mutex_unlock(&g_mock->mu);
+    return *pp ? VK_SUCCESS : VK_ERROR_MEMORY_MAP_FAILED;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_unmap_mem(VkDevice d, VkDeviceMemory m) { (void)d; (void)m; }
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_buf(VkDevice d, const VkBufferCreateInfo *ci,
+                                                    const VkAllocationCallbacks *ac, VkBuffer *out) {
+    (void)d; (void)ac;
+    *out = (VkBuffer)mock_alloc_obj(MOCK_OBJ_BUF, ci->size, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_buf(VkDevice d, VkBuffer b, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)b, MOCK_OBJ_BUF);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_bind_buf(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) {
+    (void)d; (void)b; (void)m; (void)o;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_buf_reqs(VkDevice d, VkBuffer b, VkMemoryRequirements *mr) {
+    (void)d;
+    pthread_mutex_lock(&g_mock->mu);
+    mock_vk_obj_t *o = mock_find_obj_locked((uintptr_t)b, MOCK_OBJ_BUF);
+    mr->size = o ? o->size : 4096u;
+    pthread_mutex_unlock(&g_mock->mu);
+    mr->alignment = 256u;
+    mr->memoryTypeBits = 0x7u;
+}
+
+static VKAPI_ATTR VkDeviceAddress VKAPI_CALL mv_buf_bda(VkDevice d, const VkBufferDeviceAddressInfo *ai) {
+    (void)d;
+    return UINT64_C(0x100000000) + (uint64_t)(uintptr_t)ai->buffer;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_img(VkDevice d, const VkImageCreateInfo *ci,
+                                                    const VkAllocationCallbacks *ac, VkImage *out) {
+    (void)d; (void)ac;
+    bool has_fl = false;
+    for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) has_fl = true;
+    }
+    if ((ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && has_fl)
+        g_mock->last_image_had_mutable_fmt_list = 1u;
+    uint64_t sz = (uint64_t)ci->extent.width * ci->extent.height * 4ull;
+    *out = (VkImage)mock_alloc_obj(MOCK_OBJ_IMG, sz ? sz : 4096ull, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_img(VkDevice d, VkImage img, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)img, MOCK_OBJ_IMG);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_bind_img(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) {
+    (void)d; (void)i; (void)m; (void)o;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_img_reqs(VkDevice d, VkImage img, VkMemoryRequirements *mr) {
+    (void)d;
+    pthread_mutex_lock(&g_mock->mu);
+    mock_vk_obj_t *o = mock_find_obj_locked((uintptr_t)img, MOCK_OBJ_IMG);
+    mr->size = o ? o->size : 65536u;
+    pthread_mutex_unlock(&g_mock->mu);
+    mr->alignment = 65536u;
+    mr->memoryTypeBits = 0x7u;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_pc(VkDevice d, const VkPipelineCacheCreateInfo *ci,
+                                                   const VkAllocationCallbacks *ac, VkPipelineCache *out) {
+    (void)d; (void)ci; (void)ac;
+    *out = (VkPipelineCache)mock_alloc_obj(MOCK_OBJ_PC, 64u, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_pc(VkDevice d, VkPipelineCache pc, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)pc, MOCK_OBJ_PC);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_get_pc_data(VkDevice d, VkPipelineCache pc, size_t *sz, void *data) {
+    (void)d; (void)pc;
+    static const uint8_t blob[32] = { 0x20, 0, 0, 0, 1, 0, 0, 0, 0x02, 0x10, 0, 0, 0x90, 0x75, 0, 0 };
+    if (!data) { *sz = sizeof(blob); return VK_SUCCESS; }
+    size_t n = *sz < sizeof(blob) ? *sz : sizeof(blob);
+    memcpy(data, blob, n);
+    *sz = n;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_merge_pc(VkDevice d, VkPipelineCache dst, uint32_t cnt, const VkPipelineCache *srcs) {
+    (void)d; (void)dst; (void)cnt; (void)srcs;
+    g_mock->merge_cache_calls++;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_gfx_pipes(VkDevice d, VkPipelineCache pc, uint32_t cnt,
+                                                          const VkGraphicsPipelineCreateInfo *cis,
+                                                          const VkAllocationCallbacks *ac, VkPipeline *out) {
+    (void)d; (void)pc; (void)ac;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if ((cis[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) &&
+            g_mock->inject_compile_required) {
+            out[i] = VK_NULL_HANDLE;
+            return VK_PIPELINE_COMPILE_REQUIRED;
+        }
+        out[i] = (VkPipeline)mock_alloc_obj(MOCK_OBJ_PIPE, 1u, NULL);
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_comp_pipes(VkDevice d, VkPipelineCache pc, uint32_t cnt,
+                                                           const VkComputePipelineCreateInfo *cis,
+                                                           const VkAllocationCallbacks *ac, VkPipeline *out) {
+    (void)d; (void)pc; (void)cis; (void)ac;
+    for (uint32_t i = 0u; i < cnt; ++i)
+        out[i] = (VkPipeline)mock_alloc_obj(MOCK_OBJ_PIPE, 1u, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_pipe(VkDevice d, VkPipeline p, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)p, MOCK_OBJ_PIPE);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_smp(VkDevice d, const VkSamplerCreateInfo *ci,
+                                                    const VkAllocationCallbacks *ac, VkSampler *out) {
+    (void)d; (void)ci; (void)ac;
+    *out = (VkSampler)mock_alloc_obj(MOCK_OBJ_SMP, 1u, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_smp(VkDevice d, VkSampler s, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)s, MOCK_OBJ_SMP);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_create_sem(VkDevice d, const VkSemaphoreCreateInfo *ci,
+                                                    const VkAllocationCallbacks *ac, VkSemaphore *out) {
+    (void)d; (void)ci; (void)ac;
+    *out = (VkSemaphore)mock_alloc_obj(MOCK_OBJ_SEM, 1u, NULL);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_destroy_sem(VkDevice d, VkSemaphore s, const VkAllocationCallbacks *ac) {
+    (void)d; (void)ac;
+    mock_free_obj((uintptr_t)s, MOCK_OBJ_SEM);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_queue_submit(VkQueue q, uint32_t cnt, const VkSubmitInfo *sis, VkFence f) {
+    (void)q; (void)cnt; (void)sis; (void)f;
+    g_mock->submit_calls++;
+    if (g_mock->inject_device_lost) return VK_ERROR_DEVICE_LOST;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_pipe(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p) {
+    (void)c; (void)bp; (void)p;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_push_desc(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout l,
+                                                   uint32_t set, uint32_t cnt, const VkWriteDescriptorSet *ws) {
+    (void)c; (void)bp; (void)l; (void)set; (void)cnt; (void)ws;
+    g_mock->push_desc_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_push_const(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags sf,
+                                                    uint32_t off, uint32_t sz, const void *v) {
+    (void)c; (void)l; (void)sf; (void)off; (void)sz; (void)v;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier(VkCommandBuffer c, VkPipelineStageFlags s, VkPipelineStageFlags d,
+                                                 VkDependencyFlags fl, uint32_t mbc, const VkMemoryBarrier *mb,
+                                                 uint32_t bbc, const VkBufferMemoryBarrier *bb,
+                                                 uint32_t ibc, const VkImageMemoryBarrier *ib) {
+    (void)c; (void)s; (void)fl; (void)mbc; (void)mb; (void)bbc; (void)bb; (void)ibc; (void)ib;
+    g_mock->barrier_calls++;
+    g_mock->last_barrier_dst_stage = d;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy *r) {
+    (void)c; (void)s; (void)d; (void)r;
+    g_mock->copy_buf_calls += rc;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_fill_buf(VkCommandBuffer c, VkBuffer d, VkDeviceSize o, VkDeviceSize sz, uint32_t data) {
+    (void)c; (void)d; (void)o; (void)sz; (void)data;
+    g_mock->fill_buf_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_draw(VkCommandBuffer c, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)c; (void)vc; (void)ic; (void)fv; (void)fi;
+    g_mock->draw_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_dispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) {
+    (void)c;
+    g_mock->dispatch_calls++;
+    g_mock->last_dispatch_grid[0] = x;
+    g_mock->last_dispatch_grid[1] = y;
+    g_mock->last_dispatch_grid[2] = z;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_dispatch_ind(VkCommandBuffer c, VkBuffer b, VkDeviceSize o) {
+    (void)c; (void)b; (void)o;
+    g_mock->dispatch_indirect_calls++;
+}
+
+void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
+    memset(vk, 0, sizeof(*vk));
+    vk->create_instance                = mv_create_instance;
+    vk->destroy_instance               = mv_destroy_instance;
+    vk->enumerate_physical_devices     = mv_enum_pds;
+    vk->get_pd_properties              = mv_pd_props;
+    vk->get_pd_memory_properties       = mv_pd_mem_props;
+    vk->get_pd_queue_family_properties = mv_pd_qfs;
+    vk->enumerate_device_ext_properties = mv_enum_exts;
+    vk->get_pd_features2               = mv_pd_feats2;
+    vk->create_device                  = mv_create_dev;
+    vk->destroy_device                 = mv_destroy_dev;
+    vk->get_device_queue               = mv_get_queue;
+    vk->allocate_memory                = mv_alloc_mem;
+    vk->free_memory                    = mv_free_mem;
+    vk->map_memory                     = mv_map_mem;
+    vk->unmap_memory                   = mv_unmap_mem;
+    vk->create_buffer                  = mv_create_buf;
+    vk->destroy_buffer                 = mv_destroy_buf;
+    vk->bind_buffer_memory             = mv_bind_buf;
+    vk->get_buffer_memory_requirements = mv_buf_reqs;
+    vk->get_buffer_device_address      = mv_buf_bda;
+    vk->create_image                   = mv_create_img;
+    vk->destroy_image                  = mv_destroy_img;
+    vk->bind_image_memory              = mv_bind_img;
+    vk->get_image_memory_requirements  = mv_img_reqs;
+    vk->create_pipeline_cache          = mv_create_pc;
+    vk->destroy_pipeline_cache         = mv_destroy_pc;
+    vk->get_pipeline_cache_data        = mv_get_pc_data;
+    vk->merge_pipeline_caches          = mv_merge_pc;
+    vk->create_graphics_pipelines      = mv_create_gfx_pipes;
+    vk->create_compute_pipelines       = mv_create_comp_pipes;
+    vk->destroy_pipeline               = mv_destroy_pipe;
+    vk->create_sampler                 = mv_create_smp;
+    vk->destroy_sampler                = mv_destroy_smp;
+    vk->create_semaphore               = mv_create_sem;
+    vk->destroy_semaphore              = mv_destroy_sem;
+    vk->queue_submit                   = mv_queue_submit;
+    vk->cmd_bind_pipeline              = mv_cmd_bind_pipe;
+    vk->cmd_push_descriptor_set        = mv_cmd_push_desc;
+    vk->cmd_push_constants             = mv_cmd_push_const;
+    vk->cmd_pipeline_barrier           = mv_cmd_barrier;
+    vk->cmd_copy_buffer                = mv_cmd_copy_buf;
+    vk->cmd_fill_buffer                = mv_cmd_fill_buf;
+    vk->cmd_draw                       = mv_cmd_draw;
+    vk->cmd_dispatch                   = mv_cmd_dispatch;
+    vk->cmd_dispatch_indirect          = mv_cmd_dispatch_ind;
+}
+
+static const char *mv_plat_getenv(void *ctx, const char *key) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) return st->env_vals[i];
+    }
+    return NULL;
+}
+
+static uint64_t mv_plat_now(void *ctx) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    return st->mock_clock_ns;
+}
+
+static int mv_plat_bar0(void *ctx, uint64_t *out_bar0, uint64_t *out_vram) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    *out_bar0 = st->bar0_bytes;
+    *out_vram = st->vram_heap_bytes;
+    return 0;
+}
+
+static int mv_plat_fsync(void *ctx, int fd) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    if (st->inject_fsync_errno) {
+        errno = st->inject_fsync_errno;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat) {
+    *plat = gm_platform_posix_default();
+    plat->ctx = st;
+    plat->getenv_fn = mv_plat_getenv;
+    plat->now_ns_fn = mv_plat_now;
+    plat->query_bar0_bytes_fn = mv_plat_bar0;
+    plat->fsync_fn = mv_plat_fsync;
+}

@@ -9,6 +9,18 @@ CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
   -I$(SRC) -I$(KEXT_SRC)
 LDFLAGS := -lm -ldl -lpthread
 
+CORE_SRCS := $(wildcard $(SRC)/core/gm_*.c) mock_vk_device.c
+CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o)))
+
+CORE_TESTS := \
+  test-core-binding-encode \
+  test-core-command-sched \
+  test-core-memory-managed \
+  test-core-pipeline-wmma \
+  test-core-shader-xlate \
+  test-core-surface-display \
+  test-core-vk-device
+
 NOARG_TESTS := \
   test-argscan-incremental \
   test-argument-capacity \
@@ -22,8 +34,10 @@ NOARG_TESTS := \
   test-buffer-trace \
   test-compute-icb \
   test-counters-amp \
+  test-depth \
   test-devcaps \
   test-dispflip \
+  test-dumpacl \
   test-dynlib-vft \
   test-gather-caps \
   test-glir-bridge \
@@ -34,6 +48,7 @@ NOARG_TESTS := \
   test-host-runtime \
   test-impcache \
   test-io-residency \
+  test-ledger \
   test-logstate \
   test-mesh-runtime \
   test-mps-wmma \
@@ -42,6 +57,7 @@ NOARG_TESTS := \
   test-mtl4-tensor \
   test-null-remap \
   test-null-shape \
+  test-occ \
   test-radv-v021 \
   test-rt-accel \
   test-rt-curves \
@@ -71,9 +87,40 @@ ASSEMBLED_TESTS := \
   test-ioalias \
   test-texdesc
 
-ALL_C_BINS := $(addprefix $(BUILD)/,$(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
+# Host tests that link against the compiled Pure C11 Core modules (core/gm_*.c).
+CORE_LINK_TESTS := \
+  $(CORE_TESTS) \
+  test-cienv \
+  test-compute-icb \
+  test-depth \
+  test-dispflip \
+  test-dumpacl \
+  test-fencewait \
+  test-gate \
+  test-heap-alloc \
+  test-host-display \
+  test-host-memory \
+  test-host-runtime \
+  test-impcache \
+  test-intfmt \
+  test-ioalias \
+  test-ledger \
+  test-mesh-runtime \
+  test-occ \
+  test-pipeline-fallback \
+  test-texdesc \
+  test-vkpool \
+  test-workgroup-spec \
+  test-xlate-fallback \
+  test-xlate-v4 \
+  test-xlate-v4-bind
 
-all: host assembled py
+ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
+
+all: core host assembled py
+
+core: $(addprefix $(BUILD)/,$(CORE_TESTS))
+	@set -e; for t in $(CORE_TESTS); do "$(abspath $(BUILD))/$$t"; done
 
 host: $(addprefix $(BUILD)/,$(NOARG_TESTS) $(SRCDIR_TESTS))
 	@set -e; root="$(abspath $(REPO_ROOT))"; src="$(abspath $(SRC))"; \
@@ -95,8 +142,17 @@ py:
 	PYTHONDONTWRITEBYTECODE=1 python3 test-present-analysis.py
 	bash test-windowserver-shader-recovery.sh
 
-$(BUILD):
+$(BUILD) $(BUILD)/core_obj:
 	mkdir -p $@
+
+$(BUILD)/core_obj/%.o: $(SRC)/core/%.c | $(BUILD)/core_obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/core_obj/mock_vk_device.o: mock_vk_device.c | $(BUILD)/core_obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(addprefix $(BUILD)/,$(CORE_LINK_TESTS)): $(BUILD)/%: %.c $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(CORE_OBJS) $(LDFLAGS) -o $@
 
 $(BUILD)/%: %.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) -o $@

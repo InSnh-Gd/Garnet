@@ -1,0 +1,81 @@
+/*
+ * mock_vk_device.h - Deterministic in-process Mock VkDevice harness for Linux
+ * ASan+UBSan testing of GarnetMetal pure-C11 core modules.
+ *
+ * Tracks every allocated and destroyed Vulkan handle to assert zero handle leaks
+ * and zero double-frees/UAF on teardown, simulates DEVICE_LOCAL VRAM vs cached GTT
+ * memory types, and provides fault injection for OOM, DEVICE_LOST, and
+ * VK_PIPELINE_COMPILE_REQUIRED.
+ */
+#ifndef GARNET_METAL_TESTS_MOCK_VK_DEVICE_H
+#define GARNET_METAL_TESTS_MOCK_VK_DEVICE_H
+
+#include "core/gm_common.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MOCK_VK_MAX_HANDLES 4096u
+
+typedef struct {
+    uintptr_t handle;
+    uint32_t  kind; /* 1=buf, 2=mem, 3=img, 4=pipe, 5=smp, 6=sem, 7=pc */
+    uint64_t  size;
+    void     *host_backing;
+    bool      live;
+} mock_vk_obj_t;
+
+typedef struct {
+    pthread_mutex_t mu;
+    uintptr_t       next_handle;
+    mock_vk_obj_t   objs[MOCK_VK_MAX_HANDLES];
+    uint32_t        obj_count;
+
+    /* Configurable hardware simulation & fault injection. */
+    uint64_t        vram_heap_bytes;
+    uint64_t        gtt_heap_bytes;
+    uint64_t        bar0_bytes;
+    bool            enable_all_v14_features;
+    bool            inject_device_lost;
+    bool            inject_compile_required;
+    int             inject_oom_countdown; /* >0: fail allocateMemory when countdown hits 0 */
+    int             inject_fsync_errno;   /* non-zero: mock fsync returns -1 with this errno */
+    uint64_t        mock_clock_ns;
+
+    /* Recorded telemetry for behavioral assertions. */
+    uint32_t        submit_calls;
+    uint32_t        copy_buf_calls;
+    uint32_t        fill_buf_calls;
+    uint32_t        barrier_calls;
+    uint32_t        draw_calls;
+    uint32_t        dispatch_calls;
+    uint32_t        dispatch_indirect_calls;
+    uint32_t        push_desc_calls;
+    uint32_t        merge_cache_calls;
+    uint32_t        last_image_had_mutable_fmt_list;
+    VkPipelineStageFlags last_barrier_dst_stage;
+    uint32_t        last_dispatch_grid[3];
+    uint32_t        double_free_errors;
+
+    /* Simulated environment overrides (key=value pairs). */
+    const char     *env_keys[16];
+    const char     *env_vals[16];
+    uint32_t        env_count;
+} mock_vk_state_t;
+
+void mock_vk_init(mock_vk_state_t *st);
+void mock_vk_destroy(mock_vk_state_t *st);
+void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val);
+void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk);
+void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat);
+void mock_vk_bind_current(mock_vk_state_t *st);
+
+uint32_t mock_vk_live_count(mock_vk_state_t *st, uint32_t kind); /* kind=0 -> all */
+bool     mock_vk_assert_no_leaks(mock_vk_state_t *st);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_METAL_TESTS_MOCK_VK_DEVICE_H */

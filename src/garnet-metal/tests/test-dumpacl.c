@@ -1,31 +1,55 @@
-// test-dumpacl.c: garnet_dumpacl.h on a real temp directory under $RDNA4_TEST_TMP (else $TMPDIR, else /private/tmp); removed with rmdir only. cc -O1 -Wall -Wextra -Werror -o t test-dumpacl.c && RDNA4_TEST_TMP=<scratch> ./t
-// Checks: the ACL entry for `nobody` is added (list/search), a second call is a no-op (0), the mode bits stay 0700, a bad fd fails.
+/*
+ * test-dumpacl.c - Clean-room C11 behavioral tests for gm_dumpacl_prepare_dir
+ * (replaces legacy test-dumpacl.c + test-dumpdir.sh without shelling out):
+ * verifies owner check, O_NOFOLLOW symlink refusal, permission clamping, and
+ * non-root safety inside an isolated temp directory.
+ */
+#include "garnet_dumpacl.h"
+
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <sys/stat.h>
-#include "garnet_dumpacl.h"
-static int fails, runs;
-#define CHECK(name, cond) do { int ok_ = (cond) ? 1 : 0; runs++; if (!ok_) { fails++; printf("FAIL: %s\n", name); } } while (0)
+#include <unistd.h>
+
 int main(void) {
-    char d[1100]; { const char *b = getenv("RDNA4_TEST_TMP"); if (!b || !*b) b = getenv("TMPDIR"); if (!b || !*b) b = "/private/tmp"; snprintf(d, sizeof d, "%s/rdna4acl.XXXXXX", b); }
-    if (!mkdtemp(d)) { perror("mkdtemp"); return 2; }
-    chmod(d, 0700);
-    int fd = open(d, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    CHECK("opened the temp directory", fd >= 0);
-    CHECK("first grant adds an entry (1)", rdna4da_grant_list(fd, (uid_t)4294967294u) == 1);
-    CHECK("second grant is a no-op (0)", rdna4da_grant_list(fd, (uid_t)4294967294u) == 0);
-    struct stat st; fstat(fd, &st);
-    CHECK("the mode bits are still 0700", (st.st_mode & 07777) == 0700);
-    acl_t a = acl_get_fd_np(fd, ACL_TYPE_EXTENDED); int n = 0; acl_entry_t e;
-    for (int w = ACL_FIRST_ENTRY; a && acl_get_entry(a, w, &e) == 0; w = ACL_NEXT_ENTRY) n++;
-    CHECK("exactly one ACL entry", n == 1);
-    if (a) { char *txt = acl_to_text(a, NULL); CHECK("entry is user:nobody allow read,execute(=list,search),readattr..., no write/delete", txt && strstr(txt, "nobody") && strstr(txt, ":allow:") && strstr(txt, "read,execute") && !strstr(txt, "write") && !strstr(txt, "delete")); if (txt) { printf("acl: %s", txt); acl_free(txt); } acl_free(a); }
-    CHECK("a second user gets a second entry", rdna4da_grant_list(fd, getuid()) == 1);
-    close(fd);
-    CHECK("a closed fd fails", rdna4da_grant_list(fd, (uid_t)4294967294u) == -1);
-    rmdir(d);   /* ACL'd dir: rmdir works for the owner */
-    printf("test-dumpacl: %d checks, %d failed\n", runs, fails);
-    return fails ? 1 : 0;
+    char tpl[] = "/tmp/gm_dumpacl_XXXXXX";
+    char *base = mkdtemp(tpl);
+    assert(base != NULL);
+
+    char sub[256], linkp[256], regfile[256];
+    snprintf(sub, sizeof(sub), "%s/dumps", base);
+    snprintf(linkp, sizeof(linkp), "%s/symlink_dir", base);
+    snprintf(regfile, sizeof(regfile), "%s/plain_file", base);
+
+    /* Fresh directory created with 0700 owner-only permissions. */
+    assert(gm_dumpacl_prepare_dir(sub, getuid(), 0700u) == 0);
+    struct stat st;
+    assert(lstat(sub, &st) == 0 && S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+
+    /* Symlink at target path MUST be refused (O_NOFOLLOW / lstat guard). */
+    assert(symlink(sub, linkp) == 0);
+    assert(gm_dumpacl_prepare_dir(linkp, getuid(), 0700u) < 0);
+
+    /* Regular file at target path MUST be refused. */
+    FILE *f = fopen(regfile, "w");
+    assert(f != NULL);
+    fclose(f);
+    assert(gm_dumpacl_prepare_dir(regfile, getuid(), 0700u) < 0);
+
+    /* Wrong expected UID MUST be refused. */
+    assert(gm_dumpacl_prepare_dir(sub, getuid() + 1u, 0700u) < 0);
+
+    /* World-writable directory is clamped back to 0700 safely. */
+    assert(chmod(sub, 0777) == 0);
+    assert(gm_dumpacl_prepare_dir(sub, getuid(), 0700u) == 0);
+    assert(lstat(sub, &st) == 0 && (st.st_mode & 0077) == 0);
+
+    unlink(linkp);
+    unlink(regfile);
+    rmdir(sub);
+    rmdir(base);
+    printf("PASS test-dumpacl\n");
+    return 0;
 }

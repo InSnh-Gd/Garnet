@@ -1,0 +1,282 @@
+/*
+ * test-core-memory-managed.c - Linux ASan+UBSan Mock-VkDevice suite for
+ * core/gm_memory_pool.c + core/gm_managed_lifecycle.c:
+ * dedicated vram_alloc_total isolation, 8/16 GiB headroom caps, internal vs 6-site
+ * external BDA pinning, monotonic backing_gen, immutable contents & full-usage GTT
+ * shadow across promote->demote->repromote, 3 adaptive promotion triggers, 85%/70%
+ * hysteresis demotion (Pass 1 clean, Pass 2 dirty sync, cooldown, OOM emergency),
+ * kill-switches, and MTLHeapTypeAutomatic Private VRAM vs Shared/Managed GTT routing.
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mock_vk_device.h"
+#include "core/gm_managed_lifecycle.h"
+
+static int g_sync_copy_calls = 0;
+static VkResult mock_sync_copy(void *ctx, gm_managed_buf_t *buf) {
+    (void)ctx;
+    assert(buf && buf->managed_dual && buf->vram_dirty_for_host);
+    g_sync_copy_calls++;
+    return VK_SUCCESS;
+}
+
+static void test_vram_counter_isolation_and_heap_placement(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* Private automatic heap routes strictly to DEVICE_LOCAL VRAM. */
+    gm_heap_placement_t priv = gm_heap_plan_placement(&dev, GM_STORAGE_PRIVATE, GM_HEAP_AUTOMATIC, 100000ull);
+    assert(priv.valid && priv.use_device_local_vram && priv.use_single_slab && !priv.host_visible);
+    assert((priv.rounded_size % GM_HEAP_SIZE_QUANTUM) == 0ull);
+
+    /* Shared & Managed automatic heaps route strictly to cached GTT (NOT DEVICE_LOCAL WC VRAM). */
+    gm_heap_placement_t sh = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 100000ull);
+    assert(sh.valid && !sh.use_device_local_vram && sh.host_visible);
+    gm_heap_placement_t mg = gm_heap_plan_placement(&dev, GM_STORAGE_MANAGED, GM_HEAP_AUTOMATIC, 100000ull);
+    assert(mg.valid && !mg.use_device_local_vram && mg.host_visible);
+
+    /* Memoryless rejected; placement/automatic offset rules enforced. */
+    assert(!gm_heap_plan_placement(&dev, GM_STORAGE_MEMORYLESS, GM_HEAP_AUTOMATIC, 65536ull).valid);
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, false, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, false, false));
+
+    /* Allocate GTT (type 2): MUST NOT increment vram_alloc_total. */
+    gm_mem_alloc_t gtt_a;
+    assert(gm_memory_pool_alloc(&pool, 2u, 1ull << 20, 256u, true, true, false, &gtt_a) == VK_SUCCESS);
+    assert(!gtt_a.is_device_local);
+    assert(atomic_load(&pool.vram_alloc_total) == 0ull);
+
+    /* Allocate VRAM (type 0): MUST increment vram_alloc_total. */
+    gm_mem_alloc_t vram_a;
+    assert(gm_memory_pool_alloc(&pool, 0u, 2ull << 20, 256u, false, false, false, &vram_a) == VK_SUCCESS);
+    assert(vram_a.is_device_local);
+    assert(atomic_load(&pool.vram_alloc_total) == (2ull << 20));
+
+    gm_memory_pool_free(&pool, &gtt_a, 0ull);
+    gm_memory_pool_free(&pool, &vram_a, 0ull);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* Working set = 8 GiB -> usable = 6 GiB -> 85% high = 5.1 GiB, 70% low = 4.2 GiB. */
+    const uint64_t ws8 = 8ull << 30;
+    assert(gm_managed_usable_vram(ws8) == (6ull << 30));
+    assert(gm_managed_high_watermark(ws8) > gm_managed_low_watermark(ws8));
+
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, ws8);
+
+    /* Trigger 1: clean zero-DMA buffer promotes on GPU touch #1; contents pointer stays immutable. */
+    gm_managed_buf_t b1;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b1) == VK_SUCCESS);
+    void *orig_contents = b1.contents;
+    assert(orig_contents != NULL && !b1.managed_dual && atomic_load(&b1.backing_gen) == 1u);
+
+    /* Internal VA lookup NEVER pins bda_pinned. */
+    VkDeviceAddress va_before = gm_managed_internal_va(&b1);
+    assert(va_before != 0ull && !atomic_load(&b1.bda_pinned));
+
+    assert(gm_managed_on_pre_encode_touch(&mgr, &b1, false, false, mv.mock_clock_ns) == GM_PROMOTE_CLEAN_ZERO_DMA);
+    assert(b1.managed_dual && b1.contents == orig_contents && atomic_load(&b1.backing_gen) == 2u);
+
+    /* Trigger 2: host-dirty buffer stays in GTT on touch #1, promotes on touch #2. */
+    gm_managed_buf_t b2;
+    uint8_t init_bytes[128];
+    memset(init_bytes, 0x5A, sizeof(init_bytes));
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, true, NULL, &b2) == VK_SUCCESS);
+    assert(!b2.managed_dual);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &b2, false, false, mv.mock_clock_ns) == GM_PROMOTE_NONE);
+    assert(!b2.managed_dual);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &b2, false, false, mv.mock_clock_ns) == GM_PROMOTE_MULTI_OR_WRITE);
+    assert(b2.managed_dual && atomic_load(&b2.backing_gen) == 2u);
+
+    /* Trigger 3: over-buffer optimal texture wrap promotes immediately on pass 1. */
+    gm_managed_buf_t b3;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, true, NULL, &b3) == VK_SUCCESS);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &b3, false, true, mv.mock_clock_ns) == GM_PROMOTE_OPTIMAL_TEX_WRAP);
+    assert(b3.managed_dual);
+
+    /* External BDA pinning across all 6 sites prevents future demotion. */
+    gm_managed_buf_t b_pin;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b_pin) == VK_SUCCESS);
+    VkDeviceAddress pinned_va = gm_managed_pin_bda(&mgr, &b_pin, GM_BDA_PIN_GPU_ADDRESS);
+    assert(pinned_va != 0ull && atomic_load(&b_pin.bda_pinned) && b_pin.managed_dual);
+    assert(gm_managed_demote_to_gtt(&mgr, &b_pin, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+
+    /* Pre-encode boundary: forbid promotion/demotion while in_encode_segment == true. */
+    b1.in_encode_segment = true;
+    assert(gm_managed_demote_to_gtt(&mgr, &b1, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+    b1.in_encode_segment = false;
+
+    /* 85%/70% Hysteresis sweep: push vram_alloc_total above 85% high watermark. */
+    b2.vram_dirty_for_host = true; /* Pass 2 dirty sync candidate */
+    atomic_store(&b3.last_use_serial, 99ull); /* In-flight: MUST be skipped when completed=10 */
+    uint64_t high_wm = gm_managed_high_watermark(ws8);
+    gm_memory_pool_account_vram(&pool, (int64_t)high_wm);
+
+    /* Advance clock by 2.5 s so b1 (clean) and b2 (dirty) exceed 2.0 s idle threshold. */
+    mv.mock_clock_ns += UINT64_C(2500000000);
+    g_sync_copy_calls = 0;
+    uint32_t dem = gm_managed_sweep_demote(&mgr, 10ull, mv.mock_clock_ns, false, mock_sync_copy, NULL);
+    assert(dem >= 2u);
+    assert(!b1.managed_dual && b1.contents == orig_contents && atomic_load(&b1.backing_gen) == 3u);
+    assert(!b2.managed_dual && g_sync_copy_calls == 1);
+    assert(b3.managed_dual);    /* Skipped: in-flight */
+    assert(b_pin.managed_dual); /* Skipped: BDA pinned */
+
+    /* Anti-thrash cooldown: immediate re-promotion within 1.0 s rejected. */
+    gm_memory_pool_account_vram(&pool, -(int64_t)high_wm);
+    assert(gm_managed_promote_vram(&mgr, &b1, mv.mock_clock_ns + UINT64_C(500000000)) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    mv.mock_clock_ns += UINT64_C(1500000000);
+    assert(gm_managed_promote_vram(&mgr, &b1, mv.mock_clock_ns) == VK_SUCCESS);
+    assert(b1.managed_dual && b1.contents == orig_contents && atomic_load(&b1.backing_gen) == 4u);
+
+    gm_managed_buf_destroy(&mgr, &b1, 0ull);
+    gm_managed_buf_destroy(&mgr, &b2, 0ull);
+    gm_managed_buf_destroy(&mgr, &b3, 0ull);
+    gm_managed_buf_destroy(&mgr, &b_pin, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_managed_killswitches(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_DUALCOPY", "0");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(!mgr.dualcopy_enabled);
+
+    gm_managed_buf_t b;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &b, true, true, mv.mock_clock_ns) == GM_PROMOTE_NONE);
+    assert(!b.managed_dual);
+
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_shared_vram_large_buffer_and_oom_fallback(void) {
+    /* Validates P1 fix: on Full-BAR with GARNET_SHARED_VRAM=1, >64 MiB Shared buffers
+     * (e.g. 131 MiB lm_head) try DEVICE_LOCAL|HOST_VISIBLE BAR0 VRAM first and fall back
+     * to cached GTT only on VK_ERROR_OUT_OF_DEVICE_MEMORY; default (0) and Small-BAR stay GTT. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.vram_heap_bytes = 16ull << 30;
+    mv.bar0_bytes = 16ull << 30;
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "1");
+    mock_vk_bind_current(&mv);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.bar.full_bar && dev.bar.shared_vram_opt_in);
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    const uint64_t lm_head_bytes = 131ull << 20; /* > 64 MiB */
+
+    /* Default force_shared_vram=false keeps host-import GTT. */
+    gm_shared_buf_plan_t def_plan = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, lm_head_bytes, false);
+    assert(def_plan.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT);
+
+    /* Opt-in GARNET_SHARED_VRAM=1 on Full-BAR plans BAR0 VRAM first. */
+    gm_shared_buf_plan_t opt_plan = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, lm_head_bytes, true);
+    assert(opt_plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && opt_plan.allow_oom_fallback);
+
+    /* Over 4 GiB single-buffer cap falls back to GTT. */
+    gm_shared_buf_plan_t huge_plan = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, (5ull << 30), true);
+    assert(huge_plan.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT);
+
+    /* Live allocation succeeds in DEVICE_LOCAL BAR0 VRAM. */
+    gm_mem_alloc_t a1;
+    bool fell_back = false;
+    assert(gm_memory_pool_alloc_shared_buffer(&pool, false, GM_STORAGE_SHARED,
+                                              lm_head_bytes, 4096ull, true,
+                                              &a1, &fell_back) == VK_SUCCESS);
+    assert(a1.is_device_local && !fell_back);
+    gm_memory_pool_free(&pool, &a1, 0ull);
+
+    /* Inject OOM on first allocateMemory -> gracefully falls back to cached GTT. */
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t a2;
+    assert(gm_memory_pool_alloc_shared_buffer(&pool, false, GM_STORAGE_SHARED,
+                                              lm_head_bytes, 4096ull, true,
+                                              &a2, &fell_back) == VK_SUCCESS);
+    assert(!a2.is_device_local && fell_back);
+    gm_memory_pool_free(&pool, &a2, 0ull);
+
+    /* Small-BAR stays strictly on host-import GTT even with GARNET_SHARED_VRAM=1. */
+    dev.bar.full_bar = false;
+    gm_shared_buf_plan_t small_plan = gm_buffer_plan_shared_placement(
+        &dev, 0ull, false, GM_STORAGE_SHARED, lm_head_bytes, true);
+    assert(small_plan.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+int main(void) {
+    test_vram_counter_isolation_and_heap_placement();
+    test_managed_adaptive_promotion_bda_and_hysteresis();
+    test_managed_killswitches();
+    test_shared_vram_large_buffer_and_oom_fallback();
+    puts("PASS test-core-memory-managed");
+    return 0;
+}

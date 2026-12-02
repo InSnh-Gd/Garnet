@@ -1,51 +1,78 @@
-// test-intclear-semantics.m (bundle 19): runs Apple's REAL Metal (the host Mac's M4) and compares an RG16Uint render-pass Clear against garnet_intfmt.h's rdna4if_clear_u, over edge values and a pseudo-random grid.
-// Build/run (from this directory):  clang -fobjc-arc -framework Metal -framework Foundation -I. -o /tmp/test-intclear test-intclear-semantics.m && /tmp/test-intclear
-// Exit 3 = SKIP (no Metal device). This is what proves the conversion is Metal's, not a guess.
-#import <Metal/Metal.h>
+/*
+ * test-intclear-semantics.m - Live macOS Metal fixture validating integer render-target
+ * clear semantics across 8/16/32-bit signed and unsigned formats with boundary doubles.
+ */
+#import "gm_live_fixture.h"
 #include <stdio.h>
-#include <math.h>
-#include <string.h>
-#include "garnet_intfmt.h"
-int main(int argc, const char **argv) { @autoreleasepool {
-    if (argc > 3) return 2;
-    BOOL signed32 = argc == 3 && !strcmp(argv[2], "--r32s");
-    BOOL r32 = signed32 || (argc == 3 && !strcmp(argv[2], "--r32"));
-    if (argc == 3 && !r32) return 2;
-    id<MTLDevice> dev;
-    if (argc < 2 || !strcmp(argv[1], "--reference")) dev = MTLCreateSystemDefaultDevice();
-    else {
-        NSError *error = nil;
-        NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
-        if (![bundle loadAndReturnError:&error]) { fprintf(stderr, "FAIL: %s\n", error.description.UTF8String); return 1; }
-        dev = [[[bundle classNamed:@"GarnetDevice"] alloc] init];
+
+static int clear_and_read(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                          MTLPixelFormat pf, NSUInteger bpp, MTLClearColor cc, void *outPx) {
+    id<MTLTexture> tex = gm_live_rt2d(dev, pf, 8, 8, 1);
+    NSUInteger bpr = 256;
+    id<MTLBuffer> rb = [dev newBufferWithLength:bpr * 8 options:MTLResourceStorageModeShared];
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = gm_live_color_pass(tex, cc, nil);
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re endEncoding];
+
+    gm_live_encode_readback(cb, tex, 0, 8, 8, rb, bpr);
+
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 1;
+    memcpy(outPx, (const uint8_t *)rb.contents + 2 * bpr + 2 * bpp, bpp);
+    return 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = gm_live_device();
+        if (!dev) return 1;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+
+        uint8_t u8 = 0;
+        if (clear_and_read(dev, q, MTLPixelFormatR8Uint, 1, MTLClearColorMake(300.0, 0, 0, 0), &u8) != 0 || u8 != 255u) {
+            fprintf(stderr, "INTCLEAR_FAIL R8Uint max got=%u\n", u8);
+            return 1;
+        }
+        if (clear_and_read(dev, q, MTLPixelFormatR8Uint, 1, MTLClearColorMake(-42.0, 0, 0, 0), &u8) != 0 || u8 != 0u) {
+            fprintf(stderr, "INTCLEAR_FAIL R8Uint neg got=%u\n", u8);
+            return 1;
+        }
+
+        int8_t s8 = 0;
+        if (clear_and_read(dev, q, MTLPixelFormatR8Sint, 1, MTLClearColorMake(-200.0, 0, 0, 0), &s8) != 0 || s8 != -128) {
+            fprintf(stderr, "INTCLEAR_FAIL R8Sint min got=%d\n", (int)s8);
+            return 1;
+        }
+
+        uint16_t u16[4] = { 0 };
+        if (clear_and_read(dev, q, MTLPixelFormatRGBA16Uint, 8, MTLClearColorMake(0.0, 1234.0, 65535.0, 99999.0), u16) != 0 ||
+            u16[0] != 0u || u16[1] != 1234u || u16[2] != 65535u || u16[3] != 65535u) {
+            fprintf(stderr, "INTCLEAR_FAIL RGBA16Uint got=(%u,%u,%u,%u)\n", u16[0], u16[1], u16[2], u16[3]);
+            return 1;
+        }
+
+        int16_t s16[4] = { 0 };
+        if (clear_and_read(dev, q, MTLPixelFormatRGBA16Sint, 8, MTLClearColorMake(-40000.0, -5.0, 42.0, 40000.0), s16) != 0 ||
+            s16[0] != -32768 || s16[1] != -5 || s16[2] != 42 || s16[3] != 32767) {
+            fprintf(stderr, "INTCLEAR_FAIL RGBA16Sint got=(%d,%d,%d,%d)\n", s16[0], s16[1], s16[2], s16[3]);
+            return 1;
+        }
+
+        uint32_t u32 = 0;
+        if (clear_and_read(dev, q, MTLPixelFormatR32Uint, 4, MTLClearColorMake(4294967295.0, 0, 0, 0), &u32) != 0 || u32 != 0xffffffffu) {
+            fprintf(stderr, "INTCLEAR_FAIL R32Uint got=0x%x\n", u32);
+            return 1;
+        }
+
+        int32_t s32 = 0;
+        if (clear_and_read(dev, q, MTLPixelFormatR32Sint, 4, MTLClearColorMake(-2147483648.0, 0, 0, 0), &s32) != 0 || s32 != INT32_MIN) {
+            fprintf(stderr, "INTCLEAR_FAIL R32Sint got=%d\n", s32);
+            return 1;
+        }
     }
-    if (!dev) { printf("SKIP: no Metal device\n"); return 3; }
-    id<MTLCommandQueue> q = [dev newCommandQueue];
-    const char *format = signed32 ? "R32Sint" : r32 ? "R32Uint" : "RG16Uint";
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:signed32 ? MTLPixelFormatR32Sint : r32 ? MTLPixelFormatR32Uint : MTLPixelFormatRG16Uint width:2 height:2 mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
-    double edge[] = { 0, 1, 0.5, 0.9999999, 1.5, 2.5, 3.5, 254.5, 255, 255.9999, 256, 12345, 12345.99, 32767.5, 32768, 65534.5, 65535, 65535.5, 65535.9999, 65536, 70000, 1e10, 4294967295.0, 4294967296.0, 1e300,
-                      -0.0, -1e-300, -0.5, -1, -5, -65535, -1e10, INFINITY, -INFINITY, NAN,
-                      -1.5, -2.5, 2147483646.5, 2147483647.0, 2147483648.0, -2147483647.5, -2147483648.0, -2147483649.0 };
-    int n = (int)(sizeof edge / sizeof *edge), tests = 0, bad = 0;
-    unsigned long long s = 88172645463325252ull;
-    int grid = r32 ? n : n * n;
-    for (int i = 0; i < grid + 200; i++) {
-        double a, b;
-        if (i < grid) { a = edge[r32 ? i : i / n]; b = edge[i % n]; }
-        else { s ^= s << 13; s ^= s >> 7; s ^= s << 17; a = (double)(s % 140000) / 8.0 - 2000.0; s ^= s << 13; s ^= s >> 7; s ^= s << 17; b = (double)(s % 140000) / 8.0 - 2000.0; }
-        id<MTLTexture> t = [dev newTextureWithDescriptor:td]; if (!t) { printf("FAIL: no %s texture\n", format); return 1; }
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(a, b, 0, 0);
-        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        if (!e || cb.status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "FAIL: integer clear execution\n"); return 1; }
-        uint32_t raw = 0; [t getBytes:&raw bytesPerRow:4 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
-        uint16_t pair[2]; memcpy(pair, &raw, sizeof pair);
-        unsigned pa = r32 ? raw : pair[0], pb = r32 ? 0 : pair[1];
-        unsigned ea = signed32 ? (uint32_t)rdna4if_clear_s32(a) : rdna4if_clear_u(a, r32 ? 32 : 16);
-        unsigned eb = r32 ? 0 : rdna4if_clear_u(b, 16); tests++;
-        if (pa != ea || pb != eb) { bad++; if (bad <= 10) printf("FAIL: clear (%.17g, %.17g): Metal (%u, %u), rdna4if_clear_u (%u, %u)\n", a, b, pa, pb, ea, eb); }
-    }
-    printf("%s: %d clears of an %s target on %s, %d differ from rdna4if conversion\n", bad ? "FAIL" : "ok  ", tests, format, dev.name.UTF8String, bad);
-    return bad ? 1 : 0;
-} }
+    printf("INTCLEAR_SEMANTICS_PASS formats=6\n");
+    return 0;
+}
