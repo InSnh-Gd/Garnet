@@ -3,7 +3,7 @@
 //  BootKC-injected Garnet.kext (gated behind GARNET_BOOTKC_LATEBIND=1 / garnet-bootkc=1).
 //
 //  Zero floating point / SIMD. Uses strictly BootKC-exported KPIs:
-//  OSMetaClass, IOCatalogue, OSKextLoadKextWithIdentifier, vnode_open/vn_rdwr,
+//  OSMetaClass, OSKextLoadKextWithIdentifier, vnode_open/vn_rdwr,
 //  OSObject::operator new/delete.
 //
 #ifndef GARNET_BOOTKC_LATEBIND
@@ -15,16 +15,11 @@
 #include "GarnetDriver.hpp"
 #include "amd/rdna4_log.h"
 
-#include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
-#include <libkern/c++/OSArray.h>
-#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
-#include <libkern/c++/OSNumber.h>
-#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -36,6 +31,7 @@ extern "C" {
 extern kmod_info_t kmod_info;
 void *garnet_osobject_new(size_t size) __asm__("__ZN8OSObjectnwEm");
 void  garnet_osobject_delete(void *ptr, size_t size) __asm__("__ZN8OSObjectdlEPvm");
+void  garnet_cxa_pure_virtual() __asm__("___cxa_pure_virtual");
 }
 
 #ifndef FREAD
@@ -152,6 +148,17 @@ const OSMetaClass *late_fb_get_metaclass(const void *) {
     return gState.fbLeafMeta;
 }
 
+// Fail-closed safe-stub overrides covering probe(), start(), and all 8 IOFramebuffer
+// pure-virtual slots (309, 312..318) so a synthesized vtable can never dispatch to
+// ___cxa_pure_virtual and never hijacks UEFI GOP before full display ops are wired.
+IOService *late_fb_probe(void *, IOService *, SInt32 *) { return nullptr; }
+bool       late_fb_start(void *, IOService *) { return false; }
+void      *late_fb_pure_null(void *, ...) { return nullptr; }
+const char *late_fb_pure_pixel_formats(void *) { return ""; }
+uint32_t   late_fb_pure_zero_u32(void *) { return 0u; }
+uint64_t   late_fb_pure_zero_u64(void *, uint32_t, int32_t) { return 0ULL; }
+IOReturn   late_fb_pure_unsupported(void *, ...) { return kIOReturnUnsupported; }
+
 OSObject *late_fb_alloc(const OSMetaClass *meta) {
     if (!gState.armed || !gState.fbParentC2 || !gState.fbParentVt || !meta) return nullptr;
     void *mem = garnet_osobject_new(sizeof(PrimaryFbLateInstance));
@@ -255,11 +262,60 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     }
     SubimageMeta gfxMeta {};
     st = parse_subimage_meta(subBuf, gfxHdrLen, fileSize, true, gfxMeta);
-    IOFree(subBuf, kSubHdrReadLen);
     if (st != LateBindStatus::kOk) {
+        IOFree(subBuf, kSubHdrReadLen);
         vnode_close(vp, FREAD, ctx);
         return st;
     }
+
+    // When IOAcceleratorFamily2 is also resident, read its on-disk subimage header + symtab
+    // to perform full dual-anchor KASLR slide proof and on-disk vs live LC_UUID verification.
+    SubimageMeta accDiskMeta {};
+    uint64_t diskAccMetaAddr = 0ULL;
+    bool haveAccDiskAnchor = false;
+    if (haveAccSlice) {
+        const size_t accHdrLen = (fileSize - accSlice.fileoff < kSubHdrReadLen)
+            ? static_cast<size_t>(fileSize - accSlice.fileoff) : kSubHdrReadLen;
+        if (!read_exact_vnode(vp, ctx, static_cast<off_t>(accSlice.fileoff), subBuf, accHdrLen)) {
+            IOFree(subBuf, kSubHdrReadLen);
+            vnode_close(vp, FREAD, ctx);
+            return LateBindStatus::kReadFailed;
+        }
+        st = parse_subimage_meta(subBuf, accHdrLen, fileSize, true, accDiskMeta);
+        if (st != LateBindStatus::kOk) {
+            IOFree(subBuf, kSubHdrReadLen);
+            vnode_close(vp, FREAD, ctx);
+            return st;
+        }
+        const size_t accNlistBytes = static_cast<size_t>(accDiskMeta.nsyms) * 16u;
+        const size_t accStrBytes   = static_cast<size_t>(accDiskMeta.strsize);
+        uint8_t *accNlist = static_cast<uint8_t *>(IOMalloc(accNlistBytes));
+        uint8_t *accStr   = static_cast<uint8_t *>(IOMalloc(accStrBytes));
+        if (!accNlist || !accStr) {
+            if (accNlist) IOFree(accNlist, accNlistBytes);
+            if (accStr)   IOFree(accStr, accStrBytes);
+            IOFree(subBuf, kSubHdrReadLen);
+            vnode_close(vp, FREAD, ctx);
+            return LateBindStatus::kReadFailed;
+        }
+        const bool accReadOk =
+            read_exact_vnode(vp, ctx, static_cast<off_t>(accDiskMeta.symoff), accNlist, accNlistBytes) &&
+            read_exact_vnode(vp, ctx, static_cast<off_t>(accDiskMeta.stroff), accStr, accStrBytes);
+        SymbolQuery accQ[1] = { { kSymIOGraphicsAccel2Meta, 0ULL, false } };
+        const LateBindStatus accSymSt = accReadOk
+            ? resolve_symtab_queries(accNlist, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, accQ, 1u)
+            : LateBindStatus::kReadFailed;
+        IOFree(accNlist, accNlistBytes);
+        IOFree(accStr, accStrBytes);
+        if (accSymSt != LateBindStatus::kOk) {
+            IOFree(subBuf, kSubHdrReadLen);
+            vnode_close(vp, FREAD, ctx);
+            return accSymSt;
+        }
+        diskAccMetaAddr = accQ[0].diskAddr;
+        haveAccDiskAnchor = true;
+    }
+    IOFree(subBuf, kSubHdrReadLen);
 
     const size_t nlistBytes = static_cast<size_t>(gfxMeta.nsyms) * 16u;
     const size_t strBytes   = static_cast<size_t>(gfxMeta.strsize);
@@ -295,7 +351,12 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
 
     uint64_t slide = 0ULL;
     const uint64_t liveFbAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveFbMeta));
-    st = verify_single_anchor_slide(liveFbAddr, queries[0].diskAddr, slide);
+    if (haveAccDiskAnchor && liveAccMeta) {
+        const uint64_t liveAccAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveAccMeta));
+        st = verify_dual_anchor_slide(liveFbAddr, queries[0].diskAddr, liveAccAddr, diskAccMetaAddr, slide);
+    } else {
+        st = verify_single_anchor_slide(liveFbAddr, queries[0].diskAddr, slide);
+    }
     if (st != LateBindStatus::kOk) return st;
 
     // Gate 1B: Verify live mach_header_64 LC_UUID at slid fileset vmaddr matches on-disk SysKC.
@@ -306,13 +367,14 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     st = verify_live_uuid(gfxMeta.uuid, liveMeta.uuid);
     if (st != LateBindStatus::kOk) return st;
 
-    // Cross-check IOAcceleratorFamily2 live header when already resident.
-    if (haveAccSlice) {
+    // Cross-check IOAcceleratorFamily2 live LC_UUID against on-disk SysKC UUID when resident.
+    if (haveAccDiskAnchor) {
         const uint8_t *liveAccHdr = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(accSlice.vmaddr + slide));
-        SubimageMeta liveAccMetaHdr {};
-        if (parse_subimage_meta(liveAccHdr, 4096u, 0ULL, false, liveAccMetaHdr) != LateBindStatus::kOk) {
-            return LateBindStatus::kUuidMismatch;
-        }
+        SubimageMeta liveAccHdrMeta {};
+        st = parse_subimage_meta(liveAccHdr, 4096u, 0ULL, false, liveAccHdrMeta);
+        if (st != LateBindStatus::kOk) return st;
+        st = verify_live_uuid(accDiskMeta.uuid, liveAccHdrMeta.uuid);
+        if (st != LateBindStatus::kOk) return st;
     }
 
     // Gate 2A: Verify C2, D2, and non-virtual IOFramebuffer::handleEvent lie inside slid __TEXT & start with x86_64 prologue.
@@ -325,7 +387,13 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
     if ((st = verify_x86_64_prologue(reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(liveD2)), liveD2, textLo, textHi)) != LateBindStatus::kOk) return st;
     if ((st = verify_x86_64_prologue(reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(liveHe)), liveHe, textLo, textHi)) != LateBindStatus::kOk) return st;
 
-    // Gate 2B: Verify live IOFramebuffer class size (464) & 350-slot vtable + zero terminator.
+    // Gate 2B: Verify live IOFramebuffer class size (464), 350-slot vtable + zero terminator,
+    // and exact 8 ___cxa_pure_virtual slot indices (309, 312..318).
+    const uintptr_t pureVirtAddr = reinterpret_cast<uintptr_t>(&garnet_cxa_pure_virtual);
+    VtableSlotCheck pureChecks[kIOFramebufferPureCount] {};
+    for (uint32_t i = 0u; i < kIOFramebufferPureCount; ++i) {
+        pureChecks[i] = { kIOFramebufferPureSlots[i], 0ULL, true };
+    }
     const uintptr_t *liveVt = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(queries[1].diskAddr + slide));
     const ParentClassSpec fbSpec = {
         "AMDGarnetPrimaryFramebuffer",
@@ -333,28 +401,43 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
         kIOFramebufferClassSize,
         kIOFramebufferNSlots,
     };
-    const VtableGateDetail vtDet = verify_parent_vtable(liveVt, liveFbMeta->getClassSize(), fbSpec, nullptr, 0u, 0u);
+    const VtableGateDetail vtDet = verify_parent_vtable(
+        liveVt, liveFbMeta->getClassSize(), fbSpec, pureChecks, kIOFramebufferPureCount, pureVirtAddr);
     if (vtDet.status != LateBindStatus::kOk) return vtDet.status;
 
-    // Synthesize late-bound vtable (D1, D0, getMetaClass).
+    // Synthesize late-bound vtable patching D1, D0, getMetaClass, fail-closed probe/start,
+    // and all 8 pure-virtual slots; synthesize_vtable fails closed if ANY pure-virtual remains.
     uintptr_t ownLo = 0u, ownHi = 0u;
     own_text_bounds(reinterpret_cast<uintptr_t>(&late_fb_d1), ownLo, ownHi);
-    const SlotPatch patches[3] = {
-        { kPrimaryFbSlotD1,           reinterpret_cast<uintptr_t>(&late_fb_d1) },
-        { kPrimaryFbSlotD0,           reinterpret_cast<uintptr_t>(&late_fb_d0) },
-        { kPrimaryFbSlotGetMetaClass, reinterpret_cast<uintptr_t>(&late_fb_get_metaclass) },
+    const SlotPatch patches[13] = {
+        { kPrimaryFbSlotD1,                  reinterpret_cast<uintptr_t>(&late_fb_d1) },
+        { kPrimaryFbSlotD0,                  reinterpret_cast<uintptr_t>(&late_fb_d0) },
+        { kPrimaryFbSlotGetMetaClass,        reinterpret_cast<uintptr_t>(&late_fb_get_metaclass) },
+        { kPrimaryFbSlotProbe,               reinterpret_cast<uintptr_t>(&late_fb_probe) },
+        { kPrimaryFbSlotStart,               reinterpret_cast<uintptr_t>(&late_fb_start) },
+        { kPrimaryFbSlotGetApertureRange,    reinterpret_cast<uintptr_t>(&late_fb_pure_null) },
+        { kPrimaryFbSlotGetPixelFormats,     reinterpret_cast<uintptr_t>(&late_fb_pure_pixel_formats) },
+        { kPrimaryFbSlotGetDisplayModeCount, reinterpret_cast<uintptr_t>(&late_fb_pure_zero_u32) },
+        { kPrimaryFbSlotGetDisplayModes,     reinterpret_cast<uintptr_t>(&late_fb_pure_unsupported) },
+        { kPrimaryFbSlotGetInfoForMode,      reinterpret_cast<uintptr_t>(&late_fb_pure_unsupported) },
+        { kPrimaryFbSlotGetPixelFmtsForMode, reinterpret_cast<uintptr_t>(&late_fb_pure_zero_u64) },
+        { kPrimaryFbSlotGetPixelInfo,        reinterpret_cast<uintptr_t>(&late_fb_pure_unsupported) },
+        { kPrimaryFbSlotGetCurrentMode,      reinterpret_cast<uintptr_t>(&late_fb_pure_unsupported) },
     };
     st = synthesize_vtable(gState.fbLeafVt, kVtStoragePtrs, liveVt, kIOFramebufferNSlots,
-                           patches, 3u, ownLo, ownHi);
+                           patches, 13u, ownLo, ownHi, nullptr, pureVirtAddr);
     if (st != LateBindStatus::kOk) return st;
 
-    gState.slide        = slide;
-    gState.fbParentMeta = liveFbMeta;
-    gState.fbParentVt   = liveVt;
-    gState.fbParentC2   = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveC2));
-    gState.fbParentD2   = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveD2));
+    gState.slide         = slide;
+    gState.fbParentMeta  = liveFbMeta;
+    gState.fbParentVt    = liveVt;
+    gState.fbParentC2    = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveC2));
+    gState.fbParentD2    = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveD2));
     gState.fbHandleEvent = reinterpret_cast<HandleEventFn>(static_cast<uintptr_t>(liveHe));
 
+    // Register verified LateMetaClass without publishing an active IOCatalogue PCI match
+    // until full primary framebuffer display operations are wired; probe()/start() also fail
+    // closed to UEFI GOP/VESA and 0 ___cxa_pure_virtual entries remain in gState.fbLeafVt.
     if (registerClasses) {
         void *modHandle = OSMetaClass::preModLoad("org.garnet.driver.late");
         if (!modHandle) return LateBindStatus::kMetaClassRegFailed;
@@ -366,40 +449,6 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses) {
             gState.fbLeafMeta = nullptr;
             return LateBindStatus::kMetaClassRegFailed;
         }
-        // Publish late-bound AMDGarnetPrimaryFramebuffer personality into IOCatalogue.
-        OSDictionary *pers = OSDictionary::withCapacity(8);
-        OSArray *arr = OSArray::withCapacity(1);
-        if (pers && arr) {
-            OSString *bid = OSString::withCString("org.garnet.driver");
-            OSString *cls = OSString::withCString("AMDGarnetPrimaryFramebuffer");
-            OSString *cat = OSString::withCString("IOFramebuffer");
-            OSString *prv = OSString::withCString("IOPCIDevice");
-            OSString *pci = OSString::withCString("0x75501002 0x75511002 0x75901002");
-            OSString *dev = OSString::withCString("display");
-            OSNumber *scr = OSNumber::withNumber(200000ULL, 32);
-            if (bid && cls && cat && prv && pci && dev && scr) {
-                pers->setObject("CFBundleIdentifier", bid);
-                pers->setObject("IOClass", cls);
-                pers->setObject("IOMatchCategory", cat);
-                pers->setObject("IOProviderClass", prv);
-                pers->setObject("IOPCIPrimaryMatch", pci);
-                pers->setObject("device_type", dev);
-                pers->setObject("IOProbeScore", scr);
-                arr->setObject(pers);
-                if (gIOCatalogue) {
-                    (void)gIOCatalogue->addDrivers(arr, /*doNubMatching=*/true);
-                }
-            }
-            if (bid) bid->release();
-            if (cls) cls->release();
-            if (cat) cat->release();
-            if (prv) prv->release();
-            if (pci) pci->release();
-            if (dev) dev->release();
-            if (scr) scr->release();
-        }
-        if (arr) arr->release();
-        if (pers) pers->release();
     }
 
     gState.armed = true;

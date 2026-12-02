@@ -3,8 +3,8 @@
 //  MH_FILESET parser, dual-anchor KASLR slide / live LC_UUID proof, parent
 //  vtable structural gate, and runtime vtable synthesizer for BootKC late-binding.
 //
-//  Zero IOKit, zero floating point / SIMD, zero heap allocation. Compiled into
-//  Garnet.kext (when GARNET_BOOTKC_LATEBIND=1) and host ASan/UBSan tests.
+//  Freestanding integer-only header (no IOKit, FP/SIMD, or heap allocation).
+//  Compiled into Garnet.kext (GARNET_BOOTKC_LATEBIND=1) and host ASan/UBSan tests.
 //
 #pragma once
 
@@ -87,6 +87,19 @@ constexpr uint16_t kPrimaryFbSlotRegisterInterrupt    = 346u;
 constexpr uint16_t kPrimaryFbSlotUnregisterInterrupt  = 347u;
 constexpr uint16_t kPrimaryFbSlotSetInterruptState    = 348u;
 
+// Exact 8 pure-virtual slots on IOFramebuffer (verified against macOS 26.x SDK & leaves.py).
+constexpr uint32_t kIOFramebufferPureCount = 8u;
+constexpr uint16_t kIOFramebufferPureSlots[kIOFramebufferPureCount] = {
+    kPrimaryFbSlotGetApertureRange,    // 309
+    kPrimaryFbSlotGetPixelFormats,     // 312
+    kPrimaryFbSlotGetDisplayModeCount, // 313
+    kPrimaryFbSlotGetDisplayModes,     // 314
+    kPrimaryFbSlotGetInfoForMode,      // 315
+    kPrimaryFbSlotGetPixelFmtsForMode, // 316
+    kPrimaryFbSlotGetPixelInfo,        // 317
+    kPrimaryFbSlotGetCurrentMode,      // 318
+};
+
 enum class LateBindStatus : uint32_t {
     kOk = 0,
     kDisabled,
@@ -113,6 +126,7 @@ enum class LateBindStatus : uint32_t {
     kSynthPatchOutsideOwnText,
     kSynthPatchEqualsParent,
     kSynthDuplicatePatch,
+    kSynthPureRemaining,
     kSynthVerifyFailed,
     kLayoutInvalid,
     kOpenFailed,
@@ -147,6 +161,7 @@ inline const char *status_name(LateBindStatus st) {
     case LateBindStatus::kSynthPatchOutsideOwnText: return "synth-patch-outside-own-text";
     case LateBindStatus::kSynthPatchEqualsParent:   return "synth-patch-equals-parent";
     case LateBindStatus::kSynthDuplicatePatch:      return "synth-duplicate-patch";
+    case LateBindStatus::kSynthPureRemaining:       return "synth-pure-remaining";
     case LateBindStatus::kSynthVerifyFailed:        return "synth-verify-failed";
     case LateBindStatus::kLayoutInvalid:            return "layout-invalid";
     case LateBindStatus::kOpenFailed:               return "open-failed";
@@ -550,7 +565,8 @@ inline LateBindStatus synthesize_vtable(uintptr_t *dstWithHdr,
                                         uint32_t numPatches,
                                         uintptr_t ownTextLo,
                                         uintptr_t ownTextHi,
-                                        uint32_t *outFailingSlot = nullptr) {
+                                        uint32_t *outFailingSlot = nullptr,
+                                        uintptr_t pureVirtualAddr = 0u) {
     if (outFailingSlot) *outFailingSlot = 0u;
     if (!dstWithHdr || !parentWithHdr || nslots == 0u || nslots > kMaxVtableSlots) {
         return LateBindStatus::kInvalidHeader;
@@ -591,10 +607,15 @@ inline LateBindStatus synthesize_vtable(uintptr_t *dstWithHdr,
         dstWithHdr[kVtableHeaderPtrs + s] = fn;
     }
 
-    // Full post-synthesis parity check (identical invariant to garnetaccel::gate_compare).
+    // Full post-synthesis parity check (identical invariant to garnetaccel::gate_compare),
+    // plus fail-closed rejection if any ___cxa_pure_virtual slot remains unpatched.
     const uintptr_t *ours = dstWithHdr + kVtableHeaderPtrs;
     const uintptr_t *fam  = parentWithHdr + kVtableHeaderPtrs;
     for (uint32_t i = 0u; i < nslots; ++i) {
+        if (pureVirtualAddr != 0u && ours[i] == pureVirtualAddr) {
+            if (outFailingSlot) *outFailingSlot = i;
+            return LateBindStatus::kSynthPureRemaining;
+        }
         bool isPatched = false;
         for (uint32_t p = 0u; p < numPatches; ++p) {
             if (patches[p].slot == i) { isPatched = true; break; }

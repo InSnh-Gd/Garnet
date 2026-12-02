@@ -5,7 +5,7 @@
 //
 //  Reuses garnetaccel::gate_compare() so BootKC late-binding enforces 100%
 //  parity with the AuxKC 14-class structural & vtable fingerprint gate.
-//  Zero IOKit, zero floating point / SIMD, zero heap allocation.
+//  Freestanding integer-only header (no IOKit, FP/SIMD, or heap allocation).
 //
 #pragma once
 

@@ -145,4 +145,14 @@ const char *latebind_status_name() {
 
 } // namespace garnetaccel_latebind
 
+extern "C" kern_return_t garnetaccel_bootkc_start(void) {
+    (void)garnetaccel_latebind::init_latebind_bootkc();
+    return KERN_SUCCESS;
+}
+
+extern "C" kern_return_t garnetaccel_bootkc_stop(void) {
+    garnetaccel_latebind::shutdown_latebind_bootkc();
+    return KERN_SUCCESS;
+}
+
 #endif // GARNET_BOOTKC_LATEBIND

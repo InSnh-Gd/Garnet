@@ -338,20 +338,45 @@ int main() {
               det.status == LateBindStatus::kVtablePureMismatch && det.failingSlot == kPrimaryFbSlotGetApertureRange);
     }
 
-    // 7. Runtime vtable synthesis + parity check + planted defects
+    // 7. Runtime vtable synthesis + parity check + pure-virtual elimination + planted defects
     constexpr uintptr_t kOwnLo = static_cast<uintptr_t>(0xFFFFFF8005A00000ULL);
     constexpr uintptr_t kOwnHi = static_cast<uintptr_t>(0xFFFFFF8005C00000ULL);
     std::vector<uintptr_t> leafVt(kIOFramebufferNSlots + kVtableHeaderPtrs + 1u, 0xDEADBEEFu);
-    const SlotPatch patches[4] = {
+
+    // Mark all 8 IOFramebuffer pure-virtual slots in parentVt and verify fail-closed if any remains unpatched.
+    for (uint32_t i = 0u; i < kIOFramebufferPureCount; ++i) {
+        parentVt[kVtableHeaderPtrs + kIOFramebufferPureSlots[i]] = kPureAddr;
+    }
+
+    const SlotPatch partialPatches[4] = {
         { kPrimaryFbSlotD1,           kOwnLo + 0x100u },
         { kPrimaryFbSlotD0,           kOwnLo + 0x140u },
         { kPrimaryFbSlotGetMetaClass, kOwnLo + 0x180u },
         { kPrimaryFbSlotStart,        kOwnLo + 0x200u },
     };
     uint32_t failSlot = 0u;
-    check("synthesize_vtable clones 350 slots, applies overrides, and passes parity verification",
+    check("planted negative: unpatched ___cxa_pure_virtual slot fails closed with kSynthPureRemaining",
           synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
-                            patches, 4u, kOwnLo, kOwnHi, &failSlot) == LateBindStatus::kOk
+                            partialPatches, 4u, kOwnLo, kOwnHi, &failSlot, kPureAddr) == LateBindStatus::kSynthPureRemaining
+          && failSlot == kPrimaryFbSlotGetApertureRange);
+
+    const SlotPatch fullPatches[12] = {
+        { kPrimaryFbSlotD1,                  kOwnLo + 0x100u },
+        { kPrimaryFbSlotD0,                  kOwnLo + 0x140u },
+        { kPrimaryFbSlotGetMetaClass,        kOwnLo + 0x180u },
+        { kPrimaryFbSlotStart,               kOwnLo + 0x200u },
+        { kPrimaryFbSlotGetApertureRange,    kOwnLo + 0x240u },
+        { kPrimaryFbSlotGetPixelFormats,     kOwnLo + 0x280u },
+        { kPrimaryFbSlotGetDisplayModeCount, kOwnLo + 0x2C0u },
+        { kPrimaryFbSlotGetDisplayModes,     kOwnLo + 0x300u },
+        { kPrimaryFbSlotGetInfoForMode,      kOwnLo + 0x340u },
+        { kPrimaryFbSlotGetPixelFmtsForMode, kOwnLo + 0x380u },
+        { kPrimaryFbSlotGetPixelInfo,        kOwnLo + 0x3C0u },
+        { kPrimaryFbSlotGetCurrentMode,      kOwnLo + 0x400u },
+    };
+    check("synthesize_vtable clones 350 slots, patches all 8 pure-virtual slots, and verifies 0 pure virtuals remain",
+          synthesize_vtable(leafVt.data(), leafVt.size(), parentVt.data(), kIOFramebufferNSlots,
+                            fullPatches, 12u, kOwnLo, kOwnHi, &failSlot, kPureAddr) == LateBindStatus::kOk
           && leafVt[kVtableHeaderPtrs + kPrimaryFbSlotStart] == kOwnLo + 0x200u
           && leafVt[kVtableHeaderPtrs + kPrimaryFbSlotGetVRAMRange] == parentVt[kVtableHeaderPtrs + kPrimaryFbSlotGetVRAMRange]
           && leafVt[kVtableHeaderPtrs + kIOFramebufferNSlots] == 0u);

@@ -2,10 +2,9 @@
 //  garnet_fw_loader_pure.h — Freestanding, pure-integer SHA-256 and fail-closed
 //  externalized firmware verification engine for Garnet.kext.
 //
-//  Zero IOKit headers, zero floating-point / SIMD instructions, zero libc
-//  dependencies beyond <stdint.h> / <stddef.h>. Compiles identically inside
-//  the macOS x86_64 kernel (-mkernel -mno-sse) and Linux/macOS host ASan+UBSan
-//  unit tests.
+//  Freestanding integer-only header (requires only <stdint.h> / <stddef.h>).
+//  Compiles identically inside the macOS x86_64 kernel (-mkernel -mno-sse)
+//  and Linux/macOS host ASan+UBSan unit tests.
 //
 #pragma once
 
