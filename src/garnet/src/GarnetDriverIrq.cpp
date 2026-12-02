@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// GarnetDriverIrq.cpp: MSI IOInterruptEventSource setup/teardown on a
+// dedicated IOWorkLoop, IH ring draining, CP EOP -> n1c_irq_notify(),
+// bounded per-boot UTCL2/VM fault logging, and DCE display IRQ forwarding.
+
+#include "GarnetDriver.hpp"
+
+#include "amd/amdgpu_ih.h"
+#include "amd/amdgpu_log.h"
+#include "amd/garnet_irq_wait_pure.h"
+#include "amd/native_s1c.h"
+#include "dcn/dcn.hpp"
+
+namespace {
+constexpr uint32_t kIrqSrc0LogLines = 128u;
+} // namespace
+
+bool GarnetDriver::setupInterrupts() {
+    if (!pciDevice) return false;
+
+    int msiIndex = -1;
+    for (int i = 0; i < 8; ++i) {
+        int intrType = 0;
+        if (pciDevice->getInterruptType(i, &intrType) != kIOReturnSuccess) break;
+        if ((intrType & kIOInterruptTypePCIMessaged) != 0) {
+            msiIndex = i;
+            break;
+        }
+    }
+    if (msiIndex < 0) {
+        RDNA4LOG("irq: no MSI interrupt source found (polled fallback)");
+        return false;
+    }
+
+    irqWorkLoop = IOWorkLoop::workLoop();
+    if (!irqWorkLoop) return false;
+
+    irqSource = IOInterruptEventSource::interruptEventSource(
+        this, &GarnetDriver::handleInterruptTrampoline, pciDevice, msiIndex);
+    if (!irqSource || irqWorkLoop->addEventSource(irqSource) != kIOReturnSuccess) {
+        if (irqSource) { irqSource->release(); irqSource = nullptr; }
+        irqWorkLoop->release();
+        irqWorkLoop = nullptr;
+        return false;
+    }
+
+    irqSource->enable();
+    __atomic_store_n(&irqArmed, 1u, __ATOMIC_RELEASE);
+    RDNA4LOG("irq: armed MSI index %d", msiIndex);
+    return true;
+}
+
+void GarnetDriver::teardownInterrupts() {
+    __atomic_store_n(&irqArmed, 0u, __ATOMIC_RELEASE);
+    if (irqSource) {
+        irqSource->disable();
+        if (irqWorkLoop) irqWorkLoop->removeEventSource(irqSource);
+        irqSource->release();
+        irqSource = nullptr;
+    }
+    if (irqWorkLoop) {
+        irqWorkLoop->release();
+        irqWorkLoop = nullptr;
+    }
+}
+
+void GarnetDriver::handleInterruptTrampoline(OSObject *target, IOInterruptEventSource *src, int count) {
+    GarnetDriver *self = OSDynamicCast(GarnetDriver, target);
+    if (self) self->handleInterrupt(src, count);
+}
+
+void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
+    if (__atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) == 0u || !bringup.ih.enabled || !devCtx.rmmio) {
+        return;
+    }
+
+    bool wakeWaiters = false;
+    amdgpu::IHEntry entry {};
+    uint32_t drained = 0u;
+    constexpr uint32_t kMaxDrainPerIrq = 256u;
+
+    while (drained < kMaxDrainPerIrq && amdgpu::ih_poll(devCtx, bringup.ih, &entry, 1u, 0u) > 0u) {
+        ++drained;
+        ++irqTotal;
+
+        const uint8_t clientId = static_cast<uint8_t>(entry.client_id & 0xFFu);
+        const uint8_t srcId    = static_cast<uint8_t>(entry.src_id & 0xFFu);
+
+        // 1. Display interrupts (DCE -> VBL / HPD callbacks into AMDGarnetPrimaryFramebuffer).
+        if (rdna4dcn::ihEntry(clientId, srcId, entry.src_data[0])) {
+            ++irqDce;
+            continue;
+        }
+
+        // 2. CP EOP (src 181), UTCL2/VM faults (src 0), CP errors (183..185), VCN (src 119).
+        if (srcId == 181u) {
+            ++irqCpEop;
+            wakeWaiters = true;
+        } else if (srcId == 0u) {
+            ++irqVmFaults;
+            wakeWaiters = true;
+            if (irqFaultLogs < kIrqSrc0LogLines) {
+                ++irqFaultLogs;
+                RDNA4LOG("irq: VM fault client=0x%02x vmid=%u ring=%u data0=0x%08x data1=0x%08x",
+                         clientId, entry.vmid, entry.ring_id, entry.src_data[0], entry.src_data[1]);
+            }
+        } else if (srcId >= 183u && srcId <= 185u) {
+            ++irqCpErrors;
+            wakeWaiters = true;
+            if (irqFaultLogs < kIrqSrc0LogLines) {
+                ++irqFaultLogs;
+                RDNA4LOG("irq: CP error src=%u client=0x%02x vmid=%u data0=0x%08x",
+                         srcId, clientId, entry.vmid, entry.src_data[0]);
+            }
+        } else if (rdna4native::irqwait::should_wake_on_vcn_iv(clientId, srcId)) {
+            ++irqVcn;
+            wakeWaiters = true;
+        } else {
+            ++irqOther;
+        }
+    }
+
+    if (wakeWaiters) {
+        amdgpu::n1c_irq_notify();
+    }
+}

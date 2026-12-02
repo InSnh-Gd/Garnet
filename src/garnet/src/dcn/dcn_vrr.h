@@ -22,11 +22,7 @@ struct VrrRuntimeState {
 	char stateText[112] { "off" };
 };
 
-// Optional hook implemented in agdc_service.cpp to mirror VRR telemetry on GarnetAGDC.
-void agdcPublishVrrProperties(const char *rangeText, const char *stateText,
-                              uint32_t minHz, uint32_t maxHz, bool active);
-
-// Parse EDID/DPCD VRR capabilities and publish IORegistry telemetry on FB and GarnetAGDC.
+// Parse EDID/DPCD VRR capabilities and publish IORegistry telemetry on FB.
 void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
                             const uint8_t *edid, size_t edidLen,
                             const rdna4aux::DpcdCaps &dpcd,

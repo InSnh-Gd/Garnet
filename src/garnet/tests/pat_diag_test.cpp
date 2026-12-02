@@ -125,8 +125,11 @@ int main(int argc, char **argv) {
     expect(!all_cores_match(wcPat | 1ull, wcPat & ~1ull, 2u), "1-bit divergence breaks match");
 
     if (argc > 1) {
-        const std::string drv = slurp(std::string(argv[1]) + "/src/garnet/src/GarnetDriver.cpp");
-        expect(!drv.empty(), "GarnetDriver.cpp readable");
+        const std::string srcDir = std::string(argv[1]) + "/src/garnet/src";
+        const std::string drv = slurp(srcDir + "/GarnetDriverCore.cpp") + "\n" +
+                                slurp(srcDir + "/GarnetDriverBarRebar.cpp") + "\n" +
+                                slurp(srcDir + "/GarnetDriverPmS3.cpp");
+        expect(!drv.empty(), "GarnetDriver decomposed TUs readable");
         expect(drv.find("garnetpat::kIa32PatMsr") != std::string::npos, "GarnetDriver reads IA32_PAT (0x277)");
         expect(drv.find("\"rdmsr\"") != std::string::npos, "GarnetDriver uses rdmsr");
         expect(drv.find("\"garnet-pat-wc\"") != std::string::npos &&
@@ -144,8 +147,8 @@ int main(int argc, char **argv) {
         expect(drv.find("\"Garnet,PatPA6\"") != std::string::npos &&
                drv.find("\"Garnet,PatStatus\"") != std::string::npos,
                "GarnetDriver publishes Garnet,PatPA6 and Garnet,PatStatus IORegistry properties");
-        expect(drv.find("publishPatDiagnostics();") != std::string::npos,
-               "GarnetDriver::start and S3 wake call publishPatDiagnostics()");
+        expect(drv.find("configurePatWcIfRequested();") != std::string::npos,
+               "GarnetDriver::start and S3 wake call configurePatWcIfRequested()");
     }
 
     std::printf("pat_diag_test: %u checks, %u failed\n", gRun, gFail);

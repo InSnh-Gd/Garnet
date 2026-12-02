@@ -164,82 +164,27 @@ uint32_t scanBoGone(uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t
 // (the per-thread 2 s polls are diagnostics only). Call BEFORE the registers are unmapped; a wedged
 // thread keeps the mapping alive instead of allowing a post-unmap access.
 void scanShutdown();
-// build 0.0.605 (native S2d, ABI 1.3; 0.0.606 ABI 1.4: rows 1 / 2 and the flags word): the timed mode trial behind RDNA4N selector 16. Runs one trial (row 1, 2, 50 or 120, dwell ms, RDNA4N_MODE_TF_* flags), blocking, and always fills *o (the verdict word is inside);
-// returns 0 or an IOReturn only for a null out / no lock. Needs bind() and a native boot (else DENIED). Everything it writes is inside the DCN allowlist; nothing it writes stays: see
-// dcn/modetrial_pure.h. `dcnmode 0` and the kext stop restore the same golden copy.
-uint32_t modeTrial(uint64_t row, uint64_t dwellMs, uint64_t flags, struct rdna4n_mode_result *o);
-// True while a mode trial runs (the DAL step refuses to start then).
+// Legacy modetrial busy query (always false after Task 3.1 retirement; kept for SMU DAL caller).
 bool modeTrialBusy();
-// build 0.0.609 (ABI 1.7): the HELD mode of row 120 (selectors 17 / 18) and the session hook. modeHold runs the row-120 trial on a kernel thread and returns with the mode UP (*o = the entry snapshot, verdict HELD) or, when the trial
-// was denied or failed, with its ordinary result; modeRelease ends the hold and returns the final result. Both return 0 or an IOReturn-like rdna4scan code only for a null out / no lock / a timeout; the verdict is inside *o.
-// modeHoldSessionClosed(seq): a native session closed (called by n1c_close after its console restore); atomic words only.
-uint32_t modeHold(uint32_t sess, uint64_t maxMs, uint64_t flags, struct rdna4n_mode_result *o);
-uint32_t modeRelease(uint64_t flags, struct rdna4n_mode_result *o);
-void modeHoldSessionClosed(uint32_t sess);
-// 0.0.614 (native AGDC, amd/native_agdc_pure.h): true while a row-120 hold is launching or up (the claim to the runner's end). ONE atomic load of each word: no lock, no register, callable from anywhere.
-bool modeHoldActive();
 uint32_t scanGeneration();
-// build 0.0.622 (multi-monitor track, stage M1; dcn/dispread.h, driver design): the three instruments behind accel verbs 91 / 92 / 93. Each fills out[0..12] (13 scalars) and returns the
-// RDNA4DR_ status (out[0]'s low byte). ddcRead needs bind() (its writes go through the DCN allowlist); dmubRing and dispCensus read through the read-only device attach() built and need nothing else.
 uint32_t ddcRead(uint64_t arg, uint64_t *out, unsigned outCount);
-uint32_t scdcRead(uint64_t arg, uint64_t *out, unsigned outCount);   // 0.0.633: verb 99, READ-ONLY SCDC read over the same DC_I2C engine as ddcRead (same busy flag)
+uint32_t scdcRead(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dmubRing(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dispCensus(uint64_t arg, uint64_t *out, unsigned outCount);
-// build 0.0.624 (stage M1.5; dcn/dispread.h): verb 94 `region4read`. READ-ONLY: DMCUB register reads (dcn41_dmub_probe) for the window base, then rdna4_vram_read_mm. Same 13-scalar contract.
 uint32_t region4Read(uint64_t arg, uint64_t *out, unsigned outCount);
-// build 0.0.625 (stages M2 / M3; dcn/dmubcmd.h): verbs 95 `dmubsend`, 96 `dmubmode`, 97 `dmubctx`. The FIRST code that sends to the display firmware; ALL behind boot-arg garnet-dmubcmd=1 (default OFF: RDNA4DR_CMD_OFF,
-// nothing touched). Same 13-scalar contract. dmubSend needs bind() (its one register write, DMCUB_INBOX1_WPTR, goes through the DCN write allowlist); VRAM only through rdna4_vram_write_mm.
-bool dmubCmdLatchedOn();   // 0.0.626 (F4): the garnet-dmubcmd latch; the dispatcher asks it before bind()
+bool dmubCmdLatchedOn();
 uint32_t dmubSend(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dmubMode(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dmubCtx(uint64_t arg, uint64_t *out, unsigned outCount);
-// build 0.0.631 (stage M4d; dcn/disp2.h): verb 98 `disp2 timing|connect|off|status` - the OTG1 -> DIG2 test pattern. Behind boot-arg garnet-disp2=1 (default OFF: RDNA4D2_OFF, nothing touched).
-// Same 13-scalar contract. Needs bind() (every write: the instance guard, then the DCN write allowlist).
-bool disp2LatchedOn();     // the garnet-disp2 latch; the dispatcher asks it before bind()
-bool dualDisplayLatchedOn(); // unified experimental garnet-dual-display=1 latch (default OFF)
-uint32_t disp2(uint64_t arg, uint64_t *out, unsigned outCount, amdgpu::BringupContext *ctx = nullptr);   // 0.0.635: ctx = the bring-up context (the plane op's buffers come from its VRAM allocator, through amdgpu::n1c_d2_alloc / n1c_d2_free)
-// Bounded non-blocking automatic DP + HDMI secondary bringup / HPD / S3 lifecycle (inert when garnet-dual-display != 1).
+bool dualDisplayLatchedOn();
 void autoBringupSecondary(GarnetDriver *owner);
 void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh);
 void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
 bool autoSecondaryIsActive();
 void autoSecondaryShutdown();
-// build 0.0.652 (M5): what `fbpublish 2` (GarnetDisplayNub.cpp) reads from the display layer. disp2Held: the plane is HELD (stage HELD or the pair pinned): atomic loads only. fbView: the software facts (NO register is read).
-// fbLive: the plane's live gates, READS ONLY (the busy flag of disp2): returns RDNA4D2_OK / RDNA4D2_BUSY / RDNA4D2_NO_DEVICE; *holdBad = rdna4d2_hold_verdict over them (0 = buffer A is the front buffer and the plane is healthy), gates = the RDNA4D2_GATES dwords.
-// fbEdid: a display's EDID blocks 0 and 1 (256 bytes) over its DDC line (the monitor B: 3; 0.0.658: the monitor A: 2) through the same engine sequence as `accel ddcread` (the DC_I2C engine's registers only, via the DCN allowlist); returns an RDNA4DR_ status.
-// 0.0.658: fbView / fbLive take the disp2 INSTANCE (2 = the monitor B, 1 = the monitor A): the software facts and the live gates of THAT instance's plane; fbEdid takes the DDC line (the caller got it from rdna4disp_geom_for_index).
-struct FbView { bool held, pinned, devOk; uint64_t mc[2]; uint64_t offA, bar0Phys, bar0Size; uint32_t cur; uint64_t bufBytes; };      // bufBytes (0.0.658): the plane buffer's allocation size of the instance (the aperture must lie inside it)
-bool disp2Held();
-bool disp2HeldInst(uint32_t inst);      // 0.0.655: HELD is per instance (disp2Held() = the monitor B's)
-void fbView(FbView *v, uint32_t inst);
-uint32_t fbLive(uint32_t inst, uint32_t *holdBad, uint32_t *gates);
-uint32_t fbEdid(uint32_t ddcLine, uint8_t out[256]);
-// 0.0.617 (K6): true from a native client's scanout Acquire until the console restore completed (release, watchdog, IRQ storm guard, RDNA4N close). ONE atomic load: no lock, no register, callable from the display
-// pipe's hooks (the transaction path); it never waits on the scanout lock.
 bool scanActive();
-// 0.0.618 (V1): ONE read-only timing sample of the lit OTG for the display pipe's vblank timestamps. No register is written; nothing is armed (it reads through the read-only device attach() built, like liveRaster).
-// *periodNs = the refresh period (hTotal * vTotal / pixel clock), *delayNs = nanoseconds from the sample to the next start of vertical blank, *nowAbs = mach_absolute_time at the position read.
-// The totals, blank start and pixel clock are re-read at most every 250 ms (cached); the position is read on every call. false = no coherent sample (no device, no lit OTG, a mode trial running, a
-// position outside the raster, a period outside 1 ms .. 100 ms): the caller writes nothing.
 bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs);
-// 0.0.659 (M6 Stage 1a): the same sample for the monitor A (inst 1, OTG1) / the monitor B (inst 2, OTG2) from THAT display's own OTG; w, h, pixHz are the geometry table's (the raster must be lit with exactly that active size). Reads only.
-bool vblSampleInst(uint32_t inst, uint32_t w, uint32_t h, uint64_t pixHz, uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs);
-// ---- 0.0.661 (M6 Stage 1b, ABI 1.11, behind the latches garnet-m6=1 AND garnet-m6flip=1) + 0.0.662 (M6 Stage 2, ABI 1.12, instance 1 also behind garnet-m6flip1=1): the HDMI displays' scanout - INSTANCE 2 = the monitor B (HUBP2 / OTG2) and
-// INSTANCE 1 = the monitor A (HUBP1 / OTG1), poll-only. The sequences are dcn/scanx_flow.h (host-tested over a fake HUBPn, one XDesc per instance). Every function takes the INSTANCE (1 or 2; anything else is BadArgument).
-// With a latch OFF every function below touches NOTHING (no register, no lock) and the selectors answer Unsupported (instance 1 without garnet-m6flip1: BadArgument at the client, exactly 0.0.661's answer). Slot ids are TAGGED (instance 1: 0x10 | k, instance 2: 0x20 | k).
-uint32_t scanXAcquire(uint32_t inst, uint64_t out[5]);                  // out: [0] A (the instance's console MC), [1] extended OTG frame count, [2] the M6 table generation, [3] 0 (the native client fills the free visible-VRAM figure), [4] geometry: w | h << 16 | pitchPx << 32
-uint32_t scanXRegister(uint32_t inst, bool boVis, uint64_t boMc, uint64_t boSize, uint64_t offset, uint32_t pitchBytes, uint32_t width, uint32_t height, uint32_t format, uint64_t out[2], bool boDcc);   // out: [0] tagged slot id, [1] slot MC
-uint32_t scanXPresent(uint32_t inst, uint64_t slotId, uint64_t flags, uint64_t out[3]);   // out: [0] present id, [1] target frame, [2] 0
-uint32_t scanXStatus(uint32_t inst, struct rdna4n_scan_status *o, uint64_t out[4]);      // out: [0] table generation, [1] reuse_inuse_refused, [2] restores | restoreFailures << 32, [3] write refusals | write failures << 32
-uint32_t scanXRelease(uint32_t inst, const char *why, uint64_t out[2]);                // THE restore of A (Restore); idempotent; out: [0] verified 1/0, [1] plane MC after
-uint32_t scanXBoGone(uint32_t inst, uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t *out);   // 0 nothing / dropped, 1 restored and verified, 2 NOT verified: LEAK the BO
-uint32_t scanXGeneration(uint32_t inst);                                 // the acquisition generation of that instance (0 for any other number)
-uint32_t scanXGpuHeld(uint32_t inst);                                    // 0 = not GPU-held (or not instance 1 / 2, or a latch OFF: nothing read); 1..3 = the instance is acquired and slot k+1 is what its HUBP fetches; 4 = acquired, EARLIEST is not a slot (rdna4scanx::gpu_held_code). disp2's status / crc / fbLive report it instead of a latch failure
-bool scanXClash(uint64_t mc, uint64_t bytes);                           // true when [mc, mc + bytes) overlaps an HDMI display's A, B or a registered slot (instance 0's Register asks it with the latches ON; the monitor A's only with garnet-m6flip1)
-uint32_t scanXReport(uint64_t arg, uint64_t *v, unsigned n);            // accel `m6xstat [page]` (action 107): READ-ONLY report of an HDMI instance's scanout state; arg = page | instance << 8 (instance 0 = the monitor B)
-void scanXShutdown();                                                   // kext-stop helper: restores the HDMI instances; its 2 s watchdog waits are diagnostics only. scanShutdown() supplies the final no-timeout quiescence barrier required before unmap.
-// `dcnflip 0` on a native boot: the same restore, and it also acts when nothing is acquired but HUBP0 is off the console learned earlier.
 void scanEscape(const char *why);
 void scanEscapeModeChange(const char *why);
 void scanLogState();

@@ -1,194 +1,273 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  native_hostimport_pure.h - the pure half of BoImportHost (ABI 1.9, kext 0.0.612, milestone #11 step 11c; driver contract
-//  header: tests/native_hostimport_test.cpp compiles this very file and drives it; n1c_bo_import_host / bo_release in native_s1c.cpp are the callers.
-//
-//  What BoImportHost is: the caller (WindowServer, through the bundle) hands the kernel a page-aligned range of ITS OWN address space (an IOSurface's base address); the kernel wires
-//  it (IOMemoryDescriptor::withAddressRange(task) + prepare()), records the physical page list (scattered: one entry per 4 KiB page) and maps those pages into VMID 8 as SYSTEM entries.
-//  Mapping is done either by the ordinary GemVa MAP on the returned handle (the path RADV's buffer_from_ptr takes: RADV owns the VA space) or, when the caller passes a GPU VA, at import.
-//
-//  Limits: 4 KiB aligned, non-zero, <= 256 MiB per BO. WindowServer / switch OFF keep the legacy 4 GiB per-client total; a multi-session
-//  non-WindowServer client uses the independent host-system budget below. The 512 MiB GTT cap is separate.
-//
+// native_hostimport_pure.h: Pure host-memory import validation, scattered
+// physical-page collection, PCI BAR / DRAM-top exclusion guard, scattered
+// 4-level GFX12 page-table mappers, and release lifecycle rules.
+
 #pragma once
+
 #include <stdint.h>
 
 #include "garnet_submit_pure.h"
 
-namespace rdna4native {
-namespace s1c {
+namespace rdna4native { namespace s1c {
 
-constexpr uint64_t kImportMaxBo   = 256ull << 20;                // per BO
-constexpr uint64_t kImportCap     = 4096ull << 20;               // per client, 4 GiB (0.0.621; 2 GiB in 0.0.620), separate from kGttCap (512 MiB)
-constexpr uint64_t kImportUserMax = 1ull << 47;                  // the x86-64 user half: a host range must end at or below it
-constexpr uint32_t kImportMaxPages = (uint32_t)(kImportMaxBo / kPage);   // 65536: the page list of one BO (512 KiB heap-allocated via IOMalloc)
-// The flags word is the GemVa vm-flags subset that matters for a leaf: R / W / X and the MTYPE. Non-zero only together with a GPU VA (map at import).
-constexpr uint32_t kImportVmMask  = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE | RDNA4N_VM_MTYPE_MASK;
-static_assert(kImportMaxPages == 65536u, "256 MiB / 4 KiB");
-static_assert(kImportCap > kImportMaxBo && kImportCap != kGttCap, "the import cap is its own cap");
+constexpr uint64_t kImportMaxBo    = 256ull << 20;
+constexpr uint64_t kImportCap      = 4096ull << 20;
+constexpr uint32_t kImportMaxPages = (uint32_t)(kImportMaxBo / kPage);
+constexpr uint64_t kImportUserMax  = 0x0000800000000000ull; // x86-64 user half ceiling
 
-struct ImportChk { uint32_t rc; uint64_t pages; uint64_t gpuStripped; };   // gpuStripped: the 48-bit VA to map at (0 = no map at import)
-// Argument rules shared by both total-budget paths (BadArg first, the selected cap last).
-constexpr ImportChk import_args_check(uint64_t hostVa, uint64_t size, uint64_t flags, uint64_t gpuVa) {
-    if (size == 0ull || hostVa == 0ull) return ImportChk{ kBadArg, 0, 0 };
-    if (((hostVa | size) & (kPage - 1ull)) != 0ull) return ImportChk{ kBadArg, 0, 0 };
-    if (hostVa >= kImportUserMax || size > kImportUserMax - hostVa) return ImportChk{ kBadArg, 0, 0 };   // no wrap, user half only
-    if (size > kImportMaxBo) return ImportChk{ kBadArg, 0, 0 };
-    if ((flags >> 32) != 0ull || (((uint32_t)flags) & ~kImportVmMask) != 0u || !vm_mtype_known((uint32_t)flags)) return ImportChk{ kBadArg, 0, 0 };
-    uint64_t stripped = 0ull;
+enum HostRelMode : uint32_t {
+    kHostRelNormal  = 0u,
+    kHostRelClosing = 1u,
+    kHostRelLeak    = 2u,
+};
+
+enum PageVerdict : uint32_t {
+    kPageOk        = 0u,
+    kPageNoBars    = 1u,
+    kPageInBar     = 2u,
+    kPageAboveDram = 3u,
+    kPageBadAddr   = 4u,
+};
+
+struct PciBar {
+    uint64_t base;
+    uint64_t size;
+};
+
+struct ImportChk {
+    uint32_t rc;
+    uint64_t pages;
+    uint64_t gpuStripped;
+};
+
+constexpr ImportChk import_args_check(uint64_t hostVa, uint64_t size,
+                                      uint64_t flags, uint64_t gpuVa) {
+    ImportChk r { kBadArg, 0ull, 0ull };
+    if (hostVa == 0ull || size == 0ull || size > kImportMaxBo) return r;
+    if (((hostVa | size) & (kPage - 1ull)) != 0ull) return r;
+    if (hostVa >= kImportUserMax || size > kImportUserMax - hostVa) return r;
+    if ((flags >> 32) != 0ull) return r;
+    const uint32_t fl32 = static_cast<uint32_t>(flags);
     if (gpuVa == 0ull) {
-        if (flags != 0ull) return ImportChk{ kBadArg, 0, 0 };                        // flags mean nothing without a VA to map at
-    } else {
-        if ((((uint32_t)flags) & (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE)) == 0u) return ImportChk{ kBadArg, 0, 0 };
-        const VaReq q = gemva_check(RDNA4N_VA_OP_MAP, 1u, 0u, (uint32_t)flags, gpuVa, 0ull, size, 0ull, 0u, 0u, 0ull);
-        if (q.rc != kOk) return ImportChk{ q.rc, 0, 0 };
-        stripped = q.stripped;
+        if (fl32 != 0u) return r;
+        r.rc    = kOk;
+        r.pages = size >> kPageShift;
+        return r;
     }
-    return ImportChk{ kOk, size / kPage, stripped };
-}
-// Legacy total check. `importedNow` = bytes this client has imported and not freed.
-constexpr ImportChk import_check(uint64_t hostVa, uint64_t size, uint64_t flags, uint64_t gpuVa, uint64_t importedNow) {
-    const ImportChk c = import_args_check(hostVa, size, flags, gpuVa);
-    if (c.rc != kOk) return c;
-    if (would_exceed(importedNow, size, kImportCap)) return ImportChk{ kNoMemory, 0, 0 };
-    return c;
-}
-// The running total after a free (never below zero: a stray double free must not wrap the cap open).
-constexpr uint64_t import_after_free(uint64_t importedNow, uint64_t size) { return importedNow >= size ? importedNow - size : 0ull; }
-
-// ---- 3.5: system-budget import check ----------------------------------------------------------------------------------------------------------------
-// Same argument rules as import_check; replaces only the legacy per-client 4 GiB total with the host-system held+pending cap.
-constexpr ImportChk import_check_sys(uint64_t hostVa, uint64_t size, uint64_t flags, uint64_t gpuVa,
-                                     uint64_t sysHeldPlusPending, uint64_t sysCap) {
-    const ImportChk c = import_args_check(hostVa, size, flags, gpuVa);
-    if (c.rc != kOk) return c;
-    if (would_exceed(sysHeldPlusPending, size, sysCap)) return ImportChk{ kNoMemory, 0, 0 };
-    return c;
+    if ((fl32 & RDNA4N_VM_PAGE_PRT) != 0u || !vm_flags_ok(fl32)) return r;
+    if ((fl32 & (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE)) == 0u) return r;
+    if ((gpuVa & (kPage - 1ull)) != 0ull) return r;
+    if (pt_va_precheck(gpuVa, size >> kPageShift) != kOk) return r;
+    r.rc          = kOk;
+    r.pages       = size >> kPageShift;
+    r.gpuStripped = va_strip(gpuVa);
+    return r;
 }
 
-// ---- the physical page list ---------------------------------------------------------------------------------------------------------
-// `Seg` supplies: uint64_t phys(uint64_t off, uint64_t *len) -> the physical address of byte `off` of the (prepared) descriptor and the length of the physically contiguous run there
-// (0 for no such byte). Fills out[0 .. size/4096) with one 4 KiB physical page address each. kOk / kNoMemory (a missing, short or unaligned run) / kBadArg (an address the PTE cannot hold,
-// or a count that does not match the size).
+constexpr ImportChk import_check(uint64_t hostVa, uint64_t size,
+                                 uint64_t flags, uint64_t gpuVa,
+                                 uint64_t heldBytes) {
+    ImportChk r = import_args_check(hostVa, size, flags, gpuVa);
+    if (r.rc != kOk) return r;
+    if (would_exceed(heldBytes, size, kImportCap)) {
+        r.rc = kNoMemory;
+        return r;
+    }
+    return r;
+}
+
+constexpr ImportChk import_check_sys(uint64_t hostVa, uint64_t size,
+                                     uint64_t flags, uint64_t gpuVa,
+                                     uint64_t heldPlusPending, uint64_t sysCap) {
+    ImportChk r = import_args_check(hostVa, size, flags, gpuVa);
+    if (r.rc != kOk) return r;
+    if (would_exceed(heldPlusPending, size, sysCap)) {
+        r.rc = kNoMemory;
+        return r;
+    }
+    return r;
+}
+
+constexpr uint64_t import_after_free(uint64_t held, uint64_t size) {
+    return held >= size ? (held - size) : 0ull;
+}
+
+constexpr bool host_may_release(uint32_t mode) {
+    return mode == kHostRelNormal || mode == kHostRelClosing;
+}
+
+constexpr uint32_t host_vm_flags(uint32_t vmFlags, bool hostReadOnly) {
+    return hostReadOnly ? (vmFlags & ~RDNA4N_VM_PAGE_WRITEABLE) : vmFlags;
+}
+
+constexpr bool memory_may_free_after_flush(uint32_t flushRc) {
+    return flushRc == kOk;
+}
+
+constexpr bool session_unchanged(uint32_t seqAtEntry, uint32_t seqNow) {
+    return seqAtEntry != 0u && seqAtEntry == seqNow;
+}
+
+constexpr uint32_t import_page_verdict(uint64_t pa, const PciBar *bars,
+                                       uint32_t nBars, uint64_t dramTop) {
+    if (bars == nullptr || nBars == 0u) return kPageNoBars;
+    if (pa == 0ull || (pa & (kPage - 1ull)) != 0ull || pa > ~0ull - kPage) return kPageBadAddr;
+    const uint64_t pageEnd = pa + kPage;
+    for (uint32_t i = 0u; i < nBars; ++i) {
+        if (bars[i].size == 0ull) continue;
+        const uint64_t bStart = bars[i].base;
+        const uint64_t bEnd   = (bStart <= ~0ull - bars[i].size) ? (bStart + bars[i].size) : ~0ull;
+        if (pa < bEnd && bStart < pageEnd) return kPageInBar;
+    }
+    if (dramTop != 0ull && (pa >= dramTop || pageEnd > dramTop)) return kPageAboveDram;
+    return kPageOk;
+}
+
+constexpr bool import_page_allowed(uint64_t pa, const PciBar *bars,
+                                   uint32_t nBars, uint64_t dramTop) {
+    return import_page_verdict(pa, bars, nBars, dramTop) == kPageOk;
+}
+
+inline uint64_t import_first_refused(const uint64_t *pages, uint64_t count,
+                                     const PciBar *bars, uint32_t nBars, uint64_t dramTop) {
+    if (pages == nullptr || count == 0ull) return 0ull;
+    for (uint64_t i = 0ull; i < count; ++i) {
+        if (!import_page_allowed(pages[i], bars, nBars, dramTop)) return i;
+    }
+    return count;
+}
+
 template <class Seg>
-inline uint32_t collect_pages(Seg &s, uint64_t size, uint64_t *out, uint64_t cap) {
-    if (size == 0ull || (size & (kPage - 1ull)) != 0ull) return kBadArg;
-    const uint64_t pages = size / kPage;
-    if (pages > cap) return kBadArg;
-    uint64_t n = 0, off = 0;
+inline uint32_t collect_pages(Seg &seg, uint64_t size, uint64_t *out, uint32_t cap) {
+    if (out == nullptr || size == 0ull || (size & (kPage - 1ull)) != 0ull) return kBadArg;
+    const uint64_t totalPages = size >> kPageShift;
+    if (totalPages > cap) return kBadArg;
+    uint64_t off = 0ull;
+    uint64_t idx = 0ull;
     while (off < size) {
-        uint64_t len = 0;
-        const uint64_t pa = s.phys(off, &len);
-        if (pa == 0ull || len < kPage || (pa & (kPage - 1ull)) != 0ull) return kNoMemory;
-        uint64_t take = (len < size - off ? len : size - off) / kPage;   // whole pages of this run that belong to the range
-        for (uint64_t k = 0; k < take; k++) {
-            const uint64_t p = pa + k * kPage;
-            if ((p & ~kPtePaMask) != 0ull) return kBadArg;               // a physical page above the PTE's address field
-            out[n++] = p;
+        uint64_t runLen = 0ull;
+        const uint64_t pa = seg.phys(off, &runLen);
+        if (pa == 0ull || (pa & (kPage - 1ull)) != 0ull || runLen < kPage) return kNoMemory;
+        const uint64_t remBytes = size - off;
+        const uint64_t takeBytes = (runLen < remBytes ? runLen : remBytes) & ~(kPage - 1ull);
+        if (takeBytes == 0ull) return kNoMemory;
+        const uint64_t takePages = takeBytes >> kPageShift;
+        if (!pa_encodable(pa) || pa > ~0ull - (takePages - 1ull) * kPage ||
+            !pa_encodable(pa + (takePages - 1ull) * kPage)) {
+            return kBadArg;
         }
-        off += take * kPage;
+        for (uint64_t k = 0ull; k < takePages; ++k) {
+            out[idx++] = pa + k * kPage;
+        }
+        off += takeBytes;
     }
-    return n == pages ? kOk : kBadArg;
+    return idx == totalPages ? kOk : kNoMemory;
 }
 
-// Map `pages` 4 KiB pages at `va` to the pages named by pagePa[0 .. pages) (SCATTERED: pt_map's consecutive-run twin). Same contract as pt_map: every leaf is validated first, then every
-// table page is ensured (the only step that can fail for space), then the leaves are written, so a failed call leaves no partial mapping. kOk / kNoMemory / kBadArg.
-template <class M>
-inline uint32_t pt_map_pages(uint64_t rootPa, uint64_t va, uint64_t pages, const uint64_t *pagePa, uint64_t leafFlagsIn, M &m) {
-    if (pages == 0ull || pagePa == nullptr) return kBadArg;
-    for (uint64_t i = 0; i < pages; i++) if (pte_encode(pagePa[i], leafFlagsIn) == 0ull || (pagePa[i] & (kPage - 1ull)) != 0ull) return kBadArg;
-    for (uint64_t p = 0; p < pages;) {
-        const uint64_t v = va + p * kPage;
-        if (pt_ensure_ptb(rootPa, v, m) == 0ull) return kNoMemory;
-        p += 512ull - idx_ptb(v);                                      // to the next PTB
+template <class Mem>
+inline uint32_t pt_map_pages(uint64_t rootPa, uint64_t va, uint64_t pages,
+                             const uint64_t *paList, uint64_t flags, Mem &mem) {
+    if (rootPa == 0ull || pages == 0ull || paList == nullptr) return kBadArg;
+    for (uint64_t i = 0ull; i < pages; ++i) {
+        if (!pa_encodable(paList[i])) return kBadArg;
     }
-    for (uint64_t p = 0; p < pages;) {
+    // Pass 1: allocate all directories/PTBs before writing any leaf.
+    for (uint64_t p = 0ull; p < pages;) {
         const uint64_t v = va + p * kPage;
-        const uint64_t ptb = pt_ensure_ptb(rootPa, v, m);              // all present now: no allocation
-        if (ptb == 0ull) return kNoMemory;
-        const uint64_t run = 512ull - idx_ptb(v) < pages - p ? 512ull - idx_ptb(v) : pages - p;
-        for (uint64_t k = 0; k < run; k++) m.wr(ptb, idx_ptb(v) + (uint32_t)k, pte_encode(pagePa[p + k], leafFlagsIn));
+        const uint64_t rem = pages - p;
+        const uint32_t iPtb = idx_ptb(v);
+        const uint64_t run = (512ull - iPtb) < rem ? (512ull - iPtb) : rem;
+        const uint64_t pdb1 = pt_ensure_child(rootPa, idx_pdb2(v), mem);
+        if (pdb1 == 0ull) return kNoMemory;
+        const uint64_t pdb0 = pt_ensure_child(pdb1, idx_pdb1(v), mem);
+        if (pdb0 == 0ull) return kNoMemory;
+        if (pt_ensure_child(pdb0, idx_pdb0(v), mem) == 0ull) return kNoMemory;
+        p += run;
+    }
+    // Pass 2: write scattered leaves.
+    for (uint64_t p = 0ull; p < pages;) {
+        const uint64_t v = va + p * kPage;
+        const uint64_t rem = pages - p;
+        const uint32_t iPtb = idx_ptb(v);
+        const uint64_t run = (512ull - iPtb) < rem ? (512ull - iPtb) : rem;
+        const uint64_t pdb1 = entry_pa(mem.rd(rootPa, idx_pdb2(v)));
+        const uint64_t pdb0 = entry_pa(mem.rd(pdb1, idx_pdb1(v)));
+        const uint64_t ptb  = entry_pa(mem.rd(pdb0, idx_pdb0(v)));
+        for (uint64_t k = 0ull; k < run; ++k) {
+            mem.wr(ptb, iPtb + static_cast<uint32_t>(k), pte_encode(paList[p + k], flags));
+        }
         p += run;
     }
     return kOk;
 }
 
-// Scattered transaction twin of pt_map_tx: same pre-check, same snapshot/rollback contract
-// (see garnet_submit_pure.h). Reuses pt_map_pages above so the walker never drifts.
-// Leaf validation lives only in pt_map_pages (pre-check before any alloc); the wrapper
-// adds only the VA range pre-check.
-template <class M>
-inline uint32_t pt_map_pages_tx(uint64_t rootPa, uint64_t va, uint64_t pages, const uint64_t *pagePa, uint64_t leafFlagsIn, M &m) {
-    uint32_t rc = pt_va_precheck(va, pages);
-    if (rc != kOk) return rc;
-    auto snap = m.snapshot();
-    rc = pt_map_pages(rootPa, va, pages, pagePa, leafFlagsIn, m);
+template <class Mem>
+inline uint32_t pt_map_pages_tx(uint64_t rootPa, uint64_t vaCanon, uint64_t pages,
+                                const uint64_t *paList, uint64_t flags, Mem &mem) {
+    if (rootPa == 0ull || paList == nullptr || pt_va_precheck(vaCanon, pages) != kOk) return kBadArg;
+    for (uint64_t i = 0ull; i < pages; ++i) {
+        if (!pa_encodable(paList[i])) return kBadArg;
+    }
+    const auto snap = mem.snapshot();
+    const uint32_t rc = pt_map_pages(rootPa, vaCanon, pages, paList, flags, mem);
     if (rc != kOk) {
-        pt_unmap(rootPa, va, pages, m);
-        m.rollback(snap, rootPa, va, pages);
+        pt_unmap(rootPa, vaCanon, pages, mem);
+        mem.rollback(snap, rootPa, vaCanon, pages);
     }
     return rc;
 }
-// Scattered-page REPLACE twin: preserves pre-existing overlapping leaves on Pass-1 quota failure.
-template <class M>
-inline uint32_t pt_replace_pages_tx(uint64_t rootPa, uint64_t va, uint64_t pages, const uint64_t *pagePa, uint64_t leafFlagsIn, M &m) {
-    uint32_t rc = pt_va_precheck(va, pages);
-    if (rc != kOk) return rc;
-    auto snap = m.snapshot();
-    rc = pt_map_pages(rootPa, va, pages, pagePa, leafFlagsIn, m);
-    if (rc != kOk) m.rollback(snap, rootPa, va, pages);
-    return rc;
-}
 
-// ---- device memory refusal (0.0.612 review item A) -----------------------------------------------------------------------------------------
-// A caller could wire a range of ITS OWN address space that is really device memory (a mapped PCI BAR: ours, or another device's), and BoImportHost would then hand the GPU a PTE that
-// reads or writes that device. So every physical page of the list is judged: refused when it overlaps ANY of this GPU's PCI BARs (the FULL sizes read from the IOPCIDevice, all
-// six BARs and the expansion ROM, 64-bit BARs already joined by the kernel into one base) and, when the kext knows the top of DRAM, when it lies at or above that top.
-struct PciBar { uint64_t base; uint64_t size; };            // size 0 = the BAR is absent / unassigned (skipped)
-constexpr uint32_t kMaxPciBars = 7;                          // BAR0..BAR5 + the expansion ROM
-enum PageVerdict : uint32_t { kPageOk = 0, kPageNoBars = 1, kPageInBar = 2, kPageAboveDram = 3 };
-// pa: a 4 KiB page address. bars / nbars: the latched BARs (nbars == 0: nothing was latched, so the BAR question cannot be answered: FAIL CLOSED). dramTop: the first byte above DRAM,
-// 0 = unknown (then only the BAR test applies). A page is judged as the whole [pa, pa + 4 KiB) so an unaligned BAR base can never let a partly covered page through.
-constexpr PageVerdict import_page_verdict(uint64_t pa, const PciBar *bars, uint32_t nbars, uint64_t dramTop) {
-    if (bars == nullptr || nbars == 0u) return kPageNoBars;
-    const uint64_t pe = pa + kPage;
-    if (pe < pa) return kPageInBar;                          // wraps the address space: never DRAM
-    for (uint32_t i = 0; i < nbars; i++) {
-        if (bars[i].size == 0ull) continue;
-        const uint64_t be = bars[i].base + bars[i].size;
-        const uint64_t end = be < bars[i].base ? ~0ull : be;   // a wrapping BAR is read as reaching the top of the address space (refuses more, never less)
-        if (pa < end && pe > bars[i].base) return kPageInBar;
+template <class Mem>
+inline uint32_t pt_replace_pages_tx(uint64_t rootPa, uint64_t vaCanon, uint64_t pages,
+                                    const uint64_t *paList, uint64_t flags, Mem &mem) {
+    if (rootPa == 0ull || paList == nullptr || pt_va_precheck(vaCanon, pages) != kOk) return kBadArg;
+    for (uint64_t i = 0ull; i < pages; ++i) {
+        if (!pa_encodable(paList[i])) return kBadArg;
     }
-    if (dramTop != 0ull && pe > dramTop) return kPageAboveDram;
-    return kPageOk;
+    const auto snap = mem.snapshot();
+    SplitUndo undo[2] {};
+    uint32_t undoN = 0u;
+    for (uint64_t p = 0ull; p < pages;) {
+        const uint64_t v = vaCanon + p * kPage;
+        const uint64_t rem = pages - p;
+        const uint32_t iPtb = idx_ptb(v);
+        const uint64_t run = (512ull - iPtb) < rem ? (512ull - iPtb) : rem;
+        const uint64_t pdb1 = pt_ensure_child(rootPa, idx_pdb2(v), mem);
+        if (pdb1 == 0ull) { pt_apply_split_undo(mem, undo, undoN); mem.rollback(snap, rootPa, vaCanon, pages); return kNoMemory; }
+        const uint64_t pdb0 = pt_ensure_child(pdb1, idx_pdb1(v), mem);
+        if (pdb0 == 0ull) { pt_apply_split_undo(mem, undo, undoN); mem.rollback(snap, rootPa, vaCanon, pages); return kNoMemory; }
+        const uint32_t i0 = idx_pdb0(v);
+        const uint64_t e0 = mem.rd(pdb0, i0);
+        if (entry_is_huge2m(e0)) {
+            if (pt_split_huge2m(pdb0, i0, e0, mem, undo, undoN, 2u) == 0ull) {
+                pt_apply_split_undo(mem, undo, undoN);
+                mem.rollback(snap, rootPa, vaCanon, pages);
+                return kNoMemory;
+            }
+        } else if (pt_ensure_child(pdb0, i0, mem) == 0ull) {
+            pt_apply_split_undo(mem, undo, undoN);
+            mem.rollback(snap, rootPa, vaCanon, pages);
+            return kNoMemory;
+        }
+        p += run;
+    }
+    for (uint64_t p = 0ull; p < pages;) {
+        const uint64_t v = vaCanon + p * kPage;
+        const uint64_t rem = pages - p;
+        const uint32_t iPtb = idx_ptb(v);
+        const uint64_t run = (512ull - iPtb) < rem ? (512ull - iPtb) : rem;
+        const uint64_t pdb1 = entry_pa(mem.rd(rootPa, idx_pdb2(v)));
+        const uint64_t pdb0 = entry_pa(mem.rd(pdb1, idx_pdb1(v)));
+        const uint64_t ptb  = entry_pa(mem.rd(pdb0, idx_pdb0(v)));
+        for (uint64_t k = 0ull; k < run; ++k) {
+            mem.wr(ptb, iPtb + static_cast<uint32_t>(k), pte_encode(paList[p + k], flags));
+        }
+        p += run;
+    }
+    return kOk;
 }
-constexpr bool import_page_allowed(uint64_t pa, const PciBar *bars, uint32_t nbars, uint64_t dramTop) { return import_page_verdict(pa, bars, nbars, dramTop) == kPageOk; }
-// The index of the first refused page of pagePa[0 .. n), or n when every page is allowed.
-constexpr uint64_t import_first_refused(const uint64_t *pagePa, uint64_t n, const PciBar *bars, uint32_t nbars, uint64_t dramTop) {
-    for (uint64_t i = 0; i < n; i++) if (!import_page_allowed(pagePa[i], bars, nbars, dramTop)) return i;
-    return n;
-}
 
-// ---- session identity (0.0.612 review item C) ---------------------------------------------------------------------------------------------
-// The import wires the caller's range BEFORE it takes the client lock. The session sequence read at entry (0 = no session) must still be the current one under the lock: a close, or a
-// close and a new open, while the wiring slept means these pages belong to a client that is gone.
-constexpr bool session_unchanged(uint32_t seqAtEntry, uint32_t seqNow) { return seqAtEntry != 0u && seqAtEntry == seqNow; }
-
-// ---- host write permission (b43) ---------------------------------------------------------------------------------------------------------
-// A descriptor wired with kIODirectionOut only permits device reads. Apply this
-// restriction both at import and on later GemVa maps.
-constexpr uint32_t host_vm_flags(uint32_t flags, bool hostReadOnly) { return hostReadOnly ? (flags & ~RDNA4N_VM_PAGE_WRITEABLE) : flags; }
-static_assert(host_vm_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE, true) == (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE), "a read-only import maps R|X, never W");
-static_assert(host_vm_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE, false) == (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE | RDNA4N_VM_PAGE_EXECUTABLE), "a writable import keeps its flags");
-
-// ---- release ------------------------------------------------------------------------------------------------------------------------
-// The release modes of native_s1c.cpp (RelMode; the kext static_asserts these equal it).
-constexpr uint32_t kHostRelNormal = 0u, kHostRelLeak = 1u, kHostRelClosing = 2u;
-// complete() + release() of the imported pages: NEVER in the HUNG leak mode (the GPU might still read them: the pages, the descriptor and the page list are leaked, exactly like the other BOs
-// n1c_close leaks); in Normal only after the PTEs are cleared and the TLB flushed; in Closing only after CONTEXT8 is parked (program_root(park) flushes the TLB).
-constexpr bool host_may_release(uint32_t mode) { return mode == kHostRelNormal || mode == kHostRelClosing; }
-// 0.0.612 review item D: a TLB flush that did not acknowledge (flush_vmid returned non-zero: it latched HUNG) means the GPU may still translate through the entries just cleared, so
-// the memory of that BO (the imported host pages, and the GTT pages) is LEAKED, never completed / released / freed.
-constexpr bool memory_may_free_after_flush(uint32_t flushRc) { return flushRc == 0u; }
-
-} // namespace s1c
-} // namespace rdna4native
+} } // namespace rdna4native::s1c

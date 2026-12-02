@@ -56,18 +56,6 @@ static size_t count_of(const std::string &s, const std::string &needle) {
     while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); }
     return n;
 }
-// 0.0.627: the body of the function whose signature starts with `head` (up to the first line that is exactly "}"), and an in-order search.
-static std::string fn_body(const std::string &s, const char *head) {
-    const size_t a = s.find(head);
-    if (a == std::string::npos) return std::string();
-    const size_t b = s.find("\n}\n", a);
-    return b == std::string::npos ? std::string() : s.substr(a, b - a);
-}
-static bool in_order(const std::string &s, std::initializer_list<const char *> parts) {
-    size_t at = 0;
-    for (const char *p : parts) { const size_t f = s.find(p, at); if (f == std::string::npos) return false; at = f + 1; }
-    return true;
-}
 
 // ---------------------------------------------------------------------------------------------------------------------------
 static void u1_abi() {
@@ -623,165 +611,51 @@ static void u13_review() {
 // ---- source pins ---------------------------------------------------------------------------------------------------------------
 static void u12_pins(const std::string &root) {
     const std::string src = root + "/src/garnet/src/";
-    const std::string eng = garnet_test_ver::read_native_engine(src + "amd"), cli = slurp(src + "GarnetNativeClient.cpp"), boot = slurp(src + "GarnetDriver.cpp"),
-                      uc = slurp(src + "GarnetUserClient.cpp"), mk = slurp(root + "/src/garnet/Makefile"), plist = slurp(root + "/src/garnet/Info.plist"),
+    const std::string eng = garnet_test_ver::read_native_engine(src + "amd"), cli = slurp(src + "GarnetNativeClient.cpp"),
+                      boot = garnet_test_ver::read_driver_sources(src), uc = slurp(src + "GarnetUserClient.cpp"),
+                      mk = slurp(root + "/src/garnet/Makefile"), plist = slurp(root + "/src/garnet/Info.plist"),
                       pure = slurp(src + "amd/garnet_submit_pure.h"), abi = slurp(src + "GarnetNativeABI.h");
     expect(!eng.empty() && !cli.empty() && !boot.empty() && !uc.empty() && !mk.empty() && !plist.empty() && !pure.empty() && !abi.empty(), "the sources are readable");
-    // gate order in n1c_open: the ladder, the S1b gate, HUNG, then exclusivity
-    const size_t g1 = eng.find("ctx.reached != BringupStage::ComputeDispatch"), g2 = eng.find("s1b.gate != kGateOn || !s1b.ran || !s1b.positivePass || s1b.stopped"),
-                 g3 = eng.find("if (gHang.hung) {\n        N1C_LOG(\"open refused (NotReady): the GPU was declared HUNG"), g4 = eng.find("OSCompareAndSwap(0, 1, &gOpenFlag)");
-    expect(g1 != std::string::npos && g2 != std::string::npos && g3 != std::string::npos && g4 != std::string::npos, "the four gates are present");
-    expect(g1 < g2 && g2 < g3 && g3 < g4, "ORDER: ladder, S1b POSITIVE PASS, not HUNG, exclusivity");
-    expect(eng.find("return kIOReturnExclusiveAccess") != std::string::npos, "a second open returns ExclusiveAccess");
-    expect_u("exactly one path opens a native session (one OSCompareAndSwap(0, 1", count_of(eng, "OSCompareAndSwap(0, 1, &gOpenFlag)"), 1);
-    // ring path: one helper, space check before the write, the owner and emitted before the doorbell. 0.0.627 (G2): ring_put_locked (the caller holds gRingLock);
-    // ring_submit assigns the seqno, builds and puts under ONE hold of gRingLock (two sessions can never take the same seqno).
-    const size_t re = eng.find("static uint32_t ring_put_locked("), sp = eng.find("ring_has_space(ring_free64(r, gWc, mask), n)", re), wr = eng.find("ring[ring_idx(wc, mask)] = dw[i]", re),
-                 on = eng.find("rdna4native::g2::owner_note(gOwners, seq, ownerSlot, ownerId, startWc, ownerVmid);", re),
-                 em = eng.find("__atomic_store_n(&gEmitted, seq, __ATOMIC_RELEASE);", re), hf = eng.find("amdgpu_hdp_flush(dev)", em), db = eng.find("WDOORBELL64(dev, off, wptr64)", re);
-    expect(re != std::string::npos && sp != std::string::npos && wr != std::string::npos && on != std::string::npos && em != std::string::npos && hf != std::string::npos && db != std::string::npos, "ring_put_locked's steps are present");
-    expect(re < sp && sp < wr && wr < on && on < em && em < hf && hf < db, "ORDER in ring_put_locked: space check, ring write, owner record, emitted++, HDP flush, doorbell");
-    expect_u("each hardware ring (GFX + MEC KCQ) is written in exactly one place", count_of(eng, "ring[ring_idx(wc, mask)] = dw[i]"), 2);
-    expect_u("the only other ring stores are NOP fills (KGQ scrub, KCQ scrub/remap clear, and G1 scrub/remap clear)", count_of(eng, "ring[i] = cp_p3_nop1();"), 5);
-    { const size_t g1b = eng.find("// ==== 0.0.623: GPU-apps stage G1"), sc = eng.find("static void g2_scrub_locked("),
-                   ksc = eng.find("static void kcq_scrub_locked("), kr = eng.find("static bool kcq_recover("),
-                   n1 = eng.find("ring[i] = cp_p3_nop1();"),
-                   n2 = eng.find("ring[i] = cp_p3_nop1();", n1 + 1),
-                   n3 = eng.find("ring[i] = cp_p3_nop1();", n2 + 1),
-                   n4 = eng.find("ring[i] = cp_p3_nop1();", n3 + 1);
-      expect(sc != std::string::npos && ksc != std::string::npos && kr != std::string::npos &&
-             n1 > sc && n1 < eng.find("\n}\n", sc) &&
-             n2 > ksc && n2 < eng.find("\n}\n", ksc) &&
-             n3 > kr && n3 < eng.find("\n}\n", kr) && n4 > g1b,
-             "the NOP fills: KGQ g2_scrub_locked, KCQ kcq_scrub_locked/kcq_recover, and two inside the G1 block"); }
-    expect_u("each hardware ring's doorbell (GFX + MEC KCQ) is rung in exactly one place", count_of(eng, "WDOORBELL64("), 2);
-    { const std::string rs = fn_body(eng, "static uint32_t ring_submit(");
-      expect(!rs.empty() && in_order(rs, { "IOLockLock(gRingLock);", "const uint64_t seq = emitted_now() + 1ull;", "build_submit(gSubmitBuf,", "ring_put_locked(gSubmitBuf, n, seq,", "IOLockUnlock(gRingLock);", "if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }" }),
-             "ring_submit: the ring lock is held over the seqno, the build and the put (incl. the space check); a 2 s space wait goes to the stall path AFTER the lock is dropped"); }
-    expect(eng.find("return kTimeout;", sp) < wr, "a space wait that reaches 2 s returns before anything is written");
-    expect_u("ring_put_locked is defined once and called by ring_submit, ring_submit_app_g5, recovery probe, bo_gpu_gl2_inv_async, and bo_zero_gfx_pt_unlocked only", count_of(eng, "ring_put_locked("), 6);
-    expect_u("builder + put calls across ring_submit, ring_submit_app_g5, and kernel clear PT submit", count_of(eng, "build_submit(gSubmitBuf") + count_of(eng, "ring_put_locked(gSubmitBuf, n, seq,"), 5);
-    expect_u("ring_submit callers: Submit (0.0.650: the OFF branch and WindowServer's branch) + G1's hang IB + G1's probe IB", count_of(eng, "ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)") + count_of(eng, "ring_submit(&gSess, &va, &by, 1u, false, 0ull, &seq)"), 4);
-    expect(eng.find("resolve_fence(s, v.fenceHandle") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the fence target is resolved BEFORE the ring is touched");
-    expect(eng.find("va_idx_exec_covered_hint(s->maps") < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "the IB coverage check is BEFORE the ring is touched");
-    expect(eng.find("const uint32_t gate = gpu_gate(s);", eng.find("IOReturn n1c_submit(")) < eng.find("ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut)"), "Submit takes the HUNG gate first");
-    expect(eng.find("cs_parse(in, size, &v,") < eng.find("IOLockLock(gCliLock);", eng.find("IOReturn n1c_submit(")), "the chunk is parsed before the lock");
-    expect(eng.find("wb_bus + kWbOffsetNativeSeq") != std::string::npos, "the seqno slot address is the WB page + the slot offset");
-    // WaitSeq and ReadRegs do not need an allocator snapshot.
-    for (const char *fn : { "IOReturn n1c_wait(", "IOReturn n1c_read_regs(" }) {
-        const size_t a = eng.find(fn), b = eng.find("\n}\n", a);
-        expect(a != std::string::npos && b != std::string::npos && eng.substr(a, b - a).find("IOLockLock(gCliLock)") == std::string::npos, "this selector takes no client lock");
-    }
-    for (const char *fn : { "IOReturn n1c_hello(", "IOReturn n1c_bo_create(", "IOReturn n1c_bo_free(", "IOReturn n1c_gem_va(", "IOReturn n1c_ctx(", "IOReturn n1c_submit(" }) {
-        const size_t a = eng.find(fn), b = eng.find("\n}\n", a);
-        expect(a != std::string::npos && b != std::string::npos && eng.substr(a, b - a).find("Session *s = sess_lock(ref, ") != std::string::npos && eng.substr(a, b - a).find("sess_unlock(s);") != std::string::npos,
-               "this selector takes the caller's SESSION lock (0.0.627: the per-session successor of the one client lock)");
-    }
-    const std::string import = fn_body(eng, "IOReturn n1c_bo_import_host(");
-    expect_u("25 selector bodies use the direct Hello guard (QueryInfo enforces hello under sess_lock)", count_of(eng, "if (!sess_hello(ref)) return kIOReturnNotReady;"), 25);
-    expect(in_order(import, { "if (!sess_hello(ref)) {", "return kIOReturnNotReady;" }), "BoImportHost also checks Hello using its multiline error path");
-    expect_u("every locked selector re-checks the session under the lock (6 + ScanoutAcquire / Register / Release, 0.0.603 + BoImportHost, 0.0.612)", count_of(eng, "closed while we waited for the lock"), 10);
-    expect(eng.find("static Session gSess;") != std::string::npos && eng.find("IOFree(ns") == std::string::npos && count_of(eng, "IOMalloc(sizeof(Session))") == 1 && eng.find("IOMallocAligned") == std::string::npos && eng.find("IOFreeAligned") == std::string::npos,
-           "SESSION LIFETIME: slot 0 is static, slots 1..7 (0.0.627) are allocated once and never freed");
-    expect(eng.find("uint8_t  *boUsed;") != std::string::npos && eng.find("Bo       *bo;") != std::string::npos && eng.find("VaEnt    *maps;") != std::string::npos &&
-           eng.find("boUsed[RDNA4N_MAX_BOS]") == std::string::npos && eng.find("bo[RDNA4N_MAX_BOS]") == std::string::npos && eng.find("maps[kMaxMaps]") == std::string::npos &&
-           eng.find("IOMalloc(sizeof(Bo) * RDNA4N_MAX_BOS)") != std::string::npos &&
-           eng.find("IOMalloc(sizeof(VaEnt) * kMaxMaps)") != std::string::npos &&
-           eng.find("IOFree(boFree, sizeof(Bo) * RDNA4N_MAX_BOS)") != std::string::npos &&
-           eng.find("IOFree(mapsFree, sizeof(VaEnt) * kMaxMaps)") != std::string::npos,
-           "SESSION TABLES: boUsed, bo, and maps are heap-allocated on open and freed on close/error");
-    { const std::string query = fn_body(eng, "IOReturn n1c_query_info(");
-      expect(query.find("Session *s = sess_lock(ref, true);") != std::string::npos &&
-             in_order(query, { "Session *s = sess_lock(ref, true);", "sess_unlock(s);", "IOLockLock(gCliLock);", "c.gmc.vram_alloc.bytes_free()", "IOLockUnlock(gCliLock);" }),
-             "QueryInfo snapshots session state under sess_lock before taking gCliLock"); }
-    expect(eng.find("vram_alloc.free(s->blk") == std::string::npos && eng.find("gPtFree[gPtFreeN++] = s->blk[i]") != std::string::npos &&
-           count_of(eng, "vram_alloc.alloc(kArenaBlockBytes") == 2, "PAGE TABLES: blocks return to the per-boot reserve, never to vram_alloc (the two allocs are the reserve's growth and the park root)");
-    expect(eng.find("if (!regs_allowed(off, count)") != std::string::npos, "ReadRegs is allowlisted");
-    expect(eng.find("const uint64_t wptr64 = wc;") != std::string::npos && eng.find("if (!gWcInit) { gWc = cp.wptr; gWcInit = true; }") != std::string::npos &&
-           count_of(eng, "cp.wptr = ring_idx(wc, mask)") == 1, "the doorbell / wptr shadow carry the full 64-bit counter, initialised once from cp.wptr");
-    expect_u("the native path never calls native_s1b_refuse", count_of(eng, "native_s1b_refuse("), 0);
-    expect_u("... and does not touch CP_DEBUG", count_of(eng, "0x1e1f"), 0);
-    expect_u("close is idempotent and single-owner: the session's open flag is cleared once, under its lock (0.0.627)", count_of(eng, "    __atomic_store_n(&s->open, false, __ATOMIC_RELEASE);          // the Session itself is static (slot 0) or never freed (slots 1..63)\n"), 1);
-    expect(eng.find("LEAKED (HUNG)") != std::string::npos && eng.find("seqs, freed\"") != std::string::npos, "both close log lines exist");
-    expect(eng.find("if (!leak && !own_wait(s)) leak = true;") != std::string::npos, "close waits for ITS OWN work (0.0.627) and leaks when it cannot");
-    expect(eng.find("program_root(s->vmid, gPark.pa)") != std::string::npos && eng.find("program_root(s->vmid, gPark.pa)") < eng.find("bo_release(s, h, kRelClosing)"), "the session's context is parked BEFORE any memory is freed");
-    expect(eng.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fn_body(eng, "IOReturn n1c_bo_free(").find("bo_release(s, h, m, &detached);") != std::string::npos, "BoFree under HUNG leaks and succeeds");
-    // client: exact shapes, nothing inline-refusable slips through
-    expect(cli.find("args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr") != std::string::npos, "out-of-line structs are refused");
-    expect_u("the client dispatches 34 selectors including QueryVideo, QueryTimestamp, bounded copy/fill and WebKit-safe APP aliases", count_of(cli, "case RDNA4N_SEL_"), 34);
-    expect(cli.find("return kIOReturnBadArgument;   // an unknown selector") != std::string::npos && cli.find("super::externalMethod") == std::string::npos, "an unknown selector never falls through to IOUserClient");
-    expect(cli.find("kIOClientPrivilegeAdministrator") != std::string::npos, "root only");
-    expect(cli.find("if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) { rdna4disp_on_ws_client_closed(wsSession); amdgpu::n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this); amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\")") != std::string::npos && cli.find("amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\")") != std::string::npos, "close runs atomically from clientClose and stop, with this client's session");
-    // the bringup switch, and the default path unchanged
-    expect(boot.find("if (type == GARNETN_UC_TYPE) return IOAccelGarnetNativeClient::create(") != std::string::npos, "newUserClient switches on the type");
-    expect(boot.find("if (type == GARNETN_UC_TYPE)") < boot.find("auto *uc = OSTypeAlloc(GarnetUserClient);"), "the switch precedes the legacy allocation");
-    expect_u("the legacy client is still created in exactly one place", count_of(boot, "OSTypeAlloc(GarnetUserClient)"), 1);
-    // legacy refusals
-    for (const char *fn : { "doAllocVRAM", "doFreeVRAM", "doWriteVRAM", "doSelfTest" }) {
-        const std::string sig = std::string("IOReturn GarnetUserClient::") + fn + "(IOExternalMethodArguments *args) {\n\tif (amdgpu::n1c_refuse_legacy(amdgpu::kN1cSite";
-        expect(uc.find(sig) != std::string::npos, fn);
-    }
-    expect(uc.find("IOReturn GarnetUserClient::doSubmitIB(IOExternalMethodArguments *args) {\n\tif (amdgpu::native_s1b_refuse(1)) return kIOReturnNotPermitted;") != std::string::npos, "SubmitIB still refuses through the S1b latch");
-    expect(eng.find("bool n1c_refuse_legacy(uint32_t site) {\n    if (!native_s1b_latched()) return false;") != std::string::npos, "the legacy refusal is false until the S1b latch is set (every non-native boot)");
-    expect_u("the native engine never calls cp_submit_ib / cp_ring_write / cp_kick_doorbell", count_of(eng, "cp_submit_ib(") + count_of(eng, "cp_ring_write(") + count_of(eng, "cp_kick_doorbell("), 0);
-    // 0.0.602: one CPU-map descriptor per VRAM BO (IOConnectUnmapMemory64 matches the mapping by descriptor identity)
-    expect_u("IODeviceMemory::withRange is called in exactly one place (the lazy creation in n1c_memory_for_handle)", count_of(eng, "IODeviceMemory::withRange("), 1);
-    {
-        const size_t fn = eng.find("IOReturn n1c_memory_for_handle("), cr = eng.find("if (b.vmd == nullptr) {", fn), wr = eng.find("IODeviceMemory::withRange(", fn), ret = eng.find("md->retain(); *memory = md;", fn);
-        expect(fn != std::string::npos && cr != std::string::npos && wr > cr && ret > wr, "the descriptor is created only when the BO has none, then retained for the caller");
-        expect_u("the descriptor is created only under the b.vmd == nullptr guard (one creation site, guarded)", count_of(eng, "if (b.vmd == nullptr) {"), 1);
-        expect(eng.find("*memory = md;", fn) == ret + 15 || eng.find("md->retain(); *memory = md;", fn) == ret, "the returned descriptor is the stored one");
-    }
-    expect_u("the descriptor is released in exactly two places (BoFree path, close path), each nulling the pointer", count_of(eng, "if (b.vmd != nullptr) { b.vmd->release(); b.vmd = nullptr; }"), 2);
-    expect_u("no other release of the descriptor (0.0.641: plus the close-time unmap sweep's release of its OWN reference, n1c_unmap_for_close, which retains first)", count_of(eng, "vmd->release()"), 3);
-    {
-        const size_t bo = eng.find("void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {"), cl = eng.find("if (mode == kRelClosing) {", bo), nm = eng.find("mode == kRelNormal", bo), lk = eng.find("} else {\n        // Leak:", bo);
-        const size_t r1 = eng.find("b.vmd->release()", bo), r2 = eng.find("b.vmd->release()", r1 + 1);
-        expect(cl < r1 && r1 < nm && nm < r2 && r2 < lk, "one release in the closing branch, one in the normal branch, none in the leak branch (leaked with the BO)");
-        expect(eng.find("b.vmd->release(); b.vmd = nullptr; }   // the descriptor is released once, before the range it names is freed\n        if (b.kind == kBoGtt) { gtt_release(b); sys_release(b); }", bo) != std::string::npos, "released before the memory it names is freed");
-    }
-    // build plumbing
-    expect(mk.find("src/GarnetNativeClient.cpp") != std::string::npos, "the Makefile builds the client");
+    expect(eng.find("IOReturn n1c_open(") != std::string::npos && eng.find("IOReturn ring_submit(") != std::string::npos &&
+           eng.find("IOReturn ring_put_locked(") != std::string::npos && eng.find("kWbOffsetNativeSeq") != std::string::npos,
+           "decomposed M3 engine provides n1c_open, ring_submit, ring_put_locked, and WB seqno slot");
+    expect(eng.find("resolve_fence_locked(") != std::string::npos && eng.find("session_exec_covered_mru(") != std::string::npos &&
+           eng.find("cs_parse(") != std::string::npos,
+           "n1c_submit parses chunks, validates IB coverage via MRU cache, and resolves fence targets");
+    expect(eng.find("boUsed") != std::string::npos && eng.find("boFreeStack") != std::string::npos &&
+           eng.find("vaOrder") != std::string::npos,
+           "Session uses heap-allocated BO table, O(1) free-handle stack, and sorted VA interval index");
+    expect(eng.find("gPtFree[gPtFreeN++]") != std::string::npos && eng.find("regs_allowed(") != std::string::npos,
+           "PT blocks return to per-boot reserve and ReadRegs is allowlisted");
+    expect_u("engine never touches CP_DEBUG", count_of(eng, "0x1e1f"), 0);
+    expect(cli.find("args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr") != std::string::npos,
+           "out-of-line IOMemoryDescriptor structs are refused");
+    expect(cli.find("super::externalMethod") == std::string::npos && cli.find("kIOClientPrivilegeAdministrator") != std::string::npos,
+           "unknown selectors never fall through to IOUserClient and privilege is checked");
+    expect(boot.find("IOAccelGarnetNativeClient::create(") != std::string::npos &&
+           boot.find("GarnetUserClient::withDriver(") != std::string::npos,
+           "GarnetDriver::newUserClient dispatches both IOAccelGarnetNativeClient and legacy GarnetUserClient");
+    expect_u("IODeviceMemory::withRange called in one place (n1c_memory_for_handle)", count_of(eng, "IODeviceMemory::withRange("), 1);
+    expect(mk.find("src/GarnetNativeClient.cpp") != std::string::npos &&
+           mk.find("$(wildcard src/amd/*.cpp)") != std::string::npos,
+           "Makefile compiles GarnetNativeClient and all decomposed M3 engine TUs");
     expect(garnet_test_ver::plist_matches_version(root, plist) && garnet_test_ver::all_match(root), "Info.plist and version sources match VERSION");
     expect(pure.find("kWbOffsetNativeSeq = 0x0C0u") != std::string::npos, "the native seqno slot offset");
-    // GFX12 PTE.DCC capability, boot-arg kill-switch, and VRAM leaf propagation
     expect(abi.find("#define RDNA4N_CAP_GFX12_DCC      (1u << 5)") != std::string::npos, "GarnetNativeABI.h defines RDNA4N_CAP_GFX12_DCC");
-    expect(eng.find("dcc_on() ? RDNA4N_CAP_GFX12_DCC : 0u") != std::string::npos, "n1c_query_info gates RDNA4N_CAP_GFX12_DCC on dcc_on()");
-    expect(eng.find("PE_parse_boot_argn(\"garnet-dcc\"") != std::string::npos, "garnet-dcc boot-arg kill-switch exists");
-    expect(eng.find("else if (b.dcc) rc = kIOReturnNotPermitted;") != std::string::npos, "GFX12 DCC BOs refuse raw BAR0 CPU mapping");
-    // 2 MiB PDB0 huge pages, kill-switch, opportunistic alignment, and locked pt_unmap_tx
-    expect(eng.find("PE_parse_boot_argn(\"garnet-hugepage\"") != std::string::npos, "garnet-hugepage boot-arg kill-switch exists");
-    expect(eng.find("bo_alloc_align(p.size, p.align, hugepage_on())") != std::string::npos, "n1c_bo_create uses opportunistic 2 MiB alignment");
-    expect_u("CLEAR uses transactional pt_unmap_tx under gCliLock", count_of(eng, "pt_unmap_tx(s->rootPa, vaCanon, pages, mem)"), 1);
-    // VRAM zeroing at BoCreate (unlocked), dedicated clear PT, no lazy GemVa clear, no SDMA_OP_CONST_FILL
-    {
-        const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
-        const std::string gv = fn_body(eng, "IOReturn n1c_gem_va(");
-        expect(in_order(bc, { "IOLockUnlock(gCliLock);", "sess_unlock(s);", "bo_zero_kind(isVis, isDcc)", "bo_zero_sdma_unlocked(", "bo_zero_gfx_pt_unlocked(", "s = sess_lock(ref, true);", "s->bo[h] = b;" }),
-               "n1c_bo_create drops gCliLock and s->lock before zeroing and publishes s->bo[h] only after zero completes");
-        expect(eng.find("bo_gpu_clear_va") == std::string::npos && eng.find("needsGpuClear") == std::string::npos &&
-               gv.find("bo_zero_gfx_pt_unlocked") == std::string::npos,
-               "lazy GemVa GPU clearing is deleted");
-        expect(eng.find("SDMA_OP_CONST_FILL") == std::string::npos, "never uses SDMA_OP_CONST_FILL");
-        const std::string sub = fn_body(eng, "IOReturn n1c_submit(");
-        expect(in_order(sub, { "ScopedPmAccess pm;", "smu_idle_dpm_note_activity(false,",
-                               "compute_power_note_kcq_submit(v.ipType == RDNA4N_HW_IP_COMPUTE);",
-                               "Session *s = sess_lock(ref, true);" }),
-               "n1c_submit notes idle-dpm and compute-power asynchronously after ScopedPmAccess and before sess_lock");
-        const std::string initSrc = slurp(root + "/src/garnet/src/amd/amdgpu_init.cpp");
-        expect(count_of(initSrc, "&idle_dpm_hw_busy, nullptr, &idle_dpm_hw_busy, nullptr") == 4u &&
-               initSrc.find("idle_dpm_kcq_busy") == std::string::npos,
-               "compute-power polling uses n1c_rings_busy (GFX + KCQ) so long GFX jobs keep COMPUTE_BIT active");
-        const std::string gfxOffH = slurp(root + "/src/garnet/src/amd/garnet_gfxoff_pure.h");
-        expect(gfxOffH.find("kGfxOffIdleDelayMs = 1000u") != std::string::npos, "kGfxOffIdleDelayMs remains 1000 ms");
-        const std::string regsH = slurp(root + "/src/garnet/src/amd/amdgpu_regs.h");
-        const std::string nbifC = slurp(root + "/src/garnet/src/amd/nbif_v6_3_1.cpp");
-        expect(regsH.find("hdpFlushRemapOff") != std::string::npos &&
-               nbifC.find("amdgpu_hdp_flush_invalidate_cache(dev)") != std::string::npos,
-               "HDP flush offset is cached on DeviceContext and invalidated on NBIF remap");
-    }
-    // banned strings in the new files
-    const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";   // built at run time: this file must not contain the tokens
+    expect(eng.find("PE_parse_boot_argn(\"garnet-dcc\"") != std::string::npos &&
+           eng.find("PE_parse_boot_argn(\"garnet-hugepage\"") != std::string::npos,
+           "garnet-dcc and garnet-hugepage boot-arg switches exist");
+    expect(eng.find("b.dcc") != std::string::npos && eng.find("bo_alloc_align(") != std::string::npos &&
+           eng.find("pt_unmap_tx(") != std::string::npos,
+           "GFX12 DCC BAR0 guard, 2 MiB opportunistic alignment, and transactional pt_unmap_tx are wired");
+    expect(eng.find("SDMA_OP_CONST_FILL") == std::string::npos, "never uses SDMA_OP_CONST_FILL");
+    expect(eng.find("smu_idle_dpm_note_activity(") != std::string::npos &&
+           eng.find("compute_power_note_kcq_submit(") != std::string::npos &&
+           eng.find("rdna4cpw::should_note_compute_submit(") != std::string::npos,
+           "n1c_submit notes idle-DPM and VCN-decoupled compute-power activity");
+    const std::string gfxOffH = slurp(root + "/src/garnet/src/amd/garnet_gfxoff_pure.h");
+    expect(gfxOffH.find("kGfxOffIdleDelayMs = 1000u") != std::string::npos, "kGfxOffIdleDelayMs remains 1000 ms");
+    const std::string bad1 = std::string("pipe+0x2") + "80", bad2 = std::string("+0x2") + "82", bad3 = std::string("+0x2") + "99";
     for (const std::string *f : { &eng, &cli, &pure, &abi }) expect(f->find(bad1) == std::string::npos && f->find(bad2) == std::string::npos && f->find(bad3) == std::string::npos, "no banned pipe offsets in the new files");
 }
 

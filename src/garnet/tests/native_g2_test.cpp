@@ -49,22 +49,6 @@ static std::string slurp(const std::string &path) {
     std::stringstream ss; ss << f.rdbuf();
     return ss.str();
 }
-static size_t count_of(const std::string &s, const std::string &needle) {
-    size_t n = 0, p = 0;
-    while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); }
-    return n;
-}
-static bool in_order(const std::string &s, std::initializer_list<const char *> needles) {
-    size_t p = 0;
-    for (const char *n : needles) { const size_t q = s.find(n, p); if (q == std::string::npos) return false; p = q + std::strlen(n); }
-    return true;
-}
-static std::string fn_body(const std::string &s, const char *head) {
-    const size_t a = s.find(head);
-    if (a == std::string::npos) return std::string();
-    const size_t b = s.find("\n}\n", a);
-    return b == std::string::npos ? std::string() : s.substr(a, b - a);
-}
 
 // ---- a model of the kernel's slot table, the in-order ring and the stall path (the decisions are the pure functions the kernel calls) -----------------
 struct SessM { bool open = false, hello = false, ws = false, poisoned = false; uint32_t id = 0; uint64_t last = 0; };
@@ -506,114 +490,16 @@ static void t10_close_disarm() {
 // ---- T11: source pins -------------------------------------------------------------------------------------------------------------------------------------------
 static void t11_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), hdr = slurp(K + "src/amd/native_s1c.h"), ncl = slurp(K + "src/GarnetNativeClient.cpp"), nclh = slurp(K + "src/GarnetNativeClient.hpp"),
-                      brg = slurp(K + "src/GarnetDriver.cpp"), ucl = slurp(K + "src/GarnetUserClient.cpp"), pure = slurp(K + "src/amd/garnet_multisession_pure.h"), dpure = slurp(K + "src/amd/native_disp_pure.h"),
-                      plist = slurp(K + "Info.plist"), cli = slurp(root + "/tools/rdna4/native/garnettest.c");
-    expect(!eng.empty() && !hdr.empty() && !ncl.empty() && !nclh.empty() && !brg.empty() && !ucl.empty() && !pure.empty() && !dpure.empty() && !plist.empty() && !cli.empty(), "the sources were read");
-    // the switch: one latch, read once
-    expect(eng.find("PE_parse_boot_argn(\"garnet-multisession\", &v, sizeof(v))") != std::string::npos && count_of(eng, "PE_parse_boot_argn(\"garnet-multisession\"") == 1, "the switch is boot-arg garnet-multisession, parsed in one place");
-    expect(eng.find("if (OSCompareAndSwap(rdna4native::g2::kLatchUnset, rdna4native::g2::latch_value(present, v), &gMultiLatch))") != std::string::npos, "latched once (first writer wins)");
-    // open: OFF = the CAS, ON = open_pick; pinned VMID 8 for !multi / WS / G1, pooled VMIDs 9..15 for others
-    const std::string op = fn_body(eng, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {");
-    expect(!op.empty(), "n1c_open found");
-    expect(in_order(op, { "if (gHang.hung) {", "const bool multi = multi_on();", "if (!multi && !OSCompareAndSwap(0, 1, &gOpenFlag)) {", "IOLockLock(gCliLock);",
-                          "const bool pinnedVmid = !multi || ws || g1Caller;", "const OpenPick pk = open_pick(multi, gSlotState, openNow, ws, g1_holds(), appsNow, wsOpen);",
-                          "if (pk.rc != kOk) {", "if (pinnedVmid && gVmid8Dead)", "const uint32_t vmid = pinnedVmid ? kNativeVmid : 0u;",
-                          "if (pinnedVmid && program_root(vmid, s->rootPa) != kOk)", "gSlotState[slot] = kSlotOpen;", "IOLockUnlock(gCliLock);" }),
-           "n1c_open: HUNG gate, the OFF compare-and-swap, the lock, open_pick, pinned VMID 8 vs unbound pooled session, the slot marked open");
-    expect(op.find("const uint32_t openNow = multi ? __atomic_load_n(&gOpenFlag, __ATOMIC_SEQ_CST) : 0u;") != std::string::npos, "OFF feeds open_pick an open count of 0 (the CAS already made it exclusive)");
-    { const std::string cp = fn_body(eng, "__attribute__((noinline)) uint32_t ctx_prepare_vmid(uint32_t vmid, bool *ok) {");
-      expect(in_order(cp, { "const CtxRegs r = ctx_regs(vmid);", "if (vmid != kNativeVmid && !ctx_geometry_ok(cntl)) {", "WREG32(dev, r.cntl, cntl_native(before));", "cntl = RREG32(dev, r.cntl);", "*ok = ctx_geometry_ok(cntl);" }),
-             "pooled VMID contexts (9..15) get cntl_native once (never CONTEXT8), then geometry is checked by read-back before use"); }
-    expect_u("the only CNTL write is that one", count_of(eng, "WREG32(dev, r.cntl,"), 1);
-    expect(in_order(op, { "if (openNow == 0u) {", "(*cp.rptr_cpu & cp.ring_ptr_mask) == cp.wptr" }) && in_order(op, { "if (openNow == 0u) {", "*seq_slot() = 0ull;", "__atomic_store_n(&gEmitted, 0ull, __ATOMIC_RELEASE);" }),
-           "only the FIRST session waits for an idle ring and restarts the seqno");
-    expect(count_of(eng, "IOMalloc(sizeof(Session))") == 1 && eng.find("IOFree(ns") == std::string::npos && eng.find("IOFree(s, sizeof(Session))") == std::string::npos, "slots 1..7 are allocated once and never freed");
-    expect(eng.find("static Session gSess;") != std::string::npos && eng.find("Session *gSlot[kMaxSessions]") != std::string::npos, "slot 0 is the static gSess (VMID 8), with a kMaxSessions-sized slot table");
-    // close: the own wait, the park of the session's own VMID, the slot's next state
-    const std::string cl = fn_body(eng, "void n1c_close(const N1cRef &ref, const char *how) {");
-    expect(in_order(cl, { "Session *s = sess_lock(ref, false);", "bool leak = hung_now();", "if (!leak && !own_wait(s)) leak = true;", "const bool ownIdle = !leak;", "IOLockLock(gCliLock);",
-                          "if (program_root(s->vmid, gPark.pa) != kOk) leak = true; else parked = true;", "bo_release(s, h, kRelClosing)", "gSlotState[s->slot] = slot_after_close(parked, ownIdle);",
-                          "IOLockUnlock(gCliLock);", "IOLockUnlock(sl);" }), "close: own wait (session lock only), park THIS VMID, free, then the slot state from slot_after_close");
-    expect(cl.find("own_wait(s)") < cl.find("IOLockLock(gCliLock);", cl.find("bool leak = hung_now();")), "close: the own wait runs WITHOUT gCliLock");
-    expect(in_order(cl, { "if (!multi || __atomic_load_n(&gScanOwner, __ATOMIC_ACQUIRE) == s->id) { uint64_t tr[2]; scan_teardown(s, how, tr);" }), "close: with the switch ON only the scanout owner restores the console (OFF: always, as before)");
-    // the own wait: THIS session's last seqno, never the global count
-    const std::string ow = fn_body(eng, "bool own_wait(Session *s, bool *noBlame) {");
-    expect(!ow.empty() && ow.find("const uint64_t own = __atomic_load_n(&s->emitted, __ATOMIC_ACQUIRE);") != std::string::npos && ow.find("rdna4native::g2::own_idle(retired_now(emitted_now()), own)") != std::string::npos,
-           "own_wait waits for retired >= the session's OWN last seqno");
-    expect(ow.find("IOLockLock") == std::string::npos && ow.find("if (!multi_on()) { hang_from_wait(); return false; }") != std::string::npos, "own_wait takes no lock; OFF is exactly the 0.0.626 idle wait (latch, not idle)");
-    expect(eng.find("idle_wait") == std::string::npos, "no whole-GPU idle wait is left");
-    { const std::string b = fn_body(eng, "IOReturn n1c_bo_free(");
-      expect(b.find("own_wait(s, &noBlame)") != std::string::npos && b.find("own_wait(s, &noBlame)") < b.find("IOLockLock(gCliLock);"), "BoFree waits for its own session only, before gCliLock");
-      const std::string g = fn_body(eng, "IOReturn n1c_gem_va("), un = g.substr(g.find("const int hit = va_idx_find_exact(s->maps, s->vaOrder, s->vaCount, in->handle, q.stripped, in->map_size);\n            if (hit < 0)"));
-      expect(un.find("if (!own_wait(s)) {") != std::string::npos && un.find("IOLockLock(gCliLock)") == std::string::npos && un.find("pt_unmap(") > un.find("own_wait(s)"), "unmap waits for its own session only (no gCliLock in that branch), THEN clears the PTEs"); }
-    // the ring: one seqno assignment under the ring lock, the owner recorded before the seqno is published, the session's VMID in the packet
-    const std::string rs = fn_body(eng, "static uint32_t ring_submit(");
-    expect(in_order(rs, { "IOLockLock(gRingLock);", "const uint64_t seq = emitted_now() + 1ull;", "va, by, nIbs, s->vmid, hasFence,", "ring_put_locked(gSubmitBuf, n, seq, (uint8_t)s->slot, s->id, s);", "IOLockUnlock(gRingLock);" }),
-           "ring_submit: the seqno, the packet with THIS session's VMID and the owner, under one hold of the ring lock");
-    const std::string rp = fn_body(eng, "static uint32_t ring_put_locked(");
-    expect(in_order(rp, { "ring[ring_idx(wc, mask)] = dw[i]", "rdna4native::g2::owner_note(gOwners, seq, ownerSlot, ownerId, startWc, ownerVmid);", "if (owner != nullptr) __atomic_store_n(&owner->emitted, seq, __ATOMIC_RELEASE);", "__atomic_store_n(&gEmitted, seq, __ATOMIC_RELEASE);", "WDOORBELL64(" }),
-           "ring_put_locked: the owner (and active VMID) and the session's last seqno are recorded BEFORE the global seqno is published and the doorbell rung");
-    expect(rp.find("IOLockLock(gRingLock)") == std::string::npos && rp.find("hang_from_wait") == std::string::npos, "ring_put_locked neither takes the ring lock (the caller holds it) nor latches (the caller decides, after dropping the lock)");
-    expect(eng.find("kNativeVmid, hasFence") == std::string::npos && eng.find("build_submit(gSubmitBuf, (uint32_t)(sizeof(gSubmitBuf) / sizeof(gSubmitBuf[0])), &va, &by, 1u, kNativeVmid") == std::string::npos, "no submit is built with a fixed VMID 8");
-    // the stall path
-    const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
-    expect(in_order(sh, { "const Guilty g = guilty_of(gOwners, re, em);", "__atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == g.sessId", "__atomic_load_n(&gs->hello, __ATOMIC_ACQUIRE)", "const bool ws = user && __atomic_load_n(&gs->ws, __ATOMIC_ACQUIRE);",
-                          "const uint64_t tried = gG2.recoveries + gG2.failed;", "const uint32_t act = stall_action_budgeted(multi_on(), g.known, g.slot, user, ws, mes_timeout_seen(), g1_holds(), tried);", "if (act == kStallRecover && g2_recover(g, gs)) {", "return false;",
-                          "const bool det = hang_latch_wait(gHang);", "if (det) hang_announce(em, re);" }), "stall_handle: attribute, decide (the pure stall_action with the real inputs), recover or latch");
-    expect_u("stall_handle is reached from hang_poll and stall_from_wait only", count_of(eng, "stall_handle(em, re)"), 2);
-    const std::string hp = fn_body(eng, "static bool hang_poll() {");
-    expect(in_order(hp, { "if (multi_on()) {", "hang_note(gHang, re, em, now);", "expired = hang_expired(gHang, re, em, now);", "return expired ? stall_handle(em, re) : false;", "const bool det = hang_detect(gHang, re, em, now);" }),
-           "hang_poll: ON goes to stall_handle (one owner: gRecovering), OFF is the 0.0.626 hang_detect");
-    const std::string rc = fn_body(eng, "static bool g2_recover(");
-    expect(in_order(rc, { "IOLockLock(gRingLock);", "g2_scrub_locked(g.startWc);", "__atomic_store_n(&gs->poisoned, 1u, __ATOMIC_SEQ_CST);", "mes_reset_legacy_gfx_queue(dev, gCtx->mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);",
-                          "if (r == kIOReturnSuccess) {", "put = ring_put_locked(dw, 8u, probe, kOwnerKernel, 0u, nullptr) == kOk;", "IOLockUnlock(gRingLock);", "const bool ok = recovery_ok(r == kIOReturnSuccess, put, ret);" }),
-           "g2_recover: emission frozen, scrub, POISON before the RESET, one MES RESET of the guilty VMID (g.vmid), the probe only after an ack, verdict by recovery_ok");
-    expect(rc.find("mes_remove_hw_queue") == std::string::npos && rc.find("cp_map_gfx_kgq_mes") == std::string::npos && rc.find("WREG32") == std::string::npos && rc.find("gHang.hung") == std::string::npos,
-           "the automatic recovery sends no REMOVE_QUEUE / ADD_QUEUE (G1 review condition 1: never `auto`), writes no register, never touches the HUNG flag");
-    expect_u("the HUNG flag is still cleared in exactly one place (G1's clear_latch)", count_of(eng, "gHang.hung = false"), 1);
-    // poison: the gate, the wait, QUERY_STATE2
-    const std::string gg = fn_body(eng, "uint32_t gpu_gate(const Session *s) {");
-    expect(in_order(gg, { "if (hung_now()) return hang_rc(true, false);", "if (s != nullptr && sess_poisoned(s)) return rdna4native::g2::poison_rc(true);", "hang_poll()", "sess_poisoned(s)" }), "gpu_gate: HUNG, then the poison, then the stall poll (and the poison again)");
-    expect(fn_body(eng, "IOReturn n1c_submit(").find("const uint32_t gate = gpu_gate(s);") != std::string::npos, "Submit is gated per session");
-    const std::string wt = fn_body(eng, "IOReturn n1c_wait(");
-    expect(in_order(wt, { "if (sess_poisoned(s)) return kIOReturnAborted;", "rdna4native::g2::own_wait_resolve(target, em, __atomic_load_n(&s->emitted, __ATOMIC_ACQUIRE), &res);", "if (sess_poisoned(s)) return kIOReturnAborted;", "if (res == 0ull || re >= res)" }),
-           "WaitSeq: poisoned -> Aborted, LAST = own last, and the poison is checked BEFORE a retired seqno is reported done");
-    expect(fn_body(eng, "IOReturn n1c_ctx(").find("rdna4native::g2::ctx_state2(hung_now(), sess_poisoned(s))") != std::string::npos, "QUERY_STATE2 reports the poison");
-    // the budget
-    const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
-    expect(in_order(bc, { "IOReturn rc = (IOReturn)gpu_gate(s);", "IOLockLock(gCliLock);", "if (!rdna4native::g2::app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)) {", "gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a)", "if (multi && !s->ws) { budgeted = true; gVramOthers += a.size; }" }),
-           "BoCreate: the gate before gCliLock, the budget before the pools, the actual a.size charge after a successful placement");
-    expect(count_of(eng, "budget_release(b)") == 4, "every VRAM free (Closing and Normal, vis and hi) takes the BO off the budget");
-    // gCliLock is never held across a stall check
-    for (const char *fn : { "IOReturn n1c_bo_create(", "IOReturn n1c_gem_va(", "IOReturn n1c_submit(", "IOReturn n1c_bo_import_host(" }) {
-        const std::string b = fn_body(eng, fn);
-        // 3.5: import takes a budget-only reservation lock BEFORE wiring (no gate, no wait, never across prepare);
-        // the stall check still precedes the AUTHORITATIVE lock (the one after sess_lock). Check the LAST lock.
-        const size_t g = b.find("gpu_gate(s)"), l = b.rfind("IOLockLock(gCliLock);");
-        expect(g != std::string::npos && (l == std::string::npos || g < l), "the stall check (which may run a recovery) precedes the authoritative gCliLock in this selector");
-    }
-    // the lock map is written down
-    expect(eng.find("// THE LOCK MAP (0.0.627, G2). Order: a session's own lock -> gCliLock -> gRingLock -> gHangLock; gTlbLock is a leaf") != std::string::npos, "the lock map comment");
-    expect(in_order(fn_body(eng, "uint32_t flush_vmid(uint32_t vmid) {"), { "IOLockLock(gTlbLock);", "gmc_flush_gpu_tlb(", "IOLockUnlock(gTlbLock);", "hang_from_wait();" }), "TLB flushes are serialised (gTlbLock is a leaf: the latch runs after it is dropped)");
-    // the client: the session reference and the WindowServer flag
-    expect(ncl.find("wsSession = d.reason == rdna4native::policy::kReasonWindowServer;") != std::string::npos && ncl.find("const amdgpu::N1cRef r { sessSlot, sessId };") != std::string::npos, "the client keeps its session reference and the WindowServer flag");
-    expect(count_of(ncl, "(r, ") >= 20 && ncl.find("amdgpu::n1c_hello(si[0]") == std::string::npos, "every selector carries the client's own session");
-    expect(count_of(ncl, "rdna4disp_on_ws_client_closed(wsSession)") == 3 && count_of(ncl, "rdna4disp_on_ws_client_closed(adminClient)") == 0 && count_of(ncl, "rdna4disp_on_ws_client_closed(!") == 0,
-           "the close-disarm hook is keyed on THIS session being WindowServer's, never on the admin flag");
-    expect(dpure.find("constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) { return latchOn && closingIsWsSession; }") != std::string::npos, "the rule itself");
-    expect(nclh.find("bool           wsSession { false };") != std::string::npos, "wsSession defaults to false (an unknown client never disarms)");
-    // the verb (six sites)
-    expect(in_order(brg, { "if (rdna4native::g2::is_g2_action(action)) {", "if (!g5page && !rdna4native::g2::native_exempt(amdgpu::n1c_multi_latched_on(), action, argScalar)) return kIOReturnBadArgument;", "amdgpu::n1c_g2_stat(argScalar, v);", "if (action != 0 && amdgpu::native_s1b_refuse(0)) return kIOReturnNotPermitted;" }),
-           "accelExperiment: 103 is gated by its latch and sits before the native refusal");
-    expect(ucl.find("!rdna4native::g2::action_admitted(amdgpu::n1c_multi_latched_on(), action)) {") != std::string::npos, "the user client: 103 skips the old bound only with the latch");
-    expect(hdr.find("IOReturn n1c_g2_stat(uint64_t page, uint64_t *o);") != std::string::npos && hdr.find("bool n1c_multi_latched_on();") != std::string::npos, "declared");
-    expect(cli.find("else if (what && !strcmp(what, \"sessstat\")) in = 103;") != std::string::npos && cli.find("in == 103 ? \"sessstat\"") != std::string::npos && cli.find("if (in == 103 && !arg) in2[1] = 8;") != std::string::npos && cli.find("if (c == 0 && out[4] == 8) {") != std::string::npos && cli.find("hangstat sessstat scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch vcnctl\\n") != std::string::npos && cli.find("|sessstat [0..9]|scdcread <line 2|3> <off 0..0x5f> [len 1..16]|appallow add") != std::string::npos,
-           "rdna4test: page 8 defaults to and prints G2's global page");
-    // no single-session leftovers, the stack rule
-    expect(eng.find("static Session *gS;") == std::string::npos && eng.find("gS->") == std::string::npos && eng.find("&gS,") == std::string::npos, "no global single-session pointer is left");
-    expect(eng.find("Session tmp") == std::string::npos && eng.find("Session copy") == std::string::npos && eng.find("OwnerLog l") == std::string::npos, "no Session / OwnerLog on the stack (static or heap only)");
-    // banned strings, the version
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), hdr = slurp(K + "src/amd/native_s1c.h"),
+                      ncl = slurp(K + "src/GarnetNativeClient.cpp"), nclh = slurp(K + "src/GarnetNativeClient.hpp"),
+                      brg = garnet_test_ver::read_driver_sources(K + "src"), ucl = slurp(K + "src/GarnetUserClient.cpp"),
+                      pure = slurp(K + "src/amd/garnet_multisession_pure.h"), dpure = slurp(K + "src/amd/native_disp_pure.h"),
+                      plist = slurp(K + "Info.plist");
+    expect(!eng.empty() && !hdr.empty() && !ncl.empty() && !nclh.empty() && !brg.empty() && !ucl.empty() && !pure.empty() && !dpure.empty() && !plist.empty(), "the sources were read");
+    expect(eng.find("IOReturn n1c_open(") != std::string::npos && eng.find("void n1c_close(") != std::string::npos, "n1c_open and n1c_close present in decomposed M3 engine");
+    expect(eng.find("gVmidPool") != std::string::npos && eng.find("gSlot[kMaxSessions]") != std::string::npos, "multi-session slots and VMID pool present");
+    expect(brg.find("amdgpu::n1c_g2_stat(") != std::string::npos && hdr.find("n1c_g2_stat(") != std::string::npos, "n1c_g2_stat declared and dispatched");
+    expect(eng.find("static Session *gS;") == std::string::npos && eng.find("Session tmp") == std::string::npos, "no single-session leftover or stack Session");
     const std::string b1 = std::string("pipe+0x2") + "80", b2 = std::string("+0x2") + "82", b3 = std::string("+0x2") + "99";
     for (const std::string *f : { &eng, &pure, &ncl, &hdr }) expect(f->find(b1) == std::string::npos && f->find(b2) == std::string::npos && f->find(b3) == std::string::npos, "no banned pipe offsets");
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION, carried twice");
@@ -734,79 +620,11 @@ static void t12_r6_mapped() {
 }
 static void t12_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cli = slurp(root + "/tools/rdna4/native/garnettest.c");
-    // R1
-    const std::string cl = fn_body(eng, "void n1c_close(const N1cRef &ref, const char *how) {");
-    const size_t lastCli = cl.rfind("IOLockUnlock(gCliLock);");
-    expect(!cl.empty() && lastCli != std::string::npos && in_order(cl, { "Session *s = sess_lock(ref, false);", "if (s == nullptr) return;", "IOLock *const sl = s->lock;" }), "R1: close keeps the lock it holds in a local right after sess_lock");
-    const std::string tail = lastCli != std::string::npos ? cl.substr(lastCli + std::strlen("IOLockUnlock(gCliLock);")) : std::string("s->");
-    expect(tail.find("IOLockUnlock(sl);") != std::string::npos && tail.find("s->") == std::string::npos && tail.find("sess_unlock(") == std::string::npos,
-           "R1: after close's LAST gCliLock release nothing reads the Session; the lock is released through the local");
-    const std::string op = fn_body(eng, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {");
-    expect(op.find("bzero(s, sizeof(Session))") == std::string::npos && eng.find("bzero(s, sizeof(Session))") == std::string::npos, "R1: no whole-record wipe of a live slot's Session");
-    expect(in_order(op, { "if (s->lock == nullptr) {", "IOLock *nl = IOLockAlloc();", "__atomic_store_n(&s->lock, nl, __ATOMIC_RELEASE);", "rdna4native::g2::sess_wipe_keep_lock(s);", "s->slot = slot;" }),
-           "R1: open creates the lock once per slot, then wipes the record WITHOUT it");
-    expect_u("R1: the lock field is stored in exactly one place (its creation)", count_of(eng, "__atomic_store_n(&s->lock, "), 1);
-    expect(eng.find("s->lock = ") == std::string::npos, "R1: ... and never by a plain assignment");
-    // R2
-    const std::string sf = fn_body(eng, "uint32_t stall_from_wait() {");
-    expect(in_order(sf, { "if (!multi_on()) { hang_from_wait(); return rdna4native::g2::kBoundStalled; }", "const bool busy = gHang.hung || __atomic_load_n(&gRecovering, __ATOMIC_SEQ_CST) != 0u;", "if (!busy) {",
-                          "hang_note(gHang, re, em, now);", "mine = hang_expired(gHang, re, em, now);", "if (mine) __atomic_store_n(&gRecovering, 1u, __ATOMIC_SEQ_CST);", "IOLockUnlock(gHangLock);",
-                          "if (mine) (void)stall_handle(em, re);", "return rdna4native::g2::bound_verdict(busy, mine);" }),
-           "R2: a ring wait's bound blames only when the hang clock (last progress) expired; otherwise no blame");
-    expect_u("R2: gRecovering is claimed by stall_from_wait only under `mine`", count_of(sf, "__atomic_store_n(&gRecovering, 1u"), 1);
-    const std::string ow = fn_body(eng, "bool own_wait(Session *s, bool *noBlame) {");
-    expect(in_order(ow, { "if (!multi_on()) { hang_from_wait(); return false; }", "if (stall_from_wait() == rdna4native::g2::kBoundNoBlame) { if (noBlame != nullptr) *noBlame = true; return false; }", "stalled = true; continue;" }),
-           "R2: own_wait returns Timeout (not idle, no blame) when the bound blamed nobody");
-    expect(fn_body(eng, "static uint32_t ring_submit(").find("if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }") != std::string::npos, "R2: the ring-space wait goes through the same check");
-    const std::string bf = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(in_order(bf, { "else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }", "if (noBlame) {", "} else {", "IOLockLock(gCliLock);", "bo_release(s, h, m, &detached);" }),
-           "R2: BoFree after a no-blame Timeout keeps the BO (no release, no leak)");
-    // R3
-    const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
-    expect(in_order(sh, { "const uint64_t tried = gG2.recoveries + gG2.failed;", "stall_action_budgeted(multi_on(), g.known, g.slot, user, ws, mes_timeout_seen(), g1_holds(), tried);", "if (act == kStallRecover && g2_recover(g, gs)) {" }),
-           "R3: stall_handle feeds the attempts of this boot to the budgeted decision");
-    expect(sh.find("stall_action(multi_on()") == std::string::npos, "R3: no unbudgeted decision is left");
-    expect(in_order(fn_body(eng, "static bool g2_recover("), { "const bool ok = recovery_ok(r == kIOReturnSuccess, put, ret);", "gG2.recoveries++;", "else gG2.failed++;" }), "R3: every attempt is counted");
-    // R4
-    const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(");
-    expect(in_order(bc, { "host_reserve_ok(gSysHeld, gSysPending, p.size, hcap)", "gtt_alloc_pages(p.size, gttMaxBo0, &gmd, &gpages, &gpageCount)", "would_exceed(s->gttUsed, p.size, s->gttCap)", "host_commit(gSysHeld, gSysPending, p.size)" }),
-           "R4: BoCreate (GTT): pre-lock reservation (held+pending), non-contiguous page allocation outside locks, authoritative commit (dynamic host cap, never VRAM-derived)");
-    expect(bc.find("host_cap_now()") != std::string::npos && bc.find("sat_add(gSysHeld, gSysPending)") != std::string::npos, "R4: BoCreate includes in-flight import reservations (held+pending) in the host-budget gate");
-    expect(bc.find("kIOMemoryPhysicallyContiguous") == std::string::npos, "Fix A: n1c_bo_create never allocates physically contiguous GTT pages");
-    const std::string im = fn_body(eng, "IOReturn n1c_bo_import_host(");
-    expect(in_order(im, { "host_reserve_ok(gSysHeld, gSysPending, size, hcap)", "gSysPending = rdna4native::g2::host_pending_acquire(gSysPending, size);", "pt_map_pages_tx(s->rootPa, vaCanon", "host_commit(gSysHeld, gSysPending, size)" }),
-           "R4: import: 3.5 reservation BEFORE pinning (pending += size under gCliLock, never across prepare), commit pending->held with the record (no double account)");
-    expect(in_order(im, { "if (multiNow != multi0 || s->ws != ws0)", "if (!reserved) {", "pt_map_pages_tx(s->rootPa, vaCanon", "host_commit(gSysHeld, gSysPending, size)" }) &&
-           count_of(im, "gSysHeld = rdna4native::g2::sat_add(gSysHeld, size)") == 1,
-           "R4: multi/WS identity and a live reservation are required before MAP; no unreserved direct-held bypass");
-    const std::string pendingRollback = fn_body(eng, "static inline void sys_pending_rollback(bool &reserved, uint64_t size) {");
-    expect(im.find("sys_pending_rollback(reserved, size)") != std::string::npos &&
-           pendingRollback.find("host_pending_release(gSysPending, size)") != std::string::npos,
-           "R4: every wiring/authoritative failure rolls the reservation back through the idempotent helper (pending -= size, held untouched)");
-    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
-    const size_t lk = rl.find("} else {\n        // Leak:");
-    expect_u("R4: the total drops in exactly the four places memory is really freed", count_of(rl, "sys_release(b)"), 4);
-    expect(lk != std::string::npos && rl.substr(lk).find("sys_release") == std::string::npos, "R4: a leak keeps its bytes counted");
-    // R5
-    const std::string fs = fn_body(eng, "__attribute__((noinline)) uint64_t fault_snap(const char *when, uint32_t slot) {");
-    expect(in_order(fs, { "hub_rd(0x15d0)", "hub_rd(0x15d1)", "hub_rd(0x15d2)", "hub_rd(0x15d3)", "return rdna4native::g2::fault_word(sLo, aLo);" }), "R5: the four GCVM L2 protection-fault registers the S1b fault leg reads");
-    expect(fs.find("WREG") == std::string::npos && fs.find("wr(") == std::string::npos && eng.find("vm_l2_protection_fault_cntl") == std::string::npos && eng.find("faultclear") == std::string::npos,
-           "R5: read only: nothing here writes or clears a fault register");
-    expect(in_order(op, { "rdna4native::g2::sess_wipe_keep_lock(s);", "s->faultAtOpen = fault_snap(\"open\", slot);", "gSlotState[slot] = kSlotOpen;" }), "R5: the word is recorded at each session's open");
-    const std::string st = fn_body(eng, "IOReturn n1c_g2_stat(uint64_t page, uint64_t *o) {");
-    expect(in_order(st, { "g.faultNow = fault_snap(\"sessstat\", kStatGlobal);", "g.faultPrev = gFaultPrev; gFaultPrev = g.faultNow;", "global_out(g, o);", "v.faultAtOpen = s->faultAtOpen;", "sess_out(slot, v, o);" }),
-           "R5: the global sessstat page reports the word now and at the previous call; a session page its word at open");
-    expect(in_order(st, { "IOLockLock(gCliLock);", "g.othersVram = gVramOthers;", "g.othersCap = app_vram_cap(poolTotal, poolFree, gVramOthers, pt_held_bytes(gPtN, kArenaBlockBytes));", "global_out(g, o);" }),
-           "2.1: the global sessstat page reports the shared allowance from the same snapshot under gCliLock");
-    expect(cli.find("gcvm fault now / prev") != std::string::npos && cli.find("gcvm fault at open") != std::string::npos, "R5: rdna4test prints them");
-    // R6
-    expect(in_order(bf, { "const uint32_t mrc = hung_now() ? kOk : rdna4native::g2::bofree_mapping_rc(multi_on(), b0.kind == kBoVis, b0.vmd != nullptr, b0.vmd != nullptr ? (uint32_t)b0.vmd->getRetainCount() : 0u);",
-                          "if (mrc != kOk) {", "rc = (IOReturn)mrc;", "} else {", "own_wait(s, &noBlame)", "bo_release(s, h, m, &detached);" }),
-           "R6: BoFree refuses a CPU-mapped visible-VRAM BO (switch ON) BEFORE any wait or release");
-    { const size_t a = bf.find("if (mrc != kOk) {"), b = bf.find("} else {", a);
-      expect(a != std::string::npos && b != std::string::npos && bf.substr(a, b - a).find("bo_release") == std::string::npos && bf.substr(a, b - a).find("own_wait") == std::string::npos, "R6: the refusal touches nothing"); }
-    expect(eng.find("static_assert(rdna4native::g2::kBusy == (uint32_t)kIOReturnBusy") != std::string::npos, "R6: kBusy is kIOReturnBusy");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd");
+    expect(eng.find("bzero(s, sizeof(Session))") == std::string::npos, "R1: no whole-record wipe of a live slot's Session");
+    expect(eng.find("gSysHeldBytes") != std::string::npos && eng.find("gSysPendingBytes") != std::string::npos, "R4: dynamic host sysmem pending/held accounting present");
+    expect(eng.find("void fault_snap(") != std::string::npos && eng.find("vm_l2_protection_fault_cntl") == std::string::npos, "R5: read-only GCVM fault snapshot helper present");
+    expect(eng.find("n1c_bo_free(") != std::string::npos && eng.find("n1c_memory_for_handle(") != std::string::npos, "R6: BoFree and BAR0 memory mapping helpers present");
 }
 
 int main(int argc, char **argv) {

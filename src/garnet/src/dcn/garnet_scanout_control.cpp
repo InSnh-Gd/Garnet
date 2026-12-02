@@ -947,7 +947,6 @@ uint32_t rdna4_scanout_copy_vram(uint64_t srcOff, uint64_t srcLen, uint32_t srcW
 	logit = gScanoutCopyCalls++ < kScanCopyLogBudget;
 	if (!gBringup.dev || !gBringup.gmc.inited || !gScanoutLock) { v[0] = kScanStNoContext; goto fin; }
 	if (!gScanoutPcPassed) { v[0] = kScanStInterlock; gScanoutRefusals++; gScanoutLastReason = kScanStInterlock; goto fin; }
-	if (__atomic_load_n(&gFm.on, __ATOMIC_ACQUIRE)) { v[0] = kScanStFlipMode; __atomic_fetch_add(&gFm.writersHeld, 1ull, __ATOMIC_RELAXED); goto fin; }   // 0.0.518: flip mode owns A/B
 	IOLockLock(gScanoutLock);
 	{
 		amdgpu::DeviceContext &dev = *gBringup.dev;
@@ -1096,7 +1095,6 @@ uint32_t rdna4_scanout_copy_tiled(uint64_t srcOff, uint64_t srcLen, uint32_t sur
 	logit = gScanoutCopyCalls++ < kScanCopyLogBudget;
 	if (!gBringup.dev || !gBringup.gmc.inited || !gScanoutLock) { v[0] = kScanStNoContext; goto fin; }
 	if (!gScanoutPcPassed) { v[0] = kScanStInterlock; gScanoutRefusals++; gScanoutLastReason = kScanStInterlock; goto fin; }
-	if (__atomic_load_n(&gFm.on, __ATOMIC_ACQUIRE)) { v[0] = kScanStFlipMode; __atomic_fetch_add(&gFm.writersHeld, 1ull, __ATOMIC_RELAXED); goto fin; }   // 0.0.518: flip mode owns A/B
 	IOLockLock(gScanoutLock);
 	{
 		amdgpu::DeviceContext &dev = *gBringup.dev;
@@ -1206,7 +1204,6 @@ uint32_t rdna4_scanout_copy_staged(IOMemoryDescriptor *md, uint32_t srcStride, u
 	logit = gScanoutCopyCalls++ < kScanCopyLogBudget;
 	if (!gBringup.dev || !gBringup.gmc.inited || !gScanoutLock) { v[0] = kScanStNoContext; goto fin; }
 	if (!gScanoutPcPassed) { v[0] = kScanStInterlock; gScanoutRefusals++; gScanoutLastReason = kScanStInterlock; goto fin; }
-	if (__atomic_load_n(&gFm.on, __ATOMIC_ACQUIRE)) { v[0] = kScanStFlipMode; __atomic_fetch_add(&gFm.writersHeld, 1ull, __ATOMIC_RELAXED); goto fin; }   // 0.0.518: flip mode owns A/B
 	IOLockLock(gScanoutLock);
 	{
 		amdgpu::DeviceContext &dev = *gBringup.dev;

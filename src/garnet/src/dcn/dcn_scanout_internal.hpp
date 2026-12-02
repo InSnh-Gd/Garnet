@@ -8,7 +8,6 @@
 #include "scanout_sdma.hpp"
 #include "dcn.hpp"
 #include "scanout_copy.h"
-#include "gfx_flipmode.h"
 #include "scanout_full.h"
 #include "scanout_verify_pure.h"
 #include "../regs.hpp"
@@ -20,8 +19,6 @@
 #include "../amd/native_display_identity.h"
 #include "../amd/sdma_gcr.h"
 #include "../amd/sdma_dcc.h"
-#include "../amd/fastcopy.h"
-#include "../amd/fastcopy89.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -52,10 +49,8 @@ extern uint32_t *gScanoutSave;
 extern uint32_t gScanoutSaveX, gScanoutSaveY, gScanoutSaveW, gScanoutSaveH;
 extern uint32_t gScanoutCopyCalls, gScanoutCopyFailLogs;
 extern volatile uint32_t gScanoutWrites;
-extern rdna4_fm gFm;
-extern IOLock *gFmLock;
 
-uint64_t fm_displayed_off(uint64_t consoleOff, uint64_t consoleLen);
+inline uint64_t fm_displayed_off(uint64_t consoleOff, uint64_t) { return consoleOff; }
 uint32_t scanout_geometry(amdgpu::DeviceContext &dev, RDNA4ScanoutGeom *g);
 uint32_t scanout_queue_check(const amdgpu::DeviceContext &dev, const amdgpu::SDMAInstance &inst,
                              uint32_t *rptrOut);

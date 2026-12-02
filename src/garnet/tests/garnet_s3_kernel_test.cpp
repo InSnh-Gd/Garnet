@@ -293,13 +293,18 @@ static void test_aborted_s3_and_runpm() {
 }
 
 static void test_source_contracts(const std::string &root) {
-    const std::string drv   = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
-    const std::string smu   = slurp(root + "/src/garnet/src/amd/smu_v14_0.cpp");
-    const std::string ip    = slurp(root + "/src/garnet/src/amd/amdgpu_ip.h");
-    const std::string init  = slurp(root + "/src/garnet/src/amd/amdgpu_init.cpp");
-    const std::string vram  = slurp(root + "/src/garnet/src/amd/garnet_vram_alloc.cpp");
-    const std::string ring  = slurp(root + "/src/garnet/src/amd/garnet_ring_submit.cpp");
-    const std::string life  = slurp(root + "/src/garnet/src/amd/garnet_s3_lifecycle.cpp");
+    const std::string srcDir = root + "/src/garnet/src";
+    const std::string drv   = slurp(srcDir + "/GarnetDriverCore.cpp") + "\n" +
+                              slurp(srcDir + "/GarnetDriverPmS3.cpp") + "\n" +
+                              slurp(srcDir + "/GarnetDriverStages.cpp");
+    const std::string smu   = slurp(srcDir + "/amd/smu_v14_0.cpp");
+    const std::string ip    = slurp(srcDir + "/amd/amdgpu_ip.h");
+    const std::string init  = slurp(srcDir + "/amd/amdgpu_init.cpp");
+    const std::string vram  = slurp(srcDir + "/amd/garnet_vram_alloc.cpp");
+    const std::string ring  = slurp(srcDir + "/amd/garnet_session_vm.cpp") + "\n" +
+                              slurp(srcDir + "/amd/garnet_ring_gfx.cpp") + "\n" +
+                              slurp(srcDir + "/amd/garnet_ring_compute.cpp");
+    const std::string life  = slurp(srcDir + "/amd/garnet_s3_lifecycle.cpp");
     const std::string accel = slurp(root + "/src/garnet-accel/src/garnet_accel_display_impl.inc");
 
     expect(ip.find("EnterBaco                  = 0x15") != std::string::npos &&
@@ -317,17 +322,17 @@ static void test_source_contracts(const std::string &root) {
            "smu_v14_0.cpp implements S3/BACO/Mode1Reset/platform_caps helpers");
     expect(drv.find("PMinit();") != std::string::npos &&
            drv.find("pciDevice->joinPMtree(this);") != std::string::npos &&
-           drv.find("registerPowerDriver(this, powerStates, 2);") != std::string::npos &&
+           drv.find("registerPowerDriver(this,") != std::string::npos &&
            drv.find("kIOPMPreventSystemSleep") != std::string::npos &&
            drv.find("\"Garnet,S3Status\"") != std::string::npos,
            "GarnetDriver wires IOKit PM preserving kIOPMPreventSystemSleep when default OFF");
     expect(drv.find("s3_restore_and_verify_pci") != std::string::npos &&
            drv.find("need_mode1_reset_on_resume") != std::string::npos &&
-           drv.find("s3PostIfNeeded()") != std::string::npos &&
+           drv.find("coldReinitAfterS3(") != std::string::npos &&
            drv.find("bringup_hw_resume") != std::string::npos &&
            drv.find("n1c_s3_restore_vram") != std::string::npos &&
            drv.find("n1c_s3_restore_contexts") != std::string::npos,
-           "GarnetDriver::handleS3Resume runs full wake restore sequence");
+           "GarnetDriver::performS3Resume runs full wake restore sequence");
     expect(init.find("bringup_hw_suspend(") != std::string::npos &&
            init.find("bringup_hw_resume(") != std::string::npos &&
            init.find("smu_prepare_mp1_for_unload") != std::string::npos,
@@ -335,12 +340,12 @@ static void test_source_contracts(const std::string &root) {
     expect(vram.find("n1c_live_user_bar0_mmap_count()") != std::string::npos &&
            vram.find("n1c_s3_evict_vram(") != std::string::npos &&
            vram.find("n1c_s3_restore_vram(") != std::string::npos &&
-           vram.find("rdna4_sdma_copy_linear_sync") != std::string::npos,
+           vram.find("sdma_linear_copy_vram_sys") != std::string::npos,
            "garnet_vram_alloc.cpp tracks BAR0 mmaps and evicts/restores via SDMA0");
     expect(ring.find("n1c_pm_begin_suspend(") != std::string::npos &&
-           ring.find("n1c_drain_all_queues(") != std::string::npos &&
+           ring.find("wait_gfx_seq(") != std::string::npos &&
            ring.find("n1c_s3_restore_contexts(") != std::string::npos,
-           "garnet_ring_submit.cpp implements suspend barrier, queue drain, and context restore");
+           "M3 decomposed engine implements suspend barrier, queue drain, and context restore");
     expect(life.find("s3_inspect_companion_audio") != std::string::npos &&
            life.find("\"Garnet,RunPmStatus\"") != std::string::npos &&
            life.find("evaluate_runpm_gate") != std::string::npos,

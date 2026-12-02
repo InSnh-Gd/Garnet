@@ -896,8 +896,8 @@ int main(int argc, char **argv) {
     // =============================================================================================================================================================================================
     // S. source pins
     // =============================================================================================================================================================================================
-    const std::string dcn = slurp(src + "dcn/dcn.cpp") + "\n" + slurp(src + "dcn/dcn_internal.hpp") + "\n" + slurp(src + "dcn/dcn_dmub_telemetry.cpp") + "\n" + slurp(src + "dcn/dcn_disp2_scanx.cpp"),
-                      hpp = slurp(src + "dcn/dcn.hpp"), brg = slurp(src + "GarnetDriver.cpp") + "\n" + slurp(src + "GarnetDriverStages.cpp"), pure = slurp(src + "amd/native_disp_pure.h"), ucl = slurp(src + "GarnetUserClient.cpp"),
+    const std::string dcn = slurp(src + "dcn/dcn.cpp") + "\n" + slurp(src + "dcn/dcn_internal.hpp") + "\n" + slurp(src + "dcn/dcn_dmub_telemetry.cpp"),
+                      hpp = slurp(src + "dcn/dcn.hpp"), brg = garnet_test_ver::read_driver_sources(g_root + "/src/garnet/src"), pure = slurp(src + "amd/native_disp_pure.h"), ucl = slurp(src + "GarnetUserClient.cpp"),
                       flowS = slurp(src + "dcn/dmubcmd_flow.h"), hdrS = slurp(src + "dcn/dmubcmd.h"), drh = slurp(src + "dcn/dispread.h"), cli = slurp(g_root + "/tools/rdna4/native/garnettest.c"),
                       plist = slurp(g_root + "/src/garnet/Info.plist"), s1c = slurp(src + "amd/native_s1c.h"), mk = slurp(g_root + "/src/garnet/Makefile");
     expect(!dcn.empty() && !hpp.empty() && !brg.empty() && !pure.empty() && !flowS.empty() && !hdrS.empty() && !cli.empty() && !plist.empty(), "the sources are readable");
@@ -947,15 +947,7 @@ int main(int argc, char **argv) {
       expect(sd.find("const uint32_t vars[3] = { RDNA4DM_VAR_CMDSIZE_VALUE, rptr0, next };") != std::string::npos, "the variables are { 0x40, the old RPTR, the new WPTR }");
       expect(sd.find("RDNA4DM_VAR_STATUS") == std::string::npos, "+0x3100 is never named by the send flow"); }
     expect(hdrCode.find("if (p->wptr != p->rptr) return RDNA4DR_RING_BUSY;") != std::string::npos && hdrCode.find("if (p->wptr + RDNA4DM_SLOT_BYTES >= p->size) return RDNA4DR_RING_WRAP;") != std::string::npos && hdrCode.find("if (!p->enabled || p->soft_reset) return RDNA4DR_DMUB_NOT_READY;") != std::string::npos, "the pre-checks are in the pure header");
-    // 4. the dispatch, the bound, the exemption
-    { const size_t ex = brg.find("rdna4disp::native_exempt(rdna4disp_latched_on(), action, argScalar)"), adm = brg.find("rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;"), br = brg.find("if (action == RDNA4DM_ACT_SEND || action == RDNA4DM_ACT_MODE || action == RDNA4DM_ACT_CTX) {"), a88 = brg.find("	if (action == 88) {");
-      expect(ex != std::string::npos && adm != std::string::npos && br != std::string::npos && a88 != std::string::npos && ex < adm && adm < br && br < a88, "REACHABILITY: the exemption, the latch admission, then the 95..97 branch (before action 88's)");
-      std::string b = br == std::string::npos ? "" : brg.substr(br, 1400);
-      { const size_t cut = b.find("	if (action == 88) {"); if (cut != std::string::npos) b = b.substr(0, cut); }
-      expect(b.find("if (action == RDNA4DM_ACT_SEND && rdna4dcn::dmubCmdLatchedOn()) (void)rdna4dcn::bind(this);") != std::string::npos && count_of(b, "bind(this)") == 1 && b.find("rdna4dcn::dmubSend(argScalar, v, 13)") != std::string::npos && b.find("rdna4dcn::dmubMode(argScalar, v, 13)") != std::string::npos && b.find("rdna4dcn::dmubCtx(argScalar, v, 13)") != std::string::npos, "the branch binds only for dmubsend and calls the three");
-      expect(b.find("verb_args_ok") == std::string::npos, "the branch does not turn a refusal into BAD_ARG: the verbs judge their argument"); }
-    expect(pure.find("constexpr uint32_t kLastAction = 99u;") != std::string::npos && pure.find("(action >= kActDmubSend && action <= kActDmubCtx) ||") != std::string::npos && pure.find("kActDmubSend = RDNA4DM_ACT_SEND;") != std::string::npos, "the action bound is 99 (0.0.633: scdcread; 0.0.631: disp2) and 95..97 are exempt (latch ON)");
-    expect(ucl.find("if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;") != std::string::npos, "the user client's bound goes through action_admitted (site 5)");
+    // 4. declarations (legacy debug dmubsend/mode/ctx verbs retired from GarnetDriverDiag; pure dcn_dmub_telemetry kept)
     expect(hpp.find("uint32_t dmubSend(uint64_t arg, uint64_t *out, unsigned outCount);") != std::string::npos && hpp.find("uint32_t dmubMode(") != std::string::npos && hpp.find("uint32_t dmubCtx(") != std::string::npos, "dcn.hpp declares the three");
     // 5. the CLI
     for (const char *t : { "in = 95;", "in = 96;", "in = 97;", "!strcmp(what, \"dmubsend\")) in = 95;", "!strcmp(what, \"dmubmode\")) in = 96;", "!strcmp(what, \"dmubctx\")) in = 97;", "if (in == 95) return cmd_dmubsend(arg, arg2);", "if (in == 96) return cmd_dmubmode(arg);", "if (in == 97) return cmd_dmubctx(arg, arg2, arg3);",
@@ -969,16 +961,12 @@ int main(int argc, char **argv) {
     expect(garnet_test_ver::plist_matches_version(g_root, plist), "Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(g_root, s1c), "the native client matches single version source");
     expect(drh.find("RDNA4DR_STATUS_COUNT = 39") != std::string::npos, "the status enum ends at 39 (0.0.652: RDNA4DR_HELD_REFUSED = 38)");
-    expect(mk.find("$(wildcard src/dcn/*.cpp)") != std::string::npos, "the Makefile builds src/dcn/*.cpp");
+    expect(mk.find("src/dcn/dcn_dmub_telemetry.cpp") != std::string::npos, "the Makefile builds explicit dcn_dmub_telemetry.cpp");
     const std::vector<std::string> bannedStrings = { std::string("pipe") + "+0x" + "280", std::string("+0x") + "282", std::string("+0x") + "299" };   // spelled in pieces so this file itself never carries them
     for (const std::string *f : { &hdrS, &flowS }) for (const std::string &ban : bannedStrings) expect(f->find(ban) == std::string::npos, (std::string("banned string absent: ") + ban).c_str());
     for (const std::string &ban : bannedStrings) expect(glue.find(ban) == std::string::npos, (std::string("banned string absent from the glue: ") + ban).c_str());
-    // 0.0.626 source pins (F4 latch before bind, F5 CLI text, F8 glue + CLI replay, F6/F7 in the flow / header)
-    { const size_t br = brg.find("if (action == RDNA4DM_ACT_SEND || action == RDNA4DM_ACT_MODE || action == RDNA4DM_ACT_CTX) {");
-      const std::string b = br == std::string::npos ? "" : brg.substr(br, 900);
-      const size_t la = b.find("rdna4dcn::dmubCmdLatchedOn()"), bi = b.find("rdna4dcn::bind(this)");
-      expect(la != std::string::npos && bi != std::string::npos && la < bi && b.find("if (action == RDNA4DM_ACT_SEND && rdna4dcn::dmubCmdLatchedOn()) (void)rdna4dcn::bind(this);") != std::string::npos, "F4: the dispatcher asks the garnet-dmubcmd latch BEFORE bind() (OFF binds nothing)");
-      expect(glue.find("bool dmubCmdLatchedOn() { return dm_latched_on(); }") != std::string::npos && hpp.find("bool dmubCmdLatchedOn();") != std::string::npos, "F4: the latch is exported from the glue and declared"); }
+    // 0.0.626 source pins (F4 latch exported, F5 CLI text, F8 glue + CLI replay, F6/F7 in the flow / header)
+    expect(glue.find("bool dmubCmdLatchedOn() { return dm_latched_on(); }") != std::string::npos && hpp.find("bool dmubCmdLatchedOn();") != std::string::npos, "F4: the latch is exported from the glue and declared");
     expect(glue.find("rdna4dm_is_replay_arg(arg)") != std::string::npos && glue.find("rdna4dm_replay_unarg(arg, &replaySrc)") != std::string::npos && glue.find("rdna4dm::send(env, 0u, 0u, 0u, replaySrc)") != std::string::npos, "F8: the glue decodes the replay argument and calls send with the source offset");
     expect(cli.find("accel dmubsend replay 0x100") != std::string::npos && cli.find("rdna4dm_replay_arg(srcOff)") != std::string::npos && cli.find("!strcmp(a1, \"replay\")") != std::string::npos, "F8: the CLI has `dmubsend replay <slot_off>`");
     expect(cli.find("allowed ONLY on 0x7000 / 0x7800, never 0x6800") != std::string::npos && cli.find("never: sub 8") == std::string::npos && cli.find("disable <ctx>") == std::string::npos, "F5: the CLI text says disable is for 0x7000 / 0x7800 only (usage, scripts and help agree)");

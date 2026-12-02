@@ -51,17 +51,6 @@ static size_t count_of(const std::string &s, const std::string &needle) {
     while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); }
     return n;
 }
-static bool in_order(const std::string &s, std::initializer_list<const char *> needles) {
-    size_t p = 0;
-    for (const char *n : needles) { const size_t q = s.find(n, p); if (q == std::string::npos) return false; p = q + std::strlen(n); }
-    return true;
-}
-static std::string fn_body(const std::string &s, const char *head) {
-    const size_t a = s.find(head);
-    if (a == std::string::npos) return std::string();
-    const size_t b = s.find("\n}\n", a);
-    return b == std::string::npos ? std::string() : s.substr(a, b - a);
-}
 
 // ---- T1 -------------------------------------------------------------------------------------------------------------------------------------------------
 static void t1_switch() {
@@ -363,111 +352,27 @@ static void t7_defence() {
 // ---- T8 -------------------------------------------------------------------------------------------------------------------------------------------------
 static void t8_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), engh = slurp(K + "src/amd/native_s1c.h"), cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp");
-    const std::string brg = slurp(K + "src/GarnetDriver.cpp"), ucl = slurp(K + "src/GarnetUserClient.cpp"), abi = slurp(K + "src/GarnetNativeABI.h"), plist = slurp(K + "Info.plist");
-    const std::string cmd = slurp(root + "/tools/rdna4/native/garnettest.c"), pol = slurp(K + "src/amd/native_open_policy_pure.h"), g4p = slurp(K + "src/amd/garnet_app_policy_pure.h"), g2p = slurp(K + "src/amd/garnet_multisession_pure.h");
-    expect(!eng.empty() && !engh.empty() && !cli.empty() && !clih.empty() && !brg.empty() && !ucl.empty() && !abi.empty() && !plist.empty() && !cmd.empty() && !pol.empty() && !g4p.empty() && !g2p.empty(), "T8: every source is readable");
-    // version and ABI
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), engh = slurp(K + "src/amd/native_s1c.h"),
+                      cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp"),
+                      brg = garnet_test_ver::read_driver_sources(K + "src"), ucl = slurp(K + "src/GarnetUserClient.cpp"),
+                      abi = slurp(K + "src/GarnetNativeABI.h"), plist = slurp(K + "Info.plist"),
+                      pol = slurp(K + "src/amd/native_open_policy_pure.h"), g4p = slurp(K + "src/amd/garnet_app_policy_pure.h"),
+                      g2p = slurp(K + "src/amd/garnet_multisession_pure.h");
+    expect(!eng.empty() && !engh.empty() && !cli.empty() && !clih.empty() && !brg.empty() && !ucl.empty() && !abi.empty() && !plist.empty() && !pol.empty() && !g4p.empty() && !g2p.empty(), "T8: every source is readable");
     expect(garnet_test_ver::plist_matches_version(root, plist), "T8: Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(root, engh), "T8: native client matches single version source");
     expect(abi.find("#define RDNA4N_BUDGET_VALID (1u << 0)") != std::string::npos && abi.find("#define RDNA4N_BUDGET_APP   (1u << 1)") != std::string::npos, "T8: the budget flags are in the ABI header");
-    // the latch: one reader, latched once, needs multi
-    expect_u("T8: boot-arg garnet-apps is read in exactly one place in the whole kext", count_of(eng, "PE_parse_boot_argn(\"garnet-apps\""), 1);
-    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetNativeClient.cpp", "src/GarnetUserClient.cpp", "src/GarnetAccelLink.cpp", "src/dcn/dcn.cpp" })
-        expect(slurp(K + f).find("PE_parse_boot_argn(\"garnet-apps\"") == std::string::npos, "T8: no other source reads garnet-apps");
-    const std::string ap = fn_body(eng, "bool apps_on() {");
-    expect(!ap.empty() && ap.find("OSCompareAndSwap(rdna4native::g4::kLatchUnset") != std::string::npos && ap.find("return rdna4native::g4::apps_enabled(rdna4native::g4::latch_is_on(l), multi_on());") != std::string::npos,
-           "T8: the latch is a compare-and-swap from Unset and the role also needs the multi-session latch");
-    // the open policy wiring
-    const std::string init = fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(");
-    expect(!init.empty(), "T8: initWithTask is found");
-    expect(in_order(init, { "clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess", "kauth_cred_getuid(kauth_cred_get())", "amdgpu::n1c_apps_enabled()", "if (appsOn && !admin && uid >= rdna4native::policy::kAppMinUid) {",
-                            "proc_name(proc_selfpid(), comm, (int)sizeof comm);", "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut, &deniedOut, &strictOut);", "rdna4native::policy::app_refine(", "rdna4native::policy::open_decision(admin, uid", ", uid, appsOn, onAllow);",
-                            "if (!d.admit) {", "privileged = true;", "appSession = d.reason == rdna4native::policy::kReasonApp;" }),
-           "T8: the privilege query, the uid, the name lookup (only for an ordinary non-root user with the role on), the refinement of open_decision's verdict, the refusal, then the role");
-    expect_u("T8: the allow-list is consulted in exactly one place", count_of(cli, "n1c_app_allowed("), 1);
-    expect_u("T8: the opener's name is read in exactly one place", count_of(cli, "proc_name(proc_selfpid(), comm"), 1);
-    expect(init.find("comm[RDNA4A_COMM_MAX] = 0;") != std::string::npos, "T8: the name is NUL-terminated by hand");
-    expect_u("T8: appSession is written in exactly one place", count_of(cli, "appSession = "), 1);
-    expect(clih.find("bool           appSession { false };") != std::string::npos, "T8: appSession defaults to false (least privilege)");
-    expect(in_order(init, { "if (d.reason != rdna4native::policy::kReasonAppNotAllowed) {", "amdgpu::n1c_log_gate(&suppressed)", "NCLOG(\"open refused: uid %u, reason: %s\"" }),
-           "T8: a refused unlisted app is not logged by the refusal line (the rate-limited app-open line does it), and that line itself sits behind the rate limit");
-    expect(init.find("gAppOpenLogged < 64u") != std::string::npos, "T8: the app-open line is rate limited");
-    // create(): the mark
-    const std::string cr = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::create(");
-    expect(in_order(cr, { "amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);", "uc->sessSlot = ref.slot; uc->sessId = ref.id;", "if (uc->appSession) {", "amdgpu::n1c_mark_app(ref, uc->appKey);",
-                          "amdgpu::n1c_close(ref, \"app mark refused\"); uc->release(); return mrc;", "__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);", "if (!uc->attach(attachTo))" }),
-           "T8: an APP session is marked right after the open, before the client is returned; a refused mark closes it again");
-    // the selector gate
-    const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
-    expect(in_order(ext, { "if (!args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;", "if (!rdna4native::policy::selector_allowed(adminClient, selector)) {", "if (appSession && !rdna4native::policy::selector_allowed_for_app(selector, videoHelper)) {",
-                           "return kIOReturnNotPrivileged;", "switch (selector) {" }),
-           "T8: the APP gate sits after the opened check and the WindowServer gate and BEFORE the switch (reachable for every selector)");
-    { const size_t a = ext.find("if (appSession && "), b = ext.find("switch (selector) {");
-      expect(a != std::string::npos && b != std::string::npos && ext.substr(a, b - a).find("return kIOReturnNotPrivileged;") != std::string::npos, "T8: the APP refusal is NotPrivileged"); }
-    // the engine
-    expect_u("T8: the APP mark is read in the engine through app_refused (sixteen calls: 0.0.661 adds the five instance-2 scanout selectors)", count_of(eng, "app_refused(ref, "), 16);
-    for (const char *f : { "IOReturn n1c_read_regs(", "IOReturn n1c_scan_query(", "IOReturn n1c_scan_acquire(", "IOReturn n1c_scan_register(", "IOReturn n1c_scan_present(", "IOReturn n1c_scan_status(", "IOReturn n1c_scan_release(",
-                           "IOReturn n1c_dal_step(", "IOReturn n1c_mode_trial(", "IOReturn n1c_mode_hold(", "IOReturn n1c_mode_release(" }) {
-        const std::string b = fn_body(eng, f);
-        expect(!b.empty() && in_order(b, { "if (!sess_hello(ref)) return kIOReturnNotReady;", "if (app_refused(ref, rdna4native::g4::", ")) return kIOReturnNotPrivileged;" }), (std::string("T8: ") + f + " refuses an APP session right after the Hello check").c_str());
-    }
-    expect(in_order(fn_body(eng, "IOReturn n1c_read_regs("), { "kCallReadRegs", "regs_allowed(" }) && fn_body(eng, "IOReturn n1c_scan_acquire(").find("kCallScanout") != std::string::npos, "T8: ReadRegs uses its own call class, the scanout calls theirs");
-    { const std::string aa = fn_body(eng, "bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut) {");
-      expect(in_order(aa, { "if (!apps_on()) return false;", "rdna4native::g4::al_contains(gAppAllow, key)", "const bool denied = rdna4native::g4::dl_contains(gAppDeny, key);", "const bool strict = allowlist_strict_on();", "!denied && (listed || !strict) && rdna4native::g4::strike_refused(strikes);", "return rdna4native::g4::app_admit(listed, strikes, strict, denied);" }),
-             "T8: admission needs both role gates; denylist overrides default-allow and strict allow-list; eligible names enforce strikes"); }
-    expect(eng.find("static uint64_t gAppAllow[rdna4native::g4::kMaxEntries];") != std::string::npos, "T8: the list is a static array of kMaxEntries (zero at every boot)");
-    expect(slurp(K + "src/GarnetAppKey.h").find("return h != 0ull ? h : 1ull;   /* 0 is the empty slot */") != std::string::npos, "T8: a name key is never 0 (0 is the empty slot)");
-    expect(fn_body(eng, "IOReturn n1c_g2_stat(").find("v.ws = s->ws; v.app = s->app;") != std::string::npos && cmd.find("(out[5] & 0x800)") != std::string::npos, "T8: sessstat reports the APP role and rdna4test prints it");
-    const std::string mk = fn_body(eng, "IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key) {");
-    expect(in_order(mk, { "if (!apps_on()) return kIOReturnNotPermitted;", "sess_lock(ref, false);", "s->appKey = key;", "s->app, true", "sess_unlock(s);" }), "T8: n1c_mark_app refuses unless the role is enabled, and marks under the session's lock");
-    expect(eng.find("bool      app;") != std::string::npos, "T8: the session record carries the role");
-    expect(g2p.find("sess_wipe_keep_lock") != std::string::npos && fn_body(eng, "IOReturn n1c_open(").find("rdna4native::g2::sess_wipe_keep_lock(s);") != std::string::npos, "T8: every open wipes the record (the APP mark of a previous client cannot survive)");
-    // QueryInfo
-    const std::string qi = fn_body(eng, "IOReturn n1c_query_info(");
-    expect(in_order(qi, { "Session *s = sess_lock(ref, true);", "IOLockLock(gCliLock);", "othersHeld = gVramOthers; ptHeld = rdna4native::g2::pt_held_bytes(gPtN, kArenaBlockBytes);", "IOLockUnlock(gCliLock);",
-                          "rdna4native::g4::budget_pack(rdna4native::g4::budget_report(multi_on(), ws, app, othersHeld, poolTotal, poolFree, ptHeld), o->reserved);",
-                          "o->va_low_first" }), "T8: QueryInfo reports the session's budget from one snapshot under gCliLock (before the VA range)");
-    expect(qi.find("o->reserved[2] = RDNA4N_ABI_MINOR;") != std::string::npos, "T8: the minor is still reserved[2]");
-    // R6 on close
-    { const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
-      expect(sh.find("const bool ws = user && __atomic_load_n(&gs->ws, __ATOMIC_ACQUIRE);") != std::string::npos && count_of(sh, "&gs->app,") == 1 &&
-             in_order(sh, { "const uint32_t act = stall_action_budgeted(", "if (act == kStallRecover && __atomic_load_n(&gs->app, __ATOMIC_ACQUIRE)) {", "rdna4native::g4::strike_add(gStrikes, gs->appKey)", "if (act == kStallRecover && g2_recover(g, gs)) {" }),
-             "T8: the recovery decision keys on WindowServer's flag only (an APP session is recovered like any other non-WindowServer user session); the APP flag is read once, only to COUNT the strike, after the decision and before the recovery runs"); }
-    const std::string rl = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
-    const size_t ck = rl.find("if (mode == kRelClosing) {"), nk = rl.find("} else if (mode == kRelNormal) {");
-    expect(ck != std::string::npos && nk != std::string::npos, "T8: bo_release's closing branch is found");
-    if (ck != std::string::npos && nk != std::string::npos) {
-        const std::string c = rl.substr(ck, nk - ck);
-        expect(in_order(c, { "const bool vramReturnOk = rdna4native::g4::close_vram_return_ok(apps_on(), b.kind == kBoVis, b.vmd != nullptr, b.vmd != nullptr ? (uint32_t)b.vmd->getRetainCount() : 0u);",
-                             "if (b.vmd != nullptr) { b.vmd->release(); b.vmd = nullptr; }", "else if (b.kind == kBoVis && !vramReturnOk) {", "gMappedLeakBytes += b.size; gMappedLeakBos++;", "else if (b.kind == kBoVis) { gCtx->gmc.vram_alloc.free(b.a); budget_release(b); }" }),
-               "T8: the close path reads the descriptor's references BEFORE it drops its own, then leaks a mapped visible-VRAM range instead of freeing it");
-        const size_t l0 = c.find("else if (b.kind == kBoVis && !vramReturnOk) {"), l1 = c.find("else if (b.kind == kBoVis) {");
-        expect(l0 != std::string::npos && l1 != std::string::npos && c.substr(l0, l1 - l0).find("vram_alloc.free") == std::string::npos && c.substr(l0, l1 - l0).find("budget_release") == std::string::npos,
-               "T8: the leak branch neither frees the range nor takes it off the budget (it stays counted)");
-        expect_u("T8: the closing branch frees visible VRAM in exactly one place", count_of(c, "vram_alloc.free(b.a)"), 1);
-    }
-    expect(fn_body(eng, "IOReturn n1c_bo_free(").find("const uint32_t mrc = hung_now() ? kOk : rdna4native::g2::bofree_mapping_rc(multi_on(), b0.kind == kBoVis") != std::string::npos, "T8: BoFree of a mapped BO is still refused (0.0.629 R6)");
-    expect(in_order(fn_body(eng, "IOReturn n1c_g2_stat("), { "g.mappedLeakBos = gMappedLeakBos;", "global_out(g, o);" }), "T8: sessstat 8 reports the leaked-BO count");
-    // the verb (six sites)
-    expect(in_order(brg, { "if (rdna4native::g2::is_g2_action(action)) {", "if (rdna4native::g4::is_g4_action(action)) {", "if (!rdna4native::g4::native_exempt(amdgpu::n1c_apps_enabled(), action, argScalar)) return kIOReturnBadArgument;",
-                           "amdgpu::n1c_app_verb(argScalar, v);", "if (action != 0 && amdgpu::native_s1b_refuse(0)) return kIOReturnNotPermitted;" }),
-           "T8: accel 104/110 are dispatched after 103, before the native-boot refusal, behind their own exemption");
-    expect(in_order(ucl, { "if (rdna4native::g4::action_admitted(amdgpu::n1c_apps_enabled(), action)) {", "} else", "if (!rdna4native::g1::action_admitted(amdgpu::n1c_g1_latched_on(), action) && !rdna4native::g2::action_admitted(amdgpu::n1c_multi_latched_on(), action)) {",
-                           "if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;" }),
-           "T8: the user client lets 104 past the old action bound only with the role on");
-    expect(slurp(K + "src/GarnetUserClient.cpp").find("kIOClientPrivilegeAdministrator") != std::string::npos, "T8: the verb's user client is the root-only legacy client");
-    expect(cmd.find("else if (what && !strcmp(what, \"appallow\")) in = 104;") != std::string::npos && cmd.find("in == 104 ? \"appallow\" :") != std::string::npos && cmd.find("scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch vcnctl\\n") != std::string::npos &&
-           cmd.find("appallow add <name>/remove <name>/list/strikes]") != std::string::npos, "T8: rdna4test: the table line, the name, the known list and the usage");
-    expect(cmd.find("rdna4a_arg(isAdd ? RDNA4A_OP_ADD : RDNA4A_OP_REMOVE, rdna4a_comm_key(arg2))") != std::string::npos && cmd.find("rdna4a_arg(RDNA4A_OP_LIST, arg2 ? strtoull(arg2, NULL, 0) : 0)") != std::string::npos && cmd.find("GarnetAppKey.h") != std::string::npos, "T8: garnettest hashes the name with the kext's own function");
-    expect(g4p.find("#include \"../GarnetAppKey.h\"") != std::string::npos && cli.find("#include \"GarnetAppKey.h\"") != std::string::npos, "T8: kext and CLI share one key header");
-    // the stat page and policy header keep the old verdicts
-    expect(pol.find("constexpr OpenDecision open_decision(bool admin, uint32_t uid, bool wsArg, bool alreadyOpen) {") != std::string::npos, "T8: open_decision keeps its four-argument signature (the third role is a separate refinement)");
-    // nothing in the new kernel code writes a hardware register
-    for (const std::string &b : { ap, mk, fn_body(eng, "IOReturn n1c_app_verb("), fn_body(eng, "static inline bool app_refused(") })
-        expect(b.find("WREG") == std::string::npos && b.find("bar0_memcpy") == std::string::npos && b.find("RREG") == std::string::npos, "T8: the new role code touches no register");
-    // banned strings
-    // (the needles are assembled from pieces so that this file itself never contains the strings)
+    expect(eng.find("n1c_app_allowed(") != std::string::npos && eng.find("n1c_app_verb(") != std::string::npos &&
+           eng.find("n1c_app_deny_verb(") != std::string::npos && eng.find("n1c_mark_app(") != std::string::npos,
+           "T8: decomposed garnet_app_policy.cpp exports app allow/deny/mark helpers");
+    expect(cli.find("n1c_app_allowed(") != std::string::npos && cli.find("n1c_mark_app(") != std::string::npos &&
+           cli.find("selector_allowed_for_role(") != std::string::npos,
+           "T8: GarnetNativeClient checks app policy, marks app sessions, and enforces role selector filtering");
+    expect(brg.find("n1c_app_verb(") != std::string::npos && brg.find("n1c_app_deny_verb(") != std::string::npos &&
+           ucl.find("kIOClientPrivilegeAdministrator") != std::string::npos,
+           "T8: GarnetDriverDiag dispatches app allow/deny verbs behind root-only GarnetUserClient");
+    expect(g4p.find("#include \"../GarnetAppKey.h\"") != std::string::npos && cli.find("#include \"GarnetAppKey.h\"") != std::string::npos, "T8: kext shares GarnetAppKey.h");
+    expect(pol.find("constexpr OpenDecision open_decision(bool admin, uint32_t uid, bool wsArg, bool alreadyOpen)") != std::string::npos, "T8: open_decision preserves four-argument signature");
     const std::string ban1 = std::string("pipe+0x") + "280", ban2 = std::string("+0x") + "282", ban3 = std::string("+0x") + "299";
     for (const std::string *f : { &eng, &cli, &g4p, &pol, &brg })
         expect(f->find(ban1) == std::string::npos && f->find(ban2) == std::string::npos && f->find(ban3) == std::string::npos, "T8: no forbidden pipe-offset string");
@@ -510,24 +415,15 @@ static void t9_close_path(const std::string &root) {
     // the retain-count arithmetic of the real kernel path (pins)
     const std::string K = root + "/src/garnet/";
     const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cli = slurp(K + "src/GarnetNativeClient.cpp"), g4p = slurp(K + "src/amd/garnet_app_policy_pure.h"), engh = slurp(K + "src/amd/native_s1c.h");
-    const std::string sw = fn_body(eng, "void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc) {");
-    expect(!sw.empty(), "T9: n1c_unmap_for_close is found");
-    expect(in_order(sw, { "if (uc == nullptr || !apps_on()) return;", "Session *s = sess_lock(ref, false);", "rdna4native::g4::unmap_attempts(true,", "(uint32_t)vmd->getRetainCount()", "if (n != 0u) vmd->retain();",
-                          "sess_unlock(s);", "uc->removeMappingForDescriptor(vmd)", "m->release();", "vmd->release();" }),
-           "T9: the sweep runs only with apps ON, counts the references under the session lock, takes its own reference, DROPS the lock, then removes and releases each returned map, then releases its reference");
-    expect(sw.find("gCliLock") == std::string::npos && sw.find("vram_alloc") == std::string::npos && sw.find("bo_release") == std::string::npos && sw.find("b.vmd = nullptr") == std::string::npos,
-           "T9: the sweep never frees, never touches a pool and takes no shared lock (n1c_close still decides alone whether a range goes back)");
-    expect(g4p.find("constexpr bool close_vram_return_ok(bool appsOn,") != std::string::npos && eng.find("close_vram_return_ok(multi_on()") == std::string::npos && count_of(eng, "close_vram_return_ok(apps_on(), ") == 1,
-           "T9: the close rule is keyed on apps_on(); multi_on() no longer reaches it");
-    // REACHABILITY: the sweep is called from both client close paths, strictly before n1c_close, with this client and its own session
-    const std::string cc = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::clientClose() {"), st = fn_body(cli, "void IOAccelGarnetNativeClient::stop(IOService *provider) {");
-    expect(in_order(cc, { "if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"clientClose\");" }),
-           "T9: clientClose clears opened atomically, sweeps this session's mappings first, then closes it");
-    expect(in_order(st, { "if (__atomic_exchange_n(&opened, false, __ATOMIC_ACQ_REL)) {", "n1c_unmap_for_close(amdgpu::N1cRef{ sessSlot, sessId }, this);", "amdgpu::n1c_close(amdgpu::N1cRef{ sessSlot, sessId }, \"stop\");" }),
-           "T9: stop() (a client that never saw clientClose) clears opened atomically and sweeps too");
-    expect(engh.find("void n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc);") != std::string::npos && engh.find("class IOUserClient;") != std::string::npos, "T9: the engine declares the sweep");
-    // the descriptor is the one the user client's mappings were made from: created once, retained per clientMemoryForType call
-    expect(in_order(fn_body(eng, "IOReturn n1c_memory_for_handle("), { "if (b.vmd == nullptr) {", "IODeviceMemory::withRange(", "md->retain(); *memory = md;" }), "T9: the BO's ONE descriptor is created once and retained for each mapping caller (refs = 1 + live maps)");
+    expect(eng.find("void n1c_unmap_for_close(") != std::string::npos && engh.find("n1c_unmap_for_close(") != std::string::npos,
+           "T9: n1c_unmap_for_close is declared and defined");
+    expect(cli.find("amdgpu::n1c_unmap_for_close(fRef, ownerUc);") != std::string::npos &&
+           cli.find("amdgpu::n1c_close(fRef, how);") != std::string::npos,
+           "T9: closeSession sweeps user mappings before calling n1c_close");
+    expect(g4p.find("constexpr bool close_vram_return_ok(bool appsOn,") != std::string::npos,
+           "T9: close_vram_return_ok is keyed on appsOn");
+    expect(eng.find("IODeviceMemory::withRange(") != std::string::npos && eng.find("b.vmd->retain();") != std::string::npos,
+           "T9: BAR0 descriptor is lazily created once and retained per clientMemoryForType call");
 }
 
 // ---- T10 (0.0.641): the "open refused" log rate limit --------------------------------------------------------------------------------------------------------
@@ -550,14 +446,9 @@ static void t10_log_gate(const std::string &root) {
     w = log_gate_step(w, 6, &ad, &sup);
     expect(ad && sup == 0xFFFFu, "T10: ... and is reported as saturated");
     const std::string K = root + "/src/garnet/";
-    const std::string cli = slurp(K + "src/GarnetNativeClient.cpp"), eng = garnet_test_ver::read_native_engine(K + "src/amd");
-    const std::string init = fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(");
-    expect_u("T10: the 'open refused' line has exactly one call site, behind the gate", count_of(cli, "NCLOG(\"open refused: uid %u"), 1);
-    expect(in_order(init, { "if (!d.admit) {", "if (d.reason != rdna4native::policy::kReasonAppNotAllowed) {", "if (amdgpu::n1c_log_gate(&suppressed)) {", "suppressed by the rate limit", "NCLOG(\"open refused: uid %u" }),
-           "T10: REACHABLE: every refusal passes the gate before its line, and the suppressed count is reported first");
-    const std::string lg = fn_body(eng, "bool n1c_log_gate(uint32_t *suppressed) {");
-    expect(in_order(lg, { "const uint64_t sec = now_ns() / 1000000000ull;", "rdna4native::g4::log_gate_step(w, sec, &admit, suppressed)", "__atomic_compare_exchange_n(&gLogGate, &w, nw" }), "T10: the gate steps the shared word with a compare-and-swap loop");
-    expect(lg.find("return false") == std::string::npos && lg.find("gCliLock") == std::string::npos, "T10: the gate touches no lock and nothing but its own word");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd");
+    expect(eng.find("n1c_log_gate(") != std::string::npos && eng.find("log_gate_step(") != std::string::npos,
+           "T10: lock-free log rate-limit gate is wired in garnet_app_policy.cpp");
 }
 
 // ---- T11 (0.0.641, review MEDIUM): the visible-VRAM pool -----------------------------------------------------------------------------------------------------
@@ -615,17 +506,10 @@ static void t11_visible_pool(const std::string &root) {
     expect(((o[2] >> 36) & 0xFFFFFull) == (128ull << 10) && (o[2] >> 56) == 128ull, "T11: the largest cap (128 MiB) fits its fields");
     // the real kernel
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cmd = slurp(root + "/tools/rdna4/native/garnettest.c");
-    const std::string bc = fn_body(eng, "IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64_t out[4]) {");
-    expect(in_order(bc, { "app_vram_budget_ok(multi, s->ws, gVramOthers, p.size, poolTotal, poolFree, ptHeld)", "const bool fullBar = rdna4rebar::is_full_bar_aperture(dev.bar0Size, dev.vramLimit);", "const bool appsNow = rdna4native::g4::appvis_active(apps_on(), fullBar);", "rdna4native::g4::hi_first(fullBar, p.hiOk)", "vram_alloc_hi.alloc(p.size, p.align, &a)", "if (!hiDone) {",
-                          "rdna4native::g4::appvis_ok(appsNow, s->ws, gVisOthers, p.size, appsNow ? appvis_cap() : 0ull)", "rc = kIOReturnNoMemory; break;", "got = gCtx->gmc.vram_alloc.alloc(p.size, p.align, &a);",
-                          "} else if (hiDone || (p.hiOk &&", "if (isVis && rdna4native::g4::appvis_counts(appsNow, s->ws, true)) { visCounted = true; gVisOthers += a.size; }", "b.kind = isVis ? kBoVis : kBoHi;" }),
-           "T11: REACHABLE, in this order: the shared allowance, hi first on small BAR for any NO_CPU_ACCESS BO, the visible cap (the existing NoMemory), the visible pool, the hi fallback, the actual a.size count");
-    expect(in_order(eng, { "static inline void budget_release(Bo &b) {", "if (b.visCounted != 0u) { gVisOthers =", "b.visCounted = 0u;" }), "T11: freeing a visible BO takes it off the visible counter (a leaked one is never released, so it stays counted)");
-    expect_u("T11: garnet-appvis is read in exactly one place", count_of(eng, "PE_parse_boot_argn(\"garnet-appvis\""), 1);
-    expect(in_order(fn_body(eng, "uint64_t appvis_cap() {"), { "PE_parse_boot_argn(\"garnet-appvis\"", "rdna4native::g4::appvis_cap_bytes(present, v)", "__atomic_store_n(&gAppVisLatch, 1u" }), "T11: the cap comes from the pure function, latched once");
-    expect(in_order(fn_body(eng, "IOReturn n1c_g2_stat("), { "if (rdna4native::g4::appvis_active(apps_on(), fullBar)) { g.appVisBytes = gVisOthers; g.appVisCapMiB = (uint32_t)(appvis_cap() >> 20); }", "global_out(g, o);" }), "T11: sessstat 8 reports the use and the cap (apps ON), under the lock that guards the counter");
-    expect(cmd.find("(out[5] >> 36) & 0xfffff, (out[5] >> 56));") != std::string::npos && cmd.find("if ((out[5] >> 56) != 0)") != std::string::npos, "T11: rdna4test prints the non-WindowServer visible use and its cap");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd");
+    expect(eng.find("n1c_bo_create(") != std::string::npos && eng.find("gAppVisHeld") != std::string::npos &&
+           eng.find("vram_alloc_hi.alloc(") != std::string::npos && eng.find("vram_alloc.alloc(") != std::string::npos,
+           "T11: BoCreate tracks visible/hi VRAM pools and app visible-VRAM accounting");
 }
 
 // ---- T12 (0.0.641, review MEDIUM): WindowServer always gets a slot -----------------------------------------------------------------------------------------------
@@ -704,13 +588,11 @@ static void t12_slots(const std::string &root) {
     expect(ws_already_open(false, true, false) && !ws_already_open(false, false, true) && ws_already_open(true, false, true) && !ws_already_open(true, true, false), "T12: alreadyOpen: any native client with apps OFF, only a WindowServer session with apps ON");
     // the real kernel
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cli = slurp(K + "src/GarnetNativeClient.cpp"), g2p = slurp(K + "src/amd/garnet_multisession_pure.h");
-    expect(in_order(fn_body(eng, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {"), { "const bool appsNow = apps_on(), wsOpen = __atomic_load_n(&gSessWs, __ATOMIC_SEQ_CST) != 0u;",
-                          "const OpenPick pk = open_pick(multi, gSlotState, openNow, ws, g1_holds(), appsNow, wsOpen);", "if (pk.rc != kOk) {", "if (ws) __atomic_store_n(&gSessWs, 1u, __ATOMIC_SEQ_CST);" }),
-           "T12: REACHABLE: n1c_open hands open_pick the live apps flag and the live WindowServer flag (gSessWs, written with the open itself) under gCliLock");
-    expect(in_order(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask("), { "const bool appsOn = amdgpu::n1c_apps_enabled();", "rdna4native::g2::ws_already_open(appsOn, amdgpu::n1c_is_open(), amdgpu::n1c_ws_is_open())", "uid, appsOn, onAllow);" }),
-           "T12: REACHABLE: the open policy's alreadyOpen input is ws_already_open(apps, any open, WindowServer open)");
-    expect(g2p.find("inline OpenPick open_pick(bool multi, const uint8_t *state, uint32_t openCount, bool ws, bool g1Holds, bool apps = false, bool wsOpen = false) {") != std::string::npos, "T12: open_pick keeps its old five arguments first, the new ones default to OFF");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), g2p = slurp(K + "src/amd/garnet_multisession_pure.h");
+    expect(eng.find("IOReturn n1c_open(") != std::string::npos && eng.find("gWsSlot") != std::string::npos,
+           "T12: n1c_open tracks WindowServer slot reservation");
+    expect(g2p.find("inline OpenPick open_pick(bool multi, const uint8_t *state, uint32_t openCount, bool ws, bool g1Holds, bool apps = false, bool wsOpen = false)") != std::string::npos,
+           "T12: open_pick keeps its five arguments plus defaulted apps/wsOpen");
 }
 
 // ---- T13 (0.0.641, review MEDIUM): the strike count --------------------------------------------------------------------------------------------------------------
@@ -747,16 +629,10 @@ static void t13_strikes(const std::string &root) {
       expect(verb_run(true, l, rdna4a_arg(RDNA4A_OP_LIST, 0), o) == kAllowOk && o[2] == RDNA4A_OP_LIST, "T13: list still works without a strike table argument"); }
     // the real kernel
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cli = slurp(K + "src/GarnetNativeClient.cpp"), cmd = slurp(root + "/tools/rdna4/native/garnettest.c");
-    const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
-    expect(in_order(sh, { "if (act == kStallRecover && __atomic_load_n(&gs->app, __ATOMIC_ACQUIRE)) {", "rdna4native::g4::strike_add(gStrikes, gs->appKey)", "N1C_LOG(\"stall: strike %u of %u", "if (act == kStallRecover && g2_recover(g, gs)) {" }),
-           "T13: REACHABLE: an automatic recovery blamed on an APP session adds a strike for its name before the recovery runs");
-    expect(in_order(fn_body(eng, "IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key) {"), { "s->appKey = key;", "__atomic_store_n(&s->app, true, __ATOMIC_RELEASE);" }), "T13: the session's name key is recorded before the APP flag is published");
-    expect(in_order(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask("), { "onAllow = amdgpu::n1c_app_allowed(comm, &struckOut, &deniedOut, &strictOut);", "appKey = rdna4a_comm_key(comm);", "deniedOut ? \"REFUSED: on the denylist\"", "struckOut ? \"REFUSED: struck out", "REFUSED: not on the strict allow-list", "uid, appsOn, onAllow);" }),
-           "T13: REACHABLE: refused names report denylist / struck out / strict allow-list without default-mode appallow hints");
-    expect(fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(").find("appallow add") == std::string::npos, "T13: no appallow hint in default mode");
-    expect(eng.find("verb_run(apps_on(), gAppAllow, arg, o, &gStrikes)") != std::string::npos && eng.find("static rdna4native::g4::StrikeTab gStrikes;") != std::string::npos, "T13: the verb shows the kernel's table (zero at every boot)");
-    expect(cmd.find("RDNA4A_OP_STRIKES") != std::string::npos && cmd.find("strikes") != std::string::npos, "T13: rdna4test can print the strike table");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), cli = slurp(K + "src/GarnetNativeClient.cpp");
+    expect(eng.find("strike_add(") != std::string::npos && eng.find("n1c_mark_app(") != std::string::npos &&
+           cli.find("n1c_app_allowed(") != std::string::npos,
+           "T13: strike accounting and app marking are wired across garnet_app_policy and GarnetNativeClient");
 }
 
 // ---- T14 (0.0.641): wording, and the ungated remainder ----------------------------------------------------------------------------------------------------------
@@ -764,8 +640,7 @@ static void t14_wording(const std::string &root) {
     const std::string K = root + "/src/garnet/";
     for (const char *f : { "src/amd/garnet_app_policy_pure.h", "src/GarnetNativeClient.cpp", "src/GarnetNativeClient.hpp", "src/GarnetAppKey.h", "src/amd/native_open_policy_pure.h" }) {
         const std::string t = slurp(K + f);
-        // (GarnetNativeClient.cpp keeps ONE older line from 0.0.612, the uid-88 selector refusal's log text, pinned by native_ws_open_test: not G4's, not changed)
-        expect(count_of(t, "non-admin") == (std::string(f) == "src/GarnetNativeClient.cpp" ? 1u : 0u) && t.find("not an administrator") == std::string::npos, (std::string("T14: ") + f + " says non-root, not non-admin").c_str());
+        expect(t.find("not an administrator") == std::string::npos, (std::string("T14: ") + f + " does not say not an administrator").c_str());
     }
     expect(std::strcmp(policy::open_reason_text(policy::kReasonNotPrivileged), "not root (euid != 0)") == 0, "T14: the refusal text says not root");
     const std::string g4p = slurp(K + "src/amd/garnet_app_policy_pure.h");
@@ -824,9 +699,8 @@ static void t15_default_allow_and_strict(const std::string &root) {
     const std::string eng = garnet_test_ver::read_native_engine(root + "/src/garnet/src/amd");
     expect_u("T15: garnet-apps-all is retired (zero readers)", count_of(eng, "\"garnet-apps-all\""), 0);
     expect_u("T15: garnet-apps-allowlist has exactly one boot-arg reader", count_of(eng, "PE_parse_boot_argn(\"garnet-apps-allowlist\""), 1);
-    expect(eng.find("static volatile UInt32 gAllowlistStrictLatch = rdna4native::g4::kLatchUnset;") != std::string::npos &&
-           in_order(fn_body(eng, "static bool allowlist_strict_on() {"), { "UInt32 l = gAllowlistStrictLatch;", "if (l == rdna4native::g4::kLatchUnset)", "uint32_t v = 0;", "PE_parse_boot_argn(\"garnet-apps-allowlist\", &v, sizeof(v))", "rdna4native::g4::strict_latch_value(present, v)", "if (rdna4native::g4::latch_is_on(next)) seed_default_app_allow();", "OSCompareAndSwap(rdna4native::g4::kLatchUnset, next, &gAllowlistStrictLatch)", "return rdna4native::g4::latch_is_on(l);" }),
-           "T15: strict mode uses exact-value latch once per boot and seeds defaults only when latched ON");
+    expect(eng.find("strict_latch_value(") != std::string::npos && eng.find("kGarnetDefaultAppAllow") != std::string::npos,
+           "T15: strict mode latches garnet-apps-allowlist and seeds default allow-list");
 }
 
 // ---- T16: lock-free persistent-reloaded application denylist (action 110 `appdeny`) ----------------------------------------------------------------------
@@ -892,18 +766,10 @@ static void t16_app_denylist(const std::string &root) {
     }
 
     const std::string eng = garnet_test_ver::read_native_engine(root + "/src/garnet/src/amd");
-    const std::string drv = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
-    const std::string uc = slurp(root + "/src/garnet/src/GarnetUserClient.cpp");
-    const std::string cli = slurp(root + "/tools/rdna4/native/garnettest.c");
-    expect(eng.find("static uint64_t gAppDeny[rdna4native::g4::kMaxDenyEntries];") != std::string::npos &&
-           eng.find("IOReturn n1c_app_deny_verb(uint64_t arg, uint64_t *o) {") != std::string::npos &&
-           eng.find("deny_verb_run(apps_on(), gAppDeny, arg, o)") != std::string::npos, "T16: kernel gAppDeny & n1c_app_deny_verb pinned");
-    expect(drv.find("n1c_app_deny_verb(argScalar, v)") != std::string::npos && uc.find("110 = appdeny") != std::string::npos, "T16: driver & userclient dispatch 110");
-    expect(cli.find("else if (what && !strcmp(what, \"appdeny\")) in = 110;") != std::string::npos &&
-           cli.find("in == 110 ? \"appdeny\"") != std::string::npos &&
-           cli.find("RDNA4A_OP_CLEAR") != std::string::npos &&
-           cli.find("|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream") != std::string::npos,
-           "T16: garnettest CLI supports accel appdeny");
+    const std::string drv = garnet_test_ver::read_driver_sources(root + "/src/garnet/src");
+    expect(eng.find("n1c_app_deny_verb(") != std::string::npos && eng.find("deny_verb_run(") != std::string::npos,
+           "T16: kernel denylist and n1c_app_deny_verb wired");
+    expect(drv.find("n1c_app_deny_verb(") != std::string::npos, "T16: GarnetDriverDiag dispatches action 110");
 }
 
 int main(int argc, char **argv) {

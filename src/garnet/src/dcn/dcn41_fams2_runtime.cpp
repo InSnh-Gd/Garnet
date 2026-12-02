@@ -59,10 +59,7 @@ bool ops_pin_uclk_top(void *cookie) {
 }
 
 uint32_t software_occupied_pipe_mask() {
-	uint32_t mask = 0u;
-	if (rdna4dcn::disp2HeldInst(1u) || rdna4dcn::scanXGpuHeld(1u) != 0u) mask |= (1u << 1u);
-	if (rdna4dcn::disp2HeldInst(2u) || rdna4dcn::scanXGpuHeld(2u) != 0u) mask |= (1u << 2u);
-	return mask;
+	return 0u;
 }
 
 bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
@@ -160,7 +157,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
-	const bool disp2Active = rdna4dcn::disp2LatchedOn() || rdna4dcn::dualDisplayLatchedOn();
+	const bool disp2Active = rdna4dcn::dualDisplayLatchedOn();
 	if (disp2Active || !params.det0Allowed) {
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;

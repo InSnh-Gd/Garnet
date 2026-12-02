@@ -329,7 +329,6 @@ bool vbl_refresh(uint64_t nowNs) {
 
 bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
 	if (!periodNs || !delayNs || !nowAbs || gLr.state != RDNA4LR_READY) return false;
-	if (modeTrialBusy()) return false;                                  // the raster is being reprogrammed: nothing coherent to read
 	const uint64_t nowNs = now_ns();
 	if (!gVbl.valid || nowNs - gVbl.atNs > kVblCacheNs || nowNs < gVbl.atNs) { if (!vbl_refresh(nowNs)) return false; }
 	uint32_t vbs = 0, vbe = 0, h = 0, v = 0;
@@ -340,43 +339,6 @@ bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
 	*periodNs = gVbl.periodNs; *delayNs = delay; *nowAbs = abs0;
 	return true;
 }   // 0.0.617 (K6): lock-free
-
-// 0.0.659 (M6 Stage 1a): the vblank sample of ONE non-DP display, from THAT display's own OTG (inst 1 = the monitor A = OTG1, inst 2 = the monitor B = OTG2; rdna4m6::otg_of_inst), with its own cache (gVbl per instance).
-// The raster must be lit with exactly the display's active size (the geometry table's w x h); the period comes from the OTG's totals and the table's pixel clock. Reads only (the same registers as vblSample).
-// The DP's sample stays vblSample above, byte for byte.
-namespace {
-VblCache gVblX[2] {};          // [inst - 1]
-// 0.0.660 (T1): the acceptance rule (lit, and EXACTLY the display's active size) is rdna4m6::raster_flow, host-tested over a fake of these two accessors.
-struct InstRasterEnv {
-	bool active_size(uint32_t otg, bool *en, uint32_t *aw, uint32_t *ah) { return dcn41_otg_get_active_size(&gLr.d, otg, en, aw, ah) == DCN41_OK; }
-	bool totals(uint32_t otg, uint32_t *ht1, uint32_t *vt1) { return dcn41_otg_get_totals(&gLr.d, otg, ht1, vt1) == DCN41_OK; }
-};
-bool vbl_refresh_inst(VblCache &c, uint32_t otg, uint32_t w, uint32_t h, uint64_t pixHz, uint64_t nowNs) {
-	c.valid = 0u;
-	InstRasterEnv renv; uint32_t hTot = 0u, vTot = 0u;
-	if (!rdna4m6::raster_flow(renv, otg, w, h, &hTot, &vTot)) return false;
-	const uint64_t p = rdna4disp::vbl_period_ns(hTot, vTot, pixHz);
-	if (p == 0ull) return false;
-	c.otg = otg; c.hTot = hTot; c.vTot = vTot; c.periodNs = p; c.atNs = nowNs; c.valid = 1u;
-	return true;
-}
-}  // namespace
-
-bool vblSampleInst(uint32_t inst, uint32_t w, uint32_t h, uint64_t pixHz, uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
-	if ((inst != rdna4m6::kInstMonA && inst != rdna4m6::kInstMonB) || !periodNs || !delayNs || !nowAbs || gLr.state != RDNA4LR_READY) return false;
-	if (modeTrialBusy()) return false;
-	VblCache &c = gVblX[inst - 1u];
-	const uint32_t otg = rdna4m6::otg_of_inst(inst);
-	const uint64_t nowNs = now_ns();
-	if (!c.valid || c.otg != otg || nowNs - c.atNs > kVblCacheNs || nowNs < c.atNs) { if (!vbl_refresh_inst(c, otg, w, h, pixHz, nowNs)) return false; }
-	uint32_t vbs = 0, vbe = 0, hh = 0, v = 0;
-	const uint64_t abs0 = mach_absolute_time();
-	if (dcn41_otg_get_scanoutpos(&gLr.d, c.otg, &vbs, &vbe, &hh, &v) != DCN41_OK) return false;
-	uint64_t delay = 0;
-	if (!rdna4disp::vbl_delay_ns(v, hh, vbs, c.hTot, c.vTot, c.periodNs, &delay)) { c.valid = 0u; return false; }
-	*periodNs = c.periodNs; *delayNs = delay; *nowAbs = abs0;
-	return true;
-}
 
 void scanEscape(const char *why) {
 	if (gScan.lock == nullptr) return;
@@ -456,9 +418,6 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 		IOLockUnlock(l);
 		return kNotReady;
 	}
-	if (rdna4m6_latched_on()) flags |= RDNA4N_SCANQ_M6;       // 0.0.659 (M6): the bundle's second channel for the latch (the nub property is the first)
-	if (rdna4m6_latched_on() && rdna4m6flip_latched_on() && rdna4m6flip1_latched_on()) flags |= RDNA4N_SCANQ_M6FLIP1;   // 0.0.662 (Stage 2): garnet-m6flip1=1 as well: ABI 1.12's instance 1 (the monitor A) is live
-	if (rdna4m6_latched_on() && rdna4m6flip_latched_on()) flags |= RDNA4N_SCANQ_M6FLIP;   // 0.0.661 (M6 Stage 1b): garnet-m6flip=1 (with garnet-m6=1) is latched ON: ABI 1.11's selectors 22..26 (instance 2) are live
 	uint32_t hdrRefWhite = 0u;
 	if (garnet_primary_fb_hdr_state(&hdrRefWhite)) {
 		flags |= RDNA4N_SCANQ_HDR10;
@@ -483,7 +442,7 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	return kOk;
 }
 
-uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
+uint32_t scanAcquire(uint64_t out[2], uint32_t /*sess*/) {
 	using namespace rdna4scan;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return kBusy;
@@ -496,7 +455,6 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 	bool irqOn = false;
 	do {
 		if (gScan.acquired || gScan.restoring) { rc = kBusy; break; }
-		if (__atomic_load_n(&gMt.busy, __ATOMIC_SEQ_CST) != 0u && !rdna4mt::hold_allows_acquire(gMt, sess)) { RDNA4LOG("rdna4scan: Acquire refused: a mode trial is running"); rc = kBusy; break; }   // 0.0.605; 0.0.609: except while a row-120 hold is UP and this session may take it (atomic words only, never the trial engine lock)
 		if (gDcn.flipHeld || gDcn.srcEnabled) { RDNA4LOG("rdna4scan: Acquire refused: dcnflip's pattern or a DCN interrupt source is already in use"); rc = kBusy; break; }
 		const int lit = lit_otg();
 		if (lit != 0) { RDNA4LOG("rdna4scan: Acquire refused: OTG0 is not the lit OTG (lit=%d)", lit); rc = kNotReady; break; }
@@ -572,7 +530,6 @@ uint32_t scanAcquire(uint64_t out[2], uint32_t sess) {
 		}
 		thread_deallocate(th);
 		irqOn = false;   // owned by the acquisition now
-		rdna4mt::hold_take_owner(gMt, sess);   // 0.0.609: a HANDOFF hold with no owner passes to this session (atomic words only); a no-op when no hold is up
 		out[0] = cur; out[1] = gScan.fc.v;
 		RDNA4LOG("rdna4scan: ACQUIRED gen %u: plane %ux%u pitch %u px %s (fmt %u) linear, console %#llx (%llu bytes), window [%#llx, %#llx), VUPDATE_NO_LOCK enabled on OTG0, frame %llu",
 		       gScan.gen, g.w, g.h, g.pitchPx, g.fmt == kFmtArgb2101010 ? "ARGB2101010" : "ARGB8888", g.fmt,
@@ -607,7 +564,6 @@ uint32_t scanRegister(bool boVis, uint64_t boMc, uint64_t boSize, uint64_t offse
 		uint64_t mc = 0, bytes = 0;
 		rc = reg_bounds(BoRef{ boVis, boMc, boSize, boDcc }, offset, pitchBytes, height, g.pitchPx * 4u, g.h, fb, &mc, &bytes);
 		if (rc != kOk) break;
-		if (rdna4m6_latched_on() && rdna4m6flip_latched_on() && scanXClash(mc, bytes)) { RDNA4LOG("rdna4scan: REGISTER refused: MC %#llx overlaps an HDMI display's buffers or slots (0.0.661 the monitor B's; 0.0.662 also the monitor A's with garnet-m6flip1)", (unsigned long long)mc); rc = kBadArg; break; }   // 0.0.661: an instance-0 slot never aliases the monitor B's memory (with the latches OFF this line is not reached: 0.0.660's path)
 		uint32_t slot = kNoSlot;
 		rc = slot_register(gScan.tbl, mc, bytes, &slot);
 		if (rc != kOk) break;
@@ -806,320 +762,18 @@ uint32_t scanBoGone(uint32_t pinMask, uint32_t pinGen, bool alwaysFull, uint64_t
 	return r[0] != 0ull ? 1u : 2u;
 }
 
-// ---- build 0.0.605 (native S2d): the timed mode trial - the kext half ------------------------------------------------------------------------------
-//
-// WHAT THIS WRITES: through rdna4mt::Hw.wr = mt_wr = dcn41_allow_write + WREG32, i.e. THROUGH THE DCN ALLOWLIST, exactly the registers of modetrial_tables.h (kCap): the DP DTO
-// trio, the OTG timing + global sync set, the DP1 MSA timing, and for row 120 the HUBP0 DLG/TTU/prefetch set. Nothing else, and never a clock: the clocks are only READ (DFS / DENTIST,
-// decoded with the C1 DID table), and a row whose DML needs more than the readback says is DENIED. Every decision and every sequence (deny gate, plan, Linux write order, dwell, THE
-// restore, the watchdog body, the latch) is in dcn/modetrial_pure.h and is driven by tests/native_s2d_test.cpp; this block only supplies the hardware.
-// 0.0.609 (HELD mode, row 120): LOCK ORDER — gMtLock is a LEAF and is never held together with the scan lock.
-static bool mt_ensure_lock() {
-	if (gMtLock == nullptr) {
-		IOLock *l = IOLockAlloc();
-		if (l != nullptr && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gMtLock)) IOLockFree(l);
-	}
-	return gMtLock != nullptr;
-}
-static void mt_lock(void *) { IOLockLock(gMtLock); }
-static void mt_unlock(void *) { IOLockUnlock(gMtLock); }
-static uint32_t mt_rd(void *, uint32_t abs) {
-	if (!gDcn.armed || gDcn.dev == nullptr) return 0xFFFFFFFFu;
-	return dcn_rreg(&gDcn, abs);
-}
-// The allowlisted write, with the answer dcn_wreg does not give: false = the allowlist refused it (nothing reached the hardware).
-static bool mt_wr(void *, uint32_t abs, uint32_t v) {
-	if (!gDcn.armed || gDcn.dev == nullptr) return false;
-	if (!dcn_display_txn_ok("mode-trial register write")) return false;
-	gDcn.tag = "modetrial";
-	if (!dcn41_allow_write(&gDcn.allow, abs, v, gDcn.tag)) {
-		const char *why = nullptr;
-		const int reason = dcn41_allow_classify(abs, gDcn.allow.mmio_dwords, nullptr, &why);
-		RDNA4LOG("mode-trial: REFUSED write %#010x = %#010x - allowlist says %s: %s", abs, v, dcn41_allow_reason_name(reason), why ? why : "(no text)");
-		return false;
-	}
-	amdgpu::WREG32(*gDcn.dev, abs, v);
-	return true;
-}
-static void mt_sleep(void *, uint32_t ms) { /*nolock*/ IOSleep(ms); }   // never called with the scanout lock held; 0.0.606: the resync's msleep(60) runs under gMtLock (see the lock rank above)
-static void mt_delay_us(void *, uint32_t us) { IODelay(us); }         // 0.0.606: the polls of the sequences (a few us to 200 us each)
-static uint64_t mt_now_us(void *) { return now_ns() / 1000ull; }
-static bool mt_frame(void *, uint32_t *fc) { return gDcn.armed && dcn41_otg_get_frame_count(&gDcn.d, 0u, fc) == DCN41_OK; }
-static bool mt_gate_ok(void *) {
-	const amdgpu::NativeS1bState &s = amdgpu::native_s1b_state();
-	return s.gate == rdna4native::kGateOn && s.positivePass;
-}
-static bool mt_armed(void *) { return gDcn.armed && gDcn.dev != nullptr; }
-static bool mt_plane_acquired(void *) {
-	IOLock *l = scan_lock();
-	if (l == nullptr) return true;    // fail closed
-	IOLockLock(l);
-	const bool a = gScan.acquired || gScan.restoring;
-	IOLockUnlock(l);
-	return a;
-}
-static bool mt_in_use(void *) { return gDcn.flipHeld || gDcn.srcEnabled || amdgpu::dal_busy(); }   // 0.0.605: a running DAL step counts as "in use"
-// OTG0 is the ONLY lit OTG, and HUBP0 scans the 2560x1440 linear ARGB8888 plane the DML goldens were computed for.
-static bool mt_otg_ok(void *) {
-	if (!gDcn.armed) return false;
-	uint32_t lit = 0, mask = 0;
-	for (uint32_t i = 0; i < DCN41_NUM_PIPES; i++) {
-		bool en = false; uint32_t w = 0, h = 0;
-		if (dcn41_otg_get_active_size(&gDcn.d, i, &en, &w, &h) == DCN41_OK && en) { lit++; mask |= 1u << i; }
-	}
-	if (lit != 1u || mask != 1u) return false;
-	ScanGeom g {};
-	scan_read_geom(&g);
-	return g.w == 2560u && g.h == 1440u && g.pitchPx == 2560u && rdna4scan::geom_check(g.w, g.h, g.pitchPx, g.fmt, g.sw, g.dcc) == rdna4scan::kGeomOk;
-}
-static bool mt_clocks(void *, rdna4dal::Decoded *d) {
-	if (gDcn.dev == nullptr) return false;
-	const uint32_t regDentist = rdna4dal::resolve_reg(gDcn.dev->ip.getBase(amdgpu::IPBlock::DMU, 1),
-	                                                  rdna4dal::kDmuDentistOff, rdna4dal::kRegDentist);
-	*d = rdna4dal::decode_clocks(amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegPllReq), amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDfs0),
-	                           amdgpu::RREG32(*gDcn.dev, rdna4dal::kRegDfs1), amdgpu::RREG32(*gDcn.dev, regDentist));
-	return true;
-}
-static void mt_log(void *, uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
-static bool mt_start_watchdog(void *, uint32_t trialId);
-// 0.0.607, P4: the clock hold. These four talk to the PMFW through the amd/ layer and SLEEP: they are called by the trial thread, `dcnmode 0` and the kext stop with NO lock held (not gMtLock, not the scanout
-// lock), never by the watchdog. They take no lock of this file and reference neither (the host test pins that).
-static uint32_t mt_hold_pre(void *) { return amdgpu::dal_hold_pre(); }
-static uint32_t mt_hold_raise(void *, uint32_t needDispKhz, uint32_t needDppKhz, rdna4dal::HoldRep *rep, rdna4dal::Decoded *after) {
-	if (gDcn.dev == nullptr) return rdna4dal::kHrNoIo;
-	return amdgpu::dal_hold_raise(*gDcn.dev, needDispKhz, needDppKhz, rep, after);
-}
-static uint32_t mt_hold_release(void *, bool restoreBad, rdna4dal::HoldRep *rep) {
-	if (gDcn.dev == nullptr) return rdna4dal::kRlNotHeld;
-	return amdgpu::dal_hold_release(*gDcn.dev, restoreBad, rep);
-}
-static uint32_t mt_hold_state(void *) { return amdgpu::dal_hold_state(); }
-// 0.0.609: the scanout plane back to the console before a hold's timing is restored. scan_restore takes the scan lock itself and sleeps with it dropped; called with NO lock held (the pure engine guarantees it).
-// 0 = nothing was acquired and the console is on the plane, 1 = acquired and the console is back and VERIFIED, 2 = the console is NOT verified back (this put-back, or an earlier one that failed).
-static uint32_t mt_scan_release(void *) {
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) return 2u;
-	const bool acq = mt_plane_acquired(nullptr);
-	uint64_t o[2] = { 1, 0 };
-	(void)scan_restore("row-120 hold ending", true, 0u, o);   // force: also acts when an EARLIER put-back (owner close, idle watchdog) failed and left acquired false with the plane off the console
-	return o[0] != 1ull ? 2u : (acq ? 1u : 0u);
-}
-static const rdna4mt::Hw kMtHw = { nullptr, mt_rd, mt_wr, mt_sleep, mt_now_us, mt_frame, mt_lock, mt_unlock, mt_gate_ok, mt_armed, mt_plane_acquired, mt_in_use, mt_otg_ok, mt_clocks,
-                                 mt_start_watchdog, mt_log, mt_delay_us, mt_hold_pre, mt_hold_raise, mt_hold_release, mt_hold_state, mt_scan_release };
-// 0.0.607: the timing table. Row 120 stays DENIED (kProd.row120 = false) unless the boot-arg garnet-row120=1 is present.
-static rdna4mt::Timing mt_timing() {
-	rdna4mt::Timing t = rdna4mt::kProd;
-	uint32_t v = 0;
-	t.row120 = PE_parse_boot_argn("garnet-row120", &v, sizeof(v)) && v == 1u;
-	return t;
-}
-static void mt_watchdog(void *arg, wait_result_t) {
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) {
-		RDNA4LOG("mode-trial: watchdog could not acquire a display transaction; no watchdog write attempted");
-		__atomic_fetch_sub(&gMtWdAlive, 1u, __ATOMIC_RELEASE);
-		return;
-	}
-	rdna4mt::watchdog_body(kMtHw, gMt, mt_timing(), (uint32_t)(uintptr_t)arg);
-	__atomic_fetch_sub(&gMtWdAlive, 1u, __ATOMIC_RELEASE);      // the thread touches nothing of ours after this
-}
-static bool mt_start_watchdog(void *, uint32_t trialId) {
-	thread_t th = nullptr;
-	__atomic_fetch_add(&gMtWdAlive, 1u, __ATOMIC_ACQ_REL);
-	const kern_return_t kr = kernel_thread_start(&mt_watchdog, (void *)(uintptr_t)trialId, &th);
-	if (kr != KERN_SUCCESS) {
-		__atomic_fetch_sub(&gMtWdAlive, 1u, __ATOMIC_ACQ_REL);
-		RDNA4LOG("mode-trial: the watchdog thread did not start (kr %#x): the trial is refused", kr);
-		return false;
-	}
-	thread_deallocate(th);
-	return true;
-}
-static void mt_log(void *, uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-	using namespace rdna4mt;
-	switch (code) {
-	case kLogWrite:    RDNA4LOG("mode-trial: WRITE   %#010x %#010x -> %#010x %s", (uint32_t)a, (uint32_t)b, (uint32_t)c, d ? "ok" : "*** REFUSED ***"); break;
-	case kLogRestore:  RDNA4LOG("mode-trial: RESTORE %#010x %#010x -> %#010x %s", (uint32_t)a, (uint32_t)b, (uint32_t)c, d ? "ok" : "*** REFUSED ***"); break;
-	case kLogDeny:     RDNA4LOG("mode-trial: DENIED row %llu, reason %llu (nothing written)", (unsigned long long)b, (unsigned long long)a); break;
-	case kLogWatchdog: RDNA4LOG("mode-trial: *** WATCHDOG restored %llu registers (mismatch %llu, %llu pass(es)) ***", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c); break;
-	case kLogVerdict:  RDNA4LOG("mode-trial: verdict %llu flags %#llx mismatch %llu trial rate %llu mHz", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d); break;
-	case kLogSeq:      RDNA4LOG("mode-trial: SEQ     %#010x %#010x -> %#010x %s", (uint32_t)a, (uint32_t)b, (uint32_t)c, d ? "ok" : "*** REFUSED ***"); break;   // 0.0.606
-	case kLogSeqEnd: {  // which: 1 blank 2 unblank 3 lock 4 unlock 5 pending 6 latch 7 drr 8 uf-clear 9 stuck-lock 10 resync
-		static const char *const kSeqName[] = { "?", "blank", "unblank", "lock", "unlock", "pending", "latch", "drr", "uf-clear", "stuck-lock", "resync" };
-		RDNA4LOG("mode-trial: %s: rc %llu in %llu us (%llu)", a < 11ull ? kSeqName[a] : "?", (unsigned long long)b, (unsigned long long)c, (unsigned long long)d);
-		break;
-	}
-	default: break;
-	}
-}
-
-// Bind time (native boots only): the full golden copy. Read-only. Never after a write (golden_take refuses), never over an earlier copy.
-void mt_golden_at_bind() {
-	if (amdgpu::native_s1b_state().gate != rdna4native::kGateOn || !mt_ensure_lock()) return;
-	if (rdna4mt::golden_take(kMtHw, gMt, true)) RDNA4LOG("dcn: GOLDEN mode-trial register copy taken at bind on a native boot (%u registers, before any native write)", rdna4mt::kCapN);
-	else RDNA4LOG("dcn: the mode-trial golden copy was NOT taken at bind (a register read as all-ones, or a write already happened); the first trial retries it read-only");
-}
-
-// `dcnmode 0` on a native boot: end a running trial (it restores and answers ABORT), then put every register of the golden set that differs back. True when it acted (a golden copy exists).
-bool mt_emergency_restore(const char *why) {
-	if (amdgpu::native_s1b_state().gate != rdna4native::kGateOn || !mt_ensure_lock() || !gDcn.armed) return false;
-	rdna4mt::request_abort(kMtHw, gMt);
-	rdna4mt::hold_abort_scan(kMtHw, gMt);    // 0.0.609: a running hold's scanout plane goes back FIRST (no lock held here)
-	const bool idle = rdna4mt::wait_idle(kMtHw, gMt, 20000u, 50u);
-	if (!gMt.everWrote) {                  // 0.0.605 review: no trial ever wrote anything this boot, so there is nothing of ours to put back (as mt_shutdown)
-		// 0.0.607: but a hold raised by a trial that died before its first write is still HELD: nothing was written, the display is at 60 Hz, so it comes off after 3 s of the 60 Hz rate reads back.
-		uint32_t prc0 = 0u;
-		const bool healthy0 = rdna4mt::health_now(kMtHw, &prc0);
-		const uint32_t rel0 = rdna4mt::emergency_release(kMtHw, gMt, mt_timing(), idle, 0u, healthy0, 3000u);
-		if (rel0 != rdna4dal::kRlNotHeld) RDNA4LOG("mode-trial: %s: clock hold release (nothing written) -> %u; hold state %s", why, rel0, rdna4dal::hold_state_name(amdgpu::dal_hold_state()));
-		return false;
-	}
-	rdna4mt::Recover rc {};
-	rdna4mt::emergency_recover(kMtHw, gMt, &rc);   // 0.0.606: the golden restore, then the DP1 resync when the display back end is unhealthy
-	RDNA4LOG("mode-trial: %s: full golden restore - %s, %u register(s) written, %u still differ, trial %s", why, rc.have ? "copy present" : "NO COPY (nothing touched)", rc.restored, rc.bad, idle ? "idle" : "STILL RUNNING");
-	// 0.0.607 (P4 caller `dcnmode 0`): a clock hold a dead trial left HELD is released after the golden restore + resync VERIFIED, including 3 s of the 60 Hz rate. A restore that did not verify never releases.
-	if (rc.have) {
-		const uint32_t rel = rdna4mt::emergency_release(kMtHw, gMt, mt_timing(), idle, rc.bad, rc.healthyAfter, 3000u);
-		if (rel != rdna4dal::kRlNotHeld) RDNA4LOG("mode-trial: %s: clock hold release -> %u (%s); hold state %s", why, rel, rel == rdna4dal::kRlOk ? "released" : rel == rdna4dal::kRlBadRestore ? "NOT released: the restore did not verify" : "FAILED", rdna4dal::hold_state_name(amdgpu::dal_hold_state()));
-	}
-	if (rc.have) RDNA4LOG("mode-trial: %s: display back end %s before; resync %s (rc %u); %s after, DIO_ERROR_COUNT growth %u since", why, rc.healthyBefore ? "healthy" : "UNHEALTHY", rc.resynced ? "ran" : "not needed", rc.rc, rc.healthyAfter ? "healthy" : "STILL UNHEALTHY", rc.dioGrowth);
-	return rc.have;
-}
-
-// The selector body (n1c_mode_trial). Success unless the arguments are malformed; the verdict is inside *o.
-uint32_t modeTrial(uint64_t row, uint64_t dwellMs, uint64_t flags, struct rdna4n_mode_result *o) {
-	if (o == nullptr || !mt_ensure_lock()) return rdna4scan::kNoResources;
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) return rdna4scan::kBusy;
-	if (row == 120u) {
-		const int otg = lit_otg();
-		dcn_log_dp_preflight(otg >= 0 ? static_cast<uint32_t>(otg) : rdna4dp::unknown,
-		                     {2560u, 1440u, 2720u, 1525u, 497750000ull}, "trial-reference-only-not-current-EDID");
-	}
-	rdna4mt::run_trial(kMtHw, gMt, mt_timing(), row > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)row, dwellMs > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)dwellMs, flags > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)flags, o);
-	RDNA4LOG("mode-trial: row %u dwell %u ms -> %s (verdict %u, deny %u, flags %#x): wrote %u, skipped %u; watchdog %u; latched %u",
-	       o->row, o->dwell_req_ms, o->verdict == RDNA4N_MODE_V_PASS ? "PASS" : o->verdict == RDNA4N_MODE_V_DENIED ? "DENIED" : "FAILED", o->verdict, o->deny, o->flags, o->nwrite, o->nskip, o->wd_fired, o->latched);
-	RDNA4LOG("mode-trial: OTG %u -> %u mHz (expected %u), after %u mHz; DIO fifo %u -> %u count %u -> %u; registers still differing %u",
-	       o->rate_before_mhz, o->rate_trial_mhz, o->rate_expect_mhz, o->rate_after_mhz, o->fifo_before, o->fifo_after, o->errcnt_before, o->errcnt_after, o->mismatch);
-	RDNA4LOG("mode-trial: underflow HUBP %#x/%#x/%#x OPTC %#x/%#x/%#x (before/settle/after), max status %u timeout %u, %u samples, %u clears, first at %u ms",
-	       o->ext.uf_hubp_before, o->ext.uf_hubp_settle, o->ext.uf_hubp_after, o->ext.uf_optc_before, o->ext.uf_optc_settle, o->ext.uf_optc_after, o->ext.uf_hubp_max, o->ext.uf_timeout_max, o->ext.uf_samples, o->ext.uf_clears, o->ext.uf_first_ms);
-	RDNA4LOG("mode-trial: resync runs %u attempts %u rc %u/%u blank %u us unblank %u us DIO growth %u restore rc %u / %u; lock rc %u wait %u us pending %#x vert max %u db %#x/%#x/%#x drr %u/%u/%u",
-	       o->ext.rs_runs, o->ext.rs_attempts, o->ext.rs_rc_first, o->ext.rs_rc_last, o->ext.rs_blank_us, o->ext.rs_unblank_us, o->ext.rs_dio_errs, o->ext.rs_restore_rc, o->ext.rs_restore_dio_errs,
-	       o->ext.lk_rc, o->ext.lk_wait_us, o->ext.lk_pending_seen, o->ext.lk_vert_max, o->ext.lk_db_before, o->ext.lk_db_during, o->ext.lk_db_after, o->ext.lk_drr_before, o->ext.lk_drr_during, o->ext.lk_drr_after);
-	if (o->row == RDNA4N_MODE_ROW_120 || o->ext.hold_state != 0u || o->ext.hold_pre != 0u)
-		RDNA4LOG("mode-trial: clock hold %s: raise rc %u (pre %u) in %u ms, DFS %u/%u kHz; release rc %u in %u ms, DFS %u/%u kHz; %u DAL msgs; sampled %u (lost %u), lowest %u/%u kHz; flags %#x",
-		       rdna4dal::hold_state_name(o->ext.hold_state), o->ext.hold_rc, o->ext.hold_pre, o->ext.hold_raise_ms, o->ext.hold_khz_raised[0], o->ext.hold_khz_raised[1], o->ext.hold_rel_rc, o->ext.hold_release_ms,
-		       o->ext.hold_khz_released[0], o->ext.hold_khz_released[1], o->ext.hold_msgs, o->ext.hold_samples, o->ext.hold_lost, o->ext.hold_dfs_min[0], o->ext.hold_dfs_min[1], o->ext.hold_flags);
-	return rdna4scan::kOk;
-}
-
-bool modeTrialBusy() { return __atomic_load_n(&gMt.busy, __ATOMIC_SEQ_CST) != 0u; }
-
-// ---- 0.0.609: the HELD mode (row 120): the launcher, the runner thread, the release and the session hook -----------------------------------------------------------------------------------------
-// The whole trial runs on ONE kernel thread (mt_hold_runner) with a HoldCfg; the selector's caller only starts it and waits for the entry snapshot (or the end, when the trial was denied or failed). Nothing here
-// takes a lock but through mt_lock / mt_unlock (the copies of the result buffers); the waits are IOSleep with nothing held.
-static rdna4mt::HoldCfg gMtHoldCfg { 0u, 0u };
-static void mt_hold_runner(void *, wait_result_t) {
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) {
-		rdna4mt::hold_runner_done(gMt);
-		RDNA4LOG("mode-hold: runner could not acquire a display transaction");
-		__atomic_fetch_sub(&gMtHoldAlive, 1u, __ATOMIC_RELEASE);
-		return;
-	}
-	const rdna4mt::HoldCfg cfg = gMtHoldCfg;
-	rdna4mt::run_trial(kMtHw, gMt, mt_timing(), RDNA4N_MODE_ROW_120, cfg.maxMs, 0u, &gMt.heldFinal, &cfg);
-	RDNA4LOG("mode-hold: ENDED verdict %u (end %u, flags %#x, hold_flags %#x): held %u ms, %u register(s) still differ, latched %u", gMt.heldFinal.verdict, gMt.heldFinal.hold_end, gMt.heldFinal.flags, gMt.heldFinal.hold_flags,
-	       gMt.heldFinal.dwell_done_ms, gMt.heldFinal.mismatch, gMt.heldFinal.latched);
-	rdna4mt::hold_runner_done(gMt);                                   // the result buffer is final; the hold slot is free
-	__atomic_fetch_sub(&gMtHoldAlive, 1u, __ATOMIC_RELEASE);        // the thread touches nothing of ours after this
-}
-static void mt_result_denied(struct rdna4n_mode_result *o, uint32_t why) {
-	rdna4mt::detail::zero(o);
-	o->row = RDNA4N_MODE_ROW_120;
-	rdna4mt::detail::deny(kMtHw, gMt, o, why);
-}
-static void mt_copy_result(struct rdna4n_mode_result *o, const struct rdna4n_mode_result &src) { mt_lock(nullptr); *o = src; mt_unlock(nullptr); }
-uint32_t modeHold(uint32_t sess, uint64_t maxMs, uint64_t flags, struct rdna4n_mode_result *o) {
-	if (o == nullptr || !mt_ensure_lock()) return rdna4scan::kNoResources;
-	const uint64_t want = maxMs == 0ull ? (uint64_t)RDNA4N_MODE_DEFAULT_HOLD_MS : maxMs;
-	const rdna4mt::HoldCfg cfg { want > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)want, flags > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)flags };
-	if (!rdna4mt::hold_cfg_ok(cfg)) { mt_result_denied(o, RDNA4N_MODE_D_BAD_DWELL); return rdna4scan::kOk; }
-	if (!rdna4mt::hold_launch_claim(gMt)) { mt_result_denied(o, RDNA4N_MODE_D_BUSY); return rdna4scan::kOk; }   // one hold at a time, from the claim until its runner is done
-	rdna4mt::hold_launch_prepare(gMt, sess, cfg);
-	gMtHoldCfg = cfg;
-	__atomic_fetch_add(&gMtHoldAlive, 1u, __ATOMIC_ACQ_REL);
-	thread_t th = nullptr;
-	const kern_return_t kr = kernel_thread_start(&mt_hold_runner, nullptr, &th);
-	if (kr != KERN_SUCCESS) {
-		__atomic_fetch_sub(&gMtHoldAlive, 1u, __ATOMIC_ACQ_REL);
-		rdna4mt::hold_runner_done(gMt);
-		RDNA4LOG("mode-hold: the hold thread did not start (kr %#x)", kr);
-		mt_result_denied(o, RDNA4N_MODE_D_WATCHDOG);
-		return rdna4scan::kOk;
-	}
-	thread_deallocate(th);
-	RDNA4LOG("mode-hold: STARTED by session %u: max %u ms, flags %#x (HANDOFF %d)", sess, cfg.maxMs, cfg.flags, (cfg.flags & RDNA4N_HOLD_F_HANDOFF) != 0u ? 1 : 0);
-	// Wait (bounded, ~90 s: the pre-hold phases take ~12 s) for the hold to be UP or for the trial to have ended without one.
-	for (uint32_t i = 0; i < 9000u; i++) {
-		if (rdna4mt::ld(gMt.held) != 0u) { mt_copy_result(o, gMt.heldEntry); return rdna4scan::kOk; }
-		if (rdna4mt::ld(gMt.runnerDone) != 0u) { mt_copy_result(o, gMt.heldFinal); return rdna4scan::kOk; }
-		/*nolock*/ IOSleep(10);
-	}
-	RDNA4LOG("mode-hold: the hold neither entered nor ended in 90 s (it continues on its own; the watchdog bounds it)");
-	return rdna4scan::kBusy;
-}
-// ModeRelease: end a running hold (unless QUERY), wait for the whole end sequence, hand back the FINAL result; DENIED (not held) when no hold ever ran this boot.
-uint32_t modeRelease(uint64_t flags, struct rdna4n_mode_result *o) {
-	if (o == nullptr || !mt_ensure_lock()) return rdna4scan::kNoResources;
-	if ((flags & ~(uint64_t)RDNA4N_REL_F_MASK) != 0ull) return rdna4scan::kBadArg;
-	const bool query = (flags & RDNA4N_REL_F_QUERY) != 0ull;
-	if (rdna4mt::ld(gMt.held) != 0u && query) { mt_copy_result(o, gMt.heldEntry); return rdna4scan::kOk; }
-	if (rdna4mt::ld(gMt.launching) == 0u) {                            // no hold is running: the last one's final result, if there was one
-		if (gMt.heldFinal.verdict == 0u) { mt_result_denied(o, RDNA4N_MODE_D_NOT_HELD); return rdna4scan::kOk; }
-		mt_copy_result(o, gMt.heldFinal);
-		return rdna4scan::kOk;
-	}
-	if (query) { mt_result_denied(o, RDNA4N_MODE_D_NOT_HELD); return rdna4scan::kOk; }   // a hold is starting but is not up yet
-	if (rdna4mt::hold_request_release(gMt)) RDNA4LOG("mode-hold: RELEASE requested");
-	for (uint32_t i = 0; i < 4000u; i++) {                           // the end sequence is ~10 s at the worst
-		if (rdna4mt::ld(gMt.runnerDone) != 0u && rdna4mt::ld(gMt.launching) == 0u) { mt_copy_result(o, gMt.heldFinal); return rdna4scan::kOk; }
-		/*nolock*/ IOSleep(10);
-	}
-	return rdna4scan::kBusy;
-}
-// The native client's close (n1c_close, AFTER its scanout plane was put back, under the client lock): atomic words only.
-void modeHoldSessionClosed(uint32_t sess) { rdna4mt::hold_session_closed(kMtHw, gMt, sess); }
-bool modeHoldActive() { return rdna4mt::ld(gMt.launching) != 0u || rdna4mt::ld(gMt.held) != 0u; }
-
-// Kext stop: end a running trial (restore + ABORT), put the golden set back, wait (bounded) for the watchdog threads. Called first thing in scanShutdown, before the registers are unmapped.
-static void mt_shutdown() {
-	if (gMtLock == nullptr) return;
-	rdna4mt::request_abort(kMtHw, gMt);
-	rdna4mt::hold_abort_scan(kMtHw, gMt);    // 0.0.609: as in mt_emergency_restore
-	const bool idle = rdna4mt::wait_idle(kMtHw, gMt, 20000u, 50u);
-	if (gMt.everWrote) {
-		uint32_t restored = 0; bool have = false;
-		const uint32_t bad = rdna4mt::restore_from_golden(kMtHw, gMt, &restored, &have);
-		// 0.0.607 (P4 caller: the kext stop): after a VERIFIED golden restore (registers equal and the back end healthy) a clock hold still HELD is released; otherwise it stays (STUCK).
-		uint32_t prc = 0u;
-		const bool healthy = rdna4mt::health_now(kMtHw, &prc);
-		if (have) (void)rdna4mt::emergency_release(kMtHw, gMt, mt_timing(), idle, bad, healthy, 0u);
-	}
-	for (uint32_t i = 0; i < 2000u && (__atomic_load_n(&gMtWdAlive, __ATOMIC_ACQUIRE) != 0u || __atomic_load_n(&gMtHoldAlive, __ATOMIC_ACQUIRE) != 0u); i++) /*nolock*/ IOSleep(1);
-	if (__atomic_load_n(&gMtWdAlive, __ATOMIC_ACQUIRE) != 0u) RDNA4LOG("mode-trial: kext stop: a watchdog thread is still alive after 2 s");
-	if (__atomic_load_n(&gMtHoldAlive, __ATOMIC_ACQUIRE) != 0u) RDNA4LOG("mode-trial: kext stop: a hold thread is still alive after 2 s");
-}
+bool modeTrialBusy() { return false; }
 
 static void scan_shutdown_under_txn() {
-	mt_shutdown();                           // build 0.0.605: the mode trial ends and the golden set is put back first (before the scan-lock early return: a trial needs no scan lock)
-	scanXShutdown();                        // 0.0.661 (M6 Stage 1b): instance 2's A is restored (and its watchdog waited for) before the registers go away; inert when the latches are OFF
 	if (gScan.lock != nullptr) {
 		uint64_t r[2] = { 1, 0 };
 		(void)scan_restore("kext stop", true, 0u, r);
 		for (uint32_t i = 0; i < 2000u && __atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u; i++) /*nolock*/ IOSleep(1);
 		if (__atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u) RDNA4LOG("rdna4scan: kext stop: a watchdog thread is still alive after 2 s");
 	}
-	wait_for_dcn_threads_quiescent();
+	while (__atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u) {
+		IOSleep(1);
+	}
 }
 
 // Kext stop: restore the console (idempotent), then use a final unbounded

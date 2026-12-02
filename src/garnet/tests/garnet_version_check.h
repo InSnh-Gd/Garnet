@@ -64,7 +64,6 @@ inline bool header_and_sources_match(const std::string &root, const std::string 
     const std::string vh = read_all(root + "/src/garnet/src/garnet_version.h");
     const std::string kmod = read_all(root + "/src/garnet/src/kmod_info.c");
     const std::string mnub = read_all(root + "/src/garnet/src/GarnetAccelLink.cpp");
-    const std::string dnub = read_all(root + "/src/garnet/src/GarnetDisplayNub.cpp");
     const std::string wantStr = "GARNET_KEXT_VERSION_STR \"" + ver + "\"";
     const std::string wantBuild = "GARNET_KEXT_BUILD";
     uint32_t hdrBuild = 0u;
@@ -81,8 +80,7 @@ inline bool header_and_sources_match(const std::string &root, const std::string 
            hdrBuild >= build &&
            kmod.find("GARNET_KEXT_VERSION_STR") != std::string::npos &&
            s1ch.find("constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;") != std::string::npos &&
-           count_sub(mnub, "GARNET_KEXT_BUILD") >= 2 &&
-           count_sub(dnub, "GARNET_KEXT_BUILD") >= 1;
+           count_sub(mnub, "GARNET_KEXT_BUILD") >= 1;
 }
 
 inline bool all_match(const std::string &root) {
@@ -92,10 +90,36 @@ inline bool all_match(const std::string &root) {
 }
 
 inline std::string read_native_engine(const std::string &amdDir) {
-    return read_all(amdDir + "/garnet_ring_submit.cpp") + "\n" +
+    return read_all(amdDir + "/garnet_submit_internal.hpp") + "\n" +
            read_all(amdDir + "/garnet_session_vm.cpp") + "\n" +
            read_all(amdDir + "/garnet_vram_alloc.cpp") + "\n" +
-           read_all(amdDir + "/garnet_submit_internal.hpp");
+           read_all(amdDir + "/garnet_ring_gfx.cpp") + "\n" +
+           read_all(amdDir + "/garnet_ring_compute.cpp") + "\n" +
+           read_all(amdDir + "/garnet_buffer_ops.cpp") + "\n" +
+           read_all(amdDir + "/garnet_hang_recovery.cpp") + "\n" +
+           read_all(amdDir + "/garnet_app_policy.cpp");
+}
+
+inline std::string read_driver_sources(const std::string &srcDir) {
+    return read_all(srcDir + "/GarnetDriver.hpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverInternal.hpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverCore.cpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverBarRebar.cpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverStages.cpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverIrq.cpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverPmS3.cpp") + "\n" +
+           read_all(srcDir + "/GarnetDriverDiag.cpp");
+}
+
+inline std::string read_primary_fb_sources(const std::string &srcDir) {
+    return read_all(srcDir + "/GarnetPrimaryFramebuffer.hpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFramebufferInternal.hpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbCore.cpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbEdidAux.cpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbModeset.cpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbFams2Pm.cpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbVblHpd.cpp") + "\n" +
+           read_all(srcDir + "/GarnetPrimaryFbCursor.cpp");
 }
 
 }  // namespace garnet_test_ver

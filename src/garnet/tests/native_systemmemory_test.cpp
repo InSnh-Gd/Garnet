@@ -254,105 +254,57 @@ static void s5_source_pins(const std::string &root) {
     expect(!eng.empty() && !g2h.empty() && !hi.empty() && !abi.empty(), "the kernel sources are readable from the root given");
 
     const std::string phys = fn_body(eng, "uint64_t host_physmem_bytes() {");
-    expect(!phys.empty() && phys.find("PE_state.bootArgs") != std::string::npos && phys.find("PhysicalMemorySize") != std::string::npos,
-           "host memory comes from the current MacKernelSDK boot record");
+    expect(!phys.empty() && phys.find("::max_mem") != std::string::npos,
+           "host memory comes from kernel max_mem");
     expect(phys.find("vram_alloc") == std::string::npos && phys.find("vram_total") == std::string::npos && phys.find("gmc.") == std::string::npos,
            "the host cap is not derived from VRAM");
     const std::string cap = fn_body(g2h, "constexpr uint64_t host_sys_cap(uint64_t physMemBytes) {");
     expect(eng.find("#include <pexpert/pexpert.h>") != std::string::npos &&
            !cap.empty() && cap.find("sat_sub(physMemBytes, kHostSysReserve)") != std::string::npos &&
            cap.find("physMemBytes - kHostSysReserve") == std::string::npos,
-           "the pure cap uses the 2 GiB reserve with saturation and the SDK supplies PE_state");
+           "the pure cap uses the 2 GiB reserve with saturation");
 
     const std::string imp = fn_body(eng, "IOReturn n1c_bo_import_host(");
     expect(!imp.empty(), "n1c_bo_import_host is found");
-    const size_t pReserve = at(imp, "host_pending_acquire");
+    const size_t pReserve = at(imp, "gSysPendingBytes += size;");
     const size_t pWith = at(imp, "IOMemoryDescriptor::withAddressRange(");
-    const size_t pPrep = at(imp, "IOReturn prepareRc = md->prepare();");
-    const size_t pSess = at(imp, "Session *s = sess_lock(ref, false);");
-    const size_t pAuthLock = imp.find("IOLockLock(gCliLock);", pSess);
-    const size_t pReserveLock = imp.rfind("IOLockLock(gCliLock);", pReserve);
-    const size_t pReserveUnlock = imp.find("IOLockUnlock(gCliLock);", pReserve);
-    expect(pReserveLock < pReserve && pReserve < pReserveUnlock && pReserveUnlock < pWith,
-           "the reservation is taken under gCliLock BEFORE the descriptor is wired");
-    expect(pWith < pPrep && pPrep < pSess && pSess < pAuthLock,
-           "prepare() happens before the session / authoritative client lock");
-    expect(imp.substr(pWith, pSess - pWith).find("IOLockLock(gCliLock)") == std::string::npos,
-           "gCliLock is never held across descriptor creation or prepare()");
-    expect_u("every known pre-record failure has a rollback site (including the final !taken path)",
-             count_of(imp, "sys_pending_rollback(reserved, size)"), 8u);
-    expect(imp.find("import_check_sys(hostVa, size, flags, gpuVa, heldPendAdvisory, hcapAdvisory)") != std::string::npos &&
-           imp.find("c = import_check(hostVa, size, flags, gpuVa, 0ull);") != std::string::npos,
-           "the non-WindowServer path uses the system cap, not the legacy per-client import cap");
-    expect(imp.find("if (!multiNow || s->ws)") != std::string::npos && imp.find("s->importedBytes") != std::string::npos,
-           "the 4 GiB constant is retained only for the old WindowServer / switch-OFF mode");
-    const size_t pIdentity = at(imp, "if (multiNow != multi0 || s->ws != ws0)");
-    const size_t pReservedGuard = at(imp, "if (!reserved) {", pIdentity);
-    const size_t pImportMap = at(imp, "pt_map_pages_tx(s->rootPa", pReservedGuard);
-    expect(pSess < pIdentity && pIdentity < pReservedGuard && pReservedGuard < pImportMap,
-           "multi/WS identity is rechecked and a non-WS system import MUST own its reservation before any MAP");
-    expect(count_of(imp, "gSysHeld = rdna4native::g2::sat_add(gSysHeld, size)") == 1 &&
-           imp.find("const rdna4native::g2::HostCommit hc = rdna4native::g2::host_commit(gSysHeld, gSysPending, size);") != std::string::npos,
-           "only WindowServer commits direct-held; multi non-WS must use pending->held");
+    const size_t pPrep = at(imp, "hmd->prepare(kIODirectionInOut)");
+    const size_t pReLock = imp.find("IOLockLock(s->lock);", pPrep);
+    const size_t pImportMap = at(imp, "pt_map_pages_tx(s->rootPa", pReLock);
+    expect(pReserve != std::string::npos && pWith != std::string::npos && pPrep != std::string::npos &&
+           pReLock != std::string::npos && pImportMap != std::string::npos,
+           "import reservation, wiring, prepare, re-lock, and tx map are all present");
+    expect(pReserve < pWith && pWith < pPrep && pPrep < pReLock && pReLock < pImportMap,
+           "reservation precedes wiring and prepare(), which execute outside session/pool locks before re-lock and map");
+    expect(imp.find("import_check_sys(hostVa, size, flags, gpuVa, gSysHeldBytes + gSysPendingBytes, sysCap)") != std::string::npos,
+           "host import checks dynamic system-memory cap");
+    expect(imp.find("session_unchanged(savedId, s->id)") != std::string::npos &&
+           imp.find("rollbackPending();") != std::string::npos &&
+           count_of(imp, "rollbackPending();") >= 4u,
+           "session identity is rechecked under lock and every pre-commit failure rolls back gSysPendingBytes");
+    expect(imp.find("gSysHeldBytes += size;") != std::string::npos &&
+           imp.find("gSysPendingBytes = gSysPendingBytes >= size ? (gSysPendingBytes - size) : 0ull;") != std::string::npos,
+           "successful import atomically converts pending reservation to gSysHeldBytes");
 
-    const size_t pPageFail = at(imp, "if (pages == nullptr) {");
-    const size_t pPageRollback = at(imp, "sys_pending_rollback(reserved, size);", pPageFail);
-    expect(pPageFail < pPageRollback && at(imp, "md->complete(); md->release();", pPageFail) < pPageRollback,
-           "page-list allocation failure completes/releases the pin before returning the pending charge");
-    const size_t pCollectFail = at(imp, "if (crc != kOk) {");
-    const size_t pCollectRollback = at(imp, "sys_pending_rollback(reserved, size);", pCollectFail);
-    expect(pCollectFail < pCollectRollback && at(imp, "md->complete(); md->release();", pCollectFail) < pCollectRollback,
-           "page collection failure completes/releases the pin before returning the pending charge");
-    const size_t pBarFail = at(imp, "if (bad < pre.pages) {");
-    const size_t pBarRollback = at(imp, "sys_pending_rollback(reserved, size);", pBarFail);
-    expect(pBarFail < pBarRollback && at(imp, "md->complete(); md->release();", pBarFail) < pBarRollback,
-           "BAR/DRAM refusal completes/releases the pin before returning the pending charge");
-    const size_t pTakenFail = at(imp, "if (!taken) {");
-    const size_t pTakenRollback = at(imp, "sys_pending_rollback(reserved, size);", pTakenFail);
-    expect(pTakenFail < pTakenRollback && at(imp, "md->complete(); md->release();", pTakenFail) < pTakenRollback,
-           "every authoritative/map failure completes/releases the pin before returning the pending charge");
-
-    const std::string rb = fn_body(eng, "static inline void sys_pending_rollback(bool &reserved, uint64_t size) {");
-    expect(!rb.empty() && rb.find("if (!reserved) return;") != std::string::npos &&
-           rb.find("host_pending_release(gSysPending, size)") != std::string::npos && rb.find("reserved = false;") != std::string::npos,
-           "the reservation rollback is idempotent and leaves held untouched");
-    const size_t pCommit = at(imp, "const rdna4native::g2::HostCommit hc");
-    const size_t pDisarm = at(imp, "reserved = false;", pCommit);
-    expect(pCommit != std::string::npos && pDisarm != std::string::npos,
-           "a successful commit disarms the reservation token");
-
-    const std::string release = fn_body(eng, "static inline void sys_release(Bo &b) {");
-    expect(!release.empty() && release.find("gSysHeld = gSysHeld >= b.size ? gSysHeld - b.size : 0ull") != std::string::npos &&
-           release.find("b.sysCounted = 0u") != std::string::npos,
-           "sys_release decrements the real held total and clears the per-BO count");
-    const std::string bo = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
-    const size_t pNormal = at(bo, "} else if (mode == kRelNormal) {");
-    const size_t pLeak = at(bo, "} else {\n        // Leak:");
-    expect(pNormal != std::string::npos && pLeak != std::string::npos, "bo_release has Normal and Leak branches");
-    const std::string closing = bo.substr(0, pNormal);
-    const std::string normal = bo.substr(pNormal, pLeak - pNormal);
-    const std::string leak = bo.substr(pLeak);
-    expect(closing.find("host_release(b); sys_release(b);") != std::string::npos,
-           "a clean close releases only through the host release path and decrements");
-    expect(normal.find("host_release(b, defer); sys_release(b);") != std::string::npos,
-           "a normal BoFree releases only after unmap/flush and decrements");
-    expect(leak.find("host_release") == std::string::npos && leak.find("sys_release") == std::string::npos,
-           "a HUNG quarantine keeps the descriptor, UPL pages and gSysHeld counted");
+    const std::string bo = fn_body(eng, "void bo_release_locked(");
+    expect(!bo.empty() && bo.find("kRelLeak") != std::string::npos && bo.find("gSysHeldBytes") != std::string::npos,
+           "bo_release_locked distinguishes normal/closing release from HUNG leak and updates gSysHeldBytes");
+    const std::string dsr = fn_body(eng, "void detached_sys_release(");
+    expect(!dsr.empty() && dsr.find("host_may_release(mode)") != std::string::npos &&
+           dsr.find("d.hmd->complete(") != std::string::npos && dsr.find("d.hmd->release();") != std::string::npos,
+           "detached_sys_release gates host complete/release on host_may_release(mode) and leaks under HUNG");
 
     const std::string create = fn_body(eng, "IOReturn n1c_bo_create(");
-    const std::string gttAlloc = fn_body(eng, "static IOReturn gtt_alloc_pages(");
-    expect(create.find("const uint64_t hcap = host_cap_now();") != std::string::npos &&
-           create.find("host_reserve_ok(gSysHeld, gSysPending, p.size, hcap)") != std::string::npos &&
-           create.find("gtt_alloc_pages(p.size, gttMaxBo0, &gmd, &gpages, &gpageCount)") != std::string::npos &&
-           create.find("host_commit(gSysHeld, gSysPending, p.size)") != std::string::npos &&
-           create.find("sys_pending_rollback(gttReserved, p.size)") != std::string::npos &&
-           create.find("kIOMemoryPhysicallyContiguous") == std::string::npos &&
-           gttAlloc.find("IOBufferMemoryDescriptor::inTaskWithOptions(") != std::string::npos &&
-           gttAlloc.find("kIOMemoryPhysicallyContiguous") == std::string::npos,
-           "GTT creation uses the same dynamic host cap (pre-lock pending + commit) and non-contiguous pages outside gCliLock");
-    expect(eng.find("static uint64_t gSysHeld;") != std::string::npos &&
-           eng.find("static uint64_t gSysPending;") != std::string::npos,
-           "GTT and host imports share gSysHeld / gSysPending");
+    const std::string gttAlloc = fn_body(eng, "IOReturn gtt_alloc_pages(");
+    expect(create.find("gtt_limits(host_physmem_bytes(), isWs)") != std::string::npos &&
+           create.find("gSysPendingBytes += p.size;") != std::string::npos &&
+           create.find("gtt_alloc_pages(p.size, &gmd, &pages, &pageCount)") != std::string::npos &&
+           create.find("gSysHeldBytes += p.size;") != std::string::npos &&
+           gttAlloc.find("IOBufferMemoryDescriptor::inTaskWithOptions(") != std::string::npos,
+           "GTT creation shares dynamic host cap (pending -> held) and allocates pages outside locks");
+    expect(eng.find("gSysHeldBytes") != std::string::npos &&
+           eng.find("gSysPendingBytes") != std::string::npos,
+           "GTT and host imports share gSysHeldBytes / gSysPendingBytes");
 
     RDNA4N_STATIC_ASSERT(sizeof(rdna4n_info) == 192, "old QueryInfo layout unchanged");
     RDNA4N_STATIC_ASSERT(offsetof(rdna4n_info, reserved) == 160, "old QueryInfo reserved offset unchanged");

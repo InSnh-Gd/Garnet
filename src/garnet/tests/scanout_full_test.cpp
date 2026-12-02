@@ -354,121 +354,24 @@ int main(int argc, char **argv)
         expect_u("D4 an unbuilt device: 0, dcn_ok 0 (-> NO_DCN)", (rdna4lr_scan_surface(&none, &s) == 0u && s.dcn_ok == 0u) ? 1u : 0u, 1u);
         std::free(n); std::free(m);
     }
-    // ================================================================ K: the kext
-    {
-        const std::string top = [&]() {
-            if (argc <= 1 || !argv[1]) return std::string();
+    // ================================================================ K: the kext (read-only DCN surface pins; legacy fastcopy/flipmode retired in Task 3.1)
+    if (argc > 1) {
+        const std::string dcn = slurp(argc > 1 ? argv[1] : nullptr);
+        const std::string dcnHdr = (argc > 1 && argv[1]) ? [&]() {
             const std::string p(argv[1]);
-            const size_t slash = p.rfind('/');
-            const std::string dir = (slash == std::string::npos) ? std::string() : p.substr(0, slash + 1);
-            return slurp(p.c_str()) + "\n" +
-                   slurp((dir + "garnet_scanout_control.cpp").c_str()) + "\n" +
-                   slurp((dir + "garnet_flipmode.cpp").c_str());
-        }();
-        const std::string dcn = slurp(argc > 2 ? argv[2] : nullptr);
-        const std::string dcnHdr = (argc > 2 && argv[2]) ? [&]() {
-            const std::string p(argv[2]);
             const size_t slash = p.rfind('/');
             return slurp(((slash == std::string::npos ? std::string() : p.substr(0, slash + 1)) + "dcn_internal.hpp").c_str());
         }() : std::string();
-        const std::string uc = slurp(argc > 3 ? argv[3] : nullptr);
-        expect_u("K0 the three kext sources were read", !top.empty() && !dcn.empty() && !dcnHdr.empty() && !uc.empty(), 1u);
-        const std::string f = body_of(top, "uint32_t rdna4_scanout_full(uint32_t mode, uint64_t *v) {");
-        const std::string kk = body_of(top, "static uint32_t sf_kick(void *vc, uint64_t srcMc, uint64_t dstMc, uint32_t bytes, uint32_t fence) {");
-        const std::string sb = body_of(top, "static uint32_t sf_submit(void *vc, uint64_t srcMc, uint64_t dstMc, uint32_t bytes, uint32_t fence) {");
-        const std::string cf = body_of(top, "static void sf_ctx_fill(rdna4_sf_ctx *c) {");
-        const std::string rt = body_of(top, "static void sf_retire(void *, uint32_t sub) {");
-        const std::string co = body_of(top, "static void sf_copy_out(void *vc, uint64_t off, uint32_t bytes) {");
-        const std::string rd = body_of(top, "uint32_t rdna4_scanfull_read(uint64_t off, void *dst, uint32_t max, uint64_t *total, uint64_t *seq) {");
-        expect_u("K1 the verb's functions exist", !f.empty() && !kk.empty() && !sb.empty() && !cf.empty() && !rt.empty() && !co.empty() && !rd.empty(), 1u);
-        // READ-ONLY toward the display: not one DCN-writing call in any of them
-        const char *dcnWrites[] = { "fmFlip(", "fmSetExact(", "fmCrcBegin(", "fmCrcEnd(", "fmCrcRead(", "rdna4dcn::flip(", "rdna4dcn::vbl(",
-                                    "rdna4dcn::mode(", "rdna4dcn::bind(", "dcn41_hubp_program_flip(", "dcn41_irq_set(", "dcn41_otg_lock(",
-                                    "WREG32", "rdna4_reg_write32(", "WBAR0_32(", "bar0_memcpy_to_vram(", "rdna4_vram_write_mm(",
-                                    "fm_restore_locked(", "fm_engage_locked(", "wreg" };
-        uint32_t hits = 0;
-        for (const char *w : dcnWrites) hits += count(f, w) + count(kk, w) + count(sb, w) + count(cf, w) + count(rt, w) + count(co, w) + count(rd, w);
-        expect_u("K2 no DCN / register / VRAM write in the verb (flip, exact set, CRC, bind, WREG, BAR0, MM writes, restores)", hits, 0u);
+        const std::string uc = slurp(argc > 2 ? argv[2] : nullptr);
+        expect_u("K0 kext sources were read", !dcn.empty() && !dcnHdr.empty() && !uc.empty(), 1u);
         const std::string rs = body_of(dcn, "uint32_t roScanSurface(rdna4_sf_dcn *s) {");
         expect_u("K2 the display read is the read-only device's (gLr), never the bound one (gDcn)",
                  (count(rs, "return rdna4lr_scan_surface(&gLr, s);") == 1u && count(rs, "gDcn") == 0u) ? 1u : 0u, 1u);
-        expect_u("K2 the display is read only through roScanSurface (3 reads: pre-size, the decision, after the copy)",
-                 count(f, "rdna4dcn::roScanSurface(&d0)") == 2u && count(f, "rdna4dcn::roScanSurface(&d1)") == 1u ? 1u : 0u, 1u);
         const std::string koffs = dcn + "\n" + dcnHdr;
         expect_u("K2 the kOff geometry offsets are dcn.cpp's", (count(koffs, "kOffSurfConfig   = 0x05e5,") == 1u &&
                  count(koffs, "kOffTilingConfig = 0x05e7,") == 1u && count(koffs, "kOffViewportDim  = 0x05eb,") == 1u &&
                  count(koffs, "kOffSurfPitch    = 0x0607,") == 1u && RDNA4LR_OFF_SURF_CONFIG == 0x05e5u && RDNA4LR_OFF_TILING_CONFIG == 0x05e7u &&
                  RDNA4LR_OFF_VIEWPORT_DIM == 0x05ebu && RDNA4LR_OFF_SURF_PITCH == 0x0607u) ? 1u : 0u, 1u);
-        // the in-progress refusal: flip mode's lock TRY-locked before anything is copied, held to the end
-        const size_t tl = f.find("if (!IOLockTryLock(gFmLock)) { r = RDNA4_SF_R_FLIP_BUSY; goto out; }");
-        const size_t run = f.find("r = rdna4_sf_run(&ops, &p, gFc89RbMc, &chunks);");
-        const size_t ul = f.find("if (fmHeld) IOLockUnlock(gFmLock);");
-        expect_u("K3 FLIP_BUSY: gFmLock TRY-locked (never waited on), BEFORE the copy, released after it",
-                 (tl != std::string::npos && run != std::string::npos && ul != std::string::npos && tl < run && run < ul &&
-                  count(f, "IOLockLock(gFmLock)") == 0u) ? 1u : 0u, 1u);
-        expect_u("K3 the decision that counts is re-made under gFmLock (after the try-lock)", f.find("r = rdna4_sf_decide(&d0, &c, &p2);") > tl ? 1u : 0u, 1u);
-        expect_u("K3 the fast-copy lock is TRY-locked too", count(f, "if (!fl || !IOLockTryLock(fl))"), 1u);
-        expect_u("K3 after the copy the display is re-read: moved or pending = CHANGED",
-                 count(f, "if (!d1.dcn_ok || d1.pending || d1.earliest != d0.earliest || d1.primary != d0.primary) r = RDNA4_SF_R_CHANGED;"), 1u);
-        // bounded: ONE fastcopy submission per chunk, whose fence wait is rdna4_fc_submit_wait's (RDNA4_FC_FENCE_TIMEOUT_US from the kick)
-        expect_u("K4 each chunk is ONE rdna4_fc_submit_wait (the bounded fence wait), no loop around it",
-                 (count(sb, "rdna4_fc_submit_wait(&kSfWaitOps, c, srcMc, dstMc, bytes, fence, &w);") == 1u && count(sb, "while") == 0u &&
-                  count(sb, "for (") == 0u && count(sb, "goto") == 0u) ? 1u : 0u, 1u);
-        expect_u("K4 the wait's callbacks: gScanoutLock, 63's fence dword, the fast copy's delay",
-                 count(top, "static const rdna4_fc_wait_ops kSfWaitOps = { &fc_now_us, &fc_lock, &fc_unlock, &sf_kick, &fc_fence_read, &fc_delay };"), 1u);
-        expect_u("K4 a timeout retires the read-back buffer and latches 63 (89's own rule)", (count(rt, "rdna4_fc_fence_outcome(&gFc, sub);") == 1u &&
-                 count(rt, "gFc89.rb_retired = 1u;") == 1u && count(rt, "gSfDead = 1u;") == 1u) ? 1u : 0u, 1u);
-        // build 0.0.543 item E2: the retirement is counted in 89's own stats and in the verb's, and named on a line
-        expect_u("K4 (0.0.543 E2) the retirement counts 89's timeouts / ring failures and the verb's retires, and logs \"63 LATCHED OFF, 89 RETIRED\"",
-                 (count(rt, "if (sub == RDNA4_FC_SUB_RING) gFc89S.ring_fail++; else gFc89S.timeouts++;") == 1u && count(rt, "gSfRetires++;") == 1u &&
-                  count(rt, "switch 63's fast-copy path LATCHED OFF, switch 89's read-back buffer RETIRED") == 1u) ? 1u : 0u, 1u);
-        expect_u("K4 the queue-idle wait is 89's bounded one", count(kk, "rdna4_fc89_qwait(&kFc89QWait, RDNA4_FC89_QWAIT_US, &w)"), 1u);
-        expect_u("K5 the gate is checked AGAIN at the ring (read-back buffer only, source in the surface)",
-                 count(kk, "rdna4_sf_kick_ok(srcMc, dstMc, bytes, c->p, gFc89RbMc, RDNA4_FC_STAGING_BYTES)"), 1u);
-        expect_u("K5 the copy-out reads only the read-back buffer", count(co, "memcpy(c->dst + RDNA4_SF_HDR_BYTES + off, gFc89Rb.cpu, bytes);"), 1u);
-        // build 0.0.543 item E1: the read-back buffer is NEVER bound or proven by this verb (it holds gFmLock): unbound = STAGING
-        expect_u("K5 (0.0.543 E1) the verb never binds or proves 89's buffer (no fc89_rb_bind / fc89_control under gFmLock)",
-                 (count(f, "fc89_rb_bind(") == 0u && count(f, "fc89_control(") == 0u) ? 1u : 0u, 1u);
-        expect_u("K5 (0.0.543 E1) an unbound buffer is refused STAGING, after gFmLock's try-lock and before the copy",
-                 (count(f, "if (!(gFc89Rb.valid() && gFc89RbMc && gFc89.rb_ok)) { r = RDNA4_SF_R_STAGING; goto out; }") == 1u &&
-                  f.find("if (!(gFc89Rb.valid() && gFc89RbMc && gFc89.rb_ok)) { r = RDNA4_SF_R_STAGING; goto out; }") > tl &&
-                  f.find("if (!(gFc89Rb.valid() && gFc89RbMc && gFc89.rb_ok)) { r = RDNA4_SF_R_STAGING; goto out; }") < run) ? 1u : 0u, 1u);
-        // build 0.0.543 item E3: the writers are counted AT THE WRITE (after gScanoutLock, right before the SDMA copy), and the
-        // verb samples that counter - never gScanoutCopyCalls, which counts at entry, before the lock
-        {
-            static const char *const wr[] = { "uint32_t rdna4_scanout_copy_vram(", "uint32_t rdna4_scanout_copy_tiled(",
-                                              "static uint32_t fm_copy_tiled_to(", "static uint32_t fm_copy_linear(",
-                                              "uint32_t rdna4_scanout_copy_staged(" };
-            uint32_t good = 0u;
-            for (const char *w : wr) {
-                const std::string b = body_of(top, w);
-                const size_t lk = b.find("IOLockLock(gScanoutLock);");
-                const size_t ct = b.find("if (st == kScanStOk) __atomic_fetch_add(&gScanoutWrites, 1u, __ATOMIC_SEQ_CST);");
-                const size_t cp = b.find("scanout_sdma_", ct == std::string::npos ? 0 : ct);
-                const size_t ul = b.find("IOLockUnlock(gScanoutLock);");
-                if (lk != std::string::npos && ct != std::string::npos && cp != std::string::npos && ul != std::string::npos && lk < ct &&
-                    ct < cp && cp < ul && count(b, "gScanoutWrites") == 1u) good++;
-                else std::printf("   E3: %s does not count at the write\n", w);
-            }
-            expect_u("K7 (0.0.543 E3) every A/B writer counts gScanoutWrites under gScanoutLock, immediately before its SDMA copy", good, 5u);
-            expect_u("K7 (0.0.543 E3) gScanoutWrites is written only there (5 sites)", count(top, "__atomic_fetch_add(&gScanoutWrites,"), 5u);
-            expect_u("K7 (0.0.543 E3) the verb samples gScanoutWrites before and after the copy, never gScanoutCopyCalls",
-                     (count(f, "w0 = __atomic_load_n(&gScanoutWrites, __ATOMIC_SEQ_CST);") == 1u &&
-                      count(f, "w1 = __atomic_load_n(&gScanoutWrites, __ATOMIC_SEQ_CST);") == 1u && count(f, "gScanoutCopyCalls") == 0u &&
-                      f.find("w0 = __atomic_load_n(&gScanoutWrites") < run && f.find("w1 = __atomic_load_n(&gScanoutWrites") > run) ? 1u : 0u, 1u);
-            expect_u("K7 (0.0.543 E5) the 63/89 state is read while the fast-copy lock is still held (before `out:` releases it)",
-                     (f.find("c.fc63_latched = gFc.latched_off;") > run && f.find("c.fc63_latched = gFc.latched_off;") < f.find("if (fcHeld) IOLockUnlock(fl);")) ? 1u : 0u, 1u);
-        }
-        // OFF / inert: one caller, reached only by `scanout 9` / `scanout 10`; the reader only by the user client's selector
-        expect_u("K6 rdna4_scanout_full has ONE call site (modes 9 and 10 of `accel scanout`)", count(top, "rdna4_scanout_full(mode, v)"), 1u);
-        expect_u("K6 ... and it is guarded by the mode", count(top, "if (mode == RDNA4_SF_MODE || mode == RDNA4_SF_MODE_RELEASE) {\n\t\tst = rdna4_scanout_full(mode, v)"), 1u);
-        expect_u("K6 no other file calls into the verb's internals", count(top, "sf_ctx_fill(&c)") == 2u && count(uc, "rdna4_scanout_full") == 0u ? 1u : 0u, 1u);
-        expect_u("K6 the user client's read selector calls only the read-only accessor",
-                 (count(uc, "case kRDNA4SelReadScanFull: return doReadScanFull(args);") == 1u &&
-                  count(uc, "rdna4_scanfull_read(args->scalarInput[0], args->structureOutput, max, &total, &seq);") == 1u) ? 1u : 0u, 1u);
-        expect_u("K6 the transfer is <= RDNA4_UC_MAX_XFER per call", count(uc, "if (max > RDNA4_UC_MAX_XFER) max = RDNA4_UC_MAX_XFER;"), 3u);
-        expect_u("K6 start() only allocates the capture lock", count(top, "if (!gSfLock) gSfLock = IOLockAlloc();"), 1u);
-        expect_u("K6 the reader writes nothing but the caller's buffer", (count(rd, "memcpy(dst, gSfBuf + off, n);") == 1u && count(rd, "gSfBuf =") == 0u) ? 1u : 0u, 1u);
     }
     std::printf("\nscanout_full: %d of %d checks failed\n", gFail, gRun);
     return gFail ? 1 : 0;

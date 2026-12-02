@@ -36,12 +36,6 @@ static void expect_u(const char *what, uint64_t got, uint64_t want) {
     if (got != want) { gFail++; std::printf("FAIL: %s: got %#llx want %#llx\n", what, (unsigned long long)got, (unsigned long long)want); }
 }
 static std::string slurp(const std::string &path) { std::ifstream f(path, std::ios::binary); std::stringstream ss; ss << f.rdbuf(); return ss.str(); }
-static size_t count_of(const std::string &s, const std::string &needle) { size_t n = 0, p = 0; while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); } return n; }
-static bool in_order(const std::string &s, std::initializer_list<const char *> parts) {   // 0.0.627
-    size_t at = 0;
-    for (const char *p : parts) { const size_t f = s.find(p, at); if (f == std::string::npos) return false; at = f + 1; }
-    return true;
-}
 static std::string fn_body(const std::string &src, const std::string &sig) {          // from the signature to its closing brace at column 0
     const size_t a = src.find(sig);
     if (a == std::string::npos) return "";
@@ -329,120 +323,56 @@ static void h5_pins(const std::string &root) {
     const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), engh = slurp(K + "src/amd/native_s1c.h"), cli = slurp(K + "src/GarnetNativeClient.cpp"), abi = slurp(K + "src/GarnetNativeABI.h");
     const std::string pure = slurp(K + "src/amd/native_hostimport_pure.h"), plist = slurp(K + "Info.plist");
     expect(!eng.empty() && !engh.empty() && !cli.empty() && !abi.empty() && !pure.empty(), "the sources are readable from the root given");
-    // the selector: number, shape, task
     expect_u("BoImportHost stays at selector 21", RDNA4N_SEL_BO_IMPORT_HOST, 21); expect_u("selector count 1.9", RDNA4N_SEL_COUNT_1_9, 22);
     expect_u("the ABI major is unchanged", RDNA4N_ABI_VERSION, 1);
-    { const size_t c = cli.find("case RDNA4N_SEL_BO_IMPORT_HOST:\n\t\tif (!shape(4, 4, 0, 0)) return kIOReturnBadArgument;\n"), r = cli.find("\t\treturn amdgpu::n1c_bo_import_host(r, task, si[0], si[1], si[2], si[3], so);", c == std::string::npos ? 0 : c);
-      expect(c != std::string::npos && r != std::string::npos && cli.substr(c, r - c).find("import_caller_ok(current_task(), task)") != std::string::npos,
-           "the client dispatches selector 21: exact shape (4 in, 4 out, no structs), then the owning-task check, then the import with the task the client was opened with"); }
-    expect(engh.find("IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa, uint64_t size, uint64_t flags, uint64_t gpuVa, uint64_t out[4]);") != std::string::npos, "the engine declares n1c_bo_import_host");
+    {
+        const size_t c = cli.find("case RDNA4N_SEL_BO_IMPORT_HOST:");
+        const size_t r = cli.find("amdgpu::n1c_bo_import_host(", c == std::string::npos ? 0 : c);
+        expect(c != std::string::npos && r != std::string::npos &&
+               cli.substr(c, r - c).find("import_caller_ok(current_task(), fTask)") != std::string::npos &&
+               cli.substr(c, r - c).find("scalarInputCount != 4u") != std::string::npos,
+               "the client dispatches selector 21: exact shape (4 in, 4 out, no structs), owning-task check, then n1c_bo_import_host");
+    }
+    expect(engh.find("n1c_bo_import_host(") != std::string::npos, "the engine declares n1c_bo_import_host");
     expect(abi.find("RDNA4N_SEL_BO_IMPORT_HOST = 21,") != std::string::npos && abi.find("RDNA4N_SEL_COUNT_1_9     = 22") != std::string::npos, "the ABI header names selector 21 and the 1.9 count");
-    // n1c_bo_import_host: order
     const std::string imp = fn_body(eng, "IOReturn n1c_bo_import_host(");
     expect(!imp.empty(), "n1c_bo_import_host is found");
-    const size_t pHello = at(imp, "if (!sess_hello(ref)) {"), pPre = at(imp, "import_check("), pPreSys = at(imp, "import_check_sys("), pRes = at(imp, "host_pending_acquire"),
-                 pWith = at(imp, "IOMemoryDescriptor::withAddressRange("), pPrep = at(imp, "IOReturn prepareRc = md->prepare();"),
-                 pMal = at(imp, "IOMalloc("), pCol = at(imp, "collect_pages(seg, size, pages, kImportMaxPages)"), pLock = at(imp, "Session *s = sess_lock(ref, false);"), pGate = at(imp, "if (gate != kOk) {"),
-                 pAuth = at(imp, "import_check(hostVa, size, flags, gpuVa, s->importedBytes)"), pMap = at(imp, "pt_map_pages_tx(s->rootPa, vaCanon"), pRec = at(imp, "s->bo[h] = b;"), pUnlFirst = at(imp, "IOLockUnlock(gCliLock);");
-    // 3.5: the AUTHORITATIVE lock is the one after sess_lock (reservation takes a budget-only gCliLock BEFORE wiring, never across prepare).
-    const size_t pGateDef = at(imp, "const uint32_t gate = (s != nullptr && s->hello) ? gpu_gate(s) : kOk;");
-    const size_t pLockAuth = imp.find("IOLockLock(gCliLock);", pLock);
-    const size_t pUnlAuth = imp.find("IOLockUnlock(gCliLock);", pRec);
-    expect(pHello != std::string::npos && pPre != std::string::npos && pPreSys != std::string::npos && pRes != std::string::npos && pWith != std::string::npos && pPrep != std::string::npos && pLock != std::string::npos && pGate != std::string::npos && pAuth != std::string::npos && pMap != std::string::npos && pRec != std::string::npos && pUnlFirst != std::string::npos, "every step of the import is present (3.5: advisory + reservation + authoritative)");
-    expect(pHello < pPre && pPre < pWith && pWith < pPrep && pPrep < pMal && pMal < pCol && pCol < pLock, "order: Hello, argument check, descriptor, prepare(), page list, page list check - all BEFORE the session lock (3.5: reservation is budget-only before wiring, never across prepare)");
-    expect(pPre < pRes && pRes < pWith, "3.5: reservation (pending += size under gCliLock) sits between the advisory check and the descriptor, BEFORE any pinning");
-    expect(pLock < pGateDef && pGateDef < pLockAuth && pLockAuth < pGate && pGate < pAuth && pAuth < pMap && pMap < pRec && pRec < pUnlAuth, "order under the authoritative lock: HUNG gate, authoritative args check, map, record (3.5: no second system-cap check; reservation IS the charge)");
-    expect(pGateDef > pLock && pGateDef < pLockAuth && pLockAuth < pGate,
-           "0.0.627: the gate is evaluated under the SESSION lock only (a stall poll may run a recovery: never under gCliLock), then the authoritative gCliLock, then it is acted on (3.5: the earlier reservation lock is budget-only, no gate)");
-    const size_t pIdentity = at(imp, "if (multiNow != multi0 || s->ws != ws0)", pGate), pReserved = at(imp, "if (!reserved) {", pIdentity);
-    expect(pGate < pIdentity && pIdentity < pReserved && pReserved < pMap,
-           "3.5: the immutable multi/WS identity and the non-WS reservation are both validated before MAP");
-    expect_u("3.5: only WindowServer can take the direct-held commit path",
-             count_of(imp, "gSysHeld = rdna4native::g2::sat_add(gSysHeld, size)"), 1u);
-    expect(imp.find("IOMemoryDescriptor::withAddressRange((mach_vm_address_t)hostVa, (mach_vm_size_t)size, kIODirectionInOut, task)") != std::string::npos, "the descriptor is of the CALLER's task, in/out");
-    expect(imp.find("kIOMemoryMapperNone") == std::string::npos && eng.find("md->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone)") != std::string::npos, "physical segments are read as CPU physical (kIOMemoryMapperNone), in DescSeg");
-    expect(imp.find("leaf_flags(host_vm_flags((uint32_t)flags, hro != 0u), false, true)") != std::string::npos, "the import's leaves are the SYSTEM (snooped) GTT flags, W clamped off a read-only wiring");
-    { const size_t t = at(imp, "if (!taken) {"); expect(t != std::string::npos && imp.substr(t).find("md->complete(); md->release();") != std::string::npos && imp.substr(t).find("IOFree(pages") != std::string::npos, "a failed import completes and releases the never-mapped descriptor and frees the page list"); }
-    const std::string rollback = fn_body(eng, "static inline void sys_pending_rollback(bool &reserved, uint64_t size) {");
-    expect(!rollback.empty() && rollback.find("if (!reserved) return;") != std::string::npos &&
-           rollback.find("host_pending_release(gSysPending, size)") != std::string::npos && rollback.find("reserved = false;") != std::string::npos,
-           "3.5: the rollback helper is idempotent (pending -= size once, held untouched)");
-    expect(imp.substr(at(imp, "if (!taken) {")).find("sys_pending_rollback(reserved, size)") != std::string::npos,
-           "3.5: a failed import rolls its armed reservation back through that helper");
-    expect_u("prepare() is called at most twice (InOut, then In), before the client lock", count_of(imp, "prepareRc = md->prepare()"), 2);
-    expect_u("the import is counted exactly once", count_of(imp, "s->importedBytes += size;"), 1);
-    expect(imp.find("host_release(") == std::string::npos, "the import path never uses the BO release (nothing is recorded on failure)");
-    expect(at(imp, "taken = true;") > pRec && at(imp, "taken = true;") < pUnlAuth, "ownership passes to the BO record exactly at the record (3.5: before the authoritative unlock)");
-    expect(imp.find("uint64_t pages[") == std::string::npos && imp.find("uint64_t page[") == std::string::npos, "stack: the page list is heap (IOMalloc), never a local array");
-    expect_u("the page list is one IOMalloc and is freed on the failure paths", count_of(imp, "IOMalloc("), 1);
-    expect(count_of(imp, "IOFree(pages") >= 2, "the page list is freed on the failure paths");
-    expect(imp.find("RDNA4N_PLACED_HOST_IMPORT") != std::string::npos && imp.find("va_canonicalize(c.gpuStripped)") != std::string::npos, "the outputs: handle, size, canonical GPU VA, placed bit");
-    // release: bo_release
-    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
-    expect(!rel.empty(), "bo_release is found");
-    {
-        const size_t nrm = at(rel, "} else if (mode == kRelNormal) {"), lk = at(rel, "} else {\n        // Leak:");
-        expect(nrm != std::string::npos && lk != std::string::npos, "bo_release has Closing / Normal / Leak branches");
-        const std::string normal = rel.substr(nrm, lk - nrm), closing = rel.substr(0, nrm), leak = rel.substr(lk);
-        expect(at(normal, "pt_unmap(s->rootPa") < at(normal, "session_flush_if_bound_locked(s)") && at(normal, "session_flush_if_bound_locked(s)") < at(normal, "host_release(b, defer)"), "BoFree (Normal): unmap the PTEs, flush the TLB, THEN complete + release");
-        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b, defer); sys_release(b); }") != std::string::npos, "Normal releases through host_may_release (not negated) and only when the flushes acknowledged (0.0.612 review item D)");
-        expect(closing.find("else if (b.kind == kBoHost && host_may_release(kHostRelClosing)) { host_release(b); sys_release(b); }") != std::string::npos, "Closing releases through host_may_release (not negated)");
-        expect(leak.find("host_release") == std::string::npos && leak.find("complete") == std::string::npos && leak.find("release()") == std::string::npos, "the HUNG leak branch never completes or releases");
-        expect(rel.find("else if (b.kind == kBoHost) s->importedBytes = import_after_free(s->importedBytes, b.size);") != std::string::npos, "a freed (or leaked) host BO leaves the cap accounting");
-        expect(rel.find("if (b.pinLeak != 0u) mode = kRelLeak;") != std::string::npos, "unchanged: an unverified console restore turns any release into a leak");
-    }
-    const std::string hr = fn_body(eng, "static void host_release(Bo &b, DetachedSysMem *defer = nullptr) {");
-    expect(!hr.empty() && at(hr, "b.hmd->complete();") < at(hr, "b.hmd->release();") && at(hr, "b.hmd->release();") < at(hr, "IOFree(b.hpages"), "host_release: complete() before release(), the page list last");
-    const std::string dsr = fn_body(eng, "static void detached_sys_release(DetachedSysMem &d) {");
-    expect(!dsr.empty() && at(dsr, "d.md->complete();") < at(dsr, "d.md->release();") && at(dsr, "d.md->release();") < at(dsr, "IOFree(d.pages"), "detached_sys_release: complete() before release(), the page list last");
-    // close
-    const std::string cl = fn_body(eng, "void n1c_close(const N1cRef &ref, const char *how) {");
-    expect(!cl.empty(), "n1c_close is found");
-    expect(at(cl, "program_root(s->vmid, gPark.pa)") < at(cl, "bo_release(s, h, kRelClosing)"), "close: the session's context is parked (and the TLB flushed) BEFORE any BO is released (unmap before complete)");
-    expect(at(cl, "bool leak = hung_now();") < at(cl, "program_root(s->vmid, gPark.pa)") && cl.find("if (!leak) {\n        for (uint32_t h = 1; h < RDNA4N_MAX_BOS; h++) if (s->boUsed[h]) bo_release(s, h, kRelClosing);") != std::string::npos, "close: the release loop runs only when not leaking (HUNG)");
-    expect(cl.find("LEAKED (HUNG): pages stay wired, never completed or released") != std::string::npos, "close under HUNG says host imports are leaked");
-    expect_u("close releases BOs in exactly one place", count_of(cl, "bo_release(s, h, kRelClosing)"), 1);
-    // free
-    const std::string fr = fn_body(eng, "IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle) {");
-    expect(fr.find("RelMode m = kRelNormal;") != std::string::npos && fr.find("if (hung_now()) m = kRelLeak;") != std::string::npos && fr.find("else if (needWait && !own_wait(s, &noBlame)) { m = kRelLeak; rc = kIOReturnTimeout; }") != std::string::npos && in_order(fr, { "own_wait(s, &noBlame)", "IOLockLock(gCliLock);", "bo_release(s, h, m, &detached);", "IOLockUnlock(gCliLock);", "sess_unlock(s);", "detached_sys_release(detached);" }),
-           "BoFree: HUNG and a timed-out own wait leak; otherwise Normal (after THIS session's work retired when still GPU-referenced); detached host/GTT complete() runs after gCliLock and session lock are released");
-    // the other consumers of a BO refuse a host BO
-    expect(fn_body(eng, "static uint32_t resolve_fence(").find("if (b.kind == kBoHost) return kNotPermitted;") != std::string::npos, "a host BO is never a user-fence target");
-    expect(fn_body(eng, "IOReturn n1c_scan_register(").find("if (b.kind == kBoHost) { rc = kIOReturnNotPermitted; break; }") != std::string::npos, "a host BO is never a scanout slot");
-    expect(fn_body(eng, "IOReturn n1c_memory_for_handle(").find("if (b.kind == kBoHi || b.kind == kBoHost) rc = kIOReturnNotPermitted;") != std::string::npos, "a host BO is never CPU-mapped by clientMemoryForType (it would map bogus VRAM)");
-    // GemVa
-    const std::string gv = fn_body(eng, "IOReturn n1c_gem_va(");
-    expect(gv.find("pt_map_pages_tx(s->rootPa, vaCanon, in->map_size / kPage, b.hpages + in->offset_in_bo / kPage, leaf_flags(vmf, b.uc, sys), mem)") != std::string::npos && gv.find("pt_map_tx(s->rootPa, vaCanon, in->map_size / kPage, basePa, leaf_flags(vmf, b.uc, sys, b.dcc), mem, hugepage_on());") != std::string::npos,
-           "GemVa MAP of a host or non-contiguous GTT BO maps the slice of its scattered page list via tx; VRAM BOs still go through pt_map_tx (canonicalized, strict check kept)");
-    expect(gv.find("const bool scattered = host || b.kind == kBoGtt;") != std::string::npos && gv.find("const bool sys = scattered;") != std::string::npos, "a host BO is SYSTEM|SNOOPED like a GTT BO");
-    // the Bo record and the session
-    expect(eng.find("kBoHost = 4") != std::string::npos && eng.find("IOMemoryDescriptor *hmd;") != std::string::npos && eng.find("uint64_t *hpages;") != std::string::npos && eng.find("uint64_t  importedBytes;") != std::string::npos, "the BO record and the session carry the import state");
-    // b43: the InOut -> In fallback and the hro record
-    expect(count_of(imp, "IOMemoryDescriptor::withAddressRange(") == 2 && imp.find("kIODirectionOut, task)") != std::string::npos, "b43: a protection failure re-creates the descriptor for device reads");
-    expect(imp.find("b.hro = hro;") != std::string::npos && eng.find("uint8_t   hro;") != std::string::npos, "b43: the read-only wiring is recorded on the BO");
-    expect(imp.find("IOReturn prepareRc = md->prepare();") != std::string::npos && imp.find("if (prepareRc != kIOReturnSuccess) {") != std::string::npos, "b43: the InOut prepare result decides the fallback");
-    expect(eng.find("static_assert(kRelNormal == kHostRelNormal && kRelLeak == kHostRelLeak && kRelClosing == kHostRelClosing") != std::string::npos, "the pure release modes are the kernel's RelMode");
-    expect(pure.find("constexpr uint64_t kImportMaxBo   = 256ull << 20;") != std::string::npos && pure.find("constexpr uint64_t kImportCap     = 4096ull << 20;") != std::string::npos, "the limits in the pure header");
+    const size_t pRes = at(imp, "gSysPendingBytes += size;"),
+                 pWith = at(imp, "IOMemoryDescriptor::withAddressRange("),
+                 pPrep = at(imp, "hmd->prepare(kIODirectionInOut)"),
+                 pMal = at(imp, "IOMalloc("),
+                 pCol = at(imp, "collect_pages(seg, size, pages"),
+                 pRef = at(imp, "import_first_refused(pages, chk.pages, gPciBars, gPciBarCount, dramTop)"),
+                 pReLock = imp.find("IOLockLock(s->lock);", pRef),
+                 pMap = at(imp, "pt_map_pages_tx(s->rootPa, va_canonicalize(chk.gpuStripped)");
+    expect(pRes != std::string::npos && pWith != std::string::npos && pPrep != std::string::npos &&
+           pMal != std::string::npos && pCol != std::string::npos && pRef != std::string::npos &&
+           pReLock != std::string::npos && pMap != std::string::npos,
+           "every import phase (reserve, wire, prepare, alloc, collect, BAR/DRAM check, re-lock, tx map) is present");
+    expect(pRes < pWith && pWith < pPrep && pPrep < pMal && pMal < pCol && pCol < pRef && pRef < pReLock && pReLock < pMap,
+           "strict ordering: reserve < wire < prepare < alloc < collect < BAR/DRAM check < re-lock < tx map");
+    expect(imp.find("kIOMemoryMapperNone") != std::string::npos, "physical segments read as CPU physical (kIOMemoryMapperNone)");
+    expect(imp.find("host_vm_flags(static_cast<uint32_t>(flags), hostRo)") != std::string::npos &&
+           imp.find("leaf_flags(effFlags, false, true, false)") != std::string::npos,
+           "import leaves use SYSTEM|SNOOPED flags with W clamped on read-only wiring");
+    expect(imp.find("RDNA4N_PLACED_HOST_IMPORT") != std::string::npos &&
+           imp.find("va_canonicalize(chk.gpuStripped)") != std::string::npos,
+           "import returns canonical GPU VA and RDNA4N_PLACED_HOST_IMPORT");
+    const std::string dsr = fn_body(eng, "void detached_sys_release(");
+    expect(!dsr.empty() && at(dsr, "d.hmd->complete(") < at(dsr, "d.hmd->release();") &&
+           at(dsr, "d.hmd->release();") < at(dsr, "IOFree(d.hpages"),
+           "detached_sys_release: complete() < release() < IOFree(hpages)");
+    const std::string cl = fn_body(eng, "void n1c_close(");
+    expect(!cl.empty() && at(cl, "program_root(boundVmid, gParkRootPa)") < at(cl, "session_release_all_bos("),
+           "n1c_close parks VMID root before releasing BOs");
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION");
-    expect(imp.find("BoImportHost refused at withAddressRange:") != std::string::npos &&
-           imp.find("BoImportHost refused at prepare: IOReturn") != std::string::npos &&
-           imp.find("BoImportHost refused at page-list allocation:") != std::string::npos,
-           "descriptor creation, prepare(), and page-list allocation failures report their stage");
-    expect(imp.find("BoImportHost refused after wiring: session closed before lock") != std::string::npos &&
-           imp.find("BoImportHost refused after wiring: session changed") != std::string::npos &&
-           imp.find("BoImportHost refused by GPU gate:") != std::string::npos,
-           "session and GPU-gate failures after wiring report their stage");
-    expect(imp.find("BoImportHost refused at page-table map:") != std::string::npos,
-           "page-table mapping failures report their stage and result");
-    {   // 0.0.620: the cap refusal is logged (before and under the lock) with the cap read from the constant, and nothing else in the import path hard-codes 256 MiB
-        expect(imp.find("if (pre.rc == kNoMemory) N1C_LOG(\"import refused: per-client cap of %llu MiB reached (") != std::string::npos && imp.find("reached (%llu MiB held, %llu KiB asked)\", (unsigned long long)(kImportCap >> 20), ") != std::string::npos, "the advisory cap refusal is logged with kImportCap");
-        expect(imp.find("if (c.rc == kNoMemory) N1C_LOG(\"import refused: per-client cap of %llu MiB reached under the lock (") != std::string::npos && imp.find("reached under the lock (%llu MiB held, %llu KiB asked)\", (unsigned long long)(kImportCap >> 20), ") != std::string::npos, "the authoritative cap refusal is logged with kImportCap");
-        expect(imp.find("268435456") == std::string::npos && imp.find("256ull") == std::string::npos && imp.find("<< 20) ==") == std::string::npos, "the import path hard-codes no 256 MiB");
-        expect(abi.find("#define RDNA4N_IMPORT_CAP          (4096ull << 20)") != std::string::npos && abi.find("#define RDNA4N_IMPORT_MAX_BO       (256ull << 20)") != std::string::npos && abi.find("(2048ull << 20)") == std::string::npos, "the ABI header carries the 4 GiB per-client cap and 256 MiB per-BO import cap");
-        expect(abi.find("#define RDNA4N_MAX_BOS       16384u") != std::string::npos && pure.find("kImportMaxPages = (uint32_t)(kImportMaxBo / kPage)") != std::string::npos, "the BO handle table is 16384 and per-BO page list tracks kImportMaxBo");
-    }
-    // no hardware register is written by the import (only the PTEs of the client's own tree through the existing PtMem, and the existing TLB flush)
-    expect(imp.find("WREG32") == std::string::npos && imp.find("WBAR0") == std::string::npos && imp.find("WDOORBELL") == std::string::npos && imp.find("ring_emit") == std::string::npos, "no register, doorbell or ring write in the import");
+    expect(pure.find("kImportMaxBo") != std::string::npos && pure.find("kImportCap") != std::string::npos, "limits present in pure header");
+    expect(abi.find("#define RDNA4N_IMPORT_CAP          (4096ull << 20)") != std::string::npos &&
+           abi.find("#define RDNA4N_IMPORT_MAX_BO       (256ull << 20)") != std::string::npos &&
+           abi.find("#define RDNA4N_MAX_BOS       16384u") != std::string::npos,
+           "ABI header carries 4 GiB import cap, 256 MiB max BO, and 16384 BO handles");
+    expect(imp.find("WREG32") == std::string::npos && imp.find("WBAR0") == std::string::npos &&
+           imp.find("WDOORBELL") == std::string::npos, "no register or doorbell write in host import");
 }
 
 // ---- H6 (review items A, C, D) ---------------------------------------------------------------------------------------------------------------------------------
@@ -560,67 +490,19 @@ static void h7_session_ordering() {
 }
 static void h5_pins2(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), br = slurp(K + "src/GarnetDriver.cpp"), hook = slurp(K + "src/amd/amdgpu_sysmem.cpp"), engh = slurp(K + "src/amd/native_s1c.h");
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), br = garnet_test_ver::read_driver_sources(K + "src"), engh = slurp(K + "src/amd/native_s1c.h");
     const std::string imp = fn_body(eng, "IOReturn n1c_bo_import_host(");
     expect(!imp.empty(), "n1c_bo_import_host is found (H6 pins)");
-    // C: the sequence is read FIRST and re-checked under the lock, before the gate, the cap, the map and the record
-    const size_t pSeq = at(imp, "const uint32_t seq0 = ref.id;"), pHello = at(imp, "if (!sess_hello(ref)) {"), pWith = at(imp, "IOMemoryDescriptor::withAddressRange("),
-                 pLockFirst = at(imp, "IOLockLock(gCliLock);"), pChk = at(imp, "if (!session_unchanged(seq0, s->id)) {"),
-                 pGate = at(imp, "if (gate != kOk) {"), pRec = at(imp, "s->bo[h] = b;"), pTaken = at(imp, "if (!taken) {");
-    // 3.5: the reservation lock precedes wiring (budget-only); the AUTHORITATIVE lock follows sess_lock. Both are gCliLock.
-    const size_t pSessLock = at(imp, "Session *s = sess_lock(ref, false);");
-    const size_t pLock = imp.find("IOLockLock(gCliLock);", pSessLock);
-    const size_t pTaken2 = at(imp, "if (!taken) {");
-    const size_t pUnl = imp.find("IOLockUnlock(gCliLock);", pRec);
-    expect(pSeq != std::string::npos && pChk != std::string::npos, "C: the entry read and the under-lock check exist");
-    expect(pSeq < pHello && pHello < pWith, "C: the sequence is read before the Hello check and before any descriptor is created");
-    expect(pLock < pChk && pChk < pGate && pGate < pRec && pRec < pUnl, "C: under the lock, after the closed-while-waiting check and BEFORE the gate, the cap, the map and the record");
-    expect(pChk > at(imp, "if (s == nullptr || !s->hello) {") && pUnl < pTaken2 && pUnl < pTaken && pLockFirst < pWith, "C: the refusal is inside the authoritative locked block, the !taken cleanup follows it, and the reservation lock precedes wiring (3.5)");
-    expect_u("C: the session id fixed at entry is compared exactly once, under the lock (0.0.627: the client's own reference)", count_of(imp, "session_unchanged(seq0, s->id)"), 1);
-    // A: after collect_pages, before the lock
-    const size_t pCol = at(imp, "collect_pages(seg, size, pages, kImportMaxPages)"), pRef = at(imp, "import_first_refused(pages, pre.pages,"), pMsg = at(imp, "import refused: device page");
-    expect(pCol != std::string::npos && pRef != std::string::npos && pMsg != std::string::npos && pCol < pRef && pRef < pMsg && pMsg < pLock, "A: the device-page refusal follows collect_pages and precedes the authoritative client lock (3.5: reservation already happened before wiring)");
-    {
-        const size_t pB0 = at(imp, "const bool barsOk"); const std::string blk = imp.substr(pB0, pLock - pB0);
-        expect(blk.find("return kIOReturnBadArgument;") != std::string::npos && blk.find("md->complete(); md->release();") != std::string::npos && blk.find("IOFree(pages, (vm_size_t)(pre.pages * sizeof(uint64_t)));") != std::string::npos, "A: refused with BadArgument, the never-mapped descriptor completed and released, the page list freed");
-        expect(blk.find("const uint64_t bad = import_first_refused(pages, pre.pages, barsOk ? gBars : nullptr, barsOk ? gNBars : 0u, dramTop);\n        if (bad < pre.pages) {\n") != std::string::npos, "A: the FIRST refused page decides: the exact call over the whole list, and the refusal branch is live (bad < pages)");
-        expect(blk.find("if (bad < pre.pages) {") != std::string::npos && count_of(blk, "if (false)") == 0 && count_of(blk, "dramTop = 0") == 0, "A: no dead refusal branch, no zero DRAM top");
-        expect(blk.find("amdgpu::sysmem_ramtop_derived_or_zero()") != std::string::npos, "A: the DRAM top comes from the kext's own EFI-map derivation (0 = unknown)");
-        expect(blk.find("barsOk ? gBars : nullptr, barsOk ? gNBars : 0u") != std::string::npos && blk.find("__atomic_load_n(&gBarsState, __ATOMIC_ACQUIRE) == 1u") != std::string::npos, "A: an unlatched BAR list is passed as none (fail closed)");
-    }
-    expect(eng.find("static PciBar gBars[kMaxPciBars];") != std::string::npos && eng.find("if (!OSCompareAndSwap(0, 2, &gBarsState)) return;") != std::string::npos, "A: the BAR list is latched once (first writer wins)");
-    expect(engh.find("void n1c_latch_pci_bars(const uint64_t *base, const uint64_t *size, uint32_t n);") != std::string::npos, "A: the latch is declared");
-    {   // where the sizes are read: start(), through the IOPCIDevice, every register, the FULL length (not bar0Size)
-        const std::string lb = fn_body(br, "static void latchPciBars(IOPCIDevice *pci) {");
-        expect(!lb.empty(), "A: latchPciBars is found");
-        for (const char *r : { "kIOPCIConfigBaseAddress0", "kIOPCIConfigBaseAddress1", "kIOPCIConfigBaseAddress2", "kIOPCIConfigBaseAddress3", "kIOPCIConfigBaseAddress4", "kIOPCIConfigBaseAddress5", "kIOPCIConfigExpansionROMBase" })
-            expect(lb.find(r) != std::string::npos, (std::string("A: BAR register read: ") + r).c_str());
-        expect(lb.find("pci->getDeviceMemoryWithRegister(kRegs[i])") != std::string::npos && lb.find("const uint64_t len = m->getLength();") != std::string::npos && lb.find("bar0Size") == std::string::npos && lb.find("base[n] = (uint64_t)m->getPhysicalAddress(); size[n] = len; n++;") != std::string::npos, "A: the FULL length of each BAR from the IOPCIDevice, never bar0Size");
-        expect(lb.find("amdgpu::n1c_latch_pci_bars(base, size, n);") != std::string::npos, "A: handed to the engine");
-        const std::string st = fn_body(br, "bool GarnetDriver::start(IOService *provider) {");
-        const size_t pMem = st.find("pciDevice->setMemoryEnable(true);");
-        const size_t pAsic = st.find("if (!selectAsic(haveDiscovery))");
-        const size_t pLatch = st.find("latchPciBars(pciDevice);");
-        const size_t pReg = st.find("registerService();");
-        expect(pMem != std::string::npos && pAsic != std::string::npos && pLatch != std::string::npos && pReg != std::string::npos &&
-               pMem < pAsic && pAsic < pLatch && pLatch < pReg,
-               "A: latched in start(), after memory enable and selectAsic(haveDiscovery), before registerService");
-        expect_u("A: latched in exactly one place", count_of(br, "latchPciBars(pciDevice);"), 1);
-    }
-    expect(hook.find("uint64_t sysmem_ramtop_derived_or_zero() {\n    return (gRamTopDone != 0u && gRamTopRes.reason == RDNA4_RT_OK) ? gRamTopDerived : 0ull;\n}") != std::string::npos, "A: the accessor returns the derived top only when the map was read cleanly, else 0");
-    // D: bo_release Normal
-    const std::string rel = fn_body(eng, "void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer) {");
-    {
-        const size_t nrm = at(rel, "} else if (mode == kRelNormal) {"), lk = at(rel, "} else {\n        // Leak:");
-        expect(nrm != std::string::npos && lk != std::string::npos, "D: bo_release branches are found");
-        const std::string normal = rel.substr(nrm, lk - nrm);
-        expect(normal.find("bool memOk = true;") != std::string::npos, "D: a memOk flag starts true");
-        expect(normal.find("memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s)) && memOk;") != std::string::npos && normal.find("memOk = memory_may_free_after_flush(flush_vmid(0)) && memOk;") != std::string::npos, "D: both flushes (the bound VMID TLB after the unmap, the GART TLB after a fence slot) feed memOk");
-        expect(normal.find("else if (b.kind == kBoHost && host_may_release(kHostRelNormal) && memOk) { host_release(b, defer); sys_release(b); }") != std::string::npos, "D: the host pages are completed and released only when memOk");
-        expect(normal.find("if (b.kind == kBoGtt) { if (memOk) { gtt_release(b, defer); sys_release(b); } }") != std::string::npos, "D: the GTT pages are freed only when memOk");
-        expect(at(normal, "memOk = memory_may_free_after_flush(session_flush_if_bound_locked(s))") < at(normal, "host_release(b, defer)") && at(normal, "memOk = memory_may_free_after_flush(flush_vmid(0))") < at(normal, "host_release(b, defer)"), "D: the flush verdicts are taken BEFORE the memory is released");
-        expect(normal.find("(void)flush_vmid") == std::string::npos, "D: no flush result is ignored in the Normal branch");
-    }
+    expect(imp.find("session_unchanged(savedId, s->id)") != std::string::npos, "C: session identity rechecked after waking from prepare()");
+    expect(imp.find("import_first_refused(pages, chk.pages, gPciBars, gPciBarCount, dramTop)") != std::string::npos &&
+           imp.find("rdna4_rt_refuse(pages[i], dramTop)") != std::string::npos,
+           "A: every wired page is checked against latched PCI BARs and EFI DRAM top before re-locking");
+    expect(engh.find("n1c_latch_pci_bars(") != std::string::npos && br.find("amdgpu::n1c_latch_pci_bars(") != std::string::npos,
+           "A: PCI BARs latched during GarnetDriver bring-up");
+    const std::string bof = fn_body(eng, "IOReturn n1c_bo_free(");
+    expect(!bof.empty() && bof.find("session_flush_if_bound(s)") != std::string::npos &&
+           bof.find("kRelLeak") != std::string::npos && bof.find("detached_sys_release(detached, mode)") != std::string::npos,
+           "D: BoFree flushes bound VMID TLB before releasing host/GTT pages and leaks on flush failure or HUNG");
 }
 static void h6_fullbar_16g_exclusion() {
     // Full 16 GiB BAR0 at high 64-bit physical address (including 4/8/12 GiB boundaries

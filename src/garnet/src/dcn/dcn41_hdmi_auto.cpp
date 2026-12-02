@@ -4,9 +4,7 @@
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn_hdmi_modeset.h"
 #include "dcn_multihead.h"
-#include "GarnetDisplayNub.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
-#include "amd/native_fb_pure.h"
 #include "dp_edid_aux.h"
 
 namespace rdna4dcn {
@@ -45,6 +43,14 @@ void format_mode_string(const rdna4hdmiauto::HdmiNegotiatedMode &mode, char out[
 	         mode.isHdmiMode ? "HDMI-TMDS" : "DVI-TMDS");
 }
 
+void publish_dual_props(GarnetDriver *owner, bool enabled, const char *state, const char *mode, const char *reason) {
+	if (!owner) return;
+	owner->setProperty("Garnet,DualDisplayEnabled", enabled);
+	owner->setProperty("Garnet,DualDisplayState", state ? state : "off");
+	owner->setProperty("Garnet,DualDisplayMode", mode ? mode : "none");
+	owner->setProperty("Garnet,DualDisplayReason", reason ? reason : "disabled");
+}
+
 void publish_sm_properties(GarnetDriver *owner) {
 	if (!owner) return;
 	bool enabled = false;
@@ -65,7 +71,7 @@ void publish_sm_properties(GarnetDriver *owner) {
 		rs = enabled ? "unplugged" : "disabled";
 		strlcpy(modeBuf, "none", sizeof(modeBuf));
 	}
-	GarnetDisplayNub::publishDualDisplayProperties(owner, enabled, st, modeBuf, rs);
+	publish_dual_props(owner, enabled, st, modeBuf, rs);
 }
 
 uint32_t read_hpd_sense_ro(uint32_t hpd) {
@@ -93,47 +99,27 @@ bool read_primary_output_ro(uint32_t primaryOtg, rdna4aux::ActiveOutput *out) {
 	return out->found;
 }
 
-bool run_disp2_op(uint32_t op, uint32_t inst, amdgpu::BringupContext *ctx) {
-	uint64_t out[13] {};
-	const uint64_t arg = rdna4d2_arg_i(op, inst);
-	const uint32_t st = disp2(arg, out, 13u, ctx);
-	if (st != RDNA4D2_OK) {
-		RDNA4LOG("dual-display: disp2 %s (inst %u) failed: %u (%s)",
-		         rdna4d2_op_name(op), inst, st, rdna4d2_status_name(st));
-		return false;
-	}
-	return true;
-}
-
 // Execute the bounded secondary HDMI bringup routed through dcn_multihead.cpp
 // (dynamic pipe/CRB/ODM allocation) and dcn_hdmi_modeset.cpp (generic TMDS/FRL
-// timing, SCDC, and InfoFrame programming), publishing an ABI 3 dynamic nub
-// (or ABI 2 when matched to a held legacy disp2 profile).
+// timing, SCDC, and InfoFrame programming).
 rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
                                     const rdna4hdmiauto::SecondaryRoute &route,
                                     const rdna4hdmiauto::HdmiNegotiatedMode &mode,
                                     const rdna4hdmiauto::ScdcProbe &scdc,
                                     const rdna4multi::MultiHeadPlan &mhPlan,
-                                    const uint8_t edid[256],
-                                    uint32_t edidLen) {
+                                    const uint8_t /*edid*/[256],
+                                    uint32_t /*edidLen*/) {
 	amdgpu::BringupContext *ctx = owner ? owner->bringupContext() : nullptr;
 	if (!ctx) return rdna4hdmiauto::Reason::PrimaryNotReady;
 
 	const rdna4multi::PipeTuple *secPipe = nullptr;
-	for (uint32_t i = 0u; i < mhPlan.displayCount; ++i) {
-		if (mhPlan.displays[i].active && mhPlan.displays[i].displayId == 2u) {
-			secPipe = &mhPlan.displays[i];
+	for (uint32_t i = 0u; i < mhPlan.activeDisplays && i < rdna4multi::kMaxDisplays; ++i) {
+		if (mhPlan.heads[i].active && mhPlan.heads[i].displayId == 2u) {
+			secPipe = &mhPlan.heads[i];
 			break;
 		}
 	}
 	if (!secPipe) return rdna4hdmiauto::Reason::PipeBringupFailed;
-
-	// If an existing held disp2 plane is already active on this instance (HPD replug), wake via DPMS.
-	if (route.disp2Inst != 0u && disp2HeldInst(route.disp2Inst)) {
-		(void)GarnetDisplayNub::setSecondaryPower(route.disp2Inst, true);
-		const uint32_t pubSt = GarnetDisplayNub::autoPublishSecondary(owner, route.disp2Inst, edid);
-		return (pubSt == rdna4fb::kOk) ? rdna4hdmiauto::Reason::Ok : rdna4hdmiauto::Reason::NubPublishFailed;
-	}
 
 	if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
 		return rdna4hdmiauto::Reason::Busy;
@@ -187,40 +173,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		           : rdna4hdmiauto::Reason::PipeBringupFailed;
 	}
 
-	// 4. Arm and hold the secondary scanout plane and publish ABI 3 dynamic geometry nub.
-	const uint32_t planeInst = (route.disp2Inst != 0u) ? route.disp2Inst : RDNA4D2_INST_MONB;
-	bool planeUp = false;
-	if (!disp2HeldInst(planeInst)) {
-		if (!run_disp2_op(RDNA4D2_OP_PLANE, planeInst, ctx)) return rdna4hdmiauto::Reason::PipeBringupFailed;
-		planeUp = true;
-		if (!run_disp2_op(RDNA4D2_OP_SHOW, planeInst, ctx) ||
-		    !run_disp2_op(RDNA4D2_OP_FBHOLD, planeInst, ctx)) {
-			if (planeUp && !disp2HeldInst(planeInst)) (void)run_disp2_op(RDNA4D2_OP_PLANEOFF, planeInst, ctx);
-			return rdna4hdmiauto::Reason::PipeBringupFailed;
-		}
-	}
-
-	GarnetDispGeom dynGeom {};
-	const uint64_t hTot = static_cast<uint64_t>(mode.timing.width) + mode.timing.hBlank;
-	const uint64_t vTot = static_cast<uint64_t>(mode.timing.height) + mode.timing.vBlank;
-	const uint64_t pixHz = mode.timing.pixelClockHz;
-	dynGeom.index = (planeInst == RDNA4D2_INST_MONA) ? GARNET_DISPA_INDEX : GARNET_DISP_INDEX;
-	dynGeom.inst = planeInst;
-	dynGeom.otg = secPipe->otg;
-	dynGeom.ddcLine = route.ddcLine;
-	dynGeom.w = mode.timing.width;
-	dynGeom.h = mode.timing.height;
-	dynGeom.pitchBytes = mode.timing.width * 4u;
-	dynGeom.fmt = GARNET_DISP_FMT_ARGB8888;
-	dynGeom.pixHz = pixHz;
-	dynGeom.refresh1616 = (hTot && vTot) ? static_cast<uint32_t>((pixHz << 16) / (hTot * vTot)) : (60u << 16);
-	dynGeom.aperLen = static_cast<uint64_t>(dynGeom.pitchBytes) * dynGeom.h;
-
-	const uint32_t pubSt = GarnetDisplayNub::autoPublishSecondaryDynamic(owner, dynGeom, edid, edidLen);
-	if (pubSt != rdna4fb::kOk) {
-		return rdna4hdmiauto::Reason::NubPublishFailed;
-	}
-	RDNA4LOG("dual-display: HDMI secondary ACTIVE on OTG%u DIG%u DDC%u (%ux%u@%ukHz, 8bpc SDR, ABI 3)",
+	RDNA4LOG("dual-display: HDMI secondary ACTIVE on OTG%u DIG%u DDC%u (%ux%u@%ukHz, 8bpc SDR)",
 	         secPipe->otg, secPipe->dig, route.ddcLine,
 	         mode.timing.width, mode.timing.height, mode.pixelClockKhz);
 	return rdna4hdmiauto::Reason::Ok;
@@ -300,7 +253,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 			// 1. Read EDID blocks 0+1 over DC_I2C.
 			uint8_t edid[256] {};
-			const uint32_t es = fbEdid(cand.ddcLine, edid);
+			const uint32_t es = dcn_ddc_edid_read(cand.ddcLine, edid);
 			if (es != RDNA4DR_OK || !rdna4edidmodes::baseBlockValid(edid)) {
 				RDNA4LOG("dual-display: DDC%u EDID read failed (status %u)", cand.ddcLine, es);
 				lastFail = rdna4hdmiauto::Reason::BadEdid;
@@ -476,10 +429,10 @@ void autoBringupSecondary(GarnetDriver *owner) {
 	if (!owner) return;
 	ensure_auto_lock();
 	if (!dualDisplayLatchedOn()) {
-		GarnetDisplayNub::publishDualDisplayProperties(owner, false, "off", "none", "disabled");
+		publish_dual_props(owner, false, "off", "none", "disabled");
 		return;
 	}
-	GarnetDisplayNub::publishDualDisplayProperties(owner, true, "probing", "none", "ok");
+	publish_dual_props(owner, true, "probing", "none", "ok");
 	spawn_auto_worker(owner, /*delayMs=*/0u, /*isHpdReprobe=*/false);
 }
 
@@ -495,12 +448,10 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
 
 	const uint64_t nowMs = now_ns() / 1000000ULL;
 	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
-	uint32_t activeInst = 0u;
 	uint32_t debounceMs = rdna4hdmiauto::kDefaultHpdDebounceMs;
 
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
-	activeInst = gAutoSm.activeRoute.disp2Inst;
 	debounceMs = gAutoSm.debounceMs;
 	act = gAutoSm.on_hpd_event(senseHigh, nowMs);
 	if (act == rdna4hdmiauto::HpdAction::Teardown) {
@@ -508,8 +459,7 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
 	}
 	IOLockUnlock(gAutoLock);
 
-	if (act == rdna4hdmiauto::HpdAction::Teardown && activeInst != 0u) {
-		(void)GarnetDisplayNub::setSecondaryPower(activeInst, false);
+	if (act == rdna4hdmiauto::HpdAction::Teardown) {
 		publish_sm_properties(owner);
 	} else if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
 		spawn_auto_worker(owner, debounceMs, /*isHpdReprobe=*/true);
@@ -519,15 +469,11 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
 void autoSecondarySuspendForS3(GarnetDriver *owner) {
 	if (!dualDisplayLatchedOn()) return;
 	ensure_auto_lock();
-	bool needOff = false;
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		ensure_sm_inited_locked();
-		needOff = gAutoSm.on_s3_suspend();
+		(void)gAutoSm.on_s3_suspend();
 		IOLockUnlock(gAutoLock);
-	}
-	if (needOff) {
-		GarnetDisplayNub::suspendSecondaryForS3();
 	}
 	if (owner) publish_sm_properties(owner);
 }
@@ -569,7 +515,6 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	IOLockUnlock(gAutoLock);
 
 	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
-		GarnetDisplayNub::resumeSecondaryAfterS3();
 		spawn_auto_worker(owner, debounceMs, /*isHpdReprobe=*/true);
 	} else {
 		publish_sm_properties(owner);

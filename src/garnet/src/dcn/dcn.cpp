@@ -34,11 +34,6 @@ DcnState gDcn;
 
 ScanState gScan;
 
-rdna4mt::State gMt;
-IOLock *gMtLock = nullptr;
-volatile uint32_t gMtHoldAlive = 0;   // 0.0.609: hold runner threads not yet finished (scanShutdown waits for 0 before the registers are unmapped)
-volatile uint32_t gMtWdAlive = 0;   // watchdog threads not yet finished (scanShutdown waits for 0 before the registers are unmapped)
-
 // build 0.0.515: the read-only raster device (liveraster.h), built by attach() at start().
 rdna4lr_ro gLr {};
 // Its read callback: a plain BAR5 read through the device context, no allowlist bookkeeping (it is not the armed layer).
@@ -85,21 +80,6 @@ bool dm_latched_on() {
 		RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s: the DMUB command verbs (95 dmubsend, 96 dmubmode, 97 dmubctx) are %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4dm_latch_is_on(l) ? "ENABLED" : "OFF");
 	}
 	return rdna4dm_latch_is_on(l) || dualDisplayLatchedOn();
-}
-
-// build 0.0.631: boot-arg garnet-disp2=1 (default OFF) latches verb 98 `disp2` (the second-display test pattern, stage M4d). Same shape as the dmubcmd latch: read once, first writer wins.
-volatile uint32_t gD2Latch = RDNA4D2_LATCH_UNSET;
-bool d2_latched_on() {
-	uint32_t l = __atomic_load_n(&gD2Latch, __ATOMIC_ACQUIRE);
-	if (l == RDNA4D2_LATCH_UNSET) {
-		uint32_t v = 0;
-		const bool present = PE_parse_boot_argn("garnet-disp2", &v, sizeof(v));
-		uint32_t unset = RDNA4D2_LATCH_UNSET;
-		__atomic_compare_exchange_n(&gD2Latch, &unset, rdna4d2_latch_value(present ? 1 : 0, v), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		l = __atomic_load_n(&gD2Latch, __ATOMIC_ACQUIRE);
-		RDNA4LOG("disp2: boot-arg garnet-disp2 %s: verb 98 (disp2 timing|connect|off|status: OTG1 -> DIG2 test pattern) is %s for this boot", present ? (v == 1u ? "=1" : "present but not 1") : "absent", rdna4d2_latch_is_on(l) ? "ENABLED" : "OFF");
-	}
-	return rdna4d2_latch_is_on(l) || dualDisplayLatchedOn();
 }
 
 // ---- the dcn41 device callbacks -------------------------------------------------------
@@ -454,7 +434,6 @@ void publishDalClockSnapshot(GarnetDriver *owner) {
 // Build the read-only raster device from the same DMU bases bind() uses.
 void attach(GarnetDriver *owner) {
 	(void)dm_latched_on();                                   // 0.0.625: latch garnet-dmubcmd at start (no register, no memory touched)
-	(void)d2_latched_on();                                   // 0.0.631: latch garnet-disp2 at start (no register, no memory touched)
 	(void)dualDisplayLatchedOn();                            // latch garnet-dual-display at start (default OFF, zero hw access)
 	(void)odmCombineLatchedOn();                             // latch garnet-odm at start (default OFF, zero hw access)
 	(void)dpMstLatchedOn();                                  // latch garnet-mst at start (default OFF, zero hw access)
@@ -566,9 +545,6 @@ static uint32_t bind_locked(GarnetDriver *owner) {
 			RDNA4LOG("dcn: GOLDEN timing capture taken at bind on a native boot (OTG %d)", gOtg);
 		}
 	}
-	// build 0.0.605 (S2d review MUST-FIX): the FULL golden copy - every register a mode trial can write - is taken here on a native boot, read-only, before any native
-	// call can write a display register. `dcnmode 0` and the trial's restore both put THIS copy back.
-	mt_golden_at_bind();
 	return 0;
 }
 
@@ -1711,12 +1687,6 @@ uint32_t mode(uint64_t arg, uint64_t *out, unsigned outCount) {
 		       gDcn.seg[2] + dcn41_timing_r_offset(i) + 0x80u * (uint32_t)otg, before.r[i]);
 
 	if (arg == 0u) {
-		// build 0.0.605: on a native boot the FULL golden set (every register a mode trial writes, taken at bind) is restored first - it also ends a running trial, which
-		// restores and answers ABORT. Then the timing capture is re-read, so the drift check below judges the machine as it is now. A non-native boot skips all of this.
-		if (mt_emergency_restore("dcnmode 0")) {
-			(void)dcn41_otg_read_timing(&gDcn.d, (uint32_t)otg, &before);
-			dcn41_otg_timing_decode(&before, &db);
-		}
 		// Read-only, plus the emergency restore if the live timing has drifted from the golden one.
 		uint32_t gw = 0, gr = 0;
 		const uint32_t drift = dcn41_otg_timing_diff(&gDcn.golden, &before, &gw, &gr);

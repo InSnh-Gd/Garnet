@@ -17,7 +17,6 @@
 #include "scanout_pure.h"
 #include "amd/native_disp_pure.h"
 #include "amd/native_disp.h"
-#include "modetrial_pure.h"
 #include "dcn41_hpd_pure.h"
 #include "dcn41_vbl_irq_pure.h"
 #include "GarnetDisplayOps.h"
@@ -36,8 +35,6 @@ extern "C" {
 #include "dp_aux_transport.h"
 #include "dispread_flow.h"
 #include "dmubcmd_flow.h"
-#include "scanx_flow.h"
-#include "disp2_flow.h"
 extern "C" {
 #include "dcn41_dmub.h"
 }
@@ -149,10 +146,6 @@ struct ScanState {
 };
 
 extern ScanState gScan;
-extern rdna4mt::State gMt;
-extern IOLock *gMtLock;
-extern volatile uint32_t gMtHoldAlive;
-extern volatile uint32_t gMtWdAlive;
 extern rdna4lr_ro gLr;
 
 /* dcn_4_1_0_offset.h, instance 0, BASE_IDX 2 (absolutes for OTG0/HUBP0 in the comments). */
@@ -178,7 +171,6 @@ struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; };
 
 uint64_t now_ns();
 bool dm_latched_on();
-bool d2_latched_on();
 uint32_t dcn_rreg(void *cookie, uint32_t abs_dword);
 bool dcn_display_txn_ok(const char *what);
 void dcn_wreg(void *cookie, uint32_t abs_dword, uint32_t value);
@@ -191,10 +183,7 @@ IOLock *scan_lock();
 void scan_read_geom(ScanGeom *g);
 bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar);
 void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus);
-void mt_golden_at_bind();
-bool mt_emergency_restore(const char *why);
 
-void wait_for_dcn_threads_quiescent();
 void publishDalClockSnapshot(GarnetDriver *owner);
 void dcn_dal_clear_clock_snapshot();
 uint32_t dcn_ddc_edid_read(uint32_t ddcLine, uint8_t out[256]);

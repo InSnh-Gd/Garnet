@@ -297,7 +297,15 @@ static const char *kPollReg0527 =
     "}\n";
 static void u5_pins(const char *gmcP, const char *regsP, const char *brP, const char *amdDir)
 {
-    const std::string gmc = slurp(gmcP), regs = slurp(regsP), br = slurp(brP);
+    const std::string gmc = slurp(gmcP), regs = slurp(regsP);
+    std::string br = slurp(brP);
+    {
+        const std::string bp(brP ? brP : "");
+        const size_t sl = bp.rfind('/');
+        const std::string dir = (sl == std::string::npos) ? std::string() : bp.substr(0, sl + 1);
+        const std::string diag = slurp((dir + "GarnetDriverDiag.cpp").c_str());
+        if (!diag.empty()) br += "\n" + diag;
+    }
     expect_u("U5 read the three source files", !gmc.empty() && !regs.empty() && !br.empty(), 1u);
     // poll_reg unchanged (PSP/SMU keep sleeping)
     expect_u("U5 poll_reg is byte-identical to 0.0.527's (read, IOSleep(1), elapsed += 1000)", pin_count(regs, kPollReg0527), 1u);

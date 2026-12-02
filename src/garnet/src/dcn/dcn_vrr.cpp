@@ -17,7 +17,6 @@ void vrrPublishProperties(IOService *fb, const VrrRuntimeState &st) {
 		fb->setProperty("Garnet,VrrMaxHz", static_cast<unsigned long long>(maxHz), 32u);
 		fb->setProperty("Garnet,VrrLfcEligible", st.bounds.valid && st.bounds.lfcEligible);
 	}
-	agdcPublishVrrProperties(st.rangeText, st.stateText, minHz, maxHz, st.active);
 }
 
 void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,

@@ -361,10 +361,7 @@ uint32_t dmubSend(uint64_t arg, uint64_t *out, unsigned outCount) {
 	rdna4dm_send_out o;
 	DmKextEnv env;
 	if (rdna4dm_is_replay_arg(arg)) {       // 0.0.626 (F8): `dmubsend replay <slot_off>`
-		if (disp2Held() || disp2HeldInst(RDNA4D2_INST_MONA)) {                // 0.0.652 (M5): a HELD monitor B plane (0.0.655: or a HELD monitor A plane): a replay could resend a teardown slot sent earlier in the boot
-			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
-			o.status = RDNA4DR_HELD_REFUSED; o.base = ~0ull;
-		} else if (rdna4dm_replay_unarg(arg, &replaySrc) != 0u) {
+		if (rdna4dm_replay_unarg(arg, &replaySrc) != 0u) {
 			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
 			o.status = RDNA4DR_REPLAY_REFUSED; o.base = ~0ull;
 		} else o = rdna4dm::send(env, 0u, 0u, 0u, replaySrc);
@@ -373,23 +370,11 @@ uint32_t dmubSend(uint64_t arg, uint64_t *out, unsigned outCount) {
 		if (rdna4dm_tpl_unarg(arg, &tplId) != 0u) {
 			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
 			o.status = RDNA4DR_PAYLOAD_REFUSED; o.base = ~0ull;
-		} else if (rdna4dm_tpl_held_refuses(tplId) && disp2Held()) {      // 0.0.652 (M5): 0.0.653: EVERY monitor B template (ids 8..15) is REFUSED while the plane is HELD
-			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
-			o.status = RDNA4DR_HELD_REFUSED; o.base = ~0ull;
-		} else if (rdna4dm_tpl_mona_held_refuses(tplId) && disp2HeldInst(RDNA4D2_INST_MONA)) {      // 0.0.655: EVERY monitor A template (ids 3..7: otg1 / phyc / digc - the teardowns pclk-otg1-off and phyc-disable above all) is REFUSED while the MONA's plane is HELD
-			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
-			o.status = RDNA4DR_HELD_REFUSED; o.base = ~0ull;
 		} else o = rdna4dm::send(env, 0u, 0u, 0u, RDNA4DM_NO_REPLAY, tplId);
 		if (rdna4dm_tpl_get(tplId)) RDNA4LOG("dmubsend template %s: slot %08x %08x %08x %08x %08x (11 zero dwords)", rdna4dm_tpl_get(tplId)->name, rdna4dm_tpl_get(tplId)->dw[0], rdna4dm_tpl_get(tplId)->dw[1], rdna4dm_tpl_get(tplId)->dw[2], rdna4dm_tpl_get(tplId)->dw[3], rdna4dm_tpl_get(tplId)->dw[4]);
 	} else {
 		rdna4dm_send_unarg(arg, &h, &d1, &d2);
-		if (rdna4dm_slot_held_refuses(h, d1, d2) && disp2Held()) {        // 0.0.653: a raw slot aimed at the monitor B's context 0x7800 (detect / setmode / enable / disable): REFUSED while the plane is HELD
-			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
-			o.status = RDNA4DR_HELD_REFUSED; o.base = ~0ull;
-		} else if (rdna4dm_slot_mona_held_refuses(h, d1, d2) && disp2HeldInst(RDNA4D2_INST_MONA)) {        // 0.0.655: ... and one aimed at the monitor A's context 0x7000 (DFP3, HDMI SINK-B) while the MONA's plane is HELD
-			for (unsigned i = 0; i < sizeof(o); i++) ((uint8_t *)&o)[i] = 0;
-			o.status = RDNA4DR_HELD_REFUSED; o.base = ~0ull;
-		} else o = rdna4dm::send(env, h, d1, d2);
+		o = rdna4dm::send(env, h, d1, d2);
 	}
 	rdna4dm_send_pack(out, &o);
 	RDNA4LOG("dmubsend%s: header %#010x d1 %#x d2 %#x -> status %u (%s); sent %u; WPTR %#x -> %#x, RPTR %#x -> %#x after %u polls (%u us); OTG0 frames %u -> %u; VBIOS vars %u; window base %#llx; replay source %#x",

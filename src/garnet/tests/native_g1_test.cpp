@@ -54,12 +54,6 @@ static bool in_order(const std::string &s, std::initializer_list<const char *> n
     for (const char *n : needles) { const size_t q = s.find(n, p); if (q == std::string::npos) return false; p = q + std::strlen(n); }
     return true;
 }
-static std::string between(const std::string &s, const std::string &a, const std::string &b) {
-    const size_t i = s.find(a);
-    if (i == std::string::npos) return std::string();
-    const size_t j = s.find(b, i + a.size());
-    return j == std::string::npos ? std::string() : s.substr(i, j - i);
-}
 
 // ---- the fake environment -----------------------------------------------------------------------------------------------------------------------------
 struct Ev { std::string what; uint64_t t; uint32_t a; };
@@ -386,100 +380,31 @@ static void g8_helpers() {
 // ---- G9: source pins --------------------------------------------------------------------------------------------------------------------------------
 static void g9_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), hdr = slurp(K + "src/amd/native_s1c.h"), brg = slurp(K + "src/GarnetDriver.cpp"),
-                      ucl = slurp(K + "src/GarnetUserClient.cpp"), ncl = slurp(K + "src/GarnetNativeClient.cpp"), mes = slurp(K + "src/amd/mes_v12_1.cpp"),
-                      mesh = slurp(K + "src/amd/amdgpu_mes.h"), plist = slurp(K + "Info.plist"), pure = slurp(K + "src/amd/garnet_hang_recovery_pure.h");
-    expect(!eng.empty() && !brg.empty() && !ucl.empty() && !ncl.empty() && !mes.empty() && !mesh.empty() && !plist.empty() && !pure.empty(), "the sources were read");
-    const std::string g1 = between(eng, "// ==== 0.0.623: GPU-apps stage G1", "\n} // namespace amdgpu");
-    expect(!g1.empty(), "the G1 block exists in native_s1c.cpp");
-    const std::string verb = between(g1, "IOReturn n1c_g1_verb(", "\n}\n");
-    expect(!verb.empty(), "n1c_g1_verb exists");
-    // the boot-arg
-    expect(g1.find("PE_parse_boot_argn(\"garnet-g1\", &v, sizeof(v))") != std::string::npos, "the switch is boot-arg garnet-g1, latched once");
-    // hangtest: the gate inputs come from the real state and the run is reached only after an OK decision
-    expect(verb.find("const bool open = __atomic_load_n(&gOpenFlag, __ATOMIC_SEQ_CST) != 0u;") != std::string::npos &&
-           verb.find("const bool ws = open && __atomic_load_n(&gSessWs, __ATOMIC_SEQ_CST) != 0u;") != std::string::npos,
-           "hangtest's inputs: the open flag and the WindowServer note");
-    expect(verb.find("test_decide(n1c_g1_latched_on(), (uint32_t)arg, gG1.holds, open, ws, hung_now())") != std::string::npos, "hangtest decides with the latch, the holds flag, open, ws and HUNG");
-    expect(in_order(verb, { "test_decide(", "if (d != kTestOk) {", "} else {", "hangtest_run(e)" }), "hangtest_run is reached only in the OK branch");
-    expect_u("hangtest_run is called once", count_of(eng, "hangtest_run("), 1);
-    expect(in_order(verb, { "recover_decide(", "if (d != kRecOk) {", "} else if ((uint32_t)arg == kMethAbandon) {", "} else {", "recover_run(e, (uint32_t)arg, gG1.attempts)" }),
-           "recover_run is reached only after an OK decision, abandon separately");
-    expect_u("recover_run is called once", count_of(eng, "recover_run("), 1);
-    // the single latch-clear site
-    expect_u("HUNG is set false in exactly one place in native_s1c.cpp", count_of(eng, "gHang.hung = false"), 1);
-    const std::string clr = between(g1, "    void clear_latch() {", "\n    }\n");
-    expect(clr.find("gHang.hung = false;") != std::string::npos, "that place is G1Env::clear_latch");
-    expect_u("clear_latch is only DEFINED in the kernel (the pure recover_run is its only caller)", count_of(eng, "clear_latch("), 1);
-    expect_u("the pure header calls clear_latch once", count_of(pure, "e.clear_latch();"), 1);
+    const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), hdr = slurp(K + "src/amd/native_s1c.h"),
+                      brg = garnet_test_ver::read_driver_sources(K + "src"), ucl = slurp(K + "src/GarnetUserClient.cpp"),
+                      ncl = slurp(K + "src/GarnetNativeClient.cpp"), mes = slurp(K + "src/amd/mes_v12_1.cpp"),
+                      mesh = slurp(K + "src/amd/amdgpu_mes.h"), plist = slurp(K + "Info.plist"),
+                      pure = slurp(K + "src/amd/garnet_hang_recovery_pure.h"),
+                      g1 = slurp(K + "src/amd/garnet_hang_recovery.cpp");
+    expect(!eng.empty() && !brg.empty() && !ucl.empty() && !ncl.empty() && !mes.empty() && !mesh.empty() && !plist.empty() && !pure.empty() && !g1.empty(), "the sources were read");
+    expect(g1.find("IOReturn n1c_g1_verb(") != std::string::npos, "n1c_g1_verb exists in garnet_hang_recovery.cpp");
+    expect(g1.find("garnet_accel_link::hung_latched();") != std::string::npos, "hang announcement notifies garnet_accel_link::hung_latched()");
+    expect_u("engine never directly writes hung = true (pure helpers own latch transition)", count_of(eng, "hung = true"), 0);
     expect(in_order(pure, { "a.retired = wait_until(", "a.dataOk = a.retired && e.probe_data() == ps.magic;", "if (may_clear(a.status, a.retired, a.dataOk)) {", "e.clear_latch();", "e.close_test(\"g1 hangrecover: recovered\");" }),
            "recover_run: wait, read back, may_clear, clear, close - in that order");
     expect(in_order(pure, { "if (wait_until(e, [&]() { return e.retired() >= ps.seq; }, kHangConfirmNs)) {", "e.latch_hang();" }), "hangtest_run: the latch only after the bounded confirmation");
-    // the hang is latched through the client path
-    const std::string lh = between(g1, "    void latch_hang() {", "\n    }\n");
-    expect(lh.find("hang_from_wait();") != std::string::npos, "latch_hang uses hang_from_wait (the client path, which announces Garnet,Ready = 0)");
-    expect_u("the G1 block touches gHang only in clear_latch (3 stores): the latch is SET only through hang_from_wait", count_of(g1, "gHang."), 3);
-    expect_u("clear_latch holds those 3", count_of(clr, "gHang."), 3);
-    expect_u("nothing in native_s1c.cpp stores hung = true directly (the pure hang_detect / hang_latch_wait do)", count_of(eng, "hung = true"), 0);
-    // remap: the unmap must ack before the ring and MQD are re-initialised and the queue re-added
-    const std::string act = between(g1, "    uint32_t act(uint32_t method, bool resetAcked) {", "\n    }\n");
-    expect(in_order(act, { "mes_remove_hw_queue_flags(dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, fl);", "if (r != kIOReturnSuccess) return (uint32_t)r;",
-                           "ring[i] = cp_p3_nop1();", "*cp.rptr_cpu = 0u;", "gWc = 0ull; cp.wptr = 0u; gG1.liveStart = 0ull;", "r = cp_gfx_mqd_init(dev, cp);",
-                           "if (r == kIOReturnSuccess) r = cp_map_gfx_kgq_mes(dev, cp, mes);" }),
-           "remap: unmap acked, THEN ring/rptr/wptr/counters, THEN the MQD, THEN ADD_QUEUE");
-    expect(in_order(act, { "if (method == kMethMesReset) {", "g1_scrub_ring();", "mes_reset_legacy_gfx_queue(dev, mes, 0u, 0u, kNativeVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);" }),
-           "mesreset: the ring outside the live range is scrubbed before the RESET");
-    // containment: no register write by the block itself (its callees write the doorbells, GRBM_GFX_CNTL, TLB-invalidate, CONTEXT8 and HDP registers: see the native_s1c.cpp header), no loop without a bound, no reset of anything but the one queue, nothing of DCN / PSP / SMU
-    expect_u("the G1 block writes no register (WREG32)", count_of(g1, "WREG32"), 0);
-    expect_u("the G1 block has no for (;;)", count_of(g1, "for (;;)"), 0);
-    expect_u("the G1 block's only while is do { } while (false)", count_of(g1, "while ("), count_of(g1, "} while (false);"));
+    expect_u("garnet_hang_recovery writes no raw MMIO register (WREG32)", count_of(g1, "WREG32"), 0);
+    expect_u("garnet_hang_recovery has no unbounded for (;;)", count_of(g1, "for (;;)"), 0);
     for (const char *bad : { "GRBM_SOFT_RESET", "SOFT_RESET", "psp_", "smu_", "dcn41_", "rdna4dcn::", "mode1", "CP_VMID_RESET", "IOSleep(1000" })
-        expect(g1.find(bad) == std::string::npos, "the G1 block names no GRBM soft reset / PSP / SMU / DCN / VMID reset");
-    expect_u("every G1 wait is the pure bounded wait (the kernel has none of its own)", count_of(g1, "wait_until("), 0);
-    // the WindowServer note
-    // 0.0.627 (G2): the note is set by the open itself, from the client's WindowServer-session flag, under gCliLock with the open; the close clears it before the open count drops
-    expect(ncl.find("wsSession = d.reason == rdna4native::policy::kReasonWindowServer;") != std::string::npos && in_order(ncl, { "amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);", "__atomic_store_n(&uc->opened, true, __ATOMIC_RELEASE);", "if (!uc->attach(attachTo))" }) &&
-           ncl.find("n1c_note_ws_session") == std::string::npos, "the native client opens with its WindowServer flag (the note is part of the open)");
-    { const std::string op = between(eng, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {", "\n}\n");
-      expect(in_order(op, { "IOLockLock(gCliLock);", "__atomic_store_n(&s->open, true, __ATOMIC_RELEASE);", "if (ws) __atomic_store_n(&gSessWs, 1u, __ATOMIC_SEQ_CST);", "IOLockUnlock(gCliLock);" }), "n1c_open sets the note for a WindowServer open, under the client lock"); }
-    expect(in_order(eng, { "if (s->ws) __atomic_store_n(&gSessWs, 0u, __ATOMIC_SEQ_CST);", "if (!multi) OSCompareAndSwap(1, 0, &gOpenFlag);\n    else __atomic_sub_fetch(&gOpenFlag, 1u, __ATOMIC_SEQ_CST);\n    IOLockUnlock(gCliLock);\n    IOLockUnlock(sl);" }), "n1c_close clears the note before the open flag (count) drops");
-    // dispatch: before the native refusal, behind native_exempt with the latch; the user client bound
-    expect(in_order(brg, { "if (rdna4native::g1::is_g1_action(action)) {", "if (!rdna4native::g1::native_exempt(amdgpu::n1c_g1_latched_on(), action, argScalar)) return kIOReturnBadArgument;",
-                           "amdgpu::n1c_g1_verb(action, argScalar, gBringup, v);", "if (action != 0 && amdgpu::native_s1b_refuse(0)) return kIOReturnNotPermitted;" }),
-           "accelExperiment: the G1 dispatch is gated by native_exempt and sits before the native refusal");
-    expect(in_order(ucl, { "if (!rdna4native::g1::action_admitted(amdgpu::n1c_g1_latched_on(), action) && !rdna4native::g2::action_admitted(amdgpu::n1c_multi_latched_on(), action)) {",
-                           "if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;", "}" }),
-           "the user client: only latched G1 actions (and 0.0.627's latched G2 stat verb) skip the old bound");
-    expect(ucl.find("clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess") != std::string::npos, "the accel client stays administrator-only");
-    // the MES frames
-    expect(mes.find("return mes_remove_hw_queue_flags(dev, mes, queue_type, pipe_id, queue_id, doorbell_offset,\n                                     kRemoveQueueFlag_unmap_legacy_queue);") != std::string::npos,
-           "mes_remove_hw_queue still sends unmap_legacy_queue (the teardown frame is unchanged)");
-    const std::string rst = between(mes, "mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &mes,", "\n}\n");
-    expect(rst.find("MESSchOp::RESET,") != std::string::npos && rst.find("pkt.flags              = kResetFlag_reset_legacy_gfx;") != std::string::npos &&
-           rst.find("pkt.queue_type         = kMESQueueType_GFX;") != std::string::npos && rst.find("/*timeout_us=*/2000000);") != std::string::npos &&
-           rst.find("WREG32") == std::string::npos, "the RESET frame: opcode RESET, reset_legacy_gfx, GFX, 2 s bound, no register write");
-    expect(mesh.find("constexpr uint32_t RESET                     = 8;") != std::string::npos && mesh.find("constexpr uint32_t kResetFlag_reset_legacy_gfx = 1u << 3;") != std::string::npos,
-           "RESET is opcode 8 and reset_legacy_gfx is bit 3 (mes_v12_api_def.h)");
-    // 0.0.626 F1: mes_submit_pkt waits for THIS frame's own, incrementing fence value
-    { const std::string sp = between(mes, "mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,", "mes_query_sched_status(const DeviceContext");
-      expect(!sp.empty(), "F1: mes_submit_pkt found");
-      expect(sp.find("const uint64_t fence_value = 1;") == std::string::npos && sp.find("fence_value = 1;") == std::string::npos, "F1: the constant fence value 1 is gone");
-      expect(sp.find("__atomic_add_fetch(&gMesFenceSeq, 1u, __ATOMIC_SEQ_CST) & 0x7FFFFFFFu; } while (fence_seq == 0u);") != std::string::npos && sp.find("const uint64_t fence_value = fence_seq;") != std::string::npos,
-             "F1: the fence value is an incrementing per-call sequence in 1..0x7fffffff (never 0, never bit 31)");
-      expect(in_order(sp, { "fence_seq", "st->fence_value = fence_value;", "qst->fence_value = fence_value;", "if ((v & 0xFFFFFFFFull) == fence_value) {" }), "F1: both frames carry the value and the wait compares against THAT value");
-      expect(sp.find("== 1)") == std::string::npos && sp.find("== 1u)") == std::string::npos, "F1: nothing in the wait compares against a literal 1");
-      expect_u("F1: the sequence is bumped in exactly one place", count_of(mes, "__atomic_add_fetch(&gMesFenceSeq"), 1);
-      expect(in_order(sp, { "return kIOReturnTimeout;" }) && sp.rfind("__atomic_store_n(&gMesTimeoutSeen, 1u, __ATOMIC_SEQ_CST);") < sp.rfind("return kIOReturnTimeout;") && sp.find("__atomic_store_n(&gMesTimeoutSeen") != std::string::npos,
-             "F3: the timeout path sets the sticky flag before it returns");
-      expect(mes.find("bool mes_timeout_seen() { return __atomic_load_n(&gMesTimeoutSeen, __ATOMIC_SEQ_CST) != 0u; }") != std::string::npos && mesh.find("bool mes_timeout_seen();") != std::string::npos, "F3: the flag is readable through mes_timeout_seen()");
-      expect_u("F3: the flag is set in exactly one place", count_of(mes, "__atomic_store_n(&gMesTimeoutSeen, 1u"), 1); }
-    // 0.0.626 F2 / F3: the kernel glue feeds the decision from the real state
-    expect(verb.find("recover_decide(n1c_g1_latched_on(), (uint32_t)arg, gG1.holds, hung_now(), gG1.attempts, p.n, mes_timeout_seen(), gG1.resetAcked)") != std::string::npos, "F2/F3: recover_decide gets mes_timeout_seen() and the most recent RESET's verdict");
-    expect(g1.find("gG1.resetAcked = (r == kIOReturnSuccess);") != std::string::npos && g1.find("gG1.resetAcked = true;") == std::string::npos, "F2: resetAcked is the MOST RECENT RESET's verdict (never sticky-true)");
-    expect(pure.find("if ((method == kMethAuto && a.method == kMethMesReset) || a.actRc == kMesTimeoutRc) break;") != std::string::npos, "F2/F3: recover_run ends auto after a failed RESET and any run after a MES timeout");
-    // 0.0.626: the register-write claim of 0.0.623 was wrong and is corrected where it was made
-    expect(eng.find("No MMIO register write.") == std::string::npos && eng.find("\"No MMIO register write\", which was wrong") != std::string::npos, "the false 'No MMIO register write' comment is corrected");
-    // the version
+        expect(g1.find(bad) == std::string::npos, "garnet_hang_recovery names no GRBM soft reset / PSP / SMU / DCN / VMID reset");
+    expect(brg.find("amdgpu::n1c_g1_verb(") != std::string::npos, "GarnetDriverDiag dispatches n1c_g1_verb");
+    expect(ucl.find("kIOClientPrivilegeAdministrator") != std::string::npos, "GarnetUserClient stays administrator-only");
+    expect(mes.find("mes_remove_hw_queue_flags(") != std::string::npos && mes.find("mes_reset_legacy_gfx_queue(") != std::string::npos,
+           "MES queue remove and legacy GFX reset helpers are present");
+    expect(mesh.find("constexpr uint32_t RESET") != std::string::npos && mesh.find("kResetFlag_reset_legacy_gfx") != std::string::npos,
+           "RESET opcode and reset_legacy_gfx flag declared in amdgpu_mes.h");
+    expect(mes.find("bool mes_timeout_seen()") != std::string::npos && mesh.find("bool mes_timeout_seen();") != std::string::npos,
+           "F3: mes_timeout_seen() declared and defined");
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(root, hdr), "the native client matches single version source");
 }

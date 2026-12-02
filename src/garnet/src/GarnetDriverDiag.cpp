@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// GarnetDriverDiag.cpp: Surviving root-only AccelExperiment diagnostic actions
+// (PCIe/ReBAR/VRAM/session/app-allowlist/app-denylist/kill-switch/VCN-control/
+// SDMA-DCC/G1-hangtest/G2-stat/DCN read-only). All retired fbname/pipeagdc/
+// disp2/fbpublish/flipmode/modetrial verbs are permanently removed.
+
+#include "GarnetDriver.hpp"
+
+#include "GarnetAccelLink.hpp"
+#include "amd/amdgpu_gmc.h"
+#include "amd/amdgpu_log.h"
+#include "amd/garnet_vcn_device.h"
+#include "amd/gmc_tlb83_pure.h"
+#include "amd/native_disp.h"
+#include "amd/native_disp_pure.h"
+#include "amd/native_open_policy_pure.h"
+#include "amd/native_s1c.h"
+#include "amd/rebar_bartest_pure.h"
+#include "amd/sdma_dcc.h"
+#include "dcn/dcn.hpp"
+
+uint32_t rdna4_tlb83_switch(uint32_t m, uint32_t contRefused, uint32_t *st) {
+    const uint32_t want = rdna4_tlb83_mode_of_m(m);
+    if (contRefused) { *st = 5u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
+    else if (want == RDNA4_TLB83_M_BAD) { *st = 11u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
+    if (want == RDNA4_TLB83_M_READ) { *st = 0u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
+    if (want == RDNA4_TLB83_ON && !amdgpu::gTlb83Lock) { *st = 12u; return __atomic_load_n(&amdgpu::gTlb83On, __ATOMIC_ACQUIRE); }
+    __atomic_store_n(&amdgpu::gTlb83On, want, __ATOMIC_RELEASE);
+    *st = 0u;
+    return want;
+}
+
+IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *out, uint32_t outCap) {
+    if (!out || outCap == 0u) return kIOReturnBadArgument;
+    for (uint32_t i = 0u; i < outCap; ++i) out[i] = 0ull;
+    amdgpu::ScopedGfxOffGuard gfxGuard(devCtx);
+
+    // VCN control verb (action 116)
+    if (rdna4native::policy::vcn_control_is_action(action)) {
+        return amdgpu::vcn5::control_verb(bringup, arg, out, outCap);
+    }
+
+    // Kill-switch verb (action 111)
+    if (rdna4native::policy::killswitch_is_action(action)) {
+        out[0] = amdgpu::n1c_hung() ? 1ull : 0ull;
+        out[1] = amdgpu::n1c_apps_enabled() ? 1ull : 0ull;
+        out[2] = garnet_accel_link::ready() ? 1ull : 0ull;
+        return kIOReturnSuccess;
+    }
+
+    // Read-only display status verbs (dcnstate / ddcread / dmubring / dispcensus / region4 / scdc)
+    if (action == 74u) {
+        return static_cast<IOReturn>(rdna4dcn::state(arg, out, outCap));
+    }
+    if (action == 91u) {
+        return static_cast<IOReturn>(rdna4dcn::ddcRead(arg, out, outCap));
+    }
+    if (action == 92u) {
+        return static_cast<IOReturn>(rdna4dcn::dmubRing(arg, out, outCap));
+    }
+    if (action == 93u) {
+        return static_cast<IOReturn>(rdna4dcn::dispCensus(arg, out, outCap));
+    }
+    if (action == 94u) {
+        return static_cast<IOReturn>(rdna4dcn::region4Read(arg, out, outCap));
+    }
+    if (action == 99u) {
+        return static_cast<IOReturn>(rdna4dcn::scdcRead(arg, out, outCap));
+    }
+
+    // G1 / G2 hang recovery & stats (actions 104, 106)
+    if (action == 104u) {
+        return amdgpu::n1c_g1_verb(action, arg, bringup, out);
+    }
+    if (action == 106u) {
+        return amdgpu::n1c_g2_stat(arg, out);
+    }
+
+    // vramstat (action 108, read-only)
+    if (action == rdna4disp::kActVramStat) {
+        if (!rdna4disp::verb_args_ok(action, arg)) return kIOReturnBadArgument;
+        if (!bringup.gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
+        uint64_t visFree = 0ull, hiFree = 0ull;
+        amdgpu::n1c_vram_free_bytes_excl(bringup, &visFree, &hiFree);
+        out[0] = 0ull;
+        out[1] = bringup.gmc.vram_alloc.size();
+        out[2] = visFree;
+        out[3] = bringup.gmc.vram_alloc_hi.size();
+        if (outCap > 4u) out[4] = hiFree;
+        if (outCap > 5u) out[5] = bar0Limit;
+        if (outCap > 6u) out[6] = bar0Size;
+        if (outCap > 7u) out[7] = bar0Phys;
+        if (outCap > 11u) {
+            out[11] = (static_cast<uint64_t>(rebarMask) << 32) |
+                      ((static_cast<uint64_t>(rebarCurMB) & 0xFFFFFFull) << 8) |
+                      (rebarFound ? 1ull : 0ull);
+        }
+        return kIOReturnSuccess;
+    }
+
+    // bartest (action 109, direct BAR0 <-> SDMA bidirectional high-BAR check, never MM_INDEX)
+    if (action == 109u) {
+        if (amdgpu::n1c_hung()) {
+            out[0] = rdna4rebar::kBtSdmaNotReady;
+            return kIOReturnSuccess;
+        }
+        if (!vramMapBase || !bringup.gmc.vram_alloc.is_inited() || !bringup.sdma.instance[0].enabled) {
+            out[0] = rdna4rebar::kBtSdmaNotReady;
+            return kIOReturnSuccess;
+        }
+        const bool fullMode = rdna4rebar::is_full_bar_aperture(bar0Size, bar0Limit);
+        const uint64_t visBase = vramBase + rdna4rebar::kVisAllocOffset;
+        const uint64_t consOff = (bootFbPhys >= bar0Phys && bootFbSize > 0ull)
+                                     ? (bootFbPhys - bar0Phys)
+                                     : rdna4rebar::kNoConsole;
+        uint64_t targets[rdna4rebar::kMaxBarTestTargets] {};
+        uint32_t nTargets = 0u;
+        const uint32_t planSt = rdna4rebar::bartest_plan_targets(
+            fullMode, arg, visBase, bar0Limit, bar0Size, bringup.gmc.real_vram_size,
+            consOff, bootFbSize, targets, &nTargets);
+        if (planSt != rdna4rebar::kBtOk) {
+            out[0] = planSt;
+            return kIOReturnSuccess;
+        }
+        amdgpu::VRAMAllocation canary {}, scratch {};
+        if (!amdgpu::n1c_vram_alloc_excl(bringup, rdna4rebar::kBarTestCanaryBytes, 65536ull, &canary)) {
+            out[0] = rdna4rebar::kBtAllocFail;
+            return kIOReturnSuccess;
+        }
+        if (!amdgpu::n1c_vram_alloc_excl(bringup, rdna4rebar::kBarTestCanaryBytes, 65536ull, &scratch)) {
+            amdgpu::n1c_vram_free_excl(bringup, canary);
+            out[0] = rdna4rebar::kBtAllocFail;
+            return kIOReturnSuccess;
+        }
+        struct DirectBarOps {
+            GarnetDriver *drv;
+            void bar0_write32(uint64_t off, uint32_t val) {
+                if (off + 4ull <= drv->bar0Limit) {
+                    *reinterpret_cast<volatile uint32_t *>(drv->vramMapBase + off) = val;
+                }
+            }
+            uint32_t bar0_read32(uint64_t off) {
+                if (off + 4ull > drv->bar0Limit) return 0xFFFFFFFFu;
+                return *reinterpret_cast<volatile uint32_t *>(drv->vramMapBase + off);
+            }
+            void wc_and_hdp_flush() {
+                __asm__ volatile("sfence" ::: "memory");
+                (void)amdgpu::gmc_hdp_flush(*drv->deviceContext());
+            }
+            void hdp_flush() {
+                (void)amdgpu::gmc_hdp_flush(*drv->deviceContext());
+            }
+            bool gpu_copy(uint64_t srcMc, uint64_t dstMc, uint32_t bytes) {
+                return amdgpu::sdma_copy_linear_test(
+                    *drv->deviceContext(), drv->bringupContext()->sdma.instance[0],
+                    srcMc, dstMc, bytes, 1000000ull) == kIOReturnSuccess;
+            }
+        } ops { this };
+
+        uint32_t passed = 0u;
+        uint32_t finalSt = rdna4rebar::kBtOk;
+        for (uint32_t i = 0u; i < nTargets; ++i) {
+            amdgpu::VRAMAllocation blk {};
+            if (!amdgpu::n1c_vram_alloc_at_excl(bringup, bringup.gmc.vram_start + targets[i],
+                                                rdna4rebar::kBarTestBlockBytes, &blk)) {
+                finalSt = rdna4rebar::kBtAllocFail;
+                break;
+            }
+            rdna4rebar::BarTestPointIn pin {};
+            pin.vramStart     = bringup.gmc.vram_start;
+            pin.visBase       = visBase;
+            pin.vramLimit     = bar0Limit;
+            pin.bar0Size      = bar0Size;
+            pin.vramBytes     = bringup.gmc.real_vram_size;
+            pin.consoleOff    = consOff;
+            pin.consoleLen    = bootFbSize;
+            pin.targetOff     = targets[i];
+            pin.lowCanaryOff  = canary.gpu_va - bringup.gmc.vram_start;
+            pin.gpuScratchOff = scratch.gpu_va - bringup.gmc.vram_start;
+            const rdna4rebar::BarTestPointOut res = rdna4rebar::bartest_run_point(ops, pin);
+            amdgpu::n1c_vram_free_excl(bringup, blk);
+            if (res.status != rdna4rebar::kBtOk) {
+                finalSt = res.status;
+                break;
+            }
+            ++passed;
+        }
+        amdgpu::n1c_vram_free_excl(bringup, scratch);
+        amdgpu::n1c_vram_free_excl(bringup, canary);
+        out[0] = finalSt;
+        if (outCap > 1u) out[1] = passed;
+        if (outCap > 2u) out[2] = nTargets;
+        return kIOReturnSuccess;
+    }
+
+    // G4 app allowlist / denylist verbs (actions 100, 110, 111)
+    if (action == 100u) {
+        return amdgpu::n1c_app_verb(arg, out);
+    }
+    if (action == 110u) {
+        return amdgpu::n1c_app_deny_verb(arg, out);
+    }
+    if (action == 111u) {
+        amdgpu::n1c_app_sel_stats(arg != 0ull, out, outCap);
+        return kIOReturnSuccess;
+    }
+
+    // SDMA0_DCC_CNTL read/clear (action 62)
+    if (action == 62u) {
+        if (!devCtx.ip.isResolved(amdgpu::IPBlock::GC, 0)) return kIOReturnNotReady;
+        const uint32_t reg = devCtx.ip.getBase(amdgpu::IPBlock::GC, 0) + RDNA4_SDMA0_DCC_CNTL_OFF;
+        const uint32_t before = mmioRead32(reg);
+        out[0] = before;
+        if (arg == 1ull && before != 0xFFFFFFFFu) {
+            const uint32_t after = rdna4_sdma_dcc_cleared(before);
+            mmioWrite32(reg, after);
+            out[1] = mmioRead32(reg);
+        } else {
+            out[1] = before;
+        }
+        return kIOReturnSuccess;
+    }
+
+    // VRAM pool statistics (action 50)
+    if (action == 50u) {
+        uint64_t visFree = 0ull, hiFree = 0ull;
+        amdgpu::n1c_vram_free_bytes_excl(bringup, &visFree, &hiFree);
+        out[0] = bringup.gmc.real_vram_size;
+        out[1] = bringup.gmc.visible_vram_size;
+        out[2] = visFree;
+        out[3] = hiFree;
+        return kIOReturnSuccess;
+    }
+
+    // ReBAR / BAR0 summary (action 51)
+    if (action == 51u) {
+        out[0] = bar0Phys;
+        out[1] = bar0Size;
+        out[2] = bar0Limit;
+        out[3] = static_cast<uint64_t>(vramMB) << 20;
+        return kIOReturnSuccess;
+    }
+
+    // Native display status read-only (actions 82 / 84)
+    if (action == 82u || action == 84u) {
+        out[0] = rdna4disp_latched_on() ? 1ull : 0ull;
+        out[1] = rdna4disp_is_armed() ? 1ull : 0ull;
+        return kIOReturnSuccess;
+    }
+
+    // Retired verbs (fbname=78, pipeagdc=88, disp2=98, fbpublish=105, flipmode=76, modetrial=77, etc.)
+    return kIOReturnUnsupported;
+}

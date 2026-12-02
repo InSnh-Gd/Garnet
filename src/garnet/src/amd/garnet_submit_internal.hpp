@@ -1,431 +1,676 @@
-// garnet_submit_internal.hpp — Internal state, types, and cross-unit helpers
-// shared across Garnet's native ring submission, session/VM, and VRAM/BO units.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// garnet_submit_internal.hpp: Shared internal state, ranked lock hierarchy,
+// hot/cold BO & Session structures, transactional PtMem page-table allocator,
+// and cross-TU declarations for the decomposed M3 native GPU engine.
+//
+// Strict Lock Order (never invert; never wait on GPU under Ranks 1..3):
+//   Rank 1: Session::lock        (per-session BO/VA/ctx/fence/execHint tables;
+//                                 never nests another session's lock)
+//   Rank 2: gSessionTableLock    (session open/close, slot allocation, WS identity)
+//           -> gVramPoolLock     (VRAM pools, PT reserve blocks, budgets, deferred frees)
+//           -> gVmidLock         (VMID pool, CONTEXTn programming, GART fence windows)
+//   Rank 3: gRingLock            (GFX KGQ ring)   ||   gKcqRingLock (MEC KCQ ring)
+//           (independent sibling locks: GFX and Compute submit in parallel)
+//   Rank 4: gHangLock, gTlbLock, gWaitLock (leaf locks; nothing acquired beneath)
+
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
-#include <IOKit/IOLib.h>
+
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOUserClient.h>   // 0.0.641: IOUserClient::removeMappingForDescriptor (n1c_unmap_for_close)
-#include <kern/clock.h>
-#include <kern/thread.h>
-#include <libkern/OSAtomic.h>
-
-#include "native_s1c.h"
-#include "rdna4_vmid_pool.h"
-#include "rebar_pure.h"
-#include "native_hostimport_pure.h"   // 0.0.612 (ABI 1.9): BoImportHost
-#include "native_buffer_pure.h"
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include "dcn/dcn.hpp"     // build 0.0.603: rdna4dcn::scan* (the scanout path behind selectors 9..14)
-#include "dcn/scanout_pure.h"
-#include "dcn/scanx_flow.h"   // 0.0.661 (M6 Stage 1b): teardown (the instances restored before any BO is touched); 0.0.662: teardown_all, three instances
-#include "native_disp.h"          // 0.0.661: rdna4m6_latched_on / rdna4m6flip_latched_on (the selectors 22..26 latch)
-#include "smu_dal.h"          // build 0.0.604: dal_run_step (selector 15, the DISPCLK/DPPCLK experiment)
+#include <IOKit/IOReturn.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <pexpert/pexpert.h>
+#include <sys/proc.h>
+
+#include "../GarnetAccelLink.hpp"
+#include "../GarnetAppKey.h"
+#include "../GarnetNativeABI.h"
+#include "../dcn/dcn.hpp"
+#include "amdgpu_cp.h"
+#include "amdgpu_gmc.h"
+#include "amdgpu_init.h"
 #include "amdgpu_log.h"
-#include "amdgpu_field_defs.h"
-#include "amdgpu_gfx.h"
+#include "amdgpu_mes.h"
 #include "amdgpu_pm4.h"
-#include "cp_pm4_gfx12.h"
-#include "native_d2pin_pure.h" // 0.0.652 (M5): the monitor B pair's pin / free / alloc decisions (host-tested)
-#include "garnet_hang_recovery_pure.h"   // 0.0.623 (G1): hang recovery (boot-arg rdna4-g1=1, default OFF)
-#include "garnet_multisession_pure.h"   // 0.0.627 (G2): several sessions (boot-arg garnet-multisession=1, default OFF)
-#include "garnet_app_credit_pure.h"   // 0.0.650 (G5 Stage 1): the application credit (boot-arg rdna4-g5=1, default OFF)
-#include "garnet_irq_wait_pure.h"     // Stage 2A: MSI EOP IRQ-driven fence wakeup policy (kill-switch garnet-irq-wait=0)
-#include "amdgpu_sysmem.h"
-#include "garnet_app_policy_pure.h"   // 0.0.640 (G4): the APP role, the allow-list, the budget report, the close-path mapping rule (boot-arg garnet-apps=1, default OFF)
+#include "amdgpu_sdma.h"
+#include "amdgpu_smu.h"
+#include "amdgpu_vram.h"
+#include "garnet_app_credit_pure.h"
+#include "garnet_app_policy_pure.h"
+#include "garnet_compute_power_pure.h"
+#include "garnet_hang_recovery_pure.h"
+#include "garnet_irq_wait_pure.h"
+#include "garnet_multisession_pure.h"
+#include "garnet_native_boot_pure.h"
 #include "garnet_s3_driver_pure.h"
+#include "garnet_submit_pure.h"
 #include "garnet_telemetry.hpp"
 #include "garnet_telemetry_pure.h"
-#include <pexpert/pexpert.h>  // 0.0.623: PE_parse_boot_argn (rdna4-g1)
-
-#define N1C_LOG(fmt, ...) AMDGPU_LOG("native-s1c", fmt, ##__VA_ARGS__)
+#include "garnet_timestamp_pure.h"
+#include "garnet_vcn_device.h"
+#include "native_buffer_pure.h"
+#include "native_disp.h"
+#include "native_hostimport_pure.h"
+#include "native_open_policy_pure.h"
+#include "native_s1b.h"
+#include "native_s1c.h"
+#include "ramtop_pure.h"
+#include "rdna4_sparse_pt_pure.h"
+#include "rdna4_vmid_pool.h"
+#include "rebar_pure.h"
+#include "sdma_dcc.h"
+#include "sdma_gcr.h"
 
 namespace amdgpu {
 
 using namespace rdna4native;
 using namespace rdna4native::s1c;
 
-// The pure header's codes are the kernel's.
-static_assert(kOk == (uint32_t)kIOReturnSuccess && kBadArg == (uint32_t)kIOReturnBadArgument && kNotFound == (uint32_t)kIOReturnNotFound &&
-              kUnsupported == (uint32_t)kIOReturnUnsupported && kNoMemory == (uint32_t)kIOReturnNoMemory &&
-              kNoResources == (uint32_t)kIOReturnNoResources && kNotReady == (uint32_t)kIOReturnNotReady &&
-              kExclusive == (uint32_t)kIOReturnExclusiveAccess && kNotPrivileged == (uint32_t)kIOReturnNotPrivileged &&
-              kNotPermitted == (uint32_t)kIOReturnNotPermitted && kTimeout == (uint32_t)kIOReturnTimeout &&
-              kAborted == (uint32_t)kIOReturnAborted, "the contract's return codes are the IOReturn.h values");
-static_assert(kNativeVmid == 8u, "S1c runs on VMID 8");
-static_assert(rdna4native::g2::kBusy == (uint32_t)kIOReturnBusy, "R6's refusal is kIOReturnBusy");
-static_assert(rdna4scan::kOk == (uint32_t)kIOReturnSuccess && rdna4scan::kBadArg == (uint32_t)kIOReturnBadArgument && rdna4scan::kNotFound == (uint32_t)kIOReturnNotFound &&
-              rdna4scan::kUnsupported == (uint32_t)kIOReturnUnsupported && rdna4scan::kNoResources == (uint32_t)kIOReturnNoResources &&
-              rdna4scan::kNotReady == (uint32_t)kIOReturnNotReady && rdna4scan::kBusy == (uint32_t)kIOReturnBusy &&
-              rdna4scan::kNotPermitted == (uint32_t)kIOReturnNotPermitted && rdna4scan::kNoDevice == (uint32_t)kIOReturnNoDevice,
-              "the scanout pure header's codes are the IOReturn.h values");
-static_assert(PTEFlags::PRT_GFX12 == kPtePrt && PTEFlags::PRT_LEAF == kPtePrtLeaf && (PTEFlags::PRT_LEAF & PTEFlags::VALID) == 0ULL,
-              "GFX12 PRT PTE encoding matches Linux amdgpu_vm.h/gmc_v12_0.c");
-static_assert(PTEFlags::DCC_GFX12 == kPteDcc, "GFX12 DCC PTE bit 58 matches Linux amdgpu_vm.h");
-static_assert(PTEFlags::FRAG_MASK == kPteFragMask && PTEFlags::FRAG_2M == kPteFrag2M, "GFX12 FRAG(9) huge-page bits match Linux amdgpu_vm.h");
-static_assert(kGttHostReserve == rdna4native::g2::kHostSysReserve, "GTT host reserve matches host_effective_cap reserve");
+constexpr uint32_t kArenaBlocks      = static_cast<uint32_t>(kPtCap / 16384u);
+constexpr uint32_t kArenaBlockBytes  = 16384u;
+constexpr uint32_t kArenaReserve     = kArenaBlocks * rdna4native::g2::kHwVmids;
+constexpr uint32_t kMaxSessions      = rdna4native::g2::kMaxSessions;
+constexpr uint32_t kExecHintEntries  = 4u;
+constexpr uint32_t kMaxDeferredFrees = 256u;
+constexpr uint32_t kMaxPciBars       = 128u;
+constexpr uint32_t kSubmitStampRing  = 256u;
+constexpr uint32_t kMaxS3EvictChunks = 1024u;
 
-// ---- state --------------------------------------------------------------------------------------------------------------------
-enum : uint8_t { kBoNone = 0, kBoVis = 1, kBoHi = 2, kBoGtt = 3, kBoHost = 4 };   // kBoHost: 0.0.612, an import of the caller's memory (hmd / hpages)
+enum BoKind : uint8_t {
+    kBoNone = 0u,
+    kBoVis  = 1u,
+    kBoHi   = 2u,
+    kBoGtt  = 3u,
+    kBoHost = 4u,
+};
+
+enum RelMode : uint32_t {
+    kRelNormal  = 0u,
+    kRelClosing = 1u,
+    kRelLeak    = 2u,
+};
+
+// Hot/cold split BO metadata: first 32 bytes carry hot GemVa/Submit fields.
 struct Bo {
-    uint8_t   kind;
-    bool      uc;          // created UNCACHED
-    bool      dcc;         // GFX12 AMDGPU_PTE_DCC (NO_CPU_ACCESS VRAM BO with RDNA4N_GEM_GFX12_DCC when dcc_on())
-    uint8_t   everMapped;  // 1 once mapped into any GPU VA (tracks whether GL2 may hold dirty DCC lines)
-    uint32_t  mapCount;    // active VaEnt slots referencing this handle (O(1) check on BoFree)
-    uint64_t  size;        // 4 KiB rounded (what the caller asked for)
-    uint64_t  mc;          // VRAM MC address (vis / hi)
-    VRAMAllocation a;      // vis / hi
-    uint8_t   pinMask;     // 0.0.603: bit i = this BO hosts scanout slot i (ScanoutRegister). Set and cleared ONLY under gCliLock; a set bit whose pinGen is older than rdna4dcn::scanGeneration() is STALE (its acquisition ended)
-    uint32_t  pinGen;      // the scan generation the pins were recorded under
-    uint8_t   pinMask1;    // 0.0.662 (M6 Stage 2): bit k = this BO hosts INSTANCE 1's (the monitor A's) slot 0x10|k (SCANX_REGISTER); under gCliLock; stale when pinGen1 != rdna4dcn::scanXGeneration(1)
-    uint32_t  pinGen1;
-    uint8_t   pinMask2;    // 0.0.661 (M6 Stage 1b): bit k = this BO hosts INSTANCE 2's slot 0x20|k (SCANX_REGISTER); under gCliLock; stale when pinGen2 != rdna4dcn::scanXGeneration(2)
-    uint32_t  pinGen2;
-    uint8_t   pinLeak;     // the console restore did NOT verify while this BO was pinned: it may still be scanned, so it is LEAKED (like HUNG), never freed
-    uint8_t   budgeted;    // 0.0.627 (G2): this VRAM BO is counted in gVramOthers (a non-WindowServer session, switch ON); taken off when its memory is freed
-    uint8_t   sysCounted;  // 0.0.629 (R4): this GTT / host-import BO is counted in gSysHeld (switch ON, any session); taken off only when its memory is really freed
-    uint8_t   visCounted;  // 0.0.641 (G4 review): this VISIBLE-pool BO is counted in gVisOthers (a non-WindowServer session, apps ON); taken off when its memory is freed
-    IOBufferMemoryDescriptor *gmd;   // gtt: non-contiguous page descriptor (Fix A); page list kept in hpages / hpageCount
-    IODeviceMemory *vmd;   // vis: the ONE CPU-map descriptor of this BO (0.0.602), created on first clientMemoryForType, released at BoFree / close, leaked with the BO when HUNG
-    IOMemoryDescriptor *hmd;   // host (0.0.612): the prepare()d descriptor of the caller's range; complete() + release() at BoFree / close, LEAKED when HUNG
-    uint64_t *hpages;          // host / gtt: the physical page list (heap, hpageCount entries), freed with the descriptor
-    uint32_t  hpageCount;
-    uint8_t   hro;             // host (b43): 1 = the caller's range was only wired READ (InOut refused: e.g. CoreAnimation's shared IOSurface pages). GPU WRITE leaves are clamped off at map time (host_vm_flags).
-};
-using rdna4native::g2::kMaxSessions;
-constexpr uint32_t kArenaBlocks = (uint32_t)(kPtCap / 16384ull);   // 2048 blocks of 16 KiB (the pool's minimum allocation): one session's page-table cap
-constexpr uint32_t kArenaBlockBytes = 16384u;
-constexpr uint32_t kVideoIbPages = 13;
-constexpr uint32_t kVideoProbPages = 1;
-constexpr uint32_t kVideoArenaPages = kVideoIbPages + kVideoProbPages;
-constexpr uint32_t kArenaReserve = kArenaBlocks * rdna4native::g2::kHwVmids;   // page-table reserve scaled to the hardware VMID budget
-static_assert(kArenaReserve <= 0xFFFFu, "page-table block indices fit the uint16_t lists");
-struct Session {
-    bool      hello;
-    uint8_t  *boUsed;           // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
-    Bo       *bo;               // heap-allocated on n1c_open (RDNA4N_MAX_BOS entries), freed on n1c_close
-    VaEnt    *maps;             // heap-allocated on n1c_open (kMaxMaps entries), freed on n1c_close
-    uint16_t *vaOrder;          // heap-allocated on n1c_open (kMaxMaps entries), sorted slot indices for O(log N) VA lookup
-    uint32_t  vaCount;          // active entries in vaOrder[0..vaCount)
-    uint32_t  mapFreeHint;      // next candidate free slot in maps[]
-    uint32_t  mapHighWater;     // one past highest active slot in maps[]
-    uint32_t  boFreeHint;       // next candidate free BO handle in 1..RDNA4N_MAX_BOS-1
-    uint32_t  boHighWater;      // highest active BO handle in 1..RDNA4N_MAX_BOS-1
-    uint8_t   ctxUsed[RDNA4N_MAX_CTX + 1];
-    FenceSlot fslot[RDNA4N_FENCE_SLOTS];
-    uint16_t  blk[kArenaBlocks];   // indices into gPt (the per-boot page-table reserve)
-    uint32_t  nblk;
-    uint32_t  pagesInBlk;      // 4 KiB pages handed out from the newest block (4 = full)
-    uint32_t  ptPages;         // table pages handed out (the root included)
-    uint64_t  rootPa;
-    uint64_t  bufferIbPa;      // protected page in the session's kernel PT arena; recycled only after retirement
-    uint64_t  videoIbPa[kVideoIbPages];
-    uint64_t  videoProbPa;     // kernel-owned VCN-writable page for VP9 PROB_TBL_BUFFER (still < kVaFirst)
-    uint32_t *videoIbScratch;  // lazily allocated reusable host staging buffer (kVideoArenaPages * kPage), freed on close
-    uint32_t  videoIbPrevUsedWords;
-    uint32_t  videoIbPrevTailWord;
-    bool      videoProbDirty;
-    bool      bufferSubmitting; // session lock held; ring_put_locked records this operation before publishing its sequence
-    uint64_t  gttUsed;
-    uint64_t  gttCap;
-    uint64_t  gttMaxBo;
-    uint32_t  execHint;        // last VaEnt slot that covered an IB (guarded by Session::lock)
-    uint64_t  vramBytes;       // vis + hi bytes held
-    uint64_t  importedBytes;   // 0.0.612: host-import bytes held (cap kImportCap, separate from the GTT cap)
-    uint32_t  nBos;
-    uint64_t  emitted;         // seqno of THIS session's last Submit (0.0.627: the global count is gEmitted). Written under gRingLock; atomics
-    uint64_t  emittedKcq;      // raw monotonic seqno of THIS session's last KCQ compute Submit. Written under gKcqRingLock; atomics
-    uint64_t  emittedVcn;
-    uint64_t  failedVcn;
-    uint64_t  lastSubmittedAbsTime; // mach_absolute_time() ticks of last GFX/KCQ/VCN submit (atomic)
-    uint64_t  accumulatedGpuTimeNs; // cumulative retired GFX/KCQ/VCN execution time in ns (atomic)
-    uint32_t  videoInstanceMask;
-    // 0.0.627 (G2): identity. lock / slot / vmid never change once the slot exists; id / open / ws are written under gCliLock at open and close.
-    IOLock   *lock;            // THIS session's lock: its tables and counters (the old client lock's job for one session). Allocated with the slot, never freed
-    uint32_t  slot, vmid, id;  // id: unique per open (1, 2, 3 ...), the client's N1cRef carries it; 0 = never opened; vmid is pinned (8) or dynamically pooled (9..15, 0 = unbound)
-    bool      open, ws;        // ws: admitted by the uid-88 (WindowServer) rule
-    bool      pinnedVmid;      // true: pinned to VMID 8 (!multi || WindowServer || G1 test); false: pooled VMID 9..15
-    bool      app;             // 0.0.640 (G4): admitted by the allow-list rule (an ordinary user application); set once by n1c_mark_app right after the open, never ReadRegs / scanout
-    uint64_t  appKey;          // 0.0.641: the executable-name key (RDNA4AppKey.h) of an APP session, for the strike count; written once with `app`
-    volatile UInt32 poisoned;  // 1 once an automatic recovery named this session guilty (switch ON): Submit refused, waits and GPU calls Aborted
-    uint64_t  faultAtOpen;     // 0.0.629 (R5): rdna4native::g2::fault_word read (never cleared) at this session's open, for sessstat
-    uint64_t  tlbSeq;          // monotonically bumped on PT mutations / unmaps; synced into gVmidPool boundSeq
-    uint32_t  prtMaps;         // ABI 1.13: active PRT VA entries in s->maps (refcount)
-    uint64_t  prtPages;        // ABI 1.13: active 4 KiB PRT pages in s->maps
+    // --- Hot cacheline (32 B) ---
+    uint8_t  kind       { kBoNone };
+    uint8_t  uc         { 0u };
+    uint8_t  dcc        { 0u };
+    uint8_t  hro        { 0u };
+    uint32_t mapCount   { 0u };
+    uint64_t size       { 0ull };
+    uint64_t mc         { 0ull };
+    uint64_t flags      { 0ull };
+
+    // --- Cold ownership & teardown metadata ---
+    VRAMAllocation          vram {};
+    IOMemoryDescriptor     *vmd  { nullptr };   // BAR0 sub-descriptor (visible VRAM)
+    IOBufferMemoryDescriptor *gmd { nullptr };  // GTT backing descriptor
+    IOMemoryDescriptor     *hmd  { nullptr };   // Wired host-import descriptor
+    uint64_t               *hpages { nullptr }; // Physical page array (GTT or host)
+    uint32_t                pageCount  { 0u };
+    uint32_t                scanPinMask { 0u };
+    uint32_t                scanPinGen  { 0u };
+    uint8_t                 pinLeak     { 0u };
+    uint8_t                 sysCounted  { 0u };
+    uint8_t                 visCounted  { 0u };
+    uint8_t                 budgeted    { 0u };
+    uint8_t                 userMapped  { 0u };
 };
 
-struct FenceWindow { bool reserved; uint64_t gartOff; uint64_t mc; };
-struct ParkRoot { bool have; VRAMAllocation a; uint64_t pa; };
-struct G2Stat { uint64_t recoveries, failed, lastGuiltySeq, collateralTotal; uint32_t lastGuiltySlot; };
-enum RelMode : uint32_t { kRelNormal = 0, kRelLeak = 1, kRelClosing = 2 };
-static_assert(kRelNormal == kHostRelNormal && kRelLeak == kHostRelLeak && kRelClosing == kHostRelClosing, "the pure header's release modes are RelMode");
-
-// Shared globals across garnet_ring_submit.cpp, garnet_session_vm.cpp, and garnet_vram_alloc.cpp.
-extern Session *gSlot[kMaxSessions];
-extern uint8_t gSlotState[kMaxSessions];
-extern VRAMAllocation gPt[kArenaReserve];
-extern uint16_t gPtFree[kArenaReserve];
-extern uint32_t gPtN, gPtFreeN;
-extern uint64_t gWc;
-extern bool gWcInit;
-extern uint64_t gEmitted;
-extern uint64_t gKcqWc;
-extern bool gKcqWcInit;
-extern uint64_t gKcqEmitted;
-extern BringupContext *gCtx;
-extern volatile UInt32 gOpenFlag;
-extern Hang gHang;
-extern Hang gKcqHang;
-// THE LOCK MAP (0.0.627, G2). Order: a session's own lock -> gCliLock -> gRingLock -> gHangLock; gTlbLock is a leaf (nothing is taken under it).
-//   Session::lock  one per session: that session's BO / map / ctx / fence-slot tables, its counters and hello. Held for a whole selector body, INCLUDING
-//                  its own-seqno waits (own_wait), and NEVER while another session's lock is wanted.
-//   gCliLock       the SHARED state, never held across a GPU wait: the slot table (open / close, VMID hand-out, gOpenFlag with the switch ON, gSessWs),
-//                  the page-table reserve (gPt / gPtFree, PtMem::alloc_page), the VRAM pools (vram_alloc / vram_alloc_hi alloc and free) and the VRAM
-//                  budget, the GART fence windows (reservation and PTE writes), CONTEXTn programming and the park root, the scanout pins and owner.
-//                  The G1 block (a kernel-owned test context, exclusive by construction) still uses it as before.
-//   gRingLock      the ring: seqno assignment (gEmitted), gSubmitBuf, the ring dwords, gWc, the owner log, a session's `emitted`, the doorbell. The space
-//                  wait (2 s) runs under it, as before. An automatic recovery holds it for its whole bounded run (emission frozen).
-//   gHangLock      gHang and gRecovering.
-//   gTlbLock       gmc_flush_gpu_tlb (one invalidation engine for every VMID; 0.0.626 only ever flushed under the one client lock).
-//   gWaitLock      Stage 2A leaf lock for IRQ-driven waiter sleep/wakeup (never nested above any other lock).
-// A GPU-dependent check that may RUN a recovery (gpu_gate, hang_poll, own_wait, stall_from_wait) is called with at most the caller's own session lock:
-// never with gCliLock or gRingLock held.
-extern IOLock *gCliLock, *gRingLock, *gKcqRingLock, *gHangLock, *gTlbLock, *gWaitLock;
-extern uint32_t gSessSeqCounter;
-extern volatile UInt32 gSessWs;
-extern FenceWindow gWin[kMaxSessions];
-extern ParkRoot gPark;
-extern rdna4vmid::Pool gVmidPool;
-extern bool gVmidPoolInited;
-extern bool gVmid8Dead;
-extern bool gVmidCtxReady[rdna4vmid::kSlots];
-extern thread_t gG1OpenThread;
-extern uint64_t gVramOthers;
-extern volatile UInt32 gScanOwner;
-extern uint64_t gMappedLeakBytes;
-extern uint32_t gMappedLeakBos;
-extern uint64_t gVisOthers;
-extern volatile UInt32 gWsId;
-extern uint64_t gWsLastNs;
-extern uint64_t gPrtTotalMaps;
-
-// Cross-unit helpers.
-IOLock *lazy_lock(IOLock **slot);
-uint64_t now_ns();
-bool vmid_fence_reached(void *, uint32_t, uint64_t seq);
-bool multi_on();
-bool apps_on();
-bool dcc_on();
-bool hugepage_on();
-bool async_compute_on();
-uint64_t appvis_cap();
-uint64_t host_physmem_bytes();
-bool g1_holds();
-Session *sess_lock(const N1cRef &r, bool needHello);
-void session_sync_prt(Session *s);
-void hang_from_wait();
-uint32_t stall_from_wait();
-uint32_t gpu_gate(const Session *s);
-bool own_wait(Session *s, bool *noBlame = nullptr);
-uint32_t bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc);
-uint32_t bo_gpu_gl2_inv(Session *s);
-uint32_t bo_gpu_gl2_inv_async(uint64_t *seqOut);
-uint32_t wait_kernel_seq(uint64_t targetSeq);
-void n1c_drain_deferred_vram_locked(bool waitAll = false);
-void n1c_reset_ring_accounting(uint64_t nowNs);
-void n1c_s3_reinit_clear_helpers(BringupContext &ctx);
-void n1c_s3_rezero_sdma_src(BringupContext &ctx);
-uintptr_t clear_pt_owner();
-uint32_t flush_vmid(uint32_t vmid);
-uint32_t program_root(uint32_t vmid, uint64_t rootPa);
-uint32_t ctx_prepare_vmid(uint32_t vmid, bool *ok);
-uint32_t session_flush_if_bound_locked(Session *s);
-uint32_t session_pt_flush(Session *s);
-bool fence_window_reserve_locked(FenceWindow &win);
-uint64_t fault_snap(const char *when, uint32_t slot);
-bool scan_unpin(uint32_t h, Bo &b, RelMode mode);
-bool scan_unpin1(uint32_t h, Bo &b, RelMode mode);
-bool scan_unpin2(uint32_t h, Bo &b, RelMode mode);
 struct DetachedSysMem {
-    IOMemoryDescriptor *md = nullptr;
-    uint64_t *pages = nullptr;
-    uint32_t pageCount = 0u;
-};
-void bo_release(Session *s, uint32_t h, RelMode mode, DetachedSysMem *defer = nullptr);
-
-static inline uint64_t pa_of_mc(uint64_t mc) { return gCtx->gmc.vram_base_offset + mc - gCtx->gmc.vram_start; }
-static inline volatile uint64_t *seq_slot() { return reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(gCtx->cp.wb_cpu) + kWbOffsetNativeSeq); }
-static inline uint32_t hub_rd(uint32_t off) {
-    const HubContext &h = gCtx->gmc.gfxhub;
-    return RREG32(*gCtx->dev, SOC15_REG_OFFSET_BIDX(*gCtx->dev, h.ip, h.base_idx, off));
-}
-static inline uint64_t emitted_now() { return __atomic_load_n(&gEmitted, __ATOMIC_ACQUIRE); }
-static inline uint64_t retired_now(uint64_t emitted) {
-    sysmem_rmb();
-    return retired_clamped(*seq_slot(), emitted);
-}
-static inline volatile uint64_t *kcq_seq_slot() {
-    return (gCtx != nullptr && gCtx->kcq.wb_cpu != nullptr)
-        ? reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(gCtx->kcq.wb_cpu) + kWbOffsetNativeSeq)
-        : nullptr;
-}
-static inline uint64_t kcq_emitted_now() { return __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE); }
-static inline uint64_t kcq_retired_now(uint64_t emitted) {
-    volatile uint64_t *slot = kcq_seq_slot();
-    if (slot == nullptr) return 0ull;
-    sysmem_rmb();
-    return retired_clamped(*slot, emitted);
-}
-static inline bool hung_now() { return __atomic_load_n(&gHang.hung, __ATOMIC_ACQUIRE); }
-static inline void ensure_vmid_pool_locked() {
-    if (!gVmidPoolInited) {
-        gVmidPool.init(&vmid_fence_reached, nullptr, 0x1FFu);   // reserve 0..8; pool 9..15
-        gVmidPoolInited = true;
-    }
-}
-static inline Session *slot_ptr(uint32_t slot) { return slot < kMaxSessions ? __atomic_load_n(&gSlot[slot], __ATOMIC_ACQUIRE) : nullptr; }
-// The caller's session without a lock: open and still the SAME session (the id of its open). A Session is never freed, so a stale reference reads a
-// closed or re-opened record and is refused.
-static inline Session *sess_peek(const N1cRef &r) {
-    Session *s = slot_ptr(r.slot);
-    if (s == nullptr || r.id == 0u || !__atomic_load_n(&s->open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) != r.id) return nullptr;
-    return s;
-}
-static inline bool sess_hello(const N1cRef &r) { Session *g = sess_peek(r); return g != nullptr && __atomic_load_n(&g->hello, __ATOMIC_ACQUIRE); }
-static inline void sess_unlock(Session *s) { IOLockUnlock(s->lock); }
-static inline bool sess_poisoned(const Session *s) { return __atomic_load_n(&s->poisoned, __ATOMIC_SEQ_CST) != 0u; }
-// 0.0.640 (G4): defence in depth. The client class already keeps an APP session off ReadRegs, the scanout set and selectors 15..20 (native_open_policy_pure.h
-// selector_allowed_for_app); each engine function behind them asks again, so a future mistake in the dispatch cannot open them. True = refuse (NotPrivileged).
-static inline bool app_refused(const N1cRef &r, uint32_t call) {
-    const Session *g = sess_peek(r);
-    return g != nullptr && !rdna4native::g4::app_call_allowed(__atomic_load_n(&g->app, __ATOMIC_ACQUIRE), call);
-}
-
-// ---- the page tables ------------------------------------------------------------------------------------------------------------
-struct PtSnap { uint32_t nblk; uint32_t pagesInBlk; uint32_t ptPages; };
-struct PtMem {
-    Session *s;   // 0.0.627: the session whose tree (and page-table cap) this is
-    uint32_t rollbackReserveBegin = 0;
-    ~PtMem() { storeFence(); }
-    uint64_t rd(uint64_t pa, uint32_t idx) { return RBAR0_64(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u); }
-    void wr(uint64_t pa, uint32_t idx, uint64_t v) { WBAR0_64_WC(*gCtx->dev, pa - gCtx->gmc.vram_base_offset + (uint64_t)idx * 8u, v); }
-    // A zeroed 4 KiB table page from the session's arena (16 KiB blocks of the visible pool: the pool's minimum allocation), or 0 at the cap.
-    // 0.0.627: the reserve and vram_alloc are shared: the caller holds gCliLock. 3.1: a new reserve
-    // block additionally respects the global PT cap (min 64 MiB, visible/4) and true visible free;
-    // free-list reuse needs no new visible bytes and bypasses that gate.
-    uint64_t alloc_page() {
-        if (s->pagesInBlk >= 4u) {
-            if (s->nblk >= kArenaBlocks || would_exceed((uint64_t)s->nblk * kArenaBlockBytes, kArenaBlockBytes, kPtCap)) return 0ull;
-            uint32_t idx;
-            if (gPtFreeN > 0) idx = gPtFree[--gPtFreeN];
-            else {
-                const uint64_t globalHeld = (uint64_t)gPtN * kArenaBlockBytes;
-                const uint64_t visiblePool = gCtx->gmc.vram_alloc.size();
-                const uint64_t visibleFree = gCtx->gmc.vram_alloc.bytes_free();
-                if (!pt_global_ok(globalHeld, kArenaBlockBytes, visiblePool, visibleFree, rdna4native::g2::kAppKernelReserve)) return 0ull;
-                if (gPtN >= kArenaReserve) return 0ull;
-                VRAMAllocation a {};
-                if (!gCtx->gmc.vram_alloc.alloc(kArenaBlockBytes, kArenaBlockBytes, &a)) return 0ull;
-                const uint64_t off = a.gpu_va - gCtx->gmc.vram_start;
-                if (a.size < kArenaBlockBytes || a.gpu_va < gCtx->gmc.vram_start || !bar0_range_ok(*gCtx->dev, off, a.size)) { gCtx->gmc.vram_alloc.free(a); return 0ull; }
-                gPt[gPtN] = a;
-                idx = gPtN++;
-                telemetry_v2_sync_vram(gCtx);
-            }
-            bar0_memset_vram(*gCtx->dev, gPt[idx].gpu_va - gCtx->gmc.vram_start, 0, kArenaBlockBytes);   // a reused block is zeroed again
-            s->blk[s->nblk++] = (uint16_t)idx;
-            s->pagesInBlk = 0;
-        }
-        const uint64_t pa = pa_of_mc(gPt[s->blk[s->nblk - 1]].gpu_va) + (uint64_t)s->pagesInBlk * kPage;
-        s->pagesInBlk++;
-        s->ptPages++;
-        return pa;
-    }
-    PtSnap snapshot() const { return PtSnap{ s->nblk, s->pagesInBlk, s->ptPages }; }
-    bool is_new_table(uint64_t pa, const PtSnap &snap) const {
-        for (uint32_t i = snap.nblk; i < s->nblk; i++) {
-            const uint64_t base = pa_of_mc(gPt[s->blk[i]].gpu_va);
-            const uint32_t limit = (i + 1u < s->nblk) ? 4u : s->pagesInBlk;
-            if (pa >= base && pa < base + (uint64_t)limit * kPage && ((pa - base) & (kPage - 1ull)) == 0ull) return true;
-        }
-        if (snap.nblk > 0u && snap.pagesInBlk < 4u) {
-            const uint32_t oldBlk = s->blk[snap.nblk - 1u];
-            const uint64_t base = pa_of_mc(gPt[oldBlk].gpu_va);
-            const uint32_t end = (s->nblk > snap.nblk) ? 4u : s->pagesInBlk;
-            for (uint32_t k = snap.pagesInBlk; k < end; k++) if (pa == base + (uint64_t)k * kPage) return true;
-        }
-        return false;
-    }
-    // Roll back the directory growth of one attempted range: clear only entries pointing into
-    // tables allocated after snap, then return those new blocks to the pt reserve (never to
-    // vram_alloc). Caller clears leaves first via pt_unmap over the range (safe: no overlap).
-    // gCliLock serialises concurrent MAPs, so no other range can interleave. Caller holds gCliLock.
-    // 3.1: also scrub the tail of the old partial block handed out after snap. alloc_page
-    // zeroes a whole block on take but hands out partial-block tails without zeroing, so a
-    // retry after rollback would otherwise reuse a dirty table page (stale VALID entries).
-    // Whole new blocks returned below are zeroed on next take in alloc_page, no scrub needed.
-    void rollback(const PtSnap &snap, uint64_t rootPa, uint64_t va, uint64_t pages) {
-        for (uint64_t p = 0; p < pages;) {
-            const uint64_t v = va + p * kPage;
-            uint64_t tbl = rootPa;
-            const uint32_t idx[3] = { idx_pdb2(v), idx_pdb1(v), idx_pdb0(v) };
-            for (uint32_t lvl = 0; lvl < 3; lvl++) {
-                const uint64_t e = rd(tbl, idx[lvl]);
-                if (!entry_valid(e) || entry_is_leaf(e)) break;
-                const uint64_t childPa = e & kPtePaMask;
-                if (is_new_table(childPa, snap)) {
-                    // If Pass 1 split a pre-existing 2 MiB PDB0 huge leaf into this new PTB, child[0]
-                    // holds its exact base PA + child flags; restore the huge leaf before discarding the PTB.
-                    uint64_t restore = 0ull;
-                    if (lvl == 2u) {
-                        const uint64_t p0 = rd(childPa, 0u);
-                        if (entry_valid(p0)) restore = pte_encode_huge2m(entry_pa(p0), p0);
-                    }
-                    wr(tbl, idx[lvl], restore);
-                    break;
-                }
-                tbl = childPa;
-            }
-            const uint64_t run = 512ull - idx_ptb(v);
-            p += run < pages - p ? run : pages - p;
-        }
-        if (snap.nblk > 0u && snap.nblk <= s->nblk && snap.pagesInBlk < 4u) {
-            const uint32_t oldBlk = s->blk[snap.nblk - 1u];
-            const uint64_t base = pa_of_mc(gPt[oldBlk].gpu_va);
-            const uint32_t curEnd = (s->nblk > snap.nblk) ? 4u : s->pagesInBlk;
-            for (uint32_t k = snap.pagesInBlk; k < curEnd; k++) {
-                const uint64_t pa = base + (uint64_t)k * kPage;
-                for (uint32_t e = 0; e < 512u; e++) wr(pa, e, 0ull);
-            }
-        }
-        rollbackReserveBegin = gPtFreeN;
-        for (uint32_t i = snap.nblk; i < s->nblk; i++) gPtFree[gPtFreeN++] = s->blk[i];
-        s->nblk = snap.nblk;
-        s->pagesInBlk = snap.pagesInBlk;
-        s->ptPages = snap.ptPages;
-    }
-    // A failed invalidate leaves possible hardware references. Keep those blocks counted
-    // but unreachable from the free list until reboot. Caller still holds gCliLock.
-    void quarantine_rollback() { gPtFreeN = rollbackReserveBegin; }
+    IOBufferMemoryDescriptor *gmd    { nullptr };
+    IOMemoryDescriptor       *hmd    { nullptr };
+    uint64_t                 *hpages { nullptr };
+    uint32_t                  pageCount { 0u };
+    uint64_t                  bytes  { 0ull };
+    bool                      isHost { false };
 };
 
-// Return a session's page-table blocks to the reserve (never to vram_alloc). Caller holds gCliLock.
-void pt_release_blocks(Session *s);
+struct DeferredVramFree {
+    VRAMAllocation a {};
+    bool           hi { false };
+    uint64_t       retireGfxSeq { 0ull };
+    uint64_t       retireKcqSeq { 0ull };
+};
 
-// Refcounted S3/runtime-PM barrier guarding user-client selectors and GPU submissions.
+struct SubmitStampEntry {
+    uint64_t seqno;
+    uint64_t submitNs;
+    uint32_t sessionSlot;
+    uint32_t activeFlag;
+};
+
+struct S3EvictChunk {
+    IOBufferMemoryDescriptor *md   { nullptr };
+    uint64_t                  mc   { 0ull };
+    uint64_t                  size { 0ull };
+    bool                      hi   { false };
+};
+
+struct Session {
+    IOLock   *lock { nullptr };
+    uint32_t  slot { 0u };
+    uint32_t  id   { 0u };
+    int32_t   ownerPid { 0 };
+    bool      open     { false };
+    bool      ws       { false };
+    bool      isApp    { false };
+    bool      poisoned { false };
+    bool      guilty   { false };
+    bool      hasScanout { false };
+    uint64_t  appKey   { 0ull };
+
+    // 4-level GFX12 page-table state (matches PtSnap/PtMem host-test boundary).
+    uint16_t  blk[kArenaBlocks] {};
+    uint32_t  nblk       { 0u };
+    uint32_t  pagesInBlk { 4u };
+    uint32_t  ptPages    { 0u };
+    uint64_t  rootPa     { 0ull };
+    uint64_t  tlbSeq     { 1ull };
+    uint32_t  boundVmid  { 0u };
+
+    // Heap-allocated BO table + O(1) free-handle stack (handles 1..RDNA4N_MAX_BOS-1).
+    uint8_t  *boUsed      { nullptr };
+    Bo       *bo          { nullptr };
+    uint16_t *boFreeStack { nullptr };
+    uint32_t  boFreeTop   { 0u };
+    uint32_t  boCount     { 0u };
+
+    // Heap-allocated VA interval table + O(log N) sorted index + 4-entry MRU IB cache.
+    VaEnt    *maps        { nullptr };
+    uint16_t *vaOrder     { nullptr };
+    uint32_t  vaCount     { 0u };
+    uint32_t  vaFreeHint  { 0u };
+    uint32_t  vaHighWater { 0u };
+    uint32_t  execHint[kExecHintEntries] { kMaxMaps, kMaxMaps, kMaxMaps, kMaxMaps };
+    uint32_t  execHintPos { 0u };
+
+    // Contexts & GART user-fence slots.
+    uint8_t   ctxUsed[RDNA4N_MAX_CTX + 1u] {};
+    FenceSlot fSlots[RDNA4N_FENCE_SLOTS] {};
+    uint64_t  fWindowMc   { 0ull };
+
+    // Per-session ring progress, VCN state, and buffer-op IB page.
+    uint64_t  lastGfxSeq  { 0ull };
+    uint64_t  lastKcqSeq  { 0ull };
+    uint64_t  lastVcnSeq  { 0ull };
+    uint64_t  emittedVcn  { 0ull };
+    uint64_t  vcnFaultSeq { 0ull };
+    uint32_t  vcnInstMask { 0u };
+    VRAMAllocation bufIbVram {};
+    uint64_t  bufIbFlightSeq { 0ull };
+    uint32_t  bufIbFlightId  { 0u };
+
+    // Per-session memory & PRT accounting.
+    uint64_t  visBytes    { 0ull };
+    uint64_t  hiBytes     { 0ull };
+    uint64_t  gttBytes    { 0ull };
+    uint64_t  hostBytes   { 0ull };
+    uint32_t  prtMaps     { 0u };
+    uint64_t  prtPages    { 0ull };
+
+    // Lock-free atomic GPU execution-time accounting (ns + mach_absolute_time).
+    uint64_t  accumulatedGpuTimeNs { 0ull };
+    uint64_t  lastSubmittedAbsTime { 0ull };
+};
+
+// ---- RAII lock helper ------------------------------------------------------
+struct ScopedLock {
+    IOLock *l { nullptr };
+    explicit ScopedLock(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+    ~ScopedLock() { if (l) IOLockUnlock(l); }
+    ScopedLock(const ScopedLock &) = delete;
+    ScopedLock &operator=(const ScopedLock &) = delete;
+};
+
+// ---- Shared engine globals (defined in garnet_session_vm.cpp) --------------
+extern IOLock          *gSessionTableLock;
+extern IOLock          *gVramPoolLock;
+extern IOLock          *gVmidLock;
+extern IOLock          *gRingLock;
+extern IOLock          *gKcqRingLock;
+extern IOLock          *gHangLock;
+extern IOLock          *gTlbLock;
+extern IOLock          *gWaitLock;
+
+extern BringupContext  *gCtx;
+extern Session          gSess;                   // Slot 0 (static primary/WS slot)
+extern Session         *gSlot[kMaxSessions];     // Slots 0..63
+extern uint32_t         gNextSessionId;
+extern uint32_t         gActiveSessions;
+extern uint32_t         gWsSlot;
+
+// Global PT arena reserve (must keep exact symbol names for PtSnap/PtMem host test).
+extern VRAMAllocation   gPt[kArenaReserve];
+extern uint16_t         gPtFree[kArenaReserve];
+extern uint32_t         gPtN;
+extern uint32_t         gPtFreeN;
+extern uint64_t         gPtGlobalBytes;
+extern uint64_t         gGlobalPrtMaps;
+
+// VMID pool & GART user-fence windows.
+extern rdna4vmid::Pool  gVmidPool;
+extern uint64_t         gFenceWinBaseMc;
+extern uint64_t         gParkRootPa;
+extern VRAMAllocation   gParkRootVram;
+
+// Ring sequence counters, owner logs, and GPU time accounting.
+extern uint64_t                     gGfxEmitted;
+extern uint64_t                     gGfxRetired;
+extern uint64_t                     gKcqEmitted;
+extern uint64_t                     gKcqRetired;
+extern uint64_t                     gGfxSubmitCount;
+extern uint64_t                     gKcqSubmitCount;
+extern uint64_t                     gKcqWaitCount;
+extern uint64_t                     gKcqTimeoutCount;
+extern uint64_t                     gKcqRecoverCount;
+extern uint64_t                     gKcqRecoverFailCount;
+extern rdna4native::g2::OwnerLog    gOwners;
+extern rdna4native::g2::OwnerLog    gKcqOwners;
+extern garnet_telem::RingAcctState  gGfxAcct;
+extern garnet_telem::RingAcctState  gKcqAcct;
+extern SubmitStampEntry             gSubmitStamps[kSubmitStampRing];
+extern uint64_t                     gGpuTotalBusyNs;
+extern uint64_t                     gGpuBusyWindowStartNs;
+extern uint64_t                     gGpuBusyWindowNs;
+
+// Global VRAM/sysmem/app budgets & deferred free queue.
+extern uint64_t          gSysHeldBytes;
+extern uint64_t          gSysPendingBytes;
+extern uint64_t          gAppVramHeld;
+extern uint64_t          gAppVisHeld;
+extern uint32_t          gLiveUserBar0Mmaps;
+extern DeferredVramFree  gDeferredFrees[kMaxDeferredFrees];
+extern uint32_t          gDeferredFreeCount;
+
+// Latched PCI BARs, DRAM top, and boot-arg feature switches.
+extern PciBar            gPciBars[kMaxPciBars];
+extern uint32_t          gPciBarCount;
+extern bool              gBar0Conflict;
+extern uint64_t          gHostDramTop;
+
+// S3 / Runtime PM suspend barrier & wake callback.
 extern garnets3::SuspendBarrier gPmBarrier;
-bool pm_enter_or_wake();
-void n1c_note_bar0_mmap_changed();
+extern N1cPmWakeFn              gPmWakeFn;
+extern void                    *gPmWakeCtx;
+extern S3EvictChunk             gS3Evict[kMaxS3EvictChunks];
+extern uint32_t                 gS3EvictCount;
+extern uint64_t                 gS3EvictBytes;
 
+// Hang / G1 / G2 / G5 state.
+struct G2ResetCounters {
+    uint64_t attempts   { 0ull };
+    uint64_t ok         { 0ull };
+    uint64_t failReset  { 0ull };
+    uint64_t failMap    { 0ull };
+    uint64_t failProbe  { 0ull };
+};
+
+struct KcqResetCounters {
+    uint64_t attempts   { 0ull };
+    uint64_t ok         { 0ull };
+    uint64_t failRemove { 0ull };
+    uint64_t failMap    { 0ull };
+    uint64_t failProbe  { 0ull };
+};
+
+struct G5CreditState {
+    uint64_t lastWsNs               { 0ull };
+    uint64_t since[kMaxSessions]    {};
+    uint32_t creditK                { 1u };
+};
+
+extern Hang             gHang;
+extern Hang             gKcqHang;
+extern G2ResetCounters  gG2Stat;
+extern KcqResetCounters gKcqResetStat;
+extern G5CreditState    gG5State;
+extern uint32_t         gWsSessId;
+
+bool multi_on();
+
+// IRQ wait state.
+extern volatile uint64_t gIrqEpoch;
+extern uint32_t          gIrqWaitLatch;
+extern uint32_t          gDccLatch;
+extern uint32_t          gHugePageLatch;
+extern uint32_t          gAsyncComputeLatch;
+extern uint32_t          gMultiLatch;
+extern uint32_t          gG1Latch;
+
+// ---- Inline helpers --------------------------------------------------------
+static inline uint64_t n1c_now_ns() {
+    uint64_t t = 0ull, ns = 0ull;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return ns;
+}
+
+static inline uint64_t pa_of_mc(uint64_t mc) {
+    return gCtx->gmc.vram_base_offset + (mc - gCtx->gmc.vram_start);
+}
+
+static inline bool n1c_dcc_on() {
+    uint32_t v = __atomic_load_n(&gDccLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-dcc", &arg, sizeof(arg));
+        v = dcc_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
+        __atomic_store_n(&gDccLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == rdna4latch::kLatchOn;
+}
+
+static inline bool n1c_hugepage_on() {
+    uint32_t v = __atomic_load_n(&gHugePageLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-hugepage", &arg, sizeof(arg));
+        v = hugepage_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
+        __atomic_store_n(&gHugePageLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == rdna4latch::kLatchOn;
+}
+
+static inline bool n1c_async_compute_on() {
+    uint32_t v = __atomic_load_n(&gAsyncComputeLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-async-compute", &arg, sizeof(arg));
+        v = async_compute_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
+        __atomic_store_n(&gAsyncComputeLatch, v, __ATOMIC_RELEASE);
+    }
+    return gCtx != nullptr && async_compute_active(gCtx->kcqMapped, gCtx->kcqTestPassed, v == rdna4latch::kLatchOn);
+}
+
+// RAII barrier guard for user-client entries: transparently wakes Runtime PM
+// if suspended, refuses while Draining or Quarantined.
 struct ScopedPmAccess {
-    bool entered;
-    ScopedPmAccess() : entered(pm_enter_or_wake()) {}
-    ~ScopedPmAccess() { if (entered) gPmBarrier.leave(); }
-    bool ok() const { return entered; }
+    bool     entered { false };
+    IOReturn status  { kIOReturnSuccess };
+
+    ScopedPmAccess() {
+        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+            if (gPmBarrier.try_enter()) {
+                entered = true;
+                status = kIOReturnSuccess;
+                return;
+            }
+            const auto phase = gPmBarrier.phase();
+            if (phase == garnets3::BarrierPhase::Suspended) {
+                N1cPmWakeFn fn = __atomic_load_n(&gPmWakeFn, __ATOMIC_ACQUIRE);
+                void *ctx = __atomic_load_n(&gPmWakeCtx, __ATOMIC_ACQUIRE);
+                if (fn != nullptr) {
+                    const IOReturn wrc = fn(ctx);
+                    if (wrc != kIOReturnSuccess) {
+                        status = wrc;
+                        return;
+                    }
+                    continue;
+                }
+            }
+            status = (phase == garnets3::BarrierPhase::Quarantined) ? kIOReturnAborted : kIOReturnNotReady;
+            return;
+        }
+        status = kIOReturnNotReady;
+    }
+
+    ~ScopedPmAccess() {
+        if (entered) gPmBarrier.leave();
+    }
+
     ScopedPmAccess(const ScopedPmAccess &) = delete;
     ScopedPmAccess &operator=(const ScopedPmAccess &) = delete;
 };
+
+// ---- Production PtSnap/PtMem (extracted verbatim by test-native-ptmem-production.py) ----
+struct PtSnap {
+    uint32_t nblk;
+    uint32_t pagesInBlk;
+    uint32_t ptPages;
+};
+
+struct PtMem {
+    Session *s;
+    uint32_t lastRollbackReturned { 0u };
+    bool     dirtyWc              { false };
+
+    ~PtMem() {
+        if (dirtyWc) storeFence();
+    }
+
+    PtSnap snapshot() const {
+        return PtSnap{ s->nblk, s->pagesInBlk, s->ptPages };
+    }
+
+    uint64_t rd(uint64_t pa, uint32_t idx) const {
+        if (!gCtx || !gCtx->dev || pa < gCtx->gmc.vram_base_offset) return 0ull;
+        const uint64_t off = (pa - gCtx->gmc.vram_base_offset) + static_cast<uint64_t>(idx) * 8ull;
+        if (!bar0_range_ok(*gCtx->dev, off, 8ull)) return 0ull;
+        return RBAR0_64(*gCtx->dev, off);
+    }
+
+    void wr(uint64_t pa, uint32_t idx, uint64_t v) {
+        if (!gCtx || !gCtx->dev || pa < gCtx->gmc.vram_base_offset) return;
+        const uint64_t off = (pa - gCtx->gmc.vram_base_offset) + static_cast<uint64_t>(idx) * 8ull;
+        if (!bar0_range_ok(*gCtx->dev, off, 8ull)) return;
+        WBAR0_64_WC(*gCtx->dev, off, v);
+        dirtyWc = true;
+    }
+
+    uint64_t alloc_page() {
+        if (!s || !gCtx || !gCtx->dev) return 0ull;
+        if (static_cast<uint64_t>(s->ptPages) * kPage >= kPtCap) return 0ull;
+
+        if (s->pagesInBlk >= 4u) {
+            if (s->nblk >= kArenaBlocks) return 0ull;
+            uint16_t bIdx = 0u;
+            if (gPtFreeN > 0u) {
+                bIdx = gPtFree[--gPtFreeN];
+            } else {
+                if (gPtN >= kArenaReserve) return 0ull;
+                const uint64_t globalUsed = static_cast<uint64_t>(gPtN) * kArenaBlockBytes;
+                if (!pt_global_ok(globalUsed, kArenaBlockBytes,
+                                  gCtx->gmc.vram_alloc.size(),
+                                  gCtx->gmc.vram_alloc.bytes_free())) {
+                    return 0ull;
+                }
+                VRAMAllocation a {};
+                if (!gCtx->gmc.vram_alloc.alloc(kArenaBlockBytes, kArenaBlockBytes, &a)) {
+                    return 0ull;
+                }
+                const uint64_t vramOff = a.gpu_va - gCtx->gmc.vram_start;
+                if (!bar0_range_ok(*gCtx->dev, vramOff, kArenaBlockBytes)) {
+                    gCtx->gmc.vram_alloc.free(a);
+                    return 0ull;
+                }
+                bIdx = static_cast<uint16_t>(gPtN);
+                gPt[gPtN++] = a;
+                telemetry_v2_sync_vram(gCtx);
+            }
+            s->blk[s->nblk++] = bIdx;
+            s->pagesInBlk = 0u;
+        }
+
+        const uint16_t curBlk = s->blk[s->nblk - 1u];
+        const uint64_t pageMc = gPt[curBlk].gpu_va + static_cast<uint64_t>(s->pagesInBlk) * kPage;
+        const uint64_t vramOff = pageMc - gCtx->gmc.vram_start;
+        if (!bar0_range_ok(*gCtx->dev, vramOff, kPage)) return 0ull;
+        bar0_memset_vram(*gCtx->dev, vramOff, 0u, kPage);
+        ++s->pagesInBlk;
+        ++s->ptPages;
+        return pa_of_mc(pageMc);
+    }
+
+    bool is_new_page(const PtSnap &snap, uint64_t pa) const {
+        if (!s || !gCtx) return false;
+        if (snap.nblk > 0u && snap.pagesInBlk < 4u) {
+            const uint64_t basePa = pa_of_mc(gPt[s->blk[snap.nblk - 1u]].gpu_va);
+            const uint64_t tailStart = basePa + static_cast<uint64_t>(snap.pagesInBlk) * kPage;
+            const uint64_t tailEnd = basePa + kArenaBlockBytes;
+            if (pa >= tailStart && pa < tailEnd) return true;
+        }
+        for (uint32_t i = snap.nblk; i < s->nblk; ++i) {
+            const uint64_t basePa = pa_of_mc(gPt[s->blk[i]].gpu_va);
+            if (pa >= basePa && pa < basePa + kArenaBlockBytes) return true;
+        }
+        return false;
+    }
+
+    void rollback(const PtSnap &snap, uint64_t rootPa, uint64_t va, uint64_t pages) {
+        if (!s || !gCtx || !gCtx->dev) return;
+        // 1. Detach any PDE in [va, va + pages * kPage) pointing into newly allocated pages.
+        //    If a newly allocated PTB at level 2 came from splitting a 2 MiB huge page,
+        //    reconstruct and restore the original huge leaf from child PTE[0].
+        if (rootPa != 0ull && pages > 0ull) {
+            for (uint64_t p = 0ull; p < pages;) {
+                const uint64_t v = va + p * kPage;
+                uint64_t tbl = rootPa;
+                const uint32_t idx[3] = { idx_pdb2(v), idx_pdb1(v), idx_pdb0(v) };
+                for (uint32_t lvl = 0u; lvl < 3u; ++lvl) {
+                    const uint64_t e = rd(tbl, idx[lvl]);
+                    if (!entry_valid(e) || entry_is_leaf(e)) break;
+                    const uint64_t childPa = entry_pa(e);
+                    if (is_new_page(snap, childPa)) {
+                        uint64_t restore = 0ull;
+                        if (lvl == 2u) {
+                            const uint64_t pte0 = rd(childPa, 0u);
+                            if (entry_valid(pte0) && entry_is_leaf(pte0) &&
+                                (entry_pa(pte0) & (kHuge2mBytes - 1ull)) == 0ull) {
+                                restore = pte_encode_huge2m(entry_pa(pte0), pte0);
+                            }
+                        }
+                        wr(tbl, idx[lvl], restore);
+                        break;
+                    }
+                    tbl = childPa;
+                }
+                uint64_t run = 512ull - idx_ptb(v);
+                if (run > pages - p) run = pages - p;
+                p += run;
+            }
+        }
+        // 2. Scrub any tail pages used inside the pre-existing last block.
+        if (snap.nblk > 0u && snap.pagesInBlk < 4u) {
+            const uint32_t endPg = (s->nblk > snap.nblk) ? 4u : s->pagesInBlk;
+            const uint64_t blkMc = gPt[s->blk[snap.nblk - 1u]].gpu_va;
+            for (uint32_t pg = snap.pagesInBlk; pg < endPg; ++pg) {
+                const uint64_t pa = pa_of_mc(blkMc + static_cast<uint64_t>(pg) * kPage);
+                for (uint32_t e = 0u; e < 512u; e++) wr(pa, e, 0ull);
+            }
+        }
+        // 3. Return every wholly new 16 KiB block to gPtFree (recording count for quarantine_rollback).
+        lastRollbackReturned = 0u;
+        while (s->nblk > snap.nblk) {
+            const uint16_t bIdx = s->blk[--s->nblk];
+            if (gPtFreeN < kArenaReserve) {
+                gPtFree[gPtFreeN++] = bIdx;
+                ++lastRollbackReturned;
+            }
+        }
+        s->pagesInBlk = snap.pagesInBlk;
+        s->ptPages = snap.ptPages;
+        storeFence();
+    }
+
+    // If a subsequent TLB invalidation fails, pop the blocks just returned to gPtFree
+    // so no other session can reuse potentially stale hardware-cached page tables.
+    void quarantine_rollback() {
+        while (lastRollbackReturned > 0u && gPtFreeN > 0u) {
+            --gPtFreeN;
+            --lastRollbackReturned;
+        }
+    }
+};
+
+// Return a session's page-table blocks (end marker for test-native-ptmem-production.py).
+
+// ---- Cross-TU internal helpers ---------------------------------------------
+
+// Session & VM (garnet_session_vm.cpp)
+void     n1c_ensure_locks();
+Session *session_lookup_locked(const N1cRef &ref);
+Session *session_acquire(const N1cRef &ref); // acquires Session::lock on match (caller unlocks)
+void     session_invalidate_exec_hints(Session *s);
+void     session_sync_prt(Session *s);
+uint32_t session_alloc_bo_handle(Session *s);
+void     session_free_bo_handle(Session *s, uint32_t handle);
+bool     session_exec_covered_mru(Session *s, uint64_t start, uint32_t bytes);
+
+uint64_t host_physmem_bytes();
+uint64_t host_cap_now();
+void     pt_release_session_blocks(Session *s, bool leak);
+IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa);
+IOReturn program_root(uint32_t vmid, uint64_t rootPa);
+IOReturn flush_vmid(uint32_t vmid);
+IOReturn session_flush_if_bound(Session *s);
+IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
+void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
+
+// VRAM & BO allocator (garnet_vram_alloc.cpp)
+void     deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired);
+void     bo_detach_sysmem(Bo &b, DetachedSysMem *out);
+void     detached_sys_release(const DetachedSysMem &d, uint32_t mode);
+void     bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut);
+void     session_release_all_bos(Session *s, uint32_t mode);
+void     s3_evict_discard_locked();
+
+// GFX ring & waits (garnet_ring_gfx.cpp)
+volatile uint64_t *gfx_seq_slot();
+volatile uint64_t *kcq_seq_slot();
+uint64_t gfx_seq_read();
+uint64_t kcq_seq_read();
+IOReturn ring_put_locked(const uint32_t *dw, uint32_t n);
+IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                     uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outSeq);
+IOReturn own_wait(Session *s, uint64_t timeoutNs);
+IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired);
+void     account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs);
+void     account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs);
+void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
+
+// Compute KCQ ring (garnet_ring_compute.cpp)
+IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n);
+IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
+                    uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq);
+IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired);
+IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
+
+// Buffer ops & GPU zeroing (garnet_buffer_ops.cpp)
+IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes);
+IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes);
+void     bo_gpu_gl2_inv_async();
+
+// Hang detection & G1/G2 recovery (garnet_hang_recovery.cpp)
+void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
+void     hang_announce(const char *why);
+IOReturn hang_poll();
+IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspectId, const char *why);
+IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
+IOReturn gpu_gate(Session *s);
+
+// App policy & G4/G5 scheduler (garnet_app_policy.cpp)
+bool     apps_on();
+bool     allowlist_strict_on();
+uint64_t app_vram_cap_bytes();
+uint64_t app_vis_cap_bytes();
+bool     app_budget_take(Session *s, uint64_t bytes, bool vis);
+void     app_budget_drop(Session *s, uint64_t bytes, bool vis);
+bool     g5_on();
+bool     g5_credit_check(Session *s, uint64_t nowNs);
+void     g5_note_ws_submit(uint64_t nowNs);
 
 } // namespace amdgpu

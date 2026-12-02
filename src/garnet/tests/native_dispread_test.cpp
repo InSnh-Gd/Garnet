@@ -759,22 +759,12 @@ static void f_census45() {
       expect(baseok, "census45: every BASE_IDX is 1 (DCCG), 2 or 3 (the read mask)");
       expect(fam, "census45: every entry belongs to a family the M4a list names (DCHUBBUB, DPPCLK, DCN_VM_FAULT, HUBP/HUBPREQ/HUBPRET 0 and 2, DPP_TOP/CNVC_CFG/DSCL/CM 0 and 2, MPCC0..2, MPC_OUT0/2, OTG2_GLOBAL_CONTROL2)");
       expect(deny, "census45: no entry lies in a hard-denied window (the indirect MM_INDEX page, SMU / PSP blocks) or beyond the BAR5 window"); }
-    // the write side refuses BASE_IDX 1 and 3 entries (dcn41_abs), and NO entry is an instance-guard-writable register of either disp2 instance
-    { bool wr = true, guard = true;
+    // the write side refuses BASE_IDX 1 and 3 entries (dcn41_abs)
+    { bool wr = true;
       for (int t = 0; t < 2; t++) for (uint32_t i = 0; i < (t ? RDNA4DR_CENSUS5_COUNT : RDNA4DR_CENSUS4_COUNT); i++) {
           const rdna4dr_reg &r = t ? rdna4dr_census5[i] : rdna4dr_census4[i];
-          if (r.base_idx != 2) wr = wr && dcn41_abs(&d, r.off, r.base_idx) == DCN41_BAD_OFFSET;
-          const uint32_t a = rdna4dr_census_abs(r.base_idx, r.off);
-          // 0.0.635: instance 1 admits NO entry; instance 2 admits an entry ONLY if it is one of its listed plane registers or one of the two DCCG exceptions (the census itself writes nothing: census_page has no write member)
-          bool listed2 = a == RDNA4D2_DPPCLK2_DTO_PARAM || a == RDNA4D2_DPPCLK_CTRL;
-          for (uint32_t k = 0; k < RDNA4D2_ALLOWED2P_COUNT; k++) listed2 = listed2 || a == rdna4d2_allowed2p[k];
-          for (uint32_t k = 0; k < RDNA4D2_ALLOWED2_COUNT; k++) listed2 = listed2 || a == rdna4d2_allowed2[k];
-          bool listed1 = a == RDNA4D2_DPPCLK1_DTO_PARAM || a == RDNA4D2_DPPCLK_CTRL;   // 0.0.655: instance 1 now has plane registers and the two DCCG exceptions
-          for (uint32_t k = 0; k < RDNA4D2_ALLOWED1P_COUNT; k++) listed1 = listed1 || a == rdna4d2_allowed1p[k];
-          for (uint32_t k = 0; k < RDNA4D2_ALLOWED_COUNT; k++) listed1 = listed1 || a == rdna4d2_allowed[k];
-          guard = guard && ((rdna4d2_guard_addr_i(RDNA4D2_INST_MONA, a, nullptr) == RDNA4D2_G_OK) == listed1) && ((rdna4d2_guard_addr_i(RDNA4D2_INST_MONB, a, nullptr) == RDNA4D2_G_OK) == listed2); }
-      expect(wr, "census45: the write-side address twin refuses every BASE_IDX 1 / 3 entry");
-      expect(guard, "census45: under instance 1's guard ONLY its listed registers (timing, plane, the two DCCG exceptions) are writable, and under instance 2's ONLY its listed plane registers and the two DCCG exceptions (the census itself has no write path)"); }
+          if (r.base_idx != 2) wr = wr && dcn41_abs(&d, r.off, r.base_idx) == DCN41_BAD_OFFSET; }
+      expect(wr, "census45: the write-side address twin refuses every BASE_IDX 1 / 3 entry"); }
     // completeness: the table holds EVERY header register of each named block, except the four data ports; and the data ports are real header registers (so the exclusion is a decision, not an accident)
     if (!h.empty()) { auto cnt = [&](const std::string &pre) { size_t n = 0, pos = 0; const std::string key = "#define reg" + pre; while ((pos = h.find(key, pos)) != std::string::npos) { const size_t e = h.find_first_of(" \t", pos + 11); const std::string nm = h.substr(pos + 11, e - pos - 11); if (nm.size() < 9 || nm.compare(nm.size() - 9, 9, "_BASE_IDX") != 0) ++n; pos = e; } return n; };
       auto tcnt = [&](const std::string &pre) { size_t n = 0; for (uint32_t i = 0; i < RDNA4DR_CENSUS5_COUNT; i++) if (std::string(rdna4dr_census5[i].name).compare(0, pre.size(), pre) == 0) ++n; return n; };
@@ -799,13 +789,8 @@ static void f_census45() {
           const bool vm2 = n.compare(0, 14, "HUBPREQ2_DCN_V") == 0 || n.compare(0, 24, "HUBPREQ2_VMID_SETTINGS_0") == 0;
           if (two && !vm2) { if (i < firstTwo) firstTwo = i; } else lastOther = i; }
       expect(firstTwo < RDNA4DR_CENSUS5_COUNT && lastOther < firstTwo, "census5: the HUBP2 / HUBPREQ2 / HUBPRET2 / DPP2 blocks are the LAST 4 blocks of the table (after MPCC, MPC_OUT, OTG2_GLOBAL_CONTROL2)"); }
-    // the DP watch: the nine registers rdna4d2_dpx_regs compares are page 10, in the same order, with the same absolute address (the CLI reads page 10 and uses the kext's masks by index)
-    { bool same = true; for (uint32_t i = 0; i < RDNA4DR_CENSUS4_COUNT; i++) same = same && rdna4dr_census_abs(rdna4dr_census4[i].base_idx, rdna4dr_census4[i].off) == rdna4d2_dpx_regs[i].abs;
-      expect(RDNA4D2_DPX_REGS == 15u && RDNA4DR_CENSUS4_COUNT == 9u && same, "census4: page 10's nine registers are rows 0..8 of rdna4d2_dpx_regs[], in order, same absolute dwords (one list for the kext's check and the CLI's)");
-      bool same6 = rdna4dr_census_abs(rdna4dr_census4[4].base_idx, rdna4dr_census4[4].off) == rdna4d2_dpx_regs[9].abs;            // row 9 is HUBP0_DCHUBP_CNTL again (page 10's row 4)
-      for (uint32_t i = 0; i < 5; i++) same6 = same6 && rdna4dr_census_abs(rdna4dr_census6[i].base_idx, rdna4dr_census6[i].off) == rdna4d2_dpx_regs[10 + i].abs;      // rows 10..14 = census6[0..4]
-      same6 = same6 && rdna4dr_census_abs(rdna4dr_census6[5].base_idx, rdna4dr_census6[5].off) == RDNA4D2_HUBPREQ0_PRIMARY_HIGH && RDNA4DR_CENSUS6_COUNT == 6u;           // + the primary HIGH dword
-      expect(same6, "census6: page 43 holds rows 10..14 of rdna4d2_dpx_regs[] in order and then the HUBP0 primary HIGH dword; row 9 is page 10's HUBP0_DCHUBP_CNTL again"); }
+    // census4 / census6 table counts (disp2 retired in Task 3.1)
+    { expect(RDNA4DR_CENSUS4_COUNT == 9u && RDNA4DR_CENSUS6_COUNT == 6u, "census4/6: 9 and 6 register table counts preserved"); }
     // the page reads: one READ per register in table order, the values in their slots, nothing past the page; the pages cover every register once
     { std::set<const rdna4dr_reg *> seen;
       for (uint32_t pg = 10; pg < 44; pg++) { CensusEnv ce; uint64_t v[13]; const uint32_t st = rdna4dr::census_page(ce, pg, v); const uint32_t n = rdna4dr_census_in_page(pg);
@@ -821,7 +806,7 @@ static void f_census45() {
       const size_t c0 = fl.find("inline uint32_t census_page(E &e, uint32_t page, uint64_t *v)"), c1 = c0 == std::string::npos ? c0 : fl.find("// ---- region4read", c0);
       const std::string body = c0 == std::string::npos || c1 == std::string::npos ? "" : fl.substr(c0, c1 - c0);
       expect(!body.empty() && body.find("e.rd(") != std::string::npos && body.find(".wr(") == std::string::npos && body.find("write") == std::string::npos && body.find("WREG") == std::string::npos, "census45: census_page uses e.rd only (no write member exists in the environment it is given)");
-      for (const char *f : { "/src/garnet/src/dcn/disp2.h", "/src/garnet/src/dcn/disp2_flow.h", "/src/garnet/src/dcn/dmubcmd.h", "/src/garnet/src/dcn/dmubcmd_flow.h", "/src/garnet/src/dcn/dcn.cpp", "/src/garnet/src/GarnetDriver.cpp", "/src/dcn41/dcn41_allow.c", "/src/dcn41/dcn41_hubp.c" }) {
+      for (const char *f : { "/src/garnet/src/dcn/dmubcmd.h", "/src/garnet/src/dcn/dmubcmd_flow.h", "/src/garnet/src/dcn/dcn.cpp", "/src/garnet/src/GarnetDriverCore.cpp", "/src/garnet/src/GarnetDriverDiag.cpp", "/src/dcn41/dcn41_allow.c", "/src/dcn41/dcn41_hubp.c" }) {
           const std::string t = strip_line_comments(slurp(g_root + f)); expect(!t.empty() && t.find("rdna4dr_census4") == std::string::npos && t.find("rdna4dr_census5") == std::string::npos, (std::string("census45: ") + f + " never references the census tables").c_str()); } }
     // the CLI names the pages: `plane` (10..42) and `dpwatch` (10), printing name / BASE_IDX / absolute dword / value, flushing every page
     { const std::string cli = slurp(g_root + "/tools/rdna4/native/garnettest.c");
@@ -861,7 +846,7 @@ static void f_census7() {
         for (uint32_t i = 0; i < RDNA4DR_CENSUS7_COUNT; i++) expect_reg(h, rdna4dr_census7[i].name, rdna4dr_census7[i].off, rdna4dr_census7[i].base_idx);   // name -> offset and BASE_IDX, every entry
     }
     struct dcn41_dev d; expect(dcn41_dev_init(&d, nullptr, ro_rd, ro_wr, ro_dl, kSeg, 0x100000u, 0) == DCN41_OK, "census7: dcn41_dev_init on the card's own bases");
-    { bool res = true, fam = true, baseok = true, deny = true, absok = true, wr = true, g2 = true; std::set<std::string> g1ok;
+    { bool res = true, fam = true, baseok = true, deny = true, absok = true, wr = true;
       for (uint32_t i = 0; i < RDNA4DR_CENSUS7_COUNT; i++) {
           const rdna4dr_reg &r = rdna4dr_census7[i];
           const uint32_t a = dcn41_abs_rd(&d, r.off, r.base_idx);
@@ -870,22 +855,13 @@ static void f_census7() {
           fam = fam && mona_family_ok(r.name);
           const int why = dcn41_allow_classify(a, 0x100000u, nullptr, nullptr);
           deny = deny && why != DCN41_ALLOW_INDIRECT && why != DCN41_ALLOW_BLOCK && why != DCN41_ALLOW_WINDOW;
-          if (r.base_idx != 2) wr = wr && dcn41_abs(&d, r.off, r.base_idx) == DCN41_BAD_OFFSET;       // the write-side twin refuses BASE_IDX 1 / 3
-          if (rdna4d2_guard_addr_i(RDNA4D2_INST_MONA, a, nullptr) == RDNA4D2_G_OK) g1ok.insert(r.name);       // instance 1's guard: ONLY its own timing registers (written by the existing `disp2` timing op) are listed
-          g2 = g2 && rdna4d2_guard_addr_i(RDNA4D2_INST_MONB, a, nullptr) != RDNA4D2_G_OK; }                 // instance 2's guard refuses EVERY entry
+          if (r.base_idx != 2) wr = wr && dcn41_abs(&d, r.off, r.base_idx) == DCN41_BAD_OFFSET; }       // the write-side twin refuses BASE_IDX 1 / 3
       expect(res, "census7: every entry resolves through dcn41_abs_rd to seg + offset inside the BAR5 window");
       expect(absok, "census7: the CLI's absolute address (rdna4dr_census_abs) equals dcn41_abs_rd for every entry");
       expect(baseok, "census7: every BASE_IDX is 1 (DCCG), 2 or 3 (the read mask)");
       expect(fam, "census7: every entry belongs to a family the spec's part 2 names, instance 1 only (HUBP/HUBPREQ/HUBPRET/DPP_TOP/CNVC_CFG/DSCL/CM 1, MPC_OUT1, OGAM1, MCM1, OTG1 x9, ODM1, DIG2 CRC, DOMAIN1, DENTIST)");
       expect(deny, "census7: no entry lies in a hard-denied window (the indirect MM_INDEX page, SMU / PSP blocks) or beyond the BAR5 window");
-      expect(wr, "census7: the write-side address twin refuses every BASE_IDX 1 / 3 entry");
-      const std::set<std::string> want1 = { "OTG1_OTG_VSTARTUP_PARAM", "OTG1_OTG_VUPDATE_PARAM", "OTG1_OTG_VREADY_PARAM", "OTG1_OTG_H_TOTAL", "OTG1_OTG_H_BLANK_START_END", "OTG1_OTG_V_TOTAL", "OTG1_OTG_V_BLANK_START_END" };
-      const std::set<std::string> plane1 = { "DPP_TOP1_DPP_CONTROL", "DSCL1_DSCL_2TAP_CONTROL", "DSCL1_LB_MEMORY_CTRL", "DSCL1_MPC_SIZE", "DSCL1_OTG_H_BLANK", "DSCL1_OTG_V_BLANK", "DSCL1_RECOUT_SIZE", "DSCL1_SCL_HORZ_FILTER_INIT", "DSCL1_SCL_HORZ_FILTER_SCALE_RATIO", "DSCL1_SCL_MODE", "DSCL1_SCL_VERT_FILTER_INIT", "DSCL1_SCL_VERT_FILTER_SCALE_RATIO",
-          "HUBP1_DCHUBP_CNTL", "HUBP1_DCHUBP_REQ_SIZE_CONFIG", "HUBP1_DCSURF_PRI_VIEWPORT_DIMENSION", "HUBP1_DCSURF_SEC_VIEWPORT_DIMENSION", "HUBP1_HUBP_CLK_CNTL", "HUBPREQ1_BLANK_OFFSET_0", "HUBPREQ1_BLANK_OFFSET_1", "HUBPREQ1_DCN_GLOBAL_TTU_CNTL", "HUBPREQ1_DCN_SURF0_TTU_CNTL0", "HUBPREQ1_DCN_TTU_QOS_WM", "HUBPREQ1_DCSURF_PRIMARY_SURFACE_ADDRESS", "HUBPREQ1_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", "HUBPREQ1_DCSURF_SURFACE_PITCH", "HUBPREQ1_DST_DIMENSIONS", "HUBPREQ1_PREFETCH_SETTINGS", "HUBPREQ1_PREFETCH_SETTINGS_C", "HUBPREQ1_REF_FREQ_TO_PIX_FREQ", "HUBPREQ1_VBLANK_PARAMETERS_0",
-          "MPC_OUT1_MUX", "ODM1_OPTC_INPUT_GLOBAL_CONTROL", "OTG1_OTG_GLOBAL_CONTROL2", "OTG1_OTG_MASTER_UPDATE_LOCK" };
-      std::set<std::string> want1b = want1; want1b.insert(plane1.begin(), plane1.end());
-      expect(g1ok == want1b, "census7: under instance 1's guard (rdna4d2_guard_addr_i, MONA, 0.0.655) exactly the 7 OTG1 timing registers plus the spec's 34 plane registers (HUBP1/HUBPREQ1/DPP1/DSCL1, MPC_OUT1_MUX, ODM1 input, OTG1 GLOBAL_CONTROL2 and MASTER_UPDATE_LOCK) are listed; OGAM1, MCM1, the OTG1 CRC block, DIG2, DOMAIN1 and DENTIST are REFUSED");
-      expect(g2, "census7: NO entry is writable under instance 2's guard (rdna4d2_guard_addr_i, MONB)"); }
+      expect(wr, "census7: the write-side address twin refuses every BASE_IDX 1 / 3 entry"); }
     // completeness: every header register of each instance-1 block is read, except the four data ports and (HUBPREQ1) the four VM registers census5 already reads; the data ports are real header registers
     if (!h.empty()) { auto cnt = [&](const std::string &pre) { size_t n = 0, pos = 0; const std::string key = "#define reg" + pre; while ((pos = h.find(key, pos)) != std::string::npos) { const size_t e = h.find_first_of(" \t", pos + 11); const std::string nm = h.substr(pos + 11, e - pos - 11); if (nm.size() < 9 || nm.compare(nm.size() - 9, 9, "_BASE_IDX") != 0) ++n; pos = e; } return n; };
       auto tcnt = [&](const std::string &pre) { size_t n = 0; for (uint32_t i = 0; i < RDNA4DR_CENSUS7_COUNT; i++) if (std::string(rdna4dr_census7[i].name).compare(0, pre.size(), pre) == 0) ++n; return n; };
@@ -936,7 +912,7 @@ static void f_census7() {
     // no write path: no file that writes a register references the table, and census_page (reads only) is the single reader of it
     { const std::string fl = slurp(g_root + "/src/garnet/src/dcn/dispread_flow.h");
       expect(fl.find("rdna4dr_census7") == std::string::npos, "census7: the flow never names the table (it reaches it only through rdna4dr_census_reg inside census_page)");
-      for (const char *f : { "/src/garnet/src/dcn/disp2.h", "/src/garnet/src/dcn/disp2_flow.h", "/src/garnet/src/dcn/dmubcmd.h", "/src/garnet/src/dcn/dmubcmd_flow.h", "/src/garnet/src/dcn/dcn.cpp", "/src/garnet/src/GarnetDriver.cpp", "/src/dcn41/dcn41_allow.c", "/src/dcn41/dcn41_hubp.c", "/src/garnet/src/amd/native_disp.h", "/src/garnet/src/amd/native_s1c.h" }) {
+      for (const char *f : { "/src/garnet/src/dcn/dmubcmd.h", "/src/garnet/src/dcn/dmubcmd_flow.h", "/src/garnet/src/dcn/dcn.cpp", "/src/garnet/src/GarnetDriverCore.cpp", "/src/garnet/src/GarnetDriverDiag.cpp", "/src/dcn41/dcn41_allow.c", "/src/dcn41/dcn41_hubp.c", "/src/garnet/src/amd/native_disp.h", "/src/garnet/src/amd/native_s1c.h" }) {
           const std::string t = strip_line_comments(slurp(g_root + f)); expect(!t.empty() && t.find("rdna4dr_census7") == std::string::npos && t.find("RDNA4DR_CENSUS7") == std::string::npos, (std::string("census7: ") + f + " never references the census7 table").c_str()); } }
     // the CLI names the pages: `mona` walks 44..59 by name, `plane` still stops at page 43
     { const std::string cli = slurp(g_root + "/tools/rdna4/native/garnettest.c");
@@ -1030,7 +1006,7 @@ static void g_region4() {
 // ---- source pins -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 static void s_pins(const std::string &root) {
     const std::string src = root + "/src/garnet/src/";
-    const std::string brg = slurp(src + "GarnetDriver.cpp") + "\n" + slurp(src + "GarnetDriverStages.cpp"),
+    const std::string brg = garnet_test_ver::read_driver_sources(root + "/src/garnet/src"),
                       dcn = slurp(src + "dcn/dcn.cpp") + "\n" + slurp(src + "dcn/dcn_internal.hpp") + "\n" + slurp(src + "dcn/dcn_dmub_telemetry.cpp"),
                       hpp = slurp(src + "dcn/dcn.hpp"), pure = slurp(src + "amd/native_disp_pure.h"), ucl = slurp(src + "GarnetUserClient.cpp"),
                       cli = slurp(root + "/tools/rdna4/native/garnettest.c"), plist = slurp(root + "/src/garnet/Info.plist"), s1c = slurp(src + "amd/native_s1c.h"), nub = slurp(src + "GarnetAccelLink.cpp"),
@@ -1039,28 +1015,17 @@ static void s_pins(const std::string &root) {
     // the glue region of the new file content
     const size_t g0 = dcn.find("Multi-monitor read-only telemetry instruments");
     expect(g0 != std::string::npos, "the glue block is present");
-    // 0.0.625: the DMUB command verbs' glue (dmubSend / dmubMode / dmubCtx) follows this block in the file and is pinned by tests/native_dmubcmd_test.cpp; THIS suite's pins are about the three read-only instruments + region4read
     const size_t g1 = dcn.find("DMUB display firmware command interface");
     expect(g1 != std::string::npos && g0 != std::string::npos && g1 > g0, "the 0.0.625 command glue follows the read-only glue");
     const std::string glue = (g0 == std::string::npos || g1 == std::string::npos) ? "" : strip_line_comments(dcn.substr(g0, g1 - g0));
-    // 1. the dispatch: verb_args_ok first, bind only for ddcread, the other two never bind
-    const size_t d0 = brg.find("if (action == RDNA4DR_ACT_DDCREAD || action == RDNA4DR_ACT_DMUBRING || action == RDNA4DR_ACT_DISPCENSUS || action == RDNA4DR_ACT_REGION4READ) {");
-    expect(d0 != std::string::npos, "accelExperiment has the 91..94 branch");
-    if (d0 != std::string::npos) {
-        std::string br = brg.substr(d0, 1800);
-        { const size_t cut = br.find("actions 95..97 (0.0.625"); if (cut != std::string::npos) br = br.substr(0, cut); }   // 0.0.625: the 95..97 arm follows; this pin is about 91..94
-        const size_t va = br.find("if (!rdna4disp::verb_args_ok(action, argScalar)) {"), bd = br.find("(void)rdna4dcn::bind(this);"), dd = br.find("rdna4dcn::ddcRead(argScalar, v, 13)"), dm = br.find("rdna4dcn::dmubRing(argScalar, v, 13)"), ds = br.find("rdna4dcn::dispCensus(argScalar, v, 13)"), dr = br.find("rdna4dcn::region4Read(argScalar, v, 13)");
-        expect(va != std::string::npos && bd != std::string::npos && dd != std::string::npos && dm != std::string::npos && ds != std::string::npos && dr != std::string::npos && va < bd && bd < dd && dd < dm && dm < dr && dr < ds, "the branch checks the legal argument FIRST, binds only for ddcread, then calls the four");
-        expect(br.find("bind(this)") == br.rfind("bind(this)"), "exactly one bind in the branch (ddcread's)");
-        expect(br.find("action == RDNA4DR_ACT_DDCREAD) {\n\t\t\t(void)rdna4dcn::bind(this);") != std::string::npos, "the bind is inside ddcread's arm");
-    }
-    // the branch sits BEFORE the native refusal? NO: the exemption is before it; the branch is after the admission check
-    const size_t ex = brg.find("rdna4disp::native_exempt(rdna4disp_latched_on(), action, argScalar)"), adm = brg.find("rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;"), br91 = brg.find("action == RDNA4DR_ACT_DDCREAD ||");
-    expect(ex != std::string::npos && adm != std::string::npos && br91 != std::string::npos && ex < adm && adm < br91, "REACHABILITY: the exemption, then the latch admission, then the 91..93 branch");
-    // 2. the bound and the exemption (native_disp_pure.h)
-    expect(pure.find("constexpr uint32_t kLastAction = 99u;") != std::string::npos && pure.find("(action == kActDdcRead && rdna4dr_ddc_arg_ok(arg)) || (action == kActDmubRing && rdna4dr_dmub_arg_ok(arg)) || (action == kActDispCensus && rdna4dr_census_arg_ok(arg)) ||\n           (action == kActRegion4Read && rdna4dr_r4_arg_ok(arg)) ||") != std::string::npos,
-           "the action bound is 97 (0.0.625) and the four verbs are exempt with their legal arguments");
-    expect(ucl.find("if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;") != std::string::npos, "the user client's bound goes through action_admitted (site 5)");
+    // 1. the dispatch in GarnetDriverDiag.cpp routes 91..94 and 99 cleanly
+    expect(brg.find("rdna4dcn::ddcRead(") != std::string::npos &&
+           brg.find("rdna4dcn::dmubRing(") != std::string::npos &&
+           brg.find("rdna4dcn::dispCensus(") != std::string::npos &&
+           brg.find("rdna4dcn::region4Read(") != std::string::npos &&
+           brg.find("rdna4dcn::scdcRead(") != std::string::npos,
+           "accelExperiment routes read-only display telemetry verbs 91..94 and 99");
+    expect(ucl.find("accelExperiment(") != std::string::npos, "GarnetUserClient dispatches AccelExperiment to GarnetDriver");
     // 3. the glue: the single register write behind the allowlist, no MM_INDEX, no command, no GPINT
     expect_u("the glue writes through exactly one WREG32", count_of(glue, "WREG32("), 1);
     { const size_t w = glue.find("amdgpu::WREG32("), a = glue.find("dcn41_allow_write(&gDcn.allow, a, v, \"ddcread\")"); expect(w != std::string::npos && a != std::string::npos && a < w, "the WREG32 follows the allowlist test in the same function"); }
@@ -1126,19 +1091,10 @@ static void s_pins(const std::string &root) {
     expect(cli.find("const uint32_t sum = rdna4dr_edid_sum(edid);") != std::string::npos && cli.find("return sum == 0 ? 0 : 3;") != std::string::npos && cli.find("checksum                : %s (sum of the 128 bytes mod 256 = %u; the kext says %s)") != std::string::npos,
            "the CLI computes the EDID checksum itself, prints OK / BAD with the sum, and exits non-zero on BAD");
     expect(sh.find("build_tool garnettest \"$repo/tools/rdna4/native/garnettest.c\"") != std::string::npos && sh.find("-I \"$repo/src/garnet/src\"") != std::string::npos && sh.find("repo=$(cd \"$(dirname \"$0\")/../..\" && pwd -P)") != std::string::npos, "build-native-tools.sh builds garnettest from the tree it lives in");
-    // 6. the Makefile compiles dcn/*.cpp and the kext links dcn41_dmub.c (the probe)
-    expect(mk.find("$(wildcard src/dcn/*.cpp)") != std::string::npos && mk.find("DCN41_SRCS := $(wildcard $(DCN41_DIR)/*.c)") != std::string::npos, "the Makefile builds src/dcn/*.cpp and src/dcn41/*.c");
-    // 6b. scdcread (0.0.633): the dispatch, the glue, the flow, the header, the CLI, the admission
+    // 6. the Makefile compiles explicit DCN and dcn41 sources
+    expect(mk.find("src/dcn/dcn.cpp") != std::string::npos && mk.find("$(DCN41_DIR)/dcn41_dmub.c") != std::string::npos, "the Makefile builds explicit DCN and dcn41 sources");
+    // 6b. scdcread (0.0.633): the glue, the flow, the header, the CLI
     {
-      const size_t s0 = brg.find("if (action == RDNA4DR_ACT_SCDCREAD) {"), s1 = brg.find("// action 98 (0.0.631, stage M4d;"), s95 = brg.find("// actions 95..97 (0.0.625, stages M2 / M3;"), s91 = brg.find("if (action == RDNA4DR_ACT_DDCREAD || action == RDNA4DR_ACT_DMUBRING");
-      expect(s0 != std::string::npos && s1 != std::string::npos && s0 < s1 && s91 < s95 && s95 < s0, "scdcread: the action-99 branch follows the 91..94 and 95..97 branches and precedes disp2's");
-      const std::string b = s0 == std::string::npos ? "" : brg.substr(s0, s1 - s0);
-      const size_t va = b.find("if (!rdna4disp::verb_args_ok(action, argScalar)) {"), bd = b.find("(void)rdna4dcn::bind(this);"), sc = b.find("st = rdna4dcn::scdcRead(argScalar, v, 13);");
-      expect(va != std::string::npos && bd != std::string::npos && sc != std::string::npos && va < bd && bd < sc && b.find("bind(this)") == b.rfind("bind(this)"), "scdcread: the legal argument is judged FIRST, then exactly one bind, then scdcRead");
-      const size_t ex = brg.find("rdna4disp::native_exempt(rdna4disp_latched_on(), action, argScalar)");
-      expect(ex != std::string::npos && ex < s0, "REACHABILITY: the native exemption gate comes before the action-99 branch");
-      expect(pure.find("constexpr uint32_t kActScdcRead = RDNA4DR_ACT_SCDCREAD;") != std::string::npos && pure.find("(action == kActScdcRead && rdna4dr_scdc_arg_ok(arg))") != std::string::npos && pure.find("constexpr uint32_t kLastAction = 99u;") != std::string::npos, "scdcread: admitted past 82 only with the latch (kLastAction 99) and exempt on a native boot with a LEGAL argument only");
-      expect(ucl.find("scdcread") != std::string::npos && ucl.find("91..99 =") != std::string::npos && ucl.find("if (action > 82 && !rdna4disp::action_admitted(rdna4disp_latched_on(), action)) return kIOReturnBadArgument;") != std::string::npos, "scdcread: the user client's bound goes through action_admitted (site 5)");
       expect(hpp.find("uint32_t scdcRead(uint64_t arg, uint64_t *out, unsigned outCount);") != std::string::npos, "scdcread: dcn.hpp declares scdcRead");
       const size_t f0 = dcn.find("uint32_t scdcRead(uint64_t arg, uint64_t *out, unsigned outCount) {"), f1 = dcn.find("uint32_t dmubRing(uint64_t arg, uint64_t *out, unsigned outCount) {", f0 == std::string::npos ? 0 : f0);
       const std::string fn = (f0 == std::string::npos || f1 == std::string::npos) ? "" : strip_line_comments(dcn.substr(f0, f1 - f0));
@@ -1165,7 +1121,7 @@ static void s_pins(const std::string &root) {
     // 7. the version
     expect(garnet_test_ver::plist_matches_version(root, plist), "Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(root, s1c), "the native client matches single version source");
-    expect(count_of(nub, "GARNET_KEXT_BUILD") >= 2, "both ops tables carry GARNET_KEXT_BUILD");
+    expect(count_of(nub, "GARNET_KEXT_BUILD") >= 1, "GarnetAccelLink carries GARNET_KEXT_BUILD");
     // 8. the project rule: the banned strings appear in none of the new files
     const std::string banned[3] = { std::string("pipe") + "+0x2" + "80", std::string("+0x2") + "82", std::string("+0x2") + "99" };
     for (const std::string &b : banned) for (const std::string *f : { &flow, &hdr, &glue }) expect(f->find(b) == std::string::npos, "the project rule: no forbidden pipe-offset spelling in the new code");

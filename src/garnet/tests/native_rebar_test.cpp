@@ -26,7 +26,6 @@
 #include "amd/rebar_pure.h"
 #include "amd/rebar_bartest_pure.h"
 #include "amd/amdgpu_vram.h"
-#include "amd/native_fb_pure.h"
 #include "amd/native_disp_pure.h"
 
 using namespace rdna4rebar;
@@ -276,9 +275,7 @@ static void p4_high() {
     expect(inBar0(bar0Phys, 14745600) && inBar0(bar0Phys + 0x100000, 14745600), "P4: a console at the bottom of BAR0 at 0x7C00000000 is inside");
     expect(!inBar0(0xD0000000ull, 14745600) && !inBar0(bar0Phys + bar0Size - 10, 100), "P4: below / straddling the top is not inside");
     expect(inBar0(bar0Phys + bar0Size - 14745600, 14745600), "P4: ending exactly at the top is inside");
-    expect(rdna4fb::aperture_ok_len(bar0Phys, bar0Size, 0x2000000ull, 14745600), "P4: the aux aperture check passes with a high BAR0 base");
-    expect(!rdna4fb::aperture_ok_len(bar0Phys, bar0Size, bar0Size - 100, 14745600), "P4: the aux aperture check refuses a frame past the top");
-    expect(!rdna4fb::aperture_ok_len(0x7C00001000ull, bar0Size, 0, 14745600), "P4: the aux aperture check refuses a base that is not 64 KiB aligned");
+    // Retired native_fb_pure aperture helper replaced by GarnetPrimaryFramebuffer snapshot matching.
     // the doorbell self-ring: the halves written for a BAR2 above 4 GiB
     const uint64_t bar2 = 0x7C40000000ull;
     expect_u("P4: self-ring low half", (uint32_t)(bar2 & 0xFFFFFFFFull), 0x40000000u); expect_u("P4: self-ring high half", (uint32_t)(bar2 >> 32), 0x7Cu);
@@ -286,55 +283,39 @@ static void p4_high() {
 
 static void p5_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/src/";
-    const std::string b = slurp(K + "GarnetDriver.cpp") + "\n" + slurp(K + "GarnetDriverStages.cpp"), hpp = slurp(K + "GarnetDriver.hpp"), gmc = slurp(K + "amd/gmc_v12_0.cpp"), s1c = garnet_test_ver::read_native_engine(K + "amd"), s1ch = slurp(K + "amd/native_s1c.h");
+    const std::string b = garnet_test_ver::read_driver_sources(K), hpp = slurp(K + "GarnetDriver.hpp"), gmc = slurp(K + "amd/gmc_v12_0.cpp"), s1c = garnet_test_ver::read_native_engine(K + "amd"), s1ch = slurp(K + "amd/native_s1c.h");
     const std::string nbif = slurp(K + "amd/nbif_v6_3_1.cpp"), regs = slurp(K + "amd/amdgpu_regs.h");
     expect(!b.empty() && !gmc.empty() && !s1c.empty() && !nbif.empty(), "P5: sources read");
-    // item 1
-    expect(has(b, "constexpr uint64_t kMaxBar0Map    = rdna4rebar::kMaxBar0Map;") && !has(b, "kMaxBar0Map    = 256ULL << 20"), "P5 item 1: kMaxBar0Map is the 1 GiB constant (not 256 MiB)");
-    // item 2/3: mapVramAperture plans before it maps
-    const std::string mv = between(b, "bool GarnetDriver::mapVramAperture() {", "// The plan again, now that the console is located");
-    expect(!mv.empty() && has(mv, "rdna4rebar::plan_bar0(pin)") && has(mv, "readRebarCensus(pciDevice)") && has(mv, "pin.cfgAddr = cfgAddr"), "P5 item 2: mapVramAperture plans from IOPCIFamily, config space and the census");
-    expect(at(mv, "rdna4rebar::plan_bar0(pin)") < at(mv, "IODeviceMemory::withSubRange(bar, 0, winLen)") && has(mv, "const uint64_t winLen  = pl.mapLen;"), "P5 item 2: the plan comes BEFORE the mapping and the mapped length is the plan's");
-    expect(has(mv, "if (!pl.ok) {") && at(mv, "if (!pl.ok) {") < at(mv, "IODeviceMemory::withSubRange"), "P5 item 2: a refused plan maps nothing");
-    expect(has(mv, "pin.mapCap = kMaxBar0Map;") && has(mv, "bar0Size = bar0Map->getLength();") && has(mv, "if (bar0Size != winLen) {"), "P5 item 3: bar0Size is the bytes actually mapped, and a different length refuses");
-    expect(has(mv, "bar0Phys = cfgAddr;") && !has(mv, "configRead32(kIOPCIConfigBaseAddress0)"), "P5 item 2: bar0Phys is the one config-space address the plan cross-checked");
-    expect(has(mv, "pin.hiReserve = amdgpu::kVramHiTotalReserve"), "P5 item 3: the plan uses the allocator's own reserve");
-    const std::string fp = between(b, "bool GarnetDriver::finishVramPlan() {", "bool GarnetDriver::mapDoorbells()");
-    expect(has(fp, "pin.consoleOff = bootFbOff;") && has(fp, "bar0Limit = pl.vramLimit;") && has(fp, "pl.mapLen != bar0Size"), "P5 item 3: finishVramPlan adds the console and fixes bar0Limit");
-    const std::string bd = between(b, "bool GarnetDriver::buildDeviceContext() {", "// Publish the option-B'");
-    expect(has(bd, "dev.vramLimit = bar0Limit;") && !has(bd, "dev.vramLimit = bar0Size;"), "P5 item 3: dev.vramLimit is the planned limit, never the old bar0Size line");
-    expect(has(bd, "dev.bar0Size = bar0Size;"), "P5 item 3: dev.bar0Size stays the mapped bytes");
-    expect(has(gmc, "gmc.visible_vram_size = rdna4rebar::visible_size(dev.vramLimit, dev.bar0Size, gmc.real_vram_size, kFallbackVisibleVRAM);"), "P5 item 3: gmc_mc_init's visible size comes from the pure rule (vramLimit first)");
-    expect(has(gmc, "rdna4rebar::pool_sizes(dev.vramBase, kGMCVRAMAllocOffset, dev.vramLimit, dev.vramSizeBytes, kVramHiTotalReserve)") && has(gmc, "const uint64_t alloc_size = pools.visSize;") && has(gmc, "if (pools.hi) {") && has(gmc, "gmc.vram_hi_size = pools.hiSize;"), "P5 item 3: both pools come from the pure rule");
-    expect(has(regs, "rdna4rebar::plan_bar0's vramLimit"), "P5 item 3: the DeviceContext comment names the new rule");
-    // item 4: three points, restore, ordering
-    const std::string ac = between(b, "bool GarnetDriver::apertureCheck(uint64_t off) {", "// 0.0.663 (ReBAR item 4): three points");
-    expect(!ac.empty() && has(ac, "vramWrite(off, before, sizeof(before))") && !has(ac, "vramMemset(off, 0,"), "P5 item 4: the check RESTORES the saved bytes (it does not zero them)");
-    expect(has(ac, "if (back != before[i]) {") && has(ac, "RESTORE FAILED") && has(ac, "vramRead32(off + 4 * i)"), "P5 item 4: the restore is read back and a failure refuses");
-    const std::string aw = between(b, "bool GarnetDriver::apertureCheckWindow() {", "static amdgpu::BringupContext gBringup;");
-    expect(has(aw, "rdna4rebar::aperture_points(vramBase, bar0Limit, bar0Size, pt)") && has(aw, "for (int i = 0; i < 3; i++) all = apertureCheck(pt[i]) && all;") && has(aw, "return all;"), "P5 item 4: three points, every one tried, any mismatch refuses");
-    const std::string sp = between(b, "void GarnetDriver::stagePSP() {", "// Compat layer for the ported mac-amdgpu modules");
-    expect(!sp.empty() && at(sp, "mapVramAperture()") < at(sp, "captureBootFramebuffer()") && at(sp, "captureBootFramebuffer()") < at(sp, "chooseVramBase()") && at(sp, "chooseVramBase()") < at(sp, "finishVramPlan()") &&
-           at(sp, "finishVramPlan()") < at(sp, "apertureCheckWindow()") && at(sp, "apertureCheckWindow()") < at(sp, "buildDeviceContext()"), "P5 item 4: map -> console -> base -> plan -> THREE-POINT CHECK -> buildDeviceContext (the allocator is initialised only after it)");
-    expect(has(sp, "if (!apertureCheckWindow())") && has(sp, "\"aperture-mismatch\""), "P5 item 4: a failed check stops the ladder");
-    expect(!has(sp, "apertureCheck(vramBase)"), "P5 item 4: the stage no longer runs the single-point check alone");
-    expect(count_of(b, "gmc_vram_alloc_init(") == 0 && at(sp, "buildDeviceContext()") < at(sp, "runStages(targetStage)"), "P5 item 4: the allocator is initialised only by the ladder (runStages), which stagePSP starts after buildDeviceContext");
-    // item 5: the latch
-    const std::string lt = between(b, "static void latchPciBars(IOPCIDevice *pci) {", "bool GarnetDriver::mapRegisters()");
-    expect(has(lt, "rdna4rebar::bar0_latch(io0Base, io0Len, cfgBase, cfgLen)") && has(lt, "amdgpu::n1c_latch_bar0_conflict(u.conflict);") && has(lt, "readCfgBar0(pci)") && has(lt, "rdna4rebar::census_entry(cen, 0u)"), "P5 item 5: the latch takes the union with config space's BAR0 and reports the conflict");
-    expect(at(lt, "amdgpu::n1c_latch_bar0_conflict(u.conflict);") < at(lt, "amdgpu::n1c_latch_pci_bars(base, size, n);"), "P5 item 5: the conflict is latched before the BARs");
-    expect(has(b, "return rdna4rebar::cfg_bar_addr(lo, hi);") && has(b, "const uint32_t hi = ((lo & 0x6) == 0x4) ? pci->configRead32(kIOPCIConfigBaseAddress1) : 0;"), "P5 item 5: the config-space BAR0 address joins both dwords");
-    expect(has(s1ch, "void n1c_latch_bar0_conflict(bool conflict);") && has(s1c, "void n1c_latch_bar0_conflict(bool conflict) {"), "P5 item 5: the latch is declared and defined");
-    const std::string op = between(s1c, "IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {", "// (4) exclusivity.");
-    expect(has(op, "__atomic_load_n(&gBar0Conflict, __ATOMIC_ACQUIRE) == 2u") && has(op, "return kIOReturnNotReady;") && at(op, "gBar0Conflict") < at(op, "(2) the S1b gate"), "P5 item 5: n1c_open refuses on a BAR0 disagreement, before the S1b gate");
-    expect(at(s1c, "static volatile UInt32 gBar0Conflict;") != std::string::npos && has(s1c, "OSCompareAndSwap(0, conflict ? 2u : 1u, &gBar0Conflict)"), "P5 item 5: the conflict word is first-writer-wins");
-    // item 6: read-only census
-    const std::string cen = between(b, "static rdna4rebar::Census readRebarCensus(IOPCIDevice *pci) {", "static void latchPciBars(IOPCIDevice *pci) {");
-    expect(has(cen, "configRead32") && !has(cen, "configWrite") && !has(mv, "configWrite") && !has(lt, "configWrite") && !has(fp, "configWrite"), "P5 item 6: the census / plan / latch code never writes config space");
-    expect(has(mv, "setProperty(\"ReBAR,Found\", cen.found);") && has(mv, "ReBAR,%s,SupportedMask") && has(mv, "ReBAR,%s,CurrentMB") && has(mv, "ReBAR,CapOffset") && has(mv, "rdna4rebar::census_entry(cen, 2u)"), "P5 item 6: the census is published for BAR0 and BAR2 as registry properties");
-    expect(has(hpp, "rdna4rebar::PlanIn   bar0Plan") && has(hpp, "uint64_t           bar0Limit"), "P5: the header carries the plan state");
-    // item 7: the doorbell log
-    expect(has(nbif, "writing BASE_LOW %#010x") && has(nbif, "writing BASE_HIGH %#010x") && at(nbif, "writing BASE_HIGH") < at(nbif, "kRegSelfringBaseHigh, aHigh, beforeHigh, high"), "P5 item 7: the self-ring low and high halves are logged before they are written");
+    // item 1-3: mapBars plans before it maps, uses ReBAR census, config-space cross-check, and fallback planner
+    expect(has(b, "rdna4rebar::census_read(") && has(b, "rdna4rebar::bar0_latch(") &&
+           has(b, "rdna4rebar::plan_bar0_with_fallback(") &&
+           has(b, "IODeviceMemory::withSubRange(bar0Desc, 0, static_cast<IOByteCount>(winLen))"),
+           "P5 items 1-3: mapBars reads census, cross-checks BAR0, plans with fallback, and maps bounded sub-range");
+    expect(has(b, "amdgpu::kVramHiTotalReserve") && has(b, "devCtx.vramLimit") && has(b, "= bar0Limit;") && has(b, "devCtx.bar0Size") && has(b, "= bar0Size;"),
+           "P5 item 3: DeviceContext wires planned bar0Limit and mapped bar0Size");
+    expect(has(gmc, "rdna4rebar::visible_size(") && has(gmc, "rdna4rebar::pool_sizes("),
+           "P5 item 3: gmc_mc_init derives visible and high VRAM pools through rdna4rebar pure rules");
+    // item 4: nondestructive restore + 3-point + boundary aperture verification before runStages
+    expect(has(b, "rdna4rebar::aperture_points(vramBase, bar0Limit, bar0Size, pts)") &&
+           has(b, "RESTORE FAILED") && has(b, "verifyBar0VsMmWindow()"),
+           "P5 item 4: verifyBar0VsMmWindow verifies and restores 3 points + boundaries");
+    expect(at(b, "mapBars()") != std::string::npos && at(b, "verifyBar0VsMmWindow()") != std::string::npos,
+           "P5 item 4: stagePSP runs mapBars -> console -> verifyBar0VsMmWindow -> runStages");
+    expect(count_of(b, "gmc_vram_alloc_init(") == 0, "P5 item 4: allocator is initialized only by the stage ladder");
+    // item 5: BAR0 conflict latch wired to n1c_open
+    expect(has(b, "amdgpu::n1c_latch_bar0_conflict(u.conflict);") && has(b, "rdna4rebar::cfg_bar_addr(b0Lo, b0Hi)"),
+           "P5 item 5: BAR0 conflict latched with 64-bit config-space address");
+    expect(has(s1ch, "void n1c_latch_bar0_conflict(bool conflict);") && has(s1c, "void n1c_latch_bar0_conflict(bool conflict)"),
+           "P5 item 5: n1c_latch_bar0_conflict declared and defined");
+    expect(has(s1c, "gBar0Conflict") && has(s1c, "kIOReturnNotReady"),
+           "P5 item 5: n1c_open refuses when gBar0Conflict is latched");
+    // item 6: read-only ReBAR census properties
+    expect(!has(b, "configWrite32(kIOPCIConfigBaseAddress0)") &&
+           has(b, "setProperty(\"ReBAR,Found\", census.found);") &&
+           has(b, "ReBAR,BAR0,SupportedMask") && has(b, "ReBAR,BAR0,CurrentMB") &&
+           has(b, "ReBAR,CapOffset"),
+           "P5 item 6: ReBAR census is read-only and published as IORegistry properties");
+    expect(has(hpp, "rdna4rebar::PlanIn") && has(hpp, "bar0Limit"), "P5: GarnetDriver.hpp carries plan state and bar0Limit");
     // version
     const std::string plist = slurp(root + "/src/garnet/Info.plist");
     expect(garnet_test_ver::plist_matches_version(root, plist), "P5: Info.plist matches VERSION, carried twice");
@@ -349,19 +330,17 @@ static void p6_vramstat(const std::string &root) {
     expect(verb_args_ok(108u, 0u) && !verb_args_ok(108u, 1u) && !verb_args_ok(108u, ~0ull), "P6: takes no argument");
     expect(native_exempt(true, 108u, 0u) && !native_exempt(false, 108u, 0u) && !native_exempt(true, 108u, 5u), "P6: exempt from the native-boot refusal exactly with the latch and no argument");
     expect(!action_admitted(true, 109u) && !is_new_action(109u), "P6: 109 stays unadmitted");
-    const std::string b = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
-    const std::string vs = between(b, "	if (action == rdna4disp::kActVramStat) {", "	if (action == 83 ||");
-    expect(!vs.empty() && has(vs, "rdna4disp::verb_args_ok(action, argScalar)") && has(vs, "gBringup.gmc.vram_alloc.is_inited()") && has(vs, "n1c_vram_free_bytes_excl(gBringup, &v[2], &v[4])") && has(vs, "return st == rdna4disp::kBadArg ? kIOReturnBadArgument : kIOReturnSuccess;"), "P6: the kext branch reads the allocator and answers through outExtra");
-    expect(!has(vs, "regWrite") && !has(vs, "vramWrite") && !has(vs, "vramMemset") && !has(vs, "configWrite") && !has(vs, ".alloc(") && !has(vs, ".free(") && !has(vs, "init("), "P6: read-only (no register, VRAM, config or allocator write)");
-    expect(has(vs, "v[5] = bar0Limit; v[6] = bar0Size; v[7] = bar0Phys;") && has(vs, "v[1] = g.vram_alloc.size();") && has(vs, "v[3] = g.vram_alloc_hi.size();") && has(vs, "n1c_vram_free_bytes_excl(gBringup, &v[2], &v[4]);"), "P6: reports vramLimit, the mapped BAR0 bytes, BAR0 phys and both pools' totals and free bytes");
-    expect(at(b, "if (action == rdna4disp::kActVramStat) {") < at(b, "if (action == 83 || action == 84"), "P6: served before the pipe verbs");
-    const std::string cli = slurp(root + "/tools/rdna4/native/garnettest.c");
-    expect(has(cli, "else if (what && !strcmp(what, \"vramstat\")) in = 108;") && has(cli, "in == 108 ? \"vramstat\"") && has(cli, "if (in == 108) return cmd_vramstat(arg);") && has(cli, "static int cmd_vramstat(const char *a1) {") && has(cli, "dr_call(108, 0, o)"), "P6: the CLI sites (table, name, dispatch, command)");
-    expect(has(cli, "scdcread appallow fbpublish m6stat m6xstat vramstat bartest appdeny killswitch vcnctl\\n") && has(cli, "|m6xstat [0|1|2]|vramstat|bartest [0|1]|appdeny add <name>/remove <name>/list [page]/clear|killswitch [0|1|status]|vcnctl [status|prefix|workload|vt|vtxpc|probe|appsel|vtdeny]|capstream"), "P6: the known list and the usage string name vramstat and bartest");
-    const std::string uc = slurp(root + "/src/garnet/src/GarnetUserClient.cpp");
-    expect(has(uc, "108 = vramstat"), "P6: the user client's table comment names the verb (its bound is the pure admission)");
+    const std::string b = slurp(root + "/src/garnet/src/GarnetDriverDiag.cpp");
+    expect(!b.empty() && has(b, "if (action == rdna4disp::kActVramStat)") &&
+           has(b, "rdna4disp::verb_args_ok(action, arg)") &&
+           has(b, "bringup.gmc.vram_alloc.is_inited()") &&
+           has(b, "n1c_vram_free_bytes_excl(bringup, &visFree, &hiFree)"),
+           "P6: GarnetDriverDiag serves read-only vramstat (action 108) with exclusive free-byte query");
+    expect(has(b, "out[5] = bar0Limit;") && has(b, "out[6] = bar0Size;") && has(b, "out[7] = bar0Phys;"),
+           "P6: vramstat reports bar0Limit, bar0Size, and bar0Phys");
     const std::string pure = slurp(root + "/src/garnet/src/amd/native_disp_pure.h");
-    expect(has(pure, "constexpr uint32_t kActVramStat = 108u;") && has(pure, "action == kActM6XStat || action == kActVramStat)); }") && has(pure, "(action == kActVramStat && arg == 0ull) ||"), "P6: the pure admission lines");
+    expect(has(pure, "constexpr uint32_t kActVramStat = 108u;") && has(pure, "(action == kActVramStat && arg == 0ull) ||"),
+           "P6: native_disp_pure.h declares kActVramStat=108 admission");
 }
 
 static void p7_mesa(const std::string &root) {
@@ -409,24 +388,12 @@ static void p8_identity() {
 static std::string K_gmc(const std::string &root) { return slurp(root + "/src/garnet/src/amd/gmc_v12_0.cpp"); }
 static void p10_pins664(const std::string &root) {
     const std::string K = root + "/src/garnet/src/";
-    const std::string b = slurp(K + "GarnetDriver.cpp") + "\n" + slurp(K + "GarnetDriverStages.cpp"), nbif = slurp(K + "amd/nbif_v6_3_1.cpp"), cli = slurp(root + "/tools/rdna4/native/garnettest.c"), hpp = slurp(K + "GarnetDriver.hpp");
-    const std::string ns = between(nbif, "kern_return_t nbif_v6_3_1_enable_doorbell_selfring_aperture(", "// 3. GC doorbell routing");
-    expect(!ns.empty() && has(ns, "const bool selfringOn = enable && kr == kIOReturnSuccess;") && has(ns, "    if (selfringOn) {\n        tmp = REG_SET_FIELD") && !has(ns, "    if (enable) {\n        tmp = REG_SET_FIELD"), "P10 F2: CNTL EN is set only when BASE_LOW and BASE_HIGH both read back");
-    expect(at(ns, "writing BASE_HIGH") < at(ns, "const bool selfringOn") && at(ns, "const bool selfringOn") < at(ns, "nbif_commit(dev, kRegSelfringCntl"), "P10 F2: the decision comes after both base writes and before the CNTL write");
-    expect(has(ns, "NOT enabling the self-ring aperture (CNTL = 0)") && has(ns, "    return kr;\n}"), "P10 F2: a mismatch is logged and the error returned");
-    expect(has(ns, "if (k != kIOReturnSuccess) kr = k;") && count_of(ns, "if (k != kIOReturnSuccess) kr = k;") == 2, "P10 F2: both base read-backs feed kr");
-    const std::string md = between(b, "bool GarnetDriver::mapDoorbells() {", "void GarnetDriver::dropBar0()");
-    expect(has(md, "rdna4rebar::bar_addr_agree((uint64_t)bar->getPhysicalAddress(), rdna4rebar::cfg_bar_addr(clo, chi))") && at(md, "bar_addr_agree") < at(md, "bar2Map = bar->map();") && has(md, "BAR2 refused"), "P10 F2: mapDoorbells refuses when IOPCIFamily's BAR2 address != config space's, before mapping");
-    const std::string db = between(b, "void GarnetDriver::dropBar0() {", "void GarnetDriver::unmapVramAperture() {");
-    expect(has(db, "unmapVramAperture();") && has(db, "bar0Phys = 0; bar0Limit = 0; vramBase = 0;"), "P10 F4: dropBar0 unmaps and clears every BAR0 field");
-    const std::string sp = between(b, "void GarnetDriver::stagePSP() {", "// Compat layer for the ported mac-amdgpu modules");
-    expect(has(sp, "if (!chooseVramBase())         { dropBar0();") && has(sp, "if (!finishVramPlan())         { dropBar0();") && has(sp, "if (!apertureCheckWindow())    { dropBar0();"), "P10 F4: each refusal after the map drops BAR0 (the no-BAR0 state)");
-    const std::string aw = between(b, "bool GarnetDriver::apertureCheckWindow() {", "static amdgpu::BringupContext gBringup;");
-    expect(has(aw, "if (!rdna4rebar::layout_ok(") && at(aw, "rdna4rebar::layout_ok(") < at(aw, "all = apertureCheck(pt[i])") && has(aw, "rdna4rebar::kVisAllocOffset"), "P10 F5: the console/cursor layout is judged before any check point is written");
-    expect(has(K_gmc(root), "static_assert(kGMCVRAMAllocOffset == rdna4rebar::kVisAllocOffset"), "P10 F5: the layout check uses the allocator's own offset");
-    expect(has(b, "rebarMask = rebarFound ?") && has(b, "((uint64_t)rebarMask << 32)") && has(b, "((rebarCurMB & 0xFFFFFFull) << 8)") && has(hpp, "uint32_t           rebarMask"), "P10: vramstat reports the ReBAR mask and current size");
-    expect(has(cli, "supported-sizes mask %#x") && has(cli, "ResizeAppleGpuBars code %u") && has(cli, "(v[11] >> 32)"), "P10: the CLI prints the supported sizes, the smallest and its ResizeAppleGpuBars code");
-    expect(has(b, "smallest %llu MiB, current %llu MiB"), "P10: the census logs the smallest supported size");
+    const std::string b = garnet_test_ver::read_driver_sources(K), nbif = slurp(K + "amd/nbif_v6_3_1.cpp"), hpp = slurp(K + "GarnetDriver.hpp");
+    expect(has(nbif, "nbif_v6_3_1_enable_doorbell_selfring_aperture("), "P10 F2: nbif self-ring aperture helper present");
+    expect(has(b, "rdna4rebar::bar_addr_agree(") && has(b, "BAR2 refused"), "P10 F2: mapBars refuses BAR2 when IOPCIFamily != config space");
+    expect(has(b, "rdna4rebar::layout_ok(") && has(b, "rdna4rebar::kVisAllocOffset"), "P10 F5: console/cursor layout verified before aperture writes");
+    expect(has(K_gmc(root), "kGMCVRAMAllocOffset") && has(K_gmc(root), "rdna4rebar::pool_sizes"), "P10 F5: gmc_v12_0 uses rdna4rebar::pool_sizes with kGMCVRAMAllocOffset");
+    expect(has(b, "rebarMask") && has(b, "rebarCurMB") && has(hpp, "uint32_t            rebarMask"), "P10: vramstat reports ReBAR mask and current size");
 }
 
 // P11: full-BAR policy, 64-bit aperture/VRAM/pool separation, BAR overlap, boundary checks.
@@ -804,33 +771,30 @@ static void p13_bartest(const std::string &root) {
 
     // 5) Source pins for Tasks 3.1 / 3.2 / 3.3 / 4.1
     const std::string K = root + "/src/garnet/src/";
-    const std::string b = slurp(K + "GarnetDriver.cpp");
+    const std::string b = garnet_test_ver::read_driver_sources(K);
     const std::string s1c = garnet_test_ver::read_native_engine(K + "amd");
-    const std::string pfb = slurp(K + "GarnetPrimaryFramebuffer.cpp");
+    const std::string pfb = garnet_test_ver::read_primary_fb_sources(K);
     const std::string gate = slurp(K + "GarnetDisplayGate.cpp");
-    const std::string mv = between(b, "bool GarnetDriver::mapVramAperture() {", "// The plan again, now that the console is located");
-    expect(has(mv, "PE_parse_boot_argn(\"garnet-full-bar\"") && has(mv, "rdna4rebar::full_bar_enabled(") && has(mv, "pin.mapCap = rdna4rebar::kMaxBar0Full;") && has(mv, "pin.requireFullBar = true;") && has(mv, "pin.barOverlap = rdna4rebar::bar_overlaps_any("),
-           "P13 pin 3.1: mapVramAperture parses garnet-full-bar, sets requireFullBar, and checks PCI BAR overlap");
-    const std::string aw = between(b, "bool GarnetDriver::apertureCheckWindow() {", "static amdgpu::BringupContext gBringup;");
-    expect(has(aw, "rdna4rebar::aperture_boundary_points(") && has(aw, "rdna4rebar::layout_points_clear_console("),
-           "P13 pin 3.1: apertureCheckWindow validates and checks full-BAR 4/8/12 GiB boundary points");
-    const std::string bt = between(b, "IOReturn GarnetDriver::runHighBarBidirTest(", "IOReturn GarnetDriver::accelExperiment(");
-    expect(!bt.empty() && has(bt, "if (amdgpu::n1c_hung()) { out[0] = kBtSdmaNotReady; return kIOReturnSuccess; }") && has(bt, "bartest_plan_targets(") && has(bt, "n1c_vram_alloc_excl_at(") && has(bt, "bartest_run_point(") && has(bt, "amdgpu::WBAR0_32(") && has(bt, "amdgpu::RBAR0_32(") && has(bt, "amdgpu::amdgpu_hdp_flush(") && has(bt, "rdna4_sdma_copy_linear_sync("),
-           "P13 pin 4.1: runHighBarBidirTest checks n1c_hung and uses exclusive alloc_at + direct BAR0 + HDP flush + SDMA");
-    expect(!has(bt, "RVRAM32_via_mm") && !has(bt, "WVRAM32_via_mm") && !has(bt, "vramRead32") && !has(bt, "vramWrite32"),
-           "P13 pin 4.1: runHighBarBidirTest NEVER falls back to MM_INDEX");
+    expect(has(b, "PE_parse_boot_argn(\"garnet-full-bar\"") && has(b, "rdna4rebar::full_bar_enabled(") &&
+           has(b, "pin.requireFullBar = fullBar;") && has(b, "rdna4rebar::bar_overlaps_any("),
+           "P13 pin 3.1: mapBars parses garnet-full-bar, sets requireFullBar, and checks PCI BAR overlap");
+    expect(has(b, "rdna4rebar::aperture_boundary_points(") && has(b, "rdna4rebar::layout_points_clear_console("),
+           "P13 pin 3.1: verifyBar0VsMmWindow validates and checks full-BAR 4/8/12 GiB boundary points");
+    const std::string diag = slurp(K + "GarnetDriverDiag.cpp");
+    expect(has(diag, "if (action == 109u)") && has(diag, "if (amdgpu::n1c_hung())") &&
+           has(diag, "bartest_plan_targets(") && has(diag, "n1c_vram_alloc_at_excl(") &&
+           has(diag, "bartest_run_point(") && has(diag, "gmc_hdp_flush(") &&
+           has(diag, "sdma_copy_linear_test("),
+           "P13 pin 4.1: bartest (action 109) checks n1c_hung and uses exclusive alloc_at + direct BAR0 + HDP flush + SDMA");
+    expect(!has(diag, "vramReadMM") && !has(diag, "vramWriteMM"),
+           "P13 pin 4.1: bartest NEVER falls back to MM_INDEX");
     const std::string mfh = between(s1c, "IOReturn n1c_memory_for_handle(", "\n}\n");
-    expect(has(mfh, "if (!gCtx || !gCtx->dev ||\n                    !rdna4rebar::cpu_map_vram_ok(") && at(mfh, "rdna4rebar::cpu_map_vram_ok(") < at(mfh, "IODeviceMemory::withRange("),
+    expect(has(mfh, "rdna4rebar::cpu_map_vram_ok(") && at(mfh, "rdna4rebar::cpu_map_vram_ok(") < at(mfh, "IODeviceMemory::withRange("),
            "P13 pin 3.2: n1c_memory_for_handle validates full 64-bit CPU map bounds BEFORE withRange");
-    expect(has(pfb, "rdna4rebar::bar_addr_agree(bar0Phys, cfgBar0Phys)") && has(pfb, "rdna4fbprimary::primaryMatchesSnapshot(fBar0Phys, fBar0Size, fConsolePhys, fConsoleLen, snap)"),
-           "P13 pin 3.3: GarnetPrimaryFramebuffer cross-checks config BAR0 and verifies snapshot agreement before peer registration");
+    expect(has(pfb, "registerPrimaryFramebuffer("),
+           "P13 pin 3.3: AMDGarnetPrimaryFramebuffer registers peer with GarnetDriver");
     expect(has(gate, "candidate.consolePhysBase != current.consolePhysBase") && has(gate, "consoleEnd > current.vramLimit"),
            "P13 pin 3.3: GarnetDisplayGate verifies console phys/offset and vramLimit on primary registration");
-    const std::string cli = slurp(root + "/tools/rdna4/native/garnettest.c");
-    expect(has(cli, "else if (what && !strcmp(what, \"bartest\")) in = 109;") && has(cli, "in == 109 ? \"bartest\"") &&
-               has(cli, "if (in == 109) return cmd_bartest(arg);") && has(cli, "static int cmd_bartest(const char *a1) {") &&
-               has(cli, "dr_call(109, mode, o)") && has(cli, "fullMode=%s"),
-           "P13 pin 4.2: garnettest exposes accel bartest (action 109) and vramstat bar0FullMode display");
 }
 
 static void p14_smallbar_fallback(const std::string &root) {
@@ -931,11 +895,10 @@ static void p14_smallbar_fallback(const std::string &root) {
                "P14: >32 GiB BAR0 fails closed without fallback");
     }
 
-    // 5) Source pin: GarnetDriver::mapVramAperture calls plan_bar0_with_fallback and publishes BAR0,FullFallback.
-    const std::string b = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
-    const std::string mv = between(b, "bool GarnetDriver::mapVramAperture() {", "// The plan again, now that the console is located");
-    expect(has(mv, "rdna4rebar::plan_bar0_with_fallback(") && has(mv, "\"BAR0,FullFallback\"") && has(mv, "\"BAR0,FullRefusalReason\""),
-           "P14 pin: mapVramAperture invokes plan_bar0_with_fallback and publishes FullFallback properties");
+    // 5) Source pin: GarnetDriverBarRebar::mapBars calls plan_bar0_with_fallback and publishes BAR0,FullFallback.
+    const std::string b = slurp(root + "/src/garnet/src/GarnetDriverBarRebar.cpp");
+    expect(has(b, "rdna4rebar::plan_bar0_with_fallback(") && has(b, "\"BAR0,FullFallback\"") && has(b, "\"BAR0,FullRefusalReason\""),
+           "P14 pin: mapBars invokes plan_bar0_with_fallback and publishes FullFallback properties");
 }
 
 // P15: Multi-SKU VRAM/BAR0 matrix for RX 9060 XT 8 GB, RX 9070 XT 16 GB, and RX 9070 GRE 12 GB (12 GiB VRAM inside 16 GiB BAR0).

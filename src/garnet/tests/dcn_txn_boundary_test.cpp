@@ -96,8 +96,6 @@ struct rdna4_display_fast_txn {
 
 namespace rdna4scan {
 static constexpr uint32_t kMaxSlots = 3u;
-static constexpr uint32_t kOk = 0u;
-static constexpr uint32_t kBusy = 7u;
 struct Slot {
 	uint64_t mc;
 	uint64_t bytes;
@@ -128,76 +126,18 @@ struct DcnGlobals {
 static DcnGlobals gDcn;
 
 static uint32_t gRestoreCalls;
-static uint32_t gMtShutdownCalls;
-static uint32_t gXReleaseCalls;
-static uint32_t gXBoGoneCalls;
-static uint32_t gXWatchdogSteps;
-static bool gXWatchdogStepResult;
-static uint32_t gMtWdAlive;
-static uint32_t gMtHoldAlive;
 static uint32_t gScanPollCalls;
 static uint32_t gScanGeomCalls;
 static uint32_t gAckRecovCalls;
 static uint32_t gAckRecovHwChecks;
 static bool gScanActive;
-static uint32_t gMtWatchdogBodies;
 static constexpr int DCN41_OK = 0;
 
-namespace rdna4mt {
-struct Hw {};
-struct State {};
-struct Timing {};
-static void watchdog_body(const Hw &, State &, const Timing &, uint32_t) {
-	gMtWatchdogBodies++;
-}
-}  // namespace rdna4mt
-
 namespace rdna4dcn {
-struct SXEnv;
-}
-
-namespace rdna4scanx {
-struct XDesc {
-	uint32_t inst;
-	const char *name;
-};
-struct ScanX {
-	bool acquired;
-	uint32_t gen;
-	volatile uint32_t watchdogAlive;
-};
-static constexpr XDesc kMonA { 1u, "monitor A" };
-static constexpr XDesc kMonB { 2u, "monitor B" };
-static constexpr uint32_t kWatchMs = 50u;
-static inline const XDesc *desc_of(uint32_t inst) {
-	return inst == 1u ? &kMonA : inst == 2u ? &kMonB : nullptr;
-}
-static uint32_t bo_gone(rdna4dcn::SXEnv &, const XDesc &, ScanX &, uint32_t, uint32_t, bool, uint64_t *) {
-	gXBoGoneCalls++;
-	return 0u;
-}
-static uint32_t restore(rdna4dcn::SXEnv &, const XDesc &, ScanX &, const char *, uint32_t, uint64_t *out) {
-	gXReleaseCalls++;
-	if (out) { out[0] = 1u; out[1] = 0u; }
-	return rdna4scan::kOk;
-}
-static bool watchdog_step(rdna4dcn::SXEnv &, const XDesc &, ScanX &, uint32_t) {
-	gXWatchdogSteps++;
-	return gXWatchdogStepResult;
-}
-}  // namespace rdna4scanx
-
-namespace rdna4dcn {
-struct SXEnv {
-	explicit SXEnv(const rdna4scanx::XDesc &) {}
-};
 struct ScanGeom {
 	uint32_t w, h, pitchPx, fmt, sw;
 	bool dcc;
 };
-static rdna4mt::Hw kMtHw;
-static rdna4mt::State gMt;
-static rdna4mt::Timing mt_timing() { return rdna4mt::Timing {}; }
 struct ScanGlobals {
 	IOLock *lock;
 	bool acquired;
@@ -215,10 +155,7 @@ struct ScanGlobals {
 	volatile uint32_t watchdogAlive;
 };
 static ScanGlobals gScan;
-static rdna4scanx::ScanX gSX[3];
-static IOLock *gSXLock[3];
 
-static bool sx_latched_inst(uint32_t inst) { return inst == 1u || inst == 2u; }
 static bool scanActive() { return gScanActive; }
 static uint64_t now_ns() { return 1000u; }
 static void recoverVupdateAckUnderTxn(uint32_t otg, bool checkHwStatus) {
@@ -251,8 +188,6 @@ static uint32_t scan_restore(const char *, bool, uint32_t, uint64_t *) {
 	if (gRestoreSetsFams2Fault) __atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
 	return 0u;
 }
-static void mt_shutdown() { gMtShutdownCalls++; }
-void scanXShutdown();
 
 #include "dcn_txn_boundaries_actual.inc"
 
@@ -266,12 +201,10 @@ static void reset_world() {
 	gTxnBegins = gTxnEnds = 0;
 	gFastBegins = gFastEnds = 0;
 	gRestoreSawFastReleased = false;
-	gRestoreCalls = gMtShutdownCalls = gXReleaseCalls = gXBoGoneCalls = gXWatchdogSteps = 0;
-	gXWatchdogStepResult = false;
-	gMtWdAlive = gMtHoldAlive = gSleepCalls = 0;
+	gRestoreCalls = 0;
+	gSleepCalls = 0;
 	gScanPollCalls = gScanGeomCalls = gAckRecovCalls = gAckRecovHwChecks = 0;
 	gScanActive = false;
-	gMtWatchdogBodies = 0;
 	gLockCalls = 0;
 	rdna4scan::gLastUnpinAlwaysFull = false;
 	rdna4dcn::gScanFams2FaultDisarms = 0u;
@@ -284,10 +217,6 @@ static void reset_world() {
 	rdna4dcn::gScan.lock = &gLock;
 	rdna4dcn::gScan.fmt = 8u;
 	rdna4dcn::gLiveFmt = 8u;
-	rdna4dcn::gSX[1] = rdna4scanx::ScanX {};
-	rdna4dcn::gSX[2] = rdna4scanx::ScanX {};
-	rdna4dcn::gSXLock[1] = nullptr;
-	rdna4dcn::gSXLock[2] = nullptr;
 }
 
 static void bo_gone_checks() {
@@ -299,24 +228,6 @@ static void bo_gone_checks() {
 	expect(out[0] == 0u && out[1] == 0u,
 	       "a refused DP BO teardown clears both restore outputs");
 	expect(gRestoreCalls == 0u, "a refused DP BO teardown does not attempt a restore");
-
-	reset_world();
-	gTxnAllowed = false;
-	rdna4dcn::gSXLock[2] = &gLock;
-	out[0] = 11u;
-	out[1] = 22u;
-	expect(rdna4dcn::scanXBoGone(2u, 1u, 3u, true, out) == 2u,
-	       "an HDMI BO teardown without a transaction is reported unverified");
-	expect(out[0] == 0u && out[1] == 0u,
-	       "a refused HDMI BO teardown clears both restore outputs");
-	expect(gXBoGoneCalls == 0u, "a refused HDMI BO teardown does not enter the scanx flow");
-
-	reset_world();
-	rdna4dcn::gSXLock[2] = &gLock;
-	expect(rdna4dcn::scanXBoGone(2u, 1u, 3u, true, out) == 0u,
-	       "an admitted HDMI BO teardown reaches the scanx flow");
-	expect(gXBoGoneCalls == 1u && gTxnBegins == 1u && gTxnEnds == 1u,
-	       "the admitted HDMI BO teardown owns exactly one transaction");
 
 	reset_world();
 	rdna4dcn::gScan.acquired = true;
@@ -333,137 +244,43 @@ static void bo_gone_checks() {
 static void shutdown_checks() {
 	reset_world();
 	gParentHeld = true;
-	rdna4dcn::gSXLock[1] = &gLock;
-	uint64_t releaseOut[2] = { 0u, 0u };
-	expect(rdna4dcn::scanXRelease(1u, "parent stop", releaseOut) == rdna4scan::kOk,
-	       "scanXRelease runs its restore under a same-thread parent transaction");
-	expect(gTxnBegins == 0u && gXReleaseCalls == 1u,
-	       "scanXRelease does not attempt a different-kind nested transaction");
-
-	reset_world();
-	rdna4dcn::gSXLock[1] = &gLock;
-	expect(rdna4dcn::scanXRelease(1u, "standalone", releaseOut) == rdna4scan::kOk,
-	       "standalone scanXRelease reaches the restore");
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && gXReleaseCalls == 1u,
-	       "standalone scanXRelease owns exactly one transaction");
-
-	reset_world();
-	gTxnAllowed = false;
-	rdna4dcn::gSXLock[1] = &gLock;
-	expect(rdna4dcn::scanXRelease(1u, "refused", releaseOut) == rdna4scan::kBusy,
-	       "refused standalone scanXRelease reports busy");
-	expect(gTxnBegins == 1u && gTxnEnds == 0u && gXReleaseCalls == 0u,
-	       "refused standalone scanXRelease performs no restore");
-
-	reset_world();
-	gParentHeld = true;
-	rdna4dcn::gSXLock[1] = &gLock;
 	rdna4dcn::scanShutdown();
 	expect(gTxnBegins == 0u, "scanShutdown rides a same-thread parent lease without begin()");
-	expect(gMtShutdownCalls == 1u && gXReleaseCalls == 1u && gRestoreCalls == 1u,
-	       "scanShutdown completes the mode-trial, HDMI and DP shutdown bodies under the parent lease");
+	expect(gRestoreCalls == 1u,
+	       "scanShutdown completes the DP shutdown body under the parent lease");
 
 	reset_world();
-	rdna4dcn::gSXLock[1] = &gLock;
 	rdna4dcn::scanShutdown();
 	expect(gTxnBegins == 1u && gTxnEnds == 1u,
 	       "scanShutdown starts and releases one LocalDisplay transaction when no parent exists");
-	expect(gMtShutdownCalls == 1u && gXReleaseCalls == 1u && gRestoreCalls == 1u,
-	       "scanShutdown completes its shutdown bodies under the LocalDisplay transaction");
+	expect(gRestoreCalls == 1u,
+	       "scanShutdown completes its shutdown body under the LocalDisplay transaction");
 
 	reset_world();
 	gTxnAllowed = false;
-	rdna4dcn::gSXLock[1] = &gLock;
 	rdna4dcn::scanShutdown();
 	expect(gTxnBegins == 1u && gTxnEnds == 0u,
 	       "scanShutdown attempts exactly one transaction when none is held");
-	expect(gMtShutdownCalls == 0u && gXReleaseCalls == 0u && gRestoreCalls == 0u,
+	expect(gRestoreCalls == 0u,
 	       "scanShutdown performs no shutdown work when its transaction is refused");
-
-	reset_world();
-	gParentHeld = true;
-	rdna4dcn::gSXLock[2] = &gLock;
-	rdna4dcn::scanXShutdown();
-	expect(gTxnBegins == 0u && gXReleaseCalls == 1u,
-	       "scanXShutdown rides a same-thread parent lease and still releases HDMI state");
-
-	reset_world();
-	rdna4dcn::gSXLock[2] = &gLock;
-	rdna4dcn::scanXShutdown();
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && gXReleaseCalls == 1u,
-	       "standalone scanXShutdown owns exactly one transaction");
-
-	reset_world();
-	gTxnAllowed = false;
-	rdna4dcn::gSXLock[2] = &gLock;
-	rdna4dcn::scanXShutdown();
-	expect(gTxnBegins == 1u && gTxnEnds == 0u && gXReleaseCalls == 0u,
-	       "scanXShutdown performs no HDMI release when its transaction is refused");
 }
 
 static void shutdown_barrier_checks() {
 	reset_world();
-	rdna4dcn::wait_for_dcn_threads_quiescent();
-	expect(gSleepCalls == 0u, "the shutdown barrier returns immediately when no worker is alive");
-
-	reset_world();
-	gMtWdAlive = 1u;
-	gMtHoldAlive = 1u;
+	gParentHeld = true;
 	rdna4dcn::gScan.watchdogAlive = 1u;
-	rdna4dcn::gSX[1].watchdogAlive = 1u;
-	rdna4dcn::gSX[2].watchdogAlive = 1u;
 	gSleepHookPersistent = true;
 	gSleepHook = [] {
-		if (gMtWdAlive) gMtWdAlive--;
-		else if (gMtHoldAlive) gMtHoldAlive--;
-		else if (rdna4dcn::gScan.watchdogAlive) rdna4dcn::gScan.watchdogAlive--;
-		else if (rdna4dcn::gSX[1].watchdogAlive) rdna4dcn::gSX[1].watchdogAlive--;
-		else if (rdna4dcn::gSX[2].watchdogAlive) rdna4dcn::gSX[2].watchdogAlive--;
+		if (rdna4dcn::gScan.watchdogAlive) rdna4dcn::gScan.watchdogAlive--;
 	};
-	rdna4dcn::wait_for_dcn_threads_quiescent();
-	expect(gMtWdAlive == 0u && gMtHoldAlive == 0u && rdna4dcn::gScan.watchdogAlive == 0u &&
-	       rdna4dcn::gSX[1].watchdogAlive == 0u && rdna4dcn::gSX[2].watchdogAlive == 0u,
-	       "the shutdown barrier does not return until every DCN worker is gone");
+	rdna4dcn::scanShutdown();
+	expect(rdna4dcn::gScan.watchdogAlive == 0u && gSleepCalls >= 1u,
+	       "scanShutdown waits until the scan watchdog thread exits");
 }
 
 static void watchdog_checks() {
-	reset_world();
-	gTxnAllowed = false;
-	gMtWdAlive = 1u;
-	rdna4dcn::mt_watchdog(nullptr, 0);
-	expect(gMtWatchdogBodies == 0u && gMtWdAlive == 0u,
-	       "a transaction-refused mode watchdog performs no body and clears its alive count");
-
-	reset_world();
-	gMtWdAlive = 1u;
-	rdna4dcn::mt_watchdog(nullptr, 0);
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && gMtWatchdogBodies == 1u && gMtWdAlive == 0u,
-	       "an admitted mode watchdog owns one transaction and publishes its exit");
-
-	reset_world();
-	gTxnAllowed = false;
-	rdna4dcn::gSX[2].acquired = true;
-	rdna4dcn::gSX[2].gen = 9u;
-	rdna4dcn::gSX[2].watchdogAlive = 1u;
-	rdna4dcn::gSXLock[2] = &gLock;
-	gSleepHook = [] { rdna4dcn::gSX[2].acquired = false; };
-	rdna4dcn::sx_watchdog((void *)((2ull << 32) | 9ull), 0);
-	expect(gTxnBegins != 0u && gXWatchdogSteps == 0u,
-	       "a transaction-refused HDMI watchdog performs no watchdog step");
-	expect(gXWatchdogSteps == 0u && rdna4dcn::gSX[2].watchdogAlive == 0u,
-	       "an HDMI watchdog exits after stop clears its acquisition despite the parent Stop lease");
-
-	reset_world();
-	gXWatchdogStepResult = true;
-	rdna4dcn::gSX[2].acquired = true;
-	rdna4dcn::gSX[2].gen = 10u;
-	rdna4dcn::gSX[2].watchdogAlive = 1u;
-	rdna4dcn::gSXLock[2] = &gLock;
-	rdna4dcn::sx_watchdog((void *)((2ull << 32) | 10ull), 0);
-	expect(gXWatchdogSteps == 1u && gTxnBegins == 1u && gTxnEnds == 1u,
-	       "an admitted HDMI watchdog step runs under exactly one transaction");
-	expect(rdna4dcn::gSX[2].watchdogAlive == 0u,
-	       "the admitted HDMI watchdog publishes its exit for the stop join");
+	// Legacy modetrial and disp2/scanX watchdogs were retired in Task 3.1;
+	// live DP scan_watchdog coverage runs in scan_watchdog_checks().
 }
 
 static void scan_watchdog_checks() {

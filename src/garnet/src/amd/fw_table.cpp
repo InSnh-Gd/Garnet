@@ -1,287 +1,274 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
-//
-// Dual-mode per-ASIC firmware registry supporting embedded firmware arrays
-// (GARNET_EMBED_FW=1) and external SHA-256-verified VFS loading
-// (GARNET_EMBED_FW=0). Fails closed when no ASIC is selected or unknown.
+// Per-ASIC firmware registry backing fw_get(), fw_find_by_name(), and fw_chip_complete().
+
+#include "../fw/fw_table.h"
+#include "amdgpu_asic.h"
+
+#include <string.h>
 
 #ifndef GARNET_EMBED_FW
 #define GARNET_EMBED_FW 1
 #endif
 
-#include "../fw/fw_table.h"
-#include "amdgpu_asic.h"
+#if !GARNET_EMBED_FW
 #include "garnet_fw_loader_pure.h"
-
-#include <stddef.h>
-#include <stdint.h>
+#endif
 
 namespace amdgpu {
 
 namespace {
 
-bool str_eq(const char *a, const char *b) {
-    if (!a || !b) return false;
-    while (*a != '\0' && *a == *b) {
-        ++a;
-        ++b;
-    }
-    return *a == *b;
-}
+constexpr uint32_t kChipCount = 2u; // 0 = Navi 48, 1 = Navi 44
+constexpr uint32_t kBlobCount = static_cast<uint32_t>(FwId::Count);
 
-bool chip_index(const AsicInfo *asic, uint32_t &outIdx) {
+inline bool chip_slot_of(const AsicInfo *asic, uint32_t &outSlot) {
     if (!asic) return false;
-    if (asic->id == AsicId::Navi48) { outIdx = 0u; return true; }
-    if (asic->id == AsicId::Navi44) { outIdx = 1u; return true; }
+    if (asic->id == AsicId::Navi48) { outSlot = 0u; return true; }
+    if (asic->id == AsicId::Navi44) { outSlot = 1u; return true; }
     return false;
 }
 
-} // namespace
+constexpr FwId kRequiredChipIds[] = {
+    FwId::PSP_SOS,
+    FwId::PSP_TA,
+    FwId::GC_IMU,
+    FwId::GC_PFP,
+    FwId::GC_ME,
+    FwId::GC_MEC,
+    FwId::GC_UNI_MES,
+    FwId::GC_RLC,
+    FwId::SMU,
+    FwId::SDMA,
+};
 
 #if GARNET_EMBED_FW
 
 extern "C" {
 #define DECL_FW(sym) \
     extern const uint8_t fw_##sym[]; \
-    extern const size_t  fw_##sym##_size
+    extern const size_t  fw_##sym##_size;
 
-DECL_FW(psp_14_0_3_sos);
-DECL_FW(psp_14_0_3_ta);
-DECL_FW(gc_12_0_1_imu);
-DECL_FW(gc_12_0_1_pfp);
-DECL_FW(gc_12_0_1_me);
-DECL_FW(gc_12_0_1_mec);
-DECL_FW(gc_12_0_1_uni_mes);
-DECL_FW(gc_12_0_1_rlc);
-DECL_FW(smu_14_0_3);
-DECL_FW(sdma_7_0_1);
+DECL_FW(psp_14_0_3_sos)
+DECL_FW(psp_14_0_3_ta)
+DECL_FW(gc_12_0_1_imu)
+DECL_FW(gc_12_0_1_pfp)
+DECL_FW(gc_12_0_1_me)
+DECL_FW(gc_12_0_1_mec)
+DECL_FW(gc_12_0_1_uni_mes)
+DECL_FW(gc_12_0_1_rlc)
+DECL_FW(smu_14_0_3)
+DECL_FW(sdma_7_0_1)
 
-DECL_FW(psp_14_0_2_sos);
-DECL_FW(psp_14_0_2_ta);
-DECL_FW(gc_12_0_0_imu);
-DECL_FW(gc_12_0_0_pfp);
-DECL_FW(gc_12_0_0_me);
-DECL_FW(gc_12_0_0_mec);
-DECL_FW(gc_12_0_0_uni_mes);
-DECL_FW(gc_12_0_0_rlc);
-DECL_FW(smu_14_0_2);
-DECL_FW(sdma_7_0_0);
+DECL_FW(psp_14_0_2_sos)
+DECL_FW(psp_14_0_2_ta)
+DECL_FW(gc_12_0_0_imu)
+DECL_FW(gc_12_0_0_pfp)
+DECL_FW(gc_12_0_0_me)
+DECL_FW(gc_12_0_0_mec)
+DECL_FW(gc_12_0_0_uni_mes)
+DECL_FW(gc_12_0_0_rlc)
+DECL_FW(smu_14_0_2)
+DECL_FW(sdma_7_0_0)
 
-DECL_FW(dcn_4_0_1_dmcub);
-DECL_FW(vcn_5_0_0);
-
+DECL_FW(dcn_4_0_1_dmcub)
+DECL_FW(vcn_5_0_0)
 #undef DECL_FW
-} // extern "C"
+}
 
-namespace {
-
-constexpr uint32_t kBlobCount = static_cast<uint32_t>(FwId::Count);
-
-struct RawFwRef {
+struct RawSym {
     const uint8_t *data;
     const size_t  *sizePtr;
     const char    *name;
     FwId           id;
-    bool           required;
 };
 
-#define REF_REQ(sym, id) { fw_##sym, &fw_##sym##_size, #sym, FwId::id, true }
-#define REF_OPT(sym, id) { fw_##sym, &fw_##sym##_size, #sym, FwId::id, false }
-#define REF_NONE(nm, id) { nullptr,  nullptr,          nm,   FwId::id, false }
-
-static const RawFwRef kRawTable[garnet_fw::kFwChips][kBlobCount] = {
-    // 0: Navi 48 (GC 12.0.1, PSP 14.0.3, SMU 14.0.3, SDMA 7.0.1)
+static const RawSym kEmbeddedRaw[kChipCount][kBlobCount] = {
+    // [0] Navi 48
     {
-        REF_REQ(psp_14_0_3_sos,    PSP_SOS),
-        REF_REQ(psp_14_0_3_ta,     PSP_TA),
-        REF_REQ(gc_12_0_1_imu,     GC_IMU),
-        REF_REQ(gc_12_0_1_pfp,     GC_PFP),
-        REF_REQ(gc_12_0_1_me,      GC_ME),
-        REF_REQ(gc_12_0_1_mec,     GC_MEC),
-        REF_NONE("gc_12_0_1_mes",  GC_MES),
-        REF_NONE("gc_12_0_1_mes1", GC_MES1),
-        REF_REQ(gc_12_0_1_uni_mes, GC_UNI_MES),
-        REF_REQ(gc_12_0_1_rlc,     GC_RLC),
-        REF_NONE("gc_12_0_1_toc",  GC_TOC),
-        REF_REQ(smu_14_0_3,        SMU),
-        REF_REQ(sdma_7_0_1,        SDMA),
-        REF_REQ(dcn_4_0_1_dmcub,   DCN_DMUB),
-        REF_OPT(vcn_5_0_0,         VCN),
+        { fw_psp_14_0_3_sos,  &fw_psp_14_0_3_sos_size,  "psp_14_0_3_sos",  FwId::PSP_SOS },
+        { fw_psp_14_0_3_ta,   &fw_psp_14_0_3_ta_size,   "psp_14_0_3_ta",   FwId::PSP_TA },
+        { fw_gc_12_0_1_imu,   &fw_gc_12_0_1_imu_size,   "gc_12_0_1_imu",   FwId::GC_IMU },
+        { fw_gc_12_0_1_pfp,   &fw_gc_12_0_1_pfp_size,   "gc_12_0_1_pfp",   FwId::GC_PFP },
+        { fw_gc_12_0_1_me,    &fw_gc_12_0_1_me_size,    "gc_12_0_1_me",    FwId::GC_ME },
+        { fw_gc_12_0_1_mec,   &fw_gc_12_0_1_mec_size,   "gc_12_0_1_mec",   FwId::GC_MEC },
+        { nullptr,            nullptr,                  "gc_12_0_1_mes",   FwId::GC_MES },
+        { nullptr,            nullptr,                  "gc_12_0_1_mes1",  FwId::GC_MES1 },
+        { fw_gc_12_0_1_uni_mes, &fw_gc_12_0_1_uni_mes_size, "gc_12_0_1_uni_mes", FwId::GC_UNI_MES },
+        { fw_gc_12_0_1_rlc,   &fw_gc_12_0_1_rlc_size,   "gc_12_0_1_rlc",   FwId::GC_RLC },
+        { nullptr,            nullptr,                  "gc_12_0_1_toc",   FwId::GC_TOC },
+        { fw_smu_14_0_3,      &fw_smu_14_0_3_size,      "smu_14_0_3",      FwId::SMU },
+        { fw_sdma_7_0_1,      &fw_sdma_7_0_1_size,      "sdma_7_0_1",      FwId::SDMA },
+        { fw_dcn_4_0_1_dmcub, &fw_dcn_4_0_1_dmcub_size, "dcn_4_0_1_dmcub", FwId::DCN_DMUB },
+        { fw_vcn_5_0_0,       &fw_vcn_5_0_0_size,       "vcn_5_0_0",       FwId::VCN },
     },
-    // 1: Navi 44 (GC 12.0.0, PSP 14.0.2, SMU 14.0.2, SDMA 7.0.0)
+    // [1] Navi 44
     {
-        REF_REQ(psp_14_0_2_sos,    PSP_SOS),
-        REF_REQ(psp_14_0_2_ta,     PSP_TA),
-        REF_REQ(gc_12_0_0_imu,     GC_IMU),
-        REF_REQ(gc_12_0_0_pfp,     GC_PFP),
-        REF_REQ(gc_12_0_0_me,      GC_ME),
-        REF_REQ(gc_12_0_0_mec,     GC_MEC),
-        REF_NONE("gc_12_0_0_mes",  GC_MES),
-        REF_NONE("gc_12_0_0_mes1", GC_MES1),
-        REF_REQ(gc_12_0_0_uni_mes, GC_UNI_MES),
-        REF_REQ(gc_12_0_0_rlc,     GC_RLC),
-        REF_NONE("gc_12_0_0_toc",  GC_TOC),
-        REF_REQ(smu_14_0_2,        SMU),
-        REF_REQ(sdma_7_0_0,        SDMA),
-        REF_REQ(dcn_4_0_1_dmcub,   DCN_DMUB),
-        REF_OPT(vcn_5_0_0,         VCN),
+        { fw_psp_14_0_2_sos,  &fw_psp_14_0_2_sos_size,  "psp_14_0_2_sos",  FwId::PSP_SOS },
+        { fw_psp_14_0_2_ta,   &fw_psp_14_0_2_ta_size,   "psp_14_0_2_ta",   FwId::PSP_TA },
+        { fw_gc_12_0_0_imu,   &fw_gc_12_0_0_imu_size,   "gc_12_0_0_imu",   FwId::GC_IMU },
+        { fw_gc_12_0_0_pfp,   &fw_gc_12_0_0_pfp_size,   "gc_12_0_0_pfp",   FwId::GC_PFP },
+        { fw_gc_12_0_0_me,    &fw_gc_12_0_0_me_size,    "gc_12_0_0_me",    FwId::GC_ME },
+        { fw_gc_12_0_0_mec,   &fw_gc_12_0_0_mec_size,   "gc_12_0_0_mec",   FwId::GC_MEC },
+        { nullptr,            nullptr,                  "gc_12_0_0_mes",   FwId::GC_MES },
+        { nullptr,            nullptr,                  "gc_12_0_0_mes1",  FwId::GC_MES1 },
+        { fw_gc_12_0_0_uni_mes, &fw_gc_12_0_0_uni_mes_size, "gc_12_0_0_uni_mes", FwId::GC_UNI_MES },
+        { fw_gc_12_0_0_rlc,   &fw_gc_12_0_0_rlc_size,   "gc_12_0_0_rlc",   FwId::GC_RLC },
+        { nullptr,            nullptr,                  "gc_12_0_0_toc",   FwId::GC_TOC },
+        { fw_smu_14_0_2,      &fw_smu_14_0_2_size,      "smu_14_0_2",      FwId::SMU },
+        { fw_sdma_7_0_0,      &fw_sdma_7_0_0_size,      "sdma_7_0_0",      FwId::SDMA },
+        { fw_dcn_4_0_1_dmcub, &fw_dcn_4_0_1_dmcub_size, "dcn_4_0_1_dmcub", FwId::DCN_DMUB },
+        { fw_vcn_5_0_0,       &fw_vcn_5_0_0_size,       "vcn_5_0_0",       FwId::VCN },
     },
 };
 
-#undef REF_REQ
-#undef REF_OPT
-#undef REF_NONE
+FwBlob gLiveBlobs[kChipCount][kBlobCount] {};
+bool   gLiveReady = false;
 
-// Populated lazily without global constructors.
-static FwBlob gLiveBlobs[garnet_fw::kFwChips][kBlobCount];
-static bool   gLiveReady = false;
-
-void sync_embedded_table() {
+void ensure_embedded_table() {
     if (gLiveReady) return;
-    for (uint32_t c = 0; c < garnet_fw::kFwChips; ++c) {
-        for (uint32_t i = 0; i < kBlobCount; ++i) {
-            const RawFwRef &r = kRawTable[c][i];
-            const size_t sz = r.sizePtr ? *r.sizePtr : 0u;
-            gLiveBlobs[c][i].data = (r.data && sz > 0u) ? r.data : nullptr;
+    for (uint32_t c = 0u; c < kChipCount; ++c) {
+        for (uint32_t i = 0u; i < kBlobCount; ++i) {
+            const RawSym &raw = kEmbeddedRaw[c][i];
+            const size_t sz = raw.sizePtr ? *raw.sizePtr : 0u;
+            gLiveBlobs[c][i].data = raw.data;
             gLiveBlobs[c][i].size = sz;
-            gLiveBlobs[c][i].name = r.name;
-            gLiveBlobs[c][i].id = r.id;
+            gLiveBlobs[c][i].name = raw.name;
+            gLiveBlobs[c][i].id   = raw.id;
         }
     }
     gLiveReady = true;
 }
 
-} // namespace
-
-const FwBlob *fw_get(FwId id) {
-    const uint32_t idx = static_cast<uint32_t>(id);
-    if (idx >= kBlobCount) return nullptr;
-    uint32_t chip = 0u;
-    if (!chip_index(asic_current(), chip)) return nullptr;
-    sync_embedded_table();
-    return &gLiveBlobs[chip][idx];
-}
-
-const FwBlob *fw_find_by_name(const char *name) {
-    if (!name || name[0] == '\0') return nullptr;
-    uint32_t chip = 0u;
-    if (!chip_index(asic_current(), chip)) return nullptr;
-    sync_embedded_table();
-    for (uint32_t i = 0; i < kBlobCount; ++i) {
-        if (str_eq(gLiveBlobs[chip][i].name, name)) {
-            return &gLiveBlobs[chip][i];
-        }
-    }
-    return nullptr;
-}
-
-bool fw_chip_complete(const AsicInfo *asic) {
-    uint32_t chip = 0u;
-    if (!chip_index(asic, chip)) return false;
-    sync_embedded_table();
-    for (uint32_t i = 0; i < kBlobCount; ++i) {
-        if (kRawTable[chip][i].required && gLiveBlobs[chip][i].size == 0u) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource) {
-    const bool ok = fw_chip_complete(asic);
-    if (outStatus) *outStatus = ok ? "ready-embedded" : "manifest-incomplete";
-    if (outSource) *outSource = ok ? "embedded" : "unavailable";
-    return ok;
-}
-
-void fw_release_runtime() {}
-bool fw_is_externalized() { return false; }
-const char *fw_status_name() { return "ready-embedded"; }
-const char *fw_source_name() { return "embedded"; }
-
-#else // GARNET_EMBED_FW == 0
+#else // !GARNET_EMBED_FW
 
 extern "C" {
 extern const GarnetFwManifestEntry g_garnet_fw_manifest[garnet_fw::kFwChips][garnet_fw::kFwIdCount];
 }
 
-namespace {
+FwBlob   gExtBlobs[kChipCount][kBlobCount] {};
+bool     gExtInit      = false;
+bool     gExtPublished = false;
+uint32_t gExtChip      = 0u;
 
-constexpr uint32_t kBlobCount = static_cast<uint32_t>(FwId::Count);
-static_assert(kBlobCount == garnet_fw::kFwIdCount, "FwId::Count must match kFwIdCount");
-
-static FwBlob   gExtBlobs[garnet_fw::kFwChips][kBlobCount];
-static bool     gExtInited = false;
-static uint32_t gExtPublishedChip = 0xFFFFFFFFu;
-
-void ensure_ext_init() {
-    if (gExtInited) return;
-    for (uint32_t c = 0; c < garnet_fw::kFwChips; ++c) {
-        for (uint32_t i = 0; i < kBlobCount; ++i) {
-            gExtBlobs[c][i].data = nullptr;
-            gExtBlobs[c][i].size = 0u;
-            gExtBlobs[c][i].name = g_garnet_fw_manifest[c][i].name;
-            gExtBlobs[c][i].id = static_cast<FwId>(i);
+void ensure_external_table() {
+    if (gExtInit) return;
+    for (uint32_t c = 0u; c < kChipCount; ++c) {
+        for (uint32_t i = 0u; i < kBlobCount; ++i) {
+            gExtBlobs[c][i] = FwBlob { nullptr, 0u, g_garnet_fw_manifest[c][i].name, static_cast<FwId>(i) };
         }
     }
-    gExtInited = true;
+    gExtInit = true;
 }
+
+#endif
 
 } // namespace
 
+#if !GARNET_EMBED_FW
+
 void fw_table_publish_external(uint32_t chip, const garnet_fw::ExternalCache &cache) {
-    ensure_ext_init();
-    if (chip >= garnet_fw::kFwChips) return;
-    for (uint32_t i = 0; i < kBlobCount; ++i) {
-        gExtBlobs[chip][i].data = cache.slots[i].data;
-        gExtBlobs[chip][i].size = cache.slots[i].size;
-        gExtBlobs[chip][i].name = g_garnet_fw_manifest[chip][i].name;
-        gExtBlobs[chip][i].id = static_cast<FwId>(i);
+    if (chip >= kChipCount) return;
+    ensure_external_table();
+    for (uint32_t i = 0u; i < kBlobCount; ++i) {
+        const auto &m = g_garnet_fw_manifest[chip][i];
+        const auto &b = cache.slots[i];
+        gExtBlobs[chip][i].data = (b.data != nullptr && b.size > 0u) ? b.data : nullptr;
+        gExtBlobs[chip][i].size = (b.data != nullptr && b.size > 0u) ? static_cast<uint32_t>(b.size) : 0u;
+        gExtBlobs[chip][i].name = m.name;
+        gExtBlobs[chip][i].id   = static_cast<FwId>(i);
     }
-    gExtPublishedChip = chip;
+    gExtChip = chip;
+    __atomic_store_n(&gExtPublished, true, __ATOMIC_RELEASE);
 }
 
 void fw_table_clear_external() {
-    ensure_ext_init();
-    for (uint32_t c = 0; c < garnet_fw::kFwChips; ++c) {
-        for (uint32_t i = 0; i < kBlobCount; ++i) {
-            gExtBlobs[c][i].data = nullptr;
-            gExtBlobs[c][i].size = 0u;
+    __atomic_store_n(&gExtPublished, false, __ATOMIC_RELEASE);
+    for (uint32_t c = 0u; c < kChipCount; ++c) {
+        for (uint32_t i = 0u; i < kBlobCount; ++i) {
+            gExtBlobs[c][i] = FwBlob { nullptr, 0u, g_garnet_fw_manifest[c][i].name, static_cast<FwId>(i) };
         }
     }
-    gExtPublishedChip = 0xFFFFFFFFu;
+    gExtInit = true;
 }
+
+#else
+
+bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource) {
+    const bool ok = fw_chip_complete(asic);
+    if (outStatus) *outStatus = ok ? "ready-embedded" : "missing-embedded";
+    if (outSource) *outSource = ok ? "embedded" : "unavailable";
+    return ok;
+}
+
+void fw_release_runtime() {}
+
+const char *fw_status_name() { return "ready-embedded"; }
+
+const char *fw_source_name() { return "embedded"; }
+
+#endif
 
 const FwBlob *fw_get(FwId id) {
     const uint32_t idx = static_cast<uint32_t>(id);
     if (idx >= kBlobCount) return nullptr;
     uint32_t chip = 0u;
-    if (!chip_index(asic_current(), chip)) return nullptr;
-    ensure_ext_init();
+    if (!chip_slot_of(asic_current(), chip)) return nullptr;
+#if GARNET_EMBED_FW
+    ensure_embedded_table();
+    return &gLiveBlobs[chip][idx];
+#else
+    ensure_external_table();
     return &gExtBlobs[chip][idx];
+#endif
 }
 
 const FwBlob *fw_find_by_name(const char *name) {
     if (!name || name[0] == '\0') return nullptr;
     uint32_t chip = 0u;
-    if (!chip_index(asic_current(), chip)) return nullptr;
-    ensure_ext_init();
-    for (uint32_t i = 0; i < kBlobCount; ++i) {
-        if (str_eq(gExtBlobs[chip][i].name, name)) {
-            return &gExtBlobs[chip][i];
-        }
+    if (!chip_slot_of(asic_current(), chip)) return nullptr;
+#if GARNET_EMBED_FW
+    ensure_embedded_table();
+    for (uint32_t i = 0u; i < kBlobCount; ++i) {
+        const FwBlob &b = gLiveBlobs[chip][i];
+        if (b.name && strcmp(b.name, name) == 0) return &b;
     }
     return nullptr;
+#else
+    ensure_external_table();
+    for (uint32_t i = 0u; i < kBlobCount; ++i) {
+        const FwBlob &b = gExtBlobs[chip][i];
+        if (b.name && strcmp(b.name, name) == 0) return &b;
+    }
+    return nullptr;
+#endif
 }
 
 bool fw_chip_complete(const AsicInfo *asic) {
     uint32_t chip = 0u;
-    if (!chip_index(asic, chip)) return false;
-    return garnet_fw::manifest_chip_complete(g_garnet_fw_manifest[chip]);
+    if (!chip_slot_of(asic, chip)) return false;
+#if GARNET_EMBED_FW
+    ensure_embedded_table();
+    for (FwId id : kRequiredChipIds) {
+        const FwBlob &b = gLiveBlobs[chip][static_cast<uint32_t>(id)];
+        if (!b.data || b.size == 0u) return false;
+    }
+    return true;
+#else
+    for (FwId id : kRequiredChipIds) {
+        const auto &m = g_garnet_fw_manifest[chip][static_cast<uint32_t>(id)];
+        if (m.expectedSize == 0u || m.filename[0] == '\0') return false;
+    }
+    return true;
+#endif
 }
 
-bool fw_is_externalized() { return true; }
-
-#endif // GARNET_EMBED_FW
+bool fw_is_externalized() {
+#if GARNET_EMBED_FW
+    return false;
+#else
+    return true;
+#endif
+}
 
 } // namespace amdgpu

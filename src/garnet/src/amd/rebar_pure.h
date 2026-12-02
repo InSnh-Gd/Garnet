@@ -1,377 +1,419 @@
-// rebar_pure.h - 0.0.663: Resizable BAR support, the PURE logic (no kernel types, no hardware access; host-tested by tests/native_rebar_test.cpp).
-// Contract: driver contract: with a 256 MiB BAR0 everything behaves exactly as 0.0.662; a larger BAR maps at most 1 GiB
-// (what Tahoe's IOPCIFamily can size), and ANY inconsistency refuses the native ladder (the CPU desktop through RDNA4FB, as with no BAR0).
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-// What lives here:
-//   plan_bar0       the mapping length and vramLimit from the IOPCIFamily BAR0 range, the config-space BAR0 address, the ReBAR capability's current
-//                   BAR0 size, the VRAM size and the console; or a named reason to refuse.
-//   cfg_bar_addr    the 64-bit address of a memory BAR from its two config dwords.
-//   find_ext_cap / census_read   the READ-ONLY walk of the PCIe extended capability list to the Resizable BAR capability (id 0x15).
-//   bar0_latch      the union of IOPCIFamily's BAR0 range and the config-space one for the host-import guard, and whether they disagree.
-//   aperture_points the three BAR0-vs-MM-window check offsets (vramBase, the middle, vramLimit - 64 KiB).
-//   visible_size    gmc_mc_init's CPU-visible size.   pool_sizes   the two allocator pools.
+// rebar_pure.h: Pure PCIe Resizable BAR (Cap 0x15) census, BAR0 aperture
+// planning, pool sizing, console/cursor layout validation, and 64-bit CPU
+// BAR0 boundary checks.
+
 #pragma once
+
 #include <stdint.h>
-#include "garnet_boot_default_pure.h"
 
 namespace rdna4rebar {
 
+constexpr uint64_t kKiB = 1ull << 10;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMaxBar0Map  = kGiB;            // default boot cap (1 GiB); full BAR requires explicit garnet-full-bar=1 opt-in
-constexpr uint64_t kMaxBar0Full = 32ull * kGiB;    // explicit opt-in full-BAR cap (32 GiB, ReBAR code 15)
-constexpr uint32_t kFullBarRebarCode = 15u;
-constexpr uint64_t kLimitAlign  = 64ull << 10;     // vramLimit is rounded DOWN to this
-constexpr uint64_t kLimitSlack  = 64ull << 20;     // vramLimit <= VRAM size - hi reserve - this
-constexpr uint64_t kLegacyBar   = 256ull << 20;    // today's BAR0; above it a ReBAR capability read is REQUIRED (no capability read = no cross-check = refuse)
-constexpr uint64_t kApertureTail = 64ull << 10;    // the top check sits this far below vramLimit
-constexpr uint64_t kNoConsole   = ~0ull;           // PlanIn::consoleOff when the console was not located inside BAR0
 
-constexpr bool     full_bar_enabled(bool present, uint32_t value) { return garnetboot::on_unless_zero(present, value); }
-constexpr uint64_t map_cap_for(bool fullBar) { return fullBar ? kMaxBar0Full : kMaxBar0Map; }
-// True when BAR0 covers a full-BAR aperture (> 1 GiB) and vramLimit extends past 1 GiB:
-// the visible pool holds nearly all usable VRAM (e.g. 15416 MiB), not a scarce <= 1 GiB window.
-constexpr bool     is_full_bar_aperture(uint64_t bar0Size, uint64_t vramLimit) {
-    return bar0Size > kMaxBar0Map && vramLimit > kMaxBar0Map;
-}
+constexpr uint64_t kMaxBar0Map       = 1ull * kGiB;       // Default BAR0 map cap without full-BAR opt-in
+constexpr uint64_t kMaxBar0Full      = 32ull * kGiB;      // Full-BAR ceiling (ReBAR size code 15)
+constexpr uint32_t kFullBarRebarCode = 15u;               // 1 MiB << 15 = 32 GiB
+constexpr uint64_t kLimitAlign       = 64ull * kKiB;      // vramLimit alignment
+constexpr uint64_t kLimitSlack       = 64ull * kMiB;      // Slack kept below VRAM - hiReserve for hi-pool
+constexpr uint64_t kVisAllocOffset   = 0x01800000ull;     // 24 MiB above vramBase (matches kGMCVRAMAllocOffset)
+constexpr uint64_t kCursorBytes      = 64ull * kKiB;      // Boot cursor guard immediately after console
+constexpr uint64_t kNoConsole        = ~0ull;             // Sentinel when boot console is not in BAR0
+constexpr uint32_t kExtCapRebar      = 0x0015u;           // PCIe Extended Capability ID: Resizable BAR
+constexpr uint32_t kMaxRebarEntries  = 6u;
+constexpr uint32_t kMaxExtraAperturePoints = 16u;
 
-enum Reason : uint32_t {
-    kOk = 0,
-    kLenZero = 1,            // IOPCIFamily published no BAR0 length (a BAR it could not size, e.g. above 1 GiB, reads as 0)
-    kLenNotPow2 = 2,
-    kAddrZero = 3,           // BAR0 unassigned
-    kAddrMisaligned = 4,     // the address is not aligned to the length
-    kAddrWrap = 5,           // address + length wraps the address space
-    kAddrMismatch = 6,       // IOPCIFamily's BAR0 address differs from config space's
-    kRebarMismatch = 7,      // the ReBAR capability's current BAR0 size differs from IOPCIFamily's length
-    kNoRebarCap = 8,         // the BAR is above 256 MiB but the capability could not be read: nothing to cross-check against
-    kVramTooSmall = 9,       // the VRAM size leaves no room for a visible window after the reserves
-    kConsoleBeyond = 10,     // the located console lies (partly) above vramLimit
-    kMapCapZero = 11,
-    kRebarSizeBad = 12,      // the capability's size code is not a power of two we can hold (code >= 40)
-    kConsoleOverlap = 13,    // 0.0.664 (F5): vramBase, a check point or the visible pool overlaps the console or its 64 KiB cursor
-    kLenTooBig = 14,         // BAR0 length exceeds the 32 GiB physical maximum (IOPCIFamily mis-sized the BAR)
-    kFullBarNotAssigned = 15,// garnet-full-bar=1 requested, but BAR0 is not a full-VRAM ReBAR aperture
-    kBarOverlap = 16         // BAR0 overlaps another PCI BAR or expansion ROM of this device
+enum PlanReason : uint32_t {
+    kOk                = 0u,
+    kLenZero           = 1u,
+    kLenNotPow2        = 2u,
+    kLenTooBig         = 3u,
+    kAddrZero          = 4u,
+    kAddrMismatch      = 5u,
+    kAddrMisaligned    = 6u,
+    kAddrWrap          = 7u,
+    kNoRebarCap        = 8u,
+    kRebarMismatch     = 9u,
+    kVramTooSmall      = 10u,
+    kMapCapZero        = 11u,
+    kConsoleBeyond     = 12u,
+    kFullBarNotAssigned = 13u,
+    kBarOverlap        = 14u,
 };
 
-inline const char *reason_name(uint32_t r) {
-    switch (r) {
-    case kOk: return "ok";                         case kLenZero: return "BAR0 length is 0";
-    case kLenNotPow2: return "BAR0 length is not a power of two";
-    case kAddrZero: return "BAR0 address is 0";   case kAddrMisaligned: return "BAR0 address is not aligned to its length";
-    case kAddrWrap: return "BAR0 address + length wraps"; case kAddrMismatch: return "IOPCIFamily and config space disagree on the BAR0 address";
-    case kRebarMismatch: return "the ReBAR capability's BAR0 size differs from IOPCIFamily's length";
-    case kNoRebarCap: return "BAR0 is above 256 MiB and the ReBAR capability could not be read";
-    case kVramTooSmall: return "the VRAM size leaves no visible window after the reserves";
-    case kConsoleBeyond: return "the console lies above vramLimit"; case kMapCapZero: return "map cap is 0";
-    case kRebarSizeBad: return "the ReBAR size code is out of range";
-    case kConsoleOverlap: return "the bring-up region, a check point or the visible pool overlaps the console or its cursor";
-    case kLenTooBig: return "BAR0 length exceeds 32 GiB maximum (IOPCIFamily mis-sized the BAR)";
-    case kFullBarNotAssigned: return "full BAR requested (garnet-full-bar=1) but BAR0 does not cover VRAM";
-    case kBarOverlap: return "BAR0 overlaps another PCI BAR of this device";
-    default: return "?";
-    }
+struct PlanIn {
+    uint64_t ioLen          { 0ull };
+    uint64_t ioAddr         { 0ull };
+    uint64_t cfgAddr        { 0ull };
+    bool     rebarPresent   { false };
+    uint64_t rebarBytes     { 0ull };
+    uint64_t vramBytes      { 0ull };
+    uint64_t hiReserve      { 0ull };
+    uint64_t consoleOff     { kNoConsole };
+    uint64_t consoleLen     { 0ull };
+    uint64_t mapCap         { kMaxBar0Map };
+    bool     requireFullBar { false };
+    bool     barOverlap     { false };
+};
+
+struct PlanOut {
+    bool     ok        { false };
+    uint32_t reason    { kOk };
+    uint64_t mapLen    { 0ull };
+    uint64_t vramLimit { 0ull };
+};
+
+struct Pools {
+    uint64_t visBase { 0ull };
+    uint64_t visSize { 0ull };
+    bool     hi      { false };
+    uint64_t hiBase  { 0ull };
+    uint64_t hiSize  { 0ull };
+};
+
+struct RebarEntry {
+    uint32_t barIdx  { 0u };
+    uint32_t capReg  { 0u };
+    uint32_t ctrlReg { 0u };
+};
+
+struct Census {
+    bool       extReadable { false };
+    bool       found       { false };
+    uint32_t   capOff      { 0u };
+    uint32_t   n           { 0u };
+    RebarEntry e[kMaxRebarEntries] {};
+};
+
+struct LatchOut {
+    bool     have     { false };
+    bool     conflict { false };
+    uint64_t base     { 0ull };
+    uint64_t len      { 0ull };
+};
+
+constexpr bool is_pow2(uint64_t v) {
+    return v != 0ull && (v & (v - 1ull)) == 0ull;
 }
 
-constexpr bool is_pow2(uint64_t v) { return v != 0ull && (v & (v - 1ull)) == 0ull; }
+constexpr bool full_bar_enabled(bool argPresent, uint32_t argVal) {
+    return !argPresent || argVal != 0u;
+}
+
+constexpr uint64_t map_cap_for(bool fullBar) {
+    return fullBar ? kMaxBar0Full : kMaxBar0Map;
+}
+
+constexpr bool is_full_bar_aperture(uint64_t bar0Size, uint64_t vramLimit) {
+    return bar0Size > kMaxBar0Map && vramLimit > kMaxBar0Map && vramLimit <= bar0Size;
+}
 
 constexpr bool ranges_overlap_64(uint64_t aBase, uint64_t aLen, uint64_t bBase, uint64_t bLen) {
     if (aLen == 0ull || bLen == 0ull) return false;
-    const uint64_t aEnd = aBase > ~0ull - aLen ? ~0ull : aBase + aLen;
-    const uint64_t bEnd = bBase > ~0ull - bLen ? ~0ull : bBase + bLen;
+    const uint64_t aEnd = (aBase <= ~0ull - aLen) ? (aBase + aLen) : ~0ull;
+    const uint64_t bEnd = (bBase <= ~0ull - bLen) ? (bBase + bLen) : ~0ull;
     return aBase < bEnd && bBase < aEnd;
 }
-constexpr bool bar_overlaps_any(uint64_t base, uint64_t len, const uint64_t *otherBase, const uint64_t *otherLen, uint32_t n) {
-    if (len == 0ull || !otherBase || !otherLen) return false;
-    for (uint32_t i = 0; i < n; i++) {
+
+constexpr bool bar_overlaps_any(uint64_t base, uint64_t len,
+                                const uint64_t *otherBase, const uint64_t *otherLen, uint32_t count) {
+    if (len == 0ull || otherBase == nullptr || otherLen == nullptr) return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (otherLen[i] == 0ull) continue;
         if (ranges_overlap_64(base, len, otherBase[i], otherLen[i])) return true;
     }
     return false;
 }
 
-struct PlanIn {
-    uint64_t ioLen;          // IOPCIFamily: getDeviceMemoryWithRegister(BAR0)->getLength() (0 = absent)
-    uint64_t ioAddr;         // IOPCIFamily: its physical address
-    uint64_t cfgAddr;        // config space BAR0 (cfg_bar_addr)
-    bool     rebarPresent;   // the Resizable BAR capability was found and BAR0's entry decoded
-    uint64_t rebarBytes;     // its current BAR0 size in bytes (only with rebarPresent)
-    uint64_t vramBytes;      // RCC_CONFIG_MEMSIZE << 20
-    uint64_t hiReserve;      // kVramHiTotalReserve (amdgpu_gmc.h)
-    uint64_t consoleOff;     // the console's offset inside BAR0 (kNoConsole = not located)
-    uint64_t consoleLen;
-    uint64_t mapCap;         // kMaxBar0Map by default; kMaxBar0Full when garnet-full-bar=1
-    bool     requireFullBar = false;   // true when garnet-full-bar=1: refuse rather than silently claiming full BAR on a small BAR
-    bool     barOverlap = false;       // true when BAR0 overlaps another PCI BAR / ROM of this device
-};
-struct PlanOut { bool ok; uint32_t reason; uint64_t mapLen; uint64_t vramLimit; };
-
-// Item 2 + 3. mapLen = min(ioLen, mapCap); vramLimit = min(mapLen, vramBytes - hiReserve - 64 MiB) rounded down to 64 KiB.
-// At a 256 MiB BAR0 on this card (16304 MiB VRAM) that is mapLen = vramLimit = 256 MiB: exactly 0.0.662.
-constexpr PlanOut plan_bar0(const PlanIn &in) {
-    PlanOut r { false, kOk, 0ull, 0ull };
-    if (in.mapCap == 0ull) { r.reason = kMapCapZero; return r; }
-    if (in.ioLen == 0ull) { r.reason = kLenZero; return r; }
-    if (!is_pow2(in.ioLen)) { r.reason = kLenNotPow2; return r; }
-    if (in.ioLen > kMaxBar0Full) { r.reason = kLenTooBig; return r; }      // physical sanity ceiling (> 32 GiB)
-    if (in.ioAddr == 0ull) { r.reason = kAddrZero; return r; }
-    if ((in.ioAddr & (in.ioLen - 1ull)) != 0ull) { r.reason = kAddrMisaligned; return r; }
-    if (in.ioAddr + in.ioLen < in.ioAddr) { r.reason = kAddrWrap; return r; }
-    if (in.cfgAddr != in.ioAddr) { r.reason = kAddrMismatch; return r; }
-    if (in.barOverlap) { r.reason = kBarOverlap; return r; }
-    if (in.rebarPresent) { if (in.rebarBytes != in.ioLen) { r.reason = kRebarMismatch; return r; } }
-    else if (in.ioLen > kLegacyBar) { r.reason = kNoRebarCap; return r; }
-    if (in.hiReserve > ~0ull - kLimitSlack) { r.reason = kVramTooSmall; return r; }
-    if (in.vramBytes <= in.hiReserve + kLimitSlack) { r.reason = kVramTooSmall; return r; }
-    if (in.requireFullBar && (!in.rebarPresent || in.ioLen <= kMaxBar0Map || in.ioLen < in.vramBytes)) { r.reason = kFullBarNotAssigned; return r; }
-    const uint64_t mapLen = in.ioLen < in.mapCap ? in.ioLen : in.mapCap;
-    const uint64_t cap = in.vramBytes - in.hiReserve - kLimitSlack;
-    uint64_t lim = mapLen < cap ? mapLen : cap;
-    lim &= ~(kLimitAlign - 1ull);
-    if (lim == 0ull) { r.reason = kVramTooSmall; return r; }
-    if (in.consoleOff != kNoConsole && in.consoleLen != 0ull && (in.consoleOff > lim || in.consoleLen > lim - in.consoleOff)) { r.reason = kConsoleBeyond; return r; }
-    r.ok = true; r.mapLen = mapLen; r.vramLimit = lim;
-    return r;
-}
-
-// Re-plans with Small-BAR defaults (<= 1 GiB map cap) when Full-BAR was requested on a valid
-// small or partial-ReBAR aperture (kFullBarNotAssigned). All hardware/firmware hazards still fail closed.
-constexpr PlanOut plan_bar0_with_fallback(PlanIn &pin,
-                                          bool *fellBack = nullptr,
-                                          uint32_t *fullRefusalReason = nullptr) {
-    if (fellBack) *fellBack = false;
-    if (fullRefusalReason) *fullRefusalReason = kOk;
-    PlanOut pl = plan_bar0(pin);
-    if (!pl.ok && pin.requireFullBar && pl.reason == kFullBarNotAssigned) {
-        if (fullRefusalReason) *fullRefusalReason = pl.reason;
-        PlanIn fb = pin;
-        fb.mapCap = kMaxBar0Map;
-        fb.requireFullBar = false;
-        PlanOut fpl = plan_bar0(fb);
-        if (fpl.ok) {
-            pin = fb;
-            if (fellBack) *fellBack = true;
-            return fpl;
-        }
-        return fpl;
-    }
-    return pl;
-}
-
-// The address of a memory BAR from its config dword(s): a 64-bit BAR (type bits 2:1 == 10b) takes the next dword as the high half.
 constexpr uint64_t cfg_bar_addr(uint32_t lo, uint32_t hi) {
-    return (((lo & 0x6u) == 0x4u) ? ((uint64_t)hi << 32) : 0ull) | (uint64_t)(lo & ~0xFu);
+    const uint64_t lowAddr = static_cast<uint64_t>(lo & 0xFFFFFFF0u);
+    const bool is64 = ((lo & 0x6u) == 0x4u);
+    return is64 ? (lowAddr | (static_cast<uint64_t>(hi) << 32)) : lowAddr;
 }
 
-// ---- the Resizable BAR capability (PCIe extended capability id 0x15), READ ONLY ------------------------------------------------------------
-// Header dword: id [15:0], version [19:16], next offset [31:20]. Then per BAR an 8-byte entry: capability dword (supported sizes: bit n of [31:4] = 2^(n+20) bytes) and control dword
-// (BAR index [2:0], number of resizable BARs [7:5] (first entry only), current size code [12:8] = 2^(code+20) bytes).
-constexpr uint32_t kExtCapRebar = 0x15u;
-constexpr uint32_t kExtCapStart = 0x100u;
-constexpr uint32_t kMaxRebarEntries = 6u;
-template <class Rd>
-inline bool find_ext_cap(Rd rd, uint32_t id, uint32_t &off) {
-    uint32_t o = kExtCapStart;
-    for (uint32_t n = 0; n < 96u; n++) {                            // a loop in the list ends the walk
-        const uint32_t h = rd(o);
-        if (h == 0u || h == 0xFFFFFFFFu) return false;
-        if ((h & 0xFFFFu) == id) { off = o; return true; }
-        const uint32_t nx = (h >> 20) & 0xFFFu;
-        if (nx < kExtCapStart || (nx & 3u) != 0u || nx == o) return false;
-        o = nx;
-    }
-    return false;
+constexpr bool bar_addr_agree(uint64_t ioAddr, uint64_t cfgAddr) {
+    return ioAddr != 0ull && ioAddr == cfgAddr;
 }
-struct RebarEntry { uint32_t bar; uint32_t capReg; uint32_t ctrlReg; };
-struct Census {
-    bool     found;
-    bool     extReadable;                                           // the first extended dword (0x100) did not read as all-ones
-    uint32_t capOff;
-    uint32_t n;                                                     // entries decoded (0..kMaxRebarEntries)
-    RebarEntry e[kMaxRebarEntries];
-};
-constexpr uint32_t entry_code(uint32_t ctrl) { return (ctrl >> 8) & 0x1Fu; }
-constexpr uint64_t entry_bytes(uint32_t ctrl) { return entry_code(ctrl) < 40u ? (1ull << (20u + entry_code(ctrl))) : 0ull; }
-constexpr uint32_t entry_supported_mask(uint32_t cap) { return cap >> 4; }                // bit k = 2^(k+20) bytes
-template <class Rd>
-inline Census census_read(Rd rd) {
-    Census c {};
-    const uint32_t x100 = rd(kExtCapStart);
-    c.extReadable = x100 != 0xFFFFFFFFu && x100 != rd(0u);          // 0.0.664 (F7): extended space that merely aliases the first 256 bytes (0x100 reads back dword 0) is not readable
-    if (!c.extReadable) return c;
-    if (!find_ext_cap(rd, kExtCapRebar, c.capOff)) return c;
-    c.found = true;
-    const uint32_t ctrl0 = rd(c.capOff + 8u);
-    uint32_t n = (ctrl0 >> 5) & 7u;
-    if (n == 0u) n = 1u;
-    if (n > kMaxRebarEntries) n = kMaxRebarEntries;
-    for (uint32_t i = 0; i < n; i++) {
-        c.e[i].capReg = rd(c.capOff + 4u + 8u * i);
-        c.e[i].ctrlReg = rd(c.capOff + 8u + 8u * i);
-        c.e[i].bar = c.e[i].ctrlReg & 7u;
-    }
-    c.n = n;
-    return c;
+
+constexpr uint64_t entry_bytes(uint32_t ctrlReg) {
+    const uint32_t code = (ctrlReg >> 8) & 0x1Fu;
+    return 1ull << (20u + code);
 }
-// The entry for BAR `bar`, or -1.
-constexpr int census_entry(const Census &c, uint32_t bar) {
-    for (uint32_t i = 0; i < c.n && i < kMaxRebarEntries; i++) if (c.e[i].bar == bar) return (int)i;
+
+constexpr uint32_t entry_supported_mask(uint32_t capReg) {
+    return capReg >> 4;
+}
+
+constexpr uint64_t entry_min_bytes(uint32_t supportedMask) {
+    if (supportedMask == 0u) return 0ull;
+    for (uint32_t code = 0u; code < 28u; ++code) {
+        if ((supportedMask & (1u << code)) != 0u) return 1ull << (20u + code);
+    }
+    return 0ull;
+}
+
+template <class ReadFn>
+inline Census census_read(ReadFn &&rd) {
+    Census out {};
+    const uint32_t d0 = rd(0u);
+    const uint32_t firstExt = rd(0x100u);
+    if (firstExt == 0xFFFFFFFFu || firstExt == d0) {
+        out.extReadable = false;
+        return out;
+    }
+    out.extReadable = true;
+    uint32_t off = 0x100u;
+    for (uint32_t step = 0u; step < 96u; ++step) {
+        if (off < 0x100u || off > 0xFFCu || (off & 3u) != 0u) break;
+        const uint32_t hdr = (step == 0u) ? firstExt : rd(off);
+        if (hdr == 0u || hdr == 0xFFFFFFFFu) break;
+        const uint32_t id   = hdr & 0xFFFFu;
+        const uint32_t next = (hdr >> 20) & 0xFFCu;
+        if (id == kExtCapRebar) {
+            out.found  = true;
+            out.capOff = off;
+            const uint32_t ctrl0 = rd(off + 8u);
+            uint32_t count = (ctrl0 >> 5) & 0x7u;
+            if (count == 0u) count = 1u;
+            if (count > kMaxRebarEntries) count = kMaxRebarEntries;
+            out.n = count;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t eOff = off + 4u + i * 8u;
+                const uint32_t cap  = rd(eOff);
+                const uint32_t ctrl = (i == 0u) ? ctrl0 : rd(eOff + 4u);
+                out.e[i].barIdx  = ctrl & 0x7u;
+                out.e[i].capReg  = cap;
+                out.e[i].ctrlReg = ctrl;
+            }
+            return out;
+        }
+        if (next == 0u || next == off) break;
+        off = next;
+    }
+    return out;
+}
+
+constexpr int census_entry(const Census &c, uint32_t barIdx) {
+    if (!c.found) return -1;
+    for (uint32_t i = 0u; i < c.n && i < kMaxRebarEntries; ++i) {
+        if (c.e[i].barIdx == barIdx) return static_cast<int>(i);
+    }
     return -1;
 }
 
-constexpr uint64_t entry_min_bytes(uint32_t supportedMask) {          // the smallest size the capability offers (0 = none)
-    for (uint32_t k = 0; k < 32u; k++) if ((supportedMask >> k) & 1u) return 1ull << (20u + k);
-    return 0ull;
-}
-// 0.0.664 (F2): a BAR's IOPCIFamily address and its config-space address must be the same (BAR0 had this since 0.0.663; BAR2, the doorbells, now too).
-constexpr bool bar_addr_agree(uint64_t ioAddr, uint64_t cfgAddr) { return ioAddr != 0ull && ioAddr == cfgAddr; }
-
-// ---- the console layout (0.0.664, F5) -------------------------------------------------------------------------------------------------------
-// With the console located inside BAR0: the bring-up region must start at or above console end + the 64 KiB cursor, and no check point (16 bytes each) nor the visible pool [visBase, vramLimit) may
-// overlap the console or its cursor. chooseVramBase can pick vramBase 0 for a console at the top of BAR0; that layout is refused here, before anything is written. Console unknown: nothing to judge.
-constexpr uint64_t kCursorBytes = 64ull << 10;
-constexpr uint64_t kVisAllocOffset = 0x01800000ull;     // gmc_v12_0.cpp kGMCVRAMAllocOffset (static_asserted there): the visible pool starts this far above vramBase
-constexpr bool layout_ok(uint64_t consoleOff, uint64_t consoleLen, uint64_t vramBase, const uint64_t pt[3], uint64_t visBase, uint64_t vramLimit) {
-    if (consoleOff == kNoConsole || consoleLen == 0ull) return true;
-    const uint64_t cEnd = consoleOff + consoleLen + kCursorBytes;
-    if (cEnd < consoleOff) return false;
-    if (vramBase < cEnd) return false;
-    for (int i = 0; i < 3; i++) if (pt[i] < cEnd && pt[i] + 16ull > consoleOff) return false;
-    if (vramLimit > visBase && visBase < cEnd && vramLimit > consoleOff) return false;
-    return true;
-}
-
-// ---- the BAR latch (item 5) ----------------------------------------------------------------------------------------------------------------
-// ioLen 0 = IOPCIFamily published no BAR0. cfgLen 0 = the config-space size is unknown (no readable ReBAR capability). cfgBase 0 = config space has no BAR0 address.
-struct LatchOut { bool have; uint64_t base; uint64_t len; bool conflict; };
-constexpr LatchOut bar0_latch(uint64_t ioBase, uint64_t ioLen, uint64_t cfgBase, uint64_t cfgLen) {
-    LatchOut o { false, 0ull, 0ull, false };
-    const bool io = ioLen != 0ull;
-    const bool cf = cfgBase != 0ull;
-    if (!io && !cf) return o;
-    if (io && !cf) { o.have = true; o.base = ioBase; o.len = ioLen; return o; }                       // no config-space address to compare (unassigned): IOPCIFamily's range stands
-    const uint64_t cl = cfgLen != 0ull ? cfgLen : ioLen;                                              // an unknown config size is judged by IOPCIFamily's
-    if (!io) {                                                                                        // config space has a BAR0 that IOPCIFamily dropped (a BAR it could not size)
-        o.conflict = true;
-        if (cfgLen != 0ull) { o.have = true; o.base = cfgBase; o.len = cfgLen; }                      // a known size is still guarded
+constexpr PlanOut plan_bar0(const PlanIn &in) {
+    PlanOut o {};
+    if (in.mapCap == 0ull)                                  { o.reason = kMapCapZero; return o; }
+    if (in.ioLen == 0ull)                                   { o.reason = kLenZero; return o; }
+    if (!is_pow2(in.ioLen))                                 { o.reason = kLenNotPow2; return o; }
+    if (in.ioLen > kMaxBar0Full)                            { o.reason = kLenTooBig; return o; }
+    if (in.ioAddr == 0ull || in.cfgAddr == 0ull)            { o.reason = kAddrZero; return o; }
+    if (in.ioAddr != in.cfgAddr)                            { o.reason = kAddrMismatch; return o; }
+    if ((in.ioAddr & (in.ioLen - 1ull)) != 0ull)            { o.reason = kAddrMisaligned; return o; }
+    if (in.ioAddr > ~0ull - in.ioLen)                       { o.reason = kAddrWrap; return o; }
+    if (in.barOverlap)                                      { o.reason = kBarOverlap; return o; }
+    if (in.ioLen > 256ull * kMiB && !in.rebarPresent)       { o.reason = kNoRebarCap; return o; }
+    if (in.rebarPresent && in.rebarBytes != in.ioLen)       { o.reason = kRebarMismatch; return o; }
+    if (in.requireFullBar && (in.ioLen <= kMaxBar0Map || in.ioLen < in.vramBytes)) {
+        o.reason = kFullBarNotAssigned;
         return o;
     }
-    if (ioBase != cfgBase || (cfgLen != 0ull && cfgLen != ioLen)) o.conflict = true;
-    const uint64_t b = ioBase < cfgBase ? ioBase : cfgBase;
-    const uint64_t ie = ioBase + ioLen, ce = cfgBase + cl;
-    const uint64_t e = (ie < ioBase || ce < cfgBase) ? ~0ull : (ie > ce ? ie : ce);                   // a wrapping range is read as reaching the top of the address space (guards more, never less)
-    o.have = true; o.base = b; o.len = e - b;
+    if (in.hiReserve > ~0ull - kLimitSlack)                 { o.reason = kVramTooSmall; return o; }
+    const uint64_t totalReserve = in.hiReserve + kLimitSlack;
+    if (in.vramBytes <= totalReserve)                       { o.reason = kVramTooSmall; return o; }
+    const uint64_t vramCap = (in.vramBytes - totalReserve) & ~(kLimitAlign - 1ull);
+    if (vramCap == 0ull)                                    { o.reason = kVramTooSmall; return o; }
+
+    const uint64_t mapLen = in.ioLen < in.mapCap ? in.ioLen : in.mapCap;
+    const uint64_t limit  = mapLen < vramCap ? mapLen : vramCap;
+    if (in.consoleOff != kNoConsole && in.consoleLen != 0ull) {
+        if (in.consoleOff > limit || in.consoleLen > limit - in.consoleOff) {
+            o.reason = kConsoleBeyond;
+            return o;
+        }
+    }
+    o.ok        = true;
+    o.reason    = kOk;
+    o.mapLen    = mapLen;
+    o.vramLimit = limit;
     return o;
 }
 
-// ---- the aperture check points (item 4) ----------------------------------------------------------------------------------------------------
-// vramBase, the middle (64 KiB aligned) and vramLimit - 64 KiB; each has 16 bytes tested, so each must lie inside the mapped window. false = degenerate (refuse).
+constexpr PlanOut plan_bar0_with_fallback(PlanIn &in,
+                                          bool *fellBackOut = nullptr,
+                                          uint32_t *fullRefusalOut = nullptr) {
+    if (fellBackOut) *fellBackOut = false;
+    if (fullRefusalOut) *fullRefusalOut = kOk;
+    const PlanOut full = plan_bar0(in);
+    if (full.ok || !in.requireFullBar) return full;
+    if (fullRefusalOut) *fullRefusalOut = full.reason;
+    if (full.reason != kFullBarNotAssigned) return full;
+    in.requireFullBar = false;
+    in.mapCap = kMaxBar0Map;
+    if (fellBackOut) *fellBackOut = true;
+    return plan_bar0(in);
+}
+
+constexpr uint64_t visible_size(uint64_t vramLimit, uint64_t bar0Size,
+                                uint64_t realVramBytes, uint64_t fallback) {
+    if (vramLimit != 0ull && vramLimit <= realVramBytes) return vramLimit;
+    if (bar0Size != 0ull && bar0Size <= realVramBytes)   return bar0Size;
+    return fallback;
+}
+
+constexpr Pools pool_sizes(uint64_t vramBase, uint64_t allocOff,
+                           uint64_t vramLimit, uint64_t vramBytes, uint64_t hiReserve) {
+    Pools p {};
+    if (vramBase > ~0ull - allocOff) return p;
+    const uint64_t visStart = vramBase + allocOff;
+    p.visBase = visStart;
+    if (vramLimit > visStart) p.visSize = vramLimit - visStart;
+    if (vramBytes > hiReserve) {
+        const uint64_t hiEnd = vramBytes - hiReserve;
+        if (hiEnd > vramLimit) {
+            p.hi     = true;
+            p.hiBase = vramLimit;
+            p.hiSize = hiEnd - vramLimit;
+        }
+    }
+    return p;
+}
+
+constexpr LatchOut bar0_latch(uint64_t ioBase, uint64_t ioLen, uint64_t cfgBase, uint64_t cfgLen) {
+    LatchOut o {};
+    const bool hasIo  = (ioBase != 0ull && ioLen != 0ull);
+    const bool hasCfg = (cfgBase != 0ull && cfgLen != 0ull);
+    if (!hasIo && !hasCfg) {
+        o.conflict = (cfgBase != 0ull && cfgLen == 0ull);
+        return o;
+    }
+    if (hasIo && !hasCfg) {
+        o.have     = true;
+        o.conflict = (cfgBase != 0ull && cfgBase != ioBase);
+        o.base     = ioBase;
+        o.len      = ioLen;
+        return o;
+    }
+    if (!hasIo && hasCfg) {
+        o.have     = true;
+        o.conflict = true;
+        o.base     = cfgBase;
+        o.len      = cfgLen;
+        return o;
+    }
+    o.have     = true;
+    o.conflict = (ioBase != cfgBase || ioLen != cfgLen);
+    const uint64_t lo    = ioBase < cfgBase ? ioBase : cfgBase;
+    const uint64_t ioEnd = (ioBase <= ~0ull - ioLen) ? (ioBase + ioLen) : ~0ull;
+    const uint64_t cfEnd = (cfgBase <= ~0ull - cfgLen) ? (cfgBase + cfgLen) : ~0ull;
+    const uint64_t hi    = ioEnd > cfEnd ? ioEnd : cfEnd;
+    o.base = lo;
+    o.len  = hi - lo;
+    return o;
+}
+
 constexpr bool aperture_points(uint64_t vramBase, uint64_t vramLimit, uint64_t bar0Size, uint64_t out[3]) {
-    if (vramLimit > bar0Size || vramLimit < kApertureTail + 16ull || vramBase > vramLimit - 16ull) return false;
-    const uint64_t top = vramLimit - kApertureTail;
-    const uint64_t mid = (vramBase + ((vramLimit - vramBase) >> 1)) & ~(kLimitAlign - 1ull);
-    if (!(vramBase < mid && mid < top)) return false;
-    out[0] = vramBase; out[1] = mid; out[2] = top;
+    if (vramLimit == 0ull || vramLimit > bar0Size || vramLimit < kLimitAlign) return false;
+    const uint64_t top = vramLimit - kLimitAlign;
+    if (vramBase >= top) return false;
+    const uint64_t mid = (vramBase + (vramLimit - vramBase) / 2ull) & ~(kLimitAlign - 1ull);
+    if (mid <= vramBase || mid >= top) return false;
+    out[0] = vramBase;
+    out[1] = mid;
+    out[2] = top;
     return true;
 }
 
-// Full-BAR multi-point aperture check boundaries (4..28 GiB straddle points strictly inside (vramBase, top)
-// and below both vramLimit and valid VRAM vramBytes). Returns 0 for small BARs (<= 1 GiB).
-constexpr uint32_t kMaxExtraAperturePoints = 16u;
-constexpr uint32_t aperture_boundary_points(uint64_t vramBase, uint64_t vramLimit, uint64_t bar0Size,
-                                            uint64_t vramBytes, uint64_t out[kMaxExtraAperturePoints]) {
-    if (!out || vramLimit <= kMaxBar0Map || vramLimit > bar0Size) return 0u;
+constexpr uint32_t aperture_boundary_points(uint64_t vramBase, uint64_t vramLimit,
+                                            uint64_t bar0Size, uint64_t vramBytes,
+                                            uint64_t out[kMaxExtraAperturePoints]) {
+    if (!is_full_bar_aperture(bar0Size, vramLimit)) return 0u;
     if (vramBytes != 0ull && vramLimit > vramBytes) return 0u;
-    if (vramLimit < kApertureTail + 16ull || vramBase > vramLimit - 16ull) return 0u;
-    const uint64_t topPt = vramLimit - kApertureTail;
     uint32_t n = 0u;
-    for (uint64_t g = 4ull; g <= 28ull && n < kMaxExtraAperturePoints; g += 4ull) {
-        const uint64_t pair[2] = { g * kGiB - kApertureTail, g * kGiB };
-        for (uint32_t j = 0; j < 2u && n < kMaxExtraAperturePoints; j++) {
-            const uint64_t p = pair[j];
-            if (p > vramBase && p < topPt && p <= vramLimit - 16ull && (vramBytes == 0ull || p <= vramBytes - 16ull))
-                out[n++] = p;
+    for (uint64_t g = 4ull; g <= 28ull; g += 4ull) {
+        const uint64_t boundary = g * kGiB;
+        if (boundary + kLimitAlign > vramLimit) break;
+        const uint64_t below = boundary - kLimitAlign;
+        if (below > vramBase && n + 2u <= kMaxExtraAperturePoints) {
+            out[n++] = below;
+            out[n++] = boundary;
         }
     }
     return n;
 }
+
 constexpr bool layout_points_clear_console(uint64_t consoleOff, uint64_t consoleLen,
-                                           const uint64_t *pts, uint32_t npts) {
-    if (consoleOff == kNoConsole || consoleLen == 0ull) return true;
+                                           const uint64_t *pts, uint32_t nPts) {
+    if (consoleOff == kNoConsole || consoleLen == 0ull || pts == nullptr) return true;
     if (consoleLen > ~0ull - kCursorBytes || consoleOff > ~0ull - (consoleLen + kCursorBytes)) return false;
-    const uint64_t consEnd = consoleOff + consoleLen + kCursorBytes;
-    for (uint32_t i = 0; i < npts; i++) {
-        if (pts[i] > ~0ull - 16ull) return false;
-        if (pts[i] < consEnd && pts[i] + 16ull > consoleOff) return false;
+    const uint64_t cEnd = consoleOff + consoleLen + kCursorBytes;
+    for (uint32_t i = 0u; i < nPts; ++i) {
+        if (ranges_overlap_64(pts[i], kLimitAlign, consoleOff, cEnd - consoleOff)) return false;
     }
     return true;
 }
 
-// Overflow-safe 64-bit check that [fbPhys, fbPhys + fbLen) lies inside [bar0Phys, bar0Phys + bar0Bound).
-// Never guesses a console offset when fbPhys is outside the active BAR0.
-constexpr bool console_in_bar0(uint64_t bar0Phys, uint64_t bar0Bound, uint64_t fbPhys, uint64_t fbLen,
-                               uint64_t *offOut = nullptr) {
-    if (offOut) *offOut = kNoConsole;
-    if (bar0Phys == 0ull || bar0Bound == 0ull || fbPhys == 0ull || fbLen == 0ull) return false;
-    if (bar0Bound > ~0ull - bar0Phys) return false;
+constexpr bool layout_ok(uint64_t consoleOff, uint64_t consoleLen,
+                         uint64_t vramBase, const uint64_t pts[3],
+                         uint64_t visStart, uint64_t vramLimit) {
+    if (consoleOff == kNoConsole || consoleLen == 0ull) return true;
+    if (consoleLen > ~0ull - kCursorBytes || consoleOff > ~0ull - (consoleLen + kCursorBytes)) return false;
+    const uint64_t cEnd = consoleOff + consoleLen + kCursorBytes;
+    if (consoleOff + consoleLen > vramLimit) return false;
+    // Console + cursor must not overlap [vramBase, vramBase + kVisAllocOffset) or [visStart, vramLimit).
+    if (vramBase >= consoleOff && vramBase < cEnd) return false;
+    if (vramBase < consoleOff && vramBase + kVisAllocOffset > consoleOff) return false;
+    if (visStart < vramLimit && ranges_overlap_64(visStart, vramLimit - visStart, consoleOff, cEnd - consoleOff)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (ranges_overlap_64(pts[i], kLimitAlign, consoleOff, cEnd - consoleOff)) return false;
+    }
+    return true;
+}
+
+constexpr bool console_in_bar0(uint64_t bar0Phys, uint64_t bar0ValidLen,
+                               uint64_t fbPhys, uint64_t fbLen, uint64_t *outOff) {
+    if (outOff) *outOff = kNoConsole;
+    if (bar0Phys == 0ull || bar0ValidLen == 0ull || fbLen == 0ull) return false;
+    if (bar0Phys > ~0ull - bar0ValidLen) return false;
     if (fbPhys < bar0Phys) return false;
     const uint64_t off = fbPhys - bar0Phys;
-    if (off > bar0Bound || fbLen > bar0Bound - off) return false;
-    if (offOut) *offOut = off;
+    if (off > bar0ValidLen || fbLen > bar0ValidLen - off) return false;
+    if (outOff) *outOff = off;
     return true;
 }
 
-// Strict 64-bit boundary check for userspace CPU BAR0 mapping of a visible VRAM BO.
-// Ensures full 16 GiB BAR mapping never opens console, cursor, bring-up, FW tail / Apple carve,
-// or the invalid tail [vramBytes, bar0Size) to CPU mappings.
-constexpr bool cpu_map_vram_ok(uint64_t mc, uint64_t size, uint64_t vramStart,
-                               uint64_t vramBase, uint64_t visAllocOff,
-                               uint64_t vramLimit, uint64_t bar0Size,
-                               uint64_t bar0Phys, uint64_t vramBytes,
-                               uint64_t *physOut = nullptr) {
-    if (physOut) *physOut = 0ull;
-    if (size == 0ull || bar0Phys == 0ull || bar0Size == 0ull || vramLimit == 0ull) return false;
-    if (mc < vramStart || vramBase > ~0ull - visAllocOff) return false;
-    const uint64_t off = mc - vramStart;
-    const uint64_t floor = vramBase + visAllocOff;
-    uint64_t ceil = bar0Size < vramLimit ? bar0Size : vramLimit;
-    if (vramBytes != 0ull && vramBytes < ceil) ceil = vramBytes;
-    if (floor >= ceil) return false;
-    if (off < floor || off > ceil || size > ceil - off) return false;
-    if (bar0Phys > ~0ull - off) return false;
-    const uint64_t phys = bar0Phys + off;
-    if (phys > ~0ull - size) return false;
-    if (physOut) *physOut = phys;
-    return true;
-}
-
-// Overflow-safe visible-VRAM range check for kernel allocations (bounded by bar0Size, vramLimit, vramBytes).
-constexpr bool vis_vram_range_ok(uint64_t gpuVa, uint64_t size, uint64_t vramStart,
-                                 uint64_t vramLimit, uint64_t bar0Size, uint64_t vramBytes) {
-    if (size == 0ull || gpuVa < vramStart) return false;
-    const uint64_t off = gpuVa - vramStart;
+constexpr bool vis_vram_range_ok(uint64_t mcAddr, uint64_t size,
+                                 uint64_t vramStart, uint64_t vramLimit,
+                                 uint64_t bar0Size, uint64_t vramBytes) {
+    if (size == 0ull || mcAddr < vramStart) return false;
+    const uint64_t off = mcAddr - vramStart;
     uint64_t ceil = bar0Size;
     if (vramLimit != 0ull && vramLimit < ceil) ceil = vramLimit;
     if (vramBytes != 0ull && vramBytes < ceil) ceil = vramBytes;
+    if (ceil == 0ull) return false;
     return off <= ceil && size <= ceil - off;
 }
 
-// ---- the allocator sizes (item 3) ----------------------------------------------------------------------------------------------------------
-// gmc_mc_init: the CPU-visible size is vramLimit when set (never the 256 MiB fallback because a BAR exceeds VRAM); a context without vramLimit keeps the 0.0.662 rule.
-constexpr uint64_t visible_size(uint64_t vramLimit, uint64_t bar0Size, uint64_t realVram, uint64_t fallback) {
-    if (vramLimit > 0ull && (realVram == 0ull || vramLimit <= realVram)) return vramLimit;
-    if (bar0Size > 0ull && (realVram == 0ull || bar0Size <= realVram)) return bar0Size;
-    return fallback;
-}
-struct Pools { uint64_t visBase; uint64_t visSize; bool hi; uint64_t hiBase; uint64_t hiSize; };
-// gmc_vram_alloc_init: the visible pool is [vramBase + allocOff, vramLimit); the hi pool is [vramLimit, vramBytes - hiReserve) when there is room.
-constexpr Pools pool_sizes(uint64_t vramBase, uint64_t allocOff, uint64_t vramLimit, uint64_t vramBytes, uint64_t hiReserve) {
-    Pools p { 0ull, 0ull, false, 0ull, 0ull };
-    if (vramBase > ~0ull - allocOff) return p;
-    p.visBase = vramBase + allocOff;
-    if (vramLimit > p.visBase) p.visSize = vramLimit - p.visBase;
-    if (vramLimit <= ~0ull - hiReserve && vramBytes > vramLimit + hiReserve) { p.hi = true; p.hiBase = vramLimit; p.hiSize = vramBytes - hiReserve - vramLimit; }
-    return p;
+constexpr bool cpu_map_vram_ok(uint64_t mcAddr, uint64_t size,
+                               uint64_t vramStart, uint64_t vramBase, uint64_t allocOff,
+                               uint64_t vramLimit, uint64_t bar0Size, uint64_t bar0Phys,
+                               uint64_t vramBytes, uint64_t *outPhys) {
+    if (outPhys) *outPhys = 0ull;
+    if (size == 0ull || bar0Phys == 0ull || mcAddr < vramStart) return false;
+    if (vramBase > ~0ull - allocOff) return false;
+    const uint64_t visFloor = vramBase + allocOff;
+    const uint64_t off = mcAddr - vramStart;
+    if (off < visFloor) return false;
+    if (!vis_vram_range_ok(mcAddr, size, vramStart, vramLimit, bar0Size, vramBytes)) return false;
+    if (bar0Phys > ~0ull - off || (bar0Phys + off) > ~0ull - size) return false;
+    if (outPhys) *outPhys = bar0Phys + off;
+    return true;
 }
 
 } // namespace rdna4rebar

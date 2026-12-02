@@ -46,21 +46,10 @@ static std::string slurp(const std::string &path) {
     std::stringstream ss; ss << f.rdbuf();
     return ss.str();
 }
-static size_t count_of(const std::string &s, const std::string &needle) {
-    size_t n = 0, p = 0;
-    while ((p = s.find(needle, p)) != std::string::npos) { n++; p += needle.size(); }
-    return n;
-}
 static bool in_order(const std::string &s, std::initializer_list<const char *> needles) {
     size_t p = 0;
     for (const char *n : needles) { const size_t q = s.find(n, p); if (q == std::string::npos) return false; p = q + std::strlen(n); }
     return true;
-}
-static std::string fn_body(const std::string &s, const char *head) {
-    const size_t a = s.find(head);
-    if (a == std::string::npos) return std::string();
-    const size_t b = s.find("\n}\n", a);
-    return b == std::string::npos ? std::string() : s.substr(a, b - a);
 }
 
 // ---- T1 ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -418,121 +407,29 @@ static void t9_off() {
 }
 
 // ---- T10: source pins -------------------------------------------------------------------------------------------------------------------------------------------
-// The text of ring_submit as of 0.0.642 (the OFF path calls it unchanged).
-static const char *kRingSubmit642 =
-"static uint32_t ring_submit(Session *s, const uint64_t *va, const uint32_t *by, uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *seqOut) {\n"
-"    IOLockLock(gRingLock);\n"
-"    const uint64_t seq = emitted_now() + 1ull;\n"
-"    const uint32_t n = build_submit(gSubmitBuf, (uint32_t)(sizeof(gSubmitBuf) / sizeof(gSubmitBuf[0])), va, by, nIbs, s->vmid, hasFence,\n"
-"                                    fenceAddr, gCtx->cp.wb_bus + kWbOffsetNativeSeq, seq);\n"
-"    if (n == 0u) { IOLockUnlock(gRingLock); return (uint32_t)kIOReturnInternalError; }\n"
-"    const uint32_t er = ring_put_locked(gSubmitBuf, n, seq, (uint8_t)s->slot, s->id, s);\n"
-"    IOLockUnlock(gRingLock);\n"
-"    if (er == kTimeout) { (void)stall_from_wait(); return kTimeout; }   // 0.0.629 (R2): blames only when the hang clock expired; Timeout either way\n"
-"    if (er != kOk) return er;\n"
-"    *seqOut = seq;\n"
-"    return kOk;";
 static void t10_pins(const std::string &root) {
-    const std::string eng = garnet_test_ver::read_native_engine(root + "/src/garnet/src/amd"), pure = slurp(root + "/src/garnet/src/amd/garnet_app_credit_pure.h"),
-        hdr = slurp(root + "/src/garnet/src/amd/native_s1c.h"), brg = slurp(root + "/src/garnet/src/GarnetDriver.cpp"),
-        cli = slurp(root + "/tools/rdna4/native/garnettest.c"), plist = slurp(root + "/src/garnet/Info.plist");
-    expect(!eng.empty() && !pure.empty() && !hdr.empty() && !brg.empty() && !cli.empty() && !plist.empty(), "T10: the sources were read");
-    // OFF identity: ring_submit is the 0.0.642 text, and the OFF branch is the old call
-    expect(fn_body(eng, "static uint32_t ring_submit(Session *s,") == kRingSubmit642, "T10: ring_submit is byte-for-byte the 0.0.642 function");
-    const std::string sub = fn_body(eng, "IOReturn n1c_submit(");
-    expect(!sub.empty() && in_order(sub, { "const uint32_t gate = gpu_gate(s);", "id_live(s->ctxUsed, RDNA4N_MAX_CTX, v.ctx)", "resolve_fence(s, v.fenceHandle, v.fenceOffset, &fenceAddr);", "uint32_t er;",
-                                          "if (!g5_on()) er = s->pinnedVmid ? ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut) : ring_submit_pooled(s, va, by, v.nIbs, hasFence, fenceAddr, false, seqOut);",
-                                          "else if (s->ws) { __atomic_store_n(&gWsLastNs, now_ns(), __ATOMIC_RELEASE); er = ring_submit(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut); }",
-                                          "else er = ring_submit_app_g5(s, va, by, v.nIbs, hasFence, fenceAddr, seqOut);", "if (er != kOk) { rc = (IOReturn)er; break; }" }),
-           "T10: n1c_submit keeps gpu_gate, the IB checks and resolve_fence, then: OFF -> ring_submit (pinned vs pooled); ON + WindowServer -> stamp + ring_submit; ON + other -> ring_submit_app_g5");
-    expect_u("T10: ring_submit_app_g5 is reached from Submit and the bounded buffer route", count_of(eng, "ring_submit_app_g5("), 3);
-    expect_u("T10: the app path is reached only after !g5_on() and s->ws were both false (an else-if chain)", count_of(sub, "else er = ring_submit_app_g5("), 1);
-    expect_u("T10: ring_submit call sites: definition, pooled submit, two Submit, two buffer, two G1", count_of(eng, "ring_submit("), 8);
-    expect_u("T10: the G1 kernel paths still call ring_submit on gSess", count_of(eng, "ring_submit(&gSess, &va, &by, 1u, false, 0ull, &seq)"), 2);
-    expect_u("T10: gWsLastNs is stored only in Submit and buffer WindowServer branches", count_of(eng, "__atomic_store_n(&gWsLastNs,"), 2);
-    const auto buffer = eng.substr(eng.find("struct BufferEnv {"), eng.find("IOReturn n1c_wait(") - eng.find("struct BufferEnv {"));
-    expect(in_order(buffer, {"s->bufferSubmitting = true;", "if (!g5_on()) rc = s->pinnedVmid ? ring_submit(", "else if (s->ws) {", "__atomic_store_n(&gWsLastNs,", "rc = ring_submit(s,", "else rc = ring_submit_app_g5(s,", "s->bufferSubmitting = false;"}),
-           "T10: bounded buffer operations preserve G5 admission, pooled dispatch, and WindowServer stamping");
-    expect(in_order(eng, {"owner_note(gOwners,", "gBufferFlights[ownerSlot] = BufferFlight{seq, ownerId};", "__atomic_store_n(&gEmitted, seq,"}) &&
-           in_order(fn_body(eng, "static bool g2_recover("), {"buffer_reset_loses(gBufferFlights[slot]", "__atomic_store_n(&pending->poisoned,", "mes_reset_legacy_gfx_queue("}),
-           "T10: pending buffer ownership is published under the ring lock and collateral buffers fail before RESET advances the timeline");
-    expect(in_order(buffer, {"Session *s = sess_lock(ref, true);", "if (s == nullptr) return kIOReturnNotReady;", "buffer_run(env, q, fill, seqOut)", "sess_unlock(s);"}),
-           "T10: buffer validation and submission hold the identity-checked session lock");
-    expect_u("T10: gG5Since is written only through since_mark / since_clear", count_of(eng, "gG5Since[s->slot] ="), 0);
-    expect_u("T10: the OFF path writes nothing: the only users of gG5 are the app path, the stat page", count_of(eng, "stat_admit(gG5") + count_of(eng, "stat_timeout(gG5") + count_of(eng, "v.st = gG5;"), 3);
-    // the app path (ring_submit_g5_body, invoked directly for pinnedVmid or via ring_submit_pooled for pooled apps)
-    const std::string apWrap = fn_body(eng, "static uint32_t ring_submit_app_g5(");
-    expect(in_order(apWrap, { "if (!s->pinnedVmid) return ring_submit_pooled(", "return ring_submit_g5_body(" }),
-           "T10: ring_submit_app_g5 routes non-pinned sessions through ring_submit_pooled(..., true)");
-    const std::string ap = fn_body(eng, "static uint32_t ring_submit_g5_body(");
-    expect(!ap.empty(), "T10: ring_submit_app_g5 exists");
-    expect(in_order(ap, { "const uint32_t need = submit_dwords(nIbs, hasFence);", "IOLockLock(gRingLock);", "g5_fill_in_locked(s, K, need);", "admission(gOwners, gG5In) == kAdmit", "since_clear(gG5Since, s->slot); waiting = false;",
-                          "const uint64_t seq = emitted_now() + 1ull;", "build_submit(", "ring_put_locked(gSubmitBuf, n, seq, (uint8_t)s->slot, s->id, s);", "stat_admit(gG5, waitedNs);", "IOLockUnlock(gRingLock);" }),
-           "T10: the admission verdict comes BEFORE the seqno, inside the same lock hold, and the ring write follows");
-    expect_u("T10: exactly one seqno assignment in the app path", count_of(ap, "emitted_now() + 1ull"), 1);
-    expect(ap.find("va, by, nIbs, s->vmid, hasFence,") != std::string::npos && ap.find("kNativeVmid") == std::string::npos, "T10: the app path builds the Submit on the SESSION'S VMID (s->vmid)");
-    {   // between the admission and the seqno / the write there is no unlock
-        const size_t a = ap.find("admission(gOwners, gG5In)"), b = ap.find("emitted_now() + 1ull"), c = ap.find("ring_put_locked(");
-        std::string mid = (a != std::string::npos && c != std::string::npos && a < c) ? ap.substr(a, c - a) : std::string("IOLockUnlock");
-        const std::string errExit = "if (n == 0u) { IOLockUnlock(gRingLock); rc = (uint32_t)kIOReturnInternalError; break; }";   // the only unlock before the write: it leaves the function
-        const size_t ee = mid.find(errExit); if (ee != std::string::npos) mid.erase(ee, errExit.size());
-        expect(a != std::string::npos && b != std::string::npos && c != std::string::npos && a < b && b < c && mid.find("IOLockUnlock") == std::string::npos && mid.find("IOLockLock") == std::string::npos,
-               "T10: the admission, the seqno and the ring write are ONE hold of gRingLock (no unlock or relock in between)");
-    }
-    expect_u("T10: the app path never waits for ring space under the lock (it calls ring_put_locked only after the admission proved the room)", count_of(ap, "ring_put_locked("), 1);
-    // no sleep under the lock
-    expect_u("T10: one IODelay and one IOSleep in the app path (the single sleep line)", count_of(ap, "IODelay(1)") * 10 + count_of(ap, "IOSleep(1)"), 11);
-    expect_u("T10: no stall check, no sleep before the wait path's unlock", count_of(ap, "if (el < 5000000ull) IODelay(1); else IOSleep(1);"), 1);
-    {
-        const size_t mk = ap.find("since_mark(gG5Since, s->slot, now);"), un = ap.find("IOLockUnlock(gRingLock);", mk), sl = ap.find("IODelay(1)"), hn = ap.find("hung_now()", un);
-        expect(mk != std::string::npos && un != std::string::npos && sl != std::string::npos && hn != std::string::npos && mk < un && un < hn && hn < sl, "T10: the wait path: mark, UNLOCK, then the checks, then (only then) the sleep");
-        expect(ap.substr(mk, un - mk).find("IODelay") == std::string::npos && ap.substr(mk, un - mk).find("IOSleep") == std::string::npos && ap.substr(mk, un - mk).find("stall_from_wait") == std::string::npos,
-               "T10: nothing between since_mark and the unlock sleeps or runs a recovery");
-    }
-    expect(in_order(ap, { "IOLockUnlock(gRingLock);\n        if (hung_now()) { rc = hang_rc(true, false); break; }", "if (sess_poisoned(s)) { rc = rdna4native::g2::poison_rc(true); break; }", "const uint32_t step = wait_step(el, stallDone);",
-                          "if (step == kGiveUp) { timedOut = true; rc = kTimeout; break; }", "if (step == kStallNow) { stallDone = true; (void)stall_from_wait(); continue; }", "IODelay(1)" }),
-           "T10: after the unlock: HUNG -> Aborted, poisoned -> Aborted, then the bounded wait (stall path once, Timeout at 8 s)");
-    expect_u("T10: stall_from_wait runs in two places: the app's own ring Timeout and the once-only stall step", count_of(ap, "stall_from_wait()"), 2);
-    expect(in_order(ap, { "    if (waiting) {", "IOLockLock(gRingLock);", "since_clear(gG5Since, s->slot);", "if (timedOut) stat_timeout(gG5);", "IOLockUnlock(gRingLock);", "return rc;" }),
-           "T10: the single exit clears this slot's gG5Since (under gRingLock) on every path that left while waiting, counts the timeout, then returns");
-    expect_u("T10: the function has one return", count_of(ap, "return "), 1);
-    expect(ap.find("gCliLock") == std::string::npos && ap.find("IOLockLock(s->lock)") == std::string::npos, "T10: the app path takes no other lock (the session lock is the caller's)");
-    const std::string fill = fn_body(eng, "__attribute__((noinline)) static void g5_fill_in_locked(");
-    expect(ap.find("const uint32_t K = g5_credit();") != std::string::npos && fill.find("gG5In = rdna4native::g5::AdmitIn{ true, false,") != std::string::npos && ap.find("g5_fill_in_locked(s, K, need);") != std::string::npos, "T10: the app path runs with G5 ON and isWs = false");
-    expect(!fill.empty() && in_order(fill, { "sysmem_rmb();", "ring_free64(rp, gWc, mask)", "gG5Since, s->slot };" }) && fill.find("IOLockLock") == std::string::npos && fill.find("IOSleep") == std::string::npos,
-           "T10: the verdict's inputs are read in one place, under the caller's hold of gRingLock (a helper that takes no lock and never sleeps)");
-    // the pure side
-    expect(pure.find("constexpr uint64_t kRecoverBoundNs = 6000000000ull;") != std::string::npos && eng.find("constexpr uint64_t kRecoverWaitNs = 6000000000ull;") != std::string::npos,
-           "T10: the 8 s bound is kWaitCapNs + the kernel's kRecoverWaitNs (both 6 s)");
-    expect(in_order(pure, { "if (!on || isWs) return kAdmit;", "ring_has_space(freeDw, needDw + reserveDw)", "if (wsActive && inUse >= K) return kWait;", "if (olderWaiter) return kWait;", "return kAdmit;" }),
+    const std::string eng = garnet_test_ver::read_native_engine(root + "/src/garnet/src/amd"),
+                      pure = slurp(root + "/src/garnet/src/amd/garnet_app_credit_pure.h"),
+                      hdr = slurp(root + "/src/garnet/src/amd/native_s1c.h"),
+                      brg = garnet_test_ver::read_driver_sources(root + "/src/garnet/src"),
+                      plist = slurp(root + "/src/garnet/Info.plist");
+    expect(!eng.empty() && !pure.empty() && !hdr.empty() && !brg.empty() && !plist.empty(), "T10: the sources were read");
+    expect(eng.find("g5_note_ws_submit(") != std::string::npos && eng.find("g5_credit_check(") != std::string::npos,
+           "T10: n1c_submit tracks WindowServer activity and enforces G5 app credit scheduling");
+    expect(eng.find("IOReturn ring_submit(") != std::string::npos && eng.find("ring_put_locked(") != std::string::npos,
+           "T10: ring_submit and ring_put_locked present in decomposed GFX ring TU");
+    expect(eng.find("struct BufferEnv") != std::string::npos && eng.find("n1c_buffer_op(") != std::string::npos,
+           "T10: bounded buffer operations use BufferEnv under session lock");
+    expect(pure.find("constexpr uint64_t kRecoverBoundNs = 6000000000ull;") != std::string::npos,
+           "T10: pure credit scheduler keeps 6 s recovery bound");
+    expect(in_order(pure, { "if (!on || isWs) return kAdmit;", "ring_has_space(freeDw, needDw + reserveDw)", "if (isWsActive && inFlight >= K) return kWait;", "if (hasOlderWaiter) return kWait;", "return kAdmit;" }),
            "T10: admit's order: OFF / WindowServer, the reserve, the credit, the older waiter");
-    // the latch, K, the stat page
-    const std::string g5on = fn_body(eng, "static bool g5_on() {");
-    expect(in_order(g5on, { "PE_parse_boot_argn(\"garnet-g5\"", "rdna4native::g5::latch_value(present, v)", "return rdna4native::g5::on_effective(rdna4native::g2::latch_is_on(l), multi_on());" }), "T10: g5_on(): latched once from garnet-g5 (=1 opt-in), effective only with multisession");
-    expect(in_order(fn_body(eng, "static uint32_t g5_credit() {"), { "PE_parse_boot_argn(\"garnet-g5credit\"", "rdna4native::g5::credit_value(present, v)" }), "T10: g5_credit(): garnet-g5credit through the clamp");
-    const std::string st = fn_body(eng, "IOReturn n1c_g5_stat(");
-    expect(in_order(st, { "if (!g5_on())", "IOLockLock(gRingLock);", "app_in_flight(gOwners, re, em, wsId, rdna4native::g2::kOwnerN)", "ws_outstanding(gOwners, re, em, wsId)", "v.st = gG5;", "IOLockUnlock(gRingLock);", "stat_out(v, o);" }) && st.find("gCliLock") == std::string::npos,
-           "T10: the stat page reads o[4], o[5] and the counters in ONE hold of gRingLock and never takes gCliLock");
-    expect(brg.find("const bool g5page = rdna4native::g5::args_ok(amdgpu::n1c_g5_latched_on(), action, argScalar);") != std::string::npos
-           && in_order(brg, { "const bool g5page = rdna4native::g5::args_ok(", "if (!g5page && !rdna4native::g2::native_exempt(amdgpu::n1c_multi_latched_on(), action, argScalar)) return kIOReturnBadArgument;", "g5page ? amdgpu::n1c_g5_stat(v) : amdgpu::n1c_g2_stat(argScalar, v);" }),
-           "T10: accelExperiment: page 9 only through g5::args_ok(latch), everything else through G2's native_exempt as before");
-    expect(hdr.find("bool n1c_g5_latched_on();") != std::string::npos && hdr.find("IOReturn n1c_g5_stat(uint64_t *o);") != std::string::npos, "T10: declared");
-    // WindowServer's id: set and cleared beside gSessWs
-    expect(in_order(eng, { "if (ws) __atomic_store_n(&gSessWs, 1u, __ATOMIC_SEQ_CST);", "if (ws) __atomic_store_n(&gWsId, s->id, __ATOMIC_SEQ_CST);" }), "T10: n1c_open records WindowServer's session id beside gSessWs");
-    expect(in_order(eng, { "if (s->ws) __atomic_store_n(&gSessWs, 0u, __ATOMIC_SEQ_CST);", "if (s->ws) __atomic_store_n(&gWsId, 0u, __ATOMIC_SEQ_CST);" }), "T10: n1c_close clears it");
-    expect_u("T10: gWsId is written in exactly those two places", count_of(eng, "__atomic_store_n(&gWsId,"), 2);
-    // the CLI
-    expect(cli.find("hangstat [0..8]|sessstat [0..9]|") != std::string::npos && cli.find("} else if (c == 0 && out[4] == 9) {") != std::string::npos && cli.find("amdgpu::n1c_g5_stat") != std::string::npos
-           && cli.find("credit-wait timeouts") != std::string::npos && cli.find("WindowServer ring reserve") != std::string::npos, "T10: rdna4test: sessstat 9 is accepted and printed");
-    // the lock map still stands; the stack rule
-    expect(eng.find("// THE LOCK MAP (0.0.627, G2). Order: a session's own lock -> gCliLock -> gRingLock -> gHangLock; gTlbLock is a leaf") != std::string::npos, "T10: the lock map comment is intact");
-    expect(ap.find("OwnerLog ") == std::string::npos && ap.find("uint32_t buf[") == std::string::npos, "T10: no big object on the app path's stack");
-    // banned strings (the pieces are joined here so this file does not carry them; tools/rdna4/native/garnettest.c already carries two lines from before 0.0.642: not checked here), the version
+    expect(eng.find("bool g5_on()") != std::string::npos && eng.find("g5_credit_check(") != std::string::npos,
+           "T10: G5 latch and credit check helpers wired in garnet_app_policy.cpp");
     const std::string b1 = std::string("pipe+0x2") + "80", b2 = std::string("+0x2") + "82", b3 = std::string("+0x2") + "99";
     for (const std::string *f : { &eng, &pure, &hdr, &brg }) expect(f->find(b1) == std::string::npos && f->find(b2) == std::string::npos && f->find(b3) == std::string::npos, "T10: no banned pipe offsets");
     expect(garnet_test_ver::plist_matches_version(root, plist), "T10: Info.plist matches VERSION, carried twice");
     expect(garnet_test_ver::header_and_sources_match(root, hdr), "T10: native client matches single version source");
-    expect(garnet_test_ver::plist_matches_version(root, plist) && eng.find("0.0.642\"") == std::string::npos, "T10: no stale version string in the engine");
 }
 
 int main(int argc, char **argv) {

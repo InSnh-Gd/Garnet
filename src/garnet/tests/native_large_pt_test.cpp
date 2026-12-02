@@ -311,10 +311,13 @@ static void l6_pins(const std::string &root) {
     expect(eng.find("pt_map_tx(s->rootPa, vaCanon") != std::string::npos, "GemVa MAP wired to pt_map_tx with canonicalized VA");
     expect(eng.find("pt_map_pages_tx(s->rootPa, vaCanon") != std::string::npos || eng.find("pt_map_pages_tx(s->rootPa, vaCanon") != std::string::npos, "GemVa/import wired to pt_map_pages_tx with canonicalized VA");
     expect(eng.find("va_canonicalize(q.stripped)") != std::string::npos, "GemVa canonicalizes q.stripped (strict canonical check kept)");
-    expect(eng.find("va_canonicalize(c.gpuStripped)") != std::string::npos, "import canonicalizes c.gpuStripped");
-    expect(eng.find("struct PtSnap { uint32_t nblk; uint32_t pagesInBlk; uint32_t ptPages; }") != std::string::npos, "PtSnap simplified (no gPtN/gPtFreeN)");
-    expect(eng.find("for (uint32_t e = 0; e < 512u; e++) wr(pa, e, 0ull)") != std::string::npos, "rollback scrubs old partial-block tail");
-    expect(eng.find("mem.rollback(snap, s->rootPa, kBufferIbVa, 1)") != std::string::npos, "BufferEnv::prepare is transactional (reserve reclaim)");
+    expect(eng.find("va_canonicalize(chk.gpuStripped)") != std::string::npos, "import canonicalizes chk.gpuStripped");
+    expect(eng.find("struct PtSnap {") != std::string::npos &&
+           eng.find("uint32_t nblk") != std::string::npos &&
+           eng.find("uint32_t pagesInBlk") != std::string::npos &&
+           eng.find("uint32_t ptPages") != std::string::npos, "PtSnap carries block/page watermark without global counts");
+    expect(eng.find("for (uint32_t e = 0u; e < 512u; e++) wr(pa, e, 0ull)") != std::string::npos, "rollback scrubs old partial-block tail");
+    expect(eng.find("mem.rollback(snap, s->rootPa, kBufferIbVa, 1ull)") != std::string::npos, "BufferEnv::prepare is transactional (reserve reclaim)");
 }
 
 // Production-form coverage: the kernel receives canonical VAs from userspace, gemva_check

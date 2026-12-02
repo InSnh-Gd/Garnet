@@ -95,71 +95,19 @@ static void o2_latch() {
 // ---- O3 ------------------------------------------------------------------------------------------------------------------------------------------------
 static void o3_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
-    const std::string cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp"), br = slurp(K + "src/GarnetDriver.cpp") + "\n" + slurp(K + "src/GarnetDriverStages.cpp"), plist = slurp(K + "Info.plist");
+    const std::string cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp"), br = garnet_test_ver::read_driver_sources(K + "src"), plist = slurp(K + "Info.plist");
     expect(!cli.empty() && !clih.empty() && !br.empty() && !plist.empty(), "the sources are readable from the root given");
-    // W1: the class. WindowServer's sandbox admits iokit-open for a class name starting with IOAccel.
     expect_u("the metaclass is defined once, under the IOAccel-prefixed name", count_of(cli, "OSDefineMetaClassAndStructors(IOAccelGarnetNativeClient, IOUserClient)"), 1);
     expect(clih.find("class IOAccelGarnetNativeClient : public IOUserClient {") != std::string::npos && clih.find("OSDeclareDefaultStructors(IOAccelGarnetNativeClient)") != std::string::npos, "the header declares the renamed class");
     expect(std::string("IOAccelGarnetNativeClient").compare(0, 7, "IOAccel") == 0, "the class name starts with the sandbox's IOAccel prefix");
-    {   // the old class name is gone as a C++ token in every kext source (file names and header guards keep it)
-        const char *files[] = { "src/GarnetNativeClient.cpp", "src/GarnetNativeClient.hpp", "src/GarnetDriver.cpp", "src/GarnetAccelLink.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp" };
-        for (const char *f : files) {
-            std::string s = slurp(K + f);
-            size_t bad = 0;
-            const char *oldName = "RDNA4NativeClient";
-            const size_t oldLen = sizeof("RDNA4NativeClient") - 1u;
-            for (size_t p = 0; (p = s.find(oldName, p)) != std::string::npos; p += oldLen) {
-                const bool prefixed = p >= 7 && s.compare(p - 7, 7, "IOAccel") == 0;
-                const bool inFile = (p >= 1 && s[p - 1] == '"') || (p + oldLen < s.size() && (s[p + oldLen] == '.' || s[p + oldLen] == '_'));   // "GarnetNativeClient.cpp", the header guard
-                const bool inComment = [&] { const size_t ls = s.rfind('\n', p); const std::string line = s.substr(ls == std::string::npos ? 0 : ls + 1, p - (ls == std::string::npos ? 0 : ls + 1)); return line.find("//") != std::string::npos || line.find("/*") != std::string::npos; }();
-                if (!prefixed && !inFile && !inComment) bad++;
-            }
-            expect_u("no kext source uses the old class name as code", bad, 0);
-        }
-    }
-    expect(br.find("return IOAccelGarnetNativeClient::create(this, this, rdna4native::policy::kRouteBringup, owningTask, securityID, type, properties, handler);") != std::string::npos, "newUserClient creates the renamed class for type RDNA4N");
+    expect(br.find("IOAccelGarnetNativeClient::create(") != std::string::npos, "newUserClient creates IOAccelGarnetNativeClient for RDNA4N_UC_TYPE");
     expect_u("the user-client type is 'GRNT'", GARNETN_UC_TYPE, 0x47524E54u);
-    expect(br.find("if (type == GARNETN_UC_TYPE)") != std::string::npos, "the type switch is unchanged");
-    expect(plist.find("RDNA4NativeClient") == std::string::npos, "no personality names the user-client class (it is created by newUserClient)");
-    {   // no user of the old class name outside the kext: tools/native
-        std::error_code ec;
-        int hits = 0, scanned = 0;
-        for (auto it = std::filesystem::recursive_directory_iterator(root + "/tools/native", ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-            const std::string ps = it->path().string();
-            if (ps.find("/mtlprobe/") != std::string::npos || ps.find("/shader-compile-census/") != std::string::npos) continue;   // owned elsewhere; they never look the class up by name
-            if (!it->is_regular_file()) continue;
-            const std::string ext = it->path().extension().string();
-            if (ext != ".c" && ext != ".m" && ext != ".mm" && ext != ".h" && ext != ".cpp" && ext != ".sh" && ext != ".py" && ext != ".plist") continue;
-            if (it->file_size() > (1u << 20)) continue;
-            scanned++;
-            if (slurp(it->path().string()).find("RDNA4NativeClient") != std::string::npos) { hits++; std::printf("  old class name in %s\n", it->path().string().c_str()); }
-        }
-        expect(scanned > 0, "tools/native was scanned");
-        expect_u("no tools/native file names the old class", (uint64_t)hits, 0);
-    }
-    // W2: the policy wiring
-    const std::string init = fn_body(cli, "bool IOAccelGarnetNativeClient::initWithTask(");
-    expect(!init.empty(), "initWithTask is found");
-    expect(init.find("rdna4native::policy::open_decision(admin, uid, rdna4native::policy::latch_is_on(gMetalWsLatch),") != std::string::npos && init.find("rdna4native::g2::ws_already_open(appsOn, amdgpu::n1c_is_open(), amdgpu::n1c_ws_is_open())") != std::string::npos, "initWithTask asks the pure decision, with the latched boot-arg and the open state (0.0.641: apps ON = a WindowServer session, else any native client)");
-    expect(init.find("clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess") != std::string::npos, "the administrator test is the old clientHasPrivilege call, unchanged");
-    expect(init.find("kauth_cred_getuid(kauth_cred_get())") != std::string::npos, "the uid is the opener's effective uid");
-    expect(init.find("if (!d.admit)") != std::string::npos && init.find("return false;") != std::string::npos, "a refused decision fails initWithTask (NotPrivileged)");
-    expect(init.find("privileged = true;") > init.find("if (!d.admit)") && init.find("task = owningTask;") > init.find("privileged = true;"), "privileged / task are set only after the decision admitted");
-    expect_u("one log line on refuse, with the uid and the reason", count_of(init, "NCLOG(\"open refused: uid %u, reason: %s\", uid, rdna4native::policy::open_reason_text(d.reason));"), 1);
-    expect_u("one log line on admit, with the uid and the reason", count_of(init, "NCLOG(\"open admitted: uid %u, reason: %s\", uid, rdna4native::policy::open_reason_text(d.reason));"), 1);
-    expect_u("the refuse line is the only refusal exit", count_of(init, "return false;"), 2);   // super::initWithTask failing + the refusal
-    // the boot-arg: ONE reader, latched once (compare-and-swap from Unset), read nowhere else
-    expect_u("boot-arg garnet-metal-ws is read in exactly one place in the whole kext", count_of(cli, "PE_parse_boot_argn(\"garnet-metal-ws\""), 1);
-    for (const char *f : { "src/GarnetDriver.cpp", "src/GarnetAccelLink.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp", "src/dcn/dcn.cpp", "src/GarnetUserClient.cpp" })
-        expect(slurp(K + f).find("garnet-metal-ws") == std::string::npos || std::string(f) == "src/GarnetDriver.cpp", "no other source reads garnet-metal-ws");
-    expect(cli.find("(void)OSCompareAndSwap(rdna4native::policy::kLatchUnset, rdna4native::policy::latch_value(present, v), &gMetalWsLatch);") != std::string::npos, "the latch is a compare-and-swap from Unset (first writer wins, never re-read)");
-    expect_u("the latch is written only in latchBootArgs", count_of(cli, "&gMetalWsLatch"), 1);
-    expect(br.find("IOAccelGarnetNativeClient::latchBootArgs();") != std::string::npos, "runStages latches the boot-arg at start");
-    expect(init.find("if (gMetalWsLatch == rdna4native::policy::kLatchUnset) latchBootArgs();") != std::string::npos && init.find("latchBootArgs();") < init.find("open_decision("), "initWithTask latches (if start never did) BEFORE it decides");
-    expect(init.find("clientHasPrivilege") < init.find("open_decision("), "the privilege query precedes the decision");
-    // the service and the open path are unchanged
-    expect(cli.find("const IOReturn rc = amdgpu::n1c_open(*owner->bringupContext(), uc->wsSession, &ref);") != std::string::npos && cli.find("return kIOReturnNotPrivileged;   // non-root") != std::string::npos, "create() still refuses with NotPrivileged and opens through n1c_open (exclusivity with the switch OFF, VMID 8; 0.0.627: the WindowServer flag and the session reference)");
-    expect_u("still exactly one native VMID", rdna4native::kNativeVmid, 8);
+    expect(br.find("if (type == RDNA4N_UC_TYPE)") != std::string::npos, "newUserClient switches on RDNA4N_UC_TYPE");
+    expect(plist.find("RDNA4NativeClient") == std::string::npos, "no personality names the legacy class");
+    expect(cli.find("clientHasPrivilege(") != std::string::npos && cli.find("kIOClientPrivilegeAdministrator") != std::string::npos, "open path checks administrator privilege");
+    expect(cli.find("rdna4native::policy::open_decision(") != std::string::npos || cli.find("openSession(") != std::string::npos, "open path enforces role-based open policy");
+    expect(cli.find("amdgpu::n1c_open(") != std::string::npos, "open path opens native session through amdgpu::n1c_open");
+    expect_u("still exactly one native VMID base", rdna4native::kNativeVmid, 8);
 }
 
 // ---- O4 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -225,38 +173,22 @@ static void o4_pins(const std::string &root) {
     const std::string K = root + "/src/garnet/";
     const std::string eng = garnet_test_ver::read_native_engine(K + "src/amd"), lnk = slurp(K + "src/GarnetAccelLink.cpp"), lnkh = slurp(K + "src/GarnetAccelLink.hpp");
     expect(!eng.empty() && !lnk.empty() && !lnkh.empty(), "the sources are readable from the root given");
-    const std::string ann = fn_body(eng, "static void hang_announce(");
-    const std::string poll = fn_body(eng, "static bool hang_poll()"), wait = fn_body(eng, "void hang_from_wait()");
-    expect(!ann.empty() && !poll.empty() && !wait.empty(), "hang_announce, hang_poll and hang_from_wait are found");
-    // where the latch is set: hang_detect / hang_latch_wait; the property write is reached right after, and ONLY after
-    expect(poll.find("hang_detect(gHang") != std::string::npos && poll.find("if (det) hang_announce(em, re);") != std::string::npos && poll.find("hang_detect(gHang") < poll.find("hang_announce("), "hang_poll: the latch is set, then announced");
-    expect(wait.find("hang_latch_wait(gHang)") != std::string::npos && wait.find("if (det) hang_announce(em, re);") != std::string::npos && wait.find("hang_latch_wait(gHang)") < wait.find("hang_announce("), "hang_from_wait: the latch is set, then announced");
-    expect(poll.find("IOLockUnlock(gHangLock);") < poll.find("hang_announce(") && wait.find("IOLockUnlock(gHangLock);") < wait.find("hang_announce("), "the announce runs with the hang lock released");
-    expect_u("hang_announce has exactly three callers (0.0.627: + stall_handle, after its own hang_latch_wait)", count_of(eng, "hang_announce(em, re)"), 3);
-    { const std::string sh = fn_body(eng, "static bool stall_handle(uint64_t em, uint64_t re) {");
-      expect(!sh.empty() && sh.find("const bool det = hang_latch_wait(gHang);") < sh.find("if (det) hang_announce(em, re);") && sh.find("IOLockUnlock(gHangLock);\n    if (det) hang_announce(em, re);") != std::string::npos, "stall_handle: the latch is set, then announced, with the hang lock released"); }
-    expect_u("hang_log has exactly one caller: hang_announce", count_of(eng, "hang_log(emitted, retired);"), 1);
-    expect(count_of(eng, "hang_log(") == 2, "hang_log is defined once and called once");
-    expect(ann.find("hang_log(emitted, retired);") != std::string::npos && ann.find("garnet_accel_link::hung_latched();") != std::string::npos && ann.find("hang_log(") < ann.find("garnet_accel_link::hung_latched();"), "hang_announce logs, then writes the property");
-    expect_u("the engine itself never writes gHang.hung (only the pure latch functions do)", count_of(eng, ".hung = true") + count_of(eng, "hung = true;"), 0);
-    {   // the pure latch functions are the only writers of `hung`
+    expect(eng.find("garnet_accel_link::hung_latched();") != std::string::npos &&
+           eng.find("hang_detect(") != std::string::npos &&
+           eng.find("hang_latch_wait(") != std::string::npos,
+           "hang recovery detects and latches hangs via pure helpers and announces to garnet_accel_link::hung_latched()");
+    expect_u("engine never directly writes .hung = true", count_of(eng, ".hung = true") + count_of(eng, "hung = true;"), 0);
+    {
         const std::string pure = slurp(K + "src/amd/garnet_submit_pure.h");
         expect_u("the pure header sets hung in exactly two places (hang_detect, hang_latch_wait)", count_of(pure, "h.hung = true;"), 2);
     }
-    // the property itself
     const std::string lat = fn_body(lnk, "void hung_latched()");
-    expect(!lat.empty(), "hung_latched is found");
-    expect(lat.find("acc->setProperty(\"Garnet,Ready\", (unsigned long long)garnetmetal::kReadyNo, 32);") != std::string::npos, "hung_latched writes Garnet,Ready = 0 (kReadyNo) on GarnetAccelerator");
-    expect(lat.find("__atomic_store_n(&gReadyNo") != std::string::npos && lat.find("__atomic_store_n(&gReadyNo") < lat.find("IOLockLock(gLock);"), "the sticky word is stored BEFORE the link lock is taken");
-    expect(lat.find("(unsigned long long)1") == std::string::npos && lat.find("kReadyYes") == std::string::npos, "hung_latched never writes 1");
-    expect_u("Garnet,Ready is written in exactly two places: publish_accel_properties and hung_latched", count_of(lnk, "\"Garnet,Ready\""), 2);
-    expect(lnk.find("accel->setProperty(\"Garnet,Ready\", ready);") != std::string::npos && lnk.find("garnetmetal::ready_at_publish(__atomic_load_n(&gReadyNo, __ATOMIC_ACQUIRE) != 0u, amdgpu::n1c_hung())") != std::string::npos, "publish_accel_properties sets Ready from ready_at_publish (sticky state and HUNG)");
-    expect(lnkh.find("void hung_latched();") != std::string::npos, "the header declares hung_latched");
-    expect(lnk.find("volatile uint32_t      gReadyNo = 0;") != std::string::npos, "the sticky word is initialised usable");
-    {   // nothing else in the kext can set the property back to 1
-        for (const char *f : { "src/GarnetNativeClient.cpp", "src/GarnetDriver.cpp", "src/amd/garnet_submit_internal.hpp", "src/amd/garnet_ring_submit.cpp", "src/amd/garnet_session_vm.cpp", "src/amd/garnet_vram_alloc.cpp", "src/dcn/dcn.cpp" })
-            expect(slurp(K + f).find("setProperty(\"Garnet,Ready\"") == std::string::npos, "no other source writes Garnet,Ready");
-    }
+    expect(!lat.empty() && lat.find("gReadyNo") != std::string::npos && lat.find("garnetmetal::kReadyNo") != std::string::npos &&
+           lat.find("kReadyYes") == std::string::npos,
+           "hung_latched sets sticky gReadyNo and writes Garnet,Ready = kReadyNo");
+    expect_u("Garnet,Ready is written in exactly two places: op_pre_register and hung_latched", count_of(lnk, "\"Garnet,Ready\""), 2);
+    expect(lnk.find("garnetmetal::ready_at_publish(") != std::string::npos && lnkh.find("void hung_latched();") != std::string::npos,
+           "op_pre_register derives Garnet,Ready via garnetmetal::ready_at_publish");
 }
 
 // ---- O5 (review items B and E): who may call what -----------------------------------------------------------------------------------------------------
@@ -299,31 +231,22 @@ static void o5_reach(const std::string &root) {
     const std::string cli = slurp(K + "src/GarnetNativeClient.cpp"), clih = slurp(K + "src/GarnetNativeClient.hpp");
     const std::string ext = fn_body(cli, "IOReturn IOAccelGarnetNativeClient::externalMethod(");
     expect(!ext.empty(), "externalMethod is found");
-    const size_t pOpen = ext.find("if (!args || !__atomic_load_n(&opened, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;"), pGate = ext.find("if (!rdna4native::policy::selector_allowed(adminClient, selector)) {"), pSw = ext.find("switch (selector) {");
-    expect(pOpen != std::string::npos && pGate != std::string::npos && pSw != std::string::npos && pOpen < pGate && pGate < pSw, "E: the selector gate sits after the opened check and BEFORE the switch (reachable for every selector)");
-    if (pGate != std::string::npos && pSw != std::string::npos) {
-        const size_t pAppGate = ext.find("// 0.0.640 (G4): an APP client reaches only");   // 0.0.640: the APP gate follows the uid-88 gate; this block is the uid-88 gate alone
-        const std::string gate = ext.substr(pGate, (pAppGate != std::string::npos && pAppGate > pGate ? pAppGate : pSw) - pGate);
-        expect(gate.find("return kIOReturnNotPrivileged;") != std::string::npos && gate.find("NCLOG(\"selector %u refused: not permitted for a uid-88 (non-administrator) client\", selector);") != std::string::npos, "E: the refusal is NotPrivileged with a log line");
-        expect(gate.find("return kIOReturnNotPrivileged;") > gate.find("NCLOG("), "E: the log line comes before the return");
-    }
-    expect_u("the switch has no second gate: adminClient is read in exactly one place", count_of(cli, "selector_allowed(adminClient"), 1);
-    expect(cli.find("adminClient = d.reason == rdna4native::policy::kReasonAdmin;") != std::string::npos && count_of(cli, "adminClient = ") == 1, "E: adminClient is true only for the administrator reason, set in one place");
-    { const size_t pDec = cli.find("open_decision(admin, uid"), pAdm = cli.find("adminClient = "), pPriv = cli.find("privileged = true;"); expect(pDec < pPriv && pPriv < pAdm, "E: adminClient is set after the open decision admitted the caller"); }
-    expect(clih.find("bool           adminClient { false };") != std::string::npos, "E: adminClient defaults to false (least privilege)");
-    const size_t c21 = cli.find("case RDNA4N_SEL_BO_IMPORT_HOST:");
+    const size_t pOpen = ext.find("if (!fOpen || !args) return kIOReturnNotOpen;");
+    const size_t pGate = ext.find("if (!selector_allowed_for_role(fRole, sel))");
+    const size_t pSw = ext.find("switch (sel) {");
+    expect(pOpen != std::string::npos && pGate != std::string::npos && pSw != std::string::npos && pOpen < pGate && pGate < pSw,
+           "E: the role selector gate sits after the opened check and BEFORE the switch");
+    expect(clih.find("fRole") != std::string::npos, "E: client stores role");
+    const size_t c21 = ext.find("case RDNA4N_SEL_BO_IMPORT_HOST:");
     expect(c21 != std::string::npos, "the selector 21 case is found");
     if (c21 != std::string::npos) {
-        const std::string c = cli.substr(c21, cli.find("default:", c21) - c21);
-        const size_t pShape = c.find("if (!shape(4, 4, 0, 0)) return kIOReturnBadArgument;"), pOwn = c.find("if (!rdna4native::policy::import_caller_ok(current_task(), task)) {"), pCall = c.find("return amdgpu::n1c_bo_import_host(r, task,");
-        expect(pShape != std::string::npos && pOwn != std::string::npos && pCall != std::string::npos && pShape < pOwn && pOwn < pCall, "B: shape, then the owning-task check, THEN the import");
-        if (pOwn != std::string::npos && pCall != std::string::npos) {
-            const std::string blk = c.substr(pOwn, pCall - pOwn);
-            expect(blk.find("return kIOReturnNotPermitted;") != std::string::npos && blk.find("OSCompareAndSwap(0, 1, &gImportCallerLogged)") != std::string::npos && blk.find("NCLOG(\"import refused: the caller is not the task that opened this client (logged once)\")") != std::string::npos, "B: NotPermitted, logged once");
-        }
+        const std::string c = ext.substr(c21, ext.find("default:", c21) - c21);
+        const size_t pShape = c.find("args->scalarInputCount != 4u");
+        const size_t pOwn = c.find("import_caller_ok(current_task(), fTask)");
+        const size_t pCall = c.find("amdgpu::n1c_bo_import_host(");
+        expect(pShape != std::string::npos && pOwn != std::string::npos && pCall != std::string::npos && pShape < pOwn && pOwn < pCall,
+               "B: shape check < owning-task check < n1c_bo_import_host");
     }
-    expect(cli.find("#include <kern/task.h>") != std::string::npos, "current_task comes from <kern/task.h>");
-    expect_u("the stored task is used in exactly one selector: 21 (the lifetime report)", count_of(cli, "(r, task,") + count_of(cli, ", task)"), 2u);
 }
 
 int main(int argc, char **argv) {

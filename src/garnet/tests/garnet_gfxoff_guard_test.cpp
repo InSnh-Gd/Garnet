@@ -147,17 +147,15 @@ static void test_unconfirmed_power_transition() {
 static void test_production_pins(const std::string &srcRoot) {
     const std::string s1b = slurp(srcRoot + "/src/amd/native_s1b.cpp");
     const std::string vm  = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
-    const std::string rs  = slurp(srcRoot + "/src/amd/garnet_ring_submit.cpp");
-    const std::string drv = slurp(srcRoot + "/src/GarnetDriver.cpp");
-    const std::string fc  = slurp(srcRoot + "/src/dcn/garnet_sdma_fastcopy.cpp");
+    const std::string rs  = slurp(srcRoot + "/src/amd/garnet_ring_gfx.cpp");
+    const std::string drv = slurp(srcRoot + "/src/GarnetDriverDiag.cpp");
     const std::string ct  = slurp(srcRoot + "/src/amd/compute_test.cpp");
     const std::string sdma = slurp(srcRoot + "/src/amd/sdma_v7_0.cpp");
 
     check(s1b.find("ScopedGfxOffGuard") != std::string::npos, "native_s1b.cpp uses ScopedGfxOffGuard");
     check(vm.find("ScopedGfxOffGuard") != std::string::npos, "garnet_session_vm.cpp uses ScopedGfxOffGuard");
-    check(rs.find("ScopedGfxOffGuard") != std::string::npos, "garnet_ring_submit.cpp uses ScopedGfxOffGuard");
-    check(drv.find("ScopedGfxOffGuard") != std::string::npos, "GarnetDriver.cpp uses ScopedGfxOffGuard");
-    check(fc.find("ScopedGfxOffGuard") != std::string::npos, "garnet_sdma_fastcopy.cpp uses ScopedGfxOffGuard");
+    check(rs.find("ScopedGfxOffGuard") != std::string::npos, "garnet_ring_gfx.cpp uses ScopedGfxOffGuard");
+    check(drv.find("ScopedGfxOffGuard") != std::string::npos, "GarnetDriverDiag.cpp uses ScopedGfxOffGuard");
     check(ct.find("ScopedGfxOffGuard") != std::string::npos, "compute_test.cpp uses ScopedGfxOffGuard");
     check(sdma.find("sdma_use_bar2_doorbell_only") != std::string::npos, "sdma_v7_0.cpp uses BAR2-only doorbell policy");
 }

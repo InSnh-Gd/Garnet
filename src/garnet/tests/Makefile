@@ -77,22 +77,27 @@ endif
 PRT_SPARSE_TEST := $(BUILD)/native_prt_sparse_test
 EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors $(BUILD)/scanout_copy_test \
   $(BUILD)/sdma_gcr_test $(BUILD)/sdma_dcc_test $(BUILD)/native_buffer_test \
-  $(BUILD)/gfx_flipmode_test $(BUILD)/gfx_ramtop_test
+  $(BUILD)/gfx_ramtop_test
 EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test \
-  $(BUILD)/native_agdc_test $(BUILD)/native_ws_open_test $(BUILD)/fbname_scan_test \
+  $(BUILD)/native_ws_open_test \
   $(BUILD)/bootargs_alias_test $(BUILD)/native_dmubcmd_test $(BUILD)/native_dispread_test \
-  $(BUILD)/native_scanx_test $(BUILD)/native_disp2_test \
   $(BUILD)/native_g1_test $(BUILD)/native_g2_test $(BUILD)/native_g4_test \
   $(BUILD)/native_g5_test $(BUILD)/native_g6_test $(BUILD)/native_rebar_test \
   $(BUILD)/native_sdmaorder_test $(BUILD)/native_metal_test \
   $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_telemetry_test $(BUILD)/garnet_s3_kernel_test \
   $(BUILD)/s3_baco_test $(BUILD)/cold_post_test
+DRIVER_SRCS := $(SRC)/GarnetDriverCore.cpp $(SRC)/GarnetDriverBarRebar.cpp \
+  $(SRC)/GarnetDriverStages.cpp $(SRC)/GarnetDriverIrq.cpp \
+  $(SRC)/GarnetDriverPmS3.cpp $(SRC)/GarnetDriverDiag.cpp
+PRIMARY_FB_SRCS := $(SRC)/GarnetPrimaryFbCore.cpp $(SRC)/GarnetPrimaryFbEdidAux.cpp \
+  $(SRC)/GarnetPrimaryFbModeset.cpp $(SRC)/GarnetPrimaryFbFams2Pm.cpp \
+  $(SRC)/GarnetPrimaryFbVblHpd.cpp $(SRC)/GarnetPrimaryFbCursor.cpp
 LIVERASTER_TEST := $(BUILD)/dcn_liveraster_test
-LIVERASTER_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetDriver.cpp $(SRC)/dcn/agdc_service.cpp
-TLB83_ARGS := $(SRC)/amd/gmc_v12_0.cpp $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetDriver.cpp $(SRC)/amd
+LIVERASTER_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetDriverCore.cpp
+TLB83_ARGS := $(SRC)/amd/gmc_v12_0.cpp $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetDriverCore.cpp $(SRC)/amd
 TLB83_PINNED_SOURCES := $(TLB83_ARGS) $(addprefix $(SRC)/amd/,psp_v14_0.cpp smu_v14_0.cpp \
   sdma_v7_0.cpp amdgpu_init.cpp amdgpu_gart.cpp mes_v12_1.cpp cp_v12_0.cpp rlc_v12_0.cpp compute_test.cpp)
-SCANOUT_FULL_ARGS := $(SRC)/dcn/garnet_sdma_fastcopy.cpp $(SRC)/dcn/dcn.cpp $(SRC)/GarnetUserClient.cpp
+SCANOUT_FULL_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetUserClient.cpp
 
 all: $(TESTS) $(PRT_SPARSE_TEST) $(EXTENDED_NOARG_TESTS) $(EXTENDED_ROOT_TESTS) $(LIVERASTER_TEST)
 	@set -e; for test in $(filter-out $(TLB83_TEST) $(SCANOUT_FULL_TEST) $(NATIVE_S2_DAL_TEST) $(BUILD)/garnet_gfxoff_guard_test $(BUILD)/dcn41_dmub_boot_test $(BUILD)/fw_vfs_loader_test,$(TESTS)) $(EXTENDED_NOARG_TESTS); do "$$test"; done
@@ -264,11 +269,8 @@ $(BUILD)/dcn41_dmub_boot_test: dcn41_dmub_boot_test.cpp $(SRC)/dcn/dcn41_dmub_bo
 $(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) primary_fb_test.cpp -o $@
 
-$(BUILD)/primary_vbl_actual.inc: test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp | $(BUILD)
-	python3 test-primary-vbl-production.py $(SRC)/GarnetPrimaryFramebuffer.cpp $(SRC)/GarnetDriver.cpp $@
-
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp $(BUILD)/primary_vbl_actual.inc $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread -I$(BUILD) primary_vbl_test.cpp -o $@
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc
 $(DCN_IRQ_INC): $(SRC)/dcn/dcn.cpp | $(BUILD)
@@ -278,20 +280,13 @@ $(BUILD)/dcn_irq_contract_test: dcn_irq_contract_test.cpp $(DCN_IRQ_INC) | $(BUI
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) dcn_irq_contract_test.cpp -o $@
 
 DCN_TXN_INC := $(BUILD)/dcn_txn_boundaries_actual.inc
-$(DCN_TXN_INC): $(SRC)/dcn/dcn_scanout_mt.cpp $(SRC)/dcn/dcn_disp2_scanx.cpp Makefile | $(BUILD)
-	python3 -c 'import sys; from pathlib import Path; mt=Path(sys.argv[1]).read_text(); dx=Path(sys.argv[2]).read_text(); \
+$(DCN_TXN_INC): $(SRC)/dcn/dcn_scanout_mt.cpp Makefile | $(BUILD)
+	python3 -c 'import sys; from pathlib import Path; mt=Path(sys.argv[1]).read_text(); \
 	a=mt.index("static bool scan_poll_locked("); b=mt.index("\n// The interrupt path", a); assert "dcn41_irq_ack" not in mt[a:b], "scan_poll_locked must stay read-only (called by unleased scanStatus)"; \
-	a=mt.index("uint32_t scanBoGone("); b=mt.index("\n// ---- build 0.0.605", a); p1=mt[a:b]; \
+	a=mt.index("uint32_t scanBoGone("); b=mt.index("\nbool modeTrialBusy()", a); p1=mt[a:b]; \
 	a=mt.index("static void scan_watchdog_loop("); b=mt.index("uint32_t scanGeneration(", a); p1a=mt[a:b]; \
-	a=mt.index("static void mt_watchdog("); b=mt.index("static bool mt_start_watchdog(", a); p1b=mt[a:b]; \
-	a=dx.index("void wait_for_dcn_threads_quiescent() {"); b=dx.index("// =====================================================================================================================================================================================================", a); p2a=dx[a:b]; \
-	assert "for (;;)" in p2a and "2000u" not in p2a; \
 	a=mt.index("static void scan_shutdown_under_txn()"); b=mt.index("\n}  // namespace rdna4dcn", a); p2=mt[a:b]; \
-	a=dx.index("static uint32_t scan_x_release_under_txn("); b=dx.index("uint32_t scanXBoGone(", a); p3=dx[a:b]; \
-	a=dx.index("void sx_watchdog(void *arg, wait_result_t) {"); b=dx.index("// disp2", a); p4=dx[a:b]; \
-	a=dx.index("static void scan_x_shutdown_under_txn()"); b=dx.index("uint32_t scanXReport(", a); p5=dx[a:b]; \
-	a=dx.index("uint32_t scanXBoGone("); b=dx.index("// instance 0", a); p6=dx[a:b]; \
-	Path(sys.argv[3]).write_text("\n\n".join((p1,p1a,p1b,p2a,p2,p3,p4,p5,p6)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$(SRC)/dcn/dcn_disp2_scanx.cpp" "$@"
+	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
 
 $(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) dcn_txn_boundary_test.cpp -o $@

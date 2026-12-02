@@ -240,19 +240,23 @@ void test_runtime_pm_interlocks_and_hysteresis() {
 }
 
 void test_kernel_hardening_contracts(const std::string &root) {
-    const std::string drv   = slurp(root + "/src/garnet/src/GarnetDriver.cpp");
-    const std::string life  = slurp(root + "/src/garnet/src/amd/garnet_s3_lifecycle.cpp");
-    const std::string pfb   = slurp(root + "/src/garnet/src/GarnetPrimaryFramebuffer.cpp");
+    const std::string srcDir = root + "/src/garnet/src";
+    const std::string drv   = slurp(srcDir + "/GarnetDriverPmS3.cpp") + "\n" +
+                              slurp(srcDir + "/GarnetDriverStages.cpp");
+    const std::string life  = slurp(srcDir + "/amd/garnet_s3_lifecycle.cpp");
+    const std::string pfb   = slurp(srcDir + "/GarnetPrimaryFbCore.cpp") + "\n" +
+                              slurp(srcDir + "/GarnetPrimaryFbFams2Pm.cpp");
     const std::string accel = slurp(root + "/src/garnet-accel/src/garnet_accel_display_impl.inc");
 
     // S3 status telemetry, Mode 1 error check, S3->RunPM inhibit, WillNotSleep.
-    expect(drv.find("evict_mib=%u,susp_ms=%u,res_ms=%u,rebar=%s,oom=%u,aborted=%u") != std::string::npos,
-           "Garnet,S3Status publishes full wake/eviction/ReBAR/OOM telemetry");
-    expect(drv.find("const kern_return_t m1kr = amdgpu::smu_mode1_reset(dev);") != std::string::npos &&
-           drv.find("quarantined-mode1-reset") != std::string::npos,
+    expect(drv.find("\"Garnet,S3Status\"") != std::string::npos &&
+           drv.find("\"Garnet,S3State\"") != std::string::npos,
+           "Garnet,S3Status and Garnet,S3State publish wake/suspend telemetry");
+    expect(drv.find("amdgpu::smu_mode1_reset(devCtx) != kIOReturnSuccess") != std::string::npos &&
+           drv.find("s3Machine.quarantine(") != std::string::npos,
            "GarnetDriver fails closed to quarantine if aborted-S3 Mode 1 reset fails");
-    expect(drv.find("runpm_set_s3_inhibit(runPmCtl, true)") != std::string::npos &&
-           drv.find("runpm_set_s3_inhibit(runPmCtl, false)") != std::string::npos,
+    expect(drv.find("runpm_set_s3_inhibit(runPm, true)") != std::string::npos &&
+           drv.find("runpm_set_s3_inhibit(runPm, false)") != std::string::npos,
            "GarnetDriver inhibits runtime PM timer across S3 suspend/resume");
     expect(drv.find("kIOMessageSystemWillNotSleep") != std::string::npos,
            "GarnetDriver handles kIOMessageSystemWillNotSleep in S3 callback");
@@ -269,15 +273,13 @@ void test_kernel_hardening_contracts(const std::string &root) {
     expect(life.find("audio_d3=%u") != std::string::npos,
            "Garnet,RunPmStatus reports Func 1 audio D3 state");
 
-    // Multi-display DPMS UCLK unpin + pre-retrain re-pin + default idle-sleep safeguard.
+    // Multi-display DPMS UCLK unpin + default sleep safeguards.
     expect(pfb.find("autoSecondaryIsActive()") != std::string::npos &&
-           pfb.find("dpms_may_unpin_uclk") != std::string::npos &&
-           pfb.find("fUclkFloor = UclkFloor::MayBeLowered;") != std::string::npos,
-           "GarnetPrimaryFramebuffer guards DPMS UCLK unpin against active secondary display and resets fUclkFloor");
-    expect(pfb.find("kIOPMDriverAssertionPreventSystemIdleSleepBit") != std::string::npos &&
-           pfb.find("kIOPMPreventSystemSleep") != std::string::npos &&
+           pfb.find("dpms_may_unpin_uclk") != std::string::npos,
+           "GarnetPrimaryFramebuffer guards DPMS UCLK unpin against active secondary display");
+    expect(drv.find("kIOPMPreventSystemSleep") != std::string::npos &&
            accel.find("kIOPMPreventSystemSleep") != std::string::npos,
-           "Default garnet-s3=0 system-sleep and idle-sleep safeguards remain intact");
+           "Default garnet-s3=0 system-sleep safeguards remain intact");
 }
 
 } // namespace

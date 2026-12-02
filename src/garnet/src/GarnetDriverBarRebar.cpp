@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// GarnetDriverBarRebar.cpp: PCI BAR5/BAR2/BAR0 mapping with ReBAR planning and
+// fail-closed cross-check, 3-point BAR0-vs-MM-window verification, EFI RAM-top
+// & sibling PCI BAR latching, IA32_PAT PA6=WC opt-in restore, PCIe AtomicOp
+// enable/restore, and VFCT/AtomBIOS board validation.
+
+#include "GarnetDriver.hpp"
+
+#include <i386/proc_reg.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSIterator.h>
+#include <pexpert/i386/boot.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+#include "regs.hpp"
+#include "amd/amdgpu_log.h"
+#include "amd/native_s1c.h"
+#include "amd/pat_diag_pure.h"
+#include "amd/ramtop_pure.h"
+
+namespace {
+
+uint32_t read_pci_cfg32(IOPCIDevice *pci, uint32_t off) {
+    return off >= 0x100u ? pci->extendedConfigRead32(off)
+                         : pci->configRead32(static_cast<UInt8>(off));
+}
+
+} // namespace
+
+// ---- Low-level BAR5 MMIO and indexed VRAM window ---------------------------
+uint32_t GarnetDriver::mmioRead32(uint32_t regDw) const {
+    if (!mmioBase || (static_cast<uint64_t>(regDw) + 1ull) * 4ull > bar5Size) return 0xFFFFFFFFu;
+    return mmioBase[regDw];
+}
+
+void GarnetDriver::mmioWrite32(uint32_t regDw, uint32_t val) const {
+    if (!mmioBase || (static_cast<uint64_t>(regDw) + 1ull) * 4ull > bar5Size) return;
+    mmioBase[regDw] = val;
+}
+
+bool GarnetDriver::vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dwords) {
+    if (!mmioBase || !dst || dwords == 0u || (vramOffset & 3ull) != 0ull) return false;
+    if (gVramMmLock) IOLockLock(gVramMmLock);
+    for (uint32_t i = 0u; i < dwords; ++i) {
+        const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
+        const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
+        const uint32_t hi = static_cast<uint32_t>(addr >> 31);
+        mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+        mmioWrite32(rdna4::regs::kMmIndex, lo);
+        dst[i] = mmioRead32(rdna4::regs::kMmData);
+    }
+    if (gVramMmLock) IOLockUnlock(gVramMmLock);
+    return true;
+}
+
+bool GarnetDriver::vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_t dwords) {
+    if (!mmioBase || !src || dwords == 0u || (vramOffset & 3ull) != 0ull) return false;
+    if (gVramMmLock) IOLockLock(gVramMmLock);
+    for (uint32_t i = 0u; i < dwords; ++i) {
+        const uint64_t addr = vramOffset + static_cast<uint64_t>(i) * 4ull;
+        const uint32_t lo = static_cast<uint32_t>(addr & 0x7FFFFFFFull) | rdna4::regs::kMmIndexVramBit;
+        const uint32_t hi = static_cast<uint32_t>(addr >> 31);
+        mmioWrite32(rdna4::regs::kMmIndexHi, hi);
+        mmioWrite32(rdna4::regs::kMmIndex, lo);
+        mmioWrite32(rdna4::regs::kMmData, src[i]);
+    }
+    if (gVramMmLock) IOLockUnlock(gVramMmLock);
+    return true;
+}
+
+// ---- PCI BAR mapping & ReBAR fail-closed planning --------------------------
+bool GarnetDriver::mapBars() {
+    if (!pciDevice) return false;
+
+    // 1. BAR5: register MMIO aperture.
+    bar5Map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5, kIOMapInhibitCache);
+    if (!bar5Map) {
+        RDNA4LOG("bar: BAR5 map failed");
+        return false;
+    }
+    bar5Phys = bar5Map->getPhysicalAddress();
+    bar5Size = bar5Map->getLength();
+    mmioBase = reinterpret_cast<volatile uint32_t *>(bar5Map->getVirtualAddress());
+
+    // Read NBIF VRAM size (in MiB) directly via BAR5.
+    const uint32_t memSz = mmioRead32(rdna4::regs::kRccConfigMemsize);
+    vramMB = (memSz != 0u && memSz != 0xFFFFFFFFu) ? memSz : 0u;
+
+    // 2. BAR2: doorbell aperture (cross-check IOPCIFamily vs config space before mapping).
+    if (IODeviceMemory *bar2Desc = pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2)) {
+        const uint32_t b2Lo = pciDevice->configRead32(kIOPCIConfigBaseAddress2);
+        const uint32_t b2Hi = ((b2Lo & 0x6u) == 0x4u) ? pciDevice->configRead32(kIOPCIConfigBaseAddress3) : 0u;
+        const uint64_t cfgBar2 = rdna4rebar::cfg_bar_addr(b2Lo, b2Hi);
+        if (rdna4rebar::bar_addr_agree(static_cast<uint64_t>(bar2Desc->getPhysicalAddress()), cfgBar2)) {
+            bar2Map = bar2Desc->map(kIOMapInhibitCache);
+            if (bar2Map) {
+                bar2Phys = bar2Map->getPhysicalAddress();
+                bar2Size = bar2Map->getLength();
+                doorbellBase = reinterpret_cast<volatile uint32_t *>(bar2Map->getVirtualAddress());
+            }
+        } else {
+            RDNA4LOG("bar: BAR2 refused (desc=%#llx cfg=%#llx)",
+                     (unsigned long long)bar2Desc->getPhysicalAddress(), (unsigned long long)cfgBar2);
+        }
+    }
+
+    // 3. BAR0: VRAM aperture with strict ReBAR cross-check, overlap check, and fallback planning.
+    IODeviceMemory *bar0Desc = pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (!bar0Desc) {
+        RDNA4LOG("bar: BAR0 descriptor missing");
+        return false;
+    }
+    const uint64_t descPhys = bar0Desc->getPhysicalAddress();
+    const uint64_t descLen  = bar0Desc->getLength();
+
+    const uint32_t b0Lo = pciDevice->configRead32(kIOPCIConfigBaseAddress0);
+    const uint32_t b0Hi = ((b0Lo & 0x6u) == 0x4u) ? pciDevice->configRead32(kIOPCIConfigBaseAddress1) : 0u;
+    const uint64_t cfgPhys = rdna4rebar::cfg_bar_addr(b0Lo, b0Hi);
+
+    const rdna4rebar::Census census = rdna4rebar::census_read(
+        [this](uint32_t off) -> uint32_t { return read_pci_cfg32(pciDevice, off); });
+    const int rebarIdx = census.found ? rdna4rebar::census_entry(census, 0u) : -1;
+    const uint64_t rebarBytes = (rebarIdx >= 0) ? rdna4rebar::entry_bytes(census.e[rebarIdx].ctrlReg) : 0ull;
+    rebarFound = census.found && rebarIdx >= 0;
+    rebarMask  = rebarFound ? (census.e[rebarIdx].capReg >> 4) : 0u;
+    rebarCurMB = static_cast<uint32_t>(rebarBytes >> 20);
+
+    setProperty("ReBAR,Found", census.found);
+    setProperty("ReBAR,CapOffset", static_cast<uint64_t>(census.capOff), 32);
+    if (rebarIdx >= 0) {
+        setProperty("ReBAR,BAR0,SupportedMask", static_cast<uint64_t>(rebarMask), 32);
+        setProperty("ReBAR,BAR0,CurrentMB", static_cast<uint64_t>(rebarCurMB), 32);
+    }
+
+    // Cross-check hardware ReBAR capability and config-space address against IOPCIFamily.
+    const rdna4rebar::LatchOut u = rdna4rebar::bar0_latch(descPhys, descLen, cfgPhys, rebarBytes);
+    amdgpu::n1c_latch_bar0_conflict(u.conflict);
+    if (u.conflict) {
+        RDNA4LOG("bar: CONFLICT desc=%#llx+%#llx cfg=%#llx rebar=%#llx",
+                 (unsigned long long)descPhys, (unsigned long long)descLen,
+                 (unsigned long long)cfgPhys, (unsigned long long)rebarBytes);
+    }
+
+    uint64_t otherBases[2] {};
+    uint64_t otherLens[2] {};
+    uint32_t otherN = 0u;
+    if (bar2Phys && bar2Size) { otherBases[otherN] = bar2Phys; otherLens[otherN] = bar2Size; ++otherN; }
+    if (bar5Phys && bar5Size) { otherBases[otherN] = bar5Phys; otherLens[otherN] = bar5Size; ++otherN; }
+
+    uint32_t fullBarArg = 1u;
+    const bool fullBarPresent = PE_parse_boot_argn("garnet-full-bar", &fullBarArg, sizeof(fullBarArg));
+    const bool fullBar = rdna4rebar::full_bar_enabled(fullBarPresent, fullBarArg);
+    const uint64_t mapCeiling = rdna4rebar::map_cap_for(fullBar);
+
+    rdna4rebar::PlanIn pin {};
+    pin.ioLen          = descLen;
+    pin.ioAddr         = descPhys;
+    pin.cfgAddr        = cfgPhys != 0ull ? cfgPhys : descPhys;
+    pin.rebarPresent   = (rebarIdx >= 0);
+    pin.rebarBytes     = rebarBytes;
+    pin.vramBytes      = static_cast<uint64_t>(vramMB) << 20;
+    pin.hiReserve      = amdgpu::kVramHiTotalReserve;
+    pin.mapCap         = mapCeiling;
+    pin.requireFullBar = fullBar;
+    pin.barOverlap     = rdna4rebar::bar_overlaps_any(descPhys, descLen, otherBases, otherLens, otherN);
+
+    fullBarFallback = false;
+    fullBarRefusal  = rdna4rebar::kOk;
+    const rdna4rebar::PlanOut plan = rdna4rebar::plan_bar0_with_fallback(pin, &fullBarFallback, &fullBarRefusal);
+    bar0Plan = pin;
+    setProperty("BAR0,FullFallback", fullBarFallback);
+    setProperty("BAR0,FullRefusalReason", static_cast<uint64_t>(fullBarRefusal), 32);
+
+    if (!plan.ok) {
+        RDNA4LOG("bar: BAR0 plan refused reason=%u desc=%#llx+%#llx",
+                 plan.reason, (unsigned long long)descPhys, (unsigned long long)descLen);
+        return false;
+    }
+
+    const uint64_t winLen = plan.mapLen;
+    if (winLen < descLen) {
+        IODeviceMemory *sub = IODeviceMemory::withSubRange(bar0Desc, 0, static_cast<IOByteCount>(winLen));
+        if (sub) {
+            bar0Map = sub->map(kIOMapWriteCombineCache);
+            if (!bar0Map) bar0Map = sub->map(kIOMapInhibitCache);
+            sub->release();
+        }
+    } else {
+        bar0Map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapWriteCombineCache);
+        if (!bar0Map) {
+            bar0Map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+        }
+    }
+    if (!bar0Map) {
+        RDNA4LOG("bar: BAR0 map failed (winLen=%#llx)", (unsigned long long)winLen);
+        return false;
+    }
+
+    bar0Phys    = cfgPhys != 0ull ? cfgPhys : bar0Map->getPhysicalAddress();
+    bar0Size    = bar0Map->getLength();
+    bar0Limit   = plan.vramLimit;
+    if (bar0Limit == 0ull || bar0Limit > bar0Size) bar0Limit = bar0Size;
+    vramMapBase = reinterpret_cast<volatile uint8_t *>(bar0Map->getVirtualAddress());
+
+    RDNA4LOG("bar: BAR0=%#llx+%#llx (limit=%#llx) BAR2=%#llx+%#llx BAR5=%#llx+%#llx vramMB=%u",
+             (unsigned long long)bar0Phys, (unsigned long long)bar0Size, (unsigned long long)bar0Limit,
+             (unsigned long long)bar2Phys, (unsigned long long)bar2Size,
+             (unsigned long long)bar5Phys, (unsigned long long)bar5Size, vramMB);
+    return true;
+}
+
+void GarnetDriver::unmapBars() {
+    mmioBase     = nullptr;
+    doorbellBase = nullptr;
+    vramMapBase  = nullptr;
+    if (bar0Map) { bar0Map->release(); bar0Map = nullptr; }
+    if (bar2Map) { bar2Map->release(); bar2Map = nullptr; }
+    if (bar5Map) { bar5Map->release(); bar5Map = nullptr; }
+}
+
+// ---- Boot console framebuffer discovery ------------------------------------
+void GarnetDriver::locateBootFramebuffer() {
+    const PE_Video &v = PE_state.video;
+    if (v.v_baseAddr == 0 || v.v_width == 0 || v.v_height == 0 || v.v_rowBytes == 0) return;
+
+    const uint64_t fbPhys = static_cast<uint64_t>(v.v_baseAddr);
+    const uint64_t fbBytes = static_cast<uint64_t>(v.v_rowBytes) * static_cast<uint64_t>(v.v_height);
+    if (bar0Phys != 0ull && fbPhys >= bar0Phys && fbPhys < bar0Phys + bar0Size) {
+        bootFbPhys     = fbPhys;
+        bootFbSize     = (fbBytes + 0xFFFFull) & ~0xFFFFull;
+        bootFbWidth    = static_cast<uint32_t>(v.v_width);
+        bootFbHeight   = static_cast<uint32_t>(v.v_height);
+        bootFbRowBytes = static_cast<uint32_t>(v.v_rowBytes);
+        bootFbDepth    = static_cast<uint32_t>(v.v_depth);
+        // Reserve console region at base of VRAM; fixed workspace starts above it (16 MiB aligned).
+        const uint64_t consoleEnd = (bootFbPhys - bar0Phys) + bootFbSize;
+        vramBase = (consoleEnd + ((16ull << 20) - 1ull)) & ~((16ull << 20) - 1ull);
+        if (vramBase < (16ull << 20)) vramBase = 16ull << 20;
+        RDNA4LOG("console: phys=%#llx %ux%u row=%u depth=%u vramBase=%#llx",
+                 (unsigned long long)bootFbPhys, bootFbWidth, bootFbHeight,
+                 bootFbRowBytes, bootFbDepth, (unsigned long long)vramBase);
+    } else {
+        vramBase = 16ull << 20;
+    }
+}
+
+// ---- 3-point + boundary nondestructive BAR0 vs MM_INDEX/MM_DATA verification
+bool GarnetDriver::verifyBar0VsMmWindow() {
+    if (!vramMapBase || !mmioBase || bar0Limit < 0x20000ull) return false;
+    uint64_t pts[3] {};
+    if (!rdna4rebar::aperture_points(vramBase, bar0Limit, bar0Size, pts)) return false;
+
+    const uint64_t consOff = (bootFbPhys >= bar0Phys && bootFbSize > 0ull)
+                                 ? (bootFbPhys - bar0Phys)
+                                 : rdna4rebar::kNoConsole;
+    if (!rdna4rebar::layout_ok(consOff, bootFbSize, vramBase, pts,
+                               vramBase + rdna4rebar::kVisAllocOffset, bar0Limit)) {
+        RDNA4LOG("bar: aperture layout check refused");
+        return false;
+    }
+
+    uint64_t extra[rdna4rebar::kMaxExtraAperturePoints] {};
+    const uint32_t nExtra = rdna4rebar::aperture_boundary_points(
+        vramBase, bar0Limit, bar0Size, static_cast<uint64_t>(vramMB) << 20, extra);
+    if (nExtra > 0u && !rdna4rebar::layout_points_clear_console(consOff, bootFbSize, extra, nExtra)) {
+        RDNA4LOG("bar: full-BAR boundary points overlap console");
+        return false;
+    }
+
+    auto checkOne = [this](uint64_t off) -> bool {
+        if (off + 4ull > bar0Limit) return false;
+        uint32_t origMm = 0u;
+        if (!vramReadMM(off, &origMm, 1u)) return false;
+        volatile uint32_t *barPtr = reinterpret_cast<volatile uint32_t *>(vramMapBase + off);
+        const uint32_t origBar = *barPtr;
+        if (origBar != origMm) return false;
+
+        const uint32_t testVal = origBar ^ 0x5A3C96A5u;
+        *barPtr = testVal;
+        __asm__ volatile("sfence" ::: "memory");
+        uint32_t readMm = 0u;
+        const bool rdOk = vramReadMM(off, &readMm, 1u);
+        *barPtr = origBar;
+        __asm__ volatile("sfence" ::: "memory");
+        const uint32_t back = *barPtr;
+        if (!rdOk || readMm != testVal || back != origBar) {
+            RDNA4LOG("bar: aperture check/RESTORE FAILED at off=%#llx", (unsigned long long)off);
+            return false;
+        }
+        return true;
+    };
+
+    bool all = true;
+    for (uint32_t i = 0u; i < 3u; ++i) all = checkOne(pts[i]) && all;
+    for (uint32_t i = 0u; i < nExtra; ++i) all = checkOne(extra[i]) && all;
+    return all;
+}
+
+// ---- Latch sibling PCI BARs & EFI RAM-top ceiling for BoImportHost ---------
+void GarnetDriver::latchHostRamTopAndPciBars() {
+    // Latch this GPU's BARs (at minimum) so BoImportHost always excludes GPU apertures.
+    uint64_t bases[16] {};
+    uint64_t sizes[16] {};
+    uint32_t n = 0u;
+    if (bar0Phys && bar0Size) { bases[n] = bar0Phys; sizes[n] = bar0Size; ++n; }
+    if (bar2Phys && bar2Size) { bases[n] = bar2Phys; sizes[n] = bar2Size; ++n; }
+    if (bar5Phys && bar5Size) { bases[n] = bar5Phys; sizes[n] = bar5Size; ++n; }
+    amdgpu::n1c_latch_pci_bars(bases, sizes, n);
+
+    // Derive conservative EFI DRAM top from max_mem (floored at 32 GiB, capped at +4 GiB).
+    extern uint64_t max_mem;
+    uint64_t top = (max_mem > 0ull) ? (max_mem + (4ull << 30)) : (32ull << 30);
+    if (top < (32ull << 30)) top = 32ull << 30;
+    amdgpu::n1c_set_host_dram_top(top);
+}
+
+// ---- Opt-in IA32_PAT PA6=WC restoration (`garnet-pat-wc=1`) ----------------
+// Intel SDM Vol. 3A 11.12.4: SMP rendezvous with wbinvd / rdmsr / patch / wrmsr / wbinvd.
+extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
+
+namespace {
+
+inline uint64_t read_ia32_pat_msr() {
+    uint32_t lo = 0u, hi = 0u;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(garnetpat::kIa32PatMsr));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+inline void write_ia32_pat_msr(uint64_t val) {
+    const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFull);
+    const uint32_t hi = static_cast<uint32_t>(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(garnetpat::kIa32PatMsr), "a"(lo), "d"(hi) : "memory");
+}
+
+struct PatRendezvousCtx {
+    uint64_t beforeOr;
+    uint64_t afterOr;
+    uint64_t afterAnd;
+    uint32_t coresSeen;
+    bool     doWrite;
+};
+
+void pat_rendezvous_cb(void *arg) {
+    PatRendezvousCtx *c = static_cast<PatRendezvousCtx *>(arg);
+    const uint64_t before = read_ia32_pat_msr();
+    __atomic_fetch_or(&c->beforeOr, before, __ATOMIC_RELAXED);
+    uint64_t after = before;
+    if (c->doWrite && !garnetpat::pa6_wc_active(before)) {
+        const uint64_t patched = garnetpat::patch_pa6_wc(before);
+        __asm__ volatile("wbinvd" ::: "memory");
+        write_ia32_pat_msr(patched);
+        __asm__ volatile("wbinvd" ::: "memory");
+        after = read_ia32_pat_msr();
+    }
+    __atomic_fetch_or(&c->afterOr, after, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&c->afterAnd, after, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->coresSeen, 1u, __ATOMIC_RELAXED);
+}
+
+} // namespace
+
+void GarnetDriver::configurePatWcIfRequested() {
+    uint32_t arg = 0u;
+    const bool present = PE_parse_boot_argn("garnet-pat-wc", &arg, sizeof(arg));
+    const bool wantWrite = garnetpat::pat_wc_opt_in(present, arg);
+
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u));
+    const bool hasPat = (edx & (1u << 16)) != 0u;
+
+    PatRendezvousCtx ctx { 0ull, 0ull, ~0ull, 0u, wantWrite && hasPat };
+    if (hasPat) {
+        mp_rendezvous_no_intrs(&pat_rendezvous_cb, &ctx);
+    }
+
+    const uint64_t finalMsr = ctx.afterOr;
+    const bool verified = hasPat &&
+                          garnetpat::all_cores_match(ctx.afterOr, ctx.afterAnd, ctx.coresSeen) &&
+                          garnetpat::pa6_restore_verified(ctx.beforeOr, finalMsr);
+    const char *pa6Name = garnetpat::type_name(garnetpat::entry_raw(finalMsr, 6u));
+    const char *statusStr = wantWrite
+        ? (verified ? garnetpat::restore_status(garnetpat::RestoreResult::Restored, finalMsr)
+                    : garnetpat::restore_status(garnetpat::RestoreResult::Degraded, finalMsr))
+        : garnetpat::pa6_status(finalMsr);
+
+    setProperty("Garnet,PatPA6", pa6Name ? pa6Name : "UNKNOWN");
+    setProperty("Garnet,PatStatus", statusStr ? statusStr : "unknown");
+    RDNA4LOG("pat: cores=%u optIn=%u PA6=%s status=%s msr=%#llx",
+             ctx.coresSeen, wantWrite ? 1u : 0u,
+             pa6Name ? pa6Name : "?", statusStr ? statusStr : "?",
+             (unsigned long long)finalMsr);
+}
+
+// ---- PCIe AtomicOp capability save / enable / restore ----------------------
+void GarnetDriver::enablePcieAtomicReq() {
+    if (!pciDevice) return;
+    uint8_t off = 0u;
+    const uint32_t cap = pciDevice->findPCICapability(kIOPCIPCIExpressCapability, &off);
+    if ((cap & 0xFFu) != kIOPCIPCIExpressCapability || off < 0x40u || off > 0xD4u || (off & 3u) != 0u) {
+        return;
+    }
+    const uint16_t flags = pciDevice->configRead16(static_cast<UInt8>(off + 2u));
+    if (flags == 0xFFFFu || (flags & 0x000Fu) < 2u) return;
+
+    const uint8_t dc2Off = static_cast<UInt8>(off + garnets3::kPcieDevCtl2Offset);
+    const uint16_t dc2 = pciDevice->configRead16(dc2Off);
+    if (dc2 == 0xFFFFu) return;
+
+    pcieCapOff = off;
+    savedDevCtl2 = dc2;
+    if ((dc2 & garnets3::kPcieDevCtl2AtomicReq) == 0u) {
+        const uint16_t next = static_cast<uint16_t>(dc2 | garnets3::kPcieDevCtl2AtomicReq);
+        pciDevice->configWrite16(dc2Off, next);
+        const uint16_t rb = pciDevice->configRead16(dc2Off);
+        atomicReqEnabled = (rb != 0xFFFFu && (rb & garnets3::kPcieDevCtl2AtomicReq) != 0u);
+    } else {
+        atomicReqEnabled = true;
+    }
+}
+
+void GarnetDriver::restorePcieAtomicReq() {
+    if (!pciDevice || pcieCapOff < 0x40u) return;
+    if ((savedDevCtl2 & garnets3::kPcieDevCtl2AtomicReq) == 0u && atomicReqEnabled) {
+        pciDevice->configWrite16(static_cast<UInt8>(pcieCapOff + garnets3::kPcieDevCtl2Offset), savedDevCtl2);
+    }
+    atomicReqEnabled = false;
+}
+
+// ---- VFCT / AtomBIOS ROM loading & board validation ------------------------
+void GarnetDriver::loadVfctAndAtomBoard() {
+    if (!pciDevice) return;
+    OSObject *prop = pciDevice->copyProperty("ATY,bin_image");
+    if (!prop) prop = pciDevice->copyProperty("VFCT");
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        const unsigned int len = data->getLength();
+        if (len >= 0x4au && len <= (2u << 20)) {
+            vfctCopy = static_cast<uint8_t *>(IOMalloc(len));
+            if (vfctCopy) {
+                memcpy(vfctCopy, data->getBytesNoCopy(), len);
+                vfctSize = len;
+                rdna4atom::PciIdentity id {};
+                id.bus       = pciDevice->getBusNumber();
+                id.slot      = pciDevice->getDeviceNumber();
+                id.function  = pciDevice->getFunctionNumber();
+                id.vendor    = pciVendor;
+                id.device    = pciDeviceId;
+                id.subVendor = pciDevice->configRead16(kIOPCIConfigSubSystemVendorID);
+                id.subDevice = pciDevice->configRead16(kIOPCIConfigSubSystemID);
+                atomBoardOk  = rdna4atom::parse_rom(vfctCopy, vfctSize, id, atomBoard);
+            }
+        }
+    }
+    if (prop) prop->release();
+}

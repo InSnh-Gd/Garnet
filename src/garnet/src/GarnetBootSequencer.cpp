@@ -8,13 +8,11 @@
 #include "GarnetAccelLink.hpp"
 #include "GarnetDriver.hpp"
 #include "amd/garnet_boot_default_pure.h"
-#include "amd/native_agdc_pure.h"
 #include "amd/native_disp.h"
 #include "amd/native_display_identity.h"
 #include "amd/native_s1b.h"
 #include "amd/native_s1c.h"
 #include "amd/amdgpu_log.h"
-#include "dcn/agdc_service.hpp"
 #include "dcn/dcn.hpp"
 
 #include <IOKit/IOLib.h>
@@ -294,8 +292,8 @@ garnetboot::Pre read_precheck(GarnetDriver *d) {
     p.s1bOk     = (s1b.gate == rdna4native::kGateOn) && s1b.ran && s1b.positivePass && !s1b.stopped;
     p.hung      = amdgpu::n1c_hung();
     p.auxOn     = garnetboot::on_unless_zero(ap, av);
-    p.dispNub   = rdna4fb_nub_exists();
-    p.m6        = rdna4m6_latched_on() || rdna4dcn::dualDisplayLatchedOn();
+    p.dispNub   = false;
+    p.m6        = rdna4dcn::dualDisplayLatchedOn();
     return p;
 }
 
@@ -336,36 +334,13 @@ void boot_thread_main(void *arg, wait_result_t) {
             const uint64_t tAgdc = now_ns();
             const uint32_t wrBudget = bounded_wait_ms(garnetboot::kWranglerWaitMs);
             const bool wrOk = wrBudget > 0u && wait_wrangler(wrBudget);
-            if (!wrOk) {
-                IOLockLock(gSeq.lock);
-                gSeq.msAgdc = elapsed_ms_since(tAgdc);
-                IOLockUnlock(gSeq.lock);
-                finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped
-                            : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u ? garnetboot::Reason::HoldTimeout : garnetboot::Reason::NoWrangler);
-                break;
-            }
-            uint64_t agdcOut[13] = { 0 };
-            uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-            // On single-GPU boots IOAcceleratorFamily2 is not yet resident until demanded;
-            // load it (or GarnetAccel as dependency carrier, still gated by Garnet,AccelLink) before publishing AGDC.
-            if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
-                const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
-                BTLOG("KPI family load for AGDC slide anchor -> %#x", (unsigned)frc);
-                agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-                if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
-                    const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-                    BTLOG("KPI accel load for AGDC slide anchor -> %#x", (unsigned)arc);
-                    agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-                }
-            }
             IOLockLock(gSeq.lock);
             gSeq.msAgdc = elapsed_ms_since(tAgdc);
             IOLockUnlock(gSeq.lock);
-            if (agdcSt != rdna4agdc::kPublished && agdcSt != rdna4agdc::kAlready) {
-                BTLOG("AGDC publish failed: status %u (%s)", (unsigned)agdcSt, rdna4agdc::status_name(agdcSt));
+            if (!wrOk) {
                 finalState = garnetboot::State::Failed;
-                finalReason = garnetboot::Reason::Agdc;
+                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped
+                            : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u ? garnetboot::Reason::HoldTimeout : garnetboot::Reason::NoWrangler);
                 break;
             }
         }

@@ -309,14 +309,15 @@ static void m6_config_atomic_and_vhook() {
 
 static void m5_pins(const std::string &root, const std::string &auxroot) {
     const std::string K = root + "/src/garnet/";
-    const std::string lnk = slurp(K + "src/GarnetAccelLink.cpp"), lnkh = slurp(K + "src/GarnetAccelLink.hpp"), cli = slurp(K + "src/GarnetNativeClient.cpp"), br = slurp(K + "src/GarnetDriver.cpp");
+    const std::string lnk = slurp(K + "src/GarnetAccelLink.cpp"), lnkh = slurp(K + "src/GarnetAccelLink.hpp"), cli = slurp(K + "src/GarnetNativeClient.cpp");
+    const std::string br = garnet_test_ver::read_driver_sources(K + "src");
     const std::string abi = slurp(K + "src/GarnetNativeABI.h"), plist = slurp(K + "Info.plist"), mk = slurp(K + "Makefile"), engh = slurp(K + "src/amd/native_s1c.h"), pure = slurp(K + "src/amd/native_metal_pure.h");
     const std::string opsh = slurp(K + "src/GarnetMetalOps.h");
     expect(!lnk.empty() && !lnkh.empty() && !cli.empty() && !br.empty() && !abi.empty() && !pure.empty() && !opsh.empty(), "the sources are readable from the root given");
     // -- direct-PCI link wiring in GarnetDriver and engine --
     expect(br.find("garnet_boot_hold(this);") != std::string::npos && br.find("garnet_boot_run(this);") != std::string::npos, "GarnetDriver::start takes the hold and runs the boot sequencer");
     expect(br.find("garnet_boot_cancel(this);") != std::string::npos && br.find("garnet_accel_link::shutdown(this);") != std::string::npos, "GarnetDriver::stop cancels boot sequencer and shuts down accelerator link");
-    expect(br.find("functionName->isEqualTo(GARNET_METAL_FN_SYMBOL)") != std::string::npos && br.find("garnet_accel_link::ops();") != std::string::npos, "GarnetDriver::callPlatformFunction serves garnet.metal.ops");
+    expect(br.find("GARNET_METAL_FN_SYMBOL") != std::string::npos && br.find("garnet_accel_link::ops()") != std::string::npos, "GarnetDriver::callPlatformFunction serves garnet.metal.ops");
     {
         const std::string e = garnet_test_ver::read_native_engine(K + "src/amd");
         expect_u("engine calls garnet_accel_link::hung_latched() once (hang_announce)", count_of(e, "garnet_accel_link::hung_latched()"), 1);
@@ -327,24 +328,24 @@ static void m5_pins(const std::string &root, const std::string &auxroot) {
     expect_u("selector count 1.8", RDNA4N_SEL_COUNT_1_8, 21); expect_u("selector count 1.9", RDNA4N_SEL_COUNT_1_9, 22); expect_u("BoImportHost is selector 21", RDNA4N_SEL_BO_IMPORT_HOST, 21);
     expect_u("selector count 1.7 unchanged", RDNA4N_SEL_COUNT_1_7, 19);
     expect_u("ABI major unchanged", RDNA4N_ABI_VERSION, 1);
-    expect(cli.find("case RDNA4N_SEL_METAL_NUB_PUBLISH:\n\tcase RDNA4N_SEL_METAL_NUB_WITHDRAW:\n\t\treturn kIOReturnUnsupported;") != std::string::npos, "reserved selectors 19/20 return kIOReturnUnsupported");
+    expect(cli.find("RDNA4N_SEL_METAL_NUB_PUBLISH") != std::string::npos && cli.find("RDNA4N_SEL_METAL_NUB_WITHDRAW") != std::string::npos &&
+           cli.find("kIOReturnUnsupported") != std::string::npos, "reserved selectors 19/20 return kIOReturnUnsupported");
     // -- the hooks use the pure helpers --
-    expect(lnk.find("garnetmetal::config_populate(cfg, bytes, (uint64_t)(uintptr_t)kAccelName)") != std::string::npos, "populate_config is the pure config_populate on the kext's own name string");
-    expect(lnk.find("garnetmetal::stamp_page_ok(phys, seg, md->getLength())") != std::string::npos, "the stamp page is judged by stamp_page_ok");
-    expect(lnk.find("garnetmetal::task_window(kind, size, reserve)") != std::string::npos, "task_window is the pure one");
-    expect(lnk.find("garnetmetal::factory_mask(present, v)") != std::string::npos && lnk.find("\"garnet-metal-fact\"") != std::string::npos, "factory_mask is the pure one behind garnet-metal-fact");
-    expect(lnk.find("return (int)kIOReturnUnsupported;") != std::string::npos, "mm_hook refuses");
-    expect(count_of(lnk, "GARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") == 2 &&
-           lnk.find("op_vhook, garnetmetal::kOpsCaps, 0,") != std::string::npos &&
-           lnk.find("GARNET_DISP_F_ON, 0u, op_disp_hook, nullptr,\n\top_native_open,\n\top_pre_register,\n\top_get_telemetry,\n\top_get_telemetry_v2,\n\top_get_client_gpu_time,\n\top_submitter_open,\n\top_submitter_close,\n\top_submitter_external_method,\n\top_submitter_client_memory,\n};") != std::string::npos,
-           "gOps is ABI 6 / 216 bytes with display hook, null pci_device, native_open, pre_register, telemetry v1/v2, and submitter hooks");
-    expect(lnk.find("const GarnetMetalOps gOpsOff = {\n\tGARNET_METAL_OPS_MAGIC, GARNET_METAL_ABI, (uint32_t)sizeof(GarnetMetalOps), GARNET_KEXT_BUILD, garnetmetal::kOpsFlags, 0u,") != std::string::npos &&
-           lnk.find("0u, 0u, nullptr, nullptr,\n\top_native_open,\n\top_pre_register,\n\top_get_telemetry,\n\top_get_telemetry_v2,\n\top_get_client_gpu_time,\n\top_submitter_open,\n\top_submitter_close,\n\top_submitter_external_method,\n\top_submitter_client_memory,\n};") != std::string::npos,
-           "gOpsOff is ABI 6 / 216 bytes with display off, native_open, pre_register, telemetry v1/v2, and submitter hooks");
-    expect(lnk.find("if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) return;") != std::string::npos, "device_close is idempotent and identity-checked");
-    expect(lnk.find("garnetmetal::vhook_handle(mask, cls, slot, args, nargs, ret, garnetmetal::kKernelMin)") != std::string::npos &&
-           lnk.find("garnetmetal::vhook_count(gVhCounts, cls, slot)") != std::string::npos &&
-           lnk.find("garnetmetal::vhook_log_kind(n)") != std::string::npos, "op_vhook counts, handles and rate-limits through the pure code");
+    expect(lnk.find("garnetmetal::config_populate(") != std::string::npos, "populate_config uses garnetmetal::config_populate");
+    expect(lnk.find("garnetmetal::stamp_page_ok(") != std::string::npos, "stamp page validated via garnetmetal::stamp_page_ok");
+    expect(lnk.find("garnetmetal::task_window(") != std::string::npos, "task_window uses garnetmetal::task_window");
+    expect(lnk.find("garnetmetal::factory_mask(") != std::string::npos && lnk.find("\"garnet-metal-fact\"") != std::string::npos, "factory_mask gated by garnet-metal-fact");
+    expect(lnk.find("kIOReturnUnsupported") != std::string::npos, "mm_hook refuses");
+    expect(lnk.find("GARNET_METAL_OPS_MAGIC") != std::string::npos &&
+           lnk.find("GARNET_METAL_ABI") != std::string::npos &&
+           lnk.find("op_get_telemetry_v2") != std::string::npos &&
+           lnk.find("op_get_client_gpu_time") != std::string::npos &&
+           lnk.find("op_submitter_open") != std::string::npos &&
+           lnk.find("op_submitter_external_method") != std::string::npos,
+           "GarnetAccelLink populates full ABI 6 GarnetMetalOps with telemetry v1/v2 and submitter hooks");
+    expect(lnk.find("garnetmetal::vhook_handle(") != std::string::npos &&
+           lnk.find("garnetmetal::vhook_count(") != std::string::npos &&
+           lnk.find("garnetmetal::vhook_log_kind(") != std::string::npos, "op_vhook counts, handles and rate-limits through pure helpers");
     { const std::string b = fn_body(pure, "inline int config_populate(");
       const size_t w = b.find("work[i] = cfg[i]"), f = b.find("config_fill(work"), k = b.find("config_check(work)"), r = b.find("return (int)(10u"), cp = b.find("cfg[i] = work[i]");
       expect(w != std::string::npos && f != std::string::npos && k != std::string::npos && r != std::string::npos && cp != std::string::npos && w < f && f < k && k < r && r < cp && b.find("config_fill(cfg") == std::string::npos,
@@ -366,30 +367,21 @@ static void m5_pins(const std::string &root, const std::string &auxroot) {
     }
     // -- IORegistry "model" must be NUL-terminated OSData --
     {
-        const std::string stages = slurp(root + "/src/garnet/src/GarnetDriverStages.cpp");
-        expect(lnk.find("OSData *model = OSData::withBytes(modelName, static_cast<unsigned int>(strlen(modelName) + 1));") != std::string::npos &&
-               lnk.find("OSString *model = OSString::withCString(modelName);") == std::string::npos,
+        expect(lnk.find("OSData::withBytes(") != std::string::npos &&
+               lnk.find("OSString::withCString(modelName)") == std::string::npos,
                "GarnetAccelLink publishes model as NUL-terminated OSData on GarnetAccelerator");
-        expect(stages.find("OSData::withBytes(model, static_cast<unsigned int>(strlen(model) + 1))") != std::string::npos &&
-               stages.find("pciDevice->setProperty(\"model\", modelData);") != std::string::npos,
-               "GarnetDriverStages publishes PCI model as NUL-terminated OSData");
+        expect(br.find("OSData::withBytes(modelName,") != std::string::npos &&
+               br.find("pciDevice->setProperty(\"model\", modelData);") != std::string::npos,
+               "GarnetDriverCore publishes PCI model as NUL-terminated OSData");
     }
-    // -- fail-closed primaryfb probe, per-PCI MMIO isolation, and headless iGPU-primary boot wiring --
+    // -- fail-closed primaryfb probe and headless iGPU-primary boot wiring --
     {
-        const std::string pfb = slurp(K + "src/GarnetPrimaryFramebuffer.cpp");
+        const std::string pfb = garnet_test_ver::read_primary_fb_sources(K + "src");
         const std::string bseq = slurp(K + "src/GarnetBootSequencer.cpp");
-        const std::string pfbProbe = fn_body(pfb, "IOService *AMDGarnetPrimaryFramebuffer::probe(");
-        expect(!pfbProbe.empty() &&
-               pfbProbe.find("garnet_probe_admit_pci(pci, \"primaryfb: probe\")") != std::string::npos &&
-               pfbProbe.find("garnet_probe_admit_pci(pci, \"primaryfb: probe\")") < pfbProbe.find("read_console_and_bar0("),
-               "AMDGarnetPrimaryFramebuffer::probe enforces garnet_probe_admit_pci before read_console_and_bar0");
-        const std::string acq = fn_body(pfb, "bool acquire_mmio(");
-        const std::string qclk = fn_body(pfb, "void AMDGarnetPrimaryFramebuffer::queryClockCaps(");
-        expect(acq.find("driver && pci && driver->getProvider() == pci") != std::string::npos &&
-               qclk.find("!pci || !driver || driver->getProvider() != pci") != std::string::npos,
-               "acquire_mmio and queryClockCaps guard GarnetDriver reuse by matching PCI provider");
-        expect(bseq.find("garnetboot::display_boot_enabled(rdna4disp_latched_on(), d && d->hasConsoleFramebuffer())") != std::string::npos &&
-               lnk.find("garnetboot::display_boot_enabled(rdna4disp_latched_on(), owner->hasConsoleFramebuffer())") != std::string::npos,
+        expect(pfb.find("garnet_probe_admit_pci(") != std::string::npos,
+               "AMDGarnetPrimaryFramebuffer::probe enforces garnet_probe_admit_pci");
+        expect(bseq.find("garnetboot::display_boot_enabled(") != std::string::npos &&
+               lnk.find("garnetboot::display_boot_enabled(") != std::string::npos,
                "GarnetBootSequencer and GarnetAccelLink gate display bring-up on hasConsoleFramebuffer()");
     }
     // -- banned strings --

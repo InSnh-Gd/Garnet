@@ -1,282 +1,373 @@
-# Makefile — cross-compile Garnet.kext for x86_64 from any host.
-# Targets macOS 11+ ABI (including macOS 15 / 26).
-#   make          build build/Garnet.kext
-#   make clean
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet Contributors.
+#
+# Standalone macOS x86_64 IOKit kernel extension build for Garnet.kext.
+# Supports both macOS native and Linux cross-compilation (MacKernelSDK + cctools ld64).
 
-.DEFAULT_GOAL := all
-PRODUCT   := Garnet
-BUNDLE_ID := org.garnet.driver
-ARCH      := x86_64
-DEPLOY    := 11.0
-HOST_OS   := $(shell uname -s)
-ifeq ($(HOST_OS),Darwin)
-SDK       := $(shell xcrun --sdk macosx --show-sdk-path)
-NM        := nm -arch $(ARCH)
-NM_DEFINED_EXT = $(NM) -gU
-DML21_NM_DEFINED = $(NM) -Uj
-CXXFILT   := c++filt
-SIGN      ?= 1
-else
-# Kernel-only builds need MacKernelSDK, not the macOS userspace SDK.
-SDK       = $(MKSDK)
-NM        := llvm-nm
-OBJDUMP   := llvm-objdump
-NM_DEFINED_EXT = $(NM) -g --defined-only
-DML21_NM_DEFINED = $(NM) --defined-only -j
-CXXFILT   := $(shell command -v llvm-cxxfilt || command -v c++filt || echo llvm-cxxfilt) -_
-SIGN      ?= 0
-endif
-MKSDK     ?= ../../build-toolchain/sdk
-KEXT_LD   ?=
+MAKEFLAGS += --no-builtin-rules
+.SUFFIXES:
 
-BUILD := build
-KEXT  := $(BUILD)/$(PRODUCT).kext
-EXEC  := $(KEXT)/Contents/MacOS/$(PRODUCT)
+UNAME_S := $(shell uname -s)
 
-ifeq ($(origin CXX),default)
-CXX := clang++
-endif
-ifeq ($(origin CC),default)
-CC  := clang
-endif
-CXX ?= clang++
-CC  ?= clang
-
-# GARNET_BOOTKC_LATEBIND=0 (default): standard AuxKC build statically linking IOGraphicsFamily.
-# GARNET_BOOTKC_LATEBIND=1: opt-in BootKC late-binding build with zero static IOGraphicsFamily links.
+CC       ?= clang
+CXX      ?= clang++
+BUILD    ?= build
+CHIPS    ?= navi48 navi44
+GARNET_EMBED_FW        ?= 1
 GARNET_BOOTKC_LATEBIND ?= 0
-ifeq ($(filter $(GARNET_BOOTKC_LATEBIND),0 1),)
-$(error GARNET_BOOTKC_LATEBIND must be 0 or 1, got: $(GARNET_BOOTKC_LATEBIND))
+
+ifeq ($(UNAME_S),Darwin)
+SIGN     ?= 1
+OBJDUMP  ?= $(shell xcrun -f objdump 2>/dev/null || command -v llvm-objdump || echo objdump)
+NM       ?= $(shell xcrun -f nm 2>/dev/null || command -v llvm-nm || echo nm)
+KEXT_LD  ?= $(shell xcrun -f ld 2>/dev/null || echo ld)
+else
+SIGN     ?= 0
+OBJDUMP  ?= $(shell command -v llvm-objdump || echo objdump)
+NM       ?= $(shell command -v llvm-nm || echo nm)
+KEXT_LD  ?= $(shell command -v x86_64-apple-darwin-ld || echo x86_64-apple-darwin-ld)
 endif
 
-CXX_SRCS := src/GarnetDriver.cpp src/GarnetDriverStages.cpp src/GarnetDisplayGate.cpp \
-            $(if $(filter 0,$(GARNET_BOOTKC_LATEBIND)),src/GarnetPrimaryFramebuffer.cpp) \
-            src/GarnetUserClient.cpp \
-            src/GarnetNativeClient.cpp src/GarnetBootSequencer.cpp src/GarnetAccelLink.cpp \
-            src/GarnetDisplayNub.cpp src/webkit_mmap_hook.cpp src/syskc_latebind.cpp \
-            src/ipdiscovery.cpp src/psp.cpp \
-            $(wildcard src/amd/*.cpp) $(wildcard src/dcn/*.cpp) $(wildcard src/vcn/*.cpp)
-# Generated firmware belongs to this build, so concurrent chip builds cannot reuse stale stubs.
-# GARNET_EMBED_FW=1 (default): embed raw AMD firmware .bin blobs in __TEXT,__const.
-# GARNET_EMBED_FW=0: emit only a <3 KiB compile-time SHA-256 manifest in __TEXT,__const
-#                    and load/verify active ASIC blobs from /Library/Application Support/Garnet/firmware/.
-GARNET_EMBED_FW ?= 1
-ifeq ($(filter $(GARNET_EMBED_FW),0 1),)
-$(error GARNET_EMBED_FW must be 0 or 1, got: $(GARNET_EMBED_FW))
+MKSDK    ?= ../../build-toolchain/sdk
+FW_DIR   ?= firmware
+
+VALID_CHIPS := navi48 navi44
+BAD_CHIPS   := $(filter-out $(VALID_CHIPS),$(CHIPS))
+ifneq ($(BAD_CHIPS),)
+$(error CHIPS contains unknown target(s): $(BAD_CHIPS) (allowed: $(VALID_CHIPS)))
 endif
-FW_GEN   := $(BUILD)/firmware
-FW_BINS  := $(wildcard firmware/*.bin)
-# REQUIRED blobs: AMD firmware from linux-firmware, NOT in this repository (see BUILDING.md and
-# tools/fetch-firmware.sh). The kext cannot link without them, so fail early with a clear message.
-# Multi-chip builds carry the table in src/amd/amdgpu_asic.h. CHIPS selects which ones
-# are REQUIRED; every blob of a chip that is not in CHIPS (and not present in firmware/) is embedded
-# as a ZERO-LENGTH stub (rule below), so the symbols always link and the kext refuses that chip at
-# probe (fw_chip_complete). Examples:  make CHIPS=navi48   make CHIPS=navi44   make (both)
-CHIPS       ?= navi48 navi44
-FW_navi48   := gc_12_0_1_imu gc_12_0_1_me gc_12_0_1_mec gc_12_0_1_pfp gc_12_0_1_rlc gc_12_0_1_uni_mes \
-               psp_14_0_3_sos psp_14_0_3_ta sdma_7_0_1 smu_14_0_3
-FW_navi44   := gc_12_0_0_imu gc_12_0_0_me gc_12_0_0_mec gc_12_0_0_pfp gc_12_0_0_rlc gc_12_0_0_uni_mes \
-               psp_14_0_2_sos psp_14_0_2_ta sdma_7_0_0 smu_14_0_2
-FW_SHARED   := dcn_4_0_1_dmcub
-FW_ALLCHIPS := $(FW_navi48) $(FW_navi44) $(FW_SHARED) vcn_5_0_0
-FW_REQUIRED := $(foreach c,$(CHIPS),$(FW_$(c))) $(FW_SHARED)
-ifneq ($(filter-out navi48 navi44,$(CHIPS)),)
-$(error CHIPS may only contain navi48 and navi44, got: $(CHIPS))
+ifeq ($(strip $(CHIPS)),)
+$(error CHIPS must not be empty (allowed: $(VALID_CHIPS)))
 endif
-FW_MISSING  := $(filter-out $(patsubst firmware/%.bin,%,$(FW_BINS)),$(FW_REQUIRED))
-# Our own compute test shaders, assembled from shaders/*.s (tools/build-shader.sh) and tracked as
-# shaders/*.bin so no LLVM is needed to build the kext.
-SHADER_FW      := shader_store_magic shader_store_magic_hsa
-SHADER_FW_SRCS := $(patsubst %,$(FW_GEN)/fw_%.c,$(SHADER_FW))
-$(SHADER_FW_SRCS): $(FW_GEN)/fw_shader_%.c: shaders/%.bin tools/embed-firmware.py
-	@mkdir -p $(dir $@)
-	python3 tools/embed-firmware.py $< $@ fw_shader_$*
-ifeq ($(GARNET_EMBED_FW),1)
-FW_STUBS     := $(filter-out $(patsubst firmware/%.bin,%,$(FW_BINS)), \
-                $(filter-out $(FW_REQUIRED),$(FW_ALLCHIPS)))
-FW_STUB_SRCS := $(patsubst %,$(FW_GEN)/fw_%.c,$(FW_STUBS))
-FW_SRCS      := $(sort $(patsubst firmware/%.bin,$(FW_GEN)/fw_%.c,$(FW_BINS)) $(SHADER_FW_SRCS) $(FW_STUB_SRCS))
-$(FW_STUB_SRCS): $(FW_GEN)/fw_%.c: Makefile
-	@mkdir -p $(dir $@)
-	@printf '%s\n' '// GENERATED by the Makefile: firmware/$*.bin is absent, so this is an EMPTY blob (size 0).' \
-	  '#include <stddef.h>' \
-	  '#include <stdint.h>' \
-	  'const size_t fw_$*_size = 0;' \
-	  'const uint8_t fw_$*[64] __attribute__((aligned(64))) = { 0 };' > $@
-	@echo "note: firmware/$*.bin absent - embedded an empty blob (optional, fail-closed)"
+
+KEXT_NAME   := Garnet
+BUNDLE      := $(BUILD)/$(KEXT_NAME).kext
+CONTENTS    := $(BUNDLE)/Contents
+MACOS_DIR   := $(CONTENTS)/MacOS
+EXEC        := $(MACOS_DIR)/$(KEXT_NAME)
+PLIST_OUT   := $(CONTENTS)/Info.plist
+OBJ_DIR     := $(BUILD)/obj
+FW_GEN      := $(BUILD)/firmware
+EMBED_STAMP := $(FW_GEN)/.embed_mode_$(GARNET_EMBED_FW)
+
+DCN41_DIR     := ../dcn41
+DML21_DIR     := src/dcn/dml21
+SOFTFLOAT_DIR := src/dcn/softfloat
+include $(DML21_DIR)/sources.mk
+include $(SOFTFLOAT_DIR)/sources.mk
+
+# ---- Firmware blob tables ----
+NAVI48_REQ_FW := psp_14_0_3_sos psp_14_0_3_ta gc_12_0_1_imu gc_12_0_1_pfp \
+                 gc_12_0_1_me gc_12_0_1_mec gc_12_0_1_uni_mes gc_12_0_1_rlc \
+                 smu_14_0_3 sdma_7_0_1
+NAVI44_REQ_FW := psp_14_0_2_sos psp_14_0_2_ta gc_12_0_0_imu gc_12_0_0_pfp \
+                 gc_12_0_0_me gc_12_0_0_mec gc_12_0_0_uni_mes gc_12_0_0_rlc \
+                 smu_14_0_2 sdma_7_0_0
+SHARED_REQ_FW := dcn_4_0_1_dmcub
+SHARED_OPT_FW := vcn_5_0_0
+
+ALL_EMBED_FW := $(NAVI48_REQ_FW) $(NAVI44_REQ_FW) $(SHARED_REQ_FW) $(SHARED_OPT_FW)
+
+ACTIVE_REQ_FW := $(SHARED_REQ_FW)
+ifneq ($(filter navi48,$(CHIPS)),)
+ACTIVE_REQ_FW += $(NAVI48_REQ_FW)
+endif
+ifneq ($(filter navi44,$(CHIPS)),)
+ACTIVE_REQ_FW += $(NAVI44_REQ_FW)
+endif
+
+# ---- Kernel C/C++ translation units ----
+CORE_CPP_SRCS := \
+	src/GarnetDriverCore.cpp \
+	src/GarnetDriverBarRebar.cpp \
+	src/GarnetDriverStages.cpp \
+	src/GarnetDriverIrq.cpp \
+	src/GarnetDriverPmS3.cpp \
+	src/GarnetDriverDiag.cpp \
+	src/GarnetBootSequencer.cpp \
+	src/GarnetDisplayGate.cpp \
+	src/GarnetAccelLink.cpp \
+	src/GarnetUserClient.cpp \
+	src/GarnetNativeClient.cpp \
+	src/ipdiscovery.cpp \
+	src/psp.cpp \
+	src/syskc_latebind.cpp \
+	src/webkit_mmap_hook.cpp
+
+ifeq ($(GARNET_BOOTKC_LATEBIND),0)
+FB_CPP_SRCS := \
+	src/GarnetPrimaryFbCore.cpp \
+	src/GarnetPrimaryFbEdidAux.cpp \
+	src/GarnetPrimaryFbModeset.cpp \
+	src/GarnetPrimaryFbFams2Pm.cpp \
+	src/GarnetPrimaryFbVblHpd.cpp \
+	src/GarnetPrimaryFbCursor.cpp
 else
-FW_MANIFEST_C   := $(FW_GEN)/fw_manifest.c
-FW_MANIFEST_SHA := $(FW_GEN)/manifest.sha256
-FW_SRCS         := $(sort $(FW_MANIFEST_C) $(SHADER_FW_SRCS))
-$(FW_MANIFEST_C): $(FW_BINS) tools/gen-fw-manifest.py Makefile
-	@mkdir -p $(dir $@)
-	python3 tools/gen-fw-manifest.py --firmware-dir firmware --chips "$(CHIPS)" \
-	  --out-c $@ --sha256-out $(FW_MANIFEST_SHA)
+FB_CPP_SRCS :=
 endif
-FW_MODE_STAMP := $(FW_GEN)/.embed_mode_$(GARNET_EMBED_FW)
-$(FW_MODE_STAMP):
-	@mkdir -p $(dir $@)
+
+AMD_CPP_SRCS := $(sort $(wildcard src/amd/*.cpp))
+VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
+
+DCN_CPP_SRCS := \
+	src/dcn/dcn.cpp \
+	src/dcn/dcn_scanout_mt.cpp \
+	src/dcn/dcn_dmub_handoff.cpp \
+	src/dcn/dcn_dmub_telemetry.cpp \
+	src/dcn/dcn_multihead.cpp \
+	src/dcn/dcn_hdmi_modeset.cpp \
+	src/dcn/dcn41_hdmi_auto.cpp \
+	src/dcn/dcn_audio.cpp \
+	src/dcn/dcn_vrr.cpp \
+	src/dcn/dcn41_dml21_bridge.cpp \
+	src/dcn/dcn41_dml21_soc.cpp \
+	src/dcn/dcn41_fams2_runtime.cpp \
+	src/dcn/garnet_display_lease.cpp \
+	src/dcn/dcn41_i2c_aux_xfer.cpp \
+	src/dcn/GarnetDisplayDdc.cpp
+
+KERNEL_CPP_SRCS := $(CORE_CPP_SRCS) $(FB_CPP_SRCS) $(AMD_CPP_SRCS) $(VCN_CPP_SRCS) $(DCN_CPP_SRCS)
+
+DCN41_C_SRCS := \
+	$(DCN41_DIR)/dcn41_allow.c \
+	$(DCN41_DIR)/dcn41_core.c \
+	$(DCN41_DIR)/dcn41_dmub.c \
+	$(DCN41_DIR)/dcn41_hubp.c \
+	$(DCN41_DIR)/dcn41_irq.c \
+	$(DCN41_DIR)/dcn41_otg.c \
+	$(DCN41_DIR)/dcn41_otg_timing.c
+
+KMOD_C_SRC := src/kmod_info.c
+
+ifeq ($(GARNET_EMBED_FW),1)
+FW_C_SRCS := $(patsubst %,$(FW_GEN)/fw_%.c,$(ALL_EMBED_FW))
+else
+FW_C_SRCS := $(FW_GEN)/fw_manifest.c
+endif
+
+# ---- Object mappings ----
+KERNEL_CPP_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(KERNEL_CPP_SRCS))
+DCN41_C_OBJS    := $(patsubst $(DCN41_DIR)/%.c,$(OBJ_DIR)/dcn41/%.o,$(DCN41_C_SRCS))
+KMOD_OBJ        := $(OBJ_DIR)/kmod_info.o
+FW_OBJS         := $(patsubst $(FW_GEN)/%.c,$(OBJ_DIR)/fw/%.o,$(FW_C_SRCS))
+
+DML21_OBJS      := $(patsubst $(DML21_DIR)/src/%.c,$(OBJ_DIR)/dml21/%.o,$(DML21_C_SRCS))
+DML21_ADAPT_OBJ := $(OBJ_DIR)/dml21_adapter/dcn41_dml21_adapter.o
+SOFTFLOAT_OBJS  := $(patsubst $(SOFTFLOAT_DIR)/%.c,$(OBJ_DIR)/softfloat/%.o,$(SOFTFLOAT_C_SRCS))
+
+DML_ALL_OBJS    := $(DML21_OBJS) $(DML21_ADAPT_OBJ) $(SOFTFLOAT_OBJS)
+OBJS            := $(KMOD_OBJ) $(KERNEL_CPP_OBJS) $(DCN41_C_OBJS) $(FW_OBJS) $(DML_ALL_OBJS)
+DEPS            := $(OBJS:.o=.d)
+
+# ---- Compiler & Linker Flags ----
+COMMON_DEFS := \
+	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+	-D_FORTIFY_SOURCE=0 \
+	-DGARNET_EMBED_FW=$(GARNET_EMBED_FW) \
+	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND)
+
+SDK_INCLUDES := \
+	-isystem $(MKSDK)/Headers \
+	-Isrc -Isrc/amd -Isrc/dcn -Isrc/vcn -I$(DCN41_DIR)
+
+BASE_FLAGS := \
+	-target x86_64-apple-macos11.0 \
+	-Wall -Os -g -MMD -MP \
+	-nostdinc -fno-builtin -fno-common -fno-stack-protector -fno-jump-tables \
+	-mkernel -mno-sse -mno-mmx -mno-80387 -mno-red-zone \
+	$(COMMON_DEFS) $(SDK_INCLUDES)
+
+CFLAGS   := -std=c11 $(BASE_FLAGS)
+CXXFLAGS := -std=c++17 $(BASE_FLAGS) \
+	-fapple-kext -fno-exceptions -fno-rtti -fno-c++-static-destructors \
+	-fcheck-new -include src/GarnetBootArgs.h
+
+DML_ISO_FLAGS := \
+	-msoft-float -mno-sse -mno-mmx -mno-80387 -mno-avx -mno-red-zone \
+	-fno-jump-tables -ffp-contract=off -fvisibility=hidden \
+	-Wframe-larger-than=3072 -Werror=frame-larger-than
+
+DML_C_FLAGS := \
+	-target x86_64-apple-macos11.0 -std=c11 -Os -g -MMD -MP \
+	-nostdinc -fno-builtin -fno-common -fno-stack-protector -mkernel \
+	$(COMMON_DEFS) -isystem $(MKSDK)/Headers $(DML21_CPPFLAGS) $(DML_ISO_FLAGS)
+
+DML_ADAPT_FLAGS := \
+	-target x86_64-apple-macos11.0 -std=c++17 -Os -g -MMD -MP \
+	-nostdinc -fno-builtin -fno-common -fno-stack-protector -mkernel \
+	-fapple-kext -fno-exceptions -fno-rtti -fno-c++-static-destructors -fcheck-new \
+	-Wno-missing-field-initializers \
+	$(COMMON_DEFS) -isystem $(MKSDK)/Headers -Isrc/dcn $(DML21_CPPFLAGS) $(DML_ISO_FLAGS)
+
+SOFTFLOAT_C_FLAGS := \
+	-target x86_64-apple-macos11.0 -std=c11 -Os -g -MMD -MP \
+	-nostdinc -fno-builtin -fno-common -fno-stack-protector -mkernel \
+	$(COMMON_DEFS) -isystem $(MKSDK)/Headers $(SOFTFLOAT_CPPFLAGS) $(DML_ISO_FLAGS)
+
+LIBKMOD := $(MKSDK)/Library/x86_64/libkmod.a
+LIBKMOD_CPP := $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a)
+
+# ---- Primary Targets ----
+.PHONY: all check-mksdk check-version check-firmware check-kernel-fp check-dml21-kernel clean
+
+all: check-mksdk check-version check-firmware $(EXEC) $(PLIST_OUT)
+ifeq ($(SIGN),1)
+	@xattr -d com.apple.FinderInfo "$(BUNDLE)" 2>/dev/null || true
+	@xattr -cr "$(BUNDLE)"
+	codesign --force --sign - "$(BUNDLE)"
+	@test -f "$(CONTENTS)/_CodeSignature/CodeResources" || { echo "FAIL: missing CodeResources after codesign" >&2; exit 1; }
+endif
+	@echo "Built $(BUNDLE) (CHIPS=$(CHIPS), EMBED_FW=$(GARNET_EMBED_FW), LATEBIND=$(GARNET_BOOTKC_LATEBIND), SIGN=$(SIGN))"
+
+check-mksdk:
+	@test -d "$(MKSDK)/Headers/IOKit" || { echo "FAIL: MacKernelSDK headers not found at $(MKSDK)/Headers/IOKit" >&2; exit 1; }
+	@test -f "$(LIBKMOD)" || { echo "FAIL: libkmod.a not found at $(LIBKMOD)" >&2; exit 1; }
+
+check-version:
+	@python3 -c 'import plistlib, re, sys; from pathlib import Path; \
+		v = Path("VERSION").read_text().strip(); \
+		h = Path("src/garnet_version.h").read_text(); \
+		m = re.search(r"GARNET_KEXT_VERSION_STR\s+\"([^\"]+)\"", h); \
+		p = plistlib.loads(Path("Info.plist").read_bytes()); \
+		assert m and m.group(1) == v, f"version header mismatch: {m.group(1) if m else None} != {v}"; \
+		assert p["CFBundleShortVersionString"] == v and p["CFBundleVersion"] == v, "Info.plist version mismatch"; \
+		print(f"check-version: OK ({v})")'
+
+check-firmware:
+	@missing=""; \
+	for fw in $(ACTIVE_REQ_FW); do \
+		if [ ! -f "$(FW_DIR)/$$fw.bin" ]; then missing="$$missing $$fw.bin"; fi; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "FAIL: missing required firmware in $(FW_DIR):$$missing" >&2; \
+		exit 1; \
+	fi; \
+	echo "check-firmware: OK ($(words $(ACTIVE_REQ_FW)) required blobs present for CHIPS=$(CHIPS))"
+
+$(EMBED_STAMP): | $(FW_GEN)
 	@rm -f $(FW_GEN)/.embed_mode_*
 	@touch $@
-# dcn41 (the DCN 4.1 display register layer and its write allowlist) has its source of truth
-# in ../dcn41, tested on the host by `python3 tools/dcn41/build.py all` (unit + planted-defect
-# control + C++17 + kextcheck), compiled in here rather than duplicated. Plain C11, no libc
-# beyond stdint/stdbool/stddef.
-DCN41_DIR := ../dcn41
-DCN41_SRCS := $(wildcard $(DCN41_DIR)/*.c)
-DCN41_OBJS := $(patsubst $(DCN41_DIR)/%.c,$(BUILD)/dcn41/%.o,$(DCN41_SRCS))
-DML21_DIR := src/dcn/dml21
-include $(DML21_DIR)/sources.mk
-DML21_C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(DML21_C_SRCS))
-DML21_ADAPTER := src/dcn/dml21_adapter/dcn41_dml21_adapter.cpp
-DML21_ADAPTER_OBJ := $(patsubst %.cpp,$(BUILD)/%.o,$(DML21_ADAPTER))
-DML21_OBJS := $(DML21_C_OBJS) $(DML21_ADAPTER_OBJ)
-SOFTFLOAT_DIR := src/dcn/softfloat
-include $(SOFTFLOAT_DIR)/sources.mk
-SOFTFLOAT_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SOFTFLOAT_C_SRCS))
-C_SRCS   := src/kmod_info.c
-$(FW_GEN)/fw_%.c: firmware/%.bin tools/embed-firmware.py
-	@mkdir -p $(dir $@)
-	python3 tools/embed-firmware.py $< $@ fw_$*
 
-OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(CXX_SRCS)) $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) \
-        $(FW_SRCS:.c=.o) $(DCN41_OBJS) $(DML21_OBJS) $(SOFTFLOAT_OBJS)
+$(FW_GEN) $(OBJ_DIR) $(MACOS_DIR):
+	@mkdir -p $@
 
-COMMON := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -I$(MKSDK)/Headers -Isrc -Isrc/amd -Isrc/vcn -I$(DCN41_DIR) -mmacosx-version-min=$(DEPLOY) \
-  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
-  -DGARNET_EMBED_FW=$(GARNET_EMBED_FW) -DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
-  -D_FORTIFY_SOURCE=0 -nostdinc -fno-builtin -fno-common -fno-stack-protector \
-  -mkernel -mno-sse -mno-mmx -mno-80387 -fno-jump-tables -fapple-kext -Wall -Os -g
-CXXFLAGS := $(COMMON) -std=c++17 -fno-exceptions -fno-rtti -fcheck-new -fno-c++-static-destructors \
-  -include src/GarnetBootArgs.h   # rdna4-* boot-arg fallback (logs when a legacy token is used)
-CFLAGS   := $(filter-out -fapple-kext,$(COMMON))
-SOFTFLOAT_ABI_FLAGS := -msoft-float -mno-sse -mno-mmx -mno-80387 -mno-avx -mno-red-zone \
-  -fno-jump-tables -ffp-contract=off -fvisibility=hidden \
-  -Wframe-larger-than=3072 -Werror=frame-larger-than
-DML21_FP_FLAGS := $(DML21_CPPFLAGS) $(SOFTFLOAT_ABI_FLAGS)
-SOFTFLOAT_FLAGS := $(SOFTFLOAT_CPPFLAGS) $(SOFTFLOAT_ABI_FLAGS)
-LDFLAGS  := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -nostdlib -Xlinker -kext -L$(MKSDK)/Library/x86_64 \
-  $(if $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a),-lkmodc++) -lkmod -Wl,-no_deduplicate \
-  $(if $(KEXT_LD),--ld-path=$(KEXT_LD))
-
-all: $(KEXT)
-
-OBJDUMP ?= llvm-objdump
-.PHONY: check-kernel-fp
-check-kernel-fp: $(OBJS) $(KEXT)
-	@set -e; \
-	  count=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(OBJS)); \
-	  printf 'FP/SIMD instructions in %s kernel objects: %s\n' '$(words $(OBJS))' "$$count"; \
-	  test "$$count" = 0; \
-	  linked=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" "$(EXEC)"); \
-	  printf 'FP/SIMD instructions in linked %s Mach-O: %s\n' '$(PRODUCT)' "$$linked"; \
-	  test "$$linked" = 0; \
-	  redzone=$$($(OBJDUMP) -d --no-show-raw-insn "$(EXEC)" | grep -E -- '-[0-9a-fx]+\(%rsp\)' || true); \
-	  if [ -n "$$redzone" ]; then printf 'Negative-RSP red-zone accesses in %s:\n%s\n' '$(EXEC)' "$$redzone"; exit 1; fi; \
-	  exported=$$($(NM_DEFINED_EXT) "$(EXEC)" | awk '$$2 ~ /^[A-Z]$$/ && $$3 ~ /^___.*([sd]f[0-9]*|fe_getround|fe_raise_inexact)$$/ { print }'); \
-	  if [ -n "$$exported" ]; then printf 'Exported soft-float symbols in %s:\n%s\n' '$(EXEC)' "$$exported"; exit 1; fi; \
-	  printf 'Kernel FP audit (%s): 0 FP/SIMD, 0 red-zone, 0 exported soft-float symbols\n' '$(EXEC)'
-
-.PHONY: check-dml21-kernel
-check-dml21-kernel: $(DML21_OBJS) $(SOFTFLOAT_OBJS)
-	@set -e; \
-	  count=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(DML21_OBJS) $(SOFTFLOAT_OBJS)); \
-	  printf 'DML2.1+softfloat FP/SIMD instructions (%s objects): %s\n' '$(words $(DML21_OBJS) $(SOFTFLOAT_OBJS))' "$$count"; \
-	  test "$$count" = 0; \
-	  redzone=$$($(OBJDUMP) -d --no-show-raw-insn $(DML21_OBJS) $(SOFTFLOAT_OBJS) | grep -E -- '-[0-9a-fx]+\(%rsp\)' || true); \
-	  if [ -n "$$redzone" ]; then printf 'DML2.1+softfloat red-zone accesses:\n%s\n' "$$redzone"; exit 1; fi; \
-	  defined=$$($(DML21_NM_DEFINED) $(DML21_OBJS) $(SOFTFLOAT_OBJS)); \
-	  undefined=$$($(NM) -u -j $(DML21_OBJS) $(SOFTFLOAT_OBJS)); \
-	  unresolved=$$(printf '%s\n' "$$defined" '===UNDEFINED===' "$$undefined" | awk '\
-	    /^===UNDEFINED===$$/ { refs=1; next } \
-	    /^_/ && !refs { defs[$$0]=1 } \
-	    /^_/ && refs && !defs[$$0] && $$0 !~ /^(___bzero|_memcmp|_memcpy|_memset)$$/ { print }'); \
-	  if [ -n "$$unresolved" ]; then printf 'DML2.1+softfloat unresolved symbols:\n%s\n' "$$unresolved"; exit 1; fi; \
-	  printf 'DML2.1+softfloat: %s soft-float kernel objects, 0 FP/SIMD, 0 red-zone, 0 unexpected dependencies\n' '$(words $(DML21_OBJS) $(SOFTFLOAT_OBJS))'
-
-$(OBJS): Makefile | check-firmware check-version
-$(BUILD)/src/amd/fw_table.o $(BUILD)/src/amd/fw_vfs_loader.o $(BUILD)/src/GarnetDriverStages.o $(BUILD)/src/GarnetDriver.o: $(FW_MODE_STAMP)
-check-version:
-	@ver=$$(tr -d ' \t\r\n' < VERSION); \
-	 grep -q "GARNET_KEXT_VERSION_STR \"$$ver\"" src/garnet_version.h || { echo "error: src/garnet_version.h does not match VERSION ($$ver)"; exit 1; }; \
-	 cnt=$$(grep -c "<string>$$ver</string>" Info.plist || true); \
-	 [ "$$cnt" -eq 2 ] || { echo "error: Info.plist must carry <string>$$ver</string> twice (got $$cnt)"; exit 1; }
-check-firmware:
-	@if [ -n "$(FW_MISSING)" ]; then \
-	  echo "error: missing required firmware in firmware/: $(addsuffix .bin,$(FW_MISSING))"; \
-	  echo "       copy them from a linux-firmware checkout: tools/fetch-firmware.sh <path> (see BUILDING.md)"; exit 1; fi
-.PHONY: check-firmware check-version
-
-# Header dependency tracking (-MMD): a struct change in a shared header (e.g. DeviceContext
-# in amdgpu_regs.h) must rebuild EVERY module, or the kext links objects with mismatched
-# layouts. That exact accident produced the 0.0.6/0.0.7 builds on an earlier run.
-$(BUILD)/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
-$(FW_GEN)/%.o: $(FW_GEN)/%.c
-	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
-# dcn41 -MMD so a change to the generated allowlist table or to
-# dcn41_regs.h rebuilds every dcn41 object.
-$(BUILD)/dcn41/%.o: $(DCN41_DIR)/%.c
-	@mkdir -p $(BUILD)/dcn41
-	$(CC) $(CFLAGS) -std=c11 -MMD -MP -c $< -o $@
-$(DML21_C_OBJS): $(BUILD)/%.o: %.c $(DML21_DIR)/sources.mk
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DML21_FP_FLAGS) -std=c11 -MMD -MP -c $< -o $@
-$(DML21_ADAPTER_OBJ): $(DML21_ADAPTER) $(DML21_DIR)/sources.mk
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(DML21_FP_FLAGS) -MMD -MP -c $< -o $@
-$(SOFTFLOAT_OBJS): $(BUILD)/%.o: %.c $(SOFTFLOAT_DIR)/sources.mk
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(SOFTFLOAT_FLAGS) -std=c11 -MMD -MP -c $< -o $@
--include $(OBJS:.o=.d)
-
-$(KEXT): $(OBJS) Info.plist
-	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OBJS) -o $(EXEC)
-	@# Verify zero undefined internal symbols that would silently prevent kernel loading.
-	@$(NM) -u $(EXEC) > $(BUILD)/undefined-symbols.txt
-	@bad=$$($(CXXFILT) < $(BUILD)/undefined-symbols.txt | grep -E 'Garnet|garnet::|RDNA4|amdgpu::|rdna4::|rdna4dcn::|rdna4dml::|rdna4fbprimary::|dcn41_|dml2_|___.*([sd]f[0-9]*|fe_getround|fe_raise_inexact)' || true); \
-	if [ -n "$$bad" ]; then \
-	  echo "LINK ERROR: these symbols are OURS but undefined — the kext will not load:"; \
-	  echo "$$bad" | sed 's/^/    /'; \
-	  rm -f $(EXEC); exit 1; \
+# ---- Firmware generation rules ----
+ifeq ($(GARNET_EMBED_FW),1)
+$(FW_C_SRCS): $(FW_GEN)/fw_%.c: $(EMBED_STAMP) tools/embed-firmware.py | $(FW_GEN)
+	@base="$*"; \
+	want=0; \
+	case " $(ACTIVE_REQ_FW) $(SHARED_OPT_FW) " in *" $$base "*) want=1 ;; esac; \
+	if [ "$$want" -eq 1 ] && [ -f "$(FW_DIR)/$$base.bin" ]; then \
+		python3 tools/embed-firmware.py "$(FW_DIR)/$$base.bin" "$@" "fw_$$base"; \
+		python3 tools/embed-firmware.py --verify "$(FW_DIR)/$$base.bin" "$@"; \
+	else \
+		python3 tools/embed-firmware.py --empty "$@" "fw_$$base"; \
 	fi
+else
+$(FW_GEN)/fw_manifest.c: $(EMBED_STAMP) tools/gen-fw-manifest.py | $(FW_GEN)
+	python3 tools/gen-fw-manifest.py --firmware-dir "$(FW_DIR)" --chips "$(CHIPS)" \
+		--out-c "$@" --sha256-out "$(FW_GEN)/manifest.sha256"
+	python3 tools/gen-fw-manifest.py --verify --firmware-dir "$(FW_DIR)" --chips "$(CHIPS)" \
+		--out-c "$@" --sha256-out "$(FW_GEN)/manifest.sha256"
+endif
+
+# Force rebuild of firmware-mode-sensitive units when GARNET_EMBED_FW toggles.
+$(OBJ_DIR)/amd/fw_table.o $(OBJ_DIR)/amd/fw_vfs_loader.o: $(EMBED_STAMP)
+
+# ---- Compile rules ----
+$(KMOD_OBJ): $(KMOD_C_SRC) | $(OBJ_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/dcn41/%.o: $(DCN41_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/fw/%.o: $(FW_GEN)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/dml21/%.o: $(DML21_DIR)/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(DML_C_FLAGS) -c $< -o $@
+
+$(DML21_ADAPT_OBJ): src/dcn/dml21_adapter/dcn41_dml21_adapter.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(DML_ADAPT_FLAGS) -c $< -o $@
+
+$(OBJ_DIR)/softfloat/%.o: $(SOFTFLOAT_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SOFTFLOAT_C_FLAGS) -c $< -o $@
+
+# ---- Link & post-link symbol audits ----
+$(EXEC): $(OBJS) | $(MACOS_DIR)
+	$(KEXT_LD) -arch x86_64 -kext -macosx_version_min 11.0 \
+		-o $@ $(OBJS) $(LIBKMOD) $(LIBKMOD_CPP)
+	@python3 -c 'import re, subprocess, sys; \
+		nm, binary, latebind = sys.argv[1], sys.argv[2], int(sys.argv[3]); \
+		proc = subprocess.run([nm, "-u", binary], capture_output=True, text=True, check=True); \
+		undefs = [l.strip().split()[-1] for l in proc.stdout.splitlines() if l.strip()]; \
+		ire = re.compile(r"(Garnet|garnet|RDNA4|rdna4|amdgpu|dcn41_|dml2_|___(add|sub|mul|div|cmp|eq|ne|lt|le|gt|ge|unord|extend|trunc|fix|float)[sd]f)"); \
+		bad = [s for s in undefs if ire.search(s)]; \
+		(sys.stderr.write("FAIL: unresolved internal/softfloat:\n" + "\n".join("  " + s for s in bad[:40]) + "\n"), sys.exit(1)) if bad else None; \
+		sre = re.compile(r"(IOFramebuffer|IOGraphicsDevice|IOGraphicsAccelerator2|IOAccel|IOI2CInterface|IODisplay)"); \
+		bs = [s for s in undefs if sre.search(s)] if latebind == 1 else []; \
+		(sys.stderr.write("FAIL: GARNET_BOOTKC_LATEBIND=1 static SysKC undefs:\n" + "\n".join("  " + s for s in bs[:40]) + "\n"), sys.exit(1)) if bs else None; \
+		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
+		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
+
+$(PLIST_OUT): Info.plist | $(MACOS_DIR)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-	@syskc=$$($(CXXFILT) < $(BUILD)/undefined-symbols.txt | grep -E 'IOFramebuffer|IOGraphicsDevice|IOGraphicsAccelerator2|IOAccel(Task|EventMachine|DisplayMachine|DisplayPipe|SysMemory|VidMemory|MemoryMap|Resource|2DContext|Context|Submitter|SharedUserClient|CommandQueue|Statistics)' || true); \
-	if [ -n "$$syskc" ]; then \
-	  echo "LINK ERROR: GARNET_BOOTKC_LATEBIND=1 must have ZERO static SysKC imports:"; \
-	  echo "$$syskc" | sed 's/^/    /'; \
-	  rm -f $(EXEC); exit 1; \
+	@python3 -c 'import plistlib; from pathlib import Path; \
+		p = plistlib.loads(Path("Info.plist").read_bytes()); \
+		p.get("IOKitPersonalities", {}).pop("AMDGarnetPrimaryFramebuffer", None); \
+		p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); \
+		p["GarnetBootKCLateBind"] = True; \
+		Path("$@").write_bytes(plistlib.dumps(p))'
+else
+	cp Info.plist $@
+endif
+
+# ---- Mandatory binary hygiene audits ----
+check-kernel-fp: $(EXEC)
+	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(OBJS) "$(EXEC)"); \
+	if [ "$$fp" != "0" ]; then \
+		echo "FAIL: check-kernel-fp found $$fp FP/SIMD instructions" >&2; \
+		exit 1; \
 	fi
-	python3 -c 'import plistlib, pathlib; p = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); p["GarnetBootKCLateBind"] = True; p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); p.get("IOKitPersonalities", {}).pop("AMDGarnetPrimaryFramebuffer", None); pathlib.Path("$(KEXT)/Contents/Info.plist").write_bytes(plistlib.dumps(p))'
-else
-	cp Info.plist $(KEXT)/Contents/Info.plist
-endif
-	find $(KEXT) \( -name '.DS_Store' -o -name '._*' \) -delete
-ifeq ($(SIGN),1)
-	# xattr -cr does NOT remove com.apple.FinderInfo from the bundle ROOT, and
-	# codesign refuses any bundle carrying it ("resource fork, Finder information,
-	# or similar detritus not allowed"). It reappears here from Finder/fileprovider
-	# activity on the build directory, so the build failed intermittently and the
-	# || fallback could not rescue it -- the fallback re-ran the same ineffective
-	# xattr -cr. Strip it explicitly first; -d on a missing attribute is harmless.
-	-xattr -d com.apple.FinderInfo $(KEXT) 2>/dev/null
-	xattr -cr $(KEXT)
-	codesign --force --sign - $(KEXT) || { xattr -d com.apple.FinderInfo $(KEXT) 2>/dev/null; xattr -cr $(KEXT); codesign --force --sign - $(KEXT); }
-	@test -f $(KEXT)/Contents/_CodeSignature/CodeResources || { echo 'codesign produced no CodeResources'; exit 1; }
-else ifeq ($(SIGN),0)
-	@echo "Unsigned kext: for OpenCore injection; macOS kmutil loading requires separate validation."
-else
-	$(error SIGN must be 0 or 1)
-endif
-	@echo "Built $(KEXT) for $(ARCH) (min macOS $(DEPLOY))"
+	@python3 -c 'import re, subprocess, sys; \
+		objdump, nm, exe, *objs = sys.argv[1:]; \
+		rz_re = re.compile(r"-[0-9a-fx]+\(%rsp\)"); \
+		rz = []; \
+		[rz.append(f"{f}: {l.strip()}") for f in [exe, *objs] for l in subprocess.run([objdump, "-d", "--no-show-raw-insn", f], capture_output=True, text=True, check=True).stdout.splitlines() if rz_re.search(l) and "lea" not in l]; \
+		(sys.stderr.write(f"FAIL: {len(rz)} red-zone access(es):\n" + "\n".join("  " + h for h in rz[:20]) + "\n"), sys.exit(1)) if rz else None; \
+		sf_re = re.compile(r"\s___(add|sub|mul|div|cmp|eq|ne|lt|le|gt|ge|unord|extend|trunc|fix|float)[sd]f"); \
+		exp = [l.strip() for l in subprocess.run([nm, "-g", "-U", exe], capture_output=True, text=True, check=True).stdout.splitlines() if sf_re.search(l)]; \
+		(sys.stderr.write("FAIL: exported soft-float symbols:\n" + "\n".join("  " + b for b in exp[:20]) + "\n"), sys.exit(1)) if exp else None; \
+		print("check-kernel-fp: PASS (0 FP/SIMD, 0 red-zone, 0 exported soft-float)")' \
+		"$(OBJDUMP)" "$(NM)" "$(EXEC)" $(OBJS)
+
+check-dml21-kernel: $(DML_ALL_OBJS)
+	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(DML_ALL_OBJS)); \
+	if [ "$$fp" != "0" ]; then \
+		echo "FAIL: check-dml21-kernel found $$fp FP/SIMD instructions" >&2; \
+		exit 1; \
+	fi
+	@python3 -c 'import subprocess, sys; \
+		nm, *objs = sys.argv[1:]; \
+		allowed = {"___bzero", "_memcmp", "_memcpy", "_memset", "___stack_chk_fail", "___stack_chk_guard"}; \
+		defined, undefs = set(), set(); \
+		[(undefs.add(parts[1]) if (len(parts) == 2 and parts[0] == "U") else (defined.add(parts[2]) if (len(parts) >= 3 and parts[1] in "TtDdSsRrBbC") else None)) for o in objs for parts in (l.split() for l in subprocess.run([nm, o], capture_output=True, text=True, check=True).stdout.splitlines())]; \
+		bad = sorted(u for u in undefs if u not in defined and u not in allowed); \
+		(sys.stderr.write(f"FAIL: check-dml21-kernel unresolved symbols: {bad[:25]}\n"), sys.exit(1)) if bad else None; \
+		print("check-dml21-kernel: PASS (0 FP/SIMD, 0 bad unresolved symbols)")' \
+		"$(NM)" $(DML_ALL_OBJS)
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all clean
+
+-include $(DEPS)

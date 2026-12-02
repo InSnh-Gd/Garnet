@@ -1,89 +1,52 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 //
-//  GarnetUserClient.hpp — userspace access to the Garnet driver.
-//
-//  Exposes driver bring-up and diagnostic controls — VRAM allocation, CPU
-//  access to VRAM through BAR0, indirect buffer submission on the MES-mapped
-//  GFX ring, fences — so userspace tools can query and exercise the driver.
-//
-//  It is NOT an IOAcceleratorFamily2 interface; this is a plain IOUserClient
-//  with Garnet's diagnostic selectors.
-//
-//  Safety: every selector validates its arguments against the actual
-//  allocation table and the ring geometry before touching the GPU. Submitted
-//  indirect buffers are the caller's own PM4, so a malformed packet can hang
-//  the ring — that is the point of having the harness — but it cannot reach
-//  memory the GPU has no page-table entry for.
-//
+// GarnetUserClient.hpp: Root-only diagnostic IOUserClient (type 0, ABI 6).
+
 #ifndef GarnetUserClient_hpp
 #define GarnetUserClient_hpp
 
+#include <stdint.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
+
 #include "GarnetUserClientABI.h"
 #include "amd/amdgpu_vram.h"
 
 class GarnetDriver;
 
 class GarnetUserClient : public IOUserClient {
-	OSDeclareDefaultStructors(GarnetUserClient)
-	using super = IOUserClient;
+    OSDeclareDefaultStructors(GarnetUserClient)
 
 public:
-	bool     initWithTask(task_t owningTask, void *securityID, UInt32 type,
-	                      OSDictionary *properties) override;
-	bool     start(IOService *provider) override;
-	void     stop(IOService *provider) override;
-	void     free() override;
-	IOReturn clientClose() override;
-	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-	                        IOExternalMethodDispatch *dispatch, OSObject *target,
-	                        void *reference) override;
-	// 0.0.287: memory type 0x46425343 ('FBSC') maps RDNA4FB's scanout range through a fresh device descriptor,
-	// 0x46425652 ('FBVR') through RDNA4FB's own getVRAMRange. Both types are unconditionally read-only: the scanout
-	// belongs to the display transaction gate, and a userspace mapping cannot hold that lease (the type numbers are
-	// unchanged; clientMemoryForType forces kIOMapReadOnly). Root only (the user client is root-only already).
-	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+    static constexpr uint32_t kMaxAllocs = 64u;
+
+    static GarnetUserClient *withDriver(GarnetDriver *driver, task_t task);
+
+    bool     start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    void     stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    void     free(void) APPLE_KEXT_OVERRIDE;
+    IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+    IOReturn clientDied(void) APPLE_KEXT_OVERRIDE;
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target,
+                            void *reference) APPLE_KEXT_OVERRIDE;
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 
 private:
-	// Allocation table. A handle is an index into it; 0 is never valid, so a
-	// zeroed handle from userspace is rejected rather than freeing slot 0.
-	static constexpr uint32_t kMaxAllocs = 64;
-	struct Slot {
-		bool                   inUse;
-		bool                   hi;     // came from the device-only pool above BAR0
-		amdgpu::VRAMAllocation a;
-	};
-	Slot slots[kMaxAllocs] {};
+    struct AllocSlot {
+        bool                  used { false };
+        amdgpu::VRAMAllocation a   {};
+    };
 
-	IOReturn doGetInfo(IOExternalMethodArguments *args);
-	IOReturn doAllocVRAM(IOExternalMethodArguments *args);
-	IOReturn doFreeVRAM(IOExternalMethodArguments *args);
-	IOReturn doWriteVRAM(IOExternalMethodArguments *args);
-	IOReturn doReadVRAM(IOExternalMethodArguments *args);
-	IOReturn doSubmitIB(IOExternalMethodArguments *args);
-	IOReturn doWaitFence(IOExternalMethodArguments *args);
-	IOReturn doRegRead(IOExternalMethodArguments *args);
-	IOReturn doSelfTest(IOExternalMethodArguments *args);
-	IOReturn doGetCounters(IOExternalMethodArguments *args);
-	IOReturn doReadLog(IOExternalMethodArguments *args);
-	IOReturn doLogReset(IOExternalMethodArguments *args);
-	IOReturn doLogConsume(IOExternalMethodArguments *args);   // 0.0.276
-	IOReturn doReadCap(IOExternalMethodArguments *args);       // 0.0.282
-	IOReturn doCapConsume(IOExternalMethodArguments *args);    // 0.0.282
-	IOReturn doReadScanFull(IOExternalMethodArguments *args);  // build 0.0.542 (`accel scanout full`'s capture)
-	IOReturn doMetrics(IOExternalMethodArguments *args);
-	IOReturn doPowerState(IOExternalMethodArguments *args);
-	IOReturn doComputeTelemetry(IOExternalMethodArguments *args);
-	IOReturn doComputeProfile(IOExternalMethodArguments *args);
-	IOReturn doAccelExperiment(IOExternalMethodArguments *args);
+    void releaseAllAllocs();
 
-	// True if `gpu_va .. gpu_va+len` lies inside a live allocation of ours (caller holds clientLock).
-	bool rangeIsOurs(uint64_t gpu_va, uint64_t len) const;
-
-	GarnetDriver *owner      { nullptr };
-	task_t        task       { nullptr };
-	IOLock       *clientLock { nullptr };
-	bool          opened     { false };
+    GarnetDriver *fDriver    { nullptr };
+    task_t        fTask      { nullptr };
+    IOLock       *fLock      { nullptr };
+    AllocSlot     fAllocs[kMaxAllocs] {};
 };
 
 #endif /* GarnetUserClient_hpp */

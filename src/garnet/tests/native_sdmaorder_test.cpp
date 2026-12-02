@@ -23,7 +23,7 @@ static const size_t NP = std::string::npos;
 int main(int argc, char **argv) {
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string K = root + "/src/garnet/src/";
-    const std::string init = slurp(K + "amd/amdgpu_init.cpp"), brg = slurp(K + "GarnetDriver.cpp") + "\n" + slurp(K + "GarnetDriverStages.cpp");
+    const std::string init = slurp(K + "amd/amdgpu_init.cpp"), brg = slurp(K + "GarnetDriverCore.cpp") + "\n" + slurp(K + "GarnetDriverStages.cpp");
     expect(!init.empty() && !brg.empty(), "the sources are readable");
 
     // ---- O1: the SDMAInit case ----
@@ -54,10 +54,10 @@ int main(int argc, char **argv) {
     const size_t lg = f.find("sdmadcc: DEFAULT already handled earlier this boot");
     const size_t rt = lg == NP ? NP : f.find("return;", lg);
     const size_t pe = f.find("PE_parse_boot_argn(\"garnet-sdmadcc\"");
-    const size_t wr = f.find("rdna4_reg_write32(reg0, target);");
+    const size_t wr = f.find("d->mmioWrite32(reg0, target);");
     expect(ck != NP && lg != NP && rt != NP && pe != NP && wr != NP && ck < lg && lg < rt && rt < pe && pe < wr, "O2: the already-done check logs and returns BEFORE the boot-arg read and the register write");
     expect(f.find("- no second write") != NP, "O2: the already-done line says no second write");
-    expect(count_of(f, "rdna4_reg_write32(") == 1 && count_of(f, "rdna4_reg_read32(") == 2, "O2: one write; the boot capture and the readback are the only reads");
+    expect(count_of(f, "mmioWrite32(") == 1 && count_of(f, "rdna4_reg_read32(") == 2, "O2: one write; the boot capture and the readback are the only reads");
     expect(count_of(f, "gSdmaDccDefaultDone = true;") == 2, "O2: the flag is assigned exactly twice (opt-out path, right after the write)");
     const size_t oo = f.find("if (!rdna4_sdma_dcc_default_on(present, ba)) {");
     const size_t os = oo == NP ? NP : f.find("gSdmaDccDefaultDone = true;", oo);
@@ -70,10 +70,10 @@ int main(int argc, char **argv) {
     expect(f.find("rdna4_sdma_dcc_default_on(present, ba)") != NP && f.find("gSdmaDccRestore") != NP && f.find("gSdmaDccCaptured = true;") != NP, "O2: the opt-out predicate and the restore pair are the same as before");
 
     // ---- O3: the runStages call ----
-    expect(count_of(brg, "rdna4_sdmadcc_default();") == 1, "O3: GarnetDriver.cpp calls rdna4_sdmadcc_default() once (runStages)");
-    const size_t rs = brg.find("if (ctx.reached >= amdgpu::BringupStage::SDMAInit) {");
+    expect(count_of(brg, "rdna4_sdmadcc_default();") == 1, "O3: GarnetDriverStages.cpp calls rdna4_sdmadcc_default() once (runStages)");
+    const size_t rs = brg.find("if (bringup.reached >= amdgpu::BringupStage::SDMAInit) {");
     const size_t rc = brg.find("rdna4_sdmadcc_default();");
-    expect(rs != NP && rc != NP && rs < rc && rc - rs < 1500, "O3: that call stays under ctx.reached >= SDMAInit");
+    expect(rs != NP && rc != NP && rs < rc && rc - rs < 1500, "O3: that call stays under bringup.reached >= SDMAInit");
 
     std::printf("native_sdmaorder: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
