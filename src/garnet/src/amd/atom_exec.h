@@ -28,6 +28,8 @@ struct AtomHwOps {
     void     (*pci_write32)(void *ctx, uint32_t offset, uint32_t value);
     void     (*delay_us)(void *ctx, uint32_t us);
     void     (*delay_ms)(void *ctx, uint32_t ms);
+    uint32_t maxRegDword; // 0 = unbounded; non-zero enforces regDword < maxRegDword
+    bool     (*reg_allowed)(void *ctx, uint32_t regDword, bool isWrite);
 };
 
 enum class AtomStatus : uint8_t {
@@ -45,6 +47,7 @@ enum class AtomStatus : uint8_t {
     UnsupportedIoMode,
     BadIioMethod,
     NullCallback,
+    RegOutOfBounds,
 };
 
 struct AtomExecResult {
@@ -76,7 +79,8 @@ struct AtomVm {
     uint32_t wsPool[kAtomMaxWsDwords];
     uint32_t psPool[kAtomMaxPsDwords];
     uint32_t fbScratch[kAtomMaxFbDwords];
-    uint16_t iioTable[256];
+    uint32_t iioTable[256];
+    uint32_t iioTableEnd;
 
     uint16_t dataBlock;
     uint16_t ioAttr;

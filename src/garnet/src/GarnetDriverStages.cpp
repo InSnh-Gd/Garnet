@@ -11,6 +11,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/atom_exec.h"
+#include "amd/cold_post.h"
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_s1b.h"
@@ -33,50 +34,6 @@ struct HwBridge final : rdna4::HwAccess {
 	bool     vramWrite (uint64_t off, const void *src, size_t len) override { return o->vramWrite(off, src, len); }
 	bool     vramMemset(uint64_t off, uint8_t v, size_t len) override { return o->vramMemset(off, v, len); }
 };
-
-uint32_t readSmnDword(volatile uint32_t *rmmio, size_t rmmioSize, IOLock *lock, uint32_t smnDword) {
-	if (!rmmio || rmmioSize < 0x40u) return 0xFFFFFFFFu;
-	if (lock) IOLockLock(lock);
-	rmmio[amdgpu::NBIORegs::BIF_BX1_PCIE_INDEX2] = smnDword << 2;
-	(void)rmmio[amdgpu::NBIORegs::BIF_BX1_PCIE_INDEX2];
-	const uint32_t val = rmmio[amdgpu::NBIORegs::BIF_BX1_PCIE_DATA2];
-	if (lock) IOLockUnlock(lock);
-	return val;
-}
-
-uint32_t readMmioDword(volatile uint32_t *rmmio, size_t rmmioSize, IOLock *lock, uint32_t regDword) {
-	if (!rmmio) return 0xFFFFFFFFu;
-	if ((static_cast<uint64_t>(regDword) * 4ull + 4ull) <= rmmioSize) return rmmio[regDword];
-	if (!lock || rmmioSize < 0x1cu) return 0xFFFFFFFFu;
-	IOLockLock(lock);
-	rmmio[rdna4::kMMIndexHiDword] = regDword >> 30;
-	rmmio[rdna4::kMMIndexDword]   = (regDword << 2) & 0x7FFFFFFCu;
-	const uint32_t val = rmmio[rdna4::kMMDataDword];
-	IOLockUnlock(lock);
-	return val;
-}
-
-void writeMmioDword(volatile uint32_t *rmmio, size_t rmmioSize, IOLock *lock, uint32_t regDword, uint32_t value) {
-	if (!rmmio) return;
-	if ((static_cast<uint64_t>(regDword) * 4ull + 4ull) <= rmmioSize) {
-		rmmio[regDword] = value;
-		return;
-	}
-	if (!lock || rmmioSize < 0x1cu) return;
-	IOLockLock(lock);
-	rmmio[rdna4::kMMIndexHiDword] = regDword >> 30;
-	rmmio[rdna4::kMMIndexDword]   = (regDword << 2) & 0x7FFFFFFCu;
-	rmmio[rdna4::kMMDataDword]    = value;
-	IOLockUnlock(lock);
-}
-
-struct MmioCallbackCtx {
-	volatile uint32_t *rmmio;
-	size_t             rmmioSize;
-	IOLock            *mmLock;
-	IOPCIDevice       *pci;
-	uint32_t           memsizeByteOff;
-};
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -89,27 +46,9 @@ bool GarnetDriver::probeMemSize() {
 	    ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, rdna4::kNbifMemsizeSeg, rdna4::kNbifMemsizeDword, discOff))
 		off = discOff;
 
-	MmioCallbackCtx pollCtx { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, off };
-	amdgpu::EarlyReadyOps earlyOps {};
-	earlyOps.ctx = &pollCtx;
-	earlyOps.read_psp_c2pmsg33 = [](void *c) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		constexpr uint32_t kPspByteOff = amdgpu::kMp0C2pMsg33Dword * 4u;
-		if (m->rmmio && (static_cast<uint64_t>(kPspByteOff) + 4ull) <= m->rmmioSize)
-			return m->rmmio[amdgpu::kMp0C2pMsg33Dword];
-		return readSmnDword(m->rmmio, m->rmmioSize, m->mmLock, amdgpu::kMp0C2pMsg33Dword);
-	};
-	earlyOps.read_rcc_memsize = [](void *c) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		if (!m->rmmio || (m->memsizeByteOff & 3u) != 0u ||
-		    (static_cast<uint64_t>(m->memsizeByteOff) + 4ull) > m->rmmioSize)
-			return 0xFFFFFFFFu;
-		return m->rmmio[m->memsizeByteOff / 4u];
-	};
-	earlyOps.sleep_ms = [](void *, uint32_t ms) { IOSleep(ms); };
-
+	const amdgpu::ColdPostKernelHw hw { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, off };
 	const amdgpu::EarlyReadyResult er =
-		amdgpu::vbios_wait_early_ready(earlyOps, amdgpu::kEarlyReadyTimeoutMs, amdgpu::kEarlyReadyPollMs);
+		amdgpu::cold_post_wait_early_ready(hw, amdgpu::kEarlyReadyTimeoutMs, amdgpu::kEarlyReadyPollMs);
 	vramMB = er.vramMB;
 	if (!er.ready) {
 		RDNA4LOG("mmio: early readiness timeout after %u ms (%u polls): MP0_SMN_C2PMSG_33=0x%08x (%s) RCC_CONFIG_MEMSIZE=0x%08x (%s)",
@@ -230,6 +169,50 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 	if (haveNbif && nbifIp.numBases > amdgpu::kNbifBiosScratchBaseIdx)
 		nbioBase1 = nbifIp.bases[amdgpu::kNbifBiosScratchBaseIdx];
 
+	// Acquire a validated VBIOS fallback (PCI Expansion ROM -> SMUIO MMIO) whenever ACPI VFCT
+	// was absent or belonged to a different GPU, so both secondary cold-POST and S3 cold-wake
+	// always have a validated ROM image cached.
+	const amdgpu::ColdPostKernelHw cpHw { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, 0u };
+	if (!vfctRom) {
+		amdgpu::SmuioRomConfig smuioCfg {};
+		IpDiscovery::IpEntry smuioIp {};
+		const bool haveSmuio = haveDiscovery && ipDiscovery.findIp(amdgpu::kSmuioHwId, 0, smuioIp) && smuioIp.numBases > 0u;
+		if (haveSmuio) smuioCfg.smuioBase0 = smuioIp.bases[0];
+		if (haveNbif) {
+			smuioCfg.nbioMajor = nbifIp.major;
+			smuioCfg.nbioMinor = nbifIp.minor;
+			smuioCfg.nbioRev   = nbifIp.revision;
+			if (nbifIp.numBases > amdgpu::kNbifRomOffsetCtrlBaseIdx)
+				smuioCfg.nbioBase5 = nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx];
+		}
+
+		uint8_t *acquiredRom = nullptr;
+		uint32_t acquiredSize = 0u;
+		amdgpu::VbiosSource src = amdgpu::VbiosSource::None;
+		amdgpu::VbiosInfo acquiredInfo {};
+		if (amdgpu::cold_post_acquire_vbios_kernel(cpHw, pciId, haveSmuio ? &smuioCfg : nullptr,
+		                                           &acquiredRom, &acquiredSize, &src, &acquiredInfo)) {
+			vfctRom = acquiredRom;
+			vfctRomSize = acquiredSize;
+			vbiosInfo = acquiredInfo;
+			haveVbiosInfo = true;
+			setProperty("Garnet,VbiosSource", amdgpu::vbios_source_name(src));
+			RDNA4LOG("vbios: acquired validated VBIOS (%u bytes) from %s",
+			         vfctRomSize, amdgpu::vbios_source_name(src));
+			if (!atomBoardValid) {
+				const rdna4atom::PciIdentity atomId {
+					pciId.bus, pciId.slot, pciId.function,
+					pciId.vendor, pciId.device, pciId.subVendor, pciId.subDevice,
+				};
+				rdna4atom::Board parsedBoard {};
+				if (rdna4atom::parse_rom(vfctRom, vfctRomSize, atomId, parsedBoard)) {
+					atomBoard = parsedBoard;
+					atomBoardValid = true;
+				}
+			}
+		}
+	}
+
 	uint32_t scratch7Dword = amdgpu::vbios_resolve_scratch7_dword(haveVbiosInfo ? &vbiosInfo : nullptr, nbioBase1);
 	uint32_t biosScratch7 = regRead32(scratch7Dword * 4u);
 
@@ -261,131 +244,9 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 		return true;
 	}
 
-	// Un-POSTed secondary GPU path: acquire VBIOS via VFCT -> PCI Expansion ROM -> SMUIO MMIO.
-	if (!vfctRom) {
-		OSObject *acpiProp = nullptr;
-		const uint8_t *vfctBytes = nullptr;
-		size_t vfctLen = 0u;
-		if (OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert")) {
-			if (IOService *expert = IOService::waitForMatchingService(match, 0)) {
-				acpiProp = expert->copyProperty("ACPI Tables");
-				expert->release();
-			}
-			match->release();
-		}
-		if (auto *tables = OSDynamicCast(OSDictionary, acpiProp)) {
-			if (auto *vfctData = OSDynamicCast(OSData, tables->getObject("VFCT"))) {
-				vfctBytes = static_cast<const uint8_t *>(vfctData->getBytesNoCopy());
-				vfctLen = vfctData->getLength();
-			}
-		}
-
-		const uint32_t origRomBar = pciDevice->configRead32(kIOPCIConfigExpansionROMBase);
-		bool toggledRomBar = false;
-		IOMemoryMap *expRomMap = nullptr;
-		if (origRomBar != UINT32_MAX && (origRomBar & ~0x7FFu) != 0u) {
-			if ((origRomBar & 1u) == 0u) {
-				pciDevice->configWrite32(kIOPCIConfigExpansionROMBase, origRomBar | 1u);
-				toggledRomBar = true;
-			}
-			if (IODeviceMemory *romMem = pciDevice->getDeviceMemoryWithRegister(kIOPCIConfigExpansionROMBase))
-				expRomMap = romMem->map();
-		}
-
-		MmioCallbackCtx smuioCtx { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, 0u };
-		amdgpu::SmuioRomOps smuioOps {};
-		smuioOps.ctx = &smuioCtx;
-		smuioOps.reg_read32 = [](void *c, uint32_t regDword) -> uint32_t {
-			auto *m = static_cast<MmioCallbackCtx *>(c);
-			return readMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword);
-		};
-		smuioOps.reg_write32 = [](void *c, uint32_t regDword, uint32_t val) {
-			auto *m = static_cast<MmioCallbackCtx *>(c);
-			writeMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword, val);
-		};
-		smuioOps.smn_read32 = [](void *c, uint32_t smnDword) -> uint32_t {
-			auto *m = static_cast<MmioCallbackCtx *>(c);
-			return readSmnDword(m->rmmio, m->rmmioSize, m->mmLock, smnDword);
-		};
-
-		amdgpu::SmuioRomConfig smuioCfg {};
-		IpDiscovery::IpEntry smuioIp {};
-		const bool haveSmuio = haveDiscovery && ipDiscovery.findIp(amdgpu::kSmuioHwId, 0, smuioIp) && smuioIp.numBases > 0u;
-		if (haveSmuio) smuioCfg.smuioBase0 = smuioIp.bases[0];
-		if (haveNbif) {
-			smuioCfg.nbioMajor = nbifIp.major;
-			smuioCfg.nbioMinor = nbifIp.minor;
-			smuioCfg.nbioRev   = nbifIp.revision;
-			if (nbifIp.numBases > amdgpu::kNbifRomOffsetCtrlBaseIdx)
-				smuioCfg.nbioBase5 = nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx];
-		}
-
-		amdgpu::VbiosAcquireSources sources {};
-		sources.vfctBytes    = vfctBytes;
-		sources.vfctLength   = vfctLen;
-		sources.expRomBytes  = expRomMap ? reinterpret_cast<const uint8_t *>(expRomMap->getVirtualAddress()) : nullptr;
-		sources.expRomLength = expRomMap ? expRomMap->getLength() : 0u;
-		sources.smuioOps     = haveSmuio ? &smuioOps : nullptr;
-		sources.smuioCfg     = haveSmuio ? &smuioCfg : nullptr;
-
-		if (auto *scratch = static_cast<uint8_t *>(IOMalloc(amdgpu::kVbiosMaxBytes))) {
-			size_t acquiredSize = 0u;
-			amdgpu::VbiosInfo acquiredInfo {};
-			const amdgpu::VbiosSource src =
-				amdgpu::vbios_acquire(sources, pciId, scratch, amdgpu::kVbiosMaxBytes, acquiredSize, acquiredInfo);
-			if (src != amdgpu::VbiosSource::None && acquiredSize > 0u) {
-				if (auto *copy = static_cast<uint8_t *>(IOMalloc(acquiredSize))) {
-					memcpy(copy, scratch, acquiredSize);
-					vfctRom = copy;
-					vfctRomSize = static_cast<uint32_t>(acquiredSize);
-					vbiosInfo = acquiredInfo;
-					haveVbiosInfo = true;
-					setProperty("Garnet,VbiosSource", amdgpu::vbios_source_name(src));
-					RDNA4LOG("vbios: acquired validated VBIOS (%u bytes) from %s",
-					         vfctRomSize, amdgpu::vbios_source_name(src));
-					if (!atomBoardValid) {
-						const rdna4atom::PciIdentity atomId {
-							pciId.bus, pciId.slot, pciId.function,
-							pciId.vendor, pciId.device, pciId.subVendor, pciId.subDevice,
-						};
-						rdna4atom::Board parsedBoard {};
-						if (rdna4atom::parse_rom(vfctRom, vfctRomSize, atomId, parsedBoard)) {
-							atomBoard = parsedBoard;
-							atomBoardValid = true;
-						}
-					}
-				}
-			}
-			IOFree(scratch, amdgpu::kVbiosMaxBytes);
-		}
-		if (expRomMap) expRomMap->release();
-		if (toggledRomBar) pciDevice->configWrite32(kIOPCIConfigExpansionROMBase, origRomBar);
-		if (acpiProp) acpiProp->release();
-
-		// Re-check scratch7 if the newly acquired VBIOS specifies a different scratch base.
-		if (haveVbiosInfo) {
-			const uint32_t romScratch7 = amdgpu::vbios_resolve_scratch7_dword(&vbiosInfo, nbioBase1);
-			if (romScratch7 != scratch7Dword) {
-				scratch7Dword = romScratch7;
-				biosScratch7 = regRead32(scratch7Dword * 4u);
-				postProbe.biosScratch7 = biosScratch7;
-				postDecision = amdgpu::vbios_evaluate_post(postProbe);
-				if (postDecision == amdgpu::VbiosPostDecision::AlreadyPostedGop) {
-					setProperty("Garnet,VbiosPosted", "gop");
-					RDNA4LOG("vbios: already POSTed (scratch7[0x%x]=0x%08x) -> gop", scratch7Dword, biosScratch7);
-					return true;
-				}
-				if (postDecision == amdgpu::VbiosPostDecision::Indeterminate) {
-					setProperty("Garnet,VbiosPosted", "indeterminate");
-					return true;
-				}
-			}
-		}
-	}
-
 	uint32_t coldPostArg = 0u;
-	PE_parse_boot_argn("garnet-cold-post", &coldPostArg, sizeof(coldPostArg));
-	if (coldPostArg != 1u) {
+	const bool coldPostPresent = PE_parse_boot_argn("garnet-cold-post", &coldPostArg, sizeof(coldPostArg));
+	if (!amdgpu::cold_post_opt_in(coldPostPresent, coldPostArg)) {
 		setProperty("Garnet,VbiosPosted", "unposted-skipped");
 		RDNA4LOG("vbios: GPU un-POSTed (scratch7[0x%x]=0x%08x) — cold POST disabled (pass garnet-cold-post=1 to enable)",
 		         scratch7Dword, biosScratch7);
@@ -398,40 +259,8 @@ bool GarnetDriver::selectAsic(bool haveDiscovery) {
 		return false;
 	}
 
-	auto *vm = static_cast<amdgpu::AtomVm *>(IOMalloc(sizeof(amdgpu::AtomVm)));
-	if (!vm) {
-		setProperty("Garnet,VbiosPosted", "cold-post-failed");
-		RDNA4LOG("vbios: AtomVm allocation failed — aborting");
-		return false;
-	}
-
-	MmioCallbackCtx atomCtx { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, 0u };
-	amdgpu::AtomHwOps atomOps {};
-	atomOps.ctx = &atomCtx;
-	atomOps.reg_read32 = [](void *c, uint32_t regDword) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		return readMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword);
-	};
-	atomOps.reg_write32 = [](void *c, uint32_t regDword, uint32_t val) {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		writeMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword, val);
-	};
-	atomOps.pci_read32 = [](void *c, uint32_t offset) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return 0xFFFFFFFFu;
-		return m->pci->configRead32(offset);
-	};
-	atomOps.pci_write32 = [](void *c, uint32_t offset, uint32_t val) {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return;
-		m->pci->configWrite32(offset, val);
-	};
-	atomOps.delay_us = [](void *, uint32_t us) { IODelay(us); };
-	atomOps.delay_ms = [](void *, uint32_t ms) { IOSleep(ms); };
-
 	const amdgpu::AtomExecResult ar =
-		amdgpu::atom_exec_asic_init(*vm, vfctRom, vfctRomSize, true, atomOps);
-	IOFree(vm, sizeof(amdgpu::AtomVm));
+		amdgpu::cold_post_exec_asic_init_kernel(cpHw, vfctRom, vfctRomSize, true);
 
 	if (ar.status != amdgpu::AtomStatus::Ok) {
 		setProperty("Garnet,VbiosPosted", "cold-post-failed");
@@ -1073,6 +902,21 @@ void GarnetDriver::runStages(uint32_t target) {
 
 bool GarnetDriver::s3PostIfNeeded() {
 	if (!pciDevice || !rmmio || rmmioSize == 0u) return false;
+
+	uint32_t memOff = rdna4::kNbifMemsizeByteFallback, discMemOff = 0u;
+	if (ipDiscovery.isValid() &&
+	    ipDiscovery.regByteOffset(IpDiscovery::HwNbif, 0, rdna4::kNbifMemsizeSeg, rdna4::kNbifMemsizeDword, discMemOff)) {
+		memOff = discMemOff;
+	}
+	const amdgpu::ColdPostKernelHw cpHw { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, memOff };
+	const amdgpu::EarlyReadyResult er =
+		amdgpu::cold_post_wait_early_ready(cpHw, amdgpu::kEarlyReadyTimeoutMs, amdgpu::kEarlyReadyPollMs);
+	if (!er.ready) {
+		RDNA4LOG("s3-wake: early readiness timeout (%u ms): MP0_C2PMSG_33=0x%08x RCC_CONFIG_MEMSIZE=0x%08x",
+		         er.elapsedMs, er.pspValue, er.vramMB);
+		return false;
+	}
+
 	uint32_t nbioBase1 = 0u;
 	IpDiscovery::IpEntry nbifIp {};
 	if (ipDiscovery.findIp(IpDiscovery::HwNbif, 0, nbifIp) &&
@@ -1103,45 +947,21 @@ bool GarnetDriver::s3PostIfNeeded() {
 		RDNA4LOG("s3-wake: GPU already POSTed (scratch7[0x%x]=0x%08x)", scratch7Dword, biosScratch7);
 		return true;
 	}
+	if (dec == amdgpu::VbiosPostDecision::Indeterminate) {
+		RDNA4LOG("s3-wake: POST status indeterminate (scratch7[0x%x]=0x%08x) — failing closed",
+		         scratch7Dword, biosScratch7);
+		return false;
+	}
 	if (!vfctRom || vfctRomSize == 0u) {
 		RDNA4LOG("s3-wake: GPU needs POST (scratch7=0x%08x) but no cached VBIOS image", biosScratch7);
 		return false;
 	}
 
-	auto *vm = static_cast<amdgpu::AtomVm *>(IOMalloc(sizeof(amdgpu::AtomVm)));
-	if (!vm) return false;
-	MmioCallbackCtx atomCtx { rmmio, rmmioSize, dev.mmIndexLock, pciDevice, 0u };
-	amdgpu::AtomHwOps atomOps {};
-	atomOps.ctx = &atomCtx;
-	atomOps.reg_read32 = [](void *c, uint32_t regDword) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		return readMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword);
-	};
-	atomOps.reg_write32 = [](void *c, uint32_t regDword, uint32_t val) {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		writeMmioDword(m->rmmio, m->rmmioSize, m->mmLock, regDword, val);
-	};
-	atomOps.pci_read32 = [](void *c, uint32_t offset) -> uint32_t {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return 0xFFFFFFFFu;
-		return offset >= 0x100u ? m->pci->extendedConfigRead32(offset)
-		                        : m->pci->configRead32(static_cast<UInt8>(offset));
-	};
-	atomOps.pci_write32 = [](void *c, uint32_t offset, uint32_t val) {
-		auto *m = static_cast<MmioCallbackCtx *>(c);
-		if (!m->pci || (offset & 3u) != 0u || offset >= 0x1000u) return;
-		if (offset >= 0x100u) m->pci->extendedConfigWrite32(offset, val);
-		else m->pci->configWrite32(static_cast<UInt8>(offset), val);
-	};
-	atomOps.delay_us = [](void *, uint32_t us) { IODelay(us); };
-	atomOps.delay_ms = [](void *, uint32_t ms) { IOSleep(ms); };
-
 	const amdgpu::AtomExecResult ar =
-		amdgpu::atom_exec_asic_init(*vm, vfctRom, vfctRomSize, true, atomOps);
-	IOFree(vm, sizeof(amdgpu::AtomVm));
+		amdgpu::cold_post_exec_asic_init_kernel(cpHw, vfctRom, vfctRomSize, true);
 	if (ar.status != amdgpu::AtomStatus::Ok) {
-		RDNA4LOG("s3-wake: AtomBIOS asic_init FAILED (%s, table=%u, opcode=0x%02x)",
-		         amdgpu::atom_status_name(ar.status), ar.tableIndex, ar.opcode);
+		RDNA4LOG("s3-wake: AtomBIOS asic_init FAILED (%s, table=%u, opcode=0x%02x, pc=0x%x)",
+		         amdgpu::atom_status_name(ar.status), ar.tableIndex, ar.opcode, ar.pc);
 		return false;
 	}
 	RDNA4LOG("s3-wake: AtomBIOS asic_init OK (steps=%u, scratch7=0x%08x)",

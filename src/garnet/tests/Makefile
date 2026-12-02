@@ -81,7 +81,8 @@ EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test 
   $(BUILD)/native_g1_test $(BUILD)/native_g2_test $(BUILD)/native_g4_test \
   $(BUILD)/native_g5_test $(BUILD)/native_g6_test $(BUILD)/native_rebar_test \
   $(BUILD)/native_sdmaorder_test $(BUILD)/native_metal_test \
-  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_s3_kernel_test
+  $(BUILD)/pat_diag_test $(BUILD)/thm_telemetry_test $(BUILD)/garnet_s3_kernel_test \
+  $(BUILD)/s3_baco_test $(BUILD)/cold_post_test
 LIVERASTER_TEST := $(BUILD)/dcn_liveraster_test
 LIVERASTER_ARGS := $(SRC)/dcn/dcn.cpp $(SRC)/GarnetDriver.cpp $(SRC)/dcn/agdc_service.cpp
 TLB83_ARGS := $(SRC)/amd/gmc_v12_0.cpp $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetDriver.cpp $(SRC)/amd
@@ -447,6 +448,12 @@ $(BUILD)/native_disp2_test: native_disp2_test.cpp ../../dcn41/dcn41_allow.c | $(
 
 $(BUILD)/garnet_s3_kernel_test: garnet_s3_kernel_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD)/s3_baco_test: s3_baco_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h $(SRC)/amd/garnet_s3_pm_pure.h $(SRC)/amd/garnet_baco_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/cold_post_test: cold_post_test.cpp $(SRC)/amd/cold_post.cpp $(SRC)/amd/cold_post.h $(SRC)/amd/cold_post_pure.h $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_auto_test.cpp -o $@

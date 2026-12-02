@@ -128,14 +128,28 @@ struct ExecCtx {
         return true;
     }
 
+    bool reg_bounds_ok(uint32_t regDword, bool isWrite) {
+        if (ops.maxRegDword != 0u && regDword >= ops.maxRegDword) {
+            err = AtomStatus::RegOutOfBounds;
+            return false;
+        }
+        if (ops.reg_allowed && !ops.reg_allowed(ops.ctx, regDword, isWrite)) {
+            err = AtomStatus::RegOutOfBounds;
+            return false;
+        }
+        return true;
+    }
+
     void index_iio() {
         for (unsigned i = 0; i < 256u; ++i) vm.iioTable[i] = 0u;
+        vm.iioTableEnd = 0u;
         if (kDataIioEntryOff + 2u > masterDataSize) return;
         const uint16_t iioTableOff = rd16(rom + masterData + kDataIioEntryOff);
         if (iioTableOff == 0u || !span_ok(romSize, iioTableOff, 4u)) return;
         const uint16_t iioTableSz = rd16(rom + iioTableOff);
         if (iioTableSz < 4u || !span_ok(romSize, iioTableOff, iioTableSz)) return;
         const size_t tableEnd = static_cast<size_t>(iioTableOff) + iioTableSz;
+        vm.iioTableEnd = static_cast<uint32_t>(tableEnd);
         size_t pos = static_cast<size_t>(iioTableOff) + 4u;
         while (pos + 2u <= tableEnd && rom[pos] == kIioStart) {
             const uint8_t id = rom[pos + 1u];
@@ -147,40 +161,49 @@ struct ExecCtx {
                 pos += kIioLen[op];
             }
             if (pos >= tableEnd) return;
-            vm.iioTable[id] = static_cast<uint16_t>(start);
+            vm.iioTable[id] = static_cast<uint32_t>(start);
             pos++; // skip ATOM_IIO_END
         }
     }
 
-    bool exec_iio(uint16_t base, uint32_t index, uint32_t data, uint32_t &outVal) {
+    bool exec_iio(uint32_t base, uint32_t index, uint32_t data, uint32_t &outVal) {
         uint32_t temp = 0xCDCDCDCDu;
+        const size_t lim = (vm.iioTableEnd != 0u && vm.iioTableEnd <= romSize)
+                               ? static_cast<size_t>(vm.iioTableEnd)
+                               : romSize;
         size_t pos = base;
-        while (pos < romSize) {
+        while (pos < lim) {
             if (++steps > maxSteps) { err = AtomStatus::StepBudgetExceeded; return false; }
             const uint8_t op = rom[pos];
             switch (op) {
             case kIioNop:
                 pos += 1u;
                 break;
-            case kIioRead:
-                if (!span_ok(romSize, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
-                temp = ops.reg_read32(ops.ctx, rd16(rom + pos + 1u));
+            case kIioRead: {
+                if (!span_ok(lim, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
+                const uint32_t reg = rd16(rom + pos + 1u);
+                if (!reg_bounds_ok(reg, false)) return false;
+                temp = ops.reg_read32(ops.ctx, reg);
                 pos += 3u;
                 break;
-            case kIioWrite:
-                if (!span_ok(romSize, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
-                ops.reg_write32(ops.ctx, rd16(rom + pos + 1u), temp);
+            }
+            case kIioWrite: {
+                if (!span_ok(lim, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
+                const uint32_t reg = rd16(rom + pos + 1u);
+                if (!reg_bounds_ok(reg, true)) return false;
+                ops.reg_write32(ops.ctx, reg, temp);
                 pos += 3u;
                 break;
+            }
             case kIioClear: {
-                if (!span_ok(romSize, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
+                if (!span_ok(lim, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
                 const uint32_t m = safe_shl(bit_mask_u32(rom[pos + 1u]), rom[pos + 2u]);
                 temp &= ~m;
                 pos += 3u;
                 break;
             }
             case kIioSet: {
-                if (!span_ok(romSize, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
+                if (!span_ok(lim, pos, 3u)) { err = AtomStatus::OutOfBounds; return false; }
                 const uint32_t m = safe_shl(bit_mask_u32(rom[pos + 1u]), rom[pos + 2u]);
                 temp |= m;
                 pos += 3u;
@@ -189,7 +212,7 @@ struct ExecCtx {
             case kIioMoveIndex:
             case kIioMoveAttr:
             case kIioMoveData: {
-                if (!span_ok(romSize, pos, 4u)) { err = AtomStatus::OutOfBounds; return false; }
+                if (!span_ok(lim, pos, 4u)) { err = AtomStatus::OutOfBounds; return false; }
                 const uint32_t src = (op == kIioMoveIndex) ? index
                                    : (op == kIioMoveData)  ? data
                                                            : static_cast<uint32_t>(vm.ioAttr);
@@ -216,6 +239,7 @@ struct ExecCtx {
     bool reg_read(uint32_t idx, uint32_t &outVal) {
         const uint32_t reg = idx + vm.regBlock;
         if (vm.ioMode == kIoMm) {
+            if (!reg_bounds_ok(reg, false)) return false;
             outVal = ops.reg_read32(ops.ctx, reg);
             return true;
         }
@@ -225,7 +249,7 @@ struct ExecCtx {
             return true;
         }
         if ((vm.ioMode & kIoIio) != 0u) {
-            const uint16_t method = vm.iioTable[vm.ioMode & 0x7Fu];
+            const uint32_t method = vm.iioTable[vm.ioMode & 0x7Fu];
             if (method == 0u) { err = AtomStatus::BadIioMethod; return false; }
             return exec_iio(method, reg, 0u, outVal);
         }
@@ -236,6 +260,7 @@ struct ExecCtx {
     bool reg_write(uint32_t idx, uint32_t val) {
         const uint32_t reg = idx + vm.regBlock;
         if (vm.ioMode == kIoMm) {
+            if (!reg_bounds_ok(reg, true)) return false;
             // AtomBIOS legacy convention: dword write to reg 0 (MM_INDEX) shifts by 2.
             ops.reg_write32(ops.ctx, reg, reg == 0u ? (val << 2) : val);
             return true;
@@ -246,7 +271,7 @@ struct ExecCtx {
             return true;
         }
         if ((vm.ioMode & kIoIio) != 0u) {
-            const uint16_t method = vm.iioTable[vm.ioMode & 0xFFu];
+            const uint32_t method = vm.iioTable[vm.ioMode & 0xFFu];
             if (method == 0u) { err = AtomStatus::BadIioMethod; return false; }
             uint32_t ignored = 0;
             return exec_iio(method, reg, val, ignored);
@@ -537,6 +562,7 @@ const char *atom_status_name(AtomStatus st) {
     case AtomStatus::UnsupportedIoMode:  return "unsupported-io-mode";
     case AtomStatus::BadIioMethod:       return "bad-iio-method";
     case AtomStatus::NullCallback:       return "null-callback";
+    case AtomStatus::RegOutOfBounds:     return "reg-out-of-bounds";
     default:                             return "unknown";
     }
 }
