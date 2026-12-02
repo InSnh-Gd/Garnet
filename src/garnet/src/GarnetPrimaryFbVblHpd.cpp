@@ -206,6 +206,9 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     if (fStopping || !fFbLock) return;
 
     bool connected = true;
+    bool hdrChanged = false;
+    bool hdrActive = false;
+    bool didRecover = false;
     GarnetDdcHeadConfig ddcCfg {};
     IOFBInterruptProc proc = nullptr;
     OSObject *target = nullptr;
@@ -213,16 +216,66 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
     IOLockLock(fFbLock);
     connected = (fHpdPendingSense != 0u);
+    const bool isShort = fHpdPendingShort;
     fDisplayConnected = connected;
-    if (connected) {
-        if (IOService *svc = garnet_driver_service_retained()) {
-            if (refreshLiveEdidLocked(static_cast<GarnetDriver *>(svc))) {
-                decodeEdidCapsLocked();
-                rebuildModeTableLocked();
+
+    if (IOService *svc = garnet_driver_service_retained()) {
+        GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+        if (!connected) {
+            teardownAudioAndVrrLocked(drv, "hpd-unplug");
+        } else {
+            if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
+                rdna4dcn::bind(drv) == 0u) {
+                // DP short HPD pulse (IRQ_HPD): inspect DPCD 0x0202..0x0204 lane lock & align.
+                bool linkHealthy = true;
+                {
+                    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                    if (txn.ok) {
+                        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short" };
+                        const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                        uint8_t st[3] {};
+                        if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux, fActiveOutput.hpd, 0x0202u, st, 3u)) {
+                            const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u) ? fTrainedLanes : 4u;
+                            linkHealthy = (st[2] & 0x01u) != 0u;
+                            for (uint8_t l = 0u; l < lanes; ++l) {
+                                const uint8_t nib = (st[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;
+                                if ((nib & 0x07u) != 0x07u) linkHealthy = false;
+                            }
+                        } else {
+                            linkHealthy = false;
+                        }
+                    }
+                }
+                if (!linkHealthy && !fDpmsBlanked) {
+                    RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u — retraining", activeOtg());
+                    if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth, /*forceRetrain=*/true) == kIOReturnSuccess) {
+                        syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                        didRecover = true;
+                    }
+                }
+            } else {
+                // Long HPD reconnect: refresh live EDID/output, rebuild mode table, retrain & restore active mode.
+                if (refreshLiveEdidLocked(drv)) {
+                    decodeEdidCapsLocked();
+                    rebuildModeTableLocked();
+                }
+                if (!fDpmsBlanked) {
+                    IODisplayModeID targetMode = fCurrentMode;
+                    rdna4edidmodes::DetailedTiming t {};
+                    if (!rdna4fbprimary::modeForId(fModes, targetMode, &t)) {
+                        targetMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+                    }
+                    if (applyHardwareModeLocked(targetMode, fCurrentDepth, /*forceRetrain=*/true) == kIOReturnSuccess) {
+                        fCurrentMode = targetMode;
+                        syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                        didRecover = true;
+                    }
+                }
             }
-            svc->release();
         }
+        svc->release();
     }
+
     ddcCfg = buildDdcHeadConfigLocked();
     if (fConnectSlot.used && fConnectSlot.enabled && fConnectSlot.proc) {
         proc   = fConnectSlot.proc;
@@ -233,6 +286,12 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
     // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock!
     garnet_ddc_on_hpd(0u, connected, &ddcCfg);
+    if (hdrChanged) {
+        garnet_ddc_set_hdr_active(0u, hdrActive);
+    }
+    if (didRecover) {
+        reprogramCursorAfterModeset();
+    }
 
     if (proc) {
         proc(target, ref);

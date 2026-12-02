@@ -54,13 +54,7 @@ void hdmi_delay_us(void *, uint32_t us) {
 }
 
 bool hdmi_dmub_submit(void *, const uint32_t cmdDwords[16]) {
-	if (!cmdDwords || !dcn_dal_dmub_active()) return false;
-	struct dcn41_dmub_cmd cmd {};
-	cmd.header = cmdDwords[0];
-	for (uint32_t i = 0u; i < 15u; ++i) {
-		cmd.payload[i] = cmdDwords[i + 1u];
-	}
-	return dcn_dal_dmub_submit_batch(&cmd, 1u, 200000u) == DCN41_OK;
+	return dmubSubmitRaw(nullptr, cmdDwords);
 }
 
 struct HdmiI2cEnv {
@@ -253,6 +247,94 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,
 	         (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl) ? rdna4hdmi::frl_rate_name(plan.frlRate) : "TMDS",
 	         static_cast<uint32_t>(res.status), res.rolledBack ? 1u : 0u, res.measuredMilliHz);
 	return res;
+}
+
+uint32_t readSeg(uint32_t segIdx, uint32_t off) {
+	return hdmi_rd_seg(nullptr, segIdx, off);
+}
+
+bool writeSegAllowlisted(uint32_t segIdx, uint32_t off, uint32_t val, const char *tag) {
+	HdmiKernelCookie cookie { tag ? tag : "primaryfb" };
+	return hdmi_wr_seg(&cookie, segIdx, off, val);
+}
+
+bool writeAzaliaSeg2(uint32_t seg2Off, uint32_t val) {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev) return false;
+	if (seg2Off < 0x0386u) return false;
+	const uint32_t rel = seg2Off - 0x0386u;
+	if ((rel / 6u) >= 6u || (rel % 6u) >= 2u) return false;
+	if (!dcn_display_txn_ok("azalia endpoint write")) return false;
+	const uint32_t absAddr = dcn41_abs(&gDcn.d, seg2Off, 2u);
+	if (absAddr == DCN41_BAD_OFFSET) return false;
+	amdgpu::WREG32(*gDcn.dev, absAddr, val);
+	return true;
+}
+
+bool dmubSubmitRaw(GarnetDriver *owner, const uint32_t cmdDwords[16]) {
+	static volatile uint32_t gRawDmubBusy = 0u;
+	if (!cmdDwords) return false;
+	if (owner && !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+		if (bind(owner) != 0u) return false;
+	}
+	if (dcn_dal_dmub_active()) {
+		struct dcn41_dmub_cmd cmd {};
+		cmd.header = cmdDwords[0];
+		memcpy(cmd.payload, &cmdDwords[1], 60u);
+		return dcn_dal_dmub_submit_batch(&cmd, 1u, 200000u) == DCN41_OK;
+	}
+	// Fallback to live VBIOS DMCUB inbox1 ring in REGION4 VRAM when DAL DMUB is not active.
+	if (gLr.state != RDNA4LR_READY || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev) {
+		return false;
+	}
+	if (__atomic_exchange_n(&gRawDmubBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
+
+	bool ok = false;
+	struct dcn41_dmub_state st {};
+	if (dcn41_dmub_probe(&gLr.d, &st) == DCN41_OK &&
+	    st.enabled && !st.soft_reset && st.inbox1_size >= 64u && (st.inbox1_size % 64u) == 0u &&
+	    st.ring_addr >= st.fb_base_mc) {
+		const uint64_t ringOff = st.ring_addr - st.fb_base_mc;
+		const uint32_t wptr = st.inbox1_wptr % st.inbox1_size;
+		const uint32_t newWptr = (wptr + 64u) % st.inbox1_size;
+		const uint64_t slotOff = ringOff + static_cast<uint64_t>(wptr);
+		if (gDcn.dev->vramSizeBytes >= 64ull && slotOff <= gDcn.dev->vramSizeBytes - 64ull &&
+		    rdna4_vram_write_mm(slotOff, cmdDwords, 16u)) {
+			const uint32_t wptrReg = dcn41_abs(&gDcn.d, RDNA4DM_REG_INBOX1_WPTR, RDNA4DM_REG_BASE_IDX);
+			const uint32_t rptrReg = dcn41_abs_rd(&gLr.d, RDNA4DM_REG_INBOX1_RPTR, RDNA4DM_REG_BASE_IDX);
+			if (wptrReg != DCN41_BAD_OFFSET && rptrReg != DCN41_BAD_OFFSET &&
+			    dcn_display_txn_ok("dmub raw submit") &&
+			    dcn41_allow_write(&gDcn.allow, wptrReg, newWptr, "dmubraw")) {
+				amdgpu::WREG32(*gDcn.dev, wptrReg, newWptr);
+				for (uint32_t poll = 0u; poll < 2000u; ++poll) {
+					const uint32_t curRptr = dcn_rreg(&gDcn, rptrReg);
+					if (curRptr == newWptr) {
+						ok = true;
+						break;
+					}
+					dcn_udelay(nullptr, 100u);
+				}
+			}
+		}
+	}
+	__atomic_store_n(&gRawDmubBusy, 0u, __ATOMIC_RELEASE);
+	return ok;
+}
+
+bool ddcEdidRead(GarnetDriver *owner, uint32_t ddcLine, uint8_t out[256]) {
+	if (!owner || !out || !rdna4dr_ddc_line_ok(ddcLine)) return false;
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) return false;
+	return dcn_ddc_edid_read(ddcLine, out) == RDNA4DR_OK;
+}
+
+bool scdcProbeLine(GarnetDriver *owner, uint32_t ddcLine, uint8_t *sinkVersionOut) {
+	if (!owner || !sinkVersionOut || !rdna4dr_ddc_line_ok(ddcLine)) return false;
+	*sinkVersionOut = 0u;
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
+	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	if (!txn.ok) return false;
+	return hdmi_scdc_read(nullptr, ddcLine, 0x01u, sinkVersionOut, 1u);
 }
 
 } // namespace rdna4dcn

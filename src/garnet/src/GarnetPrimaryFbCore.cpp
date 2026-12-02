@@ -88,6 +88,13 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     arg = 10u;
     fLinkBpcCap = rdna4fbprimary::link_bpc_cap(
         PE_parse_boot_argn("garnet-linkbpc", &arg, sizeof(arg)), arg);
+    arg = 0u;
+    fAudio.gateEnabled = rdna4audio::boot_arg_enabled(
+        PE_parse_boot_argn("garnet-audio", &arg, sizeof(arg)), arg);
+    arg = 0u;
+    fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(
+        PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg)), arg);
+    fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
 
     if (!captureBootConsole()) {
         RDNA4LOG("primary-fb: boot console capture failed");
@@ -111,6 +118,15 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
 
     // Detach GarnetDisplayDdc BEFORE locking fFbLock or tearing down hardware.
     detachDdcUnlocked();
+
+    if (IOService *svc = garnet_driver_service_retained()) {
+        if (fFbLock) {
+            IOLockLock(fFbLock);
+            teardownAudioAndVrrLocked(static_cast<GarnetDriver *>(svc), "stop");
+            IOLockUnlock(fFbLock);
+        }
+        svc->release();
+    }
 
     teardownUclkWatchdog();
     teardownVblAndHpdTimers();
@@ -285,15 +301,28 @@ void AMDGarnetPrimaryFramebuffer::unregisterPeerFromDriver() {
 void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (!driver || fStopping || !fFbLock) return;
     registerPeerWithDriver(driver);
-    configureDetForActivePipe(driver);
 
     IOLockLock(fFbLock);
+    // Probe live active output & OTG FIRST so fVblOtg, fIsDp, fAuxInst, fHpdPin, fDdcLine
+    // are populated before configuring DET, VBL IRQ, HPD IRQ, or GarnetDisplayDdc!
     if (refreshLiveEdidLocked(driver)) {
         decodeEdidCapsLocked();
         rebuildModeTableLocked();
+    } else {
+        rdna4aux::ActiveOutput liveOut {};
+        (void)detectLiveOutputLocked(driver, &liveOut);
+    }
+    rdna4edidmodes::DetailedTiming activeTiming {};
+    const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &activeTiming);
+    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
+                                     haveTiming ? &activeTiming : nullptr);
+    rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
+    if (haveTiming) {
+        syncAudioAndVrrLocked(driver, activeTiming);
     }
     IOLockUnlock(fFbLock);
 
+    configureDetForActivePipe(driver);
     publishTimingRangeProperty();
     (void)initCursorSlot(driver);
     armHardwareVblIfReady(driver);
@@ -490,7 +519,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     if (attribute == kIOPowerAttribute) {
-        const bool blank = (value == 0u);
+        const bool blank = !rdna4dpms::should_be_on(static_cast<uint32_t>(value), 1u);
         const IOReturn rc = applyDpmsLocked(blank);
         IOLockUnlock(fFbLock);
         return rc;
@@ -607,7 +636,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
             data != nullptr, data ? data->getLength() : 0u, b != nullptr && b->isFalse());
         if (act == rdna4fbprimary::HdrMetaPayloadAction::Invalid) return kIOReturnBadArgument;
         IOLockLock(fFbLock);
-        fHdrRequested = (act == rdna4fbprimary::HdrMetaPayloadAction::Apply);
+        if (act == rdna4fbprimary::HdrMetaPayloadAction::Apply && data && data->getLength() == 64u) {
+            const uint8_t *raw64 = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, &fHdrRefWhiteNits);
+            fHdrRequested = true;
+        } else {
+            fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+            fHdrRequested = false;
+        }
         bool hdrChanged = false, hdrActive = false;
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
         IOLockUnlock(fFbLock);

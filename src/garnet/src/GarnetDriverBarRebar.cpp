@@ -434,26 +434,74 @@ void GarnetDriver::restorePcieAtomicReq() {
 // ---- VFCT / AtomBIOS ROM loading & board validation ------------------------
 void GarnetDriver::loadVfctAndAtomBoard() {
     if (!pciDevice) return;
-    OSObject *prop = pciDevice->copyProperty("ATY,bin_image");
-    if (!prop) prop = pciDevice->copyProperty("VFCT");
-    if (OSData *data = OSDynamicCast(OSData, prop)) {
-        const unsigned int len = data->getLength();
-        if (len >= 0x4au && len <= (2u << 20)) {
-            vfctCopy = static_cast<uint8_t *>(IOMalloc(len));
-            if (vfctCopy) {
-                memcpy(vfctCopy, data->getBytesNoCopy(), len);
-                vfctSize = len;
-                rdna4atom::PciIdentity id {};
-                id.bus       = pciDevice->getBusNumber();
-                id.slot      = pciDevice->getDeviceNumber();
-                id.function  = pciDevice->getFunctionNumber();
-                id.vendor    = pciVendor;
-                id.device    = pciDeviceId;
-                id.subVendor = pciDevice->configRead16(kIOPCIConfigSubSystemVendorID);
-                id.subDevice = pciDevice->configRead16(kIOPCIConfigSubSystemID);
-                atomBoardOk  = rdna4atom::parse_rom(vfctCopy, vfctSize, id, atomBoard);
+
+    rdna4atom::PciIdentity id {};
+    id.bus       = pciDevice->getBusNumber();
+    id.slot      = pciDevice->getDeviceNumber();
+    id.function  = pciDevice->getFunctionNumber();
+    id.vendor    = pciVendor;
+    id.device    = pciDeviceId;
+    id.subVendor = pciDevice->configRead16(kIOPCIConfigSubSystemVendorID);
+    id.subDevice = pciDevice->configRead16(kIOPCIConfigSubSystemID);
+
+    auto adoptRom = [&](const uint8_t *romBytes, size_t romLen, const rdna4atom::Board &board, const char *src) -> bool {
+        if (!romBytes || romLen < 0x4au || romLen > (4u << 20)) return false;
+        uint8_t *copy = static_cast<uint8_t *>(IOMalloc(romLen));
+        if (!copy) return false;
+        memcpy(copy, romBytes, romLen);
+        if (vfctCopy) {
+            IOFree(vfctCopy, vfctSize);
+        }
+        vfctCopy    = copy;
+        vfctSize    = romLen;
+        atomBoard   = board;
+        atomBoardOk = true;
+        RDNA4LOG("vfct: loaded AtomBIOS ROM from %s (%zu B, ch=%u width=%uB xtal=%u kHz)",
+                 src, romLen, board.channels, board.channelWidthBytes, board.crystalKhz);
+        return true;
+    };
+
+    // 1. Primary source: ACPI "VFCT" table published under AppleACPIPlatformExpert "ACPI Tables".
+    OSObject *acpiProp = nullptr;
+    if (OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert")) {
+        if (IOService *expert = IOService::waitForMatchingService(match, 0)) {
+            acpiProp = expert->copyProperty("ACPI Tables");
+            expert->release();
+        }
+        match->release();
+    }
+    if (OSDictionary *tables = OSDynamicCast(OSDictionary, acpiProp)) {
+        if (OSData *vfctData = OSDynamicCast(OSData, tables->getObject("VFCT"))) {
+            const uint8_t *raw = static_cast<const uint8_t *>(vfctData->getBytesNoCopy());
+            const size_t rawLen = vfctData->getLength();
+            rdna4atom::Board board {};
+            const uint8_t *romPtr = nullptr;
+            size_t romSize = 0u;
+            if (rdna4atom::extract_vfct_rom(raw, rawLen, id, board, romPtr, romSize)) {
+                (void)adoptRom(romPtr, romSize, board, "ACPI-VFCT");
             }
         }
     }
-    if (prop) prop->release();
+    if (acpiProp) acpiProp->release();
+    if (atomBoardOk) return;
+
+    // 2. Fallback: PCI device properties ("ATY,bin_image" raw ROM or "VFCT" table/ROM).
+    const char *keys[2] = { "ATY,bin_image", "VFCT" };
+    for (unsigned i = 0u; i < 2u && !atomBoardOk; ++i) {
+        OSObject *prop = pciDevice->copyProperty(keys[i]);
+        if (OSData *data = OSDynamicCast(OSData, prop)) {
+            const uint8_t *raw = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            const size_t rawLen = data->getLength();
+            rdna4atom::Board board {};
+            const uint8_t *romPtr = nullptr;
+            size_t romSize = 0u;
+            if (rdna4atom::extract_vfct_rom(raw, rawLen, id, board, romPtr, romSize)) {
+                (void)adoptRom(romPtr, romSize, board, keys[i]);
+            } else if (rdna4atom::parse_rom(raw, rawLen, id, board)) {
+                const size_t parsedLen = static_cast<size_t>(raw[2]) * 512u;
+                (void)adoptRom(raw, parsedLen <= rawLen ? parsedLen : rawLen, board, keys[i]);
+            }
+        }
+        if (prop) prop->release();
+    }
 }

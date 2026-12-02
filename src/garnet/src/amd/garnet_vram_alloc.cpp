@@ -97,7 +97,89 @@ IOReturn sdma_linear_copy_vram_sys(BringupContext &ctx, uint64_t vramMc, uint64_
     if (!ctx.dev || !ctx.sdma.instance[0].enabled || bytes == 0u) return kIOReturnNotReady;
     const uint64_t src = vramToSys ? vramMc : sysGartMc;
     const uint64_t dst = vramToSys ? sysGartMc : vramMc;
-    return sdma_copy_linear_test(*ctx.dev, ctx.sdma.instance[0], src, dst, bytes, 1000000ull);
+    return n1c_sdma_copy_locked(ctx, src, dst, bytes, 1000000ull);
+}
+
+// Reserve one reusable 16 MiB GART staging window (4096 pages) for S3 high-VRAM
+// eviction/restore so multi-page non-contiguous IOBufferMemoryDescriptors never
+// fail getPhysicalSegment() and never leak GART bump space.
+constexpr uint32_t kS3StageMaxPages = static_cast<uint32_t>(garnets3::kEvictChunkBytes >> kPageShift);
+
+IOReturn ensure_s3_stage_gart_locked(BringupContext &ctx, uint64_t *outGartMc) {
+    if (!outGartMc || !ctx.dev || !ctx.gmc.inited) return kIOReturnNotReady;
+    ScopedLock vl(gVmidLock);
+    if (gS3StageGartMc == 0ull) {
+        const uint64_t stageBytes = static_cast<uint64_t>(kS3StageMaxPages) * kPage;
+        if (ctx.gmc.gart_bump_offset < kPage) ctx.gmc.gart_bump_offset = kPage;
+        if (ctx.gmc.gart_bump_offset + stageBytes > ctx.gmc.gart_size) {
+            return kIOReturnNoSpace;
+        }
+        gS3StageGartMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
+        ctx.gmc.gart_bump_offset += stageBytes;
+    }
+    *outGartMc = gS3StageGartMc;
+    return kIOReturnSuccess;
+}
+
+IOReturn s3_map_md_to_stage(BringupContext &ctx, IOBufferMemoryDescriptor *md,
+                            uint64_t bytes, uint64_t stageMc, uint64_t *pageScratch) {
+    if (!md || !pageScratch || bytes == 0ull || (bytes & (kPage - 1ull)) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t nPages = static_cast<uint32_t>(bytes >> kPageShift);
+    if (nPages == 0u || nPages > kS3StageMaxPages) return kIOReturnBadArgument;
+
+    struct StageSeg {
+        IOMemoryDescriptor *md;
+        uint64_t phys(uint64_t off, uint64_t *lenOut) const {
+            IOByteCount segLen = 0;
+            const addr64_t p = md->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+            if (lenOut) *lenOut = static_cast<uint64_t>(segLen);
+            return static_cast<uint64_t>(p);
+        }
+    } seg { md };
+
+    const uint32_t crc = collect_pages(seg, bytes, pageScratch, nPages);
+    if (crc != kOk) return static_cast<IOReturn>(crc);
+
+    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < nPages; ++i) {
+        if (dramTop != 0ull && rdna4_rt_refuse(pageScratch[i], dramTop) != RDNA4_RT_ACCEPT) {
+            return kIOReturnNotPermitted;
+        }
+    }
+
+    // Write per-page GART PTEs directly into the reusable staging window and flush VMID 0.
+    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
+        return kIOReturnNoSpace;
+    }
+    for (uint32_t i = 0u; i < nPages; ++i) {
+        const uint64_t pte = (pageScratch[i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
+    }
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    return gmc_flush_gpu_tlb(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+}
+
+void s3_unmap_stage(BringupContext &ctx, uint64_t stageMc, uint64_t bytes) {
+    if (!ctx.dev || stageMc == 0ull || ctx.gmc.dummy_page_bus == 0ull || bytes == 0ull) return;
+    const uint32_t nPages = static_cast<uint32_t>((bytes + kPage - 1ull) >> kPageShift);
+    if (nPages == 0u || nPages > kS3StageMaxPages) return;
+    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) return;
+    const uint64_t dummyPte = (ctx.gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+    for (uint32_t i = 0u; i < nPages; ++i) {
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
+    }
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    (void)gmc_flush_gpu_tlb(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
 }
 
 } // namespace
@@ -209,6 +291,7 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
         }
     } else if (b.kind == kBoGtt || b.kind == kBoHost) {
         if (b.kind == kBoGtt) {
+            if (!leak) gart_clear_fence_slots_for_bo(s, handle);
             s->gttBytes = s->gttBytes >= b.size ? (s->gttBytes - b.size) : 0ull;
         } else {
             s->hostBytes = import_after_free(s->hostBytes, b.size);
@@ -799,11 +882,12 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
     ScopedLock vp(gVramPoolLock);
     s3_evict_discard_locked();
 
-    // Tally live session VRAM BOs + PT reserve blocks.
-    uint64_t totalNeed = static_cast<uint64_t>(gPtN) * kArenaBlockBytes;
+    // Tally live session VRAM BOs + PT reserve blocks + parked root + buffer-op IB pages.
+    uint64_t totalNeed = static_cast<uint64_t>(gPtN) * kArenaBlockBytes + gParkRootVram.size;
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
         Session *s = gSlot[i];
         if (!s || !s->open || !s->boUsed || !s->bo) continue;
+        totalNeed += s->bufIbVram.size;
         for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
             if (s->boUsed[h] && (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
                 totalNeed += s->bo[h].size;
@@ -813,6 +897,10 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
 
     const auto bud = garnets3::check_eviction_budget(totalNeed, host_physmem_bytes());
     if (!bud.ok) return kIOReturnNoMemory;
+
+    uint64_t *stagePages = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t)));
+    if (!stagePages) return kIOReturnNoMemory;
+    uint64_t stageMc = 0ull;
 
     auto evictRange = [&](uint64_t mc, uint64_t bytes, bool isHi) -> IOReturn {
         uint64_t off = 0ull;
@@ -846,26 +934,35 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
                     ++pos;
                 }
             } else {
-                // High-VRAM chunk: stage via SDMA0 copy into GART-bound sysmem if SDMA is online.
-                IOByteCount segLen = 0;
-                const addr64_t phys = md->getPhysicalSegment(0, &segLen);
-                uint64_t gartMc = 0ull;
-                if (phys == 0 || segLen < chunkLen ||
-                    gmc_bind_existing(*ctx.dev, ctx.gmc, static_cast<uint64_t>(phys), chunkLen, &gartMc) != kIOReturnSuccess) {
-                    md->complete(kIODirectionInOut);
-                    md->release();
-                    return kIOReturnNoMemory;
-                }
-                uint64_t sub = 0ull;
-                while (sub < chunkLen) {
-                    const uint32_t step = garnets3::sdma_subcopy_len(chunkLen - sub);
-                    const IOReturn sc = sdma_linear_copy_vram_sys(ctx, mc + off + sub, gartMc + sub, step, true);
-                    if (sc != kIOReturnSuccess) {
+                // High-VRAM chunk: map non-contiguous 4 MiB host pages into reusable GART
+                // staging window and stream via serialized SDMA0 linear sub-copies.
+                if (stageMc == 0ull) {
+                    const IOReturn grc = ensure_s3_stage_gart_locked(ctx, &stageMc);
+                    if (grc != kIOReturnSuccess) {
                         md->complete(kIODirectionInOut);
                         md->release();
-                        return sc;
+                        return grc;
                     }
+                }
+                const IOReturn mrc = s3_map_md_to_stage(ctx, md, chunkLen, stageMc, stagePages);
+                if (mrc != kIOReturnSuccess) {
+                    md->complete(kIODirectionInOut);
+                    md->release();
+                    return mrc;
+                }
+                uint64_t sub = 0ull;
+                IOReturn sc = kIOReturnSuccess;
+                while (sub < chunkLen) {
+                    const uint32_t step = garnets3::sdma_subcopy_len(chunkLen - sub);
+                    sc = sdma_linear_copy_vram_sys(ctx, mc + off + sub, stageMc + sub, step, true);
+                    if (sc != kIOReturnSuccess) break;
                     sub += step;
+                }
+                s3_unmap_stage(ctx, stageMc, chunkLen);
+                if (sc != kIOReturnSuccess) {
+                    md->complete(kIODirectionInOut);
+                    md->release();
+                    return sc;
                 }
             }
             gS3Evict[gS3EvictCount++] = S3EvictChunk{ md, mc + off, chunkLen, isHi };
@@ -875,21 +972,33 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         return kIOReturnSuccess;
     };
 
-    for (uint32_t i = 0u; i < gPtN; ++i) {
+    IOReturn evRc = kIOReturnSuccess;
+    if (gParkRootVram.size != 0ull) {
+        evRc = evictRange(gParkRootVram.gpu_va, gParkRootVram.size, false);
+    }
+    for (uint32_t i = 0u; evRc == kIOReturnSuccess && i < gPtN; ++i) {
         if (gPt[i].size != 0ull) {
-            const IOReturn rc = evictRange(gPt[i].gpu_va, gPt[i].size, false);
-            if (rc != kIOReturnSuccess) { s3_evict_discard_locked(); return rc; }
+            evRc = evictRange(gPt[i].gpu_va, gPt[i].size, false);
         }
     }
-    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+    for (uint32_t i = 0u; evRc == kIOReturnSuccess && i < kMaxSessions; ++i) {
         Session *s = gSlot[i];
         if (!s || !s->open || !s->boUsed || !s->bo) continue;
+        if (s->bufIbVram.size != 0ull) {
+            evRc = evictRange(s->bufIbVram.gpu_va, s->bufIbVram.size, false);
+            if (evRc != kIOReturnSuccess) break;
+        }
         for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
             if (s->boUsed[h] && (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
-                const IOReturn rc = evictRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi);
-                if (rc != kIOReturnSuccess) { s3_evict_discard_locked(); return rc; }
+                evRc = evictRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi);
+                if (evRc != kIOReturnSuccess) break;
             }
         }
+    }
+    IOFree(stagePages, static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t));
+    if (evRc != kIOReturnSuccess) {
+        s3_evict_discard_locked();
+        return evRc;
     }
 
     if (outBytes) *outBytes = gS3EvictBytes;
@@ -903,7 +1012,14 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
     n1c_ensure_locks();
 
     ScopedLock vp(gVramPoolLock);
+    uint64_t *stagePages = static_cast<uint64_t *>(IOMalloc(static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t)));
+    if (!stagePages) {
+        s3_evict_discard_locked();
+        return kIOReturnNoMemory;
+    }
+    uint64_t stageMc = 0ull;
     uint64_t restored = 0ull;
+    IOReturn resRc = kIOReturnSuccess;
     for (uint32_t i = 0u; i < gS3EvictCount; ++i) {
         const auto &c = gS3Evict[i];
         if (!c.md || c.size == 0ull) continue;
@@ -912,26 +1028,28 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
         if (!c.hi && srcCpu && bar0_range_ok(*ctx.dev, vramOff, c.size)) {
             bar0_memcpy_to_vram(*ctx.dev, vramOff, srcCpu, c.size);
         } else {
-            IOByteCount segLen = 0;
-            const addr64_t phys = c.md->getPhysicalSegment(0, &segLen);
-            uint64_t gartMc = 0ull;
-            if (phys == 0 || segLen < c.size ||
-                gmc_bind_existing(*ctx.dev, ctx.gmc, static_cast<uint64_t>(phys), c.size, &gartMc) != kIOReturnSuccess) {
-                s3_evict_discard_locked();
-                return kIOReturnIOError;
+            if (stageMc == 0ull) {
+                resRc = ensure_s3_stage_gart_locked(ctx, &stageMc);
+                if (resRc != kIOReturnSuccess) break;
             }
+            resRc = s3_map_md_to_stage(ctx, c.md, c.size, stageMc, stagePages);
+            if (resRc != kIOReturnSuccess) break;
             uint64_t sub = 0ull;
             while (sub < c.size) {
                 const uint32_t step = garnets3::sdma_subcopy_len(c.size - sub);
-                const IOReturn sc = sdma_linear_copy_vram_sys(ctx, c.mc + sub, gartMc + sub, step, false);
-                if (sc != kIOReturnSuccess) {
-                    s3_evict_discard_locked();
-                    return sc;
-                }
+                resRc = sdma_linear_copy_vram_sys(ctx, c.mc + sub, stageMc + sub, step, false);
+                if (resRc != kIOReturnSuccess) break;
                 sub += step;
             }
+            s3_unmap_stage(ctx, stageMc, c.size);
+            if (resRc != kIOReturnSuccess) break;
         }
         restored += c.size;
+    }
+    IOFree(stagePages, static_cast<size_t>(kS3StageMaxPages) * sizeof(uint64_t));
+    if (resRc != kIOReturnSuccess) {
+        s3_evict_discard_locked();
+        return resRc;
     }
     storeFence();
     (void)gmc_hdp_flush(*ctx.dev);

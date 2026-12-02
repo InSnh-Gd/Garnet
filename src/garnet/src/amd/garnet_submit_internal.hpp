@@ -242,6 +242,8 @@ extern IOLock          *gVramPoolLock;
 extern IOLock          *gVmidLock;
 extern IOLock          *gRingLock;
 extern IOLock          *gKcqRingLock;
+extern IOLock          *gSdmaLock;
+extern IOLock          *gClearPtLock;
 extern IOLock          *gHangLock;
 extern IOLock          *gTlbLock;
 extern IOLock          *gWaitLock;
@@ -264,6 +266,7 @@ extern uint64_t         gGlobalPrtMaps;
 // VMID pool & GART user-fence windows.
 extern rdna4vmid::Pool  gVmidPool;
 extern uint64_t         gFenceWinBaseMc;
+extern uint64_t         gS3StageGartMc;
 extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
 
@@ -616,6 +619,11 @@ void     pt_release_session_blocks(Session *s, bool leak);
 IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa);
 IOReturn program_root(uint32_t vmid, uint64_t rootPa);
 IOReturn flush_vmid(uint32_t vmid);
+IOReturn flush_vmid0();
+IOReturn gart_write_ptes(uint64_t gartMc, const uint64_t *physPages, uint32_t pageCount);
+IOReturn gart_write_pte(uint64_t gartMc, uint64_t physPage);
+void     gart_clear_fence_slots_for_bo(Session *s, uint32_t handle);
+void     gart_reset_all_fence_slots(Session *s);
 IOReturn session_flush_if_bound(Session *s);
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
 void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
@@ -636,6 +644,7 @@ uint64_t kcq_seq_read();
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                      uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outSeq);
+IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 IOReturn own_wait(Session *s, uint64_t timeoutNs);
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired);
 void     account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs);

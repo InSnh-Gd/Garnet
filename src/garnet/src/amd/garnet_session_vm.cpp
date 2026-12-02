@@ -17,6 +17,8 @@ IOLock *gVramPoolLock     { nullptr };
 IOLock *gVmidLock         { nullptr };
 IOLock *gRingLock         { nullptr };
 IOLock *gKcqRingLock      { nullptr };
+IOLock *gSdmaLock         { nullptr };
+IOLock *gClearPtLock      { nullptr };
 IOLock *gHangLock         { nullptr };
 IOLock *gTlbLock          { nullptr };
 IOLock *gWaitLock         { nullptr };
@@ -37,6 +39,7 @@ uint64_t        gGlobalPrtMaps  { 0ull };
 
 rdna4vmid::Pool gVmidPool       {};
 uint64_t        gFenceWinBaseMc { 0ull };
+uint64_t        gS3StageGartMc  { 0ull };
 uint64_t        gParkRootPa     { 0ull };
 VRAMAllocation  gParkRootVram   {};
 
@@ -100,13 +103,29 @@ volatile uint32_t gLocksReady { 0u };
 
 void ensure_fence_windows_locked() {
     if (gFenceWinBaseMc != 0ull || !gCtx || !gCtx->dev) return;
-    // Reserve 16 GART pages per hardware VMID (8..15 -> 8 * 16 = 128 pages = 512 KiB).
-    const uint64_t bytes = static_cast<uint64_t>(rdna4native::g2::kHwVmids) *
-                           static_cast<uint64_t>(RDNA4N_FENCE_SLOTS) * kPage;
-    if (gCtx->gmc.gart_bump_offset + bytes <= gCtx->gmc.gart_size) {
-        gFenceWinBaseMc = gCtx->gmc.gart_start + gCtx->gmc.gart_bump_offset;
-        gCtx->gmc.gart_bump_offset += bytes;
+    // Reserve RDNA4N_FENCE_SLOTS (16) GART pages per session slot (64 * 16 = 1024 pages = 4 MiB)
+    // so every session owns a fixed, stable GART fence window across VMID rebinds.
+    const uint64_t totalPages = static_cast<uint64_t>(kMaxSessions) *
+                                static_cast<uint64_t>(RDNA4N_FENCE_SLOTS);
+    const uint64_t bytes = totalPages * kPage;
+    if (gCtx->gmc.gart_bump_offset < kPage) {
+        gCtx->gmc.gart_bump_offset = kPage;
     }
+    if (gCtx->gmc.gart_bump_offset + bytes > gCtx->gmc.gart_size) return;
+
+    const uint64_t off = gCtx->gmc.gart_bump_offset;
+    const uint64_t firstPte = off >> kPageShift;
+    const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+    if (gCtx->gmc.dummy_page_bus != 0ull &&
+        bar0_range_ok(*gCtx->dev, gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull, totalPages * 8ull)) {
+        for (uint64_t i = 0ull; i < totalPages; ++i) {
+            WBAR0_64_WC(*gCtx->dev, gCtx->gmc.gart_pt_vram_offset + (firstPte + i) * 8ull, dummyPte);
+        }
+        storeFence();
+        (void)gmc_hdp_flush(*gCtx->dev);
+    }
+    gFenceWinBaseMc = gCtx->gmc.gart_start + off;
+    gCtx->gmc.gart_bump_offset += bytes;
 }
 
 void ensure_park_root_locked() {
@@ -190,6 +209,8 @@ void n1c_ensure_locks() {
     if (!gVmidLock)         gVmidLock         = IOLockAlloc();
     if (!gRingLock)         gRingLock         = IOLockAlloc();
     if (!gKcqRingLock)      gKcqRingLock      = IOLockAlloc();
+    if (!gSdmaLock)         gSdmaLock         = IOLockAlloc();
+    if (!gClearPtLock)      gClearPtLock      = IOLockAlloc();
     if (!gHangLock)         gHangLock         = IOLockAlloc();
     if (!gTlbLock)          gTlbLock          = IOLockAlloc();
     if (!gWaitLock)         gWaitLock         = IOLockAlloc();
@@ -453,6 +474,91 @@ IOReturn flush_vmid(uint32_t vmid) {
     return kIOReturnSuccess;
 }
 
+IOReturn flush_vmid0() {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) {
+        return kIOReturnNotReady;
+    }
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*gCtx->dev);
+    const kern_return_t kr = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, 0u, 0u);
+    if (kr != kIOReturnSuccess) {
+        AMDGPU_LOG("native", "flush_vmid0 FAILED kr=0x%x", kr);
+        return kr;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn gart_write_ptes(uint64_t gartMc, const uint64_t *physPages, uint32_t pageCount) {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.inited || !physPages || pageCount == 0u) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(pageCount) * kPage;
+    if ((gartMc & (kPage - 1ull)) != 0ull || gartMc < gCtx->gmc.gart_start ||
+        gartMc >= gCtx->gmc.gart_end || bytes > (gCtx->gmc.gart_end - gartMc)) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t firstPte = (gartMc - gCtx->gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
+    const uint64_t pteBytes = static_cast<uint64_t>(pageCount) * 8ull;
+    if (!bar0_range_ok(*gCtx->dev, pteByteOff, pteBytes)) {
+        return kIOReturnNoSpace;
+    }
+    for (uint32_t i = 0u; i < pageCount; ++i) {
+        const uint64_t pa = physPages[i];
+        if ((pa & (kPage - 1ull)) != 0ull) return kIOReturnBadArgument;
+        const uint64_t pte = (pa & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+        WBAR0_64_WC(*gCtx->dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
+    }
+    return flush_vmid0();
+}
+
+IOReturn gart_write_pte(uint64_t gartMc, uint64_t physPage) {
+    return gart_write_ptes(gartMc, &physPage, 1u);
+}
+
+void gart_clear_fence_slots_for_bo(Session *s, uint32_t handle) {
+    if (!s || handle == 0u || s->fWindowMc == 0ull || !gCtx || !gCtx->dev) return;
+    bool cleared = false;
+    const uint64_t dummyPa = gCtx->gmc.dummy_page_bus;
+    for (uint32_t i = 0u; i < RDNA4N_FENCE_SLOTS; ++i) {
+        if (s->fSlots[i].used && s->fSlots[i].handle == handle) {
+            s->fSlots[i] = FenceSlot{};
+            if (dummyPa != 0ull) {
+                const uint64_t slotMc = s->fWindowMc + static_cast<uint64_t>(i) * kPage;
+                const uint64_t pteIdx = (slotMc - gCtx->gmc.gart_start) >> kPageShift;
+                const uint64_t pteOff = gCtx->gmc.gart_pt_vram_offset + pteIdx * 8ull;
+                if (bar0_range_ok(*gCtx->dev, pteOff, 8ull)) {
+                    WBAR0_64_WC(*gCtx->dev, pteOff, (dummyPa & ~0xFFFULL) | PTEFlags::SYSMEM_RW);
+                    cleared = true;
+                }
+            }
+        }
+    }
+    if (cleared) (void)flush_vmid0();
+}
+
+void gart_reset_all_fence_slots(Session *s) {
+    if (!s || s->fWindowMc == 0ull || !gCtx || !gCtx->dev) return;
+    bool cleared = false;
+    const uint64_t dummyPa = gCtx->gmc.dummy_page_bus;
+    for (uint32_t i = 0u; i < RDNA4N_FENCE_SLOTS; ++i) {
+        if (s->fSlots[i].used) {
+            s->fSlots[i] = FenceSlot{};
+            if (dummyPa != 0ull) {
+                const uint64_t slotMc = s->fWindowMc + static_cast<uint64_t>(i) * kPage;
+                const uint64_t pteIdx = (slotMc - gCtx->gmc.gart_start) >> kPageShift;
+                const uint64_t pteOff = gCtx->gmc.gart_pt_vram_offset + pteIdx * 8ull;
+                if (bar0_range_ok(*gCtx->dev, pteOff, 8ull)) {
+                    WBAR0_64_WC(*gCtx->dev, pteOff, (dummyPa & ~0xFFFULL) | PTEFlags::SYSMEM_RW);
+                    cleared = true;
+                }
+            }
+        }
+    }
+    if (cleared) (void)flush_vmid0();
+}
+
 IOReturn session_flush_if_bound(Session *s) {
     if (!s) return kIOReturnBadArgument;
     ++s->tlbSeq;
@@ -482,9 +588,6 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
             const IOReturn fl = flush_vmid(kNativeVmid);
             if (fl != kIOReturnSuccess) return fl;
             s->boundVmid = kNativeVmid;
-            if (gFenceWinBaseMc != 0ull) {
-                s->fWindowMc = gFenceWinBaseMc;
-            }
         }
         *outVmid = kNativeVmid;
         return kIOReturnSuccess;
@@ -498,11 +601,6 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
         const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
         if (rc != kIOReturnSuccess) return rc;
         s->boundVmid = grant.vmid;
-        if (gFenceWinBaseMc != 0ull && grant.vmid >= kNativeVmid) {
-            s->fWindowMc = gFenceWinBaseMc +
-                           static_cast<uint64_t>(grant.vmid - kNativeVmid) *
-                           static_cast<uint64_t>(RDNA4N_FENCE_SLOTS) * kPage;
-        }
     }
     if (grant.rebind || grant.flush) {
         const IOReturn fl = flush_vmid(grant.vmid);
@@ -645,7 +743,10 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     __atomic_store_n(&chosen->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
     bzero(chosen->ctxUsed, sizeof(chosen->ctxUsed));
     bzero(chosen->fSlots, sizeof(chosen->fSlots));
-    chosen->fWindowMc = 0ull;
+    chosen->fWindowMc = (gFenceWinBaseMc != 0ull)
+                            ? (gFenceWinBaseMc + static_cast<uint64_t>(chosenSlot) *
+                                                     static_cast<uint64_t>(RDNA4N_FENCE_SLOTS) * kPage)
+                            : 0ull;
 
     if (!session_alloc_tables(chosen)) {
         chosen->open = false;
@@ -779,7 +880,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
         s->bufIbVram = VRAMAllocation{};
     }
 
-    // 7. Release (or quarantine/leak) every BO owned by this session.
+    // 7. Reset GART user-fence slots and release (or quarantine/leak) every BO owned by this session.
+    if (!mustLeak) {
+        gart_reset_all_fence_slots(s);
+    }
     const uint32_t relMode = mustLeak ? kRelLeak : kRelClosing;
     session_release_all_bos(s, relMode);
 
@@ -1398,6 +1502,17 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         if (s->open) {
             s->boundVmid = 0u;
             ++s->tlbSeq;
+            // Re-bind live GTT user-fence slots into this session's GART fence window.
+            if (s->fWindowMc != 0ull && s->boUsed && s->bo) {
+                for (uint32_t f = 0u; f < RDNA4N_FENCE_SLOTS; ++f) {
+                    const FenceSlot &fs = s->fSlots[f];
+                    if (!fs.used || fs.handle == 0u || fs.handle >= RDNA4N_MAX_BOS || !s->boUsed[fs.handle]) continue;
+                    const Bo &b = s->bo[fs.handle];
+                    if (b.kind == kBoGtt && b.hpages && fs.pageIdx < b.pageCount) {
+                        (void)gart_write_pte(s->fWindowMc + static_cast<uint64_t>(f) * kPage, b.hpages[fs.pageIdx]);
+                    }
+                }
+            }
             if (s->ws && s->rootPa != 0ull) {
                 uint32_t vmid = 0u;
                 const IOReturn rc = vmid_bind_for_submit(s, &vmid);

@@ -321,6 +321,7 @@ void GarnetDriver::stop(IOService *provider) {
 
     garnet_accel_link::shutdown(this);
     amdgpu::n1c_shutdown();
+    (void)amdgpu::vcn5::teardown(bringup);
     rdna4dcn::scanShutdown();
     rdna4dcn::primaryVblShutdown();
     rdna4dcn::primaryHpdShutdown();

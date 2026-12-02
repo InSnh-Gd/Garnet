@@ -43,10 +43,17 @@ void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool sens
 #include "amd/amdgpu_vram.h"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn41_cursor_pure.h"
+#include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
+#include "dcn/dcn41_hdmi_auto_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
+#include "dcn/dcn41_modeset.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
+#include "dcn/dcn_audio.h"
+#include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_vrr.h"
 #include "dcn/display_state_pure.h"
+#include "dcn/dp_edid_aux.h"
 #include "dcn/primary_fb_pure.h"
 
 class AMDGarnetPrimaryFramebuffer : public IOFramebuffer {
@@ -140,15 +147,18 @@ private:
     void                detachDdcUnlocked();
 
     // EDID & AUX/I2C readback (GarnetPrimaryFbEdidAux.cpp)
+    bool detectLiveOutputLocked(GarnetDriver *driver, rdna4aux::ActiveOutput *out);
     bool loadProviderEdidLocked();
     bool refreshLiveEdidLocked(GarnetDriver *driver);
     void decodeEdidCapsLocked();
     void publishTimingRangeProperty();
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
-    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth);
+    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth, bool forceRetrain = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
+    void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing);
+    void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
     void     configureDetForActivePipe(GarnetDriver *driver);
@@ -207,6 +217,19 @@ private:
     bool                        fDisplayConnected { true };
     bool                        fDpmsBlanked  { false };
     bool                        fDdcAttached  { false };
+    rdna4aux::ActiveOutput      fActiveOutput {};
+    rdna4aux::DpcdCaps          fDpcdCaps     {};
+    rdna4modeset::HdrMeta       fHdrMeta      {};
+    rdna4dpms::DpSavedState     fDpmsSavedDp  {};
+    rdna4dpms::HdmiSavedState   fDpmsSavedHdmi {};
+    rdna4hdmiauto::HdmiSinkCaps fHdmiCaps     {};
+    rdna4hdmiauto::ScdcProbe    fScdcProbe    {};
+    rdna4hdmi::HdmiPriorLink    fHdmiPrior    {};
+    rdna4dcn::AudioRuntimeState fAudio        {};
+    rdna4dcn::VrrRuntimeState   fVrr          {};
+    uint8_t                     fTrainedLinkRate { 0x14u };
+    uint8_t                     fTrainedLanes    { 4u };
+    uint16_t                    fDscBppX16       { 0u };
 
     uint8_t                     fEdid[512]    {};
     size_t                      fEdidLen      { 0u };

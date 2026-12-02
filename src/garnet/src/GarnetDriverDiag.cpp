@@ -11,6 +11,7 @@
 #include "GarnetAccelLink.hpp"
 #include "amd/amdgpu_gmc.h"
 #include "amd/amdgpu_log.h"
+#include "amd/amdgpu_sdma.h"
 #include "amd/garnet_vcn_device.h"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -153,9 +154,13 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
                 (void)amdgpu::gmc_hdp_flush(*drv->deviceContext());
             }
             bool gpu_copy(uint64_t srcMc, uint64_t dstMc, uint32_t bytes) {
-                return amdgpu::sdma_copy_linear_test(
-                    *drv->deviceContext(), drv->bringupContext()->sdma.instance[0],
-                    srcMc, dstMc, bytes, 1000000ull) == kIOReturnSuccess;
+                amdgpu::BringupContext *bc = drv->bringupContext();
+                if (!bc || !bc->dev || !bc->sdma.instance[0].enabled || bytes == 0u) return false;
+                amdgpu::n1c_sdma_lock();
+                const IOReturn rc = amdgpu::sdma_copy_linear_test(
+                    *bc->dev, bc->sdma.instance[0], srcMc, dstMc, bytes, 1000000ull);
+                amdgpu::n1c_sdma_unlock();
+                return rc == kIOReturnSuccess;
             }
         } ops { this };
 

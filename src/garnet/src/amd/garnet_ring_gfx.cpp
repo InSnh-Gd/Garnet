@@ -271,6 +271,37 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
     return kIOReturnSuccess;
 }
 
+IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq) {
+    if (!outSeq || !gCtx || !gCtx->dev || !gCtx->cp.inited) return kIOReturnNotReady;
+    uint32_t pkt[64];
+    const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
+
+    ScopedLock rl(gRingLock);
+    const uint64_t retired = gfx_seq_read();
+    const uint64_t nowNs = n1c_now_ns();
+    const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+
+    const uint32_t n = build_submit(pkt, 64u, &ibVa, &ibBytes, 1u, vmid,
+                                    false, 0ull, seqAddr, nextSeq);
+    if (n == 0u) return kIOReturnBadArgument;
+
+    const IOReturn prc = ring_put_locked(pkt, n);
+    if (prc != kIOReturnSuccess) return prc;
+
+    __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+    {
+        ScopedLock vl(gVmidLock);
+        gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainGfx, nextSeq);
+    }
+    {
+        ScopedLock hl(gHangLock);
+        hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+    }
+    *outSeq = nextSeq;
+    return kIOReturnSuccess;
+}
+
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired) {
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
@@ -333,14 +364,11 @@ static IOReturn resolve_fence_locked(Session *s, uint32_t handle, uint32_t offse
         bool isNew = false;
         const int slot = fence_slot_pick(s->fSlots, RDNA4N_FENCE_SLOTS, handle, pageIdx, &isNew);
         if (slot < 0) return kIOReturnNoResources;
+        const uint64_t slotMc = s->fWindowMc + static_cast<uint64_t>(slot) * kPage;
         if (isNew) {
-            uint64_t mappedMc = 0ull;
-            if (gmc_bind_existing(*gCtx->dev, gCtx->gmc, b.hpages[pageIdx], kPage, &mappedMc) != kIOReturnSuccess) {
-                return kIOReturnNoResources;
-            }
+            const IOReturn prc = gart_write_pte(slotMc, b.hpages[pageIdx]);
+            if (prc != kIOReturnSuccess) return prc;
             s->fSlots[slot] = FenceSlot{ handle, pageIdx, 1u };
-            *outAddr = mappedMc + (offset & (kPage - 1u));
-            return kIOReturnSuccess;
         }
         *outAddr = fence_addr_gtt(s->fWindowMc, static_cast<uint32_t>(slot), offset);
         return kIOReturnSuccess;

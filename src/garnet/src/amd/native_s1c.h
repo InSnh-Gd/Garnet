@@ -92,11 +92,15 @@ IOReturn n1c_buffer_op(const N1cRef &ref, const rdna4n_buffer_op *in, bool fill,
 IOReturn n1c_query_video(const N1cRef &ref, rdna4n_video_info *out);
 IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t out[4]);
 
-// ---- Exclusive VRAM pool helpers (used by VCN, vramstat, bartest) ----------
-bool n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);
-bool n1c_vram_alloc_at_excl(BringupContext &ctx, uint64_t mcAddr, uint64_t bytes, VRAMAllocation *out);
-void n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a);
-void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *hiFree);
+// ---- Exclusive VRAM pool & SDMA0 helpers (used by VCN, vramstat, bartest) --
+bool     n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);
+bool     n1c_vram_alloc_at_excl(BringupContext &ctx, uint64_t mcAddr, uint64_t bytes, VRAMAllocation *out);
+void     n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a);
+void     n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *hiFree);
+void     n1c_sdma_lock();
+void     n1c_sdma_unlock();
+IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstMc,
+                              uint32_t bytes, uint64_t timeoutUs);
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);

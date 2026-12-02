@@ -15,6 +15,7 @@
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_log.h"
 #include "amd/garnet_telemetry.hpp"
+#include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
 #include "dcn/dcn.hpp"
 
@@ -280,6 +281,7 @@ IOReturn GarnetDriver::performS3Resume() {
     }
 
     if (irqSource) irqSource->enable();
+    amdgpu::vcn5::resume(bringup);
     (void)s3Machine.mark_restored();
     (void)s3Machine.finish_wake();
     (void)s3Machine.on_fb_power_on();

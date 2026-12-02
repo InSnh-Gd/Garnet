@@ -176,6 +176,14 @@ bool dmubCmdLatchedOn();
 uint32_t dmubSend(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dmubMode(uint64_t arg, uint64_t *out, unsigned outCount);
 uint32_t dmubCtx(uint64_t arg, uint64_t *out, unsigned outCount);
+
+// Primary framebuffer hardware-access helpers (allowlist-audited, display-lease-guarded).
+uint32_t readSeg(uint32_t segIdx, uint32_t off);
+bool     writeSegAllowlisted(uint32_t segIdx, uint32_t off, uint32_t val, const char *tag);
+bool     writeAzaliaSeg2(uint32_t seg2Off, uint32_t val);
+bool     dmubSubmitRaw(GarnetDriver *owner, const uint32_t cmdDwords[16]);
+bool     ddcEdidRead(GarnetDriver *owner, uint32_t ddcLine, uint8_t out[256]);
+bool     scdcProbeLine(GarnetDriver *owner, uint32_t ddcLine, uint8_t *sinkVersionOut);
 bool dualDisplayLatchedOn();
 void autoBringupSecondary(GarnetDriver *owner);
 void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh);

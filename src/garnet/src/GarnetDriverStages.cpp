@@ -17,6 +17,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_vcn_device.h"
 #include "amd/native_s1b.h"
 #include "amd/vbios_rom.h"
 
@@ -163,6 +164,24 @@ void GarnetDriver::runStages() {
 
     if (kr == kIOReturnSuccess && bringup.reached >= amdgpu::BringupStage::ComputeDispatch) {
         amdgpu::native_s1b_run(bringup);
+    }
+
+    // VCN 5.0 boot bringup: default ON unless garnet-vcn=0; DPG dynamic power gating
+    // controlled by garnet-vcn-dpg (default ON unless =0).
+    if (bringup.reached >= amdgpu::BringupStage::SDMAInit && devCtx.vcnDiscovery.activeMask != 0u) {
+        uint32_t vcnArg = 1u;
+        const bool vcnPresent = PE_parse_boot_argn("garnet-vcn", &vcnArg, sizeof(vcnArg));
+        const bool vcnEnabled = !vcnPresent || vcnArg != 0u;
+        if (vcnEnabled) {
+            uint32_t dpgArg = 1u;
+            const bool dpgPresent = PE_parse_boot_argn("garnet-vcn-dpg", &dpgArg, sizeof(dpgArg));
+            const bool dpgEnabled = !dpgPresent || dpgArg != 0u;
+            const kern_return_t vkr = amdgpu::vcn5::boot_probe(bringup, dpgEnabled);
+            RDNA4LOG("stages: vcn5::boot_probe(dpg=%u) -> kr=0x%x submitMask=0x%x",
+                     dpgEnabled ? 1u : 0u, vkr, amdgpu::vcn5::submit_mask(bringup));
+        } else {
+            RDNA4LOG("stages: garnet-vcn=0 — VCN 5.0 boot probe skipped");
+        }
     }
 }
 

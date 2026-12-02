@@ -3,8 +3,9 @@
 //
 // GarnetPrimaryFbFams2Pm.cpp: Multi-pipe DET expansion (parameterized by
 // fVblOtg), FAMS2/SubVP disarm on sleep/fault, UCLK pinning + watchdog timer,
-// DPMS blank/unblank, F1A idle-sleep assertion, and S3 sleep/wake hooks with
-// zero-fbLock GarnetDisplayDdc suspend/resume calls.
+// real DCN 4.01 DP/HDMI hardware DPMS blank/unblank (dcn41_dpms_pure.h),
+// F1A idle-sleep assertion, and S3 sleep/wake hooks with zero-fbLock
+// GarnetDisplayDdc suspend/resume calls.
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
@@ -21,6 +22,9 @@
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
+#include "dcn/dcn41_i2c_aux_xfer.hpp"
+
+using namespace garnet_primary_fb_internal;
 
 namespace {
 
@@ -142,15 +146,118 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog() {
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
     if (blank == fDpmsBlanked) return kIOReturnSuccess;
-    fDpmsBlanked = blank;
-    if (IOService *svc = garnet_driver_service_retained()) {
-        GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
-        drv->notePrimaryDisplayActive(!blank);
-        updateUclkPolicyLocked(drv);
-        svc->release();
+
+    uint32_t dpmsArg = 1u;
+    const bool hwDpmsOn = rdna4dpms::boot_arg_enabled(
+        PE_parse_boot_argn("garnet-dpms", &dpmsArg, sizeof(dpmsArg)), dpmsArg);
+
+    IOService *svc = garnet_driver_service_retained();
+    if (!svc) {
+        fDpmsBlanked = blank;
+        return kIOReturnSuccess;
     }
-    RDNA4LOG("primary-fb: DPMS %s (otg=%u)",
-             blank ? "BLANK" : "UNBLANK", __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE));
+    GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+
+    if (hwDpmsOn && rdna4dcn::bind(drv) == 0u) {
+        if (!fActiveOutput.found) {
+            rdna4aux::ActiveOutput live {};
+            (void)detectLiveOutputLocked(drv, &live);
+        }
+        rdna4edidmodes::DetailedTiming curTiming {};
+        const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming);
+        const uint32_t pclkKhz = haveTiming
+                                     ? static_cast<uint32_t>((curTiming.pixelClockHz + 500ull) / 1000ull)
+                                     : 0u;
+
+        if (blank) {
+            // Blank: tear down audio/VRR/HDR10, then blank DP/HDMI stream + DPCD D3 + disable PHY.
+            teardownAudioAndVrrLocked(drv, "dpms-off");
+            if (fActiveOutput.found) {
+                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (txn.ok) {
+                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-off" };
+                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                    const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u,
+                        rdna4modeset::kSeg2Otg0Control + fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
+                    const rdna4dpms::OutputKind kind =
+                        rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
+
+                    if (fHdrActive && fActiveOutput.isDp) {
+                        (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                        fHdrActive = false;
+                    }
+                    if (kind == rdna4dpms::OutputKind::Dp) {
+                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
+                        const rdna4dpms::OffResult off =
+                            rdna4dpms::dpStreamOff(hw, fActiveOutput, &fDpmsSavedDp);
+                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+                        RDNA4LOG("primary-fb: DP DPMS OFF otg=%u blanked=%u d3=%u phyOff=%u",
+                                 fActiveOutput.otg, off.streamBlanked ? 1u : 0u,
+                                 off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                    } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
+                        const rdna4dpms::OffResult off =
+                            rdna4dpms::hdmiTmdsOff(hw, fActiveOutput, pclkKhz, &fDpmsSavedHdmi);
+                        RDNA4LOG("primary-fb: HDMI TMDS DPMS OFF otg=%u blanked=%u phyOff=%u",
+                                 fActiveOutput.otg, off.streamBlanked ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                    } else if (kind == rdna4dpms::OutputKind::HdmiFrl) {
+                        RDNA4LOG("primary-fb: HDMI FRL DPMS OFF refused fail-closed on otg=%u", fActiveOutput.otg);
+                    }
+                }
+            }
+        } else {
+            // Wake: ensure GPU awake, pin UCLK, restore AUX pads + DPCD D0 + retrain/unblank link.
+            (void)drv->ensureAwakeForDisplay();
+            (void)pinUclkForModesetLocked(drv);
+
+            bool needFullRetrain = false;
+            if (fActiveOutput.found) {
+                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (txn.ok) {
+                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-wake" };
+                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                    const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&cookie);
+                    const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u,
+                        rdna4modeset::kSeg2Otg0Control + fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
+                    const rdna4dpms::OutputKind kind =
+                        rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
+
+                    if (kind == rdna4dpms::OutputKind::Dp) {
+                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
+                        const rdna4dpms::DpWakeResult wr =
+                            rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+                        RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
+                                 fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
+                                 wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
+                                 wr.underflowFree ? 1u : 0u);
+                        if (!wr.ok) needFullRetrain = true;
+                    } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
+                        const rdna4dpms::HdmiWakeResult wr =
+                            rdna4dpms::hdmiTmdsWake(hw, fActiveOutput, fDpmsSavedHdmi);
+                        RDNA4LOG("primary-fb: HDMI TMDS DPMS WAKE otg=%u ok=%u pclk=%u enc=%u phy=%u unblank=%u",
+                                 fActiveOutput.otg, wr.ok ? 1u : 0u, wr.pixelClockSet ? 1u : 0u,
+                                 wr.encoderSetup ? 1u : 0u, wr.phyEnabled ? 1u : 0u,
+                                 wr.streamUnblanked ? 1u : 0u);
+                    }
+                }
+            }
+            if (needFullRetrain) {
+                (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth, /*forceRetrain=*/true);
+            } else if (haveTiming) {
+                syncAudioAndVrrLocked(drv, curTiming);
+            }
+            bool hdrChg = false, hdrAct = false;
+            syncHdr10SignalingLocked(&hdrChg, &hdrAct);
+        }
+    }
+
+    fDpmsBlanked = blank;
+    drv->notePrimaryDisplayActive(!blank);
+    updateUclkPolicyLocked(drv);
+    svc->release();
+
+    RDNA4LOG("primary-fb: DPMS %s (otg=%u hw=%u)",
+             blank ? "BLANK" : "UNBLANK", activeOtg(), hwDpmsOn ? 1u : 0u);
     return kIOReturnSuccess;
 }
 
@@ -212,6 +319,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
 
     if (fFbLock) {
         IOLockLock(fFbLock);
+        teardownAudioAndVrrLocked(driver, "s3-sleep");
         fHwVblArmed = false;
         fHwHpdArmed = false;
         IOLockUnlock(fFbLock);
@@ -226,6 +334,12 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
 void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     garnet_primary_fb_resume_system_transitions();
     if (driver) {
+        if (fFbLock) {
+            IOLockLock(fFbLock);
+            rdna4aux::ActiveOutput live {};
+            (void)detectLiveOutputLocked(driver, &live);
+            IOLockUnlock(fFbLock);
+        }
         configureDetForActivePipe(driver);
         armHardwareVblIfReady(driver);
         armHardwareHpdIfReady(driver);
