@@ -20,6 +20,10 @@ static VkDescriptorPool      g_bindlessPool = VK_NULL_HANDLE;
 static VkDescriptorSet       g_bindlessSet = VK_NULL_HANDLE;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Holder class for per-stage ABI v4 binding plans; pipeline layouts remain owned by the PSO. */
+@implementation RDNA4ResourceBindings
+@end
+
 GARNET_INTERNAL RDNA4Buffer *rdna4_dummy_buffer(id dev) {
     pthread_mutex_lock(&g_bindMu);
     if (!g_dummyBuf && dev) {

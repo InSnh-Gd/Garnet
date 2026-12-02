@@ -191,6 +191,7 @@
         }
     }
     bool usedWmma = false;
+    _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
     gm_compute_record_dispatch(&RDNA4R.coreDev, &RDNA4R.pipeMgr, &_cb->_core,
                                &_pso->_fast, &_slots, writeMask,
                                NULL, VK_NULL_HANDLE, VK_NULL_HANDLE,
@@ -217,6 +218,7 @@
     if (pipe != VK_NULL_HANDLE && RDNA4R.coreDev.vk.cmd_bind_pipeline) {
         RDNA4R.coreDev.vk.cmd_bind_pipeline(_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     }
+    _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
     gm_compute_record_indirect_dispatch(&RDNA4R.coreDev, &_cb->_core, _cmd,
                                         [ib vkBuffer], (uint64_t)indirectBufferOffset, (uint64_t)ib->_len,
                                         ib->_sm == MTLStorageModePrivate);
@@ -329,6 +331,7 @@
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:sb];
     [_cb rdna4TouchManaged:db];
+    _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
     gm_blit_record_copy_buffer(&RDNA4R.coreDev, &_cb->_core, _cmd,
                                [sb vkBuffer], (uint64_t)soff, (uint64_t)sb->_len,
                                [db vkBuffer], (uint64_t)doff, (uint64_t)db->_len,
@@ -345,6 +348,7 @@
     [_cb rdna4Retain:db];
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
+    _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
     gm_blit_record_fill_buffer(&RDNA4R.coreDev, &_cb->_core, _cmd,
                                [db vkBuffer], (uint64_t)range.location, (uint64_t)db->_len,
                                db->_hostReadOnly ? true : false, (uint64_t)range.length, val);
@@ -387,7 +391,7 @@
         RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_cmd, [sb vkBuffer], dt->_img,
                                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &bic);
     }
-    _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
+    _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff
@@ -437,7 +441,7 @@
         RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(_cmd, st->_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                                    [db vkBuffer], 1u, &bic);
     }
-    _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
+    _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
@@ -478,7 +482,7 @@
         RDNA4R.coreDev.vk.cmd_copy_image(_cmd, st->_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                          dt->_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &ic);
     }
-    _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
+    _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
@@ -569,7 +573,7 @@
                                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                            0u, 0u, NULL, 0u, NULL, 1u, &prevToRead);
     t->_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
+    _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
 - (void)synchronizeResource:(id<MTLResource>)res {
@@ -603,8 +607,8 @@
                 _cb->_core.segment_work_mask |= GM_SEG_WORK_BLIT;
             }
             b->_managed.vram_dirty_for_host = false;
-            uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-            (void)gm_managed_note_write_then_sync(&RDNA4R.managedMgr, &b->_managed, ser, rdna4_now());
+            /* Defer write-then-sync demotion until CB completion so vram_buf stays live through this DMA copy. */
+            [_cb rdna4NoteSyncDemote:b];
         }
     }
 }

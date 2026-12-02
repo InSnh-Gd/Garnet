@@ -85,6 +85,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     _presentDrawables = [NSMutableArray array];
     _pendingEventSignals = [NSMutableArray array];
     _pendingEventWaits = [NSMutableArray array];
+    _pendingSyncDemote = [NSMutableArray array];
     pthread_mutex_init(&_retireMu, NULL);
     _deferredFbs = [NSMutableArray array];
     _deferredRps = [NSMutableArray array];
@@ -411,12 +412,22 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
     }
     _completed = YES;
 
-    /* Drain ONLY FIFO entries up to and including this CB — never pop newer in-flight CBs. */
+    /* Drain ONLY FIFO entries up to and including &_core if &_core is still queued;
+     * if a newer CB's waitUntilCompleted already drained &_core, leave newer in-flight CBs untouched. */
     if (_q && RDNA4R.ok) {
         gm_mutex_t *qmu = _core.uses_compute_queue ? &RDNA4R.coreDev.compute_q_mu : &RDNA4R.coreDev.queue_mu;
         gm_mutex_lock(qmu);
-        while (_q->_sched.fifo_count > 0u) {
+        BOOL inFifo = NO;
+        for (uint32_t i = 0u; i < _q->_sched.fifo_count; ++i) {
+            uint32_t idx = (_q->_sched.fifo_head + i) % GM_CMD_FIFO_CAP;
+            if (_q->_sched.fifo[idx] == &_core) { inFifo = YES; break; }
+        }
+        while (inFifo && _q->_sched.fifo_count > 0u) {
             gm_cb_state_t *head = _q->_sched.fifo[_q->_sched.fifo_head];
+            if (!head || head->uses_compute_queue != _core.uses_compute_queue ||
+                head->signal_val > _core.signal_val) {
+                break;
+            }
             (void)gm_cmd_sched_complete_next_fifo(&_q->_sched);
             if (head == &_core) break;
         }
@@ -425,6 +436,16 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 
     _gpuEnd = (double)rdna4_now() * 1e-9;
     if (_iow.count) gm_cb_publish_iosurfaces(_iow);
+
+    /* Apply deferred write-then-sync demotions AFTER this CB's GPU DMA copy has completed. */
+    uint64_t doneSer = _pser ? _pser : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    uint64_t nowNs = rdna4_now();
+    for (RDNA4Buffer *b in _pendingSyncDemote) {
+        if (b && b->_hasManaged) {
+            (void)gm_managed_note_write_then_sync(&RDNA4R.managedMgr, &b->_managed, doneSer, nowNs);
+        }
+    }
+    [_pendingSyncDemote removeAllObjects];
 
     for (NSArray *sig in _pendingEventSignals) {
         if (sig.count == 2) rdna4_event_set_value(sig[0], [sig[1] unsignedLongLongValue]);
@@ -493,6 +514,10 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
         _core.vk_cmd = VK_NULL_HANDLE;
     }
     [_retained removeAllObjects];
+}
+
+- (void)rdna4NoteSyncDemote:(RDNA4Buffer *)buf {
+    if (buf && buf->_hasManaged) [_pendingSyncDemote addObject:buf];
 }
 
 - (void)commit {

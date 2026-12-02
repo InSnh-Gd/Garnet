@@ -555,6 +555,22 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     }
 }
 
+/* Derive writable storage-buffer slot mask from the stage's ABI v4 binding plan so
+ * read-only NoCopy vertex/uniform inputs work while read-only storage writes fail closed. */
+static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, uint32_t stageKind) {
+    uint32_t mask = 0u;
+    if (!bind) return 0u;
+    const rdna4x_v4_bind_plan_t *pl = &bind->_plan;
+    for (uint32_t i = 0u; i < pl->nset0; ++i) {
+        if (pl->set0[i].slot_stage == stageKind &&
+            pl->set0[i].vk_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+            pl->set0[i].slot_index < GM_STAGE_MAX_BUFS) {
+            mask |= (1u << pl->set0[i].slot_index);
+        }
+    }
+    return mask;
+}
+
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo {
     if (!_cb || _cmd == VK_NULL_HANDLE) return NO;
@@ -564,14 +580,15 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
     if (RDNA4R.cmdSetPolygonMode) RDNA4R.cmdSetPolygonMode(cmd, _fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     if (RDNA4R.cmdSetDepthClampEnable) RDNA4R.cmdSetDepthClampEnable(cmd, _depthClamp ? VK_TRUE : VK_FALSE);
 
-    uint32_t vWriteMask = _vslots.buf_mask;
-    uint32_t fWriteMask = _fslots.buf_mask;
+    uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;
+    uint32_t fWriteMask = _pso ? gm_render_stage_write_mask(_pso->_fbind, RDNA4X_V4_STAGE_FRAGMENT) : 0u;
     BOOL roV = gm_stage_has_readonly_write(&_vslots, vWriteMask) ? YES : NO;
     BOOL roF = gm_stage_has_readonly_write(&_fslots, fWriteMask) ? YES : NO;
     if (roV || roF) {
         [_cb rdna4Fail:rdna4_err(61, @"read-only NoCopy render stage write rejected")];
         return NO;
     }
+    _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
     gm_stage_sync_backing_gen(&_vslots, &_dc, GM_DIRTY_VSTAGE);
     gm_stage_sync_backing_gen(&_fslots, &_dc, GM_DIRTY_FSTAGE);
 
@@ -609,8 +626,10 @@ static VkAttachmentStoreOp gm_mtl_store_op(MTLStoreAction a, BOOL hasResolve) {
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
            vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
     if (![self rdna4PrepareDrawTopology:rdna4_topo(type)]) return;
+    uint32_t vWriteMask = _pso ? gm_render_stage_write_mask(_pso->_vbind, RDNA4X_V4_STAGE_VERTEX) : 0u;
+    uint32_t fWriteMask = _pso ? gm_render_stage_write_mask(_pso->_fbind, RDNA4X_V4_STAGE_FRAGMENT) : 0u;
     gm_render_record_draw(&RDNA4R.coreDev, &_cb->_core, &_dc, &_vslots, &_fslots,
-                          _vslots.buf_mask, _fslots.buf_mask, _dc.bound_pipe, _cmd,
+                          vWriteMask, fWriteMask, _dc.bound_pipe, _cmd,
                           (uint32_t)count, (uint32_t)instCount, (uint32_t)start, (uint32_t)baseInst);
 }
 

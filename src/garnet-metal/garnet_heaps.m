@@ -83,7 +83,7 @@
 - (MTLStorageMode)storageMode { return (MTLStorageMode)_sm; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)_cm; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)_hz; }
-- (NSUInteger)currentAllocatedSize { return _backing.sz ? (NSUInteger)_backing.sz : _size; }
+- (NSUInteger)currentAllocatedSize { return _backing.size ? (NSUInteger)_backing.size : _size; }
 - (NSUInteger)usedSize { return (NSUInteger)_alloc.used; }
 - (NSUInteger)size { return _size; }
 - (id)device { return _dev; }

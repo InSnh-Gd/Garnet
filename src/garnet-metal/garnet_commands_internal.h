@@ -71,6 +71,7 @@
     NSMutableArray *_presentDrawables;
     NSMutableArray *_pendingEventSignals;
     NSMutableArray *_pendingEventWaits;
+    NSMutableArray<RDNA4Buffer *> *_pendingSyncDemote;
     pthread_mutex_t _retireMu;
     NSMutableArray<NSValue *> *_deferredFbs;
     NSMutableArray<NSValue *> *_deferredRps;
@@ -91,6 +92,7 @@
 - (BOOL)rdna4Finish:(NSError **)err;
 - (void)rdna4PoolDone;
 - (void)rdna4TouchManaged:(RDNA4Buffer *)buf;
+- (void)rdna4NoteSyncDemote:(RDNA4Buffer *)buf;
 - (void)rdna4MarkIndirectAddressing;
 - (BOOL)rdna4ResidencyNeedsPerDispatchScan;
 - (NSSet *)rdna4ResidencyDeclaredResources;
