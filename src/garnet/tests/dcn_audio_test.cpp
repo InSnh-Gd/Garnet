@@ -331,6 +331,16 @@ bool mockWrAzalia(void *c, uint32_t off, uint32_t val) {
 }
 
 void testHardwareProgramAndTeardownMatrix() {
+	// Verify real dcn_4_1_0_sh_mask.h register & bitfield constants.
+	static_assert(rdna4audio::kAzIxSpeakerAlloc == 0x0025u, "CHANNEL_SPEAKER index");
+	static_assert(rdna4audio::kAzIxAudioDesc0 == 0x0028u, "AUDIO_DESCRIPTOR0 index");
+	static_assert(rdna4audio::kAzIxSinkInfo0 == 0x003au, "SINK_INFO0 index");
+	static_assert(rdna4audio::kAzIxHotPlugCtrl == 0x0054u, "HOT_PLUG_CONTROL index");
+	static_assert(rdna4audio::kAfmtAudioInfoUpdate == 0x00000080u, "AFMT_AUDIO_INFO_UPDATE bit 7");
+	static_assert(rdna4audio::kHdmiAcrAutoSend == 0x00001000u, "HDMI_ACR_AUTO_SEND bit 12");
+	static_assert(rdna4audio::kHdmiAcrAudioPriority == 0x80000000u, "HDMI_ACR_AUDIO_PRIORITY bit 31");
+	static_assert(rdna4audio::kHdmiAcrCtsShift == 12u, "HDMI_ACR_CTS bits [31:12]");
+
 	uint8_t edid[256] {};
 	initBaseEdid(edid, 1u, "MatrixSink");
 	const uint8_t sad[3] = { 0x09u, 0x07u, 0x07u };
@@ -343,12 +353,16 @@ void testHardwareProgramAndTeardownMatrix() {
 		for (int isDp = 0; isDp <= 1; ++isDp) {
 			MockAudioRegs mock {};
 			const uint32_t db = dig * rdna4audio::kSeg2DigStride;
-			// Pre-populate DP_SEC_CNTL with HDR10 (GSP0/GSP3) + VRR (GSP4/GSP5) + STREAM_EN.
+			// Pre-populate DP_SEC_CNTL with HDR10 (GSP0/GSP3) + VRR (GSP4/GSP5 bits 24/25) + STREAM_EN.
 			const uint32_t preSec = rdna4modeset::kDpSecStreamEnable |
 			                        rdna4modeset::kDpSecGsp0Enable |
 			                        rdna4modeset::kDpSecGsp3Enable |
-			                        (1u << 26) | (1u << 27);
+			                        (1u << 24) | (1u << 25);
 			mock.regs[rdna4audio::kSeg2Dp0SecCntl + db] = preSec;
+			// Pre-populate HDMI_AUDIO_PACKET_CONTROL upper bits to verify they are preserved.
+			mock.regs[rdna4audio::kSeg2Dig0HdmiAudPktCtrl + db] = 0x00aa0000u;
+			// Pre-populate HDMI_ACR_SELECT non-zero to verify auto-select clears bits [5:4].
+			mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] = 0x00000010u;
 
 			rdna4aux::ActiveOutput out {};
 			out.found = true;
@@ -363,12 +377,23 @@ void testHardwareProgramAndTeardownMatrix() {
 			assert(res.ok);
 			assert(res.azaliaProgrammed && res.afmtProgrammed && res.transportProgrammed);
 			assert(res.dig == dig && res.endpoint == dig && res.sampleRateHz == 48000u);
-			assert(!mock.seg2Writes.empty() && !mock.azWrites.empty());
+			assert(!mock.seg2Writes.empty() && mock.azWrites.size() == 6u);
 
-			// Verify DIG_AFMT_CNTL clock bit + AFMT source binding.
+			// Verify exact Azalia indirect index/data pairs (NO bogus bit-8 shift!).
+			const uint32_t azIdxReg = rdna4audio::azaliaEpIndexReg(dig);
+			const uint32_t azDatReg = rdna4audio::azaliaEpDataReg(dig);
+			assert(mock.azWrites[0].first == azIdxReg && mock.azWrites[0].second == 0x0025u);
+			assert(mock.azWrites[1].first == azDatReg && mock.azWrites[1].second == 0x01u);
+			assert(mock.azWrites[2].first == azIdxReg && mock.azWrites[2].second == 0x0028u);
+			assert(mock.azWrites[4].first == azIdxReg && mock.azWrites[4].second == 0x0054u);
+			assert(mock.azWrites[5].first == azDatReg && mock.azWrites[5].second == 0x80000001u);
+
+			// Verify DIG_AFMT_CNTL clock bit, AFMT source binding, and AFMT_AUDIO_INFO_UPDATE bit 7.
 			assert((mock.regs[rdna4audio::kSeg2Dig0AfmtCntl + db] & rdna4audio::kDigAfmtAudioClockEn) != 0u);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0SrcCtrl + db] & rdna4audio::kAfmtAudioSrcSelectMask) == dig);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] & rdna4audio::kAfmtAudioSampleSend) != 0u);
+			assert((mock.regs[rdna4audio::kSeg2Afmt0InfoCtrl0 + db] & 0x00000080u) == 0x00000080u);
+			assert((mock.regs[rdna4audio::kSeg2Afmt0InfoCtrl0 + db] & 0x00000002u) == 0u);
 
 			if (isDp) {
 				const uint32_t sec = mock.regs[rdna4audio::kSeg2Dp0SecCntl + db];
@@ -378,9 +403,21 @@ void testHardwareProgramAndTeardownMatrix() {
 				assert((sec & rdna4audio::kDpSecAipEnable) != 0u);
 				assert(mock.regs[rdna4audio::kSeg2Dp0SecAudN + db] == rdna4audio::kDpSecAudNDefault);
 			} else {
+				// HDMI ACR CTS must live in bits [31:12] (<< 12), low 12 bits zero.
 				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_1 + db] == 6144u);
-				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_0 + db] == 594000u);
-				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] & rdna4audio::kHdmiAcrAutoSend) != 0u);
+				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_0 + db] == (594000u << 12));
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcr48_0 + db] & 0xfffu) == 0u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcr32_0 + db] & 0xfffu) == 0u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcr44_0 + db] & 0xfffu) == 0u);
+
+				// HDMI_ACR_PACKET_CONTROL: AUTO_SEND=bit12, AUDIO_PRIORITY=bit31, SELECT[5:4]=0, SEND[0]=0.
+				const uint32_t acrCtrl = mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db];
+				assert((acrCtrl & 0x00001000u) == 0x00001000u);
+				assert((acrCtrl & 0x80000000u) == 0x80000000u);
+				assert((acrCtrl & 0x00000031u) == 0u);
+
+				// HDMI_AUDIO_PACKET_CONTROL: only DELAY_EN[5:4] updated, upper bits preserved.
+				assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAudPktCtrl + db] == 0x00aa0010u);
 				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] & rdna4audio::kHdmiAudioInfoSend) != 0u);
 			}
 
@@ -391,7 +428,7 @@ void testHardwareProgramAndTeardownMatrix() {
 				assert(mock.regs[rdna4audio::kSeg2Dp0SecCntl + db] == preSec);
 			} else {
 				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] & rdna4audio::kHdmiAudioInfoSend) == 0u);
-				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] & rdna4audio::kHdmiAcrAutoSend) == 0u);
+				assert((mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] & 0x00001000u) == 0u);
 			}
 		}
 	}

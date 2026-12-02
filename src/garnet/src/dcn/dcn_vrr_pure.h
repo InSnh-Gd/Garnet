@@ -29,17 +29,17 @@ constexpr uint32_t kSeg2Otg0VTotalMin       = rdna4modeset::kSeg2Otg0VTotalMin; 
 constexpr uint32_t kSeg2Otg0VTotalMax       = rdna4modeset::kSeg2Otg0VTotalMax; // 0x1b31u
 constexpr uint32_t kSeg2Otg0VTotalControl   = 0x1b33u; // OTG0_OTG_V_TOTAL_CONTROL (abs 0x4ff3)
 constexpr uint32_t kSeg2Dp0SecCntl          = rdna4modeset::kSeg2Dp0SecCntl;    // 0x2141u
-constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl2 = 0x20aau; // DIG0_HDMI_GENERIC_PACKET_CONTROL2 (GSP4)
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl0 = 0x20a5u; // DIG0_HDMI_GENERIC_PACKET_CONTROL0 (GSP4)
 
 // OTG_V_TOTAL_MIN / OTG_V_TOTAL_MAX hardware field width (15-bit, 0-based count: max 32767 -> 32768 lines).
 constexpr uint32_t kOtgVTotalRegMask        = 0x00007fffu;
 constexpr uint32_t kOtgVTotalMaxLines       = 32768u;
 
 // OTG_V_TOTAL_CONTROL bitfields (dcn_4_1_0_sh_mask.h).
-constexpr uint32_t kOtgVTotalMinSel         = (1u << 0);
-constexpr uint32_t kOtgVTotalMaxSel         = (1u << 1);
-constexpr uint32_t kOtgForceLockOnEvent     = (1u << 2);
-constexpr uint32_t kOtgSetVTotalMinMaskBits = 0x0000fff0u;
+constexpr uint32_t kOtgVTotalMinSel         = (1u << 0);  // OTG_V_TOTAL_MIN_SEL [0]
+constexpr uint32_t kOtgVTotalMaxSel         = (1u << 1);  // OTG_V_TOTAL_MAX_SEL [1]
+constexpr uint32_t kOtgForceLockOnEvent     = (1u << 4);  // OTG_FORCE_LOCK_ON_EVENT [4]
+constexpr uint32_t kOtgSetVTotalMinMaskBits = 0xffff0000u; // OTG_SET_V_TOTAL_MIN_MASK [31:16]
 constexpr uint32_t kOtgVrrCtrlManagedMask   = kOtgVTotalMinSel | kOtgVTotalMaxSel |
                                               kOtgForceLockOnEvent | kOtgSetVTotalMinMaskBits;
 
@@ -47,15 +47,15 @@ constexpr uint32_t kOtgVrrCtrlManagedMask   = kOtgVTotalMinSel | kOtgVTotalMaxSe
 constexpr uint32_t kVpgSlotFreeSyncSpd      = 4u;
 constexpr uint32_t kVpgSlotDpAdaptiveSync   = 5u;
 
-// DP_SEC_CNTL bits for VPG slots 4 & 5.
+// DP_SEC_CNTL bits for VPG slots 4 & 5 (dcn_4_1_0_sh_mask.h).
 constexpr uint32_t kDpSecStreamEnable       = rdna4modeset::kDpSecStreamEnable; // bit 0
-constexpr uint32_t kDpSecGsp4Enable         = (1u << 26); // VPG slot 4 (FreeSync SPD)
-constexpr uint32_t kDpSecGsp5Enable         = (1u << 27); // VPG slot 5 (DP Adaptive-Sync SDP)
+constexpr uint32_t kDpSecGsp4Enable         = (1u << 24); // DP_SEC_GSP4_ENABLE [24] (VPG slot 4)
+constexpr uint32_t kDpSecGsp5Enable         = (1u << 25); // DP_SEC_GSP5_ENABLE [25] (VPG slot 5)
 constexpr uint32_t kDpSecVrrBitsMask        = kDpSecGsp4Enable | kDpSecGsp5Enable;
 
-// DIG_HDMI_GENERIC_PACKET_CONTROL2 bits for VPG generic packet 4 (HDMI FreeSync SPD).
-constexpr uint32_t kHdmiGeneric4Send        = (1u << 0);
-constexpr uint32_t kHdmiGeneric4Cont        = (1u << 4);
+// DIG_HDMI_GENERIC_PACKET_CONTROL0 bits for VPG generic packet 4 (dcn_4_1_0_sh_mask.h).
+constexpr uint32_t kHdmiGeneric4Send        = (1u << 16); // HDMI_GENERIC4_SEND [16]
+constexpr uint32_t kHdmiGeneric4Cont        = (1u << 17); // HDMI_GENERIC4_CONT [17]
 constexpr uint32_t kHdmiGeneric4Mask        = kHdmiGeneric4Send | kHdmiGeneric4Cont;
 
 // Sanity bounds for EDID VRR range validation (Hz).
@@ -354,9 +354,9 @@ struct VrrHwResult {
 	uint32_t dig;
 };
 
-// Program DCN 4.01 OTG VRR timing bounds + VPG Adaptive-Sync / FreeSync packets.
-// Uses rdna4modeset::Hw (all writes pass through dcn41_allow_ranges) and dynamically binds to
-// out.otg / out.dig without touching HDR10 (slots 0/3) or DSC PPS (slots 11..14).
+// Program DCN 4.01 VPG Adaptive-Sync / FreeSync packets first, then OTG VRR timing bounds.
+// Uploads VPG packets before enabling OTG DRR and rolls back OTG state on any mid-sequence failure
+// so a partial failure never leaves live OTG DRR enabled.
 inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
                                         const rdna4aux::ActiveOutput &out,
                                         const VrrTimingBounds &bounds,
@@ -372,19 +372,8 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 	const uint32_t ob = out.otg * kSeg2OtgStride;
 	const uint32_t db = out.dig * kSeg2DigStride;
 
-	// 1. Program OTG_V_TOTAL_MIN, OTG_V_TOTAL_MAX, and OTG_V_TOTAL_CONTROL.
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, bounds.vTotalMinReg)) return res;
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, bounds.vTotalMaxReg)) return res;
-
-	const uint32_t ctrlPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob);
-	if (ctrlPrev == 0xffffffffu) return res;
-	const uint32_t ctrlNext = (ctrlPrev & ~kOtgVrrCtrlManagedMask) |
-	                          kOtgVTotalMinSel | kOtgVTotalMaxSel |
-	                          (forceLockOnEvent ? kOtgForceLockOnEvent : 0u);
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlNext)) return res;
-	res.otgProgrammed = true;
-
-	// 2. Upload VRR packets via VPG SRAM wake + conflict-checked write (slots 4 & 5).
+	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write (slots 4 & 5) FIRST,
+	// before modifying any OTG timing registers.
 	if (out.isDp) {
 		uint8_t fsPkt[36] {};
 		uint8_t asPkt[36] {};
@@ -393,29 +382,62 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 
 		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotFreeSyncSpd, fsPkt)) return res;
 		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotDpAdaptiveSync, asPkt)) return res;
-
-		const uint32_t secPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
-		if (secPrev == 0xffffffffu) return res;
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db,
-		              secPrev | kDpSecStreamEnable | kDpSecGsp4Enable | kDpSecGsp5Enable)) {
-			return res;
-		}
-		res.sdpUploaded = true;
 	} else {
 		uint8_t hdmiFs[36] {};
 		packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, hdmiFs);
 		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotFreeSyncSpd, hdmiFs)) return res;
+	}
+	res.sdpUploaded = true;
 
-		const uint32_t gen2Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl2 + db);
-		if (gen2Prev == 0xffffffffu) return res;
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl2 + db,
-		              gen2Prev | kHdmiGeneric4Send | kHdmiGeneric4Cont)) {
-			return res;
-		}
-		res.sdpUploaded = true;
+	// 2. Snapshot prior OTG registers for rollback, then program OTG_V_TOTAL_MIN / MAX / CONTROL.
+	const uint32_t prevMin  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob);
+	const uint32_t prevMax  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob);
+	const uint32_t ctrlPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob);
+	if (prevMin == 0xffffffffu || prevMax == 0xffffffffu || ctrlPrev == 0xffffffffu) return res;
+
+	auto rollbackOtg = [&]() {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlPrev);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, prevMin);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, prevMax);
+	};
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, bounds.vTotalMinReg)) {
+		rollbackOtg();
+		return res;
+	}
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, bounds.vTotalMaxReg)) {
+		rollbackOtg();
+		return res;
+	}
+	const uint32_t ctrlNext = (ctrlPrev & ~kOtgVrrCtrlManagedMask) |
+	                          kOtgVTotalMinSel | kOtgVTotalMaxSel |
+	                          (forceLockOnEvent ? kOtgForceLockOnEvent : 0u);
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlNext)) {
+		rollbackOtg();
+		return res;
 	}
 
-	res.ok = res.otgProgrammed && res.sdpUploaded;
+	// 3. Enable VRR packet transmission in DP_SEC_CNTL (GSP4/GSP5) or HDMI_GENERIC_PACKET_CONTROL0 (GSP4).
+	if (out.isDp) {
+		const uint32_t secPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+		if (secPrev == 0xffffffffu ||
+		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db,
+		              secPrev | kDpSecStreamEnable | kDpSecGsp4Enable | kDpSecGsp5Enable)) {
+			rollbackOtg();
+			return res;
+		}
+	} else {
+		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+		if (gen0Prev == 0xffffffffu ||
+		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
+		              gen0Prev | kHdmiGeneric4Send | kHdmiGeneric4Cont)) {
+			rollbackOtg();
+			return res;
+		}
+	}
+
+	res.otgProgrammed = true;
+	res.ok = true;
 	return res;
 }
 
@@ -460,10 +482,10 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, secPrev & ~kDpSecVrrBitsMask) && ok;
 		}
 	} else {
-		const uint32_t gen2Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl2 + db);
-		if (gen2Prev != 0xffffffffu) {
-			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl2 + db,
-			              gen2Prev & ~kHdmiGeneric4Mask) && ok;
+		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+		if (gen0Prev != 0xffffffffu) {
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
+			              gen0Prev & ~kHdmiGeneric4Mask) && ok;
 		}
 	}
 	return ok;

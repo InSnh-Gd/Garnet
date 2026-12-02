@@ -253,6 +253,7 @@ struct MockVrrHw {
 	std::vector<uint32_t> writtenAbs;
 	std::vector<uint32_t> vpgDataWords;
 	bool vpgStuckAsleep { false };
+	uint32_t failWriteSeg2Off { 0xffffffffu };
 };
 
 uint32_t mockRdSeg(void *c, uint32_t segIdx, uint32_t off) {
@@ -276,6 +277,7 @@ uint32_t mockRdSeg(void *c, uint32_t segIdx, uint32_t off) {
 bool mockWrSeg(void *c, uint32_t segIdx, uint32_t off, uint32_t val) {
 	auto *m = static_cast<MockVrrHw *>(c);
 	assert(segIdx >= 1u && segIdx <= 3u);
+	if (segIdx == 2u && off == m->failWriteSeg2Off) return false;
 	const uint32_t absDw = dcn41_allow_expected_segs[segIdx] + off;
 	assert(absAllowed(absDw));
 	m->regs[absDw] = val;
@@ -293,6 +295,15 @@ bool mockWrSeg(void *c, uint32_t segIdx, uint32_t off, uint32_t val) {
 void mockDelayUs(void *, uint32_t) {}
 
 void testHardwareProgramTeardownAndVpgSafety() {
+	// Pin exact dcn_4_1_0_offset.h & dcn_4_1_0_sh_mask.h register/bitfield constants.
+	static_assert(rdna4vrr::kDpSecGsp4Enable == 0x01000000u, "DP_SEC_GSP4_ENABLE bit 24");
+	static_assert(rdna4vrr::kDpSecGsp5Enable == 0x02000000u, "DP_SEC_GSP5_ENABLE bit 25");
+	static_assert(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 == 0x20a5u, "HDMI_GENERIC_PACKET_CONTROL0");
+	static_assert(rdna4vrr::kHdmiGeneric4Send == 0x00010000u, "HDMI_GENERIC4_SEND bit 16");
+	static_assert(rdna4vrr::kHdmiGeneric4Cont == 0x00020000u, "HDMI_GENERIC4_CONT bit 17");
+	static_assert(rdna4vrr::kOtgForceLockOnEvent == 0x00000010u, "OTG_FORCE_LOCK_ON_EVENT bit 4");
+	static_assert(rdna4vrr::kOtgSetVTotalMinMaskBits == 0xffff0000u, "OTG_SET_V_TOTAL_MIN_MASK [31:16]");
+
 	const auto timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 144u);
 	rdna4vrr::VrrCaps caps {};
 	caps.valid = true;
@@ -310,14 +321,19 @@ void testHardwareProgramTeardownAndVpgSafety() {
 			MockVrrHw mock {};
 			const uint32_t ob = otg * rdna4vrr::kSeg2OtgStride;
 			const uint32_t db = dig * rdna4vrr::kSeg2DigStride;
+			const uint32_t base2 = dcn41_allow_expected_segs[2];
 			// Preserve existing HDR10 + Audio + DSC bits in DP_SEC_CNTL.
 			const uint32_t preSec = rdna4modeset::kDpSecStreamEnable |
 			                        (1u << 4) | (1u << 8) | (1u << 12) |
 			                        rdna4modeset::kDpSecGsp0Enable |
 			                        rdna4modeset::kDpSecGsp3Enable;
-			mock.regs[dcn41_allow_expected_segs[2] + rdna4vrr::kSeg2Dp0SecCntl + db] = preSec;
-			mock.regs[dcn41_allow_expected_segs[2] + rdna4vrr::kSeg2Otg0VTotal + ob] =
+			mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db] = preSec;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotal + ob] =
 			    (static_cast<uint32_t>(timing.vTotal()) - 1u);
+			// Pre-populate unrelated OTG_V_TOTAL_CONTROL bits (bit 2 MID_REPLACING_MAX_EN, bits [15:5])
+			// plus stale SET_V_TOTAL_MIN_MASK [31:16] to verify exact mask handling.
+			const uint32_t unrelatedOtgBits = 0x00000504u;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = unrelatedOtgBits | 0x12340000u;
 
 			rdna4modeset::Hw hw {};
 			hw.cookie = &mock;
@@ -335,62 +351,101 @@ void testHardwareProgramTeardownAndVpgSafety() {
 			assert(r.ok && r.otgProgrammed && r.sdpUploaded);
 			assert(r.otg == otg && r.dig == dig);
 
-			const uint32_t base2 = dcn41_allow_expected_segs[2];
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == bounds.vTotalMinReg);
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == bounds.vTotalMaxReg);
 			const uint32_t ctrl = mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob];
-			assert((ctrl & rdna4vrr::kOtgVTotalMinSel) != 0u);
-			assert((ctrl & rdna4vrr::kOtgVTotalMaxSel) != 0u);
+			assert(ctrl == (unrelatedOtgBits | rdna4vrr::kOtgVTotalMinSel | rdna4vrr::kOtgVTotalMaxSel));
 			assert((ctrl & rdna4vrr::kOtgForceLockOnEvent) == 0u);
+			assert((ctrl & 0xffff0000u) == 0u);
 
 			if (isDp) {
 				assert(mock.vpgDataWords.size() == 18u); // 2 VPG packets (slots 4 & 5) * 9 dwords
 				const uint32_t sec = mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db];
 				assert((sec & preSec) == preSec);
-				assert((sec & rdna4vrr::kDpSecGsp4Enable) != 0u);
-				assert((sec & rdna4vrr::kDpSecGsp5Enable) != 0u);
+				assert((sec & 0x03000000u) == 0x03000000u); // GSP4 (bit 24) & GSP5 (bit 25)
+				assert((sec & 0x0c000000u) == 0u);          // Never touch GSP6/GSP7 (bits 26/27)
 				// Verify VPG immediate update hit slots 4 & 5 ONLY (never slots 0/3/11..14).
 				const uint32_t imm = mock.regs[base2 + rdna4modeset::kSeg2Vpg0ImmUpdate + db];
 				assert((imm & ((1u << 4) | (1u << 5))) == ((1u << 4) | (1u << 5)));
 				assert((imm & ((1u << 0) | (1u << 3) | (0xfu << 11))) == 0u);
 			} else {
 				assert(mock.vpgDataWords.size() == 9u); // 1 VPG packet (slot 4) * 9 dwords
-				const uint32_t gen2 = mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl2 + db];
-				assert((gen2 & rdna4vrr::kHdmiGeneric4Mask) == rdna4vrr::kHdmiGeneric4Mask);
+				const uint32_t gen0 = mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db];
+				assert((gen0 & 0x00030000u) == 0x00030000u); // HDMI_GENERIC4_SEND/CONT bits 16/17
+				// Must NEVER write HDMI_GENERIC_PACKET_CONTROL2 (0x20aa).
+				assert(mock.regs.find(base2 + 0x20aau + db) == mock.regs.end());
 			}
 
-			// Teardown must restore fixed VTotal and preserve preSec bits.
+			// Teardown must restore fixed VTotal, preserve unrelated OTG bits, and preserve preSec bits.
 			assert(rdna4vrr::disableVrrHardware(hw, out, static_cast<uint32_t>(timing.vTotal())));
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] ==
 			       static_cast<uint32_t>(timing.vTotal()) - 1u);
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] ==
 			       static_cast<uint32_t>(timing.vTotal()) - 1u);
-			assert((mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] &
-			        rdna4vrr::kOtgVrrCtrlManagedMask) == 0u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == unrelatedOtgBits);
 			if (isDp) {
 				assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db] == preSec);
 			} else {
-				assert((mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl2 + db] &
+				assert((mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] &
 				        rdna4vrr::kHdmiGeneric4Mask) == 0u);
 			}
 		}
 	}
 
-	// VPG SRAM stuck asleep must fail closed (never write packet data or enable GSP4/5).
-	MockVrrHw stuck {};
-	stuck.vpgStuckAsleep = true;
-	rdna4modeset::Hw hw {};
-	hw.cookie = &stuck;
-	hw.rdSeg = mockRdSeg;
-	hw.wrSeg = mockWrSeg;
-	hw.delayUs = mockDelayUs;
-	rdna4aux::ActiveOutput out {};
-	out.found = true;
-	out.isDp = true;
-	out.otg = 1u;
-	out.dig = 2u;
-	const auto failRes = rdna4vrr::configureVrrHardware(hw, out, bounds);
-	assert(!failRes.ok && !failRes.sdpUploaded && stuck.vpgDataWords.empty());
+	// 1. VPG SRAM stuck asleep must fail closed BEFORE touching any OTG register.
+	{
+		MockVrrHw stuck {};
+		stuck.vpgStuckAsleep = true;
+		const uint32_t base2 = dcn41_allow_expected_segs[2];
+		const uint32_t ob = 1u * rdna4vrr::kSeg2OtgStride;
+		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] = 1524u;
+		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] = 1524u;
+		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = 0u;
+		rdna4modeset::Hw hw {};
+		hw.cookie = &stuck;
+		hw.rdSeg = mockRdSeg;
+		hw.wrSeg = mockWrSeg;
+		hw.delayUs = mockDelayUs;
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.isDp = true;
+		out.otg = 1u;
+		out.dig = 2u;
+		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, bounds);
+		assert(!failRes.ok && !failRes.sdpUploaded && !failRes.otgProgrammed);
+		assert(stuck.vpgDataWords.empty());
+		// Zero OTG registers modified when VPG wake fails!
+		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == 1524u);
+		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == 1524u);
+		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == 0u);
+	}
+
+	// 2. Partial failure when DP_SEC_CNTL write fails must roll back OTG DRR cleanly.
+	{
+		MockVrrHw partial {};
+		const uint32_t base2 = dcn41_allow_expected_segs[2];
+		const uint32_t ob = 2u * rdna4vrr::kSeg2OtgStride;
+		const uint32_t db = 1u * rdna4vrr::kSeg2DigStride;
+		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] = 2249u;
+		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] = 2249u;
+		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = 0x00000100u;
+		partial.failWriteSeg2Off = rdna4vrr::kSeg2Dp0SecCntl + db;
+		rdna4modeset::Hw hw {};
+		hw.cookie = &partial;
+		hw.rdSeg = mockRdSeg;
+		hw.wrSeg = mockWrSeg;
+		hw.delayUs = mockDelayUs;
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.isDp = true;
+		out.otg = 2u;
+		out.dig = 1u;
+		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, bounds);
+		assert(!failRes.ok && !failRes.otgProgrammed);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == 2249u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == 2249u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == 0x00000100u);
+	}
 }
 
 }  // namespace

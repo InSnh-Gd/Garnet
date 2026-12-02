@@ -28,13 +28,16 @@ constexpr uint32_t kSeg2AzEp0Data           = 0x0387u; // AZF0ENDPOINT0_AZALIA_F
 constexpr uint32_t kSeg2AzEpStride          = 0x0006u;
 
 // Azalia indirect codec pin register indices (written to AZALIA_F0_CODEC_ENDPOINT_INDEX).
-constexpr uint32_t kAzIxEndpointWriteEn     = (1u << 8);
-constexpr uint32_t kAzIxSpeakerAlloc        = 0x27u; // AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER
-constexpr uint32_t kAzIxAudioDesc0          = 0x28u; // AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0..13
-constexpr uint32_t kAzIxSinkInfo0           = 0x40u; // AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0..8
-constexpr uint32_t kAzIxHotPlugCtrl         = 0x54u; // AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL
-constexpr uint32_t kAzHotPlugAudioEnabled   = (1u << 31);
-constexpr uint32_t kAzHotPlugJackDetect     = (1u << 0);
+// AZF0ENDPOINT*_AZALIA_F0_CODEC_ENDPOINT_INDEX carries AZALIA_ENDPOINT_REG_INDEX in bits [13:0]
+// with no separate write-enable bit.
+constexpr uint32_t kAzEndpointRegIndexMask  = 0x00003fffu;
+constexpr uint32_t kAzIxSpeakerAlloc        = 0x0025u; // AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER
+constexpr uint32_t kAzIxAudioDesc0          = 0x0028u; // AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0..13
+constexpr uint32_t kAzIxSinkInfo0           = 0x003au; // AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0..8
+constexpr uint32_t kAzIxHotPlugCtrl         = 0x0054u; // AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL
+constexpr uint32_t kAzHotPlugClockGatingDis = (1u << 0);  // CLOCK_GATING_DISABLE
+constexpr uint32_t kAzHotPlugClockOnState   = (1u << 4);  // CLOCK_ON_STATE (RO)
+constexpr uint32_t kAzHotPlugAudioEnabled   = (1u << 31); // AUDIO_ENABLED
 
 // AFMT / DIG / HDMI / DP audio registers (DMU segment 2, DIG stride 0x124, inside dcn41_allow_ranges).
 constexpr uint32_t kSeg2DigStride           = rdna4modeset::kSeg2DigStride; // 0x0124u
@@ -60,12 +63,13 @@ constexpr uint32_t kSeg2Dp0SecCntl          = rdna4modeset::kSeg2Dp0SecCntl;   /
 constexpr uint32_t kSeg2Dp0SecAudN          = 0x2147u; // DP0_DP_SEC_AUD_N
 constexpr uint32_t kSeg2Dp0SecTimestamp     = 0x214bu; // DP0_DP_SEC_TIMESTAMP
 
-// Bitfields inside AFMT / DIG / DP audio control registers.
+// Bitfields inside AFMT / DIG / DP audio control registers (dcn_4_1_0_sh_mask.h).
 constexpr uint32_t kDigAfmtAudioClockEn     = (1u << 0);
 constexpr uint32_t kAfmtAudioSampleSend     = (1u << 0);
 constexpr uint32_t kAfmtResetFifoWhenDis    = (1u << 11);
 constexpr uint32_t kAfmt60958CsUpdate       = (1u << 26);
-constexpr uint32_t kAfmtAudioInfoUpdate     = (1u << 1);
+constexpr uint32_t kAfmtAudioInfoSource     = (1u << 6);  // AFMT_AUDIO_INFO_SOURCE
+constexpr uint32_t kAfmtAudioInfoUpdate     = (1u << 7);  // AFMT_AUDIO_INFO_UPDATE
 constexpr uint32_t kAfmtAudioSrcSelectMask  = 0x00000007u;
 constexpr uint32_t kAfmtPktCtrl2ChannelMask = 0x0000ff00u;
 
@@ -78,14 +82,14 @@ constexpr uint32_t kDpSecAudioBitsMask      = kDpSecAspEnable | kDpSecAtpEnable 
 constexpr uint32_t kDpSecTimestampModeAuto  = (1u << 0);
 constexpr uint32_t kDpSecAudNDefault        = 0x00008000u; // 32768 (DP 1.4a synchronous link clock)
 
-constexpr uint32_t kHdmiAudioDelayEnMask    = (3u << 4);
+constexpr uint32_t kHdmiAudioDelayEnMask    = (3u << 4);  // HDMI_AUDIO_DELAY_EN [5:4]
 constexpr uint32_t kHdmiAudioDelayEnVal     = (1u << 4);
-constexpr uint32_t kHdmiAudioPktsPerLineMask = (7u << 16);
-constexpr uint32_t kHdmiAudioPktsPerLineVal = (3u << 16);
-constexpr uint32_t kHdmiAcrAutoSend         = (1u << 0);
-constexpr uint32_t kHdmiAcrSourceHw         = (0u << 8);
+constexpr uint32_t kHdmiAcrSelectMask       = (3u << 4);  // HDMI_ACR_SELECT [5:4] (0 = auto)
+constexpr uint32_t kHdmiAcrSourceHw         = (0u << 8);  // HDMI_ACR_SOURCE [8]
 constexpr uint32_t kHdmiAcrSourceSw         = (1u << 8);
-constexpr uint32_t kHdmiAcrAudioPriority    = (1u << 4);
+constexpr uint32_t kHdmiAcrAutoSend         = (1u << 12); // HDMI_ACR_AUTO_SEND [12]
+constexpr uint32_t kHdmiAcrAudioPriority    = (1u << 31); // HDMI_ACR_AUDIO_PRIORITY [31]
+constexpr uint32_t kHdmiAcrCtsShift         = 12u;        // HDMI_ACR_CTS_{32,44,48} in bits [31:12]
 constexpr uint32_t kHdmiAcrCtsMask          = 0x000fffffu;
 constexpr uint32_t kHdmiAcrNMask            = 0x000fffffu;
 constexpr uint32_t kHdmiAudioInfoSend       = (1u << 4);
@@ -579,7 +583,7 @@ inline bool writeAzaliaIndirect(const AudioHw &hw, uint32_t endpoint, uint32_t i
 	const uint32_t idxReg = azaliaEpIndexReg(endpoint);
 	const uint32_t datReg = azaliaEpDataReg(endpoint);
 	if (!isAzaliaEndpointSeg2(idxReg) || !isAzaliaEndpointSeg2(datReg)) return false;
-	if (!hw.wrAzaliaSeg2(hw.cookie, idxReg, (index & 0xffu) | kAzIxEndpointWriteEn)) return false;
+	if (!hw.wrAzaliaSeg2(hw.cookie, idxReg, index & kAzEndpointRegIndexMask)) return false;
 	return hw.wrAzaliaSeg2(hw.cookie, datReg, data);
 }
 
@@ -626,7 +630,7 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 		}
 		if (azOk) {
 			azOk = writeAzaliaIndirect(hw, cfg.endpoint, kAzIxHotPlugCtrl,
-			                           kAzHotPlugAudioEnabled | kAzHotPlugJackDetect);
+			                           kAzHotPlugAudioEnabled | kAzHotPlugClockGatingDis);
 		}
 		res.azaliaProgrammed = azOk;
 	}
@@ -698,23 +702,25 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 		res.acrN = acrActive.n;
 		res.acrCts = acrActive.cts;
 
-		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr32_0 + db, acr32.cts & kHdmiAcrCtsMask)) return res;
+		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr32_0 + db,
+		               (acr32.cts & kHdmiAcrCtsMask) << kHdmiAcrCtsShift)) return res;
 		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr32_1 + db, acr32.n & kHdmiAcrNMask)) return res;
-		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr44_0 + db, acr44.cts & kHdmiAcrCtsMask)) return res;
+		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr44_0 + db,
+		               (acr44.cts & kHdmiAcrCtsMask) << kHdmiAcrCtsShift)) return res;
 		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr44_1 + db, acr44.n & kHdmiAcrNMask)) return res;
-		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr48_0 + db, acr48.cts & kHdmiAcrCtsMask)) return res;
+		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr48_0 + db,
+		               (acr48.cts & kHdmiAcrCtsMask) << kHdmiAcrCtsShift)) return res;
 		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcr48_1 + db, acr48.n & kHdmiAcrNMask)) return res;
 
 		const uint32_t acrCtrlPrev = hw.rdSeg2(hw.cookie, kSeg2Dig0HdmiAcrPktCtrl + db);
 		if (acrCtrlPrev == 0xffffffffu) return res;
-		const uint32_t nextAcrCtrl = (acrCtrlPrev & ~kHdmiAcrSourceSw) |
+		const uint32_t nextAcrCtrl = (acrCtrlPrev & ~(kHdmiAcrSourceSw | kHdmiAcrSelectMask)) |
 		                             kHdmiAcrAutoSend | kHdmiAcrSourceHw | kHdmiAcrAudioPriority;
 		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAcrPktCtrl + db, nextAcrCtrl)) return res;
 
 		const uint32_t audPktPrev = hw.rdSeg2(hw.cookie, kSeg2Dig0HdmiAudPktCtrl + db);
 		if (audPktPrev == 0xffffffffu) return res;
-		const uint32_t nextAudPkt = (audPktPrev & ~(kHdmiAudioDelayEnMask | kHdmiAudioPktsPerLineMask)) |
-		                            kHdmiAudioDelayEnVal | kHdmiAudioPktsPerLineVal;
+		const uint32_t nextAudPkt = (audPktPrev & ~kHdmiAudioDelayEnMask) | kHdmiAudioDelayEnVal;
 		if (!hw.wrSeg2(hw.cookie, kSeg2Dig0HdmiAudPktCtrl + db, nextAudPkt)) return res;
 
 		const uint32_t infoPrev = hw.rdSeg2(hw.cookie, kSeg2Dig0HdmiInfoCtrl0 + db);
