@@ -36,6 +36,7 @@ enum garnet_avd_status {
     GARNET_AVD_ERR_UNSUPPORTED  = 1,
     GARNET_AVD_ERR_BAD_FORMAT   = 3,
     GARNET_AVD_ERR_INVALID_ARG  = 5,
+    GARNET_AVD_ERR_BAD_PARAM    = GARNET_AVD_ERR_INVALID_ARG,
     GARNET_AVD_ERR_ALLOC        = 7,
     GARNET_AVD_ERR_CONTEXT_FAIL = 10,
     GARNET_AVD_ERR_UNAVAILABLE  = 11,
@@ -89,13 +90,59 @@ enum garnet_avd_chain_func {
 
 #define GARNET_AVD_FORMAT_SLOTS 64u
 
-/* Candidate codecParams offsets for buffer pool routing. */
-#define GARNET_AVD_H264_DEC_POOL_TYPE_OFF  0x270u
-#define GARNET_AVD_H264_DEC_POOL_INDEX_OFF 0x274u
-#define GARNET_AVD_H264_DEC_BS_OFFSET_OFF  0x278u
-#define GARNET_AVD_H264_DEC_BS_BYTES_OFF   0x27cu
-#define GARNET_AVD_ENC_POOL_TYPE_OFF       0x000u
-#define GARNET_AVD_ENC_POOL_INDEX_OFF      0x004u
+/* Verified macOS 26.7.2 codecParams offsets (AMDRadeonVADriver2). */
+#define GARNET_AVD_H264_DEC_PIC_PARAMS_OFF    0x260u
+#define GARNET_AVD_H264_PIC_WIDTH_MBS_OFF     0x828u
+#define GARNET_AVD_H264_PIC_HEIGHT_MBS_OFF    0x82cu
+#define GARNET_AVD_H264_PIC_FRAME_MBS_OFF     0x830u
+#define GARNET_AVD_H264_DEC_POOL_TYPE_OFF     0x270u
+#define GARNET_AVD_H264_DEC_POOL_INDEX_OFF    0x274u
+#define GARNET_AVD_H264_DEC_SLICE_COUNT_OFF   0x278u
+#define GARNET_AVD_H264_DEC_SLICE_PTRS_OFF    0x290u
+#define GARNET_AVD_H264_SLICE_BYTES_OFF       0x000u
+#define GARNET_AVD_H264_SLICE_OFFSET_OFF      0x004u
+#define GARNET_AVD_H264_DEC_TILE_X_OFF        0x2a8u
+#define GARNET_AVD_H264_DEC_TILE_Y_OFF        0x2acu
+#define GARNET_AVD_PP_OUT_SURFACE_OFF         0x010u
+
+#define GARNET_AVD_HEVC_DEC_OUT_SURFACE_OFF   0x010u
+#define GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF    0x018u
+#define GARNET_AVD_HEVC_PIC_PROFILE_OFF       0x014u
+#define GARNET_AVD_HEVC_PIC_WIDTH_OFF         0xe10u
+#define GARNET_AVD_HEVC_PIC_HEIGHT_OFF        0xe14u
+#define GARNET_AVD_HEVC_PIC_BITDEPTH_LUMA_OFF 0xe2cu
+#define GARNET_AVD_HEVC_PIC_BITDEPTH_CHR_OFF  0xe30u
+#define GARNET_AVD_HEVC_DEC_DPB_PARAMS_OFF    0x020u
+#define GARNET_AVD_HEVC_DEC_SLICE_COUNT_OFF   0x028u
+#define GARNET_AVD_HEVC_DEC_SLICES_PTR_OFF    0x030u
+#define GARNET_AVD_HEVC_SLICE_STRIDE          0x328u
+#define GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF  0x008u
+#define GARNET_AVD_HEVC_SLICE_BS_OFFSET_OFF   0x010u
+#define GARNET_AVD_HEVC_SLICE_BS_BYTES_OFF    0x018u
+#define GARNET_AVD_HEVC_DEC_TILE_X_OFF        0x058u
+#define GARNET_AVD_HEVC_DEC_TILE_Y_OFF        0x05cu
+
+#define GARNET_AVD_H264_ENC_POOL_TYPE_OFF     0x000u
+#define GARNET_AVD_H264_ENC_POOL_INDEX_OFF    0x004u
+#define GARNET_AVD_H264_ENC_OUT_BYTES_OFF     0x010u
+#define GARNET_AVD_H264_ENC_IN_SURFACE_OFF    0x020u
+#define GARNET_AVD_H264_ENC_FEEDBACK_PTR_OFF  0x330u
+#define GARNET_AVD_H264_ENC_FEEDBACK_BITS_OFF 0x06cu
+
+#define GARNET_AVD_HEVC_ENC_IN_SURFACE_OFF    0x010u
+#define GARNET_AVD_HEVC_ENC_POOL_TYPE_OFF     0x398u
+#define GARNET_AVD_HEVC_ENC_POOL_INDEX_OFF    0x39cu
+#define GARNET_AVD_HEVC_ENC_FEEDBACK_PTR_OFF  0x3b8u
+#define GARNET_AVD_HEVC_ENC_FEEDBACK_BITS_OFF 0x068u
+
+/* Tile/canvas alignment payload returned by GetFunctionParameter(0x0b). */
+#define GARNET_AVD_TILE_ALIGN_WIDTH           32u
+#define GARNET_AVD_TILE_ALIGN_HEIGHT          2u
+#define GARNET_AVD_MAX_CANVAS_ROW_BYTES       4096u
+#define GARNET_AVD_TILE_MIN_DIM               64u
+#define GARNET_AVD_TILE_MAX_WIDTH             4096u
+#define GARNET_AVD_H264_TILE_MAX_HEIGHT       2304u
+#define GARNET_AVD_HEVC_TILE_MAX_HEIGHT       4320u
 
 /* Calibrated VCN 5.0 codec limits (min/max dimensions, level, profiles). */
 #define GARNET_AVD_DEC_MIN_WIDTH           64u
@@ -126,9 +173,11 @@ enum garnet_avd_chain_func {
     (GARNET_AVD_HEVC_PROFILE_MAIN | GARNET_AVD_HEVC_PROFILE_MAIN10)
 
 /* Buffer pool info defaults returned by slot 5 (GetBufferPoolInfo). */
-#define GARNET_AVD_POOL_INFO_DWORD0 0x40u
-#define GARNET_AVD_POOL_INFO_DWORD1 0x80u
-#define GARNET_AVD_POOL_INFO_DWORD5 0x80u
+#define GARNET_AVD_POOL_INFO_DWORD0     0x40u
+#define GARNET_AVD_POOL_INFO_DWORD1     0x80u
+#define GARNET_AVD_POOL_INFO_DWORD5     0x80u
+#define GARNET_AVD_ENC_POOL_INFO_DWORD0 8u
+#define GARNET_AVD_ENC_POOL_INFO_DWORD1 8u
 
 /* Buffer/surface pool types validated by AMDRadeonVADriver2 slots 6/7/9/10. */
 enum garnet_avd_pool_type {
@@ -142,6 +191,8 @@ enum garnet_avd_pool_type {
 #define GARNET_AVD_POOL_MAX_BUFFERS     32u
 #define GARNET_AVD_POOL_MAX_BYTES       (64u * 1024u * 1024u)
 #define GARNET_AVD_POOL_MAX_TOTAL_BYTES (256u * 1024u * 1024u)
+#define GARNET_AVD_SAFE_READ_MAX_BYTES  (16u * 1024u * 1024u)
+#define GARNET_AVD_MAX_SLICES           256u
 #define GARNET_AVD_SURFACE_MAX_DIM      8192u
 #define GARNET_AVD_SURFACE_ROW_ALIGN    256u
 #define GARNET_AVD_SURFACE_HEIGHT_ALIGN 16u
@@ -157,10 +208,22 @@ enum garnet_avd_cmd_status {
 enum garnet_avd_param_tag {
     GARNET_AVD_FPARAM_CAPS        = 0x0bu,
     GARNET_AVD_DPARAM_ENGINE_INFO = 0x01u,
-    GARNET_AVD_DPARAM_CAPS_TABLE  = 0x02u,
+    GARNET_AVD_DPARAM_DRM_STATUS  = 0x02u,
     GARNET_AVD_DPARAM_BANDWIDTH   = 0x03u,
-    GARNET_AVD_DPARAM_DECODE_INFO = 0x0eu,
+    GARNET_AVD_DPARAM_CAPS_TABLE  = 0x0eu,
 };
+
+struct garnet_avd_tile_caps {
+    uint32_t tileWidthAlignment;
+    uint32_t tileHeightAlignment;
+    uint32_t maxCanvasRowBytes;
+    uint32_t minTileWidth;
+    uint32_t minTileHeight;
+    uint32_t maxTileWidth;
+    uint32_t maxTileHeight;
+};
+_Static_assert(sizeof(struct garnet_avd_tile_caps) == 0x1cu,
+               "AVD_TileCaps size must equal 0x1c");
 
 /* Clean routing classification for Garnet's VCN5 Vulkan Video backend. */
 enum garnet_avd_route {
@@ -580,20 +643,20 @@ static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
 
 /*
  * Context creation additionally admits AppleGVA's clear discovery chain record
- * (domain=0x80, functionBit=1, param1=0) only when chained directly to clear
- * H.264 or HEVC decode. Any DRM subtype, non-zero DRM param1, or unchained/
- * non-decode target fails closed.
+ * (domain=0x80, functionBit=1) only when chained directly to clear H.264 or
+ * HEVC decode. param1 carries a non-zero bandwidth weight on macOS 26.7.2;
+ * DRM subtypes (functionBit != 1), nested chains, or non-decode targets fail closed.
  */
 static inline enum garnet_avd_route garnet_avd_classify_context(const struct garnet_avd_context_config *cfg,
                                                                 bool allowEncode) {
     if (!cfg) return GARNET_AVD_ROUTE_REJECT;
     if (cfg->domain == GARNET_AVD_DOMAIN_CHAIN) {
-        if (cfg->functionBit != GARNET_AVD_CHAIN_CLEAR || cfg->param1 != 0u) {
+        if (cfg->functionBit != GARNET_AVD_CHAIN_CLEAR) {
             return GARNET_AVD_ROUTE_REJECT;
         }
         const struct garnet_avd_context_config *next = cfg->chainedNext;
         if (!next || next->domain != GARNET_AVD_DOMAIN_DECODE ||
-            next->chainedNext != NULL || next->param1 != 0u) {
+            next->chainedNext != NULL) {
             return GARNET_AVD_ROUTE_REJECT;
         }
         const enum garnet_avd_route nextRoute =
@@ -773,6 +836,79 @@ static inline bool garnet_avd_validate_iosurface_handoff(const struct garnet_avd
     const uint64_t p0End = p0Start + p0Size;
     const uint64_t p1End = p1Start + p1Size;
     if (!(p0End <= p1Start || p1End <= p0Start)) return false;
+    return true;
+}
+
+static inline bool garnet_avd_tile_caps_for_route(enum garnet_avd_route route,
+                                                  struct garnet_avd_tile_caps *out) {
+    if (!out) return false;
+    if (route == GARNET_AVD_ROUTE_H264_DECODE) {
+        *out = (struct garnet_avd_tile_caps){
+            .tileWidthAlignment = GARNET_AVD_TILE_ALIGN_WIDTH,
+            .tileHeightAlignment = GARNET_AVD_TILE_ALIGN_HEIGHT,
+            .maxCanvasRowBytes = GARNET_AVD_MAX_CANVAS_ROW_BYTES,
+            .minTileWidth = GARNET_AVD_TILE_MIN_DIM,
+            .minTileHeight = GARNET_AVD_TILE_MIN_DIM,
+            .maxTileWidth = GARNET_AVD_TILE_MAX_WIDTH,
+            .maxTileHeight = GARNET_AVD_H264_TILE_MAX_HEIGHT,
+        };
+        return true;
+    }
+    if (route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+        *out = (struct garnet_avd_tile_caps){
+            .tileWidthAlignment = GARNET_AVD_TILE_ALIGN_WIDTH,
+            .tileHeightAlignment = GARNET_AVD_TILE_ALIGN_HEIGHT,
+            .maxCanvasRowBytes = GARNET_AVD_MAX_CANVAS_ROW_BYTES,
+            .minTileWidth = GARNET_AVD_TILE_MIN_DIM,
+            .minTileHeight = GARNET_AVD_TILE_MIN_DIM,
+            .maxTileWidth = GARNET_AVD_TILE_MAX_WIDTH,
+            .maxTileHeight = GARNET_AVD_HEVC_TILE_MAX_HEIGHT,
+        };
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Compute zero-copy sub-rectangle plane offsets for HEIC tile decode into a
+ * multi-tile NV12/P010 canvas surface. Fails closed on unaligned or OOB rects.
+ */
+static inline bool garnet_avd_compute_tile_plane_offsets(uint32_t canvasWidth,
+                                                         uint32_t canvasHeight,
+                                                         uint64_t backingBytes,
+                                                         const uint64_t baseOffset[2],
+                                                         const uint32_t pitch[2],
+                                                         bool is10Bit,
+                                                         uint32_t tileX,
+                                                         uint32_t tileY,
+                                                         uint32_t tileW,
+                                                         uint32_t tileH,
+                                                         uint64_t outOffset[2]) {
+    if (!baseOffset || !pitch || !outOffset || tileW == 0u || tileH == 0u) return false;
+    if (((tileX | tileY | tileW | tileH) & 1u) != 0u) return false;
+    if (tileX > canvasWidth || tileW > canvasWidth - tileX) return false;
+    if (tileY > canvasHeight || tileH > canvasHeight - tileY) return false;
+
+    const uint64_t sampleBytes = is10Bit ? 2ull : 1ull;
+    const uint64_t rowBytes = (uint64_t)tileW * sampleBytes;
+    if ((uint64_t)pitch[0] < rowBytes || (uint64_t)pitch[1] < rowBytes) return false;
+
+    const uint64_t subY = (uint64_t)tileY * (uint64_t)pitch[0] + (uint64_t)tileX * sampleBytes;
+    const uint64_t subUV = (uint64_t)(tileY >> 1) * (uint64_t)pitch[1] + (uint64_t)tileX * sampleBytes;
+    if (subY > UINT64_MAX - baseOffset[0] || subUV > UINT64_MAX - baseOffset[1]) return false;
+
+    const uint64_t off0 = baseOffset[0] + subY;
+    const uint64_t off1 = baseOffset[1] + subUV;
+    if ((off0 & 3ull) != 0ull || (off1 & 3ull) != 0ull) return false;
+
+    const uint64_t span0 = (uint64_t)(tileH - 1u) * (uint64_t)pitch[0] + rowBytes;
+    const uint64_t span1 = (uint64_t)((tileH >> 1) - 1u) * (uint64_t)pitch[1] + rowBytes;
+    if (off0 > backingBytes || span0 > backingBytes - off0) return false;
+    if (off1 > backingBytes || span1 > backingBytes - off1) return false;
+    if (off0 + span0 > off1) return false;
+
+    outOffset[0] = off0;
+    outOffset[1] = off1;
     return true;
 }
 

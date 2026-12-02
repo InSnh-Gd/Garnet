@@ -1,51 +1,45 @@
 # Garnet AppleGVA Bridge (`GarnetVADriver.bundle`)
 
-`GarnetVADriver.bundle` is an **optional, default-off** macOS `AppleGVA` plugin bundle that bridges legacy H.264 and HEVC `AppleGVA` clients onto Garnet's existing RADV Vulkan Video VCN 5.0 stack (`src/garnet-vt/`).
+`GarnetVADriver.bundle` is a macOS `AppleGVA` vendor bundle installed under `/Library/GPUBundles/` that routes `AppleGVA` H.264, HEVC (8/10-bit and HEIC tile), and H.264 encode clients onto Garnet's shared RADV Vulkan Video VCN 5.0 engine (`src/garnet-vt/`).
 
-Garnet's primary video stack (`GarnetVideoDecoder.appex` MediaExtension for AV1/VP9 plus `libgarnetvt` for in-process VideoToolbox) does not depend on `AppleGVA`. Enable this bundle only with `garnet-gva=1` when you want H.264/HEVC hardware coverage for system clients that still route through `AppleGVA` (such as QuickTime Player, Photos, or Safari direct MP4/HLS) or cold-start `VTIsHardwareDecodeSupported` probes.
+It shares `/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib` instead of embedding a duplicate RADV binary, and keeps AV1/VP9 decode on `GarnetVideoDecoder.appex` (`MediaExtension`) and in-process `libgarnetvt.dylib`.
 
-## How AppleGVA Discovers and Loads This Bundle
+## Discovery and Loading
 
-Analysis of macOS 26.7.2 (`x86_64`) `AppleGVA.framework` shows that `/Library/GPUBundles/` is searched **first**, before `/System/Library/Extensions/`, so no Sealed System Volume (SSV) edits are needed:
+On macOS 26.7.2 (`x86_64`), `AppleGVA.framework` searches `/Library/GPUBundles/` before `/System/Library/Extensions/`, so no Sealed System Volume (SSV) modifications are needed:
 
-1. `AppleGVA` enumerates GPU `IOService` entries via Metal (`MTLCopyAllDevices`), falling back to an `IORegistry` scan for services carrying `IOGVACodec` if no Metal devices are active.
-2. For each service, `AppleGVA` reads `IODVDBundleName` and resolves `<prefix><IODVDBundleName>.bundle/Contents/MacOS/<IODVDBundleName>` under `/Library/GPUBundles/` first, then `/System/Library/Extensions/`.
-3. Before calling `dlopen`, `AppleGVA` validates the path with `_gpu_bundle_is_path_trusted()` and checks `IOVARendererID` against its legacy vendor whitelist. Custom third-party renderer IDs are rejected; `0x01020000` (AMD) is accepted.
-4. Once loaded, `AppleGVA` resolves `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator`.
+1. `AppleGVA` enumerates GPU `IOService` entries via Metal (`MTLCopyAllDevices`) or `IOGVACodec`.
+2. It reads `IODVDBundleName` (`"GarnetVADriver"`) and loads `/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver`.
+3. It checks `IOVARendererID` against the AMD renderer ID whitelist (`0x01020000`) and resolves `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator`.
+4. Inside `VTEncoderXPCService*`, VideoToolbox's `MTLCopyAllDevicesWithObserver` loads `GarnetMetal.bundle` -> `libgarnetvt.dylib`, registering H.264, HEVC (8/10-bit B-frame), and AV1 encoders at `VTRating = 1000`. `GarnetVADriver.bundle` also registers encoders idempotently if loaded inside `VTEncoderXPCService*`.
 
-## Required IORegistry Keys (`garnet-gva=1` only)
+## Required IORegistry Keys (`garnet-gva`, kill-switch `garnet-gva=0`)
 
-When `garnet-gva=1` is active and VCN 5.0 is healthy, `Garnet.kext` should publish these keys on `GarnetAccelerator` (withhold all of them when `garnet-gva` is off):
+When VCN 5.0 is healthy and `garnet-gva` is enabled, `Garnet.kext` publishes:
 
 - `IODVDBundleName` (`OSString`): `"GarnetVADriver"`
-- `IOVARendererID` (`OSNumber`, 32-bit): `0x01020000` (`16908288`)
+- `IOVARendererID` (`OSNumber`, 32-bit): `0x01020000`
 - `IOVARendererSubID` (`OSNumber`, 32-bit): `3`
 - `IOGVACodec` (`OSString`): `"AMDVCN2"`
-- `IOGVAHEVCDecode` (`OSString`): `"1"` plus `IOGVAHEVCDecodeCapabilities` (`OSDictionary`)
-- `IOGVAHEVCEncode` (`OSString`): `"1"` plus `IOGVAHEVCEncodeCapabilities` (`OSDictionary`) when encode is enabled
-- Omit `IOGVAXDecode` by default so VP9 stays on MediaExtension and `libgarnetvt`; never advertise AV1 through `AppleGVA`.
+- `IOGVAHEVCDecode` (`OSString`): `"1"` or `"2"` plus `IOGVAHEVCDecodeCapabilities` (`OSDictionary`)
+- `IOGVAHEVCEncode` (`OSString`): `"1"` or `"2"`, `IOGVAHEVCEncodeCapabilities`, and `IOGVAH264EncodeCapabilities` when encode is enabled
 
-## Fail-Closed Guards and Current Boundaries
+## Safety and Concurrency Design
 
-- **OS and ABI lock**: Reuses `src/garnet-media-ext/garnet_gva_guard_pure.h`. `AVD_CreateAVDAccelerator` refuses initialization unless the OS major is macOS 26 (within the verified minor ceiling), `IODVDBundleName` equals `"GarnetVADriver"`, `IOVARendererID` matches the AMD whitelist, kernel ABI is at least 1.15 with VCN active and no kill-switch/hung/VT-denied flag, and the `AVD_Accelerator` vtable size equals `0x88`.
-- **Strict codec filter**: Only H.264/HEVC decode (and encode when advertised) plus NV12 post-processing are routed. VP9, AV1, DRM (`domain = 0x80`), MPEG-2, VC-1, and JPEG are rejected cleanly.
-- **Zero duplicate kernel VCN protocol**: All GPU work routes through the shared `garnet-vt` Vulkan Video backend seam (`struct garnet_va_gva_backend`).
-- **Live macOS verification still required**:
-  - `VTDecoderXPCService` / `VTEncoderXPCService` sandbox (`file-map-executable`) and Library Validation / AMFI trust on `/Library/GPUBundles/GarnetVADriver.bundle`.
-  - Cold-start non-Metal selection (`hasMetalId == 0`) depends on `AppleGVA`'s SMBIOS `board-id` check or `gvaForceAMD*` preference overrides.
-  - Per-frame H.264/HEVC `codecParams` bitstream byte-length offsets are not yet live-captured on macOS 26, so the macOS `submit_command` hook currently fails closed (`GARNET_AVD_ERR_UNSUPPORTED`) instead of guessing struct offsets.
+- **Lazy RADV session acquisition**: `AVD_CreateAVDAccelerator()` validates ABI/kernel health without opening a Vulkan device. RADV/Vulkan Video device acquisition is deferred to `CreateContexts` with refcounted teardown once the last active context and fence token retire, so capability probes (`avconferenced`, `mediaanalysisd`, Finder) hold no GPU sessions.
+- **Per-context buffer pools and locking**: Each `garnet_avd_data_path` is guarded by `dpLock`, buffer pools are isolated per context so concurrent HEIC tile decodes cannot clobber sibling pools, and `GetFunctionParameter(0x0b)` returns the verified Navi tile/canvas alignment payload (`32`, `2`, `4096`, `64`, `64`, `4096`, `2304`/`4320`).
+- **Bounded safe memory reads**: All `codecParams`, `picParams`, `feedbackOut`, and H.264/HEVC slice-table pointers are read through `garnet_avd_safe_read()` (`vm_read_overwrite(mach_task_self(), ...)` on macOS, injectable hook on Linux), failing closed with `GARNET_AVD_ERR_BAD_PARAM` on bad or stale pointers.
+- **Strict codec filter**: Only H.264 decode, HEVC/HEIC decode, H.264/HEVC encode (when enabled), and NV12 post-processing are routed. DRM (`domain = 0x80` commands), VP9, AV1, MPEG-2, VC-1, and JPEG are rejected.
 
 ## Building on macOS
 
 With Apple Command Line Tools and a locked Mesa Vulkan include directory (`VK_INCLUDE`):
 
 ```bash
-make -C src/garnet-va-gva \
-  VK_INCLUDE=/path/to/mesa/include \
-  RADV_LIB=/path/to/libvulkan_radeon.dylib
+make -C src/garnet-va-gva VK_INCLUDE=/path/to/mesa/include
 ```
 
-Install the signed bundle to `/Library/GPUBundles/GarnetVADriver.bundle`.
+Install the signed bundle to `/Library/GPUBundles/GarnetVADriver.bundle` (`root:wheel`, `0755`/`0644`).
 
 ## Offline Host Tests
 

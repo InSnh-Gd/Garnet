@@ -1,9 +1,10 @@
-# Builds GarnetVADriver.bundle (optional AppleGVA -> VCN5 Vulkan Video bridge) using Apple CLT.
+# Builds GarnetVADriver.bundle (AppleGVA -> VCN5 Vulkan Video bridge) using Apple CLT.
 CC := clang
 TARGET ?= x86_64-apple-macos14.0
 BUILD ?= $(or $(TMPDIR),/tmp)/garnet-va-gva-$(TARGET)
 VK_INCLUDE ?=
 RADV_LIB ?=
+EMBED_RADV ?= 0
 SIGN_ID ?= -
 
 VT_DIR := ../garnet-vt
@@ -22,11 +23,11 @@ BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garne
 	-std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden
 
 ifneq ($(strip $(VK_INCLUDE)),)
-BUILD_SRCS := garnet_va_gva_bridge.c $(VT_SRCS)
+BUILD_SRCS := garnet_va_gva_bridge.c garnet_va_gva_vt.c $(VT_SRCS)
 EXTRA_FLAGS := -DGARNET_VA_GVA_WITH_VT=1 -I$(VT_DIR) -I"$(VK_INCLUDE)"
 EXTRA_FRAMEWORKS := -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox
 else
-BUILD_SRCS := garnet_va_gva_bridge.c
+BUILD_SRCS := garnet_va_gva_bridge.c garnet_va_gva_vt.c
 EXTRA_FLAGS :=
 EXTRA_FRAMEWORKS :=
 endif
@@ -46,7 +47,7 @@ $(BUNDLE): $(BUILD_SRCS) $(HEADERS) Info.plist Makefile
 		-framework CoreFoundation -framework IOKit $(EXTRA_FRAMEWORKS) \
 		-o "$(EXEC)"
 	chmod 755 "$(EXEC)"
-	if [ -n "$(RADV_LIB)" ]; then \
+	if [ "$(EMBED_RADV)" = "1" ] && [ -n "$(RADV_LIB)" ]; then \
 		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \
 		install -m 755 "$(RADV_LIB)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \
 		codesign --force --sign "$(SIGN_ID)" "$(BUNDLE)/Contents/Resources/libvulkan_radeon.dylib"; \

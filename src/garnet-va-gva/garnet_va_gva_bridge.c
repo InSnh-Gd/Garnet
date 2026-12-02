@@ -1,18 +1,12 @@
 #include "garnet_va_gva_bridge.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef __APPLE__
-#include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <stdio.h>
-#include <sys/sysctl.h>
-#include <unistd.h>
-#ifdef GARNET_VA_GVA_WITH_VT
-#include "../garnet-vt/garnet_vt_device.h"
-#endif
 #endif
 
 #define GARNET_AVD_MAX_ENGINES       2u
@@ -48,10 +42,14 @@ struct garnet_avd_media_ctx {
     uint32_t width;
     uint32_t height;
     void *backendCtx;
+    pthread_t ownerThread;
+    bool hasOwnerThread;
+    struct garnet_avd_pool_slot bufPools[GARNET_AVD_MAX_POOLS];
 };
 
 struct garnet_avd_cmd_token {
     bool active;
+    bool querying;
     uint64_t fence;
     enum garnet_avd_route route;
 };
@@ -61,6 +59,8 @@ struct garnet_avd_private {
     uint32_t service;
     uint32_t rendererId;
     bool allowEncode;
+    pthread_mutex_t devLock;
+    uint32_t activeDeviceRefs;
     void *backendDev;
 
     struct garnet_avd_engine_info engines[GARNET_AVD_MAX_ENGINES];
@@ -72,7 +72,8 @@ struct garnet_avd_private {
 
 struct garnet_avd_data_path {
     struct garnet_avd_private *owner;
-    struct garnet_avd_pool_slot bufPools[GARNET_AVD_MAX_POOLS];
+    pthread_mutex_t dpLock;
+    struct garnet_avd_pool_slot sharedBufPools[GARNET_AVD_MAX_POOLS];
     struct garnet_avd_surf_pool_slot surfPools[GARNET_AVD_MAX_SURF_POOLS];
     struct garnet_avd_media_ctx contexts[GARNET_AVD_MAX_CONTEXTS];
     struct garnet_avd_cmd_token tokens[GARNET_AVD_MAX_TOKENS];
@@ -81,6 +82,8 @@ struct garnet_avd_data_path {
 
 static struct garnet_va_gva_backend g_override_backend;
 static bool g_has_override_backend = false;
+static garnet_avd_safe_read_fn g_safe_read_hook = NULL;
+static void *g_safe_read_hook_ctx = NULL;
 
 void garnet_va_gva_set_backend(const struct garnet_va_gva_backend *backend) {
     if (backend) {
@@ -90,6 +93,81 @@ void garnet_va_gva_set_backend(const struct garnet_va_gva_backend *backend) {
         memset(&g_override_backend, 0, sizeof(g_override_backend));
         g_has_override_backend = false;
     }
+}
+
+void garnet_va_gva_set_safe_read_hook(garnet_avd_safe_read_fn fn, void *userCtx) {
+    g_safe_read_hook = fn;
+    g_safe_read_hook_ctx = fn ? userCtx : NULL;
+}
+
+bool garnet_avd_safe_read(const void *src, void *dst, size_t len) {
+    if (!dst) return false;
+    if (len == 0u) return true;
+    if (!src || len > GARNET_AVD_SAFE_READ_MAX_BYTES) {
+        if (len <= GARNET_AVD_SAFE_READ_MAX_BYTES) memset(dst, 0, len);
+        return false;
+    }
+    const uintptr_t addr = (uintptr_t)src;
+    if (addr < 4096u || len > (size_t)(UINTPTR_MAX - addr)) {
+        memset(dst, 0, len);
+        return false;
+    }
+    if (g_safe_read_hook) {
+        if (!g_safe_read_hook(g_safe_read_hook_ctx, src, dst, len)) {
+            memset(dst, 0, len);
+            return false;
+        }
+        return true;
+    }
+#ifdef __APPLE__
+    vm_size_t outSize = 0;
+    const kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                                               (vm_address_t)addr,
+                                               (vm_size_t)len,
+                                               (vm_address_t)(uintptr_t)dst,
+                                               &outSize);
+    if (kr != KERN_SUCCESS || outSize != (vm_size_t)len) {
+        memset(dst, 0, len);
+        return false;
+    }
+    return true;
+#else
+    memcpy(dst, src, len);
+    return true;
+#endif
+}
+
+bool garnet_avd_safe_read_at(const void *base, size_t offset, void *dst, size_t len) {
+    if (!dst) return false;
+    if (len == 0u) return true;
+    if (!base) {
+        if (len <= GARNET_AVD_SAFE_READ_MAX_BYTES) memset(dst, 0, len);
+        return false;
+    }
+    const uintptr_t baseAddr = (uintptr_t)base;
+    if (offset > (size_t)(UINTPTR_MAX - baseAddr)) {
+        if (len <= GARNET_AVD_SAFE_READ_MAX_BYTES) memset(dst, 0, len);
+        return false;
+    }
+    return garnet_avd_safe_read((const void *)(baseAddr + offset), dst, len);
+}
+
+int32_t garnet_avd_safe_read_slice_table(const void *tablePtr,
+                                         uint32_t sliceCount,
+                                         size_t entryBytes,
+                                         void *outBuf,
+                                         size_t outCapBytes) {
+    if (!outBuf || entryBytes == 0u || entryBytes > 4096u) return GARNET_AVD_ERR_BAD_PARAM;
+    if (sliceCount == 0u || sliceCount > GARNET_AVD_MAX_SLICES) return GARNET_AVD_ERR_BAD_PARAM;
+    const uint64_t totalBytes = (uint64_t)sliceCount * (uint64_t)entryBytes;
+    if (totalBytes == 0ull || totalBytes > (uint64_t)outCapBytes ||
+        totalBytes > (uint64_t)GARNET_AVD_SAFE_READ_MAX_BYTES) {
+        return GARNET_AVD_ERR_BAD_PARAM;
+    }
+    if (!garnet_avd_safe_read(tablePtr, outBuf, (size_t)totalBytes)) {
+        return GARNET_AVD_ERR_BAD_PARAM;
+    }
+    return GARNET_AVD_OK;
 }
 
 /* Default non-macOS backend fails closed unless tests attach a mock. */
@@ -115,233 +193,9 @@ static struct garnet_va_gva_backend garnet_active_backend(void) {
     return b;
 }
 #else
-static bool garnet_apple_read_u32_prop(io_service_t svc, CFStringRef key, uint32_t *out) {
-    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
-    if (!prop) return false;
-    bool ok = false;
-    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
-        int32_t v = 0;
-        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &v)) {
-            *out = (uint32_t)v;
-            ok = true;
-        }
-    } else if (CFGetTypeID(prop) == CFDataGetTypeID() &&
-               CFDataGetLength((CFDataRef)prop) >= (CFIndex)sizeof(uint32_t)) {
-        uint32_t v = 0;
-        CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, (CFIndex)sizeof(uint32_t)), (UInt8 *)&v);
-        *out = v;
-        ok = true;
-    }
-    CFRelease(prop);
-    return ok;
-}
-
-static bool garnet_apple_probe_kernel(io_service_t svc, struct garnet_gva_probe_state *st) {
-    if (geteuid() < RDNA4G_APP_MIN_EUID) return false;
-
-    io_connect_t conn = IO_OBJECT_NULL;
-    kern_return_t kr = KERN_FAILURE;
-    for (int tries = 0;; ++tries) {
-        kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
-        if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
-        usleep(10000);
-    }
-    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
-        return false;
-    }
-
-    uint64_t helloIn[2] = { 1ull, RDNA4G_HELLO_F_MINOR };
-    uint64_t helloOut[4] = { 0, 0, 0, 0 };
-    uint32_t helloOutCnt = 4u;
-    kr = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO,
-                                   helloIn, 2u, helloOut, &helloOutCnt);
-    if (kr != KERN_SUCCESS) {
-        IOServiceClose(conn);
-        return false;
-    }
-
-    uint8_t info[RDNA4G_INFO_SIZE];
-    memset(info, 0, sizeof(info));
-    size_t infoLen = sizeof(info);
-    kr = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &infoLen);
-    IOServiceClose(conn);
-    if (kr != KERN_SUCCESS || infoLen < RDNA4G_INFO_SIZE) return false;
-
-    memcpy(&st->infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(st->infoFlags));
-    memcpy(&st->abiMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(st->abiMinor));
-    memcpy(&st->budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(st->budgetFlags));
-    return true;
-}
-
-static bool garnet_apple_probe(void *userCtx,
-                               uint32_t service,
-                               struct garnet_gva_probe_state *outState,
-                               uint32_t *outRendererId,
-                               bool *outAllowEncode) {
-    (void)userCtx;
-    if (!outState || !outRendererId || !outAllowEncode || service == IO_OBJECT_NULL) return false;
-    memset(outState, 0, sizeof(*outState));
-    *outRendererId = 0u;
-    *outAllowEncode = false;
-
-    char verBuf[64];
-    size_t verLen = sizeof(verBuf) - 1u;
-    memset(verBuf, 0, sizeof(verBuf));
-    if (sysctlbyname("kern.osproductversion", verBuf, &verLen, NULL, 0) != 0) return false;
-    verBuf[sizeof(verBuf) - 1u] = '\0';
-    outState->os = garnet_gva_parse_os_version(verBuf);
-
-    const char *noVt = getenv("GARNET_NO_VT");
-    outState->vtDisabled = (noVt && strcmp(noVt, "1") == 0);
-
-    /* Opt-in requires IODVDBundleName == "GarnetVADriver" published by Garnet.kext under garnet-gva=1. */
-    CFTypeRef bundleName = IORegistryEntryCreateCFProperty((io_service_t)service,
-                                                           CFSTR("IODVDBundleName"),
-                                                           kCFAllocatorDefault, 0);
-    if (!bundleName) return false;
-    bool bundleMatch = (CFGetTypeID(bundleName) == CFStringGetTypeID() &&
-                        CFStringCompare((CFStringRef)bundleName, CFSTR("GarnetVADriver"), 0) == kCFCompareEqualTo);
-    CFRelease(bundleName);
-    if (!bundleMatch) return false;
-
-    uint32_t rendererId = 0u;
-    if (!garnet_apple_read_u32_prop((io_service_t)service, CFSTR("IOVARendererID"), &rendererId)) {
-        return false;
-    }
-
-    if (!garnet_apple_probe_kernel((io_service_t)service, outState)) return false;
-
-    outState->gvaOptIn = true;
-    outState->bundleVerified = true;
-    outState->resolvedSymbols = GARNET_GVA_SYM_REQUIRED_DECODE;
-    outState->expectedStructBytes = GARNET_AVD_ACCELERATOR_BYTES;
-    outState->observedStructBytes = sizeof(struct garnet_avd_accelerator);
-    *outRendererId = rendererId;
-
-    CFTypeRef encProp = IORegistryEntryCreateCFProperty((io_service_t)service,
-                                                        CFSTR("IOGVAHEVCEncode"),
-                                                        kCFAllocatorDefault, 0);
-    if (encProp) {
-        if (CFGetTypeID(encProp) == CFStringGetTypeID()) {
-            *outAllowEncode =
-                CFStringCompare((CFStringRef)encProp, CFSTR("1"), 0) == kCFCompareEqualTo;
-        } else if (CFGetTypeID(encProp) == CFBooleanGetTypeID()) {
-            *outAllowEncode = CFBooleanGetValue((CFBooleanRef)encProp);
-        } else if (CFGetTypeID(encProp) == CFNumberGetTypeID()) {
-            int32_t v = 0;
-            *outAllowEncode = CFNumberGetValue((CFNumberRef)encProp, kCFNumberSInt32Type, &v) && v != 0;
-        }
-        CFRelease(encProp);
-    }
-    return true;
-}
-
-static int32_t garnet_apple_open_device(void *userCtx, uint32_t service, void **outDev) {
-    (void)userCtx;
-    (void)service;
-#ifdef GARNET_VA_GVA_WITH_VT
-    struct garnet_vt_device *dev = (struct garnet_vt_device *)calloc(1, sizeof(*dev));
-    if (!dev) return GARNET_AVD_ERR_ALLOC;
-    if (garnet_vt_acquire_device(dev, NULL, NULL, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) != VK_SUCCESS) {
-        free(dev);
-        return GARNET_AVD_ERR_CONTEXT_FAIL;
-    }
-    *outDev = dev;
-    return GARNET_AVD_OK;
-#else
-    *outDev = NULL;
-    return GARNET_AVD_ERR_UNSUPPORTED;
-#endif
-}
-
-static void garnet_apple_close_device(void *userCtx, void *dev) {
-    (void)userCtx;
-#ifdef GARNET_VA_GVA_WITH_VT
-    if (dev) {
-        garnet_vt_close_device((struct garnet_vt_device *)dev);
-        free(dev);
-    }
-#else
-    (void)dev;
-#endif
-}
-
-static int32_t garnet_apple_create_context(void *userCtx,
-                                           void *dev,
-                                           const struct garnet_va_gva_context_desc *desc,
-                                           void **outCtx) {
-    (void)userCtx;
-    (void)dev;
-    if (!desc || !outCtx) return GARNET_AVD_ERR_INVALID_ARG;
-    struct garnet_va_gva_context_desc *ctx =
-        (struct garnet_va_gva_context_desc *)calloc(1, sizeof(*ctx));
-    if (!ctx) return GARNET_AVD_ERR_ALLOC;
-    *ctx = *desc;
-    *outCtx = ctx;
-    return GARNET_AVD_OK;
-}
-
-static void garnet_apple_destroy_context(void *userCtx, void *dev, void *ctx) {
-    (void)userCtx;
-    (void)dev;
-    free(ctx);
-}
-
-/*
- * shortcut: macOS AppleGVA per-frame codecParams bitstream-length offsets are
- * not yet live-verified on macOS 26.7.2 hardware; fail closed rather than
- * dispatching unverified offsets into VCN. Opt-in GARNET_GVA_PROBE_LOG=1 emits
- * read-only diagnostics of observed command metadata before returning
- * GARNET_AVD_ERR_UNSUPPORTED.
- */
-static int32_t garnet_apple_submit_command(void *userCtx,
-                                           void *dev,
-                                           const struct garnet_va_gva_submit_desc *desc,
-                                           uint64_t *outFence) {
-    (void)userCtx;
-    (void)dev;
-    const char *probeLog = getenv("GARNET_GVA_PROBE_LOG");
-    if (probeLog && strcmp(probeLog, "1") == 0 && desc) {
-        fprintf(stderr,
-                "garnet-va-gva: probe submit route=%u hasPool=%u poolType=0x%x poolIdx=%u "
-                "bitstreamBytes=%u codecParams=%p chainedOutput=%p\n",
-                (unsigned)desc->route,
-                desc->hasPoolRef ? 1u : 0u,
-                desc->poolType,
-                desc->poolIndex,
-                desc->bitstreamBytes,
-                desc->codecParams,
-                desc->chainedOutput);
-    }
-    if (outFence) *outFence = 0ull;
-    return GARNET_AVD_ERR_UNSUPPORTED;
-}
-
-static int32_t garnet_apple_query_fence(void *userCtx,
-                                        void *dev,
-                                        uint64_t fence,
-                                        bool wait,
-                                        uint32_t *outStatus) {
-    (void)userCtx;
-    (void)dev;
-    (void)fence;
-    (void)wait;
-    if (outStatus) *outStatus = GARNET_AVD_CMD_STATUS_FAILED;
-    return GARNET_AVD_ERR_UNSUPPORTED;
-}
-
 static struct garnet_va_gva_backend garnet_active_backend(void) {
     if (g_has_override_backend) return g_override_backend;
-    struct garnet_va_gva_backend b;
-    memset(&b, 0, sizeof(b));
-    b.probe = garnet_apple_probe;
-    b.open_device = garnet_apple_open_device;
-    b.close_device = garnet_apple_close_device;
-    b.create_context = garnet_apple_create_context;
-    b.destroy_context = garnet_apple_destroy_context;
-    b.submit_command = garnet_apple_submit_command;
-    b.query_fence = garnet_apple_query_fence;
-    return b;
+    return garnet_va_gva_apple_backend();
 }
 #endif
 
@@ -421,16 +275,15 @@ static bool validate_context_params(const struct garnet_avd_context_config *cfg,
     }
     if (((width | height) & 1u) != 0u) return false;
 
+    /*
+     * AppleGVA passes engineId / profile-mode enum in param0 (3 or 5 selects
+     * 10-bit on AMD VCN; 0/1/2/4/8 select 8-bit). Explicit 10 or a 10-bit
+     * pixel fourcc also selects 10-bit and is gated against caps.maxBitDepth.
+     */
     uint32_t bitDepth = 8u;
-    if (eff->param0 == 0u || eff->param0 == 8u) {
-        bitDepth = 8u;
-    } else if (eff->param0 == 10u) {
+    if (eff->param0 == 3u || eff->param0 == 5u || eff->param0 == 10u) {
         bitDepth = 10u;
-    } else {
-        return false;
     }
-    if (bitDepth > caps.maxBitDepth) return false;
-
     if (route == GARNET_AVD_ROUTE_H264_DECODE || route == GARNET_AVD_ROUTE_HEVC_DECODE) {
         if (cfg->srcFourCC != 0u && cfg->srcFourCC != GARNET_AVD_FOURCC_RAWB) return false;
         if (cfg->dstFourCC != 0u) {
@@ -438,6 +291,7 @@ static bool validate_context_params(const struct garnet_avd_context_config *cfg,
             if (!garnet_avd_pixel_format_bit_depth(cfg->dstFourCC, &dstBits) || dstBits > caps.maxBitDepth) {
                 return false;
             }
+            if (dstBits > bitDepth) bitDepth = dstBits;
         }
     } else if (route == GARNET_AVD_ROUTE_H264_ENCODE || route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
         if (cfg->srcFourCC != 0u) {
@@ -445,6 +299,7 @@ static bool validate_context_params(const struct garnet_avd_context_config *cfg,
             if (!garnet_avd_pixel_format_bit_depth(cfg->srcFourCC, &srcBits) || srcBits > caps.maxBitDepth) {
                 return false;
             }
+            if (srcBits > bitDepth) bitDepth = srcBits;
         }
         if (cfg->dstFourCC != 0u && cfg->dstFourCC != GARNET_AVD_FOURCC_RAWB) return false;
     } else if (route == GARNET_AVD_ROUTE_NV12_POSTPROC) {
@@ -454,6 +309,7 @@ static bool validate_context_params(const struct garnet_avd_context_config *cfg,
         if (cfg->srcFourCC != 0u && cfg->srcFourCC != GARNET_AVD_FOURCC_RAWB) return false;
         if (cfg->dstFourCC != 0u && cfg->dstFourCC != GARNET_AVD_FOURCC_RAWB) return false;
     }
+    if (bitDepth > caps.maxBitDepth) return false;
 
     if (outWidth) *outWidth = width;
     if (outHeight) *outHeight = height;
@@ -534,7 +390,7 @@ static void init_caps_table(struct garnet_avd_private *priv) {
     h264Dec->chainedNext = pp;
     priv->funcPtrs[n++] = h264Dec;
 
-    /* HEVC decode */
+    /* HEVC decode (AppleGVA expects NULL chainedNext; IOSurfaceRef lives on decode codecParams). */
     struct garnet_avd_media_function_cap *hevcDec = &priv->funcCaps[n];
     hevcDec->domain = GARNET_AVD_DOMAIN_DECODE;
     hevcDec->functionBit = GARNET_AVD_DEC_HEVC;
@@ -542,7 +398,7 @@ static void init_caps_table(struct garnet_avd_private *priv) {
     hevcDec->maxBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
     hevcDec->availBandwidth = GARNET_AVD_CAP_BANDWIDTH_BPS;
     set_cap_formats(hevcDec, fmtRawb, 1u, fmtHevcOut, 4u);
-    hevcDec->chainedNext = pp;
+    hevcDec->chainedNext = NULL;
     priv->funcPtrs[n++] = hevcDec;
 
     /* AppleGVA discovery chain records (domain=0x80, subtype=1, rawb -> rawb). */
@@ -629,219 +485,310 @@ static void release_surf_pool_slot(struct garnet_avd_surf_pool_slot *slot) {
     slot->bufferBytes = 0u;
 }
 
-static bool codec_params_pool_ref(enum garnet_avd_route route,
-                                  const void *codecParams,
-                                  uint32_t *outPoolType,
-                                  uint32_t *outPoolIndex,
-                                  uint32_t *outBsOffset,
-                                  uint32_t *outBsBytes) {
-    if (!codecParams || !outPoolType || !outPoolIndex) return false;
-    if (outBsOffset) *outBsOffset = 0u;
-    if (outBsBytes) *outBsBytes = 0u;
-    const uint8_t *base = (const uint8_t *)codecParams;
-    uint32_t typeOff = 0u, idxOff = 0u;
-    bool hasSliceWindow = false;
-    if (route == GARNET_AVD_ROUTE_H264_DECODE) {
-        typeOff = GARNET_AVD_H264_DEC_POOL_TYPE_OFF;
-        idxOff = GARNET_AVD_H264_DEC_POOL_INDEX_OFF;
-        hasSliceWindow = true;
-    } else if (route == GARNET_AVD_ROUTE_H264_ENCODE || route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
-        typeOff = GARNET_AVD_ENC_POOL_TYPE_OFF;
-        idxOff = GARNET_AVD_ENC_POOL_INDEX_OFF;
-    } else {
-        return false;
-    }
-    memcpy(outPoolType, base + typeOff, sizeof(*outPoolType));
-    memcpy(outPoolIndex, base + idxOff, sizeof(*outPoolIndex));
-    if (hasSliceWindow && outBsOffset && outBsBytes) {
-        memcpy(outBsOffset, base + GARNET_AVD_H264_DEC_BS_OFFSET_OFF, sizeof(*outBsOffset));
-        memcpy(outBsBytes, base + GARNET_AVD_H264_DEC_BS_BYTES_OFF, sizeof(*outBsBytes));
-    }
-    return true;
+static bool route_is_primary_codec(enum garnet_avd_route route) {
+    return route == GARNET_AVD_ROUTE_H264_DECODE ||
+           route == GARNET_AVD_ROUTE_HEVC_DECODE ||
+           route == GARNET_AVD_ROUTE_H264_ENCODE ||
+           route == GARNET_AVD_ROUTE_HEVC_ENCODE;
 }
 
-static int32_t avd_create_data_path(struct garnet_avd_data_path **outDp,
-                                    const struct garnet_avd_data_path_create_input *in) {
-    if (!outDp || !in || !in->accelerator || !in->accelerator->driverPrivate) {
-        return GARNET_AVD_ERR_INVALID_ARG;
-    }
-    *outDp = NULL;
-    struct garnet_avd_data_path *dp = (struct garnet_avd_data_path *)calloc(1, sizeof(*dp));
-    if (!dp) return GARNET_AVD_ERR_ALLOC;
-    dp->owner = (struct garnet_avd_private *)in->accelerator->driverPrivate;
-    *outDp = dp;
-    return GARNET_AVD_OK;
-}
-
-static int32_t avd_destroy_data_path(struct garnet_avd_data_path *dp) {
-    if (!dp) return GARNET_AVD_ERR_INVALID_ARG;
-    struct garnet_avd_private *priv = dp->owner;
-    for (uint32_t i = 0u; i < GARNET_AVD_MAX_CONTEXTS; ++i) {
-        if (dp->contexts[i].active) {
-            if (priv && priv->backend.destroy_context) {
-                priv->backend.destroy_context(priv->backend.userCtx,
-                                              priv->backendDev,
-                                              dp->contexts[i].backendCtx);
-            }
-            dp->contexts[i].active = false;
-            dp->contexts[i].backendCtx = NULL;
-        }
-    }
+static void release_context_pools(struct garnet_avd_media_ctx *ctx) {
     for (uint32_t i = 0u; i < GARNET_AVD_MAX_POOLS; ++i) {
-        release_buffer_pool_slot(&dp->bufPools[i]);
+        release_buffer_pool_slot(&ctx->bufPools[i]);
     }
-    for (uint32_t i = 0u; i < GARNET_AVD_MAX_SURF_POOLS; ++i) {
-        release_surf_pool_slot(&dp->surfPools[i]);
+}
+
+/*
+ * When a thread owns a single active primary codec context on a shared data
+ * path (such as concurrent HEIC tile decodes), isolate its buffer pool inside
+ * that context so sibling contexts never overwrite or free it.
+ */
+static struct garnet_avd_media_ctx *find_thread_pool_owner_locked(struct garnet_avd_data_path *dp) {
+    struct garnet_avd_media_ctx *match = NULL;
+    const pthread_t self = pthread_self();
+    for (uint32_t i = 0u; i < GARNET_AVD_MAX_CONTEXTS; ++i) {
+        struct garnet_avd_media_ctx *ctx = &dp->contexts[i];
+        if (!ctx->active || !ctx->hasOwnerThread || !route_is_primary_codec(ctx->route)) continue;
+        if (!pthread_equal(ctx->ownerThread, self)) continue;
+        if (match) return NULL;
+        match = ctx;
     }
-    free(dp);
+    return match;
+}
+
+static struct garnet_avd_pool_slot *resolve_pool_for_context_locked(
+    struct garnet_avd_data_path *dp,
+    struct garnet_avd_media_ctx *ctx,
+    int poolSlotIdx) {
+    if (poolSlotIdx < 0 || (uint32_t)poolSlotIdx >= GARNET_AVD_MAX_POOLS) return NULL;
+    if (ctx && ctx->bufPools[poolSlotIdx].active) return &ctx->bufPools[poolSlotIdx];
+    if (dp->sharedBufPools[poolSlotIdx].active) return &dp->sharedBufPools[poolSlotIdx];
+    return NULL;
+}
+
+static int32_t parse_command_params_locked(struct garnet_avd_data_path *dp,
+                                           struct garnet_avd_media_ctx *ctx,
+                                           enum garnet_avd_route route,
+                                           const struct garnet_avd_command *cmd,
+                                           struct garnet_va_gva_submit_desc *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->route = route;
+        out->backendContext = ctx->backendCtx;
+        out->codecParams = cmd->codecParams;
+        out->chainedOutput = cmd->chainedOutputCmd;
+        out->nalLengthSize = 0u; /* AppleGVA converts AVCC/HVCC to Annex-B in-place. */
+    }
+    if (!cmd->codecParams) return GARNET_AVD_OK;
+
+    const void *cp = cmd->codecParams;
+    if (route == GARNET_AVD_ROUTE_H264_DECODE) {
+        const void *picParams = NULL;
+        uint32_t poolType = 0u, poolIdx = 0u, sliceCount = 0u;
+        const void *slicePtrs = NULL;
+        uint32_t tileX = 0u, tileY = 0u;
+        if (!garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_PIC_PARAMS_OFF, &picParams, sizeof(picParams)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_POOL_TYPE_OFF, &poolType, sizeof(poolType)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_POOL_INDEX_OFF, &poolIdx, sizeof(poolIdx)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_SLICE_COUNT_OFF, &sliceCount, sizeof(sliceCount)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_SLICE_PTRS_OFF, &slicePtrs, sizeof(slicePtrs)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_TILE_X_OFF, &tileX, sizeof(tileX)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_H264_DEC_TILE_Y_OFF, &tileY, sizeof(tileY))) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+        uint32_t picW = 0u, picH = 0u;
+        if (picParams) {
+            uint32_t wMbsM1 = 0u, hMbsM1 = 0u, frameMbsOnly = 0u;
+            if (!garnet_avd_safe_read_at(picParams, GARNET_AVD_H264_PIC_WIDTH_MBS_OFF, &wMbsM1, sizeof(wMbsM1)) ||
+                !garnet_avd_safe_read_at(picParams, GARNET_AVD_H264_PIC_HEIGHT_MBS_OFF, &hMbsM1, sizeof(hMbsM1)) ||
+                !garnet_avd_safe_read_at(picParams, GARNET_AVD_H264_PIC_FRAME_MBS_OFF, &frameMbsOnly, sizeof(frameMbsOnly))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            const uint64_t w64 = ((uint64_t)wMbsM1 + 1ull) * 16ull;
+            const uint64_t h64 = ((uint64_t)hMbsM1 + 1ull) * 16ull * (frameMbsOnly ? 1ull : 2ull);
+            if (w64 > GARNET_AVD_SURFACE_MAX_DIM || h64 > GARNET_AVD_SURFACE_MAX_DIM) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            picW = (uint32_t)w64;
+            picH = (uint32_t)h64;
+        }
+
+        const int pSlot = pool_index_for_type(poolType);
+        struct garnet_avd_pool_slot *pool = resolve_pool_for_context_locked(dp, ctx, pSlot);
+        if (!pool || poolIdx >= pool->bufferCount) return GARNET_AVD_ERR_BAD_PARAM;
+
+        const void *ptrs[GARNET_AVD_MAX_SLICES];
+        if (garnet_avd_safe_read_slice_table(slicePtrs, sliceCount, sizeof(ptrs[0]),
+                                             ptrs, sizeof(ptrs)) != GARNET_AVD_OK) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+
+        uint32_t baseOff = 0u;
+        uint64_t maxEnd = 0ull;
+        uint32_t relOffsets[GARNET_AVD_MAX_SLICES];
+        for (uint32_t s = 0u; s < sliceCount; ++s) {
+            uint32_t sBytes = 0u, sOff = 0u;
+            if (!garnet_avd_safe_read_at(ptrs[s], GARNET_AVD_H264_SLICE_BYTES_OFF, &sBytes, sizeof(sBytes)) ||
+                !garnet_avd_safe_read_at(ptrs[s], GARNET_AVD_H264_SLICE_OFFSET_OFF, &sOff, sizeof(sOff))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            if (sBytes == 0u || (uint64_t)sOff >= pool->bufferSize ||
+                (uint64_t)sBytes > (uint64_t)pool->bufferSize - (uint64_t)sOff) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            if (s == 0u) baseOff = sOff;
+            if (sOff < baseOff) return GARNET_AVD_ERR_BAD_PARAM;
+            relOffsets[s] = sOff - baseOff;
+            const uint64_t end = (uint64_t)sOff + (uint64_t)sBytes;
+            if (end > maxEnd) maxEnd = end;
+        }
+        if (maxEnd <= (uint64_t)baseOff || maxEnd - (uint64_t)baseOff > (uint64_t)pool->bufferSize) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+
+        void *outSurfRef = NULL;
+        if (cmd->chainedOutputCmd && cmd->chainedOutputCmd->codecParams) {
+            if (!garnet_avd_safe_read_at(cmd->chainedOutputCmd->codecParams,
+                                         GARNET_AVD_PP_OUT_SURFACE_OFF,
+                                         &outSurfRef,
+                                         sizeof(outSurfRef))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+        }
+
+        if (out) {
+            out->hasPoolRef = true;
+            out->poolType = poolType;
+            out->poolIndex = poolIdx;
+            out->bitstreamOffset = baseOff;
+            out->bitstreamBytes = (uint32_t)(maxEnd - (uint64_t)baseOff);
+            out->bitstreamData = (const uint8_t *)pool->buffers[poolIdx] + baseOff;
+            out->outputSurfaceRef = outSurfRef;
+            out->tileOffsetX = tileX;
+            out->tileOffsetY = tileY;
+            out->picWidth = picW;
+            out->picHeight = picH;
+            out->sliceCount = sliceCount;
+            memcpy(out->sliceOffsets, relOffsets, sliceCount * sizeof(relOffsets[0]));
+        }
+        return GARNET_AVD_OK;
+    }
+
+    if (route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+        void *outSurfRef = NULL;
+        const void *picParams = NULL;
+        uint32_t sliceCount = 0u;
+        const void *slicesPtr = NULL;
+        uint32_t tileX = 0u, tileY = 0u;
+        if (!garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_OUT_SURFACE_OFF, &outSurfRef, sizeof(outSurfRef)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF, &picParams, sizeof(picParams)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_SLICE_COUNT_OFF, &sliceCount, sizeof(sliceCount)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_SLICES_PTR_OFF, &slicesPtr, sizeof(slicesPtr)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_TILE_X_OFF, &tileX, sizeof(tileX)) ||
+            !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_TILE_Y_OFF, &tileY, sizeof(tileY))) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+
+        uint32_t picW = 0u, picH = 0u;
+        if (picParams) {
+            uint32_t bdLuma = 0u, bdChroma = 0u;
+            if (!garnet_avd_safe_read_at(picParams, GARNET_AVD_HEVC_PIC_WIDTH_OFF, &picW, sizeof(picW)) ||
+                !garnet_avd_safe_read_at(picParams, GARNET_AVD_HEVC_PIC_HEIGHT_OFF, &picH, sizeof(picH)) ||
+                !garnet_avd_safe_read_at(picParams, GARNET_AVD_HEVC_PIC_BITDEPTH_LUMA_OFF, &bdLuma, sizeof(bdLuma)) ||
+                !garnet_avd_safe_read_at(picParams, GARNET_AVD_HEVC_PIC_BITDEPTH_CHR_OFF, &bdChroma, sizeof(bdChroma))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            if (picW > GARNET_AVD_HEVC_DEC_MAX_WIDTH || picH > GARNET_AVD_HEVC_DEC_MAX_HEIGHT ||
+                bdLuma > 2u || bdChroma > 2u) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+        }
+
+        if (sliceCount == 0u || sliceCount > GARNET_AVD_MAX_SLICES || !slicesPtr) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+        /* HEVC decode implicitly indexes GARNET_AVD_BUFPOOL_PRIMARY (0). */
+        const uint32_t poolType = GARNET_AVD_BUFPOOL_PRIMARY;
+        const int pSlot = pool_index_for_type(poolType);
+        struct garnet_avd_pool_slot *pool = resolve_pool_for_context_locked(dp, ctx, pSlot);
+        if (!pool) return GARNET_AVD_ERR_BAD_PARAM;
+
+        uint32_t firstPoolIdx = 0u;
+        uint64_t baseOff = 0ull, maxEnd = 0ull;
+        uint32_t relOffsets[GARNET_AVD_MAX_SLICES];
+        for (uint32_t s = 0u; s < sliceCount; ++s) {
+            const size_t entryOff = (size_t)s * (size_t)GARNET_AVD_HEVC_SLICE_STRIDE;
+            uint32_t sPoolIdx = 0u, sBytes = 0u;
+            uint64_t sOff = 0ull;
+            if (!garnet_avd_safe_read_at(slicesPtr, entryOff + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF,
+                                         &sPoolIdx, sizeof(sPoolIdx)) ||
+                !garnet_avd_safe_read_at(slicesPtr, entryOff + GARNET_AVD_HEVC_SLICE_BS_OFFSET_OFF,
+                                         &sOff, sizeof(sOff)) ||
+                !garnet_avd_safe_read_at(slicesPtr, entryOff + GARNET_AVD_HEVC_SLICE_BS_BYTES_OFF,
+                                         &sBytes, sizeof(sBytes))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            if (sPoolIdx >= pool->bufferCount) return GARNET_AVD_ERR_BAD_PARAM;
+            if (s == 0u) {
+                firstPoolIdx = sPoolIdx;
+                baseOff = sOff;
+            } else if (sPoolIdx != firstPoolIdx) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            if (sBytes == 0u || sOff < baseOff || sOff >= (uint64_t)pool->bufferSize ||
+                (uint64_t)sBytes > (uint64_t)pool->bufferSize - sOff) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            relOffsets[s] = (uint32_t)(sOff - baseOff);
+            const uint64_t end = sOff + (uint64_t)sBytes;
+            if (end > maxEnd) maxEnd = end;
+        }
+        if (maxEnd <= baseOff || maxEnd - baseOff > (uint64_t)pool->bufferSize) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+
+        if (out) {
+            out->hasPoolRef = true;
+            out->poolType = poolType;
+            out->poolIndex = firstPoolIdx;
+            out->bitstreamOffset = (uint32_t)baseOff;
+            out->bitstreamBytes = (uint32_t)(maxEnd - baseOff);
+            out->bitstreamData = (const uint8_t *)pool->buffers[firstPoolIdx] + (size_t)baseOff;
+            out->outputSurfaceRef = outSurfRef;
+            out->tileOffsetX = tileX;
+            out->tileOffsetY = tileY;
+            out->picWidth = picW;
+            out->picHeight = picH;
+            out->sliceCount = sliceCount;
+            memcpy(out->sliceOffsets, relOffsets, sliceCount * sizeof(relOffsets[0]));
+        }
+        return GARNET_AVD_OK;
+    }
+
+    if (route == GARNET_AVD_ROUTE_H264_ENCODE || route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
+        const bool isHevc = (route == GARNET_AVD_ROUTE_HEVC_ENCODE);
+        const size_t typeOff = isHevc ? GARNET_AVD_HEVC_ENC_POOL_TYPE_OFF : GARNET_AVD_H264_ENC_POOL_TYPE_OFF;
+        const size_t idxOff = isHevc ? GARNET_AVD_HEVC_ENC_POOL_INDEX_OFF : GARNET_AVD_H264_ENC_POOL_INDEX_OFF;
+        const size_t surfOff = isHevc ? GARNET_AVD_HEVC_ENC_IN_SURFACE_OFF : GARNET_AVD_H264_ENC_IN_SURFACE_OFF;
+        const size_t fbPtrOff = isHevc ? GARNET_AVD_HEVC_ENC_FEEDBACK_PTR_OFF : GARNET_AVD_H264_ENC_FEEDBACK_PTR_OFF;
+        const size_t fbBitsOff = isHevc ? GARNET_AVD_HEVC_ENC_FEEDBACK_BITS_OFF : GARNET_AVD_H264_ENC_FEEDBACK_BITS_OFF;
+
+        uint32_t poolType = 0u, poolIdx = 0u;
+        void *inSurfRef = NULL;
+        void *feedbackPtr = NULL;
+        if (!garnet_avd_safe_read_at(cp, typeOff, &poolType, sizeof(poolType)) ||
+            !garnet_avd_safe_read_at(cp, idxOff, &poolIdx, sizeof(poolIdx)) ||
+            !garnet_avd_safe_read_at(cp, surfOff, &inSurfRef, sizeof(inSurfRef)) ||
+            !garnet_avd_safe_read_at(cp, fbPtrOff, &feedbackPtr, sizeof(feedbackPtr))) {
+            return GARNET_AVD_ERR_BAD_PARAM;
+        }
+        uint32_t *outBytesDst = NULL;
+        if (!isHevc) {
+            uint32_t probeBytes = 0u;
+            if (!garnet_avd_safe_read_at(cp, GARNET_AVD_H264_ENC_OUT_BYTES_OFF,
+                                         &probeBytes, sizeof(probeBytes))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            outBytesDst = (uint32_t *)((uint8_t *)(uintptr_t)cp + GARNET_AVD_H264_ENC_OUT_BYTES_OFF);
+        }
+        uint32_t *fbBitsDst = NULL;
+        if (feedbackPtr) {
+            uint32_t probeBits = 0u;
+            if (!garnet_avd_safe_read_at(feedbackPtr, fbBitsOff, &probeBits, sizeof(probeBits))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            fbBitsDst = (uint32_t *)((uint8_t *)feedbackPtr + fbBitsOff);
+        }
+
+        const int pSlot = pool_index_for_type(poolType);
+        struct garnet_avd_pool_slot *pool = resolve_pool_for_context_locked(dp, ctx, pSlot);
+        if (!pool || poolIdx >= pool->bufferCount) return GARNET_AVD_ERR_BAD_PARAM;
+
+        if (out) {
+            out->hasPoolRef = true;
+            out->poolType = poolType;
+            out->poolIndex = poolIdx;
+            out->bitstreamOffset = 0u;
+            out->bitstreamBytes = pool->bufferSize;
+            out->bitstreamData = pool->buffers[poolIdx];
+            out->inputSurfaceRef = inSurfRef;
+            out->encodeOutData = (uint8_t *)pool->buffers[poolIdx];
+            out->encodeOutCapacity = pool->bufferSize;
+            out->encodeOutBytesDst = outBytesDst;
+            out->encodeFeedbackBitsDst = fbBitsDst;
+        }
+        return GARNET_AVD_OK;
+    }
+
+    uint32_t probeWord = 0u;
+    if (!garnet_avd_safe_read_at(cp, 0u, &probeWord, sizeof(probeWord))) {
+        return GARNET_AVD_ERR_BAD_PARAM;
+    }
     return GARNET_AVD_OK;
 }
 
-static int32_t avd_create_media_contexts(struct garnet_avd_data_path *dp,
-                                         struct garnet_avd_create_contexts_io *io) {
-    if (!dp || !io || !io->configs || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
-    struct garnet_avd_context_config_array *arr = io->configs;
-    if (arr->count > 0u && (!arr->items || !arr->outHandles)) return GARNET_AVD_ERR_INVALID_ARG;
-    if (arr->count > GARNET_AVD_MAX_CONTEXTS) return GARNET_AVD_ERR_INVALID_ARG;
-
-    for (uint32_t i = 0u; i < arr->count; ++i) {
-        arr->outHandles[i] = NULL;
-    }
-
-    struct garnet_avd_private *priv = dp->owner;
-    for (uint32_t i = 0u; i < arr->count; ++i) {
-        const struct garnet_avd_context_config *cfg = arr->items[i];
-        if (!cfg) goto fail;
-        const enum garnet_avd_route route =
-            garnet_avd_classify_context(cfg, priv->allowEncode);
-        if (route == GARNET_AVD_ROUTE_REJECT) goto fail;
-
-        uint32_t width = 0u, height = 0u, bitDepth = 8u;
-        if (!validate_context_params(cfg, route, &width, &height, &bitDepth)) goto fail;
-
-        struct garnet_avd_media_ctx *slot = NULL;
-        for (uint32_t k = 0u; k < GARNET_AVD_MAX_CONTEXTS; ++k) {
-            if (!dp->contexts[k].active) {
-                slot = &dp->contexts[k];
-                break;
-            }
-        }
-        if (!slot) goto fail;
-
-        void *backendCtx = NULL;
-        if (priv->backend.create_context) {
-            struct garnet_va_gva_context_desc desc = {
-                .route = route,
-                .width = width,
-                .height = height,
-                .bitDepth = bitDepth,
-                .srcFourCC = cfg->srcFourCC,
-                .dstFourCC = cfg->dstFourCC,
-            };
-            if (priv->backend.create_context(priv->backend.userCtx,
-                                             priv->backendDev,
-                                             &desc,
-                                             &backendCtx) != GARNET_AVD_OK ||
-                !backendCtx) {
-                goto fail;
-            }
-        }
-
-        slot->active = true;
-        slot->route = route;
-        slot->width = width;
-        slot->height = height;
-        slot->backendCtx = backendCtx;
-        arr->outHandles[i] = slot;
-    }
-
-    io->outCapsTable = &priv->capsTable;
-    return GARNET_AVD_OK;
-
-fail:
-    for (uint32_t i = 0u; i < arr->count; ++i) {
-        struct garnet_avd_media_ctx *ctx = (struct garnet_avd_media_ctx *)arr->outHandles[i];
-        if (ctx && ctx->active) {
-            if (priv->backend.destroy_context) {
-                priv->backend.destroy_context(priv->backend.userCtx,
-                                              priv->backendDev,
-                                              ctx->backendCtx);
-            }
-            ctx->active = false;
-            ctx->backendCtx = NULL;
-        }
-        arr->outHandles[i] = NULL;
-    }
-    io->outCapsTable = NULL;
-    return GARNET_AVD_ERR_CONTEXT_FAIL;
-}
-
-static int32_t avd_delete_media_contexts(struct garnet_avd_data_path *dp,
-                                         const struct garnet_avd_delete_contexts_in *in) {
-    if (!dp || !in || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
-    if (in->count > GARNET_AVD_MAX_CONTEXTS) return GARNET_AVD_ERR_INVALID_ARG;
-    if (in->count > 0u && !in->handles) return GARNET_AVD_ERR_INVALID_ARG;
-
-    /* Validate every handle before destroying any context to prevent partial teardown. */
-    for (uint32_t i = 0u; i < in->count; ++i) {
-        if (!in->handles[i]) continue;
-        if (!lookup_ctx_slot(dp, in->handles[i])) return GARNET_AVD_ERR_INVALID_ARG;
-    }
-
-    struct garnet_avd_private *priv = dp->owner;
-    for (uint32_t i = 0u; i < in->count; ++i) {
-        struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, in->handles[i]);
-        if (!ctx) continue;
-        if (ctx->active) {
-            if (priv->backend.destroy_context) {
-                priv->backend.destroy_context(priv->backend.userCtx,
-                                              priv->backendDev,
-                                              ctx->backendCtx);
-            }
-            ctx->active = false;
-            ctx->backendCtx = NULL;
-        }
-    }
-    return GARNET_AVD_OK;
-}
-
-static int32_t avd_get_buffer_pool_info(struct garnet_avd_data_path *dp,
-                                        struct garnet_avd_buffer_pool_info *io) {
-    if (!dp || !io) return GARNET_AVD_ERR_INVALID_ARG;
-    if (io->domain != GARNET_AVD_DOMAIN_DECODE &&
-        io->domain != GARNET_AVD_DOMAIN_GFX_POSTPROC &&
-        io->domain != GARNET_AVD_DOMAIN_POSTPROC &&
-        io->domain != GARNET_AVD_DOMAIN_ENCODE &&
-        io->domain != GARNET_AVD_DOMAIN_CHAIN) {
-        return GARNET_AVD_ERR_UNSUPPORTED;
-    }
-    if (io->subMode == 1u) return GARNET_AVD_ERR_UNSUPPORTED;
-    /* 6 output dwords at +0x1c..+0x33 matching AMDRadeonVADriver2 slot 5. */
-    io->minBuffers = GARNET_AVD_POOL_INFO_DWORD0;
-    io->maxBuffers = GARNET_AVD_POOL_INFO_DWORD1;
-    io->reserved2[0] = 0u;
-    io->reserved2[1] = 0u;
-    io->maxBufferBytes = 0u;
-    io->alignment = GARNET_AVD_POOL_INFO_DWORD5;
-    return GARNET_AVD_OK;
-}
-
-static int32_t avd_allocate_buffer_pool(struct garnet_avd_data_path *dp,
-                                        struct garnet_avd_buffer_pool_alloc *io) {
-    if (!dp || !io || !io->outBufferPtrs) return GARNET_AVD_ERR_INVALID_ARG;
-    const int idx = pool_index_for_type(io->poolType);
-    if (idx < 0) return GARNET_AVD_ERR_INVALID_ARG;
-    if (io->bufferCount == 0u || io->bufferCount > GARNET_AVD_POOL_MAX_BUFFERS) {
-        return GARNET_AVD_ERR_INVALID_ARG;
-    }
-    if (io->bufferSize == 0u || io->bufferSize > GARNET_AVD_POOL_MAX_BYTES) {
-        return GARNET_AVD_ERR_INVALID_ARG;
-    }
-    if ((uint64_t)io->bufferCount * (uint64_t)io->bufferSize > GARNET_AVD_POOL_MAX_TOTAL_BYTES) {
-        return GARNET_AVD_ERR_INVALID_ARG;
-    }
-
-    struct garnet_avd_pool_slot *slot = &dp->bufPools[idx];
+static int32_t alloc_into_pool_slot(struct garnet_avd_pool_slot *slot,
+                                    struct garnet_avd_buffer_pool_alloc *io) {
     if (slot->active) release_buffer_pool_slot(slot);
 
     slot->poolType = io->poolType;
@@ -861,11 +808,409 @@ static int32_t avd_allocate_buffer_pool(struct garnet_avd_data_path *dp,
     return GARNET_AVD_OK;
 }
 
+static int32_t avd_create_data_path(struct garnet_avd_data_path **outDp,
+                                    const struct garnet_avd_data_path_create_input *in) {
+    if (!outDp || !in || !in->accelerator || !in->accelerator->driverPrivate) {
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    *outDp = NULL;
+    struct garnet_avd_data_path *dp = (struct garnet_avd_data_path *)calloc(1, sizeof(*dp));
+    if (!dp) return GARNET_AVD_ERR_ALLOC;
+    if (pthread_mutex_init(&dp->dpLock, NULL) != 0) {
+        free(dp);
+        return GARNET_AVD_ERR_ALLOC;
+    }
+    dp->owner = (struct garnet_avd_private *)in->accelerator->driverPrivate;
+    *outDp = dp;
+    return GARNET_AVD_OK;
+}
+
+static int32_t priv_acquire_device(struct garnet_avd_private *priv, void **outDev) {
+    pthread_mutex_lock(&priv->devLock);
+    if (priv->activeDeviceRefs == 0u && priv->backend.open_device && !priv->backendDev) {
+        void *dev = NULL;
+        const int32_t rc = priv->backend.open_device(priv->backend.userCtx, priv->service, &dev);
+        if (rc != GARNET_AVD_OK) {
+            pthread_mutex_unlock(&priv->devLock);
+            return rc;
+        }
+        priv->backendDev = dev;
+    }
+    priv->activeDeviceRefs++;
+    if (outDev) *outDev = priv->backendDev;
+    pthread_mutex_unlock(&priv->devLock);
+    return GARNET_AVD_OK;
+}
+
+static bool priv_pin_active_device(struct garnet_avd_private *priv, void **outDev) {
+    pthread_mutex_lock(&priv->devLock);
+    if (priv->activeDeviceRefs == 0u) {
+        pthread_mutex_unlock(&priv->devLock);
+        return false;
+    }
+    priv->activeDeviceRefs++;
+    if (outDev) *outDev = priv->backendDev;
+    pthread_mutex_unlock(&priv->devLock);
+    return true;
+}
+
+static void priv_release_device(struct garnet_avd_private *priv) {
+    pthread_mutex_lock(&priv->devLock);
+    if (priv->activeDeviceRefs > 0u) {
+        priv->activeDeviceRefs--;
+        if (priv->activeDeviceRefs == 0u && priv->backendDev) {
+            void *dev = priv->backendDev;
+            priv->backendDev = NULL;
+            if (priv->backend.close_device) {
+                priv->backend.close_device(priv->backend.userCtx, dev);
+            }
+        }
+    }
+    pthread_mutex_unlock(&priv->devLock);
+}
+
+static int32_t avd_destroy_data_path(struct garnet_avd_data_path *dp) {
+    if (!dp) return GARNET_AVD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&dp->dpLock);
+    struct garnet_avd_private *priv = dp->owner;
+    for (uint32_t i = 0u; i < GARNET_AVD_MAX_CONTEXTS; ++i) {
+        if (dp->contexts[i].active) {
+            void *backendDev = NULL;
+            if (priv && priv_pin_active_device(priv, &backendDev)) {
+                if (priv->backend.destroy_context) {
+                    priv->backend.destroy_context(priv->backend.userCtx,
+                                                  backendDev,
+                                                  dp->contexts[i].backendCtx);
+                }
+                priv_release_device(priv);
+            }
+            release_context_pools(&dp->contexts[i]);
+            dp->contexts[i].active = false;
+            dp->contexts[i].hasOwnerThread = false;
+            dp->contexts[i].backendCtx = NULL;
+            if (priv) priv_release_device(priv);
+        }
+    }
+    for (uint32_t i = 0u; i < GARNET_AVD_MAX_TOKENS; ++i) {
+        if (dp->tokens[i].active) {
+            dp->tokens[i].active = false;
+            dp->tokens[i].querying = false;
+            if (priv) priv_release_device(priv);
+        }
+    }
+    for (uint32_t i = 0u; i < GARNET_AVD_MAX_POOLS; ++i) {
+        release_buffer_pool_slot(&dp->sharedBufPools[i]);
+    }
+    for (uint32_t i = 0u; i < GARNET_AVD_MAX_SURF_POOLS; ++i) {
+        release_surf_pool_slot(&dp->surfPools[i]);
+    }
+    pthread_mutex_unlock(&dp->dpLock);
+    pthread_mutex_destroy(&dp->dpLock);
+    free(dp);
+    return GARNET_AVD_OK;
+}
+
+static int32_t avd_create_media_contexts(struct garnet_avd_data_path *dp,
+                                         struct garnet_avd_create_contexts_io *io) {
+    if (!dp || !io || !io->configs || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
+    struct garnet_avd_context_config_array *arr = io->configs;
+    if (arr->count > 0u && (!arr->items || !arr->outHandles)) return GARNET_AVD_ERR_INVALID_ARG;
+    if (arr->count > GARNET_AVD_MAX_CONTEXTS) return GARNET_AVD_ERR_INVALID_ARG;
+
+    for (uint32_t i = 0u; i < arr->count; ++i) {
+        arr->outHandles[i] = NULL;
+    }
+
+    struct garnet_avd_private *priv = dp->owner;
+    if (arr->count == 0u) {
+        io->outCapsTable = &priv->capsTable;
+        return GARNET_AVD_OK;
+    }
+
+    enum garnet_avd_route routes[GARNET_AVD_MAX_CONTEXTS];
+    uint32_t widths[GARNET_AVD_MAX_CONTEXTS];
+    uint32_t heights[GARNET_AVD_MAX_CONTEXTS];
+    uint32_t bitDepths[GARNET_AVD_MAX_CONTEXTS];
+    for (uint32_t i = 0u; i < arr->count; ++i) {
+        const struct garnet_avd_context_config *cfg = arr->items[i];
+        if (!cfg) {
+            io->outCapsTable = NULL;
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
+        routes[i] = garnet_avd_classify_context(cfg, priv->allowEncode);
+        if (routes[i] == GARNET_AVD_ROUTE_REJECT ||
+            !validate_context_params(cfg, routes[i], &widths[i], &heights[i], &bitDepths[i])) {
+            io->outCapsTable = NULL;
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
+    }
+
+    pthread_mutex_lock(&dp->dpLock);
+
+    uint32_t freeCtxSlots = 0u;
+    for (uint32_t k = 0u; k < GARNET_AVD_MAX_CONTEXTS; ++k) {
+        if (!dp->contexts[k].active) ++freeCtxSlots;
+    }
+    if (arr->count > freeCtxSlots) {
+        pthread_mutex_unlock(&dp->dpLock);
+        io->outCapsTable = NULL;
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
+
+    /* Lazily acquire the backend RADV/Vulkan device on first active context. */
+    void *backendDev = NULL;
+    const int32_t openRc = priv_acquire_device(priv, &backendDev);
+    if (openRc != GARNET_AVD_OK) {
+        pthread_mutex_unlock(&dp->dpLock);
+        io->outCapsTable = NULL;
+        return openRc;
+    }
+
+    const pthread_t creatorThread = pthread_self();
+    for (uint32_t i = 0u; i < arr->count; ++i) {
+        const struct garnet_avd_context_config *cfg = arr->items[i];
+        struct garnet_avd_media_ctx *slot = NULL;
+        for (uint32_t k = 0u; k < GARNET_AVD_MAX_CONTEXTS; ++k) {
+            if (!dp->contexts[k].active) {
+                slot = &dp->contexts[k];
+                break;
+            }
+        }
+        if (!slot) goto fail;
+
+        void *backendCtx = NULL;
+        if (priv->backend.create_context) {
+            struct garnet_va_gva_context_desc desc = {
+                .route = routes[i],
+                .width = widths[i],
+                .height = heights[i],
+                .bitDepth = bitDepths[i],
+                .srcFourCC = cfg->srcFourCC,
+                .dstFourCC = cfg->dstFourCC,
+            };
+            if (priv->backend.create_context(priv->backend.userCtx,
+                                             backendDev,
+                                             &desc,
+                                             &backendCtx) != GARNET_AVD_OK ||
+                !backendCtx) {
+                goto fail;
+            }
+        }
+
+        memset(slot->bufPools, 0, sizeof(slot->bufPools));
+        slot->active = true;
+        slot->route = routes[i];
+        slot->width = widths[i];
+        slot->height = heights[i];
+        slot->backendCtx = backendCtx;
+        slot->ownerThread = creatorThread;
+        slot->hasOwnerThread = true;
+        priv_pin_active_device(priv, NULL);
+        arr->outHandles[i] = slot;
+    }
+
+    priv_release_device(priv);
+    pthread_mutex_unlock(&dp->dpLock);
+    io->outCapsTable = &priv->capsTable;
+    return GARNET_AVD_OK;
+
+fail:
+    for (uint32_t i = 0u; i < arr->count; ++i) {
+        struct garnet_avd_media_ctx *ctx = (struct garnet_avd_media_ctx *)arr->outHandles[i];
+        if (ctx && ctx->active) {
+            if (priv->backend.destroy_context) {
+                priv->backend.destroy_context(priv->backend.userCtx,
+                                              backendDev,
+                                              ctx->backendCtx);
+            }
+            release_context_pools(ctx);
+            ctx->active = false;
+            ctx->hasOwnerThread = false;
+            ctx->backendCtx = NULL;
+            priv_release_device(priv);
+        }
+        arr->outHandles[i] = NULL;
+    }
+    priv_release_device(priv);
+    pthread_mutex_unlock(&dp->dpLock);
+    io->outCapsTable = NULL;
+    return GARNET_AVD_ERR_CONTEXT_FAIL;
+}
+
+static int32_t avd_delete_media_contexts(struct garnet_avd_data_path *dp,
+                                         const struct garnet_avd_delete_contexts_in *in) {
+    if (!dp || !in || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
+    if (in->count > GARNET_AVD_MAX_CONTEXTS) return GARNET_AVD_ERR_INVALID_ARG;
+    if (in->count > 0u && !in->handles) return GARNET_AVD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&dp->dpLock);
+    /* Validate every handle before destroying any context to prevent partial teardown. */
+    for (uint32_t i = 0u; i < in->count; ++i) {
+        if (!in->handles[i]) continue;
+        if (!lookup_ctx_slot(dp, in->handles[i])) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_INVALID_ARG;
+        }
+    }
+
+    struct garnet_avd_private *priv = dp->owner;
+    for (uint32_t i = 0u; i < in->count; ++i) {
+        struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, in->handles[i]);
+        if (!ctx) continue;
+        if (ctx->active) {
+            void *backendDev = NULL;
+            if (priv_pin_active_device(priv, &backendDev)) {
+                if (priv->backend.destroy_context) {
+                    priv->backend.destroy_context(priv->backend.userCtx,
+                                                  backendDev,
+                                                  ctx->backendCtx);
+                }
+                priv_release_device(priv);
+            }
+            release_context_pools(ctx);
+            ctx->active = false;
+            ctx->hasOwnerThread = false;
+            ctx->backendCtx = NULL;
+            priv_release_device(priv);
+        }
+    }
+    pthread_mutex_unlock(&dp->dpLock);
+    return GARNET_AVD_OK;
+}
+
+static int32_t avd_get_buffer_pool_info(struct garnet_avd_data_path *dp,
+                                        struct garnet_avd_buffer_pool_info *io) {
+    if (!dp || !io) return GARNET_AVD_ERR_INVALID_ARG;
+    if (io->domain != GARNET_AVD_DOMAIN_DECODE &&
+        io->domain != GARNET_AVD_DOMAIN_GFX_POSTPROC &&
+        io->domain != GARNET_AVD_DOMAIN_POSTPROC &&
+        io->domain != GARNET_AVD_DOMAIN_ENCODE &&
+        io->domain != GARNET_AVD_DOMAIN_CHAIN) {
+        return GARNET_AVD_ERR_UNSUPPORTED;
+    }
+    if (io->subMode == 1u) return GARNET_AVD_ERR_UNSUPPORTED;
+    /* 6 output dwords at +0x1c..+0x33 matching AMDRadeonVADriver2 slot 5. */
+    if (io->domain == GARNET_AVD_DOMAIN_ENCODE) {
+        io->minBuffers = GARNET_AVD_ENC_POOL_INFO_DWORD0;
+        io->maxBuffers = GARNET_AVD_ENC_POOL_INFO_DWORD1;
+        io->reserved2[0] = 0u;
+        io->reserved2[1] = 0u;
+        io->maxBufferBytes = 0u;
+        io->alignment = 0u;
+    } else {
+        io->minBuffers = GARNET_AVD_POOL_INFO_DWORD0;
+        io->maxBuffers = GARNET_AVD_POOL_INFO_DWORD1;
+        io->reserved2[0] = 0u;
+        io->reserved2[1] = 0u;
+        io->maxBufferBytes = 0u;
+        io->alignment = GARNET_AVD_POOL_INFO_DWORD5;
+    }
+    return GARNET_AVD_OK;
+}
+
+static int32_t validate_buf_pool_alloc(const struct garnet_avd_buffer_pool_alloc *io, int *outIdx) {
+    if (!io || !io->outBufferPtrs) return GARNET_AVD_ERR_INVALID_ARG;
+    const int idx = pool_index_for_type(io->poolType);
+    if (idx < 0) return GARNET_AVD_ERR_INVALID_ARG;
+    if (io->bufferCount == 0u || io->bufferCount > GARNET_AVD_POOL_MAX_BUFFERS) {
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    if (io->bufferSize == 0u || io->bufferSize > GARNET_AVD_POOL_MAX_BYTES) {
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)io->bufferCount * (uint64_t)io->bufferSize > GARNET_AVD_POOL_MAX_TOTAL_BYTES) {
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    *outIdx = idx;
+    return GARNET_AVD_OK;
+}
+
+int32_t garnet_avd_allocate_context_buffer_pool(struct garnet_avd_data_path *dp,
+                                                void *mediaContext,
+                                                struct garnet_avd_buffer_pool_alloc *io) {
+    if (!dp || !mediaContext) return GARNET_AVD_ERR_INVALID_ARG;
+    int idx = -1;
+    const int32_t vrc = validate_buf_pool_alloc(io, &idx);
+    if (vrc != GARNET_AVD_OK) return vrc;
+
+    pthread_mutex_lock(&dp->dpLock);
+    struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, mediaContext);
+    if (!ctx || !ctx->active) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    const int32_t rc = alloc_into_pool_slot(&ctx->bufPools[idx], io);
+    pthread_mutex_unlock(&dp->dpLock);
+    return rc;
+}
+
+int32_t garnet_avd_free_context_buffer_pool(struct garnet_avd_data_path *dp,
+                                            void *mediaContext,
+                                            uint32_t poolType) {
+    if (!dp || !mediaContext) return GARNET_AVD_ERR_INVALID_ARG;
+    const int idx = pool_index_for_type(poolType);
+    if (idx < 0) return GARNET_AVD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&dp->dpLock);
+    struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, mediaContext);
+    if (!ctx || !ctx->active) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    release_buffer_pool_slot(&ctx->bufPools[idx]);
+    pthread_mutex_unlock(&dp->dpLock);
+    return GARNET_AVD_OK;
+}
+
+static int32_t avd_allocate_buffer_pool(struct garnet_avd_data_path *dp,
+                                        struct garnet_avd_buffer_pool_alloc *io) {
+    if (!dp) return GARNET_AVD_ERR_INVALID_ARG;
+    int idx = -1;
+    const int32_t vrc = validate_buf_pool_alloc(io, &idx);
+    if (vrc != GARNET_AVD_OK) return vrc;
+
+    pthread_mutex_lock(&dp->dpLock);
+    struct garnet_avd_media_ctx *ownerCtx = find_thread_pool_owner_locked(dp);
+    struct garnet_avd_pool_slot *slot =
+        ownerCtx ? &ownerCtx->bufPools[idx] : &dp->sharedBufPools[idx];
+    const int32_t rc = alloc_into_pool_slot(slot, io);
+    pthread_mutex_unlock(&dp->dpLock);
+    return rc;
+}
+
 static int32_t avd_free_buffer_pool(struct garnet_avd_data_path *dp, uint32_t poolType) {
     if (!dp) return GARNET_AVD_ERR_INVALID_ARG;
     const int idx = pool_index_for_type(poolType);
     if (idx < 0) return GARNET_AVD_ERR_INVALID_ARG;
-    release_buffer_pool_slot(&dp->bufPools[idx]);
+
+    pthread_mutex_lock(&dp->dpLock);
+    struct garnet_avd_media_ctx *ownerCtx = find_thread_pool_owner_locked(dp);
+    if (ownerCtx) {
+        if (ownerCtx->bufPools[idx].active) {
+            release_buffer_pool_slot(&ownerCtx->bufPools[idx]);
+        } else {
+            release_buffer_pool_slot(&dp->sharedBufPools[idx]);
+        }
+    } else if (dp->sharedBufPools[idx].active) {
+        release_buffer_pool_slot(&dp->sharedBufPools[idx]);
+    } else {
+        /* If this thread owns exactly one active context holding this pool type, release it. */
+        struct garnet_avd_media_ctx *match = NULL;
+        const pthread_t self = pthread_self();
+        for (uint32_t i = 0u; i < GARNET_AVD_MAX_CONTEXTS; ++i) {
+            struct garnet_avd_media_ctx *ctx = &dp->contexts[i];
+            if (ctx->active && ctx->hasOwnerThread && pthread_equal(ctx->ownerThread, self) &&
+                ctx->bufPools[idx].active) {
+                if (match) {
+                    match = NULL;
+                    break;
+                }
+                match = ctx;
+            }
+        }
+        if (match) release_buffer_pool_slot(&match->bufPools[idx]);
+    }
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -934,6 +1279,7 @@ static int32_t avd_allocate_surface_pool(struct garnet_avd_data_path *dp,
         }
     }
 
+    pthread_mutex_lock(&dp->dpLock);
     struct garnet_avd_surf_pool_slot *slot = &dp->surfPools[idx];
     if (slot->active) release_surf_pool_slot(slot);
 
@@ -950,6 +1296,7 @@ static int32_t avd_allocate_surface_pool(struct garnet_avd_data_path *dp,
                 *dstPtr = NULL;
             }
             release_surf_pool_slot(slot);
+            pthread_mutex_unlock(&dp->dpLock);
             return GARNET_AVD_ERR_ALLOC;
         }
         slot->buffers[i] = mem;
@@ -957,6 +1304,7 @@ static int32_t avd_allocate_surface_pool(struct garnet_avd_data_path *dp,
         *dstPtr = mem;
     }
     slot->active = true;
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -964,7 +1312,9 @@ static int32_t avd_free_surface_pool(struct garnet_avd_data_path *dp, uint32_t p
     if (!dp) return GARNET_AVD_ERR_INVALID_ARG;
     const int idx = surf_pool_index_for_type(poolType);
     if (idx < 0) return GARNET_AVD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&dp->dpLock);
     release_surf_pool_slot(&dp->surfPools[idx]);
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -977,54 +1327,80 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
     if (cmds->count > 0u && (!cmds->items || !outTokens->tokens)) {
         return GARNET_AVD_ERR_INVALID_ARG;
     }
+    if (cmds->count == 0u) return GARNET_AVD_OK;
 
     struct garnet_avd_private *priv = dp->owner;
+    pthread_mutex_lock(&dp->dpLock);
+
     /* Validate the entire batch (handles, chains, codecParams pool refs, and token capacity) before dispatching. */
     for (uint32_t i = 0u; i < cmds->count; ++i) {
         const struct garnet_avd_command *cmd = cmds->items[i];
-        if (!cmd || !cmd->mediaContext) return GARNET_AVD_ERR_INVALID_ARG;
-        if (cmd->dependencyCmd == cmd) return GARNET_AVD_ERR_INVALID_ARG;
+        if (!cmd || !cmd->mediaContext) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_INVALID_ARG;
+        }
+        if (cmd->dependencyCmd == cmd) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_INVALID_ARG;
+        }
         const enum garnet_avd_route route =
             garnet_avd_classify_route(cmd->domain, cmd->functionBit, priv->allowEncode);
-        if (route == GARNET_AVD_ROUTE_REJECT) return GARNET_AVD_ERR_UNSUPPORTED;
+        if (route == GARNET_AVD_ROUTE_REJECT) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_UNSUPPORTED;
+        }
         struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, cmd->mediaContext);
-        if (!ctx || !ctx->active) return GARNET_AVD_ERR_INVALID_ARG;
-        if (ctx->route != route) return GARNET_AVD_ERR_INVALID_ARG;
+        if (!ctx || !ctx->active || ctx->route != route) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_INVALID_ARG;
+        }
 
         if (cmd->chainedOutputCmd) {
             const struct garnet_avd_command *ch = cmd->chainedOutputCmd;
             if (ch == cmd || ch->chainedOutputCmd != NULL || !ch->mediaContext) {
+                pthread_mutex_unlock(&dp->dpLock);
                 return GARNET_AVD_ERR_INVALID_ARG;
             }
             const enum garnet_avd_route chRoute =
                 garnet_avd_classify_route(ch->domain, ch->functionBit, false);
-            if (chRoute != GARNET_AVD_ROUTE_NV12_POSTPROC) return GARNET_AVD_ERR_UNSUPPORTED;
+            if (chRoute != GARNET_AVD_ROUTE_NV12_POSTPROC) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_UNSUPPORTED;
+            }
             struct garnet_avd_media_ctx *chCtx = lookup_ctx_slot(dp, ch->mediaContext);
             if (!chCtx || !chCtx->active || chCtx->route != GARNET_AVD_ROUTE_NV12_POSTPROC) {
+                pthread_mutex_unlock(&dp->dpLock);
                 return GARNET_AVD_ERR_INVALID_ARG;
             }
         }
 
-        uint32_t poolType = 0u, poolIdx = 0u, bsOff = 0u, bsLen = 0u;
-        if (codec_params_pool_ref(route, cmd->codecParams, &poolType, &poolIdx, &bsOff, &bsLen)) {
-            const int pSlot = pool_index_for_type(poolType);
-            if (pSlot < 0 || !dp->bufPools[pSlot].active ||
-                poolIdx >= dp->bufPools[pSlot].bufferCount ||
-                !garnet_avd_validate_bitstream_window(bsOff, bsLen, dp->bufPools[pSlot].bufferSize, NULL, NULL)) {
+        const int32_t parseRc = parse_command_params_locked(dp, ctx, route, cmd, NULL);
+        if (parseRc != GARNET_AVD_OK) {
 #ifdef __APPLE__
-                const char *probeLog = getenv("GARNET_GVA_PROBE_LOG");
-                if (probeLog && strcmp(probeLog, "1") == 0) {
-                    fprintf(stderr,
-                            "garnet-va-gva: probe invalid pool ref route=%u poolType=0x%x poolIdx=%u off=%u len=%u\n",
-                            (unsigned)route, poolType, poolIdx, bsOff, bsLen);
-                }
-#endif
-                return GARNET_AVD_ERR_INVALID_ARG;
+            const char *probeLog = getenv("GARNET_GVA_PROBE_LOG");
+            if (probeLog && strcmp(probeLog, "1") == 0) {
+                fprintf(stderr, "garnet-va-gva: invalid codecParams route=%u rc=%d\n",
+                        (unsigned)route, parseRc);
             }
+#endif
+            pthread_mutex_unlock(&dp->dpLock);
+            return parseRc;
         }
     }
-    if (cmds->count > count_free_token_slots(dp)) return GARNET_AVD_ERR_UNAVAILABLE;
-    if (cmds->count > 0u && !priv->backend.submit_command) return GARNET_AVD_ERR_UNSUPPORTED;
+    if (cmds->count > count_free_token_slots(dp)) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_UNAVAILABLE;
+    }
+    if (!priv->backend.submit_command) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_UNSUPPORTED;
+    }
+
+    void *backendDev = NULL;
+    if (!priv_pin_active_device(priv, &backendDev)) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
 
     for (uint32_t i = 0u; i < cmds->count; ++i) {
         const struct garnet_avd_command *cmd = cmds->items[i];
@@ -1032,51 +1408,42 @@ static int32_t avd_schedule_commands(struct garnet_avd_data_path *dp,
             garnet_avd_classify_route(cmd->domain, cmd->functionBit, priv->allowEncode);
         struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, cmd->mediaContext);
 
-        const void *bitstreamData = NULL;
-        uint32_t bitstreamOffset = 0u;
-        uint32_t bitstreamBytes = 0u;
-        uint32_t poolType = 0u, poolIdx = 0u, bsOff = 0u, bsLen = 0u;
-        const bool hasPoolRef =
-            codec_params_pool_ref(route, cmd->codecParams, &poolType, &poolIdx, &bsOff, &bsLen);
-        if (hasPoolRef) {
-            const int pSlot = pool_index_for_type(poolType);
-            garnet_avd_validate_bitstream_window(bsOff, bsLen, dp->bufPools[pSlot].bufferSize,
-                                                 &bitstreamOffset, &bitstreamBytes);
-            bitstreamData = (const uint8_t *)dp->bufPools[pSlot].buffers[poolIdx] + bitstreamOffset;
+        struct garnet_va_gva_submit_desc sdesc;
+        const int32_t parseRc = parse_command_params_locked(dp, ctx, route, cmd, &sdesc);
+        if (parseRc != GARNET_AVD_OK) {
+            for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
+            priv_release_device(priv);
+            pthread_mutex_unlock(&dp->dpLock);
+            return parseRc;
         }
-
-        struct garnet_va_gva_submit_desc sdesc = {
-            .route = route,
-            .backendContext = ctx->backendCtx,
-            .codecParams = cmd->codecParams,
-            .chainedOutput = cmd->chainedOutputCmd,
-            .bitstreamData = bitstreamData,
-            .bitstreamOffset = bitstreamOffset,
-            .bitstreamBytes = bitstreamBytes,
-            .poolType = poolType,
-            .poolIndex = poolIdx,
-            .hasPoolRef = hasPoolRef,
-        };
         uint64_t fence = 0ull;
         const int32_t rc = priv->backend.submit_command(priv->backend.userCtx,
-                                                        priv->backendDev,
+                                                        backendDev,
                                                         &sdesc,
                                                         &fence);
         if (rc != GARNET_AVD_OK) {
             for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
+            priv_release_device(priv);
+            pthread_mutex_unlock(&dp->dpLock);
             return rc;
         }
 
         struct garnet_avd_cmd_token *tok = alloc_token_slot(dp);
         if (!tok) {
             for (uint32_t j = i; j < cmds->count; ++j) outTokens->tokens[j] = NULL;
+            priv_release_device(priv);
+            pthread_mutex_unlock(&dp->dpLock);
             return GARNET_AVD_ERR_UNAVAILABLE;
         }
         tok->active = true;
+        tok->querying = false;
         tok->fence = fence;
         tok->route = route;
+        priv_pin_active_device(priv, NULL);
         outTokens->tokens[i] = tok;
     }
+    priv_release_device(priv);
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -1085,38 +1452,82 @@ static int32_t avd_query_command_completion(struct garnet_avd_data_path *dp,
     if (!dp || !io || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
     if (io->count > GARNET_AVD_MAX_TOKENS) return GARNET_AVD_ERR_INVALID_ARG;
     if (io->count > 0u && !io->items) return GARNET_AVD_ERR_INVALID_ARG;
-
-    /* Validate all tokens and reject duplicate entries before querying or retiring any token. */
-    for (uint32_t i = 0u; i < io->count; ++i) {
-        struct garnet_avd_cmd_token *tok = lookup_token_slot(dp, io->items[i].token);
-        if (!tok || !tok->active) return GARNET_AVD_ERR_INVALID_ARG;
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (io->items[j].token == io->items[i].token) return GARNET_AVD_ERR_INVALID_ARG;
-        }
-    }
+    if (io->count == 0u) return GARNET_AVD_OK;
 
     struct garnet_avd_private *priv = dp->owner;
+    struct {
+        struct garnet_avd_cmd_token *tok;
+        uint64_t fence;
+        bool wait;
+        uint32_t status;
+        uint32_t detail;
+    } pending[GARNET_AVD_MAX_TOKENS];
+
+    pthread_mutex_lock(&dp->dpLock);
+    /* Validate all tokens and reject duplicate or concurrently-queried entries before dispatching. */
     for (uint32_t i = 0u; i < io->count; ++i) {
-        struct garnet_avd_command_query *q = &io->items[i];
-        struct garnet_avd_cmd_token *tok = lookup_token_slot(dp, q->token);
-        if (!priv->backend.query_fence) {
-            q->outStatus = GARNET_AVD_CMD_STATUS_FAILED;
-            q->outDetail = 4u;
-            return GARNET_AVD_ERR_UNSUPPORTED;
+        struct garnet_avd_cmd_token *tok = lookup_token_slot(dp, io->items[i].token);
+        if (!tok || !tok->active || tok->querying) {
+            pthread_mutex_unlock(&dp->dpLock);
+            return GARNET_AVD_ERR_INVALID_ARG;
         }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (io->items[j].token == io->items[i].token) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_INVALID_ARG;
+            }
+        }
+        pending[i].tok = tok;
+        pending[i].fence = tok->fence;
+        pending[i].wait = (io->items[i].waitMode != 0u);
+        pending[i].status = GARNET_AVD_CMD_STATUS_FAILED;
+        pending[i].detail = 4u;
+    }
+
+    if (!priv->backend.query_fence) {
+        io->items[0].outStatus = GARNET_AVD_CMD_STATUS_FAILED;
+        io->items[0].outDetail = 4u;
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_UNSUPPORTED;
+    }
+
+    void *backendDev = NULL;
+    if (!priv_pin_active_device(priv, &backendDev)) {
+        pthread_mutex_unlock(&dp->dpLock);
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
+
+    for (uint32_t i = 0u; i < io->count; ++i) {
+        pending[i].tok->querying = true;
+    }
+    /* Release dpLock while waiting on GPU fences so sibling contexts proceed concurrently. */
+    pthread_mutex_unlock(&dp->dpLock);
+
+    for (uint32_t i = 0u; i < io->count; ++i) {
         uint32_t status = GARNET_AVD_CMD_STATUS_FAILED;
         const int32_t rc = priv->backend.query_fence(priv->backend.userCtx,
-                                                     priv->backendDev,
-                                                     tok->fence,
-                                                     q->waitMode != 0u,
+                                                     backendDev,
+                                                     pending[i].fence,
+                                                     pending[i].wait,
                                                      &status);
-        q->outStatus = (rc == GARNET_AVD_OK) ? status : GARNET_AVD_CMD_STATUS_FAILED;
-        q->outDetail = (q->outStatus == GARNET_AVD_CMD_STATUS_COMPLETE) ? 0u : 4u;
-        if (q->outStatus == GARNET_AVD_CMD_STATUS_COMPLETE ||
-            q->outStatus == GARNET_AVD_CMD_STATUS_FAILED) {
-            tok->active = false;
+        pending[i].status = (rc == GARNET_AVD_OK) ? status : GARNET_AVD_CMD_STATUS_FAILED;
+        pending[i].detail = (pending[i].status == GARNET_AVD_CMD_STATUS_COMPLETE) ? 0u : 4u;
+    }
+
+    pthread_mutex_lock(&dp->dpLock);
+    for (uint32_t i = 0u; i < io->count; ++i) {
+        io->items[i].outStatus = pending[i].status;
+        io->items[i].outDetail = pending[i].detail;
+        pending[i].tok->querying = false;
+        if ((pending[i].status == GARNET_AVD_CMD_STATUS_COMPLETE ||
+             pending[i].status == GARNET_AVD_CMD_STATUS_FAILED) &&
+            pending[i].tok->active) {
+            pending[i].tok->active = false;
+            priv_release_device(priv);
         }
     }
+    priv_release_device(priv);
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -1124,18 +1535,24 @@ static int32_t avd_set_function_parameter(struct garnet_avd_data_path *dp,
                                           const struct garnet_avd_function_param_list *in) {
     if (!dp || !in || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
     if (in->count > 0u && !in->items) return GARNET_AVD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&dp->dpLock);
     for (uint32_t i = 0u; i < in->count; ++i) {
         const struct garnet_avd_function_param *p = &in->items[i];
         const enum garnet_avd_route route =
             garnet_avd_classify_route(p->domain, p->functionBit, dp->owner->allowEncode);
         if (route == GARNET_AVD_ROUTE_REJECT) {
+            pthread_mutex_unlock(&dp->dpLock);
             return GARNET_AVD_ERR_UNSUPPORTED;
         }
         if (p->mediaContext) {
             struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, p->mediaContext);
-            if (!ctx || !ctx->active || ctx->route != route) return GARNET_AVD_ERR_INVALID_ARG;
+            if (!ctx || !ctx->active || ctx->route != route) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_INVALID_ARG;
+            }
         }
     }
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -1143,36 +1560,37 @@ static int32_t avd_get_function_parameter(struct garnet_avd_data_path *dp,
                                           struct garnet_avd_function_param_list *io) {
     if (!dp || !io || !dp->owner) return GARNET_AVD_ERR_INVALID_ARG;
     if (io->count > 0u && !io->items) return GARNET_AVD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&dp->dpLock);
     for (uint32_t i = 0u; i < io->count; ++i) {
         struct garnet_avd_function_param *p = &io->items[i];
-        if (p->paramTag != GARNET_AVD_FPARAM_CAPS) {
-            return GARNET_AVD_ERR_UNSUPPORTED;
-        }
         const enum garnet_avd_route route =
             garnet_avd_classify_route(p->domain, p->functionBit, dp->owner->allowEncode);
-        if (route != GARNET_AVD_ROUTE_H264_DECODE &&
-            route != GARNET_AVD_ROUTE_HEVC_DECODE &&
-            route != GARNET_AVD_ROUTE_H264_ENCODE &&
-            route != GARNET_AVD_ROUTE_HEVC_ENCODE) {
+        if (route == GARNET_AVD_ROUTE_REJECT) {
+            pthread_mutex_unlock(&dp->dpLock);
             return GARNET_AVD_ERR_UNSUPPORTED;
         }
         if (p->mediaContext) {
             struct garnet_avd_media_ctx *ctx = lookup_ctx_slot(dp, p->mediaContext);
-            if (!ctx || !ctx->active || ctx->route != route) return GARNET_AVD_ERR_INVALID_ARG;
+            if (!ctx || !ctx->active || ctx->route != route) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_INVALID_ARG;
+            }
         }
-        if (!p->paramData) return GARNET_AVD_ERR_INVALID_ARG;
-        struct garnet_avd_codec_caps caps;
-        if (!garnet_avd_codec_caps_for_route(route, &caps)) return GARNET_AVD_ERR_UNSUPPORTED;
-        /* Matches AMDRadeonVADriver2 slot 14 (0x1c-byte codec capability payload). */
-        uint32_t *out = (uint32_t *)p->paramData;
-        out[0] = caps.minWidth;
-        out[1] = caps.minHeight;
-        out[2] = caps.maxWidth;
-        out[3] = caps.maxHeight;
-        out[4] = caps.maxBitDepth;
-        out[5] = caps.maxLevel;
-        out[6] = caps.profileMask;
+        /* AMDRadeonVADriver2 slot 14 populates 0x1c-byte tile/canvas alignment only for decode + tag 0x0b. */
+        if (p->domain == GARNET_AVD_DOMAIN_DECODE && p->paramTag == GARNET_AVD_FPARAM_CAPS) {
+            if (!p->paramData) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_INVALID_ARG;
+            }
+            struct garnet_avd_tile_caps tileCaps;
+            if (!garnet_avd_tile_caps_for_route(route, &tileCaps)) {
+                pthread_mutex_unlock(&dp->dpLock);
+                return GARNET_AVD_ERR_UNSUPPORTED;
+            }
+            memcpy(p->paramData, &tileCaps, sizeof(tileCaps));
+        }
     }
+    pthread_mutex_unlock(&dp->dpLock);
     return GARNET_AVD_OK;
 }
 
@@ -1234,12 +1652,6 @@ int32_t AVD_CreateAVDAccelerator(struct garnet_avd_accelerator **outAccelerator,
         return GARNET_AVD_ERR_UNSUPPORTED;
     }
 
-    void *backendDev = NULL;
-    if (backend.open_device) {
-        const int32_t rc = backend.open_device(backend.userCtx, service, &backendDev);
-        if (rc != GARNET_AVD_OK) return rc;
-    }
-
     struct garnet_avd_accelerator *accel =
         (struct garnet_avd_accelerator *)calloc(1, sizeof(*accel));
     struct garnet_avd_private *priv =
@@ -1247,9 +1659,12 @@ int32_t AVD_CreateAVDAccelerator(struct garnet_avd_accelerator **outAccelerator,
     if (!accel || !priv) {
         free(accel);
         free(priv);
-        if (backend.close_device && backendDev) {
-            backend.close_device(backend.userCtx, backendDev);
-        }
+        return GARNET_AVD_ERR_ALLOC;
+    }
+
+    if (pthread_mutex_init(&priv->devLock, NULL) != 0) {
+        free(accel);
+        free(priv);
         return GARNET_AVD_ERR_ALLOC;
     }
 
@@ -1257,7 +1672,8 @@ int32_t AVD_CreateAVDAccelerator(struct garnet_avd_accelerator **outAccelerator,
     priv->service = service;
     priv->rendererId = rendererId;
     priv->allowEncode = allowEncode;
-    priv->backendDev = backendDev;
+    priv->activeDeviceRefs = 0u;
+    priv->backendDev = NULL;
     init_caps_table(priv);
 
     accel->driverPrivate = priv;
@@ -1294,9 +1710,15 @@ int32_t AVD_DestroyAVDAccelerator(struct garnet_avd_accelerator *accelerator) {
     if (!accelerator) return GARNET_AVD_OK;
     struct garnet_avd_private *priv = (struct garnet_avd_private *)accelerator->driverPrivate;
     if (priv) {
-        if (priv->backend.close_device && priv->backendDev) {
-            priv->backend.close_device(priv->backend.userCtx, priv->backendDev);
+        pthread_mutex_lock(&priv->devLock);
+        void *dev = priv->backendDev;
+        priv->backendDev = NULL;
+        priv->activeDeviceRefs = 0u;
+        pthread_mutex_unlock(&priv->devLock);
+        if (priv->backend.close_device && dev) {
+            priv->backend.close_device(priv->backend.userCtx, dev);
         }
+        pthread_mutex_destroy(&priv->devLock);
         free(priv);
     }
     free(accelerator);

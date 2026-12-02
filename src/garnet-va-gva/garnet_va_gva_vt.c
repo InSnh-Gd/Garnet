@@ -1,0 +1,861 @@
+#include "garnet_va_gva_bridge.h"
+
+#ifdef __APPLE__
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#ifdef GARNET_VA_GVA_WITH_VT
+#include <IOSurface/IOSurface.h>
+#include "../garnet-vt/garnet_vt_device.h"
+#include "../garnet-vt/garnet_vt_engine.h"
+#include "../garnet-vt/garnet_vt_iosurface.h"
+
+#define GARNET_VT_FOURCC_AVC1           0x61766331u /* 'avc1' */
+#define GARNET_VT_FOURCC_HVC1           0x68766331u /* 'hvc1' */
+#define GARNET_VT_WAIT_TIMEOUT_NS       2000000000ull
+#define GARNET_VT_FENCE_TABLE_SLOTS     128u
+
+enum garnet_apple_fence_state {
+    GARNET_APPLE_FENCE_FREE = 0,
+    GARNET_APPLE_FENCE_PENDING = 1,
+    GARNET_APPLE_FENCE_RETIRED_OK = 2,
+    GARNET_APPLE_FENCE_RETIRED_ERR = 3,
+};
+
+struct garnet_apple_ctx;
+
+struct garnet_apple_fence_entry {
+    enum garnet_apple_fence_state state;
+    uint64_t avdFence;
+    struct garnet_apple_ctx *ownerCtx;
+    uint64_t engineFence;
+    bool isEncode;
+    uint32_t *encodeOutBytesDst;
+    uint32_t *encodeFeedbackBitsDst;
+};
+
+struct garnet_apple_vt_dev {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    struct garnet_vt_shared_device *decodeShared;
+    struct garnet_vt_shared_device *encodeShared;
+    uint32_t decodeRefs;
+    uint32_t encodeRefs;
+    uint64_t nextAvdFence;
+    struct garnet_apple_fence_entry fences[GARNET_VT_FENCE_TABLE_SLOTS];
+};
+
+struct garnet_apple_ctx {
+    struct garnet_va_gva_context_desc desc;
+    struct garnet_apple_vt_dev *dev;
+    pthread_mutex_t engineLock;
+    struct garnet_vt_decode_engine *decodeEngine;
+    struct garnet_vt_encode_engine *encodeEngine;
+    uint32_t queryInFlight;
+    bool destroying;
+    bool holdsDecodeRef;
+    bool holdsEncodeRef;
+};
+
+static struct garnet_vt_surface_ops garnet_apple_iosurface_ops(void) {
+    struct garnet_vt_surface_ops ops = {
+        .retain = garnet_vt_retain_iosurface,
+        .release = garnet_vt_release_iosurface,
+        .lockSurface = garnet_vt_lock_iosurface,
+        .unlockSurface = garnet_vt_unlock_iosurface,
+    };
+    return ops;
+}
+
+static int32_t vt_dev_retain_decode_locked(struct garnet_apple_vt_dev *dev,
+                                           struct garnet_vt_device **outDevice) {
+    bool newlyAcquired = false;
+    if (!dev->decodeShared) {
+        VkResult vr = garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                                      true,
+                                                      NULL,
+                                                      NULL,
+                                                      &dev->decodeShared);
+        if (vr != VK_SUCCESS || !dev->decodeShared) return GARNET_AVD_ERR_CONTEXT_FAIL;
+        newlyAcquired = true;
+    }
+    struct garnet_vt_device *vtDev = garnet_vt_shared_device_get(dev->decodeShared);
+    if (!vtDev) {
+        if (newlyAcquired) {
+            garnet_vt_release_shared_device(dev->decodeShared);
+            dev->decodeShared = NULL;
+        }
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
+    dev->decodeRefs++;
+    *outDevice = vtDev;
+    return GARNET_AVD_OK;
+}
+
+static void vt_dev_release_decode_locked(struct garnet_apple_vt_dev *dev) {
+    if (dev->decodeRefs > 0u) {
+        dev->decodeRefs--;
+        if (dev->decodeRefs == 0u && dev->decodeShared) {
+            garnet_vt_release_shared_device(dev->decodeShared);
+            dev->decodeShared = NULL;
+        }
+    }
+}
+
+static int32_t vt_dev_retain_encode_locked(struct garnet_apple_vt_dev *dev,
+                                           struct garnet_vt_device **outDevice) {
+    bool newlyAcquired = false;
+    if (!dev->encodeShared) {
+        VkResult vr = garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                                      true,
+                                                      NULL,
+                                                      NULL,
+                                                      &dev->encodeShared);
+        if (vr != VK_SUCCESS || !dev->encodeShared) return GARNET_AVD_ERR_CONTEXT_FAIL;
+        newlyAcquired = true;
+    }
+    struct garnet_vt_device *vtDev = garnet_vt_shared_device_get(dev->encodeShared);
+    if (!vtDev) {
+        if (newlyAcquired) {
+            garnet_vt_release_shared_device(dev->encodeShared);
+            dev->encodeShared = NULL;
+        }
+        return GARNET_AVD_ERR_CONTEXT_FAIL;
+    }
+    dev->encodeRefs++;
+    *outDevice = vtDev;
+    return GARNET_AVD_OK;
+}
+
+static void vt_dev_release_encode_locked(struct garnet_apple_vt_dev *dev) {
+    if (dev->encodeRefs > 0u) {
+        dev->encodeRefs--;
+        if (dev->encodeRefs == 0u && dev->encodeShared) {
+            garnet_vt_release_shared_device(dev->encodeShared);
+            dev->encodeShared = NULL;
+        }
+    }
+}
+
+static struct garnet_apple_fence_entry *vt_dev_alloc_fence_locked(struct garnet_apple_vt_dev *dev,
+                                                                  uint64_t *outAvdFence) {
+    for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+        if (dev->fences[i].state == GARNET_APPLE_FENCE_FREE) {
+            dev->nextAvdFence++;
+            if (dev->nextAvdFence == 0ull) dev->nextAvdFence = 1ull;
+            *outAvdFence = dev->nextAvdFence;
+            memset(&dev->fences[i], 0, sizeof(dev->fences[i]));
+            dev->fences[i].avdFence = *outAvdFence;
+            return &dev->fences[i];
+        }
+    }
+    return NULL;
+}
+
+static struct garnet_apple_fence_entry *vt_dev_find_fence_locked(struct garnet_apple_vt_dev *dev,
+                                                                 uint64_t avdFence) {
+    if (avdFence == 0ull) return NULL;
+    for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+        if (dev->fences[i].state != GARNET_APPLE_FENCE_FREE &&
+            dev->fences[i].avdFence == avdFence) {
+            return &dev->fences[i];
+        }
+    }
+    return NULL;
+}
+
+static IOSurfaceRef resolve_iosurface_target(uint32_t surfaceId, void *surfaceRef, bool *outOwned) {
+    *outOwned = false;
+    if (surfaceRef) {
+        uintptr_t probeWord = 0u;
+        if (!garnet_avd_safe_read(surfaceRef, &probeWord, sizeof(probeWord))) {
+            return NULL;
+        }
+        if (CFGetTypeID((CFTypeRef)surfaceRef) != IOSurfaceGetTypeID()) {
+            return NULL;
+        }
+        CFRetain((CFTypeRef)surfaceRef);
+        *outOwned = true;
+        return (IOSurfaceRef)surfaceRef;
+    }
+    if (surfaceId != 0u) {
+        IOSurfaceRef surf = IOSurfaceLookup(surfaceId);
+        if (surf) *outOwned = true;
+        return surf;
+    }
+    return NULL;
+}
+
+static pthread_once_t g_xpc_enc_reg_once = PTHREAD_ONCE_INIT;
+static void garnet_va_gva_register_xpc_encoders_once(void) {
+    const char *prog = getprogname();
+    if (!prog || strncmp(prog, "VTEncoderXPCSer", 15u) != 0) return;
+    (void)garnet_vt_register_encoders_v1();
+}
+#endif /* GARNET_VA_GVA_WITH_VT */
+
+static bool garnet_apple_read_u32_prop(io_service_t svc, CFStringRef key, uint32_t *out) {
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+    if (!prop) return false;
+    bool ok = false;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int32_t v = 0;
+        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &v)) {
+            *out = (uint32_t)v;
+            ok = true;
+        }
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID() &&
+               CFDataGetLength((CFDataRef)prop) >= (CFIndex)sizeof(uint32_t)) {
+        uint32_t v = 0;
+        CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, (CFIndex)sizeof(uint32_t)), (UInt8 *)&v);
+        *out = v;
+        ok = true;
+    }
+    CFRelease(prop);
+    return ok;
+}
+
+static bool garnet_apple_probe_kernel(io_service_t svc, struct garnet_gva_probe_state *st) {
+    if (geteuid() < RDNA4G_APP_MIN_EUID) return false;
+
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = KERN_FAILURE;
+    for (int tries = 0;; ++tries) {
+        kr = IOServiceOpen(svc, mach_task_self(), RDNA4G_UC_TYPE, &conn);
+        if (!rdna4g_probe_retry((uint32_t)kr, tries)) break;
+        usleep(10000);
+    }
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+        return false;
+    }
+
+    uint64_t helloIn[2] = { 1ull, RDNA4G_HELLO_F_MINOR };
+    uint64_t helloOut[4] = { 0, 0, 0, 0 };
+    uint32_t helloOutCnt = 4u;
+    kr = IOConnectCallScalarMethod(conn, RDNA4G_SEL_HELLO,
+                                   helloIn, 2u, helloOut, &helloOutCnt);
+    if (kr != KERN_SUCCESS) {
+        IOServiceClose(conn);
+        return false;
+    }
+
+    uint8_t info[RDNA4G_INFO_SIZE];
+    memset(info, 0, sizeof(info));
+    size_t infoLen = sizeof(info);
+    kr = IOConnectCallStructMethod(conn, RDNA4G_SEL_QUERYINFO, NULL, 0, info, &infoLen);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS || infoLen < RDNA4G_INFO_SIZE) return false;
+
+    memcpy(&st->infoFlags, info + RDNA4G_INFO_FLAGS_OFF, sizeof(st->infoFlags));
+    memcpy(&st->abiMinor, info + RDNA4G_INFO_MINOR_OFF, sizeof(st->abiMinor));
+    memcpy(&st->budgetFlags, info + RDNA4G_INFO_BUDGET_OFF, sizeof(st->budgetFlags));
+    return true;
+}
+
+static bool garnet_apple_probe(void *userCtx,
+                               uint32_t service,
+                               struct garnet_gva_probe_state *outState,
+                               uint32_t *outRendererId,
+                               bool *outAllowEncode) {
+    (void)userCtx;
+    if (!outState || !outRendererId || !outAllowEncode || service == IO_OBJECT_NULL) return false;
+    memset(outState, 0, sizeof(*outState));
+    *outRendererId = 0u;
+    *outAllowEncode = false;
+
+    char verBuf[64];
+    size_t verLen = sizeof(verBuf) - 1u;
+    memset(verBuf, 0, sizeof(verBuf));
+    if (sysctlbyname("kern.osproductversion", verBuf, &verLen, NULL, 0) != 0) return false;
+    verBuf[sizeof(verBuf) - 1u] = '\0';
+    outState->os = garnet_gva_parse_os_version(verBuf);
+
+    const char *noVt = getenv("GARNET_NO_VT");
+    outState->vtDisabled = (noVt && strcmp(noVt, "1") == 0);
+
+    CFTypeRef bundleName = IORegistryEntryCreateCFProperty((io_service_t)service,
+                                                           CFSTR("IODVDBundleName"),
+                                                           kCFAllocatorDefault, 0);
+    if (!bundleName) return false;
+    bool bundleMatch = (CFGetTypeID(bundleName) == CFStringGetTypeID() &&
+                        CFStringCompare((CFStringRef)bundleName, CFSTR("GarnetVADriver"), 0) == kCFCompareEqualTo);
+    CFRelease(bundleName);
+    if (!bundleMatch) return false;
+
+    uint32_t rendererId = 0u;
+    if (!garnet_apple_read_u32_prop((io_service_t)service, CFSTR("IOVARendererID"), &rendererId)) {
+        return false;
+    }
+
+    if (!garnet_apple_probe_kernel((io_service_t)service, outState)) return false;
+
+    outState->gvaOptIn = true;
+    outState->bundleVerified = true;
+    outState->resolvedSymbols = GARNET_GVA_SYM_REQUIRED_DECODE;
+    outState->expectedStructBytes = GARNET_AVD_ACCELERATOR_BYTES;
+    outState->observedStructBytes = sizeof(struct garnet_avd_accelerator);
+    *outRendererId = rendererId;
+
+    CFTypeRef encProp = IORegistryEntryCreateCFProperty((io_service_t)service,
+                                                        CFSTR("IOGVAHEVCEncode"),
+                                                        kCFAllocatorDefault, 0);
+    if (encProp) {
+        if (CFGetTypeID(encProp) == CFStringGetTypeID()) {
+            *outAllowEncode = CFStringGetIntValue((CFStringRef)encProp) > 0;
+        } else if (CFGetTypeID(encProp) == CFBooleanGetTypeID()) {
+            *outAllowEncode = CFBooleanGetValue((CFBooleanRef)encProp);
+        } else if (CFGetTypeID(encProp) == CFNumberGetTypeID()) {
+            int32_t v = 0;
+            *outAllowEncode = CFNumberGetValue((CFNumberRef)encProp, kCFNumberSInt32Type, &v) && v != 0;
+        }
+        CFRelease(encProp);
+    }
+    if (!*outAllowEncode) {
+        CFTypeRef h264EncCaps = IORegistryEntryCreateCFProperty((io_service_t)service,
+                                                                CFSTR("IOGVAH264EncodeCapabilities"),
+                                                                kCFAllocatorDefault, 0);
+        if (h264EncCaps) {
+            *outAllowEncode = (CFGetTypeID(h264EncCaps) == CFDictionaryGetTypeID());
+            CFRelease(h264EncCaps);
+        }
+    }
+#ifdef GARNET_VA_GVA_WITH_VT
+    /* Idempotent registration when AppleGVA connects inside VTEncoderXPCService*. */
+    pthread_once(&g_xpc_enc_reg_once, garnet_va_gva_register_xpc_encoders_once);
+#endif
+    return true;
+}
+
+static int32_t garnet_apple_open_device(void *userCtx, uint32_t service, void **outDev) {
+    (void)userCtx;
+    (void)service;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev =
+        (struct garnet_apple_vt_dev *)calloc(1, sizeof(*dev));
+    if (!dev) return GARNET_AVD_ERR_ALLOC;
+    if (pthread_mutex_init(&dev->lock, NULL) != 0) {
+        free(dev);
+        return GARNET_AVD_ERR_ALLOC;
+    }
+    if (pthread_cond_init(&dev->cond, NULL) != 0) {
+        pthread_mutex_destroy(&dev->lock);
+        free(dev);
+        return GARNET_AVD_ERR_ALLOC;
+    }
+    *outDev = dev;
+    return GARNET_AVD_OK;
+#else
+    *outDev = NULL;
+    return GARNET_AVD_ERR_UNSUPPORTED;
+#endif
+}
+
+static void garnet_apple_close_device(void *userCtx, void *devPtr) {
+    (void)userCtx;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    if (!dev) return;
+    pthread_mutex_lock(&dev->lock);
+    if (dev->decodeShared) {
+        garnet_vt_release_shared_device(dev->decodeShared);
+        dev->decodeShared = NULL;
+    }
+    if (dev->encodeShared) {
+        garnet_vt_release_shared_device(dev->encodeShared);
+        dev->encodeShared = NULL;
+    }
+    dev->decodeRefs = 0u;
+    dev->encodeRefs = 0u;
+    pthread_mutex_unlock(&dev->lock);
+    pthread_cond_destroy(&dev->cond);
+    pthread_mutex_destroy(&dev->lock);
+    free(dev);
+#else
+    (void)devPtr;
+#endif
+}
+
+static int32_t garnet_apple_create_context(void *userCtx,
+                                           void *devPtr,
+                                           const struct garnet_va_gva_context_desc *desc,
+                                           void **outCtx) {
+    (void)userCtx;
+    if (!desc || !outCtx) return GARNET_AVD_ERR_INVALID_ARG;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    if (!dev) return GARNET_AVD_ERR_CONTEXT_FAIL;
+
+    struct garnet_apple_ctx *ctx = (struct garnet_apple_ctx *)calloc(1, sizeof(*ctx));
+    if (!ctx) return GARNET_AVD_ERR_ALLOC;
+    if (pthread_mutex_init(&ctx->engineLock, NULL) != 0) {
+        free(ctx);
+        return GARNET_AVD_ERR_ALLOC;
+    }
+    ctx->desc = *desc;
+    ctx->dev = dev;
+
+    if (desc->route == GARNET_AVD_ROUTE_H264_DECODE ||
+        desc->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+        struct garnet_vt_device *vtDev = NULL;
+        pthread_mutex_lock(&dev->lock);
+        const int32_t rc = vt_dev_retain_decode_locked(dev, &vtDev);
+        pthread_mutex_unlock(&dev->lock);
+        if (rc != GARNET_AVD_OK) {
+            pthread_mutex_destroy(&ctx->engineLock);
+            free(ctx);
+            return rc;
+        }
+        ctx->holdsDecodeRef = true;
+
+        struct garnet_vt_decode_config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.fourcc = (desc->route == GARNET_AVD_ROUTE_H264_DECODE)
+                         ? GARNET_VT_FOURCC_AVC1
+                         : GARNET_VT_FOURCC_HVC1;
+        cfg.width = desc->width;
+        cfg.height = desc->height;
+        cfg.bitDepth = desc->bitDepth;
+        cfg.fullRange = (desc->dstFourCC == GARNET_AVD_FOURCC_420F ||
+                         desc->dstFourCC == GARNET_AVD_FOURCC_XF20);
+        cfg.surfaceOps = garnet_apple_iosurface_ops();
+        const VkResult vr = garnet_vt_decode_engine_create(vtDev, &cfg, &ctx->decodeEngine);
+        if (vr != VK_SUCCESS || !ctx->decodeEngine) {
+            pthread_mutex_lock(&dev->lock);
+            vt_dev_release_decode_locked(dev);
+            pthread_mutex_unlock(&dev->lock);
+            pthread_mutex_destroy(&ctx->engineLock);
+            free(ctx);
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
+    } else if (desc->route == GARNET_AVD_ROUTE_H264_ENCODE ||
+               desc->route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
+        struct garnet_vt_device *vtDev = NULL;
+        pthread_mutex_lock(&dev->lock);
+        const int32_t rc = vt_dev_retain_encode_locked(dev, &vtDev);
+        pthread_mutex_unlock(&dev->lock);
+        if (rc != GARNET_AVD_OK) {
+            pthread_mutex_destroy(&ctx->engineLock);
+            free(ctx);
+            return rc;
+        }
+        ctx->holdsEncodeRef = true;
+
+        struct garnet_vt_encode_config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.fourcc = (desc->route == GARNET_AVD_ROUTE_H264_ENCODE)
+                         ? GARNET_VT_FOURCC_AVC1
+                         : GARNET_VT_FOURCC_HVC1;
+        cfg.width = desc->width;
+        cfg.height = desc->height;
+        cfg.bitDepth = desc->bitDepth;
+        cfg.inputFormat = (desc->bitDepth == 10u)
+                              ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+                              : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        cfg.fullRange = (desc->srcFourCC == GARNET_AVD_FOURCC_420F ||
+                         desc->srcFourCC == GARNET_AVD_FOURCC_XF20);
+        cfg.fpsNumerator = 30u;
+        cfg.fpsDenominator = 1u;
+        cfg.qp = 26;
+        cfg.h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
+        cfg.color.fullRange = cfg.fullRange;
+        cfg.surfaceOps = garnet_apple_iosurface_ops();
+        const VkResult vr = garnet_vt_encode_engine_create(vtDev, &cfg, &ctx->encodeEngine);
+        if (vr != VK_SUCCESS || !ctx->encodeEngine) {
+            pthread_mutex_lock(&dev->lock);
+            vt_dev_release_encode_locked(dev);
+            pthread_mutex_unlock(&dev->lock);
+            pthread_mutex_destroy(&ctx->engineLock);
+            free(ctx);
+            return GARNET_AVD_ERR_CONTEXT_FAIL;
+        }
+    }
+
+    *outCtx = ctx;
+    return GARNET_AVD_OK;
+#else
+    (void)devPtr;
+    *outCtx = NULL;
+    return GARNET_AVD_ERR_UNSUPPORTED;
+#endif
+}
+
+static void garnet_apple_destroy_context(void *userCtx, void *devPtr, void *ctxPtr) {
+    (void)userCtx;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    struct garnet_apple_ctx *ctx = (struct garnet_apple_ctx *)ctxPtr;
+    if (!ctx) return;
+
+    /* Mark destroying and wait for active fence queries before touching the engine. */
+    if (dev) {
+        pthread_mutex_lock(&dev->lock);
+        ctx->destroying = true;
+        while (ctx->queryInFlight > 0u) {
+            pthread_cond_wait(&dev->cond, &dev->lock);
+        }
+        pthread_mutex_unlock(&dev->lock);
+    }
+
+    VkResult flushRes = VK_SUCCESS;
+    pthread_mutex_lock(&ctx->engineLock);
+    if (ctx->decodeEngine) {
+        flushRes = garnet_vt_decode_engine_flush(ctx->decodeEngine, GARNET_VT_WAIT_TIMEOUT_NS);
+        garnet_vt_decode_engine_destroy(ctx->decodeEngine);
+        ctx->decodeEngine = NULL;
+    }
+    if (ctx->encodeEngine) {
+        flushRes = garnet_vt_encode_engine_flush(ctx->encodeEngine, GARNET_VT_WAIT_TIMEOUT_NS);
+        garnet_vt_encode_engine_destroy(ctx->encodeEngine);
+        ctx->encodeEngine = NULL;
+    }
+    pthread_mutex_unlock(&ctx->engineLock);
+
+    if (dev) {
+        pthread_mutex_lock(&dev->lock);
+        for (uint32_t i = 0u; i < GARNET_VT_FENCE_TABLE_SLOTS; ++i) {
+            if (dev->fences[i].state == GARNET_APPLE_FENCE_PENDING &&
+                dev->fences[i].ownerCtx == ctx) {
+                dev->fences[i].ownerCtx = NULL;
+                dev->fences[i].state = (flushRes == VK_SUCCESS)
+                                           ? GARNET_APPLE_FENCE_RETIRED_OK
+                                           : GARNET_APPLE_FENCE_RETIRED_ERR;
+            }
+        }
+        if (ctx->holdsDecodeRef) vt_dev_release_decode_locked(dev);
+        if (ctx->holdsEncodeRef) vt_dev_release_encode_locked(dev);
+        pthread_cond_broadcast(&dev->cond);
+        pthread_mutex_unlock(&dev->lock);
+    }
+    pthread_mutex_destroy(&ctx->engineLock);
+    free(ctx);
+#else
+    (void)devPtr;
+    free(ctxPtr);
+#endif
+}
+
+static int32_t garnet_apple_submit_command(void *userCtx,
+                                           void *devPtr,
+                                           const struct garnet_va_gva_submit_desc *desc,
+                                           uint64_t *outFence) {
+    (void)userCtx;
+    if (outFence) *outFence = 0ull;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    if (!dev || !desc || !outFence) return GARNET_AVD_ERR_INVALID_ARG;
+
+    const char *probeLog = getenv("GARNET_GVA_PROBE_LOG");
+    if (probeLog && strcmp(probeLog, "1") == 0) {
+        fprintf(stderr,
+                "garnet-va-gva: submit route=%u hasPool=%u poolType=0x%x poolIdx=%u "
+                "bsBytes=%u outSurf=%p(0x%x) inSurf=%p(0x%x) slices=%u\n",
+                (unsigned)desc->route,
+                desc->hasPoolRef ? 1u : 0u,
+                desc->poolType,
+                desc->poolIndex,
+                desc->bitstreamBytes,
+                desc->outputSurfaceRef,
+                desc->outputSurfaceId,
+                desc->inputSurfaceRef,
+                desc->inputSurfaceId,
+                desc->sliceCount);
+    }
+
+    struct garnet_apple_ctx *ctx = (struct garnet_apple_ctx *)desc->backendContext;
+    if (!ctx) return GARNET_AVD_ERR_INVALID_ARG;
+
+    if (desc->route == GARNET_AVD_ROUTE_NV12_POSTPROC) {
+        /* Zero-copy decode writes NV12/P010 directly to the target IOSurface. */
+        pthread_mutex_lock(&dev->lock);
+        uint64_t avdFence = 0ull;
+        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        if (!fe) {
+            pthread_mutex_unlock(&dev->lock);
+            return GARNET_AVD_ERR_UNAVAILABLE;
+        }
+        fe->state = GARNET_APPLE_FENCE_RETIRED_OK;
+        fe->ownerCtx = NULL;
+        pthread_mutex_unlock(&dev->lock);
+        *outFence = avdFence;
+        return GARNET_AVD_OK;
+    }
+
+    if (desc->route == GARNET_AVD_ROUTE_H264_DECODE ||
+        desc->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
+        if (!ctx->decodeEngine || !desc->bitstreamData || desc->bitstreamBytes == 0u) {
+            return GARNET_AVD_ERR_UNSUPPORTED;
+        }
+        bool ownsSurface = false;
+        IOSurfaceRef surface = resolve_iosurface_target(desc->outputSurfaceId,
+                                                        desc->outputSurfaceRef,
+                                                        &ownsSurface);
+        if (!surface) return GARNET_AVD_ERR_UNSUPPORTED;
+
+        struct garnet_vt_surface vtSurf;
+        memset(&vtSurf, 0, sizeof(vtSurf));
+        if (!garnet_vt_describe_iosurface(surface, &vtSurf)) {
+            if (ownsSurface) CFRelease(surface);
+            return GARNET_AVD_ERR_BAD_FORMAT;
+        }
+
+        const uint32_t tileW = (desc->picWidth > 0u) ? desc->picWidth : ctx->desc.width;
+        const uint32_t tileH = (desc->picHeight > 0u) ? desc->picHeight : ctx->desc.height;
+        if (desc->tileOffsetX != 0u || desc->tileOffsetY != 0u ||
+            tileW < vtSurf.layout.width || tileH < vtSurf.layout.height) {
+            if (desc->tileOffsetX >= vtSurf.layout.width ||
+                desc->tileOffsetY >= vtSurf.layout.height) {
+                if (ownsSurface) CFRelease(surface);
+                return GARNET_AVD_ERR_BAD_FORMAT;
+            }
+            const uint32_t remW = vtSurf.layout.width - desc->tileOffsetX;
+            const uint32_t remH = vtSurf.layout.height - desc->tileOffsetY;
+            const uint32_t copyW = (tileW < remW) ? tileW : remW;
+            const uint32_t copyH = (tileH < remH) ? tileH : remH;
+            const bool is10Bit =
+                (vtSurf.layout.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+            uint64_t subOffsets[2] = { 0ull, 0ull };
+            if (!garnet_avd_compute_tile_plane_offsets(vtSurf.layout.width,
+                                                       vtSurf.layout.height,
+                                                       vtSurf.layout.bytes,
+                                                       vtSurf.layout.offset,
+                                                       vtSurf.layout.pitch,
+                                                       is10Bit,
+                                                       desc->tileOffsetX,
+                                                       desc->tileOffsetY,
+                                                       copyW,
+                                                       copyH,
+                                                       subOffsets)) {
+                if (ownsSurface) CFRelease(surface);
+                return GARNET_AVD_ERR_BAD_FORMAT;
+            }
+            vtSurf.layout.offset[0] = subOffsets[0];
+            vtSurf.layout.offset[1] = subOffsets[1];
+            vtSurf.layout.width = copyW;
+            vtSurf.layout.height = copyH;
+        }
+
+        struct garnet_vt_decode_submit req;
+        memset(&req, 0, sizeof(req));
+        req.bitstream = (const uint8_t *)desc->bitstreamData;
+        req.bitstreamBytes = desc->bitstreamBytes;
+        req.nalLengthSize = desc->nalLengthSize;
+        req.sliceOffsets = (desc->sliceCount > 0u) ? desc->sliceOffsets : NULL;
+        req.sliceCount = desc->sliceCount;
+        req.outputSurface = &vtSurf;
+
+        uint64_t engineFence = 0ull;
+        pthread_mutex_lock(&ctx->engineLock);
+        const VkResult vr = garnet_vt_decode_engine_submit(ctx->decodeEngine, &req, &engineFence);
+        pthread_mutex_unlock(&ctx->engineLock);
+        if (ownsSurface) CFRelease(surface);
+        if (vr != VK_SUCCESS) return GARNET_AVD_ERR_CONTEXT_FAIL;
+
+        pthread_mutex_lock(&dev->lock);
+        uint64_t avdFence = 0ull;
+        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        if (!fe) {
+            pthread_mutex_unlock(&dev->lock);
+            return GARNET_AVD_ERR_UNAVAILABLE;
+        }
+        fe->state = GARNET_APPLE_FENCE_PENDING;
+        fe->ownerCtx = ctx;
+        fe->engineFence = engineFence;
+        fe->isEncode = false;
+        pthread_mutex_unlock(&dev->lock);
+        *outFence = avdFence;
+        return GARNET_AVD_OK;
+    }
+
+    if (desc->route == GARNET_AVD_ROUTE_H264_ENCODE ||
+        desc->route == GARNET_AVD_ROUTE_HEVC_ENCODE) {
+        if (!ctx->encodeEngine || !desc->encodeOutData || desc->encodeOutCapacity == 0u) {
+            return GARNET_AVD_ERR_UNSUPPORTED;
+        }
+        bool ownsSurface = false;
+        IOSurfaceRef surface = resolve_iosurface_target(desc->inputSurfaceId,
+                                                        desc->inputSurfaceRef,
+                                                        &ownsSurface);
+        if (!surface) return GARNET_AVD_ERR_UNSUPPORTED;
+
+        struct garnet_vt_surface vtSurf;
+        memset(&vtSurf, 0, sizeof(vtSurf));
+        if (!garnet_vt_describe_iosurface(surface, &vtSurf)) {
+            if (ownsSurface) CFRelease(surface);
+            return GARNET_AVD_ERR_BAD_FORMAT;
+        }
+
+        struct garnet_vt_encode_submit req;
+        memset(&req, 0, sizeof(req));
+        req.inputSurface = &vtSurf;
+        req.forceKeyframe = desc->forceKeyframe;
+        req.outBitstream = desc->encodeOutData;
+        req.outBitstreamCapacity = desc->encodeOutCapacity;
+
+        uint64_t engineFence = 0ull;
+        pthread_mutex_lock(&ctx->engineLock);
+        const VkResult vr = garnet_vt_encode_engine_submit(ctx->encodeEngine, &req, &engineFence);
+        pthread_mutex_unlock(&ctx->engineLock);
+        if (ownsSurface) CFRelease(surface);
+        if (vr != VK_SUCCESS) return GARNET_AVD_ERR_CONTEXT_FAIL;
+
+        pthread_mutex_lock(&dev->lock);
+        uint64_t avdFence = 0ull;
+        struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
+        if (!fe) {
+            pthread_mutex_unlock(&dev->lock);
+            return GARNET_AVD_ERR_UNAVAILABLE;
+        }
+        fe->state = GARNET_APPLE_FENCE_PENDING;
+        fe->ownerCtx = ctx;
+        fe->engineFence = engineFence;
+        fe->isEncode = true;
+        fe->encodeOutBytesDst = desc->encodeOutBytesDst;
+        fe->encodeFeedbackBitsDst = desc->encodeFeedbackBitsDst;
+        pthread_mutex_unlock(&dev->lock);
+        *outFence = avdFence;
+        return GARNET_AVD_OK;
+    }
+
+    return GARNET_AVD_ERR_UNSUPPORTED;
+#else
+    (void)devPtr;
+    (void)desc;
+    return GARNET_AVD_ERR_UNSUPPORTED;
+#endif
+}
+
+static int32_t garnet_apple_query_fence(void *userCtx,
+                                        void *devPtr,
+                                        uint64_t fence,
+                                        bool wait,
+                                        uint32_t *outStatus) {
+    (void)userCtx;
+    if (outStatus) *outStatus = GARNET_AVD_CMD_STATUS_FAILED;
+#ifdef GARNET_VA_GVA_WITH_VT
+    struct garnet_apple_vt_dev *dev = (struct garnet_apple_vt_dev *)devPtr;
+    if (!dev || !outStatus || fence == 0ull) return GARNET_AVD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&dev->lock);
+    struct garnet_apple_fence_entry *fe = vt_dev_find_fence_locked(dev, fence);
+    while (fe && fe->state == GARNET_APPLE_FENCE_PENDING && fe->ownerCtx && fe->ownerCtx->destroying) {
+        if (!wait) {
+            pthread_mutex_unlock(&dev->lock);
+            *outStatus = GARNET_AVD_CMD_STATUS_PENDING;
+            return GARNET_AVD_OK;
+        }
+        pthread_cond_wait(&dev->cond, &dev->lock);
+        fe = vt_dev_find_fence_locked(dev, fence);
+    }
+    if (!fe) {
+        pthread_mutex_unlock(&dev->lock);
+        return GARNET_AVD_ERR_INVALID_ARG;
+    }
+    if (fe->state == GARNET_APPLE_FENCE_RETIRED_OK) {
+        fe->state = GARNET_APPLE_FENCE_FREE;
+        pthread_mutex_unlock(&dev->lock);
+        *outStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
+        return GARNET_AVD_OK;
+    }
+    if (fe->state == GARNET_APPLE_FENCE_RETIRED_ERR) {
+        fe->state = GARNET_APPLE_FENCE_FREE;
+        pthread_mutex_unlock(&dev->lock);
+        *outStatus = GARNET_AVD_CMD_STATUS_FAILED;
+        return GARNET_AVD_OK;
+    }
+
+    struct garnet_apple_ctx *ctx = fe->ownerCtx;
+    const uint64_t engineFence = fe->engineFence;
+    const bool isEncode = fe->isEncode;
+    uint32_t *encBytesDst = fe->encodeOutBytesDst;
+    uint32_t *encFbBitsDst = fe->encodeFeedbackBitsDst;
+    if (!ctx) {
+        fe->state = GARNET_APPLE_FENCE_FREE;
+        pthread_mutex_unlock(&dev->lock);
+        *outStatus = GARNET_AVD_CMD_STATUS_FAILED;
+        return GARNET_AVD_OK;
+    }
+    ctx->queryInFlight++;
+    pthread_mutex_unlock(&dev->lock);
+
+    const uint64_t timeoutNs = wait ? GARNET_VT_WAIT_TIMEOUT_NS : 0ull;
+    enum garnet_vt_fence_status vtStatus = GARNET_VT_FENCE_ERROR;
+    size_t encodedBytes = 0u;
+    VkResult vr = VK_ERROR_DEVICE_LOST;
+    pthread_mutex_lock(&ctx->engineLock);
+    if (isEncode && ctx->encodeEngine) {
+        vr = garnet_vt_encode_engine_query_fence(ctx->encodeEngine,
+                                                 engineFence,
+                                                 wait,
+                                                 timeoutNs,
+                                                 &vtStatus,
+                                                 &encodedBytes);
+    } else if (!isEncode && ctx->decodeEngine) {
+        vr = garnet_vt_decode_engine_query_fence(ctx->decodeEngine,
+                                                 engineFence,
+                                                 wait,
+                                                 timeoutNs,
+                                                 &vtStatus);
+    }
+    pthread_mutex_unlock(&ctx->engineLock);
+
+    uint32_t avdStatus = GARNET_AVD_CMD_STATUS_FAILED;
+    if (vr == VK_SUCCESS) {
+        if (vtStatus == GARNET_VT_FENCE_COMPLETE) {
+            avdStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
+            if (isEncode) {
+                if (encBytesDst && encodedBytes <= UINT32_MAX) {
+                    *encBytesDst = (uint32_t)encodedBytes;
+                }
+                if (encFbBitsDst && encodedBytes <= (UINT32_MAX / 8u)) {
+                    *encFbBitsDst = (uint32_t)(encodedBytes * 8u);
+                }
+            }
+        } else if (vtStatus == GARNET_VT_FENCE_PENDING) {
+            avdStatus = GARNET_AVD_CMD_STATUS_PENDING;
+        }
+    }
+
+    pthread_mutex_lock(&dev->lock);
+    if (ctx->queryInFlight > 0u) {
+        ctx->queryInFlight--;
+        if (ctx->queryInFlight == 0u && ctx->destroying) {
+            pthread_cond_broadcast(&dev->cond);
+        }
+    }
+    if (avdStatus != GARNET_AVD_CMD_STATUS_PENDING) {
+        struct garnet_apple_fence_entry *retire = vt_dev_find_fence_locked(dev, fence);
+        if (retire) retire->state = GARNET_APPLE_FENCE_FREE;
+    }
+    pthread_mutex_unlock(&dev->lock);
+    *outStatus = avdStatus;
+    return GARNET_AVD_OK;
+#else
+    (void)devPtr;
+    (void)fence;
+    (void)wait;
+    return GARNET_AVD_ERR_UNSUPPORTED;
+#endif
+}
+
+struct garnet_va_gva_backend garnet_va_gva_apple_backend(void) {
+    struct garnet_va_gva_backend b;
+    memset(&b, 0, sizeof(b));
+    b.probe = garnet_apple_probe;
+    b.open_device = garnet_apple_open_device;
+    b.close_device = garnet_apple_close_device;
+    b.create_context = garnet_apple_create_context;
+    b.destroy_context = garnet_apple_destroy_context;
+    b.submit_command = garnet_apple_submit_command;
+    b.query_fence = garnet_apple_query_fence;
+    return b;
+}
+
+#endif /* __APPLE__ */
