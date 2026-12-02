@@ -1,7 +1,8 @@
-// scanout_verify_pure.h — pure 16x16 scanout verify cell map and sampling helpers.
-// Extracted cleanly into native DCN without any external display pipe guard dependency.
-#ifndef RDNA4_DCN_SCANOUT_VERIFY_PURE_H
-#define RDNA4_DCN_SCANOUT_VERIFY_PURE_H
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+
+#ifndef GARNET_DCN_SCANOUT_VERIFY_PURE_H
+#define GARNET_DCN_SCANOUT_VERIFY_PURE_H
 
 #include <stdint.h>
 
@@ -15,44 +16,72 @@ extern "C" {
 #define RDNA4_DPG_VERIFY_FIRST     8u
 #define RDNA4_DPG_VERIFY_BUDGET    48u
 
-static inline uint32_t rdna4_dpg_cell16(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
-{
-    if (w == 0u || h == 0u) return 0u;
-    uint64_t cx = ((uint64_t)x * RDNA4_DPG_VERIFY_CELLS) / w;
-    uint64_t cy = ((uint64_t)y * RDNA4_DPG_VERIFY_CELLS) / h;
-    if (cx >= RDNA4_DPG_VERIFY_CELLS) cx = RDNA4_DPG_VERIFY_CELLS - 1u;
-    if (cy >= RDNA4_DPG_VERIFY_CELLS) cy = RDNA4_DPG_VERIFY_CELLS - 1u;
-    return (uint32_t)(cy * RDNA4_DPG_VERIFY_CELLS + cx);
+static inline int rdna4_dpg_verify_due(uint64_t curToken, uint64_t prevToken, uint32_t completedRuns) {
+    if (completedRuns >= RDNA4_DPG_VERIFY_BUDGET) {
+        return 0;
+    }
+    return (completedRuns == 0u || curToken != prevToken) ? 1 : 0;
 }
 
-static inline void rdna4_dpg_cell16_centre(uint32_t cx, uint32_t cy, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y)
-{
-    uint64_t px = (((uint64_t)(2u * cx + 1u) * w) / (2u * RDNA4_DPG_VERIFY_CELLS));
-    uint64_t py = (((uint64_t)(2u * cy + 1u) * h) / (2u * RDNA4_DPG_VERIFY_CELLS));
-    if (w && px >= w) px = w - 1u;
-    if (h && py >= h) py = h - 1u;
-    if (x) *x = (uint32_t)px;
-    if (y) *y = (uint32_t)py;
+static inline void rdna4_dpg_verify_map_set(uint64_t *bitmap, uint32_t idx) {
+    if (!bitmap || idx >= RDNA4_DPG_VERIFY_SAMPLES) {
+        return;
+    }
+    const uint32_t wordIdx = idx / 64u;
+    const uint32_t bitPos = idx % 64u;
+    bitmap[wordIdx] |= (UINT64_C(1) << bitPos);
 }
 
-static inline void rdna4_dpg_verify_map_set(uint64_t *map, uint32_t cell)
-{
-    if (map && cell < RDNA4_DPG_VERIFY_SAMPLES) map[cell >> 6] |= (uint64_t)1u << (cell & 63u);
+static inline int rdna4_dpg_verify_map_get(const uint64_t *bitmap, uint32_t idx) {
+    if (!bitmap || idx >= RDNA4_DPG_VERIFY_SAMPLES) {
+        return 0;
+    }
+    const uint32_t wordIdx = idx / 64u;
+    const uint32_t bitPos = idx % 64u;
+    return (bitmap[wordIdx] & (UINT64_C(1) << bitPos)) ? 1 : 0;
 }
 
-static inline int rdna4_dpg_verify_map_get(const uint64_t *map, uint32_t cell)
-{
-    if (!map || cell >= RDNA4_DPG_VERIFY_SAMPLES) return 0;
-    return (int)((map[cell >> 6] >> (cell & 63u)) & 1u);
+static inline uint32_t rdna4_dpg_cell16(uint32_t px, uint32_t py, uint32_t spanW, uint32_t spanH) {
+    if (spanW == 0u || spanH == 0u) {
+        return 0u;
+    }
+    const uint64_t gridN = (uint64_t)RDNA4_DPG_VERIFY_CELLS;
+    uint64_t col = ((uint64_t)px * gridN) / (uint64_t)spanW;
+    uint64_t row = ((uint64_t)py * gridN) / (uint64_t)spanH;
+    if (col >= gridN) {
+        col = gridN - 1u;
+    }
+    if (row >= gridN) {
+        row = gridN - 1u;
+    }
+    return (uint32_t)(row * gridN + col);
 }
 
-static inline int rdna4_dpg_verify_due(uint64_t token, uint64_t lastToken, uint32_t runs)
-{
-    return runs < RDNA4_DPG_VERIFY_BUDGET && (runs == 0u || token != lastToken);
+static inline void rdna4_dpg_cell16_centre(uint32_t col,
+                                           uint32_t row,
+                                           uint32_t spanW,
+                                           uint32_t spanH,
+                                           uint32_t *outX,
+                                           uint32_t *outY) {
+    const uint64_t denom = (uint64_t)(RDNA4_DPG_VERIFY_CELLS * 2u);
+    uint64_t sx = ((uint64_t)(col * 2u + 1u) * (uint64_t)spanW) / denom;
+    uint64_t sy = ((uint64_t)(row * 2u + 1u) * (uint64_t)spanH) / denom;
+    if (spanW != 0u && sx >= spanW) {
+        sx = (uint64_t)(spanW - 1u);
+    }
+    if (spanH != 0u && sy >= spanH) {
+        sy = (uint64_t)(spanH - 1u);
+    }
+    if (outX) {
+        *outX = (uint32_t)sx;
+    }
+    if (outY) {
+        *outY = (uint32_t)sy;
+    }
 }
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif // GARNET_DCN_SCANOUT_VERIFY_PURE_H

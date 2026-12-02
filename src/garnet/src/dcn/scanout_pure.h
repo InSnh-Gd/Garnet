@@ -1,283 +1,499 @@
-//
-//  scanout_pure.h - the PURE half of native-stack step S2a (kext 0.0.603): the decisions behind the native scanout selectors
-//  of the RDNA4N client (ABI 1.1 scanout contract).
-//  No kernel header is included, so tests/native_s2a_test.cpp compiles this on the host Mac and drives the exact functions the kext calls
-//  (dcn/dcn.cpp for the plane, amd/native_s1c.cpp for the BO side, GarnetDriver.cpp for the exemption table).
-//
-//  Contents: return codes, the buffer bounds check, the slot table with its reuse rule and the pending / latched / replaced / repeat
-//  accounting, the 24-bit OTG frame counter extended to 64 bits, the restore verification, the exact flip-target set, the rate-based
-//  IRQ storm guard, the idle deadline, the refresh arithmetic, the geometry check and the native-boot accel exemption table.
-//
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+
 #pragma once
+
 #include <stdint.h>
 
 namespace rdna4scan {
 
-// ---- return codes: the kIOReturn values (the kext static_asserts them against IOReturn.h) ------------------------------------
+// IOKit return codes mirrored for pure host/kernel policy functions.
 constexpr uint32_t kOk = 0u;
-constexpr uint32_t kBadArg = 0xe00002c2u, kNotFound = 0xe00002f0u, kUnsupported = 0xe00002c7u, kNoResources = 0xe00002beu;
-constexpr uint32_t kNotReady = 0xe00002d8u, kBusy = 0xe00002d5u, kNotPermitted = 0xe00002e2u, kNoDevice = 0xe00002c0u;
+constexpr uint32_t kNoResources = 0xE00002BEu;
+constexpr uint32_t kNoDevice = 0xE00002C0u;
+constexpr uint32_t kBadArg = 0xE00002C2u;
+constexpr uint32_t kUnsupported = 0xE00002C7u;
+constexpr uint32_t kBusy = 0xE00002D5u;
+constexpr uint32_t kNotReady = 0xE00002D8u;
+constexpr uint32_t kNotPermitted = 0xE00002E2u;
+constexpr uint32_t kNotFound = 0xE00002F0u;
 
-// ---- limits ------------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kMaxSlots      = 3u;                 // three buffers: front, pending, and one being drawn
-constexpr uint32_t kNoSlot        = 0xFFFFFFFFu;
-constexpr uint64_t kBufAlign      = 65536ull;           // 64 KiB: the alignment flip mode uses (design 1.2; the true DCN minimum is not established)
-constexpr uint64_t kIdleNs        = 5000000000ull;      // 5 s without any scanout call while the plane is taken: restore the console
-constexpr uint32_t kStormLimit    = 1000u;              // classified DCE IRQs per window (120 Hz is 120)
-constexpr uint64_t kStormWindowNs = 1000000000ull;
-constexpr uint32_t kFcMask        = 0x00FFFFFFu;        // OTG_STATUS_FRAME_COUNT.OTG_FRAME_COUNT is 24 bits
-constexpr uint32_t kFmtArgb8888    = 8u;                // HUBP SURFACE_PIXEL_FORMAT 8 = ARGB8888: dword 0xAARRGGBB, bytes B,G,R,A = B8G8R8A8_UNORM
-constexpr uint32_t kFmtArgb2101010 = 10u;               // HUBP SURFACE_PIXEL_FORMAT 10 = ARGB2101010: A2R10G10B10_UNORM_PACK32 ('l10r')
-constexpr uint32_t kMaxDim         = 8192u;
-constexpr uint32_t kMaxPitchPx     = 16384u;
+// Scanout slot, alignment, watchdog, and hardware counter limits.
+constexpr uint32_t kMaxSlots = 3u;
+constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+constexpr uint64_t kBufAlign = 65536ULL;
+constexpr uint64_t kIdleNs = 5000000000ULL;
+constexpr uint32_t kStormLimit = 1000u;
+constexpr uint64_t kStormWindowNs = 1000000000ULL;
+constexpr uint32_t kFcMask = 0x00FFFFFFu;
+constexpr uint32_t kFmtArgb8888 = 8u;
+constexpr uint32_t kFmtArgb2101010 = 10u;
+constexpr uint32_t kMaxDim = 8192u;
+constexpr uint32_t kMaxPitchPx = 16384u;
 
-constexpr bool fmt_supported(uint32_t fmt) {
-    return fmt == kFmtArgb8888 || fmt == kFmtArgb2101010;
+constexpr uint32_t kRestorePolls = 200u;
+constexpr uint32_t kRestoreAttempts = 2u;
+
+// Strict lock acquisition rank ordering: client lock precedes scanout lock.
+constexpr uint32_t kRankCliLock = 1u;
+constexpr uint32_t kRankScanLock = 2u;
+
+enum GeomWhy : uint32_t {
+    kGeomOk = 0u,
+    kGeomDims = 1u,
+    kGeomFormat = 2u,
+    kGeomTiling = 3u,
+    kGeomDcc = 4u,
+    kGeomPitch = 5u,
+};
+
+enum RestoreAct : uint32_t {
+    kActProgram = 1u,
+    kActPoll = 2u,
+    kActDone = 3u,
+};
+
+struct Fb {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t consoleMc;
+    uint64_t consoleBytes;
+};
+
+struct BoRef {
+    bool vis;
+    uint64_t mc;
+    uint64_t size;
+    bool dcc;
+
+    constexpr BoRef(bool isVisible, uint64_t mcAddr, uint64_t byteSize, bool isCompressed)
+        : vis(isVisible), mc(mcAddr), size(byteSize), dcc(isCompressed) {}
+};
+
+struct FcExt {
+    uint64_t v;
+    bool init;
+};
+
+struct Slot {
+    bool used;
+    uint64_t mc;
+    uint64_t bytes;
+    uint64_t latchedFrame;
+    uint32_t presents;
+    uint32_t latches;
+};
+
+struct Table {
+    Slot s[kMaxSlots];
+    uint64_t consoleMc;
+    uint64_t consoleBytes;
+    bool pendActive;
+    uint32_t pendSlot;
+    uint64_t pendMc;
+    uint64_t pendId;
+    uint64_t pendTarget;
+    uint32_t front;
+    uint64_t presents;
+    uint64_t latched;
+    uint64_t replaced;
+    uint64_t repeats;
+    uint64_t firstLatchFrame;
+    uint64_t lastLatchFrame;
+};
+
+struct RestoreSm {
+    uint32_t attempts;
+    uint32_t polls;
+    uint64_t consoleMc;
+    bool verified;
+};
+
+struct UnpinPlan {
+    uint8_t dropMask;
+    bool fullRelease;
+};
+
+struct Storm {
+    uint64_t winStart;
+    uint32_t n;
+    bool tripped;
+};
+
+constexpr bool lock_order_ok(uint32_t heldRank, uint32_t nextRank) {
+    return nextRank > heldRank;
 }
 
-// ---- the native-boot accel exemption (decision D-S2-2) ----------------------------------------------------------------------
-// On a native boot every accel verb but action 0 is refused (native_s1b_refuse). EXACTLY these (action, arg) pairs are exempt, and they
-// are placed BEFORE that refusal: dcnstate 0 (read-only), dcnflip 0 (the console restore), dcnmode 0 (read-only, and the capture restore).
-// Matching the action alone would also admit dcnflip 1..30 (a test pattern) and dcnflip 1002.. (flip mode's A/B test), dcnmode 1..130.
-constexpr bool accel_exempt(uint32_t action, uint64_t arg) {
-    return arg == 0ull && (action == 74u || action == 76u || action == 77u);
+constexpr bool idle_expired(uint64_t curNs, uint64_t lastTouchNs) {
+    return (curNs >= lastTouchNs) && ((curNs - lastTouchNs) >= kIdleNs);
 }
 
-// ---- refresh arithmetic ----------------------------------------------------------------------------------------------------
-// millihertz = pixel clock (Hz) * 1000 / (h_total * v_total); 0 when anything is zero. pix_hz up to ~2e9 stays well inside 64 bits.
-constexpr uint64_t refresh_mhz(uint64_t pixHz, uint32_t hTotal, uint32_t vTotal) {
-    return (pixHz == 0ull || hTotal == 0u || vTotal == 0u) ? 0ull : (pixHz * 1000ull) / ((uint64_t)hTotal * (uint64_t)vTotal);
+constexpr bool fmt_supported(uint32_t pixFmt) {
+    return (pixFmt == kFmtArgb8888) || (pixFmt == kFmtArgb2101010);
 }
 
-// ---- the plane geometry the kernel is willing to scan a client buffer through --------------------------------------------------
-enum GeomWhy : uint32_t { kGeomOk = 0, kGeomDims = 1, kGeomFormat = 2, kGeomTiling = 3, kGeomDcc = 4, kGeomPitch = 5 };
-// A linear (SW_MODE 0), uncompressed (PRIMARY_SURFACE_DCC_EN clear) 4 B/px ARGB8888 or ARGB2101010 plane with a plausible viewport and pitch.
-constexpr uint32_t geom_check(uint32_t w, uint32_t h, uint32_t pitchPx, uint32_t fmt, uint32_t swMode, bool dccEn) {
-    if (w == 0u || h == 0u || w > kMaxDim || h > kMaxDim) return kGeomDims;
-    if (pitchPx < w || pitchPx > kMaxPitchPx) return kGeomPitch;
-    if (!fmt_supported(fmt)) return kGeomFormat;
-    if (swMode != 0u) return kGeomTiling;
-    if (dccEn) return kGeomDcc;
+constexpr bool accel_exempt(uint32_t verbId, uint64_t verbArg) {
+    if (verbArg != 0ULL) {
+        return false;
+    }
+    return (verbId == 74u) || (verbId == 76u) || (verbId == 77u);
+}
+
+constexpr uint64_t refresh_mhz(uint64_t pixelClkHz, uint32_t hTotalPx, uint32_t vTotalPx) {
+    if (pixelClkHz == 0ULL || hTotalPx == 0u || vTotalPx == 0u) {
+        return 0ULL;
+    }
+    const uint64_t pixelsPerFrame = static_cast<uint64_t>(hTotalPx) * static_cast<uint64_t>(vTotalPx);
+    return (pixelClkHz * 1000ULL) / pixelsPerFrame;
+}
+
+constexpr uint32_t geom_check(uint32_t widthPx,
+                              uint32_t heightPx,
+                              uint32_t pitchPixels,
+                              uint32_t pixFmt,
+                              uint32_t tilingMode,
+                              bool compressed) {
+    if (widthPx == 0u || heightPx == 0u || widthPx > kMaxDim || heightPx > kMaxDim) {
+        return kGeomDims;
+    }
+    if (pitchPixels < widthPx || pitchPixels > kMaxPitchPx) {
+        return kGeomPitch;
+    }
+    if (!fmt_supported(pixFmt)) {
+        return kGeomFormat;
+    }
+    if (tilingMode != 0u) {
+        return kGeomTiling;
+    }
+    if (compressed) {
+        return kGeomDcc;
+    }
     return kGeomOk;
 }
 
-constexpr bool geom_matches_acquired(uint32_t w, uint32_t h, uint32_t pitchPx, uint32_t fmt,
-                                     uint32_t swMode, bool dccEn,
-                                     uint32_t acqW, uint32_t acqH, uint32_t acqPitchPx, uint32_t acqFmt) {
-    return geom_check(w, h, pitchPx, fmt, swMode, dccEn) == kGeomOk &&
-           w == acqW && h == acqH && pitchPx == acqPitchPx && fmt == acqFmt;
-}
-
-// ---- what makes the restore EXACT (Acquire refuses otherwise) ------------------------------------------------------------------
-// The flip layer writes VMID_SETTINGS_0.VMID = 0, PRIMARY_SURFACE_TMZ = 0 and SURFACE_FLIP_TYPE = 0 on every flip, including the restore.
-// If the console plane was scanned with anything else, "restore" would not put it back as found. And a nonzero PRI_VIEWPORT_START would make the
-// fetch start inside the buffer (bounded fetch is only proven from 0). So Acquire requires all four to be 0.
-constexpr bool restore_exact(uint32_t vmid, bool tmz, uint32_t flipType, uint32_t viewportStart) {
-    return vmid == 0u && !tmz && flipType == 0u && viewportStart == 0u;
-}
-
-// ---- the buffer bounds (ScanoutRegister) ------------------------------------------------------------------------------------
-// fb = the scanout window the flip layer was armed with ([lo, hi) in MC space; hi 0 = none, which FAILS CLOSED here) and the console.
-struct Fb { uint64_t lo, hi; uint64_t consoleMc, consoleBytes; };
-struct BoRef {
-    bool vis;
-    uint64_t mc, size;
-    bool dcc;
-    constexpr BoRef(bool visible, uint64_t address, uint64_t bytes, bool compressed)
-        : vis(visible), mc(address), size(bytes), dcc(compressed) {}
-};
-// Every check runs before any state changes. On kOk *mcOut is the buffer's MC address and *bytesOut its length.
-//   * visible pool only (a hi-pool or GTT BO is refused: it is not what the console shares a HIGH dword with);
-//   * the geometry the client states equals the live plane (pitch in bytes, height);
-//   * offset + pitch*height inside the BO, overflow-safe (va - start + offset + pitch*h*4 <= size in the review's words);
-//   * 64 KiB aligned start, inside the frame-buffer window, one HIGH dword for start and last byte, equal to the console's;
-//   * no overlap with the console buffer.
-inline uint32_t reg_bounds(const BoRef &bo, uint64_t offset, uint32_t pitchBytes, uint32_t height, uint32_t livePitchBytes, uint32_t liveHeight,
-                           const Fb &fb, uint64_t *mcOut, uint64_t *bytesOut) {
-    if (!bo.vis) return kBadArg;
-    if (bo.dcc) return kUnsupported;
-    if (height == 0u || pitchBytes == 0u || (pitchBytes & 3u) != 0u) return kBadArg;
-    if (pitchBytes != livePitchBytes || height != liveHeight) return kBadArg;
-    const uint64_t bytes = (uint64_t)pitchBytes * (uint64_t)height;            // <= 2^16 * 2^14 * 4: no overflow
-    if (offset > bo.size || bytes > bo.size - offset) return kBadArg;
-    if (bo.mc > ~0ull - offset) return kBadArg;
-    const uint64_t start = bo.mc + offset;
-    if ((start & (kBufAlign - 1ull)) != 0ull) return kBadArg;
-    if (start > ~0ull - bytes) return kBadArg;
-    const uint64_t end = start + bytes;                                         // exclusive
-    if (fb.hi == 0ull || start < fb.lo || end > fb.hi) return kBadArg;
-    if ((start >> 32) != (fb.consoleMc >> 32) || ((end - 1ull) >> 32) != (fb.consoleMc >> 32)) return kBadArg;   // HIGH must never change under a flip
-    if (fb.consoleBytes != 0ull && start < fb.consoleMc + fb.consoleBytes && fb.consoleMc < end) return kBadArg;
-    *mcOut = start; *bytesOut = bytes;
-    return kOk;
-}
-
-// ---- the frame counter, 24 bits extended to 64 -----------------------------------------------------------------------------
-struct FcExt { uint64_t v; bool init; };
-// Feed every raw read, in order (the kext calls it under the scanout lock). The first read seeds the value; later reads add the
-// forward distance modulo 2^24. A raw value that is more than half a wrap BEHIND the last one (a stale read, or a counter reset) does not
-// move the value: a backward step must never be turned into a 2^24-frame jump.
-inline uint64_t fc_extend(FcExt &e, uint32_t raw) {
-    raw &= kFcMask;
-    if (!e.init) { e.v = raw; e.init = true; return e.v; }
-    const uint32_t d = (raw - (uint32_t)(e.v & kFcMask)) & kFcMask;
-    if (d >= (kFcMask + 1u) / 2u) return e.v;
-    e.v += d;
-    return e.v;
-}
-
-// ---- the slot table --------------------------------------------------------------------------------------------------------
-struct Slot { bool used; uint64_t mc; uint64_t bytes; uint64_t latchedFrame; uint32_t presents; uint32_t latches; };
-struct Table {
-    Slot s[kMaxSlots];
-    uint64_t consoleMc, consoleBytes;
-    bool pendActive;                 // a Present has been programmed and not yet seen to latch
-    uint32_t pendSlot;
-    uint64_t pendMc, pendId, pendTarget;
-    uint32_t front;                  // the slot last seen latched, else kNoSlot
-    uint64_t presents, latched, replaced, repeats;
-    uint64_t firstLatchFrame, lastLatchFrame;
-};
-inline void table_init(Table &t, uint64_t consoleMc, uint64_t consoleBytes) {
-    for (uint32_t i = 0; i < kMaxSlots; i++) t.s[i] = Slot{ false, 0, 0, 0, 0, 0 };
-    t.consoleMc = consoleMc; t.consoleBytes = consoleBytes;
-    t.pendActive = false; t.pendSlot = kNoSlot; t.pendMc = 0; t.pendId = 0; t.pendTarget = 0;
-    t.front = kNoSlot;
-    t.presents = t.latched = t.replaced = t.repeats = 0;
-    t.firstLatchFrame = t.lastLatchFrame = 0;
-}
-inline bool ranges_overlap(uint64_t aLo, uint64_t aBytes, uint64_t bLo, uint64_t bBytes) { return aLo < bLo + bBytes && bLo < aLo + aBytes; }
-// A new slot: lowest free index. NoResources when full, BadArg when the range aliases another slot or the console (an alias would let
-// "slot reuse is safe" be true of one name and false of the memory).
-inline uint32_t slot_register(Table &t, uint64_t mc, uint64_t bytes, uint32_t *slotOut) {
-    if (bytes == 0ull || mc == 0ull) return kBadArg;
-    if (ranges_overlap(mc, bytes, t.consoleMc, t.consoleBytes ? t.consoleBytes : 1ull)) return kBadArg;
-    uint32_t freeIdx = kNoSlot;
-    for (uint32_t i = 0; i < kMaxSlots; i++) {
-        if (!t.s[i].used) { if (freeIdx == kNoSlot) freeIdx = i; continue; }
-        if (ranges_overlap(mc, bytes, t.s[i].mc, t.s[i].bytes)) return kBadArg;
+constexpr bool geom_matches_acquired(uint32_t widthPx,
+                                     uint32_t heightPx,
+                                     uint32_t pitchPixels,
+                                     uint32_t pixFmt,
+                                     uint32_t tilingMode,
+                                     bool compressed,
+                                     uint32_t expectW,
+                                     uint32_t expectH,
+                                     uint32_t expectPitch,
+                                     uint32_t expectFmt) {
+    if (geom_check(widthPx, heightPx, pitchPixels, pixFmt, tilingMode, compressed) != kGeomOk) {
+        return false;
     }
-    if (freeIdx == kNoSlot) return kNoResources;
-    t.s[freeIdx] = Slot{ true, mc, bytes, 0, 0, 0 };
-    *slotOut = freeIdx;
+    return (widthPx == expectW) && (heightPx == expectH) &&
+           (pitchPixels == expectPitch) && (pixFmt == expectFmt);
+}
+
+constexpr bool restore_exact(uint32_t vmidVal, bool tmzEnabled, uint32_t flipMode, uint32_t vpOrigin) {
+    return (vmidVal == 0u) && !tmzEnabled && (flipMode == 0u) && (vpOrigin == 0u);
+}
+
+inline bool ranges_overlap(uint64_t baseA, uint64_t lenA, uint64_t baseB, uint64_t lenB) {
+    return (baseA < (baseB + lenB)) && (baseB < (baseA + lenA));
+}
+
+inline uint32_t reg_bounds(const BoRef &buf,
+                           uint64_t byteOff,
+                           uint32_t strideBytes,
+                           uint32_t heightPx,
+                           uint32_t expectStrideBytes,
+                           uint32_t expectHeightPx,
+                           const Fb &window,
+                           uint64_t *mcOut,
+                           uint64_t *lenOut) {
+    if (!buf.vis) {
+        return kBadArg;
+    }
+    if (buf.dcc) {
+        return kUnsupported;
+    }
+    if (heightPx == 0u || strideBytes == 0u || (strideBytes & 3u) != 0u) {
+        return kBadArg;
+    }
+    if (strideBytes != expectStrideBytes || heightPx != expectHeightPx) {
+        return kBadArg;
+    }
+
+    const uint64_t surfBytes = static_cast<uint64_t>(strideBytes) * static_cast<uint64_t>(heightPx);
+    if (byteOff > buf.size || surfBytes > (buf.size - byteOff)) {
+        return kBadArg;
+    }
+    if (buf.mc > (~0ULL - byteOff)) {
+        return kBadArg;
+    }
+
+    const uint64_t startMc = buf.mc + byteOff;
+    if ((startMc & (kBufAlign - 1ULL)) != 0ULL) {
+        return kBadArg;
+    }
+    if (startMc > (~0ULL - surfBytes)) {
+        return kBadArg;
+    }
+    const uint64_t endMc = startMc + surfBytes;
+
+    if (window.hi == 0ULL || startMc < window.lo || endMc > window.hi) {
+        return kBadArg;
+    }
+    // Keep high 32-bit address word identical to the console plane across flips.
+    const uint64_t consoleHi = window.consoleMc >> 32;
+    if ((startMc >> 32) != consoleHi || ((endMc - 1ULL) >> 32) != consoleHi) {
+        return kBadArg;
+    }
+    if (window.consoleBytes != 0ULL && ranges_overlap(startMc, surfBytes, window.consoleMc, window.consoleBytes)) {
+        return kBadArg;
+    }
+
+    *mcOut = startMc;
+    *lenOut = surfBytes;
     return kOk;
 }
-// Reuse is safe ONLY when the slot is none of: the pending flip, the FRONT buffer (the one last latched: it is on screen from the next frame,
-// and EARLIEST_INUSE only catches up to it later), or what the hardware is still fetching (EARLIEST_INUSE - the old front, until that moves).
-// A free slot is trivially reusable. `earliestValid` false (the read failed) means "unknown": NOT reusable.
-constexpr bool slot_reusable(const Table &t, uint32_t slot, uint64_t earliestMc, bool earliestValid) {
-    return slot >= kMaxSlots ? false
-         : !t.s[slot].used ? true
-         : (!earliestValid ? false
-            : (earliestMc != t.s[slot].mc && t.front != slot && !(t.pendActive && t.pendSlot == slot)));
+
+inline uint64_t fc_extend(FcExt &ext, uint32_t hwCounter) {
+    const uint32_t masked = hwCounter & kFcMask;
+    if (!ext.init) {
+        ext.v = masked;
+        ext.init = true;
+        return ext.v;
+    }
+    const uint32_t prevLow = static_cast<uint32_t>(ext.v & kFcMask);
+    const uint32_t delta = (masked - prevLow) & kFcMask;
+    const uint32_t halfWrap = (kFcMask + 1u) >> 1;
+    if (delta >= halfWrap) {
+        return ext.v;
+    }
+    ext.v += delta;
+    return ext.v;
 }
-// Status must exclude the live PRIMARY before a client writes, and Present checks again before programming the flip.
-// An unreadable live address fails closed even if the software table still calls the slot idle.
-constexpr bool present_target_reusable(const Table &t, uint32_t slot, uint64_t planeMc, uint64_t earliestMc,
-                                       bool planeValid, bool earliestValid) {
-    return planeValid && planeMc != 0ull && slot < kMaxSlots && t.s[slot].used &&
-           planeMc != t.s[slot].mc && slot_reusable(t, slot, earliestMc, earliestValid);
+
+inline void table_init(Table &tbl, uint64_t consoleMcAddr, uint64_t consoleLenBytes) {
+    for (uint32_t idx = 0u; idx < kMaxSlots; ++idx) {
+        tbl.s[idx] = Slot{ false, 0ULL, 0ULL, 0ULL, 0u, 0u };
+    }
+    tbl.consoleMc = consoleMcAddr;
+    tbl.consoleBytes = consoleLenBytes;
+    tbl.pendActive = false;
+    tbl.pendSlot = kNoSlot;
+    tbl.pendMc = 0ULL;
+    tbl.pendId = 0ULL;
+    tbl.pendTarget = 0ULL;
+    tbl.front = kNoSlot;
+    tbl.presents = 0ULL;
+    tbl.latched = 0ULL;
+    tbl.replaced = 0ULL;
+    tbl.repeats = 0ULL;
+    tbl.firstLatchFrame = 0ULL;
+    tbl.lastLatchFrame = 0ULL;
 }
-// Drop a slot (BoFree of a pinned BO) only when it is reusable; false = the caller must restore the console first.
-inline bool slot_unregister(Table &t, uint32_t slot, uint64_t earliestMc, bool earliestValid) {
-    if (slot >= kMaxSlots || !t.s[slot].used) return true;
-    if (!slot_reusable(t, slot, earliestMc, earliestValid)) return false;
-    if (t.front == slot) t.front = kNoSlot;
-    t.s[slot] = Slot{ false, 0, 0, 0, 0, 0 };
+
+inline uint32_t slot_register(Table &tbl, uint64_t mcAddr, uint64_t byteLen, uint32_t *slotIdxOut) {
+    if (mcAddr == 0ULL || byteLen == 0ULL) {
+        return kBadArg;
+    }
+    const uint64_t guardConsoleLen = (tbl.consoleBytes != 0ULL) ? tbl.consoleBytes : 1ULL;
+    if (ranges_overlap(mcAddr, byteLen, tbl.consoleMc, guardConsoleLen)) {
+        return kBadArg;
+    }
+
+    uint32_t firstFree = kNoSlot;
+    for (uint32_t idx = 0u; idx < kMaxSlots; ++idx) {
+        if (!tbl.s[idx].used) {
+            if (firstFree == kNoSlot) {
+                firstFree = idx;
+            }
+            continue;
+        }
+        if (ranges_overlap(mcAddr, byteLen, tbl.s[idx].mc, tbl.s[idx].bytes)) {
+            return kBadArg;
+        }
+    }
+
+    if (firstFree == kNoSlot) {
+        return kNoResources;
+    }
+    tbl.s[firstFree] = Slot{ true, mcAddr, byteLen, 0ULL, 0u, 0u };
+    *slotIdxOut = firstFree;
+    return kOk;
+}
+
+constexpr bool slot_reusable(const Table &tbl, uint32_t slotIdx, uint64_t earliestMc, bool earliestOk) {
+    if (slotIdx >= kMaxSlots) {
+        return false;
+    }
+    if (!tbl.s[slotIdx].used) {
+        return true;
+    }
+    if (!earliestOk) {
+        return false;
+    }
+    const bool isEarliest = (earliestMc == tbl.s[slotIdx].mc);
+    const bool isFront = (tbl.front == slotIdx);
+    const bool isPending = tbl.pendActive && (tbl.pendSlot == slotIdx);
+    return !isEarliest && !isFront && !isPending;
+}
+
+constexpr bool present_target_reusable(const Table &tbl,
+                                       uint32_t slotIdx,
+                                       uint64_t primaryMc,
+                                       uint64_t earliestMc,
+                                       bool primaryOk,
+                                       bool earliestOk) {
+    if (!primaryOk || primaryMc == 0ULL || slotIdx >= kMaxSlots || !tbl.s[slotIdx].used) {
+        return false;
+    }
+    if (primaryMc == tbl.s[slotIdx].mc) {
+        return false;
+    }
+    return slot_reusable(tbl, slotIdx, earliestMc, earliestOk);
+}
+
+inline bool slot_unregister(Table &tbl, uint32_t slotIdx, uint64_t earliestMc, bool earliestOk) {
+    if (slotIdx >= kMaxSlots || !tbl.s[slotIdx].used) {
+        return true;
+    }
+    if (!slot_reusable(tbl, slotIdx, earliestMc, earliestOk)) {
+        return false;
+    }
+    if (tbl.front == slotIdx) {
+        tbl.front = kNoSlot;
+    }
+    tbl.s[slotIdx] = Slot{ false, 0ULL, 0ULL, 0ULL, 0u, 0u };
     return true;
 }
-// The exact flip-target set: the console and the registered slots, nothing else (dcn41's own window still applies underneath).
-inline bool flip_target_ok(const Table &t, uint64_t mc) {
-    if (mc == 0ull) return false;
-    if (mc == t.consoleMc) return true;
-    for (uint32_t i = 0; i < kMaxSlots; i++) if (t.s[i].used && t.s[i].mc == mc) return true;
+
+inline bool flip_target_ok(const Table &tbl, uint64_t mcAddr) {
+    if (mcAddr == 0ULL) {
+        return false;
+    }
+    if (mcAddr == tbl.consoleMc) {
+        return true;
+    }
+    for (uint32_t idx = 0u; idx < kMaxSlots; ++idx) {
+        if (tbl.s[idx].used && tbl.s[idx].mc == mcAddr) {
+            return true;
+        }
+    }
     return false;
 }
-// Present bookkeeping, called immediately before the plane address is programmed (after the caller resolved the previous latch with
-// latch_observe). A STILL-pending earlier Present (no VUPDATE has accepted it) is overwritten by this one and will never be shown: replaced. Returns the slot's MC to program, or 0 when the slot is not registered.
-inline uint64_t present_begin(Table &t, uint32_t slot, uint64_t id, uint64_t targetFrame) {
-    if (slot >= kMaxSlots || !t.s[slot].used) return 0ull;
-    if (t.pendActive) t.replaced++;
-    t.pendActive = true; t.pendSlot = slot; t.pendMc = t.s[slot].mc; t.pendId = id; t.pendTarget = targetFrame;
-    t.s[slot].presents++;
-    t.presents++;
-    return t.s[slot].mc;
+
+inline uint64_t present_begin(Table &tbl, uint32_t slotIdx, uint64_t presentId, uint64_t targetFrame) {
+    if (slotIdx >= kMaxSlots || !tbl.s[slotIdx].used) {
+        return 0ULL;
+    }
+    if (tbl.pendActive) {
+        tbl.replaced += 1ULL;
+    }
+    const uint64_t mcAddr = tbl.s[slotIdx].mc;
+    tbl.pendActive = true;
+    tbl.pendSlot = slotIdx;
+    tbl.pendMc = mcAddr;
+    tbl.pendId = presentId;
+    tbl.pendTarget = targetFrame;
+    tbl.s[slotIdx].presents += 1u;
+    tbl.presents += 1ULL;
+    return mcAddr;
 }
-// One observation of the plane (from the VUPDATE handler, from Present / Status, or from the watchdog poll). `rawFlipPending` is
-// DCSURF_FLIP_CONTROL.SURFACE_FLIP_PENDING: set when the address is written, CLEARED by the VUPDATE that accepts it (: "latched 120/120").
-// The pending Present is LATCHED when that bit is clear; the latched frame is the (extended) OTG frame counter of the observation. It is NOT
-// keyed on EARLIEST_INUSE: that follows the latch by a few lines to a frame and is what the REUSE rule reads (slot_reusable), so a Present
-// made in the next frame is never mis-counted as having replaced a picture the display had in fact already accepted.
-inline bool latch_observe(Table &t, bool rawFlipPending, uint64_t frameNow) {
-    if (!t.pendActive || rawFlipPending) return false;
-    Slot &s = t.s[t.pendSlot];
-    s.latchedFrame = frameNow; s.latches++;
-    if (t.latched == 0ull) t.firstLatchFrame = frameNow;
-    t.lastLatchFrame = frameNow;
-    t.latched++;
-    t.front = t.pendSlot;
-    t.pendActive = false;
+
+inline bool latch_observe(Table &tbl, bool hwFlipPending, uint64_t curFrame) {
+    if (!tbl.pendActive || hwFlipPending) {
+        return false;
+    }
+    Slot &entry = tbl.s[tbl.pendSlot];
+    entry.latchedFrame = curFrame;
+    entry.latches += 1u;
+    if (tbl.latched == 0ULL) {
+        tbl.firstLatchFrame = curFrame;
+    }
+    tbl.lastLatchFrame = curFrame;
+    tbl.latched += 1ULL;
+    tbl.front = tbl.pendSlot;
+    tbl.pendActive = false;
     return true;
 }
-// A VUPDATE that latched nothing while a picture is already on screen is a repeat of the front buffer.
-inline void note_vupdate_no_latch(Table &t) { if (t.front != kNoSlot) t.repeats++; }
 
-// ---- restore verification ---------------------------------------------------------------------------------------------------
-// The console is back only when the programmed address, EARLIEST_INUSE and the pending flag all agree with the console.
-constexpr bool restore_verified(uint64_t plane, uint64_t earliest, bool hwPending, uint64_t consoleMc) {
-    return consoleMc != 0ull && plane == consoleMc && earliest == consoleMc && !hwPending;
+inline void note_vupdate_no_latch(Table &tbl) {
+    if (tbl.front != kNoSlot) {
+        tbl.repeats += 1ULL;
+    }
 }
 
-// ---- the restore state machine ------------------------------------------------------------------------------------------------
-// The kext's scan_restore runs THIS machine against the real hardware, so the host test drives the same steps against a fake plane:
-// program the console; poll until the hardware reports it latched and in use (200 polls of ~1 ms, 12 frames at 60 Hz); if it never does, program
-// it ONCE more and poll again; then stop, verified or not. It never reports Done before the console has been programmed at least once.
-constexpr uint32_t kRestorePolls = 200u, kRestoreAttempts = 2u;
-enum RestoreAct : uint32_t { kActProgram = 1, kActPoll = 2, kActDone = 3 };
-struct RestoreSm { uint32_t attempts; uint32_t polls; uint64_t consoleMc; bool verified; };
-inline void restore_begin(RestoreSm &m, uint64_t consoleMc) { m.attempts = 0; m.polls = 0; m.consoleMc = consoleMc; m.verified = false; }
-// First call (haveObs false): the console must be programmed. After every program the caller polls; each poll feeds its observation here.
-inline RestoreAct restore_next(RestoreSm &m, bool haveObs, uint64_t plane, uint64_t earliest, bool hwPending) {
-    if (m.attempts == 0u) { m.attempts = 1u; m.polls = 0u; return kActProgram; }   // the FIRST answer is always "program the console", whatever was observed
-    if (haveObs && restore_verified(plane, earliest, hwPending, m.consoleMc)) { m.verified = true; return kActDone; }
-    if (++m.polls < kRestorePolls) return kActPoll;
-    if (m.attempts < kRestoreAttempts) { m.attempts++; m.polls = 0u; return kActProgram; }
+constexpr bool restore_verified(uint64_t primaryMc, uint64_t earliestMc, bool hwPending, uint64_t consoleMcAddr) {
+    return (consoleMcAddr != 0ULL) && (primaryMc == consoleMcAddr) &&
+           (earliestMc == consoleMcAddr) && !hwPending;
+}
+
+inline void restore_begin(RestoreSm &sm, uint64_t consoleMcAddr) {
+    sm.attempts = 0u;
+    sm.polls = 0u;
+    sm.consoleMc = consoleMcAddr;
+    sm.verified = false;
+}
+
+inline RestoreAct restore_next(RestoreSm &sm,
+                               bool hasObservation,
+                               uint64_t primaryMc,
+                               uint64_t earliestMc,
+                               bool hwPending) {
+    if (sm.attempts == 0u) {
+        sm.attempts = 1u;
+        sm.polls = 0u;
+        return kActProgram;
+    }
+    if (hasObservation && restore_verified(primaryMc, earliestMc, hwPending, sm.consoleMc)) {
+        sm.verified = true;
+        return kActDone;
+    }
+    sm.polls += 1u;
+    if (sm.polls < kRestorePolls) {
+        return kActPoll;
+    }
+    if (sm.attempts < kRestoreAttempts) {
+        sm.attempts += 1u;
+        sm.polls = 0u;
+        return kActProgram;
+    }
     return kActDone;
 }
 
-// ---- a BO that hosts scanout slots goes away (BoFree, the HUNG leak, the close of the session) ---------------------------------------
-// alwaysFull: leak / close - the console goes back FIRST, whatever the slots are doing. Otherwise a slot that is neither what the hardware is
-// still fetching nor pending is simply dropped, and ANY slot that is (BoFree-while-front) forces the full restore before the BO is freed.
-struct UnpinPlan { uint8_t dropMask; bool fullRelease; };
-inline UnpinPlan unpin_plan(const Table &t, uint8_t pinMask, bool alwaysFull, uint64_t earliestMc, bool earliestValid) {
-    if (alwaysFull) return UnpinPlan{ 0u, true };
-    uint8_t drop = 0u;
-    for (uint32_t i = 0; i < kMaxSlots; i++) {
-        if (((pinMask >> i) & 1u) == 0u) continue;
-        if (!slot_reusable(t, i, earliestMc, earliestValid)) return UnpinPlan{ 0u, true };
-        drop = (uint8_t)(drop | (1u << i));
+inline UnpinPlan unpin_plan(const Table &tbl,
+                            uint8_t pinMask,
+                            bool forceFull,
+                            uint64_t earliestMc,
+                            bool earliestOk) {
+    if (forceFull) {
+        return UnpinPlan{ 0u, true };
     }
-    return UnpinPlan{ drop, false };
+    uint8_t droppable = 0u;
+    for (uint32_t idx = 0u; idx < kMaxSlots; ++idx) {
+        if ((pinMask & static_cast<uint8_t>(1u << idx)) == 0u) {
+            continue;
+        }
+        if (!slot_reusable(tbl, idx, earliestMc, earliestOk)) {
+            return UnpinPlan{ 0u, true };
+        }
+        droppable = static_cast<uint8_t>(droppable | (1u << idx));
+    }
+    return UnpinPlan{ droppable, false };
 }
 
-// ---- the rate-based IRQ storm guard ------------------------------------------------------------------------------------------
-// More than kStormLimit classified DCE interrupts inside one kStormWindowNs window. Replaces the cumulative cap (which trips after
-// ~28 minutes at 120 Hz) while the plane is taken. Returns true exactly once: on the interrupt that exceeds the limit.
-struct Storm { uint64_t winStart; uint32_t n; bool tripped; };
-inline bool storm_note(Storm &s, uint64_t nowNs) {
-    if (s.n == 0u || nowNs < s.winStart || nowNs - s.winStart >= kStormWindowNs) { s.winStart = nowNs; s.n = 0u; }
-    if (s.n < 0xFFFFFFFFu) s.n++;
-    if (!s.tripped && s.n > kStormLimit) { s.tripped = true; return true; }
+inline bool storm_note(Storm &guard, uint64_t curNs) {
+    const bool newWindow = (guard.n == 0u) || (curNs < guard.winStart) ||
+                           ((curNs - guard.winStart) >= kStormWindowNs);
+    if (newWindow) {
+        guard.winStart = curNs;
+        guard.n = 0u;
+    }
+    if (guard.n < 0xFFFFFFFFu) {
+        guard.n += 1u;
+    }
+    if (!guard.tripped && guard.n > kStormLimit) {
+        guard.tripped = true;
+        return true;
+    }
     return false;
 }
-
-// ---- the idle deadline -------------------------------------------------------------------------------------------------------
-constexpr bool idle_expired(uint64_t nowNs, uint64_t lastNs) { return nowNs >= lastNs && nowNs - lastNs >= kIdleNs; }
-
-// ---- the lock order, as data (pinned by the host test) -----------------------------------------------------------------------
-// gCliLock (the native client) is ALWAYS taken before the scanout (DCN) lock, never after; the interrupt handler takes only the DCN lock;
-// nothing sleeps while holding the DCN lock. Rank numbers: a thread may only take a lock of a HIGHER rank than any it holds.
-constexpr uint32_t kRankCliLock = 1u, kRankScanLock = 2u;
-constexpr bool lock_order_ok(uint32_t held, uint32_t taking) { return taking > held; }
 
 } // namespace rdna4scan

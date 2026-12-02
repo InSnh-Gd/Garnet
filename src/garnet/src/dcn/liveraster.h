@@ -1,210 +1,361 @@
-//
-//  liveraster.h — build 0.0.515: the lit OTG's raster through a READ-ONLY dcn41 device
-//  that does NOT depend on rdna4dcn::bind. Pure (no IOKit), host-tested by tests/dcn_liveraster_test.cpp and dcn_clock_test.sh; the kext's
-//  rdna4dcn::liveRaster (dcn.cpp) is a one-line call into rdna4lr_live over the device rdna4dcn::attach built at start().
-//
-//  WHY. Through 0.0.514 liveRaster went through lit_otg(), which returns -1 unless gDcn.armed, and gDcn.armed is set only by
-//  rdna4dcn::bind, which only the DCN verbs 74-77 run. So a native-1440p boot's FIRST AGDC LINKCFG reply carried the CEA-derived
-//  2840x1485 at 253.0 MHz and a reply after a DCN verb could differ.
-//
-//  THE READ-ONLY DEVICE. rdna4lr_ro_build hands dcn41_dev_init (which does NO register I/O: dcn41_core.c only checks its
-//  arguments, the measured DMU bases and the BAR5 window) a write callback that writes NOTHING (rdna4lr_wreg_refuse) and a
-//  delay callback that does nothing. Raster and DCCG clock reads use checked read-only addresses. Built once at start()
-//  (no register I/O), so no caller can race its construction.
-//  A device that did not build (bases not the measured ones, no BAR5) answers 0 = unknown, and the caller falls back to
-//  0.0.513's CEA timing - the fail direction 0.0.514 already had.
-#ifndef RDNA4_LIVERASTER_H
-#define RDNA4_LIVERASTER_H
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
 
-#include <stdint.h>
+#ifndef GARNET_DCN_LIVERASTER_H
+#define GARNET_DCN_LIVERASTER_H
+
 #include <stddef.h>
+#include <stdint.h>
+
 extern "C" {
 #include "dcn41.h"
 #include "dcn41_modes.h"
 }
 
-enum { RDNA4LR_NONE = 0u, RDNA4LR_READY = 1u, RDNA4LR_FAILED = 2u };
+#include "scanout_full.h"
+
+enum {
+    RDNA4LR_NONE = 0u,
+    RDNA4LR_READY = 1u,
+    RDNA4LR_FAILED = 2u,
+};
+
+// Instance-0 HUBP/HUBPREQ register offsets inside BASE_IDX 2 (DMU seg2).
+enum : uint32_t {
+    RDNA4LR_OFF_SURF_CONFIG = 0x05e5u,
+    RDNA4LR_OFF_TILING_CONFIG = 0x05e7u,
+    RDNA4LR_OFF_VIEWPORT_START = 0x05e9u,
+    RDNA4LR_OFF_VIEWPORT_DIM = 0x05ebu,
+    RDNA4LR_OFF_SURF_PITCH = 0x0607u,
+};
 
 typedef struct {
     struct dcn41_dev d;
-    uint32_t state;      /* RDNA4LR_NONE until rdna4lr_ro_build ran once; then READY or FAILED, never rebuilt */
-    int init_rc;         /* dcn41_dev_init's answer (DCN41_OK when READY) */
+    uint32_t state;
+    int init_rc;
 } rdna4lr_ro;
 
-/* The read-only device's write callback: it writes NOTHING. dcn41_dev_init requires a non-null callback. */
-static inline void rdna4lr_wreg_refuse(void *cookie, uint32_t abs_dword, uint32_t value)
-{
-    (void)cookie; (void)abs_dword; (void)value;
-}
-static inline void rdna4lr_udelay_none(void *cookie, uint32_t us) { (void)cookie; (void)us; }
-
-/* Build once. 1 = READY. `rreg` is the caller's plain register read; `seg` the DMU bases from IP discovery. No register I/O. */
-static inline uint32_t rdna4lr_ro_build(rdna4lr_ro *ro, void *cookie, dcn41_rreg_fn rreg, const uint32_t seg[DCN41_NUM_SEGS],
-                                      uint32_t mmio_dwords)
-{
-    if (!ro) return 0u;
-    if (ro->state != RDNA4LR_NONE) return ro->state == RDNA4LR_READY ? 1u : 0u;
-    if (!rreg || !seg || !mmio_dwords) { ro->init_rc = DCN41_E_ARG; ro->state = RDNA4LR_FAILED; return 0u; }
-    ro->init_rc = dcn41_dev_init(&ro->d, cookie, rreg, rdna4lr_wreg_refuse, rdna4lr_udelay_none, seg, mmio_dwords, 0u);
-    ro->state = ro->init_rc == DCN41_OK ? RDNA4LR_READY : RDNA4LR_FAILED;
-    return ro->state == RDNA4LR_READY ? 1u : 0u;
+static inline void rdna4lr_wreg_refuse(void *opaque, uint32_t regDword, uint32_t regVal) {
+    (void)opaque;
+    (void)regDword;
+    (void)regVal;
 }
 
-/* DCCG401's programmed DP rate is DPDTO_INT * MODULO + PHASE (Linux 238650ef6c7c,
- * dccg401_set_dp_dto). BASE_IDX 1 is read-only; dcn41_abs deliberately refuses it. */
-static inline uint32_t rdna4lr_dp_clock(rdna4lr_ro *ro, uint32_t otg, uint64_t *pixelClockHz)
-{
-    if (!ro || ro->state != RDNA4LR_READY || otg >= DCN41_NUM_PIPES || !pixelClockHz) return 0u;
-    struct dcn41_dev *d = &ro->d;
-    const uint32_t offsets[4] = {0x80u + 4u * otg, 0x6fu, 0x81u + 4u * otg, 0x82u + 4u * otg};
-    uint32_t first[4] = {}, last[4] = {};
-    for (uint32_t pass = 0; pass < 2u; ++pass) {
-        uint32_t *values = pass ? last : first;
-        for (uint32_t i = 0; i < 4u; ++i) {
-            const uint32_t address = dcn41_abs_rd(d, offsets[i], 1u);
-            if (address == DCN41_BAD_OFFSET) return 0u;
-            values[i] = d->rreg(d->cookie, address);
-            if (values[i] == 0xffffffffu) return 0u;
-        }
+static inline void rdna4lr_udelay_none(void *opaque, uint32_t microsecs) {
+    (void)opaque;
+    (void)microsecs;
+}
+
+static inline uint32_t rdna4lr_ro_build(rdna4lr_ro *ctx,
+                                        void *opaque,
+                                        dcn41_rreg_fn reader,
+                                        const uint32_t segBases[DCN41_NUM_SEGS],
+                                        uint32_t mmioDwords) {
+    if (!ctx) {
+        return 0u;
     }
-    const uint32_t shift = 1u + 5u * otg;
-    const uint32_t integerMask = 0xfu << shift;
-    // Ignore the FIFO error counters and other pipes' divider fields.
-    if ((first[0] & 0x1093u) != (last[0] & 0x1093u) ||
-        (first[1] & integerMask) != (last[1] & integerMask) ||
-        first[2] != last[2] || first[3] != last[3]) return 0u;
-    if ((last[0] & 0x1090u) != 0x1090u || last[3] == 0u || last[2] >= last[3]) return 0u;
-    const uint64_t rate = static_cast<uint64_t>((last[1] >> shift) & 0xfu) * last[3] + last[2];
-    if (rate == 0ull || rate > 4000000000ull) return 0u;
-    *pixelClockHz = rate;
+    if (ctx->state != RDNA4LR_NONE) {
+        return (ctx->state == RDNA4LR_READY) ? 1u : 0u;
+    }
+    if (!reader || !segBases || mmioDwords == 0u) {
+        ctx->init_rc = DCN41_E_ARG;
+        ctx->state = RDNA4LR_FAILED;
+        return 0u;
+    }
+    const int rc = dcn41_dev_init(&ctx->d, opaque, reader, rdna4lr_wreg_refuse,
+                                  rdna4lr_udelay_none, segBases, mmioDwords, 0u);
+    ctx->init_rc = rc;
+    ctx->state = (rc == DCN41_OK) ? RDNA4LR_READY : RDNA4LR_FAILED;
+    return (ctx->state == RDNA4LR_READY) ? 1u : 0u;
+}
+
+static inline uint32_t rdna4lr_rd2(rdna4lr_ro *ctx, uint32_t seg2Off, uint32_t *valOut) {
+    const uint32_t absDword = dcn41_abs(&ctx->d, seg2Off, 2u);
+    if (absDword == DCN41_BAD_OFFSET) {
+        return 0u;
+    }
+    *valOut = ctx->d.rreg(ctx->d.cookie, absDword);
     return 1u;
 }
 
-static inline uint32_t rdna4lr_raster_matches(rdna4lr_ro *ro, uint32_t otg, uint32_t width, uint32_t height,
-                                            uint32_t hTotal, uint32_t vTotal)
-{
-    if (!ro || ro->state != RDNA4LR_READY) return 0u;
-    bool enabled = false;
-    uint32_t w = 0, h = 0, ht = 0, vt = 0;
-    return dcn41_otg_get_active_size(&ro->d, otg, &enabled, &w, &h) == DCN41_OK && enabled &&
-           w == width && h == height && dcn41_otg_get_totals(&ro->d, otg, &ht, &vt) == DCN41_OK &&
-           ht + 1u == hTotal && vt + 1u == vTotal;
+static inline uint32_t rdna4lr_dp_clock(rdna4lr_ro *ctx, uint32_t pipeIdx, uint64_t *clkHzOut) {
+    if (!ctx || ctx->state != RDNA4LR_READY || pipeIdx >= DCN41_NUM_PIPES || !clkHzOut) {
+        return 0u;
+    }
+    struct dcn41_dev *hw = &ctx->d;
+    const uint32_t seg1Offs[4] = {
+        0x80u + pipeIdx * 4u,
+        0x6fu,
+        0x81u + pipeIdx * 4u,
+        0x82u + pipeIdx * 4u,
+    };
+
+    uint32_t sampleA[4] = { 0u, 0u, 0u, 0u };
+    uint32_t sampleB[4] = { 0u, 0u, 0u, 0u };
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        uint32_t *dst = (round == 0u) ? sampleA : sampleB;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t absAddr = dcn41_abs_rd(hw, seg1Offs[k], 1u);
+            if (absAddr == DCN41_BAD_OFFSET) {
+                return 0u;
+            }
+            const uint32_t raw = hw->rreg(hw->cookie, absAddr);
+            if (raw == 0xFFFFFFFFu) {
+                return 0u;
+            }
+            dst[k] = raw;
+        }
+    }
+
+    const uint32_t intShift = pipeIdx * 5u + 1u;
+    const uint32_t intMask = 0xFu << intShift;
+    const bool stable = ((sampleA[0] & 0x1093u) == (sampleB[0] & 0x1093u)) &&
+                        ((sampleA[1] & intMask) == (sampleB[1] & intMask)) &&
+                        (sampleA[2] == sampleB[2]) &&
+                        (sampleA[3] == sampleB[3]);
+    if (!stable) {
+        return 0u;
+    }
+    const uint32_t ctrl = sampleB[0];
+    const uint32_t phase = sampleB[2];
+    const uint32_t modulo = sampleB[3];
+    if ((ctrl & 0x1090u) != 0x1090u || modulo == 0u || phase >= modulo) {
+        return 0u;
+    }
+
+    const uint64_t intPart = static_cast<uint64_t>((sampleB[1] >> intShift) & 0xFu);
+    const uint64_t hz = intPart * static_cast<uint64_t>(modulo) + static_cast<uint64_t>(phase);
+    if (hz == 0ULL || hz > 4000000000ULL) {
+        return 0u;
+    }
+    *clkHzOut = hz;
+    return 1u;
 }
 
-/* The first enabled OTG's raster. Prefer live sync/blanking and the programmed DP
- * clock; retain the original table fallback when no usable DTO is available. */
-static inline uint32_t rdna4lr_live(rdna4lr_ro *ro, uint32_t *hAct, uint32_t *vAct, uint32_t *hTot, uint32_t *vTot,
-                                  uint32_t *hFront, uint32_t *hSync, uint32_t *vFront, uint32_t *vSync, uint64_t *pixelClockHz)
-{
-    if (!hAct || !vAct || !hTot || !vTot || !hFront || !hSync || !vFront || !vSync || !pixelClockHz) return 0u;
-    if (!ro || ro->state != RDNA4LR_READY) return 0u;
-    struct dcn41_dev *d = &ro->d;
-    int otg = -1;
-    uint32_t w = 0u, h = 0u;
-    for (uint32_t i = 0; i < DCN41_NUM_PIPES; i++) {
-        bool en = false;
-        uint32_t wi = 0u, hi = 0u;
-        if (dcn41_otg_get_active_size(d, i, &en, &wi, &hi) == DCN41_OK && en) { otg = (int)i; w = wi; h = hi; break; }
+static inline uint32_t rdna4lr_raster_matches(rdna4lr_ro *ctx,
+                                              uint32_t pipeIdx,
+                                              uint32_t expectW,
+                                              uint32_t expectH,
+                                              uint32_t expectHTot,
+                                              uint32_t expectVTot) {
+    if (!ctx || ctx->state != RDNA4LR_READY) {
+        return 0u;
     }
-    if (otg < 0 || !w || !h) return 0u;
-    uint32_t ht1 = 0u, vt1 = 0u;
-    if (dcn41_otg_get_totals(d, (uint32_t)otg, &ht1, &vt1) != DCN41_OK) return 0u;
-    uint64_t clock = 0;
-    if (rdna4lr_dp_clock(ro, static_cast<uint32_t>(otg), &clock)) {
-        const uint32_t offsets[4] = {0x1b2bu, 0x1b2cu, 0x1b38u, 0x1b39u};
-        uint32_t values[4] = {};
-        for (uint32_t i = 0; i < 4u; ++i) {
-            const uint32_t address = dcn41_abs_rd(d, offsets[i] + static_cast<uint32_t>(otg) * 0x80u, 2u);
-            if (address == DCN41_BAD_OFFSET) return 0u;
-            values[i] = d->rreg(d->cookie, address);
-            if (values[i] == 0xffffffffu) return 0u;
+    bool pipeOn = false;
+    uint32_t actW = 0u;
+    uint32_t actH = 0u;
+    if (dcn41_otg_get_active_size(&ctx->d, pipeIdx, &pipeOn, &actW, &actH) != DCN41_OK || !pipeOn) {
+        return 0u;
+    }
+    if (actW != expectW || actH != expectH) {
+        return 0u;
+    }
+    uint32_t hTotM1 = 0u;
+    uint32_t vTotM1 = 0u;
+    if (dcn41_otg_get_totals(&ctx->d, pipeIdx, &hTotM1, &vTotM1) != DCN41_OK) {
+        return 0u;
+    }
+    return ((hTotM1 + 1u) == expectHTot && (vTotM1 + 1u) == expectVTot) ? 1u : 0u;
+}
+
+static inline uint32_t rdna4lr_live(rdna4lr_ro *ctx,
+                                    uint32_t *hActOut,
+                                    uint32_t *vActOut,
+                                    uint32_t *hTotOut,
+                                    uint32_t *vTotOut,
+                                    uint32_t *hFrontOut,
+                                    uint32_t *hSyncOut,
+                                    uint32_t *vFrontOut,
+                                    uint32_t *vSyncOut,
+                                    uint64_t *pixelClkHzOut) {
+    if (!hActOut || !vActOut || !hTotOut || !vTotOut ||
+        !hFrontOut || !hSyncOut || !vFrontOut || !vSyncOut || !pixelClkHzOut) {
+        return 0u;
+    }
+    if (!ctx || ctx->state != RDNA4LR_READY) {
+        return 0u;
+    }
+
+    struct dcn41_dev *hw = &ctx->d;
+    int activePipe = -1;
+    uint32_t actW = 0u;
+    uint32_t actH = 0u;
+    for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
+        bool pipeOn = false;
+        uint32_t curW = 0u;
+        uint32_t curH = 0u;
+        if (dcn41_otg_get_active_size(hw, idx, &pipeOn, &curW, &curH) == DCN41_OK && pipeOn) {
+            activePipe = static_cast<int>(idx);
+            actW = curW;
+            actH = curH;
+            break;
         }
-        const uint32_t hb = values[0] & 0x7fffu, he = (values[0] >> 16) & 0x7fffu;
-        const uint32_t vb = values[2] & 0x7fffu, ve = (values[2] >> 16) & 0x7fffu;
-        const uint32_t hs0 = values[1] & 0x7fffu, hs1 = (values[1] >> 16) & 0x7fffu;
-        const uint32_t vs0 = values[3] & 0x7fffu, vs1 = (values[3] >> 16) & 0x7fffu;
-        if (hb <= he || vb <= ve || hb - he != w || vb - ve != h || hb > ht1 || vb > vt1 ||
-            hs1 <= hs0 || vs1 <= vs0 || ht1 + 1u - hb + hs1 - hs0 > ht1 + 1u - w ||
-            vt1 + 1u - vb + vs1 - vs0 > vt1 + 1u - h) return 0u;
-        uint64_t clock2 = 0;
-        if (!rdna4lr_raster_matches(ro, static_cast<uint32_t>(otg), w, h, ht1 + 1u, vt1 + 1u) ||
-            !rdna4lr_dp_clock(ro, static_cast<uint32_t>(otg), &clock2) || clock != clock2) return 0u;
-        *hAct = w; *vAct = h; *hTot = ht1 + 1u; *vTot = vt1 + 1u;
-        *hFront = ht1 + 1u - hb; *hSync = hs1 - hs0;
-        *vFront = vt1 + 1u - vb; *vSync = vs1 - vs0;
-        *pixelClockHz = clock;
+    }
+    if (activePipe < 0 || actW == 0u || actH == 0u) {
+        return 0u;
+    }
+
+    const uint32_t pipeIdx = static_cast<uint32_t>(activePipe);
+    uint32_t hTotM1 = 0u;
+    uint32_t vTotM1 = 0u;
+    if (dcn41_otg_get_totals(hw, pipeIdx, &hTotM1, &vTotM1) != DCN41_OK) {
+        return 0u;
+    }
+    const uint32_t hTotal = hTotM1 + 1u;
+    const uint32_t vTotal = vTotM1 + 1u;
+
+    uint64_t dtoHz = 0ULL;
+    if (rdna4lr_dp_clock(ctx, pipeIdx, &dtoHz) != 0u) {
+        const uint32_t pipeStride = pipeIdx * 0x80u;
+        const uint32_t timingOffs[4] = { 0x1b2bu, 0x1b2cu, 0x1b38u, 0x1b39u };
+        uint32_t regs[4] = { 0u, 0u, 0u, 0u };
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t absAddr = dcn41_abs_rd(hw, timingOffs[k] + pipeStride, 2u);
+            if (absAddr == DCN41_BAD_OFFSET) {
+                return 0u;
+            }
+            const uint32_t raw = hw->rreg(hw->cookie, absAddr);
+            if (raw == 0xFFFFFFFFu) {
+                return 0u;
+            }
+            regs[k] = raw;
+        }
+
+        const uint32_t hBlankStart = regs[0] & 0x7FFFu;
+        const uint32_t hBlankEnd = (regs[0] >> 16) & 0x7FFFu;
+        const uint32_t hSyncStart = regs[1] & 0x7FFFu;
+        const uint32_t hSyncEnd = (regs[1] >> 16) & 0x7FFFu;
+        const uint32_t vBlankStart = regs[2] & 0x7FFFu;
+        const uint32_t vBlankEnd = (regs[2] >> 16) & 0x7FFFu;
+        const uint32_t vSyncStart = regs[3] & 0x7FFFu;
+        const uint32_t vSyncEnd = (regs[3] >> 16) & 0x7FFFu;
+
+        const bool geomSane = (hBlankStart > hBlankEnd) && (vBlankStart > vBlankEnd) &&
+                              ((hBlankStart - hBlankEnd) == actW) &&
+                              ((vBlankStart - vBlankEnd) == actH) &&
+                              (hBlankStart <= hTotM1) && (vBlankStart <= vTotM1) &&
+                              (hSyncEnd > hSyncStart) && (vSyncEnd > vSyncStart) &&
+                              ((hTotal - hBlankStart) + (hSyncEnd - hSyncStart) <= (hTotal - actW)) &&
+                              ((vTotal - vBlankStart) + (vSyncEnd - vSyncStart) <= (vTotal - actH));
+        if (!geomSane) {
+            return 0u;
+        }
+
+        uint64_t dtoHzConfirm = 0ULL;
+        if (!rdna4lr_raster_matches(ctx, pipeIdx, actW, actH, hTotal, vTotal) ||
+            !rdna4lr_dp_clock(ctx, pipeIdx, &dtoHzConfirm) ||
+            dtoHzConfirm != dtoHz) {
+            return 0u;
+        }
+
+        *hActOut = actW;
+        *vActOut = actH;
+        *hTotOut = hTotal;
+        *vTotOut = vTotal;
+        *hFrontOut = hTotal - hBlankStart;
+        *hSyncOut = hSyncEnd - hSyncStart;
+        *vFrontOut = vTotal - vBlankStart;
+        *vSyncOut = vSyncEnd - vSyncStart;
+        *pixelClkHzOut = dtoHz;
         return 1u;
     }
-    for (size_t i = 0; i < sizeof(dcn41_modes) / sizeof(dcn41_modes[0]); i++) {
-        const struct dcn41_mode &m = dcn41_modes[i];
-        if (m.h_active != w || m.v_active != h || m.h_total != ht1 + 1u || m.v_total != vt1 + 1u) continue;
-        *hAct = w; *vAct = h; *hTot = ht1 + 1u; *vTot = vt1 + 1u;
-        *hFront = m.h_front; *hSync = m.h_sync; *vFront = m.v_front; *vSync = m.v_sync;
-        *pixelClockHz = (uint64_t)m.pix_clk_100hz * 100u;
-        return 1u;
+
+    const size_t modeCount = sizeof(dcn41_modes) / sizeof(dcn41_modes[0]);
+    for (size_t idx = 0u; idx < modeCount; ++idx) {
+        const struct dcn41_mode &row = dcn41_modes[idx];
+        if (row.h_active == actW && row.v_active == actH &&
+            row.h_total == hTotal && row.v_total == vTotal) {
+            *hActOut = actW;
+            *vActOut = actH;
+            *hTotOut = hTotal;
+            *vTotOut = vTotal;
+            *hFrontOut = row.h_front;
+            *hSyncOut = row.h_sync;
+            *vFrontOut = row.v_front;
+            *vSyncOut = row.v_sync;
+            *pixelClkHzOut = static_cast<uint64_t>(row.pix_clk_100hz) * 100ULL;
+            return 1u;
+        }
     }
     return 0u;
 }
 
-/* build 0.0.542 (dcn/scanout_full.h, `accel scanout full`): WHAT THE DISPLAY ENGINE IS SCANNING, READ-ONLY, through the SAME
- * read-only device (its write callback writes nothing; no dcn41 call below writes). The lit OTG (dcn41_otg_get_active_size, as
- * rdna4lr_live), OTG0's frame counter (dcn41_otg_get_frame_count), and HUBP0's registers by plain reads: DCSURF_FLIP_CONTROL
- * (SURFACE_FLIP_PENDING, bit 8), SURFACE_EARLIEST_INUSE(_HIGH), PRIMARY_SURFACE_ADDRESS(_HIGH) (dcn41_regs.h), and the four flip mode's
- * rdna4dcn::fmHubpGeom reads through the bound device - DCSURF_SURFACE_CONFIG 0x05e5 (pixel format, bits 0..6), DCSURF_TILING_CONFIG
- * 0x05e7 (SW_MODE, bits 0..4), DCSURF_PRI_VIEWPORT_DIMENSION 0x05eb (width 0..15, height 16..31), DCSURF_SURFACE_PITCH 0x0607
- * (pitch - 1, bits 0..15) - at the same instance-0 offsets and BASE_IDX 2 (dcn.cpp kOff*; pinned equal by the host test).
- * HUBP0 only, as flip mode: a lit OTG other than 0 answers lit_otg with dcn_ok 1 and nothing else read. 1 = every read made. */
-#include "scanout_full.h"
-enum : uint32_t { RDNA4LR_OFF_SURF_CONFIG = 0x05e5u, RDNA4LR_OFF_TILING_CONFIG = 0x05e7u, RDNA4LR_OFF_VIEWPORT_DIM = 0x05ebu,
-                  RDNA4LR_OFF_SURF_PITCH = 0x0607u,
-                  /* build 0.0.543 item E5: regHUBP0_DCSURF_PRI_VIEWPORT_START 0x05e9, BASE_IDX 2 (re/linux-dc dcn_4_1_0_offset.h:2092;
-                   * PRI_VIEWPORT_X_START 0..15, PRI_VIEWPORT_Y_START 16..31, dcn_4_1_0_sh_mask.h:7123-7126). A READ. */
-                  RDNA4LR_OFF_VIEWPORT_START = 0x05e9u };
-static inline uint32_t rdna4lr_rd2(rdna4lr_ro *ro, uint32_t off, uint32_t *v)
-{
-    const uint32_t a = dcn41_abs(&ro->d, off, 2u);
-    if (a == DCN41_BAD_OFFSET) return 0u;
-    *v = ro->d.rreg(ro->d.cookie, a);
-    return 1u;
-}
-static inline uint32_t rdna4lr_scan_surface(rdna4lr_ro *ro, rdna4_sf_dcn *s)
-{
-    if (!s) return 0u;
-    memset(s, 0, sizeof(*s));
-    s->lit_otg = 0xffffffffu;
-    if (!ro || ro->state != RDNA4LR_READY) return 0u;
-    struct dcn41_dev *d = &ro->d;
-    for (uint32_t i = 0; i < DCN41_NUM_PIPES; i++) {
-        bool en = false;
-        uint32_t wi = 0u, hi = 0u;
-        if (dcn41_otg_get_active_size(d, i, &en, &wi, &hi) != DCN41_OK) return 0u;
-        if (en) { s->lit_otg = i; break; }
-    }
-    if (s->lit_otg != 0u) { s->dcn_ok = 1u; return 1u; }
-    uint32_t flip = 0u, elo = 0u, ehi = 0u, plo = 0u, phi = 0u, cfg = 0u, tile = 0u, dim = 0u, pitch = 0u, fc = 0u, vst = 0u;
-    if (!rdna4lr_rd2(ro, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL(0), &flip) ||
-        !rdna4lr_rd2(ro, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(0), &elo) ||
-        !rdna4lr_rd2(ro, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(0), &ehi) ||
-        !rdna4lr_rd2(ro, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0), &plo) ||
-        !rdna4lr_rd2(ro, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(0), &phi) ||
-        !rdna4lr_rd2(ro, RDNA4LR_OFF_SURF_CONFIG, &cfg) || !rdna4lr_rd2(ro, RDNA4LR_OFF_TILING_CONFIG, &tile) ||
-        !rdna4lr_rd2(ro, RDNA4LR_OFF_VIEWPORT_DIM, &dim) || !rdna4lr_rd2(ro, RDNA4LR_OFF_SURF_PITCH, &pitch) ||
-        !rdna4lr_rd2(ro, RDNA4LR_OFF_VIEWPORT_START, &vst))   /* build 0.0.543 item E5 */
+static inline uint32_t rdna4lr_scan_surface(rdna4lr_ro *ctx, rdna4_sf_dcn *out) {
+    if (!out) {
         return 0u;
-    if (dcn41_otg_get_frame_count(d, 0u, &fc) != DCN41_OK) return 0u;
-    s->pending = (flip & DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING_MASK) ? 1u : 0u;
-    s->earliest = ((uint64_t)(ehi & DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH__SURFACE_EARLIEST_INUSE_ADDRESS_HIGH_MASK) << 32) | elo;
-    s->primary = ((uint64_t)(phi & DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH__PRIMARY_SURFACE_ADDRESS_HIGH_MASK) << 32) | plo;
-    s->fmt = cfg & 0x7Fu;
-    s->sw_mode = tile & 0x1Fu;
-    s->vp_w = dim & 0xFFFFu;
-    s->vp_h = (dim >> 16) & 0xFFFFu;
-    s->vp_x = vst & 0xFFFFu;             /* build 0.0.543 item E5 */
-    s->vp_y = (vst >> 16) & 0xFFFFu;
-    s->pitch_px = (pitch & 0xFFFFu) + 1u;
-    s->frame_count = fc;
-    s->dcn_ok = 1u;
+    }
+    memset(out, 0, sizeof(*out));
+    out->lit_otg = 0xFFFFFFFFu;
+    if (!ctx || ctx->state != RDNA4LR_READY) {
+        return 0u;
+    }
+
+    struct dcn41_dev *hw = &ctx->d;
+    for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
+        bool pipeOn = false;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        if (dcn41_otg_get_active_size(hw, idx, &pipeOn, &w, &h) != DCN41_OK) {
+            return 0u;
+        }
+        if (pipeOn) {
+            out->lit_otg = idx;
+            break;
+        }
+    }
+
+    if (out->lit_otg != 0u) {
+        out->dcn_ok = 1u;
+        return 1u;
+    }
+
+    uint32_t flipCtl = 0u;
+    uint32_t earliestLo = 0u;
+    uint32_t earliestHi = 0u;
+    uint32_t primaryLo = 0u;
+    uint32_t primaryHi = 0u;
+    uint32_t surfCfg = 0u;
+    uint32_t tileCfg = 0u;
+    uint32_t vpDim = 0u;
+    uint32_t surfPitch = 0u;
+    uint32_t vpStart = 0u;
+    uint32_t frameCnt = 0u;
+
+    const bool allRead =
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL(0), &flipCtl) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(0), &earliestLo) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(0), &earliestHi) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0), &primaryLo) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(0), &primaryHi) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_CONFIG, &surfCfg) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_TILING_CONFIG, &tileCfg) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_DIM, &vpDim) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_PITCH, &surfPitch) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_START, &vpStart) &&
+        (dcn41_otg_get_frame_count(hw, 0u, &frameCnt) == DCN41_OK);
+
+    if (!allRead) {
+        return 0u;
+    }
+
+    const uint64_t eHiMasked = static_cast<uint64_t>(
+        earliestHi & DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH__SURFACE_EARLIEST_INUSE_ADDRESS_HIGH_MASK);
+    const uint64_t pHiMasked = static_cast<uint64_t>(
+        primaryHi & DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH__PRIMARY_SURFACE_ADDRESS_HIGH_MASK);
+
+    out->pending = (flipCtl & DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING_MASK) ? 1u : 0u;
+    out->earliest = (eHiMasked << 32) | static_cast<uint64_t>(earliestLo);
+    out->primary = (pHiMasked << 32) | static_cast<uint64_t>(primaryLo);
+    out->fmt = surfCfg & 0x7Fu;
+    out->sw_mode = tileCfg & 0x1Fu;
+    out->vp_w = vpDim & 0xFFFFu;
+    out->vp_h = (vpDim >> 16) & 0xFFFFu;
+    out->vp_x = vpStart & 0xFFFFu;
+    out->vp_y = (vpStart >> 16) & 0xFFFFu;
+    out->pitch_px = (surfPitch & 0xFFFFu) + 1u;
+    out->frame_count = frameCnt;
+    out->dcn_ok = 1u;
     return 1u;
 }
 
-#endif /* RDNA4_LIVERASTER_H */
+#endif // GARNET_DCN_LIVERASTER_H

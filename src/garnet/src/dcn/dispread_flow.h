@@ -1,217 +1,273 @@
-//
-//  dispread_flow.h - build 0.0.622 (multi-monitor track, stage M1): the SEQUENCES of the three read-only display verbs, written against an environment E so the host test can
-//  run the very code the kext runs over a fake DC_I2C engine / fake DMUB ring. C++17, no kernel header. The decisions are in dispread.h.
-//
-//  Environment contract (the kext's glue is at the end of dcn/dcn.cpp; the host test's is in tests/native_dispread_test.cpp):
-//      uint32_t E::rd(uint32_t baseIdx, uint32_t off)   a plain register read (BASE_IDX 1 or 2); 0xFFFFFFFF when unreadable
-//      void     E::wr2(uint32_t off, uint32_t value)    a register write at BASE_IDX 2 (the kext's goes through the DCN write allowlist; a refusal makes E::refused() true, and nothing reaches the card)
-//      bool     E::refused()                            sticky: some write of this run was refused by the allowlist
-//      void     E::delay_us(uint32_t us)
-//
-//  ddc_read is a port of RDNA4FB's AMDRDNA4FB::readEDIDI2C (src/RDNA4FB/src/framebuffer.cpp, BSD-3-Clause; hardware-verified there on this card's connectors) with the brief's containment added:
-//    * NOTHING is written until the arbitration verdict (one READ) says the engine is free: owned by hardware / DMUB, or already by software, is a refusal with no register written;
-//    * lines 2 and 3 only, blocks 0..3, the bus bytes come from the plan (rdna4dr_plan_ddc) and nowhere else;
-//    * the SW_STATUS poll is bounded to 20 ms per transaction (rdna4dr_poll_bound); NACK / timeout / abort / overflow end it with a distinct status;
-//    * every path that took the engine releases it (soft reset, setup 0, DONE_USING); a request that was not granted is withdrawn with DONE_USING only (we never reset an engine we do not own);
-//    * a refused write (allowlist) aborts BEFORE the GO, so a half-programmed engine never starts a transaction.
-//
-#ifndef RDNA4_DISPREAD_FLOW_H
-#define RDNA4_DISPREAD_FLOW_H
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+// DC_I2C arbitration and transfer flow follows RDNA4FB readEDIDI2C (BSD-3-Clause).
 
-#include <stdint.h>
+#ifndef GARNET_DCN_DISPREAD_FLOW_H
+#define GARNET_DCN_DISPREAD_FLOW_H
+
 #include <stddef.h>
+#include <stdint.h>
+
 #include "dcn41_hazard_pure.h"
 #include "dispread.h"
 
 namespace rdna4dr {
 
 constexpr uint32_t kSeg2OdmMemPwrCtrl2 = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
-constexpr bool is_read_hazard(uint32_t baseIdx, uint32_t off) {
-    return rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(baseIdx, off);
+
+constexpr bool is_read_hazard(uint32_t segIdx, uint32_t regOff) {
+    return rdna4dcn_hazard::is_odm_mem_pwr_ctrl2_seg(segIdx, regOff);
 }
 
 struct DdcResult {
     uint32_t status = RDNA4DR_BAD_ARG;
-    uint32_t arb = 0;            // the arbitration word last read while the transaction ran
-    uint32_t arbAfter = 0;       // ... and after the release (owner field 0 = given back)
-    uint32_t swStatus = 0;
-    uint32_t polls = 0;          // SW_STATUS polls made
-    bool released = false;       // the release sequence ran
-    bool granted = false;        // software owned the engine at some point
+    uint32_t arb = 0u;
+    uint32_t arbAfter = 0u;
+    uint32_t swStatus = 0u;
+    uint32_t polls = 0u;
+    bool released = false;
+    bool granted = false;
     uint8_t data[RDNA4DR_EDID_BLOCK] = {};
 };
 
-// 0.0.633: the engine sequence below is ONE function shared by ddc_read (EDID block, nread = 128) and scdc_read (SCDC status bytes, nread <= 16): the same arbitration verdict, the same releases, the same
-// bounded poll, the same 17 register write sites. The plan (rdna4dr_plan_ddc / rdna4dr_plan_scdc) is the only source of what goes on the bus; nread is the length of the plan's last (read) transaction.
+// Shared DC_I2C sequence for DDC EDID and HDMI SCDC read transactions (17 e.wr2 sites).
 template <class E>
-inline DdcResult i2c_xfer(E &e, uint32_t line, const rdna4dr_plan &p, unsigned nread)
-{
-    DdcResult r;
-    const uint32_t rSetup = RDNA4DR_I2C_DDC1_SETUP + 2u * line;
-    const uint32_t rSpeed = RDNA4DR_I2C_DDC1_SPEED + 2u * line;
+inline DdcResult i2c_xfer(E &e, uint32_t lineIdx, const rdna4dr_plan &p, unsigned nread) {
+    DdcResult out {};
+    const uint32_t setupReg = RDNA4DR_I2C_DDC1_SETUP + lineIdx * 2u;
+    const uint32_t speedReg = RDNA4DR_I2C_DDC1_SPEED + lineIdx * 2u;
 
-    // ---- 0. the entry verdict: ONE read. Hardware / DMUB owner, software owner, or no response = REFUSED with no register written.
+    // Step 0: fail closed on entry if hardware/DMUB or another software client holds the bus.
     uint32_t arb = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    r.arb = arb;
-    uint32_t v = rdna4dr_arb_entry(arb);
-    if (v != 0u) { r.status = v; r.arbAfter = arb; return r; }
-
-    // ---- 1. wake the engine BEFORE acquiring (RDNA4FB / dce_i2c_hw setup_engine order): a never-used engine sits in soft reset with its registers write-blocked.
-    e.wr2(RDNA4DR_I2C_CONTROL, 0u);                                  // deassert DC_I2C_SOFT_RESET
-    const uint32_t memPwr = e.rd(2u, RDNA4DR_DIO_MEM_PWR_CTRL);
-    if (memPwr != 0xFFFFFFFFu && (memPwr & 1u)) {
-        e.wr2(RDNA4DR_DIO_MEM_PWR_CTRL, memPwr & ~1u);               // unforce I2C RAM light sleep
-        for (int i = 0; i < 10 && (e.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS) & 1u); i++) e.delay_us(1u);
+    out.arb = arb;
+    uint32_t entryRc = rdna4dr_arb_entry(arb);
+    if (entryRc != 0u) {
+        out.status = entryRc;
+        out.arbAfter = arb;
+        return out;
     }
-    e.wr2(rSetup, e.rd(2u, rSetup) | RDNA4DR_SETUP_CLK_EN);
-    if (e.refused()) { r.status = RDNA4DR_WRITE_REFUSED; r.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION); return r; }
 
-    // ---- 2. acquire (dce_i2c_hw acquire_engine): re-check the owner (it may have changed while we woke the engine), request, require the grant.
+    // Step 1: bring controller and DIO I2C SRAM out of reset/light-sleep before arbitration.
+    e.wr2(RDNA4DR_I2C_CONTROL, 0u);
+    const uint32_t sramPwr = e.rd(2u, RDNA4DR_DIO_MEM_PWR_CTRL);
+    if (sramPwr != 0xFFFFFFFFu && (sramPwr & 1u) != 0u) {
+        e.wr2(RDNA4DR_DIO_MEM_PWR_CTRL, sramPwr & ~1u);
+        for (int tries = 0; tries < 10; ++tries) {
+            if ((e.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS) & 1u) == 0u) {
+                break;
+            }
+            e.delay_us(1u);
+        }
+    }
+    e.wr2(setupReg, e.rd(2u, setupReg) | RDNA4DR_SETUP_CLK_EN);
+    if (e.refused()) {
+        out.status = RDNA4DR_WRITE_REFUSED;
+        out.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
+        return out;
+    }
+
+    // Step 2: re-check ownership and request software arbitration.
     arb = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    r.arb = arb;
-    v = rdna4dr_arb_entry(arb);
-    if (v != 0u) { r.status = v; r.arbAfter = arb; return r; }   // someone took it meanwhile: we own nothing, nothing more is written
+    out.arb = arb;
+    entryRc = rdna4dr_arb_entry(arb);
+    if (entryRc != 0u) {
+        out.status = entryRc;
+        out.arbAfter = arb;
+        return out;
+    }
     e.wr2(RDNA4DR_I2C_ARBITRATION, arb | RDNA4DR_ARB_SW_USE_REQ);
     arb = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    r.arb = arb;
+    out.arb = arb;
     if (!rdna4dr_arb_granted(arb)) {
-        // withdraw our request only (DONE_USING); the engine is not ours, so no soft reset
         e.wr2(RDNA4DR_I2C_ARBITRATION, e.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_DONE_USING);
-        r.status = e.refused() ? RDNA4DR_WRITE_REFUSED : RDNA4DR_NOT_GRANTED;
-        r.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-        return r;
+        out.status = e.refused() ? RDNA4DR_WRITE_REFUSED : RDNA4DR_NOT_GRANTED;
+        out.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
+        return out;
     }
-    r.granted = true;
+    out.granted = true;
 
-    // ---- 3. everything from here exits through the release.
-    uint32_t status = RDNA4DR_OK;
+    // Step 3: execute programmed I2C transactions; all exits flow through release in step 4.
+    uint32_t xferRc = RDNA4DR_OK;
     do {
-        // engine setup (setup_engine)
-        e.wr2(rSetup, RDNA4DR_SETUP_VALUE);
-        e.wr2(RDNA4DR_I2C_CONTROL, RDNA4DR_CTL_SW_STATUS_RESET | (line << RDNA4DR_CTL_DDC_SELECT_SHIFT));
-        e.wr2(RDNA4DR_I2C_ARBITRATION, (e.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_USE_REQ) & ~RDNA4DR_ARB_NO_QUEUED_SW_GO);
-        // SCL speed: prescale from the microsecond time base (set_speed). If the time base is unprogrammed keep whatever the firmware left.
-        const uint32_t mtb = e.rd(1u, RDNA4DR_MICROSECOND_TIME_BASE_DIV);
-        const uint32_t refBase = mtb & 0x7Fu;
-        uint32_t xtalDiv = (mtb >> 8) & 0x7Fu;
-        if (mtb != 0xFFFFFFFFu && refBase != 0u) {
-            if (xtalDiv == 0u) xtalDiv = 2u;
-            const uint32_t prescale = (refBase * 1000u / xtalDiv) / 100u;      // 100 kHz
-            e.wr2(rSpeed, (prescale << 16) | (2u << 8) | 2u);
+        const uint32_t ddcSel = lineIdx << RDNA4DR_CTL_DDC_SELECT_SHIFT;
+        e.wr2(setupReg, RDNA4DR_SETUP_VALUE);
+        e.wr2(RDNA4DR_I2C_CONTROL, RDNA4DR_CTL_SW_STATUS_RESET | ddcSel);
+        e.wr2(RDNA4DR_I2C_ARBITRATION,
+              (e.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_USE_REQ) & ~RDNA4DR_ARB_NO_QUEUED_SW_GO);
+
+        const uint32_t timeBase = e.rd(1u, RDNA4DR_MICROSECOND_TIME_BASE_DIV);
+        const uint32_t xtalMhz = timeBase & 0x7Fu;
+        if (timeBase != 0xFFFFFFFFu && xtalMhz != 0u) {
+            uint32_t refDiv = (timeBase >> 8) & 0x7Fu;
+            if (refDiv == 0u) {
+                refDiv = 2u;
+            }
+            const uint32_t prescale = (xtalMhz * 1000u / refDiv) / 100u;
+            e.wr2(speedReg, (prescale << 16) | (2u << 8) | 2u);
         }
-        // the transactions, then the FIFO (address bytes carry the R/W bit; the first push sets index 0)
-        for (unsigned i = 0; i < p.ntxn; i++) e.wr2(RDNA4DR_I2C_TRANSACTION0 + i, rdna4dr_txn_reg(&p.t[i]));
-        for (unsigned i = 0; i < p.fifo_len; i++)
-            e.wr2(RDNA4DR_I2C_DATA, (i == 0u ? RDNA4DR_DATA_INDEX_WRITE : 0u) | ((uint32_t)p.fifo[i] << RDNA4DR_DATA_SHIFT));
-        if (e.refused()) { status = RDNA4DR_WRITE_REFUSED; break; }          // BEFORE the GO: a half-programmed engine never starts
-        const uint32_t ctl = (line << RDNA4DR_CTL_DDC_SELECT_SHIFT) | ((uint32_t)(p.ntxn - 1u) << RDNA4DR_CTL_TXN_COUNT_SHIFT);
-        e.wr2(RDNA4DR_I2C_CONTROL, ctl);
-        e.wr2(RDNA4DR_I2C_CONTROL, ctl | RDNA4DR_CTL_GO);
-        if (e.refused()) { status = RDNA4DR_WRITE_REFUSED; break; }
-        // bounded poll: 20 ms per transaction
-        const uint32_t bound = rdna4dr_poll_bound(&p);
-        bool finished = false;
-        for (uint32_t i = 0; i < bound; i++) {
-            r.polls++;
-            const uint32_t sts = e.rd(2u, RDNA4DR_I2C_SW_STATUS);
-            r.swStatus = sts;
-            const int vd = rdna4dr_sw_status_verdict(sts);
-            if (vd > 0) { status = (uint32_t)vd; finished = true; break; }
-            if (vd == 0) { finished = true; break; }
+
+        for (unsigned idx = 0u; idx < p.ntxn; ++idx) {
+            e.wr2(RDNA4DR_I2C_TRANSACTION0 + idx, rdna4dr_txn_reg(&p.t[idx]));
+        }
+        for (unsigned idx = 0u; idx < p.fifo_len; ++idx) {
+            const uint32_t idxFlag = (idx == 0u) ? RDNA4DR_DATA_INDEX_WRITE : 0u;
+            e.wr2(RDNA4DR_I2C_DATA, idxFlag | (static_cast<uint32_t>(p.fifo[idx]) << RDNA4DR_DATA_SHIFT));
+        }
+        if (e.refused()) {
+            xferRc = RDNA4DR_WRITE_REFUSED;
+            break;
+        }
+
+        const uint32_t goBase = ddcSel | (static_cast<uint32_t>(p.ntxn - 1u) << RDNA4DR_CTL_TXN_COUNT_SHIFT);
+        e.wr2(RDNA4DR_I2C_CONTROL, goBase);
+        e.wr2(RDNA4DR_I2C_CONTROL, goBase | RDNA4DR_CTL_GO);
+        if (e.refused()) {
+            xferRc = RDNA4DR_WRITE_REFUSED;
+            break;
+        }
+
+        const uint32_t maxPolls = rdna4dr_poll_bound(&p);
+        bool done = false;
+        for (uint32_t iter = 0u; iter < maxPolls; ++iter) {
+            out.polls += 1u;
+            const uint32_t sw = e.rd(2u, RDNA4DR_I2C_SW_STATUS);
+            out.swStatus = sw;
+            const int verdict = rdna4dr_sw_status_verdict(sw);
+            if (verdict >= 0) {
+                if (verdict > 0) {
+                    xferRc = static_cast<uint32_t>(verdict);
+                }
+                done = true;
+                break;
+            }
             e.delay_us(RDNA4DR_DDC_POLL_STEP_US);
         }
-        if (!finished) { status = RDNA4DR_TIMEOUT; break; }
-        if (status != RDNA4DR_OK) break;
-        // the reply FIFO: the read data starts after every byte we pushed (process_channel_reply)
-        e.wr2(RDNA4DR_I2C_DATA, RDNA4DR_DATA_INDEX_WRITE | RDNA4DR_DATA_READ | ((uint32_t)p.read_index << RDNA4DR_DATA_INDEX_SHIFT));
-        for (unsigned i = 0; i < nread && i < RDNA4DR_EDID_BLOCK; i++) r.data[i] = (uint8_t)((e.rd(2u, RDNA4DR_I2C_DATA) >> RDNA4DR_DATA_SHIFT) & 0xFFu);
-        r.arb = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    } while (0);
+        if (!done) {
+            xferRc = RDNA4DR_TIMEOUT;
+            break;
+        }
+        if (xferRc != RDNA4DR_OK) {
+            break;
+        }
 
-    // ---- 4. ALWAYS release: soft reset is safe while software owns the engine; DONE_USING hands it back.
+        e.wr2(RDNA4DR_I2C_DATA,
+              RDNA4DR_DATA_INDEX_WRITE | RDNA4DR_DATA_READ |
+              (static_cast<uint32_t>(p.read_index) << RDNA4DR_DATA_INDEX_SHIFT));
+        for (unsigned i = 0u; i < nread && i < RDNA4DR_EDID_BLOCK; ++i) {
+            out.data[i] = static_cast<uint8_t>((e.rd(2u, RDNA4DR_I2C_DATA) >> RDNA4DR_DATA_SHIFT) & 0xFFu);
+        }
+        out.arb = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
+    } while (false);
+
+    // Step 4: reset engine state and surrender arbitration.
     e.wr2(RDNA4DR_I2C_CONTROL, RDNA4DR_CTL_SOFT_RESET | RDNA4DR_CTL_SW_STATUS_RESET);
-    e.wr2(rSetup, 0u);
+    e.wr2(setupReg, 0u);
     e.wr2(RDNA4DR_I2C_ARBITRATION, e.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_DONE_USING);
-    r.released = true;
-    r.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    r.status = (status == RDNA4DR_OK && e.refused()) ? RDNA4DR_WRITE_REFUSED : status;
-    return r;
+    out.released = true;
+    out.arbAfter = e.rd(2u, RDNA4DR_I2C_ARBITRATION);
+    out.status = (xferRc == RDNA4DR_OK && e.refused()) ? RDNA4DR_WRITE_REFUSED : xferRc;
+    return out;
 }
 
-template <class E>
-inline DdcResult ddc_read(E &e, uint32_t line, uint32_t block)
-{
-    DdcResult r;
-    rdna4dr_plan p;
-    if (rdna4dr_plan_ddc(line, block, &p) != 0u) return r;     // BAD_ARG: not one register touched
+template <typename E>
+inline DdcResult ddc_read(E &e, uint32_t line, uint32_t block) {
+    DdcResult r {};
+    rdna4dr_plan p {};
+    if (rdna4dr_plan_ddc(line, block, &p) != 0u) return r;
     return i2c_xfer(e, line, p, RDNA4DR_EDID_BLOCK);
 }
 
-// 0.0.633: scdcread. One 1-byte register-offset write to the SCDC slave (0x54) then a repeated-start read of len (1..16) bytes, lines 2 / 3 only, offsets 0x00..0x5F only: READ-ONLY toward the sink.
-template <class E>
-inline DdcResult scdc_read(E &e, uint32_t line, uint32_t off, uint32_t len)
-{
-    DdcResult r;
-    rdna4dr_plan p;
-    if (rdna4dr_plan_scdc(line, off, len, &p) != 0u) return r;     // BAD_ARG: not one register touched
+template <typename E>
+inline DdcResult scdc_read(E &e, uint32_t line, uint32_t off, uint32_t len) {
+    DdcResult r {};
+    rdna4dr_plan p {};
+    if (rdna4dr_plan_scdc(line, off, len, &p) != 0u) return r;
     return i2c_xfer(e, line, p, len);
 }
 
-// ---- dmubring ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// Which status a dmubring page gets, from the ring's facts alone (no I/O). page 1..25 = command page-1.
-inline uint32_t ring_page_verdict(uint32_t page, bool ringKnown, uint32_t size, uint32_t wptr, uint64_t ringVramOff, uint64_t bar0Size)
-{
-    if (!ringKnown) return RDNA4DR_NO_RING;
-    uint32_t sane = 0u;
-    const uint32_t n = rdna4dr_ring_count(size, wptr, &sane);
-    if (!sane) return RDNA4DR_NO_RING;
-    if (page < 1u || page > n) return RDNA4DR_PAGE_RANGE;
-    if (!rdna4dr_ring_in_bar0(ringVramOff, (uint64_t)n * RDNA4DR_DMUB_CMD_SIZE, bar0Size)) return RDNA4DR_RING_UNREACHABLE;
+inline uint32_t ring_page_verdict(uint32_t pageIdx,
+                                  bool hasRing,
+                                  uint32_t ringSize,
+                                  uint32_t writePtr,
+                                  uint64_t ringVramOff,
+                                  uint64_t bar0Bytes) {
+    if (!hasRing) {
+        return RDNA4DR_NO_RING;
+    }
+    uint32_t validRing = 0u;
+    const uint32_t cmdCount = rdna4dr_ring_count(ringSize, writePtr, &validRing);
+    if (validRing == 0u) {
+        return RDNA4DR_NO_RING;
+    }
+    if (pageIdx < 1u || pageIdx > cmdCount) {
+        return RDNA4DR_PAGE_RANGE;
+    }
+    const uint64_t spanBytes = static_cast<uint64_t>(cmdCount) * RDNA4DR_DMUB_CMD_SIZE;
+    if (!rdna4dr_ring_in_bar0(ringVramOff, spanBytes, bar0Bytes)) {
+        return RDNA4DR_RING_UNREACHABLE;
+    }
     return RDNA4DR_OK;
 }
 
-// Read command `idx` (0-based) through M::rd32(vramOffset) - the kext's M is a BAR0 read (amdgpu::RBAR0_32); NEVER MM_INDEX. Header dword + the first 32 payload bytes.
 template <class M>
-inline void ring_read_cmd(M &m, uint64_t ringVramOff, uint32_t idx, uint32_t *header, uint32_t payload8[8])
-{
-    const uint64_t at = ringVramOff + (uint64_t)idx * RDNA4DR_DMUB_CMD_SIZE;
-    *header = m.rd32(at);
-    for (unsigned i = 0; i < 8u; i++) payload8[i] = m.rd32(at + 4u + 4u * i);
+inline void ring_read_cmd(M &reader, uint64_t ringVramOff, uint32_t cmdIdx, uint32_t *hdrOut, uint32_t payloadOut[8]) {
+    const uint64_t cmdBase = ringVramOff + static_cast<uint64_t>(cmdIdx) * RDNA4DR_DMUB_CMD_SIZE;
+    *hdrOut = reader.rd32(cmdBase);
+    for (unsigned word = 0u; word < 8u; ++word) {
+        payloadOut[word] = reader.rd32(cmdBase + 4ULL + static_cast<uint64_t>(word) * 4ULL);
+    }
 }
 
-// ---- dispcensus ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// One page of the census (0.0.628: pages 0..9, 0.0.630; every page is READS through E::rd only): 24 registers packed two per scalar into v[1..12]; v[0] = status | page << 8 | count << 16.
-template <class E>
-inline uint32_t census_page(E &e, uint32_t page, uint64_t *v)
-{
-    for (unsigned i = 0; i < 13u; i++) v[i] = 0u;
-    if (!rdna4dr_census_arg_ok(page)) { v[0] = RDNA4DR_BAD_ARG; return RDNA4DR_BAD_ARG; }
-    uint32_t vals[RDNA4DR_CENSUS_PER_PAGE] = {};
-    const uint32_t n = rdna4dr_census_in_page(page);
-    for (uint32_t i = 0; i < n; i++) {
-        const struct rdna4dr_reg *r = rdna4dr_census_reg(page, i);
-        vals[i] = is_read_hazard(r->base_idx, r->off) ? 0xFFFFFFFFu : e.rd(r->base_idx, r->off);
-    }   // 0.0.628: pages 2.. come from the M4a table
-    v[0] = (uint64_t)RDNA4DR_OK | ((uint64_t)page << 8) | ((uint64_t)n << 16);
-    rdna4dr_pack_regs(v, 1u, vals, n);
+template <typename E>
+inline uint32_t census_page(E &e, uint32_t page, uint64_t *v) {
+    for (unsigned slot = 0u; slot < 13u; ++slot) {
+        v[slot] = 0ULL;
+    }
+    if (!rdna4dr_census_arg_ok(page)) {
+        v[0] = RDNA4DR_BAD_ARG;
+        return RDNA4DR_BAD_ARG;
+    }
+    uint32_t samples[RDNA4DR_CENSUS_PER_PAGE] = {};
+    const uint32_t regCount = rdna4dr_census_in_page(page);
+    for (uint32_t idx = 0u; idx < regCount; ++idx) {
+        const struct rdna4dr_reg *desc = rdna4dr_census_reg(page, idx);
+        samples[idx] = is_read_hazard(desc->base_idx, desc->off) ? 0xFFFFFFFFu : e.rd(desc->base_idx, desc->off);
+    }
+    v[0] = static_cast<uint64_t>(RDNA4DR_OK) |
+           (static_cast<uint64_t>(page) << 8) |
+           (static_cast<uint64_t>(regCount) << 16);
+    rdna4dr_pack_regs(v, 1u, samples, regCount);
     return RDNA4DR_OK;
 }
 
-// ---- region4read (0.0.624, stage M1.5) ----------------------------------------------------------------------------------------------------------------------------------------------------------
-// The sequence: compute the REGION4 window base from the DMCUB register values the caller probed (rdna4dr_region4_base refuses a disabled / misaligned / outside-VRAM window), validate the (offset, dwords)
-// range against the 64 KiB window, then ONE read of `dwords` dwords at (base + offset) through M::rd(mmOff, dst, n) -> bool. The kext's M is rdna4_vram_read_mm (MM_INDEX under gVramMmLock and the MM-priority
-// scope: the existing serialised, bounds-checked READ path) and nothing else: M has no write member, so this sequence cannot write. *base_out is the base (all ones when refused).
-template <class M>
-inline uint32_t region4_read(M &m, uint32_t off_lo, uint32_t off_hi, uint32_t enabled, uint64_t fb_base_mc, uint64_t fb_size, uint32_t off, uint32_t dwords, uint64_t *base_out, uint32_t *dst)
-{
-    uint64_t base = ~0ull;
-    const uint32_t st = rdna4dr_region4_base(off_lo, off_hi, enabled, fb_base_mc, fb_size, &base);
-    if (base_out) *base_out = base;
-    if (st != RDNA4DR_OK) return st;
-    if (!dst || !rdna4dr_r4_range_ok(off, dwords)) return RDNA4DR_BAD_ARG;
-    return m.rd(base + off, dst, dwords) ? (uint32_t)RDNA4DR_OK : (uint32_t)RDNA4DR_VRAM_READ_FAILED;
+// ---- region4read
+template <typename M>
+inline uint32_t region4_read(M &m,
+                             uint32_t off_lo,
+                             uint32_t off_hi,
+                             uint32_t enabled,
+                             uint64_t fb_base_mc,
+                             uint64_t fb_size,
+                             uint32_t off,
+                             uint32_t dwords,
+                             uint64_t *baseOut,
+                             uint32_t *dst) {
+    uint64_t base = ~0ULL;
+    const uint32_t rc = rdna4dr_region4_base(off_lo, off_hi, enabled, fb_base_mc, fb_size, &base);
+    if (baseOut) {
+        *baseOut = base;
+    }
+    if (rc != RDNA4DR_OK) {
+        return rc;
+    }
+    if (!dst || !rdna4dr_r4_range_ok(off, dwords)) {
+        return RDNA4DR_BAD_ARG;
+    }
+    return m.rd(base + off, dst, dwords)
+        ? static_cast<uint32_t>(RDNA4DR_OK)
+        : static_cast<uint32_t>(RDNA4DR_VRAM_READ_FAILED);
 }
 
-}  // namespace rdna4dr
+} // namespace rdna4dr
 
-#endif /* RDNA4_DISPREAD_FLOW_H */
+#endif // GARNET_DCN_DISPREAD_FLOW_H
