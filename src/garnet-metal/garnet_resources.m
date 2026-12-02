@@ -99,7 +99,7 @@ GARNET_INTERNAL void rdna4_pool_latch(void) {
             RDNA4R.mp.memoryHeaps[h].size > vramBytes)
             vramBytes = RDNA4R.mp.memoryHeaps[h].size;
     }
-    if (vramBytes >= (8ULL << 30)) RDNA4P.p.recCap = 512ULL << 20;
+    RDNA4P.p.recCap = garnet_pool_recycle_cap(vramBytes);
     RDNA4P.p.gttSlabCap = 64ULL << 20;
     garnet_vkpool_init(&RDNA4P.fences, GARNET_VKPOOL_FENCE_CAP);
     garnet_vkpool_init(&RDNA4P.oneshotCmds, GARNET_VKPOOL_ONESHOT_CAP);
@@ -1723,6 +1723,18 @@ static int rdna4_find_vram_only_mem(uint32_t bits) {
     return -1;
 }
 
+static int rdna4_find_vram_visible_mem(uint32_t bits) {
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < RDNA4R.mp.memoryTypeCount; i++) {
+        if (!(bits & (1u << i))) continue;
+        const VkMemoryPropertyFlags f = RDNA4R.mp.memoryTypes[i].propertyFlags;
+        if ((f & want) == want)
+            return (int)i;
+    }
+    return -1;
+}
+
 static int rdna4_find_cached_host_mem(uint32_t bits) {
     const VkMemoryPropertyFlags cached =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -2012,7 +2024,11 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
     (void)err;
     _vramMt = -1;
     const int hostProbe = rdna4_find_cached_host_mem(UINT32_MAX);
-    const int vramProbe = rdna4_find_vram_only_mem(UINT32_MAX);
+    int vramProbe = -1, vramProbeFallback = -1;
+    garnet_managed_choose_vram_memtypes(RDNA4R.barPolicy.full_bar,
+                                        rdna4_find_vram_visible_mem(UINT32_MAX),
+                                        rdna4_find_vram_only_mem(UINT32_MAX),
+                                        &vramProbe, &vramProbeFallback);
     if (!garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, (uint64_t)len, 0, vramProbe, hostProbe, workingSet, allocTotal)) return NO;
 
     VkBufferCreateInfo bc = rdna4_heap_buffer_create_info(len, NULL);
@@ -2025,7 +2041,11 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
         [self rdna4ManagedDualCleanupPartial];
         return NO;
     }
-    const int vramMt = rdna4_find_vram_only_mem(mr.memoryTypeBits);
+    int vramMt = -1, fallbackVramMt = -1;
+    garnet_managed_choose_vram_memtypes(RDNA4R.barPolicy.full_bar,
+                                        rdna4_find_vram_visible_mem(mr.memoryTypeBits),
+                                        rdna4_find_vram_only_mem(mr.memoryTypeBits),
+                                        &vramMt, &fallbackVramMt);
     const uint64_t reqBytes = mr.size > (uint64_t)len ? (uint64_t)mr.size : (uint64_t)len;
     const uint64_t curAlloc = atomic_load_explicit(&rdna4_alloc_total, memory_order_relaxed);
     if (!garnet_managed_dualcopy_eligible_headroom(1u, 0, 0, reqBytes, 0, vramMt, hostProbe, workingSet, curAlloc)) {
@@ -2035,23 +2055,34 @@ GARNET_INTERNAL NSArray<RDNA4Buffer *> *rdna4_managed_snapshot_dirty(void) {
     _asz = (NSUInteger)mr.size;
     const BOOL wantZero = !(nozero || initBytes);
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (RDNA4P.on) {
-        r = rdna4_mem_alloc((uint32_t)vramMt, mr, NO, wantZero, _vkbuf, VK_NULL_HANDLE, &_pm);
-        if (r == VK_SUCCESS) {
-            _pooled = YES;
-            if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
-            r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _pm.mem, _pm.off);
+    int chosenVramMt = vramMt;
+    for (int tryIdx = 0; tryIdx < 2; tryIdx++) {
+        const int curMt = (tryIdx == 0) ? vramMt : fallbackVramMt;
+        if (curMt < 0) break;
+        if (RDNA4P.on) {
+            r = rdna4_mem_alloc((uint32_t)curMt, mr, NO, wantZero, _vkbuf, VK_NULL_HANDLE, &_pm);
+            if (r == VK_SUCCESS) {
+                chosenVramMt = curMt;
+                _pooled = YES;
+                if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _pm.mem, _pm.off);
+                break;
+            }
+        } else {
+            VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+            VkMemoryAllocateInfo ma = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = RDNA4R.bufferAddress ? &flags : NULL,
+                .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)curMt };
+            r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &_vkmem);
+            if (r == VK_SUCCESS) {
+                chosenVramMt = curMt;
+                if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
+                r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
+                break;
+            }
         }
-    } else {
-        VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
-        VkMemoryAllocateInfo ma = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = RDNA4R.bufferAddress ? &flags : NULL,
-            .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)vramMt };
-        r = vkAllocateMemory(RDNA4R.dev, &ma, NULL, &_vkmem);
-        if (r == VK_SUCCESS) {
-            if (!_noacct) atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz);
-            r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
-        }
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
     }
+    vramMt = chosenVramMt;
     if (r != VK_SUCCESS) {
         [self rdna4ManagedDualCleanupPartial];
         return NO;
@@ -2269,6 +2300,7 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 }
 - (instancetype)rdna4ImportHostPointer:(void *)p length:(NSUInteger)len ownedSpan:(uint64_t)ownedSpan deallocator:(void (^)(void *, NSUInteger))d error:(NSError **)err {
     #define NCFAIL(code, ...) do { NSString *m_ = [NSString stringWithFormat:__VA_ARGS__]; RDNA4LOG_WARN("newBufferWithBytesNoCopy: refused: %s", m_.UTF8String); if (err) *err = rdna4_err(code, m_); return nil; } while (0)
+    _vramMt = -1;
     if (!p || !len) NCFAIL(110, @"NULL pointer or zero length");
     if (((_opts >> 4) & 0xF) > 1) NCFAIL(111, @"storage mode %lu: only Shared and Managed client memory can be wrapped", (unsigned long)((_opts >> 4) & 0xF));
     if (!rdna4_radv_open(err)) return nil;
@@ -2311,7 +2343,7 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
         if (err) *err = rdna4_err(118, message);
         return nil;
     }
-    _imported = YES; _impSpan = span;
+    _imported = YES; _impSpan = span; _vramMt = mt;
     @synchronized ([GarnetDevice class]) { RDNA4R.impTotal += span; }
     if (ownedSpan) { _asz = (NSUInteger)span; atomic_fetch_add(&rdna4_alloc_total, (uint64_t)_asz); }
     r = vkBindBufferMemory(RDNA4R.dev, _vkbuf, _vkmem, 0);
@@ -2386,9 +2418,20 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
         }   // P1
         else if (_vkmem) {
             if (_hasLinearTexAlias) {
-                uint64_t sub = 0;
-                rdna4_fence_snapshot(&sub, NULL);
-                rdna4_v4_defer_vk_handle(sub, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)_vkmem);
+                uint64_t sub = 0, comp = 0;
+                rdna4_fence_snapshot(&sub, &comp);
+                if (_imported) {
+                    // Imported host memory must unbind and free before munmap/_deallocator runs;
+                    // defer instead of freeing if GPU retirement timed out.
+                    if (sub <= comp || rdna4_fence_wait_serial(sub, 2000000000ULL)) {
+                        rdna4_v4_reap_retired_if_pending();
+                        vkFreeMemory(RDNA4R.dev, _vkmem, NULL);
+                    } else {
+                        rdna4_v4_defer_vk_handle(sub, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)_vkmem);
+                    }
+                } else {
+                    rdna4_v4_defer_vk_handle(sub, RDNA4X_V4_RETIRE_MEMORY, (uint64_t)(uintptr_t)_vkmem);
+                }
             } else {
                 vkFreeMemory(RDNA4R.dev, _vkmem, NULL);
             }
@@ -2491,17 +2534,31 @@ static void rdna4nc_region_summary(void *p, NSUInteger len, char *out, size_t ca
 - (VkBuffer)rdna4ShadowVkBuffer { return _shadowBuf; }
 - (VkDeviceSize)rdna4ShadowVkOffset { return 0; }
 - (BOOL)rdna4BackingVkMemory:(VkDeviceMemory *)outMem offset:(uint64_t *)outOff size:(uint64_t *)outSize memType:(int *)outMt {
-    if (!_managedDual || _hpHeap || _imported || _vramMt < 0) return NO;
-    VkDeviceMemory mem = _pooled ? _pm.mem : _vkmem;
-    if (mem == VK_NULL_HANDLE) return NO;
-    const uint64_t off = _pooled ? _pm.off : 0ull;
-    const uint64_t cap = _pooled ? _pm.size : (uint64_t)_asz;
-    if (!cap) return NO;
-    if (outMem) *outMem = mem;
-    if (outOff) *outOff = off;
-    if (outSize) *outSize = cap;
-    if (outMt) *outMt = _vramMt;
-    return YES;
+    if (_hpHeap || _vramMt < 0) return NO;
+    if (_managedDual) {
+        if (_imported) return NO;
+        VkDeviceMemory mem = _pooled ? _pm.mem : _vkmem;
+        if (mem == VK_NULL_HANDLE) return NO;
+        const uint64_t off = _pooled ? _pm.off : 0ull;
+        const uint64_t cap = _pooled ? _pm.size : (uint64_t)_asz;
+        if (!cap) return NO;
+        if (outMem) *outMem = mem;
+        if (outOff) *outOff = off;
+        if (outSize) *outSize = cap;
+        if (outMt) *outMt = _vramMt;
+        return YES;
+    }
+    if (_imported) {
+        if (_hostReadOnly || _vkmem == VK_NULL_HANDLE || _vkoff > _impSpan) return NO;
+        const uint64_t cap = _impSpan - (uint64_t)_vkoff;
+        if (!cap) return NO;
+        if (outMem) *outMem = _vkmem;
+        if (outOff) *outOff = (uint64_t)_vkoff;
+        if (outSize) *outSize = cap;
+        if (outMt) *outMt = _vramMt;
+        return YES;
+    }
+    return NO;
 }
 - (void)rdna4MarkLinearTexAlias { _hasLinearTexAlias = YES; }
 - (uint32_t)rdna4DrainManagedDirty:(garnet_managed_range_t *)outRanges max:(uint32_t)maxRanges needsZero:(BOOL *)outNeedsZero {

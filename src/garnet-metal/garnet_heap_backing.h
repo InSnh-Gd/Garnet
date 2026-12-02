@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RDNA4HB_MAX_NORMAL (64ULL << 20)
+#define RDNA4HB_MAX_NORMAL (256ULL << 20)
 #define RDNA4HB_TARGET_BLOCK (4ULL << 20)
 #define RDNA4HB_HUGE_PAGE (2ULL << 20)
 

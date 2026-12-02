@@ -12,6 +12,40 @@
 #define GARNET_MANAGED_DUALCOPY_MIN      (64ULL << 10)
 #define GARNET_MANAGED_DUALCOPY_MAX      (256ULL << 20)
 #define GARNET_MANAGED_VRAM_RESERVE_MIN  (2ULL << 30)
+#define GARNET_POOL_REC_CAP_MIN          (256ULL << 20)
+#define GARNET_POOL_REC_CAP_MAX          (1536ULL << 20)
+
+// Scale the memory pool recycle cache to 1/8 of discovered DEVICE_LOCAL VRAM,
+// clamped to [256 MiB, 1.5 GiB] so large working sets avoid eviction thrashing
+// while smaller-VRAM GPUs remain bounded.
+static inline uint64_t garnet_pool_recycle_cap(uint64_t vram_bytes) {
+    const uint64_t scaled = vram_bytes >> 3;
+    if (scaled < GARNET_POOL_REC_CAP_MIN) return GARNET_POOL_REC_CAP_MIN;
+    if (scaled > GARNET_POOL_REC_CAP_MAX) return GARNET_POOL_REC_CAP_MAX;
+    return scaled;
+}
+
+// Pick primary and fallback DEVICE_LOCAL memory types for dual-copy Managed VRAM.
+// On Full-BAR hosts, prefer HOST_VISIBLE VRAM (PTE.D=0, non-DCC) so linear VkImage
+// aliases never share pages with GFX12 DCC-enabled NO_CPU_ACCESS BOs; fall back to
+// NO_CPU_ACCESS on OOM. On Small-BAR hosts, keep NO_CPU_ACCESS so BAR0 stays free
+// for scanout slots and linear aliasing stays fail-closed.
+static inline void garnet_managed_choose_vram_memtypes(int full_bar,
+                                                       int vram_visible_mt,
+                                                       int vram_only_mt,
+                                                       int *primary_out,
+                                                       int *fallback_out) {
+    int primary = -1, fallback = -1;
+    if (full_bar && vram_visible_mt >= 0) {
+        primary = vram_visible_mt;
+        if (vram_only_mt >= 0 && vram_only_mt != primary) fallback = vram_only_mt;
+    } else {
+        primary = vram_only_mt >= 0 ? vram_only_mt : (full_bar ? vram_visible_mt : -1);
+        if (full_bar && vram_visible_mt >= 0 && vram_visible_mt != primary) fallback = vram_visible_mt;
+    }
+    if (primary_out) *primary_out = primary;
+    if (fallback_out) *fallback_out = fallback;
+}
 
 typedef struct {
     uint64_t offset;
@@ -123,6 +157,23 @@ static inline int garnet_managed_compute_wait_needed(uint64_t published_seq) {
     return garnet_managed_compute_wait_needed_ex(published_seq, 0ULL);
 }
 
+// Allow a compute-queue submission to record and submit managedInit directly on
+// the compute queue ([managedInit, linearInit, vk] in one vkQueueSubmit) when no
+// prior GFX ordering dependency, in-flight GFX work, concurrent GFX upload prep,
+// or uncompleted GFX managed upload requires cross-queue GFX serialization.
+static inline int garnet_managed_compute_single_submit_ok(int submit_compute,
+                                                          uint64_t pre_wait,
+                                                          uint32_t gfx_inflight,
+                                                          uint32_t prep_active,
+                                                          uint64_t pub_gfx_managed_seq,
+                                                          uint64_t done_managed_seq,
+                                                          int has_compute_pool) {
+    if (!submit_compute || !has_compute_pool) return 0;
+    if (pre_wait > 0ULL || gfx_inflight > 0u || prep_active > 0u) return 0;
+    if (garnet_managed_compute_wait_needed_ex(pub_gfx_managed_seq, done_managed_seq)) return 0;
+    return 1;
+}
+
 // Copy-path-b writeback host visibility policy: host-visible backings (IOSurface, Shared,
 // NoCopy) need immediate host visibility; dual-copy Managed buffers write back into
 // DEVICE_LOCAL VRAM only and defer VRAM->shadow host sync strictly to synchronizeResource:.
@@ -130,9 +181,44 @@ static inline int garnet_ios_writeback_needs_host_sync(int is_managed_dual) {
     return is_managed_dual ? 0 : 1;
 }
 
-// Zero-copy linear VRAM image alias eligibility for -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:].
-// Strictly limited to DEVICE_LOCAL dual-copy Managed buffers whose linear subresource layout,
-// memory type, alignment, and capacity match the requested Metal buffer view with zero copies.
+// Zero-copy linear image alias eligibility for -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:].
+// Supports non-DCC HOST_VISIBLE DEVICE_LOCAL Managed dual-copy buffers and imported host-memory
+// buffers (GTT, PTE.D=0). Fail-closed: rejects NO_CPU_ACCESS BOs (GFX12 PTE.D=1 DCC) and any
+// format, layout, memory type, alignment, granularity, or bounds mismatch.
+static inline int garnet_buf_tex_linear_eligible_ex(int backing_eligible,
+                                                    int no_cpu_access,
+                                                    int disabled,
+                                                    int is_bc,
+                                                    int is_ds,
+                                                    int is_2d,
+                                                    uint32_t mip_levels,
+                                                    uint32_t array_layers,
+                                                    uint32_t samples,
+                                                    uint64_t bpr,
+                                                    uint64_t row_pitch,
+                                                    uint64_t subresource_offset,
+                                                    int backing_mt,
+                                                    uint32_t mem_type_bits,
+                                                    uint64_t buf_mem_off,
+                                                    uint64_t buf_mem_cap,
+                                                    uint64_t tex_offset,
+                                                    uint64_t mem_align,
+                                                    uint64_t buf_img_gran,
+                                                    uint64_t req_size) {
+    if (!backing_eligible || no_cpu_access || disabled) return 0;
+    if (is_bc || is_ds || !is_2d) return 0;
+    if (mip_levels != 1u || array_layers != 1u || samples != 1u) return 0;
+    if (!bpr || row_pitch != bpr || subresource_offset != 0ULL) return 0;
+    if (backing_mt < 0 || backing_mt >= 32) return 0;
+    if ((mem_type_bits & (1u << (unsigned)backing_mt)) == 0u) return 0;
+    if (!req_size || tex_offset > buf_mem_cap || req_size > buf_mem_cap - tex_offset) return 0;
+    if (tex_offset > UINT64_MAX - buf_mem_off) return 0;
+    const uint64_t bind_off = buf_mem_off + tex_offset;
+    if (mem_align > 1ULL && (bind_off % mem_align) != 0ULL) return 0;
+    if (buf_img_gran > 1ULL && (bind_off % buf_img_gran) != 0ULL) return 0;
+    return 1;
+}
+
 static inline int garnet_buf_tex_linear_eligible(int is_managed_dual,
                                                  int disabled,
                                                  int is_bc,
@@ -152,18 +238,11 @@ static inline int garnet_buf_tex_linear_eligible(int is_managed_dual,
                                                  uint64_t mem_align,
                                                  uint64_t buf_img_gran,
                                                  uint64_t req_size) {
-    if (!is_managed_dual || disabled) return 0;
-    if (is_bc || is_ds || !is_2d) return 0;
-    if (mip_levels != 1u || array_layers != 1u || samples != 1u) return 0;
-    if (!bpr || row_pitch != bpr || subresource_offset != 0ULL) return 0;
-    if (vram_mt < 0 || vram_mt >= 32) return 0;
-    if ((mem_type_bits & (1u << (unsigned)vram_mt)) == 0u) return 0;
-    if (!req_size || tex_offset > buf_mem_cap || req_size > buf_mem_cap - tex_offset) return 0;
-    if (tex_offset > UINT64_MAX - buf_mem_off) return 0;
-    const uint64_t bind_off = buf_mem_off + tex_offset;
-    if (mem_align > 1ULL && (bind_off % mem_align) != 0ULL) return 0;
-    if (buf_img_gran > 1ULL && (bind_off % buf_img_gran) != 0ULL) return 0;
-    return 1;
+    return garnet_buf_tex_linear_eligible_ex(is_managed_dual, 0, disabled, is_bc, is_ds, is_2d,
+                                             mip_levels, array_layers, samples,
+                                             bpr, row_pitch, subresource_offset,
+                                             vram_mt, mem_type_bits, buf_mem_off, buf_mem_cap,
+                                             tex_offset, mem_align, buf_img_gran, req_size);
 }
 
 // Records a CPU-modified byte range [offset, offset + length) clamped to [0, buf_len).

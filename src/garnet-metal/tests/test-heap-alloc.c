@@ -844,15 +844,53 @@ static void test_private_single_slab_and_fast_buffer_query(void) {
         rdna4hb_destroy(&hb);
     }
 
-    // 2. Large (>64 MiB) single-slab Private heap caps each slab at 64 MiB (2 MiB-aligned)
-    //    and handles remaining capacity without stranding.
+    // 2. Large (>64 MiB) Private automatic single-slab heaps keep slabs up to
+    //    RDNA4HB_MAX_NORMAL (256 MiB) warm across iterations with 2 MiB huge-page
+    //    alignment, while still reclaiming cleanly on explicit empty purge.
     {
-        CHECK("single-slab target caps at 64 MiB and preserves 2 MiB alignment",
-              rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 128 * MIB) == 64 * MIB &&
-                  rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 64 * MIB) == 64 * MIB &&
+        rdna4hb_heap hb;
+        const uint64_t heapSz = 102 * MIB;
+        rdna4hb_init(&hb, heapSz, RDNA4HB_MAX_NORMAL);
+        rdna4hb_enable_single_slab(&hb);
+        rdna4hb_res res = {0};
+        CHECK("102 MiB Private single-slab alloc is non-exclusive and 2 MiB-aligned",
+              rdna4hb_alloc_ex(&hb, heapSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_NEED_BLOCK &&
+                  !res.exclusive && !res.dedicated &&
+                  res.block_size == heapSz && (res.block_size % RDNA4HB_HUGE_PAGE) == 0,
+              "excl=%u ded=%u block_size=%llu", res.exclusive, res.dedicated, (unsigned long long)res.block_size);
+        uint64_t blk = 0;
+        CHECK("102 MiB add warm slab block",
+              rdna4hb_add_block(&hb, res.block_size, 0, 0, 0, res.exclusive, 0, (void *)0x720, NULL, &blk),
+              "add_block");
+        CHECK("102 MiB first lease binds inside warm slab",
+              rdna4hb_alloc_ex(&hb, heapSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+                  res.block == blk && res.offset == 0,
+              "blk=%llu off=%llu", (unsigned long long)res.block, (unsigned long long)res.offset);
+        rdna4hb_release(&hb, res.lease, 1);
+        rdna4hb_reap(&hb, 1);
+        rdna4hb_reclaim rec = {0};
+        CHECK("102 MiB warm slab retained under keep_slabs=1",
+              !rdna4hb_take_reclaimable_ex(&hb, 1, &rec) && hb.nblk == 1 && hb.backing == heapSz,
+              "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
+        CHECK("102 MiB next iteration reuses warm slab with zero new Vulkan allocs",
+              rdna4hb_alloc_ex(&hb, heapSz, 65536, 4096, 1, 0, 0, 0, 0, NULL, &res) == RDNA4HB_R_OK &&
+                  res.block == blk && res.offset == 0 && hb.nblk == 1,
+              "blk=%llu off=%llu nblk=%zu", (unsigned long long)res.block, (unsigned long long)res.offset, hb.nblk);
+        rdna4hb_release(&hb, res.lease, 2);
+        rdna4hb_reap(&hb, 2);
+        CHECK("102 MiB empty purge (keep_slabs=0) reclaims warm slab cleanly",
+              rdna4hb_take_reclaimable_ex(&hb, 0, &rec) && rec.id == blk && hb.nblk == 0 && hb.backing == 0,
+              "nblk=%zu backing=%llu", hb.nblk, (unsigned long long)hb.backing);
+        rdna4hb_destroy(&hb);
+
+        CHECK("single-slab target caps at 256 MiB and preserves 2 MiB alignment",
+              rdna4hb_single_slab_target(512 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 512 * MIB) == 256 * MIB &&
+                  rdna4hb_single_slab_target(512 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 256 * MIB) == 256 * MIB &&
+                  rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 128 * MIB) == 128 * MIB &&
+                  rdna4hb_single_slab_target(102 * MIB, RDNA4HB_MAX_NORMAL, 102 * MIB, 102 * MIB) == 102 * MIB &&
                   rdna4hb_single_slab_target(10 * MIB, RDNA4HB_MAX_NORMAL, 256 * KIB, 10 * MIB) == 10 * MIB &&
                   rdna4hb_single_slab_target(2 * MIB, RDNA4HB_MAX_NORMAL, 64 * KIB, 2 * MIB) == 2 * MIB &&
-                  rdna4hb_single_slab_target(128 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 5 * MIB) == 4 * MIB &&
+                  rdna4hb_single_slab_target(512 * MIB, RDNA4HB_MAX_NORMAL, 1 * MIB, 5 * MIB) == 4 * MIB &&
                   rdna4hb_single_slab_target(2 * MIB, RDNA4HB_MAX_NORMAL, 4 * MIB, 2 * MIB) == 0,
               "single_slab_target");
     }

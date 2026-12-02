@@ -94,7 +94,7 @@ GARNET_INTERNAL void rdna4_image_transition(VkCommandBuffer cmd, RDNA4Texture *t
     [t setLayout:newLayout];
 }
 GARNET_INTERNAL VkImageLayout rdna4_use_layout(RDNA4Texture *texture, VkImageLayout preferred) {
-    return [texture rdna4IOSLinear] ? VK_IMAGE_LAYOUT_GENERAL : preferred;
+    return ([texture rdna4IOSLinear] || [texture rdna4BufLinear]) ? VK_IMAGE_LAYOUT_GENERAL : preferred;
 }
 // Layout transition recorded into cmd; the texture object tracks the layout at RECORD time (command buffers execute in order).
 GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout nl) {
@@ -118,7 +118,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *t, VkImageL
         [t setLayout:nl];
         return;
     }
-    if (![t rdna4IOSLinear]) rdna4_image_transition(cmd, t, [t layout], nl);
+    if (![t rdna4IOSLinear]) rdna4_image_transition(cmd, t, [t layout], rdna4_use_layout(t, nl));
 }
 GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *t, VkImageLayout nl) {
     if ([t rdna4IsTexel]) {
@@ -140,6 +140,7 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *t, 
         return;
     }
     if ([t rdna4IOSLinear]) return;
+    nl = rdna4_use_layout(t, nl);
     const VkImageLayout oldLayout = [t layout];
     if (oldLayout == nl) return;
     VkImage img = [t vkImage];
@@ -1369,14 +1370,14 @@ RDNA4_DNR(RDNA4Texture)
     #undef IOSFAIL
     return self;
 }
-// shortcut: opt-in until multi-alias Managed buffer linear-image cache/layout coherency is fixed
 static BOOL rdna4_buf_tex_linear_enabled(void) {
-    const char *env = getenv("GARNET_BUF_TEX_LINEAR");
-    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+    const char *env = getenv("GARNET_NO_BUF_TEX_LINEAR");
+    return (env && env[0] == '1' && env[1] == '\0') ? NO : YES;
 }
 // A texture over a buffer (Metal's linear texture; QuartzCore's client-memory backing stores). Single-level 2D, formats of the table, Shared/Managed buffer.
-// For DEVICE_LOCAL dual-copy Managed buffers, binds a zero-copy VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR VkImage directly onto the buffer's VRAM
-// memory (initialLayout PREINITIALIZED) when layout, alignment, and format support match; otherwise falls back fail-closed to copy path (b).
+// For non-DCC HOST_VISIBLE Managed dual-copy VRAM and imported host-memory buffers (PTE.D=0), binds a zero-copy
+// VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR VkImage directly onto the buffer's backing memory
+// (initialLayout PREINITIALIZED) when layout, alignment, and format support match; otherwise falls back fail-closed to copy path (b).
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d buffer:(RDNA4Buffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr error:(NSError **)err {
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         self = [self initTextureBufferWithDevice:dev descriptor:d buffer:b offset:off error:err];
@@ -1408,11 +1409,21 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
     VkImageCreateInfo ic = plan.create;
     VkDeviceMemory bMem = VK_NULL_HANDLE;
     uint64_t bMemOff = 0ull, bMemCap = 0ull;
-    int bVramMt = -1;
-    if (!plan.isDS && [b rdna4ManagedDual] && rdna4_buf_tex_linear_enabled() &&
-        [b rdna4BackingVkMemory:&bMem offset:&bMemOff size:&bMemCap memType:&bVramMt]) {
+    int bBackingMt = -1;
+    const BOOL isManagedDual = [b rdna4ManagedDual];
+    const BOOL isImported = [b rdna4Imported];
+    if (!plan.isDS && (isManagedDual || isImported) && ![b rdna4HostReadOnly] &&
+        rdna4_buf_tex_linear_enabled() &&
+        [b rdna4BackingVkMemory:&bMem offset:&bMemOff size:&bMemCap memType:&bBackingMt]) {
+        const int noCpuAccess = (bBackingMt < 0 || (uint32_t)bBackingMt >= RDNA4R.mp.memoryTypeCount ||
+            (RDNA4R.mp.memoryTypes[bBackingMt].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0u) ? 1 : 0;
+        if (!noCpuAccess) {
+        VkExternalMemoryImageCreateInfo emi = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        };
         VkImageCreateInfo lic = ic;
-        lic.pNext = NULL;
+        lic.pNext = isImported ? &emi : NULL;
         lic.tiling = VK_IMAGE_TILING_LINEAR;
         lic.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
         lic.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -1468,6 +1479,7 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
                     VkSubresourceLayout planeLayout = { .offset = 0, .size = 0, .rowPitch = bpr };
                     VkImageDrmFormatModifierExplicitCreateInfoEXT modifierInfo = {
                         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+                        .pNext = isImported ? &emi : NULL,
                         .drmFormatModifier = 0, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &planeLayout };
                     VkImageCreateInfo explicitIc = lic;
                     explicitIc.pNext = &modifierInfo;
@@ -1479,13 +1491,15 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
                     }
                 }
             }
-            if (li != VK_NULL_HANDLE &&
-                garnet_buf_tex_linear_eligible(1, 0, rdna4_fmt_is_bc(_fmt) ? 1 : 0, 0, 1,
-                                               lic.mipLevels, lic.arrayLayers, (uint32_t)lic.samples,
-                                               (uint64_t)bpr, (uint64_t)sl.rowPitch, (uint64_t)sl.offset,
-                                               bVramMt, mr.memoryTypeBits, bMemOff, bMemCap, (uint64_t)off,
-                                               (uint64_t)mr.alignment, (uint64_t)RDNA4R.lim.bufferImageGranularity,
-                                               (uint64_t)mr.size) &&
+            const BOOL hostBaseAligned = !isImported || mr.alignment <= 1ull ||
+                ((((uintptr_t)[b contents] - (uintptr_t)[b rdna4VkOffset]) % (uintptr_t)mr.alignment) == 0);
+            if (li != VK_NULL_HANDLE && hostBaseAligned &&
+                garnet_buf_tex_linear_eligible_ex(1, noCpuAccess, 0, rdna4_fmt_is_bc(_fmt) ? 1 : 0, 0, 1,
+                                                  lic.mipLevels, lic.arrayLayers, (uint32_t)lic.samples,
+                                                  (uint64_t)bpr, (uint64_t)sl.rowPitch, (uint64_t)sl.offset,
+                                                  bBackingMt, mr.memoryTypeBits, bMemOff, bMemCap, (uint64_t)off,
+                                                  (uint64_t)mr.alignment, (uint64_t)RDNA4R.lim.bufferImageGranularity,
+                                                  (uint64_t)mr.size) &&
                 vkBindImageMemory(RDNA4R.dev, li, bMem, (VkDeviceSize)(bMemOff + (uint64_t)off)) == VK_SUCCESS) {
                 _img = li;
                 _bufLinear = YES;
@@ -1499,6 +1513,7 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
             } else if (li != VK_NULL_HANDLE) {
                 vkDestroyImage(RDNA4R.dev, li, NULL);
             }
+        }
         }
     }
     if (!_bufLinear) {
@@ -1532,8 +1547,8 @@ static BOOL rdna4_buf_tex_linear_enabled(void) {
     if (vr != VK_SUCCESS) BFAIL(130, @"vkCreateImageView = %d", vr);
     _hostBuf = b; _hoff = off; _ibase = (uint8_t *)[b contents] + off; _ibpr = bpr;
     RDNA4LOG("RDNA4Texture %p: %lux%lu pf %lu over buffer %p offset %lu bytesPerRow %lu (%s memory; %s)", (__bridge void *)self, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf,
-           (__bridge void *)b, (unsigned long)off, (unsigned long)bpr, [b rdna4Imported] ? "client" : "bundle",
-           _bufLinear ? "linear VRAM alias" : "copy path b");
+           (__bridge void *)b, (unsigned long)off, (unsigned long)bpr, isImported ? "client" : "bundle",
+           _bufLinear ? (isImported ? "linear host alias" : "linear VRAM alias") : "copy path b");
     #undef BFAIL
     return self;
 }

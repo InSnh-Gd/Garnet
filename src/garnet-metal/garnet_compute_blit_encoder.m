@@ -669,10 +669,31 @@ RDNA4_ENCODER_SHARED
             if (b) [_cb rdna4BufferTouch:b write:((_st.roBufMask & (1u << i)) == 0u && ![b rdna4HostReadOnly]) endPass:nil];
         }
         if (indirect) [_cb rdna4BufferTouch:indirect write:NO endPass:nil];
+        for (uint64_t m = _st.texMaskLo; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m); m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i];
+            if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]]) {
+                RDNA4Buffer *b = (RDNA4Buffer *)[t buffer];
+                [_cb rdna4BufferTouch:b write:([t rdna4IsWritableUsage] && ![b rdna4HostReadOnly]) endPass:nil];
+            }
+        }
+        for (uint64_t m = _st.texMaskHi; m; ) {
+            unsigned i = (unsigned)__builtin_ctzll(m) + 64u; m &= m - 1ull;
+            RDNA4Texture *t = _st.tex[i];
+            if (t && [t rdna4BufLinear] && [[t buffer] isKindOfClass:[RDNA4Buffer class]]) {
+                RDNA4Buffer *b = (RDNA4Buffer *)[t buffer];
+                [_cb rdna4BufferTouch:b write:([t rdna4IsWritableUsage] && ![b rdna4HostReadOnly]) endPass:nil];
+            }
+        }
         for (id res in _argumentResources) {
             if ([res isKindOfClass:[RDNA4Buffer class]]) {
                 RDNA4Buffer *b = (RDNA4Buffer *)res;
                 [_cb rdna4BufferTouch:b write:([_argumentWritable containsObject:b] && ![b rdna4HostReadOnly]) endPass:nil];
+            } else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                       [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]]) {
+                RDNA4Texture *t = (RDNA4Texture *)res;
+                RDNA4Buffer *b = (RDNA4Buffer *)[t buffer];
+                [_cb rdna4BufferTouch:b write:(([_argumentWritable containsObject:t] || [t rdna4IsWritableUsage]) && ![b rdna4HostReadOnly]) endPass:nil];
             } else if ([res isKindOfClass:[RDNA4Heap class]]) {
                 for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                     if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable]) {
@@ -686,6 +707,10 @@ RDNA4_ENCODER_SHARED
             if ([res isKindOfClass:[RDNA4Buffer class]]) {
                 RDNA4Buffer *b = (RDNA4Buffer *)res;
                 [_cb rdna4BufferTouch:b write:![b rdna4HostReadOnly] endPass:nil];
+            } else if ([res isKindOfClass:[RDNA4Texture class]] && [(RDNA4Texture *)res rdna4BufLinear] &&
+                       [[(RDNA4Texture *)res buffer] isKindOfClass:[RDNA4Buffer class]]) {
+                RDNA4Buffer *b = (RDNA4Buffer *)[(RDNA4Texture *)res buffer];
+                [_cb rdna4BufferTouch:b write:([(RDNA4Texture *)res rdna4IsWritableUsage] && ![b rdna4HostReadOnly]) endPass:nil];
             } else if ([res isKindOfClass:[RDNA4Heap class]]) {
                 for (id child in [(RDNA4Heap *)res rdna4LiveResources]) {
                     if ([child isKindOfClass:[RDNA4Buffer class]] && ![child isAliasable]) {

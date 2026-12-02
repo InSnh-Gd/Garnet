@@ -24,6 +24,7 @@ static void *test_mem_realloc(void *ptr, size_t bytes) {
 #include "garnet_impcache.h"
 #include "garnet_vram_surf.h"
 #include "garnet_heap_backing.h"
+#include "garnet_managed_dirty.h"
 
 static unsigned g_checks, g_fails;
 
@@ -890,13 +891,24 @@ static void suite_heap_backing(void) {
     rdna4hb_release(&h, r.lease, 0); rdna4hb_reap(&h, 0); rdna4hb_handle_close(&h, block);
     CHECK("hb handle close reclaims", rdna4hb_take_reclaimable(&h, &gone));
 
-    rdna4hb_destroy(&h); rdna4hb_init(&h, 128 * MIB, RDNA4HB_MAX_NORMAL);
-    k = rdna4hb_alloc(&h, 65 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r);
-    CHECK("hb large exclusive",
-          k == RDNA4HB_R_NEED_BLOCK && r.exclusive && !r.dedicated && r.block_size == 65 * MIB &&
+    rdna4hb_destroy(&h); rdna4hb_init(&h, 512 * MIB, RDNA4HB_MAX_NORMAL);
+    k = rdna4hb_alloc(&h, 257 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r);
+    CHECK("hb large exclusive >256 MiB",
+          k == RDNA4HB_R_NEED_BLOCK && r.exclusive && !r.dedicated && r.block_size == 257 * MIB &&
           hb_add(&h, r.block_size, 0, 0, 0, 1, 0x5000, &block) &&
-          rdna4hb_alloc(&h, 65 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r) == RDNA4HB_R_OK && r.offset == 0 &&
-          rdna4hb_alloc(&h, 64 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r) == RDNA4HB_R_NO_SPACE && h.backing <= h.size);
+          rdna4hb_alloc(&h, 257 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r) == RDNA4HB_R_OK && r.offset == 0 &&
+          rdna4hb_alloc(&h, 256 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r) == RDNA4HB_R_NO_SPACE && h.backing <= h.size);
+
+    rdna4hb_destroy(&h); rdna4hb_init(&h, 128 * MIB, RDNA4HB_MAX_NORMAL);
+    k = rdna4hb_alloc(&h, 102 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r);
+    CHECK("hb 102 MiB warm non-exclusive block",
+          k == RDNA4HB_R_NEED_BLOCK && !r.exclusive && !r.dedicated && r.block_size == 102 * MIB &&
+          hb_add(&h, r.block_size, 0, 0, 0, r.exclusive, 0x5100, &block) &&
+          rdna4hb_alloc(&h, 102 * MIB, 4096, 4096, 1, 0, 0, 0, NULL, &r) == RDNA4HB_R_OK && r.offset == 0);
+    rdna4hb_release(&h, r.lease, 1); rdna4hb_reap(&h, 1);
+    CHECK("hb 102 MiB stays warm under keep_slabs=1 and reclaims under keep_slabs=0",
+          !rdna4hb_take_reclaimable_ex(&h, 1, &gone) && h.backing == 102 * MIB &&
+          rdna4hb_take_reclaimable_ex(&h, 0, &gone) && gone.size == 102 * MIB && h.backing == 0);
 
     rdna4hb_destroy(&h); rdna4hb_init(&h, 8 * MIB, RDNA4HB_MAX_NORMAL);
     rdna4hb_alloc(&h, 64 * KIB, 256, 256, 1, 0, 0, 0, NULL, &r); hb_add(&h, r.block_size, 0, 0, 0, 0, 0x6000, &block);
@@ -981,6 +993,79 @@ static void suite_heap_backing(void) {
     rdna4hb_destroy(&h);
 }
 
+static void suite_managed_and_linear_policy(void) {
+    // 1. Dynamic VRAM-scaled pool recycle capacity across representative GPU VRAM sizes.
+    CHECK("recCap 0/2G clamp to 256M floor",
+          garnet_pool_recycle_cap(0ULL) == 256 * MIB &&
+          garnet_pool_recycle_cap(2 * GIB) == 256 * MIB);
+    CHECK("recCap 4G/8G scale linearly as VRAM/8",
+          garnet_pool_recycle_cap(4 * GIB) == 512 * MIB &&
+          garnet_pool_recycle_cap(8 * GIB) == 1024 * MIB);
+    CHECK("recCap 12G/16G/24G cap at 1.5 GiB ceiling",
+          garnet_pool_recycle_cap(12 * GIB) == 1536 * MIB &&
+          garnet_pool_recycle_cap(16 * GIB) == 1536 * MIB &&
+          garnet_pool_recycle_cap(24 * GIB) == 1536 * MIB);
+
+    // 2. Dual-copy Managed VRAM memory type selection: Full-BAR prefers HOST_VISIBLE (PTE.D=0)
+    //    with NO_CPU_ACCESS OOM spill; Small-BAR stays on NO_CPU_ACCESS only.
+    {
+        int pri = -1, fb = -1;
+        garnet_managed_choose_vram_memtypes(1, 3, 0, &pri, &fb);
+        CHECK("managed full-bar prefers visible VRAM with non-visible spill", pri == 3 && fb == 0);
+        garnet_managed_choose_vram_memtypes(1, 3, -1, &pri, &fb);
+        CHECK("managed full-bar visible-only layout works without non-visible type", pri == 3 && fb == -1);
+        garnet_managed_choose_vram_memtypes(1, -1, 0, &pri, &fb);
+        CHECK("managed full-bar falls back to non-visible when visible missing", pri == 0 && fb == -1);
+        garnet_managed_choose_vram_memtypes(0, 3, 0, &pri, &fb);
+        CHECK("managed small-bar stays on non-visible VRAM without touching BAR0", pri == 0 && fb == -1);
+        garnet_managed_choose_vram_memtypes(0, 3, -1, &pri, &fb);
+        CHECK("managed small-bar refuses visible-only VRAM", pri == -1 && fb == -1);
+    }
+
+    // 3. Fail-closed GFX12 DCC guard (!no_cpu_access) and imported host-memory linear aliasing.
+    CHECK("buf_tex_linear_ex rejects NO_CPU_ACCESS BO (PTE.D=1 DCC) fail-closed",
+          garnet_buf_tex_linear_eligible_ex(1, 1, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            16896ULL, 16896ULL, 0ULL, 0, 0x1u,
+                                            0ULL, 64 * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 0);
+    CHECK("buf_tex_linear_ex accepts non-DCC HOST_VISIBLE Managed VRAM",
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            16896ULL, 16896ULL, 0ULL, 3, 0x9u,
+                                            65536ULL, 64 * MIB, 0ULL, 256ULL, 1ULL, 52715520ULL) == 1);
+    CHECK("buf_tex_linear_ex accepts imported host GTT (PTE.D=0) with zero and aligned delta",
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            0ULL, 88 * MIB, 0ULL, 256ULL, 4096ULL, 87699456ULL) == 1 &&
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            4096ULL, 88 * MIB, 4096ULL, 256ULL, 4096ULL, 87699456ULL) == 1);
+    CHECK("buf_tex_linear_ex rejects kill-switch, unaligned delta, granularity, and OOB on imported GTT",
+          garnet_buf_tex_linear_eligible_ex(1, 0, 1, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            0ULL, 88 * MIB, 0ULL, 256ULL, 4096ULL, 87699456ULL) == 0 &&
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            128ULL, 88 * MIB, 0ULL, 256ULL, 1ULL, 87699456ULL) == 0 &&
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            256ULL, 88 * MIB, 0ULL, 256ULL, 4096ULL, 87699456ULL) == 0 &&
+          garnet_buf_tex_linear_eligible_ex(1, 0, 0, 0, 0, 1, 1u, 1u, 1u,
+                                            15616ULL, 15616ULL, 0ULL, 5, 0x20u,
+                                            0ULL, 87699456ULL, 4096ULL, 256ULL, 4096ULL, 87699456ULL) == 0);
+
+    // 4. Compute-queue single-submit managed upload routing policy.
+    CHECK("managed compute single-submit allowed when idle on GFX with compute pool",
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 0u, 0ULL, 0ULL, 1) == 1 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 0u, 5ULL, 5ULL, 1) == 1 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 0u, 5ULL, 7ULL, 1) == 1);
+    CHECK("managed compute single-submit fails closed on GFX deps, inflight work, or missing pool",
+          garnet_managed_compute_single_submit_ok(0, 0ULL, 0u, 0u, 0ULL, 0ULL, 1) == 0 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 0u, 0ULL, 0ULL, 0) == 0 &&
+          garnet_managed_compute_single_submit_ok(1, 1ULL, 0u, 0u, 0ULL, 0ULL, 1) == 0 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 1u, 0u, 0ULL, 0ULL, 1) == 0 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 1u, 0ULL, 0ULL, 1) == 0 &&
+          garnet_managed_compute_single_submit_ok(1, 0ULL, 0u, 0u, 5ULL, 4ULL, 1) == 0);
+}
+
 int main(void) {
     suite_nocopy();
     suite_buffer_ranges_and_registry();
@@ -989,6 +1074,7 @@ int main(void) {
     suite_bar_policy();
     suite_vram_surf();
     suite_heap_backing();
+    suite_managed_and_linear_policy();
     printf("test-host-memory: %s (%u checks, %u failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }
