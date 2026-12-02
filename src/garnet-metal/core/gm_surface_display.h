@@ -9,6 +9,7 @@
 
 #include "gm_memory_pool.h"
 #include "gm_texture_format.h"
+#include "amd/iosurface_shadow_pure.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,7 +82,29 @@ bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
 void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns);
 uint32_t gm_impcache_evict_idle(gm_impcache_t *c, uint64_t now_ns);
 
-/* ---- WindowServer OPTIMAL Hi-Pool VRAM Surface Cache ---- */
+/* ---- WindowServer OPTIMAL Hi-Pool VRAM Surface Cache & Tier 2 Shadow Consumer ---- */
+typedef struct {
+    void *ctx;
+    /* Selector 45 (RDNA4N_SEL_IOSURF_SHADOW_SEED): QUERY or DRAM_SYNCED. Returns 0 on success. */
+    int (*shadow_seed)(void *ctx,
+                       const struct garnet_iosurf_shadow_seed_in *in,
+                       struct garnet_iosurf_shadow_seed_out *out);
+    /* Selector 44 (RDNA4N_SEL_IOSURF_SHADOW_BIND): CONSUMER_WS or UNBIND. Returns 0 on success. */
+    int (*shadow_bind)(void *ctx,
+                       const struct garnet_iosurf_shadow_bind_in *in,
+                       struct garnet_iosurf_shadow_bind_out *out);
+    /* Imports a read-only kernel shadow BO handle into a Vulkan VkImage for zero-PCIe compositing. */
+    VkResult (*import_shadow_bo)(void *ctx,
+                                 uint32_t bo_handle,
+                                 uint64_t bo_size,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint32_t mtl_fmt,
+                                 VkImage *out_img);
+    /* Releases an imported read-only shadow VkImage (never frees into gm_memory_pool_t). */
+    void (*release_shadow_img)(void *ctx, uint32_t bo_handle, VkImage img);
+} gm_vs_shadow_ops_t;
+
 typedef struct {
     uint64_t        vs_id;
     uint32_t        iosurface_id;
@@ -96,6 +119,13 @@ typedef struct {
     uint64_t        last_write_ns;
     uint32_t        refcnt;
     bool            occupied;
+    /* Tier 2 Read-Only Shared VRAM Shadow consumer state. */
+    bool            is_shadow_ro;
+    uint32_t        shadow_bo_handle;
+    uint64_t        shadow_bo_size;
+    uint64_t        shadow_seed;
+    uint64_t        shadow_last_submit_ns;
+    bool            shadow_dram_coherent;
 } gm_vram_surf_entry_t;
 
 typedef struct {
@@ -107,6 +137,15 @@ typedef struct {
     gm_vram_surf_entry_t entries[GM_VS_CACHE_CAP];
     uint64_t             flushes_completed;
     uint64_t             capture_exclusions;
+    /* Tier 2 opt-in WindowServer VRAM Shadow consumer state (default OFF). */
+    bool                 shadow_consumer_enabled;
+    bool                 shadow_force_dram_sync;
+    gm_vs_shadow_ops_t   shadow_ops;
+    uint64_t             shadow_last_submit_ns;
+    uint64_t             shadow_hits;
+    uint64_t             shadow_rebinds;
+    uint64_t             shadow_dram_fallbacks;
+    uint64_t             shadow_quiesce_deferrals;
 } gm_vram_surf_cache_t;
 
 void gm_vs_cache_init(gm_vram_surf_cache_t *vc, gm_vk_device_t *vkd,
@@ -115,6 +154,44 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc);
 
 /* Exclude screen-capture / readback callers from staying resident in OPTIMAL VRAM. */
 bool gm_vs_caller_is_capture(const char *caller_sym);
+
+/* Explicit opt-in switch evaluation (default OFF unless GARNET_WSI_PRESENT_MODE=vram-shadow
+ * or GARNET_WSI_VRAM_SHADOW_CONSUMER=1, and disabled when GARNET_WSI_FORCE_DRAM_SYNC=1). */
+bool gm_vs_force_dram_sync_active(const char *force_dram_sync_env);
+bool gm_vs_shadow_consumer_enabled(bool is_ws,
+                                   bool kill_flag,
+                                   const char *present_mode_env,
+                                   const char *consumer_env,
+                                   const char *force_dram_sync_env);
+
+/* Configure Tier 2 WindowServer shadow consumer callbacks & opt-in flags. */
+void gm_vs_cache_configure_shadow(gm_vram_surf_cache_t *vc,
+                                  bool enabled,
+                                  bool force_dram_sync,
+                                  const gm_vs_shadow_ops_t *ops);
+
+/* Record latest WindowServer compositor submit timestamp for Guardrail #4 (50 ms quiescence). */
+void gm_vs_cache_note_submit(gm_vram_surf_cache_t *vc, uint64_t submit_ns);
+
+/* Query SHADOW_SEED(QUERY) and bind/import read-only VRAM shadow BO when active & opt-in enabled.
+ * Immediately falls back to DRAM IOSurface path on capture callers or GARNET_WSI_FORCE_DRAM_SYNC=1. */
+VkResult gm_vs_cache_try_bind_shadow(gm_vram_surf_cache_t *vc,
+                                     uint32_t iosurface_id,
+                                     uint32_t width, uint32_t height,
+                                     uint32_t mtl_fmt,
+                                     const char *caller_sym,
+                                     uint64_t now_ns,
+                                     VkImage *out_img,
+                                     uint64_t *out_vs_id,
+                                     uint64_t *out_seed);
+
+/* Guardrail #4: Background DRAM writeback strictly gated by lastSubmitNs + 50 ms quiescence
+ * (unless capture_active or force_dram_sync requires immediate DRAM coherence). */
+uint32_t gm_vs_cache_flush_shadow_idle(gm_vram_surf_cache_t *vc,
+                                       uint64_t now_ns,
+                                       bool capture_active,
+                                       void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                       void *ctx);
 
 /* Observe write & promote recurring Class 2 WindowServer surfaces with GFX12 DCC format list. */
 VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
