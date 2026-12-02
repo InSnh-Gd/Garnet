@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GARNET_VT_REORDER_MAX_B     2u
-#define GARNET_VT_REORDER_MAX_EMIT  4u
-#define GARNET_VT_REORDER_DPB_SLOTS 3u
+#define GARNET_VT_REORDER_MAX_B     3u
+#define GARNET_VT_REORDER_MAX_EMIT  5u
+#define GARNET_VT_REORDER_DPB_SLOTS 4u
 #define GARNET_VT_REORDER_PTS_RING  8u
 
 enum garnet_vt_enc_pic_type {
@@ -38,6 +38,7 @@ struct garnet_vt_reorder_job {
     uint8_t setupSlot;
     int8_t l0Slot;
     int8_t l1Slot;
+    uint8_t temporalId;
     uint32_t displayOrder;
     uint32_t h264FrameNum;
     uint16_t h264IdrId;
@@ -70,6 +71,7 @@ struct garnet_vt_reorder_queue {
 };
 
 bool garnet_vt_reorder_codec_supported(uint32_t fourcc);
+uint32_t garnet_vt_reorder_dpb_slots_for_max_b(uint32_t maxBFrames);
 bool garnet_vt_reorder_init(struct garnet_vt_reorder_queue *q, uint32_t fourcc, uint32_t maxBFrames);
 void garnet_vt_reorder_reset(struct garnet_vt_reorder_queue *q);
 

@@ -92,8 +92,38 @@ enum garnet_avd_chain_func {
 /* Candidate codecParams offsets for buffer pool routing. */
 #define GARNET_AVD_H264_DEC_POOL_TYPE_OFF  0x270u
 #define GARNET_AVD_H264_DEC_POOL_INDEX_OFF 0x274u
+#define GARNET_AVD_H264_DEC_BS_OFFSET_OFF  0x278u
+#define GARNET_AVD_H264_DEC_BS_BYTES_OFF   0x27cu
 #define GARNET_AVD_ENC_POOL_TYPE_OFF       0x000u
 #define GARNET_AVD_ENC_POOL_INDEX_OFF      0x004u
+
+/* Calibrated VCN 5.0 codec limits (min/max dimensions, level, profiles). */
+#define GARNET_AVD_DEC_MIN_WIDTH           64u
+#define GARNET_AVD_DEC_MIN_HEIGHT          64u
+#define GARNET_AVD_H264_DEC_MAX_WIDTH      4096u
+#define GARNET_AVD_H264_DEC_MAX_HEIGHT     4096u
+#define GARNET_AVD_HEVC_DEC_MAX_WIDTH      8192u
+#define GARNET_AVD_HEVC_DEC_MAX_HEIGHT     4352u
+#define GARNET_AVD_H264_ENC_MIN_WIDTH      128u
+#define GARNET_AVD_H264_ENC_MIN_HEIGHT     128u
+#define GARNET_AVD_H264_ENC_MAX_WIDTH      4096u
+#define GARNET_AVD_H264_ENC_MAX_HEIGHT     2304u
+#define GARNET_AVD_HEVC_ENC_MIN_WIDTH      384u
+#define GARNET_AVD_HEVC_ENC_MIN_HEIGHT     128u
+#define GARNET_AVD_HEVC_ENC_MAX_WIDTH      4096u
+#define GARNET_AVD_HEVC_ENC_MAX_HEIGHT     2304u
+
+#define GARNET_AVD_H264_MAX_LEVEL          52u  /* H.264 Level 5.2 */
+#define GARNET_AVD_HEVC_MAX_LEVEL          183u /* HEVC Level 6.1 (6.1 * 30) */
+#define GARNET_AVD_H264_PROFILE_BASELINE   (1u << 0)
+#define GARNET_AVD_H264_PROFILE_MAIN       (1u << 1)
+#define GARNET_AVD_H264_PROFILE_HIGH       (1u << 2)
+#define GARNET_AVD_H264_PROFILE_MASK \
+    (GARNET_AVD_H264_PROFILE_BASELINE | GARNET_AVD_H264_PROFILE_MAIN | GARNET_AVD_H264_PROFILE_HIGH)
+#define GARNET_AVD_HEVC_PROFILE_MAIN       (1u << 0)
+#define GARNET_AVD_HEVC_PROFILE_MAIN10     (1u << 1)
+#define GARNET_AVD_HEVC_PROFILE_MASK \
+    (GARNET_AVD_HEVC_PROFILE_MAIN | GARNET_AVD_HEVC_PROFILE_MAIN10)
 
 /* Buffer pool info defaults returned by slot 5 (GetBufferPoolInfo). */
 #define GARNET_AVD_POOL_INFO_DWORD0 0x40u
@@ -111,6 +141,8 @@ enum garnet_avd_pool_type {
 
 #define GARNET_AVD_POOL_MAX_BUFFERS     32u
 #define GARNET_AVD_POOL_MAX_BYTES       (64u * 1024u * 1024u)
+#define GARNET_AVD_POOL_MAX_TOTAL_BYTES (256u * 1024u * 1024u)
+#define GARNET_AVD_SURFACE_MAX_DIM      8192u
 #define GARNET_AVD_SURFACE_ROW_ALIGN    256u
 #define GARNET_AVD_SURFACE_HEIGHT_ALIGN 16u
 
@@ -592,4 +624,173 @@ static inline bool garnet_avd_probe_ready(const struct garnet_gva_probe_state *s
     if (!st || !garnet_avd_renderer_id_ok(rendererId)) return false;
     if (st->expectedStructBytes != GARNET_AVD_ACCELERATOR_BYTES) return false;
     return garnet_gva_abi_ready(st, verifiedMinorMax);
+}
+
+struct garnet_avd_codec_caps {
+    uint32_t minWidth;
+    uint32_t minHeight;
+    uint32_t maxWidth;
+    uint32_t maxHeight;
+    uint32_t maxBitDepth;
+    uint32_t maxLevel;
+    uint32_t profileMask;
+};
+
+static inline bool garnet_avd_codec_caps_for_route(enum garnet_avd_route route,
+                                                   struct garnet_avd_codec_caps *out) {
+    if (!out) return false;
+    switch (route) {
+    case GARNET_AVD_ROUTE_H264_DECODE:
+        *out = (struct garnet_avd_codec_caps){
+            .minWidth = GARNET_AVD_DEC_MIN_WIDTH,
+            .minHeight = GARNET_AVD_DEC_MIN_HEIGHT,
+            .maxWidth = GARNET_AVD_H264_DEC_MAX_WIDTH,
+            .maxHeight = GARNET_AVD_H264_DEC_MAX_HEIGHT,
+            .maxBitDepth = 8u,
+            .maxLevel = GARNET_AVD_H264_MAX_LEVEL,
+            .profileMask = GARNET_AVD_H264_PROFILE_MASK,
+        };
+        return true;
+    case GARNET_AVD_ROUTE_HEVC_DECODE:
+        *out = (struct garnet_avd_codec_caps){
+            .minWidth = GARNET_AVD_DEC_MIN_WIDTH,
+            .minHeight = GARNET_AVD_DEC_MIN_HEIGHT,
+            .maxWidth = GARNET_AVD_HEVC_DEC_MAX_WIDTH,
+            .maxHeight = GARNET_AVD_HEVC_DEC_MAX_HEIGHT,
+            .maxBitDepth = 10u,
+            .maxLevel = GARNET_AVD_HEVC_MAX_LEVEL,
+            .profileMask = GARNET_AVD_HEVC_PROFILE_MASK,
+        };
+        return true;
+    case GARNET_AVD_ROUTE_H264_ENCODE:
+        *out = (struct garnet_avd_codec_caps){
+            .minWidth = GARNET_AVD_H264_ENC_MIN_WIDTH,
+            .minHeight = GARNET_AVD_H264_ENC_MIN_HEIGHT,
+            .maxWidth = GARNET_AVD_H264_ENC_MAX_WIDTH,
+            .maxHeight = GARNET_AVD_H264_ENC_MAX_HEIGHT,
+            .maxBitDepth = 8u,
+            .maxLevel = GARNET_AVD_H264_MAX_LEVEL,
+            .profileMask = GARNET_AVD_H264_PROFILE_MASK,
+        };
+        return true;
+    case GARNET_AVD_ROUTE_HEVC_ENCODE:
+        *out = (struct garnet_avd_codec_caps){
+            .minWidth = GARNET_AVD_HEVC_ENC_MIN_WIDTH,
+            .minHeight = GARNET_AVD_HEVC_ENC_MIN_HEIGHT,
+            .maxWidth = GARNET_AVD_HEVC_ENC_MAX_WIDTH,
+            .maxHeight = GARNET_AVD_HEVC_ENC_MAX_HEIGHT,
+            .maxBitDepth = 10u,
+            .maxLevel = GARNET_AVD_HEVC_MAX_LEVEL,
+            .profileMask = GARNET_AVD_HEVC_PROFILE_MASK,
+        };
+        return true;
+    case GARNET_AVD_ROUTE_NV12_POSTPROC:
+        *out = (struct garnet_avd_codec_caps){
+            .minWidth = 16u,
+            .minHeight = 16u,
+            .maxWidth = GARNET_AVD_SURFACE_MAX_DIM,
+            .maxHeight = GARNET_AVD_SURFACE_MAX_DIM,
+            .maxBitDepth = 10u,
+            .maxLevel = 0u,
+            .profileMask = 0u,
+        };
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool garnet_avd_pixel_format_bit_depth(uint32_t fourcc, uint32_t *outBits) {
+    if (fourcc == GARNET_AVD_FOURCC_NV12 || fourcc == GARNET_AVD_FOURCC_420F) {
+        if (outBits) *outBits = 8u;
+        return true;
+    }
+    if (fourcc == GARNET_AVD_FOURCC_X420 || fourcc == GARNET_AVD_FOURCC_XF20) {
+        if (outBits) *outBits = 10u;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Zero-copy IOSurface / XPC surface handoff descriptor validated fail-closed
+ * before importing or binding backing memory across process boundaries.
+ */
+struct garnet_avd_iosurface_handoff {
+    uint32_t surfaceId;
+    uint32_t pixelFormat;
+    uint32_t width;
+    uint32_t height;
+    uint32_t planeCount;
+    uint32_t planeOffset[2];
+    uint32_t planePitch[2];
+    uint32_t planeHeight[2];
+    uint64_t backingBytes;
+};
+
+static inline bool garnet_avd_validate_iosurface_handoff(const struct garnet_avd_iosurface_handoff *h,
+                                                         enum garnet_avd_route route) {
+    if (!h || h->surfaceId == 0u || h->backingBytes == 0ull || h->backingBytes > GARNET_AVD_POOL_MAX_BYTES) {
+        return false;
+    }
+    uint32_t fmtBits = 0u;
+    if (!garnet_avd_pixel_format_bit_depth(h->pixelFormat, &fmtBits)) return false;
+    if (h->planeCount != 2u) return false;
+
+    struct garnet_avd_codec_caps caps;
+    if (!garnet_avd_codec_caps_for_route(route, &caps)) return false;
+    if (fmtBits > caps.maxBitDepth) return false;
+    if (h->width < caps.minWidth || h->height < caps.minHeight ||
+        h->width > caps.maxWidth || h->height > caps.maxHeight) {
+        return false;
+    }
+    if (((h->width | h->height) & 1u) != 0u) return false;
+
+    const uint64_t sampleBytes = (fmtBits == 10u) ? 2ull : 1ull;
+    const uint64_t minRowBytes0 = (uint64_t)h->width * sampleBytes;
+    const uint64_t minRowBytes1 = (uint64_t)h->width * sampleBytes; /* semi-planar UV interleaved */
+    const uint32_t minH0 = h->height;
+    const uint32_t minH1 = h->height >> 1;
+
+    if ((uint64_t)h->planePitch[0] < minRowBytes0 || (uint64_t)h->planePitch[1] < minRowBytes1) {
+        return false;
+    }
+    if ((h->planePitch[0] & (GARNET_AVD_SURFACE_ROW_ALIGN - 1u)) != 0u ||
+        (h->planePitch[1] & (GARNET_AVD_SURFACE_ROW_ALIGN - 1u)) != 0u) {
+        return false;
+    }
+    if (h->planeHeight[0] < minH0 || h->planeHeight[1] < minH1) return false;
+
+    const uint64_t p0Size = (uint64_t)h->planePitch[0] * (uint64_t)h->planeHeight[0];
+    const uint64_t p1Size = (uint64_t)h->planePitch[1] * (uint64_t)h->planeHeight[1];
+    if (p0Size == 0ull || p1Size == 0ull) return false;
+
+    const uint64_t p0Start = (uint64_t)h->planeOffset[0];
+    const uint64_t p1Start = (uint64_t)h->planeOffset[1];
+    if (p0Start > h->backingBytes || p0Size > h->backingBytes - p0Start) return false;
+    if (p1Start > h->backingBytes || p1Size > h->backingBytes - p1Start) return false;
+
+    const uint64_t p0End = p0Start + p0Size;
+    const uint64_t p1End = p1Start + p1Size;
+    if (!(p0End <= p1Start || p1End <= p0Start)) return false;
+    return true;
+}
+
+static inline bool garnet_avd_validate_bitstream_window(uint32_t offset,
+                                                        uint32_t length,
+                                                        uint32_t poolBufferBytes,
+                                                        uint32_t *outEffectiveOffset,
+                                                        uint32_t *outEffectiveLength) {
+    if (poolBufferBytes == 0u) return false;
+    if (offset == 0u && length == 0u) {
+        if (outEffectiveOffset) *outEffectiveOffset = 0u;
+        if (outEffectiveLength) *outEffectiveLength = poolBufferBytes;
+        return true;
+    }
+    if (length == 0u || offset >= poolBufferBytes || length > poolBufferBytes - offset) {
+        return false;
+    }
+    if (outEffectiveOffset) *outEffectiveOffset = offset;
+    if (outEffectiveLength) *outEffectiveLength = length;
+    return true;
 }

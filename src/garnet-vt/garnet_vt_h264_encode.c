@@ -158,7 +158,7 @@ VkResult garnet_vt_record_h264_encode_pic(const struct garnet_video_device *devi
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     if (session->operation != VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
-    if (!source->imageViewBinding || pic->dpbSlotCount < 2 || pic->dpbSlotCount > 3 ||
+    if (!source->imageViewBinding || pic->dpbSlotCount < 2 || pic->dpbSlotCount > 4 ||
         pic->setupSlot >= pic->dpbSlotCount || qp < 0 || qp > 51)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     for (uint32_t i = 0; i < pic->dpbSlotCount; ++i) {

@@ -76,6 +76,7 @@ kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);
 kern_return_t mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs, uint32_t engine = 17u);
 kern_return_t control_verb(BringupContext &ctx, uint64_t argScalar, uint64_t *outExtra, uint32_t outCount);
 bool vt_enabled();
+bool jpeg_enabled();
 bool vt_proc_denied(const char *procName, bool isWsSession);
 kern_return_t boot_probe(BringupContext &ctx, bool dpg);
 kern_return_t quiesce(BringupContext &ctx);

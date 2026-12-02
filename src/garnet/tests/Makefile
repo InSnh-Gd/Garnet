@@ -47,6 +47,7 @@ TESTS += $(BUILD)/garnet_pcie_atomic_test
 TESTS += $(BUILD)/sdma_doorbell_test
 TESTS += $(BUILD)/vcn_dpg_test
 TESTS += $(BUILD)/vcn_ring_test
+TESTS += $(BUILD)/jpeg5_ring_test
 TESTS += $(BUILD)/dcn41_dmub_boot_test
 TESTS += $(BUILD)/dcn41_dml21_test
 TESTS += $(BUILD)/dcn41_dml21_soc_test
@@ -111,6 +112,9 @@ $(BUILD)/vcn_dpg_test: vcn_dpg_test.cpp $(SRC)/amd/vcn_v5_0_0.cpp $(SRC)/amd/vcn
 
 $(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/garnet_vcn_control_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
+
+$(BUILD)/jpeg5_ring_test: jpeg5_ring_test.cpp $(SRC)/vcn/garnet_jpeg_v5.cpp $(SRC)/vcn/garnet_jpeg_v5.h $(SRC)/vcn/garnet_jpeg_v5_pure.h $(SRC)/amd/garnet_vcn_ring.h ../../garnet-vt/garnet_vt_jpeg_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/vcn -I../../garnet-vt $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/dcn41_atom_test: dcn41_atom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_atom_test.cpp -o $@

@@ -283,7 +283,9 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
     bool seenCodecParams = false;
     bool seenH264SpecMisc = false;
     uint32_t h264BPicEnabled = 0;
-    uint32_t hevcNumL0 = 0, hevcLsmIdx = 0;
+    bool hevcHasL1List = false;
+    uint32_t hevcNumL0 = 0, hevcNumL1 = 0, hevcLsmIdx = 0;
+    uint32_t hevcLsmList[2] {}, hevcLsmEntry[2] {};
     uint32_t h264NumL0 = 0, h264NumL1 = 0;
     uint32_t h264LsmList[2] {}, h264LsmIdx[2] {};
     uint32_t av1RefFrames[7] {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
@@ -450,14 +452,40 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
                 return false;
             break;
         case 0x00100004: {
-            if (!seenSessionInit || standard != 0 || bytes != 76 || seenCodecParams || packet[17] > 15 || packet[18] > 15)
+            if (!seenSessionInit || standard != 0 || seenCodecParams) return false;
+            if (bytes == 76) {
+                if (packet[17] > 15 || packet[18] > 15) return false;
+                for (uint32_t i = 0; i < packet[17]; ++i) {
+                    if (packet[2 + i] >= kMaxRecon) return false;
+                    requiredRefMask |= 1ull << packet[2 + i];
+                }
+                hevcHasL1List = false;
+                hevcNumL0 = packet[17];
+                hevcNumL1 = 0;
+                hevcLsmIdx = packet[18];
+            } else if (bytes == 152) {
+                if (packet[17] > 15 || packet[33] > 15 ||
+                    packet[34] > 1 || packet[35] >= 15 || packet[36] > 1 || packet[37] >= 15) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < packet[17]; ++i) {
+                    if (packet[2 + i] >= kMaxRecon) return false;
+                    requiredRefMask |= 1ull << packet[2 + i];
+                }
+                for (uint32_t i = 0; i < packet[33]; ++i) {
+                    if (packet[18 + i] >= kMaxRecon) return false;
+                    requiredRefMask |= 1ull << packet[18 + i];
+                }
+                hevcHasL1List = true;
+                hevcNumL0 = packet[17];
+                hevcNumL1 = packet[33];
+                hevcLsmList[0] = packet[34];
+                hevcLsmEntry[0] = packet[35];
+                hevcLsmList[1] = packet[36];
+                hevcLsmEntry[1] = packet[37];
+            } else {
                 return false;
-            for (uint32_t i = 0; i < packet[17]; ++i) {
-                if (packet[2 + i] >= kMaxRecon) return false;
-                requiredRefMask |= 1ull << packet[2 + i];
             }
-            hevcNumL0 = packet[17];
-            hevcLsmIdx = packet[18];
             seenCodecParams = true;
             break;
         }
@@ -580,17 +608,34 @@ static bool validate_encode_ib(const uint32_t *words, size_t count, const IbMapp
         return false;
     }
 
-    // Picture-type / reference-list / B-slice consistency checks (HEVC stays B=0 fail-closed).
+    // Picture-type / reference-list / B-slice consistency checks across HEVC, H.264, and AV1.
     const bool reconAliasesRef = (requiredRefMask & (1ull << reconIdx)) != 0ull;
     if (standard == 0) {
-        if (encPicType == 0u) {
-            VCN_STAGE_LOG("encode: HEVC B-slice rejected (B=0)");
-            return false;
+        if (hevcHasL1List) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t listCount = (hevcLsmList[k] == 0u) ? hevcNumL0 : hevcNumL1;
+                if (hevcLsmEntry[k] != 0u && hevcLsmEntry[k] >= listCount) return false;
+            }
         }
-        if (encPicType == 2u) {
-            if (hevcNumL0 != 0u || hevcLsmIdx != 0u) return false;
+        if (encPicType == 0u) {
+            if (!hevcHasL1List || hevcNumL0 < 1u || hevcNumL1 < 1u || reconAliasesRef ||
+                hevcLsmList[0] == hevcLsmList[1]) {
+                VCN_STAGE_LOG("encode: HEVC B-slice rejected hasL1=%d l0=%u l1=%u alias=%d",
+                              (int)hevcHasL1List, hevcNumL0, hevcNumL1, (int)reconAliasesRef);
+                return false;
+            }
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t listCount = (hevcLsmList[k] == 0u) ? hevcNumL0 : hevcNumL1;
+                if (hevcLsmEntry[k] >= listCount) return false;
+            }
+        } else if (encPicType == 2u) {
+            if (hevcNumL0 != 0u || hevcNumL1 != 0u) return false;
+            if (!hevcHasL1List && hevcLsmIdx != 0u) return false;
+            if (hevcHasL1List && (hevcLsmEntry[0] != 0u || hevcLsmEntry[1] != 0u)) return false;
         } else {
-            if (hevcNumL0 < 1u || hevcLsmIdx >= hevcNumL0 || reconAliasesRef) return false;
+            if (hevcNumL0 < 1u || hevcNumL1 != 0u || reconAliasesRef) return false;
+            if (!hevcHasL1List && hevcLsmIdx >= hevcNumL0) return false;
+            if (hevcHasL1List && (hevcLsmList[0] != 0u || hevcLsmEntry[0] >= hevcNumL0)) return false;
         }
     } else if (standard == 1) {
         for (uint32_t k = 0; k < 2; ++k) {

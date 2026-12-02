@@ -1,0 +1,170 @@
+#ifndef GARNET_JPEG_V5_PURE_H
+#define GARNET_JPEG_V5_PURE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * VCN 5.0 / JPEG 5.0 (RDECODE_JPEG_VER_3) opt-in gate, JRBC ring packet
+ * helpers, and register allowlist shared between kernel and host tests.
+ */
+
+#define GARNET_JPEG5_MAX_IB_DWORDS          128u
+#define GARNET_JPEG5_MIN_IB_DWORDS          40u
+#define GARNET_JPEG5_MAX_BITSTREAM_BYTES    (64u * 1024u * 1024u)
+#define GARNET_JPEG5_MAX_OUTPUT_BYTES       (256u * 1024u * 1024u)
+#define GARNET_JPEG5_MAX_DIM                16384u
+#define GARNET_JPEG5_MAX_PITCH              65536u
+#define GARNET_JPEG5_RING_FETCH_DWORDS      16u
+
+#define GARNET_JPEG5_PKTJ_REG_MASK          0x0003FFFFu
+#define GARNET_JPEG5_PKTJ_RES_MASK          0x00FC0000u
+#define GARNET_JPEG5_PKTJ_COND_SHIFT        24u
+#define GARNET_JPEG5_PKTJ_COND_MASK         0x0Fu
+#define GARNET_JPEG5_PKTJ_TYPE_SHIFT        28u
+#define GARNET_JPEG5_PKTJ_TYPE_MASK         0x0Fu
+
+#define GARNET_JPEG5_PKTJ_COND0             0u
+#define GARNET_JPEG5_PKTJ_COND3             3u
+#define GARNET_JPEG5_PKTJ_TYPE0             0u
+#define GARNET_JPEG5_PKTJ_TYPE2             2u
+#define GARNET_JPEG5_PKTJ_TYPE3             3u
+
+#define GARNET_JPEG5_PKTJ_ENCODE(reg, cond, type) \
+    (((uint32_t)(reg) & GARNET_JPEG5_PKTJ_REG_MASK) | \
+     (((uint32_t)(cond) & GARNET_JPEG5_PKTJ_COND_MASK) << GARNET_JPEG5_PKTJ_COND_SHIFT) | \
+     (((uint32_t)(type) & GARNET_JPEG5_PKTJ_TYPE_MASK) << GARNET_JPEG5_PKTJ_TYPE_SHIFT))
+
+/* VCN 5.0 JRBC packet registers (RDECODE_JPEG_VER_3 aperture). */
+#define GARNET_JPEG5_MM_CNTL                0x4000u
+#define GARNET_JPEG5_MM_RB_BASE             0x4001u
+#define GARNET_JPEG5_MM_RB_WPTR             0x4002u
+#define GARNET_JPEG5_MM_RB_RPTR             0x4003u
+#define GARNET_JPEG5_MM_RB_SIZE             0x4004u
+#define GARNET_JPEG5_MM_INT_EN              0x400au
+#define GARNET_JPEG5_MM_INT_STAT            0x400bu
+#define GARNET_JPEG5_MM_TIER_CNTL2_1        0x400eu
+#define GARNET_JPEG5_MM_FC_VUP_COEF_CNTL0   0x4010u
+#define GARNET_JPEG5_MM_FC_VUP_COEF_CNTL1   0x4011u
+#define GARNET_JPEG5_MM_FC_VUP_COEF_CNTL2   0x4012u
+#define GARNET_JPEG5_MM_FC_VUP_COEF_CNTL3   0x4013u
+#define GARNET_JPEG5_MM_FC_HUP_COEF_CNTL0   0x4014u
+#define GARNET_JPEG5_MM_FC_HUP_COEF_CNTL1   0x4015u
+#define GARNET_JPEG5_MM_FC_HUP_COEF_CNTL2   0x4016u
+#define GARNET_JPEG5_MM_FC_HUP_COEF_CNTL3   0x4017u
+#define GARNET_JPEG5_MM_FC_R_COEF           0x4018u
+#define GARNET_JPEG5_MM_FC_G_COEF           0x4019u
+#define GARNET_JPEG5_MM_FC_B_COEF           0x401au
+#define GARNET_JPEG5_MM_ROI_CROP_START      0x401bu
+#define GARNET_JPEG5_MM_ROI_CROP_STRIDE     0x401cu
+#define GARNET_JPEG5_MM_OUTBUF_CNTL_1       0x4040u
+#define GARNET_JPEG5_MM_OUTBUF_WPTR_1       0x4041u
+#define GARNET_JPEG5_MM_OUTBUF_RPTR_1       0x4042u
+#define GARNET_JPEG5_MM_PITCH_1             0x4043u
+#define GARNET_JPEG5_MM_UV_PITCH_1          0x4044u
+#define GARNET_JPEG5_MM_DEC_Y_TILING_1      0x4048u
+#define GARNET_JPEG5_MM_DEC_UV_TILING_1     0x4049u
+#define GARNET_JPEG5_MM_DEC_ADDR_MODE_1     0x404bu
+#define GARNET_JPEG5_MM_DEC_SOFT_RST_1      0x4051u
+#define GARNET_JPEG5_MM_FC_SPS_INFO         0x4052u
+#define GARNET_JPEG5_MM_JRBC_COND_RD_TIMER  0x408eu
+#define GARNET_JPEG5_MM_JRBC_REF_DATA       0x408fu
+#define GARNET_JPEG5_MM_LMI_RD_BAR_LO_1     0x40b2u
+#define GARNET_JPEG5_MM_LMI_RD_BAR_HI_1     0x40b3u
+#define GARNET_JPEG5_MM_LMI_WR_BAR_LO_1     0x40b4u
+#define GARNET_JPEG5_MM_LMI_WR_BAR_HI_1     0x40b5u
+#define GARNET_JPEG5_MM_FC_TIMEOUT_CNT      0x4183u
+#define GARNET_JPEG5_MM_LUMA_BASE0_0        0x41c0u
+#define GARNET_JPEG5_MM_CHROMA_BASE0_0      0x41c1u
+#define GARNET_JPEG5_MM_CHROMAV_BASE0_0     0x41c2u
+
+/* Hardware submission stays opt-in via boot-arg garnet-jpeg=1 (default OFF). */
+static inline uint32_t garnet_jpeg_boot_default(int present, uint32_t value) {
+    return (present && value != 0u) ? 1u : 0u;
+}
+
+static inline int garnet_jpeg_hw_admit(int bootArgOn, int vcnReady, int suspended, int hung) {
+    return (bootArgOn != 0 && vcnReady != 0 && suspended == 0 && hung == 0) ? 1 : 0;
+}
+
+static inline int garnet_jpeg5_reg_write_allowed(uint32_t reg) {
+    switch (reg) {
+    case GARNET_JPEG5_MM_CNTL:
+    case GARNET_JPEG5_MM_RB_BASE:
+    case GARNET_JPEG5_MM_RB_WPTR:
+    case GARNET_JPEG5_MM_RB_SIZE:
+    case GARNET_JPEG5_MM_INT_EN:
+    case GARNET_JPEG5_MM_TIER_CNTL2_1:
+    case GARNET_JPEG5_MM_FC_VUP_COEF_CNTL0:
+    case GARNET_JPEG5_MM_FC_VUP_COEF_CNTL1:
+    case GARNET_JPEG5_MM_FC_VUP_COEF_CNTL2:
+    case GARNET_JPEG5_MM_FC_VUP_COEF_CNTL3:
+    case GARNET_JPEG5_MM_FC_HUP_COEF_CNTL0:
+    case GARNET_JPEG5_MM_FC_HUP_COEF_CNTL1:
+    case GARNET_JPEG5_MM_FC_HUP_COEF_CNTL2:
+    case GARNET_JPEG5_MM_FC_HUP_COEF_CNTL3:
+    case GARNET_JPEG5_MM_FC_R_COEF:
+    case GARNET_JPEG5_MM_FC_G_COEF:
+    case GARNET_JPEG5_MM_FC_B_COEF:
+    case GARNET_JPEG5_MM_ROI_CROP_START:
+    case GARNET_JPEG5_MM_ROI_CROP_STRIDE:
+    case GARNET_JPEG5_MM_OUTBUF_CNTL_1:
+    case GARNET_JPEG5_MM_OUTBUF_RPTR_1:
+    case GARNET_JPEG5_MM_PITCH_1:
+    case GARNET_JPEG5_MM_UV_PITCH_1:
+    case GARNET_JPEG5_MM_DEC_Y_TILING_1:
+    case GARNET_JPEG5_MM_DEC_UV_TILING_1:
+    case GARNET_JPEG5_MM_DEC_ADDR_MODE_1:
+    case GARNET_JPEG5_MM_DEC_SOFT_RST_1:
+    case GARNET_JPEG5_MM_FC_SPS_INFO:
+    case GARNET_JPEG5_MM_JRBC_COND_RD_TIMER:
+    case GARNET_JPEG5_MM_JRBC_REF_DATA:
+    case GARNET_JPEG5_MM_LMI_RD_BAR_LO_1:
+    case GARNET_JPEG5_MM_LMI_RD_BAR_HI_1:
+    case GARNET_JPEG5_MM_LMI_WR_BAR_LO_1:
+    case GARNET_JPEG5_MM_LMI_WR_BAR_HI_1:
+    case GARNET_JPEG5_MM_FC_TIMEOUT_CNT:
+    case GARNET_JPEG5_MM_LUMA_BASE0_0:
+    case GARNET_JPEG5_MM_CHROMA_BASE0_0:
+    case GARNET_JPEG5_MM_CHROMAV_BASE0_0:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline int garnet_jpeg5_reg_wait_allowed(uint32_t reg) {
+    switch (reg) {
+    case GARNET_JPEG5_MM_DEC_SOFT_RST_1:
+    case GARNET_JPEG5_MM_RB_RPTR:
+    case GARNET_JPEG5_MM_OUTBUF_WPTR_1:
+    case GARNET_JPEG5_MM_INT_STAT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline int garnet_jpeg5_ring_reserve(uint32_t rptr, uint32_t wptr,
+                                            uint32_t ringDwords, uint32_t needDwords,
+                                            uint32_t *outOffset) {
+    if (!outOffset || ringDwords < 32u || (ringDwords & (ringDwords - 1u)) != 0u) return 0;
+    if (needDwords == 0u || needDwords >= ringDwords || (needDwords & 1u) != 0u) return 0;
+    if ((rptr & 1u) != 0u || (wptr & 1u) != 0u) return 0;
+    const uint32_t mask = ringDwords - 1u;
+    const uint32_t used = (wptr - rptr) & mask;
+    /* Keep at least 2 dwords free so full and empty ring states never alias. */
+    if (used + needDwords + 2u > ringDwords) return 0;
+    *outOffset = wptr & mask;
+    return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNET_JPEG_V5_PURE_H */

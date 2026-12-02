@@ -6,7 +6,13 @@
 #define GARNET_VT_REORDER_MAX_GOP_DISPLAY 248u
 
 bool garnet_vt_reorder_codec_supported(uint32_t fourcc) {
-    return fourcc == 'avc1' || fourcc == 'av01';
+    return fourcc == 'avc1' || fourcc == 'hvc1' || fourcc == 'av01';
+}
+
+uint32_t garnet_vt_reorder_dpb_slots_for_max_b(uint32_t maxBFrames) {
+    if (maxBFrames == 0u) return 2u;
+    if (maxBFrames <= 2u) return 3u;
+    return GARNET_VT_REORDER_DPB_SLOTS;
 }
 
 bool garnet_vt_reorder_init(struct garnet_vt_reorder_queue *q, uint32_t fourcc, uint32_t maxBFrames) {
@@ -17,7 +23,8 @@ bool garnet_vt_reorder_init(struct garnet_vt_reorder_queue *q, uint32_t fourcc, 
         return true;
     }
     if (!garnet_vt_reorder_codec_supported(fourcc)) return false;
-    if (maxBFrames > GARNET_VT_REORDER_MAX_B) maxBFrames = GARNET_VT_REORDER_MAX_B;
+    const uint32_t codecMaxB = (fourcc == 'av01') ? 2u : GARNET_VT_REORDER_MAX_B;
+    if (maxBFrames > codecMaxB) maxBFrames = codecMaxB;
     q->codec = fourcc;
     q->maxBFrames = maxBFrames;
     q->enabled = true;
@@ -169,21 +176,74 @@ static void emit_minigop(struct garnet_vt_reorder_queue *q,
     q->gopDisplay = anchorDisplay + 1u;
     q->nextFrameNum = bFrameNum;
 
-    /* 2. Encode each buffered B-frame referencing (L0=prevAnchor, L1=currAnchor) into distinct slot 2. */
-    for (uint32_t i = 0u; i < bCount; ++i) {
-        struct garnet_vt_reorder_job *bJob = &jobs[(*jobCount)++];
-        *bJob = (struct garnet_vt_reorder_job){
-            .input = bFrames[i],
-            .dts = isAv1 ? bFrames[i].pts : next_h264_dts(q, bFrames[i].pts),
+    /* 2. Emit buffered B-frames: flat mini-GOP for 1..2 B-frames, 2-level hierarchical pyramid for 3 B-frames. */
+    if (!isAv1 && bCount == 3u) {
+        /* Middle reference B (Tid=1, slot=2) predicts from (L0=prevAnchor, L1=currAnchor). */
+        struct garnet_vt_reorder_job *midJob = &jobs[(*jobCount)++];
+        *midJob = (struct garnet_vt_reorder_job){
+            .input = bFrames[1],
+            .dts = next_h264_dts(q, bFrames[1].pts),
             .picType = GARNET_VT_ENC_PIC_B,
-            .isReference = false,
+            .isReference = true,
             .setupSlot = 2u,
             .l0Slot = (int8_t)l0,
             .l1Slot = (int8_t)setupAnchor,
-            .displayOrder = baseDisplay + i,
+            .temporalId = 1u,
+            .displayOrder = baseDisplay + 1u,
             .h264FrameNum = bFrameNum,
             .h264IdrId = q->nextIdrId,
         };
+        const uint32_t leafFrameNum = bFrameNum + 1u;
+        q->nextFrameNum = leafFrameNum;
+
+        /* Left leaf B (Tid=2, slot=3) predicts from (L0=prevAnchor, L1=midRefSlot 2). */
+        struct garnet_vt_reorder_job *leftJob = &jobs[(*jobCount)++];
+        *leftJob = (struct garnet_vt_reorder_job){
+            .input = bFrames[0],
+            .dts = next_h264_dts(q, bFrames[0].pts),
+            .picType = GARNET_VT_ENC_PIC_B,
+            .isReference = false,
+            .setupSlot = 3u,
+            .l0Slot = (int8_t)l0,
+            .l1Slot = 2,
+            .temporalId = 2u,
+            .displayOrder = baseDisplay,
+            .h264FrameNum = leafFrameNum,
+            .h264IdrId = q->nextIdrId,
+        };
+
+        /* Right leaf B (Tid=2, slot=3) predicts from (L0=midRefSlot 2, L1=currAnchor). */
+        struct garnet_vt_reorder_job *rightJob = &jobs[(*jobCount)++];
+        *rightJob = (struct garnet_vt_reorder_job){
+            .input = bFrames[2],
+            .dts = next_h264_dts(q, bFrames[2].pts),
+            .picType = GARNET_VT_ENC_PIC_B,
+            .isReference = false,
+            .setupSlot = 3u,
+            .l0Slot = 2,
+            .l1Slot = (int8_t)setupAnchor,
+            .temporalId = 2u,
+            .displayOrder = baseDisplay + 2u,
+            .h264FrameNum = leafFrameNum,
+            .h264IdrId = q->nextIdrId,
+        };
+    } else {
+        for (uint32_t i = 0u; i < bCount; ++i) {
+            struct garnet_vt_reorder_job *bJob = &jobs[(*jobCount)++];
+            *bJob = (struct garnet_vt_reorder_job){
+                .input = bFrames[i],
+                .dts = isAv1 ? bFrames[i].pts : next_h264_dts(q, bFrames[i].pts),
+                .picType = GARNET_VT_ENC_PIC_B,
+                .isReference = false,
+                .setupSlot = 2u,
+                .l0Slot = (int8_t)l0,
+                .l1Slot = (int8_t)setupAnchor,
+                .temporalId = 1u,
+                .displayOrder = baseDisplay + i,
+                .h264FrameNum = bFrameNum,
+                .h264IdrId = q->nextIdrId,
+            };
+        }
     }
 
     /* 3. For AV1 hidden ALTREF, emit show_existing_frame for the anchor at its display PTS. */

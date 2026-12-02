@@ -36,6 +36,7 @@ struct encoder {
     struct garnet_vt_av1_encode_state av1Reference;
     struct garnet_vt_reorder_queue reorder;
     StdVideoEncodeH264ReferenceInfo h264Slots[GARNET_VT_REORDER_DPB_SLOTS];
+    StdVideoEncodeH265ReferenceInfo hevcSlots[GARNET_VT_REORDER_DPB_SLOTS];
     StdVideoEncodeAV1ReferenceInfo av1Slots[GARNET_VT_REORDER_DPB_SLOTS];
     uint32_t dpbSlots;
     bool dpbInitialized;
@@ -272,7 +273,7 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
         !isEntropy && !isColor)
         return kVTPropertyNotSupportedErr;
 
-    /* VCN 5.0 HEVC exposes zero B-picture references (B=0 fail-closed); H.264 and AV1 support reordering. */
+    /* Validate AllowFrameReordering against supported B-frame codecs (H.264, HEVC, AV1). */
     if (isReorder) {
         if (CFGetTypeID(value) != CFBooleanGetTypeID()) return kVTParameterErr;
         if (CFEqual(value, kCFBooleanTrue) && !garnet_vt_reorder_codec_supported(state->codec))
@@ -536,20 +537,32 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         realTime != kCFBooleanTrue &&
         lowLatency != kCFBooleanTrue &&
         (!state->hasMaxFrameDelay || state->maxFrameDelayCount < 0 || state->maxFrameDelayCount >= 2) &&
-        caps.maxDpbSlots >= GARNET_VT_REORDER_DPB_SLOTS &&
+        caps.maxDpbSlots >= 3u &&
         caps.maxActiveReferencePictures >= 2u &&
         (av1
             ? (av1Caps.maxBidirectionalCompoundReferenceCount >= 2u &&
                (av1Caps.bidirectionalCompoundReferenceNameMask & (1u | (1u << 6))) == (1u | (1u << 6)))
-            : (profileId != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
-               avc.maxBPictureL0ReferenceCount >= 1u &&
-               avc.maxL1ReferenceCount >= 1u));
-    const uint32_t maxB = allowReorder
-        ? ((state->hasMaxFrameDelay && state->maxFrameDelayCount == 2) ? 1u : GARNET_VT_REORDER_MAX_B)
-        : 0u;
+            : hevc
+                ? (h265.maxBPictureL0ReferenceCount >= 1u &&
+                   h265.maxL1ReferenceCount >= 1u)
+                : (profileId != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
+                   avc.maxBPictureL0ReferenceCount >= 1u &&
+                   avc.maxL1ReferenceCount >= 1u));
+    uint32_t maxB = 0u;
+    if (allowReorder) {
+        if (state->hasMaxFrameDelay && state->maxFrameDelayCount == 2) {
+            maxB = 1u;
+        } else if (!av1 && caps.maxDpbSlots >= GARNET_VT_REORDER_DPB_SLOTS &&
+                   (!state->hasMaxFrameDelay || state->maxFrameDelayCount < 0 || state->maxFrameDelayCount >= 4) &&
+                   (!hevc || h265.maxSubLayerCount >= 3u)) {
+            maxB = GARNET_VT_REORDER_MAX_B;
+        } else {
+            maxB = 2u;
+        }
+    }
     if (!garnet_vt_reorder_init(&state->reorder, state->codec, maxB))
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    const uint32_t dpbSlots = state->reorder.enabled ? GARNET_VT_REORDER_DPB_SLOTS : 2u;
+    const uint32_t dpbSlots = garnet_vt_reorder_dpb_slots_for_max_b(state->reorder.maxBFrames);
     const uint32_t maxActiveRefs = state->reorder.enabled ? 2u : 1u;
 
     struct garnet_vt_h264_encoder parameters;
@@ -570,7 +583,14 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             if (parsedLevel.h265Level > h265.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
             hevcLevel = parsedLevel.h265Level;
         }
-        result = garnet_vt_h265_encode_parameters_cropped(&hevcParameters, coded, state->extent, depth, hevcLevel, &color);
+        const uint8_t hevcMaxReorder = state->reorder.enabled
+            ? (uint8_t)(state->reorder.maxBFrames >= 3u ? 2u : 1u)
+            : 0u;
+        const uint8_t hevcSubLayers = state->reorder.enabled
+            ? (uint8_t)(state->reorder.maxBFrames >= 3u ? 3u : 2u)
+            : 1u;
+        result = garnet_vt_h265_encode_parameters_gop(&hevcParameters, coded, state->extent, depth, hevcLevel,
+                                                      (uint8_t)dpbSlots, hevcMaxReorder, hevcSubLayers, &color);
         codecParameters = &hevcParameters.info;
     } else {
         StdVideoH264LevelIdc h264Level = avc.maxLevelIdc;
@@ -670,6 +690,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                                  struct garnet_vt_reorder_job *jobs, uint32_t jobCount) {
     const struct garnet_video_device *device = &state->owner.handles;
     const bool av1 = state->codec == kCMVideoCodecType_AV1;
+    const bool hevc = state->codec == kCMVideoCodecType_HEVC;
     const encoder_session output = state->output;
     state->emitting = true;
     state->emitThread = pthread_self();
@@ -745,6 +766,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             (pendingReset && job->picType != GARNET_VT_ENC_PIC_IDR) ? &state->appliedRate : &state->rate;
 
         StdVideoEncodeH264ReferenceInfo h264Out = {0};
+        StdVideoEncodeH265ReferenceInfo hevcOut = {0};
         StdVideoEncodeAV1ReferenceInfo av1Out = {0};
         if (result == VK_SUCCESS) {
             PFN_vkResetQueryPool reset = (PFN_vkResetQueryPool)device->getDeviceProcAddr(device->device, "vkResetQueryPool");
@@ -768,6 +790,26 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                 result = garnet_vt_record_av1_encode_pic(device, &state->video, state->commands.video, &state->bitstream,
                                                          &state->picture.resource, state->dpb.pictures, &pic,
                                                          (uint32_t)state->qp, jobRate, state->feedback, &av1Out);
+            } else if (hevc) {
+                const StdVideoH265PictureType picType =
+                    job->picType == GARNET_VT_ENC_PIC_IDR ? STD_VIDEO_H265_PICTURE_TYPE_IDR :
+                    job->picType == GARNET_VT_ENC_PIC_B ? STD_VIDEO_H265_PICTURE_TYPE_B :
+                    STD_VIDEO_H265_PICTURE_TYPE_P;
+                const struct garnet_vt_h265_encode_pic pic = {
+                    .dpbSlotCount = state->dpbSlots,
+                    .setupSlot = job->setupSlot,
+                    .l0Slot = job->l0Slot,
+                    .l1Slot = job->l1Slot,
+                    .pictureType = picType,
+                    .isReference = job->isReference,
+                    .temporalId = job->temporalId,
+                    .poc = (int32_t)job->displayOrder,
+                    .initialized = state->sessionInitialized,
+                    .dpbRefs = state->hevcSlots,
+                };
+                result = garnet_vt_record_h265_encode_pic(device, &state->video, state->commands.video, &state->bitstream,
+                                                          &state->picture.resource, state->dpb.pictures, &pic,
+                                                          state->qp, jobRate, state->feedback, &hevcOut);
             } else {
                 const StdVideoH264PictureType picType =
                     job->picType == GARNET_VT_ENC_PIC_IDR ? STD_VIDEO_H264_PICTURE_TYPE_IDR :
@@ -820,6 +862,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         state->dpbInitialized = true;
         state->sessionInitialized = true;
         if (av1) state->av1Slots[job->setupSlot] = av1Out;
+        else if (hevc) state->hevcSlots[job->setupSlot] = hevcOut;
         else state->h264Slots[job->setupSlot] = h264Out;
         if (jobRate == &state->rate) {
             state->appliedRate = state->rate;

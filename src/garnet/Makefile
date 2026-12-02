@@ -46,7 +46,7 @@ CXX_SRCS := src/GarnetDriver.cpp src/GarnetDriverStages.cpp src/GarnetDisplayGat
             src/GarnetPrimaryFramebuffer.cpp src/GarnetUserClient.cpp \
             src/GarnetNativeClient.cpp src/GarnetBootSequencer.cpp src/GarnetAccelLink.cpp \
             src/GarnetDisplayNub.cpp src/webkit_mmap_hook.cpp src/ipdiscovery.cpp src/psp.cpp \
-            $(wildcard src/amd/*.cpp) $(wildcard src/dcn/*.cpp)
+            $(wildcard src/amd/*.cpp) $(wildcard src/dcn/*.cpp) $(wildcard src/vcn/*.cpp)
 # Generated firmware belongs to this build, so concurrent chip builds cannot reuse stale stubs.
 FW_GEN   := $(BUILD)/firmware
 FW_BINS  := $(wildcard firmware/*.bin)
@@ -114,7 +114,7 @@ OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(CXX_SRCS)) $(patsubst %.c,$(BUILD)/%.o,$
         $(FW_SRCS:.c=.o) $(DCN41_OBJS) $(DML21_OBJS) $(SOFTFLOAT_OBJS)
 
 COMMON := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -I$(MKSDK)/Headers -Isrc -Isrc/amd -I$(DCN41_DIR) -mmacosx-version-min=$(DEPLOY) \
+  -I$(MKSDK)/Headers -Isrc -Isrc/amd -Isrc/vcn -I$(DCN41_DIR) -mmacosx-version-min=$(DEPLOY) \
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
   -D_FORTIFY_SOURCE=0 -nostdinc -fno-builtin -fno-common -fno-stack-protector \
   -mkernel -mno-sse -mno-mmx -mno-80387 -fno-jump-tables -fapple-kext -Wall -Os -g

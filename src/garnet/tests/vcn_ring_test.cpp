@@ -973,8 +973,9 @@ static bool test_encode_frame() {
     ok &= check(!runStage() && !usage.engines, "AV1 encode frame rejects unmapped SDB context buffer");
     st.allowSdb = true;
 
-    // B-slice and picture-type consistency validation (H.264/AV1 B-frames accepted; HEVC B=0 rejected)
+    // B-slice and picture-type consistency validation (H.264, HEVC, and AV1 B-frames)
     constexpr uint64_t dpbLuma2 = 0x380000;
+    constexpr uint64_t dpbLuma3 = 0x3c0000;
     struct BState {
         uint32_t ib[2048] {};
         uint32_t ibBytes = 0;
@@ -1001,6 +1002,7 @@ static bool test_encode_frame() {
             if (addr >= dpbLuma0 && addr + bytes <= dpbLuma0 + 0x40000) return true;
             if (addr >= dpbLuma1 && addr + bytes <= dpbLuma1 + 0x40000) return true;
             if (addr >= dpbLuma2 && addr + bytes <= dpbLuma2 + 0x40000) return true;
+            if (addr >= dpbLuma3 && addr + bytes <= dpbLuma3 + 0x40000) return true;
             return false;
         },
         &bst,
@@ -1078,10 +1080,22 @@ static bool test_encode_frame() {
             hp[73] = h264Lsm1List; hp[74] = h264Lsm1Idx;
             bAppend(0x00200003, hp, 75, pos);
         } else if (standard == 0) {
-            uint32_t hp[17] {};
-            hp[0] = 0;
-            hp[15] = (picType == 2u) ? 0u : 1u;
-            bAppend(0x00100004, hp, 17, pos);
+            if (h264BPicEn) {
+                // Extended 152-byte VCN 5.0 HEVC encode params with dual L0/L1 lists & LSM
+                uint32_t hp[36] {};
+                hp[0] = h264L0Slot;
+                hp[15] = h264L0Cnt;
+                hp[16] = h264L1Slot;
+                hp[31] = h264L1Cnt;
+                hp[32] = 0; hp[33] = 0;
+                hp[34] = h264Lsm1List; hp[35] = h264Lsm1Idx;
+                bAppend(0x00100004, hp, 36, pos);
+            } else {
+                uint32_t hp[17] {};
+                hp[0] = h264L0Slot;
+                hp[15] = (picType == 2u) ? 0u : 1u;
+                bAppend(0x00100004, hp, 17, pos);
+            }
         } else {
             uint32_t ap[10] = {av1Ref0, UINT32_MAX, UINT32_MAX, av1Ref3, UINT32_MAX, UINT32_MAX, av1Ref6,
                                av1Lsm0, av1Lsm1, 1};
@@ -1095,8 +1109,8 @@ static bool test_encode_frame() {
             ctx[1] = static_cast<uint32_t>(av1SdbVa);
         }
         ctx[2] = numDpbSlots;
-        const uint64_t slotVas[3] = {dpbLuma0, dpbLuma1, dpbLuma2};
-        for (uint32_t s = 0; s < numDpbSlots && s < 3; ++s) {
+        const uint64_t slotVas[4] = {dpbLuma0, dpbLuma1, dpbLuma2, dpbLuma3};
+        for (uint32_t s = 0; s < numDpbSlots && s < 4; ++s) {
             fillDpbSlot(ctx + 3 + s * 15, slotVas[s], 256, slotVas[s] + 0x10000ull, slotVas[s] + 0x18000ull);
         }
         bAppend(0x00000011, ctx, 1029, pos);
@@ -1127,9 +1141,37 @@ static bool test_encode_frame() {
     ok &= check(runBStage() == bst.ibBytes / 4, "VCN 5.0 H.264 I-slice with zero refs validates");
     buildCustomFrame(0, 2, 0, false, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
     ok &= check(runBStage() == bst.ibBytes / 4, "VCN 5.0 HEVC I-slice with zero refs validates");
-    // Negative: HEVC B-slice rejected fail-closed (B=0)
+    // Positive: HEVC B-slice (152-byte dual-list L0/L1, 3-slot DPB, distinct reconIdx=2)
+    buildCustomFrame(0, 0, 2, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(runBStage() == bst.ibBytes / 4 && usage.codecs == RDNA4N_VIDEO_DISABLE_HEVC,
+                "VCN 5.0 HEVC B-slice with dual L0/L1 refs and distinct recon slot validates");
+    // Positive: HEVC hierarchical pyramid leaf B-slice (4-slot DPB, L0=2, L1=1, reconIdx=3)
+    buildCustomFrame(0, 0, 3, true, 1, 1, 2, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 4);
+    ok &= check(runBStage() == bst.ibBytes / 4 && usage.codecs == RDNA4N_VIDEO_DISABLE_HEVC,
+                "VCN 5.0 HEVC hierarchical pyramid B-slice (4-slot DPB) validates");
+    // Negative: HEVC B-slice rejected fail-closed when 76-byte L0-only packet is submitted
     buildCustomFrame(0, 0, 1, false, 0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
-    ok &= check(!runBStage() && !usage.engines, "VCN 5.0 HEVC B-slice is rejected fail-closed (B=0)");
+    ok &= check(!runBStage() && !usage.engines, "VCN 5.0 HEVC B-slice rejected without L1 reference list");
+    // Negative: HEVC B-slice missing L1 ref
+    buildCustomFrame(0, 0, 2, true, 1, 0, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "HEVC B-slice rejected when num_active_references_l1==0");
+    // Negative: HEVC B-slice with out-of-range LSM list_index
+    buildCustomFrame(0, 0, 2, true, 1, 1, 0, 1, 1, 1, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "HEVC B-slice rejected when lsm list_index >= num_l1");
+    // Negative: HEVC B-slice with both LSM entries pointing to L0
+    buildCustomFrame(0, 0, 2, true, 1, 1, 0, 1, 0, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "HEVC B-slice rejected when LSM lacks distinct L0/L1 lists");
+    // Negative: HEVC B-slice with unbound L1 DPB slot
+    buildCustomFrame(0, 0, 1, true, 1, 1, 0, 2, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "HEVC B-slice rejected when L1 reference slot is unbound");
+    // Negative: HEVC B-slice with recon slot aliasing active L1 ref
+    buildCustomFrame(0, 0, 1, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "HEVC B-slice rejected when reconIdx aliases active L1 ref");
+    // Negative: HEVC P-slice with num_l1 != 0 / I-slice with num_l1 != 0
+    buildCustomFrame(0, 1, 2, true, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
+    ok &= check(!runBStage() && !usage.engines, "HEVC P-slice rejected when num_l1 != 0");
+    buildCustomFrame(0, 2, 0, true, 0, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 2);
+    ok &= check(!runBStage() && !usage.engines, "HEVC I-slice rejected when num_l1 != 0");
     // Negative: H.264 B-slice with b_picture_enabled=0
     buildCustomFrame(1, 0, 2, false, 1, 1, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 3);
     ok &= check(!runBStage() && !usage.engines, "H.264 B-slice rejected when b_picture_enabled=0");

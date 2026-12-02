@@ -18,7 +18,8 @@ VT_SOURCES := \
 	../garnet_vt_vp9.c \
 	../garnet_vt_images.c \
 	../garnet_vt_av1.c \
-	../garnet_vt_av1_decode.c
+	../garnet_vt_av1_decode.c \
+	../garnet_vt_jpeg.c
 
 all: test
 

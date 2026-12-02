@@ -3,6 +3,7 @@
 #include "amdgpu_log.h"
 #include "garnet_native_boot_pure.h"
 #include "garnet_vcn_ring.h"
+#include "../vcn/garnet_jpeg_v5_pure.h"
 #include "nbif_v6_3_1.h"
 #include "native_s1c.h"
 #include "../webkit_mmap_hook.hpp"
@@ -36,6 +37,8 @@ volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
 volatile uint32_t gWorkloadSwitch = 0u;
 volatile uint32_t gVtEnabled = 1u;
 volatile uint32_t gVtBootLatched = 0u;
+volatile uint32_t gJpegEnabled = 0u;
+volatile uint32_t gJpegBootLatched = 0u;
 uint64_t gVtDenySlots[GARNET_VT_DENY_MAX] {};
 volatile uint64_t gVtDenyHits = 0ull;
 constexpr uint64_t kProbeIbVa = 0x200000;
@@ -52,6 +55,18 @@ void ensure_vt_boot_latched() {
     if (__atomic_compare_exchange_n(&gVtBootLatched, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gVtEnabled, defVal, __ATOMIC_RELEASE);
         if (!defVal) AMDGPU_LOG("vcn", "garnet-vt=0 boot-arg: VideoToolbox routing disabled at boot");
+    }
+}
+
+void ensure_jpeg_boot_latched() {
+    if (__atomic_load_n(&gJpegBootLatched, __ATOMIC_ACQUIRE) != 0u) return;
+    uint32_t argVal = 0u;
+    const bool present = PE_parse_boot_argn("garnet-jpeg", &argVal, sizeof(argVal));
+    const uint32_t defVal = garnet_jpeg_boot_default(present ? 1 : 0, argVal);
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gJpegBootLatched, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gJpegEnabled, defVal, __ATOMIC_RELEASE);
+        if (defVal) AMDGPU_LOG("vcn", "garnet-jpeg=1 boot-arg: hardware JPEG 5.0 opt-in enabled");
     }
 }
 
@@ -1212,6 +1227,11 @@ kern_return_t run_synthetic_probe(BringupContext &ctx, uint32_t mode, uint64_t *
 bool vt_enabled() {
     ensure_vt_boot_latched();
     return __atomic_load_n(&gVtEnabled, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool jpeg_enabled() {
+    ensure_jpeg_boot_latched();
+    return __atomic_load_n(&gJpegEnabled, __ATOMIC_ACQUIRE) != 0u;
 }
 
 bool vt_proc_denied(const char *procName, bool isWsSession) {
