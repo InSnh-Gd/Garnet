@@ -14,7 +14,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 - **OpenGL 4.1 与 Vulkan 1.4 硬件加速**：同时提供硬件 OpenGL 与可选 RADV Vulkan 支持，已在 Minecraft 的 OpenGL、Vulkan、MoltenVK 三种渲染模式下实机验证。
 - **全格式硬件视频编解码**：支持 H.264、HEVC、AV1、VP9 硬件解码与 H.264、HEVC、AV1 硬件编码，内置系统级 AV1/VP9 媒体扩展与 VideoToolbox 加速。
 - **高分高刷、10 位色、HDR10 与双屏**：支持 10 位色彩与高分高刷 DSC 显示器，提供可选 DisplayPort HDR10、实验性 DP + HDMI 双屏、显卡温度/风扇读取及防休眠黑屏保护。
-- **开箱即用与一键恢复**：无需 `Lilu.kext`、正常开机无需额外启动参数，图形化 `Garnet.app` 引导安装并保留原有的 OpenCore `SecureBootModel`，可选搭配 `AMFIAnchor` 保持 AMFI 开启，附带 `garnetctl verify` 一键自检、自动启动看门狗与 OpenCore 菜单恢复工具 `GarnetRecover.efi`。
+- **开箱即用与一键恢复**：无需 `Lilu.kext`、正常开机无需额外启动参数，图形化 `Garnet.app` 引导安装并保留原有的 OpenCore `SecureBootModel`，提供每应用启动配置（`garnetctl app-profile`）与兼容沙盒的持久化着色器缓存，可选搭配 `AMFIAnchor` 保持 AMFI 开启，附带 `garnetctl verify` 一键自检、自动启动看门狗与 OpenCore 菜单恢复工具 `GarnetRecover.efi`。
 
 ## 支持的显卡
 

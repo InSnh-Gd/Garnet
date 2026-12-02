@@ -14,7 +14,7 @@ Garnet is an open-source macOS 26 graphics and display driver for AMD Radeon RX 
 - **OpenGL 4.1 and Vulkan 1.4 acceleration**: Hardware OpenGL for macOS apps and games (verified on Minecraft across OpenGL, Vulkan, and MoltenVK), plus optional RADV Vulkan support.
 - **Hardware video decode and encode**: H.264, HEVC, AV1, and VP9 decode and H.264, HEVC, and AV1 encode, with an embedded macOS MediaExtension for system-wide AV1/VP9 playback and VideoToolbox acceleration.
 - **High-refresh displays, 10-bit color, HDR10, and dual monitors**: 10-bit SDR and DSC for high-resolution/high-refresh displays, optional DisplayPort HDR10, experimental DisplayPort + HDMI dual display, GPU temperature/fan telemetry, and sleep safeguards.
-- **Simple setup and safe recovery**: No `Lilu.kext` or extra boot arguments required, guided `Garnet.app` installer that keeps your OpenCore `SecureBootModel`, optional AMFI-enabled signing via `AMFIAnchor`, `garnetctl verify` health check, automatic boot watchdog, and one-key `GarnetRecover.efi` recovery in OpenCore.
+- **Simple setup and safe recovery**: No `Lilu.kext` or extra boot arguments required, guided `Garnet.app` installer that keeps your OpenCore `SecureBootModel`, per-app launch profiles (`garnetctl app-profile`), sandbox-safe persistent shader caching, optional AMFI-enabled signing via `AMFIAnchor`, `garnetctl verify` health check, automatic boot watchdog, and one-key `GarnetRecover.efi` recovery in OpenCore.
 
 ## Supported GPUs
 
