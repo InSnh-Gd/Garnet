@@ -1,106 +1,135 @@
-# Makefile — cross-compile GarnetPCIBarCompat.kext for x86_64 from any host.
-# Targets macOS 11+ ABI (including macOS 15 / 26).
-#   make          build build/GarnetPCIBarCompat.kext
-#   make test     build and run host unit tests
-#   make clean
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet contributors
 
 .DEFAULT_GOAL := all
-PRODUCT   := GarnetPCIBarCompat
-BUNDLE_ID := org.garnet.pcibarcompat
-ARCH      := x86_64
-DEPLOY    := 11.0
-HOST_OS   := $(shell uname -s)
-ifeq ($(HOST_OS),Darwin)
-SDK       := $(shell xcrun --sdk macosx --show-sdk-path)
-NM        ?= nm -arch $(ARCH)
-CXXFILT   ?= c++filt
-SIGN      ?= 1
-HOST_CXX  ?= clang++
-HOST_SAN  ?= -fsanitize=address,undefined
-else
-SDK       = $(MKSDK)
-NM        ?= llvm-nm
-CXXFILT   ?= $(shell command -v llvm-cxxfilt || command -v c++filt || echo llvm-cxxfilt) -_
-SIGN      ?= 0
-HOST_CXX  ?= clang++
-HOST_SAN  ?= -fsanitize=address,undefined
+
+TARGET_NAME := GarnetPCIBarCompat
+HOST_SYS    := $(shell uname -s)
+
+BUILD    ?= build
+MKSDK    ?= ../../build-toolchain/sdk
+KEXT_LD  ?=
+HOST_CXX ?= clang++
+HOST_SAN ?= -fsanitize=address,undefined
+
+ifeq ($(filter $(origin CXX),command line),)
+ifeq ($(filter g++,$(notdir $(CXX))),g++)
+CXX := clang++
 endif
-MKSDK     ?= ../../build-toolchain/sdk
-KEXT_LD   ?=
-
-BUILD := build
-KEXT  := $(BUILD)/$(PRODUCT).kext
-EXEC  := $(KEXT)/Contents/MacOS/$(PRODUCT)
-
+endif
+ifeq ($(filter $(origin CC),command line),)
+ifeq ($(filter gcc cc,$(notdir $(CC))),$(notdir $(CC)))
+CC := clang
+endif
+endif
 ifeq ($(origin CXX),default)
 CXX := clang++
 endif
 ifeq ($(origin CC),default)
-CC  := clang
+CC := clang
 endif
 CXX ?= clang++
 CC  ?= clang
 
-CXX_SRCS := src/GarnetPCIBarCompat.cpp
-C_SRCS   := src/kmod_info.c
-OBJS     := $(patsubst %.cpp,$(BUILD)/%.o,$(CXX_SRCS)) $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
-
-COMMON := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -I$(MKSDK)/Headers -Isrc -mmacosx-version-min=$(DEPLOY) \
-  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
-  -D_FORTIFY_SOURCE=0 -nostdinc -fno-builtin -fno-common -fno-stack-protector \
-  -mkernel -fapple-kext -Wall -Os -g
-CXXFLAGS := $(COMMON) -std=c++17 -fno-exceptions -fno-rtti -fcheck-new -fno-c++-static-destructors
-CFLAGS   := $(filter-out -fapple-kext,$(COMMON))
-LDFLAGS  := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -nostdlib -Xlinker -kext -L$(MKSDK)/Library/x86_64 \
-  $(if $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a),-lkmodc++) -lkmod -Wl,-no_deduplicate \
-  $(if $(KEXT_LD),--ld-path=$(KEXT_LD))
-
-all: $(KEXT)
-
-$(BUILD)/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
-
-$(BUILD)/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
-
--include $(OBJS:.o=.d)
-
-$(KEXT): $(OBJS) Info.plist
-	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OBJS) -o $(EXEC)
-	@# Verify zero undefined internal symbols that would silently prevent kernel loading.
-	@$(NM) -u $(EXEC) > $(BUILD)/undefined-symbols.txt
-	@bad=$$($(CXXFILT) < $(BUILD)/undefined-symbols.txt | grep -E 'Garnet|garnet::|garnet_pci|RDNA4|rdna4|pcibarcompat|Lilu' || true); \
-	if [ -n "$$bad" ]; then \
-	  echo "LINK ERROR: these symbols are OURS or forbidden but undefined — the kext will not load:"; \
-	  echo "$$bad" | sed 's/^/    /'; \
-	  rm -f $(EXEC); exit 1; \
-	fi
-	cp Info.plist $(KEXT)/Contents/Info.plist
-	find $(KEXT) \( -name '.DS_Store' -o -name '._*' \) -delete
-ifeq ($(SIGN),1)
-	-xattr -d com.apple.FinderInfo $(KEXT) 2>/dev/null
-	xattr -cr $(KEXT)
-	codesign --force --sign - $(KEXT) || { xattr -d com.apple.FinderInfo $(KEXT) 2>/dev/null; xattr -cr $(KEXT); codesign --force --sign - $(KEXT); }
-	@test -f $(KEXT)/Contents/_CodeSignature/CodeResources || { echo 'codesign produced no CodeResources'; exit 1; }
-else ifeq ($(SIGN),0)
-	@echo "Unsigned kext: for OpenCore injection; macOS kmutil loading requires separate validation."
+ifeq ($(HOST_SYS),Darwin)
+NM      := nm -arch x86_64
+CXXFILT := c++filt
+SIGN    ?= 1
 else
-	$(error SIGN must be 0 or 1)
+NM      := llvm-nm
+CXXFILT := $(shell command -v llvm-cxxfilt || command -v c++filt || echo llvm-cxxfilt) -_
+SIGN    ?= 0
 endif
-	@echo "Built $(KEXT) for $(ARCH) (min macOS $(DEPLOY))"
 
-test: tests/pci_bar_compat_test.cpp src/pci_bar_compat_pure.h
+ifeq ($(filter $(SIGN),0 1),)
+$(error SIGN must be 0 or 1, got: $(SIGN))
+endif
+
+KEXT_DIR  := $(BUILD)/$(TARGET_NAME).kext
+KEXT_EXEC := $(KEXT_DIR)/Contents/MacOS/$(TARGET_NAME)
+KEXT_PLST := $(KEXT_DIR)/Contents/Info.plist
+OBJ_DIR   := $(BUILD)/obj
+TEST_BIN  := $(BUILD)/pci_bar_compat_test
+
+CXX_OBJ := $(OBJ_DIR)/GarnetPCIBarCompat.o
+C_OBJ   := $(OBJ_DIR)/kmod_info.o
+OBJS    := $(CXX_OBJ) $(C_OBJ)
+DEPS    := $(OBJS:.o=.d)
+
+DARWIN_TRIPLE := -target x86_64-apple-macos11.0
+
+KERNEL_DEFS := \
+	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
+	-DAPPLE -DNeXT -D_FORTIFY_SOURCE=0
+
+KERNEL_COMMON_FLAGS := \
+	$(DARWIN_TRIPLE) \
+	-mkernel -nostdinc -fno-builtin -fno-common -fno-stack-protector \
+	-Wall -Os -g -MMD -MP \
+	$(KERNEL_DEFS) \
+	-isystem $(MKSDK)/Headers -Isrc
+
+KERNEL_CXX_FLAGS := \
+	$(KERNEL_COMMON_FLAGS) \
+	-std=c++17 -fapple-kext -fno-exceptions -fno-rtti \
+	-fno-c++-static-destructors -fcheck-new
+
+KERNEL_C_FLAGS := $(KERNEL_COMMON_FLAGS)
+
+KMOD_LIBDIR := $(MKSDK)/Library/x86_64
+KMOD_LIBS   := $(if $(wildcard $(KMOD_LIBDIR)/libkmodc++.a),-lkmodc++) -lkmod
+
+LINK_FLAGS := \
+	$(DARWIN_TRIPLE) \
+	$(if $(KEXT_LD),--ld-path=$(KEXT_LD)) \
+	-nostdlib -Xlinker -kext -Wl,-no_deduplicate \
+	-L$(KMOD_LIBDIR)
+
+FORBIDDEN_UNDEF_RE := Garnet|garnet::|garnet_pci|RDNA4|rdna4|pcibarcompat|Lilu
+
+.PHONY: all test clean
+
+all: $(KEXT_DIR)
+
+$(OBJ_DIR):
+	@mkdir -p $@
+
+$(CXX_OBJ): src/GarnetPCIBarCompat.cpp | $(OBJ_DIR)
+	$(CXX) $(KERNEL_CXX_FLAGS) -c $< -o $@
+
+$(C_OBJ): src/kmod_info.c | $(OBJ_DIR)
+	$(CC) $(KERNEL_C_FLAGS) -c $< -o $@
+
+$(KEXT_EXEC): $(OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LINK_FLAGS) $(OBJS) $(KMOD_LIBS) -o $@
+	@bad="$$($(NM) -u $@ | $(CXXFILT) | grep -E '$(FORBIDDEN_UNDEF_RE)' || true)"; \
+	if [ -n "$$bad" ]; then \
+		echo "error: forbidden undefined symbols in $@:" >&2; \
+		printf '%s\n' "$$bad" >&2; \
+		rm -f $@; \
+		exit 1; \
+	fi
+
+$(KEXT_PLST): Info.plist
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(KEXT_DIR): $(KEXT_EXEC) $(KEXT_PLST)
+	@find $@ \( -name '.DS_Store' -o -name '._*' \) -delete
+ifeq ($(SIGN),1)
+	xattr -cr $@
+	codesign --force --sign - $@
+	@test -f $@/Contents/_CodeSignature/CodeResources
+endif
+
+test:
 	@mkdir -p $(BUILD)
 	$(HOST_CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(HOST_SAN) \
-	  -Isrc tests/pci_bar_compat_test.cpp -o $(BUILD)/pci_bar_compat_test
-	$(BUILD)/pci_bar_compat_test
+		-Isrc tests/pci_bar_compat_test.cpp -o $(TEST_BIN)
+	$(TEST_BIN)
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test clean
+-include $(DEPS)

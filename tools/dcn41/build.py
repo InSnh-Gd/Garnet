@@ -1,245 +1,443 @@
 #!/usr/bin/env python3
-"""build.py - guarded host build and tests of src/dcn41 (the DCN 4.1 display register layer).
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet contributors
+"""Build, unit-test, mutant-control, C++17, and Mach-O kext verifier for src/dcn41."""
 
-  python3 tools/dcn41/build.py unit        compile src/dcn41 + tests/test_dcn41.c (C11, ASan/UBSan, -Werror) and run
-  python3 tools/dcn41/build.py cxx         compile every src/dcn41 .c as C++17 (-Werror): the kext is C++
-  python3 tools/dcn41/build.py kextcheck   compile as x86_64 kernel code with the kext Makefile's own flags; 0 undefined
-                                           symbols, 0 SSE/x87 instructions (tools/dcn41/fpu_count.py)
-  python3 tools/dcn41/build.py allowcontrol  plant defects in the write allowlist table; the tests must FAIL
-  python3 tools/dcn41/build.py regs        the generators --check (or verify checked-in generated files on offline hosts)
-  python3 tools/dcn41/build.py all         regs, unit, allowcontrol, cxx, kextcheck (then run harness.py and dmub/modes tools)
-
-Every compiler and test child goes through dcn41lib.run: one at a time, memory gate before each, 90 s timeout guard.
-Outputs and logs go to $DCN41_BUILD (default $TMPDIR/dcn41-build), never the repo.
-"""
 import os
-import pathlib
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import dcn41lib as L  # noqa: E402
 
-WARN = ["-Wall", "-Wextra", "-Werror", "-Wshadow", "-Wcast-align", "-Wstrict-prototypes", "-Wmissing-prototypes",
-        "-Wvla", "-Wconversion", "-Wno-sign-conversion"]
-SAN = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
-KEXT_CLANG = os.environ.get("KEXT_CC") or L.CLANG
-MKSDK = pathlib.Path(os.environ.get("MKSDK", L.ROOT / "build-toolchain/sdk"))
-OBJDUMP = os.environ.get("OBJDUMP") or shutil.which("llvm-objdump") or "/opt/homebrew/opt/llvm/bin/llvm-objdump"
-FPU_COUNT = L.HERE / "fpu_count.py"
-if sys.platform == "darwin":
-    LD_BIN = pathlib.Path("/usr/bin/ld")
-    NM_BIN = pathlib.Path("/usr/bin/nm")
-    LIPO_BIN = pathlib.Path("/usr/bin/lipo")
-else:
-    LD_BIN = pathlib.Path(os.environ.get("KEXT_LD") or L.ROOT / "build-toolchain/cctools/bin/x86_64-apple-darwin-ld")
-    CCTOOLS_BIN = LD_BIN.parent
-    NM_BIN = CCTOOLS_BIN / "x86_64-apple-darwin-nm"
-    LIPO_BIN = CCTOOLS_BIN / "x86_64-apple-darwin-lipo"
+import dcn41lib as L
+
+STRICT_C11_FLAGS = [
+    "-std=c11",
+    "-O1",
+    "-g",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wshadow",
+    "-Wcast-align",
+    "-Wstrict-prototypes",
+    "-Wmissing-prototypes",
+    "-Wvla",
+    "-Wconversion",
+    "-Wno-sign-conversion",
+    "-fsanitize=address,undefined",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+
+CORE_SRCS = [
+    "dcn41_core.c",
+    "dcn41_irq.c",
+    "dcn41_hubp.c",
+    "dcn41_otg.c",
+]
+
+UNIT_SUITES = [
+    ("test_dcn41", CORE_SRCS + ["tests/test_dcn41.c"]),
+    ("test_dcn41_dmub", CORE_SRCS + ["dcn41_dmub.c", "tests/test_dcn41_dmub.c"]),
+    ("test_dcn41_modes", ["dcn41_core.c", "tests/test_dcn41_modes.c"]),
+    ("test_dcn41_allow", ["dcn41_allow.c", "tests/test_dcn41_allow.c"]),
+    ("test_dcn41_otg_timing", CORE_SRCS + ["dcn41_otg_timing.c", "tests/test_dcn41_otg_timing.c"]),
+]
 
 
-def lib_sources(extra=()):
-    return sorted(str(p) for p in L.SRC.glob("*.c")) + list(extra)
+def _toolchain_root():
+    """Locate build-toolchain in the repo root or main git worktree."""
+    direct = L.ROOT / "build-toolchain"
+    if direct.is_dir():
+        return direct
+    proc = subprocess.run(
+        ["git", "-C", str(L.ROOT), "rev-parse", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        common = Path(proc.stdout.strip())
+        if not common.is_absolute():
+            common = (L.ROOT / common).resolve()
+        candidate = common.parent / "build-toolchain"
+        if candidate.is_dir():
+            return candidate
+    return direct
 
 
-def sdk():
+def discover_tools():
+    tc_root = _toolchain_root()
+    kext_cc = os.environ.get("KEXT_CC", "").strip() or L.CLANG
+    mksdk = Path(os.environ["MKSDK"]) if os.environ.get("MKSDK") else (tc_root / "sdk")
+    objdump_env = os.environ.get("OBJDUMP", "").strip()
+    if objdump_env and not (sys.platform.startswith("linux") and Path(objdump_env).name == "objdump"):
+        objdump = objdump_env
+    else:
+        objdump = shutil.which("llvm-objdump") or objdump_env or shutil.which("objdump")
+
     if sys.platform == "darwin":
-        return subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"],
-                              capture_output=True, text=True, check=True).stdout.strip()
-    return str(MKSDK)
+        ld_bin = "/usr/bin/ld"
+        nm_bin = "/usr/bin/nm"
+        lipo_bin = "/usr/bin/lipo"
+    else:
+        cctools = tc_root / "cctools" / "bin"
+        ld_bin = os.environ.get("KEXT_LD", "").strip() or str(cctools / "x86_64-apple-darwin-ld")
+        nm_cand = cctools / "x86_64-apple-darwin-nm"
+        lipo_cand = cctools / "x86_64-apple-darwin-lipo"
+        nm_bin = str(nm_cand) if nm_cand.is_file() else (shutil.which("llvm-nm") or "llvm-nm")
+        lipo_bin = str(lipo_cand) if lipo_cand.is_file() else (shutil.which("llvm-lipo") or "llvm-lipo")
+
+    return {
+        "kext_cc": kext_cc,
+        "mksdk": mksdk,
+        "objdump": objdump,
+        "ld": ld_bin,
+        "nm": nm_bin,
+        "lipo": lipo_bin,
+    }
 
 
-def _check_nonempty(names, label):
-    for name in names:
-        p = L.SRC / name
-        if not p.exists() or p.stat().st_size == 0:
-            raise SystemExit(f"regs ({label}): missing or empty generated artifact {p}")
-    print(f"regs ({label}): offline check passed ({', '.join(names)})")
+def _dcn41_c_sources():
+    return sorted(L.SRC.glob("*.c"))
 
 
 def cmd_regs():
-    linux_tools = ("gen_regs.py", "gen_dmub_layout.py", "gen_census.py", "gen_allow.py")
-    linux_outputs = ("dcn41_regs.h", "dcn41_dmub_layout.h", "dcn41_census.tsv", "dcn41_allow_ranges.h")
-    if L.OFFSET_H.exists():
-        for tool in linux_tools:
-            r = L.run([sys.executable, str(L.HERE / tool), "--check"], f"{tool} --check")
-            print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
-            L.check(r, f"{tool} --check")
+    artifacts = [
+        ("gen_regs.py", L.SRC / "dcn41_regs.h"),
+        ("gen_dmub_layout.py", L.SRC / "dcn41_dmub_layout.h"),
+        ("gen_census.py", L.SRC / "dcn41_census.tsv"),
+        ("gen_allow.py", L.SRC / "dcn41_allow_ranges.h"),
+    ]
+    if L.OFFSET_H.is_file():
+        for script, _ in artifacts:
+            res = L.run([sys.executable, str(L.HERE / script), "--check"], f"regs:{script}")
+            L.check(res, f"regs:{script}")
+        print("regs: 4/4 generators matched checked-in artifacts")
     else:
-        _check_nonempty(linux_outputs, "re/linux-dc absent")
+        for _, path in artifacts:
+            if not path.is_file() or path.stat().st_size == 0:
+                raise SystemExit(f"regs: missing or empty artifact {path}")
+        print("regs: offline check passed (4/4 register/table artifacts non-empty)")
 
-    if (L.ROOT / "edid-capture.txt").exists():
-        r = L.run([sys.executable, str(L.HERE / "gen_modes.py"), "--check"], "gen_modes.py --check")
-        print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
-        L.check(r, "gen_modes.py --check")
+    edid_paths = [L.ROOT / "edid-capture.txt", L.SRC / "edid-capture.txt"]
+    if any(p.is_file() for p in edid_paths):
+        res = L.run([sys.executable, str(L.HERE / "gen_modes.py"), "--check"], "regs:gen_modes.py")
+        L.check(res, "regs:gen_modes.py")
+        print("regs: gen_modes.py --check passed")
     else:
-        _check_nonempty(("dcn41_modes.h", "dcn41_modes.tsv"), "edid-capture.txt absent")
+        for name in ("dcn41_modes.h", "dcn41_modes.tsv"):
+            path = L.SRC / name
+            if not path.is_file() or path.stat().st_size == 0:
+                raise SystemExit(f"regs: missing or empty mode artifact {path}")
+        print("regs: offline check passed (dcn41_modes.h, dcn41_modes.tsv non-empty)")
 
 
-def cmd_unit(src_dir=None, tag="unit"):
-    src_dir = pathlib.Path(src_dir) if src_dir else L.SRC
-    out = L.BUILD / tag
-    out.mkdir(parents=True, exist_ok=True)
-    rc = 0
-    for test in ("test_dcn41", "test_dcn41_dmub", "test_dcn41_modes", "test_dcn41_allow",
-                 "test_dcn41_otg_timing"):
-        exe = out / test
-        srcs = sorted(str(p) for p in src_dir.glob("*.c")) + [str(L.SRC / f"tests/{test}.c")]
-        r = L.run([L.CLANG, "-std=c11", "-O1", "-g", *WARN, *SAN, f"-I{src_dir}", *srcs, "-o", str(exe)],
-                  f"{tag} {test} compile", log=out / f"{test}-compile.log")
-        L.check(r, f"{tag} {test} compile")
-        r = L.run([str(exe)], f"{tag} {test} run", log=out / f"{test}-run.log")
-        print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "(no output)")
-        rc |= r.returncode
-    return rc
+def cmd_unit():
+    out_dir = L.BUILD / "unit"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, srcs in UNIT_SUITES:
+        exe = out_dir / name
+        cmd = [L.CLANG] + STRICT_C11_FLAGS + [f"-I{L.SRC}"] + [str(L.SRC / s) for s in srcs] + ["-o", str(exe)]
+        L.check(L.run(cmd, f"compile:{name}"), f"compile:{name}")
+        res = L.check(L.run([str(exe)], f"run:{name}"), f"run:{name}")
+        print(res.stdout.strip())
+
+
+def _mutate_swallow_smu(text):
+    pattern = re.compile(
+        r"(\{\s*0x[0-9a-fA-F]+u,\s*)(0x[0-9a-fA-F]+u)(,\s*\d+u,\s*\"[^\"]+\"\s*\},(?:\s*/\*[^\n]*\*/)?\s*\n\};)"
+    )
+    updated, count = pattern.subn(r"\g<1>0x00020000u\g<3>", text, count=1)
+    if count != 1 or updated == text:
+        raise SystemExit("allowcontrol: swallow-smu failed to mutate dcn41_allow_ranges.h")
+    return updated
+
+
+def _mutate_no_hard_deny(text):
+    pattern = re.compile(r"(\{\s*)0x00000000u(\s*,\s*)0x000000ffu(\s*,)")
+    updated, count = pattern.subn(r"\g<1>0xfffffffeu\g<2>0xffffffffu\g<3>", text, count=1)
+    if count != 1 or updated == text:
+        raise SystemExit("allowcontrol: no-hard-deny failed to mutate dcn41_allow_ranges.h")
+    return updated
 
 
 def cmd_allowcontrol():
-    """Positive control for the allowlist test suite: plant defects, check the suite catches them.
+    base_dir = L.BUILD / "allowctl"
+    mutants = [
+        ("swallow-smu", _mutate_swallow_smu),
+        ("no-hard-deny", _mutate_no_hard_deny),
+    ]
+    for label, mutator in mutants:
+        work = base_dir / label
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True, exist_ok=True)
 
-    A guard whose tests always pass is indistinguishable from a guard that permits everything, so the
-    allowlist is not trusted until its own tests have been shown to FAIL on a broken table. Two
-    mutants, each applied to a private copy of src/dcn41 in $DCN41_BUILD (never the repo):
+        for src in list(L.SRC.glob("*.c")) + list(L.SRC.glob("*.h")):
+            shutil.copy2(src, work / src.name)
+        shutil.copy2(L.SRC / "tests" / "test_dcn41_allow.c", work / "test_dcn41_allow.c")
 
-      1. widen one display range so that it swallows the SMU mailbox at 0x16282;
-      2. delete the hard-deny entry, which re-opens the SMN indirect windows.
-    """
-    import re as _re, shutil
-    out = L.BUILD / "allowctl"
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True, exist_ok=True)
-    hdr_name = "dcn41_allow_ranges.h"
-    mutants = {
-        # widen the LAST allowed range (found by pattern, not by name) until it swallows the SMU
-        # mailbox at 0x16282 - the exact mistake the allowlist exists to make impossible
-        "swallow-smu": lambda t: _re.sub(
-            r'(\{ 0x[0-9a-f]{8}u, )0x[0-9a-f]{8}u(, \du, "[^"]*" \},(?!.*\n.*\{ 0x))',
-            r'\g<1>0x00020000u\g<2>', t, count=0, flags=_re.S),
-        # move the hard-deny window off the low BAR5 page, re-opening MM_INDEX and the NBIO
-        # PCIE_INDEX/RSMU pairs - the SMN escape hatch
-        "no-hard-deny": lambda t: t.replace("{ 0x00000000u, 0x000000ffu, \"the low BAR5 page",
-                                            "{ 0xfffffffeu, 0xffffffffu, \"the low BAR5 page"),
-    }
-    caught = 0
-    for tag, mutate in mutants.items():
-        d = out / tag
-        d.mkdir(parents=True, exist_ok=True)
-        for f in list(L.SRC.glob("*.c")) + list(L.SRC.glob("*.h")):
-            shutil.copy(f, d / f.name)
-        (d / "tests").mkdir(exist_ok=True)
-        shutil.copy(L.SRC / "tests/test_dcn41_allow.c", d / "tests/test_dcn41_allow.c")
-        orig = (d / hdr_name).read_text()
-        mutated = mutate(orig)
+        ranges_h = work / "dcn41_allow_ranges.h"
+        orig = ranges_h.read_text(encoding="utf-8")
+        mutated = mutator(orig)
         if mutated == orig:
-            raise SystemExit(f"allowcontrol: mutant '{tag}' changed nothing - the planted defect missed")
-        (d / hdr_name).write_text(mutated)
-        exe = d / "test_allow"
-        r = L.run([L.CLANG, "-std=c11", "-O1", "-g", *WARN, *SAN, f"-I{d}",
-                   str(d / "dcn41_allow.c"), str(d / "tests/test_dcn41_allow.c"), "-o", str(exe)],
-                  f"allowcontrol {tag} compile", log=d / "compile.log")
-        L.check(r, f"allowcontrol {tag} compile")
-        r = L.run([str(exe)], f"allowcontrol {tag} run", log=d / "run.log")
-        last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "(no output)"
-        if r.returncode == 0:
-            print(f"allowcontrol: mutant '{tag}' was NOT caught: {last}")
-        else:
-            caught += 1
-            print(f"allowcontrol: mutant '{tag}' CAUGHT -> {last}")
-    print(f"allowcontrol: {caught} of {len(mutants)} planted defects caught")
-    if caught != len(mutants):
-        raise SystemExit("allowcontrol: FAILED - the allowlist tests do not catch a broken table")
+            raise SystemExit(f"allowcontrol:{label}: mutation produced identical file")
+        ranges_h.write_text(mutated, encoding="utf-8")
+
+        exe = work / "test_dcn41_allow"
+        cmd = [
+            L.CLANG,
+            *STRICT_C11_FLAGS,
+            f"-I{work}",
+            str(work / "dcn41_allow.c"),
+            str(work / "test_dcn41_allow.c"),
+            "-o",
+            str(exe),
+        ]
+        L.check(L.run(cmd, f"allowcontrol:compile:{label}"), f"allowcontrol:compile:{label}")
+        res = L.run([str(exe)], f"allowcontrol:run:{label}")
+        if res.returncode == 0:
+            raise SystemExit(f"allowcontrol:{label}: mutant unexpectedly passed test_dcn41_allow")
+        print(f"allowcontrol: {label} caught (rc={res.returncode})")
 
 
 def cmd_cxx():
-    out = L.BUILD / "cxx"
-    out.mkdir(parents=True, exist_ok=True)
-    for s in lib_sources():
-        o = out / (pathlib.Path(s).stem + ".o")
-        r = L.run([L.CLANG, "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-                   f"-I{L.SRC}", "-c", s, "-o", str(o)], f"cxx {pathlib.Path(s).name}", log=out / (o.stem + ".log"))
-        L.check(r, f"cxx {s}")
-    print(f"cxx: {len(lib_sources())} files compile as C++17 with -Werror")
+    out_dir = L.BUILD / "cxx"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sources = _dcn41_c_sources()
+    for src in sources:
+        obj = out_dir / (src.stem + ".o")
+        cmd = [
+            L.CLANG,
+            "-x",
+            "c++",
+            "-std=c++17",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-exceptions",
+            "-fno-rtti",
+            f"-I{L.SRC}",
+            "-c",
+            str(src),
+            "-o",
+            str(obj),
+        ]
+        L.check(L.run(cmd, f"cxx:{src.name}"), f"cxx:{src.name}")
+    print(f"cxx: {len(sources)}/{len(sources)} files compiled cleanly as C++17")
+
+
+def _kext_common_flags(mksdk):
+    return [
+        "-target",
+        "x86_64-apple-macos11.0",
+        "-mkernel",
+        "-mno-sse",
+        "-mno-sse2",
+        "-mno-mmx",
+        "-mno-3dnow",
+        "-mno-avx",
+        "-mno-x87",
+        "-msoft-float",
+        "-nostdinc",
+        "-fno-builtin",
+        "-fno-common",
+        "-fno-stack-protector",
+        "-Os",
+        "-g",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-command-line-argument",
+        "-DKERNEL",
+        "-DKERNEL_PRIVATE",
+        "-DDRIVER_PRIVATE",
+        "-DAPPLE",
+        "-DNeXT",
+        "-D_FORTIFY_SOURCE=0",
+        "-isystem",
+        str(mksdk / "Headers"),
+        f"-I{L.SRC}",
+    ]
 
 
 def cmd_kextcheck():
-    out = L.BUILD / "kext"
-    out.mkdir(parents=True, exist_ok=True)
-    target_flags = ["-arch", "x86_64", "-target", "x86_64-apple-macos11.0", "-isysroot", sdk()]
-    kflags = [*target_flags, f"-I{MKSDK}/Headers",
-              f"-I{L.SRC}", "-mmacosx-version-min=11.0", "-DKERNEL", "-DKERNEL_PRIVATE", "-DDRIVER_PRIVATE", "-DAPPLE",
-              "-DNeXT", "-D_FORTIFY_SOURCE=0", "-nostdinc", "-fno-builtin", "-fno-common", "-fno-stack-protector",
-              "-mkernel", "-mno-sse", "-mno-mmx", "-mno-80387", "-Wall", "-Werror", "-Os", "-g"]
-    objs = []
-    for lang, extra in (("c", ["-std=c11"]),
-                        ("c++", ["-x", "c++", "-std=c++17", "-fapple-kext", "-fno-exceptions", "-fno-rtti"])):
-        for s in lib_sources():
-            o = out / f"{pathlib.Path(s).stem}.{'cc' if lang == 'c++' else 'c'}.o"
-            r = L.run([KEXT_CLANG, *kflags, *extra, "-c", s, "-o", str(o)], f"kext {lang} {pathlib.Path(s).name}",
-                      log=out / (o.name + ".log"))
-            L.check(r, f"kext {lang} {s}")
-            objs.append(o)
-    undef = []
-    for suffix in ("c", "cc"):          # merge the module's objects (ld -r) so cross-file references resolve
-        group = [str(o) for o in objs if o.name.endswith(f".{suffix}.o")]
-        merged = out / f"dcn41_{suffix}_merged.o"
-        r = L.run([str(LD_BIN), "-r", "-arch", "x86_64", *group, "-o", str(merged)], f"ld -r {suffix}",
-                  log=out / f"ld_{suffix}.log")
-        L.check(r, f"ld -r {suffix}")
-        r = L.run([str(NM_BIN), "-u", str(merged)], f"nm {merged.name}")
-        undef += [f"{merged.name}: {u}" for u in r.stdout.split()]
-        r = L.run([str(NM_BIN), "-gU", str(merged)], f"nm -gU {merged.name}")
-        print(f"kextcheck: {merged.name} exports {len(r.stdout.split(chr(10))) - 1} symbols")
-    print(f"kextcheck: {len(objs)} x86_64 kernel objects; undefined symbols after ld -r: {undef if undef else 'none'}")
-    r = L.run([sys.executable, str(FPU_COUNT), OBJDUMP, *map(str, objs)], "fpu_count")
-    L.check(r, "fpu_count")
-    n = r.stdout.strip()
-    print(f"kextcheck: SSE/x87 instructions: {n}")
-    # the generated mode table is data only: compile it once under the same kernel flags
-    modes_c = out / "modes_tu.c"
-    modes_c.write_text('#include "dcn41.h"\n#include "dcn41_modes.h"\n'
-                       'unsigned dcn41_mode_count(void);\nunsigned dcn41_mode_count(void) { return DCN41_MODE_COUNT; }\n')
-    r = L.run([KEXT_CLANG, *kflags, "-std=c11", "-c", str(modes_c), "-o", str(out / "modes_tu.o")], "kext modes table",
-              log=out / "modes_tu.log")
-    L.check(r, "kext modes table")
-    print("kextcheck: the generated mode table compiles as x86_64 kernel code")
+    tools = discover_tools()
+    mksdk = tools["mksdk"]
+    if not (mksdk / "Headers").is_dir():
+        raise SystemExit(f"kextcheck: missing MacKernelSDK Headers under {mksdk}")
+    if not tools["objdump"]:
+        raise SystemExit("kextcheck: llvm-objdump / objdump not found")
 
-    ctl = out / "fpu_control.s"
-    ctl.write_text(".text\n.globl _dcn41_fpu_control\n_dcn41_fpu_control:\n"
-                   "  fld1\n  fnop\n  fstpl (%rsp)\n  movaps %xmm0, %xmm1\n"
-                   "  ldmxcsr (%rsp)\n  vzeroupper\n  emms\n  lfence\n  ret\n")
-    r = L.run([KEXT_CLANG, *target_flags, "-c", str(ctl), "-o", str(out / "fpu_control.o")], "kext fpu control",
-              log=out / "fpu_control.log")
-    L.check(r, "kext fpu control")
-    r = L.run([sys.executable, str(FPU_COUNT), OBJDUMP, str(out / "fpu_control.o")], "fpu_count control",
-              log=out / "fpu_count_control.log")
-    L.check(r, "fpu_count control")
-    print(f"kextcheck: positive control counts {r.stdout.strip()}/7 planted FP/SIMD instructions")
-    if r.stdout.strip() != "7":
-        raise SystemExit("kextcheck: the FP/SIMD counter failed the positive control")
-    r = L.run([str(LIPO_BIN), "-info", str(objs[0])], "lipo")
-    print("kextcheck:", r.stdout.strip())
-    if undef or n != "0":
-        raise SystemExit("kextcheck: FAILED")
+    out_dir = L.BUILD / "kextcheck"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = _dcn41_c_sources()
+    common = _kext_common_flags(mksdk)
+    c_objs = []
+    cxx_objs = []
+
+    for src in sources:
+        c_obj = out_dir / f"{src.stem}_c.o"
+        cxx_obj = out_dir / f"{src.stem}_cxx.o"
+
+        L.check(
+            L.run([tools["kext_cc"], "-std=c11", *common, "-c", str(src), "-o", str(c_obj)],
+                  f"kextcheck:c:{src.name}"),
+            f"kextcheck:c:{src.name}",
+        )
+        L.check(
+            L.run(
+                [
+                    tools["kext_cc"],
+                    "-x",
+                    "c++",
+                    "-std=c++17",
+                    "-fapple-kext",
+                    "-fno-exceptions",
+                    "-fno-rtti",
+                    "-fno-c++-static-destructors",
+                    "-fcheck-new",
+                    *common,
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(cxx_obj),
+                ],
+                f"kextcheck:cxx:{src.name}",
+            ),
+            f"kextcheck:cxx:{src.name}",
+        )
+        c_objs.append(c_obj)
+        cxx_objs.append(cxx_obj)
+
+    for label, objs in (("c", c_objs), ("cxx", cxx_objs)):
+        merged = out_dir / f"dcn41_{label}_merged.o"
+        L.check(
+            L.run([tools["ld"], "-r", "-arch", "x86_64", "-o", str(merged), *[str(o) for o in objs]],
+                  f"kextcheck:ld:{label}"),
+            f"kextcheck:ld:{label}",
+        )
+        nm_res = L.check(
+            L.run([tools["nm"], "-u", str(merged)], f"kextcheck:nm:{label}"),
+            f"kextcheck:nm:{label}",
+        )
+        undefs = [line for line in nm_res.stdout.splitlines() if line.strip()]
+        if undefs:
+            raise SystemExit(f"kextcheck:{label}: unexpected undefined symbols: {undefs}")
+
+    all_objs = c_objs + cxx_objs
+    fpu_script = L.HERE / "fpu_count.py"
+    fpu_res = L.check(
+        L.run([sys.executable, str(fpu_script), tools["objdump"], *[str(o) for o in all_objs]],
+              "kextcheck:fpu_count"),
+        "kextcheck:fpu_count",
+    )
+    fpu_total = int(fpu_res.stdout.strip())
+    if fpu_total != 0:
+        raise SystemExit(f"kextcheck: expected 0 FP/SIMD instructions, found {fpu_total}\n{fpu_res.stderr}")
+
+    # Compile a small C11 translation unit including dcn41.h and dcn41_modes.h
+    hdr_tu = out_dir / "hdr_probe.c"
+    hdr_obj = out_dir / "hdr_probe.o"
+    hdr_tu.write_text(
+        '#include "dcn41.h"\n#include "dcn41_modes.h"\n'
+        'unsigned dcn41_hdr_probe(void) { return (unsigned)DCN41_MODE_COUNT; }\n',
+        encoding="utf-8",
+    )
+    L.check(
+        L.run([tools["kext_cc"], "-std=c11", *common, "-c", str(hdr_tu), "-o", str(hdr_obj)],
+              "kextcheck:hdr_probe"),
+        "kextcheck:hdr_probe",
+    )
+
+    # 7-instruction FP/SIMD positive control
+    pos_s = out_dir / "fpu_positive.s"
+    pos_o = out_dir / "fpu_positive.o"
+    pos_s.write_text(
+        ".text\n"
+        ".globl _fpu_pos_ctrl\n"
+        "_fpu_pos_ctrl:\n"
+        "  fld1\n"
+        "  fnop\n"
+        "  fstpl (%rsp)\n"
+        "  movaps %xmm0, %xmm1\n"
+        "  ldmxcsr (%rsp)\n"
+        "  vzeroupper\n"
+        "  emms\n"
+        "  lfence\n"
+        "  ret\n",
+        encoding="utf-8",
+    )
+    L.check(
+        L.run(
+            [tools["kext_cc"], "-target", "x86_64-apple-macos11.0", "-c", str(pos_s), "-o", str(pos_o)],
+            "kextcheck:fpu_pos_asm",
+        ),
+        "kextcheck:fpu_pos_asm",
+    )
+    pos_res = L.check(
+        L.run([sys.executable, str(fpu_script), tools["objdump"], str(pos_o)],
+              "kextcheck:fpu_pos_count"),
+        "kextcheck:fpu_pos_count",
+    )
+    pos_count = int(pos_res.stdout.strip())
+    if pos_count != 7:
+        raise SystemExit(
+            f"kextcheck: positive control expected 7 FP/SIMD insns, got {pos_count}\n{pos_res.stderr}"
+        )
+
+    lipo_res = L.check(
+        L.run([tools["lipo"], "-info", str(out_dir / "dcn41_c_merged.o")], "kextcheck:lipo"),
+        "kextcheck:lipo",
+    )
+    print(
+        f"kextcheck: {len(all_objs)} objects, 0 undefined, 0 FP/SIMD, 7/7 positive control; "
+        f"{lipo_res.stdout.strip()}"
+    )
 
 
-def main():
-    what = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if what in ("regs", "all"):
+def cmd_guardcheck():
+    pct = L.require_memory("guardcheck")
+    try:
+        L.run(["/bin/sh", "-c", "sleep 5"], "guardcheck:timeout", wall_s=0.2)
+    except L.GuardKilled as exc:
+        if exc.kind != "timeout":
+            raise SystemExit(f"guardcheck: expected timeout guard, got {exc.kind}") from exc
+    else:
+        raise SystemExit("guardcheck: wall timeout did not trigger")
+    print(f"guardcheck: memory OK ({pct:.1f}% free), timeout guard caught")
+
+
+def main(argv):
+    sub = argv[1] if len(argv) > 1 else "all"
+    dispatch = {
+        "regs": cmd_regs,
+        "unit": cmd_unit,
+        "allowcontrol": cmd_allowcontrol,
+        "cxx": cmd_cxx,
+        "kextcheck": cmd_kextcheck,
+        "guardcheck": cmd_guardcheck,
+    }
+    if sub == "all":
         cmd_regs()
-    if what in ("unit", "all"):
-        if cmd_unit():
-            raise SystemExit("unit: FAILED")
-    if what in ("allowcontrol", "all"):
+        cmd_unit()
         cmd_allowcontrol()
-    if what in ("cxx", "all"):
         cmd_cxx()
-    if what in ("kextcheck", "all"):
         cmd_kextcheck()
+        return 0
+    if sub not in dispatch:
+        sys.stderr.write(f"usage: {argv[0]} [regs|unit|allowcontrol|cxx|kextcheck|guardcheck|all]\n")
+        return 2
+    dispatch[sub]()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main(sys.argv))

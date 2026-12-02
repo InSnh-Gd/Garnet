@@ -1,61 +1,126 @@
 #!/usr/bin/env python3
-"""Count FP/SIMD instructions in Mach-O x86_64 objects, skipping LC_DATA_IN_CODE ranges.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet contributors
+"""Count x87/MMX/SSE/AVX/FP instructions in x86_64 Mach-O objects or binaries."""
 
-A linear sweep disassembles clang switch jump tables inside __text as bogus x87/SSE
-opcodes. This script counts only lines whose address lies outside every LC_DATA_IN_CODE
-range reported by llvm-objdump, logging excluded lines on stderr.
-
-usage: fpu_count.py <llvm-objdump> <obj.o> [...]   -> stdout: count; stderr: per-object detail
-"""
 import re
 import subprocess
 import sys
 
-FP_REGISTER = re.compile(r'%(?:[xyz]mm\d+|mm[0-7]|k[0-7]|st)(?![a-z0-9_])')
-FP_MNEMONIC = re.compile(r'^(?:f[a-z][a-z0-9]+|wait|vzero(?:all|upper)|emms|v?(?:ld|st)mxcsr|'
-                         r'x(?:save(?:c|opt|s)?|rstors?)(?:64)?)$')
-INSN = re.compile(r'^\s*([0-9a-f]+):\s+(\S+)([^#]*)')
-DIC = re.compile(r'^0x([0-9a-f]+)\s+(\d+)\s+\S+')
+sys.dont_write_bytecode = True
+
+_DATA_IN_CODE_RE = re.compile(
+    r"^\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+|\d+)\s+\S+"
+)
+_INSN_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z0-9_.]+)(?:\s+(.*))?$"
+)
+_FP_MNEMONIC_RE = re.compile(
+    r"^(?:f[a-z][a-z0-9]+|wait|vzeroall|vzeroupper|emms|v?ldmxcsr|v?stmxcsr|xsave[a-z0-9]*|xrstor[a-z0-9]*)$"
+)
+_FP_OPERAND_RE = re.compile(
+    r"%(?:[xyz]mm\d+|mm[0-7]|k[0-7]|st(?:\([0-7]\))?)\b"
+)
 
 
-def ranges(od, obj):
-    out = subprocess.run([od, '--macho', '--data-in-code', obj], capture_output=True, text=True, check=True).stdout
-    r = []
-    for line in out.splitlines():
-        m = DIC.match(line.strip())
-        if m:
-            start = int(m.group(1), 16)
-            r.append((start, start + int(m.group(2))))
-    return r
+def parse_int(token):
+    if token.startswith(("0x", "0X")):
+        return int(token, 16)
+    return int(token, 10)
 
 
-def main():
-    if len(sys.argv) < 3:
-        print(__doc__, file=sys.stderr)
+def read_data_in_code(objdump, obj_path):
+    """Return sorted [start, end) intervals from LC_DATA_IN_CODE entries."""
+    proc = subprocess.run(
+        [objdump, "--macho", "--data-in-code", obj_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    intervals = []
+    if proc.returncode != 0:
+        return intervals
+
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("offset", "Data in code", obj_path)):
+            continue
+        match = _DATA_IN_CODE_RE.match(line)
+        if not match:
+            continue
+        start_tok, len_tok = match.group(1), match.group(2)
+        try:
+            start = int(start_tok, 16)
+            length = parse_int(len_tok)
+        except ValueError:
+            continue
+        if length > 0:
+            intervals.append((start, start + length))
+    return intervals
+
+
+def in_intervals(addr, intervals):
+    for lo, hi in intervals:
+        if lo <= addr < hi:
+            return True
+    return False
+
+
+def scan_object(objdump, obj_path):
+    """Disassemble one Mach-O file and count non-data-in-code FP/SIMD insns."""
+    dic_ranges = read_data_in_code(objdump, obj_path)
+    proc = subprocess.run(
+        [objdump, "-d", "--no-show-raw-insn", obj_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"fpu_count: objdump failed on {obj_path}: {proc.stderr}\n")
+        raise SystemExit(1)
+
+    hits = 0
+    excluded = 0
+    for line in proc.stdout.splitlines():
+        match = _INSN_RE.match(line)
+        if not match:
+            continue
+        addr = int(match.group(1), 16)
+        mnemonic = match.group(2).lower()
+        operands = (match.group(3) or "").lower()
+
+        if not (_FP_MNEMONIC_RE.match(mnemonic) or _FP_OPERAND_RE.search(operands)):
+            continue
+
+        if in_intervals(addr, dic_ranges):
+            excluded += 1
+            sys.stderr.write(
+                f"fpu_count: excluded LC_DATA_IN_CODE at 0x{addr:x} in {obj_path}: {mnemonic} {operands}\n"
+            )
+            continue
+
+        hits += 1
+        sys.stderr.write(f"fpu_count: {obj_path}: 0x{addr:x}: {mnemonic} {operands}\n")
+
+    sys.stderr.write(
+        f"fpu_count: {obj_path}: {hits} fp/simd insns ({excluded} data-in-code excluded)\n"
+    )
+    return hits
+
+
+def main(argv):
+    if len(argv) < 3:
+        sys.stderr.write(f"usage: {argv[0]} <llvm-objdump> <obj.o> [...]\n")
         return 2
-    od, objs = sys.argv[1], sys.argv[2:]
+
+    objdump = argv[1]
     total = 0
-    for obj in objs:
-        rs = ranges(od, obj)
-        dis = subprocess.run([od, '-d', '--no-show-raw-insn', obj], capture_output=True, text=True, check=True).stdout
-        real = excluded = 0
-        for line in dis.splitlines():
-            m = INSN.match(line)
-            if not m or not (FP_MNEMONIC.fullmatch(m.group(2)) or FP_REGISTER.search(m.group(3))):
-                continue
-            a = int(m.group(1), 16)
-            if any(lo <= a < hi for lo, hi in rs):
-                excluded += 1
-                print(f'  {obj}: data-in-code, not counted: {line.strip()}', file=sys.stderr)
-            else:
-                real += 1
-                print(f'  {obj}: FP/SIMD: {line.strip()}', file=sys.stderr)
-        print(f'{obj}: {len(rs)} data-in-code range(s); FP/SIMD lines {real}, excluded as data {excluded}', file=sys.stderr)
-        total += real
+    for obj_path in argv[2:]:
+        total += scan_object(objdump, obj_path)
+
     print(total)
     return 0
 
 
-if __name__ == '__main__':
-    sys.exit(main())
-
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

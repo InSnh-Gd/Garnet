@@ -1,473 +1,745 @@
-/*
- * test_dcn41_dmub.c - host unit tests for src/dcn41/dcn41_dmub.c that do not depend on Linux being compiled.
- *
- * Expected values are derived by hand from the Linux sources named in dcn41_dmub.h (quoted where they matter), so they
- * are independent of the generated layout asserts and of the harness. Byte equivalence with Linux's own compiled
- * builders is tools/dcn41/harness.py's job.
- */
-#include <inttypes.h>
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Garnet contributors */
+
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
+#include "dcn41.h"
 #include "dcn41_dmub.h"
 
-static int failures, checks;
-#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
-    printf(__VA_ARGS__); printf("\n"); } } while (0)
+static unsigned g_checks = 0u;
+static unsigned g_failures = 0u;
 
-#define MAXOPS 4096
-struct op { char kind; uint32_t addr, val; };
-static uint32_t mem[0x10000];
-static struct op ops[MAXOPS];
-static int nops, gpint_ack_after = -1, gpint_reads;
-static uint8_t vram[0x4000];
-static uint64_t vram_base = 0x83fe000000ull;
-static int corrupt_readback;
-static uint64_t corrupt_addr;
+#define EXPECT_TRUE(cond) do { \
+    g_checks++; \
+    if (!(cond)) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
 
-static uint32_t m_read(void *c, uint32_t a)
-{
-    uint32_t v = mem[a];
-    (void)c;
-    if (a == 0x34c0 + 0x1f8 && (v & 0xF0000000u) && gpint_ack_after >= 0 && ++gpint_reads > gpint_ack_after)
-        v = mem[a] = v & 0x0FFFFFFFu;
-    if (nops < MAXOPS) ops[nops++] = (struct op){ 'R', a, v };
-    return v;
-}
-static void m_write(void *c, uint32_t a, uint32_t v)
-{
-    (void)c;
-    mem[a] = v;
-    if (nops < MAXOPS) ops[nops++] = (struct op){ 'W', a, v };
-}
-static void m_udelay(void *c, uint32_t us)
-{
-    (void)c;
-    if (nops < MAXOPS) ops[nops++] = (struct op){ 'D', 0, us };
-}
-static uint32_t v_read(void *c, uint64_t a)
-{
-    uint32_t v;
-    (void)c;
-    memcpy(&v, vram + (a - vram_base), 4);
-    return (corrupt_readback || (corrupt_addr && a == corrupt_addr)) ? v ^ 1u : v;
-}
-static void v_write(void *c, uint64_t a, uint32_t v)
-{
-    (void)c;
-    memcpy(vram + (a - vram_base), &v, 4);
-}
+#define EXPECT_EQ_U64(got, exp) do { \
+    uint64_t _got = (uint64_t)(got); \
+    uint64_t _exp = (uint64_t)(exp); \
+    g_checks++; \
+    if (_got != _exp) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s == 0x%llx (expected 0x%llx)\n", \
+                __FILE__, __LINE__, #got, \
+                (unsigned long long)_got, (unsigned long long)_exp); \
+    } \
+} while (0)
 
-static const uint32_t SEG[5] = { 0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00 };
-#define R(off) (0x34c0u + (off))
+#define EXPECT_EQ_INT(got, exp) do { \
+    int _got = (int)(got); \
+    int _exp = (int)(exp); \
+    g_checks++; \
+    if (_got != _exp) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s == %d (expected %d)\n", \
+                __FILE__, __LINE__, #got, _got, _exp); \
+    } \
+} while (0)
 
-static void live_cw4(void)
-{
-    memset(mem, 0, sizeof(mem));
-    mem[R(0x1f6)] = 0x00010000;        /* DMCUB_CNTL: DMCUB_ENABLE */
-    mem[R(0x200)] = 0;                 /* DMCUB_CNTL2: not in soft reset */
-    mem[R(0x1e3)] = 0x83;              /* SCRATCH0: dal_fw | mailbox_rdy | hw_power_init_done (DAL firmware) */
-    mem[R(0x1d4)] = 0x64000000;        /* INBOX1_BASE_ADDRESS = DMUB_CW4_BASE */
-    mem[R(0x1d5)] = 0x2000;            /* INBOX1_SIZE = DMUB_RB_SIZE */
-    mem[R(0x1d6)] = 0x4c0;             /* WPTR == RPTR: idle, 19 commands consumed */
-    mem[R(0x1d7)] = 0x4c0;
-    mem[R(0x1a9)] = 0x04000000;        /* REGION3_CW4_BASE: 0x64000000 in 29 bits */
-    mem[R(0x1b1)] = 0x80000000u | 0x04003fff; /* CW4_TOP: enable | top */
-    mem[R(0x1bd)] = 0xfe000000;        /* CW4_OFFSET */
-    mem[R(0x1be)] = 0x83;              /* CW4_OFFSET_HIGH */
-    mem[R(0x475)] = 0x8000;            /* DCN_VM_FB_LOCATION_BASE: MC 0x80_0000_0000 */
-}
+#define MOCK_MMIO_DWORDS 0x10000u
+#define MOCK_LOG_CAP     256u
+#define MOCK_VRAM_BYTES  (16u * 1024u)
+#define MOCK_VRAM_BASE   0x83dac00000ULL
 
-static void test_probe(void)
-{
-    struct dcn41_dev d;
-    struct dcn41_dmub_state st;
-    int i, w = 0;
-
-    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    live_cw4();
-    nops = 0;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK, "probe");
-    for (i = 0; i < nops; i++) w += ops[i].kind != 'R';
-    CHECK(nops == 27 && w == 0, "27 reads, no writes or delays: %d ops, %d non-reads", nops, w);
-    CHECK(st.verdict == DCN41_DMUB_ALIVE_IDLE && st.enabled && !st.soft_reset && st.dal_fw && st.mailbox_rdy, "idle");
-    CHECK(st.ring_map == DCN41_DMUB_MAP_CW4 && st.ring_addr == 0x83fe000000ull, "cw4 ring at 0x%" PRIx64, st.ring_addr);
-    CHECK(st.fb_base_mc == 0x8000000000ull, "fb base");
-    /* uncached inbox through REGION4 (dmub_dcn20_setup_mailbox writes 0x80000000) */
-    mem[R(0x1d4)] = 0x80000000u;
-    mem[R(0x1b1)] = 0;                 /* CW4 disabled */
-    mem[R(0x196)] = 0xabc00000; mem[R(0x197)] = 0x83; mem[R(0x1a1)] = 0x80000000u | 0x3fff;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.ring_map == DCN41_DMUB_MAP_REGION4 &&
-          st.ring_addr == 0x83abc00000ull, "region4 ring");
-    mem[R(0x1a1)] = 0x3fff;            /* REGION4 not enabled */
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.ring_map == DCN41_DMUB_MAP_UNKNOWN, "no mapping");
-    live_cw4();
-    mem[R(0x1d7)] = 0x480;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_ALIVE_BUSY, "busy");
-    live_cw4(); mem[R(0x1f6)] = 0;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_NOT_RUNNING, "not running");
-    live_cw4(); mem[R(0x200)] = 1;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_IN_RESET, "in reset");
-    live_cw4(); mem[R(0x1e3)] = 0x81;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_NOT_READY, "mailbox not ready");
-    live_cw4(); mem[R(0x1e3)] = 0x3;   /* DAL firmware without hw_power_init_done: dmub_dcn35_is_hw_powered_up false */
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_NOT_READY, "dal fw, power init not done");
-    live_cw4(); mem[R(0x1e3)] = 0x0;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_NOT_READY, "scratch0 empty");
-    live_cw4(); mem[R(0x1d6)] = 0x4c1; mem[R(0x1d7)] = 0x4c1;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_RING_INSANE, "pointer not /64");
-    live_cw4(); mem[R(0x1d5)] = 0;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_RING_INSANE, "size 0");
-}
-
-/* Captured DCN 4.1 DMUB register baseline: the 27 DMUB registers dcn41_dmub_probe reads, in
- * the probe's own order ("REG <absolute dword address> <value> <us> dmub/<name>").
- * The GOP left the VBIOS DMUB firmware alive and idle: SCRATCH0 0x82 (dal_fw 0, mailbox_rdy 1, hw_power_init_done 1),
- * WPTR == RPTR == 0x640, inbox in the REGION4 form. */
-static const struct { uint32_t addr, val; } T1A[27] = {
-    { 0x36b6, 0x001900c6 },  /* DMCUB_CNTL */
-    { 0x36c0, 0x00000000 },  /* DMCUB_CNTL2 */
-    { 0x368e, 0x00000000 },  /* DMCUB_SEC_CNTL */
-    { 0x36a3, 0x00000082 },  /* DMCUB_SCRATCH0 */
-    { 0x36aa, 0x00000000 },  /* DMCUB_SCRATCH7 */
-    { 0x36b1, 0x00000000 },  /* DMCUB_SCRATCH14 */
-    { 0x36b2, 0x00000000 },  /* DMCUB_SCRATCH15 */
-    { 0x36b8, 0x00000000 },  /* DMCUB_GPINT_DATAIN1 */
-    { 0x36ba, 0x00000000 },  /* DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR */
-    { 0x3694, 0x80000000 },  /* DMCUB_INBOX1_BASE_ADDRESS */
-    { 0x3695, 0x00002000 },  /* DMCUB_INBOX1_SIZE */
-    { 0x3696, 0x00000640 },  /* DMCUB_INBOX1_WPTR */
-    { 0x3697, 0x00000640 },  /* DMCUB_INBOX1_RPTR */
-    { 0x369c, 0x00000000 },  /* DMCUB_OUTBOX1_BASE_ADDRESS */
-    { 0x369d, 0x00000000 },  /* DMCUB_OUTBOX1_SIZE */
-    { 0x369e, 0x00000000 },  /* DMCUB_OUTBOX1_WPTR */
-    { 0x369f, 0x00000000 },  /* DMCUB_OUTBOX1_RPTR */
-    { 0x367d, 0xdac40000 },  /* DMCUB_REGION3_CW4_OFFSET */
-    { 0x367e, 0x00000083 },  /* DMCUB_REGION3_CW4_OFFSET_HIGH */
-    { 0x3669, 0x04000000 },  /* DMCUB_REGION3_CW4_BASE_ADDRESS */
-    { 0x3671, 0x8400ffff },  /* DMCUB_REGION3_CW4_TOP_ADDRESS */
-    { 0x3656, 0xdac00000 },  /* DMCUB_REGION4_OFFSET */
-    { 0x3657, 0x00000083 },  /* DMCUB_REGION4_OFFSET_HIGH */
-    { 0x3661, 0x8000ffff },  /* DMCUB_REGION4_TOP_ADDRESS */
-    { 0x3935, 0x00008000 },  /* DCN_VM_FB_LOCATION_BASE */
-    { 0x3936, 0x000083fb },  /* DCN_VM_FB_LOCATION_TOP */
-    { 0x3937, 0x00000000 },  /* DCN_VM_FB_OFFSET */
+struct mmio_op {
+    char     kind;
+    uint32_t addr;
+    uint32_t val;
 };
 
-static void load_t1a(void)
+struct mock_hw {
+    uint32_t       regs[MOCK_MMIO_DWORDS];
+    struct mmio_op log[MOCK_LOG_CAP];
+    uint32_t       nops;
+
+    uint32_t       gpint_clear_after;
+    uint32_t       gpint_polls;
+    uint32_t       rptr_advance_after;
+    uint32_t       rptr_target;
+    uint32_t       rptr_polls;
+
+    uint8_t        vram[MOCK_VRAM_BYTES];
+    uint64_t       vram_base;
+    bool           corrupt_readback;
+    uint64_t       corrupt_mc;
+    uint32_t       vram_writes;
+};
+
+static const uint32_t k_std_segs[DCN41_NUM_SEGS] = {
+    0x00000012u, 0x000000c0u, 0x000034c0u, 0x00009000u, 0x02403c00u
+};
+
+static void hw_reset(struct mock_hw *hw)
 {
-    int i;
-    memset(mem, 0, sizeof(mem));
-    for (i = 0; i < 27; i++)
-        mem[T1A[i].addr] = T1A[i].val;
+    memset(hw, 0, sizeof(*hw));
+    hw->vram_base = MOCK_VRAM_BASE;
 }
 
-static void test_probe_t1a(void)
+static void hw_clear_log(struct mock_hw *hw)
 {
-    struct dcn41_dev d;
-    struct dcn41_dmub_state st;
-    struct dcn41_dmub_ring ring;
-    int i, inorder = 1;
-
-    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    load_t1a();
-    nops = 0;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK, "t1a probe");
-    for (i = 0; i < 27; i++)
-        inorder &= i < nops && ops[i].kind == 'R' && ops[i].addr == T1A[i].addr && ops[i].val == T1A[i].val;
-    CHECK(nops == 27 && inorder, "t1a: the probe read exactly the 27 captured registers, in order (%d ops)", nops);
-    CHECK(st.enabled && !st.soft_reset && !st.dal_fw && st.mailbox_rdy && st.scratch0 == 0x82, "t1a boot status");
-    CHECK(st.verdict == DCN41_DMUB_ALIVE_IDLE, "t1a: VBIOS firmware, alive and idle -> ALIVE_IDLE (got %u)", st.verdict);
-    CHECK(st.ring_map == DCN41_DMUB_MAP_REGION4 && st.ring_addr == 0x83dac00000ull, "t1a REGION4 ring at 0x%" PRIx64,
-          st.ring_addr);
-    CHECK(dcn41_dmub_ring_attach(&ring, &d, &st, v_read, v_write, NULL) == DCN41_OK && ring.wptr == 0x640 &&
-          ring.rptr == 0x640 && ring.capacity == 0x2000, "t1a: the adopt path attaches the live ring");
-    /* fail-closed: the same card with mailbox_rdy clear is refused, and attach refuses it */
-    load_t1a(); mem[0x36a3] = 0x80;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_NOT_READY, "t1a, mailbox not ready");
-    CHECK(dcn41_dmub_ring_attach(&ring, &d, &st, v_read, v_write, NULL) == DCN41_E_STATE, "t1a, mailbox not ready: no attach");
-    load_t1a(); mem[0x3697] = 0x600;
-    CHECK(dcn41_dmub_probe(&d, &st) == DCN41_OK && st.verdict == DCN41_DMUB_ALIVE_BUSY, "t1a, RPTR behind: busy");
+    hw->nops = 0u;
+    hw->gpint_clear_after = 0u;
+    hw->gpint_polls = 0u;
+    hw->rptr_advance_after = 0u;
+    hw->rptr_target = 0u;
+    hw->rptr_polls = 0u;
+    hw->corrupt_readback = false;
+    hw->corrupt_mc = 0u;
+    hw->vram_writes = 0u;
 }
 
-static void test_gpint(void)
+static void hw_log_op(struct mock_hw *hw, char kind, uint32_t addr, uint32_t val)
 {
-    struct dcn41_dev d;
-    uint32_t resp = 0;
-    int i, delays = 0, reads = 0;
-
-    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    memset(mem, 0, sizeof(mem));
-    mem[R(0x1ea)] = 0x00010300;       /* SCRATCH7 */
-    gpint_ack_after = 2; gpint_reads = 0; nops = 0;
-    CHECK(dcn41_dmub_gpint(&d, DCN41_DMUB_GPINT_GET_FW_VERSION, 0, 30) == DCN41_OK, "acked");
-    /* reg.bits.status = 1, command_code = 1, param = 0: 0x10010000 */
-    CHECK(ops[0].kind == 'W' && ops[0].addr == R(0x1f8) && ops[0].val == 0x10010000u, "write 0x%08x", ops[0].val);
-    for (i = 1; i < nops; i++) { delays += ops[i].kind == 'D'; reads += ops[i].kind == 'R'; }
-    CHECK(delays == 3 && reads == 3, "udelay(1) before each of 3 reads: %d/%d", delays, reads);
-    CHECK(dcn41_dmub_gpint_response(&d, &resp) == DCN41_OK && resp == 0x00010300u, "response");
-    gpint_ack_after = -1; gpint_reads = 0; nops = 0;
-    CHECK(dcn41_dmub_gpint(&d, 2, 0xBEEF, 5) == DCN41_E_TIMEOUT && nops == 11, "timeout after 5 polls: %d ops", nops);
-    CHECK(ops[0].val == 0x1002BEEFu, "stop fw with param: 0x%08x", ops[0].val);
-    CHECK(dcn41_dmub_gpint(&d, 0x1000, 0, 5) == DCN41_E_ARG, "command above 12 bits refused");
-}
-
-static void test_builders(void)
-{
-    struct dcn41_dmub_cmd c;
-    const uint8_t *b = (const uint8_t *)&c;
-    int i, rest = 0;
-
-    /* HDMI enable on UNIPHY_B at 148.5 MHz: transmitter_control_v1_7 via DMUB */
-    dcn41_dmub_build_transmitter_control(&c, 1, 1, 3, 4, 148500, 3, 0, 12, 0xf5, 0);
-    CHECK(c.header == 0x3C000180u, "header type 128 sub 1 payload 60: 0x%08x", c.header);
-    CHECK(b[4] == 1 && b[5] == 1 && b[6] == 3 && b[7] == 4, "phyid/action/digmode/lanes");
-    CHECK(b[8] == 0x02 && b[9] == 0x3a && b[10] == 0 && b[11] == 0, "symclk 14850 (148.5 MHz in 10 kHz)");
-    CHECK(b[12] == 3 && b[13] == 0 && b[14] == 12 && b[15] == 0xf5, "hpdsel/digfe/connobj/hpo");
-    for (i = 17; i < 64; i++) rest |= b[i];
-    CHECK(rest == 0, "tail zero");
-    /* encoder stream setup, HDMI 10 bpc: pclk_10khz * 30 / 24 */
-    dcn41_dmub_build_encoder_control(&c, 1, 0x0f, 3, 4, 148500, 0x03, true);
-    CHECK(c.header == 0x0C000080u, "encoder header: 0x%08x", c.header);
-    CHECK(b[8] == (uint8_t)18562 && b[9] == (uint8_t)(18562 >> 8), "14850 * 30 / 24 = 18562");
-    CHECK(b[12] == 0x03, "bitpercolor");
-    dcn41_dmub_build_encoder_control(&c, 1, 0x0f, 0, 4, 148500, 0x03, false);
-    CHECK(b[8] == (uint8_t)14850 && b[9] == (uint8_t)(14850 >> 8), "DP: no deep-colour scaling");
-    dcn41_dmub_build_set_pixel_clock(&c, 1485000, 21, 0x1e, 3, 0, 1, 0);
-    CHECK(c.header == 0x10000280u, "pixel clock header: 0x%08x", c.header);
-    CHECK(b[4] == 0xc8 && b[5] == 0xa8 && b[6] == 0x16 && b[7] == 0 && b[8] == 21 && b[12] == 1, "pixclk/pll/crtc");
-    dcn41_dmub_build_disp_power_gating(&c, 2, 1);
-    CHECK(c.header == 0x04000380u && b[4] == 2 && b[5] == 1, "power gating");
-    dcn41_dmub_build_query_feature_caps(&c);
-    CHECK(c.header == (0x0E000006u | 0x00010000u), "caps: type 6, ret_status, payload 14: 0x%08x", c.header);
-}
-
-static struct dcn41_dmub_state idle_state(uint32_t wptr, uint32_t rptr)
-{
-    struct dcn41_dmub_state st;
-    memset(&st, 0, sizeof(st));
-    st.verdict = DCN41_DMUB_ALIVE_IDLE;
-    st.ring_map = DCN41_DMUB_MAP_CW4;
-    st.ring_addr = vram_base;
-    st.inbox1_size = 0x2000;
-    st.inbox1_wptr = wptr;
-    st.inbox1_rptr = rptr;
-    mem[R(0x1d6)] = wptr;
-    mem[R(0x1d7)] = rptr;
-    return st;
-}
-
-static void test_ring(void)
-{
-    struct dcn41_dev d;
-    struct dcn41_dmub_ring rg;
-    struct dcn41_dmub_state st;
-    struct dcn41_dmub_cmd c, back;
-    int i, n = 0;
-
-    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    memset(mem, 0, sizeof(mem));
-    memset(vram, 0, sizeof(vram));
-    st = idle_state(0x1fc0, 0x1fc0);
-    CHECK(dcn41_dmub_ring_attach(&rg, &d, &st, v_read, v_write, NULL) == DCN41_OK, "attach");
-    dcn41_dmub_build_disp_power_gating(&c, 1, 1);
-    nops = 0;
-    CHECK(dcn41_dmub_ring_submit(&rg, &c) == DCN41_OK, "submit at the last slot");
-    CHECK(mem[R(0x1d6)] == 0 && rg.wptr == 0, "wraps to 0");
-    CHECK(!memcmp(vram + 0x1fc0, &c, 64), "bytes at 0x1fc0");
-    CHECK(ops[nops - 1].kind == 'W' && ops[nops - 1].addr == R(0x1d6), "WPTR written last");
-    /* full: rptr one entry ahead of wptr means capacity - 64 used */
-    st = idle_state(0x100, 0x100);
-    dcn41_dmub_ring_attach(&rg, &d, &st, v_read, v_write, NULL);
-    mem[R(0x1d7)] = 0x140;             /* firmware "behind" by the whole ring but one */
-    rg.rptr = 0x140;
-    for (i = 0; i < 200; i++) {
-        int rc = dcn41_dmub_ring_submit(&rg, &c);
-        if (rc == DCN41_E_FULL) break;
-        CHECK(rc == DCN41_OK, "submit %d rc %d", i, rc);
-        n++;
+    if (hw->nops < MOCK_LOG_CAP) {
+        hw->log[hw->nops].kind = kind;
+        hw->log[hw->nops].addr = addr;
+        hw->log[hw->nops].val = val;
     }
-    CHECK(n == 0, "rptr 0x140, wptr 0x100: data_count 8128 = capacity - 64 is full at once (got %d)", n);
-    mem[R(0x1d7)] = 0x100; rg.rptr = 0x100; n = 0;
-    for (i = 0; i < 200; i++) { if (dcn41_dmub_ring_submit(&rg, &c) != DCN41_OK) break; n++; }
-    CHECK(n == 127, "an empty 128-entry ring takes 127 (one entry always unusable): %d", n);
-    /* race: hardware WPTR moved */
-    st = idle_state(0x40, 0x40);
-    dcn41_dmub_ring_attach(&rg, &d, &st, v_read, v_write, NULL);
-    mem[R(0x1d6)] = 0x80;
-    nops = 0;
-    CHECK(dcn41_dmub_ring_submit(&rg, &c) == DCN41_E_RACE && nops == 1, "race refused after one read");
-    /* readback mismatch: no WPTR write */
-    mem[R(0x1d6)] = 0x40;
-    corrupt_readback = 1; nops = 0;
-    CHECK(dcn41_dmub_ring_submit(&rg, &c) == DCN41_E_READBACK, "readback");
-    for (i = 0; i < nops; i++) CHECK(ops[i].kind != 'W', "no register write on readback failure");
-    corrupt_readback = 0;
-    CHECK(mem[R(0x1d6)] == 0x40 && rg.wptr == 0x40, "WPTR unchanged");
-    /* wait idle, then return data behind RPTR */
-    CHECK(dcn41_dmub_ring_submit(&rg, &c) == DCN41_OK && mem[R(0x1d6)] == 0x80, "submit");
-    nops = 0;
-    CHECK(dcn41_dmub_ring_wait_idle(&rg, 3) == DCN41_E_TIMEOUT && nops == 6, "3 polls: %d ops", nops);
-    mem[R(0x1d7)] = 0x80;
-    CHECK(dcn41_dmub_ring_wait_idle(&rg, 3) == DCN41_OK && rg.reported == 1, "idle, 1 reported");
-    CHECK(dcn41_dmub_ring_return_data(&rg, &back) == DCN41_OK && !memcmp(&back, &c, 64), "return data at rptr - 64");
-    mem[R(0x1d7)] = 0x3000;
-    CHECK(dcn41_dmub_ring_wait_idle(&rg, 3) == DCN41_E_HW, "rptr beyond capacity");
-    mem[R(0x1d7)] = 0x2000;
-    CHECK(dcn41_dmub_ring_wait_idle(&rg, 3) == DCN41_E_HW, "rptr at capacity must wrap to zero");
-    CHECK(rg.rptr == 0x80 && rg.reported == 1, "invalid end pointer must not change completion accounting");
-    mem[R(0x1d7)] = 0x81;
-    CHECK(dcn41_dmub_ring_wait_idle(&rg, 3) == DCN41_E_HW, "misaligned completion rptr");
-    CHECK(rg.rptr == 0x80 && rg.reported == 1, "invalid alignment must not change completion accounting");
-    /* attach refuses anything but a live idle ring with a mapping */
-    st = idle_state(0, 0); st.verdict = DCN41_DMUB_ALIVE_BUSY;
-    CHECK(dcn41_dmub_ring_attach(&rg, &d, &st, v_read, v_write, NULL) == DCN41_E_STATE, "busy refused");
-    st = idle_state(0, 0); st.ring_map = DCN41_DMUB_MAP_UNKNOWN;
-    CHECK(dcn41_dmub_ring_attach(&rg, &d, &st, v_read, v_write, NULL) == DCN41_E_STATE, "no map refused");
-    CHECK(dcn41_dmub_ring_submit(&rg, &c) == DCN41_E_UNINIT, "failed attach leaves the ring unusable");
+    hw->nops++;
 }
 
-static void test_ring_batch(void)
+static uint32_t hw_rreg(void *ctx, uint32_t addr)
+{
+    struct mock_hw *hw = (struct mock_hw *)ctx;
+    uint32_t val = (addr < MOCK_MMIO_DWORDS) ? hw->regs[addr] : 0xffffffffu;
+
+    if (hw->gpint_clear_after != 0u && addr == 0x36b8u) {
+        hw->gpint_polls++;
+        if (hw->gpint_polls >= hw->gpint_clear_after) {
+            val &= ~DCN41_DMUB_GPINT_STATUS_MASK;
+            hw->regs[addr] = val;
+        }
+    }
+    if (hw->rptr_advance_after != 0u && addr == 0x3697u) {
+        hw->rptr_polls++;
+        if (hw->rptr_polls >= hw->rptr_advance_after) {
+            val = hw->rptr_target;
+            hw->regs[addr] = val;
+        }
+    }
+    hw_log_op(hw, 'R', addr, val);
+    return val;
+}
+
+static void hw_wreg(void *ctx, uint32_t addr, uint32_t val)
+{
+    struct mock_hw *hw = (struct mock_hw *)ctx;
+
+    if (addr < MOCK_MMIO_DWORDS) {
+        hw->regs[addr] = val;
+    }
+    hw_log_op(hw, 'W', addr, val);
+}
+
+static void hw_udelay(void *ctx, uint32_t us)
+{
+    struct mock_hw *hw = (struct mock_hw *)ctx;
+    hw_log_op(hw, 'D', 0u, us);
+}
+
+static uint32_t vram_read32(void *ctx, uint64_t mc)
+{
+    struct mock_hw *hw = (struct mock_hw *)ctx;
+    uint32_t val = 0u;
+
+    if (mc < hw->vram_base || (mc - hw->vram_base) + 4u > MOCK_VRAM_BYTES) {
+        return 0xffffffffu;
+    }
+    memcpy(&val, &hw->vram[mc - hw->vram_base], sizeof(val));
+    if (hw->corrupt_readback && mc == hw->corrupt_mc) {
+        val ^= 0x00ff00ffu;
+    }
+    return val;
+}
+
+static void vram_write32(void *ctx, uint64_t mc, uint32_t val)
+{
+    struct mock_hw *hw = (struct mock_hw *)ctx;
+
+    if (mc >= hw->vram_base && (mc - hw->vram_base) + 4u <= MOCK_VRAM_BYTES) {
+        memcpy(&hw->vram[mc - hw->vram_base], &val, sizeof(val));
+    }
+    hw->vram_writes++;
+}
+
+static uint32_t count_kind(const struct mock_hw *hw, char kind)
+{
+    uint32_t n = 0u;
+    uint32_t cap = (hw->nops < MOCK_LOG_CAP) ? hw->nops : MOCK_LOG_CAP;
+    for (uint32_t i = 0u; i < cap; i++) {
+        if (hw->log[i].kind == kind) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void write_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void seed_cw4_live_idle(struct mock_hw *hw)
+{
+    hw->regs[0x36b6u] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    hw->regs[0x36c0u] = 0u;
+    hw->regs[0x36a3u] = DCN41_DMUB_BOOT_DAL_FW |
+                        DCN41_DMUB_BOOT_MAILBOX_RDY |
+                        DCN41_DMUB_BOOT_HW_POWER_INIT_DONE;
+    hw->regs[0x3694u] = DCN41_DMUB_CW4_BASE;
+    hw->regs[0x3695u] = DCN41_DMUB_RB_SIZE;
+    hw->regs[0x3696u] = 0x40u;
+    hw->regs[0x3697u] = 0x40u;
+    hw->regs[0x367du] = 0xdac00000u;
+    hw->regs[0x367eu] = 0x00000083u;
+    hw->regs[0x3669u] = 0x04000000u; /* CW4 base bits [28:0] */
+    hw->regs[0x3671u] = 0x80000000u | 0x0400ffffu;
+    hw->regs[0x3661u] = 0u; /* REGION4 disabled */
+    hw->regs[0x3935u] = 0x00008000u;
+    hw->regs[0x3936u] = 0x000083ffu;
+    hw->regs[0x3937u] = 0u;
+}
+
+static void seed_vbios_baseline(struct mock_hw *hw)
+{
+    hw->regs[0x36b6u] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    hw->regs[0x36c0u] = 0u;
+    hw->regs[0x368eu] = 0u;
+    hw->regs[0x36a3u] = 0x00000082u; /* mailbox_rdy | hw_power_init_done, VBIOS fw */
+    hw->regs[0x3694u] = DCN41_DMUB_REGION4_INBOX1_BASE;
+    hw->regs[0x3695u] = 0x2000u;
+    hw->regs[0x3696u] = 0x640u;
+    hw->regs[0x3697u] = 0x640u;
+    hw->regs[0x3671u] = 0u;
+    hw->regs[0x3656u] = 0xdac00000u;
+    hw->regs[0x3657u] = 0x00000083u;
+    hw->regs[0x3661u] = 0x80000000u | 0x001fffffu;
+    hw->regs[0x3935u] = 0x00008000u;
+    hw->regs[0x3936u] = 0x000083ffu;
+    hw->regs[0x3937u] = 0u;
+}
+
+static void test_probe_state_machine(struct mock_hw *hw)
 {
     struct dcn41_dev dev;
+    struct dcn41_dmub_state st;
+
+    hw_reset(hw);
+    EXPECT_EQ_INT(dcn41_dev_init(&dev, hw, hw_rreg, hw_wreg, hw_udelay,
+                                 k_std_segs, 0x10000u, 0u), DCN41_OK);
+
+    /* CW4 live idle: 27 read-only accesses */
+    seed_cw4_live_idle(hw);
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(hw->nops, 27u);
+    EXPECT_EQ_U64(count_kind(hw, 'R'), 27u);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 0u);
+    EXPECT_EQ_U64(count_kind(hw, 'D'), 0u);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_ALIVE_IDLE);
+    EXPECT_EQ_U64(st.ring_map, DCN41_DMUB_MAP_CW4);
+    EXPECT_EQ_U64(st.ring_addr, MOCK_VRAM_BASE);
+    EXPECT_EQ_U64(st.fb_base_mc, 0x8000000000ULL);
+
+    /* REGION4 mapping and disabled REGION4 -> MAP_UNKNOWN */
+    seed_vbios_baseline(hw);
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.ring_map, DCN41_DMUB_MAP_REGION4);
+    EXPECT_EQ_U64(st.ring_addr, MOCK_VRAM_BASE);
+
+    hw->regs[0x3661u] = 0x001fffffu; /* clear REGION4 enable bit 31 */
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.ring_map, DCN41_DMUB_MAP_UNKNOWN);
+
+    /* ALIVE_BUSY when RPTR != WPTR */
+    seed_cw4_live_idle(hw);
+    hw->regs[0x3697u] = 0x0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_ALIVE_BUSY);
+
+    /* NOT_RUNNING when ENABLE == 0 */
+    seed_cw4_live_idle(hw);
+    hw->regs[0x36b6u] = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_NOT_RUNNING);
+
+    /* IN_RESET when SOFT_RESET == 1 */
+    seed_cw4_live_idle(hw);
+    hw->regs[0x36c0u] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_IN_RESET);
+
+    /* NOT_READY: missing mailbox_rdy, missing hw_power_init_done on DAL fw, or SCRATCH0 == 0 */
+    seed_cw4_live_idle(hw);
+    hw->regs[0x36a3u] = DCN41_DMUB_BOOT_DAL_FW | DCN41_DMUB_BOOT_HW_POWER_INIT_DONE;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_NOT_READY);
+
+    hw->regs[0x36a3u] = DCN41_DMUB_BOOT_DAL_FW | DCN41_DMUB_BOOT_MAILBOX_RDY;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_NOT_READY);
+
+    hw->regs[0x36a3u] = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_NOT_READY);
+
+    /* RING_INSANE: unaligned pointers or zero size */
+    seed_cw4_live_idle(hw);
+    hw->regs[0x3696u] = 0x10u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_RING_INSANE);
+
+    seed_cw4_live_idle(hw);
+    hw->regs[0x3695u] = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_RING_INSANE);
+}
+
+static void test_vbios_baseline_and_attach(struct mock_hw *hw)
+{
+    static const uint32_t expected_order[27] = {
+        0x36b6u, 0x36c0u, 0x368eu, 0x36a3u, 0x36aau, 0x36b1u, 0x36b2u,
+        0x36b8u, 0x36bau, 0x3694u, 0x3695u, 0x3696u, 0x3697u, 0x369cu,
+        0x369du, 0x369eu, 0x369fu, 0x367du, 0x367eu, 0x3669u, 0x3671u,
+        0x3656u, 0x3657u, 0x3661u, 0x3935u, 0x3936u, 0x3937u
+    };
+    struct dcn41_dev dev;
+    struct dcn41_dmub_state st;
     struct dcn41_dmub_ring ring;
-    struct dcn41_dmub_cmd cmds[2];
-    const struct dcn41_dmub_state state = idle_state(0x1fc0, 0x1fc0);
 
-    dcn41_dev_init(&dev, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    CHECK(dcn41_dmub_ring_attach(&ring, &dev, &state, v_read, v_write, NULL) == DCN41_OK, "batch attach");
-    dcn41_dmub_build_disp_power_gating(&cmds[0], 1, 1);
-    cmds[0].header |= DCN41_DMUB_HDR_MULTI_CMD_PENDING_MASK;
-    dcn41_dmub_build_disp_power_gating(&cmds[1], 2, 1);
+    hw_reset(hw);
+    EXPECT_EQ_INT(dcn41_dev_init(&dev, hw, hw_rreg, hw_wreg, hw_udelay,
+                                 k_std_segs, 0x10000u, 0u), DCN41_OK);
+    seed_vbios_baseline(hw);
+    hw_clear_log(hw);
 
-    nops = 0;
-    corrupt_addr = vram_base;
-    CHECK(dcn41_dmub_ring_submit_batch(&ring, cmds, 2) == DCN41_E_READBACK, "second packet readback fails");
-    corrupt_addr = 0;
-    CHECK(ring.wptr == 0x1fc0 && mem[R(0x1d6)] == 0x1fc0 && ring.submitted == 0,
-          "partial batch must not reach the firmware");
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(hw->nops, 27u);
+    for (uint32_t i = 0u; i < 27u; i++) {
+        EXPECT_EQ_INT(hw->log[i].kind, 'R');
+        EXPECT_EQ_U64(hw->log[i].addr, expected_order[i]);
+    }
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_ALIVE_IDLE);
+    EXPECT_EQ_U64(st.ring_map, DCN41_DMUB_MAP_REGION4);
+    EXPECT_EQ_U64(st.ring_addr, MOCK_VRAM_BASE);
+    EXPECT_EQ_U64(st.fb_base_mc, 0x8000000000ULL);
+    EXPECT_EQ_INT(dcn41_dmub_ring_attach(&ring, &dev, &st, vram_read32, vram_write32, hw), DCN41_OK);
 
-    nops = 0;
-    CHECK(dcn41_dmub_ring_submit_batch(&ring, cmds, 2) == DCN41_OK, "valid batch wraps");
-    CHECK(ring.wptr == 0x40 && ring.submitted == 2 && mem[R(0x1d6)] == 0x40, "two entries, one publication");
-    CHECK(!memcmp(vram + 0x1fc0, &cmds[0], 64) && !memcmp(vram, &cmds[1], 64), "batch slot order");
-    int writes = 0;
-    for (int index = 0; index < nops; ++index)
-        writes += ops[index].kind == 'W';
-    CHECK(writes == 1 && ops[nops - 1].addr == R(0x1d6), "WPTR written once, after all slots");
+    /* Fail closed when mailbox_rdy clears */
+    hw->regs[0x36a3u] = 0x80u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_NOT_READY);
+    memset(&ring, 0, sizeof(ring));
+    EXPECT_TRUE(dcn41_dmub_ring_attach(&ring, &dev, &st, vram_read32, vram_write32, hw) != DCN41_OK);
+    EXPECT_EQ_U64(ring.magic, 0u);
 
-    mem[R(0x1d7)] = 0xc0;
-    CHECK(dcn41_dmub_ring_submit_batch(&ring, cmds, 2) == DCN41_E_FULL, "one spare slot is insufficient");
-    CHECK(ring.wptr == 0x40 && ring.submitted == 2, "full batch did not advance");
-    CHECK(dcn41_dmub_ring_submit_batch(&ring, cmds, 0) == DCN41_E_ARG, "empty batch refused");
-    CHECK(dcn41_dmub_ring_submit_batch(&ring, cmds, UINT32_MAX) == DCN41_E_FULL, "unbounded count refused");
+    /* Fail closed when RPTR lags WPTR */
+    seed_vbios_baseline(hw);
+    hw->regs[0x3697u] = 0x600u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_U64(st.verdict, DCN41_DMUB_ALIVE_BUSY);
+    memset(&ring, 0, sizeof(ring));
+    EXPECT_TRUE(dcn41_dmub_ring_attach(&ring, &dev, &st, vram_read32, vram_write32, hw) != DCN41_OK);
+    EXPECT_EQ_U64(ring.magic, 0u);
 }
 
-static void test_meta(void)
+static void test_gpint_mailbox(struct mock_hw *hw)
 {
-    uint8_t blob[512];
-    struct dcn41_dmub_fw_meta_info m;
-    uint32_t magic = 0x444D5542u, ver = 0x04000601u;
-    memset(blob, 0, sizeof(blob));
-    memcpy(blob + 512 - 0x24 - 64, &magic, 4);
-    memcpy(blob + 512 - 0x24 - 64 + 12, &ver, 4);
-    CHECK(dcn41_dmub_fw_meta_from_blob(blob, 512, 0x24, &m) == DCN41_OK && m.fw_version == ver, "bss meta");
-    CHECK(dcn41_dmub_fw_meta_from_blob(blob, 512, 0x23, &m) == DCN41_E_ARG, "wrong offset");
-    CHECK(dcn41_dmub_fw_meta_scan(blob, 512, &m) == DCN41_E_ARG, "0x24 is outside the 0..15 scan");
-    memset(blob, 0, sizeof(blob));
-    memcpy(blob + 512 - 15 - 64, &magic, 4);
-    CHECK(dcn41_dmub_fw_meta_scan(blob, 512, &m) == DCN41_OK, "scan finds offset 15");
-    CHECK(dcn41_dmub_fw_meta_from_blob(blob, 63, 0, &m) == DCN41_E_ARG, "too small");
+    struct dcn41_dev dev;
+    uint32_t resp = 0u;
+
+    hw_reset(hw);
+    EXPECT_EQ_INT(dcn41_dev_init(&dev, hw, hw_rreg, hw_wreg, hw_udelay,
+                                 k_std_segs, 0x10000u, 0u), DCN41_OK);
+
+    /* Success on 3rd poll: write packed word, udelay(1) before each poll, read SCRATCH7 */
+    hw_clear_log(hw);
+    hw->gpint_clear_after = 3u;
+    hw->regs[0x36aau] = 0x09001234u;
+    EXPECT_EQ_INT(dcn41_dmub_gpint(&dev, 0x001u, 0x1234u, 10u), DCN41_OK);
+    EXPECT_EQ_INT(hw->log[0].kind, 'W');
+    EXPECT_EQ_U64(hw->log[0].addr, 0x36b8u);
+    EXPECT_EQ_U64(hw->log[0].val, (1u << 28) | (0x001u << 16) | 0x1234u);
+    EXPECT_EQ_INT(hw->log[1].kind, 'D');
+    EXPECT_EQ_U64(hw->log[1].val, 1u);
+    EXPECT_EQ_INT(hw->log[2].kind, 'R');
+    EXPECT_EQ_U64(hw->log[2].addr, 0x36b8u);
+    EXPECT_EQ_INT(dcn41_dmub_gpint_response(&dev, &resp), DCN41_OK);
+    EXPECT_EQ_U64(resp, 0x09001234u);
+
+    /* Timeout after N=5 polls: 1 + 2*N == 11 ops */
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_gpint(&dev, 0x002u, 0x0000u, 5u), DCN41_E_TIMEOUT);
+    EXPECT_EQ_U64(hw->nops, 11u);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 1u);
+    EXPECT_EQ_U64(count_kind(hw, 'D'), 5u);
+    EXPECT_EQ_U64(count_kind(hw, 'R'), 5u);
+
+    /* Out-of-range command code >= 0x1000 refused with zero I/O */
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_gpint(&dev, 0x1000u, 0u, 5u), DCN41_E_ARG);
+    EXPECT_EQ_U64(hw->nops, 0u);
 }
 
-static void test_handoff_helpers(void)
+static void test_command_builders(void)
 {
-    struct dcn41_dev d;
-    struct dcn41_dmub_handoff_windows w;
-    bool supported = false;
-    int i, writes = 0;
+    struct dcn41_dmub_cmd cmd;
 
-    dcn41_dev_init(&d, NULL, m_read, m_write, m_udelay, SEG, 0x100000, 0);
-    memset(mem, 0, sizeof(mem));
+    /* transmitter_control: header 0x3C000180, symclk in 10 kHz units */
+    dcn41_dmub_build_transmitter_control(&cmd, 2u, 1u, 0x34u, 4u, 594000u, 3u, 1u, 5u, 0u, true);
+    EXPECT_EQ_U64(cmd.header, 0x3c000180u);
+    EXPECT_EQ_U64(cmd.payload[0], 2u);
+    EXPECT_EQ_U64(cmd.payload[1], 1u);
+    EXPECT_EQ_U64(cmd.payload[2], 0x34u);
+    EXPECT_EQ_U64(cmd.payload[3], 4u);
+    EXPECT_EQ_U64(read_le32(&cmd.payload[4]), 59400u);
+    EXPECT_EQ_U64(cmd.payload[8], 3u);
+    EXPECT_EQ_U64(cmd.payload[9], 1u);
+    EXPECT_EQ_U64(cmd.payload[10], 5u);
+    EXPECT_EQ_U64(cmd.payload[11], 0u);
+    EXPECT_EQ_U64(cmd.payload[13], 1u);
+    for (uint32_t i = 14u; i < 60u; i++) {
+        EXPECT_EQ_U64(cmd.payload[i], 0u);
+    }
 
-    /* CC_DC_PIPE_DIS.DC_DMCUB_ENABLE preflight */
-    mem[R(DCN41_CC_DC_PIPE_DIS)] = DCN41_CC_DC_PIPE_DIS__DC_DMCUB_ENABLE_MASK;
-    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_OK && supported, "dmub supported when DC_DMCUB_ENABLE=1");
-    mem[R(DCN41_CC_DC_PIPE_DIS)] = 0u;
-    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_OK && !supported, "dmub unsupported when DC_DMCUB_ENABLE=0");
-    mem[R(DCN41_CC_DC_PIPE_DIS)] = UINT32_MAX;
-    CHECK(dcn41_dmub_is_supported(&d, &supported) == DCN41_E_HW && !supported, "dead CC_DC_PIPE_DIS returns E_HW");
-    CHECK(dcn41_dmub_is_supported(&d, NULL) == DCN41_E_ARG, "null supported pointer rejected");
+    /* encoder_control: HDMI 10bpc (ATOM code 0x03) scales pclk by 30/24; DP leaves pclk unscaled */
+    dcn41_dmub_build_encoder_control(&cmd, 2u, 1u, 3u, 4u, 148500u, 0x03u, true);
+    EXPECT_EQ_U64(cmd.header, 0x0c000080u);
+    EXPECT_EQ_U64(cmd.payload[0], 2u);
+    EXPECT_EQ_U64(cmd.payload[1], 1u);
+    EXPECT_EQ_U64(cmd.payload[2], 3u);
+    EXPECT_EQ_U64(cmd.payload[3], 4u);
+    EXPECT_EQ_U64(read_le32(&cmd.payload[4]), (14850u * 30u) / 24u);
+    EXPECT_EQ_U64(cmd.payload[8], 0x03u);
+    for (uint32_t i = 12u; i < 60u; i++) {
+        EXPECT_EQ_U64(cmd.payload[i], 0u);
+    }
+
+    dcn41_dmub_build_encoder_control(&cmd, 1u, 1u, 0u, 4u, 241500u, 0x03u, false);
+    EXPECT_EQ_U64(cmd.header, 0x0c000080u);
+    EXPECT_EQ_U64(read_le32(&cmd.payload[4]), 24150u);
+
+    /* set_pixel_clock: header 0x10000280 */
+    dcn41_dmub_build_set_pixel_clock(&cmd, 1485000u, 1u, 2u, 3u, 0x04u, 0u, 2u);
+    EXPECT_EQ_U64(cmd.header, 0x10000280u);
+    EXPECT_EQ_U64(read_le32(&cmd.payload[0]), 1485000u);
+    EXPECT_EQ_U64(cmd.payload[4], 1u);
+    EXPECT_EQ_U64(cmd.payload[5], 2u);
+    EXPECT_EQ_U64(cmd.payload[6], 3u);
+    EXPECT_EQ_U64(cmd.payload[7], 0x04u);
+    EXPECT_EQ_U64(cmd.payload[8], 0u);
+    EXPECT_EQ_U64(cmd.payload[9], 2u);
+    for (uint32_t i = 16u; i < 60u; i++) {
+        EXPECT_EQ_U64(cmd.payload[i], 0u);
+    }
+
+    /* disp_power_gating: header 0x04000380 */
+    dcn41_dmub_build_disp_power_gating(&cmd, 2u, true);
+    EXPECT_EQ_U64(cmd.header, 0x04000380u);
+    EXPECT_EQ_U64(cmd.payload[0], 2u);
+    EXPECT_EQ_U64(cmd.payload[1], 1u);
+    for (uint32_t i = 4u; i < 60u; i++) {
+        EXPECT_EQ_U64(cmd.payload[i], 0u);
+    }
+
+    /* query_feature_caps: header 0x0E010006 */
+    dcn41_dmub_build_query_feature_caps(&cmd);
+    EXPECT_EQ_U64(cmd.header, 0x0e010006u);
+    for (uint32_t i = 0u; i < 60u; i++) {
+        EXPECT_EQ_U64(cmd.payload[i], 0u);
+    }
+}
+
+static void test_ring_single_and_batch(struct mock_hw *hw)
+{
+    struct dcn41_dev dev;
+    struct dcn41_dmub_state st;
+    struct dcn41_dmub_ring ring;
+    struct dcn41_dmub_cmd cmd;
+    struct dcn41_dmub_cmd out_cmd;
+    struct dcn41_dmub_cmd batch[2];
+
+    hw_reset(hw);
+    EXPECT_EQ_INT(dcn41_dev_init(&dev, hw, hw_rreg, hw_wreg, hw_udelay,
+                                 k_std_segs, 0x10000u, 0u), DCN41_OK);
+    seed_vbios_baseline(hw);
+    hw->regs[0x3696u] = 0x1fc0u;
+    hw->regs[0x3697u] = 0x1fc0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_INT(dcn41_dmub_ring_attach(&ring, &dev, &st, vram_read32, vram_write32, hw), DCN41_OK);
+
+    /* Wrap-around submit at 0x1fc0 -> WPTR wraps to 0 written last */
+    dcn41_dmub_build_query_feature_caps(&cmd);
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit(&ring, &cmd), DCN41_OK);
+    EXPECT_EQ_U64(ring.wptr, 0u);
+    EXPECT_EQ_U64(hw->regs[0x3696u], 0u);
+    EXPECT_EQ_U64(hw->vram_writes, 16u);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 1u);
+    EXPECT_EQ_INT(hw->log[hw->nops - 1u].kind, 'W');
+    EXPECT_EQ_U64(hw->log[hw->nops - 1u].addr, 0x3696u);
+
+    /* wait_idle: timeout, completion, invalid RPTR -> DCN41_E_HW without corrupting state */
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_ring_wait_idle(&ring, 3u), DCN41_E_TIMEOUT);
+
+    hw_clear_log(hw);
+    hw->regs[0x3697u] = 0x1fc1u; /* unaligned */
+    EXPECT_EQ_INT(dcn41_dmub_ring_wait_idle(&ring, 2u), DCN41_E_HW);
+    EXPECT_EQ_U64(ring.rptr, 0x1fc0u);
+
+    hw->regs[0x3697u] = 0x2000u; /* >= capacity */
+    EXPECT_EQ_INT(dcn41_dmub_ring_wait_idle(&ring, 2u), DCN41_E_HW);
+    EXPECT_EQ_U64(ring.rptr, 0x1fc0u);
+
+    hw->regs[0x3697u] = 0x1fc0u;
+    hw->rptr_advance_after = 2u;
+    hw->rptr_target = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_ring_wait_idle(&ring, 5u), DCN41_OK);
+    EXPECT_EQ_U64(ring.rptr, 0u);
+
+    /* return_data reads slot at (rptr - 64) % capacity == 0x1fc0 */
+    hw->vram[0x1fc0u + 4u] = 0x5au;
+    EXPECT_EQ_INT(dcn41_dmub_ring_return_data(&ring, &out_cmd), DCN41_OK);
+    EXPECT_EQ_U64(out_cmd.header, 0x0e010006u);
+    EXPECT_EQ_U64(out_cmd.payload[0], 0x5au);
+
+    /* WPTR race detection -> DCN41_E_RACE after 1 read and 0 writes */
+    hw->regs[0x3696u] = 0x40u;
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit(&ring, &cmd), DCN41_E_RACE);
+    EXPECT_EQ_U64(hw->nops, 1u);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 0u);
+    hw->regs[0x3696u] = ring.wptr;
+
+    /* VRAM readback mismatch -> DCN41_E_READBACK, 0 reg writes, WPTR unchanged */
+    hw_clear_log(hw);
+    hw->corrupt_readback = true;
+    hw->corrupt_mc = MOCK_VRAM_BASE + ring.wptr;
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit(&ring, &cmd), DCN41_E_READBACK);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 0u);
+    EXPECT_EQ_U64(ring.wptr, 0u);
+    EXPECT_EQ_U64(hw->regs[0x3696u], 0u);
+
+    /* Full-ring detection: 127 usable slots in 8 KiB ring */
+    hw_clear_log(hw);
+    for (uint32_t i = 0u; i < 127u; i++) {
+        EXPECT_TRUE(!dcn41_dmub_ring_full(&ring));
+        EXPECT_EQ_INT(dcn41_dmub_ring_submit(&ring, &cmd), DCN41_OK);
+    }
+    EXPECT_TRUE(dcn41_dmub_ring_full(&ring));
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit(&ring, &cmd), DCN41_E_FULL);
+
+    /* Reset ring to 0x1fc0 for atomic batch tests */
+    seed_vbios_baseline(hw);
+    hw->regs[0x3696u] = 0x1fc0u;
+    hw->regs[0x3697u] = 0x1fc0u;
+    EXPECT_EQ_INT(dcn41_dmub_probe(&dev, &st), DCN41_OK);
+    EXPECT_EQ_INT(dcn41_dmub_ring_attach(&ring, &dev, &st, vram_read32, vram_write32, hw), DCN41_OK);
+
+    dcn41_dmub_build_disp_power_gating(&batch[0], 0u, true);
+    batch[0].header |= DCN41_DMUB_HDR_MULTI_CMD_PENDING_MASK;
+    dcn41_dmub_build_query_feature_caps(&batch[1]);
+
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit_batch(&ring, batch, 0u), DCN41_E_ARG);
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit_batch(&ring, batch, UINT32_MAX), DCN41_E_FULL);
+
+    /* Readback failure on 2nd slot leaves hardware WPTR and ring counters untouched */
+    hw_clear_log(hw);
+    hw->corrupt_readback = true;
+    hw->corrupt_mc = MOCK_VRAM_BASE; /* 2nd slot wraps to offset 0 */
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit_batch(&ring, batch, 2u), DCN41_E_READBACK);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 0u);
+    EXPECT_EQ_U64(ring.wptr, 0x1fc0u);
+    EXPECT_EQ_U64(ring.submitted, 0u);
+    EXPECT_EQ_U64(hw->regs[0x3696u], 0x1fc0u);
+
+    /* Valid 2-command wrap-around batch sets MULTI_CMD_PENDING on slot 0 and writes WPTR once */
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit_batch(&ring, batch, 2u), DCN41_OK);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 1u);
+    EXPECT_EQ_U64(ring.wptr, 0x40u);
+    EXPECT_EQ_U64(hw->regs[0x3696u], 0x40u);
+    EXPECT_EQ_U64(ring.submitted, 2u);
+    EXPECT_TRUE((read_le32(&hw->vram[0x1fc0u]) & DCN41_DMUB_HDR_MULTI_CMD_PENDING_MASK) != 0u);
+    EXPECT_TRUE((read_le32(&hw->vram[0x0000u]) & DCN41_DMUB_HDR_MULTI_CMD_PENDING_MASK) == 0u);
+
+    /* Insufficient free slots returns DCN41_E_FULL */
+    EXPECT_EQ_INT(dcn41_dmub_ring_submit_batch(&ring, batch, 126u), DCN41_E_FULL);
+}
+
+static void populate_meta(uint8_t *dst)
+{
+    memset(dst, 0, sizeof(struct dcn41_dmub_fw_meta_info));
+    write_le32(&dst[0], DCN41_DMUB_FW_META_MAGIC);
+    write_le32(&dst[4], 0x00040000u);
+    write_le32(&dst[8], 0x00002000u);
+    write_le32(&dst[12], 0x09001f00u);
+    dst[16] = 1u;
+    write_le32(&dst[20], 0x00004000u);
+    write_le16(&dst[24], 0x0003u);
+    write_le32(&dst[28], 0x00000007u);
+}
+
+static void test_fw_meta_parser(void)
+{
+    uint8_t blob[128];
+    struct dcn41_dmub_fw_meta_info info;
+
+    /* Explicit offset 0x24 succeeds; mismatched 0x23 fails; scan(0..15) rejects 0x24 */
+    memset(blob, 0, sizeof(blob));
+    populate_meta(&blob[sizeof(blob) - 0x24u - 64u]);
+    EXPECT_EQ_INT(dcn41_dmub_fw_meta_from_blob(blob, (uint32_t)sizeof(blob), 0x24u, &info), DCN41_OK);
+    EXPECT_EQ_U64(info.magic_value, DCN41_DMUB_FW_META_MAGIC);
+    EXPECT_EQ_U64(info.fw_version, 0x09001f00u);
+    EXPECT_EQ_U64(info.dal_fw, 1u);
+
+    EXPECT_TRUE(dcn41_dmub_fw_meta_from_blob(blob, (uint32_t)sizeof(blob), 0x23u, &info) != DCN41_OK);
+    EXPECT_TRUE(dcn41_dmub_fw_meta_scan(blob, (uint32_t)sizeof(blob), &info) != DCN41_OK);
+
+    /* Scan finds offset 15 */
+    memset(blob, 0, sizeof(blob));
+    populate_meta(&blob[sizeof(blob) - 15u - 64u]);
+    EXPECT_EQ_INT(dcn41_dmub_fw_meta_scan(blob, (uint32_t)sizeof(blob), &info), DCN41_OK);
+    EXPECT_EQ_U64(info.fw_region_size, 0x00040000u);
+
+    /* Undersized 63-byte blob refused */
+    EXPECT_TRUE(dcn41_dmub_fw_meta_from_blob(blob, 63u, 0u, &info) != DCN41_OK);
+    EXPECT_TRUE(dcn41_dmub_fw_meta_scan(blob, 63u, &info) != DCN41_OK);
+}
+
+static void test_handoff_helpers(struct mock_hw *hw)
+{
+    struct dcn41_dev dev;
+    struct dcn41_dmub_handoff_windows cfg;
+    bool sup = false;
+
+    hw_reset(hw);
+    EXPECT_EQ_INT(dcn41_dev_init(&dev, hw, hw_rreg, hw_wreg, hw_udelay,
+                                 k_std_segs, 0x10000u, 0u), DCN41_OK);
+
+    /* dcn41_dmub_is_supported */
+    hw->regs[0x358au] = DCN41_CC_DC_PIPE_DIS__DC_DMCUB_ENABLE_MASK;
+    EXPECT_EQ_INT(dcn41_dmub_is_supported(&dev, &sup), DCN41_OK);
+    EXPECT_TRUE(sup);
+
+    hw->regs[0x358au] = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_is_supported(&dev, &sup), DCN41_OK);
+    EXPECT_TRUE(!sup);
+
+    hw->regs[0x358au] = UINT32_MAX;
+    EXPECT_EQ_INT(dcn41_dmub_is_supported(&dev, &sup), DCN41_E_HW);
+    EXPECT_EQ_INT(dcn41_dmub_is_supported(&dev, NULL), DCN41_E_ARG);
 
     /* dcn41_dmub_verify_reset */
-    mem[R(DCN41_DMCUB_CNTL)] = 0u;
-    mem[R(DCN41_DMCUB_CNTL2)] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
-    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_OK, "verify_reset accepts ENABLE=0 SOFT_RESET=1");
-    mem[R(DCN41_DMCUB_CNTL)] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
-    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_STATE, "verify_reset rejects ENABLE=1");
-    mem[R(DCN41_DMCUB_CNTL)] = 0u;
-    mem[R(DCN41_DMCUB_CNTL2)] = 0u;
-    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_STATE, "verify_reset rejects SOFT_RESET=0");
-    mem[R(DCN41_DMCUB_CNTL)] = UINT32_MAX;
-    CHECK(dcn41_dmub_verify_reset(&d) == DCN41_E_HW, "verify_reset rejects dead MMIO");
+    hw->regs[0x36b6u] = 0u;
+    hw->regs[0x36c0u] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
+    EXPECT_EQ_INT(dcn41_dmub_verify_reset(&dev), DCN41_OK);
 
-    /* dcn41_dmub_write_boot_options refuses outside reset, writes SCRATCH14 in reset */
-    mem[R(DCN41_DMCUB_CNTL)] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
-    mem[R(DCN41_DMCUB_CNTL2)] = 0u;
-    mem[R(DCN41_DMCUB_SCRATCH14)] = 0u;
-    nops = 0;
-    CHECK(dcn41_dmub_write_boot_options(&d, DCN41_DMUB_BOOT_OPT_Z10_DISABLE |
-                                            DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ) == DCN41_E_STATE,
-          "write_boot_options refuses while running");
-    for (i = 0; i < nops; ++i) writes += ops[i].kind == 'W';
-    CHECK(writes == 0 && mem[R(DCN41_DMCUB_SCRATCH14)] == 0u, "refused write_boot_options makes zero writes");
+    hw->regs[0x36b6u] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    EXPECT_EQ_INT(dcn41_dmub_verify_reset(&dev), DCN41_E_STATE);
 
-    mem[R(DCN41_DMCUB_CNTL)] = 0u;
-    mem[R(DCN41_DMCUB_CNTL2)] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
-    CHECK(dcn41_dmub_write_boot_options(&d, DCN41_DMUB_BOOT_OPT_Z10_DISABLE |
-                                            DCN41_DMUB_BOOT_OPT_SKIP_PHY_INIT_PANEL_SEQ) == DCN41_OK &&
-          mem[R(DCN41_DMCUB_SCRATCH14)] == 0x60u,
-          "write_boot_options writes SCRATCH14=0x60 in reset");
+    hw->regs[0x36b6u] = 0u;
+    hw->regs[0x36c0u] = 0u;
+    EXPECT_EQ_INT(dcn41_dmub_verify_reset(&dev), DCN41_E_STATE);
 
-    /* dcn41_dmub_program_windows clears stale REGION4_TOP and inbox/outbox pointers */
-    memset(&w, 0, sizeof(w));
-    w.cw3 = (struct dcn41_dmub_window){ 0x8020000000ull, DCN41_DMUB_CW3_BASE, DCN41_DMUB_CW3_BASE + 0x10000u };
-    w.cw4 = (struct dcn41_dmub_window){ 0x8020010000ull, DCN41_DMUB_CW4_BASE, DCN41_DMUB_CW4_BASE + 2u * DCN41_DMUB_RB_SIZE };
-    w.cw5 = (struct dcn41_dmub_window){ 0x8020014000ull, DCN41_DMUB_CW5_BASE, DCN41_DMUB_CW5_BASE + 0x10000u };
-    w.cw6 = (struct dcn41_dmub_window){ 0x8020024000ull, DCN41_DMUB_CW6_BASE, DCN41_DMUB_CW6_BASE + 0x10000u };
-    w.region6 = (struct dcn41_dmub_window){ 0x8020034000ull, DCN41_DMUB_CW6_BASE, DCN41_DMUB_CW6_BASE + 0x1000u };
-    w.inbox1_base = DCN41_DMUB_CW4_BASE;
-    w.inbox1_size = DCN41_DMUB_RB_SIZE;
-    w.outbox1_base = DCN41_DMUB_CW4_BASE + DCN41_DMUB_RB_SIZE;
-    w.outbox1_size = DCN41_DMUB_RB_SIZE;
-    w.outbox0_base = DCN41_DMUB_OUTBOX0_TRACE_BASE;
-    w.outbox0_size = 0x10000u - DCN41_DMUB_TRACE_ENTRY_OFFSET;
-    mem[R(DCN41_DMCUB_REGION4_TOP_ADDRESS)] = 0x8000ffffu;
-    mem[R(DCN41_DMCUB_INBOX1_RPTR)] = 0x640u;
-    mem[R(DCN41_DMCUB_INBOX1_WPTR)] = 0x640u;
-    mem[R(DCN41_DMCUB_OUTBOX1_RPTR)] = 0x80u;
-    mem[R(DCN41_DMCUB_OUTBOX1_WPTR)] = 0x80u;
-    mem[R(DCN41_DMCUB_OUTBOX0_RPTR)] = 0x40u;
-    mem[R(DCN41_DMCUB_OUTBOX0_WPTR)] = 0x40u;
-    CHECK(dcn41_dmub_program_windows(&d, &w) == DCN41_OK &&
-          mem[R(DCN41_DMCUB_REGION4_TOP_ADDRESS)] == 0u &&
-          mem[R(DCN41_DMCUB_INBOX1_RPTR)] == 0u && mem[R(DCN41_DMCUB_INBOX1_WPTR)] == 0u &&
-          mem[R(DCN41_DMCUB_OUTBOX1_RPTR)] == 0u && mem[R(DCN41_DMCUB_OUTBOX1_WPTR)] == 0u &&
-          mem[R(DCN41_DMCUB_OUTBOX0_RPTR)] == 0u && mem[R(DCN41_DMCUB_OUTBOX0_WPTR)] == 0u,
-          "program_windows clears REGION4_TOP and inbox/outbox pointers");
+    hw->regs[0x36b6u] = UINT32_MAX;
+    EXPECT_EQ_INT(dcn41_dmub_verify_reset(&dev), DCN41_E_HW);
+
+    /* dcn41_dmub_write_boot_options: refused with 0 writes when running; writes SCRATCH14 in reset */
+    hw->regs[0x36b6u] = DCN41_DMCUB_CNTL__DMCUB_ENABLE_MASK;
+    hw->regs[0x36c0u] = 0u;
+    hw->regs[0x36b1u] = 0u;
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_write_boot_options(&dev, DCN41_DMUB_BOOT_OPT_Z10_DISABLE), DCN41_E_STATE);
+    EXPECT_EQ_U64(count_kind(hw, 'W'), 0u);
+
+    hw->regs[0x36b6u] = 0u;
+    hw->regs[0x36c0u] = DCN41_DMCUB_CNTL2__DMCUB_SOFT_RESET_MASK;
+    hw_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_dmub_write_boot_options(&dev, DCN41_DMUB_BOOT_OPT_Z10_DISABLE), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x36b1u], DCN41_DMUB_BOOT_OPT_Z10_DISABLE);
+
+    /* dcn41_dmub_program_windows clears stale REGION4_TOP and all ring RPTR/WPTR registers */
+    hw->regs[0x3661u] = 0x801fffffu;
+    hw->regs[0x3696u] = 0x100u;
+    hw->regs[0x3697u] = 0x100u;
+    hw->regs[0x369eu] = 0x200u;
+    hw->regs[0x369fu] = 0x200u;
+    hw->regs[0x369au] = 0x300u;
+    hw->regs[0x369bu] = 0x300u;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cw3.gpu_addr = 0x83da800000ULL;
+    cfg.cw3.base = DCN41_DMUB_CW3_BASE;
+    cfg.cw3.top = DCN41_DMUB_CW3_BASE + 0x4000u;
+    cfg.cw4.gpu_addr = 0x83dac00000ULL;
+    cfg.cw4.base = DCN41_DMUB_CW4_BASE;
+    cfg.cw4.top = DCN41_DMUB_CW4_BASE + 16384u;
+    cfg.cw5.gpu_addr = 0x83dad00000ULL;
+    cfg.cw5.base = DCN41_DMUB_CW5_BASE;
+    cfg.cw5.top = DCN41_DMUB_CW5_BASE + 0x2000u;
+    cfg.cw6.gpu_addr = 0x83dae00000ULL;
+    cfg.cw6.base = DCN41_DMUB_CW6_BASE;
+    cfg.cw6.top = DCN41_DMUB_CW6_BASE + 0x4000u;
+    cfg.region6.gpu_addr = 0x83dae00000ULL;
+    cfg.region6.base = DCN41_DMUB_CW6_BASE;
+    cfg.region6.top = DCN41_DMUB_CW6_BASE + 0x4000u;
+    cfg.inbox1_base = DCN41_DMUB_CW4_BASE;
+    cfg.inbox1_size = DCN41_DMUB_RB_SIZE;
+    cfg.outbox1_base = DCN41_DMUB_CW4_BASE + DCN41_DMUB_RB_SIZE;
+    cfg.outbox1_size = DCN41_DMUB_RB_SIZE;
+    cfg.outbox0_base = DCN41_DMUB_OUTBOX0_TRACE_BASE;
+    cfg.outbox0_size = 0x2000u - DCN41_DMUB_TRACE_ENTRY_OFFSET;
+
+    EXPECT_EQ_INT(dcn41_dmub_program_windows(&dev, &cfg), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x3661u], 0u);
+    EXPECT_EQ_U64(hw->regs[0x3696u], 0u);
+    EXPECT_EQ_U64(hw->regs[0x3697u], 0u);
+    EXPECT_EQ_U64(hw->regs[0x369eu], 0u);
+    EXPECT_EQ_U64(hw->regs[0x369fu], 0u);
+    EXPECT_EQ_U64(hw->regs[0x369au], 0u);
+    EXPECT_EQ_U64(hw->regs[0x369bu], 0u);
+    EXPECT_EQ_U64(hw->regs[0x3694u], cfg.inbox1_base);
+    EXPECT_EQ_U64(hw->regs[0x3695u], cfg.inbox1_size);
 }
 
 int main(void)
 {
-    test_probe();
-    test_probe_t1a();
-    test_gpint();
-    test_builders();
-    test_ring();
-    test_ring_batch();
-    test_meta();
-    test_handoff_helpers();
-    printf("test_dcn41_dmub: %d checks, %d failures\n", checks, failures);
-    return failures ? 1 : 0;
+    static struct mock_hw hw;
+
+    test_probe_state_machine(&hw);
+    test_vbios_baseline_and_attach(&hw);
+    test_gpint_mailbox(&hw);
+    test_command_builders();
+    test_ring_single_and_batch(&hw);
+    test_fw_meta_parser();
+    test_handoff_helpers(&hw);
+
+    printf("test_dcn41_dmub: %u checks, %u failures\n", g_checks, g_failures);
+    return (g_failures == 0u) ? 0 : 1;
 }

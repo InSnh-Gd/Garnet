@@ -1,6 +1,6 @@
-//
-//  kmod_info.c — kmod entry glue for GarnetPCIBarCompat.kext.
-//
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Garnet contributors */
+
 #include <mach/mach_types.h>
 #include <libkern/OSKextLib.h>
 
@@ -14,3 +14,4 @@ KMOD_EXPLICIT_DECL(org.garnet.pcibarcompat, "1.0.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = garnet_pci_compat_kmod_start;
 __private_extern__ kmod_stop_func_t  *_antimain = garnet_pci_compat_kmod_stop;
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;

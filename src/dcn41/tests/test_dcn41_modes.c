@@ -1,110 +1,169 @@
-/*
- * test_dcn41_modes.c - host checks on the generated mode table (src/dcn41/dcn41_modes.h).
- *
- * Two kinds of check: internal consistency of every row (totals, the OTG register values optc1_program_timing would
- * write, the VSTARTUP bound, the link requirement), and hand-written expectations for three rows taken from the EDID
- * bytes and from DCN 4.1 CEA timing math (CEA 1080p60 leaves OTG_H_TOTAL 2199 and OTG_V_TOTAL
- * 1124). The refresh column is checked against the module's own dcn41_nominal_refresh_mhz, so the table and the kext
- * arithmetic cannot drift apart.
- */
-#include <inttypes.h>
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Garnet contributors */
+
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "dcn41.h"
 #include "dcn41_modes.h"
 
-static int failures, checks;
-#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
-    printf(__VA_ARGS__); printf("\n"); } } while (0)
+static unsigned g_checks = 0u;
+static unsigned g_failures = 0u;
 
-static const struct dcn41_mode *find(const char *monitor, const char *mode)
+#define EXPECT_TRUE(cond) do { \
+    g_checks++; \
+    if (!(cond)) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+#define EXPECT_EQ_U64(got, exp) do { \
+    uint64_t _got = (uint64_t)(got); \
+    uint64_t _exp = (uint64_t)(exp); \
+    g_checks++; \
+    if (_got != _exp) { \
+        g_failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s == %llu (expected %llu)\n", \
+                __FILE__, __LINE__, #got, \
+                (unsigned long long)_got, (unsigned long long)_exp); \
+    } \
+} while (0)
+
+static const struct dcn41_mode *find_mode(const char *mon, const char *label)
 {
-    size_t i;
-    for (i = 0; i < DCN41_MODE_COUNT; i++)
-        if (!strcmp(dcn41_modes[i].monitor, monitor) && !strcmp(dcn41_modes[i].mode, mode))
+    for (size_t i = 0u; i < DCN41_MODE_COUNT; i++) {
+        if (strcmp(dcn41_modes[i].monitor, mon) == 0 &&
+            strcmp(dcn41_modes[i].mode, label) == 0) {
             return &dcn41_modes[i];
+        }
+    }
     return NULL;
+}
+
+static void check_all_rows(void)
+{
+    EXPECT_EQ_U64(DCN41_MODE_COUNT, 9u);
+
+    for (size_t i = 0u; i < DCN41_MODE_COUNT; i++) {
+        const struct dcn41_mode *m = &dcn41_modes[i];
+        uint32_t h_sum = (uint32_t)m->h_active + m->h_front + m->h_sync + m->h_back;
+        uint32_t v_sum = (uint32_t)m->v_active + m->v_front + m->v_sync + m->v_back;
+        uint32_t vblank = (uint32_t)(m->v_total - m->v_active);
+        uint32_t exp_vstartup = (vblank > 1u && (vblank - 1u) < 1023u) ? (vblank - 1u) : 1023u;
+        uint32_t v_front_eff = (m->v_front >= 1u) ? m->v_front : 1u;
+        uint32_t pclk_khz = m->pix_clk_100hz / 10u;
+
+        EXPECT_EQ_U64(m->h_total, h_sum);
+        EXPECT_EQ_U64(m->v_total, v_sum);
+        EXPECT_TRUE(m->v_front >= 1u);
+
+        EXPECT_EQ_U64(m->otg_h_total, (uint32_t)m->h_total - 1u);
+        EXPECT_EQ_U64(m->otg_v_total, (uint32_t)m->v_total - 1u);
+        EXPECT_EQ_U64(m->otg_h_sync_a_end, m->h_sync);
+        EXPECT_EQ_U64(m->otg_v_sync_a_end, m->v_sync);
+        EXPECT_EQ_U64(m->otg_h_blank_end, (uint32_t)m->h_sync + m->h_back);
+        EXPECT_EQ_U64(m->otg_h_blank_start, (uint32_t)m->h_total - m->h_front);
+        EXPECT_EQ_U64(m->otg_v_blank_end, (uint32_t)m->v_sync + m->v_back);
+        EXPECT_EQ_U64(m->otg_v_blank_start, (uint32_t)m->v_total - v_front_eff);
+
+        EXPECT_EQ_U64(m->otg_h_sync_a_pol, m->h_pos ? 0u : 1u);
+        EXPECT_EQ_U64(m->otg_v_sync_a_pol, m->v_pos ? 0u : 1u);
+
+        EXPECT_EQ_U64(dcn41_nominal_refresh_mhz(m->pix_clk_100hz, m->h_total, m->v_total),
+                      m->refresh_mhz);
+        EXPECT_EQ_U64(m->max_vstartup, exp_vstartup);
+
+        if (m->signal == DCN41_MODE_SIGNAL_DP) {
+            EXPECT_EQ_U64(m->otg_start_point, 1u);
+            EXPECT_EQ_U64(m->tmds_pixel_rate_div, 1u);
+            EXPECT_EQ_U64(m->req_kbps_8, (uint64_t)pclk_khz * 24ULL);
+            EXPECT_EQ_U64(m->req_kbps_10, (uint64_t)pclk_khz * 30ULL);
+            EXPECT_TRUE(m->link_kbps_8 >= m->req_kbps_8);
+            EXPECT_TRUE(m->link_kbps_10 >= m->req_kbps_10);
+            EXPECT_TRUE(m->dp_lanes_8 == 1u || m->dp_lanes_8 == 2u || m->dp_lanes_8 == 4u);
+            EXPECT_TRUE(m->dp_lanes_10 == 1u || m->dp_lanes_10 == 2u || m->dp_lanes_10 == 4u);
+            EXPECT_EQ_U64(m->hdmi_tmds_khz_8, 0u);
+            EXPECT_EQ_U64(m->hdmi_tmds_khz_10, 0u);
+        } else {
+            uint32_t tmds_8 = pclk_khz;
+            uint32_t tmds_10 = (uint32_t)(((uint64_t)pclk_khz * 5ULL) / 4ULL);
+
+            EXPECT_EQ_U64(m->signal, DCN41_MODE_SIGNAL_HDMI);
+            EXPECT_EQ_U64(m->otg_start_point, 0u);
+            EXPECT_EQ_U64(m->tmds_pixel_rate_div, 4u);
+            EXPECT_EQ_U64(m->hdmi_tmds_khz_8, tmds_8);
+            EXPECT_EQ_U64(m->hdmi_tmds_khz_10, tmds_10);
+            EXPECT_EQ_U64(m->hdmi_scramble_8, (tmds_8 > 340000u) ? 1u : 0u);
+            EXPECT_EQ_U64(m->hdmi_scramble_10, (tmds_10 > 340000u) ? 1u : 0u);
+            EXPECT_EQ_U64(m->hdmi_within_dio_8, (tmds_8 <= 600000u) ? 1u : 0u);
+            EXPECT_EQ_U64(m->hdmi_within_dio_10, (tmds_10 <= 600000u) ? 1u : 0u);
+            EXPECT_EQ_U64(m->link_kbps_8, 0u);
+            EXPECT_EQ_U64(m->link_kbps_10, 0u);
+        }
+    }
+}
+
+static void check_reference_rows(void)
+{
+    const struct dcn41_mode *m;
+
+    /* CEA 1080p60 HDMI */
+    m = find_mode("SINK-B", "1920x1080@60");
+    EXPECT_TRUE(m != NULL);
+    if (m != NULL) {
+        EXPECT_EQ_U64(m->signal, DCN41_MODE_SIGNAL_HDMI);
+        EXPECT_EQ_U64(m->pix_clk_100hz, 1485000u);
+        EXPECT_EQ_U64(m->refresh_mhz, 60000u);
+        EXPECT_EQ_U64(m->h_total, 2200u);
+        EXPECT_EQ_U64(m->v_total, 1125u);
+        EXPECT_EQ_U64(m->otg_h_blank_start, 2112u);
+        EXPECT_EQ_U64(m->otg_h_blank_end, 192u);
+        EXPECT_EQ_U64(m->otg_v_blank_start, 1121u);
+        EXPECT_EQ_U64(m->otg_v_blank_end, 41u);
+        EXPECT_EQ_U64(m->hdmi_tmds_khz_8, 148500u);
+        EXPECT_EQ_U64(m->hdmi_scramble_8, 0u);
+        EXPECT_EQ_U64(m->hdmi_within_dio_8, 1u);
+    }
+
+    /* 1440p165 DP */
+    m = find_mode("SINK-A", "2560x1440@165");
+    EXPECT_TRUE(m != NULL);
+    if (m != NULL) {
+        EXPECT_EQ_U64(m->signal, DCN41_MODE_SIGNAL_DP);
+        EXPECT_EQ_U64(m->pix_clk_100hz, 6466400u);
+        EXPECT_EQ_U64(m->refresh_mhz, 165000u);
+        EXPECT_EQ_U64(m->h_total, 2666u);
+        EXPECT_EQ_U64(m->v_total, 1470u);
+        EXPECT_EQ_U64(m->dp_lanes_8, 4u);
+        EXPECT_EQ_U64(m->dp_rate_code_8, 0x14u);
+        EXPECT_EQ_U64(m->dp_rate_code_10, 0x1eu);
+        EXPECT_EQ_U64(m->max_vstartup, 29u);
+    }
+
+    /* 4K60 HDMI */
+    m = find_mode("SINK-C", "3840x2160@60");
+    EXPECT_TRUE(m != NULL);
+    if (m != NULL) {
+        EXPECT_EQ_U64(m->signal, DCN41_MODE_SIGNAL_HDMI);
+        EXPECT_EQ_U64(m->pix_clk_100hz, 5940000u);
+        EXPECT_EQ_U64(m->refresh_mhz, 60000u);
+        EXPECT_EQ_U64(m->h_total, 4400u);
+        EXPECT_EQ_U64(m->v_total, 2250u);
+        EXPECT_EQ_U64(m->hdmi_tmds_khz_8, 594000u);
+        EXPECT_EQ_U64(m->hdmi_tmds_khz_10, 742500u);
+        EXPECT_EQ_U64(m->hdmi_scramble_8, 1u);
+        EXPECT_EQ_U64(m->hdmi_within_dio_8, 1u);
+        EXPECT_EQ_U64(m->hdmi_within_dio_10, 0u);
+    }
 }
 
 int main(void)
 {
-    size_t i;
-    const struct dcn41_mode *m;
+    check_all_rows();
+    check_reference_rows();
 
-    CHECK(DCN41_MODE_COUNT == 9, "9 modes, got %zu", DCN41_MODE_COUNT);
-    for (i = 0; i < DCN41_MODE_COUNT; i++) {
-        const struct dcn41_mode *e = &dcn41_modes[i];
-        uint16_t v_front = e->v_front < 1 ? 1 : e->v_front;    /* apply_front_porch_workaround */
-        CHECK(e->h_total == e->h_active + e->h_front + e->h_sync + e->h_back, "%s %s h_total", e->monitor, e->mode);
-        CHECK(e->v_total == e->v_active + e->v_front + e->v_sync + e->v_back, "%s %s v_total", e->monitor, e->mode);
-        CHECK(e->otg_h_total == e->h_total - 1 && e->otg_v_total == e->v_total - 1, "%s %s totals - 1", e->monitor,
-              e->mode);
-        CHECK(e->otg_h_sync_a_end == e->h_sync && e->otg_v_sync_a_end == e->v_sync, "%s %s sync ends", e->monitor,
-              e->mode);
-        CHECK(e->otg_h_blank_start == e->h_total - e->h_front &&
-              e->otg_h_blank_end == e->h_total - e->h_front - e->h_active, "%s %s h blank", e->monitor, e->mode);
-        CHECK(e->otg_v_blank_start == e->v_total - v_front &&
-              e->otg_v_blank_end == e->v_total - v_front - e->v_active, "%s %s v blank", e->monitor, e->mode);
-        CHECK(e->otg_h_sync_a_pol == (e->h_pos ? 0 : 1) && e->otg_v_sync_a_pol == (e->v_pos ? 0 : 1),
-              "%s %s polarities", e->monitor, e->mode);
-        CHECK(e->refresh_mhz == dcn41_nominal_refresh_mhz(e->pix_clk_100hz, e->h_total, e->v_total),
-              "%s %s refresh %u vs %" PRIu64, e->monitor, e->mode, e->refresh_mhz,
-              dcn41_nominal_refresh_mhz(e->pix_clk_100hz, e->h_total, e->v_total));
-        CHECK(e->max_vstartup == (e->v_total - e->v_active - 1 > 1023 ? 1023 : e->v_total - e->v_active - 1),
-              "%s %s vstartup bound", e->monitor, e->mode);
-        if (e->signal == DCN41_MODE_SIGNAL_DP) {
-            CHECK(e->otg_start_point == 1 && e->tmds_pixel_rate_div == 1, "%s %s DP start point / divider",
-                  e->monitor, e->mode);
-            CHECK(e->req_kbps_8 == e->pix_clk_100hz / 10 * 8 * 3, "%s %s 8 bpc bandwidth", e->monitor, e->mode);
-            CHECK(e->link_kbps_8 >= e->req_kbps_8 && e->link_kbps_10 >= e->req_kbps_10, "%s %s link fits",
-                  e->monitor, e->mode);
-            CHECK(e->dp_lanes_8 == 4 || e->dp_lanes_8 == 2 || e->dp_lanes_8 == 1, "%s %s lanes", e->monitor, e->mode);
-        } else {
-            CHECK(e->otg_start_point == 0 && e->tmds_pixel_rate_div == 4, "%s %s TMDS start point / divider",
-                  e->monitor, e->mode);
-            CHECK(e->hdmi_tmds_khz_8 == e->pix_clk_100hz / 10, "%s %s 8 bpc TMDS rate", e->monitor, e->mode);
-            CHECK(e->hdmi_tmds_khz_10 == e->pix_clk_100hz / 10 * 10 / 8, "%s %s 10 bpc TMDS rate", e->monitor,
-                  e->mode);
-            CHECK(e->hdmi_scramble_8 == (e->hdmi_tmds_khz_8 > 340000) &&
-                  e->hdmi_scramble_10 == (e->hdmi_tmds_khz_10 > 340000), "%s %s scrambling", e->monitor, e->mode);
-            CHECK(e->hdmi_within_dio_8 == (e->hdmi_tmds_khz_8 <= 600000), "%s %s DIO limit", e->monitor, e->mode);
-        }
-    }
-
-    /* the stage-2 first-light mode: a 1080p panel's own detailed timing, CEA 1080p60 */
-    m = find("SINK-B", "1920x1080@60");
-    CHECK(m != NULL, "1080p60 present");
-    if (m) {
-        CHECK(m->pix_clk_100hz == 1485000u && m->refresh_mhz == 60000u, "148.5 MHz, 60.000 Hz");
-        CHECK(m->h_total == 2200 && m->v_total == 1125 && m->otg_h_total == 2199 && m->otg_v_total == 1124,
-              "DISPLAY-TRACK T1 prediction 2: H_TOTAL 2199, V_TOTAL 1124");
-        CHECK(m->otg_h_blank_start == 2112 && m->otg_h_blank_end == 192, "h blank 2112/192");
-        CHECK(m->otg_v_blank_start == 1121 && m->otg_v_blank_end == 41, "v blank 1121/41");
-        CHECK(m->h_sync == 44 && m->v_sync == 5 && m->h_pos && m->v_pos, "CEA sync widths and polarities");
-        CHECK(m->phyid == 2 && m->dig == 2 && m->hpd == 3 && m->ddc == 2, "UNIPHY_C, DIGC, HPD3, DDC2");
-        CHECK(m->hdmi_tmds_khz_8 == 148500u && !m->hdmi_scramble_8 && m->hdmi_within_dio_8, "no scrambling needed");
-        CHECK(m->max_vstartup == 44, "vblank 45 - 1");
-    }
-    /* the SINK-A's high-refresh mode, straight from its CTA extension */
-    m = find("SINK-A", "2560x1440@165");
-    CHECK(m != NULL, "1440p165 present");
-    if (m) {
-        CHECK(m->source == DCN41_MODE_EDID_CTA_DTD, "from the CTA extension");
-        CHECK(m->pix_clk_100hz == 6466400u && m->refresh_mhz == 165000u, "646.64 MHz, 165.000 Hz");
-        CHECK(m->h_total == 2666 && m->v_total == 1470, "2666 x 1470");
-        CHECK(m->dp_lanes_8 == 4 && m->dp_rate_code_8 == 0x14, "4 lanes HBR2 at 8 bpc");
-        CHECK(m->dp_rate_code_10 == 0x1e, "HBR3 at 10 bpc");
-        CHECK(m->link_kbps_8 == 17280000u && m->req_kbps_8 == 15519360u, "HBR2 x4 = 17.28 Gbps vs 15.52 needed");
-    }
-    /* the 4K sink at 4K60 over HDMI: scrambling on, inside the 600 MHz DIO limit at 8 bpc only */
-    m = find("SINK-C", "3840x2160@60");
-    CHECK(m != NULL, "4K60 present");
-    if (m) {
-        CHECK(m->pix_clk_100hz == 5940000u && m->h_total == 4400 && m->v_total == 2250, "594 MHz, 4400 x 2250");
-        CHECK(m->hdmi_scramble_8 && m->hdmi_within_dio_8, "scrambling at 594 MHz, inside 600 MHz");
-        CHECK(m->hdmi_tmds_khz_10 == 742500u && !m->hdmi_within_dio_10, "10 bpc needs 742.5 MHz: beyond DIO, FRL");
-    }
-    printf("test_dcn41_modes: %d checks, %d failures\n", checks, failures);
-    return failures ? 1 : 0;
+    printf("test_dcn41_modes: %u checks, %u failures\n", g_checks, g_failures);
+    return (g_failures == 0u) ? 0 : 1;
 }

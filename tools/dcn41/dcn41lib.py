@@ -1,94 +1,145 @@
-#!/usr/bin/env python3
-"""dcn41lib.py - shared paths and guarded child runner for the DCN 4.1 display register layer (tools/dcn41/).
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet contributors
+"""Shared paths, memory/timeout guards, and subprocess helpers for tools/dcn41."""
 
-Every compiler or test child runs sequentially through run() below with a memory gate and timeout guard.
-Build outputs never land in the repo: BUILD defaults to $TMPDIR/dcn41-build (override with DCN41_BUILD).
-"""
 import os
-import pathlib
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parent
-SRC = ROOT / "src/dcn41"
-AMD = ROOT / "re/linux-dc/drivers/gpu/drm/amd"          # optional Linux clone, commit 238650ef6c7c
+SRC = ROOT / "src" / "dcn41"
+
+AMD = ROOT / "re" / "linux-dc" / "drivers" / "gpu" / "drm" / "amd"
 DISPLAY = AMD / "display"
 DC = DISPLAY / "dc"
-ASIC_DCN = AMD / "include/asic_reg/dcn"
+ASIC_DCN = AMD / "include" / "asic_reg" / "dcn"
 OFFSET_H = ASIC_DCN / "dcn_4_1_0_offset.h"
 SHMASK_H = ASIC_DCN / "dcn_4_1_0_sh_mask.h"
-BUILD = pathlib.Path(os.environ.get("DCN41_BUILD", pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / "dcn41-build"))
+
+_build_env = os.environ.get("DCN41_BUILD", "").strip()
+if _build_env:
+    BUILD = Path(_build_env)
+else:
+    BUILD = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "dcn41-build"
+
 LINUX_COMMIT = "238650ef6c7c"
 
-CLANG = os.environ.get("CC") or shutil.which("clang") or "/usr/bin/clang"
+_cc_env = os.environ.get("CC", "").strip()
+if _cc_env and Path(_cc_env).name not in ("gcc", "cc"):
+    CLANG = _cc_env
+else:
+    CLANG = shutil.which("clang") or "/usr/bin/clang"
 
 
 class GuardKilled(RuntimeError):
-    pass
+    """Raised when a memory or wall-clock guard aborts a subprocess."""
+
+    def __init__(self, message, kind="guard", seconds=0.0, cmd=None):
+        super().__init__(message)
+        self.kind = kind
+        self.seconds = float(seconds)
+        self.cmd = cmd
 
 
 def require_memory(what):
-    """Ensure sufficient free memory before launching a compiler or test child."""
-    meminfo = pathlib.Path("/proc/meminfo")
-    if meminfo.exists():
-        total_kb = avail_kb = 0
-        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("MemTotal:"):
-                total_kb = int(line.split()[1])
-            elif line.startswith("MemAvailable:"):
-                avail_kb = int(line.split()[1])
-        if avail_kb < 512 * 1024:
-            raise GuardKilled(f"{what}: low memory ({avail_kb // 1024} MiB available < 512 MiB)")
-        return int((avail_kb * 100) // total_kb) if total_kb else 100
+    """Verify sufficient free memory before launching compilers or test runs."""
+    if sys.platform.startswith("linux"):
+        mem_total_kb = 0
+        mem_avail_kb = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+        if mem_avail_kb < 512 * 1024:
+            raise GuardKilled(
+                f"{what}: MemAvailable {mem_avail_kb // 1024} MiB < 512 MiB",
+                kind="memory",
+                seconds=0.0,
+                cmd=what,
+            )
+        return (100.0 * mem_avail_kb / mem_total_kb) if mem_total_kb > 0 else 100.0
 
-    mp = pathlib.Path("/usr/bin/memory_pressure")
-    if mp.exists():
-        r = subprocess.run([str(mp), "-Q"], capture_output=True, text=True)
-        m = re.search(r"(\d+)%", r.stdout)
-        pct = int(m.group(1)) if m else 100
-        if pct < 40:
-            raise GuardKilled(f"{what}: memory_pressure free {pct}% < 40%")
-        return pct
-    return 100
-
-
-def guarded_run(cmd, **kw):
-    try:
-        return subprocess.run(cmd, timeout=90, **kw)
-    except subprocess.TimeoutExpired as exc:
-        raise GuardKilled(f"command timed out after 90s: {' '.join(str(c) for c in cmd)}") from exc
-
-
-def run(cmd, what, log=None, **kw):
-    """One guarded child. stdout+stderr go to `log` when given."""
-    pct = require_memory(what)
-    if log is None:
-        r = guarded_run(cmd, capture_output=True, text=True, **kw)
-    else:
-        log = pathlib.Path(log)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        r = guarded_run(cmd, capture_output=True, text=True, **kw)
-        log.write_text(
-            f"$ {' '.join(str(c) for c in cmd)}\n# memory free before: {pct}%\n"
-            f"# rc={r.returncode}\n--- stdout\n{r.stdout}\n--- stderr\n{r.stderr}\n"
+    if sys.platform == "darwin":
+        proc = subprocess.run(
+            ["/usr/bin/memory_pressure", "-Q"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    r.mem_free_before = pct
-    return r
+        match = re.search(r"(\d+)\s*%", proc.stdout + "\n" + proc.stderr)
+        if match:
+            free_pct = float(match.group(1))
+            if free_pct < 40.0:
+                raise GuardKilled(
+                    f"{what}: macOS free memory {free_pct:.0f}% < 40%",
+                    kind="memory",
+                    seconds=0.0,
+                    cmd=what,
+                )
+            return free_pct
+    return 100.0
 
 
-def check(r, what):
-    if r.returncode != 0:
-        sys.stderr.write(f"{what}: rc={r.returncode}\n{r.stdout[-4000:]}\n{r.stderr[-4000:]}\n")
-        raise SystemExit(f"{what}: FAILED")
-    return r
+def run(cmd, what, log=None, wall_s=90.0, **kw):
+    """Run a command under memory and wall-clock guards with optional logging."""
+    mem_before = require_memory(what)
+    run_kw = {"capture_output": True, "text": True, "check": False}
+    run_kw.update(kw)
+    try:
+        proc = subprocess.run(cmd, timeout=wall_s, **run_kw)
+    except subprocess.TimeoutExpired as exc:
+        raise GuardKilled(
+            f"{what}: exceeded wall timeout of {wall_s}s",
+            kind="timeout",
+            seconds=wall_s,
+            cmd=cmd,
+        ) from exc
+
+    proc.mem_free_before = mem_before
+
+    if log is not None:
+        log_path = Path(log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(f"what: {what}\n")
+            fh.write(f"cmd: {cmd}\n")
+            fh.write(f"mem_free_before_pct: {mem_before:.1f}\n")
+            fh.write(f"returncode: {proc.returncode}\n")
+            if proc.stdout:
+                fh.write("--- stdout ---\n")
+                fh.write(proc.stdout)
+                if not proc.stdout.endswith("\n"):
+                    fh.write("\n")
+            if proc.stderr:
+                fh.write("--- stderr ---\n")
+                fh.write(proc.stderr)
+                if not proc.stderr.endswith("\n"):
+                    fh.write("\n")
+    return proc
+
+
+def check(proc, what):
+    """Abort with diagnostic output tail if subprocess failed."""
+    if proc.returncode == 0:
+        return proc
+    for label, text in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if text:
+            tail = "\n".join(text.splitlines()[-40:])
+            sys.stderr.write(f"[{what} {label}]\n{tail}\n")
+    raise SystemExit(f"error: {what} failed with exit code {proc.returncode}")
 
 
 def need_linux():
-    if not OFFSET_H.exists():
-        raise SystemExit(f"missing {OFFSET_H}: the gitignored Linux clone re/linux-dc (commit {LINUX_COMMIT}) is needed")
+    """Verify upstream AMD register header tree is present."""
+    if not OFFSET_H.is_file():
+        raise SystemExit(f"error: missing upstream register header: {OFFSET_H}")
