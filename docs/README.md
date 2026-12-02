@@ -10,7 +10,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
 | [GLOSSARY.md](../GLOSSARY.md) | Canonical names (`Garnet`, `RDNA4`, `Navi 44`, `Navi 48`) and stack terms |
 | [BUILDING.md](../BUILDING.md) | Prerequisites, macOS/Linux builds, firmware handling, and `build-all.sh` |
-| [CHANGES.md](../CHANGES.md) | Release changelog and historical Cobalt64 baseline provenance |
+| [CHANGES.md](../CHANGES.md) | Release changelog and project version history |
 
 ## 2. Subsystem specifications and tooling docs
 
