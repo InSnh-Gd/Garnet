@@ -1004,8 +1004,10 @@ static BOOL rdna4_compute_desc_cacheable(MTLComputePipelineDescriptor *desc) {
     if (data && [factory instancesRespondToSelector:@selector(initWithSerializedData:serializedStageInputDescriptor:device:options:flags:)])
         reflection = [[factory alloc] initWithSerializedData:data serializedStageInputDescriptor:[descriptor newSerializedDescriptor]
             device:self options:o flags:(RDNA4ReflectionFlags){0}];
+    else if (rdna4_fn_is_glir(fn))
+        reflection = rdna4_glir_compute_reflection(fn, error);
     if (!reflection) {
-        if (error) *error = rdna4_err(101, @"Compute function reflection is unavailable");
+        if (error && !*error) *error = rdna4_err(101, @"Compute function reflection is unavailable");
         return nil;
     }
     if (!rdna4_argument_reflection(fn, rdna4nc_stage_arguments(reflection, RDNA4NC_COMPUTE))) {
@@ -1477,8 +1479,10 @@ static BOOL rdna4_heap_image_size_align(MTLTextureDescriptor *d,
     if (vertex && (!d.fragmentFunction || fragment) && [factory instancesRespondToSelector:@selector(initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:)])
         reflection = [[factory alloc] initWithVertexData:vertex fragmentData:fragment serializedVertexDescriptor:[d.vertexDescriptor newSerializedDescriptor]
             device:self options:opts flags:(RDNA4ReflectionFlags){0}];
+    else if (rdna4_fn_is_glir(d.vertexFunction) || (d.fragmentFunction && rdna4_fn_is_glir(d.fragmentFunction)))
+        reflection = rdna4_glir_render_reflection(d.vertexFunction, d.fragmentFunction, error);
     if (!reflection) {
-        if (error) *error = rdna4_err(102, @"Render function reflection is unavailable");
+        if (error && !*error) *error = rdna4_err(102, @"Render function reflection is unavailable");
         return nil;
     }
     if (!rdna4_argument_reflection(d.vertexFunction, rdna4nc_stage_arguments(reflection, RDNA4NC_VERTEX)) ||

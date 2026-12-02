@@ -376,12 +376,43 @@ static void test_loader_fail_closed(void) {
     assert(err[0] != '\0');
 }
 
+static void test_reflection_classifiers(void) {
+    assert(garnet_glir_parse_arg_kind("buffer") == GARNET_GLIR_ARG_BUFFER);
+    assert(garnet_glir_parse_arg_kind("texture") == GARNET_GLIR_ARG_TEXTURE);
+    assert(garnet_glir_parse_arg_kind("sampler") == GARNET_GLIR_ARG_SAMPLER);
+    assert(garnet_glir_parse_arg_kind("threadgroup") == GARNET_GLIR_ARG_THREADGROUP);
+    assert(garnet_glir_parse_arg_kind("unknown") == GARNET_GLIR_ARG_UNKNOWN);
+    assert(garnet_glir_parse_arg_kind(NULL) == GARNET_GLIR_ARG_UNKNOWN);
+
+    assert(garnet_glir_parse_access("read") == GARNET_GLIR_ACCESS_READ);
+    assert(garnet_glir_parse_access("write") == GARNET_GLIR_ACCESS_WRITE);
+    assert(garnet_glir_parse_access("read_write") == GARNET_GLIR_ACCESS_READ_WRITE);
+    assert(garnet_glir_parse_access(NULL) == GARNET_GLIR_ACCESS_READ);
+
+    assert(garnet_glir_parse_data_type("uchar") == GARNET_GLIR_DTYPE_UCHAR);
+    assert(garnet_glir_parse_data_type("float") == GARNET_GLIR_DTYPE_FLOAT);
+    assert(garnet_glir_parse_data_type("float4") == GARNET_GLIR_DTYPE_FLOAT4);
+    assert(garnet_glir_parse_data_type("int") == GARNET_GLIR_DTYPE_INT);
+    assert(garnet_glir_parse_data_type("uint") == GARNET_GLIR_DTYPE_UINT);
+    assert(garnet_glir_parse_data_type("struct") == GARNET_GLIR_DTYPE_STRUCT);
+    assert(garnet_glir_parse_data_type("bogus") == GARNET_GLIR_DTYPE_NONE);
+    assert(garnet_glir_parse_data_type(NULL) == GARNET_GLIR_DTYPE_NONE);
+
+    assert(garnet_glir_parse_tex_type("2d") == GARNET_GLIR_TEX_2D);
+    assert(garnet_glir_parse_tex_type("2d_array") == GARNET_GLIR_TEX_2D_ARRAY);
+    assert(garnet_glir_parse_tex_type("cube") == GARNET_GLIR_TEX_CUBE);
+    assert(garnet_glir_parse_tex_type("texture_buffer") == GARNET_GLIR_TEX_BUFFER);
+    assert(garnet_glir_parse_tex_type("3d") == GARNET_GLIR_TEX_3D);
+    assert(garnet_glir_parse_tex_type(NULL) == GARNET_GLIR_TEX_2D);
+}
+
 int main(void) {
     test_magic_and_output_validation();
     test_classification_and_killswitch();
     test_versions_and_paths();
     test_lowering_lifecycle_and_disposal_order();
     test_loader_fail_closed();
+    test_reflection_classifiers();
     puts("test-glir-bridge: PASS");
     return 0;
 }

@@ -329,4 +329,113 @@ static inline garnet_glir_lower_rc_t garnet_glir_lower_with_ops(
     return rc;
 }
 
+/* Pure-C classifiers for garnetx_v4_inspect_air reflection argument JSON strings. */
+typedef enum {
+    GARNET_GLIR_ARG_UNKNOWN = 0,
+    GARNET_GLIR_ARG_BUFFER = 1,
+    GARNET_GLIR_ARG_TEXTURE = 2,
+    GARNET_GLIR_ARG_SAMPLER = 3,
+    GARNET_GLIR_ARG_THREADGROUP = 4,
+} garnet_glir_arg_kind_t;
+
+typedef enum {
+    GARNET_GLIR_ACCESS_READ = 0,
+    GARNET_GLIR_ACCESS_READ_WRITE = 1,
+    GARNET_GLIR_ACCESS_WRITE = 2,
+} garnet_glir_access_t;
+
+typedef enum {
+    GARNET_GLIR_DTYPE_NONE = 0,
+    GARNET_GLIR_DTYPE_STRUCT = 1,
+    GARNET_GLIR_DTYPE_FLOAT = 2,
+    GARNET_GLIR_DTYPE_FLOAT2 = 3,
+    GARNET_GLIR_DTYPE_FLOAT3 = 4,
+    GARNET_GLIR_DTYPE_FLOAT4 = 5,
+    GARNET_GLIR_DTYPE_HALF = 6,
+    GARNET_GLIR_DTYPE_HALF2 = 7,
+    GARNET_GLIR_DTYPE_HALF3 = 8,
+    GARNET_GLIR_DTYPE_HALF4 = 9,
+    GARNET_GLIR_DTYPE_INT = 10,
+    GARNET_GLIR_DTYPE_INT2 = 11,
+    GARNET_GLIR_DTYPE_INT3 = 12,
+    GARNET_GLIR_DTYPE_INT4 = 13,
+    GARNET_GLIR_DTYPE_UINT = 14,
+    GARNET_GLIR_DTYPE_UINT2 = 15,
+    GARNET_GLIR_DTYPE_UINT3 = 16,
+    GARNET_GLIR_DTYPE_UINT4 = 17,
+    GARNET_GLIR_DTYPE_SHORT = 18,
+    GARNET_GLIR_DTYPE_USHORT = 19,
+    GARNET_GLIR_DTYPE_CHAR = 20,
+    GARNET_GLIR_DTYPE_UCHAR = 21,
+} garnet_glir_data_type_t;
+
+typedef enum {
+    GARNET_GLIR_TEX_1D = 0,
+    GARNET_GLIR_TEX_1D_ARRAY = 1,
+    GARNET_GLIR_TEX_2D = 2,
+    GARNET_GLIR_TEX_2D_ARRAY = 3,
+    GARNET_GLIR_TEX_2D_MS = 4,
+    GARNET_GLIR_TEX_CUBE = 5,
+    GARNET_GLIR_TEX_CUBE_ARRAY = 6,
+    GARNET_GLIR_TEX_3D = 7,
+    GARNET_GLIR_TEX_2D_MS_ARRAY = 8,
+    GARNET_GLIR_TEX_BUFFER = 9,
+} garnet_glir_tex_type_t;
+
+static inline garnet_glir_arg_kind_t garnet_glir_parse_arg_kind(const char *s) {
+    if (!s) return GARNET_GLIR_ARG_UNKNOWN;
+    if (strcmp(s, "buffer") == 0) return GARNET_GLIR_ARG_BUFFER;
+    if (strcmp(s, "texture") == 0) return GARNET_GLIR_ARG_TEXTURE;
+    if (strcmp(s, "sampler") == 0) return GARNET_GLIR_ARG_SAMPLER;
+    if (strcmp(s, "threadgroup") == 0) return GARNET_GLIR_ARG_THREADGROUP;
+    return GARNET_GLIR_ARG_UNKNOWN;
+}
+
+static inline garnet_glir_access_t garnet_glir_parse_access(const char *s) {
+    if (!s) return GARNET_GLIR_ACCESS_READ;
+    if (strcmp(s, "read_write") == 0) return GARNET_GLIR_ACCESS_READ_WRITE;
+    if (strcmp(s, "write") == 0) return GARNET_GLIR_ACCESS_WRITE;
+    return GARNET_GLIR_ACCESS_READ;
+}
+
+static inline garnet_glir_data_type_t garnet_glir_parse_data_type(const char *s) {
+    if (!s || !s[0]) return GARNET_GLIR_DTYPE_NONE;
+    if (strcmp(s, "struct") == 0) return GARNET_GLIR_DTYPE_STRUCT;
+    if (strcmp(s, "float") == 0) return GARNET_GLIR_DTYPE_FLOAT;
+    if (strcmp(s, "float2") == 0) return GARNET_GLIR_DTYPE_FLOAT2;
+    if (strcmp(s, "float3") == 0) return GARNET_GLIR_DTYPE_FLOAT3;
+    if (strcmp(s, "float4") == 0) return GARNET_GLIR_DTYPE_FLOAT4;
+    if (strcmp(s, "half") == 0) return GARNET_GLIR_DTYPE_HALF;
+    if (strcmp(s, "half2") == 0) return GARNET_GLIR_DTYPE_HALF2;
+    if (strcmp(s, "half3") == 0) return GARNET_GLIR_DTYPE_HALF3;
+    if (strcmp(s, "half4") == 0) return GARNET_GLIR_DTYPE_HALF4;
+    if (strcmp(s, "int") == 0) return GARNET_GLIR_DTYPE_INT;
+    if (strcmp(s, "int2") == 0) return GARNET_GLIR_DTYPE_INT2;
+    if (strcmp(s, "int3") == 0) return GARNET_GLIR_DTYPE_INT3;
+    if (strcmp(s, "int4") == 0) return GARNET_GLIR_DTYPE_INT4;
+    if (strcmp(s, "uint") == 0) return GARNET_GLIR_DTYPE_UINT;
+    if (strcmp(s, "uint2") == 0) return GARNET_GLIR_DTYPE_UINT2;
+    if (strcmp(s, "uint3") == 0) return GARNET_GLIR_DTYPE_UINT3;
+    if (strcmp(s, "uint4") == 0) return GARNET_GLIR_DTYPE_UINT4;
+    if (strcmp(s, "short") == 0) return GARNET_GLIR_DTYPE_SHORT;
+    if (strcmp(s, "ushort") == 0) return GARNET_GLIR_DTYPE_USHORT;
+    if (strcmp(s, "char") == 0) return GARNET_GLIR_DTYPE_CHAR;
+    if (strcmp(s, "uchar") == 0) return GARNET_GLIR_DTYPE_UCHAR;
+    return GARNET_GLIR_DTYPE_NONE;
+}
+
+static inline garnet_glir_tex_type_t garnet_glir_parse_tex_type(const char *s) {
+    if (!s) return GARNET_GLIR_TEX_2D;
+    if (strcmp(s, "1d") == 0) return GARNET_GLIR_TEX_1D;
+    if (strcmp(s, "1d_array") == 0) return GARNET_GLIR_TEX_1D_ARRAY;
+    if (strcmp(s, "2d_array") == 0) return GARNET_GLIR_TEX_2D_ARRAY;
+    if (strcmp(s, "2d_ms") == 0) return GARNET_GLIR_TEX_2D_MS;
+    if (strcmp(s, "cube") == 0) return GARNET_GLIR_TEX_CUBE;
+    if (strcmp(s, "cube_array") == 0) return GARNET_GLIR_TEX_CUBE_ARRAY;
+    if (strcmp(s, "3d") == 0) return GARNET_GLIR_TEX_3D;
+    if (strcmp(s, "2d_ms_array") == 0) return GARNET_GLIR_TEX_2D_MS_ARRAY;
+    if (strcmp(s, "texture_buffer") == 0) return GARNET_GLIR_TEX_BUFFER;
+    return GARNET_GLIR_TEX_2D;
+}
+
 #endif /* GARNET_GLIR_BRIDGE_H */

@@ -62,6 +62,7 @@ typedef struct {
 static pthread_mutex_t rdna4_glir_mu = PTHREAD_MUTEX_INITIALIZER;
 static rdna4_glir_slot_t rdna4_glir_slots[2];   // [0] = GLCoreIR (type 1), [1] = GLESIR (type 2)
 static char rdna4_glir_air_assoc_key;
+static char rdna4_glir_refl_assoc_key;
 
 static uint32_t rdna4_fn_bitcode_type(id fn) {
     if (!fn) return GARNET_BITCODE_TYPE_AIR;
@@ -101,6 +102,11 @@ static uint32_t rdna4_fn_bitcode_type(id fn) {
         default:
             return UINT32_MAX;
     }
+}
+
+GARNET_INTERNAL BOOL rdna4_fn_is_glir(id fn) {
+    const uint32_t bt = rdna4_fn_bitcode_type(fn);
+    return (bt == GARNET_BITCODE_TYPE_GLCOREIR || bt == GARNET_BITCODE_TYPE_GLESIR) ? YES : NO;
 }
 
 GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id fn) {
@@ -905,6 +911,282 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(const uint8_t *byte
     if (outSymbols) *outSymbols = syms;
     return YES;
 }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+@interface RDNA4AirArgument : MTLArgument {
+    NSString *_name;
+    MTLArgumentType _type;
+    MTLArgumentAccess _access;
+    NSUInteger _index;
+    BOOL _active;
+    NSUInteger _arrayLength;
+    MTLDataType _bufDataType;
+    NSUInteger _bufAlign;
+    NSUInteger _bufSize;
+    MTLTextureType _texType;
+    MTLDataType _texDataType;
+    BOOL _isDepth;
+}
+- (instancetype)initWithName:(NSString *)name type:(MTLArgumentType)type access:(MTLArgumentAccess)access
+                       index:(NSUInteger)index active:(BOOL)active arrayLength:(NSUInteger)arrayLength
+                 bufDataType:(MTLDataType)bufDataType bufAlign:(NSUInteger)bufAlign bufSize:(NSUInteger)bufSize
+                     texType:(MTLTextureType)texType texDataType:(MTLDataType)texDataType isDepth:(BOOL)isDepth;
+@end
+
+@implementation RDNA4AirArgument
+- (instancetype)initWithName:(NSString *)name type:(MTLArgumentType)type access:(MTLArgumentAccess)access
+                       index:(NSUInteger)index active:(BOOL)active arrayLength:(NSUInteger)arrayLength
+                 bufDataType:(MTLDataType)bufDataType bufAlign:(NSUInteger)bufAlign bufSize:(NSUInteger)bufSize
+                     texType:(MTLTextureType)texType texDataType:(MTLDataType)texDataType isDepth:(BOOL)isDepth {
+    self = [super init];
+    if (self) {
+        _name = [name copy] ?: @"";
+        _type = type;
+        _access = access;
+        _index = index;
+        _active = active;
+        _arrayLength = arrayLength ? arrayLength : 1u;
+        _bufDataType = bufDataType;
+        _bufAlign = bufAlign;
+        _bufSize = bufSize;
+        _texType = texType;
+        _texDataType = texDataType;
+        _isDepth = isDepth;
+    }
+    return self;
+}
+- (NSString *)name { return _name; }
+- (MTLArgumentType)type { return _type; }
+- (MTLArgumentAccess)access { return _access; }
+- (NSUInteger)index { return _index; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isUsed { return _active; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (MTLDataType)bufferDataType { return _bufDataType; }
+- (NSUInteger)bufferAlignment { return _bufAlign; }
+- (NSUInteger)bufferDataSize { return _bufSize; }
+- (MTLStructType *)bufferStructType { return nil; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (MTLTextureType)textureType { return _texType; }
+- (MTLDataType)textureDataType { return _texDataType; }
+- (BOOL)isDepthTexture { return _isDepth; }
+- (NSUInteger)threadgroupMemoryAlignment { return _bufAlign; }
+- (NSUInteger)threadgroupMemoryDataSize { return _bufSize; }
+@end
+
+@interface RDNA4AirRenderPipelineReflection : MTLRenderPipelineReflection {
+    NSArray<MTLArgument *> *_vertexArgs;
+    NSArray<MTLArgument *> *_fragmentArgs;
+}
+- (instancetype)initWithVertexArguments:(NSArray<MTLArgument *> *)va fragmentArguments:(NSArray<MTLArgument *> *)fa;
+@end
+
+@implementation RDNA4AirRenderPipelineReflection
+- (instancetype)initWithVertexArguments:(NSArray<MTLArgument *> *)va fragmentArguments:(NSArray<MTLArgument *> *)fa {
+    self = [super init];
+    if (self) {
+        _vertexArgs = [va copy] ?: @[];
+        _fragmentArgs = [fa copy] ?: @[];
+    }
+    return self;
+}
+- (NSArray<MTLArgument *> *)vertexArguments { return _vertexArgs; }
+- (NSArray<MTLArgument *> *)fragmentArguments { return _fragmentArgs; }
+- (NSArray<id<MTLBinding>> *)vertexBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_vertexArgs; }
+- (NSArray<id<MTLBinding>> *)fragmentBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_fragmentArgs; }
+- (NSDictionary *)performanceStatistics { return nil; }
+- (NSData *)vertexPluginReturnData { return nil; }
+- (NSData *)fragmentPluginReturnData { return nil; }
+- (RDNA4ReflectionFlags)usageFlags { return (RDNA4ReflectionFlags){0}; }
+@end
+
+@interface RDNA4AirComputePipelineReflection : MTLComputePipelineReflection {
+    NSArray<MTLArgument *> *_args;
+}
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)args;
+@end
+
+@implementation RDNA4AirComputePipelineReflection
+- (instancetype)initWithArguments:(NSArray<MTLArgument *> *)args {
+    self = [super init];
+    if (self) {
+        _args = [args copy] ?: @[];
+    }
+    return self;
+}
+- (NSArray<MTLArgument *> *)arguments { return _args; }
+- (NSArray<id<MTLBinding>> *)bindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_args; }
+- (NSData *)pluginReturnData { return nil; }
+@end
+
+static MTLDataType rdna4_glir_mtl_data_type(garnet_glir_data_type_t dt) {
+    switch (dt) {
+        case GARNET_GLIR_DTYPE_STRUCT: return MTLDataTypeStruct;
+        case GARNET_GLIR_DTYPE_FLOAT:  return MTLDataTypeFloat;
+        case GARNET_GLIR_DTYPE_FLOAT2: return MTLDataTypeFloat2;
+        case GARNET_GLIR_DTYPE_FLOAT3: return MTLDataTypeFloat3;
+        case GARNET_GLIR_DTYPE_FLOAT4: return MTLDataTypeFloat4;
+        case GARNET_GLIR_DTYPE_HALF:   return MTLDataTypeHalf;
+        case GARNET_GLIR_DTYPE_HALF2:  return MTLDataTypeHalf2;
+        case GARNET_GLIR_DTYPE_HALF3:  return MTLDataTypeHalf3;
+        case GARNET_GLIR_DTYPE_HALF4:  return MTLDataTypeHalf4;
+        case GARNET_GLIR_DTYPE_INT:    return MTLDataTypeInt;
+        case GARNET_GLIR_DTYPE_INT2:   return MTLDataTypeInt2;
+        case GARNET_GLIR_DTYPE_INT3:   return MTLDataTypeInt3;
+        case GARNET_GLIR_DTYPE_INT4:   return MTLDataTypeInt4;
+        case GARNET_GLIR_DTYPE_UINT:   return MTLDataTypeUInt;
+        case GARNET_GLIR_DTYPE_UINT2:  return MTLDataTypeUInt2;
+        case GARNET_GLIR_DTYPE_UINT3:  return MTLDataTypeUInt3;
+        case GARNET_GLIR_DTYPE_UINT4:  return MTLDataTypeUInt4;
+        case GARNET_GLIR_DTYPE_SHORT:  return MTLDataTypeShort;
+        case GARNET_GLIR_DTYPE_USHORT: return MTLDataTypeUShort;
+        case GARNET_GLIR_DTYPE_CHAR:   return MTLDataTypeChar;
+        case GARNET_GLIR_DTYPE_UCHAR:  return MTLDataTypeUChar;
+        case GARNET_GLIR_DTYPE_NONE:
+        default:                       return MTLDataTypeNone;
+    }
+}
+
+static MTLTextureType rdna4_glir_mtl_tex_type(garnet_glir_tex_type_t tt) {
+    switch (tt) {
+        case GARNET_GLIR_TEX_1D:          return MTLTextureType1D;
+        case GARNET_GLIR_TEX_1D_ARRAY:    return MTLTextureType1DArray;
+        case GARNET_GLIR_TEX_2D:          return MTLTextureType2D;
+        case GARNET_GLIR_TEX_2D_ARRAY:    return MTLTextureType2DArray;
+        case GARNET_GLIR_TEX_2D_MS:       return MTLTextureType2DMultisample;
+        case GARNET_GLIR_TEX_CUBE:        return MTLTextureTypeCube;
+        case GARNET_GLIR_TEX_CUBE_ARRAY:  return MTLTextureTypeCubeArray;
+        case GARNET_GLIR_TEX_3D:          return MTLTextureType3D;
+        case GARNET_GLIR_TEX_2D_MS_ARRAY: return MTLTextureType2DMultisampleArray;
+        case GARNET_GLIR_TEX_BUFFER:      return MTLTextureTypeTextureBuffer;
+        default:                          return MTLTextureType2D;
+    }
+}
+
+static MTLArgumentAccess rdna4_glir_mtl_access(garnet_glir_access_t a) {
+    switch (a) {
+        case GARNET_GLIR_ACCESS_READ_WRITE: return MTLArgumentAccessReadWrite;
+        case GARNET_GLIR_ACCESS_WRITE:      return MTLArgumentAccessWriteOnly;
+        case GARNET_GLIR_ACCESS_READ:
+        default:                            return MTLArgumentAccessReadOnly;
+    }
+}
+
+static NSArray<MTLArgument *> *rdna4x_air_reflection_arguments(id fn, NSError **err) {
+    if (!fn) return @[];
+    pthread_mutex_lock(&rdna4_glir_mu);
+    id cached = objc_getAssociatedObject(fn, &rdna4_glir_refl_assoc_key);
+    pthread_mutex_unlock(&rdna4_glir_mu);
+    if ([cached isKindOfClass:[NSArray class]]) return (NSArray<MTLArgument *> *)cached;
+
+    __attribute__((objc_precise_lifetime)) NSData *air = rdna4_fn_bitcode_data(fn);
+    if (!air.length || !garnet_glir_has_standard_air_magic(air.bytes, air.length)) {
+        if (err) *err = rdna4_err(102, @"AIR bitcode unavailable for reflection");
+        return nil;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl || !xl->inspect_air) return nil;
+
+    rdna4x_v4_inspect_work_t work;
+    memset(&work, 0, sizeof work);
+    work.xlib = xl;
+    work.bytes = (const uint8_t *)air.bytes;
+    work.len = air.length;
+    work.rc = -1;
+    if (rdna4x_run_on_worker_stack(rdna4x_v4_inspect_worker, &work) != 0 ||
+        work.rc != 0 || !work.jsonOut || !work.jsonLen) {
+        if (work.jsonOut) xl->freep(work.jsonOut, work.jsonLen);
+        if (err) *err = rdna4_err(102, [NSString stringWithUTF8String:work.err[0] ? work.err : "garnetx_v4_inspect_air failed"]);
+        return nil;
+    }
+    id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:work.jsonOut length:work.jsonLen freeWhenDone:NO]
+                                             options:0 error:NULL];
+    xl->freep(work.jsonOut, work.jsonLen);
+    if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"entries"] isKindOfClass:[NSArray class]]) {
+        if (err) *err = rdna4_err(102, @"invalid AIR reflection JSON from ABI v4 translator");
+        return nil;
+    }
+
+    NSString *wantName = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+    NSArray *entries = (NSArray *)obj[@"entries"];
+    NSDictionary *matched = nil;
+    for (id item in entries) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *ed = (NSDictionary *)item;
+        if (wantName.length && [ed[@"name"] isKindOfClass:[NSString class]] && [ed[@"name"] isEqualToString:wantName]) {
+            matched = ed;
+            break;
+        }
+        if (!matched && entries.count == 1u) matched = ed;
+    }
+    if (!matched || ![matched[@"arguments"] isKindOfClass:[NSArray class]]) {
+        if (err) *err = rdna4_err(102, @"AIR reflection entry arguments unavailable");
+        return nil;
+    }
+
+    NSMutableArray<MTLArgument *> *out = [NSMutableArray array];
+    for (id item in (NSArray *)matched[@"arguments"]) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *ad = (NSDictionary *)item;
+        NSString *kindStr = [ad[@"kind"] isKindOfClass:[NSString class]] ? ad[@"kind"] : nil;
+        const garnet_glir_arg_kind_t kind = garnet_glir_parse_arg_kind(kindStr.UTF8String);
+        MTLArgumentType mtlType;
+        switch (kind) {
+            case GARNET_GLIR_ARG_BUFFER:      mtlType = MTLArgumentTypeBuffer; break;
+            case GARNET_GLIR_ARG_TEXTURE:     mtlType = MTLArgumentTypeTexture; break;
+            case GARNET_GLIR_ARG_SAMPLER:     mtlType = MTLArgumentTypeSampler; break;
+            case GARNET_GLIR_ARG_THREADGROUP: mtlType = MTLArgumentTypeThreadgroupMemory; break;
+            default: continue;
+        }
+        NSString *argName = [ad[@"name"] isKindOfClass:[NSString class]] ? ad[@"name"] : @"";
+        NSString *accStr = [ad[@"access"] isKindOfClass:[NSString class]] ? ad[@"access"] : nil;
+        const MTLArgumentAccess mtlAccess = rdna4_glir_mtl_access(garnet_glir_parse_access(accStr.UTF8String));
+        const NSUInteger idx = [ad[@"index"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"index"] unsignedIntegerValue] : 0u;
+        const NSUInteger arrLen = [ad[@"array_length"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"array_length"] unsignedIntegerValue] : 1u;
+        const BOOL active = [ad[@"active"] respondsToSelector:@selector(boolValue)] ? [ad[@"active"] boolValue] : YES;
+
+        NSString *bufDtStr = [ad[@"buffer_data_type"] isKindOfClass:[NSString class]] ? ad[@"buffer_data_type"] : nil;
+        const MTLDataType bufDt = rdna4_glir_mtl_data_type(garnet_glir_parse_data_type(bufDtStr.UTF8String));
+        const NSUInteger bufAlign = [ad[@"buffer_alignment"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"buffer_alignment"] unsignedIntegerValue] : 0u;
+        const NSUInteger bufSize = [ad[@"buffer_data_size"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ad[@"buffer_data_size"] unsignedIntegerValue] : 0u;
+
+        NSString *texTypeStr = [ad[@"texture_type"] isKindOfClass:[NSString class]] ? ad[@"texture_type"] : nil;
+        const MTLTextureType texType = rdna4_glir_mtl_tex_type(garnet_glir_parse_tex_type(texTypeStr.UTF8String));
+        NSString *texDtStr = [ad[@"texture_data_type"] isKindOfClass:[NSString class]] ? ad[@"texture_data_type"] : nil;
+        const MTLDataType texDt = rdna4_glir_mtl_data_type(garnet_glir_parse_data_type(texDtStr.UTF8String));
+        const BOOL isDepth = [ad[@"is_depth_texture"] respondsToSelector:@selector(boolValue)] ? [ad[@"is_depth_texture"] boolValue] : NO;
+
+        RDNA4AirArgument *arg = [[RDNA4AirArgument alloc] initWithName:argName type:mtlType access:mtlAccess
+                                                                 index:idx active:active arrayLength:arrLen
+                                                           bufDataType:bufDt bufAlign:bufAlign bufSize:bufSize
+                                                               texType:texType texDataType:texDt isDepth:isDepth];
+        if (arg) [out addObject:arg];
+    }
+
+    NSArray<MTLArgument *> *immutable = [out copy];
+    pthread_mutex_lock(&rdna4_glir_mu);
+    objc_setAssociatedObject(fn, &rdna4_glir_refl_assoc_key, immutable, OBJC_ASSOCIATION_RETAIN);
+    pthread_mutex_unlock(&rdna4_glir_mu);
+    return immutable;
+}
+
+GARNET_INTERNAL MTLRenderPipelineReflection *rdna4_glir_render_reflection(id vfn, id ffn, NSError **err) {
+    NSArray<MTLArgument *> *vargs = rdna4x_air_reflection_arguments(vfn, err);
+    if (!vargs) return nil;
+    NSArray<MTLArgument *> *fargs = ffn ? rdna4x_air_reflection_arguments(ffn, err) : @[];
+    if (ffn && !fargs) return nil;
+    return [[RDNA4AirRenderPipelineReflection alloc] initWithVertexArguments:vargs fragmentArguments:fargs];
+}
+
+GARNET_INTERNAL MTLComputePipelineReflection *rdna4_glir_compute_reflection(id cfn, NSError **err) {
+    NSArray<MTLArgument *> *args = rdna4x_air_reflection_arguments(cfn, err);
+    if (!args) return nil;
+    return [[RDNA4AirComputePipelineReflection alloc] initWithArguments:args];
+}
+
+#pragma clang diagnostic pop
 
 __attribute__((unused)) GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_reflection_t *outVft, NSError **err) {
     if (!outVft) return YES;
