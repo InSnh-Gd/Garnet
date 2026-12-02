@@ -10,6 +10,9 @@
 //
 // Register offsets and bitfields follow DCN 4.1.0 (dcn_4_1_0_offset.h and
 // dcn_4_1_0_sh_mask.h, MIT) and fall inside src/dcn41/dcn41_allow_ranges.h.
+// MPCC_OGAM LUT/endpoint values use AMD DCN unsigned custom float formats:
+//   - E6M12 (18-bit: 6-bit exp bias 31 in [17:12], 12-bit mantissa in [11:0])
+//   - E6M10 (16-bit: 6-bit exp bias 31 in [15:10], 10-bit mantissa in [9:0])
 
 #ifndef GARNET_DCN41_GAMMA_PURE_H
 #define GARNET_DCN41_GAMMA_PURE_H
@@ -29,6 +32,7 @@ extern "C" {
 #define DCN41_GAMMA_LUT_MAX_INPUT     1024u
 #define DCN41_GAMMA_CLUT_ENTRIES      256u
 #define DCN41_GAMMA_REGION_REG_COUNT  17u
+#define DCN41_GAMMA_ACTIVE_REGIONS    8u
 #define DCN41_GAMMA_CSC_COEFF_COUNT   12u
 #define DCN41_GAMMA_CSC_REG_COUNT     6u
 
@@ -100,6 +104,8 @@ extern "C" {
 #define DCN41_MPCC_OGAM_LUT_WRITE_MASK_ALL      0x00000007u
 #define DCN41_MPCC_OGAM_LUT_HOST_SEL_SHIFT      6u
 #define DCN41_MPCC_OGAM_LUT_CONFIG_MODE_SHIFT   7u
+/* CONFIG_MODE=0 selects adjacent-entry base-only LUT programming (DCN 3.0+/4.1). */
+#define DCN41_MPCC_OGAM_LUT_CONFIG_MODE_BASE    0u
 
 /* MPCC_OGAM_LUT_DATA / START / END / REGION bitfields */
 #define DCN41_MPCC_OGAM_LUT_INDEX_MASK          0x000001ffu
@@ -111,6 +117,16 @@ extern "C" {
 #define DCN41_MPCC_OGAM_REG_EVEN_SEG_SHIFT      12u
 #define DCN41_MPCC_OGAM_REG_ODD_OFF_SHIFT       16u
 #define DCN41_MPCC_OGAM_REG_ODD_SEG_SHIFT       28u
+
+/* DCN 4.1 unsigned custom float constants (bias = 31 = 0x1F) */
+#define DCN41_CFLOAT_EXP_BIAS                   31
+#define DCN41_CFLOAT_EXP_MAX                    63
+#define DCN41_E6M12_ZERO                        0x00000u
+#define DCN41_E6M12_INV_256                     0x17000u  /* 2^-8 = (31-8)<<12 */
+#define DCN41_E6M12_HALF                        0x1e000u  /* 2^-1 = (31-1)<<12 */
+#define DCN41_E6M12_ONE                         0x1f000u  /* 2^0  = 31<<12     */
+#define DCN41_E6M10_ZERO                        0x0000u
+#define DCN41_E6M10_ONE                         0x7c00u   /* 2^0  = 31<<10     */
 
 /* ---- CM{0..3}_CM_POST_CSC (BASE_IDX = 2, base 0x0d68, stride 0x016b) ---- */
 #define DCN41_CM0_POST_CSC_BASE_OFF             0x0d68u
@@ -128,7 +144,7 @@ extern "C" {
 #define DCN41_CM_POST_CSC_MODE_CURRENT_SHIFT    2u
 #define DCN41_CM_POST_CSC_MODE_CURRENT_MASK     0x0000000cu
 
-/* S3.13 (1 sign + 2 integer + 13 fractional = 16 bits, 1.0 == 0x2000 == 8192) */
+/* S2.13 / S3.13 (1 sign + 2 integer + 13 fractional = 16 bits, 1.0 == 0x2000 == 8192) */
 #define DCN41_CSC_Q16_ONE                       65536
 #define DCN41_CSC_S3_13_ONE                     8192
 #define DCN41_CSC_S3_13_MIN                     (-32768)
@@ -157,17 +173,19 @@ typedef struct dcn41_clut_entry {
 
 /* Encoded 256-entry RGB PWL LUT for DCN 4.1 MPCC_OGAM. */
 typedef struct dcn41_gamma_pwl {
-    /* 16-bit normalized unsigned output samples [0..65535] for R=0, G=1, B=2. */
+    /* 16-bit normalized output at x = 0.0 (start_base) for R=0, G=1, B=2. */
+    uint16_t start_sample16[3];
+    /* 16-bit normalized output at x = (k + 1) / 256 for k = 0..255 (R=0, G=1, B=2). */
     uint16_t base16[3][DCN41_GAMMA_PWL_ENTRIES];
-    /* 12-bit quantized PWL base [0..4095] for each segment. */
+    /* 12-bit quantized PWL base [0..4095] for each knot. */
     uint16_t base12[3][DCN41_GAMMA_PWL_ENTRIES];
-    /* Signed 16-bit PWL delta (base16[i+1] - base16[i], 0 for last). */
+    /* Signed 16-bit PWL delta (base16[k+1] - base16[k], 0 for last). */
     int16_t delta16[3][DCN41_GAMMA_PWL_ENTRIES];
-    /* 18-bit U0.16 hardware LUT_DATA words (masked to 0x3FFFF). */
+    /* 18-bit unsigned custom float E6M12 words written to MPCC_OGAM_LUT_DATA. */
     uint32_t lut_data[3][DCN41_GAMMA_PWL_ENTRIES];
-    /* 17 packed REGION_0_1 .. REGION_32_33 words mapping [0, 1] uniformly. */
+    /* 17 packed REGION_0_1 .. REGION_32_33 words mapping [1/256, 1.0] across LUT[0..255]. */
     uint32_t region_regs[DCN41_GAMMA_REGION_REG_COUNT];
-    /* Endpoint control registers per channel (R=0, G=1, B=2). */
+    /* Endpoint control registers per channel (R=0, G=1, B=2), E6M12 / E6M10 encoded. */
     uint32_t start_cntl[3];
     uint32_t start_slope[3];
     uint32_t start_base[3];
@@ -175,7 +193,7 @@ typedef struct dcn41_gamma_pwl {
     uint32_t end_cntl2[3];
     /* True when all 3 channels match linear identity within width tolerance. */
     bool is_identity;
-    /* True when R == G == B for all 256 entries (single-pass hardware write). */
+    /* True when R == G == B for start_sample and all 256 knots (single-pass HW write). */
     bool channels_identical;
     /* Original input metadata for telemetry/diagnostics. */
     uint32_t src_channels;
@@ -239,6 +257,84 @@ static inline uint32_t dcn41_cm_post_csc_bank_off(uint32_t pipe, uint8_t bank, u
     return dcn41_cm_post_csc_off(pipe, bank_base + reg_idx);
 }
 
+/* ---- Pure-Integer DCN Custom Float Encoders (E6M12 and E6M10) ---- */
+
+static inline uint32_t dcn41_gamma_msb64(uint64_t v) {
+    uint32_t bit = 0u;
+    if ((v >> 32) != 0u) { v >>= 32; bit += 32u; }
+    if ((v >> 16) != 0u) { v >>= 16; bit += 16u; }
+    if ((v >> 8)  != 0u) { v >>= 8;  bit += 8u;  }
+    if ((v >> 4)  != 0u) { v >>= 4;  bit += 4u;  }
+    if ((v >> 2)  != 0u) { v >>= 2;  bit += 2u;  }
+    if ((v >> 1)  != 0u) { bit += 1u; }
+    return bit;
+}
+
+/*
+ * Encode unsigned fixed-point value (val / 2^frac_bits) into AMD DCN unsigned
+ * custom float E6M<mant_bits> (6-bit biased exponent, bias = 31).
+ */
+static inline uint32_t dcn41_gamma_encode_u_cfloat(uint64_t val,
+                                                   uint32_t frac_bits,
+                                                   uint32_t mant_bits) {
+    if (val == 0u) {
+        return 0u;
+    }
+
+    const uint32_t msb = dcn41_gamma_msb64(val);
+    int32_t exp_biased = (int32_t)msb - (int32_t)frac_bits + DCN41_CFLOAT_EXP_BIAS;
+    if (exp_biased <= 0) {
+        return 0u;
+    }
+
+    const uint64_t mant_one = 1ull << mant_bits;
+    const uint64_t mant_mask = mant_one - 1ull;
+    uint64_t mant = 0u;
+
+    if (msb > mant_bits) {
+        const uint32_t shift = msb - mant_bits;
+        /* Round-half-up on the fractional bits dropped below mant_bits. */
+        const uint64_t rounded = (val >> shift) + ((val >> (shift - 1u)) & 1ull);
+        if (rounded >= (mant_one << 1)) {
+            mant = 0u;
+            exp_biased += 1;
+        } else {
+            mant = rounded & mant_mask;
+        }
+    } else {
+        mant = (val << (mant_bits - msb)) & mant_mask;
+    }
+
+    if (exp_biased >= DCN41_CFLOAT_EXP_MAX) {
+        return ((uint32_t)DCN41_CFLOAT_EXP_MAX << mant_bits) | (uint32_t)mant_mask;
+    }
+
+    return (((uint32_t)exp_biased) << mant_bits) | (uint32_t)mant;
+}
+
+static inline uint32_t dcn41_gamma_q24_to_e6m12(uint64_t val_q24) {
+    return dcn41_gamma_encode_u_cfloat(val_q24, 24u, 12u) & DCN41_MPCC_OGAM_LUT_DATA_MASK;
+}
+
+static inline uint16_t dcn41_gamma_q24_to_e6m10(uint64_t val_q24) {
+    return (uint16_t)(dcn41_gamma_encode_u_cfloat(val_q24, 24u, 10u) & 0xffffu);
+}
+
+/* Convert normalized 16-bit unsigned sample [0..65535] -> [0.0..1.0] in Q24. */
+static inline uint64_t dcn41_gamma_u16_to_q24(uint16_t v) {
+    if (v == 0u) {
+        return 0u;
+    }
+    if (v == 65535u) {
+        return 1ull << 24;
+    }
+    return ((((uint64_t)v) << 24) + 32767ull) / 65535ull;
+}
+
+static inline uint32_t dcn41_gamma_u16_to_e6m12(uint16_t v) {
+    return dcn41_gamma_q24_to_e6m12(dcn41_gamma_u16_to_q24(v));
+}
+
 /* ---- Bank Ping-Pong Selection Helpers ---- */
 
 static inline uint8_t dcn41_gamma_choose_inactive_ogam_bank(uint32_t ogam_control_reg) {
@@ -272,7 +368,7 @@ static inline uint32_t dcn41_gamma_make_ogam_control(bool bypass, uint8_t bank) 
 static inline uint32_t dcn41_gamma_make_lut_control(uint8_t bank, uint32_t color_mask) {
     return (color_mask & DCN41_MPCC_OGAM_LUT_WRITE_MASK_ALL) |
            (((uint32_t)(bank & 1u)) << DCN41_MPCC_OGAM_LUT_HOST_SEL_SHIFT) |
-           (1u << DCN41_MPCC_OGAM_LUT_CONFIG_MODE_SHIFT);
+           (DCN41_MPCC_OGAM_LUT_CONFIG_MODE_BASE << DCN41_MPCC_OGAM_LUT_CONFIG_MODE_SHIFT);
 }
 
 static inline uint32_t dcn41_gamma_make_csc_control(bool bypass, uint8_t bank) {
@@ -339,22 +435,33 @@ static inline uint16_t dcn41_gamma_read_sample_u16(const void *data,
 
 static inline void dcn41_gamma_build_uniform_regions(uint32_t region_regs[DCN41_GAMMA_REGION_REG_COUNT]) {
     /*
-     * Map [2^-8, 2^0] = [1/256, 1.0] across 8 exponential regions:
-     *   region r (0..7) has 2^r segments starting at LUT offset 2^r.
-     *   Total segments = 1+2+4+8+16+32+64+128 = 255, step = exact 1/256.
-     *   [0, 1/256] is interpolated by START_BASE + START_SLOPE.
-     * Remaining regions 8..33 are empty (offset=255, num_segments=0).
+     * Map [2^-8, 2^0] = [1/256, 1.0] across 8 exponential regions with exact 1/256
+     * segment spacing using all 256 LUT knots LUT[0..255] = f(1/256)..f(256/256):
+     *   Region 0: offset=0,   2^0=1   seg -> knots [0..1]     ([1/256, 2/256])
+     *   Region 1: offset=1,   2^1=2   seg -> knots [1..3]     ([2/256, 4/256])
+     *   Region 2: offset=3,   2^2=4   seg -> knots [3..7]     ([4/256, 8/256])
+     *   Region 3: offset=7,   2^3=8   seg -> knots [7..15]    ([8/256, 16/256])
+     *   Region 4: offset=15,  2^4=16  seg -> knots [15..31]   ([16/256, 32/256])
+     *   Region 5: offset=31,  2^5=32  seg -> knots [31..63]   ([32/256, 64/256])
+     *   Region 6: offset=63,  2^6=64  seg -> knots [63..127]  ([64/256, 128/256])
+     *   Region 7: offset=127, 2^7=128 seg -> knots [127..255] ([128/256, 256/256])
+     * Every referenced knot lies strictly inside [0..255]; [0, 1/256] is covered by
+     * START_BASE = f(0) and START_SLOPE = (f(1/256) - f(0)) * 256.
      */
-    static const uint16_t kOffsets[8] = { 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u };
-    static const uint8_t  kLog2Segs[8] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+    static const uint16_t kOffsets[DCN41_GAMMA_ACTIVE_REGIONS] = {
+        0u, 1u, 3u, 7u, 15u, 31u, 63u, 127u
+    };
+    static const uint8_t kLog2Segs[DCN41_GAMMA_ACTIVE_REGIONS] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u
+    };
 
     for (uint32_t pair = 0u; pair < DCN41_GAMMA_REGION_REG_COUNT; ++pair) {
         const uint32_t r0 = pair * 2u;
         const uint32_t r1 = r0 + 1u;
-        const uint32_t off0 = (r0 < 8u) ? (uint32_t)kOffsets[r0] : 255u;
-        const uint32_t seg0 = (r0 < 8u) ? (uint32_t)kLog2Segs[r0] : 0u;
-        const uint32_t off1 = (r1 < 8u) ? (uint32_t)kOffsets[r1] : 255u;
-        const uint32_t seg1 = (r1 < 8u) ? (uint32_t)kLog2Segs[r1] : 0u;
+        const uint32_t off0 = (r0 < DCN41_GAMMA_ACTIVE_REGIONS) ? (uint32_t)kOffsets[r0] : 255u;
+        const uint32_t seg0 = (r0 < DCN41_GAMMA_ACTIVE_REGIONS) ? (uint32_t)kLog2Segs[r0] : 0u;
+        const uint32_t off1 = (r1 < DCN41_GAMMA_ACTIVE_REGIONS) ? (uint32_t)kOffsets[r1] : 255u;
+        const uint32_t seg1 = (r1 < DCN41_GAMMA_ACTIVE_REGIONS) ? (uint32_t)kLog2Segs[r1] : 0u;
         region_regs[pair] =
             ((off0 & 0x1ffu) << DCN41_MPCC_OGAM_REG_EVEN_OFF_SHIFT) |
             ((seg0 & 0x7u)   << DCN41_MPCC_OGAM_REG_EVEN_SEG_SHIFT) |
@@ -365,63 +472,71 @@ static inline void dcn41_gamma_build_uniform_regions(uint32_t region_regs[DCN41_
 
 static inline void dcn41_gamma_finalize_pwl(dcn41_gamma_pwl_t *out, uint32_t identity_tol) {
     bool is_id = true;
-    bool all_eq = true;
+    bool all_eq = (out->start_sample16[0] == out->start_sample16[1] &&
+                   out->start_sample16[1] == out->start_sample16[2]);
 
-    for (uint32_t i = 0u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
-        const uint32_t expected = i * 257u; /* exact linear ramp in [0..65535] */
-        const uint16_t r = out->base16[0][i];
-        const uint16_t g = out->base16[1][i];
-        const uint16_t b = out->base16[2][i];
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        if ((uint32_t)out->start_sample16[c] > identity_tol) {
+            is_id = false;
+        }
+    }
+
+    for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+        /* Knot k represents x = (k + 1) / 256 in [0..65535]. */
+        const uint32_t expected = (((k + 1u) * 65535u) + 128u) >> 8;
+        const uint16_t r = out->base16[0][k];
+        const uint16_t g = out->base16[1][k];
+        const uint16_t b = out->base16[2][k];
         if (r != g || g != b) {
             all_eq = false;
         }
         for (uint32_t c = 0u; c < 3u; ++c) {
-            const uint32_t v = (uint32_t)out->base16[c][i];
+            const uint32_t v = (uint32_t)out->base16[c][k];
             const uint32_t diff = (v >= expected) ? (v - expected) : (expected - v);
             if (diff > identity_tol) {
                 is_id = false;
             }
             const uint32_t b12 = (v + 8u) >> 4;
-            out->base12[c][i] = (uint16_t)((b12 > 4095u) ? 4095u : b12);
-            /* 18-bit U2.16 format (0x00000 = 0.0, 0x10000 = 1.0): map [0..65535] -> [0..65536]. */
-            const uint32_t u16_full = (v == 65535u) ? 0x10000u : v;
-            out->lut_data[c][i] = u16_full & DCN41_MPCC_OGAM_LUT_DATA_MASK;
+            out->base12[c][k] = (uint16_t)((b12 > 4095u) ? 4095u : b12);
+            out->lut_data[c][k] = dcn41_gamma_u16_to_e6m12(out->base16[c][k]);
         }
     }
 
     for (uint32_t c = 0u; c < 3u; ++c) {
-        for (uint32_t i = 0u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
-            if (i + 1u < DCN41_GAMMA_PWL_ENTRIES) {
-                int32_t d = (int32_t)out->base16[c][i + 1u] - (int32_t)out->base16[c][i];
+        for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+            if (k + 1u < DCN41_GAMMA_PWL_ENTRIES) {
+                int32_t d = (int32_t)out->base16[c][k + 1u] - (int32_t)out->base16[c][k];
                 if (d > 32767) d = 32767;
                 if (d < -32768) d = -32768;
-                out->delta16[c][i] = (int16_t)d;
+                out->delta16[c][k] = (int16_t)d;
             } else {
-                out->delta16[c][i] = 0;
+                out->delta16[c][k] = 0;
             }
         }
 
-        /* START_SEGMENT = -8 (7-bit two's complement = 0x78) for x = 2^-8 = 1/256. */
-        const uint32_t start_seg_neg8 = 0x78u;
-        const uint32_t start_x = 0x00100u; /* 1/256 in U2.16 = 65536/256 = 256 */
-        out->start_cntl[c] = (start_x & DCN41_MPCC_OGAM_LUT_DATA_MASK) |
-                             ((start_seg_neg8 << DCN41_MPCC_OGAM_START_SEG_SHIFT) &
-                              DCN41_MPCC_OGAM_START_SEG_MASK);
-        out->start_base[c] = out->lut_data[c][0];
-        /* Slope over [0, 1/256] saturated to 18-bit U2.16 (never wraps). */
-        const uint32_t y0 = out->lut_data[c][0];
-        const uint32_t y1 = out->lut_data[c][1];
-        const uint32_t dy = (y1 >= y0) ? (y1 - y0) : 0u;
-        uint32_t slope = dy << 8;
-        if (slope > DCN41_MPCC_OGAM_LUT_DATA_MASK) {
-            slope = DCN41_MPCC_OGAM_LUT_DATA_MASK;
-        }
-        out->start_slope[c] = slope;
+        /*
+         * START_CNTL: EXP_REGION_START = E6M12(2^-8) = 0x17000,
+         * EXP_REGION_START_SEGMENT = 0 (starts at region 0 / LUT[0]).
+         */
+        out->start_cntl[c] = DCN41_E6M12_INV_256;
+        out->start_base[c] = dcn41_gamma_u16_to_e6m12(out->start_sample16[c]);
 
-        /* END_CNTL1: 18-bit output base at x = 1.0. */
+        /* Slope over [0, 1/256] = (f(1/256) - f(0)) * 256, encoded in E6M12. */
+        const uint32_t y0 = (uint32_t)out->start_sample16[c];
+        const uint32_t y1 = (uint32_t)out->base16[c][0];
+        if (y1 > y0) {
+            const uint64_t dy = (uint64_t)(y1 - y0);
+            const uint64_t slope_q24 = (((dy << 32) + 32767ull) / 65535ull);
+            out->start_slope[c] = dcn41_gamma_q24_to_e6m12(slope_q24);
+        } else {
+            out->start_slope[c] = DCN41_E6M12_ZERO;
+        }
+
+        /* END_CNTL1: E6M12 output base at x = 1.0 (matches LUT[255]). */
         out->end_cntl1[c] = out->lut_data[c][DCN41_GAMMA_PWL_ENTRIES - 1u];
-        /* END_CNTL2: END = 1.0 in U0.16 (0xFFFF), END_SLOPE = 0 (clamp above 1.0). */
-        out->end_cntl2[c] = 0x0000ffffu;
+        /* END_CNTL2: EXP_REGION_END = E6M10(1.0) = 0x7C00, END_SLOPE = E6M10(0.0) = 0. */
+        out->end_cntl2[c] = (uint32_t)DCN41_E6M10_ONE |
+                            ((uint32_t)DCN41_E6M10_ZERO << DCN41_MPCC_OGAM_END_SLOPE_SHIFT);
     }
 
     dcn41_gamma_build_uniform_regions(out->region_regs);
@@ -447,16 +562,18 @@ static inline dcn41_gamma_status_t dcn41_gamma_encode_table(uint32_t channel_cou
     for (uint32_t c = 0u; c < 3u; ++c) {
         const uint32_t src_ch = (channel_count == 1u) ? 0u : c;
         const uint32_t ch_base = src_ch * data_count;
-        for (uint32_t i = 0u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
-            const uint32_t num = i * last_in;
-            const uint32_t idx0 = num / 255u;
-            const uint32_t rem = num % 255u;
+        out->start_sample16[c] = dcn41_gamma_read_sample_u16(data, data_width, ch_base);
+        for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+            /* Resample f((k + 1) / 256) from [0 .. last_in]. */
+            const uint32_t num = (k + 1u) * last_in;
+            const uint32_t idx0 = num >> 8;
+            const uint32_t rem = num & 0xffu;
             const uint32_t idx1 = (idx0 < last_in) ? (idx0 + 1u) : last_in;
             const uint32_t v0 =
                 (uint32_t)dcn41_gamma_read_sample_u16(data, data_width, ch_base + idx0);
             const uint32_t v1 =
                 (uint32_t)dcn41_gamma_read_sample_u16(data, data_width, ch_base + idx1);
-            out->base16[c][i] = (uint16_t)((v0 * (255u - rem) + v1 * rem + 127u) / 255u);
+            out->base16[c][k] = (uint16_t)((v0 * (256u - rem) + v1 * rem + 128u) >> 8);
         }
     }
 
@@ -490,10 +607,24 @@ static inline dcn41_gamma_status_t dcn41_gamma_encode_clut(const dcn41_clut_entr
         return vst;
     }
 
-    for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
-        out->base16[0][i] = entries[i].red;
-        out->base16[1][i] = entries[i].green;
-        out->base16[2][i] = entries[i].blue;
+    const uint32_t last_in = DCN41_GAMMA_CLUT_ENTRIES - 1u;
+    out->start_sample16[0] = entries[0].red;
+    out->start_sample16[1] = entries[0].green;
+    out->start_sample16[2] = entries[0].blue;
+
+    for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+        const uint32_t num = (k + 1u) * last_in;
+        const uint32_t idx0 = num >> 8;
+        const uint32_t rem = num & 0xffu;
+        const uint32_t idx1 = (idx0 < last_in) ? (idx0 + 1u) : last_in;
+
+        const uint32_t r0 = entries[idx0].red,   r1 = entries[idx1].red;
+        const uint32_t g0 = entries[idx0].green, g1 = entries[idx1].green;
+        const uint32_t b0 = entries[idx0].blue,  b1 = entries[idx1].blue;
+
+        out->base16[0][k] = (uint16_t)((r0 * (256u - rem) + r1 * rem + 128u) >> 8);
+        out->base16[1][k] = (uint16_t)((g0 * (256u - rem) + g1 * rem + 128u) >> 8);
+        out->base16[2][k] = (uint16_t)((b0 * (256u - rem) + b1 * rem + 128u) >> 8);
     }
 
     out->src_channels = 3u;

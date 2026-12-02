@@ -819,7 +819,7 @@ public final class DisplayAudioHALManager: @unchecked Sendable {
         if let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
+            options: []
         ) {
             for case let itemURL as URL in enumerator {
                 try assertNotSymlink(itemURL)

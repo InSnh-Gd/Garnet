@@ -10,7 +10,7 @@
 //   CM_POST_CSC_MODE atomically on hardware VUpdate (zero tearing, zero busy-wait).
 // - Zero fbLock acquisition; uses its own dedicated lock when in kernel.
 // - Strict HDR10 PQ lock guard: refuses SDR OGAM/CSC writes while HDR10 is active.
-// - Respects GARNET_BOOTKC_LATEBIND (safe no-op hardware backend when late-bound).
+// - Works under both AuxKC and GARNET_BOOTKC_LATEBIND=1 BootKC builds (zero SysKC imports).
 
 #ifndef GARNET_DCN41_GAMMA_HW_HPP
 #define GARNET_DCN41_GAMMA_HW_HPP

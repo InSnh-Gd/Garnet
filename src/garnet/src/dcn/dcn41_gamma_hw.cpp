@@ -10,10 +10,8 @@
 
 #ifdef KERNEL
 #include <IOKit/IOLocks.h>
-#if !GARNET_BOOTKC_LATEBIND
 #include "dcn41_hazard_pure.h"
 #include "dcn_internal.hpp"
-#endif
 #endif
 
 namespace garnet {
@@ -28,7 +26,7 @@ void copy_bytes(void *dst, const void *src, size_t len) {
     }
 }
 
-#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+#ifdef KERNEL
 
 uint32_t kernel_dcn_rd32(void *, uint32_t segIdx, uint32_t regOff) {
     if (!__atomic_load_n(&rdna4dcn::gDcn.armed, __ATOMIC_ACQUIRE) ||
@@ -67,7 +65,7 @@ bool kernel_dcn_wr32(void *, uint32_t segIdx, uint32_t regOff, uint32_t val) {
     return true;
 }
 
-#endif  // defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+#endif  // KERNEL
 
 DisplayGammaController gSharedGammaController;
 
@@ -118,7 +116,7 @@ bool DisplayGammaController::hasMmioLocked() const {
     if (fMmio.read32 != nullptr && fMmio.write32 != nullptr) {
         return true;
     }
-#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+#ifdef KERNEL
     return __atomic_load_n(&rdna4dcn::gDcn.armed, __ATOMIC_ACQUIRE) &&
            rdna4dcn::gDcn.dev != nullptr;
 #else
@@ -130,7 +128,7 @@ uint32_t DisplayGammaController::rd32Locked(uint32_t segIdx, uint32_t regOff) co
     if (fMmio.read32 != nullptr) {
         return fMmio.read32(fMmio.ctx, segIdx, regOff);
     }
-#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+#ifdef KERNEL
     return kernel_dcn_rd32(nullptr, segIdx, regOff);
 #else
     (void)segIdx;
@@ -143,7 +141,7 @@ bool DisplayGammaController::wr32Locked(uint32_t segIdx, uint32_t regOff, uint32
     if (fMmio.write32 != nullptr) {
         return fMmio.write32(fMmio.ctx, segIdx, regOff, val);
     }
-#if defined(KERNEL) && !GARNET_BOOTKC_LATEBIND
+#ifdef KERNEL
     return kernel_dcn_wr32(nullptr, segIdx, regOff, val);
 #else
     (void)segIdx;
@@ -172,7 +170,8 @@ dcn41_gamma_status_t DisplayGammaController::programOgamLocked(uint32_t pipe,
         return DCN41_GAMMA_OK;
     }
 
-    // Ensure OGAM SRAM is powered on (clear PWR_FORCE, set PWR_DIS) without busy-waiting.
+    // Ensure OGAM SRAM is powered on (clear PWR_FORCE, set PWR_DIS) and issue 2 readbacks
+    // for SRAM wake-up settling without any unbounded busy-wait.
     const uint32_t pwrOff = dcn41_mpcc_mem_pwr_ctrl_off(pipe);
     uint32_t pwrVal = rd32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff);
     if (pwrVal == 0xFFFFFFFFu) {
@@ -183,6 +182,8 @@ dcn41_gamma_status_t DisplayGammaController::programOgamLocked(uint32_t pipe,
     if (!wr32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff, pwrVal)) {
         return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
     }
+    (void)rd32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff);
+    (void)rd32Locked(DCN41_GAMMA_SEG3_IDX, pwrOff);
 
     // Choose inactive bank (RAMA vs RAMB) from live hardware status for tear-free VUpdate flip.
     const uint32_t curCtrl = rd32Locked(DCN41_GAMMA_SEG3_IDX, ctrlOff);
