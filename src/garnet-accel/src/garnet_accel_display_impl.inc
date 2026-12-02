@@ -1,226 +1,298 @@
-// ---- GarnetDisplayMachine ---------------------------------------------------------------------------------------------------------------------
-// GarnetAccelerator attaches directly to the GPU's IOPCIDevice, so IOAccelDisplayMachine::start inherits the family walk unchanged.
-bool GarnetDisplayMachine::displayModeWillChange() { return true; }   // AppleParavirtDisplayMachine 0x142c5608: `movb $1,%al`
-bool GarnetDisplayMachine::displayModeDidChange()  { return true; }
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Display machine, memory-map hooks, and snapshot-backed GarnetFramebuffer.
 
-// ---- GarnetMemoryMap (only ever created when the bring-up kext enables GARNET_FACT_MEMORYMAP) ------------------------------------------------------
-static bool garnet_mm(uint32_t op, void *obj) {
-	const bool have = gOps && gOps->mm_hook && gCtx;
-	const int rc = have ? gOps->mm_hook(gCtx, op, obj) : -1;
-	garnet_trace(GARNET_TR_MM, op, (uint64_t)(int64_t)rc);
-	return mm_result(gOps != nullptr, have, rc);
-}
-bool GarnetMemoryMap::commitIntoGPUPageTable()   { GARNET_AUX_ENTER(false); return garnet_mm(GARNET_MM_COMMIT, this); }
-bool GarnetMemoryMap::releaseFromGPUPageTable()  { GARNET_AUX_ENTER(false); return garnet_mm(GARNET_MM_RELEASE, this); }
-bool GarnetMemoryMap::updateGPUPageTable()       { GARNET_AUX_ENTER(false); return garnet_mm(GARNET_MM_UPDATE, this); }
+// ---- GarnetDisplayMachine ----
 
-// ---- GarnetFramebuffer (aux 0.0.4, M5) ----------------------------------------------------------------------------------------------------------------------------------------------------
-// Adapted from RDNA4FB's AMDRDNA4FB (src/RDNA4FB/src/framebuffer.cpp:1908-1941 initForPM, :2194-2442 the IOFramebuffer overrides; BSD-3-Clause, (c) the RDNA4FB authors): the overrides keep RDNA4FB's contract and answers, with the
-// console geometry replaced by the immutable snapshot of GarnetDisplayOps.h. The framebuffer is a client of GarnetDisplayNub, which the bring-up kext publishes ONLY on demand (`fbpublish 2`), never at boot.
-static_assert(kFbAttrEnable == kConnectionEnable && kFbAttrCheckEnable == kConnectionCheckEnable && kFbAttrFlags == kConnectionFlags && kFbAttrHlDdc == kConnectionSupportsHLDDCSense && kFbAttrPower == kConnectionPower &&
-              kFbAttrPower == kIOPowerAttribute && kFbAttrCursor == kIOHardwareCursorAttribute, "the pure header's four-character codes are IOKit's");
-static_assert(kFbModeId == 1u, "one mode, id 1");
-
-static bool garnet_is_class(IOService *p, const char *want) {
-	const OSMetaClass *mc = p ? p->getMetaClass() : nullptr;
-	const char *nm = mc ? mc->getClassName() : nullptr;
-	if (!nm) return false;
-	for (; *want; ++want, ++nm) if (*want != *nm) return false;
-	return *nm == 0;
-}
-static const GarnetDispOps *garnet_get_dops(IOService *nub) {
-	if (!nub) return nullptr;
-	const OSSymbol *fn = OSSymbol::withCString(GARNET_DISP_FN_SYMBOL);
-	if (!fn) return nullptr;
-	const GarnetDispOps *o = nullptr;
-	const IOReturn rc = nub->callPlatformFunction(fn, /*waitForFunction=*/false, (void *)&o, nullptr, nullptr, nullptr);
-	fn->release();
-	return rc == kIOReturnSuccess ? o : nullptr;
+bool GarnetDisplayMachine::displayModeWillChange() {
+    return true;
 }
 
-// 0.0.6: the display index of the nub (its GarnetDisplayIndex OSNumber, the very property the personality matched on): 1 = the monitor B, 2 = the monitor A; 0 = none / unknown
-static uint32_t garnet_provider_index(IOService *nub) {
-	OSNumber *n = nub ? OSDynamicCast(OSNumber, nub->getProperty(GARNET_DISP_INDEX_KEY)) : nullptr;
-	return fb_provider_index(n != nullptr, n ? (uint64_t)n->unsigned64BitValue() : 0u);
+bool GarnetDisplayMachine::displayModeDidChange() {
+    return true;
 }
+
+// ---- GarnetMemoryMap ----
+
+static bool garnet_mm_dispatch(uint32_t op, void *obj) {
+    const bool ok = !garnet_aux_killed() && gOps != nullptr && gCtx != nullptr;
+    const bool haveHook = ok && gOps->mm_hook != nullptr;
+    const int rc = haveHook ? gOps->mm_hook(gCtx, op, obj) : -1;
+    garnet_trace(GARNET_TR_MM, op, static_cast<uint64_t>(static_cast<int64_t>(rc)));
+    return garnetaccel::mm_result(ok, haveHook, rc);
+}
+
+bool GarnetMemoryMap::commitIntoGPUPageTable() {
+    return garnet_mm_dispatch(GARNET_MM_COMMIT, this);
+}
+
+bool GarnetMemoryMap::releaseFromGPUPageTable() {
+    return garnet_mm_dispatch(GARNET_MM_RELEASE, this);
+}
+
+bool GarnetMemoryMap::updateGPUPageTable() {
+    return garnet_mm_dispatch(GARNET_MM_UPDATE, this);
+}
+
+// ---- GarnetFramebuffer ----
 
 bool GarnetFramebuffer::start(IOService *provider) {
-	GARNET_AUX_ENTER(false);
-	uint32_t wsv = 0, m6v = 0, ddv = 0;
-	const bool metalWsArg = metal_ws_on(PE_parse_boot_argn("garnet-metal-ws", &wsv, sizeof(wsv)), wsv);
-	const bool m6On = m6_on(PE_parse_boot_argn("garnet-m6", &m6v, sizeof(m6v)), m6v) ||
-	                  m6_on(PE_parse_boot_argn("garnet-dual-display", &ddv, sizeof(ddv)), ddv);
-	const bool metalWs = fb_metal_ws_blocks(metalWsArg, m6On);
-	const bool isNub = garnet_is_class(provider, GARNET_DISP_NUB_CLASS);
-	const bool layoutOk = !metalWs && isNub && garnet_layout_gate();         // the runtime layout gate runs HERE too: on an fb2 boot no accelerator is probed (the gate's other caller), and the framebuffer must never start unproven
-	const GarnetDispOps *o = layoutOk ? garnet_get_dops(provider) : nullptr;
-	const uint32_t pidx = garnet_provider_index(provider);                   // 0.0.6: which display this nub is (1 = the monitor B, 2 = the monitor A)
-	const uint32_t ov = layoutOk ? garnetdisp_ops_check_for(o, pidx) : (uint32_t)GARNET_DOV_NULL;      // index 2 needs an ABI-2 table: an ABI-1 bring-up kext is refused here
-	GarnetDispSnap s;
-	bzero(&s, sizeof(s));
-	const int rc = ov == GARNET_DOV_OK ? o->snapshot((void *)provider, &s) : -1;
-	const uint32_t sv = rc == 0 ? fb_snap_for_index_ops(o, &s, pidx) : (uint32_t)GARNET_DSV_NULL;      // valid for ITS OWN index's geometry (ABI 2 static or ABI 3 dynamic) and carrying exactly that index
-	const FbStart v = fb_start_verdict(garnet_aux_on(), metalWs, isNub, layoutOk, ov, rc, sv);
-	if (o && ov == GARNET_DOV_OK && o->trace) o->trace(v == kFbStartOk ? GARNET_DTR_START_OK : GARNET_DTR_START_REFUSED, (uint64_t)v, ((uint64_t)ov << 32) | sv);
-	if (v != kFbStartOk) return false;
-	snap = s; dops = o; powerState = 2u; connPower = 1u; pmRegistered = false;
-	const bool ok = IOFramebuffer::start(provider);
-	if (o->trace) o->trace(ok ? GARNET_DTR_START_OK : GARNET_DTR_START_REFUSED, (uint64_t)(uintptr_t)this, ok ? 0u : 0xFFu);
-	return ok;
+    const bool auxOn = !garnet_aux_killed();
+
+    uint32_t dualVal = 0u, mwsVal = 0u, m6Val = 0u;
+    const bool dualPresent = PE_parse_boot_argn("garnet-dual-display", &dualVal, sizeof(dualVal));
+    const bool mwsPresent  = PE_parse_boot_argn("garnet-metal-ws", &mwsVal, sizeof(mwsVal));
+    const bool m6Present   = PE_parse_boot_argn("garnet-m6", &m6Val, sizeof(m6Val));
+    const bool m6Active    = garnetaccel::m6_on(m6Present, m6Val) || (dualPresent && dualVal == 1u);
+    const bool mwsBlocks   = garnetaccel::fb_metal_ws_blocks(
+        mwsPresent && garnetaccel::metal_ws_on(mwsPresent, mwsVal), m6Active);
+
+    const bool isNub = provider != nullptr &&
+                       provider->getMetaClass() != nullptr &&
+                       strcmp(provider->getMetaClass()->getClassName(), GARNET_DISP_NUB_CLASS) == 0;
+
+    const bool layoutOk = (auxOn && !mwsBlocks && isNub) ? run_layout_gate() : false;
+
+    const GarnetDispOps *ops = nullptr;
+    uint32_t opsVerdict = GARNET_DOV_NULL;
+    int snapRc = -1;
+    uint32_t snapVerdict = GARNET_DSV_NULL;
+    GarnetDispSnap snap {};
+
+    if (layoutOk) {
+        const IOReturn fnRc = provider->callPlatformFunction(
+            GARNET_DISP_FN_SYMBOL, false, &ops, nullptr, nullptr, nullptr);
+        if (fnRc == kIOReturnSuccess) {
+            OSNumber *idxNum = OSDynamicCast(OSNumber, provider->getProperty(GARNET_DISP_INDEX_KEY));
+            const uint32_t pidx = garnetaccel::fb_provider_index(
+                idxNum != nullptr, idxNum ? idxNum->unsigned32BitValue() : 0u);
+            opsVerdict = garnetdisp_ops_check_for(ops, pidx);
+            if (opsVerdict == GARNET_DOV_OK) {
+                snapRc = ops->snapshot(provider, &snap);
+                if (snapRc == 0) {
+                    snapVerdict = garnetaccel::fb_snap_for_index_ops(ops, &snap, pidx);
+                }
+            }
+        }
+    }
+
+    const garnetaccel::FbStartVerdict verdict = garnetaccel::fb_start_verdict(
+        auxOn, mwsBlocks, isNub, layoutOk, opsVerdict, snapRc, snapVerdict);
+    if (verdict != garnetaccel::kFbStartOk) {
+        if (ops && ops->trace) {
+            ops->trace(GARNET_DTR_START_REFUSED, static_cast<uint64_t>(verdict),
+                       static_cast<uint64_t>(snapVerdict));
+        }
+        return false;
+    }
+
+    fOps = ops;
+    fNub = provider;
+    fSnap = snap;
+    fPowerState = 2u;
+    fConnPower = 1u;
+
+    const bool started = IOFramebuffer::start(provider);
+    if (started && fOps && fOps->trace) {
+        fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(this), fSnap.index);
+    }
+    return started;
 }
 
-// RDNA4FB's initForPM verbatim: three power states (0 sleep, 1 doze, 2 wake), system sleep VETOED from every state (the monitor B's pixels cannot be restored after the GPU loses power), registered with the policy maker, no sleep until
-// the displays allow it, not below doze until system sleep. The only difference: the "IOPMIsPowerManaged" marker goes on our own provider (the nub), not on a PCI device.
 void GarnetFramebuffer::initForPM() {
-	GARNET_AUX_ENTER_V();
-	if (pmRegistered) return;
-	pmRegistered = true;
-	static IOPMPowerState powerStates[3] = {
-		{ 1, 0,                0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
-		{ 1, 0,                0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-		{ 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-	};
-	uint32_t s3v = 0u;
-	const bool s3OptIn = PE_parse_boot_argn("garnet-s3", &s3v, sizeof(s3v)) && s3v == 1u;
-	for (auto &state : powerStates) {
-		if (s3OptIn) state.capabilityFlags &= ~static_cast<IOPMPowerFlags>(kIOPMPreventSystemSleep);
-		else state.capabilityFlags |= kIOPMPreventSystemSleep;
-	}
-	registerPowerDriver(this, powerStates, 3);
-	temporaryPowerClampOn();
-	changePowerStateTo(1);
-	IOService *p = getProvider();
-	if (p) p->setProperty("IOPMIsPowerManaged", true);
+    uint32_t s3Val = 0u;
+    const bool allowS3 = PE_parse_boot_argn("garnet-s3", &s3Val, sizeof(s3Val)) && s3Val == 1u;
+    const IOPMPowerFlags wakeCaps =
+        kIOPMPowerOn | kIOPMDeviceUsable | kIOPMMaxPerformance |
+        (allowS3 ? 0u : kIOPMPreventSystemSleep);
+
+    static IOPMPowerState states[3] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDoze, kIOPMDoze, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, 0, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    states[2].capabilityFlags = wakeCaps;
+    registerPowerDriver(this, states, 3);
 }
 
 IOReturn GarnetFramebuffer::enableController() {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	initForPM();
-	if (dops && dops->trace) dops->trace(GARNET_DTR_ENABLE, (uint64_t)(uintptr_t)this, 0u);
-	return kIOReturnSuccess;
+    if (garnet_aux_killed() || !fOps) return kIOReturnUnsupported;
+    initForPM();
+    if (fOps->trace) {
+        fOps->trace(GARNET_DTR_ENABLE, reinterpret_cast<uintptr_t>(this), fSnap.index);
+    }
+    return kIOReturnSuccess;
 }
 
 IODeviceMemory *GarnetFramebuffer::getApertureRange(IOPixelAperture aperture) {
-	GARNET_AUX_ENTER(nullptr);
-	uint64_t phys = 0, len = 0;
-	if (!fb_aperture(&snap, aperture == kIOFBSystemAperture, &phys, &len)) return nullptr;
-	return IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOPhysicalLength)len);      // a fresh instance (retained) per the caller's contract
+    garnetaccel::FbAperture ap {};
+    if (garnet_aux_killed() || !garnetaccel::fb_aperture(&fSnap, aperture, &ap)) {
+        return nullptr;
+    }
+    return IODeviceMemory::withRange(ap.phys, ap.len);
 }
+
 IODeviceMemory *GarnetFramebuffer::getVRAMRange() {
-	GARNET_AUX_ENTER(nullptr);
-	uint64_t phys = 0, len = 0;
-	if (!fb_aperture(&snap, true, &phys, &len)) return nullptr;
-	return IODeviceMemory::withRange((IOPhysicalAddress)phys, (IOPhysicalLength)len);
+    return getApertureRange(kIOFBSystemAperture);
 }
 
 const char *GarnetFramebuffer::getPixelFormats() {
-	GARNET_AUX_ENTER(nullptr);
-	static const char formats[] = IO32BitDirectPixels "\0";         // NUL-separated, double-NUL terminated
-	return formats;
+    static const char kFormats[] = IO32BitDirectPixels "\0";
+    return kFormats;
 }
+
 IOItemCount GarnetFramebuffer::getDisplayModeCount() {
-	GARNET_AUX_ENTER(0);
-	return fb_mode_count();
+    return garnetaccel::fb_mode_count();
 }
+
 IOReturn GarnetFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (!allDisplayModes) return kIOReturnBadArgument;
-	allDisplayModes[0] = (IODisplayModeID)kFbModeId;
-	return kIOReturnSuccess;
+    if (!allDisplayModes) return kIOReturnBadArgument;
+    allDisplayModes[0] = static_cast<IODisplayModeID>(garnetaccel::kFbModeId);
+    return kIOReturnSuccess;
 }
-IOReturn GarnetFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode, IODisplayModeInformation *info) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	FbModeInfo m;
-	if (!info || !fb_mode_info(&snap, (uint32_t)displayMode, &m)) return kIOReturnBadArgument;
-	bzero(info, sizeof(*info));
-	info->nominalWidth = m.w; info->nominalHeight = m.h; info->refreshRate = m.refresh1616; info->maxDepthIndex = (IOIndex)m.maxDepthIndex;
-	info->flags = (m.valid ? kDisplayModeValidFlag : 0u) | (m.safe ? kDisplayModeSafeFlag : 0u) | (m.isDefault ? kDisplayModeDefaultFlag : 0u);
-	return kIOReturnSuccess;
+
+IOReturn GarnetFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
+                                                         IODisplayModeInformation *info) {
+    garnetaccel::FbModeInfo mi {};
+    if (!info || !garnetaccel::fb_mode_info(&fSnap, displayMode, &mi)) {
+        return kIOReturnBadArgument;
+    }
+    memset(info, 0, sizeof(*info));
+    info->nominalWidth = mi.width;
+    info->nominalHeight = mi.height;
+    info->refreshRate = mi.refresh1616;
+    info->maxDepthIndex = mi.maxDepthIndex;
+    info->flags = mi.flags;
+    return kIOReturnSuccess;
 }
+
 UInt64 GarnetFramebuffer::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) {
-	GARNET_AUX_ENTER(0);
-	return 0;                                                       // obsolete: must return 0
+    return 0u;
 }
-IOReturn GarnetFramebuffer::getPixelInformation(IODisplayModeID displayMode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pixelInfo) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	FbPixel p;
-	if (!pixelInfo || depth < 0 || !fb_pixel_info(&snap, (uint32_t)displayMode, (uint32_t)depth, aperture == kIOFBSystemAperture, &p)) return kIOReturnBadArgument;
-	bzero(pixelInfo, sizeof(*pixelInfo));
-	pixelInfo->bytesPerRow = p.bytesPerRow; pixelInfo->bitsPerPixel = p.bitsPerPixel; pixelInfo->pixelType = kIORGBDirectPixels;
-	pixelInfo->componentCount = p.componentCount; pixelInfo->bitsPerComponent = p.bitsPerComponent;
-	for (unsigned i = 0; i < 3u; i++) pixelInfo->componentMasks[i] = p.masks[i];
-	for (unsigned i = 0; i < sizeof(p.format) && i < sizeof(pixelInfo->pixelFormat); i++) pixelInfo->pixelFormat[i] = p.format[i];
-	pixelInfo->activeWidth = p.w; pixelInfo->activeHeight = p.h;
-	return kIOReturnSuccess;
+
+IOReturn GarnetFramebuffer::getPixelInformation(IODisplayModeID displayMode, IOIndex depth,
+                                                IOPixelAperture aperture,
+                                                IOPixelInformation *pixelInfo) {
+    garnetaccel::FbPixelInfo pi {};
+    if (!pixelInfo || !garnetaccel::fb_pixel_info(&fSnap, displayMode, depth, aperture, &pi)) {
+        return kIOReturnBadArgument;
+    }
+    memset(pixelInfo, 0, sizeof(*pixelInfo));
+    pixelInfo->bytesPerRow = pi.bytesPerRow;
+    pixelInfo->bitsPerPixel = pi.bitsPerPixel;
+    pixelInfo->pixelType = pi.pixelType;
+    pixelInfo->componentCount = pi.componentCount;
+    pixelInfo->bitsPerComponent = pi.bitsPerComponent;
+    pixelInfo->componentMasks[0] = pi.maskR;
+    pixelInfo->componentMasks[1] = pi.maskG;
+    pixelInfo->componentMasks[2] = pi.maskB;
+    pixelInfo->activeWidth = pi.activeWidth;
+    pixelInfo->activeHeight = pi.activeHeight;
+    memcpy(pixelInfo->pixelFormat, pi.pixelFormat, sizeof(pixelInfo->pixelFormat));
+    return kIOReturnSuccess;
 }
 
 IOReturn GarnetFramebuffer::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (displayMode) *displayMode = (IODisplayModeID)kFbModeId;
-	if (depth) *depth = 0;
-	return kIOReturnSuccess;
+    if (displayMode) *displayMode = static_cast<IODisplayModeID>(garnetaccel::kFbModeId);
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
 }
-IOReturn GarnetFramebuffer::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (displayMode) *displayMode = (IODisplayModeID)kFbModeId;      // the base getter returns 0xE00002C7
-	if (depth) *depth = 0;
-	return kIOReturnSuccess;
-}
+
 IOReturn GarnetFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOIndex depth) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (dops && dops->trace) dops->trace(GARNET_DTR_SETMODE, (uint64_t)displayMode, (uint64_t)(int64_t)depth);
-	return (depth >= 0 && fb_mode_ok((uint32_t)displayMode, (uint32_t)depth)) ? kIOReturnSuccess : kIOReturnUnsupported;      // only (1, 0)
+    if (fOps && fOps->trace) {
+        fOps->trace(GARNET_DTR_SETMODE, static_cast<uint64_t>(displayMode),
+                    static_cast<uint64_t>(depth));
+    }
+    return garnetaccel::fb_mode_ok(displayMode, depth) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+IOReturn GarnetFramebuffer::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
+    return getCurrentDisplayMode(displayMode, depth);
+}
+
+IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
+    if (garnetaccel::fb_power_attr(attribute)) {
+        const uint32_t next = static_cast<uint32_t>(value);
+        if (next < 2u) {
+            handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+        }
+        fPowerState = next;
+        const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
+        if (fOps && fOps->power) {
+            (void)fOps->power(fNub, eff);
+        }
+        if (fOps && fOps->trace) {
+            fOps->trace(GARNET_DTR_POWER, eff, fSnap.index);
+        }
+        if (next >= 2u) {
+            handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::setAttribute(attribute, value);
 }
 
 IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	const FbAttr a = fb_attr((uint32_t)attribute);              // 'crsr' = 0: the software cursor (no hardware cursor plane in M5)
-	if (a.rc == kFbRcSuper) return IOFramebuffer::getAttribute(attribute, value);
-	if (a.hasValue && value) *value = a.value;
-	return kIOReturnSuccess;
+    uint64_t out = 0u;
+    const garnetaccel::FbAttrAction act = garnetaccel::fb_attr(attribute, &out);
+    if (act == garnetaccel::kFbAttrHandled) {
+        if (!value) return kIOReturnBadArgument;
+        *value = static_cast<uintptr_t>(out);
+        return kIOReturnSuccess;
+    }
+    if (act == garnetaccel::kFbAttrUnsupported) {
+        return kIOReturnUnsupported;
+    }
+    return IOFramebuffer::getAttribute(attribute, value);
 }
-IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttribute(attribute, value);
-	powerState = (uint32_t)value;
-	const uint32_t eff = fb_effective_power(powerState, connPower);
-	if (dops && dops->power) (void)dops->power((void *)getProvider(), eff);
-	if (dops && dops->trace) dops->trace(GARNET_DTR_POWER, (uint64_t)eff, (uint64_t)value);
-	return kIOReturnSuccess;
-}
+
 IOItemCount GarnetFramebuffer::getConnectionCount() {
-	GARNET_AUX_ENTER(0);
-	return 1;
+    return 1u;
 }
-IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	const FbAttr a = fb_connection_attr(&snap, (uint32_t)attribute);
-	if (a.rc == kFbRcSuper) return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
-	if (a.rc == kFbRcUnsupported) return kIOReturnUnsupported;
-	if (a.hasValue && value) *value = a.value;
-	return kIOReturnSuccess;
+
+IOReturn GarnetFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
+                                                      uintptr_t value) {
+    if (connectIndex == 0 && garnetaccel::fb_power_attr(attribute)) {
+        fConnPower = static_cast<uint32_t>(value);
+        const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
+        if (fOps && fOps->power) {
+            (void)fOps->power(fNub, eff);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::setAttributeForConnection(connectIndex, attribute, value);
 }
-IOReturn GarnetFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	if (!fb_power_attr((uint32_t)attribute)) return IOFramebuffer::setAttributeForConnection(connectIndex, attribute, value);
-	connPower = (uint32_t)value;
-	const uint32_t eff = fb_effective_power(powerState, connPower);
-	if (dops && dops->power) (void)dops->power((void *)getProvider(), eff);
-	if (dops && dops->trace) dops->trace(GARNET_DTR_POWER, (uint64_t)eff, (1ull << 32) | (uint64_t)value);
-	return kIOReturnSuccess;
+
+IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
+                                                      uintptr_t *value) {
+    uint64_t out = 0u;
+    const garnetaccel::FbAttrAction act =
+        garnetaccel::fb_connection_attr(connectIndex, attribute, fSnap.edidLen, &out);
+    if (act == garnetaccel::kFbAttrHandled) {
+        if (value && attribute != garnetaccel::kFbAttrHLDDC) {
+            *value = static_cast<uintptr_t>(out);
+        }
+        return kIOReturnSuccess;
+    }
+    if (act == garnetaccel::kFbAttrUnsupported) {
+        return kIOReturnUnsupported;
+    }
+    return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
 }
 
 bool GarnetFramebuffer::hasDDCConnect(IOIndex connectIndex) {
-	GARNET_AUX_ENTER(false);
-	return fb_has_ddc(&snap, (int32_t)connectIndex);
+    return garnetaccel::fb_has_ddc(connectIndex, fSnap.edidLen);
 }
-IOReturn GarnetFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length) {
-	GARNET_AUX_ENTER(kIOReturnNotReady);
-	const uint8_t *src = nullptr; uint64_t n = 0;
-	const FbDdc r = fb_ddc_block(&snap, (int32_t)connectIndex, (uint32_t)blockNumber, blockType == kIODDCBlockTypeEDID, data != nullptr && length != nullptr, length ? (uint64_t)*length : 0u, &src, &n);
-	if (r == kFbDdcUnsupported) return kIOReturnUnsupported;
-	if (r == kFbDdcNotFound) return kIOReturnNotFound;
-	memcpy(data, src, (size_t)n);
-	*length = (IOByteCount)n;
-	return kIOReturnSuccess;
+
+IOReturn GarnetFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
+                                        IOSelect blockType, IOOptionBits,
+                                        UInt8 *data, IOByteCount *length) {
+    if (!data || !length) return kIOReturnBadArgument;
+    uint64_t len = static_cast<uint64_t>(*length);
+    if (!garnetaccel::fb_ddc_block(&fSnap, connectIndex, blockNumber, blockType, data, &len)) {
+        return kIOReturnUnsupported;
+    }
+    *length = static_cast<IOByteCount>(len);
+    return kIOReturnSuccess;
 }

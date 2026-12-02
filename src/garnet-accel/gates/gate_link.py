@@ -1,107 +1,191 @@
 #!/usr/bin/env python3
-"""Gates A, B, C on the LINKED GarnetAccel kext (make FAILS on any mismatch).
-  A  vtable order/identity: for every leaf class, in the linked image
-       - the vtable has exactly the family parent's slot count (zero terminator right after; nothing extra),
-       - every slot we DEFINE is in the expected override set (OSDefine dtors/getMetaClass + the parent's pure slots + the forwarders + the named extras),
-         every expected override IS defined, and points into our __TEXT,
-       - every other slot is an external reference to a symbol the family's own vtable of the parent holds at that slot (any alias of that address),
-         i.e. the kext linker never has to patch anything and no placeholder / non-exported symbol is referenced.
-  B  imports: every undefined symbol of the kext exists in the exports of IOAcceleratorFamily2 / the Boot KC / the System KC.
-  C  the generated header is fresh (regenerated into a temp dir == the committed one) and check_layout.py (test subclasses of the 9 family classes
-     against the KC vtables: slot count, slot order, exact symbols) still says MATCH.
-Usage: gate_link.py <linked kext binary> <object file>"""
-import os, re, subprocess, sys, tempfile, hashlib, shutil
-from common import *
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet Contributors.
+"""Build-time Gates A (vtable slots), B (KC exports), and C (layout freshness)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import common
 import kextimg
-import exports
 
-def gate_a(k, C, fwd):
-    ext, loc = k.build_reloc_maps(0)
-    text = [s for s in k.segs if s['name'] == '__TEXT'][0]
-    problems, nchecked = [], 0
-    for leaf, parent, extra in LEAVES:
-        sym = k.by_name.get(ztv(leaf))
-        if not sym:
-            problems.append('%s: vtable symbol %s not defined in the linked kext' % (leaf, ztv(leaf))); continue
-        va = sym['value']
-        n = C[parent]['nslots']
-        want_ovr = set(override_slots(leaf, parent, extra, C, fwd))
-        got_ovr = set()
-        for i in range(n):
-            a = va + 16 + 8 * i
-            row = C[parent]['rows'][i]
-            nchecked += 1
-            if a in ext:
-                if i in want_ovr:
-                    problems.append('%s slot %d: expected an override, found a reference to %s' % (leaf, i, ext[a])); continue
-                if ext[a] not in row['mangled']:
-                    problems.append('%s slot %d: references %s, the family vtable of %s holds %s' % (leaf, i, ext[a], parent, ' | '.join(row['mangled'])))
-            elif a in loc or k.u64(a):
-                got_ovr.add(i)
-                tgt = k.u64(a)
-                if not (text['vmaddr'] <= tgt < text['vmaddr'] + text['vmsize']):
-                    problems.append('%s slot %d: defined slot points outside our __TEXT (%#x)' % (leaf, i, tgt))
-                if i not in want_ovr:
-                    problems.append('%s slot %d: UNEXPECTED override (%s) - not in the expected set' % (leaf, i, k.name_at(tgt)))
+LAYOUT: str = common.LAYOUT
+
+
+def _ensure_layout_import_path() -> None:
+    if LAYOUT not in sys.path:
+        sys.path.insert(0, LAYOUT)
+
+
+def gate_a(img: kextimg.KextImage, classes_map: dict, fwd_map: dict) -> tuple[int, list[str]]:
+    """Verify every vtable slot and terminator for all 15 managed leaf classes."""
+    problems: list[str] = []
+    ext_map, _ = img.build_reloc_maps()
+    text_lo, text_hi = img.text_bounds()
+
+    total_slots = 0
+    seen_classes = 0
+
+    for leaf, parent, extra in common.LEAVES:
+        vt_sym = common.ztv(leaf)
+        if vt_sym not in img.by_name:
+            problems.append(f"gate A: {leaf}: missing vtable symbol {vt_sym}")
+            continue
+
+        seen_classes += 1
+        vt_va = img.by_name[vt_sym]
+        if img.u64(vt_va) != 0 or img.u64(vt_va + 8) != 0:
+            problems.append(f"gate A: {leaf}: non-zero Itanium vtable header")
+            continue
+
+        pinfo = classes_map[parent]
+        nslots = int(pinfo["nslots"])
+        rows = pinfo["rows"]
+        ovr = set(common.override_slots(leaf, parent, extra, classes_map, fwd_map))
+
+        for idx in range(nslots):
+            slot_va = vt_va + 16 + 8 * idx
+            row = rows[idx]
+            if idx in ovr:
+                if slot_va in ext_map:
+                    sym_name, _ = ext_map[slot_va]
+                    problems.append(
+                        f"gate A: {leaf}[{idx}]: expected local override, got external reloc {sym_name}"
+                    )
+                    continue
+                target = img.u64(slot_va)
+                if not (text_lo <= target < text_hi):
+                    problems.append(
+                        f"gate A: {leaf}[{idx}]: override target 0x{target:x} outside __TEXT [0x{text_lo:x}, 0x{text_hi:x})"
+                    )
             else:
-                problems.append('%s slot %d: null slot inside the vtable' % (leaf, i))
-        for i in sorted(want_ovr - got_ovr):
-            problems.append('%s slot %d: expected override missing' % (leaf, i))
-        term = va + 16 + 8 * n
-        if term in ext or term in loc or k.u64(term):
-            problems.append('%s: vtable longer than the family parent (%d slots): slot %d is not the zero terminator' % (leaf, n, n))
-        print('  A %-22s %3d slots vs %-26s: %3d own, %3d inherited by exact family symbol' % (leaf, n, parent, len(got_ovr), n - len(got_ovr)))
-    return problems, nchecked
+                if slot_va not in ext_map:
+                    target = img.u64(slot_va)
+                    sym = img.name_at(target) or f"0x{target:x}"
+                    problems.append(
+                        f"gate A: {leaf}[{idx}]: expected inherited slot ({row['name']}), got local {sym}"
+                    )
+                    continue
+                sym_name, addend = ext_map[slot_va]
+                if addend != 0:
+                    problems.append(
+                        f"gate A: {leaf}[{idx}]: non-zero addend 0x{addend:x} on {sym_name}"
+                    )
+                elif sym_name not in row["mangled"]:
+                    problems.append(
+                        f"gate A: {leaf}[{idx}]: inherited reloc {sym_name} not in {row['mangled']}"
+                    )
 
-def gate_b(k):
-    ex = exports.load()
-    # undefined = N_UNDF with n_value == 0 (a non-zero n_value is a COMMON symbol: our own tentative definitions, e.g. GarnetX::gMetaClass)
-    und = [s['name'] for s in k.syms if s['sect'] == 0 and (s['type'] & 0xee) == 0 and s['value'] == 0 and s['name']]
-    missing = sorted(u for u in und if u not in ex)
-    return und, missing
+        term_va = vt_va + 16 + 8 * nslots
+        term_val = img.u64(term_va) if img.file_offset(term_va, 8) is not None else -1
+        if term_va in ext_map or term_val != 0:
+            problems.append(
+                f"gate A: {leaf}: missing zero terminator at slot {nslots} (val=0x{term_val:x})"
+            )
 
-def gate_c():
-    problems = []
-    with tempfile.TemporaryDirectory(prefix='rdna4gen') as tmp:
-        shutil.copyfile(os.path.join(LAYOUT_OUT, 'model.json'), os.path.join(tmp, 'model.json'))
-        env = dict(os.environ, GARNET_LAYOUT_OUT=tmp)
-        r = subprocess.run([sys.executable, os.path.join(LAYOUT, 'gen_header.py')], env=env, capture_output=True, text=True)
-        if r.returncode:
-            problems.append('gen_header.py failed: ' + r.stderr[-300:])
-        else:
-            a = open(os.path.join(tmp, 'IOAccelFamily2_decl.h'), 'rb').read()
-            b = open(os.path.join(LAYOUT_OUT, 'IOAccelFamily2_decl.h'), 'rb').read()
-            if a != b:
-                problems.append('IOAccelFamily2_decl.h is STALE (regenerating gives a different file): run tools/ioaccel-layout/gen_header.py')
-            else:
-                print('  C generated header fresh: sha256 %s' % hashlib.sha256(a).hexdigest()[:16])
-    cl = subprocess.run([sys.executable, os.path.join(LAYOUT, 'check_layout.py')], env=dict(os.environ, GARNET_LAYOUT_OUT=LAYOUT_OUT), capture_output=True, text=True)
-    last = [l for l in cl.stdout.splitlines() if l.startswith(('MATCH', 'MISMATCH', 'COMPILE'))]
-    print('  C check_layout.py: ' + (last[-1] if last else 'no verdict (rc=%d): %s' % (cl.returncode, ' / '.join(cl.stderr.splitlines()[-3:]))))
-    if cl.returncode != 0:
-        problems.append('check_layout.py did not MATCH (rc=%d): %s // stderr: %s' % (cl.returncode, ' / '.join(cl.stdout.splitlines()[-4:]), ' / '.join(cl.stderr.splitlines()[-3:])))
+        total_slots += nslots
+
+    want_slots = common.expected_slots(classes_map)
+    if seen_classes != common.EXPECT_CLASSES:
+        problems.append(
+            f"gate A: checked {seen_classes} classes, expected {common.EXPECT_CLASSES}"
+        )
+    if total_slots != want_slots:
+        problems.append(f"gate A: checked {total_slots} slots, expected {want_slots}")
+    return total_slots, problems
+
+
+def gate_b(img: kextimg.KextImage) -> list[str]:
+    """Verify every undefined import exists in the exported KC symbol tables."""
+    _ensure_layout_import_path()
+    import exports
+
+    exp_table = exports.load()
+    problems: list[str] = []
+    for sym in img.undef_syms():
+        if sym not in exp_table:
+            problems.append(f"gate B: unresolved import {sym} absent from KC exports")
     return problems
 
-def main():
-    kext = sys.argv[1]
-    k = kextimg.Kext(kext)
-    C = model(); fwd = forwarded()
-    pa, n = gate_a(k, C, fwd)
-    want_slots = expected_slots(C)
-    if len(LEAVES) != EXPECT_CLASSES or n != want_slots:
-        pa.append('totals: %d classes / %d slots, leaves.py expects %d / %d' % (len(LEAVES), n, EXPECT_CLASSES, want_slots))
-    und, missing = gate_b(k)
-    print('  B %d undefined symbols, %d not exported by family/kernel/IOGraphicsFamily' % (len(und), len(missing)))
-    pb = ['import not exported: %s' % m for m in missing]
-    pc = gate_c()
-    bad = pa + pb + pc
-    if bad:
-        print('GATE FAIL: %d problem(s); first:' % len(bad))
-        for b in bad[:12]:
-            print('   ' + b)
+
+def gate_c() -> list[str]:
+    """Verify IOAccelFamily2_decl.h is fresh (in a scratch dir) and check_layout.py matches."""
+    live_out = common.LAYOUT_OUT
+    live_hdr = os.path.join(live_out, "IOAccelFamily2_decl.h")
+    live_model = os.path.join(live_out, "model.json")
+
+    if not os.path.isfile(live_hdr):
+        return [f"gate C: missing live header {live_hdr} (STALE)"]
+    if not os.path.isfile(live_model):
+        return [f"gate C: missing model.json {live_model}"]
+
+    with tempfile.TemporaryDirectory(prefix="garnet-gate-c-") as tmp_dir:
+        shutil.copy2(live_model, os.path.join(tmp_dir, "model.json"))
+        env_regen = dict(os.environ, GARNET_LAYOUT_OUT=tmp_dir)
+        regen_proc = subprocess.run(
+            [sys.executable, os.path.join(LAYOUT, "gen_header.py")],
+            env=env_regen,
+            text=True,
+            capture_output=True,
+        )
+        if regen_proc.returncode != 0:
+            detail = (regen_proc.stderr or regen_proc.stdout).strip()
+            return [f"gate C: gen_header.py failed (rc={regen_proc.returncode}): {detail}"]
+
+        regen_hdr = os.path.join(tmp_dir, "IOAccelFamily2_decl.h")
+        if not os.path.isfile(regen_hdr):
+            return ["gate C: gen_header.py failed: did not emit IOAccelFamily2_decl.h"]
+
+        with open(live_hdr, "rb") as fh_live, open(regen_hdr, "rb") as fh_new:
+            if fh_live.read() != fh_new.read():
+                return [
+                    "gate C: IOAccelFamily2_decl.h is STALE relative to model.json / gen_header.py"
+                ]
+
+    env_check = dict(os.environ, GARNET_LAYOUT_OUT=live_out)
+    chk_proc = subprocess.run(
+        [sys.executable, os.path.join(LAYOUT, "check_layout.py")],
+        env=env_check,
+        text=True,
+        capture_output=True,
+    )
+    if chk_proc.returncode != 0:
+        detail = (chk_proc.stderr or chk_proc.stdout).strip()
+        return [f"gate C: check_layout.py did not MATCH (rc={chk_proc.returncode}): {detail}"]
+
+    return []
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        sys.stderr.write("usage: gate_link.py <GarnetAccel-macho>\n")
+        return 2
+
+    img = kextimg.KextImage(argv[1])
+    classes_map = common.model()
+    fwd_map = common.forwarded()
+
+    total_slots, prob_a = gate_a(img, classes_map, fwd_map)
+    prob_b = gate_b(img)
+    prob_c = gate_c()
+
+    problems = prob_a + prob_b + prob_c
+    if problems:
+        for p in problems[:40]:
+            sys.stderr.write(f"FAIL: {p}\n")
         return 1
-    print('GATES A/B/C PASS: %d vtable slots checked against the family, %d imports resolved' % (n, len(und)))
+
+    print(
+        f"GATES A/B/C PASS: {common.EXPECT_CLASSES} classes, {total_slots} slots, "
+        f"{len(img.undef_syms())} imports verified"
+    )
     return 0
 
-if __name__ == '__main__':
-    sys.exit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -20,38 +20,6 @@
 	<string>0.2.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
-		<key>GarnetFramebuffer</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>org.garnet.accel</string>
-			<key>IOClass</key>
-			<string>GarnetFramebuffer</string>
-			<key>IOMatchCategory</key>
-			<string>IOFramebuffer</string>
-			<key>IOProviderClass</key>
-			<string>GarnetDisplayNub</string>
-			<key>IOPropertyMatch</key>
-			<dict>
-				<key>GarnetDisplayIndex</key>
-				<integer>1</integer>
-			</dict>
-		</dict>
-		<key>GarnetFramebuffer2</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>org.garnet.accel</string>
-			<key>IOClass</key>
-			<string>GarnetFramebuffer</string>
-			<key>IOMatchCategory</key>
-			<string>IOFramebuffer</string>
-			<key>IOProviderClass</key>
-			<string>GarnetDisplayNub</string>
-			<key>IOPropertyMatch</key>
-			<dict>
-				<key>GarnetDisplayIndex</key>
-				<integer>2</integer>
-			</dict>
-		</dict>
 		<key>GarnetAccelerator</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -76,21 +44,47 @@
 			<key>MetalPluginName</key>
 			<string>GarnetMetal</string>
 		</dict>
+		<key>GarnetFramebuffer</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.accel</string>
+			<key>IOClass</key>
+			<string>GarnetFramebuffer</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>GarnetDisplayIndex</key>
+				<integer>1</integer>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>GarnetDisplayNub</string>
+		</dict>
+		<key>GarnetFramebuffer2</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.accel</string>
+			<key>IOClass</key>
+			<string>GarnetFramebuffer</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>GarnetDisplayIndex</key>
+				<integer>2</integer>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>GarnetDisplayNub</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOAcceleratorFamily2</key>
-		<string>2.0.0</string>
+		<string>400.0.0</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
-		<string>1.0</string>
+		<string>500.0.0</string>
 		<key>com.apple.kpi.iokit</key>
-		<string>20.0.0</string>
+		<string>20.0</string>
 		<key>com.apple.kpi.libkern</key>
-		<string>20.0.0</string>
+		<string>20.0</string>
 		<key>com.apple.kpi.mach</key>
-		<string>20.0.0</string>
-		<key>com.apple.kpi.unsupported</key>
-		<string>20.0.0</string>
+		<string>20.0</string>
 	</dict>
 </dict>
 </plist>

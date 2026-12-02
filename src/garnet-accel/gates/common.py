@@ -1,26 +1,67 @@
-import json, os, sys
-HERE = os.path.dirname(os.path.abspath(__file__))
-LAYOUT = os.path.abspath(os.path.join(HERE, '../../../tools/ioaccel-layout'))
-LAYOUT_OUT = os.path.abspath(os.environ.get('GARNET_LAYOUT_OUT') or os.path.join(LAYOUT, 'layout-out'))
-sys.path.insert(0, LAYOUT)
-sys.path.insert(0, HERE)
-from leaves import LEAVES, OSDEFINE_SLOTS, TRAMP, HAND, EXPECT_CLASSES, expected_slots, NEGATIVE_CLASS, FB_LEAF, FB_EXTRA, FB_PURE
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet Contributors.
+"""Shared path resolution and vtable override helpers for GarnetAccel gates."""
 
-def model():
-    return json.load(open(os.path.join(LAYOUT_OUT, 'model.json')))['classes']
+from __future__ import annotations
 
-def forwarded():
-    return json.load(open(os.path.join(LAYOUT_OUT, 'forwarded.json')))
+import json
+import os
+from pathlib import Path
 
-def override_slots(leaf, parent, extra, C=None, fwd=None):
-    """Expected DEFINED (overridden) slots of the leaf's vtable: OSDefine slots + the parent's pure slots + the parent's forwarded slots + extras."""
-    C = C or model(); fwd = fwd or forwarded()
-    s = set(OSDEFINE_SLOTS)
-    s |= {r['i'] for r in C[parent]['rows'] if r['pure']}
-    s |= set(fwd.get(parent, []))
-    s |= set(extra)
-    if leaf in TRAMP: s |= set(TRAMP[leaf][1])
-    return sorted(s)
+from leaves import (  # noqa: F401
+    EXPECT_CLASSES,
+    FB_EXTRA,
+    FB_LEAF,
+    FB_PURE,
+    HAND,
+    LEAVES,
+    NEGATIVE_CLASS,
+    OSDEFINE_SLOTS,
+    TRAMP,
+    expected_slots,
+)
 
-def ztv(name):
-    return '__ZTV%d%s' % (len(name), name)
+HERE: str = str(Path(__file__).resolve().parent)
+LAYOUT: str = str(Path(HERE).parents[2] / "tools" / "ioaccel-layout")
+LAYOUT_OUT: str = os.path.abspath(
+    os.path.expanduser(
+        os.environ.get("GARNET_LAYOUT_OUT", "").strip()
+        or os.path.join(LAYOUT, "layout-out")
+    )
+)
+
+
+def model() -> dict:
+    """Return model.json['classes'] from the active layout output directory."""
+    with open(os.path.join(LAYOUT_OUT, "model.json"), "r", encoding="utf-8") as fh:
+        return json.load(fh)["classes"]
+
+
+def forwarded() -> dict:
+    """Return forwarded.json from the active layout output directory."""
+    with open(os.path.join(LAYOUT_OUT, "forwarded.json"), "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def ztv(name: str) -> str:
+    """Return Mach-O Itanium vtable symbol name (__ZTV<len><name>)."""
+    return f"__ZTV{len(name)}{name}"
+
+
+def override_slots(
+    leaf: str,
+    parent: str,
+    extra: list[int],
+    classes_map: dict,
+    fwd_map: dict,
+) -> list[int]:
+    """Compute sorted union of every vtable slot overridden by leaf."""
+    slots: set[int] = set(OSDEFINE_SLOTS)
+    for row in classes_map[parent]["rows"]:
+        if row.get("pure"):
+            slots.add(int(row["i"]))
+    slots.update(int(x) for x in fwd_map.get(parent, []))
+    slots.update(int(x) for x in extra)
+    if leaf in TRAMP:
+        slots.update(int(x) for x in TRAMP[leaf][1].keys())
+    return sorted(slots)

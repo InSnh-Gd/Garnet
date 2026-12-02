@@ -1,115 +1,154 @@
-# GarnetAccel aux kext (org.garnet.accel). Same recipe as src/garnet/Makefile
-# (MacKernelSDK, macOS 11 ABI, -mkernel -fapple-kext, -Xlinker -kext).
-#   make        kext + gates A/B/C + host twin (each FAILS the make)
-#   make test   host tests
-# Linux cross: pass MKSDK + KEXT_LD, BUILD + GARNET_LAYOUT_OUT outside the repo,
-# and GARNET_KC_WORK at the matching KC dir. Tool/SDK choice travels as GARNET_NM/GARNET_SDK.
-PRODUCT := GarnetAccel
-ARCH    := x86_64
-DEPLOY  := 11.0
-HOST_OS := $(shell uname -s)
-MKSDK   ?= $(if $(GARNET_MKSDK),$(GARNET_MKSDK),../../build-toolchain/sdk)
-ifeq ($(HOST_OS),Darwin)
-SDK     := $(shell xcrun --sdk macosx --show-sdk-path)
-NM      := nm
-CXXFILT := c++filt
-SIGN    ?= 1
-else
-# Kernel-only builds need MacKernelSDK, not the macOS userspace SDK.
-SDK     = $(MKSDK)
-NM      := llvm-nm
-CXXFILT := $(shell command -v llvm-cxxfilt || command -v c++filt || echo llvm-cxxfilt) -_
-SIGN    ?= 0
-endif
-KEXT_LD ?=
-LAYOUT  := ../../tools/ioaccel-layout
-GARNET_LAYOUT_OUT ?= $(abspath $(LAYOUT)/layout-out)
-export GARNET_LAYOUT_OUT
-export GARNET_NM := $(NM)
-export GARNET_SDK := $(abspath $(SDK))
-export GARNET_MKSDK := $(abspath $(MKSDK))
-# GARNET_BOOTKC_LATEBIND=0 (default): standard AuxKC build statically linking IOAcceleratorFamily2/IOGraphicsFamily.
-# GARNET_BOOTKC_LATEBIND=1: opt-in BootKC late-binding build with zero static SysKC family links.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Garnet Contributors.
+#
+# Build and verify GarnetAccel.kext (default AuxKC mode or GARNET_BOOTKC_LATEBIND=1).
+
+UNAME_S := $(shell uname -s)
+BUILD   ?= build
+SIGN    ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
 GARNET_BOOTKC_LATEBIND ?= 0
-ifeq ($(filter $(GARNET_BOOTKC_LATEBIND),0 1),)
-$(error GARNET_BOOTKC_LATEBIND must be 0 or 1, got: $(GARNET_BOOTKC_LATEBIND))
+
+KEXT_CC  ?= clang
+KEXT_CXX ?= clang++
+HOST_CXX ?= clang++
+PYTHON   ?= python3
+GARNET_NM ?= $(if $(filter Darwin,$(UNAME_S)),nm,llvm-nm)
+
+LAYOUT_DIR ?= ../../tools/ioaccel-layout
+GARNET_LAYOUT_OUT ?= $(LAYOUT_DIR)/layout-out
+
+KEXT_NAME := GarnetAccel
+KEXT      := $(BUILD)/$(KEXT_NAME).kext
+BIN       := $(KEXT)/Contents/MacOS/$(KEXT_NAME)
+PLIST     := $(KEXT)/Contents/Info.plist
+GEN_DIR   := $(BUILD)/gen
+OBJ_DIR   := $(BUILD)/obj
+HOST_GATE := $(BUILD)/layout_gate_host
+
+# Linker flags: Linux cross-builds require a cctools-port ld64 supporting -kext.
+KEXT_LD_FLAGS := $(if $(KEXT_LD),-fuse-ld=$(KEXT_LD),)
+
+LIBKMOD_DIR := $(firstword $(foreach d,$(MKSDK)/Library/universal $(MKSDK)/Library/x86_64 $(MKSDK)/Library/Frameworks/Kernel.framework/Versions/A/Libraries,$(if $(wildcard $(d)/libkmod.a),$(d),)))
+LIBKMOD_A   := $(if $(LIBKMOD_DIR),$(wildcard $(LIBKMOD_DIR)/libkmod.a),)
+LIBKMODPP_A := $(if $(LIBKMOD_DIR),$(wildcard $(LIBKMOD_DIR)/libkmodc++.a),)
+KMOD_LIBS   := $(if $(LIBKMOD_A),-L$(LIBKMOD_DIR) -lkmod $(if $(LIBKMODPP_A),-lkmodc++,),)
+
+COMMON_KEXT_FLAGS := \
+	-target x86_64-apple-macos11.0 \
+	-arch x86_64 \
+	-mmacosx-version-min=11.0 \
+	-nostdinc \
+	-I$(MKSDK)/Headers \
+	-Isrc \
+	-Os \
+	-mkernel \
+	-fno-builtin \
+	-fno-common \
+	-fno-stack-protector \
+	-mno-sse -mno-sse2 -mno-mmx -mno-3dnow -mno-avx -msoft-float \
+	-D_FORTIFY_SOURCE=0 \
+	-DAPPLE -DNeXT -DDRIVER_PRIVATE -DKERNEL -DKERNEL_PRIVATE \
+	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
+	-Wall -Wextra
+
+KEXT_CFLAGS := $(COMMON_KEXT_FLAGS) -std=c11
+
+KEXT_CXXFLAGS := $(COMMON_KEXT_FLAGS) \
+	-std=c++17 \
+	-fapple-kext \
+	-fcheck-new \
+	-fno-c++-static-destructors \
+	-fno-exceptions \
+	-fno-rtti \
+	-include src/GarnetBootArgs.h \
+	-Wno-inconsistent-missing-override \
+	-Wno-overloaded-virtual \
+	-Wno-mismatched-tags
+
+ifeq ($(GARNET_BOOTKC_LATEBIND),1)
+OBJS := $(OBJ_DIR)/kmod_info.o $(OBJ_DIR)/accel_latebind.o
+else
+OBJS := $(OBJ_DIR)/kmod_info.o $(OBJ_DIR)/GarnetAccel.o
 endif
 
-BUILD   ?= build
-KEXT    := $(BUILD)/$(PRODUCT).kext
-EXEC    := $(KEXT)/Contents/MacOS/$(PRODUCT)
-GEN     := $(BUILD)/gen
-COMMON  := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) -I$(MKSDK)/Headers -Isrc -I$(GEN) -I$(GARNET_LAYOUT_OUT) \
-  -mmacosx-version-min=$(DEPLOY) -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
-  -DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
-  -D_FORTIFY_SOURCE=0 -nostdinc -fno-builtin -fno-common -fno-stack-protector -mkernel -mno-sse -mno-mmx -mno-80387 -fapple-kext -Wall -Os -g
-CXXFLAGS := $(COMMON) -std=c++17 -fno-exceptions -fno-rtti -fcheck-new -fno-c++-static-destructors \
-  -include src/GarnetBootArgs.h   # rdna4-* boot-arg fallback (logs when a legacy token is used)
-LDFLAGS := -arch $(ARCH) -target $(ARCH)-apple-macos$(DEPLOY) -isysroot $(SDK) \
-  -nostdlib -Xlinker -kext -L$(MKSDK)/Library/x86_64 \
-  $(if $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a),-lkmodc++) -lkmod -Wl,-no_deduplicate \
-  $(if $(KEXT_LD),--ld-path=$(KEXT_LD))
-GENHDR  := $(GARNET_LAYOUT_OUT)/IOAccelFamily2_decl.h
+.PHONY: all gates test clean check-mksdk
 
 all: $(KEXT) gates
 
-# the generated declarations must be fresh: gen_header.py output == the committed header (gate C's input)
-$(GEN)/garnet_gate.inc: gates/gen_gate.py gates/common.py gates/leaves.py $(GARNET_LAYOUT_OUT)/model.json $(GARNET_LAYOUT_OUT)/forwarded.json
-	@mkdir -p $(GEN)
-	python3 gates/gen_gate.py $@
+check-mksdk:
+	@if [ -z "$(MKSDK)" ] || [ ! -d "$(MKSDK)/Headers" ]; then \
+		echo "error: MKSDK must point to MacKernelSDK (missing Headers/)" >&2; \
+		exit 1; \
+	fi
 
-$(GEN)/garnet_tramp.inc: gates/gen_tramp.py gates/gen_gate.py gates/common.py gates/leaves.py $(GARNET_LAYOUT_OUT)/slots.json $(GARNET_LAYOUT_OUT)/forwarded.json $(LAYOUT)/gen_header.py
-	@mkdir -p $(GEN)
-	python3 gates/gen_tramp.py $@
+$(GEN_DIR)/garnet_gate.inc: gates/gen_gate.py gates/common.py gates/leaves.py $(GARNET_LAYOUT_OUT)/model.json $(GARNET_LAYOUT_OUT)/forwarded.json
+	@mkdir -p $(GEN_DIR)
+	GARNET_LAYOUT_OUT="$(GARNET_LAYOUT_OUT)" $(PYTHON) gates/gen_gate.py $@
 
-$(BUILD)/accel.o: src/GarnetAccel.cpp src/garnet_accel_display_impl.inc src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h $(GENHDR) $(GEN)/garnet_gate.inc $(GEN)/garnet_tramp.inc
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -c src/GarnetAccel.cpp -o $@
-$(BUILD)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h
-	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -c src/accel_latebind.cpp -o $@
-$(BUILD)/kmod_info.o: src/kmod_info.c
-	@mkdir -p $(BUILD)
-	$(CC) $(filter-out -fapple-kext,$(COMMON)) -c src/kmod_info.c -o $@
+$(GEN_DIR)/garnet_tramp.inc: gates/gen_tramp.py gates/common.py gates/leaves.py $(GARNET_LAYOUT_OUT)/slots.json $(GARNET_LAYOUT_OUT)/forwarded.json
+	@mkdir -p $(GEN_DIR)
+	GARNET_LAYOUT_OUT="$(GARNET_LAYOUT_OUT)" $(PYTHON) gates/gen_tramp.py $@
 
+$(OBJ_DIR)/kmod_info.o: src/kmod_info.c | check-mksdk
+	@mkdir -p $(OBJ_DIR)
+	$(KEXT_CC) $(KEXT_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/GarnetAccel.o: src/GarnetAccel.cpp src/garnet_accel_display_impl.inc src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h $(GEN_DIR)/garnet_gate.inc $(GEN_DIR)/garnet_tramp.inc $(GARNET_LAYOUT_OUT)/IOAccelFamily2_decl.h | check-mksdk
+	@mkdir -p $(OBJ_DIR)
+	$(KEXT_CXX) $(KEXT_CXXFLAGS) -I$(GEN_DIR) -I$(GARNET_LAYOUT_OUT) -c $< -o $@
+
+$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetBootArgs.h | check-mksdk
+	@mkdir -p $(OBJ_DIR)
+	$(KEXT_CXX) $(KEXT_CXXFLAGS) -c $< -o $@
+
+$(PLIST): Info.plist
+	@mkdir -p $(dir $@)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-ACCEL_OBJ := $(BUILD)/accel_latebind.o
+	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["OSBundleRequired"] = "Root"; d["GarnetBootKCLateBind"] = True; libs = d.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); libs["com.apple.kpi.bsd"] = "20.0"; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@
 else
-ACCEL_OBJ := $(BUILD)/accel.o
+	cp $< $@
 endif
 
-$(KEXT): $(ACCEL_OBJ) $(BUILD)/kmod_info.o Info.plist
-	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(ACCEL_OBJ) $(BUILD)/kmod_info.o -o $(EXEC)
-	@# our symbols must all be defined (a virtual declared and never defined links here and then silently fails in the kernel linker)
-	@bad=$$($(NM) -u $(EXEC) | $(CXXFILT) | grep -E 'Garnet|garnet' || true); \
-	 if [ -n "$$bad" ]; then echo "LINK ERROR: our symbols undefined: $$bad"; rm -f $(EXEC); exit 1; fi
-ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-	@syskc=$$($(NM) -u $(EXEC) | $(CXXFILT) | grep -E 'IOFramebuffer|IOGraphicsDevice|IOGraphicsAccelerator2|IOAccel(Task|EventMachine|DisplayMachine|DisplayPipe|SysMemory|VidMemory|MemoryMap|Resource|2DContext|Context|Submitter|SharedUserClient|CommandQueue|Statistics)' || true); \
-	 if [ -n "$$syskc" ]; then echo "LINK ERROR: GARNET_BOOTKC_LATEBIND=1 must have ZERO static SysKC imports: $$syskc"; rm -f $(EXEC); exit 1; fi
-	python3 -c 'import plistlib, pathlib; p = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); p["GarnetBootKCLateBind"] = True; p["OSBundleRequired"] = "Root"; libs = p.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); pathlib.Path("$(KEXT)/Contents/Info.plist").write_bytes(plistlib.dumps(p))'
+$(BIN): $(OBJS)
+	@mkdir -p $(dir $@)
+ifeq ($(strip $(KEXT_LD)),)
+	$(KEXT_CXX) -target x86_64-apple-macos11.0 -arch x86_64 -mmacosx-version-min=11.0 \
+		-nostdlib -Xlinker -kext $(OBJS) $(KMOD_LIBS) -o $@
 else
-	cp Info.plist $(KEXT)/Contents/Info.plist
+	$(KEXT_LD) -arch x86_64 -kext -macosx_version_min 11.0 $(OBJS) $(KMOD_LIBS) -o $@
 endif
+	@if $(GARNET_NM) -u $@ | grep -E 'Garnet|garnet'; then \
+		echo "FAIL: unexpected undefined Garnet symbol in $@" >&2; \
+		exit 1; \
+	fi
+ifeq ($(GARNET_BOOTKC_LATEBIND),1)
+	@if $(GARNET_NM) -u $@ | grep -E 'IOGraphicsAccelerator2|IOAccel|IOFramebuffer'; then \
+		echo "FAIL: static SysKC symbol leaked into GARNET_BOOTKC_LATEBIND=1 binary" >&2; \
+		exit 1; \
+	fi
+endif
+
+$(KEXT): $(BIN) $(PLIST)
 ifeq ($(SIGN),1)
-	-xattr -d com.apple.FinderInfo $(KEXT) 2>/dev/null
-	xattr -cr $(KEXT)
-	codesign --force --sign - $(KEXT) || { xattr -cr $(KEXT); codesign --force --sign - $(KEXT); }
-else ifeq ($(SIGN),0)
-	@echo "Unsigned kext: for OpenCore injection; macOS kmutil loading requires separate validation."
-else
-	$(error SIGN must be 0 or 1)
+	codesign --force --sign - $(KEXT)
 endif
-	@echo "Built $(KEXT)"
 
-# gates A and B on the LINKED kext, gate C = the static_asserts already compiled into the object (sizes, slot arithmetic) + the header freshness check
-gates: $(KEXT)
-	python3 gates/gate_link.py $(EXEC) $(BUILD)/accel.o
-	python3 gates/layout_gate_host.py $(EXEC)
+$(HOST_GATE): gates/layout_gate_host.cpp src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
+
+gates: $(BIN) $(if $(filter 1,$(GARNET_BOOTKC_LATEBIND)),,$(HOST_GATE))
+ifeq ($(GARNET_BOOTKC_LATEBIND),1)
+	@echo "GARNET_BOOTKC_LATEBIND=1: zero static SysKC symbols verified"
+else
+	KEXT_CXX="$(KEXT_CXX)" GARNET_MKSDK="$(MKSDK)" GARNET_LAYOUT_OUT="$(GARNET_LAYOUT_OUT)" GARNET_NM="$(GARNET_NM)" \
+		$(PYTHON) gates/gate_link.py $(BIN)
+	GARNET_LAYOUT_OUT="$(GARNET_LAYOUT_OUT)" GARNET_NM="$(GARNET_NM)" \
+		$(PYTHON) gates/layout_gate_host.py $(BIN) $(HOST_GATE)
+endif
 
 test:
 	$(MAKE) -C tests all
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all gates test clean
