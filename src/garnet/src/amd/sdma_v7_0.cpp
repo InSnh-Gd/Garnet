@@ -730,6 +730,151 @@ kern_return_t sdma_srbm_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInsta
     return landed ? kIOReturnSuccess : kIOReturnIOError;
 }
 
+uint32_t sdma_active_engine_count(const DeviceContext &dev) {
+    return sdma_active_instance_count(dev);
+}
+
+bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword) {
+    if (!sdma_doorbell_ready(dev, doorbell_dword, nullptr)) return false;
+    const DoorbellIndex &idx = dev.doorbell.index;
+    const uint32_t winStart = sdma_nbif_doorbell_range_offset(idx);
+    const uint32_t winSize  = sdma_nbif_doorbell_range_size(idx);
+    if (winSize < 2u || doorbell_dword < winStart || (doorbell_dword - winStart) + 2u > winSize) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < kSDMAInstanceCount; ++i) {
+        if (doorbell_dword == (idx.sdma_engine[i] << 1)) return false;
+    }
+    return true;
+}
+
+kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
+                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg) {
+    if (dev.graphicsPowerQuarantined()) return kIOReturnNotReady;
+    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
+    if (instance >= sdma_active_instance_count(dev) || queue_idx == 0u || queue_idx > 2u) {
+        return kIOReturnBadArgument;
+    }
+    if (!cfg.privileged) {
+        if (cfg.vmid == 0u || cfg.vmid > 15u) return kIOReturnBadArgument;
+    } else if (cfg.vmid > 15u) {
+        return kIOReturnBadArgument;
+    }
+    if (cfg.ring_size_dwords < 4096u || cfg.ring_size_dwords > 65536u ||
+        (cfg.ring_size_dwords & (cfg.ring_size_dwords - 1u)) != 0u) {
+        return kIOReturnBadArgument;
+    }
+    if (cfg.ring_gpu_va == 0ull || (cfg.ring_gpu_va & 0xFFull) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    if (cfg.rptr_gpu_addr == 0ull || (cfg.rptr_gpu_addr & 7ull) != 0ull ||
+        cfg.wptr_poll_gpu_addr == 0ull || (cfg.wptr_poll_gpu_addr & 7ull) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    if (!sdma_ext_doorbell_in_nbif_range(dev, cfg.doorbell_dword)) {
+        return kIOReturnNotReady;
+    }
+
+    const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
+    const SDMARegOffsets &t = sdma_regs(dev);
+    auto qreg = [&](uint32_t r) { return sdma_reg_offset(dev, instance, r + qStride); };
+
+    if (RREG32(dev, qreg(t.QUEUE0_RB_CNTL)) == UINT32_MAX) return kIOReturnIOError;
+
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_IB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI), 0u);
+
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_POLL_ADDR_LO), static_cast<uint32_t>(cfg.wptr_poll_gpu_addr));
+    WREG32(dev, qreg(t.QUEUE0_RB_WPTR_POLL_ADDR_HI), static_cast<uint32_t>(cfg.wptr_poll_gpu_addr >> 32));
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR_ADDR_HI), static_cast<uint32_t>(cfg.rptr_gpu_addr >> 32));
+    WREG32(dev, qreg(t.QUEUE0_RB_RPTR_ADDR_LO), static_cast<uint32_t>(cfg.rptr_gpu_addr & 0xFFFFFFFCull));
+
+    WREG32(dev, qreg(t.QUEUE0_RB_BASE),    static_cast<uint32_t>(cfg.ring_gpu_va >> 8));
+    WREG32(dev, qreg(t.QUEUE0_RB_BASE_HI), static_cast<uint32_t>(cfg.ring_gpu_va >> 40));
+
+    uint32_t db = 0u;
+    db = REG_SET_FIELD(db, SDMA0_SDMA_QUEUE0_DOORBELL, ENABLE, 1);
+    uint32_t dbOff = 0u;
+    dbOff = REG_SET_FIELD(dbOff, SDMA0_SDMA_QUEUE0_DOORBELL_OFFSET, OFFSET, cfg.doorbell_dword);
+    WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 1u);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL), db);
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL_OFFSET), dbOff);
+    WREG32(dev, qreg(t.QUEUE0_MINOR_PTR_UPDATE), 0u);
+
+    uint32_t rbCntl = 0u;
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_SIZE, order_base_2_u32(cfg.ring_size_dwords));
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV, cfg.privileged ? 1u : 0u);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID, cfg.vmid);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1u);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0u);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1u);
+    rbCntl = REG_SET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE, 1u);
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), rbCntl);
+
+    uint32_t ibCntl = 0u;
+    ibCntl = REG_SET_FIELD(ibCntl, SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE, cfg.enable_ib ? 1u : 0u);
+    WREG32(dev, qreg(t.QUEUE0_IB_CNTL), ibCntl);
+    return kIOReturnSuccess;
+}
+
+kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance,
+                                     uint32_t queue_idx, uint64_t timeout_us) {
+    if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
+    if (instance >= kSDMAInstanceCount || queue_idx == 0u || queue_idx > 2u) {
+        return kIOReturnBadArgument;
+    }
+
+    const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
+    const SDMARegOffsets &t = sdma_regs(dev);
+    auto qreg = [&](uint32_t r) { return sdma_reg_offset(dev, instance, r + qStride); };
+
+    if (RREG32(dev, qreg(t.QUEUE0_RB_CNTL)) == UINT32_MAX) return kIOReturnIOError;
+
+    // Stop accepting new doorbell writes before draining pending packets.
+    WREG32(dev, qreg(t.QUEUE0_DOORBELL), 0u);
+
+    bool drained = false;
+    uint64_t elapsed = 0;
+    while (true) {
+        const uint32_t rptrLo = RREG32(dev, qreg(t.QUEUE0_RB_RPTR));
+        const uint32_t rptrHi = RREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI));
+        const uint32_t wptrLo = RREG32(dev, qreg(t.QUEUE0_RB_WPTR));
+        const uint32_t wptrHi = RREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI));
+        if (rptrLo == UINT32_MAX || wptrLo == UINT32_MAX) return kIOReturnIOError;
+        if (rptrLo == wptrLo && rptrHi == wptrHi) {
+            drained = true;
+            break;
+        }
+        if (elapsed >= timeout_us) break;
+        if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
+        else                 { IOSleep(1);  elapsed += 1000u; }
+    }
+
+    WREG32(dev, qreg(t.QUEUE0_IB_CNTL), 0u);
+    WREG32(dev, qreg(t.QUEUE0_RB_CNTL), 0u);
+    return drained ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+kern_return_t sdma_ext_queue_kick_doorbell(const DeviceContext &dev, uint32_t doorbell_dword,
+                                           uint64_t wptr_bytes) {
+    if (dev.graphicsPowerQuarantined()) return kIOReturnNotReady;
+    uint64_t dbOff = 0;
+    if (!sdma_doorbell_ready(dev, doorbell_dword, &dbOff) ||
+        !sdma_ext_doorbell_in_nbif_range(dev, doorbell_dword)) {
+        return kIOReturnNotReady;
+    }
+    amdgpu_hdp_flush(dev);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    WDOORBELL64(dev, dbOff, wptr_bytes);
+    smu_idle_dpm_note_activity(false, false);
+    return kIOReturnSuccess;
+}
+
 void sdma_log_status(const DeviceContext &dev, uint32_t instance) {
     if (!dev.ip.isResolved(IPBlock::GC)) return;
     const SDMARegOffsets &t = sdma_regs(dev);

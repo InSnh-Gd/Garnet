@@ -209,6 +209,8 @@ inline const SDMARegOffsets &sdma_regs(const DeviceContext &dev) {
 #define SDMA0_SDMA_QUEUE0_RB_CNTL__RPTR_WRITEBACK_ENABLE_MASK   0x00001000u
 #define SDMA0_SDMA_QUEUE0_RB_CNTL__RB_PRIV__SHIFT               0x17
 #define SDMA0_SDMA_QUEUE0_RB_CNTL__RB_PRIV_MASK                 0x00800000u
+#define SDMA0_SDMA_QUEUE0_RB_CNTL__RB_VMID__SHIFT               0x18
+#define SDMA0_SDMA_QUEUE0_RB_CNTL__RB_VMID_MASK                 0x0F000000u
 
 #define SDMA0_SDMA_QUEUE0_IB_CNTL__IB_ENABLE__SHIFT             0x0
 #define SDMA0_SDMA_QUEUE0_IB_CNTL__IB_ENABLE_MASK               0x00000001u
@@ -363,6 +365,26 @@ kern_return_t sdma_q1_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInstanc
 kern_return_t sdma_qn_self_test(DeviceContext &dev, GMCContext &gmc, SDMAContext &sdma);
 kern_return_t sdma_srbm_self_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                   SDMASRBMTestResult *out);
+
+struct SDMAExtQueueConfig {
+    uint64_t ring_gpu_va;
+    uint32_t ring_size_dwords;
+    uint64_t rptr_gpu_addr;
+    uint64_t wptr_poll_gpu_addr;
+    uint32_t doorbell_dword;
+    uint32_t vmid;
+    bool     privileged;
+    bool     enable_ib;
+};
+
+uint32_t sdma_active_engine_count(const DeviceContext &dev);
+bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword);
+kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
+                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg);
+kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance,
+                                     uint32_t queue_idx, uint64_t timeout_us);
+kern_return_t sdma_ext_queue_kick_doorbell(const DeviceContext &dev, uint32_t doorbell_dword,
+                                           uint64_t wptr_bytes);
 
 void sdma_log_status(const DeviceContext &dev, uint32_t instance);
 kern_return_t sdma_init_full(DeviceContext &dev, PSPContext &psp, GMCContext &gmc, SDMAContext &sdma);

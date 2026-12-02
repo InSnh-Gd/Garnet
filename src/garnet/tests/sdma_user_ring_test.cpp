@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Host ASan+UBSan regression suite for User-Space SDMA Transfer Rings & Cross-Queue Async DMA.
+
+#include "sdma_user_ring.hpp"
+#include "nbif_v6_3_1.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace amdgpu;
+using namespace amdgpu::sdma_user;
+
+namespace amdgpu {
+void rdna4_logf(const char *, ...) {}
+void smu_idle_dpm_note_activity(bool, bool) {}
+
+static uint64_t gFakeSysmemBus = 0x200000000ull;
+
+kern_return_t sysmem_alloc(SysMem &out, size_t size, size_t align) {
+    (void)align;
+    void *p = std::calloc(1, size);
+    if (!p) return kIOReturnNoMemory;
+    out.cpu = p;
+    out.bus = gFakeSysmemBus;
+    out.size = size;
+    gFakeSysmemBus += (size + 0xFFFull) & ~0xFFFull;
+    return kIOReturnSuccess;
+}
+
+void sysmem_free(SysMem &m) {
+    if (m.cpu) {
+        std::free(m.cpu);
+        m.cpu = nullptr;
+    }
+    m.bus = 0;
+    m.size = 0;
+}
+
+kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t busAddr,
+                                size_t, uint64_t *outGpuVa) {
+    if (outGpuVa) *outGpuVa = busAddr;
+    return kIOReturnSuccess;
+}
+} // namespace amdgpu
+
+static int gChecks = 0;
+static int gFailures = 0;
+
+static void check(bool cond, const char *desc) {
+    ++gChecks;
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", desc);
+        ++gFailures;
+    }
+}
+
+struct TestRig {
+    static constexpr uint32_t kBar0Bytes = 2u * 1024u * 1024u;
+    static constexpr uint32_t kBar2Bytes = 16u * 1024u;
+    static constexpr uint32_t kFlushReg  = 0x0FE0u;
+
+    std::vector<uint32_t> regs;
+    std::vector<uint8_t> bar0;
+    std::vector<uint8_t> bar2;
+    DeviceContext dev {};
+    GMCContext gmc {};
+    SDMAContext sdma {};
+    uint32_t fakeWb[kSDMAWBPageBytes / 4u] {};
+
+    void setup(uint8_t gcMaj, uint8_t gcMin, uint8_t gcRev, uint32_t numEngines) {
+        regs.assign(0x10000u, 0u);
+        bar0.assign(kBar0Bytes, 0u);
+        bar2.assign(kBar2Bytes, 0u);
+        dev = DeviceContext{};
+        sdma = SDMAContext{};
+
+        dev.rmmio = regs.data();
+        dev.rmmioSize = regs.size() * sizeof(uint32_t);
+        dev.bar0 = bar0.data();
+        dev.bar0Size = bar0.size();
+        dev.bar2 = bar2.data();
+        dev.bar2Size = bar2.size();
+        dev.vramSizeBytes = kBar0Bytes;
+        dev.vramLimit = kBar0Bytes;
+        dev.vramMcBase = 0x8000000000ull;
+
+        dev.ip.version[static_cast<int>(IPBlock::GC)] = { gcMaj, gcMin, gcRev };
+        dev.ip.version[static_cast<int>(IPBlock::NBIO)] = { 6u, 3u, 1u };
+        dev.ip.setBase(IPBlock::GC, 0, 0x1000u);
+        dev.ip.setBase(IPBlock::GC, 1, 0x2000u);
+        dev.ip.setBase(IPBlock::NBIO, 2, 0x100u);
+        if (numEngines >= 2u) {
+            dev.ip.setBase(IPBlock::SDMA1, 0, 0x1600u);
+        }
+        regs[0x100u + NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL] = kFlushReg * 4u;
+
+        // soc24 doorbell map matching amdgpu_doorbell.cpp.
+        dev.doorbell.index.sdma_engine[0] = 0x100u;
+        dev.doorbell.index.sdma_engine[1] = 0x10Au;
+        dev.doorbell.index.sdma_doorbell_range = 20u;
+
+        gmc.vram_start = dev.vramMcBase;
+        gmc.vram_alloc.init(dev.vramMcBase, kBar0Bytes);
+
+        for (uint32_t i = 0u; i < kSDMAInstanceCount; ++i) {
+            sdma.instance_present[i] = (i < numEngines);
+            sdma.instance[i].instance = i;
+            sdma.instance[i].inited = (i < numEngines);
+            sdma.instance[i].enabled = (i < numEngines);
+            sdma.instance[i].wb_cpu = fakeWb;
+            sdma.instance[i].doorbell_index = dev.doorbell.index.sdma_engine[i] << 1;
+        }
+    }
+
+    uint32_t qreg(uint32_t instance, uint32_t queue, uint32_t reg) const {
+        return sdma_reg_offset(dev, instance, reg + queue * kSDMA_QUEUE_STRIDE);
+    }
+
+    uint32_t ringDword(const SdmaSlotRuntime &rt, uint64_t dwIdx) const {
+        const uint32_t slot = static_cast<uint32_t>(dwIdx & rt.ring_ptr_mask);
+        uint32_t v = 0u;
+        std::memcpy(&v, bar0.data() + rt.ring_vram_off + static_cast<uint64_t>(slot) * 4ull, 4u);
+        return v;
+    }
+
+    uint64_t readDoorbell64(uint32_t dbDword) const {
+        uint64_t v = 0ull;
+        std::memcpy(&v, bar2.data() + static_cast<uint64_t>(dbDword) * 4ull, 8u);
+        return v;
+    }
+};
+
+static void test_multi_sku_slot_gating() {
+    check(garnet_sdma_engine_count_for_sku(0x0c0000u, false) == 1u,
+          "Navi 44 (GC 12.0.0) reports 1 SDMA engine");
+    check(garnet_sdma_engine_count_for_sku(0x0c0001u, true) == 2u,
+          "Navi 48 (GC 12.0.1) reports 2 SDMA engines");
+    check(garnet_sdma_engine_count_for_sku(0x0b0000u, false) == 0u,
+          "Unknown GC without SDMA1 fails closed to 0 engines");
+
+    check(garnet_sdma_max_user_slots(0x0c0000u, 1u) == 2u,
+          "Navi 44 exposes 2 extra SDMA queues (SDMA0 Q1/Q2)");
+    check(garnet_sdma_max_user_slots(0x0c0001u, 2u) == 4u,
+          "Navi 48 exposes 4 extra SDMA queues (SDMA0/1 Q1/Q2)");
+    check(garnet_sdma_max_user_slots(0x0c0001u, 0u) == 0u,
+          "Zero present SDMA engines fails closed to 0 slots");
+
+    // Hardware manager Navi 44 (2 slots) vs Navi 48 (4 slots).
+    TestRig rig44;
+    rig44.setup(12u, 0u, 0u, 1u);
+    SdmaUserRingManager mgr44;
+    check(mgr44.init(rig44.dev, rig44.sdma) == kIOReturnSuccess, "Navi 44 manager init succeeds");
+    check(mgr44.activeSlots() == 2u, "Navi 44 manager exposes exactly 2 slots");
+
+    garnet_sdma_query_out q44{};
+    check(mgr44.queryCaps(rig44.dev, &q44) == kIOReturnSuccess &&
+          q44.sdma_instances == 1u && q44.num_queues == 2u && q44.sdma_ip_version == 0x070000u,
+          "Navi 44 queryCaps reports 1 engine, 2 queues, SDMA 7.0.0");
+
+    garnet_sdma_ring_alloc_in ain{};
+    ain.abi = RDNA4N_ABI_VERSION;
+    ain.ring_size_bytes = 16384u;
+    ain.preferred_slot = GARNET_SDMA_SLOT_ANY;
+    ain.flags = GARNET_SDMA_RING_F_DIRECT_USER;
+
+    garnet_sdma_ring_alloc_out aout[3]{};
+    check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[0]) == kIOReturnSuccess,
+          "Navi 44 leases slot 0 (SDMA0 Q1)");
+    check(aout[0].slot_index == 0u && aout[0].sdma_instance == 0u && aout[0].sdma_queue == 1u &&
+          aout[0].doorbell_dword_index == 0x202u && aout[0].vmid == 2u,
+          "Navi 44 slot 0 metadata matches SDMA0 Q1 db=0x202");
+    check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[1]) == kIOReturnSuccess,
+          "Navi 44 leases slot 1 (SDMA0 Q2)");
+    check(aout[1].slot_index == 1u && aout[1].sdma_instance == 0u && aout[1].sdma_queue == 2u &&
+          aout[1].doorbell_dword_index == 0x204u,
+          "Navi 44 slot 1 metadata matches SDMA0 Q2 db=0x204");
+    check(mgr44.allocUserRing(rig44.dev, rig44.gmc, 0x101ull, 2u, ain, &aout[2]) == kSdmaKrNoResources,
+          "Navi 44 rejects 3rd lease with kSdmaKrNoResources");
+    mgr44.shutdown(rig44.dev, rig44.gmc);
+
+    TestRig rig48;
+    rig48.setup(12u, 0u, 1u, 2u);
+    SdmaUserRingManager mgr48;
+    check(mgr48.init(rig48.dev, rig48.sdma) == kIOReturnSuccess, "Navi 48 manager init succeeds");
+    check(mgr48.activeSlots() == 4u, "Navi 48 manager exposes 4 slots");
+
+    garnet_sdma_query_out q48{};
+    check(mgr48.queryCaps(rig48.dev, &q48) == kIOReturnSuccess &&
+          q48.sdma_instances == 2u && q48.num_queues == 4u && q48.sdma_ip_version == 0x070001u,
+          "Navi 48 queryCaps reports 2 engines, 4 queues, SDMA 7.0.1");
+
+    const uint32_t expectedDb[4] = { 0x202u, 0x204u, 0x216u, 0x218u };
+    const uint32_t expectedInst[4] = { 0u, 0u, 1u, 1u };
+    const uint32_t expectedQ[4] = { 1u, 2u, 1u, 2u };
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        garnet_sdma_ring_alloc_out out{};
+        check(mgr48.allocUserRing(rig48.dev, rig48.gmc, 0x200ull + s, s + 1u, ain, &out) == kIOReturnSuccess,
+              "Navi 48 leases all 4 extra slots");
+        check(out.slot_index == s && out.sdma_instance == expectedInst[s] &&
+              out.sdma_queue == expectedQ[s] && out.doorbell_dword_index == expectedDb[s],
+              "Navi 48 slot hardware mapping matches kSDMAExtSlots[]");
+        const uint64_t expectedByte = static_cast<uint64_t>(expectedDb[s]) * 4ull;
+        check(out.doorbell_bar2_page_offset == (expectedByte & ~0xFFFull) &&
+              out.doorbell_page_in_offset == (expectedByte & 0xFFFull) &&
+              out.wb_rptr_offset == GARNET_SDMA_WB_RPTR_OFFSET &&
+              out.wb_wptr_offset == GARNET_SDMA_WB_WPTR_OFFSET &&
+              out.wb_fence_offset == GARNET_SDMA_WB_FENCE_OFFSET &&
+              out.wb_timestamp_offset == GARNET_SDMA_WB_TIMESTAMP_OFFSET,
+              "Navi 48 direct-user ring exports single-page BAR2 doorbell and WB layout");
+    }
+    garnet_sdma_ring_alloc_out extra{};
+    check(mgr48.allocUserRing(rig48.dev, rig48.gmc, 0x299ull, 5u, ain, &extra) == kSdmaKrNoResources,
+          "Navi 48 rejects 5th lease");
+    mgr48.shutdown(rig48.dev, rig48.gmc);
+}
+
+static void test_privilege_vmid_session_and_bounds() {
+    TestRig rig;
+    rig.setup(12u, 0u, 1u, 2u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "init for privilege/bounds checks");
+
+    garnet_sdma_ring_alloc_in in{};
+    in.abi = RDNA4N_ABI_VERSION;
+    in.ring_size_bytes = 32768u;
+    in.preferred_slot = 0u;
+    in.flags = GARNET_SDMA_RING_F_DIRECT_USER;
+    garnet_sdma_ring_alloc_out out{};
+
+    // VMID 0 and >15 must fail closed.
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 0u, in, &out) == kSdmaKrNotPrivileged,
+          "VMID 0 is refused for user SDMA ring");
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 16u, in, &out) == kSdmaKrNotPrivileged,
+          "VMID 16 is refused for user SDMA ring");
+
+    // Non-power-of-2 and out-of-range ring sizes.
+    in.ring_size_bytes = 24576u;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          "non-power-of-2 ring size refused");
+    in.ring_size_bytes = 8192u;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          "sub-16 KiB ring size refused");
+    in.ring_size_bytes = 512u * 1024u;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          ">256 KiB ring size refused");
+
+    // Unaligned and non-canonical GPU VA refused.
+    in.ring_size_bytes = 32768u;
+    in.ring_gpu_va = 0x100080ull;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          "unaligned ring GPU VA refused");
+    in.ring_gpu_va = 0x0000800000000000ull;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x111ull, 3u, in, &out) == kIOReturnBadArgument,
+          "non-canonical ring GPU VA refused");
+    in.ring_gpu_va = 0ull;
+
+    // Session token 0 refused.
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0ull, 3u, in, &out) == kSdmaKrNotPermitted,
+          "zero session token refused");
+
+    // Valid lease on VMID 7: verify hardware registers enforce RB_PRIV=0, RB_VMID=7, IB_ENABLE=1.
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0xA11CEull, 7u, in, &out) == kIOReturnSuccess,
+          "valid VMID 7 direct user ring succeeds");
+    const SDMARegOffsets &t = sdma_regs(rig.dev);
+    const uint32_t rbCntl = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)];
+    const uint32_t ibCntl = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_IB_CNTL)];
+    const uint32_t dbReg  = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL)];
+    const uint32_t dbOff  = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL_OFFSET)];
+    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 0u,
+          "user SDMA queue enforces RB_PRIV=0");
+    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 7u,
+          "user SDMA queue programs RB_VMID=7");
+    check(REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE) == 1u &&
+          REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE) == 1u &&
+          REG_GET_FIELD(rbCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE) == 1u,
+          "user SDMA queue enables RB, RPTR writeback, and MCU WPTR poll");
+    check(REG_GET_FIELD(ibCntl, SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE) == 1u,
+          "user SDMA queue sets IB_ENABLE=1");
+    check(REG_GET_FIELD(dbReg, SDMA0_SDMA_QUEUE0_DOORBELL, ENABLE) == 1u &&
+          REG_GET_FIELD(dbOff, SDMA0_SDMA_QUEUE0_DOORBELL_OFFSET, OFFSET) == 0x202u,
+          "user SDMA queue programs BAR2 doorbell 0x202");
+
+    // Foreign session cannot free slot 0.
+    check(mgr.freeUserRing(rig.dev, rig.gmc, 0xB0Bull, 0u) == kSdmaKrNotPermitted,
+          "foreign session cannot release another session's ring");
+    check(mgr.poolState().slots[0].leased, "slot 0 remains leased after foreign free attempt");
+
+    // Second session leases slot 1; releasing session A frees ONLY slot 0.
+    in.preferred_slot = 1u;
+    garnet_sdma_ring_alloc_out outB{};
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0xB0Bull, 8u, in, &outB) == kIOReturnSuccess,
+          "session B leases slot 1");
+    mgr.releaseSession(rig.dev, rig.gmc, 0xA11CEull);
+    check(!mgr.poolState().slots[0].leased && mgr.poolState().slots[1].leased,
+          "per-session teardown releases only owning session's slots");
+    check(rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)] == 0u &&
+          rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL)] == 0u,
+          "released slot disables RB_CNTL and DOORBELL in HW");
+
+    // Out-of-range BAR2 doorbell rejected fail-closed.
+    rig.dev.bar2Size = 0x800u; // Below 0x202 * 4 = 0x808
+    check(!sdma_ext_doorbell_in_nbif_range(rig.dev, 0x202u),
+          "doorbell beyond BAR2 size rejected");
+    rig.dev.bar2Size = TestRig::kBar2Bytes;
+    check(!sdma_ext_doorbell_in_nbif_range(rig.dev, 0x200u),
+          "Queue 0 doorbell 0x200 rejected for ext-queue use");
+    check(!sdma_ext_doorbell_in_nbif_range(rig.dev, 0x203u),
+          "odd (non-64-bit) doorbell index rejected");
+    check(!sdma_ext_doorbell_in_nbif_range(rig.dev, 0x300u),
+          "doorbell outside NBIF SDMA window rejected");
+
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
+static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
+    TestRig rig;
+    rig.setup(12u, 0u, 1u, 2u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "init for cross-queue async submit");
+
+    CrossQueueFenceMap fmap{};
+    fmap.fence_gpu_addr[GARNET_RING_KIND_GFX]     = 0xF0001080ull;
+    fmap.fence_gpu_addr[GARNET_RING_KIND_COMPUTE] = 0xF0002080ull;
+    fmap.fence_gpu_addr[GARNET_RING_KIND_VCN]     = 0xF0003080ull;
+    fmap.fence_gpu_addr[GARNET_RING_KIND_SDMA]    = 0xF0004080ull;
+    fmap.emitted_by_ring[GARNET_RING_KIND_GFX]     = 10ull;
+    fmap.retired_by_ring[GARNET_RING_KIND_GFX]     = 5ull;
+    fmap.emitted_by_ring[GARNET_RING_KIND_COMPUTE] = 20ull;
+    fmap.retired_by_ring[GARNET_RING_KIND_COMPUTE] = 12ull;
+    fmap.emitted_by_ring[GARNET_RING_KIND_VCN]     = 4ull;
+    fmap.retired_by_ring[GARNET_RING_KIND_VCN]     = 4ull; // Already retired!
+    fmap.user_fence_gpu_va                         = 0x30001000ull;
+
+    rdna4n_cs_ib ib{};
+    ib.va_start = 0x1000000ull;
+    ib.ib_bytes = 64u; // 16 dwords
+    ib.ip_type = GARNET_HW_IP_SDMA;
+
+    garnet_sdma_submit_in req{};
+    req.abi = RDNA4N_ABI_VERSION;
+    req.ctx_id = 3u;
+    req.slot_index = GARNET_SDMA_SLOT_ANY;
+    req.num_ibs = 1u;
+    req.num_waits = 3u;
+    req.flags = GARNET_SDMA_SUBMIT_F_GCR_SYNC | GARNET_SDMA_SUBMIT_F_HAS_FENCE;
+    req.wait_seqnos[0] = 9ull;                              // GFX seq 9 (pending > 5)
+    req.wait_seqnos[1] = 18ull | RDNA4N_SEQ_RING_COMPUTE;   // Compute seq 18 (pending > 12)
+    req.wait_seqnos[2] = 4ull | RDNA4N_SEQ_RING_VCN;        // VCN seq 4 (retired <= 4 -> skipped!)
+
+    garnet_sdma_submit_out sout{};
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, req, &ib, fmap, &sout) == kIOReturnSuccess,
+          "cross-queue async SDMA IB submit succeeds");
+    check(sout.seqno == (GARNET_SEQ_RING_SDMA | 1ull),
+          "emitted seqno is tagged with GARNET_SEQ_RING_SDMA (bit 60)");
+    check((sout.flags & GARNET_SDMA_SUBMIT_OUT_GPU_WAIT) != 0u &&
+          mgr.slotRuntime(sout.slot_index).last_poll_regmem_count == 2u,
+          "emitted exactly 2 GPU-side SDMA_OP_POLL_REGMEM waits (skipped retired VCN dep)");
+
+    // Inspect exact dwords staged into ring VRAM:
+    //   [0..5]   POLL_REGMEM (GFX fence addr, ref=9)
+    //   [6..11]  POLL_REGMEM (Compute fence addr, ref=18)
+    //   [12..16] GCR_REQ (vmid=4)
+    //   [17..22] INDIRECT (va=0x1000000, len_dw-1=15, vmid=4)
+    //   [23..26] FENCE (user fence 0x30001000, val=1)
+    //   [27..30] FENCE (kernel WB fence, val=1)
+    //   [31..32] TRAP
+    const SdmaSlotRuntime &rt = mgr.slotRuntime(sout.slot_index);
+    const uint32_t expectPollHdr = GARNET_SDMA_OP_POLL_REGMEM | (5u << 28) | (1u << 31);
+    check(rig.ringDword(rt, 0) == expectPollHdr &&
+          rig.ringDword(rt, 1) == 0xF0001080u &&
+          rig.ringDword(rt, 2) == 0u &&
+          rig.ringDword(rt, 3) == 9u &&
+          rig.ringDword(rt, 4) == 0xFFFFFFFFu,
+          "GFX->SDMA SDMA_OP_POLL_REGMEM packet matches GFX fence address and ref=9");
+    check(rig.ringDword(rt, 6) == expectPollHdr &&
+          rig.ringDword(rt, 7) == 0xF0002080u &&
+          rig.ringDword(rt, 9) == 18u,
+          "Compute->SDMA SDMA_OP_POLL_REGMEM packet matches Compute fence address and ref=18");
+    check(rig.ringDword(rt, 12) == GARNET_SDMA_OP_GCR_REQ &&
+          rig.ringDword(rt, 14) == 0xC3A10000u &&
+          rig.ringDword(rt, 16) == (4u << 24),
+          "SDMA_OP_GCR_REQ emitted with user VMID=4");
+    check(rig.ringDword(rt, 17) == (GARNET_SDMA_OP_INDIRECT | (4u << 16)) &&
+          rig.ringDword(rt, 18) == 0x01000000u &&
+          rig.ringDword(rt, 20) == 15u,
+          "SDMA_OP_INDIRECT emitted with IB VA, dwords-1=15, and VMID=4");
+    check(rig.ringDword(rt, 23) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
+          rig.ringDword(rt, 24) == 0x30001000u &&
+          rig.ringDword(rt, 26) == 1u,
+          "user SDMA_OP_FENCE emitted before kernel seqno");
+    check(rig.ringDword(rt, 27) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
+          rig.ringDword(rt, 30) == 1u,
+          "kernel seqno SDMA_OP_FENCE emitted with value 1");
+    check(rig.ringDword(rt, 31) == GARNET_SDMA_OP_TRAP &&
+          rig.ringDword(rt, 32) == 3u,
+          "SDMA_OP_TRAP emitted at batch tail");
+    check(sout.wptr_bytes == 33ull * 4ull && rig.readDoorbell64(0x202u) == 33ull * 4ull,
+          "BAR2 doorbell 0x202 kicked with exact 64-bit WPTR byte offset");
+
+    // WaitSeq before fence retires reports busy; once WB fence updates to 1, waitSeq retires!
+    bool busy = false;
+    uint64_t retired = 0ull, emitted = 0ull;
+    check(mgr.waitSeq(rig.dev, sout.seqno, 0u, &busy, &retired, &emitted) == kIOReturnSuccess &&
+          busy && retired == GARNET_SEQ_RING_SDMA && emitted == (GARNET_SEQ_RING_SDMA | 1ull),
+          "waitSeq reports busy while SDMA WB fence is still 0");
+    *reinterpret_cast<volatile uint32_t *>(
+        static_cast<uint8_t *>(rt.wb_cpu) + GARNET_SDMA_WB_FENCE_OFFSET) = 1u;
+    check(mgr.waitSeq(rig.dev, sout.seqno, 0u, &busy, &retired, &emitted) == kIOReturnSuccess &&
+          !busy && retired == (GARNET_SEQ_RING_SDMA | 1ull),
+          "waitSeq retires once SDMA WB fence reaches seqno 1 (SDMA->GFX visibility)");
+
+    // Cycle / self-wait and malformed dependency rejections.
+    garnet_sdma_submit_in badReq = req;
+    badReq.num_waits = 1u;
+    badReq.wait_seqnos[0] = GARNET_SEQ_RING_SDMA | 2ull; // Next unemitted SDMA seqno -> self-wait cycle!
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, badReq, &ib, fmap, &sout) == kIOReturnBadArgument,
+          "self-wait on unemitted SDMA seqno (cycle) rejected");
+
+    badReq.wait_seqnos[0] = 99ull; // Future unemitted GFX seqno (> 10)
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, badReq, &ib, fmap, &sout) == kIOReturnBadArgument,
+          "wait on future unemitted GFX seqno rejected");
+
+    badReq.wait_seqnos[0] = RDNA4N_SEQ_RING_COMPUTE | GARNET_SEQ_RING_SDMA | 1ull; // Multi-tag invalid
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, badReq, &ib, fmap, &sout) == kIOReturnBadArgument,
+          "multi-ring tagged seqno rejected");
+
+    badReq.wait_seqnos[0] = (1ull << 63) | 1ull; // Bit 63 invalid
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, badReq, &ib, fmap, &sout) == kIOReturnBadArgument,
+          "bit-63 seqno rejected");
+
+    badReq.num_waits = GARNET_SDMA_MAX_WAIT_DEPS + 1u;
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, badReq, &ib, fmap, &sout) == kIOReturnBadArgument,
+          "wait dep count > 8 rejected");
+
+    // WPTR wraparound & full-ring backpressure test (4096-dword ring).
+    garnet_sdma_submit_in simpleReq{};
+    simpleReq.abi = RDNA4N_ABI_VERSION;
+    simpleReq.ctx_id = 3u;
+    simpleReq.slot_index = 0u;
+    simpleReq.num_ibs = 1u; // 6 + 4 + 2 = 12 dwords per submit
+    uint32_t okSubmits = 0u;
+    bool hitBackpressure = false;
+    for (uint32_t iter = 0u; iter < 500u; ++iter) {
+        const kern_return_t r = mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u,
+                                                  simpleReq, &ib, fmap, &sout);
+        if (r == kIOReturnNoSpace) {
+            hitBackpressure = true;
+            break;
+        }
+        if (r == kIOReturnSuccess) ++okSubmits;
+    }
+    check(hitBackpressure && okSubmits > 300u,
+          "full-ring backpressure returns kIOReturnNoSpace before overwriting unread packets");
+
+    // Advance RPTR in writeback to trigger wraparound past 4096 dwords!
+    const uint64_t prevWptrDw = mgr.poolState().slots[0].wptr_dw;
+    *reinterpret_cast<volatile uint64_t *>(
+        static_cast<uint8_t *>(rt.wb_cpu) + GARNET_SDMA_WB_RPTR_OFFSET) = prevWptrDw * 4ull;
+    bool wrapOk = true;
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        if (mgr.submitAsyncIb(rig.dev, rig.gmc, 0x555ull, 4u, simpleReq, &ib, fmap, &sout) != kIOReturnSuccess) {
+            wrapOk = false;
+            break;
+        }
+    }
+    check(wrapOk,
+          "advancing RPTR restores ring space and wraps WPTR past ring size cleanly");
+    check(mgr.poolState().slots[0].wptr_dw > rt.ring_size_dwords,
+          "WPTR wrapped past 4096 dwords monotonically");
+
+    // Pure corrupt rptr > wptr check.
+    check(garnet_sdma_ring_free_dwords(100ull, 200ull, 4096u, 32u) == 0u,
+          "corrupt rptr > wptr fails closed with 0 free dwords");
+
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
+static void test_s3_quiesce_resume_and_hang_quarantine() {
+    TestRig rig;
+    rig.setup(12u, 0u, 1u, 2u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "init for S3 + hang tests");
+
+    garnet_sdma_ring_alloc_in in{};
+    in.abi = RDNA4N_ABI_VERSION;
+    in.ring_size_bytes = 16384u;
+    in.preferred_slot = 0u;
+    in.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    garnet_sdma_ring_alloc_out out{};
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out) == kIOReturnSuccess,
+          "lease kernel-async slot 0 before S3");
+
+    // S3 Dekker quiesce & drain.
+    check(mgr.s3QuiesceAndDrain(rig.dev, 50000u) == kIOReturnSuccess && mgr.isS3Quiesced(),
+          "S3 quiesce & drain succeeds when RPTR == WPTR");
+    const SDMARegOffsets &t = sdma_regs(rig.dev);
+    check(rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)] == 0u &&
+          rig.regs[rig.qreg(0u, 1u, t.QUEUE0_IB_CNTL)] == 0u &&
+          rig.regs[rig.qreg(0u, 1u, t.QUEUE0_DOORBELL)] == 0u,
+          "S3 quiesce clears RB_CNTL, IB_CNTL, and DOORBELL");
+
+    // Submissions and allocations refused while S3-quiesced.
+    rdna4n_cs_ib ib{};
+    ib.va_start = 0x2000000ull;
+    ib.ib_bytes = 32u;
+    ib.ip_type = GARNET_HW_IP_SDMA;
+    garnet_sdma_submit_in sreq{};
+    sreq.abi = RDNA4N_ABI_VERSION;
+    sreq.slot_index = 0u;
+    sreq.num_ibs = 1u;
+    garnet_sdma_submit_out sout{};
+    CrossQueueFenceMap fmap{};
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x777ull, 5u, sreq, &ib, fmap, &sout) == kIOReturnNotReady,
+          "async submit refused while S3-quiesced");
+
+    garnet_sdma_ring_alloc_out out2{};
+    in.preferred_slot = 1u;
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out2) == kIOReturnNotReady,
+          "ring alloc refused while S3-quiesced");
+
+    // S3 resume re-programs NBIF + ext-queue hardware with RB_PRIV=0, RB_VMID=5, IB_ENABLE=1.
+    check(mgr.s3ResumeReprogram(rig.dev) == kIOReturnSuccess && !mgr.isS3Quiesced(),
+          "S3 resume re-programs active SDMA ext-queues and clears quiesce");
+    const uint32_t resumedCntl = rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_CNTL)];
+    check(REG_GET_FIELD(resumedCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_ENABLE) == 1u &&
+          REG_GET_FIELD(resumedCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_PRIV) == 0u &&
+          REG_GET_FIELD(resumedCntl, SDMA0_SDMA_QUEUE0_RB_CNTL, RB_VMID) == 5u &&
+          REG_GET_FIELD(rig.regs[rig.qreg(0u, 1u, t.QUEUE0_IB_CNTL)],
+                        SDMA0_SDMA_QUEUE0_IB_CNTL, IB_ENABLE) == 1u,
+          "S3 resume restores RB_ENABLE=1, RB_PRIV=0, RB_VMID=5, IB_ENABLE=1");
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x777ull, 5u, sreq, &ib, fmap, &sout) == kIOReturnSuccess,
+          "async submit resumes cleanly after S3 resume");
+
+    // GPU-hang quarantine: latches permanently, refuses alloc/submit/wait, retains DMA VRAM backing.
+    const uint64_t vramUsedBeforeHang = rig.gmc.vram_alloc.bytes_used();
+    mgr.quarantineOnHang(rig.dev);
+    check(mgr.isQuarantined() && mgr.activeSlots() == 0u,
+          "quarantineOnHang latches quarantined and hides active slots");
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x777ull, 5u, sreq, &ib, fmap, &sout) == kSdmaKrAborted,
+          "quarantined manager rejects async submit with kSdmaKrAborted");
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out2) == kSdmaKrAborted,
+          "quarantined manager rejects ring alloc with kSdmaKrAborted");
+    bool busy = false;
+    check(mgr.waitSeq(rig.dev, sout.seqno, 0u, &busy, nullptr, nullptr) == kSdmaKrAborted,
+          "quarantined manager returns kSdmaKrAborted from waitSeq");
+    check(mgr.s3ResumeReprogram(rig.dev) == kSdmaKrAborted,
+          "quarantined manager refuses S3 resume re-arming");
+
+    // Retain DMA backing on teardown when quarantined (prevent DMA-after-free).
+    mgr.releaseSession(rig.dev, rig.gmc, 0x777ull);
+    check(rig.gmc.vram_alloc.bytes_used() == vramUsedBeforeHang,
+          "quarantined teardown retains ring VRAM allocation to prevent DMA-after-free");
+
+    // Free test-allocated SysMem cleanly for ASan leak checker (only ring VRAM is retained in mock allocator).
+    for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
+        if (mgr.slotRuntime(i).wb_cpu != nullptr) {
+            std::free(mgr.slotRuntime(i).wb_cpu);
+        }
+    }
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
+int main() {
+    test_multi_sku_slot_gating();
+    test_privilege_vmid_session_and_bounds();
+    test_cross_queue_poll_regmem_wraparound_and_cycles();
+    test_s3_quiesce_resume_and_hang_quarantine();
+
+    std::printf("sdma_user_ring_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
+    return gFailures ? 1 : 0;
+}
