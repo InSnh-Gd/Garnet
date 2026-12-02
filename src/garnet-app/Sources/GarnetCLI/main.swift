@@ -50,6 +50,10 @@ struct GarnetCLI {
                 return try cmdWatchdog(rest)
             case "vt-run":
                 try VideoToolboxLaunch.prepare(rest, environment: ProcessInfo.processInfo.environment).execute()
+            case "app-profile":
+                return try cmdAppProfile(rest)
+            case "launch":
+                return try cmdLaunch(rest)
             case "denylist":
                 return try cmdDenylist(rest)
             case "export-pcibarcompat":
@@ -622,6 +626,127 @@ struct GarnetCLI {
         }
     }
 
+    private static func resolveProfileStoreURL(_ storePath: String?) -> URL {
+        if let storePath, !storePath.isEmpty {
+            return URL(fileURLWithPath: storePath).standardizedFileURL
+        }
+        return AppColdCacheConfig.defaultStoreURL()
+    }
+
+    private static func formatProfileSummary(_ p: AppPerformanceProfile) -> String {
+        var flags: [String] = ["async-pso=\(p.asyncPSO ? "on" : "off")"]
+        if p.disableAsyncPrewarm { flags.append("no-async-prewarm=on") }
+        if p.disableGPL { flags.append("no-gpl=on") }
+        if p.disableDiskCache { flags.append("no-disk-cache=on") }
+        let pathSuffix = p.appPath.map { " (\($0))" } ?? ""
+        return "\(p.id) [\(flags.joined(separator: ", "))]\(pathSuffix)"
+    }
+
+    private static func cmdAppProfile(_ args: [String]) throws -> Int32 {
+        let parsed = try AppColdCacheConfig.parseAppProfileCLIArgs(args)
+        switch parsed {
+        case .list(let storePath, let json):
+            let storeURL = resolveProfileStoreURL(storePath)
+            let profiles = try AppColdCacheConfig.load(from: storeURL)
+            if json {
+                try emitJSON(profiles)
+            } else if profiles.isEmpty {
+                print("No per-app performance profiles configured (\(storeURL.path)).")
+            } else {
+                for p in profiles {
+                    print(formatProfileSummary(p))
+                }
+            }
+            return 0
+        case .set(let target, let patch, let storePath, let json):
+            let storeURL = resolveProfileStoreURL(storePath)
+            let res = try AppColdCacheConfig.upsertTarget(target, patch: patch, in: storeURL)
+            if json {
+                try emitJSON(res.profile)
+            } else {
+                print("Saved profile: \(formatProfileSummary(res.profile))")
+                let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: res.profile, baseEnv: [:])
+                if overrides.isEmpty {
+                    print("  Scoped overrides: none (default synchronous rendering)")
+                } else {
+                    let rendered = overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
+                    print("  Scoped overrides: \(rendered)")
+                }
+            }
+            return 0
+        case .remove(let target, let storePath, let json):
+            let storeURL = resolveProfileStoreURL(storePath)
+            let res = try AppColdCacheConfig.remove(target: target, in: storeURL)
+            if json {
+                struct RemoveOut: Encodable {
+                    let removed: Bool
+                    let profiles: [AppPerformanceProfile]
+                }
+                try emitJSON(RemoveOut(removed: res.removed, profiles: res.profiles))
+            } else if res.removed {
+                print("Removed profile for '\(target)'.")
+            } else {
+                print("No profile matched '\(target)'.")
+            }
+            return 0
+        }
+    }
+
+    private static func cmdLaunch(_ args: [String]) throws -> Int32 {
+        let opts = try AppColdCacheConfig.parseLaunchCLIArgs(args)
+        let storeURL = resolveProfileStoreURL(opts.storePath)
+        let plan = try AppColdCacheConfig.prepareLaunch(
+            target: opts.target,
+            extraArgs: opts.extraArgs,
+            forceAsyncPSO: opts.forceAsyncPSO,
+            storeURL: storeURL,
+            baseEnv: ProcessInfo.processInfo.environment
+        )
+        struct LaunchSummaryJSON: Encodable {
+            let targetKind: AppLaunchTargetKind
+            let resolvedTarget: String
+            let executablePath: String
+            let arguments: [String]
+            let overrides: [String: String]
+            let profile: AppPerformanceProfile?
+            let dryRun: Bool
+        }
+        if opts.dryRun {
+            if opts.json {
+                try emitJSON(LaunchSummaryJSON(
+                    targetKind: plan.targetKind,
+                    resolvedTarget: plan.resolvedTarget,
+                    executablePath: plan.executablePath,
+                    arguments: plan.arguments,
+                    overrides: plan.overrides,
+                    profile: plan.profile,
+                    dryRun: true
+                ))
+            } else {
+                let envText = plan.overrides.isEmpty
+                    ? "none (default synchronous rendering)"
+                    : plan.overrides.keys.sorted().map { "\($0)=\(plan.overrides[$0] ?? "")" }.joined(separator: " ")
+                print("Dry-run launch: \(plan.executablePath) \(plan.arguments.joined(separator: " "))")
+                print("  Scoped overrides: \(envText)")
+            }
+            return 0
+        }
+
+        let code = try AppColdCacheConfig.executeLaunch(plan)
+        if opts.json && code == 0 {
+            try emitJSON(LaunchSummaryJSON(
+                targetKind: plan.targetKind,
+                resolvedTarget: plan.resolvedTarget,
+                executablePath: plan.executablePath,
+                arguments: plan.arguments,
+                overrides: plan.overrides,
+                profile: plan.profile,
+                dryRun: false
+            ))
+        }
+        return code
+    }
+
     private static func cmdExportPCIBarCompat(_ args: [String]) throws -> Int32 {
         let parsed = try parse(args, valueFlags: ["--payload", "--out"], boolFlags: ["--json"])
         guard let outPath = parsed.options["--out"] ?? parsed.positional.first else {
@@ -719,6 +844,10 @@ struct GarnetCLI {
           watchdog status [--json]
           watchdog reset
           vt-run -- <command> [args...]
+          app-profile list [--store <path>] [--json]
+          app-profile set <app-or-id> [--async-pso=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
+          app-profile remove <app-or-id> [--store <path>] [--json]
+          launch [--async-pso] [--store <path>] [--dry-run] [--json] <app-or-bundle-id> [-- args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]

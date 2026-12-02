@@ -27,8 +27,11 @@ public enum GarnetPaths {
     public static let garnetTestPath = "/Library/Application Support/Garnet/native/garnettest"
     public static let manifestPath = "/Library/Application Support/Garnet/native/MANIFEST.txt"
     public static let recoveryDaemonPath = "/Library/LaunchDaemons/com.garnet.recovery.plist"
+    public static let nativeTranslateDaemonPath = "/Library/LaunchDaemons/com.garnet.native-translate.plist"
+    public static let nativeTranslateNoInprocPath = "/private/tmp/garnet-noinproc"
     public static let recoveryScriptPath = "/Library/Application Support/Garnet/native/recover-uninstall.sh"
     public static let selfContainedCLIPath = "/Library/Application Support/Garnet/native/garnetctl"
+    public static let userAppProfilesRelPath = "Library/Application Support/Garnet/app-profiles.json"
 
     public static let logsDir = "/Library/Logs/Garnet"
     public static let recoveryLogPath = "/Library/Logs/Garnet/recovery.log"

@@ -2354,6 +2354,50 @@ struct GarnetCoreTestsRunner {
               && fm.isExecutableFile(atPath: upg020Root.appendingPathComponent("usr/local/bin/radv-app").path)
               && postStatus020.vulkanInstalled)
 
+        // End-to-end installer check: legacy auto-launch com.garnet.native-translate.plist is installed on-demand
+        // and never bootstrapped via launchctl on standard ABI v4 installs.
+        let onDemandRoot = tempRoot.appendingPathComponent("sysroot-ondemand-xlate")
+        try fm.createDirectory(at: onDemandRoot, withIntermediateDirectories: true)
+        let onDemandFix = try buildSyntheticKCsAndPayload(root: onDemandRoot, iopciData: iopci)
+        let legacyTranslateXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key><string>com.garnet.native-translate</string>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+        </dict>
+        </plist>
+        """
+        try Data(legacyTranslateXML.utf8).write(to: onDemandFix.payloadDir.appendingPathComponent("com.garnet.native-translate.plist"))
+        try regenerateSHA256SUMS(at: onDemandFix.payloadDir)
+        let onDemandMock = MockCommandRunner()
+        let onDemandEnv = HostEnvironment(
+            sysRoot: onDemandRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: onDemandMock,
+            effectiveUID: 501
+        )
+        let onDemandRes = try SystemDiskInstaller.install(
+            payloadURL: onDemandFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: onDemandEnv
+        )
+        let installedXlateData = try Data(contentsOf: onDemandRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native-translate.plist"))
+        let installedXlateDict = (try? PropertyListSerialization.propertyList(from: installedXlateData, options: [], format: nil)) as? [String: Any]
+        let installedKeepAlive = installedXlateDict?["KeepAlive"] as? [String: Any]
+        let installedPathState = installedKeepAlive?["PathState"] as? [String: Any]
+        let launchctlBootstrapCalled = onDemandMock.calls.contains {
+            $0.exe == "/bin/launchctl" && ($0.args.first == "bootstrap" || $0.args.first == "load")
+        }
+        check("SystemDiskInstaller installs com.garnet.native-translate strictly on-demand without launchctl bootstrap",
+              onDemandRes.executed
+              && (installedXlateDict?["RunAtLoad"] as? Bool) == false
+              && (installedPathState?[GarnetPaths.nativeTranslateNoInprocPath] as? Bool) == true
+              && !launchctlBootstrapCalled)
+
         check("OpenCoreMode displayName uses human-readable labels",
               OpenCoreMode.full.displayName == "Full-BAR (8/16 GiB)"
               && OpenCoreMode.modeSmall.displayName == "256 MiB Small-BAR")
@@ -3241,6 +3285,7 @@ struct GarnetCoreTestsRunner {
             try runDualDisplayTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalReal25G332Checks()
         } catch {
             failed += 1

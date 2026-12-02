@@ -250,6 +250,8 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
+                AppPerformanceSection(model: model)
+
                 Section("Metal Application Denylist") {
                     Text("Desktop Metal apps use Garnet GPU acceleration by default (pass garnet-apps-allowlist=1 for strict allow-list mode) with 3-strike timeout fallback. Add misbehaving apps below; WindowServer and GARNET_ALLOW=1 root tools are always immune. Stored in \(GarnetPaths.denylistPath).")
                         .font(.caption)

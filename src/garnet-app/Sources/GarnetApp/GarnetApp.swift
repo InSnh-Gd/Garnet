@@ -192,6 +192,9 @@ final class GarnetAppModel: ObservableObject {
     @Published var preflight: PreflightReport?
     @Published var runtimeStatus: RuntimeStatusReport?
     @Published var denylistEntries: [DenylistEntry] = []
+    @Published var appProfiles: [AppPerformanceProfile] = []
+    @Published var appProfileMessage: String = ""
+    @Published var appProfileFailed: Bool = false
 
     @Published var installVulkanICD: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
@@ -267,7 +270,7 @@ final class GarnetAppModel: ObservableObject {
         let currentEnv = env
         let pURL = payloadURL
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry]) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -283,7 +286,8 @@ final class GarnetAppModel: ObservableObject {
                 }
                 let st = DiagnosticsManager.collectStatus(env: currentEnv)
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
-                return (vInfo, pErr, pf, st, dl)
+                let ap = (try? AppColdCacheConfig.load()) ?? []
+                return (vInfo, pErr, pf, st, dl, ap)
             }.value
 
             guard let self else { return }
@@ -292,6 +296,7 @@ final class GarnetAppModel: ObservableObject {
             self.preflight = snap.pf
             self.runtimeStatus = snap.st
             self.denylistEntries = snap.dl
+            self.appProfiles = snap.ap
             if let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
@@ -459,6 +464,134 @@ final class GarnetAppModel: ObservableObject {
 
     func clearDenylist() {
         runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: "Clear Denylist")
+    }
+
+    func addAppPerformanceProfile(at appURL: URL) {
+        addAppPerformanceProfile(target: appURL.path)
+    }
+
+    func addAppPerformanceProfile(target: String) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            let res = try AppColdCacheConfig.upsertTarget(clean)
+            appProfiles = res.profiles
+            appProfileFailed = false
+            appProfileMessage = "Saved profile for \(res.profile.displayName) (\(res.profile.id))."
+            appendLog(appProfileMessage)
+        } catch {
+            appProfileFailed = true
+            appProfileMessage = "Failed to save app profile: \(error)"
+            appendLog("ERROR [App Profile]: \(error)")
+        }
+    }
+
+    func updateAppPerformanceProfile(_ profile: AppPerformanceProfile) {
+        do {
+            appProfiles = try AppColdCacheConfig.upsert(profile)
+            appProfileFailed = false
+            let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
+            let summary = overrides.isEmpty
+                ? "default synchronous rendering"
+                : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: ", ")
+            appProfileMessage = "Updated \(profile.displayName): \(summary)"
+            appendLog(appProfileMessage)
+        } catch {
+            appProfileFailed = true
+            appProfileMessage = "Failed to update app profile: \(error)"
+            appendLog("ERROR [App Profile]: \(error)")
+        }
+    }
+
+    func removeAppPerformanceProfile(_ profile: AppPerformanceProfile) {
+        do {
+            let res = try AppColdCacheConfig.remove(target: profile.id)
+            appProfiles = res.profiles
+            appProfileFailed = false
+            appProfileMessage = "Removed profile for \(profile.displayName)."
+            appendLog(appProfileMessage)
+        } catch {
+            appProfileFailed = true
+            appProfileMessage = "Failed to remove app profile: \(error)"
+            appendLog("ERROR [App Profile]: \(error)")
+        }
+    }
+
+    func launchAppPerformanceProfile(_ profile: AppPerformanceProfile) {
+        let baseEnv = ProcessInfo.processInfo.environment
+        let launchEnv = AppColdCacheConfig.launchEnvironment(for: profile, baseEnv: baseEnv)
+        let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: baseEnv)
+        let overrideText = overrides.isEmpty
+            ? "default synchronous rendering"
+            : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
+
+        var bundleURL: URL?
+        if let appPath = profile.appPath {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: appPath, isDirectory: &isDir),
+               isDir.boolValue,
+               FileManager.default.fileExists(atPath: URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Info.plist").path) {
+                bundleURL = URL(fileURLWithPath: appPath)
+            }
+        }
+        if bundleURL == nil, let bid = profile.bundleIdentifier ?? (profile.id.contains(".") ? profile.id : nil) {
+            bundleURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)
+        }
+
+        if let appURL = bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            config.environment = launchEnv
+            let displayName = profile.displayName
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
+                let errText = error?.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let errText {
+                        self.appProfileFailed = true
+                        self.appProfileMessage = "Failed to launch \(displayName): \(errText)"
+                        self.appendLog("ERROR [Launch]: \(self.appProfileMessage)")
+                    } else {
+                        self.appProfileFailed = false
+                        self.appProfileMessage = "Launched \(displayName) (\(overrideText))."
+                        self.appendLog(self.appProfileMessage)
+                    }
+                }
+            }
+            return
+        }
+
+        if let execPath = profile.appPath, FileManager.default.isExecutableFile(atPath: execPath) {
+            let displayName = profile.displayName
+            Task { [weak self] in
+                let errText: String? = await Task.detached {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: execPath)
+                    proc.environment = launchEnv
+                    do {
+                        try proc.run()
+                        return nil
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }.value
+                guard let self else { return }
+                if let errText {
+                    self.appProfileFailed = true
+                    self.appProfileMessage = "Failed to launch \(displayName): \(errText)"
+                    self.appendLog("ERROR [Launch]: \(self.appProfileMessage)")
+                } else {
+                    self.appProfileFailed = false
+                    self.appProfileMessage = "Launched \(displayName) (\(overrideText))."
+                    self.appendLog(self.appProfileMessage)
+                }
+            }
+            return
+        }
+
+        appProfileFailed = true
+        appProfileMessage = "Cannot locate \(profile.displayName) (.app bundle or executable). Re-add the .app bundle to launch."
+        appendLog("ERROR [Launch]: \(appProfileMessage)")
     }
 
     func resetBootWatchdog() {

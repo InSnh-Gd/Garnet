@@ -168,6 +168,33 @@ public enum SystemDiskInstaller {
         return legacyDaemonLabels.filter { !($0 == "com.garnet.recovery" && skipRecovery) }
     }
 
+    /// Ensures com.garnet.native-translate.plist does not unconditionally auto-start under
+    /// ABI v4 in-process translation; activates only when /private/tmp/garnet-noinproc exists.
+    public static func enforceOnDemandNativeTranslatePlist(_ data: Data) -> Data {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              var dict = obj as? [String: Any] else {
+            return data
+        }
+        var changed = false
+        if (dict["RunAtLoad"] as? Bool) == true {
+            dict["RunAtLoad"] = false
+            changed = true
+        }
+        if !(dict["KeepAlive"] is [String: Any]), (dict["KeepAlive"] as? Bool) == true {
+            dict["KeepAlive"] = [
+                "PathState": [
+                    GarnetPaths.nativeTranslateNoInprocPath: true
+                ]
+            ]
+            changed = true
+        }
+        guard changed,
+              let serialized = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else {
+            return data
+        }
+        return serialized
+    }
+
     public static func inspectAuxKCForeignKexts(env: HostEnvironment, allowUnreadableInDryRun: Bool = false) throws -> [AuxKCForeignKext] {
         let auxURL = env.url(forSystemPath: auxKCPath)
         let fm = FileManager.default
@@ -508,12 +535,15 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy LaunchDaemons (including self-contained com.garnet.recovery)
-            for plistName in ["com.garnet.native-translate.plist", "com.garnet.recovery.plist"] {
-                let src = payloadRoot.appendingPathComponent(plistName)
-                let dst = env.url(forSystemPath: "\(launchDaemonsDir)/\(plistName)")
-                try replaceItem(from: src, to: dst)
-            }
+            // Copy LaunchDaemons; keep com.garnet.native-translate strictly on-demand under ABI v4.
+            let nativeTranslateSrc = payloadRoot.appendingPathComponent("com.garnet.native-translate.plist")
+            let nativeTranslateDst = env.url(forSystemPath: GarnetPaths.nativeTranslateDaemonPath)
+            let nativeTranslateData = enforceOnDemandNativeTranslatePlist(try Data(contentsOf: nativeTranslateSrc))
+            try writeDataReplacingItem(nativeTranslateData, to: nativeTranslateDst)
+
+            let recoverySrc = payloadRoot.appendingPathComponent("com.garnet.recovery.plist")
+            let recoveryDst = env.url(forSystemPath: GarnetPaths.recoveryDaemonPath)
+            try replaceItem(from: recoverySrc, to: recoveryDst)
 
             // Copy self-contained garnetctl binary so com.garnet.recovery works even if Garnet.app was removed.
             if let cliSrc = resolvedSelfCLIURL {
@@ -977,5 +1007,15 @@ public enum SystemDiskInstaller {
         }
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: src, to: dst)
+    }
+
+    private static func writeDataReplacingItem(_ data: Data, to dst: URL) throws {
+        let fm = FileManager.default
+        try assertNotSymlink(url: dst)
+        if fm.fileExists(atPath: dst.path) {
+            try fm.removeItem(at: dst)
+        }
+        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: dst, options: .atomic)
     }
 }
