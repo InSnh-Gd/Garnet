@@ -117,9 +117,93 @@ static void test_pipecache_seatbelt_fsync_and_quarantine(void) {
     mock_vk_destroy(&mv);
 }
 
+static gm_vk_dispatch_t g_icd_backing;
+
+static PFN_vkVoidFunction VKAPI_CALL strict_icd_gdpa(VkDevice dev, const char *name) {
+    if (dev == VK_NULL_HANDLE || !name) return NULL;
+#define RET_IF(sym, field) if (strcmp(name, (sym)) == 0) return (PFN_vkVoidFunction)g_icd_backing.field
+    RET_IF("vkDestroyDevice", destroy_device);
+    RET_IF("vkGetDeviceQueue", get_device_queue);
+    RET_IF("vkDeviceWaitIdle", device_wait_idle);
+    RET_IF("vkQueueSubmit", queue_submit);
+    RET_IF("vkQueueWaitIdle", queue_wait_idle);
+    RET_IF("vkCreatePipelineCache", create_pipeline_cache);
+    RET_IF("vkDestroyPipelineCache", destroy_pipeline_cache);
+    RET_IF("vkGetPipelineCacheData", get_pipeline_cache_data);
+    RET_IF("vkCreateBuffer", create_buffer);
+    RET_IF("vkDestroyBuffer", destroy_buffer);
+    RET_IF("vkGetBufferDeviceAddress", get_buffer_device_address);
+    RET_IF("vkCmdPushDescriptorSetKHR", cmd_push_descriptor_set);
+    RET_IF("vkCmdPipelineBarrier2", cmd_pipeline_barrier2);
+    RET_IF("vkCmdDispatch", cmd_dispatch);
+    RET_IF("vkCmdDraw", cmd_draw);
+#undef RET_IF
+    return NULL;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL strict_icd_gipa(VkInstance inst, const char *name) {
+    if (!name) return NULL;
+    /* Stage 1 (pre-instance): Vulkan ICD spec ONLY exposes global entry points. */
+    if (inst == VK_NULL_HANDLE) {
+        if (strcmp(name, "vkCreateInstance") == 0)
+            return (PFN_vkVoidFunction)g_icd_backing.create_instance;
+        return NULL;
+    }
+    /* Stage 2 (post-vkCreateInstance): instance + physical-device procs + vkGetDeviceProcAddr. */
+#define RET_IF(sym, field) if (strcmp(name, (sym)) == 0) return (PFN_vkVoidFunction)g_icd_backing.field
+    RET_IF("vkDestroyInstance", destroy_instance);
+    RET_IF("vkEnumeratePhysicalDevices", enumerate_physical_devices);
+    RET_IF("vkGetPhysicalDeviceProperties", get_pd_properties);
+    RET_IF("vkGetPhysicalDeviceProperties2", get_pd_properties2);
+    RET_IF("vkGetPhysicalDeviceFeatures", get_pd_features);
+    RET_IF("vkGetPhysicalDeviceFeatures2", get_pd_features2);
+    RET_IF("vkGetPhysicalDeviceMemoryProperties", get_pd_memory_properties);
+    RET_IF("vkGetPhysicalDeviceQueueFamilyProperties", get_pd_queue_family_properties);
+    RET_IF("vkEnumerateDeviceExtensionProperties", enumerate_device_ext_properties);
+    RET_IF("vkGetPhysicalDeviceFormatProperties", get_pd_format_properties);
+    RET_IF("vkGetPhysicalDeviceImageFormatProperties", get_pd_image_format_properties);
+    RET_IF("vkCreateDevice", create_device);
+    RET_IF("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", get_pd_coop_matrix_props);
+#undef RET_IF
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0)
+        return (PFN_vkVoidFunction)strict_icd_gdpa;
+    return NULL;
+}
+
+static void test_three_stage_icd_proc_resolution(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_fill_dispatch(&g_icd_backing);
+    gm_platform_ops_t plat;
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Supply ONLY get_instance_proc_addr — every other slot starts NULL. */
+    gm_vk_dispatch_t vk;
+    memset(&vk, 0, sizeof(vk));
+    vk.get_instance_proc_addr = strict_icd_gipa;
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.ok);
+    assert(dev.inst != VK_NULL_HANDLE);
+    assert(dev.pd != VK_NULL_HANDLE);
+    assert(dev.dev != VK_NULL_HANDLE);
+    assert(dev.gfx_q != VK_NULL_HANDLE);
+    assert(dev.pc != VK_NULL_HANDLE);
+    assert(dev.vk.get_device_proc_addr == strict_icd_gdpa);
+    assert(dev.vk.cmd_dispatch == g_icd_backing.cmd_dispatch);
+    assert(dev.vk.cmd_draw == g_icd_backing.cmd_draw);
+    assert(dev.vk.cmd_push_descriptor_set == g_icd_backing.cmd_push_descriptor_set);
+    assert(dev.vk.get_buffer_device_address == g_icd_backing.get_buffer_device_address);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
+    test_three_stage_icd_proc_resolution();
     puts("PASS test-core-vk-device");
     return 0;
 }

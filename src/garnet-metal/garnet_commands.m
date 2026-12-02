@@ -127,8 +127,28 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (instancetype)initWithDevice:(id)dev {
-    self = [super init];
-    if (!self) return nil;
+    return [self initWithDevice:dev descriptor:nil error:NULL];
+}
+
+- (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err {
+    Class qdCls = NSClassFromString(@"MTLCommandQueueDescriptor");
+    id qd = desc ? [desc copy] : (qdCls ? [qdCls new] : nil);
+    if (qd) {
+        if ([[qd valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue] == 0u) {
+            [qd setValue:@64 forKey:@"maxCommandBufferCount"];
+        }
+        if (!desc && [qd respondsToSelector:NSSelectorFromString(@"setCommitSynchronously:")] &&
+            access("/private/tmp/garnet-async-commit", F_OK) != 0) {
+            [qd setValue:@YES forKey:@"commitSynchronously"];
+        }
+        self = [super initWithDevice:dev descriptor:qd];
+    } else {
+        self = [super initWithDevice:dev];
+    }
+    if (!self) {
+        if (err) *err = rdna4_err(50, @"_MTLCommandQueue designated init returned nil");
+        return nil;
+    }
     _dev = dev;
     _gpuPriority = 2u; /* MTLGPUPriorityNormal */
     _bgPriority = 4u;  /* MTLGPUPriorityLow */
@@ -158,14 +178,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
         }
         if (rdna4_is_ws()) rdna4_dp_prewarm(2u);
     }
-    return self;
-}
-
-- (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err {
-    (void)err;
-    self = [self initWithDevice:dev];
-    if (!self || !desc) return self;
-    if ([desc respondsToSelector:@selector(label)]) {
+    if (desc && [desc respondsToSelector:@selector(label)]) {
         id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
         if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
     }

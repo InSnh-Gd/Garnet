@@ -73,6 +73,33 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
     }
 }
 
+/* Lightweight _MTLCommandQueue shell for Metal 4 command buffers so
+ * -[_MTLCommandBuffer initWithQueue:retainedReferences:] receives a valid
+ * queue without allocating Vulkan command pools. */
+@interface RDNA4MTL4SuperQueue : _MTLCommandQueue {
+    id _m4dev;
+}
+- (instancetype)initWithMetal4Device:(id)dev;
+@end
+
+@implementation RDNA4MTL4SuperQueue
+- (instancetype)initWithMetal4Device:(id)dev {
+    if (!dev) return nil;
+    Class qdCls = NSClassFromString(@"MTLCommandQueueDescriptor");
+    id qd = qdCls ? [qdCls new] : nil;
+    if (qd) {
+        [qd setValue:@1 forKey:@"maxCommandBufferCount"];
+        self = [super initWithDevice:dev descriptor:qd];
+    } else {
+        self = [super initWithDevice:dev];
+    }
+    if (!self) return nil;
+    _m4dev = dev;
+    return self;
+}
+- (id)device { return _m4dev; }
+@end
+
 @implementation RDNA4CommandBuffer
 
 + (void)load {
@@ -81,7 +108,7 @@ static void gm_cb_publish_iosurfaces(NSArray *iow) {
 }
 
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained {
-    self = [super init];
+    self = [super initWithQueue:q retainedReferences:retained];
     if (!self) return nil;
     _q = q;
     _dev = q ? [q device] : nil;
@@ -660,7 +687,9 @@ static dispatch_queue_t gm_cb_retire_queue(void) {
 }
 
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd {
-    self = [super init];
+    id superQueue = [[RDNA4MTL4SuperQueue alloc] initWithMetal4Device:dev];
+    if (!superQueue) return nil;
+    self = [super initWithQueue:superQueue retainedReferences:YES];
     if (!self) return nil;
     _dev = dev;
     _vk = cmd;

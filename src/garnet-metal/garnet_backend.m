@@ -541,140 +541,14 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     }
     if (!vk->get_instance_proc_addr) return NO;
 
-    /* Resolve instance-creation & core functions via GIPA(NULL) or dlsym fallback. */
-#define GM_RESOLVE_G(field, name) do { \
-    void *fn_ = (void *)vk->get_instance_proc_addr(VK_NULL_HANDLE, (name)); \
-    if (!fn_) fn_ = dlsym(h, (name)); \
-    vk->field = (__typeof__(vk->field))fn_; \
-} while (0)
-    GM_RESOLVE_G(get_device_proc_addr, "vkGetDeviceProcAddr");
-    GM_RESOLVE_G(create_instance, "vkCreateInstance");
-    GM_RESOLVE_G(destroy_instance, "vkDestroyInstance");
-    GM_RESOLVE_G(enumerate_physical_devices, "vkEnumeratePhysicalDevices");
-    GM_RESOLVE_G(get_pd_properties, "vkGetPhysicalDeviceProperties");
-    GM_RESOLVE_G(get_pd_properties2, "vkGetPhysicalDeviceProperties2");
-    GM_RESOLVE_G(get_pd_features, "vkGetPhysicalDeviceFeatures");
-    GM_RESOLVE_G(get_pd_features2, "vkGetPhysicalDeviceFeatures2");
-    GM_RESOLVE_G(get_pd_memory_properties, "vkGetPhysicalDeviceMemoryProperties");
-    GM_RESOLVE_G(get_pd_queue_family_properties, "vkGetPhysicalDeviceQueueFamilyProperties");
-    GM_RESOLVE_G(enumerate_device_ext_properties, "vkEnumerateDeviceExtensionProperties");
-    GM_RESOLVE_G(get_pd_format_properties, "vkGetPhysicalDeviceFormatProperties");
-    GM_RESOLVE_G(get_pd_image_format_properties, "vkGetPhysicalDeviceImageFormatProperties");
-    GM_RESOLVE_G(create_device, "vkCreateDevice");
-    GM_RESOLVE_G(destroy_device, "vkDestroyDevice");
-    GM_RESOLVE_G(get_device_queue, "vkGetDeviceQueue");
-    GM_RESOLVE_G(device_wait_idle, "vkDeviceWaitIdle");
-    GM_RESOLVE_G(queue_submit, "vkQueueSubmit");
-    GM_RESOLVE_G(queue_wait_idle, "vkQueueWaitIdle");
-    GM_RESOLVE_G(queue_bind_sparse, "vkQueueBindSparse");
-    GM_RESOLVE_G(allocate_memory, "vkAllocateMemory");
-    GM_RESOLVE_G(free_memory, "vkFreeMemory");
-    GM_RESOLVE_G(map_memory, "vkMapMemory");
-    GM_RESOLVE_G(unmap_memory, "vkUnmapMemory");
-    GM_RESOLVE_G(flush_mapped_memory_ranges, "vkFlushMappedMemoryRanges");
-    GM_RESOLVE_G(invalidate_mapped_memory_ranges, "vkInvalidateMappedMemoryRanges");
-    GM_RESOLVE_G(create_buffer, "vkCreateBuffer");
-    GM_RESOLVE_G(destroy_buffer, "vkDestroyBuffer");
-    GM_RESOLVE_G(bind_buffer_memory, "vkBindBufferMemory");
-    GM_RESOLVE_G(get_buffer_memory_requirements, "vkGetBufferMemoryRequirements");
-    GM_RESOLVE_G(get_buffer_memory_requirements2, "vkGetBufferMemoryRequirements2");
-    GM_RESOLVE_G(get_buffer_device_address, "vkGetBufferDeviceAddress");
-    GM_RESOLVE_G(create_buffer_view, "vkCreateBufferView");
-    GM_RESOLVE_G(destroy_buffer_view, "vkDestroyBufferView");
-    GM_RESOLVE_G(create_image, "vkCreateImage");
-    GM_RESOLVE_G(destroy_image, "vkDestroyImage");
-    GM_RESOLVE_G(bind_image_memory, "vkBindImageMemory");
-    GM_RESOLVE_G(get_image_memory_requirements, "vkGetImageMemoryRequirements");
-    GM_RESOLVE_G(get_image_memory_requirements2, "vkGetImageMemoryRequirements2");
-    GM_RESOLVE_G(create_image_view, "vkCreateImageView");
-    GM_RESOLVE_G(destroy_image_view, "vkDestroyImageView");
-    GM_RESOLVE_G(create_sampler, "vkCreateSampler");
-    GM_RESOLVE_G(destroy_sampler, "vkDestroySampler");
-    GM_RESOLVE_G(create_shader_module, "vkCreateShaderModule");
-    GM_RESOLVE_G(destroy_shader_module, "vkDestroyShaderModule");
-    GM_RESOLVE_G(create_pipeline_cache, "vkCreatePipelineCache");
-    GM_RESOLVE_G(destroy_pipeline_cache, "vkDestroyPipelineCache");
-    GM_RESOLVE_G(get_pipeline_cache_data, "vkGetPipelineCacheData");
-    GM_RESOLVE_G(merge_pipeline_caches, "vkMergePipelineCaches");
-    GM_RESOLVE_G(create_descriptor_set_layout, "vkCreateDescriptorSetLayout");
-    GM_RESOLVE_G(destroy_descriptor_set_layout, "vkDestroyDescriptorSetLayout");
-    GM_RESOLVE_G(create_pipeline_layout, "vkCreatePipelineLayout");
-    GM_RESOLVE_G(destroy_pipeline_layout, "vkDestroyPipelineLayout");
-    GM_RESOLVE_G(create_render_pass, "vkCreateRenderPass");
-    GM_RESOLVE_G(destroy_render_pass, "vkDestroyRenderPass");
-    GM_RESOLVE_G(create_framebuffer, "vkCreateFramebuffer");
-    GM_RESOLVE_G(destroy_framebuffer, "vkDestroyFramebuffer");
-    GM_RESOLVE_G(create_graphics_pipelines, "vkCreateGraphicsPipelines");
-    GM_RESOLVE_G(create_compute_pipelines, "vkCreateComputePipelines");
-    GM_RESOLVE_G(destroy_pipeline, "vkDestroyPipeline");
-    GM_RESOLVE_G(create_descriptor_pool, "vkCreateDescriptorPool");
-    GM_RESOLVE_G(destroy_descriptor_pool, "vkDestroyDescriptorPool");
-    GM_RESOLVE_G(allocate_descriptor_sets, "vkAllocateDescriptorSets");
-    GM_RESOLVE_G(update_descriptor_sets, "vkUpdateDescriptorSets");
-    GM_RESOLVE_G(create_command_pool, "vkCreateCommandPool");
-    GM_RESOLVE_G(destroy_command_pool, "vkDestroyCommandPool");
-    GM_RESOLVE_G(allocate_command_buffers, "vkAllocateCommandBuffers");
-    GM_RESOLVE_G(free_command_buffers, "vkFreeCommandBuffers");
-    GM_RESOLVE_G(reset_command_buffer, "vkResetCommandBuffer");
-    GM_RESOLVE_G(begin_command_buffer, "vkBeginCommandBuffer");
-    GM_RESOLVE_G(end_command_buffer, "vkEndCommandBuffer");
-    GM_RESOLVE_G(create_fence, "vkCreateFence");
-    GM_RESOLVE_G(destroy_fence, "vkDestroyFence");
-    GM_RESOLVE_G(wait_for_fences, "vkWaitForFences");
-    GM_RESOLVE_G(reset_fences, "vkResetFences");
-    GM_RESOLVE_G(get_fence_status, "vkGetFenceStatus");
-    GM_RESOLVE_G(create_semaphore, "vkCreateSemaphore");
-    GM_RESOLVE_G(destroy_semaphore, "vkDestroySemaphore");
-    GM_RESOLVE_G(wait_semaphores, "vkWaitSemaphores");
-    GM_RESOLVE_G(signal_semaphore, "vkSignalSemaphore");
-    GM_RESOLVE_G(get_semaphore_counter_value, "vkGetSemaphoreCounterValue");
-    GM_RESOLVE_G(create_query_pool, "vkCreateQueryPool");
-    GM_RESOLVE_G(destroy_query_pool, "vkDestroyQueryPool");
-    GM_RESOLVE_G(get_query_pool_results, "vkGetQueryPoolResults");
-    GM_RESOLVE_G(cmd_bind_pipeline, "vkCmdBindPipeline");
-    GM_RESOLVE_G(cmd_bind_descriptor_sets, "vkCmdBindDescriptorSets");
-    GM_RESOLVE_G(cmd_push_constants, "vkCmdPushConstants");
-    GM_RESOLVE_G(cmd_push_descriptor_set, "vkCmdPushDescriptorSetKHR");
-    GM_RESOLVE_G(cmd_pipeline_barrier, "vkCmdPipelineBarrier");
-    GM_RESOLVE_G(cmd_pipeline_barrier2, "vkCmdPipelineBarrier2");
-    GM_RESOLVE_G(cmd_copy_buffer, "vkCmdCopyBuffer");
-    GM_RESOLVE_G(cmd_copy_image, "vkCmdCopyImage");
-    GM_RESOLVE_G(cmd_copy_buffer_to_image, "vkCmdCopyBufferToImage");
-    GM_RESOLVE_G(cmd_copy_image_to_buffer, "vkCmdCopyImageToBuffer");
-    GM_RESOLVE_G(cmd_fill_buffer, "vkCmdFillBuffer");
-    GM_RESOLVE_G(cmd_blit_image, "vkCmdBlitImage");
-    GM_RESOLVE_G(cmd_begin_render_pass, "vkCmdBeginRenderPass");
-    GM_RESOLVE_G(cmd_end_render_pass, "vkCmdEndRenderPass");
-    GM_RESOLVE_G(cmd_begin_rendering, "vkCmdBeginRendering");
-    GM_RESOLVE_G(cmd_end_rendering, "vkCmdEndRendering");
-    GM_RESOLVE_G(cmd_set_viewport, "vkCmdSetViewport");
-    GM_RESOLVE_G(cmd_set_scissor, "vkCmdSetScissor");
-    GM_RESOLVE_G(cmd_set_cull_mode, "vkCmdSetCullMode");
-    GM_RESOLVE_G(cmd_set_front_face, "vkCmdSetFrontFace");
-    GM_RESOLVE_G(cmd_set_depth_bias, "vkCmdSetDepthBias");
-    GM_RESOLVE_G(cmd_set_stencil_compare_mask, "vkCmdSetStencilCompareMask");
-    GM_RESOLVE_G(cmd_set_stencil_write_mask, "vkCmdSetStencilWriteMask");
-    GM_RESOLVE_G(cmd_set_stencil_reference, "vkCmdSetStencilReference");
-    GM_RESOLVE_G(cmd_set_blend_constants, "vkCmdSetBlendConstants");
-    GM_RESOLVE_G(cmd_bind_vertex_buffers, "vkCmdBindVertexBuffers");
-    GM_RESOLVE_G(cmd_bind_index_buffer, "vkCmdBindIndexBuffer");
-    GM_RESOLVE_G(cmd_draw, "vkCmdDraw");
-    GM_RESOLVE_G(cmd_draw_indexed, "vkCmdDrawIndexed");
-    GM_RESOLVE_G(cmd_draw_indirect, "vkCmdDrawIndirect");
-    GM_RESOLVE_G(cmd_draw_indexed_indirect, "vkCmdDrawIndexedIndirect");
-    GM_RESOLVE_G(cmd_dispatch, "vkCmdDispatch");
-    GM_RESOLVE_G(cmd_dispatch_indirect, "vkCmdDispatchIndirect");
-    GM_RESOLVE_G(cmd_reset_query_pool, "vkCmdResetQueryPool");
-    GM_RESOLVE_G(cmd_begin_query, "vkCmdBeginQuery");
-    GM_RESOLVE_G(cmd_end_query, "vkCmdEndQuery");
-    GM_RESOLVE_G(cmd_copy_query_pool_results, "vkCmdCopyQueryPoolResults");
-    GM_RESOLVE_G(get_mem_host_ptr_props, "vkGetMemoryHostPointerPropertiesEXT");
-    GM_RESOLVE_G(copy_memory_to_image, "vkCopyMemoryToImageEXT");
-    GM_RESOLVE_G(copy_image_to_memory, "vkCopyImageToMemoryEXT");
-    GM_RESOLVE_G(transition_image_layout, "vkTransitionImageLayoutEXT");
-    GM_RESOLVE_G(get_pd_coop_matrix_props, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    /* Stage 1 (pre-instance): per Vulkan ICD spec, GIPA(NULL, ...) only resolves global
+     * entry points (vkCreateInstance). Instance/PD procs (Stage 2) and device/queue/cmd
+     * procs (Stage 3) are resolved inside gm_vk_device_open() after vkCreateInstance and
+     * vkCreateDevice succeed. */
+    void *ci = (void *)vk->get_instance_proc_addr(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!ci) ci = dlsym(h, "vkCreateInstance");
+    vk->create_instance = (PFN_vkCreateInstance)ci;
     GM_LOAD_SYM(h, radv_set_service_class, "radv_darwin_set_service_class");
-#undef GM_RESOLVE_G
     return vk->create_instance != NULL;
 }
 

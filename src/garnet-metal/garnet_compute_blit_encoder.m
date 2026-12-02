@@ -324,7 +324,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 }
 
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType {
-    self = [super init];
+    self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
     _cb = cb;
     _dev = cb ? [cb device] : nil;
@@ -952,7 +952,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
-- (void)endEncoding {}
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [super endEncoding];
+}
 
 @end
 
@@ -964,7 +968,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 }
 
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb {
-    self = [super init];
+    self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
     _cb = cb;
     _dev = cb ? [cb device] : nil;
@@ -1407,6 +1411,10 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
-- (void)endEncoding {}
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [super endEncoding];
+}
 
 @end

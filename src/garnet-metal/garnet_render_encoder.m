@@ -61,7 +61,7 @@ static void gm_fill_render_tex_meta(const gm_stage_slots_t *slots, id dev, rdna4
 }
 
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d {
-    self = [super init];
+    self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
     _cb = cb;
     _dev = cb ? [cb device] : nil;
@@ -1412,6 +1412,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
     /* Ensure clear-only render passes (0 draws) still execute their MTLLoadActionClear. */
     if (!_passStartedOnce && !_inPass && _rp != VK_NULL_HANDLE && _fb != VK_NULL_HANDLE) {
         [self rdna4EnsurePass];
@@ -1437,6 +1439,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         }
     }
+    [super endEncoding];
 }
 
 @end

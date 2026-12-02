@@ -340,6 +340,7 @@ typedef struct {
     __unsafe_unretained id _ift[31];
     uint32_t _iftMask;
     VkPipeline _boundPipe;
+    BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
 - (instancetype)initWithCommandBuffer:(RDNA4CommandBuffer *)cb dispatchType:(MTLDispatchType)dispatchType;

@@ -300,6 +300,222 @@ void gm_pipecache_note_compile(gm_vk_device_t *d, uint64_t elapsed_ns) {
     }
 }
 
+static void gm_vk_resolve_instance_procs(gm_vk_dispatch_t *vk, VkInstance inst) {
+    if (!vk || !vk->get_instance_proc_addr || inst == VK_NULL_HANDLE) return;
+    PFN_vkGetInstanceProcAddr gipa = vk->get_instance_proc_addr;
+
+#define GM_RES_INST(field, type, sym) do { \
+    if (!vk->field) { \
+        PFN_vkVoidFunction fn_ = gipa(inst, (sym)); \
+        if (fn_) vk->field = (type)fn_; \
+    } \
+} while (0)
+#define GM_RES_INST_ALT(field, type, sym1, sym2) do { \
+    if (!vk->field) { \
+        PFN_vkVoidFunction fn_ = gipa(inst, (sym1)); \
+        if (!fn_) fn_ = gipa(inst, (sym2)); \
+        if (fn_) vk->field = (type)fn_; \
+    } \
+} while (0)
+
+    GM_RES_INST(destroy_instance, PFN_vkDestroyInstance, "vkDestroyInstance");
+    GM_RES_INST(enumerate_physical_devices, PFN_vkEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
+    GM_RES_INST(get_pd_properties, PFN_vkGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
+    GM_RES_INST_ALT(get_pd_properties2, PFN_vkGetPhysicalDeviceProperties2,
+                    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR");
+    GM_RES_INST(get_pd_features, PFN_vkGetPhysicalDeviceFeatures, "vkGetPhysicalDeviceFeatures");
+    GM_RES_INST_ALT(get_pd_features2, PFN_vkGetPhysicalDeviceFeatures2,
+                    "vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFeatures2KHR");
+    GM_RES_INST(get_pd_memory_properties, PFN_vkGetPhysicalDeviceMemoryProperties,
+                "vkGetPhysicalDeviceMemoryProperties");
+    GM_RES_INST(get_pd_queue_family_properties, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+                "vkGetPhysicalDeviceQueueFamilyProperties");
+    GM_RES_INST(enumerate_device_ext_properties, PFN_vkEnumerateDeviceExtensionProperties,
+                "vkEnumerateDeviceExtensionProperties");
+    GM_RES_INST(get_pd_format_properties, PFN_vkGetPhysicalDeviceFormatProperties,
+                "vkGetPhysicalDeviceFormatProperties");
+    GM_RES_INST(get_pd_image_format_properties, PFN_vkGetPhysicalDeviceImageFormatProperties,
+                "vkGetPhysicalDeviceImageFormatProperties");
+    GM_RES_INST(create_device, PFN_vkCreateDevice, "vkCreateDevice");
+    GM_RES_INST(get_device_proc_addr, PFN_vkGetDeviceProcAddr, "vkGetDeviceProcAddr");
+    GM_RES_INST(get_pd_coop_matrix_props, PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR,
+                "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+
+#undef GM_RES_INST
+#undef GM_RES_INST_ALT
+}
+
+static PFN_vkVoidFunction gm_vk_lookup_dev(const gm_vk_dispatch_t *vk,
+                                           VkInstance inst, VkDevice dev,
+                                           const char *sym) {
+    PFN_vkVoidFunction fn = NULL;
+    if (vk->get_device_proc_addr && dev != VK_NULL_HANDLE)
+        fn = vk->get_device_proc_addr(dev, sym);
+    if (!fn && vk->get_instance_proc_addr && inst != VK_NULL_HANDLE)
+        fn = vk->get_instance_proc_addr(inst, sym);
+    return fn;
+}
+
+static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, VkDevice dev) {
+    if (!vk || dev == VK_NULL_HANDLE) return;
+    if (!vk->get_device_proc_addr && !vk->get_instance_proc_addr) return;
+
+#define GM_RES_DEV(field, type, sym) do { \
+    if (!vk->field) { \
+        PFN_vkVoidFunction fn_ = gm_vk_lookup_dev(vk, inst, dev, (sym)); \
+        if (fn_) vk->field = (type)fn_; \
+    } \
+} while (0)
+#define GM_RES_DEV_ALT(field, type, sym1, sym2) do { \
+    if (!vk->field) { \
+        PFN_vkVoidFunction fn_ = gm_vk_lookup_dev(vk, inst, dev, (sym1)); \
+        if (!fn_) fn_ = gm_vk_lookup_dev(vk, inst, dev, (sym2)); \
+        if (fn_) vk->field = (type)fn_; \
+    } \
+} while (0)
+
+    GM_RES_DEV(destroy_device, PFN_vkDestroyDevice, "vkDestroyDevice");
+    GM_RES_DEV(get_device_queue, PFN_vkGetDeviceQueue, "vkGetDeviceQueue");
+    GM_RES_DEV(device_wait_idle, PFN_vkDeviceWaitIdle, "vkDeviceWaitIdle");
+    GM_RES_DEV(queue_submit, PFN_vkQueueSubmit, "vkQueueSubmit");
+    GM_RES_DEV(queue_wait_idle, PFN_vkQueueWaitIdle, "vkQueueWaitIdle");
+    GM_RES_DEV(queue_bind_sparse, PFN_vkQueueBindSparse, "vkQueueBindSparse");
+    GM_RES_DEV(allocate_memory, PFN_vkAllocateMemory, "vkAllocateMemory");
+    GM_RES_DEV(free_memory, PFN_vkFreeMemory, "vkFreeMemory");
+    GM_RES_DEV(map_memory, PFN_vkMapMemory, "vkMapMemory");
+    GM_RES_DEV(unmap_memory, PFN_vkUnmapMemory, "vkUnmapMemory");
+    GM_RES_DEV(flush_mapped_memory_ranges, PFN_vkFlushMappedMemoryRanges, "vkFlushMappedMemoryRanges");
+    GM_RES_DEV(invalidate_mapped_memory_ranges, PFN_vkInvalidateMappedMemoryRanges,
+               "vkInvalidateMappedMemoryRanges");
+    GM_RES_DEV(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
+    GM_RES_DEV(destroy_buffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
+    GM_RES_DEV(bind_buffer_memory, PFN_vkBindBufferMemory, "vkBindBufferMemory");
+    GM_RES_DEV(get_buffer_memory_requirements, PFN_vkGetBufferMemoryRequirements,
+               "vkGetBufferMemoryRequirements");
+    GM_RES_DEV_ALT(get_buffer_memory_requirements2, PFN_vkGetBufferMemoryRequirements2,
+                   "vkGetBufferMemoryRequirements2", "vkGetBufferMemoryRequirements2KHR");
+    GM_RES_DEV_ALT(get_buffer_device_address, PFN_vkGetBufferDeviceAddress,
+                   "vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR");
+    GM_RES_DEV(create_buffer_view, PFN_vkCreateBufferView, "vkCreateBufferView");
+    GM_RES_DEV(destroy_buffer_view, PFN_vkDestroyBufferView, "vkDestroyBufferView");
+    GM_RES_DEV(create_image, PFN_vkCreateImage, "vkCreateImage");
+    GM_RES_DEV(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
+    GM_RES_DEV(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
+    GM_RES_DEV(get_image_memory_requirements, PFN_vkGetImageMemoryRequirements,
+               "vkGetImageMemoryRequirements");
+    GM_RES_DEV_ALT(get_image_memory_requirements2, PFN_vkGetImageMemoryRequirements2,
+                   "vkGetImageMemoryRequirements2", "vkGetImageMemoryRequirements2KHR");
+    GM_RES_DEV(create_image_view, PFN_vkCreateImageView, "vkCreateImageView");
+    GM_RES_DEV(destroy_image_view, PFN_vkDestroyImageView, "vkDestroyImageView");
+    GM_RES_DEV(create_sampler, PFN_vkCreateSampler, "vkCreateSampler");
+    GM_RES_DEV(destroy_sampler, PFN_vkDestroySampler, "vkDestroySampler");
+    GM_RES_DEV(create_shader_module, PFN_vkCreateShaderModule, "vkCreateShaderModule");
+    GM_RES_DEV(destroy_shader_module, PFN_vkDestroyShaderModule, "vkDestroyShaderModule");
+    GM_RES_DEV(create_pipeline_cache, PFN_vkCreatePipelineCache, "vkCreatePipelineCache");
+    GM_RES_DEV(destroy_pipeline_cache, PFN_vkDestroyPipelineCache, "vkDestroyPipelineCache");
+    GM_RES_DEV(get_pipeline_cache_data, PFN_vkGetPipelineCacheData, "vkGetPipelineCacheData");
+    GM_RES_DEV(merge_pipeline_caches, PFN_vkMergePipelineCaches, "vkMergePipelineCaches");
+    GM_RES_DEV(create_descriptor_set_layout, PFN_vkCreateDescriptorSetLayout,
+               "vkCreateDescriptorSetLayout");
+    GM_RES_DEV(destroy_descriptor_set_layout, PFN_vkDestroyDescriptorSetLayout,
+               "vkDestroyDescriptorSetLayout");
+    GM_RES_DEV(create_pipeline_layout, PFN_vkCreatePipelineLayout, "vkCreatePipelineLayout");
+    GM_RES_DEV(destroy_pipeline_layout, PFN_vkDestroyPipelineLayout, "vkDestroyPipelineLayout");
+    GM_RES_DEV(create_render_pass, PFN_vkCreateRenderPass, "vkCreateRenderPass");
+    GM_RES_DEV(destroy_render_pass, PFN_vkDestroyRenderPass, "vkDestroyRenderPass");
+    GM_RES_DEV(create_framebuffer, PFN_vkCreateFramebuffer, "vkCreateFramebuffer");
+    GM_RES_DEV(destroy_framebuffer, PFN_vkDestroyFramebuffer, "vkDestroyFramebuffer");
+    GM_RES_DEV(create_graphics_pipelines, PFN_vkCreateGraphicsPipelines,
+               "vkCreateGraphicsPipelines");
+    GM_RES_DEV(create_compute_pipelines, PFN_vkCreateComputePipelines, "vkCreateComputePipelines");
+    GM_RES_DEV(destroy_pipeline, PFN_vkDestroyPipeline, "vkDestroyPipeline");
+    GM_RES_DEV(create_descriptor_pool, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");
+    GM_RES_DEV(destroy_descriptor_pool, PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool");
+    GM_RES_DEV(allocate_descriptor_sets, PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets");
+    GM_RES_DEV(update_descriptor_sets, PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets");
+    GM_RES_DEV(create_command_pool, PFN_vkCreateCommandPool, "vkCreateCommandPool");
+    GM_RES_DEV(destroy_command_pool, PFN_vkDestroyCommandPool, "vkDestroyCommandPool");
+    GM_RES_DEV(allocate_command_buffers, PFN_vkAllocateCommandBuffers, "vkAllocateCommandBuffers");
+    GM_RES_DEV(free_command_buffers, PFN_vkFreeCommandBuffers, "vkFreeCommandBuffers");
+    GM_RES_DEV(reset_command_buffer, PFN_vkResetCommandBuffer, "vkResetCommandBuffer");
+    GM_RES_DEV(begin_command_buffer, PFN_vkBeginCommandBuffer, "vkBeginCommandBuffer");
+    GM_RES_DEV(end_command_buffer, PFN_vkEndCommandBuffer, "vkEndCommandBuffer");
+    GM_RES_DEV(create_fence, PFN_vkCreateFence, "vkCreateFence");
+    GM_RES_DEV(destroy_fence, PFN_vkDestroyFence, "vkDestroyFence");
+    GM_RES_DEV(wait_for_fences, PFN_vkWaitForFences, "vkWaitForFences");
+    GM_RES_DEV(reset_fences, PFN_vkResetFences, "vkResetFences");
+    GM_RES_DEV(get_fence_status, PFN_vkGetFenceStatus, "vkGetFenceStatus");
+    GM_RES_DEV(create_semaphore, PFN_vkCreateSemaphore, "vkCreateSemaphore");
+    GM_RES_DEV(destroy_semaphore, PFN_vkDestroySemaphore, "vkDestroySemaphore");
+    GM_RES_DEV_ALT(wait_semaphores, PFN_vkWaitSemaphores, "vkWaitSemaphores", "vkWaitSemaphoresKHR");
+    GM_RES_DEV_ALT(signal_semaphore, PFN_vkSignalSemaphore,
+                   "vkSignalSemaphore", "vkSignalSemaphoreKHR");
+    GM_RES_DEV_ALT(get_semaphore_counter_value, PFN_vkGetSemaphoreCounterValue,
+                   "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR");
+    GM_RES_DEV(create_query_pool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
+    GM_RES_DEV(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
+    GM_RES_DEV(get_query_pool_results, PFN_vkGetQueryPoolResults, "vkGetQueryPoolResults");
+    GM_RES_DEV(cmd_bind_pipeline, PFN_vkCmdBindPipeline, "vkCmdBindPipeline");
+    GM_RES_DEV(cmd_bind_descriptor_sets, PFN_vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+    GM_RES_DEV(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
+    GM_RES_DEV_ALT(cmd_push_descriptor_set, PFN_vkCmdPushDescriptorSetKHR,
+                   "vkCmdPushDescriptorSetKHR", "vkCmdPushDescriptorSet");
+    GM_RES_DEV(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
+    GM_RES_DEV_ALT(cmd_pipeline_barrier2, PFN_vkCmdPipelineBarrier2,
+                   "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR");
+    GM_RES_DEV(cmd_copy_buffer, PFN_vkCmdCopyBuffer, "vkCmdCopyBuffer");
+    GM_RES_DEV(cmd_copy_image, PFN_vkCmdCopyImage, "vkCmdCopyImage");
+    GM_RES_DEV(cmd_copy_buffer_to_image, PFN_vkCmdCopyBufferToImage, "vkCmdCopyBufferToImage");
+    GM_RES_DEV(cmd_copy_image_to_buffer, PFN_vkCmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+    GM_RES_DEV(cmd_fill_buffer, PFN_vkCmdFillBuffer, "vkCmdFillBuffer");
+    GM_RES_DEV(cmd_blit_image, PFN_vkCmdBlitImage, "vkCmdBlitImage");
+    GM_RES_DEV(cmd_begin_render_pass, PFN_vkCmdBeginRenderPass, "vkCmdBeginRenderPass");
+    GM_RES_DEV(cmd_end_render_pass, PFN_vkCmdEndRenderPass, "vkCmdEndRenderPass");
+    GM_RES_DEV_ALT(cmd_begin_rendering, PFN_vkCmdBeginRendering,
+                   "vkCmdBeginRendering", "vkCmdBeginRenderingKHR");
+    GM_RES_DEV_ALT(cmd_end_rendering, PFN_vkCmdEndRendering,
+                   "vkCmdEndRendering", "vkCmdEndRenderingKHR");
+    GM_RES_DEV(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
+    GM_RES_DEV(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
+    GM_RES_DEV_ALT(cmd_set_cull_mode, PFN_vkCmdSetCullMode,
+                   "vkCmdSetCullMode", "vkCmdSetCullModeEXT");
+    GM_RES_DEV_ALT(cmd_set_front_face, PFN_vkCmdSetFrontFace,
+                   "vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT");
+    GM_RES_DEV(cmd_set_depth_bias, PFN_vkCmdSetDepthBias, "vkCmdSetDepthBias");
+    GM_RES_DEV(cmd_set_stencil_compare_mask, PFN_vkCmdSetStencilCompareMask,
+               "vkCmdSetStencilCompareMask");
+    GM_RES_DEV(cmd_set_stencil_write_mask, PFN_vkCmdSetStencilWriteMask,
+               "vkCmdSetStencilWriteMask");
+    GM_RES_DEV(cmd_set_stencil_reference, PFN_vkCmdSetStencilReference,
+               "vkCmdSetStencilReference");
+    GM_RES_DEV(cmd_set_blend_constants, PFN_vkCmdSetBlendConstants, "vkCmdSetBlendConstants");
+    GM_RES_DEV(cmd_bind_vertex_buffers, PFN_vkCmdBindVertexBuffers, "vkCmdBindVertexBuffers");
+    GM_RES_DEV(cmd_bind_index_buffer, PFN_vkCmdBindIndexBuffer, "vkCmdBindIndexBuffer");
+    GM_RES_DEV(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
+    GM_RES_DEV(cmd_draw_indexed, PFN_vkCmdDrawIndexed, "vkCmdDrawIndexed");
+    GM_RES_DEV(cmd_draw_indirect, PFN_vkCmdDrawIndirect, "vkCmdDrawIndirect");
+    GM_RES_DEV(cmd_draw_indexed_indirect, PFN_vkCmdDrawIndexedIndirect,
+               "vkCmdDrawIndexedIndirect");
+    GM_RES_DEV(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
+    GM_RES_DEV(cmd_dispatch_indirect, PFN_vkCmdDispatchIndirect, "vkCmdDispatchIndirect");
+    GM_RES_DEV(cmd_reset_query_pool, PFN_vkCmdResetQueryPool, "vkCmdResetQueryPool");
+    GM_RES_DEV(cmd_begin_query, PFN_vkCmdBeginQuery, "vkCmdBeginQuery");
+    GM_RES_DEV(cmd_end_query, PFN_vkCmdEndQuery, "vkCmdEndQuery");
+    GM_RES_DEV(cmd_copy_query_pool_results, PFN_vkCmdCopyQueryPoolResults,
+               "vkCmdCopyQueryPoolResults");
+    GM_RES_DEV(get_mem_host_ptr_props, PFN_vkGetMemoryHostPointerPropertiesEXT,
+               "vkGetMemoryHostPointerPropertiesEXT");
+    GM_RES_DEV_ALT(copy_memory_to_image, PFN_vkCopyMemoryToImageEXT,
+                   "vkCopyMemoryToImageEXT", "vkCopyMemoryToImage");
+    GM_RES_DEV_ALT(copy_image_to_memory, PFN_vkCopyImageToMemoryEXT,
+                   "vkCopyImageToMemoryEXT", "vkCopyImageToMemory");
+    GM_RES_DEV_ALT(transition_image_layout, PFN_vkTransitionImageLayoutEXT,
+                   "vkTransitionImageLayoutEXT", "vkTransitionImageLayout");
+
+#undef GM_RES_DEV
+#undef GM_RES_DEV_ALT
+}
+
 VkResult gm_vk_device_open(gm_vk_device_t *d,
                            const gm_vk_dispatch_t *vk_in,
                            const gm_platform_ops_t *plat_in,
@@ -355,11 +571,24 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app,
     };
-    if (!d->vk.create_instance || !d->vk.enumerate_physical_devices || !d->vk.create_device)
+    /* Stage 1 (pre-instance): only vkCreateInstance is required before creating VkInstance. */
+    if (!d->vk.create_instance && d->vk.get_instance_proc_addr) {
+        d->vk.create_instance = (PFN_vkCreateInstance)d->vk.get_instance_proc_addr(
+            VK_NULL_HANDLE, "vkCreateInstance");
+    }
+    if (!d->vk.create_instance)
         return VK_ERROR_INITIALIZATION_FAILED;
 
     VkResult r = d->vk.create_instance(&ici, NULL, &d->inst);
     if (r != VK_SUCCESS) return r;
+
+    /* Stage 2 (post-vkCreateInstance): resolve instance/physical-device procs via GIPA(inst). */
+    gm_vk_resolve_instance_procs(&d->vk, d->inst);
+    if (!d->vk.enumerate_physical_devices || !d->vk.create_device) {
+        if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
+        d->inst = VK_NULL_HANDLE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     uint32_t pd_cnt = 1u;
     r = d->vk.enumerate_physical_devices(d->inst, &pd_cnt, &d->pd);
@@ -530,6 +759,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         d->inst = VK_NULL_HANDLE;
         return r;
     }
+
+    /* Stage 3 (post-vkCreateDevice): resolve all device/queue/cmd procs via GDPA(dev). */
+    gm_vk_resolve_device_procs(&d->vk, d->inst, d->dev);
 
     /* Record negotiated feature state. */
     d->feats.buffer_device_address            = vk12_en.bufferDeviceAddress != VK_FALSE;
